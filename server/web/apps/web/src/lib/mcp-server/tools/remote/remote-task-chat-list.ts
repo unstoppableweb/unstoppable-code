@@ -76,8 +76,6 @@ async function runChatList(
   if (organizationError !== null) {
     return { ok: false, error: organizationError };
   }
-  // Closed chats leave the live projection, and archive entries are not read
-  // yet, so an archived filter would always return an empty page.
   if (input.lifecycle === 'archived') {
     return {
       ok: false,
@@ -104,12 +102,10 @@ async function runChatList(
         (chat: ChatSummary) =>
           input.lifecycle === undefined || chat.lifecycle === input.lifecycle,
       )
-      .map(
-        (chat: ChatSummary): HostChatSummary => ({
-          ...chat,
-          host: input.host,
-        }),
-      );
+      .map((chat: ChatSummary): HostChatSummary => ({
+        ...chat,
+        host: input.host,
+      }));
 
     if (input.cursor !== undefined) {
       const parsed = chatCursorPayloadSchema.safeParse(

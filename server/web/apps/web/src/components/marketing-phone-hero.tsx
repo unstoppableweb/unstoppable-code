@@ -10,7 +10,6 @@ import styles from './unstoppable-home-sections.module.css';
 
 const EMPTY_IMAGE =
   'data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=';
-/** Inert network attributes until the nonce-bearing selector chooses one source. */
 export function PhoneHeroRaster({
   nonce,
   defaultColorMode = 'system',
@@ -26,7 +25,6 @@ export function PhoneHeroRaster({
       role="img"
       aria-label="Preview of parallel agent chats, code review, and an app"
     >
-      {/* Native sources avoid a second image-optimizer pass over exact lossless captures. */}
       {/* eslint-disable-next-line @next/next/no-img-element */}
       <img
         alt=""
@@ -36,11 +34,6 @@ export function PhoneHeroRaster({
         className={styles.phoneHeroImage}
         suppressHydrationWarning
       />
-      {/*
-        The raster hydrates under the client HeroViewport. Browsers hide nonce
-        attribute values after parsing, so suppress the otherwise-spurious
-        server-nonce/client-empty hydration warning, as the root layout does.
-      */}
       <script
         nonce={nonce}
         suppressHydrationWarning

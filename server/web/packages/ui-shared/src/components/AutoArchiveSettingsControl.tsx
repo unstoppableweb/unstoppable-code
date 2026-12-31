@@ -21,19 +21,10 @@ export interface AutoArchiveSettingsControlProps {
   readonly onEnabledChange: (enabled: boolean) => void;
   readonly onDaysChange: (days: number) => void;
   readonly daysLabel?: string;
-  /**
-   * @deprecated The control now uses the Settings row text sizes; kept so
-   * existing callers compile.
-   */
   readonly textSize?: 's' | 'sm';
   readonly children?: ReactNode;
 }
 
-/**
- * Callback-driven Auto Delete settings shared by desktop and portal hosts:
- * a Settings row with the on/off switch, and, while it is on, the inactivity
- * period as a dependent sub-row followed by the host's own options.
- */
 export function AutoArchiveSettingsControl({
   enabled,
   days,
@@ -104,13 +95,6 @@ type DaysInputProps = Omit<
   readonly onDaysChange: (days: number) => void;
 };
 
-/**
- * A whole number of days from 1 to `maxDays`. The text stays as typed while
- * the field has focus, so it can be cleared and retyped, but the host always
- * holds the clamped value (`fallbackDays` when the text is not a number), so
- * a save that never leaves the field still saves a valid value. Leaving the
- * field shows the value the host holds.
- */
 export function DaysInput({
   value,
   maxDays,

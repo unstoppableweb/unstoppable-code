@@ -24,19 +24,11 @@ import { LIVE_COLLABORATION_TITLE } from './live-collaboration-copy';
 
 export interface LiveShareButtonViewer {
   readonly id: string;
-  /** Who they are, from the share's people (CAN-10562). */
   readonly identity: LiveSharePersonIdentity;
-  /** Following the owner's view (CAN-10565). */
   readonly following?: boolean;
-  /** The chat they have open, when known (CAN-10560). */
   readonly chatTitle?: string | null;
 }
 
-/**
- * Who is here, for the control's accessible name (CAN-10561, CAN-10560): "Sergii is here",
- * "Sergii and Priya are here", "Sergii, Priya and Sam are here", then
- * "Sergii, Priya and 2 others are here". Presence, never watching.
- */
 export function liveSharePresenceLabel(
   names: readonly string[],
 ): string | null {
@@ -49,11 +41,6 @@ export function liveSharePresenceLabel(
   return `${first}, ${second} and ${names.length - 2} others are here`;
 }
 
-/**
- * Who follows the owner's view, after who is here (CAN-10565): "Sergii
- * follows your view.", "Sergii and Priya follow your view.", "3 people
- * follow your view."
- */
 export function liveShareFollowingLabel(
   names: readonly string[],
 ): string | null {
@@ -64,18 +51,6 @@ export function liveShareFollowingLabel(
   return `${String(names.length)} people follow your view.`;
 }
 
-/**
- * The top bar's Collaborate live control for a worktree or Cowork entry
- * (CAN-10120, CAN-10561, CAN-10560, CAN-10741): the people icon, with the
- * people here now as one avatar stack in the same button. Anywhere on it
- * opens the owner's dialog.
- * Hover or focus opens a card listing each person here, where they are and
- * whether they follow. Host-neutral; the host decides when to show it.
- *
- * It sits in the top bar's window-drag strip, so it carries
- * `electron-no-drag` itself: without it macOS takes the click as a window
- * drag and the dialog never opens.
- */
 export function LiveShareButton({
   viewing,
   onClick,
@@ -93,9 +68,6 @@ export function LiveShareButton({
   );
   const presence =
     here === null ? null : following === null ? here : `${here}. ${following}`;
-  // Pressing the control opens the dialog: its card closes and stays closed
-  // until the pointer leaves or focus moves, so it never sits over the
-  // dialog and takes the Escape that should close it.
   const [pressed, setPressed] = useState(false);
   const card = useInActivityCard();
   if (card && presence === null)
@@ -121,7 +93,6 @@ export function LiveShareButton({
     onClick();
   };
   const release = (): void => setPressed(false);
-  // Keep the names inside the replay-blocked element in both presentations.
   const avatars = (
     <span
       className={`flex ${REPLAY_BLOCK_CLASS}`}

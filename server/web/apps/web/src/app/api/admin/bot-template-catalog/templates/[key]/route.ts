@@ -53,7 +53,6 @@ export const PATCH = adminRoute(
   },
 );
 
-/** Deactivates the entry and every brand link; the row is kept. */
 export const DELETE = adminRoute(
   'bot-template-catalog/templates/[key]',
   async (request: Request, { params }: Context): Promise<Response> => {

@@ -1,7 +1,3 @@
-/**
- * Compatibility re-export of the shared organization settings data helpers.
- * The financial calls left the shared module; web callers keep one import.
- */
 export {
   TeamApiError,
   applyOrganizationProjectLifecycle,

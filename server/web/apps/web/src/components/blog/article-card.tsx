@@ -15,7 +15,6 @@ export interface ArticleCardProps {
   post: BlogPost;
 }
 
-/** Index/archive teaser for one published post. */
 export function ArticleCard({ post }: ArticleCardProps): JSX.Element {
   const author = resolveBlogAuthor(post.author, BLOG_AUTHORS);
   const articlePath = blogArticlePath(post);

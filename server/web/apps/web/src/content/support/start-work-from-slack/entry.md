@@ -2,7 +2,7 @@
 title: 'Start work from Slack'
 description: 'Mention @unstoppable in a Slack thread or message it directly, and Orchestrator on your computer starts the work and answers in the thread.'
 date: 2026-12-08
-updated: 2026-12-17
+updated: 2026-12-30
 author: drew-steadman
 category: messaging-and-webhooks
 keywords:
@@ -40,13 +40,19 @@ If **Connect Slack** says your workspace is new, select **Add it to Slack first.
 
 - **In a channel,** mention `@unstoppable` with your request. The answer arrives in a thread under your message.
 - **In a direct message,** message `@unstoppable` and the answer arrives in a thread. Slack shows its agent view for direct messages only on paid Slack plans; the messages work on any plan.
-- **Keep talking without mentioning it.** After a reply, your next messages in that thread are answered for 30 minutes without another mention. To end it early, send `@unstoppable stop` in the thread.
+- **Keep talking without mentioning it.** After a reply, your next messages in that thread are answered without another mention, until 24 hours after the last answer. To end it early, send `@unstoppable stop` in the thread.
 
 Orchestrator can read the thread it was mentioned in and open the files and screenshots posted there, so "@unstoppable fix the bug in this screenshot" works as written. Only your own messages start work on your computer. Teammates who want to ask their own computers connect their own Slack accounts.
 
 Small requests get an answer in the thread. Bigger ones start a task on your computer, and the thread gets a message when it starts and the result when it's done. Each Slack conversation is a tab in Orchestrator under **Slack conversations**, where you can read along or reply.
 
-When a step needs your approval, the thread says "Waiting for your approval in Unstoppable Code on your computer." Answer it in the app. Status notes in a channel thread are visible only to you.
+When a step needs your approval, the thread says "Waiting for your approval in Unstoppable Code on your computer." Answer it in the app.
+
+In a channel thread, everyone can see the answers, the approval note, and notes that work is still running or stopped. Only you see notes about setup or about a computer that is offline or can't be reached.
+
+If the first answer takes more than 2 hours, the thread says the work is still running, and no answer follows there. A longer task can also stop sending updates to the thread before it ends, so check the app for the result.
+
+When Bots are available on your account, one of your Bots can answer instead of Orchestrator, for example when your request names it.
 
 ## Ideas for Slack
 
@@ -57,7 +63,7 @@ When a step needs your approval, the thread says "Waiting for your approval in U
 
 ## Slack, Telegram, or Discord?
 
-Choose Slack when your team already works there. It's the one built for work in shared threads: Orchestrator reads the whole thread and its files, you can keep talking for 30 minutes without mentioning it, and you can connect several workspaces. A workspace admin may need to approve the app first.
+Choose Slack when your team already works there. It's the one built for work in shared threads: Orchestrator reads the whole thread and its files, you can keep talking for 24 hours without mentioning it, and you can connect several workspaces. A workspace admin may need to approve the app first.
 
 For a private line to your computer from your phone, with no workspace to set up, see [Start work from Telegram](/support/messaging-and-webhooks/start-work-from-telegram). For community servers and a `/ask` command, see [Start work from Discord](/support/messaging-and-webhooks/start-work-from-discord). To connect a tool or script instead of a chat app, see [Connect other tools with webhooks](/support/messaging-and-webhooks/connect-other-tools-with-webhooks).
 

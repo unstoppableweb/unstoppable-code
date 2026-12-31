@@ -17,7 +17,6 @@ const NOT_FOUND_HEADERS = {
   'Cache-Control': 'no-store',
 } as const;
 
-/** Escape the five XML entities so interpolated text can never break the SVG. */
 function xmlEscape(value: string): string {
   return value
     .replace(/&/g, '&amp;')
@@ -27,7 +26,6 @@ function xmlEscape(value: string): string {
     .replace(/'/g, '&apos;');
 }
 
-/** Rough per-character width at 11px (approximation; shields.io uses ~7px). */
 function approxTextWidth(text: string): number {
   return text.length * 6.5 + 12;
 }
@@ -71,12 +69,6 @@ interface RouteContext {
   params: Promise<{ username: string }>;
 }
 
-/**
- * README badge SVG for a public profile: impact score + AI work orchestrated +
- * savings. The cost/savings segments are omitted when the owner hid cost (the
- * profile response already strips those cards). Fail-closed 404 (no-store) when
- * the profile does not resolve, byte-identical to every other unknown path.
- */
 export const GET = publicRoute(
   'profile/[username]/badge.svg',
   async (_request: Request, context: RouteContext): Promise<Response> => {

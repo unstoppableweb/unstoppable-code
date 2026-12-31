@@ -151,7 +151,6 @@ export function canonicalAbuseHash(input: AbuseMutationInput): string {
       ? { externalIds: [...new Set(input.externalIds)].sort() }
       : {}),
   };
-  // Field order is independent of the caller's JSON key order.
   return createHash('sha256')
     .update(
       JSON.stringify(

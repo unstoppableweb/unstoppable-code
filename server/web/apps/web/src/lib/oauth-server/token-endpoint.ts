@@ -33,7 +33,6 @@ function tokenResponse(
   });
 }
 
-/** Validate and handle an OAuth authorization-code or refresh-token grant. */
 export async function handleTokenRequest(
   params: ReadonlyMap<string, string>,
   identity: OAuthServerIdentity,

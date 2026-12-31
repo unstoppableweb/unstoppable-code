@@ -12,11 +12,6 @@ interface RouteContext {
   params: Promise<{ chatId: string }>;
 }
 
-/**
- * Keep running: moves the cap at which Agentic Core stops a cloud chat's
- * background work for lack of user activity (CAN-5280, security B1), and
- * answers with Core's new report. Only the owner or a `PROMPT` member may.
- */
 export const POST = cloudRoute(
   'chats/[chatId]/background-work/extend',
   async (request: Request, context: RouteContext) => {

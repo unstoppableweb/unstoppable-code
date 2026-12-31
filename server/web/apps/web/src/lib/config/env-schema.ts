@@ -1,25 +1,3 @@
-// ---------------------------------------------------------------------------
-// The web app's environment schema (CAN-7958).
-//
-// One declaration per environment setting the web app, its workers and its
-// scripts read. It drives the boot check (`boot-check.ts`), the generated
-// configuration reference (`docs/web-configuration-reference.md`, from
-// `pnpm run web:env:generate`), and the census in `pnpm run web:env:check`,
-// which fails on any read that is not declared here.
-//
-// Pure data: nothing here reads the environment or validates at import time,
-// because `next build` evaluates modules. Dependency-free apart from zod,
-// the setting kit (`setting-kit.ts`) and the hosted env entry
-// (`src/hosted/registry.env.ts`, whose public twin declares nothing), so the
-// esbuild boot bundle and the generator can load it outside Next. Never put
-// a production host, ID or bucket name in a `default`: those live in Helm,
-// and this file ships in the public source export.
-//
-// The `CANOPY_PORTAL_E2E*` test switches are declared in
-// `env-schema.harness.ts` instead, which no runtime module imports, so their
-// names stay out of the server and worker bundles (CAN-8179).
-// ---------------------------------------------------------------------------
-
 import { z } from 'zod';
 import {
   settingGroups as hostedSettingGroups,
@@ -75,7 +53,6 @@ export const SETTING_GROUPS = {
   memory: 'Memory',
   digests: 'Work digests',
   transcripts: 'Transcript archive and export',
-  // Settings only hosted code reads (`src/hosted/registry.env.ts`).
   ...hostedSettingGroups,
   feedback: 'Feedback',
   downloads: 'Desktop downloads and releases',
@@ -91,27 +68,18 @@ export const SETTING_GROUPS = {
 export type SettingGroup = keyof typeof SETTING_GROUPS;
 
 export type SettingDefinition = KitSettingDefinition<SettingGroup>;
-/** A family of settings whose names follow a pattern. */
 export type SettingPatternDefinition =
   KitSettingPatternDefinition<SettingGroup>;
 
-/** `CANOPY_SIGN_UP`: whether anyone may create an account, or only invitees. */
 export const SIGN_UP_MODES = ['closed', 'open'] as const;
 export type SignUpMode = (typeof SIGN_UP_MODES)[number];
 
-/** `CANOPY_EMAIL_TRANSPORT`: how the app hands email off. */
 export const EMAIL_TRANSPORT_IDS = ['smtp', 'console', 'pubsub'] as const;
 export type EmailTransportId = (typeof EMAIL_TRANSPORT_IDS)[number];
 
-/** `CANOPY_SMTP_SECURE`: exactly one TLS mode per value. */
 export const SMTP_SECURE_MODES = ['starttls', 'tls', 'none'] as const;
 export type SmtpSecureMode = (typeof SMTP_SECURE_MODES)[number];
 
-/**
- * The ceiling every email transport's submit must finish within. Callers that
- * send from inside a database transaction size their transaction timeout
- * above it (`digests/config.ts`). `CANOPY_SMTP_TIMEOUT_MS` cannot exceed it.
- */
 export const EMAIL_SUBMIT_MAX_TIMEOUT_MS = 10_000;
 const SMTP_TIMEOUT_MIN_MS = 1_000;
 
@@ -122,13 +90,11 @@ function runtime(description: string): SettingDefinition {
   return setting('runtime', description, { kind: 'runtime' });
 }
 
-/** The profile setting's accepted values, matched exactly after trimming. */
 export const PROFILE_SETTING = 'CANOPY_WEB_PROFILE';
 export const MARKETING_SITE_SETTING = 'CANOPY_WEB_MARKETING_SITE';
 export const FLAGS_FILE_SETTING = 'CANOPY_FLAGS_FILE';
 
 export const ENV_SETTINGS = {
-  // Core and database ------------------------------------------------------
   DATABASE_URL: secret(
     'core',
     'PostgreSQL connection URL. The Docker entrypoint assembles it from the `DATABASE_*` parts when unset.',
@@ -157,7 +123,6 @@ export const ENV_SETTINGS = {
   CANOPY_SECRET_FILES_DIR: setting(
     'core',
     'Directory the Docker entrypoint loads secret files from.',
-    // Documents each image's default; the entrypoints own the values.
     {
       default: { hosted: '/var/run/secrets/canopy', selfhost: '/run/secrets' },
     },
@@ -189,14 +154,13 @@ export const ENV_SETTINGS = {
     'PostgreSQL port for the realtime listener, when it is not in the URL.',
   ),
 
-  // Authentication ---------------------------------------------------------
   BETTER_AUTH_SECRET: secret('auth', 'Session signing secret.', {
     secretFile: true,
     profiles: REQUIRED_BOTH,
   }),
   BETTER_AUTH_SECRETS: secret(
     'auth',
-    'Previous session signing secrets, for rotation.',
+    'Versioned signing secrets for rotation, newest first. The first one signs.',
   ),
   AUTH_SECRET: secret(
     'auth',
@@ -232,8 +196,6 @@ export const ENV_SETTINGS = {
     secretFile: true,
     profiles: REQUIRED_HOSTED,
   }),
-  // Failed bearer authentication limit (CAN-8014); defaults and bounds mirror
-  // BEARER_AUTH_FAILURE_SETTINGS in src/lib/auth/bearer-auth-failure-limit.ts.
   CANOPY_BEARER_AUTH_FAILURE_WINDOW_SECONDS: setting(
     'auth',
     'Window, in seconds, over which failed bearer authentications are counted before further attempts get 429.',
@@ -329,14 +291,12 @@ export const ENV_SETTINGS = {
     { secretFile: true, profiles: HOSTED_ONLY },
   ),
 
-  // Secret encryption ------------------------------------------------------
   SECRET_ENCRYPTION_ACTIVE_VERSION: setting(
     'encryption',
     'Version of the active encryption key, `1` or `v1`. Selects `SECRET_ENCRYPTION_KEY_V<n>`.',
     { default: '1' },
   ),
 
-  // Profile and hosts ------------------------------------------------------
   [PROFILE_SETTING]: setting(
     'profile',
     'Deployment profile: `hosted` or `selfhost`. Unset or empty means `hosted`. Any other value stops the boot check.',
@@ -405,7 +365,6 @@ export const ENV_SETTINGS = {
   ),
   CSP_MODE: setting('profile', 'Content Security Policy mode.'),
 
-  // Feature flags ----------------------------------------------------------
   LAUNCHDARKLY_SDK_KEY: secret(
     'flags',
     'LaunchDarkly server SDK key. When set, LaunchDarkly evaluates every flag and `CANOPY_FLAGS_FILE` is ignored.',
@@ -420,7 +379,6 @@ export const ENV_SETTINGS = {
     'Local override for the model library purchase gate.',
   ),
 
-  // AI gateway and model routing -------------------------------------------
   AI_GATEWAY_API_KEY: secret(
     'ai-gateway',
     'AI gateway API key for the LLM proxy.',
@@ -441,7 +399,6 @@ export const ENV_SETTINGS = {
     'Sends a safety identifier with OpenAI requests.',
   ),
 
-  // AI credits and billing -------------------------------------------------
   AI_CREDITS_MANAGEMENT_API_KEY: secret(
     'credits',
     'AI credits management API key.',
@@ -498,7 +455,6 @@ export const ENV_SETTINGS = {
   }),
   STRIPE_PUBLISHABLE_KEY: setting('credits', 'Stripe publishable key.'),
 
-  // Object storage ---------------------------------------------------------
   CANOPY_STORAGE_BACKEND: setting(
     'storage',
     'Object storage backend: `gcs` (Google Cloud Storage), `s3` (any S3-compatible store) or `local` (a directory on disk). Unset means `gcs` under `hosted` and `local` under `selfhost`. See docs/web-object-storage.md.',
@@ -591,7 +547,7 @@ export const ENV_SETTINGS = {
   ),
   CANOPY_SHARED_CONTAINER_GC_DISABLED: flagSetting(
     'storage',
-    'Disables shared-container and shared artifact garbage collection, including retirement of legacy worktree and Cowork shares.',
+    'Disables shared-container and shared artifact garbage collection, including retirement of legacy worktree and Cowork shares. Expired owner-departure notices are still pruned.',
   ),
   CANOPY_SHARED_ARTIFACT_PUBLICATION_DISABLED: flagSetting(
     'storage',
@@ -601,8 +557,29 @@ export const ENV_SETTINGS = {
     'storage',
     'Pauses every shared artifact public link.',
   ),
+  CANOPY_LIVE_ARTIFACTS_DISABLED: flagSetting(
+    'storage',
+    'Turns live artifacts off: creating, re-pointing and connecting refuse, viewers see the offline state, and the artifact gateway is told to close every connection it is asked about.',
+  ),
+  CANOPY_LIVE_ARTIFACT_SHARE_DOMAIN: setting(
+    'relays',
+    'Share domain live artifacts are served from, such as `live.example.com`: a host name with no scheme, port or path that never carries the web sign-in cookies. Without it live artifacts are unavailable.',
+  ),
+  CANOPY_ARTIFACT_GATEWAY_INTERNAL_URL: setting(
+    'relays',
+    "Origin of the artifact gateway's internal service, reachable only from the web app. Unshare and takedown call its revoke route there; without it they rely on the access re-check interval.",
+  ),
+  ARTIFACT_GATEWAY_TOKEN_SECRET: secret(
+    'relays',
+    'HMAC secret that signs live artifact connector tokens and viewer codes, shared with the artifact gateway; at least 32 characters.',
+    { secretFile: true },
+  ),
+  ARTIFACT_GATEWAY_ACCESS_SECRET: secret(
+    'relays',
+    'Bearer token the artifact gateway presents on its access checks and presence reports, and the web app presents on revoke calls; at least 32 characters.',
+    { secretFile: true },
+  ),
 
-  // Pub/Sub and email publishing -------------------------------------------
   GOOGLE_CLOUD_PROJECT: setting('pubsub', 'Google Cloud project for Pub/Sub.', {
     profiles: HOSTED_ONLY,
   }),
@@ -615,7 +592,6 @@ export const ENV_SETTINGS = {
     profiles: HOSTED_ONLY,
   }),
 
-  // Email delivery ---------------------------------------------------------
   CANOPY_EMAIL_TRANSPORT: setting(
     'email',
     'How the app sends email: `smtp`, `console` (development only: it logs messages, including verification codes, and is refused in production) or `pubsub` (hosted only).',
@@ -659,7 +635,6 @@ export const ENV_SETTINGS = {
     "The From display name. Defaults to the brand's display name.",
   ),
 
-  // Agentic Core -----------------------------------------------------------
   AGENTIC_CORE_ENABLED: flagSetting(
     'agentic-core',
     "Helm's cloud kill switch. `false` closes the cloud surface even when it is configured.",
@@ -691,7 +666,6 @@ export const ENV_SETTINGS = {
     { default: '1.2' },
   ),
 
-  // Web core identity ------------------------------------------------------
   CANOPY_WEB_CORE_DATA_AUTHORITY: setting(
     'web-core',
     'Canonical data authority of the web core (the database). Required in production under `hosted`; `selfhost` derives the `BETTER_AUTH_URL` origin.',
@@ -704,7 +678,6 @@ export const ENV_SETTINGS = {
     'web-core',
     'Web core host ID (the cluster or region). Required in production under `hosted`; `selfhost` derives `selfhost`.',
   ),
-  // Per-client web core open cap; open-limit.ts reads the same defaults.
   CANOPY_WEB_CORE_OPEN_WINDOW_SECONDS: setting(
     'web-core',
     'Window, in seconds, over which web core connection opens are counted per client, per server process.',
@@ -716,7 +689,6 @@ export const ENV_SETTINGS = {
     { parse: integerBetween(0, 100_000), default: '60' },
   ),
 
-  // Device and pipeline relays ---------------------------------------------
   DEVICE_RELAY_URL: setting(
     'relays',
     'Device relay URL. Remote Control, and so `/chat` without cloud, needs it and `DEVICE_RELAY_TOKEN_SECRET`.',
@@ -761,7 +733,6 @@ export const ENV_SETTINGS = {
     { secretFile: true },
   ),
 
-  // Mobile push ------------------------------------------------------------
   FCM_SERVICE_ACCOUNT_JSON: secret(
     'push',
     'Firebase Cloud Messaging service account JSON.',
@@ -770,7 +741,6 @@ export const ENV_SETTINGS = {
     },
   ),
 
-  // Slack ------------------------------------------------------------------
   SLACK_APP_ID: setting('slack', 'Slack app ID.'),
   SLACK_APP_INSTALL_URL: setting('slack', 'Slack app install URL.'),
   SLACK_APP_CLIENT_SECRET: secret('slack', 'Slack app client secret.', {
@@ -833,7 +803,6 @@ export const ENV_SETTINGS = {
     'Slack worker shutdown cleanup, in milliseconds.',
   ),
 
-  // Discord (CAN-9007) -----------------------------------------------------
   DISCORD_APPLICATION_ID: setting(
     'discord',
     'Discord application ID; also the bot user ID.',
@@ -874,19 +843,12 @@ export const ENV_SETTINGS = {
     'discord',
     'Discord worker shutdown cleanup, in milliseconds.',
   ),
-  // Linear app (CAN-10220) -------------------------------------------------
-  // The "Unstoppable" Linear OAuth app: a member links their Linear account
-  // and a Linear admin installs the app for the workspace. Both unset → the
-  // Linear flows are unavailable.
   LINEAR_APP_CLIENT_ID: setting('linear', 'Linear OAuth app client ID.'),
   LINEAR_APP_CLIENT_SECRET: secret(
     'linear',
     'Linear OAuth app client secret, for linking and installing the app.',
     { secretFile: true },
   ),
-  // The app's webhook (CAN-10229): unset → `/api/v1/linear/webhook` answers
-  // 503. During a rotation the previous secret also verifies until
-  // `LINEAR_APP_WEBHOOK_SECRET_PREVIOUS_UNTIL`, at most 24 hours ahead.
   LINEAR_APP_WEBHOOK_SECRET: secret(
     'linear',
     'Linear OAuth app webhook signing secret.',
@@ -901,11 +863,6 @@ export const ENV_SETTINGS = {
     'linear',
     'ISO time the previous Linear webhook secret stops verifying (at most 24 hours ahead).',
   ),
-  // Telegram (CAN-9005) ----------------------------------------------------
-  // The hosted Telegram bot. Telegram is offered only where the token, the
-  // webhook secret and the username are all set (a self-host leaves them
-  // unset, so its row stays hidden). The channel workers run in the Slack
-  // worker process on the channel-table subscriptions below.
   TELEGRAM_BOT_TOKEN: secret('telegram', 'Telegram bot token from BotFather.', {
     secretFile: true,
   }),
@@ -935,7 +892,6 @@ export const ENV_SETTINGS = {
     'Pub/Sub subscription for messaging channel reply jobs.',
   ),
 
-  // GitHub App -------------------------------------------------------------
   GITHUB_APP_ID: setting('github', 'GitHub App ID.', { secretFile: true }),
   GITHUB_APP_PRIVATE_KEY: secret('github', 'GitHub App private key (PEM).', {
     secretFile: true,
@@ -959,7 +915,6 @@ export const ENV_SETTINGS = {
     },
   ),
 
-  // Logging and observability ----------------------------------------------
   LOGGER_ENV: setting(
     'observability',
     'Environment name for logs. Also part of the web core identity; `selfhost` derives `selfhost`.',
@@ -1111,7 +1066,6 @@ export const ENV_SETTINGS = {
     { profiles: HOSTED_ONLY },
   ),
 
-  // Marketing site ---------------------------------------------------------
   [MARKETING_SITE_SETTING]: setting(
     'marketing',
     'Serves the marketing pages: `on` or `off`. Under `off`, `/` redirects to sign-in or chat and the marketing routes return 404; Terms, Privacy, `/download` and `/changelog` stay. Marketing pages also need a brand with a marketing block.',
@@ -1127,7 +1081,6 @@ export const ENV_SETTINGS = {
     profiles: HOSTED_ONLY,
   }),
 
-  // Memory -----------------------------------------------------------------
   MEMORY_AI_GATEWAY_API_KEY: secret(
     'memory',
     'AI gateway key for memory embedding and reranking.',
@@ -1184,7 +1137,6 @@ export const ENV_SETTINGS = {
     },
   ),
 
-  // Work digests -----------------------------------------------------------
   DIGEST_PUBLISH_ENABLED: flagSetting('digests', 'Publishes digest jobs.'),
   DIGEST_PUBSUB_TOPIC: setting('digests', 'Pub/Sub topic for digest jobs.'),
   DIGEST_PUBSUB_SUBSCRIPTION: setting(
@@ -1252,7 +1204,6 @@ export const ENV_SETTINGS = {
     'Digest narrative reduce fan-in.',
   ),
 
-  // Transcript archive and export ------------------------------------------
   CANOPY_TRANSCRIPT_ARCHIVE_DISABLED: flagSetting(
     'transcripts',
     'Disables the transcript archiver.',
@@ -1303,10 +1254,8 @@ export const ENV_SETTINGS = {
     'Archive transaction timeout.',
   ),
 
-  // Hosted only (`src/hosted/registry.env.ts`) ----------------------------
   ...hostedSettings,
 
-  // Feedback ---------------------------------------------------------------
   LINEAR_API_KEY: secret('feedback', 'Linear API key for in-app feedback.', {
     secretFile: true,
     profiles: HOSTED_ONLY,
@@ -1328,7 +1277,6 @@ export const ENV_SETTINGS = {
     profiles: HOSTED_ONLY,
   }),
 
-  // Desktop downloads and releases -----------------------------------------
   CANOPY_UPDATE_BASE_URL: setting(
     'downloads',
     'Base URL of desktop release artifacts. No default: unset means downloads answer unavailable.',
@@ -1368,7 +1316,6 @@ export const ENV_SETTINGS = {
     },
   ),
 
-  // MCP and capabilities ---------------------------------------------------
   CAPABILITY_MCP_PROXY_ORIGIN: setting(
     'mcp',
     'Origin of the capability MCP proxy.',
@@ -1381,7 +1328,6 @@ export const ENV_SETTINGS = {
     profiles: HOSTED_ONLY,
   }),
 
-  // Cloud runs and workspaces ----------------------------------------------
   CLOUD_RUN_DEFAULT_SANDBOX_HOURS_CAP: numSetting(
     'cloud',
     'Default sandbox-hours cap per cloud run.',
@@ -1423,7 +1369,6 @@ export const ENV_SETTINGS = {
     'Enables cloud workspace files on the server.',
   ),
 
-  // Internal jobs ----------------------------------------------------------
   ALLOW_PUBLIC_SHARE_DEMO_SEED: flagSetting(
     'jobs',
     'Allows the public share demo seed script.',
@@ -1432,7 +1377,6 @@ export const ENV_SETTINGS = {
     },
   ),
 
-  // Local development ------------------------------------------------------
   CANOPY_DEV_PUBLIC_WEB_BASE_URL: setting(
     'dev',
     'Public tunnel origin in local development.',
@@ -1472,7 +1416,6 @@ export const ENV_SETTINGS = {
     consumer: 'dev-tooling',
   }),
 
-  // Runtime ----------------------------------------------------------------
   NODE_ENV: runtime('Node environment.'),
   NEXT_RUNTIME: runtime('Next.js runtime (`nodejs` or `edge`).'),
   NEXT_DIST_DIR: runtime('Next.js build output directory.'),
@@ -1480,7 +1423,6 @@ export const ENV_SETTINGS = {
   HOSTNAME: runtime('Host name of the process.'),
   JEST_WORKER_ID: runtime('Set by Jest.'),
 
-  // Build time -------------------------------------------------------------
   NEXT_PUBLIC_CANOPY_VERSION: setting(
     'build',
     'Version baked into the browser bundle.',
@@ -1507,7 +1449,6 @@ export const ENV_SETTINGS = {
 
 export type SettingName = keyof typeof ENV_SETTINGS;
 
-/** The encryption key for version `<n>` is `SECRET_ENCRYPTION_KEY_V<n>`. */
 export const ENCRYPTION_KEY_PREFIX = 'SECRET_ENCRYPTION_KEY_V';
 
 export const ENV_SETTING_PATTERNS: readonly SettingPatternDefinition[] = [
@@ -1541,7 +1482,6 @@ export function isSettingName(name: string): name is SettingName {
   return Object.hasOwn(ENV_SETTINGS, name);
 }
 
-/** The declaration for `name`, by exact name or by pattern. */
 export function findSetting(
   name: string,
 ): SettingDefinition | SettingPatternDefinition | undefined {

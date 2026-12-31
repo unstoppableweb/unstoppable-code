@@ -38,8 +38,6 @@ import {
   type ChatComposerToolbarChipConfig,
   type ChatThinkingProviderHint,
 } from '@canopy/ui-shared';
-// The `AppIcons` binding: the package barrel's `ThinkingIcon` is the
-// legacy two-lobe glyph that transcript thinking blocks still use.
 import { ThinkingIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
   SlateEditor,
@@ -56,26 +54,10 @@ import {
   isInsertChatTextDetail,
 } from '@canopy/app-core';
 
-/** The Slate editor value shape (avoids a direct `slate` import). */
 type EditorValue = ReturnType<typeof createEmptyValue>;
 
-/**
- * The chat composer: the shared `@canopy/ui-rich` Slate editor plus the
- * send/stop control and the plan-mode / thinking-level chips. Using the shared
- * rich editor (instead of a plain textarea) closes the biggest desktop/web
- * parity gap for the shared ChatPanel: multiline rich input.
- *
- * It owns only its draft value; every action is an injected callback and every
- * setting is a prop, so it is host-agnostic. Send affordances are gated by
- * omission: a read-only host passes no `onSend`, disabling the control. Its
- * hosts supply no command catalog or file search, so it has no `/` or `@`
- * menu; the composers that do (desktop `ChatInput`, the web Portal) open the
- * shared `ComposerMenu`.
- */
 export interface ChatComposerProps {
-  /** Send the drafted text. Omit to disable sending (read-only host). */
   readonly onSend?: (text: string) => void | Promise<void>;
-  /** Stop the in-flight turn. Shown in place of Send while `isStreaming`. */
   readonly onStop?: () => void;
   readonly isStreaming?: boolean;
   readonly planMode?: boolean;
@@ -85,61 +67,20 @@ export interface ChatComposerProps {
   readonly planAvailable?: boolean;
   readonly thinkingLevel?: RemoteControlChatThinkingLevel;
   readonly onCycleThinking?: () => void;
-  /**
-   * Provider type for the thinking-level display clamp: Codex has no `max`
-   * level, so a persisted `max` (e.g. after a provider switch) displays as
-   * `xhigh` — mirrors the portal composer and the desktop cycler.
-   */
   readonly providerType?: ChatThinkingProviderHint;
   readonly placeholder?: string;
-  /** Fully disable the composer (e.g. while the thread is loading). */
   readonly disabled?: boolean;
-  /** Take typing that starts outside the composer; for a page's main chat. */
   readonly typeToFocus?: boolean;
-  /** Host content above the editor (pending attachments). */
   readonly aboveEditor?: ReactNode;
-  /** Toolbar controls a host composer adds; see `ChatComposerToolbar`. */
   readonly leadingSlot?: ReactNode;
   readonly modelSlot?: ReactNode;
   readonly pluginsSlot?: ReactNode;
-  /** Keeps Send off while the editor stays usable (an upload in flight). */
   readonly sendBlocked?: boolean;
-  /**
-   * `shell`: a host draws the box (`ChatComposerShell`), so the composer
-   * drops its own divider. Defaults to `divider`.
-   */
   readonly chrome?: 'divider' | 'shell';
-  /**
-   * Puts the sent draft back when `onSend` rejects, ahead of anything typed
-   * since, so a refused send never loses the person's text.
-   */
   readonly restoreDraftOnReject?: boolean;
-  /**
-   * The chat whose insert requests this composer takes (CAN-6801): text
-   * another part of the chat hands it, such as an unsaved queued edit's
-   * Restore, is appended to the draft. Omit to take none.
-   */
   readonly insertChatId?: string;
-  /**
-   * `arrow`: the standard composer's circular send (`ComposerSendButton`),
-   * as desktop's own composer draws it. Defaults to the labelled button.
-   */
   readonly sendButton?: 'label' | 'arrow';
-  /**
-   * The arrow send's tone: `neutral` (the inverse fill, never the accent)
-   * when the message starts no turn, such as a live share viewer's room
-   * message, which everyone in the chat sees and the agent never receives
-   * (CAN-10560). Defaults to the accent. `neutral` also names the send
-   * "Send to everyone": the one composer that takes it posts to a room.
-   */
   readonly sendTone?: 'accent' | 'neutral';
-  /**
-   * A host's `@` list (live share room mode, CAN-10563), shown above the
-   * composer while the caret is in an `@` word. `tokens` are the rows that
-   * can be picked for the word typed so far, in order: arrows move the
-   * highlight, Enter or Tab picks it, Escape closes the list. `render` draws
-   * the list; `pick` replaces the word with the chosen token.
-   */
   readonly mentions?: {
     readonly tokens: (query: string) => readonly string[];
     readonly render: (params: {
@@ -150,27 +91,16 @@ export interface ChatComposerProps {
   };
 }
 
-/** The `@` word the caret is in: after an `@` at the start or a space. */
 function mentionQuery(textBeforeCaret: string | null): string | null {
   return textBeforeCaret === null
     ? null
     : liveShareMentionQuery(textBeforeCaret);
 }
 
-// The editable owns the composer's min/max height, overflow, and padding, so
-// the SlateEditor container is kept to click-to-focus only — passing an
-// explicit containerClassName suppresses DEFAULT_CONTAINER_CLASS_NAME, whose
-// min-h-26 + px-4 would otherwise dominate the height and double the pad.
 const CONTAINER_CLASS = 'cursor-text';
 const EDITABLE_CLASS =
   'min-h-11 max-h-64 overflow-x-hidden overflow-y-auto whitespace-pre-wrap break-words bg-transparent px-1 py-1 text-s pointer-coarse:text-m leading-5 fg-primary outline-none placeholder:fg-secondary';
 
-// Active chip treatments mirror the semantic warning tokens used by the
-// portal composer, with the rainbow gradient reserved for `max`. The portal's
-// `BrainIcon active` glyph and trailing `ThinkingDots` remain local to
-// chat-input.tsx; promote them into ui-shared if this composer gains a host.
-// The rainbow runs through the theme's own hue ramps at 35%, so it follows
-// the theme and colour mode like every other surface.
 const MAX_THINKING_RAINBOW_HUES = [
   'red',
   'orange',
@@ -222,24 +152,12 @@ function ChatComposerContent({
   sendTone = 'accent',
   mentions,
 }: ChatComposerProps): JSX.Element {
-  // Remounting the editor (bumping the key + recreating the instance) is the
-  // reliable way to clear an uncontrolled Slate editor after a send.
   const [editorKey, setEditorKey] = useState(0);
-  // `editorKey` is an intentional dep: bumping it on send is what recreates the
-  // editor instance so the remounted SlateEditor starts from an empty draft.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const editor = useMemo(() => createChatEditor(), [editorKey]);
   const [value, setValue] = useState<EditorValue>(() => createEmptyValue());
-  // A ref mirrors the value so `send` reads the freshest draft without taking
-  // `value` as a dependency (which would recreate the send/keydown callbacks
-  // on every keystroke).
   const valueRef = useRef<EditorValue>(value);
 
-  // One placeholder table for every composer: this used to keep its own copy
-  // whose bare fallback read `Send a message…` while both hosts said
-  // `Send a message` (web chat parity, slice 3). The table's phone forms stay
-  // unreached here on purpose — this composer has no width awareness, and a
-  // host that needs them passes `placeholder` itself.
   const resolvedPlaceholder =
     placeholder ?? defaultChatPlaceholder(false, false);
 
@@ -248,8 +166,6 @@ function ChatComposerContent({
     setValue(next);
   }, []);
 
-  // The host's `@` list: open while the caret is in an `@` word the person
-  // hasn't dismissed. Read again on each edit.
   const mentionAnchorRef = useRef<HTMLSpanElement>(null);
   const editorBoxRef = useRef<HTMLDivElement>(null);
   const before = mentions === undefined ? null : textBeforeCursor(editor);
@@ -275,8 +191,6 @@ function ChatComposerContent({
     [editor, query],
   );
 
-  // Text handed to this chat's composer joins the draft after a blank line,
-  // as on every other composer, and the composer takes focus to show it.
   const focusAfterInsert = useRef(false);
   useEffect(() => {
     if (insertChatId === undefined || disabled) return;
@@ -340,18 +254,13 @@ function ChatComposerContent({
   const isCoarsePointer = useMediaQuery('(pointer: coarse)');
   const handleKeyDown = useCallback(
     (event: KeyboardEvent<HTMLDivElement>): void => {
-      // A disabled composer accepts no input at all — the editor is also
-      // rendered read-only below, this guards the send/typeahead key paths.
       if (disabled) {
         if (event.key === 'Enter' && !event.shiftKey) {
           event.preventDefault();
         }
         return;
       }
-      // Enter that confirms an IME candidate belongs to the composition, and
-      // a phone keyboard has no Shift+Enter, so Enter adds a line on touch.
       if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-      // The `@` list takes its keys first while open.
       if (mentionOpen) {
         const rows = mentionTokens.length;
         if (event.key === 'Escape') {
@@ -424,10 +333,6 @@ function ChatComposerContent({
   const canSend =
     draftText.length > 0 && onSend !== undefined && !disabled && !sendBlocked;
 
-  // `resolveComposerThinking` owns the provider fallback both hosts use (Codex
-  // shows a stored `max` as `xhigh`), and the label comes from the shared
-  // table. The local versions capitalized the level by hand, which had no
-  // entry for `low` and would have rendered it as a tier the UI does not have.
   const displayThinkingLevel =
     thinkingLevel === undefined
       ? undefined
@@ -440,8 +345,6 @@ function ChatComposerContent({
       ? undefined
       : THINKING_LEVEL_LABELS[displayThinkingLevel];
 
-  // Chips stay gated by omission: a host that passes no toggle/cycle handler
-  // renders no chip at all (read-only or settings-less hosts).
   const planChip: ChatComposerToolbarChipConfig | undefined = onTogglePlanMode
     ? {
         onClick: onTogglePlanMode,
@@ -481,9 +384,6 @@ function ChatComposerContent({
       shell={chrome === 'shell'}
       data-testid="chat-composer"
     >
-      {/* The composer's tip, as every host draws it. This plain box has no
-          elevated surface for a top drawer to tuck under, so the tip's row
-          sits on it directly. */}
       {hint.visible ? (
         <div className="">
           <PlanModeHint hint={hint} />

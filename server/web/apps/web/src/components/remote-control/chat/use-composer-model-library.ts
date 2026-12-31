@@ -36,17 +36,9 @@ import {
 } from '@/lib/cloud/model-unlock-intent';
 
 export interface ComposerModelLibraryInput {
-  /** The catalog the composer's props carry. */
   readonly catalog: ModelCatalog | undefined;
-  /**
-   * Access a host hands the composer directly: the pre-session composer's,
-   * which has no chat surface around it. Otherwise it is read from the
-   * surface, for cloud destinations only.
-   */
   readonly access: ModelLibraryAccess | undefined;
-  /** The composer targets a cloud project. */
   readonly cloudScope: boolean;
-  /** The cloud project is the viewer's Personal workspace. */
   readonly cloudPersonal?: boolean;
   readonly chatId: string | undefined;
   readonly currentModel: string | undefined;
@@ -56,45 +48,22 @@ export interface ComposerModelLibraryInput {
         harness?: AgentExecutionHarness,
       ) => void | Promise<boolean>)
     | undefined;
-  /** The composer's contents, stashed across a guest's sign-in. */
   readonly draftSnapshot: () => GuestDraftSnapshot;
 }
 
 export interface ComposerModelLibrary {
   readonly loading: boolean;
   readonly failure: { message: string; reported: boolean } | undefined;
-  /** Hides the failure; the next failed change shows it again. */
   readonly dismissFailure: () => void;
   readonly dialog: JSX.Element | null;
-  /**
-   * The rows to offer for a catalog, with the eligibility the picker locks
-   * rows by. A function because the composer renders more than one source of
-   * the same catalog (its props, and a first screen's reads).
-   */
   readonly rowsOf: (
     catalog: ModelCatalog | undefined,
   ) => ModelCatalog | undefined;
-  /** For `RemoteControlModelPicker`; absent when nothing is locked or recoverable. */
   readonly modelLibrary: RemoteControlModelPickerProps['modelLibrary'];
-  /** The select handler to give the picker in place of the host's. */
   readonly onSelectModel: RemoteControlModelPickerProps['onSelect'] | undefined;
-  /**
-   * The resolved access forwarded to the picker, present only when this
-   * composer's work is known to be Personal. It no longer changes the balance
-   * label, which always reads `AI Credits` (CAN-4769).
-   */
   readonly labelAccess: ModelLibraryAccess | undefined;
 }
 
-/**
- * Model-library access for one composer: which rows are locked, what a locked
- * row does, and the model waiting to be applied here once it is unlocked.
- *
- * A locked row never selects. A guest signs in (and is told when a purchase
- * follows); a signed-in account opens checkout in place. Where neither is
- * possible from this composer the rows are left as they were, and the server's
- * refusal on selection opens the recovery instead.
- */
 export function useComposerModelLibrary({
   catalog: suppliedCatalog,
   access: accessOverride,
@@ -195,7 +164,6 @@ export function useComposerModelLibrary({
           'picker',
           modelId,
         );
-        // CAN-4703 — name the gated model when this composer lists it.
         const modelLabel =
           modelId === undefined
             ? undefined
@@ -247,8 +215,6 @@ export function useComposerModelLibrary({
       onSelectModel === undefined
         ? undefined
         : (modelId: string, harness?: AgentExecutionHarness): void => {
-            // A pick the visitor makes themselves outranks one still waiting
-            // on a sign-in or a purchase.
             noteSelection?.(chatId);
             void Promise.resolve(
               harness === undefined
@@ -270,23 +236,18 @@ export function useComposerModelLibrary({
         }).metadataRow
       : undefined;
   useEffect(() => {
-    // Waits for the row: its presence is what says this owner's catalog, and
-    // so its access, has landed in this composer.
     if (
       pendingModel === null ||
       pendingModel.application !== undefined ||
       pendingRow === undefined ||
       claimPendingModel === undefined ||
       applicationSelect === undefined ||
-      // Still a guest: sign-in was not completed, so there is nothing to do.
       isGuest
     ) {
       return;
     }
     if (pendingRow.libraryEligibility === 'locked') {
       if (!claimPendingModel(pendingModel.token)) return;
-      // Signed in and still locked: checkout is what remains. A model that a
-      // purchase was meant to unlock is never sent back to checkout.
       if (pendingModel.kind === 'returned' && action === 'purchase') {
         requestPurchase?.({
           modelId: pendingModel.modelId,
@@ -306,7 +267,6 @@ export function useComposerModelLibrary({
       claimPendingModel(pendingModel.token);
       return;
     }
-    // The host's own setter: the same path a pick from the menu takes.
     const applySelection = (): void | Promise<boolean> =>
       applicationSelect(pendingModel.modelId, pendingModel.harness);
     if (applyPendingModel !== undefined) {

@@ -43,25 +43,9 @@ import type {
   WebMemoryStatus,
 } from './web-explorer-contract';
 
-/*
- * The web Memory explorer over synced memory (CAN-5193, contract section
- * 24.2), shaped for the shared Memory panel's host port
- * (`LocalMemoryClient` in `@canopy/app-core/local-memory`). A scope lists
- * its index, topics and pending inbox notes, titled the way the desktop
- * explorer titles them. A document's revision is its content hash, so an
- * edit conflicts only when that document changed; it commits a
- * `manual_edit` with holder `web`. A note edit is a `replace` and a note
- * delete a `tombstone`, pushed as the account's web device through the
- * checks every device push passes; under the scope lock the note must still
- * be pending with the content it was opened at, so of two overlapping edits
- * one wins and the other is a conflict. Edits are redacted as the desktop
- * explorer redacts them.
- */
-
 const EDIT_ATTEMPTS = 2;
 const PROJECT_UNAVAILABLE = 'Unavailable project';
 
-/** A row's title and excerpt, from the head the desktop reads of a file. */
 function summary(
   content: string,
   inbox: boolean,
@@ -90,7 +74,6 @@ async function projectUsable(
   return access.ok;
 }
 
-/** The account's synced scopes, the user scope first. */
 export async function listWebMemoryScopes(
   userId: number,
 ): Promise<WebMemoryScope[]> {
@@ -270,7 +253,6 @@ function changedSinceOpened(): MemorySyncHttpError {
   });
 }
 
-/** The refusal a note edit answered, as the error the web shows. */
 function noteEditRefusal(code: MemorySyncErrorCode): MemorySyncHttpError {
   return code === 'memory_revision_conflict'
     ? changedSinceOpened()
@@ -312,11 +294,6 @@ function isSpaceOrTab(character: string | undefined): boolean {
   return character === ' ' || character === '\t';
 }
 
-/*
- * Trims scan inward from each end once. A regex anchored only at the end,
- * such as `/\n+$/`, retries from every position inside a long run that is
- * not at the end, which is quadratic in the browser's text.
- */
 function trimSpacesAndTabs(text: string): string {
   let start = 0;
   let end = text.length;
@@ -331,10 +308,6 @@ function withoutTrailingNewlines(text: string): string {
   return text.slice(0, end);
 }
 
-/**
- * The whole memory as the desktop explorer writes it: an optional `# title`
- * line, then the body, redacted.
- */
 function composeMemoryMarkdown(
   title: string | undefined,
   body: string,
@@ -424,7 +397,6 @@ async function commitDocumentEdit(input: {
       });
       return current.path;
     } catch (error) {
-      // Another document changed meanwhile; this one did not, so go again.
       if (
         error instanceof MemorySyncHttpError &&
         error.code === 'memory_revision_conflict' &&
@@ -529,11 +501,6 @@ export async function deleteWebMemoryFile(input: {
   if (result?.outcome === 'rejected') throw noteEditRefusal(result.code);
 }
 
-/**
- * One status line for every synced scope: the web lists them together and
- * cannot consolidate, so the line counts the notes waiting for a device or
- * the Cloud and says when memory last consolidated.
- */
 export async function webMemoryStatus(
   userId: number,
 ): Promise<WebMemoryStatus> {

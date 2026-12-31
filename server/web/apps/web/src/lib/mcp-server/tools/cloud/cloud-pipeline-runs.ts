@@ -1,16 +1,3 @@
-// ---------------------------------------------------------------------------
-// Cloud pipeline runs on the managed host (CAN-6340, plan CP-43): what the
-// `pipeline_*` managed routes share.
-//
-// Every route calls the web core operations a client would call, in
-// process, as the connection's owner (`agentConnectionWebCoreSession`); the
-// run service, its rollout flag and its owner policy stay with the web core.
-// This connection's own policy still applies on top: a run's owner is an
-// organization it must include, at the access the tool needs, and a
-// connection limited to selected projects reaches no cloud run, which
-// belongs to no project yet.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import type { z } from 'zod';
 import {
@@ -46,7 +33,6 @@ const TERMINAL: ReadonlySet<string> = new Set(
 );
 export const RUN_NOT_FOUND = 'This pipeline run was not found.';
 
-/** The web core session for this call, or the refusal to answer. */
 export async function cloudPipelineSession(
   context: ServerAuthorizedToolContext,
 ): Promise<{ ok: true; session: WebCoreSession } | Failure> {
@@ -85,10 +71,6 @@ export async function cloudPipelineSession(
     : { ok: true, session };
 }
 
-/**
- * The run owner `organizationId` names, Personal when omitted, once this
- * connection may act on it at `access`: `personal` or `org:<id>`.
- */
 export async function cloudRunOwner(
   context: ServerAuthorizedToolContext,
   organizationId: string | undefined,
@@ -111,10 +93,6 @@ export async function cloudRunOwner(
   };
 }
 
-/**
- * Whether this connection may reach a run of `owner` at `access`. A run
- * that recorded no owner is Personal, as the web core lists it.
- */
 export async function cloudRunReachable(
   context: ServerAuthorizedToolContext,
   owner: string | null,
@@ -128,10 +106,6 @@ export async function cloudRunReachable(
   return resolved.ok && resolved.owner === (owner ?? 'personal');
 }
 
-/**
- * This connection's key for a keyed web core call: keys are the principal's,
- * so each connection's keys stay apart from the owner's other clients.
- */
 export function cloudRunKey(
   context: ServerAuthorizedToolContext,
   idempotencyKey: string,
@@ -139,7 +113,6 @@ export function cloudRunKey(
   return `mcp:${context.connection.externalId}:${idempotencyKey}`;
 }
 
-/** A web core refusal as this tool's error; anything else is unavailable. */
 export function cloudRunToolError(
   error: unknown,
   options: { notFound: string; keyed: boolean },
@@ -220,15 +193,10 @@ function stepProgress(
   };
 }
 
-/** A cloud project or task the run went to; none does yet. */
 function cloudRunEntityId(id: string | null): string | null {
   return id !== null && isCanonicalUuid(id) ? id : null;
 }
 
-/**
- * A cloud run as the Tasks tools show a run. Its output stays in its step
- * logs, which the web shows; `outputTail` carries the run's error, if any.
- */
 export function projectCloudRun(
   execution: WorkerPipelineExecution,
   detail?: WorkerPipelineExecutionDetail,

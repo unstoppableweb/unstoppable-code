@@ -21,7 +21,6 @@ import {
   setExperimentChoice,
 } from './choices-service';
 
-/** A signed-in account, as web's session and API principals carry it. */
 export type AccountLabsUser = BrowserFeatureFlagUser & { readonly id: number };
 
 export class AccountLabsExperimentNotListedError extends Error {
@@ -31,11 +30,6 @@ export class AccountLabsExperimentNotListedError extends Error {
   }
 }
 
-/**
- * Each web Labs experiment's availability for this account. A context or
- * evaluation failure hides the experiment rather than guessing: web Labs
- * then lists nothing and every experiment stays off.
- */
 async function availabilities(
   user: BrowserFeatureFlagUser,
   experiments: readonly SharedLabsExperiment[] = WEB_LABS_EXPERIMENTS,
@@ -73,7 +67,6 @@ function resolve(
         choice: Object.prototype.hasOwnProperty.call(choices, experiment.id)
           ? (choices[experiment.id] ?? null)
           : null,
-        // Web lists only experiments that stand on their own.
         earlyAccessEnabled: false,
         requiresEarlyAccess: false,
       });
@@ -91,7 +84,6 @@ function resolve(
   };
 }
 
-/** Whether account Labs lists anything for this user; gates its nav item. */
 export async function listsAccountLabs(
   user: BrowserFeatureFlagUser,
 ): Promise<boolean> {
@@ -99,7 +91,6 @@ export async function listsAccountLabs(
   return resolve(WEB_LABS_EXPERIMENTS, available, {}).experiments.length > 0;
 }
 
-/** The experiments account Labs lists for this account, with their state. */
 export async function listAccountLabs(
   user: AccountLabsUser,
 ): Promise<AccountLabsResponse> {
@@ -110,11 +101,6 @@ export async function listAccountLabs(
   return resolve(WEB_LABS_EXPERIMENTS, available, choices);
 }
 
-/**
- * Saves the account's choice for one listed web experiment and returns the
- * list at that commit. The choice is the same account choice desktop reads,
- * so it follows the account to every device.
- */
 export async function setAccountLabsChoice(
   user: AccountLabsUser,
   input: LabsExperimentChoiceRequest,
@@ -132,13 +118,6 @@ export async function setAccountLabsChoice(
   return resolve(WEB_LABS_EXPERIMENTS, available, result.choices ?? {});
 }
 
-/**
- * Whether one web Labs experiment, listed or followed
- * (`WEB_FOLLOWED_LABS_EXPERIMENTS`), is on for this account. Runs on page
- * renders, so it reads the one stored choice without the owner lock. Bots
- * follow the flag alone (CAN-10543): their choice is not read, and they are
- * never listed, so this reads `enabled` without the listed filter.
- */
 export async function isAccountLabsExperimentEnabled(
   user: AccountLabsUser,
   experimentId: string,
@@ -159,7 +138,6 @@ export async function isAccountLabsExperimentEnabled(
       experimentId,
       availability: available.get(experimentId) ?? 'hidden',
       choice,
-      // Web lists only experiments that stand on their own.
       earlyAccessEnabled: false,
       requiresEarlyAccess: false,
     }).enabled;

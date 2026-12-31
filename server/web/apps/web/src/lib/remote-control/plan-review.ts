@@ -15,7 +15,6 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** A projected review from a source this client answers; `null` otherwise. */
 export function pickPlanReview(
   raw: Record<string, unknown>,
 ): RemoteControlChatPlanReview | null | undefined {
@@ -28,14 +27,12 @@ export function pickPlanReview(
 }
 
 export interface RemoteControlPlanApprovalPorts {
-  /** The atomic OpenCode approval send. */
   readonly send:
     | ((
         text: string,
         context: { planReviewApproval: ChatPlanReviewApproval },
       ) => void | Promise<void>)
     | undefined;
-  /** The paired computer's `chat.resolvePlanExit`, for a Claude/Codex/Ollama plan exit. */
   readonly resolvePlanExit:
     | ((
         args: ChatResolvePlanExitArgs,
@@ -48,11 +45,6 @@ export interface RemoteControlPlanApprovalPorts {
   } | null;
 }
 
-/**
- * Approve the reviewed plan. An OpenCode proposal keeps its atomic
- * `planReviewApproval` send; any other source runs desktop's review sequence
- * on the computer. A non-started outcome throws so the composer shows it.
- */
 export async function approveRemoteControlPlan(
   ports: RemoteControlPlanApprovalPorts,
   review: RemoteControlChatPlanReview,

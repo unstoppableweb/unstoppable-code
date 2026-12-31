@@ -97,7 +97,6 @@ function invalidDirectory() {
   };
 }
 
-/** Lists files within an authorized connected scope. */
 async function runConnectedFileList<Output extends Record<string, unknown>>(
   input: RemoteFileListInput,
   context: ServerAuthorizedToolContext,
@@ -166,8 +165,6 @@ async function runConnectedFileList<Output extends Record<string, unknown>>(
         filters: { parentFileId: input.parentFileId ?? null },
       },
       cursor: input.cursor,
-      // Names are bounded below the serialized result ceiling, including the
-      // host selector added by the unified route.
       limit: Math.min(input.limit, 40),
       itemSchema: fileSummarySchema,
       load: async () => {
@@ -182,8 +179,6 @@ async function runConnectedFileList<Output extends Record<string, unknown>>(
           if (target.localWorktreeId !== null) {
             localContainers = [target.localWorktreeId];
           } else if (target.taskKind === 'work_entry') {
-            // The host's canonical cowork file scope is the project home,
-            // independent of whether it currently has any Work Entries.
             localContainers = ['home'];
           } else {
             const service = remoteAgentReads(target.remote);
@@ -280,8 +275,6 @@ async function runConnectedFileList<Output extends Record<string, unknown>>(
             cut: containers.length > SNAPSHOT_ITEM_CAP,
           };
         }
-        // A file identity carries no type. Resolve its type from its parent's
-        // direct listing rather than guessing from a path or reading content.
         if (parent.path !== '') {
           const containingPath = parent.path.split('/').slice(0, -1).join('/');
           const containing = await reads.directory({

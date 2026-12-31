@@ -1,10 +1,3 @@
-/**
- * Agent cards from Core task rows (CAN-5206). A task whose spawn call is not
- * in the loaded transcript (an older turn, or a closed tab's chat) gets the
- * card the fold would build for it, by projecting a stand-in spawn call
- * through the same fold. A card built here and one built from the transcript
- * are therefore the same part, and the shared tree reads both alike.
- */
 import type { RemoteControlChatPart } from '@canopy/protocol/remote-control/shell';
 import {
   AGENT_TASK_FOLD_MAX_TASKS,
@@ -23,14 +16,8 @@ import type {
   CloudCoreToolCall,
 } from './core-wire';
 
-/** One card built from task rows. */
 export interface AgentTaskRowPart {
-  /** Tasks the card stands for (several for a multi-receiver Codex spawn). */
   readonly taskIds: readonly string[];
-  /**
-   * The Claude tree node the card hangs from: its parent task's spawn call.
-   * Codex cards name their parent through `senderThreadId` instead.
-   */
   readonly parentToolUseId: string | null;
   readonly part: RemoteControlChatPart;
 }
@@ -45,10 +32,6 @@ function spawnId(task: CloudAgentTask): string | null {
   );
 }
 
-/**
- * Subagent tasks grouped by the spawn call that created them: one task for
- * Claude, every receiver of one Codex spawn together.
- */
 function spawnGroups(
   tasks: readonly CloudAgentTask[],
 ): readonly (readonly CloudAgentTask[])[] {
@@ -56,7 +39,6 @@ function spawnGroups(
   for (const task of tasks) {
     const id = spawnId(task);
     if (task.kind !== 'subagent' || id === null) continue;
-    // Codex call ids repeat across turns, so the turn is part of the spawn.
     const key = isCodexSpawn(task)
       ? `codex\u0000${task.parentTaskId ?? ''}\u0000${task.spawnTurnId ?? ''}\u0000${id}`
       : `task\u0000${task.taskId}`;
@@ -67,10 +49,6 @@ function spawnGroups(
   return [...groups.values()];
 }
 
-/**
- * The spawn call a group's card is projected from. A Codex spawn names its
- * receivers, as the call's own collaboration evidence would.
- */
 function spawnPart(
   group: readonly CloudAgentTask[],
   toolUseId: string,
@@ -101,7 +79,6 @@ function spawnPart(
   };
 }
 
-/** The task as a root spawn, so the fold indexes it at the root scope. */
 function rerooted(task: CloudAgentTask): CloudAgentTask {
   return task.parentTaskId === null ? task : { ...task, parentTaskId: null };
 }
@@ -115,10 +92,6 @@ function withTasks(
   return next;
 }
 
-/**
- * Project a group's stand-in spawn call. A nested group is lifted to the
- * root scope first; a Codex card then takes its parent's thread as sender.
- */
 function projectGroup(
   fold: AgentTaskFoldState,
   group: readonly CloudAgentTask[],
@@ -150,10 +123,6 @@ function projectGroup(
   };
 }
 
-/**
- * A card for every subagent spawn in the task rows, parents before
- * children. Cards carry no child rows: the rows hold only task state.
- */
 export function agentTaskRowParts(
   tasks: readonly CloudAgentTask[],
 ): readonly AgentTaskRowPart[] {
@@ -167,13 +136,6 @@ export function agentTaskRowParts(
   return parts;
 }
 
-/**
- * One task's card with every child row the paged transcript reads fetched;
- * unlike the live card (200 rows), it evicts nothing, so paging back to the
- * task's start reaches its first row. Nested agents inside it are
- * folded from its nested task rows, as on the live card. Undefined when the
- * task is not a subagent.
- */
 export function agentTaskTranscriptPart(input: {
   readonly taskId: string;
   readonly tasks: readonly CloudAgentTask[];
@@ -186,19 +148,11 @@ export function agentTaskTranscriptPart(input: {
   if (target === undefined || toolUseId === null || target.kind !== 'subagent')
     return undefined;
   const byId = new Map(input.tasks.map((task) => [task.taskId, task]));
-  // Only the target and its nested tasks are folded: the card shows nothing
-  // else, and unrelated finished tasks would otherwise count toward the
-  // fold's task retention and could evict the target. The target stands
-  // alone, so a multi-receiver Codex spawn's receiver gets its own card.
   const nested = descendantTasks(
     input.tasks,
     target.taskId,
     AGENT_TASK_FOLD_MAX_TASKS - 1,
   );
-  // Rows carry the task stream key `<turnSourceKey>:task:<taskId>`, and a
-  // nested spawn is matched through its turn's source key. A closed tab's
-  // transcript has no root messages to register them, so every turn its
-  // rows show is registered first, as the live stream's root turns are.
   let base: AgentTaskFoldState = {
     ...EMPTY_AGENT_TASK_FOLD,
     entryLimit: Number.POSITIVE_INFINITY,
@@ -226,7 +180,6 @@ function withoutTaskSuffix(
     : undefined;
 }
 
-/** Whether a spawn call names the task as its own receiver. */
 function namesTask(call: CloudCoreToolCall, task: CloudAgentTask): boolean {
   const thread = task.native.threadId;
   return (
@@ -238,12 +191,6 @@ function namesTask(call: CloudCoreToolCall, task: CloudAgentTask): boolean {
   );
 }
 
-/**
- * The parent's spawn call that started a nested task. Call ids repeat when
- * a resumed subagent reuses one in a later turn, so the call that names the
- * task as a receiver wins; failing that, the tasks sharing a call id take
- * the calls in order, earliest task first.
- */
 function spawnCallOf(
   task: CloudAgentTask,
   nested: readonly CloudAgentTask[],
@@ -279,11 +226,6 @@ function spawnCallOf(
   return unnamed[siblings.indexOf(task)];
 }
 
-/**
- * Each turn's source key, as a transcript's rows show it: a message names
- * its turn and its (task) stream key, and a nested task's spawn call carries
- * the key of the turn the nested task names as its spawn turn.
- */
 function transcriptTurnKeys(
   nested: readonly CloudAgentTask[],
   rows: {
@@ -316,7 +258,6 @@ function transcriptTurnKeys(
   return keys;
 }
 
-/** A task's nested tasks, nearest first, at most `limit`. */
 function descendantTasks(
   tasks: readonly CloudAgentTask[],
   taskId: string,
@@ -336,13 +277,8 @@ function descendantTasks(
   return found;
 }
 
-/** Most nested tasks one subagent chat reads transcripts of. */
 export const AGENT_TASK_TRANSCRIPT_DESCENDANTS_MAX = 16;
 
-/**
- * A task and its nested subagent tasks, nearest first. A chat shows nested
- * agents as cards with their own rows, so it reads their transcripts too.
- */
 export function agentTaskTranscriptTaskIds(
   tasks: readonly CloudAgentTask[],
   taskId: string,
@@ -368,7 +304,6 @@ export function agentTaskTranscriptTaskIds(
   return ids.slice(0, AGENT_TASK_TRANSCRIPT_DESCENDANTS_MAX + 1);
 }
 
-/** The task a Subagents tree node stands for: a Claude spawn or a Codex thread. */
 export function agentTaskForSubagentNode(
   tasks: readonly CloudAgentTask[],
   node: { readonly id: string; readonly kind: string },

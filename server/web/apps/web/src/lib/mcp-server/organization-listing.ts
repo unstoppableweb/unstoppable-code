@@ -5,34 +5,23 @@ import { policyCoversOrganization } from '@/lib/oauth-server/organization-reach'
 import { listableTools } from './policy-gate';
 import type { ServerAuthorizedToolContext, ToolDefinition } from './types';
 
-/** Tools with no personal lane: the org group except the membership summary. */
 export function isOrganizationOnlyTool(
   tool: Pick<ToolDefinition, 'name' | 'group'>,
 ): boolean {
   return tool.group === 'org' && tool.name !== 'org_list';
 }
 
-/** Organization-only tools that also accept the user's Personal organization. */
 const PERSONAL_ORGANIZATION_TOOLS: ReadonlySet<string> = new Set(['org_get']);
 
 export type OrganizationListingAccess = {
-  /** Tiers at least one covered ordinary organization permits. */
   ordinary: ReadonlySet<ToolAccess>;
-  /** Tiers the covered Personal organization permits (no D8 or exclusion). */
   personal: ReadonlySet<ToolAccess>;
 };
 
-/** `read` up to the ceiling; only `read` when the owner chose read only. */
 function tiersUpTo(ceiling: ToolAccess, readOnly: boolean): ToolAccess[] {
   return TOOL_ACCESS.slice(0, readOnly ? 1 : TOOL_ACCESS.indexOf(ceiling) + 1);
 }
 
-/**
- * The access tiers the organizations this connection covers permit: current
- * memberships the policy covers, capped by the per-organization override and,
- * for ordinary organizations, the owner's policy (D8) and the owner
- * exclusion. Listing only; every call still resolves its organization.
- */
 export async function organizationListingAccess(
   context: Pick<ServerAuthorizedToolContext, 'user' | 'policy' | 'connection'> &
     Partial<Pick<ServerAuthorizedToolContext, 'db'>>,
@@ -111,10 +100,6 @@ export async function organizationListingAccess(
   return { ordinary: permitted, personal };
 }
 
-/**
- * The tools `tools/list` returns for this call: the policy-gated tools, less
- * organization-only tools whose tier no covered organization permits.
- */
 export async function listedTools(
   context: ServerAuthorizedToolContext,
 ): Promise<ToolDefinition[]> {

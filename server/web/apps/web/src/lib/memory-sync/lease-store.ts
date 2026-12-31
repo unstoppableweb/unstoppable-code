@@ -18,18 +18,6 @@ import {
 import { memoryHolder, type MemoryHolderColumns } from './revision-records';
 import { withLockedMemoryScope, type LockedMemoryScope } from './scope-store';
 
-/*
- * Consolidation leases (CAN-5183, contract section 11.1). One holder per
- * scope: a grant takes the scope's next epoch and lasts 90 seconds, renewable
- * up to a 40-minute hard cap from the grant. The epoch fences commits; expiry
- * alone never does. A desktop's acquire extends its own session's live
- * lease; a Cloud holder never extends one by acquiring, so each Cloud run
- * holds a grant of its own (its holder's live lease answers
- * `memory_lease_held`, a lapsed one is replaced under the next epoch). Who
- * may acquire when (D4a, consent) is the lease service's check: the Cloud
- * holder's in cloud-consolidation.ts (PR 8).
- */
-
 type LeaseReason = MemoryLease['reason'];
 type LeaseOutcome = 'committed' | 'clean' | 'abandoned' | 'failed';
 
@@ -96,7 +84,6 @@ function renewedExpiry(now: Date, maxUntil: Date): Date {
   );
 }
 
-/** A desktop holds a lease through its current device session. */
 export type MemoryLeaseHolderInput =
   | { readonly kind: 'desktop'; readonly sessionId: string }
   | { readonly kind: 'cloud'; readonly workerId: string };
@@ -134,7 +121,6 @@ async function holderIdentity(
   };
 }
 
-/** Whether an acquire extends the live lease instead of granting anew. */
 function extendsOwnLease(row: LeaseRow, holder: HolderIdentity): boolean {
   return (
     holder.holderKind === 'DESKTOP' &&
@@ -148,12 +134,10 @@ export type AcquireMemoryLeaseResult =
       readonly ok: true;
       readonly lease: MemoryLease;
       readonly pendingNoteCount: number;
-      /** False when the holder's live lease was extended instead. */
       readonly granted: boolean;
     }
   | MemorySyncFailure;
 
-/** Grants or extends the lease of a scope the caller has locked. */
 export async function acquireMemoryLeaseLocked(
   tx: Prisma.TransactionClient,
   scope: LockedMemoryScope,
@@ -235,11 +219,6 @@ export async function acquireMemoryLeaseLocked(
   };
 }
 
-/**
- * Grants the scope's lease to a holder, or extends a desktop session's own
- * live lease. Another holder's live lease, or a Cloud holder's own, answers
- * `memory_lease_held`.
- */
 export async function acquireMemoryLease(input: {
   readonly scope: MemoryScopeAddress;
   readonly holder: MemoryLeaseHolderInput;
@@ -273,12 +252,6 @@ export interface RenewedMemoryLease {
 
 export type RenewMemoryLeaseResult = RenewedMemoryLease | MemorySyncFailure;
 
-/**
- * Extends the current grant by the lease TTL, never past its hard cap, in a
- * scope the caller has locked. A lapsed lease renews while no one else took
- * the scope; a superseded, released or capped one answers
- * `memory_lease_lost`, and a suspended scope renews nothing.
- */
 export async function renewMemoryLeaseLocked(
   tx: Prisma.TransactionClient,
   scope: LockedMemoryScope,
@@ -321,7 +294,6 @@ export type ReleaseMemoryLeaseResult =
   | { readonly ok: true; readonly released: boolean }
   | MemorySyncFailure;
 
-/** Releases the current grant; a stale or repeated release changes nothing. */
 export async function releaseMemoryLease(input: {
   readonly scope: MemoryScopeAddress;
   readonly fence: MemoryLeaseFence;

@@ -1,17 +1,6 @@
-// ---------------------------------------------------------------------------
-// Retired Portal URLs answer 410 (CAN-5986).
-//
-// Shipped desktops, mobile builds and open browser tabs still call the Portal
-// routes under `/api/v1/portal/**` and `/api/v1/[brandNamespace]/portal/**`.
-// Each of them must get `410 { code: 'portal_retired' }` with `no-store` on
-// every method, at the tree root and on nested paths, without touching auth
-// or the database: old desktops back off on exactly this answer.
-// ---------------------------------------------------------------------------
-
 jest.mock('@/lib/observability/instrumented-route', () => ({
   makeInstrumentedRoute: () => (_endpoint: string, handler: unknown) => handler,
 }));
-// Any auth or database access fails the test.
 jest.mock('@/lib/prisma', () => ({
   get prisma(): never {
     throw new Error('the Portal tombstone must not read the database');
@@ -42,7 +31,6 @@ const METHODS = [
   'PATCH',
   'DELETE',
 ] as const;
-/** Methods that carry no request body in these calls. */
 const BODYLESS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS']);
 type RouteModule = Record<(typeof METHODS)[number], unknown>;
 
@@ -105,10 +93,6 @@ describe('retired Portal URLs', () => {
   }
 });
 
-// Next.js routes a matched static or dynamic segment before an optional
-// catch-all, so the tombstone covers only paths no other route file owns. The
-// Portal route files are deleted (CAN-5986), so the catch-all must be the only
-// route file left under each retired tree.
 describe('route files under the retired trees', () => {
   const API_ROOT = join(__dirname, '../../../app/api/v1');
   const ROOTS = [

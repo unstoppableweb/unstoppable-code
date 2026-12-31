@@ -67,7 +67,7 @@
     "typescript": "npm:@typescript/typescript6@6.0.2",
     "yauzl": "^2.10.0",
     "yazl": "^3.3.1",
-    "zod": "4.3.6",
+    "zod": "4.6.7",
     "zustand": "^5.0.11"
   },
   "devDependencies": {
@@ -83,13 +83,12 @@
     "@types/react-dom": "^19.0.0",
     "@types/yauzl": "^2.10.3",
     "@types/yazl": "^3.3.1",
-    "@typescript/native": "npm:typescript@7.0.2",
+    "@typescript/native": "npm:typescript@7.1.2",
     "colorjs.io": "^0.6.1",
     "dialkit": "2.2.1",
     "esbuild": "^0.25.12",
     "google-auth-library": "^9.6.3",
     "jest": "^30.2.0",
-    "jest-environment-jsdom": "^30.2.0",
     "micromark": "^4.0.2",
     "micromark-extension-gfm": "^3.0.0",
     "postcss": "^8.5.32",

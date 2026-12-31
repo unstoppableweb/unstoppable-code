@@ -255,7 +255,6 @@ async function currentProviderType(
   requestedModelId?: string,
 ): Promise<RemoteControlChatAgentProviderType | undefined> {
   try {
-    // A chat without a stored model runs on its effective default.
     const modelId =
       requestedModelId ??
       target.chat.modelDefinitionId ??
@@ -328,7 +327,6 @@ export async function resolveManagedChatPluginContext(
         ownerUserId: producer.ownerUserId,
       },
     );
-    // Legacy chats derive their overrides from the bundle, as the commit guard does.
     const selections = effectivePluginSelections(
       target.chat.workspaceDefaultPluginSelections,
       await managedChatPluginSelectionOverrides(target.chat),

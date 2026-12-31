@@ -1,38 +1,12 @@
-/**
- * Which {@link REMOTE_IPC_CHANNELS} each CanopyClient operation of the portable
- * adapter (`@canopy/ipc-canopy-client`) may use, including data-dependent and
- * capability-gated branches. Keys are the `QueryMap`, `CommandMap` and
- * `DomainEventMap` names from `@canopy/app-core`; the adapter's golden test
- * keeps them equal and checks every observed invoke and listener against the
- * entry for the operation that made it.
- *
- * Controller allowlists derive from this table, never from a few observed
- * calls: {@link deriveRemoteIpcChannels} returns every channel reachable from
- * the selected operations under a capability set. Later phases derive the
- * browser and hosted controller channel lists from it; this module grants no
- * authority by itself.
- *
- * `requires` records the shared UI's capability gate for the whole operation
- * or one branch (an operation the host's capabilities hide is unreachable).
- * `local` marks work answered without the transport: a value the adapter
- * holds (`answer`), a host port (`port`) or an explicit refusal
- * (`unsupported`).
- */
 import { REMOTE_IPC_CHANNELS, type RemoteIpcChannel } from './ipc-channels';
 
 const C = REMOTE_IPC_CHANNELS;
 
-/**
- * A capability gate. A string names a boolean capability that must be `true`;
- * the object form names a capability whose value must be one of `oneOf`.
- */
 export type RemoteCapabilityRequirement =
   | string
   | { readonly capability: string; readonly oneOf: readonly string[] };
 
-/** Channels used on one data- or capability-dependent path. */
 export interface RemoteOperationBranch {
-  /** The condition, in words. */
   readonly when: string;
   readonly requires?: readonly RemoteCapabilityRequirement[];
   readonly invoke?: readonly RemoteIpcChannel[];
@@ -40,13 +14,9 @@ export interface RemoteOperationBranch {
   readonly local?: 'answer' | 'port' | 'unsupported';
 }
 
-/** Every channel one operation may use. */
 export interface RemoteOperationChannels {
-  /** Gate for the whole operation. */
   readonly requires?: readonly RemoteCapabilityRequirement[];
-  /** Invoked on every call that reaches the transport. */
   readonly invoke?: readonly RemoteIpcChannel[];
-  /** Listened to for the life of a subscription. */
   readonly listen?: readonly RemoteIpcChannel[];
   readonly branches?: readonly RemoteOperationBranch[];
   readonly local?: 'answer' | 'port' | 'unsupported';
@@ -62,10 +32,6 @@ const WORKSPACE_SETTINGS: RemoteCapabilityRequirement = {
   capability: 'workspaceSettings',
   oneOf: ['full'],
 };
-/**
- * An older host without the narrow tips and suggestions reads (CAN-7434):
- * only a client served the full preferences falls back to `preferences:load`.
- */
 const OLDER_HOST_PREFERENCES_LOAD: RemoteOperationBranch = {
   when: 'an older host without the narrow read',
   requires: [{ capability: 'settingsScope', oneOf: ['full'] }],
@@ -79,11 +45,9 @@ const CATALOG_ROOT: RemoteOperationBranch = {
   when: 'the file root is a catalog root, not a host-local override',
   invoke: [C.fileTreeRoots],
 };
-/** A standalone chat's Work Entry, read from the computer's session snapshot. */
 const STANDALONE_TARGET: readonly RemoteIpcChannel[] = [
   C.desktopSessionSnapshot,
 ];
-/** A concrete model's provider, read from the computer's model registry. */
 const MODEL_PROVIDER: RemoteOperationBranch = {
   when: 'a concrete model: its provider comes from the model registry',
   invoke: [C.modelRegistryGet],
@@ -92,42 +56,24 @@ const CHAT_ATTACHMENTS_UNSUPPORTED: RemoteOperationBranch = {
   when: 'cloud attachments this client did not upload (Portal or cloud storage)',
   local: 'unsupported',
 };
-/**
- * Attachments this client uploaded to the computer (`upload.put`, a session
- * method behind the `uploadFile` port): sent as the host paths they stand for.
- */
 const CHAT_ATTACHMENTS_UPLOADED: RemoteOperationBranch = {
   when: 'attachments this client uploaded: sent as their computer paths',
   requires: ['chatAttachments'],
   local: 'answer',
 };
-/**
- * The deferred plugin policy (`deferredToolsAllowed`) patched with the plugin
- * selections. The base selection stays usable without the capability.
- */
 const DEFERRED_PLUGIN_POLICY: RemoteOperationBranch = {
   when: 'the deferred plugin policy patched with the selections',
   requires: ['deferredPluginPolicy'],
   invoke: [C.chatCommand],
 };
-/** The Orchestrator's sentinel workspace on the computer. */
 const ORCHESTRATOR_ENTRY: RemoteOperationBranch = {
   when: 'a chat whose Work Entry the caller did not name: found among the Orchestrator Work Entries',
   invoke: [C.workEntriesList, C.chatGetState],
 };
-/**
- * The same lookup reaching a Bot's Primary scope, the Orchestrator's included
- * (BOTS-20): only on a host that announces Bots and lists that Primary.
- */
 const BOT_PRIMARY_ENTRY: RemoteOperationBranch = {
   when: "a chat in a Bot's Primary scope on a host that announces Bots: the visible Bots, then that scope",
   invoke: [C.botsList, C.chatGetState],
 };
-/**
- * The Orchestrator's question surface: the computer delivers ask-user
- * questions to the controller's App Advisor surface, which the client
- * declares ready before listening; answers go back on the same surface.
- */
 const ORCHESTRATOR_QUESTIONS: readonly RemoteIpcChannel[] = [
   C.appAdvisorWindowRendererReady,
 ];
@@ -137,8 +83,6 @@ const ORCHESTRATOR_QUESTION_PUSHES: readonly RemoteIpcChannel[] = [
 ];
 
 export const REMOTE_QUERY_CHANNELS = {
-  // A failed turn's Retry, checked against fresh reads of the chat's runtime
-  // and its newest transcript pages (paged back to a fixed bound).
   'chat.checkFailedTurnRetry': {
     requires: ['chatFailureRetry'],
     invoke: [C.chatGetState, C.chatGetTranscriptPage],
@@ -190,25 +134,20 @@ export const REMOTE_QUERY_CHANNELS = {
   'file.roots': { invoke: [C.fileTreeRoots] },
   'file.directory': { invoke: [C.fileTreeDirectory] },
   'chat.history': { invoke: [C.chatGetTranscriptPage] },
-  // One byte range of a chat visual, checked on the computer (CAN-7432).
   'chat.readVisual': {
     requires: ['chatVisuals'],
     invoke: [C.chatReadVisual],
   },
   'plan.get': { invoke: [C.trackedPlansGet] },
   'chat.getTabSettings': { local: 'answer' },
-  // The cloud slash inventory (CAN-6111); a computer has none to serve.
   'catalog.invocables.list': { local: 'unsupported' },
   'workspace.claudeMd.get': { invoke: [C.workspaceLoadClaudeMd] },
   'workspace.scripts.get': { invoke: [C.workspaceReadScripts] },
-  // The settings Portal's Orchestrator settings get serves.
   'appAdvisor.settings.get': { invoke: [C.appAdvisorSettingsView] },
-  // A worktree's panel rows, as Portal's worktree snapshot carries them.
   'worktree.activity': {
     requires: ['worktreeActivityRows'],
     invoke: [C.worktreeActivityEntities],
   },
-  // Every Orchestrator Work Entry's tabs, as mobile reads them.
   'appAdvisor.chats': {
     requires: ['appAdvisorChats'],
     invoke: [C.workEntriesList],
@@ -260,6 +199,14 @@ export const REMOTE_QUERY_CHANNELS = {
     requires: ['referencePreviews'],
     invoke: [C.referencePreviewLinearIssue],
   },
+  'referencePreview.issue': {
+    requires: ['referencePreviews'],
+    invoke: [C.referencePreviewIssue],
+  },
+  'referencePreview.issueKeys': {
+    requires: ['referencePreviews'],
+    invoke: [C.referencePreviewIssueKeys],
+  },
   'referencePreview.githubScope': {
     requires: ['referencePreviews'],
     invoke: [C.referencePreviewGitHubScope],
@@ -304,11 +251,9 @@ export const REMOTE_QUERY_CHANNELS = {
       },
     ],
   },
-  // Read-only host operations serving what Portal's executor serves.
   'editor.slashCommands': { invoke: [C.editorListSlashCommands] },
   'editor.invocables': { invoke: [C.editorListInvocables] },
   'editor.pluginCatalog': { invoke: [C.pluginCatalogList] },
-  // The worktree-scoped pipeline reads Portal's pipeline commands run.
   'pipeline.get': { invoke: [C.pipelinesGetForWorktree] },
   'pipeline.executions': { invoke: [C.pipelinesListWorktreeExecutions] },
   'pipeline.execution': {
@@ -320,26 +265,19 @@ export const REMOTE_QUERY_CHANNELS = {
       { when: 'no worktree target', local: 'unsupported' },
     ],
   },
-  // The archive overview Portal's archived list served (CAN-5986).
   'workEntries.archived': {
     requires: ['archivedWorkEntries'],
     invoke: [C.workEntriesListArchived],
   },
-  // The computer's Add project clones, in memory (CAN-7433).
   'cloneJobs.list': { requires: ['cloneJobs'], invoke: [C.cloneJobsList] },
-  // The installed-item status snapshot (CAN-7442). No argument reads the
-  // host's scope; a single `{ context }` reads that scope (CAN-7860).
   'installedItems.listStatus': {
     requires: ['installedItemStatus'],
     invoke: [C.installedItemsListStatus],
   },
-  // The curated quota projection: no audit rows (CAN-7433).
   'providerUsage.get': {
     requires: ['providerQuotas'],
     invoke: [C.providerUsageLoad],
   },
-  // A remote URL against the computer's cached catalog; the host accepts
-  // exactly `{ remoteUrl }` from a browser (CAN-7433).
   'orgProjects.findRepositoryOwner': {
     invoke: [C.orgProjectsFindRepositoryOwner],
   },
@@ -354,15 +292,12 @@ export const REMOTE_COMMAND_CHANNELS = {
     requires: ['providerQuotas'],
     invoke: [C.providerUsageRefresh],
   },
-  // A probing registry read; the host re-projects its catalogs afterwards.
   'models.refresh': { invoke: [C.modelRegistryGet] },
   'cloneJobs.cancel': { requires: ['cloneJobs'], invoke: [C.cloneJobsCancel] },
   'cloneJobs.dismiss': {
     requires: ['cloneJobs'],
     invoke: [C.cloneJobsDismiss],
   },
-  // Installed-item changes and plugin installs (CAN-7442). An install sends
-  // no source URL; the host installs from the source it has stored.
   'installedItems.setStatus': {
     requires: ['installedItemStatus'],
     invoke: [C.installedItemsSetStatus],
@@ -479,7 +414,6 @@ export const REMOTE_COMMAND_CHANNELS = {
   'workspace.update': {
     invoke: [C.workspaceUpdateMetadata, C.desktopSessionSnapshotInvalidate],
   },
-  // A code project's deletion retention days (CAN-7438).
   'workspace.setArchiveRetention': {
     requires: ['workspaceArchiveRetention'],
     invoke: [
@@ -581,7 +515,6 @@ export const REMOTE_COMMAND_CHANNELS = {
     requires: [WORKSPACE_SETTINGS],
     invoke: [C.workspaceMergeScripts, C.desktopSessionSnapshotInvalidate],
   },
-  // Saved as Portal's Orchestrator settings save applies the patch.
   'appAdvisor.settings.save': { invoke: [C.appAdvisorSettingsPatch] },
   'script.run': { invoke: [C.scriptRun] },
   'script.cancel': { invoke: [C.scriptStop] },
@@ -693,8 +626,6 @@ export const REMOTE_COMMAND_CHANNELS = {
     requires: ['claudeModAdmission'],
     invoke: [C.claudeModsUpdate],
   },
-  // Worktree chats: the desktop chat command envelope, as the renderer and
-  // Portal's executor dispatch them.
   'chat.send': {
     invoke: [C.chatCommand],
     branches: [
@@ -709,8 +640,6 @@ export const REMOTE_COMMAND_CHANNELS = {
   'chat.cancel': {
     branches: [
       { when: 'stopping the current turn', invoke: [C.chatCancel] },
-      // No server holds a first message on a direct connection: the computer
-      // already has it, so Stop stops that turn and Dismiss has nothing left.
       {
         when: 'withdrawing the first message (Stop): its turn on the computer stops',
         invoke: [C.chatCancel],
@@ -722,9 +651,6 @@ export const REMOTE_COMMAND_CHANNELS = {
     ],
   },
   'chat.cancelTurn': { invoke: [C.chatCancel] },
-  // A Claude/Codex/Ollama plan exit approved as desktop does: the chat
-  // decision (`chat.patch_tab_settings`), the tracked plan's review, then the
-  // implementation send. An early refusal reads only.
   'chat.resolvePlanExit': {
     requires: ['planProposalReview'],
     invoke: [C.chatGetState],
@@ -735,7 +661,6 @@ export const REMOTE_COMMAND_CHANNELS = {
       },
     ],
   },
-  // The failed turn re-sent (or `Continue`d) once the checks pass again.
   'chat.retryFailedTurn': {
     requires: ['chatFailureRetry'],
     invoke: [C.chatGetState, C.chatGetTranscriptPage],
@@ -760,7 +685,6 @@ export const REMOTE_COMMAND_CHANNELS = {
       },
     ],
   },
-  // The tab's transcript and runtime decide archive or discard, as on Portal.
   'chat.closeTab': {
     invoke: [C.chatGetState],
     branches: [{ when: 'the tab exists and is idle', invoke: [C.chatCommand] }],
@@ -797,7 +721,6 @@ export const REMOTE_COMMAND_CHANNELS = {
     invoke: [C.chatCommand],
     branches: [{ when: 'a standalone chat', invoke: STANDALONE_TARGET }],
   },
-  // Standalone (Cowork) chats: routed to their Work Entry.
   'standaloneChat.send': {
     invoke: [...STANDALONE_TARGET, C.chatCommand],
     branches: [
@@ -825,8 +748,6 @@ export const REMOTE_COMMAND_CHANNELS = {
     ],
   },
   'standaloneChat.cancel': { invoke: [...STANDALONE_TARGET, C.chatCancel] },
-  // A locked archive of the chat's Work Entry (CAN-7438); restore stays on
-  // the computer's Archived and deleted list.
   'standaloneChat.archive': {
     requires: ['standaloneChatArchive'],
     invoke: [
@@ -843,9 +764,6 @@ export const REMOTE_COMMAND_CHANNELS = {
     invoke: [...STANDALONE_TARGET, C.chatCommand],
     branches: [DEFERRED_PLUGIN_POLICY],
   },
-  // The Orchestrator: chats in the computer's Orchestrator Work Entries,
-  // sent and stopped as mobile does; questions answered on the controller's
-  // App Advisor surface, where the computer delivers them.
   'appAdvisor.send': {
     requires: ['appAdvisorChats'],
     invoke: [C.chatSendMessage],
@@ -899,8 +817,6 @@ export const REMOTE_COMMAND_CHANNELS = {
     requires: ['appAdvisorChats'],
     invoke: [C.appAdvisorToolResponse],
   },
-  // Resolved by the computer without writing; enabling the item for the chat
-  // is the plugin-selection patch Portal's executor commits.
   'editor.resolveInvocable': {
     invoke: [C.editorResolveInvocable],
     branches: [
@@ -924,21 +840,14 @@ export const REMOTE_COMMAND_CHANNELS = {
   },
   'pipeline.requestLog': { invoke: [C.pipelinesReadStepLog] },
   'pipeline.installCurated': { invoke: [C.pipelinesCuratedImport] },
-  // The run's log tail; its rows are read again with the worktree's.
   'script.requestLog': { invoke: [C.scriptReadRunLog] },
-  // One host operation applies the change to the latest worktree row, for
-  // one hook or every hook, as Portal's hook pause does.
   'hook.pause': { invoke: [C.hookChangePause] },
   'hook.resume': { invoke: [C.hookChangePause] },
   'plan.delete': { invoke: [C.trackedPlansDelete] },
   'summary.refresh': { invoke: [C.worktreeSummaryRefresh] },
   'watcher.delete': { invoke: [C.appAdvisorWatcherDelete] },
-  // `upload.put` is a session method, not an IPC channel: the host port.
   'chat.attachments.upload': { requires: ['chatAttachments'], local: 'port' },
-  // The computer's stored copy expires on its own: nothing to delete.
   'chat.attachments.delete': { local: 'answer' },
-  // `secret-request.settle` is a session method, never an IPC channel: the
-  // values go only to the host port, so no channel allowlist admits them.
   'chat.secretRequest.settle': { local: 'port' },
 } as const satisfies OperationTable;
 
@@ -984,15 +893,11 @@ export const REMOTE_EVENT_CHANNELS = {
     requires: ['installedItemStatus'],
     listen: [C.installedItemsChanged],
   },
-  // On the App Advisor surface: declared ready (so waiting questions are
-  // delivered again), questions and their withdrawals listened to, and any
-  // other renderer request refused at once, as mobile does.
   'appAdvisor.changed': {
     requires: ['appAdvisorChats'],
     invoke: [...ORCHESTRATOR_QUESTIONS, C.appAdvisorToolResponse],
     listen: ORCHESTRATOR_QUESTION_PUSHES,
   },
-  // The pushes the desktop's own panels refresh on; the client re-reads.
   'worktree.activityChanged': {
     requires: ['worktreeActivityRows'],
     listen: [
@@ -1008,14 +913,6 @@ export const REMOTE_EVENT_CHANNELS = {
   },
 } as const satisfies OperationTable;
 
-/**
- * Optional `CanopyClient` members the adapter serves over the transport.
- * `harnessSetup` is served only under its capability (gap 1 of CAN-6718).
- * Port-owned members (settings, feedback, marketplace sources,
- * `openExternalUrl`) use no adapter channel. Transcript reads stay port-owned
- * on the desktop; a controller without that port reads delegate transcripts
- * over the narrow `chat:read-delegation-*` channels (CAN-7432).
- */
 export const REMOTE_MEMBER_CHANNELS = {
   archiveScheduleImpact: {
     branches: [
@@ -1025,39 +922,18 @@ export const REMOTE_MEMBER_CHANNELS = {
       },
     ],
   },
-  /**
-   * A chat's workflow run by the chat's ids (CAN-9286), for the chat's
-   * workflow card. Sent only to a host that announces
-   * `features.chatWorkflowRuns`.
-   */
   workflowRuns: {
     requires: ['chatWorkflowRuns'],
     invoke: [C.activityReadChatWorkflowRun],
   },
-  /**
-   * A workflow agent's transcript by the chat's ids, the run id and the
-   * agent's id (CAN-9286), for the workflow card's agent rows. Sent only to a
-   * host that announces `features.chatWorkflowAgentTranscripts`.
-   */
   workflowAgentTranscripts: {
     requires: ['chatWorkflowAgentTranscripts'],
     invoke: [C.activityReadChatWorkflowAgentTranscript],
   },
-  /**
-   * An agent's Slack interest terms and the removal of one (CAN-9847), for
-   * the agent's Slack tab. Sent only to a host that announces
-   * `features.slackInterestTerms`.
-   */
   slackInterestTerms: {
     requires: ['slackInterestTerms'],
     invoke: [C.slackInterestListTerms, C.slackInterestRemoveTerm],
   },
-  /**
-   * Voice calls over the phone's call protocol (CAN-8620): web Remote
-   * Control's voice mode signaling and the computer's call events. Served
-   * only under the `voiceCalls` capability, and sent only to a host that
-   * announces `features.voiceCall`.
-   */
   voiceCalls: {
     requires: ['voiceCalls'],
     invoke: [C.voiceCallSignal],
@@ -1074,12 +950,6 @@ export const REMOTE_MEMBER_CHANNELS = {
       },
     ],
   },
-  /**
-   * The computer's Bot registry (CAN-8299): the visible Bots, and Archive,
-   * Unarchive and the running archive's steps of a custom Bot. Gated at call
-   * time by the host's hello (`features.bots`, `features.botsArchive`), not
-   * by a capability: the client is created before its session opens.
-   */
   bots: {
     invoke: [C.botsList],
     branches: [
@@ -1104,6 +974,14 @@ export const REMOTE_MEMBER_CHANNELS = {
         when: "a host that announces Bot work: a Bot's work record, read only",
         invoke: [C.botWorkRead],
       },
+      {
+        when: "a host that announces the Bot mode read: a Bot's mode in force, read only",
+        invoke: [C.botModeRead],
+      },
+      {
+        when: "a host that announces Bot login items: a Bot's needs-login items, with Mark done and Dismiss",
+        invoke: [C.botSignInsRead, C.botSignInsAnswer],
+      },
     ],
   },
   sharedMultiRepo: {
@@ -1117,14 +995,6 @@ export const REMOTE_MEMBER_CHANNELS = {
       C.orgProjectsSetupCancel,
     ],
   },
-  /**
-   * The computer's agent harness setup (gap 1 of CAN-6718): each managed
-   * runtime's status, connect, cancel, disconnect and progress, Claude's and
-   * Codex's sign-in status, the Codex device-code sign-in and the fixed
-   * sign-in commands' text stream. `codex-login:open-browser` and
-   * `auth-terminal:resize` are never used: the browser opens pages itself
-   * and reads the sign-in as text.
-   */
   harnessSetup: {
     requires: ['harnessSetup'],
     invoke: [
@@ -1173,10 +1043,8 @@ export type RemoteCommandOperation = keyof typeof REMOTE_COMMAND_CHANNELS;
 export type RemoteEventOperation = keyof typeof REMOTE_EVENT_CHANNELS;
 export type RemoteMemberOperation = keyof typeof REMOTE_MEMBER_CHANNELS;
 
-/** A capability set as the shared UI reads it (`CanopyCapabilities`). */
 export type RemoteCapabilityValues = Readonly<Record<string, unknown>>;
 
-/** True when `capabilities` meets every requirement. */
 export function meetsRemoteCapabilityRequirements(
   requirements: readonly RemoteCapabilityRequirement[] | undefined,
   capabilities: RemoteCapabilityValues,
@@ -1195,11 +1063,6 @@ export interface RemoteOperationChannelUse {
   readonly listen: ReadonlySet<RemoteIpcChannel>;
 }
 
-/**
- * Channels one entry can reach. Without `capabilities`, every branch counts
- * (the adapter's full reach); with them, gated operations and branches the
- * capabilities hide contribute nothing.
- */
 export function remoteOperationChannelUse(
   entry: RemoteOperationChannels,
   capabilities?: RemoteCapabilityValues,
@@ -1225,10 +1088,6 @@ export function remoteOperationChannelUse(
   return { invoke, listen };
 }
 
-/**
- * Operation names to include. Without a selection every operation counts;
- * with one, a kind it omits contributes nothing.
- */
 export interface RemoteOperationSelection {
   readonly queries?: readonly RemoteQueryOperation[];
   readonly commands?: readonly RemoteCommandOperation[];
@@ -1247,11 +1106,6 @@ function selectedEntries<Table extends OperationTable>(
   });
 }
 
-/**
- * The sorted channels reachable from the selected operations under
- * `capabilities`: the basis for a controller allowlist. A channel appears
- * once, whether it is invoked, listened to, or both.
- */
 export function deriveRemoteIpcChannels(
   options: {
     readonly operations?: RemoteOperationSelection;

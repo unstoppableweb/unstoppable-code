@@ -21,20 +21,11 @@ import {
 import { DESKTOP_APP_FALLBACK_WEB_PATH } from '@/lib/smart-links/registry';
 
 interface JoinLiveCollaborationProps {
-  /** Brand deep-link scheme (`brand.internalName`), resolved per request host. */
   readonly scheme: string;
   readonly shareId: string;
-  /** Navigation seam for tests (jsdom cannot stub `window.location`). */
   readonly navigate?: DesktopLaunchNavigate;
 }
 
-/**
- * Opens the invite in the desktop app as the page loads, with Open in app
- * to try again. When the app evidently didn't open, the page says how to
- * get there; it stays put, since a browser's "Open app?" prompt can keep it
- * visible even when the app then opens. Live collaboration is desktop only
- * until the web can show a shared entry (CAN-10167).
- */
 export function JoinLiveCollaboration({
   scheme,
   shareId,
@@ -90,7 +81,6 @@ export function JoinLiveCollaboration({
           Open in app
         </Button>
       )}
-      {/* Mounted before the failure so the status region is announced. */}
       <div role="status" className="empty:hidden">
         {launchFailed && (
           <div

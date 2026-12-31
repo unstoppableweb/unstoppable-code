@@ -1,68 +1,31 @@
-/**
- * The "Bring your own subscriptions" blocks: the providers' marks on
- * blocks of an upright grid, in a strip under the section's head as wide
- * as the layout, sliding down one column at a time (Daniil, 2026-12-01 and
- * 2026-12-03). Ported from the home redesign lab's
- * `illustrations/reveal/RevealTitle.tsx` (its Columns path) and the band's
- * grid lines from `illustrations/raystyle/RayCanvas.tsx`.
- *
- * Plain DOM, loaded only when the section nears the viewport
- * (`./provider-blocks-alt.tsx`). Every few seconds one column of blocks
- * glides down one chess step (two cells) on the grid, eased. A block takes
- * a mark no other visible block carries, the least recently shown.
- * The clock runs only while the band is on screen and the tab is visible;
- * with reduced motion the blocks are placed once and never move.
- */
-
 export interface ProviderBlocksClasses {
   readonly tile: string;
   readonly body: string;
   readonly shape: string;
   readonly mark: string;
   readonly lines: string;
-  /** The provider's name under its mark, shown while the block is hovered. */
   readonly label: string;
 }
 
 export interface ProviderBlocksOptions {
-  /**
-   * The strip's box. The blocks run the layout's whole width, from its first
-   * line to its last, in rows that start on the box's own top, and the box
-   * is made `BAND_ROWS` blocks tall.
-   */
   readonly box: HTMLElement;
-  /** The landing grid row the blocks align to. */
   readonly grid: HTMLElement;
-  /** The section's title: the blocks are laid out again when it resizes. */
   readonly text: HTMLElement;
-  /** One element per provider, holding its mark, in the list's order. */
   readonly marks: readonly HTMLElement[];
   readonly classes: ProviderBlocksClasses;
   readonly reducedMotion: boolean;
 }
 
-/** A strip holds this many whole rows of blocks, and three tenths of a row
- * above and below them, fading out: 540 tall at the full width (Daniil,
- * 2026-12-03). */
 const BAND_ROWS = 3;
 const BAND_EDGE_ROWS = 0.3;
-/** How many equal blocks a strip has across. */
 const BAND_COLUMNS = 8;
-/** On a phone the band is four blocks across, so a block stays a block. */
 const BAND_COLUMNS_PHONE = 4;
 const BAND_PHONE_BELOW = 720;
 
-/** The grid's angle: upright (Daniil, 2026-12-03: "let's try 0 angle
- * here"; it was a 15° ray grid). */
 const ANGLE = 0;
 const T = Math.tan(ANGLE);
-/** One column's move takes MOVE_SECONDS; a column moves every STEP_SECONDS. */
 const MOVE_SECONDS = 2;
 const STEP_SECONDS = 4;
-/** The grid lines are the calendar section's (Daniil, 2026-12-03): the
- * line colour, whole, a hairline wide; a strip's run this far past the
- * layout into the page's margin, clearing over that length, as the
- * calendar's hour lines do (its `--week-pad`). */
 const LINE_ALPHA = 1;
 const LINE_OVER_WIDE = 64;
 const LINE_OVER = 24;
@@ -82,23 +45,17 @@ function progress(seconds: number): number {
 }
 
 interface Geometry {
-  /** Page x of the blocks' grid origin, and a block's width. */
   readonly x0: number;
   readonly c: number;
-  /** A block's upright, c / cos of the angle (square before the shear), and its height. */
   readonly v: number;
   readonly h: number;
-  /** How many columns of blocks. */
   readonly n: number;
-  /** The box's page top, height and page left. */
   readonly top: number;
   readonly height: number;
   readonly left: number;
-  /** The column edges (page x), one more than the columns. */
   readonly edges: readonly number[];
 }
 
-/** A column's left edge (page x) and its width. */
 function columnLeft(g: Geometry, ci: number): number {
   return g.edges[ci] ?? g.x0 + ci * g.c;
 }
@@ -128,13 +85,8 @@ function measure(options: ProviderBlocksOptions): Geometry | null {
   const layoutX0 =
     rect.left + window.scrollX + (parseFloat(style.paddingLeft) || 0);
   const boxRect = box.getBoundingClientRect();
-  // Equal blocks from the layout's first line to its last, off its column
-  // lines (Daniil, 2026-12-03: "less columns but equal, no need to follow
-  // grid"): BAND_COLUMNS of them, each square.
   const across =
     window.innerWidth < BAND_PHONE_BELOW ? BAND_COLUMNS_PHONE : BAND_COLUMNS;
-  // The layout's content width: its box without its side padding (the
-  // phone layout has gutters, so columns times pitch would overshoot).
   const width =
     (rect.width -
       (parseFloat(style.paddingLeft) || 0) -
@@ -144,9 +96,6 @@ function measure(options: ProviderBlocksOptions): Geometry | null {
     { length: across + 1 },
     (_, ci) => layoutX0 + ci * width,
   );
-  // Whole pixels, across and down, so a block's own hairlines (its top
-  // and bottom borders, in the sheet) and the canvas's uprights are crisp
-  // and meet.
   const edges = exact.map(Math.round);
   const row = Math.round(width);
   return {
@@ -155,7 +104,6 @@ function measure(options: ProviderBlocksOptions): Geometry | null {
     v: row,
     h: row,
     n: across,
-    // The rows count from half a block above the box's top.
     top: Math.round((1 - BAND_EDGE_ROWS) * row),
     height: Math.round((BAND_ROWS + 2 * BAND_EDGE_ROWS) * row),
     left: boxRect.left + window.scrollX,
@@ -163,7 +111,6 @@ function measure(options: ProviderBlocksOptions): Geometry | null {
   };
 }
 
-/** The band's grid lines around the blocks, on a canvas the box holds. */
 function drawLines(canvas: HTMLCanvasElement, g: Geometry, ink: string): void {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const w = canvas.clientWidth;
@@ -176,11 +123,9 @@ function drawLines(canvas: HTMLCanvasElement, g: Geometry, ink: string): void {
   context.clearRect(0, 0, w, h);
   context.lineWidth = 1 / dpr;
   context.strokeStyle = ink;
-  // The mask is the page's solid ink; the line colour is see-through.
   const solid = getComputedStyle(canvas.parentElement ?? canvas).color;
   context.globalAlpha = LINE_ALPHA;
   context.beginPath();
-  // x relative to the blocks' grid origin; y relative to the page's top.
   const px = g.left - g.x0;
   const py = g.top;
   const upright = (pageX: number): void => {
@@ -189,17 +134,12 @@ function drawLines(canvas: HTMLCanvasElement, g: Geometry, ink: string): void {
     context.lineTo(x, h);
   };
   for (const edge of g.edges) upright(edge);
-  // Diagonals: page y = j·v − grid x·tan.
   const j0 = Math.floor((py + px * T) / g.v) - 1;
   const j1 = Math.ceil((py + h + (px + w) * T) / g.v) + 1;
   for (let j = j0; j <= j1; j++) {
-    // On the device's pixels, so a line is one crisp pixel, not two faint ones.
     const snap = (y: number): number =>
       T === 0 ? Math.round(y * dpr) / dpr + 0.5 / dpr : y;
     const y = snap(j * g.v - px * T - py);
-    // The row lines are the blocks' borders, which move with them (Daniil,
-    // 2026-12-03); the canvas has only their ends, out in the page's margin
-    // on each side.
     const first = g.edges[0] ?? g.x0;
     const last = g.edges[g.edges.length - 1] ?? first;
     context.moveTo(0, y);
@@ -208,14 +148,11 @@ function drawLines(canvas: HTMLCanvasElement, g: Geometry, ink: string): void {
     context.lineTo(w, y);
   }
   context.stroke();
-  // Only around the blocks: in over the page's margin left of them and out
-  // over the margin right of them.
   const over =
     window.innerWidth >= LINE_OVER_WIDE_FROM ? LINE_OVER_WIDE : LINE_OVER;
   const a = columnLeft(g, 0) - over - g.left;
   const b = columnLeft(g, g.n - 1) + columnWidth(g, g.n - 1) + over - g.left;
   const across = `linear-gradient(to right, transparent ${String(a)}px, ${solid} ${String(a + over)}px, ${solid} ${String(b - over)}px, transparent ${String(b)}px)`;
-  // The strip fades at its top and bottom edges in its sheet.
   canvas.style.maskImage = across;
   canvas.style.maskComposite = 'intersect';
 }
@@ -243,16 +180,12 @@ function makeTile(classes: ProviderBlocksClasses): HTMLElement {
 function sizeTile(tile: HTMLElement, g: Geometry, width: number): void {
   tile.style.width = `${String(width)}px`;
   tile.style.height = `${String(g.h)}px`;
-  // The mark lies on the block like print on an isometric cube's side: its
-  // horizontal axis turns up the lane at its true length, the vertical
-  // stays upright.
   tile.style.setProperty(
     '--pb-face',
     `matrix(${Math.cos(ANGLE).toFixed(4)}, ${(-Math.sin(ANGLE)).toFixed(4)}, 0, 1, 0, 0)`,
   );
   tile.style.setProperty('--pb-climb', `${String(g.c * T)}px`);
   tile.style.setProperty('--pb-tan', T.toFixed(4));
-  // 36% of the block's width (Daniil, 2026-12-01).
   tile.style.setProperty('--pb-mark', `${String(Math.round(g.c * 0.36))}px`);
   const svg = tile.querySelector('svg');
   svg?.setAttribute('viewBox', `0 0 ${String(width)} ${String(g.h)}`);
@@ -264,7 +197,6 @@ function sizeTile(tile: HTMLElement, g: Geometry, width: number): void {
     );
 }
 
-/** Starts the blocks in `options.box`; returns the cleanup. */
 export function mountProviderBlocks(
   options: ProviderBlocksOptions,
 ): () => void {
@@ -276,12 +208,10 @@ export function mountProviderBlocks(
   canvas.setAttribute('aria-hidden', 'true');
   const layer = document.createElement('div');
   box.append(canvas, layer);
-  // The line colour, resolved through the canvas's own colour.
   canvas.style.color = 'var(--line-primary)';
   const ink = getComputedStyle(canvas).color;
 
   let geometry: Geometry | null = null;
-  /** Per column, the tiles not showing a block. */
   let free: HTMLElement[][] = [];
   const bound = new Map<string, HTMLElement>();
   const assigned = new Map<string, number>();
@@ -289,9 +219,7 @@ export function mountProviderBlocks(
   let showCount = 0;
   const shownLogo = new Map<HTMLElement, number>();
   const lastTop = new Map<HTMLElement, number>();
-  /** Tiles that took a block this frame: they fade from the next one on. */
   const fresh = new Set<HTMLElement>();
-  /** Enough tiles per column to span the band, two cells apart. */
   let perColumn = 0;
 
   const layout = (): void => {
@@ -340,7 +268,6 @@ export function mountProviderBlocks(
     const ncol = g.n;
     const slot = Math.floor(seconds / STEP_SECONDS);
     const tl = seconds - slot * STEP_SECONDS;
-    // A scattered order: every third column, when the count allows.
     const stride = ncol > 2 && ncol % 3 !== 0 ? 3 : 1;
     const moving = (slot * stride) % ncol;
     const live = new Set<string>();
@@ -349,13 +276,11 @@ export function mountProviderBlocks(
       const spare = free[ci];
       if (!spare) continue;
       const k = ci;
-      // The slot in the cycle where this column moves: stride·s ≡ ci (mod ncol).
       let pos = 0;
       while (pos < ncol && (pos * stride) % ncol !== ci) pos++;
       const done = Math.max(0, Math.floor((slot - pos + ncol - 1) / ncol));
       const isMoving = moving === ci;
       const parity = ((k % 2) + 2) % 2;
-      // Block top (page y) at lane j: j·v − (k+1)·c·tan.
       const lift = (k + 1) * g.c * T;
       const jLo = Math.floor((g.top + lift - g.h) / g.v);
       const pr = isMoving ? progress(tl) : 0;
@@ -373,7 +298,6 @@ export function mountProviderBlocks(
           if (!tile) continue;
           bound.set(key, tile);
           tile.dataset.column = String(ci);
-          // A block that has just appeared takes its state at once.
           tile.style.setProperty('--pb-tr', '0s');
           fresh.add(tile);
           tile.style.visibility = '';
@@ -383,8 +307,6 @@ export function mountProviderBlocks(
           tile.style.top = `${String(y)}px`;
           lastTop.set(tile, y);
         }
-        // The part rows at the strip's top and bottom are dimmed by the
-        // strip's own fade, in its sheet.
         shown.push({ tile, ci, q, j });
       }
     }
@@ -395,9 +317,6 @@ export function mountProviderBlocks(
       assigned.delete(key);
       free[Number(tile.dataset.column)]?.push(tile);
     }
-    // No duplicates on screen (Daniil, 2026-12-01): a block takes its mark
-    // when it first shows, never one another visible block carries, and of
-    // those the one shown least recently.
     const order = [...shown].sort((a, b) => a.j - b.j);
     for (const block of order) {
       const key = `${String(block.ci)}:${String(block.q)}`;
@@ -430,7 +349,6 @@ export function mountProviderBlocks(
     raf = 0;
     if (last) clock += Math.min(0.064, (now - last) / 1000);
     last = now;
-    // Blocks bound last frame fade from now on.
     for (const tile of fresh) tile.style.removeProperty('--pb-tr');
     fresh.clear();
     place(clock);

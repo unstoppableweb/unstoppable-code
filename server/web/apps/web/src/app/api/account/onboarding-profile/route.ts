@@ -29,8 +29,6 @@ export const PATCH = accountRoute(
     const parsed = parseOnboardingProfileUpdate(body);
     if (!parsed) return jsonError(400, UPDATE_ERROR);
 
-    // Authorization: writes always target the session user; the body cannot
-    // name a different one.
     const updated = await updateOnboardingProfile(authResult.user.id, parsed);
     return Response.json(updated);
   },

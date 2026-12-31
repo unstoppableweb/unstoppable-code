@@ -25,7 +25,6 @@ import {
   type SlackInstallStatus,
 } from '@/lib/slack/app-install';
 import { readSlackInstallConfig } from '@/lib/slack/config';
-// The copy module directly: the package index is a client module.
 import { SLACK_MENTION } from '@canopy/ui-app/settings/slack/slack-link-copy';
 
 export async function generateMetadata(): Promise<Metadata> {
@@ -43,12 +42,6 @@ export async function generateMetadata(): Promise<Metadata> {
 
 type NoticeIntent = 'positive' | 'neutral' | 'attention';
 
-/**
- * Each result's notice, above the steps. `attention`, not `destructive`: none
- * of these is an application error, and a destructive notice reports itself
- * as one. No dismiss: the page is server-rendered and the status lives in the
- * URL.
- */
 function statusNotice(
   status: SlackInstallStatus,
   productName: string,
@@ -75,8 +68,6 @@ function statusNotice(
         text: 'The install took too long. Try again.',
       };
     case 'forwarded':
-      // Only the team's own workspace (CAN-7905) can reach this: production
-      // forwards its events to staging and refuses to install it here.
       return {
         intent: 'attention',
         text: `This Slack workspace uses the staging ${productName} app. Add it from staging instead.`,
@@ -94,39 +85,11 @@ function readStatus(value: unknown): SlackInstallStatus | null {
     : null;
 }
 
-/**
- * What the app does, one item per behavior, so a later behavior (replying in
- * the thread, CAN-7832) adds one line. Direct messages (CAN-8124) name the
- * paid-plan limit because Slack shows the agent view only on paid plans; the
- * DM itself works on any plan.
- */
 const WHAT_IT_DOES: readonly string[] = [
   `Mention ${SLACK_MENTION} in a channel, and your agents on your own computer answer in the thread.`,
   `You can also message ${SLACK_MENTION} directly and get the answer in a thread under your message. Slack's agent view needs a paid Slack plan.`,
 ];
 
-/**
- * Public "Add to Slack" lander. Add to Slack goes to the start route
- * (`/api/slack/install`), which signs `state`, sets the nonce cookie and
- * redirects to Slack; `/slack/callback` returns here with `?status=`. Each of
- * the five results (`installed`, `cancelled`, `failed`, `expired`,
- * `forwarded`) shows one shared `Notice` above the steps; an unknown value
- * shows none. 404s until `SLACK_APP_INSTALL_URL` and `SLACK_APP_CLIENT_SECRET`
- * are both set.
- *
- * Two numbered step cards (CAN-7606, CAN-7689): add the app to the workspace
- * (once per workspace, through an admin when Slack requires approval), then
- * each person connects their own Slack account (`/slack/connect`, which signs
- * in first when needed). Connect is always offered, for people whose
- * workspace already has the app; once the install succeeds, Add to Slack
- * shows a check and is disabled, and Connect leads. Every other result leaves
- * Add to Slack enabled for a retry.
- *
- * A brand with a marketing surface (Unstoppable Code) gets the public
- * marketing shell the blog and download use; any other brand keeps the
- * plain site header and glyph backdrop, as `/download` does. Both render the
- * same content block.
- */
 export default async function SlackPage({
   searchParams,
 }: {
@@ -138,8 +101,6 @@ export default async function SlackPage({
     getRequestOrigin(),
   ]);
   if (readSlackInstallConfig() === null) notFound();
-  // The start route, on the callback's host; it signs `state` and sets the
-  // nonce cookie before sending the visitor to Slack (CAN-7689).
   const installUrl = slackInstallStartUrl(origin, origin.origin);
   const productName = brand.web.title || brand.displayName;
   const status = readStatus(params.status);
@@ -157,12 +118,10 @@ export default async function SlackPage({
   ) : (
     <Button
       href={installUrl}
-      // Neutral surface: the multicolor Slack mark loses its green on the accent fill.
       variant="secondary"
       size="lg"
       iconGap="roomy"
       target={undefined}
-      // A plain anchor, never prefetched: following it starts an install.
       rel="nofollow"
     >
       <span className="flex size-5 [&>svg]:size-full">
@@ -177,7 +136,6 @@ export default async function SlackPage({
   const lander = (
     <div className={styles.content}>
       {notice === null ? null : (
-        // `Notice` is the live region (`role="status"`) that announces it.
         <div
           className={styles.status}
           data-testid="slack-lander-status"

@@ -2,14 +2,15 @@ import type {
   SharedArtifactFailure,
   SharedArtifactLoad,
 } from '@canopy/app-state/shared-artifacts';
-import type { SharedArtifact } from '@canopy/protocol/canopy-core';
+import type {
+  AnySharedArtifact,
+  SharedArtifact,
+} from '@canopy/protocol/canopy-core';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
-import type { SharedArtifactViewer } from './shared-artifacts-host';
-
-/**
- * Pure derivations for the shared artifact viewer (CAN-8017). The server
- * computes `permissions`; nothing here re-derives policy.
- */
+import type {
+  SharedArtifactViewer,
+  SharedArtifactsHost,
+} from './shared-artifacts-host';
 
 export type SharedArtifactViewerState =
   | { readonly status: 'unavailable' }
@@ -21,10 +22,6 @@ export type SharedArtifactViewerState =
   | { readonly status: 'takenDown'; readonly artifact: SharedArtifact }
   | { readonly status: 'ready'; readonly artifact: SharedArtifact };
 
-/**
- * The viewer state, first match wins: unavailable, unshared, loading, sign
- * in, no access, error, taken down, ready.
- */
 export function deriveSharedArtifactViewerState(input: {
   readonly view: boolean;
   readonly hasClient: boolean;
@@ -42,7 +39,6 @@ export function deriveSharedArtifactViewerState(input: {
   if (load.status === 'unshared') return { status: 'unshared' };
   if (load.status === 'loading') return { status: 'loading' };
   if (load.status === 'failed') {
-    // A session that expired after page load reads as signed out (CAN-8018).
     if (load.failure.kind === 'unauthenticated') return { status: 'signIn' };
     if (load.failure.kind === 'not_found')
       return { status: input.signedIn ? 'noAccess' : 'signIn' };
@@ -53,7 +49,6 @@ export function deriveSharedArtifactViewerState(input: {
   return { status: 'ready', artifact };
 }
 
-/** Effective public access: the author's choice, the setting, no takedown. */
 export function isSharedArtifactEffectivelyPublic(
   artifact: Pick<
     SharedArtifact,
@@ -67,14 +62,12 @@ export function isSharedArtifactEffectivelyPublic(
   );
 }
 
-/** The author turned the link on but the setting pauses it. */
 export function isSharedArtifactPublicLinkPaused(
   artifact: Pick<SharedArtifact, 'public' | 'publicSharingAllowed'>,
 ): boolean {
   return artifact.public.enabled && !artifact.publicSharingAllowed;
 }
 
-/** The paused notice shows only to someone who can act on the link. */
 export function showsSharedArtifactPausedNotice(
   artifact: Pick<
     SharedArtifact,
@@ -87,13 +80,6 @@ export function showsSharedArtifactPausedNotice(
   );
 }
 
-/**
- * Whether the viewer is outside the owner's audience: signed out, not a
- * member of the owning organization (or the team's organization), or not
- * the owning person. Anything unclassifiable counts as outside, so a gap
- * shows the banner and hides the name. A display rule from explicit account
- * facts, not authorization.
- */
 export function isOutsideSharedArtifactAudience(
   owner: SharedArtifact['owner'] | null | undefined,
   viewer: SharedArtifactViewer,
@@ -111,7 +97,6 @@ export function isOutsideSharedArtifactAudience(
   }
 }
 
-/** Whether the caller can open the share controls at all. */
 export function canManageSharedArtifact(
   artifact: Pick<SharedArtifact, 'permissions'>,
 ): boolean {
@@ -123,14 +108,23 @@ export function canManageSharedArtifact(
   );
 }
 
-/** Report is for callers who don't edit the artifact. */
+export function canRenameSharedArtifact(
+  host: Pick<SharedArtifactsHost, 'capabilities'>,
+  artifact: Pick<AnySharedArtifact, 'permissions' | 'takedown'>,
+): boolean {
+  return (
+    host.capabilities.rename === true &&
+    artifact.takedown === null &&
+    artifact.permissions.canEdit
+  );
+}
+
 export function canReportSharedArtifact(
   artifact: Pick<SharedArtifact, 'permissions'>,
 ): boolean {
   return !artifact.permissions.canEdit;
 }
 
-/** An idempotency key for one committed user action. */
 export function newSharedArtifactIdempotencyKey(): string {
   const cryptoApi = globalThis.crypto;
   if (typeof cryptoApi?.randomUUID === 'function')
@@ -138,7 +132,6 @@ export function newSharedArtifactIdempotencyKey(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 }
 
-/** A localized date and time for the "Last updated" line. */
 export function formatSharedArtifactTime(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return '';
@@ -148,14 +141,6 @@ export function formatSharedArtifactTime(iso: string): string {
   });
 }
 
-/**
- * The organization a draft's public link belongs to (CAN-8225): in org work,
- * that organization; in Personal work, or with no context known, null, and
- * the link stays the person's own. The work's owner decides first, then the
- * selected navigation context (docs/shared-resource-authorization.md,
- * "Organization decision sources"); nothing is inferred from memberships.
- * A Personal organization is Personal work.
- */
 export function sharedArtifactWorkOrganizationId(
   work: WorkspaceContext | undefined,
   navigation: WorkspaceContext | undefined,

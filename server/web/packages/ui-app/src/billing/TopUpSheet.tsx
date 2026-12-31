@@ -60,38 +60,19 @@ export interface TopUpSheetProps {
   readonly feePercent: number;
   readonly appName: string;
   readonly deepLinkScheme: string;
-  /** Omit for the personal wallet; present for an org credit pool. */
   orgId?: string;
-  /** Stripe publishable key, or `null` when Stripe is unconfigured. */
   publishableKey: string | null;
-  /** Mint a SetupIntent for the correct (account vs org) surface. */
   createSetupIntent: () => Promise<{ clientSecret: string }>;
-  /** Confirm the saved card for the correct (account vs org) surface. */
   confirmPaymentMethod: (
     setupIntentId: string,
   ) => Promise<PaymentMethodSummary>;
-  /**
-   * The owner's effective per-credit SALE price (USD), used to preview
-   * "you'll receive ~N credits". Omit when unknown; the dialog falls back to
-   * the free list price.
-   */
   creditPriceUsd?: number;
-  /** Prefix for test ids — `''` (account) or `'team-'` (org). */
   testIdPrefix?: string;
-  /**
-   * Why the dialog opened. It may preselect an amount and change the copy; it
-   * never submits a payment, which only the pay button does.
-   */
   intent?: BillingTopUpIntent;
-  /** The owner's model-library access, refetched. Unlock checkouts only. */
   fetchAccess?: () => Promise<ModelLibraryAccess | undefined>;
-  /** Bumped when something suggests the owner's state moved; a hint only. */
   refreshSignal?: number;
-  /** The server confirmed the payment: refresh the balance and ledger. */
   onPaid: () => void;
-  /** The refetched access answered `unlocked`. */
   onUnlocked?: () => void;
-  /** Payment, credits, and any requested library access are confirmed. */
   onComplete?: () => void;
   onClose: () => void;
 }
@@ -99,11 +80,6 @@ export interface TopUpSheetProps {
 const AMOUNT_CHIPS_USD: readonly number[] = [5, 20, 50, 100];
 const CUSTOM_AMOUNT = 'custom';
 
-/**
- * The amount segment that reads as chosen: a preset when the field holds a
- * valid preset, Custom when it holds anything else, and none for a preset
- * outside the allowed range.
- */
 function amountChoice(parsed: number, valid: boolean): string | null {
   if (!AMOUNT_CHIPS_USD.some((amount) => amount === parsed))
     return CUSTOM_AMOUNT;
@@ -118,13 +94,8 @@ const ACCESS_DELAYED_COPY =
   "Payment received. Access is taking longer than usual to update. You won't be charged again.";
 const PAID_COPY = 'Payment received.';
 
-// Shown in each breakdown value cell before the entered amount is valid. The
-// breakdown box renders unconditionally (with these placeholders) so the
-// dialog's height stays fixed as the amount crosses the valid/invalid
-// threshold — an appearing/disappearing box made the dialog jump while typing.
 const BREAKDOWN_PLACEHOLDER = '—';
 
-/** Free / no-plan list price, the fallback when no effective price is known. */
 const FREE_LIST_CREDIT_PRICE_USD = 0.6;
 
 function wait(ms: number): Promise<void> {
@@ -133,10 +104,6 @@ function wait(ms: number): Promise<void> {
   });
 }
 
-/**
- * One dialog's state and callbacks. Reopening the same account/owner restores
- * its unresolved payment identity; closing fences the abandoned callbacks.
- */
 function useTopUpCheckout({
   billing,
   contextKey,
@@ -200,7 +167,6 @@ function useTopUpCheckout({
       source,
     ],
   );
-  // One checkout for this dialog's life, with an owner-bound attempt journal.
   const [checkout] = useState(() => new TopUpCheckout(deps));
   useEffect(() => {
     checkout.setDeps(deps);
@@ -214,12 +180,6 @@ function useTopUpCheckout({
   return { checkout, state };
 }
 
-/**
- * The AI Credits checkout: the amount, the card when one is missing, and what
- * happened to the payment. Shared by the billing pages' Buy AI Credits button
- * and by the chat composer's model unlock, which differ only in the intent
- * they open it with.
- */
 export function TopUpSheet({
   billing,
   contextKey,
@@ -241,8 +201,6 @@ export function TopUpSheet({
   onClose,
 }: TopUpSheetProps): JSX.Element {
   const unlock = intent?.reason === 'unlock_models';
-  // A model id alone on a billing link has no consumer to apply it. Chat
-  // recovery supplies the callback; desktop supplies a correlated return.
   const canSelectModel =
     intent?.modelId !== undefined &&
     (onUnlocked !== undefined ||
@@ -267,7 +225,6 @@ export function TopUpSheet({
     if (refreshSignal !== undefined) checkout.refresh();
   }, [checkout, refreshSignal]);
 
-  // Completion includes the webhook's credit grant, separately from settlement.
   const settledPlainPurchase = !unlock && state.status === 'complete';
   useEffect(() => {
     if (settledPlainPurchase) onClose();
@@ -282,17 +239,10 @@ export function TopUpSheet({
     parsed >= AI_CREDIT_TOP_UP_MIN_USD &&
     parsed <= AI_CREDIT_TOP_UP_MAX_USD;
 
-  // Deterministic integer-cents breakdown, identical to the server's Stripe
-  // math (`computeTopUpChargeBreakdown`), so the displayed total matches the
-  // amount actually charged. Null until the entered base amount is valid.
   const breakdown = valid
     ? computeTopUpChargeBreakdown(Math.round(parsed * 100), feePercent)
     : null;
 
-  // Estimated credits granted. The grant lands on the pre-fee BASE amount at
-  // the owner's sale price, so preview off `breakdown.baseCents`, not the
-  // fee-inclusive total. Approximate ("~") because the authoritative grant
-  // happens on the Stripe webhook.
   const estimatedCredits =
     breakdown && creditPriceUsd > 0
       ? breakdown.baseCents / 100 / creditPriceUsd

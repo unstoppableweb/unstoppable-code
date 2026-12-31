@@ -1,12 +1,3 @@
-// ---------------------------------------------------------------------------
-// Cloud model preflight operations (CAN-6174, plan CP-26), served by the web
-// core only, behind the cloud pipelines rollout flag. They list the model
-// steps a cloud run can't run as written, with the cloud models the user may
-// confirm instead, and save confirmed choices per workflow and schedule
-// (`cloud-run-service.ts`). They are not cloud run operations
-// (`cloud-pipeline-runs.ts`): serving them never offers "Run on: Cloud".
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   CORE_PIPELINE_CLOUD_MODEL_INSTRUCTION_DEFINITIONS,

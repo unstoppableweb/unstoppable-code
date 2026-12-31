@@ -1,20 +1,3 @@
-// ---------------------------------------------------------------------------
-// Slack's account links, link attempts and connect intents on the channel
-// tables: the reads the resolver, Settings and the thread-context route make,
-// and the writes of the link flows.
-//
-// A Slack link is a `channel_account_links` row with `channel` `slack`,
-// `realm` `<install team>:<app>` and `external_user_id`
-// `<user team>:<user>` (`keys.ts`). The link commit applies Slack's own
-// rules, which are stricter than the channel table's partial indexes: one
-// active link per app, user team and user, across install teams, and one per
-// account and install team. No index holds those two rules; the link
-// commit's two advisory locks (`link/link-store.ts`) serialize every writer
-// that creates an active Slack link or changes the keys those rules use, so
-// the commit's read of the active links it supersedes stays true until it
-// commits.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import type { Prisma } from '../../../../generated/client';
 import { CHANNEL_LINK_EVALUATION_SELECT } from '@/lib/messaging-channels/core/link-evaluation';
@@ -59,11 +42,6 @@ import {
 } from './keys';
 import { retrySlackWrite } from './write';
 
-// ---------------------------------------------------------------------------
-// Reads
-// ---------------------------------------------------------------------------
-
-/** Everything a Slack link's evaluation reads, from `channel_account_links`. */
 export const CHANNEL_SLACK_LINK_SELECT = {
   ...CHANNEL_LINK_EVALUATION_SELECT,
   realmName: true,
@@ -73,10 +51,6 @@ type ChannelSlackLinkRow = Prisma.ChannelAccountLinkGetPayload<{
   select: typeof CHANNEL_SLACK_LINK_SELECT;
 }>;
 
-/**
- * A channel link row in the shape Slack's code reads, or null when it isn't
- * a well-formed Slack link (which the resolver then treats as no link).
- */
 export function slackLinkOfChannelRow(
   row: ChannelSlackLinkRow,
 ): SlackLinkForEvaluation | null {
@@ -101,7 +75,6 @@ export function slackLinkOfChannelRow(
   };
 }
 
-/** The resolver's read: the Slack user's active link, across install teams. */
 export async function loadActiveChannelSlackLink(key: {
   readonly appId: string;
   readonly userTeamId: string;
@@ -120,7 +93,6 @@ export async function loadActiveChannelSlackLink(key: {
   return row === null ? null : slackLinkOfChannelRow(row);
 }
 
-/** Settings' read: the account's active Slack links, newest first. */
 export async function readActiveChannelSlackLinks(
   userId: number,
 ): Promise<SlackLinkForEvaluation[]> {
@@ -136,7 +108,6 @@ export async function readActiveChannelSlackLinks(
   });
 }
 
-/** One Slack link by its `channel_account_links` id, ended or not. */
 export async function loadChannelSlackLinkById(
   id: number,
 ): Promise<(SlackLinkForEvaluation & { unlinkedAt: Date | null }) | null> {
@@ -150,7 +121,6 @@ export async function loadChannelSlackLinkById(
   return link === null ? null : { ...link, unlinkedAt: row.unlinkedAt };
 }
 
-/** The caller's active Slack link by its external id, with its connection. */
 export function findActiveChannelSlackLink(
   db: Pick<OAuthDb, 'channelAccountLink'>,
   userId: number,
@@ -178,11 +148,6 @@ export function findActiveChannelSlackLink(
   });
 }
 
-// ---------------------------------------------------------------------------
-// Writes
-// ---------------------------------------------------------------------------
-
-/** Points a Slack link at another computer. */
 export async function moveChannelSlackLinkInTx(
   tx: OAuthDb,
   linkId: number,
@@ -203,8 +168,6 @@ function channelLinkTx(tx: OAuthDb): SlackLinkTx {
       lockSlackAccountTeamKey(tx, userId, installTeamId),
     readFirstPartyClient: () => readSlackFirstPartyClient(tx),
     findActiveLinks: (keys) =>
-      // Slack's two rules: the Slack user across install teams, and the
-      // account in the install team whatever the app.
       tx.channelAccountLink.findMany({
         where: {
           channel: SLACK_CHANNEL,
@@ -257,10 +220,6 @@ function channelLinkTx(tx: OAuthDb): SlackLinkTx {
     },
   };
 }
-
-// ---------------------------------------------------------------------------
-// Attempts and intents
-// ---------------------------------------------------------------------------
 
 async function createChannelSlackLinkAttempt(
   tx: OAuthDb,
@@ -336,7 +295,6 @@ async function findChannelSlackLinkAttempt(
   };
 }
 
-/** A desktop Connect Slack intent, on the channel tables. */
 export async function mintChannelSlackConnectIntent(
   db: SlackConnectIntentDb,
   input: {
@@ -420,7 +378,6 @@ async function loadPrisma(): Promise<typeof import('@/lib/prisma').prisma> {
   return prisma;
 }
 
-/** Sign in with Slack's store on the channel tables. */
 export const CHANNEL_SLACK_LINK_STORE: SlackLinkStore = {
   createAttempt: async (attempt, now) => {
     const prisma = await loadPrisma();

@@ -1,6 +1,5 @@
 'use client';
 import { useEffect, useRef, type RefObject } from 'react';
-/** Decorative loops run only while visible, active and permitted by motion settings. */
 export function useMarketingDecorationVisibility<
   T extends HTMLElement | SVGElement,
 >(scope: 'self' | 'app-window' = 'self'): RefObject<T | null> {

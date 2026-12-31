@@ -13,10 +13,6 @@ interface RouteContext {
   params: Promise<{ projectId: string }>;
 }
 
-/**
- * Return a moved checkout's activity to Personal when the member moves the
- * project back (CAN-3418). Recovery, like detach.
- */
 export const POST = v1Route(
   'projects/[projectId]/activity-transfer/reverse',
   async (request: Request, context: RouteContext): Promise<Response> => {

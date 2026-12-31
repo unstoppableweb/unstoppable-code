@@ -30,6 +30,10 @@ import {
   validateLegacyMirror,
   type AiGatewayRow,
 } from '@/lib/model-gateway/gateways';
+import {
+  organizationBotModes,
+  type OrganizationBotModes,
+} from './organization-bot-modes';
 import { normalizeName } from './organization-name';
 import {
   assertNotPersonalOrganization,
@@ -48,7 +52,6 @@ import { normalizeModelGatewayBaseUrl } from '@canopy/protocol';
 import { DEFAULT_COWORK_WORKSPACE_NAME } from '@canopy/protocol/ui-labels';
 import {
   isBotModeAbove,
-  orgBotModePolicyFromConfig,
   parseBotMode,
   type BotMode,
 } from '@canopy/protocol/bots';
@@ -60,10 +63,6 @@ import {
   externalAgentAccessFromWire,
   type OrganizationExternalAgentAccessWire,
 } from '@/lib/oauth-server/organization-reach';
-// NOTE: `@/lib/billing/entitlements` imports back from this module
-// (`listOrganizationsForUser`). The cycle is function-level only — neither
-// module reads the other at module-init time — so it resolves fine under both
-// webpack and CJS/Jest.
 import { resolveOrgEntitlements } from '@/lib/billing/entitlements';
 import { loggerFor } from '@/lib/logger';
 import { prisma } from '@/lib/prisma';
@@ -116,13 +115,8 @@ export { TeamServiceError } from './team-permissions';
 
 const log = loggerFor('teams/team-service');
 
-/** Default usage-stats threshold when no `OrganizationConfig` row exists. */
 const DEFAULT_USAGE_STATS_MIN_ROLE: OrganizationRole = 'ADMIN';
 
-/**
- * Nothing configured when no `OrganizationConfig` row exists. Every scope is
- * `null` (unset ⇒ member's choice), NOT `false` (which now means prohibited).
- */
 const DEFAULT_ENFORCED_SYNC: EnforcedSyncScopes = {
   transcripts: null,
   plans: null,
@@ -130,9 +124,6 @@ const DEFAULT_ENFORCED_SYNC: EnforcedSyncScopes = {
   summaries: null,
 };
 
-// The scope → capability mapping and its coverage projection live in `./types`
-// so the browser bundle can reuse them; re-exported here because this module is
-// the server-side entry point every caller already imports from.
 export {
   canForceEnableUncoveredScopes,
   ENFORCE_SHARING_CAPABILITY_BY_SCOPE,
@@ -143,7 +134,6 @@ export {
   type EnforcementScopeCoverage,
 } from './types';
 
-/** Human label per scope, for plan-gate error messages. */
 const SCOPE_LABEL: Readonly<Record<EnforcedSyncScopeKey, string>> = {
   metadata: 'usage metadata',
   plans: 'plans',
@@ -151,17 +141,6 @@ const SCOPE_LABEL: Readonly<Record<EnforcedSyncScopeKey, string>> = {
   transcripts: 'transcripts',
 };
 
-/**
- * Resolve which data-sharing scopes the org's current plan covers.
- *
- * Coverage decides two different things at projection time (see
- * {@link buildOrgEnforcedSettings}): a scope the plan covers reads its stored
- * column literally, while one it does not is force-enabled — but only for an
- * org that still holds SOME enforcement capability. A fully lapsed org
- * (`source: 'none'`, `capabilities: []`) therefore enforces only its stored
- * PROHIBITIONS, so a ZDR customer whose card expires neither starts shipping
- * transcripts again nor has the whole catalogue forced on.
- */
 export async function resolveEnforcementCoverageForOrg(
   orgExternalId: string,
 ): Promise<EnforcementScopeCoverage> {
@@ -169,23 +148,6 @@ export async function resolveEnforcementCoverageForOrg(
   return enforcementCoverageFromCapabilities(entitlements.capabilities);
 }
 
-// The CAN-2311 org teams gate (`requireOrgTeamsCapability`) was removed with
-// the subscription tier system: every organization holds team features.
-
-/**
- * Resolve plan coverage for a whole SET of orgs at once, for callers that would
- * otherwise await {@link resolveEnforcementCoverageForOrg} inside a loop.
- *
- * `resolveOrgEntitlements` reads the org, its billing account, every
- * subscription, and the per-plan rows, and none of that is cached across calls.
- * Sequential awaits in a per-membership or per-invite loop therefore multiply a
- * heavy query by the row count on paths as hot as the desktop enforced-settings
- * probe (every client, at startup and every 20 minutes).
- *
- * The de-duplication is a per-call memo only: coverage must follow a
- * subscription change on the very next request, so nothing here outlives the
- * call.
- */
 export async function resolveEnforcementCoverageForOrgs(
   orgExternalIds: Iterable<string>,
 ): Promise<Map<string, EnforcementScopeCoverage>> {
@@ -199,10 +161,6 @@ export async function resolveEnforcementCoverageForOrgs(
   return new Map(resolved);
 }
 
-/**
- * Resolve the org's usage-stats min role, treating a missing config row as the
- * `ADMIN` default. Keyed on the internal org id resolved by `requireMembership`.
- */
 export async function resolveUsageStatsMinRole(
   orgInternalId: number,
   client: Pick<
@@ -217,11 +175,9 @@ export async function resolveUsageStatsMinRole(
   return config?.usageStatsMinRole ?? DEFAULT_USAGE_STATS_MIN_ROLE;
 }
 
-/** The org's stored outside-agent and data-sharing enforcement state. */
-export interface OrgEnforcedConfigState {
+export interface OrgEnforcedConfigState extends OrganizationBotModes {
   externalAgentAccess: OrganizationExternalAgentAccessWire;
   allowExternalContainerSharing: boolean;
-  /** Live share outside the organization (CAN-10166); on by default. */
   allowExternalLiveSharing: boolean;
   allowPublicArtifactSharing: boolean;
   enforceMemberDataSharing: boolean;
@@ -232,10 +188,6 @@ export interface OrgEnforcedConfigState {
   modelGatewayDisplayName?: string | null;
   modelGatewayRevision?: string;
   modelGatewayBaseUrl: string | null;
-  /**
-   * Present only when set, so it joins the gateway revision only then and
-   * revisions issued before it existed stay valid.
-   */
   modelGatewayKind?: AiGatewayKind;
   modelGatewayModels: ModelGatewayModel[];
   modelGatewayEnforced: boolean;
@@ -246,21 +198,8 @@ export interface OrgEnforcedConfigState {
   prohibitMemberSessionReplay: boolean;
   prohibitMemberActiveUseSignal: boolean;
   prohibitMemberFeatureFlagIdentity: boolean;
-  /** Bot modes (CAN-10152), validated at read time; `null` is not set. */
-  botDefaultMode: BotMode | null;
-  botMaxMode: BotMode | null;
 }
 
-/**
- * Resolve the org's stored outside-agent and data-sharing configuration,
- * treating a missing config row as nothing configured. Keyed on its internal id.
- *
- * Deliberately unfiltered by the org's billing plan: this read backs the admin
- * settings surface, which must keep showing an uncovered scope's stored value
- * (rendered read-only with an upgrade affordance). Plan coverage is applied at
- * projection time in {@link buildOrgEnforcedSettings}, never here, so a
- * downgrade followed by an upgrade restores the configuration intact.
- */
 export async function resolveOrgEnforcedConfig(
   orgInternalId: number,
   client: Pick<
@@ -321,11 +260,9 @@ export async function resolveOrgEnforcedConfig(
       prohibitMemberSessionReplay: false,
       prohibitMemberActiveUseSignal: false,
       prohibitMemberFeatureFlagIdentity: false,
-      botDefaultMode: null,
-      botMaxMode: null,
+      ...organizationBotModes(config),
     };
   }
-  const botModes = orgBotModePolicyFromConfig(config);
   return {
     externalAgentAccess:
       EXTERNAL_AGENT_ACCESS_TO_WIRE[config.externalAgentAccess ?? 'ALLOWED'],
@@ -360,15 +297,10 @@ export async function resolveOrgEnforcedConfig(
       config.prohibitMemberActiveUseSignal === true,
     prohibitMemberFeatureFlagIdentity:
       config.prohibitMemberFeatureFlagIdentity === true,
-    botDefaultMode: botModes.defaultMode,
-    botMaxMode: botModes.maxMode,
+    ...organizationBotModes(config),
   };
 }
 
-/**
- * Resolve just the org's stored per-scope configuration. Thin wrapper over
- * {@link resolveOrgEnforcedConfig}.
- */
 export async function resolveEnforcedSyncForOrg(
   orgInternalId: number,
 ): Promise<EnforcedSyncScopes> {
@@ -376,11 +308,6 @@ export async function resolveEnforcedSyncForOrg(
   return state.enforcedSync;
 }
 
-/**
- * Resolve the org's appearance/branding, treating a missing branding row as
- * all-null defaults. Keyed on the internal org id. The extensible appearance
- * read: future `themeName` / `colorMode` / `theme` fields resolve here too.
- */
 export async function resolveBrandingForOrg(
   orgInternalId: number,
 ): Promise<OrganizationBrandingDetail> {
@@ -391,7 +318,6 @@ export async function resolveBrandingForOrg(
   return { logoUrl: branding?.logoUrl ?? null };
 }
 
-/** A stored kind, only beside a URL and only one this server knows. */
 function storedGatewayKindField(config: {
   readonly modelGatewayBaseUrl: string | null;
   readonly modelGatewayKind?: string | null;
@@ -402,7 +328,6 @@ function storedGatewayKindField(config: {
   return kind ? { modelGatewayKind: kind } : {};
 }
 
-/** The subset of `OrganizationConfig` columns that drive enforced policies. */
 export interface OrgEnforcedConfigColumns {
   enforceMemberDataSharing: boolean;
   enforceMemberModelPolicy: boolean;
@@ -420,23 +345,15 @@ export interface OrgEnforcedConfigColumns {
   enforceSyncPlans: boolean | null;
   enforceSyncMetadata: boolean | null;
   enforceSyncSummaries: boolean | null;
-  // Optional so callers that predate the usage-data policy still type-check;
-  // absent reads as "not prohibited".
   prohibitMemberProductAnalytics?: boolean;
   prohibitMemberErrorReports?: boolean;
   prohibitMemberSessionReplay?: boolean;
   prohibitMemberActiveUseSignal?: boolean;
   prohibitMemberFeatureFlagIdentity?: boolean;
-  /** The config row's ID: keys a default gateway no row stores yet. */
   externalId?: string;
-  /**
-   * Every gateway, the default first (CAN-10011). Absent: the legacy columns
-   * alone describe the one gateway.
-   */
   aiGateways?: readonly AiGatewayRow[];
 }
 
-/** Prisma `select` for every column {@link buildOrgEnforcedSettings} reads. */
 export const ORG_ENFORCED_CONFIG_SELECT = {
   externalId: true,
   aiGateways: AI_GATEWAYS_INCLUDE,
@@ -463,11 +380,6 @@ export const ORG_ENFORCED_CONFIG_SELECT = {
   prohibitMemberFeatureFlagIdentity: true,
 } as const;
 
-/**
- * The organization's `model-gateway` policies: each gateway switched on, the
- * default first, while Offer to members is on. Without stored rows the legacy
- * columns describe the one gateway, as before gateway lists.
- */
 function organizationGatewayPolicies(
   columns: OrgEnforcedConfigColumns,
 ): ModelGatewayEnforcedPolicy[] {
@@ -509,63 +421,6 @@ function organizationGatewayPolicies(
     }));
 }
 
-/**
- * Map an org's typed config columns into the generic enforced-settings entry.
- * This columns → `TelemetrySyncEnforcedPolicy` mapping is the single
- * server-side place a new policy kind plugs in, and the only place plan
- * coverage is applied.
- *
- * Three-state reading, strictly: `=== true` ⇒ required, `=== false` ⇒
- * prohibited, `null` ⇒ neither map. A `!== true` test anywhere here would
- * silently prohibit every unset scope.
- *
- * - `enforceMemberDataSharing === false` — the master switch is off, so NOTHING
- *   is enforced and every scope column is inert. This is the contract stated by
- *   the schema comment ("no scope is enforced and every scope column below is
- *   inert"), by `EnforcedSyncScopes` in `./types` ("the effective state for
- *   every scope while `enforceMemberDataSharing` is false"), and by the admin
- *   card's own confirm copy ("Turning it off only hands the choice back").
- *
- *   Emitting requirements here — as an earlier revision did — broke that
- *   promise in the one direction the admin cannot recover from: an admin who
- *   switches enforcement off to hand the choice back keeps every member pinned
- *   and locked, while the card hides the scope list precisely because
- *   enforcement is off, so the stored requirement is invisible AND unclearable
- *   from the UI. The migration backfills the master switch to `true` for every
- *   org that was already requiring a scope, so no existing enforcement is
- *   dropped by honoring this.
- * - `enforceMemberDataSharing === true` — the configuration is exhaustive, so
- *   ALWAYS emit a policy (all-scopes-off is now full prohibition, not "nothing
- *   enforced") with `prohibitedScopes` alongside `scopes`.
- *
- * What the per-scope capability BUYS is the ability to turn a scope off. An
- * enforcing org whose plan does not cover a scope therefore gets that scope
- * force-enabled — required at `organization` visibility for every member —
- * rather than left to each member. That is the paywall: an org that wants
- * usage metadata to stop leaving its members' machines buys Enterprise, and an
- * org that wants transcripts/plans/summaries to stop buys Business.
- *
- * Three boundaries on that, all load-bearing:
- *
- * - Force-enablement applies only to an org that holds SOME enforcement
- *   capability (`canForceEnableUncoveredScopes`). The master switch is
- *   role-gated, not capability-gated, so without this a $0 org could pin all
- *   four scopes on for every member. See that function for the full reasoning.
- *
- * - A PROHIBITION always wins, covered or not. An org that blocked a scope
- *   while entitled keeps that block after a downgrade — rolling it back would
- *   resume uploading data the org explicitly said not to upload, which is not
- *   something a lapsed subscription may do. So an uncovered scope is
- *   force-enabled only when its column is not `false`.
- * - The MASTER SWITCH still gates everything. Force-enablement is part of the
- *   org's policy, so an org with `enforceMemberDataSharing === false` enforces
- *   nothing at all and every member keeps their own choice. Forcing a scope on
- *   for an org that has not opted into governing its members would reach past
- *   the policy this card describes.
- *
- * The stored columns are never mutated by a plan change, so re-upgrading
- * restores the admin's configuration intact.
- */
 export function buildOrgEnforcedSettings(
   orgExternalId: string,
   orgName: string,
@@ -603,13 +458,6 @@ export function buildOrgEnforcedSettings(
     };
     policies.push({ kind: 'telemetry-sync', scopes, prohibitedScopes });
   }
-  // Model policy is projected off the stored master switch ALONE — no coverage
-  // gate, unlike the telemetry scopes above. A model policy is a compliance
-  // boundary (which models may see this org's prompts), so an entitlement lapse
-  // mid-cycle must not silently start allowing models the org declared
-  // off-limits. The escape hatch lives on the write side instead: a non-entitled
-  // org may always RELAX or fully disable the policy — see
-  // {@link modelPolicyTightens}.
   if (columns.enforceMemberModelPolicy === true) {
     policies.push({
       kind: 'model-policy',
@@ -622,14 +470,10 @@ export function buildOrgEnforcedSettings(
     typeof columns.modelGatewayBaseUrl === 'string' &&
     Array.isArray(columns.modelGatewayModels)
   ) {
-    // One policy per gateway offered to members, the default first; older
-    // desktops take the first (CAN-10011).
     for (const gateway of organizationGatewayPolicies(columns)) {
       policies.push(gateway);
     }
   }
-  // Member usage data: no plan coverage and no master switch. Prohibitions
-  // only narrow, so the policy is emitted only when one flow is turned off.
   const usageDataProhibited = {
     productAnalytics: columns.prohibitMemberProductAnalytics === true,
     errorReports: columns.prohibitMemberErrorReports === true,
@@ -650,11 +494,6 @@ export function buildOrgEnforcedSettings(
   };
 }
 
-/**
- * Resolve the generic org-enforced policies for a user across every org they
- * belong to. Orgs (and policies) that enforce nothing are dropped, so an empty
- * array means "no enforcement".
- */
 export async function resolveEnforcedSettingsForUser(
   userId: number,
   client: Pick<Prisma.TransactionClient, 'organizationUser'> = prisma,
@@ -672,10 +511,6 @@ export async function resolveEnforcedSettingsForUser(
     },
   });
 
-  // Only orgs that actually configured something pay for a plan lookup: an
-  // unconfigured org projects to `null` under any coverage. The ones that do are
-  // resolved in ONE concurrent, de-duplicated batch rather than sequentially
-  // inside the loop below — see {@link resolveEnforcementCoverageForOrgs}.
   const coverageByOrg = await resolveEnforcementCoverageForOrgs(
     memberships
       .filter((membership) =>
@@ -702,7 +537,6 @@ export async function resolveEnforcedSettingsForUser(
   return result;
 }
 
-/** Resolve the policies attached to one organization for background work. */
 export async function resolveEnforcedSettingsForOrganization(
   organizationId: number,
 ): Promise<CanopyOrgEnforcedSettings[]> {
@@ -723,11 +557,6 @@ export async function resolveEnforcedSettingsForOrganization(
   return entry ? [entry] : [];
 }
 
-/**
- * True when the org has any scope opinion or the master switch on. Selects
- * which orgs need a plan-coverage lookup; the usage-data prohibitions are
- * projected without coverage, so they deliberately don't count here.
- */
 function hasAnyEnforcementConfigured(
   columns: OrgEnforcedConfigColumns | null | undefined,
 ): boolean {
@@ -745,13 +574,6 @@ function hasAnyEnforcementConfigured(
   );
 }
 
-/**
- * Scopes an organization prohibits for work it owns. The ingest and plan
- * services call this only after resolving the governing organization.
- *
- * Prohibitions are deliberately NOT filtered by the org's billing plan: a
- * lapsed subscription must not silently resume uploads the org blocked.
- */
 export interface ProhibitedTelemetryScopes {
   transcripts: boolean;
   plans: boolean;
@@ -759,7 +581,6 @@ export interface ProhibitedTelemetryScopes {
   summaries: boolean;
 }
 
-/** Nothing prohibited — the shape returned for an organization not enforcing. */
 export const NO_PROHIBITED_TELEMETRY_SCOPES: ProhibitedTelemetryScopes = {
   transcripts: false,
   plans: false,
@@ -767,7 +588,6 @@ export const NO_PROHIBITED_TELEMETRY_SCOPES: ProhibitedTelemetryScopes = {
   summaries: false,
 };
 
-/** One lean query for the ingest path, keyed by the governing organization. */
 export async function resolveProhibitedTelemetryScopesForOrganization(
   organizationId: number,
 ): Promise<ProhibitedTelemetryScopes> {
@@ -810,11 +630,6 @@ export interface ResolvedMembership {
   role: OrganizationRole;
 }
 
-/**
- * Authorize that `userId` belongs to the org identified by `orgExternalId` and
- * return its internal id plus the viewer's role. Non-members and unknown orgs
- * are indistinguishable (both 404) so membership is not leaked.
- */
 export async function requireMembership(
   userId: number,
   orgExternalId: string,
@@ -881,13 +696,6 @@ export async function resolveOrgMember(
   return { userId: member.user.id, role: member.role };
 }
 
-/**
- * Resolve the timestamp at which `memberExternalId` joined the org identified by
- * `orgExternalId` (their `OrganizationUser.createdAt`). Callers must have already
- * authorized the viewer (e.g. via `requireMembership` or `getOrganizationDetail`).
- * Throws a 404 `TeamServiceError` when the subject is not a member of the org, so
- * non-membership is not leaked.
- */
 export async function getMemberJoinedAt(
   orgExternalId: string,
   memberExternalId: string,
@@ -935,11 +743,6 @@ export async function resolveSubTeam(
   return team;
 }
 
-/**
- * Resolve the internal user ids of every member of a sub-team. Used to build
- * the "team scope = the activity of that team's members" telemetry/feed
- * predicate. An empty result must map to a predicate that matches zero rows.
- */
 export async function resolveTeamMemberUserIds(
   teamInternalId: number,
 ): Promise<number[]> {
@@ -950,12 +753,6 @@ export async function resolveTeamMemberUserIds(
   return rows.map((row) => row.userId);
 }
 
-/**
- * Owner-count reader scoped to a transaction client. The last-owner invariant
- * is only race-free when this count and the mutation that depends on it run in
- * the same Serializable transaction, so callers must pass their `tx` client
- * rather than the top-level `prisma` instance.
- */
 function countOwners(
   tx: Prisma.TransactionClient,
   orgInternalId: number,
@@ -965,15 +762,6 @@ function countOwners(
   });
 }
 
-/**
- * Run `write` under SERIALIZABLE, absorbing bounded serialization conflicts.
- *
- * The callback is re-invoked from scratch on every attempt, so anything it
- * reads — including the current membership set and the entitlement state the
- * capability gate gets — is re-read on the retry rather than carried over from
- * the aborted attempt. That is what keeps the retry from reintroducing the
- * stale-read the isolation level exists to prevent.
- */
 async function runSerializableWrite(
   write: (tx: Prisma.TransactionClient) => Promise<void>,
   conflictMessage: string,
@@ -988,7 +776,6 @@ async function runSerializableWrite(
   }
 }
 
-/** Reconstruct the full org detail payload from the persisted rows. */
 async function buildDetail(
   orgInternalId: number,
   viewerUserId: number,
@@ -1021,7 +808,6 @@ async function buildDetail(
     throw new TeamServiceError(404, 'Organization not found');
   }
 
-  // Map each user's internal id to the externalIds of the sub-teams they are in.
   const subTeamIdsByUserId = new Map<number, string[]>();
   for (const team of org.organizationTeams) {
     for (const teamUser of team.users) {
@@ -1037,10 +823,6 @@ async function buildDetail(
   const members: OrganizationMember[] = org.users
     .map((membership) => ({
       id: membership.user.externalId,
-      // Org-scoped override precedence, applied uniformly to every row
-      // (including the viewer's own): a non-null override wins; null falls back
-      // to the member's real global value. The override never leaks outside this
-      // org because it is stored per (org, user) on the membership row.
       name: membership.nameOverride ?? membership.user.name,
       email: membership.user.email,
       image: membership.imageOverride ?? membership.user.image ?? null,
@@ -1092,10 +874,6 @@ async function buildDetail(
   };
 }
 
-/**
- * Compare one semantic Terra decision for entitlement checks. Settings keep
- * both stored aliases on the wire so an older writer can preserve them.
- */
 function modelPolicySettingsIds(ids: readonly string[]): string[] {
   return [
     ...new Set(
@@ -1104,7 +882,6 @@ function modelPolicySettingsIds(ids: readonly string[]): string[] {
   ];
 }
 
-/** Match the database trigger before echoing an old or new settings save. */
 function modelPolicyStoredIds(
   ids: readonly string[],
   previous: readonly string[],
@@ -1122,7 +899,6 @@ function modelPolicyStoredIds(
   return stored;
 }
 
-/** Read the org config, including outside-agent access. Any member may read it. */
 export async function getOrganizationConfig(
   user: { id: number },
   orgId: string,
@@ -1166,7 +942,6 @@ export async function getOrganizationConfig(
   };
 }
 
-/** The three stored columns that make up an org's model policy. */
 type ModelPolicyState = Pick<
   OrgEnforcedConfigState,
   'enforceMemberModelPolicy' | 'blockedModelIds' | 'reviewedModelIds'
@@ -1216,32 +991,6 @@ function modelGatewayRequiresCapability(
   });
 }
 
-/**
- * True when this write TIGHTENS the org's model policy — the only direction the
- * `enforce_model_policy` capability gates.
- *
- * The capability gate cannot be a plain "changed?" test, because
- * {@link buildOrgEnforcedSettings} projects a model policy purely off
- * `enforceMemberModelPolicy === true`, with no coverage gate — deliberately, so
- * an entitlement lapse mid-cycle never silently stops refusing models the org
- * declared off-limits (this is a compliance boundary, not a cost control). But
- * enforcement that survives a downgrade AND a gate that rejects every change
- * together freeze an org at its last reviewed snapshot forever: with
- * `reviewedModelIds` as the allowlist, every newly shipped model is blocked
- * from then on and no admin action can undo it.
- *
- * Relaxations are therefore exempt from THIS check. The exemption below covers
- * an org that does not hold {@link MODEL_POLICY_CAPABILITY}: it may turn the master switch off, un-block
- * an id, or review additional ids — it simply may not point the policy at
- * anything MORE than it already covers:
- *
- * - master switch ending OFF ⇒ nothing is projected, so the write cannot
- *   tighten regardless of what the (now inert) id columns say;
- * - master switch turning ON ⇒ tightening;
- * - a newly blocked id ⇒ tightening;
- * - a dropped reviewed id ⇒ tightening, since "absent from the reviewed
- *   snapshot" is itself a block.
- */
 function modelPolicyTightens(
   current: ModelPolicyState,
   next: ModelPolicyState,
@@ -1268,13 +1017,8 @@ function modelPolicyTightens(
   );
 }
 
-/** A provided Bot mode that is not a known id; never echoes the input. */
 const UNKNOWN_BOT_MODE = 'Choose one of the Bot modes.';
 
-/**
- * The Bot mode fields of a config write, each a known id, `null` (clear) or
- * absent (unchanged). Anything else is a 400 that names no input.
- */
 function readBotModeInput(input: {
   botDefaultMode?: string | null;
   botMaxMode?: string | null;
@@ -1291,53 +1035,6 @@ function readBotModeInput(input: {
   };
 }
 
-/**
- * Update the org config. Owners + admins edit ordinary settings; outside-agent
- * access is owner-only. Upserts the 1:1 config row.
- *
- * `usageStatsMinRole`, `enforceMemberDataSharing`, and `enforcedSync` are all
- * optional and independent: a caller may update any one without sending (and
- * possibly clobbering) the others. Any field left `undefined` is preserved
- * as-is, and the persisted value is reflected back in the returned detail.
- *
- * Two data-sharing rules layer on top of that:
- *
- * - **Tier gate (§10).** A write that CHANGES a scope the org's plan does not
- *   cover is rejected with a 403. This is server-authoritative because a
- *   UI-only gate is trivially bypassed by calling the PATCH route directly.
- * - **Materializing unset (§1).** The master switch means "this configuration
- *   is exhaustive", so a save that CARRIES an `enforcedSync` payload while
- *   enforcement is (or becomes) enabled materializes every `null` scope to
- *   `false` (prohibited) — but ONLY for scopes the plan covers. Materializing
- *   an uncovered scope would make a Business org prohibit its own metadata on
- *   first save, which is exactly the bug the nullable columns exist to prevent.
- *
- *   A switch-only PATCH deliberately does NOT materialize. The migration turned
- *   `enforceMemberDataSharing` on for every org that was merely REQUIRING a
- *   scope under the old model, so those admins never opted into an exhaustive
- *   configuration; materializing on their next unrelated save would convert
- *   "member's choice" into "blocked everywhere, including on the member's own
- *   private account" without anyone asking for it.
- *
- *   Carrying a scope map is necessary but NOT sufficient: `prohibitionAware`
- *   must also be true. Materializing is itself the act of writing prohibitions,
- *   so it may only run for a caller that understands what `false` now means.
- *   Without this second gate the route's `false` -> `null` downgrade is undone
- *   one function later — a stale admin tab (or the mobile app, whose toggles
- *   are binary and whose "off" means "member's choice") sends a full scope map
- *   with no marker, every `false` and every omitted key lands as `null`, and
- *   materialization then rewrites those `null`s to `false`, prohibiting scopes
- *   org-wide off a single unrelated save. That is precisely the outcome the
- *   marker exists to prevent, so both halves have to honor it.
- *
- *   The gate is SYMMETRIC, and it has to be. A non-prohibition-aware body may
- *   neither create a prohibition nor destroy one: since `enforcedSync` is a
- *   full replacement and such a client's `false` arrives as `null`, gating only
- *   the create direction would let the same stale tab or mobile toggle silently
- *   ERASE every stored prohibition instead — members' desktops would resume
- *   uploading a blocked scope with nothing surfaced. A stored `false` is
- *   therefore preserved through any write that could not have meant to lift it.
- */
 export async function updateOrganizationConfig(
   user: { id: number },
   orgId: string,
@@ -1345,11 +1042,6 @@ export async function updateOrganizationConfig(
     usageStatsMinRole?: OrganizationRole;
     externalAgentAccess?: OrganizationExternalAgentAccessWire;
     allowExternalContainerSharing?: boolean;
-    /**
-     * Live share outside the organization (CAN-10166). Turning it off
-     * revokes outside grants and every pending invite on the organization's
-     * live shares in the same transaction.
-     */
     allowExternalLiveSharing?: boolean;
     allowPublicArtifactSharing?: boolean;
     enforceMemberDataSharing?: boolean;
@@ -1370,17 +1062,8 @@ export async function updateOrganizationConfig(
     prohibitMemberSessionReplay?: boolean;
     prohibitMemberActiveUseSignal?: boolean;
     prohibitMemberFeatureFlagIdentity?: boolean;
-    /**
-     * Bot modes (CAN-10152): a `BotMode` id sets it, `null` clears it. Any
-     * other string is refused here, after the role gate.
-     */
     botDefaultMode?: string | null;
     botMaxMode?: string | null;
-    /**
-     * True when the request body proved it came from a prohibition-aware
-     * client (see `parseEnforcedSync`). Defaults to false so any caller that
-     * has not opted in is treated as legacy — fail closed, not open.
-     */
     prohibitionAware?: boolean;
   },
 ): Promise<OrganizationConfigDetail> {
@@ -1392,9 +1075,6 @@ export async function updateOrganizationConfig(
       await import('@/lib/model-gateway/service');
     await requireGatewaySettings(user.id);
   }
-  // Set when this write turns outside live sharing off: swept once more
-  // after commit, with a fresh snapshot, for grants an add or claim
-  // committed while this transaction waited on the organization row.
   let liveShareSweepOrganizationId: number | null = null;
   const detail = await runPrismaSerializableWrite(async (tx) => {
     liveShareSweepOrganizationId = null;
@@ -1412,8 +1092,6 @@ export async function updateOrganizationConfig(
         'Only an organization owner can change outside agent access',
       );
     }
-    // Member usage data: narrowing only, so no plan-coverage check like data
-    // sharing, but role-gated like every other config write.
     const touchesUsageData =
       input.prohibitMemberProductAnalytics !== undefined ||
       input.prohibitMemberErrorReports !== undefined ||
@@ -1477,8 +1155,6 @@ export async function updateOrganizationConfig(
     const touchesExternalSharing =
       input.allowExternalContainerSharing !== undefined ||
       input.allowExternalLiveSharing !== undefined;
-    // Public artifact links: the same Owner/Admin gate. Turning it off writes
-    // no artifact; links pause because access is computed at read time.
     const touchesPublicArtifactSharing =
       input.allowPublicArtifactSharing !== undefined;
     if (
@@ -1574,8 +1250,6 @@ export async function updateOrganizationConfig(
           ? current.botMaxMode
           : botModeInput.botMaxMode,
     };
-    // Checked only when the save touches a Bot mode, against the row this
-    // transaction read, so an unrelated policies save never fails on it.
     const touchesBotModes =
       botModeInput.botDefaultMode !== undefined ||
       botModeInput.botMaxMode !== undefined;
@@ -1591,10 +1265,6 @@ export async function updateOrganizationConfig(
       );
     }
 
-    // Field shapes only. Whether an active default has a URL and models is
-    // the list's rule (`validateLegacyMirror` below, when gateway fields
-    // change): Offer to members alone doesn't make a switched-off default
-    // active, so it must not refuse an unrelated policies save (CAN-10011).
     const validatedGateway = validateGatewayState({
       enforceMemberModelGateway: false,
       modelGatewayBaseUrl: nextModelGatewayBaseUrl,
@@ -1613,10 +1283,6 @@ export async function updateOrganizationConfig(
       current.modelGatewayKind ?? null,
       validatedGateway.baseUrl,
     );
-    // The flat gateway fields edit the default gateway only (CAN-10011):
-    // clearing its URL removes it and the next switched-on gateway becomes
-    // the default. A clear that leaves other gateways keeps the owner-level
-    // switches, which an older client clears only because it knows of one.
     const gatewayStore = touchesModelGateway
       ? await tx.organizationConfig.findUnique({
           where: { organizationId: membership.orgId },
@@ -1638,10 +1304,6 @@ export async function updateOrganizationConfig(
             displayName: validatedGateway.displayName,
             kind: nextModelGatewayKind,
             models: validatedGateway.models,
-            // Turning Offer on from an older editor switches the default on
-            // too; resending Offer that is already on never undoes a
-            // switch-off made in the list. Offer turning on already needs the
-            // entitlement (`modelGatewayRequiresCapability`).
             enabled:
               input.enforceMemberModelGateway === true &&
               !current.enforceMemberModelGateway
@@ -1650,10 +1312,6 @@ export async function updateOrganizationConfig(
           },
         )
       : [];
-    // Offer to members asked on with no gateway left to offer: the mirror
-    // would store it off. Refuse with the configuration's own 400 before the
-    // plan check, whose 403 would misname the problem for an organization
-    // without the plan (CAN-10011 review, fixed in CAN-10012).
     if (
       touchesModelGateway &&
       input.enforceMemberModelGateway === true &&
@@ -1695,7 +1353,6 @@ export async function updateOrganizationConfig(
         gatewayOwnerLevel.enforceMemberModelGateway,
       );
     }
-    // What this write stores and returns for the gateway fields.
     const savedGateway = touchesModelGateway
       ? {
           ...gatewayOwnerLevel,
@@ -1756,18 +1413,6 @@ export async function updateOrganizationConfig(
       }
       if (touchesDataSharing) {
         for (const key of ENFORCED_SYNC_SCOPE_KEYS) {
-          // A body that cannot EXPRESS a prohibition is not asking to LIFT one.
-          // `enforcedSync` is a full replacement, and the route downgrades a
-          // non-prohibition-aware client's `false` to `null` (an omitted key reads
-          // as `null` too). Without this, gating materialization on the marker
-          // would swap one silent corruption for its mirror image: instead of a
-          // stale tab or a mobile toggle CREATING prohibitions org-wide, it would
-          // ERASE every stored one -- members' desktops would quietly resume
-          // uploading a scope the admin had blocked, with nothing logged.
-          //
-          // Running before the coverage check below also keeps a prohibition the
-          // plan no longer covers from reading as a change and throwing a
-          // spurious 403 at an admin who never touched that scope.
           if (
             enforcedSync !== undefined &&
             input.prohibitionAware !== true &&
@@ -1777,11 +1422,6 @@ export async function updateOrganizationConfig(
             nextScopes[key] = false;
           }
           if (coverage[key]) {
-            // Covered: an unset scope materializes to prohibited once the org's
-            // configuration is declared exhaustive — and only when this PATCH
-            // actually carries that configuration, from a client that knows
-            // `false` means "prohibited". A legacy or binary-toggle client cannot
-            // declare an exhaustive configuration, so its `null`s stay `null`.
             if (
               enforcedSync !== undefined &&
               input.prohibitionAware === true &&
@@ -1826,8 +1466,6 @@ export async function updateOrganizationConfig(
           }
         : {};
     const usageDataColumns = touchesUsageData ? nextUsageData : {};
-    // Only the provided fields: a value read through validation (a garbled
-    // maximum reads as the lowest mode) is never written back unasked.
     const botModeColumns = {
       ...(botModeInput.botDefaultMode !== undefined
         ? { botDefaultMode: botModeInput.botDefaultMode }
@@ -1875,14 +1513,10 @@ export async function updateOrganizationConfig(
         ...botModeColumns,
       },
     });
-    // D21: outside live sharing turned off ends it now, in this transaction.
     if (current.allowExternalLiveSharing && !nextAllowExternalLiveSharing) {
       await revokeOutsideLiveShares(membership.orgId, tx);
       liveShareSweepOrganizationId = membership.orgId;
     }
-    // Removing a gateway removes every member's cloud chats key for it, so a
-    // stale key cannot return if the same URL is added again. A URL change
-    // keeps the rows; they read as `stale_url` until each member saves again.
     if (touchesModelGateway) {
       const removedGateways = await saveOwnerGatewayRows(
         tx,
@@ -1898,9 +1532,6 @@ export async function updateOrganizationConfig(
       await invalidateProhibitedScopesForOrganization(membership.orgId);
     }
 
-    // Reflect the persisted value back for any field the caller did not set;
-    // `current` was read above, so the untouched enforcement fields are already
-    // the persisted ones.
     const resolvedUsageStatsMinRole =
       input.usageStatsMinRole ??
       (await resolveUsageStatsMinRole(membership.orgId, tx));
@@ -1923,7 +1554,6 @@ export async function updateOrganizationConfig(
       modelGatewayRevision: gatewayRevision({
         ...current,
         ...savedGateway,
-        // Undefined drops out of the revision, as an absent kind does.
         modelGatewayKind: savedGateway.modelGatewayKind ?? undefined,
       }),
     };
@@ -1934,21 +1564,6 @@ export async function updateOrganizationConfig(
   return detail;
 }
 
-/**
- * Drop the telemetry ingest path's memoized prohibition set for an org whose
- * policy just changed.
- *
- * Without this the memo is a hard TTL, so a prohibition an admin just saved
- * keeps ALLOWING uploads for the rest of that window. Closing it on write makes
- * the stale-ALLOW gap the request round trip instead.
- *
- * `telemetry-service` imports back from this module
- * (`resolveProhibitedTelemetryScopesForOrganization`), so the import is
- * function-level —
- * the same cycle-breaking shape used for `@/lib/billing/entitlements` at the top
- * of this file, deferred here so every consumer of `team-service` does not load
- * the ingest module graph for a rare admin-write path.
- */
 async function invalidateProhibitedScopesForOrganization(
   orgInternalId: number,
 ): Promise<void> {
@@ -1963,17 +1578,9 @@ export async function createOrganization(
   opts?: { now?: Date },
 ): Promise<OrganizationDetail> {
   const name = normalizeName(input.name);
-  // Every org starts its own 30-day self-trial at creation (Option B: open
-  // creation, no capability gate, no credit mint). Stamp is unconditional —
-  // writing the column is harmless while `canopy-billing-enabled` is off, and
-  // keeps trial state consistent the moment the flag flips.
   const now = opts?.now ?? new Date();
 
   const org = await prisma.$transaction(async (tx) => {
-    // Lock the owner row so concurrent creates serialize and cannot both pass
-    // the quota check. Matches the SELECT ... FOR UPDATE + SERIALIZABLE idiom
-    // used by the other owner-count guards in this file, without mutating the
-    // row (no spurious users.updated_at write).
     await tx.$queryRaw`
       SELECT id FROM users WHERE id = ${user.id} FOR UPDATE
     `;
@@ -2024,10 +1631,6 @@ export async function listOrganizationsForUser(
     id: number;
   },
   options?: {
-    /**
-     * Attach advisory `sharingAccess` per organization for share dialogs.
-     * Off by default so dashboards don't pay the entitlement reads.
-     */
     includeSharingAccess?: boolean;
   },
 ): Promise<OrganizationSummary[]> {
@@ -2061,25 +1664,15 @@ export async function listOrganizationsForUser(
   return withSharingAccess(summaries);
 }
 
-/**
- * Attach each organization's advisory share access. Every organization holds
- * team features, so the answer is constant.
- */
 function withSharingAccess(
   summaries: OrganizationSummary[],
 ): OrganizationSummary[] {
   return summaries.map((summary) => ({
     ...summary,
-    // compat: shipped desktops gate sharing on this optional field.
     sharingAccess: { teamsEntitled: true },
   }));
 }
 
-/**
- * MCP's account-bound organization discovery includes the current user's
- * Personal organization. Keep the browser-facing list above unchanged: its
- * visibleMembershipWhere intentionally excludes Personal.
- */
 export async function listOrganizationsForUserIncludingPersonal(user: {
   id: number;
 }): Promise<Array<OrganizationSummary & { isPersonal: boolean }>> {
@@ -2155,12 +1748,6 @@ export async function updateOrganization(
   return buildDetail(membership.orgId, user.id);
 }
 
-/**
- * Set (or clear, with `null`) the org logo URL. Owners + admins only; upserts
- * the 1:1 branding row (the appearance home). Returns the full org detail, per
- * the org-mutation convention. Setting a new logo goes through the moderated
- * upload/commit flow, which passes the published GCS URL here.
- */
 export async function setOrganizationLogo(
   user: { id: number },
   orgId: string,
@@ -2184,19 +1771,9 @@ export async function setOrganizationLogo(
   return buildDetail(membership.orgId, user.id);
 }
 
-/**
- * Subscription states that block deletion. A live subscription still bills, and
- * there is nothing sane to do with the money once the org is gone, so the owner
- * must cancel or settle first.
- */
 const DELETE_BLOCKING_SUBSCRIPTION_STATUSES: readonly BillingSubscriptionStatus[] =
   ['ACTIVE', 'PAST_DUE'];
 
-/**
- * One purge statement in the org tombstone. Named and listed rather than
- * inlined so the retain/purge line is reviewable in one place and each step is
- * individually assertable in tests (precedent: `src/lib/memory/store.ts`).
- */
 interface OrganizationPurgeStep {
   name: string;
   run: (
@@ -2205,38 +1782,13 @@ interface OrganizationPurgeStep {
   ) => Promise<unknown>;
 }
 
-/**
- * Everything a tombstone severs. ACCESS EDGES AND ORG SETTINGS ONLY — the
- * `organizations` row and its `organization_teams` survive as inert anchors, so
- * all billing/financial rows, `ai_credit_expiry_cursor`, all telemetry, all
- * org-owned content (pipelines, skills, agents, collections, shared plans and
- * runs) and all memory rows are deliberately RETAINED.
- *
- * Adding a relation to `Organization` means making a conscious retain/purge
- * decision here; `organization-tombstone-contract.test.ts` fails until you do.
- *
- * Ordering: memberships first. `OrganizationUser` is the chokepoint every
- * user-facing surface resolves through, so dropping it is what actually takes
- * the org dark. Every step here runs in ONE transaction, so ordering has no
- * effect on failure behaviour — a later failure rolls the membership delete
- * back with everything else. The ordering is documentary: it puts the kill
- * switch first so the sequence reads in order of consequence, and so a future
- * edit that splits this list across transactions inherits the safe order.
- */
 const ORGANIZATION_PURGE_STEPS: readonly OrganizationPurgeStep[] = [
   {
-    // The kill switch: `user.organizationIds` and every org list query derive
-    // from these rows, and `requireMembership` 404s once they are gone.
     name: 'organizationUser',
     run: (tx, orgId) =>
       tx.organizationUser.deleteMany({ where: { organizationId: orgId } }),
   },
   {
-    // Shared artifacts the organization governs, its teams' included
-    // (CAN-8016). Tombstoned organizations read as not_found already; this
-    // deletes them, and the revision and upload delete triggers queue their
-    // objects. One transaction, so its place after the kill switch is
-    // documentary.
     name: 'sharedArtifact',
     run: (tx, orgId) =>
       tx.sharedArtifact.deleteMany({
@@ -2244,7 +1796,6 @@ const ORGANIZATION_PURGE_STEPS: readonly OrganizationPurgeStep[] = [
       }),
   },
   {
-    // Organizations are soft deleted; the organization FK alone cannot purge these.
     name: 'sharedContainerOwnerDepartureNotice',
     run: (tx, orgId) =>
       tx.sharedContainerOwnerDepartureNotice.deleteMany({
@@ -2259,8 +1810,6 @@ const ORGANIZATION_PURGE_STEPS: readonly OrganizationPurgeStep[] = [
       }),
   },
   {
-    // Explicit REVOKE rather than relying on the `SetNull` FK: an invite left
-    // ACTIVE with a null org is a redeemable invite into nothing.
     name: 'userInvite',
     run: (tx, orgId) =>
       tx.userInvite.updateMany({
@@ -2279,8 +1828,6 @@ const ORGANIZATION_PURGE_STEPS: readonly OrganizationPurgeStep[] = [
       tx.organizationBranding.deleteMany({ where: { organizationId: orgId } }),
   },
   {
-    // Digest settings are mutable org configuration. Generated digest history
-    // remains as an inert audit record after memberships are removed.
     name: 'digestPreference',
     run: (tx, orgId) =>
       tx.digestPreference.deleteMany({ where: { organizationId: orgId } }),
@@ -2307,8 +1854,6 @@ const ORGANIZATION_PURGE_STEPS: readonly OrganizationPurgeStep[] = [
       }),
   },
   {
-    // Must go, or `findOrCreateBusinessOrg` pins a future business re-subscribe
-    // to this tombstone forever.
     name: 'billingBusinessBootstrap',
     run: (tx, orgId) =>
       tx.billingBusinessBootstrap.deleteMany({
@@ -2316,24 +1861,16 @@ const ORGANIZATION_PURGE_STEPS: readonly OrganizationPurgeStep[] = [
       }),
   },
   {
-    // Ephemeral transport with no FK, so nothing else would ever clean it up.
     name: 'realtimeEvent',
     run: (tx, orgId) =>
       tx.realtimeEvent.deleteMany({ where: { ownerOrganizationId: orgId } }),
   },
   {
-    // Which organization can read a mirrored Agent Ledger scope. Every read
-    // rechecks membership, so access already ended above; the lease row is an
-    // access edge and goes too. The entries stay with the accounts that wrote
-    // them, as their private summaries do.
     name: 'ledgerScopeAudience',
     run: (tx, orgId) =>
       tx.ledgerScopeAudience.deleteMany({ where: { organizationId: orgId } }),
   },
   {
-    // The same access edge for global (workflow) Ledger scopes the
-    // organization owns (CAN-4545). The scopes keep their pinned owner and
-    // stay with the accounts that wrote them; they never become Personal.
     name: 'ledgerGlobalScopeAudience',
     run: (tx, orgId) =>
       tx.ledgerGlobalScopeAudience.deleteMany({
@@ -2342,22 +1879,9 @@ const ORGANIZATION_PURGE_STEPS: readonly OrganizationPurgeStep[] = [
   },
 ];
 
-/** Exposed for the tombstone contract test; not part of the service API. */
 export const ORGANIZATION_PURGE_STEP_NAMES: readonly string[] =
   ORGANIZATION_PURGE_STEPS.map((step) => step.name);
 
-/**
- * Tombstone an organization. The org disappears from every user-facing surface
- * but its row and all financial/telemetry history survive — see
- * `ORGANIZATION_PURGE_STEPS` for the retain/purge line and the `Organization`
- * model comment for why a hard delete is not possible (two `onDelete: Restrict`
- * FKs deliberately preserve financial history).
- *
- * Throws 409 when a live subscription would keep billing a card for an org that
- * no longer exists. A TRIALING subscription is flipped to CANCELED in the same
- * transaction: renewal is self-driven (the sweep selects on live statuses and
- * converts trials into charges), so skipping the flip bills the card later.
- */
 export async function deleteOrganization(
   user: { id: number },
   orgId: string,
@@ -2372,8 +1896,6 @@ export async function deleteOrganization(
   }
 
   await prisma.$transaction(async (tx) => {
-    // Serialize against concurrent membership/role writes on this org, matching
-    // the last-owner guard idiom above.
     await tx.$queryRaw`
       SELECT id FROM organizations WHERE id = ${membership.orgId} FOR UPDATE
     `;
@@ -2421,11 +1943,6 @@ export async function changeMemberRole(
   orgId: string,
   memberId: string,
   input: { role: OrganizationRole },
-  /**
-   * `refuseOwner` (MCP): never assign OWNER and never change an owner, even
-   * one promoted after the target was read; the update is predicated on it.
-   * Admin actors always enforce this restriction, regardless of the option.
-   */
   options: { refuseOwner?: boolean } = {},
 ): Promise<OrganizationDetail> {
   const membership = await requireMembership(user.id, orgId);
@@ -2433,7 +1950,6 @@ export async function changeMemberRole(
   if (!isOrganizationRole(input.role)) {
     throw new TeamServiceError(400, 'Invalid role');
   }
-  // Refuse Members before resolving a target in the selected organization.
   if (!canManageMembers(membership.role)) {
     throw new TeamServiceError(
       403,
@@ -2464,8 +1980,6 @@ export async function changeMemberRole(
   }
 
   if (target.role === 'OWNER' && input.role !== 'OWNER') {
-    // Retried on a serialization abort: the grant revocation widens what
-    // this transaction reads (CAN-8220), and every step is safe to replay.
     await runPrismaSerializableWrite(async (tx) => {
       await tx.$queryRaw`
         SELECT id FROM organizations WHERE id = ${membership.orgId} FOR UPDATE
@@ -2491,8 +2005,6 @@ export async function changeMemberRole(
     return buildDetail(membership.orgId, user.id);
   }
 
-  // Organization first, like every membership writer: the membership trigger
-  // takes it anyway, but only after locking this row.
   const updated = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM organizations WHERE id = ${membership.orgId} FOR UPDATE`;
     const changed = await tx.organizationUser.updateMany({
@@ -2503,8 +2015,6 @@ export async function changeMemberRole(
       },
       data: { role: input.role },
     });
-    // CAN-8220: an Owner or Admin who no longer manages the organization
-    // loses the grants on its artifacts they can no longer edit.
     if (changed.count > 0)
       await revokeSharedArtifactGrantsOnOrganizationRoleChange(tx, {
         organizationId: membership.orgId,
@@ -2594,22 +2104,15 @@ async function archivePrivateMemberProjects(
   });
 }
 
-/** Runs once a member's removal from an organization has committed. */
 export type MemberRemovedHook = (
   userId: number,
   orgInternalId: number,
 ) => Promise<void> | void;
 
 export interface MemberRemovalOptions {
-  /**
-   * The routes pass the former-member cloud project archive (REG-3091). It is
-   * injected, not imported: the standalone workers bundle this module, and the
-   * cloud services it needs reach `server-only` (docker/worker-bundles.test.mjs).
-   */
   onMemberRemoved?: MemberRemovedHook;
 }
 
-/** A failing hook never fails the removal, which has already committed. */
 async function notifyMemberRemoved(
   options: MemberRemovalOptions | undefined,
   userId: number,
@@ -2649,9 +2152,6 @@ export async function removeMember(
   }
 
   await runSerializableWrite(async (tx) => {
-    // Non-owner role changes do not take the organization lock. Lock both
-    // affected membership rows after the organization, in ascending user-id
-    // order, before re-reading either role or starting destructive cleanup.
     await tx.$queryRaw`
       SELECT id FROM organizations WHERE id = ${membership.orgId} FOR UPDATE
     `;
@@ -2700,7 +2200,6 @@ export async function removeMember(
       );
     }
 
-    // Keep the invariant explicit if removal permissions ever allow owners.
     if (currentTarget.role === 'OWNER') {
       const ownerCount = await countOwners(tx, membership.orgId);
       assertNotLastOwner({ targetIsOwner: true, ownerCount });
@@ -2722,8 +2221,6 @@ export async function removeMember(
       user.id,
     );
 
-    // Removing org membership must also drop any sub-team memberships in this
-    // org, otherwise orphaned OrganizationTeamUser rows survive.
     await tx.organizationTeamUser.deleteMany({
       where: {
         userId: target.userId,
@@ -2751,8 +2248,6 @@ export async function leaveOrganization(
   assertNotPersonalOrganization(membership);
 
   await runSerializableWrite(async (tx) => {
-    // Recheck on every attempt: an ownership transfer can commit before a
-    // retry, and ordinary role edits need not hold the organization lock.
     await tx.$queryRaw`
       SELECT id FROM organizations WHERE id = ${membership.orgId} FOR UPDATE
     `;
@@ -2802,10 +2297,6 @@ export async function createSubTeam(
   user: { id: number },
   orgId: string,
   input: { name: string },
-  /**
-   * MCP keyed creates: a caller-chosen team ID, and `onCommit`, run in the
-   * creating transaction, so a receipt settles with the team or not at all.
-   */
   options: {
     externalId?: string;
     onCommit?: (
@@ -2889,11 +2380,6 @@ export async function renameSubTeam(
   return buildDetail(membership.orgId, user.id);
 }
 
-/** Team membership and team deletion revoke project grants. Serialize both with
- * the work-organization authority fence before touching teams or descendants.
- * The organization row comes first, as for grant writers and every membership
- * writer (see the global order beside `claimCloudMemoryExposure`), so this
- * wait on the actor's membership row has no reverse edge. */
 async function lockSubTeamMutationAuthority(
   tx: Prisma.TransactionClient,
   userId: number,
@@ -2929,21 +2415,6 @@ export async function deleteSubTeam(
   }
   await resolveSubTeam(membership.orgId, teamId);
 
-  // Deleting the team cascades to its `custom_skills`, which trips the
-  // `SkillCollectionCustomSkill` RESTRICT whenever one of those skills sits in
-  // any collection — including a collection owned by someone else. Clear the
-  // join rows (and fix the foreign collections' denormalized counts) first, in
-  // the same transaction as the delete.
-  //
-  // SERIALIZABLE because detach-then-delete is only correct if nothing re-links
-  // a skill in between: at READ COMMITTED a concurrent "add skill to
-  // collection" lands in that window and reintroduces the very P2003 this is
-  // clearing (CAN-2220).
-  //
-  // The organization lock orders this against grant writers, so the two never
-  // deadlock. One that waited still started its snapshot before the other
-  // committed, so its cascade can hit a SERIALIZABLE conflict on a grant row
-  // the other removed; the bounded retry reruns it from scratch.
   await runSerializableWrite(async (tx) => {
     await lockSubTeamMutationAuthority(tx, user.id, orgId, membership.orgId);
     const team = await resolveSubTeam(membership.orgId, teamId, tx);
@@ -2987,8 +2458,6 @@ export async function setSubTeamMembership(
   await runSerializableWrite(async (tx) => {
     await lockSubTeamMutationAuthority(tx, user.id, orgId, membership.orgId);
     const team = await resolveSubTeam(membership.orgId, teamId, tx);
-    // Enforce the subset-of-org-membership invariant: every id must resolve to a
-    // current member of this org.
     const orgMembers = await tx.organizationUser.findMany({
       where: {
         organizationId: membership.orgId,

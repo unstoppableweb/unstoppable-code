@@ -14,8 +14,10 @@ import {
 import type { SubagentMessageRequest, SubagentMessageResult } from '../types';
 import {
   getSubagentComposerDraft,
+  queuedDraftHeldByStop,
   useSubagentComposerDraft,
   useSubagentComposerStore,
+  type SubagentQueuedDraft,
 } from './subagent-composer-store';
 
 export interface UseSubagentMessageQueueOptions {
@@ -57,6 +59,15 @@ function latestRunGeneration(node: SubagentNode): number {
   );
 }
 
+function operationNow(
+  operation: SubagentMessageRequest['operation'],
+  status: SubagentStatus,
+): SubagentMessageRequest['operation'] {
+  return operation === 'interrupt' && !isLiveSubagentStatus(status)
+    ? 'follow_up'
+    : operation;
+}
+
 function requestFor(
   operation: SubagentMessageRequest['operation'],
   message: string | undefined,
@@ -67,10 +78,6 @@ function requestFor(
     : { operation, message: message ?? '', operationId };
 }
 
-/**
- * Runs the managed self-recipient's queue. All completion updates go directly
- * to the module store, so a promise may settle safely after its panel unmounts.
- */
 export function useSubagentMessageQueue({
   key,
   node,
@@ -102,9 +109,9 @@ export function useSubagentMessageQueue({
           state: operation === 'interrupt' ? 'interrupting' : 'sending',
           error: undefined,
           retryOnStatusChange: false,
+          heldByStop: undefined,
         }));
       }
-      // A follow-up starts a later run; remember where this one began.
       const fromRunGeneration = runGenerationRef.current;
       const baselineControlId = controlIdRef.current;
       try {
@@ -114,7 +121,12 @@ export function useSubagentMessageQueue({
         );
         if (result.ok) {
           if (operation === 'follow_up') {
-            store.setWaitForLiveAfterFollowUp(key, true, fromRunGeneration);
+            store.setWaitForLiveAfterFollowUp(
+              key,
+              true,
+              fromRunGeneration,
+              operationId,
+            );
             if (clearInputText !== undefined) {
               const latest = getSubagentComposerDraft(key);
               if (latest.input === clearInputText) store.setInput(key, '');
@@ -122,15 +134,17 @@ export function useSubagentMessageQueue({
           }
           if (queuedDraftId) {
             if (operation === 'interrupt') {
-              store.updateQueuedDraft(key, queuedDraftId, (queued) => ({
-                ...queued,
-                state: 'awaiting-settle',
-                error: undefined,
-                retryOperation: undefined,
-              }));
+              store.updateQueuedDraft(key, queuedDraftId, (queued) =>
+                queued.heldByStop
+                  ? queuedDraftHeldByStop(queued)
+                  : {
+                      ...queued,
+                      state: 'awaiting-settle',
+                      error: undefined,
+                      retryOperation: undefined,
+                    },
+              );
             } else if (operation === 'steer') {
-              // Accepted is not delivered: keep the draft until the
-              // delegate reports this steer's outcome.
               store.updateQueuedDraft(key, queuedDraftId, (queued) => ({
                 ...queued,
                 state: 'sending',
@@ -161,13 +175,18 @@ export function useSubagentMessageQueue({
             }
           }
           if (retryDraftId) {
-            store.updateQueuedDraft(key, retryDraftId, (queued) => ({
-              ...queued,
-              state: 'queued',
-              error: undefined,
-              retryOnStatusChange: true,
-              retryOperation: operation,
-            }));
+            const { stoppedInFlight } = getSubagentComposerDraft(key);
+            store.updateQueuedDraft(key, retryDraftId, (queued) =>
+              stoppedInFlight
+                ? queuedDraftHeldByStop(queued)
+                : {
+                    ...queued,
+                    state: 'queued',
+                    error: undefined,
+                    retryOnStatusChange: true,
+                    retryOperation: operation,
+                  },
+            );
           } else {
             store.setError(key, failureLabel(operation), result.error);
           }
@@ -247,13 +266,30 @@ export function useSubagentMessageQueue({
     [executeOperation, key],
   );
 
+  const sendDraft = useCallback(
+    (
+      queued: SubagentQueuedDraft,
+      asked: SubagentMessageRequest['operation'],
+    ): void => {
+      const operation = operationNow(asked, node.status);
+      void executeOperation(
+        operation,
+        operation === 'interrupt' ? undefined : queued.text,
+        queued.id,
+        undefined,
+      );
+    },
+    [executeOperation, node.status],
+  );
+
   const interruptDraft = useCallback(
     (id: string): void => {
-      if (!getSubagentComposerDraft(key).queue.some((item) => item.id === id))
-        return;
-      void executeOperation('interrupt', undefined, id, undefined);
+      const queued = getSubagentComposerDraft(key).queue.find(
+        (item) => item.id === id,
+      );
+      if (queued) sendDraft(queued, 'interrupt');
     },
-    [executeOperation, key],
+    [key, sendDraft],
   );
 
   const retryDraft = useCallback(
@@ -261,16 +297,9 @@ export function useSubagentMessageQueue({
       const queued = getSubagentComposerDraft(key).queue.find(
         (item) => item.id === id,
       );
-      if (!queued) return;
-      const operation = queued.retryOperation ?? 'follow_up';
-      void executeOperation(
-        operation,
-        operation === 'interrupt' ? undefined : queued.text,
-        id,
-        undefined,
-      );
+      if (queued) sendDraft(queued, queued.retryOperation ?? 'follow_up');
     },
-    [executeOperation, key],
+    [key, sendDraft],
   );
 
   const editDraft = useCallback(
@@ -311,8 +340,6 @@ export function useSubagentMessageQueue({
       const operationId = queued.deliveryOperationId;
       if (operationId === undefined || !control) continue;
       if (control.operationId !== operationId) {
-        // The tree may not show this steer yet. A control other than the
-        // one before it was accepted later, so this steer is settled.
         if (control.operationId !== queued.deliveryBaselineOperationId) {
           store.removeQueuedDraft(key, queued.id);
         }
@@ -353,17 +380,16 @@ export function useSubagentMessageQueue({
     if (
       current.waitForLiveAfterFollowUp &&
       (previous === undefined ||
+        (control?.status === 'failed' &&
+          control.operationId === current.followUpOperationId) ||
         (current.followUpFromRunGeneration !== null &&
           runGeneration > current.followUpFromRunGeneration))
     ) {
-      // A tab may have been unmounted for the entire accepted run, or the run
-      // may have started and settled between two tree reads. Either way the
-      // remaining queue is ready for its next follow-up.
       store.setWaitForLiveAfterFollowUp(key, false);
     }
     const refreshed = getSubagentComposerDraft(key);
     if (refreshed.inFlight || refreshed.waitForLiveAfterFollowUp) return;
-    const oldest = refreshed.queue[0];
+    const oldest = refreshed.queue.find((queued) => queued.heldByStop !== true);
     if (!oldest) return;
     const maySend =
       (oldest.state === 'queued' && oldest.retryOnStatusChange !== true) ||
@@ -371,20 +397,15 @@ export function useSubagentMessageQueue({
       (oldest.retryOnStatusChange === true &&
         (previous === undefined || statusChanged));
     if (!maySend || !onMessageSubagent) return;
-    const operation = oldest.retryOperation ?? 'follow_up';
-    void executeOperation(
-      operation,
-      operation === 'interrupt' ? undefined : oldest.text,
-      oldest.id,
-      undefined,
-    );
+    sendDraft(oldest, oldest.retryOperation ?? 'follow_up');
   }, [
+    control,
     draft,
-    executeOperation,
     key,
     node.status,
     onMessageSubagent,
     runGeneration,
+    sendDraft,
   ]);
 
   return {

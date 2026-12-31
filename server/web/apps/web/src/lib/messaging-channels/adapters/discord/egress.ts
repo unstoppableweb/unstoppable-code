@@ -1,48 +1,3 @@
-// ---------------------------------------------------------------------------
-// The Discord adapter's calls (CAN-9007): the channel core's dispatch and
-// reply egress over Discord's REST API. Every call returns a typed result
-// and never throws.
-//
-// Where things go (addresses in `./text.ts`):
-// - A mention at a server channel's top level: the first post or "working"
-//   signal opens a public thread on the mention, and every post goes in that
-//   thread. Where Discord won't open one there, posts reply to the mention in
-//   its channel instead.
-// - A mention inside a thread: posts reply to it in that thread.
-// - A DM: posts reply to it in the DM.
-// - `/ask`: the interaction was acknowledged as "thinking" at once. While its
-//   token lasts (Discord's 15 minutes, less a margin), the first visible post
-//   fills that response in. After that, or once it was filled, a post is an
-//   ordinary bot message in the conversation.
-//
-// Statuses and setup notices are for the sender alone. Discord has no
-// ephemeral messages outside interactions, so in a server they go to the
-// sender's DMs; for `/ask` they are an ephemeral follow-up, and the
-// "thinking" response is removed. Nothing is posted publicly when that fails.
-//
-// Idempotency: every keyed post carries a nonce derived from its key with
-// `enforce_nonce`, so Discord returns the message it already made instead of
-// posting twice. Discord checks the nonce only for "the past few minutes", so
-// this covers the immediate retry and the core's own retries (seconds to a
-// couple of minutes apart); a redelivery after that window could post again.
-// A post whose answer was lost is retried once at once with the same nonce
-// and otherwise reported as transient, so the core's retry sends the same
-// nonce again. An `/ask` response takes no nonce, so the post that fills it
-// in claims it by key first (`claimOriginal`): a retry of that post finds
-// its own claim, and any other post goes to the conversation. Discord keeps
-// no key a later read could find, so keyed read-backs answer
-// `readback_unsupported`, which is permanent: the core then never re-sends an
-// ambiguous post.
-//
-// Edits: the core edits a post only for work tracking's status card, which
-// reads the card back first. The channel tables don't track work
-// (`trackingEnabled: false` in `core/channel-workers.ts`), so Discord never
-// reaches `editPosted` today. When tracking comes to the channel tables, the
-// card needs an edit path without a keyed read-back, and `editPosted` must
-// learn where each ref was posted (a thread, the channel when no thread could
-// open, or an `/ask` response).
-// ---------------------------------------------------------------------------
-
 import {
   CHANNEL_RATE_LIMITED,
   type ChannelCallResult,
@@ -67,41 +22,24 @@ import {
   replyReferenceOf,
 } from './text';
 
-/** What a Discord call needs, read per realm by the composition. */
 export interface DiscordCredential {
   readonly botToken: string;
   readonly applicationId: string;
-  /** The bot's user id, whose mentions are removed from the text. */
   readonly botUserId: string;
-  /**
-   * The `/ask` interaction's token while Discord still takes it, else null.
-   * Never rejects.
-   */
   interactionToken(interactionId: string): Promise<string | null>;
-  /**
-   * Claims the `/ask` response for one post, so only that post fills it in:
-   * `claimed` the first time, `mine` when this key claimed it before,
-   * `taken` when another post did, `error` when the claim can't be read.
-   * Never rejects.
-   */
   claimOriginal(
     interactionId: string,
     key: string,
   ): Promise<DiscordOriginalClaim>;
 }
 
-/** Which post may fill in an `/ask` response. */
 export type DiscordOriginalClaim = 'claimed' | 'mine' | 'taken' | 'error';
 
-/** The error a keyed read-back answers: Discord keeps no key to find. */
 export const DISCORD_READBACK_UNSUPPORTED = 'readback_unsupported';
 
-/** Discord's "a thread has already been created for this message". */
 const THREAD_ALREADY_CREATED = 160_004;
-/** Discord's message flags: ephemeral, and a deferred response's loading. */
 const FLAG_EPHEMERAL = 1 << 6;
 const FLAG_LOADING = 1 << 7;
-/** A thread with no new messages archives after a day. */
 const THREAD_AUTO_ARCHIVE_MINUTES = 1_440;
 const THREAD_NAME_MAX = 100;
 
@@ -110,7 +48,6 @@ const STOPPED_REACTION = encodeURIComponent('✋');
 
 export interface DiscordEgressOptions {
   readonly fetch: DiscordFetch;
-  /** The name of a thread the bot opens on a mention. */
   readonly threadName: string;
 }
 
@@ -129,7 +66,6 @@ function failed(result: DiscordRestResult): ChannelCallResult {
   };
 }
 
-/** A failure a retry with the same nonce may fix. */
 function isTransientError(error: string): boolean {
   return (
     error === CHANNEL_RATE_LIMITED ||
@@ -148,7 +84,6 @@ function isLostAnswer(result: DiscordRestResult): boolean {
   );
 }
 
-/** Never pings anyone but `users`. */
 function allowedMentions(users: readonly string[]): unknown {
   return { parse: [], users: [...users], replied_user: false };
 }
@@ -162,7 +97,6 @@ export function classifyDiscordFailure(error: string): ChannelFailureClass {
   return isTransientError(error) ? 'transient' : 'permanent';
 }
 
-/** The Discord adapter's dispatch and reply egress. */
 export function createDiscordEgress(options: DiscordEgressOptions): {
   readonly dispatch: ChannelDispatchEgress<DiscordCredential>;
   readonly reply: ChannelReplyEgress<DiscordCredential>;
@@ -174,7 +108,6 @@ export function createDiscordEgress(options: DiscordEgressOptions): {
   const bot = (credential: DiscordCredential) =>
     ({ kind: 'bot', token: credential.botToken }) as const;
 
-  /** A message in `channel`; a nonce makes it safe to send twice. */
   async function postMessage(
     credential: DiscordCredential,
     channel: string,
@@ -208,15 +141,10 @@ export function createDiscordEgress(options: DiscordEgressOptions): {
         body: payload,
       });
     let result = await send();
-    // The answer was lost: the same nonce can't post twice.
     if (body.key !== undefined && isLostAnswer(result)) result = await send();
     return result.ok ? ok(snowflakeField(result.body, 'id')) : failed(result);
   }
 
-  /**
-   * Opens the public thread on a top-level mention. Answers whether posts
-   * go in the thread; false when Discord won't open one in that channel.
-   */
   async function ensureThread(
     credential: DiscordCredential,
     target: ChannelReplyTarget,
@@ -235,12 +163,9 @@ export function createDiscordEgress(options: DiscordEgressOptions): {
     if (result.ok || result.code === THREAD_ALREADY_CREATED)
       return { ok: true, inThread: true };
     if (isTransientError(result.error)) return failed(result);
-    // No threads here (an announcement channel, missing permission): the
-    // posts reply in the channel instead.
     return { ok: true, inThread: false };
   }
 
-  /** Where a non-interaction post goes, opening the thread first. */
   async function placeOf(
     credential: DiscordCredential,
     target: ChannelReplyTarget,
@@ -270,7 +195,6 @@ export function createDiscordEgress(options: DiscordEgressOptions): {
     };
   }
 
-  /** The deferred response's own message: still "thinking", and its id. */
   async function readOriginal(
     credential: DiscordCredential,
     token: string,
@@ -299,7 +223,6 @@ export function createDiscordEgress(options: DiscordEgressOptions): {
     };
   }
 
-  /** A visible post for the target, keyed. */
   async function postVisible(
     credential: DiscordCredential,
     target: ChannelReplyTarget,
@@ -318,13 +241,9 @@ export function createDiscordEgress(options: DiscordEgressOptions): {
       if (token !== null && claim !== 'taken') {
         const original = await readOriginal(credential, token);
         if (!('loading' in original)) return original;
-        // This post filled the response in before, though its answer was
-        // lost: done. A response that can't be read (gone, or the token
-        // refused) proves nothing, so the post goes to the conversation.
         if (claim === 'mine' && !original.loading && original.id !== null)
           return ok(original.id);
         if (original.loading) {
-          // An edit: repeating it with the same text is safe.
           const edited = await rest({
             method: 'PATCH',
             path: `/webhooks/${credential.applicationId}/${token}/messages/@original`,
@@ -338,8 +257,6 @@ export function createDiscordEgress(options: DiscordEgressOptions): {
           if (isTransientError(edited.error)) return failed(edited);
         }
       }
-      // Past the token's 15 minutes, or the response is another post's: an
-      // ordinary bot message in the conversation.
       return postMessage(credential, replyChannelOf(target), {
         content: text,
         mentions,
@@ -356,7 +273,6 @@ export function createDiscordEgress(options: DiscordEgressOptions): {
     });
   }
 
-  /** A post only the sender sees. */
   async function postPrivate(
     credential: DiscordCredential,
     target: ChannelReplyTarget,
@@ -388,7 +304,6 @@ export function createDiscordEgress(options: DiscordEgressOptions): {
         },
       });
       if (!followUp.ok) return failed(followUp);
-      // The public "thinking" response has nothing left to say.
       await rest({
         method: 'DELETE',
         path: `/webhooks/${credential.applicationId}/${token}/messages/@original`,
@@ -403,7 +318,6 @@ export function createDiscordEgress(options: DiscordEgressOptions): {
         reference: target.messageId,
       });
     }
-    // In a server: the sender's DMs, never the channel.
     const opened = await rest({
       method: 'POST',
       path: '/users/@me/channels',
@@ -423,7 +337,6 @@ export function createDiscordEgress(options: DiscordEgressOptions): {
     method: 'PUT' | 'DELETE',
   ): Promise<ChannelCallResult> {
     const channel = messageChannelOf(target);
-    // An interaction has no message to react to.
     if (channel === null) return ok(null);
     const result = await rest({
       method,
@@ -431,7 +344,6 @@ export function createDiscordEgress(options: DiscordEgressOptions): {
       auth: bot(credential),
     });
     if (result.ok) return ok(null);
-    // Removing a reaction that is gone already is success.
     if (method === 'DELETE' && result.status === 404) return ok(null);
     return failed(result);
   }
@@ -455,7 +367,6 @@ export function createDiscordEgress(options: DiscordEgressOptions): {
         'PUT',
       ),
     setWorking: async (credential, target) => {
-      // `/ask` already shows "thinking".
       if (interactionIdOf(target.messageId) !== null) return ok(null);
       const place = await placeOf(credential, target);
       if (!('channel' in place)) return place;
@@ -499,9 +410,7 @@ export function createDiscordEgress(options: DiscordEgressOptions): {
     },
     clearPending: (credential, target) =>
       react(credential, target, PENDING_REACTION, 'DELETE'),
-    // Typing stops on its own.
     endWorking: () => Promise.resolve(ok(null)),
-    // A lost answer is retried with the same nonce, never read back.
     isUnknownDelivery: () => false,
     isPermanent,
     isPermanentEdit: isPermanent,

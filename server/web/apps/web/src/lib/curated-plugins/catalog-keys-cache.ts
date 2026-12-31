@@ -4,16 +4,9 @@ import {
   curatedSkillCatalogWhere,
 } from './catalog-visibility';
 
-/**
- * How long one process trusts its view of which curated skills and plugins a
- * brand's catalog serves. Matches the curated MCP availability cache, so a
- * catalog write reaches every pod's pre-turn checks within the same bound.
- */
 export const CURATED_CATALOG_KEYS_TTL_MS = 30_000;
 
-/** The curated skill and plugin keys one brand's catalog serves. */
 export interface CuratedCatalogKeys {
-  /** Active skills that belong to at least one plugin the brand serves. */
   readonly skillKeys: ReadonlySet<string>;
   readonly pluginKeys: ReadonlySet<string>;
 }
@@ -44,14 +37,6 @@ async function readCuratedCatalogKeys(
   };
 }
 
-/**
- * The curated skill and plugin keys `brandExternalId` serves, by the same
- * rules the bundle producer resolves them with, for the pre-turn check of
- * what a chat's bundle carries (REG-3042). One process reads them at most
- * once per {@link CURATED_CATALOG_KEYS_TTL_MS} per brand, so a turn on a warm
- * process makes no curated catalog read; a failed read is not cached, and a
- * catalog write on this process invalidates at once.
- */
 export function listCuratedCatalogKeys(
   brandExternalId: string,
   now: number = Date.now(),
@@ -76,14 +61,6 @@ function readIntoCache(brandExternalId: string, now: number): CacheEntry {
   return entry;
 }
 
-/**
- * Which of `wanted` the brand's catalog no longer serves, for the pre-turn
- * check (REG-3042). A key the cache has counts as served with no read. The
- * cache can be behind a catalog write another process took, so a key it
- * misses is confirmed against the database by the producer's own filter, one
- * read per kind for the missed keys only, before it counts as missing; when
- * that read finds one, the cache is refreshed. Read failures propagate.
- */
 export async function missingCuratedCatalogKeys(
   brandExternalId: string,
   wanted: {
@@ -122,7 +99,6 @@ export async function missingCuratedCatalogKeys(
           select: { key: true },
         }),
   ]);
-  // Concurrent turns that missed against the same entry refresh it once.
   if (
     (skills.length > 0 || plugins.length > 0) &&
     cache.get(brandExternalId) === entry
@@ -138,7 +114,6 @@ export async function missingCuratedCatalogKeys(
   };
 }
 
-/** Drop this process's cached keys after a curated catalog write. */
 export function invalidateCuratedCatalogKeys(): void {
   cache.clear();
 }

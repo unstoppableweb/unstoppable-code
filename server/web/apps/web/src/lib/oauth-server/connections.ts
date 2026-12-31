@@ -43,7 +43,6 @@ function subjectForConnection(connection: LockedAgentConnection): AuditSubject {
   };
 }
 
-/** A transaction must abort when a selected organization rejects admission. */
 export class OrganizationInclusionRefusal extends Error {
   readonly code = 'invalid_policy' as const;
 
@@ -153,7 +152,6 @@ async function recordStatusTransition(
   return updated;
 }
 
-/** Create a validated connection and its revision-1 audit event in `tx`. */
 export async function createAgentConnection(
   tx: OAuthDb,
   input: {
@@ -164,7 +162,6 @@ export async function createAgentConnection(
     resourceUrl: string;
     issuerUrl: string;
     clientName: string;
-    /** The owner's own name, already validated by `externalAgentLabelSchema`. */
     label: string | null;
     verified: boolean;
     redirectUri: string;
@@ -241,7 +238,6 @@ export async function createAgentConnection(
   return storeOk(connection);
 }
 
-/** Find the newest live connection matching every authorization snapshot. */
 export async function findReauthorizableConnection(
   tx: OAuthDb,
   input: {
@@ -282,7 +278,6 @@ export async function findReauthorizableConnection(
   );
 }
 
-/** Replace a locked row's entire policy, without accepting partial merges. */
 export async function replaceConnectionPolicy(
   tx: OAuthDb,
   input: {
@@ -358,7 +353,6 @@ export async function replaceConnectionPolicy(
   return storeOk(updated);
 }
 
-/** Lock, check ownership/revision, then replace a connection's policy. */
 export async function updateConnectionPolicy(input: {
   connectionExternalId: string;
   ownerUserId: number;
@@ -366,7 +360,6 @@ export async function updateConnectionPolicy(input: {
   policy: unknown;
   catalog: PolicyToolCatalog;
   accessWidened?: boolean;
-  /** Omitted keeps the owner's label; null removes it. */
   label?: string | null;
   now?: Date;
 }): Promise<OAuthStoreResult<LockedAgentConnection>> {
@@ -395,8 +388,6 @@ export async function updateConnectionPolicy(input: {
       ) {
         return replaced;
       }
-      // A label is the owner's display text, not access: it neither bumps the
-      // revision nor records an audit event.
       return storeOk(
         await tx.agentConnection.update({
           where: { id: connection.id },
@@ -413,13 +404,6 @@ export async function updateConnectionPolicy(input: {
   }
 }
 
-/**
- * Move one owned connection to `desiredStatus` inside the caller's
- * transaction, under its row lock. Revoking a connection that is already
- * REVOKED or EXPIRED is a no-op that returns it unchanged, so a caller that
- * revokes as part of a larger change (CAN-7606 Slack supersede and unlink)
- * never fails on a connection someone else already ended.
- */
 async function transitionOwnedConnectionInTx(
   tx: OAuthDb,
   input: OwnerConnectionInput,
@@ -481,13 +465,6 @@ function transitionOwnedConnection(
   );
 }
 
-/**
- * Revoke an owned connection in the caller's transaction: its status, every
- * token row and its active refresh-family pointer, with the audit events.
- * A connection already REVOKED or EXPIRED is left as is (`ok`). `ownerUserId`
- * is the connection's owner, which may differ from the acting account (a
- * Slack user moving to another account supersedes the old owner's link).
- */
 export async function revokeConnectionInTx(
   tx: OAuthDb,
   input: { connectionExternalId: string; ownerUserId: number; now?: Date },
@@ -513,28 +490,24 @@ export async function revokeConnectionInTx(
   return result;
 }
 
-/** Pause an active connection while preserving its token family. */
 export function pauseConnection(
   input: OwnerConnectionInput,
 ): Promise<OAuthStoreResult<LockedAgentConnection>> {
   return transitionOwnedConnection(input, AgentConnectionStatus.PAUSED);
 }
 
-/** Resume a paused, non-expired connection. */
 export function resumeConnection(
   input: OwnerConnectionInput,
 ): Promise<OAuthStoreResult<LockedAgentConnection>> {
   return transitionOwnedConnection(input, AgentConnectionStatus.ACTIVE);
 }
 
-/** Revoke a connection, all token rows and its active refresh-family pointer. */
 export function revokeConnection(
   input: OwnerConnectionInput,
 ): Promise<OAuthStoreResult<LockedAgentConnection>> {
   return transitionOwnedConnection(input, AgentConnectionStatus.REVOKED);
 }
 
-/** Materialize due expiries one locked connection transaction at a time. */
 export async function expireConnectionsDue(input: {
   now?: Date;
   limit: number;

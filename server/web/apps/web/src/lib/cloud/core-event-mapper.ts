@@ -1,37 +1,3 @@
-// ---------------------------------------------------------------------------
-// Pure mapper: agentic-core agent-session SSE frames → portal chat events.
-//
-// Core streams turn progress as `message.start` / `message.delta` /
-// `message.finish` frames keyed by `sourceKey` (no stable message id on the
-// wire), plus `artifact.created` frames that REPLAY on reconnect and durable
-// retry. This module accumulates them into `RemoteControlChatMessage` snapshots the
-// shared `@canopy/app-state` chat store consumes via `chat.message` events:
-// one synthetic message id per (sourceKey, turn, step), with text and tool
-// activity split into ordered sub-messages. Artifacts dedupe on
-// (toolCallId, artifactIndex) and attach as `attachment` parts (whose
-// `data.text` the shared ChatPartView renders as a collapsible block).
-//
-// `tool.call` / `tool.result` / `message.reasoning` land here too (CAN-2344).
-// Tools correlate on `toolCallId` into `tool_use` parts with their result
-// folded in; reasoning accumulates into ONE `thinking` part pinned ahead of
-// them — from the deltas, from the terminal `message.finish` summary, or from
-// both, since a harness may stream neither, either, or the two together.
-// Frames with no identity of their own — text/reasoning deltas and an id-less
-// tool call — dedupe on the frame's own SSE id instead. Core replays durable
-// tool rows on every reconnect and races its live and durable delivery paths,
-// so the fold has to absorb duplicates and a result that arrives before its
-// call — see `foldToolActivity`.
-//
-// That fold is EXPORTED, not private, because the reload projection
-// (`cloud-snapshot.ts`) runs the same one over the same events read back from
-// core's durable log. Live and hydrated parts agree by construction rather
-// than by two implementations being kept in step.
-//
-// Browser-safe with stream-local mutable replay and message indexes. Frames arrive
-// already parsed by `@/lib/cloud/core-wire` (the EventSource handler owns that
-// call), so nothing here touches a raw core payload.
-// ---------------------------------------------------------------------------
-
 import {
   EMPTY_AGENT_TASK_FOLD,
   applyAgentTaskUpsert,
@@ -92,21 +58,15 @@ interface ToolPartLocation {
   readonly index: number;
 }
 
-/** The ordered, streaming assistant messages comprising one core turn. */
 interface ActiveTurn {
   readonly turnId?: string;
-  /** Stable namespace used only to synthesize Portal message ids. */
   readonly sourceKey: string;
-  /** Opaque Core turn identity; absent when Core has not supplied one. */
   readonly exactSourceKey?: string;
   readonly turn: number;
   readonly step: number;
   readonly messages: ActiveMessage[];
-  /** Reasoning is always projected on the first sub-message. */
   readonly reasoning: string;
-  /** Replay protection remains turn-scoped across text/tool transitions. */
   readonly appliedEventIds: Set<string>;
-  /** Correlates each result with the sub-message that emitted its call. */
   readonly toolCallParts: ReadonlyMap<string, ToolPartLocation>;
 }
 
@@ -189,8 +149,6 @@ function retainSpawnMessages(
       excess--;
     }
   }
-  // Unresolved spawns have no task liveness evidence. Bound those only after
-  // finished owners; known live tasks always survive (the session limit is 16).
   for (const message of classified) {
     if (excess <= 0) break;
     if (message.taskStatus === undefined || message.taskStatus === 'unknown') {
@@ -205,25 +163,15 @@ export interface MapperState {
   readonly agentTasks: AgentTaskFoldState;
   readonly canonicalTaskProjection: boolean;
   readonly settledSpawnMessages: readonly SettledSpawnMessage[];
-  /** Turn currently streaming (between message.start and message.finish). */
   readonly active: ActiveTurn | null;
-  /** Mid-turn harness failure waiting for the authoritative finish frame. */
   readonly pendingError: MapperErrorMetadata | null;
-  /** Failed finish retained for Core's following error-detail frame. */
   readonly finishedErrorTurn: ActiveTurn | null;
-  /** Monotonic per-stream turn counter used to synthesize message ids. */
   readonly turn: number;
-  /** `(toolCallId:artifactIndex)` keys already attached (replay dedupe). */
   readonly seenArtifacts: ReadonlySet<string>;
-  /** Durable harness-warning event ids already projected during this stream. */
   readonly seenHarnessWarningIds: ReadonlySet<string>;
-  /** Identity source for live warning frames that carry no SSE id. */
   readonly harnessWarningCount: number;
-  /** Durable compaction event ids already projected during this stream. */
   readonly seenCompactionIds: ReadonlySet<string>;
-  /** Identity source for live compaction frames that carry no SSE id. */
   readonly compactionCount: number;
-  /** Millisecond clock injected for determinism in tests. */
   readonly now: () => number;
 }
 
@@ -245,23 +193,12 @@ export function createMapperState(now?: () => number): MapperState {
   };
 }
 
-/**
- * Namespace a tool frame synthesizes its message under. Core's tool frames
- * carry no `sourceKey` (the client contract strips it), so a tool arriving
- * before any message frame cannot name its own turn.
- */
 const DEFAULT_TOOL_SOURCE_KEY = 'assistant';
 
 export interface MapCoreFrameResult {
   readonly state: MapperState;
   readonly events: readonly RemoteControlChatEventPayload[];
-  /** Whether a parsed finish ended this mapper turn or belonged to another. */
   readonly terminalDisposition?: 'accepted' | 'stale';
-  /**
-   * A transient phase the harness reported for the in-flight turn
-   * (`harness.event` `kind: 'status'`). `null` clears it. Carried out of band
-   * because it is not transcript content: no message is emitted for it.
-   */
   readonly streamingStatus?: 'compacting' | null;
 }
 
@@ -302,11 +239,6 @@ function toMessage(
   return message;
 }
 
-/**
- * THE part order, shared by the live mapper and the reload projection so the
- * two agree: the turn's thinking block first, then everything the turn did in
- * the order it did it.
- */
 const composedParts = new WeakMap<
   readonly RemoteControlChatPart[],
   { reasoning: string; parts: RemoteControlChatPart[] }
@@ -324,7 +256,6 @@ export function composeParts(
   return result;
 }
 
-/** Fresh active message for frames that arrive without a message.start. */
 function newMessage(
   target: CloudStreamTarget,
   sourceKey: string,
@@ -450,7 +381,6 @@ function emit(
   };
 }
 
-/** Copy for warning codes Core may send without a message of its own. */
 const HARNESS_WARNING_COPY: Readonly<Partial<Record<string, string>>> = {
   [BACKGROUND_WORK_SETTINGS_KEPT]: BACKGROUND_WORK_SETTINGS_KEPT_NOTICE,
 };
@@ -467,8 +397,6 @@ function harnessWarningText(
   return `${headline}\n\n${details.map((detail) => `- ${escapeWarningDetail(detail)}`).join('\n')}`;
 }
 
-// Character references stay literal through both Markdown and its math pass.
-// Backslash-escaped brackets/parentheses are interpreted as math delimiters.
 function escapeWarningDetail(value: string): string {
   return value.replace(
     /[\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e]/g,
@@ -486,27 +414,17 @@ function harnessWarningDetails(warning: CloudHarnessWarning): string[] {
   ];
 }
 
-/**
- * Fold one core tool result into a standalone `tool_result` part — the shape
- * used only when its call has not been seen. Once the call arrives the result
- * moves onto the `tool_use` part and this one is dropped.
- */
 export function coreToolResultToPart(
   result: CloudCoreToolResult,
 ): RemoteControlChatPart {
   return { kind: 'tool_result', data: toolResultData(result) };
 }
 
-/**
- * Attach a result to a `tool_use` part, preserving every other field the part
- * already carries.
- */
 function withFoldedResult(
   part: RemoteControlChatPart,
   result: CloudCoreToolResult,
 ): RemoteControlChatPart {
   const data = partData(part);
-  // A Delegate Task call becomes its managed card once its result is in.
   const { toolName, input, toolUseId } = data;
   if (
     part.kind === 'tool_use' &&
@@ -526,27 +444,11 @@ function withFoldedResult(
   return { ...part, data: { ...data, result: toolResultData(result) } };
 }
 
-/**
- * A message's tool parts plus the call index that correlates them. THE shared
- * fold state: the live mapper carries one per streaming message and the reload
- * projection builds one per hydrated turn, so both produce the same parts from
- * the same events instead of agreeing by convention.
- */
 export interface ToolPartFold {
   readonly parts: readonly RemoteControlChatPart[];
-  /** `toolCallId` → index into `parts` of its `tool_use`. */
   readonly callIndexById: ReadonlyMap<string, number>;
 }
 
-/**
- * Fold one tool event into the accumulated parts. Returns `null` when the
- * event changed nothing — a REPLAY of a call or a result already folded, which
- * core produces on every reconnect and on the durable/live delivery race.
- *
- * Three orderings are all handled: call→result, a duplicated event either way
- * round, and result→call (the standalone `tool_result` the result created is
- * removed and its outcome carried onto the arriving `tool_use`).
- */
 export function foldToolActivity(
   fold: ToolPartFold,
   activity: CloudCoreToolActivity,
@@ -556,13 +458,11 @@ export function foldToolActivity(
     : foldToolResult(fold, activity.result);
 }
 
-/** Empty fold — the start of a turn. */
 export const EMPTY_TOOL_PART_FOLD: ToolPartFold = {
   parts: [],
   callIndexById: new Map(),
 };
 
-/** Fold a whole ordered history into parts (the reload projection's entry). */
 export function foldToolActivityHistory(
   activity: readonly CloudCoreToolActivity[],
 ): RemoteControlChatPart[] {
@@ -586,11 +486,7 @@ function foldToolCall(
   if (orphanIndex >= 0) parts.splice(orphanIndex, 1);
   parts.push(coreToolCallToPart(call, orphanResultOf(orphan)));
   const callIndexById = new Map(fold.callIndexById);
-  // An id-less call is rendered but NEVER keyed: core's own dedup ledger
-  // refuses to key one for the same reason — every id-less call would collapse
-  // onto a single key and all but the first would vanish.
   if (id !== undefined) {
-    // Removing the orphan shifted every later index down by one.
     if (orphanIndex >= 0) {
       for (const [key, index] of callIndexById) {
         if (index > orphanIndex) callIndexById.set(key, index - 1);
@@ -620,15 +516,6 @@ function foldToolResult(
   return { ...fold, parts: [...fold.parts, coreToolResultToPart(result)] };
 }
 
-/**
- * Apply one tool frame to the streaming message, suppressing a replay.
- *
- * A frame carrying a `toolCallId` dedupes on that id inside the fold. One
- * WITHOUT an id has no payload identity to key on at all — core refuses to key
- * those, and so does the fold, because collapsing them would drop distinct
- * tools the model really ran. Its SSE id is what separates a genuinely new
- * id-less frame from a re-delivery of the same one.
- */
 function applyToolFrame(
   turn: ActiveTurn,
   activity: CloudCoreToolActivity,
@@ -647,7 +534,6 @@ function applyToolFrame(
   };
 }
 
-/** Apply one tool event to the ordered streaming turn. */
 function applyToolActivity(
   turn: ActiveTurn,
   activity: CloudCoreToolActivity,
@@ -743,10 +629,6 @@ function reconcileFinalText(turn: ActiveTurn, finalText: string): ActiveTurn {
     return updateMessage(turn, turn.step, { ...current, text: tail });
   }
 
-  // A recovered terminal payload may replace a failed partial reply rather
-  // than extend it. Keep the earlier emitted step intact—the message protocol
-  // has no deletion event—and put the authoritative recovery in the final
-  // sub-message instead of turning the earlier row into a blank message.
   return updateMessage(turn, turn.step, {
     ...current,
     text: finalText,
@@ -781,12 +663,10 @@ function orphanResultOf(
   };
 }
 
-/** Whether a `tool_use` already carries exactly this result (replay no-op). */
 function isSameFoldedResult(
   part: RemoteControlChatPart,
   result: CloudCoreToolResult,
 ): boolean {
-  // A managed card took its call's result already; a replay changes nothing.
   if (part.kind === 'agent' && 'delegation' in partData(part)) return true;
   const existing = partData(part).result;
   if (existing === null || typeof existing !== 'object') return false;
@@ -863,8 +743,6 @@ export function projectMapperAgentTasks(
 ): MapCoreFrameResult {
   if (state.agentTasks === agentTasks && state.canonicalTaskProjection)
     return { state, events: [] };
-  // V2 snapshots own finished turns; synthetic owners must not overwrite
-  // their durable identity or reintroduce the live content-block segments.
   const next: MapperState = {
     ...state,
     agentTasks,
@@ -898,17 +776,10 @@ export function projectMapperAgentTasks(
   };
 }
 
-/** Feed one parsed SSE frame; returns the portal chat events to emit (0..n). */
 export function mapCoreFrame(
   state: MapperState,
   target: CloudStreamTarget,
   frame: CloudWireFrame,
-  /**
-   * The frame's own SSE `id`, when core sent one. The replay guard for the two
-   * frames that carry no identity of their own: a reasoning delta, and a tool
-   * call or result core sent with no `toolCallId`. Omitted, those frames lose
-   * replay protection rather than changing behavior.
-   */
   eventId?: string,
 ): MapCoreFrameResult {
   const now = state.now();
@@ -934,7 +805,6 @@ export function mapCoreFrame(
     );
     if (agentTasks === null) return { state, events: [] };
     const next: MapperState = { ...state, agentTasks };
-    // A collaboration call one task issues can change another task's card.
     return {
       state: next,
       events: reemitTaskOwners(next, target, now, [
@@ -950,10 +820,6 @@ export function mapCoreFrame(
   }
 
   if (frame.type === 'tool.call' || frame.type === 'tool.result') {
-    // Root Codex collaboration evidence folds before ordinary tool handling.
-    // A follow-up that reaches a known card refreshes that card wherever it
-    // was spawned and adds nothing to the reply; any other call, including
-    // every spawn, still takes the ordinary path.
     const turnKey = state.active?.turnId ?? state.active?.exactSourceKey;
     const agentTasks = applyAgentTaskFrame(
       state.agentTasks,
@@ -1032,8 +898,6 @@ export function mapCoreFrame(
 
     case 'message.delta': {
       if (frame.textDelta.length === 0) return { state, events: [] };
-      // A reconnect can resume mid-turn (past message.start) — synthesize the
-      // active message instead of dropping the tail and wedging the turn.
       let base =
         state.active ??
         synthesizeActive(
@@ -1105,9 +969,6 @@ export function mapCoreFrame(
 
     case 'message.reasoning': {
       if (frame.reasoningDelta.length === 0) return { state, events: [] };
-      // Same mid-turn-resume tolerance as message.delta: reasoning can be the
-      // first thing a reconnect sees, and a dropped delta is a hole in the
-      // thinking block nothing later fills.
       let base =
         state.active ??
         synthesizeActive(
@@ -1129,8 +990,6 @@ export function mapCoreFrame(
       }
       const turn = state.active ? state.turn : state.turn + 1;
       if (eventId !== undefined && base.appliedEventIds.has(eventId)) {
-        // Already applied. Still adopt the synthesized message, so the turn it
-        // opened is not re-opened under a different id by the next frame.
         return { state: { ...state, active: base, turn }, events: [] };
       }
       const appliedEventIds =
@@ -1196,9 +1055,6 @@ export function mapCoreFrame(
         frame.call.toolCallId,
         eventId,
       );
-      // Null means the frame changed nothing (a replayed call). Still adopt
-      // the synthesized message so the turn it opened is not re-opened by the
-      // next frame under a different id.
       const next: MapperState = { ...state, active: active ?? base, turn };
       if (!active) return { state: next, events: [] };
       const location = orphanLocation?.step ?? active.step;
@@ -1316,10 +1172,6 @@ export function mapCoreFrame(
       ) {
         return { state, events: [], terminalDisposition: 'stale' };
       }
-      // Same mid-turn-resume tolerance as message.delta: a finish with no
-      // active message must still end the turn (empty text is better than a
-      // forever-streaming spinner; the transcript hydrates the real text on
-      // the next reload).
       let base =
         state.active ??
         synthesizeActive(
@@ -1333,17 +1185,6 @@ export function mapCoreFrame(
         base = { ...base, exactSourceKey: frame.sourceKey };
       }
       const turn = state.active ? state.turn : state.turn + 1;
-      // The terminal frame is authoritative over accumulated deltas, for text
-      // and reasoning alike: a recovered turn streams its failed partial text
-      // and then delivers the real reply whole here, and a harness that emits
-      // no `message.reasoning` deltas delivers its whole summary here too. So
-      // each terminal value REPLACES what the deltas built, and each ABSENT
-      // one keeps them — replacing reasoning in place rather than appending it
-      // is what keeps a turn with both to ONE thinking block.
-      //
-      // Spread over `base`, never rebuilt from it: `parts`, the tool
-      // correlation table, and the artifacts folded into them have to survive
-      // this reconciliation untouched.
       const isCancelledFinish =
         frame.finishReason === 'interrupted' ||
         frame.finishReason === 'cancelled';
@@ -1440,9 +1281,6 @@ export function mapCoreFrame(
       };
     }
 
-    // A frame the boundary could not read is a failure of this turn, not a
-    // frame to drop on the floor, so the chat shows a failed message instead of
-    // a spinner that never resolves and a loss nobody can see.
     case 'unparseable': {
       if (!state.active) return { state, events: [] };
       const failed = messageEvent(
@@ -1461,9 +1299,6 @@ export function mapCoreFrame(
       return { state: next, events: [failed] };
     }
 
-    // Harness errors can precede the authoritative finish or follow it. A
-    // trailing error enriches the sealed failed message without reopening the
-    // turn or replacing its safe final text.
     case 'error': {
       const pendingError: MapperErrorMetadata = {
         ...(frame.errorCode === undefined
@@ -1574,23 +1409,12 @@ export function mapCoreFrame(
     }
 
     case 'ignored':
-      // sandbox.status / heartbeat / lifecycle frames (and harness events the
-      // surface does not render) are intentionally not surfaced.
       return { state, events: [] };
     case 'task.error':
-      // Folded into its task above; a task's failure never fails the turn.
       return { state, events: [] };
   }
 }
 
-/**
- * Redraw a streaming turn's tool rows for a page that attached mid-turn. Its
- * rows exist only as this mapper's overlay until the turn's message lands,
- * and a reload or rebind replays no earlier tool frame: a turn suspended on a
- * question or approval (REG-3107) streams nothing at all. Replays the turn's
- * durable tool events as live frames. A mapper already following a turn is
- * left alone, and a frame that arrives later for the same call dedupes.
- */
 export function seedProvisionalTools(
   state: MapperState,
   target: CloudStreamTarget,
@@ -1599,7 +1423,6 @@ export function seedProvisionalTools(
 ): MapCoreFrameResult {
   if (state.active !== null || activity.length === 0)
     return { state, events: [] };
-  // The live path projects no event for the start either.
   let next = mapCoreFrame(state, target, {
     type: 'message.start',
     role: 'assistant',

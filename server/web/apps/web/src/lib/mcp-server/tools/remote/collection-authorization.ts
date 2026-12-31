@@ -15,7 +15,6 @@ import {
   type RemoteProjectWriteAuthorization,
 } from './remote-write';
 
-/** Collection checks current access to the project, not the created target. */
 export async function authorizeConnectedProjectCollection(
   input: { projectId: string },
   context: ServerAuthorizedToolContext,
@@ -34,7 +33,6 @@ export async function authorizeConnectedProjectCollection(
   return authorizeRemoteProjectWrite(context, project.value.project);
 }
 
-/** Stable task identities survive deletion and retain their project scope. */
 export async function authorizeConnectedTaskCollection(
   input: { taskId: string },
   context: ServerAuthorizedToolContext,
@@ -58,7 +56,6 @@ export async function authorizeConnectedTaskCollection(
   return authorizeConnectedProjectCollection({ projectId }, context, remote);
 }
 
-/** Recheck archived chat identity scope without requiring a live chat. */
 export async function authorizeConnectedChatCollection(
   input: { taskId: string; chatId: string },
   context: ServerAuthorizedToolContext,
@@ -80,7 +77,5 @@ export async function authorizeConnectedChatCollection(
   ) {
     return remoteNotFound();
   }
-  // Standalone identities retain their project, not the Work Entry ID. The
-  // confirmation outcome already binds the authorized task/chat arguments.
   return authorizeConnectedTaskCollection(input, context, remote);
 }

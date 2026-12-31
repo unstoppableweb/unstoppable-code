@@ -22,16 +22,6 @@ import { fetchBackendUrl } from '@/lib/backend-api/base';
 
 const DELETE_CARD_ERROR = 'Unable to remove card.';
 
-/**
- * The personal saved card's affordances: an "Add card" CTA when there is no
- * card, or Edit / Delete icons when one is on file. Owns the add/replace modal
- * and the destructive delete confirm dialog. Renders no card container of its
- * own — it lives inside the shared saved-card subcard.
- *
- * `openRequestId` opens the add/replace modal on arrival (a desktop "Add card"
- * or "Manage payment method" handoff), once per request id. Opening never
- * saves anything: the modal keeps its own explicit submit.
- */
 export function PaymentMethodActions({
   paymentMethod,
   onCardMutated,
@@ -44,8 +34,6 @@ export function PaymentMethodActions({
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
-  // Adopt a new open request without an effect ("adjusting state on prop
-  // change"): each request id opens the modal at most once.
   if (openRequestId !== null && openRequestId !== handledRequestId) {
     setHandledRequestId(openRequestId);
     setModalOpen(true);
@@ -63,7 +51,6 @@ export function PaymentMethodActions({
         throw new Error(`Unexpected status ${res.status}`);
       }
       setConfirmDeleteOpen(false);
-      // Reuse the post-save refresh so the panel reflects the removed card.
       onCardMutated();
     } catch (error) {
       setDeleteError(DELETE_CARD_ERROR);

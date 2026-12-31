@@ -7,12 +7,6 @@ import { StatusLabel } from '../../primitives/StatusLabel';
 import { Tooltip } from '../../primitives/Tooltip';
 import { CLEAN_ICON_BUTTON_VARIANT } from '../chat-look';
 
-/**
- * Where a reply's read aloud is. `preparing`: the voices are downloading
- * (`percent`, or null before the first progress). `loading`: the speech
- * engine is starting. `playing`: the reply is being read. `failed`: the
- * last try could not play; `message` says why.
- */
 export type ReadAloudActionState =
   | { readonly phase: 'idle' }
   | { readonly phase: 'preparing'; readonly percent: number | null }
@@ -22,7 +16,6 @@ export type ReadAloudActionState =
 
 interface ChatReadAloudActionProps {
   readonly state: ReadAloudActionState;
-  /** Starts reading, or stops a read that is getting ready or playing. */
   readonly onToggle: () => void;
   readonly dataTestId?: string;
 }
@@ -30,7 +23,6 @@ interface ChatReadAloudActionProps {
 const READ_LABEL = 'Read aloud';
 const STOP_LABEL = 'Stop reading aloud';
 
-/** What the row says beside the button while the voice gets ready. */
 function statusText(state: ReadAloudActionState): string | null {
   switch (state.phase) {
     case 'preparing':
@@ -44,13 +36,6 @@ function statusText(state: ReadAloudActionState): string | null {
   }
 }
 
-/**
- * A reply's read aloud action (CAN-8467): one quiet icon button in its
- * action row, beside Copy, the same size and ink. The same button stops
- * it. While the voices download on first use, a ring shows the progress
- * and the row says how far along it is; a failure says why, beside the
- * button, until the next try.
- */
 export function ChatReadAloudAction({
   state,
   onToggle,

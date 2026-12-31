@@ -46,40 +46,17 @@ import { selectionFilters } from './export-filters';
 
 const logger = loggerFor('org-transcript-export');
 
-/**
- * Turns read per page. Each page is one database read and loads its archive
- * objects in parallel. Large sessions hold thousands of turns, so a page of
- * 8 spent most of an export on round trips; 32 (about 5 MB of transcript on
- * average) keeps a page and the one read ahead of it small.
- */
 const EXPORT_TURN_PAGE = 32;
 
-/**
- * Sessions up to this size, by the selection rule's byte measure, are read
- * once, ahead of the ZIP, and both formats render from memory. Larger
- * sessions are read once too, one page at a time: the Markdown streams into
- * the ZIP while the JSONL is spooled, gzipped, to local disk for the next
- * entry.
- */
 const PRELOAD_SESSION_BYTES = 16 * 1024 * 1024;
 
-/**
- * Sessions read ahead of the ZIP at once, and their combined bytes. Reading
- * ahead overlaps each session's database and archive round trips with the
- * ZIP's work instead of waiting on them one session at a time. The window is
- * counted in stored bytes; held as decoded turns (UTF-16 strings and objects)
- * it takes a few times that, plus each in-flight read's archive objects, all
- * well inside the worker's heap cap.
- */
 const PRELOAD_SESSIONS = 6;
 const PRELOAD_WINDOW_BYTES = 64 * 1024 * 1024;
 
-/** Waits before the second and third try of a read that hit a connection error. */
 const READ_RETRY_DELAYS_MS = [1_000, 4_000];
 
 export type ExportPermanentReason = 'too_large' | 'unreadable';
 
-/** A failure retrying won't fix: the export ends `FAILED` with this reason. */
 export class ExportPermanentError extends Error {
   constructor(
     readonly reason: ExportPermanentReason,
@@ -99,7 +76,6 @@ export interface ExportZipInput {
   filters: ExportFilters;
   asOf: Date;
   env?: TelemetryEnv;
-  /** Aborts at the in-container deadline or when the lease is lost. */
   signal: AbortSignal;
 }
 
@@ -120,13 +96,6 @@ interface ZipState {
   summaryCount: number;
 }
 
-/**
- * Counts toward the content cap the same quantity the request-time estimate
- * sums: each turn's body once (by the selection rule's per-turn measure) plus
- * the plaintext of the selected extras. Rendered headers and the second
- * transcript format aren't counted, so a selection the estimate accepts
- * doesn't fail here.
- */
 function checkBudget(state: ZipState, added: number, signal: AbortSignal) {
   signal.throwIfAborted();
   state.contentBytes += added;
@@ -138,7 +107,6 @@ function checkBudget(state: ZipState, added: number, signal: AbortSignal) {
   }
 }
 
-/** Passes the ZIP through, failing once it outgrows the download cap. */
 function downloadCap(): Transform {
   let bytes = 0;
   return new Transform({
@@ -158,14 +126,6 @@ function downloadCap(): Transform {
   });
 }
 
-/**
- * Runs a database read, trying again after a connection error: a pool timeout
- * opening a connection through the shared Cloud SQL proxy, or a dropped one.
- * Every export read is idempotent; other errors fail at once. Model reads also
- * get the client's own single retry, so a read makes at most six attempts:
- * under two minutes at the CronJob's 15 s connection timeout, well inside the
- * attempt's deadline.
- */
 async function readWithRetry<T>(
   signal: AbortSignal,
   read: () => Promise<T>,
@@ -188,11 +148,6 @@ async function readWithRetry<T>(
   }
 }
 
-/**
- * Every matched session by the shared selection rule, newest first, in one
- * statement: paging would repeat the key selection, which scans every
- * in-range turn, once per page.
- */
 async function enumerateSessions(input: ExportZipInput): Promise<SessionRow[]> {
   const sessions = await readWithRetry(input.signal, () =>
     queryMatchedSessions(
@@ -210,7 +165,6 @@ async function enumerateSessions(input: ExportZipInput): Promise<SessionRow[]> {
   return sessions;
 }
 
-/** The selection rule's `TURN_BODY_BYTES`: the hot body's length, else the archived plaintext size. */
 function turnBodyBytes(row: SessionTurnRow): number {
   return row.encryptedBody !== null
     ? Buffer.byteLength(row.encryptedBody)
@@ -220,11 +174,9 @@ function turnBodyBytes(row: SessionTurnRow): number {
 interface SessionPage {
   rows: SessionTurnRow[];
   turns: OrgTranscriptTurn[];
-  /** Archive objects this page read. */
   archiveKeys: Set<string>;
 }
 
-/** One page of a session's turns, projected, or `null` past the last. */
 async function readSessionPage(
   input: ExportZipInput,
   session: SessionRow,
@@ -232,8 +184,6 @@ async function readSessionPage(
   after: { startedAt: Date; id: number } | undefined,
 ): Promise<SessionPage | null> {
   input.signal.throwIfAborted();
-  // Selected immediately before loading bodies, so whichever tier the
-  // archiver left current is the one read.
   const rows = await readWithRetry(input.signal, () =>
     selectSessionTurnRows(input.orgId, session.key, {
       ...(after === undefined ? {} : { after }),
@@ -254,13 +204,6 @@ async function readSessionPage(
   return { rows, turns: projected.map(toTranscriptTurn), archiveKeys };
 }
 
-/**
- * A session's turns, one page at a time, read once: each page records its
- * unavailable turns and counts toward the budget. The next page is read while
- * the caller writes this one, and an archive object is dropped once the
- * pages after it no longer use it, so a session over many archive objects
- * holds only the current ones (each at most 64 MiB).
- */
 async function* sessionPages(
   input: ExportZipInput,
   state: ZipState,
@@ -280,7 +223,6 @@ async function* sessionPages(
               startedAt: last.startedAt,
               id: last.id,
             });
-      // A failed read ahead fails the session when it's awaited above.
       next.catch(() => undefined);
       for (const turn of page.turns) {
         if (turn.unavailable !== undefined) state.unavailableTurns.add(turn.id);
@@ -291,9 +233,6 @@ async function* sessionPages(
         input.signal,
       );
       yield page.turns;
-      // Pages run in time order, and so normally do a session's archive
-      // objects: once the next page no longer reads one, it's done. A turn
-      // archived out of order only costs reading its object again.
       const following = await next;
       for (const key of page.archiveKeys) {
         if (following === null || !following.archiveKeys.has(key)) {
@@ -302,14 +241,11 @@ async function* sessionPages(
       }
     }
   } finally {
-    // An early exit leaves the read ahead running: let it settle (it stops at
-    // the export's abort) and drop what it cached.
     await next.catch(() => undefined);
     cache.clear();
   }
 }
 
-/** One format of a session from its pages, the Markdown with its header. */
 async function* renderSession(
   input: ExportZipInput,
   session: SessionRow,
@@ -328,11 +264,6 @@ async function* renderSession(
   }
 }
 
-/**
- * Reads sessions up to `PRELOAD_SESSION_BYTES` ahead of the ZIP, in ZIP
- * order, within `PRELOAD_SESSIONS` and `PRELOAD_WINDOW_BYTES`. A session's
- * read stays held until the ZIP has written both of its formats.
- */
 class SessionPreloader {
   private readonly reads = new Map<
     SessionRow,
@@ -352,7 +283,6 @@ class SessionPreloader {
     return session.bodyBytes <= PRELOAD_SESSION_BYTES;
   }
 
-  /** Starts reads while the window has room; the oldest unreleased one always fits. */
   fill(): void {
     while (this.next < this.sessions.length) {
       const session = this.sessions[this.next];
@@ -371,7 +301,6 @@ class SessionPreloader {
       this.next += 1;
       this.heldBytes += session.bodyBytes;
       const reading = this.read(session);
-      // A failed read fails the ZIP when its entry is reached.
       reading.catch(() => undefined);
       this.reads.set(session, reading);
     }
@@ -405,14 +334,6 @@ async function readSession(
   return pages;
 }
 
-/**
- * A large session's Markdown, streamed into the ZIP from one read that also
- * writes its JSONL, gzipped, to `spoolPath` for `spooledJsonl`. The rendered
- * JSONL is far smaller than the stored bodies (staging's ZIPs were 23 to 36x
- * smaller), but image-heavy text compresses only about 2x, so the CronJob
- * bounds `/tmp` (`transcriptExportCron.tmpSizeLimit`) inside an explicit
- * ephemeral-storage request.
- */
 async function* markdownWithJsonlSpool(
   input: ExportZipInput,
   state: ZipState,
@@ -422,9 +343,6 @@ async function* markdownWithJsonlSpool(
   input.signal.throwIfAborted();
   yield Buffer.from(renderSessionMarkdownHeader(session.summary));
   const gzip = createGzip({ level: 1 });
-  // Bound to the export's abort: yazl never destroys an entry it stops
-  // reading, so a stopped export could leave this generator paused at a
-  // `yield` with the spool's file open. The worker aborts on every failure.
   const spooled = pipeline(gzip, createWriteStream(spoolPath), {
     signal: input.signal,
   });
@@ -434,8 +352,6 @@ async function* markdownWithJsonlSpool(
     for await (const turns of sessionPages(input, state, session)) {
       const jsonl = renderTurnsJsonl(turns);
       if (jsonl.length > 0 && !gzip.write(jsonl)) {
-        // A spool that fails while this waits never drains; its pipeline
-        // rejects instead.
         await Promise.race([
           once(gzip, 'drain', { signal: input.signal }),
           spooled,
@@ -448,7 +364,6 @@ async function* markdownWithJsonlSpool(
     await spooled;
     complete = true;
   } finally {
-    // A throw or an early close: close the spool and remove it.
     if (!complete) {
       gzip.destroy();
       await spooled.catch(() => undefined);
@@ -457,13 +372,11 @@ async function* markdownWithJsonlSpool(
   }
 }
 
-/** A large session's JSONL, read back from its spool, which is then deleted. */
 async function* spooledJsonl(
   input: ExportZipInput,
   spoolPath: string,
 ): AsyncGenerator<Buffer> {
   const gunzip = createGunzip();
-  // Bound to the export's abort, like the spool's writer.
   const reading = pipeline(createReadStream(spoolPath), gunzip, {
     signal: input.signal,
   });
@@ -487,9 +400,6 @@ function lazy(
 ): void {
   zip.addReadStreamLazy(path, (callback) => {
     const stream = Readable.from(source());
-    // yazl pipes the entry without an error listener, so a failed read would
-    // be an uncaught exception and the ZIP would never finish. Fail the ZIP
-    // instead, which fails the export through its normal outcome.
     stream.once('error', (error) => zip.emit('error', error));
     callback(null, stream);
   });
@@ -499,20 +409,11 @@ function memberSegment(member: OrgTranscriptMember): string {
   return safePathSegment(member.name ?? 'Former member', member.id ?? 'member');
 }
 
-/**
- * Writes the export ZIP to `output`. Every session is read once. Sessions up
- * to `PRELOAD_SESSION_BYTES` are read a few ahead of the ZIP and both formats
- * render from that read; larger sessions stream one page at a time, the
- * JSONL through a spool, so they are never held whole. `manifest.json` and
- * `index.csv` come last, with final counts.
- */
 export async function writeExportZip(
   input: ExportZipInput,
   output: Writable,
 ): Promise<ExportZipResult> {
   const sessions = await enumerateSessions(input);
-  // Only sessions too large to hold spool, so an export without one needs
-  // no writable temp directory.
   const spoolDir = sessions.every(SessionPreloader.preloads)
     ? null
     : await mkdtemp(join(tmpdir(), 'org-transcript-export-'));
@@ -520,7 +421,6 @@ export async function writeExportZip(
     return await writeSessionsZip(input, output, sessions, spoolDir);
   } finally {
     if (spoolDir !== null) {
-      // A cleanup failure must not replace the export's own outcome.
       await rm(spoolDir, { recursive: true, force: true }).catch(
         (error: unknown) => {
           logger.warn('Export spool cleanup failed', safeErrorMeta(error));
@@ -534,7 +434,6 @@ async function writeSessionsZip(
   input: ExportZipInput,
   output: Writable,
   sessions: readonly SessionRow[],
-  /** Set whenever a session is too large to hold. */
   spoolDir: string | null,
 ): Promise<ExportZipResult> {
   const state: ZipState = {
@@ -553,10 +452,6 @@ async function writeSessionsZip(
   const failure = new Promise<never>((_, reject) => {
     zip.on('error', reject);
   });
-  // yazl starts writing entries as they're added, so either can reject while
-  // the plan and summary listings below are still loading. Mark both handled
-  // now (the race at the end still sees the rejection) so an early failure
-  // isn't an unhandled rejection, which the worker treats as fatal.
   written.catch(() => undefined);
   failure.catch(() => undefined);
   const paths = new UniquePathAllocator();
@@ -648,7 +543,6 @@ async function writeSessionsZip(
     );
   }
 
-  // A ZIP that already failed ends the export without waiting on these.
   if (input.filters.includePlans) {
     await Promise.race([
       addPlans(input, state, zip, paths, sessions, sessionDirs, worktreeDirs),
@@ -667,7 +561,6 @@ async function writeSessionsZip(
     0,
   );
   lazy(zip, 'index.csv', () => [Buffer.from(indexRows.join(''))]);
-  // Reached only after every earlier entry finished, so counts are final.
   lazy(zip, 'manifest.json', () => [
     Buffer.from(
       `${JSON.stringify(

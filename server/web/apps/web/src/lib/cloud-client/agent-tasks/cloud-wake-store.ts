@@ -1,8 +1,3 @@
-/**
- * Paused wake turns per cloud chat (CAN-5279, security B8): whether Core
- * stopped letting the agent reply on its own to finished background work,
- * and whether this viewer may let it continue. Only v2 chats report it.
- */
 import type { WakeParkedReason } from '@canopy/ui-shared/components';
 import { fetchBackendUrl } from '@/lib/backend-api/base';
 import { cloudExternalIdOf } from '@/lib/cloud-client/cloud-snapshot';
@@ -16,21 +11,18 @@ export interface CloudWakeParked {
 }
 
 export interface CloudWakeStore {
-  /** Records the chat's park as its conversation reports it. */
   readonly publish: (
     chatId: string,
     parked: { readonly reason: string; readonly since: string } | null,
     canResume: boolean,
   ) => void;
   readonly parked: (chatId: string) => CloudWakeParked | null;
-  /** Hides a park the user resumed until Core reports a newer one. */
   readonly resumed: (chatId: string, since: string) => void;
   readonly subscribe: (listener: () => void) => () => void;
   readonly reset: () => void;
 }
 
 function reasonOf(reason: string): WakeParkedReason {
-  // `delegation_limit`: the delegation tree's wake budget (CAN-6296).
   return reason === 'consecutive_limit' ||
     reason === 'daily_limit' ||
     reason === 'delegation_limit'
@@ -95,10 +87,8 @@ export function createCloudWakeStore(): CloudWakeStore {
   };
 }
 
-/** The page's one store; `useCloudWorkspaces` resets it when the account changes. */
 export const cloudWakeStore: CloudWakeStore = createCloudWakeStore();
 
-/** Asks the server to let Core start wake turns for the chat again. */
 export async function requestCloudWakeResume(
   chatId: string,
   webCore?: WebCoreConnection | null,

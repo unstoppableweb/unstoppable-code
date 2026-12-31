@@ -107,7 +107,6 @@ async function requireOrganizationInstallation(
   }
 }
 
-/** Resolve the stored root repository after checking the project's owner and GitHub installation. */
 export async function resolveCloudProjectRepository(
   input: ResolveCloudProjectRepositoryInput,
 ): Promise<CloudProjectRepository> {

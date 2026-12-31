@@ -24,19 +24,13 @@ export interface SessionBreakdownViewProps {
   readonly navigator: CostNavigator;
   readonly scope: CostScopeRef;
   readonly chatId: string;
-  /** Retained entries: final figures only. Defaults to a retained scope. */
   readonly sealed?: boolean;
   readonly initialTab?: SessionBreakdownTab;
   readonly store?: SessionBreakdownStore;
   readonly now?: number;
-  /**
-   * The host's app name. Top tools lists the app's own tools under it; a
-   * host that passes none gets a neutral label.
-   */
   readonly appName?: string;
 }
 
-/** A capability-gated, shared breakdown of one chat's cost and usage. */
 export function SessionBreakdownView(
   props: SessionBreakdownViewProps,
 ): JSX.Element {

@@ -25,11 +25,6 @@ import { useOtherBillingSourceReady } from './use-other-billing-source-ready';
 
 const subscribeToNothing = (): (() => void) => () => {};
 
-/**
- * The selected organization project's scoped funding read. Keyed by the
- * project: switching aborts the previous read, and an answer for a project
- * that is no longer selected never lands.
- */
 function useOwnerSendFunding(workspaceLocalId: string | null): {
   readonly answer: WebOwnerFundingRead | null;
   readonly refresh: () => void;
@@ -53,23 +48,15 @@ function useOwnerSendFunding(workspaceLocalId: string | null): {
 
 export interface WebBillingReadinessOptions {
   readonly target: WebBillingTarget;
-  /** `account|authGeneration`, shared with the composers' reads. */
   readonly accountKey: string | null;
-  /** The personal wallet's raw balance, from the composers' shared entry. */
   readonly walletCredits: number | null;
 }
 
 export interface WebBillingReadinessResult {
   readonly readiness: WebBillingReadiness;
-  /** Read the funding again (after a purchase or a key connects). */
   readonly refresh: () => void;
 }
 
-/**
- * {@link resolveWebBillingReadiness} over the live reads. Client-only: the
- * hydration snapshot is `unknown`, so the server and the first client render
- * agree and the gate never causes a hydration mismatch.
- */
 export function useWebBillingReadiness({
   target,
   accountKey,
@@ -102,22 +89,12 @@ export function useWebBillingReadiness({
   return { readiness, refresh };
 }
 
-/**
- * The billing setup gate's latch for the New Task view. Shown only after a
- * confirmed `none`, held through `unknown` (a refresh while the person
- * connects a key), and hidden on `ready`. Scoped to the account plus the
- * target owner: switching owner or account resets it to hidden, so a `none`
- * for Personal never carries to an organization. Records the `end` event on
- * the shown → hidden edge a ready source causes, never on a scope reset.
- */
 export function useWebBillingGate(
   readiness: WebBillingReadiness,
   accountKey: string | null,
   target: WebBillingTarget,
 ): boolean {
   const scopeKey = webBillingGateScopeKey(accountKey, target);
-  // Applied during render, so a scope switch hides the gate on the same
-  // render instead of showing the old owner's gate for a frame.
   const [gate, setGate] = useState<BillingGateState>(
     INITIAL_BILLING_GATE_STATE,
   );

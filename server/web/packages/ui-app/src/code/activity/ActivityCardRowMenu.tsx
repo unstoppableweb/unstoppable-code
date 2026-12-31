@@ -9,17 +9,8 @@ import {
   type ActionMenuItem,
 } from '@canopy/ui-shared/components';
 
-/** Opens the row's menu under an element (the row a click or key came from). */
 export type OpenActivityCardRowMenu = (anchor: HTMLElement) => void;
 
-/**
- * A card row's secondary actions (Copy, Remove) as a right-click menu, so
- * the row keeps the card's plain look while the actions its panel row held
- * on a menu button stay reachable. The context-menu key and Shift+F10 open
- * it from a focused row; a row with no click of its own can open it on
- * click through the `children` function. With no items it renders the row
- * alone.
- */
 export function ActivityCardRowMenu({
   items,
   testId,

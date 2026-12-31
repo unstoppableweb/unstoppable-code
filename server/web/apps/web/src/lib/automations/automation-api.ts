@@ -142,18 +142,10 @@ export function toAutomationOwnerApi(
   }
 }
 
-/**
- * Read the stored document back through the protocol validator instead of a
- * type assertion: a corrupted or hand-edited row fails loudly here rather
- * than crossing the API (and, downstream, the Datastream) boundary with
- * unvalidated content.
- */
 export function readStoredAutomationDocument(
   automation: Pick<AutomationRecord, 'rawAutomation'>,
   readerVersion = 1,
 ): SharedAutomationDocument {
-  // CAN-10044 rules A1/A4: only a pin-reading reader parses pins, so a bad
-  // stored pin never hides a share from earlier readers.
   const result = validateSharedAutomationDocument(automation.rawAutomation, {
     keepPluginPins: readerVersion >= SHARED_AUTOMATION_READER_VERSION,
   });
@@ -183,8 +175,6 @@ export function toSharedAutomationSummary(
   currentUser: CurrentCanopyApiUser,
   accessMode: ResourceAccessMode = 'standard',
 ): SharedAutomationSummary {
-  // Trigger kind / action type come from the stored document (the source of
-  // truth); the denormalized columns exist for DB-side filtering only.
   const document = readStoredAutomationDocument(automation);
   return {
     id: automation.externalId,
@@ -236,10 +226,6 @@ export function toSharedAutomationDetail(
   };
 }
 
-/**
- * CAN-10044 rule B1: what the pins column stores. The pins are kept with
- * the content hash they were reviewed with.
- */
 export function storedPipelinePluginPinsValue(
   contentHash: string,
   pins: PinnedShareablePluginRef[],
@@ -247,13 +233,6 @@ export function storedPipelinePluginPinsValue(
   return { contentHash, pins };
 }
 
-/**
- * CAN-10044 rules B1/A4: the stored workflow plugin pins a pin-reading
- * reader gets beside the document. Checked as they are read: pins stored
- * for other content (a writer that doesn't know the column changed it),
- * pins that aren't valid, or a document that isn't a workflow give none,
- * so that reader installs as an earlier one does.
- */
 export function storedPipelinePluginPins(
   value: unknown,
   document: SharedAutomationDocument,

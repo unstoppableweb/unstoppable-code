@@ -2,19 +2,6 @@ import { auth } from '@/lib/auth';
 import { loggerFor } from '@/lib/logger';
 import { prisma } from '@/lib/prisma';
 
-/**
- * Profile mutation service for the signed-in user's own `name` / `image`.
- *
- * Writes go through Better Auth (`auth.api.updateUser`) so the cookie-cached
- * session stays consistent. If that endpoint is not exposed by the installed
- * Better Auth version, or it throws at runtime, we fall back to a direct
- * `prisma.user.update` and best-effort bust the cookie-cached session so the
- * new values surface on the next read.
- *
- * Authorization is the caller's responsibility: every write targets the
- * `userId` resolved from the session, never an id supplied in a request body.
- */
-
 export interface UpdatedProfile {
   name: string;
   image: string | null;
@@ -42,9 +29,7 @@ function hasUpdateUserApi(api: typeof auth.api): api is typeof auth.api & {
 async function refreshSessionCache(headers: Headers): Promise<void> {
   try {
     await auth.api.getSession({ headers, query: { disableCookieCache: true } });
-  } catch {
-    // Best effort only: a stale cookie cache self-heals within its 300s TTL.
-  }
+  } catch {}
 }
 
 export async function updateUserProfile(
@@ -67,9 +52,6 @@ export async function updateUserProfile(
       await auth.api.updateUser({ body: data, headers: input.headers });
       wroteThroughBetterAuth = true;
     } catch (error) {
-      // Fall back to a direct Prisma write below, but log so a misconfigured
-      // Better Auth update path (e.g. an `image` field dropped by its update
-      // allowlist) is observable rather than silently swallowed.
       logger.warn('auth.api.updateUser failed; falling back to Prisma', {
         error,
       });
@@ -82,18 +64,8 @@ export async function updateUserProfile(
     await refreshSessionCache(input.headers);
   }
 
-  // A member's own self-edit wins and CLEARS any existing org-scoped override for
-  // the field(s) they changed, so their real global value becomes authoritative
-  // again everywhere it is shown (`null` override = fall back to global). Only
-  // rows that currently carry an override (`{ not: null }`) are touched, and only
-  // this user's memberships — never another user's override. Best-effort: the
-  // global write above is the source of truth and a failure here self-heals on
-  // the member's next edit, so we log rather than fail the whole request if
-  // clearing the overrides throws.
   try {
     await prisma.$transaction(async (tx) => {
-      // Organizations first, in id order, like every membership writer: the
-      // membership trigger takes each one anyway, but only after locking its row.
       const name = input.data.name !== undefined;
       const image = input.data.image !== undefined;
       await tx.$queryRaw`

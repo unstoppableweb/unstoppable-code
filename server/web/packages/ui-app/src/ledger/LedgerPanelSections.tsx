@@ -51,40 +51,22 @@ const EMPTY_SNAPSHOT = (): LedgerLiveSnapshot => EMPTY_LIVE_SNAPSHOT;
 const NOOP_UNSUBSCRIBE = (): void => undefined;
 const DEFAULT_PERSON_NAME = 'You';
 
-/** The task's shared Needs you, Operations, and Activity panel composition. */
 export interface LedgerPanelSectionsProps {
-  /** The panel's retained scope view store for Activity and owner changes. */
   readonly store: LedgerViewStore;
-  /** The task-scoped Operations and review store, created with status sorting. */
   readonly workStore: LedgerFeedWorkStore;
-  /** The host's Ledger transport client. */
   readonly client: LedgerClient;
-  /** Host navigation for Activity sources and references. */
   readonly navigator: LedgerNavigator;
-  /** Optional host file lookup for Activity references. */
   readonly files?: LedgerFilePicker;
-  /** The person label used by Activity and their own Feed rows. */
   readonly personName?: string;
-  /** The person's actor ID, for owner labels in Operations. */
   readonly personActorId?: string | null;
-  /** The host's live Ledger state source; gated by `capabilities`. */
   readonly liveStateSource: LedgerLiveStateSource;
-  /** Only the capability needed to show live agent waits and state. */
   readonly capabilities: Pick<CanopyCapabilities, 'ledgerLiveAgentStates'>;
-  /** Host actions for answering live waits and messaging owners. */
   readonly answers: LedgerFeedAnswerActions | null;
-  /** Host lookup of project and task names for paths outside this scope. */
   readonly scopeNames: LedgerScopeNamesFor;
-  /** Opens a path's project or task when it is outside this panel's scope. */
   readonly onOpenScope?: (scope: LedgerViewScope) => void;
-  /**
-   * The task's chats for the root chat picker; a host that cannot list them
-   * leaves the picker out.
-   */
   readonly rootChats?: readonly LedgerFeedRootChat[];
 }
 
-/** Composes this task's Needs you, Operations, and Activity in one scroller. */
 export function LedgerPanelSections({
   store,
   workStore,
@@ -101,7 +83,6 @@ export function LedgerPanelSections({
   rootChats,
 }: LedgerPanelSectionsProps): JSX.Element {
   const scope = store((state) => state.scope);
-  // Activity's filters hold the root chat filter, so Clear filters resets it.
   const rootChat = store((state) => state.filters.rootChat ?? null);
   const setRootChat = useCallback(
     (next: LedgerRootChatFilter | null): void => {
@@ -111,8 +92,6 @@ export function LedgerPanelSections({
     },
     [store],
   );
-  // A picked chat whose tab closed leaves the picker, so it leaves the filter
-  // too: otherwise the picker reads All while the work stays narrowed to it.
   useEffect(() => {
     const chatId = rootChat?.chatId;
     if (rootChats === undefined || rootChat === null || chatId === undefined) {
@@ -186,8 +165,6 @@ export function LedgerPanelSections({
     [],
   );
 
-  // The column scrolls as one, so it keeps the panel's position in the
-  // retained view store, as Activity does when it scrolls alone.
   useLayoutEffect(() => {
     const element = sectionsScrollRef.current;
     if (element !== null) element.scrollTop = store.getState().scrollTop;
@@ -196,8 +173,6 @@ export function LedgerPanelSections({
   useEffect(() => {
     const state = workStore.getState();
     const disconnect = state.connect();
-    // Re-read a retained store on each visit; the idle-state effects below
-    // load a store that has not been used yet.
     if (state.work.status !== 'idle') void state.load({ refresh: true });
     if (state.reviews.status !== 'idle') void state.loadReviews();
     return disconnect;
@@ -244,7 +219,6 @@ export function LedgerPanelSections({
     [workStore],
   );
 
-  // Opening an entry in Activity scrolls to its row, so the jump lands on it.
   const revealEntry = useLedgerEntryReveal();
   const openEntryInActivity = useCallback(
     (entryId: string): void => {
@@ -287,9 +261,6 @@ export function LedgerPanelSections({
   );
   const now = Date.now();
 
-  // A stable gutter keeps the rows' width when the scrollbar comes and goes,
-  // as Activity's loading skeleton gives way to its entries. Positioned, so a
-  // row's visually hidden actions lay out in this scroller, not around it.
   return (
     <div
       ref={sectionsScrollRef}
@@ -300,8 +271,6 @@ export function LedgerPanelSections({
       className="relative min-h-0 min-w-0 flex-1 overflow-y-auto"
       style={{ scrollbarGutter: 'stable' }}
     >
-      {/* The panel has no page margin: headings and the status counts inset
-          to the rows under them. */}
       <div className="flex min-w-0 flex-col gap-4 pb-4 [&_[data-feed-section-heading]]:px-3 [&_[data-testid=feed-status-counts]]:px-3">
         {rootChats === undefined ? null : (
           <div className="px-3 pt-2">

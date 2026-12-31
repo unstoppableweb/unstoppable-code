@@ -1,20 +1,5 @@
 'use client';
 
-/**
- * The six cards' pictures (Daniil, 2026-12-03): dots, hairlines and rings
- * in the card's ink, and the one accent thing is the thing that acts.
- * Order: browser, terminal, Code Graph, code review, memory, connectors.
- * No words.
- *
- * Every picture is a motion with no first or last frame (Daniil,
- * 2026-12-03: "make sure graphics do not have clear start and end"), and
- * the connectors carry their real marks ("real icons like slack, linear").
- *
- * Canvases, as the open source band's sunflower is: each draws only while
- * it is on screen and holds one still frame under reduced motion. The ink is
- * the canvas's own colour and the accent its `text-decoration-color`, so
- * both follow the theme.
- */
 import { useEffect, useRef, type JSX } from 'react';
 import {
   GitHubIcon,
@@ -24,35 +9,26 @@ import {
 import styles from './cell-fields.module.css';
 
 const TURN = Math.PI * 2;
-/** How fast every picture's time runs: under real time, so all six are
- * calm (Daniil, 2026-12-03: "decrease overall speed of animations"). */
 const PACE = 0.6;
-/** Marks are drawn in this many steps of ink, one path each. */
 const INK_STEPS = 8;
 
 interface Frame {
   readonly context: CanvasRenderingContext2D;
   readonly width: number;
   readonly height: number;
-  /** One device pixel, in the canvas's units. */
   readonly hair: number;
   readonly ink: string;
   readonly accent: string;
 }
 
 interface Scene {
-  /** The second shown when nothing moves, and where the motion starts. */
   readonly still: number;
-  /** Draws the picture at a time in seconds; any time, with no last one. */
   readonly draw: (frame: Frame, time: number) => void;
-  /** The picture runs to the card's edges, through its padding. */
   readonly bleed?: boolean;
-  /** Real marks set over the canvas, in pixels from its centre. */
   readonly marks?: readonly {
     readonly mark: JSX.Element;
     readonly x: number;
     readonly y: number;
-    /** How much larger the mark is drawn, to match the others by eye. */
     readonly scale: number;
   }[];
 }
@@ -66,7 +42,6 @@ const ease = (share: number): number =>
 const bell = (distance: number, width: number): number =>
   Math.exp(-(distance * distance) / (width * width));
 
-/** A fixed scatter in 0..1 for a pair of whole numbers. */
 function scatter(first: number, second = 0): number {
   let hash =
     (Math.imul(first | 0, 374761393) + Math.imul(second | 0, 668265263)) | 0;
@@ -74,7 +49,6 @@ function scatter(first: number, second = 0): number {
   return ((hash ^ (hash >>> 16)) >>> 0) / 4294967296;
 }
 
-/** Many marks in a few strokes: each mark goes to the path of its ink. */
 class Marks {
   private readonly lines = Array.from(
     { length: INK_STEPS },
@@ -101,7 +75,6 @@ class Marks {
     path.arc(x, y, radius, 0, TURN);
   }
 
-  /** Paints the marks, the faintest at `low` ink and the brightest at `high`. */
   paint(
     frame: Frame,
     color: string,
@@ -181,22 +154,11 @@ function dot(
   context.globalAlpha = 1;
 }
 
-/* ---------- A built-in browser ----------
- * A globe of dots that turns without end: the web. The agent's pointer
- * (accent) moves over the near side and clicks, and the dots around the
- * click answer (Daniil, 2026-12-03: "just globe is ok, remove bar
- * above"). */
-
-/** Seconds between clicks, and for one turn of the globe. */
 const BROWSER_CLICK_EVERY = 3.2;
 const BROWSER_TURN = 40;
-/** Degrees between the globe's rows of dots, and between dots in a row. */
 const BROWSER_GRID = 15;
-/** How far the globe leans toward the viewer. */
 const BROWSER_LEAN = 0.38;
 
-/** Where the pointer is, as shares of the globe's radius from its centre:
- * a slow closed figure, so it never jumps. */
 function browserPointer(time: number): { x: number; y: number } {
   return {
     x: 0.5 * Math.cos(time * 0.35),
@@ -207,7 +169,6 @@ function browserPointer(time: number): { x: number; y: number } {
 function drawBrowser(frame: Frame, time: number): void {
   const { width, height, ink, accent, hair } = frame;
   const centreX = width / 2;
-  // The ring round the globe is the widest thing drawn: it fits the slot.
   const radius = Math.min(height, width) / 2 - 5;
   const centreY = height / 2;
   const since = time % BROWSER_CLICK_EVERY;
@@ -230,7 +191,6 @@ function drawBrowser(frame: Frame, time: number): void {
       const sphereX = Math.cos(lat) * Math.sin(lon);
       const sphereY = Math.sin(lat);
       const sphereZ = Math.cos(lat) * Math.cos(lon);
-      // Leaned toward the viewer, then seen flat.
       const depth = sphereZ * leanCos + sphereY * leanSin;
       const x = centreX + sphereX * radius;
       const y = centreY - (sphereY * leanCos - sphereZ * leanSin) * radius;
@@ -265,26 +225,12 @@ function drawBrowser(frame: Frame, time: number): void {
   dot(frame, pointerX, pointerY, 3.5, accent);
 }
 
-/* ---------- A terminal in every worktree ----------
- * Threads: every session is a line, and they are wound into one strand
- * that turns slowly and runs from one edge of the card to the other. One
- * is yours (accent): a cursor runs along it and the line is brightest just
- * behind it, as a line being typed is. Daniil, 2026-12-03, chose this over
- * every prompt and window ("I like this one, but do not cut edges on left
- * and right, fill full width of the card"). */
-
 const THREADS = 9;
 const THREAD_MINE = 2;
-/** How far the strand reaches above and below the middle at its widest:
- * under the slot's height, to sit level with the other pictures (Daniil,
- * 2026-12-03: "less lines, decrease height"). */
 const THREAD_REACH = 60;
-/** Turns of the strand per pixel across, and per second. */
 const THREAD_TWIST = 0.013;
 const THREAD_TURNING = 0.35;
-/** Pixels between the points a thread is drawn through. */
 const THREAD_STEP = 4;
-/** Seconds the cursor takes to cross, and how far past each edge it goes. */
 const THREAD_CROSSING = 9;
 const THREAD_PAST = 20;
 
@@ -292,7 +238,6 @@ function drawTerminal(frame: Frame, time: number): void {
   const { width, height, ink, accent, hair } = frame;
   const centreY = height / 2;
   const reach = Math.min(THREAD_REACH, height / 2 - 4);
-  // Where a thread is at a place across, and how near the viewer it is.
   const at = (thread: number, x: number): { y: number; near: number } => {
     const turn =
       (thread / THREADS) * TURN + x * THREAD_TWIST + time * THREAD_TURNING;
@@ -320,8 +265,6 @@ function drawTerminal(frame: Frame, time: number): void {
   }
   strands.paint(frame, ink, 0, 1);
 
-  // The cursor leaves one edge and comes in at the other; the light behind
-  // it has faded out by then, so nothing jumps.
   const span = width + THREAD_PAST * 2;
   const cursorX = fraction(time / THREAD_CROSSING) * span - THREAD_PAST;
   for (let x = 0; x < width; x += THREAD_STEP) {
@@ -343,11 +286,6 @@ function drawTerminal(frame: Frame, time: number): void {
   dot(frame, cursorX, at(THREAD_MINE, cursorX).y, 3.5, accent);
 }
 
-/* ---------- Code Graph ----------
- * A few symbols and the links between them. A query (accent) goes from
- * symbol to symbol along the links, round and round. */
-
-/** The symbols, as shares of the picture; the first is the middle one. */
 const GRAPH_SYMBOLS: readonly (readonly [number, number])[] = [
   [0.5, 0.5],
   [0.2, 0.28],
@@ -369,11 +307,8 @@ const GRAPH_LINKS: readonly (readonly [number, number])[] = [
   [2, 6],
   [6, 5],
 ];
-/** The query's round, a closed walk along the links. */
 const GRAPH_ROUTE: readonly number[] = [0, 1, 3, 4, 0, 5, 6, 2];
-/** Seconds from one symbol to the next. */
 const GRAPH_HOP = 1.2;
-/** The picture is no wider than this, so the links keep their angles. */
 const GRAPH_WIDTH = 320;
 
 function drawGraph(frame: Frame, time: number): void {
@@ -408,27 +343,14 @@ function drawGraph(frame: Frame, time: number): void {
   GRAPH_SYMBOLS.forEach((_, index) => {
     const at = seat(index);
     const near = bell(Math.hypot(at.x - queryX, at.y - queryY), 26);
-    // Solid white dots on grey links, not rings (Daniil, 2026-12-03: "not
-    // sure if I like the empty ellipses", "they are not white and nor gray
-    // as lines").
     dot(frame, at.x, at.y, 3 + 1.2 * near, ink);
   });
   dot(frame, queryX, queryY, 3.5, accent);
 }
 
-/* ---------- Code review ----------
- * A few rows of grey dots, each a file. A review fills its row white, one
- * dot at a time; the dots it comments on turn the accent. A finished row
- * waits, then empties the same way, one dot at a time from where it began,
- * and is read again: nothing fades ("why they in a strange way dissolve
- * when filled?"). (Daniil, 2026-12-03: "bigger gaps between
- * dots, and less rows, and show the progress, like grey dots step by step
- * filling with white"). */
-
 const REVIEW_ROWS = 6;
 const REVIEW_ROW_GAP = 28;
 const REVIEW_PITCH = 16;
-/** Steps a finished row waits before it starts to empty. */
 const REVIEW_REST = 10;
 
 function drawReview(frame: Frame, time: number): void {
@@ -442,11 +364,9 @@ function drawReview(frame: Frame, time: number): void {
   const flagged = new Marks();
   for (let row = 0; row < REVIEW_ROWS; row++) {
     const y = top + row * REVIEW_ROW_GAP;
-    // Dots a second: each row at its own pace, starting somewhere else.
     const pace = 2.2 + 2.6 * scatter(row, 4);
     const step = fraction((time * pace) / round + scatter(row, 8)) * round;
     const done = Math.floor(step);
-    // The first dot still white: none are gone until the row has waited.
     const gone = done - columns - REVIEW_REST;
     for (let column = 0; column < columns; column++) {
       const x = left + column * REVIEW_PITCH;
@@ -462,11 +382,6 @@ function drawReview(frame: Frame, time: number): void {
   flagged.paint(frame, accent, 0, 1);
 }
 
-/* ---------- Memory ----------
- * Three rings that meet in one point. Each ring is a chat; a point goes
- * round each one and every one passes through the middle, the memory they
- * share (Daniil, 2026-12-03: "simplify, less forms, less details"). */
-
 const MEMORY_PERIOD = 15;
 const MEMORY_CHATS = 3;
 
@@ -474,7 +389,6 @@ function drawMemory(frame: Frame, time: number): void {
   const { width, height, ink, accent } = frame;
   const centreX = width / 2;
   const centreY = height / 2;
-  // Each ring runs from the middle out to the slot's edge.
   const radius = (Math.min(width, height) / 2 - 4) / 2;
   let passing = 0;
   for (let chat = 0; chat < MEMORY_CHATS; chat++) {
@@ -482,7 +396,6 @@ function drawMemory(frame: Frame, time: number): void {
     const ringX = centreX + Math.cos(angle) * radius;
     const ringY = centreY + Math.sin(angle) * radius;
     ring(frame, ringX, ringY, radius, ink, 0.4);
-    // Starts opposite the middle and comes through it once a round.
     const around = angle + TURN * (time / MEMORY_PERIOD + chat / MEMORY_CHATS);
     const x = ringX + Math.cos(around) * radius;
     const y = ringY + Math.sin(around) * radius;
@@ -492,45 +405,23 @@ function drawMemory(frame: Frame, time: number): void {
   dot(frame, centreX, centreY, 2 + 1.5 * passing, ink, 0.5 + 0.5 * passing);
 }
 
-/* ---------- Connectors ----------
- * The real marks of three connectors around the app (Daniil, 2026-12-03:
- * "do not use generic mcp icon, use real icons, bigger icons, same
- * color"). Each sends along its line to the middle: a small round head of
- * dots, the agents. What arrives goes
- * through them from the side it came in, and they swell and take the
- * accent as it passes ("multiple dots similarly distributed as in
- * sunflower", in place of a ring with a plus). The marks themselves are
- * elements over the canvas. */
-
-/** Where each connector's mark sits, in pixels from the picture's centre. */
 const CONNECTOR_SEATS: readonly { x: number; y: number }[] = [
   { x: 0, y: -72 },
   { x: -104, y: 52 },
   { x: 104, y: 52 },
 ];
-/** Where the middle is, under the centre so the lines are alike. */
 const CONNECTOR_HUB = 10;
-/** The head of dots in the middle: how many on each ring from the centre
- * out, and how far out they reach. Few, with room between them, and evenly
- * set on their rings so the head is a clean circle (Daniil, 2026-12-03:
- * "less dots, bigger gaps", "they should form mostly ideal ellipse, not
- * random form"). */
 const CONNECTOR_RINGS: readonly number[] = [1, 6, 12];
 const CONNECTOR_HEAD = 22;
-/** Seconds a signal takes from a mark to the agents, and between signals. */
 const CONNECTOR_TRAVEL = 1.6;
 const CONNECTOR_EVERY = 3.6;
-/** Seconds what arrived takes to go through the head: a quick flash
- * (Daniil, 2026-12-03: "make this blue animation quicker"). */
 const CONNECTOR_THROUGH = 0.45;
-/** The room left clear around a mark. */
 const CONNECTOR_CLEAR = 24;
 
 function drawConnectors(frame: Frame, time: number): void {
   const { width, height, ink, accent } = frame;
   const centreX = width / 2;
   const hubY = height / 2 + CONNECTOR_HUB;
-  // Where each arrival came in, and how long ago.
   const arrivals: { x: number; y: number; since: number }[] = [];
   CONNECTOR_SEATS.forEach((seat, connector) => {
     const seatX = seat.x;
@@ -555,7 +446,6 @@ function drawConnectors(frame: Frame, time: number): void {
     const share = since / CONNECTOR_TRAVEL;
     if (share < 1) {
       const at = mix(from, to, share * share * (3 - 2 * share));
-      // It appears at the mark and is taken in at the head.
       const shown = Math.min(1, share * 6, (1 - share) * 6);
       dot(frame, centreX + unitX * at, hubY + unitY * at, 2.6, accent, shown);
     } else if (since - CONNECTOR_TRAVEL < CONNECTOR_THROUGH) {
@@ -595,9 +485,6 @@ function drawConnectors(frame: Frame, time: number): void {
   lit.paint(frame, accent, 0, 1);
 }
 
-/** GitHub's glyph leaves room inside its box where the other two fill
- * theirs, so it is drawn larger to read the same size (Daniil, 2026-12-03:
- * "github looks smaller than others"). */
 const CONNECTOR_MARKS: readonly { mark: JSX.Element; scale: number }[] = [
   { mark: <GitHubIcon key="github" size="2xl" />, scale: 1.2 },
   { mark: <LinearIcon key="linear" size="2xl" />, scale: 1 },
@@ -625,7 +512,6 @@ function FieldCanvas({ scene }: { scene: Scene }): JSX.Element {
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    // In Display P3 where the screen has it, so the accent is the real one.
     const context = canvas?.getContext('2d', { colorSpace: 'display-p3' });
     if (!canvas || !context) return undefined;
 
@@ -636,8 +522,6 @@ function FieldCanvas({ scene }: { scene: Scene }): JSX.Element {
     let visible = false;
     const start = performance.now();
 
-    // The canvas's own pixels follow the screen's density, checked on every
-    // frame, as the sunflower's do: a zoom changes it without a resize.
     const paint = (time: number): void => {
       if (width === 0 || height === 0) return;
       const ratio = window.devicePixelRatio || 1;
@@ -663,8 +547,6 @@ function FieldCanvas({ scene }: { scene: Scene }): JSX.Element {
       );
     };
 
-    // Time only runs on: every picture is a motion with no first or last
-    // frame, so nothing restarts.
     const tick = (now: number): void => {
       paint(scene.still + ((now - start) / 1000) * PACE);
       frame = requestAnimationFrame(tick);
@@ -691,7 +573,6 @@ function FieldCanvas({ scene }: { scene: Scene }): JSX.Element {
     });
     watch.observe(canvas);
 
-    // A zoom reaches a still picture through the window's resize.
     const repaintStill = (): void => {
       if (frame === 0) paint(scene.still);
     };
@@ -730,7 +611,6 @@ function FieldCanvas({ scene }: { scene: Scene }): JSX.Element {
   );
 }
 
-/** The field for a card, by its place in the row of six. */
 export function CellField({ card }: { card: number }): JSX.Element | null {
   const scene = SCENES[card];
   return scene ? <FieldCanvas scene={scene} /> : null;

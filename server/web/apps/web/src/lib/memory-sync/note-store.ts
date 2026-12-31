@@ -31,26 +31,14 @@ import {
   type LockedMemoryScope,
 } from './scope-store';
 
-/*
- * Notes (CAN-5183, contract section 10). A note is stored once per scope and
- * ULID: a replay with the same content returns what the first push returned,
- * and the same ULID with other content is divergent. An import note carries
- * a whole document, so its body may reach the document limit; other notes keep
- * the note limit. Origin policy, quotas and the secret scan are the push
- * service's checks (PR 5); they run before these primitives.
- */
-
 const MARKDOWN_EXTENSION = '.md';
 const RENAME_SUFFIX_LENGTHS = [10, 26] as const;
 
 export interface AppendedMemoryNote {
   readonly ok: true;
   readonly noteId: string;
-  /** The file key the note is stored under. */
   readonly fileKey: string;
-  /** Whether that file key differs from the one the device sent. */
   readonly renamed: boolean;
-  /** Whether the note was already stored; nothing changed. */
   readonly replayed: boolean;
   readonly cursor: string;
 }
@@ -64,10 +52,6 @@ export interface AppendMemoryNoteInput {
   readonly env?: EncryptionEnv;
 }
 
-/**
- * `<stem>-<last N of the ULID, lower case>.md` in the note's folder, with the
- * stem shortened so the name stays within the file name limit.
- */
 export function renamedMemoryNoteFileKey(
   note: Pick<MemoryNote, 'fileKey' | 'kind' | 'noteId'>,
   suffixLength: number,
@@ -138,10 +122,6 @@ export function sealMemoryNoteFor(
   );
 }
 
-/**
- * Stores a note in a scope the caller has locked. `sealed` must come from
- * {@link sealMemoryNoteFor} for this scope and note.
- */
 export async function appendMemoryNoteLocked(
   tx: Prisma.TransactionClient,
   scope: LockedMemoryScope,
@@ -238,7 +218,6 @@ export async function appendMemoryNoteLocked(
   };
 }
 
-/** Stores one note, or answers what its first push stored. */
 export async function appendMemoryNote(
   input: AppendMemoryNoteInput,
 ): Promise<AppendMemoryNoteResult> {
@@ -290,11 +269,9 @@ interface ClosedMemoryNote {
   readonly ok: true;
   readonly changed: boolean;
   readonly cursor: string;
-  /** The locked scope as the close left it, for later writes under the lock. */
   readonly scope: LockedMemoryScope;
 }
 
-/** A close a client asks for, which a suspended scope refuses. */
 export type MemoryNoteClientCloseReason = Exclude<
   MemoryNoteCloseReason,
   'withheld'
@@ -361,11 +338,6 @@ async function closePendingMemoryNoteLocked(
   };
 }
 
-/**
- * Closes a pending note at a client's request, without a revision: a
- * tombstone or a supersede. A suspended scope refuses it. A note the scope
- * never stored, or one already closed, changes nothing.
- */
 export async function closeMemoryNoteLocked(
   tx: Prisma.TransactionClient,
   scope: LockedMemoryScope,
@@ -379,11 +351,6 @@ export async function closeMemoryNoteLocked(
   return closePendingMemoryNoteLocked(tx, scope, noteId, reason, now);
 }
 
-/**
- * Withholds a pending note under the D17 origin policy (contract section
- * 10.4). The policy applies in a suspended scope too: suspension refuses
- * clients' writes, and its snapshots must still stop serving the note.
- */
 export async function withholdMemoryNoteLocked(
   tx: Prisma.TransactionClient,
   scope: LockedMemoryScope,

@@ -5,14 +5,8 @@ type CapabilityBlobReferenceDb = Pick<
   '$executeRaw' | '$queryRaw'
 >;
 
-// "CBGC" as a stable signed 32-bit PostgreSQL advisory-lock namespace.
 const CAPABILITY_BLOB_REFERENCE_LOCK_ID = 0x43424743;
 
-/**
- * Serialize JSON-manifest publication with orphan collection. Callers must
- * hold this transaction-scoped lock while rechecking blobs and publishing a
- * reference; collectors acquire it before their final liveness query/delete.
- */
 export async function lockCapabilityBlobReferences(
   db: Pick<CapabilityBlobReferenceDb, '$queryRaw'>,
   mode: 'shared' | 'exclusive' = 'shared',
@@ -54,7 +48,6 @@ export function capabilityBlobHashesFromManifests(
   return [...hashes].sort();
 }
 
-/** Delete candidates only when no live tree or historical bundle references them. */
 export async function deleteOrphanedCapabilityBlobs(
   db: CapabilityBlobReferenceDb,
   candidateHashes: readonly string[],

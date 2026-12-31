@@ -5,6 +5,7 @@ import { createGunzip } from 'node:zlib';
 
 import type { Prisma } from '../../../../../../generated/client';
 import { getCurrentCanopyApiUser } from '@/lib/canopy-api-auth';
+import { canopyApiRefusal } from '@/lib/canopy-api-refusal';
 import { v1Route } from '@/lib/observability/api-route';
 import { prisma } from '@/lib/prisma';
 import {
@@ -154,7 +155,7 @@ async function listSessionExports(request: Request) {
   const authResult = await getCurrentCanopyApiUser(request);
 
   if (!authResult.ok) {
-    return jsonError(authResult.status, authResult.error);
+    return canopyApiRefusal(authResult);
   }
 
   const searchParams = new URL(request.url).searchParams;
@@ -365,7 +366,7 @@ async function uploadSessionExport(request: Request) {
   const authResult = await getCurrentCanopyApiUser(request);
 
   if (!authResult.ok) {
-    return jsonError(authResult.status, authResult.error);
+    return canopyApiRefusal(authResult);
   }
 
   const releaseUploadSlot = acquireUploadSlot(authResult.user.id);

@@ -1,135 +1,86 @@
-/**
- * In-app desktop sign-in through an identity provider (CAN-10018). The
- * desktop registers a flow over HTTPS, the browser opens its single-use start
- * link and goes straight to the provider, and completion mints an ordinary
- * desktop authorization code to the registered loopback callback. Removing the
- * consent page must not let any browser link authorize a desktop: a replayed
- * start link, a completion without the starting browser's nonce, a session
- * that predates the flow or that its own provider callback did not create, an expired, cancelled or completed flow, and an
- * identity from another provider all mint nothing. A pending account and a
- * second factor are enforced, the factor only behind the desktop's PKCE
- * verifier.
- */
 import { createHash } from 'node:crypto';
 
-interface FlowRow {
-  id: number;
-  startCodeHash: string;
-  challengeCodeHash: string | null;
-  provider: string;
-  state: string;
-  codeChallenge: string;
-  redirectUri: string;
-  clientName: string;
-  clientDeviceId: string | null;
-  clientVersion: string | null;
-  clientHostname: string | null;
-  createdIp: string | null;
-  userAgent: string | null;
-  browserNonceHash: string | null;
-  providerStateHash: string | null;
-  sessionId: string | null;
-  sessionTokenCiphertext: string | null;
-  startedAt: Date | null;
-  completedAt: Date | null;
-  cancelledAt: Date | null;
-  expiresAt: Date;
-  createdAt: Date;
-  userId: number | null;
-  guestUserId: number | null;
-}
+type Row = Record<string, unknown>;
+const freshWorld = () => ({
+  flows: Array<Row>(),
+  codes: Array<Row>(),
+  guestTickets: new Map<string, number>(),
+  linkedProvider: 'google',
+  ssoOffered: false,
+  user: {
+    id: 7,
+    externalId: 'user-7',
+    name: 'Person',
+    email: 'person@example.test',
+    emailVerified: true,
+    image: null,
+    role: 'DEVELOPER',
+    status: 'ACTIVE',
+    isAnonymous: false,
+    isServiceAccount: false,
+    twoFactorEnabled: false,
+    organizationUsers: [],
+    organizationTeamUsers: [],
+  },
+  sessions: Array<{ id: string; token: string; createdAt: Date }>(),
+  providerStates: 0,
+  passwordAttempts: 0,
+  password: () => Response.json({ code: 'INVALID' }, { status: 401 }),
+  secondFactorUser: 7,
+  secondFactorTries: 0,
+  goodCode: '123456',
+  deletedSessions: Array<string>(),
+});
+let world = freshWorld();
 
-interface CodeRow {
-  codeHash: string;
-  codeChallenge: string;
-  redirectUri: string;
-  userId: number;
-  guestUserId: number | null;
-  expiresAt?: Date;
-  consumedAt?: Date | null;
-}
-
-const mockDb: {
-  flows: FlowRow[];
-  codes: CodeRow[];
-  tickets: Map<string, number>;
-  accounts: Array<{ userId: number; providerId: string }>;
-} = { flows: [], codes: [], tickets: new Map(), accounts: [] };
-
-let mockSession: {
-  id: string;
-  token: string;
-  createdAt: Date;
-  userId: number;
-} | null = null;
-let mockProviderState = 0;
-let mockSsoOffered = false;
-let mockUser: {
-  id: number;
-  status: string;
-  isAnonymous: boolean;
-  twoFactorEnabled: boolean;
-} = { id: 7, status: 'ACTIVE', isAnonymous: false, twoFactorEnabled: false };
-let mockTwoFactorSatisfied = true;
-let mockTotpValid = false;
-/** Password sign-in's Better Auth answer, set per test. */
-let mockSignInEmail: () => Response = () =>
-  Response.json({ code: 'INVALID_EMAIL_OR_PASSWORD' }, { status: 401 });
-/** Better Auth two-factor proofs: identifier -> the user it proves. */
-const mockVerifications = new Map<string, number>();
-const mockDeletedSessions: string[] = [];
-let mockTotpCalls = 0;
-
-function matches(row: FlowRow, where: Record<string, unknown>): boolean {
-  for (const [key, expected] of Object.entries(where)) {
-    if (key === 'OR' && Array.isArray(expected)) {
-      if (
-        !expected.some(
-          (branch: unknown) =>
-            typeof branch === 'object' &&
-            branch !== null &&
-            matches(row, { ...branch }),
-        )
-      )
-        return false;
-      continue;
-    }
-    const actual: unknown = Reflect.get(row, key);
-    if (
-      expected &&
-      typeof expected === 'object' &&
-      'not' in expected &&
-      expected.not === null
-    ) {
-      if (actual === null) return false;
-      continue;
-    }
-    if (expected && typeof expected === 'object' && 'gt' in expected) {
-      const gt = expected.gt;
-      if (!(actual instanceof Date) || !(gt instanceof Date) || actual <= gt)
-        return false;
-    } else if (expected === null) {
-      if (actual !== null) return false;
-    } else if (actual !== expected) return false;
-  }
-  return true;
+const holds = (row: Row, where: object): boolean =>
+  Object.entries(where).every(([field, want]: [string, unknown]) => {
+    const value = row[field] ?? null;
+    if (Array.isArray(want)) return want.some((each: Row) => holds(row, each));
+    if (typeof want !== 'object' || want === null) return value === want;
+    if ('not' in want) return value !== want.not;
+    return (
+      'gt' in want &&
+      value instanceof Date &&
+      want.gt instanceof Date &&
+      value > want.gt
+    );
+  });
+function table(name: 'flows' | 'codes') {
+  return {
+    deleteMany: async () => ({ count: 0 }),
+    create: async ({ data }: { data: Row }) => {
+      const row = {
+        id: world[name].length + 1,
+        createdAt: new Date(),
+        ...data,
+      };
+      world[name].push(row);
+      return row;
+    },
+    findUnique: async ({ where }: { where: Row }) => {
+      const row = world[name].find((each) => holds(each, where));
+      return row ? { ...row, user: world.user } : null;
+    },
+    update: async () => ({}),
+    updateMany: async ({ where, data }: { where: Row; data: Row }) => {
+      const rows = world[name].filter((row) => holds(row, where));
+      for (const row of rows) Object.assign(row, data);
+      return { count: rows.length };
+    },
+  };
 }
 
 jest.mock('server-only', () => ({}));
 jest.mock('better-auth/api', () => ({
-  APIError: class APIError extends Error {
-    statusCode = 500;
-    headers = {};
-  },
+  APIError: class APIError extends Error {},
   createAuthMiddleware: (handler: unknown) => handler,
 }));
-// Signed cookies are `signed:<value>`; the stand-in only strips the prefix.
 jest.mock('@/lib/auth/signed-auth-cookie', () => ({
   emittedCookie: (headers: Headers, name: string) =>
     headers
       .getSetCookie()
       .find((cookie) => cookie.startsWith(`${name}=`))
-      ?.split(';')[0]
       ?.slice(name.length + 1) ?? null,
   readSignedAuthCookie: (value: string) =>
     value.startsWith('signed:') ? value.slice('signed:'.length) : null,
@@ -138,264 +89,105 @@ jest.mock('@/lib/auth/email-identity', () => ({
   resolveAuthEmail: async (_prisma: unknown, email: string) => ({ email }),
 }));
 jest.mock('@/lib/admin/service-accounts-service', () => ({
-  isServiceAccountEmail: (email: string) => email.startsWith('svc-'),
+  isServiceAccountEmail: () => false,
 }));
 jest.mock('@/lib/guest-merge-service', () => ({
   mergeGuestIntoUser: async () => undefined,
 }));
 jest.mock('@/lib/canopy-account-response', () => ({
-  buildCanopyAccountResponseForApiUser: async (user: { id: number }) => ({
-    account: { id: `account-${String(user.id)}` },
+  buildCanopyAccountResponseForApiUser: async () => ({
+    account: { id: 'account-7' },
     capabilities: [],
     organizations: [],
     teams: [],
   }),
 }));
 jest.mock('@/lib/prisma', () => {
-  const client = {
-    $transaction: async (work: (tx: unknown) => Promise<unknown>) => {
-      const snapshot = {
-        flows: mockDb.flows.map((row) => ({ ...row })),
-        codes: [...mockDb.codes],
-      };
-      try {
-        return await work(client);
-      } catch (error) {
-        mockDb.flows = snapshot.flows;
-        mockDb.codes = snapshot.codes;
-        throw error;
-      }
-    },
+  const prisma = {
+    $transaction: (work: (tx: unknown) => Promise<unknown>) => work(prisma),
     $executeRaw: async () => 0,
-    desktopAuthFlow: {
-      deleteMany: async () => ({ count: 0 }),
-      create: async ({ data }: { data: Partial<FlowRow> }) => {
-        const row: FlowRow = {
-          id: mockDb.flows.length + 1,
-          challengeCodeHash: null,
-          clientDeviceId: null,
-          clientVersion: null,
-          clientHostname: null,
-          createdIp: null,
-          userAgent: null,
-          browserNonceHash: null,
-          providerStateHash: null,
-          sessionId: null,
-          sessionTokenCiphertext: null,
-          startedAt: null,
-          completedAt: null,
-          cancelledAt: null,
-          createdAt: new Date(),
-          userId: null,
-          guestUserId: null,
-          startCodeHash: '',
-          provider: '',
-          state: '',
-          codeChallenge: '',
-          redirectUri: '',
-          clientName: '',
-          expiresAt: new Date(),
-          ...data,
-        };
-        mockDb.flows.push(row);
-        return row;
-      },
-      findUnique: async ({ where }: { where: Record<string, unknown> }) =>
-        mockDb.flows.find((row) => matches(row, where)) ?? null,
-      updateMany: async ({
-        where,
-        data,
-      }: {
-        where: Record<string, unknown>;
-        data: Partial<FlowRow>;
-      }) => {
-        const rows = mockDb.flows.filter((row) => matches(row, where));
-        for (const row of rows) Object.assign(row, data);
-        return { count: rows.length };
-      },
-    },
-    desktopOAuthCode: {
-      create: async ({ data }: { data: CodeRow }) => {
-        mockDb.codes.push({ consumedAt: null, ...data });
-        return data;
-      },
-      findUnique: async ({ where }: { where: { codeHash: string } }) => {
-        const index = mockDb.codes.findIndex(
-          (row) => row.codeHash === where.codeHash,
-        );
-        const row = mockDb.codes[index];
-        if (!row) return null;
-        return {
-          ...row,
-          id: index + 1,
-          stateCorrelationId: null,
-          expiresAt: row.expiresAt ?? new Date(Date.now() + 60_000),
-          consumedAt: row.consumedAt ?? null,
-          user: {
-            id: row.userId,
-            externalId: `user-${String(row.userId)}`,
-            name: 'Person',
-            email: 'person@example.test',
-            image: null,
-            role: 'DEVELOPER',
-            status: mockUser.status,
-            organizationUsers: [],
-            organizationTeamUsers: [],
-          },
-        };
-      },
-      updateMany: async ({ where }: { where: { id: number } }) => {
-        const row = mockDb.codes[where.id - 1];
-        if (!row || row.consumedAt) return { count: 0 };
-        row.consumedAt = new Date();
-        return { count: 1 };
-      },
-      update: async () => ({}),
-    },
+    desktopAuthFlow: table('flows'),
+    desktopOAuthCode: table('codes'),
     userApiKey: {
-      create: async ({ data }: { data: { name: string } }) => ({
+      create: async ({ data }: { data: Row }) => ({
+        ...data,
         id: 501,
         externalId: '00000000-0000-4000-8000-000000000501',
-        name: data.name,
-        source: 'OAUTH_DESKTOP',
         createdAt: new Date(),
-        lastUsedAt: null,
-        revokedAt: null,
       }),
     },
     verification: {
-      findFirst: async ({
-        where,
-      }: {
-        where: { identifier: string; value?: string };
-      }) => {
-        const userId = mockVerifications.get(where.identifier);
-        if (userId === undefined) return null;
-        if (where.value !== undefined && where.value !== String(userId))
-          return null;
-        return { value: String(userId) };
+      findFirst: async ({ where }: { where: { value?: string } }) => {
+        const value = String(world.secondFactorUser);
+        return (where.value ?? value) === value ? { value } : null;
       },
     },
     guestLinkTicket: {
       updateMany: async ({ where }: { where: { ticketHash: string } }) => ({
-        count: mockDb.tickets.has(where.ticketHash) ? 1 : 0,
+        count: world.guestTickets.has(where.ticketHash) ? 1 : 0,
       }),
-      findUnique: async ({ where }: { where: { ticketHash: string } }) => {
-        const userId = mockDb.tickets.get(where.ticketHash);
-        mockDb.tickets.delete(where.ticketHash);
-        return userId === undefined ? null : { userId };
-      },
+      findUnique: async ({ where }: { where: { ticketHash: string } }) => ({
+        userId: world.guestTickets.get(where.ticketHash),
+      }),
     },
     account: {
-      findFirst: async ({
-        where,
-      }: {
-        where: { userId: number; providerId: string };
-      }) =>
-        mockDb.accounts.find(
-          (row) =>
-            row.userId === where.userId && row.providerId === where.providerId,
-        ) ?? null,
+      findFirst: async ({ where }: { where: { providerId: string } }) =>
+        where.providerId === world.linkedProvider ? { id: 1 } : null,
     },
-    user: {
-      findUnique: async () => ({
-        id: mockUser.id,
-        email: 'person@example.test',
-        emailVerified: true,
-        twoFactorEnabled: mockUser.twoFactorEnabled,
-        status: mockUser.status,
-        isAnonymous: mockUser.isAnonymous,
-        isServiceAccount: false,
-      }),
-    },
+    user: { findUnique: async () => world.user },
     session: {
       deleteMany: async ({
-        where,
+        where: { token },
       }: {
         where: { token: string | { in: string[] } };
       }) => {
-        const tokens =
-          typeof where.token === 'string' ? [where.token] : where.token.in;
-        mockDeletedSessions.push(...tokens);
-        return { count: tokens.length };
+        world.deletedSessions.push(
+          ...(typeof token === 'string' ? [token] : token.in),
+        );
+        return { count: 1 };
       },
     },
   };
-  return { prisma: client };
+  return { prisma };
 });
-
-const mockAuthApi = {
-  signInSocial: async (): Promise<Response> =>
-    Response.json(
-      {
-        url: `https://accounts.google.com/o/oauth2/v2/auth?client_id=x&state=provider-state-${++mockProviderState}`,
-      },
-      { headers: { 'Set-Cookie': 'better-auth.state=s; Path=/; HttpOnly' } },
-    ),
-  getSession: async (): Promise<unknown> =>
-    mockSession
-      ? {
-          session: {
-            id: mockSession.id,
-            token: mockSession.token,
-            createdAt: mockSession.createdAt,
-          },
-          user: {
-            id: String(mockSession.userId),
-            email: 'person@example.test',
-            emailVerified: true,
-            isAnonymous: false,
-            isServiceAccount: false,
-          },
-        }
-      : null,
-  verifyTOTP: async ({ headers }: { headers: Headers }): Promise<Response> => {
-    mockTotpCalls += 1;
-    if (!mockTotpValid) return Response.json({ ok: false }, { status: 401 });
-    // A replayed password two-factor cookie creates the session it proves.
-    const cookie = headers.get('cookie');
-    if (cookie?.startsWith('two_factor=signed:')) {
-      const userId = mockVerifications.get(
-        cookie.slice('two_factor=signed:'.length),
-      );
-      return Response.json(
-        { token: 'password-session-2fa', user: { id: userId } },
+jest.mock('@/lib/auth', () => {
+  const api = {
+    signInSocial: async () =>
+      Response.json(
         {
-          headers: {
-            'Set-Cookie': 'session_token=signed:password-session-2fa',
-          },
+          url: `https://provider.example/auth?state=state-${(world.providerStates += 1)}`,
         },
-      );
-    }
-    return Response.json({ ok: true });
-  },
-  signInEmail: async (): Promise<Response> => mockSignInEmail(),
-  verifyBackupCode: async (): Promise<Response> =>
-    Response.json({ ok: false }, { status: 401 }),
-};
-jest.mock('@/lib/auth', () => ({
-  auth: {
-    get api() {
-      return mockAuthApi;
+        { headers: { 'Set-Cookie': 'better-auth.state=s' } },
+      ),
+    getSession: async () =>
+      world.sessions.length === 0
+        ? null
+        : { session: world.sessions[0], user: world.user },
+    signInEmail: async () => {
+      world.passwordAttempts += 1;
+      return world.password();
     },
-    get $context() {
-      return Promise.resolve({
-        secret: 'golden-secret',
-        authCookies: { sessionToken: { name: 'session_token' } },
-        createAuthCookie: () => ({ name: 'two_factor' }),
-      });
+    verifyTOTP: async ({ body }: { body: { code: string } }) => {
+      world.secondFactorTries += 1;
+      return body.code === world.goodCode
+        ? Response.json(
+            { token: 'checked-session', user: { id: world.secondFactorUser } },
+            { headers: { 'Set-Cookie': 'session=signed:checked-session' } },
+          )
+        : Response.json({}, { status: 401 });
     },
-  },
-  authForRequest: () => ({
-    get api() {
-      return mockAuthApi;
-    },
-  }),
-}));
+    verifyBackupCode: async () => Response.json({}, { status: 401 }),
+  };
+  const $context = Promise.resolve({
+    secret: 'secret',
+    authCookies: { sessionToken: { name: 'session' } },
+    createAuthCookie: () => ({ name: 'two_factor' }),
+  });
+  return { auth: { api, $context }, authForRequest: () => ({ api }) };
+});
 jest.mock('@/lib/account/auth-gate-service', () => ({
-  getFreshSessionUser: async () =>
-    mockSession ? { ...mockUser, id: mockSession.userId } : null,
-  hasSatisfiedTwoFactorGate: () => mockTwoFactorSatisfied,
+  getFreshSessionUser: async () => world.user,
+  hasSatisfiedTwoFactorGate: () => !world.user.twoFactorEnabled,
 }));
 jest.mock('@/lib/account/two-factor-session-service', () => ({
   consumeTwoFactorRateLimitForKey: () => null,
@@ -414,15 +206,11 @@ jest.mock('@/lib/feature-flags/email-password-auth', () => ({
   isEmailPasswordAuthEnabledForAnonymous: async () => true,
 }));
 jest.mock('@/lib/web-signin/config', () => ({
-  resolveWebSignInUiConfig: () =>
-    mockSsoOffered
-      ? { mode: 'legacy-ud', providerId: 'sso-server', signInEnabled: true }
-      : {
-          mode: 'legacy-ud',
-          providerId: null,
-          signInEnabled: false,
-          errorMessage: 'x',
-        },
+  resolveWebSignInUiConfig: () => ({
+    mode: 'legacy-ud',
+    providerId: world.ssoOffered ? 'sso-server' : null,
+    signInEnabled: world.ssoOffered,
+  }),
 }));
 jest.mock('@/lib/request-origin', () => ({
   getRequestOriginFromHeaders: () => new URL('https://app.example.test'),
@@ -433,10 +221,7 @@ jest.mock('@/lib/client-ip', () => ({
   CLIENT_IP_HEADER: 'x-canopy-client-ip',
 }));
 jest.mock('@/lib/observability/api-route', () => ({
-  v1Route:
-    (_name: string, handler: (request: Request) => Promise<Response>) =>
-    (request: Request) =>
-      handler(request),
+  v1Route: (_name: string, handler: unknown) => handler,
 }));
 jest.mock('@/lib/mobile/oauth-service', () => ({
   buildCleanAuthHeaders: () => new Headers(),
@@ -444,678 +229,342 @@ jest.mock('@/lib/mobile/oauth-service', () => ({
 
 process.env.BETTER_AUTH_SECRET = 'golden-secret-for-desktop-in-app-sign-in';
 
-import { POST as createFlow } from '@/app/api/v1/desktop-auth/flows/route';
+import { POST as emailSignIn } from '@/app/api/v1/desktop-auth/email/sign-in/route';
 import { POST as cancelFlow } from '@/app/api/v1/desktop-auth/flows/cancel/route';
-import { GET as startFlow } from '@/app/api/v1/desktop-auth/flows/start/route';
 import { GET as completeFlow } from '@/app/api/v1/desktop-auth/flows/complete/route';
 import { GET as errorFlow } from '@/app/api/v1/desktop-auth/flows/error/route';
-import { POST as verifyTwoFactor } from '@/app/api/v1/desktop-auth/two-factor/route';
+import { POST as createFlow } from '@/app/api/v1/desktop-auth/flows/route';
+import { GET as startFlow } from '@/app/api/v1/desktop-auth/flows/start/route';
 import { GET as options } from '@/app/api/v1/desktop-auth/options/route';
+import { POST as verifyTwoFactor } from '@/app/api/v1/desktop-auth/two-factor/route';
 import { hashApiKey } from '@/lib/api-keys';
-import { resetDesktopAuthRateLimitForTests } from '../rate-limit';
-import { desktopSignInCallbackBindingPlugin } from '../callback-binding-plugin';
-import { POST as emailSignIn } from '@/app/api/v1/desktop-auth/email/sign-in/route';
 import {
   DESKTOP_DIRECT_REDIRECT_URI,
   exchangeDesktopOAuthCode,
 } from '@/lib/desktop-oauth-service';
+import { desktopSignInCallbackBindingPlugin } from '../callback-binding-plugin';
+import { resetDesktopAuthRateLimitForTests } from '../rate-limit';
 
-const ORIGIN = 'https://app.example.test';
+const FLOWS = 'https://app.example.test/api/v1/desktop-auth/flows';
 const LOOPBACK = 'http://127.0.0.1:53123/desktop-connect';
 const VERIFIER = 'v'.repeat(64);
-const CHALLENGE = createHash('sha256').update(VERIFIER).digest('base64url');
+const OTHER_VERIFIER = 'w'.repeat(64);
+const PKCE = {
+  state: 'desktop-state',
+  codeChallenge: createHash('sha256').update(VERIFIER).digest('base64url'),
+  codeChallengeMethod: 'S256',
+  clientName: 'Desktop',
+};
+const PASSWORD = { ...PKCE, email: 'person@example.test', password: 'right' };
 
-function post(path: string, body: unknown): Request {
-  return new Request(`${ORIGIN}${path}`, {
+const post = (body: object, type = 'application/json') =>
+  new Request(FLOWS, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': type },
     body: JSON.stringify(body),
   });
-}
-
-async function register(
-  overrides: Record<string, unknown> = {},
-): Promise<{ startUrl: string; flowId: string }> {
-  const response = await createFlow(
-    post('/api/v1/desktop-auth/flows', {
-      provider: 'google',
-      state: 'desktop-state',
-      codeChallenge: CHALLENGE,
-      codeChallengeMethod: 'S256',
-      redirectUri: LOOPBACK,
-      clientName: 'Desktop',
-      clientDeviceId: 'device-1',
-      ...overrides,
-    }),
+const create = (over: object = {}, type?: string) =>
+  createFlow(
+    post({ ...PKCE, provider: 'google', redirectUri: LOOPBACK, ...over }, type),
   );
-  expect(response.status).toBe(200);
-  const body: unknown = await response.json();
-  if (
-    typeof body !== 'object' ||
-    body === null ||
-    !('startUrl' in body) ||
-    !('flowId' in body) ||
-    typeof body.startUrl !== 'string' ||
-    typeof body.flowId !== 'string'
-  ) {
-    throw new Error('unexpected create body');
-  }
-  return { startUrl: body.startUrl, flowId: body.flowId };
-}
-
-/** The browser opens the start link; returns its nonce cookie. */
-async function start(startUrl: string): Promise<{
-  response: Response;
-  nonceCookie: string | null;
-}> {
+const cancel = (body: object, codeVerifier = VERIFIER) =>
+  cancelFlow(post({ ...body, codeVerifier }));
+const verify = async (
+  challenge: unknown,
+  code = '123456',
+  codeVerifier = VERIFIER,
+): Promise<unknown> =>
+  (await verifyTwoFactor(post({ challenge, code, codeVerifier }))).json();
+const start = async (startUrl: string) => {
   const response = await startFlow(new Request(startUrl));
-  const nonceCookie =
-    response.headers
-      .getSetCookie()
-      .find((cookie) => cookie.startsWith('desktop_auth_nonce_'))
-      ?.split(';')[0] ?? null;
-  return { response, nonceCookie };
-}
-
-function complete(flowId: string, cookie: string | null): Promise<Response> {
-  return completeFlow(
-    new Request(
-      `${ORIGIN}/api/v1/desktop-auth/flows/complete?flow=${encodeURIComponent(flowId)}`,
-      cookie ? { headers: { cookie } } : {},
-    ),
-  );
-}
-
-function loopbackParams(response: Response): URLSearchParams {
-  const location = response.headers.get('location');
-  if (!location) throw new Error('expected a redirect');
-  const target = new URL(location);
-  expect(`${target.origin}${target.pathname}`).toBe(LOOPBACK);
-  return target.searchParams;
-}
-
-/**
- * Runs the callback binding plugin's after-hook the way Better Auth does once
- * an endpoint finishes: the matcher sees the endpoint path, and the handler
- * reads `state` from the query (GET callback) or body (form POST callback)
- * and the session the callback created from `context.newSession`.
- * `createAuthMiddleware` is the identity here, so the handler is the plain
- * function the plugin wrote.
- */
-async function runCallbackHook(input: {
-  path: string;
-  query?: Record<string, string>;
-  body?: Record<string, string>;
-  newSessionId?: string;
-}): Promise<void> {
-  const hook = desktopSignInCallbackBindingPlugin.hooks.after[0];
+  const nonce = response.headers
+    .getSetCookie()
+    .find((cookie) => cookie.startsWith('desktop_auth_nonce_'))
+    ?.split(';')[0];
+  return { response, nonce };
+};
+const begin = async (over?: object) => {
+  const { startUrl, flowId }: { startUrl: string; flowId: string } = await (
+    await create(over)
+  ).json();
+  const started = await start(startUrl);
+  const finish = (
+    cookie = started.nonce ?? '',
+    route = completeFlow,
+    query = '',
+  ) =>
+    route(
+      new Request(`${FLOWS}/complete?flow=${flowId}${query}`, {
+        headers: { cookie },
+      }),
+    );
+  return { ...started, startUrl, flowId, finish };
+};
+const toDesktop = (response: Response): Record<string, string> => {
+  const target = new URL(response.headers.get('location') ?? '');
+  expect(target.origin + target.pathname).toBe(LOOPBACK);
+  return Object.fromEntries(target.searchParams);
+};
+const providerCallback = async (
+  sessionId: string | null,
+  path = '/callback/google',
+  field = 'query',
+): Promise<void> => {
+  const [hook] = desktopSignInCallbackBindingPlugin.hooks.after;
   const context = {
-    path: input.path,
-    query: input.query,
-    body: input.body,
-    context: {
-      newSession:
-        input.newSessionId === undefined
-          ? null
-          : { session: { id: input.newSessionId }, user: { id: 7 } },
-    },
+    path,
+    [field]: { state: `state-${world.providerStates}` },
+    context: { newSession: sessionId && { session: { id: sessionId } } },
   };
-  // A partial Better Auth context: only the fields the hook reads.
-  const endpointContext = context as unknown as Parameters<
-    typeof hook.matcher
-  >[0];
-  if (!hook.matcher(endpointContext)) return;
-  await (hook.handler as unknown as (ctx: unknown) => Promise<void>)(context);
-}
-
-/**
- * Better Auth's callback for this flow's provider state created a fresh
- * session, and the callback binding plugin recorded it on the flow.
- */
-async function signInFresh(userId = 7, bind = true): Promise<void> {
-  mockSession = {
-    id: `${100 + userId}`,
-    token: `session-${userId}`,
-    createdAt: new Date(Date.now() + 5),
-    userId,
-  };
-  if (bind) {
-    await runCallbackHook({
-      path: '/callback/google',
-      query: { state: `provider-state-${String(mockProviderState)}` },
-      newSessionId: mockSession.id,
-    });
-  }
-  if (!mockDb.accounts.some((row) => row.userId === userId))
-    mockDb.accounts.push({ userId, providerId: 'google' });
-}
+  if (Reflect.apply(hook.matcher, hook, [context]))
+    await Reflect.apply(hook.handler, hook, [context]);
+};
+const openSession = (id: string, age = 0): void => {
+  const createdAt = new Date(Date.now() - age);
+  world.sessions = [{ id, token: `session-${id}`, createdAt }];
+};
+const signIn = async (): Promise<void> => {
+  openSession('107');
+  await providerCallback('107');
+};
 
 beforeEach(() => {
-  mockDb.flows = [];
-  mockDb.codes = [];
-  mockDb.tickets = new Map();
-  mockDb.accounts = [];
-  mockSession = null;
-  mockProviderState = 0;
-  mockSsoOffered = false;
-  mockUser = {
-    id: 7,
-    status: 'ACTIVE',
-    isAnonymous: false,
-    twoFactorEnabled: false,
-  };
-  mockTwoFactorSatisfied = true;
-  mockTotpValid = false;
-  mockTotpCalls = 0;
-  mockVerifications.clear();
-  mockDeletedSessions.length = 0;
-  mockSignInEmail = () =>
-    Response.json({ code: 'INVALID_EMAIL_OR_PASSWORD' }, { status: 401 });
+  world = freshWorld();
   resetDesktopAuthRateLimitForTests();
 });
 
-it('reports the configured methods as the version-1 capability', async () => {
-  const response = await options(
-    new Request(`${ORIGIN}/api/v1/desktop-auth/options`),
-  );
+it('tells the desktop which ways to sign in this server has, and refuses any other', async () => {
+  const response = await options(new Request(FLOWS));
   expect(await response.json()).toEqual({
     version: 1,
     providers: ['google', 'github'],
     emailPassword: true,
     signUpClosed: false,
   });
+  expect((await create({ provider: 'sso-server' })).status).toBe(400);
+  expect(world.flows).toEqual([]);
 });
 
-it('goes straight to the provider with its account chooser and mints a code only for the loopback the desktop registered', async () => {
-  mockDb.tickets.set(hashApiKey('guest-ticket'), 99);
-  const { startUrl, flowId } = await register({
-    guestLinkTicket: 'guest-ticket',
-  });
-  expect(new URL(startUrl).origin).toBe(ORIGIN);
+it.each([
+  ['google', 'select_account'],
+  ['github', 'select_account'],
+  ['sso-server', 'login'],
+])(
+  'makes %s show its own screen, so no link signs in unseen',
+  async (provider, prompt) => {
+    world.ssoOffered = provider === 'sso-server';
+    const { response } = await begin({ provider });
+    const target = new URL(response.headers.get('location') ?? '');
+    expect(target.hostname).toBe('provider.example');
+    expect(target.searchParams.get('prompt')).toBe(prompt);
+    expect(response.headers.getSetCookie()).toContain('better-auth.state=s');
+  },
+);
 
-  const { response: started, nonceCookie } = await start(startUrl);
-  expect(started.status).toBe(302);
-  const provider = new URL(started.headers.get('location') ?? '');
-  expect(provider.hostname).toBe('accounts.google.com');
-  expect(provider.searchParams.get('prompt')).toBe('select_account');
-  // Better Auth's state cookie lands in this same browser.
-  expect(started.headers.getSetCookie().join('\n')).toContain(
-    'better-auth.state',
-  );
-  expect(nonceCookie).not.toBeNull();
-
-  await signInFresh();
-  const completed = await complete(flowId, nonceCookie);
-  const params = loopbackParams(completed);
-  expect(params.get('state')).toBe('desktop-state');
-  const code = params.get('code');
-  expect(code).toBeTruthy();
-  expect(mockDb.codes).toHaveLength(1);
-  expect(mockDb.codes[0]).toMatchObject({
-    codeHash: hashApiKey(code ?? ''),
-    codeChallenge: CHALLENGE,
-    redirectUri: LOOPBACK,
-    userId: 7,
-    // The guest merges only at the token exchange, behind the verifier.
-    guestUserId: 99,
-  });
-
-  // A second completion of the same flow mints nothing more.
-  const again = await complete(flowId, nonceCookie);
-  expect(loopbackParams(again).get('code')).toBeNull();
-  expect(mockDb.codes).toHaveLength(1);
-});
-
-it('refuses a replayed start link without telling any desktop anything', async () => {
-  const { startUrl } = await register();
-  await start(startUrl);
-  const replay = await start(startUrl);
-  expect(replay.response.status).toBe(400);
-  expect(replay.response.headers.get('location')).toBeNull();
-  expect(replay.nonceCookie).toBeNull();
-});
-
-it('refuses a completion without the starting browser nonce and leaves the real attempt usable', async () => {
-  const { startUrl, flowId } = await register();
-  const { nonceCookie } = await start(startUrl);
-  await signInFresh();
-
-  const forged = await complete(flowId, null);
-  expect(forged.status).toBe(400);
-  expect(forged.headers.get('location')).toBeNull();
-  const wrongNonce = await complete(
-    flowId,
-    `${nonceCookie?.split('=')[0]}=not-the-nonce`,
-  );
-  expect(wrongNonce.status).toBe(400);
-  expect(mockDb.codes).toHaveLength(0);
-
-  const real = await complete(flowId, nonceCookie);
-  expect(loopbackParams(real).get('code')).toBeTruthy();
-});
-
-it('never authorizes from a browser session that predates the flow', async () => {
-  const { startUrl, flowId } = await register();
-  const { nonceCookie } = await start(startUrl);
-  mockDb.accounts.push({ userId: 7, providerId: 'google' });
-  mockSession = {
-    id: '1',
-    token: 'old-session',
-    createdAt: new Date(Date.now() - 60_000),
-    userId: 7,
-  };
-  // Even bound to this flow's callback, a session older than the start (past
-  // the clock allowance) is refused: the freshness check stands on its own.
-  await runCallbackHook({
-    path: '/callback/google',
-    query: { state: `provider-state-${String(mockProviderState)}` },
-    newSessionId: mockSession.id,
-  });
-  const response = await complete(flowId, nonceCookie);
-  expect(loopbackParams(response).get('error')).toBe('invalid_flow');
-  expect(mockDb.codes).toHaveLength(0);
-});
-
-it('refuses a fresh session that this flow provider callback did not create', async () => {
-  const { startUrl, flowId } = await register();
-  const { nonceCookie } = await start(startUrl);
-  // The flow recorded its provider round trip...
-  expect(mockDb.flows.at(-1)?.providerStateHash).toBe(
-    hashApiKey('provider-state-' + String(mockProviderState)),
-  );
-  // ...but the session in this browser came from somewhere else (another
-  // tab's sign-in, a one-time auth link), however fresh.
-  await signInFresh(8, false);
-  mockDb.accounts.push({ userId: 8, providerId: 'google' });
-  const response = await complete(flowId, nonceCookie);
-  expect(loopbackParams(response).get('error')).toBe('invalid_flow');
-  expect(mockDb.codes).toHaveLength(0);
-});
-
-it('refuses an identity that did not come from the flow provider', async () => {
-  const { startUrl, flowId } = await register();
-  const { nonceCookie } = await start(startUrl);
-  await signInFresh();
-  mockDb.accounts = [{ userId: 7, providerId: 'github' }];
-  const response = await complete(flowId, nonceCookie);
-  expect(loopbackParams(response).get('error')).toBe('invalid_flow');
-  expect(mockDb.codes).toHaveLength(0);
-});
-
-it('refuses expired and cancelled flows, and only the verifier holder can cancel', async () => {
-  const expired = await register();
-  const { nonceCookie } = await start(expired.startUrl);
-  for (const row of mockDb.flows) row.expiresAt = new Date(Date.now() - 1);
-  await signInFresh();
-  const late = await complete(expired.flowId, nonceCookie);
-  expect(loopbackParams(late).get('error')).toBe('flow_expired');
-
-  const cancelled = await register();
-  await cancelFlow(
-    post('/api/v1/desktop-auth/flows/cancel', {
-      flowId: cancelled.flowId,
-      codeVerifier: 'w'.repeat(64),
-    }),
-  );
-  expect(mockDb.flows.at(-1)?.cancelledAt).toBeNull();
-  await cancelFlow(
-    post('/api/v1/desktop-auth/flows/cancel', {
-      flowId: cancelled.flowId,
-      codeVerifier: VERIFIER,
-    }),
-  );
-  const refused = await start(cancelled.startUrl);
-  expect(refused.response.status).toBe(400);
-  expect(mockDb.codes).toHaveLength(0);
-});
-
-it('reports a pending account and a provider cancellation to the desktop, minting nothing', async () => {
-  const pending = await register();
-  const started = await start(pending.startUrl);
-  await signInFresh();
-  mockUser.status = 'PENDING';
-  const response = await complete(pending.flowId, started.nonceCookie);
-  expect(loopbackParams(response).get('error')).toBe('account_pending');
-
-  const backedOut = await register();
-  const second = await start(backedOut.startUrl);
-  const cancelled = await errorFlow(
-    new Request(
-      `${ORIGIN}/api/v1/desktop-auth/flows/error?flow=${encodeURIComponent(backedOut.flowId)}&error=access_denied`,
-      { headers: { cookie: second.nonceCookie ?? '' } },
-    ),
-  );
-  expect(loopbackParams(cancelled).get('error')).toBe('access_denied');
-  expect(mockDb.codes).toHaveLength(0);
-});
-
-it('refuses a provider this server does not offer', async () => {
-  const response = await createFlow(
-    post('/api/v1/desktop-auth/flows', {
-      provider: 'sso-server',
-      state: 's',
-      codeChallenge: CHALLENGE,
-      codeChallengeMethod: 'S256',
-      redirectUri: LOOPBACK,
-      clientName: 'Desktop',
-    }),
-  );
-  expect(response.status).toBe(400);
-  expect(mockDb.flows).toHaveLength(0);
-});
-
-it('stops at a second factor that only the PKCE verifier holder can satisfy', async () => {
-  const { startUrl, flowId } = await register();
-  const { nonceCookie } = await start(startUrl);
-  await signInFresh();
-  mockUser.twoFactorEnabled = true;
-  mockTwoFactorSatisfied = false;
-  const response = await complete(flowId, nonceCookie);
-  const params = loopbackParams(response);
-  expect(params.get('code')).toBeNull();
-  const challenge = params.get('two_factor_challenge');
-  expect(challenge).toBeTruthy();
-  expect(mockDb.codes).toHaveLength(0);
-
-  const wrongVerifier = await verifyTwoFactor(
-    post('/api/v1/desktop-auth/two-factor', {
-      challenge,
-      code: '123456',
-      codeVerifier: 'w'.repeat(64),
-    }),
-  );
-  expect(await wrongVerifier.json()).toEqual({ error: 'flow_expired' });
-  expect(mockTotpCalls).toBe(0);
-
-  mockTotpValid = false;
-  const wrongCode = await verifyTwoFactor(
-    post('/api/v1/desktop-auth/two-factor', {
-      challenge,
-      code: '000000',
-      codeVerifier: VERIFIER,
-    }),
-  );
-  expect(await wrongCode.json()).toEqual({ error: 'invalid_code' });
-  expect(mockDb.codes).toHaveLength(0);
-
-  mockTotpValid = true;
-  const verified = await verifyTwoFactor(
-    post('/api/v1/desktop-auth/two-factor', {
-      challenge,
-      code: '123456',
-      codeVerifier: VERIFIER,
-    }),
-  );
-  const body: unknown = await verified.json();
-  expect(body).toMatchObject({ result: 'code' });
-  expect(mockDb.codes).toHaveLength(1);
-  expect(mockDb.codes[0]).toMatchObject({ redirectUri: LOOPBACK, userId: 7 });
-
-  // The challenge is spent.
-  const replay = await verifyTwoFactor(
-    post('/api/v1/desktop-auth/two-factor', {
-      challenge,
-      code: '123456',
-      codeVerifier: VERIFIER,
-    }),
-  );
-  expect(await replay.json()).toEqual({ error: 'flow_expired' });
-  expect(mockDb.codes).toHaveLength(1);
-});
-
-it('drops a waiting second factor when its desktop cancels it', async () => {
-  const { startUrl, flowId } = await register();
-  const { nonceCookie } = await start(startUrl);
-  await signInFresh();
-  mockUser.twoFactorEnabled = true;
-  mockTwoFactorSatisfied = false;
-  const challenge = loopbackParams(await complete(flowId, nonceCookie)).get(
-    'two_factor_challenge',
-  );
-  expect(mockDb.flows.at(-1)?.sessionTokenCiphertext).toBeTruthy();
-  await cancelFlow(
-    post('/api/v1/desktop-auth/flows/cancel', {
-      challenge,
-      codeVerifier: VERIFIER,
-    }),
-  );
-  expect(mockDb.flows.at(-1)?.sessionTokenCiphertext).toBeNull();
-  mockTotpValid = true;
-  const late = await verifyTwoFactor(
-    post('/api/v1/desktop-auth/two-factor', {
-      challenge,
-      code: '123456',
-      codeVerifier: VERIFIER,
-    }),
-  );
-  expect(await late.json()).toEqual({ error: 'flow_expired' });
-  expect(mockDb.codes).toHaveLength(0);
-});
-
-it('makes GitHub show its own screen too, so no provider completes with zero clicks', async () => {
-  const { startUrl } = await register({ provider: 'github' });
-  const { response } = await start(startUrl);
-  expect(
-    new URL(response.headers.get('location') ?? '').searchParams.get('prompt'),
-  ).toBe('select_account');
-});
-
-it('makes single sign-on ask for a fresh login, so a live identity-provider session cannot complete it unseen', async () => {
-  mockSsoOffered = true;
-  const { startUrl } = await register({ provider: 'sso-server' });
-  const { response } = await start(startUrl);
-  expect(
-    new URL(response.headers.get('location') ?? '').searchParams.get('prompt'),
-  ).toBe('login');
-});
-
-it('binds only the session a provider callback created, for GET and form POST callbacks alike', async () => {
-  const state = () => `provider-state-${String(mockProviderState)}`;
-
-  mockSsoOffered = true;
-  const { startUrl } = await register({ provider: 'sso-server' });
-  await start(startUrl);
-  const flow = mockDb.flows.at(-1);
-  // Not a callback endpoint, or no session created: nothing is bound.
-  await runCallbackHook({
-    path: '/sign-in/social',
-    query: { state: state() },
-    newSessionId: '900',
-  });
-  await runCallbackHook({
-    path: '/oauth2/callback/sso-server',
-    query: { state: state() },
-  });
-  expect(flow?.sessionId ?? null).toBeNull();
-  // The SSO provider posts its callback as a form, so `state` is in the body.
-  await runCallbackHook({
-    path: '/oauth2/callback/sso-server',
-    body: { state: state() },
-    newSessionId: '901',
-  });
-  expect(flow?.sessionId).toBe('901');
-  // A later callback can't rebind a flow that already has its session.
-  await runCallbackHook({
-    path: '/callback/google',
-    query: { state: state() },
-    newSessionId: '902',
-  });
-  expect(flow?.sessionId).toBe('901');
-});
-
-function emailBody(
-  overrides: Record<string, unknown> = {},
-): Record<string, unknown> {
-  return {
-    email: 'person@example.test',
-    password: 'correct horse battery staple',
-    codeChallenge: CHALLENGE,
-    codeChallengeMethod: 'S256',
-    state: 'desktop-state',
-    clientName: 'Desktop',
-    ...overrides,
-  };
-}
-
-it('refuses a body a web page could send cross-site without a preflight', async () => {
-  // text/plain is a CORS "simple" request: a page can send it from its
-  // visitors' browsers with no preflight. Requiring JSON forces a preflight
-  // these routes never answer.
-  const simple = (path: string, body: unknown): Request =>
-    new Request(`${ORIGIN}${path}`, {
-      method: 'POST',
-      headers: { 'content-type': 'text/plain;charset=UTF-8' },
-      body: JSON.stringify(body),
-    });
-  let signInCalls = 0;
-  mockSignInEmail = () => {
-    signInCalls += 1;
-    return Response.json(
-      { code: 'INVALID_EMAIL_OR_PASSWORD' },
-      { status: 401 },
-    );
-  };
-  const created = await createFlow(
-    simple('/api/v1/desktop-auth/flows', {
-      provider: 'google',
-      state: 's',
-      codeChallenge: CHALLENGE,
-      codeChallengeMethod: 'S256',
-      redirectUri: LOOPBACK,
-      clientName: 'Desktop',
-    }),
-  );
-  expect(created.status).toBe(400);
-  expect(mockDb.flows).toHaveLength(0);
-  const signIn = await emailSignIn(
-    simple('/api/v1/desktop-auth/email/sign-in', emailBody()),
-  );
-  expect(signIn.status).toBe(400);
-  expect(signInCalls).toBe(0);
-  // Refused before the per-IP budget is charged, so a page can't drain its
-  // visitors' budget either: past the 60-a-minute cap, a real JSON request
-  // from the same address still gets through.
-  for (let i = 0; i < 61; i += 1) {
-    await emailSignIn(
-      simple('/api/v1/desktop-auth/email/sign-in', emailBody()),
-    );
-    await verifyTwoFactor(
-      simple('/api/v1/desktop-auth/two-factor', {
-        challenge: 'c',
-        code: '123456',
-        codeVerifier: VERIFIER,
-      }),
-    );
+it('gives one code to the desktop that asked, and only in the browser that opened its link', async () => {
+  world.guestTickets.set(hashApiKey('guest-ticket'), 99);
+  const { nonce, finish } = await begin({ guestLinkTicket: 'guest-ticket' });
+  await signIn();
+  for (const cookie of ['', `${nonce?.split('=')[0]}=not-the-nonce`]) {
+    const forged = await finish(cookie);
+    expect(forged.status).toBe(400);
+    expect(forged.headers.get('location')).toBeNull();
   }
-  const real = await emailSignIn(
-    post('/api/v1/desktop-auth/email/sign-in', emailBody()),
-  );
-  expect(real.status).not.toBe(429);
-  expect(signInCalls).toBe(1);
+  expect(world.codes).toEqual([]);
+
+  const { state, code } = toDesktop(await finish());
+  expect(state).toBe('desktop-state');
+  expect(world.codes).toEqual([
+    expect.objectContaining({
+      codeHash: hashApiKey(code),
+      codeChallenge: PKCE.codeChallenge,
+      redirectUri: LOOPBACK,
+      userId: 7,
+      guestUserId: 99,
+    }),
+  ]);
+  expect(toDesktop(await finish())).not.toHaveProperty('code');
+  expect(world.codes).toHaveLength(1);
 });
 
-it('signs in with a password over a direct code that only the verifier holder can redeem, and drops the password session', async () => {
-  mockSessionForBearer('password-session', 7);
-  mockSignInEmail = () =>
+it('opens a link once, and never after its own desktop cancelled it', async () => {
+  const { startUrl } = await begin();
+  const cancelled: { startUrl: string; flowId: string } = await (
+    await create()
+  ).json();
+  await cancel(cancelled, OTHER_VERIFIER);
+  expect(world.flows[1].cancelledAt).toBeUndefined();
+  await cancel(cancelled);
+  for (const url of [startUrl, cancelled.startUrl]) {
+    const { response, nonce } = await start(url);
+    expect(response.status).toBe(400);
+    expect(response.headers.get('location')).toBeNull();
+    expect(nonce).toBeUndefined();
+  }
+});
+
+it.each<[string, string, () => unknown]>([
+  [
+    'a browser session from before the link',
+    'invalid_flow',
+    () => openSession('107', 60_000),
+  ],
+  [
+    "a session the link's provider did not create",
+    'invalid_flow',
+    () => openSession('108'),
+  ],
+  [
+    'an identity from another provider',
+    'invalid_flow',
+    () => (world.linkedProvider = 'github'),
+  ],
+  ['a guest', 'invalid_flow', () => (world.user.isAnonymous = true)],
+  [
+    'a link that ran out',
+    'flow_expired',
+    () => (world.flows[0].expiresAt = new Date(Date.now() - 1)),
+  ],
+  [
+    'an account waiting for approval',
+    'account_pending',
+    () => (world.user.status = 'PENDING'),
+  ],
+  [
+    'a switched-off account',
+    'account_inactive',
+    () => (world.user.status = 'SUSPENDED'),
+  ],
+])('gives no code for %s', async (_why, error, change) => {
+  const { finish } = await begin();
+  await signIn();
+  change();
+  expect(toDesktop(await finish())).toEqual({ state: 'desktop-state', error });
+  expect(world.codes).toEqual([]);
+});
+
+it('tells the desktop when the person backed out at the provider', async () => {
+  const { finish } = await begin();
+  const response = await finish(undefined, errorFlow, '&error=access_denied');
+  expect(toDesktop(response).error).toBe('access_denied');
+});
+
+it('ties a link to the first session its provider callback creates, sent by GET or form POST', async () => {
+  world.ssoOffered = true;
+  await begin({ provider: 'sso-server' });
+  const path = '/oauth2/callback/sso-server';
+  await providerCallback('900', '/sign-in/social');
+  await providerCallback(null, path);
+  expect(world.flows[0].sessionId).toBeUndefined();
+  await providerCallback('901', path, 'body');
+  await providerCallback('902');
+  expect(world.flows[0].sessionId).toBe('901');
+});
+
+describe('a second factor', () => {
+  const challenged = async () => {
+    const { finish } = await begin();
+    await signIn();
+    world.user.twoFactorEnabled = true;
+    const { two_factor_challenge: challenge, code } = toDesktop(await finish());
+    expect(challenge).toBeTruthy();
+    expect(code).toBeUndefined();
+    return challenge;
+  };
+
+  it('is asked for before any code, and only the desktop that asked can answer it, once', async () => {
+    const challenge = await challenged();
+    const expired = { error: 'flow_expired' };
+    expect(await verify(challenge, '123456', OTHER_VERIFIER)).toEqual(expired);
+    expect(world.secondFactorTries).toBe(0);
+    expect(await verify(challenge, '000000')).toEqual({
+      error: 'invalid_code',
+    });
+    expect(world.codes).toEqual([]);
+    expect(await verify(challenge)).toMatchObject({ result: 'code' });
+    expect(await verify(challenge)).toEqual(expired);
+    expect(world.codes).toEqual([
+      expect.objectContaining({ redirectUri: LOOPBACK, userId: 7 }),
+    ]);
+  });
+
+  it('is dropped, with the session it kept, when its desktop cancels', async () => {
+    const challenge = await challenged();
+    expect(world.flows[0].sessionTokenCiphertext).toBeTruthy();
+    await cancel({ challenge });
+    expect(world.flows[0].sessionTokenCiphertext).toBeNull();
+    expect(await verify(challenge)).toEqual({ error: 'flow_expired' });
+    expect(world.codes).toEqual([]);
+  });
+
+  it('after a password works only for the person who gave the password', async () => {
+    world.user.twoFactorEnabled = true;
+    world.password = () =>
+      Response.json(
+        { twoFactorRedirect: true },
+        { headers: { 'Set-Cookie': 'two_factor=signed:proof' } },
+      );
+    const { challenge }: { challenge: string } = await (
+      await emailSignIn(post(PASSWORD))
+    ).json();
+    expect(challenge).toBeTruthy();
+    world.secondFactorUser = 8;
+    expect(await verify(challenge)).toEqual({ error: 'flow_expired' });
+    expect(world.codes).toEqual([]);
+    world.secondFactorUser = 7;
+    expect(await verify(challenge)).toMatchObject({ result: 'code' });
+    expect(world.codes).toEqual([
+      expect.objectContaining({
+        redirectUri: DESKTOP_DIRECT_REDIRECT_URI,
+        userId: 7,
+      }),
+    ]);
+    expect(world.deletedSessions).toContain('checked-session');
+  });
+});
+
+it('signs in with a password for a code only that desktop can use, once, and drops the password session', async () => {
+  openSession('9');
+  world.password = () =>
     Response.json(
       { token: 'password-session', user: { id: 7 } },
-      { headers: { 'Set-Cookie': 'session_token=signed:password-session' } },
+      { headers: { 'Set-Cookie': 'session=signed:password-session' } },
     );
-  const response = await emailSignIn(
-    post('/api/v1/desktop-auth/email/sign-in', emailBody()),
-  );
-  const body: unknown = await response.json();
-  if (
-    typeof body !== 'object' ||
-    body === null ||
-    !('code' in body) ||
-    typeof body.code !== 'string'
-  ) {
-    throw new Error(`expected a code, got ${JSON.stringify(body)}`);
-  }
-  expect(mockDb.codes[0]).toMatchObject({
-    redirectUri: DESKTOP_DIRECT_REDIRECT_URI,
-    codeChallenge: CHALLENGE,
-    userId: 7,
-  });
-  expect(mockDeletedSessions).toContain('password-session');
-
-  const exchange = (verifier: string, redirectUri: string) =>
+  const { code }: { code: string } = await (
+    await emailSignIn(post(PASSWORD))
+  ).json();
+  expect(world.deletedSessions).toContain('password-session');
+  const exchange = (codeVerifier: string, redirectUri: string) =>
     exchangeDesktopOAuthCode({
-      code: String(body.code),
-      codeVerifier: verifier,
+      code,
+      codeVerifier,
       redirectUri,
       brandDisplayName: 'Brand',
       createdIp: null,
     });
-  // A loopback redirect or another verifier cannot redeem a direct code.
   await expect(exchange(VERIFIER, LOOPBACK)).rejects.toThrow();
   await expect(
-    exchange('w'.repeat(64), DESKTOP_DIRECT_REDIRECT_URI),
+    exchange(OTHER_VERIFIER, DESKTOP_DIRECT_REDIRECT_URI),
   ).rejects.toThrow();
-  const redeemed = await exchange(VERIFIER, DESKTOP_DIRECT_REDIRECT_URI);
-  expect(redeemed.token).toMatch(/\S/);
-  // Single use.
+  await expect(
+    exchange(VERIFIER, DESKTOP_DIRECT_REDIRECT_URI),
+  ).resolves.toMatchObject({ token: expect.stringMatching(/\S/) });
   await expect(
     exchange(VERIFIER, DESKTOP_DIRECT_REDIRECT_URI),
   ).rejects.toThrow();
 });
 
-it('stops a password sign-in at the second factor, which the replayed cookie satisfies only for its own user', async () => {
-  mockUser.twoFactorEnabled = true;
-  mockVerifications.set('ident-7', 7);
-  mockSignInEmail = () =>
-    Response.json(
-      { twoFactorRedirect: true },
-      { headers: { 'Set-Cookie': 'two_factor=signed:ident-7' } },
+it('refuses what another web page could send, without using up the real sign-in limit', async () => {
+  const plain = 'text/plain;charset=UTF-8';
+  expect((await create({}, plain)).status).toBe(400);
+  expect(world.flows).toEqual([]);
+  for (let sent = 0; sent < 61; sent += 1) {
+    expect((await emailSignIn(post(PASSWORD, plain))).status).toBe(400);
+    await verifyTwoFactor(
+      post({ challenge: 'c', code: '1', codeVerifier: VERIFIER }, plain),
     );
-  const response = await emailSignIn(
-    post('/api/v1/desktop-auth/email/sign-in', emailBody()),
-  );
-  const body: unknown = await response.json();
-  if (
-    typeof body !== 'object' ||
-    body === null ||
-    !('challenge' in body) ||
-    typeof body.challenge !== 'string'
-  ) {
-    throw new Error(`expected a challenge, got ${JSON.stringify(body)}`);
   }
-  const challenge = body.challenge;
-  expect(mockDb.codes).toHaveLength(0);
-  expect(mockDb.flows.at(-1)).toMatchObject({ provider: 'email', userId: 7 });
-
-  // The proof now names another user: the replay must not mint.
-  mockVerifications.set('ident-7', 8);
-  mockTotpValid = true;
-  const crossUser = await verifyTwoFactor(
-    post('/api/v1/desktop-auth/two-factor', {
-      challenge,
-      code: '123456',
-      codeVerifier: VERIFIER,
-    }),
-  );
-  expect(await crossUser.json()).toEqual({ error: 'flow_expired' });
-  expect(mockDb.codes).toHaveLength(0);
-
-  mockVerifications.set('ident-7', 7);
-  const verified = await verifyTwoFactor(
-    post('/api/v1/desktop-auth/two-factor', {
-      challenge,
-      code: '123456',
-      codeVerifier: VERIFIER,
-    }),
-  );
-  expect(await verified.json()).toMatchObject({ result: 'code' });
-  expect(mockDb.codes[0]).toMatchObject({
-    redirectUri: DESKTOP_DIRECT_REDIRECT_URI,
-    userId: 7,
-  });
-  // The session the replay created never reaches a browser.
-  expect(mockDeletedSessions).toContain('password-session-2fa');
+  expect(world.passwordAttempts).toBe(0);
+  expect((await emailSignIn(post(PASSWORD))).status).toBe(401);
+  expect(world.passwordAttempts).toBe(1);
 });
-
-/** The password session resolves to `userId` as a bearer. */
-function mockSessionForBearer(token: string, userId: number): void {
-  mockSession = { id: '900', token, createdAt: new Date(), userId };
-}

@@ -40,7 +40,6 @@ import {
   CodexIcon,
   CursorIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
-// Imported directly, not through AppIcons, so they load only on this page.
 import {
   HermesLogo,
   MuseLogo,
@@ -167,7 +166,6 @@ export function SettingsRow({
   );
 }
 
-/** Requests that need the person's confirmation, ordered oldest first. */
 export function WaitingRows({
   waiting,
   onOpenPath,
@@ -298,7 +296,6 @@ function noticeKey(notice: ExternalAgentNotice): string {
   return `${notice.connectionId}:${notice.kind}:${notice.at}`;
 }
 
-// Best effort: unreadable storage shows every notice.
 function readDismissedNotices(): ReadonlySet<string> {
   try {
     const stored: unknown = JSON.parse(
@@ -326,7 +323,6 @@ export function NoticeList({
   if (visible.length === 0) return null;
 
   const dismiss = (notice: ExternalAgentNotice): void => {
-    // Keeps only notices still listed, so expired ones leave storage.
     const next = new Set([
       noticeKey(notice),
       ...notices.map(noticeKey).filter((key) => dismissed.has(key)),
@@ -337,9 +333,7 @@ export function NoticeList({
         DISMISSED_NOTICES_KEY,
         JSON.stringify([...next]),
       );
-    } catch {
-      // A failed write hides the notice only until the page reloads.
-    }
+    } catch {}
   };
 
   return (
@@ -445,7 +439,6 @@ export function ConnectSection({
 }: {
   readonly servers: readonly ExternalAgentServerAddress[];
   readonly cursorClientId: string;
-  /** The page lists Computers, so the Tasks address points there. */
   readonly showComputersHint: boolean;
 }): JSX.Element {
   return (
@@ -658,10 +651,8 @@ export function ConnectSection({
   );
 }
 
-// Matches Muse's pre-registered OAuth client in apps/web oauth-server.
 const MUSE_CLIENT_ID = 'meta-muse';
 
-/** One agent's setup steps, collapsed to its logo and name. */
 function AgentSetup({
   logo,
   name,
@@ -700,7 +691,6 @@ function InlineCode({
   return <span className="font-mono fg-primary">{children}</span>;
 }
 
-/** A copyable command or config block. */
 function CommandBlock({
   value,
   caption,
@@ -746,7 +736,6 @@ function CommandBlock({
   );
 }
 
-/** One copyable command per MCP server, captioned with the server's name. */
 function ServerCommands({
   agent,
   servers,
@@ -872,7 +861,6 @@ export function BackRow({
   );
 }
 
-/** Where the person's paired devices are, as the device selector shows them. */
 export type DesktopListState =
   | { readonly status: 'loading' }
   | {
@@ -881,7 +869,6 @@ export type DesktopListState =
     }
   | { readonly status: 'problem' };
 
-/** A quiet connection hint for one device row. */
 export function desktopConnectionHint(desktop: ExternalAgentDesktop): string {
   if (desktop.connection === 'active') return 'Connected';
   if (desktop.connection === 'reconnecting') return 'Reconnecting';
@@ -897,7 +884,6 @@ function desktopDescription(desktop: ExternalAgentDesktop): string {
     : `${desktop.hostname} · ${hint}`;
 }
 
-/** A host's name, then its host ID in monospace: "Work laptop · 7k3q9x2m4p". */
 function HostLabel({
   name,
   hostId,
@@ -923,13 +909,6 @@ function HostLabel({
 export const HOST_IDS_NOTE =
   'Host IDs stay the same unless the app is reinstalled.';
 
-/**
- * Which devices a Tasks connection may reach: all of them, the checked ones,
- * or none. Shared by the consent page and the agent page through
- * {@link HostAccessChoices}; each host supplies the list and owns the draft.
- * A checked device that is not paired anymore stays checked (and in the
- * policy) until the person removes it.
- */
 export function DeviceAccessChoices({
   idPrefix,
   choice,
@@ -940,7 +919,6 @@ export function DeviceAccessChoices({
   onDeviceChange,
   onRetry,
 }: {
-  /** Prefixes every control id and test id, e.g. `consent` or `external-agent`. */
   readonly idPrefix: string;
   readonly choice: AccessDeviceChoice;
   readonly remoteIds: readonly string[];
@@ -948,7 +926,6 @@ export function DeviceAccessChoices({
   readonly disabled?: boolean;
   readonly onChoiceChange: (choice: AccessDeviceChoice) => void;
   readonly onDeviceChange: (remoteId: string, selected: boolean) => void;
-  /** Loads the list again after a failure; without it the row says to reload. */
   readonly onRetry?: () => void;
 }): JSX.Element {
   const rows = desktopAccessRows(
@@ -1103,12 +1080,6 @@ export function DeviceAccessChoices({
   );
 }
 
-/**
- * The Hosts section of a Tasks connection: the Cloud agents switch for the
- * managed host and the device choice. The one implementation for the consent
- * page and the agent page; each wraps it in its own section and owns the
- * draft. Remote Control off keeps devices unavailable.
- */
 export function HostAccessChoices({
   idPrefix,
   source,
@@ -1123,16 +1094,13 @@ export function HostAccessChoices({
   onDeviceChange,
   onRetryDevices,
 }: {
-  /** Prefixes every control id and test id, e.g. `consent` or `external-agent`. */
   readonly idPrefix: string;
   readonly source: AccessModelSource;
   readonly draft: AccessFormState;
   readonly remoteControlEnabled: boolean;
-  /** The brand's cloud product name from the host's brand helpers. */
   readonly cloudName: string;
   readonly desktops: DesktopListState;
   readonly disabled?: boolean;
-  /** Matches the `buildAccess` option the host saves with. */
   readonly keepUnusedScope?: boolean;
   readonly onManagedChange: (managed: boolean) => void;
   readonly onDeviceChoiceChange: (choice: AccessDeviceChoice) => void;
@@ -1211,14 +1179,12 @@ export function HostAccessChoices({
   );
 }
 
-/** The text compatibility switch, shared by consent and an agent's page. */
 export function TextContentCompatibilityChoice({
   idPrefix,
   checked,
   disabled = false,
   onChange,
 }: {
-  /** Prefixes the control id and test ids, e.g. `consent` or `external-agent`. */
   readonly idPrefix: string;
   readonly checked: boolean;
   readonly disabled?: boolean;
@@ -1272,12 +1238,10 @@ export function AccessEditorSections({
   readonly organizations: readonly ExternalAgentOrganization[];
   readonly initialOrganizationIds: readonly string[];
   readonly remoteControlEnabled: boolean;
-  /** The brand's cloud product name, which labels the Cloud agents switch. */
   readonly cloudName: string;
   readonly disabled: boolean;
   readonly setOrganizationMode: (mode: 'all' | 'selected') => void;
   readonly setOrganizationEnabled: (id: string, enabled: boolean) => void;
-  /** The person's paired devices for the device selector. */
   readonly desktops: DesktopListState;
   readonly setManagedHost: (managed: boolean) => void;
   readonly setDeviceChoice: (choice: AccessDeviceChoice) => void;
@@ -1383,7 +1347,6 @@ export function AccessEditorSections({
   );
 }
 
-/** Shown where the host does not offer the External agents pages. */
 export function ExternalAgentsUnavailable(): JSX.Element {
   return (
     <div data-testid="external-agents-unavailable" className="w-full pt-4">

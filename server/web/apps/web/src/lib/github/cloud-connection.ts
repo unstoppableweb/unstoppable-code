@@ -1,37 +1,3 @@
-// ---------------------------------------------------------------------------
-// "GitHub for cloud" connection service (REG-3020): public entry points.
-//
-// Connect, verify, install-callback completion, Disconnect/unlink and the
-// access gates for later Cloud Git callers. Every asynchronous write is fenced
-// by the connection's operation `generation` (see `cloud-connection-store`),
-// so a Connect, sync, callback, Core adoption or 401 that started before a
-// newer Disconnect, Connect or GitHub identity can never overwrite it.
-//
-// - Connect begins (upsert + generation advance) before any network await
-//   and keeps existing consent until valid credential evidence arrives; only
-//   Connect may turn DISCONNECTED into ACTIVE. Valid evidence also turns
-//   NEEDS_REAUTH back into ACTIVE.
-// - Targets are published only from a complete, fresh installation list for
-//   the token's own identity; eligible ones are then adopted into Core. Only
-//   an explicit Connect/reauth may switch the stored GitHub identity; a sync
-//   or install callback that verifies another identity aborts non-durably
-//   with `github-cloud-needs-reauth`.
-// - A refresh credential GitHub rejected can only be replaced by
-//   reauthorizing: an explicit Connect answers `next: 'reauth'` at once, and
-//   a verify, install callback or access gate answers a non-durable
-//   `github-cloud-needs-reauth` (Reconnect). The rejection is only recorded
-//   as an observation until the two-observation rule confirms it.
-// - Durable NEEDS_REAUTH needs current credential evidence: a final 401 after
-//   one reread of a possibly rotated token, a deterministic expiry from the
-//   token accessor, or the same rejected refresh credential observed twice at
-//   least `GITHUB_CLOUD_REFRESH_REJECTION_CONFIRM_MS` apart. A 403, 429,
-//   network error, timeout, provider 5xx or unknown failure never sets it.
-// - `getGitHubCloudConnection` is a stored projection, not live authority;
-//   callers re-verify the repository and operation-specific permission
-//   immediately before issuing any Core grant.
-// Tokens, nonces, states and provider messages are never logged.
-// ---------------------------------------------------------------------------
-
 import { getCoreFacade } from '@/lib/agentic-core/core-facade';
 import { ensureAccount } from '@/lib/cloud/cloud-service';
 import { loggerFor } from '@/lib/logger';
@@ -82,11 +48,8 @@ import {
 } from './cloud-install-state';
 import { getGitHubUserToken } from './user-token';
 
-/** Minimum time between two observations of one rejected refresh credential. */
 export const GITHUB_CLOUD_REFRESH_REJECTION_CONFIRM_MS = 60_000;
-/** Deadline of one Core adoption request. */
 export const GITHUB_CLOUD_ADOPTION_TIMEOUT_MS = 20_000;
-/** Column width of the stored refresh-rejection credential version. */
 const CREDENTIAL_VERSION_MAX_LENGTH = 128;
 
 export interface GitHubCloudConnectInput {
@@ -96,13 +59,11 @@ export interface GitHubCloudConnectInput {
   >;
   returnTo?: unknown;
   intent?: GitHubCloudConnectIntent;
-  /** Issued by the Connect that sent this tab to OAuth; absent for a new user action. */
   continuationGeneration?: number;
 }
 
 export interface GitHubCloudConnectResult {
   body: GitHubCloudConnectResponse;
-  /** `Set-Cookie` value for the install nonce, only with `next: 'install'`. */
   stateCookie?: string;
 }
 
@@ -166,10 +127,6 @@ function canonicalGitHubId(value: string | null): string | null {
   return value !== null && parseGitHubId(value) === value ? value : null;
 }
 
-// ---------------------------------------------------------------------------
-// Stored projection
-// ---------------------------------------------------------------------------
-
 function isAdopted(target: GitHubCloudTargetRecord): boolean {
   return (
     target.adoptedAt !== null &&
@@ -178,11 +135,6 @@ function isAdopted(target: GitHubCloudTargetRecord): boolean {
   );
 }
 
-/**
- * GitHub evidence first (removed, suspended, missing App permissions), then
- * Core's explicit refusals, then adoption for this evidence generation. A
- * historical source id alone never makes a target ACTIVE.
- */
 function projectTargetState(
   target: GitHubCloudTargetRecord,
 ): GitHubCloudTargetState {
@@ -244,12 +196,6 @@ const DISCONNECTED_PROJECTION: Readonly<GitHubCloudConnectionDto> = {
   targets: [],
 };
 
-/**
- * The browser DTO for stored state. Missing/disconnected consent wins, then
- * NEEDS_REAUTH; otherwise no eligible target (visible, unsuspended, approved,
- * not refused by Core) means NEEDS_INSTALL and at least one means ACTIVE.
- * Ready for projects only with a target adopted for the current evidence.
- */
 export function projectGitHubCloudConnection(
   snapshot: GitHubCloudConnectionSnapshot | null,
 ): GitHubCloudConnectionDto {
@@ -284,7 +230,6 @@ export function projectGitHubCloudConnection(
   };
 }
 
-/** Consent that can authorize new work, or the typed reason it cannot. */
 function requireConsent(
   snapshot: GitHubCloudConnectionSnapshot | null,
 ): GitHubCloudConnectionSnapshot {
@@ -310,7 +255,6 @@ function readSetupAction(value: string | null): SetupAction | null {
   return SETUP_ACTIONS.find((action) => action === value) ?? null;
 }
 
-/** Everything about a callback that can be checked before touching the DB. */
 function verifyCallbackRequest(
   user: { id: number },
   input: GitHubCloudInstallCallbackInput,
@@ -343,15 +287,9 @@ type CredentialFailure = Exclude<
 >;
 
 interface CredentialVerdict {
-  /** `link`: no GitHub account is linked; `reauth`: it must be reauthorized. */
   readonly verdict: 'link' | 'reauth';
-  /** Whether a durable NEEDS_REAUTH write applied for this generation. */
   readonly applied: boolean;
 }
-
-// ---------------------------------------------------------------------------
-// Service
-// ---------------------------------------------------------------------------
 
 export function createGitHubCloudConnectionService(
   deps: GitHubCloudSyncDependencies,
@@ -399,11 +337,6 @@ export function createGitHubCloudConnectionService(
     return observation === 'confirmed';
   }
 
-  /**
-   * Records an observation of GitHub rejecting the stored refresh credential.
-   * Only a confirmed observation (same version, at least the window apart)
-   * persists NEEDS_REAUTH; otherwise this returns null.
-   */
   async function settleRefreshRejection(
     fence: { userId: number; generation: number },
     credentialVersion: string,
@@ -416,12 +349,6 @@ export function createGitHubCloudConnectionService(
     });
   }
 
-  /**
-   * The durable effect of a credential failure for one fenced operation, or
-   * the typed error when it has none (rate limit, outage, superseded, or an
-   * unconfirmed refresh rejection: non-durable needs-reauth, so the user is
-   * offered Reconnect while consent stays as stored).
-   */
   async function settleCredentialFailure(
     fence: { userId: number; generation: number },
     failure: CredentialFailure,
@@ -452,12 +379,6 @@ export function createGitHubCloudConnectionService(
     }
   }
 
-  /**
-   * Explicit Connect only: a rejected refresh credential can be replaced only
-   * by reauthorizing, so even an unconfirmed observation sends the user
-   * through GitHub. The observation is still recorded and the two-observation
-   * rule alone decides any durable NEEDS_REAUTH.
-   */
   async function settleConnectFailure(
     fence: { userId: number; generation: number },
     failure: CredentialFailure,
@@ -473,12 +394,6 @@ export function createGitHubCloudConnectionService(
     );
   }
 
-  /**
-   * Before a sync or install callback publishes: the operation must still be
-   * current, and only an explicit Connect/reauth may switch the stored GitHub
-   * identity, so another verified identity aborts non-durably. The store
-   * enforces the same rule inside the publication transaction.
-   */
   async function assertSyncMayPublish(
     operation: GitHubCloudOperation,
     evidence: GitHubCloudEvidence,
@@ -529,7 +444,6 @@ export function createGitHubCloudConnectionService(
       },
       deps.now(),
     );
-    // The nonce cookie is handed out only once its DB state exists.
     await store.savePendingInstall(operation, {
       nonceHash: issued.nonceHash,
       expiresAt: issued.expiresAt,
@@ -556,7 +470,6 @@ export function createGitHubCloudConnectionService(
       ) {
         throw fail('github-cloud-state-invalid');
       }
-      // Begins before any network await: fences every earlier operation.
       const operation = await store.beginConnect(
         user.id,
         input.continuationGeneration,
@@ -567,8 +480,6 @@ export function createGitHubCloudConnectionService(
           operation,
           result,
         );
-        // A durable reauth mark advances the fence itself. Never borrow a
-        // newer generation from a Disconnect or another operation.
         const continuationGeneration = operation.generation + (applied ? 1 : 0);
         const snapshot = await store.read(user.id);
         if (snapshot?.connection.generation !== continuationGeneration) {
@@ -584,8 +495,6 @@ export function createGitHubCloudConnectionService(
       }
       await publishAndAdopt(operation, result.evidence);
       const connection = await project(user.id);
-      // `identity` ends once the GitHub identity is linked, without the App
-      // install step: review approvals need only the linked account.
       if (
         intent === 'identity' ||
         (intent === 'connect' && connection.state !== 'NEEDS_INSTALL')
@@ -597,7 +506,6 @@ export function createGitHubCloudConnectionService(
 
     async verifyGitHubCloudInstallations(userId) {
       const start = await store.beginVerification(userId, deps.now());
-      // Disconnected: nothing to verify. Install pending: keep that flow.
       if (start.outcome !== 'started') return project(userId);
       const { operation } = start;
       const result = await collectGitHubCloudEvidence(userId, deps);
@@ -634,7 +542,6 @@ export function createGitHubCloudConnectionService(
       ) {
         throw fail('github-cloud-state-invalid');
       }
-      // One claim across pods; from here a failed attempt stays consumed.
       const operation = await store.claimPendingInstall({
         userId: user.id,
         generation: state.generation,
@@ -661,8 +568,6 @@ export function createGitHubCloudConnectionService(
         );
       }
       await assertSyncMayPublish(operation, result.evidence);
-      // The exact requested id must be in the fresh, complete list before
-      // any target write or Core call.
       if (
         !result.evidence.installations.some(
           (entry) => entry.id === installationId,
@@ -696,7 +601,6 @@ export function createGitHubCloudConnectionService(
             : 'github-cloud-needs-reauth',
         );
       }
-      // Reread after the token: consent, generation and identity now.
       const after = requireConsent(await store.read(userId));
       if (after.connection.githubAccountId !== credential.accountId) {
         throw fail('github-cloud-operation-superseded');
@@ -725,13 +629,9 @@ export function createGitHubCloudConnectionService(
       if (state !== 'PENDING_ADOPTION') {
         throw fail('github-cloud-needs-install');
       }
-      // Only the published generation can record an adoption; before that,
-      // a Core call would be wasted, so keep the retryable answer.
       if (snapshot.connection.verifiedGeneration !== generation) {
         throw fail('github-cloud-adoption-pending');
       }
-      // Each verification re-proves adoption and nothing else retries it, so
-      // adopt now at the caller's checked generation, never from history.
       const adoption = await adoptGitHubCloudTarget(
         {
           userId,
@@ -770,8 +670,6 @@ export function createGitHubCloudConnectionService(
         );
         return;
       }
-      // Re-check once with the current (possibly rotated) credential: only
-      // its own 401 is evidence that consent needs reauthorization.
       try {
         await deps.getAuthenticatedUser(credential.accessToken);
       } catch (error) {
@@ -784,10 +682,6 @@ export function createGitHubCloudConnectionService(
     },
   };
 }
-
-// ---------------------------------------------------------------------------
-// Default wiring and module-level entry points
-// ---------------------------------------------------------------------------
 
 function defaultDependencies(): GitHubCloudSyncDependencies {
   return {
@@ -819,14 +713,12 @@ function service(): GitHubCloudConnectionService {
   return defaultService;
 }
 
-/** Stored projection for Settings; not live authorization. */
 export function getGitHubCloudConnection(
   userId: number,
 ): Promise<GitHubCloudConnectionDto> {
   return service().getGitHubCloudConnection(userId);
 }
 
-/** Explicit Connect (or Install): verify, adopt and say what comes next. */
 export function connectGitHubCloud(
   user: { id: number },
   input: GitHubCloudConnectInput,
@@ -834,14 +726,12 @@ export function connectGitHubCloud(
   return service().connectGitHubCloud(user, input);
 }
 
-/** Live verification for Settings; keeps an install in progress intact. */
 export function verifyGitHubCloudInstallations(
   userId: number,
 ): Promise<GitHubCloudConnectionDto> {
   return service().verifyGitHubCloudInstallations(userId);
 }
 
-/** The personal install callback from the App's Setup URL. */
 export function completeGitHubCloudInstall(
   user: { id: number },
   input: GitHubCloudInstallCallbackInput,
@@ -849,27 +739,20 @@ export function completeGitHubCloudInstall(
   return service().completeGitHubCloudInstall(user, input);
 }
 
-/** Disconnect: blocks new authorization decisions; keeps sign-in and Core. */
 export function disconnectGitHubCloud(userId: number): Promise<void> {
   return service().disconnectGitHubCloud(userId);
 }
 
-/**
- * The GitHub account was unlinked from the user. Inside an existing account
- * transaction, call the store's `writeGitHubCloudDisconnect(tx, userId)`.
- */
 export function markGitHubCloudUnlinked(userId: number): Promise<void> {
   return service().markGitHubCloudUnlinked(userId);
 }
 
-/** The user's token for a new authorization decision, with its generation. */
 export function requireGitHubCloudAccess(
   userId: number,
 ): Promise<GitHubCloudAccess> {
   return service().requireGitHubCloudAccess(userId);
 }
 
-/** The adopted Core source of one current, eligible installation. */
 export function requireGitHubCloudTarget(
   userId: number,
   installationId: string,
@@ -878,11 +761,6 @@ export function requireGitHubCloudTarget(
   return service().requireGitHubCloudTarget(userId, installationId, generation);
 }
 
-/**
- * Report a credential failure seen with a `requireGitHubCloudAccess` token.
- * Persists NEEDS_REAUTH (generation-fenced) only when the current credential
- * confirms it.
- */
 export function markGitHubCloudNeedsReauth(
   userId: number,
   generation: number,

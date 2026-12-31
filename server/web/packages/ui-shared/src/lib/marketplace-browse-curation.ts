@@ -18,12 +18,6 @@ export interface MarketplaceBrowseCuration {
 }
 
 export interface MarketplaceBrowseCurationOptions {
-  /**
-   * Host-resolved, ordered plugin names that replace the fixed Featured
-   * picks. The lead group then holds only entries that are still available
-   * to add and not installed from any source, in this order. Omit to keep
-   * the fixed Featured ranking.
-   */
   suggestedNames?: readonly string[];
 }
 
@@ -267,12 +261,6 @@ for (const category of CATEGORY_DEFINITIONS) {
 }
 
 function sourcePriority(entry: UnifiedPluginEntry): number {
-  // The plugin is the visible entity when a plugin and an MCP card share a
-  // display name (CAN-3653): the plugin ships the server plus its skills, and
-  // the MCP card stays on the MCP servers tab. What the user already has
-  // wins outright, an installed plugin ahead of an installed server it may
-  // bundle, and a card that folds in its curated plugin (REG-3033) ranks as
-  // that plugin.
   if (entry.state !== 'available') return entry.kind === 'plugin' ? 0 : 1;
   if (entry.ref.type === 'curated-plugin') return 2;
   if (entry.ref.type === 'curated-mcp' && entry.integration?.plugin) return 2;
@@ -392,11 +380,6 @@ function fixedFeaturedPlugins(
     });
 }
 
-/**
- * One addable entry per suggested name, in suggestion order. A name that is
- * installed or needs sign-in from any source is left to the Installed view,
- * so the same capability never appears as both installed and suggested.
- */
 function suggestedPlugins(
   entries: readonly UnifiedPluginEntry[],
   suggestedNames: readonly string[],
@@ -430,21 +413,10 @@ function suggestedPlugins(
   });
 }
 
-/**
- * Canonical capability-name key used to join host-resolved plugin names
- * (for example role recommendations) against browse entries.
- */
 export function marketplaceBrowseNameKey(name: string): string {
   return canonicalName(name);
 }
 
-/**
- * Turn the mixed capability browse pool into the same compact discovery shape
- * as Codex: one Featured group reserved for plugins with a direct Add
- * action, then consistently named category groups for every capability. The
- * first ten entries are deliberate leaders rather than an alphabetical
- * accident. Search deliberately bypasses this projection.
- */
 export function curateMarketplaceBrowse(
   entries: readonly UnifiedPluginEntry[],
   options: MarketplaceBrowseCurationOptions = {},

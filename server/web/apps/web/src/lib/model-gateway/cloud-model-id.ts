@@ -1,13 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { ModelGatewayModel } from '@canopy/protocol/canopy-server';
 
-/**
- * Core `gatewayId` for one member's gateway model in one organization
- * (CAN-5809): `byog/` + 32 hex chars. Deterministic and opaque (no
- * user-controlled characters), and the `/` keeps Codex from rewriting it.
- * `organizationId` is the organization's external id; `modelId` is the org
- * catalog's `ModelGatewayModel.id`.
- */
 export function byogModelGatewayId(input: {
   userId: number;
   organizationId: string;
@@ -26,7 +19,6 @@ export function byogModelGatewayId(input: {
   return `byog/${digest.slice(0, 32)}`;
 }
 
-/** The org model behind a `byog/` id, recomputed over the org's current list; null if none. */
 export function resolveByogModelGatewayId(
   gatewayId: string,
   scope: {
@@ -44,12 +36,6 @@ export function resolveByogModelGatewayId(
   );
 }
 
-/**
- * Core `gatewayId` for one person's own-key twin of a catalog model:
- * `byok/` + 32 hex chars, built like `byogModelGatewayId` and over the same
- * kind of user id. `hostedGatewayId` is the catalog row's unique, immutable
- * gateway id; the provider's own model id is neither unique nor fixed.
- */
 export function byokModelGatewayId(input: {
   userId: number;
   hostedGatewayId: string;
@@ -66,10 +52,6 @@ export function byokModelGatewayId(input: {
   return `byok/${digest.slice(0, 32)}`;
 }
 
-/**
- * The model behind a `byok/` id, recomputed over the person's eligible
- * models; null if none. Another person's id never matches.
- */
 export function resolveByokModelGatewayId<
   Model extends {
     readonly hostedGatewayId: string;

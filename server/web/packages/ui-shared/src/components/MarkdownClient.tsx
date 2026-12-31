@@ -30,15 +30,9 @@ const SMOOTH_MARKDOWN_TOOLS: SmoothMarkdownTools = {
   textRule: RuleType.text,
 };
 
-/** Browser-safe markdown renderer shared by desktop, web, and ui-app. */
 export const Markdown = memo(function Markdown(
   props: MarkdownProps,
 ): JSX.Element {
-  // Smooth streaming (Labs): decided once, when the document mounts. One
-  // that mounts streaming with the switch on (and its renderer loaded) keeps
-  // the paced, fading renderer for its lifetime, so the end of the stream
-  // never re-mounts the reply; one already on screen when the switch flips
-  // stays as it is.
   const smoothStreaming = useSmoothStreaming();
   const id = useId();
   const hasNotes = props.children.includes('[^');
@@ -69,7 +63,6 @@ function StandardMarkdown({
   streaming,
   progressive,
 }: MarkdownProps): JSX.Element {
-  // The setting is read inside prepareMarkdownRender; subscribing re-renders.
   const singleDollarMath = useSingleDollarMathEnabled();
   const prepared = useMemo(
     () => prepareMarkdownRender(children, options, streaming),

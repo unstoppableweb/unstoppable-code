@@ -28,14 +28,6 @@ import {
   type PaidSendOwnSource,
 } from '@/lib/paid-send-telemetry';
 
-/**
- * The `set-up` provider rows the web's inline choosers share (CAN-7502): the
- * first-visit "Connect your subscriptions" card and the first-run chooser
- * under the New Task composer. The person's own Claude and ChatGPT keys
- * connect in place through the shared `ProviderKeyRow`; AI Credits buys
- * through the host's purchase.
- */
-
 export const KEY_SOURCE: Record<ProviderKeyProvider, 'claude' | 'codex'> = {
   anthropic: 'claude',
   openai: 'codex',
@@ -49,21 +41,17 @@ function keyConnection(keys: ProviderKeys, provider: ProviderKeyProvider) {
     : ({ kind: 'not-connected' } satisfies ProviderConnection);
 }
 
-/** One row per own key, in the shared key order. */
 export function ownKeySourceFacts(
   keys: ProviderKeys,
 ): AnyProviderSourceFacts[] {
-  return PROVIDER_KEY_PROVIDERS.map(
-    (provider): AnyProviderSourceFacts => ({
-      source: KEY_SOURCE[provider],
-      connection: keyConnection(keys, provider),
-      connectable: true,
-      runsTargetModel: false,
-    }),
-  );
+  return PROVIDER_KEY_PROVIDERS.map((provider): AnyProviderSourceFacts => ({
+    source: KEY_SOURCE[provider],
+    connection: keyConnection(keys, provider),
+    connectable: true,
+    runsTargetModel: false,
+  }));
 }
 
-/** The personal wallet's AI Credits row. */
 export function personalCreditsSourceFacts(
   balance: CreditsBalanceState,
   purchaseMode: CreditsPurchaseMode | null,
@@ -80,7 +68,6 @@ export function personalCreditsSourceFacts(
   };
 }
 
-/** How the AI Credits row reads: the brand's name and logo. */
 export function useCreditsRowPresentation(): ProviderChoicePresentation {
   const brand = useBrandOptional();
   return useMemo(
@@ -95,12 +82,6 @@ export function useCreditsRowPresentation(): ProviderChoicePresentation {
   );
 }
 
-/**
- * A key row's editor, for a provider list's `renderRow`, or `undefined` for
- * other rows. A saved key is recorded and reported through `onConnected`; a
- * removed one through `onRemoved`. Either forgets remembered funding answers,
- * which predate the change.
- */
 export function renderOwnKeyRow(
   row: Pick<ProviderChoiceRow, 'source'>,
   {
@@ -112,7 +93,6 @@ export function renderOwnKeyRow(
     readonly keys: ProviderKeys;
     readonly surface: PaidSendConnectSurface;
     readonly onConnected: (source: PaidSendOwnSource) => void;
-    /** The key's models leave the catalog: refetch it. */
     readonly onRemoved?: () => void;
   },
 ): ReactNode | undefined {

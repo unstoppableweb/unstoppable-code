@@ -1,21 +1,10 @@
-/**
- * Safe names for ZIP entries, download filenames and CSV cells built from
- * member, project, branch and plan names.
- */
-
 const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(\..*)?$/i;
 export const MAX_SEGMENT_LENGTH = 80;
 export const MAX_ENTRY_PATH_LENGTH = 400;
 
-/**
- * One path segment: no separators, control characters, leading dots or
- * trailing dots/spaces, never `..`, Windows reserved names renamed, capped in
- * length, and `fallback` when nothing is left.
- */
 export function safePathSegment(raw: string, fallback: string): string {
   let value = raw
     .normalize('NFC')
-    // Path separators, control characters and characters Windows forbids.
     // eslint-disable-next-line no-control-regex
     .replace(/[\u0000-\u001f\u007f<>:"/\\|?*]+/g, '-')
     .replace(/\s+/g, ' ')
@@ -32,7 +21,6 @@ export function safePathSegment(raw: string, fallback: string): string {
   return value;
 }
 
-/** Hands out unique paths, comparing case-insensitively, with a numeric suffix on collision. */
 export class UniquePathAllocator {
   private readonly used = new Set<string>();
 
@@ -51,7 +39,6 @@ export class UniquePathAllocator {
   }
 }
 
-/** An attachment filename: one safe segment plus extension, ASCII-only for the header. */
 export function safeDownloadFilename(
   base: string,
   fallback: string,
@@ -63,7 +50,6 @@ export function safeDownloadFilename(
   return `${ascii.length === 0 ? fallback : ascii}${extension}`;
 }
 
-/** RFC 4180 cell, neutralizing a leading formula character. */
 export function csvCell(value: string | number | null | undefined): string {
   let text = value === null || value === undefined ? '' : String(value);
   if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;

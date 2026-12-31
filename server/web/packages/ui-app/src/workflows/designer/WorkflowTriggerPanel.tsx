@@ -15,7 +15,6 @@ import {
 import { PlusIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 
-/** The entries a person can start a workflow from by hand. */
 export type WorkflowDesignerEntry = 'run' | 'approved-plan' | 'new-task';
 
 export const WORKFLOW_DESIGNER_ENTRY_LABELS: Readonly<
@@ -40,53 +39,34 @@ const ENTRY_ORDER: readonly WorkflowDesignerEntry[] = [
 
 export interface WorkflowTriggerSchedule {
   readonly key: string;
-  /** When it runs, as `Weekdays at 9:00 AM`. */
   readonly summary: string;
-  /** Its name when it has one: authored text. */
   readonly name?: string;
   readonly enabled: boolean;
 }
 
 export interface WorkflowTriggerPanelProps {
   readonly entries: readonly WorkflowDesignerEntry[];
-  /** Absent when the workflow is read-only. */
   readonly onToggleEntry?: (
     entry: WorkflowDesignerEntry,
     next: boolean,
   ) => void;
-  /** Why the last entry change was refused; it can quote an authored name. */
   readonly entryError?: string;
-  /** `on:` names `workflow`, shown read-only. */
   readonly fromWorkflow: boolean;
   readonly schedules: readonly WorkflowTriggerSchedule[];
   readonly onEditSchedule?: (key: string) => void;
-  /** Adds a schedule or a one-time run; absent when none can be added. */
   readonly onAddSchedule?: (kind: 'schedule' | 'once') => void;
-  /** Why a schedule can't be added now. */
   readonly addScheduleBlockedReason?: string;
-  /** Says what happens to a schedule chosen before the workflow is saved. */
   readonly scheduleNotice?: string;
-  /** Drops the schedule waiting for a save. */
   readonly onCancelPendingSchedule?: () => void;
-  /**
-   * The schedule being edited here, under its row: its Setup, Done, and the
-   * rest of its settings (where it runs, its inputs) elsewhere.
-   */
   readonly editingSchedule?: {
     readonly key: string;
     readonly setup: ReactNode;
     readonly onDone: () => void;
     readonly onMore?: () => void;
   };
-  /** What the manual entries ask for (Asks for), under them. */
   readonly asksFor?: ReactNode;
 }
 
-/**
- * The trigger card's details (CAN-4224 phase 04): the entries a person
- * starts the workflow from, a workflow entry shown read-only, and the
- * schedules that start it, with the host's ways to edit and add them.
- */
 export function WorkflowTriggerPanel({
   entries,
   onToggleEntry,
@@ -136,7 +116,6 @@ export function WorkflowTriggerPanel({
             announce
             data-testid="workflow-trigger-entry-error"
           >
-            {/* It can quote an authored name: never recorded. */}
             <span className={REPLAY_BLOCK_CLASS}>{entryError}</span>
           </FieldError>
         ) : null}

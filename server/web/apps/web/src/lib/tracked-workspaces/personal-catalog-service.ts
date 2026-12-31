@@ -125,12 +125,6 @@ type RegisteredProject = Prisma.TrackedWorkspaceGetPayload<{
   select: typeof REGISTERED_PROJECT_SELECT;
 }>;
 
-/**
- * A row merged into another Personal project (CAN-5189): deleted, and
- * redirecting to a Personal project. A row that redirects to an organization
- * project moved there with its checkout; it keeps that redirect until the
- * checkout moves back, whatever happens to the list in between.
- */
 const MERGED_ALIAS = {
   state: 'DELETED',
   redirectTo: { is: { ownerType: 'USER' } },
@@ -150,17 +144,6 @@ function notRestorable(): TrackedWorkspaceServiceError {
   );
 }
 
-/**
- * Where a merged registration binds: the end of its redirect chain while that
- * is one of the caller's live Personal projects with no other checkout of
- * this installation bound to it. Null when the registration must stand on
- * its own again: the chain no longer ends at one of the caller's Personal
- * projects, another checkout of this installation holds the project, or this
- * is the catalog restore of a registration whose project the catalog removal
- * also removed. A project the user archived or deleted keeps the
- * registration redirected, and the registration is refused like that
- * project's own.
- */
 async function mergedRegistrationTarget(
   tx: Prisma.TransactionClient,
   actor: { id: number },
@@ -212,15 +195,6 @@ async function liveFingerprints(
   return rows.flatMap((row) => repositoryFingerprint(row) ?? []);
 }
 
-/**
- * A merged registration's repositories (D10). The registration's row keeps
- * them while registrations own its list. When they change and no longer
- * name the repositories of the project it merged into, the change reaches
- * that project while registrations own its list (no device has published
- * its manifest), as the project's own registration would; a published
- * manifest owns the list instead. Returns the project's new fingerprint
- * when the change reached it.
- */
 async function writeMergedRegistrationRepositories(
   tx: Prisma.TransactionClient,
   alias: RegisteredProject,
@@ -237,8 +211,6 @@ async function writeMergedRegistrationRepositories(
     await writeProjectRepositories(tx, alias.id, entries, now);
     await refreshFingerprintDigest(tx, alias.id);
   }
-  // A catalog restore brings back the rows the removal deleted; it is not a
-  // change to pass on.
   if (alias.personalCatalogRemoved || sameRepositorySet(submitted, recorded))
     return null;
   const target = await tx.trackedWorkspace.findUniqueOrThrow({
@@ -262,15 +234,6 @@ async function writeMergedRegistrationRepositories(
   return refreshFingerprintDigest(tx, targetId);
 }
 
-/**
- * Bind the registering checkout to `trackedWorkspaceId`, as READY. A binding
- * of this checkout that is already live, claimed through cloud project
- * identity or registered before, is left as it is, so its claim's fence
- * holds; any other row of this installation is rebound at a later
- * generation than it had. Taking a live row from another checkout ends that
- * checkout's claim, which its device reads as `instance_detached`. Returns
- * whether the checkout is bound to the project.
- */
 async function bindRegisteredCheckout(
   tx: Prisma.TransactionClient,
   actor: { id: number },
@@ -284,9 +247,6 @@ async function bindRegisteredCheckout(
     deviceId: item.deviceId,
     installationGeneration: item.installationGeneration,
   };
-  // A checkout converted into an organization project (CAN-3415) stays
-  // bound there: its Personal row keeps its metadata but stays out of
-  // the list until the checkout moves back (CAN-3417).
   const bindable = await takeLocalCheckoutForRegistration(
     tx,
     {
@@ -365,13 +325,6 @@ async function bindRegisteredCheckout(
   return true;
 }
 
-/**
- * A registration that binds the checkout of a project that moved into an
- * organization brings it back: the organization released the checkout while
- * nothing in the list could take it (it was removed, or its binding there
- * was revoked). The move back is settled as a detach there would settle it.
- * Returns the project's redirect afterwards.
- */
 async function settleRegisteredReturnFromOrganization(
   tx: Prisma.TransactionClient,
   actor: { id: number },
@@ -393,11 +346,6 @@ async function settleRegisteredReturnFromOrganization(
   return null;
 }
 
-/**
- * Register a merged registration (CAN-5189): it keeps its own revision for
- * this device's outbox and binds the checkout to the project it merged into.
- * Returns the registration's revision.
- */
 async function registerMergedRegistration(
   tx: Prisma.TransactionClient,
   actor: { id: number },
@@ -488,14 +436,9 @@ function registrationRepositories(item: Registration): RepositoryEntry[] {
 }
 
 export interface RegisterPersonalCatalogOptions {
-  /**
-   * Merge a registered single-repository project into an older one with the
-   * same repository (CAN-5189), on while the project identity rollout is.
-   */
   mergeDuplicates?: boolean;
 }
 
-/** A single serializable batch either commits entirely or changes nothing. */
 export async function registerPersonalCatalog(
   actor: { id: number },
   body: unknown,
@@ -558,7 +501,6 @@ export async function registerPersonalCatalog(
         ) {
           throw notRestorable();
         }
-        // Account-generation knowledge alone cannot undo a removed row.
         if (
           existing?.state === 'DELETED' &&
           existing.personalCatalogRemoved &&
@@ -663,9 +605,6 @@ export async function registerPersonalCatalog(
             'catalog_limit',
           );
         }
-        // A device bound through cloud project identity (CAN-5189) owns the
-        // definition once it publishes the manifest; until then the
-        // registrations do.
         const registrationOwned =
           existing === null || existing.repoListSource === null;
         const data = {
@@ -676,7 +615,6 @@ export async function registerPersonalCatalog(
           state: 'ACTIVE' as const,
           personalCatalogRemoved: false,
           deletedAt: null,
-          // A merged registration standing on its own again stops redirecting.
           ...(existing && isMergedAlias(existing)
             ? { redirectToId: null }
             : {}),
@@ -769,11 +707,6 @@ export async function removePersonalCatalog(actor: {
       personalCatalogId: { not: null },
     };
     await tx.trackedWorkspace.updateMany({
-      // Never turn an actual source deletion/archive into a restorable visibility
-      // tombstone or change its historical authorization semantics.
-      // Merged registrations (CAN-5189) are removed with the list too; they
-      // keep the redirect a later restore follows. So does a project that
-      // moved into an organization: its redirect stays until it moves back.
       where: {
         ...where,
         OR: [
@@ -810,12 +743,6 @@ export async function removePersonalCatalog(actor: {
   }, 'Personal catalog removal changed');
 }
 
-/**
- * Longest the catalog waits for relay presence before showing every row
- * offline. Deliberately above the 300 ms first-screen deadline: a cold read
- * leaves the catalog to the browser's mount fetch instead of painting a wrong
- * "Offline" until the next poll (CAN-7214).
- */
 export const PERSONAL_CATALOG_PRESENCE_TIMEOUT_MS = 2000;
 
 const log = loggerFor('personal-catalog');
@@ -836,10 +763,6 @@ const defaultPresenceDeps: PersonalCatalogPresenceDeps = {
   readComputerPresence,
 };
 
-/**
- * The install IDs of the member's online computers among `installIds`, from
- * relay presence. Reads presence only when one of them maps to a relay device.
- */
 async function onlineInstallIds(
   actorId: number,
   installIds: readonly string[],
@@ -869,9 +792,6 @@ export async function listPersonalCatalog(
       ownerUserId: actor.id,
       personalCatalogId: { not: null },
       state: 'ACTIVE',
-      // Listed while one of the member's checkouts is bound to it; a checkout
-      // converted into an organization project shows under that organization
-      // only (CAN-3417).
       instances: { some: { actorUserId: actor.id, state: 'READY' } },
     },
     orderBy: [{ name: 'asc' }, { id: 'asc' }],
@@ -898,7 +818,6 @@ export async function listPersonalCatalog(
       deps,
     );
   } catch (error) {
-    // Neither the mapping read nor presence may fail the catalog.
     log.warn('personal_catalog.presence_read_failed', {
       errorName: error instanceof Error ? error.name : typeof error,
     });
@@ -909,9 +828,6 @@ export async function listPersonalCatalog(
     name: project.name,
     kind: project.kind,
     updatedAt: project.updatedAt.toISOString(),
-    // Online while any of the member's checkouts runs on a computer the relay
-    // sees connected (CAN-7214); replaces the retired Portal sessions
-    // (CAN-5986). Unknown presence reads as offline.
     online: installIdsOf(project).some((installId) => online.has(installId)),
   }));
 }

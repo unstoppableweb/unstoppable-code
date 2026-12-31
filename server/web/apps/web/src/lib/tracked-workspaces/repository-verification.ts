@@ -10,20 +10,6 @@ import { mapGitHubError } from '@/lib/teams/github-repository-picker-service';
 import { CANONICAL_GITHUB_REPOSITORY_ID } from './github-repository-id';
 import type { RepositoryVerifier } from './tracked-workspace-mutations';
 
-/**
- * CAN-2945: a client-supplied `providerRepoId` is only stored VERIFIED after
- * the organization's own GitHub App installation confirms it can see that
- * repository. The verifier returns GitHub's canonical id and coordinates so
- * the service deduplicates and persists what the installation reports, never
- * the client's copy.
- *
- * - An id that is not a canonical positive decimal (`01`, `1e3`, `+1`, `0x10`)
- *   or a repository outside the installation yields `null`, which the service
- *   reports as a per-row `repository-not-in-installation` outcome.
- * - A missing or suspended connection and GitHub outages throw a
- *   TeamServiceError so the whole request fails with a typed status instead of
- *   every row silently reading as missing.
- */
 export const verifyRepositoryInInstallation: RepositoryVerifier = async (
   organizationId,
   providerRepoId,

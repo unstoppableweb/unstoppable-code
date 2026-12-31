@@ -120,7 +120,6 @@ function ProductHero({
         </h1>
       </div>
       <p className={styles.productComposerIntroCopy}>{page.subtitle}</p>
-      {/* A brand without store listings keeps the regular download actions. */}
       {page.slug === MOBILE_APP_PRODUCT_SLUG &&
       mobileDownloads?.links.length ? (
         <MobileProductDownloads
@@ -170,7 +169,6 @@ function ProductHero({
   );
 }
 
-/** One shared marketing template. Flags remain request-resolved, never defaulted. */
 export function UnstoppableProductPage({
   nonce,
   defaultColorMode,
@@ -188,7 +186,6 @@ export function UnstoppableProductPage({
   defaultColorMode?: 'light' | 'dark' | 'system';
   heroDownload?: MarketingDownloadConfig;
   mobileApps?: BrandWebMobileApps | null;
-  /** Present only for the mobile product page; see `encodeStoreQrLinks`. */
   mobileDownloads?: ProductMobileDownloads;
   page: ProductPageDefinition;
   pendingSession?: boolean;

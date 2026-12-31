@@ -1,23 +1,3 @@
-// ---------------------------------------------------------------------------
-// Web core server pushes (CAN-4155, doc 03 POST plus SSE binding).
-//
-// A push is a JSON-RPC notification queued as a row for one connection and
-// numbered by that connection's push sequence. The push stream sends the rows
-// after the client's Last-Event-ID, and a reopen deletes the ones it
-// acknowledges, so a dropped stream loses nothing. Stream subscriptions
-// (CAN-4157) are pumped into the same response by `streams.ts` without event
-// ids; they resume by their own acknowledged cursor instead.
-//
-// Writing a push fires `pg_notify('web_core_pushes', <connection id>)`, which
-// wakes the pod holding that connection's stream; the keepalive also re-reads
-// the rows, so a missed NOTIFY delays a push but never drops it.
-//
-// Every flush (each wake and each keepalive) first checks that the connection
-// and its owner still stand: a revoked or signed-out session, or a revoked,
-// expired or narrowed desktop key, or a deactivated account, closes the
-// stream within one keepalive (CAN-4185, CAN-5989).
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import type { CanopyJsonRpcMessage } from '@canopy/protocol/canopy-core';
 import { Prisma } from '../../../generated/client';
@@ -34,17 +14,12 @@ import { webCoreConnectionOwnerStands } from '@/lib/web-core/connection-owner';
 import { WEB_CORE_HANDLERS } from '@/lib/web-core/manifest';
 import { pumpWebCoreSubscriptions } from '@/lib/web-core/streams';
 
-// shortcut: a connection keeps only its newest 32 pushes, and the only push
-// today is the lease eviction notice (stream items bypass this table); raise
-// the cap when a push family needs more.
 const MAX_PUSHES = 32;
 const KEEPALIVE_MS = 25_000;
-/** Below the 300 s gateway timeout; the client reopens with Last-Event-ID. */
 const STREAM_LIFETIME_MS = 240_000;
 
 type Database = Pick<Prisma.TransactionClient, '$queryRaw' | '$executeRaw'>;
 
-/** Queues `message` for one connection and wakes the pod streaming it. */
 export async function enqueueWebCorePush(
   db: Database,
   connectionId: number,
@@ -74,17 +49,11 @@ export async function enqueueWebCorePush(
   );
 }
 
-/** Open streams on this pod, by connection external id. */
 const streams = new Map<string, Set<() => void>>();
 setWebCorePushHandler((connectionId) =>
   streams.get(connectionId)?.forEach((flush) => flush()),
 );
 
-/**
- * Streams one connection's pushes after `lastEventId`, and its open stream
- * subscriptions, until the client leaves, the pod stops, or the lifetime cap
- * closes it.
- */
 export async function openWebCorePushStream(
   connection: {
     readonly id: number;
@@ -95,12 +64,10 @@ export async function openWebCorePushStream(
   signal: AbortSignal,
   session: WebCoreSession,
 ): Promise<Response> {
-  // A reopen acknowledges every push it received, and nothing never sent.
   const acknowledged = Math.min(lastEventId, connection.lastSentPushSequence);
   await prisma.webCoreConnectionPush.deleteMany({
     where: { connectionId: connection.id, sequence: { lte: acknowledged } },
   });
-  // Without the listener the keepalive still delivers, only later.
   await ensureRealtimeListener().catch(() => undefined);
 
   const encoder = new TextEncoder();
@@ -126,7 +93,6 @@ export async function openWebCorePushStream(
         write,
         signal: pumping.signal,
       });
-      // Chained, so concurrent wakes never send a push twice or out of order.
       let flushing = Promise.resolve();
       const flush = (): void => {
         subscriptions.wake();
@@ -174,7 +140,6 @@ export async function openWebCorePushStream(
         offShutdown();
         signal.removeEventListener('abort', close);
       };
-      // An abort during the setup awaits fired before this listener existed.
       signal.addEventListener('abort', close, { once: true });
       if (signal.aborted) return close();
       write(': connected\n\n');

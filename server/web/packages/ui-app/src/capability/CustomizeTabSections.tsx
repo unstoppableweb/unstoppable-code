@@ -167,31 +167,16 @@ export interface CustomizeUpdateFailure {
 export interface CustomizeInstalledUnavailableCopy {
   readonly title: string;
   readonly body: string;
-  /** The host's existing pairing or sign-in control, when one applies. */
   readonly action?: ReactNode;
 }
 
-/**
- * What an installed MCP row can do on this host. Each action resolves one
- * concrete target, or says why it cannot; a card with several connections
- * goes through its details instead of picking one here.
- */
 export interface CustomizeMcpRowActions {
-  /**
-   * Resolves `'opened'` when it only opened the row's details (several
-   * targets to pick from) instead of testing a connection.
-   */
   readonly test: (entry: UnifiedPluginEntry) =>
     | { readonly available: false; readonly reason: string }
     | {
         readonly available: true;
         readonly target: McpTestTarget;
-        /** The probe alone: its outcome is the result the row keeps. */
         readonly run: () => Promise<void>;
-        /**
-         * Re-reads the host's status after the probe. A failure is reported
-         * through `onError` and never changes the kept result.
-         */
         readonly refresh?: () => Promise<void>;
       }
     | {
@@ -200,110 +185,60 @@ export interface CustomizeMcpRowActions {
         readonly run: () => Promise<'opened'>;
         readonly refresh?: undefined;
       };
-  /**
-   * Resolves `'cancelled'` when sign-in is cancelled. The host reports probe
-   * dispatch via `onProbeStarted`, so cancellation or failure after dispatch
-   * cannot restore an older result.
-   */
   readonly connect: (
     entry: UnifiedPluginEntry,
   ) => HostAction<
     (onProbeStarted: () => void) => void | Promise<void | McpConnectCancelled>
   >;
-  /** Only the exact target currently signing in; other rows remain gated. */
   readonly pending?: (
     entry: UnifiedPluginEntry,
   ) =>
     | { readonly authorizationUrl?: string; readonly onCancel: () => void }
     | undefined;
   readonly edit: (entry: UnifiedPluginEntry) => HostAction<() => void>;
-  /**
-   * Whether a row with several configurations can be reconnected from its
-   * details: a connection test, or a picker for the configuration to test.
-   * Omitted: it can. A row whose details can't shows no Reconnect.
-   */
   readonly reconnectsInDetails?: (entry: UnifiedPluginEntry) => boolean;
-  /**
-   * Whether the details a row's Delete… opens can delete its device server.
-   * Omitted: they can. A row whose details only remove its account
-   * connections says Remove… instead; a disabled item opens nothing and
-   * keeps Delete….
-   */
   readonly removesDeviceServer?: (entry: UnifiedPluginEntry) => boolean;
   readonly formatTimestamp?: (iso: string) => string;
-  /** A failed action or the status refresh after it. */
   readonly onError?: (message: string) => void;
 }
 
-/** What an installed MCP row shows, and what its menu says about Connect. */
 interface McpRowPresentation {
   readonly connectLabel: string;
   readonly connectReason?: string;
   readonly node: ReactNode;
   readonly inlineAction?: ReactNode;
-  /**
-   * The attention sign-in the inline button runs, for New Customize's split
-   * control (CAN-6813). Absent while a sign-in waits in the browser.
-   */
   readonly signIn?: {
     readonly busy: boolean;
     readonly run: () => void;
   };
   readonly connectRun?: () => void;
   readonly cancelSignIn?: () => void;
-  /** New Customize: "✕ Couldn't connect · Reconnect" on the status line. */
   readonly unreachable?: CustomizeRowFailure;
 }
 
-/** What a connect action resolves when the person cancelled before any probe. */
 export type McpConnectCancelled = 'cancelled';
 
-/** How often a row's "Connected · 2 min ago" re-reads its age. */
 const MCP_RESULT_TICK_MS = 30_000;
 
-/**
- * What a test ran against. `revision` is the host's token for the server's
- * saved configuration and the route its test takes (such as an inherited
- * auth default), so a result kept for one endpoint is not shown after either
- * changes.
- */
 export interface McpTestTarget {
   readonly serverId: string;
   readonly configId: string | undefined;
   readonly revision: string;
 }
 
-/** A test the person started on a row: running, or finished at a time. */
-
 type McpUserTest = { readonly target: McpTestTarget } & (
   | {
       readonly phase: 'checking';
-      /** Started from the row's Reconnect chip, which stays mounted. */
       readonly viaRetry: boolean;
     }
   | {
       readonly phase: 'done';
       readonly at: number;
       readonly result: 'connected' | 'failed';
-      /**
-       * The failure is main's refusal to test a server with no configuration:
-       * nothing was probed, so the row offers no Reconnect.
-       */
       readonly needsConfig?: true;
     }
 );
 
-/**
- * A Test's Checking… or kept result on the row's status line. Beside Sign in
- * the result may shrink and clip so the Sign in control (shrink-0) stays whole
- * on a narrow row; without Sign in, or with no result, the wrapper generates
- * no box, so the line lays out as if it were absent.
- *
- * The tree is the same in every case, so React keeps the result's
- * role="status" element from Checking… to the result (the change is
- * announced), and keeps the focused Sign in button while the result beside it
- * comes and goes.
- */
 function KeptResultBesideSignIn({
   entryId,
   signIn,
@@ -337,7 +272,6 @@ function sameMcpTestTarget(left: McpTestTarget, right: McpTestTarget): boolean {
 
 type McpRowActionOutcome = 'completed' | 'failed' | 'already-running';
 
-/** The longest New Customize's first-load spinner waits for the reads. */
 const SETTLE_DEADLINE_MS = 15_000;
 
 const MCP_ROW_ACTION_FAILED = "Couldn't finish that. Try again.";
@@ -350,22 +284,15 @@ export interface CustomizeTabSectionsProps {
   readonly query: string;
   readonly searchMatchedEntryIds?: readonly string[];
   readonly installedInventory: CustomizeInventoryState;
-  /** Catalog-wide loading; renders the shared list skeleton. */
   readonly loading?: boolean;
   readonly ownershipAvailable?: boolean;
-  /** Kinds whose Updates the host surfaces. Omitted: no Updates section. */
   readonly supportedUpdateKinds?: readonly CustomizeUpdateKind[];
   readonly pipelineFilters?: PipelineFilterValues;
   readonly pipelineCategory?: string | null;
   readonly suggestedNames?: readonly string[];
   readonly agentsAvailable?: boolean;
   readonly projectTemplatesAvailable?: boolean;
-  /** Changes when the surrounding context (project, organization) does. */
   readonly contextKey?: string;
-  /**
-   * New Customize (CAN-6811): the harness whose copy an integration row
-   * shows and installs. Claude Code when the host cannot read it.
-   */
   readonly defaultHarness?: CustomizeDefaultHarness;
 
   readonly selectedEntryId?: string | null;
@@ -373,45 +300,21 @@ export interface CustomizeTabSectionsProps {
   readonly hrefForEntry?: (entry: UnifiedPluginEntry) => string | undefined;
   readonly onAddEntry?: (entry: UnifiedPluginEntry) => void;
   readonly onConnectEntry?: (entry: UnifiedPluginEntry) => void;
-  /**
-   * New Customize (CAN-6815): stage one harness that refused an MCP server
-   * again. Hosts that cannot leave it out, and rows only say why.
-   */
   readonly onRetryHarnessInstall?: CustomizeInstalledRowProps['onRetryHarnessInstall'];
   readonly onOpenEntryId?: (entryId: string) => void;
   readonly entryShareStates?: MarketplaceEntryShareStates;
-  /** Plugin shares eligible for Shared by me on the MCP servers tab. */
   readonly mcpSharedEntryIds?: ReadonlySet<string>;
   readonly entryStatus?: PluginsEntryStatusBinding & {
-    /** Opt in to current-row eligibility and optional read-only recovery. */
     readonly statusRetry?: { readonly refresh?: () => void };
-    /** Opt in to retaining a submitted outcome without authorizing a retry. */
     readonly removalOutcome?: {
-      /** Identity changes when this target's outcome no longer belongs here. */
       readonly scopeFor: (target: InstalledItemUninstallTarget) => object;
-      /** Exact targets that can be confirmed now; dispatch rechecks authority. */
       readonly canConfirm: (target: InstalledItemUninstallTarget) => boolean;
     };
-    /**
-     * The host's installed-item snapshot, so a row's confirmation lists the
-     * linked copies its uninstall removes, as the detail page does
-     * (`entryRemovalPlan`, CAN-9864). Without it the row lists none and sends
-     * none.
-     */
     readonly snapshot?: InstalledItemSnapshotState;
-    /** Shows a warning that outlives the closed confirmation, as a toast. */
     readonly onWarning?: (message: string) => void;
   };
-  /**
-   * Narrows Installed; ignored on tabs whose rows carry no status, and
-   * `update-available` on tabs that do not offer it.
-   */
   readonly installedStatusFilter?: InstalledStatusFilterValue;
   readonly installedStatusInventory?: CustomizeInventoryState;
-  /**
-   * Host-held membership snapshot. Without it the list keeps its own, which
-   * an entry detail page discards by unmounting the list.
-   */
   readonly installedStatusSnapshot?: InstalledStatusSnapshot;
   readonly onInstalledStatusSnapshotChange?: (
     snapshot: InstalledStatusSnapshot,
@@ -420,16 +323,13 @@ export interface CustomizeTabSectionsProps {
   readonly onInstalledExpandedChange?: (expanded: boolean) => void;
   readonly onShareEntry?: (entry: UnifiedPluginEntry) => void;
   readonly McpServerLogoComponent?: ComponentType<McpServerLogoProps>;
-  /** Opens a Browse group's full category page. */
   readonly onExpandBrowseGroup?: (groupId: string) => void;
-  /** Browse heading controls, such as the Workflows pipeline filters. */
   readonly browseActions?: ReactNode;
   readonly installedActions?: ReactNode;
   readonly onCreateCollection?: () => void;
   readonly onEditCollection?: (entry: UnifiedPluginEntry) => void;
   readonly onDuplicateCollection?: (entry: UnifiedPluginEntry) => void;
   readonly collectionUpdateSummaries?: ReadonlyMap<string, string>;
-  /** A surfaced update can be read-only without disabling other kinds. */
   readonly updateDisabledReason?: (
     entry: UnifiedPluginEntry,
   ) => string | undefined;
@@ -437,60 +337,30 @@ export interface CustomizeTabSectionsProps {
   readonly installedUnavailable?: CustomizeInstalledUnavailableCopy;
   readonly onRetryInventory?: () => void;
 
-  /** Performs one update; rejects on failure. Hosts refresh in `onUpdatesSettled`. */
   readonly onUpdateEntry?: (entry: UnifiedPluginEntry) => Promise<void>;
   readonly onUpdateFailures?: (
     failures: readonly CustomizeUpdateFailure[],
   ) => void;
   readonly onUpdatesSettled?: () => void;
 
-  /**
-   * Opens a custom skill's editor. Edit is enabled only when the host also
-   * reports `customSkillEdit`; otherwise it shows disabled with a reason.
-   */
   readonly onEditEntry?: (entry: UnifiedPluginEntry) => void;
-  /** Extension slots for sibling features; nothing renders when omitted. */
   readonly renderStatus?: (entry: UnifiedPluginEntry) => ReactNode;
   readonly renderSharedActions?: (
     entry: UnifiedPluginEntry,
     renderRow: (item: CustomizeRowMenuItem) => ReactNode,
   ) => ReactNode;
-  /**
-   * Run, on/off, Run now, Edit, View runs and Delete… on workflow rows
-   * (CAN-4845). Omitted, workflow rows show no controls of their own.
-   */
   readonly workflowActions?: CustomizeWorkflowActions;
-  /** Health, one inline action and the full menu on installed MCP rows. */
   readonly mcpRowActions?: CustomizeMcpRowActions;
 
-  /** Creation-oriented state for a genuinely empty, unfiltered tab. */
   readonly emptyState?: ReactNode;
   readonly emptyMessage?: string;
   readonly searchEmptyMessage?: string;
-  /**
-   * Clears the query: the search empty state's one action. Omitted, that
-   * state has no action.
-   */
   readonly onClearSearch?: () => void;
 
-  /**
-   * One-shot scroll target, honored once data settles. `recommended` is
-   * All's "Recommended by" section, revealed once its own read lands.
-   */
   readonly focusSection?: CustomizeSectionId | 'recommended' | null;
-  /** True while the data that decides the focus target is still loading. */
   readonly focusPending?: boolean;
   readonly onFocusSectionSettled?: () => void;
-  /**
-   * True while a host read that adds installed rows outside
-   * `installedInventory` (the web's account MCP connections) is on its way.
-   * Only New Customize's first-load spinner waits on it.
-   */
   readonly installedRowsPending?: boolean;
-  /**
-   * What follows the list (the web's Show more and pages). New Customize
-   * holds it back with the list behind the first-load spinner.
-   */
   readonly afterList?: ReactNode;
 }
 
@@ -551,25 +421,13 @@ function groupSection(
 
 interface PendingRemoval {
   readonly entry: UnifiedPluginEntry;
-  /** Captured when the item is chosen; the backend stays the guard. */
   readonly target: InstalledItemUninstallTarget;
   readonly description?: string;
-  /** The host's `removalScope` when it opened; another scope never confirms it. */
   readonly scope: string | undefined;
   readonly outcomeScope?: object;
-  /**
-   * Captured with the target: the copies the confirmation lists are the
-   * `companions` its Confirm sends, even if the snapshot changes meanwhile.
-   * Main removes only those still linked to the item (CAN-9832).
-   */
   readonly plan: InstalledItemRemovalPlan;
 }
 
-/**
- * A failed status change, named by where it was going: Active turns on,
- * Disabled turns off, and Available is neither. The retry repeats the
- * change, so it names the direction too.
- */
 function statusFailureCopy(
   next: InstalledItemStatus,
 ): Pick<CustomizeRowFailure, 'label' | 'retryLabel'> {
@@ -636,7 +494,6 @@ function statusFailureAction(
     : null;
 }
 
-/** Why an MCP row's Delete is off; loading or unknown states give no reason. */
 function mcpRemoveDisabledReason(
   entry: UnifiedPluginEntry,
   state: InstalledEntryStatusState | undefined,
@@ -658,11 +515,8 @@ const DEFAULT_UNAVAILABLE: CustomizeInstalledUnavailableCopy = {
   body: 'Browse is still available. Installed items show up once this device can read them.',
 };
 
-/** When the first-load spinner on screen began, shared by the spinners. */
 interface FirstLoadClock {
-  /** How long the spinner on screen has waited; 0 with none mounted. */
   readonly elapsed: () => number;
-  /** Counts a mounted spinner; returns its release. */
   readonly hold: () => () => void;
 }
 
@@ -678,7 +532,6 @@ function createFirstLoadClock(): FirstLoadClock {
       holders += 1;
       return (): void => {
         holders -= 1;
-        // A spinner mounted in the same commit keeps the start time.
         if (holders === 0)
           reset = setTimeout(() => {
             startedAt = null;
@@ -690,11 +543,6 @@ function createFirstLoadClock(): FirstLoadClock {
 
 const FirstLoadClockContext = createContext<FirstLoadClock | null>(null);
 
-/**
- * Lets a first-load spinner that replaces another one (the web's first-screen
- * placeholder handing over to the list) carry on from it: it waits out only
- * the rest of the delay, so the spinner never blinks off between them.
- */
 export function CustomizeFirstLoadContinuity({
   children,
 }: {
@@ -708,11 +556,6 @@ export function CustomizeFirstLoadContinuity({
   );
 }
 
-/**
- * New Customize's first-load placeholder: one centered spinner in place of
- * the whole list. A host that renders its own placeholder before the list
- * mounts (the web's first-screen region) shows this one too.
- */
 export function CustomizeFirstLoadSpinner(): JSX.Element {
   const clock = useContext(FirstLoadClockContext);
   const [elapsed] = useState(() => clock?.elapsed() ?? 0);
@@ -730,10 +573,6 @@ export function CustomizeFirstLoadSpinner(): JSX.Element {
   );
 }
 
-/**
- * What an empty list says past the deadline while a first read is still
- * pending: the host's empty state would claim there is nothing yet.
- */
 function CustomizeStillLoading(): JSX.Element {
   return (
     <p
@@ -747,10 +586,8 @@ function CustomizeStillLoading(): JSX.Element {
 }
 
 interface CustomizeFirstLoadHold {
-  /** A first read New Customize waits on is still on its way. */
   readonly readsPending: boolean;
   readonly deadlinePassed: boolean;
-  /** The spinner shows in place of the list and what follows it. */
   readonly holdForSettle: boolean;
 }
 
@@ -763,13 +600,10 @@ function useCustomizeFirstLoadHold({
   installedRowsPending = false,
 }: CustomizeTabSectionsProps): CustomizeFirstLoadHold {
   const discoveryEnabled = useCustomizeDiscoveryEnabled();
-  // Only the first inventory read holds; `installedRowsPending` is read live.
   const inventoryLoading =
     loading || installedInventory === 'loading' || focusPending;
   const [inventoryLoaded, setInventoryLoaded] = useState(false);
   if (!inventoryLoading && !inventoryLoaded) setInventoryLoaded(true);
-  // The status read holds only tabs that show statuses, so it keeps its own
-  // first-read latch: a tab without them can't use up a status tab's hold.
   const statusLoading = installedStatusInventory === 'loading';
   const [statusLoaded, setStatusLoaded] = useState(false);
   if (!statusLoading && !statusLoaded) setStatusLoaded(true);
@@ -780,7 +614,6 @@ function useCustomizeFirstLoadHold({
         statusLoading &&
         !statusLoaded) ||
       installedRowsPending);
-  // One deadline per mount, armed by the first hold and kept across tabs.
   const [deadlineArmed, setDeadlineArmed] = useState(false);
   const [deadlinePassed, setDeadlinePassed] = useState(false);
   const holdForSettle = readsPending && !deadlinePassed;
@@ -793,10 +626,6 @@ function useCustomizeFirstLoadHold({
   return { readsPending, deadlinePassed, holdForSettle };
 }
 
-/**
- * The Customize page body shared by desktop and web: Updates, Installed,
- * Shared by me and Browse, in that order. Hosts supply reads and actions.
- */
 export function CustomizeTabSections({
   afterList,
   ...props
@@ -810,7 +639,6 @@ export function CustomizeTabSections({
   );
 }
 
-/** Reports, while it is mounted, that what it sits beside is on screen. */
 function PresenceFlag({
   onShownChange,
 }: {
@@ -889,26 +717,19 @@ function CustomizeTabSectionsBody(
     hold: { readsPending, deadlinePassed, holdForSettle },
   } = props;
   const searchActive = query.trim() !== '';
-  // Default-deny: a host without a client provider (the Portal page) or one
-  // that does not report the capability cannot edit skills (CAN-4844).
   const capabilities = useOptionalCanopyClient()?.capabilities;
   const canEditCustomSkill =
     capabilities !== undefined &&
     isFeatureSurfaceAvailable(capabilities, 'custom-skill-edit') &&
     onEditEntry !== undefined;
-  // Expansion belongs to one tab/context/search mode; changing any resets it,
-  // while inventory refreshes leave an expanded list expanded.
   const expansionScope = `${tab}|${contextKey}|${searchActive ? 'search' : 'browse'}`;
   const [expansion, setExpansion] = useState({
     scope: expansionScope,
     expanded: false,
   });
   if (expansion.scope !== expansionScope) {
-    // Adjusting state during render resets before the stale value paints.
     setExpansion({ scope: expansionScope, expanded: false });
   }
-  // Installed, Recommended and Available each show one whole list; only the
-  // Workflows view keeps its sections and their previews.
   const { mode, setMode, picks, setPicks, setInstalledCount } =
     useCustomizeMode();
   const modal = tab !== 'workflow';
@@ -922,16 +743,10 @@ function CustomizeTabSectionsBody(
     controlledInstalledExpanded === true ||
     (expansion.scope === expansionScope && expansion.expanded);
 
-  // New Customize's funnel and pills narrow the list; its item-status pill
-  // uses the host's Installed status filter. Off, both read as before.
   const discoveryEnabled = useCustomizeDiscoveryEnabled();
-  // New Customize keeps the Workflows filters in the one filter menu and
-  // drops the separate refresh, so the old filter row never shows (Sergii's
-  // QA). Flag off keeps it.
   const browseActions = discoveryEnabled ? undefined : hostBrowseActions;
   const { filters: currentDiscoveryFilters, setFilters: setDiscoveryFilters } =
     useCustomizeDiscoveryFilters();
-  // The tab is the model's installed-or-not filter.
   const discoveryFilters = useMemo(
     (): CustomizeDiscoveryFilters | undefined =>
       modal
@@ -949,13 +764,9 @@ function CustomizeTabSectionsBody(
       [discoveryEnabled, entries],
     ),
   );
-  // Shared with me (CAN-6810): the toggle narrows the list, and the counter
-  // reads every share from others, whatever the tab.
   const { active: sharedWithMeActive, setActive: setSharedWithMeActive } =
     useCustomizeSharedWithMe();
   const sharedWithMeOnly = discoveryEnabled && sharedWithMeActive;
-  // The counter counts only kinds this host lists. Entries may be a search
-  // result or one page of shares; the provider's registry only adds them.
   usePublishCustomizeSharedWithMe(
     useMemo(
       () =>
@@ -976,21 +787,16 @@ function CustomizeTabSectionsBody(
     installedStatusFilter,
     supportedUpdateKinds,
   );
-  // New Customize's Status pill sets Active, Available or Disabled through
-  // this same filter; Update available has no pill, so a stored one is ignored.
   const statusFilter =
     discoveryEnabled && effectiveStatusFilter === 'update-available'
       ? undefined
       : effectiveStatusFilter;
-  // Applying a status filter expands Installed: a filter that only changed a
-  // hidden count would not be discoverable (CAN-4838).
   const [appliedFilter, setAppliedFilter] = useState(statusFilter);
   if (appliedFilter !== statusFilter) {
     setAppliedFilter(statusFilter);
     if (statusFilter !== undefined)
       setExpansion({ scope: expansionScope, expanded: true });
   }
-  // Hosts that persist expansion hear about it whenever a status applies.
   const notifiedFilterRef = useRef(statusFilter);
   useEffect(() => {
     const previous = notifiedFilterRef.current;
@@ -998,9 +804,6 @@ function CustomizeTabSectionsBody(
     if (previous !== statusFilter && statusFilter !== undefined)
       onInstalledExpandedChange?.(true);
   }, [statusFilter, onInstalledExpandedChange]);
-  // Membership is a snapshot: a row whose status changes while filtered keeps
-  // its place until the filter, tab or context changes. The query is not part
-  // of the key, so searching never reshuffles membership.
   const snapshotScope = `${tab}|${statusFilter ?? ''}`;
   const snapshotKey = `${tab}|${contextKey}|${statusFilter ?? ''}`;
   const [localSnapshot, setLocalSnapshot] = useState<InstalledStatusSnapshot>({
@@ -1013,7 +816,6 @@ function CustomizeTabSectionsBody(
     snapshot.key === snapshotKey
       ? snapshot.members
       : NO_INSTALLED_STATUS_MEMBERS;
-  // Same reference when nothing was pinned, so these updates converge.
   const statusMembers = statusFilter
     ? extendInstalledStatusSnapshot(
         baseMembers,
@@ -1031,8 +833,6 @@ function CustomizeTabSectionsBody(
       scope: snapshotScope,
       members: statusMembers,
     });
-  // Retire the held snapshot even before the new scope has ready rows.
-  // Otherwise a quick A → B → A can restore A's old pinned membership.
   const reportSnapshot = snapshotChanged;
   useEffect(() => {
     if (installedStatusSnapshot !== undefined && reportSnapshot)
@@ -1057,7 +857,6 @@ function CustomizeTabSectionsBody(
         entries,
         query,
         searchMatchedEntryIds,
-        // Update available reads the entries alone, never the statuses.
         installedInventory:
           statusFilter !== undefined &&
           statusFilter !== 'update-available' &&
@@ -1105,8 +904,6 @@ function CustomizeTabSectionsBody(
       mcpSharedEntryIds,
     ],
   );
-  // The Installed tab's count: everything installed, whatever the search,
-  // type or filters show right now.
   const installedTotal = useMemo(
     () =>
       installedInventory === 'ready'
@@ -1134,9 +931,6 @@ function CustomizeTabSectionsBody(
       defaultHarness,
     ],
   );
-  // A refresh puts the inventory back to loading for a moment; the last
-  // count stays until the next one lands, so the tab does not blink. The
-  // first count waits for every read, so the tab never counts up.
   const countSettled = useRef(false);
   useEffect(() => {
     if (installedTotal === undefined) return;
@@ -1148,8 +942,6 @@ function CustomizeTabSectionsBody(
     () => customizeHarnessesInUse(entries),
     [entries],
   );
-  // The tabbed page lists by name, and a search by relevance. From narrows
-  // what the model listed; a section it empties goes away.
   const picked = customizePicksCount(picks) > 0;
   const model = useMemo(() => {
     if (!modal) return builtModel;
@@ -1186,7 +978,6 @@ function CustomizeTabSectionsBody(
     };
   }, [builtModel, modal, picks, picked, searchActive, brandName, entryStatus]);
 
-  // Analytics only (CAN-6806): no visible effect.
   const { trackPick } = useCustomizeResultsTelemetry({
     tab,
     query,
@@ -1196,8 +987,6 @@ function CustomizeTabSectionsBody(
       pipelineFilters,
     },
     model,
-    // A search counts only once the reads finished or failed, never on the
-    // deadline, so it cannot report a partial count.
     loading: loading || readsPending,
     browseGroupsCollapse: onExpandBrowseGroup !== undefined,
   });
@@ -1229,10 +1018,6 @@ function CustomizeTabSectionsBody(
     [trackPick, onConnectEntry],
   );
 
-  // New Customize (Sergii's QA): a failed status change shows on its own
-  // tile, never in a page banner. Keyed by row id; a success clears it.
-  // Failures belong to the authority that sent the command. Drop them in
-  // the render that changes scope and ignore callbacks from earlier commits.
   const statusAuthority = entryStatus?.statusScope ?? entryStatus?.removalScope;
   const statusScope = useMemo(
     () => ({ contextKey, statusAuthority }),
@@ -1312,7 +1097,6 @@ function CustomizeTabSectionsBody(
         ...(action === null
           ? {}
           : {
-              // The same tile slot offers a read, not another status write.
               ...(action === 'refresh' ? { retryLabel: 'Refresh status' } : {}),
               retry: (): void => {
                 const current = committedStatus.current;
@@ -1341,8 +1125,6 @@ function CustomizeTabSectionsBody(
                   binding?.statusRetry?.refresh?.();
                   return;
                 }
-                // Consume before dispatch so a second click before commit
-                // cannot report a duplicate rejection as another failure.
                 const without = new Map(current.failures);
                 without.delete(entry.id);
                 committedStatus.current = { ...current, failures: without };
@@ -1366,12 +1148,10 @@ function CustomizeTabSectionsBody(
     [entryStatus, statusFailures, statusScope],
   );
 
-  // Refs guard against double submission before React re-renders.
   const inFlight = useRef(new Set<string>());
   const batchRunningRef = useRef(false);
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(new Set());
   const [batchRunning, setBatchRunning] = useState(false);
-  // Sections the person folded, by id; the host keeps it for the visit.
   const [foldedSections, setFoldedSections] = useState<ReadonlySet<string>>(
     new Set(),
   );
@@ -1382,13 +1162,7 @@ function CustomizeTabSectionsBody(
       return next;
     });
   const [removal, setRemoval] = useState<PendingRemoval | null>(null);
-  // The host recorded the failure the removal confirmation shows.
   const [removalRecorded, setRemovalRecorded] = useState(false);
-  // A pending confirmation belongs to the host scope it was opened in. When
-  // the host withdraws removal (web consent turned off) or moves to another
-  // desktop or project, it stops rendering at once, and the effect drops it
-  // so it cannot reappear by itself later. Hosts can keep an already-sent
-  // outcome in the same scope without keeping its authority to confirm.
   const removalAvailable = entryStatus?.onUninstall !== undefined;
   const removalScope = entryStatus?.removalScope;
   const removalOutcome = entryStatus?.removalOutcome;
@@ -1476,7 +1250,6 @@ function CustomizeTabSectionsBody(
       setBatchRunning(true);
       const failures: CustomizeUpdateFailure[] = [];
       try {
-        // Sequential, continuing past individual failures.
         for (const entry of batch) {
           if (inFlight.current.has(entry.id)) continue;
           const failure = await runUpdate(entry);
@@ -1496,12 +1269,7 @@ function CustomizeTabSectionsBody(
     [batchSnapshot, runBatch],
   );
 
-  // One busy set per workflow row covers its switch, Run, Run now and
-  // Delete…, so a second activation while one is in flight is a no-op.
   const workflowInFlight = useRef(new Set<string>());
-  // Whether the delete confirmation is on screen. The page can stay mounted
-  // yet render a loading or empty state instead of it, so this is set by the
-  // confirmation itself rather than by this component being mounted.
   const deleteConfirmationShown = useRef(false);
   const setDeleteConfirmationShown = useCallback((shown: boolean): void => {
     deleteConfirmationShown.current = shown;
@@ -1559,10 +1327,8 @@ function CustomizeTabSectionsBody(
         null)
       : null;
   useEffect(() => {
-    // Behind the settle spinner no section exists, so the request waits.
     if (
       !focusSection ||
-      // The Recommended section spends it once its own read lands.
       (focusSection === 'recommended' && tab === 'all') ||
       !onFocusSectionSettled ||
       loading ||
@@ -1582,7 +1348,6 @@ function CustomizeTabSectionsBody(
       setExpansion({ scope: expansionScope, expanded: true });
       onInstalledExpandedChange?.(true);
     }
-    // Absent or present, the intent is spent so a later render cannot scroll.
     onFocusSectionSettled();
   }, [
     focusSection,
@@ -1596,26 +1361,16 @@ function CustomizeTabSectionsBody(
     tab,
   ]);
 
-  // Preserve the bound callbacks when filtering leaves update membership unchanged.
   const updateIdKey = model.updateEntryIds.join('\0');
   const updateIds = useMemo(
     () => new Set(updateIdKey ? updateIdKey.split('\0') : []),
     [updateIdKey],
   );
 
-  /**
-   * What Connect signs in to: the row itself when it needs sign-in, or for a
-   * plugin standing in for bundled servers that wait for sign-in, the first
-   * such server, so its chip and menu start that server's own sign-in. Any
-   * other row with pending sign-ins (an integration card with one expired
-   * connection beside a working one) connects itself.
-   */
   const signInTarget = useCallback(
     function signInTarget(
       entry: UnifiedPluginEntry,
     ): UnifiedPluginEntry | undefined {
-      // An integration row signs in to the hidden copy that needs it
-      // (CAN-6811), never to its own healthy copy.
       const attentionId = entry.integrationCopies?.attentionCopyId;
       if (attentionId !== undefined) {
         const copy = entries.find((candidate) => candidate.id === attentionId);
@@ -1632,7 +1387,6 @@ function CustomizeTabSectionsBody(
         const server = entries.find(
           (candidate) => candidate.id === row.entryId,
         );
-        // A server that keeps its own row prompts there, not here.
         if (
           server &&
           bundledServerStandsBehindPlugin(server) &&
@@ -1645,12 +1399,10 @@ function CustomizeTabSectionsBody(
     [entries],
   );
 
-  // One pending action per row, shared by its inline button and its menu.
   const mcpRowInFlight = useRef(new Set<string>());
   const [mcpRowBusyIds, setMcpRowBusyIds] = useState<ReadonlySet<string>>(
     new Set(),
   );
-  /** Runs a row action; true only when it finished without an error. */
   const runMcpRowAction = useCallback(
     async (
       entry: UnifiedPluginEntry,
@@ -1679,17 +1431,9 @@ function CustomizeTabSectionsBody(
     [mcpRowActions],
   );
 
-  // New Customize: a Test connection the person started shows "Checking…" on
-  // the row, then its result until they run another test or leave the page
-  // (CAN-7363). In-session state only, never stored. Keeping the failed result
-  // here prevents a previous Connected projection from flashing after a later
-  // test fails while the host refresh catches up. Background checks never
-  // touch the row.
   const [mcpUserTests, setMcpUserTests] = useState<
     ReadonlyMap<string, McpUserTest>
   >(new Map());
-  // A slow clock for relative time, ticking only while a kept success still
-  // matches its row's current target, the only case that shows an age.
   const hasMcpTimedResult =
     discoveryEnabled &&
     mcpRowActions !== undefined &&
@@ -1743,8 +1487,6 @@ function CustomizeTabSectionsBody(
                 phase: 'done',
                 at: Date.now(),
                 result: 'failed',
-                // Only a target with no configuration can be refused for that;
-                // a configured server's probe error may merely carry the text.
                 ...(target.configId === undefined &&
                 isMcpNoConfigTestError(error)
                   ? { needsConfig: true }
@@ -1753,9 +1495,6 @@ function CustomizeTabSectionsBody(
             );
             probeFailure = { error };
           }
-          // Re-read after a failed probe too, and keep the probe's error when
-          // the refresh also fails: the person asked for the probe. The host's
-          // refresh reports its own failure before it rejects.
           try {
             await refresh?.();
           } catch (refreshError) {
@@ -1775,17 +1514,9 @@ function CustomizeTabSectionsBody(
     },
     [runMcpRowAction],
   );
-  // Rows whose Sign in, pressed beside a Test result, stays in that result's
-  // slot until its action ends: clearing the result must not remount the
-  // focused button in the row-level sign-in slot.
   const [mcpSignInHeld, setMcpSignInHeld] = useState<ReadonlySet<string>>(
     new Set(),
   );
-  /**
-   * Connect, Reconnect and Sign in replace a kept test result: the action's
-   * own outcome (and the status refresh after it) is the row's truth now.
-   * `holdSignIn`: started from the Sign in beside the result.
-   */
   const runMcpConnectAction = useCallback(
     async (
       entry: UnifiedPluginEntry,
@@ -1793,7 +1524,6 @@ function CustomizeTabSectionsBody(
       holdSignIn = false,
     ): Promise<void> => {
       const previous = mcpUserTests.get(entry.id);
-      // Set in the same batch as `forget` clears the result.
       const holds = holdSignIn && !mcpRowInFlight.current.has(entry.id);
       if (holds) setMcpSignInHeld((current) => new Set(current).add(entry.id));
       const forget = (): void => {
@@ -1804,9 +1534,6 @@ function CustomizeTabSectionsBody(
           return next;
         });
       };
-      // Only an action that ended before any probe started left the last test
-      // result true: a cancelled sign-in, or an error before the probe. A
-      // probe that ran and failed replaced it, and the refreshed health says so.
       let endedBeforeProbe = false;
       let probeStarted = false;
       const outcome = await runMcpRowAction(
@@ -1829,14 +1556,11 @@ function CustomizeTabSectionsBody(
         endedBeforeProbe &&
         previous !== undefined
       )
-        // Restore it unless another action produced a newer result meanwhile.
         setMcpUserTests((current) =>
           current.has(entry.id)
             ? current
             : new Map(current).set(entry.id, previous),
         );
-      // Released in the same synchronous block as the restore, so the
-      // restored result and Sign in render together, in the same slot.
       if (holds)
         setMcpSignInHeld((current) => {
           const next = new Set(current);
@@ -1847,7 +1571,6 @@ function CustomizeTabSectionsBody(
     [mcpUserTests, runMcpRowAction],
   );
 
-  /** The plugin entry an MCP row came with, when the catalog still lists it. */
   const providerPluginOf = useCallback(
     function providerPluginOf(
       entry: UnifiedPluginEntry,
@@ -1858,7 +1581,6 @@ function CustomizeTabSectionsBody(
     [entries],
   );
 
-  /** Opens a plugin in place when the host can, or selects its real entry. */
   const openPlugin = useCallback(
     function openPlugin(plugin: UnifiedPluginEntry): void {
       if (onOpenEntryId) onOpenEntryId(plugin.id);
@@ -1934,7 +1656,6 @@ function CustomizeTabSectionsBody(
         label: `Open the ${provider.name} plugin`,
         onSelect: () => openPlugin(provider),
       };
-      // A search result has nothing of its own to open, share or remove.
       if (isPluginServerResult(entry))
         return openProvider ? [openProvider] : [];
       if (connect)
@@ -1966,8 +1687,6 @@ function CustomizeTabSectionsBody(
                 void runUserMcpTest(entry, test.target, test.run, test.refresh);
               else
                 void runMcpRowAction(entry, async () => {
-                  // Re-read statuses after a failed probe too, and keep the
-                  // probe's error when the refresh also fails.
                   let probeFailure: { readonly error: unknown } | undefined;
                   try {
                     await test.run();
@@ -2068,8 +1787,6 @@ function CustomizeTabSectionsBody(
           label: 'Duplicate to edit',
           onSelect: () => onDuplicateCollection(entry),
         });
-      // A bundled skill follows its plugin: it is never updated, shared or
-      // removed on its own (CAN-4844).
       if (isBundledSkill(entry)) return items;
       const availability = workflow
         ? customizeWorkflowAvailability(entry, workflow)
@@ -2166,9 +1883,6 @@ function CustomizeTabSectionsBody(
         const chooseTarget = mcpHasMultipleTargets(entry);
         items.push({
           id: 'remove',
-          // Delete for a device server, as its detail page and dialog say;
-          // an account-only row, or one whose details can't delete the
-          // device server, only removes the account its details pick.
           label:
             mcpRowHasDeviceServer(entry) &&
             (!chooseTarget ||
@@ -2245,7 +1959,6 @@ function CustomizeTabSectionsBody(
         onToggle: (): void => {
           const onSetEnabled = workflowActions.onSetEnabled;
           if (!onSetEnabled || enabled === undefined) return;
-          // The switch never flips locally; it re-renders from `entries`.
           void runWorkflowAction(
             entry,
             () => onSetEnabled(entry, !enabled),
@@ -2266,7 +1979,6 @@ function CustomizeTabSectionsBody(
     [workflowControls],
   );
 
-  // Only a ready, removable status with a target offers removal (CAN-4840).
   function renderRemovalDialog(): ReactNode {
     const onUninstall = entryStatus?.onUninstall;
     if (!activeRemoval) return null;
@@ -2319,8 +2031,6 @@ function CustomizeTabSectionsBody(
             target,
             plan.companions.length > 0 ? plan.companions : undefined,
           );
-          // The item is gone; a linked copy main kept stays installed as its
-          // own item, said in the same fixed copy on every surface.
           if (outcome.ok && outcome.copiesNotRemoved !== undefined)
             entryStatus?.onWarning?.(copiesNotRemovedMessage(entry.name));
           if (
@@ -2328,14 +2038,10 @@ function CustomizeTabSectionsBody(
             committedRemoval.current?.pending !== activeRemoval
           )
             return removalFallbackError(verb);
-          // A rejection main recorded stays on the outcome's `cause`.
           setRemovalRecorded(
             !outcome.ok &&
               recordedErrorOf(Reflect.get(outcome, 'cause')) !== undefined,
           );
-          // A deleted device server leaves nothing here to retry: close
-          // once the page's notice takes it and offers Repair (CAN-7362).
-          // Without one, as in remote windows, keep the retry below.
           if (
             outcome.cleanupIncomplete === true &&
             target.kind === 'mcp-server' &&
@@ -2369,8 +2075,6 @@ function CustomizeTabSectionsBody(
             return;
           setRemoval(null);
           setSubmittedRemoval(null);
-          // Proof and authorization can change during the command without
-          // retiring this confirmation. Use the mounted host's refresh.
           const binding =
             removalOutcome === undefined ? entryStatus : current?.binding;
           binding?.onUninstalled?.(entry);
@@ -2446,10 +2150,7 @@ function CustomizeTabSectionsBody(
       const statusState =
         entryStatus?.states[entry.installedEntryId ?? entry.id];
       const providerListings = entry.marketplaceListings;
-      // Dimming follows the live status, its plugin's for a bundled skill.
       const dimmingState = entryStatus?.states[statusEntryIdOf(entry)];
-      // Real installed servers only: a server behind its plugin keeps the
-      // plugin's flow, and a provider-managed one keeps its own wording.
       const mcpConnection =
         mcpRowActions &&
         section.id === 'installed' &&
@@ -2471,12 +2172,6 @@ function CustomizeTabSectionsBody(
                 disabled,
                 canTest: test.available,
               });
-              // New Customize: a disabled item shows no health line; its
-              // Disabled state says enough (Sergii's QA, item 1).
-              // New Customize's line 2 names a connection only when the person
-              // must act or something is wrong (Sergii's QA): sign-in and
-              // Couldn't connect. Not checked yet, Checking and Connected show
-              // the publisher; the detail page keeps the full health.
               const keptTest = discoveryEnabled
                 ? mcpUserTests.get(entry.id)
                 : undefined;
@@ -2489,21 +2184,12 @@ function CustomizeTabSectionsBody(
                   : undefined;
               const showUserTestResult =
                 !disabled && mcpConnection.disabled !== true;
-              // A kept failed result is a failure whatever the cached health
-              // says (it may still read Connected), so the row keeps its
-              // Reconnect retry; the chip stands in for the result line.
-              // Checking and Connected results replace it. A row asking for
-              // sign-in keeps Sign in beside the result instead: its status
-              // line would otherwise lose that action.
               const keptFailure =
                 userTest?.phase === 'done' &&
                 userTest.result === 'failed' &&
                 model.tone !== 'attention';
               const cachedFailure =
                 model.tone === 'destructive' && userTest === undefined;
-              // A retry from the chip keeps the chip mounted, busy, so the
-              // focused button survives the probe; a Test from the menu or
-              // the detail page shows Checking… as before.
               const retryRunning =
                 userTest?.phase === 'checking' &&
                 userTest.viaRetry &&
@@ -2512,9 +2198,6 @@ function CustomizeTabSectionsBody(
               const failureText = cachedDestructive
                 ? model.text
                 : "Couldn't connect";
-              // Main refused the Test before probing (no configuration): a
-              // Reconnect would rerun the same refusal, so the row says what to
-              // add and offers no retry.
               const needsConfig =
                 keptFailure &&
                 userTest?.phase === 'done' &&
@@ -2550,10 +2233,7 @@ function CustomizeTabSectionsBody(
                           ? mcpRowActions.reconnectsInDetails?.(entry) === false
                             ? {}
                             : { retry: (): void => onSelectEntry(entry) }
-                          : // A Test rerun by design, not a sign-in: it is gated by
-                            // Test eligibility alone and runs the menu Test's
-                            // probe. Sign-in has its own Connect gate.
-                            test.available && test.target !== undefined
+                          : test.available && test.target !== undefined
                             ? {
                                 retry: (): void => {
                                   if (test.target !== undefined)
@@ -2581,8 +2261,6 @@ function CustomizeTabSectionsBody(
                 model.action === 'connect' || model.action === 'reconnect';
               const connectLabel =
                 model.action === 'reconnect' ? 'Reconnect' : 'Connect';
-              // Reserve inline actions for attention; routine tests live in
-              // the menu so narrow grid rows keep their normal height.
               const attention = signsIn && model.tone === 'attention';
               const inline =
                 !attention && pending === undefined
@@ -2614,16 +2292,11 @@ function CustomizeTabSectionsBody(
                 inline && !pending?.authorizationUrl
                   ? { busy: inline.busy, run: inline.onClick }
                   : undefined;
-              // Sign-in is needed but its action is unavailable (another
-              // sign-in runs): the attention status and its reason replace
-              // the old result, which would hide that sign-in is required.
               const keptResultShown =
                 userTest?.phase === 'done' &&
                 !pending?.authorizationUrl &&
                 showUserTestResult &&
                 !(attention && signInAction === undefined);
-              // Checking… and the kept result share one slot, so the
-              // role="status" element stays from one to the other.
               const resultNode =
                 userTest?.phase === 'checking' ? (
                   <McpRowCheckFeedback
@@ -2644,10 +2317,6 @@ function CustomizeTabSectionsBody(
                     />
                   )
                 ) : null;
-              // The probe's own outcome stays visible beside a stale cached
-              // sign-in prompt; Sign in remains available next to it. A Sign
-              // in pressed there stays in this slot while its action runs,
-              // so clearing the result does not remount the focused button.
               const slotSignIn =
                 signInAction !== undefined &&
                 (resultNode !== null || mcpSignInHeld.has(entry.id)) ? (
@@ -2677,7 +2346,6 @@ function CustomizeTabSectionsBody(
               return {
                 connectLabel,
                 ...(unreachable ? { unreachable } : {}),
-                // Keep Sign in beside the result in the health node.
                 ...(signInAction && slotSignIn === null
                   ? { signIn: signInAction }
                   : {}),
@@ -2706,7 +2374,6 @@ function CustomizeTabSectionsBody(
                       discoveryEnabled && pending?.authorizationUrl
                     ) ? null : pending?.authorizationUrl ? (
                     discoveryEnabled ? (
-                      // One line: spinner, "Signing in…" link and cancel.
                       <McpSignInPendingLine
                         serviceName={entry.name}
                         authorizationUrl={pending.authorizationUrl}
@@ -2744,7 +2411,6 @@ function CustomizeTabSectionsBody(
                     />
                   )
                 ) : (
-                  // New Customize's split control runs it (CAN-6813).
                   !discoveryEnabled &&
                   inline && (
                     <Button
@@ -2764,10 +2430,6 @@ function CustomizeTabSectionsBody(
               };
             })()
           : undefined;
-      // A row with a connection badge already shows its one status; a
-      // read-only Unavailable beside "Connected" would contradict it. The
-      // section's unavailable notice explains the missing desktop (CAN-4261).
-      // A never-checked connection shows no badge, so it keeps the status.
       const showsConnectionBadge =
         mcpHealth !== undefined ||
         (entry.connection !== undefined &&
@@ -2825,15 +2487,10 @@ function CustomizeTabSectionsBody(
           updateIds.has(candidate.id),
       );
       const updateReason = updateDisabledReason?.(entry);
-      // An MCP row a plugin provides opens that plugin, where it connects.
       const providerPlugin = providerPluginOf(entry);
       const missingProvider =
         mcpEntryPluginLink(entry) !== undefined && providerPlugin === undefined;
       const mcpMenu = mcpConnection ? (mcpHealth ?? {}) : undefined;
-      // New Customize (CAN-6813): one split control for the row's state, its
-      // caret holding the row's existing actions.
-      // New Customize (Sergii's QA, items 4 and 5): sign-in and updates are
-      // said on the row's own lines, never in its split control.
       const updateTarget =
         section.id === 'browse'
           ? installed &&
@@ -2944,7 +2601,6 @@ function CustomizeTabSectionsBody(
               : undefined
           }
           selected={entry.id === selectedEntryId}
-          // Type is a filter on the tabbed page, not a label on every row.
           showEntryType={section.showEntryTypes && !modal && !discoveryEnabled}
           harnessesInUse={harnessesInUse}
           onSelect={(selected) => {
@@ -2998,7 +2654,6 @@ function CustomizeTabSectionsBody(
                 )}
               </span>
             ) : section.id === 'browse' && entry.installedVia ? (
-              // Keep Open plugin short; Installed via <plugin> is in the subtitle.
               <span className="flex shrink-0 justify-end">
                 <Button
                   size="compact"
@@ -3034,15 +2689,12 @@ function CustomizeTabSectionsBody(
           placement={mcpHealth ? entry.placement : undefined}
           onConnect={connect}
           connectName={signIn?.name}
-          // Dimming follows the live status, not the filter snapshot.
           dimmed={
             section.id === 'installed' &&
             dimmingState?.kind === 'ready' &&
             dimmingState.item.status === 'disabled'
           }
           skillMatch={model.skillMatches.get(entry.id)}
-          // The curated catalog's editorial pick (CAN-7856); platform
-          // sign-in (`accountProxyMcp`) no longer stands in for it.
           recommended={
             discoveryEnabled &&
             tab === 'all' &&
@@ -3133,11 +2785,9 @@ function CustomizeTabSectionsBody(
     const state = section.inventoryState ?? 'ready';
     return (
       <>
-        {/* New Customize says this under the page title instead. */}
         {!discoveryEnabled &&
           customizeTabHasInstalledStatuses(tab) &&
           state === 'ready' &&
-          // Rows carry no status control when the host cannot read statuses.
           installedStatusInventory !== 'unavailable' &&
           (section.entries.length > 0 || statusFilter !== undefined) && (
             <p
@@ -3234,7 +2884,6 @@ function CustomizeTabSectionsBody(
             action={installedUnavailable.action}
           />
         )}
-        {/* The notice covers this device only; account rows may still come. */}
         {(state === 'unavailable' || state === 'error') &&
           section.entries.length === 0 &&
           readsPending &&
@@ -3303,7 +2952,6 @@ function CustomizeTabSectionsBody(
     !model.sections.some((section) => section.id === 'browse')
       ? browseActions
       : null;
-  // The connector's own catalog entry, whose page a recommendation card opens.
   const recommendedEntryFor: RecommendedConnectorEntryFor = (serverKey) => {
     const value = entries.find(
       ({ ref }) => ref.type === 'curated-mcp' && ref.key === serverKey,
@@ -3316,14 +2964,7 @@ function CustomizeTabSectionsBody(
       }
     );
   };
-  // Both draw the same cards in the same grid (CAN-10195).
   const recommendedShown = modal && mode === 'recommended';
-  // New Customize shows one centered spinner while the first reads are
-  // pending, so the page appears whole; past the deadline it renders what has
-  // arrived, never the skeleton. Recommendations don't wait for the list:
-  // they read and show on their own above it (CAN-10195).
-  // Recommended is its own tab: what the organization or a project suggests
-  // (CAN-9875). They read on their own, so the tab never waits for the list.
   if (recommendedShown)
     return (
       <div data-testid="customize-recommended" className="flex flex-col">
@@ -3335,7 +2976,6 @@ function CustomizeTabSectionsBody(
           McpServerLogoComponent={McpServerLogoComponent}
           entryFor={recommendedEntryFor}
         />
-        {/* Shows only while the section above draws nothing. */}
         <p className="hidden py-10 text-center text-s fg-secondary only:block">
           Nothing is recommended right now.
         </p>
@@ -3358,8 +2998,6 @@ function CustomizeTabSectionsBody(
           {remainingBrowseActions}
           <SearchEmptyState
             testId="customize-sections-empty"
-            // New Customize's All leaves out workflows, so a share may exist
-            // that no tab here lists: never claim nothing was shared at all.
             title="Nothing on this tab has been shared with you."
             actionLabel="Show everything"
             onAction={(): void => setSharedWithMeActive(false)}
@@ -3399,7 +3037,6 @@ function CustomizeTabSectionsBody(
             actionTestId="customize-sections-clear-search"
           />
         ) : readsPending ? (
-          // Past the deadline (the hold returned above until then).
           <CustomizeStillLoading />
         ) : !emptyState ? (
           <p
@@ -3436,8 +3073,6 @@ function CustomizeTabSectionsBody(
         <CustomizeSection
           key={section.id}
           domId={section.domId}
-          // New Customize lists can run long, so Installed and Browse fold.
-          // A search shows everything, so nothing hides a result.
           bare={modal}
           collapsible={
             !modal &&
@@ -3451,7 +3086,6 @@ function CustomizeTabSectionsBody(
           }
           title={section.title}
           count={
-            // An unread inventory is unknown, not zero.
             section.count === 0 &&
             (section.inventoryState ?? 'ready') !== 'ready'
               ? undefined
@@ -3474,8 +3108,6 @@ function CustomizeTabSectionsBody(
               <div className="flex items-center gap-2">
                 {discoveryEnabled && (
                   <CustomizeUpdateAllLink
-                    // Only updates that finish when they apply (skills) run
-                    // in a batch; an automation's opens its wizard instead.
                     entries={section.entries.filter((entry) =>
                       batchableIds.has(entry.id),
                     )}
@@ -3535,8 +3167,6 @@ function CustomizeTabSectionsBody(
         searchActive &&
         model.skillMatches.size > 0 &&
         model.skillMatches.size === model.resultCount && (
-          // The Customize search design (CAN-6812): every result is a plugin a
-          // skill matched, so say where the skills went.
           <p
             data-testid="customize-skill-match-hint"
             className="text-s fg-tertiary"
@@ -3569,13 +3199,6 @@ function CustomizeTabSectionsBody(
   );
 }
 
-/**
- * New Customize's bulk update (Sergii's QA, item 5): a compact secondary
- * button styled like "Add collection", "Update all" with a plain count, on
- * the Installed heading. It batches the skills this Installed list shows, so
- * it appears on tabs that list skills and only while they can update now. It
- * reuses each row's existing update.
- */
 function CustomizeUpdateAllLink({
   entries,
   updateIds,

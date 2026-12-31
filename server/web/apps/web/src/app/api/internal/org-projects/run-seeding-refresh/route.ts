@@ -1,22 +1,3 @@
-// ---------------------------------------------------------------------------
-// Internal scheduled refresh of seeded organization projects (CAN-3413).
-//
-// POST /api/internal/org-projects/run-seeding-refresh
-//   Authorization: Bearer <CANOPY_BILLING_CRON_SECRET | admin csk_ API key>
-//   Body (optional JSON): { afterOrganizationId?: positive integer }
-//
-// Invoked daily by the `orgProjectSeedingRefreshCron` CronJob, which
-// re-POSTs with the returned `nextCursor` while the response reports
-// `"hasMore":true`. An ADMIN user may also trigger it with
-// their own `csk_` API key. Thin transport adapter over
-// `runOrganizationProjectRefresh`
-// (`lib/tracked-workspaces/organization-project-refresh.ts`).
-//
-// Reuses the internal cron bearer `CANOPY_BILLING_CRON_SECRET` through
-// `authorizeBillingCronRequest`, like the other internal jobs; no new secret.
-// The CronJob's `enabled` value is the deployment off switch.
-// ---------------------------------------------------------------------------
-
 import { authorizeBillingCronRequest } from '@/lib/billing/cron-auth';
 import { loggerFor } from '@/lib/logger';
 import { internalRoute } from '@/lib/observability/api-route';
@@ -25,15 +6,10 @@ import { runOrganizationProjectRefresh } from '@/lib/tracked-workspaces/organiza
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
-// Advisory only in this app's self-hosted standalone runtime (`maxDuration` is
-// enforced by Vercel, not `next start`). The real ceilings are layered in the
-// Helm chart: the job's 120s budget per call < curl --max-time <
-// CronJob activeDeadlineSeconds.
 export const maxDuration = 300;
 
 const log = loggerFor('org-projects/run-seeding-refresh');
 
-/** The cursor from the optional JSON body; anything invalid starts over. */
 async function parseCursor(request: Request): Promise<number> {
   let body: unknown = null;
   try {

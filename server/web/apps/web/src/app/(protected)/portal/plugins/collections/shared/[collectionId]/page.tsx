@@ -40,16 +40,6 @@ export async function generateMetadata({
   return portalShareMetadata('collection', (await params).collectionId);
 }
 
-/**
- * `/portal/plugins/collections/shared/[collectionId]`: a shared collection in
- * the Marketplace. The paired desktop's own collections keep
- * `/portal/plugins/collections/[collectionId]`.
- *
- * A public collection renders for everyone as its pinned snapshot, with Save
- * a copy for an account and a sign-in link for a guest. Otherwise a member
- * sees the collection shared with their team or organization; its Install
- * opens a deep link authorized against the recipient account.
- */
 export default async function PortalSharedCollectionDetailRoutePage({
   params,
 }: PageProps) {
@@ -91,7 +81,6 @@ export default async function PortalSharedCollectionDetailRoutePage({
         <PublicCollectionDetailBody
           share={share}
           showDesktopCta={context.showDesktopCta}
-          // Chooses the affordance only; the save action checks the session.
           canSave={viewer !== null}
           signInHref={marketplaceLoginPath(
             marketplaceSharePath('collection', context.id),

@@ -13,10 +13,6 @@ import { ChatIcon, PlusIcon } from '@canopy/ui-shared/icons';
 import { CHAT_UNIT_LABEL_PLURAL, chatTabLabel } from '@canopy/protocol';
 import type { RemoteControlChatSummaryEntity } from '../remote-control-types';
 
-/**
- * Providers whose mark replaces the generic chat bubble on a tab. Anything
- * else keeps the bubble.
- */
 const PROVIDER_MARK_TYPES: ReadonlySet<string> = new Set([
   'claude',
   'codex',
@@ -29,29 +25,14 @@ interface ChatTabBarProps {
   onSelect: (chatId: string | null) => void;
   onCreateNew?: () => void;
   createDisabled?: boolean;
-  /**
-   * Close a chat tab. When provided, each tab renders a hover-revealed close
-   * button (parity with the desktop tab bar). Omit it to render read-only tabs
-   * with no close affordance (e.g. the single-tab standalone chat view).
-   */
   onCloseChat?: (chatId: string) => void;
   fallbackTitle?: string;
   streamingChatIds?: ReadonlySet<string>;
   unreadChatIds?: ReadonlySet<string>;
-  /**
-   * Armed-watcher counts per chat id (CAN-2569). Chats with a positive count
-   * render a small trailing badge; omit the map (or the chat) for no badge.
-   */
   watcherCountsByChatId?: ReadonlyMap<string, number>;
-  /** Per-chat header controls after the tabs, such as a cloud chat's Secrets chip. */
   trailing?: ReactNode;
 }
 
-/**
- * Mirrors canopy's ChatTabBar — horizontal tabs with hover-revealed close
- * button, primary-color underline on the active tab, and a "+" button on
- * the right for new chats.
- */
 export function ChatTabBar({
   summaries,
   selectedChatId,
@@ -72,7 +53,6 @@ export function ChatTabBar({
       className="flex items-center"
     >
       <div
-        // The empty placeholder is not a tab, so only real tabs get a tablist.
         role={summaries.length === 0 ? undefined : 'tablist'}
         aria-label={summaries.length === 0 ? undefined : CHAT_UNIT_LABEL_PLURAL}
         className="flex min-w-0 flex-1 overflow-x-auto"
@@ -123,10 +103,6 @@ export function ChatTabBar({
                 unread={isUnread}
                 onSelect={() => onSelect(summary.chatId)}
                 onClose={
-                  // Hide the close affordance while the chat is streaming: the
-                  // desktop `closeTab` guard would decline a busy chat, so an
-                  // optimistic close there could strand the tab hidden. Mirrors
-                  // the desktop no-op for a streaming tab.
                   onCloseChat && !isStreaming
                     ? () => onCloseChat(summary.chatId)
                     : undefined

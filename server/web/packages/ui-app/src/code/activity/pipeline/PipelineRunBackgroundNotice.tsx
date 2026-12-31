@@ -9,7 +9,6 @@ import {
 } from '@canopy/ui-shared/components';
 import { formatTimingTimestamp, parseIsoToEpoch } from '@canopy/ui-shared/lib';
 
-/** Same explanatory unit on desktop and Portal; no speculative recovery action. */
 export function PipelineRunBackgroundNotice({
   appDependencyApplicable,
   assessment,
@@ -28,10 +27,6 @@ export function PipelineRunBackgroundNotice({
   if (!assessment && !active && !paused) return null;
   const continues = assessment?.disposition === 'continues';
   const pauses = assessment?.disposition === 'pauses';
-  // Conditional wording does not claim that the originating app is currently
-  // closed: a paired client may be displaying its last received projection.
-  // Only an assessment that pauses asks to keep the app open: unassessed
-  // runs, such as shell-only background runs, may well continue.
   const title = paused
     ? 'Run paused'
     : active && continues
@@ -40,7 +35,6 @@ export function PipelineRunBackgroundNotice({
         ? 'Keep the app open'
         : 'Background support';
   return (
-    // The message slot is an inline span: block-level lines are spans too.
     <Notice
       intent="neutral"
       role="status"

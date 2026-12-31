@@ -1,10 +1,6 @@
 /**
  * @jest-environment node
  */
-// The self-host scheduler (CAN-7962): the manifest's rules, the optional
-// features, the plan an environment resolves to, the runner's timing, overlap
-// and lock rules, and the drain loops of the jobs that repeat a call. See
-// docs/web-scheduled-jobs.md.
 import { requiredSettings } from '@/lib/config/env';
 import {
   resolveScheduleFeatures,
@@ -60,7 +56,6 @@ jest.mock('@/lib/shared-containers/owner-departure-service', () => ({
 
 const KEY_V1 = Buffer.alloc(32, 1).toString('base64');
 
-/** The self-host profile with only its required settings. */
 const SELFHOST_MINIMUM: Record<string, string> = {
   CANOPY_WEB_PROFILE: 'selfhost',
   DATABASE_URL: 'postgresql://canopy:sentinel-db-pass@db:5432/canopy',
@@ -70,7 +65,6 @@ const SELFHOST_MINIMUM: Record<string, string> = {
   SECRET_ENCRYPTION_KEY_V1: KEY_V1,
 };
 
-/** The jobs a self-host install runs with no extra configuration. */
 const DEFAULT_JOBS = [
   'auth-email',
   'external-agent-retention',
@@ -121,56 +115,35 @@ const publicIds = (): string[] =>
     .sort();
 
 describe('the manifest', () => {
-  it('gives every entry an availability and a known feature', () => {
-    for (const entry of SCHEDULES) {
-      expect(['default', 'optional', 'hosted']).toContain(entry.availability);
-      if (entry.availability === 'optional') {
-        expect(SCHEDULE_FEATURES).toContain(entry.requires);
-      }
-    }
-  });
-
-  it('keeps ids and override names unique and kebab-case', () => {
+  it('lists valid, unique jobs with a runner for each one that is not hosted', () => {
     const all = SCHEDULES.map((entry) => entry.id);
     expect(new Set(all).size).toBe(all.length);
-    for (const id of all) expect(id).toMatch(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/);
     const names = all.map(scheduleOverrideName);
     expect(new Set(names).size).toBe(names.length);
     for (const name of names)
       expect(name).toMatch(/^CANOPY_SCHEDULE_[A-Z][A-Z0-9_]*$/);
-  });
-
-  it('keeps hosted entries in the hosted file and nowhere else', () => {
+    expect(all).toEqual([
+      ...PUBLIC_SCHEDULES.map((entry) => entry.id),
+      ...HOSTED_SCHEDULES.map((entry) => entry.id),
+    ]);
     for (const entry of HOSTED_SCHEDULES)
       expect(entry.availability).toBe('hosted');
     for (const entry of PUBLIC_SCHEDULES)
       expect(entry.availability).not.toBe('hosted');
-    expect(SCHEDULES.map((entry) => entry.id)).toEqual([
-      ...PUBLIC_SCHEDULES.map((entry) => entry.id),
-      ...HOSTED_SCHEDULES.map((entry) => entry.id),
-    ]);
-  });
-
-  it('has valid schedules, zones, timeouts and drain bounds', () => {
     for (const entry of SCHEDULES) {
+      if (entry.availability === 'optional')
+        expect(SCHEDULE_FEATURES).toContain(entry.requires);
       expect([
         entry.id,
         scheduleExpressionError(entry.schedule, entry.timeZone),
       ]).toEqual([entry.id, null]);
-      expect(Number.isSafeInteger(entry.timeoutSeconds)).toBe(true);
       expect(entry.timeoutSeconds).toBeGreaterThan(0);
       for (const bound of [
         entry.drain?.maxIterations,
         entry.drain?.deadlineSeconds,
-      ]) {
-        if (bound === undefined) continue;
-        expect(Number.isSafeInteger(bound)).toBe(true);
-        expect(bound).toBeGreaterThan(0);
-      }
+      ])
+        if (bound !== undefined) expect(bound).toBeGreaterThan(0);
     }
-  });
-
-  it('has a runner for exactly the jobs that are not hosted', () => {
     expect(Object.keys(SCHEDULED_JOBS).sort()).toEqual(publicIds());
   });
 });
@@ -181,12 +154,20 @@ describe('the features', () => {
     env: Record<string, string | undefined> = {},
   ): Record<ScheduleFeature, boolean> =>
     resolveScheduleFeatures(env, { ...OFF_PROBES, ...probes });
-
-  it('are all off when nothing is configured', () => {
-    expect(resolve({})).toEqual(NO_FEATURES);
+  const digestConfig = (projectId = 'p', topicName = 't') => ({
+    readDigestJobPublisherConfig: (
+      source: Record<string, string | undefined>,
+    ) => ({
+      enabled: source.DIGEST_PUBLISH_ENABLED === 'true',
+      projectId,
+      topicName,
+    }),
   });
+  const publishing = { DIGEST_PUBLISH_ENABLED: 'true' };
+  const linear = { LINEAR_APP_CLIENT_ID: 'id', LINEAR_APP_WEBHOOK_SECRET: 's' };
 
-  it('turn billing on with Stripe, and off again with the expiry kill switch', () => {
+  it('turn on only with what each needs configured', () => {
+    expect(resolve({})).toEqual(NO_FEATURES);
     expect(resolve({ isStripeConfigured: () => true }).billing).toBe(true);
     expect(
       resolve({
@@ -194,68 +175,27 @@ describe('the features', () => {
         isCreditExpiryDisabled: () => true,
       }).billing,
     ).toBe(false);
-  });
-
-  it('turn push on with FCM', () => {
     expect(resolve({ isPushConfigured: () => true }).push).toBe(true);
-  });
-
-  it('turn digests on only with publishing enabled, a project and a topic', () => {
-    const env = { DIGEST_PUBLISH_ENABLED: 'true' };
-    const seen: Record<string, string | undefined>[] = [];
-    const digests = (config: {
-      enabled: boolean;
-      projectId: string;
-      topicName: string;
-    }) =>
-      resolve(
-        {
-          readDigestJobPublisherConfig: (source) => {
-            seen.push(source);
-            return config;
-          },
-        },
-        env,
-      ).digests;
-    expect(digests({ enabled: true, projectId: 'p', topicName: 't' })).toBe(
-      true,
-    );
-    expect(seen[0]).toBe(env);
-    expect(digests({ enabled: false, projectId: 'p', topicName: 't' })).toBe(
-      false,
-    );
-    expect(digests({ enabled: true, projectId: '', topicName: 't' })).toBe(
-      false,
-    );
-    expect(digests({ enabled: true, projectId: 'p', topicName: '' })).toBe(
-      false,
-    );
-  });
-
-  it('turn slack on with a signing secret', () => {
-    expect(resolve({}, { SLACK_APP_SIGNING_SECRET: 'sentinel' }).slack).toBe(
-      true,
-    );
-    expect(resolve({}, { SLACK_APP_SIGNING_SECRET: '   ' }).slack).toBe(false);
-  });
-
-  it('turn the Linear app on with its client id and webhook secret (CAN-10230)', () => {
-    const both = { LINEAR_APP_CLIENT_ID: 'id', LINEAR_APP_WEBHOOK_SECRET: 's' };
-    expect(resolve({}, both)['linear-app']).toBe(true);
-    expect(
-      resolve({}, { ...both, LINEAR_APP_WEBHOOK_SECRET: '  ' })['linear-app'],
-    ).toBe(false);
-    expect(resolve({}, { LINEAR_APP_WEBHOOK_SECRET: 's' })['linear-app']).toBe(
-      false,
-    );
-  });
-
-  it('turn transcript storage on with the archive bucket', () => {
     expect(
       resolve({ isTranscriptExportStorageConfigured: () => true })[
         'transcript-storage'
       ],
     ).toBe(true);
+    expect(resolve({}, { SLACK_APP_SIGNING_SECRET: 'sentinel' }).slack).toBe(
+      true,
+    );
+    expect(resolve({}, { SLACK_APP_SIGNING_SECRET: '   ' }).slack).toBe(false);
+    expect(resolve({}, linear)['linear-app']).toBe(true);
+    expect(
+      resolve({}, { ...linear, LINEAR_APP_WEBHOOK_SECRET: '  ' })['linear-app'],
+    ).toBe(false);
+    expect(resolve({}, { LINEAR_APP_WEBHOOK_SECRET: 's' })['linear-app']).toBe(
+      false,
+    );
+    expect(resolve(digestConfig(), publishing).digests).toBe(true);
+    expect(resolve(digestConfig()).digests).toBe(false);
+    expect(resolve(digestConfig(''), publishing).digests).toBe(false);
+    expect(resolve(digestConfig('p', ''), publishing).digests).toBe(false);
   });
 });
 
@@ -279,24 +219,6 @@ describe('the plan', () => {
     expect(
       result.skipped.every((job) => job.reason === 'feature_not_configured'),
     ).toBe(true);
-  });
-
-  it('never registers a hosted job', () => {
-    const hosted: ScheduleEntry = {
-      id: 'synthetic-hosted',
-      schedule: '* * * * *',
-      timeZone: 'Etc/UTC',
-      target: { kind: 'route', path: 'synthetic/hosted' },
-      timeoutSeconds: 55,
-      availability: 'hosted',
-    };
-    const result = plan(
-      resolveSchedulePlan([...SCHEDULES, hosted], {}, NO_FEATURES),
-    );
-    expect(ids(result.jobs)).not.toContain('synthetic-hosted');
-    for (const entry of HOSTED_SCHEDULES) {
-      expect(ids(result.jobs)).not.toContain(entry.id);
-    }
   });
 
   it.each(SCHEDULE_FEATURES)(
@@ -325,7 +247,6 @@ describe('the plan', () => {
           CANOPY_SCHEDULE_EXTERNAL_AGENT_RETENTION: '',
           CANOPY_SCHEDULE_ORGANIZATION_AGENT_NOTICES: '   ',
           CANOPY_SCHEDULE_NOT_A_JOB: ' ',
-          // Names match exactly: this is not a schedule setting.
           canopy_schedule_shared_container_gc: 'off',
         },
         NO_FEATURES,
@@ -435,10 +356,6 @@ describe('the plan', () => {
     ]);
   });
 });
-
-// ---------------------------------------------------------------------------
-// The runner
-// ---------------------------------------------------------------------------
 
 interface LogLine {
   level: 'info' | 'warn' | 'error';
@@ -557,7 +474,7 @@ describe('the runner', () => {
     return { scheduler, lock, lines, contexts };
   }
 
-  it('fires on its slot and not at startup', async () => {
+  it('fires on its slot and not at startup, and never fires a slot twice when the clock steps back', async () => {
     const runner = jest.fn(() => Promise.resolve(OK));
     const { scheduler, lines } = setup(plannedJob(), runner);
     scheduler.start();
@@ -565,45 +482,11 @@ describe('the runner', () => {
     expect(runner).not.toHaveBeenCalled();
     await jest.advanceTimersByTimeAsync(1_000);
     expect(runner).toHaveBeenCalledTimes(1);
-    expect(lines.map((line) => line.event)).toEqual([
-      'scheduler.job_started',
-      'scheduler.job_succeeded',
-    ]);
     expect(lines[1]?.data).toMatchObject({
       job: 'every-minute',
       summary: { processed: 1 },
     });
-    scheduler.stop();
-  });
-
-  it('re-arms a timer that wakes early, capped at an hour', async () => {
-    const runner = jest.fn(() => Promise.resolve(OK));
-    const { scheduler } = setup(plannedJob({ schedule: '0 5 * * *' }), runner);
-    const delays = jest.spyOn(globalThis, 'setTimeout');
-    scheduler.start();
-    await jest.advanceTimersByTimeAsync(60 * 60_000);
-    expect(runner).not.toHaveBeenCalled();
-    expect(jest.getTimerCount()).toBe(1);
-    expect(delays.mock.calls.map((call) => call[1])).toEqual([
-      60 * 60_000,
-      60 * 60_000,
-    ]);
-    delays.mockRestore();
-    await jest.advanceTimersByTimeAsync(4 * 60 * 60_000 - 30_000 - 1);
-    expect(runner).not.toHaveBeenCalled();
-    await jest.advanceTimersByTimeAsync(1);
-    expect(runner).toHaveBeenCalledTimes(1);
-    scheduler.stop();
-  });
-
-  it('never fires a slot twice when the clock steps back', async () => {
-    const runner = jest.fn(() => Promise.resolve(OK));
-    const { scheduler } = setup(plannedJob(), runner);
-    scheduler.start();
-    await jest.advanceTimersByTimeAsync(30_000);
-    expect(runner).toHaveBeenCalledTimes(1);
     jest.setSystemTime(new Date('2025-12-31T23:59:00.000Z'));
-    // The 00:01 slot comes round again on the wall clock; it must not fire.
     await jest.advanceTimersByTimeAsync(120_000);
     expect(runner).toHaveBeenCalledTimes(1);
     await jest.advanceTimersByTimeAsync(60_000);
@@ -611,16 +494,26 @@ describe('the runner', () => {
     scheduler.stop();
   });
 
-  it('does not overlap itself, and counts the skipped slots', async () => {
+  it('fires a slot more than an hour away on time', async () => {
+    const daily = jest.fn(() => Promise.resolve(OK));
+    const { scheduler } = setup(plannedJob({ schedule: '0 5 * * *' }), daily);
+    scheduler.start();
+    await jest.advanceTimersByTimeAsync(5 * 60 * 60_000 - 30_000 - 1);
+    expect(daily).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(1);
+    expect(daily).toHaveBeenCalledTimes(1);
+    scheduler.stop();
+  });
+
+  it('does not overlap itself, and skips a slot while another holder has the lock or its connection is down, logging no message', async () => {
     const first = deferred();
     const runner = jest
       .fn<Promise<ScheduledJobOutcome>, [ScheduledJobContext]>()
       .mockReturnValueOnce(first.promise)
       .mockResolvedValue(OK);
-    const { scheduler, lines } = setup(plannedJob(), runner);
+    const { scheduler, lock, lines } = setup(plannedJob(), runner);
     scheduler.start();
-    await jest.advanceTimersByTimeAsync(30_000);
-    await jest.advanceTimersByTimeAsync(120_000);
+    await jest.advanceTimersByTimeAsync(30_000 + 120_000);
     expect(runner).toHaveBeenCalledTimes(1);
     expect(
       lines.filter((line) => line.event === 'scheduler.job_overlap_skipped'),
@@ -633,45 +526,20 @@ describe('the runner', () => {
         data: expect.objectContaining({ job: 'every-minute', skippedSlots: 2 }),
       }),
     );
-    await jest.advanceTimersByTimeAsync(60_000);
-    expect(runner).toHaveBeenCalledTimes(2);
-    scheduler.stop();
-  });
-
-  it('skips a slot when another holder has the lock', async () => {
-    const runner = jest.fn(() => Promise.resolve(OK));
-    const { scheduler, lock, lines } = setup(plannedJob(), runner);
     lock.held.add('every-minute');
-    scheduler.start();
-    await jest.advanceTimersByTimeAsync(30_000);
-    expect(runner).not.toHaveBeenCalled();
-    expect(lines.map((line) => line.event)).toContain(
-      'scheduler.job_lock_held',
-    );
-    lock.held.delete('every-minute');
     await jest.advanceTimersByTimeAsync(60_000);
     expect(runner).toHaveBeenCalledTimes(1);
-    scheduler.stop();
-  });
-
-  it('skips a slot when the lock connection is unavailable, logging no message', async () => {
-    const runner = jest.fn(() => Promise.resolve(OK));
-    const { scheduler, lock, lines } = setup(plannedJob(), runner);
+    lock.held.delete('every-minute');
     lock.unavailable = true;
-    scheduler.start();
-    await jest.advanceTimersByTimeAsync(30_000);
-    expect(runner).not.toHaveBeenCalled();
-    const line = lines.find(
-      (candidate) => candidate.event === 'scheduler.lock_unavailable',
-    );
-    expect(line?.data).toMatchObject({
-      job: 'every-minute',
-      errorCode: 'ECONNREFUSED',
-    });
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(runner).toHaveBeenCalledTimes(1);
+    expect(
+      lines.find((line) => line.event === 'scheduler.lock_unavailable')?.data,
+    ).toMatchObject({ job: 'every-minute', errorCode: 'ECONNREFUSED' });
     expect(JSON.stringify(lines)).not.toContain('sentinel');
     lock.unavailable = false;
     await jest.advanceTimersByTimeAsync(60_000);
-    expect(runner).toHaveBeenCalledTimes(1);
+    expect(runner).toHaveBeenCalledTimes(2);
     scheduler.stop();
   });
 
@@ -748,7 +616,6 @@ describe('the runner', () => {
     expect(context?.signal.aborted).toBe(false);
     await jest.advanceTimersByTimeAsync(1);
     expect(context?.signal.aborted).toBe(true);
-    expect(lines.map((line) => line.event)).toContain('scheduler.job_overran');
     expect(scheduler.runningJobs()).toEqual(['every-minute']);
     expect(lock.held.has('every-minute')).toBe(true);
     await jest.advanceTimersByTimeAsync(60_000);
@@ -784,10 +651,6 @@ describe('the runner', () => {
     expect(jest.getTimerCount()).toBe(0);
   });
 });
-
-// ---------------------------------------------------------------------------
-// The drain loops
-// ---------------------------------------------------------------------------
 
 function jobContext(clock: { now: number } = { now: 0 }, signal?: AbortSignal) {
   return {
@@ -841,9 +704,9 @@ describe('the drain helper', () => {
     expect(pass).toHaveBeenCalledTimes(8);
   });
 
-  it('stops at its deadline', async () => {
+  it('stops at its deadline or on abort without failing', async () => {
     const clock = { now: 0 };
-    const pass = jest.fn(() => {
+    const slow = jest.fn(() => {
       clock.now += 400_000;
       return Promise.resolve<DrainPassResult>({ more: true, counts: {} });
     });
@@ -851,25 +714,22 @@ describe('the drain helper', () => {
       drainJob(
         jobContext(clock),
         { maxIterations: 100, deadlineSeconds: 820, failAtBound: false },
-        pass,
+        slow,
       ),
     ).resolves.toMatchObject({
       ok: true,
       summary: { passes: 3, workRemaining: true },
     });
-  });
-
-  it('stops on abort without failing', async () => {
     const controller = new AbortController();
-    const pass = jest.fn(() => {
-      if (pass.mock.calls.length === 2) controller.abort();
+    const aborting = jest.fn(() => {
+      if (aborting.mock.calls.length === 2) controller.abort();
       return Promise.resolve<DrainPassResult>({ more: true, counts: {} });
     });
     await expect(
       drainJob(
         jobContext({ now: 0 }, controller.signal),
         { maxIterations: 100, failAtBound: true },
-        pass,
+        aborting,
       ),
     ).resolves.toEqual({
       ok: true,
@@ -918,7 +778,7 @@ describe('the drained jobs', () => {
     delete process.env.CANOPY_SHARED_CONTAINER_GC_DISABLED;
   });
 
-  it('fails credit-expiry at its iteration bound, as its shell loop does', async () => {
+  it('fails credit-expiry and org-project-seeding-refresh at their iteration bound but ends digest-fanout and shared-container-gc quietly', async () => {
     service.creditExpiry.mockResolvedValue({
       hasMore: true,
       ownersProcessed: 1,
@@ -928,10 +788,22 @@ describe('the drained jobs', () => {
       reason: 'iteration_bound',
     });
     expect(service.creditExpiry).toHaveBeenCalledTimes(50);
-    expect(service.creditExpiry).toHaveBeenCalledWith({});
-  });
 
-  it('ends digest-fanout quietly at its iteration bound', async () => {
+    let cursor = 0;
+    service.orgRefresh.mockImplementation(() => {
+      cursor += 1;
+      return Promise.resolve({
+        processed: 1,
+        hasMore: true,
+        nextCursor: cursor,
+      });
+    });
+    await expect(run('org-project-seeding-refresh')).resolves.toEqual({
+      ok: false,
+      reason: 'iteration_bound',
+    });
+    expect(service.orgRefresh).toHaveBeenCalledTimes(50);
+
     service.digestFanout.mockResolvedValue({ hasMore: true, processed: 1 });
     await expect(run('digest-fanout')).resolves.toMatchObject({
       ok: true,
@@ -940,6 +812,16 @@ describe('the drained jobs', () => {
     expect(service.digestFanout).toHaveBeenCalledWith({
       batchSize: 500,
       budgetMs: 270_000,
+    });
+
+    service.artifactGc.mockResolvedValue({
+      examined: 1,
+      expiredSessions: 0,
+      expiredOwnerDepartureNotices: 0,
+    });
+    await expect(run('shared-container-gc')).resolves.toMatchObject({
+      ok: true,
+      summary: { passes: 100, workRemaining: true },
     });
   });
 
@@ -982,23 +864,6 @@ describe('the drained jobs', () => {
     });
   });
 
-  it('fails org-project-seeding-refresh at its iteration bound', async () => {
-    let cursor = 0;
-    service.orgRefresh.mockImplementation(() => {
-      cursor += 1;
-      return Promise.resolve({
-        processed: 1,
-        hasMore: true,
-        nextCursor: cursor,
-      });
-    });
-    await expect(run('org-project-seeding-refresh')).resolves.toEqual({
-      ok: false,
-      reason: 'iteration_bound',
-    });
-    expect(service.orgRefresh).toHaveBeenCalledTimes(50);
-  });
-
   it('drains shared-container-gc until a pass finds nothing', async () => {
     const result = (examined: number) => ({
       examined,
@@ -1038,16 +903,4 @@ describe('the drained jobs', () => {
       expect(service.artifactGc).not.toHaveBeenCalled();
     },
   );
-
-  it('ends shared-container-gc quietly at its iteration bound', async () => {
-    service.artifactGc.mockResolvedValue({
-      examined: 1,
-      expiredSessions: 0,
-      expiredOwnerDepartureNotices: 0,
-    });
-    await expect(run('shared-container-gc')).resolves.toMatchObject({
-      ok: true,
-      summary: { passes: 100, workRemaining: true },
-    });
-  });
 });

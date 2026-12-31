@@ -9,11 +9,6 @@ import {
 
 export type { RemoteControlWorktreeArchiveTarget } from '@/lib/remote-control/worktree-archive-refusals';
 
-/**
- * CAN-5336: feeds the shell's streamed answers to the Portal's single-row
- * removal tracker (`src/lib/remote-control/worktree-archive-refusals.ts`) and returns
- * its `track`.
- */
 export function useRemoteControlWorktreeArchiveRefusals(
   answers: RemoteControlWorktreeArchiveAnswers,
 ): (commandId: string, target: RemoteControlWorktreeArchiveTarget) => void {

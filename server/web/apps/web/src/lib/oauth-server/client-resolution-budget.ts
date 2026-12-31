@@ -18,15 +18,6 @@ import {
 } from './client-resolution-contract';
 import type { OAuthDb } from './contract';
 
-/**
- * PostgreSQL implementation of the pre-authentication client-resolution
- * budget (threat review T2). Every decision runs in one short transaction that
- * first takes per-scope advisory locks in sorted order (so concurrent pods
- * serialize per scope and never deadlock), then reads and writes with database
- * time. Rolling windows are exact: one event row per admitted unit, counted
- * over the last 60 seconds. Any store error fails closed.
- */
-
 const log = loggerFor('oauth-server');
 
 const FAIL_CLOSED_RETRY_SECONDS = 30;
@@ -117,7 +108,6 @@ async function pruneEvents(
       AND created_at <= clock_timestamp() - ${LIMITS.windowSeconds}::int * interval '1 second'`;
 }
 
-/** Admit one unit into every window, or none: all-or-nothing per call. */
 async function admitWindows(
   windows: ReadonlyArray<{ scope: string; cap: number }>,
   kind: EventKind,
@@ -142,11 +132,6 @@ async function admitWindows(
   }, TRANSACTION_OPTIONS);
 }
 
-/**
- * Key-cap guard; the caller must hold the capacity lock. Counts lease and
- * failure keys, evicts expired leases, idle state and then the oldest settled
- * negative-cache entries, never an active lease. False means fail closed.
- */
 async function ensureCapacity(tx: OAuthDb, newKeys: number): Promise<boolean> {
   const total = async (): Promise<number> => {
     const rows = await tx.$queryRaw<Array<{ total: number }>>`
@@ -188,8 +173,6 @@ async function insertLease(
   until: Date,
 ): Promise<BudgetLease | null> {
   const holder = randomUUID();
-  // Times cross the driver as epoch milliseconds: a timestamp parameter or
-  // result is reinterpreted in a non-UTC session time zone.
   const rows = await tx.$queryRaw<Array<{ expires_ms: number }>>`
     INSERT INTO oauth_client_resolution_leases (external_id, scope, kind, holder, expires_at, created_at, updated_at)
     SELECT gen_random_uuid(), ${scope}, ${kind}, ${holder}::uuid,
@@ -256,7 +239,6 @@ function secondsUntil(target: Date, now: Date): number {
   return Math.max(1, Math.ceil((target.getTime() - now.getTime()) / 1000));
 }
 
-/** Open (or reopen) a breaker for `seconds`, creating its row if needed. */
 async function openBreaker(
   tx: OAuthDb,
   scope: string,
@@ -285,7 +267,6 @@ async function closeBreaker(tx: OAuthDb, scope: string): Promise<void> {
     SET open_until = NULL, backoff_seconds = 0, consecutive_failures = 0,
       last_used_at = clock_timestamp(), updated_at = clock_timestamp()
     WHERE scope = ${scope}`;
-  // A closed breaker starts a fresh window, so old failures cannot reopen it.
   await tx.$executeRaw`
     DELETE FROM oauth_client_resolution_events WHERE scope = ${scope}`;
 }
@@ -302,8 +283,6 @@ async function recordUrlOutcome(
   }
   const existing = await tx.$queryRaw<Array<{ id: number }>>`
     SELECT id FROM oauth_client_resolution_failures WHERE scope = ${scope}`;
-  // shortcut: at a full key cap a failed URL is not negatively cached; the
-  // outbound and in-flight budgets still bound its retries.
   if (existing.length === 0 && !(await ensureCapacity(tx, 1))) return;
   await tx.$executeRaw`
     INSERT INTO oauth_client_resolution_failures
@@ -375,7 +354,6 @@ async function failClosed<T>(
   }
 }
 
-// Assignable to every admission-shaped result, including `BreakerCheck`.
 const UNAVAILABLE: { admitted: false; retryAfterSeconds: number } = {
   admitted: false,
   retryAfterSeconds: FAIL_CLOSED_RETRY_SECONDS,
@@ -455,8 +433,6 @@ export function createClientResolutionBudget(): ClientResolutionBudget {
           const halfOpen: string[] = [];
           let retryAfterSeconds = 0;
           for (const scope of breakers) {
-            // An active probe is authoritative even if cleanup removed the
-            // breaker row: nothing else passes until that probe settles.
             if ((await activeLeaseCount(tx, scope, 'probe')) > 0) {
               retryAfterSeconds = Math.max(retryAfterSeconds, 1);
               continue;
@@ -481,7 +457,6 @@ export function createClientResolutionBudget(): ClientResolutionBudget {
             return UNAVAILABLE;
           }
           if (halfOpen.length > 0) {
-            // Claiming a probe is activity: idle cleanup must keep the row.
             await tx.$executeRaw`
               UPDATE oauth_client_resolution_failures
               SET last_used_at = clock_timestamp(), updated_at = clock_timestamp()
@@ -606,7 +581,6 @@ export function createClientResolutionBudget(): ClientResolutionBudget {
               const openUntil = rows.get(scope)?.openUntil ?? null;
               return openUntil !== null && openUntil.getTime() > now.getTime();
             };
-            // Successes count as attempts too, so evaluate after every completion.
             if (!probed.has(originBreaker) && !isOpen(originBreaker)) {
               const attempts = await countWindow(tx, originBreaker, 'attempt');
               const failures = await countWindow(tx, originBreaker, 'failure');
@@ -658,7 +632,6 @@ export function createClientResolutionBudget(): ClientResolutionBudget {
   };
 }
 
-/** Remove expired leases, old events and idle settled state. */
 export async function sweepClientResolutionState(): Promise<{
   events: number;
   leases: number;
@@ -682,7 +655,6 @@ export async function sweepClientResolutionState(): Promise<{
   return { events, leases, failures };
 }
 
-// Exported for the PostgreSQL suite only.
 export const CLIENT_RESOLUTION_BUDGET_SCOPES_FOR_TESTS = {
   ...GLOBAL,
   originBreakerScope,

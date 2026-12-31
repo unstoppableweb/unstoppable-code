@@ -10,10 +10,6 @@ import {
 } from '@canopy/protocol/model-routing';
 import { isThinkingLevel } from '@canopy/protocol/thinking';
 
-/**
- * Shared Auto routing request builders for live cloud Auto.
- */
-
 export interface RoutingCatalogModel {
   id: string;
   gatewayId?: string;
@@ -24,13 +20,11 @@ export interface RoutingCatalogModel {
   fastModeSupported?: boolean;
 }
 
-/** A catalog model that can be offered to the evaluator. */
 export type RoutableCatalogModel<T extends RoutingCatalogModel> = T & {
   description: string;
   harness: ModelRoutingHarness;
 };
 
-/** The id the evaluator, pricing, and policy see for a catalog model. */
 export function routingModelId(model: RoutingCatalogModel): string {
   return model.gatewayId ?? model.id;
 }
@@ -62,11 +56,6 @@ function isRoutable<T extends RoutingCatalogModel>(
   );
 }
 
-/**
- * Catalog models Auto may choose for one turn: described, harness-tagged,
- * compatible with the turn's thinking/fast settings, and (once a chat has
- * captured a harness) on that harness.
- */
 export function eligibleRoutingModels<T extends RoutingCatalogModel>(
   models: readonly T[],
   options: {
@@ -85,7 +74,6 @@ export function eligibleRoutingModels<T extends RoutingCatalogModel>(
     );
 }
 
-/** Keep at most the protocol's candidate count, retaining pinned ids first. */
 export function capRoutingCandidates<T extends RoutingCatalogModel>(
   models: readonly T[],
   pinnedIds: readonly (string | null | undefined)[],

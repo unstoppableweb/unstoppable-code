@@ -1,16 +1,5 @@
-// ---------------------------------------------------------------------------
-// The `github-publish-review` host step's outputs, shared by the executor's
-// contract (`@canopy/execution-engine/pipelines/host-publish-review`), the
-// desktop host, the Node fallback and the web core's cloud host step, which
-// can't load the execution engine. Browser-safe.
-// ---------------------------------------------------------------------------
-
 import type { ReviewPublishResult } from '@canopy/protocol/canopy-core';
 
-/**
- * Every output the action declares except `failure_reason`, which the
- * runner reserves.
- */
 export const PUBLISH_REVIEW_OUTPUTS = [
   'status',
   'review_id',
@@ -26,7 +15,6 @@ export const PUBLISH_REVIEW_OUTPUTS = [
   'dismissed_approval_count',
 ] as const;
 
-/** Every output `''`. */
 export function emptyPublishReviewOutputs(): Record<string, string> {
   const outputs: Record<string, string> = {};
   for (const name of PUBLISH_REVIEW_OUTPUTS) {
@@ -35,7 +23,6 @@ export function emptyPublishReviewOutputs(): Record<string, string> {
   return outputs;
 }
 
-/** A publish result as the step's outputs. */
 export function publishReviewOutputs(
   result: ReviewPublishResult,
 ): Record<string, string> {

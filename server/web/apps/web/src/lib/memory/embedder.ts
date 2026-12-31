@@ -39,9 +39,6 @@ export class GatewayEmbedder implements Embedder {
     embedderId?: string,
     options?: { signal?: AbortSignal },
   ): Promise<number[][]> {
-    // Honor the per-request resolved config id when supplied; the engine is a
-    // module-level singleton, so this is how per-org/global overrides reach the
-    // actual API call. Fall back to the constructed default otherwise.
     const model = embedderId ?? this.id;
     const embeddings: number[][] = [];
     for (

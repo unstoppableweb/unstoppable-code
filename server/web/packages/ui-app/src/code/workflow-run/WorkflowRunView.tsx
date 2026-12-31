@@ -15,23 +15,16 @@ import type {
   WorkflowRunCardState,
 } from './workflow-run-types';
 
-/**
- * Renders a workflow agent's transcript inside its expanded card. The host
- * reads it: `AgentBlockCard` mounts its sub-blocks only once the card is
- * expanded, so the read happens on first expand.
- */
 export type WorkflowAgentTranscriptRenderer = (
   agentId: string,
   resultPreview: string | undefined,
 ) => ReactNode;
 
-/** What an agent's card shows when it has no transcript to show. */
 export function WorkflowAgentTranscriptFallback({
   resultPreview,
   tooLarge = false,
 }: {
   resultPreview: string | undefined;
-  /** That computer's transcript is past what this window takes (CAN-9791). */
   tooLarge?: boolean;
 }): JSX.Element {
   return (
@@ -43,10 +36,6 @@ export function WorkflowAgentTranscriptFallback({
   );
 }
 
-/**
- * Render a single workflow agent using the shared "Sub Agent" card so workflow
- * agents look and behave exactly like the agents launched by the `Agent` tool.
- */
 function WorkflowAgentBlock({
   agent,
   renderAgentTranscript,
@@ -131,9 +120,7 @@ export function WorkflowRunView({
 }: {
   run: WorkflowRunCardState | null;
   loading: boolean;
-  /** How the result's Markdown renders, such as a chat's image checks. */
   markdownOptions?: ComponentProps<typeof Markdown>['options'];
-  /** Each agent's transcript; without it an agent shows its result preview. */
   renderAgentTranscript?: WorkflowAgentTranscriptRenderer;
 }): JSX.Element {
   if (!run) {
@@ -152,8 +139,6 @@ export function WorkflowRunView({
 
   const doneCount = run.agents.filter((a) => a.state === 'done').length;
 
-  // Fall back to a single synthetic phase when a run-state reports agents but
-  // no phase records, so agents never silently vanish.
   const effectivePhases: readonly WorkflowRunCardPhase[] =
     run.phases.length > 0
       ? run.phases
@@ -161,9 +146,6 @@ export function WorkflowRunView({
         ? [{ title: 'Agents' }]
         : [];
 
-  // Assign every agent to exactly one phase bucket (prefer a phase-title match,
-  // then a 1-based phaseIndex match). Unmatched agents fall into the last phase
-  // so none silently vanish, and no agent renders under two phases.
   const agentsByPhase: WorkflowRunCardAgent[][] = effectivePhases.map(() => []);
   for (const agent of run.agents) {
     let target = effectivePhases.findIndex((p) => p.title === agent.phaseTitle);
@@ -184,7 +166,6 @@ export function WorkflowRunView({
 
   return (
     <Stack gap="group">
-      {/* Aggregate header: counts only, recorded. */}
       <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs fg-secondary">
         <span>
           {doneCount}/{run.agents.length || run.agentCount || 0} agents done
@@ -200,8 +181,6 @@ export function WorkflowRunView({
         )}
       </div>
 
-      {/* Phases → agents. Agent labels, prompts, tool activity, results, and
-          transcripts are conversation content: blocked from session replay. */}
       <div className={`${REPLAY_BLOCK_CLASS} flex flex-col gap-3`}>
         {effectivePhases.map((phase, phaseIndex) => {
           const phaseAgents = agentsByPhase[phaseIndex] ?? [];
@@ -211,7 +190,7 @@ export function WorkflowRunView({
               className="flex flex-col gap-1.5"
             >
               <div className="flex items-baseline gap-2">
-                <span className="text-xs font-semibold fg-primary/70">
+                <span className="text-xs font-medium fg-primary/70">
                   {phase.title}
                 </span>
                 {phase.detail && (
@@ -237,7 +216,6 @@ export function WorkflowRunView({
         })}
       </div>
 
-      {/* Final result */}
       {run.result && (
         <Stack gap="tight">
           <div className="text-xs font-medium fg-secondary">Result</div>

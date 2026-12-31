@@ -31,8 +31,6 @@ interface BlogArticleParams {
   params: Promise<{ category: string; slug: string }>;
 }
 
-// cache() dedupes the corpus lookup between generateMetadata and the page body
-// within a single request.
 const loadBlogPost = cache(
   (category: string, slug: string): BlogPost | undefined => {
     const post = findPublishedBlogPost(slug);
@@ -67,8 +65,6 @@ export async function generateMetadata({
     brand,
     description: post.description,
     images: [blogCanonicalUrl(post.ogImage ?? post.heroImage)],
-    // Deliberately NOT falling back to `tags`: a kebab id like `ai-agents` is
-    // noise as a keyword phrase.
     keywords: post.keywords,
     modifiedTime: post.updated,
     openGraphType: 'article',
@@ -76,15 +72,10 @@ export async function generateMetadata({
     path: blogArticlePath(post),
     publishedTime: post.date,
     tags: post.tags,
-    // The keyword-bearing SEO title goes in the two places crawlers read a
-    // *title* (`<title>` and, via `composedTitle`, `og:title`/`twitter:title`).
-    // The editorial headline stays in the places they read an *entity name*:
-    // `<h1>`, JSON-LD `headline`, the breadcrumb, RSS, and the share button.
     title: post.seoTitle ?? post.title,
   });
 }
 
-/** `/blog/categories/<primary-tag>/article/<slug>` — a published article. */
 export default async function BlogArticlePage({
   params,
 }: BlogArticleParams): Promise<JSX.Element> {
@@ -122,7 +113,7 @@ export default async function BlogArticlePage({
           <JsonLd testId="blog-faq-jsonld" value={faqJsonLd} />
         )}
         <nav aria-label="Breadcrumb">
-          {/* Keep this escape hatch independent of client-router state. */}
+          {/* eslint-disable-next-line @next/next/no-html-link-for-pages -- left as a full page load */}
           <a
             className={articleStyles.backLink}
             data-testid="blog-back-link"

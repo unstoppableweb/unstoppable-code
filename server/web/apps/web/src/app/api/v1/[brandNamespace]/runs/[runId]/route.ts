@@ -1,4 +1,5 @@
 import { getCurrentCanopyApiUser } from '@/lib/canopy-api-auth';
+import { canopyApiRefusal } from '@/lib/canopy-api-refusal';
 import { requireBrandForRoute } from '@/lib/brand';
 import { v1Route } from '@/lib/observability/api-route';
 import {
@@ -12,10 +13,6 @@ interface RunRouteContext {
   params: Promise<{ brandNamespace: string; runId: string }>;
 }
 
-function jsonError(status: number, error: string): Response {
-  return Response.json({ error }, { status });
-}
-
 export const GET = v1Route(
   '[brandNamespace]/runs/[runId]',
   async (request: Request, { params }: RunRouteContext): Promise<Response> => {
@@ -24,12 +21,11 @@ export const GET = v1Route(
 
     const authResult = await getCurrentCanopyApiUser(request);
     if (!authResult.ok) {
-      return jsonError(authResult.status, authResult.error);
+      return canopyApiRefusal(authResult);
     }
 
     const { runId } = await params;
     try {
-      // `?view=comments` answers only the comment state (CAN-10309).
       const view = parseRunReplyView(request);
       const detail = await getSharedRunForViewer(authResult.user, runId);
       return Response.json(runReply(detail, view));
@@ -41,13 +37,6 @@ export const GET = v1Route(
   },
 );
 
-/**
- * Unshare (hard-delete) a run. Unlike GET — which resolves the `[runId]`
- * segment as the public `externalId` — DELETE is creator-only and the desktop
- * passes its authoritative `clientLocalRunId`, so the segment is resolved
- * against the `(createdByUserId, clientLocalRunId)` unique. Reuses the GET
- * auth/brand preamble.
- */
 export const DELETE = v1Route(
   '[brandNamespace]/runs/[runId]',
   async (request: Request, { params }: RunRouteContext): Promise<Response> => {
@@ -56,7 +45,7 @@ export const DELETE = v1Route(
 
     const authResult = await getCurrentCanopyApiUser(request);
     if (!authResult.ok) {
-      return jsonError(authResult.status, authResult.error);
+      return canopyApiRefusal(authResult);
     }
 
     const { runId } = await params;

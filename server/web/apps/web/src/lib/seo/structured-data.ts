@@ -25,7 +25,6 @@ export interface JsonLdObject {
 
 const CONTEXT = 'https://schema.org';
 
-/** A single identity for the brand across pages; no request-host input. */
 export function buildOrganizationJsonLd(brand: WebBrandRuntime): JsonLdObject {
   const root = siteCanonicalUrl('/');
   const sourceRepository = sourceRepositoryFor(brand);
@@ -51,7 +50,6 @@ export function buildWebSiteJsonLd(brand: WebBrandRuntime): JsonLdObject {
   };
 }
 
-/** Only current, displayed prices should be passed by the pricing route. */
 export interface PublicSoftwareOffer {
   name: string;
   price: number;
@@ -62,7 +60,6 @@ export interface PublicSoftwareOffer {
 export function buildSoftwareApplicationJsonLd(input: {
   brand: WebBrandRuntime;
   downloads?: DesktopDownloadInfo | null;
-  /** The rendered public download destination, when available. */
   downloadPath?: string;
   offers?: readonly PublicSoftwareOffer[];
 }): JsonLdObject {
@@ -81,16 +78,13 @@ export function buildSoftwareApplicationJsonLd(input: {
         offer.price >= 0 &&
         /^[A-Z]{3}$/.test(offer.priceCurrency),
     )
-    .map(
-      (offer): JsonLdObject => ({
-        '@type': 'Offer',
-        name: offer.name,
-        price: offer.price,
-        priceCurrency: offer.priceCurrency,
-        url: siteCanonicalUrl(offer.canonicalPath),
-      }),
-    );
-  // Source-code semantics come only from the brand's declared repository.
+    .map((offer): JsonLdObject => ({
+      '@type': 'Offer',
+      name: offer.name,
+      price: offer.price,
+      priceCurrency: offer.priceCurrency,
+      url: siteCanonicalUrl(offer.canonicalPath),
+    }));
   const sourceRepository = sourceRepositoryFor(input.brand);
   const sourceCode: JsonLdObject = sourceRepository
     ? {
@@ -140,7 +134,6 @@ export function buildWebPageJsonLd(input: {
   };
 }
 
-/** Inputs must come from the same visible FAQ list as the page. */
 export function buildFaqPageJsonLd(
   entries: readonly MarkdownFaqEntry[],
 ): JsonLdObject | undefined {
@@ -165,18 +158,15 @@ export function buildBreadcrumbJsonLd(
   return {
     '@context': CONTEXT,
     '@type': 'BreadcrumbList',
-    itemListElement: items.map(
-      (item, index): JsonLdObject => ({
-        '@type': 'ListItem',
-        position: index + 1,
-        name: item.name,
-        item: canonicalUrl(item.canonicalPath),
-      }),
-    ),
+    itemListElement: items.map((item, index): JsonLdObject => ({
+      '@type': 'ListItem',
+      position: index + 1,
+      name: item.name,
+      item: canonicalUrl(item.canonicalPath),
+    })),
   };
 }
 
-/** Reuse the visible feature/archive list rather than generating SEO-only items. */
 export function buildItemListJsonLd(
   items: readonly PublicStructuredDataItem[],
 ): JsonLdObject | undefined {
@@ -184,18 +174,15 @@ export function buildItemListJsonLd(
   return {
     '@context': CONTEXT,
     '@type': 'ItemList',
-    itemListElement: items.map(
-      (item, index): JsonLdObject => ({
-        '@type': 'ListItem',
-        position: index + 1,
-        name: item.name,
-        url: siteCanonicalUrl(item.canonicalPath),
-      }),
-    ),
+    itemListElement: items.map((item, index): JsonLdObject => ({
+      '@type': 'ListItem',
+      position: index + 1,
+      name: item.name,
+      url: siteCanonicalUrl(item.canonicalPath),
+    })),
   };
 }
 
-/** Accept only the public projection; callers must establish profile eligibility. */
 export function buildProfilePageJsonLd(input: {
   eligible: boolean;
   canonicalPath: string;
@@ -218,9 +205,7 @@ export function buildProfilePageJsonLd(input: {
         !url.password
       )
         image = url.toString();
-    } catch {
-      // A malformed optional public image does not invalidate the profile.
-    }
+    } catch {}
   }
   return {
     '@context': CONTEXT,
@@ -238,15 +223,12 @@ export function buildProfilePageJsonLd(input: {
   };
 }
 
-/** Details without server-owned public data must omit their entity. */
 export function buildMarketplaceItemJsonLd(input: {
   public: boolean;
   canonicalPath: string;
-  /** Hosted item detail uses the validated request origin. */
   origin?: URL;
   name: string;
   description?: string;
-  /** Source-code semantics must be supported by the rendered offering. */
   type: 'CreativeWork' | 'SoftwareSourceCode';
 }): JsonLdObject | undefined {
   if (!input.public || !input.name.trim()) return undefined;
@@ -261,7 +243,6 @@ export function buildMarketplaceItemJsonLd(input: {
   };
 }
 
-/** Same safe embedding contract as existing blog/support JSON-LD. */
 export function serializeJsonLd(
   value: JsonLdObject | readonly JsonLdObject[],
 ): string {

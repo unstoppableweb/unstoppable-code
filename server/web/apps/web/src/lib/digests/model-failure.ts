@@ -16,7 +16,6 @@ export function digestModelFailureRootCause(error: unknown): unknown {
   return error;
 }
 
-/** Provider unavailability that should count toward a model's open circuit. */
 export function isRetryableDigestModelFailure(error: unknown): boolean {
   const cause = digestModelFailureRootCause(error);
   return (

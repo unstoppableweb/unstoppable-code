@@ -18,7 +18,6 @@ export interface AttentionWorktreeContext {
   workspaceName: string;
   branchName: string;
   worktreeSummary: string | null;
-  /** Relay device id stored on the worktree after this upload's upsert. */
   sourceRelayDeviceId: string | null;
 }
 
@@ -86,7 +85,6 @@ function attentionCopy(transition: AttentionTransition): PushCopy {
   });
 }
 
-/** Persist last-write-wins attention and return only new blocking edges. */
 export async function persistAttentionUpdates(
   tx: Prisma.TransactionClient,
   userId: number,
@@ -95,8 +93,6 @@ export async function persistAttentionUpdates(
   updates: readonly TelemetryAttention[],
 ): Promise<AttentionTransition[]> {
   const transitions: AttentionTransition[] = [];
-  // Ingest batches are snapshots, not an event log. If a client coalesces an
-  // enter+clear pair into one request, only the final state may notify.
   const latestByChat = new Map<string, TelemetryAttention>();
   for (const update of updates) {
     latestByChat.set(update.clientChatId, update);
@@ -176,8 +172,6 @@ export async function persistAttentionUpdates(
 export async function notifyAttentionTransitions(
   transitions: readonly AttentionTransition[],
 ): Promise<void> {
-  // Higher-priority attention categories get first access to the shared rate
-  // ceiling when one ingest carries several transitions.
   const ordered = [...transitions].sort((left, right) =>
     left.category === right.category
       ? 0

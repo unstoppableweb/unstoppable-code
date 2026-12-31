@@ -1,19 +1,9 @@
-/**
- * A paired desktop's RequestSecrets form on the web (U7).
- *
- * The desktop projects the request's metadata on its pending question
- * (`secretRequest`: reason, names, hints; never a value). The web shows the
- * shared secret form and sends the person's answer with the session method
- * `secret-request.settle`, straight to the computer over its encrypted
- * session. Nothing here keeps, logs or queues a value.
- */
 import type { SecretRequestPromptItem } from '@canopy/ui-shared/components/chat/SecretRequestPrompt';
 import type {
   RemoteControlAskUserQuestion,
   RemoteControlSecretRequest,
 } from '@canopy/protocol/remote-control/shell';
 
-/** The form's metadata, checked: a host's projection is never trusted. */
 export interface PairedSecretRequest {
   readonly agentName: string;
   readonly reason: string;
@@ -67,12 +57,6 @@ function itemOf(value: unknown): SecretRequestPromptItem | null {
   };
 }
 
-/**
- * A question's `secretRequest` as the shell projection reads it from the
- * computer: checked field by field, metadata only. One this page can't read
- * comes back with no secrets, which the form shows locked, so a value is
- * never typed into an ordinary question instead.
- */
 export function parseRemoteControlSecretRequest(
   raw: unknown,
 ): RemoteControlSecretRequest {
@@ -109,12 +93,6 @@ export function parseRemoteControlSecretRequest(
   };
 }
 
-/**
- * The secret form a paired desktop's question asks for, `null` for an
- * ordinary question, or `invalid` when the host sent a secret request this
- * page can't read. An invalid one shows locked, so a value is never typed
- * into an ordinary question instead.
- */
 export function pairedSecretRequestOf(
   questions: readonly RemoteControlAskUserQuestion[],
 ): PairedSecretRequest | 'invalid' | null {
@@ -125,18 +103,12 @@ export function pairedSecretRequestOf(
   return {
     agentName: request.agentName,
     reason: request.reason,
-    // A paired chat runs on the computer: its footer, never the cloud's.
     accessMode: request.accessMode === 'full' ? 'full' : 'ask',
     storage: request.storage,
     items: request.secrets,
   };
 }
 
-/**
- * Whether a rejected send means the computer can't take secrets from here
- * (it predates `secret-request.settle`). The form then locks with an update
- * message and never sends the values again.
- */
 export function isPairedSecretUnsupported(error: unknown): boolean {
   const code: unknown =
     typeof error === 'object' && error !== null
@@ -145,11 +117,6 @@ export function isPairedSecretUnsupported(error: unknown): boolean {
   return code === 'host_unsupported' || code === 'remote_unknown_method';
 }
 
-/**
- * The form's error for a send that never reached the computer: this tab's
- * own reason when it refused to send (it doesn't hold the connection), else
- * that the computer couldn't be reached.
- */
 export function pairedSecretFailureMessage(error: unknown): string {
   if (typeof error === 'object' && error !== null) {
     const code: unknown = Reflect.get(error, 'code');
@@ -160,7 +127,6 @@ export function pairedSecretFailureMessage(error: unknown): string {
   return PAIRED_SECRET_UNREACHABLE_MESSAGE;
 }
 
-/** Why the form is locked for a computer that needs an update. */
 export function pairedSecretUpdateHint(
   appName: string,
   computerName: string | undefined,
@@ -168,14 +134,11 @@ export function pairedSecretUpdateHint(
   return `${appName} on ${computerName ?? 'your computer'} needs an update before it can receive secrets from this browser.`;
 }
 
-/** The form's error when the send never reached the computer. */
 export const PAIRED_SECRET_UNREACHABLE_MESSAGE =
   "Couldn't reach your computer. Check that it's online.";
 
-/** Why the form is locked in a tab that doesn't hold the connection. */
 export const PAIRED_SECRET_OTHER_TAB_HINT =
   "Provide secrets from the tab that's connected to your computer.";
 
-/** Why a request this page can't read is locked. */
 export const PAIRED_SECRET_UNREADABLE_HINT =
   'Provide these secrets on your computer.';

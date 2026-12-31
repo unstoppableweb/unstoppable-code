@@ -27,11 +27,6 @@ const httpsUrlSchema = (max: number): z.ZodString =>
     }, 'Use an https URL.');
 const HttpsUrlSchema = httpsUrlSchema(4096);
 
-/**
- * A provider sign-in URL's cap on a connect or copy result, as the
- * `shared-connections` sign-in fields (CAN-10237): a long state or PKCE query
- * must not reject a reply the cloud already saved a pending sign-in for.
- */
 export const MCP_ACCOUNT_AUTHORIZATION_URL_MAX_CHARS = 8192;
 
 const ConfigIdSchema = z.string().regex(/^[a-zA-Z0-9._-]{1,128}$/);
@@ -50,12 +45,6 @@ const HeaderValueSchema = z
   .regex(/^[\t\x20-\x7e\x80-\xff]*$/)
   .meta(SECRET_INPUT);
 
-/**
- * A stored-secret slot of a desktop HTTP MCP server that may be copied to
- * the cloud: a definition header, a configuration's extra header, or its
- * bearer token. The OAuth client secret and a command server's environment
- * are never copied (CAN-6176 D16, 3.7), so they have no slot here.
- */
 export const McpAccountSecretSlotSchema = z
   .string()
   .max(512)
@@ -63,27 +52,12 @@ export const McpAccountSecretSlotSchema = z
     /^(?:definition\/headers\/[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}|config\/[a-zA-Z0-9._-]{1,128}\/(?:extraHeaders\/[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}|authToken))$/,
   );
 
-/**
- * Copy a server this desktop already has (CAN-6176 D15). The renderer names
- * the slots the person agreed to copy. The daemon resolves their values from the
- * desktop's own secret store, and only toward the server's own origin.
- */
 export const McpAccountFromDeviceServerSchema = z.strictObject({
   serverId: z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/),
   configId: ConfigIdSchema,
-  /** Empty copies no secret, which is valid for a server that needs none. */
   secretSlots: z.array(McpAccountSecretSlotSchema).max(64),
 });
 
-/**
- * What a copy's slots send (CAN-6176 D15): each header slot's header name and
- * the bearer-token slot, and the secret names the consent dialog shows. The
- * definition's headers apply first, so the configuration's header wins over
- * one of the same name, case-insensitively, as the server's own requests send
- * it, whatever order the slots came in. Null when a slot is not one of
- * `configId`'s own copyable slots. Values are never part of the plan: the
- * daemon resolves them from its own MCP server store (CAN-10237).
- */
 export interface McpAccountCopySlotPlan {
   readonly headers: readonly { readonly slot: string; readonly name: string }[];
   readonly bearerTokenSlot?: string;
@@ -126,14 +100,8 @@ export function planMcpAccountCopySlots(
   };
 }
 
-/**
- * `core.catalog.mcpAccount.copyDeviceServer` (CAN-10237): which device server
- * and configuration to copy, the slots the person agreed to send, and the
- * URL they saw. The daemon reads every value itself; none is a param.
- */
 export const McpAccountCopyDeviceServerParamsSchema = z.strictObject({
   ...McpAccountFromDeviceServerSchema.shape,
-  /** The URL the person saw; the stored server must connect exactly there. */
   customUrl: HttpsUrlSchema,
   displayName: z.string().trim().min(1).max(120).optional(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
@@ -142,12 +110,6 @@ export type McpAccountCopyDeviceServerParams = z.output<
   typeof McpAccountCopyDeviceServerParamsSchema
 >;
 
-/**
- * Start or reconnect an MCP account connection on Canopy Cloud (CAN-6176
- * PR 4a). Exactly one of `serverKey` (curated, D17) or `customUrl`. Secret
- * inputs are write-only: no result, event, error or log carries them.
- */
-/** The most custom headers one MCP account connection may set (CAN-9223). */
 export const MCP_ACCOUNT_HEADERS_MAX_ENTRIES = 64;
 
 export const McpAccountConnectParamsSchema = z
@@ -190,7 +152,6 @@ export const McpAccountConnectParamsSchema = z
       refuse('Use at most 16 headers.');
     if (params.bearerToken !== undefined && params.oauthClient !== undefined)
       refuse('Use a bearer token or an OAuth client, not both.');
-    // A copy's secrets come only from its consented slots.
     if (
       params.fromDeviceServer !== undefined &&
       (params.customUrl === undefined ||
@@ -206,10 +167,6 @@ export type McpAccountConnectParams = z.output<
   typeof McpAccountConnectParamsSchema
 >;
 
-/**
- * What a keyed retry is compared on: the request with every secret value
- * left out, so no secret, nor a hash of one, is kept for replay (D33).
- */
 export function mcpAccountConnectFingerprint(
   params: McpAccountConnectParams,
 ): unknown {
@@ -240,7 +197,6 @@ export const McpAccountConnectionSummarySchema = z.strictObject({
   connectionId: z.string().min(1).max(512),
   serverKey: z.string().min(1).max(256).optional(),
   state: z.enum(MCP_ACCOUNT_CONNECTION_STATES),
-  /** Absent while the cloud reports no connection version. */
   version: z.number().int().min(0).optional(),
   hasStoredHeaders: z.boolean().optional(),
 });
@@ -270,11 +226,9 @@ export function mcpAccountConnectionSummary(
   };
 }
 
-/** The connection, or the sign-in the desktop opened for an OAuth server (D16). */
 export const McpAccountConnectResultSchema = z.union([
   z.strictObject({ connection: McpAccountConnectionSummarySchema }),
   z.strictObject({
-    // As a copy's: main already opened sign-in for this URL.
     authorizationUrl: httpsUrlSchema(MCP_ACCOUNT_AUTHORIZATION_URL_MAX_CHARS),
   }),
 ]);
@@ -295,7 +249,6 @@ export const CORE_INTEGRATION_MCP_ACCOUNT_CONNECT_CODES = [
   'core.integration.mcpAccount.consentDeclined',
 ] as const;
 
-/** Renderer contract. Only the trusted desktop can supply the daemon endpoint pin. */
 export const CORE_INTEGRATION_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.integration.mcpAccount.connect': defineCanopyInstruction({

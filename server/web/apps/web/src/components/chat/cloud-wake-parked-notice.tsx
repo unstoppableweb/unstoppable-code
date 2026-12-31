@@ -15,10 +15,6 @@ export interface CloudWakeParkedNoticeProps {
   readonly resume?: typeof requestCloudWakeResume;
 }
 
-/**
- * The composer notice for a cloud chat whose agent Core stopped letting reply
- * on its own to finished background work (CAN-5279, security B8).
- */
 export function CloudWakeParkedNotice({
   chatId,
   store = cloudWakeStore,

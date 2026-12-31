@@ -22,7 +22,6 @@ import {
 } from './workflow-library-model';
 import type { WorkflowHistoryRowActor } from './workflow-history-model';
 
-/** A trigger a pipeline declares itself, in the Library's vocabulary. */
 export type PipelineStartKind = Extract<
   WorkflowTriggerKind,
   'manual' | 'plan-approved' | 'task-ready' | 'workflow'
@@ -37,24 +36,18 @@ export const PIPELINE_START_KINDS: readonly PipelineStartKind[] = [
 
 const PIPELINE_START_DESCRIPTIONS: Readonly<Record<PipelineStartKind, string>> =
   {
-    // The page's Run button is a manual start, so Manual names it and the
-    // Workflow row names only the schedules (CAN-5782).
     manual: `Run button, ${ORCHESTRATOR_LABEL} or ${REMOTE_CONTROL_LABEL}`,
     'plan-approved': 'From an approved plan',
     'task-ready': 'From a new task in workflow mode',
     workflow: 'On its schedules',
   };
 
-/** A hook that runs the pipeline. */
 export interface PipelineTriggerHookRow {
   readonly key: string;
-  /** The hook's event, as `PR Checks Finished`. */
   readonly eventLabel: string;
-  /** The project, and the repository in a multi-repo project. */
   readonly where: string;
 }
 
-/** An automation that runs the pipeline. */
 export interface PipelineTriggerAutomationRow {
   readonly key: string;
   readonly name: string;
@@ -62,96 +55,50 @@ export interface PipelineTriggerAutomationRow {
   readonly enabled: boolean;
 }
 
-/**
- * One schedule of a workflow page (CAN-5782): an automation record that runs
- * the pipeline on a time, shown as its own trigger row with its own switch.
- */
 export interface PipelineTriggerScheduleRow {
   readonly key: string;
-  /** When it runs, as `Weekdays at 9:00 AM`. */
   readonly summary: string;
-  /** Where it runs when not on this computer, as `Cloud` (CAN-6917). */
   readonly location?: string;
   readonly enabled: boolean;
-  /** The switch is writing. */
   readonly busy?: boolean;
-  /** Edits not saved yet. */
   readonly dirty?: boolean;
-  /** A note under the row, such as whose restrictions its runs keep. */
   readonly notice?: ReactNode;
-  /**
-   * Who added the schedule (BOTS-17), from the workflow's History.
-   * `undefined` when no maker is known or the host has no History: the row
-   * shows no "Added by" line.
-   */
   readonly addedBy?: Exclude<WorkflowHistoryRowActor, { kind: 'none' }>;
-  /**
-   * Its fires are skipped for the workflow's triggers (CAN-8150), on or
-   * off, so no trigger counts it as used.
-   */
   readonly skipsTriggers?: boolean;
-  /** Why the row's last switch or action was refused. */
   readonly error?: string;
 }
 
-/** A workflow page's schedules, in place of the automations that run it. */
 export interface PipelineTriggerSchedules {
   readonly rows: readonly PipelineTriggerScheduleRow[];
   readonly expandedKey: string | null;
   readonly onExpand: (key: string | null) => void;
   readonly onToggle: (row: PipelineTriggerScheduleRow, next: boolean) => void;
-  /** The expanded row's editor. */
   readonly renderBody: (row: PipelineTriggerScheduleRow) => ReactNode;
-  /** Adds a schedule; absent when the workflow can't have another. */
   readonly onAdd?: () => void;
-  /** Why it can't, shown under the rows. */
   readonly addBlockedReason?: string;
 }
 
-/**
- * CAN-5782: a pipeline whose only trigger is Workflow runs on its schedules
- * only from content a person approved. Present when it isn't approved.
- */
 export interface PipelineTriggerWorkflowApproval {
-  /** Approves the saved content; absent while it can't be approved. */
   readonly onApprove?: () => void;
-  /** Why it can't be approved now, such as unsaved edits. */
   readonly blockedReason?: string;
   readonly busy?: boolean;
-  /** Why the last approval was refused. */
   readonly error?: string;
 }
 
 export interface PipelineTriggersProps {
-  /** The triggers the pipeline declares. */
   readonly starts: readonly PipelineStartKind[];
   readonly hooks: readonly PipelineTriggerHookRow[];
   readonly automations: readonly PipelineTriggerAutomationRow[];
   readonly onOpenHook: (row: PipelineTriggerHookRow) => void;
   readonly onOpenAutomation: (row: PipelineTriggerAutomationRow) => void;
-  /** Opens where the declared triggers are edited; absent when read-only. */
   readonly onEditStarts?: () => void;
-  /**
-   * A workflow page's schedules (CAN-5782). When present they replace the
-   * Automations section: each schedule is one of the ways it starts.
-   */
   readonly schedules?: PipelineTriggerSchedules;
-  /** Present when the Workflow trigger's schedules wait for an approval. */
   readonly workflowApproval?: PipelineTriggerWorkflowApproval;
-  /**
-   * A workflow page's webhooks (personal webhook workflows): the shared
-   * Workflow webhooks rows for this exact workflow, beside its schedules.
-   * Webhooks start it through its Manual trigger; neither adds to nor
-   * changes the other.
-   */
   readonly webhooks?: PipelineTriggerWebhooks;
 }
 
-/** The Webhooks section of a workflow page. */
 export interface PipelineTriggerWebhooks {
-  /** The shared webhook rows (type row with Add, then each binding). */
   readonly rows: ReactNode;
-  /** Why this workflow can't take a webhook now, shown under the rows. */
   readonly blockedReason?: string;
 }
 
@@ -248,13 +195,6 @@ function RowButton({
   );
 }
 
-/**
- * The quiet "Added by" line under a schedule (BOTS-17), worded as the
- * Library's "Made by" line: "Added by you", "Added by Orchestrator", "Added
- * by an agent in storefront". A deleted Bot keeps its name, as History
- * shows it. A schedule that runs no local workflow shows it on its own page
- * too (CAN-7409).
- */
 export function ScheduleAddedByLine({
   actor,
 }: {
@@ -263,7 +203,6 @@ export function ScheduleAddedByLine({
   let who: ReactNode;
   if (actor.kind === 'you') who = 'you';
   else if (actor.kind === 'bot')
-    // A Bot's name is user-authored, so session replay masks it.
     who = (
       <>
         <span className={REPLAY_MASK_CLASS}>{actor.name}</span>
@@ -272,7 +211,6 @@ export function ScheduleAddedByLine({
     );
   else if (actor.projectName === undefined) who = 'an agent';
   else
-    // A project's title is user-authored, so session replay masks it.
     who = (
       <>
         an agent in{' '}
@@ -344,8 +282,6 @@ function ScheduleRow({
         />
       </div>
       {row.addedBy ? <ScheduleAddedByLine actor={row.addedBy} /> : null}
-      {/* The expanded body shows its own error; a collapsed row says why a
-          switch or an action was refused here, where it was pressed. */}
       {row.error && !expanded ? (
         <Notice
           errorSource="pipeline-trigger-schedule-error"
@@ -416,12 +352,6 @@ function SchedulesSection({
   );
 }
 
-/**
- * A pipeline's Trigger section (CAN-4072): everything that can start it. The
- * triggers it declares come first; hooks and automations start it through
- * its Manual trigger, so without one they say so instead of reading as
- * simply unused.
- */
 export function PipelineTriggers({
   starts,
   hooks,
@@ -434,15 +364,11 @@ export function PipelineTriggers({
   webhooks,
 }: PipelineTriggersProps): JSX.Element {
   const manual = starts.includes('manual');
-  // CAN-5782: a workflow page's schedules belong to its Workflow row when it
-  // declares one, else to Manual. The note counts every schedule, on this
-  // computer and in the cloud; it doesn't claim the event a run starts as.
   const scheduleCount =
     schedules?.rows.filter((row) => row.skipsTriggers !== true).length ?? 0;
   const scheduleTrigger: PipelineStartKind = starts.includes('workflow')
     ? 'workflow'
     : 'manual';
-  // A workflow page lists Plan approved and Task ready only when on.
   const shownKinds = schedules
     ? PIPELINE_START_KINDS.filter(
         (kind) =>
@@ -496,7 +422,6 @@ export function PipelineTriggers({
                   >
                     {on ? 'On' : 'Off'}
                   </span>
-                  {/* Lines On and Off up with the rows below, which end in a chevron. */}
                   <span className="w-3.5 shrink-0" aria-hidden="true" />
                 </li>
               );

@@ -61,12 +61,6 @@ export async function findCloudChatContainer(chatExternalId: string): Promise<{
       };
 }
 
-/**
- * Which of `ownerUserIds` have background tasks on for their cloud chats,
- * evaluated for each owner as `resolveCloudChatAccess` does. A shared-chat
- * listing uses it to show those chats as view-only (REG-3074 C2), so the
- * listing and the chat agree.
- */
 export async function cloudChatOwnersWithAgentTasks(
   ownerUserIds: readonly number[],
 ): Promise<ReadonlySet<number>> {
@@ -94,8 +88,6 @@ export async function resolveCloudChatAccess(
 
   const ownedChat = await getOwnedChat(user.id, chatExternalId);
   if (ownedChat) {
-    // Existing owners keep the pre-sharing getOwnedChat contract, including
-    // browser guests and v1 chats. Eligibility applies only to sharing.
     return {
       chat: ownedChat,
       actor: {
@@ -114,7 +106,6 @@ export async function resolveCloudChatAccess(
       cloudChat: { externalId: chatExternalId },
       ownerMembership: {
         is: {
-          // This relation itself is the live organization-membership anchor.
           user: cloudChatOwnerUserWhere(),
         },
       },
@@ -156,10 +147,6 @@ export async function resolveCloudChatAccess(
       capabilities.includes('PROMPT') &&
       (await isCloudAgentTasksEnabledForChat(chat))
     ) {
-      // REG-3074 C2: every chat in the owner's VM runs as one UID, and
-      // background tasks keep its processes alive for hours with the owner
-      // away. A recipient's turns would run there too, so only the owner may
-      // run turns while tasks are on (until per-user VMs).
       capabilities = ['VIEW'];
     }
     return {

@@ -1,17 +1,7 @@
-// ---------------------------------------------------------------------------
-// Discord's REST API, as the Discord adapter calls it (CAN-9007). One call is
-// one request with a deadline, answered as a typed result that never throws:
-// the core reads `ratelimited` with `retryAfterMs`, and every other failure
-// as a short code (`network`, `timeout`, `http_<status>` or
-// `http_<status>:<discord code>`) that never carries a token, a URL or text.
-// The fetch implementation is injected so the goldens run with no network.
-// ---------------------------------------------------------------------------
-
 import { CHANNEL_RATE_LIMITED } from '@/lib/messaging-channels/core/contract';
 
 export const DISCORD_API_BASE = 'https://discord.com/api/v10';
 
-/** One REST call's deadline. The core's own call timeout is 5 seconds. */
 export const DISCORD_REST_TIMEOUT_MS = 4_000;
 
 export type DiscordFetch = (
@@ -24,7 +14,6 @@ export type DiscordFetch = (
   },
 ) => Promise<Response>;
 
-/** How a call authenticates: as the bot, or not at all (interaction webhooks). */
 export type DiscordAuth =
   | { readonly kind: 'bot'; readonly token: string }
   | { readonly kind: 'none' };
@@ -41,7 +30,6 @@ export type DiscordRestResult =
 
 export interface DiscordRestRequest {
   readonly method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
-  /** The path under the API base, starting with `/`. */
   readonly path: string;
   readonly auth: DiscordAuth;
   readonly body?: unknown;
@@ -54,7 +42,6 @@ function numberField(value: unknown, name: string): number | null {
   return typeof field === 'number' && Number.isFinite(field) ? field : null;
 }
 
-/** Discord's `retry_after` is in seconds, possibly fractional. */
 function retryAfterMsOf(body: unknown, headers: Headers): number | undefined {
   const fromBody = numberField(body, 'retry_after');
   if (fromBody !== null && fromBody >= 0) return Math.ceil(fromBody * 1000);
@@ -75,7 +62,6 @@ async function readJson(response: Response): Promise<unknown> {
   }
 }
 
-/** One Discord REST call. Never throws. */
 export async function discordRest(
   fetchImpl: DiscordFetch,
   request: DiscordRestRequest,
@@ -141,12 +127,10 @@ export async function discordRest(
   };
 }
 
-/** A Discord snowflake: an unsigned 64-bit id in decimal. */
 export function isDiscordSnowflake(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9]{1,20}$/.test(value);
 }
 
-/** The id field of a JSON object, when it is a snowflake. */
 export function snowflakeField(value: unknown, name: string): string | null {
   if (typeof value !== 'object' || value === null) return null;
   const field: unknown = Reflect.get(value, name);

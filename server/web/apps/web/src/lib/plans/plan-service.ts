@@ -56,9 +56,11 @@ import {
 import type { SharedPlanSummary } from '@canopy/protocol/plans';
 import {
   SHARED_PLAN_INCLUDE,
+  SHARED_PLAN_SUMMARY_INCLUDE,
   toSharedPlanDetail,
   toSharedPlanSummary,
   type SharedPlanRecord,
+  type SharedPlanSummaryRecord,
 } from './plan-api';
 import { buildSharedPlanRevisionSnapshot } from './plan-revisions';
 import { PlanParseError, PlanServiceError } from './plan-errors';
@@ -91,7 +93,6 @@ interface ParsedPlanPayload {
   diagrams?: PlanDiagramArtifacts;
   repositories: SharedPlanRepositoryRef[];
   snapshotHash: string;
-  /** Local comment threads the owner's desktop is pushing up, if any. */
   commentThreads?: WirePlanCommentThread[];
 }
 
@@ -441,12 +442,7 @@ async function loadSharedPlan(
   });
 }
 
-/**
- * The internal org id that owns a shared plan, or `null` for a USER-owned
- * (private) plan with no single org context. Team-owned plans resolve to the
- * team's owning org so an org override applies to a team-shared plan too.
- */
-function sharedPlanOwningOrgId(plan: SharedPlanRecord): number | null {
+function sharedPlanOwningOrgId(plan: SharedPlanSummaryRecord): number | null {
   if (plan.ownerType === 'ORGANIZATION') {
     return plan.ownerOrganizationId ?? null;
   }
@@ -456,15 +452,8 @@ function sharedPlanOwningOrgId(plan: SharedPlanRecord): number | null {
   return null;
 }
 
-/**
- * Overlay each org/team-owned shared plan's creator name with that owning org's
- * per-member override (name only — the summary/detail creator has no avatar),
- * mutating `createdByUser.name` in place before mapping. Records are grouped by
- * their own org id and resolved with one query per distinct org; USER-owned
- * plans are left untouched.
- */
 function applySharedPlanCreatorOverrides(
-  plans: SharedPlanRecord[],
+  plans: SharedPlanSummaryRecord[],
 ): Promise<void> {
   return applyOrgNameOverridesByOwningOrg(
     plans,
@@ -495,11 +484,6 @@ function planUpdateData(
   };
 }
 
-/**
- * Persist only the pushed comment threads (no plan-content change) and return
- * the refreshed detail. Used when a sync arrives with an unchanged snapshot but
- * new/updated comment threads (comments are excluded from `snapshotHash`).
- */
 async function mergeCommentsOnly(
   user: CurrentCanopyApiUser,
   plan: SharedPlanRecord,
@@ -517,11 +501,6 @@ async function mergeCommentsOnly(
     throw new PlanServiceError(404, 'Plan not found');
   }
 
-  // Post-commit, best-effort: a comment-only push leaves plan content (and the
-  // snapshot hash) unchanged, so it skips the content-update paths that emit the
-  // live signal. The web review page still needs to refetch to show the new
-  // comment, so emit `plan.detail` here — this is the single choke point for
-  // both the create- and update-side comment-only short-circuits.
   await publishPlanDetailEvent(
     feedScopeFromOwner(plan),
     plan.externalId,
@@ -531,30 +510,15 @@ async function mergeCommentsOnly(
   return toSharedPlanDetail(refreshed, user, accessMode);
 }
 
-/**
- * Fail closed on a write against an already-stored plan whose team- or
- * org-owner row cannot be resolved, with the uniform 404.
- */
 async function requireResolvableStoredPlanOwner(
   plan: Parameters<typeof existingSharedResourceOwnerOrg>[0],
 ): Promise<void> {
   const ownerOrg = existingSharedResourceOwnerOrg(plan);
   if (ownerOrg.kind === 'unresolvable') {
-    // Fail CLOSED on a row we cannot classify, and keep the uniform 404 so the
-    // refusal is indistinguishable from an unreadable plan.
     throw new PlanServiceError(404, 'Plan not found');
   }
 }
 
-/**
- * Reject a plan share when its owning organization PROHIBITS the `plans`
- * scope. Private plans have no governing organization and are unaffected.
- *
- * Mirrors `assertIngestAllowedByOrgPolicy` in the telemetry service, including
- * its `telemetry_scope_prohibited` code, so the desktop client can recognize
- * the refusal through the same structured `serverCode` branch it already has
- * rather than needing a second, plan-specific one.
- */
 async function assertPlanSharingAllowedByOrgPolicy(
   organizationId: number | null,
 ): Promise<void> {
@@ -596,9 +560,6 @@ export async function createSharedPlan(
     if (!canReadSharedResource(user, existing)) {
       throw new PlanServiceError(404, 'Plan not found');
     }
-    // `private` is a storage value, not an audience: a private-only plan is
-    // hidden from everyone else, so the author's first real share (to a team
-    // or organization) moves it to that owner instead of staying private.
     if (
       existing.ownerType === 'USER' &&
       (request.shareScope === 'team' || request.shareScope === 'organization')
@@ -606,8 +567,6 @@ export async function createSharedPlan(
       return promotePrivateSharedPlan(user, existing, request, snapshot);
     }
     if (existing.snapshotHash === snapshot.snapshotHash) {
-      // Plan content is unchanged, but comments (excluded from the snapshot
-      // hash) may still need merging.
       if (request.commentThreads && request.commentThreads.length > 0) {
         if (!canMutateSharedResource(user, existing)) {
           throw new PlanServiceError(
@@ -677,16 +636,11 @@ export async function createSharedPlan(
       return next;
     });
 
-    // Post-commit, best-effort: re-pushing changed content for an
-    // already-shared plan is a `plan_updated` for the feed (owner scope is fixed
-    // at first share, so derive it from the existing row). No-op for USER scope.
     await publishFeedItemForSharedPlan(
       feedScopeFromOwner(existing),
       existing.id,
       'plan_updated',
     );
-    // Live `plan.detail` signal so an open web review page (including a
-    // private-plan owner) refetches when the owner's desktop pushes new content.
     await publishPlanDetailEvent(
       feedScopeFromOwner(existing),
       existing.externalId,
@@ -751,8 +705,6 @@ export async function createSharedPlan(
     return created;
   });
 
-  // Post-commit, best-effort: a brand-new shared plan emits `plan_shared` to the
-  // team/org feed. No-op for USER-private scope; never throws.
   await publishFeedItemForSharedPlan(
     feedScopeFromOwner(ownerData),
     plan.id,
@@ -767,12 +719,6 @@ export async function createSharedPlan(
   return toSharedPlanDetail(plan, user);
 }
 
-/**
- * Move a private-only plan to the team or organization the author just
- * shared it with. The owner goes through the same create chokepoint as a new
- * share (publish permission, target membership, org capability), and changed
- * content is saved as a new revision in the same write.
- */
 async function promotePrivateSharedPlan(
   user: CurrentCanopyApiUser,
   existing: SharedPlanRecord,
@@ -791,8 +737,6 @@ async function promotePrivateSharedPlan(
   const contentChanged = existing.snapshotHash !== snapshot.snapshotHash;
 
   const promoted = await prisma.$transaction(async (tx) => {
-    // `ownerType: 'USER'` also fences a concurrent promotion: only the first
-    // move off the private owner wins, even when content is unchanged.
     const write = await tx.sharedPlan.updateMany({
       where: {
         id: existing.id,
@@ -848,7 +792,6 @@ async function promotePrivateSharedPlan(
     return next;
   });
 
-  // To everyone in the new audience this is a newly shared plan.
   await publishFeedItemForSharedPlan(
     feedScopeFromOwner(ownerData),
     promoted.id,
@@ -863,30 +806,14 @@ async function promotePrivateSharedPlan(
   return toSharedPlanDetail(promoted, user);
 }
 
-/** Maximum number of a member's shared plans returned in one page. */
 const MAX_MEMBER_SHARED_PLANS = 50;
-/** Default page size for a member's shared plans. */
 const DEFAULT_MEMBER_SHARED_PLANS = 10;
 
-/** A single page of a member's shared plans plus the keyset cursor for the next. */
 export interface MemberSharedPlansPage {
   items: SharedPlanSummary[];
   nextCursor: string | null;
 }
 
-/**
- * List the TEAM/ORGANIZATION-shared plans authored by `memberExternalId` and
- * scoped to the org identified by `orgExternalId`. The viewer (`user`) is
- * authorized as an org member first via `requireMembership`; non-members and the
- * subject's non-membership both resolve to a 404 `TeamServiceError`, so neither
- * is leaked. Private (USER-owned) plans are never returned, and team-owned plans
- * are constrained to teams belonging to both this org and the viewer to prevent
- * cross-org or cross-team leakage.
- *
- * Paged via a keyset cursor on `(updatedAt desc, externalId desc)`. A
- * malformed/absent cursor yields the first page; `nextCursor` is non-null only
- * when more rows remain.
- */
 export async function listSharedPlansByMember(
   user: CurrentCanopyApiUser,
   orgExternalId: string,
@@ -975,7 +902,8 @@ export async function listSharedPlansByMember(
           : []),
       ],
     },
-    include: SHARED_PLAN_INCLUDE,
+    include: SHARED_PLAN_SUMMARY_INCLUDE,
+    omit: { content: true, diagrams: true },
     orderBy: [{ updatedAt: 'desc' }, { externalId: 'desc' }],
     take: limit + 1,
   });
@@ -1013,17 +941,6 @@ export interface ReadableSharedPlansPage {
   nextCursor: string | null;
 }
 
-/**
- * Lists plans owned by `organizationId` that `getSharedPlan` would allow this
- * user to read. Organization-owned plans require current organization
- * membership; team-owned plans require membership in a team belonging to the
- * requested organization.
- *
- * The same owner predicates used by `canReadSharedResource` are applied in the
- * database query before its stable `(updatedAt desc, externalId desc)` keyset
- * page. A final policy check keeps the list aligned with `getSharedPlan` even
- * if a legacy or malformed row violates the owner-scope predicates.
- */
 export async function listReadableSharedPlans(
   user: CurrentCanopyApiUser,
   organizationId: number,
@@ -1144,9 +1061,6 @@ export async function listReadableSharedPlans(
   };
 }
 
-/**
- * Lightweight columns for implemented-plan summary rows.
- */
 const APPROVED_PLAN_SUMMARY_SELECT = {
   externalId: true,
   title: true,
@@ -1156,11 +1070,6 @@ const APPROVED_PLAN_SUMMARY_SELECT = {
   updatedAt: true,
 } as const;
 
-/**
- * Columns of a telemetry `Plan` needed to authorize a viewer, render the
- * read-only approved-plan view, and rebuild the AAD for body decryption. The
- * owner-scope columns are exactly the AAD inputs frozen at ingest time.
- */
 const APPROVED_PLAN_DETAIL_SELECT = {
   ...APPROVED_PLAN_SUMMARY_SELECT,
   encryptedBody: true,
@@ -1171,8 +1080,6 @@ const APPROVED_PLAN_DETAIL_SELECT = {
   ownerUserId: true,
   ownerOrganizationTeamId: true,
   ownerOrganizationId: true,
-  // The team's owning org id, so a TEAM-owned approved plan keys its creator's
-  // org-scoped profile override to the right org.
   ownerOrganizationTeam: { select: { organizationId: true } },
 } as const;
 
@@ -1201,12 +1108,6 @@ function toApprovedPlanSummary(
   };
 }
 
-/**
- * Decrypt an approved plan's stored body. Returns the empty string when no body
- * was synced or decryption fails (e.g. missing key version) — a non-decryptable
- * body must never surface as an error to the viewer, who simply sees a
- * "no content" state. Decrypt failures are logged for operators.
- */
 function decryptApprovedPlanBody(
   plan: ApprovedPlanDetailRecord,
   env: TelemetryEnv,
@@ -1225,14 +1126,6 @@ function decryptApprovedPlanBody(
   }
 }
 
-/**
- * Read a single approved (telemetry) `Plan` for `user`, decrypting its body.
- * The viewer is authorized against the plan's frozen owner scope exactly like
- * `getSharedPlan`: USER-private plans are owner-only, while TEAM/ORG plans are
- * readable by members (via `organizationTeamIds` / `organizationIds`). Unknown
- * or forbidden plans both resolve to a 404 `PlanServiceError`, so existence is
- * never leaked.
- */
 export async function getApprovedPlanForViewer(
   user: CurrentCanopyApiUser,
   planExternalId: string,
@@ -1254,9 +1147,6 @@ export async function getApprovedPlanForViewer(
     throw new PlanServiceError(404, 'Plan not found');
   }
 
-  // Overlay the org-scoped profile override on the author name **and** avatar
-  // when the plan is owned by a single org (ORG directly, or the team's owning
-  // org). USER-owned approved plans keep the author's real global identity.
   const author = await applyApprovedPlanAuthorOverride(plan);
 
   return {
@@ -1266,12 +1156,6 @@ export async function getApprovedPlanForViewer(
   };
 }
 
-/**
- * Resolve the effective (override-applied) author identity for an approved plan
- * detail. Applies the owning org's per-member override to both name and image;
- * returns the author's global identity unchanged for USER-owned plans or when
- * the member has no override.
- */
 async function applyApprovedPlanAuthorOverride(
   plan: ApprovedPlanDetailRecord,
 ): Promise<ApprovedPlanAuthor> {
@@ -1296,33 +1180,17 @@ async function applyApprovedPlanAuthorOverride(
     current,
     overrides.get(plan.createdByUserId),
   );
-  // The byline name is contractually non-null; an override never clears a
-  // member's name below their real global value, so fall back defensively.
   return { name: effective.name ?? globalName, image: effective.image };
 }
 
-/** Maximum number of a member's approved plans returned in one page. */
 const MAX_MEMBER_APPROVED_PLANS = 50;
-/** Default page size for a member's approved plans. */
 const DEFAULT_MEMBER_APPROVED_PLANS = 10;
 
-/** A single page of a member's approved plans plus the cursor for the next. */
 export interface MemberApprovedPlansPage {
   items: ApprovedPlanSummary[];
   nextCursor: string | null;
 }
 
-/**
- * List the TEAM/ORGANIZATION-scoped approved (telemetry) plans authored by
- * `memberExternalId` within the org identified by `orgExternalId`, restricted to
- * plans whose implementation has started. Authorization mirrors
- * `listSharedPlansByMember`: the viewer is an org member (`requireMembership`),
- * team-owned plans are constrained to teams visible to the viewer, and
- * private (USER-owned) plans are never returned. Summaries only — bodies are
- * decrypted on demand via `getApprovedPlanForViewer`.
- *
- * Paged via a keyset cursor on `(implementationStartedAt desc, externalId desc)`.
- */
 export async function listApprovedPlansByMember(
   user: CurrentCanopyApiUser,
   orgExternalId: string,
@@ -1413,7 +1281,6 @@ export async function getSharedPlan(
   return toSharedPlanDetail(plan, user, accessMode);
 }
 
-/** Canonical comment identities for a reader already authorized on the parent. */
 export async function listSharedPlanCommentIdentities(
   user: CurrentCanopyApiUser,
   planId: string,
@@ -1435,12 +1302,6 @@ export async function listSharedPlanCommentIdentities(
   });
 }
 
-/**
- * Load the raw `SharedPlanRecord` (owner columns included) for a viewer with
- * read access, throwing `PlanServiceError(404)` for unknown/forbidden plans so
- * existence is never leaked. Used by the realtime stream routes, which need the
- * owner columns to derive the `TelemetryRollupScope` for `streamRealtime`.
- */
 export async function loadReadableSharedPlanRecord(
   user: CurrentCanopyApiUser,
   planId: string,
@@ -1465,12 +1326,6 @@ type SharedPlanOwner = Prisma.SharedPlanGetPayload<{
   select: typeof SHARED_PLAN_OWNER_SELECT;
 }>;
 
-/**
- * The owner columns of a plan the viewer can still read, for a plan stream's
- * recheck (CAN-9502): the access check without the plan content or comments.
- * Unknown and forbidden plans throw `PlanServiceError(404)`, as
- * {@link loadReadableSharedPlanRecord} does.
- */
 export async function loadReadableSharedPlanOwner(
   user: CurrentCanopyApiUser,
   planId: string,
@@ -1505,8 +1360,6 @@ export async function updateSharedPlan(
     );
   }
 
-  // This write reuses the plan's stored owner; a corrupt owner row fails
-  // closed with the uniform 404.
   const ownerOrg = existingSharedResourceOwnerOrg(plan);
   if (ownerOrg.kind === 'unresolvable') {
     throw new PlanServiceError(404, 'Plan not found');
@@ -1522,8 +1375,6 @@ export async function updateSharedPlan(
 
   const snapshot = buildSharedPlanRevisionSnapshot(request);
   if (snapshot.snapshotHash === plan.snapshotHash) {
-    // Plan content is unchanged, but comments (excluded from the snapshot
-    // hash) may still need merging.
     if (request.commentThreads && request.commentThreads.length > 0) {
       return mergeCommentsOnly(user, plan, request.commentThreads, accessMode);
     }
@@ -1582,9 +1433,6 @@ export async function updateSharedPlan(
     return next;
   });
 
-  // Post-commit, best-effort: a content change to an already-shared plan emits
-  // `plan_updated` (comment-only / no-op updates returned earlier and never
-  // reach here). Owner scope is fixed at share time, so derive it from `plan`.
   await publishFeedItemForSharedPlan(
     feedScopeFromOwner(plan),
     plan.id,
@@ -1599,7 +1447,6 @@ export async function updateSharedPlan(
   return toSharedPlanDetail(updated, user, accessMode);
 }
 
-/** A shared plan as it was when `deleteSharedPlanRecord` removed it. */
 export interface DeletedSharedPlan {
   externalId: string;
   clientLocalPlanId: string;
@@ -1607,27 +1454,11 @@ export interface DeletedSharedPlan {
   remoteRevisionNumber: number;
   snapshotHash: string;
   ownerType: SharedPlanRecord['ownerType'];
-  /** The team or organization `externalId`; null for a private plan. */
   audienceExternalId: string | null;
   createdAt: Date;
   updatedAt: Date;
 }
 
-/**
- * Stop sharing a plan (CAN-5904): hard-delete the `SharedPlan` row. Its
- * revisions, comment threads and any profile artifact that publishes it go
- * with it by cascade, and the `plan_shared` / `plan_updated` feed cards are
- * derived from the live row, so they drop on the next feed query. Sharing the
- * plan again creates a new row with a new `externalId`.
- *
- * Creator-only, as `deleteSharedRun` is: missing and someone else's plans
- * answer the same 404, so existence never leaks. Read access is not
- * required, so a creator who left the plan's team or organization can still
- * stop sharing it, and the owner's org is not rechecked.
- * `expectedRemoteRevisionNumber`, when given, must match the stored revision
- * (409 otherwise); the desktop REST path passes none, so a stale local
- * revision never blocks an unshare.
- */
 export async function deleteSharedPlanRecord(
   user: CurrentCanopyApiUser,
   planId: string,
@@ -1649,14 +1480,11 @@ export async function deleteSharedPlanRecord(
     },
   });
   if (deleted.count !== 1) {
-    // A concurrent delete removed it, or a concurrent update moved its revision.
     throw expected === undefined
       ? new PlanServiceError(404, 'Plan not found')
       : new PlanServiceError(409, 'Plan has changed since it was loaded');
   }
 
-  // Post-commit, best-effort (the publisher swallows its own errors): open
-  // viewers refetch, get 404 and lose access right away.
   await publishPlanDetailEvent(
     feedScopeFromOwner(plan),
     plan.externalId,
@@ -1681,7 +1509,6 @@ export async function deleteSharedPlanRecord(
   };
 }
 
-/** `deleteSharedPlanRecord` for the REST route: answers `{ unshared: true }`. */
 export async function deleteSharedPlan(
   user: CurrentCanopyApiUser,
   planId: string,

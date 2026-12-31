@@ -6,7 +6,6 @@ interface MarketplaceReceiptLeg {
   readonly client: CanopyClient | null;
 }
 
-/** Only the identical, still-live leg may record a receipt. */
 export function marketplaceReceiptDeviceId(
   current: MarketplaceReceiptLeg | null,
   submitted: MarketplaceReceiptLeg,
@@ -18,7 +17,6 @@ export function marketplaceReceiptDeviceId(
     : null;
 }
 
-/** Do not replace a snapshot another receipt has changed. */
 export function replaceReconciledMarketplaceOverlay<Overlay>(
   current: Overlay,
   reconciled: Overlay,

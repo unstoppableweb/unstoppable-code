@@ -1,9 +1,3 @@
-/**
- * A cloud chat's delegation cards with their current snapshots (CAN-6303).
- * A cloud transcript keeps each delegation's first card, the Delegate Task
- * call's answer, so views that read cards from messages (the background
- * tray, the Subagents tree) read the web core's current snapshot over it.
- */
 import { overlayManagedDelegationSnapshot } from '@canopy/ui-app';
 import {
   isAgentDelegationCardData,
@@ -19,7 +13,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** The ids of the delegates the messages' cards name, once each, in one string. */
 export function managedDelegationIdsKey(
   messages: readonly { readonly parts?: unknown }[],
 ): string {
@@ -39,7 +32,6 @@ export function managedDelegationIdsKey(
   return Array.from(ids).join('\n');
 }
 
-/** A delegation card part's card and its data, or null for another part. */
 function delegationCardPart(part: unknown): {
   readonly card: AgentDelegationCardData;
   readonly data: Record<string, unknown>;
@@ -50,7 +42,6 @@ function delegationCardPart(part: unknown): {
   return isAgentDelegationCardData(card) ? { card, data: part.data } : null;
 }
 
-/** A card's steps as the tray reads them: each tool call's id, name and input size. */
 function stepsSignature(data: Record<string, unknown>): unknown[] {
   if (!Array.isArray(data.subBlocks)) return [];
   return data.subBlocks.map((sub: unknown) => {
@@ -67,12 +58,6 @@ function stepsSignature(data: Record<string, unknown>): unknown[] {
   });
 }
 
-/**
- * What the background tray reads from the messages' delegation cards, in one
- * string: each whole card (its prompt, fixed for a delegation, by length) and
- * its steps. A streamed token changes none of it, so a live transcript's view
- * re-reads the cards only when one appears or changes (CAN-6788).
- */
 export function delegationCardsSignature(
   messages: readonly RemoteControlChatMessage[],
 ): string {
@@ -93,11 +78,6 @@ export function delegationCardsSignature(
   return keys.join('\n');
 }
 
-/**
- * The messages' delegation cards alone: each message that has one, with
- * only its card parts, so a view can add a live turn's delegates to a
- * snapshot that doesn't have that turn yet (CAN-6788).
- */
 export function delegationCardMessages(
   messages: readonly RemoteControlChatMessage[],
 ): readonly RemoteControlChatMessage[] {
@@ -112,7 +92,6 @@ export function delegationCardMessages(
   return cards;
 }
 
-/** A card part's data with its current snapshot; undefined when unchanged. */
 function currentCardData(
   data: unknown,
   snapshots: ReadonlyMap<string, AgentDelegationSnapshot>,
@@ -127,10 +106,6 @@ function currentCardData(
   };
 }
 
-/**
- * The messages with each card's current snapshot, for views that read cards
- * from messages (the background tray). The same array when no card changed.
- */
 export function withCurrentDelegations(
   messages: readonly RemoteControlChatMessage[],
   snapshots: ReadonlyMap<string, AgentDelegationSnapshot>,
@@ -153,7 +128,6 @@ export function withCurrentDelegations(
   return changed ? next : messages;
 }
 
-/** As `withCurrentDelegations`, for the shell's message views (the tree). */
 export function withCurrentDelegationViews<
   View extends { readonly parts?: unknown },
 >(

@@ -1,7 +1,5 @@
 import { z } from 'zod';
 
-// One primary PR owns checks, merges and hooks. The remaining rows are
-// read-only links for the same repository and head branch.
 export const BRANCH_PR_LIMIT = 5;
 
 export const PullRequestActivityRowSchema = z
@@ -34,7 +32,6 @@ export interface PullRequestActivity {
   relatedPullRequests?: PullRequestActivityRow[];
 }
 
-/** Ignore unknown counts and malformed or repeated rows from older peers. */
 export function readPullRequestActivity(
   value: {
     additions?: unknown;

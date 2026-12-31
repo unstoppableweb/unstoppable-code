@@ -7,7 +7,6 @@ export type RequireAdminApiResult =
   | { ok: true; principal: AdminPrincipal }
   | { ok: false; response: Response };
 
-/** Universal transport-level guard for every `/api/admin/**` route. */
 export async function requireAdminApi(
   request: Request,
   options?: Parameters<typeof requireAdmin>[1],
@@ -22,12 +21,6 @@ export async function requireAdminApi(
   return auth;
 }
 
-/**
- * Guard for admin tools that operate UD's hosted service (notification
- * campaigns, cloud-run support), which have no meaning on a self-hosted
- * server (CAN-8123). Keeps the universal guard's 401 and 403, then answers
- * 404 under the self-host profile so the surface's existence is not leaked.
- */
 export async function requireHostedOperationsAdminApi(
   request: Request,
 ): Promise<RequireAdminApiResult> {
@@ -39,12 +32,6 @@ export async function requireHostedOperationsAdminApi(
   return auth;
 }
 
-/**
- * Restricts service-account management to human admins while preserving the
- * universal admin guard's authentication and authorization responses.
- *
- * `isServiceAccount` is populated by the API-auth backend.
- */
 export async function requireHumanAdminApi(
   request: Request,
 ): Promise<RequireAdminApiResult> {

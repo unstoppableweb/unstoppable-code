@@ -94,14 +94,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** The answer an agent step's final event carries, or null for any other event. */
 function agentAnswer(event: unknown): string | null {
   if (!isRecord(event)) return null;
-  // Claude stream-json ends a step with its result.
   if (event.type === 'result' && typeof event.result === 'string') {
     return event.result;
   }
-  // A completed Codex turn lists its agent messages; prefer the final answer.
   if (
     event.type !== 'turn.completed' ||
     !isRecord(event.turn) ||
@@ -122,12 +119,6 @@ function agentAnswer(event: unknown): string | null {
   return texts.length > 0 ? texts.join('\n\n') : null;
 }
 
-/**
- * Agent steps stream raw provider events, which carry account rate limits and
- * credit balances. Keep plain output and each step's final answer: drop every
- * other JSON event line and the cut-off fragment of one, where a step's tail
- * starts mid-line.
- */
 function plainOutput(value: string): string {
   return value
     .split('\n')
@@ -137,9 +128,7 @@ function plainOutput(value: string): string {
         let event: unknown = null;
         try {
           event = JSON.parse(text);
-        } catch {
-          // A cut-off or malformed event carries no answer.
-        }
+        } catch {}
         const answer = agentAnswer(event);
         return answer === null ? [] : [answer];
       }
@@ -201,7 +190,6 @@ function projectRun(
   };
 }
 
-/** Shared run details core for the legacy and host-selected tools. */
 async function pipelineRunGet(
   input: PipelineRunGetInput,
   context: ServerAuthorizedToolContext,
@@ -240,7 +228,6 @@ async function pipelineRunGet(
 
     const inactive = await requireActiveRemote(remote);
     if (inactive !== null) return inactive;
-    // `pipelines:get-worktree-execution`: the run, held to its worktree.
     const read = await readDirectHost(
       () => openDirectSession(remote),
       (session) =>

@@ -289,7 +289,6 @@ function listFailure(error: unknown) {
   return toolError('internal_error', 'Shared containers could not be loaded.');
 }
 
-/** Lists shared containers through the browser/account surface for the connection user. */
 export const workSharedContainersList = defineTool({
   name: TOOL_NAME,
   server: 'account',
@@ -479,7 +478,6 @@ export const workSharedContainersList = defineTool({
   },
 });
 
-/** Reads latest detail separately from the list and hides inaccessible resources. */
 export const workSharedContainerGet = defineTool({
   name: 'work_shared_container_get',
   server: 'account',
@@ -522,9 +520,6 @@ export const workSharedContainerGet = defineTool({
   shippingSlice: 'S7',
   input: detailInputSchema,
   output: detailOutputSchema,
-  // CAN-10121 retired whole-workspace shares, the only containers this read
-  // served; cloud chats were never readable here. The tool stays in the
-  // catalog so existing consent policies that name it keep validating.
   run: () =>
     Promise.resolve({
       ok: false,

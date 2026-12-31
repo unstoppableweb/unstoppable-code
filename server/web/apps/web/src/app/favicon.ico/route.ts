@@ -41,9 +41,6 @@ export const GET = publicRoute(
     const webIconPngUrl = await resolveWebIconPngUrl(request);
     if (webIconPngUrl instanceof Response) return webIconPngUrl;
 
-    // webIconPngUrl is a root-relative `/brand/...` path (see the brand asset
-    // schema), so the relative Location resolves against the request origin and
-    // avoids the proxy-mangled origin that an absolute new URL(...) would emit.
     return new Response(null, {
       status: 307,
       headers: {

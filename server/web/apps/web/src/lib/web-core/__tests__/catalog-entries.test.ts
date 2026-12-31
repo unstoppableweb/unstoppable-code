@@ -72,7 +72,6 @@ describe('web core catalog entries (CAN-6034)', () => {
         installed: false,
         members: [],
       },
-      // Google subscription chats run only on the desktop (CAN-6684).
       antigravity: {
         supported: false,
         enabled: true,

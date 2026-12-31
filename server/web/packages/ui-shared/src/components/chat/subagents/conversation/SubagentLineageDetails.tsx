@@ -23,7 +23,6 @@ export type SubagentLineageTarget =
 export interface SubagentLineageDetailsProps {
   readonly tree: SubagentTree;
   readonly node: SubagentNode;
-  /** Ancestors ordered from the root chat toward the selected node. */
   readonly ancestors: readonly SubagentNode[];
   readonly onOpenLineage: (target: SubagentLineageTarget) => void;
 }
@@ -68,7 +67,6 @@ function LineageButton({
   );
 }
 
-/** Root-down lineage, this task, its children and its siblings. */
 export function SubagentLineageDetails({
   tree,
   node,

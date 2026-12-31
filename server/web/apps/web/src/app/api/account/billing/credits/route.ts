@@ -9,8 +9,6 @@ import { getCurrentSessionUser } from '@/lib/session-user';
 export const GET = accountRoute(
   'billing/credits',
   async (request: Request): Promise<Response> => {
-    // Scoped exclusively to the authenticated session; a guest gets the
-    // signed-out 401. Billing mutations keep their own gates.
     const authResult = await getCurrentSessionUser(request);
     if (!authResult.ok) {
       return authResult.response;

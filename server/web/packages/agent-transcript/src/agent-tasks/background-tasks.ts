@@ -1,13 +1,3 @@
-/**
- * Agent task rows as the portable `BackgroundTask` the shared background
- * drawer and Activity section render (CAN-4050 part A; shared by the web and
- * desktop cloud chats since CAN-5976).
- *
- * A row is background work when Core says so: a `background_shell` (a Claude
- * `run_in_background` Bash or Monitor, a Codex background terminal), a
- * subagent with `background: true`, or a kind this build does not know yet
- * while it is live, so no live work is ever hidden (security B1).
- */
 import type {
   BackgroundTask,
   BackgroundTaskKind,
@@ -20,10 +10,6 @@ import {
 } from '@canopy/protocol/cloud-session';
 
 export interface AgentTaskBackgroundTaskOptions {
-  /**
-   * Whether the chat can stop `task` now (CAN-5205: the task's `stoppable`
-   * and the chat's `agentTaskStop` capability). Absent means no Stop.
-   */
   readonly canStop?: (task: AgentTaskRow) => boolean;
 }
 
@@ -35,11 +21,9 @@ const STOP_LINES: Record<AgentTaskStopReason, string> = {
   parent: 'Stopped with its parent agent',
   inactivity: 'Stopped because the chat was idle',
   budget: 'Stopped at the background work limit',
-  // Desktop's line for a task its chat session took down.
   session_ended: 'Stopped when the chat session ended',
 };
 
-/** Core's error code for a task stopped past the background task limit. */
 const TASK_LIMIT_ERROR = 'task_limit';
 const TASK_LIMIT_LINE = `Stopped because ${AGENT_TASK_MAX_CONCURRENT_BACKGROUND} background tasks were already running`;
 
@@ -110,7 +94,6 @@ function outputLines(tail: string | null): readonly string[] {
   return lines;
 }
 
-/** The portable task for one Core row, or null when it is not background work. */
 export function agentTaskBackgroundTask(
   task: AgentTaskRow,
   options: AgentTaskBackgroundTaskOptions = {},
@@ -145,7 +128,6 @@ export function agentTaskBackgroundTask(
   };
 }
 
-/** Every background task among `tasks`, newest change first. */
 export function agentTaskBackgroundTasks(
   tasks: Iterable<AgentTaskRow>,
   options: AgentTaskBackgroundTaskOptions = {},
@@ -161,7 +143,6 @@ export function agentTaskBackgroundTasks(
   );
 }
 
-/** Whether `task` is background work that still runs. */
 export function isLiveBackgroundTask(task: BackgroundTask): boolean {
   return !isSettled(task.status);
 }

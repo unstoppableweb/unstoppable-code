@@ -7,18 +7,6 @@ import { startSlackLinkHandoff } from '@/lib/slack/link/http';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-/**
- * Two entries to Account → Integrations → Slack (CAN-7606). Not a public
- * path (`/slack` is an exact public entry), so a signed-out visitor goes
- * through `/login` with this path as `callbackURL` first.
- *
- * - The setup link the Slack bot sends: Integrations with the Slack section
- *   in its connect state; with `?change=1` (the bot's offline reply), with
- *   Change computer open on the link instead.
- * - The desktop's Connect Slack hand-off, `?intent=…`: straight to Slack's
- *   consent page where the server can start the link, else Integrations
- *   with the intent (see `lib/slack/link/handoff.ts`).
- */
 export const GET = publicRoute(
   'slack/connect',
   async (request: Request): Promise<Response> => {

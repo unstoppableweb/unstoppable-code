@@ -8,14 +8,6 @@ import { putSlackInterestProfile } from '@/lib/slack/interest-profiles';
 import type { WebCoreSession } from './connections';
 import { defineWebCoreOperation, refuse } from './operations';
 
-/**
- * `core.slack.interestProfile.put` (CAN-9803): the signed-in person's Slack
- * interest profile, from their computer. A desktop key only (desktop main is
- * the only caller), an active non-guest account, while this web server has
- * Slack configured. The dispatcher runs `available` on every call. The terms
- * are stored encrypted and never logged.
- */
-
 export const PUT_METHOD = 'core.slack.interestProfile.put';
 
 function available(session: WebCoreSession): boolean {

@@ -24,9 +24,6 @@ export function WebTerminalRuntime({
       dispose();
     };
   }, [client, accountKey, authGeneration]);
-  // Feeds the shared activity store (running dots, sidebar status). The feed
-  // follows the binding: every rebind resets the store and re-seeds it from
-  // `terminal.list`, which re-announces running commands.
   useEffect(subscribeTerminalActivityFeed, []);
   return null;
 }

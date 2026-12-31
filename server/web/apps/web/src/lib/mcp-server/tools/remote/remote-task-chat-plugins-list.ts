@@ -199,7 +199,6 @@ function asProviderType(
   return isRemoteControlChatAgentProviderType(value) ? value : undefined;
 }
 
-/** The chat's provider, from its live summary facts, as Portal derived it. */
 function providerTypeFromChat(
   chat: Readonly<Record<string, unknown>>,
 ): RemoteControlChatAgentProviderType | undefined {
@@ -236,9 +235,8 @@ function detailFromChat(
   kind: 'worktree' | 'standalone',
 ): { ok: true; detail: RemoteControlChatTabPluginSelections } | { ok: false } {
   if (!isRecord(chat)) return { ok: false };
+  if (chat.pluginSelectionsUnread === true) return { ok: false };
   if (chat.pluginSelectionsDetail === undefined) {
-    // Worktree summary contract: omitted means the tab has no selections.
-    // Standalone summary contract distinguishes absent (unknown) from [] (none).
     return kind === 'worktree'
       ? {
           ok: true,
@@ -371,7 +369,6 @@ export async function runConnectedTaskChatPluginsList(
   try {
     const inactive = await requireActiveRemote(remote);
     if (inactive !== null) return inactive;
-    // A live chat read: its summary facts carry the tab's selections.
     const loaded = await loadConnectedChat(
       context,
       remote,

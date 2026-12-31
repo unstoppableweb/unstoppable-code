@@ -1,13 +1,10 @@
 import type { JSX } from 'react';
 
 export interface PlanProvenanceProps {
-  /** The plan's source (`imported`, `claude`, `detected`, …). */
   readonly source: string | undefined;
-  /** Repo-relative file an imported plan was copied from. */
   readonly sourceFilePath: string | undefined;
 }
 
-/** Whether {@link PlanProvenance} renders for this plan. */
 export function hasPlanProvenance(
   source: string | undefined,
   sourceFilePath: string | undefined,
@@ -15,11 +12,6 @@ export function hasPlanProvenance(
   return source === 'imported' && (sourceFilePath ?? '').trim().length > 0;
 }
 
-/**
- * The "Imported · <path>" line on a plan card footer, naming the file an
- * imported plan was copied from. Long paths truncate; the full path is the
- * hover title. Renders nothing for other sources or a missing path.
- */
 export function PlanProvenance({
   source,
   sourceFilePath,

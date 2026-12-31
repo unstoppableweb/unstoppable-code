@@ -1,15 +1,5 @@
 'use client';
 
-/**
- * The web Portal's host for the shared Mod pane panel bridge
- * (`installClaudeModPanePanelSync`). A paired desktop's Claude chat opens a
- * Mod's panes as panels beside the chat, in the shared side group content
- * opened from chat uses, or in a new group to the chat's right, as desktop
- * places them. Layouts are keyed per Portal session
- * (`remoteControlPanelWorktreeKey`), and the focus rule reads what each chat's
- * Portal composer reports. The Portal mirrors the desktop's session, so it
- * only grants a pane's ask for the keyboard; the desktop refuses the rest.
- */
 import { useContext, useEffect } from 'react';
 import type { CanopyClient } from '@canopy/app-core';
 import {
@@ -41,16 +31,8 @@ function chatKey(chat: ClaudeModSurfaceChat): string {
   return [chat.projectId, chat.worktreeId, chat.chatId].join('\u0000');
 }
 
-/** Whether each mounted chat's composer holds something or runs a turn. */
 const composerBusy = new Map<string, boolean>();
 
-/**
- * Reports whether the person is busy in `chat`'s Portal composer: typed
- * text, a file reference, an attachment or a turn in flight. A chat whose
- * composer is not mounted, or is mounted behind another tab, counts as busy,
- * so a pane never takes the keyboard from the chat the person is in. Renders
- * nothing.
- */
 export function RemoteControlModComposerBusy({
   chat,
   busy,
@@ -77,7 +59,6 @@ function composerIsIdle(chat: ClaudeModSurfaceChat): boolean {
   );
 }
 
-/** Opens, or reveals, a pane's tab beside its chat's panel. */
 function openBesideChat(
   worktreeKey: string,
   chat: ClaudeModSurfaceChat,
@@ -102,7 +83,6 @@ function openBesideChat(
   );
   const layout = origin === null ? undefined : store.layouts[origin.layoutKey];
   if (origin === null || layout === undefined) return { status: 'failed' };
-  // From its chat: placed beside the conversation, never over it.
   const reusableGroupId = pickReusableChatSiblingGroupId(
     layout,
     origin.groupId,
@@ -150,13 +130,11 @@ function remoteControlModPaneHost(
     client,
     layoutKeyFor,
     chatFor: (ownerKey, chatId) => {
-      // Another session's layouts stay as they are.
       if (!ownerKey.startsWith(prefix)) return null;
       const scope = ownerKey.slice(prefix.length);
       const separator = scope.indexOf('/');
       if (separator === -1) return null;
       const projectId = scope.slice(0, separator);
-      // Cloud chats draw no Mod surface.
       return isCloudLocalId(projectId)
         ? null
         : {
@@ -175,12 +153,6 @@ function remoteControlModPaneHost(
   };
 }
 
-/**
- * Keeps a Portal session's Mod pane panels in step with its chats' Mod
- * rosters while the paired desktop relays the surface. Mounted by the shell
- * for the session's life, so a roster that changes while no panel grid is
- * shown (New Task, a workspace page) still opens and closes its panels.
- */
 export function useRemoteControlModPanePanelSync(sessionId: string): void {
   const client = useCanopyClient();
   const enabled = useCapabilities().claudeModSurface === true;

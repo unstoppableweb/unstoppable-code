@@ -11,11 +11,6 @@ export interface CalibrationObservation {
   query: string;
   kind: CalibrationKind;
   expectedFactIds: string[];
-  /**
-   * Retrieval candidates in production injection order, each carrying the
-   * score of the family being calibrated (rerankScore for tauRerank,
-   * vectorCosine for tauCosine; null when the candidate has no such score).
-   */
   candidates: CalibrationCandidate[];
 }
 
@@ -31,10 +26,6 @@ interface GateDecision {
   injectedFactIds: string[];
 }
 
-// Mirrors searchMemory's selection: every fact must individually clear tau on
-// its own score (candidates without a score in the calibrated family are never
-// eligible), the gate opens only when the top score also clears tau, and at
-// most MAX_INJECTED_FACTS eligible facts are injected.
 function decideGate(
   observation: CalibrationObservation,
   tau: number,
@@ -70,12 +61,6 @@ export function sweepCalibration(
         decision: decideGate(item, tau),
       }));
       const opened = decisions.filter(({ decision }) => decision.opened);
-      // Precision over the FULL injected set, not just the top fact:
-      // production injects up to MAX_INJECTED_FACTS per opened gate, so a tau
-      // that puts one expected fact first while dragging in marginal fillers
-      // must score worse than one that injects only expected facts. Each
-      // opened query contributes the expected fraction of its injection;
-      // an opened negative (empty expected set) contributes 0.
       const usefulness = opened.reduce((sum, { item, decision }) => {
         const expected = decision.injectedFactIds.filter((factId) =>
           item.expectedFactIds.includes(factId),
@@ -109,17 +94,12 @@ function buildTauGrid(
   );
 }
 
-/** Rerank-score tau grid: 0.30 → 0.60, step 0.01. */
 export const RERANK_TAU_GRID: readonly number[] = buildTauGrid(30, 60);
-/** Vector-cosine tau grid: 0.40 → 0.75, step 0.01. */
 export const COSINE_TAU_GRID: readonly number[] = buildTauGrid(40, 75);
 
 export interface CalibrationTauOptions {
-  /** Minimum opened-gate count a qualifying point must carry. Default 10. */
   minOpened?: number;
-  /** Inclusive lower bound of the acceptable tau window. Default 0.3. */
   minTau?: number;
-  /** Inclusive upper bound of the acceptable tau window. Default 0.6. */
   maxTau?: number;
 }
 
@@ -135,16 +115,6 @@ function formatTau(value: number): string {
   return value.toFixed(2);
 }
 
-/**
- * Phase 0 feasibility guard (CAN-1968): the smallest tau meeting the existing
- * precision/silence floors is selected only when it is also statistically and
- * operationally plausible — enough opened gates behind the estimate and a tau
- * inside the sane operating window. Yesterday's failure mode was a curve whose
- * only qualifying points opened on 3 queries: the old selector shipped
- * tau=0.86 off pure noise. Infeasible curves now return a null tau plus a
- * reason naming the constraint that was unsatisfiable at the best candidate
- * point, so the calibrate script reports instead of silently persisting.
- */
 export function selectCalibrationTau(
   curve: SweepPoint[],
   options?: CalibrationTauOptions,
@@ -169,9 +139,6 @@ export function selectCalibrationTau(
   }
 
   if (quality.length > 0) {
-    // Precision/silence are satisfiable somewhere; name whichever of the two
-    // added constraints blocked every qualifying point, starting with sample
-    // size because a low-opened tau is untrustworthy wherever it sits.
     const openedOk = quality.filter((point) => point.opened >= minOpened);
     if (openedOk.length === 0) {
       const best = quality.reduce((max, point) =>
@@ -192,8 +159,6 @@ export function selectCalibrationTau(
     };
   }
 
-  // No point satisfies precision AND silence. Diagnose over the usable range
-  // (tau <= maxTau): silence first, then precision at the best silent point.
   const usable = curve.filter((point) => point.tau <= maxTau);
   if (usable.length === 0) {
     return { tau: null, reason: 'infeasible: empty calibration curve' };

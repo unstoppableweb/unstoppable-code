@@ -1,6 +1,5 @@
 import type { CanopyOrgEnforcedSettings } from '@canopy/protocol';
 
-// Accept up to 10 s of cross-replica policy staleness; the LLM proxy still enforces spend per call.
 const TTL_MS = 10_000;
 const snapshots = new Map<
   number,
@@ -32,7 +31,6 @@ export function loadModelPolicyForUser(
     if (value.expiresAtMs <= now) snapshots.delete(key);
   }
   const pending = load().then((settings) => {
-    // An invalidation also detaches old reads so they cannot refill the cache.
     if (inFlight.get(userId) === pending) {
       snapshots.set(userId, { settings, expiresAtMs: Date.now() + TTL_MS });
     }

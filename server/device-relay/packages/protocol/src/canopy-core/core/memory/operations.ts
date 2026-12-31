@@ -29,16 +29,9 @@ export const MEMORY_GRANTS = {
 
 const ID = z.string().min(1).max(512);
 
-/**
- * Whose memory: the user's own, the calling chat's project, or the calling
- * Bot's own memory. The Bot always comes from the calling chat, never from a
- * field of the request; only the desktop serves `bot`, and the web core
- * refuses it (BOTS-25).
- */
 export const MemoryScopeKindSchema = z.enum(['user', 'workspace', 'bot']);
 export type MemoryScopeKind = z.output<typeof MemoryScopeKindSchema>;
 
-/** Chat learning writes only user or project memory, never a Bot's. */
 export const ChatLearningMemorySchema = z.enum(['user', 'workspace']);
 export type ChatLearningMemory = z.output<typeof ChatLearningMemorySchema>;
 
@@ -59,16 +52,13 @@ export type MemoryChatsLearnResult = z.output<
   typeof MemoryChatsLearnResultSchema
 >;
 
-/** The calling chat's place; the core resolves the project's memory policy from it. */
 const CallerScopeSchema = CanopyWorkspaceScopeSchema;
 
-/** A live memory file or an archived note/import key returned by search. */
 const FileKeySchema = z.string().min(1).max(512);
 
-/** Revision 2 (CAN-9910, core-daemon only): the account whose replica serves. */
 const ReplicaAccountIdSchema = z
   .stringFormat(
-    'uuid', // lower case only, as MemoryAccountIdSchema, JSON-visible
+    'uuid',
     /^([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/,
   )
   .optional();
@@ -76,7 +66,6 @@ const ReplicaAccountIdSchema = z
 export const MemoryEntryAppendParamsSchema = z.strictObject({
   scope: CallerScopeSchema,
   memory: MemoryScopeKindSchema,
-  /** The agent note limit: SaveMemory's 2,000 characters. */
   content: z.string().min(1).max(2000),
   source: z.strictObject({
     provider: z.string().min(1).max(128),
@@ -95,10 +84,8 @@ export const MemoryEntryAppendResultSchema = z.strictObject({
   fileKey: FileKeySchema,
 });
 
-/** Revision 2 (CAN-9910): the memory tools take `replicaAccountId`. */
 export const CORE_MEMORY_TOOLS_REPLICA_SCHEMA_REVISION = 2;
 
-// Revision 2 adds bounded cloud continuation; v1 desktop calls are unchanged.
 export const MEMORY_READ_SCHEMA_REVISION = 2;
 const MemoryPageSchema = z.strictObject({
   nextCursor: z.string().max(4096).nullable(),
@@ -119,11 +106,6 @@ export const MemorySearchResultSchema = z.strictObject({
   hits: z.array(
     z.strictObject({
       memory: MemoryScopeKindSchema,
-      /**
-       * The project a `workspace` hit came from when it is not the calling
-       * chat's own: a project the calling Bot is pinned to (BOTS-25 phase 03,
-       * D29). Read it back with `core.memory.entry.get` and this `projectId`.
-       */
       projectId: ID.optional(),
       fileKey: FileKeySchema,
       heading: z.string().nullable(),
@@ -136,11 +118,6 @@ export type MemorySearchResult = z.output<typeof MemorySearchResultSchema>;
 export const MemoryEntryGetParamsSchema = z.strictObject({
   scope: CallerScopeSchema,
   memory: MemoryScopeKindSchema,
-  /**
-   * Another project's memory to read, with `memory: workspace`: only a project
-   * the calling Bot is pinned to now, read-only (BOTS-25 phase 03, D29). Only
-   * the desktop serves it; the web core refuses it.
-   */
   projectId: ID.optional(),
   fileKey: FileKeySchema,
   cursor: z.string().min(1).max(4096).optional(),
@@ -157,12 +134,6 @@ export const MemoryEntryGetResultSchema = z.strictObject({
 
 export type MemoryEntryGetResult = z.output<typeof MemoryEntryGetResultSchema>;
 
-/**
- * The memory scopes beyond user and project memory that the person can browse
- * on this computer: each Bot's memory while the `bots` experiment is on, none
- * while it is off (BOTS-25 phase 03). Bot IDs only; names come from the Bot
- * identity directory.
- */
 export const MemoryScopesListParamsSchema = z.strictObject({
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
@@ -174,7 +145,6 @@ export type MemoryScopesListResult = z.output<
   typeof MemoryScopesListResultSchema
 >;
 
-/** Agent history access always names the calling chat, never a search target. */
 const ChatHistoryCallerScopeSchema = CanopyWorkspaceScopeSchema.extend({
   workspaceId: ID,
   worktreeId: ID,
@@ -188,7 +158,6 @@ export const MemoryChatSearchParamsSchema = z.strictObject({
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
 
-// Revision 2 adds cloud coverage and exact message provenance; desktop v1 is unchanged.
 export const MEMORY_CHAT_READ_SCHEMA_REVISION = 2;
 const MemoryChatSourceSchema = z.strictObject({
   kind: z.literal('cloud'),
@@ -241,7 +210,6 @@ export type MemoryChatExcerptResult = z.output<
   typeof MemoryChatExcerptResultSchema
 >;
 
-/** Refusals every memory operation shares; their messages are the tools' text. */
 const POLICY_CODES = [
   'core.memory.disabled',
   'core.memory.policyUnavailable',
@@ -255,9 +223,6 @@ const BASE = {
   placement: 'core-only',
 } as const;
 
-// Desktop and core-daemon serve the memory tools over local memory (CAN-5993,
-// CAN-9910 M1b). Web core additionally serves search and entry.get with
-// revision-2 pagination (CAN-6464). They stay outside the shared registries.
 export const CORE_MEMORY_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
   'core.memory.chats.search': defineCanopyQuery({
     ...BASE,
@@ -297,8 +262,6 @@ export const CORE_MEMORY_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
       'core.memory.entry.notFound',
     ]),
   }),
-  // Desktop only, for the memory Explorer; not agent-facing. The web core
-  // answers capability_unavailable (BOTS-25 phase 03).
   'core.memory.scopes.list': defineCanopyQuery({
     ...BASE,
     idempotency: 'inherent',
@@ -341,11 +304,6 @@ const MemoryScopeEventsTargetSchema = z.discriminatedUnion('scope', [
   z.strictObject({ scope: z.literal('bot'), botId: BotIdSchema }),
 ]);
 
-/**
- * Subscribe to change notifications for one local memory scope.
- * Emits a debounced `changed` item whenever an internal daemon write or an
- * external filesystem edit touches the scope directory.
- */
 export const MemoryScopeEventsParamsSchema = z.strictObject({
   target: MemoryScopeEventsTargetSchema,
   cursor: CanopyStreamCursorSchema.nullable().optional(),
@@ -383,11 +341,6 @@ export const MemoryScopeEventsEndSchema = CanopyStreamEndSchema.extend({
 });
 export type MemoryScopeEventsEnd = z.output<typeof MemoryScopeEventsEndSchema>;
 
-/**
- * Desktop-only scope change stream served by the core daemon (CAN-9910 M1b);
- * replaces main's in-process `local-memory:watch` / `unwatch` / `changed`
- * filesystem watcher loop on selected hosts.
- */
 export const CORE_MEMORY_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
   'core',
   {

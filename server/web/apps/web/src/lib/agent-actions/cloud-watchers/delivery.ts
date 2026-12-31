@@ -32,7 +32,6 @@ import {
   CLOUD_SCHEDULED_WAKEUP_TRIGGER,
 } from './service';
 
-/** How the watched chat's turn ended, as the fired payload reports it. */
 export type CloudAgentWatcherOutcome =
   | 'completed'
   | 'failed'
@@ -53,68 +52,42 @@ export interface CloudAgentWatcherFiredEvent {
   readonly finalMessageTruncated?: true;
 }
 
-/** How a watched cloud run paused or ended, as a pipeline watcher reports it. */
 export interface CloudPipelineWatcherFiredEvent {
   readonly scope: 'global';
   readonly executionId: string;
   readonly pipelineId: string;
   readonly pipelineName: string;
-  /**
-   * The run's terminal status; `paused` when it paused, which leaves the
-   * watcher armed (CAN-6391); or `unavailable` when it can no longer be
-   * read (its record is gone, or its owner no longer reaches it).
-   */
   readonly status:
     | 'paused'
     | 'success'
     | 'failure'
     | 'cancelled'
     | 'unavailable';
-  /** A paused run's checkpoints a resume may answer. */
   readonly pendingPauseCount?: number;
-  /**
-   * The pause reported (`cloudRunPauseKey`), kept on the stored event so
-   * the watcher records it once delivered; never part of the notification.
-   */
   readonly pauseKey?: string;
   readonly error?: string;
-  /** The error was cut to fit the notification. */
   readonly errorTruncated?: true;
   readonly completedAt?: string;
   readonly receivedAt: string;
 }
 
-/** A chat that started in a new-chat watcher's scope (CAN-6310). */
 export interface CloudProjectChatStartedEvent {
   readonly scope: 'project';
   readonly kind: 'started';
   readonly projectId: string;
-  /** The task the chat belongs to: its root chat's id. */
   readonly taskId: string;
   readonly chatId: string;
-  /**
-   * The project, or task, the watcher watched when it fired. Stored with the
-   * event, so every delivery of one arm names the same scope, even after a
-   * combine moves the task to another project.
-   */
   readonly watched: { readonly projectId: string; readonly taskId?: string };
   readonly receivedAt: string;
 }
 
-/** A scheduled wakeup that came due (CAN-6311). */
 export interface CloudScheduledWakeupFiredEvent {
   readonly kind: 'wakeup';
   readonly delaySeconds: number;
-  /** When it was due. */
   readonly scheduledFor: string;
   readonly receivedAt: string;
 }
 
-/**
- * What a watcher fired on: a chat's turn, by the trigger it was armed with,
- * a chat starting in a project (CAN-6310), a cloud run (CAN-6339), or a
- * scheduled wakeup coming due (CAN-6311).
- */
 export type CloudAgentWatcherFired =
   | {
       readonly trigger:
@@ -136,7 +109,6 @@ export type CloudAgentWatcherFired =
       readonly event: CloudScheduledWakeupFiredEvent;
     };
 
-/** The follow-up a fired run watcher carries when none was configured. */
 const PIPELINE_WATCHER_DEFAULT_FOLLOW_UP_INSTRUCTION =
   'Review the workflow run outcome';
 
@@ -147,18 +119,10 @@ export interface CloudAgentWatcherDeliveryInput {
   readonly label: string;
   readonly followUpInstruction: string | null;
   readonly fired: CloudAgentWatcherFired;
-  /** Deliveries already attempted for this watcher. */
   readonly attempts: number;
-  /** The arm this delivery belongs to; a re-armed watcher posts anew. */
   readonly armGeneration: number;
-  /** Notifications that left the watcher armed before this one. */
   readonly deliveryCount: number;
-  /**
-   * An earlier claim stopped after the watcher fired, so it may have posted
-   * this delivery already.
-   */
   readonly resumed?: boolean;
-  /** Bounds the post; nothing is sent once it has aborted. */
   readonly signal?: AbortSignal;
 }
 
@@ -168,7 +132,6 @@ export interface CloudAgentWatcherDeliveryReceipt {
   readonly queued: boolean;
 }
 
-/** A delivery that no retry can complete. */
 export class CloudAgentWatcherDeliveryError extends Error {
   constructor(
     message: string,
@@ -181,11 +144,6 @@ export class CloudAgentWatcherDeliveryError extends Error {
 
 export { watcherDeliveryRequestId } from './delivery-request-id';
 
-/**
- * The longest prefix of `text` whose rendering fits the hidden-context bound,
- * by binary search (a longer prefix never renders shorter). Undefined when
- * not even the empty prefix fits. A prefix never ends inside a surrogate pair.
- */
 function longestFittingPrefix(
   text: string,
   render: (prefix: string) => AgentWatcherFiredMessage,
@@ -211,14 +169,6 @@ function longestFittingPrefix(
   return render(prefix(low));
 }
 
-/**
- * The message a fired cloud watcher posts: the visible notice desktop shows,
- * and the instruction block the model reads, which rides the turn as hidden
- * context. The block fits Core's bound on one context item: the watched
- * agent's report is cut first, then the follow-up instruction, each marked
- * truncated. It is a function of the stored event alone, so every delivery
- * attempt of one arm sends the same bytes.
- */
 export function cloudAgentWatcherFiredMessage(
   input: Pick<
     CloudAgentWatcherDeliveryInput,
@@ -233,7 +183,6 @@ export function cloudAgentWatcherFiredMessage(
     return cloudNewChatWatcherFiredMessage(input, fired, brand);
   if (fired.trigger === CLOUD_SCHEDULED_WAKEUP_TRIGGER)
     return cloudWakeupFiredMessage(input, fired.event, brand);
-  // A watcher armed by canonical project ids names its target by them.
   const target =
     fired.trigger === CLOUD_PROJECT_CHAT_WATCHER_TRIGGER
       ? {
@@ -299,14 +248,8 @@ export function cloudAgentWatcherFiredMessage(
   return fitted;
 }
 
-/** The follow-up a fired new-chat watcher carries when none was configured. */
 const NEW_CHAT_WATCHER_DEFAULT_FOLLOW_UP_INSTRUCTION = 'Review the new chat';
 
-/**
- * A fired new-chat watcher's message: the scope it watched and the chat that
- * started there. Only the follow-up instruction is long enough to need
- * cutting, which is marked truncated as a chat watcher's is.
- */
 function cloudNewChatWatcherFiredMessage(
   input: Pick<
     CloudAgentWatcherDeliveryInput,
@@ -361,15 +304,9 @@ function cloudNewChatWatcherFiredMessage(
   return fitted;
 }
 
-/** The follow-up a wakeup carries when none was given, as desktop words it. */
 const WAKEUP_DEFAULT_FOLLOW_UP_INSTRUCTION =
   'Continue the task for which this wakeup was scheduled';
 
-/**
- * A wakeup's message: when it was due and the follow-up instruction, which
- * alone can be long enough to need cutting, marked truncated as a chat
- * watcher's is.
- */
 function cloudWakeupFiredMessage(
   input: Pick<
     CloudAgentWatcherDeliveryInput,
@@ -417,7 +354,6 @@ function cloudWakeupFiredMessage(
   return fitted;
 }
 
-/** The run event as a notification shows it: without its pause key. */
 function notifiedRunEvent(
   event: CloudPipelineWatcherFiredEvent,
 ): Omit<CloudPipelineWatcherFiredEvent, 'pauseKey'> {
@@ -425,11 +361,6 @@ function notifiedRunEvent(
   return shown;
 }
 
-/**
- * A fired run watcher's message: the run's identity and outcome. It fits
- * Core's bound as a chat watcher's does: the run's error is cut first, then
- * the follow-up instruction, each marked truncated.
- */
 function cloudPipelineWatcherFiredMessage(
   input: Pick<
     CloudAgentWatcherDeliveryInput,
@@ -486,12 +417,6 @@ function cloudPipelineWatcherFiredMessage(
   return fitted;
 }
 
-/**
- * Post the fired notification into the destination chat as its owner. The
- * turn queues behind a running one, and a replay after an uncertain earlier
- * attempt (`attempts > 0`, or a `resumed` delivery an earlier claim may have
- * sent before it stopped) asks Core for the accepted copy first.
- */
 export async function deliverCloudAgentWatcher(
   input: CloudAgentWatcherDeliveryInput,
 ): Promise<CloudAgentWatcherDeliveryReceipt> {

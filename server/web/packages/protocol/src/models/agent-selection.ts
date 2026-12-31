@@ -34,7 +34,6 @@ function harness(value: unknown): value is AgentExecutionHarness {
   );
 }
 
-/** Absent means legacy/unknown; a malformed declaration fails closed. */
 export function readAgentSelection(
   value: unknown,
 ): AgentCatalogSelection | undefined {

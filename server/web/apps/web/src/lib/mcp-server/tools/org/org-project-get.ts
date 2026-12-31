@@ -45,7 +45,6 @@ function projectReadError(error: unknown): ToolError {
   );
 }
 
-/** Loads one project detail only when the caller can administer that project. */
 export const orgProjectGet = defineTool<
   OrgProjectGetInput,
   OrgProjectGetOutput

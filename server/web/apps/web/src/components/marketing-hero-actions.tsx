@@ -28,19 +28,12 @@ const SIGN_UP_HREF = '/login?callbackURL=%2Fchat&mode=signup';
 export const FREE_APP_OFFER = '100% free, no card required.';
 export const FREE_OPEN_SOURCE_APP_OFFER = '100% free and open source';
 
-/**
- * The offer under download CTAs: brands that publish their client source say
- * so. The marketing layout provides the brand on the server too, so server
- * and client render the same string; outside a provider it stays the base
- * offer on both sides.
- */
 function useAppOffer(): string {
   return sourceRepositoryFor(useBrandOptional()) === null
     ? FREE_APP_OFFER
     : FREE_OPEN_SOURCE_APP_OFFER;
 }
 
-/** The small pixel mark reused inside marketing download CTAs. */
 function OfferPixels(): JSX.Element {
   const ref = useMarketingDecorationVisibility<SVGSVGElement>();
   return (
@@ -65,11 +58,6 @@ function OfferPixels(): JSX.Element {
   );
 }
 
-/**
- * The approved app offer (CAN-3926), from `useAppOffer()` so it matches every
- * other download CTA. It describes the downloadable app, not AI usage: chats
- * on the web use AI Credits (CAN-7493), so it never sits beside the composer.
- */
 function AppOfferText(): JSX.Element {
   const offer = useAppOffer();
   return (
@@ -79,11 +67,6 @@ function AppOfferText(): JSX.Element {
   );
 }
 
-/**
- * Download handoff below every composer-first marketing hero. The offer sits
- * under the Download button, as in `MarketingDownloadMeta`, so it reads as a
- * claim about the app and not about the chat composer above it.
- */
 export function MarketingComposerDownload({
   heroDownload,
   mobileApps,
@@ -175,8 +158,6 @@ function DownloadOptionsMenu({
     canDirectDownload &&
     (!showWindows || heroDownload?.windowsDownloadAvailable);
 
-  // Server-resolved installer links; anything unavailable opens the full
-  // download page instead.
   const linkFor = (
     key: 'macArm64' | 'macIntel' | 'windowsX64',
   ): { href: string; onClick?: () => void } =>
@@ -309,12 +290,9 @@ export function MarketingDownloadMeta({
 }: {
   heroDownload?: MarketingDownloadConfig;
   mobileApps?: BrandWebMobileApps | null;
-  /** Put "Also for" on its own line below the offer (heroes). */
   stacked?: boolean;
 }): JSX.Element {
   const offer = useAppOffer();
-  // One-row notes continue into "Also for", so the claim ends as a sentence
-  // there. The stacked hero line stands alone as a display claim.
   const offerText = stacked || offer.endsWith('.') ? offer : `${offer}.`;
   return (
     <div
@@ -336,7 +314,6 @@ export function MarketingDownloadMeta({
   );
 }
 
-/** Feature download with the hero's alternate-platform note beneath it. */
 export function MarketingFeatureDownload({
   heroDownload,
   mobileApps,
@@ -385,12 +362,6 @@ export function MarketingFeatureDownload({
   );
 }
 
-/**
- * The homepage's download actions, shared by every marketing hero and the
- * closing section. Heroes show the download alone as the single call to
- * action, with the offer and "Also for" on separate lines beneath it. The
- * closing section pairs the download with Sign up and keeps a one-line note.
- */
 export function MarketingHeroActions({
   heroDownload,
   mobileApps,
@@ -399,7 +370,6 @@ export function MarketingHeroActions({
 }: {
   heroDownload?: MarketingDownloadConfig;
   mobileApps?: BrandWebMobileApps | null;
-  /** Agency pages add their existing sales handoff beside the download. */
   demoUrl?: string | null;
   placement?: 'hero' | 'closing';
 }): JSX.Element {

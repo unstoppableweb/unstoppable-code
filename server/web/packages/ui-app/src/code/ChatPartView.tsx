@@ -99,29 +99,8 @@ import {
 import { useClaudeModsSkippedHost } from '../capability/claude-mods/ClaudeModsSkippedHost';
 import { DeferredClaudeModsSkippedPart } from '../capability/claude-mods/DeferredClaudeModsSkippedPart';
 
-/**
- * Renders one neutral {@link RemoteControlChatPart} by dispatching on its typed `kind`
- * and reusing the write-once `@canopy/ui-shared` chat primitives. The part's
- * free-form `data` is narrowed with type-guard predicates (never `as`). This is
- * the transport-neutral counterpart to the web portal's `PartRenderer` and the
- * desktop `ChatBlockRenderer` — the single place the shared chat transcript
- * turns a part into UI.
- *
- * `appIcon` is injected (not sourced from a brand module) because `@canopy/ui-app`
- * is brand-agnostic; hosts thread their brand logo down for app-action tools.
- */
-/**
- * Whether the owning turn is authoritatively settled (its timer carries a
- * completion stamp). A tool call with no result in such a turn renders
- * interrupted; inactivity, a disconnect or `live === false` never sets it.
- */
 export const ToolTurnSettledContext = createContext(false);
 
-/**
- * The host brand's tool namespace. App tools under a non-default brand's
- * namespace (and the namespace-gated ones) map to their app rows only when
- * the host supplies it, as it supplies `appIcon`.
- */
 export const ToolNamespaceContext = createContext<string | undefined>(
   undefined,
 );
@@ -129,87 +108,39 @@ export const ToolNamespaceContext = createContext<string | undefined>(
 export interface ChatPartViewProps {
   readonly part: RemoteControlChatPart;
   readonly messageId?: string;
-  /**
-   * Whether the owning message is still streaming. Gates the `turn_timer`
-   * ticking branch (web renderer parity): a settled message whose timer never
-   * received `completedAt` is an interrupted turn, not "working", so it
-   * renders nothing rather than a perpetually ticking row. `undefined` (e.g.
-   * agent sub-blocks, which never carry timers) preserves the ticking default.
-   */
   readonly live?: boolean;
-  /**
-   * Another part follows this one in its message, so it is done even while
-   * the message streams. The clean look's thinking row settles on it.
-   */
   readonly settled?: boolean;
-  /**
-   * How the turn ended when not plainly complete, so a failed, cancelled or
-   * interrupted turn never renders a successful completion label. The
-   * timer's projected `endReason` applies when this is omitted.
-   */
   readonly terminalStatus?: TurnTerminalStatus;
-  /** Optional branded app icon for app-action tool calls / agent cards. */
   readonly appIcon?: ReactNode;
-  /** Always-visible control beside the owning turn's completion stamp. */
   readonly turnTimerStampAccessory?: ReactNode;
-  /** The host column adds the gap between turns; see `TurnTimer`. */
   readonly turnTimerHostTurnGap?: boolean;
-  /** Turn actions after the elapsed label, revealed like it on hover/focus. */
+  readonly turnTimerOutcomeInHeader?: boolean;
   readonly turnTimerTrailing?: ReactNode;
-  /** The finished reply's text, for the timer row's Copy button. */
   readonly turnTimerCopyText?: string;
-  /** The finished reply's read aloud action, after Copy (CAN-8467). */
   readonly turnTimerReadAloud?: ReactNode;
-  /** The turn's plan, whose Copy plan replaces the reply's Copy (CAN-5354). */
   readonly turnTimerPlanCopy?: PlanCopyState;
-  /** Clean chat look: the running turn's live line, in the timer row's slot. */
   readonly turnTimerLiveLine?: ReactNode;
 }
 
-/** Per-request in-flight/error status for an interactive AskUserQuestion. */
 export interface AskUserQuestionRequestStatus {
-  /** The in-flight action (drives button labels + `aria-busy`). */
   busy?: 'answer' | 'dismiss' | null;
-  /** Which action last failed, so the matching retry copy renders. */
   errorKind?: 'submit' | 'dismiss' | null;
 }
 
-/**
- * Optional, browser-safe interaction surface for AskUserQuestion tool_use
- * blocks. A host (the web portal) provides the projected question states plus
- * answer/dismiss callbacks; the transcript then renders the interactive card /
- * read-only answer bubbles instead of raw tool JSON. The default is `null`,
- * which preserves every non-portal host (desktop transcript, shared-run viewer)
- * — those keep the generic tool-call rendering. This type carries NO web,
- * desktop, store, IPC, or fetch dependencies.
- */
 export interface AskUserQuestionInteraction {
-  /** Projected question states for the chat currently being rendered. */
   readonly states: readonly RemoteControlAskUserQuestionState[];
-  /** Render read-only with the reconnect helper (relay disconnected). */
   readonly disconnected?: boolean;
-  /** Hard-disable the controls (e.g. commands unavailable). */
   readonly disabled?: boolean;
-  /** Per-request in-flight/error state. */
   readonly getRequestStatus?: (
     requestId: string,
   ) => AskUserQuestionRequestStatus | undefined;
-  /** Host markdown renderer for question/header text. */
   readonly renderMarkdown?: (markdown: string) => ReactNode;
-  /** Submit the structured answers for a request. */
   readonly onAnswer: (
     requestId: string,
     answers: RemoteControlAskUserQuestionAnswer[],
   ) => void;
-  /** Dismiss a request without answering. */
   readonly onDismiss: (requestId: string) => void;
-  /**
-   * In-progress answers the host kept for a request, restored when its card
-   * mounts (for example after a panel switch). Hosts keep drafts in memory
-   * only, because they can hold secret answers.
-   */
   readonly getDraft?: (requestId: string) => AskUserQuestionDraft | undefined;
-  /** Keep a request's in-progress answers each time the person changes them. */
   readonly onDraftChange?: (
     requestId: string,
     draft: AskUserQuestionDraft,
@@ -221,44 +152,25 @@ const AskUserQuestionInteractionContext =
 
 const NO_COMPOSER_QUESTIONS: readonly RemoteControlAskUserQuestionState[] = [];
 const ComposerAskUserQuestionsContext = createContext(NO_COMPOSER_QUESTIONS);
-/** The host's composer asks every pending question, one at a time. */
 const ComposerAsksQuestionsContext = createContext(false);
 
 const EMPTY_WAITING_DELEGATION_IDS: ReadonlySet<string> = new Set();
 
-/** Parent chats identify delegates whose internal request is waiting in queue. */
 export const ChatWaitingDelegationsContext = createContext<ReadonlySet<string>>(
   EMPTY_WAITING_DELEGATION_IDS,
 );
 
-/**
- * A host's live view of the delegates its transcript's cards name, for a
- * host whose transcript keeps each delegation's first card (cloud chats).
- * `stop` is present only while the host can stop a delegate
- * (`delegationStop`); it resolves false when the stop wasn't accepted.
- */
 export interface ManagedDelegationLiveState {
   readonly snapshot: (
     delegationId: string,
   ) => AgentDelegationSnapshot | undefined;
   readonly stop?: (delegationId: string) => Promise<boolean>;
-  /**
-   * Bumps when this delegate changes, for a host with no child stream
-   * revision: its open child pages read their newest rows again.
-   */
   readonly epoch?: (delegationId: string) => number;
 }
 
-/** Absent (`null`): every card renders what its transcript part says. */
 export const ManagedDelegationLiveContext =
   createContext<ManagedDelegationLiveState | null>(null);
 
-/**
- * Provide interactive AskUserQuestion behavior to the shared transcript. The
- * value flows to every {@link ChatPartView} below it — including nested agent
- * sub-blocks — so Codex/agent-nested ask-user calls stay interactive. Absent
- * (or `null`) leaves the transcript on the generic tool-call fallback.
- */
 export function AskUserQuestionInteractionProvider({
   value,
   composerQuestions = NO_COMPOSER_QUESTIONS,
@@ -266,17 +178,7 @@ export function AskUserQuestionInteractionProvider({
   children,
 }: {
   value: AskUserQuestionInteraction | null;
-  /**
-   * Unanswered questions the host's composer asks. The transcript row one of
-   * them matches renders nothing, as desktop's does while its composer asks.
-   */
   composerQuestions?: readonly RemoteControlAskUserQuestionState[];
-  /**
-   * The host's composer asks every pending question, one after another, so
-   * the transcript shows none of them (the question card is retired where
-   * the composer asks). A host whose composer can't ask leaves it off and
-   * keeps the card.
-   */
   composerAsks?: boolean;
   children: ReactNode;
 }): JSX.Element {
@@ -291,18 +193,11 @@ export function AskUserQuestionInteractionProvider({
   );
 }
 
-/** Read the optional ask-user interaction surface (null when unprovided). */
 export function useAskUserQuestionInteraction(): AskUserQuestionInteraction | null {
   return useContext(AskUserQuestionInteractionContext);
 }
 
-/**
- * Host behaviour behind a Codex account model notice's "Use <model>" action
- * (CAN-4716). The host switches the chat's model and resends the failed turn;
- * the shared transcript only asks whether a message's notice may act.
- */
 export interface ModelAccessRecoveryInteraction {
-  /** True only while that failed row is the chat's live, idle failure. */
   readonly canAct: (messageId: string) => boolean;
   readonly busyMessageId: string | null;
   readonly onUseFallback: (
@@ -314,11 +209,6 @@ export interface ModelAccessRecoveryInteraction {
 const ModelAccessRecoveryInteractionContext =
   createContext<ModelAccessRecoveryInteraction | null>(null);
 
-/**
- * Provide the model access recovery action to the shared transcript. Absent
- * (or `null`) renders every notice read-only, as on cloud chats and shared
- * views.
- */
 export function ModelAccessRecoveryInteractionProvider({
   value,
   children,
@@ -333,7 +223,6 @@ export function ModelAccessRecoveryInteractionProvider({
   );
 }
 
-/** Read the optional model access recovery surface (null when unprovided). */
 export function useModelAccessRecoveryInteraction(): ModelAccessRecoveryInteraction | null {
   return useContext(ModelAccessRecoveryInteractionContext);
 }
@@ -400,11 +289,6 @@ export function DeliverableInteractionProvider({
 
 const TurnWorkingStatusContext = createContext<string | null>(null);
 
-/**
- * Provide the label the live turn timer shows in place of `Working...` while
- * the host knows what the in-flight turn is doing (e.g. `Compacting
- * context…`). `null` keeps the default label.
- */
 export function TurnWorkingStatusProvider({
   value,
   children,
@@ -419,7 +303,6 @@ export function TurnWorkingStatusProvider({
   );
 }
 
-/** Read the optional working-status label (null when unprovided). */
 export function useTurnWorkingStatus(): string | null {
   return useContext(TurnWorkingStatusContext);
 }
@@ -452,16 +335,6 @@ function readDeliverable(data: Record<string, unknown>): DeliverableRef | null {
   return { deliverableId, filename, sizeBytes, mediaType, contentSha256 };
 }
 
-// A Record over the union forces every `RemoteControlChatPart` kind to be listed —
-// adding a new kind to the protocol fails to compile here (rather than silently
-// dropping coerced sub-blocks of the new kind). The Set is derived from it.
-/**
- * How session replay treats each part kind (CAN-5975). `blocked`: the whole
- * part is blocked. `content-blocked`: the part's components block their own
- * content, so its toggles and buttons stay recorded. Every kind must be
- * listed, so a new kind fails to compile until someone decides, and the
- * replay privacy golden renders each one to check nothing it shows escapes.
- */
 export const CHAT_PART_REPLAY_POLICY = {
   mcp_activation: 'blocked',
   text: 'blocked',
@@ -477,14 +350,11 @@ export const CHAT_PART_REPLAY_POLICY = {
   compaction: 'content-blocked',
   account_switch: 'blocked',
   mods_skipped: 'blocked',
-  // The turn's text takes the replay block class; its copy button stays.
   voice_turn: 'content-blocked',
-  // Origin and change markers (CAN-9201). A hook or automation name and a
-  // sync warning's text are blocked whole; the others block their own repo,
-  // branch and command text, as on desktop.
   hook_start: 'blocked',
   automation_start: 'blocked',
   terminal_sync_warning: 'blocked',
+  session_restart: 'blocked',
   revert: 'content-blocked',
   rebase_resolution: 'content-blocked',
   pull_request_workflow: 'content-blocked',
@@ -521,7 +391,6 @@ function partData(part: RemoteControlChatPart): Record<string, unknown> {
   return isRecord(part.data) ? part.data : {};
 }
 
-/** First non-empty string among the common text-carrying fields. */
 function readPartText(data: Record<string, unknown>): string {
   return (
     readString(data, 'text') ??
@@ -532,7 +401,6 @@ function readPartText(data: Record<string, unknown>): string {
   );
 }
 
-/** Fold a `{ output|content|text, isError }` result into the shared card shape. */
 function readToolResult(data: Record<string, unknown>): ToolCallResult | null {
   return readToolCallResult(data['result']);
 }
@@ -569,10 +437,6 @@ function isTranscriptContentField(
   );
 }
 
-/**
- * A large result's opened body: the card's own input and output, with the
- * full-output viewer in the output box's place.
- */
 function ToolOutputSlot({
   identity,
   toolName,
@@ -603,11 +467,6 @@ function ToolOutputSlot({
 const PLAN_PROSE_CLASSES = TRANSCRIPT_PROSE_CLASS;
 const PLAN_MARKDOWN_OPTIONS = markdownOptions();
 
-/**
- * Read a tool's `input`. Runtime frames carry a stringified input, but the
- * persisted-transcript projector keeps it as a (truncated) object — stringify
- * that so the input panel and the rich `getToolDisplayInfo` label are not empty.
- */
 function readToolInput(data: Record<string, unknown>): string {
   const raw = data['input'];
   if (typeof raw === 'string') {
@@ -652,7 +511,6 @@ function isPartKind(kind: string): kind is RemoteControlChatPart['kind'] {
   return PART_KINDS.has(kind);
 }
 
-/** Narrow an untyped sub-block into a {@link RemoteControlChatPart}, or `null`. */
 function coercePart(value: unknown): RemoteControlChatPart | null {
   if (!isRecord(value)) {
     return null;
@@ -693,8 +551,6 @@ export function readAgentSubParts(
     : [];
 }
 
-// Record over the union → every tool family must be listed (a new family fails
-// to compile here). The Set is derived from it.
 const TOOL_FAMILY_FLAGS: Record<RemoteControlChatToolFamily, true> = {
   read: true,
   edit: true,
@@ -738,7 +594,6 @@ function ManagedAgentPart({
   const transcriptHost = useContext(TranscriptReadHostContext);
   const waitingDelegations = useContext(ChatWaitingDelegationsContext);
   const live = useContext(ManagedDelegationLiveContext);
-  // A host that keeps only the first card supplies the current snapshot.
   const delegation = live
     ? overlayManagedDelegationSnapshot(
         committed,
@@ -791,16 +646,10 @@ type NativeAgentPartProps = Omit<
   'onOpenChat' | 'toolUseId' | 'headerAction'
 > & {
   readonly toolUseId: string | undefined;
-  /** The spawning call's id, anchoring the card for a transcript reveal. */
   readonly callId?: string;
-  /** A live Claude agent's task the host may stop from the card header. */
   readonly stoppableTaskId?: string;
 };
 
-/**
- * A provider-native agent card. A Claude agent with a spawn tool-use id
- * offers Open chat when the host supplies the action.
- */
 function NativeAgentPart({
   toolUseId,
   callId,
@@ -830,9 +679,6 @@ function NativeAgentPart({
 
 function ChatPartViewImpl(props: ChatPartViewProps): JSX.Element {
   const content = <ChatPartContent {...props} />;
-  // A real box, not `display: contents`: replay sizes a blocked element's
-  // placeholder from its box, so the recorded layout keeps the part's size.
-  // `empty:hidden` keeps a part that renders nothing out of the layout's gaps.
   return CHAT_PART_REPLAY_POLICY[props.part.kind] === 'blocked' ? (
     <div className={`${REPLAY_BLOCK_CLASS} empty:hidden`}>{content}</div>
   ) : (
@@ -849,6 +695,7 @@ function ChatPartContent({
   terminalStatus,
   turnTimerStampAccessory,
   turnTimerHostTurnGap = false,
+  turnTimerOutcomeInHeader,
   turnTimerTrailing,
   turnTimerLiveLine,
   turnTimerCopyText,
@@ -868,8 +715,6 @@ function ChatPartContent({
   const toolScope =
     trustedMcpNamespace === undefined ? undefined : { trustedMcpNamespace };
   const modsSkippedHost = useClaudeModsSkippedHost();
-  // Smooth streaming (Labs) paces live text; without it, text parts render
-  // as before (Mermaid diagrams draw as soon as they arrive).
   const smoothStreaming = useSmoothStreaming();
 
   switch (part.kind) {
@@ -877,13 +722,11 @@ function ChatPartContent({
       return null;
     case 'thinking': {
       const thought = readPartText(data);
-      // A thought with no text draws no row, as on desktop.
       if (thought.trim().length === 0) return null;
       return (
         <CollapsibleBlock
           label="Thinking"
           doneLabel="Thought"
-          // Only the message's last part can still be thinking.
           running={live === true && !settled}
           content={thought}
         />
@@ -906,8 +749,6 @@ function ChatPartContent({
         toolScope,
       );
       const result = readToolResult(data);
-      // The agent secret tools read their result: "Provided 3 of 4", a
-      // command's exit and redactions, or "0600 · git-excluded".
       const label =
         agentSecretToolRowLabel(
           toolName,
@@ -930,23 +771,9 @@ function ChatPartContent({
           />
         ) : undefined;
 
-      // Plan mode (CAN-3019). Canopy answers `ExitPlanMode` with `behavior:
-      // 'deny'` on purpose so the plan routes into its own review UI, so the
-      // transcript renders the plan and drops the result entirely — exactly
-      // what desktop's `ChatBlockRenderer` does. Without this the turn reads as
-      // a rejected tool call and the user is told they refused a plan they
-      // wrote.
-      //
-      // The body may already end in a `[truncated N chars]` marker: the portal
-      // wire caps tool input at 4,000 characters. Render what arrived; the
-      // Plans card beside the transcript holds the full text.
       if (toolName === 'EnterPlanMode') return null;
       if (toolName === 'ExitPlanMode') {
         const plan = extractExitPlanModePlan(input);
-        // Unlike desktop (which returns null), fall through to the tool card
-        // when the input carries no plan: an unreadable plan block beats a
-        // silently missing turn, and the card no longer implies a rejection now
-        // that the tool resolves to the `plan` family.
         if (plan) {
           return (
             <div
@@ -961,14 +788,9 @@ function ChatPartContent({
         }
       }
 
-      // All ask-user rows share result precedence. Hosts with a projection
-      // additionally render pending prompts and restored answers.
       if (family === 'ask-user' && isAskUserQuestionToolName(toolName)) {
         const toolUseId =
           readString(data, 'toolUseId') ?? readString(data, 'tool_use_id');
-        // The Portal transcript may project the tool_use and tool_result as
-        // separate messages, so a part without an embedded `result` can still
-        // be answered; the shared resolver settles it from the projection.
         const presentation = resolveAskUserQuestionPresentation(
           askUserQuestionResultEvidence(result, input),
           remoteControlAskUserQuestionRecordState(
@@ -984,7 +806,6 @@ function ChatPartContent({
         switch (presentation.kind) {
           case 'awaiting': {
             const pending = presentation.record;
-            // The composer asks it, so the row stays hidden, as on desktop.
             if (
               !askUserInteraction ||
               composerAsks ||
@@ -1024,8 +845,6 @@ function ChatPartContent({
           case 'preparing':
             return <AskUserQuestionPreparingRow />;
           case 'answered':
-            // The answers alone, as on desktop: a row above them would
-            // repeat the same questions and answers.
             return <AnsweredQuestionsBlock answers={presentation.answers} />;
           case 'settled':
             return (
@@ -1042,7 +861,6 @@ function ChatPartContent({
               />
             );
           case 'result':
-            // Errors and other results use the generic tool row below.
             break;
         }
       }
@@ -1064,8 +882,6 @@ function ChatPartContent({
           toolUseId={toolUseId}
         />
       );
-      // A Workflow step shows the workflow card where the chat's computer
-      // serves its run (CAN-9286), and this row anywhere else.
       if (toolName === 'Workflow')
         return (
           <ChatWorkflowStep
@@ -1135,8 +951,6 @@ function ChatPartContent({
       if (isClaudeAiCreditsFallbackErrorCode(data.errorCode)) {
         return <ClaudeAiCreditsFallbackErrorNotice />;
       }
-      // A Codex turn the ChatGPT account was refused for its model
-      // (CAN-4716): the notice replaces the raw error text.
       const modelAccessFailure = readCodexAccountModelAccessFailure(
         data.modelAccessFailure,
       );
@@ -1149,9 +963,7 @@ function ChatPartContent({
         );
       }
       return (
-        <div
-          className={`${REPLAY_BLOCK_CLASS} prose prose-sm dark:prose-invert max-w-none`}
-        >
+        <div className={`${REPLAY_BLOCK_CLASS} ${TRANSCRIPT_PROSE_CLASS}`}>
           <Markdown
             options={TRANSCRIPT_MARKDOWN_OPTIONS}
             streaming={smoothStreaming && live === true}
@@ -1213,12 +1025,10 @@ function ChatPartContent({
       const provider = data['provider'];
       const toolUseId = readString(data, 'toolUseId');
       const claude = provider === undefined || provider === 'claude';
-      // Root completion does not settle the agent's independently owned turn.
       return (
         <ToolTurnSettledContext.Provider value={false}>
           <NativeAgentPart
             toolUseId={claude && toolUseId ? toolUseId : undefined}
-            // Codex child agents have no Stop, as on desktop (D2).
             {...(claude &&
             data['isRunning'] === true &&
             agentPartTaskStoppable(data)
@@ -1268,14 +1078,9 @@ function ChatPartContent({
                 ? 'interrupted'
                 : undefined,
       });
-      // The model is named in the time's tooltip.
       const timerTrailing =
         turnTimerTrailing == null ? undefined : <>{turnTimerTrailing}</>;
       if (completedAt == null && live === false) {
-        // A settled message with an uncompleted timer is an interrupted turn,
-        // not "working" (web renderer parity): render nothing. This keeps the
-        // ticking branch the exact complement of `hasLiveTurnTimer`, so the
-        // transcript fallback spinner and this row can never show together.
         return null;
       }
       return completedAt == null ? (
@@ -1312,13 +1117,13 @@ function ChatPartContent({
             : {})}
           hostTurnGap={turnTimerHostTurnGap}
           completionStatus={timerStatus}
+          outcomeInHeader={turnTimerOutcomeInHeader}
           isStreaming={false}
           trailing={timerTrailing}
         />
       );
     }
 
-    // Presentation-only marker consumed by the user bubble's title row.
     case 'steering':
     case 'prompt_source':
       return null;
@@ -1370,11 +1175,6 @@ function ChatPartContent({
       if (occurredAt === undefined) return null;
       return (
         <CompactionInfoBlock
-          // Same rule as the desktop transcript: the projection carries the
-          // provider and interface mode, so a Codex or Claude Code compaction
-          // is named as such instead of every banner reading as Claude's. A
-          // part with no provider is a cloud chat, which runs on the Claude
-          // harness, so it keeps the Claude headline.
           headline={compactionHeadline(
             readString(data, 'provider') ?? 'claude',
             readString(data, 'interfaceMode'),
@@ -1389,8 +1189,6 @@ function ChatPartContent({
       return <DeferredAccountProxySwitchPart data={data} />;
 
     case 'mods_skipped':
-      // The host supplies the chat and the details navigation, when it has
-      // them; the notice leaves out the controls that need what is missing.
       return (
         <DeferredClaudeModsSkippedPart
           data={data}
@@ -1413,6 +1211,7 @@ function ChatPartContent({
     case 'hook_start':
     case 'automation_start':
     case 'terminal_sync_warning':
+    case 'session_restart':
     case 'revert':
     case 'rebase_resolution':
     case 'pull_request_workflow':
@@ -1420,17 +1219,10 @@ function ChatPartContent({
       return <OriginMarkerPart kind={part.kind} data={data} />;
 
     default: {
-      // Exhaustiveness guard: a new part kind must be handled explicitly here
-      // AND added to `CHAT_PART_REPLAY_POLICY` (which `coercePart` uses for
-      // sub-blocks).
       part.kind satisfies never;
       return null;
     }
   }
 }
 
-/**
- * Memoized so a streaming frame that appends a new part does not re-render the
- * already-settled parts (CLAUDE.md message-list `React.memo` requirement).
- */
 export const ChatPartView = memo(ChatPartViewImpl);

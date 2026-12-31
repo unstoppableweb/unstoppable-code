@@ -6,7 +6,6 @@ import { loggerFor } from '@/lib/logger';
 
 const log = loggerFor('password-policy');
 
-/** Only the k-anonymous prefix leaves this process. Never log request data. */
 export async function assertPasswordNotBreached(
   password: string,
 ): Promise<void> {

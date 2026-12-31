@@ -1,34 +1,3 @@
-/**
- * The one shared data table for desktop and web (docs/design/layout.md#tables).
- *
- * The look is the framed card: a hairline card on `bg-base`, a 32px header
- * band on `bg-secondary` with 13px medium labels, 36px body rows split by a
- * hairline, 14px text with the first column in the primary ink and the rest
- * secondary, numbers right-aligned in tabular figures. A row takes the hover
- * fill only when it does something.
- *
- * Two layers share that look:
- *
- * - {@link DataTable} takes typed columns and rows and owns sorting, the empty
- *   row and the loading rows. Use it whenever each record is one row.
- * - The parts ({@link DataTableFrame}, {@link DataTableHead},
- *   {@link DataTableHeaderCell}, {@link DataTableBody}, {@link DataTableRow},
- *   {@link DataTableCell}, {@link DataTableEmptyRow},
- *   {@link DataTableSkeletonRows}) are for bodies the column model cannot
- *   express: grouped rows that span, virtualized windows, rows that expand.
- *
- * Neither layer takes a `className` that restyles: geometry, type and color
- * are named props, so every table keeps one look.
- *
- * A table inside a floating surface (a popover) takes the `plain`
- * appearance instead, the menu geometry rather than a card nested in the
- * surface: no card or header band, and hairlines under the header and
- * between rows that stop where the text does. Rows bleed 8px into the
- * surface's 12px inset, so their text lines up with the surface's other
- * content and an activatable row's hover fill sits 4px from the surface edge
- * with the row radius, like a menu row. Its rows scroll in an
- * `OverlayScrollArea`, so the scrollbar takes no width.
- */
 import { OverlayScrollArea } from './OverlayScrollArea';
 import { Tooltip } from './Tooltip';
 import {
@@ -51,50 +20,23 @@ import { Skeleton, SKELETON_KEEP } from './Skeleton';
 import { EmptyStateRow } from './StatusBlocks';
 
 export type DataTableAlign = 'left' | 'center' | 'right';
-/**
- * Ink of a body cell. The first column is primary, the rest secondary;
- * `success` is a value that reports a good outcome (Installed).
- */
 export type DataTableTone = 'primary' | 'secondary' | 'tertiary' | 'success';
-/**
- * What a cell does with text wider than its column: `nowrap` keeps one line
- * and widens the column (the default, for names, numbers and times),
- * `truncate` cuts it with an ellipsis, and `wrap` breaks it onto more lines
- * (descriptions and other prose).
- */
 export type DataTableOverflow = 'nowrap' | 'truncate' | 'wrap';
-/**
- * The narrowest window (or, with `breakpoints="container"`, the narrowest
- * table) at which a column shows; below it, it is hidden.
- */
 export type DataTableBreakpoint = 'sm' | 'md' | 'lg' | 'xl';
 export type DataTableSortDirection = 'asc' | 'desc';
 export type DataTableVerticalAlign = 'middle' | 'top';
-/**
- * How session replay records private text: `block` keeps a same-size
- * placeholder, `mask` replaces the characters.
- */
 export type DataTableReplay = 'block' | 'mask';
 
-/**
- * `card` is the framed card. `plain` drops the card and header band and
- * draws its hairlines only as wide as the text, for a table inside a
- * floating surface.
- */
-export type DataTableAppearance = 'card' | 'plain';
+export type DataTableAppearance = 'card' | 'plain' | 'compact';
 
 const DataTableAppearanceContext = createContext<DataTableAppearance>('card');
 
-/**
- * Side insets. `plain` keeps the 12px gap between columns, and 8px at the
- * table's ends to undo the frame's bleed into the surface inset.
- */
 const CELL_INSET_CLASS: Record<DataTableAppearance, string> = {
   card: 'px-3',
   plain: 'pl-3 first:pl-2 last:pr-2',
+  compact: 'pl-3 first:pl-2 last:pr-2',
 };
 
-/** A plain header row's height, where the scroll fade starts under it. */
 const PLAIN_HEAD_HEIGHT_PX = 28;
 
 const REPLAY_CLASS: Record<DataTableReplay, string> = {
@@ -123,9 +65,6 @@ const TONE_CLASS: Record<DataTableTone, string> = {
 const OVERFLOW_CLASS: Record<DataTableOverflow, string> = {
   nowrap: 'whitespace-nowrap',
   truncate: 'max-w-0 truncate',
-  // Every cell takes tabular figures, which the app's base styles read as a
-  // numeric column and leave on plain line breaks. A wrapping cell holds
-  // prose, so it asks for pretty wrapping itself.
   wrap: 'break-words text-pretty',
 };
 
@@ -136,11 +75,6 @@ const SHOW_FROM_CLASS: Record<DataTableBreakpoint, string> = {
   xl: 'hidden xl:table-cell',
 };
 
-/**
- * `showFrom` against the table's own width (`breakpoints="container"`). A
- * table is narrower than the window around it, so the scale is its own:
- * sm 36rem, md 42rem, lg 48rem, xl 60rem.
- */
 const SHOW_FROM_CONTAINER_CLASS: Record<DataTableBreakpoint, string> = {
   sm: 'hidden @[36rem]/data-table:table-cell',
   md: 'hidden @[42rem]/data-table:table-cell',
@@ -148,7 +82,6 @@ const SHOW_FROM_CONTAINER_CLASS: Record<DataTableBreakpoint, string> = {
   xl: 'hidden @[60rem]/data-table:table-cell',
 };
 
-/** The inverse of `showFrom`, for in-cell text that stands in for a column. */
 const HIDE_FROM_CLASS: Record<DataTableBreakpoint, string> = {
   sm: 'sm:hidden',
   md: 'md:hidden',
@@ -163,11 +96,6 @@ const HIDE_FROM_CONTAINER_CLASS: Record<DataTableBreakpoint, string> = {
   xl: '@[60rem]/data-table:hidden',
 };
 
-/**
- * What a column's `showFrom` measures: the window (`viewport`, the default)
- * or the table's own width (`container`), for a table that can sit in a card
- * narrower than the window.
- */
 export type DataTableBreakpoints = 'viewport' | 'container';
 
 const DataTableBreakpointsContext =
@@ -183,11 +111,6 @@ function useShowFromClass(
     : SHOW_FROM_CLASS[showFrom];
 }
 
-/**
- * The class that hides in-cell text from a breakpoint on, measured the way
- * the surrounding table measures `showFrom`. Use it on a line that repeats a
- * column's value while that column (`showFrom` the same breakpoint) is hidden.
- */
 export function useDataTableHideFrom(breakpoint: DataTableBreakpoint): string {
   const breakpoints = useContext(DataTableBreakpointsContext);
   return breakpoints === 'container'
@@ -197,8 +120,6 @@ export function useDataTableHideFrom(breakpoint: DataTableBreakpoint): string {
 
 const VERTICAL_ALIGN_CLASS: Record<DataTableVerticalAlign, string> = {
   middle: 'align-middle',
-  // Cells keep py-1 for middle rows. Here the larger padding centers a one-line
-  // row in h-9 and keeps text level when another cell wraps.
   top: 'align-top [&>td]:py-2 [&>th]:py-2',
 };
 
@@ -213,51 +134,21 @@ function joinClasses(
   return classes.filter(Boolean).join(' ');
 }
 
-// ------------------------------------------------------------------- Frame
-
 export interface DataTableFrameProps {
-  /** Screen-reader name of the table, rendered as a hidden `<caption>`. */
   readonly caption?: string;
-  /**
-   * `fixed` sizes columns from the header widths and shares the rest evenly,
-   * so long text truncates instead of widening the table. `auto` (the
-   * default) sizes columns to their content.
-   */
   readonly layout?: 'auto' | 'fixed';
-  /** `plain` for a table inside a floating surface; see the file comment. */
   readonly appearance?: DataTableAppearance;
-  /**
-   * The narrowest the table may get, as a CSS length. Narrower than this the
-   * card scrolls sideways instead of squeezing the columns.
-   */
   readonly minWidth?: string;
-  /**
-   * The tallest the card may get, as a CSS length. Taller than this the rows
-   * scroll inside the card; pair it with a sticky header.
-   */
   readonly maxHeight?: string;
-  /**
-   * What the cells' `showFrom` measures. `viewport` (the default) is the
-   * window; `container` is the table's own width, for a table that can sit
-   * in a card narrower than the window.
-   */
   readonly breakpoints?: DataTableBreakpoints;
-  /**
-   * The card fills the rest of a flex column and its rows scroll inside it;
-   * pair it with a sticky header.
-   */
   readonly fill?: boolean;
-  /** The element the rows scroll in, for a virtualizer or scroll restore. */
   readonly scrollRef?: RefObject<HTMLDivElement | null>;
-  /** Marks the table busy while its rows load. */
   readonly busy?: boolean;
   readonly testId?: string;
-  /** Placement only: margin, width, visibility and flex participation. */
   readonly className?: string;
   readonly children: ReactNode;
 }
 
-/** Which sides of a sideways-scrolling table are out of view. */
 type FrameOverflow = 'none' | 'start' | 'end' | 'both';
 
 function readFrameOverflow(frame: HTMLElement): FrameOverflow {
@@ -269,13 +160,6 @@ function readFrameOverflow(frame: HTMLElement): FrameOverflow {
   return before ? 'start' : 'end';
 }
 
-/**
- * The card and the `<table>`: a hairline card that clips the rows to its
- * radius. A table wider than the card scrolls inside it (CAN-4258): the
- * hidden side fades, since overlay scrollbars hide at rest, and the card
- * becomes a named keyboard stop that arrow keys scroll. A table that fits
- * adds neither.
- */
 export function DataTableFrame({
   caption,
   layout = 'auto',
@@ -296,7 +180,6 @@ export function DataTableFrame({
   useEffect((): (() => void) | undefined => {
     const frame = frameRef.current;
     if (frame === null) return undefined;
-    // Only an edge change re-renders, so scrolling stays off React.
     const update = (): void => setOverflow(readFrameOverflow(frame));
     update();
     const observer =
@@ -304,8 +187,6 @@ export function DataTableFrame({
         ? undefined
         : new ResizeObserver(update);
     observer?.observe(frame);
-    // The table itself: the scroller's content wrapper keeps the card's
-    // width while a wider table overflows it.
     const tableElement = frame.querySelector('table');
     if (tableElement) observer?.observe(tableElement);
     frame.addEventListener('scroll', update, { passive: true });
@@ -319,7 +200,8 @@ export function DataTableFrame({
       aria-busy={busy === true ? true : undefined}
       style={minWidth === undefined ? undefined : { minWidth }}
       className={joinClasses(
-        'w-full border-collapse text-s',
+        'w-full border-collapse',
+        appearance === 'compact' ? 'text-xs' : 'text-s',
         layout === 'fixed' && 'table-fixed',
       )}
     >
@@ -333,9 +215,7 @@ export function DataTableFrame({
       </DataTableAppearanceContext.Provider>
     </table>
   );
-  if (appearance === 'plain') {
-    // The bleed into the surface inset is the primitive's own geometry; the
-    // cells' end insets give it back, so text keeps the surface's 12px.
+  if (appearance !== 'card') {
     return (
       <div
         data-testid={testId}
@@ -349,7 +229,6 @@ export function DataTableFrame({
         <OverlayScrollArea
           viewportRef={frameRef}
           className={fill ? 'min-h-0 flex-1' : undefined}
-          // A focused row scrolls clear of a pinned header, as in the card.
           viewportClassName={
             fill
               ? 'h-full [&:has(thead.sticky)]:scroll-pt-7'
@@ -358,10 +237,7 @@ export function DataTableFrame({
           viewportProps={
             maxHeight === undefined ? undefined : { style: { maxHeight } }
           }
-          // The viewport ends 4px inside the surface (the 8px bleed into its
-          // 12px inset); the rail moves out to the surface edge, so the thumb
-          // rides the edge instead of covering the last column's values.
-          railClassName="-right-1"
+          railClassName={appearance === 'compact' ? '-right-2' : '-right-1'}
           edgeFadeSize={16}
           edgeFadeTopInset={PLAIN_HEAD_HEIGHT_PX}
         >
@@ -371,10 +247,6 @@ export function DataTableFrame({
     );
   }
   const scrollable = overflow !== 'none';
-  // The card and the scroller are two boxes: the fade mask on the card would
-  // also erase its hairline border. The border is the card's own, inside its
-  // box, so an ancestor that clips at the card's edge cannot cut it (CAN-7361);
-  // `bg-clip-padding` keeps the translucent line over the page, not `bg-base`.
   return (
     <div
       data-testid={testId}
@@ -400,9 +272,7 @@ export function DataTableFrame({
           ...(maxHeight === undefined ? {} : { style: { maxHeight } }),
         }}
         viewport="table"
-        // A focused row scrolls clear of a sticky header band.
         viewportClassName="[&:has(thead.sticky)]:scroll-pt-8"
-        // Clear of the card's 16px corners.
         thumbEndInset={16}
       >
         {table}
@@ -411,25 +281,14 @@ export function DataTableFrame({
   );
 }
 
-// ------------------------------------------------------------------ Header
-
-/** A spanning label rendered as a header row above the column labels. */
 export interface DataTableColumnGroup {
   readonly label: string;
-  /** Number of columns the group spans. */
   readonly span: number;
 }
 
 export interface DataTableHeadProps {
-  /** An optional row of group labels above the column labels. */
   readonly groups?: ReadonlyArray<DataTableColumnGroup>;
-  /**
-   * Keeps the header in view while the card's own rows scroll. The frame is
-   * a sideways scroller, so the header cannot pin to an outer scrolling
-   * page; a long table bounds the card's height instead.
-   */
   readonly sticky?: boolean;
-  /** The column labels: {@link DataTableHeaderCell}s. */
   readonly children: ReactNode;
 }
 
@@ -437,25 +296,20 @@ const HEAD_ROW_CLASS = 'h-8 bg-secondary text-xs font-medium fg-secondary';
 const PLAIN_HEAD_ROW_CLASS =
   'data-table-plain-head h-7 text-xs font-medium fg-tertiary';
 
-/** The header band; an optional group row sits above the column labels. */
 export function DataTableHead({
   groups,
   sticky = false,
   children,
 }: DataTableHeadProps): JSX.Element {
   const appearance = useContext(DataTableAppearanceContext);
-  // A plain header draws no band, but pinned it must still hide the rows
-  // scrolling under it, so it takes the floating surface's own fill.
   let stickyClassName: string | undefined;
   if (sticky) {
     stickyClassName =
-      appearance === 'plain'
+      appearance !== 'card'
         ? 'sticky top-0 z-1 bg-quaternary'
         : 'sticky top-0 z-1';
   }
   return (
-    // Column labels are known before the rows: inside a `Skeleton` the band
-    // draws as itself and only the values become bars.
     <thead {...SKELETON_KEEP} className={stickyClassName}>
       {groups !== undefined && groups.length > 0 ? (
         <tr className={`${HEAD_ROW_CLASS} border-b border-line-base`}>
@@ -473,7 +327,7 @@ export function DataTableHead({
       ) : null}
       <tr
         className={
-          appearance === 'plain' ? PLAIN_HEAD_ROW_CLASS : HEAD_ROW_CLASS
+          appearance !== 'card' ? PLAIN_HEAD_ROW_CLASS : HEAD_ROW_CLASS
         }
       >
         {children}
@@ -483,40 +337,24 @@ export function DataTableHead({
 }
 
 export interface DataTableHeaderSort {
-  /** The direction this column is sorted in, or `null` when it is not. */
   readonly direction: DataTableSortDirection | null;
   readonly onToggle: () => void;
-  /** Lands on the sort button, the element automation clicks. */
   readonly testId?: string;
 }
 
 export interface DataTableHeaderCellProps {
   readonly align?: DataTableAlign;
-  /** A CSS length; most useful with `layout="fixed"`. */
   readonly width?: string;
-  /**
-   * The narrowest the column may get, as a CSS length, so a column that
-   * yields its width to the others (a truncating name) keeps a usable floor.
-   */
   readonly minWidth?: string;
   readonly showFrom?: DataTableBreakpoint;
-  /** Keeps the label for screen readers only, such as an actions column. */
   readonly labelHidden?: boolean;
-  /** A note on what the column means, shown on hover. */
   readonly tooltip?: string;
-  /** Makes the label a sort button. */
   readonly sort?: DataTableHeaderSort;
-  /** A help glyph after the label, kept outside the sort button. */
   readonly hint?: ReactNode;
   readonly testId?: string;
   readonly children: ReactNode;
 }
 
-/**
- * One column label. A sortable label is a button whose arrow always holds
- * its slot (hidden until hover or focus while the column is inactive), so
- * sorting never shifts the header; `aria-sort` on the cell announces it.
- */
 export function DataTableHeaderCell({
   align = 'left',
   width,
@@ -599,11 +437,8 @@ export function DataTableHeaderCell({
   );
 }
 
-// -------------------------------------------------------------------- Body
-
 export interface DataTableBodyProps {
   readonly testId?: string;
-  /** How session replay records the rows; the header stays recorded. */
   readonly replay?: DataTableReplay;
   readonly children: ReactNode;
 }
@@ -623,7 +458,6 @@ export function DataTableBody({
   );
 }
 
-/** Data attributes and ARIA state a row or cell may carry. */
 export interface DataTableAttributes {
   readonly [key: `data-${string}`]: string | number | boolean | undefined;
   readonly 'aria-expanded'?: boolean;
@@ -632,18 +466,14 @@ export interface DataTableAttributes {
 }
 
 export interface DataTableRowProps extends DataTableAttributes {
-  /**
-   * Makes the row a target: it takes the hover fill and focus, and a click or
-   * Enter on the row (not on a control inside it) calls this.
-   */
-  readonly onActivate?: () => void;
-  /** Also activate on Space when preserving a caller's existing row behavior. */
+  readonly onActivate?: (
+    event: MouseEvent<HTMLTableRowElement> | KeyboardEvent<HTMLTableRowElement>,
+  ) => void;
+  readonly onMouseDown?: (event: MouseEvent<HTMLTableRowElement>) => void;
   readonly activateOnSpace?: boolean;
-  /** The row the user is on: the selected fill and `aria-current`. */
   readonly selected?: boolean;
-  /** Focusable from script without being a tab stop, such as a revealed row. */
+  readonly checked?: boolean;
   readonly focusable?: boolean;
-  /** A record that is switched off: the whole row is dimmed. */
   readonly dimmed?: boolean;
   readonly verticalAlign?: DataTableVerticalAlign;
   readonly ref?: Ref<HTMLTableRowElement>;
@@ -666,11 +496,6 @@ const ROW_CONTROL_SELECTOR = [
   '[contenteditable="true"]',
 ].join(', ');
 
-/**
- * Whether an event target is an element. Realm-safe: a row rendered into an
- * auxiliary window gets that window's elements, which fail `instanceof
- * Element` from this one.
- */
 function isDomElement(target: EventTarget | null): target is Element {
   return (
     target !== null &&
@@ -680,10 +505,6 @@ function isDomElement(target: EventTarget | null): target is Element {
   );
 }
 
-/**
- * True when the event started on the row's own cells: not on a control inside
- * them, and not on a portaled menu whose events bubble through React.
- */
 function isRowTarget(
   event: MouseEvent<HTMLTableRowElement> | KeyboardEvent<HTMLTableRowElement>,
 ): boolean {
@@ -695,15 +516,12 @@ function isRowTarget(
   return control === null || !currentTarget.contains(control);
 }
 
-/**
- * A 36px body row with a hairline above it. A plain row's hairline spans
- * only the text (`.data-table-plain-row` in canopy-tokens-core.css) and its
- * fill takes the row radius.
- */
 export function DataTableRow({
   onActivate,
+  onMouseDown,
   activateOnSpace = false,
   selected = false,
+  checked = false,
   focusable = false,
   dimmed = false,
   verticalAlign = 'middle',
@@ -716,25 +534,25 @@ export function DataTableRow({
   let tabIndex: number | undefined;
   if (interactive) tabIndex = 0;
   else if (focusable) tabIndex = -1;
-  // A plain row's fill sits on its cells, which carry the row radius.
   let fillClassName = '';
-  if (selected)
-    fillClassName = appearance === 'plain' ? '*:bg-muted' : 'bg-muted';
+  if (selected || checked)
+    fillClassName = appearance !== 'card' ? '*:bg-muted' : 'bg-muted';
   else if (interactive) {
     fillClassName =
-      appearance === 'plain' ? 'hover:*:bg-subtle' : 'hover:bg-subtle';
+      appearance !== 'card' ? 'hover:*:bg-subtle' : 'hover:bg-subtle';
   }
   return (
     <tr
       {...attributes}
       ref={ref}
       aria-current={selected ? 'true' : undefined}
+      data-checked={checked ? 'true' : undefined}
       tabIndex={tabIndex}
+      onMouseDown={onMouseDown}
       onClick={
         onActivate === undefined
           ? undefined
           : (event): void => {
-              // A drag that selected text is not a click on the row.
               const row = event.currentTarget;
               const selection = row.ownerDocument.getSelection();
               if (
@@ -743,7 +561,7 @@ export function DataTableRow({
               ) {
                 return;
               }
-              if (isRowTarget(event)) onActivate();
+              if (isRowTarget(event)) onActivate(event);
             }
       }
       onKeyDown={
@@ -758,14 +576,15 @@ export function DataTableRow({
               }
               if (event.target !== event.currentTarget) return;
               event.preventDefault();
-              onActivate();
+              onActivate(event);
             }
       }
       className={joinClasses(
-        appearance === 'plain'
-          ? 'data-table-plain-row group h-9 *:first:rounded-l-row *:last:rounded-r-row'
-          : 'group h-9 border-t border-line-base',
-        appearance === 'plain' &&
+        appearance === 'compact' ? 'group h-8' : 'group h-9',
+        appearance === 'card'
+          ? 'border-t border-line-base'
+          : 'data-table-plain-row *:first:rounded-l-row *:last:rounded-r-row',
+        appearance !== 'card' &&
           interactive &&
           'data-table-plain-row-activatable',
         VERTICAL_ALIGN_CLASS[verticalAlign],
@@ -780,21 +599,17 @@ export function DataTableRow({
 }
 
 export interface DataTableCellProps extends DataTableAttributes {
-  /** `right` for numbers. Every cell takes tabular figures. */
   readonly align?: DataTableAlign;
   readonly tone?: DataTableTone;
   readonly overflow?: DataTableOverflow;
   readonly showFrom?: DataTableBreakpoint;
   readonly colSpan?: number;
   readonly rowSpan?: number;
-  /** Renders the cell as the row's `<th scope="row">`. */
   readonly rowHeader?: boolean;
-  /** How session replay records a cell with private text. */
   readonly replay?: DataTableReplay;
   readonly children?: ReactNode;
 }
 
-/** One body cell: 12px side inset, one line unless it opts into wrapping. */
 export function DataTableCell({
   align = 'left',
   tone = 'secondary',
@@ -817,7 +632,6 @@ export function DataTableCell({
     useShowFromClass(showFrom),
     replay !== undefined && REPLAY_CLASS[replay],
   );
-  // Cut-off plain text keeps its full value in a native title.
   const title =
     attributes.title ??
     (overflow === 'truncate' &&
@@ -825,8 +639,6 @@ export function DataTableCell({
       ? String(children)
       : undefined);
   if (rowHeader) {
-    // A header spanning several rows heads them all; `scope="row"` would
-    // claim only the first, so the table's own header algorithm decides.
     return (
       <th
         {...attributes}
@@ -853,14 +665,12 @@ export function DataTableCell({
   );
 }
 
-/** One quiet line spanning the table when it has no rows. */
 export function DataTableEmptyRow({
   colSpan,
   title,
   testId,
 }: {
   readonly colSpan: number;
-  /** One short sentence: `No runs yet`. */
   readonly title: ReactNode;
   readonly testId?: string;
 }): JSX.Element {
@@ -876,25 +686,17 @@ export function DataTableEmptyRow({
 export interface DataTableSkeletonColumn {
   readonly align?: DataTableAlign;
   readonly showFrom?: DataTableBreakpoint;
-  /** The column label, which the sample values are drawn from. */
   readonly header?: string;
 }
 
-/** First-column samples, varied so the rows read as distinct records. */
 const SKELETON_FIRST_COLUMN = [
   'Sample record',
   'Another sample record',
   'Sample',
 ] as const;
 
-/** Right-aligned samples: numbers in tabular figures. */
 const SKELETON_NUMBERS = ['1,240', '86', '312'] as const;
 
-/**
- * A sample value for one cell, from the column model: a name in the first
- * column, a number in a right-aligned one, and the column's own label
- * elsewhere, so each bar is about as wide as that column's values.
- */
 function skeletonCellText(
   column: DataTableSkeletonColumn,
   columnIndex: number,
@@ -911,19 +713,11 @@ function skeletonCellText(
     : column.header;
 }
 
-/**
- * Sample rows in the table's own columns while its rows load: real
- * {@link DataTableRow}s and {@link DataTableCell}s holding plain values from
- * the column model. Wrap the whole {@link DataTableFrame} in the measured
- * `Skeleton`, which draws a bar over each value and announces the load; the
- * header band stays as itself.
- */
 export function DataTableSkeletonRows({
   columns,
   rows = 3,
   testId,
 }: {
-  /** One entry per column, in order. */
   readonly columns: ReadonlyArray<DataTableSkeletonColumn>;
   readonly rows?: number;
   readonly testId?: string;
@@ -955,42 +749,22 @@ export function DataTableSkeletonRows({
   );
 }
 
-// --------------------------------------------------------------- DataTable
-
 export interface DataTableColumn<T> {
-  /** Stable id: the React key, the sort key and the sort test id suffix. */
   readonly key: string;
   readonly header: string;
-  /** Keeps the header for screen readers only, such as an actions column. */
   readonly headerHidden?: boolean;
-  /** `right` for numbers, which also take tabular figures. */
   readonly align?: DataTableAlign;
-  /**
-   * Defaults to primary for the first column and secondary for the rest; a
-   * function picks it per row (an `Installed` status in the success ink).
-   */
   readonly tone?: DataTableTone | ((row: T) => DataTableTone);
   readonly overflow?: DataTableOverflow;
-  /** A CSS length; most useful with `layout="fixed"`. */
   readonly width?: string;
-  /** The narrowest the column may get, as a CSS length. */
   readonly minWidth?: string;
   readonly showFrom?: DataTableBreakpoint;
-  /** Renders this column's cells as row headers (`<th scope="row">`). */
   readonly rowHeader?: boolean;
-  /** A visible help icon beside the header, for a label that needs explaining. */
   readonly headerHint?: string;
-  /** A note on what the column means, shown on hover over the header. */
   readonly tooltip?: string;
-  /** How session replay records a column of private text. */
   readonly replay?: DataTableReplay;
   readonly render: (row: T, index: number) => ReactNode;
-  /**
-   * Makes the column sortable. Numbers compare numerically and strings with
-   * `localeCompare`; `null` is a missing value, which always sorts last.
-   */
   readonly sortValue?: (row: T) => number | string | null;
-  /** Direction of the first sort on this column. Numbers default to `desc`. */
   readonly firstSortDirection?: DataTableSortDirection;
 }
 
@@ -998,45 +772,24 @@ export interface DataTableProps<T> {
   readonly columns: ReadonlyArray<DataTableColumn<T>>;
   readonly rows: readonly T[];
   readonly rowKey: (row: T, index: number) => string;
-  /** Screen-reader name of the table. */
   readonly caption?: string;
-  /** The line shown in place of rows when there are none. */
   readonly emptyLabel?: ReactNode;
-  /**
-   * Shows the table in the measured skeleton: the header as itself, and
-   * sample rows from the column model drawn as bars.
-   */
   readonly loading?: boolean;
-  /** How many sample rows to show while loading (default 3). */
   readonly loadingRows?: number;
-  /** An optional header row of group labels above the column labels. */
   readonly columnGroups?: ReadonlyArray<DataTableColumnGroup>;
-  /** Sort on first render. Without it or `sort`, rows keep the input order. */
   readonly defaultSort?: DataTableSort;
-  /** The current sort, for a caller that owns it (`null`: unsorted). */
   readonly sort?: DataTableSort | null;
   readonly onSortChange?: (sort: DataTableSort) => void;
-  /** Makes rows targets: a click or Enter on a row calls this. */
   readonly onRowActivate?: (row: T) => void;
-  /** Rows that are not targets even though `onRowActivate` is set. */
   readonly isRowInert?: (row: T) => boolean;
   readonly selectedRowKey?: string | null;
-  /** Data attributes and ARIA state for each row. */
   readonly rowAttributes?: (row: T, index: number) => DataTableAttributes;
   readonly verticalAlign?: DataTableVerticalAlign;
   readonly layout?: 'auto' | 'fixed';
   readonly minWidth?: string;
-  /** What the columns' `showFrom` measures; see {@link DataTableFrameProps}. */
   readonly breakpoints?: DataTableBreakpoints;
   readonly stickyHeader?: boolean;
-  /**
-   * Root test id. Derived ids: `-empty` on the empty line, `-loading` on the
-   * loading status region and `-sort-<key>` on sort buttons. While loading,
-   * the root id is kept aside on the sample table, so it marks loaded rows
-   * only.
-   */
   readonly testId?: string;
-  /** Placement only: margin, width, visibility and flex participation. */
   readonly className?: string;
 }
 
@@ -1045,8 +798,6 @@ function compareSortValues(
   b: number | string | null,
   direction: number,
 ): number {
-  // Missing values sort last in both directions, mirroring the `—` the cell
-  // shows rather than floating to the top.
   if (a === null || b === null) {
     if (a === null && b === null) return 0;
     return a === null ? 1 : -1;
@@ -1064,11 +815,6 @@ function derivedTestId(
   return testId === undefined ? undefined : `${testId}-${suffix}`;
 }
 
-/**
- * A table of records, one per row, in the shared framed-card look. A column
- * with `sortValue` is sortable once `defaultSort`, `sort` or `onSortChange`
- * is set.
- */
 export function DataTable<T>({
   columns,
   rows,
@@ -1109,8 +855,6 @@ export function DataTable<T>({
     )?.sortValue;
     if (sortValue === undefined) return rows;
     const direction = sort.direction === 'asc' ? 1 : -1;
-    // A copy leaves the caller's array untouched; the sort is stable, so
-    // ties keep their input order.
     return [...rows].sort((a, b) =>
       compareSortValues(sortValue(a), sortValue(b), direction),
     );
@@ -1139,7 +883,6 @@ export function DataTable<T>({
   if (loading) {
     body = <DataTableSkeletonRows columns={columns} rows={loadingRows} />;
   } else if (sortedRows.length === 0) {
-    // Without a label the caller owns the empty state outside the table.
     if (emptyLabel !== undefined) {
       body = (
         <DataTableEmptyRow
@@ -1240,8 +983,6 @@ export function DataTable<T>({
     </DataTableFrame>
   );
   if (!loading) return table;
-  // The real table with sample rows, measured: the bars sit where the
-  // values will, and the rows replace them in place.
   return (
     <Skeleton
       loading
@@ -1254,7 +995,6 @@ export function DataTable<T>({
   );
 }
 
-/** Read-only file data with a sticky header and no application-table chrome. */
 export function CsvPreviewTable({
   header,
   rows,
@@ -1262,7 +1002,6 @@ export function CsvPreviewTable({
   readonly header: readonly string[] | null;
   readonly rows: readonly (readonly string[])[];
 }): JSX.Element {
-  // Separate borders: a collapsed border on a sticky header cell scrolls away.
   return (
     <table className="w-full border-separate border-spacing-0 text-xs">
       {header && (

@@ -8,24 +8,6 @@ import {
   type Recipient,
 } from './email-event-schema';
 
-/**
- * Avro-JSON union codec for `EMAIL_SEND_REQUESTED`.
- *
- * The Pub/Sub message body is the Avro **JSON** encoding of the event. Two
- * constructs need explicit wrapping/unwrapping relative to the plain JS object:
- *
- *   1. Nullable fields (Avro `["null",T]`) — a non-null value is encoded
- *      under its Avro primitive name; a null value is encoded as `null`.
- *   2. The `payload` union of named records — encoded as
- *      `{ "<RecordName>": { ...fields } }`.
- *
- * Everything else (envelope scalars, the recipients array, and non-nullable
- * numeric fields) is encoded verbatim.
- *
- * The nullable-field tables below mirror the generated `.avsc`; a contract test
- * cross-checks them against the committed schema so they cannot silently drift.
- */
-
 export type AvroJsonValue =
   | string
   | number
@@ -36,10 +18,8 @@ export type AvroJsonValue =
 
 export type AvroJsonObject = { [key: string]: AvroJsonValue };
 
-/** Nullable string fields on the `Recipient` record. */
 const RECIPIENT_NULLABLE_FIELDS = ['name'] as const;
 
-/** Nullable fields per payload record, keyed by template. */
 const PAYLOAD_NULLABLE_FIELDS: Record<LaunchEmailTemplate, readonly string[]> =
   {
     'renewal-receipt': [
@@ -79,12 +59,6 @@ const WORK_DIGEST_NULLABLE_DOUBLE_FIELDS = [
   'previousPlanCount',
   'previousWorktreeCount',
 ] as const;
-
-/** Exposed for the drift test (kept internal to the codec otherwise). */
-export const __codecNullableFields = {
-  recipient: RECIPIENT_NULLABLE_FIELDS,
-  payload: PAYLOAD_NULLABLE_FIELDS,
-} as const;
 
 function encodeNullableString(value: string | null): AvroJsonValue {
   return value === null ? null : { string: value };
@@ -143,13 +117,6 @@ function decodeRecord(
         ? decodeNullableString(value, key)
         : value;
   }
-  // Every nullable field is generated with an Avro `"default": null`, which is
-  // what lets a reader accept a record a producer wrote before that field
-  // existed. This hand-rolled codec has to honor that default explicitly:
-  // without it, a message published by an older producer decodes to an object
-  // missing the key entirely and the Zod parse below rejects it as `Required`,
-  // turning a deliberately backward-compatible schema change into a hard
-  // failure for every message already in the topic when the worker rolls out.
   for (const key of [...nullableFields, ...nullableDoubleFields]) {
     if (!(key in out)) out[key] = null;
   }
@@ -269,10 +236,6 @@ function encodePayload(payload: EmailPayload): AvroJsonObject {
   return { [payloadRecordName(payload.template)]: record };
 }
 
-/**
- * Encode a (validated) event into its Avro-JSON union representation. The
- * publisher validates with Zod before calling this; see `serializeEmailEvent`.
- */
 export function encodeEmailEventToAvroJson(
   event: EmailSendRequested,
 ): AvroJsonObject {
@@ -325,9 +288,6 @@ function decodePayload(value: AvroJsonValue): unknown {
   );
 }
 
-/**
- * Decode and validate an Avro-JSON union representation back to an event.
- */
 export function decodeEmailEventFromAvroJson(
   json: unknown,
 ): EmailSendRequested {
@@ -356,19 +316,11 @@ export function decodeEmailEventFromAvroJson(
   return EmailSendRequestedSchema.parse(decoded);
 }
 
-/**
- * Validate an event and serialize it to the Pub/Sub message body string
- * (Avro-JSON union representation). This is the publisher's encode path.
- */
 export function serializeEmailEvent(event: EmailSendRequested): string {
   const validated = EmailSendRequestedSchema.parse(event);
   return JSON.stringify(encodeEmailEventToAvroJson(validated));
 }
 
-/**
- * Parse a Pub/Sub message body string and validate it as an event. This is the
- * worker's decode path.
- */
 export function deserializeEmailEvent(body: string): EmailSendRequested {
   const json: unknown = JSON.parse(body);
   return decodeEmailEventFromAvroJson(json);

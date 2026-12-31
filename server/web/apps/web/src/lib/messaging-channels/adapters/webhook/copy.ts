@@ -1,19 +1,11 @@
-// ---------------------------------------------------------------------------
-// What the personal webhook says (CAN-9006). The caller is a script, a
-// Shortcut or an automation, and only it reads these, so each is one plain
-// sentence it can show or log as is: no markup, no mentions, no links.
-// ---------------------------------------------------------------------------
-
 import type {
   ChannelCopy,
   ChannelRenderedText,
 } from '@/lib/messaging-channels/core/contract';
 import { CHANNEL_UNNAMED_COMPUTER } from '@/lib/messaging-channels/core/contract';
 
-/** The longest reply body, in characters (the protocol's 16,000 cap). */
 export const WEBHOOK_REPLY_BODY_MAX = 16_000;
 
-/** The longest status line, in characters. */
 const WEBHOOK_STATUS_LINE_MAX = 300;
 
 const MAX_COMPUTER_NAME_LENGTH = 80;
@@ -30,7 +22,6 @@ function oneLine(value: string, max: number): string {
   return Array.from(line).slice(0, max).join('');
 }
 
-/** Cuts text to `budget` characters without splitting a surrogate pair. */
 function cut(text: string, budget: number): ChannelRenderedText {
   const characters = Array.from(text);
   if (characters.length <= budget) return { body: text, truncated: false };
@@ -40,7 +31,6 @@ function cut(text: string, budget: number): ChannelRenderedText {
   };
 }
 
-/** The webhook's copy, for the brand the worker speaks for. */
 export function createWebhookCopy(context: {
   readonly product: string;
 }): ChannelCopy {
@@ -102,8 +92,6 @@ export function createWebhookCopy(context: {
     statusLine: (raw) => oneLine(raw, WEBHOOK_STATUS_LINE_MAX),
     cardText: (base, line) => (line === undefined ? base : `${base}\n${line}`),
     cardBase: (text) => text,
-    // The channel tables don't track work, so the card lines never show;
-    // each still reads sensibly if a later change turns tracking on.
     trackingLine: (kind) => `Status: ${kind.replace('_', ' ')}`,
     trackingExpiredPost: () => 'Stopped following this work.',
     trackingTurnStopped: () =>

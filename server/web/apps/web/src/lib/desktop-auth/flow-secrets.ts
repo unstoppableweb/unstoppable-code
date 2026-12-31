@@ -1,12 +1,3 @@
-// Secret handling for in-app desktop sign-in flows (CAN-10018).
-//
-// Random values (start codes, browser nonces, two-factor challenges) are
-// stored only as `hashApiKey` digests. The one value that must be read back is
-// the Better Auth credential a second-factor challenge waits on, which is
-// encrypted at rest with a key derived from BETTER_AUTH_SECRET and domain
-// separated from the mobile flow's key, so neither table's ciphertext decrypts
-// under the other's.
-
 import {
   createCipheriv,
   createDecipheriv,
@@ -19,8 +10,6 @@ import { hashApiKey } from '@/lib/api-keys';
 const FLOW_SECRET_BYTES = 32;
 const ENCRYPTION_INFO = 'desktop-auth-flow-session';
 
-// PKCE (RFC 7636), S256 only: the challenge is the 43-character base64url
-// SHA-256 of a 43-128 character verifier from the unreserved set.
 export const PKCE_CHALLENGE_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 export const PKCE_VERIFIER_PATTERN = /^[A-Za-z0-9._~-]{43,128}$/;
 
@@ -80,8 +69,6 @@ export function decryptFlowCredential(value: string): string {
   const parts = value.split('.');
   if (parts.length !== 3) throw new FlowSecretError();
   const [iv, tag, ciphertext] = parts;
-  // Resolved outside the try: a missing secret is a server fault, not a bad
-  // challenge.
   const key = encryptionKey();
   try {
     const decipher = createDecipheriv(

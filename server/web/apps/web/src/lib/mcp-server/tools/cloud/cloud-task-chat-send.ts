@@ -171,7 +171,6 @@ const sendProgressSchema = z.strictObject({
 });
 type SendProgress = z.infer<typeof sendProgressSchema>;
 
-/** Settings progress is private to this route; keep the shared scope strict. */
 function parseSendWriteScope(value: unknown) {
   const parsed = sendProgressSchema.safeParse(value);
   if (!parsed.success) return null;
@@ -1342,7 +1341,6 @@ async function run(
       input.settings?.auto === true ||
       input.settings?.plugins !== undefined
     ) {
-      // Refresh committed settings and re-check write access before posting.
       const refreshed = await resolveTarget(input, context, resumedClaim);
       if (!refreshed.ok) {
         await releaseForSettings();
@@ -1525,7 +1523,6 @@ export const managedTaskChatSendRoute: ManagedHostRoute<
 > = {
   managed: run,
   managedAuthorizeCollection: async (input, context) => {
-    // inspectReceipt re-authorizes a receipt's project before it is returned.
     const inspection = await inspectReceipt(input, context);
     if (inspection.kind === 'return') {
       return inspection.outcome.ok

@@ -22,19 +22,12 @@ import type {
 } from './sidebar-store';
 import { sidebarChromeScopeMatches } from './sidebar-store';
 
-/**
- * Publish `/chat`'s high-fidelity projection upward into the app-shell rail.
- * Its `releaseSeed` is handed back to the baseline when the owner unmounts.
- */
 export function useSidebarLiveSource(value: SidebarValueInput): void {
   const store = useSidebarStore();
   const { isGuest } = useGuestGate();
   const owner = useRef<symbol>(undefined);
   if (owner.current === undefined) owner.current = Symbol('sidebar-live');
 
-  // Claim and first publication are separate layout effects in declaration
-  // order. They run in one commit, while getTier remains `baseline` until the
-  // publication lands, so there is no baseline -> empty-live paint.
   useLayoutEffect(() => {
     if (!isGuest) return store.claimLive(owner.current!);
   }, [store, isGuest]);
@@ -43,7 +36,6 @@ export function useSidebarLiveSource(value: SidebarValueInput): void {
   }, [store, value, isGuest]);
 }
 
-/** Publish route-owned frame behavior without putting streamed value in React context. */
 export function useSidebarChrome(
   chrome: Partial<SidebarChrome>,
   scope: SidebarChromeScope,
@@ -74,12 +66,6 @@ export function useSidebarDrawer(): {
   };
 }
 
-/**
- * Client-side navigation for the rail's anchors. A full document load re-runs
- * every provider, refetches the rail, and re-parses the app bundle; the rail
- * persists across a client navigation, so its links route through Next.
- * `undefined` where no provider owns a router: anchors then navigate natively.
- */
 export function useSidebarNavigateHref(): ((href: string) => void) | undefined {
   return useContext(SidebarNavigateHrefContext);
 }
@@ -95,11 +81,6 @@ export function useSidebarSnapshot(): RemoteControlSessionShellState | null {
 
 const NO_SUBSCRIPTION = (): (() => void) => (): void => {};
 
-/**
- * The rail's snapshot where a sidebar provider is mounted, else `null`, for
- * surfaces that can reuse what the rail already loaded but also render
- * outside the signed-in frame (and in tests without it).
- */
 export function useOptionalSidebarSnapshot(): RemoteControlSessionShellState | null {
   const store = useContext(SidebarStoreContext);
   const read = (): RemoteControlSessionShellState | null =>

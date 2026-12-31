@@ -1,10 +1,6 @@
 import type { AgentDelegationSnapshot } from '@canopy/protocol/delegation';
 import type { DelegatedAgentCallBlock } from '../types';
 
-// Schema-free on purpose: the renderer loads the package index at startup, and
-// the card-state fitter's protocol schemas cost about 23 MB of heap there.
-
-/** Raw-row copies are immutable fallbacks; aliases are derived on V2 overlay. */
 export const STREAM_CARD_KEY_CLASSES = {
   type: 'creation',
   delegationId: 'creation',
@@ -56,9 +52,7 @@ export const STREAM_CARD_KEY_CLASSES = {
   workspaceObservation: 'live-only',
   feed: 'live-only',
   feedAssignment: 'live-only',
-  // Cloud chats' model name; desktop's route snapshot names its model.
   requestedModelLabel: 'live-only',
-  // Cloud chats' report of the child's route (CAN-6787), as for the label.
   reportedRoute: 'live-only',
   streamRevision: 'read-only',
 } as const satisfies Record<
@@ -76,10 +70,11 @@ const SETTLED_STATUSES: ReadonlySet<AgentDelegationSnapshot['status']> =
   ]);
 
 type MutableSnapshot = {
-  -readonly [Key in keyof AgentDelegationSnapshot]: AgentDelegationSnapshot[Key];
+  -readonly [
+    Key in keyof AgentDelegationSnapshot
+  ]: AgentDelegationSnapshot[Key];
 };
 
-/** Legacy durable projection. Keep its spread/delete and property order unchanged. */
 export function persistedDelegationSnapshot(
   snapshot: AgentDelegationSnapshot,
 ): AgentDelegationSnapshot {
@@ -93,7 +88,6 @@ export function persistedDelegationSnapshot(
   delete persisted.approvalPending;
   delete persisted.stopRequested;
   delete persisted.workspaceObservation;
-  // Feed reads and hand-off receipts answer the calling agent; never card state.
   delete persisted.feed;
   delete persisted.feedAssignment;
   if (persisted.control?.status === 'accepted') delete persisted.control;

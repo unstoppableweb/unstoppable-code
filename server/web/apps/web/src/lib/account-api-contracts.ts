@@ -1,25 +1,9 @@
-/**
- * Shared web-authentication communication contracts (Transport plan).
- *
- * The browser-safe account settings contracts (provider ids, account API
- * routes, request/response shapes, guards and error strings) now live in
- * `@canopy/protocol/settings` so hosted settings on desktop and web share one
- * definition. This module re-exports them so existing web imports keep
- * working, and keeps the web-only pieces: the callbackURL rule, auth
- * navigation routes, the sign-in CTA label, and cookie/header names.
- *
- * Everything here is isomorphic (no Node-only or browser-only APIs) so it can be
- * imported from server route handlers, middleware, and client components alike.
- */
-
 import { CALLBACK_URL_PARAM, sanitizeCallbackURL } from '@/lib/callback-url';
 import {
   BETTER_AUTH_SECURE_SESSION_COOKIE,
   BETTER_AUTH_SESSION_COOKIE,
 } from '@/lib/better-auth-session-cookies';
 
-// Re-export the shared callbackURL rule so a single import surfaces the whole
-// contract to consumers (Contract C).
 export { CALLBACK_URL_PARAM, sanitizeCallbackURL };
 
 export {
@@ -93,7 +77,6 @@ export {
   type UsernameAvailabilityResponse,
 } from '@canopy/protocol/settings/account';
 
-/** Resolve an internal auth return path against the browser's frontend origin. */
 export function absoluteFrontendAuthCallback(
   path: string,
   frontendOrigin: string,
@@ -101,38 +84,10 @@ export function absoluteFrontendAuthCallback(
   return new URL(path, frontendOrigin).toString();
 }
 
-/** Better Auth client `twoFactorPage` target (Contract A). */
 export const TWO_FACTOR_PAGE = '/two-factor';
 
-/* -------------------------------------------------------------------------- */
-/* Canonical auth CTA copy                                                    */
-/* -------------------------------------------------------------------------- */
-
-/**
- * The one canonical label for the "start authenticating" action.
- *
- * `docs/ux-writing/sign-in.md` locks the verb form to `Log in` (sentence case,
- * two words); the noun/adjective form is `login` ("Login methods"). The
- * designer chose `Log in` over the earlier `Sign in` (Daniil, 2026-12-02:
- * "Use Log in"); `Sign up` is unchanged. `Sign in`, `Log In`, and a bare
- * `Login` are never button copy.
- *
- * Every `apps/web` header imports this instead of typing the string, so a new
- * header cannot quietly reintroduce a variant the way the generic and
- * Unstoppable ones previously diverged. Other web CTAs (the login page, the
- * auth layout, the login dialog) still carry their own literals and rely on
- * the check below. `pnpm run copy:check-sign-in` is the
- * enforcement backstop for the literals this constant does not cover (including
- * the desktop renderer, which deliberately keeps its own literals rather than
- * taking a cross-package dependency for one two-word string).
- */
 export const LOG_IN_LABEL = 'Log in';
 
-/* -------------------------------------------------------------------------- */
-/* Route & navigation paths (Contracts B & C)                                 */
-/* -------------------------------------------------------------------------- */
-
-/** Client-facing navigation routes participating in the auth flow (Contract C). */
 export const AUTH_NAV_ROUTES = {
   login: '/login',
   authComplete: '/auth-complete',
@@ -140,62 +95,23 @@ export const AUTH_NAV_ROUTES = {
   account: '/account',
 } as const;
 
-/** App-owned fallback for errors raised before Better Auth reads OAuth state. */
 export const OAUTH_ERROR_CALLBACK_URL = `${AUTH_NAV_ROUTES.login}?error=oauth`;
 
-/**
- * Build the `/auth-complete?callbackURL=<encoded target>` URL that funnels a
- * completed sign-in through the server-side landing decision (Contract C).
- *
- * Every terminal sign-in navigation (OAuth, email/password, and the 2FA gate)
- * routes through this single chokepoint so `/auth-complete` can interpose the
- * 2FA gate and the team-landing override server-side, before paint. The
- * sanitized internal target travels as a nested `callbackURL` query value.
- */
 export function buildAuthCompleteUrl(target: string): string {
   return `${AUTH_NAV_ROUTES.authComplete}?${CALLBACK_URL_PARAM}=${encodeURIComponent(
     target,
   )}`;
 }
 
-/* -------------------------------------------------------------------------- */
-/* Contract D — Cookies                                                       */
-/* -------------------------------------------------------------------------- */
-
-/**
- * Custom 2FA completion cookie (Contract D). HttpOnly and HMAC-signed
- * server-side against the user id. Session completion cookies are also bound to
- * the post-verification session token; trusted-device cookies instead rely on
- * the signed user id plus the 30-day server-side age check.
- */
 export const TWO_FACTOR_VERIFIED_COOKIE = 'canopy.two_factor_verified';
 
-/**
- * Header a bearer (mobile) client sends to present the 2FA proof it received at
- * mobile OAuth token exchange. Bearer requests carry no cookies, so the proof —
- * the same signed value as {@link TWO_FACTOR_VERIFIED_COOKIE}, bound to the
- * bearer session token — travels in this header instead.
- */
 export const TWO_FACTOR_VERIFIED_HEADER = 'x-two-factor-verified';
 
-/**
- * Max-Age (seconds) for the completion cookie when "trust this device" is
- * selected; otherwise it is a session cookie (Contract D).
- */
 export const TWO_FACTOR_VERIFIED_TRUST_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
 
-/**
- * Better Auth cookies referenced by the flow (Contract D). The frontend does not
- * set these; they inform proxy/middleware and route behavior. The `Secure`
- * variants are used when `NODE_ENV === 'production'`.
- */
 export const BETTER_AUTH_COOKIES = {
-  /** Full session cookie. */
   sessionToken: BETTER_AUTH_SESSION_COOKIE,
-  /** Full session cookie (production `__Secure-` prefix). */
   sessionTokenSecure: BETTER_AUTH_SECURE_SESSION_COOKIE,
-  /** Temporary cookie set after a credential sign-in for a 2FA user. */
   twoFactor: 'better-auth.two_factor',
-  /** Temporary 2FA cookie (production `__Secure-` prefix). */
   twoFactorSecure: '__Secure-better-auth.two_factor',
 } as const;

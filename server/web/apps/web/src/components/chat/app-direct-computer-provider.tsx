@@ -1,16 +1,5 @@
 'use client';
 
-// ---------------------------------------------------------------------------
-// The app-wide direct child (PR 4 of the sidebar overhaul).
-//
-// The rail's Bots section lists the controlled computer's Bots on every
-// signed-in route, not only `/chat`, so the computer's child lives here,
-// beside the app-wide attach, while the account's Bots Labs choice is on.
-// `/chat` and the Marketplace reuse it through `useDirectComputerChild`
-// rather than opening a second adapter for the same computer, and the
-// registry is read once for every page through `BotsSnapshotProvider`.
-// ---------------------------------------------------------------------------
-
 import { useMemo, type JSX, type ReactNode } from 'react';
 import { BotsSnapshotProvider } from '@canopy/app-state/bots';
 import { useBotsLabsEnabled } from '@/components/bots/bots-labs';
@@ -28,7 +17,6 @@ export function AppDirectComputerProvider({
   billingOn,
   children,
 }: {
-  /** As `/chat` resolves its mode, so both name the same computer. */
   readonly billingOn: boolean;
   readonly children: ReactNode;
 }): JSX.Element {
@@ -54,8 +42,6 @@ export function AppDirectComputerProvider({
       billingOn,
     ],
   );
-  // Only the Bots section needs the computer on every route: without Bots
-  // Labs, pages open the computer themselves as before.
   const computer =
     botsLabsEnabled && mode.kind === 'direct' ? mode.computer : null;
   const child = useOwnDirectComputerChild({ direct, computer });

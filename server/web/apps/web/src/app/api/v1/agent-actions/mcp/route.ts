@@ -10,16 +10,12 @@ export const dynamic = 'force-dynamic';
 
 const ROUTE = 'agent-actions/mcp';
 
-export const POST = v1Route(
-  ROUTE,
-  (request: Request): Promise<Response> =>
-    handleAgentActionMcpRequest(request, { after }),
+export const POST = v1Route(ROUTE, (request: Request): Promise<Response> =>
+  handleAgentActionMcpRequest(request, { after }),
 );
-export const GET = v1Route(
-  ROUTE,
-  async (): Promise<Response> => agentActionMcpMethodNotAllowed(),
+export const GET = v1Route(ROUTE, async (): Promise<Response> =>
+  agentActionMcpMethodNotAllowed(),
 );
-export const DELETE = v1Route(
-  ROUTE,
-  async (): Promise<Response> => agentActionMcpMethodNotAllowed(),
+export const DELETE = v1Route(ROUTE, async (): Promise<Response> =>
+  agentActionMcpMethodNotAllowed(),
 );

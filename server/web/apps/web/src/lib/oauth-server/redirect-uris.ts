@@ -5,7 +5,6 @@ import {
 
 type RawLoopbackUri = { hostname: string; port: string | null; rest: string };
 
-/** Parse only the literal callback spelling allowed by the CIMD exception. */
 function rawLoopbackUri(value: string): RawLoopbackUri | null {
   const match =
     /^http:\/\/(127\.0\.0\.1|localhost)(?::([0-9]{1,5}))?((?:[/?][^#]*)?)$/.exec(
@@ -22,13 +21,6 @@ function rawLoopbackUri(value: string): RawLoopbackUri | null {
   return { hostname: match[1], port, rest: match[3] };
 }
 
-/**
- * The approved redirect URI for this request, or null. Matching is exact,
- * except that a CIMD client's registered `http://127.0.0.1/...` or
- * `http://localhost/...` callback also accepts any port with the same scheme,
- * host, path and query (native apps pick a free port). Pre-registered
- * clients, Cursor included, are always exact.
- */
 export function matchRedirectUri(
   client: Pick<ResolvedOAuthClient, 'kind' | 'redirectUris'>,
   requested: string,
@@ -38,7 +30,6 @@ export function matchRedirectUri(
   if (client.kind !== 'cimd') return null;
   const asked = rawLoopbackUri(requested);
   if (asked === null) return null;
-  // Native apps pick a free port, so the port is ignored on both sides.
   const matches = client.redirectUris.some((registered) => {
     const known = rawLoopbackUri(registered);
     return (
@@ -57,13 +48,6 @@ export type AuthorizationTrust = {
   recognizedClient: boolean;
 };
 
-/**
- * The per-authorization trust snapshot. Verified only for a recognized client
- * ending on one of its own HTTPS callbacks: a pre-registered client's
- * configured ones, or one listed in a reviewed-origin CIMD document. Every
- * loopback flow and every unrecognized CIMD flow is unverified. This is
- * disclosure for the person, never a limit on what they may grant.
- */
 export function authorizationTrust(
   client: ResolvedOAuthClient,
   redirectUri: string,

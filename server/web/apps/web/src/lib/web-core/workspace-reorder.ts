@@ -1,15 +1,3 @@
-// ---------------------------------------------------------------------------
-// Web core `core.workspace.reorder` (CAN-5710).
-//
-// The sidebar's project move over the cloud reorder the REST route uses
-// (`reorderWorkspaces`), among the caller's own projects only. The move is
-// among `visibleWorkspaceIds`; every other project keeps its slot. It is
-// relative, so it commits in one transaction with its keyed outcome: a retry
-// after a lost answer replays it instead of moving again. Cloud ordering is
-// last-write-wins with no collection revision, so an `expectedRevision` is
-// refused rather than ignored.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { z } from 'zod';
 import {
@@ -28,8 +16,6 @@ import { write } from '@/lib/web-core/workspace-commands';
 const reorder =
   CORE_WORKSPACE_METADATA_INSTRUCTION_DEFINITIONS['core.workspace.reorder'];
 
-// The W5 params leave `_meta` to a host that splits it off; this transport
-// keeps a keyed call's `_meta` in its params.
 const ReorderParamsSchema = CoreWorkspaceReorderParamsSchema.extend({
   _meta: CanopyRequestMetadataSchema.extend({
     idempotencyKey: z.string().min(1).max(512),
@@ -40,7 +26,6 @@ type ReorderParams = CoreWorkspaceReorderParams & {
 };
 
 export interface WebCoreWorkspaceReorderDeps {
-  /** Writes through `tx`, which also stores the keyed outcome. */
   readonly reorderWorkspaces: (
     tx: Prisma.TransactionClient,
     userId: number,
@@ -48,12 +33,10 @@ export interface WebCoreWorkspaceReorderDeps {
     overWorkspaceId: string,
     visibleWorkspaceIds: readonly string[],
   ) => Promise<void>;
-  /** The move is relative, so it and its outcome commit together. */
   readonly withIdempotency: typeof withTransactionalIdempotency;
 }
 
 const DEFAULT_DEPS: WebCoreWorkspaceReorderDeps = {
-  // Loaded lazily: the cloud services bring the persistence layer.
   reorderWorkspaces: async (tx, userId, active, over, visible) =>
     (await import('@/lib/cloud/cloud-service')).reorderWorkspacesInTransaction(
       tx,
@@ -89,7 +72,6 @@ export async function reorderWebCoreWorkspaces(
     params._meta.idempotencyKey,
     params,
     async (tx) => {
-      // A project that is not the caller's, or not shown, is not found.
       await write('core.workspace', () =>
         deps.reorderWorkspaces(
           tx,

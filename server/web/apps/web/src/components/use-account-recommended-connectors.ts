@@ -29,21 +29,11 @@ export interface RecommendedConnectorsSession {
 
 const unavailable = (): null => null;
 
-/**
- * Where Customize lists recommendations: the MCP servers tab's Needs you and,
- * since CAN-9875, All's "Recommended by" section.
- */
 const RECOMMENDATIONS_ROUTES: ReadonlySet<string> = new Set([
   MARKETPLACE_PUBLIC_PATH,
   '/portal/plugins/mcp',
 ]);
 
-/**
- * The connection this hook opens on Customize's All and MCP servers tabs
- * (`RECOMMENDATIONS_ROUTES`), for the page's
- * other web core reads and writes (CAN-6924), so nothing opens a second one.
- * Null while it opens; undefined where none opens (REST).
- */
 export const McpRouteWebCoreContext = createContext<
   WebCoreConnection | null | undefined
 >(undefined);
@@ -52,7 +42,6 @@ export function useMcpRouteWebCore(): WebCoreConnection | null | undefined {
   return useContext(McpRouteWebCoreContext);
 }
 
-/** Whether a client is the one committed for the current connection. */
 class ClientLease {
   private active = false;
 
@@ -70,12 +59,6 @@ class ClientLease {
 }
 const unsubscribe = (): void => {};
 
-/**
- * Requests still in flight. Leaving the MCP route keeps the connection while
- * one runs, so a Not now across several scopes finishes every write. The
- * count drops a task after a request settles: the next scope's write starts
- * in the microtasks right after the previous reply.
- */
 class PendingRequests {
   private count = 0;
   private readonly listeners = new Set<() => void>();
@@ -111,7 +94,6 @@ export function useAccountRecommendedConnectors(
   session: RecommendedConnectorsSession | undefined,
 ): {
   readonly client: RecommendedConnectorsClient | undefined;
-  /** Null while it opens; undefined while this route opens none. */
   readonly connection: WebCoreConnection | null | undefined;
 } {
   const pathname = usePathname();
@@ -121,7 +103,6 @@ export function useAccountRecommendedConnectors(
     pending.isPending,
     idle,
   );
-  // A new account or auth generation still closes the connection at once.
   const enabled =
     session !== undefined && (RECOMMENDATIONS_ROUTES.has(pathname) || writing);
   const connection = useWebCoreConnection({
@@ -153,13 +134,11 @@ export function useAccountRecommendedConnectors(
       }
     | undefined => {
     if (connection === null || generation === null) return undefined;
-    // Replies count only while this client is the committed one.
     const lease = new ClientLease();
     const inner = createWebCoreRecommendedConnectorsClient(
       connection,
       (): boolean => lease.isActive(),
     );
-    // Cue readers on this port, told when a write landed (CAN-8460 05a).
     const changeListeners = new Set<() => void>();
     const notifyAfter = <T>(write: Promise<T>): Promise<T> =>
       write.then((value) => {
@@ -170,8 +149,6 @@ export function useAccountRecommendedConnectors(
       list: (filter) => pending.track(inner.list(filter)),
       onChange: (listener) => {
         changeListeners.add(listener);
-        // An account connected (a sign-in completion) or disconnected changes
-        // whether a recommendation still needs connecting.
         window.addEventListener(
           ACCOUNT_MCP_CONNECTIONS_CHANGED_EVENT,
           listener,
@@ -187,8 +164,6 @@ export function useAccountRecommendedConnectors(
         };
       },
       dismiss: (request) => pending.track(notifyAfter(inner.dismiss(request))),
-      // Use here (CAN-8460 phase 04c): the guarded add, tracked like a Not
-      // now so leaving the route waits for it.
       ...(inner.useHere === undefined
         ? {}
         : {
@@ -210,7 +185,6 @@ export function useAccountRecommendedConnectors(
     current.lease.activate();
     return (): void => {
       current.lease.release();
-      // The next port starts its own cache; this one's listeners go with it.
       releaseRecommendedConnectorsCache(current.port);
     };
   }, [current]);

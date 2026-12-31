@@ -1,27 +1,3 @@
-// ---------------------------------------------------------------------------
-// `core.chat.live.events` (CAN-5984): one cloud chat's provisional reply as
-// Agentic Core streams it, for clients that read the web core.
-//
-// Live output is not the transcript: nothing here writes the cloud chat feed,
-// and `core.chat.events` revisions never move for it. Each attach reads the
-// chat's Core snapshot and, while a turn runs, reads Core's event stream from
-// the snapshot's `streamResume`, which replays the turn's reply from its
-// start. So every attach rebuilds the whole reply: it opens with one `turn`
-// item carrying all of it, then `append` items (at most one per
-// LIVE_FLUSH_MS) at the lengths the client holds, then a finished `turn`. A
-// queued next turn follows in the same stream; when none runs it yields
-// `idle` and completes, so a stream never outlives the turns it shows.
-// Revision 3 also sends a `files` item, at most one per LIVE_FILES_MS, when
-// the turn changes files or makes an artifact (CAN-6924).
-//
-// Cursors only order items: each run numbers them from the wall clock, above
-// anything an earlier run sent, and a client never needs one to resume.
-// Access is the chat's VIEW, checked on every run and before every attach;
-// a shared chat's viewer is rechecked before each item, as their
-// `core.chat.events` items are (CAN-6924). Revocation ends the connection's
-// push stream, which aborts the run and its Core read.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   CORE_CHAT_LIVE_STREAM_DEFINITIONS,
@@ -50,25 +26,12 @@ type LiveParams = z.output<typeof LIVE.params>;
 const log = loggerFor('web-core');
 
 export const CHAT_LIVE_CURSOR_EPOCH = 'web-core-chat-live-1';
-/** The longest a change waits before it is sent. */
 export const LIVE_FLUSH_MS = 100;
-/**
- * The least time between two `files` items: each one makes the client read
- * its files and restart a mention search, which must get time to land.
- */
 export const LIVE_FILES_MS = 2_000;
-/** A reattach's replay counts as done once Core is quiet this long. */
 export const LIVE_QUIET_MS = 50;
-/** The opening item waits no longer than this for the replay to end. */
 export const LIVE_OPEN_MS = 1_000;
-/**
- * How long a root `error` frame waits for the turn's finish before the
- * snapshot is asked whether the turn still runs: Core may send the error
- * before its finish, or instead of one.
- */
 export const LIVE_ERROR_SETTLE_MS = 5_000;
 const MAX_IN_FLIGHT = 1024;
-/** How long a snapshot may still name a turn this run saw finish. */
 const FINISHED_RECHECK_MS = 500;
 const FINISHED_RECHECKS = 10;
 
@@ -78,27 +41,17 @@ export interface LiveChatScope {
   readonly chatId: string;
 }
 
-/** The turn a chat's snapshot says is running. */
 export interface LiveTurn {
   readonly turnId: string;
-  /** Core's turn namespace, which the turn's stream frames carry. */
   readonly sourceKey: string;
   readonly promptMessageId: string | null;
-  /** Core's stream position just after the turn's `message.start`. */
   readonly resume: string;
-  /** When the turn started, as Core's turn names it. */
   readonly startedAt?: string;
 }
 
 export interface LiveChat {
-  /** A shared chat viewer's access recheck, run before each item is sent. */
   readonly recheck?: () => Promise<boolean>;
-  /** The running turn, or null when none runs. */
   turn(): Promise<LiveTurn | null>;
-  /**
-   * Core's event stream from `resume`, or null while Core is unavailable
-   * (the pump resumes later). Typed refusals are terminal.
-   */
   events(
     resume: string,
     signal: AbortSignal,
@@ -106,10 +59,6 @@ export interface LiveChat {
 }
 
 export interface LiveChatSources {
-  /**
-   * The chat when the caller may view it in `scope` (a typed not_found
-   * otherwise), or null for a conversation v1 chat.
-   */
   chat(session: WebCoreSession, scope: LiveChatScope): Promise<LiveChat | null>;
 }
 
@@ -125,27 +74,18 @@ const conversationV1 = (): WebCoreError =>
     { details: { reason: 'conversation_v1' } },
   );
 
-/**
- * A final refusal ends the stream; anything else, a retryable one included
- * (Core answering 429 or 5xx), pauses it until the pump resumes it.
- */
 function pauseUnlessRefused(error: unknown): void {
   if (error instanceof WebCoreError && error.payload.retry.kind === 'never')
     throw error;
   log.warn('web core live output unavailable', { error });
 }
 
-/** One execution of a turn: a replacement execution has another source. */
 const executionOf = (turn: LiveTurn): string =>
   `${turn.turnId}\u0000${turn.sourceKey}`;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
-/**
- * A protocol v2 finish's committed reply (`assistantMessageId` and the
- * canonical `message`), or null on a legacy finish.
- */
 function committedReply(
   data: unknown,
 ): { id: string; text: string; reasoning?: string } | null {
@@ -200,7 +140,6 @@ async function open(
     Number.isSafeInteger(cursor.sequence)
       ? cursor
       : null;
-  // One files window back, so a fresh run's first files item goes out at once.
   return {
     from: {
       daemonEpoch: CHAT_LIVE_CURSOR_EPOCH,
@@ -214,27 +153,18 @@ async function open(
   };
 }
 
-/** What the client holds of one turn's reply, and what it was last sent. */
 interface Reply {
   readonly turn: LiveTurn;
   text: string;
   reasoning: string;
   sentText: number;
   sentReasoning: number;
-  /** Whether the client holds the turn at all (a `turn` item went out). */
   opened: boolean;
-  /** Whether a root `message.start` was seen, for the next one's separator. */
   started: boolean;
 }
 
-/**
- * How an attach ended: its execution finished, Core's stream closed (pause
- * and attach again), or a replacement execution of the turn began on the
- * stream (attach to it at once).
- */
 type Settled = { readonly kind: 'finished' | 'reattach' | 'replaced' };
 
-/** One of the running turn's tool calls, as a revision 2 `tool` item has it. */
 interface LiveTool {
   readonly toolName: string;
   readonly input: string;
@@ -244,11 +174,6 @@ interface LiveTool {
 
 const TICK: unique symbol = Symbol('tick');
 
-/**
- * Per pump (one signal across its runs): when the last files item went out,
- * and whether a file change or artifact waits for the next one, so a pending
- * change survives a replacement execution, whose stream does not replay it.
- */
 interface FilesWindow {
   sentAt: number;
   changed: boolean;
@@ -269,12 +194,6 @@ async function* frames(
     throw refuse('internal', 'The subscription params are unreadable.');
   const { scope } = stored.data;
   const revision = stored.data.revision ?? 1;
-  // Core replays the turn on every attach, so a change sent just before a
-  // pause must not go out again inside the window. The pump resumes a paused
-  // run with the same signal, which keeps the last files item's time. A new
-  // pump starts from the acknowledged cursor and takes its item's send time
-  // (each cursor is one, in microseconds); a skewed clock can only delay a
-  // send.
   const { signal } = context;
   const files = filesSent.get(signal) ?? {
     sentAt: Math.min(context.from.sequence / 1000, Date.now()),
@@ -301,7 +220,6 @@ async function* frames(
     let chat: LiveChat | null;
     let turn: LiveTurn | null;
     try {
-      // Every attach checks access again; a viewer's items, each time.
       chat = await sources.chat(context.session, scope);
       if (chat === null) throw conversationV1();
       const { recheck } = chat;
@@ -318,8 +236,6 @@ async function* frames(
     }
     if (signal.aborted) return;
     if (turn !== null && finished.has(executionOf(turn))) {
-      // The snapshot has not caught up with the finish this run saw: never
-      // replay a finished turn.
       if (rechecks < FINISHED_RECHECKS) {
         rechecks += 1;
         await pause(FINISHED_RECHECK_MS, signal);
@@ -359,7 +275,6 @@ async function* frames(
         try {
           return (await source.turn())?.turnId === reply.turn.turnId;
         } catch (error) {
-          // A typed refusal ends the stream; otherwise keep reading.
           pauseUnlessRefused(error);
           return true;
         }
@@ -375,26 +290,16 @@ async function* frames(
         revision,
         files,
       );
-      // Core closed mid-turn (its own lifetime): pause, so the pump's
-      // backoff resumes this run and the next attach rebuilds the reply.
       if (signal.aborted || settled.kind === 'reattach') return;
-      // The turn-end refresh covers a change still pending at its end.
       if (settled.kind === 'finished') files.changed = false;
-      // A replaced execution writes no more either.
       finished.add(executionOf(turn));
     } finally {
-      // The Core read ends before anything else is sent, so a subscription
-      // its client released holds no Core stream once its turn ends.
       signal.removeEventListener('abort', abort);
       attach.abort();
     }
   }
 }
 
-/**
- * Resolves with `pending`'s result, or with TICK after `ms` (never when
- * null) or once `signal` aborts; the timer never outlives the race.
- */
 async function within<T>(
   pending: Promise<T>,
   ms: number | null,
@@ -422,25 +327,15 @@ async function within<T>(
   }
 }
 
-/**
- * Reads one attach of Core's stream into items until the turn settles, the
- * stream ends (reattach), or `signal` aborts. The opening `turn` waits for
- * the replay burst to go quiet, so a reattach sends the reply whole instead
- * of shrinking it to its first replayed delta.
- */
 async function* follow(
   reply: Reply,
   body: ReadableStream<Uint8Array>,
   chatId: string,
   signal: AbortSignal,
   item: (body: CoreChatLiveEventsItem) => WebCoreStreamFrame,
-  /** Ends the Core read; called before a turn's last item goes out. */
   release: () => void,
-  /** Whether the chat's snapshot still names this turn as running. */
   running: () => Promise<boolean>,
-  /** The revision the client asked for: 2 adds the turn's start and its tools, 3 files items. */
   revision: number,
-  /** The pump's files window, kept across attaches and replacements. */
   files: FilesWindow,
 ): AsyncGenerator<WebCoreStreamFrame, Settled> {
   const { turn } = reply;
@@ -452,14 +347,10 @@ async function* follow(
     if (at === null || Date.now() < at) return;
     files.changed = false;
     yield item({ kind: 'files', chatId });
-    // Set after the pump delivered it: it asks for the next frame only then.
     files.sentAt = Date.now();
   }
-  /** The turn's own tool calls by id, in the order they came (revision 2). */
   const tools = new Map<string, LiveTool>();
-  /** Results that came before their call. */
   const early = new Map<string, NonNullable<LiveTool['result']>>();
-  /** Tools changed since they were last sent. */
   const unsent = new Set<string>();
   function* sendTools(): Generator<WebCoreStreamFrame> {
     for (const toolUseId of unsent) {
@@ -520,9 +411,7 @@ async function* follow(
   const attachedAt = Date.now();
   let lastFrameAt = attachedAt;
   let lastSentAt = 0;
-  /** When Core sent a root `error` with no finish yet. */
   let erroredAt: number | null = null;
-  /** When the next item is due, or null while nothing waits to be sent. */
   const flushAt = (): number | null => {
     if (!reply.opened)
       return Math.min(lastFrameAt + LIVE_QUIET_MS, attachedAt + LIVE_OPEN_MS);
@@ -549,10 +438,8 @@ async function* follow(
       if (next === TICK) {
         const check = checkAt();
         if (check !== null && Date.now() >= check) {
-          // Asked again every LIVE_ERROR_SETTLE_MS until a finish arrives.
           erroredAt = Date.now();
           if (!(await running())) {
-            // The turn failed with no finish: what it wrote is final.
             release();
             yield whole('finished', 'error');
             yield* sendTools();
@@ -572,8 +459,6 @@ async function* follow(
       if (frame.event === 'conversation.recovery_required')
         return { kind: 'reattach' };
       const data = jsonObject(frame.data) ?? undefined;
-      // Any file change or artifact, a subagent's too: the wire parser keeps
-      // only the harness kinds a chat shows, so read the raw kind.
       if (
         revision >= 3 &&
         (frame.event === 'artifact.created' ||
@@ -588,11 +473,8 @@ async function* follow(
         wire.type === 'message.reasoning' ||
         wire.type === 'message.finish'
       ) {
-        // Agent task frames are not this reply.
         if (wire.taskId !== undefined) continue;
         if (wire.sourceKey !== undefined && wire.sourceKey !== turn.sourceKey) {
-          // Another execution began on this stream (the next turn, or a
-          // replacement of this one): read the snapshot again and follow it.
           if (wire.type !== 'message.start') continue;
           release();
           yield whole('finished');
@@ -614,7 +496,6 @@ async function* follow(
           reply.reasoning += wire.reasoningDelta;
           break;
         case 'message.finish': {
-          // The committed reply is authoritative; the legacy fields stand in.
           const committed = committedReply(data);
           const text =
             committed !== null && committed.text.length > 0
@@ -636,10 +517,6 @@ async function* follow(
           if (!revised) break;
           const part = wire.type === 'tool.call' ? wire.call : wire.result;
           const id = part.toolCallId;
-          // A subagent's tools are its task's, and another execution's are
-          // not this reply's. A call with no id cannot be kept apart.
-          // shortcut: id-less calls show once the reply commits; send them
-          // keyed by position if Core ever streams them.
           if (
             part.taskId !== undefined ||
             (part.sourceKey ?? turn.sourceKey) !== turn.sourceKey ||
@@ -678,8 +555,6 @@ async function* follow(
           break;
         }
         case 'error':
-          // Core may send a turn's error before its finish (which stays
-          // authoritative) or instead of one: wait, then ask the snapshot.
           erroredAt ??= Date.now();
           break;
         default:
@@ -688,7 +563,6 @@ async function* follow(
       if (reply.opened && dirty() && Date.now() - lastSentAt >= LIVE_FLUSH_MS)
         yield flush();
       if (reply.opened && unsent.size > 0) {
-        // A card goes after the text before it.
         if (dirty()) yield flush();
         yield* sendTools();
       }
@@ -696,8 +570,6 @@ async function* follow(
     }
     return { kind: 'reattach' };
   } finally {
-    // Not awaited: a read in flight settles only once the caller aborts the
-    // Core fetch, which it does right after this.
     pending?.catch(() => undefined);
     void iterator.return(undefined).catch(() => undefined);
   }
@@ -740,10 +612,6 @@ function readTurn(
   };
 }
 
-/**
- * Cloud chats, read as `core.chat.events` reads them: by their owner or a
- * recipient.
- */
 export const CLOUD_CHAT_LIVE: LiveChatSources = {
   async chat(session, scope) {
     const [
@@ -775,6 +643,7 @@ export const CLOUD_CHAT_LIVE: LiveChatSources = {
       async turn() {
         const { snapshot } = await loadOwnedConversationSnapshot(chat, {
           limit: 1,
+          activity: false,
         }).catch((error: unknown) =>
           translated(error, false, conversationRouteError),
         );
@@ -811,7 +680,6 @@ export const WEB_CORE_CHAT_LIVE_OPERATIONS: Readonly<
     LIVE,
     ({ session, params }) => open(CLOUD_CHAT_LIVE, session, params),
     (context) => frames(CLOUD_CHAT_LIVE, context),
-    // Items reach the client only over the connection's push stream.
     isRealtimeStreamEnabled,
   ),
 };

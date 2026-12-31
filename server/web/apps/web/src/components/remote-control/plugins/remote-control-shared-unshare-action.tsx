@@ -37,29 +37,14 @@ import {
 } from './remote-control-shared-unshare';
 import { useRemoteControlUnshareState } from './remote-control-shared-unshare-state';
 
-/**
- * What a route passes when the viewer's member-scoped verdict allows the
- * delete. The route renders nothing for a viewer without `canDelete === true`.
- */
 export interface RemoteControlSharedResourceUnshare {
   kind: SharedLinkKind;
-  /** The account share's canonical id for its kind; see `deleteRemoteControlSharedResource`. */
   shareId: string;
-  /**
-   * An agent's public share id. Unsharing revokes the public link, so its
-   * directory card drops too; the other kinds' cards use `shareId`.
-   */
   publicId?: string;
   name: string;
   ownerName: string | null;
 }
 
-/**
- * The shared Unshare's options, bound to the browser-session DELETE. After
- * the server acknowledges, it confirms with a toast. A detail page (`leave`)
- * then returns to where Marketplace opened it, or the kind's tab for a direct
- * link; a list row stays on its tab, where the removed row drops.
- */
 function useRemoteControlUnshareOptions(
   resource: RemoteControlSharedResourceUnshare,
   { leave }: { leave: boolean },
@@ -81,12 +66,6 @@ function useRemoteControlUnshareOptions(
   return { kind, name, ownerName, onUnshare, onUnshared };
 }
 
-/**
- * The shared Unshare last in a detail's ⋯ More menu (CAN-4266), with the
- * same confirmation. It leads the page actions, before Share and Install.
- * A skill's owner also gets Copy link for the member link before Unshare
- * (CAN-5452); other kinds copy it from their Shared by you row.
- */
 export function RemoteControlSharedResourceUnshareMenu({
   resource,
   audienceFacts,
@@ -94,7 +73,6 @@ export function RemoteControlSharedResourceUnshareMenu({
   copy,
 }: {
   resource: RemoteControlSharedResourceUnshare;
-  /** The Shared by you facts; two audiences read the item "Unshare all". */
   audienceFacts?: SharedByYouFacts;
   origin?: string;
   copy?: { link: string; access: MarketplaceLinkAccess } | null;
@@ -137,7 +115,6 @@ export function RemoteControlSharedResourceUnshareMenu({
   );
 }
 
-/** Publishes the loaded action without owning or replacing the interactive row. */
 export function RemoteControlSharedResourceUnshareRow({
   resource,
   onAction,

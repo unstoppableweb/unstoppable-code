@@ -1,10 +1,5 @@
 import { useEffect, useSyncExternalStore } from 'react';
 
-/**
- * Which worktrees have an Explorer shown, so a cloud chat whose pane is
- * hidden keeps its live stream (and its mid-turn files signal) while its turn
- * runs and the worktree's Explorer is on screen (CAN-9502).
- */
 const shown = new Map<string, number>();
 const listeners = new Set<() => void>();
 
@@ -22,7 +17,6 @@ function notify(): void {
   for (const listener of listeners) listener();
 }
 
-/** Counts the worktree's Explorer as shown while `visible`. */
 export function useShowWorktreeFiles(
   workspaceLocalId: string,
   worktreeLocalId: string,
@@ -42,7 +36,6 @@ export function useShowWorktreeFiles(
   }, [workspaceLocalId, worktreeLocalId, visible]);
 }
 
-/** Whether an Explorer for the worktree is shown. */
 export function useWorktreeFilesShown(
   workspaceLocalId: string | undefined,
   worktreeLocalId: string | undefined,

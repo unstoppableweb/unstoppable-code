@@ -29,7 +29,6 @@ const CatalogContext = createContext<CatalogContextValue>({
   },
 });
 
-/** The shell owns requests even while an Advisor override unmounts the rail. */
 export function OrgProjectCatalogProvider({
   children,
   accountIdentity = null,

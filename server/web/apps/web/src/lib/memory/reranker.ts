@@ -9,16 +9,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-// Reranking rides the AI Gateway like every other memory inference call, so the
-// whole read path runs on the dedicated MEMORY_AI_GATEWAY_API_KEY. The gateway
-// takes the provider-namespaced model id (e.g. 'voyage/rerank-2.5') verbatim and
-// answers with a Cohere-shaped envelope: results[].{index, relevance_score}.
 export class GatewayReranker implements Reranker {
   readonly id: string;
 
-  // Accepts the configured reranker id (MemoryConfigSnapshot.rerankerId) so the
-  // request model tracks config instead of a hardcoded literal; defaults to the
-  // shared MVP model when constructed without one.
   constructor(rerankerId: string = MEMORY_CONSTANTS.RERANKER_MODEL_ID) {
     this.id = rerankerId;
   }
@@ -29,9 +22,6 @@ export class GatewayReranker implements Reranker {
     rerankerId?: string,
     options?: { signal?: AbortSignal },
   ): Promise<number[]> {
-    // Honor the per-request resolved config id when supplied; the engine is a
-    // module-level singleton, so this is how per-org/global overrides reach the
-    // actual API call. Fall back to the constructed default (this.id) otherwise.
     if (options?.signal?.aborted)
       throw new GatewayRequestCancelledError('AI Gateway request cancelled');
     const model = rerankerId === undefined ? this.id : rerankerId;

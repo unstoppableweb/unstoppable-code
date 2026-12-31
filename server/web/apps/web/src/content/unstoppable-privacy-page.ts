@@ -1,6 +1,5 @@
 import type { ProductPageDefinition } from './unstoppable-product-pages';
 
-/** Shared by the homepage introduction and the privacy product hero copy. */
 export const PRIVACY_HEADLINE = 'Private by default';
 export const PRIVACY_SUBTITLE =
   "We don't collect your code or conversations by default, and we don't sell your personal information. Activity sharing is optional and off by default.";

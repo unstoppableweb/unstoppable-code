@@ -40,38 +40,24 @@ import { WORKFLOWS_PAGE_HREF } from '@/components/remote-control/sidebar-nav-act
 import { useCloudRunsState } from './use-cloud-runs-state';
 import { WebWorkflowsConnectionNotice } from './web-workflows-connection-notice';
 
-/** Web lists cloud runs only: no automation runs or watchers (yet). */
 const WEB_RUN_KINDS: readonly WorkflowRunKind[] = ['pipeline'];
 
-/**
- * Workflows › Runs on the web (CAN-6341): the signed-in account's cloud runs
- * in the shared runs list, read and controlled over the browser's web core
- * connection (CAN-6214). A row opens the run in the shared cloud run dialog,
- * as on desktop, named in the URL (`?run=`) so it can be linked to; Cancel
- * and Start over go to the web core with the run's own id.
- */
 export function WebWorkflowsRunsPage(): JSX.Element {
   useSidebarChrome(WORKFLOWS_CHROME, WORKFLOWS_CHROME_SCOPE);
   const router = useRouter();
   const searchParams = useSearchParams();
   const openRunId = searchParams.get(WORKFLOW_RUN_PARAM);
-  // Library › View runs names the workflow to search for.
   const searchedName = searchParams.get(WORKFLOW_RUNS_QUERY_PARAM);
   const { connection, invoker, runs, controlKeys } = useWebWorkflows();
-  // A run links to its Feed entries wherever the rail serves the Feed.
   const feedEnabled = useLedgerFeedNavEnabled();
   const online = connection.state === 'online';
-  // A closed connection never reopens (the account signed out): the notice
-  // says so, and no list waits for runs that will never load.
   const closed = connection.state === 'closed';
-  // Listed and kept current while this page is shown and connected.
   useEffect(
     () => (runs === null || !online ? undefined : runs.retain()),
     [runs, online],
   );
   const state = useCloudRunsState(runs);
 
-  // Library › View runs opens this page afresh, so the search starts there.
   const [query, setQuery] = useState(searchedName ?? '');
   const [filters, setFilters] = useState<WorkflowRunFilters>(
     EMPTY_WORKFLOW_RUN_FILTERS,
@@ -128,7 +114,6 @@ export function WebWorkflowsRunsPage(): JSX.Element {
   );
 
   return (
-    // The web frame insets nothing at the top, as on the Feed.
     <main className="w-full pb-8 pt-8" data-testid="web-workflows-runs-page">
       <PageColumn width="xwide">
         <WebWorkflowsHeader tab="workflows" />
@@ -180,8 +165,6 @@ export function WebWorkflowsRunsPage(): JSX.Element {
           invoker !== null &&
           runs !== null &&
           connection.generation > 0 && (
-            // A new connection may have missed events: the run is read and
-            // followed again.
             <CloudPipelineRunDialog
               key={`${openRunId}:${connection.generation}`}
               invoker={invoker}

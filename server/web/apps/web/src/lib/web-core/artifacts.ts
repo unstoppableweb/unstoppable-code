@@ -1,15 +1,3 @@
-// ---------------------------------------------------------------------------
-// Web core artifact reads (CAN-4159): `core.artifact.list` and `.get` over a
-// cloud chat's attachments and deliverables and a workspace's files.
-//
-// An owner must be the caller's, resolved as the REST attachment, deliverable
-// and workspace file routes resolve it, on every call: an artifact ID names its
-// owner (`att:` / `dlv:` + chat, `wsf:` + workspace) and `get` rechecks it.
-// Metadata only: `transfer` is null and the bytes stay on the REST content
-// routes until the worker download streams land (CAN-4157). Nothing here wakes
-// a sandbox or spends credits; these are blob and Core metadata reads.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import {
@@ -45,9 +33,7 @@ export interface WebCoreChatArtifacts {
 
 type Kinds = ListParams['kinds'];
 
-/** The owners' inventories; null when the owner is not the caller's. */
 export interface WebCoreArtifactSources {
-  /** With `kinds`, only those kinds are read; the others list empty. */
   chat(
     userId: number,
     chatId: string,
@@ -90,11 +76,8 @@ async function artifactsOf(
   sources: WebCoreArtifactSources,
   session: WebCoreSession,
   owner: CoreArtifactOwner,
-  /** The list revision asked for; `get` answers revision 1's rows. */
   revision = 1,
-  /** Whether a workspace read advances adoption: a listing's first page. */
   adopt = true,
-  /** The kinds a listing asks for; none reads every kind. */
   kinds: Kinds = [],
 ): Promise<{ artifacts: CoreArtifact[]; reconcile?: Reconcile }> {
   if (owner.revision !== undefined) throw unsupported('owner.revision');
@@ -105,8 +88,6 @@ async function artifactsOf(
     if (chat === null) throw notFound();
     const artifacts: CoreArtifact[] = [
       ...chat.attachments.map((row) => {
-        // Core sends it from agentic-core #457 on; never invent one. Only a
-        // Core behind that lacks it, so the call is worth retrying.
         if (row.createdAt === undefined) throw sourceUnavailable();
         return {
           ...base,
@@ -137,8 +118,6 @@ async function artifactsOf(
   const files = await sources.workspace(session.user.id, owner.id, { adopt });
   if (files === null) throw notFound();
   const origins = revision >= CORE_ARTIFACT_LIST_ORIGIN_REVISION;
-  // Before revision 3 an unfinished adoption would list too few files, so it
-  // is refused; the next call retries it.
   if (
     !origins &&
     (files.reconcile === 'partial' || files.reconcile === 'failed')
@@ -168,13 +147,11 @@ async function artifactsOf(
   return origins ? { artifacts, reconcile: files.reconcile } : { artifacts };
 }
 
-/** Where a revision 3 page continues: the last row the previous page listed. */
 interface ListKey {
   readonly createdAt: string;
   readonly artifactId: string;
 }
 
-/** Newest first, then by id: the listing's order, which a cursor continues in. */
 const listOrder = (a: ListKey, b: ListKey): number =>
   b.createdAt.localeCompare(a.createdAt) ||
   a.artifactId.localeCompare(b.artifactId);
@@ -182,7 +159,6 @@ const listOrder = (a: ListKey, b: ListKey): number =>
 const foreignCursor = () =>
   refuse('invalid_argument', 'The cursor is not one this core issued.');
 
-/** The listing a cursor continues: its owner and filters, as a short hash. */
 const listingOf = ({ owner, kinds, states }: ListParams): string =>
   createHash('sha256')
     .update(
@@ -204,13 +180,11 @@ const keyCursor = (
     'base64url',
   );
 
-/** A row's createdAt as the listing writes it (iso): a timestamp, exactly. */
 const isListedTime = (value: unknown): value is string =>
   typeof value === 'string' &&
   !Number.isNaN(Date.parse(value)) &&
   iso(value) === value;
 
-/** A cursor's key, refused unless this listing issued it. */
 function cursorKey(cursor: string, listing: string): ListKey {
   let key: unknown;
   try {
@@ -223,7 +197,6 @@ function cursorKey(cursor: string, listing: string): ListKey {
     key.length !== 3 ||
     !isListedTime(key[0]) ||
     typeof key[1] !== 'string' ||
-    // Each listed id is `att:`, `dlv:` or `wsf:` and its owner and item.
     !/^(?:att|dlv|wsf):/.test(key[1]) ||
     key[2] !== listing
   )
@@ -237,11 +210,6 @@ async function list(
   params: ListParams,
 ): Promise<ListResult> {
   if (params.owner === null) throw unsupported('owner');
-  // Each page reads the owner's whole inventory again. Before revision 3 the
-  // cursor is an offset into it. From revision 3 it is the last row listed,
-  // bound to this listing, and a page continues after it, so rows added or
-  // removed between pages, as Core's own reads can do, neither shift nor
-  // repeat one (CAN-6924).
   const keyed = (params.revision ?? 1) >= CORE_ARTIFACT_LIST_ORIGIN_REVISION;
   const listing = listingOf(params);
   let after: ListKey | number = 0;
@@ -256,7 +224,6 @@ async function list(
     session,
     params.owner,
     params.revision,
-    // Only the first page adopts older files, a pass of up to 15 seconds.
     params.cursor === null,
     params.kinds,
   );
@@ -309,7 +276,6 @@ async function get(
 
 export const WEB_CORE_ARTIFACT_HANDLERS = { list, get };
 
-/** Typed, so the dispatcher answers the call instead of failing the POST. */
 function sourceFailure(error: unknown): WebCoreError {
   if (error instanceof WebCoreError) return error;
   const status =
@@ -321,7 +287,6 @@ function sourceFailure(error: unknown): WebCoreError {
 
 export const ARTIFACT_SOURCES: WebCoreArtifactSources = {
   async chat(userId, chatId, kinds = []) {
-    // A kind not asked for isn't read, so its failure can't fail the list.
     const reads = (kind: Kinds[number]) =>
       kinds.length === 0 || kinds.includes(kind);
     const [{ getOwnedChat }, { CoreApiError, getCoreFacade }] =
@@ -342,7 +307,6 @@ export const ARTIFACT_SOURCES: WebCoreArtifactSources = {
       const deliverables: CoreDeliverableRef[] = [];
       let cursor: string | undefined;
       for (let page = 0; reads('file'); page += 1) {
-        // The REST inventory's bound (cloud-workspace-files.ts).
         if (page === 20)
           throw refuse('resource_exhausted', 'Too many deliverables to list.');
         const next = await core.listSessionDeliverables(
@@ -367,8 +331,6 @@ export const ARTIFACT_SOURCES: WebCoreArtifactSources = {
         import('@/lib/cloud/cloud-workspace-files'),
       ]);
     try {
-      // As the REST GET does, this first reconciles historical attachments
-      // and deliverables into the workspace once, unless `adopt` is false.
       return await listCloudWorkspaceFiles({
         userId,
         workspaceId,

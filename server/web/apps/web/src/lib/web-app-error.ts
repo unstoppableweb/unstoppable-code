@@ -16,20 +16,10 @@ import {
 } from '@canopy/protocol/feedback-report';
 import { browserTelemetry } from './browser-telemetry';
 
-/**
- * React's component stack for the boundary capture in progress. The handler
- * calls its sinks synchronously from `report`, so the sink reads it there.
- */
 let capturingComponentStack: string | undefined;
 
-/**
- * Enough innermost frames to name the failing component; a deep tree's full
- * stack runs to tens of kilobytes. React builds it from component names and
- * source locations only, never props or rendered text.
- */
 const MAX_COMPONENT_STACK_LENGTH = 4_000;
 
-/** The web SDK adapter for CAN-3684's central routing and reference IDs. */
 function captureInRum(record: AppErrorRecord, frames: readonly string[]): void {
   const context = {
     error_kind: record.error.kind,
@@ -43,7 +33,6 @@ function captureInRum(record: AppErrorRecord, frames: readonly string[]): void {
     is_repeat_summary: record.isRepeatSummary,
     is_retry_fixed: record.retryFixed,
     app_version: record.appVersion,
-    // A boundary capture's component stack belongs only to its own record.
     ...(capturingComponentStack === undefined || record.isRepeatSummary
       ? {}
       : { component_stack: capturingComponentStack }),
@@ -52,13 +41,11 @@ function captureInRum(record: AppErrorRecord, frames: readonly string[]): void {
     browserTelemetry.addAction('app:operation_fail', context);
     return;
   }
-  // Catalog summary and code only; raw detail text stays local.
   browserTelemetry.addError(appErrorException(record, frames), context);
 }
 
 let handler: AppErrorHandler | undefined;
 
-/** One handler for the document: direct captures and surfaced sightings fold together. */
 function webAppErrorHandler(): AppErrorHandler {
   handler ??= createAppErrorHandler({
     host: 'web',
@@ -69,7 +56,6 @@ function webAppErrorHandler(): AppErrorHandler {
   return handler;
 }
 
-/** The shared handler's `report`, for adapters such as the surfaced-error recorder. */
 export function reportWebAppError(
   value: unknown,
   options?: AppErrorReportOptions,
@@ -91,7 +77,6 @@ export function captureWebAppError(
   try {
     appError = reportWebAppError(value, { surface })?.error ?? null;
   } catch {
-    // Recovery must remain available when monitoring cannot normalize a crash.
     try {
       appError = toAppError(value) ?? null;
     } catch {
@@ -103,7 +88,6 @@ export function captureWebAppError(
   const session = FeedbackSessionIdSchema.safeParse(
     browserTelemetry.getSessionId(),
   );
-  // Web has no PostHog recorder. Never infer a replay from a session alone.
   return {
     appError,
     telemetry: session.success ? { datadogSessionId: session.data } : null,

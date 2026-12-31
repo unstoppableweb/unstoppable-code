@@ -1,21 +1,5 @@
 import Color from 'colorjs.io';
 
-/**
- * Canopy's chart palette policy.
- *
- * UI-Kit builds its six `categorical-*` colors from the accent and the intent
- * hues at one tone. That suits a swatch picker, but not a chart: the hues
- * change with the theme, a theme whose accent matches a status hue repeats a
- * hue (see swatch-palette.mjs), and green, orange, and red collapse together
- * for readers with red-green color blindness.
- *
- * `chart-categorical-*` is therefore bound to fixed steps of the engine's own
- * primitive scales, in one hue order for every theme and both appearances, so
- * a series keeps its hue when the theme or appearance changes. The steps were
- * chosen by search to pass `evaluateChartPalette` against every bundled
- * theme's surface. Change them only by rerunning that search; the generator
- * refuses a palette that fails.
- */
 export const CHART_CATEGORICAL_PRIMITIVES = Object.freeze({
   light: Object.freeze([
     'blue-600',
@@ -35,25 +19,15 @@ export const CHART_CATEGORICAL_PRIMITIVES = Object.freeze({
   ]),
 });
 
-/**
- * Distances are Euclidean in OKLab, times 100. The color-blind distance is
- * the smaller of the protan and deutan simulations.
- */
 export const CHART_PALETTE_LIMITS = Object.freeze({
-  // Marks of even weight: none near the surface, none glowing in dark.
   lightness: Object.freeze({ light: [0.43, 0.77], dark: [0.48, 0.67] }),
-  // Below this a hue reads as gray.
   minChroma: 0.1,
-  // WCAG non-text contrast against the page.
   minSurfaceContrast: 3,
   minColorBlindDistance: 8,
   minDistance: 15,
-  // The first slots hold in any combination (scatter plots, maps); later
-  // slots only promise to differ from their neighbors (lines, bars, stacks).
   freeCombinationSlots: 3,
 });
 
-// Machado, Oliveira and Fernandes (2009), severity 1, on linear sRGB.
 const COLOR_BLIND_MATRICES = Object.freeze({
   protan: [
     [0.152286, 1.052583, -0.204868],
@@ -104,10 +78,6 @@ function contrast(left, right) {
   return (Math.max(left, right) + 0.05) / (Math.min(left, right) + 0.05);
 }
 
-/**
- * Check an ordered categorical palette against a surface. Returns the reasons
- * it fails, empty when it passes, and the measured margins.
- */
 export function evaluateChartPalette(colors, surface, mode) {
   const limits = CHART_PALETTE_LIMITS;
   const [minLightness, maxLightness] = limits.lightness[mode];

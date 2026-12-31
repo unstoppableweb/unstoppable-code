@@ -108,16 +108,6 @@ function pageUrl(
   return `${path}?${params.toString()}`;
 }
 
-/**
- * One page of the automations teammates shared with this account, or `null`
- * when the read failed. An account without the portal entitlement gets a 404
- * here, which is simply "no shared automations" for this page.
- *
- * The shared list also answers with the caller's own public-link automations,
- * which are user-owned (`private`). Those belong to the `/share` channel, and
- * the Marketplace detail route 404s on a private share, so they are dropped
- * here rather than listed with a link to a missing page.
- */
 export async function fetchRemoteControlSharedAutomations(
   cursor: string | null,
   signal?: AbortSignal,
@@ -153,7 +143,6 @@ function sharedAutomationsOf(
   };
 }
 
-/** One page of the curated automation catalog, or `null` when the read failed. */
 export async function fetchRemoteControlCuratedAutomations(
   cursor: string | null,
   signal?: AbortSignal,
@@ -248,28 +237,16 @@ function curatedAutomationKey(item: CuratedAutomationSummary): string {
   return item.key;
 }
 
-/** The Marketplace's automations, read from the cloud. */
 export interface RemoteControlMarketplaceAutomations {
   shared: SharedAutomationSummary[];
   curated: CuratedAutomationSummary[];
-  /** Either catalog failed to load; whatever did load is still served. */
   failed: boolean;
-  /** Another page exists in at least one catalog. */
   hasMore: boolean;
   loadingMore: boolean;
   loadMore: () => void;
   retry: () => void;
 }
 
-/**
- * Team-shared and curated automations for the portal Marketplace. Both come
- * from the cloud, so they list whether or not a desktop is paired, and they
- * never block the page: a slow or failed read leaves the rest of the
- * Marketplace as it was. Guests have no account to read either list for.
- *
- * Each catalog is one {@link useRemoteControlCatalog}, the loader every cloud list
- * behind the Marketplace shares (see `use-remote-control-marketplace-shares.ts`).
- */
 export function useRemoteControlMarketplaceAutomations({
   enabled,
   query,
@@ -277,11 +254,6 @@ export function useRemoteControlMarketplaceAutomations({
 }: {
   enabled: boolean;
   query: string;
-  /**
-   * `'me'` lists only the account's own team and organization shares
-   * ("Shared by me"), filtered on the server; curated automations are not
-   * shares, so they do not list then.
-   */
   createdBy?: 'me';
 }): RemoteControlMarketplaceAutomations {
   const { context, personalOrganizationId } = useResourceContext();
@@ -308,7 +280,6 @@ export function useRemoteControlMarketplaceAutomations({
     query,
     fetchPage: scopedSharedPage,
     idOf: sharedAutomationId,
-    // The first screen read every author's shares.
     ...(createdBy ? {} : { firstScreen: scopedSharedFirstScreen }),
   });
   const curated = useRemoteControlCatalog({
@@ -322,8 +293,6 @@ export function useRemoteControlMarketplaceAutomations({
   const loadMoreShared = shared.loadMore;
   const loadMoreCurated = curated.loadMore;
   const loadMore = useCallback((): void => {
-    // One page of each at a time: a click while either is in flight is a
-    // repeat, not a request for the page after next.
     if (loadingMore) return;
     loadMoreShared();
     loadMoreCurated();

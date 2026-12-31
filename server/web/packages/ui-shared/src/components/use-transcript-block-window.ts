@@ -2,8 +2,6 @@
 
 import { useMemo, type RefCallback } from 'react';
 
-// Only independently scrolling blocks already clip their contents. Containing
-// the prose itself would clip the Copy control, focus rings and link menus.
 const CODE_BLOCKS = ':scope > .markdown-code-copy-host > pre';
 const BLOCKS = `:scope > .canopy-markdown-table, ${CODE_BLOCKS}`;
 const sizes = new WeakMap<
@@ -11,12 +9,6 @@ const sizes = new WeakMap<
   { text: string; width: number; heights: number[] }
 >();
 
-/**
- * Let the browser skip offscreen tables and code in long replies. Keep real
- * nodes for selection, find, keyboard and accessibility. An unseen reply
- * lays out naturally before the first measurement. An exact revision can
- * reuse those measurements on remount.
- */
 export function useTranscriptBlockWindow(
   revision: object | undefined,
   text: string,
@@ -30,8 +22,6 @@ export function useTranscriptBlockWindow(
       return undefined;
     return (root: HTMLDivElement | null) => {
       if (!root) return;
-      // Markdown images may still be text placeholders when we measure.
-      // Keep tables in natural layout if this reply can contain an image.
       const selector = text.includes('![') ? CODE_BLOCKS : BLOCKS;
       const blocks = Array.from(root.querySelectorAll<HTMLElement>(selector));
       if (!blocks.length) return;
@@ -66,8 +56,6 @@ export function useTranscriptBlockWindow(
         }
         if (width <= 0) return;
         if (measured && width !== measured.width) {
-          // A different wrap width needs natural layout. Don't record the
-          // old placeholders as new measurements.
           reset();
           observer.disconnect();
           sizes.delete(revision);
@@ -75,8 +63,6 @@ export function useTranscriptBlockWindow(
         }
         if (heights.size !== blocks.length) return;
         if (measured) return;
-        // A classic horizontal scrollbar takes space outside contentRect.
-        // Keep overflowing blocks laid out. Batch reads before style writes.
         const natural = blocks.map((block) =>
           block.scrollWidth > block.clientWidth ? 0 : (heights.get(block) ?? 0),
         );

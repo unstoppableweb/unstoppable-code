@@ -25,7 +25,6 @@ export function useRemoteControlFeedbackContext({
       : target.kind === 'standalone-chat'
         ? state.standaloneChats.find((chat) => chat.localId === selectedChatId)
         : state.chatSummaries.find((chat) => chat.chatId === selectedChatId);
-  // Standalone projectLocalId is a one-shot chat container, not a workspace.
   const workspaceId =
     visible && (target.kind === 'worktree' || target.kind === 'workspace')
       ? target.workspaceLocalId

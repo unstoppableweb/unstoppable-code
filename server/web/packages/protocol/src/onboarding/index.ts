@@ -2,23 +2,14 @@ import { isOnboardingObject, normalizeTimestamp } from './shared';
 
 export * from './github-star-prompt';
 
-/** Durable, scope-local lesson state shared by desktop preferences and web storage. */
 export interface PlanModeHintRecord {
-  /** Initialization/migration marker. Retain it when resetting the lesson. */
   version: 1;
-  /**
-   * Reset ordering: increment from the last acknowledged record to reset.
-   * Writes from older generations are ignored; retirement is monotonic within
-   * a generation. Retry a failed write with its original generation.
-   */
   generation: number;
-  /** Diagnostic only; an impression does not retire the lesson. */
   shownAt?: string;
   dismissedAt?: string;
   triedAt?: string;
 }
 
-/** Undefined means corrupt/unsupported, distinct from a never-initialized record. */
 export function normalizePlanModeHintRecord(
   value: unknown,
 ): PlanModeHintRecord | undefined {
@@ -42,10 +33,6 @@ export function normalizePlanModeHintRecord(
   return result;
 }
 
-/**
- * Read the compatibility entry from raw legacy progress, before the active
- * checklist parser removes it. Call only when no hint record has been stored.
- */
 export function migrateLegacyPlanModeHintRecord(
   legacyProgress: unknown,
 ): PlanModeHintRecord {
@@ -62,12 +49,6 @@ export function migrateLegacyPlanModeHintRecord(
   return result;
 }
 
-/**
- * Apply inside the persistence owner's serialized read/modify/write operation.
- * A higher generation replaces all history; an older write cannot resurrect it.
- * Within a generation each timestamp advances monotonically, so stale snapshots
- * cannot erase retirement. This pure merge does not coordinate browser writers.
- */
 export function mergePlanModeHintRecords(
   current: PlanModeHintRecord,
   incoming: PlanModeHintRecord,

@@ -23,7 +23,6 @@ export interface SharedResourceOwnerData {
 
 export interface SharedResourceOwnerResolution {
   ownerData: SharedResourceOwnerData;
-  /** Internal organization id governing this owner (including team owners). */
   targetOrganizationId: number | null;
 }
 
@@ -40,12 +39,7 @@ export class SharedResourceAuthError extends Error {
   constructor(
     public readonly status: number,
     message: string,
-    /**
-     * Optional machine-readable code for clients that must branch on WHY the
-     * refusal happened rather than retry it.
-     */
     public readonly code?: string,
-    /** Why the write was refused, when share clients can explain it. */
     public readonly refusal?: SharedResourceRefusal,
   ) {
     super(message);
@@ -53,10 +47,6 @@ export class SharedResourceAuthError extends Error {
   }
 }
 
-/**
- * Additive refusal metadata for a scoped publish refused because the account's
- * role can view shared resources but not publish them.
- */
 export interface PublisherRoleRefusal {
   readonly reason: 'publisher_role_required';
 }
@@ -65,17 +55,14 @@ export const PUBLISHER_ROLE_REFUSAL: PublisherRoleRefusal = {
   reason: 'publisher_role_required',
 };
 
-/** Machine-readable cause of a refused shared-resource write. */
 export type SharedResourceRefusal = PublisherRoleRefusal;
 
-/** JSON body a shared-resource route returns for a refused write. */
 export interface SharedResourceRefusalBody {
   readonly error: string;
   readonly code?: string;
   readonly reason?: SharedResourceRefusal['reason'];
 }
 
-/** Build the refusal body, carrying refusal metadata when the refusal has it. */
 export function sharedResourceRefusalBody(
   message: string,
   code?: string,
@@ -88,7 +75,6 @@ export function sharedResourceRefusalBody(
   };
 }
 
-/** Serialize a {@link SharedResourceAuthError} as its route response. */
 export function sharedResourceAuthErrorResponse(
   error: SharedResourceAuthError,
 ): Response {
@@ -132,12 +118,9 @@ export function canMutateSharedResource(
     return true;
   }
 
-  // Team- and organization-scoped resources are readable by members, but
-  // mutation stays creator-only unless product policy explicitly broadens it.
   return (resource.ownerUserId ?? resource.createdByUserId) === user.id;
 }
 
-/** Edit/delete policy for skills, agents, automations and collections only. */
 export function canManageSharedResource(
   user: CurrentCanopyApiUser,
   resource: SharedResourceOwnerRecord,
@@ -149,13 +132,6 @@ export function canManageSharedResource(
   );
 }
 
-/**
- * Whether `user` may author / reply to / resolve comments on a shared resource
- * (CAN-393). Commenting is deliberately broader than mutation: any principal
- * who can *read* a team- or organization-scoped resource may comment on it,
- * without gaining the ability to mutate the underlying resource content (which
- * stays creator-only via `canMutateSharedResource`).
- */
 export function canCommentOnSharedResource(
   user: CurrentCanopyApiUser,
   resource: SharedResourceOwnerRecord,
@@ -191,17 +167,6 @@ export function buildCustomSkillVisibilityWhere(
   return { OR: buildCustomSkillVisibilityOr(user) };
 }
 
-/**
- * Custom-skill visibility for a cloud workspace's chats (CAN-3458): the
- * caller's own skills plus ONLY the workspace owner's organization and its
- * teams — never the union of every organization the caller belongs to.
- *
- * `ownerOrganizationId` null (Personal) yields personal skills only. An owner
- * the caller is no longer a member of (lapsed membership) fails closed to
- * personal skills too; there is no fallback to other organizations. No admin
- * short-circuit: a chat's capability lane is a product boundary, not an
- * administrative read.
- */
 export function buildCloudWorkspaceCustomSkillVisibilityWhere(
   user: CurrentCanopyApiUser,
   ownerOrganizationId: number | null,
@@ -282,13 +247,6 @@ export function buildCustomBotVisibilityWhere(
   };
 }
 
-/**
- * The caller with its team and organization memberships read now, through
- * `client` (a write's transaction, after its row lock), instead of the
- * snapshot its request authenticated with. A write decides authorization
- * with this, so a membership removed mid-request no longer grants it. A
- * user row that is gone keeps no memberships.
- */
 export async function withCurrentMemberships(
   user: CurrentCanopyApiUser,
   client: Pick<Prisma.TransactionClient, 'user'> = prisma,
@@ -380,11 +338,6 @@ export function buildSkillCollectionVisibilityWhere(
   return { OR: buildSkillCollectionVisibilityOr(user) };
 }
 
-/**
- * Collections a cloud workspace may resolve (CAN-3458): the same owner lanes
- * as {@link buildCloudWorkspaceCustomSkillVisibilityWhere}. Personal, or an
- * organization the caller has since left, fails closed to the caller's own.
- */
 export function buildCloudWorkspaceSkillCollectionVisibilityWhere(
   user: CurrentCanopyApiUser,
   ownerOrganizationId: number | null,
@@ -415,14 +368,6 @@ export function buildCloudWorkspaceSkillCollectionVisibilityWhere(
   return { OR: lanes };
 }
 
-/**
- * The owner columns plus the joined organization rows needed to resolve the
- * organization behind a record's EXISTING owner.
- *
- * Every `*_INCLUDE` used by the update paths (plans, pipelines, skills,
- * collections, agents) already loads both relations for the owner byline, so
- * satisfying this shape costs no extra query and no extra join.
- */
 export interface ExistingSharedResourceOwnerRecord {
   ownerType?: SharedResourceOwnerType | null;
   ownerOrganizationTeam?: {
@@ -432,24 +377,10 @@ export interface ExistingSharedResourceOwnerRecord {
 }
 
 export type ExistingSharedResourceOwnerOrg =
-  /** USER-owned. */
   | { kind: 'personal' }
   | { kind: 'organization'; orgExternalId: string }
-  /**
-   * Org- or team-owned, but the backing org row is missing. Both owner FKs are
-   * `onDelete: Cascade`, so the record dies with the org and this state is
-   * corrupt rather than reachable.
-   */
   | { kind: 'unresolvable' };
 
-/**
- * External id of the organization that BACKS an existing record's owner.
- *
- * Each service fails closed with its OWN uniform not-found error, which this
- * module cannot construct, so callers map the result. Callers must treat
- * `unresolvable` as a hard failure: a corrupt owner row fails closed with the
- * caller's uniform not-found error.
- */
 export function existingSharedResourceOwnerOrg(
   resource: ExistingSharedResourceOwnerRecord,
 ): ExistingSharedResourceOwnerOrg {
@@ -470,27 +401,15 @@ export function existingSharedResourceOwnerOrg(
         : { kind: 'unresolvable' };
     }
     default:
-      // Exhaustiveness guard. Without it a future `SharedResourceOwnerType`
-      // member falls through to `undefined`, and the caller's `ownerOrg.kind`
-      // access throws a TypeError -> 500 instead of the fail-closed 404 this
-      // module documents. Treating an unrecognized owner type as unresolvable
-      // keeps "fail CLOSED on a row we cannot classify" true across enum
-      // changes rather than only for the three members that exist today.
       return { kind: 'unresolvable' };
   }
 }
 
-/** The reads an owner resolution makes: the root client or a transaction. */
 export type SharedResourceOwnerLookupClient = Pick<
   Prisma.TransactionClient,
   'organizationTeam' | 'organization'
 >;
 
-/**
- * Reads the Team or Organization through `client`: a write that resolves its
- * owner inside a transaction passes that transaction, so the lookup sees the
- * same snapshot as its writes and memberships.
- */
 export async function resolveSharedResourceOwnerWithOrganizationForCreate(
   user: CurrentCanopyApiUser,
   body: {
@@ -529,11 +448,6 @@ export async function resolveSharedResourceOwnerWithOrganizationForCreate(
         );
       }
 
-      // `organization: { deletedAt: null }` closes the same platform-admin path
-      // the `organization` branch below guards: admins pass the membership
-      // check via `hasAdminResourceAccess`, and a tombstone deliberately
-      // RETAINS `organization_teams` rows as inert anchors, so without this an
-      // admin could still publish into a team of a deleted org (CAN-2220).
       const team = await client.organizationTeam.findFirst({
         where: {
           externalId: body.teamId,
@@ -586,10 +500,6 @@ export async function resolveSharedResourceOwnerWithOrganizationForCreate(
         );
       }
 
-      // `deletedAt: null` closes the platform-admin path: admins pass the check
-      // below via `hasAdminResourceAccess` rather than membership, so the
-      // membership purge that tombstones an org does not stop them from
-      // publishing into it (CAN-2220).
       const organization = await client.organization.findFirst({
         where: { externalId: body.organizationId, deletedAt: null },
         select: { id: true },
@@ -680,10 +590,6 @@ export function sharedResourceVisibilityAtLeastAsBroad(
   );
 }
 
-/**
- * Sharer user ID to persist atomically when creating a capability item: the
- * actor when created in a team or organization audience, null when personal.
- */
 export function sharedByUserIdForCreate(
   owner: Pick<SharedResourceOwnerRecord, 'ownerType'>,
   actorUserId: number,
@@ -693,11 +599,6 @@ export function sharedByUserIdForCreate(
     : null;
 }
 
-/**
- * Atomic `sharedByUserId` patch for an update: records the actor whenever
- * ownership changes into a team or organization audience, clears it on return
- * to personal ownership, and leaves it untouched when ownership is unchanged.
- */
 export function sharedByUserIdUpdate(
   previous: Pick<
     SharedResourceOwnerRecord,

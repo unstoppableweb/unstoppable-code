@@ -1,6 +1,5 @@
 import type { RemoteControlTodoItem } from '@canopy/protocol/remote-control/shell';
 
-/** Leniently project valid TODO items while ignoring malformed wire entries. */
 export function parseRemoteControlTodoItems(
   value: unknown,
 ): RemoteControlTodoItem[] {

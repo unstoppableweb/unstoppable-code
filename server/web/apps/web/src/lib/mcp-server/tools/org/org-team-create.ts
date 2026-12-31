@@ -82,7 +82,6 @@ async function rebuildCreatedTeam(
   };
 }
 
-/** Creates an organization team once per idempotency key. */
 export const orgTeamCreate = defineTool({
   name: 'org_team_create',
   server: 'account',

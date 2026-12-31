@@ -98,6 +98,7 @@ export {
   type DurableTerminalRecord,
   type DurableTerminalRecordStore,
 } from './durable-terminal-client';
+export { beforePasteMark } from './paste-marks';
 export { createScopedTerminalClient } from './scoped-terminal-client';
 export {
   createWebCoreTranscriptReadClient,

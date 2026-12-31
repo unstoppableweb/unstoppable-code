@@ -13,16 +13,9 @@ export const supportCategorySchema = z
 export interface SupportCategory {
   readonly title: string;
   readonly description: string;
-  /** Position of the category's tile on `/support`, lowest first. */
   readonly order: number;
 }
 
-/**
- * Category metadata for the support silo. A tile renders on `/support` solely
- * for a category with at least one published article, and tiles follow
- * `order`, roughly the order a new reader meets each topic. A category id is
- * part of every article URL in it, so never rename one; retitle it instead.
- */
 export const SUPPORT_CATEGORIES: Readonly<Record<string, SupportCategory>> = {
   'getting-started': {
     title: 'Getting started',
@@ -91,10 +84,6 @@ export const SUPPORT_CATEGORIES: Readonly<Record<string, SupportCategory>> = {
   },
 };
 
-/**
- * Slugs of the published articles listed under "Start here" on `/support`, in
- * reading order. The generator fails when one is missing or a draft.
- */
 export const SUPPORT_START_HERE: readonly string[] = [
   'install-the-app',
   'sign-in-to-your-account',

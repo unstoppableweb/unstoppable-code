@@ -1,20 +1,3 @@
-// ---------------------------------------------------------------------------
-// The channel core's store ports over the channel-neutral tables (CAN-9003):
-// `channel_events`, `channel_dispatches`, `channel_setup_notices`,
-// `channel_account_links` and `channel_link_attempts`.
-//
-// Each implementation mirrors the Slack store it generalizes, statement for
-// statement, so the two keep the same guarantees: the dispatch claim is one
-// conditional update against the database clock, every write after a claim
-// checks the claim token, a mapping insert counts every unique index as a
-// conflict, and a setup notice reservation is one statement. Rows are
-// addressed by `(channel, realm, event_key)`; the numeric id never leaves
-// this module except as the row's arrival order for follow-ups.
-//
-// Messages on one conversation are ordered by arrival (`channel_events.id`),
-// since app message ids don't share one order across apps.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { z } from 'zod';
 import type { Prisma } from '../../../../generated/client';
@@ -51,9 +34,7 @@ import {
   type ChannelSetupNoticeStore,
 } from '../core/ports';
 
-/** A `channel_events` row's address, as the bindings read it. */
 export interface ChannelEventRow extends ChannelEventKey {
-  /** Arrival order within the table; never leaves the stores and bindings. */
   readonly id: bigint;
   readonly eventTime: Date;
   readonly conversationId: string;
@@ -64,7 +45,6 @@ export interface ChannelEventRow extends ChannelEventKey {
   readonly enterpriseId: string | null;
 }
 
-/** Every channel the core knows; the mapped type keeps this exhaustive. */
 const CHANNEL_IDS: { readonly [K in ChannelId]: K } = {
   slack: 'slack',
   discord: 'discord',
@@ -80,8 +60,6 @@ function channelIdOf(value: string): ChannelId | null {
 }
 
 function kindOf(value: string): ChannelMessageKind {
-  // An ambient row (CAN-9801) reads as itself, so it is never handled, or
-  // posted to, as a mention.
   if (
     value === 'follow_up' ||
     value === 'ambient' ||
@@ -122,10 +100,6 @@ function keyWhere(key: ChannelEventKey): {
   return { channel: key.channel, realm: key.realm, eventKey: key.eventKey };
 }
 
-// ---------------------------------------------------------------------------
-// Ingress and sweep
-// ---------------------------------------------------------------------------
-
 const ClaimedRowsSchema = z.array(
   z.object({
     channel: z.string(),
@@ -135,11 +109,6 @@ const ClaimedRowsSchema = z.array(
   }),
 );
 
-/**
- * Slack's rows on these tables are swept by Slack's own sweeper
- * (`lib/slack/event-sweep.ts`), with Slack's own cutoffs and batches, so
- * the channel sweeper leaves them alone.
- */
 const NOT_SLACK = { channel: { not: 'slack' } } as const;
 
 export const PRISMA_CHANNEL_EVENT_STORE: ChannelEventIngressStore<
@@ -149,8 +118,6 @@ export const PRISMA_CHANNEL_EVENT_STORE: ChannelEventIngressStore<
   ChannelEventSweepStore<ChannelEventKey> = {
   insert: async (record) => {
     const { prisma } = await import('@/lib/prisma');
-    // `skipDuplicates` is `INSERT ... ON CONFLICT DO NOTHING` on the unique
-    // key, so a concurrent retry of the same delivery inserts nothing.
     const { count } = await prisma.channelEvent.createMany({
       data: [
         {
@@ -250,9 +217,6 @@ export const PRISMA_CHANNEL_EVENT_STORE: ChannelEventIngressStore<
     });
     return count;
   },
-  // The retention window is the same for every channel, so these sweeps
-  // span all of them but Slack (see `NOT_SLACK`); a per-channel window would
-  // add a `channel` filter.
   deleteExpired: async (createdBefore, limit) => {
     const { prisma } = await import('@/lib/prisma');
     const { count } = await prisma.channelEvent.deleteMany({
@@ -270,10 +234,6 @@ export const PRISMA_CHANNEL_EVENT_STORE: ChannelEventIngressStore<
     return count;
   },
 };
-
-// ---------------------------------------------------------------------------
-// Dispatch
-// ---------------------------------------------------------------------------
 
 const EVENT_ROW_SELECT = {
   id: true,
@@ -350,8 +310,6 @@ export const PRISMA_CHANNEL_DISPATCH_EVENT_STORE: ChannelDispatchEventStore<
   claim: async (key, token, leaseMs) => {
     const { prisma } = await import('@/lib/prisma');
     const { Prisma } = await import('../../../../generated/client');
-    // The columns are UTC `timestamp`; `now() AT TIME ZONE 'UTC'` is the
-    // database clock in the same terms, whatever the session time zone.
     const claimed = ClaimRowsSchema.parse(
       await prisma.$queryRaw(Prisma.sql`
         UPDATE "channel_events"
@@ -394,7 +352,6 @@ export const PRISMA_CHANNEL_DISPATCH_EVENT_STORE: ChannelDispatchEventStore<
     if (miss === undefined || miss.finished) {
       return { ok: false, reason: 'completed' };
     }
-    // A claim released between the two reads leaves nothing to wait for.
     return { ok: false, reason: 'held', remainingMs: miss.remaining_ms };
   },
   release: async (key, token) => {
@@ -479,7 +436,6 @@ export const PRISMA_CHANNEL_DISPATCH_STORE: ChannelDispatchStore<ChannelEventKey
     insertMapping: async (key, claimToken, insert) => {
       const { prisma } = await import('@/lib/prisma');
       const { Prisma } = await import('../../../../generated/client');
-      // No conflict target: the event, key and message indexes all count.
       const inserted = await prisma.$executeRaw(Prisma.sql`
         INSERT INTO "channel_dispatches" (
           "channel_event_id", "channel", "realm", "event_key",
@@ -594,7 +550,6 @@ export const PRISMA_CHANNEL_FOLLOW_UP_STORE: ChannelFollowUpStore<ChannelEventRo
     isEligible: async (row) => {
       const { prisma } = await import('@/lib/prisma');
       const { Prisma } = await import('../../../../generated/client');
-      // Served by the (channel, realm, conversation, thread, sender) index.
       const rows = WindowRowsSchema.parse(
         await prisma.$queryRaw(Prisma.sql`
           WITH conv AS (
@@ -648,10 +603,6 @@ export const PRISMA_CHANNEL_FOLLOW_UP_STORE: ChannelFollowUpStore<ChannelEventRo
     },
   };
 
-// ---------------------------------------------------------------------------
-// Reply
-// ---------------------------------------------------------------------------
-
 const REPLY_ROW_SELECT = {
   id: true,
   channelEventId: true,
@@ -700,7 +651,6 @@ async function replyHeld(
   return count === 1;
 }
 
-/** One token-guarded `updateMany`; `claim_lost` when no row matched. */
 async function guardedWrite(
   key: ChannelEventKey,
   token: string,
@@ -746,7 +696,6 @@ export const PRISMA_CHANNEL_REPLY_STORE: ChannelReplyStore<
       finalReservedAt: row.finalReservedAt,
       finalPostedAt: row.finalPostedAt,
       finalMessageRef: row.finalMessageRef,
-      // Only Slack edits a card (CAN-10212); these channels keep no base.
       finalCardBase: null,
       approvalReservedAt: row.approvalReservedAt,
       pendingMarkedAt: row.pendingMarkedAt,
@@ -757,7 +706,6 @@ export const PRISMA_CHANNEL_REPLY_STORE: ChannelReplyStore<
       resultPostedAt: row.resultPostedAt,
       platformRetryAt: row.platformRetryAt,
       replyCompletedAt: row.replyCompletedAt,
-      // The channel tables don't track work yet (no tracking store).
       trackingState: null,
       trackingStartedAt: null,
       trackingCardEditedAt: null,
@@ -781,7 +729,6 @@ export const PRISMA_CHANNEL_REPLY_STORE: ChannelReplyStore<
   claim: async (key, token, leaseMs) => {
     const { prisma } = await import('@/lib/prisma');
     const { Prisma } = await import('../../../../generated/client');
-    // `timestamptz` columns, so `now()` is the database clock directly.
     const claimed = ReplyClaimRowsSchema.parse(
       await prisma.$queryRaw(Prisma.sql`
         UPDATE "channel_dispatches"
@@ -917,7 +864,6 @@ export const PRISMA_CHANNEL_REPLY_STORE: ChannelReplyStore<
       });
       if (count === 1) return 'claimed';
     } catch (error) {
-      // The tab's unique (chat, result message) index: another row has it.
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
         error.code === 'P2002'
@@ -966,8 +912,6 @@ export const PRISMA_CHANNEL_REPLY_STORE: ChannelReplyStore<
     guardedWrite(key, token, {}, { platformRetryAt: at }),
   hasOtherWorkingHolder: async (key, row, sentAfter) => {
     const { prisma } = await import('@/lib/prisma');
-    // Served by the prefix of the (channel, realm, conversation, thread,
-    // sender) index: the holder may be any sender in the thread.
     const holder = await prisma.channelDispatch.findFirst({
       where: {
         channel: key.channel,
@@ -979,7 +923,6 @@ export const PRISMA_CHANNEL_REPLY_STORE: ChannelReplyStore<
         replyCompletedAt: null,
         approvalPostedAt: null,
         sentAt: { gt: sentAfter },
-        // Not parked on an acknowledgment that promised a result.
         OR: [
           { finalKind: null },
           { finalKind: { not: 'reply' } },
@@ -1004,10 +947,6 @@ export const PRISMA_CHANNEL_REPLY_STORE: ChannelReplyStore<
       },
     ),
 };
-
-// ---------------------------------------------------------------------------
-// Links
-// ---------------------------------------------------------------------------
 
 export const PRISMA_CHANNEL_LINK_STORE: ChannelLinkStore<ChannelLinkForEvaluation> =
   {
@@ -1080,8 +1019,6 @@ export const PRISMA_CHANNEL_LINK_ATTEMPT_STORE: ChannelLinkAttemptStore = {
   consume: async (channel, stateHash, now) => {
     const { prisma } = await import('@/lib/prisma');
     const { Prisma } = await import('../../../../generated/client');
-    // One conditional update consumes at most once and returns the row it
-    // spent, so nothing can delete it between the consume and the read.
     const rows = ConsumedAttemptRowsSchema.parse(
       await prisma.$queryRaw(Prisma.sql`
         UPDATE "channel_link_attempts"

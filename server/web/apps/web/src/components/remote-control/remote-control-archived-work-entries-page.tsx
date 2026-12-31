@@ -23,12 +23,9 @@ import {
 } from '@canopy/ui-shared/lib';
 
 const LOAD_FAILED = "Couldn't load archived and deleted items.";
-// A computer on an older release does not serve the overview to a direct
-// controller (CAN-5986); updating it is the only fix, so there is no retry.
 const HOST_OUTDATED =
   'Update the desktop app to see archived and deleted items.';
 
-/** Whether a read failed because the computer does not serve it. */
 function isHostOutdated(error: unknown): boolean {
   return (
     typeof error === 'object' &&
@@ -97,7 +94,6 @@ export async function readRemoteControlArchivedWorkEntries(
   signal.throwIfAborted();
   if (Date.now() >= deadline) throw new Error(LOAD_FAILED);
   if (response.error) throw new Error(LOAD_FAILED);
-  // A directly controlled computer answers with the page itself.
   return readRemoteControlArchivedWorkEntriesPage(response.result);
 }
 

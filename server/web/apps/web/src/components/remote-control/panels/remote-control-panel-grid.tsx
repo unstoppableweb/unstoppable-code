@@ -22,6 +22,12 @@ import {
   useOnboardingTipsStore,
   type ActivityWorkspaceType,
 } from '@canopy/app-state';
+import {
+  FILES_ONLY_CHAT_MESSAGE,
+  FILES_ONLY_EXCLUDED_KINDS,
+  FILES_ONLY_PANE_MESSAGE,
+} from '@/lib/remote-control/files-only-computer';
+import { useFilesOnlyTarget } from './use-files-only-target';
 import type { PanelTabModel } from '@canopy/ui-shared/panels';
 import {
   AgentIcon,
@@ -40,6 +46,7 @@ import {
 import {
   ActivityPingDot,
   Badge,
+  Notice,
   ThinkingSpinner,
 } from '@canopy/ui-shared/components';
 import {
@@ -135,8 +142,10 @@ const EXCLUDED_KINDS: readonly PanelKind[] = ['browser', 'usage'];
 function excludedPanelKinds(
   terminalEnabled: boolean,
   providerQuotasEnabled: boolean,
+  filesOnly: boolean,
 ): readonly PanelKind[] {
   return [
+    ...(filesOnly ? FILES_ONLY_EXCLUDED_KINDS : []),
     ...(terminalEnabled ? [] : (['terminal'] as const)),
     ...EXCLUDED_KINDS.filter(
       (kind) => kind !== 'usage' || !providerQuotasEnabled,
@@ -160,8 +169,6 @@ function titleForKind(kind: string): string {
   return kind;
 }
 
-// Same per-kind glyphs the desktop registry uses, so tab chrome reads
-// identically across surfaces.
 function iconForKind(kind: string): ReactNode {
   if (kind === 'automations') return <WorkflowsIcon />;
   if (kind === 'usage') return <DataUsageIcon />;
@@ -177,7 +184,6 @@ function iconForKind(kind: string): ReactNode {
   return null;
 }
 
-/** Reporting renders under each panel's provider, so it uses the client in scope. */
 function createPanelErrorHost(appName: string): AppErrorBoundaryHost {
   return {
     capture: (error, info) =>
@@ -195,11 +201,6 @@ function createPanelErrorHost(appName: string): AppErrorBoundaryHost {
   };
 }
 
-// Context-independent services live at module scope so their identities are
-// stable across renders — the shared surface's intent-callbacks memo keys on
-// them, and the grid host is a renderer hot path. Only `renderPanelContent`
-// closes over the per-render shell context.
-
 function renderTabTooltipService(): ReactNode | null {
   return null;
 }
@@ -210,7 +211,6 @@ interface TerminalPanelTabStateProps {
   terminalId: string;
 }
 
-/** `entriesByWorktree` key shared by `useTerminalActivityStore`. */
 function terminalActivityWorktreeKey(
   projectId: string,
   worktreeId: string,
@@ -218,13 +218,6 @@ function terminalActivityWorktreeKey(
   return `${projectId}/${worktreeId}`;
 }
 
-/**
- * Narrow, primitive-returning subscriptions for the ONE `(worktreeKey,
- * terminalId)` entry this tab cares about, mirroring desktop's
- * `useTerminalActivityRunning` (`tab-display.tsx`). Each selector returns a
- * primitive, so an activity event for a different terminal or worktree never
- * rerenders this tab.
- */
 function useTerminalRunning(worktreeKey: string, terminalId: string): boolean {
   return useTerminalActivityStore(
     (state) =>
@@ -251,12 +244,6 @@ function TerminalPanelTabState({
   const running = useTerminalRunning(worktreeKey, terminalId);
   const processName = useTerminalRunningProcessName(worktreeKey, terminalId);
 
-  // Subscribe to the label only: output and unrelated terminal updates should
-  // not rerender the tab chrome or the surrounding panel grid. Transport/
-  // sleep signals (connection-lost, sandbox-asleep, pipe-error) are hidden on
-  // every rendered tab, active or not — the in-panel recovery notice already
-  // explains them (REG-2987 tab-chip policy). `exit N`, `history`, and
-  // `closed` chips are unaffected.
   const label = useTerminalStore((state) => {
     const session = selectBucket(state, projectId, worktreeId)?.sessions[
       terminalId
@@ -306,15 +293,6 @@ function noopChatActivated(): void {
 
 const NO_READ_RECEIPTS: RemoteControlChatReadReceipts = new Map();
 
-/**
- * The chat tab menu's "Mark as unread" / "Mark as read" (CAN-4378), for the
- * grid's worktree chats. Created once and read live at call time, like the
- * close services, since the shared surface memoizes on handler identity.
- *
- * The read state goes through the shell's read receipts so the label agrees
- * with the sidebar dot. There is no optimistic update: the label and dot
- * follow the desktop's next snapshot.
- */
 function makeChatReadStateServices(
   readContext: () => RemoteControlPanelRegistryContext,
 ): Required<
@@ -354,8 +332,6 @@ function makeChatReadStateServices(
         chatId: summary.chatId,
         unread,
       };
-      // Told first, so the chat on screen is not re-read while the mark is
-      // on its way to the desktop.
       context.onChatUnreadMarked?.(payload);
       void context
         .onSendCommand({
@@ -368,24 +344,6 @@ function makeChatReadStateServices(
   };
 }
 
-/**
- * Closing a BOUND chat pane must close the chat, not just the pane.
- *
- * The panel strip is the chat strip now, so a bare `closeTab` removed the pane
- * while the chat stayed open on the desktop — reconciliation then re-added the
- * pane on the next pass, and the close silently undid itself. Sending
- * `portal.chat.close_tab` instead makes the chat list authoritative: the
- * summary disappears and reconciliation removes the pane.
- *
- * Streaming chats are protected exactly as the in-panel strip protected them
- * (their close control is hidden there), and a disconnected session cannot
- * close at all.
- */
-/**
- * Whether the desktop refuses to close `chatId` (its `closeTab` guards a
- * streaming, queued, delegate-busy or pending-plan chat). One helper, so the
- * strip never offers a close the host refuses.
- */
 function chatCloseRefused(
   context: RemoteControlPanelRegistryContext,
   chatId: string,
@@ -411,11 +369,6 @@ function worktreeChatStreaming(
   );
 }
 
-/**
- * A chat the summary says is busy: running (even before its messages load),
- * queued, with live or queued delegates, or with a pending plan exit
- * (`planReview` covers hosts that predate `planExitPending`).
- */
 function summaryCloseRefused(
   summary: RemoteControlChatSummaryEntity | undefined,
 ): boolean {
@@ -430,13 +383,8 @@ function summaryCloseRefused(
 
 const CLOSE_STATE_DISABLED = '\u0000disabled';
 
-/**
- * A render-time snapshot of what the desktop refuses to close, as a string,
- * so a memo keyed on it rebuilds the close services only when it changes.
- */
 function closeStateKey(context: RemoteControlPanelRegistryContext): string {
   if (context.commandsDisabled) return CLOSE_STATE_DISABLED;
-  // One pass over the messages, not one per chat: this runs every render.
   const streaming = new Set<string>();
   for (const m of context.state.chatMessages) {
     if (
@@ -473,11 +421,6 @@ function makeCloseServices(
   readContext: () => RemoteControlPanelRegistryContext,
   noteChatClosing: UseRemoteControlChatPanelsResult['noteChatClosing'],
   checkArchive: (chatIds: string[], archive: () => void) => void,
-  /**
-   * Closability as of the last render: `canCloseTab` and the `⌄` list's
-   * Close N read this, so a summary change re-renders them. The handlers
-   * still check the live context when they run.
-   */
   renderedCloseState: string,
 ): {
   canCloseTab: (tab: PanelTabModel) => boolean;
@@ -485,13 +428,6 @@ function makeCloseServices(
   closeTab: (layoutKey: string, groupId: string, panelId: string) => void;
   closeTabs: (layoutKey: string, groupId: string, panelIds: string[]) => void;
 } {
-  // Read live at call time: these handlers are created ONCE (the shared
-  // surface memoizes on their identity), so they must not close over a
-  // snapshot of the shell context.
-  // The desktop's `closeTab` honours a streaming/queued/pending-plan guard, so
-  // a chat matching any of them will REJECT the close. Both the predicate and
-  // the handler read this one helper, otherwise the strip offers a control the
-  // host refuses (a queued chat looked closable and silently no-opped).
   const closeRefused = (chatId: string): boolean =>
     chatCloseRefused(readContext(), chatId);
   const renderedRefusals = parseCloseState(renderedCloseState);
@@ -533,8 +469,6 @@ function makeCloseServices(
       );
       return;
     }
-    // Told apart from a chat list that merely empties: only this close may
-    // swap a worktree's last tab for its unbound pane (`useRemoteControlChatPanels`).
     const cancelClosing = noteChatClosing(chatId, closingGroupId);
     void context
       .onSendCommand(
@@ -549,12 +483,6 @@ function makeCloseServices(
       }, cancelClosing);
   };
 
-  /**
-   * Closes `panelIds` after one schedule check covering their closable chats.
-   * Nothing closes until the check settles, so Cancel keeps every pane. Only
-   * the chats the check covered close as confirmed; a chat that was busy then
-   * goes through `closeOne`'s own guard and check.
-   */
   const closeChecked = (
     layoutKey: string,
     groupId: string,
@@ -574,7 +502,6 @@ function makeCloseServices(
       for (const panelId of panelIds) {
         if (unbound.includes(panelId)) continue;
         const chatId = boundChatId(layoutKey, panelId);
-        // Confirmed only for the chat the check covered on this pane.
         closeOne(
           layoutKey,
           groupId,
@@ -592,8 +519,6 @@ function makeCloseServices(
   };
 
   return {
-    // Mirrors exactly what `closeOne` will do, so the strip never renders an
-    // enabled close control that silently no-ops (round-four finding).
     canCloseTab: (tab: PanelTabModel): boolean => {
       const chatId = remoteControlChatIdFromInstance(tab.instance);
       if (chatId === undefined) return true;
@@ -601,15 +526,10 @@ function makeCloseServices(
         !renderedRefusals.disabled && !renderedRefusals.chatIds.has(chatId)
       );
     },
-    // Closing a GROUP removed its panes while the chats stayed live, so
-    // reconciliation promptly recreated them in another group. Closing the
-    // chats is what the user meant; unbound panes fall through to the store.
     closeGroup: (layoutKey: string, groupId: string): void => {
       const view = getPanelLayoutViewModel(layoutKey);
       const group = view?.groups.find((g) => g.groupId === groupId);
       const tabs = group?.tabs ?? [];
-      // A side group can show pins from other chats. Let the shared
-      // layout store retain those tabs when closing the group.
       if (
         tabs.every(
           (tab) => remoteControlChatIdFromInstance(tab.instance) === undefined,
@@ -618,7 +538,6 @@ function makeCloseServices(
         usePanelLayoutStore.getState().closeGroup(layoutKey, groupId);
         return;
       }
-      // Mixed groups still need the chat guards and schedule confirmation.
       closeChecked(
         layoutKey,
         groupId,
@@ -628,8 +547,6 @@ function makeCloseServices(
     },
     closeTab: closeOne,
     closeTabs: (layoutKey, groupId, panelIds): void => {
-      // Unbound panes still close as a batch; bound ones each go through the
-      // chat-close command so none of them skips the guards above.
       closeChecked(layoutKey, groupId, panelIds);
     },
   };
@@ -668,12 +585,12 @@ function makeRenderAddTabMenuService(
   };
 }
 
-/** Use the existing grid groups, including saved custom positions. */
 function WorktreePanelControls({
   persistence,
   worktreeKey,
   worktreeId,
   terminalEnabled,
+  filesOnly,
   children,
 }: {
   readonly persistence: ReturnType<
@@ -682,6 +599,7 @@ function WorktreePanelControls({
   readonly worktreeKey: string;
   readonly worktreeId: string;
   readonly terminalEnabled: boolean;
+  readonly filesOnly: boolean;
   readonly children: ReactNode;
 }): JSX.Element {
   const workspace = useWorktreeActivity(worktreeId);
@@ -693,14 +611,24 @@ function WorktreePanelControls({
     Object.keys(groups).find((id) =>
       groups[id]?.tabs.some((tab) => tab.kind === kind),
     );
-  const chatGroup = find('chat');
-  const chat = chatGroup ?? layout?.activeGroupId ?? 'group-chat';
   const side = find('file-explorer');
+  const openBeside = Object.keys(groups).find(
+    (id) => id !== side && !groups[id]?.collapsed,
+  );
+  const chat =
+    find('chat') ??
+    (filesOnly ? (openBeside ?? side) : layout?.activeGroupId) ??
+    'group-chat';
+  const anchor =
+    layout?.maximizedGroupId ??
+    (groups[chat]?.collapsed ? layout?.activeGroupId : chat) ??
+    chat;
   const terminal = terminalEnabled ? find('terminal') : undefined;
   const activity = find('activity-section');
   useWorkspaceDrawers(
     worktreeKey,
-    chatGroup && !layout?.maximizedGroupId ? layout?.revision : undefined,
+    layout,
+    anchor,
     side !== chat ? side : undefined,
     terminal !== chat ? terminal : undefined,
     activity !== chat ? activity : undefined,
@@ -711,19 +639,18 @@ function WorktreePanelControls({
         {children}
       </WorkspaceChrome.Provider>
     );
-  const anchor =
-    layout.maximizedGroupId ??
-    (groups[chat]?.collapsed ? layout.activeGroupId : chat) ??
-    chat;
   const option = (kind: 'activity-section' | 'terminal' | 'file-explorer') => {
     const id = find(kind);
     const group = id ? groups[id] : undefined;
     const target = group?.tabs.find((tab) => tab.kind === kind);
     const shown =
-      !!target && group?.activePanelId === target.panelId && !group?.collapsed;
+      !!target &&
+      group?.activePanelId === target.panelId &&
+      !group?.collapsed &&
+      (layout.maximizedGroupId ?? id) === id;
     const toggle = (): void => {
       if (!shown || !id) {
-        openWorkspacePanel(worktreeKey, kind);
+        openWorkspacePanel(worktreeKey, kind, filesOnly);
         return;
       }
       const store = usePanelLayoutStore.getState();
@@ -738,15 +665,16 @@ function WorktreePanelControls({
     return { shown, toggle };
   };
   const options: WorkspacePanelOptions = {
-    activity: option('activity-section'),
+    ...(filesOnly ? {} : { activity: option('activity-section') }),
     side: option('file-explorer'),
     ...(terminalEnabled ? { terminal: option('terminal') } : {}),
   };
+  const sideToggleIdle = filesOnly && side === chat && options.side.shown;
   return (
     <WorkspaceChrome.Provider
       value={{
         groupId: anchor,
-        toggles: <WorkspacePanelToggles {...options} />,
+        toggles: sideToggleIdle ? null : <WorkspacePanelToggles {...options} />,
         layouts: {
           scope: worktreeKey,
           saveHint: 'Save for this worktree in this browser',
@@ -771,28 +699,35 @@ function WorktreePanelControls({
 }
 
 export function RemoteControlPanelGrid({
-  context,
+  context: hostContext,
   tabStripAccessory,
   hostVisible,
 }: {
   readonly context: RemoteControlPanelRegistryContext;
-  /** Host-owned control rendered at the right edge of each chat group strip. */
   readonly tabStripAccessory?: ReactNode;
-  /**
-   * Whether the page shows the grid: false while a center overlay or another
-   * view covers it, as desktop's host reports under its page-like overlays.
-   */
   readonly hostVisible: boolean;
 }): JSX.Element {
-  // Classification of the grid's workspace, so persisted layouts and the add
-  // menu expose exactly the activity cards the rail renders (CAN-2337).
+  const { live, layout: filesOnly } = useFilesOnlyTarget(hostContext);
+  const context = useMemo<RemoteControlPanelRegistryContext>(
+    () =>
+      live
+        ? {
+            ...hostContext,
+            commandsDisabled: true,
+            composerNotice: () => (
+              <Notice composerRank="files-only-computer">
+                {FILES_ONLY_CHAT_MESSAGE}
+              </Notice>
+            ),
+          }
+        : hostContext,
+    [hostContext, live],
+  );
   const workspaceType = context.state.workspaces.find(
     (workspace) => workspace.localId === context.target.workspaceLocalId,
   )?.type;
-  // The sections the target's client implements. A repository project's type
-  // shows every card; its client's allowlist is what trims the grid to the
-  // cards it can back (REG-3022).
   const { activitySectionIds, taskSummary } = context;
+  const layoutSectionIds = live && !filesOnly ? undefined : activitySectionIds;
   const persistence = useMemo(
     () =>
       createRemoteControlPanelLayoutPersistence(
@@ -803,16 +738,18 @@ export function RemoteControlPanelGrid({
         },
         undefined,
         workspaceType,
-        activitySectionIds,
+        layoutSectionIds,
         taskSummary,
+        filesOnly,
       ),
     [
       context.sessionId,
       context.target.workspaceLocalId,
       context.target.worktreeLocalId,
       workspaceType,
-      activitySectionIds,
+      layoutSectionIds,
       taskSummary,
+      filesOnly,
     ],
   );
   const noteWorktreeChatCreated = useOnboardingTipsStore(
@@ -829,15 +766,6 @@ export function RemoteControlPanelGrid({
     [persistence, worktreeKey],
   );
 
-  // Chat ⇄ panel binding (CAN-2519): one panel per chat, so the panel tab
-  // strip IS the chat strip — the desktop model.
-  // Ordering comes from `selectWorktreeChatSummaries`, the SAME canonical sort
-  // the in-panel strip used (explicit `order`, then `createdAt`, then chatId).
-  // Reading `chatSummaries` raw put the panel strip in delta-arrival order, so
-  // the tabs disagreed with desktop and with the strip this replaces.
-  // Holds the just-created chat until the desktop projects its summary. Without
-  // it the handler selected an id with no panel behind it, so the selection
-  // pointed at nothing until the delta landed (round-four finding).
   const [pendingCreatedChat, setPendingCreatedChat] = useState<
     { chatId: string; title: string; worktreeKey: string } | undefined
   >(undefined);
@@ -861,15 +789,10 @@ export function RemoteControlPanelGrid({
     () =>
       worktreeChatSummaries.map((summary) => ({
         chatId: summary.chatId,
-        // Mirrors both the in-panel strip this replaces and the desktop's
-        // bound-tab label.
         title: chatTabLabel(summary),
       })),
     [worktreeChatSummaries],
   );
-  // Chats waiting on an unanswered question (CAN-4957). Answered entries stay
-  // projected and dismissed ones are removed, so only an unanswered entry
-  // waits. The tab shows the shared question marker for these.
   const questionChatIds = useMemo(
     () =>
       new Set(
@@ -880,8 +803,6 @@ export function RemoteControlPanelGrid({
     [worktreeChatSummaries],
   );
 
-  // Chats whose plan waits for the user's review, as the composer's plan
-  // review card reads it. It outranks every state but a question.
   const planReviewChatIds = useMemo(
     () =>
       new Set(
@@ -892,8 +813,6 @@ export function RemoteControlPanelGrid({
     [worktreeChatSummaries],
   );
 
-  // Chats with output the user hasn't viewed, local read receipts applied as
-  // the tab menu's read state does. The tab's glyph shows the unread dot.
   const worktreeChatReadReceipts = context.worktreeChatReadReceipts;
   const unreadChatIds = useMemo(
     () =>
@@ -911,12 +830,6 @@ export function RemoteControlPanelGrid({
     [worktreeChatSummaries, worktreeChatReadReceipts],
   );
 
-  // Drop the placeholder as soon as the real summary arrives, so the title and
-  // ordering come from the host rather than sticking on "New chat".
-  // Clear the placeholder only once the REAL summary exists — clearing it on
-  // the accepted command dropped the pane before projection landed, so the new
-  // chat blinked out. Render-phase adjustment rather than an effect: a
-  // setState inside an effect trips the cascading-render rule.
   if (
     pendingCreatedChat &&
     (pendingCreatedChat.worktreeKey !== worktreeKey ||
@@ -926,6 +839,7 @@ export function RemoteControlPanelGrid({
   }
 
   const chatPanelsWithPending = useMemo(() => {
+    if (filesOnly) return [];
     if (!pendingCreatedChat || pendingCreatedChat.worktreeKey !== worktreeKey) {
       return chatPanelSummaries;
     }
@@ -938,7 +852,7 @@ export function RemoteControlPanelGrid({
       ...chatPanelSummaries,
       { chatId: pendingCreatedChat.chatId, title: pendingCreatedChat.title },
     ];
-  }, [chatPanelSummaries, pendingCreatedChat, worktreeKey]);
+  }, [chatPanelSummaries, filesOnly, pendingCreatedChat, worktreeKey]);
   const worktreeListed = context.state.worktrees.some(
     (worktree) =>
       worktree.localId === context.target.worktreeLocalId &&
@@ -953,11 +867,6 @@ export function RemoteControlPanelGrid({
     worktreeListed,
   });
 
-  // Chat-tab chrome (CAN-2519). With one panel per chat the PANEL tab is the
-  // chat tab, so it must carry the same leading glyph the in-panel strip used
-  // to: a spinner while the turn streams, otherwise the provider logo (amber
-  // while unread). The generic per-kind chat bubble drops that identity, which
-  // is what the desktop shows and what the portal regressed to.
   const chatProviderByChatId = useMemo(() => {
     const byId = new Map<string, string | undefined>();
     for (const summary of context.state.chatSummaries) {
@@ -967,8 +876,6 @@ export function RemoteControlPanelGrid({
     return byId;
   }, [context.state.chatSummaries]);
 
-  // Streaming is derived from live messages, exactly as the in-panel strip
-  // derived its `streamingChatIds` — the summary carries no turn status.
   const streamingChatIds = useMemo(() => {
     const streaming = new Set<string>();
     for (const message of context.state.chatMessages) {
@@ -983,8 +890,6 @@ export function RemoteControlPanelGrid({
     return streaming;
   }, [context.state.chatMessages, context.target.worktreeLocalId]);
 
-  // Live background tasks per chat, from the summaries: a cloud chat's from
-  // Core's task rows (CAN-4050), a paired desktop's from its turn state.
   const backgroundTasksByChatId = useMemo(() => {
     const byId = new Map<string, number>();
     for (const summary of context.state.chatSummaries) {
@@ -1023,16 +928,7 @@ export function RemoteControlPanelGrid({
     ],
   );
 
-  // Mints the chat id browser-side exactly as the in-panel `+` did, so the
-  // desktop projects a matching `chat_summary` and reconciliation binds a pane
-  // to it on the next pass.
-  // `context` is rebuilt every shell render; the shared surface memoizes on
-  // handler identity, so the handlers read the live context through a ref and
-  // are themselves created once.
   const contextRef = useRef(context);
-  // Written in a layout effect: assigning a ref during render is a
-  // React-compiler violation, while a passive effect would leave promise
-  // callbacks a post-commit window in which they could read the prior target.
   useLayoutEffect(() => {
     contextRef.current = context;
   });
@@ -1045,9 +941,6 @@ export function RemoteControlPanelGrid({
     (groupId: string): void => {
       const live = contextRef.current;
       if (live.commandsDisabled) return;
-      // The command carries the BARE uuid, but a cloud workspace projects its
-      // chat summaries under `cloud:<uuid>`. Selecting the bare id there meant
-      // reconciliation could never match the chat just created.
       const chatId = crypto.randomUUID();
       const selectionId = isCloudLocalId(live.target.workspaceLocalId)
         ? `${CLOUD_ID_PREFIX}${chatId}`
@@ -1055,16 +948,11 @@ export function RemoteControlPanelGrid({
       const originatingTarget = live.target;
       const previousSelection = live.effectiveWorktreeChatId;
 
-      // Select immediately. Creation alone leaves an explicitly-selected existing
-      // chat winning the derivation, so the new chat opened in the BACKGROUND —
-      // the `+` appeared to do nothing until the user clicked the new tab.
       setPendingCreatedChat({
         chatId: selectionId,
         title: 'New chat',
         worktreeKey,
       });
-      // Bind before the inventory sweep so a split or mixed group keeps the
-      // requested chat, even if a different group contains the default chat.
       const panelId = remoteControlChatPanelId(selectionId);
       usePanelLayoutStore.getState().addTab(worktreeKey, groupId, 'chat', {
         panelId,
@@ -1078,8 +966,6 @@ export function RemoteControlPanelGrid({
         setPendingCreatedChat((pending) =>
           pending?.chatId === selectionId ? undefined : pending,
         );
-        // An empty server inventory is also a possible cold load, so its
-        // reconciliation cannot dispose a failed optimistic first panel.
         const store = usePanelLayoutStore.getState();
         const group = store.layouts[worktreeKey]?.viewModel.groups.find((g) =>
           g.tabs.some((t) => t.panelId === panelId),
@@ -1105,7 +991,6 @@ export function RemoteControlPanelGrid({
         if (commandId !== undefined && rollbackChatId !== undefined) {
           after.onRetargetCreditRecovery?.(commandId, rollbackChatId);
         }
-        // Only roll back OUR optimistic pick; the user may have moved on.
         if (after.effectiveWorktreeChatId !== selectionId) return;
         after.onSelectedChatIdChange(rollbackChatId, { automatic: true });
       };
@@ -1134,15 +1019,11 @@ export function RemoteControlPanelGrid({
         );
       void creation
         .then((result) => {
-          // A RESOLVED envelope can still carry an error; that is a failed create
-          // too, and it used to strand the view on a chat that never existed.
           if (result?.error !== undefined) {
             rollback(result.commandId);
             return;
           }
         })
-        // Consume the rejection. Rethrowing from a floated promise produced an
-        // unhandled rejection instead of surfacing anything.
         .catch(() => {
           rollback();
         });
@@ -1150,12 +1031,6 @@ export function RemoteControlPanelGrid({
     [worktreeKey, noteWorktreeChatCreated],
   );
 
-  // `handleCreateChat` reads the live context through a ref, and the compiler
-  // treats handing any ref-reading function to a memo factory as a render-time
-  // ref access. The read itself only happens inside the event callback, after
-  // commit. The ref exists because the shared surface memoizes on handler
-  // identity — see the "keeps the add-tab menu renderer stable" test, which
-  // fails if these churn with every shell re-render.
   const renderAddTabMenu = useMemo(
     () =>
       makeRenderAddTabMenuService(
@@ -1179,15 +1054,6 @@ export function RemoteControlPanelGrid({
     ],
   );
 
-  // `context` is rebuilt by the shell every render, so `services` identity
-  // changes with it — but every field the shared surface's internal memos key
-  // on (close/pop-out/activation handlers) is module-stable above, so those
-  // memo boundaries hold regardless. Only `renderPanelContent` legitimately
-  // tracks the live context.
-  // Built through a callback rather than by passing `contextRef` into a memo:
-  // handing the ref OBJECT to a factory during render is what the compiler
-  // rejects, while reading `.current` inside a callback body (which only runs
-  // after commit) is the sanctioned pattern.
   const readArchiveTarget = useCallback((): ArchiveScheduleCheckTarget => {
     const current = contextRefCurrent();
     return {
@@ -1223,7 +1089,6 @@ export function RemoteControlPanelGrid({
       makeChatReadStateServices(contextRefCurrent),
     [contextRefCurrent],
   );
-  // Cloud chat hosts have no desktop read state to mark.
   const chatReadStateEnabled =
     context.chatSetUnreadEnabled === true &&
     !context.commandsDisabled &&
@@ -1247,21 +1112,15 @@ export function RemoteControlPanelGrid({
     },
     [terminalCustomNames],
   );
-  // The pane that stands in until a worktree's chats are read names no chat
-  // yet: a measured bar holds its label until the chats replace it.
   const chatListLoading =
     selectWorktreeChatListStatus(
       context.state,
       context.target.workspaceLocalId,
       context.target.worktreeLocalId,
     ) === 'loading';
-  // The chat states the tab's icon slot shows, which the tab bar hides from
-  // assistive technology, so the label (or a pinned tab's status) names them.
   const chatTabStatuses = useCallback(
     (chatId: string): string[] =>
       [
-        // The spinner shows while the chat streams, unless a needs-input dot
-        // outranks it.
         streamingChatIds.has(chatId) &&
         !questionChatIds.has(chatId) &&
         !planReviewChatIds.has(chatId)
@@ -1320,7 +1179,6 @@ export function RemoteControlPanelGrid({
           ? remoteControlChatIdFromInstance(tab.instance)
           : undefined;
       if (chatId === undefined) return null;
-      // A pinned tab shows no label, so its status names every state.
       const states = chatTabStatuses(chatId);
       if (states.length === 0) return null;
       const text = states.join(', ');
@@ -1335,8 +1193,25 @@ export function RemoteControlPanelGrid({
   );
   const services = useMemo<PanelGridSurfaceServices>(
     () => ({
-      renderPanelContent: (props): ReactNode =>
-        renderRemoteControlPanelContent(props, context),
+      renderPanelContent: (props): ReactNode => {
+        if (!live) return renderRemoteControlPanelContent(props, context);
+        if (props.kind === 'file-explorer')
+          return renderRemoteControlPanelContent(props, {
+            ...hostContext,
+            effectiveWorktreeChatId: undefined,
+          });
+        const content =
+          props.kind === 'activity-section'
+            ? null
+            : renderRemoteControlPanelContent(props, context);
+        return (
+          content ?? (
+            <div className="p-3">
+              <Notice>{FILES_ONLY_PANE_MESSAGE}</Notice>
+            </div>
+          )
+        );
+      },
       panelErrorHost,
       renderTabIcon,
       renderCollapsedTabIcon: renderTabIcon,
@@ -1345,8 +1220,6 @@ export function RemoteControlPanelGrid({
       renderTabTooltip: renderTabTooltipService,
       renderTabTrailing,
       renderTabAccessibleStatus,
-      // The desktop's tab rows: tabs shrink to a square, then the row
-      // scrolls, with the ⌄ list of every tab after it.
       tabStyle: 'fill',
       ensureLayout: persistence.ensureLayout,
       activateBoundBrowserPanel: noopService,
@@ -1384,6 +1257,8 @@ export function RemoteControlPanelGrid({
     }),
     [
       context,
+      hostContext,
+      live,
       chatReadStateEnabled,
       chatReadStateServices,
       closeServices,
@@ -1407,8 +1282,9 @@ export function RemoteControlPanelGrid({
       excludedPanelKinds(
         context.terminalEnabled === true,
         context.providerQuotasEnabled === true,
+        filesOnly || live,
       ),
-    [context.terminalEnabled, context.providerQuotasEnabled],
+    [context.terminalEnabled, context.providerQuotasEnabled, filesOnly, live],
   );
 
   return (
@@ -1421,6 +1297,7 @@ export function RemoteControlPanelGrid({
         worktreeKey={worktreeKey}
         worktreeId={context.target.worktreeLocalId}
         terminalEnabled={context.terminalEnabled === true}
+        filesOnly={filesOnly}
       >
         <PanelGridSurface
           projectId={remoteControlPanelProjectId({
@@ -1442,13 +1319,6 @@ export function RemoteControlPanelGrid({
   );
 }
 
-/**
- * A chat tab's glyph, matching the bar it sits in: in the fill tab row the
- * shared chat icon, running spinner or unread dot (as on desktop); in a
- * collapsed group's icon strip the spinner or the chat's provider glyph. A
- * waiting question outranks them all, in both, so every chat state shows in
- * this one slot.
- */
 export function RemoteControlChatTabLeadingContent({
   chatId,
   provider,
@@ -1467,11 +1337,8 @@ export function RemoteControlChatTabLeadingContent({
   readonly backgroundTasks: number;
 }): JSX.Element {
   const fill = usePanelTabStyle() === 'fill';
-  // The tab bar reads it to dot ⌄ while this tab is out of view.
   const unreadProps = unread ? { [PANEL_TAB_UNREAD_ATTRIBUTE]: true } : {};
   if (question && fill) {
-    // A waiting question outranks every other state: the user is what the
-    // chat needs. A fill tab shows the orange needs-input dot, as on desktop.
     return (
       <PanelChatTabAttentionGlyph
         label="Question waiting"
@@ -1481,8 +1348,6 @@ export function RemoteControlChatTabLeadingContent({
     );
   }
   if (question) {
-    // A waiting question outranks every other state: the user is what the
-    // chat needs.
     return (
       <span className="inline-flex shrink-0 items-center" {...unreadProps}>
         <PanelChatTabQuestionMarker chatId={chatId} />
@@ -1490,8 +1355,6 @@ export function RemoteControlChatTabLeadingContent({
     );
   }
   if (planReview) {
-    // A plan waiting for review needs the user too, so it shows the orange
-    // needs-input dot desktop's fill tabs use.
     return (
       <PanelChatTabAttentionGlyph
         label="Plan waiting for review"
@@ -1501,8 +1364,6 @@ export function RemoteControlChatTabLeadingContent({
     );
   }
   if (backgroundTasks > 0 && !streaming) {
-    // Background work alone. Closing a tab never ends a cloud chat's tasks,
-    // so the tab stays closable.
     return (
       <PanelChatTabBackgroundGlyph
         backgroundTasks={backgroundTasks}
@@ -1514,7 +1375,6 @@ export function RemoteControlChatTabLeadingContent({
     );
   }
   if (fill) {
-    // Unread shows here, on the tab's left, as on desktop.
     return (
       <PanelFillChatTabGlyph
         busy={streaming}
@@ -1530,8 +1390,6 @@ export function RemoteControlChatTabLeadingContent({
       </span>
     );
   }
-  // The shared dispatch, not the portal-local copy: it covers the same
-  // glyphs and additionally handles the `anthropic`/`openai` aliases.
   return (
     <ModelProviderIcon
       provider={provider}
@@ -1551,9 +1409,6 @@ export function remoteControlPanelTabTitle(tab: PanelTabModel): string {
     );
     if (title !== undefined) return title;
   }
-  // The layout view-model pre-fills `title` with the raw kind id when a tab
-  // has no explicit title, so a kind-equal title means "untitled" — render
-  // the canonical label instead (file tabs carry their real file title).
   if (tab.title && tab.title !== tab.kind) return tab.title;
   return titleForKind(tab.kind);
 }

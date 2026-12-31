@@ -28,13 +28,6 @@ import {
 } from './operations';
 import type { WebCoreSession } from './connections';
 
-/*
- * core.feedback.* on the web core (CAN-4171 B3c): thin handlers over the
- * hosted turn and memory feedback services the REST routes use. Nothing is
- * queued here, so `queued` is always false.
- */
-
-/** A person's own feedback: a signed-in browser session or desktop key. */
 function available(session: WebCoreSession): boolean {
   return (
     (session.auth.kind === 'browser' || session.auth.kind === 'desktop-key') &&
@@ -44,10 +37,8 @@ function available(session: WebCoreSession): boolean {
 
 const DROPPED = { recorded: false, queued: false } as const;
 const RECORDED = { recorded: true, queued: false } as const;
-// The rows the list result may carry (its schema's cap).
 const LIST_CAP = 10_000;
 
-/** The service's own failure; its message stays server-side. */
 function unavailable(): WebCoreError {
   return refuse('unavailable', 'Feedback is unavailable right now.', {
     retry: { kind: 'same_request' },
@@ -63,12 +54,8 @@ export const WEB_CORE_FEEDBACK_OPERATIONS = {
     I['core.feedback.turn.rate'],
     async ({ session, params }) => {
       const request = parseTurnFeedbackRateRequest(params);
-      // The chat id is required here; the parser drops a blank one, which no
-      // list could find and which would skip the service's chat-conflict check.
       if (!request.ok || request.value.clientChatId === undefined)
         return DROPPED;
-      // shortcut: no work owner, so a new row stores a null organization;
-      // the slice that wires the web UI resolves it.
       const result = await recordTurnFeedback({
         userId: session.user.id,
         request: request.value,
@@ -76,7 +63,6 @@ export const WEB_CORE_FEEDBACK_OPERATIONS = {
       if (result.ok)
         return { ...RECORDED, feedbackId: result.value.feedbackId };
       if (result.status >= 500) throw unavailable();
-      // A 409 (the turn is rated in another chat) drops, as on desktop.
       return DROPPED;
     },
     available,
@@ -85,7 +71,6 @@ export const WEB_CORE_FEEDBACK_OPERATIONS = {
     'core.feedback.turn.update',
     I['core.feedback.turn.update'],
     async ({ session, params }) => {
-      // Nothing is queued here, so a rating without a hosted id has no row.
       if (params.feedbackId === undefined) return DROPPED;
       const detail = parseTurnFeedbackDetailRequest(params);
       if (!detail.ok) return DROPPED;
@@ -93,12 +78,10 @@ export const WEB_CORE_FEEDBACK_OPERATIONS = {
         userId: session.user.id,
         feedbackId: params.feedbackId,
         ...detail.value,
-        // The hosted id must rate the turn named, trimmed as rate stored it.
         clientUserMessageId: params.clientUserMessageId.trim(),
       });
       if (result.ok) return RECORDED;
       if (result.status >= 500) throw unavailable();
-      // A 409: the hosted id rates another of the caller's turns.
       return DROPPED;
     },
     available,
@@ -107,10 +90,7 @@ export const WEB_CORE_FEEDBACK_OPERATIONS = {
     'core.feedback.turn.delete',
     I['core.feedback.turn.delete'],
     async ({ session, params }) => {
-      // Trimmed, as rate stores it.
       const clientUserMessageId = params.clientUserMessageId.trim();
-      // Cleared only when the caller has no rating of the turn stored, in any
-      // chat; otherwise the client clears by the feedbackId turn.list gives it.
       const clearedUnlessStored = async () => {
         const stored = await turnFeedbackStoredForMessage({
           userId: session.user.id,
@@ -119,8 +99,6 @@ export const WEB_CORE_FEEDBACK_OPERATIONS = {
         if (!stored.ok) throw unavailable();
         return { cleared: !stored.value.stored };
       };
-      // Without the hosted id nothing is deleted: a message id can repeat
-      // across the caller's chats and delete names no chat.
       if (params.feedbackId === undefined) return clearedUnlessStored();
       const result = await deleteTurnFeedback({
         userId: session.user.id,
@@ -128,10 +106,7 @@ export const WEB_CORE_FEEDBACK_OPERATIONS = {
         clientUserMessageId,
       });
       if (result.ok) return { cleared: true };
-      // A 404 is gone or never the caller's (no existence oracle), but a
-      // stale id can outlive a re-rate: the turn may hold a newer rating.
       if (result.status === 404) return clearedUnlessStored();
-      // A 409: the hosted id rates another turn, so nothing was deleted.
       if (result.status === 409) return { cleared: false };
       throw unavailable();
     },
@@ -141,7 +116,6 @@ export const WEB_CORE_FEEDBACK_OPERATIONS = {
     'core.feedback.turn.list',
     Q['core.feedback.turn.list'],
     async ({ session, params }) => {
-      // Rate stores the chat id trimmed and drops a blank one; match it.
       const clientChatId = params.clientChatId.trim();
       if (clientChatId.length === 0) return { feedback: [] };
       const result = await listTurnFeedbackForChat({
@@ -149,16 +123,10 @@ export const WEB_CORE_FEEDBACK_OPERATIONS = {
         clientChatId,
       });
       if (!result.ok) throw unavailable();
-      // shortcut: keeps the newest rows up to the cap; page if a chat ever
-      // holds more ratings.
       return { feedback: result.value.slice(-LIST_CAP) };
     },
     available,
   ),
-  // The key is bound to its params: a same-key retry replays the first
-  // answer, and a same key with other params is refused before any write.
-  // The answer is stored in the feedback's own transaction, as the MCP tool's
-  // receipt is; a gated no-op commits nothing, so it stores nothing.
   'core.feedback.submit': defineWebCoreOperation(
     'core.feedback.submit',
     {
@@ -174,11 +142,9 @@ export const WEB_CORE_FEEDBACK_OPERATIONS = {
           session.user.id,
           params.organizationExternalId,
         )) !== null;
-      // Access first, so an ineligible call claims no key.
       if (!(await allowed())) return { recorded: false };
       const { deadlineAt } = params._meta;
       let ran = false;
-      // shortcut: as in every keyed web-core op, the key is claimed before the feedback rate limiter (an over-limit call inserts and deletes a pending claim) and the claim wait ignores deadlineAt; reorder both for all keyed ops in CAN-10175.
       const answer = await withCommitHookIdempotency(
         session,
         { name: 'core.feedback.submit', result: SUBMIT.result },
@@ -186,14 +152,12 @@ export const WEB_CORE_FEEDBACK_OPERATIONS = {
         params,
         async (settle) => {
           ran = true;
-          // Checked when the run starts, not at the insert; its key runs again.
           if (deadlineAt !== undefined && Date.parse(deadlineAt) <= Date.now())
             throw refuse(
               'deadline_exceeded',
               'The request deadline passed before the write started.',
               { retry: { kind: 'same_idempotency_key' } },
             );
-          // The MCP tool's gates: membership, memory search, the rate limit.
           const outcome = await recordConnectionFactFeedback(session, {
             organizationExternalId: params.organizationExternalId,
             searchId: params.searchId,
@@ -219,7 +183,6 @@ export const WEB_CORE_FEEDBACK_OPERATIONS = {
           });
         },
       );
-      // A replay, stored or waited on, answers only while access still holds.
       if (!ran && !(await allowed())) return { recorded: false };
       return answer;
     },

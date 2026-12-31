@@ -15,17 +15,11 @@ import { z } from 'zod';
 import { NO_SAVED_CARD_CODE } from '@/lib/billing-api-contracts';
 import { fetchBackendUrl } from '@/lib/backend-api/base';
 
-/**
- * Session-cookie organization operations (CAN-3706) shared by every web
- * `CanopyClient` and the account menu. The browser session is the authority;
- * these never use a paired desktop.
- */
 export type OrganizationOperationFetch = (
   path: string,
   init: RequestInit,
 ) => Promise<Response>;
 
-/** The legacy session invite reply: the invite plus its email outcome. */
 const SessionInviteReplySchema = z.object({
   id: z.uuid(),
   delivery: OrganizationInviteResultSchema.shape.status.optional(),
@@ -78,10 +72,6 @@ function post(
   });
 }
 
-/**
- * Promote through the session route. Web owns its context selection after the
- * account reload, so the outcome never claims a context switch.
- */
 export async function upgradePersonalOrganizationViaSession(
   request: UpgradePersonalOrganizationRequest,
   fetchImpl: OrganizationOperationFetch = fetchBackendUrl,
@@ -101,11 +91,6 @@ export async function upgradePersonalOrganizationViaSession(
   };
 }
 
-/**
- * Invite through the session invite route, which keeps its existing reply
- * shape, with the service's additive delivery status. Older servers retain
- * the queued/deferred/suppressed compatibility projection.
- */
 export async function sendOrganizationInviteViaSession(
   organizationId: string,
   invite: SendOrganizationInviteRequest,
@@ -146,12 +131,6 @@ export async function organizationInviteStatusViaSession(
   return OrganizationInviteStatusSchema.parse(await response.json());
 }
 
-/**
- * The account-menu port: promotion and invites through the session, and no
- * project bring-along, because Personal projects live on a desktop. The
- * dialog shows the desktop note instead, unless `useBrowserUpgradePort` adds
- * a directly controlled computer's projects over this port (CAN-7440).
- */
 export function createWebSessionUpgradePort(
   fetchImpl: OrganizationOperationFetch = fetchBackendUrl,
 ): PersonalOrganizationUpgradePort {

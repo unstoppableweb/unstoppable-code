@@ -85,7 +85,6 @@ function isTwoFactorRedirectResponse(
   );
 }
 
-/** Reads `Retry-After` from a failed Better Auth call without its body text. */
 function retryAfterCapture(): {
   readonly fetchOptions: { onError: (context: { response: Response }) => void };
   readonly failure: (error: AuthCallError) => EmailAuthFailure;
@@ -163,11 +162,6 @@ function PasswordField({
   );
 }
 
-/**
- * A secondary action for the field directly above it (forgot password, resend
- * code): help-text size and spacing, right-aligned, so it never competes with
- * the step's submit button.
- */
 function FieldAction({
   prompt,
   children,
@@ -183,7 +177,6 @@ function FieldAction({
   );
 }
 
-/** A way off this step: one muted sentence under the submit button. */
 function StepFooter({
   children,
 }: {
@@ -197,29 +190,14 @@ function StepFooter({
 export interface EmailAuthPanelProps {
   readonly step: EmailAuthStep;
   readonly onStepChange: (step: EmailAuthStep) => void;
-  /** Sanitized post-sign-in destination. */
   readonly callbackURL: string;
-  /** A provider sign-in is in flight. */
   readonly disabled: boolean;
   readonly onBusyChange: (busy: boolean) => void;
-  /** The provider buttons the page offers, named when email auth is off. */
   readonly socialProviders: readonly SocialProviderId[];
-  /**
-   * The invite this visit carries (`inviteCodeFromCallback`), sent with
-   * sign-up so closed sign-up can admit it (CAN-7959). Never logged.
-   */
   readonly inviteCode: string | undefined;
-  /** Whether to offer sign-up: false when sign-up is closed and no invite. */
   readonly signUpOffered: boolean;
 }
 
-/**
- * Email and password steps on `/login`: sign in, sign up, verify the address
- * with a 6-digit code, and reset a password with a code. Verification and
- * reset never create a session; both finish with a normal password sign-in,
- * which routes through `/auth-complete` or the 2FA page like any credential
- * sign-in.
- */
 export function EmailAuthPanel({
   step,
   onStepChange,
@@ -231,22 +209,16 @@ export function EmailAuthPanel({
   signUpOffered,
 }: EmailAuthPanelProps): JSX.Element {
   const [email, setEmail] = useState('');
-  // Held only in memory, so resend and post-verification sign-in can reuse
-  // it; a reload drops it.
   const [password, setPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [code, setCode] = useState('');
   const [passwordVisible, setPasswordVisible] = useState(false);
-  // A restored verification has no password in memory; ask for it before
-  // resending.
   const [resendNeedsPassword, setResendNeedsPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [resendAvailableAt, setResendAvailableAt] = useState(0);
   const [now, setNow] = useState(() => Date.now());
-  // Bumped whenever the person leaves a step, so a late response from the
-  // step they left cannot move them.
   const attemptRef = useRef(0);
   const submittingRef = useRef(false);
   const mountedRef = useRef(true);
@@ -263,13 +235,9 @@ export function EmailAuthPanel({
     onBusyChange(submitting);
   }, [onBusyChange, submitting]);
 
-  // Restore a pending verification or reset after a reload. Only the address
-  // and the resend time are stored.
   useEffect(() => {
     const pending = readPendingEmailAuth();
     if (pending === null) return;
-    // Session storage is read after hydration so the server and first client
-    // render match.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setEmail(pending.email);
     setResendNeedsPassword(pending.flow === 'verify');
@@ -280,7 +248,6 @@ export function EmailAuthPanel({
         : resetSentNotice(pending.email),
     );
     onStepChange(pending.flow);
-    // Mount only: later step changes come from the person.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -294,7 +261,6 @@ export function EmailAuthPanel({
     return () => window.clearInterval(timer);
   }, [resendAvailableAt]);
 
-  // Ignore responses that arrive after the panel unmounts.
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -338,11 +304,6 @@ export function EmailAuthPanel({
     onStepChange(next);
   };
 
-  /**
-   * Password sign-in shared by sign-in, resend, and the end of verification
-   * and reset. A 2FA account leaves through the 2FA page; everyone else
-   * through `/auth-complete`.
-   */
   const signInWithPassword = async (
     address: string,
     secret: string,
@@ -368,7 +329,6 @@ export function EmailAuthPanel({
       clearPendingEmailAuth();
       setPassword('');
       setNewPassword('');
-      // The twoFactorClient plugin performs the redirect to `/two-factor`.
       if (!isTwoFactorRedirectResponse(data)) {
         navigateToHref(buildAuthCompleteUrl(callbackURL));
       }
@@ -379,10 +339,6 @@ export function EmailAuthPanel({
     }
   };
 
-  /**
-   * Runs one submission. The action returns `'navigating'` when the browser
-   * is leaving, so the controls stay busy until it does.
-   */
   const run = async (
     action: (isCurrent: () => boolean) => Promise<'navigating' | void>,
   ): Promise<void> => {
@@ -412,12 +368,6 @@ export function EmailAuthPanel({
     startCooldown('verify', address);
   };
 
-  /**
-   * The account exists but its code couldn't be sent (CAN-7959). Move to the
-   * verify step anyway, so a retry is a resend rather than a second sign-up,
-   * with Resend unlocked at once. The pending record makes a reload restore
-   * the step; it never holds the password.
-   */
   const enterVerificationAfterDeliveryFailure = (address: string): void => {
     goTo('verify', { keepPassword: true });
     const current = Date.now();
@@ -456,12 +406,9 @@ export function EmailAuthPanel({
       clearPendingSignOut();
       const capture = retryAfterCapture();
       const { error: signUpError } = await authClient.signUp.email({
-        // Names stay editable in Account settings; sign-up asks for none.
         name: '',
         email,
         password,
-        // Closed sign-up admits only an invite; the server takes the field
-        // off the body before Better Auth reads it (sign-up-gate.ts).
         ...(inviteCode !== undefined ? { inviteCode } : {}),
         fetchOptions: capture.fetchOptions,
       });
@@ -475,7 +422,6 @@ export function EmailAuthPanel({
         setError(errorCopy(failure));
         return;
       }
-      // New and existing addresses get the same next step.
       enterVerification(email, SIGNUP_NEXT_STEP);
     });
   };
@@ -518,8 +464,6 @@ export function EmailAuthPanel({
     if (code.length === EMAIL_CODE_LENGTH) verifyCode(code);
   };
 
-  // Resend proves the pending account's password: a password sign-in on an
-  // unverified account sends a new code when one is due.
   const handleResendVerification = (): void => {
     if (resendSeconds > 0 || password.length === 0) return;
     void run(async (isCurrent) => {
@@ -533,7 +477,6 @@ export function EmailAuthPanel({
         return;
       }
       setError(errorCopy(outcome.failure));
-      // A failed send starts no cooldown: the server refunded it.
       if (
         outcome.failure.retryAfterSeconds !== undefined &&
         !isDeliveryFailure(outcome.failure)
@@ -893,7 +836,6 @@ export function EmailAuthPanel({
               : LOG_IN_LABEL}
         </Button>
       </form>
-      {/* Closed sign-up without an invite offers no way to sign up. */}
       {(signingUp || signUpOffered) && (
         <StepFooter>
           {signingUp ? 'Already have an account? ' : 'Don’t have an account? '}

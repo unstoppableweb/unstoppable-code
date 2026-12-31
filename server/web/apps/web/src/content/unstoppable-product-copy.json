@@ -625,13 +625,13 @@
       "visualLabel": "workspace / release-train"
     },
     "connectors": {
-      "seoDescription": "Connect agents to MCP servers and first-class Linear and GitHub integrations so every task starts with the right context.",
+      "seoDescription": "Connect agents to MCP servers and first-class Linear, Jira, and GitHub integrations so every task starts with the right context.",
       "seoTitle": "AI Connectors and MCP Integrations",
-      "subtitle": "Connect MCP servers and first-class Linear and GitHub integrations so agents can work with the tools where your team already plans and ships.",
+      "subtitle": "Connect MCP servers and first-class Linear, Jira, and GitHub integrations so agents can work with the tools where your team already plans and ships.",
       "tile1Description": "Bring compatible tools and data sources into the workspace through Model Context Protocol servers.",
       "tile1Title": "Explore our Library of Connectors",
-      "tile2Description": "Keep issues, branches, pull requests, and review context connected through Linear and GitHub.",
-      "tile2Title": "Linear and GitHub",
+      "tile2Description": "Keep issues, branches, pull requests, and review context connected through Linear, Jira, and GitHub.",
+      "tile2Title": "Linear, Jira, and GitHub",
       "tile3Description": "Give each task the context it needs without mixing every connected system into every session.",
       "tile3Title": "Context With Boundaries",
       "tilesTitle": "Connect the Work, Not Just the Chat",

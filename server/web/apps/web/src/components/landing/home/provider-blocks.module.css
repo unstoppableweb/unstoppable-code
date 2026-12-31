@@ -1,23 +1,9 @@
-/*
- * The providers' blocks under "Bring your own subscriptions"
- * (`../home-alt/provider-blocks-alt.tsx`, `provider-blocks-engine-alt.ts`;
- * the strip's own rules are `.blocks` and `.blocksStrip` in
- * `../home-alt/unstoppable-home-alt.module.css`), ported from the home
- * redesign lab's `illustrations/reveal/reveal.css` (Daniil, 2026-12-01).
- * The lab's greys (#141414 full, #0a0a0a subtle, #1c1c1c hovered) are the
- * primary ink mixed into the page's darkest role here, since this app's
- * sheets hold no colour literals.
- */
-
-/* Registered, so a block's ground and its mark's knock-outs fade together. */
 @property --pb-fill {
   syntax: '<color>';
   inherits: true;
   initial-value: transparent;
 }
 
-/* The band's room between the section's divider and the next one, the
- * page's full width; the blocks and the grid lines are drawn in it. */
 .box {
   position: absolute;
   z-index: 1;
@@ -30,9 +16,6 @@
   pointer-events: none;
 }
 
-/* The same shade at the bottom as the band's top (the statement section's
- * ::after; Daniil, 2026-12-01): dark at the next divider, clearing over
- * 96px upwards, over the blocks and the grid alike. */
 .box::after {
   content: '';
   position: absolute;
@@ -55,7 +38,6 @@
   pointer-events: none;
 }
 
-/* The band's grid lines, drawn in JS around the blocks. */
 .lines {
   position: absolute;
   inset: 0;
@@ -64,7 +46,6 @@
   height: 100%;
 }
 
-/* A block. --pb-tr is 0s only for the frame a block first appears. */
 .tile {
   --pb-fill: color-mix(in oklab, var(--fg-primary) 6%, var(--bg-depth));
 
@@ -85,8 +66,6 @@
     filter 200ms ease-out;
 }
 
-/* Hover lift (Daniil, 2026-12-01): the hovered block moves 4px up its lane
- * and brightens a little. */
 .tile:hover {
   z-index: 1;
 }
@@ -99,8 +78,6 @@
   );
 }
 
-/* Opaque, so no grid line shows through; no outline (two outlines meeting
- * read as one brighter line). */
 .shape {
   position: absolute;
   inset: 0;
@@ -118,7 +95,6 @@
   fill: color-mix(in oklab, var(--fg-primary) 9%, var(--bg-depth));
 }
 
-/* The mark lies on the block's face, isometric (set in JS from the angle). */
 .mark {
   position: relative;
   display: flex;
@@ -129,7 +105,6 @@
   transition: opacity var(--pb-tr, 600ms) ease-out;
 }
 
-/* !important: some marks set an inline size. */
 .mark svg {
   --pb-knock: var(--pb-fill);
 
@@ -137,8 +112,6 @@
   height: 100% !important;
 }
 
-/* Every mark in the primary ink, from its own artwork: LiteLLM's train is
- * cut out of its tile, and Requesty's prompt out of its bubble. */
 .mark svg[viewBox='-37.2 -37.5 446.6 446.6'] {
   fill: currentColor;
 }
@@ -155,9 +128,6 @@
   fill: var(--pb-knock);
 }
 
-/* Lit top edge (Daniil, 2026-12-01): the primary ink at 24%, blended
- * plus-lighter, along the block's slanted top only; centred on the edge,
- * where the band's grid line runs. Quieter on a subtle block. */
 .body::after {
   content: '';
   position: absolute;
@@ -180,7 +150,6 @@
   }
 }
 
-/* Phones have the list alone. */
 @media (max-width: 719px) {
   .box {
     display: none;

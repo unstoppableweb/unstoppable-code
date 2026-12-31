@@ -5,11 +5,6 @@ import { v1Route } from '@/lib/observability/api-route';
 
 export const dynamic = 'force-dynamic';
 
-/**
- * Commits a previously uploaded diagnostics zip: verifies the caller owns the
- * quarantined object, then attaches it to the Linear issue. Accepts any
- * authenticated Canopy Cloud user, including guests.
- */
 export const POST = v1Route(
   'feedback/reports/attachment-commit',
   async (request: Request): Promise<Response> => {

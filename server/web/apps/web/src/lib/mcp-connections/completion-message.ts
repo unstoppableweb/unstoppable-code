@@ -1,28 +1,9 @@
-/**
- * The message an MCP sign-in's completion page posts back to the tab that
- * started it (REG-3030). The OAuth callback answers with a small page that
- * posts `{ server, outcome, attemptId }` on {@link MCP_CONNECTIONS_CHANNEL}
- * and closes itself; every same-origin tab listening on the channel refreshes
- * its MCP catalog at once, so a row leaves its waiting sign-in state
- * without the tab having to regain focus. Only the tab that minted the
- * attempt id acts on a failure; one without an id is acted on by every tab
- * still waiting on a sign-in it started. Browser-safe: the callback route
- * embeds the message in its page and the portal parses it.
- */
-
-/** Same-origin `BroadcastChannel` name the completion page posts on. */
 export const MCP_OAUTH_FLOW_TTL_MS = 10 * 60_000;
 
 export const MCP_CONNECTIONS_CHANNEL = 'canopy-mcp-connections';
 
-/** Message type, so unrelated traffic on the channel is ignored. */
 const MESSAGE_TYPE = 'mcp-connection-complete';
 
-/**
- * The shape of a sign-in attempt id: the opaque, random id a tab sends with
- * each connection start and the flow carries back, so only that tab acts on
- * the outcome (REG-3030).
- */
 const ATTEMPT_ID_PATTERN = /^[A-Za-z0-9_-]{16,64}$/;
 
 export function isMcpSignInAttemptId(value: unknown): value is string {
@@ -30,11 +11,6 @@ export function isMcpSignInAttemptId(value: unknown): value is string {
 }
 
 interface McpConnectionCompletionAttempt {
-  /**
-   * The id the starting tab sent with the connection start, when the flow
-   * carried one: absent for a flow started before attempt ids, and for a
-   * failure the callback could not tie to a flow.
-   */
   readonly attemptId?: string;
 }
 
@@ -42,19 +18,15 @@ export type McpConnectionCompletion = McpConnectionCompletionAttempt &
   (
     | {
         readonly outcome: 'connected';
-        /** The connection's server key. */
         readonly server: string;
       }
     | {
         readonly outcome: 'error';
-        /** The server the flow belonged to, when the callback could verify it. */
         readonly server: string | null;
-        /** The broker's code, e.g. `access_denied`. */
         readonly code: string;
       }
   );
 
-/** The wire form posted on the channel. */
 export interface McpConnectionCompletionMessage {
   readonly type: typeof MESSAGE_TYPE;
   readonly outcome: McpConnectionCompletion['outcome'];
@@ -97,12 +69,6 @@ export function mcpConnectionCompletionMessage(
       };
 }
 
-/**
- * A completion read off the channel, or null for anything else. The channel
- * is same-origin, but its data is still treated as untrusted: only a
- * code-shaped error, a bounded server key and an id-shaped attempt get
- * through.
- */
 export function parseMcpConnectionCompletion(
   value: unknown,
 ): McpConnectionCompletion | null {

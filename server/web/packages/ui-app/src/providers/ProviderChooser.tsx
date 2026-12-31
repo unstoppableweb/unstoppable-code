@@ -23,26 +23,14 @@ export interface ProviderChooserProps<
   | 'surface'
   | 'ariaLabel'
 > {
-  /** A `set-up` resolution: its rows in the host's order. */
   readonly choices: Pick<ProviderChoices<TModel>, 'rows' | 'recommended'>;
   readonly title?: ReactNode;
-  /** One sentence under the title. */
   readonly intro?: ReactNode;
-  /** Under the rows: the host's Skip or Continue, a gateway link. */
   readonly footer?: ReactNode;
-  /** A quiet way elsewhere, under the footer. */
   readonly link?: ReactNode;
   readonly dataTestId?: string;
 }
 
-/**
- * The provider list as an inline step: an optional title and intro, the rows
- * in one box in the host's order, then the host's footer and a quiet link.
- * Desktop's "Let's get started" and the web first-visit card render it; the
- * modal shell is {@link ChooseProviderDialog}. Rows come from
- * `resolveProviderChoices` with a `set-up` target, and nothing here branches
- * on the host.
- */
 export function ProviderChooser<TModel extends ProviderChoiceModel>({
   choices,
   title,

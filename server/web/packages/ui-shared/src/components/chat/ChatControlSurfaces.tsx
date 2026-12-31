@@ -31,7 +31,6 @@ export function ScheduledSendCapsule({
   );
 }
 
-/** A clickable position marker in the editor's comment overview. */
 export function FileCommentPositionMarker(
   props: Omit<ComponentPropsWithoutRef<'button'>, 'className' | 'type'>,
 ): JSX.Element {

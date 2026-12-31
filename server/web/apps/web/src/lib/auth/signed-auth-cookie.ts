@@ -1,6 +1,5 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 
-/** Better Call signs cookie values using HMAC-SHA256 with padded base64. */
 export function readSignedAuthCookie(
   value: string,
   secret: string,

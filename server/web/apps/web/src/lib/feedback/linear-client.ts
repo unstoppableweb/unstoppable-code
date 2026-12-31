@@ -8,24 +8,17 @@ const DEFAULT_GROUPING_LABEL = 'Feedback';
 const DEFAULT_BUG_LABEL = 'Bug';
 const DEFAULT_IDEA_LABEL = 'Idea';
 
-/** A UUID looks like `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`. */
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export interface LinearFeedbackConfig {
   apiKey: string;
-  /** Either a team UUID or a team key such as `CAN`. */
   teamIdOrKey: string;
   groupingLabel: string;
   bugLabel: string;
   ideaLabel: string;
 }
 
-/**
- * Resolve the Linear feedback configuration from the runtime environment.
- * Returns `null` when the feature is not configured (no `LINEAR_API_KEY` or no
- * team target) so callers can degrade to a 503 rather than crashing.
- */
 export function getLinearFeedbackConfig(): LinearFeedbackConfig | null {
   const apiKey = process.env.LINEAR_API_KEY?.trim();
   const teamIdOrKey = process.env.LINEAR_FEEDBACK_TEAM_ID?.trim();
@@ -69,11 +62,6 @@ export interface AttachDiagnosticsInput {
   filename: string;
 }
 
-/**
- * Server-side Linear integration for first-class feedback reports. Resolves the
- * target team + labels (cached in-process), creates the issue, and attaches the
- * diagnostics zip as a durable Linear asset.
- */
 export class LinearFeedbackClient {
   private readonly client: LinearClient;
   private readonly config: LinearFeedbackConfig;
@@ -93,8 +81,6 @@ export class LinearFeedbackClient {
   async createFeedbackIssue(
     input: CreateFeedbackIssueInput,
   ): Promise<CreatedFeedbackIssue> {
-    // The caller persists this UUID before the mutation. A retry can recover
-    // an accepted mutation whose response was lost without filing a new issue.
     const existing = await this.findFeedbackIssue(input.issueId);
     if (existing) return existing;
     const teamId = await this.resolveTeamId();
@@ -217,11 +203,6 @@ export class LinearFeedbackClient {
   ): Promise<string[]> {
     const typeLabel =
       type === 'bug' ? this.config.bugLabel : this.config.ideaLabel;
-    // We concatenate the grouping and type labels into a single label name
-    // (e.g. `Feedback Bug` / `Feedback Idea`) rather than applying two separate
-    // labels. Standalone `Bug` / `Idea` labels collide with the team's existing
-    // triage labels and queries, so the combined name keeps feedback issues
-    // filterable without polluting those queries.
     const combinedLabel = `${this.config.groupingLabel} ${typeLabel}`;
     const id = await this.resolveLabelId(teamId, combinedLabel);
     return id ? [id] : [];
@@ -248,9 +229,6 @@ export class LinearFeedbackClient {
     if (existing) {
       return existing;
     }
-    // The combined feedback labels are Canopy-owned, so create them on demand
-    // in the target team the first time we file feedback rather than requiring
-    // someone to pre-create them in Linear.
     return this.createLabel(teamId, name);
   }
 
@@ -266,9 +244,6 @@ export class LinearFeedbackClient {
       logger.warn('Linear did not return a created feedback label', { name });
       return null;
     } catch (error) {
-      // Creation can race with a concurrent submission (Linear enforces unique
-      // label names within a team). Re-resolve by name so the issue still gets
-      // tagged instead of silently dropping the label.
       logger.warn('Failed to create Linear feedback label; re-resolving', {
         name,
         error,
@@ -285,8 +260,6 @@ export class LinearFeedbackClient {
       });
       return labels.nodes[0]?.id ?? null;
     } catch (error) {
-      // A missing label must not fail the whole submission — the issue can be
-      // filed without it and triaged manually.
       logger.warn('Failed to resolve Linear feedback label', { name, error });
       return null;
     }

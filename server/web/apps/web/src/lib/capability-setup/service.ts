@@ -1,19 +1,3 @@
-// ---------------------------------------------------------------------------
-// Organization capability defaults and organization project setups
-// (CAN-6236, CAN-6237, CAN-6238; spec FR-4.1, FR-4.2, FR-5).
-//
-// One service behind `core.catalog.organizationDefaults.*` and
-// `core.catalog.projectSetup.*`. It owns the permission rules, the revision
-// compare-and-set, item validation and resolution; the store is the only part
-// that touches Prisma, so the rules run unchanged against a test store.
-//
-// Organization owners and admins stand in for a project admin until a project
-// role exists (CAN-6234): they change the organization's defaults, and a
-// caller who may administer a project (an owner or admin of an
-// organization-visible project, or the member who created a member project)
-// changes that project's setup. Members read.
-// ---------------------------------------------------------------------------
-
 import {
   RECOMMENDED_CONNECTOR_CANDIDATES_PAGE_LIMIT,
   type CatalogRecommendedConnectorCandidatesParams,
@@ -43,6 +27,8 @@ import {
   type CapabilitySetupConnectorRef,
   type CapabilitySetupItem,
   type CapabilitySetupItemRef,
+  IssueTrackerConnectionSchema,
+  type IssueTrackerConnection,
   type CatalogOrganizationDefaultsGetResult,
   type CatalogSuggestedBotsHideResult,
   type CatalogProjectConnectorSetup,
@@ -67,51 +53,36 @@ import {
 
 export type OrganizationItemKind = 'skill' | 'plugin' | 'agent' | 'pipeline';
 
-/** A Bot shared with the whole organization (CAN-9817), as the store finds it. */
 export interface OrganizationBotRecord {
-  /** The shared Bot's external id. */
   readonly id: string;
   readonly name: string;
   readonly description: string | null;
   readonly contentHash: string;
-  /** The Bot's current share version (rule S). */
   readonly shareVersion: number;
 }
 
-/**
- * Whose Bot read it is (CAN-9817, rule K). The store joins this caller's
- * membership row in the read's own statement, so a membership revoked after
- * an earlier role check returns no Bot; `editor` asks for an owner or admin.
- */
 export interface OrganizationBotViewer {
   readonly userId: number;
   readonly editor?: boolean;
 }
 
-/** An organization-ownable item as the store finds it. */
 export interface OrganizationItemRecord {
   readonly kind: OrganizationItemKind;
   readonly id: string;
   readonly name: string;
   readonly description: string | null;
-  /** The internal id of the owning organization, or null when not one. */
   readonly ownerOrganizationId: number | null;
-  /** Who shared this item with the organization (display name in this org), or null. */
   readonly sharedByName?: string | null;
 }
 
-/** An organization connection (`McpConnection`) as the store finds it. */
 export interface ConnectorRecord {
   readonly id: string;
-  /** Its label, else the service's name. */
   readonly name: string;
   readonly serverKey: string;
   readonly configId: string;
   readonly identityKind: CapabilitySetupConnectorItem['identityKind'];
   readonly status: CapabilitySetupConnectorItem['status'];
-  /** The internal id of the owning organization, or null for a person's. */
   readonly ownerOrganizationId: number | null;
-  /** Who signed this connection in (display name in this org), or null. */
   readonly connectedByName?: string | null;
 }
 
@@ -162,28 +133,16 @@ export interface CapabilitySetupStore {
     brandId: string,
     keys: readonly string[],
   ): Promise<RecommendedCatalogServer[]>;
-  /**
-   * Runs `read` on one database snapshot, for reads that must agree: a
-   * project's setup and the organization's defaults, which the connector
-   * projects update changes in one commit. Without it, reads run as they are.
-   */
   snapshot?<T>(read: (store: CapabilitySetupStore) => Promise<T>): Promise<T>;
   organization(externalId: string): Promise<CapabilitySetupOrganization | null>;
-  /** The caller's role in the organization, or null for a non-member. */
   role(
     organizationId: number,
     userId: number,
   ): Promise<'OWNER' | 'ADMIN' | 'MEMBER' | null>;
-  /**
-   * The caller's role, read with its membership row held (`FOR SHARE`) for
-   * the rest of the write's transaction (CAN-9817, rule L): a demotion waits
-   * for the write to commit, and one that committed first is what this reads.
-   */
   lockRole(
     organizationId: number,
     userId: number,
   ): Promise<'OWNER' | 'ADMIN' | 'MEMBER' | null>;
-  /** Organization-owned projects only; null when the caller can't reach it. */
   projectAccess(
     userId: number,
     projectExternalId: string,
@@ -192,34 +151,20 @@ export interface CapabilitySetupStore {
     readonly items: unknown;
     readonly connectorItems: unknown;
     readonly recommendedConnectorItems: unknown;
-    /** The suggested Bots (CAN-9817); absent reads as none. */
     readonly suggestedBotItems?: unknown;
+    readonly issueTracker?: unknown;
     readonly revision: number;
   }>;
-  /**
-   * Bots shared with the whole organization now, newest first: those `refs`
-   * name, each only at its share version (rule S), or without `refs` the
-   * candidates an admin may suggest. None unless `viewer` is a member (an
-   * owner or admin for `editor`) when it reads (rule K). One statement.
-   */
   organizationBots(
     organizationId: number,
     viewer: OrganizationBotViewer,
     refs?: readonly CapabilitySetupSuggestedBotRef[],
   ): Promise<OrganizationBotRecord[]>;
-  /**
-   * The Bots among `botIds` (external ids) `userId` hid among
-   * `organizationId`'s suggestions (CAN-9818); others are left out.
-   */
   suggestedBotHides(
     userId: number,
     organizationId: number,
     botIds: readonly string[],
   ): Promise<string[]>;
-  /**
-   * Sets or clears `userId`'s hide of one suggested Bot. Setting it twice
-   * keeps one (unique key); an id no Bot has sets nothing.
-   */
   setSuggestedBotHide(
     userId: number,
     organizationId: number,
@@ -233,6 +178,7 @@ export interface CapabilitySetupStore {
       readonly connectorItems: readonly CapabilitySetupConnectorRef[];
       readonly recommendedConnectorItems: readonly CapabilitySetupRecommendedConnectorRef[];
       readonly suggestedBotItems: readonly CapabilitySetupSuggestedBotRef[];
+      readonly issueTracker: IssueTrackerConnection | null | undefined;
     },
     expectedRevision: number,
     userId: number,
@@ -240,6 +186,7 @@ export interface CapabilitySetupStore {
   readProjectSetup(trackedWorkspaceId: number): Promise<{
     readonly setup: unknown;
     readonly recommendedConnectorSetup: unknown;
+    readonly issueTracker?: unknown;
     readonly revision: number;
   }>;
   writeProjectSetup(
@@ -247,21 +194,14 @@ export interface CapabilitySetupStore {
     setup: StoredProjectCapabilitySetup,
     expectedRevision: number,
     recommendedConnectorSetup: StoredProjectRecommendedConnectorSetup,
+    issueTracker: IssueTrackerConnection | null | undefined,
   ): Promise<CompareAndSetResult>;
-  /** The records `refs` name, whoever owns them; absent ids are left out. */
   items(
     refs: readonly { kind: OrganizationItemKind; id: string }[],
   ): Promise<OrganizationItemRecord[]>;
-  /** Every item the organization owns, for its defaults page. */
   ownedItems(organizationId: number): Promise<OrganizationItemRecord[]>;
-  /** The connections `ids` name, whoever owns them; absent ids left out. */
   connections(ids: readonly string[]): Promise<ConnectorRecord[]>;
-  /** Every connection the organization owns. */
   ownedConnections(organizationId: number): Promise<ConnectorRecord[]>;
-  /**
-   * Whether the person's chats in the project may use its shared
-   * connections (CAN-6247): the shared connections use rule.
-   */
   canUseSharedConnections(
     userId: number,
     projectExternalId: string,
@@ -284,13 +224,6 @@ export class CapabilitySetupError extends Error {
   }
 }
 
-/**
- * A project setup's item list as stored (CAN-10044): de-duplicated, and
- * refused when a marketplace plugin names a commit. Released desktops read
- * the setup with a schema that refuses a pin, so a stored one would fail
- * their whole organization layer read. Checked before de-duplication, whose
- * key ignores the pin.
- */
 function storedSetupItemRefs(
   refs: readonly CapabilitySetupItemRef[],
 ): CapabilitySetupItemRef[] {
@@ -337,6 +270,11 @@ function storedSetup(setup: unknown): StoredProjectCapabilitySetup {
   return parsed.success ? parsed.data : EMPTY_SETUP;
 }
 
+function storedIssueTracker(value: unknown): IssueTrackerConnection | null {
+  const parsed = IssueTrackerConnectionSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
+}
+
 const isOrganizationItem = (
   ref: CapabilitySetupItemRef,
 ): ref is Extract<CapabilitySetupItemRef, { kind: OrganizationItemKind }> =>
@@ -351,11 +289,6 @@ function marketplacePluginName(
   return ref.ref.type === 'skill' ? ref.ref.skill_name : ref.ref.plugin_name;
 }
 
-/**
- * Each ref as a reader sees it, with its record's name and availability.
- * Mutation outcomes pass `includeAttribution: false` so persisted idempotency
- * records never retain a user's display name after account deletion.
- */
 async function describe(
   store: CapabilitySetupStore,
   organizationId: number,
@@ -381,9 +314,6 @@ async function describe(
         available: true,
       };
     const record = records.get(recordKey(ref));
-    // An item that left the organization (or was deleted) keeps only its
-    // ref: its current name and description are no longer this
-    // organization's to show.
     if (record?.ownerOrganizationId !== organizationId)
       return {
         ref,
@@ -396,10 +326,6 @@ async function describe(
   });
 }
 
-/**
- * Clips `text` to `max` UTF-16 code units, the length the protocol schema
- * checks, never splitting a surrogate pair.
- */
 export function clip(text: string, max: number): string {
   if (text.length <= max) return text;
   let out = '';
@@ -417,7 +343,6 @@ function namedPerson(name: string | null | undefined): { name: string } | null {
     : { name: clip(trimmed, CAPABILITY_SETUP_NAME_MAX_LENGTH) };
 }
 
-/** A record's name, description and optional sharer within the protocol's limits. */
 function shown(
   record: OrganizationItemRecord,
   includeAttribution = true,
@@ -438,11 +363,6 @@ function shown(
   };
 }
 
-/**
- * Refuses unless every organization item is the organization's own today.
- * Marketplace plugins pass only where `allowMarketplace` (a project's
- * additions).
- */
 async function assertOwnedItems(
   store: CapabilitySetupStore,
   organizationId: number,
@@ -468,7 +388,6 @@ async function assertOwnedItems(
     );
 }
 
-/** Each connection ref as a reader sees it. */
 async function describeConnectors(
   store: CapabilitySetupStore,
   organizationId: number,
@@ -484,8 +403,6 @@ async function describeConnectors(
   );
   return refs.map((ref): CapabilitySetupConnectorItem => {
     const record = records.get(ref.id);
-    // A connection that is gone or not this organization's shows only its
-    // id: its name and server are no longer this organization's to show.
     if (record?.ownerOrganizationId !== organizationId)
       return {
         ref,
@@ -538,7 +455,6 @@ function connectorCandidates(
   }));
 }
 
-/** Refuses unless every connection is the organization's own today. */
 async function assertOwnedConnectors(
   store: CapabilitySetupStore,
   organizationId: number,
@@ -558,7 +474,6 @@ async function assertOwnedConnectors(
     );
 }
 
-/** A comparable form of a connector setup: order and duplicates ignored. */
 function connectorSetupKey(
   setup: StoredProjectConnectorSetup | undefined,
 ): string {
@@ -587,15 +502,6 @@ async function organizationForMember(
   return { organization, canEdit: role === 'OWNER' || role === 'ADMIN' };
 }
 
-/**
- * The organization's defaults a chat may load (CAN-6237): its stored items
- * in order, without any that left the organization or were deleted, and the
- * revision they were read at. Null when the organization has never set
- * defaults. Members' cloud chats read this with no caller check of their own:
- * which items are the organization's is decided here, as the settings read
- * decides it, and whether a member may load each one stays with the bundle
- * producer's visibility rules.
- */
 export async function organizationDefaultsInUse(
   store: CapabilitySetupStore,
   organizationId: number,
@@ -604,7 +510,6 @@ export async function organizationDefaultsInUse(
   readonly revision: number;
 } | null> {
   const stored = await store.readDefaults(organizationId);
-  // The first write creates the row at revision 1 (`writeDefaults`).
   if (stored.revision === 0) return null;
   const refs = storedDefaults(stored.items);
   const items =
@@ -616,21 +521,10 @@ export async function organizationDefaultsInUse(
   return { items, revision: stored.revision };
 }
 
-/**
- * What a keyed defaults update stores for its retries (CAN-9817, rule R′):
- * the result without the suggested Bots. The stored answer replays for a day,
- * and a server from before this change replays it as it is without checking
- * membership again, so it names no Bot at all;
- * `organizationDefaultsUpdateResult` reads the Bots live for each answer.
- */
 export const OrganizationDefaultsUpdateReceiptSchema =
   CatalogOrganizationDefaultsUpdateResultSchema.omit({
     suggestedBots: true,
   }).extend({
-    /**
-     * Only in a receipt an earlier build of this change stored; parsed so it
-     * still replays, and never echoed.
-     */
     suggestedBotIds: z
       .array(z.string().uuid())
       .max(CAPABILITY_SETUP_SUGGESTED_BOT_LIMIT)
@@ -640,15 +534,6 @@ export type OrganizationDefaultsUpdateReceipt = z.output<
   typeof OrganizationDefaultsUpdateReceiptSchema
 >;
 
-/**
- * A defaults update's answer from its receipt, whether the write just ran or
- * a retry replays it (CAN-9817). The suggested Bots come from a live read of
- * the defaults, only while they are still at the receipt's revision (the
- * block answers for that revision), and only Bots still shared with the
- * organization at each ref's share version (rule S), read in one statement
- * with the caller's membership (rule K).
- * A caller who left gets the write's revision and no suggested Bots block.
- */
 export async function organizationDefaultsUpdateResult(
   store: Pick<
     CapabilitySetupStore,
@@ -657,7 +542,6 @@ export async function organizationDefaultsUpdateResult(
   userId: number,
   receipt: OrganizationDefaultsUpdateReceipt,
 ): Promise<z.output<typeof CatalogOrganizationDefaultsUpdateResultSchema>> {
-  // An earlier build's receipt may name Bots; the answer never echoes them.
   const result = { ...receipt };
   delete result.suggestedBotIds;
   const organization = await store.organization(result.organizationId);
@@ -678,12 +562,6 @@ export async function organizationDefaultsUpdateResult(
   };
 }
 
-/**
- * The connections a project's members may use now (CAN-6246), with the
- * project's tool limit for each: `added ∪ (default connections − removed)`.
- * No caller check: the shared connections service decides who may use them,
- * and loads only those still the organization's.
- */
 export async function projectConnectorsInUse(
   store: CapabilitySetupStore,
   project: {
@@ -734,7 +612,6 @@ export async function getOrganizationCapabilityDefaults(
       sharedBots
         .slice(0, CAPABILITY_SETUP_SUGGESTED_BOT_CANDIDATE_LIMIT)
         .map(suggestedBotItem),
-      // Rule R (CAN-9818): only the reader's own hides of Bots listed now.
       await store.suggestedBotHides(
         userId,
         organization.id,
@@ -742,14 +619,15 @@ export async function getOrganizationCapabilityDefaults(
       ),
     ),
     items: await describe(store, organization.id, storedDefaults(stored.items)),
-    candidates: owned.slice(0, CAPABILITY_SETUP_ITEM_LIMIT * 4).map(
-      (record): CapabilitySetupItem => ({
+    candidates: owned
+      .slice(0, CAPABILITY_SETUP_ITEM_LIMIT * 4)
+      .map((record): CapabilitySetupItem => ({
         ...shown(record),
         ref: { kind: record.kind, id: record.id },
         available: true,
-      }),
-    ),
+      })),
     canEdit,
+    issueTracker: storedIssueTracker(stored.issueTracker),
     recommendedConnectors: {
       items: await describeRecommendations(
         store,
@@ -768,12 +646,6 @@ export async function getOrganizationCapabilityDefaults(
   };
 }
 
-/**
- * Sets or clears the caller's own Hide of one suggested Bot (CAN-9818).
- * Setting it needs the caller to be a member and the Bot to be suggested to
- * them now (rule W); clearing touches only the caller's own row, so it always
- * succeeds. The refusal never repeats the request.
- */
 export async function hideSuggestedBot(
   store: CapabilitySetupStore,
   userId: number,
@@ -820,11 +692,10 @@ export async function updateOrganizationCapabilityDefaults(
     readonly organizationId: string;
     readonly expectedRevision: number;
     readonly items: readonly CapabilitySetupItemRef[];
-    /** Absent leaves the default connections unchanged. */
     readonly connectors?: readonly CapabilitySetupConnectorRef[];
     readonly recommendedConnectors?: readonly CapabilitySetupRecommendedConnectorRef[];
-    /** Absent leaves the suggested Bots unchanged (CAN-9817). */
     readonly suggestedBots?: readonly CapabilitySetupSuggestedBotRef[];
+    readonly issueTracker?: IssueTrackerConnection | null;
   },
   brandId: string,
 ) {
@@ -842,9 +713,6 @@ export async function updateOrganizationCapabilityDefaults(
     return member.organization;
   };
   const { id: lockedOrganizationId } = await editor();
-  // Rule L (CAN-9817): the role that authorizes the write is read with the
-  // membership row held until the write commits, so a demotion cannot commit
-  // between this check and the write.
   const heldRole = await store.lockRole(lockedOrganizationId, userId);
   if (heldRole !== 'OWNER' && heldRole !== 'ADMIN')
     throw new CapabilitySetupError(
@@ -856,8 +724,6 @@ export async function updateOrganizationCapabilityDefaults(
   await assertOwnedItems(store, organization.id, items, false);
   let connectorItems: CapabilitySetupConnectorRef[];
   if (input.connectors === undefined) {
-    // A writer from before connectors leaves them as they are. The kept list
-    // is the one at the revision the caller read, or the write is refused.
     const stored = await store.readDefaults(organization.id);
     if (stored.revision !== input.expectedRevision)
       throw new CapabilitySetupError(
@@ -885,11 +751,6 @@ export async function updateOrganizationCapabilityDefaults(
     recommendedConnectorItems,
     currentRecommendations,
   );
-  // Rule S: a writer without the block keeps the stored suggestions as they
-  // are; a ref whose share changed since is inert, never served. An admin's
-  // list must name every Bot at its current share version, read with the
-  // editor's held membership, so a stale page or a ref from before a share
-  // stopped or moved cannot turn an old suggestion back on.
   let suggestedBotItems: CapabilitySetupSuggestedBotRef[];
   if (input.suggestedBots === undefined) {
     suggestedBotItems = storedSuggestedBots(previous.suggestedBotItems);
@@ -909,7 +770,13 @@ export async function updateOrganizationCapabilityDefaults(
   }
   const written = await store.writeDefaults(
     organization.id,
-    { items, connectorItems, recommendedConnectorItems, suggestedBotItems },
+    {
+      items,
+      connectorItems,
+      recommendedConnectorItems,
+      suggestedBotItems,
+      issueTracker: input.issueTracker,
+    },
     input.expectedRevision,
     userId,
   );
@@ -921,6 +788,10 @@ export async function updateOrganizationCapabilityDefaults(
   return {
     organizationId: organization.externalId,
     revision: written.revision,
+    issueTracker:
+      input.issueTracker === undefined
+        ? storedIssueTracker(previous.issueTracker)
+        : input.issueTracker,
     recommendedConnectors: {
       items: await describeRecommendations(
         store,
@@ -950,14 +821,6 @@ async function projectForReader(
   return access;
 }
 
-/**
- * Whether the caller may change a project's shared connections: an
- * organization owner or admin who may administer the project. Administering
- * alone is not enough, because the member who created a member project
- * administers it too, and a shared connection acts with the organization's
- * credentials (spec NFR-1: only organization owners and admins bind them
- * until a project role exists).
- */
 async function canManageProjectConnectors(
   store: CapabilitySetupStore,
   access: CapabilitySetupProjectAccess,
@@ -1037,6 +900,10 @@ async function projectSetupResult(
       source,
     })),
     canEdit: access.canEdit,
+    issueTracker: {
+      chosen: storedIssueTracker(stored.issueTracker),
+      organizationDefault: storedIssueTracker(defaults.issueTracker),
+    },
     connectors,
     recommendedConnectors: await projectRecommendations(
       store,
@@ -1048,7 +915,6 @@ async function projectSetupResult(
   };
 }
 
-/** A project's connections as a reader sees them (CAN-6246). */
 async function projectConnectorSetup(
   store: CapabilitySetupStore,
   access: CapabilitySetupProjectAccess,
@@ -1116,9 +982,9 @@ export async function updateProjectCapabilitySetup(
     readonly added: readonly CapabilitySetupItemRef[];
     readonly removed: readonly CapabilitySetupItemRef[];
     readonly dismissedRecommendations: readonly string[];
-    /** Absent leaves the project's connections unchanged. */
     readonly connectors?: StoredProjectConnectorSetup;
     readonly recommendedConnectors?: StoredProjectRecommendedConnectorSetup;
+    readonly issueTracker?: IssueTrackerConnection | null;
   },
   brandId: string,
 ): Promise<CatalogProjectSetupGetResult> {
@@ -1172,18 +1038,12 @@ export async function updateProjectCapabilitySetup(
     setup,
     input.expectedRevision,
     recommendedConnectors,
+    input.issueTracker,
   );
   if (!written.ok) throw conflict('project setup');
   return projectSetupResult(store, access, userId, brandId, false);
 }
 
-/**
- * The connections a project setup write stores. Without `connectors` in the
- * request (a writer from before them) the stored ones are kept, as read at
- * the caller's revision. With them, added connections must be the
- * organization's, and a limit may only name a connection the project then
- * uses, with each tool once.
- */
 async function projectConnectorsToWrite(
   store: CapabilitySetupStore,
   access: CapabilitySetupProjectAccess,
@@ -1198,8 +1058,6 @@ async function projectConnectorsToWrite(
     throw conflict('project setup');
   const current = storedSetup(stored.setup).connectors;
   if (input.connectors === undefined) return current;
-  // Resending the stored connections unchanged is not a change, so an editor
-  // who may change the other items but not connections can still save.
   if (
     connectorSetupKey(input.connectors) !== connectorSetupKey(current) &&
     !(await canManageProjectConnectors(store, access, userId))
@@ -1230,7 +1088,6 @@ async function projectConnectorsToWrite(
   return { added, removed, limits };
 }
 
-/** Separate storage preserves the strict capabilitySetup JSON for old servers. */
 export function storedRecommendations(
   value: unknown,
 ): CapabilitySetupRecommendedConnectorRef[] {
@@ -1261,8 +1118,6 @@ export function recommendationItem(
       record?.name ?? ref.serverKey,
       CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_NAME_MAX_LENGTH,
     ),
-    // A catalog URL longer than the wire allows (512 UTF-16 code units), or
-    // one JSON would escape, is left out rather than failing the result.
     logoUrl:
       logoUrl !== null &&
       logoUrl.length <=
@@ -1355,7 +1210,6 @@ async function describeRecommendations(
   return refs.map((ref) => recommendationItem(ref, records.get(ref.serverKey)));
 }
 
-/** Retired refs and removal tombstones are intentionally never revalidated. */
 async function assertNewRecommendations(
   store: CapabilitySetupStore,
   brandId: string,
@@ -1408,16 +1262,6 @@ async function projectRecommendations(
   };
 }
 
-/**
- * What a keyed setup write's idempotency digest covers. A write that carries
- * recommended connectors is validated and described against the request's
- * brand catalog, so its brand is part of the request and a retry under
- * another brand is a different one. Every other write keeps the plain params,
- * as before recommendations existed, so a save committed by an older server
- * still replays on a newer one. `brandId` sits beside the params at the top
- * level, where the idempotency helper strips `_meta`, so trace and deadline
- * metadata never enter the digest and both transports agree.
- */
 export function capabilitySetupDigestInput(
   params: Readonly<Record<string, unknown>>,
   brandId: string,

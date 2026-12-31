@@ -8,15 +8,6 @@ import {
   type RemoveOrganizationFromAgentConnectionResult,
 } from '@/lib/external-agents/organization-agents-contract';
 
-/**
- * Web-only calls for the organization External agents card: the owner's
- * access policy and the connections that can reach the organization. Only
- * the web serves the hosted MCP servers, so these stay out of the shared
- * settings module and call `fetchBackendUrl` directly. They throw the shared
- * {@link TeamApiError}, and `team-api.ts` re-exports them so callers keep one
- * import.
- */
-
 const JSON_HEADERS = {
   'Content-Type': 'application/json',
   Accept: 'application/json',
@@ -48,9 +39,7 @@ async function readError(res: Response): Promise<TeamApiError> {
       readRecordString(body, 'code') ??
       readRecordString(details, 'code') ??
       undefined;
-  } catch {
-    // Non-JSON error body — keep the generic message.
-  }
+  } catch {}
   return new TeamApiError(res.status, message, code);
 }
 
@@ -148,7 +137,6 @@ export type OrganizationExternalAgentPolicy = {
   applicable: boolean;
 };
 
-/** Read the organization-level external-agent access policy when available. */
 export async function getOrganizationExternalAgentPolicy(
   orgId: string,
 ): Promise<OrganizationExternalAgentPolicy | null> {
@@ -162,7 +150,6 @@ export async function getOrganizationExternalAgentPolicy(
   return parseOrganizationExternalAgentPolicy(res, true);
 }
 
-/** Update the organization-level external-agent access policy. */
 export async function updateOrganizationExternalAgentAccess(
   orgId: string,
   externalAgentAccess: OrganizationExternalAgentPolicy['externalAgentAccess'],
@@ -182,7 +169,6 @@ export async function updateOrganizationExternalAgentAccess(
   return policy;
 }
 
-/** Read one page of connections that can reach this organization. */
 export async function listOrganizationAgentConnections(
   orgId: string,
   options: { cursor?: string | null; limit?: number } = {},
@@ -206,7 +192,6 @@ export async function listOrganizationAgentConnections(
   return parseJson(res, isOrganizationAgentConnectionsResult);
 }
 
-/** Remove this organization from one member's external-agent connection. */
 export async function removeOrganizationFromAgentConnection(
   orgId: string,
   connectionId: string,

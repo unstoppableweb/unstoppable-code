@@ -1,22 +1,5 @@
 'use client';
 
-// ---------------------------------------------------------------------------
-// The portal host of the shared organization catalog (CAN-3537).
-//
-// The list is `OrgProjectCatalogList` from `@canopy/ui-app`, the component the
-// desktop Add project dialog renders, so the two look and behave the same.
-// This adapter supplies what only the portal knows: the member catalog it
-// polls, which projects the paired desktop already has, and what Add can do
-// from a browser. The Add command and the "set up on the desktop" projection
-// live in `@/lib/remote-control/org-project-add-command`. With no paired desktop there
-// is nowhere to set a project up, so Add stays unavailable and the list points
-// at pairing instead. With `cloudAdd` (REG-3091) a single-repository Code
-// project can also be added to the cloud, under the organization, without a
-// desktop; that command lives in `@/lib/remote-control/org-project-cloud-add-command`.
-// The cloud still takes a project with no desktop paired, so then the desktop
-// Add is not offered at all and pairing is a quiet line under the list.
-// ---------------------------------------------------------------------------
-
 import { Stack } from '@canopy/ui-shared/components';
 import {
   useCallback,
@@ -62,28 +45,14 @@ import { useRemoteControlOrgProjectCatalog } from './org-project-catalog-context
 import { useRemoteControlBrowserSession } from './use-remote-control-browser-session';
 import { useSidebarSnapshot } from './sidebar/use-sidebar-live-source';
 
-/**
- * One request to run a catalog project's Add for the member (CAN-3591): the
- * Add project dialog's "Add to <organization>" after it switched here.
- *
- * The request id is what makes two attempts at the same project distinct, and
- * what a consumption names, so an older attempt cannot clear a newer one.
- */
 export interface RemoteControlOrgProjectAddHandoff {
   readonly requestId: string;
   readonly organizationId: string;
   readonly projectId: string;
-  /** The direct computer that was live when the member chose (CAN-7433). */
   readonly authorityId: string;
   readonly dialogIdentity: string;
 }
 
-/**
- * The selected direct computer as the catalog reads it (CAN-7433).
- * `authorityId` is set only while that computer's leg is live and may take
- * commands. `knownUnpaired` is true when no computer is selected and that is
- * known, not merely still loading.
- */
 export interface RemoteControlOrgProjectCatalogComputer {
   readonly authorityId: string | null;
   readonly knownUnpaired: boolean;
@@ -93,61 +62,27 @@ export interface RemoteControlOrgProjectCatalogProps {
   readonly selection: OrgProjectSelection;
   readonly organizationName: string;
   readonly onClose: () => void;
-  /** The selected direct computer; decides whether Add can run on it. */
   readonly computer: RemoteControlOrgProjectCatalogComputer;
-  /** Opens the pairing dialog; offered while no desktop is paired. */
   readonly onConnectDevice?: () => void;
-  /** Opens the desktop deep link. Defaults to navigating this tab to it. */
   readonly openDesktopLink?: (url: string) => void;
-  /**
-   * The Add to run once this organization's catalog is ready. The host passes
-   * it only while the dialog that asked is still the current one, and clears
-   * it when {@link onHandoffConsumed} names it. It runs only on the computer
-   * it was made for.
-   */
   readonly handoff?: RemoteControlOrgProjectAddHandoff | null;
   readonly dialogIdentity?: string;
-  /**
-   * The request was taken, before its Add starts, or dropped because the
-   * project cannot be added. Either way it must not run again.
-   */
   readonly onHandoffConsumed?: (requestId: string) => void;
-  /**
-   * The host's catalog read for this open of the dialog: `null` until the
-   * host asks for it. Absent, the list asks for one itself when it mounts.
-   */
   readonly refreshRevision?: number | null;
-  /** The selected organization's role; `undefined` while unresolved. */
   readonly role?: WorkspaceContextOrganizationRole;
-  /** The host's current read says the organization has nothing to add. */
   readonly catalogKnownEmpty?: boolean;
-  /**
-   * Opens an organization page in this app. Without it the empty catalog
-   * offers no setup, whatever the role (CAN-3984).
-   */
   readonly onNavigate?: (path: string) => void;
-  /** Host-owned for the whole dialog, including while another form is shown. */
   readonly management?: OrgProjectCatalogManagement | null;
-  /** Present where the host can create cloud projects (REG-3091). */
   readonly cloudAdd?: RemoteControlOrgProjectCloudAdd;
 }
 
-/** The host's cloud create for catalog projects (REG-3091). */
 export interface RemoteControlOrgProjectCloudAdd {
-  /** The organization's GitHub installation; null offers no Add to Cloud. */
   readonly installationId: string | null;
-  /** The organization's cloud repository projects. */
   readonly copies: readonly OrgProjectCloudCopy[];
-  /** Creates the project; never lands on it (the catalog calls `open`). */
   readonly create: (
     project: OrgProjectSummary,
   ) => Promise<CloudWorkspaceCreateOutcome>;
-  /** Opens a cloud project by its workspace local id. */
   readonly open: (workspaceLocalId: string) => void;
-  /**
-   * Whether the host lists a cloud project, refreshing its list first when
-   * it does not: `open` lands only on a listed one.
-   */
   readonly ensureListed: (workspaceLocalId: string) => Promise<boolean>;
 }
 
@@ -176,20 +111,15 @@ export function RemoteControlOrgProjectCatalog({
   const { context, catalog } = useRemoteControlOrgProjectCatalog();
   const session = useRemoteControlBrowserSession();
   const snapshot = useSidebarSnapshot();
-  // A selected direct computer with a live leg; Portal's paired desktop is
-  // retired (CAN-5986), so the browser session no longer says (CAN-7433).
   const computerId = computer.authorityId;
   const paired = computerId !== null;
   const knownUnpaired = !paired && computer.knownUnpaired;
   const cloudOnly = knownUnpaired && cloudAdd !== undefined;
   const [error, setError] = useState('');
-  // A failed cancellation while the selected desktop is still setting up.
   const [cancelError, setCancelError] = useState('');
   const [adding, setAdding] = useState(false);
   const setupClient = useOptionalCanopyClient()?.sharedMultiRepo;
   const startSetup = setupClient?.startSetup;
-  // Pairing is discovered before the remote client finishes hydrating. A
-  // supported desktop without its client yet is pending, not incompatible.
   const setupClientPending =
     startSetup === undefined &&
     (session.loading ||
@@ -209,8 +139,6 @@ export function RemoteControlOrgProjectCatalog({
     organizationId: string;
     revision: number;
   } | null>(null);
-  // A fresh list each time the dialog opens, as desktop re-reads its catalog.
-  // Retained rows can already be loaded when an organization is revisited.
   useEffect((): void => {
     if (organizationId === null || refreshRevision === null)
       catalogRefresh.current = null;
@@ -243,9 +171,6 @@ export function RemoteControlOrgProjectCatalog({
       orgProjectIdsSetUpOnDesktop(snapshot, organizationId),
     [snapshot, organizationId],
   );
-  // One Add at a time, whoever started it: the synchronous half of
-  // `addAvailable`, so two clicks in one tick, or a click beside a handoff,
-  // cannot both pass.
   const addInFlight = useRef(false);
   const addOrigin = JSON.stringify([
     organizationId,
@@ -384,8 +309,6 @@ export function RemoteControlOrgProjectCatalog({
     ],
   );
 
-  // Add to Cloud (REG-3091) shares the one-Add-at-a-time guard; the command
-  // lands only while this Add is still current.
   const addProjectToCloud = useCallback(
     async (project: OrgProjectSummary): Promise<void> => {
       if (
@@ -434,11 +357,6 @@ export function RemoteControlOrgProjectCatalog({
     return ids;
   }, [catalog.projects, cloudCopies]);
 
-  // A handed-off Add (CAN-3591) is the row's own Add, started for the member.
-  // It waits for THIS organization's catalog and the desktop's set-up
-  // projects, and runs only where the row's button would be enabled. Each
-  // request is claimed once, before anything asynchronous, and reported to
-  // the host then: a failed Add is the member's to retry from its row.
   const claimedHandoffs = useRef<Set<string>>(new Set());
   const catalogReady = catalog.loaded && snapshot !== null && !session.loading;
   const catalogSettledRefresh = catalog.settledRefresh;
@@ -473,8 +391,6 @@ export function RemoteControlOrgProjectCatalog({
     if (project?.topology === 'multi-repo' && setupClientPending) return;
     claimedHandoffs.current.add(handoff.requestId);
     onHandoffConsumed?.(handoff.requestId);
-    // Gone, already set up, not addable, or no desktop to set it up on: the
-    // catalog stays open and says so in its own rows.
     if (
       project === undefined ||
       selection.projectId !== project.id ||
@@ -484,8 +400,6 @@ export function RemoteControlOrgProjectCatalog({
     )
       return;
     const generation = currentAddOrigin.current.generation;
-    // The request is already consumed; start its command after this render's
-    // effects, checking that no intervening context change invalidated it.
     void Promise.resolve().then(async (): Promise<void> => {
       if (currentAddOrigin.current.generation !== generation) return;
       await addProject(project);

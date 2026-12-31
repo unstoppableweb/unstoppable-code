@@ -46,10 +46,6 @@ type OwnerOrganizationParse =
   | { readonly ok: true; readonly externalId: string | null }
   | { readonly ok: false; readonly response: Response };
 
-/**
- * The optional owner organization (CAN-3458): the org external id of the
- * sidebar context the workspace is created in. Absent or null = Personal.
- */
 function readOwnerOrganization(
   body: Record<string, unknown>,
 ): OwnerOrganizationParse {
@@ -66,20 +62,10 @@ function readOwnerOrganization(
   return { ok: true, externalId: value.toLowerCase() };
 }
 
-/** 201: this request published READY; 200: a replay; 202: setup is running. */
 const REPOSITORY_CREATE_STATUS: Readonly<
   Record<CloudRepositoryCreateDisposition, number>
 > = { created: 201, replayed: 200, pending: 202 };
 
-/**
- * A repository-backed project (REG-3021). Signed-in identity and
- * the Cloud Git gate come first, before the body's source-specific details are
- * even parsed or anything else happens; then the strict request; then the
- * caller's membership of a named owner organization (REG-3091: a forged or
- * foreign one is the Cowork path's 404); then the service. The body is
- * `{ workspace, repository }`; a 2xx is not "ready" on its own: 202 means
- * setup is still running.
- */
 async function createRepositoryProject(
   user: CurrentAccountUser,
   body: Readonly<Record<string, unknown>>,
@@ -113,8 +99,6 @@ async function createRepositoryProject(
       },
     );
   } catch (error) {
-    // Unknown, deleted or not a member: the Cowork path's one 404. Only this
-    // route names an owner, so the shared repository mapping never sees it.
     if (error instanceof CloudOwnerOrganizationNotFoundError) {
       return gitHubCloudJson(
         { error: { code: error.code, message: error.message } },
@@ -140,9 +124,6 @@ export const POST = cloudRoute('workspaces', async (request: Request) => {
 
     const parsed = await readJsonObjectBody(request);
     if (!parsed.ok) return parsed.response;
-    // The `repository` key's presence (not its truthiness) selects the
-    // repository path, so `repository: null` is refused there instead of
-    // silently becoming a Cowork project.
     if (isCloudRepositoryCreateBody(parsed.body)) {
       return createRepositoryProject(auth.user, parsed.body);
     }
@@ -152,11 +133,6 @@ export const POST = cloudRoute('workspaces', async (request: Request) => {
       typeof parsed.body.externalId === 'string'
         ? parsed.body.externalId
         : undefined;
-    // Routes the background first-workspace provision to its own service entry,
-    // whose contract differs in both directions: idempotent per ACCOUNT rather
-    // than per caller claim, and allowed to create nothing at all. Strict `true`
-    // only, so a malformed value is an ordinary create rather than a silent
-    // no-op that hands the caller a workspace they did not ask for.
     const firstWorkspaceOnly = parsed.body.firstWorkspaceOnly === true;
     const blueprintExternalId =
       typeof parsed.body.blueprintExternalId === 'string'
@@ -192,11 +168,6 @@ export const POST = cloudRoute('workspaces', async (request: Request) => {
               owner.externalId,
             );
       if (blueprintExternalId && blueprintContentHash) {
-        // `externalId` is forwarded for the same reason the ordinary create
-        // forwards it: the caller's uuid claim is what makes a retry replay
-        // onto one row. The response is the SAME full workspace summary the
-        // other create paths return, so the client can project the new
-        // workspace directly instead of falling back to a full refetch.
         const seeded =
           blueprintSeed === 'shared'
             ? await seedSharedWorkspaceTemplateWorkspace(
@@ -224,10 +195,6 @@ export const POST = cloudRoute('workspaces', async (request: Request) => {
         );
       }
       if (firstWorkspaceOnly) {
-        // `workspace: null` is a real answer, not a failure: the account has had
-        // its first workspace and archived it, so nothing is created and the
-        // client falls back to the manual add-a-workspace affordance. `200` vs
-        // `201` reports whether a row was actually created.
         const { workspace, created } = await measureCloudLatency(
           'first_workspace_create',
           {},
@@ -248,20 +215,12 @@ export const POST = cloudRoute('workspaces', async (request: Request) => {
       });
       return Response.json({ workspace }, { status: 201 });
     } catch (error) {
-      // Unknown, deleted, or not-a-member: one 404 so a forged id reveals
-      // nothing about which organizations exist.
       if (error instanceof CloudOwnerOrganizationNotFoundError) {
         return Response.json(
           { error: { code: error.code, message: error.message } },
           { status: 404 },
         );
       }
-      // Reported through the SAME `{ error: { code, message } }` envelope the
-      // 503 below uses, not `serializeWorkspaceTemplateError`'s bare
-      // `{ error: string }`: the chat client's `readErrorBody` only reads the
-      // structured form, so a bare string would reach the user as the generic
-      // "Something went wrong" instead of the actionable
-      // "This Blueprint changed. Refresh and try again."
       if (error instanceof WorkspaceTemplateServiceError) {
         return Response.json(
           {
@@ -284,9 +243,6 @@ export const POST = cloudRoute('workspaces', async (request: Request) => {
           },
         );
       }
-      // Another request is still provisioning this user's Core tenancy. Retryable
-      // and imminent — answered as such so a client can obey it, instead of as
-      // the 500 an unmapped throw would produce.
       if (error instanceof CloudAccountProvisioningError) {
         return Response.json(
           { error: { code: error.code, message: error.message } },

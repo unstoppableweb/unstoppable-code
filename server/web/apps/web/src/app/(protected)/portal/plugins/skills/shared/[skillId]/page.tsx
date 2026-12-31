@@ -38,7 +38,6 @@ interface PageProps {
   params: Promise<{ skillId: string }>;
 }
 
-/** A publisher catalog skill carries its own provenance. */
 function isPublisherSkill(
   share: PublicSkillShareView | MarketplaceSkillShare,
 ): share is MarketplaceSkillShare {
@@ -51,12 +50,6 @@ export async function generateMetadata({
   return portalShareMetadata('skill', (await params).skillId);
 }
 
-/**
- * `/portal/plugins/skills/shared/[skillId]`: a shared skill in the
- * Marketplace. A public skill (a community share or a publisher's) renders
- * for everyone from its pinned snapshot; otherwise a member sees the skill
- * shared with their team or organization, read with their own access.
- */
 export default async function PortalSharedSkillDetailRoutePage({
   params,
 }: PageProps) {
@@ -72,8 +65,6 @@ export default async function PortalSharedSkillDetailRoutePage({
     const share = resolved.data;
     const publisher = isPublisherSkill(share) ? share.publisher : undefined;
     const viewer = await portalShareViewer(context);
-    // The signed-in account already saved THIS pinned version: the primary
-    // becomes Try now. A publisher skill has no saved-copy state.
     const hasSavedCopy =
       !publisher && viewer
         ? await hasSavedSharedSkillCopy(viewer.id, context.id)

@@ -29,12 +29,6 @@ import {
   trackFirstScreenLoad,
 } from './first-screen-read.server';
 
-/**
- * The selection cookie's target, kept only while the account may still open
- * it: the project must be one this account lists, and the task must pass the
- * chat route's own access rule (`resolveCloudChatRoute`) and be a task of that
- * project. A task that fails leaves the project selected.
- */
 export async function resolveFirstScreenSelection(
   user: CurrentSessionUser,
   workspacesRead: FirstScreenRead | undefined,
@@ -67,22 +61,11 @@ export async function resolveFirstScreenSelection(
     : project;
 }
 
-/**
- * The app-wide first-screen data every signed-in route paints from: the
- * rail's cloud rows, the personal catalog, the Remote Control session, and
- * the chat selection the browser mirrored into a cookie. One per request; never rejects, and an unanswered read is left to
- * the browser.
- */
 const readAppFirstScreen = cache(
   async (): Promise<FirstScreenPayload | null> => {
     try {
-      // A browser guest has no first screen to read: its rail lists its own
-      // task chats in the browser. The layout starts this before it knows who
-      // is signed in, so nothing is read for an anonymous or missing session.
       const session = await getRequestSession();
       if (session === null || session.user.isAnonymous === true) return null;
-      // The reads authenticate themselves, sharing one session read with the
-      // account lookup, so neither waits for the other.
       const pendingReads = readFirstScreenAll([
         {
           name: 'cloud-workspaces',
@@ -120,6 +103,6 @@ const readAppFirstScreen = cache(
   },
 );
 
-export const loadAppFirstScreen = cache(
-  (): FirstScreenLoad => trackFirstScreenLoad(readAppFirstScreen()),
+export const loadAppFirstScreen = cache((): FirstScreenLoad =>
+  trackFirstScreenLoad(readAppFirstScreen()),
 );

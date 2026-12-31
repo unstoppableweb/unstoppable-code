@@ -1,20 +1,5 @@
-/**
- * Workflow provenance (BOTS-17): an append-only log of which person, Bot or
- * agent created or changed a workflow (a user pipeline's local metadata) or a
- * schedule (an automation record). It sits next to the admission marker
- * (`agentAuthor`) and never decides admission; a person's save clears the
- * marker but never the log.
- *
- * The log is host-local. It is never written into pipeline YAML, never sent
- * with a share, export or capability package, and never accepted from a
- * request body: the host derives every actor from its trusted caller context.
- * Copies start a fresh log. Host-built installs use `system: install`.
- *
- * Browser-safe: no Node, Electron or server imports.
- */
 import { botIdForProjectId, isBotId, type BotId } from '../chat-targets';
 
-/** The chat an agent wrote from, as the host recorded it. */
 export interface WorkflowProvenanceChat {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -33,7 +18,6 @@ export type WorkflowActor =
   | {
       readonly kind: 'agent';
       readonly chat: WorkflowProvenanceChat;
-      /** A delegate's agent ID, when a delegate made the change. */
       readonly agentId?: string;
     }
   | {
@@ -52,7 +36,6 @@ export const WORKFLOW_CHANGES = [
   'schedule_switched_on',
   'schedule_switched_off',
   'schedule_removed',
-  /** A person's save cleared the agent marker (CAN-6065). */
   'made_yours',
 ] as const;
 
@@ -71,45 +54,48 @@ export interface WorkflowProvenanceEvent {
   readonly change: WorkflowChange;
   readonly actor: WorkflowActor;
   readonly via: WorkflowProvenanceVia;
-  /** The local user workflow a schedule targeted at this write. */
   readonly pipelineId?: string;
   readonly previousPipelineId?: string;
-  /** The share a person installed through the editor. */
   readonly sourceRef?: string;
-  /** ISO 8601 time the host recorded the change. */
   readonly at: string;
 }
 
-/** The stored log: events oldest first, and how many were dropped. */
 export interface WorkflowProvenanceLog {
   readonly events: readonly WorkflowProvenanceEvent[];
-  /** Events dropped by the retention bound, never negative. */
   readonly dropped?: number;
 }
 
-/**
- * Who makes a write and how it reached the host. Hosts build it from their
- * trusted caller context only; no request field can supply it.
- */
 export interface WorkflowProvenanceAuthor {
   readonly actor: WorkflowActor;
   readonly via: WorkflowProvenanceVia;
   readonly sourceRef?: string;
 }
 
-/**
- * D11: the workflow, and each of its schedules, keeps its anchor events
- * (the migration marker and the maker) and its
- * latest {@link WORKFLOW_PROVENANCE_RETAINED_EVENTS} other events.
- */
 export const WORKFLOW_PROVENANCE_RETAINED_EVENTS = 50;
 
 export const PERSON_WORKFLOW_ACTOR: WorkflowActor = { kind: 'person' };
 
-/**
- * The actor for an agent chat: a Bot when the chat's project is a Bot's
- * project (through {@link botIdForProjectId}), else a project agent.
- */
+const PAIRED_DEVICE_SOURCE = 'paired-device';
+
+export const PAIRED_DEVICE_AUTHOR: WorkflowProvenanceAuthor = {
+  actor: PERSON_WORKFLOW_ACTOR,
+  via: 'remote_control',
+  sourceRef: PAIRED_DEVICE_SOURCE,
+};
+
+export function createdFromPairedDevice(
+  log: WorkflowProvenanceLog | undefined,
+): boolean {
+  return (
+    log?.events.some(
+      (event) =>
+        event.change === 'created' &&
+        event.via === PAIRED_DEVICE_AUTHOR.via &&
+        event.sourceRef === PAIRED_DEVICE_SOURCE,
+    ) ?? false
+  );
+}
+
 export function workflowActorForChat(
   chat: WorkflowProvenanceChat,
   options: { readonly agentId?: string } = {},
@@ -126,7 +112,6 @@ export function workflowActorForChat(
     : { kind: 'agent', chat: address };
 }
 
-/** One event, stamped now unless `at` is given. */
 export function workflowProvenanceEvent(
   change: WorkflowChange,
   author: WorkflowProvenanceAuthor,
@@ -149,7 +134,6 @@ export function workflowProvenanceEvent(
   };
 }
 
-/** Keep each creation anchor and the most recent changes to this record. */
 function boundWorkflowProvenanceLog(
   log: WorkflowProvenanceLog,
 ): WorkflowProvenanceLog {
@@ -177,7 +161,6 @@ function boundWorkflowProvenanceLog(
   return { events, ...(dropped > 0 ? { dropped } : {}) };
 }
 
-/** Appends one event to `log` (absent starts a new log) and applies the bound. */
 export function appendWorkflowProvenanceEvent(
   log: WorkflowProvenanceLog | undefined,
   event: WorkflowProvenanceEvent,
@@ -220,7 +203,6 @@ function normalizeActor(value: unknown): WorkflowActor | undefined {
     case 'bot': {
       const chat = normalizeChat(value.chat);
       const botId = nonEmptyString(value.botId);
-      // The Bot ID must be the one its chat's project stands for.
       return chat &&
         botId &&
         isBotId(botId) &&
@@ -277,11 +259,6 @@ export function normalizeWorkflowProvenanceEvent(
   };
 }
 
-/**
- * Reads a stored log. Events it can't read are dropped one by one and
- * counted as dropped, so one bad event never loses the rest of the log.
- * Returns `undefined` when `value` is not a log at all.
- */
 export function normalizeWorkflowProvenanceLog(
   value: unknown,
 ): WorkflowProvenanceLog | undefined {
@@ -306,20 +283,6 @@ function isMigrationActor(actor: WorkflowActor): boolean {
   return actor.kind === 'system' && actor.reason === 'migration';
 }
 
-/**
- * `createdBy` filter values on `pipeline.list` and `automation.list`
- * (BOTS-17 phase 02):
- *
- * - `me`: the maker is the calling chat, or, from a Bot's chat, that Bot.
- * - `person`: the maker is a person.
- * - `any_agent`: the maker is a Bot, a project agent, the Workflow
- *   Assistant or a web MCP client.
- *
- * A record with no log, or whose log's only `created` event is the
- * migration marker, has no known maker: it matches no value and its row
- * has no `createdBy` field. A system maker (an install or conversion)
- * shows as `system` on its row but matches no value either.
- */
 export const WORKFLOW_CREATED_BY_FILTERS = [
   'me',
   'person',
@@ -329,10 +292,6 @@ export const WORKFLOW_CREATED_BY_FILTERS = [
 export type WorkflowCreatedByFilter =
   (typeof WORKFLOW_CREATED_BY_FILTERS)[number];
 
-/**
- * Who made the record: the actor of its first `created` event that is not
- * the migration marker, or `undefined` when no maker is known.
- */
 export function workflowProvenanceMaker(
   log: WorkflowProvenanceLog | undefined,
 ): WorkflowActor | undefined {
@@ -341,12 +300,6 @@ export function workflowProvenanceMaker(
   )?.actor;
 }
 
-/**
- * The maker as a list row shows it: its kind and its Bot ID, chat address,
- * client name or system reason. `undefined` when no maker is known. A host
- * leaves out the chat address when the caller may not read that chat's
- * project.
- */
 export type WorkflowCreatedByRow =
   | { readonly kind: 'person' }
   | { readonly kind: 'bot'; readonly botId: BotId }
@@ -382,22 +335,11 @@ function workflowActorRow(actor: WorkflowActor): WorkflowCreatedByRow {
   }
 }
 
-/**
- * The latest change to a record when an agent made it (D14): who, as a list
- * row shows a maker, and the host's ISO 8601 time of that change. A Bot, a
- * project agent, the Workflow Assistant and a web MCP client count as
- * agents.
- */
 export interface WorkflowChangedByRow {
   readonly by: Exclude<WorkflowCreatedByRow, { kind: 'person' | 'system' }>;
   readonly at: string;
 }
 
-/**
- * {@link WorkflowChangedByRow} for the log's latest event, or `undefined`
- * when the log is empty or its latest change was a person's or the
- * system's: a change by the person never shows as an agent's.
- */
 export function workflowChangedByRow(
   log: WorkflowProvenanceLog | undefined,
 ): WorkflowChangedByRow | undefined {
@@ -410,10 +352,6 @@ export function workflowChangedByRow(
     : { by, at: latest.at };
 }
 
-/**
- * Whether a schedule's log names a workflow: one of its changes targeted
- * that workflow, or moved the schedule off it.
- */
 export function workflowProvenanceLogNamesPipeline(
   log: WorkflowProvenanceLog,
   pipelineId: string,
@@ -436,11 +374,6 @@ function sameChat(
   );
 }
 
-/**
- * Whether a record's log matches a `createdBy` filter for the calling chat.
- * `caller` is the host's trusted chat address; with none, `me` matches
- * nothing.
- */
 export function workflowProvenanceMatchesCreatedBy(
   log: WorkflowProvenanceLog | undefined,
   filter: WorkflowCreatedByFilter,
@@ -471,12 +404,6 @@ export function workflowProvenanceMatchesCreatedBy(
   }
 }
 
-/**
- * A chat in the Workflow page's History (CAN-7409): its address, and its
- * title read from the chat index now. `title` is `null` once the index no
- * longer lists the chat ("a deleted chat", no link). The whole chat is left
- * out when its index could not be read.
- */
 export interface WorkflowHistoryChat {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -484,11 +411,6 @@ export interface WorkflowHistoryChat {
   readonly title: string | null;
 }
 
-/**
- * Who made a History entry, as the desktop window reads it. Bot names come
- * from the registry now (`deleted` for a tombstone); nothing user-visible is
- * copied into the log. A web MCP client's self-reported name is not shown.
- */
 export type WorkflowHistoryActor =
   | { readonly kind: 'person' }
   | {
@@ -506,28 +428,18 @@ export type WorkflowHistoryActor =
   | { readonly kind: 'web_mcp' }
   | { readonly kind: 'system'; readonly reason: WorkflowSystemReason };
 
-/** One change to a workflow or to one of its schedules. */
 export interface WorkflowHistoryEntry {
   readonly change: WorkflowChange;
   readonly actor: WorkflowHistoryActor;
-  /** ISO 8601 time the host recorded the change. */
   readonly at: string;
-  /** The schedule a schedule change was made to. */
   readonly schedule?: {
     readonly scheduleId: string;
-    /** The schedule has since been removed. */
     readonly removed: boolean;
   };
 }
 
-/**
- * A user workflow's History for the desktop window (CAN-7409): the
- * workflow's log and its schedules' changes to it, newest first. Host-local;
- * never accepted from a request and never sent to another computer.
- */
 export interface WorkflowHistoryView {
   readonly pipelineId: string;
   readonly entries: readonly WorkflowHistoryEntry[];
-  /** Older changes the retention bound dropped, never negative. */
   readonly dropped: number;
 }

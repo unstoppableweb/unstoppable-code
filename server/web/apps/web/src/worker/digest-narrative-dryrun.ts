@@ -283,9 +283,6 @@ export async function runDigestNarrativeDryRun(
           inputTokens: usage.inputTokens,
           outputTokens: usage.outputTokens,
           costUsd: usage.costUsd ?? null,
-          // LlmCompletionError.gatewayRequests is a delta against a session
-          // counter shared by concurrent calls, so it cannot be attributed to
-          // this one call reliably.
           attempts: null,
           coverageValid: null,
           errorName: error instanceof Error ? error.name : 'UnknownError',

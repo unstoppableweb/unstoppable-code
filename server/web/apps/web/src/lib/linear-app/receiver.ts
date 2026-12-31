@@ -1,27 +1,3 @@
-// ---------------------------------------------------------------------------
-// `POST /api/v1/linear/webhook`: the "Unstoppable" Linear app's webhook
-// (CAN-10229). Linear's signature over the raw body is the only
-// authentication (`verify.ts`); nothing unverified is parsed or stored.
-//
-// A verified delivery: the app's `OAuthApp` `revoked` disables the
-// workspace's install and drops its queued events, whatever the flag says;
-// an `AgentSessionEvent` is acknowledged after the answer (CAN-10231) and is
-// never a trigger event; an issue or comment, for
-// a workspace with the app installed, is normalized (`normalize.ts`), routed
-// to the one account linked as the person who acted (`routing.ts`) and,
-// while Bot triggers is on for it, recorded once in the outbox, and a
-// delivery pass for that account is woken after the answer (CAN-10230; the
-// sweep catches whatever a wake misses). Ingest makes no Linear call.
-// Each workspace's issues and comments are capped per minute in this
-// process, a cost backstop rather than a security control.
-//
-// 503 while unconfigured, 413 over the cap, 401 unsigned, wrongly signed or
-// stale, 500 when a database read or write fails (Linear retries the same
-// content, so the same keys), and 200 otherwise, so Linear keeps a healthy
-// webhook on. Logs carry the outcome and, once verified, the organization
-// and delivery ids and event kinds; never content, names or secrets.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { after } from 'next/server';
 import { loggerFor } from '@/lib/logger';
@@ -53,21 +29,14 @@ import {
   type LinearWebhookSecrets,
 } from './verify';
 
-/** How long a delivery waits for the flag before it is dropped. */
 export const LINEAR_WEBHOOK_FLAG_TIMEOUT_MS = 500;
 
-/** Issues and comments read per workspace per minute in one process. */
 export const LINEAR_WEBHOOK_ORG_RATE = {
   limit: 600,
   windowMs: 60_000,
   maxOrganizations: 10_000,
 } as const;
 
-/**
- * One delivery pass per account at a time in this process: a wake while a
- * pass is scheduled or running asks for one more pass after it, so a burst
- * of events costs two passes, not one waiting on the account lock per event.
- */
 export function createLinearDeliveryWake(
   schedule: (task: () => Promise<void>) => void,
   run: (userId: number) => Promise<void>,
@@ -92,14 +61,12 @@ export function createLinearDeliveryWake(
         }
       });
     } catch {
-      // Nothing was scheduled; the sweep delivers instead.
       again.delete(userId);
       onUnscheduled(userId);
     }
   };
 }
 
-/** A fixed-window counter per workspace; true while under the limit. */
 export function createLinearOrganizationRate(
   limits: {
     readonly limit: number;
@@ -131,11 +98,8 @@ export interface LinearWebhookDeps {
   readonly links: LinearActorLinkStore;
   readonly outbox: BotTriggerOutboxStore;
   readonly isEnabledFor: (user: FlagUser) => Promise<boolean>;
-  /** Schedules the session ack to run after the answer; never awaited. */
   readonly acknowledgeSession: (payload: unknown, receivedAt: Date) => void;
-  /** Schedules a delivery pass for the account after the answer. */
   readonly wake: (userId: number) => void;
-  /** The per-workspace cost backstop; false over the limit. */
   readonly withinRate: (organizationId: string, now: Date) => boolean;
   readonly now: () => Date;
 }
@@ -205,7 +169,6 @@ async function flagWithin(
   }
 }
 
-/** An issue or comment, from the install read to the outbox. */
 async function ingest(
   payload: unknown,
   delivery: Extract<LinearDelivery, { kind: 'issue' | 'comment' }>,
@@ -306,7 +269,6 @@ async function handle(
   }
 }
 
-/** The webhook's service; see the file comment. */
 export async function receiveLinearWebhook(
   request: Request,
   deps: LinearWebhookDeps = DEFAULT_LINEAR_WEBHOOK_DEPS,

@@ -1,21 +1,3 @@
-// ---------------------------------------------------------------------------
-// Web core workspace and worktree reads (CAN-4158).
-//
-// `core.workspace.*` and `core.worktree.*` reads over the cloud project and
-// worktree services, with the visibility the cloud REST routes already apply.
-// A cloud worktree is a repository worktree keyed by its stable
-// `CloudWorktree.externalId`; Cowork projects list none (their task rows are
-// chats, CAN-4156), and no chat takes part in a worktree's identity.
-//
-// The listings also carry what the cloud sidebar reads from `GET
-// /api/cloud/workspaces` (CAN-6111), from the same reader; the nested cloud
-// records pass through unchanged, for the browser's own row readers.
-//
-// Listings are paged by an opaque cursor that pins the listing it came from
-// by a fingerprint of its ids: a resume after the listing changed is refused
-// rather than silently skipping or repeating rows.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import { AI_CREDITS_WORK_OWNER_REFUSED_MESSAGE } from '@canopy/protocol';
@@ -56,28 +38,22 @@ import {
   unservedScope,
   type WebCoreError,
 } from '@/lib/web-core/operations';
+import { isUuid } from '@/lib/uuid';
 
 const DEFAULT_PAGE_SIZE = 100;
 
-/** The cloud reads these handlers use; injectable for tests. */
 export interface WebCoreWorkspaceReads {
-  /** `GET /api/cloud/workspaces`'s listing: projects with the sidebar's fields. */
   readonly readListing: (
     user: CurrentAccountUser,
   ) => Promise<CloudWorkspaceListing>;
-  /** One project as that listing has it, or null when it has none. */
   readonly readWorkspace: (
     user: CurrentAccountUser,
     workspaceId: string,
   ) => Promise<CloudWorkspaceSummary | null>;
-  /** The caller's visible projects, in sidebar order. */
   readonly listWorkspaces: (
     userId: number,
+    workspaceId?: string,
   ) => Promise<readonly CloudWorkspaceSummary[]>;
-  /**
-   * The caller's worktree, with its first chat's creation when the reader
-   * has it; throws `CloudNotFoundError` when not theirs.
-   */
   readonly getWorktree: (
     userId: number,
     worktreeId: string,
@@ -89,7 +65,6 @@ export interface WebCoreWorkspaceReads {
 }
 
 const DEFAULT_READS: WebCoreWorkspaceReads = {
-  // Loaded lazily: the cloud services bring the persistence layer.
   readListing: async (user) =>
     (
       await import('@/lib/cloud/read-responses/workspaces')
@@ -98,10 +73,11 @@ const DEFAULT_READS: WebCoreWorkspaceReads = {
     (
       await import('@/lib/cloud/read-responses/workspaces')
     ).readCloudWorkspaceListed(user, workspaceId),
-  listWorkspaces: async (userId) =>
-    (await import('@/lib/cloud/cloud-service')).listWorkspaces(userId),
-  // `GET /api/cloud/worktrees/[id]`'s service call (CAN-6110): its setup
-  // reconcile reads Core, logging a failure and answering stored state.
+  listWorkspaces: async (userId, workspaceId) =>
+    (await import('@/lib/cloud/cloud-service')).listWorkspaces(
+      userId,
+      workspaceId,
+    ),
   getWorktree: async (userId, worktreeId) => {
     const { worktree, creation } = await (
       await import('@/lib/cloud/cloud-worktrees')
@@ -112,14 +88,12 @@ const DEFAULT_READS: WebCoreWorkspaceReads = {
 
 type ListParams = z.output<typeof CoreWorkspaceListParamsSchema>;
 type ListResult<Item> = { items: Item[]; nextCursor: string | null };
-/** A listing these handlers page; its namespace names a changed listing. */
 const LISTING_NAMESPACE = {
   'core.workspace.list': 'core.workspace',
   'core.worktree.list': 'core.worktree',
   'core.chat.task.list': 'core.chat',
 } as const;
 
-/** A cloud record as the REST listing serializes it. */
 export const record = (value: object): Record<string, CanopyJsonValue> =>
   CoreCloudRecordSchema.parse(JSON.parse(JSON.stringify(value)));
 
@@ -137,8 +111,6 @@ function projectWorkspace(workspace: CloudWorkspaceSummary): CoreWorkspace {
       ? {}
       : { revision: workspace.revision }),
     createdAt: new Date(workspace.createdAtMs).toISOString(),
-    // shortcut: only the root has a remote URL in the summary; multi-repo
-    // children list none until their summary carries one.
     repositorySources: repository
       ? [
           {
@@ -148,11 +120,9 @@ function projectWorkspace(workspace: CloudWorkspaceSummary): CoreWorkspace {
         ]
       : [],
     settings: {},
-    // Only a color the update accepts, so a read echoes back as an edit.
     ...(workspace.color !== null && HEX_COLOR_PATTERN.test(workspace.color)
       ? { color: workspace.color }
       : {}),
-    // The sidebar's fields, as the REST listing has them (CAN-6111).
     description: workspace.description,
     ...(workspace.defaultModelDefinitionId === undefined
       ? {}
@@ -180,10 +150,6 @@ function projectWorkspace(workspace: CloudWorkspaceSummary): CoreWorkspace {
   };
 }
 
-/**
- * The catalog's lifecycle for a cloud worktree. Archiving is reported as
- * archived: the worktree is fenced from that point, and restore applies.
- */
 function worktreeState(
   worktree: CloudWorktreeSummaryDto,
 ): CoreWorktree['state'] {
@@ -202,7 +168,6 @@ function worktreeState(
 export function projectWorktree(
   worktree: CloudWorktreeSummaryDto,
 ): CoreWorktree {
-  // The root repository names the worktree's branch, as desktop's does.
   const root = worktree.repositories[0];
   if (root === undefined)
     throw new Error(`Cloud worktree ${worktree.externalId} has no repository.`);
@@ -218,11 +183,6 @@ export function projectWorktree(
   };
 }
 
-/**
- * The listed worktree: the catalog's fields and what the cloud sidebar reads
- * (CAN-6111). Command results stay the catalog's: their schema bounds values
- * at a plain JSON value's 32 KiB, which a long setup log exceeds.
- */
 function projectListedWorktree(
   worktree: CloudWorktreeSummaryDto,
 ): CoreWorktree {
@@ -265,7 +225,6 @@ function projectListedWorktree(
   };
 }
 
-/** The page of `items` that `params` asks for; throws the cursor's refusal. */
 export function page<Item>(
   operation: keyof typeof LISTING_NAMESPACE,
   params: {
@@ -303,7 +262,6 @@ export function page<Item>(
         },
       );
     }
-    // Checked after the fingerprint: a listing that shrank is a change.
     if (cursor.offset > items.length)
       throw refuse('invalid_argument', 'This list cursor is not valid.');
     offset = cursor.offset;
@@ -358,15 +316,12 @@ function inOrganization(
   );
 }
 
-/** A listing read, with its owner refusal as the web core's. */
 async function ownerRefused<T>(read: Promise<T>): Promise<T> {
   try {
     return await read;
   } catch (error) {
-    // Loaded lazily, as the reader is.
     const { CloudOwnerOrganizationNotFoundError } =
       await import('@/lib/cloud/cloud-service');
-    // REST's code, so the page keeps this sentence (CAN-6924).
     if (error instanceof CloudOwnerOrganizationNotFoundError)
       throw refuse('permission_denied', AI_CREDITS_WORK_OWNER_REFUSED_MESSAGE, {
         details: { cloudCode: 'work_owner_not_member' },
@@ -405,7 +360,6 @@ export async function listWebCoreWorkspaces(
       (workspace) => workspace.workspaceId,
     ),
     cloudChatSharingEnabled: listing.cloudChatSharingEnabled,
-    // `core.events.subscribe` for the account families resumes here.
     ...(listing.realtimeCursor === undefined
       ? {}
       : {
@@ -433,8 +387,6 @@ export async function getWebCoreWorkspace(
     });
   const project = projectWorkspace(workspace);
   if (params.revision === undefined) return project;
-  // Revision 2 (CAN-6093): the settings GET's own read, only when asked, so
-  // a plain get stays the listing row.
   const { readCloudWorkspaceSettings } =
     await import('@/lib/cloud/read-responses/workspace-settings');
   let settings: Awaited<ReturnType<typeof readCloudWorkspaceSettings>>;
@@ -454,7 +406,6 @@ export async function getWebCoreWorkspace(
   const { workspace: stored, ...unavailable } = settings;
   return {
     ...project,
-    // As the route serializes it.
     cloudSettings: CoreWorkspaceCloudSettingsSchema.parse(
       JSON.parse(JSON.stringify({ ...stored, ...unavailable })),
     ),
@@ -473,7 +424,11 @@ export async function listWebCoreWorktrees(
   ]);
   if (unserved) throw unserved;
   const { workspaceId, organizationId, worktreeId } = params.scope ?? {};
-  const workspaces = (await reads.listWorkspaces(session.user.id)).filter(
+  const listed =
+    workspaceId === undefined || isUuid(workspaceId)
+      ? await reads.listWorkspaces(session.user.id, workspaceId)
+      : [];
+  const workspaces = listed.filter(
     (workspace) =>
       (workspaceId === undefined || workspace.externalId === workspaceId) &&
       inOrganization(workspace, organizationId),
@@ -528,7 +483,6 @@ export async function getWebCoreWorktree(
   };
 }
 
-/** One sandbox's Host tab state, with its deadline as ISO. */
 function projectSandbox({
   expiresAtMs,
   declaredPorts,
@@ -543,11 +497,6 @@ function projectSandbox({
   };
 }
 
-/**
- * `GET /api/cloud/workspaces/[workspaceId]/sandbox-routes`'s read, from its
- * own service: a sandbox Core cannot be asked about degrades to an empty
- * state with a warning, never an error.
- */
 export async function getWebCoreSandboxRoutes(
   session: WebCoreSession,
   workspaceId: string,
@@ -608,8 +557,6 @@ export const WEB_CORE_WORKSPACE_OPERATIONS = {
     CORE_QUERY_DEFINITIONS['core.worktree.get'],
     ({ session, params }) => getWebCoreWorktree(session, params),
   ),
-  // No `available` gate: like the reads above, it opens nothing beyond what
-  // the connection route's cloud surface gate already covers.
   'core.workspace.sandboxRoutes.get': defineWebCoreOperation(
     'core.workspace.sandboxRoutes.get',
     CORE_WORKSPACE_SANDBOX_QUERY_DEFINITIONS[

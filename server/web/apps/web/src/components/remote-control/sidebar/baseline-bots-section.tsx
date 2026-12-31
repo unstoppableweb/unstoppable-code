@@ -14,24 +14,12 @@ import {
   useOptionalSidebarSectionCollapsed,
 } from './web-sidebar-sections';
 
-/**
- * How a route without the Bots surfaces hands a Bots row to `/chat`: the
- * default Bot opens the Orchestrator there, another Bot its page, and All
- * Bots the list.
- */
 export interface SidebarBotsHandOff {
   readonly openAppAdvisor: () => void;
   readonly openBot: (botId: string) => void;
   readonly openBotsList: () => void;
 }
 
-/**
- * The Bots section on a route `/chat` doesn't own: the controlled computer's
- * Bots from the app-wide read, in the same place `/chat` lists them. `null`
- * while Bots are unavailable (Labs off, no computer, or one that doesn't
- * serve Bots), so the rail keeps its Orchestrator row instead. A failed read
- * keeps the section with its failure row.
- */
 export function useBaselineBotsSection(
   handOff: SidebarBotsHandOff | undefined,
   sections: SidebarSectionsStore | undefined,

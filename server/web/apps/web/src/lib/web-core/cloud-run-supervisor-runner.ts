@@ -1,57 +1,3 @@
-// ---------------------------------------------------------------------------
-// The run supervisor's runner port (CAN-6619 part 3, plan CP-19): each
-// incarnation's activation, its relay client, the run's portable start, and
-// what the web core keeps following while the runner holds the run.
-//
-// - Activation. For each incarnation the port issues the runner credential
-//   for its lease epoch (`issueRunnerCredential`), mints its AI Credits key
-//   (`mintCloudRunAiCreditsSession`) and stages the run's hosted secrets for
-//   the start (`stageCloudRunSecrets`): the bootstrap body the Core port hands
-//   the runner process. The staged bindings, public variables and redaction
-//   guard stay in this process for the incarnation's start, and are kept
-//   encrypted on the run's supervision (`cloud-run-supervisor-staging.ts`)
-//   for a worker that takes the run over. A replayed process start is sent
-//   the same activation: a second credential would revoke the first, which
-//   the process Core already started holds.
-// - Relay client. One core leg per incarnation (`openCloudRunnerClient`),
-//   opened when the supervisor first asks whether the runner is attached and
-//   opened again whenever it closed: a dropped core leg, like a dropped
-//   runner leg, is routine (REG-3141). The client is registered for the run
-//   (`cloud-runner-registry.ts`), so reads and controls served by this pod
-//   reach it. On every new attachment the port reports the lease
-//   (`CloudRunnerBinding.reportLease`) and holds the owner subscription
-//   (`followCloudHostRequests`); every renewal is reported too.
-// - Start. The portable start is built from the run's recorded start (its
-//   pin, snapshot, inputs, event and staged secrets) and the model registry
-//   snapshot its owner's cloud catalog and policy give (CAN-6747), keyed by
-//   the execution id, so a resend joins the first start. The events ingest
-//   (`ingestCloudRunEvents`) then follows the run into its records, and
-//   follows it again on whichever client holds the runner: after a core leg
-//   reopened, or in a worker that took the run over. Nothing is recorded
-//   unguarded: a worker that can't restore the staging leaves the run's
-//   events to the incarnation it rolls the run over onto.
-// - Every runner call settles by its deadline, attached or not.
-// - Cancel, execution reads and in-place resumes go to the attached runner.
-// - Run data (part 8, `cloud-run-pipeline-data.ts`, `cloud-run-transcripts.ts`):
-//   the pipeline's saved data is restored before each incarnation's start;
-//   its data and the steps' transcripts are kept after each checkpoint and,
-//   while the runner is still attached, when the run ends.
-// - Capabilities (part 7, `cloud-run-capabilities.ts`): the run's recorded
-//   plugin collection bundles are delivered before every start, and their
-//   snapshots and model alias resolutions go in the portable start.
-// - Owner requests (part 6, `cloud-run-supervisor-owner.ts`): every
-//   attachment's owner subscription settles the run's plan, model, model
-//   policy and Ledger requests with one set of answers per incarnation.
-//
-// - Handoff (part 4, `cloud-run-handoff.ts`). A save checkpoints a running
-//   run (`worker.pipeline.execution.checkpoint`, draining its steps), then
-//   exports its handoff and stores it as the run's checkpoint. A launch that
-//   resumes imports the newest stored handoff into the new incarnation, sends
-//   the portable start again (the runner adopts the restored run and starts
-//   nothing) and resumes the run with the incarnation's staged secrets,
-//   whose grant names that resume.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   PRISMA_CLOUD_RUN_ISOLATED_JOB_PORTS,
@@ -163,7 +109,10 @@ import {
 import type { CloudRunnerStreamHandle } from './cloud-runner-binding';
 import {
   CloudRunSecretsError,
+  cloudRunSecretNotGranted,
+  resolveCloudRunSecrets,
   stageCloudRunSecrets,
+  type ResolveCloudRunSecretsInput,
   type StageCloudRunSecretsInput,
 } from './cloud-run-secrets';
 import {
@@ -173,6 +122,7 @@ import {
 import {
   CloudRunStagingSupersededError,
   PRISMA_CLOUD_RUN_STAGING_STORE,
+  unservedCloudRunSecretIntegration,
   type CloudRunIncarnationStaging,
   type CloudRunStagingStore,
 } from './cloud-run-supervisor-staging';
@@ -230,18 +180,11 @@ import type {
 
 const log = withCloudRunId(loggerFor('cloud-run-supervisor'));
 
-/** How long closing an ended incarnation waits for its events to be recorded. */
 export const CLOUD_RUN_INGEST_DRAIN_MS = 10_000;
 
-/** How long a runner may take to answer the start or a cancel. */
 export const CLOUD_RUN_RUNNER_CALL_TIMEOUT_MS = 60_000;
-/**
- * How long a rollover lets running steps finish before the rest pauses:
- * inside Core's one-hour deadline warning, with room to export and store.
- */
 export const CLOUD_RUN_ROLLOVER_DRAIN_MS = 40 * 60_000;
 
-/** Where a run's handoff checkpoints are kept; the run records by default. */
 export interface CloudRunHandoffStore {
   latest(operationId: string): Promise<WebCoreExecutionCheckpointRecord | null>;
   read(checkpoint: WebCoreExecutionCheckpointRecord): Promise<Uint8Array>;
@@ -259,7 +202,6 @@ export const WEB_CORE_CLOUD_RUN_HANDOFF_STORE: CloudRunHandoffStore = {
   latest: latestWebCoreExecutionCheckpoint,
   read: async (checkpoint) => readPrivateObject(checkpoint.objectKey),
   store: async (input) => {
-    // The checkpoint covers what the run's log holds now.
     const eventSequence = await webCoreRunLastEventSequence(input.operationId);
     await storeCloudRunCheckpoint(
       input.fence,
@@ -270,86 +212,48 @@ export const WEB_CORE_CLOUD_RUN_HANDOFF_STORE: CloudRunHandoffStore = {
   },
 };
 
-/** The person a run's AI Credits session is billed to: its initiator. */
 const PERSON = /^user:([0-9a-f-]{36})$/i;
 
 export interface CloudRunSupervisorRunnerDeps {
   readonly relay: () => PipelineRelayConfig | null;
   readonly now: () => Date;
-  /** The brand's primary environment prefix, such as `CANOPY`. */
   readonly envPrefix: string;
-  /** The stores `stageCloudRunSecrets` reads and writes. */
   readonly secrets: Pick<
-    StageCloudRunSecretsInput,
-    'environments' | 'integrations' | 'audit'
-  >;
+    ResolveCloudRunSecretsInput,
+    'environments' | 'integrations' | 'jiraOffered' | 'issueTrackerKeys'
+  > &
+    Pick<StageCloudRunSecretsInput, 'audit'>;
   readonly run?: (operationId: string) => Promise<WebCoreOperationView | null>;
-  /**
-   * When the incarnation's delegation lease ends unless renewed, as it is
-   * persisted; null for a lease with no end.
-   */
   readonly leaseExpiry?: (ref: CloudRunIncarnationRef) => Promise<Date | null>;
   readonly issueCredential?: typeof issueRunnerCredential;
+  readonly resolveSecrets?: typeof resolveCloudRunSecrets;
   readonly stageSecrets?: typeof stageCloudRunSecrets;
   readonly aiCredits?: typeof mintCloudRunAiCreditsSession;
   readonly openClient?: typeof openCloudRunnerClient;
   readonly ingest?: typeof ingestCloudRunEvents;
-  /**
-   * Records the child workflows a run's stream reports as its child runs
-   * (CAN-6868); none are recorded without it.
-   */
   readonly children?: NonNullable<
     Parameters<typeof ingestCloudRunEvents>[0]['children']
   >;
-  /** Where a run's pre-commit failures are recorded (CAN-6739); its log by default. */
   readonly eventLog?: Pick<CloudRunEventLog, 'append'>;
-  /**
-   * A worktree run's repository layout and bases, for the steps that commit
-   * and open its pull requests (CAN-6739); the worktree's record by default.
-   */
   readonly worktreeLayout?: (
     location: Extract<CloudRunLocation, { kind: 'worktree' }>,
   ) => Promise<CloudRunWorktreeLayout | null>;
-  /**
-   * The commit identity a brokered run's steps commit as (CAN-6739): the
-   * run's person's GitHub login and noreply address, as a cloud worktree's
-   * own commits use; null when they have no GitHub connection. The person's
-   * GitHub connection by default.
-   */
   readonly commitIdentity?: (
     userId: number,
   ) => Promise<CloudRunCommitIdentity | null>;
   readonly handoff?: CloudRunHandoffStore;
-  /** A resume a person asked while the run had no sandbox (part 5). */
   readonly resumes?: {
     pending(operationId: string): Promise<CloudRunResumeRequest | null>;
-    /**
-     * The answers of the last person's resume that landed, with the
-     * checkpoint it resumed from (CAN-6673); none when absent.
-     */
     carried?(operationId: string): Promise<CloudRunCarriedAnswers | null>;
   };
   readonly handoffRunner?: (client: CloudRunnerClient) => CloudRunHandoffRunner;
-  /** Waits between tries of a busy import; a timer by default. */
   readonly delay?: (ms: number) => Promise<void>;
   readonly followHostRequests?: typeof followCloudHostRequests;
-  /** Where an incarnation's staging is kept for a worker that takes it over. */
   readonly staging?: CloudRunStagingStore;
-  /** Where the run's owner answers read and write (part 6). */
   readonly owner?: CloudRunOwnerAnswerSources;
-  /**
-   * What the run's host steps act on (CAN-6780, CAN-6857); the web core by
-   * default.
-   */
   readonly host?: CloudRunChatHostPorts;
-  /** Where the run's capability bundles are read for delivery (part 7). */
   readonly capabilities?: CloudRunCapabilityStore;
   readonly deliverCapabilities?: typeof deliverCloudRunCapabilities;
-  /**
-   * How a same-target child's own collections and aliases are checked,
-   * resolved and recorded (CAN-6868 follow-up 3); the run records, the run
-   * service as the run's person and the idempotency store by default.
-   */
   readonly childCapabilities?: {
     readonly childOf?: CloudRunChildCapabilityPorts['childOf'];
     readonly resolve?: (
@@ -363,115 +267,53 @@ export interface CloudRunSupervisorRunnerDeps {
     ) => Promise<string | null>;
     readonly once?: CloudRunChildCapabilityPorts['once'];
   };
-  /** Where a pipeline's data is kept between runs (part 8); storage by default. */
   readonly pipelineData?: CloudRunPipelineDataDeps;
-  /** Where step transcripts are kept (part 8); the run's artifacts by default. */
   readonly transcripts?: {
     readonly save: typeof saveCloudRunTranscripts;
   };
-  /**
-   * The run's child runs whose lease is still held (CAN-6868), whose
-   * transcripts are kept with the run's; `cloudRunChildrenHeld` by default.
-   */
   readonly childrenHeld?: typeof cloudRunChildrenHeld;
-  /**
-   * Fires a cloud worktree's hooks for its runs' pre-commit failures
-   * (CAN-6882); none fire without it.
-   */
   readonly hooks?: Pick<CloudHooks, 'enqueue' | 'dispatchEvents'>;
-  /** Where a run's read-only job variants are kept and started (CAN-6892). */
   readonly isolatedJobs?: CloudRunIsolatedJobPorts;
 }
 
-/** What the runner was handed, kept for its start and its guard. */
 interface Kept {
   readonly credentialId: string;
   readonly bindings: readonly ExecutionSecretBinding[];
   readonly env: Readonly<Record<string, string>>;
   readonly guard: CloudRunRedactionGuard;
-  /** What the guard looks for, masked out of the run's Ledger entries. */
   readonly guardValues: readonly string[];
-  /** Whether the incarnation was handed an AI Credits session. */
   readonly aiCredits: boolean | null;
 }
 
 interface Incarnation {
   readonly ref: CloudRunIncarnationRef;
-  /** What the activation staged, or a takeover restored; values stay here. */
   kept: Kept | null;
-  /**
-   * The activation this process issued, sent again on a replayed process
-   * start: a second one would revoke the first credential, which the
-   * process Core already started holds.
-   */
   activation: string | null;
-  /** Reading the kept staging back, for a run this process took over. */
   restoring: Promise<void> | null;
-  /** No staging could be restored: what the runner sends can't be guarded. */
   unguarded: boolean;
-  /** The stored handoff was restored on the runner; a retry skips it. */
   imported: boolean;
-  /**
-   * A capability delivery may already be installing on this incarnation's
-   * runner: this worker sent one, or another worker issued the incarnation's
-   * activation and this one took it over.
-   */
   capabilitiesSent: boolean;
-  /** What the resume of the restored run selects, once chosen. */
   resumeReasonIds: readonly string[] | null;
-  /** The pipeline's saved data was restored on the runner; a retry skips it. */
   dataRestored: boolean;
-  /**
-   * The answers to the runner's owner requests, one set for the
-   * incarnation: its plan writes stay in order and its Ledger attempts
-   * outlive a relay reattachment.
-   */
   owner: Promise<CloudOwnerAnswers> | null;
   client: CloudRunnerClient | null;
   unregister: (() => void) | null;
-  /** The attachment the owner subscription and lease report were made on. */
   attachment: CloudRunnerAttachment | null;
   hostRequests: CloudRunnerStreamHandle | null;
-  /**
-   * The wait-for-agent-reply requests this process is settling for the
-   * incarnation, by request id: the steps that only wait on their owner
-   * (CAN-6857), so a run whose every running step is one can be parked.
-   */
   waits: Map<
     string,
     {
       readonly jobId: string;
       readonly stepId: string;
       readonly key: string;
-      /**
-       * Whether the wait's turn is fixed (by its message, or the turn its
-       * record holds): until it is, the run is not parked, so a parked
-       * read never binds a later turn.
-       */
       bound: boolean;
     }
   >;
   ingest: AbortController | null;
-  /**
-   * A checkpoint of the run was asked of this incarnation's runner: the
-   * requests its steps withdraw from then on come again on a resume, so a
-   * delegated child they started is kept (CAN-6868).
-   */
   checkpointing: boolean;
-  /**
-   * The capability deliveries to this incarnation's runner, the run's own
-   * at launch and its children's (CAN-6868), chained: its importer stages
-   * one delivery at a time.
-   */
   deliveries: Promise<void>;
-  /** Settles when the events ingest ends. */
   ingested: Promise<void> | null;
   lease: { leaseEpoch: number; expiresAt: number } | null;
-  /**
-   * What the heartbeat reports of the incarnation (CAN-6918). `launched`
-   * holds from its first events ingest until the incarnation closes, so a
-   * relay outage that ends the ingest still reads as a missed heartbeat.
-   */
   telemetry: {
     launched: boolean;
     lastRecordedAt: number | null;
@@ -480,10 +322,6 @@ interface Incarnation {
   };
 }
 
-/**
- * A worktree's repositories, root first, each with the folder it is mounted
- * in under the sandbox root and the base branch the worktree compares it to.
- */
 export interface CloudRunWorktreeLayout {
   readonly repositories: readonly {
     readonly mountPath: string;
@@ -491,7 +329,6 @@ export interface CloudRunWorktreeLayout {
   }[];
 }
 
-/** The worktree's recorded layout, read when the run launches. */
 async function prismaWorktreeLayout(
   location: Extract<CloudRunLocation, { kind: 'worktree' }>,
 ): Promise<CloudRunWorktreeLayout | null> {
@@ -518,7 +355,6 @@ async function prismaWorktreeLayout(
     row.cloudWorkspace.externalId !== location.projectId
   )
     return null;
-  // As the run's placement orders them: the first is the root mount.
   const ordered = [...row.repositories].sort(
     (a, b) =>
       (a.ordinal ?? a.cloudWorkspaceRepository.ordinal) -
@@ -534,19 +370,11 @@ async function prismaWorktreeLayout(
   };
 }
 
-/** Who a brokered run's commits are by (CAN-6739). */
 export interface CloudRunCommitIdentity {
   readonly name: string;
   readonly email: string;
 }
 
-/**
- * The person's GitHub commit identity, as `getUserCommitIdentity` reads it
- * for a cloud worktree's commits; null when they have no usable GitHub
- * connection (disconnected, or one that needs reconnecting), so the run
- * starts without one and its commit steps fail as they would anyway.
- * Anything else (GitHub or the store unreachable) throws, to be asked again.
- */
 export async function githubCommitIdentity(
   userId: number,
 ): Promise<CloudRunCommitIdentity | null> {
@@ -564,12 +392,6 @@ export async function githubCommitIdentity(
   }
 }
 
-/**
- * The environment a brokered run's steps commit with: Git's author and
- * committer variables, which a sandbox's checkout has no config for. Read by
- * every `git commit` in the run, `git-commit-push`'s and an agent's alike,
- * and written to no Git config.
- */
 export function cloudRunCommitIdentityEnv(
   identity: CloudRunCommitIdentity,
 ): Record<string, string> {
@@ -581,22 +403,6 @@ export function cloudRunCommitIdentityEnv(
   };
 }
 
-/**
- * What a worktree run's repository steps get (CAN-6739), from its layout:
- *
- * - `brokered`: whether the steps that commit and open pull requests may
- *   run. They find repositories in the run's checkout (the root mount) and
- *   its `repos/` children only, so a layout with a repository beside the
- *   root (a combined worktree) gets none, rather than commit some of its
- *   repositories; an unread layout gets none either.
- * - `env`: the base-branch variables desktop's executor sets for a
- *   worktree's runs, which `github-create-pr` opens its pull request
- *   against and diffs from. A recorded base can name a branch the remote
- *   no longer has (or never had: a base edit isn't checked there), so its
- *   existence is left unset, and the step checks the remote itself before
- *   using it. One repository takes the single variable; several take the
- *   per-repo map, keyed as the steps discover them.
- */
 export function cloudRunWorktreeRepositorySteps(
   envPrefix: string,
   layout: CloudRunWorktreeLayout | null,
@@ -637,20 +443,11 @@ export function cloudRunWorktreeRepositorySteps(
   };
 }
 
-/** The run's recorded start, or null when it can't be read. */
 function startOf(run: WebCoreOperationView): CloudRunStartParams | null {
   const parsed = CloudRunStartParamsSchema.safeParse(run.startParams);
   return parsed.success ? parsed.data : null;
 }
 
-/**
- * The run's model registry snapshot (CAN-6747): its owner's cloud catalog
- * less what the owner's model policy blocks, read as the run's preflight and
- * model routes read them. Null for a run without a person and owner to read
- * them for, whose steps get no route either. A read that fails is thrown
- * for a run with model steps, so its start is tried again rather than sent
- * without one; any other run starts without it, as it needs none.
- */
 export async function cloudRunModelCatalog(
   run: WebCoreOperationView,
   start: CloudRunStartParams,
@@ -662,17 +459,13 @@ export async function cloudRunModelCatalog(
   let pipeline: ReturnType<typeof parsePipelineText> | null = null;
   try {
     pipeline = parsePipelineText(start.document);
-  } catch {
-    // Unparsed, it never starts: cloudRunPortableStart refuses it.
-  }
+  } catch {}
   try {
     const user = await sources.userOf(person);
     if (user === null) return null;
     const check = await sources.models(user.id, owner);
     return cloudRunModelRegistry(check.context, check.details, pipeline);
   } catch (error) {
-    // A run whose children may run agent steps needs it as its own model
-    // steps do (CAN-6868): a read that failed is tried again.
     if (
       pipeline !== null &&
       (hasCloudModelSteps(pipeline) || hasChildPipelineSteps(pipeline))
@@ -682,7 +475,6 @@ export async function cloudRunModelCatalog(
   }
 }
 
-/** Whether a workflow starts a child workflow (`run-pipeline`). */
 function hasChildPipelineSteps(
   pipeline: ReturnType<typeof parsePipelineText>,
 ): boolean {
@@ -697,14 +489,6 @@ function hasChildPipelineSteps(
   );
 }
 
-/**
- * The portable start the runner runs (CAN-6161), from the recorded start.
- * `modelCatalog` is the run's model registry snapshot (CAN-6747): without
- * it the host refuses a run with model steps, brokered repository actions
- * included. Its initiator and agent origin are the ones the run records
- * (CAN-6764): the host gives its steps `canopy.initiator` and keeps both in
- * the run's state, for its child runs and its host steps.
- */
 export function cloudRunPortableStart(
   run: WebCoreOperationView,
   start: CloudRunStartParams,
@@ -712,18 +496,12 @@ export function cloudRunPortableStart(
     readonly bindings: readonly ExecutionSecretBinding[];
     readonly env: Readonly<Record<string, string>>;
   },
-  /**
-   * The run's sandbox holds its GitHub credentials and its repositories are
-   * all in its checkout (CAN-6739): the host may commit, push and open pull
-   * requests. Never for a global run.
-   */
   brokered = false,
   modelCatalog: CloudRunModelRegistry | null = null,
 ): WorkerPipelineExecutionStartParams | null {
   if (run.definition === null) return null;
   let snapshot: unknown;
   try {
-    // A plain JSON copy: the snapshot carries only JSON-safe data.
     snapshot = JSON.parse(JSON.stringify(parsePipelineText(start.document)));
   } catch {
     return null;
@@ -734,8 +512,6 @@ export function cloudRunPortableStart(
     pipelineId: start.definitionId,
     definitionSource: start.source,
     runScope: start.runScope,
-    // A worktree run names its project and worktree, as the runner requires
-    // (CAN-6672); a global or folder run names neither.
     workspaceId:
       start.location?.kind === 'worktree' ? start.location.projectId : null,
     worktreeId:
@@ -753,26 +529,14 @@ export function cloudRunPortableStart(
       },
       inputs: start.inputs,
       ...cloudRunLaunchEvent(start),
-      // A folder or worktree run's sandbox holds its brokered GitHub
-      // credentials, so its host commits, pushes and opens pull requests
-      // and reports pre-commit failures here (CAN-6739). A global run has no
-      // checkout, and its scope refuses those steps anyway.
       ...(brokered && start.runScope !== 'global'
         ? { repositoryActions: 'brokered' as const }
         : {}),
       ...cloudRunIsolatedJobsLaunch(start),
-      // The supervisor answers every supervised run's owner requests (its
-      // plans, model routes and policy, its Ledger), so every run is bound
-      // to its owner: its model steps get routes, and it pauses when the
-      // owner's lease is gone.
       ownerBound: true,
       ...(modelCatalog === null ? {} : { modelCatalog }),
       ...cloudRunCapabilityLaunch(start.capabilities),
       initiator: initiation.initiator,
-      // Only a cloud chat the web core started the run for is its agent
-      // origin, the agent whose rules its host steps follow (D11). A wire
-      // caller's chat (`callerChat`) is on its own host: the run's
-      // initiator, never its origin.
       ...(start.agentOrigin === undefined
         ? {}
         : { agentOrigin: start.agentOrigin }),
@@ -783,7 +547,6 @@ export function cloudRunPortableStart(
   return params.success ? params.data : null;
 }
 
-/** The runner refused a capability delivery. */
 function capabilitiesRefused(error: unknown): boolean {
   return (
     error instanceof CloudRunnerCallError &&
@@ -791,11 +554,6 @@ function capabilitiesRefused(error: unknown): boolean {
   );
 }
 
-/**
- * What a log may keep of an error a host step's redacted failure hides: its
- * name and first frames, and its text only when none of the values the run
- * was handed is in it (CAN-6857).
- */
 function hostStepErrorOf(
   error: unknown,
   guard: CloudRunRedactionGuard | null,
@@ -816,17 +574,12 @@ function hostStepErrorOf(
   };
 }
 
-/** What a log may keep of a failure: a code, never a runner's text. */
 function errorCodeOf(error: unknown): string {
   if (error instanceof CloudRunnerCallError)
     return error.payload.code ?? error.payload.kind;
   return error instanceof Error ? error.name : 'unknown';
 }
 
-/**
- * The runner's answer to an import while another import restores the run,
- * or once the run it restored has started.
- */
 function handoffBusy(error: unknown): boolean {
   return (
     error instanceof CloudRunnerCallError &&
@@ -834,14 +587,12 @@ function handoffBusy(error: unknown): boolean {
   );
 }
 
-/** Who a run that starts over on a person's resume is attributed to. */
 function startSourceOf(
   source: CloudRunResumeRequest['initiationSource'],
 ): 'user' | 'automation' {
   return source === 'automation' ? 'automation' : 'user';
 }
 
-/** The runner's answer to a data import once the run has started on it. */
 function pipelineDataBusy(error: unknown): boolean {
   return (
     error instanceof CloudRunnerCallError &&
@@ -849,7 +600,6 @@ function pipelineDataBusy(error: unknown): boolean {
   );
 }
 
-/** The runner's refusal of a start, as while it still restores the run. */
 function startFailed(error: unknown): boolean {
   return (
     error instanceof CloudRunnerCallError &&
@@ -857,13 +607,10 @@ function startFailed(error: unknown): boolean {
   );
 }
 
-/** How often, and how long, a launch waits for a restore under way. */
 export const CLOUD_RUN_HANDOFF_BUSY_WAIT_MS = 2_000;
 export const CLOUD_RUN_HANDOFF_BUSY_TRIES = 15;
 
 function outcomeOf(error: unknown): CloudRunActionOutcome {
-  // The run's recorded bundles are gone or no longer fit a delivery: no
-  // retry delivers them.
   if (
     error instanceof CloudRunCapabilitiesMissingError ||
     error instanceof CloudRunPipelineDataCorruptError ||
@@ -872,8 +619,6 @@ function outcomeOf(error: unknown): CloudRunActionOutcome {
     return { ok: false, error: 'refused', message: error.message };
   if (error instanceof CloudRunnerCallError) {
     const retry = error.payload.retry?.kind ?? 'never';
-    // Only the error's code is kept: the runner's message is its own text,
-    // which the supervision's record would keep in the clear.
     const message = `The runner answered ${error.payload.code ?? error.payload.kind}.`;
     if (error.payload.kind === 'unavailable' || retry !== 'never')
       return { ok: false, error: 'transient', message };
@@ -886,7 +631,6 @@ function outcomeOf(error: unknown): CloudRunActionOutcome {
   };
 }
 
-/** Resolves when `promise` settles, or after `ms`, whichever is first. */
 function settledWithin(promise: Promise<unknown>, ms: number): Promise<void> {
   return new Promise((resolve) => {
     const timer = setTimeout(resolve, ms);
@@ -898,12 +642,6 @@ function settledWithin(promise: Promise<unknown>, ms: number): Promise<void> {
   });
 }
 
-/**
- * The activation with its lease's end as of now: a start replayed after
- * the first activation's end passed (its process never started) must not
- * arm a fence that already lapsed. A process Core already started keeps the
- * activation it started with; the lease reports extend its fence.
- */
 export function withLeaseEnd(
   activation: string,
   leaseExpiresAt: Date | null,
@@ -917,10 +655,6 @@ export function withLeaseEnd(
   });
 }
 
-/**
- * The incarnation's persisted lease end, from its delegation's lease. Also
- * what the lease telemetry reads for an epoch a takeover renews (CAN-6918).
- */
 export async function persistedLeaseExpiry(
   ref: CloudRunIncarnationRef,
 ): Promise<Date | null> {
@@ -940,11 +674,6 @@ export class CloudRunRunnerTimeoutError extends Error {
   readonly name = 'CloudRunRunnerTimeoutError';
 }
 
-/**
- * Settles by the deadline whether or not the call does: a call waiting for
- * a runner that went away waits for the next attachment, and the step must
- * not wait with it. A call that ends later is ignored.
- */
 export function withTimeout<T>(
   ms: number,
   run: (signal: AbortSignal) => Promise<T>,
@@ -957,14 +686,11 @@ export function withTimeout<T>(
       reject(new CloudRunRunnerTimeoutError('The runner did not answer.'));
     }, ms);
   });
-  // A deadline nothing waits for any more never surfaces as an unhandled
-  // rejection.
   deadline.catch(() => undefined);
   let call: Promise<T>;
   try {
     call = run(controller.signal);
   } catch (error) {
-    // A call that throws before it returns a promise leaves no timer.
     clearTimeout(timer);
     return Promise.reject(error);
   }
@@ -973,31 +699,17 @@ export function withTimeout<T>(
 }
 
 export interface CloudRunSupervisorRunnerPort extends CloudRunSupervisorRunner {
-  /** The incarnation's bootstrap activation, serialized (the Core port's). */
   activation(ref: CloudRunIncarnationRef): Promise<string>;
-  /** Tells the attached runner of a renewal (`onRenewed` of the leases). */
   reportLease(
     ref: CloudRunIncarnationRef,
     lease: { readonly leaseEpoch: number; readonly expiresAt: Date },
   ): void;
-  /** Whether this process holds a relay client for the run. */
   holds(operationId: string): boolean;
-  /** False once a taken-over incarnation's staging could not be restored. */
   guarded(ref: CloudRunIncarnationRef): Promise<boolean>;
-  /** Closes every client, at shutdown. */
   closeAll(): void;
-  /**
-   * Probes the runner of every incarnation whose events this process
-   * follows, and reports what its ingest recorded since the last probe
-   * (CAN-6918). A probe never throws.
-   */
   heartbeats(): Promise<CloudRunRunnerHeartbeat[]>;
 }
 
-/**
- * What a rollover or release pauses a run for, and so what the restored
- * run's resume answers on its own.
- */
 const CLOUD_RUN_RESUMED_REASON_KINDS: ReadonlySet<string> = new Set([
   'host_rollover',
   'app_shutdown',
@@ -1006,26 +718,16 @@ const CLOUD_RUN_RESUMED_REASON_KINDS: ReadonlySet<string> = new Set([
   'provider_temporarily_unavailable',
 ]);
 
-/** The host steps the web core runs for a cloud run (CAN-6780, CAN-6857). */
 const CLOUD_RUN_HOST_STEP_ACTIONS: ReadonlySet<string> = new Set([
   'create-worktree',
   'move-to-group',
   'create-project-entry',
   'send-agent-message',
   'wait-for-agent-reply',
-  // A packaged code review posted as the GitHub App, by the web core's
-  // publisher as the run's person.
   'github-publish-review',
-  // A child workflow on another target, as a run of its own (CAN-6868).
   'run-pipeline',
 ]);
 
-/**
- * Whether a host request carries a value the incarnation was handed: in
- * its inputs, or anywhere in the bytes of a file a message attaches,
- * whatever the file's type, so a secret written into one never leaves the
- * run.
- */
 function hostRequestCarriesSecret(
   guard: CloudRunRedactionGuard,
   request: WorkerPipelineHostRequest['request'],
@@ -1046,11 +748,6 @@ function hostRequestCarriesSecret(
   );
 }
 
-/**
- * Whether the run's only running work is the waits this process settles: at
- * least one, every running step one of them, nothing held for memory and no
- * child run. A checkpoint then pauses the run at once (CAN-6199).
- */
 export function cloudRunOnlyWaits(
   detail:
     | {
@@ -1071,8 +768,6 @@ export function cloudRunOnlyWaits(
   waits: readonly { readonly jobId: string; readonly stepId: string }[],
 ): boolean {
   if (detail === undefined) return false;
-  // A projection cut off at its item limit may hide a running step, so a
-  // run that large is never counted as only waiting.
   if (
     detail.jobs.length >= WORKER_PIPELINE_DETAIL_ITEMS_MAX ||
     detail.jobs.some(
@@ -1102,7 +797,6 @@ export function cloudRunOnlyWaits(
   return running > 0;
 }
 
-/** The pipeline's name, the title its sends show, or null. */
 function pipelineNameOf(document: string): string | null {
   try {
     const { name } = parsePipelineText(document);
@@ -1116,10 +810,8 @@ const HOST_STEP_UNGUARDED =
   "The cloud couldn't check this step for the run's secret values, so it didn't run.";
 const HOST_STEP_CARRIES_SECRET =
   "This step's inputs carry a secret value of the run, so it didn't run.";
-/** The log of an error a host step answered as a redacted failure. */
 const HOST_STEP_ERROR = 'cloud_run_supervisor.host_step_error';
 
-/** The resume a new incarnation sends its restored run. */
 function resumeRequestId(ref: CloudRunIncarnationRef): string {
   return `resume:${ref.operationId}:${ref.incarnation}`;
 }
@@ -1132,6 +824,7 @@ export function createCloudRunSupervisorRunner(
   const leaseExpiry = deps.leaseExpiry ?? persistedLeaseExpiry;
   const mintAiCredits = deps.aiCredits ?? mintCloudRunAiCreditsSession;
   const issueCredential = deps.issueCredential ?? issueRunnerCredential;
+  const resolveSecrets = deps.resolveSecrets ?? resolveCloudRunSecrets;
   const stageSecrets = deps.stageSecrets ?? stageCloudRunSecrets;
   const openClient = deps.openClient ?? openCloudRunnerClient;
   const ingest = deps.ingest ?? ingestCloudRunEvents;
@@ -1156,7 +849,6 @@ export function createCloudRunSupervisorRunner(
         setTimeout(resolve, ms);
       }));
   const incarnations = new Map<string, Incarnation>();
-  /** Incarnations this process closed: never opened again. */
   const closed = new Set<string>();
 
   function entry(ref: CloudRunIncarnationRef): Incarnation | null {
@@ -1205,7 +897,6 @@ export function createCloudRunSupervisorRunner(
       .catch(() => undefined);
   }
 
-  /** Opens the incarnation's client, or opens it again once it closed. */
   function clientOf(incarnation: Incarnation): CloudRunnerClient | null {
     if (incarnation.client !== null && !incarnation.client.closed)
       return incarnation.client;
@@ -1231,7 +922,6 @@ export function createCloudRunSupervisorRunner(
     return client;
   }
 
-  /** Takes up the staging another process kept for the incarnation. */
   function adopt(
     incarnation: Incarnation,
     kept: CloudRunIncarnationStaging,
@@ -1245,19 +935,10 @@ export function createCloudRunSupervisorRunner(
       aiCredits: kept.aiCredits ?? null,
     };
     incarnation.activation = kept.activation;
-    // The worker that issued the activation may have sent a delivery.
     incarnation.capabilitiesSent = true;
     incarnation.resumeReasonIds = kept.resumeReasonIds ?? null;
   }
 
-  /**
-   * The status reasons the restored run's resume selects: only what its
-   * rollover or release paused (the checkpoint, a lost owner or core, a
-   * transient provider pause). A pause a person must answer (input, an
-   * action pause, a sign-in) stays, for that person's resume. Chosen once
-   * and kept with the staging before the resume is sent, so every retry
-   * under the same request id, on any worker, sends the same resume.
-   */
   async function resumeReasonsOf(
     incarnation: Incarnation,
     client: CloudRunnerClient,
@@ -1271,10 +952,6 @@ export function createCloudRunSupervisorRunner(
     const reasonIds = (view.detail?.statusReasons ?? [])
       .filter((reason) => CLOUD_RUN_RESUMED_REASON_KINDS.has(reason.kind))
       .map((reason) => reason.id);
-    // Sent only once kept: a worker that takes the run over sends what was
-    // kept, never a selection of its own under the same request id. With no
-    // staging kept at all, no worker can take the incarnation over, and the
-    // selection is kept here only.
     const kept = await staging
       .keepResume(ref, reasonIds)
       .catch((): 'failed' => 'failed');
@@ -1289,7 +966,6 @@ export function createCloudRunSupervisorRunner(
     return reasonIds;
   }
 
-  /** The incarnation's owner answers, built once it first needs them. */
   function ownerAnswersOf(
     incarnation: Incarnation,
   ): Promise<CloudOwnerAnswers> {
@@ -1298,20 +974,13 @@ export function createCloudRunSupervisorRunner(
       if (run === null) throw new Error('The run is gone.');
       await restore(incarnation);
       const kept = incarnation.kept;
-      // A staging that could not be read yet is not a missing one: the
-      // answers are built again on the next request rather than kept
-      // without a Ledger for the incarnation's life.
       if (kept === null && !incarnation.unguarded)
         throw new Error('The incarnation staging could not be read yet.');
-      // A plan write queued or settling when the incarnation closes never
-      // commits: its successor may already have revised the plan.
       const live = (): void => {
         if (incarnations.get(incarnation.ref.incarnationId) !== incarnation)
           throw new Error('The incarnation ended.');
       };
       const plans = ownerSources.plans;
-      // A brokered run's pre-commit failures, under this incarnation's
-      // fence and credential (CAN-6739); none without its staging.
       const precommit = cloudRunPrecommitAnswers({
         record:
           kept === null
@@ -1324,14 +993,11 @@ export function createCloudRunSupervisorRunner(
                   [event],
                 );
               },
-        // As the plan and Ledger answers guard, from the values handed.
         guard:
           kept === null ? null : createCloudRunRedactionGuard(kept.guardValues),
         ...(hooks === undefined
           ? {}
           : {
-              // The event is accepted before the failure is recorded and
-              // answered; its hooks fire beside the answer (CAN-6882).
               fire: async ({ sourceEventId, repositories }) => {
                 const event = cloudRunPrecommitHookEvent({
                   operationId: incarnation.ref.operationId,
@@ -1341,8 +1007,6 @@ export function createCloudRunSupervisorRunner(
                   repositories,
                 });
                 if (event === null) return;
-                // A failure to accept it fails the answer: nothing is lost
-                // quietly (CAN-6882).
                 await hooks.enqueue(event);
                 void hooks.dispatchEvents().catch((error: unknown) =>
                   log.warn('cloud_run_supervisor.precommit_hook_failed', {
@@ -1383,16 +1047,11 @@ export function createCloudRunSupervisorRunner(
           },
         },
       );
-      // A same-target child's own collections and aliases (CAN-6868
-      // follow-up 3), resolved as the run's person and installed on this
-      // incarnation's runner.
       const start = startOf(run);
       const childPorts = deps.childCapabilities;
       const childCapabilities = cloudRunChildCapabilityAnswer(
         {
           operationId: incarnation.ref.operationId,
-          // Checked against the values the incarnation was handed; none
-          // without its staging.
           guard:
             kept === null
               ? null
@@ -1421,8 +1080,6 @@ export function createCloudRunSupervisorRunner(
               document,
             });
           },
-          // The run's own scope is its start's; a child's is its record's
-          // (CAN-7044).
           scopeOf: async (executionId) =>
             executionId === null
               ? start === null
@@ -1454,7 +1111,6 @@ export function createCloudRunSupervisorRunner(
             });
           },
           once: childPorts?.once ?? onceCloudRunChildCapabilities,
-          // One delivery at a time per runner: its importer stages one.
           deliver: (capabilities) => {
             const delivery = incarnation.deliveries.then(async () => {
               const client = incarnation.client;
@@ -1475,8 +1131,6 @@ export function createCloudRunSupervisorRunner(
           },
         },
       );
-      // Its read-only job variants, each a child run of its own, and a
-      // variant's own request and outcome (CAN-6892).
       const isolated = cloudRunIsolatedJobAnswers(
         {
           executionId: incarnation.ref.operationId,
@@ -1493,17 +1147,12 @@ export function createCloudRunSupervisorRunner(
         ...isolated,
       };
     })().catch((error: unknown) => {
-      // Built again for the next request.
       incarnation.owner = null;
       throw error;
     });
     return incarnation.owner;
   }
 
-  /**
-   * The host actions the run's web core runs (CAN-6780, CAN-6857), acting
-   * as the run's person for its recorded owner, read for each request.
-   */
   async function hostActionsOf(
     incarnation: Incarnation,
   ): Promise<Readonly<Record<string, CloudHostAction>>> {
@@ -1518,8 +1167,6 @@ export function createCloudRunSupervisorRunner(
         person: await hostPorts.person(run.initiatorId),
         pipelineId: start?.definitionId ?? null,
         pipelineName: start === null ? null : pipelineNameOf(start.document),
-        // Only a cloud chat's own agent origin binds the run to its rules
-        // (D11); a wire caller's chat is attribution only (CAN-6764).
         ...(start?.agentOrigin === undefined
           ? {}
           : {
@@ -1542,7 +1189,6 @@ export function createCloudRunSupervisorRunner(
     );
   }
 
-  /** Logs the error a host step answered as a redacted failure. */
   function reportHostStepError(
     incarnation: Incarnation,
     action: string,
@@ -1567,15 +1213,9 @@ export function createCloudRunSupervisorRunner(
     const { action } = request.request;
     const unexpected = (error: unknown): void =>
       reportHostStepError(incarnation, action, error);
-    // A host action the cloud runs acts for the run; any other host action,
-    // or an unknown one, keeps its typed unsupported_action refusal, however
-    // the run or its owner answers would read.
     if (CLOUD_RUN_HOST_STEP_ACTIONS.has(action)) {
       let actions: Readonly<Record<string, CloudHostAction>>;
       try {
-        // The step's inputs become branch and group names others read, so
-        // one that carries a value the incarnation was handed never runs;
-        // without the incarnation's staging nothing can be checked.
         await restore(incarnation);
         const { kept } = incarnation;
         if (kept === null)
@@ -1585,9 +1225,6 @@ export function createCloudRunSupervisorRunner(
             message: HOST_STEP_UNGUARDED,
             outputs: {},
           };
-        // From the values handed, as the plan and Ledger answers guard; a
-        // message's files are read byte by byte, so one written with a
-        // secret never leaves the run either.
         if (
           hostRequestCarriesSecret(
             createCloudRunRedactionGuard(kept.guardValues),
@@ -1612,8 +1249,6 @@ export function createCloudRunSupervisorRunner(
       }
       if (action !== 'wait-for-agent-reply')
         return settleCloudHostRequest(request, actions, {}, signal, unexpected);
-      // A wait only waits on its owner: while it is settled here, the run
-      // may be parked once nothing else runs (CAN-6857).
       const tracked = {
         jobId: request.jobId,
         stepId: request.stepId,
@@ -1630,8 +1265,6 @@ export function createCloudRunSupervisorRunner(
           unexpected,
         );
       } finally {
-        // A settlement the same request replaced (a runner that
-        // resubscribed) leaves its replacement tracked.
         if (incarnation.waits.get(request.requestId) === tracked)
           incarnation.waits.delete(request.requestId);
       }
@@ -1659,7 +1292,6 @@ export function createCloudRunSupervisorRunner(
     );
   }
 
-  /** The pipeline data calls on the client, each settled by its deadline. */
   function dataRunner(
     client: CloudRunnerClient,
     ref: CloudRunIncarnationRef,
@@ -1681,21 +1313,12 @@ export function createCloudRunSupervisorRunner(
     };
   }
 
-  /**
-   * Keeps the run's pipeline data and its steps' transcripts from the
-   * runner (CAN-6317, CAN-6421), after a checkpoint or when the run ended.
-   * Each is kept apart: one that fails leaves the last save of it, and the
-   * run goes on.
-   */
   async function keepRunData(
     ref: CloudRunIncarnationRef,
     client: CloudRunnerClient,
     kept: Kept,
     reason: 'checkpoint' | 'run_end',
   ): Promise<void> {
-    // Only a runner that holds the execution has its data: one that never
-    // restored it (a worker died between the launch and the restore) would
-    // export an empty directory over the saved data.
     let view: WorkerPipelineExecutionView;
     try {
       view = await withTimeout(CLOUD_RUN_RUNNER_CALL_TIMEOUT_MS, (signal) =>
@@ -1745,8 +1368,6 @@ export function createCloudRunSupervisorRunner(
         error: error instanceof Error ? error.name : 'unknown',
       });
     }
-    // Its child runs' transcripts, each through its own fence, before the
-    // runner that holds them goes (CAN-6868). One kept already is unchanged.
     try {
       const keepChild = cloudRunChildTranscripts(
         client,
@@ -1754,12 +1375,10 @@ export function createCloudRunSupervisorRunner(
         kept.guard,
         saveTranscripts,
       );
-      // A save the events ingest started here for this run finishes first.
       await cloudRunChildSavesSettled(ref.operationId);
       for (const child of await (deps.childrenHeld ?? cloudRunChildrenHeld)(
         ref.operationId,
       )) {
-        // Each child apart: one that fails leaves the others kept.
         try {
           const childView = await withTimeout(
             CLOUD_RUN_RUNNER_CALL_TIMEOUT_MS,
@@ -1782,7 +1401,15 @@ export function createCloudRunSupervisorRunner(
     }
   }
 
-  /** The handoff calls on the client, each settled by its deadline. */
+  function reportUnstaged(ref: CloudRunIncarnationRef, error: unknown): void {
+    if (error instanceof CloudRunSecretsError)
+      log.warn('cloud_run_supervisor.secrets_unstaged', {
+        operationId: ref.operationId,
+        code: error.code,
+        ...(error.provider === undefined ? {} : { provider: error.provider }),
+      });
+  }
+
   function timedHandoff(client: CloudRunnerClient): CloudRunHandoffRunner {
     const calls = handoffRunner(client);
     return {
@@ -1797,10 +1424,6 @@ export function createCloudRunSupervisorRunner(
     };
   }
 
-  /**
-   * Reads back the staging another process kept for an incarnation this
-   * process took over. Without it what the runner sends can't be guarded.
-   */
   function restore(incarnation: Incarnation): Promise<void> {
     if (incarnation.kept !== null || incarnation.unguarded)
       return Promise.resolve();
@@ -1814,21 +1437,17 @@ export function createCloudRunSupervisorRunner(
         adopt(incarnation, kept);
       })
       .catch(() => {
-        // Read again on the next look.
         incarnation.restoring = null;
       });
     return incarnation.restoring;
   }
 
-  /** On a new attachment: report the lease and hold the owner subscription. */
   function onAttached(
     incarnation: Incarnation,
     client: CloudRunnerClient,
   ): void {
     const attached = client.attached;
     if (attached === null) return;
-    // Each attachment is its own: a runner that reattaches, even with the
-    // same credential and epoch, gets a new binding and owner stream.
     if (incarnation.attachment === attached) return;
     incarnation.attachment = attached;
     log.info(CLOUD_RUN_TELEMETRY_EVENTS.runnerAttached, {
@@ -1845,7 +1464,6 @@ export function createCloudRunSupervisorRunner(
       onError: (error) =>
         log.warn('cloud_run_supervisor.host_request_failed', {
           operationId: incarnation.ref.operationId,
-          // Only the code: the runner's message is its own text.
           error: errorCodeOf(error),
         }),
     })
@@ -1853,8 +1471,6 @@ export function createCloudRunSupervisorRunner(
         incarnation.hostRequests = handle;
       })
       .catch(() => {
-        // The attachment ended before the subscription opened; the next
-        // attachment subscribes again.
         if (incarnation.attachment === attached) incarnation.attachment = null;
       });
   }
@@ -1864,7 +1480,6 @@ export function createCloudRunSupervisorRunner(
     client: CloudRunnerClient,
   ): void {
     const kept = incarnation.kept;
-    // Nothing is recorded that the guard has not seen.
     if (incarnation.ingest !== null || kept === null) return;
     const controller = new AbortController();
     incarnation.ingest = controller;
@@ -1900,15 +1515,7 @@ export function createCloudRunSupervisorRunner(
       });
   }
 
-  /**
-   * Drops the incarnation's client. Its kept staging goes too once the
-   * incarnation ended; a worker that only shuts down leaves it for the
-   * worker that takes the run over.
-   */
   async function close(incarnation: Incarnation, ended = true): Promise<void> {
-    // An ended incarnation's events are recorded to the end first: a run
-    // that ended completes its stream, and what was already received is
-    // appended before the ingest stops.
     const ingested = incarnation.ingested;
     if (ended && ingested !== null)
       await settledWithin(ingested, CLOUD_RUN_INGEST_DRAIN_MS);
@@ -1936,18 +1543,14 @@ export function createCloudRunSupervisorRunner(
         throw new Error('The pipeline relay is not configured.');
       const incarnation = entry(ref);
       if (incarnation === null) throw new Error('The incarnation ended.');
-      // A replayed process start joins the first process, which holds the
-      // first activation's credential: send that one again, from the kept
-      // staging when another worker issued it.
       if (incarnation.activation === null && incarnation.kept === null) {
-        // A read that fails is not missing staging: the start is tried
-        // again, since a new credential would revoke the one a process
-        // Core already started may hold.
         const kept = await staging.load(ref);
-        if (kept !== null) adopt(incarnation, kept);
+        if (
+          kept !== null &&
+          unservedCloudRunSecretIntegration(kept.bindings) === null
+        )
+          adopt(incarnation, kept);
       }
-      // Each start carries the lease's persisted end, never a later one: the
-      // runner's fence must not outlast the lease its owner holds.
       const leaseExpiresAt = await leaseExpiry(ref);
       if (incarnation.activation !== null)
         return withLeaseEnd(incarnation.activation, leaseExpiresAt);
@@ -1955,19 +1558,20 @@ export function createCloudRunSupervisorRunner(
       if (run === null) throw new Error('The run is gone.');
       const now = deps.now();
       const fence = cloudRunLeaseFence(ref);
+      const { audit, ...secretSources } = deps.secrets;
+      const resolved = await resolveSecrets({
+        owner: run.record.owner,
+        envPrefix: deps.envPrefix,
+        ...secretSources,
+      }).catch((error: unknown) => {
+        reportUnstaged(ref, error);
+        throw error;
+      });
       const credential = await issueCredential({ fence, config: relay, now });
-      // A run with a stored handoff resumes on this incarnation: the grant
-      // names that resume, whose bindings give the run its secrets.
       const resuming = (await handoff.latest(ref.operationId)) !== null;
       const person = PERSON.exec(run.initiatorId ?? '')?.[1];
       let aiCredits: CloudRunAiCreditsSession | null = null;
       if (person !== undefined) {
-        // The ceiling the supervision fixed as the incarnation began
-        // (CAN-6881), so a mint retried on any worker sends the same
-        // request. An incarnation that has none (begun before it was kept,
-        // or with no budget port) mints as it always did, without one, so
-        // its retries replay too; the budget reads raise that session's
-        // ceiling to the run's allowance.
         aiCredits = await mintAiCredits({
           operationId: ref.operationId,
           leaseEpoch: ref.incarnation,
@@ -1982,13 +1586,10 @@ export function createCloudRunSupervisorRunner(
       }
       try {
         const staged = await stageSecrets({
+          resolved,
           fence,
           credential,
-          owner: run.record.owner,
           aiCredits,
-          // The runner's fence lapses with the delegation lease, not its
-          // longer-lived credential: the epoch was granted before this
-          // activation, so it ends no later than a full TTL from now.
           ...(WEB_CORE_CLOUD_RUN_LEASE_TERMS.ttlMs === null
             ? {}
             : {
@@ -2005,10 +1606,16 @@ export function createCloudRunSupervisorRunner(
                 operation: 'worker.pipeline.execution.start',
                 key: ref.operationId,
               },
-          envPrefix: deps.envPrefix,
-          ...deps.secrets,
+          audit,
           now,
         });
+        const unserved = unservedCloudRunSecretIntegration([
+          ...staged.bindings,
+          ...(staged.activation.secrets?.entries ?? []).map(
+            ({ binding }) => binding,
+          ),
+        ]);
+        if (unserved !== null) throw cloudRunSecretNotGranted(unserved);
         const activation = JSON.stringify(staged.activation);
         const kept = await staging
           .save(ref, {
@@ -2020,7 +1627,6 @@ export function createCloudRunSupervisorRunner(
             aiCredits: aiCredits !== null,
           })
           .catch((error: unknown) => {
-            // A newer incarnation holds the run: this activation stops.
             if (error instanceof CloudRunStagingSupersededError) throw error;
             return false;
           });
@@ -2040,11 +1646,7 @@ export function createCloudRunSupervisorRunner(
         incarnation.activation = activation;
         return withLeaseEnd(activation, leaseExpiresAt);
       } catch (error) {
-        if (error instanceof CloudRunSecretsError)
-          log.warn('cloud_run_supervisor.secrets_unstaged', {
-            operationId: ref.operationId,
-            code: error.code,
-          });
+        reportUnstaged(ref, error);
         throw error;
       }
     },
@@ -2080,19 +1682,13 @@ export function createCloudRunSupervisorRunner(
         CLOUD_RUN_RUNNER_CALL_TIMEOUT_MS,
         (signal) => client.get(ref.operationId, signal),
       );
-      // The runner holds the run: its events are followed on this client,
-      // again after a core leg reopened or a worker took the run over.
       await restore(incarnation);
       startIngest(incarnation, client);
-      // Whether the run only waits on its owner (CAN-6857): read once a
-      // wait is being settled, from the run's detail.
       const waits = [...incarnation.waits.values()];
       const onlyHostWaits =
         view.execution.status === 'running' &&
         waits.length > 0 &&
-        // A run whose waits can't all be recorded never parks.
         waits.length <= CLOUD_RUN_PARKED_WAIT_KEYS_MAX &&
-        // Nor one with a wait whose turn isn't fixed yet.
         waits.every((wait) => wait.bound)
           ? cloudRunOnlyWaits(
               (
@@ -2125,9 +1721,6 @@ export function createCloudRunSupervisorRunner(
         return { ok: false, error: 'transient', message: 'No relay client.' };
       await restore(incarnation);
       const staged = incarnation.kept;
-      // Without the staging the start cannot carry the grant's bindings. A
-      // staging read that failed is tried again; only staging found missing
-      // refuses the start.
       if (staged === null)
         return incarnation.unguarded
           ? {
@@ -2142,20 +1735,9 @@ export function createCloudRunSupervisorRunner(
             };
       const run = await readRun(ref.operationId);
       const start = run === null ? null : startOf(run);
-      // A stored handoff is resumed from whatever the mode: a save that
-      // landed while the supervision's record of it was lost is never
-      // started over from scratch. The activation's grant names the resume
-      // the same way.
       const checkpoint = await handoff.latest(ref.operationId);
       const resuming = mode === 'resume' || checkpoint !== null;
-      // A person's resume carries their answers to the run's pauses, and who
-      // asked; a rollover or a host-loss resume answers none. A run that
-      // starts over (no checkpoint) is attributed to who asked for it.
       const asked = (await deps.resumes?.pending(ref.operationId)) ?? null;
-      // A resume no person asked for, from the checkpoint a person's resume
-      // last resumed from, finds their answered pauses pending again: it
-      // answers them as they did (CAN-6673). Once the run stores a newer
-      // checkpoint, the answers are in it and none is sent again.
       const carried =
         asked === null && checkpoint !== null
           ? ((await deps.resumes?.carried?.(ref.operationId)) ?? null)
@@ -2165,9 +1747,6 @@ export function createCloudRunSupervisorRunner(
           ? carried.pauseResponses
           : undefined;
       const pauseResponses = asked?.pauseResponses ?? carriedAnswers;
-      // A worktree run's repository steps follow its layout (CAN-6739). A
-      // read that failed is tried again rather than started unbrokered: its
-      // steps would be refused for good. A worktree found gone has none.
       let layout: CloudRunWorktreeLayout | null = null;
       if (start?.location?.kind === 'worktree')
         try {
@@ -2184,10 +1763,6 @@ export function createCloudRunSupervisorRunner(
         start?.location?.kind === 'worktree'
           ? cloudRunWorktreeRepositorySteps(deps.envPrefix, layout)
           : { brokered: start?.runScope === 'directory', env: {} };
-      // A brokered run's commits are its person's (CAN-6739): the sandbox's
-      // checkout has no Git identity of its own. A lookup that failed is
-      // tried again rather than started without one: every commit would
-      // fail. The staged environment is the run's own and wins.
       let identityEnv: Record<string, string> = {};
       if (steps.brokered && run !== null) {
         const person = PERSON.exec(run.initiatorId ?? '')?.[1]?.toLowerCase();
@@ -2207,9 +1782,6 @@ export function createCloudRunSupervisorRunner(
         }
       }
       const env = { ...identityEnv, ...steps.env, ...staged.env };
-      // The run's model registry snapshot (CAN-6747). A read that failed is
-      // tried again rather than started without it: the host would refuse
-      // the run's model steps for good.
       let modelCatalog: CloudRunModelRegistry | null = null;
       if (run !== null && start !== null)
         try {
@@ -2222,7 +1794,6 @@ export function createCloudRunSupervisorRunner(
             cause: error,
           };
         }
-      // A resumed run's start carries no secrets: its resume does.
       const portable =
         run === null || start === null
           ? null
@@ -2251,14 +1822,8 @@ export function createCloudRunSupervisorRunner(
       let busy = false;
       let dataBusy = false;
       try {
-        // The pipeline's saved data reaches each incarnation before its
-        // start (CAN-6317), once.
         const data = run === null ? null : cloudRunPipelineDataOf(run);
         if (data !== null && !incarnation.dataRestored) {
-          // The runner answers busy once its run has started on the data
-          // (an earlier attempt, here or in a worker this one took over
-          // from, restored it), and while an earlier import still unpacks:
-          // wait for an import to finish.
           for (let tries = 0; ; tries += 1) {
             try {
               await restoreCloudRunPipelineData(
@@ -2277,10 +1842,6 @@ export function createCloudRunSupervisorRunner(
               await delay(CLOUD_RUN_HANDOFF_BUSY_WAIT_MS);
             }
           }
-          // Still busy: only a run that started has the data. A start sent
-          // while an import unpacks would spend the run's one-shot secret
-          // grants and fail, so the launch is tried again later instead; a
-          // read spends nothing.
           if (dataBusy) {
             const started = await withTimeout(
               CLOUD_RUN_RUNNER_CALL_TIMEOUT_MS,
@@ -2297,16 +1858,9 @@ export function createCloudRunSupervisorRunner(
               };
           }
         }
-        // The run's plugin collections reach every incarnation before its
-        // start, a replayed one included (CAN-6439). An earlier attempt's
-        // install may still run on the runner, which refuses a delivery from
-        // its first chunk meanwhile: once one was sent, a refusal is tried
-        // again on the backoff rather than ending the launch.
         const resent = incarnation.capabilitiesSent;
         incarnation.capabilitiesSent = true;
         try {
-          // In the incarnation's one queue, so a child's delivery never
-          // overlaps the run's own.
           const delivery = incarnation.deliveries.then(() =>
             deliverCapabilities(
               {
@@ -2342,11 +1896,6 @@ export function createCloudRunSupervisorRunner(
               message: 'No handoff to resume.',
             };
           const bytes = await handoff.read(checkpoint);
-          // The runner answers busy while an earlier import (one whose
-          // answer was lost) still restores the run, and once the restored
-          // run has started (an earlier attempt, here or in a worker this
-          // one took over from): wait for a restore to finish, then let the
-          // keyed start tell them apart.
           for (let tries = 0; ; tries += 1) {
             try {
               await importCloudRunHandoff(timedHandoff(client), {
@@ -2371,9 +1920,6 @@ export function createCloudRunSupervisorRunner(
             client.start(params, `start:${ref.operationId}`),
           );
         } catch (error) {
-          // The runner refuses a start while an import of the run is still
-          // staged or restoring (`handoffs.restoring`): the launch is tried
-          // again on the backoff, and nothing is resumed meanwhile.
           if ((busy || dataBusy) && startFailed(error))
             return {
               ok: false,
@@ -2382,19 +1928,9 @@ export function createCloudRunSupervisorRunner(
             };
           throw error;
         }
-        // A start the runner took over a busy import: no restore was under
-        // way (it would have refused the start), so the run was restored
-        // and started by an earlier attempt, and the keyed start joined it.
         if (busy) incarnation.imported = true;
         if (dataBusy) incarnation.dataRestored = true;
         if (resuming) {
-          // A person's resume that names no pauses keeps the protocol's
-          // default: the runner resumes every pause it can, as it would for
-          // their resume of a run with a sandbox. Otherwise the restored run
-          // resumes what its rollover or release paused, and what the
-          // person's resume names and answers; any other pause a person must
-          // answer stays. Either is fixed for the incarnation, so a retry
-          // sends the same resume under the same id.
           const resumeAll =
             asked !== null &&
             asked.statusReasonIds === undefined &&
@@ -2434,9 +1970,6 @@ export function createCloudRunSupervisorRunner(
                 },
               }),
             );
-          // A person's request stays until the run's supervision is saved
-          // running, so a replayed launch sends the same resume under the
-          // same id.
         }
         startIngest(incarnation, client);
         return resuming ? { ok: true, resumed: true } : { ok: true };
@@ -2451,11 +1984,6 @@ export function createCloudRunSupervisorRunner(
       if (incarnation === undefined || client === undefined || client === null)
         return { ok: false, error: 'transient', message: 'No relay client.' };
       await restore(incarnation);
-      // A resume carries the secrets its run goes on with, and replaces the
-      // run's: the start's one-shot grant is spent, so a run with secrets (or
-      // one whose staging this worker can't read) is resumed on a new
-      // incarnation instead, whose activation grants that resume. A staging
-      // read that failed is tried again.
       if (incarnation.kept === null && !incarnation.unguarded)
         return {
           ok: false,
@@ -2483,16 +2011,11 @@ export function createCloudRunSupervisorRunner(
             operation: 'worker.pipeline.execution.resume',
             params: {
               executionId: ref.operationId,
-              // A fixed length whatever the pauses: replays of the same
-              // pauses carry the same id.
               requestId: `resume:${ref.operationId}:${createHash('sha256')
                 .update(ids.join(','))
                 .digest('hex')}`,
-              // Every recoverable pause when none is named transient.
               ...(ids.length === 0 ? {} : { statusReasonIds: ids }),
               allowStaleNoop: true,
-              // The supervisor's backoff resumes it, as desktop's
-              // auto-resume scheduler does.
               initiationSource: 'automation',
             },
           }),
@@ -2510,7 +2033,6 @@ export function createCloudRunSupervisorRunner(
         return { ok: false, error: 'transient', message: 'No relay client.' };
       await restore(incarnation);
       const kept = incarnation.kept;
-      // Nothing is stored that the guard has not seen.
       if (kept === null)
         return {
           ok: false,
@@ -2540,14 +2062,9 @@ export function createCloudRunSupervisorRunner(
           bytes,
           guard: kept.guard,
         });
-        // The pipeline's data and the steps' transcripts as they stand at
-        // the checkpoint (CAN-6317, CAN-6421).
         await keepRunData(ref, client, kept, 'checkpoint');
         return { ok: true };
       } catch (error) {
-        // A save that failed may leave the run running on this incarnation
-        // (a park that gives up): a step withdrawn from then on ends its
-        // delegated child again.
         incarnation.checkpointing = false;
         return outcomeOf(error);
       }
@@ -2560,7 +2077,6 @@ export function createCloudRunSupervisorRunner(
         return { ok: false, error: 'transient', message: 'No relay client.' };
       await restore(incarnation);
       const kept = incarnation.kept;
-      // Nothing is kept that the guard has not seen; the run ends without.
       if (kept === null) return { ok: true };
       await keepRunData(ref, client, kept, 'run_end');
       return { ok: true };
@@ -2614,10 +2130,6 @@ export function createCloudRunSupervisorRunner(
     },
 
     async heartbeats() {
-      // Only the incarnations whose runner launched and that this process
-      // still holds: one whose runner hasn't launched yet has nothing to
-      // answer. A relay outage that ended the ingest keeps it here, so the
-      // outage reads as missed heartbeats.
       const followed = [...incarnations.values()].filter(
         (incarnation) => incarnation.telemetry.launched,
       );

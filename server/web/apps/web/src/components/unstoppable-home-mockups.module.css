@@ -1,17 +1,3 @@
-/*
- * Product mockups inside the homepage power-user feature tiles
- * (see unstoppable-home-mockups.tsx). Based on Figma with a simplified cost
- * dashboard for the numbered steps; colors
- * are design-system tokens only:
- *   #fafafa card surface        -> --bg-primary
- *   rgba(0,0,0,.64) secondary   -> --fg-secondary
- *   rgba(0,0,0,.4/.48) tertiary -> --fg-quaternary
- *   rgba(0,0,0,.06) active tab  -> --bg-subtle
- *   #ea0000 / #00882d deltas    -> --fg-destructive / --fg-positive
- *   #2264ff "Show more"         -> --fg-accent
- *   card rings / shadows        -> --shadow-2xs / --shadow-xl (the 12% ink
- *                                  hairline is drawn by the tile's mock wrapper)
- */
 .card {
   position: relative;
   box-sizing: border-box;
@@ -30,7 +16,6 @@
   margin: 0;
 }
 
-/* 12px fade into the card surface along the bottom edge (Figma 57:28785). */
 .cardFade {
   position: absolute;
   right: 0;
@@ -39,10 +24,6 @@
   height: 12px;
   background: linear-gradient(to bottom, transparent, var(--bg-primary));
 }
-
-/* ------------------------------------------------------------------------ */
-/* Organization dashboard artwork (420 x 288)                               */
-/* ------------------------------------------------------------------------ */
 
 .dashboard {
   width: 420px;
@@ -127,7 +108,6 @@
   justify-content: center;
 }
 
-/* Hover affordances so the captures feel like the live product. */
 .tab,
 .stat,
 .feedEntry,
@@ -165,7 +145,6 @@
   gap: 8px;
 }
 
-/* Metric card: ring, 10px radius, label / value / period footer. */
 .stat {
   display: flex;
   min-width: 0;
@@ -243,7 +222,6 @@
   color: var(--fg-positive);
 }
 
-/* Restore the original full organization artwork without changing step 4. */
 .dashboard[data-variant='organization'] {
   width: 600px;
   height: 424px;
@@ -310,15 +288,6 @@
   font-size: 10px;
 }
 
-/* ------------------------------------------------------------------------ */
-/* Team feed (305 x 460, top corners only; the tile clips the bottom)       */
-/* ------------------------------------------------------------------------ */
-
-/*
- * 460px are visible before the tile clips the card; the extra height keeps the
- * card's bottom edge out of sight at every scale, and the fade sits just above
- * the clip line so the content dissolves like the other captures.
- */
 .feed {
   position: relative;
   display: flex;
@@ -458,10 +427,6 @@
 .feedAge {
   white-space: nowrap;
 }
-
-/* ------------------------------------------------------------------------ */
-/* Digest (600 x 424)                                                       */
-/* ------------------------------------------------------------------------ */
 
 .digest {
   width: 600px;

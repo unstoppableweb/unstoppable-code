@@ -37,21 +37,6 @@ import {
   CloseIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 
-// ---------------------------------------------------------------------------
-// CAN-1528 — the desktop `PullRequestSection` presentational core, extracted
-// VERBATIM (markup + Tailwind classes + data-testids untouched) into a
-// props-only component rendered by BOTH surfaces: the desktop wrapper feeds
-// it from the githubStore, the portal feeds it from the `RemoteControlPrStatus`
-// snapshot. Host-specific concerns arrive as props: merge-readiness is
-// precomputed per status (`isMergeReady`, desktop `isPrReadyToMerge`),
-// section chrome collapses to the single `framelessChecks` boolean, and any
-// host-only UI (the desktop split-PR surfaces) renders through `children`.
-//
-// The prop types below are neutral structural twins of the desktop
-// `RepoPrStatus` / `PrCreationProgress` shapes — this package must not import
-// `@canopy/desktop-shared`, and the desktop objects stay assignable.
-// ---------------------------------------------------------------------------
-
 export type PullRequestSectionPrState = 'open' | 'merged' | 'closed' | 'draft';
 
 export type { PullRequestSectionCheckStatus } from '../pull-requests/PullRequestCheckStatusMarker';
@@ -84,11 +69,6 @@ export interface PullRequestSectionPrStatus extends PullRequestActivity {
   readonly labels?: readonly PullRequestSectionLabel[];
   readonly hasConflicts: boolean;
   readonly commentCount: number;
-  /**
-   * Host-computed merge readiness (desktop: `isPrReadyToMerge`, which also
-   * weighs GitHub's `mergeable`/`mergeableState`). Drives the approved review
-   * badge tone: approved-but-not-ready renders muted instead of success.
-   */
   readonly isMergeReady?: boolean;
 }
 
@@ -203,7 +183,6 @@ function groupStepsByRepo(steps: readonly PullRequestSectionCreationStep[]): {
   return { repos, skipped };
 }
 
-/** A pull request creation phase as the shared `Badge`'s tone and label. */
 function creationStatusBadge(phase: PullRequestCreationPhase): {
   tone: BadgeTone;
   label: string;
@@ -291,7 +270,6 @@ function CreationProgressFeed({
     );
   }
 
-  // Single-repo progress
   const errorStep = progress.steps.find((s) => s.phase === 'error' && s.error);
   const rows: ProgressChecklistStep[] = PR_ORDERED_PHASES.map((phase) => ({
     key: phase,
@@ -327,12 +305,7 @@ export function PullRequestRepoDetail({
 }: {
   status: PullRequestSectionPrStatus | null;
   hideGitHubLink?: boolean;
-  /** Host content directly under the Reviews status (the approval notice). */
   reviewNotice?: ReactNode;
-  /**
-   * `true` under the desktop frameless (single-section panel) chrome: the
-   * checks list renders in plain flow instead of the capped scroll area.
-   */
   framelessChecks?: boolean;
 }): JSX.Element {
   const s = status;
@@ -361,7 +334,6 @@ export function PullRequestRepoDetail({
 
   return (
     <Stack gap="item">
-      {/* Header */}
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
           <span className="text-s font-medium fg-primary">
@@ -369,9 +341,6 @@ export function PullRequestRepoDetail({
           </span>
           <PullRequestStateBadge state={s.state} dataTestId="pr-status-badge" />
         </div>
-        {/* Portal snapshots can carry a numbered PR without a URL (lenient
-            wire contract); an empty href would self-navigate, so the link
-            renders only when a URL exists. */}
         {!hideGitHubLink && s.prUrl !== '' && (
           <TextLink
             href={s.prUrl}
@@ -387,10 +356,9 @@ export function PullRequestRepoDetail({
 
       <p className="text-xs text-pretty fg-secondary">{s.title}</p>
 
-      {/* Checks */}
       {s.checkDetails.length > 0 && (
         <Stack gap="tight">
-          <p className="text-3xs font-semibold tabular-nums fg-secondary">
+          <p className="text-3xs font-medium tabular-nums fg-secondary">
             Checks (
             {
               s.checkDetails.filter(
@@ -405,7 +373,6 @@ export function PullRequestRepoDetail({
                 ? 'grid grid-cols-1 content-start gap-1 pr-1'
                 : 'max-h-70 grid grid-cols-1 content-start gap-1 overflow-y-auto pr-1 focus-ring'
             }
-            // Only the capped list scrolls, so only it takes keyboard focus.
             {...(framelessChecks
               ? {}
               : { tabIndex: 0, role: 'region', 'aria-label': 'Checks' })}
@@ -439,9 +406,8 @@ export function PullRequestRepoDetail({
         </Stack>
       )}
 
-      {/* Reviews */}
       <Stack gap="tight">
-        <p className="text-3xs font-semibold fg-secondary">Reviews</p>
+        <p className="text-3xs font-medium fg-secondary">Reviews</p>
         <ReviewSummary
           status={s.reviewStatus}
           isMergeReady={s.isMergeReady === true}
@@ -449,10 +415,9 @@ export function PullRequestRepoDetail({
       </Stack>
       {reviewNotice}
 
-      {/* Labels */}
       {s.labels && s.labels.length > 0 && (
         <Stack gap="tight" data-testid="pr-labels-section">
-          <p className="text-3xs font-semibold fg-secondary">Labels</p>
+          <p className="text-3xs font-medium fg-secondary">Labels</p>
           <div className="flex flex-wrap gap-1">
             {s.labels.map((label) => (
               <PrLabelBadge
@@ -467,14 +432,12 @@ export function PullRequestRepoDetail({
         </Stack>
       )}
 
-      {/* Conflicts */}
       {s.hasConflicts && (
         <Notice intent="attention" title="Merge conflict">
           Resolve it on the branch before this pull request can merge.
         </Notice>
       )}
 
-      {/* Comments */}
       {s.commentCount > 0 && (
         <p className="text-xs fg-secondary">
           {s.commentCount} {s.commentCount === 1 ? 'comment' : 'comments'}
@@ -485,27 +448,12 @@ export function PullRequestRepoDetail({
 }
 
 export interface PullRequestSectionBodyProps {
-  /**
-   * Per-repo PR statuses, or `undefined` when the host has no PR snapshot at
-   * all (the desktop store miss). A single-entry array renders the flat card;
-   * more entries render the collapsible per-repo grouping.
-   */
   readonly repos?: readonly PullRequestSectionRepo[];
   readonly isCreating?: boolean;
   readonly creationProgress?: PullRequestSectionCreationProgress;
-  /** See {@link PullRequestRepoDetail}'s `framelessChecks`. */
   readonly framelessChecks?: boolean;
-  /**
-   * Host-only content rendered after the PR body (the desktop split-PR
-   * surfaces). Absent on hosts without those capabilities.
-   */
   readonly children?: ReactNode;
-  /** Opt-in extension spacing, including its initial inset when no PR body is visible. */
   readonly extensionGap?: SpaceRole;
-  /**
-   * Content under one repository's Reviews status (the review approval
-   * "Link GitHub" notice). The body stays display-only: the host decides.
-   */
   readonly renderReviewNotice?: (repo: PullRequestSectionRepo) => ReactNode;
 }
 
@@ -541,7 +489,6 @@ export function PullRequestSectionBody({
     hasAnyPr &&
     creationProgress != null &&
     (isCreating || creationError);
-  // Show progress during active creation or on error; once done, prefer the PR card if available
   const showProgress =
     (isCreating || creationProgress) &&
     !showHybridMultiRepo &&

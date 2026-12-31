@@ -1,9 +1,14 @@
 'use client';
 
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
+import {
+  createWebActivityInventory,
+  projectWebActivity,
+} from '@/lib/remote-control/sidebar-activity-inventory';
 import {
   sidebarActivityStandaloneChatKey,
   sidebarActivityWorktreeChatKey,
+  useSidebarActivityModeStore,
   type SidebarActivityEntry,
 } from '@canopy/app-state';
 import type {
@@ -12,77 +17,28 @@ import type {
 } from '@canopy/ui-app';
 import { snapshotWorkspaceMatchesContext } from '@canopy/ui-app';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
-import type { CanopyClient, SessionViewModel } from '@canopy/app-core';
+import type { CanopyClient } from '@canopy/app-core';
 import type {
   RemoteControlSessionShellState,
   RemoteControlStandaloneChatEntity,
 } from './remote-control-types';
 
-/** How long a complete inventory may take before Activity reports failure. */
-export const WEB_ACTIVITY_INVENTORY_TIMEOUT_MS = 60_000;
-
-/**
- * The composite rejects a complete inventory with this wording when its remote
- * leg changed mid-read (`workspaces-canopy-client.ts`).
- */
-function isSupersededInventory(error: unknown): boolean {
-  return error instanceof Error && /superseded/i.test(error.message);
-}
-
-class InventorySuperseded extends Error {
-  constructor() {
-    super('The Activity inventory was superseded.');
-  }
-}
-
-/** Rejects after `ms`; the query keeps running and its result is dropped. */
-function withInventoryTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(
-      () => reject(new Error('The Activity inventory timed out.')),
-      ms,
-    );
-  });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
-}
-
 export interface WebSidebarActivityHostOptions {
-  /**
-   * The direct computer's authority id, or `null` with none. Part of the
-   * Activity session key, so a new computer ends the current cycle.
-   */
   readonly authorityId: string | null;
   readonly context?: WorkspaceContext;
-  /** False hides Activity: no inventory scope, or the desktop is offline. */
   readonly available: boolean;
-  /** The composite client the complete inventory is read through. */
-  readonly client: Pick<CanopyClient, 'query'>;
-  /**
-   * Live shell state: `onOpenChat` checks a chat still exists against it, or,
-   * for a worktree whose chats it has not loaded, against the last inventory.
-   */
+  readonly client: Pick<CanopyClient, 'query' | 'subscribe'>;
   readonly state: Pick<
     RemoteControlSessionShellState,
-    'workspaces' | 'worktrees' | 'chatSummaries'
+    'workspaces' | 'worktrees' | 'chatSummaries' | 'overviewReadAt'
   >;
-  /** Standalone chats with this session's read receipts applied. */
   readonly standaloneChats: readonly RemoteControlStandaloneChatEntity[];
-  /** {@link webActivityUnreadSignature} of the live unread chats. */
   readonly unreadSignature: string;
   readonly activeChatKey: string | null;
   readonly onOpenChat: (entry: SidebarActivityEntry) => void;
   readonly onUnavailableChat?: () => void;
 }
 
-/**
- * Direct Remote Control host for the shared sidebar Activity mode (CAN-390,
- * CAN-7433). Each load reads the computer's complete, strict chat inventory
- * through the composite's `session.snapshot` with chat summaries, as desktop
- * does, and drops a result that lands after the computer, the context or the
- * availability changed. Drafts live on the desktop and are never supplied
- * here.
- */
 export function useWebSidebarActivityHost(
   options: WebSidebarActivityHostOptions,
 ): SidebarActivityHost | undefined {
@@ -99,85 +55,55 @@ export function useWebSidebarActivityHost(
     context,
   } = options;
   const sessionKey = JSON.stringify([authorityId, context ?? null]);
-  // A new set only when membership changes, so unchanged rows keep their props.
   const unreadKeys = useMemo(
     (): ReadonlySet<string> =>
       new Set(unreadSignature === '' ? [] : unreadSignature.split('\n')),
     [unreadSignature],
   );
-  const latestRef = useRef({
-    sessionKey,
-    available,
-    state,
-    standaloneChats,
-    unreadKeys,
-  });
-  const generationRef = useRef(0);
-  // The last inventory this cycle loaded: it lists worktree chats the live
-  // state has not loaded yet (a direct shell reads a worktree's chats only
-  // once a view asks for them).
-  const inventoryRef = useRef<{
-    readonly generation: number;
-    readonly chatSummaries: SessionViewModel['chatSummaries'];
-  } | null>(null);
-  const clientRef = useRef(client);
+  const inventory = useMemo(
+    () => createWebActivityInventory(client, sessionKey),
+    [client, sessionKey],
+  );
+  const active = useSidebarActivityModeStore(
+    (store) =>
+      available && store.enabled && store.sessionKey === inventory.sessionKey,
+  );
+  useEffect(() => {
+    if (!active) {
+      inventory.stop();
+      return;
+    }
+    return inventory.stop;
+  }, [active, inventory]);
+  const refreshed = useSyncExternalStore(
+    inventory.subscribe,
+    inventory.getSnapshot,
+    inventory.getSnapshot,
+  );
+  const projection = useMemo(
+    () =>
+      active
+        ? projectWebActivity(
+            state.chatSummaries,
+            state.overviewReadAt,
+            refreshed,
+          )
+        : undefined,
+    [active, state.chatSummaries, state.overviewReadAt, refreshed],
+  );
+  const latestRef = useRef({ available, state, standaloneChats });
   const openRef = useRef(onOpenChat);
   const unavailableRef = useRef(onUnavailableChat);
-  // Loads read these when they settle, always after this commit's effects.
   useEffect(() => {
-    if (
-      latestRef.current.sessionKey !== sessionKey ||
-      latestRef.current.available !== available
-    )
-      generationRef.current++;
-    latestRef.current = {
-      sessionKey,
-      available,
-      state,
-      standaloneChats,
-      unreadKeys,
-    };
-    clientRef.current = client;
+    latestRef.current = { available, state, standaloneChats };
     openRef.current = onOpenChat;
     unavailableRef.current = onUnavailableChat;
   });
 
-  useEffect(
-    () => () => {
-      generationRef.current++;
-    },
-    [],
-  );
-
   return useMemo((): SidebarActivityHost | undefined => {
     if (!available) return undefined;
     const loadInventory = async (): Promise<SidebarActivityHostInventory> => {
-      const generation = generationRef.current;
-      const current = (): boolean =>
-        generation === generationRef.current && latestRef.current.available;
-      const read = (): Promise<SessionViewModel> =>
-        withInventoryTimeout(
-          clientRef.current.query('session.snapshot', {
-            includeChatSummaries: true,
-          }),
-          WEB_ACTIVITY_INVENTORY_TIMEOUT_MS,
-        );
-      let snapshot: SessionViewModel;
-      try {
-        snapshot = await read();
-      } catch (error) {
-        // The composite's remote leg changed mid-read. That is not a failure:
-        // when this cycle still stands (the same computer came back), read
-        // again against the new leg; otherwise the new session key has
-        // already ended this cycle.
-        if (!isSupersededInventory(error) || !current()) throw error;
-        snapshot = await read();
-      }
-      if (!current()) throw new InventorySuperseded();
-      inventoryRef.current = {
-        generation,
-        chatSummaries: snapshot.chatSummaries,
-      };
+      const snapshot = await inventory.load();
       return {
         inventory: {
           workspaces: snapshot.workspaces.filter((workspace) =>
@@ -187,12 +113,12 @@ export function useWebSidebarActivityHost(
           standaloneChats: snapshot.standaloneChats,
           chatSummaries: snapshot.chatSummaries,
         },
-        unreadKeys: latestRef.current.unreadKeys,
       };
     };
     return {
       sessionKey,
       loadInventory,
+      ...projection,
       unreadKeys,
       activeChatKey,
       onOpenChat: (entry): void => {
@@ -214,16 +140,12 @@ export function useWebSidebarActivityHost(
             chat.scope === 'worktree' &&
             chat.workspaceLocalId === entry.workspaceLocalId &&
             chat.worktreeLocalId === entry.worktreeLocalId;
-          // A worktree the live state has loaded answers for itself; until
-          // then this cycle's inventory vouches for its chats.
           const live = current.state.chatSummaries.filter(inWorktree);
-          const inventory = inventoryRef.current;
           const listed =
             live.length > 0
               ? live
-              : inventory?.generation === generationRef.current
-                ? inventory.chatSummaries.filter(inWorktree)
-                : [];
+              : (inventory.getSnapshot()?.chatSummaries.filter(inWorktree) ??
+                []);
           return listed.some((chat) => chat.chatId === entry.chatId);
         };
         const exists =
@@ -249,13 +171,17 @@ export function useWebSidebarActivityHost(
         openRef.current(entry);
       },
     };
-  }, [activeChatKey, available, context, sessionKey, unreadKeys]);
+  }, [
+    activeChatKey,
+    available,
+    context,
+    sessionKey,
+    unreadKeys,
+    projection,
+    inventory,
+  ]);
 }
 
-/**
- * Unread Activity keys as one sorted signature, so a caller can memoize the
- * set on membership rather than on every projection update.
- */
 export function webActivityUnreadSignature(
   worktreeChats: readonly {
     readonly localId: string;
@@ -274,10 +200,6 @@ export function webActivityUnreadSignature(
   return keys.sort().join('\n');
 }
 
-/**
- * Worktree chat summaries in the read-receipt shape, keyed by Activity key so
- * receipts never collide across scopes.
- */
 export function webWorktreeReadStateChats(
   summaries: RemoteControlSessionShellState['chatSummaries'],
 ): {

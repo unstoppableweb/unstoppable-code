@@ -16,7 +16,6 @@ type AdmissionOrder =
 export const reservationKey = (key: AdmissionKey) =>
   JSON.stringify([key.cloudChatId, key.coreSessionId, key.clientRequestId]);
 
-// PostgreSQL BIGINT order, DESC NULLS FIRST: exact, never via Number or text.
 function versionDescNullsFirst(
   left: AdmissionRecord,
   right: AdmissionRecord,
@@ -28,7 +27,6 @@ function versionDescNullsFirst(
 }
 
 export function memoryAdmissionFixture() {
-  // Insertion order models the persisted serial ID of each receipt.
   const reservations = new Map<string, AdmissionRecord>();
   const delegate = {
     async createMany({ data }: { data: AdmissionRecord }) {

@@ -10,11 +10,6 @@ import {
 import type { RenderableTemplate } from '../template-model';
 import { EmailLayout, EMAIL_PALETTE } from './layout';
 
-/**
- * Footer text followed by each link and a period, composed the way the work
- * digest composes its unsubscribe link. A view without links passes its plain
- * string through so existing templates render unchanged.
- */
 function renderFooter(view: GenericTemplateView): ReactNode {
   if (view.footerLinks === undefined || view.footerLinks.length === 0) {
     return view.footer;
@@ -42,10 +37,6 @@ const stepTextStyle = {
   margin: '0 0 8px',
 };
 
-/**
- * Numbered steps after the call to action. Numbered in the text, not a list
- * element, so every client and the plain-text body keep the numbers.
- */
 function renderSteps(steps: GenericTemplateSteps): ReactNode {
   return (
     <>
@@ -75,7 +66,6 @@ export const genericTemplate: RenderableTemplate<GenericTemplatePayload> = {
     return (
       <EmailLayout
         preview={view.preview}
-        // The layout renders `Hi ${token},`, so a nameless email passes only the name.
         greetingToken={view.nameless ? 'there' : context.greetingToken}
         brandDisplayName={context.brandDisplayName}
         logoUrl={context.logoUrl}

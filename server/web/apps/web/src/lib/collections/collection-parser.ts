@@ -183,12 +183,6 @@ export function hashRawCollection(rawCollection: string): string {
     .digest('hex');
 }
 
-// ---------------------------------------------------------------------------
-// CAN-10044: plugin pins beside the raw document. The raw bytes and their
-// hash never carry a pin; pins sit in their own column with the hash of the
-// raw they were reviewed for.
-// ---------------------------------------------------------------------------
-
 const MAX_COLLECTION_PLUGIN_PINS = 256;
 const PLUGIN_PINS_INVALID = 'pluginPins must be pinned plugin refs';
 
@@ -196,7 +190,6 @@ type CollectionMember =
   | SharedCollectionItem
   | SharedCollectionWriteDocument['items'][number];
 
-/** The keys of a document's GitHub `claude_plugin` members: the only pinnable ones. */
 function pinnableMemberKeys(items: readonly CollectionMember[]): Set<string> {
   const keys = new Set<string>();
   for (const item of items)
@@ -211,7 +204,6 @@ function pinnableMemberKeys(items: readonly CollectionMember[]): Set<string> {
   return keys;
 }
 
-/** A GitHub `claude_plugin` ref with its commit, or undefined (never throws). */
 function readPluginPin(
   value: unknown,
 ): { key: string; ref: PinnedShareablePluginRef } | undefined {
@@ -222,16 +214,9 @@ function readPluginPin(
     return undefined;
   }
   if (pinned.type !== 'claude_plugin' || !pinned.revision) return undefined;
-  // The key never covers the revision: the member's own key.
   return { key: getShareablePluginRefKey(pinned), ref: pinned };
 }
 
-/**
- * CAN-10044 rule C3: a REST write's `pluginPins`. Absent → none. Any entry
- * that is not a pinned GitHub `claude_plugin` ref refuses the write (the
- * message never echoes it); entries for a plugin the document doesn't list
- * are dropped.
- */
 export function parseCollectionPluginPins(
   value: unknown,
   items: readonly CollectionMember[],
@@ -249,13 +234,6 @@ export function parseCollectionPluginPins(
   return pins;
 }
 
-/**
- * CAN-10044 rule C4: the pins valid for `items` right now, by member key. A
- * stored envelope counts only when its hash is `contentHash` (so any write
- * that changed the raw without writing pins unpins it), each entry must be a
- * pinned GitHub `claude_plugin` ref the document lists, and entries that
- * disagree on one key give no pin.
- */
 export function collectionPluginPins(
   stored: unknown,
   contentHash: string,
@@ -288,7 +266,6 @@ export function collectionPluginPins(
   return valid;
 }
 
-/** Rule C4 over a stored raw document; one that can't be read has none. */
 export function storedCollectionPluginPins(
   stored: unknown,
   rawCollection: string,
@@ -304,7 +281,6 @@ export function storedCollectionPluginPins(
   return collectionPluginPins(stored, contentHash, items);
 }
 
-/** Whether two valid pin sets name the same commits. */
 export function sameCollectionPluginPins(
   a: ReadonlyMap<string, PinnedShareablePluginRef>,
   b: ReadonlyMap<string, PinnedShareablePluginRef>,
@@ -323,10 +299,6 @@ export function sameCollectionPluginPins(
   return true;
 }
 
-/**
- * CAN-10044 rule C6: a reader-2 document. Each pinned GitHub `claude_plugin`
- * member gains `revision`; everything else is the reader-1 document.
- */
 export function withCollectionPluginPins(
   document: SharedCollectionDocument,
   pins: ReadonlyMap<string, PinnedShareablePluginRef>,
@@ -423,13 +395,6 @@ export function serializeCanonicalCollection(
   return JSON.stringify(document, null, 2);
 }
 
-/**
- * The document a public link pins: the stored document with each linked
- * custom skill's current name and hash. The stored document records them as of
- * the last collection save, so a skill edited since then would otherwise leave
- * the public content hash unchanged. The stored bytes come back untouched when
- * nothing differs, or when they do not parse.
- */
 export function rawCollectionWithCurrentSkills(
   rawCollection: string,
   skills: ReadonlyArray<{

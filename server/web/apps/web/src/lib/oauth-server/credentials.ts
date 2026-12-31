@@ -1,11 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { hashApiKey } from '@/lib/api-keys';
 
-/**
- * Opaque hosted MCP credentials: a visible prefix plus 32 random bytes as
- * unpadded base64url (43 characters). Only the SHA-256 hex of the complete
- * value is stored. These are not `csk_` API keys or session tokens.
- */
 export const CREDENTIAL_PREFIXES = {
   access_token: 'camcp_at_',
   refresh_token: 'camcp_rt_',
@@ -18,9 +13,7 @@ const CREDENTIAL_RANDOM_BYTES = 32;
 const CREDENTIAL_BODY_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
 export type MintedCredential = {
-  /** The raw credential; return it once and never persist or log it. */
   value: string;
-  /** Lowercase SHA-256 hex64 of `value`, the only stored form. */
   hash: string;
 };
 
@@ -33,7 +26,6 @@ export function mintCredential(kind: CredentialKind): MintedCredential {
   return { value, hash: hashCredential(value) };
 }
 
-/** The kind of a well-formed credential, or null for anything else. */
 export function credentialKindOf(value: string): CredentialKind | null {
   for (const [kind, prefix] of Object.entries(CREDENTIAL_PREFIXES)) {
     if (

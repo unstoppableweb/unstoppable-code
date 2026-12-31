@@ -28,8 +28,6 @@ import {
   type RemoteReadTarget,
 } from './target';
 
-// Keep a full successful MCP result below 64 KiB even for maximally bounded
-// non-ASCII titles and statuses after JSON serialization.
 const MAX_RESULT_PAGE_ITEMS = 40;
 
 type PlanListInput = HostPlanListInput;
@@ -123,7 +121,6 @@ async function projectPlans(
   return { items, cut };
 }
 
-/** Shared plans listing core for the legacy and host-selected tools. */
 async function planList(
   input: PlanListInput,
   context: ServerAuthorizedToolContext,
@@ -165,7 +162,6 @@ async function planList(
           projectId: target.localWorkspaceId,
           worktreeId: worktreeLocalId,
         };
-        // `tracked-plans:list`, projected as the desktop's Portal list is.
         const read = await readDirectHost(
           () => openDirectSession(target.remote),
           (session) => session.host.listPlans(request),

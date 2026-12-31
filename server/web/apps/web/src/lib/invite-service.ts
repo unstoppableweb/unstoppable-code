@@ -27,11 +27,8 @@ import { isCanonicalUuid, isUuid } from '@/lib/uuid';
 import { findActiveUserByVerifiedEmail } from '@/lib/verified-email-user';
 
 export const INVITE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
-/** A reused invitation may enqueue at most one email per 24-hour window. */
 const INVITE_RESEND_COOLDOWN_MS = 24 * 60 * 60 * 1000;
-/** Allowed resends with less than one day remaining regain the full TTL. */
 export const INVITE_RESEND_MIN_REMAINING_MS = 24 * 60 * 60 * 1000;
-/** New invite emails allowed per sender and scope each hour. */
 const INVITE_EMAIL_RATE_LIMIT = 50;
 const INVITE_EMAIL_RATE_WINDOW_MS = 60 * 60 * 1000;
 
@@ -54,7 +51,6 @@ export type InviteDisplayStatus =
 
 export type InviteSeatPaymentState = 'READY' | 'PROCESSING' | 'FAILED';
 
-/** A PI-less seat-payment attempt can be safely re-driven after this lease. */
 export const INVITE_SEAT_PAYMENT_CLAIM_LEASE_MS = 5 * 60 * 1000;
 
 export interface InviteListItem {
@@ -64,17 +60,9 @@ export interface InviteListItem {
   organizationId: string | null;
   organizationName: string | null;
   organizationTeamName: string | null;
-  /** Granted org role for team-scoped invites; null for personal invites. */
   role: OrganizationRole | null;
-  /** Bound email for team invites; null for unbound personal invites. */
   invitedEmail: string | null;
-  /** Safe public readiness state; never exposes payment or account identifiers. */
   seatPaymentState: InviteSeatPaymentState;
-  /**
-   * True when the bound email already belonged to an ACTIVE Canopy user at
-   * creation time. This remains service-internal metadata for quota accounting;
-   * public route DTOs must omit it to avoid exposing account existence.
-   */
   invitedUserExists: boolean;
   redeemedByName: string | null;
   redeemedByEmail: string | null;
@@ -103,7 +91,6 @@ type InviteBrowserSafeFields = Omit<
 >;
 
 export type OrganizationInviteListItem = Omit<InviteBrowserSafeFields, 'id'> & {
-  /** Public invitation identifier, also used as the page cursor. */
   externalId: string;
 };
 
@@ -120,12 +107,7 @@ export type InviteLanderResult =
       organizationName: string | null;
       organizationTeamName: string | null;
       role: OrganizationRole | null;
-      /** Advisory membership only; redemption remains authoritative. */
       viewerIsMember: boolean;
-      /**
-       * Settings the inviting org will enforce on members, for the OAuth-style
-       * consent list. Empty ⇒ nothing enforced.
-       */
       enforcedSettings: CanopyOrgEnforcedSettings[];
     }
   | { state: 'invalid' };
@@ -134,7 +116,6 @@ export type InviteRedeemOutcome =
   | 'redeemed'
   | 'already-active'
   | 'not-eligible'
-  // The invite is bound to a different (or unverified) email than the redeemer.
   | 'wrong-email'
   | 'invalid';
 
@@ -164,9 +145,6 @@ function generateInviteCode(): string {
   return randomBytes(16).toString('base64url');
 }
 
-// Seat charges were removed with subscription tiers. A seat-payment state left
-// on an older invitation (`seatPaymentStatus`, the durable seat reservation) is
-// ignored: such an invitation is listed as ready and stays redeemable.
 const INVITE_SEAT_PAYMENT_STATE_READY: InviteSeatPaymentState = 'READY';
 
 function isUniqueConstraintError(error: unknown): boolean {
@@ -201,7 +179,6 @@ function toInviteBrowserSafeFields(
     organizationTeamName: invite.organizationTeam?.name ?? null,
     role: invite.role ?? null,
     invitedEmail: invite.invitedEmail ?? null,
-    // compat: kept on the wire for shipped clients; always ready.
     seatPaymentState: INVITE_SEAT_PAYMENT_STATE_READY,
     redeemedByName: invite.redeemedByUser?.name ?? null,
     redeemedByEmail: invite.redeemedByUser?.email ?? null,
@@ -248,11 +225,6 @@ export async function listInvitesForUser(user: {
     }),
   ]);
 
-  // The user-level allowance governs only unbound personal/referral invites.
-  // Organization membership is governed by organization authorization and seat
-  // billing instead; historical membership rows must not permanently exhaust a
-  // manager's personal allowance. Account state never affects either policy.
-  // Expired personal invites still consume quota until explicitly revoked.
   const consumed = invites.filter(
     (invite) => invite.organizationId === null && invite.status !== 'REVOKED',
   ).length;
@@ -270,12 +242,6 @@ export async function listInvitesForUser(user: {
   };
 }
 
-/**
- * Lists active, unexpired invitations for one explicit organization.
- * Membership and manager authorization are repeated here so callers cannot
- * bypass the organization-admin floor by invoking the service directly. Owners
- * see every creator; Admins see only their own invitations, including cursors.
- */
 export async function listOpenOrganizationInvites(
   user: { id: number },
   organizationExternalId: string,
@@ -374,40 +340,14 @@ function normalizeInviteEmail(value: unknown): string {
   return normalized;
 }
 
-/**
- * A created invitation plus whether this call actually INSERTED it.
- *
- * `createInvite` collapses duplicates: asked again for the same organization and
- * email it returns the caller's existing ACTIVE invitation instead of inserting a
- * new row. Billing needs to tell those apart — rolling back a charge must never
- * revoke an invitation an earlier request created and already paid for — and
- * inferring it from timestamps would mean comparing the app clock against the
- * database clock. So the create path reports it directly.
- */
 export interface CreateInviteResult {
   invite: InviteListItem;
-  /** True when this call inserted the row; false when it reused an existing one. */
   created: boolean;
-  /**
-   * True when an email side effect may run. Duplicate requests atomically claim
-   * one resend per cooldown window while the inviter row is locked.
-   */
   emailSendAllowed: boolean;
-  /** Validated public origin retained for deferred/recovery delivery. */
   emailDeliveryOrigin: string | null;
-  /**
-   * Private compare-and-set data for undoing an initial-send or resend claim if
-   * a downstream seat charge or email publication fails.
-   */
   resendReservation: InviteResendReservation | null;
-  /** Previous state used only by the billing orchestrator's fail-closed gate. */
   seatPaymentReservation: InviteSeatPaymentReservation | null;
-  /**
-   * True when a duplicate found an existing payment/publication flow that must
-   * retain ownership. The billing orchestrator must not start another charge.
-   */
   seatPaymentGatePreserved: boolean;
-  /** True when this request took over an abandoned PI-less payment attempt. */
   seatPaymentGateReclaimed: boolean;
 }
 
@@ -435,14 +375,11 @@ export interface InviteSeatPaymentReservation {
 }
 
 export interface CreateInviteOptions {
-  /** MCP keyed creates: a caller-chosen invitation ID for receipt recovery. */
   externalId?: string;
-  /** Runs after org authorization and before any invite-row mutation. */
   onOrganizationTransaction?: (
     tx: Prisma.TransactionClient,
     organizationId: number,
   ) => Promise<void>;
-  /** Settles an MCP receipt in the transaction that creates or reuses the invite. */
   onCommit?: (
     tx: Prisma.TransactionClient,
     resource: { kind: 'organization_invitation'; externalId: string },
@@ -452,9 +389,7 @@ export interface CreateInviteOptions {
       emailClaimedAt: Date | null;
     },
   ) => Promise<void>;
-  /** Persist the org invite unredeemable before the Stripe request begins. */
   seatPaymentGate?: boolean;
-  /** Trusted, supported public origin; null permanently suppresses delivery. */
   emailDeliveryOrigin?: string | null;
 }
 
@@ -466,11 +401,6 @@ export interface CreateInviteInput {
   createdIp?: string | null;
 }
 
-/**
- * Create an invitation, reporting whether the row was inserted or reused. Prefer
- * this over {@link createInvite} when the caller has a side effect that must only
- * apply to a genuinely new invitation.
- */
 export async function createInviteDetailed(
   user: { id: number },
   input: CreateInviteInput,
@@ -497,8 +427,6 @@ export async function createInviteDetailed(
     );
   }
 
-  // Personal invites stay unbound: ignore any team/role/email passthrough so
-  // the code remains freely shareable.
   let teamExternalId: string | null = null;
   let invitedEmail: string | null = null;
   let invitedRole: OrganizationRole | null = null;
@@ -508,7 +436,6 @@ export async function createInviteDetailed(
       throw new InviteServiceError(400, 'Organization not found');
     }
 
-    // Team-scoped invites are email-bound + role-bound.
     invitedEmail = normalizeInviteEmail(input.email);
     invitedRole = input.role ?? 'MEMBER';
     if (!isOrganizationRole(invitedRole) || invitedRole === 'OWNER') {
@@ -524,9 +451,6 @@ export async function createInviteDetailed(
     }
   }
 
-  // Detect whether the invitee already has an account for incoming-invitation
-  // mechanics only. Public responses and quota behavior must not branch on this
-  // value, or the create/list endpoints become account-existence oracles.
   let invitedUserExists = false;
   let invitedUserId: number | null = null;
   if (organizationExternalId !== null && invitedEmail !== null) {
@@ -535,8 +459,6 @@ export async function createInviteDetailed(
     invitedUserId = existingUser?.id ?? null;
   }
 
-  // Set by `runCreate` when it reused an existing ACTIVE invitation instead of
-  // inserting one. Assigned inside the transaction and read after it commits.
   let reusedExisting = false;
   let emailSendAllowed = true;
   let resendReservation: InviteResendReservation | null = null;
@@ -553,8 +475,6 @@ export async function createInviteDetailed(
     seatPaymentGatePreserved = false;
     seatPaymentGateReclaimed = false;
     return prisma.$transaction(async (tx) => {
-      // Touch the inviter row first so concurrent creates for the same user
-      // serialize on the row lock and cannot both pass the quota check.
       const lockedUser = await tx.user.update({
         where: { id: user.id },
         data: { updatedAt: now },
@@ -583,8 +503,6 @@ export async function createInviteDetailed(
           );
         }
 
-        // Team-scoped invites require manage-members authority (ADMIN+), not
-        // just membership.
         if (!canManageMembers(membership.role)) {
           throw new InviteServiceError(
             403,
@@ -592,7 +510,6 @@ export async function createInviteDetailed(
           );
         }
 
-        // MEMBER represents the new non-owner membership created by an invite.
         if (
           invitedRole === null ||
           !canAssignRole(membership.role, 'MEMBER', invitedRole)
@@ -605,9 +522,6 @@ export async function createInviteDetailed(
 
         organizationInternalId = membership.organization.id;
 
-        // A current member cannot use another join invitation. Keep this check
-        // behind the inviter's manage-members authorization so it does not
-        // become an organization-membership oracle for unauthorized callers.
         if (invitedUserId !== null) {
           const existingTargetMembership = await tx.organizationUser.findUnique(
             {
@@ -646,9 +560,6 @@ export async function createInviteDetailed(
           await options.onOrganizationTransaction?.(tx, organizationInternalId);
         }
 
-        // Collapse duplicates: if an ACTIVE, non-expired invite for the same org
-        // + email already exists, return it rather than minting another. This
-        // keeps the invitee's dashboard from accumulating duplicate cards.
         const existingActive = await tx.userInvite.findFirst({
           where: {
             createdByUserId: user.id,
@@ -690,10 +601,6 @@ export async function createInviteDetailed(
               existingActive.seatEmailDeliveryStatus === 'PENDING' ||
               existingActive.seatEmailDeliveryStatus === 'PUBLISHING');
           if (hasInFlightSeatPaymentOrDelivery) {
-            // `emailQueuedAt` deliberately remains null until the deferred
-            // publisher succeeds, so it cannot by itself distinguish a fresh
-            // resend from work already owned by Stripe/the recovery sweep.
-            // Preserve every claim identifier and let that owner converge.
             emailSendAllowed = false;
             seatPaymentGatePreserved = true;
             await options.onCommit?.(
@@ -760,11 +667,6 @@ export async function createInviteDetailed(
             };
           }
 
-          // The inviter row lock serializes requests from this manager, so
-          // setting `emailQueuedAt` atomically reserves the resend before the
-          // route publishes. The route retains it after success and restores
-          // its prior value after failure, so unrelated row updates never
-          // consume the delivery cooldown.
           if (
             emailSendAllowed ||
             accountStateChanged ||
@@ -858,12 +760,6 @@ export async function createInviteDetailed(
         }
       }
 
-      // New distinct-recipient organization invitations can publish external
-      // email, including when billing is disabled or no incremental seat charge
-      // is owed. The inviter row lock above serializes this durable ledger count
-      // with row creation, so concurrent requests cannot all pass at the edge.
-      // Active duplicate resends returned above retain their per-address 24-hour
-      // cooldown and do not consume another distinct-recipient slot.
       if (organizationInternalId !== null) {
         const recentOrganizationInvites = await tx.userInvite.count({
           where: {
@@ -882,9 +778,6 @@ export async function createInviteDetailed(
         }
       }
 
-      // Organization membership invitations use organization authorization and
-      // seat billing, not the user's lifetime personal/referral allowance.
-      // Apply that allowance only when inserting a new unbound personal invite.
       if (organizationExternalId === null) {
         const consumed = await tx.userInvite.count({
           where: {
@@ -913,8 +806,6 @@ export async function createInviteDetailed(
           invitedEmail,
           forExistingUser: invitedUserExists,
           createdByIp: input.createdIp ?? null,
-          // Successful publication owns `emailQueuedAt`; before Pub/Sub
-          // acknowledges, plain organization sends use a reclaimable lease.
           emailQueuedAt: null,
           ...(organizationInternalId !== null &&
           options.emailDeliveryOrigin !== undefined
@@ -1000,7 +891,6 @@ export async function createInviteDetailed(
     invite = await runCreate(generateInviteCode());
   } catch (error) {
     if (isUniqueConstraintError(error) && options.externalId === undefined) {
-      // Astronomically unlikely code collision — retry once with a new code.
       invite = await runCreate(generateInviteCode());
     } else {
       throw error;
@@ -1022,11 +912,6 @@ export async function createInviteDetailed(
   };
 }
 
-/**
- * Undo a resend claim only if the same ACTIVE row still carries its reserved
- * email-queue timestamp. A redemption, revocation, or newer send wins the
- * compare-and-set and is never overwritten by a late failure rollback.
- */
 export async function restoreInviteResendReservation(
   user: { id: number },
   reservation: InviteResendReservation,
@@ -1051,7 +936,6 @@ export async function restoreInviteResendReservation(
   return result.count === 1;
 }
 
-/** Record Pub/Sub acknowledgement only while this request still owns the lease. */
 export async function completeInviteEmailPublication(
   user: { id: number },
   reservation: InviteResendReservation,
@@ -1074,10 +958,6 @@ export async function completeInviteEmailPublication(
   return result.count === 1;
 }
 
-/**
- * Create an invitation. Thin wrapper over {@link createInviteDetailed} for
- * callers that do not care whether the row was inserted or reused.
- */
 export async function createInvite(
   user: { id: number },
   input: CreateInviteInput,
@@ -1094,8 +974,6 @@ export async function revokeInvite(
     throw new InviteServiceError(404, 'Invite not found');
   }
 
-  // A single conditional update covers not-found, not-owner, and
-  // already-terminal states without leaking which one applied.
   const result = await prisma.userInvite.updateMany({
     where: {
       externalId: inviteId,
@@ -1113,7 +991,6 @@ export async function revokeInvite(
   }
 }
 
-/** Revoke an open invitation through the live organization manager boundary. */
 export async function revokeOrganizationInvite(
   user: { id: number },
   organizationExternalId: string,
@@ -1138,8 +1015,6 @@ export async function revokeOrganizationInvite(
   }
 
   const now = new Date();
-  // The creator restriction also applies to revoked replay. Never consult the
-  // creator's current membership: Owners must retain cleanup after they leave.
   const invitationScope = {
     externalId: inviteExternalId,
     organization: {
@@ -1176,8 +1051,6 @@ async function resolveInviteViewerMembership(
   email: string,
   organizationId: number,
 ): Promise<boolean> {
-  // Use the trusted session email verbatim, matching the accept route's user
-  // lookup. The caller must never supply viewer identity from query parameters.
   const user = await prisma.user.findUnique({
     where: { email },
     select: { id: true },
@@ -1234,9 +1107,6 @@ export async function getInviteForLander(
       )
     : null;
 
-  // Intentionally does NOT return invitedEmail: the lander is shown to a
-  // stranger and must not leak who the invite was bound to. A mismatch surfaces
-  // only at redemption via the `wrong-email` outcome.
   return {
     state: 'valid',
     inviterName: invite.createdByUser.name,
@@ -1251,10 +1121,6 @@ export async function getInviteForLander(
 
 type InviteTransactionClient = Prisma.TransactionClient;
 
-/**
- * Join a user to an org (and optional sub-team) from a redeemed invite. Uses
- * skipDuplicates so a re-run is idempotent and never throws on existing rows.
- */
 async function joinOrganizationFromInvite(
   tx: InviteTransactionClient,
   params: {
@@ -1318,36 +1184,11 @@ interface ExistingUserInviteForJoin {
   role: OrganizationRole | null;
 }
 
-/**
- * A policy the caller enforces on the target org INSIDE the claim transaction,
- * immediately before membership is written. Throwing aborts the transaction, so
- * the invite is not consumed and nobody joins.
- *
- * This exists because a pre-transaction check is a check-then-write race: an org
- * can lapse between the route's gate and the commit, and "no grace period"
- * (CAN-2311) has to mean the commit, not the check. Injected as a callback so
- * this module still takes no dependency on billing, and given the transaction
- * client so the policy reads the same snapshot the write lands in rather than
- * taking a second pooled connection while this transaction holds one.
- */
 export type InviteOrgJoinAuthorizer = (
   orgExternalId: string,
   client: Prisma.TransactionClient,
 ) => Promise<void>;
 
-/**
- * Resolve the org's external id inside the transaction and hand it to the
- * caller's policy. No-ops when no authorizer was supplied, or when the org row
- * cannot be read (the join below would fail on the same row anyway).
- */
-/**
- * Whether the user is already in the invite's org, so the caller can skip the
- * org policy for a redemption that would write nothing.
- *
- * The gate exists to stop an org GAINING a member. An existing member clicking
- * a stale link takes the `already-active` path either way, and refusing them
- * would report "your organization is on hold" in response to a no-op.
- */
 async function isAlreadyOrgMember(
   tx: Prisma.TransactionClient,
   organizationId: number,
@@ -1375,18 +1216,6 @@ async function authorizeOrgJoinInTransaction(
   if (authorize) await authorize(org.externalId, tx);
 }
 
-/**
- * Claim a team invite for an already-active user and join them to the org (and
- * optional sub-team). Shared by code redemption (`redeemInvite`) and dashboard
- * acceptance (`acceptIncomingInvite`) so the single-use claim + join lives in
- * one place. Personal (org-less) invites are a no-op for active users.
- *
- * The conditional `updateMany` (ACTIVE → REDEEMED with an expiry guard) is the
- * single-use guarantee: only one caller wins the flip, and it deliberately does
- * NOT set `redeemedByUserId` (uniquely constrained; an existing user already
- * redeemed their account-creating invite — email binding is the single-use
- * guard for team invites).
- */
 async function claimAndJoinExistingActiveUser(
   tx: ExistingUserClaimClient,
   params: {
@@ -1432,13 +1261,6 @@ async function claimAndJoinExistingActiveUser(
   return 'redeemed';
 }
 
-/**
- * The full set of verified email addresses a user provably owns, lowercased:
- * their primary email (only when verified) unioned with every captured
- * `UserVerifiedEmail` row (secondary GitHub addresses, etc.). Invite matching
- * uses set membership so an invite bound to ANY owned verified address links,
- * not just the single primary email on the User row.
- */
 export async function getVerifiedEmailsForUser(user: {
   id: number;
   email: string;
@@ -1470,7 +1292,6 @@ export async function redeemInvite(input: {
   redeemedByIp?: string | null;
   authorizeOrgJoin?: InviteOrgJoinAuthorizer;
 }): Promise<InviteRedeemOutcome> {
-  // Never resurrect deactivated users.
   if (input.user.status === 'INACTIVE') {
     return 'not-eligible';
   }
@@ -1479,8 +1300,6 @@ export async function redeemInvite(input: {
     return 'invalid';
   }
 
-  // The user's verified-email set is independent of the invite, so compute it
-  // once outside the claim transaction. Membership is the authorization check.
   const verifiedEmails = await getVerifiedEmailsForUser(input.user);
 
   const outcome: InviteRedeemOutcome = await prisma.$transaction(async (tx) => {
@@ -1492,10 +1311,6 @@ export async function redeemInvite(input: {
       return 'invalid';
     }
 
-    // Email binding is an authorization check performed BEFORE consuming the
-    // code, so a mismatched user can never burn someone else's bound invite.
-    // The bound address must be one of the user's verified emails. The same
-    // predicate gates closed sign-up (`lib/invites/invite-usability.ts`).
     const now = new Date();
     const usability = inviteUsability(invite, verifiedEmails, now);
     if (usability === 'wrong-email') {
@@ -1504,9 +1319,6 @@ export async function redeemInvite(input: {
 
     const inviteRole: OrganizationRole = invite.role ?? 'MEMBER';
 
-    // Existing-active-user branch: an invite is only useful to them if it adds
-    // them to a new org. Personal invites are a no-op (already-active). Shares
-    // the claim + join logic with dashboard acceptance.
     if (input.user.status === 'ACTIVE') {
       if (
         invite.organizationId !== null &&
@@ -1525,12 +1337,9 @@ export async function redeemInvite(input: {
       });
     }
 
-    // PENDING account-activation branch.
     if (usability === 'unusable') {
       return 'invalid';
     }
-    // The conditional update is the single-use guarantee: only one redeemer
-    // can flip ACTIVE → REDEEMED, and expiry/revocation lose the race here.
     const claim = await tx.userInvite.updateMany({
       where: {
         id: invite.id,
@@ -1550,8 +1359,6 @@ export async function redeemInvite(input: {
       return 'invalid';
     }
 
-    // Second ban-evasion backstop: if the user's status changed mid-flight,
-    // throwing rolls back the claim above.
     const activation = await tx.user.updateMany({
       where: { id: input.user.id, status: 'PENDING' },
       data: {
@@ -1565,9 +1372,6 @@ export async function redeemInvite(input: {
     }
 
     if (invite.organizationId !== null) {
-      // Immediately before the write, so the policy and the membership row are
-      // decided together. Account activation that joins an org is a different
-      // write from the ACTIVE claim above but asks the same question.
       await authorizeOrgJoinInTransaction(
         tx,
         invite.organizationId,
@@ -1588,18 +1392,11 @@ export async function redeemInvite(input: {
   return outcome;
 }
 
-/**
- * List the pending team invitations the given user can accept from their
- * dashboard: team-scoped, ACTIVE, non-expired invites bound to their verified
- * email for an org they are not already a member of.
- */
 export async function listIncomingInvitesForUser(user: {
   id: number;
   email: string;
   emailVerified: boolean;
 }): Promise<IncomingTeamInvitation[]> {
-  // Surface invites bound to any address the user provably owns. With no
-  // verified emails there is nothing trustworthy to match, so return early.
   const verifiedEmails = await getVerifiedEmailsForUser(user);
   if (verifiedEmails.size === 0) {
     return [];
@@ -1638,16 +1435,11 @@ export async function listIncomingInvitesForUser(user: {
     memberships.map((membership) => membership.organizationId),
   );
 
-  // Skip invites whose org was deleted (column nulled) or that the user has
-  // since joined another way, so the dashboard never offers a dead action.
   const liveInvites = invites.filter(
     (invite) =>
       invite.organization !== null && !memberOrgIds.has(invite.organization.id),
   );
 
-  // Coverage for every remaining org in ONE concurrent, de-duplicated batch.
-  // `resolveEnforcementCoverageForOrg` is a heavy uncached billing read, so
-  // awaiting it per invite turned a dashboard load into an N+1.
   const coverageByOrg = await resolveEnforcementCoverageForOrgs(
     liveInvites.flatMap((invite) =>
       invite.organization ? [invite.organization.externalId] : [],
@@ -1680,22 +1472,6 @@ export async function listIncomingInvitesForUser(user: {
   return result;
 }
 
-/**
- * The org an invitation would add this user to, but only when they could
- * actually claim it right now — ACTIVE, unexpired, org-bound, and bound to one
- * of THIS user's verified emails. Returns `null` in every other case.
- *
- * Exists so a caller that must apply a policy to the target org (CAN-2311's
- * billing gate, in the invitations route) can resolve that org WITHOUT this
- * module taking a dependency on billing — the dependency runs one way only.
- *
- * It deliberately mirrors {@link acceptIncomingInvite}'s own authorization
- * predicate rather than a looser one: a caller that turns a non-null result into
- * an error must not be able to surface that error to someone who could not have
- * accepted anyway. This is a pre-check, not the enforcement boundary —
- * `acceptIncomingInvite` re-validates everything inside its claim transaction,
- * so a race here can only cost a redundant check, never a skipped one.
- */
 export async function resolveClaimableInviteOrgExternalId(
   user: { id: number; email: string; emailVerified: boolean },
   inviteExternalId: string,
@@ -1725,13 +1501,6 @@ export async function resolveClaimableInviteOrgExternalId(
     return null;
   }
 
-  // Already a member ⇒ no org to gate. Accepting is a no-op for an existing
-  // member (the claim transaction skips the join), and the caller applies a
-  // billing gate to whatever this returns — so returning the org here would
-  // announce "your organization is on hold" in response to an action that
-  // writes nothing either way. That is exactly the disclosure the in-transaction
-  // check deliberately avoids for existing members; the pre-check has to match
-  // it or the two disagree.
   if (await isExistingOrgMember(user.id, invite.organizationId)) {
     return null;
   }
@@ -1739,7 +1508,6 @@ export async function resolveClaimableInviteOrgExternalId(
   return invite.organization.externalId;
 }
 
-/** Whether `userId` already belongs to `organizationId` (internal numeric id). */
 async function isExistingOrgMember(
   userId: number,
   organizationId: number,
@@ -1751,36 +1519,8 @@ async function isExistingOrgMember(
   return existing !== null;
 }
 
-/**
- * The org an invite CODE would add its redeemer to, or `null` when the code is
- * invalid, revoked, declined, expired, or personal (org-less). A lookup without
- * a user is landing-only: it may resolve a terminal or expired invite so the
- * accept route can send an existing member back to the organization after
- * `redeemInvite` confirms the `already-active` outcome.
- *
- * The code-keyed sibling of {@link resolveClaimableInviteOrgExternalId}. Both
- * exist so a caller applying a policy to the target org can resolve it without
- * this module depending on billing, and both entrypoints into membership
- * (dashboard acceptance and link redemption) need one, or the policy is only
- * half applied.
- *
- * Deliberately does NOT re-check the email binding: unlike the dashboard path
- * this also serves PENDING account activation, where the binding is evaluated
- * inside {@link redeemInvite}'s claim transaction. Holding the code is the
- * entry condition here, and codes are unguessable single-use secrets, so
- * returning the org to a code-holder discloses nothing they could not learn by
- * redeeming it.
- */
 export async function resolveRedeemableInviteOrgExternalId(
   code: string,
-  /**
-   * The redeemer, when known. Supplied so an EXISTING member resolves to `null`
-   * — redemption writes nothing for them, so a caller gating on this result
-   * would refuse a no-op and announce the org is on hold for no reason. Matches
-   * the same skip the authoritative in-transaction check already makes. Omitted
-   * by callers with no session yet (the redeemer may still be signing up), where
-   * there is no membership to check.
-   */
   user?: { id: number },
 ): Promise<string | null> {
   if (!isValidInviteCode(code)) {
@@ -1815,11 +1555,6 @@ export async function resolveRedeemableInviteOrgExternalId(
   return invite.organization.externalId;
 }
 
-/**
- * Accept a pending team invitation by its externalId. Re-validates the email
- * binding (verified email must match the bound invite email) before any
- * mutation, then reuses the shared existing-user claim + join logic.
- */
 export async function acceptIncomingInvite(
   user: { id: number; email: string; emailVerified: boolean },
   inviteExternalId: string,
@@ -1829,8 +1564,6 @@ export async function acceptIncomingInvite(
     throw new InviteServiceError(404, 'Invitation not found');
   }
 
-  // The user's verified-email set is independent of the invite; compute it once
-  // before the claim transaction. Membership is the authorization check.
   const verifiedEmails = await getVerifiedEmailsForUser(user);
 
   const outcome = await prisma.$transaction(async (tx) => {
@@ -1838,8 +1571,6 @@ export async function acceptIncomingInvite(
       where: { externalId: inviteExternalId },
     });
 
-    // Only pending team invites are acceptable from the dashboard; anything
-    // terminal, expired, or org-less collapses to a generic not-found.
     if (
       !invite ||
       invite.status !== 'ACTIVE' ||
@@ -1849,9 +1580,6 @@ export async function acceptIncomingInvite(
       return 'invalid';
     }
 
-    // Email binding authorization happens BEFORE the mutation so a mismatched
-    // or unverified user can never join via someone else's bound invite. The
-    // bound address must be one of the user's verified emails.
     if (
       invite.invitedEmail === null ||
       !verifiedEmails.has(invite.invitedEmail.toLowerCase())
@@ -1859,13 +1587,6 @@ export async function acceptIncomingInvite(
       return 'wrong-email';
     }
 
-    // Policy on the target org, evaluated on THIS transaction immediately
-    // before membership is written. A throw aborts the transaction, so a lapse
-    // landing between the route's pre-check and this point consumes nothing and
-    // adds nobody.
-    //
-    // Skipped for an existing member: that redemption writes nothing, and
-    // refusing it would announce the org is on hold in response to a no-op.
     if (!(await isAlreadyOrgMember(tx, invite.organizationId, user.id))) {
       await authorizeOrgJoinInTransaction(
         tx,
@@ -1890,15 +1611,8 @@ export async function acceptIncomingInvite(
   if (outcome === 'invalid') {
     throw new InviteServiceError(404, 'Invitation not found');
   }
-  // 'redeemed' and 'already-active' both mean the user is now in the org.
 }
 
-/**
- * Decline a pending team invitation by its externalId. A single conditional
- * update enforces the email binding and the ACTIVE → DECLINED transition
- * together: a mismatched email or terminal invite simply matches no row. No org
- * membership is ever written.
- */
 export async function declineIncomingInvite(
   user: { id: number; email: string; emailVerified: boolean },
   inviteExternalId: string,

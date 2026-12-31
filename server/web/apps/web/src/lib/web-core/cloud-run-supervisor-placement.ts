@@ -1,22 +1,3 @@
-// ---------------------------------------------------------------------------
-// Where a cloud run's sandboxes are billed, and their size (CAN-6619 part 2,
-// plan CP-19).
-//
-// A run's sandboxes are billed to its person: the principal that started it
-// (`initiatorId`, `user:<externalId>`), whose Canopy cloud account holds a
-// Core context account and billing profile (`ensureAccount`), as a cloud
-// chat's sandbox is. An organization's run is billed the same way: no
-// organization holds a Core account of its own yet. A run without a person
-// (an automation without one, a deleted user) gets no sandbox and fails
-// with `sandbox_refused`.
-//
-// The size is the one the start recorded (`sandbox.vcpus`, CAN-6325); a run
-// that recorded none takes Core's default for its scope. Where the run
-// executes is the place its start pinned (`location`, CAN-6672); a run that
-// recorded none is global, and one whose place can't be read gets no
-// sandbox, like a run without a person.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { z } from 'zod';
 import { PIPELINE_SANDBOX_VCPU_SIZES } from '@canopy/pipeline-interop/sandbox-size';
@@ -43,7 +24,6 @@ const RecordedLocationSchema = z.object({
   location: CloudRunLocationSchema.optional(),
 });
 
-/** Core's sizes, which the recorded one is one of. */
 function coreVcpusOf(vcpus: number | undefined): 1 | 2 | 4 | 8 | null {
   switch (vcpus) {
     case 1:
@@ -88,10 +68,6 @@ export const PRISMA_CLOUD_RUN_PLACEMENT_SOURCE: CloudRunPlacementSource = {
   accountOf: ensureAccount,
 };
 
-/**
- * The run's placement, cached per run: a person's account ids never change
- * once settled.
- */
 export function cloudRunPlacements(
   source: CloudRunPlacementSource = PRISMA_CLOUD_RUN_PLACEMENT_SOURCE,
 ): (operationId: string) => Promise<CloudRunPlacement | null> {

@@ -885,9 +885,6 @@ async function inspectSafety(
     window.lowerUpdatedAtExclusive,
     window.upperUpdatedAtInclusive,
   ];
-  // A pg.Client is intentionally single-connection so the advisory lock and
-  // transactions share one session. Keep its queries sequential; concurrent
-  // client.query calls are deprecated by pg and are not independent anyway.
   const lateChanges = await client.query<SafetyIssueRow>(
     LATE_CHANGE_SQL,
     parameters,

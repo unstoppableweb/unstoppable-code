@@ -1,25 +1,3 @@
-// ---------------------------------------------------------------------------
-// Web core file writes (CAN-4159 part 2a): `worker.filesystem.file.write`,
-// `.directory.create`, `.entry.delete` and `.entry.move` on a cloud chat's
-// sandbox.
-//
-// A write names its chat by `scope.chatId` and runs as the REST Files
-// mutations do: the caller's chat resolved for mutation, the Core call made
-// under the worktree's execution claim. A write wakes the sandbox only when
-// it asks to (`wake`, CAN-6114), as `POST files/ops?wake=true` does: the wake
-// proof, the chat resolved for `wake`, the work owner and spend gate, then
-// Core asked to wake. Only a create-only `file.write` takes `wake`: REST's
-// save never wakes. A sleeping sandbox otherwise answers the reads'
-// `sandbox_sleeping` refusal. Each write runs once per idempotency key
-// (`withIdempotency`).
-// Options Core cannot honour (trash, increment, overwrite on move,
-// executable, artifact sources) answer
-// `capability_unavailable` naming the option, before anything is written.
-// `directory.create` requires a live client lease, as its catalog page says.
-// `fileRootId` names a root of the chat's catalog (`files.ts`, CAN-5484); the
-// adapter maps each root-relative path to the workspace path Core takes.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
@@ -63,7 +41,6 @@ import {
 } from '@/lib/web-core/operations';
 import { requireWakeProof } from '@/lib/web-core/wake-proof';
 
-/** Core's decoded write cap (`MAX_FILE_WRITE_BYTES`), checked before sending. */
 const MAX_WRITE_BYTES = 3 * 1024 * 1024;
 
 const DEFS = composeCanopyInstructionRegistries(
@@ -76,18 +53,11 @@ type Namespace =
   | 'worker.filesystem.directory'
   | 'worker.filesystem.entry';
 
-/** A root-relative path in the root of the chat's catalog `fileRootId` names. */
 export interface WebCoreSandboxPath {
   readonly fileRootId: string;
   readonly path: string;
 }
 
-/** One sandbox mutation, as the adapter runs it under the execution claim. */
-/**
- * `deadlineAt` (from `_meta`) is checked right before each Core mutation;
- * `wake` resolves the chat to wake it, past the spend gate. A write, delete
- * or move with `expectedMtimeMs` is conditional (a move's on its source).
- */
 export type WebCoreSandboxMutation = {
   readonly deadlineAt?: string;
   readonly wake?: boolean;
@@ -127,11 +97,9 @@ export type WebCoreSandboxMutationOutcome =
   | {
       readonly kind: 'mkdir';
       readonly mtimeMs: number;
-      /** Root-relative, outermost first. */
       readonly createdParentPaths: readonly string[];
     }
   | { readonly kind: 'delete' }
-  /** `size` is null for a directory. */
   | {
       readonly kind: 'move';
       readonly size: number | null;
@@ -139,7 +107,6 @@ export type WebCoreSandboxMutationOutcome =
     };
 
 export interface WebCoreSandboxWrites {
-  /** Resolves the caller's chat for mutation and runs `mutation` on it. */
   mutate(
     userId: number,
     chatId: string,
@@ -158,7 +125,6 @@ function revisionConflict(namespace: Namespace): WebCoreError {
   });
 }
 
-/** Core's expected size and mtime for a `version()` token; none for null. */
 function expectedVersion(
   namespace: Namespace,
   token: string | null,
@@ -167,7 +133,6 @@ function expectedVersion(
   const match = /^(\d+):(\d+)$/.exec(token);
   const size = Number(match?.[1]);
   const mtimeMs = Number(match?.[2]);
-  // A token this core never minted names no version it can compare.
   if (!Number.isSafeInteger(size) || !Number.isSafeInteger(mtimeMs))
     throw revisionConflict(namespace);
   return { expectedSize: size, expectedMtimeMs: mtimeMs };
@@ -191,7 +156,6 @@ function scopedChat(
   return scope.chatId;
 }
 
-/** A REST failure as the catalog's typed error; anything else is internal. */
 function failed(
   namespace: Namespace,
   failure: CloudSessionFailure,
@@ -201,11 +165,8 @@ function failed(
   const code = typeof error === 'string' ? undefined : error.code;
   const details = typeof error === 'string' ? undefined : error.details;
   const directory = namespace === 'worker.filesystem.directory';
-  // The spend gate refused the wake.
   if (failure.status === 402 && typeof error !== 'string')
     throw wakeUnfunded(namespace, error, { code: !directory });
-  // Not awake, as for the reads: a stopping sandbox wakes; an expired or
-  // failed one waits for a turn to restart it.
   if (isCloudSandboxNotAwakeCode(code))
     throw sandboxSleeping(
       namespace,
@@ -214,7 +175,6 @@ function failed(
           typeof details === 'object' &&
           details !== null &&
           Reflect.get(details, 'wakeAllowed') === true),
-      // directory.create's catalog codes have no invalidState.
       { code: !directory, cloudCode: code },
     );
   if (code === 'PATH_OUTSIDE_WORKSPACE')
@@ -233,12 +193,10 @@ function failed(
     });
   if (code === 'DESTINATION_EXISTS')
     throw refuse('already_exists', 'The destination already exists.');
-  // Only mkdir answers it: Core's cap on recursive levels.
   if (code === 'PATH_TOO_DEEP')
     throw refuse('invalid_argument', 'The path is too deep to create.', {
       code: 'worker.filesystem.path.invalid',
     });
-  // Only mkdir answers it: Core's walk met a level that resolves elsewhere.
   if (code === 'SYMLINK_READ_NOT_SUPPORTED' && directory)
     throw refuse('invalid_argument', 'The path goes through a symbolic link.', {
       code: 'worker.filesystem.symlink.rejected',
@@ -251,7 +209,6 @@ function failed(
     });
   if (code === 'PATH_IS_DIRECTORY' || code === 'DIRECTORY_REQUIRES_RECURSIVE')
     throw invalidState(namespace, 'The path is a directory.');
-  // 403: the chat's owner left the project's organization (REG-3091).
   if (failure.status === 404 || failure.status === 403)
     throw notFound(namespace);
   if (failure.status === 409)
@@ -262,13 +219,10 @@ function failed(
       'The request deadline passed before the write started.',
       { retry: { kind: 'same_idempotency_key' } },
     );
-  // Rejected before it ran: the same key runs it once.
   if (failure.status === 429)
     throw refuse('unavailable', 'The chat sandbox is busy.', {
       retry: { kind: 'same_idempotency_key' },
     });
-  // A 5xx or a timeout may have applied the write, and only successes are
-  // replayed: the caller re-reads the path before deciding to write again.
   if (failure.status >= 500)
     throw refuse('unavailable', 'The write may or may not have applied.', {
       retry: {
@@ -276,14 +230,12 @@ function failed(
         resource: 'worker.filesystem.directory.list',
       },
     });
-  // Typed, so the dispatcher answers this call instead of failing the POST.
   throw refuse(
     'internal',
     `Unexpected cloud files failure (${failure.status}).`,
   );
 }
 
-/** Whether a root-relative path leaves its root. */
 function leavesRoot(relativePath: string): boolean {
   return (
     relativePath === '..' ||
@@ -292,7 +244,6 @@ function leavesRoot(relativePath: string): boolean {
   );
 }
 
-/** A path at, inside or containing another root. */
 function rootExcluded(): WebCoreError {
   return refuse(
     'failed_precondition',
@@ -323,7 +274,6 @@ function invalidState(namespace: Namespace, message: string): WebCoreError {
   });
 }
 
-/** Whether a write wakes; checked before anything is resolved, as REST checks it first. */
 function waking(
   session: WebCoreSession,
   params: { readonly wake?: boolean },
@@ -333,7 +283,6 @@ function waking(
   return true;
 }
 
-/** Runs the mutation once per key; trace metadata is not part of the call. */
 async function once<Result extends ZodType>(
   session: WebCoreSession,
   name: keyof typeof DEFS,
@@ -349,7 +298,6 @@ async function once<Result extends ZodType>(
   },
   run: () => Promise<z.output<Result>>,
 ): Promise<z.output<Result>> {
-  // Loaded lazily: the record store brings the persistence layer.
   const { withIdempotency } = await import('@/lib/web-core/idempotency');
   const { deadlineAt } = _meta;
   return withIdempotency(
@@ -357,8 +305,6 @@ async function once<Result extends ZodType>(
     { name, result: definition.result },
     _meta.idempotencyKey,
     params,
-    // Checked once the key is ours: a call that waited out its deadline
-    // behind another claim never starts its effect.
     () => {
       if (deadlineAt !== undefined && Date.parse(deadlineAt) <= Date.now())
         throw refuse(
@@ -399,7 +345,6 @@ async function fileWrite(
 ): Promise<WorkerFilesystemFileWriteResult> {
   const namespace = 'worker.filesystem.file';
   const chatId = scopedChat(session, params.scope);
-  // Only a create-only write takes `wake`.
   const wake = params.createOnly && waking(session, params);
   if (!isSafePortableRelativePath(params.relativePath))
     throw notFound(namespace);
@@ -407,7 +352,6 @@ async function fileWrite(
   if (params.sourceArtifactId != null) throw unsupported('sourceArtifactId');
   if (params.content == null)
     throw refuse('invalid_argument', 'A write needs content.');
-  // Content is text: binary sources arrive through `sourceArtifactId`.
   const bytes = Buffer.from(params.content, 'utf8');
   if (bytes.length > MAX_WRITE_BYTES)
     throw refuse('resource_exhausted', 'The file is too large to write.', {
@@ -439,7 +383,6 @@ async function fileWrite(
       );
       if (outcome.kind !== 'write')
         throw new Error('The sandbox answered another mutation.');
-      // Core's create-only contract, enforced: an update is not a create.
       if (params.createOnly && !outcome.created)
         throw refuse('already_exists', 'The file already exists.');
       return {
@@ -490,7 +433,6 @@ async function directoryCreate(
         fileRootId: params.fileRootId,
         relativePath: params.relativePath,
         createdParentPaths: [...outcome.createdParentPaths],
-        // A directory has no size; the version is only an opaque token.
         version: version(0, outcome.mtimeMs),
       };
     },
@@ -529,7 +471,6 @@ async function entryDelete(
         },
         { deadlineAt: params._meta.deadlineAt, wake },
       );
-      // shortcut: Core reports no count, so a recursive delete counts its root only; report Core's count when it returns one.
       return {
         deleted: true,
         deletedEntryCount: 1,
@@ -596,7 +537,6 @@ async function entryMove(
   );
 }
 
-/** The handlers by operation, for tests; the dispatcher uses the map below. */
 export const WEB_CORE_FILE_WRITE_HANDLERS = {
   fileWrite,
   directoryCreate,
@@ -625,21 +565,18 @@ async function coreMutation(
     });
     return { ok: true, value };
   } catch (error) {
-    // The claim's own typed refusals (REG-3022) are not Core errors.
     if (error instanceof CloudWorktreeError)
       return {
         ok: false,
         status: error.status,
         body: { error: { code: error.code, message: error.message } },
       };
-    // codedCoreFailure rethrows a Core error without a code, such as a timeout.
     if (error instanceof CoreApiError && error.code === undefined)
       return {
         ok: false,
         status: error.status,
         body: { error: { code: 'CORE_UNAVAILABLE', message: error.message } },
       };
-    // A reset socket rejects fetch with a TypeError: as uncertain as a 5xx.
     if (!(error instanceof CoreApiError) && dispatched)
       return {
         ok: false,
@@ -655,10 +592,8 @@ async function coreMutation(
   }
 }
 
-/** The Core-backed mutations; exported for its wiring test. */
 export const SANDBOX_WRITES: WebCoreSandboxWrites = {
   async mutate(userId, chatId, mutation) {
-    // Loaded lazily: the chat store brings the persistence layer.
     const [access, { CloudWorktreeError }, { CoreApiError }] =
       await Promise.all([
         import('@/lib/cloud/cloud-session-sandbox-access'),
@@ -688,9 +623,6 @@ export const SANDBOX_WRITES: WebCoreSandboxWrites = {
     }
     const roots = await readChatFileRoots(userId, owned.worktreeExternalId);
     if (roots === null) return access.failure(404, 'chat not found');
-    // Core's workspace-relative path for each catalog path through its own
-    // root, so a move may cross roots; an unknown root or an excluded path is
-    // refused before anything is written.
     const [path, to] = (
       mutation.op === 'move' ? [mutation.from, mutation.to] : [mutation]
     ).map((target) => {
@@ -713,7 +645,6 @@ export const SANDBOX_WRITES: WebCoreSandboxWrites = {
         run,
       });
     const { deadlineAt } = mutation;
-    // Through the coded failure path, so failed() answers deadline_exceeded.
     const beforeMutation = (): void => {
       if (deadlineAt !== undefined && Date.parse(deadlineAt) <= Date.now())
         throw new CoreApiError(
@@ -723,7 +654,6 @@ export const SANDBOX_WRITES: WebCoreSandboxWrites = {
         );
     };
     return coreMutation(async (core) => {
-      // Admission and any preflight read may outlast the deadline.
       beforeMutation();
       switch (mutation.op) {
         case 'write': {
@@ -753,11 +683,6 @@ export const SANDBOX_WRITES: WebCoreSandboxWrites = {
         case 'mkdir': {
           const root = fileRoot(roots, mutation.fileRootId);
           if (root === undefined) throw new Error('The root resolved above.');
-          // Non-recursive mkdir has no typed error for a missing parent, and
-          // Core contains a path in the workspace, not in a file root: each
-          // parent is listed up to the first that exists, whose canonical
-          // path (as Core lists it) must stay in the root; the root itself is
-          // never made. Core recurses only when a parent is missing.
           let recursive = false;
           for (
             let parent = posix.dirname(mutation.path);
@@ -802,19 +727,15 @@ export const SANDBOX_WRITES: WebCoreSandboxWrites = {
             recursive = true;
           }
           beforeMutation();
-          // Core refuses an existing leaf (PATH_EXISTS), recursive or not.
           const made = await core.mkdirSessionPath(
             accountId,
             coreAgentSessionId,
             recursive ? { path, recursive: true } : { path },
             options,
           );
-          // Core's are workspace-relative; under a checked ancestor, all are
-          // in the root.
           const createdParentPaths = (made.createdParentPaths ?? []).map(
             (parent) => posix.relative(root.path, parent),
           );
-          // The root itself ('') was gone after the probe: Core recreated it.
           if (
             createdParentPaths.some(
               (parent) => parent === '' || leavesRoot(parent),
@@ -863,7 +784,6 @@ export const SANDBOX_WRITES: WebCoreSandboxWrites = {
   },
 };
 
-/** Binds a handler to the Core mutations; the session is the connection's. */
 function bind<Params, Result>(
   handler: (
     files: WebCoreSandboxWrites,
@@ -893,7 +813,6 @@ export const WEB_CORE_FILE_WRITE_OPERATIONS: Readonly<
     DEFS['worker.filesystem.directory.create'],
     bind(directoryCreate),
     undefined,
-    // Its catalog page injects a client lease; PR 0's gate enforces it.
     { requiresLease: true },
   ),
   'worker.filesystem.entry.delete': defineWebCoreOperation(

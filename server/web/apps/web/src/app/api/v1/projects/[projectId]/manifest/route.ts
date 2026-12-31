@@ -13,7 +13,6 @@ interface RouteContext {
   params: Promise<{ projectId: string }>;
 }
 
-/** A cloud project's repository manifest and portable config (CAN-5189). */
 export const GET = v1Route(
   'projects/[projectId]/manifest',
   async (request: Request, context: RouteContext): Promise<Response> => {
@@ -26,7 +25,6 @@ export const GET = v1Route(
   },
 );
 
-/** Replace a Personal project's manifest, compare-and-set on its revision. */
 export const PUT = v1Route(
   'projects/[projectId]/manifest',
   async (request: Request, context: RouteContext): Promise<Response> => {

@@ -1,37 +1,3 @@
-// ---------------------------------------------------------------------------
-// The host steps a cloud run's web core runs (CAN-6780, plan CP-31).
-//
-// A cloud run's host steps (`runs.using: host`) reach the web core as
-// `worker.pipeline.hostRequests` items (CP-20). These are the cloud's own
-// answers for `create-worktree` and `move-to-group`, with the inputs the
-// executor's shared parsers produced, desktop's outputs and its
-// `failure_reason` codes:
-//
-// - `create-worktree` creates through `core.worktree.create` as the run's
-//   person, on a new, existing or based branch (`branch`, `existing_branch`,
-//   `base_branch`, `base_task_id`), then joins `group` (D12). Core runs a
-//   cloud worktree's project setup commands when it makes its sandbox, so
-//   `worktree_setup` can't keep them from running: `skip` and `run` answer
-//   once the create is accepted, with the setup state seen then, and
-//   `run_and_wait` waits for every repository's setup, failing the step
-//   `setup_failed` or `setup_timed_out` as desktop does (D18). The
-//   worktree is kept either way.
-// - `move-to-group` moves the task's sidebar item, the root chat of a
-//   worktree or a Cowork task, into a named group (made when missing), a
-//   group by id, or out of its group. A group problem never fails the step
-//   (D12).
-//
-// Paths never cross: `path` is `''`, and the setup's output and results go
-// back as files the runner writes into the step's own folder, which it
-// names in `setup_log_file` and `setup_results_file`.
-//
-// Each request runs once under its request id in the web core's idempotency
-// store, which takes the place of desktop's `attempt.json`: the same id
-// again, from a runner that resubscribed or a host that retried, gets the
-// recorded result. Targets are checked against the run's recorded owner,
-// never the runner's word: another owner's project reads as missing (D10).
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import {
@@ -55,12 +21,6 @@ type FailureReason = Extract<
   { status: 'failure' }
 >['failureReason'];
 
-/**
- * A typed refusal a port throws; the action answers it as a failure.
- * `retryable` marks one the target asked to be retried with the same key
- * (a capacity limit, a create still in progress): a step still fails on it,
- * but a caller that retries on its own, as a schedule's firing does, may.
- */
 export class CloudHostRefusal extends Error {
   constructor(
     readonly failureReason: Exclude<FailureReason, null>,
@@ -72,7 +32,6 @@ export class CloudHostRefusal extends Error {
   }
 }
 
-/** Why a task was not grouped (desktop's `not_grouped_reason`). */
 export type CloudHostNotGroupedReason =
   | 'group_limit_reached'
   | 'item_not_groupable'
@@ -88,25 +47,19 @@ export type CloudHostGrouping =
     }
   | { readonly grouped: false; readonly reason: CloudHostNotGroupedReason };
 
-/** The person a run acts as, and the facts its owner check reads. */
 export interface CloudHostPerson {
   readonly userId: number;
   readonly principalId: string;
   readonly personalOrganizationExternalId: string | null;
 }
 
-/** A cloud project as the steps see it. */
 export interface CloudHostProject {
   readonly kind: 'REPOSITORY' | 'COWORK';
-  /** The organization that owns it, or null for a Personal project. */
   readonly ownerOrganizationExternalId: string | null;
 }
 
-/** One repository's setup, or a single-repository worktree's own. */
 export interface CloudHostSetup {
-  /** The setup's script key: `project:setup` or `workspace-repo:<id>:setup`. */
   readonly scriptKey: string;
-  /** Null for the worktree's own setup. */
   readonly repositoryId: string | null;
   readonly status:
     | 'pending'
@@ -118,24 +71,20 @@ export interface CloudHostSetup {
   readonly exitCode: number | null;
   readonly timedOut: boolean;
   readonly output: string | null;
-  /** Core's key for the run. */
   readonly runKey: string | null;
 }
 
-/** A cloud worktree as the steps see it. */
 export interface CloudHostWorktree {
   readonly worktreeId: string;
   readonly projectId: string;
   readonly branchName: string;
   readonly createdAt: string;
   readonly state: 'pending' | 'ready' | 'failed';
-  /** Its setups, each repository's in a multi-repository worktree. */
   readonly setups: readonly CloudHostSetup[];
 }
 
 export interface CloudHostWorktreeCreate {
   readonly projectId: string;
-  /** The create's idempotency key, derived from the request id. */
   readonly key: string;
   readonly branch?: string;
   readonly existingBranch?: string;
@@ -143,37 +92,27 @@ export interface CloudHostWorktreeCreate {
   readonly baseWorktreeId?: string;
 }
 
-/** What the steps do in the cloud; Prisma and the web core in production. */
 export interface CloudRunHostPorts {
-  /**
-   * Runs `run` once for `key` within the run, or answers the result it
-   * recorded; the same key with other params is refused.
-   */
   once(
     executionId: string,
     key: string,
     params: WorkerPipelineHostActionRequest,
     run: () => Promise<WorkerPipelineHostResult>,
   ): Promise<WorkerPipelineHostResult>;
-  /** The run's person from its recorded initiator; null when it has none. */
   person(initiatorId: string | null): Promise<CloudHostPerson | null>;
-  /** The person's project, or null when they have none by that id. */
   project(
     person: CloudHostPerson,
     projectId: string,
   ): Promise<CloudHostProject | null>;
-  /** The project's worktree, or null when it has none by that id. */
   worktree(
     person: CloudHostPerson,
     projectId: string,
     worktreeId: string,
   ): Promise<CloudHostWorktree | null>;
-  /** Creates through `core.worktree.create`; throws CloudHostRefusal. */
   createWorktree(
     person: CloudHostPerson,
     create: CloudHostWorktreeCreate,
   ): Promise<{ readonly worktreeId: string }>;
-  /** The sidebar item a task is, or null when the project has no such task. */
   taskItem(
     person: CloudHostPerson,
     projectId: string,
@@ -192,7 +131,6 @@ export interface CloudRunHostPorts {
     itemId: string,
     groupId: string,
   ): Promise<CloudHostGrouping>;
-  /** Null once the item is out of every group; why not, when it isn't. */
   leaveGroup(
     person: CloudHostPerson,
     projectId: string,
@@ -202,26 +140,14 @@ export interface CloudRunHostPorts {
   sleep(ms: number): Promise<void>;
 }
 
-/** The run a request belongs to, as the web core recorded it. */
 export interface CloudRunHostRun {
   readonly executionId: string;
-  /** The run's recorded owner (`personal`, `org:<id>`), or null. */
   readonly owner: string | null;
-  /** The run's person, or null when it has none. */
   readonly person: CloudHostPerson | null;
 }
 
-/** How often `run_and_wait` reads the worktree again. */
 export const CLOUD_HOST_SETUP_POLL_MS = 3_000;
-/**
- * How long past a new worktree's readiness its step waits for the worktree's
- * root chat to join the sidebar, so it can be grouped.
- */
 export const CLOUD_HOST_GROUP_READY_GRACE_MS = 120_000;
-/**
- * How long before the step's deadline `run_and_wait` stops waiting, so the
- * runner has its answer while it still waits for one.
- */
 export const CLOUD_HOST_DEADLINE_MARGIN_MS = 10_000;
 
 const SETUP_RESULTS_FILE = 'setup-results.json';
@@ -235,7 +161,6 @@ function taskNotInProject(taskId: string, projectId: string): string {
   return `Task \`${taskId}\` isn't in project \`${projectId}\``;
 }
 
-/** The key a request runs under: its request id, bounded for the store. */
 export function cloudHostRequestKey(requestId: string): string {
   return `host-${createHash('sha256').update(requestId).digest('hex')}`;
 }
@@ -255,7 +180,6 @@ function failure(
   };
 }
 
-// The executor's empty outputs, less the host-path ones the runner sets.
 function emptyCreateWorktreeOutputs(): Record<string, string> {
   return {
     project_id: '',
@@ -301,10 +225,6 @@ function groupOutputs(grouping: CloudHostGrouping): Record<string, string> {
       };
 }
 
-/**
- * The project, checked against the run's owner: another owner's reads as
- * missing, and a run whose owner or person can't be read can't reach one.
- */
 export async function ownedCloudHostProject(
   ports: Pick<CloudRunHostPorts, 'project'>,
   run: CloudRunHostRun,
@@ -321,9 +241,6 @@ export async function ownedCloudHostProject(
   const project = await ports.project(person, projectId);
   if (project === null)
     throw new CloudHostRefusal('not_found', projectUnavailable(projectId));
-  // The project's owner must be the run's owner itself (D10): a Personal
-  // project is not the organization's, though an organization's members
-  // see it. The person's Personal organization is their Personal owner.
   const personal = person.personalOrganizationExternalId?.toLowerCase() ?? null;
   const ownerKey = (organizationId: string | null): string =>
     organizationId === null || organizationId.toLowerCase() === personal
@@ -336,10 +253,6 @@ export async function ownedCloudHostProject(
     throw new CloudHostRefusal('not_found', projectUnavailable(projectId));
   return { person, project };
 }
-
-// ---------------------------------------------------------------------------
-// move-to-group
-// ---------------------------------------------------------------------------
 
 async function moveToGroup(
   ports: CloudRunHostPorts,
@@ -354,7 +267,7 @@ async function moveToGroup(
   if (task.kind === 'bot')
     throw new CloudHostRefusal(
       'unsupported_action',
-      'The Orchestrator only runs in the desktop app.',
+      'Bots only run in the desktop app.',
     );
   const { person } = await ownedCloudHostProject(ports, run, task.projectId);
   const itemId = await ports.taskItem(person, task.projectId, task.taskId);
@@ -363,12 +276,9 @@ async function moveToGroup(
       'not_found',
       taskNotInProject(task.taskId, task.projectId),
     );
-  // A withdrawn step changes nothing.
   signal?.throwIfAborted();
   switch (target.kind) {
     case 'remove': {
-      // A removal the groups refuse is reported, as desktop reports it
-      // (D12); the step still succeeds.
       const refused = await ports.leaveGroup(person, task.projectId, itemId);
       return {
         status: 'success',
@@ -401,10 +311,6 @@ async function moveToGroup(
   }
 }
 
-// ---------------------------------------------------------------------------
-// create-worktree
-// ---------------------------------------------------------------------------
-
 type SetupState =
   | 'started'
   | 'succeeded'
@@ -424,7 +330,6 @@ function setupBad(setup: CloudHostSetup): boolean {
   return setup.status === 'failed' || setup.status === 'blocked';
 }
 
-/** A setup's log file name: one segment, unique within the step. */
 function logFileName(setup: CloudHostSetup, index: number, single: boolean) {
   if (single) return SINGLE_REPO_LOG_FILE;
   const repository = (setup.repositoryId ?? 'project')
@@ -436,20 +341,12 @@ function logFileName(setup: CloudHostSetup, index: number, single: boolean) {
     : `setup-${index + 1}.log`;
 }
 
-/** The longest part of a setup's output kept in its log file. */
 const LOG_TEXT_MAX = 200 * 1024;
 
 function tail(text: string): string {
   return text.length <= LOG_TEXT_MAX ? text : text.slice(-LOG_TEXT_MAX);
 }
 
-/**
- * The setup's files: each setup's output as its log, and the per-repository
- * results (desktop's `setup-results.json` layout) once any setup started.
- * At most WORKER_PIPELINE_HOST_FILES_MAX: the results and the log the step
- * names come first, and a log past the limit is left out (its `log_file`
- * is `''`), so the runner always takes the answer.
- */
 function setupFiles(
   projectId: string,
   worktree: CloudHostWorktree,
@@ -461,8 +358,6 @@ function setupFiles(
     setup,
     name: setup.output === null ? '' : logFileName(setup, index, single),
   }));
-  // The named log first, then the others in order, while there is room
-  // beside the results file.
   const kept = new Set(
     [
       ...named.filter(({ setup }) => setup === logFor),
@@ -534,7 +429,6 @@ function identityOutputs(
     worktree_id: worktree.worktreeId,
     branch_name: worktree.branchName,
     created_at: worktree.createdAt,
-    // create-worktree reports its group as desktop's does: no group_name.
     ...(grouping === null
       ? {}
       : Object.fromEntries(
@@ -545,7 +439,6 @@ function identityOutputs(
   };
 }
 
-/** The result once the create was accepted, by `worktree_setup`. */
 async function afterCreate(
   ports: CloudRunHostPorts,
   person: CloudHostPerson,
@@ -569,7 +462,6 @@ async function afterCreate(
     return worktree;
   };
   let worktree = await read();
-  // `''`: the worktree failed before any setup was seen.
   const result = (
     state: SetupState | '',
     extra: {
@@ -591,11 +483,6 @@ async function afterCreate(
       files,
     };
   };
-  /**
-   * The verdict once every setup settled or the worktree failed: a setup
-   * that failed or timed out fails the step (D18), a worktree that failed
-   * without one can't be used, and otherwise setup is done.
-   */
   const verdict = (): WorkerPipelineHostResult => {
     const bad = worktree.setups.find(
       (setup) => setupBad(setup) || !settled(setup),
@@ -638,11 +525,8 @@ async function afterCreate(
       ...(files.length > 0 ? { files } : {}),
     };
   };
-  // A worktree that already failed can't be used, whatever the mode.
   if (worktree.state === 'failed') return verdict();
   if (request.setup !== 'run_and_wait') {
-    // Core runs the project's setup when it makes the sandbox; the step
-    // answers with what it sees now (D9 in the cloud).
     const bad = worktree.setups.find(setupBad);
     const state: SetupState =
       worktree.state === 'ready' && worktree.setups.length === 0
@@ -661,12 +545,10 @@ async function afterCreate(
       ...(files.length > 0 ? { files } : {}),
     };
   }
-  // run_and_wait: every setup settles, the worktree fails, or the deadline.
   const waitUntil = deadlineAt - CLOUD_HOST_DEADLINE_MARGIN_MS;
   while (worktree.state === 'pending' || !worktree.setups.every(settled)) {
     if (worktree.state === 'failed') break;
     if (ports.now() + CLOUD_HOST_SETUP_POLL_MS > waitUntil) {
-      // The running setup's output so far, as desktop copies a partial log.
       const running = worktree.setups.find((setup) => !settled(setup));
       const { outputs, files } = result(
         'timed_out',
@@ -679,7 +561,6 @@ async function afterCreate(
         files,
       );
     }
-    // A withdrawn step stops waiting.
     signal?.throwIfAborted();
     await ports.sleep(CLOUD_HOST_SETUP_POLL_MS);
     worktree = await read();
@@ -708,8 +589,6 @@ async function createWorktree(
       'unsupported_action',
       `Project \`${projectId}\` doesn't support worktrees. Use create-project-entry.`,
     );
-  // Desktop-only inputs: a cloud project has no workspace root to repair
-  // and no CLAUDE.md to restore.
   if (request.repair)
     throw new CloudHostRefusal(
       'validation_failed',
@@ -720,11 +599,7 @@ async function createWorktree(
       'validation_failed',
       'create-worktree "restore_claude_md" only runs in the desktop app',
     );
-  // The base task is resolved by the keyed create itself, once its key had
-  // its chance to replay, so a retry of a create that succeeded replays
-  // even after the base is gone.
   const { branch } = request;
-  // A withdrawn step creates nothing.
   signal?.throwIfAborted();
   const created = await ports.createWorktree(person, {
     projectId,
@@ -738,8 +613,6 @@ async function createWorktree(
       ? { baseWorktreeId: request.baseTaskId }
       : {}),
   });
-  // Creating never removes a group, and a group problem never fails the
-  // step (D12).
   const deadlineAt = Date.parse(hostRequest.deadlineAt);
   let grouping: CloudHostGrouping | null = null;
   const { group } = request;
@@ -749,23 +622,17 @@ async function createWorktree(
       const itemId = await ports
         .taskItem(person, projectId, created.worktreeId)
         .catch(() => null);
-      // Withdrawn while the task was looked up: no group change.
       signal?.throwIfAborted();
       return itemId === null
         ? { grouped: false, reason: 'item_not_groupable' }
-        : ports.joinNamedGroup(person, projectId, itemId, group).catch(
-            (): CloudHostGrouping => ({
+        : ports
+            .joinNamedGroup(person, projectId, itemId, group)
+            .catch((): CloudHostGrouping => ({
               grouped: false,
               reason: 'group_assignment_failed',
-            }),
-          );
+            }));
     };
     grouping = await join();
-    // A create still provisioning has no groupable task yet: its root chat
-    // joins the sidebar once it is ready, which can be a little after the
-    // worktree is. Wait for that within the step's deadline, and for at
-    // most CLOUD_HOST_GROUP_READY_GRACE_MS past the worktree's readiness,
-    // trying again on each read.
     let readySince: number | null = null;
     while (
       !grouping.grouped &&
@@ -799,10 +666,6 @@ async function createWorktree(
   );
 }
 
-// ---------------------------------------------------------------------------
-// The actions
-// ---------------------------------------------------------------------------
-
 function emptyOutputsFor(
   action: WorkerPipelineHostActionRequest['action'],
 ): Record<string, string> {
@@ -811,7 +674,6 @@ function emptyOutputsFor(
     : emptyMoveToGroupOutputs();
 }
 
-/** One action, run once under its request id; a refusal is a typed failure. */
 function keyedAction(
   ports: CloudRunHostPorts,
   run: CloudRunHostRun,
@@ -820,7 +682,6 @@ function keyedAction(
     signal: AbortSignal | undefined,
   ) => Promise<WorkerPipelineHostResult>,
 ): CloudHostAction {
-  // A withdrawn request's abort is thrown, so nothing is recorded for it.
   return (request, signal) =>
     ports.once(
       run.executionId,
@@ -838,8 +699,6 @@ function keyedAction(
             emptyOutputsFor(request.request.action),
           );
         }
-        // Never record an answer the runner would refuse: it would be
-        // replayed to every retry.
         if (!WorkerPipelineHostResultSchema.safeParse(result).success)
           throw new Error('The cloud host step answered an invalid result.');
         return result;
@@ -847,10 +706,6 @@ function keyedAction(
     );
 }
 
-/**
- * The host actions the web core runs for one cloud run. An action without
- * one here is refused `unsupported_action` (`settleCloudHostRequest`).
- */
 export function cloudRunHostActions(
   run: CloudRunHostRun,
   ports: CloudRunHostPorts,

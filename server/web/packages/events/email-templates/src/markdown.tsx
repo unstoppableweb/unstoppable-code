@@ -31,44 +31,9 @@ function safeHref(value: string): string | null {
 }
 
 export interface RestrictedMarkdownOptions {
-  /**
-   * Whether `[text](url)` may become a clickable link. **Defaults to false.**
-   *
-   * The only caller today renders an LLM-authored work summary, and the model's
-   * input includes contributor-controlled free text — PR titles, plan
-   * summaries, worktree summaries. That is a prompt-injection surface, and the
-   * payoff for injecting it is precisely a clickable link: a concealed
-   * destination inside an official product email, delivered to organization
-   * owners and admins, wearing the brand's own layout. Rejecting
-   * `javascript:` stops script execution; it does nothing about phishing to an
-   * ordinary `https:` host.
-   *
-   * So link destinations authored by a model are rendered as their label text
-   * and the URL is dropped. The digest's real call to action is a
-   * template-owned button pointing at an application-derived URL, which is
-   * unaffected.
-   *
-   * Opt in only for markdown Canopy itself authored.
-   */
   allowLinks?: boolean;
 }
 
-/**
- * Emphasis and links nest, so each branch recurses into its own content.
- *
- * Without the recursion, `**[Ship it](https://…)**` renders as
- * `<strong>[Ship it](https://…)</strong>` — literal markdown syntax in the
- * customer's inbox. Alternation resolves leftmost-first, not by branch order,
- * so at index 0 the link alternative fails (the character is `*`) while the
- * bold alternative matches the whole construct and swallows it. Reordering the
- * alternatives cannot fix that; recursing on the captured content is what does.
- *
- * The link branch still parses even when links are disallowed — that is what
- * turns `[text](url)` into `text` rather than leaving raw markdown on screen.
- *
- * Termination: every recursive call receives the captured group, which excludes
- * its own delimiters and is therefore strictly shorter than `value`.
- */
 function inline(
   value: string,
   keyPrefix: string,
@@ -84,10 +49,6 @@ function inline(
     if (match[2] !== undefined) {
       const href = allowLinks ? safeHref(match[3]) : null;
       const label = inline(match[2], key, allowLinks);
-      // No wrapper element when the destination is dropped — the label is
-      // spliced in as if the link syntax had never been there, so
-      // `**[x](url)**` stays `<strong>x</strong>` rather than gaining a stray
-      // `<span>`. The label nodes already carry their own keys.
       if (href) {
         nodes.push(
           createElement(Link, { href, style: linkStyle, key }, ...label),

@@ -7,11 +7,6 @@ interface TeamFeedItemPageProps {
   params: Promise<{ orgId: string; itemId: string }>;
 }
 
-/**
- * `/organization/[orgId]/feed/[itemId]` — a shareable permalink to a single feed item.
- * Validates org membership and that the item resolves in scope, then renders the
- * shared feed page anchored on (and highlighting) the item.
- */
 export default async function TeamFeedItemPage({
   params,
 }: TeamFeedItemPageProps): Promise<JSX.Element> {

@@ -46,7 +46,6 @@ function userOrigin(context: ServerAuthorizedToolContext): TaskOrigin {
   return { kind: DEFAULT_ORIGIN, userId: context.user.externalId };
 }
 
-/** Persist the authenticated connection snapshot for a newly created remote task. */
 export async function recordRemoteTaskOrigin(
   context: ServerAuthorizedToolContext,
   remote: ResolvedRemote,
@@ -101,7 +100,6 @@ export async function recordRemoteTaskOrigin(
         clientName: boundedExternalAgentName(context.connection),
         verified: context.connection.verified,
       },
-      // Creation provenance is immutable; a replay must preserve the first sender.
       update: {},
       select: { connectionExternalId: true },
     });
@@ -113,7 +111,6 @@ export async function recordRemoteTaskOrigin(
   }
 }
 
-/** Read the creation origin within this authenticated user's remote namespace. */
 export async function readRemoteTaskOrigin(
   context: ServerAuthorizedToolContext,
   remote: ResolvedRemote,
@@ -156,7 +153,6 @@ export async function readRemoteTaskOrigin(
   }
 }
 
-/** Return task IDs created by this authenticated connection, scoped to one remote. */
 export async function filterRemoteTaskIdsForConnection(
   context: ServerAuthorizedToolContext,
   remote: ResolvedRemote,

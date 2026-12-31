@@ -1,23 +1,13 @@
-/** Portable read projection for the workspace Workflows panel (BOTS-18).
- * This is a renderer feed over existing host data, not a backend operation.
- * Hosts retain raw records, checkout paths, navigation and watcher management.
- */
 export interface WorkflowsPanelScope {
   readonly panelId: string;
   readonly projectId: string;
   readonly worktreeId: string;
   readonly worktreeOnly: boolean;
-  /**
-   * Inside a Bot workspace with the Bots experiment on (BOTS-19): list the
-   * workflows that run in this Bot, or the ones it made. Absent reads as
-   * `runs-in`; every other workspace ignores it.
-   */
   readonly botView?: WorkflowsPanelBotView;
 }
 
 export type WorkflowsPanelBotView = 'runs-in' | 'made-by';
 
-/** The workspace the panel is scoped to, for its header mark (BOTS-19). */
 export type WorkflowsPanelWorkspace =
   | {
       readonly kind: 'project';
@@ -27,10 +17,6 @@ export type WorkflowsPanelWorkspace =
     }
   | { readonly kind: 'bot'; readonly botId: string };
 
-/**
- * Where a row's workflow runs, when that is not the panel's own workspace
- * (BOTS-19). A project carries its display name; a Bot is named by the view.
- */
 export type WorkflowsPanelTarget =
   | { readonly kind: 'bot'; readonly botId: string }
   | {
@@ -40,28 +26,23 @@ export type WorkflowsPanelTarget =
     }
   | { readonly kind: 'several' };
 
-/** Who made a row's workflow (BOTS-17 provenance), for its detail line. */
 export type WorkflowsPanelMaker =
   | { readonly kind: 'you' }
   | { readonly kind: 'agent'; readonly projectName?: string }
   | { readonly kind: 'bot'; readonly botId: string };
 
-/**
- * The maker line: a workflow's "Made by", or a schedule's "Added by", as the
- * Library words each.
- */
 export interface WorkflowsPanelMakerLine {
   readonly line: 'made' | 'added';
   readonly by: WorkflowsPanelMaker;
 }
 
-/** Fields every row may carry for the shared row layout (BOTS-19). */
 export interface WorkflowsPanelRowPlace {
   readonly target?: WorkflowsPanelTarget;
   readonly maker?: WorkflowsPanelMakerLine;
 }
 
 export type WorkflowsPanelKind = 'automation' | 'pipeline' | 'watcher';
+export type WorkflowsPanelTab = 'runs' | 'schedule' | 'library';
 export type WorkflowsPanelTypeFilter =
   | 'all'
   | 'automations'
@@ -88,17 +69,27 @@ export interface WorkflowsPanelUpcomingEntry extends WorkflowsPanelRowPlace {
   readonly withinSoonWindow: boolean;
 }
 
+export type WorkflowsPanelRowChange = 'turn-on' | 'turn-off' | 'run' | 'delete';
+
+export interface WorkflowsPanelRowControls {
+  readonly enabled: boolean;
+  readonly manage: 'supported' | 'unsupported';
+  readonly deletes?: 'schedule' | 'schedule_and_workflow';
+  readonly pending?: WorkflowsPanelRowChange;
+  readonly refusal?: string;
+}
+
 export interface WorkflowsPanelLibraryRow extends WorkflowsPanelRowPlace {
   readonly key: string;
   readonly id: string;
   readonly kind: WorkflowsPanelKind;
   readonly name: string;
-  /** Original name before the display fallback, preserving search behavior. */
   readonly searchName: string;
   readonly trigger: string;
   readonly status: string;
   readonly reviewNeeded?: boolean;
   readonly title?: string;
+  readonly controls?: WorkflowsPanelRowControls;
 }
 
 export interface WorkflowsPanelRunRow extends WorkflowsPanelRowPlace {
@@ -115,12 +106,7 @@ export interface WorkflowsPanelSnapshot {
   readonly worktreeLabel: string;
   readonly hasWorktrees: boolean;
   readonly canCreate: boolean;
-  /** The header's mark; absent on a host that does not describe it. */
   readonly workspace?: WorkflowsPanelWorkspace;
-  /**
-   * A Bot workspace with the Bots experiment on: offer the Runs in this Bot
-   * and Made by this Bot views (BOTS-19).
-   */
   readonly botViews?: boolean;
   readonly now: number;
   readonly upcoming: readonly WorkflowsPanelUpcomingEntry[];
@@ -130,6 +116,10 @@ export interface WorkflowsPanelSnapshot {
   readonly loading: boolean;
   readonly runsLoading: boolean;
   readonly runsError: string | null;
+  readonly tabs?: readonly WorkflowsPanelTab[];
+  readonly kinds?: readonly WorkflowsPanelKind[];
+  readonly timeZone?: string;
+  readonly rowsOpen?: boolean;
 }
 
 export type WorkflowsPanelIntent =
@@ -137,11 +127,19 @@ export type WorkflowsPanelIntent =
   | { readonly kind: 'activity'; readonly id: string }
   | { readonly kind: 'library'; readonly key: string }
   | { readonly kind: 'run'; readonly key: string }
+  | {
+      readonly kind: 'set-enabled';
+      readonly id: string;
+      readonly enabled: boolean;
+    }
+  | { readonly kind: 'run-now'; readonly id: string }
+  | { readonly kind: 'delete'; readonly id: string }
   | { readonly kind: 'retry' }
   | { readonly kind: 'retry-runs' };
 
 export interface WorkflowsPanelClient {
-  /** One retained, live feed per mounted scope; disposal releases its sources. */
+  readonly offers?: (scope: WorkflowsPanelScope) => boolean;
+  readonly subscribeOffers?: (listener: () => void) => () => void;
   readonly subscribe: (
     scope: WorkflowsPanelScope,
     listener: (snapshot: WorkflowsPanelSnapshot) => void,

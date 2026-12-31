@@ -12,7 +12,6 @@ import type {
 } from '../../../generated/client';
 import { computeListing, resolveEffectiveGrant } from './listing';
 
-/** The columns every projection needs, independent of the Prisma include shape. */
 export interface TrackedWorkspaceRow {
   externalId: string;
   name: string;
@@ -24,7 +23,6 @@ export interface TrackedWorkspaceRow {
   visibility: 'ORGANIZATION' | 'PRIVATE';
   createdByUserId: number;
   location: 'LOCAL' | 'CLOUD';
-  /** Absent from projections that do not select it; means single-repo. */
   topology?: 'SINGLE_REPO' | 'MULTI_REPO';
   state: 'ACTIVE' | 'ARCHIVED' | 'DELETED';
   revision: number;
@@ -42,7 +40,6 @@ export interface TrackedWorkspaceRow {
     providerRepoId: string | null;
     defaultBranch: string | null;
     verificationState: TrackedWorkspaceRepositoryVerification;
-    /** GitHub display metadata (CAN-3489); null until a refresh reads it. */
     description?: string | null;
     visibility?: OrgProjectRepositoryVisibility | null;
     providerUpdatedAt?: Date | null;
@@ -52,7 +49,6 @@ export interface TrackedWorkspaceRow {
 export interface CallerGrantView {
   directGrant: { defaultListed: boolean } | null;
   teamGrants: Array<{ defaultListed: boolean }>;
-  /** The organization-wide grant exists and the caller is a current member. */
   organizationGrant: boolean;
   preference: OrgProjectPreference;
   administer: boolean;
@@ -71,7 +67,6 @@ function toRepository(
     providerRepoId: repository.providerRepoId,
     defaultBranch: repository.defaultBranch,
     verification: repository.verificationState,
-    // Metadata a refresh has not read yet is left out, not sent as null.
     ...(typeof repository.description === 'string'
       ? { description: repository.description }
       : {}),
@@ -86,8 +81,6 @@ function primaryRepository(
   row: TrackedWorkspaceRow,
 ): OrgProjectRepository | null {
   const first = [...row.repositories].sort((a, b) => a.ordinal - b.ordinal)[0];
-  // This compatibility DTO only describes GitHub repositories. Personal
-  // registrations may contain other hosts; never mislabel those as GitHub.
   if (
     first &&
     (first.host !== 'github.com' ||
@@ -169,7 +162,6 @@ export interface TrackedWorkspaceDetailRow extends TrackedWorkspaceRow {
     membership: { user: { externalId: string } };
   }>;
   teamGrants: Array<{ defaultListed: boolean; team: { externalId: string } }>;
-  /** At most one row: the organization-wide grant, when present. */
   organizationGrants: Array<{ id: number }>;
 }
 
@@ -189,7 +181,6 @@ export function toOrgProjectDetail(
       principal: { type: 'team' as const, teamId: grant.team.externalId },
       defaultListed: grant.defaultListed,
     })),
-    // Never listed by default; one entry however many rows are selected.
     ...(row.organizationGrants.length > 0
       ? [{ principal: { type: 'organization' as const }, defaultListed: false }]
       : []),

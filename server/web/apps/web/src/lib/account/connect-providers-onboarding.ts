@@ -36,19 +36,10 @@ async function gatewayFor(
       ? { organizationId: page.data.organizationId, config: page.data.gateway }
       : null;
   } catch {
-    // Gateway settings off for this account, or no Personal organization:
-    // the card offers the other sources.
     return null;
   }
 }
 
-/**
- * The first-visit card for `/chat`, or `null` when it doesn't show: both
- * flags off, cloud agents off, a guest, the step already finished or
- * skipped, or the account already has a cloud chat. The flags are read first
- * so an account with both off pays no other read. Never throws: a failed
- * read hides the card for this load.
- */
 export async function resolveConnectProvidersOnboarding(
   user: CurrentAccountUser,
   options: { readonly cloudAgentsEnabled: boolean },

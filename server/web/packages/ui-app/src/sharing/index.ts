@@ -23,6 +23,7 @@ export * from './ShareDialogFrame';
 export * from './share-panel/share-access';
 export * from './share-panel/useShareAccessOptions';
 export * from './share-panel/SharePanel';
+export * from './share-panel/share-people';
 export * from './capability-package/CapabilityPackageDependencies';
 export * from './capability-package/CapabilityPackageProblems';
 export * from './capability-package/capability-package-blockers';

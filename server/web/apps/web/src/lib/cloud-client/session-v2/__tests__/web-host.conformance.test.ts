@@ -19,9 +19,6 @@ import { projectConversationV2Presentation } from '../presentation';
 import { initialConversationV2State } from '../reducer';
 import type { ConversationV2State } from '../types';
 
-// Web host fixture: the real v2 engine state and presentation projection
-// over the Core v2 wire fixture, read by the shared bridge.
-
 const SOURCE_KEY = 'turn-source-1';
 
 const routing = {
@@ -166,8 +163,6 @@ runConversationHostConformance({ describe, it }, 'web host', () =>
 
 describe('web host reply text (CAN-6372)', () => {
   it('keeps each text part of a reply apart, as Core flattens them', () => {
-    // A GPT (Codex) reply Core stored as three text parts, verbatim from
-    // staging: the parts are separate messages, not one stream.
     const view = projectConversationV2Presentation(
       {
         ...initialConversationV2State({
@@ -194,7 +189,6 @@ describe('web host reply text (CAN-6372)', () => {
       },
       routing,
     );
-    // The reply's own message, without the turn's timer row.
     const reply = view.transcript
       .flatMap((row) => row.projected)
       .filter((message) => message.localMessageId.startsWith('assistant-1:'))

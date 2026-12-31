@@ -21,19 +21,10 @@ import { MoreHorizontal } from '@canopy/ui-shared/icons/AppIcons';
 import { ErrorBanner } from '@canopy/ui-shared/primitives/StatusBlocks';
 
 const BANNER_HEADING = 'Cookie preferences';
-/** Under the dialog's title, above its divider (Daniil, 2026-12-04). */
 const DIALOG_INTRO = 'Choose what to allow. Change it anytime.';
-// One sentence with no full stop, so the banner stays a single line; what each optional
-// cookie does is one click away, under Manage (Daniil, 2026-12-04).
 const BANNER_BODY = 'We use optional cookies to improve the site';
 const SHUTDOWN_NOTICE =
   'Your saved choices have expired. Reload this page to stop marketing tracking.';
-/**
- * The same flag, reached the other way: a decision that is present and valid
- * but now refuses marketing, while this document still has a resident
- * container. That happens when another tab withdraws consent — this one is
- * refreshed by the `focus`/`visibilitychange` listener rather than reloaded.
- */
 const WITHDRAWN_NOTICE =
   'Marketing tracking keeps running on this page until you reload.';
 const SAVE_ERROR = 'We couldn’t save your preferences. Please try again.';
@@ -50,24 +41,11 @@ const REJECT_OPTIONAL: ConsentChoices = {
 };
 
 interface ShutdownNoticeProps {
-  /** A decision exists, so the cause is a withdrawal, not an expiry. */
   readonly decided: boolean;
   readonly onReload: () => void;
   readonly onDismiss?: () => void;
-  /** Spacing differs: stacked under banner copy vs. alone in its own bar. */
 }
 
-/**
- * The only affordance that stops an already-resident marketing container.
- *
- * Rendered from BOTH places the store can raise `marketingShutdownRequired`:
- * the undecided banner (the cookie expired or was cleared out from under a
- * resident container) and its own bar (another tab withdrew consent, leaving
- * this document with a valid decision it is not yet honoring). Keeping it in
- * only the first would make the flag unreachable in exactly the case that is
- * most likely to set it.
- */
-// Tailwind's `sm` floor: under it the banner is the phone card.
 const PHONE_QUERY = '(max-width: 639px)';
 
 function useMediaQuery(query: string): boolean {
@@ -156,17 +134,7 @@ function DismissibleShutdownBar({
   );
 }
 
-/**
- * The visitor-facing half of the consent system: a nonmodal bottom banner
- * until a choice exists, a focus-trapping dialog for the per-category edit,
- * while the visitor has not made a choice. Later changes come from the Privacy
- * page or, for signed-in users, the account menu.
- *
- * Mounted once from the root layout. Every action here goes through the store,
- * which persists and verifies before anything is reported as saved.
- */
 export function CookieConsentBanner(): JSX.Element | null {
-  // The phone card's buttons are the 36px size, the pill's the 28px one.
   const phone = useMediaQuery(PHONE_QUERY);
   const buttonSize = phone ? 'lg' : 'compact';
   const pathname = usePathname();
@@ -183,22 +151,6 @@ export function CookieConsentBanner(): JSX.Element | null {
     savePreferences,
   } = useCookieConsent();
   const headingId = useId();
-  // The provider tracks the currently rendered preferences button as the
-  // named fallback for `DialogModal`'s focus restoration.
-  //
-  // The dialog normally returns focus to whatever opened it, which is the right
-  // answer for Cancel and for a reopen from a preferences control. The case it
-  // cannot cover is an undecided visitor's FIRST save: the banner that held the
-  // Manage button unmounts, and focusing a detached node is a silent no-op
-  // that strands focus on `<body>` behind the page.
-  //
-  // The inline control on `/privacy` provides the fallback on that page. On
-  // other pages the dialog falls back to `<body>` after the first save because
-  // the initiating banner is intentionally removed without a floating
-  // replacement.
-  // `/privacy#cookie-preferences` is the documented way back in from any
-  // surface that cannot render the banner (the standalone unsubscribe page,
-  // an email footer), so the fragment has to work on first load too.
   useEffect((): (() => void) => {
     const openFromHash = (): void => {
       if (window.location.hash === `#${COOKIE_PREFERENCES_FRAGMENT}`) {
@@ -210,10 +162,6 @@ export function CookieConsentBanner(): JSX.Element | null {
     return (): void => {
       window.removeEventListener('hashchange', openFromHash);
     };
-    // `pathname` is a dependency because the App Router fires NO `hashchange`
-    // when the path changes too, so a client-side navigation to
-    // `/privacy#cookie-preferences` would otherwise scroll to the section and
-    // leave the dialog closed.
   }, [openPreferences, pathname]);
 
   const busy = status === 'saving' || status === 'reloading';
@@ -236,18 +184,8 @@ export function CookieConsentBanner(): JSX.Element | null {
         ? 'Saving…'
         : null;
 
-  // Ask only where there is something to ask about. `hasGatedIntegrations` is
-  // false when neither marketing tags nor Datadog RUM is configured for this
-  // environment and brand, and prompting then would be a consent request for
-  // tracking that cannot happen. The dialog below stays mounted regardless, so
-  // `/privacy#cookie-preferences` can still read and edit a stored decision.
-  // The signed-in "What you share" sheet asks the same question, so the banner
-  // waits while it is up.
   const promptForDecision =
     !decided && hasGatedIntegrations && !dataChoicesPending;
-  // A resident container only exists when an integration was configured, so
-  // this needs no separate gate.
-  //
   return (
     <>
       {promptForDecision ? (
@@ -256,8 +194,6 @@ export function CookieConsentBanner(): JSX.Element | null {
           data-testid="cookie-consent-banner"
           className="fixed inset-x-0 bottom-0 z-40 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] sm:pb-[max(1rem,env(safe-area-inset-bottom))]"
         >
-          {/* One line in a capsule (Daniil, 2026-12-04: "one-line pill"):
-              the sentence, then every choice. A phone stacks the two. */}
           <Surface
             variant="floating"
             corner="24"
@@ -290,16 +226,6 @@ export function CookieConsentBanner(): JSX.Element | null {
                   </div>
                 ) : null}
               </div>
-              {/*
-              All choices stay in the first layer. Shared controls retain
-              their 44px coarse-pointer targets inside this compact row.
-              Below `sm` the card fills the width and the three share one
-              row at the 36px size, each as wide as its label (Daniil,
-              2026-12-04: "bigger buttons, hug width"): Manage at the
-              start as its icon ("on mobile, show manage button as the
-              icon"), a 36px round outline button beside Reject's capsule
-              ("should be 1:1 button"), Reject and Accept all together at the end.
-            */}
               <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
                 {phone ? (
                   <Button
@@ -369,18 +295,9 @@ export function CookieConsentBanner(): JSX.Element | null {
           maxWidth="sm"
           dataTestId="cookie-consent-dialog"
           onClose={closePreferences}
-          // Consent is a choice, so the dialog has to be fully operable by
-          // keyboard: contain Tab inside it while it is open, and put focus
-          // back where it came from on close rather than stranding it on
-          // `<body>` behind the page the visitor was reading.
           trapFocus
           restoreFocusRef={preferencesButtonRef}
         >
-          {/*
-            `DialogModal` pads its header but NOT its body — every caller owns
-            its own body padding. Same values as `confirm-dialog.tsx`, so this
-            dialog sits at the same rhythm as the app's other confirmations.
-          */}
           <CookiePreferencesLoader />
         </DialogModal>
       ) : null}

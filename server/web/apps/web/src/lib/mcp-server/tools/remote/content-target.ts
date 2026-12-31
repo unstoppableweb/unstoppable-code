@@ -11,7 +11,6 @@ import {
 
 type Failure = { ok: false; error: ToolError };
 
-/** Authorize exactly one project-wide or task-local content scope. */
 export async function resolveConnectedContentTarget(
   context: ServerAuthorizedToolContext,
   input: {
@@ -42,7 +41,6 @@ export async function resolveConnectedContentTarget(
         input.taskId,
       );
       if (identity?.kind === 'work_entry') {
-        // Authorize the negative answer without issuing an impossible host read.
         const authorized = await loadConnectedTask(
           context,
           remote,

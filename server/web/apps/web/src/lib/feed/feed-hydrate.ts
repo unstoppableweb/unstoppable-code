@@ -1,16 +1,3 @@
-// ---------------------------------------------------------------------------
-// Feed item hydration (CAN-373).
-//
-// Given an ordered list of keyset rows, fetch the full row data per distinct
-// item type (one batched typed Prisma query per type, run in parallel) and
-// assemble the protocol `FeedItem`s with stable shareable ids. The final
-// result preserves the input key ordering exactly.
-//
-// Every per-type query is owner-scoped (defense in depth — the keys are
-// already owner-scoped) and bounded by `completed_at <= asOf` where the source
-// is a transcript turn so late-synced turns do not change a hydrated item.
-// ---------------------------------------------------------------------------
-
 import { Prisma } from '../../../generated/client';
 import { prisma } from '@/lib/prisma';
 import type {
@@ -47,17 +34,8 @@ import {
 
 const logger = loggerFor('feed-hydrate');
 
-/**
- * Derive the single org id whose member profile overrides apply to this feed
- * scope, or `null` when the scope carries no single org context (a `USER`-owned
- * or team-scoped-by-user surface with no org). `team-members` scopes always
- * carry an org id; `owner` scopes only when they own at the ORGANIZATION level.
- * Never derive an org id from a USER- or TEAM-owner scope — an override applies
- * only to org-scoped rows.
- */
 function orgIdForFeedScope(scope: TelemetryRollupScope): number | null {
   if (scope.kind === 'user-global') {
-    // Cross-org public-profile scope carries no single org context.
     return null;
   }
   if (scope.kind === 'team-members') {
@@ -69,20 +47,11 @@ function orgIdForFeedScope(scope: TelemetryRollupScope): number | null {
   return null;
 }
 
-// ===========================================================================
-// Actor display-name / external-id resolution.
-// ===========================================================================
-
 interface ResolvedActors {
   names: Map<number, string | null>;
   externalIds: Map<number, string>;
 }
 
-/**
- * Resolve both the display name and the stable external id for a set of user
- * ids in a single `findMany`. Both actor maps are derived from the same row
- * set, so they share one query rather than issuing two for the same ids.
- */
 async function resolveActors(userIds: number[]): Promise<ResolvedActors> {
   const unique = [...new Set(userIds)];
   const names = new Map<number, string | null>();
@@ -112,32 +81,16 @@ function actorFor(
   externalIds: Map<number, string>,
 ): FeedActor {
   const userId = ownerUserId ?? createdByUserId;
-  // `userId` is contractually a stable external id. If the external id cannot be
-  // resolved (e.g. the user was removed from the org), fall back to a
-  // non-identifying sentinel rather than leaking the internal integer PK.
   return {
     userId: externalIds.get(userId) ?? 'unknown',
     displayName: names.get(userId) ?? null,
   };
 }
 
-// ===========================================================================
-// PR check/review/state enum -> lowercase wire string.
-// ===========================================================================
-
 function lower(value: string): string {
   return value.toLowerCase();
 }
 
-/**
- * Collapse PR rows written under divergent worktree identities per creator.
- * Identity matches the impact leaderboard: canonical URL first, repository and
- * PR number as a fallback. Unlike the leaderboard (where only counts matter),
- * feed cards keep the earliest-created row and lowest id because later
- * reconciler copies point at non-canonical worktrees and lose provenance.
- * Creator scoping preserves distinct authors rather than misattributing their
- * activity when the database contains cross-author rows.
- */
 function dedupeFeedPullRequestRows<
   T extends {
     id: number;
@@ -182,11 +135,6 @@ function dedupeFeedPullRequestRows<
 
   return dedupedRows;
 }
-
-// ===========================================================================
-// Hydrators per item type. Each returns a Map keyed by source_id (or composite
-// session key) so the assembler can look items up in the original key order.
-// ===========================================================================
 
 interface HydrationContext {
   scope: TelemetryRollupScope;
@@ -238,37 +186,14 @@ async function hydratePrOpened(
   return map;
 }
 
-// ===========================================================================
-// PR provenance enrichment (CAN-383).
-//
-// Whole-worktree correlation: for each distinct worktree that owns a merged PR
-// (or a PR the on-PR writer wants to annotate), sum the worktree's agent-turn
-// cost/tokens, pick the latest model, and resolve the latest plan + shared run.
-// Owner-scoped throughout (turn-level `ownerPredicate`, typed
-// `buildOwnerScopeFilter`) so USER-private rows never leak into a team/org
-// enrichment. Assembled only from plaintext rollup metadata + membership-gated
-// links — never from decrypted transcript/prompt bodies.
-// ===========================================================================
-
-/** Enrichment derived from a worktree's agent activity for a PR provenance card. */
 export interface PrProvenance {
-  /** All distinct models used for the primary work (repo-changing turns),
-   * most-recently-used first. Excludes background helper/advisory turns. */
   models: string[];
   totalCostUsd: number | null;
   totalTokens: number | null;
-  /** `Plan.externalId` of the latest correlated plan, linkable at
-   * `/plans/implemented/{planId}` (the read-only implemented-plan view). */
   planId: string | null;
-  /** `SharedPlan.externalId` when that latest plan was also shared, linkable at
-   * `/plans/{sharedPlanId}`. A consumer should prefer this over `planId` so the
-   * link lands on the collaborative shared-plan view; `null` when never shared. */
   sharedPlanId: string | null;
-  /** `Plan.title` of the latest correlated plan (the card's plan chip label). */
   planTitle: string | null;
-  /** `Plan.summary`/`title` plaintext intent — public-safe, never encrypted body. */
   planSummary: string | null;
-  /** `/runs/{externalId}` when a shared run exists for the worktree, else null. */
   runUrl: string | null;
 }
 
@@ -283,15 +208,6 @@ interface PrProvenanceModelRaw {
   model: string | null;
 }
 
-/**
- * Enrich a set of internal worktree ids with agent-activity provenance. Returns
- * a map keyed by internal worktree id with an entry for every requested id;
- * worktrees with no correlated turns get an entry whose fields are all `null`.
- *
- * Fail-soft: any error (a raw-SQL failure, a Prisma outage) is logged and an
- * empty map is returned so enrichment can never fail feed hydration or the
- * on-PR writer — the base PR card still renders.
- */
 export async function enrichPrProvenance(
   scope: TelemetryRollupScope,
   asOf: Date,
@@ -306,8 +222,6 @@ export async function enrichPrProvenance(
   try {
     const ownerFilter = buildOwnerScopeFilter(scope);
     const [costRows, modelRows, plans, runs] = await Promise.all([
-      // Cost + tokens: turn-level owner-scoped aggregate. `total_tokens` is
-      // input + output only (cache columns excluded, per CAN-383).
       gate.run(
         () => prisma.$queryRaw<PrProvenanceCostRaw[]>`
         SELECT t.worktree_id AS worktree_id,
@@ -320,11 +234,6 @@ export async function enrichPrProvenance(
           AND t.worktree_id IN (${Prisma.join(unique)})
         GROUP BY t.worktree_id`,
       ),
-      // All distinct primary-work models per worktree, most-recently-used
-      // first. Filtered to primary-work event types so background helper turns
-      // (summaries, commit/PR generation, branch naming) and advisory turns do
-      // not masquerade as the model that did the work. `event_type` is cast to
-      // text so the bound string parameters compare against the enum column.
       gate.run(
         () => prisma.$queryRaw<PrProvenanceModelRaw[]>`
         SELECT t.worktree_id AS worktree_id, t.model AS model
@@ -341,10 +250,6 @@ export async function enrichPrProvenance(
       gate.run(() =>
         prisma.plan.findMany({
           where: { worktreeId: { in: unique }, ...ownerFilter },
-          // `implementationStartedAt` is nullable and Postgres sorts NULLS FIRST
-          // for DESC, which would rank a not-yet-implemented plan ahead of an
-          // implemented one. Force nulls last (with a createdAt tiebreaker) so the
-          // "first plan per worktree" kept below is the genuinely-latest plan.
           orderBy: [
             { implementationStartedAt: { sort: 'desc', nulls: 'last' } },
             { createdAt: 'desc' },
@@ -371,7 +276,6 @@ export async function enrichPrProvenance(
     for (const row of costRows) {
       costByWorktree.set(Number(row.worktree_id), row);
     }
-    // Accumulate in query order (most-recently-used first per worktree).
     const modelsByWorktree = new Map<number, string[]>();
     for (const row of modelRows) {
       if (row.model === null) {
@@ -395,7 +299,6 @@ export async function enrichPrProvenance(
       }
     >();
     for (const plan of plans) {
-      // Ordered latest-first: keep the first plan seen per worktree.
       if (!planByWorktree.has(plan.worktreeId)) {
         planByWorktree.set(plan.worktreeId, {
           externalId: plan.externalId,
@@ -412,12 +315,6 @@ export async function enrichPrProvenance(
       }
     }
 
-    // Correlate a *shared* plan for each kept plan so a link can prefer the
-    // collaborative `/plans/{sharedPlanId}` view over the read-only
-    // `/plans/implemented/{planId}` one. `SharedPlan` has no internal
-    // `worktreeId`; it keys back to a plan by the client-local plan id
-    // (`SharedPlan.clientLocalPlanId === Plan.clientPlanId`), owner-scoped the
-    // same way as `hydratePlanShared()`.
     const clientPlanIds = [
       ...new Set([...planByWorktree.values()].map((plan) => plan.clientPlanId)),
     ];
@@ -431,7 +328,6 @@ export async function enrichPrProvenance(
         }),
       );
       for (const shared of sharedPlans) {
-        // Ordered latest-first: keep the newest share per client plan id.
         if (!sharedPlanByClientPlanId.has(shared.clientLocalPlanId)) {
           sharedPlanByClientPlanId.set(
             shared.clientLocalPlanId,
@@ -453,8 +349,6 @@ export async function enrichPrProvenance(
         models: modelsByWorktree.get(worktreeId) ?? [],
         totalCostUsd:
           costNum !== null && Number.isFinite(costNum) ? costNum : null,
-        // Non-throwing: an out-of-range total for one worktree must not abort
-        // enrichment for the whole batch (the outer catch fails soft to empty).
         totalTokens: cost ? toSafeIntegerOrNull(cost.total_tokens) : null,
         planId: plan?.externalId ?? null,
         sharedPlanId: plan
@@ -541,7 +435,17 @@ async function hydratePlanApproved(
   const rows = await ctx.gate.run(() =>
     prisma.plan.findMany({
       where: { id: { in: ids }, ...buildOwnerScopeFilter(ctx.scope) },
-      include: { worktree: { select: { externalId: true } } },
+      select: {
+        id: true,
+        externalId: true,
+        title: true,
+        reviewStatus: true,
+        planVersion: true,
+        implementationStartedAt: true,
+        ownerUserId: true,
+        createdByUserId: true,
+        worktree: { select: { externalId: true } },
+      },
     }),
   );
   for (const row of rows) {
@@ -588,6 +492,15 @@ async function hydratePlanShared(
   const rows = await ctx.gate.run(() =>
     prisma.sharedPlan.findMany({
       where: { id: { in: ids }, ...buildOwnerScopeFilter(ctx.scope) },
+      select: {
+        id: true,
+        externalId: true,
+        title: true,
+        createdAt: true,
+        ownerType: true,
+        ownerUserId: true,
+        createdByUserId: true,
+      },
     }),
   );
   for (const row of rows) {
@@ -619,6 +532,16 @@ async function hydratePlanUpdated(
   const rows = await ctx.gate.run(() =>
     prisma.sharedPlan.findMany({
       where: { id: { in: ids }, ...buildOwnerScopeFilter(ctx.scope) },
+      select: {
+        id: true,
+        externalId: true,
+        title: true,
+        remoteRevisionNumber: true,
+        updatedAt: true,
+        ownerType: true,
+        ownerUserId: true,
+        createdByUserId: true,
+      },
     }),
   );
   for (const row of rows) {
@@ -651,6 +574,20 @@ async function hydrateRunShared(
   const rows = await ctx.gate.run(() =>
     prisma.sharedRun.findMany({
       where: { id: { in: ids }, ...buildOwnerScopeFilter(ctx.scope) },
+      select: {
+        id: true,
+        externalId: true,
+        title: true,
+        status: true,
+        turnCount: true,
+        toolUseCount: true,
+        model: true,
+        totalCostUsd: true,
+        createdAt: true,
+        ownerType: true,
+        ownerUserId: true,
+        createdByUserId: true,
+      },
     }),
   );
   for (const row of rows) {
@@ -814,7 +751,18 @@ async function hydrateRunFailed(
   const rows = await ctx.gate.run(() =>
     prisma.transcriptTurn.findMany({
       where: { id: { in: ids }, ...buildOwnerScopeFilter(ctx.scope) },
-      include: { worktree: { select: { externalId: true } } },
+      select: {
+        id: true,
+        externalId: true,
+        clientChatId: true,
+        label: true,
+        status: true,
+        model: true,
+        completedAt: true,
+        ownerUserId: true,
+        createdByUserId: true,
+        worktree: { select: { externalId: true } },
+      },
     }),
   );
   for (const row of rows) {
@@ -839,10 +787,6 @@ async function hydrateRunFailed(
   }
   return map;
 }
-
-// ===========================================================================
-// agent_session aggregation. Keyed by `worktreeId:clientChatId`.
-// ===========================================================================
 
 interface SessionAggregateRaw {
   worktree_id: number | bigint;
@@ -873,7 +817,6 @@ async function hydrateAgentSessions(
     sessions.map((s) => Prisma.sql`(${s.worktreeId}, ${s.clientChatId})`),
   );
 
-  // Aggregate per (worktree_id, client_chat_id) within owner scope and asOf.
   const aggregates = await ctx.gate.run(
     () => prisma.$queryRaw<SessionAggregateRaw[]>`
     SELECT
@@ -895,7 +838,6 @@ async function hydrateAgentSessions(
     GROUP BY t.worktree_id, w.external_id, t.client_chat_id`,
   );
 
-  // Latest status + model per session via DISTINCT ON ordered by completed_at.
   const latest = await ctx.gate.run(
     () => prisma.$queryRaw<SessionLatestRaw[]>`
     SELECT DISTINCT ON (t.worktree_id, t.client_chat_id)
@@ -926,12 +868,6 @@ async function hydrateAgentSessions(
     const ownerUserId =
       agg.owner_user_id === null ? null : Number(agg.owner_user_id);
     const createdByUserId = Number(agg.created_by_user_id);
-    // `occurredAt` is intentionally omitted here: the aggregate query cannot
-    // order by the key occurredAt, so the assembler stamps it from the key
-    // (the MAX(completed_at) for the session).
-    // The map key stays keyed by the internal worktree id (the assembler looks
-    // up by the internal FeedKeyRow id), but the wire stable id uses the
-    // external worktree UUID so no internal identifier leaks over the API.
     map.set(`${worktreeId}:${agg.client_chat_id}`, {
       id: `session:${agg.worktree_external_id}:${agg.client_chat_id}`,
       type: 'agent_session',
@@ -948,16 +884,6 @@ async function hydrateAgentSessions(
   }
   return map;
 }
-
-// ===========================================================================
-// Owner/createdBy user-id pre-resolution for actors.
-//
-// We need the per-row user ids before we can resolve display names. The key
-// rows do not carry user ids, so for non-session branches we resolve them as
-// part of the typed hydration (the row already includes owner/createdBy). For
-// session branches the aggregate query returns them. To batch name resolution
-// up front we run a light id-only pass per type.
-// ===========================================================================
 
 async function collectActorUserIds(
   scope: TelemetryRollupScope,
@@ -1047,11 +973,6 @@ async function collectActorUserIds(
     idQueries.push(
       gate.run(() =>
         prisma.transcriptTurn.findMany({
-          // `ownerFilter` can itself contain an `OR` key (team-members scope is
-          // the ORGANIZATION/TEAM ownership union), so it must not share an
-          // object literal with the session-pair `OR` — a sibling `OR` would
-          // overwrite the spread's `OR` and silently drop owner scoping. Combine
-          // both under `AND` so every clause is preserved (defense in depth).
           where: {
             AND: [
               ownerFilter,
@@ -1080,10 +1001,6 @@ async function collectActorUserIds(
   return [...ids];
 }
 
-// ===========================================================================
-// Key grouping.
-// ===========================================================================
-
 interface GroupedKeys {
   prOpenedIds: number[];
   prMergedIds: number[];
@@ -1096,7 +1013,6 @@ interface GroupedKeys {
   pipelineRunIds: number[];
   runFailedIds: number[];
   sessions: Array<{ worktreeId: number; clientChatId: string }>;
-  // De-duplicated id pools for the actor-id pre-pass.
   prIds: number[];
   worktreeIds: number[];
   turnIds: number[];
@@ -1180,10 +1096,6 @@ function groupKeys(keys: FeedKeyRow[]): GroupedKeys {
   };
 }
 
-// ===========================================================================
-// Public entry point.
-// ===========================================================================
-
 export async function hydrateFeedItems(
   scope: TelemetryRollupScope,
   asOf: Date,
@@ -1196,16 +1108,11 @@ export async function hydrateFeedItems(
 
   const grouped = groupKeys(keys);
 
-  // Resolve actor names/externalIds up front so every hydrator shares the maps.
   const actorUserIds = await collectActorUserIds(scope, asOf, keys, gate);
   const { names, externalIds } = await gate.run(() =>
     resolveActors(actorUserIds),
   );
 
-  // When the feed is scoped to a single org, overlay that org's per-member
-  // name overrides on top of the global names. FeedActor carries no image
-  // (avatars are resolved client-side from the already-override-applied org
-  // member map), so this is name-only.
   const overrideOrgId = orgIdForFeedScope(scope);
   if (overrideOrgId !== null) {
     const overrides = await gate.run(() =>
@@ -1284,8 +1191,6 @@ export async function hydrateFeedItems(
             `${key.worktree_id}:${key.client_chat_id}`,
           );
           if (session) {
-            // The aggregate query cannot order by the key occurredAt, so stamp
-            // it from the key (which is the MAX(completed_at) for the session).
             item = { ...session, occurredAt: key.occurred_at.toISOString() };
           }
         }

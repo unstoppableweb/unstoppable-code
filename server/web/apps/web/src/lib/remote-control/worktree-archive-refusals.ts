@@ -10,7 +10,6 @@ import {
   WORKTREE_REMOVAL_UNCONFIRMED,
 } from '@canopy/ui-shared/lib/worktree-discard-copy';
 
-/** Batch rows point to the row menu; they never open a removal dialog. */
 export function remoteControlWorktreeBatchRemovalError(
   result: unknown,
   recoverySupported: boolean,
@@ -39,23 +38,16 @@ export interface RemoteControlWorktreeArchiveTarget {
   readonly worktreeLocalId: string;
   readonly worktreeName: string;
   readonly recoverySupported?: boolean;
-  /** Sends the same removal again. */
   readonly retry: () => void;
 }
 
-/** A removal that failed while the person may be elsewhere. */
 export interface RemoteControlWorktreeArchiveFailure {
   readonly message: string;
-  /**
-   * `refusal`: the desktop answered and declined, which is about the worktree.
-   * `command`: the command itself failed, which nothing has classified yet.
-   */
   readonly source: 'command' | 'refusal';
   readonly workspaceLocalId: string;
   readonly worktreeLocalId: string;
 }
 
-/** The shell's streamed command answers at one moment. */
 export interface RemoteControlWorktreeArchiveAnswers {
   readonly completedCommandIds: readonly string[];
   readonly completedCommandResults: Readonly<
@@ -66,22 +58,14 @@ export interface RemoteControlWorktreeArchiveAnswers {
 }
 
 export interface RemoteControlWorktreeArchiveRefusals {
-  /** Watches `commandId`'s answer, which may already have streamed in. */
   readonly track: (
     commandId: string,
     target: RemoteControlWorktreeArchiveTarget,
     answers: RemoteControlWorktreeArchiveAnswers,
   ) => void;
-  /** Settles every watched command `answers` has an answer for, once. */
   readonly settle: (answers: RemoteControlWorktreeArchiveAnswers) => void;
 }
 
-/**
- * CAN-5336: the single-row Portal removal's answer. A typed refusal the
- * desktop can discard offers the shared discard; any other refusal, and a
- * failed command, shows its message (which was silent before) and still
- * offers the journal review it may be (CAN-5335).
- */
 export function createRemoteControlWorktreeArchiveRefusals(): RemoteControlWorktreeArchiveRefusals {
   const tracked = new Map<string, RemoteControlWorktreeArchiveTarget>();
 

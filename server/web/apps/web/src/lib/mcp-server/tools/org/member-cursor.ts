@@ -7,11 +7,6 @@ export class InvalidMemberCursorError extends Error {
   }
 }
 
-/**
- * Retain the digest service's two-tier archive ordering while making every
- * tie deterministic. The service has already authorized and bounded this
- * list; this only orders and pages that returned subset, never the full store.
- */
 export function orderMemberProfileDigests(
   items: readonly DigestArchiveItem[],
 ): DigestArchiveItem[] {
@@ -33,10 +28,6 @@ export function orderMemberProfileDigests(
   });
 }
 
-/**
- * Pages an already-authorized bounded list with an external-id cursor.
- * Unknown cursors are rejected instead of silently restarting at page one.
- */
 export function pageAuthorizedMemberItems<T extends { externalId: string }>(
   items: readonly T[],
   cursor: string | null,
@@ -58,7 +49,6 @@ export function pageAuthorizedMemberItems<T extends { externalId: string }>(
   };
 }
 
-/** The browser services use opaque cursors; MCP exposes only the last UUID. */
 export function externalIdNextCursor<T extends { id: string }>(
   serviceNextCursor: string | null,
   items: readonly T[],

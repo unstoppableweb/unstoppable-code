@@ -59,7 +59,6 @@ function cursorBinding(organizationId: string, limit: number) {
   return { organizationId, limit };
 }
 
-/** Lists plans readable by the connection user in one explicitly chosen org. */
 export const workPlansList = defineTool({
   name: TOOL_NAME,
   server: 'account',

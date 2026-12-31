@@ -9,11 +9,6 @@ import {
 } from './chat-visual-links';
 import { isCloudLocalId as isCloudId } from '@/lib/canopy-client/workspaces-canopy-client';
 
-/**
- * The chat whose visuals a host reads: the pair its history uses. It names a
- * live chat only: no web history read passes an archive scope, so the reads
- * send none, and the archived chats that would need one get no host.
- */
 export interface DirectChatVisualScope {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -28,14 +23,6 @@ function decodeBase64(data: string): Uint8Array {
   return bytes;
 }
 
-/**
- * Reads one chat's visuals from a directly controlled computer
- * (`chat.readVisual`, CAN-7432), a byte range at a time through the shared
- * reader, which verifies every range against the reference. The frame loads
- * from {@link CHAT_VISUAL_FRAME_PATH}: the page's own policy would block an
- * inline frame's scripts. Visuals open in the dialog; the web has no Chat
- * visuals panel publishing for a direct chat.
- */
 export function createDirectChatVisualHost(
   client: Pick<CanopyClient, 'query'>,
   scope: DirectChatVisualScope,
@@ -82,11 +69,6 @@ export function createDirectChatVisualHost(
   };
 }
 
-/**
- * The host for one chat, or null when `enabled` is false or any id is
- * missing or a cloud id. Kept per client and scope, not per session epoch,
- * so a reconnect does not refetch every loaded visual.
- */
 export function useDirectChatVisualHost(
   client: Pick<CanopyClient, 'query'>,
   enabled: boolean,

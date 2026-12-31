@@ -48,10 +48,6 @@ import { useWatchWhileVisible } from './reference-preview-visibility';
 
 const OPEN_DELAY_MS = 250;
 
-/**
- * Whether the host holds a GitHub credential; `null` on hosts without the
- * capability. Checks the local scope once, and again after a GitHub reset.
- */
 export function useGitHubPreviewConnected(enabled = true): boolean | null {
   const supported = useCapabilities().referencePreviews === true;
   const connected = useLinearPreviewStore((state) =>
@@ -65,10 +61,6 @@ export function useGitHubPreviewConnected(enabled = true): boolean | null {
   return connected;
 }
 
-/**
- * The single repository a bare `#1234` in this origin refers to: `undefined`
- * while resolving, `null` for none, cowork, or a host without the capability.
- */
 export function useGitHubOriginRepository(
   origin: GitHubReferenceOrigin | null,
 ): GitHubRepositoryName | null | undefined {
@@ -93,11 +85,9 @@ export function useGitHubOriginRepository(
       ensure({ kind: 'worktree', projectId, worktreeId });
     }
   }, [ensure, key, projectId, worktreeId]);
-  // Expiry removes the bare-number mapping without hiding qualified references.
   return repository === undefined && resolvedKey === key ? null : repository;
 }
 
-/** Mounted only while the card is open; hover and focus load immediately. */
 function GitHubReferencePreviewContent({
   target,
   label,
@@ -113,9 +103,6 @@ function GitHubReferencePreviewContent({
   const load = useLinearPreviewStore((state) => state.loadGitHub);
   const missing = view === undefined;
   const loadedRef = useRef(false);
-  // Load on every open: the store serves fresh entries without a read and
-  // refreshes stale or expired-negative ones. Load again if a reset clears
-  // the view while the card is open.
   useEffect(() => {
     if (loadedRef.current && !missing) return;
     loadedRef.current = true;
@@ -144,13 +131,6 @@ function GitHubReferencePreviewContent({
   );
 }
 
-/**
- * `[icon] label`: the chip names the item by its short ID (`#12`,
- * `owner/repo#12`, `owner/repo`) and the hover card carries the title. A raw
- * URL label becomes the short ID once the item is expected to resolve; a
- * reference that can't resolve, or a disconnected GitHub, keeps its original
- * text. Text without a URL keeps its text node.
- */
 function GitHubReferenceLabel({
   target,
   label,
@@ -166,14 +146,11 @@ function GitHubReferenceLabel({
   connected: boolean;
   children: ReactNode;
 }): JSX.Element {
-  // Only whether the item resolves (or will) matters here, so a refreshed
-  // view does not re-render the label.
   const resolvable = useLinearPreviewStore((state) => {
     if (!expandTitle) return false;
     const view = state.githubViews[githubPreviewKey(target)];
     if (view?.status === 'ready') return true;
     const slot = githubTitleSlot(view);
-    // Without a credential nothing will resolve; keep the original text.
     return slot.kind === 'title' || (slot.kind === 'pending' && connected);
   });
   return (
@@ -184,10 +161,6 @@ function GitHubReferenceLabel({
   );
 }
 
-/**
- * The chip's glyph: the item's status once its preview has loaded, in the
- * status ink; the GitHub mark before then, and for a repository.
- */
 function GitHubChipGlyph({
   target,
 }: {
@@ -225,8 +198,6 @@ const GeneratedReferenceLink = forwardRef<
   ComponentPropsWithoutRef<'span'> & { target: GitHubPreviewTarget }
 >(function GeneratedReferenceLink({ target, children, ...triggerProps }, ref) {
   const load = useLinearPreviewStore((state) => state.loadGitHub);
-  // The canonical URL once resolved, so the message menu offers the link
-  // section; a refresh keeps the view `ready` (CAN-2632).
   const linkUrl = useLinearPreviewStore((state) => {
     const view = state.githubViews[githubPreviewKey(target)];
     return view?.status === 'ready' ? view.preview.url : null;
@@ -237,8 +208,6 @@ const GeneratedReferenceLink = forwardRef<
       if (preview) view.open(preview.url, '_blank', 'noopener,noreferrer');
     });
   };
-  // A selectable span keeps the label in copied prose; a button's label is
-  // excluded from text selection.
   return (
     <span
       {...triggerProps}
@@ -246,7 +215,6 @@ const GeneratedReferenceLink = forwardRef<
       role="link"
       tabIndex={0}
       data-testid="github-reference"
-      // A span gets no link cursor from the web platform, so it asks for one.
       className={`${INLINE_CHIP_CLASS} cursor-pointer`}
       onClick={openReference}
       onKeyDown={(event) => {
@@ -261,26 +229,13 @@ const GeneratedReferenceLink = forwardRef<
 
 export interface GitHubReferencePreviewProps {
   readonly target: GitHubPreviewTarget;
-  /** Display ID for a generated label: `#12`, `owner/repo#12` or `owner/repo`. */
   readonly label: string;
-  /** The URL as written; absent for `owner/repo#12` / `#12` text. */
   readonly href?: string;
   readonly mode?: ReferenceEnrichmentMode;
-  /**
-   * Replace a raw URL label with the short ID once resolved; false keeps an
-   * author-written link label. Default: true.
-   */
   readonly expandTitle?: boolean;
   readonly children: ReactNode;
 }
 
-/**
- * A GitHub repository, issue or pull request reference in transcript prose:
- * a chip with an icon and the short ID, read while the reference is visible,
- * and a hover/focus preview card with the title. A URL stays an ordinary external link to what was
- * written; generated text opens the canonical URL GitHub returns. Hosts
- * without the capability render the text unchanged.
- */
 export function GitHubReferencePreview({
   target,
   label,
@@ -327,7 +282,6 @@ function SupportedGitHubReference({
 }: GitHubReferencePreviewProps & { expandTitle: boolean }): JSX.Element {
   const { owner, repository } = target;
   const number = target.kind === 'item' ? target.number : null;
-  // Callers may rebuild the target each render; keep one per identity.
   const stableTarget = useMemo<GitHubPreviewTarget>(
     () =>
       number === null
@@ -337,7 +291,6 @@ function SupportedGitHubReference({
   );
   const connected = useGitHubPreviewConnected() === true;
   const watchGitHub = useLinearPreviewStore((state) => state.watchGitHub);
-  // A GitHub reset drops every registration; register again.
   const epoch = useLinearPreviewStore((state) => state.githubEpoch);
   const triggerRef = useRef<HTMLElement | null>(null);
   const setTrigger = useCallback((element: HTMLElement | null): void => {
@@ -383,8 +336,6 @@ function SupportedGitHubReference({
       {content}
     </GeneratedReferenceLink>
   );
-  // Pull request cards: the status layout on the sidebar worktree card's
-  // surface; off, the classic card on the tooltip's.
   const prHoverCards = usePrHoverCards();
   return (
     <HoverCard

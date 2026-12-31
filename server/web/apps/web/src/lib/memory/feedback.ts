@@ -26,10 +26,6 @@ export type FactFeedbackCommitResource =
   | { kind: 'memory_feedback'; externalId: string }
   | { kind: 'memory_feedback_existing'; externalId: string };
 
-/**
- * Called inside the insert or replay-receipt transaction, with the answer
- * that transaction settles.
- */
 export type FactFeedbackCommitHook = (
   tx: Prisma.TransactionClient,
   resource: FactFeedbackCommitResource,
@@ -112,11 +108,6 @@ async function settleExistingFeedback(
   );
 }
 
-/**
- * Records at most one feedback submission per user and injected occurrence.
- * Duplicate attempts return the original row so clients can restore the
- * durable submitted state without creating another signal.
- */
 export async function recordFactFeedback(
   input: RecordFactFeedbackInput,
   options: RecordFactFeedbackOptions = {},
@@ -171,7 +162,6 @@ export async function recordFactFeedback(
           });
     return { recorded: true, feedback: serializeFeedback(row) };
   } catch (error) {
-    // Concurrent clicks/clients race safely against the database unique index.
     if (isUniqueConstraintError(error) && !commitHookFailed) {
       const raced = await findStoredFeedback(input);
       if (raced === undefined) return { recorded: false };
@@ -184,7 +174,6 @@ export async function recordFactFeedback(
   }
 }
 
-/** Retrieves durable feedback and whether an unsubmitted occurrence is eligible. */
 export async function getFactFeedbackState(
   key: FactFeedbackKey,
 ): Promise<FactFeedbackState> {

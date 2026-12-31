@@ -9,18 +9,6 @@ import {
   isSearchIndexingEnabled,
 } from '@/lib/robots-policy';
 
-/**
- * `/robots.txt`. Thin adapter over the pure policy in `@/lib/robots-policy`.
- *
- * The rules are identical on every brand hostname, but the `Sitemap:` line must
- * be an absolute URL. Known production marketing aliases nominate the configured
- * root sitemap, just as sitemap.xml and llms.txt do. Other brands and local or
- * staging requests retain their existing request origin.
- *
- * `force-dynamic` keeps both the env read and the host read at request time
- * rather than baking one brand's values into the standalone image. A host that
- * resolves no brand still gets the policy, on its request origin.
- */
 export const dynamic = 'force-dynamic';
 
 export default async function robots(): Promise<MetadataRoute.Robots> {

@@ -6,11 +6,6 @@ import {
   readBotRequestBody,
 } from '@/lib/bots/bot-route';
 
-/**
- * CAN-9525 rule Q: the desktop's create, idempotent on the caller and its
- * `createKey`: 201 for a new shared Bot, 200 with the Bot an earlier create
- * under the same key made.
- */
 export const POST = v1Route('bots/keyed', async (request: Request) =>
   botApiRoute(request, 'write', async (user) => {
     const { bot, created } = await createKeyedSharedBot(

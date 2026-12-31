@@ -1,19 +1,3 @@
-// ---------------------------------------------------------------------------
-// Static feature-flag values for runtimes without LaunchDarkly (CAN-7958).
-//
-// Precedence, highest first: the E2E harness overrides in each flag helper,
-// LaunchDarkly when `LAUNCHDARKLY_SDK_KEY` is set, `CANOPY_FLAGS_FILE`, the
-// self-host defaults (`apps/web/config/selfhost-flags.json`, only under
-// `CANOPY_WEB_PROFILE=selfhost`), then the protocol's LaunchDarkly-disabled
-// defaults. With an SDK key none of this is consulted.
-//
-// Static values apply to every user and organization; there is no targeting.
-// The file is read and validated once per process. A failed load throws on
-// every call and is never cached, so a typo cannot silently leave a flag at
-// its default. Loaded by Next and by the esbuild worker and boot bundles, so
-// it stays free of `server-only`, the logger and `@/` aliases.
-// ---------------------------------------------------------------------------
-
 import { readFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
@@ -27,13 +11,6 @@ type EnvSource = Record<string, string | undefined>;
 
 const FLAGS_FILE_ENV = 'CANOPY_FLAGS_FILE';
 
-/**
- * Flag keys removed from both registries once they were fully rolled out.
- * An operator's `CANOPY_FLAGS_FILE` may still name one: it loads with the key
- * skipped and a boot-check warning, instead of refusing to start. The
- * reviewed self-host defaults still reject them, so a stale entry there is
- * caught. Never list a registered key here.
- */
 export const RETIRED_FLAG_KEYS: ReadonlySet<string> = new Set([
   'canopy-invite-links-enabled',
   'canopy-curated-plugin-catalog-enabled',
@@ -42,7 +19,6 @@ export const RETIRED_FLAG_KEYS: ReadonlySet<string> = new Set([
   'canopy-web-mcp-remote-control',
   'canopy-web-own-key-compute-allowance',
   'canopy-web-cloud-conversation-v2-adoption',
-  // Client flags fully rolled out (Remote Control protocol 32).
   'canopy-desktop-pr-split',
   'canopy-shared-custom-agents',
   'canopy-desktop-cursor-harness',
@@ -73,7 +49,6 @@ export const RETIRED_FLAG_KEYS: ReadonlySet<string> = new Set([
   'canopy-shared-artifacts',
   'canopy-desktop-external-agents-menu',
   'canopy-web-core-client',
-  // Client flags with no readers left (Remote Control protocol 32).
   'canopy-cloud-durable-terminals',
   'canopy-desktop-daemon-files-reads',
   'canopy-desktop-labs-daemon-files-reads',
@@ -94,11 +69,8 @@ export const RETIRED_FLAG_KEYS: ReadonlySet<string> = new Set([
   'canopy-desktop-labs-pr-hover-cards',
   'canopy-desktop-labs-smooth-streaming',
   'canopy-shared-claude-model-fable5',
-  // Retired with the old Slack tables (CAN-9015).
   'canopy-web-slack-channel-tables',
-  // Several AI gateways per owner ship without a gate (CAN-10010).
   'canopy-shared-multiple-ai-gateways',
-  // Retired with whole-workspace sharing (CAN-10121).
   'canopy-desktop-shared-containers',
   'canopy-shared-container-external-sharing',
 ]);
@@ -113,7 +85,6 @@ export class FlagsFileError extends Error {
   }
 }
 
-/** Every registered flag key with its LaunchDarkly-disabled default. */
 export function registeredFlagDefaults(): ReadonlyMap<string, StaticFlagValue> {
   const defaults = new Map<string, StaticFlagValue>();
   for (const flag of Object.values(CLIENT_FEATURE_FLAGS)) {
@@ -188,11 +159,6 @@ function parseStaticFlagValuesWithRetired(
   return { values, retired };
 }
 
-/**
- * Validates a flat JSON object of flag values against both registries. An
- * unknown key, a retired one included, a wrong type, a null or a non-object
- * top level throws. Problems name keys and expected types, never a value.
- */
 export function parseStaticFlagValues(
   input: unknown,
   source: string,
@@ -200,10 +166,6 @@ export function parseStaticFlagValues(
   return parseStaticFlagValuesWithRetired(input, source, false).values;
 }
 
-/**
- * Reads and validates the flags file at `path`, which must be absolute.
- * Unlike the self-host defaults, a retired key is skipped and reported.
- */
 function readFlagsFile(path: string): {
   values: StaticFlagValues;
   retired: readonly string[];
@@ -222,17 +184,12 @@ function readFlagsFile(path: string): {
   return parseStaticFlagValuesWithRetired(parsed, FLAGS_FILE_ENV, true);
 }
 
-/**
- * Reads and validates `path`, which must be absolute. A retired key is
- * skipped; {@link flagsFileFindings} reports it.
- */
 export function loadFlagsFile(path: string): StaticFlagValues {
   return readFlagsFile(path).values;
 }
 
 let selfhostDefaults: StaticFlagValues | null = null;
 
-/** The reviewed self-host defaults, embedded in every bundle. */
 export function selfhostFlagDefaults(): StaticFlagValues {
   selfhostDefaults ??= parseStaticFlagValues(
     SELFHOST_FLAG_DEFAULTS,
@@ -256,11 +213,6 @@ function isSelfhost(env: EnvSource): boolean {
   return env.CANOPY_WEB_PROFILE?.trim() === 'selfhost';
 }
 
-/**
- * Whether static values answer flag reads: no SDK key, and either the
- * self-host profile or a flags file. Under `hosted` with neither, every flag
- * keeps its protocol default and reports `not_configured`, as before.
- */
 export function staticLayerActive(env: EnvSource = process.env): boolean {
   return (
     !hasSdkKey(env) && (isSelfhost(env) || flagsFilePath(env) !== undefined)
@@ -276,12 +228,6 @@ function fileValues(env: EnvSource): StaticFlagValues | null {
   return values;
 }
 
-/**
- * The static value for `key`, or undefined when neither the flags file nor
- * the self-host defaults set it (the caller then uses the protocol default)
- * or the static layer is not in effect. Throws when the flags file is
- * unusable.
- */
 export function staticFlagValue(
   key: string,
   env: EnvSource = process.env,
@@ -292,21 +238,12 @@ export function staticFlagValue(
   return isSelfhost(env) ? selfhostFlagDefaults().get(key) : undefined;
 }
 
-/**
- * Loads the flags file now, so an unusable one stops startup instead of the
- * first flag read. A no-op when the static layer is not in effect.
- */
 export function assertStaticFlagsLoadable(env: EnvSource = process.env): void {
   if (!staticLayerActive(env)) return;
   fileValues(env);
   if (isSelfhost(env)) selfhostFlagDefaults();
 }
 
-/**
- * Boot-check findings for the flags file: `error` when it is set, would be
- * used, and is unusable; `warning` when an SDK key makes it ignored, or when
- * it names retired keys (named, never their values).
- */
 export function flagsFileFindings(env: EnvSource = process.env): {
   errors: readonly string[];
   warnings: readonly string[];

@@ -41,8 +41,6 @@ export async function generateMetadata({
   return buildBlogMetadata({
     brand,
     description: BLOG_INDEX_DESCRIPTION,
-    // Search and filter pages are unbounded permutations of the index; keep
-    // them out of the index but let crawlers follow the results.
     index: !isSearch,
     origin,
     path: '/blog',
@@ -50,10 +48,8 @@ export async function generateMetadata({
   });
 }
 
-/** Longest query echoed into a page title, so tabs and shared links stay readable. */
 const TITLE_QUERY_MAX_LENGTH = 60;
 
-/** A search or filter page names what it shows, so tabs and history differ. */
 function searchPageTitle(
   query: string,
   kind: ReturnType<typeof parseBlogKindParam>,
@@ -71,15 +67,6 @@ function searchPageTitle(
   return BLOG_INDEX_TITLE;
 }
 
-/**
- * `/blog` — the lander, or search results when `?q=` or `?type=` is set.
- *
- * Search is a plain GET form rendered here on the server, so it works without
- * client JavaScript and every result page is a shareable URL.
- *
- * No `generateStaticParams` / static export anywhere in this section: the brand
- * gate reads `headers()`, which forces dynamic rendering regardless.
- */
 export default async function BlogIndexPage({
   searchParams,
 }: BlogIndexPageProps): Promise<JSX.Element> {

@@ -1,36 +1,3 @@
-// ---------------------------------------------------------------------------
-// A Linear admin installs the "Unstoppable" app for their workspace
-// (CAN-10228, S5 D0 §2).
-//
-// Start: the member link callback (CAN-10227) continues here when Linear
-// reported the member as an admin and the workspace has no enabled install
-// (`continueToLinearInstall`). A single-use state (32 random bytes, stored
-// hashed, 10 minutes) in `channel_link_attempts` (`channel='linear'`,
-// `flow='install'`) pins the account, the workspace the link named and the
-// exact `redirect_uri`; the answer is Linear's authorize URL with
-// `actor=app`, the app's scopes and PKCE (S256). Non-admins get
-// `ask_admin`: "Ask a Linear admin to install the Unstoppable app". The admin
-// flag is only a hint for which step to offer; Linear's consent screen is
-// the real check.
-//
-// Callback (Linear's redirect, in a browser, signed in):
-//  1. consume the state once (unknown, spent or expired → `expired`);
-//  2. the signed-in account must be the one that started it;
-//  3. Linear's `access_denied` → `cancelled`; no code → `failed`;
-//  4. exchange the code with the pinned `redirect_uri` and PKCE verifier;
-//  5. read who the app token is; the flag is on, Linear granted `read` and
-//     `write`, and the token's own `viewer.organization` is the workspace
-//     the state pinned:
-//     an admin of several workspaces may pick another on Linear's screen,
-//     which is refused `org_mismatch`;
-//  6. save the install under that organization, tokens encrypted.
-// After the exchange, a refusal revokes the token, so nothing we refuse stays
-// installed, unless that workspace already has an enabled install, which a
-// revoke could end. Logs carry reason codes only, never a code, token, state
-// or Linear id; only the signed-out bounce carries Linear's code and state,
-// unspent, through sign-in and back.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { loggerFor } from '@/lib/logger';
 import {
@@ -56,16 +23,9 @@ import {
 
 const log = loggerFor('linear-app/install');
 
-/** How long a started install waits for Linear's redirect. */
 export const LINEAR_INSTALL_ATTEMPT_TTL_MS = 10 * 60_000;
-/** At most this many unfinished Linear flows per account. */
 export const LINEAR_PENDING_ATTEMPT_CAP = 5;
 
-/**
- * The app's scopes: `write` for S6's labels and replies, the `app:` scopes so
- * people can delegate issues to the app and mention it. One consent, no
- * re-install later.
- */
 export const LINEAR_INSTALL_SCOPES = [
   'read',
   'write',
@@ -73,7 +33,6 @@ export const LINEAR_INSTALL_SCOPES = [
   'app:mentionable',
 ] as const;
 
-/** What an install cannot work without. */
 const LINEAR_REQUIRED_SCOPES = ['read', 'write'] as const;
 
 export interface LinearInstallAttempt {
@@ -82,7 +41,6 @@ export interface LinearInstallAttempt {
   readonly redirectUri: string;
 }
 
-/** `channel_link_attempts` rows with `flow='install'`; Postgres outside tests. */
 export interface LinearInstallAttemptStore {
   countPending(userId: number, now: Date): Promise<number>;
   create(
@@ -92,7 +50,6 @@ export interface LinearInstallAttemptStore {
     },
     now: Date,
   ): Promise<void>;
-  /** Spends the attempt at most once; `null` when unknown, spent or expired. */
   consume(stateHash: string, now: Date): Promise<LinearInstallAttempt | null>;
 }
 
@@ -107,16 +64,10 @@ export interface LinearInstallStartDeps {
 export type LinearInstallStep =
   | { readonly kind: 'install'; readonly authorizeUrl: string }
   | { readonly kind: 'installed' }
-  /** "Ask a Linear admin to install the Unstoppable app". */
   | { readonly kind: 'ask_admin' }
   | { readonly kind: 'too_many_attempts' }
   | { readonly kind: 'unavailable' };
 
-/**
- * What follows a member's link in `organizationId`: nothing when the app is
- * installed there, else Linear's install screen for an admin or the
- * "ask an admin" state for everyone else.
- */
 export async function continueToLinearInstall(
   input: {
     readonly userId: number;
@@ -181,7 +132,6 @@ export interface LinearInstallCallbackDeps {
   readonly installs: LinearAppInstallStore;
   readonly config: () => LinearAppConfig | null;
   readonly fetch: LinearFetch;
-  /** The Bot triggers flag for the session's own account. */
   readonly gateEnabled: () => Promise<boolean>;
   readonly now?: () => Date;
 }
@@ -194,11 +144,6 @@ function refuse(
   return outcome;
 }
 
-/**
- * The scopes an install needs: `read` and `write`. Linear's answer may not
- * list the `app:` scopes; the granted set is stored for later slices to
- * check. An answer that names no scopes granted what the authorize URL asked.
- */
 function grantedRequiredScopes(grant: LinearTokenGrant): boolean {
   const granted = grant.scopes;
   return (
@@ -207,7 +152,6 @@ function grantedRequiredScopes(grant: LinearTokenGrant): boolean {
   );
 }
 
-/** Linear's redirect after the admin's consent: saves the install, or why not. */
 export async function completeLinearInstall(
   input: {
     readonly params: URLSearchParams;
@@ -248,9 +192,6 @@ export async function completeLinearInstall(
     outcome: LinearInstallOutcome,
     reason: string,
   ): Promise<LinearInstallOutcome> => {
-    // A workspace that already has the app keeps it: revoking a token of a
-    // re-consent there could end that working install. A failed lookup also
-    // keeps it.
     const installedThere = await hasEnabledLinearInstall(
       deps.installs,
       viewer.organizationId,

@@ -6,12 +6,6 @@ import type { RemoteControlWorktreeArchiveFailure } from '@/lib/remote-control/w
 import { captureWebAppError } from '@/lib/web-app-error';
 import type { ToastInput } from './toast-store';
 
-/**
- * A background worktree removal that failed, linking to the worktree. A refusal
- * is about the worktree, so it is neither recorded nor reportable. A failed
- * command may be a defect until CAN-5118 tells external failures apart, and is
- * recorded here, once.
- */
 export function worktreeRemovalFailureToast(
   {
     message,
@@ -19,7 +13,6 @@ export function worktreeRemovalFailureToast(
     workspaceLocalId,
     worktreeLocalId,
   }: RemoteControlWorktreeArchiveFailure,
-  /** Returns `false` when the worktree is gone, which keeps the toast up. */
   openWorktree: (workspaceLocalId: string, worktreeLocalId: string) => boolean,
 ): ToastInput {
   const origin = {

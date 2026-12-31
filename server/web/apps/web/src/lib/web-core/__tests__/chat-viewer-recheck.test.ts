@@ -1,18 +1,12 @@
-// Golden (CAN-7895): a shared viewer's chat event stream on the web core
-// stops delivering once the server ends their session, and its rechecks never
-// extend the session.
 import type { CloudChatAccess } from '@/lib/cloud/cloud-chat-access';
 import { WEB_CORE_CURSOR_EPOCH } from '@/lib/web-core/identity';
 import { cloudChatEventSource, WEB_CORE_EVENT_HANDLERS } from '../events';
 import { webCoreTestSession } from './outcome';
 
 const MOCK_VIEWER = 9;
-/** The server's session row; the browser's cookie cache outlives a revoke. */
 const mockSession = { expiresAt: 1_000, revoked: false };
 let mockCore: ReadableStreamDefaultController<Uint8Array> | null = null;
 
-// Better Auth as the session store: a cached read still vouches for a revoked
-// session, and a read without disableRefresh extends its expiry.
 jest.mock('@/lib/auth', () => ({
   auth: {
     api: {
@@ -60,8 +54,6 @@ jest.mock('@/lib/prisma', () => ({
     },
   },
 }));
-// Only the session is reread here; the container's own check is the
-// shared-container goldens'.
 jest.mock('@/lib/shared-containers/container-auth', () => ({
   createContainerAccessRevalidator:
     (
@@ -74,7 +66,6 @@ jest.mock('@/lib/shared-containers/container-auth', () => ({
       reauth(),
 }));
 jest.mock('@/lib/web-core/chat', () => ({}));
-// Core's per-session event stream, fed by the test.
 jest.mock('@/lib/agentic-core/core-facade', () => ({
   CoreApiError: class extends Error {},
   getCoreFacade: () => ({
@@ -127,7 +118,6 @@ const change = (sequence: number): Uint8Array =>
     `id: ${sequence}\nevent: conversation.changed\ndata: {"sequence":${sequence}}\n\n`,
   );
 
-/** The viewer's subscription to the chat, as the web core streams it. */
 function subscribe() {
   const session = webCoreTestSession(MOCK_VIEWER);
   return WEB_CORE_EVENT_HANDLERS.frames(
@@ -147,7 +137,6 @@ function subscribe() {
 async function nextItem(stream: ReturnType<typeof subscribe>) {
   const next = await stream.next();
   if (next.done || next.value.kind !== 'item') throw new Error('no item');
-  // The web core checks an item again before it sends it.
   await next.value.ready?.();
   return next.value.cursor.sequence;
 }

@@ -1,22 +1,3 @@
-// ---------------------------------------------------------------------------
-// Route bodies for a member's Linear account link (CAN-10227):
-// - `/api/v1/settings/linear-links/**`: Connect (start) answers not found
-//   unless linking is offered to the person (Bot triggers on and this
-//   deployment's Linear app configured). The read (marked unavailable) and
-//   Disconnect stay available with the flag off, so a person can always see
-//   and end their own links.
-// - `/api/v1/linear/link/callback`: Linear's redirect, on the web origin.
-//   Signed out, it sends the browser to sign in and back, spending nothing;
-//   otherwise it finishes the link and returns to Connections with
-//   `?linear=<outcome>`. Showing that outcome is CAN-10234's (the Triggers
-//   tab's Linear wiring); the tab reads the link state itself.
-// - `/api/v1/settings/linear-links/labels` (CAN-10221): Bot trigger labels in
-//   the linked workspaces, read and ensured with the app (labels.ts), under
-//   the same offer rule and a per-account rate limit.
-// An agent never calls these: an agent never grants its own access
-// (agent-actions allowlist).
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   accountLinearLabelEnsureInputSchema,
@@ -54,7 +35,6 @@ const log = loggerFor('linear-app/link');
 const NO_STORE = { 'cache-control': 'private, no-store' } as const;
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-/** The brand whose OAuth identity the "Linear" connection is issued under. */
 const LINEAR_LINK_BRAND_ID = 'unstoppable-code';
 
 const CONNECTIONS_PATH = settingsRouteToPath({
@@ -62,7 +42,6 @@ const CONNECTIONS_PATH = settingsRouteToPath({
   page: 'integrations',
 });
 
-/** The deployment's one registered link callback, on the web origin. */
 export function linearLinkRedirectUri(): string | null {
   const identity = oauthServerIdentityFor(LINEAR_LINK_BRAND_ID);
   return identity === null
@@ -70,11 +49,6 @@ export function linearLinkRedirectUri(): string | null {
     : `${identity.origin}${LINEAR_LINK_CALLBACK_PATH}`;
 }
 
-/**
- * Whether Linear linking is offered to this person: Bot triggers are on for
- * them and this deployment has the Linear app's config. The settings routes
- * and the callback all use this one rule.
- */
 async function linearLinkOffered(
   user: BrowserFeatureFlagUser & { readonly isAnonymous: boolean },
 ): Promise<boolean> {
@@ -94,7 +68,6 @@ export async function handleLinearLinksRead(
   });
 }
 
-/** `account.linear.link.start`: a refusal is a 200 result the tab shows. */
 export async function handleLinearLinkStart(
   request: Request,
 ): Promise<Response> {
@@ -126,7 +99,6 @@ const LABEL_DEPS: LinearLabelDeps = {
 
 const labelCallAllowed = createLinearLabelRateLimit();
 
-/** `account.linear.labels.read`: label names for Change label. */
 export async function handleLinearLabelsRead(
   request: Request,
 ): Promise<Response> {
@@ -143,7 +115,6 @@ export async function handleLinearLabelsRead(
   );
 }
 
-/** `account.linear.labels.ensure`: a refusal is a 200 result the tab ignores. */
 export async function handleLinearLabelEnsure(
   request: Request,
 ): Promise<Response> {
@@ -165,7 +136,6 @@ export async function handleLinearLabelEnsure(
   );
 }
 
-/** `account.linear.link.remove`: Disconnect. */
 export async function handleLinearLinkRemove(
   request: Request,
   linkId: string,
@@ -178,11 +148,6 @@ export async function handleLinearLinkRemove(
     : jsonError(404, 'Not found');
 }
 
-/**
- * Linear's install screen after a link, when the person is an admin of a
- * workspace without the app; null to finish on Connections. A failure to
- * start the install leaves the link as it is.
- */
 export async function installAfterLink(
   userId: number,
   linked: { organizationId: string; viewerAdmin: boolean } | null,
@@ -211,7 +176,6 @@ function seeOtherTo(location: string): Response {
   });
 }
 
-/** `GET /api/v1/linear/link/callback`. */
 export async function handleLinearLinkCallback(
   request: Request,
 ): Promise<Response> {
@@ -219,7 +183,6 @@ export async function handleLinearLinkCallback(
   const origin = linearAppWebOrigin() ?? '';
   const auth = await getCurrentSessionUser(request);
   if (!auth.ok) {
-    // Sign in, then come back here with Linear's code and state unspent.
     const back = `${LINEAR_LINK_CALLBACK_PATH}${url.search}`;
     return new Response(null, {
       status: 303,
@@ -249,9 +212,6 @@ export async function handleLinearLinkCallback(
       },
     },
   );
-  // CAN-10221: an admin of a workspace without the app goes on to Linear's
-  // install screen; anyone else lands on Connections, and the Triggers tab
-  // reads the workspace has no app ("Ask a Linear admin").
   const install = await installAfterLink(user.id, linked);
   if (install !== null) return seeOtherTo(install);
   const query = new URLSearchParams({ linear: outcome }).toString();

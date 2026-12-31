@@ -479,5 +479,5 @@ Version: 17.7.2
 License: MIT
 
 zod
-Version: 4.3.6
+Version: 4.6.7
 License: MIT

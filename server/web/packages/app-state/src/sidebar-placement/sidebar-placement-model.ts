@@ -11,11 +11,6 @@ import type {
   SidebarItemGroupMoveRequest,
 } from '@canopy/protocol/sidebar';
 
-/**
- * The one sortable-list move every sidebar list makes: `activeId` takes
- * `overId`'s index, the rows between shifting by one. `null` when either is
- * missing or they are the same row.
- */
 export function moveInOrder(
   order: readonly string[],
   activeId: string,
@@ -30,7 +25,6 @@ export function moveInOrder(
   return result;
 }
 
-/** Membership projection shared by hosts; validation and collapse policy stay with the caller. */
 export function moveSidebarItemMembership<T extends SidebarItemGroup>(
   groups: readonly T[],
   itemId: string,
@@ -49,12 +43,7 @@ export interface SidebarPlacementSnapshot {
   readonly order: readonly string[];
   readonly groups: readonly SidebarItemGroup[];
   readonly movableItemIds: ReadonlySet<string>;
-  /** Pinned root ids that accept membership-only edits while keeping their pinned slots. */
   readonly pinnedItemIds?: ReadonlySet<string>;
-  /**
-   * A code project's branch stacks, root first, as the writer groups them:
-   * a stack's rows move with its root. Omitted: every row stands alone.
-   */
   readonly stackUnits?: readonly (readonly string[])[];
 }
 export interface SidebarPlacementIntent {
@@ -94,7 +83,6 @@ export function validSidebarPlacement(
   );
 }
 
-/** Mirror the existing writer's row/empty-block placement without changing persistence. */
 function placeManualItem(
   order: readonly string[],
   groups: readonly SidebarItemGroup[],
@@ -155,7 +143,6 @@ function placeManualItem(
   return rest;
 }
 
-/** Replay interface intents over authoritative inventory; never manufacture rows or groups. */
 export function projectPlacements(
   confirmed: SidebarPlacementSnapshot,
   pending: readonly SidebarPlacementIntent[],
@@ -211,7 +198,6 @@ export function projectPlacements(
   };
 }
 
-/** Unpinned rows a group's in-flow block holds now, in `order`. */
 function blockRows(
   order: readonly string[],
   group: SidebarItemGroup,
@@ -221,7 +207,6 @@ function blockRows(
   return order.filter((id) => !pinnedItemIds?.has(id) && members.has(id));
 }
 
-/** A group move needs its group and an anchor beside another block. */
 export function validSidebarGroupMove(
   snapshot: SidebarPlacementSnapshot,
   request: Pick<SidebarItemGroupMoveRequest, 'groupId' | 'before' | 'after'>,
@@ -237,11 +222,6 @@ export function validSidebarGroupMove(
   );
 }
 
-/**
- * Where a moved group lands before its writer answers, as the writer places
- * it: the group's unpinned block, in its own order, beside the anchor's block.
- * An empty kept group has no rows; its anchor row is its slot.
- */
 export function projectSidebarGroupMove(
   snapshot: SidebarPlacementSnapshot,
   request: Pick<SidebarItemGroupMoveRequest, 'groupId' | 'before' | 'after'>,
@@ -288,8 +268,6 @@ export function projectSidebarGroupMove(
       }),
     };
   }
-  // Kept empty and all-pinned groups hold a slot in the order, as the writer
-  // moves blocks around them: an empty anchor group is that slot.
   const emptyGroups = groups.filter(
     (entry) =>
       entry.id !== group.id &&
@@ -315,7 +293,6 @@ export function projectSidebarGroupMove(
       ? Math.min(...positions)
       : Math.max(...positions) + 1;
   rest.splice(slot, 0, ...moving);
-  // Each empty group now sits above the first movable row after its slot.
   const emptyAnchors = new Map(
     emptyGroups.map((entry) => [
       entry.id,
@@ -324,7 +301,6 @@ export function projectSidebarGroupMove(
         .find((id) => !emptyIds.has(id) && snapshot.movableItemIds.has(id)),
     ]),
   );
-  // A stack's rows follow its root wherever the move put it.
   const placed = normalizeGroupedOrder(
     rest.filter((id) => !emptyIds.has(id)),
     groups,
@@ -350,10 +326,6 @@ export function projectSidebarGroupMove(
   };
 }
 
-/**
- * The order with each kept empty group's id at its slot: above the first row
- * of the block holding its anchor, or last without one.
- */
 function withEmptyGroupSlots(
   order: readonly string[],
   groups: readonly SidebarItemGroup[],
@@ -384,25 +356,18 @@ function withEmptyGroupSlots(
     .concat(slots.get(order.length) ?? []);
 }
 
-/** The desktop shell and Remote Control project the same Work Entry indices. */
 export interface SidebarPlacementChat {
   readonly workEntryId?: string;
   readonly projectLocalId?: string;
   readonly workEntryOrder?: number;
 }
 
-/** A code project's row as the shells list it; `order` sorts it. */
 export interface SidebarPlacementWorktree {
   readonly localId: string;
   readonly workspaceLocalId: string;
   readonly order?: number;
 }
 
-/**
- * Shows each scope's placed order: a Cowork chat takes its index, and a code
- * project's rows take the order slots they already hold, in placed order, so
- * rows the order does not list keep their places among them.
- */
 export function projectSidebarPlacementOrders<
   T extends {
     readonly standaloneChats: readonly SidebarPlacementChat[];

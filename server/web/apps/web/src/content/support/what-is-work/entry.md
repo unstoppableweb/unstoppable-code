@@ -2,7 +2,7 @@
 title: 'What is Work in Unstoppable Code?'
 description: 'A Work project holds chats, shared instructions, notes, prompts, attachments, and connected tools, with no repository, worktrees, or pull requests.'
 date: 2026-10-22
-updated: 2026-12-17
+updated: 2026-12-24
 author: drew-steadman
 category: work-without-code
 keywords:
@@ -19,7 +19,7 @@ Work in Unstoppable Code is for tasks that are not code, such as writing, resear
 
 **Desktop app only.** You create and organize Work projects in the desktop app. From [Remote control](/products/remote-control) in a browser or the mobile app, you can continue their chats or start new ones.
 
-In the app, Work projects use the **Cowork** label. You make one by choosing the **Cowork** project type. The [Work page](/work) shows what Work is built for.
+In the app, Work projects use the **Cowork** label. You make one by creating a project with only a name, or by adding a folder that isn't a git repository. The [Work page](/work) shows what Work is built for.
 
 ## What a Work project holds
 

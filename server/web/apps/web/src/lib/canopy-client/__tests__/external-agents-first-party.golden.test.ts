@@ -1,12 +1,3 @@
-/**
- * External agents on the web knows which connection the product owns
- * (CAN-9004). The server marks Slack's connection with `firstPartyClient`;
- * the browser client must keep it, because the shared page uses it to show
- * the connection's fixed access and to send the person to Settings →
- * Connections for Pause, Change computer and Disconnect instead of offering
- * its own Pause and Remove. A break hides that, so the web offers an access
- * editor and Remove for Slack's connection, which desktop doesn't.
- */
 import { createHttpExternalAgentsClient } from '../external-agents-client';
 
 const CONNECTION_ID = '9a9a9a9a-0000-4000-8000-000000000009';

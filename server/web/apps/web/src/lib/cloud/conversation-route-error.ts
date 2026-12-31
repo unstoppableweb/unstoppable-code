@@ -33,11 +33,6 @@ import {
 export const SHARED_CHAT_OWNER_SETTINGS_ERROR =
   'shared chat turns cannot override owner settings';
 
-/**
- * A rebuilt worktree's chat continuation (REG-3022 C3) that lost a race
- * before a turn: the worktree moved under its rehome, or the chat was
- * archived or purged. Answered as the chat and fork routes answer them.
- */
 export function chatContinuationRouteError(
   error: unknown,
 ): Response | undefined {
@@ -120,9 +115,6 @@ export function conversationRouteError(error: unknown): Response | undefined {
       },
     );
   }
-  // No guest-allowed model is resolvable right now (CAN-3026). Transient
-  // server-side gap, not a bad request — and never a silent fallback onto the
-  // persona default.
   if (error instanceof GuestModelUnavailableError) {
     return Response.json({ error: error.message }, { status: 503 });
   }
@@ -135,9 +127,6 @@ export function conversationRouteError(error: unknown): Response | undefined {
       },
     );
   }
-  // Being superseded (CAN-6856): retry with the same request id, since the
-  // supersede may yet find this send applied. Core's fenced refusal that the
-  // send fence didn't resolve reads the same: never a definitive refusal.
   if (
     error instanceof ChatSendSupersedePendingError ||
     isCoreCommandFencedError(error)
@@ -151,8 +140,6 @@ export function conversationRouteError(error: unknown): Response | undefined {
         },
       },
       {
-        // 503, not 409: a shipped browser retries any 5xx, but reads a 409
-        // it doesn't list as a refusal and takes the message back.
         status: 503,
         headers: {
           'Retry-After': '1',
@@ -161,7 +148,6 @@ export function conversationRouteError(error: unknown): Response | undefined {
       },
     );
   }
-  // The chat's user superseded this send (CAN-6856): it was not sent.
   if (error instanceof ChatSendSupersededError) {
     return Response.json(
       {

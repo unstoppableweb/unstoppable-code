@@ -16,26 +16,12 @@ interface RouteContext {
   params: Promise<{ chatId: string }>;
 }
 
-/**
- * Headers copied from Core onto the browser response. An allowlist rather than
- * a pass-through: Core's response also carries auth/lease plumbing that has no
- * business reaching a browser, and `content-disposition` is the one header the
- * download's filename depends on.
- */
 const FORWARDED_HEADERS = [
   'content-type',
   'content-length',
   'content-disposition',
 ] as const;
 
-/**
- * Whole-file byte download for one cloud session sandbox file (REG-2871).
- *
- * The bytes are never buffered on this hop: Core streams the sandbox read and
- * this route pipes `upstream.body` straight to the browser, so a 100 MiB file
- * costs a socket rather than a heap. `request.signal` is threaded through so a
- * cancelled download releases Core's read lease instead of stranding it.
- */
 export const GET = cloudRoute(
   'chats/[chatId]/files/download',
   async (request: Request, context: RouteContext) => {
@@ -46,9 +32,6 @@ export const GET = cloudRoute(
     if (!parsed.ok) {
       return Response.json(parsed.body, { status: parsed.status });
     }
-    // Same paid-wake boundary as the read route: a plain `<a download>` cannot
-    // set this header, so a cross-site navigation can never spend credits
-    // resuming a dormant sandbox.
     if (
       parsed.value.wake === true &&
       request.headers.get(CLOUD_SESSION_WAKE_HEADER) !==

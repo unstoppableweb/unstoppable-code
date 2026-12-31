@@ -1,12 +1,3 @@
-// ---------------------------------------------------------------------------
-// The managed delegation tools' port on cloud chats (CAN-6301). Every call
-// runs the `core.managedDelegation.*` web core operation in process, as the
-// chat owner's agent session (`agent-core-session.ts`), so the tools and the
-// UI share one implementation and one set of gates. Spawn binds the chat's
-// running turn and the tool call's key to that session; nothing an agent
-// sends can name them.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import type {
@@ -36,10 +27,8 @@ import {
 const QUERIES = CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS;
 const INSTRUCTIONS = CORE_MANAGED_DELEGATION_INSTRUCTION_DEFINITIONS;
 
-/** The operations' idempotency key and Core's `callKey` limit. */
 const KEY_MAX_CHARS = 512;
 
-/** A tool call's key within the operations' limit, the same on a retry. */
 function boundedKey(key: string): string {
   return key.length <= KEY_MAX_CHARS
     ? key
@@ -65,7 +54,6 @@ const DELEGATION_ERROR_CODES: Readonly<Record<AgentDelegationErrorCode, true>> =
 
 const OPERATION_CODE_PREFIX = 'core.managedDelegation.';
 
-/** The delegation code an operation code carries (`core.managedDelegation.policyBlocked`). */
 function delegationCodeOf(
   operationCode: string | undefined,
 ): AgentDelegationErrorCode | undefined {
@@ -79,12 +67,6 @@ function delegationCodeOf(
   );
 }
 
-/**
- * An operation's refusal as the delegation error the tools return: its
- * delegation code when it carries one, `not_found` as a delegation outside
- * the caller's tree, and anything else (the flag off, the owner's account
- * gone, Core unreachable) as unavailable or a runtime error.
- */
 export function delegationErrorOfOperation(
   error: unknown,
 ): AgentDelegationError {
@@ -127,7 +109,6 @@ async function run<T>(
   }
 }
 
-/** The calling chat as the operations name it. */
 function chatParams(host: WebAgentActionHost): {
   readonly scope: { readonly workspaceId: string; readonly worktreeId: string };
   readonly chatId: string;
@@ -141,7 +122,6 @@ function chatParams(host: WebAgentActionHost): {
   };
 }
 
-/** What the port runs on; tests replace it. */
 export interface WebManagedDelegationPortDeps {
   readonly session: (host: WebAgentActionHost) => Promise<WebCoreSession>;
   readonly call: <Result extends ZodType>(
@@ -152,8 +132,6 @@ export interface WebManagedDelegationPortDeps {
   ) => Promise<z.output<Result>>;
 }
 
-// Loaded lazily, as the other web core ports load them: the web core's
-// handlers load the whole server graph.
 const DEFAULT_DEPS: WebManagedDelegationPortDeps = {
   session: async (host) =>
     (await import('./agent-core-session')).webAgentCoreSession(host),
@@ -166,7 +144,6 @@ const DEFAULT_DEPS: WebManagedDelegationPortDeps = {
     ),
 };
 
-/** The cloud managed delegation port over the web core operations. */
 export function createWebManagedDelegationPort(
   deps: WebManagedDelegationPortDeps = DEFAULT_DEPS,
 ): AgentManagedDelegationPort<WebAgentActionHost> {
@@ -284,7 +261,6 @@ export function createWebManagedDelegationPort(
                     ? {}
                     : { ifBusy: request.ifBusy }),
                 }),
-            // The same call always names the same run.
             operationId: agentActionUuid(`delegation-message:${key}`),
             _meta: { idempotencyKey: boundedKey(key) },
           },

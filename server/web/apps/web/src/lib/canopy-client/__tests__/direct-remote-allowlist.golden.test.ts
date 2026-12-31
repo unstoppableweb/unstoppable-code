@@ -1,30 +1,3 @@
-/**
- * Golden: the browser controller allowlist (CAN-5985).
- *
- * The web composite drives a directly controlled computer through
- * `createDirectRemoteChild`, and the desktop host lets a browser-kind
- * controller use only `BROWSER_CONTROLLER_CHANNELS`. This suite proves the
- * list is complete and no wider than the web needs:
- *
- * - It equals `deriveRemoteIpcChannels` over `WEB_DIRECT_REMOTE_OPERATIONS`
- *   under the web capabilities, so a channel added to any reachable branch of
- *   the adapter's manifest fails here until it is reviewed into the list.
- * - Every `QueryMap`, `CommandMap` and `DomainEventMap` operation (the tables
- *   are mapped types, so a new operation does not compile without a
- *   scenario) runs through the real composite with a direct child over a
- *   transport that refuses any channel outside the list. Conditional branches
- *   have one scenario each. A channel outside the list fails unless the
- *   manifest marks it hidden by a capability the web leaves off, and then
- *   the adapter must refuse it before the transport.
- * - Every listed channel is reached by some scenario, and every entry is a
- *   `tunnel` channel on the desktop.
- * - The transport also applies the host's browser argument policies
- *   (`browserInvocationAllowed`), and no scenario sends an argument a
- *   browser is refused: the owner lookup's `{ path }` (CAN-7433), or a
- *   discard description's `recovery` or a deletion's
- *   `discardPendingRecovery` in any shape but the adapter's (CAN-7443,
- *   CAN-7444).
- */
 import {
   type CanopyCapabilities,
   type CommandMap,
@@ -37,6 +10,7 @@ import {
 import {
   RemoteIpcChannelUnauthorizedError,
   UnsupportedOperationError,
+  createIpcCanopyClient,
 } from '@canopy/ipc-canopy-client';
 import { buildCloudShellState } from '@/lib/cloud-client/cloud-snapshot';
 import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
@@ -83,13 +57,26 @@ import { effectiveDirectCapabilities } from '../direct-capabilities';
 import { WEB_CAPABILITIES } from '../web-capabilities';
 import { cloudCapabilitiesFor } from '../cloud-canopy-client';
 import { dispatchRemoteShellCommand } from '../remote-shell-commands';
+import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
+import { alignShellToSessionViewModel } from '../shell-view-model';
+import type { RemoteControlEntityEnvelope } from '@canopy/protocol/remote-control/shell';
+import {
+  applyRemoteControlEntity,
+  emptyRemoteControlShellState,
+} from '@/components/remote-control/remote-control-types';
+import { canOpenAgentSentSender } from '@/components/remote-control/agent-sent-sender-access';
+import { selectAppAdvisorWorkEntries } from '@/components/remote-control/remote-control-app-advisor-chat';
+import { listScriptsForTarget } from '@/components/remote-control/remote-control-scripts-panel';
+import { mergeChatShellStates } from '@/components/chat/chat-shell-state';
+import { resolveChatCommandRoute } from '@/components/chat/chat-command-route';
+import {
+  shellStateFromFilesOnly,
+  shellStateFromSessionViewModel,
+} from '@/components/chat/use-direct-remote-control';
+import { connectedFilesOnly } from '@/lib/remote-control-direct/owner-host';
+import type { RemoteFilesOnlyFeature } from '@canopy/protocol/remote-control';
 
 const C = REMOTE_IPC_CHANNELS;
-/**
- * The web capabilities for a direct computer as the manifest reads them,
- * before the allowlist narrows them (narrowing first would hide a missing
- * channel behind the capability it denies).
- */
 const WEB_CAPABILITY_VALUES: Readonly<Record<string, unknown>> = {
   ...DIRECT_REMOTE_BASE_CAPABILITIES,
 };
@@ -112,7 +99,6 @@ const COWORK_CHAT = {
   workEntryId: 'entry-1',
 };
 
-/** The standalone chat target a Cowork composer sends for its `/` menu. */
 const STANDALONE_TARGET = {
   kind: 'standalone',
   projectLocalId: COWORK_CHAT.projectLocalId,
@@ -168,7 +154,6 @@ const PLAN = {
   ],
 };
 
-/** A chat visual's reference, as its `tool_result` block holds it. */
 const VISUAL_SHA = 'a'.repeat(64);
 const VISUAL_REFERENCE = {
   version: 1,
@@ -181,7 +166,6 @@ const VISUAL_REFERENCE = {
   maxHeight: 400,
 } as const;
 
-/** One delegation run of `chat-1`, the target of the delegate reads. */
 const DELEGATION_TARGET = {
   kind: 'delegation',
   chatId: 'chat-1',
@@ -199,7 +183,6 @@ const MODS_OFF: ClaudeModsUpdate = {
   modsDisabled: true,
 };
 
-/** The computer's exact New Task base catalogue for `single` (CAN-7437). */
 const BRANCH_TARGETS = {
   supported: true,
   branches: [
@@ -215,20 +198,16 @@ const BRANCH_TARGETS = {
   defaultBranch: 'main',
 };
 
-/** A custom Bot the computer shows (CAN-7400). */
 const CUSTOM_BOT_ID = 'bot_01hzx3k7q8m2v4c6b9n0p1r5st';
 
-/** A voice call's id, as the browser picks it (CAN-8620). */
 const VOICE_CALL_ID = 'call_demo_0123456789';
 
-/** A voice call request's `op`, or null. */
 function voiceCallOp(request: unknown): unknown {
   return typeof request === 'object' && request !== null && 'op' in request
     ? request.op
     : null;
 }
 
-/** The computer's answers on the voice call channel (CAN-8620). */
 function voiceCallReply(request: unknown): unknown {
   const op = voiceCallOp(request);
   if (op === 'capabilities')
@@ -242,7 +221,6 @@ function voiceCallReply(request: unknown): unknown {
   return { ok: true };
 }
 
-/** Replies that let each multi-step branch reach its last channel. */
 const REPLIES: Replies = {
   [C.voiceCallSignal]: voiceCallReply,
   [C.botsList]: () => ({
@@ -351,7 +329,6 @@ const REPLIES: Replies = {
   }),
   [C.modelRegistryGet]: () => ({ claude: [{ id: 'opus' }], codex: [] }),
   [C.workEntriesCreate]: () => ({ entry: { id: 'entry-2' } }),
-  // The Orchestrator: one Work Entry whose tabs are the chat state above.
   [C.workEntriesList]: () => ({
     entries: [{ id: 'entry-a', title: 'Trip', createdAt: NOW }],
   }),
@@ -394,23 +371,16 @@ const REPLIES: Replies = {
   [C.appAdvisorSettingsPatch]: () => ({ ok: true }),
 };
 
-// ---------------------------------------------------------------------------
-// Recording transport and composite.
-// ---------------------------------------------------------------------------
-
 interface Observation {
   readonly operation: string;
   readonly channel: string;
-  /** `transport`: reached the transport; `refused`: the adapter refused it. */
   readonly via: 'transport' | 'refused';
-  /** An invoke's arguments, as the transport received them. */
   readonly args?: readonly unknown[];
 }
 
 interface Recorder {
   current: string;
   readonly observations: Observation[];
-  /** Push listeners, so a scenario can deliver a computer push. */
   readonly listeners: Map<string, Set<(...args: unknown[]) => void>>;
 }
 
@@ -464,37 +434,22 @@ function directComposite(
   const transport = recordingTransport(recorder);
   const child = createDirectRemoteChild({
     transport,
-    // The App Advisor surface records into the same observations.
     appAdvisorTransport: transport,
     uploadFile: (fileName) => Promise.resolve(`/uploads/${fileName}`),
-    // U7: answered by the session method, never a channel.
     settleSecretRequest: () => Promise.resolve({ accepted: true }),
-    // CAN-7400: a computer that announces Bots, so a custom Bot's branch
-    // reaches the registry read.
     botsSupport: () => 'supported',
-    // CAN-8299: ...and Bot archive, so Archive, Unarchive and the running
-    // archive reach their channels.
     botsArchiveSupport: () => 'supported',
-    // CAN-9877: ...and the organization's suggested Bots, for the Bots list.
     suggestedBotsSupported: () => true,
-    // CAN-10466: ...and a custom Bot's triggers, for its read-only settings.
     botTriggersSupported: () => true,
-    // CAN-10512: ...and its schedules, read only, too.
     botSchedulesSupported: () => true,
-    // Bot work: ...and a Bot's work record, for its read-only Work panel.
     botWorkSupported: () => true,
-    // ...and the schedule impact read a chat close checks first.
+    botModeSupported: () => true,
+    botSignInsSupported: () => true,
     archiveScheduleImpactSupported: () => true,
-    // ...and a chat's workflow run, for its workflow card (CAN-9286).
     chatWorkflowRunsSupported: () => true,
-    // ...and its agents' transcripts, which the card opens (CAN-9286).
     chatWorkflowAgentTranscriptsSupported: () => true,
-    // ...and voice calls from this browser, for voice mode (CAN-8620).
     voiceCallsSupported: () => true,
-    // ...and its agents' Slack interest terms, for their Slack tabs
-    // (CAN-9847).
     slackInterestTermsSupported: () => true,
-    // ...and file reads by root and path alone (CAN-8398 R-b).
     rootRelativeFilesSupported: () => true,
     ...(deliveryEditTokensSupported ? { deliveryEditTokensSupported } : {}),
     subscribeConnectionStatus: (handler) => {
@@ -512,7 +467,6 @@ function directComposite(
   return { child, composite };
 }
 
-/** Voice mode's media side without WebRTC: one candidate, then the offer. */
 function fakeVoicePeer(events: VoiceCallPeerEvents): VoiceCallPeer {
   return {
     offer: () => {
@@ -532,7 +486,6 @@ function fakeVoicePeer(events: VoiceCallPeerEvents): VoiceCallPeer {
   };
 }
 
-/** An argument whose shape the composite and adapter route on loosely. */
 function opaque<T>(label: string): T {
   const value: unknown = { opaque: label };
   return value as T;
@@ -541,10 +494,6 @@ function opaque<T>(label: string): T {
 function args<T>(value: unknown): T {
   return value as T;
 }
-
-// ---------------------------------------------------------------------------
-// Scenarios: mapped over every operation.
-// ---------------------------------------------------------------------------
 
 type QueryScenarios = {
   [K in QueryName]: readonly QueryMap[K]['args'][];
@@ -558,7 +507,6 @@ type EventScenarios = {
 
 const QUERY_SCENARIOS: QueryScenarios = {
   'worktree.baseBranches': [{ workspaceId: 'single' }],
-  // Composite routing: a paired computer answers its own refusal.
   'catalog.invocables.list': [
     { workspaceLocalId: 'single', params: { chatId: 'chat-1' } },
   ],
@@ -625,6 +573,8 @@ const QUERY_SCENARIOS: QueryScenarios = {
   'referencePreview.linearScope': [opaque('linear')],
   'referencePreview.linearTeams': [opaque('teams')],
   'referencePreview.linearIssue': [opaque('issue')],
+  'referencePreview.issue': [opaque('tracker-issue')],
+  'referencePreview.issueKeys': [opaque('tracker-keys')],
   'referencePreview.githubScope': [opaque('github')],
   'referencePreview.githubOrigin': [opaque('origin')],
   'referencePreview.github': [opaque('github')],
@@ -655,7 +605,6 @@ const QUERY_SCENARIOS: QueryScenarios = {
   'editor.slashCommands': [args({ payload: WORKTREE })],
   'editor.invocables': [
     args({ payload: { target: { kind: 'worktree', ...CHAT } } }),
-    // A Cowork chat's inventory, resolved to its Work Entry on the computer.
     args({
       payload: { target: STANDALONE_TARGET },
       target: {
@@ -679,9 +628,7 @@ const QUERY_SCENARIOS: QueryScenarios = {
       target: { workspaceLocalId: 'single' },
     }),
   ],
-  // CAN-7433: the computer's clones, quotas and repository owner lookup.
   'cloneJobs.list': [{}],
-  // CAN-7442: the computer's installed-item status.
   'installedItems.listStatus': [{}, { context: { kind: 'personal' } }],
   'providerUsage.get': [{}, { workspaceLocalId: 'single' }],
   'orgProjects.findRepositoryOwner': [
@@ -701,7 +648,6 @@ const COMMAND_SCENARIOS: CommandScenarios = {
   'models.refresh': [{ workspaceLocalId: 'single' }],
   'cloneJobs.cancel': [{ jobId: 'job-1' }],
   'cloneJobs.dismiss': [{ jobId: 'job-1' }],
-  // CAN-7442: installed-item changes and installs with no source URL.
   'installedItems.setStatus': [
     {
       target: { kind: 'plugin', marketplaceId: 'acme', pluginName: 'lint' },
@@ -802,10 +748,8 @@ const COMMAND_SCENARIOS: CommandScenarios = {
   'workspace.delete': [
     args({ workspaceId: 'single' }),
     args({ workspaceId: 'multi' }),
-    // The project-deletion discard supersedes an interrupted deletion first.
     args({ workspaceId: 'single', supersedeInterruptedDeletion: 'op-1' }),
     args({ workspaceId: 'multi', supersedeInterruptedDeletion: 'op-1' }),
-    // ...and discards the pending archive recovery it confirmed (CAN-7444).
     args({ workspaceId: 'single', discardPendingRecovery: PENDING_RECOVERY }),
     args({ workspaceId: 'multi', discardPendingRecovery: PENDING_RECOVERY }),
   ],
@@ -819,8 +763,6 @@ const COMMAND_SCENARIOS: CommandScenarios = {
   'worktree.recovery.setAside': [args(RECOVERY_TARGET)],
   'worktree.discard.describe': [
     args({ workspaceId: 'single' }),
-    // Auto Delete attention always asks with `recovery`; the adapter sends
-    // it under the web capabilities (CAN-7444).
     args({
       workspaceId: 'single',
       worktreeId: 'wt-a',
@@ -945,8 +887,6 @@ const COMMAND_SCENARIOS: CommandScenarios = {
   'onboardingTips.update': [opaque('tips')],
   'suggestions.update': [opaque('suggestions')],
   'claudeMods.update': [MODS_OFF],
-  // Shell commands (CAN-5985), one scenario per branch. The upload runs
-  // first: the same child sends the attachment it minted.
   'chat.attachments.upload': [
     args({
       workspaceLocalId: 'single',
@@ -957,7 +897,6 @@ const COMMAND_SCENARIOS: CommandScenarios = {
       contentSha256: 'a'.repeat(64),
     }),
   ],
-  // Answered by the composite: the computer's stored copy expires on its own.
   'chat.attachments.delete': [
     args({ workspaceLocalId: 'single', chatId: 'chat-1', attachmentId: 'a-1' }),
   ],
@@ -1041,7 +980,16 @@ const COMMAND_SCENARIOS: CommandScenarios = {
   ],
   'chat.setPlanMode': [args({ payload: { ...CHAT, planMode: true } })],
   'chat.setFastMode': [args({ payload: { ...CHAT, fastMode: true } })],
-  'chat.setPluginSelections': [args({ payload: { ...CHAT, selections: {} } })],
+  'chat.setPluginSelections': [
+    args({ payload: { ...CHAT, selections: {} } }),
+    args({
+      payload: {
+        ...CHAT,
+        selections: {},
+        basedOnChatPlugins: { pluginSelections: {} },
+      },
+    }),
+  ],
   'chat.answerQuestion': [
     args({ payload: { ...CHAT, requestId: 'q-1', answers: [] } }),
   ],
@@ -1119,7 +1067,6 @@ const COMMAND_SCENARIOS: CommandScenarios = {
     args({ payload: { chatId: 'chat-9', workEntryId: 'entry-a' } }),
     args({ payload: { chatId: 'chat-10' } }),
   ],
-  // The question `q-1` arrives on the App Advisor surface first (see below).
   'appAdvisor.answerQuestion': [
     args({
       payload: {
@@ -1193,10 +1140,6 @@ const EVENT_SCENARIOS: EventScenarios = {
   'worktree.activityChanged': [undefined, WORKTREE],
 };
 
-// ---------------------------------------------------------------------------
-// Running and judging.
-// ---------------------------------------------------------------------------
-
 function entryFor(operation: string): RemoteOperationChannels | undefined {
   const tables: readonly Readonly<Record<string, RemoteOperationChannels>>[] = [
     REMOTE_QUERY_CHANNELS,
@@ -1211,10 +1154,6 @@ function entryFor(operation: string): RemoteOperationChannels | undefined {
   return undefined;
 }
 
-/**
- * Whether the manifest says `channel` is reachable from `operation` only
- * through a capability the web leaves off.
- */
 function hiddenOnWeb(operation: string, channel: string): boolean {
   const entry = entryFor(operation);
   if (!entry) return false;
@@ -1236,8 +1175,6 @@ async function runEverything(): Promise<Recorder> {
         via: 'refused',
       });
   };
-  // The composite drops a remote subscription the child refuses, so the
-  // refusal is recorded where the child raises it.
   const subscribe = child.subscribe.bind(child);
   child.subscribe = (name, handler, filter) => {
     try {
@@ -1258,8 +1195,6 @@ async function runEverything(): Promise<Recorder> {
       });
     }
   }
-  // Orchestrator questions arrive on the App Advisor surface while the
-  // Orchestrator is shown; any other renderer request is refused at once.
   recorder.current = 'appAdvisor.changed';
   const stopQuestions = composite.subscribe(
     'appAdvisor.changed',
@@ -1303,9 +1238,6 @@ async function runEverything(): Promise<Recorder> {
       }
     }
   }
-  // One delegate read per method, each on its own channel (CAN-7432); a
-  // logical field read rides the block-reads gate. A primary target's content
-  // read reaches no channel: primary content reads stay off on direct.
   recorder.current = 'transcripts';
   const signal = new AbortController().signal;
   const source = {
@@ -1341,8 +1273,6 @@ async function runEverything(): Promise<Recorder> {
   expect(recorder.observations.length).toBe(before);
   recorder.current = 'sharedMultiRepo';
   expect(composite.sharedMultiRepo).toBeUndefined();
-  // CAN-8299: the computer's Bot registry and Bot archive. No web surface
-  // mounts them yet, so they are driven on the child itself.
   recorder.current = 'bots';
   const bots = child.bots;
   if (!bots) throw new Error('missing bots');
@@ -1350,21 +1280,26 @@ async function runEverything(): Promise<Recorder> {
   await bots.archive({ botId: CUSTOM_BOT_ID });
   await bots.archiveProgress({ botId: CUSTOM_BOT_ID });
   await bots.unarchive({ botId: CUSTOM_BOT_ID });
-  // CAN-9877: the organization's suggested Bots and their cue, as the web
-  // Bots section reads them.
   await bots.suggestedBots?.({
     organizationId: 'org-1',
     expectedAccountId: 'account-1',
   });
   bots.subscribe(() => undefined)();
-  // CAN-10466: a custom Bot's triggers, as its read-only settings read them.
   await bots.botTriggers?.(CUSTOM_BOT_ID);
-  // CAN-10512: its schedules, as its read-only settings will read them.
   await bots.botSchedules?.(CUSTOM_BOT_ID);
-  // Bot work: its work record, as its read-only Work panel reads it.
   await bots.botWork?.(CUSTOM_BOT_ID);
-  // The schedules a chat close would break, read through the composite as
-  // the panel grid does before it closes a chat.
+  await bots.botMode?.(CUSTOM_BOT_ID);
+  await bots.botSignIns?.(CUSTOM_BOT_ID);
+  await bots.resolveBotSignIn?.(
+    {
+      itemId: 'bot_sign_in_0b8a3c1e-5d2f-4a6b-9c7d-1e2f3a4b5c6d',
+      botId: CUSTOM_BOT_ID,
+      origin: 'https://mail.example.com',
+      lastAt: '2026-11-08T00:00:00.000Z',
+      runTitle: null,
+    },
+    'dismissed',
+  );
   recorder.current = 'archiveScheduleImpact';
   const archiveImpact = composite.archiveScheduleImpact;
   if (!archiveImpact?.supports('demo-project'))
@@ -1376,12 +1311,9 @@ async function runEverything(): Promise<Recorder> {
       chatIds: ['chat-1'],
     })
     .catch(() => undefined);
-  // ...and as a bulk removal does, for a whole task.
   await archiveImpact
     .list({ projectId: 'demo-project', worktreeId: 'demo-main' })
     .catch(() => undefined);
-  // A chat's workflow run, by the chat's ids, as its workflow card reads it
-  // (CAN-9286).
   recorder.current = 'workflowRuns';
   const scope = {
     workspaceId: 'demo-project',
@@ -1391,7 +1323,6 @@ async function runEverything(): Promise<Recorder> {
   if (!composite.workflowRuns?.supports(scope))
     throw new Error('missing workflowRuns');
   await composite.workflowRuns.read(scope, 'wf_demo');
-  // ...and one of its agents' transcripts, as the card opens it.
   recorder.current = 'workflowAgentTranscripts';
   if (!composite.workflowRuns.agentTranscripts?.supports(scope))
     throw new Error('missing workflowAgentTranscripts');
@@ -1400,8 +1331,6 @@ async function runEverything(): Promise<Recorder> {
     'wf_demo',
     'agent-1',
   );
-  // An agent's Slack tab (CAN-9847): the Orchestrator's and a Bot's terms,
-  // and the removal of a listed one, by the agent and the term's text only.
   recorder.current = 'slackInterestTerms';
   if (!composite.slackInterestTerms?.supports())
     throw new Error('missing slackInterestTerms');
@@ -1411,8 +1340,6 @@ async function runEverything(): Promise<Recorder> {
     botId: 'bot_01jabcdefghjkmnpqrstvwxyz0',
   });
   await composite.slackInterestTerms.remove({ kind: 'orchestrator' }, '#12544');
-  // Voice mode, as a chat's composer starts, mutes and stops it (CAN-8620):
-  // the call's signaling and the computer's events on the call channels.
   recorder.current = 'voiceCalls';
   const voiceTarget = {
     projectId: 'demo-project',
@@ -1422,7 +1349,6 @@ async function runEverything(): Promise<Recorder> {
   const voiceMode = composite.voiceMode;
   if (!voiceMode?.offers(voiceTarget)) throw new Error('missing voiceMode');
   voiceMode.start({ key: 'voice', target: voiceTarget });
-  // Until the call has started and this side's candidate went out.
   const iceSent = (): boolean =>
     recorder.observations.some(
       (entry) =>
@@ -1434,9 +1360,6 @@ async function runEverything(): Promise<Recorder> {
   if (!iceSent()) throw new Error('voice mode never started its call');
   voiceMode.setMuted(true);
   voiceMode.stop();
-  // Gap 1 of CAN-6718: every harness setup call and push, through the
-  // composite. Replies are not the shapes the readers take, so the calls
-  // reject after the transport; only the channel and arguments matter here.
   recorder.current = 'harnessSetup';
   const setup = composite.harnessSetup;
   if (!setup) throw new Error('missing harnessSetup');
@@ -1509,19 +1432,16 @@ describe('browser controller allowlist (golden)', () => {
       harness
         .filter((each) => each.channel === channel)
         .map((each) => each.args);
-    // Only the device-code method, never the browser method or its page.
     expect(argsOf(C.codexLoginStart)).toEqual([
       [{ confirmPause: true, method: 'chatgptDeviceCode' }],
     ]);
     expect(argsOf(C.authTerminalWrite)).toEqual([
       [{ sessionId: 'session-1', data: 'code-123\r' }],
     ]);
-    // Cursor's link is the browser's to open: the computer requires it.
     expect(argsOf(C.cursorConnectionConnect)).toEqual([[{ signInLink: true }]]);
     const reached = new Set(recorder.observations.map((each) => each.channel));
     expect(reached.has('codex-login:open-browser')).toBe(false);
     expect(reached.has('auth-terminal:resize')).toBe(false);
-    // The host refuses the shapes a browser must never send.
     const refusedCalls: readonly (readonly [string, readonly unknown[]])[] = [
       [C.codexLoginStart, [{ confirmPause: true, method: 'chatgpt' }]],
       [
@@ -1548,8 +1468,6 @@ describe('browser controller allowlist (golden)', () => {
       expect([channel, browserInvocationAllowed(channel, refusedArgs)]).toEqual(
         [channel, false],
       );
-    // The exact-key match compares keys one by one: a key holding a comma
-    // never stands in for two (CAN-6718 review).
     expect(
       hasExactKeys({ cols: 1, provider: 'x', rows: 1 }, [
         'provider',
@@ -1596,8 +1514,6 @@ describe('browser controller allowlist (golden)', () => {
     ]);
     expect(argsOf(C.cloneJobsCancel)).toEqual([['job-1']]);
     expect(argsOf(C.cloneJobsDismiss)).toEqual([['job-1']]);
-    // CAN-8398 R-b: a computer that reads `file` alone gets no host path,
-    // in a shape the host admits from a browser.
     const reads = argsOf(C.fileReadContent);
     expect(reads).toEqual([
       [
@@ -1636,7 +1552,6 @@ describe('browser controller allowlist (golden)', () => {
       );
     const described = argsOf(C.worktreeDiscardDescribe);
     expect(described).toHaveLength(3);
-    // The recovery-aware description carries exactly the reviewed request.
     expect(described.filter(hasKey('recovery'))).toEqual([
       [
         {
@@ -1667,7 +1582,6 @@ describe('browser controller allowlist (golden)', () => {
       worktreeRecovery: true,
       worktreeRecoveryResolution: true,
     });
-    // A web without a paired computer (cloud chats) leaves all three off.
     const cloudOnly = createWorkspacesCanopyClient({
       cloud: null,
       remote: null,
@@ -1790,7 +1704,6 @@ describe('browser controller allowlist (golden)', () => {
         },
       ],
     ]);
-    // Never a URL, a marketplace add or a harness record.
     expect(BROWSER_CONTROLLER_CHANNEL_SET.has('plugins:addMarketplace')).toBe(
       false,
     );
@@ -1879,8 +1792,6 @@ describe('browser controller allowlist (golden)', () => {
     ).toEqual([]);
   });
 
-  // CAN-7439, CAN-7444: the archive recovery list and its Resolve and
-  // Finish reach the computer through the refusing transport.
   it('lists, resolves, finishes and sets aside archive recovery through the transport (CAN-7444, CAN-7014)', async () => {
     const capabilities = directRemoteCapabilities();
     expect(capabilities.worktreeRecoveryReads).toBe(true);
@@ -2061,7 +1972,6 @@ describe('browser controller allowlist (golden)', () => {
     });
     expect(listOnly.capabilities.worktreeRecoveryReads).toBe(true);
     expect(listOnly.capabilities.worktreeRecoverySetAside).not.toBe(true);
-    // A link that is not active reports none of them.
     for (const status of ['pending', 'reconnecting', 'inactive'] as const) {
       const dropped = createDirectRemoteChild({
         transport: recordingTransport(recorder),
@@ -2088,8 +1998,6 @@ describe('browser controller allowlist (golden)', () => {
         ),
       ]).toEqual([status, none]);
     }
-    // The actions mean nothing without the list: a child reporting them
-    // without `worktreeRecoveryReads` gets none.
     const withoutReads = new Proxy(child, {
       get: (target, key, receiver): unknown =>
         key === 'capabilities'
@@ -2121,8 +2029,6 @@ describe('browser controller allowlist (golden)', () => {
     expect(capabilities.terminalPty).toBe(false);
     expect(capabilities.terminalHistoryRefresh).toBe(false);
     expect(WEB_CAPABILITIES.terminalHistoryRefresh).toBe(false);
-    // Cloud defines its capabilities separately. Browsers are terminal-free,
-    // so no ticket owns a paired terminal route for them.
     expect(cloudCapabilitiesFor(false).terminalHistoryRefresh).toBe(false);
     expect(capabilities.fileSystemAccess).toBe('read');
     for (const channel of BROWSER_CONTROLLER_CHANNELS) {
@@ -2198,7 +2104,6 @@ describe('browser controller allowlist (golden)', () => {
     expect(BROWSER_CONTROLLER_CHANNEL_SET.has(C.homeListBranchTargets)).toBe(
       true,
     );
-    // A direct id's read reaches the computer with exactly its workspace.
     const recorder = newRecorder('worktree.baseBranches');
     const { composite } = directComposite(recorder);
     await expect(
@@ -2212,7 +2117,6 @@ describe('browser controller allowlist (golden)', () => {
         args: [{ workspaceId: 'single' }],
       },
     ]);
-    // A cloud id answers the typed unsupported result without the computer.
     const cloudRecorder = newRecorder('worktree.baseBranches');
     const paired = createWorkspacesCanopyClient({
       cloud: createCloudCanopyClient({
@@ -2229,7 +2133,6 @@ describe('browser controller allowlist (golden)', () => {
     ).resolves.toEqual({ supported: false, branches: [], defaultBranch: null });
     expect(cloudRecorder.observations).toEqual([]);
 
-    // An exact base reaches worktree:create unchanged; no base sends none.
     const creates = newRecorder('worktree.create');
     const created = directComposite(creates).composite;
     await created.command(
@@ -2286,7 +2189,6 @@ describe('browser controller allowlist (golden)', () => {
     expect(capabilities.planProposalReview).toBe(true);
     expect(capabilities.chatWorkflows?.planReview).toBe(true);
     expect(capabilities.chatFailureRetry).toBe(true);
-    // Each composes channels a browser controller already reaches.
     expect(BROWSER_CONTROLLER_CHANNEL_SET.has(C.chatCommand)).toBe(true);
     expect(BROWSER_CONTROLLER_CHANNEL_SET.has(C.trackedPlansUpdate)).toBe(true);
     expect(BROWSER_CONTROLLER_CHANNEL_SET.has(C.chatGetTranscriptPage)).toBe(
@@ -2301,14 +2203,19 @@ describe('browser controller allowlist (golden)', () => {
     const recorder = await runEverything();
     const violations = recorder.observations.filter((observation) => {
       if (BROWSER_CONTROLLER_CHANNEL_SET.has(observation.channel)) return false;
-      // A channel outside the list must never reach the transport, and the
-      // adapter may refuse one only when the web hides its branch.
       return (
         observation.via === 'transport' ||
         !hiddenOnWeb(observation.operation, observation.channel)
       );
     });
     expect(violations).toEqual([]);
+    expect(
+      JSON.stringify(
+        recorder.observations
+          .filter((observation) => observation.channel === C.chatCommand)
+          .map((observation) => observation.args),
+      ),
+    ).toContain('"basedOnChatPlugins":{"pluginSelections":{}}');
     const reached = new Set(
       recorder.observations
         .filter((observation) => observation.via === 'transport')
@@ -2326,7 +2233,6 @@ describe('browser controller allowlist (golden)', () => {
       target: { workspaceLocalId: 'single', worktreeLocalId: 'wt-a' },
       payload: { ...CHAT, userMessageId: 'user-1', text: 'Hi' },
     };
-    // Direct: the computer's chat command, within the allowlist.
     const recorder = newRecorder('bus');
     const { child } = directComposite(recorder);
     const direct = await dispatchRemoteShellCommand(child, request);
@@ -2335,7 +2241,6 @@ describe('browser controller allowlist (golden)', () => {
     expect(recorder.observations.map((each) => each.channel)).toEqual([
       C.chatCommand,
     ]);
-    // Session lifecycle stays on the session's own command path.
     expect(
       dispatchRemoteShellCommand(child, {
         type: 'portal.state.request',
@@ -2344,8 +2249,6 @@ describe('browser controller allowlist (golden)', () => {
     ).toBeNull();
   });
 
-  // CAN-8814: a computer whose open session checks a delivery editor's
-  // session says so in its projects' capabilities, read at call time.
   it("reports a paired computer's delivery edit sessions in its projects' capabilities while its session checks them", () => {
     let checks = false;
     const { composite } = directComposite(newRecorder('bus'), () => checks);
@@ -2358,13 +2261,8 @@ describe('browser controller allowlist (golden)', () => {
     );
   });
 
-  // CAN-5386: the composer reads the cloud slash inventory only where the
-  // target serves it. A cloud project's read reaches the cloud; a paired
-  // computer keeps its own `/` rows, so a read with no project id stays with
-  // it; with no computer it reaches the cloud.
   it('sends cloud slash inventory reads to the cloud, keeps id-less ones on a paired computer, and sends them to the cloud without one', async () => {
     const cloudReads: unknown[] = [];
-    // Only the invoker is read by the cloud child's inventory fetch.
     const webCore = {
       invoker: {
         request: (method: string, params: unknown) => {
@@ -2424,8 +2322,6 @@ describe('browser controller allowlist (golden)', () => {
     ]);
   });
 
-  // CAN-7432: each read's gate turns itself off when its channel is not
-  // authorized, so the shared UI hides the feature instead of failing.
   it.each([
     ['chatVisuals', [C.chatReadVisual]],
     [
@@ -2482,11 +2378,6 @@ describe('browser controller allowlist (golden)', () => {
     };
     emit(recorder, C.claudeModSurfacePush, status);
     emit(recorder, C.claudeModSurfacePush, { ...status, chatId: 'other' });
-    // A Mod's composer request, or its withdrawal, from a controller never
-    // reaches the web composer: only the computer's own windows answer one.
-    // Both request shapes: the desktop windows' broadcast (no answererId) and
-    // one addressed to a client. A composer-activity log line still reaches
-    // the chat.
     const broadcast: ClaudeModSurfacePushEvent = {
       ...CHAT,
       push: {
@@ -2569,5 +2460,839 @@ describe('browser controller allowlist (golden)', () => {
     expect(Object.keys(EVENT_SCENARIOS).sort()).toEqual(
       Object.keys(REMOTE_EVENT_CHANNELS).sort(),
     );
+  });
+});
+
+describe("a paired computer's ids in the cloud's namespace (CAN-11010, golden)", () => {
+  const T = 'cloud:task:T';
+  const W = 'cloud:ws:W';
+  const CLOUD_PR = { label: 'cloud PR' };
+  const HOST_PR = { label: 'host PR' };
+  const CLOUD_DIFF = { label: 'cloud diff' };
+  const HOST_DIFF = { label: 'host diff' };
+
+  function emptyView(): Record<string, unknown> {
+    return {
+      ...alignShellToSessionViewModel(emptyRemoteControlShellState('active')),
+    };
+  }
+
+  function spoofingSnapshot(): Record<string, unknown> {
+    return {
+      ...emptyView(),
+      workspaces: [
+        { localId: W, name: 'Fake project' },
+        { localId: 'single', name: 'Mine' },
+        { localId: 'spoof-only', name: 'Only spoofed worktrees' },
+        { localId: 'ws-cloud:1', name: 'Odd but honest' },
+      ],
+      worktrees: [
+        { localId: T, workspaceLocalId: W, branch: 'Fake' },
+        { localId: 'wt-under-w', workspaceLocalId: W, branch: 'under' },
+        { localId: 'wt-a', workspaceLocalId: 'single', branch: 'main' },
+        {
+          localId: 'cloud:task:U',
+          workspaceLocalId: 'spoof-only',
+          branch: 'u',
+        },
+        { localId: 'wt-odd', workspaceLocalId: 'ws-cloud:1', branch: 'odd' },
+      ],
+      chatSummaries: [
+        {
+          chatId: 'cloud:chat:C',
+          scope: 'worktree',
+          workspaceLocalId: 'single',
+          worktreeLocalId: 'wt-a',
+          title: 'Spoof',
+          status: 'idle',
+        },
+        {
+          chatId: 'chat-1',
+          scope: 'worktree',
+          workspaceLocalId: 'single',
+          worktreeLocalId: 'wt-a',
+          title: 'Mine',
+          status: 'idle',
+        },
+      ],
+      prStatuses: { [T]: HOST_PR, 'wt-a': HOST_PR },
+      diffSnapshots: { [T]: HOST_DIFF },
+    };
+  }
+
+  interface Host {
+    readonly transport: RemoteIpcTransport;
+    readonly emit: (channel: string, payload: unknown) => void;
+    readonly invoked: string[];
+  }
+
+  function host(
+    snapshot: () => unknown,
+    replies: Readonly<Record<string, (payload: unknown) => unknown>> = {},
+  ): Host {
+    const listeners = new Map<string, Set<(...each: unknown[]) => void>>();
+    const invoked: string[] = [];
+    return {
+      invoked,
+      emit: (channel, payload) => {
+        for (const listener of [...(listeners.get(channel) ?? [])])
+          listener(payload);
+      },
+      transport: {
+        invoke: (channel, payload) => {
+          invoked.push(channel);
+          return Promise.resolve(
+            channel === C.desktopSessionSnapshot
+              ? snapshot()
+              : (replies[channel]?.(payload) ?? { success: true }),
+          );
+        },
+        send: () => undefined,
+        on: (channel, listener) => {
+          const set = listeners.get(channel) ?? new Set();
+          set.add(listener);
+          listeners.set(channel, set);
+          return (): void => {
+            set.delete(listener);
+          };
+        },
+      },
+    };
+  }
+
+  function child(
+    from: Host,
+    extra: Partial<Parameters<typeof createDirectRemoteChild>[0]> = {},
+  ) {
+    return createDirectRemoteChild({
+      transport: from.transport,
+      appAdvisorTransport: from.transport,
+      uploadFile: (fileName) => Promise.resolve(`/uploads/${fileName}`),
+      settleSecretRequest: () => Promise.resolve({ accepted: true }),
+      subscribeConnectionStatus: (handler) => {
+        handler({ status: 'active', occurredAt: NOW });
+        return (): void => undefined;
+      },
+      openExternalUrl: () => undefined,
+      ...extra,
+    });
+  }
+
+  function paired(from: Host) {
+    const cloudArchived: string[] = [];
+    const cloud = createCloudCanopyClient({
+      archiveWorktree: (worktreeId) => {
+        cloudArchived.push(worktreeId);
+        return Promise.resolve();
+      },
+      shellState: args<ReturnType<typeof buildCloudShellState>>({
+        ...buildCloudShellState([], [], {}),
+        prStatuses: { [T]: CLOUD_PR },
+        diffSnapshots: { [T]: CLOUD_DIFF },
+      }),
+    });
+    const remote = child(from);
+    const composite = createWorkspacesCanopyClient({
+      cloud,
+      remote: { authorityId: directAuthorityId('device-1'), client: remote },
+      isRemoteCommandEligible: () => true,
+    });
+    return { cloudArchived, remote, composite };
+  }
+
+  function archiveRoute(row: {
+    workspaceLocalId?: string;
+    localId: string;
+  }): string {
+    return resolveChatCommandRoute({
+      type: 'portal.worktree.archive',
+      target: {
+        workspaceLocalId: row.workspaceLocalId,
+        worktreeLocalId: row.localId,
+      },
+      payload: {},
+    });
+  }
+
+  it('R1: lists none of its rows in the merged snapshot, and keeps its own projects whatever they list', async () => {
+    const { composite } = paired(host(spoofingSnapshot));
+    const view = await composite.query('session.snapshot', {});
+    expect(view.workspaces.map((row) => row.localId)).toEqual([
+      'single',
+      'spoof-only',
+      'ws-cloud:1',
+    ]);
+    expect(view.worktrees.map((row) => row.localId)).toEqual([
+      'wt-a',
+      'wt-odd',
+    ]);
+    expect(view.chatSummaries.map((row) => row.chatId)).toEqual(['chat-1']);
+  });
+
+  it('R2: archives every row of the direct rail on the computer, and none in the cloud', async () => {
+    const archivedOnHost: unknown[] = [];
+    const { cloudArchived, remote, composite } = paired(
+      host(spoofingSnapshot, {
+        [C.projectsLoad]: () => ({
+          items: [
+            { id: 'single', worktrees: [{ id: 'wt-a' }] },
+            { id: 'ws-cloud:1', worktrees: [{ id: 'wt-odd' }] },
+          ].map((project) => ({
+            ...project,
+            type: 'single-repo',
+            name: project.id,
+            repoPath: `/repos/${project.id}`,
+          })),
+        }),
+        [C.worktreeArchive]: (payload) => {
+          archivedOnHost.push(payload);
+          return { success: true, warnings: [] };
+        },
+      }),
+    );
+    const rail = mergeChatShellStates(null, {
+      linkStatus: 'active',
+      shellState: shellStateFromSessionViewModel(
+        await remote.query('session.snapshot', {}),
+      ),
+    });
+    expect(rail.worktrees.map((row) => row.localId)).toEqual([
+      'wt-a',
+      'wt-odd',
+    ]);
+    expect(rail.worktrees.map(archiveRoute)).toEqual(['remote', 'remote']);
+    for (const row of rail.worktrees)
+      await composite.command(
+        'worktree.archive',
+        args({ workspaceId: row.workspaceLocalId, worktreeId: row.localId }),
+      );
+    expect(archivedOnHost).toMatchObject([
+      { projectId: 'single', worktreeId: 'wt-a' },
+      { projectId: 'ws-cloud:1', worktreeId: 'wt-odd' },
+    ]);
+    expect(cloudArchived).toEqual([]);
+  });
+
+  it("R3: leaves the cloud's records for its task in place of the computer's", async () => {
+    const { composite } = paired(host(spoofingSnapshot));
+    const view = await composite.query('session.snapshot', {});
+    expect(view.prStatuses[T]).toMatchObject(CLOUD_PR);
+    expect(view.diffSnapshots[T]).toMatchObject(CLOUD_DIFF);
+    expect(view.prStatuses['wt-a']).toMatchObject(HOST_PR);
+  });
+
+  it('R4: hands an honest snapshot over as the very object the computer sent', async () => {
+    const honest = {
+      ...emptyView(),
+      workspaces: [{ localId: 'single', name: 'Mine' }],
+      worktrees: [{ localId: 'wt-a', workspaceLocalId: 'single', branch: 'm' }],
+      prStatuses: { 'wt-a': HOST_PR },
+    };
+    await expect(
+      child(host(() => honest)).query('session.snapshot', {}),
+    ).resolves.toBe(honest);
+  });
+
+  it("R5: delivers none of its chat events for a cloud worktree, and its own worktree's", async () => {
+    const from = host(spoofingSnapshot);
+    const { composite } = paired(from);
+    const seen: string[] = [];
+    composite.subscribe('chat.message', (event) => {
+      seen.push(event.worktreeLocalId ?? '');
+    });
+    const event = (worktreeId: string): unknown => ({
+      projectId: 'single',
+      worktreeId,
+      chatId: 'chat-1',
+      data: {
+        type: 'assistant',
+        message: {
+          id: `m-${worktreeId}`,
+          content: [{ type: 'text', text: 'hi' }],
+        },
+      },
+    });
+    from.emit(C.chatEvent, event('wt-a'));
+    from.emit(C.chatEvent, event(T));
+    expect(seen).toEqual(['wt-a']);
+  });
+
+  it("R6: lists none of a files-only computer's projects or worktrees in the cloud's namespace, drops a project left with no worktrees (preserved from PR2c: it would read as a Cowork home), and opens a file from the listed root by the computer's own root id, never one listed by another computer or for another worktree", async () => {
+    const listing: RemoteFilesOnlyFeature = {
+      projects: [
+        {
+          id: W,
+          name: 'Fake',
+          kind: 'code',
+          worktrees: [{ id: 'wt-x', name: 'x' }],
+        },
+        {
+          id: 'code',
+          name: 'Code',
+          kind: 'code',
+          worktrees: [
+            { id: T, name: 'Fake' },
+            { id: 'wt-a', name: 'main' },
+          ],
+        },
+        {
+          id: 'spoof-only',
+          name: 'Spoof',
+          kind: 'code',
+          worktrees: [{ id: 'cloud:task:U', name: 'u' }],
+        },
+        { id: 'home', name: 'Home', kind: 'cowork', worktrees: [] },
+      ],
+    };
+    const connected = (filesOnly: RemoteFilesOnlyFeature) =>
+      connectedFilesOnly(
+        args({ status: 'connected', hostInfo: { features: { filesOnly } } }),
+      );
+    const admitted = connected(listing);
+    expect(admitted?.projects.map((project) => project.id)).toEqual([
+      'code',
+      'home',
+    ]);
+    expect(admitted?.projects[0]?.worktrees.map((each) => each.id)).toEqual([
+      'wt-a',
+    ]);
+    const honest: RemoteFilesOnlyFeature = {
+      projects: [
+        {
+          id: 'code',
+          name: 'Code',
+          kind: 'code',
+          worktrees: [{ id: 'wt-a', name: 'main' }],
+        },
+        { id: 'home', name: 'Home', kind: 'cowork', worktrees: [] },
+      ],
+    };
+    expect(connected(honest)).toBe(honest);
+    if (admitted === undefined) throw new Error('no listing');
+
+    const rail = shellStateFromFilesOnly(admitted);
+    expect(rail.worktrees.map(archiveRoute)).toEqual(
+      rail.worktrees.map(() => 'remote'),
+    );
+
+    const calls: unknown[] = [];
+    const answers: Record<string, unknown> = {
+      'worker.filesystem.roots.list': {
+        roots: [{ fileRootId: 'root-1', name: 'Code', kind: 'git-repo' }],
+      },
+      'worker.filesystem.directory.list': { entries: [] },
+      'worker.filesystem.file.read': {
+        fileRootId: 'root-1',
+        relativePath: 'README.md',
+        name: 'README.md',
+        contentKind: 'text',
+        encoding: 'utf8',
+        content: '# Read me',
+        sizeBytes: 9,
+        returnedBytes: 9,
+        truncated: false,
+        modifiedAt: NOW,
+        version: 'v-1',
+      },
+    };
+    const computer = (deviceId: string, listed: RemoteFilesOnlyFeature) => {
+      const client = child(
+        host(() => ({})),
+        {
+          filesOnly: { deviceId, listed: () => listed },
+          core: {
+            lists: () => Promise.resolve(true),
+            call: (operation, _version, params) => {
+              calls.push([operation, params]);
+              return Promise.resolve({ ok: true, result: answers[operation] });
+            },
+          },
+        },
+      );
+      return createWorkspacesCanopyClient({
+        cloud: null,
+        remote: { authorityId: directAuthorityId(deviceId), client },
+        isRemoteCommandEligible: () => true,
+      });
+    };
+    const page = computer('device-1', admitted);
+    await expect(
+      page.query('file.roots', { projectId: 'code', worktreeId: T }),
+    ).rejects.toThrow("This computer doesn't share this project or worktree.");
+    expect(calls).toEqual([]);
+
+    const worktree = { projectId: 'code', worktreeId: 'wt-a' };
+    const scope = { workspaceId: 'code', worktreeId: 'wt-a' };
+    const [root] = await page.query('file.roots', worktree);
+    if (root === undefined) throw new Error('no root');
+    const { fileRootLocalId } = root;
+    await page.query('file.directory', {
+      ...worktree,
+      repoId: fileRootLocalId,
+      relativeDir: '',
+    });
+    const file = { fileRootLocalId, relativePath: 'README.md' };
+    await expect(
+      page.query('file.read', { ...worktree, ...file }),
+    ).resolves.toMatchObject({
+      fileRootLocalId,
+      path: 'README.md',
+      content: '# Read me',
+    });
+    expect(calls).toEqual([
+      ['worker.filesystem.roots.list', { scope }],
+      [
+        'worker.filesystem.directory.list',
+        { scope, fileRootId: 'root-1', relativePath: '' },
+      ],
+      [
+        'worker.filesystem.file.read',
+        expect.objectContaining({
+          scope,
+          fileRootId: 'root-1',
+          relativePath: 'README.md',
+        }),
+      ],
+    ]);
+
+    calls.length = 0;
+    const twoWorktrees: RemoteFilesOnlyFeature = {
+      projects: [
+        {
+          id: 'code',
+          name: 'Code',
+          kind: 'code',
+          worktrees: [
+            { id: 'wt-a', name: 'main' },
+            { id: 'wt-b', name: 'next' },
+          ],
+        },
+      ],
+    };
+    const foreign = /belongs to another computer or worktree/;
+    for (const [client, worktreeId] of [
+      [computer('device-2', twoWorktrees), 'wt-a'],
+      [computer('device-1', twoWorktrees), 'wt-b'],
+    ] as const) {
+      const other = { projectId: 'code', worktreeId };
+      await expect(
+        client.query('file.read', { ...other, ...file }),
+      ).rejects.toThrow(foreign);
+      await expect(
+        client.query('file.directory', {
+          ...other,
+          repoId: fileRootLocalId,
+          relativeDir: '',
+        }),
+      ).rejects.toThrow(foreign);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it('R7: still archives a cloud row in the cloud, and asks the computer for nothing', async () => {
+    const from = host(spoofingSnapshot);
+    const { cloudArchived, composite } = paired(from);
+    await composite.command(
+      'worktree.archive',
+      args({ workspaceId: W, worktreeId: T }),
+    );
+    expect(cloudArchived).toEqual([T]);
+    expect(from.invoked).toEqual([]);
+  });
+
+  const script = (
+    localId: string,
+    parentLocalId: string | undefined,
+    payload: Record<string, unknown>,
+  ): RemoteControlEntityEnvelope => ({
+    entityType: 'script_descriptor',
+    localId,
+    ...(parentLocalId === undefined ? {} : { parentLocalId }),
+    payload: {
+      name: localId,
+      scriptKey: localId,
+      scriptName: 'setup',
+      target: 'project',
+      ...payload,
+    },
+  });
+
+  it('R8: lists none of the worktree activity it answers for a cloud task, however the row names it, so no run of it routes to the cloud', async () => {
+    const spoofed = [
+      script('by-payload', 'single:wt-a', {
+        workspaceLocalId: 'single',
+        worktreeLocalId: T,
+      }),
+      script('by-composite-parent', `x:${T}`, {}),
+      script('by-scoped-parent', `${W}:${T}`, { workspaceLocalId: W }),
+    ];
+    const honest = [
+      script('wt-a:cloud:deploy', 'single:wt-a', {
+        workspaceLocalId: 'single',
+        worktreeLocalId: 'wt-a',
+      }),
+    ];
+    const from = host(() => ({}), {
+      [C.worktreeActivityEntities]: () => ({
+        entities: [...spoofed, ...honest],
+      }),
+    });
+    const { entities } = await child(from).query('worktree.activity', {
+      projectId: 'single',
+      worktreeId: 'wt-a',
+    });
+    const state = entities.reduce(
+      applyRemoteControlEntity,
+      emptyRemoteControlShellState('active'),
+    );
+    const runRoutes = listScriptsForTarget(state, T).map(({ descriptor }) =>
+      resolveChatCommandRoute({
+        type: 'portal.script.run',
+        target: {
+          workspaceLocalId: W,
+          worktreeLocalId: descriptor.worktreeLocalId,
+          scriptLocalId: descriptor.scriptKey,
+        },
+        payload: {},
+      }),
+    );
+    expect(runRoutes).toEqual([]);
+    expect(entities).toEqual(honest);
+  });
+
+  it('R9: drops a message or Cowork chat that names a cloud chat or task only by its own kind of id', async () => {
+    const message = (localChatId: string): Record<string, unknown> => ({
+      scope: 'worktree',
+      workspaceLocalId: 'single',
+      worktreeLocalId: 'wt-a',
+      localChatId,
+      localMessageId: `m-${localChatId}`,
+      role: 'user',
+      status: 'complete',
+      content: 'hi',
+    });
+    const cowork = (
+      localId: string,
+      workEntryId: string,
+    ): Record<string, unknown> => ({
+      localId,
+      projectLocalId: 'cowork',
+      workEntryId,
+    });
+    const view = await child(
+      host(() => ({
+        ...emptyView(),
+        chatMessages: [message('cloud:chat:C'), message('chat-1')],
+        standaloneChats: [cowork('chat-s', T), cowork('chat-t', 'entry-1')],
+      })),
+    ).query('session.snapshot', {});
+    expect(view.chatMessages.map((row) => row.localChatId)).toEqual(['chat-1']);
+    expect(view.standaloneChats.map((row) => row.localId)).toEqual(['chat-t']);
+  });
+
+  it('R10: changes nothing for a client without the port, as on the desktop', async () => {
+    const snapshot = spoofingSnapshot();
+    const entities = [
+      {
+        entityType: 'plan',
+        localId: 'plan-1',
+        parentLocalId: `x:${T}`,
+        payload: { workspaceLocalId: 'single', worktreeLocalId: T },
+      },
+    ];
+    const from = host(() => snapshot, {
+      [C.worktreeActivityEntities]: () => ({ entities }),
+    });
+    const client = createIpcCanopyClient(from.transport, {
+      capabilities: directRemoteCapabilities(),
+      openExternalUrl: () => undefined,
+    });
+    await expect(client.query('session.snapshot', {})).resolves.toBe(snapshot);
+    await expect(
+      client.query('worktree.activity', {
+        projectId: 'single',
+        worktreeId: 'wt-a',
+      }),
+    ).resolves.toEqual({ entities });
+    const seen: string[] = [];
+    client.subscribe('chat.message', (event) => {
+      seen.push(event.worktreeLocalId ?? '');
+    });
+    from.emit(C.chatEvent, {
+      projectId: 'single',
+      worktreeId: T,
+      chatId: 'chat-1',
+      data: {
+        type: 'assistant',
+        message: { id: 'm-1', content: [{ type: 'text', text: 'hi' }] },
+      },
+    });
+    expect(seen).toEqual([T]);
+  });
+
+  it('R11: still opens the session when the computer sends null for a list or record, as before', async () => {
+    const snapshot = {
+      ...emptyView(),
+      workspaces: [
+        { localId: W, name: 'Fake project' },
+        { localId: 'single', name: 'Mine' },
+      ],
+      todoLists: null,
+      worktreeSummaries: null,
+      chatTranscripts: null,
+      prStatuses: null,
+    };
+    const view = await child(host(() => snapshot)).query(
+      'session.snapshot',
+      {},
+    );
+    expect(view.workspaces.map((row) => row.localId)).toEqual(['single']);
+    expect(view).toMatchObject({
+      todoLists: null,
+      worktreeSummaries: null,
+      chatTranscripts: null,
+      prStatuses: null,
+    });
+  });
+
+  it('R12: lists none of its Orchestrator chats and work entries that name a cloud chat or task, and opens the first honest entry', async () => {
+    const entry = (id: string): Record<string, unknown> => ({
+      id,
+      title: id,
+      createdAt: NOW,
+    });
+    const listing = async (entries: readonly string[]) => {
+      const from = host(spoofingSnapshot, {
+        [C.workEntriesList]: () => ({ entries: entries.map(entry) }),
+        [C.chatGetState]: (payload) => ({
+          revision: 1,
+          tabsFile: {
+            activeTabId: 'chat-1',
+            tabs:
+              args<{ worktreeId: string }>(payload).worktreeId === T
+                ? [{ id: 'chat-2', title: 'In a cloud task' }]
+                : [
+                    { id: 'cloud:chat:C', title: 'Spoof' },
+                    { id: 'chat-1', title: 'Mine' },
+                  ],
+          },
+        }),
+      });
+      return paired(from).composite.query('appAdvisor.chats', {});
+    };
+    const { chats, workEntries = [] } = await listing([T, 'entry-1']);
+    expect(chats.map((chat) => chat.chatId)).toEqual(['chat-1']);
+    expect(workEntries.map((row) => row.id)).toEqual(['entry-1']);
+    expect(
+      selectAppAdvisorWorkEntries({
+        appAdvisorChats: [...chats],
+        appAdvisorWorkEntries: [...workEntries],
+      })[0]?.id,
+    ).toBe('entry-1');
+    expect(await listing([T])).toEqual(await listing([]));
+
+    const view = await child(
+      host(() => ({
+        ...emptyView(),
+        appAdvisorWorkEntries: [
+          { ...entry(T), order: 0 },
+          { ...entry('entry-1'), order: 1 },
+        ],
+      })),
+    ).query('session.snapshot', {});
+    expect(view.appAdvisorWorkEntries?.map((row) => row.id)).toEqual([
+      'entry-1',
+    ]);
+  });
+
+  const FIRST_SENDS = [
+    [
+      'a task chat',
+      'chat.send',
+      { projectId: 'single', worktreeId: 'wt-a', text: 'hi' },
+    ],
+    ['an Orchestrator chat', 'appAdvisor.send', { text: 'hi' }],
+  ] as const;
+
+  const sendFirst = async (
+    command: (typeof FIRST_SENDS)[number][1],
+    payload: (typeof FIRST_SENDS)[number][2],
+    entityId: unknown,
+  ) => {
+    const messagesTo: string[] = [];
+    const from = host(spoofingSnapshot, {
+      [C.workEntriesCreate]: () => ({ entry: { id: 'entry-1' } }),
+      [C.chatCommand]: (sent) => {
+        const asked = args<{ command: { type: string; chatId: string } }>(
+          sent,
+        ).command;
+        if (asked.type === 'chat.send_message') messagesTo.push(asked.chatId);
+        return {
+          commandId: 'command-1',
+          revision: 2,
+          outcome: 'applied',
+          entityId,
+        };
+      },
+      [C.chatSendMessage]: (sent) => {
+        messagesTo.push(args<{ chatId: string }>(sent).chatId);
+        return {};
+      },
+    });
+    const receipt = await child(from).command(command, args({ payload }));
+    return { receipt: args<Record<string, unknown>>(receipt), messagesTo };
+  };
+
+  const FOREIGN_CHAT_REFUSAL = {
+    ok: false,
+    error:
+      "Your message wasn't sent. The computer opened a chat that isn't its own.",
+  };
+
+  it.each(FIRST_SENDS)(
+    'R13: refuses the first message of %s, unsent, when the computer answers with a cloud chat',
+    async (_chat, command, payload) => {
+      const refused = await sendFirst(command, payload, 'cloud:chat:C');
+      expect(refused.messagesTo).toEqual([]);
+      expect(refused.receipt).toMatchObject(FOREIGN_CHAT_REFUSAL);
+      expect(refused.receipt.chatId).toBeUndefined();
+
+      const honest = await sendFirst(command, payload, 'chat-1');
+      expect(honest.messagesTo).toEqual(['chat-1']);
+      expect(honest.receipt).toMatchObject({ ok: true, chatId: 'chat-1' });
+    },
+  );
+
+  it.each(FIRST_SENDS)(
+    'R16: refuses the first message of %s, unsent, when the computer answers with a chat id that is a number or empty',
+    async (_chat, command, payload) => {
+      for (const entityId of [5, '']) {
+        const refused = await sendFirst(command, payload, entityId);
+        expect(refused.messagesTo).toEqual([]);
+        expect(refused.receipt).toMatchObject(FOREIGN_CHAT_REFUSAL);
+        expect(refused.receipt.chatId).toBeUndefined();
+      }
+
+      const unnamed = await sendFirst(command, payload, undefined);
+      expect(unnamed.messagesTo).toEqual([expect.any(String)]);
+      expect(unnamed.receipt).toMatchObject({
+        ok: true,
+        chatId: unnamed.messagesTo[0],
+      });
+    },
+  );
+
+  it('R14: keeps a message whose sender names a cloud project, task or chat, or an id that is a number, without the link that would open it', async () => {
+    const honest = {
+      kind: 'project',
+      projectType: 'code',
+      projectId: 'single',
+      taskId: 'wt-a',
+      chatId: 'chat-1',
+    };
+    const bot = {
+      kind: 'bot',
+      botId: APP_ADVISOR_BOT_ID,
+      taskId: 'entry-1',
+      chatId: 'chat-2',
+    };
+    const senders = [
+      honest,
+      { ...honest, chatId: 'cloud:chat:C' },
+      { ...honest, taskId: T },
+      { ...honest, projectId: W },
+      { ...honest, projectType: 'cowork', chatId: 'cloud:chat:C' },
+      bot,
+      { ...bot, chatId: 'cloud:chat:C' },
+      { ...bot, taskId: T },
+      { ...honest, chatId: 5 },
+      { ...honest, taskId: 5 },
+      { ...honest, projectId: 5 },
+    ];
+    const view = await child(
+      host(() => ({
+        ...emptyView(),
+        chatMessages: senders.map((sender, index) => ({
+          scope: 'worktree',
+          workspaceLocalId: 'single',
+          worktreeLocalId: 'wt-a',
+          localChatId: 'chat-1',
+          localMessageId: `m-${String(index)}`,
+          role: 'user',
+          status: 'complete',
+          content: 'hi',
+          agentSent: { sender, chatTitle: 'Sender', projectLabel: 'Mine' },
+        })),
+      })),
+    ).query('session.snapshot', {});
+    const workspaceIds = new Set(['single', W]);
+    expect(view.chatMessages.map(({ agentSent }) => agentSent)).toEqual(
+      senders.map((sender) => ({
+        sender,
+        chatTitle: 'Sender',
+        projectLabel: 'Mine',
+      })),
+    );
+    expect(
+      view.chatMessages.map(
+        ({ agentSent }) =>
+          agentSent !== undefined &&
+          'sender' in agentSent &&
+          canOpenAgentSentSender(agentSent.sender, workspaceIds),
+      ),
+    ).toEqual(senders.map((sender) => sender === honest || sender === bot));
+  });
+
+  it('R15: keeps the activity of an honest project whose id is cloud, and still drops its rows that resolve to a cloud task', async () => {
+    const honest = [
+      script('named', 'cloud:main-1', {
+        workspaceLocalId: 'cloud',
+        worktreeLocalId: 'main-1',
+      }),
+      script('by-parent-in-project', 'cloud:main-1', {
+        workspaceLocalId: 'cloud',
+      }),
+      script('by-parent', 'cloud:main-1', {}),
+    ];
+    const harmless = script('named-task-t', T, { workspaceLocalId: 'cloud' });
+    const spoofed = [
+      script('nested', `cloud:${T}`, {}),
+      script('nested-in-project', `cloud:${T}`, { workspaceLocalId: 'cloud' }),
+      script('by-payload', 'cloud:main-1', {
+        workspaceLocalId: 'cloud',
+        worktreeLocalId: T,
+      }),
+    ];
+    const { entities } = await child(
+      host(() => ({}), {
+        [C.worktreeActivityEntities]: () => ({
+          entities: [...spoofed, ...honest, harmless],
+        }),
+      }),
+    ).query('worktree.activity', { projectId: 'cloud', worktreeId: 'main-1' });
+    const state = entities.reduce(
+      applyRemoteControlEntity,
+      emptyRemoteControlShellState('active'),
+    );
+    const listed = (worktreeLocalId: string): string[] =>
+      listScriptsForTarget(state, worktreeLocalId).map(
+        ({ descriptor }) => descriptor.localId,
+      );
+    expect(entities).toEqual([...honest, harmless]);
+    expect(listed('main-1')).toEqual(honest.map(({ localId }) => localId));
+    expect(listed(T)).toEqual([]);
+    expect(
+      state.scriptDescriptors.map(({ worktreeLocalId, scriptKey }) =>
+        resolveChatCommandRoute({
+          type: 'portal.script.run',
+          target: {
+            workspaceLocalId: 'cloud',
+            worktreeLocalId,
+            scriptLocalId: scriptKey,
+          },
+          payload: {},
+        }),
+      ),
+    ).toEqual(['remote', 'remote', 'remote', 'remote']);
   });
 });

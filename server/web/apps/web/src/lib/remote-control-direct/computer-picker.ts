@@ -1,23 +1,3 @@
-/**
- * What `/chat`'s connected-computer picker shows (CAN-5985), as a pure
- * function of the page's Remote Control mode and the direct owner's state.
- * The picker is the shared `RemoteControlComputerPicker` the desktop shows in
- * a window for a paired computer.
- *
- * | Mode                                              | Row  | Status         |
- * | ------------------------------------------------- | ---- | -------------- |
- * | direct, relay connected, session open             | yes  | Connected      |
- * | direct, relay reconnecting or suspended           | yes  | Reconnecting…  |
- * | direct otherwise, or checking with a selection    | yes  | Connecting…    |
- * | D1 offline                                        | yes  | Offline        |
- * | D2 host unsupported, D4 pair again, a failure     | yes  | Can't connect  |
- * |   opening the selected computer                   |      |                |
- * | account-level notices (D3, D5, reload, account    | no   |                |
- * |   failures), pairing, Portal, none                |      |                |
- *
- * The notice above the row explains every state but Connected; the row only
- * names the computer and carries the status for assistive technology.
- */
 import type {
   RemoteControlComputerRow,
   RemoteHostStatus,
@@ -26,10 +6,6 @@ import { remoteHostStatus } from '@canopy/ui-app/remote-control';
 import type { DirectFailureCode, DirectState } from './protocol';
 import type { DirectSelection, RemoteControlMode } from './remote-control-mode';
 
-/**
- * Failures of the whole account or browser connection: their notice is the
- * whole story, and nothing the picker offers could succeed.
- */
 const ACCOUNT_FAILURES: ReadonlySet<DirectFailureCode> = new Set([
   'browser_unsupported',
   'identity_unavailable',
@@ -58,7 +34,6 @@ export interface DirectComputerPicker {
     readonly name: string;
     readonly status: RemoteHostStatus;
   };
-  /** The paired computers in the owner's order, the selected one included. */
   readonly computers: readonly RemoteControlComputerRow[];
 }
 
@@ -68,7 +43,6 @@ export interface DirectComputerPickerInput {
   readonly selection: DirectSelection | null;
 }
 
-/** The selected computer's status, or `null` when the row is hidden. */
 function currentStatus(
   mode: RemoteControlMode,
   state: DirectState | null,
@@ -121,8 +95,6 @@ export function directComputerPicker({
   const name =
     (mode.kind === 'direct' ? mode.computer.name : selected?.name) ||
     selection.name;
-  // Presence of other computers is known only while the relay is connected;
-  // otherwise their rows claim nothing.
   const presenceKnown = state?.connection === 'connected';
   const computers: RemoteControlComputerRow[] = [];
   for (const computer of listed) {
@@ -138,8 +110,6 @@ export function directComputerPicker({
       });
     }
   }
-  // The selected computer keeps a row to check even when the owner no longer
-  // lists it (removed on the computer: D4).
   if (!selected)
     computers.unshift({ deviceId: selection.deviceId, name, status });
   return {
@@ -148,7 +118,6 @@ export function directComputerPicker({
   };
 }
 
-/** The stop item's label: it stops controlling, it never unpairs. */
 export function stopControllingLabel(name: string): string {
   return `Stop controlling ${name}`;
 }

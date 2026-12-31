@@ -38,13 +38,6 @@ export async function generateMetadata({
   return portalShareMetadata('plugin', (await params).pluginId);
 }
 
-/**
- * `/portal/plugins/plugins/shared/[pluginId]`: a shared plugin reference in
- * the Marketplace. A plugin share copies nothing: it names where the plugin
- * lives, and the desktop installs it from there. A public reference renders
- * for everyone; otherwise a member sees the one shared with their team or
- * organization, installed with membership authorization.
- */
 export default async function PortalSharedPluginDetailRoutePage({
   params,
 }: PageProps) {
@@ -110,8 +103,6 @@ export default async function PortalSharedPluginDetailRoutePage({
           share={share}
           showDesktopCta={context.showDesktopCta}
           brand={context.brand}
-          // Present only for an authorized public share that maps to an
-          // eligible catalog plugin; the scoped branch below is never enriched.
           catalogDetail={resolved.catalogDetail}
         />
       </RemoteControlPublicDetailFrame>

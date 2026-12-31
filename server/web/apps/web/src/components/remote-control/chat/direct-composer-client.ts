@@ -1,25 +1,5 @@
 'use client';
 
-/**
- * The composer's menus, picker catalog and attachments for a directly
- * controlled computer (CAN-5985, CAN-7217).
- *
- * Remote Control reaches a computer directly, with no Portal session. The
- * page provides that computer's `CanopyClient` here, and the composer asks it
- * for its `/` and `@` menus, plugin catalog and attachments through the
- * shared contract (`editor.slashCommands`, `editor.invocables`,
- * `editor.resolveInvocable`, `editor.fileMentions`, `editor.pluginCatalog`,
- * `chat.attachments.upload`). Receipts keep the result shapes the composer's
- * parsers already read.
- *
- * A menu read that the computer refuses or that fails in transit (for
- * example while it reconnects) rejects, so the menu says it couldn't load
- * and offers Try again; the next open asks again too. A computer on an older
- * release that does not serve the read lists nothing, since only updating
- * it helps. The plugin catalog read rejects too, so the picker keeps the
- * last catalog it showed. Picking a row (`editor.resolveInvocable`) still
- * answers null when the computer refuses it.
- */
 import {
   createContext,
   createElement,
@@ -53,7 +33,6 @@ import {
   slashCommandOptionsFromResult,
 } from '@/lib/canopy-client/composer-editor';
 
-/** The directly controlled computer's client, or null on Portal and cloud. */
 export const DirectComposerClientContext = createContext<CanopyClient | null>(
   null,
 );
@@ -62,13 +41,6 @@ export function useDirectComposerClient(): CanopyClient | null {
   return useContext(DirectComposerClientContext);
 }
 
-/**
- * Whether secret answers can go to the directly controlled computer from
- * this tab (U7). `unsupported`: the computer needs an update. `other-tab`:
- * another tab holds the connection, and this tab's handoff to it would
- * cross a channel every same-origin tab reads. Both lock the paired secret
- * form, with their reason, before anything is typed.
- */
 export type DirectSecretRequestSupport =
   | 'supported'
   | 'unsupported'
@@ -98,15 +70,10 @@ function scopeArgs(scope: WorktreeScope): {
   };
 }
 
-/**
- * The chat whose `/` inventory the composer lists: a worktree chat, or a
- * Cowork chat that the computer resolves to its Work Entry.
- */
 export type DirectInventoryChat =
   | { readonly kind: 'worktree'; readonly chatId: string }
   | { readonly kind: 'standalone'; readonly chatId: string };
 
-/** A receipt's result, or undefined for a refusal. */
 function resultOf(
   receipt: ShellCommandReceipt,
 ): Record<string, unknown> | undefined {
@@ -115,7 +82,6 @@ function resultOf(
     : receipt.result;
 }
 
-/** The read's value, or `refused` when the computer could not answer it. */
 async function orRefused<T>(read: Promise<T>, refused: T): Promise<T> {
   try {
     return await read;
@@ -124,11 +90,6 @@ async function orRefused<T>(read: Promise<T>, refused: T): Promise<T> {
   }
 }
 
-/**
- * A menu read's result. Rejects when the read fails in transit or the
- * computer refuses it; undefined when the computer's release does not serve
- * the read at all, which no retry fixes.
- */
 async function menuReadResult(
   read: Promise<ShellCommandReceipt>,
   failure: string,
@@ -152,7 +113,6 @@ async function menuReadResult(
   return result;
 }
 
-/** The computer's discovery list. Rejects when the read failed. */
 export async function directSlashCommands(
   client: CanopyClient,
   scope: WorktreeScope,
@@ -188,7 +148,6 @@ function chatTarget(
       };
 }
 
-/** The chat's inventory rows. Rejects when the list failed. */
 export async function directInvocables(
   client: CanopyClient,
   scope: WorktreeScope,
@@ -209,11 +168,6 @@ export async function directInvocables(
   return commands;
 }
 
-/**
- * The Mods the chat's last discovery on the computer forecast its next launch
- * to skip; empty when the read failed or was refused, or the computer
- * predates the forecast.
- */
 export async function directSkippedMods(
   client: CanopyClient,
   scope: WorktreeScope,
@@ -230,10 +184,6 @@ export async function directSkippedMods(
   );
 }
 
-/**
- * The computer's insert text for one row, after enabling it; or null when
- * the row must not be inserted.
- */
 export async function directResolveInvocable(
   client: CanopyClient,
   scope: WorktreeScope,
@@ -251,7 +201,6 @@ export async function directResolveInvocable(
   );
 }
 
-/** The computer's file matches. Rejects when the read failed. */
 export async function directFileMentions(
   client: CanopyClient,
   scope: WorktreeScope,
@@ -271,10 +220,6 @@ export async function directFileMentions(
   return fileMentionOptionsFromResult(result);
 }
 
-/**
- * The computer's plugin catalog. Rejects when the read fails or is refused,
- * so the picker keeps its last catalog instead of showing an empty one.
- */
 export async function directPluginCatalog(
   client: CanopyClient,
   scope: WorktreeScope,
@@ -301,12 +246,6 @@ function hex(bytes: ArrayBuffer): string {
   ).join('');
 }
 
-/**
- * Stores one attachment through the target's client before the send that
- * names it: on a directly controlled computer, or in cloud storage for a
- * cloud chat. Every host gets the same limits, so the composer reports the
- * same errors.
- */
 export async function uploadComposerAttachment(
   client: CanopyClient,
   input: {
@@ -338,7 +277,6 @@ export async function uploadComposerAttachment(
       : { worktreeLocalId: input.worktreeLocalId }),
     chatId: input.chatId,
     fileName: file.name,
-    // Composer ingestion admits only cloud media types.
     mediaType: file.type,
     bytes,
     contentSha256: hex(digest),
@@ -346,7 +284,6 @@ export async function uploadComposerAttachment(
   });
 }
 
-/** Provides the direct computer's client and its secret-answer support. */
 export function DirectComposerProvider({
   client,
   secretRequestSupport,

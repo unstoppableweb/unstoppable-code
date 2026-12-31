@@ -1,12 +1,3 @@
-// Turn-level thumbs up/down feedback (CAN-1521).
-//
-// Deliberately NOT brand-namespaced: this is a product-wide feedback surface,
-// not a brand-scoped API, so it lives at `/api/v1/feedback/turns/**` alongside
-// the existing `/api/v1/feedback/reports`.
-//
-// Nothing is uploaded here. There is no attachment, no diagnostics bundle, and
-// no signed-upload/commit companion endpoint — the row is the only artifact.
-
 import type { TurnFeedbackListResponse } from '@canopy/protocol/turn-feedback';
 import { getCurrentFeedbackPrincipal } from '@/lib/feedback/feedback-principal';
 import { parseTurnFeedbackRateRequest } from '@/lib/feedback/turn-feedback-contracts';
@@ -21,7 +12,6 @@ import { AI_CREDITS_WORK_OWNER_HEADER } from '@canopy/protocol';
 
 export const dynamic = 'force-dynamic';
 
-/** Records (or re-records) the rating for one completed assistant turn. */
 export const POST = v1Route(
   'feedback/turns',
   async (request: Request): Promise<Response> => {
@@ -54,11 +44,6 @@ export const POST = v1Route(
     );
     const result = await recordTurnFeedback({
       userId: authResult.user.id,
-      // Analytics dimension only. Never read back as an authorization input.
-      // No claim leaves the field out, so the service stores `null` for a new
-      // row and keeps the stored organization on a re-rate. Any claim is
-      // explicit: a verified organization stores its id, and Personal, a
-      // malformed claim or a non-member organization store `null`.
       ...(owner.status === 'missing'
         ? {}
         : {
@@ -76,7 +61,6 @@ export const POST = v1Route(
   },
 );
 
-/** Lists the caller's own ratings for one chat, so reopening rehydrates them. */
 export const GET = v1Route(
   'feedback/turns',
   async (request: Request): Promise<Response> => {

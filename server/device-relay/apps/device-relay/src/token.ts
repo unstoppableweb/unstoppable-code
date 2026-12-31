@@ -5,13 +5,6 @@ import {
   type DeviceRelayTokenClaims,
 } from '@canopy/protocol/device-relay';
 
-/**
- * Relay token codec. A token is
- * `base64url(JSON(claims)) + '.' + base64url(HMAC-SHA256(secret, firstPart))`.
- * The web app mints tokens with the same secret; `signDeviceRelayToken` is the
- * reference encoder both sides must agree with.
- */
-
 const BASE64URL_SEGMENT = /^[A-Za-z0-9_-]+$/;
 const HMAC_BYTES = 32;
 const ED25519_PUBLIC_KEY_BYTES = 32;
@@ -36,7 +29,6 @@ export function signDeviceRelayToken(
   secret: string,
 ): string {
   claims = DeviceRelayTokenClaimsSchema.parse(claims);
-  // Fixed key order, matching the web app's minting side.
   const canonicalClaims: DeviceRelayTokenClaims =
     claims.v === 2
       ? {
@@ -110,11 +102,6 @@ export function verifyDeviceRelayToken(
   return { ok: true, claims: claims.data };
 }
 
-/**
- * The device ID bound to a raw Ed25519 public key: base64url of the first 16
- * bytes of SHA-256 over the 32 key bytes. Returns `null` for anything that is
- * not a base64url-encoded 32-byte key.
- */
 export function deviceIdForPublicKey(publicKey: string): string | null {
   if (!BASE64URL_SEGMENT.test(publicKey)) return null;
   const keyBytes = Buffer.from(publicKey, 'base64url');

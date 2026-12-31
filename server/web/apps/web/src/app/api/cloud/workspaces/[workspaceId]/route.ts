@@ -20,15 +20,6 @@ interface RouteContext {
   params: Promise<{ workspaceId: string }>;
 }
 
-/**
- * Archive a cloud workspace — the workspace settings dialog's delete action.
- *
- * A soft archive, matching the chat endpoint: the workspace and its chats leave
- * every listing, while Core keeps the sandbox's sessions and their transcripts.
- * Chat rows are deliberately left alone; every read path resolves a chat
- * through its workspace, so an archived workspace takes them out of reach
- * without a second write that would have to be undone to restore.
- */
 export const DELETE = cloudRoute(
   'workspaces/[workspaceId]',
   async (request: Request, context: RouteContext) => {
@@ -58,24 +49,6 @@ export const DELETE = cloudRoute(
   },
 );
 
-/**
- * Update a cloud workspace's settings (REG-2847) — a partial patch over name,
- * description, color, and the two agent defaults. An absent key is left alone
- * and an explicit `null` clears; a body carrying none of the five is a 400,
- * not a no-op 200, so a client typo cannot read as a successful save.
- *
- * Instruction changes take effect for chats created AFTER them; plugin-default
- * changes reach every chat from its next turn — see `updateWorkspaceSettings`.
- * `expectedDefaultPluginSelectionsRevision` (REG-3015) makes a defaults write
- * conditional on the revision the caller read. A refused defaults write is a
- * 409 carrying a `code` beside `error`: `workspace_defaults_changed` (stale
- * revision) or `workspace_defaults_chats_busy` (a chat kept changing). Both
- * change nothing and clear on a reread and retry.
- *
- * `warnings` (REG-2859) is present exactly when the save succeeded but a
- * best-effort side effect — syncing host ports to the workspace's Core
- * sandbox — did not; the settings themselves are settled either way.
- */
 export const PATCH = cloudRoute(
   'workspaces/[workspaceId]',
   async (request: Request, context: RouteContext) => {

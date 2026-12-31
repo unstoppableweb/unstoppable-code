@@ -7,11 +7,6 @@ interface RouteContext {
   params: Promise<{ orgId: string }>;
 }
 
-/**
- * "Refresh from GitHub" (CAN-3414): run organization project seeding now and
- * return its counts. OWNER/ADMIN only; the service answers
- * 404 to anyone else before GitHub is called.
- */
 export const POST = accountRoute(
   'organizations/[orgId]/projects/repositories/refresh',
   async (request: Request, { params }: RouteContext): Promise<Response> => {

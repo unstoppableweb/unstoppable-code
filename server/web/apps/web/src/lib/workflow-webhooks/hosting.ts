@@ -1,19 +1,3 @@
-// ---------------------------------------------------------------------------
-// Workflow webhooks in the channel consumers. The Slack worker's channel
-// consumers (`worker/channel-consumers.ts`) host them beside the message
-// webhook, over the worker's session pool:
-//
-// - a wake job on the dispatch topic starts one binding's pass and returns;
-// - one tick (5 s) runs the bounded sweep: a dispatcher pass over the
-//   bindings with due work, a few at once (which recovers lost wakes,
-//   restarts and expired leases), and once a minute removes abandoned
-//   setups (which asks their computers);
-// - another, independent tick delivers callbacks while passes come back
-//   full and, once a minute, prunes expired rows.
-//
-// Nothing throws out of here; failures are logged by name and code only.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { safeErrorMeta } from '@canopy/backend-logging';
 import type { WebLogger } from '@/lib/logger';
@@ -28,27 +12,12 @@ import { WorkflowWebhookDispatcher } from './dispatcher';
 import { pruneWorkflowWebhooks, removeAbandonedSetups } from './retention';
 
 const CALLBACK_PASSES_PER_TICK = 5;
-/**
- * Wake passes running at once. A wake never holds the shared dispatch
- * consumer: it starts its binding's pass and returns, and one over this
- * limit (or for a binding already waking) is left to the 5 s sweep.
- */
 const WAKE_CONCURRENCY = 4;
-/** Retention runs on every twelfth tick of each kind: about once a minute. */
 const RETENTION_EVERY_TICKS = 12;
 
 export interface WorkflowWebhookHost {
-  /** The periodic dispatch sweep, and abandoned-setup removal. Never throws. */
   tick(): Promise<void>;
-  /**
-   * Callback delivery and retention, on their own tick so signed callbacks
-   * never wait on computers. Never throws.
-   */
   deliver(): Promise<void>;
-  /**
-   * Starts one binding's pass for its wake job and returns without waiting
-   * for it, so the shared dispatch consumer is never held. Never throws.
-   */
   wake(bindingExternalId: string): Promise<void>;
 }
 
@@ -115,7 +84,6 @@ export function createWorkflowWebhookHostFromDeps(
   };
 }
 
-/** The worker's host over its own session pool. */
 export function createWorkflowWebhookHost(
   pool: HostedSessionPool,
   logger: Pick<WebLogger, 'error'>,

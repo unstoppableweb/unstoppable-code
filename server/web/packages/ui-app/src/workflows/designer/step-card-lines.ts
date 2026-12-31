@@ -1,10 +1,3 @@
-/**
- * A step card's detail and warning lines (CAN-7836 phase 08). The detail
- * names the fields that matter, read by the same readers the Setup panels
- * use, so a card says what its panel shows. A warning words a draft
- * validation issue for the card; it adds no rule. Pure: no host, no React.
- */
-
 import { isThinkingLevel } from '@canopy/protocol/thinking';
 import { thinkingLevelLabel } from '@canopy/ui-shared/lib/chat-thinking';
 import {
@@ -23,36 +16,21 @@ import { workflowSetupLayout } from './setup-layouts';
 import { builtinActionId } from './step-catalog';
 import { readStartChatSetup } from './start-chat-setup';
 
-/** A card's detail line, and whether it holds authored text. */
 export interface WorkflowCardDetail {
   readonly text: string;
-  /** Shown in mono, as a script's line or an action ref is. */
   readonly mono: boolean;
 }
 
-/** The lines a step card shows beside its task and title. */
 export interface WorkflowDesignerCardLines {
   readonly detail?: WorkflowCardDetail;
   readonly warning?: string;
 }
 
-/** What the host knows that the lines name: a model as the picker shows it. */
 export interface WorkflowCardLineContext {
-  /** A model's name as the host's picker shows it; the ID as written otherwise. */
   readonly modelLabel: (model: string) => string;
-  /**
-   * A workflow's name as Run another workflow's picker shows it, or null
-   * for a reference it doesn't list (the reference is shown as written).
-   */
   readonly workflowLabel?: (reference: string) => string | null;
 }
 
-/** A step, as the card's lines read it. */
-/**
- * A step, as the card's lines read it: each field as the YAML holds it,
- * whatever its type, since draft validation lets a malformed one through
- * (`uses: 42`). A field of the wrong type is read as unknown, never trusted.
- */
 export interface WorkflowCardStep {
   readonly uses?: unknown;
   readonly run?: unknown;
@@ -61,11 +39,6 @@ export interface WorkflowCardStep {
   readonly with?: unknown;
 }
 
-/**
- * A step's `with` as the readers take it: only the scalar values, which the
- * executor passes as their text. A value of another kind (a map, a list,
- * null) isn't one any field shows, so it's left out, as if unset.
- */
 function scalarInputs(value: unknown): WorkflowStepInputs {
   if (typeof value !== 'object' || value === null || Array.isArray(value))
     return {};
@@ -81,7 +54,6 @@ function scalarInputs(value: unknown): WorkflowStepInputs {
 
 const SEPARATOR = ' · ';
 
-/** The fields that matter on an action form's card, by its action. */
 const CARD_FIELDS: Readonly<Record<string, readonly string[]>> = {
   'quality-gate': ['threshold', 'model'],
   'github-create-pr': ['pr_model', 'pr_thinking_level'],
@@ -106,8 +78,6 @@ function askAnAgentLine(
   context: WorkflowCardLineContext,
 ): string | null {
   const setup = readAskAnAgentSetup(inputs);
-  // A model set by an expression (`other`) is decided when the step runs:
-  // left out, as is anything the step leaves to its default.
   return joined([
     setup.model.kind === 'value' ? context.modelLabel(setup.model.value) : null,
     setup.thinking.kind === 'value' ? thinkingPart(setup.thinking.value) : null,
@@ -130,7 +100,6 @@ function startChatLine(
         : null,
     setup.model.kind === 'value' ? context.modelLabel(setup.model.value) : null,
     setup.thinking.kind === 'value' ? thinkingPart(setup.thinking.value) : null,
-    // As the action parses it: trimmed, any case.
     setup.planMode.kind === 'value' &&
     setup.planMode.value.toLowerCase() === 'true'
       ? 'Plan mode'
@@ -146,7 +115,6 @@ function fieldPart(
   const value = readActionSetupValue(field, inputs);
   switch (field.kind) {
     case 'select':
-      // The default the action takes is named, as the field names it.
       if (value.kind === 'unset') return field.defaultLabel;
       if (value.kind !== 'value') return null;
       return (
@@ -197,11 +165,6 @@ function actionFormLine(
   );
 }
 
-/**
- * A script's shell and working directory, as its Setup shows them: the
- * script itself is the card's title's to name, and its first line (often an
- * import) says little.
- */
 function scriptLine(step: WorkflowCardStep): string | null {
   const shell = typeof step.shell === 'string' ? step.shell.trim() : '';
   const directory =
@@ -211,10 +174,6 @@ function scriptLine(step: WorkflowCardStep): string | null {
   return joined([shell, directory === '' ? null : `in ${directory}`]);
 }
 
-/**
- * A step card's detail line: the fields that matter, for a step with a
- * Setup layout, or null for one without (its card keeps its action ref).
- */
 export function workflowStepCardDetail(
   step: WorkflowCardStep,
   context: WorkflowCardLineContext,
@@ -223,8 +182,6 @@ export function workflowStepCardDetail(
     const line = scriptLine(step);
     return line === null ? null : { text: line, mono: true };
   }
-  // A `uses` that isn't text names no action: the card has no detail, and
-  // draft validation's warning, if any, shows.
   if (typeof step.uses !== 'string') return null;
   const inputs = scalarInputs(step.with);
   const layout = workflowSetupLayout(step.uses);
@@ -242,10 +199,6 @@ export function workflowStepCardDetail(
   return line === null ? null : { text: line, mono: false };
 }
 
-/**
- * A draft validation issue on a step, worded for its card. The rule behind
- * it is unchanged: an issue the wording doesn't know shows as it reads.
- */
 export function workflowStepCardWarning(message: string): string {
   const quoted = (pattern: RegExp): string | null =>
     pattern.exec(message)?.[1] ?? null;
@@ -269,7 +222,6 @@ export function workflowStepCardWarning(message: string): string {
   return message;
 }
 
-/** The path draft validation reports a step's issues under. */
 export function workflowStepIssuePath(
   jobId: string,
   stepIndex: number,
@@ -277,7 +229,6 @@ export function workflowStepIssuePath(
   return `jobs.${jobId}.steps[${String(stepIndex)}]`;
 }
 
-/** The card a step's lines belong to (its stack key). */
 export function workflowStepCardKey(jobId: string, stepIndex: number): string {
   return `step:${jobId}:${String(stepIndex)}`;
 }

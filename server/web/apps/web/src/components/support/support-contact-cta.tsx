@@ -10,22 +10,10 @@ const CONTACT_ARTICLE = {
 } as const;
 
 export interface SupportContactCtaProps {
-  /**
-   * The brand's support inbox (`supportContactEmail`). Null omits the call to
-   * action: its only purpose is that address (CAN-7958).
-   */
   email: string | null;
-  /**
-   * Hides the link to the contact article, for the contact article itself.
-   */
   hideMoreLink?: boolean;
 }
 
-/**
- * Closing call to action on every help-center page. It sits after the
- * self-serve content so search and articles stay the first stop, and the
- * support inbox is the fallback.
- */
 export function SupportContactCta({
   email,
   hideMoreLink = false,

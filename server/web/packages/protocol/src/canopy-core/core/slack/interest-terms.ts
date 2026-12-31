@@ -16,23 +16,11 @@ import {
   SLACK_INTEREST_TERM_MAX_LENGTH,
 } from './interest-profile';
 
-/*
- * `core.slack.interestTerms.*` (CAN-9910): this computer's Slack interest
- * profile sync, its agent Slack tab (`list` and `remove`), and the current
- * terms snapshot for Slack relevance triage (`current`). The core daemon
- * builds and syncs the profile over its own sources and block list, and
- * pushes `core.slack.interestProfile.put` to the web core as the single
- * pusher. Device-private: never add these to a cloud, Portal or telemetry
- * contract.
- */
-
-/** Issued only to the launching desktop's own peer. */
 export const CORE_SLACK_INTEREST_TERMS_GRANTS = {
   read: 'core.slack.interestTerms.read',
   write: 'core.slack.interestTerms.write',
 } as const;
 
-/** Where a derived term came from, shown in an agent's Slack tab (CAN-9847). */
 export const CORE_SLACK_INTEREST_TERM_ORIGINS = [
   'project',
   'repo',
@@ -44,7 +32,6 @@ export const CORE_SLACK_INTEREST_TERM_ORIGINS = [
 export type CoreSlackInterestTermOrigin =
   (typeof CORE_SLACK_INTEREST_TERM_ORIGINS)[number];
 
-/** Which agent a term belongs to: the Orchestrator or one custom Bot. */
 export const CoreSlackInterestAgentSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('orchestrator') }),
   z.strictObject({ kind: z.literal('bot'), botId: BotIdSchema }),
@@ -53,7 +40,6 @@ export type CoreSlackInterestAgent = z.output<
   typeof CoreSlackInterestAgentSchema
 >;
 
-/** One term listed in an agent's Slack tab. */
 export const CoreSlackInterestListedTermSchema = z.strictObject({
   text: z.string().min(1).max(SLACK_INTEREST_TERM_MAX_LENGTH),
   kind: z.enum(SLACK_INTEREST_TERM_KINDS),
@@ -63,7 +49,6 @@ export type CoreSlackInterestListedTerm = z.output<
   typeof CoreSlackInterestListedTermSchema
 >;
 
-/** One term kept locally for relevance scoring, with its owning agent. */
 export const CoreSlackInterestLocalTermSchema = z.strictObject({
   text: z.string().min(1).max(SLACK_INTEREST_TERM_MAX_LENGTH),
   kind: z.enum(SLACK_INTEREST_TERM_KINDS),

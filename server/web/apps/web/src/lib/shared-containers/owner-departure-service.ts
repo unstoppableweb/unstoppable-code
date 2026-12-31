@@ -17,7 +17,6 @@ function snapshotText(
   return [...(value?.trim() || fallback)].slice(0, 256).join('');
 }
 
-/** Must run before any grant/container/membership cleanup, on its transaction. */
 export async function recordSharedContainerOwnerDeparture(
   tx: Prisma.TransactionClient,
   input: {
@@ -54,7 +53,6 @@ export async function recordSharedContainerOwnerDeparture(
       organizationId: input.organizationId,
       ownerUserId: input.ownerUserId,
       OR: [
-        // Live shares (CAN-10166) end with the owner's membership instead.
         { containerType: { in: ['CODE_WORKTREE', 'COWORK_WORK_ENTRY'] } },
         {
           containerType: 'CLOUD_CHAT',
@@ -93,8 +91,6 @@ export async function recordSharedContainerOwnerDeparture(
     const recipients = new Map<number, string>();
     for (const { recipientUserId, audience } of container.grants) {
       if (recipientUserId === null || excluded.has(recipientUserId)) continue;
-      // Organization grants have a membership FK. Direct shares use the
-      // owner's account name, as in the live share summary.
       if (audience === 'ORGANIZATION') {
         recipients.set(recipientUserId, organizationName);
       } else if (
@@ -128,7 +124,6 @@ export async function recordSharedContainerOwnerDeparture(
   ).count;
 }
 
-/** Recipient ownership survives organization membership and Teams availability. */
 export async function listSharedContainerOwnerDepartures(
   user: { id: number },
   options: {
@@ -202,7 +197,6 @@ export async function dismissSharedContainerOwnerDeparture(
     );
 }
 
-/** One bounded batch per sweep, including dry runs. hasMore conservatively means a full batch. */
 export async function pruneExpiredOwnerDepartureNotices(
   options: { batchSize?: number; dryRun?: boolean; now?: Date } = {},
 ): Promise<{ deleted: number; hasMore: boolean }> {

@@ -21,7 +21,6 @@ type MarketplaceShareResolution = Awaited<
   ReturnType<typeof resolveMarketplaceShare>
 >;
 
-/** A share the page can render: a public snapshot, a member's read, or the plan prompt. */
 export type RenderablePortalShare = Exclude<
   MarketplaceShareResolution,
   { source: 'not-found' } | { source: 'sign-in' }
@@ -29,23 +28,13 @@ export type RenderablePortalShare = Exclude<
 
 export interface PortalShareContext {
   resolved: RenderablePortalShare;
-  /** The validated, lower-cased id the route was opened with. */
   id: string;
   principal: RemoteControlPluginsPrincipal;
   brand: Awaited<ReturnType<typeof getBrandForCurrentRequest>>;
   requestHeaders: Headers;
-  /** False on mobile browsers, which have no share handler. */
   showDesktopCta: boolean;
 }
 
-/**
- * Resolves a Marketplace share detail route for any principal (CAN-2989).
- *
- * The public snapshot is tried first, for everyone. Without one, a guest is
- * sent to sign in with this item as the return path, and an account falls
- * through to its own member-scoped read; a share that account cannot read is
- * the same 404 as one that does not exist. An invalid id reads nothing.
- */
 export async function resolvePortalShare(
   kind: MarketplaceShareKind,
   rawId: string,
@@ -70,10 +59,6 @@ export async function resolvePortalShare(
   };
 }
 
-/**
- * The account behind an account principal, for account-only extras on a
- * public detail (saved-copy state, the view's actor). A guest has none.
- */
 export async function portalShareViewer(
   context: Pick<PortalShareContext, 'principal' | 'requestHeaders'>,
 ): Promise<CurrentCanopyApiUser | null> {
@@ -86,16 +71,10 @@ export async function portalShareViewer(
       ? viewer
       : null;
   } catch {
-    // Saved-copy and attribution enrichment must not block a public snapshot.
     return null;
   }
 }
 
-/**
- * Records one human view of a share detail. Called from the page render only,
- * never from metadata or a cached loader, so a view is counted once; router
- * prefetches and crawler fetches are filtered out.
- */
 export function recordPortalShareView(
   context: Pick<PortalShareContext, 'requestHeaders'>,
   event: {
@@ -109,11 +88,6 @@ export function recordPortalShareView(
   void recordShareEvent({ ...event, eventType: 'VIEWED', surface: 'WEB' });
 }
 
-/**
- * Metadata for a share detail route: public data only. A share with no
- * public snapshot stays noindex and discloses nothing member-scoped; this
- * never resolves a session and never redirects.
- */
 export async function portalShareMetadata(
   kind: MarketplaceShareKind,
   rawId: string,

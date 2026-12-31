@@ -1,10 +1,3 @@
-/**
- * Read a request body as text while enforcing a byte cap up front (via
- * `content-length`, so an over-budget upload is refused before any of it is
- * read) AND while streaming (so a chunked, absent, or understated header can
- * never make the server buffer more than `maxBytes` before refusing). Route
- * handlers map {@link RequestBodyTooLargeError} to a 413.
- */
 export class RequestBodyTooLargeError extends Error {
   constructor(maxBytes: number) {
     super(`Request body exceeds ${maxBytes} bytes.`);
@@ -12,10 +5,6 @@ export class RequestBodyTooLargeError extends Error {
   }
 }
 
-/**
- * Read a request body as UTF-8 text under the byte cap. Decoding is the
- * default `TextDecoder`: not fatal, and a leading BOM is stripped.
- */
 export async function readBoundedRequestText(
   request: Request,
   maxBytes: number,
@@ -25,11 +14,6 @@ export async function readBoundedRequestText(
   );
 }
 
-/**
- * Read a request body as its exact bytes under the byte cap. An absent body
- * returns an empty array. Use this when the bytes themselves matter (for
- * example, verifying a signature over them and passing them on unchanged).
- */
 export async function readBoundedRequestBytes(
   request: Request,
   maxBytes: number,
@@ -53,8 +37,6 @@ export async function readBoundedRequestBytes(
       if (done) break;
       total += value.byteLength;
       if (total > maxBytes) {
-        // Stop the producer as soon as the cap is crossed; the chunks read
-        // so far are dropped, never decoded.
         await reader.cancel().catch(() => undefined);
         throw new RequestBodyTooLargeError(maxBytes);
       }

@@ -5,21 +5,12 @@ import { ChevronRightMediumIcon } from '../icons/AppIcons';
 import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 
 export interface StartChatSummaryProps {
-  /** Where the chat starts: a project, a worktree, a chat or the Orchestrator. */
   readonly destination: string;
-  /** What the automation does on each run, in order (create, send, wait). */
   readonly steps: readonly string[];
-  /** Why the chat can't be edited here, when it can't. */
   readonly note?: string;
-  /** Trailing actions, such as opening its workflow. */
   readonly actions?: ReactNode;
 }
 
-/**
- * A chat automation that runs as a workflow (CAN-4551): where its chat
- * starts and the steps it stands for. Display only; hosts supply the copy
- * from their own models and the actions.
- */
 export function StartChatSummary({
   destination,
   steps,
@@ -51,7 +42,6 @@ export function StartChatSummary({
               data-testid="start-chat-summary-steps"
             >
               {steps.map((step, index) => (
-                // Steps repeat, so position is the only stable identity.
                 <li
                   key={`${step}-${String(index)}`}
                   className="flex items-center gap-1"

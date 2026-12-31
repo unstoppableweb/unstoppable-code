@@ -6,10 +6,6 @@ import { MarketplaceBreadcrumbs } from '@/components/remote-control/plugins/mark
 
 interface ShareDetailShellProps {
   title: string;
-  /**
-   * Omit for a page with no parent to go back to, such as an unlisted link
-   * lander, where a lone crumb would only repeat the title.
-   */
   breadcrumbs?: readonly { label: string; href?: string }[];
   headerActions?: ReactNode;
   children: ReactNode;

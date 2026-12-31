@@ -108,9 +108,6 @@ function publicTree(value: unknown): CapabilityBundleFileTreeEntry[] {
   return value.map(({ path, sha256, size }) => ({ path, sha256, size }));
 }
 
-/** Conservative public MCP policy: omit all arguments (arbitrary credential
- * carriers); only named launchers and credential-free conventional HTTPS
- * endpoint paths are displayable. Env/headers are never projected. */
 function publicMcpServer(server: PluginMcpServerInfo): PluginMcpServerInfo {
   const name = boundedDisplayText(server.name, 128) ?? 'MCP server';
   if (server.type === 'command') {
@@ -169,9 +166,6 @@ function project(row: PublicRow): SystemMarketplaceCatalog | null {
       path.endsWith('.md') &&
       trees.some((entry) => entry.path === path);
     const skills = members.skills.slice(0, 512).flatMap((member) => {
-      // `path` stays the skill directory, as the inventory records it: the
-      // shared detail host reads a skill as `<path>/SKILL.md`, and that exact
-      // file is what `componentFiles` admits below.
       return hasFile(`${member.path}/SKILL.md`)
         ? [
             {
@@ -269,7 +263,6 @@ function project(row: PublicRow): SystemMarketplaceCatalog | null {
     );
     return [
       {
-        // Omit, never set undefined: this crosses the marketplace JSON boundary.
         ...(harnessCompatibility === undefined ? {} : { harnessCompatibility }),
         marketplaceId: id,
         pluginKey: plugin.pluginKey,
@@ -296,7 +289,6 @@ function project(row: PublicRow): SystemMarketplaceCatalog | null {
           (plugin.readmeTruncated === true || readme.truncated),
         details,
         componentFiles: [...componentFiles],
-        // Do not expose hook commands, MCP config, or arbitrary inventory fields.
         members: {
           skills: details.skills.map(({ name, description }) => ({
             name,
@@ -339,11 +331,6 @@ function publicMarketplaceWhere(
   };
 }
 
-/**
- * The public marketplace rows, read once per server render: the plugins
- * layout's Related catalog and the Marketplace list both list them
- * (CAN-9812). Outside a React server render `cache` does not memoize.
- */
 const publicMarketplaceRows = cache((brandExternalId: string) =>
   prisma.pluginMarketplace.findMany({
     where: publicMarketplaceWhere(brandExternalId),
@@ -352,7 +339,6 @@ const publicMarketplaceRows = cache((brandExternalId: string) =>
   }),
 );
 
-/** Public allowlist: no owner IDs, source configuration, or sync error details. */
 export async function listSystemMarketplaceCatalog(
   brandExternalId: string,
 ): Promise<SystemMarketplaceCatalog[]> {
@@ -370,7 +356,6 @@ function publicSystemKey(marketplaceId: string): string | undefined {
   )?.[0];
 }
 
-/** One public marketplace with the directory's projection and eligibility. */
 export async function getSystemMarketplaceCatalog(
   brandExternalId: string,
   marketplaceId: string,
@@ -387,7 +372,6 @@ export async function getSystemMarketplaceCatalog(
   return catalog?.id === marketplaceId ? catalog : null;
 }
 
-/** Same projection and eligibility for direct URLs and the directory. */
 export async function getSystemMarketplacePlugin(
   brandExternalId: string,
   marketplaceId: string,

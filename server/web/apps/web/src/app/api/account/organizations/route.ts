@@ -25,13 +25,10 @@ export const GET = accountRoute(
       String(authResult.user.id) !== expectedAccountId
     )
       return jsonError(409, 'The signed-in account changed.');
-    // Sharing callers can opt into advisory entitlement reads.
     const include = query.getAll('include');
     const organizations = await listOrganizationsForUser(authResult.user, {
       includeSharingAccess: include.includes('sharingAccess'),
     });
-    // `organizations` keeps excluding the personal organization; mobile reads
-    // this separate id to open Personal Activity through the org feed route.
     const personalOrganizationId = authResult.user.isAnonymous
       ? null
       : authResult.user.personalOrganizationExternalId;

@@ -48,19 +48,11 @@ import styles from '../home/unstoppable-home.module.css';
 import altStyles from './unstoppable-home-alt.module.css';
 import { FeatureScene } from './feature-scenes';
 
-/**
- * The home page (Daniil, 2026-12-01 to 2026-12-03). Its sheet is in two
- * parts: `../home/unstoppable-home.module.css`, and over it
- * `unstoppable-home-alt.module.css`.
- */
-
-/** Hero and closing titles: 64px wide, 48 under 1280px, 36 on a phone. */
 const HERO_TITLE_CLASS = landingTitleClass({
   wide: 'display-l',
   medium: 'display-m',
   compact: 'display-s',
 });
-/** Feature and FAQ titles: 48px, 36 on a phone (Daniil, 2026-12-01). */
 const SECTION_TITLE_CLASS = landingTitleClass({
   wide: 'display-m',
   medium: 'display-m',
@@ -68,17 +60,9 @@ const SECTION_TITLE_CLASS = landingTitleClass({
 });
 const TEXT_L_CLASS = landingTextClass('text-l');
 
-/*
- * Copy sources: every claim comes from the public README or the earlier
- * homepage copy, reworded as plain statements. Each title sets in the two
- * lines given ("Use a different model / for each step"), one block per
- * line (LandingTitleLines).
- */
 const FEATURES: readonly {
   readonly id: FeatureDemoId;
-  /** The Geist Mono label over the title (placeholder wording). */
   readonly eyebrow: string;
-  /** The title as it sets, one entry per line. */
   readonly titleLines: readonly [string, string];
   readonly body: string;
 }[] = [
@@ -89,8 +73,6 @@ const FEATURES: readonly {
     body: 'Ask the built-in assistant for a workflow where Claude writes the code, GPT reviews it, and your tests run last. Change any step by hand.',
   },
   {
-    // Daniil, 2026-12-02 (was "Run many agents at once"); the app window,
-    // not the tilted or isometric takes.
     id: 'parallel',
     eyebrow: 'Parallel agents',
     titleLines: ['Run a whole team', 'of agents at once'],
@@ -106,11 +88,6 @@ const FEATURES: readonly {
 
 type HomeDownload = MarketingDownloadConfig;
 
-/**
- * The page's blue download, labelled with the visitor's OS ("Download for
- * macOS", the Apple mark before it); on phones it says "Download" alone.
- * Its links and conversion tracking are the shared hero button's.
- */
 function HomeDownloadButton({
   heroDownload,
   mobileApps,
@@ -130,9 +107,6 @@ function HomeDownloadButton({
       </Link>
     );
   }
-  // Two labels, one shown at a time by width (Daniil, 2026-12-03: "just say
-  // download on mobile, with no icon"): the OS and its mark from 720px up,
-  // plain "Download" under it.
   const button = (phone: boolean): JSX.Element => (
     <HeroDownloadButton
       initialHeroDestination={heroDownload.initialHeroDestination}
@@ -157,13 +131,6 @@ function HomeDownloadButton({
   );
 }
 
-/**
- * "All platforms" beside the hero's download (Daniil, 2026-12-02): a ghost
- * link to the download page, where every build has its own section. Its
- * chevron becomes an arrow on hover: the head slides right as the shaft
- * draws in behind it (Lucide's chevron-right and arrow-right, at the
- * button's 14px icon size).
- */
 function AllPlatformsLink(): JSX.Element {
   return (
     <Link
@@ -196,17 +163,6 @@ function AllPlatformsLink(): JSX.Element {
   );
 }
 
-/**
- * The hero's eyebrow (Daniil, 2026-12-01 and 2026-12-02): one stripe on the
- * page's 30° grid in the accent blue, "Open source", a full-height divider
- * and the license, plain (no fills), in Geist Mono capitals. Only for a
- * brand that publishes its client source; the license is the brand's.
- *
- * A deliberate exception to UX writing's marketing rule "No section
- * eyebrows" (docs/ux-writing/marketing.md), on this hero only: the eyebrow
- * carries the open-source claim the offer line would otherwise make, and
- * the page has no offer line.
- */
 function OpenSourceEyebrow({
   sourceRepository,
 }: {
@@ -218,7 +174,6 @@ function OpenSourceEyebrow({
       data-testid="home-open-source-eyebrow"
     >
       <span className={styles.eyebrowPart}>
-        {/* 10px wide with 8px uprights, on the 30° slant (10 × tan 30°). */}
         <svg
           className={styles.eyebrowStripe}
           viewBox="0 0 10 13.7735"
@@ -290,9 +245,6 @@ function HomeHero({
           </div>
         </LandingCell>
         <LandingCell col={[1, 13]} row={4} className={styles.heroWindow}>
-          {/* One block for the development spacing guide: on phones the
-              window is wider than the page, which the guide would otherwise
-              take for the page's ground and measure past. */}
           <div
             className={`${styles.heroWide} ${altStyles.heroWide}`}
             data-landing-guide-block
@@ -307,14 +259,6 @@ function HomeHero({
   );
 }
 
-/**
- * The feature rows, split (Daniil, 2026-12-03: "text on the left and
- * content on the right", then "both text and block has same width, ok to
- * make the image block to have more height"): two equal halves, the title
- * and its subtitle in the left, the app's card in the right, 636 tall and
- * empty for now. A divider runs over the text's half, the title 32 under
- * it. Under 1080px the card goes back under the text.
- */
 function HomeFeatures(): JSX.Element {
   return (
     <LandingSection divider="none" className={styles.features} id="features">
@@ -324,20 +268,11 @@ function HomeFeatures(): JSX.Element {
           columns={2}
           className={`${styles.feature} ${altStyles.featureSplit}`}
         >
-          {/* The first and third rows are mirrored: the card left, the
-              text right; the second has the text left (Daniil, 2026-12-03).
-              The text stays first in the source, so
-              a stacked row still reads title then card. */}
           <LandingCell
             col={index === 1 ? [1, 7] : [7, 13]}
             className={altStyles.featureText}
           >
-            {/* A real element, so the development spacing guide measures
-                the space from it to the title. */}
             <span className={altStyles.featureRule} aria-hidden="true" />
-            {/* Daniil, 2026-12-03: "add geist mono eyebrow here". As the
-                hero's, a deliberate exception to UX writing's "No section
-                eyebrows" (docs/ux-writing/marketing.md). */}
             <p className={`${styles.eyebrow} ${altStyles.featureEyebrow}`}>
               <span className={styles.eyebrowPart}>{feature.eyebrow}</span>
             </p>
@@ -355,8 +290,6 @@ function HomeFeatures(): JSX.Element {
             col={index === 1 ? [7, 13] : [1, 7]}
             className={altStyles.featureCard}
           >
-            {/* A scene of the app's own pieces, drawn large, not the
-                recorded window (Daniil, 2026-12-03). */}
             <div
               className={`${styles.stage} ${altStyles.stageSplit}`}
               data-feature={feature.id}
@@ -371,13 +304,6 @@ function HomeFeatures(): JSX.Element {
   );
 }
 
-/**
- * The FAQ (Daniil, 2026-12-01 and 2026-12-02): questions in the 18px style
- * between hairlines, a plus that turns into a cross, answers in 16px
- * secondary. A question opens and closes by its row's height
- * (`./faq-details-alt.tsx`), so the lines and the questions under it move
- * with it.
- */
 function HomeFaq({ productName }: { productName: string }): JSX.Element {
   return (
     <LandingSection
@@ -417,17 +343,6 @@ function HomeFaq({ productName }: { productName: string }): JSX.Element {
   );
 }
 
-/**
- * The closing (Daniil, 2026-12-02): centred, the title on two lines and the
- * download under it, with no Sign up (the header has Log in and Download)
- * and no All platforms (the hero has it). It takes the hero's gradient,
- * mirrored, into the footer.
- *
- * Leaving out Sign up is a deliberate exception to UX writing's marketing
- * rule "Closing sections pair it with Sign up"
- * (docs/ux-writing/marketing.md), on this page: the header already offers
- * Log in and Download, and the closing keeps one action.
- */
 function HomeClosing({
   heroDownload,
   mobileApps,
@@ -466,11 +381,6 @@ function HomeClosing({
   );
 }
 
-/**
- * The latest releases, read the way the changelog page reads them
- * (`app/(marketing)/changelog/page.tsx`); nothing when the feed is not
- * there or has no published release.
- */
 async function LatestChanges({
   productName,
 }: {
@@ -499,13 +409,9 @@ export function UnstoppableHomeAlt({
   productName: string;
   heroDownload?: HomeDownload;
   mobileApps?: BrandWebMobileApps | null;
-  /** The header shows Request status (see `LandingHeader`). */
   pendingSession?: boolean;
-  /** The header opens the app instead of offering Log in. */
   signedIn?: boolean;
-  /** Request-resolved; required, see `LandingHeader`. */
   autoActivateSignups: boolean;
-  /** The brand's public client source (`sourceRepositoryFor(brand)`). */
   sourceRepository: BrandSourceRepository | null;
 }): JSX.Element {
   return (
@@ -531,12 +437,8 @@ export function UnstoppableHomeAlt({
           />
           <HomeStatement />
           <HomeFeatures />
-          {/* Daniil, 2026-12-03: the week calendar and the six cells, from the
-              new-section lab, after the feature rows. */}
           <HomeSchedule />
           <HomeInTheApp />
-          {/* One surface under the three (Daniil, 2026-12-03): its fade runs
-              from the open source border to the FAQ's foot. */}
           <div className={altStyles.group}>
             <HomeOpen sourceRepository={sourceRepository} />
             <LatestChanges productName={productName} />

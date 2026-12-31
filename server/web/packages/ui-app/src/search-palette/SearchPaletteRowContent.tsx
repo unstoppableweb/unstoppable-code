@@ -33,9 +33,6 @@ import type {
   SearchPaletteItemKind,
 } from './search-palette-items';
 
-// One glyph per kind, at the default icon step like every menu row. Chats,
-// worktrees and archived containers draw their project's badge instead, as
-// the sidebar does.
 const KIND_ICON: Record<SearchPaletteItemKind, AppIcon> = {
   command: Terminal,
   archive: ArchiveIcon,
@@ -55,11 +52,6 @@ const KIND_ICON: Record<SearchPaletteItemKind, AppIcon> = {
 interface SearchPaletteRowContentProps {
   readonly item: SearchPaletteItem;
   readonly titleIndices: readonly number[];
-  /**
-   * The project badge, when the host resolves avatars itself (desktop reads
-   * a repository's owner avatar over IPC). Unset draws the item's
-   * `avatarUrl` over the kind badge.
-   */
   readonly projectBadge?: ReactNode;
 }
 
@@ -74,8 +66,6 @@ function RowGlyph({
   const project = item.project;
   if (project) {
     return (
-      // Session replay blocks the badge: it can show a repository owner's
-      // avatar.
       <span
         className={`${REPLAY_BLOCK_CLASS} inline-flex`}
         data-testid={testId}
@@ -96,20 +86,11 @@ function RowGlyph({
   return <Icon data-testid={testId} aria-hidden />;
 }
 
-/**
- * One result line inside its picker option: the kind's glyph (or the
- * project's badge), the title with its match highlighted, and quiet text at
- * the end naming where it lives or its shortcut. A content hit leads with
- * its matching line instead.
- */
 export function SearchPaletteRowContent({
   item,
   titleIndices,
   projectBadge,
 }: SearchPaletteRowContentProps): JSX.Element {
-  // A content hit (a transcript or plan snippet) leads with the matching
-  // line and names its chat or plan at the end. Session replay blocks the
-  // snippet: it quotes chat or plan text.
   const contentHit = item.subtitle !== undefined && item.subtitleMatchRanges;
   const primary = contentHit ? (
     <span className={`${REPLAY_BLOCK_CLASS} min-w-0 truncate`}>
@@ -175,7 +156,6 @@ export function SearchPaletteRowContent({
               {item.statusBadge}
             </Badge>
           )}
-          {/* The picker row's trailing part sets the quiet type. */}
           {context && <PickerOptionTrailing>{context}</PickerOptionTrailing>}
         </span>
       )}

@@ -49,12 +49,6 @@ import type {
   RemoteControlCatalogPage,
 } from './use-remote-control-catalog';
 
-/**
- * The cloud lists behind the portal Marketplace's team and organization
- * shares, one per reusable type. Paths are backend-relative; see
- * `lib/backend-api/base.ts`. Each route answers with the rows the signed-in
- * member can read, so the Marketplace lists them with or without a desktop.
- */
 const PAGE_SIZE = MARKETPLACE_PAGE_SIZE;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -69,7 +63,6 @@ function isOptionalNullableRecord(value: unknown): boolean {
   return value === undefined || value === null || isRecord(value);
 }
 
-/** Who shared a row: skills, collections and agents name an email too. */
 function isShareActor(
   value: unknown,
 ): value is { id: string; name: string | null; email: string | null } {
@@ -296,11 +289,6 @@ function isWorkspaceTemplateShareSummary(
   );
 }
 
-/**
- * `'me'` narrows a shared list to the signed-in account's own shares
- * ("Shared by me", CAN-4263). The server resolves `me`; the browser never
- * names an author.
- */
 export type RemoteControlSharedAuthor = 'me';
 
 function pageUrl(
@@ -325,10 +313,7 @@ function wholeListUrl(
 
 type ListBody = Record<string, unknown> | 'unavailable' | null;
 
-/** The body of a list answer, `'unavailable'` for a 404, `null` on failure. */
 function listBodyOf(status: number, body: unknown): ListBody {
-  // No portal entitlement, or the kind's rollout flag is off for this
-  // account: there is simply nothing shared to list.
   if (status === 404) return 'unavailable';
   if (status < 200 || status >= 300) return null;
   return isRecord(body) ? body : null;
@@ -356,21 +341,6 @@ function nextCursorOf(value: unknown): string | null | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
-/**
- * Reads one page of a cursor-paged shared list. A row the member owns
- * personally (a `private` share, which is how the caller's own public links
- * are stored) belongs to the `/share` channel and has no Marketplace detail
- * page, so it is dropped here, as the automations list drops it.
- *
- * The server pages before those rows are dropped, so a page of only personal
- * rows is not the end of the list. The read continues until a page has a
- * share to show or the list ends: the All tab has no "Show more", so a share
- * behind a large personal library is reachable only if this read gets to it.
- */
-/**
- * One answered page's shares, or `{ next }` when it held only personal rows
- * and the list continues there.
- */
 function sharedPageOf<T extends { shareScope: string }>(
   body: ListBody,
   field: string,
@@ -388,7 +358,6 @@ function sharedPageOf<T extends { shareScope: string }>(
     if (row.shareScope !== 'private') items.push(row);
   }
   if (items.length > 0 || nextCursor === null) return { items, nextCursor };
-  // A cursor that does not advance would repeat this page forever.
   if (nextCursor === pageCursor) return { items, nextCursor: null };
   return { next: nextCursor };
 }
@@ -415,7 +384,6 @@ async function readSharedPage<T extends { shareScope: string }>(
   }
 }
 
-/** A shared list's first page from the first screen; see `useRemoteControlCatalog`. */
 function sharedFirstScreen<T extends { shareScope: string }>(
   path: string,
   field: string,
@@ -435,7 +403,6 @@ function sharedFirstScreen<T extends { shareScope: string }>(
   };
 }
 
-/** `GET /api/account/skills/shared`: reads `skills` and `nextCursor`. */
 export function fetchRemoteControlSharedSkills(
   cursor: string | null,
   signal: AbortSignal | undefined,
@@ -453,7 +420,6 @@ export function fetchRemoteControlSharedSkills(
   );
 }
 
-/** Existing detail routes provide the current canonical mutation verdict. */
 export async function fetchRemoteControlSharedSkillForShare(
   skillId: string,
   apiNamespace: string,
@@ -476,11 +442,6 @@ export async function fetchRemoteControlSharedPluginForShare(
   return isSharedPluginSummary(body) ? body : null;
 }
 
-/**
- * One shared collection with its live document, through the same detail
- * route the desktop reads. Null when the share is gone, unreadable, or the
- * answer is malformed.
- */
 export async function fetchRemoteControlSharedCollectionDetail(
   collectionId: string,
 ): Promise<SharedCollectionComparisonDetail | null> {
@@ -504,7 +465,6 @@ export async function fetchRemoteControlSharedCollectionDetail(
   };
 }
 
-/** `GET /api/account/pipelines/shared`: reads `data` and `nextCursor`. */
 export function fetchRemoteControlSharedPipelines(
   cursor: string | null,
   signal: AbortSignal | undefined,
@@ -522,7 +482,6 @@ export function fetchRemoteControlSharedPipelines(
   );
 }
 
-/** `GET /api/account/collections/shared`: reads `collections` and `nextCursor`. */
 export function fetchRemoteControlSharedCollections(
   cursor: string | null,
   signal: AbortSignal | undefined,
@@ -540,11 +499,6 @@ export function fetchRemoteControlSharedCollections(
   );
 }
 
-/**
- * `GET /api/account/agents/shared`: reads `agents` and `nextCursor`. The
- * route answers 404 while the shared agents rollout flag is off, which comes
- * back as an unavailable page.
- */
 export function fetchRemoteControlSharedAgents(
   cursor: string | null,
   signal: AbortSignal | undefined,
@@ -562,10 +516,6 @@ export function fetchRemoteControlSharedAgents(
   );
 }
 
-/**
- * `GET /api/account/plugins/shared`: reads `data`. The list is not paged or
- * searched on the server, so it is always the whole page.
- */
 export async function fetchRemoteControlSharedPlugins(
   _cursor: string | null,
   signal: AbortSignal | undefined,
@@ -592,11 +542,6 @@ function sharedPluginsPageOf(
   return { items, nextCursor: null };
 }
 
-/**
- * `GET /api/account/project-templates/shared`: reads `shares`. The caller's
- * own public links are in the answer too; only the team and organization
- * shares are Marketplace rows. Not paged or searched on the server.
- */
 export async function fetchRemoteControlSharedProjectTemplates(
   _cursor: string | null,
   signal: AbortSignal | undefined,
@@ -626,11 +571,6 @@ function sharedProjectTemplatesPageOf(
   return { items, nextCursor: null };
 }
 
-/**
- * Each shared list's first page from the server-rendered first screen. A
- * function, not module constants, so a page that imports this module for its
- * readers alone ships none of it.
- */
 export function sharedCatalogFirstScreens(): {
   readonly skills: RemoteControlCatalogFirstScreen<SharedSkillSummary>;
   readonly pipelines: RemoteControlCatalogFirstScreen<PipelineApiItem>;
@@ -672,7 +612,6 @@ export function sharedCatalogFirstScreens(): {
   };
 }
 
-/** Skip pages with no rows for this context so later Personal rows remain reachable. */
 export function scopeRemoteControlCatalog<T extends { owner?: ResourceOwner }>(
   fetchPage: RemoteControlCatalogFetcher<T>,
   context: WorkspaceContext | undefined,
@@ -703,13 +642,6 @@ export function scopeRemoteControlCatalog<T extends { owner?: ResourceOwner }>(
   };
 }
 
-/**
- * A catalog's first page from the first screen, as `scopeRemoteControlCatalog`
- * would read it for this context: the server read it unscoped, so its rows
- * are narrowed the same way. When nothing on that page is in the context and
- * more pages follow, the page stands for nothing and the catalog reads the
- * scoped first page itself.
- */
 export function scopeRemoteControlCatalogFirstScreen<
   T extends { owner?: ResourceOwner },
 >(

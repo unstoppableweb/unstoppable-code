@@ -1,6 +1,3 @@
-/** Reuse origin normalization with an opt-in, conservative relationship policy.
- * The default remains compatible with existing repo import/combine callers.
- */
 export function normalizeRemoteUrl(
   remoteUrl: string,
   strictRelationship = false,

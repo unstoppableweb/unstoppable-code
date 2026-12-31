@@ -46,12 +46,6 @@ export function isRemoteControlPanelShortcutEditableTarget(
   );
 }
 
-/**
- * Whether the panel chords hold still: behind a modal (shared with desktop:
- * focus in a dialog, a window-level modal, or a dialog contained in the panel
- * the chord acts on), or while a non-modal dialog or a menu is open, which
- * only this host's chords wait for.
- */
 export function isRemoteControlPanelOverlayOpen(
   doc: Document,
   target: EventTarget | null = null,
@@ -71,7 +65,6 @@ export function handleRemoteControlPanelShortcutKeyDown(
   terminalEnabled = false,
 ): void {
   if (
-    // A focused component that already consumed the chord wins outright.
     event.defaultPrevented ||
     isRemoteControlPanelOverlayOpen(
       event.view?.document ?? document,
@@ -115,10 +108,6 @@ export function handleRemoteControlPanelShortcutKeyDown(
     return;
   }
 
-  // Editable-safe chords (tab cycling) never edit text, so they also match
-  // from inputs and the composer; every other binding leaves those keys alone.
-  // Browsers reserve the tab-cycling chords for their own tabs, so they only
-  // arrive here in hosts that pass them through.
   const binding = PANEL_SHORTCUT_BINDINGS.find(
     (candidate) =>
       (candidate.editableSafe === true || !isEditableTarget) &&
@@ -126,9 +115,6 @@ export function handleRemoteControlPanelShortcutKeyDown(
   );
   if (binding === undefined) return;
 
-  // Only suppress the browser/app default when the command will actually
-  // run — an unavailable command (e.g. close-group with one group) must not
-  // eat the chord.
   if (!isPanelCommandAvailable(binding.id, worktreeKey)) return;
 
   event.preventDefault();

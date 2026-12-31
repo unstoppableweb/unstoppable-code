@@ -1,12 +1,3 @@
-/**
- * Deep-import shim for the shared panel layout store.
- *
- * Desktop consumers import through `@canopy/ui-app/panel-layout-store` so the
- * store's module graph stays limited to the layout-state core instead of
- * evaluating the whole ui-app barrel (heavy chat/shell components) — which
- * matters for renderer chunking and for node-environment jest suites whose
- * import chain reaches the store.
- */
 export {
   findPanelByInstanceKey,
   getActivePanelId,
@@ -67,3 +58,7 @@ export {
   createNamedPanelLayouts,
   type NamedPanelLayouts,
 } from './code/panels/named-panel-layouts';
+export {
+  shownPanelLayout,
+  type IsPanelTabHidden,
+} from './code/panels/shown-panel-layout';

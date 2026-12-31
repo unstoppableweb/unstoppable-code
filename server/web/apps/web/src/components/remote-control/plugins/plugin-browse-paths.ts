@@ -11,11 +11,6 @@ export function pluginDetailPath(
   return `/portal/plugins/marketplace/${encodeURIComponent(marketplaceId)}/${encodeURIComponent(pluginName)}`;
 }
 
-/**
- * A plugin a cloud chat selected. Cloud selections name curated plugins by
- * their runtime marketplace id, which the Marketplace detail route doesn't
- * resolve; it serves them under the curated catalog id.
- */
 export function cloudPluginDetailPath(
   marketplaceId: string,
   pluginName: string,
@@ -44,16 +39,10 @@ export function collectionDetailPath(collectionId: string): string {
   return `/portal/plugins/collections/${encodeURIComponent(collectionId)}`;
 }
 
-/** A team-shared workflow, by its shared resource id. */
 export function sharedAutomationDetailPath(automationId: string): string {
   return `/portal/plugins/workflows/${encodeURIComponent(automationId)}`;
 }
 
-/**
- * Team and organization shares, by their shared resource id. Each sits under
- * a static `shared` segment (agents have no other detail route), so a shared
- * id can never be read as a desktop skill key or pipeline id.
- */
 export function sharedSkillDetailPath(skillId: string): string {
   return `/portal/plugins/skills/shared/${encodeURIComponent(skillId)}`;
 }
@@ -78,7 +67,6 @@ export function sharedBlueprintDetailPath(templateId: string): string {
   return `/portal/plugins/project-templates/${encodeURIComponent(templateId)}`;
 }
 
-/** A curated catalog workflow, by its catalog key. */
 export function curatedAutomationDetailPath(key: string): string {
   return `/portal/plugins/workflows/curated/${encodeURIComponent(key)}`;
 }

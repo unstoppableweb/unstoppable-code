@@ -8,7 +8,6 @@ export interface SupportCategoryGridProps {
   categories: readonly SupportCategoryTile[];
 }
 
-/** Category browsing cards on the help-center landing page. */
 export function SupportCategoryGrid({
   categories,
 }: SupportCategoryGridProps): JSX.Element {

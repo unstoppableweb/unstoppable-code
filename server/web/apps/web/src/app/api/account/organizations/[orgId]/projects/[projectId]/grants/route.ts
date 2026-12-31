@@ -9,7 +9,6 @@ interface RouteContext {
   params: Promise<{ orgId: string; projectId: string }>;
 }
 
-/** At most 500 grants per project; 128 KiB is generous. */
 const MAX_GRANTS_BODY_BYTES = 128 * 1024;
 
 export const PUT = accountRoute(

@@ -1,8 +1,3 @@
-/**
- * Keep running for a cloud chat's background work (CAN-5280, security B1):
- * moves the no-user-activity cap Core stops the work at. Core resolves the
- * session from the chat and decides whether anything can be extended.
- */
 import { CoreApiError, getCoreFacade } from '@/lib/agentic-core/core-facade';
 import {
   BACKGROUND_WORK_NOT_EXTENDABLE,

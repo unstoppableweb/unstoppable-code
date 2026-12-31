@@ -10,19 +10,6 @@ import {
   readMemorySyncSettings,
 } from './settings-service';
 
-/*
- * Who may consolidate a scope in the Cloud, who pays and with which model
- * (CAN-5187, contract section 18, D18). A user scope and a Personal project
- * scope bill the person's own wallet (their Personal organization's spend)
- * on the server's default memory model, when they consented and have
- * credits. An organization project scope bills the owning organization
- * under its model policy, when the person still uses the project, the
- * organization's credit pool is available and a permitted model exists.
- * Private-memory, device-only and suspended scopes are never processed on
- * the server.
- */
-
-/** The global memory configuration row (`memory_config.id = 0`). */
 const GLOBAL_MEMORY_CONFIG_ID = 0;
 
 export type MemoryConsolidationRefusal =
@@ -37,11 +24,8 @@ export type MemoryConsolidationRefusal =
   | 'model_blocked';
 
 export interface MemoryConsolidationPayer {
-  /** The ledger the run's model cost is debited from. */
   readonly owner: LedgerOwner;
-  /** The person an organization-owned debit is attributed to. */
   readonly actorUserId: number | null;
-  /** The organization that pays: Personal, or the project's owner. */
   readonly billingOrganizationId: number | null;
 }
 
@@ -53,11 +37,8 @@ export type MemoryConsolidationDecision =
     }
   | { readonly allowed: false; readonly reason: MemoryConsolidationRefusal };
 
-/** Spend checks, injected so the worker and its tests share the rules. */
 export interface MemoryConsolidationFunding {
-  /** Whether a person's own wallet can pay for a run. */
   walletHasCredits(userId: number): Promise<boolean>;
-  /** Whether an organization's pool is available (not lapsed, not empty). */
   organizationPoolAvailable(organization: {
     readonly id: number;
     readonly externalId: string;
@@ -104,11 +85,6 @@ async function defaultMemoryModels(
   ];
 }
 
-/**
- * The run's model when the organization's policy still permits it, else
- * the organization's first default memory model the policy permits. An
- * enforcing organization permits only models it reviewed and did not block.
- */
 async function permittedOrganizationModel(
   organizationId: number,
   runModelId: string | undefined,
@@ -146,14 +122,6 @@ async function personalDecision(
   };
 }
 
-/**
- * Decides whether the Cloud may consolidate a scope now and, if so, who pays
- * and which model runs. Read again before each model call and before the
- * commit, with the run's model as `modelId`, so a consent or policy change
- * stops the run before its input reaches the model, including an
- * organization blocking that model, or no longer listing it as reviewed,
- * while it allows another (`model_blocked`): the run never switches models.
- */
 export async function resolveMemoryConsolidationPolicy(
   scope: MemoryConsolidationPolicyScope,
   funding: MemoryConsolidationFunding,
@@ -203,7 +171,6 @@ export async function resolveMemoryConsolidationPolicy(
   );
 }
 
-/** An organization project: the organization pays, under its model policy. */
 async function organizationDecision(
   userId: number,
   organization: { readonly id: number; readonly externalId: string },

@@ -15,7 +15,6 @@ const inputSchema = z.strictObject({
   cursor: z.uuid().optional(),
 });
 
-/** Shared policy-bound registry pagination; selectors never become public IDs. */
 export async function runConnectedHostList<Item, Projected>(
   input: z.infer<typeof inputSchema>,
   context: ServerAuthorizedToolContext,
@@ -86,11 +85,6 @@ export async function runConnectedHostList<Item, Projected>(
   }
 }
 
-/**
- * Lists the eligible paired desktops selected by this connection's policy:
- * computers paired for agents (online from fresh relay presence) and, while
- * Portal is on, Portal-paired desktops that are not.
- */
 export const remoteListInternalHandler = {
   input: inputSchema,
   output: remotePageSchema,

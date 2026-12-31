@@ -9,7 +9,6 @@ import {
   TranscriptMessageFrame,
 } from './source-transcript-panel';
 
-/** The slot-less transcript message: its text as Markdown. */
 export function MarkdownTranscriptMessage({
   message,
 }: MemoryTranscriptMessageProps): JSX.Element {

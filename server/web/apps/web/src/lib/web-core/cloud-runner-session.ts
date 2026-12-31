@@ -1,19 +1,3 @@
-// ---------------------------------------------------------------------------
-// The end-to-end session between the web core and a cloud runner, over the
-// pipeline relay (CAN-6170, ADR 31).
-//
-// The relay authenticates both legs and routes one delegation's frames, but
-// is trusted for availability only, never with payloads, integrity or
-// authority. So the two ends encrypt and authenticate every envelope with a
-// key the relay never has: the incarnation's session key, which the web core
-// derives from its own secret and the runner credential's id, and hands to
-// the runner with its relay token at provisioning.
-//
-// The wire format is `@canopy/protocol/pipeline-relay` (`hello`, `ready`,
-// `data`). This module plays either role: the web core is `core`, and the
-// runner end (CP-11) speaks the same frames, which the test vectors pin.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   createCipheriv,
@@ -37,7 +21,6 @@ const KEY_BYTES = 32;
 const NONCE_BYTES = 32;
 const TAG_BYTES = 16;
 
-/** Why a session ended without delivering what it was sent. */
 export type CloudRunnerSessionFailure =
   | 'malformed'
   | 'unexpected'
@@ -45,11 +28,6 @@ export type CloudRunnerSessionFailure =
   | 'bad_frame'
   | 'too_large';
 
-/**
- * The incarnation's session key: HMAC-SHA256 of the web core's session
- * secret over the credential id, so any web core pod derives the same key
- * and none has to store it.
- */
 export function deriveRunnerSessionKey(
   sessionSecret: string,
   credentialId: string,
@@ -71,7 +49,6 @@ function hkdf(key: Buffer, salt: Buffer, info: string): Buffer {
   return Buffer.from(hkdfSync('sha256', key, salt, info, KEY_BYTES));
 }
 
-/** Both directions' keys and the confirmation key, bound to both nonces. */
 export function deriveSessionKeys(
   sessionKey: Uint8Array,
   coreNonce: Uint8Array,
@@ -93,7 +70,6 @@ function confirmation(confirm: Buffer, role: CloudRunnerSessionRole): Buffer {
   return createHmac('sha256', confirm).update(role, 'utf8').digest();
 }
 
-/** 4 bytes of direction (0 core to runner, 1 runner to core), 8 of sequence. */
 function ivOf(direction: number, seq: number): Buffer {
   const iv = Buffer.alloc(12);
   iv.writeUInt32BE(direction, 0);
@@ -150,27 +126,17 @@ export function openSessionFrame(
 
 export interface CloudRunnerSessionOptions {
   readonly role: CloudRunnerSessionRole;
-  /** The incarnation's 32-byte session key. */
   readonly sessionKey: Uint8Array;
-  /** Sends one frame to the peer, through the relay. */
   readonly send: (text: string) => boolean;
-  /** The handshake finished: `send` now delivers. */
   readonly onReady: () => void;
-  /** One envelope the peer sent, decrypted and in order. */
   readonly onMessage: (plaintext: string) => void;
-  /** The session ended; nothing more is delivered either way. */
   readonly onFailed: (reason: CloudRunnerSessionFailure) => void;
-  /** Supplies the handshake nonce; random by default. */
   readonly nonce?: () => Buffer;
 }
 
-/** One session over one runner attachment. */
 export interface CloudRunnerSession {
-  /** The core opens the handshake; the runner waits for it. */
   start(): void;
-  /** One frame from the peer. */
   receive(text: string): void;
-  /** Sends one envelope; false before the session is ready or once it ended. */
   send(plaintext: string): boolean;
   readonly ready: boolean;
   close(): void;
@@ -242,7 +208,6 @@ export function createCloudRunnerSession(
       case 'hello': {
         const theirNonce = Buffer.from(frame.nonce, 'base64url');
         if (role === 'runner') {
-          // The core's opening hello, once.
           if (keys !== null || frame.mac !== undefined)
             return fail('unexpected');
           keys = keysFor(theirNonce, ownNonce);
@@ -254,7 +219,6 @@ export function createCloudRunnerSession(
           });
           return;
         }
-        // The runner's answer: it must prove it holds the key.
         if (keys !== null || frame.mac === undefined) return fail('unexpected');
         const derived = keysFor(ownNonce, theirNonce);
         if (!confirmed(frame.mac, confirmation(derived.confirm, 'runner')))
@@ -277,10 +241,6 @@ export function createCloudRunnerSession(
         return;
       }
       case 'data': {
-        // Before this session has keys, a data frame can only be an earlier
-        // session's, sealed with keys this one never had: the runner's
-        // output to a core that left, reaching the core that came back
-        // before the new hello did (CP-11). It is dropped, not a fault.
         if (keys === null) return;
         if (!ready) return fail('unexpected');
         if (frame.seq !== received) return fail('bad_frame');

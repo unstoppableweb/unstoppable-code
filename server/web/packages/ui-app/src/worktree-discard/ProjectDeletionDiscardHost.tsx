@@ -7,11 +7,9 @@ import type * as PanelModule from './ProjectDeletionDiscardPanel';
 
 type LoadedPanel = typeof PanelModule;
 
-// The confirmation loads with the first refused deletion, not with a route.
 let loadedPanel: LoadedPanel | null = null;
 let pendingLoad: Promise<LoadedPanel> | null = null;
 const listeners = new Set<() => void>();
-// Whether a host whose offer waits on the pending import is still mounted.
 const waiters = new Set<() => boolean>();
 
 function subscribe(listener: () => void): () => void {
@@ -35,10 +33,7 @@ function loadPanel(isWaiting: () => boolean): Promise<LoadedPanel> {
       return module;
     },
     (error: unknown) => {
-      // Let the next refusal retry a failed chunk load.
       pendingLoad = null;
-      // Only a host still waiting on this import is told; the chunk's failure
-      // is recorded once, however many offers joined it.
       const waited = Array.from(waiters).some((isLive) => isLive());
       waiters.clear();
       if (waited) {
@@ -54,14 +49,6 @@ function loadPanel(isWaiting: () => boolean): Promise<LoadedPanel> {
   return pendingLoad;
 }
 
-/**
- * CAN-5337: the one confirmation for discarding what keeps a project's
- * deletion from finishing, opened by `offerProjectDeletionDiscard` from a
- * refused deletion. Mounted once per host with that host's client; desktop
- * and Portal differ only in transport and in `onItemDiscarded`, the host's
- * own list and panel cleanup after each discard. Without the capability, or
- * with nothing to discard, the refusing surface keeps its own message.
- */
 export function ProjectDeletionDiscardHost({
   client,
   onItemDiscarded,
@@ -78,8 +65,6 @@ export function ProjectDeletionDiscardHost({
   useEffect(() => {
     onItemDiscardedRef.current = onItemDiscarded;
   });
-  // Cleared when the host unmounts, so a load or open that settles afterwards
-  // finds nobody to tell.
   const mountedRef = useRef(false);
   useEffect(() => {
     mountedRef.current = true;
@@ -92,9 +77,6 @@ export function ProjectDeletionDiscardHost({
     if (token === answered.current) return;
     answered.current = token;
     if (!offer || !supported) return;
-    // The refusing surface keeps its own message and nothing else shows, so
-    // these record with no surface. `loadPanel` records its own failure, once
-    // per load, however many refusals joined it, and only for a mounted host.
     void loadPanel(() => mountedRef.current).then(
       (panel) =>
         mountedRef.current

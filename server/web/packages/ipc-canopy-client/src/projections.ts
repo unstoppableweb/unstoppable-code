@@ -1,9 +1,4 @@
-/**
- * Pure mappings between the neutral Portal payloads `CanopyClient` speaks and
- * the desktop IPC request/reply shapes. Moved unchanged from the desktop
- * renderer adapter; each mirrors the main-process service named beside it so
- * every transport projects the same way.
- */
+import { CORE_PLAN_INSTRUCTION_DEFINITIONS } from '@canopy/protocol/canopy-core/core/plan/operations';
 import { isThinkingLevel } from '@canopy/protocol/thinking';
 import type {
   RemoteControlHookRunPayload,
@@ -17,12 +12,9 @@ import type {
   WireHookRunRequest,
   WireScriptRunRequest,
   WireTrackedPlan,
-  WireTrackedPlanReviewStatus,
-  WireTrackedPlanSource,
   WireUpdateTrackedPlanRequest,
 } from './wire';
 
-/** `ActivitySectionId`: unknown wire ids are dropped, never persisted. */
 const ACTIVITY_SECTION_IDS: ReadonlySet<string> = new Set([
   'plugins',
   'summary',
@@ -47,39 +39,9 @@ export function isActivitySectionId(value: string): boolean {
   return ACTIVITY_SECTION_IDS.has(value);
 }
 
-const TRACKED_PLAN_SOURCES: readonly WireTrackedPlanSource[] = [
-  'copilot',
-  'antigravity',
-  'opencode',
-  'cursor',
-  'claude',
-  'codex',
-  'ollama',
-  'pipeline',
-  'imported',
-  'detected',
-];
+const PLAN_UPDATE_FIELDS =
+  CORE_PLAN_INSTRUCTION_DEFINITIONS['core.plan.update'].params.shape;
 
-const TRACKED_PLAN_REVIEW_STATUSES: readonly WireTrackedPlanReviewStatus[] = [
-  'pending',
-  'approved',
-  'dismissed',
-];
-
-function trackedPlanSource(value: string): WireTrackedPlanSource | undefined {
-  return TRACKED_PLAN_SOURCES.find((source) => source === value);
-}
-
-function trackedPlanReviewStatus(
-  value: string,
-): WireTrackedPlanReviewStatus | undefined {
-  return TRACKED_PLAN_REVIEW_STATUSES.find((status) => status === value);
-}
-
-/**
- * Mirror of the main-process `languageForPath` helper in `files-service.ts`:
- * the lowercase file extension (dotfiles like `.gitignore` have none).
- */
 export function languageForPath(pathValue: string): string | undefined {
   const basename = pathValue.split('/').pop() ?? pathValue;
   const dotIndex = basename.lastIndexOf('.');
@@ -90,12 +52,10 @@ export function languageForPath(pathValue: string): string | undefined {
   return extension || undefined;
 }
 
-/** Mirror of the main-process `versionFromStat` save-conflict cookie. */
 export function versionFrom(sizeBytes: number, modifiedAtMs: number): string {
   return `${Number(sizeBytes)}:${Math.round(Number(modifiedAtMs))}`;
 }
 
-/** The path's segments as {@link joinRootPath} joins them; `..` is rejected. */
 export function rootRelativeSegments(
   relativePath: string,
   rootAbsolutePath: string,
@@ -115,11 +75,6 @@ export function rootRelativeSegments(
   return segments;
 }
 
-/**
- * Join a file-root absolute path with a root-relative path, rejecting
- * traversal segments — mirroring the main-process `normalizeRelativePath`
- * rejection. Writes are additionally contained main-side.
- */
 export function joinRootPath(
   rootAbsolutePath: string,
   relativePath: string,
@@ -131,10 +86,6 @@ export function joinRootPath(
   return `${root}/${rootRelativeSegments(relativePath, rootAbsolutePath).join('/')}`;
 }
 
-/**
- * Narrow the portal script-run payload onto the desktop `ScriptRunRequest`
- * union, throwing when the target's routing ids are missing.
- */
 export function toScriptRunRequest(
   args: RemoteControlScriptRunPayload,
 ): WireScriptRunRequest {
@@ -182,7 +133,6 @@ export function toScriptRunRequest(
   };
 }
 
-/** Same narrowing as {@link toScriptRunRequest} for the hook-run union. */
 export function toHookRunRequest(
   args: RemoteControlHookRunPayload,
 ): WireHookRunRequest {
@@ -230,11 +180,6 @@ export function toHookRunRequest(
   };
 }
 
-/**
- * Mirror of the pipelines-service `normalizeRemoteControlModelConfig`: fold the
- * portal model config (plus the deprecated `codexFastModeEnabled`) into the
- * desktop `AgentModelConfig`, or `undefined` when nothing is set.
- */
 export function toAgentModelConfig(
   args: RemoteControlPipelineRunPayload,
 ): WireAgentModelConfig | undefined {
@@ -254,10 +199,6 @@ export function toAgentModelConfig(
   return Object.keys(modelConfig).length > 0 ? modelConfig : undefined;
 }
 
-/**
- * Mirror of the plans-service `toPlanDetail` projection (`content`
- * canonical, `body` retained for legacy consumers).
- */
 export function toRemoteControlPlanDetail(
   plan: WireTrackedPlan,
 ): RemoteControlPlanDetail {
@@ -280,11 +221,6 @@ export function toRemoteControlPlanDetail(
   };
 }
 
-/**
- * Mirror of the plans-service `toRequestedPlanDetail`: a pinned
- * `revisionNumber` returns that revision or `null`, never the latest in its
- * place (CAN-5354).
- */
 export function toRequestedRemoteControlPlanDetail(
   plan: WireTrackedPlan,
   revisionNumber: number | undefined,
@@ -313,11 +249,6 @@ export function toRequestedRemoteControlPlanDetail(
   };
 }
 
-/**
- * Narrow the wire `plan.update` payload onto the desktop
- * `UpdateTrackedPlanRequest`; unknown `source` / `reviewStatus` values fail
- * loudly instead of corrupting the persisted plan.
- */
 export function toUpdateTrackedPlanRequest(
   args: RemoteControlPlanUpdatePayload,
 ): WireUpdateTrackedPlanRequest {
@@ -341,18 +272,20 @@ export function toUpdateTrackedPlanRequest(
       : {}),
   };
   if (args.source !== undefined) {
-    const source = trackedPlanSource(args.source);
-    if (source === undefined) {
+    const source = PLAN_UPDATE_FIELDS.source.safeParse(args.source);
+    if (!source.success) {
       throw new Error(`Unknown plan source "${args.source}".`);
     }
-    request.source = source;
+    request.source = source.data;
   }
   if (args.reviewStatus !== undefined) {
-    const reviewStatus = trackedPlanReviewStatus(args.reviewStatus);
-    if (reviewStatus === undefined) {
+    const reviewStatus = PLAN_UPDATE_FIELDS.reviewStatus.safeParse(
+      args.reviewStatus,
+    );
+    if (!reviewStatus.success) {
       throw new Error(`Unknown plan review status "${args.reviewStatus}".`);
     }
-    request.reviewStatus = reviewStatus;
+    request.reviewStatus = reviewStatus.data;
   }
   return request;
 }

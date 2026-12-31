@@ -15,10 +15,6 @@ import {
 
 export const dynamic = 'force-dynamic';
 
-// Account → Appearance: the account's chat detail level, which web chats read
-// when they load. The read names the account it is for, and a save for any
-// other account is refused before it writes (CAN-9860).
-
 export const GET = accountRoute(
   'appearance',
   async (request: Request): Promise<Response> => {

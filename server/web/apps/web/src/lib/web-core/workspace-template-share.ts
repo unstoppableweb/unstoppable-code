@@ -1,12 +1,3 @@
-// ---------------------------------------------------------------------------
-// A cloud project's template share over the web core (CAN-6924).
-//
-// `core.workspace.templateShare.get`, `.publish` and `.unpublish` answer what
-// `/api/cloud/workspaces/:workspaceId/template-share` does, from the same
-// service (`cloud-template-share.ts`). Desktop does not register them and
-// answers `capability_unavailable`.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   CORE_WORKSPACE_TEMPLATE_SHARE_INSTRUCTION_DEFINITIONS,
@@ -39,8 +30,6 @@ const KIND_BY_STATUS = new Map<number, CanopyErrorPayload['kind']>([
   [429, 'resource_exhausted'],
 ]);
 
-// Loaded on call: the services pull in the auth stack and persistence, which
-// must stay out of the manifest's import graph.
 async function caller(
   session: WebCoreSession,
   workspaceId: string,
@@ -59,7 +48,6 @@ async function caller(
   };
 }
 
-/** The route's refusal as the catalog's error; anything else propagates. */
 async function refusal(error: unknown): Promise<never> {
   const [{ CloudNotFoundError }, { serializeWorkspaceTemplateError }] =
     await Promise.all([
@@ -86,17 +74,11 @@ async function refusal(error: unknown): Promise<never> {
 
 function wireShare(share: CloudTemplateShare): CoreWorkspaceTemplateShare {
   const { owner, ...rest } = share;
-  // The tab shows an owner by id and name; a system or unnamed owner has none.
   return owner !== undefined && 'id' in owner && owner.name !== null
     ? { ...rest, owner: { id: owner.id, name: owner.name } }
     : rest;
 }
 
-/**
- * A keyed share write in the transaction that stores its replay outcome, so
- * a retry after the commit replays rather than writing again. Notifications
- * and share events run only once it commits; a replay runs none.
- */
 async function committed<Result extends ZodType>(
   session: WebCoreSession,
   operation: { readonly name: string; readonly result: Result },
@@ -129,8 +111,6 @@ const unpublishName = 'core.workspace.templateShare.unpublish';
 const unpublishDefinition =
   CORE_WORKSPACE_TEMPLATE_SHARE_INSTRUCTION_DEFINITIONS[unpublishName];
 
-// No `available`: the Share tab is part of the project settings the
-// connection already serves behind the cloud surface gate.
 export const WEB_CORE_WORKSPACE_TEMPLATE_SHARE_OPERATIONS: Readonly<
   Record<string, WebCoreDomainOperation>
 > = {
@@ -165,7 +145,6 @@ export const WEB_CORE_WORKSPACE_TEMPLATE_SHARE_OPERATIONS: Readonly<
           ? {}
           : { organizationId: params.organizationId }),
       };
-      // Authorized and read before the transaction, on the global client.
       const prepared = await (async () => {
         const who = await caller(session, params.workspaceId);
         return {
@@ -203,7 +182,6 @@ export const WEB_CORE_WORKSPACE_TEMPLATE_SHARE_OPERATIONS: Readonly<
     unpublishDefinition,
     async ({ session, params }) => {
       const shares = await service();
-      // Authorized and read before the transaction, on the global client.
       const prepared = await (async () => {
         const who = await caller(session, params.workspaceId);
         return { who, source: await shares.readCloudTemplateShareSource(who) };

@@ -28,19 +28,7 @@ export interface SandboxTerminalKeepaliveDriver {
   afterMint(): void;
   register(terminalId: string): () => void;
   noteActivity(): void;
-  /**
-   * Sends one request now, for example after a live socket dropped, so a
-   * sleeping sandbox is reported without waiting for the next tick. Allowed
-   * with no registered terminals. Reports like a tick, but keeps the idle
-   * time and never starts or restarts polling. Coalesces with a request
-   * already in flight; a no-op once stopped or disposed.
-   */
   probe(): void;
-  /**
-   * Discards the result of a probe still in flight. Call it when a wake or
-   * recovery attempt starts, so an older probe cannot overwrite that attempt's
-   * state. An in-flight cadence request stays authoritative.
-   */
   invalidateProbe(): void;
   readonly polling: boolean;
   dispose(): void;
@@ -57,7 +45,6 @@ function defaultVisibility(): SandboxTerminalKeepaliveVisibility {
     },
   };
 }
-/** Host invalidates credentials and closes terminals on asleep/access-denied events. */
 export function createSandboxTerminalKeepaliveDriver(deps: {
   readonly chatId: string;
   readonly api: CloudTerminalApi;
@@ -79,7 +66,6 @@ export function createSandboxTerminalKeepaliveDriver(deps: {
   let stopped = false;
   let generation = 0;
   let inFlight = false;
-  // The in-flight request is a probe. Probes never own the cadence timer.
   let probing = false;
   let lastActivityAt = now();
   let lastTickAt = now();
@@ -150,7 +136,6 @@ export function createSandboxTerminalKeepaliveDriver(deps: {
         });
       }
     } finally {
-      // A pre-wake request must not clear a newer request or restart its cadence.
       if (current === generation) {
         inFlight = false;
         probing = false;
@@ -201,13 +186,10 @@ export function createSandboxTerminalKeepaliveDriver(deps: {
       if (!disposed) lastActivityAt = now();
     },
     probe(): void {
-      // `tick` coalesces with a request in flight. Its re-arm is a no-op
-      // without registered terminals, so a probe never starts polling.
       if (!disposed && !stopped) void tick(true);
     },
     invalidateProbe(): void {
       if (disposed || !probing) return;
-      // Fence only the probe: the cadence timer is armed independently.
       generation += 1;
       inFlight = false;
       probing = false;

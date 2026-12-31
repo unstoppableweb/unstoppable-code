@@ -49,11 +49,6 @@ import { completeCredentialSignup } from './signup-completion';
 
 const log = loggerFor('email-auth-policy');
 
-/**
- * A synchronous transport refused this request's verification or
- * existing-account mail. Both causes answer the same, so the response doesn't
- * reveal whether the address has an account.
- */
 function emailDeliveryUnavailable(): APIError {
   return new APIError('SERVICE_UNAVAILABLE', {
     code: EMAIL_DELIVERY_UNAVAILABLE_CODE,
@@ -61,13 +56,6 @@ function emailDeliveryUnavailable(): APIError {
   });
 }
 
-/**
- * The same answer for `/sign-in/email`. Better Auth keeps the endpoint's own
- * status when an after-hook replaces its error, so a thrown 503 would go out
- * as `EMAIL_NOT_VERIFIED`'s 403 (and mobile sign-in would map that to invalid
- * credentials). A whole `Response` keeps its status. Every caller of sign-in
- * asks for a response (HTTP, and `auth.api.signInEmail` with `asResponse`).
- */
 function emailDeliveryUnavailableResponse(): Response {
   const error = emailDeliveryUnavailable();
   return Response.json(error.body, { status: error.statusCode });
@@ -93,8 +81,6 @@ export function emailAuthOtpPlugin() {
       await deliverEmailOtp(data);
     },
   });
-  // Pathless OTP creation/retrieval methods would expose secrets to direct
-  // auth.api consumers. They are deliberately absent from the server API.
   const {
     createVerificationOTP: _create,
     getVerificationOTP: _get,
@@ -108,10 +94,6 @@ export function emailAuthOtpPlugin() {
           sendVerificationEmail: async (data: {
             user: { email: string };
           }): Promise<void> => {
-            // Better Auth queues even on rollback. Delivery revalidates durable user
-            // and credential state, so rolled-back signup cannot emit an email.
-            // The hook finishes before the plugin's after-hooks, which read
-            // the failure flag it may set (CAN-7959 Step 0).
             await queueAfterTransactionHook(async () => {
               await deliverEmailOtp({
                 email: data.user.email,
@@ -173,7 +155,6 @@ export function emailAuthOtpPlugin() {
   } satisfies BetterAuthPlugin;
 }
 
-/** Keep all authenticated password writes inside reset's session boundary. */
 async function withPasswordSessionLock<T>(
   ctx: Parameters<typeof getSessionFromCtx>[0],
   callback: () => Promise<T>,
@@ -190,7 +171,6 @@ async function withPasswordSessionLock<T>(
       prisma.$transaction(
         async (tx) => {
           await lockAuthEmail(tx, session.user.email);
-          // Middleware may have admitted this request before reset revoked it.
           const current = await tx.session.findFirst({
             where: {
               token: session.session.token,
@@ -210,11 +190,9 @@ async function withPasswordSessionLock<T>(
         { timeout: 15_000 },
       ),
   };
-  // Nested Better Auth transactions join the lock; hooks wait for commit.
   return runWithTransaction(adapter, callback);
 }
 
-/** Register after twoFactor/anonymous hooks, before the session mirror. */
 export function emailAuthPolicyPlugin() {
   return {
     id: 'canopy-email-auth-policy',
@@ -262,11 +240,7 @@ export function emailAuthPolicyPlugin() {
                 normalizeIpLiteral(ctx.headers?.get(CLIENT_IP_HEADER) ?? '') ??
                 'unresolved';
               await requireRequestBudget(`request:${path}:${ip}`, 60, 60_000);
-              // Closed sign-up decides before any lookup by address, and takes
-              // `inviteCode` off the body in every mode; see sign-up-gate.ts.
               if (path === '/sign-up/email') await admitEmailSignUp(ctx.body);
-              // Aliases of one mailbox resolve to its stored address and share
-              // one canonical throttle key; see email-identity.ts.
               const resolved = await resolveAuthEmail(prisma, ctx.body?.email, {
                 mode: path === '/sign-up/email' ? 'sign-up' : 'sign-in',
               });
@@ -276,7 +250,6 @@ export function emailAuthPolicyPlugin() {
                   message: 'Invalid email',
                 });
               const { email, canonical } = resolved;
-              // Better Auth and the OTP endpoints read the resolved address.
               rewrite = { context: { body: { ...ctx.body, email } } };
               if (path === '/sign-in/email') {
                 const admissions = await prisma.$transaction(async (tx) => {
@@ -368,14 +341,9 @@ export function emailAuthPolicyPlugin() {
               typeof returned === 'object' &&
               !(returned instanceof APIError)
             ) {
-              // The send ran after commit, before this hook. The user row
-              // exists either way; a retried sign-up takes the
-              // existing-account path, so the client goes to verify instead.
               const state = await emailAuthRequestState.get();
               if (state.verificationDeliveryFailed)
                 throw emailDeliveryUnavailable();
-              // Serial database IDs and synthetic duplicate-user IDs must
-              // never reveal whether this address already has an account.
               return ctx.json({ token: null });
             }
           }),
@@ -529,9 +497,6 @@ export function emailAuthPolicyPlugin() {
                 ...safeErrorMeta(error),
               });
             }
-            // Answered here, after the refunds and follow-ups above, so the
-            // catch doesn't swallow it. Resend is a password sign-in, so it
-            // answers the same.
             if (deliveryFailed) return emailDeliveryUnavailableResponse();
           }),
         },
@@ -540,7 +505,6 @@ export function emailAuthPolicyPlugin() {
   } satisfies BetterAuthPlugin;
 }
 
-/** Last producer wins: remove every cache-cookie scope/chunk after mirroring. */
 export function emailVerificationCookieGuardPlugin() {
   return {
     id: 'canopy-email-verification-cookie-guard',

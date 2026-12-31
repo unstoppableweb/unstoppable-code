@@ -11,10 +11,6 @@ import {
 } from '@/lib/tracked-workspaces/project-identity/service';
 import { isUuid } from '@/lib/uuid';
 
-/**
- * The caller's Personal cloud projects (CAN-5192), with this device
- * installation's setup of each, for setting one up on a new device.
- */
 export const GET = v1Route(
   'projects/personal',
   async (request: Request): Promise<Response> => {
@@ -34,7 +30,6 @@ export const GET = v1Route(
   },
 );
 
-/** Create, or find again, the caller's Personal cloud project (CAN-5189). */
 export const POST = v1Route(
   'projects/personal',
   async (request: Request): Promise<Response> => {

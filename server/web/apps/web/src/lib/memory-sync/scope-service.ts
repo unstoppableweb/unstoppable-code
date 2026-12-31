@@ -21,13 +21,6 @@ import {
   readMemorySyncSettings,
 } from './settings-service';
 
-/*
- * Scope listing, resolution and the per-scope write rules (CAN-5184,
- * contract sections 7.2, 14.4 and 22). A scope belongs to one account: any
- * other account's scope, or an unknown ID, reads as not found, and a scope
- * the account deleted reads as deleted (410) while its tombstone lasts.
- */
-
 export const MEMORY_SCOPE_CONTEXT_SELECT = {
   id: true,
   externalId: true,
@@ -47,7 +40,6 @@ export type MemoryScopeContext = Prisma.MemoryScopeGetPayload<{
   select: typeof MEMORY_SCOPE_CONTEXT_SELECT;
 }>;
 
-/** Not found, or deleted when the account deleted that scope. */
 export async function missingMemoryScopeFailure(
   userId: number,
   scopeId: string,
@@ -63,7 +55,6 @@ export async function missingMemoryScopeFailure(
   );
 }
 
-/** Upgrades a data-layer `memory_scope_not_found` to deleted when it was. */
 export async function withMissingScopeDetail<T extends { readonly ok: true }>(
   userId: number,
   scopeId: string,
@@ -73,7 +64,6 @@ export async function withMissingScopeDetail<T extends { readonly ok: true }>(
   return missingMemoryScopeFailure(userId, scopeId);
 }
 
-/** The account's scope, or the not found or deleted refusal. */
 export async function loadMemoryScope(
   userId: number,
   scopeId: string,
@@ -129,11 +119,6 @@ async function memoryScopeWriteRefusal(
   return scope.syncState === 'SUSPENDED' ? 'memory_scope_suspended' : null;
 }
 
-/**
- * Refuses writes the account's choices keep on its devices: a user scope in
- * `device_only`, a project whose memory is private to its devices, or a
- * project switched to `device_only`. A suspended scope is refused too.
- */
 export async function assertMemoryScopeWritable(
   scope: MemoryScopeContext,
   settings: MemorySyncSettings,
@@ -144,12 +129,6 @@ export async function assertMemoryScopeWritable(
   }
 }
 
-/**
- * The same rules, read again in a transaction holding the scope lock, so a
- * write that passed the route's check still stops for a scope suspended or
- * kept on devices since. Suspension is set under the scope lock, so that
- * check is exact.
- */
 export async function lockedMemoryScopeWriteRefusal(
   tx: Prisma.TransactionClient,
   scope: LockedMemoryScope,
@@ -183,10 +162,6 @@ interface ProjectTarget {
   readonly privateMemory: boolean;
 }
 
-/**
- * The caller's project, when they may use it: its owner, a grant holder, or
- * the Personal owner. Archived projects keep their memory syncing.
- */
 async function projectTarget(
   userId: number,
   projectId: string,
@@ -217,13 +192,6 @@ async function existingScope(
   return row === null ? null : memoryScopeRecord(row);
 }
 
-/**
- * Finds the account's scope, or creates it when asked. An existing scope
- * resolves even after its project went away (it is the account's own
- * memory, kept as an orphan); creating one needs a project the caller may
- * use, sync not kept on devices, and room under the scope quota, which the
- * scope store checks under an account lock.
- */
 export async function resolveMemoryScope(input: {
   readonly userId: number;
   readonly scope: MemoryScopeRef;
@@ -267,7 +235,6 @@ export async function resolveMemoryScope(input: {
   return { scope: resolved.scope, created: resolved.created };
 }
 
-/** The project row the caller may use, for a per-project setting. */
 export async function memorySettingProject(
   userId: number,
   projectId: string,
@@ -281,7 +248,6 @@ export async function memorySettingProject(
   return project.trackedWorkspaceId;
 }
 
-/** The account's scopes and feed heads, for nudging every device at once. */
 export async function memoryScopeHeads(
   userId: number,
   where: Prisma.MemoryScopeWhereInput = {},

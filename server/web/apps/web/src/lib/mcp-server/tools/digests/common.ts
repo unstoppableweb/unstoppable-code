@@ -12,10 +12,8 @@ import type { ServerAuthorizedToolContext } from '../../types';
 const CANONICAL_UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
-/** The canonical lowercase external UUID shape used by the digest APIs. */
 export const canonicalUuidSchema = z.string().regex(CANONICAL_UUID_PATTERN);
 
-/** Digest surfaces fail closed when the feature-flag provider is unavailable. */
 export async function isDigestSurfaceEnabled(
   surface: DigestFlagSurface,
 ): Promise<boolean> {
@@ -30,7 +28,6 @@ export function digestSurfaceUnavailable(): ToolError {
   return toolError('not_found', 'This digest surface is not available.');
 }
 
-/** Resolve an explicit organization using the live MCP policy and role gates. */
 export async function resolveDigestOrganization(
   context: ServerAuthorizedToolContext,
   organizationId: string,
@@ -53,7 +50,6 @@ export async function resolveDigestOrganization(
   }
 }
 
-/** Trim and sanitize names before using them in confirmation UI. */
 export { safeDisplayName as safeDigestDisplayName } from '../../display-name';
 
 export function mapDigestReadError(error: unknown): ToolError {

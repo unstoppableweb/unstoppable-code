@@ -1,22 +1,3 @@
-// ---------------------------------------------------------------------------
-// Minimal web core `core.operation.get` (CAN-4158 PR 2b).
-//
-// The operations the create and delete commands answer have no table of
-// their own: the proof that this core accepted one is its keyed outcome in
-// `web_core_idempotency_records` (CAN-4161), read only under the caller's
-// principal and only while it lives (24 h). The live status comes from the
-// domain row: the worktree for a worktree create, the repository setup for
-// a project create; a delete's receipt is already final. A durable operation
-// table, written with the effect, replaces this when an operation must
-// outlive the idempotency window. No list or events here. An Add repository
-// combine (CAN-5710) is read, and cancelled, from its own durable journal. A
-// keyed commit or push (CAN-5714), or a pull or fetch that outlived its
-// request (CAN-6115), still running is re-read from Core, and cancelled
-// there, after the owner gate for the worktree it ran on. A cloud
-// pipeline run (CAN-6214) is read, and cancelled, from the durable run
-// records, for its owner only (`cloud-run-reads.ts`).
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   CanopyJsonValueSchema,
@@ -68,7 +49,6 @@ import {
 
 const commands = CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS;
 
-/** The recorded answers that carry an operation id. */
 const OPERATION_KINDS = [
   'core.workspace.create',
   'core.workspace.delete',
@@ -77,17 +57,14 @@ const OPERATION_KINDS = [
   ...WEB_CORE_GIT_OPERATION_KINDS,
 ] as const;
 
-/** A recorded Git write, or undefined. */
 const gitKind = (operation: string): WebCoreGitOperationKind | undefined =>
   WEB_CORE_GIT_OPERATION_KINDS.find((kind) => kind === operation);
 
-/** What a finished pull or fetch answers, as the call answers it in time. */
 const GIT_RESULTS: Partial<Record<WebCoreGitOperationKind, CanopyJsonValue>> = {
   'worker.git.pull': { outcome: 'pulled' },
   'worker.git.fetch': { remote: 'origin', pruned: false },
 };
 
-/** The reads this query uses; injectable for tests. */
 export interface WebCoreOperationReads extends Pick<
   WebCoreWorkspaceCommandDeps,
   'readWorktree'
@@ -96,22 +73,15 @@ export interface WebCoreOperationReads extends Pick<
     principalId: string,
     operationId: string,
   ) => Promise<WebCoreOperationRecord | null>;
-  /** The caller's repository project's stored setup; null when not theirs. */
   readonly readRepository: (
     userId: number,
     workspaceId: string,
   ) => Promise<Pick<CloudWorkspaceRepositoryDto, 'provisioning'> | null>;
-  /**
-   * The caller's Add repository combine (CAN-5710), read from its durable
-   * journal rather than the keyed store; null when the id names none.
-   */
   readonly readCombine: (
     session: WebCoreSession,
     operationId: string,
   ) => Promise<OperationRecord | null>;
-  /** The owner gate and Core reads of a keyed commit or push (CAN-5714). */
   readonly git: WebCoreGitOperationDeps;
-  /** The caller's cloud pipeline run (CAN-6214); null when the id names none. */
   readonly readRun: (
     session: WebCoreSession,
     operationId: string,
@@ -120,7 +90,6 @@ export interface WebCoreOperationReads extends Pick<
 
 const DEFAULT_READS: WebCoreOperationReads = {
   readWorktree: DEFAULT_DEPS.readWorktree,
-  // Loaded lazily: the store and the cloud services bring the persistence layer.
   readRecord: async (principalId, operationId) =>
     (await import('@/lib/web-core/idempotency')).readWebCoreOperationRecord(
       principalId,
@@ -148,14 +117,12 @@ const DEFAULT_READS: WebCoreOperationReads = {
     ).operation(session, operationId),
 };
 
-/** What the record reports now, from the domain row or the receipt. */
 interface Live {
   readonly status: OperationStatus;
   readonly scope: CanopyWorkspaceScope;
   readonly revision: number;
   readonly updatedAt: Date;
   readonly error: OperationFailure | null;
-  /** The answer to report once completed; the stored outcome otherwise. */
   readonly outcome?: CanopyJsonValue;
 }
 
@@ -202,7 +169,6 @@ function worktreeStatus(
 ): Pick<Live, 'status' | 'error'> {
   const unfinished =
     worktree.state === 'CREATING' || worktree.state === 'FAILED';
-  // Retained before its setup finished: the user cancelled that setup.
   if (unfinished && worktree.archivedAtMs !== null)
     return { status: 'cancelled', error: null };
   if (worktree.state === 'CREATING') return { status: 'running', error: null };
@@ -215,9 +181,6 @@ function worktreeStatus(
         worktree.stateError?.code ?? null,
       ),
     };
-  // shortcut: READY completes the operation even while the cloud still
-  // makes the first chat, which is outside the answer; read the creation
-  // if a client ever needs to wait for that chat.
   return { status: 'completed', error: null };
 }
 
@@ -228,20 +191,12 @@ const GIT_STATUSES = {
   failed: 'failed',
 } as const;
 
-/** The gate or Core cannot be read now; read again rather than go back to the record. */
 function gitUnreadable(): WebCoreError {
   return refuse('unavailable', 'The operation cannot be read right now.', {
     retry: { kind: 'same_request' },
   });
 }
 
-/**
- * A recorded Git write as it stands, with the target it runs on. The
- * owner gate runs again before Core is read; null when the caller no longer
- * reaches its worktree. A finished one is its record. One the gate or Core
- * cannot read now is `unavailable`: Core's answer is not stored, so the
- * record would report a finished operation as running again.
- */
 async function liveGit(
   session: WebCoreSession,
   record: WebCoreOperationRecord,
@@ -263,8 +218,6 @@ async function liveGit(
   if (isTerminalOperationStatus(stored.data.status)) return recorded;
   let target: CloudPullRequestTarget;
   try {
-    // The owner gate, then the Core session and mount it ran on: recovery
-    // may have replaced the worktree's since.
     const current = await git.resolveTarget(session.user.id, scope);
     target = {
       ...current,
@@ -281,8 +234,6 @@ async function liveGit(
     const status = GIT_STATUSES[state.status];
     return {
       ...recorded,
-      // A commit's outcome names the head it left (worker.git.commit
-      // revision 2), which a chain pins its next step to.
       ...(kind === 'worker.git.commit' &&
       state.status === 'succeeded' &&
       state.headSha !== undefined
@@ -290,7 +241,6 @@ async function liveGit(
         : {}),
       target,
       status,
-      // Core finishing it is the one change since it was recorded.
       revision: isTerminalOperationStatus(status) ? 2 : 1,
       error:
         state.status === 'failed' ? webCoreGitFailure(kind, state.error) : null,
@@ -328,7 +278,6 @@ async function live(
           ? { ...unchanged, ...gone('core.worktree', stored.data.status) }
           : {
               ...worktreeStatus(read.summary),
-              // The worktree's own revision moves with every setup step.
               revision: read.summary.revision + 1,
               updatedAt:
                 read.updatedAt > record.updatedAt
@@ -341,7 +290,6 @@ async function live(
       const stored = commands['core.workspace.create'].result.safeParse(
         record.outcome,
       );
-      // A first-project answer with no project carries no operation either.
       if (
         !stored.success ||
         stored.data.operation === null ||
@@ -400,7 +348,6 @@ async function live(
   }
 }
 
-/** The operation record `core.operation.get` and `.cancel` answer. */
 function operationRecord(
   session: WebCoreSession,
   operationId: string,
@@ -422,11 +369,9 @@ function operationRecord(
     executionTargetId: null,
     runtimeDelegationId: null,
     scope: current.scope,
-    // No connection id is stored with the record: the principal stands in.
     origin: { kind: 'client', sourceId: session.principalId },
     owner: { kind: 'principal', id: session.principalId },
     receipt: {
-      // A pull or fetch is unkeyed: its record is stored under Core's id.
       idempotencyKey:
         record.operation === 'worker.git.pull' ||
         record.operation === 'worker.git.fetch'
@@ -474,7 +419,6 @@ export interface WebCoreOperationCancelDeps extends Pick<
   'readRecord' | 'git'
 > {
   readonly combine: WebCoreCombineDeps;
-  /** Cancels the caller's cloud pipeline run; null when the id names none. */
   readonly cancelRun: (
     session: WebCoreSession,
     params: CoreOperationCancelParams,
@@ -491,7 +435,6 @@ const DEFAULT_CANCEL_DEPS: WebCoreOperationCancelDeps = {
     ).webCoreCloudRunReads();
     const cancelled = await reads.cancel(session, {
       operationId: params.operationId,
-      // One cancel per run: a repeat joins the request already made.
       idempotencyKey: `core.operation.cancel:${params.operationId}`,
       reason: params.reason,
       ...(params.expectedRevision === undefined
@@ -504,11 +447,6 @@ const DEFAULT_CANCEL_DEPS: WebCoreOperationCancelDeps = {
   },
 };
 
-/**
- * Cancels the caller's Git write (CAN-5714, CAN-6115) in Core, which
- * decides from evidence: the operation then ends cancelled, or as its result
- * when it finished first, as the panel's cancel does.
- */
 async function cancelGit(
   session: WebCoreSession,
   record: WebCoreOperationRecord,
@@ -568,15 +506,6 @@ async function cancelGit(
   };
 }
 
-/**
- * Cancels the caller's Add repository combine (CAN-5710), keyed commit or
- * push (CAN-5714), pull or fetch still running (CAN-6115), or cloud pipeline
- * run (CAN-6214). Every other kind this core records finishes in its request
- * or has no cancel of its own, so a caller's operation of another kind is
- * `capability_unavailable`, distinct from an id that names nothing of theirs
- * (`notFound`). The catalog's strict error details carry no field list, so
- * the refusal names the kind in its message only.
- */
 export async function cancelWebCoreOperation(
   session: WebCoreSession,
   params: CoreOperationCancelParams,

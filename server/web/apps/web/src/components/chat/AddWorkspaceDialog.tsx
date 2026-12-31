@@ -1,7 +1,5 @@
 'use client';
 
-// Cloud creates a project from a name or GitHub. A paired device can
-// clone a URL. Never submit the field from one destination to the other.
 import {
   useEffect,
   useId,
@@ -88,31 +86,12 @@ import type { CloudRepositorySourceInput } from '@/lib/cloud/cloud-repository-co
 
 export type AddWorkspaceDestinationId = 'cloud' | 'device';
 
-/**
- * Shown while a destination's availability is still being resolved, in the same
- * line the outcome will occupy.
- *
- * Not new vocabulary: `Checking connection` is the label the connection-status
- * table in `docs/ux-writing.md` already assigns to "no status reported yet",
- * which is exactly this state. The ellipsis is the in-progress form that
- * document's Progress section asks for.
- */
 const CHECKING_LABEL = 'Checking connection…';
 
-/**
- * How many Blueprints render before the rest fold behind a reveal link
- * (CAN-2964 §7.1).
- *
- * Six is the size of the curated set, so today it shows in full and no reveal
- * link renders. The link is not dead code — the curated set is server-side
- * editable, so a seventh Blueprint brings it straight back.
- */
 const VISIBLE_BLUEPRINT_LIMIT = 6;
 
-/** The submit label while the paired device is asked who holds a repository. */
 const OWNER_LOOKUP_LABEL = 'Checking…';
 
-/** The scope the nudge applies in, as the notice names it. */
 const PERSONAL_SCOPE_NAME = 'Personal';
 
 export interface AddWorkspaceBlueprintSelection {
@@ -121,18 +100,11 @@ export interface AddWorkspaceBlueprintSelection {
   readonly seed?: 'curated' | 'shared';
 }
 
-/**
- * What a create resolves with: a failure message or `null` on success (the
- * Remote Control destination), or the cloud destination's explicit outcome
- * (REG-3021): `ready`, `pending`, `failed-with-workspace` or
- * `failed-before-workspace`.
- */
 export type AddWorkspaceCreateResult =
   | string
   | null
   | CloudWorkspaceCreateOutcome;
 
-/** The message to keep the dialog open on, or `null` to close it. */
 export function addWorkspaceCreateFailureMessage(
   result: AddWorkspaceCreateResult,
 ): string | null {
@@ -142,61 +114,24 @@ export function addWorkspaceCreateFailureMessage(
 }
 
 export interface AddWorkspaceDestinationConfig {
-  /**
-   * Runs the creation. Resolves with a message when it failed (the dialog stays
-   * open and shows it), `null` on success, or the cloud destination's explicit
-   * outcome. `repository` is the selected repository source (REG-3021), passed
-   * only when one was chosen. Omitted ⇒ the destination renders disabled,
-   * explained by {@link unavailableReason}.
-   */
   readonly onCreate?: (
     value: string,
     blueprint?: AddWorkspaceBlueprintSelection,
     repository?: CloudRepositorySourceInput,
   ) => Promise<AddWorkspaceCreateResult>;
   readonly unavailableReason?: string;
-  /**
-   * The host does not KNOW yet whether this destination can be used — the
-   * check that decides it is still in flight.
-   *
-   * Distinct from an omitted `onCreate` on its own, which means the answer is
-   * in and it is no. Collapsing the two states let the dialog open on a
-   * verdict it had not reached: the device row stated "not connected" from
-   * the first frame and then, seconds later, grew a Connect button (or went
-   * live) when the session fetch landed. A user who read the first frame was
-   * told something that was not yet true.
-   */
+  readonly filesOnlyReason?: string;
   readonly checking?: boolean;
 }
 
-/**
- * The create-time nudge of the hybrid organization-project model (CAN-3591),
- * as desktop's Add project has it: before a Personal Remote Control clone, ask
- * which organization holds the repository and offer to add it there.
- *
- * The lookup is advisory. No match, a failure or a rejection runs the clone
- * that was submitted. Choosing the organization never falls back to a clone.
- */
 export interface AddWorkspaceOrgOwnerNudge {
-  /**
-   * What a held submission belongs to: the account, the paired session and
-   * the scope. A change drops a pending lookup or choice. Compared by value,
-   * so the host may rebuild this object on every render.
-   */
   readonly identity: string;
-  /** Resolves `none` when nothing matched; a rejection reads the same. */
   readonly find: (remoteUrl: string) => Promise<OrgRepositoryOwnerLookup>;
-  /**
-   * Switches to the organization and hands its catalog the project to add.
-   * A string is the refusal to show with the notice. `null` means the host
-   * took the handoff, not that the desktop finished setting the project up.
-   */
   readonly addToOrganization: (
     owner: OrgRepositoryOwnerMatch,
   ) => Promise<string | null>;
 }
 
-/** A create exactly as it was submitted, held while the member decides. */
 interface HeldSubmission {
   readonly destinationId: AddWorkspaceDestinationId;
   readonly draftValue: string;
@@ -213,7 +148,6 @@ type OrgOwnerNudgeState =
       readonly token: number;
     }
   | {
-      /** `choice` waits for the member; `action` is running their choice. */
       readonly phase: 'choice' | 'action';
       readonly key: string;
       readonly token: number;
@@ -224,83 +158,29 @@ type OrgOwnerNudgeState =
 
 const IDLE_ORG_OWNER_NUDGE: OrgOwnerNudgeState = { phase: 'idle' };
 
-/** The selected organization's catalog, as the availability policy reads it. */
 export interface AddWorkspaceOrgCatalogPolicy {
-  /** The selected organization's role; `undefined` while unresolved. */
   readonly role: WorkspaceContextOrganizationRole | undefined;
-  /** A current, authorized read of this organization's catalog is empty. */
   readonly knownEmpty: boolean;
-  /** This open of the dialog, for this organization and account. */
   readonly sessionKey: string;
 }
 
 export interface AddWorkspaceDialogProps {
   readonly sidebarAnchor?: HTMLButtonElement | undefined;
   readonly onClose: () => void;
-  /** Account/session/scope identity, independent of device availability. */
   readonly submissionIdentity?: string;
-  /**
-   * Present only where the nudge applies (CAN-3591): Personal scope with a
-   * paired device that can take commands. Omitted keeps the device submit
-   * exactly as it was. It never applies to the cloud destination.
-   */
   readonly orgOwnerNudge?: AddWorkspaceOrgOwnerNudge;
-  /** Omitted when this deployment does not offer cloud projects. */
   readonly cloud?: AddWorkspaceDestinationConfig;
-  /** Omitted ⇒ not offered at all. */
   readonly device?: AddWorkspaceDestinationConfig;
-  /**
-   * The Cloud Git gate's entry for this dialog (REG-3021): the signed-in
-   * user's stable key, the source to open on, and the same-origin path the
-   * GitHub OAuth round-trip returns to. Present only when Cloud Git is on
-   * for a signed-in, non-guest cloud user; omitted keeps the dialog exactly as
-   * it was before Cloud Git (no repository sources, no connection requests).
-   *
-   * Present, the dialog mounts ONE GitHub for cloud controller for its whole
-   * lifetime (keyed by `userId`), shared by every source, and the cloud
-   * destination offers the name field and optional repository setup. In an
-   * organization only the organization's GitHub installation is offered
-   * (REG-3091).
-   */
   readonly cloudGit?: AddProjectCloudGit;
-  /**
-   * The host's actions for a repository create's outcome (REG-3021): land on
-   * a project whose setup finished, open its settings, abandon the request.
-   * Present with `cloudGit`; the outcome states render from here.
-   */
   readonly cloudRepository?: CloudRepositoryCreateHost;
-  /**
-   * Offered inside the device destination while it is unavailable. Selecting it
-   * hands over to the host's pairing dialog, so this one closes first.
-   */
   readonly onConnectDevice?: () => void;
-  /**
-   * Curated Blueprints offered for the CLOUD destination only (CAN-2964 §7.2).
-   * An empty or omitted catalog renders no chips at all, which degrades to
-   * today's exact create path: a project with no Blueprint behind it.
-   *
-   * Deliberately ungated: Work mode is the only mode this surface has, so
-   * there is no `navigationMode` concept on web to branch on.
-   */
   readonly blueprints?: readonly CuratedBlueprintCatalogItem[];
-  /** Member-visible Team and Organization templates, grouped separately. */
   readonly sharedTemplates?: readonly WorkspaceTemplateShareSummary[];
-  /**
-   * Organization projects can only be created in the cloud.
-   */
   readonly organization?: {
     readonly name: string;
     readonly catalog: (selection: OrgProjectSelection) => ReactNode;
     readonly catalogHandoff?: { readonly projectId: string } | null;
-    /**
-     * What decides whether a member skips an empty catalog (CAN-3984).
-     * Absent, the catalog is always offered.
-     */
     readonly catalogPolicy?: AddWorkspaceOrgCatalogPolicy;
-    /**
-     * The organization's active GitHub App installation id (REG-3091), the
-     * only one its repository projects can come from; null without one.
-     */
     readonly githubInstallationId: string | null;
   };
 }
@@ -308,8 +188,6 @@ export interface AddWorkspaceDialogProps {
 interface Destination {
   readonly id: AddWorkspaceDestinationId;
   readonly label: string;
-  /** Mirrors the destination's own server-side limit, so the field cannot
-   * accept input that is guaranteed to fail the round trip. */
   readonly maxLength: number;
   readonly pendingLabel: string;
   readonly config: AddWorkspaceDestinationConfig;
@@ -319,9 +197,6 @@ export function AddWorkspaceDialog(
   props: AddWorkspaceDialogProps,
 ): JSX.Element {
   const { cloudGit } = props;
-  // The GitHub round-trip returns to the source the user is on, so Connect
-  // started from URL reopens URL. Derived when the source changes (an event),
-  // never while rendering.
   const [returnTo, setReturnTo] = useState(cloudGit?.returnTo);
   if (cloudGit === undefined) {
     return (
@@ -333,8 +208,6 @@ export function AddWorkspaceDialog(
     );
   }
   return (
-    // One controller for the dialog's lifetime, started over only for
-    // another account; every source and the Connect step read it.
     <GitHubCloudConnectionScope
       key={cloudGit.userId}
       userId={cloudGit.userId}
@@ -376,7 +249,6 @@ function AddWorkspaceDialogBody({
   orgOwnerNudge,
   submissionIdentity,
 }: AddWorkspaceDialogBodyProps): JSX.Element {
-  // The catalog remains the fallback when no creation destination is available.
   const [catalogSelected, setCatalogSelected] = useState(
     Boolean(sidebarAnchor && organization),
   );
@@ -389,21 +261,15 @@ function AddWorkspaceDialogBody({
       entries.push({
         id: 'cloud',
         label: CLOUD_BACKEND_LABEL,
-        // `MAX_NAME_LENGTH` in apps/web/src/app/api/cloud/workspaces/route.ts.
         maxLength: 256,
         pendingLabel: 'Creating…',
         config: cloud,
       });
     }
-    // In an organization, a create makes only what lands in it, as desktop's
-    // does (CAN-3537): the cloud create is filed under the organization
-    // (CAN-3458), but a Remote Control clone is a Personal project the
-    // organization sidebar hides, so it would seem to vanish.
     if (device && organization === undefined) {
       entries.push({
         id: 'device',
         label: REMOTE_CONTROL_LABEL,
-        // No server-side cap on the remote URL; this is a sanity bound.
         maxLength: 512,
         pendingLabel: 'Cloning…',
         config: device,
@@ -415,8 +281,6 @@ function AddWorkspaceDialogBody({
   const firstAvailable = destinations.find(
     (entry) => entry.config.onCreate !== undefined,
   );
-  // The repository sources (REG-3021), offered with Cloud Git on. In an
-  // organization, only its own GitHub installation (REG-3091).
   const cloudGitState = useAddWorkspaceCloudGit({
     cloudGit,
     controller,
@@ -424,8 +288,6 @@ function AddWorkspaceDialogBody({
     onSourceChange,
   });
 
-  // Keep the project name and clone URL separate across Back and re-entry.
-  // A device disconnect can also change the destination without a click.
   const [draft, setDraft] = useState<{
     readonly id: AddWorkspaceDestinationId | null;
     readonly cloud: string;
@@ -454,8 +316,6 @@ function AddWorkspaceDialogBody({
   const setSubmitting = (next: boolean): void => {
     setSubmittingKey(next ? submissionKey : null);
   };
-  // A repository create's outcome (REG-3021): the project it made and is
-  // still setting up, or why it made nothing.
   const repositoryCreate = useAddWorkspaceRepositoryCreate({
     cloudGit,
     controller,
@@ -471,23 +331,10 @@ function AddWorkspaceDialogBody({
   });
   const repositoryOutcome = repositoryCreate.outcome;
   const repositoryFailure = repositoryCreate.failure;
-  // Two states (CAN-2964 §9.2): `null` is nothing selected and NOTHING is
-  // pre-checked, a string is a Blueprint. Not picking one IS the empty
-  // project, so the picker offers no option that means the same thing as
-  // leaving it alone.
   const [blueprintId, setBlueprintId] = useState<string | null>(null);
   const [blueprintsExpanded, setBlueprintsExpanded] = useState(false);
-  // Availability is re-checked on every render, not just membership: a
-  // destination can lose its `onCreate` WHILE selected (the remote link drops
-  // under an open dialog on a routine session poll). Matching on id alone would
-  // hold the selection on a destination that can no longer submit and collapse
-  // the whole form even though another destination is still live.
   const drafted = destinations.find((entry) => entry.id === draft.id);
   const selected =
-    // ...but NOT while its own create is in flight. Swapping the form out from
-    // under a pending request would hide what the user is waiting on, and the
-    // submit is already addressed — the availability fallback applies once it
-    // has settled.
     drafted && (submitting || drafted.config.onCreate !== undefined)
       ? drafted
       : firstAvailable;
@@ -513,27 +360,17 @@ function AddWorkspaceDialogBody({
           return result;
         }
       : onCreate;
-  // Owned by another destination ⇒ not this one's input. Untouched in state, so
-  // a destination that comes back finds its draft where the user left it.
   const owned = selected !== undefined && draft.id === selected.id;
   const value = owned ? draft[selected.id] : '';
   const trimmed = value.trim();
-  // The source tabs belong to the cloud destination; anything else is the
-  // form it always was.
   const sourcesShown = selected?.id === 'cloud' && cloudGitState.offered;
 
-  // The organization owner nudge (CAN-3591). A held lookup or choice belongs
-  // to one submission: this destination, this URL, and the host's account,
-  // session and scope. `nudgeKey` is that submission's identity; anything
-  // held under another key is dropped, never acted on.
   const nudgeKey =
     orgOwnerNudge !== undefined && selected?.id === 'device'
       ? JSON.stringify([orgOwnerNudge.identity, value])
       : null;
   const [nudgeState, setNudgeState] =
     useState<OrgOwnerNudgeState>(IDLE_ORG_OWNER_NUDGE);
-  // Withdrawn in the same render the submission changed in, so typing the
-  // URL back cannot revive what was held for it.
   if (nudgeState.phase !== 'idle' && nudgeState.key !== nudgeKey) {
     setNudgeState(IDLE_ORG_OWNER_NUDGE);
   }
@@ -541,15 +378,10 @@ function AddWorkspaceDialogBody({
     nudgeState.phase !== 'idle' && nudgeState.key === nudgeKey
       ? nudgeState
       : IDLE_ORG_OWNER_NUDGE;
-  // Every lookup and choice takes a token; a changed submission or a closed
-  // dialog moves the counter on, so whatever resolves late finds it is stale.
-  // `nudgeInFlight` is the synchronous half of the disabled controls: a
-  // second submit, Enter or click in the same tick sees the first one's claim.
   const nudgeOperation = useRef(0);
   const nudgeInFlight = useRef<number | null>(null);
   const createOperation = useRef(0);
   const createInFlight = useRef(false);
-  // A late create belongs to the submitted draft and account/session only.
   useEffect(
     () => (): void => {
       createOperation.current += 1;
@@ -574,8 +406,6 @@ function AddWorkspaceDialogBody({
     if (nudgeInFlight.current === token) nudgeInFlight.current = null;
   };
   const nudgeActing = nudge.phase === 'action';
-  // The notice replaces the submit control the member was on, so focus goes
-  // to it instead of falling back to the page.
   const nudgeNoticeRef = useRef<HTMLDivElement | null>(null);
   const nudgeChoiceToken = nudge.phase === 'choice' ? nudge.token : null;
   useEffect((): void => {
@@ -621,20 +451,13 @@ function AddWorkspaceDialogBody({
   const statesNoDestination = !anyChecking;
 
   const select = (id: AddWorkspaceDestinationId): void => {
-    // The destination is frozen for the duration of a submit: the create is
-    // already addressed to one of them, so re-pointing mid-flight would label
-    // the pending button with the wrong verb and file the outcome against a
-    // destination that was never asked to do anything.
     if (submitting || nudgeActing || id === draft.id) return;
     setDraft({ ...draft, id, error: null });
     repositoryCreate.clearFailure();
   };
 
-  // Once a repository project exists, the dialog is about that project: the
-  // destinations stay where they are, frozen, like during a submit.
   const frozen = submitting || repositoryOutcome !== null || nudgeActing;
 
-  /** A failure shown for the previous input no longer applies. */
   const clearFailure = (): void => {
     repositoryCreate.clearFailure();
     if (draft.error !== null) setDraft({ ...draft, error: null });
@@ -651,17 +474,12 @@ function AddWorkspaceDialogBody({
     cloudGitState.recoverCreatedRepository(next);
   };
 
-  // A member whose organization has nothing to add yet goes straight to a
-  // destination that can create (CAN-3984). With none usable the catalog
-  // stays, so the dialog never dead-ends.
   const catalogWithheld = useOrgProjectCatalogWithheld({
     sessionKey: organization?.catalogPolicy?.sessionKey ?? null,
     knownEmpty: organization?.catalogPolicy?.knownEmpty ?? false,
     role: organization?.catalogPolicy?.role,
     otherOptionsAvailable: firstAvailable !== undefined,
   });
-  // Leave a withheld catalog for the selected destination, so offering it
-  // again later never pulls the member out of a form.
   if (catalogWithheld && catalogSelected) setCatalogSelected(false);
   const catalogOffered =
     organization !== undefined &&
@@ -700,8 +518,6 @@ function AddWorkspaceDialogBody({
     }
     if (!canSubmit || !create || !selected) return;
     if (nudge.phase !== 'idle' || nudgeBusy() || createInFlight.current) return;
-    // Bound to what was SUBMITTED: the destination, the value and the create
-    // callback. Nothing is re-read after the lookup below has been awaited.
     const held: HeldSubmission = {
       destinationId: selected.id,
       draftValue: value,
@@ -731,11 +547,8 @@ function AddWorkspaceDialogBody({
     try {
       lookup = await orgOwnerNudge.find(held.executionValue);
     } catch {
-      // Advisory: a failed lookup is no match.
       lookup = { kind: 'none' };
     }
-    // The submission changed or the dialog closed while this waited. Its
-    // answer, `none` and failures included, belongs to nothing now.
     if (nudgeOperation.current !== token) return;
     releaseNudge(token);
     if (lookup.kind === 'none') {
@@ -753,14 +566,10 @@ function AddWorkspaceDialogBody({
     });
   };
 
-  /** The create path, for a submission made now or one that was held. */
   const runCreate = async (held: HeldSubmission): Promise<void> => {
     if (createInFlight.current) return;
     createInFlight.current = true;
     const token = ++createOperation.current;
-    // Bind the outcome to the destination that was SUBMITTED, not to whatever
-    // is selected when the promise settles — availability can change under an
-    // in-flight create even with navigation disabled.
     const failWith = (message: string): void => {
       if (createOperation.current !== token) return;
       updateDraft(held.destinationId, held.draftValue, message);
@@ -796,7 +605,6 @@ function AddWorkspaceDialogBody({
     }
   };
 
-  /** "Add to Personal": the held clone, once, with no second lookup. */
   const continueHeldSubmission = async (): Promise<void> => {
     if (nudge.phase !== 'choice' || nudgeBusy()) return;
     const token = claimNudge();
@@ -810,7 +618,6 @@ function AddWorkspaceDialogBody({
     );
   };
 
-  /** "Add to <organization>": the host's handoff. It never clones. */
   const addHeldToOrganization = async (): Promise<void> => {
     if (nudge.phase !== 'choice' || orgOwnerNudge === undefined || nudgeBusy())
       return;
@@ -825,8 +632,6 @@ function AddWorkspaceDialogBody({
     }
     releaseNudge(token);
     if (refusal === null) {
-      // The host switched scope, which is what ends this submission; the
-      // organization's dialog opens on its catalog, where the Add runs.
       setCatalogSelected(true);
       setNudgeState((current) =>
         current.phase !== 'idle' && current.token === token
@@ -842,8 +647,6 @@ function AddWorkspaceDialogBody({
   const deviceStep = selected?.id === 'device';
   const gitStep = repositorySource !== null;
   const canReturnToCloud = deviceStep && cloud?.onCreate !== undefined;
-  // A device-only session can go straight to the URL field. A GitHub
-  // return already has a source and must reopen on that step.
   const hasChoices =
     selected?.id === 'cloud' &&
     (sourcesShown || destinations.length > 1 || catalogOffered);
@@ -865,8 +668,6 @@ function AddWorkspaceDialogBody({
         entry.id === 'device' && !available && !checking
           ? onConnectDevice
           : undefined;
-      // Keep the connection status live and its remedy independently operable,
-      // including when the row itself cannot be selected.
       sources.push({
         testId: `chat-add-workspace-destination-${entry.id}`,
         label:
@@ -883,9 +684,10 @@ function AddWorkspaceDialogBody({
               </span>
             ) : (
               <span data-testid={`chat-add-workspace-unavailable-${entry.id}`}>
-                {connect
-                  ? 'Connect a computer to clone a repository there.'
-                  : entry.config.unavailableReason}
+                {entry.config.filesOnlyReason ??
+                  (connect
+                    ? 'Connect a computer to clone a repository there.'
+                    : entry.config.unavailableReason)}
               </span>
             )}
           </span>
@@ -967,11 +769,6 @@ function AddWorkspaceDialogBody({
             hint={selectedSharedTemplate?.name ?? selectedBlueprint?.name}
             defaultOpen={blueprintId !== null}
           >
-            {/*
-              Toggle buttons rather than radios: the selection is optional
-              and clicking the active chip clears it, which a radio group
-              cannot express now that there is no "none" option to check.
-            */}
             <div
               role="group"
               aria-label="Starting point"
@@ -1075,8 +872,6 @@ function AddWorkspaceDialogBody({
         outcome={repositoryOutcome}
         host={cloudRepository}
         onReady={(workspaceId) => {
-          // Completion releases the request before the dialog closes, so
-          // closing never keeps a finished claim (B1).
           clearRepositoryCreateDraft(cloudGit.userId);
           onClose();
           cloudRepository?.onSetupReady(workspaceId);
@@ -1085,9 +880,6 @@ function AddWorkspaceDialogBody({
       />
     ) : (
       <>
-        {/* Dialog-level, not inside the form: a failure must stay visible even
-            when its destination stops being the selected one before the user
-            has read it. */}
         {draft.error ? (
           draft.id === 'device' ? (
             <RepositoryCloneError
@@ -1116,9 +908,6 @@ function AddWorkspaceDialogBody({
             onStartAgain={startAgain}
           />
         ) : null}
-        {/* `submitting` keeps the form mounted even if the destination lost its
-            handler mid-flight — the request is still running, and unmounting
-            its form would hide what the user is waiting on. */}
         {selected && (create || submitting) ? (
           <form
             id={formId}
@@ -1129,8 +918,6 @@ function AddWorkspaceDialogBody({
           >
             {repositoryFields ?? projectFields}
             {nudge.phase === 'choice' || nudge.phase === 'action' ? (
-              // In place of the submit row (CAN-3591): the clone is held until
-              // the member picks. The dialog's own close still dismisses it.
               <div
                 ref={nudgeNoticeRef}
                 tabIndex={-1}

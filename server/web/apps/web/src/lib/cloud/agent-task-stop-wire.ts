@@ -1,7 +1,3 @@
-/**
- * Agentic Core's task stop contract (REG-3079): the per-task and stop-all
- * receipts, and the session capabilities that say whether either is offered.
- */
 import { z } from 'zod';
 
 export type CoreAgentTaskStopOutcome =
@@ -20,13 +16,11 @@ export interface CoreAgentTaskStopAllReceipt {
   readonly sessionEnded: boolean;
 }
 
-/** Which stop routes Core offers for one session; absent means false. */
 export interface CoreAgentTaskControls {
   readonly stop: boolean;
   readonly stopAll: boolean;
 }
 
-/** Core's error code for a live task the harness cannot stop. */
 export const AGENT_TASK_NOT_STOPPABLE = 'AGENT_TASK_NOT_STOPPABLE';
 
 export const NO_AGENT_TASK_CONTROLS: CoreAgentTaskControls = {
@@ -79,7 +73,6 @@ export function parseCoreAgentTaskStopAllReceipt(
     : undefined;
 }
 
-/** The stop capabilities of a session detail read; tolerant of any shape. */
 export function parseCoreAgentTaskControls(
   body: unknown,
 ): CoreAgentTaskControls {

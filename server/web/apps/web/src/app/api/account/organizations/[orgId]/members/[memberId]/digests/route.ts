@@ -11,20 +11,6 @@ interface RouteContext {
   params: Promise<{ orgId: string; memberId: string }>;
 }
 
-/**
- * `GET /api/account/organizations/:orgId/members/:memberId/digests` — the
- * digest rows a viewer may see on a member's organization profile.
- *
- * The digest gate applies: the route is unreachable while `digest-list` is
- * off. Authentication runs first.
- *
- * All subject/viewer authorization is delegated to
- * `listMemberProfileDigests`: viewer and subject must be current members of the
- * same non-deleted org, the subject's own request returns their complete
- * archive, and any other viewer gets only READY rows explicitly featured for
- * THIS organization. Every authorization failure surfaces as a 404 so the
- * response cannot distinguish "not featured" from "no such member".
- */
 export const GET = accountRoute(
   'organizations/[orgId]/members/[memberId]/digests',
   async (request: Request, { params }: RouteContext): Promise<Response> => {
@@ -42,8 +28,6 @@ export const GET = accountRoute(
         }),
       });
     } catch (error) {
-      // A generic 500 body: the service's own messages are safe, but an
-      // unexpected error's are not.
       if (error instanceof DigestProfileError) {
         return jsonError(error.status, error.message);
       }

@@ -164,7 +164,6 @@ async function reconcileAccessSet(
   }
 }
 
-/** Replaces grants through the same revisioned service as the browser route. */
 export const orgProjectAccessSet = defineTool<
   OrgProjectAccessSetInput,
   OrgProjectWriteOutput

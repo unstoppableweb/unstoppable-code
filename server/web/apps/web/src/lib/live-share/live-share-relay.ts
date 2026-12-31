@@ -13,28 +13,10 @@ import { loggerFor } from '@/lib/logger';
 import { prisma } from '@/lib/prisma';
 import { LIVE_SHARE_CONTAINER_TYPES } from './container-types';
 import { processLiveShareBindingRechecks } from './live-share-binding-rechecks';
-import { liveGrantStands } from './live-share-service';
+import { LIVE_GRANT_SELECT, liveGrantStands } from './live-share-service';
 
 const log = loggerFor('live-share/relay');
 
-/**
- * The grant a viewer's live-share relay token is minted for, or null when it
- * doesn't stand (CAN-10166): it must be the caller's own grant on a live
- * share, the owner active, an outside grant still allowed, and live share on
- * for the owner (D27; the viewer's own flag never matters). The host account
- * and device come from the share row, never from the request.
- *
- * Revocation ordering: `readMintTime` runs first, and the grant is rechecked
- * last with a single-statement FOR SHARE read, which waits behind an
- * in-flight delete of the row and then finds it gone. A delete that starts
- * after that read stamps its revocation with `clock_timestamp()` later than
- * the mint time read before it, so the relay's `mintedAt <= revokedAt` check
- * refuses the token. Taking the mint time here, rather than trusting the
- * caller to have read it first, keeps that order fixed.
- *
- * Returns the mint time's own refusals (`null` for a revoked key, `'busy'`)
- * unchanged.
- */
 export async function liveShareGrantForMint<Refusal>(
   viewerUserId: number,
   grantId: string,
@@ -52,27 +34,7 @@ export async function liveShareGrantForMint<Refusal>(
       recipientUserId: viewerUserId,
       container: { containerType: { in: [...LIVE_SHARE_CONTAINER_TYPES] } },
     },
-    select: {
-      id: true,
-      externalId: true,
-      audience: true,
-      recipientUserId: true,
-      createdAt: true,
-      container: {
-        select: {
-          id: true,
-          externalId: true,
-          containerType: true,
-          title: true,
-          organizationId: true,
-          ownerUserId: true,
-          hostDeviceId: true,
-          hostEntryId: true,
-          hostWorkspaceId: true,
-          createdAt: true,
-        },
-      },
-    },
+    select: { ...LIVE_GRANT_SELECT, acceptedAt: true },
   });
   const hostDeviceId = grant?.container.hostDeviceId ?? null;
   if (
@@ -81,6 +43,7 @@ export async function liveShareGrantForMint<Refusal>(
     grant.container.ownerUserId === viewerUserId
   )
     return null;
+  if (grant.viaAudience && grant.acceptedAt === null) return null;
   if (!(await liveGrantStands(grant))) return null;
   const owner = await prisma.user.findUnique({
     where: { id: grant.container.ownerUserId },
@@ -115,18 +78,6 @@ export async function liveShareGrantForMint<Refusal>(
   };
 }
 
-/**
- * One page of revoked grants the relay pulls, in id order after `after`:
- * every row within the same 24 h retention as device revocations, so a
- * relay that missed pulls still closes a revoked viewer's sockets.
- *
- * Each cycle's first page first rechecks the shares whose workspace binding
- * changed (CAN-10177), so a share that no longer stands has its grants
- * listed on this same pull and its viewers' sockets close within one pull
- * interval. A recheck never fails the pull, and the rechecks stop within
- * their budget (CAN-10197), well inside the relay's page timeout, so a slow
- * one can't cost the relay the revocations it would read here.
- */
 export async function pullLiveShareGrantRevocations(
   after: number,
 ): Promise<DeviceRelayLiveShareRevocationsResponse> {
@@ -140,7 +91,6 @@ export async function pullLiveShareGrantRevocations(
     select: { id: true, grantExternalId: true, revokedAt: true },
   });
   if (after === 0) {
-    // Once per relay cycle, after the read, so expiry never delays delivery.
     void prisma.liveShareGrantRevocation
       .deleteMany({ where: { revokedAt: { lt: cutoff } } })
       .catch((error: unknown) => {

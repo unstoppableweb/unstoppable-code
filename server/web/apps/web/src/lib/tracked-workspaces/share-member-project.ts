@@ -16,7 +16,6 @@ const invalid = (message: string) =>
 const conflict = (message: string) =>
   new TrackedWorkspaceServiceError(409, message, 'conflict');
 
-/** Preserve the current grants; a concurrent edit is a conflict, never overwritten. */
 export async function shareMemberProjectWithOrganization(
   actor: { id: number },
   request: ShareMemberProjectRequest,

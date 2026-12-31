@@ -19,7 +19,6 @@ import { presetGroups } from '@/lib/mcp-server/presets';
 import { textContentCompatibilityEnabled } from '@/lib/oauth-server/pre-registered-clients';
 import { listOrganizationsForUser } from '@/lib/teams/team-service';
 
-/** A preset never grants destructive access; anything else is dropped. */
 function presetLevel(access: ToolAccess | undefined): 'read' | 'write' | null {
   return access === 'read' || access === 'write' ? access : null;
 }

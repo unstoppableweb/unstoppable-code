@@ -2,21 +2,10 @@ const META_TAG_OPEN_LENGTH = '<meta'.length;
 
 interface StripResult {
   content: string;
-  /** Characters read while parsing candidate tags. */
   examinedCharacters: number;
-  /** True when the work budget ran out and the rest was neutralized. */
   usedFallback: boolean;
 }
 
-/**
- * Remove `<meta http-equiv>` tags whose pragma is in `httpEquivValues`
- * (lowercase keywords) from untrusted markup.
- *
- * Every `<meta` occurrence is examined, whatever surrounds it, so a real tag
- * is never missed and a textual look-alike may be removed too. A tag whose
- * removal could change how surrounding text parses is renamed to `<x-meta`
- * instead, which leaves it inert without moving any other character.
- */
 export function stripHttpEquivMetaTags(
   content: string,
   httpEquivValues: ReadonlySet<string>,
@@ -24,7 +13,6 @@ export function stripHttpEquivMetaTags(
   return stripHttpEquivMetaTagsWithStats(content, httpEquivValues).content;
 }
 
-/** Internal entry point that also reports how much parsing work was done. */
 export function stripHttpEquivMetaTagsWithStats(
   content: string,
   httpEquivValues: ReadonlySet<string>,
@@ -39,7 +27,6 @@ export function stripHttpEquivMetaTagsWithStats(
   };
   const writer = createWriter(content);
   const occurrencePattern = /<meta(?=[\t\n\f\r />])/gi;
-  // End of the furthest text an earlier kept tag's parse depended on.
   let keptExtent = 0;
   let scanFrom = 0;
 
@@ -65,7 +52,6 @@ export function stripHttpEquivMetaTagsWithStats(
 
     writer.copyThrough(tagStart);
     if (tagStart < keptExtent || endsWithMetaPrefix(writer.tail)) {
-      // Removing text here could re-form a tag out of what surrounds it.
       writer.renameTagAt(tagStart);
       keptExtent = Math.max(keptExtent, decision.end);
     } else {
@@ -90,7 +76,6 @@ function classifyOccurrence(
 ): OccurrenceDecision {
   const parsed = parseMetaTag(content, tagStart, budget);
   if (parsed.kind === 'budget-exhausted') return parsed;
-  // A tag that never closes is dropped by the parser, but its text runs on.
   if (parsed.kind === 'unterminated') {
     return { kind: 'keep', extent: content.length };
   }
@@ -111,7 +96,6 @@ function classifyOccurrence(
 interface Writer {
   readonly source: string;
   readonly modified: boolean;
-  /** Last characters written, enough to spot a dangling `<meta` prefix. */
   readonly tail: string;
   copyThrough(end: number): void;
   skipTo(end: number): void;
@@ -328,7 +312,6 @@ function scanAttributeName(
   start: number,
   budget: CharacterBudget,
 ): AttributeNameResult {
-  // The first character always belongs to the name, even when it is `=`.
   let cursor = start + 1;
   while (cursor < content.length) {
     const code = readCharacter(content, cursor, budget);
@@ -498,7 +481,6 @@ function readCharacterReference(
   if (marker === undefined) {
     return null;
   }
-  // No other named reference adds an ASCII keyword character or ASCII whitespace.
   if (marker === 84) {
     return readNamedWhitespaceReference(
       content,
@@ -653,7 +635,6 @@ function numericDigit(code: number, radix: number): number | null {
   return null;
 }
 
-/** Only ASCII can match a pragma keyword, so everything else collapses. */
 function normalizeCodePoint(codePoint: number): string {
   if (codePoint === 0 || codePoint > 0x7f) return '\ufffd';
   return String.fromCharCode(asciiLowerCode(codePoint));

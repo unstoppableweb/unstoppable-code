@@ -16,14 +16,16 @@ export {
   type BotWorkFilter,
 } from './bot-work-model';
 export {
-  BotWorkPanel,
-  type BotWorkPanelProps,
+  BotActivityHeader,
+  BotActivityCard,
   type BotWorkPanelState,
 } from './BotWorkPanel';
 export { type BotWorkItemActions } from './BotWorkItemView';
 export {
   BotWorkPanelConnected,
-  useBotWorkRecord,
   type BotWorkPanelConnectedProps,
 } from './BotWorkPanelConnected';
+export { BotWorkTab, type BotWorkTabProps } from './BotWorkTab';
+export { useBotWorkRecord } from './bot-work-controller';
+export { botWorkSection } from './BotWorkPanel';
 export { BotWorkTrigger, type BotWorkTriggerProps } from './BotWorkTrigger';

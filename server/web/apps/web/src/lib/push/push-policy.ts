@@ -1,10 +1,5 @@
 export const SETTLE_MS = 60 * 1000;
 export const FRESHNESS_MS = 2 * 60 * 60 * 1000;
-/**
- * A turn that armed a watcher or wakeup normally waits for its continuation.
- * If none has arrived by then (the watcher was cancelled, or never fires), it
- * pushes anyway. Shorter than FRESHNESS_MS, so the sweep still sees it.
- */
 export const WAKE_GRACE_MS = 60 * 60 * 1000;
 export const CHAT_COOLDOWN_MS = 2 * 60 * 60 * 1000;
 export const USER_HOURLY_CEILING = 20;
@@ -14,8 +9,6 @@ export const PRESENCE_WINDOW_MS = 5 * 60 * 1000;
 export const ATTENTION_STALE_MS = 24 * 60 * 60 * 1000;
 export const PUSH_LOG_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 export const COMPLETED_SWEEP_ATTEMPT_PREFIX = 'run_completed_sweep_attempt:';
-/** Email claims share the push log for dedupe and retention, never the push
- * ceiling; they have their own. */
 export const EMAIL_CLAIM_PREFIX = 'email:';
 export const EMAIL_HOURLY_CEILING = 6;
 
@@ -24,8 +17,8 @@ export type PushCategory =
   | 'blocked'
   | 'run_failed'
   | 'run_completed'
-  /** A workflow step asked for it, such as `builtin/notify` in a cloud run. */
-  | 'run_notification';
+  | 'run_notification'
+  | 'bot_decision';
 
 export type PushSuppressionReason =
   | 'not_eligible'
@@ -52,7 +45,6 @@ export interface CandidateClassificationInput {
   settled?: boolean;
 }
 
-/** Priority-ordered category selection. Gates are applied after this step. */
 export function classifyCandidate(
   input: CandidateClassificationInput,
 ): PushCategory | null {
@@ -71,12 +63,12 @@ export function classifyCandidate(
   return null;
 }
 
-/** Every turn completion notifies: its dedupe key is already per turn, and the
- * hourly ceiling bounds bursts. A step's own notification is one the workflow
- * asked for, so it is bounded the same way. The other categories keep the
- * chat cooldown. */
 export function usesChatCooldown(category: PushCategory): boolean {
-  return category !== 'run_completed' && category !== 'run_notification';
+  return (
+    category !== 'run_completed' &&
+    category !== 'run_notification' &&
+    category !== 'bot_decision'
+  );
 }
 
 export function applyCooldown(
@@ -93,11 +85,10 @@ export function applyRateCeiling(
   pushesInWindow: number,
   category: PushCategory,
 ): PushSuppressionReason | null {
-  // Leave the final account-wide slot available to actionable attention. This
-  // makes needs_input/blocked win a cross-request tie even when a lifecycle
-  // sweep acquires the per-user admission lock first.
   const ceiling =
-    category === 'needs_input' || category === 'blocked'
+    category === 'needs_input' ||
+    category === 'blocked' ||
+    category === 'bot_decision'
       ? USER_HOURLY_CEILING
       : LIFECYCLE_HOURLY_CEILING;
   return pushesInWindow >= ceiling ? 'rate_ceiling' : null;

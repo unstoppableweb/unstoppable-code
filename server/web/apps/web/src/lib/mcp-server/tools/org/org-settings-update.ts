@@ -55,12 +55,6 @@ async function prepareOrganizationSettingsUpdate(
   }
 }
 
-/**
- * Whether a stored scope is what `updateOrganizationConfig` writes for the
- * requested one. A legacy-shaped null keeps an existing prohibition, and a
- * prohibition-aware null under enforcement becomes a prohibition on a covered
- * scope.
- */
 function enforcedScopeMatches(
   requested: boolean | null,
   stored: boolean | null,
@@ -72,7 +66,6 @@ function enforcedScopeMatches(
   return stored === (coveredUnderEnforcement ? false : null);
 }
 
-/** Updates the supported organization config fields without exposing D8 policy. */
 export const orgSettingsUpdate = defineTool({
   name: 'org_settings_update',
   server: 'account',
@@ -175,7 +168,6 @@ export const orgSettingsUpdate = defineTool({
         return null;
       }
       if (patch.enforcedSync !== undefined) {
-        // The PATCH replaces all four scopes, and the service can store a requested null as false.
         const coverage =
           patch.prohibitionAware && patch.enforceMemberDataSharing === true
             ? enforcementCoverageFromCapabilities(

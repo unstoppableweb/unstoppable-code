@@ -52,12 +52,6 @@ export function selectStandaloneChatMessages(
   );
 }
 
-/**
- * Resolve the per-chat `projectLocalId` for the standalone chat with the
- * given local id. When the chat row has not hydrated yet we leave the field
- * unset so local Canopy can resolve by chat id instead of routing to a guessed
- * standalone project.
- */
 export function resolveStandaloneProjectLocalId(
   state: Pick<RemoteControlSessionShellState, 'standaloneChats'>,
   standaloneChatLocalId: string | undefined,
@@ -69,18 +63,12 @@ export function resolveStandaloneProjectLocalId(
   return cached?.projectLocalId;
 }
 
-/**
- * Optional per-turn composer settings the standalone thinking/fast chips carry
- * on send (CAN-1217). Both are additive: an untouched chip omits its field so
- * the desktop chat's default is preserved.
- */
 export interface StandaloneChatSendOptions {
   thinkingLevel?: RemoteControlChatThinkingLevel;
   fastMode?: boolean;
   userMessageId?: string;
   cloudAttachments?: RemoteControlChatCloudAttachmentRef[];
   fileReferences?: SerializedFileReference[];
-  /** Steer the turn it names instead of queueing (CAN-10289). */
   steerIntent?: RunningTurnSteerIntent;
 }
 
@@ -150,11 +138,6 @@ export function buildStandaloneChatCancelRequest(
   };
 }
 
-/**
- * Build the `portal.standalone_chat.set_model` command (CAN-1219). Persists the
- * model on the standalone/cowork chat tab WITHOUT sending a message so the
- * standalone model picker mirrors desktop cowork's persistent picker.
- */
 export function buildStandaloneChatSetModelRequest(
   state: RemoteControlSessionShellState,
   chatId: string | undefined,
@@ -187,10 +170,6 @@ export function RemoteControlStandaloneChatPanel({
   const targetChatId =
     standaloneChatId ??
     (target?.kind === 'standalone-chat' ? target.standaloneChatId : undefined);
-  // Frontend plan §3 (standalone): track the canonical chat id locally so a
-  // successful command response carrying `chatId` updates the panel without
-  // waiting for the projection delta. Fall back to the target id when no
-  // override has been installed.
   const [overrideChat, setOverrideChat] = useState<{
     baseChatId: string | undefined;
     chatId: string;
@@ -200,10 +179,6 @@ export function RemoteControlStandaloneChatPanel({
       ? overrideChat.chatId
       : null;
   const resolvedChatId = scopedOverrideChatId ?? targetChatId;
-  // The standalone chat panel uses the dedicated command family and includes
-  // the owning projectLocalId when the cached chat row is available. Local
-  // Canopy still accepts old payloads without it, but sending the scoped id
-  // avoids routing colliding chat ids through the default standalone project.
   const messages = useMemo(
     () => selectStandaloneChatMessages(state.chatMessages, resolvedChatId),
     [state.chatMessages, resolvedChatId],
@@ -306,9 +281,6 @@ export function RemoteControlStandaloneChatPanel({
                 if (!request) return;
                 const result = await onSendCommand(request);
                 setComposerText('');
-                // Frontend plan §3: pin the canonical chat id from the
-                // adapter response so subsequent sends route to the same
-                // thread even before the projection upserts.
                 if (result.chatId && result.chatId !== resolvedChatId) {
                   setOverrideChat({
                     baseChatId: targetChatId,

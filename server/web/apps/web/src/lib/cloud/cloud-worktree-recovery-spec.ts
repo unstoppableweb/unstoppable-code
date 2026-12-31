@@ -1,20 +1,3 @@
-// ---------------------------------------------------------------------------
-// What a worktree rebuild is cut from (Task 5b). Server-only.
-//
-// A worktree never combined rebuilds from its immutable provisioning spec,
-// as before. A worktree a combine moved has an effective spec
-// (`cloud-worktree-effective-spec.ts`), the receipt of its retained layout,
-// and rebuilds from that: the destination's own frozen template (named by
-// the spec's composition hash, which must still be the worktree's project's),
-// each mount at the path it kept, through Core's per-mount path override
-// (`subdirectoryName`). Nothing reads the destination's canonical layout or
-// its current defaults, and the provisioning spec stays history.
-//
-// Fails closed: an effective spec that does not parse, or names a project,
-// composition or repository the worktree no longer has, is never replaced by
-// the provisioning spec.
-// ---------------------------------------------------------------------------
-
 import type { Prisma } from '../../../generated/client';
 import { parseCloudWorktreeEffectiveSpec } from './cloud-worktree-effective-spec';
 import { CloudWorktreeError } from './cloud-worktree-errors';
@@ -25,13 +8,7 @@ import {
 } from './cloud-worktree-spec';
 
 export interface CloudWorktreeRecoverySpec {
-  /** The spec the candidate is cut from. */
   readonly spec: CloudWorktreeProvisioningSpecV1;
-  /**
-   * A moved worktree's retained checkout path per template project of
-   * `spec` (Core's `subdirectoryName` override); null when the template's
-   * own paths are the worktree's.
-   */
   readonly mountPaths: Readonly<Record<string, string>> | null;
 }
 
@@ -40,7 +17,6 @@ type RecoverySpecClient = Pick<
   'cloudWorktree' | 'cloudWorkspace' | 'cloudWorkspaceRepository'
 >;
 
-/** Null when the worktree is gone. Throws for an unreadable spec. */
 export async function readCloudWorktreeRecoverySpec(
   db: RecoverySpecClient,
   worktreeId: number,
@@ -73,8 +49,6 @@ export async function readCloudWorktreeRecoverySpec(
     workspace.coreSandboxTemplateId === null ||
     workspace.sandboxTemplateRevision !== 1
   ) {
-    // The destination the spec was published for is not this project's
-    // frozen template any more: never rebuild from something else.
     throw new CloudWorktreeError('cloud-worktree-template-not-ready');
   }
   const repositories = await db.cloudWorkspaceRepository.findMany({

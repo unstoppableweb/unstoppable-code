@@ -1,32 +1,3 @@
-// ---------------------------------------------------------------------------
-// Canopy chat rows for managed delegation children (CAN-6298; cloud
-// delegation contract 04, section 6).
-//
-// A delegated child is a Core session the parent's agent created through
-// `DelegateTask`. It needs a Canopy `cloudChat` row of its own so its session
-// token resolves to it in agent-action auth, and so Stop and follow-ups can
-// name it. Creating it spans Canopy and Core, so it is a saga in the shape of
-// the chat-creation saga (`provisionChat` in cloud-service.ts): claim the row
-// before Core, record each Core id as it returns, and make every state change
-// a compare-and-set.
-//
-//   1. claim    — INSERT a hidden PENDING row keyed by the parent call's
-//                 agent-actions key (unique), with the tree budget created
-//                 in the same transaction
-//   2. create   — Core holds the child; `clientKey` is the row's externalId
-//   3. record   — write coreAgentSessionId and delegationId, still PENDING
-//   4. settle   — READY with delegationActivatedAt null
-//   5. activate — Core posts the first run
-//   6. confirm  — set delegationActivatedAt from Core's answer
-//
-// A failure at any step leaves the row for a retry of the same call, which
-// resumes at the step the row shows (the only path that adopts a child and
-// starts it), or for `sweepDelegatedChildRows`, which never creates or
-// activates: it adopts a child Core already activated and closes the rest.
-// Core's activate and close exclude each other, so every child either ran
-// with a READY row or was closed before it ran.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { agentActionFingerprint } from '@canopy/agent-actions';
 import type { AgentDelegationError } from '@canopy/protocol/delegation';
@@ -48,45 +19,29 @@ import { lockCloudWorkspace } from './cloud-workspace-lock';
 
 const logger = loggerFor('cloud/delegated-children');
 
-/** Core's `callKey` limit and the column's width. */
 const DELEGATION_CALL_KEY_MAX_CHARS = 512;
 
-/**
- * A child row is swept once it is older than the agent-actions claim lease
- * plus a minute: a retry of the same call can no longer be running the saga
- * by then, and one that arrives later is still safe because Core's activate
- * and close exclude each other.
- */
 export const DELEGATION_CHILD_SWEEP_AGE_MS =
   AGENT_ACTION_CLAIM_LEASE_MS + 60_000;
 
 const SWEEP_BATCH_SIZE = 200;
 
-/**
- * The limits every create sent before the owner's settings (CAN-7571), kept
- * in the request fingerprint in place of the owner's.
- */
 const PRE_ACCOUNT_SETTINGS_LIMITS = { maxConcurrent: 5, maxDepth: 1 } as const;
 
 export interface CreateDelegatedChildInput {
-  /** The parent chat's owner, as the caller authenticated them. */
   readonly user: BrowserFeatureFlagUser & { readonly id: number };
-  /** The parent chat's externalId. */
   readonly parentChatId: string;
-  /** Core's create body; `callKey` keys the child row and Core's replay. */
   readonly request: CoreDelegationCreateRequest;
 }
 
 export type CreateDelegatedChildResult =
   | {
       readonly ok: true;
-      /** The child row's externalId, which is also Core's `clientKey`. */
       readonly childChatId: string;
       readonly snapshot: CoreDelegationSnapshot;
     }
   | {
       readonly ok: false;
-      /** Present once a row was claimed for this call. */
       readonly childChatId?: string;
       readonly error: AgentDelegationError;
     };
@@ -147,7 +102,6 @@ function failure(
   };
 }
 
-/** Thrown inside the claim transaction to roll it back with an answer. */
 class ClaimRefused extends Error {
   constructor(readonly result: CreateDelegatedChildResult) {
     super('delegation claim refused');
@@ -157,11 +111,6 @@ class ClaimRefused extends Error {
 const CLOSED_MESSAGE =
   'This delegation was closed before it started. Start a new one.';
 
-/**
- * Maps a failed Core delegation call onto the agent-facing error (contract
- * 4.0). Anything that doesn't prove Core refused, such as a timeout or a 5xx,
- * is `launch_uncertain`: the row stays, and a retry of the same call resumes.
- */
 export function delegationErrorOf(error: unknown): AgentDelegationError {
   if (!(error instanceof CoreApiError) || error.status >= 500) {
     return {
@@ -231,8 +180,6 @@ export function delegationErrorOf(error: unknown): AgentDelegationError {
         retryable: false,
       };
     case undefined:
-      // Core answers an unknown route, which is what its delegation routes are
-      // while AGENT_DELEGATION_ENABLED is off, with a bare 404.
       if (error.status === 404)
         return {
           code: 'capability_unavailable',
@@ -289,10 +236,6 @@ async function readParent(
   return { ...parent, accountId: workspace.account.coreContextAccountId };
 }
 
-/**
- * The chat of a delegate `parentChatId` started and Core activated, for
- * reading its transcript (CAN-6492); null for any other delegation.
- */
 export async function findDelegateChatExternalId(
   parentChatId: string,
   delegationId: string,
@@ -324,13 +267,6 @@ function readChild(id: number): Promise<ChildRow | null> {
   });
 }
 
-/**
- * Step 1: insert the hidden PENDING row, or find the one an earlier attempt
- * at this call claimed. The unique call key is the claim: a concurrent second
- * insert fails and re-reads the winner. On a tree's first claim the same
- * transaction creates its budget row (contract section 7), before any Core
- * call can create a child that spends.
- */
 async function claimChildRow(
   input: CreateDelegatedChildInput,
   parent: ParentRow,
@@ -360,8 +296,6 @@ async function claimChildRow(
             'A chat that used cloud memory cannot start a delegate.',
           ),
         );
-      // A user's Stop all fences the chat's new delegates while it runs; it
-      // takes this lock to set the fence, so no claim slips past it.
       const fence = live.delegationStopAllUntil;
       if (fence instanceof Date && fence.getTime() > Date.now())
         throw new ClaimRefused(
@@ -391,7 +325,6 @@ async function claimChildRow(
       return tx.cloudChat.create({
         data: {
           workspaceId: parent.workspaceId,
-          // The saga's blank sentinel until Core's create returns (step 3).
           coreAgentSessionId: '',
           coreProvisioningTracked: true,
           provisioningState: 'PENDING',
@@ -400,8 +333,6 @@ async function claimChildRow(
           thinkingLevel: request.thinkingEffort ?? null,
           fastMode: request.fastMode ?? null,
           protocolVersion: parent.protocolVersion,
-          // A tab of the parent's task, so agent actions scope it to that
-          // task and the task's lifecycle carries it; never a task of its own.
           taskChatExternalId: parent.taskChatExternalId ?? parent.externalId,
           cloudWorktreeId: parent.cloudWorktreeId,
           boundCoreSandboxId: parent.boundCoreSandboxId,
@@ -425,10 +356,6 @@ async function claimChildRow(
   }
 }
 
-/**
- * Why the parent can't take this delegate now: archived or purged since the
- * claim, or a user's Stop all running on it (CAN-6492). Null when it can.
- */
 async function parentRefusal(
   parentId: number,
 ): Promise<'retired' | 'stopping' | null> {
@@ -448,7 +375,6 @@ async function parentRefusal(
     : null;
 }
 
-/** Archive a child row Core has closed. Keeps its externalId claimed. */
 async function archiveChildRow(row: { readonly id: number }): Promise<boolean> {
   const archived = await prisma.cloudChat.updateMany({
     where: {
@@ -462,12 +388,6 @@ async function archiveChildRow(row: { readonly id: number }): Promise<boolean> {
   return archived.count > 0;
 }
 
-/**
- * Adopt a child Core activated: write its ids if missing, settle the row and
- * stamp the activation. Compare-and-set on the row not yet activated or
- * archived; the ids are Core's for this `clientKey`, so a concurrent writer
- * can only have written the same ones.
- */
 async function adoptChildRow(
   row: { readonly id: number },
   child: {
@@ -494,10 +414,6 @@ async function adoptChildRow(
   return adopted.count > 0;
 }
 
-/**
- * Runs the saga from the step the row's state shows. Every write is guarded
- * on the state it leaves, so two attempts at one call converge.
- */
 async function resumeChildSaga(
   initial: ChildRow,
   parent: ParentRow,
@@ -520,7 +436,6 @@ async function resumeChildSaga(
     return { ok: false, childChatId, error: delegationErrorOf(error) };
   };
 
-  // Steps 2 and 3: create, then record Core's ids still PENDING.
   if (row.coreAgentSessionId === '' || row.delegationId === null) {
     let created: { agentSessionId: string; delegationId: string };
     try {
@@ -532,9 +447,6 @@ async function resumeChildSaga(
     } catch (error) {
       if (isCoreCode(error, 'DELEGATION_CLOSED')) return closed();
       if (!isCoreCode(error, 'DELEGATION_KEY_CONFLICT')) return failed(error);
-      // A retry after a lost create answer whose server-built parts (the
-      // child's bundle, the owner's limits) changed meanwhile: Core already holds the child
-      // under this key, so adopt it rather than lose track of it.
       try {
         const found = await core.lookupAgentDelegation(
           parent.accountId,
@@ -565,7 +477,6 @@ async function resumeChildSaga(
   const delegationId = row.delegationId;
   if (delegationId === null) return failed(new Error('child row has no id'));
 
-  // Step 8 for a row a finished attempt already activated.
   if (row.delegationActivatedAt !== null) {
     try {
       const snapshot = await core.getAgentDelegation(
@@ -579,11 +490,6 @@ async function resumeChildSaga(
     }
   }
 
-  // The parent may have been archived since the claim. Its retirement stops
-  // the delegates it can see, which a held child created after that list
-  // isn't, so close this one in Core before it can start (CAN-6301). A
-  // user's Stop all that began after the claim refuses it the same way
-  // (CAN-6492), so no delegate starts behind it.
   const refusal = await parentRefusal(parent.id);
   if (refusal !== null) {
     try {
@@ -595,8 +501,6 @@ async function resumeChildSaga(
       await archiveChildRow(row);
     } catch (error) {
       if (!isCoreCode(error, 'DELEGATION_ALREADY_ACTIVE')) return failed(error);
-      // An earlier attempt activated it: stop it instead. The sweep then
-      // finds it closed and archives the row.
       await core
         .stopAgentDelegation(
           parent.accountId,
@@ -629,8 +533,6 @@ async function resumeChildSaga(
         );
   }
 
-  // Step 4: settle. The child can't run before activation, so READY here
-  // never exposes a running child without a row.
   if (row.provisioningState !== 'READY') {
     await prisma.cloudChat.updateMany({
       where: {
@@ -642,7 +544,6 @@ async function resumeChildSaga(
     });
   }
 
-  // Steps 5 and 6: activate, then confirm from Core's answer.
   let activated: CoreDelegationSnapshot;
   try {
     activated = await core.activateAgentDelegation(
@@ -669,13 +570,6 @@ async function resumeChildSaga(
   return { ok: true, childChatId, snapshot: activated };
 }
 
-/**
- * Create a delegated child of `parentChatId` and its hidden chat row, or
- * resume the saga of an earlier attempt at the same call. Succeeds only once
- * Core confirms the child is activated. The agent-facing `DelegateTask` tool
- * (CAN-6301) and the `core.managedDelegation.spawn` web core operation call
- * it after authorizing the parent's turn; the call key is theirs.
- */
 export async function createDelegatedChild(
   input: CreateDelegatedChildInput,
 ): Promise<CreateDelegatedChildResult> {
@@ -702,12 +596,6 @@ export async function createDelegatedChild(
       'policy_blocked',
       'Delegates can’t start delegates of their own.',
     );
-  // The agent's request, without what the server builds for it: the
-  // child's bundle follows the parent's active bundle, and the limits the
-  // owner's settings (CAN-7571). Either can change between a call and its
-  // retry, and must not make the retry a new call. The hash keeps the fixed
-  // limits every call carried before the owner's settings, so builds from
-  // before and after them agree on it during a deploy.
   const { capabilityBundle, limits, ...requested } = request;
   void capabilityBundle;
   void limits;
@@ -751,9 +639,7 @@ interface SweepCandidate {
 export interface DelegatedChildSweepResult {
   readonly adopted: number;
   readonly archived: number;
-  /** Rows left for the next pass: Core unreachable, or a row we can't ask about. */
   readonly skipped: number;
-  /** More candidates than this batch covered; the next pass continues. */
   readonly hasMore: boolean;
 }
 
@@ -781,8 +667,6 @@ async function sweepOne(row: SweepCandidate): Promise<SweepOutcome> {
       clientKey,
     );
   } catch (error) {
-    // A parent session Core no longer has can't own a running child: its end
-    // closed held children and cancelled live ones (contract 4.10).
     if (isCoreCode(error, 'AGENT_SESSION_NOT_FOUND'))
       return (await archiveChildRow(row)) ? 'archived' : 'skipped';
     throw error;
@@ -794,7 +678,6 @@ async function sweepOne(row: SweepCandidate): Promise<SweepOutcome> {
     await core.closeAgentDelegation(accountId, parentSessionId, clientKey);
   } catch (error) {
     if (!isCoreCode(error, 'DELEGATION_ALREADY_ACTIVE')) throw error;
-    // Activated between the lookup and the close: adopt it.
     return adoptOrSkip(
       row,
       await core.lookupAgentDelegation(accountId, parentSessionId, clientKey),
@@ -803,17 +686,6 @@ async function sweepOne(row: SweepCandidate): Promise<SweepOutcome> {
   return (await archiveChildRow(row)) ? 'archived' : 'skipped';
 }
 
-/**
- * The delegation child sweep (contract 6.4), every minute from its own cron
- * route. Over child rows claimed longer ago than `DELEGATION_CHILD_SWEEP_AGE_MS`
- * and still unactivated: look the child up in Core without creating it, adopt
- * it if Core activated it, otherwise close its key (which cancels a held
- * child) and archive the row. It never creates or activates, and an
- * unreachable Core leaves the row for the next pass.
- *
- * Raw on purpose: the literal predicate is what lets Postgres prove the
- * partial `cloud_chats_delegation_unactivated_idx`.
- */
 export async function sweepDelegatedChildRows(
   options: { readonly olderThanMs?: number } = {},
 ): Promise<DelegatedChildSweepResult> {
@@ -841,7 +713,6 @@ export async function sweepDelegatedChildRows(
     try {
       outcome = await sweepOne(row);
     } catch (error) {
-      // Core unreachable, a 5xx, or one bad row: the next pass revisits it.
       logger.warn('delegated child row could not be swept', {
         childChatId: row.externalId,
         error: error instanceof Error ? error.message : String(error),

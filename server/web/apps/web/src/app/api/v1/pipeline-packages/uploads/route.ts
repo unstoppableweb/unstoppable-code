@@ -22,8 +22,6 @@ export const POST = v1Route(
       return Response.json({ error: auth.error }, { status: auth.status });
     let bodyText: string;
     try {
-      // Stop reading at the cap instead of buffering everything the proxy
-      // allows through (sized for 10 MiB pipelines) before checking.
       bodyText = await readBoundedRequestText(
         request,
         PIPELINE_PACKAGE_MAX_MANIFEST_BYTES + 1_024,

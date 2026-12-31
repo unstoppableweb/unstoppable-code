@@ -32,13 +32,10 @@ const OpaqueIdSchema = z
   .max(512)
   .describe('Stable opaque identifier.');
 
-/** Fixed ids of the two GitHub connections the desktop host serves. */
 export const GITHUB_INTEGRATION_ID = 'github';
 export const GITHUB_CLI_INTEGRATION_ID = 'github-cli';
-/** The machine's one Linear connection, shared by every Canopy account. */
 export const LINEAR_INTEGRATION_ID = 'linear';
 
-/** Where Canopy's own GitHub credential comes from; never the credential. */
 export const GITHUB_TOKEN_SOURCES = ['pat', 'gh-cli', 'none'] as const;
 
 export const GITHUB_STORED_CREDENTIAL_STATES = [
@@ -48,7 +45,6 @@ export const GITHUB_STORED_CREDENTIAL_STATES = [
   'unreadable',
 ] as const;
 
-/** `kind: 'github'`: Canopy's GitHub credential, as configured. */
 export const GitHubCredentialStatusSchema = z.strictObject({
   tokenSource: z.enum(GITHUB_TOKEN_SOURCES),
   storedCredential: z.enum(GITHUB_STORED_CREDENTIAL_STATES),
@@ -73,7 +69,6 @@ export const GITHUB_CLI_UNAVAILABLE_REASONS = [
   'unparseable_output',
 ] as const;
 
-/** `kind: 'github-cli'`: the GitHub CLI's own github.com account. */
 export const GitHubCliStatusSchema = z.strictObject({
   login: z.string().min(1).max(256).nullable(),
   tokenSourceKind: z.enum(GITHUB_CLI_TOKEN_SOURCE_KINDS).nullable(),
@@ -82,13 +77,10 @@ export const GitHubCliStatusSchema = z.strictObject({
   unavailableReason: z.enum(GITHUB_CLI_UNAVAILABLE_REASONS).nullable(),
 });
 
-/** `kind: 'linear'`: whether a Linear API token is stored; no part of it. */
 export const LinearCredentialStatusSchema = z.strictObject({
   storedCredential: z.boolean(),
 });
 
-// Open for version 1, as the catalog row declares: kinds add their own
-// members. The GitHub members are declared so they are validated.
 export const CoreIntegrationSchema = z
   .object({
     integrationId: OpaqueIdSchema,
@@ -172,11 +164,6 @@ export const CoreIntegrationResourceGetParamsSchema = z.strictObject({
     ),
 });
 
-/**
- * A Linear issue's preview fields the base resource has no member for:
- * `resourceId` is the identifier, `name` the title, `locator` the issue URL.
- * Bounds are UTF-16 lengths, twice the preview's code-point caps.
- */
 export const LinearIssueResourceSchema = z.strictObject({
   description: z.string().max(560).nullable(),
   status: z.string().max(400).nullable(),
@@ -255,31 +242,17 @@ export type CoreIntegrationLinearCredential = z.output<
   typeof LinearCredentialStatusSchema
 >;
 
-/*
- * CAN-9912 L6: the GitHub CLI's own github.com account as core-daemon's
- * bundled `gh auth status --json hosts` reports it, for
- * `settings:github-cli-status`. The command and its arguments are fixed, so a
- * caller cannot choose what runs; the raw token source never crosses.
- */
 export const CORE_INTEGRATION_GITHUB_CLI_STATUS_GRANT =
   'core.integration.githubCli.status.read' as const;
 
-/*
- * CAN-9907 L0: desktop-only grant for core-daemon's four `core.integration.*`
- * reads (`get`, `list`, `resource.list`, `resource.get`). Every daemon token
- * holder keeps `core.integration.read`, so core-daemon requires this grant and
- * issues it only to the launching desktop's proven peer (`peer && window === null`).
- */
 export const CORE_INTEGRATION_CONNECTIONS_PEER_GRANT =
   'core.integration.connections.read' as const;
 
-/** The token variables the CLI reads for github.com, in its own precedence. */
 export const GITHUB_CLI_GITHUB_COM_TOKEN_VARIABLES = [
   'GH_TOKEN',
   'GITHUB_TOKEN',
 ] as const;
 
-/** The longest GH_CONFIG_DIR the status read carries. */
 export const GITHUB_CLI_CONFIG_DIRECTORY_MAX_LENGTH = 4096;
 
 const GitHubCliEnvironmentTokenSchema = z
@@ -289,12 +262,6 @@ const GitHubCliEnvironmentTokenSchema = z
   .meta({ writeOnly: true })
   .describe('Secret input; never echoed, logged or returned.');
 
-/**
- * `environmentTokens`: the github.com token variables the desktop itself was
- * started with. The daemon's launch environment drops them, so the desktop
- * hands them to this one status run, as the CLI read them in process. The
- * daemon passes them only to that `gh` process and keeps nothing.
- */
 export const CoreIntegrationGitHubCliStatusReadParamsSchema = z.strictObject({
   environmentTokens: z
     .strictObject({
@@ -302,11 +269,6 @@ export const CoreIntegrationGitHubCliStatusReadParamsSchema = z.strictObject({
       GITHUB_TOKEN: GitHubCliEnvironmentTokenSchema.optional(),
     })
     .optional(),
-  /**
-   * The desktop's own GH_CONFIG_DIR, the profile its sign-in terminal and
-   * token lookup use (Audit #434: this status read only, not the star). An
-   * absolute POSIX or Windows path; the daemon sets it for this one run.
-   */
   configDirectory: z
     .string()
     .min(1)
@@ -321,16 +283,11 @@ export type CoreIntegrationGitHubCliStatusReadParams = z.output<
   typeof CoreIntegrationGitHubCliStatusReadParamsSchema
 >;
 
-/** `connected` exactly when the CLI reports an active github.com account. */
 export const CoreIntegrationGitHubCliStatusReadResultSchema = z.strictObject({
   state: z.enum(['connected', 'disconnected', 'error']),
   githubCli: GitHubCliStatusSchema,
 });
 
-/**
- * A missing, failing or unparseable CLI is a result, not an error; only a
- * host fault before `gh` reports anything is `readFailed`.
- */
 export const CORE_INTEGRATION_GITHUB_CLI_STATUS_READ_ERROR_CODES = [
   'core.integration.githubCli.status.readFailed',
 ] as const;
@@ -339,10 +296,6 @@ export type CoreIntegrationGitHubCliStatusReadResult = z.output<
   typeof CoreIntegrationGitHubCliStatusReadResultSchema
 >;
 
-/**
- * GitHub connection status and the repositories Canopy's credential reaches,
- * served by core-daemon (CAN-4109, CAN-9907 L0).
- */
 export const CORE_INTEGRATION_QUERIES = defineCanopyQueryRegistry('core', {
   'core.integration.get': defineCanopyQuery({
     plane: 'core',
@@ -379,7 +332,6 @@ export const CORE_INTEGRATION_QUERIES = defineCanopyQueryRegistry('core', {
     idempotency: 'inherent',
     requiredGrants: ['core.integration.read'],
   }),
-  // Linear issues only (CAN-4178), served by core-daemon (CAN-9907 L0).
   'core.integration.resource.get': defineCanopyQuery({
     plane: 'core',
     domain: 'integration',
@@ -393,8 +345,6 @@ export const CORE_INTEGRATION_QUERIES = defineCanopyQueryRegistry('core', {
     idempotency: 'inherent',
     requiredGrants: ['core.integration.read'],
   }),
-  // CAN-9912 L6: served by core-daemon alone, to the launching desktop's
-  // proven peer (its own grant); the desktop dispatcher never serves it.
   'core.integration.githubCli.status.read': defineCanopyQuery({
     plane: 'core',
     domain: 'integration',
@@ -410,10 +360,6 @@ export const CORE_INTEGRATION_QUERIES = defineCanopyQueryRegistry('core', {
   }),
 });
 
-/**
- * No params: the core resolves the product's own source repository from its
- * bundled brand, so a caller cannot star an arbitrary repository.
- */
 export const CoreIntegrationSourceRepositoryStarParamsSchema = z.strictObject(
   {},
 );
@@ -441,7 +387,6 @@ export type CoreIntegrationSourceRepositoryStarResult = z.output<
 export type CoreIntegrationSourceRepositoryStarErrorCode =
   (typeof CORE_INTEGRATION_SOURCE_REPOSITORY_STAR_ERROR_CODES)[number];
 
-/** The capabilities a Cloud deployment must advertise for the desktop to use it. */
 export const REQUIRED_CANOPY_CLOUD_CAPABILITIES = [
   'pipelines-crud-v1',
   'account-v1',
@@ -458,8 +403,6 @@ const CandidateSecretSchema = z
   .meta({ writeOnly: true })
   .describe('Secret input; never echoed, logged or returned.');
 
-// No minimum and no https pattern: the gateway checks its account policy
-// before it reads either, and answers a blank key or a bad URL as `invalid`.
 const GatewaySecretSchema = z
   .string()
   .max(CREDENTIAL_SECRET_MAX_LENGTH)
@@ -507,19 +450,13 @@ export const CORE_INTEGRATION_CREDENTIAL_VALIDATION_ERROR_KINDS = [
   'invalid',
 ] as const;
 
-/** Bounds one Cloud status as JSON, the custody limit for an account entry. */
 export const CANOPY_CLOUD_CREDENTIAL_STATUS_MAX_BYTES = 900_000;
 const CloudStatusJsonSchema = canopyJsonValueSchemaWithin(
   CANOPY_CLOUD_CREDENTIAL_STATUS_MAX_BYTES,
 );
-// Only the whole status is bounded; accepted accounts are carried as is.
 const CloudStatusRowsSchema = z.array(CloudStatusJsonSchema);
 const CloudStatusStringsSchema = z.array(z.string());
 
-/**
- * `CanopyAccountSnapshot` minus `capabilities` (carried on failures too); rows
- * are bounded JSON as in the custody entry; `satisfies` keeps the keys equal.
- */
 const CanopyAccountSnapshotShape = {
   personalOrganizationId: z.string().nullable(),
   organizations: CloudStatusRowsSchema,
@@ -541,31 +478,14 @@ const CanopyAccountSnapshotShape = {
   z.ZodType
 >;
 
-/**
- * Revision 2 of core.integration.credential.validate (CAN-9905): a failed
- * keyed Cloud request answers with fixed text, never the server's own, which
- * could echo the key in a spelling redaction misses. A desktop sends a
- * candidate Cloud key only to a host that advertises it.
- */
 export const CORE_INTEGRATION_CREDENTIAL_VALIDATE_SCHEMA_REVISION = 2;
 
-/**
- * A CANDIDATE Cloud key's status beyond the verdict, so it maps back losslessly
- * to the legacy Settings status (CAN-8608 shared contract). Never the key
- * (redacted where echoed). Set by a remote host only when the caller passed
- * `includeCloudStatus` and within the bound; Linear/gateway verdicts never.
- */
 export const CanopyCloudCredentialStatusSchema = z
   .strictObject({
-    /** The account response's effective capabilities, else the advertised. */
     capabilities: CloudStatusStringsSchema,
-    /** The response's `account` as sent; null unless authenticated. */
     account: CloudStatusJsonSchema.nullable(),
-    /** Present exactly when the key authenticated. */
     snapshot: z.strictObject(CanopyAccountSnapshotShape).optional(),
-    /** 401 only: the credential was deleted, expired or never valid. */
     credentialRejected: z.literal(true).optional(),
-    /** The legacy status text (fixed on any failed keyed request), or missing capabilities. */
     error: z.string().nullable(),
   })
   .refine(
@@ -573,11 +493,6 @@ export const CanopyCloudCredentialStatusSchema = z
     'The Cloud status exceeds its size limit.',
   );
 
-/**
- * A failed probe is a result, not an error: `valid` false with its kind. Only
- * the Cloud kind sets `missingCapabilities`, for an authenticated key whose
- * deployment lacks some of them, and `cloudStatus`.
- */
 export const CoreIntegrationCredentialValidateResultSchema =
   z.discriminatedUnion('valid', [
     z.strictObject({
@@ -615,10 +530,6 @@ export type CoreIntegrationCredentialValidateResult = z.output<
   typeof CoreIntegrationCredentialValidateResultSchema
 >;
 
-/**
- * Stars the brand's source repository with the GitHub CLI's own github.com
- * account. Starring is a PUT, so a repeat is inherently idempotent.
- */
 export const CORE_INTEGRATION_INSTRUCTIONS = defineCanopyInstructionRegistry(
   'core',
   {
@@ -635,8 +546,6 @@ export const CORE_INTEGRATION_INSTRUCTIONS = defineCanopyInstructionRegistry(
       idempotency: 'inherent',
       requiredGrants: ['core.integration.star'],
     }),
-    // Probes a candidate token and stores nothing. Defined, not served: the
-    // desktop serves it from CAN-4178 L3.
     'core.integration.credential.validate': defineCanopyInstruction({
       plane: 'core',
       domain: 'integration',

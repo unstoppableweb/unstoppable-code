@@ -1,35 +1,3 @@
-// ---------------------------------------------------------------------------
-// Repository-backed cloud project creation (REG-3021): retry-safe
-// orchestration. Server-only.
-//
-// One durable request per client key. Admission (signed-in, non-guest,
-// Cloud Git, strict request, and for an organization owner its Teams plan,
-// the member's project limit and its GitHub connection) happens before any
-// effect; the request is
-// claimed (A1) before any GitHub POST; a completed request is replayed from
-// storage without provider or Core calls. New work and resumption run under
-// one fenced lease bound to REG-3020's current authorization generation:
-//
-//   ADMITTED ── picker/URL resolve ──────────────┐
-//      └─ Create new: CREATE_DISPATCHED, 1 POST, receipt ─┤
-//   IDENTITY_RESOLVED (identity frozen) ─ manifest snapshot at the head
-//   WORKSPACE_CREATED (A6: workspace + repository + snapshot, atomically)
-//      └─ Core project → template r1 → mount → setup/teardown → verify
-//   COMPLETE (READY, revision 1)
-//
-// A multi-repo root (REG-3023, creation switch open) freezes each resolved
-// canopy.json child with the root, stores one repository row each, and
-// converges a Core project and a mount per row; only the root mount runs the
-// snapshot's composed commands.
-//
-// Every resumption re-verifies the same GitHub identity, installation, Core
-// source and write access, and replays the stored snapshot (never the
-// branch). A sync that advanced the generation is re-verified and the lease
-// reacquired a bounded number of times; a different identity, Disconnect,
-// archive, purge or takeover stops the run without publishing anything. No
-// sandbox, VM, session, clone or script runs at any point.
-// ---------------------------------------------------------------------------
-
 import { getCoreFacade } from '@/lib/agentic-core/core-facade';
 import { isCloudGitEnabled } from '@/lib/cloud/cloud-git-enabled';
 import {
@@ -109,15 +77,6 @@ import {
   type CloudWorkspaceSummary,
 } from './cloud-service';
 
-/**
- * - created: this request published READY (201). Usually it also inserted the
- *   workspace; a resumed request that finishes the setup another response
- *   lost is `created` too, since this call did the work.
- * - replayed: the same request had already completed; nothing was redone (200).
- * - pending: the workspace exists and another holder is setting it up (202
- *   with Retry-After). A failure after the row exists is an error carrying
- *   `details.workspaceId` (`CloudRepositoryWorkspaceError`), not a disposition.
- */
 export type CloudRepositoryCreateDisposition =
   | 'created'
   | 'replayed'
@@ -129,14 +88,8 @@ export interface CloudRepositoryCreateResult {
   disposition: CloudRepositoryCreateDisposition;
 }
 
-/**
- * The `Retry-After` for busy setup: 503 before the workspace exists, 202 for a
- * PENDING workspace (creation or Retry setup). Short on purpose: the holder is
- * normally a few calls from done, and its lease bounds a dead one at 60 s.
- */
 export const CLOUD_REPOSITORY_RETRY_AFTER_SECONDS = 2;
 
-/** Re-verifications after a sync or lapse moved authorization under a run. */
 const MAX_REACQUISITIONS = 2;
 
 export {
@@ -145,27 +98,14 @@ export {
 } from './cloud-repository-workspace-error';
 
 export interface CloudRepositoryService {
-  /**
-   * Create (or replay, or resume) the repository project a request describes.
-   * Throws `CloudRepositoryError` / `GitHubCloudConnectionError` before the
-   * workspace exists, `CloudRepositoryWorkspaceError` after it does,
-   * `CloudAccountProvisioningError` (503) while the Core account settles and
-   * `CloudNotFoundError` when the project was archived or purged meanwhile.
-   */
   createRepositoryWorkspace(
     user: CloudRepositoryUser,
     request: CloudRepositoryCreateRequest,
   ): Promise<CloudRepositoryCreateResult>;
-  /** The stored repository DTO; no GitHub token or Core call needed. */
   getWorkspaceRepository(
     userId: number,
     workspaceExternalId: string,
   ): Promise<CloudWorkspaceRepositoryDto>;
-  /**
-   * Resume setup of an owned PENDING or FAILED project from its stored
-   * attempt and snapshot (never client-supplied ids); a READY project is
-   * returned unchanged. A PENDING answer means another holder is running.
-   */
   retryWorkspaceRepositoryProvisioning(
     userId: number,
     workspaceExternalId: string,
@@ -173,10 +113,6 @@ export interface CloudRepositoryService {
 }
 
 const log = (): ReturnType<typeof loggerFor> => loggerFor('cloud-repositories');
-
-// ---------------------------------------------------------------------------
-// Typed answers
-// ---------------------------------------------------------------------------
 
 function idempotencyConflict(): CloudRepositoryError {
   return new CloudRepositoryError('cloud-repository-idempotency-conflict');
@@ -199,12 +135,6 @@ function provisioningInProgress(
   });
 }
 
-/**
- * Retry setup asked for a FAILED project whose stored failure a retry cannot
- * repair (`CLOUD_REPOSITORY_RETRY_SETUP_OFFERED` is false: a different
- * repository, a conflicting cloud setup, a frozen manifest). Answered with
- * that stored failure and the project id, before any authorization or write.
- */
 function retryNotOffered(
   code: CloudRepositoryFailureCode,
   workspaceId: string,
@@ -217,7 +147,6 @@ function retryNotOffered(
   );
 }
 
-/** Wraps a typed failure with the project id once the row exists. */
 function surface(error: unknown, workspaceId: string | null): unknown {
   const typed =
     error instanceof GitHubCredentialRejected
@@ -228,12 +157,10 @@ function surface(error: unknown, workspaceId: string | null): unknown {
     : typed;
 }
 
-/** Refusals another attempt at the lease may cure (with fresh authorization). */
 function reacquirable(refusal: CloudRepositoryFenceRefusal): boolean {
   return refusal === 'authorization-superseded' || refusal === 'lease-expired';
 }
 
-/** Why a holder stopped, noted on the attempt when the lease is still its own. */
 const STOP_NOTES: Partial<
   Record<CloudRepositoryFenceRefusal, CloudRepositoryFailureCode>
 > = {
@@ -243,14 +170,10 @@ const STOP_NOTES: Partial<
 };
 
 type RunOutcome =
-  /** This run published READY. */
   | { readonly kind: 'settled' }
-  /** The request had completed (here or by a takeover). */
   | { readonly kind: 'complete' }
-  /** Another holder owns the lease. */
   | { readonly kind: 'busy' };
 
-/** The outcome or typed error for a refusal that ends this request. */
 function stopFor(
   refusal: CloudRepositoryFenceRefusal,
   request: CloudRepositoryCreateRequest,
@@ -280,15 +203,6 @@ function stopFor(
   }
 }
 
-/**
- * An organization-owned request must use the organization's own GitHub
- * installation (REG-3091): the member's connection sees that installation
- * too, and the usual installation checks then prove the repository is in it.
- * No ACTIVE organization connection is `cloud-repository-org-github-not-connected`;
- * a different `installationId` is `cloud-repository-outside-organization`.
- * Omit `installationId` to check the connection only. A Personal request is
- * never checked. Read fresh on every call, never stored.
- */
 export async function requireOrganizationInstallation(
   workspaces: Pick<CloudRepositoryWorkspacePort, 'organizationInstallation'>,
   userId: number,
@@ -311,11 +225,6 @@ export async function requireOrganizationInstallation(
   }
 }
 
-/**
- * REG-3091 for each canopy.json child of a frozen or resolved identity
- * (REG-3023): every child, like the root, must be in the organization's
- * installation; a failure names the child.
- */
 async function requireOrganizationChildren(
   workspaces: Pick<CloudRepositoryWorkspacePort, 'organizationInstallation'>,
   userId: number,
@@ -334,7 +243,6 @@ async function requireOrganizationChildren(
   }
 }
 
-/** A call for a member: one who left after admission is the typed 403. */
 async function asOrganizationMember<T>(call: () => Promise<T>): Promise<T> {
   try {
     return await call();
@@ -346,10 +254,6 @@ async function asOrganizationMember<T>(call: () => Promise<T>): Promise<T> {
   }
 }
 
-// ---------------------------------------------------------------------------
-// One run under one lease
-// ---------------------------------------------------------------------------
-
 interface StoredRepository {
   readonly subdirectoryName: string;
   readonly coreProjectId: string | null;
@@ -359,7 +263,6 @@ interface StoredRepository {
 interface StoredWorkspace {
   readonly snapshot: CloudManifestSnapshot;
   readonly coreSandboxTemplateId: string | null;
-  /** Every repository row in ordinal order (0 is the root). */
   readonly repositories: readonly StoredRepository[];
 }
 
@@ -368,7 +271,6 @@ interface ProvisioningState {
   readonly stored: StoredWorkspace | null;
 }
 
-/** The attempt and its workspace's stored ids and snapshot, under the fence. */
 function readProvisioningState(
   run: ProvisioningRun,
 ): Promise<ProvisioningState> {
@@ -420,10 +322,6 @@ function readProvisioningState(
   );
 }
 
-/**
- * A retry of a FAILED project shows PENDING while it runs; settle or fail
- * publishes the outcome. Fenced like every other publication.
- */
 async function markRetryRunning(run: ProvisioningRun): Promise<void> {
   await run.fenced(
     run.deps.store.runFencedAttemptWrite(run.lease, async (tx, state) => {
@@ -445,7 +343,6 @@ async function markRetryRunning(run: ProvisioningRun): Promise<void> {
   );
 }
 
-/** From the claim to a frozen identity and a validated snapshot. */
 async function resolveBeforeWorkspace(
   run: ProvisioningRun,
   attempt: CloudRepositoryFencedAttempt,
@@ -463,8 +360,6 @@ async function resolveBeforeWorkspace(
     if (resolved === null) throw new Error('Frozen snapshot was not read');
     return resolved;
   }
-  // Before any GitHub call for a picked or new repository; a URL's
-  // installation is known only once it resolves.
   if (source.source !== 'github-url') {
     await requireOrganizationInstallation(
       run.deps.workspaces,
@@ -479,7 +374,6 @@ async function resolveBeforeWorkspace(
       attempt.phase === 'CREATE_DISPATCHED' &&
       attempt.providerRepoId === null
     ) {
-      // Dispatched under an earlier lease and never answered: uncertain.
       throw await markCreationUncertain(run);
     }
     const providerRepoId =
@@ -517,12 +411,6 @@ async function resolveBeforeWorkspace(
   return resolved;
 }
 
-/**
- * The rows convergence works on, in ordinal order: the root and each frozen
- * canopy.json child. A single repository reads only a v1 snapshot and a
- * multi-repo root only the v2 snapshot listing exactly its frozen children,
- * with one row each; anything else is not this project's state.
- */
 function convergenceRepositories(
   identity: CloudRepositoryResolvedIdentity,
   stored: StoredWorkspace,
@@ -539,7 +427,6 @@ function convergenceRepositories(
   ) {
     throw new Error('Stored repository workspace is incomplete');
   }
-  // Only the root mount carries commands: the snapshot's, already composed.
   return [identity, ...children].map((repositoryIdentity, ordinal) => ({
     ordinal,
     identity: repositoryIdentity,
@@ -568,7 +455,6 @@ async function provision(run: ProvisioningRun): Promise<void> {
     await markRetryRunning(run);
     const frozen = state.attempt.resolvedIdentity;
     if (frozen === null) throw new Error('Repository identity is not frozen');
-    // Same identity, installation, source and access; the snapshot stands.
     await revalidateFrozenRepository(run, frozen, { readSnapshot: false });
   }
   const { stored } = state;
@@ -576,7 +462,6 @@ async function provision(run: ProvisioningRun): Promise<void> {
   if (stored === null || identity === null) {
     throw new Error('Repository workspace was not persisted');
   }
-  // The creation lease fences every Core id this run records.
   const convergence: CoreConvergenceRun = {
     deps: run.deps,
     account: run.account,
@@ -597,14 +482,9 @@ async function provision(run: ProvisioningRun): Promise<void> {
   await run.fenced(run.deps.store.settleCreationAttempt(run.lease));
 }
 
-// ---------------------------------------------------------------------------
-// The lease loop
-// ---------------------------------------------------------------------------
-
 interface ProvisionInput {
   readonly userId: number;
   readonly request: CloudRepositoryCreateRequest;
-  /** The GitHub identity the request was admitted for. */
   readonly githubAccountId: string;
   readonly access: GitHubCloudAccess;
   readonly account: CloudRepositoryCoreAccount;
@@ -617,16 +497,6 @@ function failureCodeOf(error: unknown): CloudRepositoryFailureCode {
     : 'cloud-repository-provisioning-failed';
 }
 
-/**
- * What a holder answers instead of its own error when its FAILED write was
- * refused because it no longer owns the attempt: another holder took the
- * lease over, its lease ran out, or the attempt completed meanwhile. Its
- * error is then not the project's state (the replacement may well be
- * succeeding), so it answers exactly as the lease check does (`stopFor`):
- * busy (the pending project) or the completed request. Every other refusal
- * (Disconnect, reauth, identity or authorization change, archive, purge)
- * keeps the typed answer.
- */
 function outcomeWithoutOwnership(
   refusal: CloudRepositoryFenceRefusal,
 ): RunOutcome | null {
@@ -641,15 +511,6 @@ function outcomeWithoutOwnership(
   }
 }
 
-/**
- * Record why a run failed: FAILED (and the code) under the full fence when
- * its authorization still holds, otherwise only a note on the attempt. A 401
- * is then reported to REG-3020 with the generation the token belonged to.
- * Never for an uncertain Create new (already recorded as such). Returns the
- * outcome to answer instead of the error when this holder turned out not to
- * own the attempt any more ({@link outcomeWithoutOwnership}); null when the
- * error stands.
- */
 async function recordFailure(
   run: ProvisioningRun,
   error: unknown,
@@ -705,10 +566,8 @@ async function stopRun(
 
 type RoundResult =
   | RunOutcome
-  /** The lease was refused or lost for this reason; the loop decides. */
   | { readonly kind: 'refused'; readonly refusal: CloudRepositoryFenceRefusal };
 
-/** Acquire the lease and run once; typed failures are recorded and rethrown. */
 async function provisionRound(
   deps: CloudRepositoryServiceDependencies,
   input: ProvisionInput,
@@ -739,14 +598,11 @@ async function provisionRound(
   } catch (error) {
     presence.exists = run.workspaceExists;
     if (!(error instanceof CloudRepositoryFenceStop)) {
-      // A holder that lost the attempt answers its current state, not its
-      // own failure (which it could not publish).
       const superseded = await recordFailure(run, error);
       if (superseded !== null) return superseded;
       throw error;
     }
     if (reacquirable(error.refusal)) {
-      // Step aside so a fresh authorization can take the lease at once.
       await deps.store.releaseCreationLease(run.lease);
     } else {
       await stopRun(run, error.refusal);
@@ -755,11 +611,6 @@ async function provisionRound(
   }
 }
 
-/**
- * Rounds of lease acquisition. A sync or a lapse that moved authorization
- * under a run is re-verified with `requireGitHubCloudAccess` (same GitHub
- * identity only) and the lease reacquired, a bounded number of times.
- */
 async function provisionRounds(
   deps: CloudRepositoryServiceDependencies,
   input: ProvisionInput,
@@ -779,7 +630,6 @@ async function provisionRounds(
   }
 }
 
-/** The lease loop; typed failures are wrapped once the workspace exists. */
 async function provisionWithLease(
   deps: CloudRepositoryServiceDependencies,
   input: ProvisionInput,
@@ -791,10 +641,6 @@ async function provisionWithLease(
     throw surface(error, presence.exists ? input.request.externalId : null);
   }
 }
-
-// ---------------------------------------------------------------------------
-// Service
-// ---------------------------------------------------------------------------
 
 export function createCloudRepositoryService(
   deps: CloudRepositoryServiceDependencies,
@@ -852,11 +698,6 @@ export function createCloudRepositoryService(
     return parsed.request;
   }
 
-  /**
-   * The request's attempt when its project exists, read before any GitHub
-   * call: changed input, or a project no longer active, is the fixed
-   * conflict (never a recreation under the old key).
-   */
   async function existingAttempt(
     userId: number,
     request: CloudRepositoryCreateRequest,
@@ -876,10 +717,6 @@ export function createCloudRepositoryService(
     return prior;
   }
 
-  /**
-   * Fresh REG-3020 authorization for new work, for the identity the request
-   * was admitted with when there is one.
-   */
   async function authorize(
     userId: number,
     expectedGitHubAccountId: string | null,
@@ -899,7 +736,6 @@ export function createCloudRepositoryService(
     }
   }
 
-  /** The durable claim, refusing what must never be resumed. */
   async function claim(
     userId: number,
     request: CloudRepositoryCreateRequest,
@@ -916,7 +752,6 @@ export function createCloudRepositoryService(
       attempt.workspaceRemoved ||
       (attempt.workspace !== null && attempt.workspace.lifecycle !== 'active')
     ) {
-      // Never recreate an archived, purged or removed project under its key.
       throw idempotencyConflict();
     }
     if (attempt.phase === 'CREATE_UNCERTAIN') throw creationUncertain(request);
@@ -941,17 +776,10 @@ export function createCloudRepositoryService(
   return {
     async createRepositoryWorkspace(user, input) {
       const request = await admit(user, input);
-      // A completed request is replayed from storage: no GitHub, Core or
-      // connection call.
       const prior = await existingAttempt(user.id, request);
       if (prior?.phase === 'COMPLETE') {
         return result(user.id, request, 'replayed');
       }
-      // An organization without Teams, at the member's project limit, with
-      // the member's copy of a picked repository, or without a GitHub
-      // connection, before any new attempt row; a resumed attempt's frozen
-      // installation must still be the org's, as on Retry setup. The insert
-      // re-checks the limit and the copy for every source.
       const organizationExternalId = request.ownerOrganizationId;
       if (organizationExternalId !== null) {
         const { repository } = request;
@@ -1014,8 +842,6 @@ export function createCloudRepositoryService(
         !stored.retryable &&
         stored.errorCode !== null
       ) {
-        // The UI offers Retry setup only when it can help; refuse the rest
-        // here too rather than re-running a deterministic failure.
         throw retryNotOffered(stored.errorCode, owned.workspace.externalId);
       }
       const attempt = await store.readCreationAttemptByWorkspace(
@@ -1026,10 +852,7 @@ export function createCloudRepositoryService(
         throw new Error('Repository workspace has no creation attempt');
       }
       if (attempt.phase !== 'COMPLETE') {
-        // Scope comes from the stored attempt only, never from the client.
         const { request } = attempt;
-        // An organization's project is re-checked on every retry (REG-3091),
-        // including that its frozen installation is still the org's.
         await requireOrganizationInstallation(
           workspaces,
           userId,
@@ -1060,10 +883,6 @@ export function createCloudRepositoryService(
     },
   };
 }
-
-// ---------------------------------------------------------------------------
-// Default wiring and module-level entry points
-// ---------------------------------------------------------------------------
 
 function defaultDependencies(): CloudRepositoryServiceDependencies {
   const store = createCloudRepositoryStore();
@@ -1105,7 +924,6 @@ function service(): CloudRepositoryService {
   return defaultService;
 }
 
-/** See `CloudRepositoryService.createRepositoryWorkspace`. */
 export function createRepositoryWorkspace(
   user: CloudRepositoryUser,
   request: CloudRepositoryCreateRequest,
@@ -1113,7 +931,6 @@ export function createRepositoryWorkspace(
   return service().createRepositoryWorkspace(user, request);
 }
 
-/** See `CloudRepositoryService.getWorkspaceRepository`. */
 export function getWorkspaceRepository(
   userId: number,
   workspaceExternalId: string,
@@ -1121,7 +938,6 @@ export function getWorkspaceRepository(
   return service().getWorkspaceRepository(userId, workspaceExternalId);
 }
 
-/** See `CloudRepositoryService.retryWorkspaceRepositoryProvisioning`. */
 export function retryWorkspaceRepositoryProvisioning(
   userId: number,
   workspaceExternalId: string,

@@ -1,5 +1,6 @@
 import { v1Route } from '@/lib/observability/api-route';
 import { getCurrentCanopyApiUser } from '@/lib/canopy-api-auth';
+import { canopyApiRefusal } from '@/lib/canopy-api-refusal';
 import { requireBrandForRoute } from '@/lib/brand';
 import {
   deleteSharedSkill,
@@ -13,10 +14,6 @@ interface SkillRouteContext {
   params: Promise<{ brandNamespace: string; skillId: string }>;
 }
 
-function jsonError(status: number, error: string): Response {
-  return Response.json({ error }, { status });
-}
-
 export const GET = v1Route(
   '[brandNamespace]/skills/[skillId]',
   async (
@@ -28,15 +25,13 @@ export const GET = v1Route(
 
     const authResult = await getCurrentCanopyApiUser(request);
     if (!authResult.ok) {
-      return jsonError(authResult.status, authResult.error);
+      return canopyApiRefusal(authResult);
     }
 
     const { skillId } = await params;
     try {
       return Response.json(
         await getSharedSkill(authResult.user, skillId, 'standard', {
-          // A desktop that cannot read this package's fields is served the
-          // definition-only projection instead of a shape it would misread.
           clientPackageVersion: readPipelinePackageClientVersion(request),
         }),
       );
@@ -61,7 +56,7 @@ export const PUT = v1Route(
 
     const authResult = await getCurrentCanopyApiUser(request);
     if (!authResult.ok) {
-      return jsonError(authResult.status, authResult.error);
+      return canopyApiRefusal(authResult);
     }
 
     const { skillId } = await params;
@@ -96,7 +91,7 @@ export const DELETE = v1Route(
 
     const authResult = await getCurrentCanopyApiUser(request);
     if (!authResult.ok) {
-      return jsonError(authResult.status, authResult.error);
+      return canopyApiRefusal(authResult);
     }
 
     const { skillId } = await params;

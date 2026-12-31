@@ -68,27 +68,6 @@ const PRIMARY_PROVIDER_COPY = PRIMARY_PROVIDERS.map(({ name }) => name).join(
   ', ',
 );
 
-// Row one is the trio an evaluating power user weighs first (orchestration
-// depth, economics, mobility); row two rounds out the capabilities (scale,
-// trust, deployment). The parallel-agents promise lives in the hero
-// subtitle, so it does not get a tile.
-/**
- * Order is load-bearing. The grid is `sm:grid-cols-3`, so the first three are a
- * visual row rather than a ranked list, and on mobile they are the first three
- * things read. Treat 1-3 as one unit.
- *
- * Row one answers the hero rather than adding to it. "Keep your agents running
- * 24/7" is a bold claim that raises two questions: what does that cost me, and
- * how do I know what they did while I was not watching. Subscription answers
- * the first; remote control answers the second live; audit answers it after the
- * fact. Row one is therefore the three tiles that de-risk the hero's own
- * promise.
- *
- * Row two is depth for someone already interested — pipelines, scale, and where
- * the work runs. Pipelines sits there despite matching the "orchestration
- * framework" eyebrow because it is a once-you're-in capability, not a
- * first-visit objection, and anyone who cares about it will scroll.
- */
 const FEATURES = [
   {
     title: 'Bring your own subscription',
@@ -122,7 +101,6 @@ const FEATURES = [
   },
 ] as const;
 
-/** Secondary bordered pill linking to the brand's sales demo scheduler. */
 function GetADemoLink({
   href,
   className = '',
@@ -146,7 +124,6 @@ function GetADemoLink({
   );
 }
 
-/** Plain pill link CTA used for the non-download hero states. */
 function CtaLink({
   href,
   label,
@@ -170,13 +147,6 @@ function CtaLink({
   );
 }
 
-// Hero CTA resolves in priority order: a pending session always wins (link to
-// request status), then auto-activate mode leads with the smart download button
-// (direct download of the detected platform for the stable stream, or the
-// internal GitHub-releases flow), and otherwise we fall back to the invite-only
-// "Request access" prompt. Downloads are always public via `/download`; the
-// auto-activate flag only controls whether the hero leads with download or the
-// invite gate.
 function HeroCta({
   pendingSession,
   autoActivateSignups,
@@ -199,12 +169,6 @@ function HeroCta({
   platformDownloads?: HeroPlatformDownloads;
   initialHeroDestination?: MarketingDownloadConfig['initialHeroDestination'];
   windowsDownloadAvailable: boolean;
-  /**
-   * Rendered beside the primary control. `HeroCta` owns this pairing in all
-   * four states rather than the caller placing a sibling, because the download
-   * state resolves to a *stack* (button + "See other versions" + error) and a
-   * sibling would land under that fine print below `sm`.
-   */
   secondaryAction?: ReactNode;
   className?: string;
 }): JSX.Element {
@@ -243,11 +207,6 @@ function HeroCta({
   );
 }
 
-/**
- * CTA row for the hero states that resolve to a single control. Mirrors the
- * cluster `HeroDownloadButton` renders so all four states share one shape:
- * stacked full-width below `sm`, side by side from `sm` up.
- */
 function SimpleHeroCtaCluster({
   children,
   secondaryAction,
@@ -267,26 +226,6 @@ function SimpleHeroCtaCluster({
   );
 }
 
-/*
- * There is deliberately no claim list in the hero.
- *
- * A short list under the CTA was tried (mirroring the storefront desktop-app
- * page) and removed: every entry duplicated a tile in {@link FEATURES}
- * directly below, one of them word for word, and the rule above the list drew
- * a hard horizontal across a single grid column that terminated in the gutter,
- * demoting everything under it to fine print. The storefront can carry that
- * pattern because that page has no feature-tile section beneath the hero.
- *
- * If a claim is worth making on this page, it belongs in `FEATURES`, where it
- * gets a heading, an icon, and a sentence explaining it.
- */
-
-/**
- * Always-visible compatibility row under the hero CTA naming the agent
- * providers Canopy orchestrates. The floating tiles below are decorative
- * reinforcement only; this row is the answer on every viewport (mobile
- * included).
- */
 function ProviderRow(): JSX.Element {
   return (
     <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-s fg-secondary">
@@ -301,12 +240,6 @@ function ProviderRow(): JSX.Element {
   );
 }
 
-// Staggered glyph placements in the hero's outer edges so the icons read as
-// part of the glyph field (which renders at fg-primary/10) rather than
-// foreground UI — no borders or card fills, and opacities stay within a
-// couple of stops of the field's. Claude/Codex are the two slightly larger
-// glyphs; Ollama and GitHub are smaller and fainter, one per side so the
-// field stays balanced.
 const PROVIDER_GLYPHS = [
   {
     key: 'claude',
@@ -321,16 +254,12 @@ const PROVIDER_GLYPHS = [
     className: 'right-[2%] top-[12%] fg-primary/15 [animation-delay:-2.5s]',
   },
   {
-    // Decorative-only until local model support is part of the primary
-    // accessible provider claim.
     key: 'ollama',
     Logo: OllamaLogo,
     iconSize: 26,
     className: 'left-[6%] bottom-[10%] fg-primary/10 [animation-delay:-5s]',
   },
   {
-    // Decorative nod to the PR-centric workflow; like Ollama, intentionally
-    // absent from the accessible ProviderRow (it is not an agent provider).
     key: 'github',
     Logo: GitHubIcon,
     iconSize: 26,
@@ -338,12 +267,6 @@ const PROVIDER_GLYPHS = [
   },
 ] as const;
 
-/**
- * Decorative floating provider glyphs rendered as part of the hero's glyph
- * field — bare icons with no tile chrome so they recede into the backdrop.
- * Purely visual (aria-hidden, hidden below lg) — the ProviderRow under the
- * CTA carries the accessible/mobile compatibility claim.
- */
 function ProviderGlyphs(): JSX.Element {
   return (
     <div
@@ -359,14 +282,6 @@ function ProviderGlyphs(): JSX.Element {
   );
 }
 
-/**
- * Decorative hero illustration: a faux desktop-app window (sidebar + chat
- * panel) showing a completed multi-agent run. Pure markup (no image assets
- * exist in the repo), themed via design tokens so it stays brand-aware and
- * works in every color mode. Kept deliberately spare — a short nav, one active
- * workspace, and a compact completed run — so it reads at a glance and sits
- * close to the height of the hero copy beside it.
- */
 function HeroDesktopApp(): JSX.Element {
   const nav = [
     { label: 'New task', Icon: SquarePlus },
@@ -387,10 +302,8 @@ function HeroDesktopApp(): JSX.Element {
       className="w-full overflow-hidden"
     >
       <div className="text-xs">
-        {/* Window chrome */}
         <ProductPreviewWindowControls />
         <div className="flex">
-          {/* Sidebar (hidden on the narrowest viewports to keep the chat legible) */}
           <Surface
             variant="section"
             boundary="right"
@@ -436,16 +349,13 @@ function HeroDesktopApp(): JSX.Element {
               </div>
             </div>
           </Surface>
-          {/* Chat panel */}
           <div className="flex min-w-0 flex-1 flex-col">
-            {/* Top bar */}
             <Surface variant="section" boundary="bottom">
               <div className="flex items-center gap-2 px-3 py-2.5 fg-secondary">
                 <GitBranch size="sm" className="flex-none" />
                 <span className="fg-primary">Add passkey login</span>
               </div>
             </Surface>
-            {/* Messages */}
             <div className="flex flex-col gap-3 p-3">
               <div className="flex justify-end">
                 <ProductPreviewConversation>
@@ -474,7 +384,6 @@ function HeroDesktopApp(): JSX.Element {
                 </p>
               </div>
             </div>
-            {/* Composer */}
             <div className="mt-auto p-3">
               <Surface variant="sunken" corner="8">
                 <div className="flex items-center gap-2 px-3 py-2.5">
@@ -494,14 +403,10 @@ function HeroDesktopApp(): JSX.Element {
   );
 }
 
-// The workflow (task → plan/review → remote control) is novel, so a scannable
-// 3-step strip recaps the mental model after the capability tiles and showcases,
-// right before the closing CTA. Each step is one line; depth lives in the
-// showcases above.
 const HOW_IT_WORKS = [
   {
     title: 'Start from a task, not a blank prompt',
-    body: 'Describe what you want, or import a ticket from Linear. Each task spins up its own isolated workspace.',
+    body: 'Describe what you want, or import a ticket from Linear or Jira. Each task spins up its own isolated workspace.',
     Icon: ListTodo,
   },
   {
@@ -516,10 +421,6 @@ const HOW_IT_WORKS = [
   },
 ] as const;
 
-/**
- * Compact 3-step strip framing the workflow before the capability tiles. The
- * connector line is decorative (hidden on small screens where the steps stack).
- */
 function HowItWorks(): JSX.Element {
   return (
     <Surface as="section" variant="tinted-panel" boundary="top">
@@ -553,12 +454,6 @@ function HowItWorks(): JSX.Element {
   );
 }
 
-/**
- * Shared layout for the deep-dive showcase rows: eyebrow + heading + body on
- * one side, an asset-free CSS mockup on the other, with the column order
- * alternating per row (`reverse`) so the page reads with rhythm. Pure markup,
- * themed via design tokens — no image assets exist in the repo.
- */
 function ShowcaseRow({
   eyebrow,
   heading,
@@ -586,10 +481,6 @@ function ShowcaseRow({
   );
 }
 
-/**
- * CSS mockup for the plan-review showcase: a plan-doc panel with one highlighted
- * line and a threaded review comment (avatar + relative time).
- */
 function PlanReviewMockup(): JSX.Element {
   return (
     <Surface
@@ -632,10 +523,6 @@ function PlanReviewMockup(): JSX.Element {
   );
 }
 
-/**
- * CSS mockup for the feed/context showcase: a compact live-activity feed
- * (plan approved, PR merged, pipeline passed, worktree summary).
- */
 function FeedMockup(): JSX.Element {
   const items = [
     { dot: 'success', text: 'Plan approved', meta: 'checkout-refactor' },
@@ -675,10 +562,6 @@ function FeedMockup(): JSX.Element {
   );
 }
 
-/**
- * CSS mockup for the stats showcase: three stat cards (Total cost, Total
- * tokens, Sessions) plus a small CSS bar strip.
- */
 function StatsMockup(): JSX.Element {
   const stats = [
     { label: 'Total cost', value: '$184.20' },
@@ -712,7 +595,6 @@ function StatsMockup(): JSX.Element {
   );
 }
 
-/** Three deep-dive showcase rows between the capability tiles and the workflow strip. */
 function Showcases(): JSX.Element {
   return (
     <section>
@@ -740,23 +622,6 @@ function Showcases(): JSX.Element {
   );
 }
 
-/**
- * Brand-aware public landing rendered at `/` for anonymous visitors: hero with
- * product illustration, marketing copy, and a request-access CTA. By default
- * access is invite-only — the CTA routes through `/login`, where Google sign-in
- * lands new accounts in the PENDING approval queue (the de-facto invite list).
- * The public `/download` route provides the installer for every viewer.
- *
- * When `autoActivateSignups` is on there is no approval queue (new sign-ups are
- * created ACTIVE), so the hero leads with the smart download button — a direct
- * download of the detected platform for the stable stream, or the internal
- * GitHub-releases flow for internal builds — and the closing copy reframes
- * accordingly. The public `/download` page is always reachable regardless.
- *
- * PENDING users also see this page at `/` (they are not bounced to /pending);
- * `pendingSession` takes precedence over `autoActivateSignups` and flips the
- * CTAs to link to their request status instead.
- */
 export function HomeLanding({
   brand,
   pendingSession = false,
@@ -771,21 +636,13 @@ export function HomeLanding({
 }: {
   brand: WebBrandRuntime;
   pendingSession?: boolean;
-  /**
-   * Viewer already has a non-guest account session. `/` no longer branches on
-   * the session for its BODY — every viewer sees the public landing — so this
-   * only points the header's secondary action at the app instead of at a
-   * second sign-in.
-   */
   signedIn?: boolean;
   autoActivateSignups?: boolean;
   releaseStream?: HeroReleaseStream;
   internalReleasesUrl?: string;
   windowsDownloadAvailable?: boolean;
-  /** Server-resolved installer URLs for the hero's direct download links. */
   platformDownloads?: MarketingDownloadConfig['platformDownloads'];
   initialHeroDestination?: MarketingDownloadConfig['initialHeroDestination'];
-  /** Route JSON-LD, built by the route from the data this page renders. */
   structuredData?: ReactNode;
 }): JSX.Element {
   if (hasMarketingSurface(brand)) {
@@ -808,8 +665,6 @@ export function HomeLanding({
     return (
       <>
         {structuredData}
-        {/* The redesigned home page (Daniil, 2026-12-01 to 2026-12-03);
-            `/code` and `/work` keep the earlier landing. */}
         <UnstoppableHomeAlt {...home} />
       </>
     );
@@ -828,35 +683,14 @@ export function HomeLanding({
       />
 
       <main className="flex-1">
-        {/* Deliberately no `overflow-x-clip` here. The app window below is
-            clipped at its own column, so nothing in this section crosses the
-            viewport edge. A section-level clip would only serve to hide a
-            future overflow bug from the capture spec's horizontal-scroll
-            assertion, which is the one thing standing between a wide element
-            and a page-wide scrollbar. */}
         <section className="relative" data-testid="landing-hero">
           <GlyphBackdrop glow />
           <ProviderGlyphs />
-          {/* `items-start`, not `items-center`: the columns are different
-              heights, so centering left both the top and bottom edges
-              unaligned and the hero read as two objects floating near each
-              other rather than one composition. Top-aligned, the eyebrow and
-              the app window's title bar share an edge. */}
-          {/* Vertical padding is tightened below `sm` rather than inherited
-              from the desktop layout. Stacked, the hero's `pb-20` lands on top
-              of the feature section's `pt-16` and the provider row's gap,
-              putting ~215px of mostly-empty space between the last thing read
-              in the hero and the first tile — a quarter of a phone viewport
-              spent on a section seam. */}
           <div className="relative mx-auto grid w-full max-w-6xl items-start gap-12 px-4 pb-12 pt-8 sm:px-6 sm:pb-20 sm:pt-12 lg:grid-cols-2 lg:px-8 lg:pt-20">
             <div className="flex flex-col gap-8 sm:gap-10">
               <div className="flex flex-col gap-8">
                 <div className="flex flex-col gap-5">
                   <div className="flex flex-col gap-3 pt-3 sm:pt-0">
-                    {/* Hidden below `sm`: on a phone this wraps to two lines
-                  directly above a headline that says the same thing.
-                  `brand.web.description` itself is untouched — it is still
-                  used for page metadata. */}
                     <p className="hidden font-mono text-s fg-secondary sm:block">
                       {valueProp}
                     </p>
@@ -864,12 +698,6 @@ export function HomeLanding({
                       {LANDING_HEADLINE}
                     </h1>
                   </div>
-                  {/* Verbatim match for the storefront desktop-app page's subhead,
-                  so the two surfaces pitch the product in the same words. Keep
-                  them in sync: if this line changes, change it there too.
-
-                  One job: what the product does. Every other claim belongs in
-                  the feature tiles below, not here. */}
                   <p className="max-w-xl text-lg fg-secondary">
                     Run {PRIMARY_PROVIDER_COPY}, and more in parallel and keep
                     your agents running 24/7.
@@ -902,47 +730,6 @@ export function HomeLanding({
               </div>
               <ProviderRow />
             </div>
-            {/* Partial-window treatment (lg and up): the window renders wider
-                than its column and is cut off at the column's right edge,
-                rather than being scaled down to fit inside it.
-
-                Fitting the whole window inside the column forces every label
-                to shrink until the screenshot reads as dense grey texture.
-                Cropping instead keeps the interface at a legible size, shows
-                the parts that carry the story (sidebar, task, bullets, the
-                green result line), and implies the app continues past the cut.
-
-                The cut lands on the **container's** right edge, not the
-                viewport's. Every other section on this page stops at that
-                boundary, so bleeding to the viewport made the hero the only
-                thing crossing it — arbitrary-looking on a wide display. This
-                keeps one continuous content edge down the page and keeps the
-                left and right gutters equal.
-
-                The fade is load-bearing, not decoration. A hard vertical cut at
-                a container edge, with no window border and no screen edge to
-                justify it, reads as a clipping bug; the gradient is what makes
-                it read as deliberate. Viewport-edge bleeds can skip the fade
-                because the screen edge supplies that explanation on its own.
-
-                Hidden entirely below `lg`, where the grid collapses to one
-                column. The window exists to balance the text in a two-column
-                composition; stacked, it stops doing that job and becomes a
-                ~700px interruption between the pitch and the feature tiles,
-                which are the things a visitor should reach next.
-
-                Capping its height with a bottom fade was tried instead and
-                does not work: the window needs roughly 450px before its story
-                lands (task, result, bullets, the green line), so a cap tight
-                enough to be worth having cuts mid-paragraph and leaves a
-                decorative sliver.
-
-                Coherence matters more than the space, though. Below `sm` the
-                CTA is "Download for iOS" — pairing a mobile-app offer with a
-                screenshot of Mac desktop software is a mismatch, so hiding it
-                removes a contradiction rather than just reclaiming scroll. If
-                a small-viewport product visual is wanted later, it should be
-                purpose-built for that context, not this window shrunk. */}
             <div
               data-testid="hero-desktop-app"
               className="hidden lg:block lg:overflow-hidden lg:[mask-image:linear-gradient(to_right,black_80%,transparent_100%)]"
@@ -955,9 +742,6 @@ export function HomeLanding({
         </section>
 
         <Surface as="section" variant="tinted-panel" boundary="top">
-          {/* See the hero's padding note: below `sm` these tiles are a single
-              stacked column immediately after the hero, so the desktop
-              section padding reads as dead space rather than breathing room. */}
           <div className="mx-auto grid w-full max-w-6xl gap-8 px-4 py-12 sm:grid-cols-3 sm:px-6 sm:py-16 lg:px-8">
             {FEATURES.map(({ title, body, Icon }) => (
               <div className="flex flex-col gap-4" key={title}>

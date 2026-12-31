@@ -1,20 +1,3 @@
-// ---------------------------------------------------------------------------
-// Reading a cloud Ledger as an attempt's agent (CAN-6422, plan CP-75).
-//
-// `core.ledger.entries.search`, `core.ledger.entry.get` and
-// `core.ledger.owners.list` for an agent writing through the cloud writer
-// (`cloud-writer.ts`): its tools search its own Ledger, read an entry's
-// history and list the owners it may hand an entry to.
-//
-// - Search is the mirror's own search (`searchLedgerMirror`), narrowed to
-//   the attempt's Ledger, with `self` meaning the agent rather than the
-//   person, so the agent's tools filter as they do on desktop.
-// - The owners an agent may assign are the run's person and the agent
-//   itself: a cloud run has no live chats or delegates. Each comes with an
-//   eligibility token bound to the attempt (`cloudLedgerEligibilityToken`),
-//   which the writer checks when an entry is handed over.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   LEDGER_LIMITS,
@@ -69,11 +52,6 @@ async function actorLabels(
   });
 }
 
-/**
- * `core.ledger.owners.list` for an attempt: the run's person and its agent,
- * in that order, one page at a time. A cloud run has no delegates, so an
- * exact delegation filter finds none.
- */
 export async function listCloudLedgerOwners(
   attempt: CloudLedgerAttempt,
   params: LedgerOwnersListParams = {},
@@ -109,7 +87,6 @@ export async function listCloudLedgerOwners(
   };
 }
 
-/** The mirror's refusal of a read, as the Ledger's typed refusal. */
 function ledgerRefusalOf(error: unknown): unknown {
   if (!(error instanceof LedgerSyncError)) return error;
   switch (error.code) {
@@ -125,7 +102,6 @@ function ledgerRefusalOf(error: unknown): unknown {
   }
 }
 
-/** An empty first page: a filter nothing in a cloud Ledger can match. */
 async function emptyPage(
   attempt: CloudLedgerAttempt,
   includeAssignableOwners: boolean | undefined,
@@ -150,13 +126,6 @@ async function watermarkOf(attempt: CloudLedgerAttempt): Promise<string> {
   return (scope?.acknowledgedSequence ?? BigInt(0)).toString();
 }
 
-/**
- * `core.ledger.entries.search` in the attempt's own Ledger. The host-only
- * filters mean what they mean on desktop: `updatableByCaller` is the
- * agent's own entries (a cloud run has no delegates), a delegation filter
- * matches nothing, and a cloud Ledger's entries are all pipeline agents'
- * and in no chat.
- */
 export async function searchCloudLedgerEntries(
   attempt: CloudLedgerAttempt,
   params: LedgerEntriesSearchParams,
@@ -178,7 +147,6 @@ export async function searchCloudLedgerEntries(
   )
     return emptyPage(attempt, includeAssignableOwners);
   if (updatableByCaller === true) {
-    // What the agent may update: its own open entries.
     if (
       filters.owner !== undefined &&
       filters.owner !== 'self' &&
@@ -237,7 +205,6 @@ export async function searchCloudLedgerEntries(
   };
 }
 
-/** `core.ledger.entry.get` in the attempt's own Ledger. */
 export async function getCloudLedgerEntry(
   attempt: CloudLedgerAttempt,
   params: LedgerEntryGetParams,

@@ -37,15 +37,6 @@ interface ErrorBody {
   readonly message: string;
 }
 
-/**
- * The code this client acts on for a server error code. The own-key compute
- * cap's 402 (`OWN_KEY_COMPUTE_LIMIT`, CAN-7502) is an unfunded send like
- * `INSUFFICIENT_CREDITS`: the server treats the two alike, and every client
- * hold, recovery prompt and retry rule keys on the credits code. Each reader
- * that turns a server answer into a client error maps it, and keeps the cap
- * beside it (`CloudRequestError.ownKeyLimit`) so the recovery notice can say
- * the cap was reached rather than that the wallet is empty.
- */
 export function clientCloudErrorCode(code: string): string {
   return code === 'OWN_KEY_COMPUTE_LIMIT' ? 'INSUFFICIENT_CREDITS' : code;
 }
@@ -111,12 +102,6 @@ export function classifyCloudSendError(
   return new ClassifiedCloudSendError('definitive', status, details);
 }
 
-/**
- * Whether the server answered a send with a refusal that nothing will retry
- * and that no turn came from, so the composer may take the message back
- * (CAN-6401). A timeout may have landed, and missing credits have their own
- * recovery, so neither is one.
- */
 export function isDefinitiveCloudSendRefusal(
   status: number,
   code: string | undefined,

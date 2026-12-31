@@ -21,8 +21,6 @@ export const POST = v1Route(
       const body = await readLedgerRequest(
         request,
         LEDGER_SYNC_LIMITS.requestMaxBytes,
-        // Version 1 registers a task scope and version 2 a global one; a
-        // version that does not match its scope kind is not the contract.
         LedgerScopeRegisterRequestSchema,
       );
       return Response.json(await registerLedgerScope(user, body));

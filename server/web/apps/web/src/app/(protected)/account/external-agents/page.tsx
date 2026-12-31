@@ -10,11 +10,6 @@ import { WebExternalAgentsPage } from '@/components/external-agents/web-external
 
 export const metadata: Metadata = { title: EXTERNAL_AGENTS_LABEL };
 
-/**
- * The agents a person connected to the hosted MCP servers. A layout is not
- * re-run on client navigation, so the page runs the protected-route gate
- * itself.
- */
 export default async function ExternalAgentsRoutePage(): Promise<JSX.Element> {
   const requestHeaders = await headers();
   await requireProtectedRouteUser({

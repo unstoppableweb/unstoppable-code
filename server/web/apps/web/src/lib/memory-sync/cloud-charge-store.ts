@@ -3,43 +3,19 @@ import type { WebLogger } from '@/lib/logger';
 import { prisma } from '@/lib/prisma';
 import { Prisma } from '../../../generated/client';
 
-/*
- * Cloud consolidation charges (CAN-5187, contract section 18.1). A run's
- * model cost is a durable obligation before it is a ledger debit: the run
- * records it in its commit transaction, or before it releases its lease when
- * nothing commits, then debits the ledger with the obligation's usage request
- * ID, on which the ledger's debit is idempotent, and marks it settled only
- * once that debit lands. A rejected debit waits and is retried by the
- * consolidation pass, 10 minutes doubling up to a day, and is dead-lettered
- * after ten attempts. Each attempt is claimed by comparing and setting the
- * attempt count, so concurrent workers never both take one, and a debit that
- * landed but was never marked settled (its worker died) replays to the same
- * ledger row: the retry charges nothing more. Settled charges are kept 30
- * days, then removed by the pass. A run mints its usage request ID once, so
- * no two runs share one; recording a charge again under an ID already held
- * must name the same lease grant and cost (the same run's commit and its
- * record before release), and anything else is refused as a conflict rather
- * than dropped.
- */
-
 const RETRY_BASE_MS = 10 * 60_000;
 const RETRY_MAX_MS = 24 * 60 * 60_000;
-/** How long a claimed attempt holds its charge before another may retry it. */
 const CLAIM_MS = 5 * 60_000;
 const MAX_ATTEMPTS = 10;
 const SETTLED_RETENTION_MS = 30 * 24 * 60 * 60_000;
 const ERROR_MAX_LENGTH = 1024;
 const DEFAULT_SWEEP_LIMIT = 50;
-/** `cost_usd` is DECIMAL(18, 8). */
 const COST_SCALE = 8;
 
-/** One ledger debit for a Cloud consolidation run's model cost. */
 export interface MemoryCloudChargeDebit {
   readonly owner: LedgerOwner;
-  /** The person an organization's debit is attributed to. */
   readonly actorUserId: number | null;
   readonly costUsd: number;
-  /** The ledger's idempotency key: `memory-sync:<run UUID>`. */
   readonly usageRequestId: string;
 }
 
@@ -49,15 +25,10 @@ export type MemoryCloudChargePort = (
 
 export interface MemoryCloudChargeInput extends MemoryCloudChargeDebit {
   readonly modelId: string;
-  /** The lease grant the run held. */
   readonly leaseId: string;
   readonly leaseEpoch: number;
 }
 
-/**
- * A charge recorded under a usage request ID that holds another run's
- * charge: a different lease grant, cost, payer or model.
- */
 export class MemoryCloudChargeConflictError extends Error {
   constructor(readonly usageRequestId: string) {
     super(
@@ -100,7 +71,6 @@ function errorMessage(error: unknown): string {
   );
 }
 
-/** The columns that identify a run's charge. */
 function chargeIdentity(charge: MemoryCloudChargeInput): {
   readonly leaseId: string;
   readonly leaseEpoch: number;
@@ -126,13 +96,6 @@ function chargeIdentity(charge: MemoryCloudChargeInput): {
   };
 }
 
-/**
- * Records what a run owes, once. The same run recording it again (its
- * commit, then its record before release) changes nothing; a charge already
- * held under the usage request ID that names another lease grant, cost,
- * payer or model is another run's, and throws
- * `MemoryCloudChargeConflictError` instead of being dropped.
- */
 export async function recordMemoryCloudCharge(
   client: Prisma.TransactionClient,
   memoryScopeId: number | null,
@@ -194,12 +157,6 @@ function debitOf(row: ChargeRow): MemoryCloudChargeDebit | null {
   };
 }
 
-/**
- * Takes one attempt at a charge: claims it, debits the ledger and marks it
- * settled, or schedules the next attempt, or dead-letters it after the last.
- * `due` claims only a charge whose retry wait has ended; the run that just
- * recorded its charge attempts it at once.
- */
 async function attemptCharge(
   row: ChargeRow,
   charge: MemoryCloudChargePort,
@@ -257,7 +214,6 @@ async function attemptCharge(
   return 'settled';
 }
 
-/** Attempts the charge a run just recorded, whatever its retry wait. */
 export async function settleMemoryCloudCharge(
   usageRequestId: string,
   charge: MemoryCloudChargePort,
@@ -278,10 +234,6 @@ export interface MemoryCloudChargeSweep {
   readonly deadLettered: number;
 }
 
-/**
- * Retries up to `limit` unsettled charges whose wait has ended, oldest due
- * first, and removes charges settled more than 30 days ago.
- */
 export async function settleDueMemoryCloudCharges(input: {
   readonly charge: MemoryCloudChargePort;
   readonly now: Date;

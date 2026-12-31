@@ -1,18 +1,3 @@
-// ---------------------------------------------------------------------------
-// Real-time publish API (CAN-387).
-//
-// `publishRealtimeEvent` is the single server-side entry point producers call
-// to push an owner-scoped event. It:
-//   1. INSERTs the durable row (owner columns derived from the scope), idempotent
-//      on `event_id` via `ON CONFLICT DO NOTHING RETURNING id`; and
-//   2. fires a `pg_notify` with an id-only payload so the cross-pod backplane
-//      can wake the matching subscribers.
-//
-// The row read is gated separately by `ownerPredicate` (see `sse-core.ts`); the
-// NOTIFY payload here is identity-only and never carries the row body. The
-// NOTIFY payload value is always a bound parameter, never string-concatenated.
-// ---------------------------------------------------------------------------
-
 import { prisma } from '@/lib/prisma';
 import { Prisma } from '../../../generated/client';
 import type { TelemetryRollupScope } from '@/lib/telemetry/telemetry-rollup';
@@ -33,24 +18,16 @@ interface ResolvedOwnerFilter {
 
 export interface PublishRealtimeEventInput {
   type: RealtimeEventType;
-  /** Producer-generated idempotency key; duplicate inserts are dropped. */
   eventId: string;
-  /** Defaults to now when omitted. */
   occurredAt?: Date;
   payload: unknown;
 }
 
 export interface PublishRealtimeEventResult {
-  /** The durable sequence id, or null when the row was a duplicate no-op. */
   id: number | null;
   published: boolean;
 }
 
-/**
- * Remove durable realtime rows for one owner scope and producer-owned event-id
- * prefix. Used when a durable resource moves between audiences so the prior
- * audience cannot replay stale scoped notifications.
- */
 export async function revokeRealtimeEventsByPrefix(
   scope: TelemetryRollupScope,
   eventIdPrefix: string,
@@ -86,15 +63,9 @@ function requireOwnerId(
 
 function resolveOwnerFilter(scope: TelemetryRollupScope): ResolvedOwnerFilter {
   if (scope.kind === 'user-global') {
-    // A user-global scope is a read-only public-profile rollup scope; it never
-    // maps to a NOTIFY payload's owner identity, so this is unreachable at
-    // runtime.
     throw new Error('Cannot publish a realtime event for a user-global scope');
   }
   if (scope.kind === 'team-members') {
-    // Realtime NOTIFY is always single-owner (a concrete row's owner identity).
-    // A team-members scope is only ever a subscriber scope, never a publish
-    // scope, so this is unreachable at runtime.
     throw new Error('Cannot publish a realtime event for a team-members scope');
   }
   switch (scope.ownerType) {
@@ -128,11 +99,6 @@ function resolveOwnerFilter(scope: TelemetryRollupScope): ResolvedOwnerFilter {
   }
 }
 
-/**
- * Publish an owner-scoped real-time event. Durable-insert first, then NOTIFY.
- * A duplicate `eventId` is a no-op (no insert, no NOTIFY) so producer retries
- * are safe.
- */
 export async function publishRealtimeEvent(
   scope: TelemetryRollupScope,
   input: PublishRealtimeEventInput,

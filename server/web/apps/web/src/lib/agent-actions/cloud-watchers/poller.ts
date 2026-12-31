@@ -54,24 +54,10 @@ import {
 
 const logger = loggerFor('agent-actions/cloud-watchers');
 
-/**
- * How long one poll may run. Every Core call it makes is aborted when the
- * budget runs out, and the claims it has not finished are handed back.
- */
 export const CLOUD_AGENT_WATCHER_POLL_BUDGET_MS = 45_000;
-/**
- * How long one poller holds a claimed watcher before another may take it.
- * A lease starts no earlier than the poll that claims it, so it must
- * outlast the poll's budget and the CronJob's request (`curlMaxTimeSeconds`)
- * with room for the hand-back: a later tick then never takes a watcher a
- * poll is still working on.
- */
 export const CLOUD_AGENT_WATCHER_LEASE_MS = 60_000;
-/** Deliveries attempted before a watcher is marked failed. */
 export const CLOUD_AGENT_WATCHER_MAX_DELIVERY_ATTEMPTS = 5;
-/** A target still running is looked at again after this long. */
 export const CLOUD_AGENT_WATCHER_RECHECK_MS = 30_000;
-/** A watcher whose owner has the feature off waits this long. */
 export const CLOUD_AGENT_WATCHER_PAUSED_MS = 5 * 60_000;
 const DELIVERY_BACKOFF_BASE_MS = 30_000;
 const CORE_ERROR_RECHECK_MS = 60_000;
@@ -84,7 +70,6 @@ export interface ClaimedCloudAgentWatcher {
   readonly destinationChatExternalId: string;
   readonly workspaceExternalId: string;
   readonly trigger: string;
-  /** Null on a pipeline-completion watcher, which names a run instead. */
   readonly targetChatExternalId: string | null;
   readonly targetOperationId: string | null;
   readonly targetPipelineId: string | null;
@@ -103,11 +88,8 @@ export interface ClaimedCloudAgentWatcher {
   readonly boundScanPosition: string | null;
   readonly boundHistoryCursor: string | null;
   readonly boundReplySequence: string | null;
-  /** A new-chat watcher's latest arming; null on other watchers. */
   readonly startedAfter: Date | null;
-  /** Chats a new-chat watcher found had started before `startedAfter`. */
   readonly excludedChatExternalIds: readonly string[];
-  /** A scheduled wakeup's delay and due time; null on other watchers. */
   readonly wakeupDelaySeconds: number | null;
   readonly wakeupDueAt: Date | null;
   readonly label: string | null;
@@ -115,22 +97,12 @@ export interface ClaimedCloudAgentWatcher {
   readonly status: CloudAgentWatcherStatus;
   readonly attempts: number;
   readonly firedAt: Date | null;
-  /** The lease this claim holds; every update of the row requires it. */
   readonly leaseOwner: string;
   readonly armGeneration: number;
   readonly deliveryCount: number;
-  /** The event stored when the watcher started firing, if it has. */
   readonly firedEvent: unknown;
 }
 
-/**
- * What processing one claim came to. `superseded` means the claim's lease
- * was gone (another poller took the row over, or it was armed again) when
- * it tried to write, so it stopped without changing anything. `released`
- * means the poll ran out of budget (or its request went away) first, so
- * the claim was handed back unchanged for the next tick, with no delivery
- * attempt counted.
- */
 export type CloudAgentWatcherDisposition =
   | 'delivered'
   | 'retry'
@@ -140,7 +112,6 @@ export type CloudAgentWatcherDisposition =
   | 'superseded'
   | 'released';
 
-/** The counts one poll reports, in reporting order. */
 export const CLOUD_AGENT_WATCHER_POLL_COUNTS = [
   'expired',
   'claimed',
@@ -161,23 +132,16 @@ export interface CloudAgentWatcherPollOptions {
   readonly now?: Date;
   readonly limit?: number;
   readonly leaseOwner?: string;
-  /**
-   * When the poll's budget runs out; `CLOUD_AGENT_WATCHER_POLL_BUDGET_MS`
-   * from now by default.
-   */
   readonly deadlineMs?: number;
-  /** The request running the poll; the poll stops when it aborts. */
   readonly signal?: AbortSignal;
 }
 
-/** The poll's signal, as Core request options. */
 function bounded(signal: AbortSignal | undefined): {
   readonly signal?: AbortSignal;
 } {
   return signal === undefined ? {} : { signal };
 }
 
-/** Expire watchers past their lifetime before anything claims them. */
 export async function expireCloudAgentWatchers(now: Date): Promise<number> {
   const expired = await prisma.cloudAgentWatcher.updateMany({
     where: { status: CloudAgentWatcherStatus.ACTIVE, expiresAt: { lte: now } },
@@ -186,10 +150,6 @@ export async function expireCloudAgentWatchers(now: Date): Promise<number> {
   return expired.count;
 }
 
-/**
- * Lease due watchers for this poller. The claim locks and skips rows another
- * poller holds, so concurrent sweeps never process one watcher twice.
- */
 export async function claimCloudAgentWatchers(
   now: Date,
   limit: number,
@@ -265,7 +225,6 @@ type FinalMessage = Pick<
   'finalMessage' | 'finalMessageTruncated'
 >;
 
-/** The report text, bounded like the desktop excerpt. */
 function boundedFinalMessage(text: string | undefined): FinalMessage {
   const trimmed = text?.trim() ?? '';
   if (trimmed.length === 0) return {};
@@ -277,7 +236,6 @@ function boundedFinalMessage(text: string | undefined): FinalMessage {
     : { finalMessage: trimmed };
 }
 
-/** The last assistant text of the turn. */
 function finalMessageOf(
   messages: ConversationSnapshot['messages'],
   turn: ConversationTurn,
@@ -315,7 +273,6 @@ function sessionOutcome(status: string): CloudAgentWatcherOutcome {
   return terminal === null ? 'completed' : TERMINAL_SESSION_OUTCOMES[terminal];
 }
 
-/** Whether a v1 baseline saw a turn queued or running at setup. */
 function baselineWasLive(baseline: {
   sessionStatus?: string | null;
   turnId?: string | null;
@@ -333,7 +290,6 @@ function hasText(message: CloudCoreMessage): boolean {
   return message.role === 'ASSISTANT' && message.text.trim().length > 0;
 }
 
-/** Newest first, by sequence. */
 function newestFirst(
   messages: readonly CloudCoreMessage[],
 ): CloudCoreMessage[] {
@@ -342,18 +298,6 @@ function newestFirst(
   );
 }
 
-/**
- * On a v1 session, whether the target finished a turn after the baseline:
- * the session is idle again and a message newer than the setup watermark
- * holds an assistant reply, or the session ended after setup. A turn that
- * was queued or running at setup has ended once the session is idle again,
- * even when its reply was stored before setup read the watermark: its
- * reply is the one Core tags with that turn (`sourceKey`), or else the
- * newest reply. An idle setup never fires on the reply it was armed
- * against. A session that had already ended at setup rests in that status,
- * so its status alone says nothing new; it counts as ending again only
- * once a newer message shows a later turn ran.
- */
 export function completedSessionAfterBaseline(
   session: CloudCoreSessionDetail,
   messages: readonly CloudCoreMessage[],
@@ -386,8 +330,6 @@ export function completedSessionAfterBaseline(
     };
   }
   if (!baselineWasLive(baseline)) return null;
-  // The turn live at setup ended with no newer message: its reply was
-  // already stored at or before the watermark.
   const replies = newestFirst(messages).filter(hasText);
   const own =
     baseline.turnId == null
@@ -400,22 +342,6 @@ export function completedSessionAfterBaseline(
   };
 }
 
-/**
- * The turn a v2 watcher fires for, once the conversation moved past the
- * setup baseline.
- *
- * - A bound watcher waits for the one turn submitted under its request id
- *   and fires when that turn ends, whatever runs before or after it, and
- *   whatever the baseline: a retry may re-arm it after the turn ended.
- * - Otherwise the watcher waits for the target to be idle (nothing queued or
- *   running) and fires for the newest ended turn that was unfinished at
- *   setup or queued after it: the latest outcome is the one the parent acts
- *   on. A turn that had already ended at setup never fires it, and a newer
- *   turn ending first never hides one that was running at setup.
- *
- * Without a recorded queue position the latest turn decides, unless it is
- * the one already finished at setup.
- */
 export function completedTurnAfterBaseline(
   snapshot: ConversationSnapshot,
   baseline: {
@@ -426,8 +352,6 @@ export function completedTurnAfterBaseline(
     boundClientRequestId?: string | null;
   },
 ): ConversationTurn | null {
-  // A bound watcher fires once its own turn has ended, even if that was
-  // before the watcher was armed again: no baseline applies to it.
   const bound = baseline.boundClientRequestId ?? null;
   if (bound !== null) {
     const submitted = snapshot.turns.find(
@@ -466,13 +390,11 @@ export function completedTurnAfterBaseline(
   );
 }
 
-/** Pages one bound watcher's search reads per poll at most. */
 export const CLOUD_AGENT_WATCHER_HISTORY_PAGES = 5;
 const HISTORY_PAGE_LIMIT = 100;
 
 type ConversationMessages = ConversationSnapshot['messages'];
 
-/** What a poll learned about a bound watcher's search, to keep. */
 type SearchProgress = Pick<
   Prisma.CloudAgentWatcherUpdateManyMutationInput,
   | 'boundMessageSequence'
@@ -491,15 +413,6 @@ type BoundTurnSearch =
     }
   | { readonly kind: 'waiting'; readonly progress: SearchProgress };
 
-/**
- * Find a v2 bound watcher's turn. Core has no lookup by request id, but its
- * snapshot always carries every queued or running turn, so a bound turn
- * missing from it has ended and paged out (or is not submitted yet). The
- * search then walks the history from the cursor it saved last poll, a few
- * pages per poll; Core's cursor is a frozen view, so it stays valid across
- * polls. Reaching the end without the turn starts over from a fresh
- * snapshot next poll; an invalid saved cursor is dropped the same way.
- */
 async function searchBoundTurn(
   accountId: string,
   sessionId: string,
@@ -549,19 +462,12 @@ async function searchBoundTurn(
   return { kind: 'waiting', progress: { boundHistoryCursor: cursor } };
 }
 
-/** Messages read forward per page of a v1 bound watcher's search. */
 const MESSAGE_PAGE_LIMIT = 100;
 
 type BoundMessageSearch =
   | { readonly kind: 'found'; readonly sequence: number }
   | { readonly kind: 'waiting'; readonly progress: SearchProgress };
 
-/**
- * Find a v1 bound watcher's message: in the latest window already read, or
- * by reading forward from where its last poll stopped, a few pages per
- * poll. Every message has a durable sequence and Core reads forward from
- * one, so the search never rereads and never skips one.
- */
 async function searchBoundMessage(
   accountId: string,
   sessionId: string,
@@ -602,7 +508,6 @@ type BoundTurnRead =
   | { readonly kind: 'ended'; readonly reply: CloudCoreMessage | undefined }
   | { readonly kind: 'reading'; readonly progress: SearchProgress };
 
-/** Read back the reply an earlier poll's read of the turn saw. */
 async function messageAt(
   accountId: string,
   sessionId: string,
@@ -618,36 +523,12 @@ async function messageAt(
   return page.find((message) => message.sequence === sequence);
 }
 
-/** Session statuses whose last turn is known to have written its reply. */
 const ANSWERED_SESSION_STATUSES: ReadonlySet<string> = new Set([
   'WAITING_FOR_USER',
   'OPEN',
   'COMPLETED',
 ]);
 
-/**
- * Read a v1 bound message's turn on an idle session and attribute its reply.
- *
- * Core v1 does not run one turn per message: each turn answers the latest
- * user message present when it starts (`currentUserMessageId`), so messages
- * queued while a turn runs are answered together by the next one, and
- * subagent replies are written into the session during a turn. The messages
- * API exposes neither a reply's user message nor its source, so no reply can
- * be matched to a message by counting or by tag. What holds is that the last
- * turn answers the latest message and its final assistant row is written
- * last. So when the bound message is the session's latest user message and
- * the session is idle with its last turn answered, the bound turn is that
- * last turn and its reply is the newest assistant row after the bound
- * message (`last_turn`, empty text reporting none). Otherwise the watcher
- * fires with no reply (`unattributed`): a later user message means the
- * bound message may have been answered alone or together with it, and a
- * failed or stopped session may have left no reply. Never another turn's.
- *
- * A turn can run to many rows, so the read pages forward from where the last
- * poll stopped, a few pages per poll, keeping the newest assistant row seen
- * (`bound_reply_sequence`); a user message found on any poll settles it as
- * unattributed.
- */
 async function readBoundTurn(
   accountId: string,
   sessionId: string,
@@ -657,8 +538,6 @@ async function readBoundTurn(
   signal: AbortSignal | undefined,
 ): Promise<BoundTurnRead> {
   const core = getCoreFacade();
-  // Before the message is found the scan position belongs to the search,
-  // which stops at the message; from then on it is how far the turn is read.
   let position = Math.max(sequence, Number(claim.boundScanPosition ?? '0'));
   let newest: number | null =
     claim.boundReplySequence === null ? null : Number(claim.boundReplySequence);
@@ -714,8 +593,6 @@ async function readBoundTurn(
   if (newest === null) return ended(undefined, 'last_turn');
   const reply =
     newestRow ?? (await messageAt(accountId, sessionId, newest, signal));
-  // The turn running at setup cannot be the last one once the bound
-  // message was answered; a reply tagged with it means the read is wrong.
   if (
     reply === undefined ||
     (claim.baselineTurnId !== null && reply.sourceKey === claim.baselineTurnId)
@@ -764,11 +641,6 @@ type Observation =
   | { kind: 'wait'; progress?: SearchProgress }
   | { kind: 'unavailable' };
 
-/**
- * What a decision that the target's turn ended rests on: whether a turn is
- * queued or running, and a key covering everything a turn changes (the
- * status, the active turn, and Core's newest write).
- */
 interface TargetMark {
   readonly live: boolean;
   readonly key: string;
@@ -778,13 +650,6 @@ interface SessionMark extends TargetMark {
   readonly session: CloudCoreSessionDetail;
 }
 
-/**
- * A v1 target's mark. Messages are appended with rising sequences and every
- * turn writes one, so an unchanged newest sequence between two marks means
- * no turn wrote in between. The opening mark reads the newest message
- * before the status and the closing mark after it, so a turn that runs
- * between two status reads is caught by one of them or by a newer message.
- */
 async function readSessionMark(
   target: TargetChatRow,
   order: 'opening' | 'closing',
@@ -825,11 +690,6 @@ async function readSessionMark(
   };
 }
 
-/**
- * A v2 target's mark: the session and one snapshot, which is a consistent
- * read of the conversation. The opening mark reads the session first and
- * the closing mark last.
- */
 function conversationMark(
   session: CloudCoreSessionDetail,
   snapshot: ConversationSnapshot,
@@ -868,13 +728,6 @@ async function readConversationMark(
     : { live: true, key: '' };
 }
 
-/**
- * Decide on a settled target only. A watcher whose turn is known only by
- * the target going idle fires when the target was idle before the reads
- * its decision rests on and is still idle, with the same mark, after them;
- * otherwise those reads may mix states, so it waits for the next poll,
- * keeping only what `hold` keeps.
- */
 async function observeSettled(
   claim: ClaimedCloudAgentWatcher,
   reads: {
@@ -895,13 +748,6 @@ async function observeSettled(
   return reads.hold;
 }
 
-/**
- * Read the target through Core and decide whether the watcher fires now.
- * Every event names `identity`, the target the watcher was armed on; the
- * reads supply only the turn it reports. Each Core read is bounded by the
- * poll's `signal`; a read it aborted throws instead of reporting the
- * target unavailable.
- */
 async function observeTarget(
   claim: ClaimedCloudAgentWatcher,
   identity: AgentChatWatcherTarget,
@@ -964,9 +810,6 @@ async function observeTarget(
           sequence = search.sequence;
         }
         const found = sequence;
-        // A reply can be attributed only once the session is idle: while a
-        // turn runs, rows after the bound message may be a subagent's or
-        // the reply of a message posted before it.
         return await observeSettled(
           claim,
           {
@@ -1090,11 +933,6 @@ async function observeTarget(
   }
 }
 
-/**
- * Update the claimed row only while this claim still holds its lease. A row
- * another poller took over, or one armed again, keeps its state, and the
- * caller stops: it reports whether the update applied.
- */
 async function updateClaimed(
   claim: ClaimedCloudAgentWatcher,
   data: Prisma.CloudAgentWatcherUpdateManyMutationInput,
@@ -1107,7 +945,6 @@ async function updateClaimed(
   return updated.count > 0;
 }
 
-/** Release the lease with the given changes; false when it was already gone. */
 export function releaseCloudAgentWatcher(
   claim: ClaimedCloudAgentWatcher,
   now: Date,
@@ -1121,11 +958,6 @@ export function releaseCloudAgentWatcher(
   });
 }
 
-/**
- * Move a live watcher to FIRING and store the event it fires with, under the
- * claim's lease, with what its look learned (`progress`). Every later
- * delivery attempt posts this stored event.
- */
 export function markCloudAgentWatcherFiring(
   claim: ClaimedCloudAgentWatcher,
   event:
@@ -1212,7 +1044,6 @@ const firedWakeupEventSchema = z.object({
   receivedAt: z.string(),
 });
 
-/** What a firing watcher stored, when it is readable. */
 function storedFiredEvent(
   claim: ClaimedCloudAgentWatcher,
 ): CloudAgentWatcherFired | null {
@@ -1269,7 +1100,6 @@ function storedFiredEvent(
   });
 }
 
-/** How a chat watcher was armed, which its fired event names. */
 function chatTurnTrigger(
   claim: ClaimedCloudAgentWatcher,
 ): CloudChatTurnWatcherTrigger {
@@ -1278,14 +1108,12 @@ function chatTurnTrigger(
     : CLOUD_CHAT_WATCHER_TRIGGER;
 }
 
-/** A new-chat watcher's fired event, under the scope it stored. */
 function startFired(
   event: CloudProjectChatStartedEvent,
 ): CloudAgentWatcherFired {
   return { trigger: CLOUD_PROJECT_NEW_CHAT_WATCHER_TRIGGER, event };
 }
 
-/** A chat watcher's fired event, under the target it names. */
 function chatFired(
   trigger: CloudChatTurnWatcherTrigger,
   event: CloudAgentWatcherFiredEvent,
@@ -1310,13 +1138,6 @@ async function ownerHasWatchers(ownerUserId: number): Promise<boolean> {
   return isCloudAgentActionsEnabledForBrowserUser(owner);
 }
 
-/**
- * Post the stored event to the target it names and settle the watcher,
- * under the claim's lease. A post the poll's `signal` aborted is not a
- * failed attempt: it throws, so the poll hands the claim back, and the
- * next claim posts it again as a recovery (`resumed`) under the same
- * request id, which Core answers with the turn it may have accepted.
- */
 async function deliver(
   claim: ClaimedCloudAgentWatcher,
   fired: CloudAgentWatcherFired,
@@ -1331,8 +1152,6 @@ async function deliver(
     (await releaseCloudAgentWatcher(claim, now, data))
       ? disposition
       : 'superseded';
-  // Settled after the try: a delivered watcher whose release fails is never
-  // reported as a failed delivery.
   let delivered: Prisma.CloudAgentWatcherUpdateManyMutationInput;
   try {
     const receipt = await deliverCloudAgentWatcher({
@@ -1368,8 +1187,6 @@ async function deliver(
         : { status: CloudAgentWatcherStatus.DELIVERED, attempts };
   } catch (error) {
     if (options.signal?.aborted === true) throw error;
-    // An Add repository combine holds the worktree's turns only until it
-    // finishes; nothing was sent, so try again later without an attempt.
     if (
       error instanceof CloudWorktreeError &&
       error.code === 'cloud-worktree-combining'
@@ -1403,7 +1220,6 @@ async function deliver(
   return settle('delivered', delivered);
 }
 
-/** The label a delivery shows for a watcher stored without one. */
 function defaultDeliveryLabel(fired: CloudAgentWatcherFired): string {
   switch (fired.trigger) {
     case CLOUD_PIPELINE_WATCHER_TRIGGER:
@@ -1417,12 +1233,6 @@ function defaultDeliveryLabel(fired: CloudAgentWatcherFired): string {
   }
 }
 
-/**
- * A watcher whose run's pause was delivered, armed again for what the run
- * does next (CAN-6391): live, its delivery counted so the next
- * notification posts its own turn, and its next look at the usual interval.
- * The pause was recorded as reported when the watcher started firing.
- */
 function rearmedAfterPause(
   now: Date,
 ): Prisma.CloudAgentWatcherUpdateManyMutationInput {
@@ -1441,13 +1251,6 @@ const LIVE_STATUSES: readonly CloudAgentWatcherStatus[] = [
   CloudAgentWatcherStatus.FIRING,
 ];
 
-/**
- * Process one leased watcher and release its lease. A watcher that already
- * fired delivers the event it stored, without observing the target again;
- * otherwise the target is observed, and a watcher that fires stores its
- * event before the first delivery attempt. `signal` bounds every Core call;
- * once it aborts this throws, leaving the claim for the caller to hand back.
- */
 export async function processClaimedCloudAgentWatcher(
   claim: ClaimedCloudAgentWatcher,
   now: Date,
@@ -1458,12 +1261,8 @@ export async function processClaimedCloudAgentWatcher(
       (await reschedule(claim, now, CLOUD_AGENT_WATCHER_PAUSED_MS)) ?? 'paused'
     );
   }
-  // Replayed exactly as stored: Core may already hold this request id with
-  // this payload. A project it names that a combine left still resolves.
   const stored = storedFiredEvent(claim);
   if (stored !== null) {
-    // A wakeup's chat archived or restored since it started firing gets
-    // nothing, as one found so when it came due.
     if (
       stored.trigger === CLOUD_SCHEDULED_WAKEUP_TRIGGER &&
       !(await wakeupChatIsLive(claim))
@@ -1527,12 +1326,6 @@ export async function processClaimedCloudAgentWatcher(
   );
 }
 
-/**
- * Whether a wakeup's chat may still be woken: the owner's, live in a live
- * project, and never archived or deleted since the wakeup was armed. A chat
- * restored from the archive has a newer lifecycle revision than the one the
- * wakeup stored, so it gets nothing either.
- */
 async function wakeupChatIsLive(
   claim: ClaimedCloudAgentWatcher,
 ): Promise<boolean> {
@@ -1559,7 +1352,6 @@ async function wakeupChatIsLive(
   );
 }
 
-/** End a wakeup whose chat can't be woken, posting nothing. */
 async function dropWakeup(
   claim: ClaimedCloudAgentWatcher,
   now: Date,
@@ -1572,12 +1364,6 @@ async function dropWakeup(
     : 'superseded';
 }
 
-/**
- * A due wakeup (CAN-6311): it stores its event and delivers it once into
- * its own chat, or, for a chat archived or deleted since it was armed, ends
- * without posting anything. One claimed early (its due time moved) waits
- * until it is due.
- */
 async function processWakeup(
   claim: ClaimedCloudAgentWatcher,
   now: Date,
@@ -1613,29 +1399,13 @@ async function processWakeup(
   );
 }
 
-/** Chats a new-chat watcher looks at in one poll, oldest first. */
 export const CLOUD_AGENT_WATCHER_NEW_CHAT_CANDIDATES = 10;
-/**
- * How long before its arming a new-chat watcher still looks for a chat whose
- * opening prompt may have been accepted after it: a chat row exists before
- * its session is provisioned (and a code task's before its worktree is set
- * up), and its opening prompt is recorded at the epoch.
- */
 export const CLOUD_AGENT_WATCHER_NEW_CHAT_LOOKBACK_MS = 60 * 60_000;
 
 type NewChatObservation =
   | { kind: 'fire'; event: CloudProjectChatStartedEvent }
   | { kind: 'wait'; excluded: readonly string[] };
 
-/**
- * Whether a chat in a new-chat watcher's scope started at or after the
- * watcher's arming. A chat's latest accepted turn (`lastTurnSentAt`) at or
- * after it, or any accepted turn of a chat created since then, is the cue:
- * a chat created since then started since then; one
- * created earlier started since only if its first user message in Core is
- * that recent, and never when it has an earlier session. A chat whose first
- * message Core does not hold yet (a turn still queued) is looked at again.
- */
 async function firstInputSince(
   chat: {
     readonly createdAt: Date;
@@ -1669,13 +1439,6 @@ async function firstInputSince(
   return first.createdAtMs >= startedAfter.getTime() ? 'started' : 'before';
 }
 
-/**
- * Look for the first chat in a new-chat watcher's scope (the project, or
- * the task's root chat and its tabs) that started at or after the
- * watcher's arming, never the destination chat. Only the owner's live,
- * provisioned chats count. Chats found to have started earlier are
- * reported, so the row skips them from then on.
- */
 async function observeNewChat(
   claim: ClaimedCloudAgentWatcher,
   startedAfter: Date,
@@ -1698,10 +1461,6 @@ async function observeNewChat(
           ...claim.excludedChatExternalIds,
         ],
       },
-      // A turn accepted since arming, or any turn of a chat created since
-      // shortly before it: a creation's opening prompt is recorded at the
-      // epoch, so that any later turn supersedes it, and may be accepted
-      // after the arming of a watcher armed while the chat was provisioned.
       AND: [
         {
           OR: [
@@ -1780,10 +1539,6 @@ async function observeNewChat(
   return { kind: 'wait', excluded };
 }
 
-/**
- * A new-chat watcher's look at its scope (CAN-6310): it fires once, for
- * the first chat that started there since it was armed.
- */
 async function processNewChatWatcher(
   claim: ClaimedCloudAgentWatcher,
   now: Date,
@@ -1818,18 +1573,6 @@ async function processNewChatWatcher(
   });
 }
 
-/**
- * A run watcher's look at its runs (CAN-6339): it fires once a run ends
- * with a status it watches for, or once its run can no longer be read, and
- * each time a run pauses anew, which leaves it armed (CAN-6391). A watched
- * run that ended with a status it does not watch for can never fire it, so
- * the watcher expires then.
- */
-/**
- * What a look learned, as the row keeps it: the live runs it tracks and the
- * reported pauses of the runs it saw, the one it fires on included, which
- * is recorded as it fires: a firing watcher only delivers its stored event.
- */
 function watchProgress(progress: RunWatchProgress): SearchProgress {
   return {
     ...(progress.tracked === undefined
@@ -1888,10 +1631,6 @@ async function processRunWatcher(
   );
 }
 
-/**
- * The poll's signal: it aborts when the budget runs out or when the request
- * running the poll aborts. `dispose` stops following both.
- */
 function pollSignal(options: CloudAgentWatcherPollOptions): {
   readonly signal: AbortSignal;
   dispose(): void;
@@ -1923,12 +1662,6 @@ function pollSignal(options: CloudAgentWatcherPollOptions): {
   };
 }
 
-/**
- * Settles with `work`, or rejects as soon as `signal` aborts. Work still
- * running then can no longer change the claim: every Core call it makes is
- * aborted by the same signal, a delivery sends nothing once it aborted, and
- * every write needs the lease the hand-back gives up.
- */
 function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   return new Promise((resolve, reject) => {
     const abort = (): void => {
@@ -1942,7 +1675,6 @@ function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
-/** Hand a claim back unchanged, for the next tick to take up. */
 async function handBack(
   claim: ClaimedCloudAgentWatcher,
   now: Date,
@@ -1955,12 +1687,6 @@ async function handBack(
     : 'superseded';
 }
 
-/**
- * One poll: expire, lease a batch of due watchers, and process each, until
- * the poll's budget runs out or its request goes away. Runs from the
- * internal route on the CronJob's schedule; several web instances may poll
- * at once.
- */
 export async function runCloudAgentWatcherPoll(
   options: CloudAgentWatcherPollOptions = {},
 ): Promise<CloudAgentWatcherPollResult> {

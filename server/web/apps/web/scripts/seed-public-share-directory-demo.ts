@@ -197,7 +197,6 @@ async function seedPipeline(
       name,
       description,
       triggerTypes: ['DISPATCH'],
-      // Every writer of `rawPipeline` also sets the values derived from it.
       scopes: ['directory'],
       contentHash,
       createdByUserId: ownerUserId,

@@ -5,54 +5,24 @@ import {
   type InstallationRepositoryPageLoader,
 } from './organization-project-seeding';
 
-/**
- * The scheduled refresh of seeded organization projects (CAN-3413, slice of
- * CAN-3387), run daily by the `orgProjectSeedingRefreshCron` CronJob through
- * `POST /api/internal/org-projects/run-seeding-refresh`.
- *
- * For every live organization with an ACTIVE GitHub connection, in
- * organization-id order, it runs {@link refreshOrganizationProjects} with the
- * `scheduled-refresh` trigger. The first run therefore also backfills
- * organizations that linked the app before seeding shipped.
- *
- * Organizations run one at a time. A failure (GitHub, say) is
- * logged, counted, and skipped; the rest still run. Each call stops at its
- * time budget after at least one organization and returns a cursor, so the
- * CronJob re-posts until `hasMore` is false.
- */
-
 export interface OrganizationProjectRefreshOptions {
-  /** Resume after this organization id (the previous call's `nextCursor`). */
   afterOrganizationId?: number;
-  /** Stop starting new organizations after this long. */
   budgetMs?: number;
-  /** Test seam; defaults to the GitHub App installation repositories API. */
   loadRepositoryPage?: InstallationRepositoryPageLoader;
-  /** Test seam for the budget clock. */
   now?: () => number;
 }
 
 export interface OrganizationProjectRefreshSummary {
-  /** Organizations examined by this call. */
   processed: number;
   succeeded: number;
   failed: number;
-  /** New seeded projects. */
   added: number;
-  /** Seeded projects hidden because the app lost access to their repository. */
   hidden: number;
-  /** Projects restored because the app regained access. */
   restored: number;
-  /** True when this call stopped at its budget; re-post with `nextCursor`. */
   hasMore: boolean;
-  /** The last organization id processed when `hasMore`, else `null`. */
   nextCursor: number | null;
 }
 
-/**
- * Per-call budget. The CronJob's `curlMaxTimeSeconds` leaves room for the one
- * organization that may still be running when the budget runs out.
- */
 export const ORGANIZATION_PROJECT_REFRESH_BUDGET_MS = 120_000;
 
 const log = loggerFor('organization-project-refresh');
@@ -85,7 +55,6 @@ export async function runOrganizationProjectRefresh(
   };
   let lastProcessed: number | null = null;
   for (const connection of connections) {
-    // Always process one organization, so every call advances the cursor.
     if (lastProcessed !== null && now() >= deadline) {
       summary.hasMore = true;
       summary.nextCursor = lastProcessed;
@@ -116,7 +85,6 @@ export async function runOrganizationProjectRefresh(
     }
   }
 
-  // Counts only: no organization or repository identifiers.
   log.info('Organization project refresh finished', {
     processed: summary.processed,
     succeeded: summary.succeeded,

@@ -1,25 +1,3 @@
-// ---------------------------------------------------------------------------
-// The web core's half of the worker.pipeline binding to a cloud runner
-// (CAN-6170, plan CP-20), over the pipeline relay.
-//
-// apps/web may not import @canopy/core-runtime, so this speaks the worker
-// binding's wire itself, with the protocol's operation definitions; the
-// reference is core-runtime's `local-worker-binding-client.ts`:
-//
-// - one JSON-RPC request per call, `_meta.idempotencyKey` on keyed
-//   instructions, and never `_execution` (CAN-6161: host-local values stay on
-//   the runner's host);
-// - a stream opens with a request whose result names its subscription, then
-//   carries `<operation>.item` and `<operation>.end` notifications;
-// - `worker.binding.cancel` abandons a call or a stream;
-// - every frame both ways is validated against the operation's composed
-//   envelopes, and a frame that fails ends the binding.
-//
-// A binding lives for one attachment of one runner. When the link ends, every
-// open call fails `unavailable` with the retry class its operation allows
-// (CAN-6161 Retry classes) and every open stream ends with that error.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   CANOPY_HOST_EXECUTION_MEMBER,
@@ -49,13 +27,6 @@ import {
   type PipelineSessionLease,
 } from '@canopy/protocol/pipeline-relay';
 
-/**
- * What the web core calls on a cloud runner: the daemon's set (CAN-6161),
- * the recovery controls (CAN-6214), one run's checkpoint (CAN-6199), the
- * pipeline data import and export (CAN-6317), one run's handoff (CAN-6376),
- * an agent step's transcript export (CAN-6421) and the capability import
- * (CAN-6439).
- */
 export const CLOUD_RUNNER_OPERATIONS = {
   queries: {
     'worker.pipeline.execution.get':
@@ -76,8 +47,6 @@ export const CLOUD_RUNNER_OPERATIONS = {
       WORKER_PIPELINE_INSTRUCTION_DEFINITIONS[
         'worker.pipeline.hostRequest.respond'
       ],
-    // The recovery controls (CAN-4141), which a runner serves once CP-72
-    // (CAN-6103) lands; an older runner refuses them.
     'worker.pipeline.execution.resume':
       WORKER_PIPELINE_INSTRUCTION_DEFINITIONS[
         'worker.pipeline.execution.resume'
@@ -109,14 +78,11 @@ export type CloudRunnerInstruction =
   keyof typeof CLOUD_RUNNER_OPERATIONS.instructions;
 export type CloudRunnerStream = keyof typeof CLOUD_RUNNER_OPERATIONS.streams;
 
-/** Binding-private, as in the worker binding (`local-worker-binding-wire.ts`). */
 const CANCEL_METHOD = 'worker.binding.cancel';
 
-/** Calls and streams one binding may have open at once, as the runner allows. */
 const MAX_PENDING = 128;
 const MAX_STREAMS = 128;
 
-/** A call the runner refused, or the binding could not complete. */
 export class CloudRunnerCallError extends Error {
   readonly name = 'CloudRunnerCallError';
   constructor(readonly payload: CanopyErrorPayload) {
@@ -151,10 +117,6 @@ function bind(): Map<string, Bound> {
 
 const OPERATIONS = bind();
 
-/**
- * A binding failure's retry class: what the caller may resend follows the
- * operation's idempotency, so a lost reply never invites a blind repeat.
- */
 function unavailable(
   definition: Definition | undefined,
   message = 'The cloud runner is not reachable.',
@@ -185,11 +147,8 @@ function invalidResult(): CanopyErrorPayload {
   };
 }
 
-/** The text-frame link to one runner, through the relay. */
 export interface CloudRunnerLink {
-  /** Sends one frame; false when the link is closed. */
   send(text: string): boolean;
-  /** The binding ended itself on a frame it could not accept. */
   onFailed?(error: CanopyErrorPayload): void;
 }
 
@@ -204,7 +163,6 @@ export interface CloudRunnerStreamHandlers {
 
 export interface CloudRunnerStreamHandle {
   readonly acceptedCursor: CanopyStreamCursor | null;
-  /** Abandons the stream; nothing more is delivered. */
   close(): void;
 }
 
@@ -223,10 +181,6 @@ interface StreamRoute {
 
 const EndSchema = CanopyStreamEndSchema.pick({ outcome: true, error: true });
 
-/**
- * The web core's client of one attached runner. `receive` takes each frame
- * the relay delivers; `close` ends the binding.
- */
 export class CloudRunnerBinding {
   private readonly pending = new Map<string, PendingCall>();
   private readonly routes = new Map<string, StreamRoute>();
@@ -239,7 +193,6 @@ export class CloudRunnerBinding {
     return this.closedWith !== null;
   }
 
-  /** A query; `signal` abandons it, telling the runner to stop. */
   query(
     name: CloudRunnerQuery,
     params: object,
@@ -256,12 +209,10 @@ export class CloudRunnerBinding {
     return this.call(name, params, idempotencyKey);
   }
 
-  /** Opens a stream; resolves once the runner accepted it. */
   openStream(
     name: CloudRunnerStream,
     params: object,
     handlers: CloudRunnerStreamHandlers,
-    /** Abandons the open; a stream the runner opens anyway is dropped. */
     signal?: AbortSignal,
   ): Promise<CloudRunnerStreamHandle> {
     const bound = OPERATIONS.get(name);
@@ -277,8 +228,6 @@ export class CloudRunnerBinding {
       );
     let route: StreamRoute | null = null;
     let acceptedCursor: CanopyStreamCursor | null = null;
-    // The route is set while the open reply is handled, before `receive`
-    // returns: the runner may send the first item in the same read.
     const open = (id: string, result: unknown): boolean => {
       const parsed = CanopyStreamCursorSchema.nullable().safeParse(
         typeof result === 'object' &&
@@ -300,8 +249,6 @@ export class CloudRunnerBinding {
         this.routes.has(subscriptionId)
       )
         return false;
-      // Opened after its open was abandoned: the runner has the cancel, so
-      // keep the route only to drop what it sends until it ends.
       route = {
         name,
         requestId: id,
@@ -328,7 +275,6 @@ export class CloudRunnerBinding {
     );
   }
 
-  /** One frame from the runner. A frame that fails validation ends the binding. */
   receive(text: string): void {
     if (this.closedWith !== null) return;
     let message: CanopyJsonRpcMessage;
@@ -356,14 +302,12 @@ export class CloudRunnerBinding {
     call.reply(message);
   }
 
-  /** Ends the binding on the runner's fault, and tells its link. */
   private fail(error: CanopyErrorPayload): void {
     if (this.closedWith !== null) return;
     this.close(error);
     this.link.onFailed?.(error);
   }
 
-  /** Ends the binding: open calls fail and open streams end with `error`. */
   close(error?: CanopyErrorPayload): void {
     if (this.closedWith !== null) return;
     const reason = error ?? unavailable(undefined);
@@ -416,7 +360,6 @@ export class CloudRunnerBinding {
     bound: Bound,
     params: object,
     idempotencyKey: string | undefined,
-    /** Runs with the result inside the reply; false refuses it. */
     onResult?: (id: string, result: unknown) => boolean,
     signal?: AbortSignal,
   ): Promise<{ id: string; result: unknown }> {
@@ -435,8 +378,6 @@ export class CloudRunnerBinding {
         }),
       );
     const id = `web-core-request-${String((this.sequence += 1))}`;
-    // Host-local launch values never leave the web core (CAN-6161): the
-    // relay cannot read params to refuse them, so the sender does.
     if (CANOPY_HOST_EXECUTION_MEMBER in params)
       return Promise.reject(
         new CloudRunnerCallError({
@@ -473,8 +414,6 @@ export class CloudRunnerBinding {
       );
     }
     return new Promise((resolveCall, rejectCall) => {
-      // An abandoned call stays pending until the runner's late reply
-      // arrives, so that reply is not taken for one nobody sent.
       let settled = false;
       const onAbort = (): void => {
         if (settled) return;
@@ -531,7 +470,6 @@ export class CloudRunnerBinding {
     });
   }
 
-  /** Routes a stream notification; false for one no stream of ours sent. */
   private deliver(method: string, params: Record<string, unknown>): boolean {
     const subscriptionId =
       typeof params.subscriptionId === 'string' ? params.subscriptionId : '';
@@ -563,16 +501,10 @@ export class CloudRunnerBinding {
       return true;
     }
     if (!cursor.success) return false;
-    // Abandoned: the runner has the cancel; drop what was already in flight.
     route.handlers?.onItem(params.item, cursor.data);
     return true;
   }
 
-  /**
-   * Tells the runner the delegation lease as it stands (CP-11): at attach
-   * and after each renewal, so its owner timers run to the lease's expiry.
-   * False when the binding has ended.
-   */
   reportLease(lease: PipelineSessionLease): boolean {
     if (this.closedWith !== null) return false;
     const notice = PipelineSessionLeaseSchema.parse({

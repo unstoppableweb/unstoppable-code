@@ -34,21 +34,11 @@ import {
   type CapabilityTileTone,
 } from './capability-tile-model';
 
-/**
- * How the host lets a tile open its item. A link renders a native anchor, an
- * action renders a button, and `none` renders a noninteractive group. Its
- * optional hint, such as "Open on desktop", is read out with the tile's
- * accessible name and never drawn as a line on the card.
- */
 export type CapabilityTileAction =
   | {
       kind: 'link';
       href: string;
       external?: boolean;
-      /**
-       * Client-side routing for an in-app href. Modified clicks (new tab or
-       * window) still fall through to the browser.
-       */
       onNavigate?: (href: string) => void;
     }
   | { kind: 'action'; onActivate: () => void }
@@ -57,20 +47,9 @@ export type CapabilityTileAction =
 export interface CapabilityTileProps {
   model: CapabilityTileModel;
   action: CapabilityTileAction;
-  /** Kept per receipt kind by the host, e.g. `agent-artifact-automation_run`. */
   testId: string;
-  /** Wraps only the tile's trigger, e.g. in a hover tooltip. */
   wrapTrigger?: (trigger: ReactElement<HoverCardTriggerProps>) => ReactNode;
-  /**
-   * A separate control such as Share. It renders beside the trigger, never
-   * inside the anchor or button.
-   */
   accessory?: ReactNode;
-  /**
-   * Names a status glyph in its own hover tooltip. A host whose
-   * `wrapTrigger` card already shows the status turns it off, so one hover
-   * opens one surface; the glyph keeps its accessible name either way.
-   */
   statusTooltip?: boolean;
 }
 
@@ -84,7 +63,6 @@ const ICONS: Record<CapabilityTileIconKind, AppIcon> = {
   collection: FolderIcon,
 };
 
-/** State text takes the intent's ink; routine states stay neutral. */
 const TONE_INK: Record<CapabilityTileTone, string> = {
   success: 'fg-success-strong',
   info: 'fg-info',
@@ -93,40 +71,14 @@ const TONE_INK: Record<CapabilityTileTone, string> = {
   muted: 'fg-secondary',
 };
 
-/**
- * Passes the Agent activity grid's rows through a tile: the tile spans two
- * row tracks, its body and its footer, so every footer hairline in a row
- * sits at the same height. Every element between the grid and the tile's
- * trigger takes this class, as the tile's own root and trigger do. Without
- * subgrid support the card just fills its cell and the footer sits at the
- * bottom of the card.
- */
-
-// The 12px card radius shared with the other Agent activity cards; the
-// Agent activity box's 20px corners nest it at the box's 8px inset. 16px
-// padding at the sides and bottom; 13px at the top puts the leading icon's
-// drawn ink as far from the top edge as from the left. The card
-// fills its grid cell so every card in a row is as tall as the tallest; its
-// content stays at the top (a block button would centre it vertically). As
-// a subgrid its one column spans the card, so short content still runs to
-// the right padding.
-
-/**
- * How a tile draws: a card (`tile`, the default) or, inside a turn's Agent
- * activity, a quiet step row (`row`, AA1): its kind's icon, its name, what
- * happened in the lighter ink, and its state at the end. The trigger, the
- * accessible name, a host's `wrapTrigger` and `accessory` stay the same.
- */
 export type CapabilityTileLayout = 'tile' | 'row';
 
 const CapabilityTileLayoutContext = createContext<CapabilityTileLayout>('tile');
 
-/** The layout tiles draw in here, for hosts that wrap a tile's trigger. */
 export function useCapabilityTileLayout(): CapabilityTileLayout {
   return useContext(CapabilityTileLayoutContext);
 }
 
-/** Draws every `CapabilityTile` below it in `layout`. */
 export function CapabilityTileLayoutProvider({
   layout,
   children,
@@ -140,9 +92,6 @@ export function CapabilityTileLayoutProvider({
     </CapabilityTileLayoutContext.Provider>
   );
 }
-
-// A row is the step row itself: no surface and no hover change, so it reads
-// as part of the turn; keyboard focus draws the ring.
 
 function isPlainClick(event: MouseEvent<HTMLAnchorElement>): boolean {
   return (
@@ -171,11 +120,6 @@ function accessibleName(
     .join(', ');
 }
 
-/**
- * A run or waiting state as its status glyph, named by the full status
- * ("Failed · 4 s"). The tile itself stays the only tab stop: keyboard users
- * hear the status in the tile's name, and pointer users hover the glyph.
- */
 function TileStateGlyph({
   state,
   glyph,
@@ -186,8 +130,6 @@ function TileStateGlyph({
   tooltip: boolean;
 }): JSX.Element {
   const statusText = capabilityTileStatusText(state);
-  // A native span is the trigger, so the tooltip's description lands on the
-  // element that carries the status name.
   const trigger = (
     <span
       className="inline-flex"
@@ -198,8 +140,6 @@ function TileStateGlyph({
       <StatusGlyph state={glyph} size={14} />
     </span>
   );
-  // The wrapper keeps the 8px gap outside the glyph box and centres the
-  // glyph on the name's first line.
   return (
     <span className="ml-auto flex h-5 shrink-0 items-center self-start pl-2">
       {tooltip ? (
@@ -227,15 +167,6 @@ function TileBody({
   statusTooltip: boolean;
 }): JSX.Element {
   const Icon = ICONS[model.iconKind];
-  // Under the name, one line says what the item is and where it comes from;
-  // the agent's reason, when there is one, sits below a hairline in the
-  // footer. The state says once, at the end of the name, whether it is ready
-  // to use. Nothing is cut short: every line
-  // wraps, breaking a long unbroken name only where it has no other break,
-  // and the grid stretches the row's other cards to match. The footer takes
-  // the row's shared footer track, so hairlines line up across a row; without
-  // subgrid it sits at the bottom of the card. Pretty wrapping keeps a lone
-  // word off the last line.
   const detail = [
     model.kindPhrase,
     model.sourceLabel,
@@ -287,11 +218,6 @@ function TileBody({
           </span>
         </span>
       </span>
-      {/* The footer, hairline included, starts where the name does (14px
-          icon + 8px gap) and runs to the card's right padding. Measured on
-          drawn ink, the text sits about 12px above the hairline and the
-          reason about 12px below it. A card
-          with nothing to say there has no footer. */}
       {model.reason || model.removedNote ? (
         <span className="mt-auto flex flex-col gap-2 pt-2.75 pl-5.5 supports-[grid-template-rows:subgrid]:mt-0">
           <span className="block border-t" aria-hidden="true" />
@@ -364,11 +290,6 @@ function RowBody({
   );
 }
 
-/**
- * Compact, display-only tile for a capability a chat turn created, changed,
- * ran, found or recommended. Hosts supply navigation; a removed item renders
- * without any active control.
- */
 export const CapabilityTile = memo(function CapabilityTile({
   model,
   action: requestedAction,
@@ -429,7 +350,6 @@ export const CapabilityTile = memo(function CapabilityTile({
         aria-label={label}
         onClick={action.onActivate}
         onKeyDown={(event): void => {
-          // Activate on keydown, as the desktop artifact cards always have.
           if (event.key !== 'Enter' && event.key !== ' ') return;
           event.preventDefault();
           action.onActivate();
@@ -455,7 +375,6 @@ export const CapabilityTile = memo(function CapabilityTile({
     );
   }
   if (row) {
-    // The accessory (Share) follows the row's words, outside the trigger.
     return (
       <div
         className="relative flex min-w-0 items-center gap-1"
@@ -478,10 +397,6 @@ export const CapabilityTile = memo(function CapabilityTile({
     >
       {wrapTrigger ? wrapTrigger(trigger) : trigger}
       {accessory ? (
-        // Measured on drawn ink: 10px from the right puts the Share glyph as
-        // far from the right edge as the leading icon is from the left
-        // (18px), and 10px from the top centres it on the name line. The
-        // button keeps its size; its hover and pressed fill is a circle.
         <div
           className="absolute right-2.5 top-2.5 [&_button]:rounded-full"
           data-capability-tile-accessory=""

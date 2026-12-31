@@ -1,17 +1,11 @@
 import type { CoreErrorKind } from '@/lib/oauth-server/contract';
 
-/**
- * Tool error envelope and delivery. Normative source:
- * docs/planning/2026-10-12-web-mcp-server/contracts/scopes-and-errors.md.
- */
-
 export type RetryAdvice =
   | 'never'
   | 'same_request'
   | 'same_idempotency_key'
   | 'after_refresh';
 
-/** Every code with its kind and default retry advice (scope_missing is HTTP 403 only). */
 export const MCP_ERROR_CODES = {
   scope_missing: { kind: 'permission_denied', retry: 'after_refresh' },
   organization_policy_denied: { kind: 'permission_denied', retry: 'never' },
@@ -72,7 +66,6 @@ export const MCP_ERROR_CODES = {
 export type McpErrorCode = keyof typeof MCP_ERROR_CODES;
 export type ToolErrorCode = Exclude<McpErrorCode, 'scope_missing'>;
 
-/** Codes whose safe retry depends on the operation (read vs keyed mutation). */
 const OPERATION_DEPENDENT_RETRY: ReadonlySet<ToolErrorCode> = new Set([
   'deadline_exceeded',
   'unavailable',
@@ -89,7 +82,6 @@ export type ToolError = {
   retryAfterSeconds?: number;
   pendingActionId?: string;
   confirmationUrl?: string;
-  /** Where the person connects this computer for agents (`pairing_required`). */
   connectUrl?: string;
   expiresAt?: string;
   lastSeenAt?: string;
@@ -99,12 +91,10 @@ export type ToolError = {
 export type ToolErrorOptions = {
   details?: ToolErrorDetails;
   retryAfterSeconds?: number;
-  /** For `deadline_exceeded` and `unavailable` on a keyed mutation. */
   keyedMutation?: boolean;
 };
 
 const DETAIL_KEY_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
-/** Credential prefixes and absolute host paths never leave the server. */
 const UNSAFE_DETAIL_PATTERN =
   /(camcp_(at|rt|ac)_|csk_|Bearer\s|^\/|[A-Za-z]:\\|\/Users\/|\/home\/)/;
 const MAX_DETAIL_KEYS = 16;
@@ -133,7 +123,6 @@ function safeDetails(details: ToolErrorDetails): ToolErrorDetails | undefined {
   return Object.keys(kept).length > 0 ? kept : undefined;
 }
 
-/** A ToolError whose kind and retry advice come from the frozen mapping. */
 export function toolError(
   code: ToolErrorCode,
   message: string = DEFAULT_TOOL_ERROR_MESSAGES[code] ??
@@ -167,14 +156,12 @@ export function toolError(
   return error;
 }
 
-/** The CallToolResult shape every tool returns, success or failure. */
 export type McpToolResult = {
   content: { type: 'text'; text: string }[];
   structuredContent: Record<string, unknown>;
   isError: boolean;
 };
 
-/** A complete result is at most 64 KiB encoded. */
 export const TOOL_RESULT_MAX_BYTES = 64 * 1024;
 
 const TEXT_BLOCK_MAX_CHARACTERS = 8192;
@@ -191,10 +178,6 @@ function encodedBytes(result: McpToolResult): number {
   return Buffer.byteLength(JSON.stringify(result), 'utf8');
 }
 
-/**
- * A successful result, or `resource_exhausted` when it would exceed the
- * 64 KiB result bound.
- */
 export function toolSuccessResult(
   structuredContent: Record<string, unknown>,
   text: string,

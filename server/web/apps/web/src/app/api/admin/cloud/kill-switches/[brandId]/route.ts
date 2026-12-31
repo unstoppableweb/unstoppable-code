@@ -16,10 +16,6 @@ interface RouteContext {
   params: Promise<{ brandId: string }>;
 }
 
-/**
- * Engages or releases a brand's kill switch (CAN-6377): while engaged, the
- * web core refuses new cloud runs and replays for the brand.
- */
 export const PUT = adminRoute(
   'cloud/kill-switches/[brandId]',
   async (request: Request, { params }: RouteContext): Promise<Response> => {

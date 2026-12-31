@@ -95,11 +95,6 @@ const parsedMessagesCache = new WeakMap<
   }
 >();
 
-/**
- * Parse every message once and bucket the tool activity by the turn that
- * produced it. Memoized on the two arrays because the store re-projects on
- * every streamed delta, which changes neither.
- */
 function parseConversationMessages(
   messages: readonly ConversationMessage[],
   toolActivity: readonly CloudCoreToolActivity[],
@@ -199,21 +194,19 @@ function projectMessage(
       ? parsedMessages.toolActivityBySourceKey.get(parsed.value.sourceKey)
       : undefined,
     agentTasks,
-  ).map(
-    (view): ConversationProjectedMessage => ({
-      ...view,
-      localMessageId:
-        alias === undefined
-          ? view.localMessageId
-          : view.localMessageId.replace(message.id, alias),
-      canonicalMessageId: message.id,
-      ...(message.clientRequestId === undefined
-        ? {}
-        : { clientRequestId: message.clientRequestId }),
-      ...(author === undefined ? {} : { author }),
-      turnId: message.turnId,
-    }),
-  );
+  ).map((view): ConversationProjectedMessage => ({
+    ...view,
+    localMessageId:
+      alias === undefined
+        ? view.localMessageId
+        : view.localMessageId.replace(message.id, alias),
+    canonicalMessageId: message.id,
+    ...(message.clientRequestId === undefined
+      ? {}
+      : { clientRequestId: message.clientRequestId }),
+    ...(author === undefined ? {} : { author }),
+    turnId: message.turnId,
+  }));
   return { canonical: message, projected };
 }
 
@@ -270,13 +263,6 @@ function queuedMessages(state: ConversationV2State): ConversationMessage[] {
     });
 }
 
-/**
- * The notices a chained transcript shows before `message` (REG-3022 C3):
- * where older messages are unavailable (the oldest row of a chain cut at its
- * bound), and where a worktree rebuild moved the chat onto a fresh session
- * (the first row of a newer session, in session order). Same copy as the v1
- * transcript.
- */
 function noticesBefore(
   message: ConversationMessage,
   previous: ConversationMessage | undefined,
@@ -300,7 +286,6 @@ function noticesBefore(
   return notices;
 }
 
-/** A notice row, rendered as the transcript's other harness notices are. */
 function noticeView(
   message: ConversationMessage,
   routing: ConversationPresentationRouting,
@@ -344,11 +329,6 @@ function turnTimerStatus(
         : 'complete';
 }
 
-/**
- * A running turn read from the local cache may have ended since it was
- * saved, so its timer shows "Working" without a clock until the snapshot
- * confirms it (CAN-6092). The turn still counts as running.
- */
 function cachedClockless(
   state: ConversationV2State,
   terminal: boolean,
@@ -359,11 +339,6 @@ function cachedClockless(
     : { startedAt: startedAtMs };
 }
 
-/**
- * The timer's end reason. Core records a running turn the user stopped as
- * INTERRUPTED (CANCELLED is a queued turn that never ran), which desktop's
- * timer calls cancelled: "Stopped after …".
- */
 function turnTimerEndReason(turn: ConversationTurn): {
   endReason?: 'failed' | 'cancelled';
 } {
@@ -373,11 +348,6 @@ function turnTimerEndReason(turn: ConversationTurn): {
     : {};
 }
 
-/**
- * What started a wake turn, in the canonical timer's terms: the first task it
- * answers and the call that spawned it, so the shared grouping heads the turn
- * with the task's label and links to the spawning prompt.
- */
 function wakeSpawnedBy(
   turn: ConversationTurn,
   agentTasks: AgentTaskFoldState,
@@ -395,12 +365,6 @@ function wakeSpawnedBy(
   };
 }
 
-/**
- * The head row of a wake turn (agentic-core REG-3078): a canonical timer with
- * the wake's cause, which the shared grouping draws as `WakeTurnBoundary`.
- * Core anchors the turn on a SYSTEM notice; the timer takes its place, so the
- * notice never shows as a message. A turn that never started has no row.
- */
 function wakeTimerView(
   state: ConversationV2State,
   routing: ConversationPresentationRouting,
@@ -479,8 +443,6 @@ function projectTranscript(
     if (first !== undefined) {
       ordered[0] = { ...first, historyIncomplete: true };
     } else {
-      // A presentation-only notice uses the existing system-row renderer;
-      // it is never persisted as a Core message or used for a cursor.
       const notice: ConversationMessage = {
         id: 'canopy:history-incomplete',
         seq: 0,
@@ -521,8 +483,6 @@ function projectTranscript(
   let presentationOrder = 0;
   const headedWakeTurns = new Set<string>();
   return ordered.map((message, index) => {
-    // Ordered before the message's own views but kept after them in the
-    // row, so its first view stays the message itself.
     const leading = noticesBefore(message, ordered[index - 1]).map((notice) =>
       noticeView(message, routing, notice, presentationOrder++),
     );
@@ -560,9 +520,6 @@ function projectTranscript(
         ? undefined
         : state.turnAuthors?.[message.clientRequestId],
     );
-    // Only a turn that never produced a reply reads as cancelled. A turn
-    // stopped mid-stream keeps its partial answer, so labelling its prompt
-    // would claim it never ran.
     const isCancelledPrompt =
       message.role === 'USER' &&
       turn?.status === 'CANCELLED' &&
@@ -579,7 +536,6 @@ function projectTranscript(
       'failureCode' in harness
         ? harness.failureCode
         : undefined;
-    // Core marks its canned failure reply explicitly; its text is not model work.
     const noBillingFailure =
       message.role === 'ASSISTANT' &&
       state.streamedAgentActivityTurnId !== message.turnId &&
@@ -592,33 +548,31 @@ function projectTranscript(
           turn.userMessageId);
     const projected = [
       ...(wakeHead === undefined ? [] : [wakeHead]),
-      ...row.projected.map(
-        (view): ConversationProjectedMessage => ({
-          ...view,
-          ...(noBillingFailure &&
-          refusedUserMessageId !== undefined &&
-          view.role === 'assistant'
-            ? {
-                parts: [
-                  ...(view.parts ?? []),
-                  {
-                    kind: 'text',
-                    data: {
-                      text: '',
-                      composerRefusal: {
-                        code: 'no_billing_source',
-                        userMessageId: refusedUserMessageId,
-                      },
-                      errorText: view.content,
+      ...row.projected.map((view): ConversationProjectedMessage => ({
+        ...view,
+        ...(noBillingFailure &&
+        refusedUserMessageId !== undefined &&
+        view.role === 'assistant'
+          ? {
+              parts: [
+                ...(view.parts ?? []),
+                {
+                  kind: 'text',
+                  data: {
+                    text: '',
+                    composerRefusal: {
+                      code: 'no_billing_source',
+                      userMessageId: refusedUserMessageId,
                     },
+                    errorText: view.content,
                   },
-                ],
-              }
-            : {}),
-          ...(isCancelledPrompt ? { status: 'cancelled' as const } : {}),
-          presentationOrder: presentationOrder++,
-        }),
-      ),
+                },
+              ],
+            }
+          : {}),
+        ...(isCancelledPrompt ? { status: 'cancelled' as const } : {}),
+        presentationOrder: presentationOrder++,
+      })),
     ];
     if (
       turn !== undefined &&
@@ -634,7 +588,6 @@ function projectTranscript(
         turn.completedAt === undefined || turn.completedAt === null
           ? Number.NaN
           : Date.parse(turn.completedAt);
-      // Core timestamps are authoritative; incomplete terminal timing is omitted.
       if (
         typeof startedAt === 'string' &&
         Number.isFinite(startedAtMs) &&
@@ -674,7 +627,6 @@ function projectTranscript(
         });
       }
     }
-    // After an earlier session's newest row whose tool details did not load.
     const trailing =
       message.historyToolActivityIncomplete === true
         ? [

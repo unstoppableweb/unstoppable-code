@@ -7,12 +7,6 @@ import { getCurrentSessionUser } from '@/lib/session-user';
 
 export const dynamic = 'force-dynamic';
 
-/**
- * The signed-in "What you share" sheet was saved: it doesn't show again for
- * this account. The choices are stored in the browser's cookie-consent
- * cookie; this records only that the step is done. Idempotent. Browser
- * sessions only; the session lookup refuses a guest.
- */
 export const POST = v1Route(
   'account/onboarding/data-choices',
   async (request: Request): Promise<Response> => {

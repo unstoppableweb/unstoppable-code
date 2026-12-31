@@ -14,12 +14,6 @@ import {
 } from './results';
 import { isMemoryUuid } from './scope-store';
 
-/*
- * Document reads (CAN-5183, contract sections 6.1 and 14.1). A document is
- * the version current at a revision: added at or before it and not yet
- * removed at it.
- */
-
 export const MEMORY_DOCUMENT_VERSION_SELECT = {
   id: true,
   path: true,
@@ -35,7 +29,6 @@ export type MemoryDocumentVersionRow = Prisma.MemoryDocumentVersionGetPayload<{
   select: typeof MEMORY_DOCUMENT_VERSION_SELECT;
 }>;
 
-/** Versions that make up the scope's documents at `revision`. */
 export function memoryDocumentsAtRevision(
   scopeId: number,
   revision: number,
@@ -73,16 +66,11 @@ export function memoryDocument(
 export type ReadMemoryDocumentResult =
   | {
       readonly ok: true;
-      /** Null when the document does not exist at that revision. */
       readonly document: MemoryDocument | null;
       readonly revision: number;
     }
   | MemorySyncFailure;
 
-/**
- * Reads one document at the scope's head, or at an earlier revision while
- * its history is retained.
- */
 export async function readMemoryDocument(input: {
   readonly scope: MemoryScopeAddress;
   readonly path: string;

@@ -25,17 +25,6 @@ function freshUnresolvedState(): Record<Ingress, UnresolvedState> {
   };
 }
 
-/**
- * The client IP the proxy forwards to every downstream limiter.
- *
- * A bad `BACKEND_API_GATEWAY_HOSTS` falls back to brand-path resolution through
- * the same {@link safeIsBackendApiGatewayIngress} check every limiter uses. In
- * production builds, an unresolved address on a request that carries
- * `X-Forwarded-For` means the ingress chain no longer matches
- * `CANOPY_TRUSTED_PROXY_HOPS`; a count per ingress kind is logged at most once
- * a minute so topology drift is visible. Requests without the header (probes,
- * in-cluster callers) have no client chain and are not counted.
- */
 export function resolveProxyClientIp(
   request: Pick<Request, 'headers'>,
 ): string | null {

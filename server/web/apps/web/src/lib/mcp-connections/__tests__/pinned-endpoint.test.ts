@@ -1,9 +1,3 @@
-/**
- * The endpoint a start may pin for a curated server (CAN-6176). A desktop
- * pins the exact URL its consent dialog showed, so a catalog that gained
- * options since the desktop read it refuses the pinned base URL, and the
- * secret is never stored for an endpoint the person didn't see.
- */
 import {
   acceptsPinnedEndpoint,
   acceptsPinnedTokenEndpoint,
@@ -20,8 +14,6 @@ describe('a pinned curated endpoint (CAN-6176)', () => {
     expect(acceptsPinnedEndpoint({ url: BASE, urlOptions: [] }, BASE)).toBe(
       true,
     );
-    // The catalog has since gained options: the base the dialog showed is
-    // refused, never remapped to one of them.
     expect(
       acceptsPinnedEndpoint(
         { url: BASE, urlOptions: [{ url: EU, label: 'EU' }] },
@@ -46,7 +38,6 @@ describe('a pinned curated endpoint (CAN-6176)', () => {
       'https://EU.example.test/mcp',
     ])
       expect(acceptsPinnedEndpoint(entry, unlisted)).toBe(false);
-    // With no options, only the exact base URL.
     expect(acceptsPinnedEndpoint({ url: BASE }, `${BASE}/`)).toBe(false);
     expect(acceptsPinnedEndpoint({ url: BASE }, EU)).toBe(false);
   });
@@ -60,7 +51,6 @@ describe('a pinned curated endpoint (CAN-6176)', () => {
       },
     };
     expect(acceptsPinnedTokenEndpoint(entry, TOKEN)).toBe(true);
-    // The catalog now pins another, or none, or doesn't list the server.
     expect(
       acceptsPinnedTokenEndpoint(
         entry,

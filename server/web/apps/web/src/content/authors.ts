@@ -7,20 +7,6 @@ export interface ContentAuthor {
   sameAs: readonly string[];
 }
 
-/**
- * Shared author registry for every markdown content silo. Frontmatter stores
- * one of these ids and the content generator rejects unknown ids.
- *
- * Avatars intentionally retain their existing `/blog/authors/` URLs so every
- * shipped blog page and structured-data image stays stable. The generator
- * validates each registered avatar even when no current article references it.
- * Keep them under 64 KB; a 256px WebP is ample for the 40x40 byline.
- *
- * Bios name the company, "Unstoppable". The full "Unstoppable Code" is the
- * product name and stays reserved for references to the product itself.
- * Omit `bio` when an author has none; pages then show no bio line and
- * structured data has no description.
- */
 export const CONTENT_AUTHORS: Readonly<Record<string, ContentAuthor>> = {
   'nick-shatilo': {
     name: 'Nick Shatilo',
@@ -112,8 +98,6 @@ export const CONTENT_AUTHORS: Readonly<Record<string, ContentAuthor>> = {
     url: 'https://github.com/DancingAxolotl',
     sameAs: ['https://github.com/DancingAxolotl'],
   },
-  // Team byline for help center articles, not an individual, so there are no
-  // personal profiles to list in `sameAs`.
   'drew-steadman': {
     name: 'Drew Steadman',
     title: 'Product Support',
@@ -122,9 +106,6 @@ export const CONTENT_AUTHORS: Readonly<Record<string, ContentAuthor>> = {
     url: 'https://unstoppable.ai/support',
     sameAs: [],
   },
-  // Team byline for topic guides that combine several feature posts. It is a
-  // team, not an individual, so it has no GitHub handle or personal profiles
-  // to list in `sameAs`; each article credits its contributing engineers.
   'unstoppable-team': {
     name: 'The Unstoppable team',
     title: 'Product team',

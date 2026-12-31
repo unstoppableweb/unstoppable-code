@@ -12,8 +12,6 @@ interface ApprovedPlanPageProps {
   params: Promise<{ planId: string }>;
 }
 
-/** Load the approved plan or `notFound()` — kept out of the render path so the
- * returned JSX is never constructed inside a try/catch. */
 async function loadApprovedPlanDetail(
   user: CurrentCanopyApiUser,
   planId: string,
@@ -28,12 +26,6 @@ async function loadApprovedPlanDetail(
   }
 }
 
-/**
- * `/plans/implemented/[planId]` — read-only view of an approved (telemetry)
- * plan, linked from the `plan_approved` feed card and the member profile's
- * "Implemented plans" section. The plan body is decrypted server-side; a viewer
- * who cannot read the plan's owner scope gets a 404 (no existence leak).
- */
 export default async function ApprovedPlanPage({
   params,
 }: ApprovedPlanPageProps): Promise<JSX.Element> {

@@ -7,8 +7,6 @@ import {
   type OrganizationSettingsSlots,
 } from '@canopy/ui-app/settings/organization/organization-settings-slots';
 
-// Opened from the Personal header's invite, never part of the first screen:
-// the shared dialog and its upgrade store load only when one opens.
 const PersonalTeamUpgradeDialog = dynamic(
   () =>
     import('./personal-team-upgrade-dialog').then(
@@ -17,10 +15,6 @@ const PersonalTeamUpgradeDialog = dynamic(
   { ssr: false },
 );
 
-/**
- * The web organization pages' inline pieces for the shared organization UI:
- * the Personal-to-team promotion dialog.
- */
 export function WebOrganizationSettingsSlots({
   children,
 }: {

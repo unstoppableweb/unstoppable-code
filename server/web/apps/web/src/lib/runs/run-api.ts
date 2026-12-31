@@ -1,19 +1,3 @@
-// ---------------------------------------------------------------------------
-// Shared-run read projection for comments (CAN-397).
-//
-// The runs equivalent of `plan-api.ts`: the bounded Prisma `include` used by
-// every read that needs comment threads, plus the row → wire mapping.
-//
-// Anchor reconciliation happens HERE, at read time, not at create time. A
-// `message` anchor whose `messageId` is absent from the assembled transcript
-// maps to `anchorState: 'orphaned'` and the viewer renders it in the run-level
-// list. Doing it on read is free (the detail already assembles the messages),
-// handles later drift (transcript truncation, the `helper:` filter, a narrowed
-// re-share), and avoids an expensive create-time decrypt of the whole run.
-//
-// `messageId` is treated as OPAQUE: nothing here parses its internal structure.
-// ---------------------------------------------------------------------------
-
 import type {
   SharedRunComment,
   SharedRunCommentAnchor,
@@ -28,8 +12,6 @@ import {
 
 export const SHARED_RUN_COMMENT_INCLUDE = {
   orderBy: { createdAt: 'asc' },
-  // Bound the read to the same caps the write paths enforce so a detail fetch
-  // cannot load an unbounded number of rows.
   take: MAX_SHARED_RUN_COMMENT_THREADS,
   include: {
     comments: {
@@ -48,7 +30,6 @@ export const SHARED_RUN_COMMENT_INCLUDE = {
   },
 } satisfies Prisma.SharedRun$commentThreadsArgs;
 
-/** The shape a comment-thread row must have to be projected to the wire. */
 export type SharedRunCommentThreadRecord =
   Prisma.SharedRunCommentThreadGetPayload<{
     include: (typeof SHARED_RUN_COMMENT_INCLUDE)['include'];
@@ -62,11 +43,6 @@ function isJsonRecord(
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * Read a stored anchor back into its wire shape. Anything unrecognized (a
- * legacy or corrupt row) degrades to a whole-run anchor rather than throwing —
- * a malformed anchor must never make a run undisplayable.
- */
 export function readRunCommentAnchor(
   value: Prisma.JsonValue,
 ): SharedRunCommentAnchor {
@@ -98,12 +74,6 @@ function toSharedRunComment(comment: SharedRunCommentRecord): SharedRunComment {
   };
 }
 
-/**
- * Project comment-thread rows to the wire, reconciling each `message` anchor
- * against the set of message ids actually present in the assembled transcript.
- * An anchor pointing at a message that is no longer assembled becomes
- * `'orphaned'` — a normal state, not an error.
- */
 export function toSharedRunCommentThreads(
   rows: SharedRunCommentThreadRecord[] | undefined,
   assembledMessageIds: ReadonlySet<string>,

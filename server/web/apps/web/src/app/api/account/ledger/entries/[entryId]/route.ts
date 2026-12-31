@@ -11,7 +11,6 @@ interface LedgerEntryRouteContext {
   params: Promise<{ entryId: string }>;
 }
 
-/** One Feed entry with a page of its history, `?beforeRevision=&limit=`. */
 export const GET = accountRoute(
   'ledger/entries/[entryId]',
   (request: Request, { params }: LedgerEntryRouteContext): Promise<Response> =>

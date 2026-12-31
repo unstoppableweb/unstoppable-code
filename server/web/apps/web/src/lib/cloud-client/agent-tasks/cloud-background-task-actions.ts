@@ -10,17 +10,11 @@ import {
   type CloudAgentTaskStore,
 } from './cloud-agent-task-store';
 
-/** The worktree a cloud chat's stops are addressed through. */
 export interface CloudTaskStopScope {
   readonly projectId: string;
   readonly worktreeId: string;
 }
 
-/**
- * What the detail modal shows for a cloud task. Core keeps no output file a
- * browser can open, so the modal shows the task's tail (no `readFullOutput`)
- * and omits the "Output file" row.
- */
 export function cloudBackgroundTaskDetail(
   row: CloudAgentTask,
 ): BackgroundTaskDetail {
@@ -37,7 +31,6 @@ export function cloudBackgroundTaskDetail(
   };
 }
 
-/** Where a listed task's Stop goes, or null when the chat cannot stop it. */
 export function cloudTaskStopTarget(
   store: CloudAgentTaskStore,
   scope: CloudTaskStopScope,
@@ -48,11 +41,6 @@ export function cloudTaskStopTarget(
   return chatId === undefined ? null : { ...scope, chatId, taskId: task.id };
 }
 
-/**
- * The cloud host's background task actions: the detail modal, and Stop
- * (CAN-5205) when a scope is given. A task offers Stop only while its chat's
- * Core advertises it and Core can stop that task (`BackgroundTask.canStop`).
- */
 export function cloudBackgroundTaskActions(
   store: CloudAgentTaskStore = cloudAgentTaskStore,
   stop?: {
@@ -80,12 +68,6 @@ export function cloudBackgroundTaskActions(
 export const CLOUD_BACKGROUND_TASK_ACTIONS: BackgroundTaskHostActions =
   cloudBackgroundTaskActions();
 
-/**
- * A chat's background task actions: the cloud ones (by default the detail
- * modal; a host passes its stop-capable set) for a cloud chat, none for a
- * Remote Control chat, whose drawer rows have no Core detail to open or task
- * to stop.
- */
 export function chatBackgroundTaskActions(
   isCloudChat: boolean,
   cloudActions: BackgroundTaskHostActions = CLOUD_BACKGROUND_TASK_ACTIONS,

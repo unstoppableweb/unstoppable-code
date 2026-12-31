@@ -1,26 +1,3 @@
-// ---------------------------------------------------------------------------
-// The cloud chat settings port (CAN-6315): `settings.open` and the
-// `settings.ai_gateway.*` actions for a cloud chat's agent.
-//
-// - `settings.open`: a cloud chat has no window to navigate, so the port
-//   answers a link into web settings for the validated route
-//   (`settingsRouteToPath` on the app's canonical origin), the same pages the
-//   desktop Settings overlay hosts. Every shared settings route has a web
-//   page, so none is refused as desktop-only; a page still applies its own
-//   gates when the user opens it. Organization routes must name one of the
-//   chat owner's current memberships, read from the request's account.
-// - `settings.ai_gateway.get` reads the chat owner's Personal gateway, or an
-//   organization's the action names explicitly, through the hosted gateway
-//   service's own checks (the gateway settings gate, membership, owner or
-//   admin). Personal is the owner's own organization, never one picked from
-//   the membership list.
-// - `connect` and `update` change account configuration. Desktop asks the
-//   user to confirm both in its UI (the key prompt and the patch approval);
-//   a cloud chat has no channel to show that confirmation, so they are
-//   refused with `missing_capability` and nothing is changed (recorded
-//   decision). The agent can give the user the AI gateway settings link.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   AgentPortError,
@@ -46,40 +23,24 @@ import { appCanonicalOrigin } from '@/lib/seo/site-origin';
 import { TeamServiceError } from '@/lib/teams/team-permissions';
 import type { WebAgentActionHost } from './host-context';
 
-/** A gateway the hosted service returned, with the organization it is in. */
 export interface WebGatewayRead {
   readonly organizationId: string;
   readonly gateway: PersonalAiGatewayConfig | null;
-  /** Whether cloud chats use the Personal gateway. */
   readonly useInCloudChats: boolean;
-  /** The preset a custom gateway URL belongs to. */
   readonly gatewayKind?: AiGatewayKind | null;
-  /** Every gateway, the default first (CAN-10011); `gateway` is the default. */
   readonly gateways?: readonly AiGatewayEntry[];
 }
 
-/** An organization's gateway, with the preset a custom URL belongs to. */
 export type WebOrganizationGatewayRead = PersonalAiGatewayConfig & {
   readonly gatewayKind?: AiGatewayKind | null;
-  /** Every gateway, the default first (CAN-10011). */
   readonly gateways?: readonly AiGatewayEntry[];
 };
 
-/**
- * The hosted gateway reads the port runs as the chat owner. Each throws the
- * hosted service's `TeamServiceError` when it refuses. The default runs the
- * web services; tests substitute fakes.
- */
 export interface WebSettingsGatewayReads {
-  /**
-   * The owner's Personal gateway. `expectedOrganizationId`, when given, must
-   * still be the owner's Personal organization (409 `stale_scope`).
-   */
   readPersonal(
     userId: number,
     expectedOrganizationId: string | undefined,
   ): Promise<WebGatewayRead>;
-  /** An organization's gateway, for an owner or admin of it. */
   readOrganization(
     userId: number,
     organizationId: string,
@@ -116,15 +77,12 @@ export const webSettingsGatewayReads: WebSettingsGatewayReads = {
   readOrganization: async (userId, organizationId) => {
     const { authorizeGatewayConnection } =
       await import('@/lib/model-gateway/service');
-    // The gateway gate, membership, and the owner or admin role, exactly as
-    // desktop's read authorizes against the hosted service.
     await authorizeGatewayConnection(
       { id: userId },
       { kind: 'organization', organizationId },
       'read',
     );
     const { getOrganizationConfig } = await import('@/lib/teams/team-service');
-    // Authorized above, so the list is read without another gate.
     const { readOrganizationAiGateways } =
       await import('@/lib/model-gateway/gateway-list-service');
     const [config, list] = await Promise.all([
@@ -137,7 +95,6 @@ export const webSettingsGatewayReads: WebSettingsGatewayReads = {
       displayName: config.modelGatewayDisplayName ?? null,
       baseUrl: config.modelGatewayBaseUrl,
       models: config.modelGatewayModels,
-      // Offered to members and the default switched on (CAN-10011).
       enabled:
         config.enforceMemberModelGateway && (list.gateways[0]?.enabled ?? true),
       onlyThisGateway: config.modelGatewayEnforced,
@@ -151,10 +108,6 @@ export const webSettingsGatewayReads: WebSettingsGatewayReads = {
 const GATEWAY_WRITE_REFUSAL =
   'Cloud chats cannot change an AI gateway: connecting or updating one needs a confirmation in Settings, which a cloud chat cannot show. Nothing was changed. Give the user the AI gateway settings link from settings.open instead.';
 
-/**
- * The cloud settings port, with the gateway actions for every chat owner;
- * `origin` is the web app's canonical origin the links are built on.
- */
 export function createWebSettingsPort(
   options: {
     readonly gateways?: WebSettingsGatewayReads;
@@ -242,7 +195,6 @@ function modelJson(model: PersonalAiGatewayConfig['models'][number]): {
   };
 }
 
-/** The read as desktop returns it: `{scope, gateway}`, never a key. */
 function gatewayJson(
   scope:
     | { kind: 'personal'; expectedOrganizationId: string }
@@ -254,8 +206,6 @@ function gatewayJson(
   return {
     scope,
     ...(gateway !== null && gatewayKind ? { gatewayKind } : {}),
-    // Every gateway, the default first (CAN-10011). Read-only here: cloud
-    // chats still route only the default.
     ...(list === undefined
       ? {}
       : {
@@ -286,10 +236,6 @@ function gatewayJson(
   };
 }
 
-/**
- * The hosted service's refusals as agent errors. Its messages are written
- * for the user and name no backend detail; anything else is generic.
- */
 function gatewayReadError(error: unknown): AgentPortError {
   if (!(error instanceof TeamServiceError))
     return new AgentPortError(

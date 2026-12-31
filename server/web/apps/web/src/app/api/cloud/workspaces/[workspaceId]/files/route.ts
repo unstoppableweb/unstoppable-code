@@ -67,7 +67,6 @@ export const POST = cloudRoute(
 export function workspaceFileErrorResponse(error: unknown): Response {
   if (error instanceof CloudNotFoundError)
     return jsonError(404, 'workspace not found');
-  // A file write to a repository project (REG-3021): nested envelope, 409.
   if (error instanceof CloudRepositoryError)
     return cloudRepositoryErrorResponse(error);
   if (error instanceof RequestBodyTooLargeError)

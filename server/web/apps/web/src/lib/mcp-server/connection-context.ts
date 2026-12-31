@@ -13,13 +13,6 @@ import { grantedScopes } from '@/lib/oauth-server/scopes';
 import { parseStoredConnectionPolicy } from '@/lib/oauth-server/connection-policy-shape';
 import type { ServerAuthorizedToolContext, ToolDefinition } from './types';
 
-/**
- * Reloads the full authorization snapshot for a pending action. The
- * confirmation lifecycle calls this after locking the connection row so
- * execution never trusts a bearer-resolution or pending-action snapshot.
- * A paused connection remains addressable so callers can return the normal
- * `connection_paused` tool error; revoked or expired connections return null.
- */
 export async function loadMcpConnectionContext(
   connectionId: number,
   registry: readonly ToolDefinition[],

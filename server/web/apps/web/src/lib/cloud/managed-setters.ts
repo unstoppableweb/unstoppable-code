@@ -81,11 +81,6 @@ export interface ManagedChatModelSelectionFields {
   fastMode: boolean | null;
 }
 
-/**
- * Catalog/policy facts resolved before the write transaction. Bind these to
- * the principal, chat workspace and exact model so a caller cannot reuse a
- * lookup for another account, workspace or selection.
- */
 export interface ManagedChatModelFacts {
   readonly userId: number;
   readonly chatExternalId: string;
@@ -94,9 +89,7 @@ export interface ManagedChatModelFacts {
   readonly modelDefinitionId: string | null;
   readonly modelAvailable: boolean;
   readonly modelLibraryRequiresPurchase: boolean;
-  /** The library is unlocked for this principal, so `auto` may be chosen. */
   readonly modelLibraryUnlocked: boolean;
-  /** The workspace owner's model-routing flag, which `auto` needs. */
   readonly autoRoutingAvailable: boolean;
   readonly guestAllowedCoreModel: boolean;
   readonly thinkingLevels?: readonly string[];
@@ -233,8 +226,6 @@ async function findOwnedManagedChatForUpdate(
   });
   if (!initial) return null;
 
-  // Follow the canonical workspace -> worktree -> chat lock order. The first
-  // read only discovers lock keys; settings are read again after the chat lock.
   await tx.$queryRaw`SELECT id FROM cloud_workspaces WHERE id = ${initial.workspaceId} FOR UPDATE`;
   const worktreeProbe = await tx.cloudChat.findFirst({
     where: {
@@ -328,7 +319,6 @@ function librarySelectionDenied(isGuest: boolean): Error {
     : new CloudModelLockedError();
 }
 
-/** The model a chat without a stored selection runs on, or null when unknown. */
 async function effectiveDefaultModelId(
   userId: number,
   chatExternalId: string,
@@ -344,7 +334,6 @@ async function effectiveDefaultModelId(
   }
 }
 
-/** Resolve model catalog and policy support before entering the write transaction. */
 export async function resolveManagedChatModelFacts(
   user: ManagedChatModelUser,
   args: { chatExternalId: string; modelDefinitionId?: string | null },
@@ -380,8 +369,6 @@ export async function resolveManagedChatModelFacts(
 
   const modelDefinitionId = selectedModelId(chat, args.modelDefinitionId);
   const explicitlySelected = args.modelDefinitionId !== undefined;
-  // A chat without a stored model runs on its effective default, whose
-  // options decide its thinking levels and speeds; the selection stays null.
   const capabilityModelId =
     modelDefinitionId ??
     (access === 'unlocked'
@@ -442,7 +429,6 @@ export async function resolveManagedChatModelFacts(
   };
 }
 
-/** Read the chat settings plus the plugin service's semantic selection token. */
 export async function readManagedChatFields(
   tx: Prisma.TransactionClient,
   args: ManagedChatIdentity,
@@ -463,7 +449,6 @@ export async function readManagedChatFields(
   };
 }
 
-/** CAS chat title while advancing the title generation exactly once. */
 export async function setManagedChatTitle(
   tx: Prisma.TransactionClient,
   args: ManagedChatIdentity & {
@@ -558,9 +543,6 @@ async function modelLibraryUnlockedInTransaction(
         where: { userId },
         select: { modelLibraryUnlockedAt: true },
       });
-  // Only the owner's own unlock purchase qualifies, matching
-  // `resolveModelLibraryAccess`. A paid organization subscription no longer
-  // unlocks the library (the tier system is gone).
   return billingAccount?.modelLibraryUnlockedAt != null;
 }
 
@@ -598,11 +580,6 @@ function selectionIsTarget(
   );
 }
 
-/**
- * Recheck the resolved selection facts against the owned row and current DB
- * authorization. This function is transaction-only; it performs no catalog,
- * feature-flag or policy network calls.
- */
 export async function setManagedChatModelSelection(
   tx: Prisma.TransactionClient,
   args: {
@@ -715,7 +692,6 @@ export async function setManagedChatModelSelection(
     : conflict(latestFields);
 }
 
-/** CAS the sticky thinking override against support for the current model. */
 export async function setManagedChatThinkingLevel(
   tx: Prisma.TransactionClient,
   args: ManagedChatIdentity & {
@@ -761,7 +737,6 @@ export async function setManagedChatThinkingLevel(
     : conflict(latestFields);
 }
 
-/** CAS fast-mode state against explicit support for the current model. */
 export async function setManagedChatFastMode(
   tx: Prisma.TransactionClient,
   args: ManagedChatIdentity & {

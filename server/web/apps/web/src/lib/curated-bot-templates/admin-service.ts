@@ -59,7 +59,6 @@ function notFound(): never {
   throw new PipelineCatalogError(404, 'NOT_FOUND', 'Bot template not found');
 }
 
-/** Validates the content and derives every stored field from it. */
 export function deriveBotTemplateFields(template: unknown) {
   const result = validateBotTemplateContent(template);
   if (!result.ok) {
@@ -117,7 +116,6 @@ function translateUnique(error: unknown): never {
   throw error;
 }
 
-/** Creates an inactive entry; derived fields come from the content alone. */
 export async function createCuratedBotTemplate(
   input: CreateBotTemplateBody,
   adminId: number,
@@ -148,11 +146,6 @@ export async function createCuratedBotTemplate(
   }
 }
 
-/**
- * Applies `input` when the stored revision is still `expectedRevision`,
- * compared under the row lock. `contentVersion` moves only with the content
- * hash. `deactivate` turns the entry and every brand link off.
- */
 export async function updateCuratedBotTemplate(
   key: string,
   input: UpdateBotTemplateBody,
@@ -228,7 +221,6 @@ export async function getAdminCuratedBotTemplate(
   return toAdminTemplate(row);
 }
 
-/** Key order; `cursor` is the last key of the previous page. */
 export async function listAdminCuratedBotTemplates(
   search: URLSearchParams,
 ): Promise<AdminCuratedBotTemplateListResponse> {

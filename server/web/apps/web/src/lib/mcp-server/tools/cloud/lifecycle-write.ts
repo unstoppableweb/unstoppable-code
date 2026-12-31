@@ -76,7 +76,6 @@ export type ManagedQueueCommandPending = z.infer<
   typeof managedQueueCommandPendingSchema
 >;
 
-/** Read only the stable, current-policy scope persisted in a pending receipt. */
 export function parseManagedWriteScope(
   value: unknown,
   operation: ManagedWriteOperation,
@@ -87,7 +86,6 @@ export function parseManagedWriteScope(
     : null;
 }
 
-/** Resolve a receipt's project after rechecking current organization and project policy. */
 export async function resolveManagedWriteProject(
   context: ServerAuthorizedToolContext,
   projectId: string,
@@ -116,7 +114,6 @@ export async function resolveManagedWriteProject(
   return authorized;
 }
 
-/** Reauthorize a saved write result against its current project and organization. */
 export async function authorizeManagedWriteProject(
   context: ServerAuthorizedToolContext,
   projectId: string,
@@ -127,7 +124,6 @@ export async function authorizeManagedWriteProject(
   return authorized.ok ? { ok: true } : authorized;
 }
 
-/** Read a connection-scoped write receipt before consulting live task/chat state. */
 export function readManagedWriteReceipt(
   context: ServerAuthorizedToolContext,
   input: {

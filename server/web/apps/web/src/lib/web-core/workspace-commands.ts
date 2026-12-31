@@ -1,28 +1,3 @@
-// ---------------------------------------------------------------------------
-// Web core workspace and worktree commands (CAN-4158 PR 2).
-//
-// `core.workspace.update`, `core.workspace.cowork.update`,
-// `core.worktree.update` and `core.worktree.archive` over the cloud services
-// that own them (REG-2847, REG-3022). The two workspace commands split the
-// REST settings save (CAN-6114, A28′(a)): the host fields on the update, the
-// description, default model and start page on the Cowork settings command,
-// which serves every cloud project. Each command
-// names the aggregate `revision` the reads publish; the services check it
-// inside their own locks (worktrees) or as a compare and set (projects), so a
-// stale write is a conflict, never a silent overwrite. The workspace update's
-// revision is optional (DM-3(a)): without one, the key's first attempt applies
-// the field-scoped patch to the current row, and a retry under the key is
-// checked against the revision that attempt read. Patch fields the cloud has
-// no column for are refused as a whole, before any write.
-//
-// A plain archive never wakes: a block that needs a wake answers with the
-// shared sleeping-sandbox details, and any other block answers its reason.
-// Restore is `archived: false` through the lifecycle change. An archive with
-// a lifecycle param (`wake`, `cancelProvisioning`, `choice`,
-// `continueArchive`; CAN-6110) is the lifecycle route's body over its
-// service instead, answered as that route answers.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { WORKSPACE_ROOT_REPO_ID } from '@canopy/protocol/ui-labels';
 import { z, type ZodType } from 'zod';
@@ -100,49 +75,39 @@ export type Namespace = 'core.workspace' | 'core.worktree';
 
 const definitions = CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS;
 
-/** A worktree as the commands answer it, with the row's own write time. */
 export interface WebCoreCommandWorktree {
   readonly summary: CloudWorktreeSummaryDto;
   readonly updatedAt: Date;
 }
 
-/** The workspace update result with every stamp the catalog lets a host omit (DM-2). */
 export type WebCoreWorkspaceUpdateResult = CoreWorkspaceUpdateResult & {
   readonly revision: number;
   readonly createdAt: string;
   readonly updatedAt: string;
 };
 
-/** The cloud writes and reads these commands use; injectable for tests. */
 export interface WebCoreWorkspaceCommandDeps {
-  /** The REST save's service, with the user REST passes (its model policy owner). */
   readonly updateWorkspace: (
     user: WebCoreSession['user'],
     workspaceId: string,
     patch: CloudWorkspaceSettingsPatch,
-    /** Checked as a compare and set when given; absent applies unconditionally. */
     expectedRevision: number | undefined,
-    /** REST's `expectedDefaultPluginSelectionsRevision` (REG-3015), given only when sent. */
     expectedDefaultPluginSelectionsRevision?: number,
   ) => Promise<
     | {
         readonly warnings?: readonly string[];
-        /** The stored settings, as the REST PATCH answers them. */
         readonly settings?: unknown;
       }
     | undefined
   >;
-  /** The project's plugin defaults revision (REG-3015), for a replay's pin. */
   readonly readDefaultPluginSelectionsRevision: (
     session: WebCoreSession,
     workspaceId: string,
   ) => Promise<number>;
-  /** The project as `core.workspace.get` reads it, with its write time. */
   readonly readWorkspace: (
     session: WebCoreSession,
     workspaceId: string,
   ) => Promise<WebCoreWorkspaceUpdateResult>;
-  /** The caller's worktree, archived included; null when not theirs. */
   readonly readWorktree: (
     userId: number,
     worktreeId: string,
@@ -162,21 +127,16 @@ export interface WebCoreWorkspaceCommandDeps {
     worktreeId: string,
     request: CloudWorktreeLifecycleRequest,
   ) => Promise<unknown>;
-  /** PR 0b's keyed replay store (CAN-4161). */
   readonly withIdempotency: typeof withIdempotency;
-  /** PR 0b's keyed replay store, committing the effect with its receipt. */
   readonly withTransactionalIdempotency: typeof withTransactionalIdempotency;
-  /** Whether the caller may use account connections: a signed-in person. */
   readonly accountConnectionsAvailable: (
     session: WebCoreSession,
   ) => Promise<boolean>;
-  /** Whether a curated account is usable under the request's brand. */
   readonly mcpAccountBrandUsable: (
     userId: number,
     ref: { readonly serverId: string; readonly configId: string },
     brandExternalId: string,
   ) => Promise<boolean>;
-  /** The guarded account add (CAN-8460 Use here) under the workspace lock. */
   readonly addMcpAccount: (
     tx: Prisma.TransactionClient,
     userId: number,
@@ -197,7 +157,6 @@ export interface WebCoreWorkspaceCommandDeps {
 }
 
 export const DEFAULT_DEPS: WebCoreWorkspaceCommandDeps = {
-  // Loaded lazily: the cloud services bring the persistence layer.
   withTransactionalIdempotency: async (
     session,
     operation,
@@ -318,7 +277,6 @@ export const DEFAULT_DEPS: WebCoreWorkspaceCommandDeps = {
     ),
 };
 
-/** Runs a keyed command once per idempotency key; a retry replays its result. */
 export function keyed<Result extends ZodType>(
   deps: Pick<WebCoreWorkspaceCommandDeps, 'withIdempotency'>,
   session: Pick<WebCoreSession, 'principalId'>,
@@ -359,10 +317,6 @@ export function notServed(what: readonly string[]): WebCoreError {
   );
 }
 
-/**
- * Refuses the worktree command params this core does not check yet, before
- * any read or key: a selected scope and the creation guard.
- */
 export function refuseUnservedWorktreeParams(
   session: WebCoreSession,
   params: {
@@ -375,12 +329,9 @@ export function refuseUnservedWorktreeParams(
   if (scope) throw scope;
   if (params.expectedCreatedAt !== undefined)
     throw notServed(['expectedCreatedAt']);
-  // `core.worktree.update` schema revision 2 (CAN-9912): the cloud keeps no
-  // worktree order, and the web core does not advertise the revision.
   if (params.worktreeOrder !== undefined) throw notServed(['worktreeOrder']);
 }
 
-/** A cloud refusal as the catalog's typed error; anything else propagates. */
 export function cloudRefusal(
   namespace: Namespace,
   error: unknown,
@@ -401,7 +352,6 @@ export function cloudRefusal(
     (error.code === 'cloud-worktree-request-invalid' ||
       error.code === 'cloud-worktree-branch-invalid')
   )
-    // REST answers these coded, so the page shows their copy (CAN-6924).
     return refuse('invalid_argument', error.message, {
       details: { reason: 'cloud_refused', cloudCode: error.code },
     });
@@ -417,7 +367,6 @@ export function cloudRefusal(
           error instanceof CloudWorktreeError
             ? error.code
             : 'cloud-lifecycle-conflict',
-        // The worktrees to archive first, when the cloud names them.
         ...(error instanceof CloudWorktreeError && error.details?.worktreeIds
           ? { worktreeIds: [...error.details.worktreeIds] }
           : {}),
@@ -427,7 +376,6 @@ export function cloudRefusal(
   throw error;
 }
 
-/** Runs a cloud write, answering its refusals as typed errors. */
 export async function write<Result>(
   namespace: Namespace,
   run: () => Promise<Result>,
@@ -439,12 +387,10 @@ export async function write<Result>(
   }
 }
 
-/** The command result of a worktree read back after its write. */
 function worktreeResult(
   read: WebCoreCommandWorktree,
 ): CoreWorktreeCommandResult {
   const projected = projectWorktree(read.summary);
-  // Every cloud worktree repository records a base (REG-3022).
   if (projected.revision === undefined || !projected.baseBranch)
     throw refuse('internal', 'The worktree has no base branch.');
   return {
@@ -468,13 +414,6 @@ export async function readWorktreeOrNotFound(
 
 const PinnedRevision = z.object({ revision: z.number().int().nonnegative() });
 
-/**
- * The revision an unrevisioned update writes at, kept under its key in its
- * own record: none on the key's first attempt, which patches the current
- * row; on a retry, the revision that attempt read. A retry after a write
- * that committed (and then failed) is a conflict, never a second write over
- * a newer change: the update's own record is released on that failure.
- */
 async function retryRevision(
   deps: Pick<WebCoreWorkspaceCommandDeps, 'readWorkspace' | 'withIdempotency'>,
   session: WebCoreSession,
@@ -496,12 +435,6 @@ async function retryRevision(
   return firstAttempt ? undefined : revision;
 }
 
-/**
- * `retryRevision` for plugin defaults, which REST guards by their own
- * revision (REG-3015), never the project's: none on the key's first attempt;
- * on a retry, the defaults revision that attempt read, so a replay after a
- * save that committed is a conflict, never an overwrite of a newer edit.
- */
 async function retryDefaultsRevision(
   deps: Pick<
     WebCoreWorkspaceCommandDeps,
@@ -533,7 +466,6 @@ async function retryDefaultsRevision(
   return firstAttempt ? undefined : revision;
 }
 
-/** The fields a caller sent, for the REST parser, which reads `null` as a clear. */
 function sent(
   fields: Readonly<Record<string, unknown>>,
 ): Record<string, unknown> {
@@ -542,14 +474,7 @@ function sent(
   );
 }
 
-/**
- * The REST save's refusal for a failure the typed mapping above does not
- * name: the route's own mapping, then its `cloudRoute` wrapper's (a locked
- * model, a refused work owner). A Core failure is no refusal of the
- * caller's, so it stays internal, as does anything neither maps.
- */
 async function settingsRefusal(error: unknown): Promise<WebCoreError> {
-  // Loaded on use: the route mappings bring the cloud services and auth.
   const [
     { CoreApiError },
     { workspaceSettingsErrorResponse },
@@ -572,7 +497,6 @@ async function settingsRefusal(error: unknown): Promise<WebCoreError> {
   return fromResponse(response, true);
 }
 
-/** Runs the REST settings save, answering its refusals as typed errors. */
 async function saveSettings(
   deps: Pick<WebCoreWorkspaceCommandDeps, 'updateWorkspace'>,
   session: WebCoreSession,
@@ -595,8 +519,6 @@ async function saveSettings(
           expectedDefaultPluginSelectionsRevision,
         ));
   } catch (error) {
-    // REST's 409 with its code: the defaults changed or a chat kept changing;
-    // both change nothing and clear on a reread and retry (REG-3015).
     if (error instanceof CloudWorkspaceDefaultsConflictError)
       throw refuse('conflict', error.message, {
         ...(error.code === WORKSPACE_DEFAULTS_CONFLICT_CODES.changed
@@ -630,9 +552,7 @@ export async function updateWebCoreWorkspace(
   } = params.patch;
   const unserved = Object.keys(rest);
   if (unserved.length > 0) throw unsupported(unserved);
-  // The cloud has no separate Cowork kind to check it against.
   if (params.requireKind !== undefined) throw notServed(['requireKind']);
-  // The REST route's own validation, so both surfaces accept the same values.
   const parsed = parseWorkspaceSettingsPatch(
     sent({ name, color, hostModeEnabled, hostPorts, egressAllowedHosts }),
   );
@@ -656,13 +576,10 @@ export async function updateWebCoreWorkspace(
         parsed.patch,
         expectedRevision,
       );
-      // As the REST update answers, without the project's chat rows, which
-      // would also grow the replay record (CAN-6111).
       const { chats: _chats, ...workspace } = await deps.readWorkspace(
         session,
         params.workspaceId,
       );
-      // The save landed; a best-effort side effect did not (REG-2859).
       return saved?.warnings === undefined
         ? workspace
         : { ...workspace, warnings: [...saved.warnings] };
@@ -670,11 +587,6 @@ export async function updateWebCoreWorkspace(
   );
 }
 
-/**
- * The REST save's description, default model and start page (CAN-6114). The
- * cloud has no separate Cowork kind for them, so every cloud project is
- * served. A full settings save is this call and `core.workspace.update`.
- */
 export async function updateWebCoreCoworkSettings(
   session: WebCoreSession,
   params: CoreWorkspaceCoworkUpdateParams,
@@ -690,13 +602,11 @@ export async function updateWebCoreCoworkSettings(
   const unserved = Object.keys(rest);
   if (unserved.length > 0) throw unsupported(unserved);
   if (deletionRetentionDays !== undefined) {
-    // Revision 2 (CAN-6093): the cloud Trash retention REST's PATCH saves.
     if (params.revision === undefined)
       throw refuse(
         'invalid_argument',
         'deletionRetentionDays is revision 2 of this operation.',
       );
-    // REST's trash gate on the same field.
     if (session.user.isAnonymous)
       throw refuse('unauthenticated', 'Log in to change Trash retention.');
   }
@@ -736,10 +646,8 @@ export async function updateWebCoreCoworkSettings(
         parsed.patch,
         expectedRevision,
       );
-      // Any save retries a host-port sync that failed before (REG-2859).
       const result: CoreWorkspaceCoworkUpdateResult = {
         workspaceId: params.workspaceId,
-        // Revision 2: the stored settings, as the PATCH answers `workspace`.
         ...(params.revision === undefined || saved?.settings === undefined
           ? {}
           : {
@@ -755,10 +663,6 @@ export async function updateWebCoreCoworkSettings(
   );
 }
 
-/**
- * A settings refusal inside `core.workspace.instructions.update`'s error
- * schema: none of the `core.workspace` codes, and a query's retry.
- */
 function instructionsRefusal(error: WebCoreError): WebCoreError {
   const payload: CanopyErrorPayload = { ...error.payload };
   delete payload.code;
@@ -784,7 +688,6 @@ export async function updateWebCoreInstructions(
     defaultAgentInstructions: params.content,
   });
   if (!parsed.ok) throw refuse('invalid_argument', parsed.error);
-  // Inherent: the same content converges, so no key is taken.
   const saved = await saveSettings(
     deps,
     session,
@@ -794,8 +697,6 @@ export async function updateWebCoreInstructions(
   ).catch((error: unknown) => {
     throw error instanceof WebCoreError ? instructionsRefusal(error) : error;
   });
-  // Any save retries a host-port sync that failed before (REG-2859); only a
-  // revision 2 caller reads its warning, as the revision 1 result is closed.
   return params.revision === undefined || saved?.warnings === undefined
     ? {}
     : { warnings: [...saved.warnings] };
@@ -805,11 +706,6 @@ const PLUGINS_ERROR =
   CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS['core.workspace.plugins.update']
     .error;
 
-/**
- * A settings refusal inside `core.workspace.plugins.update`'s error schema: a
- * code it does not declare (a running combine's `invalidState`) is dropped,
- * keeping the refusal's details and retry.
- */
 function pluginsRefusal(error: WebCoreError): WebCoreError {
   if (PLUGINS_ERROR.safeParse(error.payload).success) return error;
   const payload: CanopyErrorPayload = { ...error.payload };
@@ -817,12 +713,6 @@ function pluginsRefusal(error: WebCoreError): WebCoreError {
   return new WebCoreError(payload);
 }
 
-/**
- * The guarded account add (CAN-8460 Use here) for a cloud workspace: keyed,
- * with the owner, the guard and the write under the workspace lock. A cloud
- * workspace belongs to an organization without being one of its tracked
- * projects, so an expected project is not served here.
- */
 async function addWebCoreMcpAccount(
   session: WebCoreSession,
   params: CoreWorkspacePluginsUpdateParams,
@@ -838,8 +728,6 @@ async function addWebCoreMcpAccount(
     throw notServed(['expectedOwner.projectId']);
   if (session.user.isAnonymous)
     throw refuse('unauthenticated', 'Sign in to turn on your account here.');
-  // The write and its receipt commit in one transaction: a retry after a
-  // lost reply replays the outcome, never the write.
   return deps.withTransactionalIdempotency(
     session,
     {
@@ -884,8 +772,6 @@ async function addWebCoreMcpAccount(
           throw refuse('failed_precondition', error.message, {
             details: { reason: 'defaults_limit' },
           });
-        // A chat kept changing while the write pinned its selection: nothing
-        // changed, and a retry clears it.
         if (error instanceof CloudWorkspaceDefaultsConflictError)
           throw refuse('conflict', error.message, {
             details: { reason: 'cloud_refused', cloudCode: error.code },
@@ -900,13 +786,7 @@ async function addWebCoreMcpAccount(
       };
     },
     undefined,
-    // Checked for a new claim only, so a retry after a lost reply replays its
-    // outcome even if the catalog changed since. Checked before the
-    // transaction: a catalog cache miss reads the database, which must not
-    // wait on the connection the transaction holds.
     async () => {
-      // Cloud chats load no account connection before its rollout reaches
-      // the caller, so the add would save one they skip.
       if (!(await deps.accountConnectionsAvailable(session)))
         throw refuse(
           'failed_precondition',
@@ -937,10 +817,7 @@ export async function updateWebCorePlugins(
   const { change } = params;
   if (change.kind === 'addMcpAccount')
     return addWebCoreMcpAccount(session, params, change, deps);
-  // REST saves only the defaults; the recommended picks are no REST save.
   if (change.kind !== 'setDefaults') throw unsupported([change.kind]);
-  // REST guards a defaults save by the defaults' own revision only: its
-  // service refuses a project revision beside one.
   if (params.expectedRevision !== undefined)
     throw notServed(['expectedRevision']);
   const parsed = parseWorkspaceSettingsPatch(
@@ -970,7 +847,6 @@ export async function updateWebCorePlugins(
             throw error instanceof WebCoreError ? pluginsRefusal(error) : error;
           },
         ));
-      // Never the project revision: REST's service refuses it beside a defaults save.
       const saved = await saveSettings(
         deps,
         session,
@@ -992,10 +868,6 @@ export async function updateWebCorePlugins(
   );
 }
 
-/**
- * A patch refused with the desktop's reason (`invalid-patch`, CAN-9498). The
- * cloud's code stays, since the page's copy reads it.
- */
 function invalidPatch(message: string, cloudCode?: string): WebCoreError {
   return refuse('invalid_argument', message, {
     details: {
@@ -1005,12 +877,10 @@ function invalidPatch(message: string, cloudCode?: string): WebCoreError {
   });
 }
 
-/** The cloud metadata patch for a catalog worktree patch; throws refusals. */
 function worktreePatch(
   params: CoreWorktreeUpdateParams,
 ): CloudWorktreeUpdatePatch {
   const { targetId, ...fields } = params.patch;
-  // As the desktop answers it (A5): a null target is dropped.
   if (targetId !== undefined && targetId !== null)
     throw refuse(
       'capability_unavailable',
@@ -1024,15 +894,12 @@ function worktreePatch(
   const unserved = Object.keys(rest);
   if (unserved.length > 0) throw unsupported(unserved);
   const repoBases = Object.entries(trackedRepoBaseBranches ?? {});
-  // One base per call, as the cloud write takes it and every web caller sends.
   if (repoBases.length > (trackedBaseBranch === undefined ? 1 : 0))
     throw unsupported(['more than one base branch at once']);
   const [repoBase] = repoBases;
   const base = repoBase === undefined ? trackedBaseBranch : repoBase[1];
-  // Every cloud worktree compares against a base; none can be cleared.
   if (base === null) throw unsupported(['a cleared base branch']);
   return {
-    // The catalog clears a label with null or an empty one.
     ...(label === undefined
       ? {}
       : { label: label === null || label.trim() === '' ? null : label }),
@@ -1050,7 +917,6 @@ export async function updateWebCoreWorktree(
 ): Promise<CoreWorktreeCommandResult> {
   refuseUnservedWorktreeParams(session, params);
   const patch = worktreePatch(params);
-  // The dropped null target is not part of the key's request, as on desktop.
   const { targetId, ...served } = params.patch;
   const request: CoreWorktreeUpdateParams =
     targetId === null ? { ...params, patch: served } : params;
@@ -1063,8 +929,6 @@ export async function updateWebCoreWorktree(
     },
     request,
     async () => {
-      // trackedBaseBranch (or the root alias) is the root's: name it by its
-      // row id, which the store matches for any repository count.
       const root =
         patch.baseBranch !== undefined &&
         (patch.repoId === undefined || patch.repoId === WORKSPACE_ROOT_REPO_ID)
@@ -1082,8 +946,6 @@ export async function updateWebCoreWorktree(
             error.code === 'cloud-worktree-branch-invalid')
         )
           throw invalidPatch(error.message, error.code);
-        // The store answers a repository the worktree lacks as a missing
-        // worktree; a worktree that still reads back lacks the repository.
         if (
           error instanceof CloudNotFoundError &&
           root === undefined &&
@@ -1110,14 +972,6 @@ type ArchiveLifecycleParams = Pick<
   | 'expectedArchiveAttempt'
 >;
 
-/**
- * An archive with a lifecycle param (CAN-6110): the lifecycle route's body
- * over its service, refused and answered as that route answers it. The
- * body's revision is the lifecycle revision the read carries; the service's
- * locked writers check this operation's aggregate revision, as a plain
- * archive's do, and a stale one is refused as a plain archive refuses it. A
- * choice is fenced by its archive attempt alone, as the route's is.
- */
 async function archiveThroughLifecycleRoute(
   session: WebCoreSession,
   params: CoreWorktreeArchiveParams,
@@ -1151,7 +1005,6 @@ async function archiveThroughLifecycleRoute(
       false,
     );
   };
-  // Parsed, and a wake's consent proven, before any read, as the route does.
   if (cloudWorktreeLifecycleActionWakes(await action(params.expectedRevision)))
     requireWakeProof(session);
   const before = await readWorktreeOrNotFound(deps, session, params.worktreeId);
@@ -1196,15 +1049,11 @@ export async function archiveWebCoreWorktree(
   };
   if (Object.values(lifecycle).some((value) => value !== undefined))
     return archiveThroughLifecycleRoute(session, params, lifecycle, deps);
-  // The lifecycle revision the services check alongside the aggregate one.
   const before = await readWorktreeOrNotFound(deps, session, params.worktreeId);
   const revisions = {
     expectedRevision: before.summary.lifecycleRevision,
     expectedAggregateRevision: params.expectedRevision,
   };
-  // Only a running worktree archives through the job, as the REST lifecycle
-  // action decides; one already stopped (restored but never woken) takes the
-  // lifecycle change, which the job would refuse.
   const throughJob =
     params.archived &&
     before.summary.lifecycle === 'active' &&
@@ -1221,7 +1070,6 @@ export async function archiveWebCoreWorktree(
         }),
   );
   const after = await readWorktreeOrNotFound(deps, session, params.worktreeId);
-  // Still running after an archive: another client cancelled it.
   if (
     throughJob &&
     after.summary.state === 'READY' &&

@@ -1,22 +1,3 @@
-// The S3-compatible backend (CAN-7960): AWS S3, MinIO, Cloudflare R2 and
-// other stores that speak the S3 API. One bucket holds every logical store
-// under a key prefix (`private/`, `public/`, `shared-containers/`,
-// `transcripts/`); keys this backend returns never carry that prefix.
-//
-// Uploads and downloads go through the server relay (`transfer-token.ts`),
-// so the store needs no public access, no CORS and no presigner.
-//
-// - `version` is the ETag exactly as S3 returns it (quotes included). A
-//   re-PUT of identical bytes can keep the same ETag; callers compare
-//   versions only to detect changed content, so that is harmless.
-// - Single-request PutObject and CopyObject cap at 5 GiB. The largest objects
-//   the app writes (25 MiB artifacts, 64 MiB transcript archives) are far
-//   below that, so neither multipart upload nor multipart copy is used.
-// - Create-only writes rely on `If-None-Match: *`, which some S3-compatible
-//   stores ignore. A probe checks once per settings tuple before the first
-//   create-only write and refuses create-only writes on a store that ignores
-//   it, rather than silently overwriting.
-
 import { randomUUID } from 'node:crypto';
 import { createReadStream as createFileReadStream } from 'node:fs';
 import { mkdtemp, open, rm, stat, type FileHandle } from 'node:fs/promises';
@@ -59,18 +40,14 @@ import {
   createRelayUploadTarget,
 } from '../transfer-token';
 
-/** Where the conditional-write probe writes: outside every store prefix. */
 export const S3_PROBE_PREFIX = '.canopy-probe/';
 
 interface S3Context {
   readonly client: S3Client;
   readonly bucket: string;
-  /** Identifies the settings tuple for the client and probe caches. */
   readonly cacheKey: string;
 }
 
-// Keyed by the exact settings tuple, so a changed environment (and every test
-// that changes it between cases) gets its own client and its own probe.
 const clients = new Map<string, S3Client>();
 const conditionalWriteProbes = new Map<string, Promise<boolean>>();
 
@@ -109,11 +86,8 @@ function resolveContext(env: EnvSource): S3Context {
         ? {}
         : { endpoint: settings.endpoint }),
       forcePathStyle: settings.forcePathStyle,
-      // Always explicit, so ambient AWS_* credentials and profiles are never
-      // used, and AWS_ENDPOINT_URL* cannot redirect requests elsewhere.
       credentials: { accessKeyId, secretAccessKey },
       ignoreConfiguredEndpointUrls: true,
-      // Many S3-compatible stores reject the SDK's default CRC checksums.
       requestChecksumCalculation: 'WHEN_REQUIRED',
       responseChecksumValidation: 'WHEN_REQUIRED',
     };
@@ -127,18 +101,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** An SDK service error carries `$metadata`; network errors do not. */
 function isSdkServiceError(
   error: unknown,
 ): error is Error & { $metadata: Record<string, unknown> } {
   return error instanceof Error && isRecord(Reflect.get(error, '$metadata'));
 }
 
-/**
- * The port's error shape for an SDK error: 404 and 412 keep their status,
- * anything else is an I/O failure with no status. Messages carry only the
- * error name and HTTP status, never request details or credentials.
- */
 export function toObjectStoreError(error: unknown): Error {
   if (error instanceof ObjectStoreError) return error;
   if (!isSdkServiceError(error)) {
@@ -147,7 +115,6 @@ export function toObjectStoreError(error: unknown): Error {
       : new ObjectStoreError('S3 request failed.', { cause: error });
   }
   const status = error.$metadata.httpStatusCode;
-  // A missing bucket is a configuration failure, not a missing object.
   if (error.name === 'NoSuchBucket') {
     return new ObjectStoreError('The configured S3 bucket does not exist.', {
       cause: error,
@@ -169,7 +136,6 @@ export function toObjectStoreError(error: unknown): Error {
   });
 }
 
-/** Await an SDK call and map its failure to the port's error shape. */
 async function call<T>(request: Promise<T>): Promise<T> {
   try {
     return await request;
@@ -178,11 +144,6 @@ async function call<T>(request: Promise<T>): Promise<T> {
   }
 }
 
-/**
- * Writes a unique key under {@link S3_PROBE_PREFIX} twice with
- * `If-None-Match: *`. True when the second write is refused with 412.
- * Any other failure rejects, so a transient error is retried next time.
- */
 async function probeConditionalWrites(context: S3Context): Promise<boolean> {
   const key = `${S3_PROBE_PREFIX}${randomUUID()}`;
   const write = (): Promise<unknown> =>
@@ -211,13 +172,11 @@ async function probeConditionalWrites(context: S3Context): Promise<boolean> {
   }
 }
 
-/** Throws a configuration error when the store ignores `If-None-Match`. */
 async function assertConditionalWrites(context: S3Context): Promise<void> {
   let pending = conditionalWriteProbes.get(context.cacheKey);
   if (pending === undefined) {
     pending = probeConditionalWrites(context);
     conditionalWriteProbes.set(context.cacheKey, pending);
-    // Only a definite outcome is cached; a failed probe runs again.
     const probe = pending;
     void probe.catch(() => {
       if (conditionalWriteProbes.get(context.cacheKey) === probe) {
@@ -233,7 +192,6 @@ async function assertConditionalWrites(context: S3Context): Promise<void> {
   }
 }
 
-/** The response body as a stream; an absent body is empty. */
 function bodyStream(body: unknown): Readable {
   if (body === undefined) return Readable.from([]);
   if (body instanceof Readable) return body;
@@ -241,16 +199,9 @@ function bodyStream(body: unknown): Readable {
 }
 
 function compareKeys(a: ObjectListing, b: ObjectListing): number {
-  // Byte order of the UTF-8 keys, as GCS and S3 list.
   return Buffer.compare(Buffer.from(a.key), Buffer.from(b.key));
 }
 
-/**
- * A writable that spools to a temp file, then stores it with one PutObject in
- * `final`, so `finish` means stored. S3 needs the length up front, which a
- * stream of unknown length cannot give. The temp directory is removed on
- * success, failure and destroy.
- */
 async function spoolingWriteStream(
   store: (path: string, sizeBytes: number) => Promise<void>,
 ): Promise<Writable> {
@@ -323,9 +274,7 @@ export function openObjectStore(
   store: ObjectStoreName,
   env: EnvSource,
 ): ObjectStore {
-  // Resolved per operation, so URL helpers work without S3 settings.
   const context = (): S3Context => resolveContext(env);
-  /** The bucket key for `key` in `inStore`, validated before any I/O. */
   const objectKey = (key: string, inStore: ObjectStoreName = store): string => {
     assertValidObjectKey(key);
     return `${inStore}/${key}`;
@@ -341,7 +290,6 @@ export function openObjectStore(
     return bodyStream(output.Body);
   }
 
-  /** Whether `fullKey` exists with ETag `version`. */
   async function hasVersion(
     { client, bucket }: S3Context,
     fullKey: string,
@@ -391,7 +339,6 @@ export function openObjectStore(
     },
 
     async createReadStream(key) {
-      // `validate` is GCS download validation; a no-op here.
       return getBody(key);
     },
 
@@ -439,7 +386,6 @@ export function openObjectStore(
       const { client, bucket } = context();
       const listings: ObjectListing[] = [];
       let continuationToken: string | undefined;
-      // One response holds at most 1,000 keys; follow every page.
       do {
         const page = await call(
           client.send(
@@ -493,8 +439,6 @@ export function openObjectStore(
           ),
         );
       } catch (error) {
-        // A missing key is success. With If-Match on a missing object a
-        // store may answer 404 (success) or 412 (a precondition failure).
         if (isNotFound(error)) return;
         throw error;
       }
@@ -506,13 +450,11 @@ export function openObjectStore(
       const resolved = context();
       if (options.ifAbsent === true) await assertConditionalWrites(resolved);
       try {
-        // Same-bucket copy; S3 gives the copy a new ETag and timestamps.
         await call(
           resolved.client.send(
             new CopyObjectCommand({
               Bucket: resolved.bucket,
               Key: destinationKey,
-              // The header must be URL-encoded; keep the `/` separators.
               CopySource: `${encodeURIComponent(resolved.bucket)}/${encodeKeyPath(sourceKey)}`,
               MetadataDirective: 'COPY',
               ...(options.sourceVersion === undefined
@@ -523,14 +465,6 @@ export function openObjectStore(
           ),
         );
       } catch (error) {
-        // S3 answers 412 both for a failed `CopySourceIfMatch` and for an
-        // existing destination under `If-None-Match`. The port reports a
-        // source version mismatch as 404 and an existing destination as 412,
-        // so a 412 with a source version is disambiguated by reading the
-        // source: if it is gone or its ETag differs, the source condition
-        // failed (404); otherwise the destination exists (412). If the source
-        // changes between the copy and this read, the answer may name the
-        // wrong condition, but the copy was refused either way.
         if (
           options.sourceVersion !== undefined &&
           isPreconditionFailure(error) &&

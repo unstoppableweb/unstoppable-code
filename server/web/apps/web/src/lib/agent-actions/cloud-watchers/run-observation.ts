@@ -1,10 +1,3 @@
-// ---------------------------------------------------------------------------
-// A pipeline watcher's look at its cloud runs (CAN-6339, plan CP-41; pauses
-// and later runs CAN-6391, plan CP-49), read through
-// `worker.pipeline.execution.get` and `.list` as the watcher's owner, so the
-// run owner policy applies on every look as it does to any read.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   lookAtLaterCloudRuns,
@@ -28,11 +21,6 @@ import { reportedPauseEntry } from './service';
 
 const logger = loggerFor('agent-actions/cloud-watchers');
 
-/**
- * What a look learned for the watcher to keep: the live runs a look at
- * later runs found (`tracked`), and the reported pauses of the runs it saw
- * (`reported`), with the pause it fires on, recorded as it fires.
- */
 export interface RunWatchProgress {
   readonly tracked?: readonly string[];
   readonly reported?: readonly string[];
@@ -44,16 +32,13 @@ export type RunObservation =
       readonly event: CloudPipelineWatcherFiredEvent;
     } & RunWatchProgress)
   | ({ readonly kind: 'wait' } & RunWatchProgress)
-  /** The run ended with a status the watcher does not watch for. */
   | { readonly kind: 'unwatched' }
   | { readonly kind: 'unavailable' };
 
-/** What the observation reads of a claimed run watcher. */
 export interface RunWatcherClaim {
   readonly externalId: string;
   readonly ownerUserId: number;
   readonly destinationChatExternalId: string;
-  /** The destination chat's project and task, whose runs a watcher follows. */
   readonly workspaceExternalId: string;
   readonly targetWorktreeExternalId: string | null;
   readonly targetOperationId: string | null;
@@ -64,10 +49,6 @@ export interface RunWatcherClaim {
   readonly trackedRunIds: readonly string[];
 }
 
-/**
- * The owner's web core session, as the destination chat's agent, and the
- * owner the chat's project runs as.
- */
 async function ownerSession(
   claim: RunWatcherClaim,
 ): Promise<{ readonly session: WebCoreSession; readonly runOwner: string }> {
@@ -83,7 +64,6 @@ async function ownerSession(
   const key = chat?.catalogBrand?.key;
   const brand =
     (key === undefined ? null : resolveBrandById(key)) ?? getDefaultBrand();
-  // Loaded lazily: the web core's handlers load the whole server graph.
   const [{ webAgentCoreSessionFor }, { projectRunOwner }] = await Promise.all([
     import('../agent-core-session'),
     import('../web-pipelines-port'),
@@ -102,11 +82,6 @@ async function ownerSession(
   };
 }
 
-/**
- * The owner's reach into the runs its destination chat's task started: the
- * runs of its project's owner whose agent initiator names that project and
- * task, as a cloud chat's execution actions reach them.
- */
 async function ownerAccess(claim: RunWatcherClaim): Promise<CloudRunAccess> {
   const [{ session, runOwner }, { callWebCoreOperation }] = await Promise.all([
     ownerSession(claim),
@@ -117,7 +92,6 @@ async function ownerAccess(claim: RunWatcherClaim): Promise<CloudRunAccess> {
       callWebCoreOperation(session, method, params, result),
     payloadOf: (error) =>
       error instanceof WebCoreError ? error.payload : null,
-    // A later-runs look pages only the runs this project could start.
     owner: runOwner,
     reaches: (view) => {
       const initiator = view.detail?.initiation.initiator;
@@ -132,7 +106,6 @@ async function ownerAccess(claim: RunWatcherClaim): Promise<CloudRunAccess> {
   };
 }
 
-/** The run as its owner reads it, or null when that read is refused. */
 async function readRun(
   access: CloudRunAccess,
   operationId: string,
@@ -154,7 +127,6 @@ async function readRun(
   }
 }
 
-/** The watcher's filter: its statuses, and the pauses it already reported. */
 function watchFilter(claim: RunWatcherClaim): CloudRunWatchFilter {
   const reported = new Set(claim.reportedPauseKeys);
   return {
@@ -168,14 +140,8 @@ function watchFilter(claim: RunWatcherClaim): CloudRunWatchFilter {
   };
 }
 
-/** The runs whose latest reported pause a watcher keeps, at most. */
 const REPORTED_PAUSES_KEPT = 256;
 
-/**
- * The reported pauses to keep after a look: those of the runs it saw, so a
- * run still in view never loses its entry to other runs' pauses, and the
- * pause it fires on in place of its run's earlier one.
- */
 function reportedAfter(
   claim: RunWatcherClaim,
   inView: readonly string[],
@@ -196,7 +162,6 @@ function reportedAfter(
   ].slice(-REPORTED_PAUSES_KEPT);
 }
 
-/** A look that found something to report, as the event the watcher fires. */
 function firedEvent(
   look: Extract<CloudRunWatchLook, { kind: 'paused' | 'ended' }>,
   now: Date,
@@ -226,18 +191,6 @@ function firedEvent(
   };
 }
 
-/**
- * The watcher's runs' state: `fire` when a run paused in a way the watcher
- * has not reported, when a run ended with a watched status, or once a
- * watched run can no longer be read by its owner (`unavailable` in the
- * event); `unwatched` when the watched run ended with another status;
- * `wait` otherwise; `unavailable` (look again later) when the read failed
- * for any other reason, such as the rollout flag being off.
- *
- * A watcher without a run follows the runs its chat's task started since it
- * was armed: a run that ended with an unwatched status is passed over, and
- * the watcher waits for another.
- */
 export async function observeCloudRun(
   claim: RunWatcherClaim,
   now: Date,

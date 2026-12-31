@@ -43,10 +43,6 @@ function withState(
   return { ...state, backgroundWork: next };
 }
 
-/**
- * Background work from a fresh snapshot. Core reports the capabilities only
- * on snapshots, and omits the report while no background task is live.
- */
 export function withSnapshotBackgroundWork(
   state: ConversationV2State,
   snapshot: ConversationSnapshot,
@@ -59,10 +55,6 @@ export function withSnapshotBackgroundWork(
   });
 }
 
-/**
- * Background work after a change: a report replaces the last one, null ends
- * it, and a change without one keeps it.
- */
 export function withChangedBackgroundWork(
   state: ConversationV2State,
   event: ConversationChangedEvent,
@@ -75,12 +67,6 @@ export function withChangedBackgroundWork(
   });
 }
 
-/**
- * Whether the state shows a chat's agent work as the web core thread reported
- * it (CAN-6746). Background work is read as a snapshot's is, so a report the
- * store cannot fully read matches what it shows instead of reading again on
- * every batch; an unreported value reads as none.
- */
 export function showsAgentWork(
   state: Pick<ConversationV2State, 'wakeParked' | 'backgroundWork'>,
   work: CloudChatAgentWork,

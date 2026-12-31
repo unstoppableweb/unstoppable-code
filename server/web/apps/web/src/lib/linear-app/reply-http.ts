@@ -1,14 +1,3 @@
-// ---------------------------------------------------------------------------
-// `POST /api/v1/linear/replies` (CAN-10221, S6c-1): a member's computer
-// posts a Bot's answer to a Linear trigger back as one comment by the app
-// (`reply.ts`). Authenticated by a desktop's own key (`OAUTH_DESKTOP`) only,
-// as messaging desktop setup authenticates; any other key, and a guest,
-// service or inactive account, is refused. Not
-// found unless Bot triggers are on for the account and this deployment has
-// the Linear app. An agent never calls it (agent-actions `not-agent`): the
-// computer's own trigger delivery does.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   BotTriggerReplyRequestSchema,
@@ -30,10 +19,8 @@ import { postLinearReply, type LinearReplyDeps } from './reply';
 
 const NO_STORE = { 'cache-control': 'private, no-store' } as const;
 
-/** A 10,000-character text in UTF-8, with the envelope around it. */
 const MAX_BODY_BYTES = 48 * 1024;
 
-/** The most reply calls one account makes per minute (per process). */
 export const LINEAR_REPLY_CALLS_PER_MINUTE = 30;
 
 async function loadPrisma(): Promise<typeof import('@/lib/prisma').prisma> {
@@ -67,8 +54,6 @@ const PRISMA_REPLY_DEPS: LinearReplyDeps = {
       select: { id: true },
     })) !== null,
   token: (organizationId) => getLinearAppToken(organizationId),
-  // The picture the route serves for the pair, drawn here first so a URL
-  // goes out only for one that draws.
   iconUrl: async (icon) => {
     const origin = linearAppWebOrigin();
     if (origin === null) return null;
@@ -78,10 +63,6 @@ const PRISMA_REPLY_DEPS: LinearReplyDeps = {
   fetch: (input, init) => fetch(input, init),
 };
 
-/**
- * A per-account backstop on reply calls, in this process (pod) only: a cost
- * bound, not a security control.
- */
 export function createLinearReplyRateLimit(
   now: () => number = Date.now,
 ): (userId: number) => boolean {
@@ -96,7 +77,6 @@ export function createLinearReplyRateLimit(
       return false;
     }
     calls.set(userId, [...recent, at]);
-    // Accounts with no recent call are forgotten, so the map stays small.
     if (calls.size > 10_000)
       for (const [key, times] of calls)
         if (times.every((time) => at - time >= 60_000)) calls.delete(key);

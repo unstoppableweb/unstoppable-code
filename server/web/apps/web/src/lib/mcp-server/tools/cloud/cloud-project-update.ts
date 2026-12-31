@@ -147,7 +147,6 @@ export async function prepareCloudProjectUpdate(
   }
 }
 
-/** Reports a confirmed update as applied only when the saved settings already match it; never writes. */
 export async function reconcileCloudProjectUpdate(
   input: ProjectUpdateInput,
   context: ServerAuthorizedToolContext,

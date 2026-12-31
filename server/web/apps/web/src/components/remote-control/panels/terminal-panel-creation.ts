@@ -5,7 +5,6 @@ import {
 import { requestTerminalSpawn } from '@canopy/ui-app/terminal-core';
 import { cloudTerminalScopeFor } from './terminal-panel-activation';
 
-/** Keep one placeholder per layout family until the mounted pane binds a session. */
 export function createCloudTerminalPanel(
   worktreeKey: string,
   groupId?: string,

@@ -13,26 +13,11 @@ import {
   type CloudTerminalPopoverInput,
 } from '@/lib/canopy-client/sidebar-projection';
 
-/**
- * The sidebar's `getTerminalPopoverRows` / `subscribeTerminalPopoverRows`
- * pair. An open popover reads `read` as an external-store snapshot, so it
- * returns the same array until a row's rows change by value.
- */
 export interface TerminalPopoverRowsQuery {
-  /**
-   * A cloud task's rows come from the shared terminal stores (activity entries
-   * plus the terminal layout/name snapshot); a Remote Control row's from the
-   * desktop's `terminalSessions` in `state`.
-   */
   readonly read: (
     state: RemoteControlSessionShellState,
     worktreeLocalId: string,
   ) => TerminalPopoverRow[];
-  /**
-   * Notifies a cloud task's open popover on every activity and terminal
-   * layout/name change, which can move its rows while the task's aggregate
-   * badge stays the same. Remote Control rows change only with `state`.
-   */
   readonly subscribe: (
     worktreeLocalId: string,
     onChange: () => void,
@@ -42,7 +27,6 @@ export interface TerminalPopoverRowsQuery {
 const NO_GROUPS: TerminalRowLabelSources['groups'] = [];
 const NO_ORDINALS: TerminalRowLabelSources['groupOrdinals'] = {};
 
-/** A task's popover inputs. Session output and scrollback are never read. */
 function cloudTerminalPopoverInput(
   worktreeKey: string,
 ): CloudTerminalPopoverInput {
@@ -81,8 +65,6 @@ function sameRows(
 }
 
 export function createTerminalPopoverRowsQuery(): TerminalPopoverRowsQuery {
-  // The last rows handed out per sidebar row, so an unchanged read returns
-  // the same array.
   const lastRows = new Map<string, TerminalPopoverRow[]>();
   return {
     read: (state, worktreeLocalId): TerminalPopoverRow[] => {

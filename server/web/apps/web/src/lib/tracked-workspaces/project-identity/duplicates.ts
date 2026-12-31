@@ -13,16 +13,6 @@ import { recordProjectLifecycleEvent } from './lifecycle-events';
 import { moveProjectMemory } from './memory-hook';
 import { repositoryFingerprint } from './repositories';
 
-/*
- * One cloud project per Personal project (CAN-5189, contract section 21.6).
- * Every device used to register its own Personal row for the same checkout,
- * under its own random `personalCatalogId`. Rows that turn out to be the same
- * project are merged: the oldest keeps its ID, the others become redirects to
- * it, and their device bindings move over. Only single-repository Code
- * projects merge on their own (D7); a multi-repository project joins another
- * only when its user links it.
- */
-
 const LIVE_INSTANCE_STATES = ['CLAIMED', 'READY'] as const;
 const REDIRECT_HOPS_MAX = 8;
 
@@ -31,10 +21,6 @@ interface ProjectRef {
   externalId: string;
 }
 
-/**
- * Where a project ID leads: itself, or the end of its redirect chain. Null
- * when the chain loops or runs too long.
- */
 export async function resolveRedirect(
   tx: Prisma.TransactionClient,
   trackedWorkspaceId: number,
@@ -56,13 +42,6 @@ export async function resolveRedirect(
   return null;
 }
 
-/**
- * Throw the redirect when `projectExternalId` names one of the caller's own
- * Personal projects that now leads elsewhere: a merged duplicate (deleted,
- * so no access check would find it) or a project moved into an organization.
- * Any other ID is left to the caller's own not-found answer, so another
- * account's alias stays indistinguishable from an unknown ID.
- */
 export async function refuseOwnPersonalRedirect(
   tx: Prisma.TransactionClient,
   actor: { id: number },
@@ -84,7 +63,6 @@ export async function refuseOwnPersonalRedirect(
     throw new ProjectRedirectedError(target.externalId);
 }
 
-/** One local checkout: an account's device installation and workspace. */
 export interface CheckoutIdentity {
   actorUserId: number;
   deviceId: string;
@@ -92,10 +70,6 @@ export interface CheckoutIdentity {
   localWorkspaceId: string;
 }
 
-/**
- * Two different checkouts of one device installation. One cloud project
- * holds one binding per installation, so they need two projects.
- */
 function otherCheckoutOnInstallation(
   left: CheckoutIdentity,
   right: CheckoutIdentity,
@@ -108,10 +82,6 @@ function otherCheckoutOnInstallation(
   );
 }
 
-/**
- * Whether another checkout of `checkout`'s installation holds a live binding
- * of the project, so this checkout could not claim it.
- */
 export async function heldByAnotherCheckout(
   tx: Prisma.TransactionClient,
   trackedWorkspaceId: number,
@@ -131,7 +101,6 @@ export async function heldByAnotherCheckout(
   return held !== null;
 }
 
-/** Each project's live bindings, as checkouts. */
 async function liveCheckouts(
   tx: Prisma.TransactionClient,
   trackedWorkspaceIds: readonly number[],
@@ -162,11 +131,6 @@ interface RepositorySelection {
   dismissed: string[];
 }
 
-/**
- * Maps repository IDs a device chose on `from` to `target`'s repository
- * with the same identity (provider ID, else remote key), and `target`'s own
- * live IDs to themselves. An ID with no live counterpart is dropped.
- */
 async function selectionTranslator(
   tx: Prisma.TransactionClient,
   from: number,
@@ -208,11 +172,6 @@ async function selectionTranslator(
   });
 }
 
-/**
- * One installation's selection when its live binding replaces the target's
- * released row for it: the union of both, where the live binding's own
- * choice wins a conflict (contract section 21.6, keep the newest).
- */
 function mergeSelections(
   live: RepositorySelection,
   released: RepositorySelection,
@@ -244,11 +203,6 @@ type MovingInstance = Prisma.WorkspaceInstanceGetPayload<{
   select: typeof MOVING_INSTANCE_SELECT;
 }>;
 
-/**
- * What a merge does with one of the duplicate's bindings: move it to the
- * target (with a lent binding's released key re-derived for the target),
- * let it replace the target's binding for its installation, or leave it.
- */
 type InstanceMove =
   | { kind: 'move'; instance: MovingInstance; localWorkspaceId: string | null }
   | {
@@ -274,7 +228,6 @@ function sameInstallation(
   );
 }
 
-/** Whether another binding of the installation already has `key`. */
 async function keyTaken(
   tx: Prisma.TransactionClient,
   instance: MovingInstance,
@@ -295,16 +248,6 @@ async function keyTaken(
   return holder !== null && holder.id !== except;
 }
 
-/**
- * How `from`'s bindings move to `target`, or null when moving them would
- * leave a checkout nothing to come back to. A binding holds a checkout while
- * it is live, or while a live claim holds the checkout it lent (the claim may
- * hand it back, and the released key finds the binding). One project holds
- * one binding per installation, so two checkouts of one installation that
- * each have a binding cannot both move into it. A lent binding is re-keyed
- * for `target`, and when it replaces `target`'s binding for its installation
- * it does so as a live one would.
- */
 async function planInstanceMoves(
   tx: Prisma.TransactionClient,
   from: number,
@@ -337,9 +280,6 @@ async function planInstanceMoves(
     }
     const held = checkoutOf(into);
     if (checkout === null || held === checkout) {
-      // A live binding still takes the target's lent binding of its own
-      // checkout; a binding that holds nothing, or that the target already
-      // holds, stays with the duplicate.
       if (checkout !== null && isLive(instance) && !isLive(into))
         moves.push({
           kind: 'replace',
@@ -363,13 +303,6 @@ async function planInstanceMoves(
   return moves;
 }
 
-/**
- * Apply `moves` from `from` to `target`, each moved binding's repository
- * selection re-keyed to `target`'s repositories. A binding that replaces the
- * target's binding for its installation unites both selections, its own
- * choice winning (contract section 21.6, keep the newest), and the
- * duplicate's row is released.
- */
 async function applyInstanceMoves(
   tx: Prisma.TransactionClient,
   moves: readonly InstanceMove[],
@@ -446,13 +379,6 @@ async function applyInstanceMoves(
   }
 }
 
-/**
- * Make `duplicate` a redirect to `canonical`: it is deleted, every ID that
- * redirected to it now redirects to `canonical`, its bindings move over, the
- * owner's memory scope follows (D20), and its devices get `merged_duplicate`.
- * Refused (false, nothing changed) when its bindings cannot all move without
- * leaving a checkout nothing to come back to.
- */
 export async function mergePersonalProject(
   tx: Prisma.TransactionClient,
   input: {
@@ -497,7 +423,6 @@ interface MergeCandidate extends ProjectRef {
   repositories: RepoFingerprint[];
 }
 
-/** The candidates' live repository fingerprints, provider IDs included. */
 async function withRepositories(
   tx: Prisma.TransactionClient,
   projects: readonly ProjectRef[],
@@ -526,11 +451,6 @@ async function withRepositories(
   }));
 }
 
-/**
- * Whether two repository lists name the same repositories, by the identity
- * matching uses (`isSameRepository`): a provider ID, when both have one,
- * decides; a remote key alone can be reused by another repository.
- */
 export function sameRepositorySet(
   left: readonly RepoFingerprint[],
   right: readonly RepoFingerprint[],
@@ -551,19 +471,6 @@ function sameRepositories(
   return left.length > 0 && sameRepositorySet(left, right);
 }
 
-/**
- * Merge the user's live single-repository Code projects that share
- * `fingerprintDigest` into the oldest one with the same repositories.
- *
- * Only a project with a live binding takes part. One with none is waiting
- * for its checkout's first claim, or lent its checkout to a claim that may
- * still hand it back, and merging it either way could leave that checkout
- * with no project it can claim. `pending` is the checkout about to claim a
- * project a create just made. Two projects bound to two checkouts of one
- * device installation stay apart. Projects whose provider IDs differ never
- * merge, and one without a provider ID that could be either of two such
- * projects stays on its own. Returns how many merged.
- */
 export async function mergePersonalDuplicates(
   tx: Prisma.TransactionClient,
   input: {
@@ -642,7 +549,6 @@ export async function mergePersonalDuplicates(
   return merged;
 }
 
-/** Every duplicate group of one user's Personal projects, merged (the job). */
 export async function mergeAllPersonalDuplicates(
   tx: Prisma.TransactionClient,
   userId: number,

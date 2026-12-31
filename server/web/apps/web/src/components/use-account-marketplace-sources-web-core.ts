@@ -18,11 +18,8 @@ import { useWebCoreConnection } from './chat/use-web-core-connection';
 import { MARKETPLACE_SOURCES_PATH } from './remote-control/plugins/marketplace-tabs';
 import type { RecommendedConnectorsSession } from './use-account-recommended-connectors';
 
-// shortcut: a connection that keeps retrying is waited for this long before a
-// read takes the routes; upgrade if the web core gains a readiness signal.
 const ONLINE_WAIT_MS = 5_000;
 
-/** Updates and Removes in flight: leaving the pages keeps the connection for them. */
 class PendingWrites {
   private count = 0;
   private readonly listeners = new Set<() => void>();
@@ -36,7 +33,6 @@ class PendingWrites {
 
   readonly isPending = (): boolean => this.count > 0;
 
-  /** Settled or failed, a write releases the connection. */
   readonly hold = async <T>(write: () => Promise<T>): Promise<T> => {
     this.change(1);
     try {
@@ -55,16 +51,6 @@ class PendingWrites {
 }
 const idle = (): boolean => false;
 
-/**
- * The marketplace sources pages' web core connection (CAN-6924), open there
- * and while an Update or Remove started there is in flight, only for a
- * signed-in account; an account or auth change closes it at once. The account
- * client reads it through `connection`, so a reconnect doesn't rebuild the
- * client. The page's first read starts before the connection does, and on
- * returning the previous one is closed: a read waits for this page's
- * connection to come online, and takes the routes once it ends or the wait
- * that its start set runs out.
- */
 export function useAccountMarketplaceSourcesWebCore(
   session: RecommendedConnectorsSession | undefined,
 ): AccountMarketplaceSourcesWebCore {
@@ -85,7 +71,6 @@ export function useAccountMarketplaceSourcesWebCore(
     accountKey: session?.accountKey,
     authGeneration: session?.authGeneration,
   });
-  // The hook hands back the connection it closed until it opens the next one.
   const open =
     connection !== null && connection.getSnapshot().state !== 'closed'
       ? connection
@@ -98,7 +83,6 @@ export function useAccountMarketplaceSourcesWebCore(
   const waiting = useRef(new Set<() => void>());
   useLayoutEffect(() => {
     const previous = latest.current;
-    // One wait per connection start, shared by every read until it ends.
     const started =
       enabled && (!previous.enabled || open !== previous.connection);
     latest.current = {
@@ -137,7 +121,6 @@ export function useAccountMarketplaceSourcesWebCore(
     if (target === null) return null;
     const remaining = current.readyBy - Date.now();
     if (remaining > 0 && !webCoreSettled(target.getSnapshot())) {
-      // Online, ended or out of time: one cleanup either way.
       const cleanup: (() => void)[] = [];
       try {
         await new Promise<void>((resolve) => {

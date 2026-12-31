@@ -1,13 +1,5 @@
-// CAN-9977: a cloud chat's picker save names the stamp of the project
-// defaults it showed. Every listing answer carries the stamp, a chat that
-// selects nothing included. A save made against defaults that changed since
-// is refused before anything is written, and the write itself is held to the
-// defaults the save was split against, so a change landing mid-request
-// refuses it too. The fake chat moves its revision with its defaults, as the
-// workspace row does.
 const WORKSPACE = '00000000-0000-4000-8000-0000000000a1';
 const CHAT = '00000000-0000-4000-8000-0000000000c1';
-/** A project with no defaults yet, and one chat with no bundle. */
 const mockListedWorkspace = {
   id: 1,
   externalId: WORKSPACE,
@@ -50,7 +42,6 @@ const mockListedWorkspace = {
 };
 const mockStage = jest.fn();
 const mockRecord = jest.fn();
-/** Chat rows by external id or id, as the fork reads and writes them. */
 const mockFindChat = jest.fn();
 const mockCreateChat = jest.fn();
 const mockTx = {
@@ -76,7 +67,6 @@ jest.mock('@/lib/prisma', () => ({
   },
 }));
 jest.mock('@/lib/auth', () => ({}));
-// A fork's Core session and provisioning bookkeeping (CAN-10037).
 jest.mock('@/lib/agentic-core/core-facade', () => ({
   ...jest.requireActual('@/lib/agentic-core/core-facade'),
   getCoreFacade: () => ({
@@ -114,7 +104,6 @@ jest.mock('@/lib/cloud/cloud-workspace-realtime-publish', () => ({
   ...jest.requireActual('@/lib/cloud/cloud-workspace-realtime-publish'),
   publishCloudChatCreated: async () => undefined,
 }));
-// The real listing projection; only the two capability-state writers fake.
 jest.mock('@/lib/cloud/cloud-service', () => ({
   ...jest.requireActual('@/lib/cloud/cloud-service'),
   stageChatCapabilityBundle: (...args: unknown[]) => mockStage(...args),
@@ -168,7 +157,6 @@ const selections = (mcpServerRefs: (typeof A)[]) => ({
   mcpServerRefs,
 });
 
-/** A chat whose project's defaults are `defaults` at `revision`. */
 function chat(defaults: (typeof A)[], revision: number): OwnedChat {
   const owned: Partial<OwnedChat> = {
     chatId: CHAT,
@@ -209,13 +197,11 @@ beforeEach(() => {
 
 describe('a picker save names the defaults it showed (CAN-9977)', () => {
   it('is refused when a project with no defaults gains one while the picker is open', async () => {
-    // The picker opens on the listed chat, which selects nothing.
     const [workspace] = await listWorkspaces(7);
     const listed = workspace?.chats.find((c) => c.externalId === CHAT);
     expect(listed?.capabilitySelections).toBeUndefined();
     const shown = listed?.capabilityDefaultsRevision;
     expect(shown).toBe('0');
-    // An "All projects" fill gives the project B (revision 1) meanwhile.
     await expect(
       hotSwapChatCapabilities(chat([B], 1), selections([]), producer, shown),
     ).resolves.toEqual({ kind: 'defaults-changed' });
@@ -224,7 +210,6 @@ describe('a picker save names the defaults it showed (CAN-9977)', () => {
   });
 
   it('is refused, writing nothing, when the defaults changed since the picker read them', async () => {
-    // The picker showed defaults {A} at revision 1; B was added since.
     const result = await hotSwapChatCapabilities(
       chat([A, B], 2),
       selections([A]),
@@ -253,7 +238,6 @@ describe('a picker save names the defaults it showed (CAN-9977)', () => {
       },
     });
     if (result.kind !== 'staged') throw new Error(result.kind);
-    // The picker's next save names what this answer showed.
     expect(hotSwapAnswer(result).capabilityDefaultsRevision).toBe('2');
   });
 
@@ -279,7 +263,6 @@ describe('a picker save names the defaults it showed (CAN-9977)', () => {
 describe("a freshly forked chat's picker names the defaults it showed (CAN-10037)", () => {
   const CLAIM = '00000000-0000-4000-8000-0000000000d1';
   const FORK = branchForkExternalId(CHAT, 'session-1', CLAIM);
-  /** The source chat, in a project whose defaults are {A} at revision 1. */
   const sourceRow = {
     id: 1,
     workspaceId: 10,
@@ -295,7 +278,6 @@ describe("a freshly forked chat's picker names the defaults it showed (CAN-10037
     taskChatExternalId: null,
     activeCapabilityBundleDigest: null,
     pendingCapabilityBundleDigest: null,
-    // Its own choices: none, so it follows the project's defaults.
     pluginSelectionOverrides: {
       added: selections([]),
       removed: selections([]),
@@ -360,12 +342,10 @@ describe("a freshly forked chat's picker names the defaults it showed (CAN-10037
   it("answers the fork's selection and defaults stamp, so a save after the defaults change is refused", async () => {
     const forked = await forkCloudChat(7, CHAT, 'session-1', CLAIM);
     expect(mockCreateChat).toHaveBeenCalledTimes(1);
-    // The fork's answer is filed as a new chat: the picker opens on it.
     expect(forked.externalId).toBe(FORK);
     expect(forked.capabilitySelections?.mcpServerRefs).toEqual([A]);
     const shown = forked.capabilityDefaultsRevision;
     expect(shown).toBe('1');
-    // B joins the project defaults (revision 2) before the picker saves.
     await expect(
       hotSwapChatCapabilities(
         chat([A, B], 2),

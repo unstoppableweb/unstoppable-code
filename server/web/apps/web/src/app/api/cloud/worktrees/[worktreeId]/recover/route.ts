@@ -26,17 +26,6 @@ interface RouteContext {
   params: Promise<{ worktreeId: string }>;
 }
 
-/**
- * Recover a repository worktree (REG-3022 C6), one action per request
- * (`cloud-worktree-lifecycle-contracts.ts`): `{ source, expectedRevision,
- * branchName? }` starts an explicit rebuild from the chosen source (a branch
- * only for `pushed-branch`); `{ choice, expectedRevision }` retries or
- * cancels the running rebuild; `{ verify: true, wake? }` verifies the current
- * sandbox, `wake` being the explicit, billable resume a restored worktree
- * needs (same-origin wake proof, then the work owner and spend gate). 202
- * with `Retry-After: 2` while a job still works, 200 otherwise, with
- * `{ worktree, pending, verification? }`. Works with the Cloud Git gate off.
- */
 export const POST = cloudRoute(
   ENDPOINT,
   async (request: Request, context: RouteContext) => {

@@ -14,7 +14,6 @@ interface PendingDelete {
 const SESSION_CHANGED =
   'The paired session changed. Check the watcher before trying again.';
 
-/** A queued command is not a deletion receipt; wait for its desktop completion. */
 export function useRemoteControlWatcherDeletion({
   sessionId,
   enabled,
@@ -86,7 +85,6 @@ export function useRemoteControlWatcherDeletion({
           payload: { watcherId, notifySubscriber },
         }).then(
           (response): void => {
-            // A session change, unmount or timeout may settle this while POST is pending.
             if (!pending.current.has(waiter)) return;
             if (response.ok === false || response.error !== undefined) {
               finish(waiter, {

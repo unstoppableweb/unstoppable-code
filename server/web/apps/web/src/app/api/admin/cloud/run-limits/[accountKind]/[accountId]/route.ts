@@ -41,7 +41,6 @@ async function accountOf(
       );
 }
 
-/** An account's cloud run limits: defaults, override and what applies (CAN-6881). */
 export const GET = adminRoute(
   'cloud/run-limits/[accountKind]/[accountId]',
   async (request: Request, { params }: RouteContext): Promise<Response> => {
@@ -57,7 +56,6 @@ export const GET = adminRoute(
   },
 );
 
-/** Overrides the account's run limits; a null field puts its default back. */
 export const PUT = adminRoute(
   'cloud/run-limits/[accountKind]/[accountId]',
   async (request: Request, { params }: RouteContext): Promise<Response> => {
@@ -77,7 +75,6 @@ export const PUT = adminRoute(
   },
 );
 
-/** Drops the account's override, so every default applies again. */
 export const DELETE = adminRoute(
   'cloud/run-limits/[accountKind]/[accountId]',
   async (request: Request, { params }: RouteContext): Promise<Response> => {

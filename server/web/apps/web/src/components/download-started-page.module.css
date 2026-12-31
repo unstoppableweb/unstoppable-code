@@ -1,9 +1,3 @@
-/*
- * CAN-447 /download/started composition. Intentional exception to DESIGN.md's
- * "Reject these defaults" rule: the user explicitly requested Orca's centered
- * confirmation and large two-column cards with bottom actions. Tokens only;
- * no literal colors, gradients, motion, or combined outline and elevation.
- */
 .root {
   box-sizing: border-box;
   width: 100%;

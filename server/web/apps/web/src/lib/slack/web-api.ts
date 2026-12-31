@@ -1,34 +1,11 @@
-// ---------------------------------------------------------------------------
-// A small Slack Web API client for the bot workers (CAN-7607, reused by the
-// reply worker, CAN-7608). Every call posts `application/x-www-form-urlencoded`
-// with the bot token as a bearer, because every method accepts that form and
-// not every read accepts JSON; structured values are JSON-encoded into their
-// field. It never throws and never logs tokens or text.
-//
-// Errors split two ways, and callers depend on it:
-// - `request_failed` (network error, timeout, unreadable body): delivery is
-//   unknown. Slack may have accepted the call.
-// - every other error: Slack definitely refused it. (The reply worker also
-//   reads `unknown_error`, `internal_error` and `fatal_error` as unknown.)
-// `ratelimited` (HTTP 429 or the body's own error) carries `Retry-After` in
-// milliseconds when Slack sent one.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 
 const SLACK_API_ORIGIN = 'https://slack.com/api';
 
 export const SLACK_API_DEFAULT_TIMEOUT_MS = 5_000;
 
-/** The metadata `event_type` the bot workers tag their in-thread posts with. */
 export const SLACK_DISPATCH_METADATA_EVENT_TYPE = 'canopy_slack_dispatch';
 
-/**
- * A keyed read's default page size and depth: one Tier 1 page (CAN-7749).
- * Outside the Marketplace `conversations.replies` allows about one call a
- * minute and 15 messages a page, so a second page inside the same minute
- * always gets a 429. The reply read-back passes its own limits.
- */
 const REPLIES_PAGE_LIMIT = 15;
 const REPLIES_MAX_PAGES = 1;
 
@@ -44,11 +21,9 @@ export type SlackApiResult =
 
 export interface SlackApiOptions {
   readonly timeoutMs?: number;
-  /** Replaced only in tests. */
   readonly fetch?: typeof fetch;
 }
 
-/** Whether `error` leaves delivery unknown: Slack may have accepted the call. */
 export function isUnknownSlackDelivery(error: string): boolean {
   return error === 'request_failed';
 }
@@ -68,15 +43,10 @@ const PERMANENT_SLACK_ERRORS: ReadonlySet<string> = new Set([
   'missing_scope',
 ]);
 
-/** Whether a retry can't help: the channel, thread, token or scope is wrong. */
 export function isPermanentSlackError(error: string): boolean {
   return PERMANENT_SLACK_ERRORS.has(error);
 }
 
-/**
- * Whether an edit can never land: a permanent error, or Slack refusing to
- * edit that message at all (slack work tracking's status card).
- */
 export function isPermanentSlackEditError(error: string): boolean {
   return (
     isPermanentSlackError(error) ||
@@ -112,7 +82,6 @@ function retryAfterMsOf(response: Response): number | undefined {
     : undefined;
 }
 
-/** Calls one Web API method. Never throws. */
 export async function callSlackApi(
   token: string,
   method: string,
@@ -164,7 +133,6 @@ export async function callSlackApi(
   };
 }
 
-/** Slack message metadata a bot worker attaches to an in-thread post. */
 export interface SlackDispatchMetadata {
   readonly event_type: typeof SLACK_DISPATCH_METADATA_EVENT_TYPE;
   readonly event_payload: { readonly key: string };
@@ -177,14 +145,12 @@ export function slackDispatchMetadata(key: string): SlackDispatchMetadata {
   };
 }
 
-/** A mrkdwn text object; `verbatim` keeps Slack from linking names. */
 export interface SlackMrkdwnText {
   readonly type: 'mrkdwn';
   readonly text: string;
   readonly verbatim: boolean;
 }
 
-/** One element of a context block: a small image or mrkdwn text. */
 export type SlackContextElement =
   | {
       readonly type: 'image';
@@ -193,7 +159,6 @@ export type SlackContextElement =
     }
   | SlackMrkdwnText;
 
-/** The blocks a bot worker posts (CAN-9800): a context line and sections. */
 export type SlackMessageBlock =
   | {
       readonly type: 'context';
@@ -208,7 +173,6 @@ export function postMessage(
     readonly text: string;
     readonly threadTs?: string;
     readonly metadata?: SlackDispatchMetadata;
-    /** With blocks, `text` is the notification and search fallback. */
     readonly blocks?: readonly SlackMessageBlock[];
   },
   options?: SlackApiOptions,
@@ -229,12 +193,6 @@ export function postMessage(
   );
 }
 
-/**
- * Edits one of the bot's own messages (`chat.update`; `chat:write` covers
- * them). It sends no `metadata`, so the message keeps its keyed metadata and
- * a later keyed read still finds it. Repeating an edit with the same text is
- * safe. Slack keeps a message's old blocks unless the edit sends new ones.
- */
 export function updateMessage(
   token: string,
   message: {
@@ -281,7 +239,6 @@ export function postEphemeral(
   );
 }
 
-/** Adds a reaction; one already there counts as added. */
 export async function addReaction(
   token: string,
   target: {
@@ -307,15 +264,8 @@ export async function addReaction(
   return result;
 }
 
-/**
- * Slack's agent-session status method (CAN-8124). It needs only `chat:write`,
- * works in DMs with the app and in channel threads, and never clears itself
- * when the bot posts: the caller sets `active` again. Slack moves a session
- * left in `processing` back to `active` after one hour.
- */
 export const SLACK_AGENT_SESSION_STATUS_METHOD = 'agents.sessions.setStatus';
 
-/** The two agent-session statuses the bot workers set. */
 export const SLACK_AGENT_SESSION_PROCESSING = 'processing';
 export const SLACK_AGENT_SESSION_ACTIVE = 'active';
 
@@ -323,13 +273,8 @@ export type SlackAgentSessionStatus =
   | typeof SLACK_AGENT_SESSION_PROCESSING
   | typeof SLACK_AGENT_SESSION_ACTIVE;
 
-/** Slack's limit on a new session's title, in characters. */
 export const SLACK_AGENT_SESSION_TITLE_MAX = 200;
 
-/**
- * Errors that mean the agent view isn't available here (a free plan, or the
- * view off): normal, so the workers log them quietly or not at all.
- */
 const SLACK_AGENT_SESSION_UNAVAILABLE_ERRORS: ReadonlySet<string> = new Set([
   'feature_disabled',
   'no_permission',
@@ -338,7 +283,6 @@ const SLACK_AGENT_SESSION_UNAVAILABLE_ERRORS: ReadonlySet<string> = new Set([
   'thread_ts_not_allowed',
 ]);
 
-/** Whether a failed status call only means the agent view is unavailable. */
 export function isSlackAgentSessionUnavailable(error: string): boolean {
   return SLACK_AGENT_SESSION_UNAVAILABLE_ERRORS.has(error);
 }
@@ -347,14 +291,9 @@ export interface SlackAgentSessionStatusTarget {
   readonly channel: string;
   readonly threadTs: string;
   readonly status: SlackAgentSessionStatus;
-  /** Used only when Slack creates the session; ignored afterwards. */
   readonly title?: string;
 }
 
-/**
- * Sets a thread's agent-session status. Never throws, never retries
- * (`ratelimited` included) and logs nothing; a timeout is a failure.
- */
 export function setAgentSessionStatus(
   token: string,
   target: SlackAgentSessionStatusTarget,
@@ -383,7 +322,6 @@ function hasKey(message: unknown, botUserId: string, key: string): boolean {
   return isRecord(payload) && payload.key === key;
 }
 
-/** Removes a reaction; one already gone counts as removed. */
 export async function removeReaction(
   token: string,
   target: {
@@ -409,13 +347,11 @@ export async function removeReaction(
   return result;
 }
 
-/** Where to look for a keyed bot message, and how far. */
 export interface SlackKeyedMessageTarget {
   readonly channel: string;
   readonly threadTs: string;
   readonly botUserId: string;
   readonly key: string;
-  /** Slack `ts` bounds of the window, inclusive; the whole thread without. */
   readonly oldest?: string;
   readonly latest?: string;
 }
@@ -425,29 +361,17 @@ export interface SlackKeyedMessageOptions extends SlackApiOptions {
   readonly maxPages?: number;
 }
 
-/**
- * A keyed read's answer. `found: false` only when the read reached the end
- * of the window; stopping at the page cap with more pages left is
- * `incomplete`, never "not found".
- */
 export type SlackKeyedMessageResult =
   | {
       readonly found: true;
       readonly ts: string | null;
-      /** The message's current text as Slack returns it (escaped mrkdwn). */
       readonly text?: string;
-      /** Its blocks as Slack returns them, when it has any. */
       readonly blocks?: readonly unknown[];
     }
   | { readonly found: false }
   | { readonly incomplete: true }
   | { readonly error: string; readonly retryAfterMs?: number };
 
-/**
- * Finds the bot's own message carrying `key` in the thread: it must match
- * the bot user as well as the metadata key, so another app's message with
- * the same key never counts.
- */
 export async function findKeyedBotMessage(
   token: string,
   target: SlackKeyedMessageTarget,
@@ -524,12 +448,6 @@ export async function findKeyedBotMessage(
   return { incomplete: true };
 }
 
-/**
- * Whether the bot already posted a message carrying `key` in the thread, so
- * a retry doesn't post it twice. Reads one page of 15 replies from `oldest`
- * (the mention, which the greeting follows; CAN-7749); a read that stops at
- * that cap answers `not_found`, as it always has.
- */
 export async function findBotMessageWithKey(
   token: string,
   target: {
@@ -537,7 +455,6 @@ export async function findBotMessageWithKey(
     readonly threadTs: string;
     readonly botUserId: string;
     readonly key: string;
-    /** Slack `ts` to read from, inclusive; the thread's start without. */
     readonly oldest?: string;
   },
   options?: SlackApiOptions,
@@ -550,20 +467,11 @@ export async function findBotMessageWithKey(
   return result;
 }
 
-// ---------------------------------------------------------------------------
-// Thread context reads (CAN-7749). Only `conversations.replies` spends the
-// workspace's shared budget (`replies-budget.ts`); `users.info` and
-// `files.info` keep their normal tiers, and a file download isn't a Web API
-// method.
-// ---------------------------------------------------------------------------
-
-/** One page of a thread, as Slack returned it. */
 export type SlackThreadPageResult =
   | {
       readonly ok: true;
       readonly messages: readonly Record<string, unknown>[];
       readonly hasMore: boolean;
-      /** Empty when Slack gave none. */
       readonly nextCursor: string;
     }
   | {
@@ -572,10 +480,6 @@ export type SlackThreadPageResult =
       readonly retryAfterMs?: number;
     };
 
-/**
- * One page of `conversations.replies` for the thread `threadTs`, bounded at
- * `latest` (inclusive). The caller has claimed the budget.
- */
 export async function readThreadPage(
   token: string,
   target: {
@@ -616,7 +520,6 @@ export async function readThreadPage(
   };
 }
 
-/** `users.info` for one user; needs `users:read`. */
 export function userInfo(
   token: string,
   user: string,
@@ -625,10 +528,6 @@ export function userInfo(
   return callSlackApi(token, 'users.info', { user }, options);
 }
 
-/**
- * One page of `conversations.members` (CAN-9802); needs `channels:read` for
- * a public channel and `groups:read` for a private one.
- */
 export function conversationMembers(
   token: string,
   page: {
@@ -646,7 +545,6 @@ export function conversationMembers(
   );
 }
 
-/** `files.info` for one file; needs `files:read`. */
 export function fileInfo(
   token: string,
   file: string,
@@ -655,15 +553,9 @@ export function fileInfo(
   return callSlackApi(token, 'files.info', { file, count: 0 }, options);
 }
 
-/** The redirects a download follows by hand. */
 export const SLACK_FILE_DOWNLOAD_MAX_REDIRECTS = 3;
 export const SLACK_FILE_DOWNLOAD_TIMEOUT_MS = 10_000;
 
-/**
- * Whether `url` is a host the bot token may go to: `files.slack.com`, or
- * (after a redirect) a host under `.slack-files.com`, matched on the dot so
- * `evilslack-files.com` fails. `https` only.
- */
 export function isSlackFileHost(url: URL, hop: number): boolean {
   if (url.protocol !== 'https:') return false;
   if (url.username !== '' || url.password !== '') return false;
@@ -677,16 +569,10 @@ export type SlackFileDownloadResult =
   | {
       readonly ok: true;
       readonly bytes: Uint8Array;
-      /** The last response's `content-type`, lowercased, or empty. */
       readonly contentType: string;
     }
   | {
       readonly ok: false;
-      /**
-       * `host_refused` (a hop off Slack, not https, or too many redirects),
-       * `too_large` (over `maxBytes`), `http_error` (a non-2xx answer), or
-       * `request_failed` (network error or timeout).
-       */
       readonly error:
         | 'host_refused'
         | 'too_large'
@@ -722,13 +608,6 @@ async function readCapped(
   return bytes;
 }
 
-/**
- * Downloads a Slack file with the bot token. Every hop must pass
- * `isSlackFileHost`; redirects are followed by hand so the token never goes
- * anywhere else; the body stops at `maxBytes` plus one byte whatever Slack
- * declared. Never throws, and no error carries the URL, which holds the
- * file's id and name.
- */
 export async function downloadSlackFile(
   token: string,
   url: string,

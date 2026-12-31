@@ -4,11 +4,6 @@ export type DatabaseAvailabilityClassification =
   | 'database_pool_exhausted';
 
 const POOL_EXHAUSTED_MESSAGE = 'timeout exceeded when trying to connect';
-/**
- * pg and pg-pool raise these without a code: a new connection that didn't
- * finish its handshake within the connection timeout, and a socket that closed
- * under an open connection.
- */
 const CONNECTION_TIMEOUT_MESSAGE =
   'Connection terminated due to connection timeout';
 const CONNECTION_TERMINATED_MESSAGE = 'Connection terminated unexpectedly';
@@ -130,12 +125,10 @@ function stringCode(value: unknown): string | undefined {
   return undefined;
 }
 
-/** Postgres too_many_connections: a fresh pool would only open more of them. */
 export function isTooManyConnectionsError(error: unknown): boolean {
   return stringCode(error) === '53300';
 }
 
-/** True when replaying the same Prisma write payload cannot succeed. */
 export function isPermanentPrismaWriteError(error: unknown): boolean {
   const code = stringCode(error);
   return code !== undefined && PERMANENT_PRISMA_WRITE_CODES.has(code);
@@ -196,7 +189,6 @@ function markDatabaseOrigin(
   }
 }
 
-/** Mark a connection failure at a known Prisma boundary without retrying it. */
 export function markPrismaDatabaseError(error: unknown): void {
   const classification = classifyDatabaseAvailabilityError(error);
   if (classification !== undefined) {
@@ -204,7 +196,6 @@ export function markPrismaDatabaseError(error: unknown): void {
   }
 }
 
-/** Classify only errors that mean the database connection is unusable. */
 export function classifyDatabaseAvailabilityError(
   error: unknown,
 ): DatabaseAvailabilityClassification | undefined {
@@ -260,15 +251,6 @@ export function classifyDatabaseAvailabilityError(
   return undefined;
 }
 
-/**
- * Classify a route failure only when it is known to have come from Prisma.
- *
- * Prisma codes, Postgres SQLSTATEs, and adapter error kinds identify their
- * source on their own. Bare Node socket errnos do not: an ECONNRESET from GCS
- * or another HTTP dependency must not become a `database_unavailable` 503.
- * The query extension marks those otherwise ambiguous errors at the database
- * boundary before they can reach an instrumented route.
- */
 export function classifyDatabaseRequestError(
   error: unknown,
 ): DatabaseAvailabilityClassification | undefined {
@@ -296,10 +278,6 @@ export async function executeWithPrismaReadRetry<T>(options: {
   } catch (error) {
     const classification = classifyDatabaseAvailabilityError(error);
     markPrismaDatabaseError(error);
-    // A connection error after a mutation cannot tell us whether the write
-    // committed. Retrying it could duplicate the write, so only reads qualify.
-    // A statement inside a lost interactive transaction cannot be recovered by
-    // retrying that statement on another connection either.
     if (
       inInteractiveTransaction ||
       !RETRYABLE_READ_OPERATIONS.has(operation) ||
@@ -309,8 +287,6 @@ export async function executeWithPrismaReadRetry<T>(options: {
       throw error;
     }
 
-    // Exactly one retry. pg discards the failed client, so this attempt checks
-    // out a fresh connection from the pool.
     try {
       return await query(args);
     } catch (retryError) {
@@ -320,7 +296,6 @@ export async function executeWithPrismaReadRetry<T>(options: {
   }
 }
 
-/** Prisma query extension applied to all model operations outside an ITX. */
 export function prismaResilienceExtension() {
   return {
     name: 'database-read-resilience',

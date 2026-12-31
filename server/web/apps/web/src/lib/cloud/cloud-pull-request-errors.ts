@@ -1,13 +1,3 @@
-// ---------------------------------------------------------------------------
-// Cloud pull request and git action errors (REG-3025).
-//
-// Browser-safe: no server imports. Services throw only these codes for
-// expected outcomes; routes serialize them as exactly `{ error, code }` with
-// the status below, and the browser maps an allowlisted `code` to its own copy
-// (an untrusted body's `error` text is never displayed). Messages are fixed
-// copy: never a GitHub or Core message, a token, or a SHA.
-// ---------------------------------------------------------------------------
-
 import { GITHUB_CLOUD_ERROR_COPY } from '@/lib/github/cloud-connection-errors';
 
 export const CLOUD_PULL_REQUEST_ERROR_CODES = [
@@ -120,30 +110,12 @@ export const CLOUD_PULL_REQUEST_ERROR_COPY: Readonly<
   cancelled: 'The action was cancelled.',
 };
 
-/**
- * The `cause` of a create's `stale-state` when the recorded repository name
- * now resolves to another GitHub repository: the panel shows it as any
- * stale state; the web core reads it as an unavailable repository.
- */
 export const CLOUD_PULL_REQUEST_REPOSITORY_REPLACED = 'repository-replaced';
 
-/**
- * The `cause` of a create's `stale-state` when GitHub has no head branch:
- * the panel shows it as any stale state; the web core reads it as a missing
- * head (CAN-5714).
- */
 export const CLOUD_PULL_REQUEST_HEAD_MISSING = 'head-missing';
 
-/**
- * The `cause` of a `cancelled` refusal when the caller's deadline passed
- * before the write was sent (web core, CAN-5714); the panel sets none.
- */
 export const CLOUD_PULL_REQUEST_DEADLINE_PASSED = 'deadline-passed';
 
-/**
- * The `cause` of a merge's `stale-state` when the repository's preferred
- * merge method is no longer the one the caller asked for (web core).
- */
 export const CLOUD_PULL_REQUEST_MERGE_METHOD_CHANGED = 'merge-method-changed';
 
 export function isCloudPullRequestErrorCode(
@@ -152,16 +124,10 @@ export function isCloudPullRequestErrorCode(
   return CLOUD_PULL_REQUEST_ERROR_CODES.some((code) => code === value);
 }
 
-/** An expected, typed outcome of a cloud pull request or git action. */
 export class CloudPullRequestError extends Error {
   readonly code: CloudPullRequestErrorCode;
   readonly status: CloudPullRequestErrorStatus;
-  /** For `github-rate-limited`: when GitHub accepts the next call. */
   readonly retryAt: Date | null;
-  /**
-   * For `repository-required`: the worktree's repository names, for the
-   * agent's refusal. Never serialized into a route body.
-   */
   readonly repositoryNames: readonly string[];
 
   constructor(
@@ -184,11 +150,9 @@ export class CloudPullRequestError extends Error {
 export interface CloudPullRequestErrorBody {
   readonly error: string;
   readonly code: CloudPullRequestErrorCode;
-  /** ISO time; present only for `github-rate-limited`. */
   readonly retryAt?: string;
 }
 
-/** The route body: fixed copy, the code and, for a rate limit, its reset. */
 export function toCloudPullRequestErrorBody(
   error: CloudPullRequestError,
 ): CloudPullRequestErrorBody {
@@ -199,7 +163,6 @@ export function toCloudPullRequestErrorBody(
   };
 }
 
-/** The allowlisted code of an untrusted error body, or null. */
 export function readCloudPullRequestErrorCode(
   body: unknown,
 ): CloudPullRequestErrorCode | null {
@@ -210,7 +173,6 @@ export function readCloudPullRequestErrorCode(
   return isCloudPullRequestErrorCode(code) ? code : null;
 }
 
-/** Refuses once `deadlineAt` (epoch ms) has passed: nothing is written. */
 export function refuseCloudPastDeadline(
   deadlineAt: number | undefined,
   now: number,

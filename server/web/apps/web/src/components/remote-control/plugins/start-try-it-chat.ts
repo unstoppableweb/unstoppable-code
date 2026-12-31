@@ -37,10 +37,6 @@ import {
   type WebTryItLaunch,
 } from '@/lib/try-it/try-it-launch-store';
 
-/**
- * No catalog of its own: `/chat` resolves the model for the account that
- * arrives, so a guest gets the guest-compatible default there.
- */
 const NO_MODEL_CATALOG: CloudModelCatalogResponse = {
   models: [],
   modelHarnesses: {},
@@ -51,20 +47,9 @@ const NO_MODEL_CATALOG: CloudModelCatalogResponse = {
 export const TRY_IT_CONFLICT_MESSAGE =
   'Open chat to continue your saved draft, then try again.';
 
-/**
- * Query marker a signed-out Try it carries through sign-in, so the detail page
- * starts Try it again once the account resolves (CAN-4769). The request is
- * rebuilt from the page's own capability data, so nothing else is stored.
- */
 export const TRY_IT_RESUME_PARAM = 'tryIt';
 export const TRY_IT_RESUME_VALUE = 'resume';
 
-/**
- * Sign-in or sign-up href that returns to `location` with the resume marker
- * added, keeping every other query parameter. The page shows the AI Credits
- * line either way. Falls back to a callback-free login if the return path is
- * not a same-origin path.
- */
 export function tryItResumeSignInHref(
   location: {
     readonly pathname: string;
@@ -77,7 +62,6 @@ export function tryItResumeSignInHref(
   return creditsLoginHref(`${location.pathname}?${params.toString()}`, mode);
 }
 
-// All mounted detail hosts share the one pre-session draft boundary.
 const activeHandoffs = new Map<string, { capabilityKey: string }>();
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -89,32 +73,18 @@ export type TryItAccountStatus = 'loading' | 'guest' | 'signed-in';
 export interface TryItChatRequest {
   readonly capability: TryItCapability;
   readonly prompt: string;
-  /** Runtime refs plus the catalog identity, so the chat shows the selection. */
   readonly pluginSelections: RemoteControlChatTabPluginSelections;
-  /** The capability's Harness rows; absent when every harness runs it. */
   readonly harnessSupport?: TryItCloudHarnessSupport;
 }
 
 export interface TryItChatLauncher {
   readonly account: TryItAccountStatus;
-  /**
-   * Signed out, or a guest session: `start` does nothing, and the host
-   * offers sign-up and sign-in with {@link tryItResumeSignInHref} instead.
-   */
   readonly needsSignIn: boolean;
   readonly busy: boolean;
   readonly error: string | null;
   readonly start: (request: TryItChatRequest) => void;
 }
 
-/**
- * Detail-page Try it hands an explicit stage-draft intent into the cloud
- * shell. The normal empty-chat create selects the capability; its composer
- * acknowledges the editable prompt before completion. Only explicit Send
- * starts a turn. A signed-out visitor signs up or signs in first, through
- * the host's notice, and the detail page resumes Try it on return (CAN-4769);
- * no anonymous account is created.
- */
 export function useStartTryItChat(): TryItChatLauncher {
   const gate = useGuestGate();
   const account: TryItAccountStatus = gate.isGuest
@@ -126,9 +96,6 @@ export function useStartTryItChat(): TryItChatLauncher {
   useLayoutEffect(() => {
     currentGateRef.current = gate;
   }, [gate]);
-  // A guest signs in first, an existing anonymous session too: guests have no
-  // cloud surface (CAN-6924), and a draft staged under a guest's key would
-  // not survive the sign-in /chat sends them to.
   const signedOut = gate.isGuest;
   const handoff = useGuestComposerHandoff({
     availableModels: NO_MODEL_CATALOG,
@@ -142,7 +109,6 @@ export function useStartTryItChat(): TryItChatLauncher {
 
   const start = useCallback(
     async (request: TryItChatRequest): Promise<void> => {
-      // Signed out, the host's sign-in notice does the navigation.
       if (account === 'loading' || signedOut || inFlightRef.current) return;
       inFlightRef.current = true;
       setConflict(null);
@@ -282,9 +248,6 @@ export function useStartTryItChat(): TryItChatLauncher {
           );
           return;
         }
-        // A completed launch whose draft was sent or cleared still owns its
-        // chat; the open composer keeps saving the emptied draft under that
-        // launch, so restage there instead of minting another chat.
         if (existing?.status === 'completed') {
           const guardDraft = (): void => {
             const recoverable = hasRecoverableGuestDraft(CHAT_SHELL_SESSION_ID);

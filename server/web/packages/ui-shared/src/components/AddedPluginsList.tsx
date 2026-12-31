@@ -26,7 +26,6 @@ export function AddedPluginsList({
 }): JSX.Element {
   const listRef = useRef<HTMLDivElement>(null);
   const removed = useRef<{ id: string; index: number } | null>(null);
-  // A removed row drops focus to the body; move it to the next row's action.
   useEffect(() => {
     const pending = removed.current;
     if (pending === null || items.some((item) => item.id === pending.id))

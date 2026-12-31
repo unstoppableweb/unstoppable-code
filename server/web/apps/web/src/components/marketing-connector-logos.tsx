@@ -6,7 +6,6 @@ import {
 } from '@/content/marketing-assets';
 import styles from './unstoppable-home-sections.module.css';
 
-/** The step-one connector strip, including the supplied Jira edge fade. */
 export function MarketingConnectorLogos(): JSX.Element {
   return (
     <div

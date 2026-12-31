@@ -1,10 +1,3 @@
-/**
- * Agentic Core's agent session interactions (REG-3105), and what the cloud
- * chat routes expose of them (CAN-4162). A question or tool approval the agent
- * raised waits as a `PENDING` interaction until the first answer, a timeout or
- * a cancellation settles it; Core rejects every later answer with 409.
- * Browser-safe: the chat client imports the presented types and answer schema.
- */
 import { z } from 'zod';
 import type { ApprovalRequestDetails } from '@canopy/protocol/approvals';
 import { AGENT_SECRET_NAME_PATTERN } from '@canopy/protocol/agent-secrets';
@@ -12,7 +5,6 @@ import type { RemoteControlAskUserQuestion } from '@canopy/protocol/remote-contr
 
 const coreInteractionSchema = z.object({
   id: z.string().min(1),
-  // SECRET_REQUEST: an agent's RequestSecrets call (agent secret requests).
   type: z.enum(['USER_INPUT', 'APPROVAL_REQUEST', 'SECRET_REQUEST']),
   status: z.enum([
     'PENDING',
@@ -26,7 +18,6 @@ const coreInteractionSchema = z.object({
   toolCallId: z.string().nullable(),
   toolName: z.string().nullable(),
   requestPayload: z.unknown(),
-  // Set once it outlived its turn's held wait (REG-3134); old Core omits it.
   deferredAt: z.string().nullable().optional(),
   createdAt: z.string(),
 });
@@ -40,16 +31,13 @@ export function parseCoreAgentSessionInteractions(
   return parsed.success ? parsed.data : undefined;
 }
 
-/** Core's code for an answer to an interaction that is no longer pending. */
 export const INTERACTION_ALREADY_RESOLVED = 'INTERACTION_ALREADY_RESOLVED';
 
-/** One secret a `RequestSecrets` call asks for: metadata only. */
 export interface CloudSecretRequestItem {
   readonly name: string;
   readonly label?: string;
   readonly description?: string;
   readonly kind?: 'password' | 'token' | 'multiline';
-  /** Defaults to true. */
   readonly required?: boolean;
   readonly hint?: { readonly prefix?: string; readonly minLength?: number };
 }
@@ -77,10 +65,6 @@ const secretRequestPayloadSchema = z.object({
     .max(10),
 });
 
-/**
- * A `SECRET_REQUEST` interaction's request: the agent's reason and the
- * secrets it asks for. Core keeps only these fields and never a value.
- */
 export function parseSecretRequestPayload(
   payload: unknown,
 ):
@@ -114,11 +98,6 @@ export function parseSecretRequestPayload(
   };
 }
 
-/**
- * What the form of a cloud secret request shows, in the shape desktop's
- * `McpSecretRequest` has: the agent is named generically (a cloud session
- * names no provider) and the footer says the values go to the cloud.
- */
 export interface CloudSecretRequestForm {
   readonly reason: string;
   readonly agentName: string;
@@ -127,24 +106,11 @@ export interface CloudSecretRequestForm {
   readonly secrets: readonly CloudSecretRequestItem[];
 }
 
-/** The agent name the cloud form shows. */
 export const CLOUD_SECRET_REQUEST_AGENT_NAME = 'Agent';
 
-/**
- * The question text a pending secret request carries for a client that
- * predates secret requests: it shows as a question it can't answer, so it
- * says to update instead.
- */
 export const CLOUD_SECRET_REQUEST_UPDATE_TEXT =
   'The agent is asking for secrets. Update to respond.';
 
-/**
- * A pending secret request as a pending question record (the snapshot's
- * `pendingQuestions`, `pending_question.upserted`): one question whose
- * `secretRequest` holds the form, as desktop's local requests carry it. A
- * client that knows secret requests shows the form; an older one shows the
- * question text, which asks it to update.
- */
 export function secretRequestAsQuestions(
   request: Pick<
     Extract<CloudChatInteraction, { kind: 'secret_request' }>,
@@ -172,10 +138,6 @@ export function secretRequestAsQuestions(
   ];
 }
 
-/**
- * The secret request a pending question record carries, as
- * {@link secretRequestAsQuestions} wrote it; undefined for a question.
- */
 export function secretRequestOfQuestions(
   questions: readonly unknown[],
 ):
@@ -193,13 +155,10 @@ export function secretRequestOfQuestions(
   });
 }
 
-/** A pending interaction as the cloud chat presents it. */
 export type CloudChatInteraction = {
-  /** When Core deferred it past its turn, so an answer resumes the chat. */
   readonly deferredAt?: string | null;
 } & (
   | {
-      /** An agent's RequestSecrets call: answered only by a secret submission. */
       readonly kind: 'secret_request';
       readonly id: string;
       readonly toolCallId: string | null;
@@ -217,32 +176,22 @@ export type CloudChatInteraction = {
       readonly id: string;
       readonly toolCallId: string | null;
       readonly toolName: string;
-      /** The card's title, such as "Agent wants to use Bash". */
       readonly title: string;
-      /** The command, file change, or input the tool call would run with. */
       readonly details: ApprovalRequestDetails;
-      /** Whether a denial's reason and stop reach the agent (harness turns only). */
       readonly explainable: boolean;
     }
 );
 
 export interface CloudChatInteractionList {
   readonly interactions: readonly CloudChatInteraction[];
-  /** Whether this caller may answer questions: whoever may send in the chat. */
   readonly canAnswerQuestions: boolean;
-  /** Whether this caller may decide approvals: a signed-in owner or `PROMPT` member. */
   readonly canApprove: boolean;
 }
 
 const MAX_TEXT = 16_384;
 
-/** The longest reason a person may give for denying a tool call. */
 export const MAX_DENIAL_REASON = 2_000;
 
-/**
- * The answer body. The browser states its intent only; the server builds
- * Core's payload from the stored request, so a client never sends one.
- */
 export const cloudInteractionAnswerSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('answer'),
@@ -262,9 +211,7 @@ export const cloudInteractionAnswerSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('approval'),
     approved: z.boolean(),
-    /** Only with a denial; the server passes it to the agent. */
     reason: z.string().max(MAX_DENIAL_REASON).optional(),
-    /** Only with a denial: also ends the turn ("Deny and stop", REG-3132). */
     interrupt: z.literal(true).optional(),
   }),
 ]);

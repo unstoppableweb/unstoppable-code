@@ -1,12 +1,3 @@
-/**
- * How this browser introduces itself to the relay and to a computer it pairs
- * with (CAN-5985): a display name such as "Chrome on macOS" and one of the
- * relay's platforms. The relay only knows `darwin`, `win32` and `linux`, so
- * Apple systems map to `darwin`, Windows to `win32`, and everything else
- * (Linux, ChromeOS, Android, unknown) to `linux`. Display only: the host never
- * derives authority from either value; the relay-authenticated kind is
- * `browser`.
- */
 import type { DevicePlatform } from '@canopy/protocol/device-relay';
 
 export interface BrowserDevice {
@@ -93,7 +84,6 @@ function browserName(facts: NavigatorFacts): string {
   return 'Browser';
 }
 
-/** Describes the browser this code runs in (page or worker). */
 export function describeBrowserDevice(
   navigator: object | undefined = globalThis.navigator,
 ): BrowserDevice {

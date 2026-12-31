@@ -19,24 +19,15 @@ import {
 } from '@canopy/protocol/ledger-view';
 import { fetchBackendUrl } from '@/lib/backend-api/base';
 
-/**
- * What the web declares for the Feed: it reads the mirror and holds no Ledger
- * of its own, so it has no local scopes, composer, changes or navigation.
- * Only the Feed page mounts it, and only while the Ledger flag is on.
- */
 export const WEB_LEDGER_FEED_CAPABILITIES: Pick<
   CanopyCapabilities,
   'ledgerFeed' | 'ledgerLocal'
 > = { ledgerFeed: true, ledgerLocal: false };
 
-/** Rows per page, matching the desktop Feed. */
 export const WEB_LEDGER_FEED_PAGE_SIZE = 30;
 
-// Cursors whose search start is remembered; the oldest is forgotten first.
 const SEARCH_STARTS_KEPT = 16;
 
-// Paths are after the backend base: these are `/api/account/ledger/...`. The
-// browser routes always read version 2, so global rows are included.
 const SEARCH_PATH = '/account/ledger/search';
 
 function entryPath(entryId: string, beforeRevision: number | null): string {
@@ -68,11 +59,6 @@ async function readJson(response: Response): Promise<unknown> {
   }
 }
 
-/**
- * A refused read. The flag being off reads as the Ledger being off; an
- * expired cursor starts the search over; a sign-in or permission failure is
- * an error, never an empty Feed.
- */
 async function failureFor(
   response: Response,
 ): Promise<LedgerViewResult<never>> {
@@ -100,23 +86,14 @@ async function failureFor(
   return UNREADABLE;
 }
 
-/**
- * The web Feed's reads, through the browser-session mirror routes. Every row
- * is another device's or a teammate's, so every row is read only. Nothing is
- * cached here or persisted; the store holding it lives as long as the page.
- */
 export function createWebLedgerFeedClient(options?: {
   readonly fetchImpl?: WebLedgerFetch;
   readonly now?: () => number;
-  /** Only the entries of this workflow run's agents (CAN-6422). */
   readonly pipelineExecutionId?: string;
 }): LedgerFeedClient {
   const fetchImpl: WebLedgerFetch =
     options?.fetchImpl ?? ((path, init) => fetchBackendUrl(path, init));
   const now = options?.now ?? Date.now;
-  // When each cursor's search started. The mirror seals a search's filters
-  // into its cursor, so every page counts the period back from that start,
-  // as the desktop Feed's session does.
   const searchStarts = new Map<string, number>();
 
   const send = async (
@@ -145,7 +122,6 @@ export function createWebLedgerFeedClient(options?: {
     },
 
     async searchFeed(request): Promise<LedgerViewResult<LedgerFeedPage>> {
-      // The web holds nothing of its own to show for this device.
       if (request.audience === 'this_device') {
         return {
           status: 'ok',
@@ -196,7 +172,6 @@ export function createWebLedgerFeedClient(options?: {
         value: {
           rows: page.data.entries.map(ledgerFeedRowFromMirror),
           actors: page.data.actors.map(ledgerActorLabelFromMirror),
-          // A look for newer activity keeps no search to page.
           nextCursor: request.peek === true ? null : page.data.nextCursor,
           hasMore: page.data.hasMore,
           notice: null,
@@ -220,7 +195,6 @@ export function createWebLedgerFeedClient(options?: {
         method: 'GET',
       });
       if (response === null) return UNREADABLE;
-      // A missing entry and one this reader may not see read the same.
       if (response.status === 404) return ENTRY_NOT_AVAILABLE;
       if (!response.ok) return failureFor(response);
       const entry = LedgerMirrorEntryResponseV2Schema.safeParse(

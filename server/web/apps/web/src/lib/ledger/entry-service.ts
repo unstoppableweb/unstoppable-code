@@ -26,26 +26,12 @@ import { pinnedGlobalOwner, visibleOrganizationNames } from './global-owner';
 import { WIRE_ACTOR_KIND, WIRE_SCOPE_KIND } from './kinds';
 import { ownDeviceSource, teammateSource } from './source';
 
-/*
- * One mirrored entry with where it came from and a page of its history
- * (phase 12). The reader is its owner on any device, or a teammate an
- * organization audience admits right now. Everything else, including an
- * unknown ID, is the same opaque 404.
- *
- * A global entry (CAN-4545) exists only for a version-2 read: at version 1,
- * even its owner gets the 404. A teammate reads one only through its global
- * audience, never a project's; a task entry never through a global one.
- */
-
 type Reader = Pick<CurrentCanopyApiUser, 'id'>;
 
 export interface LedgerEntryHistoryOptions {
-  /** Return operations, parent fields, and their mutations. */
   readonly operations?: boolean;
-  /** Read mutations below this revision; the newest first. */
   readonly beforeRevision?: number;
   readonly limit?: number;
-  /** The negotiated read version; 1 (the default) never reads a global entry. */
   readonly readVersion?: LedgerMirrorReadVersion;
 }
 
@@ -181,8 +167,6 @@ export async function getLedgerMirrorEntry(
   const readVersion = options.readVersion ?? 1;
   const isGlobal = scope.kind === 'GLOBAL';
   const globalOwner = pinnedGlobalOwner(scope);
-  // Indistinguishable from a missing entry for a reader that cannot parse it,
-  // and for a global scope whose owner cannot be read.
   if (isGlobal && (readVersion !== 2 || globalOwner === null)) {
     throw ledgerEntryNotFound();
   }
@@ -250,8 +234,6 @@ export async function getLedgerMirrorEntry(
   if (current === null) throw ledgerEntryNotFound();
   const entryV2: LedgerEntry = LedgerEntrySchema.parse(current.entryJson);
   if (!operations && entryV2.type === 'OPERATION') {
-    // The SQL predicate above is the primary gate. Keep a response-level
-    // guard so a future query path cannot leak an operation to a V1 caller.
     throw ledgerEntryNotFound();
   }
   const page = versions.slice(0, limit);
@@ -282,7 +264,6 @@ export async function getLedgerMirrorEntry(
       : null;
   const sourceAvailability: LedgerMirrorEntryResponse['sourceAvailability'] =
     source.kind === 'mine' ? 'not_on_this_device' : 'access_denied';
-  // The owning organization is named only to a reader who belongs to it now.
   const organizationName =
     globalOwner?.kind === 'organization'
       ? (

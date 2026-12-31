@@ -1,6 +1,5 @@
 import { parseShareFailure, type ShareFailure } from '@canopy/protocol/sharing';
 
-/** A share operation failed with a validated, structured {@link ShareFailure}. */
 export class ShareFailureError extends Error {
   constructor(readonly failure: ShareFailure) {
     super(failure.message);
@@ -8,11 +7,6 @@ export class ShareFailureError extends Error {
   }
 }
 
-/**
- * The structured failure behind `error`, or `null` when it carries none.
- * Accepts a {@link ShareFailureError}, a bare failure, or a failed
- * `ShareOperationResult`; anything else is unclassified.
- */
 export function classifyShareFailure(error: unknown): ShareFailure | null {
   if (error instanceof ShareFailureError) return error.failure;
   const direct = parseShareFailure(error);
@@ -27,9 +21,7 @@ function capitalize(value: string): string {
   return value.length === 0 ? value : value[0].toUpperCase() + value.slice(1);
 }
 
-/** Plain-text sentence for a share failure, phrased for the resource `noun`. */
 export function shareFailureCopy(noun: string, failure: ShareFailure): string {
-  // Whatever failed afterwards, a landed share is not repeated.
   if (failure.commitState === 'committed')
     return `${capitalize(noun)} shared, but finishing up failed.`;
   switch (failure.kind) {
@@ -55,8 +47,6 @@ export function shareFailureCopy(noun: string, failure: ShareFailure): string {
     case 'unknown':
       if (failure.commitState === 'unknown')
         return `Couldn't confirm whether this ${noun} was shared. Check its current sharing status before trying again.`;
-      // A server refusal (validation, size) carries its own explanation;
-      // retrying unchanged would fail the same way.
       if (isClientErrorStatus(failure.httpStatus))
         return `Couldn't share this ${noun}. ${failure.message}`;
       return `Couldn't share this ${noun}. Try again.`;
@@ -67,7 +57,6 @@ function isClientErrorStatus(status: number | undefined): boolean {
   return status !== undefined && status >= 400 && status < 500;
 }
 
-/** What a share dialog may offer after a failure. */
 export type ShareFailureRecovery =
   | 'sign-in'
   | 'choose-plan'
@@ -75,14 +64,9 @@ export type ShareFailureRecovery =
   | 'try-again'
   | 'none';
 
-/**
- * Recovery for a failure. A publication whose outcome is uncertain never
- * offers a retry: repeating it could create a duplicate share.
- */
 export function shareFailureRecovery(
   failure: ShareFailure,
 ): ShareFailureRecovery {
-  // An uncertain or landed share is never repeated: either could duplicate it.
   if (failure.commitState !== 'not-committed') return 'none';
   switch (failure.kind) {
     case 'authentication':

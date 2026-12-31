@@ -16,8 +16,6 @@ export interface CloudTurnSubmissionTiming {
   readonly scenario: 'send' | 'new_task';
 }
 
-// Browser-owned command/draft objects: nothing is serialized or retained once
-// a cancelled draft and its command leave the UI.
 const submissions = new WeakMap<object, CloudTurnSubmissionTiming>();
 
 export function createCloudSubmissionTiming(
@@ -52,8 +50,6 @@ interface TurnTiming {
   turnId?: string;
 }
 
-// Observations survive a client rebuild, but never an unbounded chat history.
-// No text, prompts, tokens, attachments, URLs or credentials enter this map.
 const turns = new Map<string, TurnTiming>();
 const MAX_OBSERVED_CHATS = 128;
 
@@ -121,21 +117,16 @@ export function recordCloudTurnPhase(
         ? 0
         : Math.max(0, performance.now() - turn.startedAt),
   };
-  // Observability must never change delivery or queue semantics.
   try {
     browserTelemetry.addAction('cloud.turn_latency', detail);
     if (typeof performance.mark === 'function') {
-      // Retain only the newest entry. PerformanceObservers still receive each
-      // mark, allowing local browser benchmarks without a telemetry backend.
       performance.clearMarks('cloud.turn_latency');
       performance.mark('cloud.turn_latency', {
         detail,
         ...(phase === 'user_submit' ? { startTime: turn.startedAt } : {}),
       });
     }
-  } catch {
-    // The page still works when RUM or User Timing is unavailable.
-  }
+  } catch {}
 }
 
 export function clearCloudTurnTiming(chatId: string): void {

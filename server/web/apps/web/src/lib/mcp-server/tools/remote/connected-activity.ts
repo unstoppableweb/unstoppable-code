@@ -16,7 +16,6 @@ export function count(value: unknown): number | undefined {
     : undefined;
 }
 
-/** Only positive facts or explicitly published aspect state participate. */
 export function connectedChatActivity(
   chat: AgentTask,
   remote: ResolvedRemote,

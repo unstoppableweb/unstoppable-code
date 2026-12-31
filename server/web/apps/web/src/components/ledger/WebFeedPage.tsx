@@ -14,13 +14,11 @@ import {
 } from '@/lib/canopy-client/web-ledger-feed-client';
 import { FEED_PAGE_HREF } from './feed-paths';
 
-/** The web reads the mirror only: it has no device of its own to show. */
 const WEB_FEED_AUDIENCES: readonly LedgerFeedAudience[] = ['mine', 'teammates'];
 
 const FEED_CHROME = { activeNavKey: 'feed' } as const;
 const FEED_CHROME_SCOPE = { path: FEED_PAGE_HREF, descendants: false };
 
-/** Whether the tab is on screen; the Feed looks for activity only then. */
 function useDocumentVisible(): boolean {
   const [visible, setVisible] = useState(
     () =>
@@ -36,15 +34,6 @@ function useDocumentVisible(): boolean {
   return visible;
 }
 
-/**
- * The web Feed: the shared Feed page, read only, over the browser-session
- * mirror reads. Its store lives as long as the page and belongs to the
- * account the page was rendered for (the route keys it by account), so
- * another account's replies never land in it and nothing outlives a sign-out.
- *
- * With a workflow run (`?run=`, CAN-6422), it shows only the entries that
- * run's agents wrote; the route keys the page by run too.
- */
 export function WebFeedPage({
   pipelineExecutionId,
 }: {

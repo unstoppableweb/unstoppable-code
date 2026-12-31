@@ -11,7 +11,6 @@ import {
   stringifyJson,
 } from './responses-tool-schemas';
 
-/** Gateway ids whose tools AI Gateway declares to Gemini (Vertex AI or the Gemini API). */
 export function isGeminiGatewayModel(modelId: string | undefined): boolean {
   return modelId?.startsWith('google/') === true;
 }
@@ -22,10 +21,6 @@ type GeminiToolConverter = (
   inlineRefs: boolean,
 ) => JsonSchemaValue;
 
-/**
- * Convert one request's tool schemas under one shared work budget, counting
- * the schemas that changed.
- */
 function geminiRequestConverter(
   onLossy: (report: StrictToolSchemaLossyReport) => void,
 ): { convert: GeminiToolConverter; changed: () => number } {
@@ -48,11 +43,6 @@ function geminiRequestConverter(
   return { convert, changed: () => changed };
 }
 
-/**
- * Rewrite, in place, every tool parameters schema in a Responses request body
- * into the subset Gemini function declarations accept. Returns how many
- * schemas changed.
- */
 export function rewriteGeminiResponsesRequestTools(
   payload: Record<string, unknown>,
   onLossy: (report: StrictToolSchemaLossyReport) => void = () => {},
@@ -61,22 +51,11 @@ export function rewriteGeminiResponsesRequestTools(
   rewriteResponsesToolSchemas(
     payload,
     ({ namespace, name, parameters, deferred }) =>
-      convert(
-        namespace ? `${namespace}.${name}` : name,
-        parameters,
-        // Tools found by tool search reach Gemini as a function response,
-        // where a `$ref` key names a response part.
-        deferred,
-      ),
+      convert(namespace ? `${namespace}.${name}` : name, parameters, deferred),
   );
   return changed();
 }
 
-/**
- * Rewrite, in place, every custom tool `input_schema` in an Anthropic Messages
- * request body into the subset Gemini function declarations accept. Returns
- * how many schemas changed.
- */
 export function rewriteGeminiMessagesRequestTools(
   payload: Record<string, unknown>,
   onLossy: (report: StrictToolSchemaLossyReport) => void = () => {},

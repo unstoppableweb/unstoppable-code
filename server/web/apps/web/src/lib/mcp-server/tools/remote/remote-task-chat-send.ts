@@ -46,6 +46,7 @@ import {
   connectedChatWriteInProgressError,
   connectedChatWriteReceiptId,
   readConnectedChatWriteCommandPlan,
+  connectedChatShownPlugins,
   readConnectedChatWritePluginSelections,
   connectedChatWriteStep,
   connectedChatWriteUnknownError,
@@ -323,11 +324,15 @@ function worktreeSettingEnvelopes(
   }
   if (input.settings?.plugins !== undefined) {
     if (pluginSelections === undefined) return null;
+    const shown = connectedChatShownPlugins(target.loaded);
     const payload = {
       projectId: local.localWorkspaceId,
       worktreeId: local.localWorktreeId,
       chatId: local.localChatId,
       selections: pluginSelections,
+      ...(shown === undefined
+        ? {}
+        : { basedOnChatPlugins: { pluginSelections: shown } }),
     } satisfies RemoteControlChatSetPluginSelectionsPayload;
     envelopes.push({
       projectId: target.loaded.task.projectId,
@@ -335,7 +340,11 @@ function worktreeSettingEnvelopes(
       type: 'portal.chat.set_plugin_selections',
       target: address.target,
       payload,
-      derived: { ...derived, selections: pluginSelections },
+      derived: {
+        ...derived,
+        selections: pluginSelections,
+        ...(shown === undefined ? {} : { basedOnSelections: shown }),
+      },
     });
   }
   return envelopes;
@@ -417,11 +426,17 @@ function savedWorktreeSettingEnvelopes(
     ) {
       return null;
     }
+    const shown = readConnectedChatWritePluginSelections(
+      plugins.derived.basedOnSelections,
+    );
     const payload = {
       projectId: localWorkspaceId,
       worktreeId: localWorktreeId,
       chatId: localChatId,
       selections,
+      ...(shown === null
+        ? {}
+        : { basedOnChatPlugins: { pluginSelections: shown } }),
     } satisfies RemoteControlChatSetPluginSelectionsPayload;
     if (
       !verifyConnectedCommandEnvelope(plugins.snapshot, {
@@ -683,12 +698,6 @@ function prepareSend(
   };
 }
 
-/**
- * The command a send step puts on the wire. Directly, a Work Entry chat is
- * addressed like any chat on the computer, by its cowork project and Work
- * Entry. The saved envelope keeps the standalone send, so a retry rebuilds
- * and verifies the same send.
- */
 function wireSend(
   remote: ResolvedRemote,
   send: Pick<ConnectedChatWriteCommandEnvelope, 'type' | 'target' | 'payload'>,
@@ -848,12 +857,6 @@ function confirmationTargets(
   ];
 }
 
-/**
- * A computer connected for agents takes a queued message, optionally with the
- * chat's plugins (CAN-7445): like Portal, a worktree chat's plugins are set
- * by a `send-set-plugins` step before the send, and a Work Entry chat keeps
- * refusing them (S10). Other settings, steer and interrupt are not available.
- */
 function directSendRefusal(
   input: HostTaskChatSendInput,
 ): ReturnType<typeof toolError> | null {
@@ -1107,7 +1110,6 @@ async function resumeSavedQueueControl(
   const localChatId = nonEmptyString(saved.derived.localChatId);
   const localQueueId = nonEmptyString(saved.derived.localQueueId);
   const operationKey = input.idempotencyKey;
-  // A standalone send carries no worktree; its control routes by the Work Entry.
   const standalone = sent.type === 'portal.standalone_chat.send';
   if (
     localWorkspaceId === null ||
@@ -1466,8 +1468,6 @@ async function run(
       }
     }
     if (savedPrepared !== null) {
-      // Resume the bound command before requiring the chat to remain visible.
-      // The runner still owns missing-row and delivery-aware retry safety.
       resumedSend = await connectedChatWriteStep(context, remote, {
         operation: OPERATION,
         operationKey,
@@ -1899,7 +1899,6 @@ async function run(
         ? connectedChatAddress(target.loaded)
         : null;
     if (directAddress !== null) {
-      // Saved with the plan so a resumed send can address it directly.
       prepared = {
         ...prepared,
         derived: {
@@ -2011,8 +2010,6 @@ async function run(
       send.kind === 'failed' ||
       (isRecord(send.response) && send.response.ok === false)
     ) {
-      // Keep the pending receipt and its failed command progress. A retry must
-      // reconcile this same command and replay the failure, never send again.
       return await releasePending(
         context,
         operationKey,

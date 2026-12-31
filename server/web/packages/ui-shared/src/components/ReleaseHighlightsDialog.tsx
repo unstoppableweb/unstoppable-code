@@ -8,23 +8,11 @@ import { DialogModal } from '../primitives/DialogModal';
 import { ReleaseHighlightsList } from './ReleaseHighlightsList';
 
 export interface ReleaseHighlightsDialogProps {
-  /** Product name from the host's brand runtime. */
   readonly appName: string;
-  /** Entry with brand tokens already applied. */
   readonly entry: ReleaseNotesEntry;
   readonly onClose: () => void;
-  /**
-   * Destination for "View full release notes". Rendered as a real link when
-   * no `onOpenFullNotes` callback is supplied.
-   */
   readonly fullNotesHref?: string | null;
-  /**
-   * Host-owned opener (for example, the desktop external-open bridge). When
-   * supplied, the action is a button that invokes it; the dialog stays open
-   * and a rejection is swallowed so it never surfaces as an unhandled promise.
-   */
   readonly onOpenFullNotes?: () => void | Promise<void>;
-  /** Where focus lands on close if the opening control is gone. */
   readonly restoreFocusRef?: RefObject<HTMLElement | null>;
   readonly dataTestId?: string;
 }
@@ -44,9 +32,7 @@ export function ReleaseHighlightsDialog({
     if (!onOpenFullNotes) return;
     try {
       void Promise.resolve(onOpenFullNotes()).catch((): void => undefined);
-    } catch {
-      // A synchronous host failure must not close or break the dialog.
-    }
+    } catch {}
   };
 
   let fullNotesAction: JSX.Element | null = null;
@@ -88,12 +74,9 @@ export function ReleaseHighlightsDialog({
       initialFocusRef={gotItRef}
       restoreFocusRef={restoreFocusRef}
       dataTestId={dataTestId}
-      // The body scrolls on its own so the actions stay reachable for long
-      // releases and short windows.
       scrollableBody={false}
     >
       <div
-        // Focusable, so Safari keyboard users can scroll a long release.
         tabIndex={0}
         role="region"
         aria-label="Release highlights"

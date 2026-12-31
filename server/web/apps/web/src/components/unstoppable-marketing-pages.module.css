@@ -1,27 +1,3 @@
-/*
- * Mode-aware color aliases for this stylesheet.
- *
- * `--primitive-*` ramps are byte-identical in `[data-theme='unstoppable']`
- * and `[data-theme='unstoppable'].dark` (see
- * packages/ui-shared/src/styles/generated-theme-tokens.css) - only the
- * semantic layer inverts. A primitive referenced straight from a declaration
- * is therefore exactly as mode-blind as a raw hex literal, so every
- * non-semantic color here is bound below and re-pointed for dark mode.
- * `scripts/brand/check-theme-token-usage.mjs` enforces both halves.
- *
- * The alias names carry a `--um-` prefix because CSS Modules do not scope
- * custom properties, and this sheet's `.marketingMain` renders inside
- * `unstoppable-code-landing.module.css`'s `.root` (see
- * unstoppable-marketing-shell.tsx). A shared name would be a single inherited
- * value with two owners; the two sheets already disagreed on
- * `--u-ink-on-inverse`. The landing sheet uses `--uc-`.
- *
- * These pages have several independent roots (the shell `main`, plus stages
- * that can render outside it), so the aliases are declared on each of them.
- * `-on-inverse` marks ink that sits on a `--bg-inverse` panel, which is black
- * in light mode and white in dark mode - it moves the opposite way from the
- * page-surface aliases.
- */
 .marketingMain,
 .pageHero,
 .pricingHero,
@@ -49,34 +25,16 @@
 }
 
 .marketingMain {
-  /* `--uc-header-height` comes from the landing sheet's `.root`, which always
-     wraps this element (see unstoppable-marketing-shell.tsx). */
   min-height: calc(100vh - var(--uc-header-height));
   background: var(--bg-secondary);
-  /* The marketing surface roles, captured for `.publicContent` below. A custom
-     property set to `var(...)` resolves here and inherits as a value, so
-     re-binding `--bg-base` / `--bg-secondary` further down is not a cycle.
-     Both sources are semantic tokens, so these invert with `.dark` unaided. */
   --um-surface-page: var(--bg-secondary);
   --um-surface-panel: var(--bg-base);
 }
 
-/* The redesigned pages' surface (`surface` on the shell, Daniil,
- * 2026-12-02): the main area paints the page surface the header and footer
- * use, not the older bg-secondary. */
 :global([data-page-surface]) > .marketingMain {
   background: var(--uc-page-surface);
 }
 
-/* The reused functional panels (pricing tiers, download cards, checkout) apply
-   legacy semantic foreground utilities that were tuned for the app chrome, not
-   for this marketing surface. Re-point them at the roles this surface wants.
-   Every value here is a token, so both color modes invert with the `dark`
-   class — these pages are NOT light-only.
-
-   The `:where(:not(.publicContent *))` guard keeps each rule's specificity and
-   its effect on every other marketing page, while leaving public share and
-   profile bodies on their own utility colors (see `.publicContent`). */
 .marketingMain :global(.fg-primary):where(:not(.publicContent *)) {
   color: var(--bg-inverse) !important;
 }
@@ -89,69 +47,28 @@
   color: var(--um-accent-text) !important;
 }
 
-/*
- * Public share and profile bodies (`PublicPageShell`).
- *
- * These pages were built for the app chrome and are styled with Tailwind
- * utilities, including inside shared `@canopy/ui-shared` components. The
- * marketing stylesheets are unlayered, so their element rules beat every
- * utility. This scope hands the bodies their own styles back in one place
- * instead of restyling each page, and it cannot reach a brand without a
- * marketing surface because the class is only rendered on the marketing branch.
- */
 .publicContent {
-  /* The sticky marketing header's height, for the page bodies' sticky asides
-     and scroll margins. Read from the landing sheet so it cannot drift. */
   --public-header-offset: var(--uc-header-height);
-  /* The app paints its page with `--bg-base` and its fills and hover washes
-     with `--bg-secondary`; this surface uses them the other way round. Swap the
-     roles so `bg-secondary` fields and washes stay visible on the page, and
-     `bg-base` fills match it. Covers the alpha forms and `ring-offset-base`.
-
-     The swap has two limits. It does not reach UI portaled to `body`, which
-     sits outside this scope and keeps the app's own roles: today that is the
-     profile stat cards' tooltips. And it does not reach the aliases
-     `canopy-tokens.css` resolves at `:root` (`--bg-popover`,
-     `--bg-activity-card-hover`, `--fg-tooltip-inverse`), so `bg-popover` here
-     is still the page colour. Re-bind those aliases in this block if a body
-     comes to depend on them. */
   --bg-base: var(--um-surface-page);
   --bg-secondary: var(--um-surface-panel);
 }
 
-/* Undo `.root a { color: inherit; text-decoration: none }` from the landing
-   sheet, so accent links, on-accent button labels, hover underlines, and
-   Markdown link styles apply again. `revert-layer` here drops every unlayered
-   declaration of these properties on a body link, not only that rule, and
-   falls back to Tailwind's layered utilities. An unlayered link rule added
-   elsewhere would be dropped inside this scope too. */
 .marketingMain .publicContent a {
   color: revert-layer;
   text-decoration: revert-layer;
 }
 
-/* Undo `.root button, .root a { user-select: none; ... }`: body links and
-   buttons hold text a reader may want to select. The prefixed property is
-   listed because the build does not prefix `revert-layer`. */
 .marketingMain .publicContent :is(a, button) {
   -webkit-user-select: revert-layer;
   user-select: revert-layer;
   -webkit-tap-highlight-color: revert-layer;
 }
 
-/* Wide bodies adopt the `/blog` column (`.pageHero`).
-
-   This selects on a utility class name, not a dedicated hook: each share and
-   profile page marks its one page column with `max-w-6xl`. Any other element
-   carrying that utility inside this scope gets the same width and gutter, and
-   a nested pair doubles the gutter. `public-pages-marketing-shell.spec.mjs`
-   fails on a nested pair. */
 .publicContent :global(.max-w-6xl) {
   max-width: 1240px;
   padding-inline: 40px;
 }
 
-/* Focused and hash-targeted items clear the sticky header. */
 .publicContent :where(a, button, input, [tabindex], :target) {
   scroll-margin-top: calc(var(--public-header-offset) + 16px);
 }
@@ -299,14 +216,9 @@
   height: 48px;
 }
 
-/*
- * Pricing in the homepage's layout: the 1200px column, the section heading
- * type, hairline cards, and the same capsule buttons.
- */
 .pricingHero {
   width: min(1200px, 100% - 48px);
   margin: 0 auto;
-  /* The homepage hero's 132px gap under the header. */
   padding: 132px 0 160px;
 }
 
@@ -346,14 +258,12 @@
   text-align: left;
 }
 
-/* The recommended column differs only by its badge and its accent button. */
 .pricingGrid :global([data-testid^='pricing-tier-'][data-highlighted='true']) {
   border-color: color-mix(in oklab, var(--bg-inverse) 8%, transparent);
   box-shadow: none;
 }
 
 .pricingGrid :global([data-testid^='pricing-tier-']) > span:first-child {
-  /* The homepage's outlined "Free" badge, on the title row's right edge. */
   top: 24.5px;
   right: 24px;
   left: auto;
@@ -383,25 +293,14 @@
   margin-top: 40px;
 }
 
-/*
- * Bullets, check and copy alike, read as primary ink. `!important` outranks
- * the marketing main's own `!important` remap of `.fg-secondary`.
- */
 .pricingGrid :global([data-testid^='pricing-tier-']) li > span {
   color: var(--fg-primary) !important;
 }
 
-/*
- * The homepage's secondary capsule: white fill, hairline ring in the shadow
- * band. Keyed on the CTA hook rather than the tag: the public CTA is a link,
- * while the signed-in states render a button (purchase) or a span (current /
- * included / canceling plan).
- */
 .pricingGrid
   :global([data-testid^='pricing-tier-'] [data-testid^='pricing-cta-']) {
   position: relative;
   height: 44px;
-  /* Pulled out of the card's 24px padding so the button sits 16px from the edges. */
   margin: 56px -8px -8px;
   min-height: 44px;
   padding: 0 20px;
@@ -419,7 +318,6 @@
   transition: background-color 160ms ease;
 }
 
-/* Inert states (current, included, canceling plan) read muted, never hover. */
 .pricingGrid
   :global([data-testid^='pricing-tier-'] span[data-testid^='pricing-cta-']) {
   color: var(--fg-quaternary) !important;
@@ -449,7 +347,6 @@
   opacity: 1;
 }
 
-/* The homepage's accent capsule (Figma 65:8256) on the recommended column. */
 .pricingGrid
   :global(
     [data-testid^='pricing-tier-'][data-highlighted='true']
@@ -536,11 +433,6 @@
   padding: 72px 40px 96px;
 }
 
-/*
- * The marketing auth surfaces dropped their theme toggle while the stylesheet
- * was light-only; now that the sheet is tokenized and inverts, the control is
- * meaningful again and belongs on the same stage as the non-marketing branch.
- */
 .authThemeToggle {
   position: absolute;
   z-index: 1;
@@ -561,10 +453,6 @@
   color: var(--fg-primary);
 }
 
-/*
- * Display-sized slogan. It is a <p>, not a heading, so each auth page keeps its
- * own <h1> (see UnstoppableAuthAside).
- */
 .authAside .authAsideSlogan {
   max-width: 480px;
   margin: 0;
@@ -600,10 +488,6 @@
   color: var(--fg-secondary);
 }
 
-/* The hosted marketing form deliberately owns a dark token scope in both
-   page modes. This keeps sign-in prominent without hand-inverting individual
-   form controls, errors, or focus states. Native desktop sign-in opens this
-   hosted page; its local account-connection UI is a different surface. */
 .authCard {
   display: flex;
   min-width: 0;
@@ -750,16 +634,6 @@
     grid-template-columns: 1fr;
   }
 
-  /*
-   * Single-column stacking put the marketing aside above the form, dropping the
-   * sign-in CTA below the fold on a phone. `order` reorders the in-flow grid
-   * items only: `.authThemeToggle` is absolutely positioned, so it is not a grid
-   * item and keeps its stage-anchored corner. DOM order is deliberately
-   * unchanged - the aside holds no focusable node and no heading (see
-   * UnstoppableAuthAside), so the reading sequence stays meaningful either way,
-   * and reordering the markup would only move the visual/DOM mismatch onto the
-   * two-column desktop layout.
-   */
   .authCard {
     order: -1;
   }
@@ -770,7 +644,6 @@
 }
 
 @media (max-width: 640px) {
-  /* Blog surfaces still take their gutter from .pageHero itself. */
   .pageHero {
     padding: 72px 16px 84px;
   }
@@ -779,7 +652,6 @@
     padding-inline: 16px;
   }
 
-  /* Pricing carries its own inset (width: min(1200px, 100% - 48px)). */
   .pricingHero {
     padding: 56px 0 96px;
   }
@@ -823,11 +695,6 @@
   .authStage {
     min-height: 0;
     gap: 14px;
-    /* Clears `.authThemeToggle` (absolute, top: 16px, 36px tall) now that the
-       card - not the dark aside - is the first thing under it. `/invite/[code]`
-       renders this stage without a toggle and simply inherits the padding;
-       the extra space is harmless there. Portrait phones only - a landscape
-       phone is wider than 640px, so it keeps the base stage/card padding. */
     padding: 56px 16px 72px;
   }
 

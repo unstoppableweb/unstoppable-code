@@ -1,40 +1,6 @@
-/**
- * Golden: the shared messaging channel core (CAN-9003).
- *
- * Carries messages end to end through the core with a throwaway test
- * adapter: the generic webhook endpoint, the dispatch worker and the reply
- * worker that `createChannelWorkers` builds, over in-memory implementations
- * of the channel-table store ports, a scripted resolver and a scripted
- * Orchestrator session. The adapter only verifies and parses its webhook,
- * words the copy and records its calls; every decision is the core's.
- *
- * Pins: an unverified request touches nothing; a message is recorded once
- * per event key with its text only as ciphertext and announced with an
- * IDs-only job; it reaches only its sender's linked computer, once, under
- * the derived tab and message IDs, across redelivered webhooks and jobs;
- * the answer is posted once under its post key and the working signal is
- * set and then cleared; an unlinked sender hears one setup notice a day and
- * nothing reaches any computer; a sleeping computer gets the offline status
- * and no session; a reply whose turn armed a watcher is an acknowledgment
- * followed by exactly one result; every visible post (a reply, a result, the
- * greeting) names its linked owner's Orchestrator as its author, and a
- * private notice names none (CAN-9800); and no log line carries the text or
- * the sender's id. An ambient message (CAN-9801) on stores that can't hold it
- * to its claim, stop and limits is acked unsent, and the core asks a channel
- * to settle whose agent a message goes to (CAN-9802) only for an ambient one.
- * Topic posts (CAN-9803): the matching rule weighs an id 1.0, a name 0.6 and
- * a phrase 0.3 and ranks candidates by their sum; the relevance competition
- * asks at most three reachable computers in rank order, skipping offline
- * ones, gives the reply to the highest score of at least 60 (ties to the
- * higher match sum, then the first answer), ignores answers after its window,
- * and gives it to nobody when no score reaches the cutoff.
- *
- * What it does not prove: the Prisma stores' SQL over the channel tables,
- * or Slack's binding (the Slack goldens pin that).
- */
-
 import { createHmac } from 'node:crypto';
 import { inspect } from 'node:util';
+import { BOT_SILENCE_TOKEN } from '@canopy/agent-transcript/lib/bot-silence';
 import type { PublishResult } from '@canopy/pubsub';
 import type { RemoteControlChatMessage } from '@canopy/protocol/remote-control/shell';
 import {
@@ -69,6 +35,10 @@ import {
   type ChannelEventRecord,
   type ChannelReplyJobBody,
 } from '@/lib/messaging-channels/core/ingress';
+import {
+  isFollowUpEligible,
+  type ChannelFollowUpWindow,
+} from '@/lib/messaging-channels/core/follow-up-window';
 import type { ChannelLinkTarget } from '@/lib/messaging-channels/core/link-evaluation';
 import type {
   ChannelOrchestratorMessage,
@@ -100,25 +70,29 @@ const TEXT = 'please summarize the open pull requests';
 const START = Date.parse('2026-12-03T12:00:00Z');
 const DISPATCH_TOOL = 'DispatchAction';
 
-// ---------------------------------------------------------------------------
-// The throwaway test adapter
-// ---------------------------------------------------------------------------
-
 interface AdapterCall {
   readonly call: string;
   readonly target: ChannelReplyTarget;
   readonly text?: string;
   readonly key?: string;
-  /** Whose agent a visible post speaks for (CAN-9800). */
   readonly author?: ChannelPostAuthor;
 }
 
 let calls: AdapterCall[] = [];
 
+const NO_FOLLOW_UPS: ChannelFollowUpWindow = { open: null, anchor: null };
+let followUpWindow = NO_FOLLOW_UPS;
+
 const ok = (ref: string | null = null): ChannelCallResult => ({
   ok: true,
   ref,
 });
+
+function kindOf(value: string): 'mention' | 'follow_up' | 'direct_message' {
+  return value === 'mention' || value === 'follow_up'
+    ? value
+    : 'direct_message';
+}
 
 function sign(body: string): string {
   return createHmac('sha256', SECRET).update(body).digest('hex');
@@ -155,7 +129,6 @@ const testAdapter: ChannelAdapter<string> = {
         message: {
           eventKey: field('eventKey'),
           address: {
-            // A misbehaving adapter could name another channel.
             channel: field('channel') === 'slack' ? 'slack' : 'test',
             realm: REALM,
             conversationId: CHAT,
@@ -163,7 +136,7 @@ const testAdapter: ChannelAdapter<string> = {
             senderId: field('sender'),
           },
           messageId: field('messageId'),
-          kind: field('kind') === 'mention' ? 'mention' : 'direct_message',
+          kind: kindOf(field('kind')),
           text: field('text'),
           fileCount: 0,
           sentAt: new Date(clock),
@@ -206,7 +179,6 @@ const testAdapter: ChannelAdapter<string> = {
   },
   dispatch: {
     postPrivate: async (_token, target, text, ...rest: unknown[]) => {
-      // A notice only the sender sees speaks for no agent.
       expect(rest.slice(1)).toEqual([]);
       calls.push({ call: 'postPrivate', target, text });
       return ok();
@@ -252,10 +224,6 @@ const testAdapter: ChannelAdapter<string> = {
   },
 };
 
-// ---------------------------------------------------------------------------
-// In-memory channel tables: the Prisma stores' semantics on a fake clock
-// ---------------------------------------------------------------------------
-
 type MemRow = ChannelTableRow;
 
 interface EventState {
@@ -295,7 +263,6 @@ interface MappingState {
 }
 
 let clock = START;
-/** Ambient owner settlements the core asked for (CAN-9802). */
 let settles: string[] = [];
 let events: EventState[] = [];
 let mappings: MappingState[] = [];
@@ -495,10 +462,9 @@ const stores: ChannelTableStores<MemRow> = {
     },
   },
   followUps: {
-    isEligible: async () => false,
+    isEligible: async (row) =>
+      isFollowUpEligible(followUpWindow, row.eventTime),
     stopConversation: async () => undefined,
-    // CAN-9802: the core asks a channel whose agent an ambient message goes
-    // to; these stores never hold one, so it is never asked.
     settleAmbientOwner: async (row) => {
       settles.push(row.eventKey);
       return { kind: 'owner', row };
@@ -673,12 +639,7 @@ const stores: ChannelTableStores<MemRow> = {
   },
 };
 
-// ---------------------------------------------------------------------------
-// The resolver, the computer, the publishers and the logs
-// ---------------------------------------------------------------------------
-
 const REMOTE_ID = '11111111-1111-4111-8111-111111111111';
-/** The author every visible post of `linked()`'s owner carries (CAN-9800). */
 const OWNER_AUTHOR: ChannelPostAuthor = {
   userId: 42,
   agent: { kind: 'orchestrator' },
@@ -707,7 +668,6 @@ let turns = new Map<string, ChannelTurnStatus>();
 let replies = new Map<string, RemoteControlChatMessage[]>();
 let following = new Map<string, RemoteControlChatMessage[]>();
 let dispatchJobs: ChannelDispatchJobBody[] = [];
-/** When set, the computer refuses every send with this reason. */
 let sendRejection: string | null = null;
 let enabledAnswer: () => Promise<boolean> = async () => true;
 let publishAnswer: () => Promise<PublishResult> = async () => ({
@@ -866,6 +826,7 @@ beforeAll(() => {
 
 beforeEach(() => {
   clock = START;
+  followUpWindow = NO_FOLLOW_UPS;
   settles = [];
   events = [];
   mappings = [];
@@ -892,7 +853,6 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  // Nothing the person wrote, and nobody's app id, reaches a log line.
   const recorded = inspect(logs, { depth: 8 });
   expect(recorded).not.toContain(TEXT);
   expect(recorded).not.toContain(SENDER);
@@ -951,8 +911,6 @@ describe('carrying a message end to end', () => {
         },
         text: 'Two pull requests are open.',
         key: channelPostKey(KEY, 'final'),
-        // CAN-9800: the post speaks for the linked owner's Orchestrator; the
-        // adapter words the attribution line, never the model.
         author: OWNER_AUTHOR,
       },
     ]);
@@ -963,7 +921,6 @@ describe('carrying a message end to end', () => {
       'endWorking',
     ]);
     expect(mappingOf(KEY)?.outcome).toBe('replied');
-    // An owner is settled only for an ambient message (CAN-9802).
     expect(settles).toEqual([]);
   });
 
@@ -990,11 +947,29 @@ describe('carrying a message end to end', () => {
     ).toHaveLength(1);
   });
 
+  it('answers untagged replies for 24 hours after the last post, and none later or once stopped', async () => {
+    const day = 24 * 60 * 60_000;
+    const answered: string[] = [];
+    for (const [name, open, age] of [
+      ['inside', true, day],
+      ['outside', true, day + 1],
+      ['stopped', false, 60_000],
+    ] as const) {
+      followUpWindow = { open, anchor: new Date(clock - age) };
+      const before = sends.length;
+      await webhook(
+        messageFields({ kind: 'follow_up', eventKey: name, messageId: name }),
+      );
+      expect(await dispatchAll()).toEqual(['ack']);
+      if (sends.length > before) answered.push(name);
+    }
+    expect(answered).toEqual(['inside']);
+  });
+
   it('a crash after the send resends the same IDs and records once', async () => {
     await webhook(messageFields());
     const [job] = dispatchJobs;
     if (job === undefined) throw new Error('no job');
-    // The first attempt sent, then lost its claim before the mapping.
     const event = events[0];
     if (event === undefined) throw new Error('no event');
     event.sendStartedAt = new Date(clock);
@@ -1128,8 +1103,6 @@ describe('trusted worker ingress', () => {
     };
     await workers().receiveTrustedEvent(event);
     await dispatchAll();
-    // Fail closed: no computer is reached and nothing is posted, and the
-    // channel is never asked whose agent it goes to (CAN-9802).
     expect(settles).toEqual([]);
     expect(opens).toBe(0);
     expect(sends).toHaveLength(0);
@@ -1260,6 +1233,24 @@ describe('refusals', () => {
   });
 });
 
+describe('a turn that ended with the silence token (CAN-11194)', () => {
+  it('answers the person with a status, never the token', async () => {
+    await webhook(messageFields());
+    await dispatchAll();
+    const [job] = replyJobs;
+    if (job === undefined) throw new Error('no reply job');
+    turns.set(USER_MESSAGE_ID, { state: 'completed', worktreeId: 'entry-1' });
+    replies.set(USER_MESSAGE_ID, [message('assistant', BOT_SILENCE_TOKEN)]);
+    expect(await workers().handleReply(job, replyContext())).toBe('ack');
+    const posted = calls
+      .filter((call) => call.call === 'reply.postKeyed')
+      .map((call) => call.text);
+    expect(posted).toHaveLength(1);
+    expect(posted[0]).not.toContain(BOT_SILENCE_TOKEN);
+    expect(mappingOf(KEY)?.outcome).toBe('turn_stopped');
+  });
+});
+
 describe('a handed-off task', () => {
   it('posts the acknowledgment, then exactly one result from the watcher turn', async () => {
     await webhook(messageFields());
@@ -1301,7 +1292,6 @@ describe('a handed-off task', () => {
         ],
       }),
     ]);
-    // The acknowledgment posts and the row stays open for the result.
     expect(await workers().handleReply(job, replyContext())).toBe('nack');
     expect(
       calls
@@ -1398,7 +1388,6 @@ describe("a computer's refusal of a channel's message", () => {
         ).toBe('other');
       }
     }
-    // The test adapter has no gate texts of its own.
     expect(
       classifyChannelSendRefusal(
         'test',
@@ -1532,7 +1521,6 @@ describe('ingress hardening (CAN-9039)', () => {
 });
 
 describe('topic posts: the matching rule and the relevance competition (CAN-9803)', () => {
-  /** A clock the competition's window runs on; `sleep` resolves on `advance`. */
   function virtualTime(): {
     now: () => number;
     sleep: (ms: number, signal: AbortSignal) => Promise<void>;
@@ -1609,8 +1597,6 @@ describe('topic posts: the matching rule and the relevance competition (CAN-9803
       ],
       10,
     );
-    // Two phrases are 0.6 (a too-short term never matches); a name and a
-    // phrase 0.9; the number and a name 1.6.
     expect(ranked).toEqual([{ person: 'pull-request', sum: 1.6 }]);
   });
 
@@ -1621,7 +1607,6 @@ describe('topic posts: the matching rule and the relevance competition (CAN-9803
     const ranked = rankInterestCandidates(
       post,
       [
-        // An ordinary word marked as an id counts as a phrase: 0.3.
         {
           person: 'inflated',
           terms: prepareInterestTerms([
@@ -1662,7 +1647,6 @@ describe('topic posts: the matching rule and the relevance competition (CAN-9803
       {
         reach: async (person) => {
           reached.push(person);
-          // `first` is offline.
           return scores(person);
         },
         now: time.now,
@@ -1671,7 +1655,6 @@ describe('topic posts: the matching rule and the relevance competition (CAN-9803
     );
     await time.advance(0);
     const settled = await outcome;
-    // A post matching five people reaches at most three computers.
     expect(asked.sort()).toEqual(['fourth', 'second', 'third']);
     expect(settled).toMatchObject({
       winner: { person: 'third' },
@@ -1703,10 +1686,7 @@ describe('topic posts: the matching rule and the relevance competition (CAN-9803
       },
     );
     await time.advance(0);
-    // The first is still resolving: it holds one of the three places, so the
-    // second and third are asked at once and the fourth waits.
     expect(asked.sort()).toEqual(['second', 'third']);
-    // It turns out unreachable: its place goes to the fourth.
     resolveFirst(null);
     await time.advance(0);
     expect(asked.sort()).toEqual(['fourth', 'second', 'third']);
@@ -1761,7 +1741,6 @@ describe('topic posts: the matching rule and the relevance competition (CAN-9803
       },
     );
     await time.advance(0);
-    // No time passes: the fourth can never be asked, so nothing waits on it.
     expect(await outcome).toMatchObject({
       winner: { person: 'a' },
       contacted: 3,

@@ -1,9 +1,3 @@
-// ---------------------------------------------------------------------------
-// Pull request merges with a user token (REG-3025).
-// Server-only. Validated wrappers over `GitHubUserClient` writes and the two
-// reads a merge needs (allowed merge methods, a merge-queue rule).
-// ---------------------------------------------------------------------------
-
 import { z } from 'zod';
 import { GitHubApiError } from './app-client';
 import { isGitHubOwnerLogin, isGitHubRepositoryName } from './repository-url';
@@ -46,7 +40,6 @@ const mergeSettingsSchema = z.object({
   allow_rebase_merge: z.boolean().optional(),
 });
 
-/** The repository's first allowed merge method, in the desktop's order. */
 export async function getPreferredMergeMethod(
   client: GitHubUserClient,
   ref: RepositoryRef,
@@ -62,7 +55,6 @@ export async function getPreferredMergeMethod(
 
 const rulesSchema = z.array(z.object({ type: z.string() }).passthrough());
 
-/** Whether the branch's active rules require a merge queue. */
 export async function branchRequiresMergeQueue(
   client: GitHubUserClient,
   ref: RepositoryRef & { readonly branch: string },
@@ -76,10 +68,6 @@ export async function branchRequiresMergeQueue(
 
 const mergeResultSchema = z.object({ merged: z.boolean() }).passthrough();
 
-/**
- * Merges the pull request only while its head is still `sha` (GitHub answers
- * 409 otherwise). Sent once; never retried.
- */
 export async function mergePullRequest(
   client: GitHubUserClient,
   ref: RepositoryRef & {

@@ -1,18 +1,12 @@
 import { THINKING_LEVELS, type StandardThinkingLevel } from '../thinking/index';
 
 export const AI_GATEWAY_MODEL_CATALOG_VERSION = 11 as const;
-/** First clients that honor exact thinking sets without adding legacy Off. */
 export const AI_GATEWAY_EXACT_THINKING_CATALOG_VERSION = 9 as const;
 export const AI_GATEWAY_MODEL_CATALOG_MAX_MODELS = 500;
 export const AI_GATEWAY_MODEL_CATALOG_MAX_BODY_BYTES = 1024 * 1024;
 
 export const AI_GATEWAY_THINKING_LEVELS = THINKING_LEVELS;
 
-/**
- * Families are data: the hosted catalog serves any key from its family
- * registry. `custom` is reserved for organization gateway rows and is never a
- * registry key.
- */
 export const AI_GATEWAY_CUSTOM_MODEL_FAMILY = 'custom' as const;
 export const AI_GATEWAY_MODEL_FAMILY_KEY_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
@@ -20,37 +14,23 @@ export type AiGatewayHarness = 'claude' | 'codex';
 export type AiGatewayModelFamily = string;
 export type AiGatewayThinkingLevel = StandardThinkingLevel;
 
-/**
- * Controls only the JSON Schema projection used for dynamically injected
- * tools. `flat` strips composition/conditional keywords for restrictive
- * gateway dialects; runtime argument validation is unchanged.
- */
 export type AiGatewayToolSchemaProfile = 'standard' | 'flat';
 
 export interface AiGatewayModel {
-  /** Stable API-owned selection ID; used directly for gateway-only models. */
   id: string;
-  /** Exact provider/model identifier sent to AI Gateway. */
   gatewayId: string;
-  /** Cursor base model ID, without ACP variant suffixes. Discovery grants support. */
   cursorModelId?: string;
   label: string;
   family: AiGatewayModelFamily;
-  /** API-owned display label for the family. */
   familyLabel: string;
   description?: string;
   recommendedHarness: AiGatewayHarness;
   contextWindow: number;
   supportsPromptCaching: boolean;
-  /** v10: gateway image input, explicitly declared by its operator. Absent is unsupported. */
   supportsImages?: boolean;
-  /** Only surface this model when the local package config declares its gateway ID. */
   requiresLocalHarnessSupport: boolean;
-  /** Place this model in the nested More menu for its family. */
   showMoreOnly: boolean;
-  /** Empty means thinking is unsupported; declared entries are exact. */
   supportedThinkingLevels: AiGatewayThinkingLevel[];
-  /** v9: preserve this exact set, including the absence of Off. */
   thinkingLevelsExact?: true;
   toolSchemaProfile: AiGatewayToolSchemaProfile;
 }
@@ -116,7 +96,6 @@ export function isAiGatewayThinkingLevel(
   return typeof value === 'string' && THINKING_LEVEL_ORDER.has(value);
 }
 
-/** Exact, bounded base identity used to reconcile an advertised Cursor model. */
 export function isCursorCatalogModelId(value: unknown): value is string {
   return (
     typeof value === 'string' &&
@@ -215,8 +194,6 @@ export function parseAiGatewayModelCatalogResponse(
   value: unknown,
   bodyByteLength?: number,
 ): AiGatewayModelCatalogResponse {
-  // Retained v6-v8 wire shapes cannot carry v9 exact-thinking metadata.
-  // Promote compatible old servers/caches, retaining legacy effort semantics.
   if (
     isPlainRecord(value) &&
     value.version === 6 &&

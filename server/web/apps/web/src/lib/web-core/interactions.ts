@@ -1,23 +1,3 @@
-// ---------------------------------------------------------------------------
-// Cloud chat questions and tool approvals over the web core (CAN-4162).
-//
-// `core.approval.request.list` / `.respond` and `core.chat.question.respond`
-// delegate to the services the `/api/cloud/chats/:chatId/interactions` routes
-// call, with the same checks: VIEW lists, PROMPT answers a question, and only
-// a signed-in PROMPT holder decides an approval. Core owns every request's
-// lifecycle (first answer wins; a timeout or cancellation settles it without
-// running the tool), so a refused, lost or late call never authorizes one.
-// A request ID names its chat (`<chatId>/<interactionId>`), and every call
-// rechecks the caller's access to that chat before Core sees anything.
-//
-// `core.approval.request.events` (CAN-5709) replays the chat's Core event
-// stream, as `core.events.subscribe` does: each durable `approval.requested`
-// becomes a `request` item, read back through the same list, and each
-// `interaction.resolved` of an approval becomes its settlement. Cursors are
-// Core's event sequence, so a resume is Core's `after`. A cursorless open
-// starts now: a client lists after opening to see what came before.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   CORE_APPROVAL_INSTRUCTION_DEFINITIONS,
@@ -65,13 +45,15 @@ const RESPOND =
 const QUESTION =
   CORE_CHAT_QUESTION_INSTRUCTION_DEFINITIONS['core.chat.question.respond'];
 const EVENTS = CORE_APPROVAL_STREAM_DEFINITIONS['core.approval.request.events'];
+const UNSERVED_ANSWER_FIELDS = [
+  'scope',
+  'expectedRevision',
+  'mainHosted',
+  'commandId',
+] as const;
 
 const log = loggerFor('web-core');
 
-/**
- * Core's interaction timeout (DEFAULT_AGENT_SESSION_INTERACTION_TIMEOUT_MS);
- * a turn's step budget can settle a request sooner.
- */
 const CORE_INTERACTION_TIMEOUT_MS = 10 * 60 * 1000;
 
 const STATE: Readonly<
@@ -89,14 +71,12 @@ const LIST_RESOURCE = {
   resource: 'core.approval.request.list',
 } as const;
 
-/** The caller's access to the chat when it holds `capability`; null otherwise. */
 async function accessFor(
   session: WebCoreSession,
   chatId: string,
   capability: 'VIEW' | 'PROMPT',
 ): Promise<CloudChatAccess | null> {
   if (!isUuid(chatId)) return null;
-  // Loaded on use, as the other domains load the cloud services.
   const { resolveCloudChatAccess } =
     await import('@/lib/cloud/cloud-chat-access');
   const access = await resolveCloudChatAccess(session.user, chatId);
@@ -105,7 +85,6 @@ async function accessFor(
     : null;
 }
 
-/** The chat when the caller holds `capability` on it; null otherwise. */
 async function chatFor(
   session: WebCoreSession,
   chatId: string,
@@ -114,7 +93,6 @@ async function chatFor(
   return (await accessFor(session, chatId, capability))?.chat ?? null;
 }
 
-/** A Core failure as a typed refusal, so the caller knows whether to retry. */
 function coreFailure(
   error: unknown,
   retry: 'same_request' | 'same_idempotency_key',
@@ -135,7 +113,6 @@ function requestOf(chatId: string, approval: CloudChatApproval) {
   const requestedAt = new Date(approval.createdAt);
   return {
     requestId: `${chatId}/${approval.id}`,
-    // One cloud chat is one Core session; its own ID stays server-side.
     sessionId: chatId,
     chatId,
     turnId: null,
@@ -145,7 +122,6 @@ function requestOf(chatId: string, approval: CloudChatApproval) {
       providerId: null,
     },
     explanation: approval.input.slice(0, 4096),
-    // Cloud chats have no approval rules, so the policy never moves.
     policyRevision: 0,
     state,
     requestedAt: requestedAt.toISOString(),
@@ -157,7 +133,6 @@ function requestOf(chatId: string, approval: CloudChatApproval) {
   } satisfies CoreApprovalRequest;
 }
 
-/** `revision` 2: with the route's card; 3: also when Core deferred it. */
 async function approvalsOf(
   chat: CloudChatAccess['chat'],
   retry: 'same_request' | 'same_idempotency_key',
@@ -209,8 +184,6 @@ const list = defineWebCoreOperation(
     const access = await accessFor(session, params.scope.chatId ?? '', 'VIEW');
     if (access === null) throw refuse('not_found', 'The chat was not found.');
     const revised = params.revision !== undefined;
-    // shortcut: pages one Core read by offset; a chat holds few approvals.
-    // Upgrade when Core pages interactions itself.
     const matching = (
       await approvalsOf(access.chat, 'same_request', params.revision)
     ).filter(
@@ -218,7 +191,6 @@ const list = defineWebCoreOperation(
         params.states.length === 0 || params.states.includes(request.state),
     );
     const end = offset + params.limit;
-    // What the interactions route answers the same caller.
     const canPrompt = access.actor.capabilities.includes('PROMPT');
     return {
       requests: matching.slice(offset, end),
@@ -243,7 +215,6 @@ const respond = defineWebCoreOperation(
       refuse('not_found', 'The approval request was not found.');
     const [chatId, interactionId, ...rest] = params.requestId.split('/');
     if (!chatId || !interactionId || rest.length > 0) throw notFound();
-    // Approvals stay with signed-in members who may send in the chat.
     const chat = session.user.isAnonymous
       ? null
       : await chatFor(session, chatId, 'PROMPT');
@@ -258,8 +229,6 @@ const respond = defineWebCoreOperation(
         'This request suggests no rule to create.',
         { retry: LIST_RESOURCE },
       );
-    // The web core offers no grants (CAN-9137): an answer naming one would
-    // settle without it, so it is refused instead.
     if ('grantId' in params && params.grantId !== null)
       throw refuse(
         'failed_precondition',
@@ -268,8 +237,6 @@ const respond = defineWebCoreOperation(
           retry: LIST_RESOURCE,
         },
       );
-    // A denial's message reaches the agent as the reason (CAN-5653), and
-    // stopTurn ends the turn with it (REG-3132).
     const answer = cloudInteractionAnswerSchema.safeParse({
       kind: 'approval',
       approved: params.decision === 'allow',
@@ -318,8 +285,6 @@ const respond = defineWebCoreOperation(
     );
   },
   undefined,
-  // Its catalog page injects a client lease: a decision comes from an
-  // interactive client, never a bare connection.
   { requiresLease: true },
 );
 
@@ -329,11 +294,19 @@ const question = defineWebCoreOperation(
   'core.chat.question.respond',
   QUESTION,
   async ({ session, params }) => {
+    const unsupported = UNSERVED_ANSWER_FIELDS.filter(
+      (field) => params[field] !== undefined,
+    );
+    if (unsupported.length > 0)
+      throw refuse(
+        'capability_unavailable',
+        'These answer fields are not available on this core.',
+        { details: { reason: 'unserved', unsupported } },
+      );
     const notFound = () =>
       refuse('not_found', 'The question was not found.', {
         code: QUESTION_NOT_FOUND,
       });
-    // Answers are keyed by question ID, each as the cloud respond route takes it.
     const answer = cloudInteractionAnswerSchema.safeParse(
       params.dismissed === true
         ? params.answers === undefined
@@ -357,7 +330,6 @@ const question = defineWebCoreOperation(
         'invalid_argument',
         'Send answers keyed by question ID, or dismissed: true.',
       );
-    // Questions follow the chat's send rule, as the cloud respond route does.
     const chat = await chatFor(session, params.chatId, 'PROMPT');
     const { prisma } = await import('@/lib/prisma');
     const row =
@@ -393,10 +365,7 @@ const question = defineWebCoreOperation(
       workspaceId: chat.workspaceId,
       worktreeId: row.taskChatExternalId ?? chat.chatId,
       title: row.title ?? '',
-      // The answered turn resumes.
       state: 'running' as const,
-      // shortcut: as on core.chat.turn.cancel, not a compare-and-set token;
-      // upgrade once the cloud chat row caches Core's state version.
       revision: 0,
       modelId: row.modelDefinitionId,
       createdAt: row.createdAt.toISOString(),
@@ -410,7 +379,6 @@ type Settlement = Pick<
   'kind' | 'state'
 >;
 
-/** Core's settled interaction status, as an approval event. */
 const SETTLED: ReadonlyMap<unknown, Settlement> = new Map([
   ['APPROVED', { kind: 'resolved', state: 'allowed' }],
   ['REJECTED', { kind: 'resolved', state: 'denied' }],
@@ -418,7 +386,6 @@ const SETTLED: ReadonlyMap<unknown, Settlement> = new Map([
   ['CANCELLED', { kind: 'cancelled', state: 'cancelled' }],
 ]);
 
-/** The approval pages define no operation codes, so a refusal drops its own. */
 function uncoded(error: unknown): unknown {
   if (!(error instanceof WebCoreError) || error.payload.code === undefined)
     return error;
@@ -426,9 +393,7 @@ function uncoded(error: unknown): unknown {
   return new WebCoreError(payload);
 }
 
-/** Where the approval stream reads a chat's Core events. */
 export interface ApprovalEventSources {
-  /** Core's replay for a chat the caller can view; null for a v1 chat. */
   chat(
     session: WebCoreSession,
     access: CloudChatAccess,
@@ -444,7 +409,6 @@ const CLOUD_APPROVAL_EVENTS: ApprovalEventSources = {
 
 type EventsParams = z.output<typeof EVENTS.params>;
 
-/** The chat's Core event replay, after the caller's access to it. */
 async function approvalEventSource(
   sources: ApprovalEventSources,
   session: WebCoreSession,
@@ -466,21 +430,13 @@ async function approvalEventSource(
   return { chat: access.chat, source };
 }
 
-/**
- * Core's event sequence from an SSE id, bare or a `stream:` composite. Core
- * ids a durable row sent mid-turn `stream:<its own seq>:…` (durableEventSseId),
- * so each approval row has its own sequence; only live deltas repeat an
- * earlier one, and none of those is relayed here.
- */
 function sequenceOf(id: string | undefined): number | null {
   const match = /^(?:stream:)?(\d+)(?::|$)/.exec(id ?? '');
   const sequence = match ? Number(match[1]) : Number.NaN;
   return Number.isSafeInteger(sequence) ? sequence : null;
 }
 
-/** A typed refusal ends the stream; a Core outage pauses it until a resume. */
 function pauseUnlessRefused(error: unknown): void {
-  // coreFailure types Core's outage as unavailable.
   if (error instanceof WebCoreError && error.payload.kind !== 'unavailable')
     throw uncoded(error);
   log.warn('web core approval events unavailable', { error });
@@ -500,8 +456,6 @@ async function* approvalFrames(
     throw refuse('internal', 'The subscription params are unreadable.');
   let opened: Awaited<ReturnType<typeof approvalEventSource>>;
   try {
-    // Every (re)connect checks access again and follows the chat to its
-    // current session: Core's sequence is global, so `after` still holds.
     opened = await approvalEventSource(
       sources,
       context.session,
@@ -547,7 +501,6 @@ async function* approvalFrames(
     if (sequence === null || sequence <= last) continue;
     const payload = jsonObject(frame.data);
     const interactionId = payload?.interactionId;
-    // A request from a Core older than REG-3120 names no interaction.
     if (typeof interactionId !== 'string') continue;
     const requestId = `${chat.chatId}/${interactionId}`;
     let item: CoreApprovalRequestEventsItem | null = null;
@@ -590,7 +543,6 @@ async function openApprovalEvents(
 ): Promise<WebCoreStreamStart> {
   const cursor = params.cursor;
   if (cursor !== null) {
-    // Checked before the chat, as an open validates its params first.
     if (cursor.daemonEpoch !== WEB_CORE_CURSOR_EPOCH)
       throw refuse(
         'failed_precondition',
@@ -603,7 +555,6 @@ async function openApprovalEvents(
   const { source } = await approvalEventSource(sources, session, params.scope);
   if (cursor !== null)
     return { from: cursor, acceptedCursor: cursor, maxInFlight: 256 };
-  // From now: Core's durable position, over every event type.
   const { eventAfter } = await source.snapshot().catch((error: unknown) => {
     throw uncoded(error);
   });
@@ -617,7 +568,6 @@ async function openApprovalEvents(
   };
 }
 
-/** The stream's handlers over any Core event source, for tests. */
 export const WEB_CORE_APPROVAL_EVENT_HANDLERS = {
   open: openApprovalEvents,
   frames: approvalFrames,
@@ -629,7 +579,6 @@ const events = defineWebCoreStream(
   ({ session, params }) =>
     openApprovalEvents(CLOUD_APPROVAL_EVENTS, session, params),
   (context) => approvalFrames(CLOUD_APPROVAL_EVENTS, context),
-  // Items reach the client only over the connection's push stream.
   isRealtimeStreamEnabled,
 );
 

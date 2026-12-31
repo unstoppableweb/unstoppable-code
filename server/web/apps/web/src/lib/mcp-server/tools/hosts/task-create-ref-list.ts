@@ -50,9 +50,9 @@ const taskCreateRefListSpec = {
   },
   idempotency: 'inherent',
   parityTestReference: {
-    status: 'wired',
-    path: 'apps/web/src/lib/mcp-server/__tests__/tasks-tools-golden.test.ts',
-    testCase: 'lists exactly the callable phase 05 Tasks tools',
+    status: 'pending',
+    path: null,
+    testCase: null,
   },
   shippingPreconditions: [],
   shippingSlice: 'S6',

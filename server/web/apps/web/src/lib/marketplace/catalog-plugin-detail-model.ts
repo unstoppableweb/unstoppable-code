@@ -8,8 +8,6 @@ import type { UnifiedEntryAlternative } from '@canopy/ui-shared/lib/unified-plug
 import { backendApiUrl } from '@/lib/backend-api/base';
 import { LOCAL_BACKEND_API_BASE } from '@/lib/backend-api/config';
 
-/** Browser-safe wire model. Enrichment describes the current eligible catalog,
- * while installation must continue to use the original share reference. */
 export interface CatalogPluginDetailModel {
   marketplaceId: string;
   marketplaceName: string;
@@ -23,7 +21,6 @@ export interface CatalogPluginDetailModel {
   homepage: string | null;
   logoUrl: string | null;
   providerSupport: { claude: boolean; codex: boolean };
-  /** How a desktop session loads the plugin (`pluginHarnessCompatibility`). */
   harnessCompatibility?: HarnessCompatibility;
   details: PluginDetails;
   readme: string | null;
@@ -59,16 +56,6 @@ export function catalogPluginFileUrl(
   return `${backendApiUrl(`/v1/marketplace/plugins/${encodeURIComponent(marketplaceId)}/${encodeURIComponent(pluginKey)}/files`)}?path=${encodeURIComponent(path)}`;
 }
 
-/**
- * True for a URL this module's own logo builder produced: the first-party,
- * eligibility-gated logo route under the configured backend origin. Such a URL
- * is same-origin-relative in the default deployment, so the external-image
- * policy (absolute public HTTPS only) cannot be the check that admits it.
- *
- * Both `/api` and the current base are accepted: server renders build URLs
- * from the env switch (`/api` while it is off) while the browser may have been
- * moved to the gateway prefix by the rollout flag.
- */
 export function isCatalogPluginLogoUrl(value: string): boolean {
   const route = '/v1/marketplace/plugins/';
   const prefix = [
@@ -84,7 +71,6 @@ export function isCatalogPluginLogoUrl(value: string): boolean {
   );
 }
 
-/** Public fallback shared by model/SEO; bundled client logos remain host-owned. */
 export function publicCatalogPluginLogoUrl(
   plugin: SystemMarketplacePlugin,
 ): string | null {
@@ -98,7 +84,6 @@ export function publicCatalogPluginLogoUrl(
       );
 }
 
-/** The fields the paired detail needs to compare the two public listings. */
 export function marketplaceComparisonPlugin(
   plugin: SystemMarketplacePlugin,
 ): UnifiedMarketplacePluginInput {

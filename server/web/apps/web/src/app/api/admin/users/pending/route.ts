@@ -16,10 +16,6 @@ function noStore(response: Response): Response {
   return response;
 }
 
-/**
- * Pending accounts an admin can activate (CAN-8123). Served only under closed
- * sign-up; elsewhere a 404 after the admin guard's 401 and 403.
- */
 export const dynamic = 'force-dynamic';
 export const GET = adminRoute(
   'users/pending',

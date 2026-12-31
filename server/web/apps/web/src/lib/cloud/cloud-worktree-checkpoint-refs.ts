@@ -1,18 +1,3 @@
-// ---------------------------------------------------------------------------
-// Checkpoint-ref cleanup of a purged worktree (REG-3022 C4, D8). Server-only.
-//
-// Runs after the worktree's sandboxes are gone (no sandbox can push a ref any
-// more), on journals the purge recorded before any GitHub call
-// (`cloud-worktree-ref-cleanup.ts`). For each repository it reads the
-// repository behind its immutable id with the owner's current GitHub
-// connection, requires write access to an unarchived repository, and deletes
-// the legacy checkpoint alias and every immutable SHA ref of each owned
-// sandbox on the current owner and name. Nothing caller-supplied names the
-// repository or the ref. A bounded partial pass stays pending until a complete
-// namespace read proves it drained. Missing
-// access is a final skip; an outage or a refusal is a bounded failure.
-// ---------------------------------------------------------------------------
-
 import {
   GitHubApiError,
   type GitHubUserRepository,
@@ -45,7 +30,6 @@ import type {
 
 const log = loggerFor('cloud-worktree-purge');
 
-/** What the ref cleanup of one purge pass needs. */
 export interface CheckpointRefContext {
   readonly now: Date;
   readonly signal: AbortSignal;
@@ -64,7 +48,6 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** The earliest of `dates`, ignoring nulls; null when all are. */
 export function earliest(...dates: readonly (Date | null)[]): Date | null {
   let first: Date | null = null;
   for (const date of dates) {
@@ -80,7 +63,6 @@ export interface RepositoryJournal {
   journal: CloudWorktreeCheckpointRefCleanupV1;
 }
 
-/** Every repository's journal with every ref source tracked. */
 export function trackedJournals(
   inventory: WorktreePurgeInventory,
 ): readonly RepositoryJournal[] {
@@ -104,7 +86,6 @@ export function trackedJournals(
   });
 }
 
-/** A ref journal as `checkpoint_ref_cleanup` stores it (also C5's writer). */
 export function journalJson(
   journal: CloudWorktreeCheckpointRefCleanupV1,
 ): Prisma.InputJsonObject {
@@ -143,7 +124,6 @@ export function nextRefAttempt(
   );
 }
 
-/** What missing or unusable GitHub access means for a ref. */
 function accessOutcome(code: GitHubCloudErrorCode): CheckpointRefAttempt {
   switch (code) {
     case 'github-cloud-disconnected':
@@ -163,7 +143,6 @@ function accessOutcome(code: GitHubCloudErrorCode): CheckpointRefAttempt {
   }
 }
 
-/** A repository lookup that failed: no access is final, an outage is not. */
 function lookupFailure(error: GitHubApiError): CheckpointRefAttempt {
   switch (error.kind) {
     case 'forbidden':
@@ -178,10 +157,6 @@ function lookupFailure(error: GitHubApiError): CheckpointRefAttempt {
   }
 }
 
-/**
- * A ref delete that failed. Never success: a refusal (403 after write access
- * was verified, a ruleset's 422, a ref still there) is a bounded failure.
- */
 function deleteFailure(error: GitHubApiError): CheckpointRefAttempt {
   if (error.status === 422) return { kind: 'failed', reason: 'rejected' };
   return { kind: 'failed', reason: error.kind };
@@ -222,7 +197,6 @@ function recordAll(
   }
 }
 
-/** The repository behind its immutable id, or what failing to read it means. */
 async function verifiedRepository(
   entry: RepositoryJournal,
   inventory: WorktreePurgeInventory,
@@ -252,13 +226,6 @@ async function verifiedRepository(
   return repository;
 }
 
-/**
- * Drains one sandbox's checkpoint namespace of a repository verified by its
- * immutable id. The owner/name come from that answer, never from a stored or
- * caller-supplied value; the ref is derived from the sandbox id here. `stop`
- * when the rest of the repository's refs should wait (the token is revoked
- * or rate-limited).
- */
 async function deleteCheckpointRef(
   sandboxId: string,
   repository: GitHubUserRepository,
@@ -309,9 +276,6 @@ async function deleteCheckpointRef(
     if (selected.length < refs.length) {
       return { attempt: { kind: 'pending' }, stop: false };
     }
-    // A complete second read proves every ref is gone, including a publication
-    // that was not in the receipt or the first listing. Partial progress is
-    // never recorded as terminal success and never spends a failure attempt.
     const remaining = await context.deps.github.listRepositoryCheckpointRefs(
       access.accessToken,
       repository.owner.login,
@@ -340,22 +304,9 @@ async function deleteCheckpointRef(
   }
 }
 
-/**
- * How long a token that answered a rate limit (or was revoked) on a ref's
- * final attempt still holds the refs it did not reach: that ref has no retry
- * of its own to wait for, so the first retry delay stands in.
- */
 const TOKEN_HOLD_MS = 60_000;
-/** Shared by every repository and sandbox namespace in one purge pass. */
 const CHECKPOINT_REF_DELETES_PER_PASS = 25;
 
-/**
- * Deletes each due ref of one verified repository, recording each outcome.
- * When the token answers a rate limit (or is revoked), the rest wait: the
- * answer says so (`stop`) and when the token may be used again (that ref's
- * retry, or `TOKEN_HOLD_MS` when that was its final attempt), so the row is
- * not claimed again before it.
- */
 async function deleteRepositoryRefs(
   entry: RepositoryJournal,
   repository: GitHubUserRepository,
@@ -395,7 +346,6 @@ async function deleteRepositoryRefs(
   return { stop: false, heldUntil: null };
 }
 
-/** Logs every ref whose cleanup failed for good in this pass. */
 function logFinalFailures(
   inventory: WorktreePurgeInventory,
   journals: readonly RepositoryJournal[],
@@ -420,12 +370,6 @@ function logFinalFailures(
   }
 }
 
-/**
- * One pass over the due refs of every repository. A connection that cannot
- * be read at all (not a typed GitHub refusal) throws: the refs stay pending
- * and the sweep retries the worktree on its backoff. `heldUntil` is when a
- * rate-limited (or revoked) token may be used again, if one stopped the pass.
- */
 export async function cleanCheckpointRefs(
   inventory: WorktreePurgeInventory,
   journals: readonly RepositoryJournal[],

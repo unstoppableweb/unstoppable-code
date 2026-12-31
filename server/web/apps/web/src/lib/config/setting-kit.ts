@@ -1,35 +1,13 @@
-// ---------------------------------------------------------------------------
-// The setting kit (CAN-8099): the declaration types, parsers and builders the
-// environment schema (`env-schema.ts`) and the hosted settings entry
-// (`src/hosted/registry.env.ts`) both use. Generic over the group key, so
-// each declares settings in its own groups.
-//
-// Pure data and zod only: the esbuild boot bundle and the reference
-// generator load it outside Next.
-// ---------------------------------------------------------------------------
-
 import { z } from 'zod';
 
-/** A deployment profile. Unset `CANOPY_WEB_PROFILE` means `hosted`. */
 export const PROFILES = ['hosted', 'selfhost'] as const;
 export type Profile = (typeof PROFILES)[number];
 
 export type HostedRequirement = 'required' | 'optional';
-/** `hosted-only`: an integration with our hosted services; self-host leaves it unset. */
 export type SelfhostRequirement = 'required' | 'optional' | 'hosted-only';
 
-/**
- * `config`: operator configuration. `runtime`: set by Node, Next or the
- * platform. `e2e`: the hermetic test harness. `build`: read when the image is
- * built, not when it runs. Only `config` and `build` entries are documented.
- */
 export type SettingKind = 'config' | 'runtime' | 'e2e' | 'build';
 
-/**
- * Something other than this app's source reads the setting (the Datadog
- * tracer, the shared logger package, Helm templates, dev tooling). The census
- * cannot see those reads, so it does not require one in `apps/web`.
- */
 export type SettingConsumer =
   | 'apm-tracer'
   | 'backend-logging'
@@ -40,11 +18,8 @@ export type SettingConsumer =
 export interface SettingDefinition<G extends string> {
   readonly group: G;
   readonly description: string;
-  /** Never printed: not its value, not its default. */
   readonly secret: boolean;
-  /** The Docker entrypoint can load it from a mounted secret file. */
   readonly secretFile: boolean;
-  /** Validates a set, non-empty value (after trimming). */
   readonly parse: z.ZodType;
   readonly default?:
     | string
@@ -55,17 +30,14 @@ export interface SettingDefinition<G extends string> {
   };
   readonly kind: SettingKind;
   readonly consumer?: SettingConsumer;
-  /** Declared ahead of its first reader, which a sibling ticket owns. */
   readonly reserved?: boolean;
 }
 
-/** A family of settings whose names follow a pattern. */
 export interface SettingPatternDefinition<G extends string> extends Omit<
   SettingDefinition<G>,
   'profiles'
 > {
   readonly pattern: RegExp;
-  /** How the reference writes the name, e.g. `SECRET_ENCRYPTION_KEY_V<n>`. */
   readonly display: string;
   readonly profiles: {
     readonly hosted: HostedRequirement;
@@ -132,7 +104,6 @@ export function integerBetween(min: number, max: number): z.ZodType {
   }, `must be an integer from ${min} to ${max}`);
 }
 
-/** The declaration builders, bound to one module's group keys. */
 export function settingBuilders<G extends string>() {
   function setting(
     group: G,

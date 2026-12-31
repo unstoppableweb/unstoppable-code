@@ -2,6 +2,7 @@ import {
   getCurrentCanopyApiUser,
   type CurrentCanopyApiUser,
 } from '@/lib/canopy-api-auth';
+import { canopyApiRefusal } from '@/lib/canopy-api-refusal';
 import { isCloudPluginMarketplacesEnabled } from '@/lib/feature-flags/plugin-marketplaces';
 import { readJsonObjectBody } from '@/lib/cloud/request-body';
 import { jsonError } from '@/lib/session-user';
@@ -21,9 +22,6 @@ import type {
 
 export function marketplaceErrorResponse(error: unknown): Response | null {
   if (!(error instanceof PluginMarketplaceServiceError)) return null;
-  // syncGeneration keeps the client's staged-cleanup ownership token current
-  // even when the sync failed without a result envelope (a failed sync still
-  // claims a fresh generation first).
   return error.syncGeneration === undefined
     ? jsonError(error.status, error.message)
     : Response.json(
@@ -32,10 +30,6 @@ export function marketplaceErrorResponse(error: unknown): Response | null {
       );
 }
 
-/**
- * The account a desktop key (`/api/v1`) acts for, under the same rollout
- * flag as the `/api/cloud` routes and refusing a guest, as they do.
- */
 export async function resolveV1MarketplaceUser(
   request: Request,
 ): Promise<CurrentCanopyApiUser | Response> {
@@ -43,12 +37,12 @@ export async function resolveV1MarketplaceUser(
     return jsonError(404, 'not found');
   }
   const auth = await getCurrentCanopyApiUser(request);
-  if (!auth.ok) return jsonError(auth.status, auth.error);
-  if (auth.user.isAnonymous) return jsonError(401, 'unauthorized');
+  if (!auth.ok) return canopyApiRefusal(auth);
+  if (auth.user.isAnonymous)
+    return canopyApiRefusal({ status: 401, error: 'unauthorized' });
   return auth.user;
 }
 
-/** POST of a marketplace source: `{ source }`, answered 201 with the result. */
 export async function addMarketplaceResponse(
   user: CurrentCanopyApiUser,
   request: Request,
@@ -74,7 +68,6 @@ export async function addMarketplaceResponse(
   }
 }
 
-/** POST of a sync: `{ confirm?, expectedRevision? }`, run through `sync`. */
 export async function syncMarketplaceResponse(
   id: string,
   request: Request,

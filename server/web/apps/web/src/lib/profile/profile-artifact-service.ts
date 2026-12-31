@@ -1,20 +1,3 @@
-// ---------------------------------------------------------------------------
-// Per-artifact publishing service for public profiles.
-//
-// A user opts individual artifacts (skills / runs / plans / pipelines) they
-// authored (`createdByUserId === user.id`, any owner scope) onto their public
-// profile. Content is pinned at publish time (CustomSkillPublicShare precedent):
-// later source edits are NOT reflected until re-publish, and source deletion
-// cascades to auto-unpublish. Exactly one source FK is set per row (DB CHECK).
-//
-// The run publish path NEVER selects `encryptedDiff`/`keyVersion`/`contentHash`
-// — the encrypted diff cannot leak because it is never read.
-//
-// SKILL rows reference the existing CustomSkillPublicShare snapshot (Ryan Le's
-// share row IS the pin): publishing pins current skill content into the share,
-// then upserts the profile row; unpublishing removes only the profile listing.
-// ---------------------------------------------------------------------------
-
 import { Prisma, ProfileArtifactKind } from '../../../generated/client';
 import { type ConcurrencyGate, UNBOUNDED_GATE } from '@/lib/concurrency';
 import { prisma } from '@/lib/prisma';
@@ -62,10 +45,8 @@ import {
   type SearchPublishableArtifactsResponse,
 } from './profile-publishing-contracts';
 
-/** Newest-N sources listed per type in the manager. */
 const LIST_LIMIT = 50;
 
-/** Maximum page size for the account MCP list. Kept at the existing picker cap. */
 export const PROFILE_ARTIFACT_PAGE_MAX_LIMIT = ARTIFACT_SEARCH_LIMIT;
 
 export type ProfileArtifactPageView = 'publishable' | 'published';
@@ -154,10 +135,6 @@ function rollupFromRunRow(row: {
   }
   return rollup;
 }
-
-// ===========================================================================
-// Manager: list the caller's publishable artifacts + their publish state.
-// ===========================================================================
 
 export async function listPublishableArtifacts(
   userId: number,
@@ -294,16 +271,6 @@ export async function listPublishableArtifacts(
   };
 }
 
-// ===========================================================================
-// Manager: published-only listing (the profile's "featured" set — small by
-// definition) and per-kind search over the caller's sources for the picker.
-// ===========================================================================
-
-/**
- * The caller's currently-published listings, newest first. This is the set the
- * Featured work manager renders; unlike {@link listPublishableArtifacts} it is
- * bounded by what the user chose to publish, not by their total source count.
- */
 export async function listPublishedProfileArtifacts(
   userId: number,
 ): Promise<ListPublishedProfileArtifactsResponse> {
@@ -379,12 +346,6 @@ export async function listPublishedProfileArtifacts(
   return { items };
 }
 
-/**
- * Case-insensitive title search over one kind of the caller's sources, newest
- * first, capped at {@link ARTIFACT_SEARCH_LIMIT}. Backs the Add work picker so
- * the manager never loads a user's full (potentially thousands-deep) history.
- * An empty query returns the newest sources as a browsable starting point.
- */
 export async function searchPublishableArtifacts(
   userId: number,
   rawPathKind: string,
@@ -537,7 +498,6 @@ function compareArtifactPageItems(
   return left.kind < right.kind ? -1 : 1;
 }
 
-/** Merge four already-sorted source pages without loading their full histories. */
 function mergeArtifactPages(
   pages: readonly (readonly ProfileArtifactPageItem[])[],
   count: number,
@@ -625,12 +585,6 @@ function pageItem(
   return item;
 }
 
-/**
- * Cursor-paged, caller-owned account artifact view. Each source kind is queried
- * in UUID order with one bounded look-ahead page, then k-way merged so page
- * boundaries remain stable across kinds. Existing route list functions retain
- * their established response and first-50 behavior.
- */
 export async function listProfileArtifactPage(
   userId: number,
   request: ProfileArtifactPageRequest = {},
@@ -657,8 +611,6 @@ export async function listProfileArtifactPage(
     await requireOwnedArtifactCursor(userId, cursor);
   }
 
-  // The route interprets `kind` + `q` as its search mode. Without a kind it
-  // ignores q; `view=published` takes precedence over both parameters.
   const searchKind =
     view === 'publishable' && request.kind !== undefined
       ? requirePathKind(request.kind)
@@ -814,8 +766,6 @@ export async function listProfileArtifactPage(
   const seenIds = new Set<string>();
   for (const item of merged) {
     if (seenIds.has(item.id)) {
-      // A UUID-only cursor cannot safely resume between two kinds that share
-      // the same source UUID. Fail closed instead of silently skipping one.
       throw new ProfileArtifactServiceError(
         409,
         'Artifact IDs must be unique across kinds for paging.',
@@ -831,16 +781,10 @@ export async function listProfileArtifactPage(
   };
 }
 
-// ===========================================================================
-// Snapshot builders (the exact public payload publish would pin).
-// ===========================================================================
-
 async function buildRunPreview(
   userId: number,
   sourceExternalId: string,
 ): Promise<{ detail: PublicProfileArtifactDetail; sourceId: number }> {
-  // NB: `encryptedDiff` / `keyVersion` / `contentHash` are deliberately NOT
-  // selected — the encrypted run diff must never reach a public payload.
   const run = await prisma.sharedRun.findUnique({
     where: { externalId: sourceExternalId },
     select: {
@@ -938,12 +882,6 @@ async function buildPipelinePreview(
   };
 }
 
-/**
- * The exact payload a publish would pin, for the confirm dialog. RUN/PLAN/
- * PIPELINE only — the skill preview is served by the skill service (the share
- * row is already the pinned snapshot). 404 uniform when missing or not authored
- * by the caller.
- */
 export async function previewProfileArtifact(
   userId: number,
   rawPathKind: string,
@@ -958,22 +896,10 @@ export async function previewProfileArtifact(
     case 'pipelines':
       return (await buildPipelinePreview(userId, sourceExternalId)).detail;
     case 'skills':
-      // Skill snapshots live on the CustomSkillPublicShare row; the manager
-      // reads them directly via the skill service, not this endpoint.
       throw new ProfileArtifactServiceError(404, 'Not found');
   }
 }
 
-// ===========================================================================
-// Publish / unpublish.
-// ===========================================================================
-
-/**
- * Guard the {@link MAX_FEATURED_ARTIFACTS} cap before publishing a *new* listing.
- * Re-publishing an already-featured artifact (`alreadyFeatured`) does not grow
- * the set, so it is always allowed — only net-new additions are capped. Throws a
- * 409 the route serializes into {@link FEATURED_LIMIT_ERROR}.
- */
 async function assertFeaturedCapacity(
   userId: number,
   alreadyFeatured: boolean,
@@ -993,12 +919,6 @@ async function assertFeaturedCapacity(
   }
 }
 
-/**
- * Publishing a skill to the profile makes its stored text public, and that
- * text may predate the secret check, so every publish checks it (CAN-7325).
- * The body matches the skill service's refusal: the skill, file and rule,
- * never the matched text.
- */
 function assertProfileSkillHoldsNoSecret(
   skillName: string,
   rawSkill: string,
@@ -1023,11 +943,6 @@ function assertProfileSkillHoldsNoSecret(
   );
 }
 
-/**
- * Publish (upsert) an artifact snapshot onto the caller's profile. For SKILL,
- * pins current skill content into the CustomSkillPublicShare (creator-scoped via
- * `createdByUserId`) then upserts the profile row referencing the share.
- */
 export async function publishProfileArtifact(
   userId: number,
   rawPathKind: string,
@@ -1105,7 +1020,6 @@ export async function publishProfileArtifact(
     return detail;
   }
 
-  // pipelines
   const { detail, sourceId } = await buildPipelinePreview(
     userId,
     sourceExternalId,
@@ -1138,12 +1052,6 @@ export async function publishProfileArtifact(
   return detail;
 }
 
-/**
- * Pin current skill content into its CustomSkillPublicShare (creating the share
- * if absent) and list it on the caller's profile. Creator-scoped by
- * `skill.createdByUserId` (the skill attribution anchor). Re-publish re-pins the
- * latest content so the profile listing and the share link never diverge.
- */
 async function publishSkillArtifact(
   userId: number,
   skillExternalId: string,
@@ -1165,8 +1073,6 @@ async function publishSkillArtifact(
   if (!skill || skill.createdByUserId !== userId) {
     throw new ProfileArtifactServiceError(404, 'Not found');
   }
-  // Enforce the cap before creating/pinning the public share, so an over-limit
-  // publish never mints a live `/s/skills/...` link that isn't featured.
   await assertFeaturedCapacity(
     userId,
     skill.publicShare?.profilePublishedArtifact != null,
@@ -1235,11 +1141,6 @@ async function publishSkillArtifact(
   }
 }
 
-/**
- * Remove an artifact from the caller's profile listing (idempotent). For SKILL,
- * this removes only the profile listing — the public share link stays live; a
- * separate explicit revoke kills the link (cascade removes the listing).
- */
 export async function unpublishProfileArtifact(
   userId: number,
   rawPathKind: string,
@@ -1280,14 +1181,6 @@ export async function unpublishProfileArtifact(
   }
 }
 
-/**
- * Revoke the public share link for a skill the caller authored (a distinct
- * operation from {@link unpublishProfileArtifact}, which only removes the
- * profile listing). Deleting the `CustomSkillPublicShare` row cascade-removes
- * any profile listing for it AND breaks every previously shared `/s/skills/...`
- * link. Creator-scoped by `skill.createdByUserId`; idempotent (silent no-op when
- * there is no share or the caller is not the author).
- */
 export async function revokeSkillArtifactShare(
   userId: number,
   skillExternalId: string,
@@ -1332,10 +1225,6 @@ async function resolveSourceId(
   return null;
 }
 
-// ===========================================================================
-// Public read: cards for the profile page + one plan/pipeline detail.
-// ===========================================================================
-
 function parseRollupJson(
   value: Prisma.JsonValue | null,
 ): SharedRunRollup | null {
@@ -1371,12 +1260,6 @@ function parseRollupJson(
   return rollup;
 }
 
-/**
- * A published artifact is only publicly visible while the org that owns the
- * underlying resource is live (CAN-2220). Each clause is "this artifact is not
- * of that kind, OR its resource's owning org is not tombstoned"; ANDing all
- * four covers every `ProfileArtifactKind` without branching per query.
- */
 const LIVE_OWNER_ORGANIZATION_CLAUSES = [
   {
     OR: [
@@ -1396,7 +1279,6 @@ const LIVE_OWNER_ORGANIZATION_CLAUSES = [
   { OR: [{ pipelineId: null }, { pipeline: LIVE_OWNER_ORGANIZATION_FILTER }] },
 ];
 
-/** Every globally shared reusable resource for a resolved profile user. */
 export async function listAllPublicSharesForProfile(
   userId: number,
   gate: ConcurrencyGate = UNBOUNDED_GATE,
@@ -1573,7 +1455,6 @@ export async function listAllPublicSharesForProfile(
   ].sort((a, b) => b.sharedAt.localeCompare(a.sharedAt));
 }
 
-/** Ordered (newest first) public artifact cards for a resolved profile user. */
 export async function listPublicArtifactsForProfile(
   userId: number,
 ): Promise<PublicProfileArtifactCard[]> {
@@ -1647,11 +1528,6 @@ export async function listPublicArtifactsForProfile(
   return cards;
 }
 
-/**
- * The start of a published pipeline for its anonymous public page. A pipeline
- * can be 10 MiB, so read at most {@link PUBLIC_PIPELINE_PREVIEW_CHARS}
- * characters from the database and end a cut-off preview with a note.
- */
 async function loadPublicPipelinePreview(artifactId: number): Promise<string> {
   const rows = await prisma.$queryRaw<
     Array<{ preview: string; total_bytes: number }>
@@ -1669,12 +1545,6 @@ async function loadPublicPipelinePreview(artifactId: number): Promise<string> {
     : row.preview;
 }
 
-/**
- * One published PLAN/PIPELINE detail by its publish-row externalId, scoped to a
- * resolved profile user. Returns null for RUN (card-only) or any miss — the
- * caller `notFound()`s. Profile-enabled/username resolution is the public
- * profile service's job; this takes the already-resolved userId.
- */
 export async function getPublicArtifactDetail(
   userId: number,
   artifactExternalId: string,

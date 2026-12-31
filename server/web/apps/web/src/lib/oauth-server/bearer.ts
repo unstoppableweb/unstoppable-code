@@ -35,10 +35,6 @@ export type McpBearerResolution =
       policy: ConnectionPolicy;
       paused: boolean;
     }
-  /**
-   * Too many failed bearer attempts from this token or client (CAN-8220),
-   * refused before the token lookup; the endpoint answers 429.
-   */
   | { ok: false; reason: 'throttled'; retryAfterSeconds: number }
   | {
       ok: false;
@@ -85,21 +81,10 @@ function loadAccessToken(tokenHash: string) {
   });
 }
 
-/** One token lookup per failed-bearer attempt (CAN-8220). */
 const accessTokenLookup =
   createSharedBearerLookup<Awaited<ReturnType<typeof loadAccessToken>>>();
 
-/**
- * Resolve a hosted MCP access credential with one hash lookup. A well-formed
- * access token is held to the failed bearer authentication limit (CAN-8220)
- * before its lookup. An unknown token counts as a failure. A revoked or
- * expired one (or a refresh token's row) proves the token was real: its
- * client refreshes on the 401, and hosted connectors share egress addresses,
- * so it counts against that token only and keeps its 401. A token that
- * authenticated never counts, whatever its connection's state.
- */
 export async function resolveMcpBearer(input: {
-  /** The request the credential came on: its client and per-request gate. */
   request: Request;
   authorization: string | null;
   endpoint: BearerEndpoint;
@@ -147,8 +132,6 @@ export async function resolveMcpBearer(input: {
     recordBearerAuthRefusal(gate.attempt);
     return failure(refused);
   }
-  // The token authenticated. Connection and client refusals below are
-  // authorization outcomes for a real token, so they never count.
   recordBearerAuthSuccess(gate.attempt);
 
   const { oauthClient, ...connection } = token.agentConnection;
@@ -169,10 +152,7 @@ export async function resolveMcpBearer(input: {
   ) {
     return failure('connection_expired');
   }
-  // The client kill switch also stops access tokens it already holds.
   if (!oauthClient.isEnabled) return failure('client_disabled');
-  // A first-party client (`canopy:slack`, CAN-7606) holds connections but
-  // never tokens; a token row attached to one is refused the same way.
   if (oauthClient.kind === OAuthClientKind.FIRST_PARTY) {
     return failure('client_disabled');
   }
@@ -195,7 +175,6 @@ export async function resolveMcpBearer(input: {
   };
 }
 
-/** Throttle persisted last-use updates to at most once per minute. */
 export async function touchConnectionLastUsed(
   connectionId: number,
   now: Date = new Date(),

@@ -25,22 +25,13 @@ export interface PublicShareHeaderActionsProps {
   appName: string;
   apiNamespace: string;
   audience: DesktopShareDeepLinkAudience;
-  /** False on mobile browsers, which have no share handler. */
   showDesktopCta: boolean;
-  /** The signed-in account already saved this pinned version. */
   hasSavedCopy: boolean;
-  /** The text Copy places on the clipboard, e.g. the SKILL.md source. */
   copyValue?: string;
   copyLabel?: string;
-  /** Removes the saved copy; set with `hasSavedCopy`. */
   uninstallAction?: () => Promise<UninstallShareActionResult>;
 }
 
-/**
- * A public share page's actions in the shared detail header's order (CAN-4261):
- * `[⋯] [Copy] [Install]`, one row, as the desktop detail. The ⋯ holds Get the
- * desktop app, or the installed copy's Manage and Uninstall once saved.
- */
 export function PublicShareHeaderActions({
   entity,
   externalId,
@@ -84,7 +75,6 @@ export function PublicShareHeaderActions({
         />
       ) : null}
       {copyValue !== undefined ? (
-        // Copy as a header control, the same height as ⋯ and Install.
         <CopyButton
           value={copyValue}
           label={copyLabel ?? 'Copy'}
@@ -107,7 +97,6 @@ export function PublicShareHeaderActions({
           label={label}
           intent={hasSavedCopy ? 'try' : undefined}
           renderAction={(onOpen) => (
-            // The label ("Install", "Try now") does not say which app opens.
             <Tooltip label={`${label} in ${appName}`}>
               <Button
                 variant="primary"

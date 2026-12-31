@@ -52,25 +52,16 @@ import { Heading } from '@canopy/ui-shared/primitives/Heading';
 
 export const AUTOMATIONS_TAB_PATH = '/portal/plugins/workflows';
 
-/**
- * How this automation reaches the desktop app, which is where automations
- * run. Team shares and curated entries both hand off through typed desktop
- * deep links, with the curated namespace explicit for its non-UUID key.
- */
 export type RemoteControlAutomationInstall =
   | {
       kind: 'share';
-      /** Team-share id the desktop resolves. */
       externalId: string;
-      /** Pins the handoff to the document rendered on this page. */
       contentHash: string;
       audience: 'TEAM' | 'ORGANIZATION';
     }
   | {
       kind: 'curated';
-      /** Stable curated catalog key the desktop resolves. */
       key: string;
-      /** Pins the handoff to the document rendered on this page. */
       contentHash: string;
     };
 
@@ -79,33 +70,17 @@ export interface RemoteControlAutomationDetailPageProps {
   origin?: string;
   unshare?: RemoteControlSharedResourceUnshare;
   sharedByYou?: RemoteControlSharedByYouResource;
-  /** Markdown for a team share; plain text for a curated entry. */
   description: string;
-  /** Who it comes from, when known: "Shared by Ada · Platform". */
   attribution: string | null;
-  /** Who else can see a team share; absent for the curated catalog. */
   visibilityNote?: string;
   automation: SharedAutomationDocument;
   install: RemoteControlAutomationInstall;
-  /**
-   * False on mobile browsers: the mobile app has no share handler, so the
-   * handoff button would lead nowhere.
-   */
   showDesktopCta: boolean;
-  /**
-   * The list row this page stands for (the share or catalog entry it reads),
-   * so New Customize's page wears the tile's identity.
-   */
   listing?:
     | { readonly kind: 'shared'; readonly summary: SharedAutomationSummary }
     | { readonly kind: 'curated'; readonly summary: CuratedAutomationSummary };
 }
 
-/**
- * The source's own schedule, which whoever adds it may change. A one-time
- * run's date and time are the reader's local ones, so the server renders
- * "One time" and the browser adds them once hydrated.
- */
 function suggestedSchedule(
   automation: SharedAutomationDocument,
   hydrated: boolean,
@@ -120,7 +95,6 @@ function suggestedSchedule(
 
 const subscribeNothing = (): (() => void) => () => undefined;
 
-/** False on the server and during hydration, true afterwards. */
 function useHydrated(): boolean {
   return useSyncExternalStore(
     subscribeNothing,
@@ -129,10 +103,6 @@ function useHydrated(): boolean {
   );
 }
 
-/**
- * Signed-in Marketplace detail for a team-shared or curated automation: what
- * it does, what it needs, and the way to add it on the desktop.
- */
 export function RemoteControlAutomationDetailPage({
   name,
   origin,
@@ -195,8 +165,6 @@ export function RemoteControlAutomationDetailPage({
       intent="install"
       label="Install"
       expectedAutomationContentHash={install.contentHash}
-      // New Customize: the tile's Add, opened in the desktop app, which is
-      // where automations run.
       {...(tile
         ? {
             renderAction: (onAdd: () => void) => (
@@ -223,7 +191,6 @@ export function RemoteControlAutomationDetailPage({
         <RemoteControlMarketplaceDetailBreadcrumbs
           kind="automation"
           title={tile.name}
-          // An automation's name is its author's own.
           privateTitle
         />
         <MarketplaceDetailPageShell
@@ -242,8 +209,6 @@ export function RemoteControlAutomationDetailPage({
                 />
               }
               publisher={<CustomizePublisher entry={tile} />}
-              // Without a handoff from this browser, Add keeps the tile's place
-              // with its reason, and Get the desktop app sits beside it.
               actions={
                 addCta ? (
                   <DetailActionBar primary={addCta} />
@@ -296,7 +261,6 @@ export function RemoteControlAutomationDetailPage({
       className="mx-auto w-full max-w-7xl px-4 py-8 sm:px-6 lg:px-8"
       data-testid="remote-control-automation-detail-page"
     >
-      {/* Screen-reader only: the breadcrumb already names Customize. */}
       <Heading level={1} variant="page" className="sr-only">
         {REMOTE_CONTROL_MARKETPLACE_HEADING}
       </Heading>

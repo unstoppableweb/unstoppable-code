@@ -1,10 +1,3 @@
-/**
- * Structural guards for the synced desktop inventory's documents (CAN-2830).
- * Each document holds a desktop's `portal.{plugins,skills,mcp,collections,
- * pipeline}.*` list result, so a stored document is held to exactly the shape
- * that command answers: a malformed one reads as missing (null), never as an
- * empty inventory.
- */
 import type {
   RemoteControlCollectionRow,
   RemoteControlCollectionsListResult,
@@ -87,7 +80,6 @@ function isShareResolution(
   return value.status === 'blocked' && isString(value.reason);
 }
 
-/** The additive CAN-3704 `sharing` projection; absent on older desktops. */
 function isOptionalShareResolution(
   value: unknown,
 ): value is MarketplaceEntryShareResolution | undefined {
@@ -136,7 +128,6 @@ function isPipelineSummary(
   );
 }
 
-/** Structural guard for a `portal.pipeline.list` result (see marketplaces). */
 export function parsePipelinesListResult(
   value: unknown,
 ): RemoteControlPipelineListResult | null {
@@ -239,10 +230,6 @@ function isMarketplaceRow(
   );
 }
 
-/**
- * Structural guard for a stored `portal.plugins.list_marketplaces` result
- * (CAN-2830), held to exactly the shape the desktop's command answers.
- */
 export function parseMarketplacesListResult(
   value: unknown,
 ): RemoteControlPluginsListMarketplacesResult | null {
@@ -251,10 +238,6 @@ export function parseMarketplacesListResult(
   }
   const truncated = value.truncated === true;
   return {
-    // A truncated list may have left out the marketplaces whose plugins link
-    // a copy too, so none of its companion links is read (CAN-9832): each
-    // copy then lists as its own entry. The keys themselves are read at use
-    // (`readCompanionLinkKeys`).
     marketplaces: truncated
       ? value.marketplaces.map(withoutCompanionKeys)
       : value.marketplaces,
@@ -275,10 +258,6 @@ function withoutCompanionKeys(
   };
 }
 
-/**
- * The paired desktop's receipt origin (CAN-5018). Only `remoteId` is required:
- * older desktops send no other field.
- */
 function isOptionalInstalledShareOrigin(
   value: unknown,
 ): value is SharedSkillInstallOrigin | undefined {
@@ -317,7 +296,6 @@ function isSkillRow(value: unknown): value is RemoteControlSkillRow {
   );
 }
 
-/** Structural guard for a `portal.skills.list` result (see marketplaces). */
 export function parseSkillsListResult(
   value: unknown,
 ): RemoteControlSkillsListResult | null {
@@ -400,7 +378,6 @@ function isProviderConnectorResult(
   );
 }
 
-/** Structural guard for a `portal.mcp.list_servers` result (see marketplaces). */
 export function parseMcpServersListResult(
   value: unknown,
 ): RemoteControlMcpListServersResult | null {
@@ -446,7 +423,6 @@ function isCollectionRow(value: unknown): value is RemoteControlCollectionRow {
   );
 }
 
-/** Invalid provenance must not turn an imported row into created ownership. */
 function withValidSharedSource(
   row: RemoteControlCollectionRow,
 ): RemoteControlCollectionRow {
@@ -461,7 +437,6 @@ function withValidSharedSource(
   };
 }
 
-/** Structural guard for a `portal.collections.list` result (see marketplaces). */
 export function parseCollectionsListResult(
   value: unknown,
 ): RemoteControlCollectionsListResult | null {

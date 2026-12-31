@@ -13,7 +13,6 @@ const LAYER_SURFACE = {
   },
 } as const;
 
-/** The provenance box for one source in resolution order. */
 export function SourceLayerSurface({
   variant = 'detail',
   active = false,

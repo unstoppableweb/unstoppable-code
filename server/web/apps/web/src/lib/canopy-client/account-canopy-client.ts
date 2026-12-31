@@ -39,49 +39,26 @@ import {
 import { webFeedbackClient } from './web-feedback-client';
 import { createWebReviewApprovalsClient } from './web-review-approvals-client';
 
-/**
- * Configuration for {@link createAccountCanopyClient}: what the signed-in
- * browser account may use, all of it served by the account's own session
- * cookie rather than a connected computer.
- */
 export interface AccountCanopyClientConfig {
-  /** Effective fee supplied by the authenticated layout's browser host. */
   readonly billingFeePercent?: number;
-  /** Signed-in session user for GitHub review approval linking; unset for guests. */
   readonly reviewApprovalsUserId?: string;
   readonly externalAgentsEnabled?: boolean;
-  /** Hosted agents can pair computers directly (CAN-5985). */
   readonly externalAgentComputersEnabled?: boolean;
   readonly personalOrganizationUpgradeSupported?: boolean;
   readonly organizationInvitesSupported?: boolean;
-  /** Signed-in browser only: guests and sessionless visitors file no reports. */
   readonly feedbackReportsSupported?: boolean;
-  /**
-   * An account can manage its cloud marketplace sources (CAN-4262). The
-   * server flag still gates the routes and pages; installs stay desktop-only.
-   */
   readonly marketplaceSourcesSupported?: boolean;
-  /** Trusted host account binding for staged Add cleanup. */
   readonly marketplaceSourceAddContext?: MarketplaceSourceAddContext;
-  /**
-   * The sources pages' web core connection (CAN-6924): list, Update and
-   * Remove go over it while it serves them, else the routes.
-   */
   readonly webCore?: AccountMarketplaceSourcesWebCore;
   readonly recommendedConnectors?: RecommendedConnectorsClient;
-  /** Replaceable `fetch` for the account routes. */
   readonly fetchImpl?: typeof fetch;
 }
 
-/** The sources pages' web core connection, as the account client reads it. */
 export interface AccountMarketplaceSourcesWebCore {
-  /** Waits for the pages' connection; null takes the routes. */
   readonly connection: () => Promise<WebCoreConnection | null>;
-  /** Keeps the connection for `write` until it settles, past leaving the pages. */
   readonly hold: <T>(write: () => Promise<T>) => Promise<T>;
 }
 
-/** Browser billing transport; payment modules load only when an action runs. */
 export function createBrowserBillingClient(feePercent: number): BillingClient {
   const organizationId = (value: unknown): string | undefined => {
     if (value === undefined) return undefined;
@@ -136,7 +113,6 @@ type AccountCommandHandlers = {
   ) => Promise<CommandMap[K]['result']>;
 };
 
-/** An Update or Remove keeps the pages' connection until it settles (CAN-6924). */
 function accountMarketplaceSources(
   config: AccountCanopyClientConfig,
 ): MarketplaceSourcesClient {
@@ -144,7 +120,6 @@ function accountMarketplaceSources(
     isCurrent: () => config.marketplaceSourceAddContext?.isCurrent() !== false,
     canCleanup: () => config.marketplaceSourceAddContext?.canCleanup() === true,
     webCore: async () => (await config.webCore?.connection()) ?? null,
-    // An Add's steps keep the pages' connection as an Update or Remove does.
     ...(config.webCore === undefined ? {} : { hold: config.webCore.hold }),
   });
   const webCore = config.webCore;
@@ -162,12 +137,6 @@ function unavailable(name: string): Promise<never> {
   );
 }
 
-/**
- * The web {@link CanopyClient} for surfaces with no connected computer: the
- * account's billing, External agents, organization upgrade and invitations,
- * feedback reports, marketplace sources and update emails. Every other
- * operation is refused, and subscriptions never emit.
- */
 class AccountCanopyClient implements CanopyClient {
   readonly capabilities: CanopyCapabilities;
   readonly billing: BillingClient | undefined;
@@ -215,7 +184,6 @@ class AccountCanopyClient implements CanopyClient {
       ...WEB_CAPABILITIES,
       recommendedConnectors: this.recommendedConnectors !== undefined,
       ...(this.feedback ? { feedbackReports: true } : {}),
-      // CAN-3706: promotion and invitations use the browser session.
       personalOrganizationUpgrade:
         config.personalOrganizationUpgradeSupported === true,
       organizationInvites: config.organizationInvitesSupported === true,
@@ -227,7 +195,6 @@ class AccountCanopyClient implements CanopyClient {
     window.open(url, '_blank', 'noopener');
   }
 
-  /** Session-cookie account routes. */
   private readonly sessionFetch = (
     path: string,
     init: RequestInit,
@@ -285,13 +252,11 @@ class AccountCanopyClient implements CanopyClient {
     return handler === undefined ? unavailable(name) : handler(args);
   }
 
-  /** Nothing here emits domain events: there is no computer to watch. */
   subscribe(): Unsubscribe {
     return (): void => {};
   }
 }
 
-/** Create the account-only web {@link CanopyClient}; see the class comment. */
 export function createAccountCanopyClient(
   config: AccountCanopyClientConfig,
 ): CanopyClient {

@@ -2,11 +2,6 @@ import type { RemoteControlChatPart } from '@canopy/protocol/remote-control/shel
 import type { CloudCoreArtifact } from '@/lib/cloud/core-wire';
 import { isUuid } from '@/lib/uuid';
 
-/**
- * Fold one core artifact (SSE frame or message-embedded DTO — both already
- * resolved by the wire boundary) into an `attachment` chat part. Shared with
- * the snapshot projection so live and hydrated artifacts render identically.
- */
 export function coreArtifactToAttachmentPart(
   artifact: CloudCoreArtifact,
 ): RemoteControlChatPart {
@@ -16,8 +11,6 @@ export function coreArtifactToAttachmentPart(
   return {
     kind: 'attachment',
     data: {
-      // `text` is what the shared ChatPartView renders in its collapsible
-      // block; keep the resolved artifact alongside for richer consumers.
       text: content ? `${header}\n\n${content}` : header,
       label: artifact.label,
       artifact,

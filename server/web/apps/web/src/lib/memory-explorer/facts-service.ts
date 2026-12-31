@@ -23,8 +23,6 @@ const MAX_FACT_LIMIT = 100;
 const MAX_SEARCH_LIMIT = 50;
 const MAX_CHAIN_LENGTH = 50;
 const MAX_PREVIEW_CANDIDATES = 25;
-// Matches the graph view's per-selection fact cap (MAX_FACT_IDS_PER_EDGE and
-// the client-side selection slice) so one batch request covers one selection.
 export const MAX_FACT_DETAIL_BATCH = 25;
 
 export interface ListFactsOptions {
@@ -91,9 +89,6 @@ function toExplorerFact(row: FactRow): ExplorerFact {
   };
 }
 
-// Shared filter set for the paged list, text search, and the entity graph's
-// link scan, so UI filter controls apply identically in every mode (cursor
-// handling stays list-only).
 export function factFilters(
   organizationId: number,
   opts: ListFactsOptions,
@@ -179,9 +174,6 @@ export async function searchFacts(
   });
   const candidates = result.postRerank.slice(0, cappedLimit);
   const ids = candidates.map((candidate) => candidate.factId);
-  // Apply the same UI filters as listFacts to the hydrated rows. Retrieval
-  // only spans live facts, so a 'superseded' liveness filter honestly yields
-  // nothing rather than silently returning live facts.
   const rows =
     ids.length === 0
       ? []
@@ -214,10 +206,6 @@ function roundScore(value: number): number {
   return Number(value.toFixed(4));
 }
 
-// Runs the exact agent-turn pipeline — calibration gate, injection cap, and
-// rendered block — via engine.search(), unlike searchFacts which surfaces
-// ungated retrieve() candidates. Injected facts are hydrated back through the
-// explorer fact projection (in injection order) so the UI can reuse FactCard.
 export async function previewSearch(
   organizationId: number,
   query: string,
@@ -229,8 +217,6 @@ export async function previewSearch(
   const { diagnostics } = result;
   const ids = diagnostics.injectedFactIds;
   const injected = new Set(ids);
-  // Non-injected candidates are hydrated lightly (id + entity links only) so
-  // the graph view can spotlight what retrieval considered but did not inject.
   const candidates = result.postRerank
     .filter((candidate) => !injected.has(candidate.factId))
     .slice(0, MAX_PREVIEW_CANDIDATES);
@@ -332,13 +318,6 @@ function toChainFact(row: ChainRow): ExplorerSupersessionFact {
   };
 }
 
-// Both directions previously issued up to MAX_CHAIN_LENGTH sequential
-// findFirst calls each (≤100 round-trips per fact). The recursive CTEs below
-// walk each direction for EVERY requested start fact in one query apiece
-// (root_id keys each start's walk) while preserving the original semantics:
-// each backward step follows the most recently created not-yet-visited fact
-// invalidated by the cursor, the forward walk follows invalidatedById
-// pointers, and both stop at MAX_CHAIN_LENGTH hops or on a cycle.
 async function loadSupersessionChains(
   organizationId: number,
   starts: ChainRow[],
@@ -384,8 +363,6 @@ async function loadSupersessionChains(
     FROM before_chain
     ORDER BY root_id, depth DESC
   `);
-  // Deepest predecessor first per root, matching the previous
-  // unshift-per-step order.
   const beforeByRoot = new Map<string, ChainRow[]>();
   for (const row of beforeRows) {
     const rows = beforeByRoot.get(row.root_id) ?? [];
@@ -523,9 +500,6 @@ export async function getFactDetail(
   return toFactDetail(fact, chains.get(fact.id) ?? [toChainFact(fact)]);
 }
 
-// One request replaces the graph view's fan-out of per-fact detail fetches.
-// Unknown, non-UUID, and duplicate ids are skipped rather than failing the
-// batch; the response preserves the requested order for the ids it found.
 export async function getFactDetails(
   organizationId: number,
   factIds: string[],

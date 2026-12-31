@@ -17,23 +17,9 @@ import {
   type WebMemoryScope,
 } from '@/lib/memory-sync/web-explorer-contract';
 
-/*
- * The web host of the shared Memory panel (CAN-5193): the signed-in
- * account's synced memory through `/api/account/memory-sync`. A project
- * scope is addressed by its synced scope ID; the user scope resolves to the
- * account's user scope. The web cannot consolidate or rebuild, so it leaves
- * both out and the panel offers neither. A memory's source chat lives on the
- * computer that saved it, so chat titles are not looked up here. Outside
- * changes are noticed by polling the scope list while the page is visible:
- * a scope added, removed or renamed changes the catalog, and a moved head
- * tells that scope's watchers, as a user scope replaced by a new one tells
- * the user scope's.
- */
-
 export const WEB_MEMORY_WATCH_INTERVAL_MS = 30_000;
 
 const UNREACHABLE = "Couldn't reach memory. Try again.";
-/** Shown for a Bot scope, which the web never reads or watches. */
 const BOT_MEMORY_ON_ITS_COMPUTER =
   'Bot memory is only on the computer the Bot runs on.';
 const CHAT_ON_ANOTHER_COMPUTER =
@@ -42,19 +28,12 @@ const CHAT_ON_ANOTHER_COMPUTER =
 type WebMemoryFetch = (path: string, init: RequestInit) => Promise<Response>;
 
 export interface WebLocalMemoryClient extends LocalMemoryClient {
-  /** The account's synced scopes, the user scope first. */
   listScopes(): Promise<readonly WebMemoryScope[]>;
-  /**
-   * Calls `onChange` with the scopes whenever the account's scope catalog
-   * changes (a scope added, removed or renamed), including the first list.
-   * Watching polls while the page is visible, as `watch` does.
-   */
   watchScopes(
     onChange: (scopes: readonly WebMemoryScope[]) => void,
   ): () => void;
 }
 
-/** What the catalog shows: each scope, its kind and its name, in order. */
 function catalogKey(scopes: readonly WebMemoryScope[]): string {
   return JSON.stringify(
     scopes.map((scope) => [scope.scopeId, scope.kind, scope.label]),
@@ -145,8 +124,6 @@ export function createWebLocalMemoryClient(options?: {
       catalog = key;
       for (const onChange of [...catalogWatchers]) onChange(scopes);
     }
-    // The panel names the user scope `user` whatever its ID, and a recreated
-    // scope has no head to compare, so its watchers hear of the new ID here.
     if (
       previousUserScopeId !== null &&
       userScopeId !== null &&
@@ -162,9 +139,6 @@ export function createWebLocalMemoryClient(options?: {
   }
 
   function scopeIdOf(scope: LocalMemoryScope): string {
-    // Bot memory stays on its computer: the web has no Bot scope to serve,
-    // and must never read the user scope in its place. Refused before any
-    // request is built.
     if (scope.scope === 'bot') throw new Error(BOT_MEMORY_ON_ITS_COMPUTER);
     if (scope.scope === 'workspace') return scope.workspaceId;
     if (userScopeId === null) throw new Error(UNREACHABLE);
@@ -179,8 +153,6 @@ export function createWebLocalMemoryClient(options?: {
     if (document.visibilityState !== 'visible') return;
     let scopes: readonly WebMemoryScope[];
     try {
-      // Publishes a changed catalog before any head below triggers a
-      // refresh, so the refresh never lists a scope that is gone.
       scopes = await listScopes();
     } catch {
       return;
@@ -260,7 +232,6 @@ export function createWebLocalMemoryClient(options?: {
     },
 
     async deleteFile(scope, target): Promise<void> {
-      // The panel sends a delete still waiting for Undo as the page unloads.
       await send(scopePath(scope, '/document'), {
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
@@ -274,7 +245,6 @@ export function createWebLocalMemoryClient(options?: {
     },
 
     watch(scope, onChange): () => void {
-      // No Bot scope is served here (see `scopeIdOf`), so nothing changes.
       if (scope.scope === 'bot') return (): void => undefined;
       const key = scope.scope === 'user' ? 'user' : scope.workspaceId;
       const listeners = watchers.get(key) ?? new Set<() => void>();

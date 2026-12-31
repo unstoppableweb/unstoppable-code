@@ -6,18 +6,12 @@ import {
   type CatalogSkillRow,
 } from '@canopy/protocol/canopy-core';
 
-/**
- * What a capability can do in a cloud chat (CAN-6176). Only `ready` rows can
- * be selected; the others name the step that would make them selectable, or
- * why nothing can.
- */
 export type CloudCapabilityState =
   | { readonly kind: 'ready'; readonly cloudEntryId: string }
   | {
       readonly kind: 'needs_upload';
       readonly reason: 'not_uploaded' | 'changed';
       readonly action: 'publish_skill' | 'publish_plugin' | 'copy_mcp_server';
-      /** The cloud copy a `changed` row would replace; null when there is none. */
       readonly cloudEntryId: string | null;
     }
   | { readonly kind: 'needs_sign_in'; readonly cloudEntryId: string }
@@ -35,32 +29,25 @@ export type CloudCapabilityUnavailableReason =
   | 'desktop_builtin'
   | 'local_project'
   | 'cloud_unavailable'
-  /** A plugin the chat's harness does not support, or has turned off. */
   | 'harness_unsupported';
 
 export interface CloudCapabilityRow {
-  /** What the row shows: an MCP configuration reads `server / config`, as search does. */
   readonly name: string;
-  /** The desktop core's entry; null for a capability only the cloud has. */
   readonly localEntry: CatalogEntry | null;
-  /** The web core's entry it maps to; null when the cloud has none. */
   readonly cloudEntry: CatalogEntry | null;
   readonly state: CloudCapabilityState;
 }
 
-/** A desktop capability the cloud account lacks, and what adds it. */
 export type CloudCapabilityNeedsUpload = Extract<
   CloudCapabilityState,
   { readonly kind: 'needs_upload' }
 >;
 
-/** A row the cloud chat picker can offer to copy to the cloud (CAN-6176 R5d). */
 export type CloudCapabilityUploadRow = CloudCapabilityRow & {
   readonly localEntry: CatalogEntry;
   readonly state: CloudCapabilityNeedsUpload;
 };
 
-/** Whether a row needs its desktop capability copied to the cloud first. */
 export function needsCloudUpload(
   row: CloudCapabilityRow,
 ): row is CloudCapabilityUploadRow {
@@ -68,23 +55,11 @@ export function needsCloudUpload(
 }
 
 export interface CloudCapabilityRowsInput {
-  /** `core.catalog.snapshot.get` on the desktop core; empty on a host without one. */
   readonly local: readonly CatalogEntry[];
-  /** `core.catalog.skill.list` on the desktop core, for each skill's cloud link. */
   readonly localSkills: readonly CatalogSkillRow[];
-  /** `core.catalog.snapshot.get` on the web core for the cloud chat's workspace. */
   readonly cloud: readonly CatalogEntry[];
-  /** The cloud chat's harness; a plugin is usable only where it loads (CAN-6034). */
   readonly harness: CatalogHarnessId;
-  /**
-   * The cloud snapshot marks the plugins this desktop uploaded (revision 4,
-   * CAN-6725), so a local plugin is matched to its copy by them.
-   */
   readonly thisDesktopUploads?: boolean;
-  /**
-   * This computer's built-in and curated marketplaces: their plugins are in
-   * the cloud catalog already and are never copied.
-   */
   readonly bundledMarketplaceIds?: ReadonlySet<string>;
 }
 
@@ -107,18 +82,12 @@ function fromCloud(entry: CatalogEntry): CloudCapabilityState {
   return { kind: 'unavailable', reason: 'cloud_unavailable' };
 }
 
-/** A plugin entry without that harness's facts is not usable there. */
 function pluginLoads(entry: CatalogEntry, harness: CatalogHarnessId): boolean {
   if (entry.content.kind !== 'plugin') return true;
   const facts = entry.content.harnesses?.[harness];
   return facts !== undefined && facts.supported && facts.enabled;
 }
 
-/**
- * A skill entry carries no reference to the plugin that brings it, so it
- * belongs to the one plugin in the same snapshot that lists it as a skill
- * member. No owner, or more than one, is not usable.
- */
 function pluginSkillLoads(
   skill: CatalogEntry,
   entries: readonly CatalogEntry[],
@@ -136,7 +105,6 @@ function pluginSkillLoads(
   return owners.length === 1 && pluginLoads(owners[0], harness);
 }
 
-/** Whether the chat's harness can load the entry, judged within its own snapshot. */
 function loadsIn(
   entry: CatalogEntry,
   entries: readonly CatalogEntry[],
@@ -162,7 +130,6 @@ function fromCloudFor(
     : HARNESS_UNSUPPORTED;
 }
 
-/** Both snapshots and the chat's harness, as every row reads them. */
 interface RowScope {
   readonly local: readonly CatalogEntry[];
   readonly cloud: readonly CatalogEntry[];
@@ -234,11 +201,6 @@ function skillState(
   };
 }
 
-/**
- * The cloud copy this desktop uploaded of a local plugin: the same name from
- * the same local marketplace. One of that name another desktop, or another of
- * this desktop's marketplaces, uploaded is a different plugin.
- */
 function uploadedCopy(
   entry: CatalogEntry,
   scope: RowScope,
@@ -259,7 +221,6 @@ function uploadedCopy(
   });
 }
 
-/** A plugin, or a skill a plugin brings: both reach the cloud as the plugin. */
 function pluginState(
   entry: CatalogEntry,
   scope: RowScope,
@@ -339,12 +300,6 @@ function displayName(entry: CatalogEntry): string {
     : entry.name;
 }
 
-/**
- * One row per skill, plugin and MCP server a cloud chat can show: each desktop
- * entry beside the cloud entry it maps to, then the cloud entries no desktop
- * entry claimed. Pure; the caller reads both cores and decides whether to read
- * the desktop one at all (`cloudCapabilityLinks`).
- */
 export function cloudCapabilityRows(
   input: CloudCapabilityRowsInput,
 ): CloudCapabilityRow[] {

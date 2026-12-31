@@ -4,7 +4,6 @@ import { getCurrentSessionUser, jsonError } from '@/lib/session-user';
 import { parseJsonBody, teamErrorResponse } from '@/lib/teams/route-support';
 import { authorizeGatewayConnection } from '@/lib/model-gateway/service';
 
-/** Secret-free authorization for the desktop's local connection operation. */
 export const POST = v1Route(
   'settings/ai-gateway/authorize',
   async (request: Request): Promise<Response> => {

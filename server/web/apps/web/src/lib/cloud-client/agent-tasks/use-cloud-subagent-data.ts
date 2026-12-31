@@ -1,11 +1,5 @@
 'use client';
 
-/**
- * React access to the cloud Subagents store (CAN-5206). Reads start only
- * while a panel is visible; a row's roots and a root's task rows are read
- * again every 15 s while it stays visible, so a task that starts after the
- * last read appears without reopening the panel.
- */
 import {
   useCallback,
   useContext,
@@ -33,7 +27,6 @@ import {
 } from './cloud-subagent-store';
 
 export const CLOUD_SUBAGENT_REFRESH_MS = 15_000;
-/** First retry of a failed transcript read; it doubles up to the max. */
 export const CLOUD_TRANSCRIPT_RETRY_MS = 2_000;
 const CLOUD_TRANSCRIPT_RETRY_MAX_MS = 60_000;
 
@@ -41,7 +34,6 @@ function useStoreValue<T>(read: () => T): T {
   return useSyncExternalStore(subscribeCloudSubagentStore, read, read);
 }
 
-/** Reads now and every 15 s; a store reset starts the reads again. */
 function useInterval(enabled: boolean, run: () => void, repeat: boolean): void {
   const epoch = useStoreValue(cloudSubagentStoreEpoch);
   useEffect(() => {
@@ -53,11 +45,6 @@ function useInterval(enabled: boolean, run: () => void, repeat: boolean): void {
   }, [enabled, epoch, repeat, run]);
 }
 
-/**
- * Scope the store to one account and auth generation: when either changes,
- * or the owner unmounts, every read is forgotten and reads still in flight
- * for the old account drop their results.
- */
 export function useCloudSubagentStoreAccountScope(
   accountKey: string | undefined,
   authGeneration: string | undefined,
@@ -69,7 +56,6 @@ function ignore(promise: Promise<void>): void {
   promise.catch(() => undefined);
 }
 
-/** A sidebar row's roots; read while `enabled`, then every 15 s. */
 export function useCloudSubagentRoots(input: {
   readonly worktreeExternalId: string | undefined;
   readonly enabled: boolean;
@@ -86,7 +72,6 @@ export function useCloudSubagentRoots(input: {
   return entry;
 }
 
-/** A root chat's task rows; read while `enabled`, then every 15 s. */
 export function useCloudChatTaskRows(input: {
   readonly chatExternalId: string | undefined;
   readonly enabled: boolean;
@@ -108,7 +93,6 @@ export interface CloudTaskTranscript {
   readonly loadOlder: () => void;
 }
 
-/** The task and the nested tasks its chat reads and shows. */
 function shownTasks(
   tasks: readonly CloudAgentTask[],
   taskId: string | undefined,
@@ -118,7 +102,6 @@ function shownTasks(
   return tasks.filter((task) => ids.has(task.taskId));
 }
 
-/** The shown tasks' Core state versions; changes when any of them moves. */
 function versionKey(shown: readonly CloudAgentTask[]): string {
   return shown
     .map((task) => `${task.taskId}@${task.stateVersion}`)
@@ -126,13 +109,6 @@ function versionKey(shown: readonly CloudAgentTask[]): string {
     .join('\u0000');
 }
 
-/**
- * A task's transcript pages; the newest page is read again every 15 s while
- * the task or a nested task it shows is live, and once more when the last
- * of them settles. A failed newest read, or an entry the store dropped, is
- * read again with a doubling delay, so a finished task recovers after a
- * network drop.
- */
 export function useCloudTaskTranscript(input: {
   readonly chatExternalId: string | undefined;
   readonly taskId: string | undefined;
@@ -145,10 +121,6 @@ export function useCloudTaskTranscript(input: {
       ? undefined
       : cloudTaskTranscript(chatExternalId, taskId),
   );
-  // Task rows are stored anew on every refresh; reading them through a ref
-  // keeps `run` stable, so only the live interval reads the newest page again.
-  // Each read is fresh: one already in flight when the last task settles may
-  // predate the settlement, so another read follows it.
   const tasksRef = useRef(tasks);
   useEffect(() => {
     tasksRef.current = tasks;
@@ -169,10 +141,6 @@ export function useCloudTaskTranscript(input: {
   const enabled =
     input.enabled && chatExternalId !== undefined && taskId !== undefined;
   useInterval(enabled, run, live);
-  // A settled task can resume and settle again between two task-row reads:
-  // its state version moves although it never shows as live, so its newest
-  // page is read again. While live the interval reads it, and the live to
-  // settled change already reads once more.
   const target = `${chatExternalId ?? ''}\u0000${taskId ?? ''}`;
   const seen = useRef({ target, versions, live });
   useEffect(() => {

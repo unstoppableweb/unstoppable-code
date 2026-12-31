@@ -13,9 +13,7 @@ export interface CloudWorkspaceDefaults {
   readonly defaultModelDefinitionId?: string | null;
   readonly name: string;
   readonly defaultPluginSelections: RemoteControlChatTabPluginSelections | null;
-  /** Sent back with a defaults write so a concurrent change is refused. */
   readonly defaultPluginSelectionsRevision: number;
-  /** Stored defaults the server couldn't parse, read as null above. */
   readonly defaultPluginSelectionsUnreadable?: true;
 }
 
@@ -23,10 +21,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-/**
- * A cloud workspace's name, default plugins, and their revision, from a body
- * of its settings route. Null for an unexpected shape.
- */
 export function cloudWorkspaceDefaultsOf(
   body: unknown,
 ): CloudWorkspaceDefaults | null {
@@ -69,10 +63,6 @@ export function cloudWorkspaceDefaultsOf(
     : null;
 }
 
-/**
- * {@link cloudWorkspaceDefaultsOf} read from the settings route, or from the
- * server's first-screen read of it. Null when the read fails.
- */
 export async function fetchCloudWorkspaceDefaults(
   workspaceExternalId: string,
   primedSettings?: FirstScreenRead,
@@ -90,15 +80,10 @@ export async function fetchCloudWorkspaceDefaults(
   }
 }
 
-/** Refusals that changed nothing and clear on a reread (REG-3015). */
 const RETRYABLE_CONFLICT_CODES: ReadonlySet<string> = new Set(
   Object.values(WORKSPACE_DEFAULTS_CONFLICT_CODES),
 );
 
-/**
- * `webCore` once past its first connect, when online: the panel's reads and
- * writes then go over it (CAN-6924). Null, for REST, without one.
- */
 export async function onlineWebCore(
   webCore: WebCoreConnection | null,
 ): Promise<WebCoreConnection | null> {
@@ -107,11 +92,6 @@ export async function onlineWebCore(
   return webCore.getSnapshot().state === 'online' ? webCore : null;
 }
 
-/**
- * The defaults write over `core.workspace.plugins.update`: true once stored,
- * false for a conflict a reread clears (the REST 409's codes, carried in
- * `details.cloudCode`), and throws on any other refusal.
- */
 async function setDefaultsOverWebCore(
   webCore: WebCoreConnection,
   workspaceExternalId: string,
@@ -139,12 +119,6 @@ async function setDefaultsOverWebCore(
   throw new Error("Couldn't save the default plugins.");
 }
 
-/**
- * Saves a cloud project's default plugins the Projects editor computed from
- * its read (CAN-8553), only while they are still at `revision`. One attempt:
- * a project changed since is refused, and the editor reads it again. Over
- * `webCore` while it is online, else the REST route.
- */
 export async function saveCloudWorkspaceDefaultsAt(
   workspaceExternalId: string,
   defaultPluginSelections: RemoteControlChatTabPluginSelections,

@@ -32,11 +32,6 @@ export interface MintGuestSessionInput {
   createdIp: string | null;
 }
 
-/**
- * Response for the guest-mint route. Extends the desktop account contract with
- * an `isGuest` marker; the raw `token` crosses the wire exactly once here and is
- * never persisted in plaintext.
- */
 export interface GuestSessionResponse extends CanopyAccountResponse {
   token: string;
   userApiKey: UserApiKeyListItem;
@@ -60,14 +55,6 @@ function isUniqueConstraintError(error: unknown): boolean {
   );
 }
 
-/**
- * Run a bind-or-create transaction with a single retry on a unique-constraint
- * violation. Two near-simultaneous first mints for the same brand-new
- * `clientDeviceId` can both observe `existingDevice === null` and both attempt
- * the `GuestDevice` create; the loser hits a P2002 on the `@unique` column.
- * The retry now observes the winner's device row and reuses its guest user
- * instead of surfacing a 500.
- */
 export async function withUniqueConstraintRetry<T>(
   fn: () => Promise<T>,
 ): Promise<T> {
@@ -135,20 +122,9 @@ function buildGuestApiUser(
   };
 }
 
-/**
- * Mint (or idempotently reuse) a guest session for a stable desktop device.
- *
- * In one transaction: upsert the `GuestDevice` by `clientDeviceId` — reusing the
- * bound user when it is still an ACTIVE anonymous guest, otherwise creating a
- * fresh guest `User` (`isAnonymous = true`) and (re)binding the device — then
- * mint a `UserApiKey { source: GUEST }`. The account response is built with the
- * guest capability trim so downstream feature gates enforce guardrails.
- */
 export async function mintGuestSession(
   input: MintGuestSessionInput,
 ): Promise<GuestSessionResponse> {
-  // Closed sign-up refuses guests outright, reuse included: a guest is an
-  // account no invite admitted (CAN-7959).
   if (isSignUpClosed()) {
     throw new DesktopOAuthServiceError(
       403,
@@ -157,10 +133,6 @@ export async function mintGuestSession(
     );
   }
 
-  // `GuestDevice.clientDeviceId` is `@unique`, so silently truncating an
-  // overlong id (as `normalizeOptionalString` does) could map two distinct long
-  // ids onto the same first-256 chars and bind the wrong device to an existing
-  // guest. Reject overlong ids instead of slicing.
   const clientDeviceId = input.clientDeviceId.trim();
   if (!clientDeviceId) {
     throw new DesktopOAuthServiceError(
@@ -188,10 +160,6 @@ export async function mintGuestSession(
   const { user, userApiKey, shouldAnnounceInstall } =
     await withUniqueConstraintRetry(() =>
       prisma.$transaction(async (tx) => {
-        // The guest user/device binding is disposable during account merge, so
-        // claim the stable device id independently. `skipDuplicates` makes two
-        // concurrent first mints elect exactly one announcer without turning
-        // the expected race into a transaction retry.
         const installClaim = await tx.desktopInstallClaim.createMany({
           data: { clientDeviceId },
           skipDuplicates: true,
@@ -226,7 +194,6 @@ export async function mintGuestSession(
             },
           });
           if (existingDevice) {
-            // Device was bound to a user that is no longer a valid guest; re-point it.
             await tx.guestDevice.update({
               where: { clientDeviceId },
               data: { userId: created.id },
@@ -257,19 +224,6 @@ export async function mintGuestSession(
       }),
     );
 
-  // A device's first durable install claim is the feed's desktop-install signal
-  // — NOT a signup. The disposable guest user can be deleted during account
-  // merge and re-created later, but the claim survives that lifecycle. A guest
-  // is minted silently before the user can sign in, so announcing it as a signup
-  // both double-counted real signups and reported existing account holders as
-  // brand-new anonymous users. The synthetic
-  // `guest+<uuid>@guest.canopy.invalid` address is deliberately not reported:
-  // it is a placeholder for a non-null unique column, not a contactable
-  // address.
-  //
-  // Fires after the transaction commits and only for a newly claimed install.
-  // The deployment's funnel port never rejects and is not awaited, so the
-  // guest mint cannot be broken or delayed by the feed.
   if (shouldAnnounceInstall) {
     void downloadFunnel.onDesktopGuestInstall({
       brandId: input.brandId,
@@ -291,11 +245,6 @@ export async function mintGuestSession(
   };
 }
 
-/**
- * Mint a single-use, short-TTL link ticket bound to the guest user resolved from
- * the caller's guest bearer. Returns the raw ticket exactly once; only its hash
- * is stored.
- */
 export async function mintGuestLinkTicket(
   input: MintGuestLinkTicketInput,
 ): Promise<GuestLinkTicketResponse> {
@@ -311,11 +260,6 @@ export async function mintGuestLinkTicket(
   return { ticket };
 }
 
-/**
- * Atomically consume a guest-link ticket. Returns the guest user id on success,
- * or `null` when the ticket is missing, already consumed, or expired — callers
- * fail open (sign-in proceeds with no merge).
- */
 export async function consumeGuestLinkTicket(
   rawTicket: string,
   tx: Prisma.TransactionClient = prisma,

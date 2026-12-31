@@ -1,9 +1,3 @@
-/**
- * Readers for Core's scoped task reads (REG-3089): task summaries, the paged
- * task list and backward task transcripts. Each reader says whether Core
- * answered with the REG-3089 shape, so a caller falls back to today's
- * behaviour against an older Core instead of trusting a partial answer.
- */
 import { redactToolCallInput } from '@canopy/agent-transcript/lib/tool-call-input-redaction';
 import { z } from 'zod';
 import {
@@ -15,7 +9,6 @@ import {
 } from './core-row-masking';
 import { parseCoreAgentTask } from './core-wire';
 
-/** Core's task id: hex UUID shaped, any version (Core mints v8-style ids). */
 const AGENT_TASK_ID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -43,7 +36,6 @@ const summaryPageSchema = z.object({
   nextCursor: z.string().min(1).nullable(),
 });
 
-/** One session's counts. Live excludes idle `waiting` tasks. */
 export interface AgentTaskSessionCounts {
   readonly agentSessionId: string;
   readonly subagentTotal: number;
@@ -60,7 +52,6 @@ export type AgentTaskSummaryPage =
       readonly nextCursor: string | null;
     };
 
-/** A summaries page, or `supported: false` for a Core without REG-3089. */
 export function readAgentTaskSummaryPage(body: unknown): AgentTaskSummaryPage {
   const page = summaryPageSchema.safeParse(body);
   if (!page.success) return { supported: false };
@@ -79,19 +70,6 @@ export function readAgentTaskSummaryPage(body: unknown): AgentTaskSummaryPage {
   return { supported: true, items, nextCursor: page.data.nextCursor };
 }
 
-/*
- * Credential masking of Core's raw rows (CAN-9899). The task list route, the
- * task transcript route and the web core transcript page send these rows on
- * as Core wrote them, so the page readers below mask them first, for every
- * caller, with the rule the browser applies when it parses the same rows
- * (CAN-9881, `core-wire.ts`). Masking is idempotent, so the browser masking
- * again reads the same values; only a string tool result whose prompt was
- * masked is re-sent as compact JSON. It is a heuristic: a credential the
- * shared vocabulary does not recognise, or a row in a shape not read here,
- * passes through. The task row and message rules live in `core-row-masking.ts`.
- */
-
-/** A tool call's `args`: a string as is, an object or array as JSON text. */
 function maskToolArgs(args: unknown): unknown {
   if (typeof args === 'string') return redactToolCallInput(args);
   if (typeof args !== 'object' || args === null) return args;
@@ -102,7 +80,6 @@ function maskToolArgs(args: unknown): unknown {
   return parsed;
 }
 
-/** A tool result's top-level `prompt` (a Codex collaboration's) masked. */
 function maskToolResultPrompt(result: unknown): unknown {
   if (isJsonRecord(result)) return maskTextField(result, 'prompt');
   if (typeof result !== 'string' || !result.trimStart().startsWith('{'))
@@ -118,11 +95,6 @@ function maskToolResultPrompt(result: unknown): unknown {
   return masked === parsed ? result : JSON.stringify(masked);
 }
 
-/**
- * A raw Core session event row (`{taskId, seq, type, payload}`) with a tool
- * call's `args`, a tool result's `prompt` and a task upsert's task row
- * masked; any other row is returned as is.
- */
 function maskCoreAgentTaskEvent(event: unknown): unknown {
   if (!isJsonRecord(event) || !isJsonRecord(event.payload)) return event;
   const { payload } = event;
@@ -160,13 +132,11 @@ export type AgentTaskListPage =
   | { readonly supported: false }
   | {
       readonly supported: true;
-      /** Core's task rows that parse, masked (CAN-9899). */
       readonly tasks: readonly unknown[];
       readonly nextCursor: string | null;
       readonly snapshotId: string;
     };
 
-/** A task list page, or `supported: false` for a Core without cursors. */
 export function readAgentTaskListPage(body: unknown): AgentTaskListPage {
   const page = taskListPageSchema.safeParse(body);
   if (!page.success) return { supported: false };
@@ -199,13 +169,10 @@ export type AgentTaskTranscriptPage =
       readonly task: unknown;
       readonly messages: readonly unknown[];
       readonly events: readonly unknown[];
-      /** The oldest message seq returned when older messages exist. */
       readonly nextMessageBefore: string | null;
-      /** The oldest event seq returned when older events exist. */
       readonly nextEventBefore: string | null;
     };
 
-/** A backward transcript page, or `supported: false` for a forward-only Core. */
 export function readAgentTaskTranscriptPage(
   body: unknown,
 ): AgentTaskTranscriptPage {
@@ -215,8 +182,6 @@ export function readAgentTaskTranscriptPage(
     supported: true,
     ...page.data,
     task: maskCoreAgentTaskRow(page.data.task),
-    // Every row here is the task's: its USER messages are the spawn prompt
-    // and the parent agent's later messages (CAN-9901).
     messages: page.data.messages.map((message) =>
       maskCoreTaskUserMessage(message, { inTask: true }),
     ),
@@ -224,11 +189,6 @@ export function readAgentTaskTranscriptPage(
   };
 }
 
-/**
- * The opaque `before` cursor of the web's transcript route: Core's message
- * and event bounds. An exhausted stream is held at `0`, because an absent
- * bound would restart that stream from its newest row.
- */
 export interface AgentTaskTranscriptBefore {
   readonly messageBefore: string;
   readonly eventBefore: string;

@@ -8,8 +8,23 @@ dotenv.config({
   quiet: true,
 });
 
+const OFFLINE_COMMANDS = ['generate', 'validate', 'format'];
+const UNREACHABLE_DATABASE_URL =
+  'postgresql://unset:unset@database-url-not-set.invalid:5432/unset';
+
+const [command, ...commandArgs] = process.argv.slice(2);
+const neverConnects =
+  command !== undefined &&
+  OFFLINE_COMMANDS.includes(command) &&
+  !commandArgs.some((argument) => argument.startsWith('--sql'));
+
 export default defineConfig({
   schema: 'prisma/schema.prisma',
   migrations: { path: 'prisma/migrations' },
-  datasource: { url: env('DATABASE_URL') },
+  datasource: {
+    url:
+      neverConnects && !process.env.DATABASE_URL
+        ? UNREACHABLE_DATABASE_URL
+        : env('DATABASE_URL'),
+  },
 });

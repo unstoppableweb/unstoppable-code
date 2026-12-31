@@ -74,90 +74,32 @@ import { withoutRefs } from './capability-run-variant';
 
 const logger = loggerFor('capability-hot-swap');
 
-/**
- * A selected capability the swap took out of the chat because it is gone for
- * good (REG-3042), named for the one-time notice.
- */
 export interface PrunedCapability {
   readonly kind: CapabilityUnavailable['ref']['kind'];
   readonly displayName?: string;
-  /** What the chat selected, so a client can stop offering it. */
   readonly ref?: CapabilityUnavailable['ref'];
 }
 
-/**
- * The capability hot-swap use case (REG-2782), extracted from the
- * `chats/[chatId]/capabilities` route so the route stays a thin transport
- * adapter: parsed selections in, one typed result out. Everything the swap
- * decides — the empty-deselect short-circuit, bundle resolution, the
- * content-addressed persist, the version-guarded stage, and the derivation of
- * the RESULTING bundle's details — lives here, where it is unit-testable
- * without constructing a `Request`.
- *
- * Producer-context resolution stays request-scoped (session → api user, and
- * the request's brand as the fallback for a chat without a catalog brand),
- * so the caller passes it as a lazy thunk: the service invokes it
- * only when the swap actually needs to resolve selections, preserving the
- * route behavior where an empty deselect on a bundle-less chat answers
- * without touching brand/auth machinery. A `Response` from the thunk (a host
- * that maps to no brand) is propagated verbatim.
- *
- * Since REG-3015 a chat's selection is stored as overrides against its
- * workspace's live defaults. The swap therefore records the chat's overrides
- * and the defaults revision it built against in the same guarded transition
- * that stages the bundle.
- */
-
-/** What the swap became, for the route to serialize — never a thrown 4xx. */
 export type ChatCapabilityHotSwapResult =
-  /**
-   * Deselecting everything on a chat that never had a bundle: a no-op. Still
-   * carries the version the empty state was read at, so the response is
-   * orderable against an in-flight send exactly like every other one.
-   */
   | {
       readonly kind: 'unchanged-empty';
       readonly capabilityBundleStateVersion: number;
-      /** The stamp of the defaults the empty selection was saved against. */
       readonly defaultsRevision: string;
     }
-  /** The producer-context thunk answered with its own `Response` (e.g. 404). */
   | { readonly kind: 'producer-response'; readonly response: Response }
-  /** The session evaporated between the route's auth gate and the swap. */
   | { readonly kind: 'unauthorized' }
-  /** The resolved bundle exceeded the byte ceiling: request too big. */
   | { readonly kind: 'bundle-too-large'; readonly message: string }
-  /** Every bounded transition attempt lost its version race: retryable. */
   | { readonly kind: 'conflict'; readonly message: string }
-  /**
-   * The save named defaults other than the ones stored (CAN-9977): nothing
-   * was written, and the picker shows the chat again before a new save.
-   */
   | { readonly kind: 'defaults-changed' }
-  /** The swap committed; `details` describe the RESULTING bundle. */
   | {
       readonly kind: 'staged';
       readonly staged: StagedCapabilityBundle;
       readonly details: CloudChatCapabilityDetails | undefined;
-      /**
-       * The workspace defaults the resulting selection inherits. Present only
-       * when the workspace has defaults and `details` describe this swap's
-       * own bundle.
-       */
       readonly inheritedSelections?: RemoteControlChatTabPluginSelections;
-      /**
-       * The stamp of the defaults the resulting selection inherits, when
-       * `details` describe this swap's own bundle (CAN-9977).
-       */
       readonly defaultsRevision?: string;
-      /**
-       * Capabilities confirmed gone that this swap removed from the chat's
-       * selection (REG-3042). Absent when it removed nothing.
-       */
       readonly pruned?: readonly PrunedCapability[];
     };
 
-/** What {@link hotSwapAnswer} answers: the capabilities PUT's JSON fields. */
 export interface CapabilitySaveAnswer {
   readonly capabilityBundles: StagedCapabilityBundle['capabilityBundles'];
   readonly capabilityBundleStateVersion: number;
@@ -170,17 +112,6 @@ export interface CapabilitySaveAnswer {
   readonly warnings: readonly string[];
 }
 
-/**
- * The capability state a committed swap answers, as `PUT
- * /cloud/chats/:id/capabilities` serializes it and `core.chat.update`
- * carries it (CAN-6092). `outcome` is what the request BECAME — in
- * particular a revert that lost to a concurrent promotion answers 'staged':
- * the requested digest is now pending against the newly active bundle, not
- * silently dropped. `capabilityBundleStateVersion` is the database version
- * the answered state holds, so a client with a message POST in flight for
- * this chat can tell which of the two responses is the later state instead
- * of assuming whichever arrives last.
- */
 export function hotSwapAnswer(
   result: Extract<
     ChatCapabilityHotSwapResult,
@@ -213,43 +144,18 @@ export function hotSwapAnswer(
     ...(details?.unavailable === undefined
       ? {}
       : { capabilityUnavailable: details.unavailable }),
-    // What this save took out because it is gone for good (REG-3042), so
-    // even a client that still listed it hears why it went.
     ...(pruned === undefined ? {} : { capabilityPruned: pruned }),
     warnings: details?.warnings ?? [],
   };
 }
 
-/** Options for {@link swapChatCapabilities}. */
 export interface SwapChatCapabilitiesOptions {
-  /**
-   * Commit only while the chat still holds this capability-state version; a
-   * newer write wins and the swap answers `conflict`. Set by the pre-turn
-   * reconciliation, whose selection was derived from that snapshot.
-   */
   readonly expectedVersion?: number;
-  /**
-   * A shared chat's recipient started this turn (REG-3042). The bundle is
-   * built as the owner, against the chat's catalog brand, but nothing it
-   * finds gone is written back: changing the owner's project defaults or the
-   * chat's selection stays the owner's own act. The bundle simply does not
-   * carry it, and the owner's next turn or save prunes it.
-   */
   readonly recipientTurn?: boolean;
-  /**
-   * A picker's save that named the defaults it showed (CAN-9977): commit only
-   * while the workspace still holds the defaults the selection was split
-   * against.
-   */
   readonly holdDefaultsRevision?: true;
-  /**
-   * A scheduled run's turn (CAN-10104): the default server refs an "All
-   * projects" fill added, which its bundle is built without.
-   */
   readonly excluded?: Parameters<typeof withoutRefs>[1];
 }
 
-/** What the chat-row writes take from the options: their guards. */
 function writeGuardsOf(options: SwapChatCapabilitiesOptions | undefined): {
   readonly expectedVersion?: number;
   readonly holdDefaultsRevision?: true;
@@ -264,40 +170,12 @@ function writeGuardsOf(options: SwapChatCapabilitiesOptions | undefined): {
   };
 }
 
-/**
- * Hot-swap a cloud chat's capability selections (REG-2782). `selections` is
- * the chat's desired EFFECTIVE selection, as the picker shows it. It is split
- * into overrides against the workspace's current defaults (REG-3015), so a
- * default the user left on keeps following the workspace while one they
- * turned off, or anything they added, stays their own choice. The chat's
- * existing overrides are merged in, so an earlier choice survives a save made
- * while the defaults happen to agree with it.
- *
- * The selections are resolved into a digested bundle; a digest equal to the
- * active one reverts any staged swap (no-op when nothing was staged), anything
- * else is staged as the pending bundle and applied at the next turn boundary
- * by the message-send path. The result carries the resulting
- * `CapabilityBundleSessionState` plus the selections and warnings of the
- * bundle that state names — details always describe the committed post-stage
- * bundle, not the request, which matters when a concurrent promotion wins a
- * race — and the capability-state version that bundle state was committed at,
- * which is how a client orders this response against a message POST it has in
- * flight for the same chat.
- */
 export async function hotSwapChatCapabilities(
   chat: OwnedChat,
   requested: RemoteControlChatTabPluginSelections,
   resolveProducerContext: () => Promise<ChatCapabilityCaller | Response | null>,
-  /**
-   * The stamp of the defaults the picker showed ({@link pluginDefaultsRevision},
-   * CAN-9977). The selection is split against this read's defaults, so a save
-   * that names others is refused here, and the write is then held to this
-   * read's revision. Absent (an older client): split against these defaults.
-   */
   basedOnDefaultsRevision?: string,
 ): Promise<ChatCapabilityHotSwapResult> {
-  // Add repository: a staged bundle would hold a combine's COMMIT
-  // (`active-work`) with no turn to deliver it; the save waits instead.
   if (chat.worktree?.combining === true) throw cloudWorktreeCombining();
   if (
     basedOnDefaultsRevision !== undefined &&
@@ -308,15 +186,7 @@ export async function hotSwapChatCapabilities(
       )
   )
     return { kind: 'defaults-changed' };
-  // A picker keys items by their two fields: a resent organization default
-  // stays the organization's, never a personal copy (CAN-6237).
   const selections = await withChatSelectionOwners(chat, requested);
-  // A save that leaves out an inherited default the chat's bundle calls gone
-  // (a picker drops it, or the user removed its row) must not record it as
-  // turned off in this chat: that would keep it off here should it come
-  // back. The stored record may be old, so it is kept selected for the
-  // rebuild, which confirms it under the chat's brand and prunes it from the
-  // project defaults only while it is still gone.
   const goneLeftOut = await goneDefaultsLeftOut(chat, selections);
   const wanted =
     goneLeftOut.length === 0
@@ -344,16 +214,8 @@ export async function hotSwapChatCapabilities(
   );
 }
 
-/** The workspace's own defaults: the only defaults a prune may write. */
 const ownDefaultsOf = workspaceOwnDefaultsOf;
 
-/**
- * `requested` with every owner-less ref given the owner the chat's current
- * effective selection, else its organization layer, has for that item
- * (CAN-6237). Managed writers and pickers send refs without owners; split
- * as they are, a resent organization default would become a personal
- * addition that outlives the organization's change.
- */
 async function withChatSelectionOwners(
   chat: OwnedChat,
   requested: RemoteControlChatTabPluginSelections,
@@ -372,11 +234,6 @@ async function withChatSelectionOwners(
   });
 }
 
-/**
- * The gone records of the bundle `chat` runs next for inherited defaults that
- * `selections` leaves out. None when the chat has no readable bundle, or one
- * not built against the chat's catalog brand (REG-3042).
- */
 async function goneDefaultsLeftOut(
   chat: OwnedChat,
   selections: RemoteControlChatTabPluginSelections,
@@ -415,11 +272,6 @@ function prunedCapability(record: CapabilityUnavailable): PrunedCapability {
   };
 }
 
-/**
- * Rebuild a chat's bundle from a selection state: the workspace's defaults as
- * read with `chat`, plus `selection.overrides`. Shared by the capabilities PUT
- * and the pre-turn reconciliation so both build bundles the same way.
- */
 export async function swapChatCapabilities(
   chat: OwnedChat,
   selection: ChatPluginSelectionState,
@@ -429,27 +281,12 @@ export async function swapChatCapabilities(
   const excluded = options?.excluded ?? [];
   const defaults = withoutRefs(chat.workspaceDefaultPluginSelections, excluded);
   const selections = effectivePluginSelections(defaults, selection.overrides);
-  // The workspace's CURRENT default instructions (REG-2847), resolved BEFORE
-  // the empty-state guard: they are bundle content in their own right, so a
-  // swap that selects nothing still has something to build when the workspace
-  // carries a preamble.
   const instructions = workspaceInstructionBlocks(
     chat.workspaceDefaultAgentInstructions,
   );
 
   const effectivelyEmpty =
     !hasCapabilitySelections(selections) && instructions.length === 0;
-  // Deselecting everything on a chat that never had a bundle, in a workspace
-  // with no instructions either: nothing to resolve or stage — answer the
-  // empty state without producing an empty bundle. (With a bundle already
-  // active, empty selections DO resolve — into the empty bundle that clears
-  // the session's capabilities at the next turn.) The chat's overrides still
-  // record the choice, so a default it turned off stays off.
-  //
-  // The instruction check is load-bearing: a chat created before its workspace
-  // gained instructions has no bundle, so without it a deselect-all would
-  // short-circuit here and the chat would never pick the preamble up — while
-  // an otherwise identical NEW chat gets an instruction-only bundle at create.
   if (
     effectivelyEmpty &&
     chat.activeCapabilityBundleDigest === null &&
@@ -495,21 +332,13 @@ export async function swapChatCapabilities(
   if (producerContext === null) {
     return { kind: 'unauthorized' };
   }
-  // The chat's own catalog brand (REG-3042); the caller's only while the
-  // chat has none, which only its owner's request may offer.
   const brandExternalId = chat.catalogBrand ?? producerContext.brandExternalId;
   if (brandExternalId === null) {
     return { kind: 'unauthorized' };
   }
-  // Resolution is read-only; the swap has no chat-row claim to couple to,
-  // so the content-addressed bundle row is persisted here, before the
-  // digest is staged — the send path loads it by digest at the turn
-  // boundary and must find it.
   const ownerContext = {
     ...producerContext,
     brandExternalId,
-    // The chat's workspace owner (CAN-3458), never the caller's
-    // organization union. Absent reads as Personal: fail closed.
     ownerOrganizationId: chat.workspaceOwnerOrganizationId ?? null,
     ownerUserId: chat.userId,
   };
@@ -517,10 +346,6 @@ export async function swapChatCapabilities(
   let committedSelection: PrunedSelectionState = selection;
   const pruned: PrunedCapability[] = [];
   try {
-    // A swap re-produces the WHOLE durable bundle, so omitting the instructions
-    // would strip the preamble from the chat's content-addressed record. Live
-    // prompt delivery is start-only: changing this record does not change an
-    // existing Core session's instructions.
     const resolve = (
       next: RemoteControlChatTabPluginSelections,
     ): Promise<ResolvedCapabilityBundle> =>
@@ -544,7 +369,6 @@ export async function swapChatCapabilities(
       pruned.push(...outcome.pruned);
     }
   } catch (error) {
-    // Over-ceiling bundle: request content too big, not a server fault.
     if (error instanceof CapabilityBundleTooLargeError) {
       return { kind: 'bundle-too-large', message: error.message };
     }
@@ -564,11 +388,6 @@ export async function swapChatCapabilities(
     committedSelection.defaults ?? defaults,
     excluded,
   );
-  // Synchronize before the digest becomes visible on the chat row. During a
-  // rolling deploy, an older sender can consume pending state but cannot
-  // perform the new blob handshake; pre-staging sync guarantees any tree it
-  // sees already exists in Core. A failed sync stages the re-digested,
-  // tree-stripped bundle and requires an explicit later restage.
   const synchronized = await measureCloudLatency(
     'blob_sync',
     latencyFields,
@@ -597,9 +416,6 @@ export async function swapChatCapabilities(
       ),
     );
   } catch (error) {
-    // Pathological contention: every bounded transition attempt lost its
-    // version race. The row is fine — the request just needs a retry — so
-    // this is the caller's 409, not a 500.
     if (error instanceof CloudCapabilityStateConflictError) {
       return { kind: 'conflict', message: error.message };
     }
@@ -608,12 +424,6 @@ export async function swapChatCapabilities(
     }
     throw error;
   }
-  // Details must describe the RESULTING bundle: a concurrent promotion can
-  // land the session on a digest other than the requested one, and the
-  // response must never pair that digest with the requested bundle's
-  // selections or warnings. The just-resolved bundle rides along so the
-  // common case — the request's own digest is the one staged — needs no
-  // second read of what is already in memory.
   const namedDigest =
     staged.capabilityBundles.pendingBundle?.digest ??
     staged.capabilityBundles.activeBundle?.digest;
@@ -650,15 +460,6 @@ export async function swapChatCapabilities(
   };
 }
 
-/**
- * A capability confirmed gone leaves the selection here, for the PUT and the
- * pre-turn reconcile alike, so no client can carry it back in. The chat's own
- * additions drop it; a default it inherited is pruned from the project
- * defaults rather than recorded as turned off in this chat, which would keep
- * it off should it ever come back. Either way the bundle is rebuilt without
- * it. A default the defaults write could not take out stays selected, so the
- * bundle keeps its gone record and the next pre-turn reconcile retries.
- */
 async function pruneGoneSelections(
   chat: OwnedChat,
   selection: ChatPluginSelectionState,
@@ -678,8 +479,6 @@ async function pruneGoneSelections(
   const pruned: PrunedCapability[] = [];
   let dropped: RemoteControlChatTabPluginSelections | null = null;
   for (let pass = 0; pass < MAX_PRUNE_PASSES; pass += 1) {
-    // Built against anything but the chat's catalog brand, as a rebuild on
-    // the owner's request brand while the chat has none is (REG-3042).
     if (
       !goneRecordsHoldForChat(
         resolved.bundle.provenance.catalogBrand,
@@ -716,7 +515,6 @@ async function pruneGoneSelections(
     resolved = await resolve(
       subtractPluginSelections(
         effectivePluginSelections(
-          // A prune reads the defaults back whole.
           withoutRefs(committed.defaults ?? defaults, excluded),
           committed.overrides,
         ),
@@ -727,10 +525,6 @@ async function pruneGoneSelections(
   return { resolved, selection: committed, pruned };
 }
 
-/**
- * Prune passes per swap. The first drops what resolving found gone; a second
- * covers a capability deleted while the first rebuild ran.
- */
 const MAX_PRUNE_PASSES = 2;
 
 const EMPTY_SELECTIONS: RemoteControlChatTabPluginSelections = {
@@ -740,7 +534,6 @@ const EMPTY_SELECTIONS: RemoteControlChatTabPluginSelections = {
   mcpServerRefs: [],
 };
 
-/** Records of refs the selection names itself that are gone for good. */
 function goneDirectRecords(
   resolved: ResolvedCapabilityBundle,
 ): CapabilityUnavailable[] {
@@ -757,24 +550,16 @@ function goneDirectOf(
   );
 }
 
-/** The selection refs `records` name, each with the owner its record kept. */
 function selectionsOfRecords(
   records: readonly CapabilityUnavailable[],
 ): RemoteControlChatTabPluginSelections {
   return selectionsOfUnavailableRecords(records);
 }
 
-/** A selection state plus the defaults it now builds against, when pruned. */
 interface PrunedSelectionState extends ChatPluginSelectionState {
   readonly defaults?: RemoteControlChatTabPluginSelections | null;
 }
 
-/**
- * `selection` without `gone`: out of the chat's additions, its removals left
- * as they are, and out of the project defaults when it inherited them, which
- * advances the defaults revision it records. `unpruned` is what it inherited
- * but could not take out of the defaults; the caller keeps that selected.
- */
 async function withoutGoneRefs(
   chat: OwnedChat,
   selection: PrunedSelectionState,
@@ -797,9 +582,6 @@ async function withoutGoneRefs(
       selection: { ...selection, overrides },
       unpruned: EMPTY_SELECTIONS,
     };
-  // An organization default is the organization's to change, never written
-  // from here (CAN-6237): it only leaves this build, unrecorded, so it comes
-  // back once it is available again. Only the workspace's own are pruned.
   const own = intersectPluginSelections(ownDefaultsOf(chat), inherited);
   const organizationOnly = subtractPluginSelections(inherited, own);
   const withoutOrganizationOnly = (
@@ -847,7 +629,6 @@ async function withoutGoneRefs(
                 appliedOrganizationDefaultsRevision:
                   selection.appliedOrganizationDefaultsRevision,
               }),
-          // The pruned workspace defaults with the organization layer again.
           defaults: withoutOrganizationOnly(
             chatDefaultPluginSelections(
               next.defaults,
@@ -859,12 +640,6 @@ async function withoutGoneRefs(
       };
 }
 
-/**
- * Take `drop` out of the chat's project defaults. Defaults another change
- * moved since `expectedRevision` are re-read under the workspace lock and
- * pruned as they are now: a gone capability is gone whatever else changed.
- * Null when the write fails.
- */
 async function pruneGoneDefaults(
   chat: OwnedChat,
   expectedRevision: number,
@@ -897,12 +672,10 @@ async function pruneGoneDefaults(
   }
 }
 
-/** A semantic selection snapshot; delivery-only versions are deliberately absent. */
 export interface ManagedChatSelectionObservation {
   readonly token: string;
 }
 
-/** Bounded, replayable reference to the exact prepared bundle and pruning evidence. */
 export interface PreparedManagedChatCapabilities {
   readonly preparedVersion: 1;
   readonly bundleDigest: string;
@@ -926,7 +699,6 @@ export type PrepareManagedChatCapabilitiesResult =
       readonly reason: 'catalog_brand_unknown';
     };
 
-/** Semantic result returned by the prepared plugin setter. */
 export interface ManagedChatCapabilitiesValue {
   readonly selectionObservation: ManagedChatSelectionObservation;
   readonly bundleDigest: string | null;
@@ -1004,15 +776,12 @@ function selectionObservationToken(args: {
   pluginSelectionOverrides: ChatPluginSelectionState['overrides'] | null;
   appliedDefaultsRevision: number;
   workspaceDefaultPluginSelectionsRevision: number;
-  /** Both null for a chat with no organization layer, which adds nothing. */
   appliedOrganizationDefaultsRevision: number | null;
   organizationDefaultsRevision: number | null;
   effectiveSelections: RemoteControlChatTabPluginSelections;
 }): ManagedChatSelectionObservation {
   return {
     token: digestJson({
-      // CAN-6237: only a chat with an organization layer, so every other
-      // chat keeps the token it had.
       ...(args.appliedOrganizationDefaultsRevision === null &&
       args.organizationDefaultsRevision === null
         ? {}
@@ -1163,10 +932,6 @@ async function selectionObservationForOwnedChat(
   });
 }
 
-/**
- * Read the semantic plugin-selection CAS token. It excludes
- * capabilityBundleStateVersion, which also advances for delivery-only writes.
- */
 export async function readManagedChatSelectionObservation(
   tx: Prisma.TransactionClient,
   args: { readonly userId: number; readonly chatExternalId: string },
@@ -1268,11 +1033,6 @@ function planGoneRefsForPreparation(
   };
 }
 
-/**
- * Resolve and persist a content-addressed bundle without mutating chat or
- * workspace selection state. Any pruning is represented only by bounded
- * digests and references to immutable bundle rows for commit-time replay.
- */
 export async function prepareManagedChatCapabilities(args: {
   readonly userId: number;
   readonly chatExternalId: string;
@@ -1290,7 +1050,6 @@ export async function prepareManagedChatCapabilities(args: {
   }
   const observation = await selectionObservationForOwnedChat(chat);
   const defaults = chat.workspaceDefaultPluginSelections ?? null;
-  // Managed writers send refs without owners (CAN-6237).
   const requested = await withChatSelectionOwners(chat, parsed.selections);
   const goneLeftOut = await goneDefaultsLeftOut(chat, requested);
   const wanted =
@@ -1468,11 +1227,6 @@ function validPluginSelectionStateTarget(
   );
 }
 
-/**
- * Commit a prepared bundle by reference inside the caller's transaction.
- * Lock order is workspace/defaults → worktree combine protection → bundle →
- * chat row. No producer, blob sync, network, or nested transaction is used.
- */
 export async function commitManagedChatCapabilities(
   tx: Prisma.TransactionClient,
   args: {
@@ -1505,9 +1259,6 @@ export async function commitManagedChatCapabilities(
     null;
   let sourceDetails = new Map<string, CloudChatCapabilityDetails>();
   if (prepared !== null && targetTokenMatches) {
-    // Lock order is workspace/defaults → worktree combine protection → exact
-    // prepared bundle and pruning sources → chat row. These reads are all
-    // transaction-scoped; the bundle payload itself is immutable.
     storedBundle = await getCapabilityBundleByDigest(
       prepared.bundleDigest,
       tx,
@@ -1519,8 +1270,6 @@ export async function commitManagedChatCapabilities(
     );
   }
 
-  // A row lock makes the semantic CAS insensitive to concurrent delivery-only
-  // version bumps; the latest acceptance-unknown fence is read after locking.
   const locked = await lockManagedChatCapabilityRowInTransaction(
     tx,
     args.chatExternalId,
@@ -1600,9 +1349,6 @@ export async function commitManagedChatCapabilities(
           currentTarget.workspaceDefaultPluginSelections,
           inheritedDefaults,
         );
-  // Only the workspace's own defaults are written (CAN-6237): a gone
-  // organization default leaves this selection without a write or a
-  // revision step, and comes back once it is available again.
   const ownDefaults = currentTarget.workspaceOwnDefaultPluginSelections;
   const inheritedOwnDefaults = intersectPluginSelections(
     ownDefaults,
@@ -1668,10 +1414,6 @@ export async function commitManagedChatCapabilities(
     return { status: 'applied', changed: false, value: current };
   }
 
-  // The digest is evidence for the inherited defaults observed during
-  // preparation. A prior successful commit may already have removed those
-  // refs; in that case the exact target check above returns an idempotent
-  // no-op before comparing the now-pruned defaults with the saved evidence.
   if (
     selectionDigest(inheritedDefaults) !==
     prepared.proposedPruning.defaultRefsDigest
@@ -1718,8 +1460,6 @@ export async function commitManagedChatCapabilities(
       inheritedOwnDefaults,
     );
     if (pruned.status !== 'applied') {
-      // The chat stage precedes this locked workspace write. Throwing forces
-      // the caller-owned transaction to roll both writes back together.
       throw new CloudCapabilityStateConflictError();
     }
     pruningChanged = pruned.changed;

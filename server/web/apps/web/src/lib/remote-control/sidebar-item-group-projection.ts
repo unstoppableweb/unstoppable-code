@@ -4,7 +4,6 @@ import type {
 } from '@canopy/protocol/sidebar';
 import type { RemoteControlSessionShellState } from '@/components/remote-control/remote-control-types';
 
-/** Project locally visible groups into the Portal shell snapshot. */
 export function projectRemoteControlSidebarItemGroups(
   snapshot: RemoteControlSessionShellState,
   readGroups: (scope: SidebarItemGroupScope) => readonly SidebarItemGroup[],

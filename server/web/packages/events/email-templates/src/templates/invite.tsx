@@ -25,17 +25,6 @@ function organizationInviteName(payload: InvitePayload): string | null {
 
 const SUBJECT_PREFIX = "You're invited to join ";
 
-/**
- * The organization subject deliberately omits the brand: the From name already
- * identifies the sender in every inbox that shows this subject beside it, so
- * repeating it only spent subject budget the organization name needs. The
- * budget is therefore the fixed prefix alone and cannot be influenced by the
- * injected brand — an over-long brand previously drove it negative and
- * `ellipsize` blanked the organization name outright.
- *
- * The brand remains the only available noun for a non-organization invite, so
- * that fallback still carries it.
- */
 function inviteSubject(
   payload: InvitePayload,
   brandDisplayName: string,

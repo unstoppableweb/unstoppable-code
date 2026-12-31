@@ -13,12 +13,6 @@ function logConfigErrorOnce(error: unknown): void {
   });
 }
 
-/**
- * {@link isBackendApiGatewayIngress} that never throws. A bad
- * `BACKEND_API_GATEWAY_HOSTS` must not fail every request, so a throw is
- * treated as brand ingress (auth.ts still fails startup on it) and reported
- * through `onConfigError`, which defaults to a one-time log.
- */
 export function checkBackendApiGatewayIngress(
   headers: Headers,
   onConfigError: (error: unknown) => void = logConfigErrorOnce,

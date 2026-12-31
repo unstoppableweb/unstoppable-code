@@ -17,15 +17,6 @@ interface RouteContext {
   params: Promise<{ worktreeId: string }>;
 }
 
-/**
- * Resume a worktree's provisioning from its stored spec (REG-3022) and answer
- * what the create answers: 200 with the worktree and its first chat when it
- * is complete, 202 with `Retry-After` while work remains. The request takes
- * no body: the first chat's id and defaults are the stored ones, so a retry
- * cannot change them. Not a new creation, so neither Cloud Git nor the
- * readiness switch applies; a FAILED or interrupted worktree can always be
- * resumed.
- */
 export const POST = cloudRoute(
   ENDPOINT,
   async (request: Request, context: RouteContext) => {

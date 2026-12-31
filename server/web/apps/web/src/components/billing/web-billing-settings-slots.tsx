@@ -40,18 +40,6 @@ import {
   useUserCreditPoolSubscription,
 } from '@/lib/realtime/credit-pool-subscription';
 
-/**
- * The web billing page's inline financial UI for the shared billing sections:
- * card capture and deletion, the credit top-up checkout, the automatic top-up editor,
- * live credit-pool signals, and the one-shot top-up and payment modal intents
- * (`useBillingIntentController`).
- *
- * Mount it around a shared billing section on a web route: the account
- * Billing page mounts it around `AccountBillingPage`, and the organization
- * routes wrap `TeamPage` so the Settings → Billing subtab gets it. Desktop
- * mounts none and renders the payment handoff instead.
- */
-
 function WebBillingIntentController({
   viewerId,
   owner,
@@ -106,12 +94,6 @@ function WebCreditPoolSubscription(
   );
 }
 
-/**
- * The billing card's "Buy AI Credits" button. It and the page's top-up intent
- * open the shared checkout sheet for this wallet; the sheet owns the amount,
- * the no-saved-card fallback and the payment. The intent opens it once: the
- * intent the visitor closed it on, or opened the button over, stays closed.
- */
 function WebCreditsTopUp({
   owner,
   creditPriceUsd,
@@ -136,7 +118,6 @@ function WebCreditsTopUp({
     onToppedUpRef.current = onToppedUp;
     queryIntentRef.current = queryIntent;
   });
-  // What the open checkout follows from this card while it is open.
   const live = useMemo<CreditsCheckoutOptions>(
     () => ({
       accountKey: guestGate.accountKey,
@@ -144,9 +125,6 @@ function WebCreditsTopUp({
       testIdPrefix,
       refreshSignal,
       fetchAccess,
-      // Settlement precedes the webhook's grant, so the card reads again once
-      // the checkout confirms the credits too. The credit-pool stream is a
-      // deployment switch that may be off; the wallet must not depend on it.
       onPaid: () => onToppedUpRef.current(),
       onComplete: () => onToppedUpRef.current(),
     }),
@@ -166,8 +144,6 @@ function WebCreditsTopUp({
   }, [live]);
 
   const [openedByButton, setOpenedByButton] = useState(false);
-  // The intent the visitor already closed the form on. Kept by identity, so
-  // the one intent a page load carries opens the form once and no more.
   const [closedIntent, setClosedIntent] = useState<BillingTopUpIntent | null>(
     null,
   );

@@ -38,8 +38,6 @@ export default async function MemoryFactPage({
       />
     );
   }
-  // The normal "View source" navigation carries the source id, so the two
-  // reads run in parallel; otherwise the first source's transcript is shown.
   const result = await readMemoryFactWithSource(access, factId, source);
   if (result.status !== 'ok') {
     notFound();

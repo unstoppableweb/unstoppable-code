@@ -8,7 +8,6 @@ function organizationContext(organizationExternalId: string) {
 const ORGANIZATION_TRANSCRIPT_BROWSER_FLAG =
   SERVER_ONLY_FEATURE_FLAGS.organizationTranscriptBrowserEnabled;
 
-/** Release and kill switch for the organization transcript browser. */
 export async function isOrganizationTranscriptBrowserEnabled(
   organizationExternalId: string,
 ): Promise<boolean> {

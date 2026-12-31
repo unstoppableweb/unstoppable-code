@@ -1,11 +1,8 @@
-/** Someone waiting for a refetch's rows, by the reload revision it asked for. */
 export interface ListingWaiter {
   readonly revision: number;
-  /** `listed`: the rows were published; false when the read failed. */
   readonly settle: (listed: boolean) => void;
 }
 
-/** Settles the waiters `revision` answers; returns the ones still waiting. */
 export function settleListingWaiters(
   waiters: readonly ListingWaiter[],
   revision: number,
@@ -18,10 +15,6 @@ export function settleListingWaiters(
   });
 }
 
-/**
- * Whether the listing `revision` asked for was published: false when its
- * read fails or has not landed within `timeoutMs`.
- */
 export function awaitListedRevision(
   wait: (waiter: ListingWaiter) => void,
   revision: number,

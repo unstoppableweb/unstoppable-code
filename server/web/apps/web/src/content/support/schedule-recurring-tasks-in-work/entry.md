@@ -2,7 +2,7 @@
 title: 'Schedule recurring tasks in Work'
 description: 'Have an agent run a Work task on a schedule, such as a daily summary, a weekly research digest, or a reminder, with a scheduled workflow.'
 date: 2026-10-22
-updated: 2026-12-17
+updated: 2026-12-28
 author: drew-steadman
 category: work-without-code
 keywords:
@@ -21,7 +21,7 @@ Work in Unstoppable Code can run a task for you on a schedule. A scheduled workf
 
 - **Desktop app only.** Scheduled workflows run in the desktop app, so keep it open.
 - [Install the desktop app](/support/getting-started/install-the-app) if you haven't yet.
-- If run times pass while the app is closed or your computer sleeps, the task runs once when the app is open again, not once for each missed time. See [What happens when a run is missed](#what-happens-when-a-run-is-missed).
+- If run times pass while the app is closed or your computer sleeps, the task usually runs once when the app is open again. It doesn't run once for each missed time. See [What happens when a run is missed](#what-happens-when-a-run-is-missed).
 - Create a Work project for the task. See [Create a Work project](/support/work-without-code/create-a-work-project).
 
 ## Create the scheduled workflow
@@ -36,8 +36,9 @@ Work in Unstoppable Code can run a task for you on a schedule. A scheduled workf
    - **Existing chat** keeps adding to one task. Pick it under **Work Entry** (the app's name for a task here), then pick a **Chat** in it, or **New chat** to start a fresh chat in that task each run.
 7. In **Prompt**, write what the agent should do each time, the way you would ask in a chat.
 8. Open the **Trigger** section. Choose **Scheduled** for a task that repeats, or **One-time** to run it once on a **Date** and **Time** you pick.
-9. For a repeating task, set when it runs. The **Cron expression** field is set to every day at 9:00 to start. To change it, select the button at the end of the field, describe the schedule in plain words, such as "every weekday at 8am", and select **Generate**. Check the **Next trigger** time under the field. Times use your computer's time zone.
-10. Select **Create automation**.
+9. For a repeating task, choose when it runs under **Repeats**, such as **Every day** or **Every weekday**, and set the **Time**. Times use your computer's time zone. When Bots aren't available on your account, the editor has no **Repeats** and shows only the **Cron expression** field, so go on to the next step.
+10. For any other pattern, choose **Custom** and set the **Cron expression**. Without Bots, set the **Cron expression** directly. To write it in plain words, select the button at the end of the field, describe the schedule, such as "every weekday at 8am", and select **Generate**. Check the **Next trigger** time under the field.
+11. Select **Create workflow**.
 
 To try it without waiting, select **Run now** at the top of the editor. Each run shows up in your Work project, where you can read the result and reply to the agent. Runs are also listed on the **Runs** tab in **Workflows**, and the **Schedule** tab shows upcoming runs on a calendar.
 
@@ -46,10 +47,13 @@ To try it without waiting, select **Run now** at the top of the editor. Each run
 Schedules start only while the app is open. When run times passed while it was closed or your computer was asleep:
 
 - The task runs once, for the oldest missed time. When more than one time was missed, the **Runs** tab shows that run as started by **Catch-up**.
-- The other missed times show as **Missed**, with "The app was not running", further down the **Runs** tab. Select **Load more** if you don't see them. Nothing runs for them.
-- A **One-time** task whose time passed runs once when you open the app, then turns off.
-- If the last run is still going when the next time comes, that time shows as **Skipped**.
-- When a run sends to an **Existing chat** that is still busy, the message waits in that chat's queue and is sent when the chat finishes. The run keeps going until the chat replies, so a later time can show as **Skipped**.
+- The other missed times show as **Missed**, with "The app was not running". On the **Runs** tab, a day's runs of one schedule share a row, so open that row to see them. Nothing runs for the missed times.
+- A **One-time** task whose time passed usually runs once when you open the app, then turns off.
+- When you quit the app, its background service can keep working for a while, for example on a workflow run. If it's still working about 2 minutes later, due times start to show as **Skipped**. They aren't caught up. In version 1.36.1, a **One-time** task skipped this way turns off without running. Set a new time and make sure it's on, or select **Run now**.
+
+A schedule doesn't wait for its last run to finish. If that run is still going when the next time comes, another one usually starts beside it.
+
+When a run sends to an **Existing chat** that is still busy, the message waits in that chat's queue. It's sent when the chat finishes. The run keeps going until the chat replies.
 
 For more on schedules, see [Run a workflow on a schedule](/support/workflows/run-a-workflow-on-a-schedule).
 

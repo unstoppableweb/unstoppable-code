@@ -4,6 +4,7 @@ import {
   parseRemoteControlCommandType,
   type RemoteControlCommandType,
 } from '@canopy/protocol/remote-control/shell';
+import { isHostedPluginSelections } from '@canopy/protocol/remote-control/channels';
 import type { RemoteControlChatTabPluginSelections } from '@canopy/protocol/remote-control/shell';
 import {
   CHAT_INPUT_REFUSALS,
@@ -119,7 +120,6 @@ export function connectedChatOrganizationReconcile(
   return error === null ? null : toolErrorResult(error);
 }
 
-/** Work Entry IDs occupy the same host routing field as worktree IDs. */
 export function connectedChatAddress(
   loaded: LoadedConnectedChat,
 ): ConnectedChatAddress | null {
@@ -150,7 +150,6 @@ export function connectedChatAddress(
   };
 }
 
-/** One live read: the chat's own snapshot, on the target's resolved task. */
 export async function refreshConnectedChatWriteTarget(
   context: ServerAuthorizedToolContext,
   target: ConnectedChatWriteTarget,
@@ -171,7 +170,18 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Validate saved, resolver-produced selection refs before rebuilding a step. */
+export function connectedChatShownPlugins(
+  loaded: ConnectedChatWriteTarget['loaded'],
+): RemoteControlChatTabPluginSelections | undefined {
+  const reported: unknown = loaded.local.statusInputs.pluginSelectionsDetail;
+  if (!isRecord(reported)) return undefined;
+  const shown = readConnectedChatWritePluginSelections({
+    mcpServerRefs: [],
+    ...reported,
+  });
+  return shown !== null && isHostedPluginSelections(shown) ? shown : undefined;
+}
+
 export function readConnectedChatWritePluginSelections(
   value: unknown,
 ): RemoteControlChatTabPluginSelections | null {
@@ -244,7 +254,6 @@ export type ConnectedChatWriteCommandEnvelope = {
   type: RemoteControlCommandType;
   target: Record<string, string>;
   payload: Record<string, unknown>;
-  /** Only minted/live-derived values needed to rebuild payloads on resume. */
   derived?: Record<string, unknown>;
 };
 
@@ -314,8 +323,6 @@ function readWritePreparation(
     : {
         projectId: value.projectId,
         stepKey: value.stepKey,
-        // Either prefix spelling reads as the writer's literal (CAN-7297);
-        // an unrecognized value passes through so the caller still rejects it.
         type: parseRemoteControlCommandType(value.type) ?? value.type,
         target,
       };
@@ -337,7 +344,6 @@ function readCommandEnvelope(
   if (!isRecord(rawSnapshot)) {
     return null;
   }
-  // Either prefix spelling reads as the writer's literal (CAN-7297).
   const type = parseRemoteControlCommandType(rawSnapshot.type);
   const target = readStringRecord(rawSnapshot.target);
   const digest = rawSnapshot.payloadSha256;
@@ -417,11 +423,6 @@ export async function readConnectedChatWriteCommandPlan(
   return plan === null ? { kind: 'invalid' } : { kind: 'saved', plan };
 }
 
-/**
- * Persist an input-bound hash, target IDs and explicit live-derived values
- * before dispatch. Caller text/settings are rebuilt from validated input and
- * never copied into receipt progress.
- */
 export async function writeConnectedChatWriteCommandPlan(
   context: ServerAuthorizedToolContext,
   operation: ConnectedChatWriteOperation,
@@ -475,9 +476,6 @@ export async function writeConnectedChatWriteCommandPlan(
       continue;
     }
     if (savedEnvelope === undefined) {
-      // A saved command ledger without its exact envelope cannot be safely
-      // reconstructed from refreshed host state, even if it is still marked
-      // prepared. Fail closed rather than binding that command ID to new data.
       if (stepProgress[envelope.stepKey] !== undefined) return null;
       const snapshot = encodeConnectedCommandEnvelope(candidate);
       const target = readStringRecord(snapshot.target);

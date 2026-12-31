@@ -9,7 +9,10 @@ import {
   type RefObject,
 } from 'react';
 import type { SharedArtifactsClient } from '@canopy/app-core';
-import type { SharedArtifact } from '@canopy/protocol/canopy-core';
+import type {
+  AnySharedArtifact,
+  SharedArtifact,
+} from '@canopy/protocol/canopy-core';
 import {
   MAX_SHARED_ARTIFACT_TITLE_LENGTH,
   sharedArtifactKindForFileName,
@@ -29,7 +32,6 @@ import {
   type SharedArtifactDraft,
 } from './SharedArtifactShareDialog';
 
-/** The title to publish under: trimmed, bounded, never empty. */
 export function sharedArtifactDraftTitle(title: string): string {
   const trimmed = title
     .trim()
@@ -38,10 +40,6 @@ export function sharedArtifactDraftTitle(title: string): string {
   return trimmed === '' ? SHARED_ARTIFACT_COPY.defaultTitle : trimmed;
 }
 
-/**
- * A source's kind: a chat visual is HTML, a folder is a site (CAN-8079), and
- * a file follows its extension.
- */
 export function sharedArtifactSourceKind(
   source: SharedArtifactSource,
 ): SharedArtifactKind | undefined {
@@ -56,15 +54,9 @@ type Phase =
   | {
       readonly type: 'ready';
       readonly artifact: SharedArtifact | null;
-      /** The page's `<title>` for a new HTML or site artifact (CAN-8219). */
       readonly pageTitle: string | null;
     };
 
-/**
- * The page title a new artifact defaults to, or null. Only HTML files and
- * sites have one, and a failed read keeps the requested title rather than
- * blocking the share.
- */
 function lookupPageTitle(
   client: SharedArtifactsClient,
   source: SharedArtifactSource,
@@ -75,11 +67,6 @@ function lookupPageTitle(
   return client.pageTitle(source).catch(() => null);
 }
 
-/**
- * The source's earlier artifact and, only when there is none and the
- * requested title isn't a suggestion that wins, the page title a new
- * artifact defaults to; a revision keeps the artifact's own title.
- */
 async function withPageTitle(
   client: SharedArtifactsClient,
   artifactLookup: Promise<SharedArtifact | null>,
@@ -100,13 +87,6 @@ async function withPageTitle(
   };
 }
 
-/**
- * Opens sharing for a source (CAN-8018, docs/shared-artifacts.md "Source
- * index"). Asks the host for the artifact it last published from the
- * source, then opens the share dialog on that artifact (with "Update
- * artifact") or on a draft. A failed lookup shows an error with a retry and
- * never falls through to the draft, which would publish a duplicate.
- */
 export function SharedArtifactSourceShareDialog({
   host,
   source,
@@ -122,27 +102,11 @@ export function SharedArtifactSourceShareDialog({
   readonly host: SharedArtifactsHost;
   readonly source: SharedArtifactSource;
   readonly title: string;
-  /**
-   * `title` was suggested for this share (an agent's `sharing.open_dialog`,
-   * CAN-8230), so a new artifact takes it over the page's `<title>`.
-   */
   readonly titleSuggested?: boolean;
-  /**
-   * The context that owns the work `source` is in (CAN-8225): the host's
-   * fact about its project. Undefined when the host doesn't know it; the
-   * selected navigation context then decides.
-   */
   readonly workContext?: WorkspaceContext;
   readonly onClose: () => void;
-  /** Called once the share dialog itself (not the lookup) is shown. */
   readonly onOpened?: () => void;
-  /**
-   * Called each time the person changes the share here (CAN-8230): an
-   * artifact created, its access, title or content changed, or sharing
-   * stopped. Stopping reports after `onClose`, in the same call.
-   */
   readonly onShareChanged?: () => void;
-  /** Share panel v2: the Share button the panel anchors to. */
   readonly anchorRef?: RefObject<HTMLElement | null>;
   readonly ownerDocument?: Document;
 }): JSX.Element | null {
@@ -169,7 +133,6 @@ export function SharedArtifactSourceShareDialog({
       : { type: 'failed', message: SHARED_ARTIFACT_COPY.sharingUnavailable },
   );
   const [attempt, setAttempt] = useState(0);
-  // The failure that triggered the last reload, kept on screen after it.
   const [notice, setNotice] = useState<string | null>(null);
   const openedRef = useRef(false);
 
@@ -187,7 +150,6 @@ export function SharedArtifactSourceShareDialog({
     ).then(
       ({ artifact, pageTitle }) => {
         if (!active) return;
-        // Fresh from the source index: every Share button on it shows it.
         publishSharedArtifactSourceAccess(client, source, artifact);
         setPhase({ type: 'ready', artifact, pageTitle });
       },
@@ -205,8 +167,6 @@ export function SharedArtifactSourceShareDialog({
     return (): void => {
       active = false;
     };
-    // `source` is the request's own value, so this runs once per request
-    // and again on each retry.
   }, [attempt, client, kind, source, titleSuggested, usable]);
 
   useEffect(() => {
@@ -218,7 +178,9 @@ export function SharedArtifactSourceShareDialog({
   const onShareChangedRef = useRef(onShareChanged);
   onShareChangedRef.current = onShareChanged;
   const onArtifact = useCallback(
-    (artifact: SharedArtifact): void => {
+    (answered: AnySharedArtifact): void => {
+      if (answered.kind === 'live') return;
+      const artifact: SharedArtifact = answered;
       setNotice(null);
       if (client !== null)
         publishSharedArtifactSourceAccess(client, source, artifact);
@@ -231,7 +193,6 @@ export function SharedArtifactSourceShareDialog({
     },
     [client, source],
   );
-  // Called right after `onClose`, in the same call, once sharing stopped.
   const onUnshared = useCallback((): void => {
     if (client !== null)
       publishSharedArtifactSourceAccess(client, source, null);
@@ -285,8 +246,6 @@ export function SharedArtifactSourceShareDialog({
 
   const draft: SharedArtifactDraft = {
     source,
-    // A revision keeps the artifact's own title; the draft's is for a new
-    // artifact, from the page's `<title>` when it has one.
     title: sharedArtifactDraftTitle(phase.pageTitle ?? title),
     kind,
   };

@@ -7,30 +7,17 @@ import { CostSplitBar } from './CostSplitBar';
 import type { CostSegment } from './cost-format';
 
 export interface CostRowProps {
-  /** The chat's name or the pipeline's name; truncated visually, full in the accessible name and a title tooltip. */
   readonly name: string;
-  /**
-   * The name is a user-written title, such as a chat's. Session replay then
-   * masks its text, and the name is kept out of every recorded attribute: no
-   * title tooltip, and the accessible name points at the masked text.
-   */
   readonly maskName?: boolean;
   readonly archived?: boolean;
-  /** Shows the running spinner (ThinkingSpinner sizePx 12, tone accent). Ignored when archived is also set? No: running wins visually only if not archived; archived chats are never running. */
   readonly running?: boolean;
-  /** A run's start (`Today 9:12 AM`), shown after the name at `panel` density only. */
   readonly startedLabel?: string;
-  /** The formatted total (`$3.10`, `$0.00`, `Not priced`). */
   readonly amountLabel: string;
   readonly segments: readonly CostSegment[];
-  /** The bar's filled length 0..1 (costBarScale(rowTotal, scaleMax)). */
   readonly scale: number;
   readonly density?: 'card' | 'panel';
-  /** Marks the selected row (`aria-current="true"`, subtle background). */
   readonly selected?: boolean;
-  /** When set the row is a button; without it the row is static (no button, not focusable). */
   readonly onOpen?: () => void;
-  /** Quieter name ink, for the `Not tied to a chat` row. */
   readonly muted?: boolean;
   readonly testId?: string;
 }
@@ -69,14 +56,12 @@ function CostRowMarker({
   return null;
 }
 
-/** The ids the row's parts carry, so a masked row can be named by them. */
 interface CostRowPartIds {
   readonly name: string;
   readonly state: string;
   readonly amount: string;
 }
 
-/** The row's first line: the name, its marks and the amount at the end. */
 function CostRowLabel({
   name,
   archived,
@@ -156,7 +141,6 @@ export function CostRow({
   const accessibleName = activeState
     ? `${name}, ${activeState}, ${amountLabel}`
     : `${name}, ${amountLabel}`;
-  // A masked name must not be copied into `aria-label`, which replay records.
   const naming = maskName
     ? {
         'aria-labelledby': [
@@ -179,8 +163,6 @@ export function CostRow({
       ids={ids}
     />
   );
-  // Under the whole first line, the amount included, so the bars of a list
-  // share one width and compare.
   const bar = (
     <span className={`block ${density === 'card' ? 'pt-1' : 'pt-1.5 pb-0.5'}`}>
       <CostSplitBar

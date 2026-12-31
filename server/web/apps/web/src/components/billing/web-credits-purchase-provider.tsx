@@ -16,20 +16,10 @@ import { useStripePublishableKey } from '@/components/stripe-publishable-key-pro
 import { useTopUpFeePercent } from '@/components/top-up-fee-provider';
 import { WEB_INLINE_CHECKOUT_CAPABILITIES } from '@/lib/canopy-client/web-capabilities';
 
-/**
- * The web's AI Credits purchase client: the same inline checkout capability
- * the web `CanopyClient` adapters report, supplied here because settings
- * pages and public composers have no `CanopyClient` of their own.
- */
 const WEB_CREDITS_PURCHASE_CLIENT: CreditsPurchaseClient = {
   capabilities: WEB_INLINE_CHECKOUT_CAPABILITIES,
 };
 
-/**
- * How the web takes a purchase, from the same capabilities, for a surface
- * that renders outside this provider (the guest sign-in gate, which sits
- * above every surface's provider).
- */
 export const WEB_CREDITS_PURCHASE_MODE: CreditsPurchaseMode =
   resolveCreditsPurchaseMode({
     inlineCheckout:
@@ -37,22 +27,12 @@ export const WEB_CREDITS_PURCHASE_MODE: CreditsPurchaseMode =
     handoff: false,
   }) ?? 'unavailable';
 
-/**
- * The checkout sheet, loaded when a checkout first opens: card capture and
- * Stripe stay out of every settings route's first load. The web injects it
- * so the shared provider never references Stripe, which desktop must not
- * bundle.
- */
 const LazyTopUpSheet = lazy(() =>
   import('@canopy/ui-app/billing').then((module) => ({
     default: module.TopUpSheet,
   })),
 );
 
-/**
- * The browser billing transport, loaded on its first call. This provider is
- * on every settings route's first load; the transport module is not.
- */
 function lazyBrowserBillingClient(feePercent: number): BillingClient {
   const load = async (): Promise<BillingClient> =>
     (
@@ -67,10 +47,6 @@ function lazyBrowserBillingClient(feePercent: number): BillingClient {
   };
 }
 
-/**
- * The shared AI Credits purchase action for web surfaces, with the one
- * checkout sheet every purchase on them opens.
- */
 export function WebCreditsPurchaseProvider({
   children,
 }: {

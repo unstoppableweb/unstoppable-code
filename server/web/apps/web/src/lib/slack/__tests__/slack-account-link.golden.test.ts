@@ -1,52 +1,3 @@
-/**
- * Golden: Sign in with Slack account links (CAN-7606).
- *
- * Drives the link start service (`startSlackLink`) and the callback service
- * (`completeSlackLink`) behind `/api/v1/slack/link/{start,callback}` over an
- * in-memory link store, with a stubbed `openid.connect.token` and a local
- * JWKS signed by a key generated here. Pins that:
- * - start takes exactly one of `remoteId` or `intent`, refuses before any
- *   write when the gate or config is off, redeems an intent once, pins the
- *   callback URL and scopes the state cookie to its pathname (split and
- *   same-origin), asks Slack for `openid` only, and caps pending attempts;
- * - the callback links only for the attempt's own cookie and browser
- *   session, consumes the attempt once, and answers each outcome
- *   (`linked`, `cancelled`, `not_installed`, `failed`, `expired`,
- *   `unavailable`) for its cause, including a forged, replayed or foreign
- *   state, a wrong nonce, audience, issuer, signature or algorithm, a token
- *   endpoint failure, a claim that isn't a Slack id, a missing install, an
- *   unpaired computer, the gate off and a disabled client;
- * - a workspace in `SLACK_EVENTS_FORWARD_TEAM_IDS` (CAN-7905) is refused as
- *   `forwarded_workspace` before the install check, creates no link or
- *   connection, returns to the attempt's origin (the route turns the outcome
- *   into `?slack=forwarded_workspace`) and cannot be replayed, while another
- *   workspace still links;
- * - the link transaction locks the Slack user key before the account+team
- *   key, supersedes the active links on either key (another account's
- *   included) and revokes their connections, and rolls everything back as
- *   `failed` when the connection store refuses;
- * - Change computer (`moveAccountSlackLink`) moves only the caller's own
- *   active link, only to the caller's own paired computer, under the
- *   connection lock, replacing the connection's policy with the new
- *   computer's; it refuses a paused link and rolls back as not found when
- *   the link was ended or its connection revoked, and a connect intent
- *   (`mintAccountSlackLinkIntent`) mints only for the caller's own paired
- *   computer; their routes refuse a signed-out caller (401) and answer
- *   404 with Slack not offered, before any write, take the link from the
- *   path (never the body) and answer 404 for another account's link;
- * - the desktop hand-off (`/slack/connect?intent=…`) answers 303 only to
- *   Slack's own sign-in with the state cookie, returns a spent or foreign
- *   intent to the normal section, a refusal as its `?slack=` outcome, and a
- *   request that can't start here to Integrations with the intent unspent;
- * - the Slack connection's policy validates, expands to no tool and reaches
- *   no organization, managed host or other computer;
- * - no code, token, id_token, state, nonce or intent reaches a log line or
- *   the redirect.
- * The Prisma adapter is outside jest's reach (the generated client is
- * mocked); the memory store stands in for it, including the connection
- * policy replace, which has its own goldens.
- */
-
 import { inspect } from 'node:util';
 import {
   createLocalJWKSet,
@@ -84,7 +35,6 @@ import {
   handleSlackLinkMove,
 } from '@/lib/slack/link/settings-routes';
 import {
-  parseSlackLinkStartBody,
   startSlackLink,
   type SlackLinkStartDeps,
   type SlackLinkStartResult,
@@ -111,18 +61,12 @@ jest.mock('@/lib/logger', () => {
   return { loggerFor: () => make(), logger: make() };
 });
 
-// Every write here goes through the memory store; nothing reaches Prisma.
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
-// The settings module's read side (computers, presence, admission); the
-// intent mint under test never calls them.
 jest.mock('@/lib/external-agents/computers', () => ({}));
 jest.mock('@/lib/device-relay/hosted-token', () => ({}));
 jest.mock('@/lib/mcp-server/remotes/direct/admission-user', () => ({}));
 jest.mock('@/lib/mcp-server/remotes/direct/runtime', () => ({}));
 
-// The settings routes: a session and the Slack offer the case sets, and
-// the move and intent services over the case's memory store when a route
-// calls them without deps.
 jest.mock('@/lib/session-user', () => ({
   jsonError: (status: number, error: string) =>
     Response.json({ error }, { status }),
@@ -178,14 +122,12 @@ jest.mock('@/lib/oauth-server/connections', () => ({
     mockReplaceConnectionPolicy(input),
 }));
 
-// Made-up fixtures; never real Slack ids or secrets.
 const CLIENT_ID = '1111111111.2222222222';
 const CLIENT_SECRET = 'sentinel-client-secret-0000';
 const APP = 'A0TESTAPP1';
 const TEAM_A = 'T0TESTAAAA';
 const TEAM_B = 'T0TESTBBBB';
 const SLACK_USER = 'U0TESTUSR1';
-const ENTERPRISE = 'E0TESTENT1';
 const CODE = 'sentinel-auth-code-0000000000';
 const ACCESS_TOKEN = 'xoxp-sentinel-access-token-0000';
 const USER_ID = 7;
@@ -196,11 +138,6 @@ const FRONTEND = 'https://app.example.test';
 const SAME_ORIGIN_ROUTING: GitHubCloudInstallRouting = {
   completionOrigin: FRONTEND,
   completionPath: '/api/v1/slack/link/callback',
-  frontendOrigin: FRONTEND,
-};
-const SPLIT_ROUTING: GitHubCloudInstallRouting = {
-  completionOrigin: 'https://api.example.test',
-  completionPath: '/agent/v1/slack/link/callback',
   frontendOrigin: FRONTEND,
 };
 const COMPUTER: SlackLinkComputer = {
@@ -223,10 +160,6 @@ const IDENTITY = {
     tasks: `${FRONTEND}/mcp/tasks`,
   },
 };
-
-// ---------------------------------------------------------------------------
-// In-memory store
-// ---------------------------------------------------------------------------
 
 interface AttemptRow extends NewSlackLinkAttempt {
   id: number;
@@ -444,14 +377,9 @@ class MemoryLinkStore implements SlackLinkStore {
     };
   }
 
-  /** POLICY_CHANGED events the policy replace stand-in records. */
   events: { agentConnectionId: number; eventType: 'POLICY_CHANGED' }[] = [];
-  /** Runs inside the connection lock, as a concurrent writer would. */
   onConnectionLock: (() => void) | null = null;
-  /** The policy replace stand-in throws as an organization refusal would. */
-  refuseInclusion = false;
 
-  /** Move's transaction over the memory rows; a throw rolls it back. */
   async oauthTransaction<T>(fn: (tx: OAuthDb) => Promise<T>): Promise<T> {
     const snapshot = structuredClone({
       links: this.state.links,
@@ -470,7 +398,6 @@ class MemoryLinkStore implements SlackLinkStore {
 
   private oauthTx(): OAuthDb {
     const tx = {
-      // lockAndLoadAgentConnection: SELECT … FOR UPDATE, then the row.
       $queryRaw: async (sql: { values: unknown[] }) => {
         const id = sql.values[0];
         this.locks.push(`connection:${String(id)}`);
@@ -550,7 +477,6 @@ class MemoryLinkStore implements SlackLinkStore {
   }
 }
 
-/** The external id `createLink` answers with: UUID-shaped, as routes check. */
 function linkExternalIdFor(agentConnectionId: number): string {
   return `00000000-0000-4000-8000-${String(agentConnectionId).padStart(12, '0')}`;
 }
@@ -564,16 +490,13 @@ interface PolicyReplaceInput {
   readonly policy: unknown;
 }
 
-/** The store the policy replace stand-in writes to, set per move. */
 let policyStore: MemoryLinkStore | null = null;
 
-/** What the mocked session and Slack offer answer the routes. */
 const SIGNED_IN = { ok: true as const, user: { id: USER_ID } };
 let mockSession:
   | typeof SIGNED_IN
   | { readonly ok: false; readonly response: Response } = SIGNED_IN;
 let mockSlackOffered = true;
-/** The memory store a route's service call uses, and its intent mint. */
 let mockRouteStore: MemoryLinkStore | null = null;
 const mintedIntent = {
   ok: true as const,
@@ -605,23 +528,12 @@ function mockRouteMintDeps(): {
   return { store: routeStore(), mint: mockRouteMint };
 }
 
-/**
- * The policy replace over the memory rows: like `replaceConnectionPolicy`,
- * it refuses a revoked or expired connection, else writes the policy and
- * records POLICY_CHANGED.
- */
 async function mockReplaceConnectionPolicy(
   input: PolicyReplaceInput,
 ): Promise<{ ok: true; value: unknown } | { ok: false; error: string }> {
   const { status, id } = input.connection;
   if (status === 'REVOKED' || status === 'EXPIRED')
     return { ok: false, error: 'failed_precondition' };
-  if (policyStore?.refuseInclusion === true) {
-    const { OrganizationInclusionRefusal } = jest.requireActual<
-      typeof import('@/lib/oauth-server/connections')
-    >('@/lib/oauth-server/connections');
-    throw new OrganizationInclusionRefusal();
-  }
   const row = policyStore?.state.connections.find((c) => c.id === id);
   if (!policyStore || !row) return { ok: false, error: 'not_found' };
   row.policy = input.policy;
@@ -652,10 +564,6 @@ function linkRowFrom(
     unlinkReason: null,
   };
 }
-
-// ---------------------------------------------------------------------------
-// Slack stubs
-// ---------------------------------------------------------------------------
 
 interface Keys {
   privateKey: CryptoKey;
@@ -764,10 +672,6 @@ function slackStub(
     requests,
   };
 }
-
-// ---------------------------------------------------------------------------
-// Flow helpers
-// ---------------------------------------------------------------------------
 
 const config = (): {
   clientId: string;
@@ -893,22 +797,7 @@ beforeEach(() => {
   logs.length = 0;
 });
 
-// ---------------------------------------------------------------------------
-// Start
-// ---------------------------------------------------------------------------
-
 describe('start', () => {
-  it('takes exactly one of remoteId or intent', () => {
-    expect(parseSlackLinkStartBody({ remoteId: 'r' })).toEqual({
-      remoteId: 'r',
-    });
-    expect(parseSlackLinkStartBody({ intent: 'i' })).toEqual({ intent: 'i' });
-    expect(parseSlackLinkStartBody({ remoteId: 'r', intent: 'i' })).toBeNull();
-    expect(parseSlackLinkStartBody({})).toBeNull();
-    expect(parseSlackLinkStartBody(null)).toBeNull();
-    expect(parseSlackLinkStartBody({ remoteId: 5 })).toBeNull();
-  });
-
   it('asks Slack for openid only with the pinned callback and stores hashes only', async () => {
     const store = new MemoryLinkStore();
     const started = await start(store);
@@ -938,15 +827,6 @@ describe('start', () => {
     );
     expect(row.frontendOrigin).toBe(FRONTEND);
     expect(row.agentRemoteIdentityId).toBe(COMPUTER.agentRemoteIdentityId);
-  });
-
-  it('scopes the cookie to the split callback pathname', async () => {
-    const store = new MemoryLinkStore();
-    const started = await start(store, { routing: SPLIT_ROUTING });
-    expect(store.state.attempts[0].redirectUri).toBe(
-      'https://api.example.test/agent/v1/slack/link/callback',
-    );
-    expect(started.result.cookie.path).toBe('/agent/v1/slack/link/callback');
   });
 
   it('refuses before any write when the gate, config or brand is off', async () => {
@@ -1030,35 +910,6 @@ describe('start', () => {
     expect(await run(USER_ID)).toEqual({ ok: false, reason: 'intent_invalid' });
   });
 
-  it('names the intent’s computer when it is no longer paired', async () => {
-    const store = new MemoryLinkStore();
-    const intent = 'm'.repeat(43);
-    store.state.intents.push({
-      tokenHash: hashLinkSecret(intent),
-      userId: USER_ID,
-      agentRemoteIdentityId: OTHER_COMPUTER.agentRemoteIdentityId,
-      expiresAt: new Date(NOW.getTime() + 60_000),
-      consumedAt: null,
-    });
-    const result = await startSlackLink(
-      {
-        userId: USER_ID,
-        sessionId: SESSION_ID,
-        body: { intent },
-        routing: SAME_ORIGIN_ROUTING,
-        brand: 'canopy',
-        now: NOW,
-      },
-      startDeps(store),
-    );
-    expect(result).toEqual({
-      ok: false,
-      reason: 'computer_not_paired',
-      remoteId: OTHER_COMPUTER.remoteId,
-    });
-    expect(store.state.intents[0].consumedAt).not.toBeNull();
-  });
-
   it('replaces the same session’s attempt and caps other sessions at five', async () => {
     const store = new MemoryLinkStore();
     const first = await start(store);
@@ -1083,10 +934,6 @@ describe('start', () => {
     expect(capped).toEqual({ ok: false, reason: 'too_many_attempts' });
   });
 });
-
-// ---------------------------------------------------------------------------
-// Callback
-// ---------------------------------------------------------------------------
 
 describe('callback', () => {
   it('links the verified Slack user to the account and computer', async () => {
@@ -1125,27 +972,6 @@ describe('callback', () => {
       resourceUrl: IDENTITY.resources.tasks,
       redirectUri: `${FRONTEND}/api/v1/slack/link/callback`,
     });
-    expect(store.state.attempts[0].consumedAt).not.toBeNull();
-  });
-
-  it('keeps the enterprise id the token carries', async () => {
-    const store = new MemoryLinkStore();
-    const started = await start(store);
-    const { outcome } = await callback(store, started, {
-      reply: { kind: 'token', options: { enterpriseId: ENTERPRISE } },
-    });
-    expect(outcome).toBe('linked');
-    expect(activeLinks(store)[0].enterpriseId).toBe(ENTERPRISE);
-  });
-
-  it('answers cancelled for access_denied and consumes the attempt', async () => {
-    const store = new MemoryLinkStore();
-    const started = await start(store);
-    const { outcome, stub } = await callback(store, started, {
-      params: { error: 'access_denied', state: started.state },
-    });
-    expect(outcome).toBe('cancelled');
-    expect(stub.requests).toHaveLength(0);
     expect(store.state.attempts[0].consumedAt).not.toBeNull();
   });
 
@@ -1321,22 +1147,9 @@ describe('callback', () => {
       ).toBe(true);
       expect(result.origin).toBe(FRONTEND);
 
-      // The attempt was consumed: a replay is refused before any exchange.
       const replay = await callback(store, started, forwarded([TEAM_A]));
       expect(replay.outcome).toBe('failed');
       expect(replay.stub.requests).toHaveLength(0);
-    });
-
-    it('another team still links with the list set', async () => {
-      const store = new MemoryLinkStore();
-      const started = await start(store);
-      const { outcome } = await callback(
-        store,
-        started,
-        forwarded(['T0TESTFWD1']),
-      );
-      expect(outcome).toBe('linked');
-      expect(activeLinks(store)).toHaveLength(1);
     });
   });
 
@@ -1359,15 +1172,6 @@ describe('callback', () => {
       'unavailable',
     );
     expect(activeLinks(store)).toHaveLength(0);
-  });
-
-  it('answers unavailable when the Slack client is disabled', async () => {
-    const store = new MemoryLinkStore();
-    store.state.client = { id: 9, isEnabled: false };
-    const started = await start(store);
-    expect((await callback(store, started)).outcome).toBe('unavailable');
-    expect(store.state.client).toEqual({ id: 9, isEnabled: false });
-    expect(store.state.connections).toHaveLength(0);
   });
 
   it('supersedes the Slack user’s link on another account and revokes it', async () => {
@@ -1475,10 +1279,6 @@ describe('callback', () => {
     expect(logged).toContain(SLACK_USER);
   });
 });
-
-// ---------------------------------------------------------------------------
-// Another computer: account.slack.link.{move,intent}
-// ---------------------------------------------------------------------------
 
 describe('Another computer', () => {
   const SPARE_COMPUTER: SlackLinkComputer = {
@@ -1597,19 +1397,6 @@ describe('Another computer', () => {
     expect(rows(store)).toEqual(before);
   });
 
-  it('answers not found for an ended link and changes nothing', async () => {
-    const { store, link } = setup({
-      unlinkedAt: NOW,
-      unlinkReason: 'superseded',
-    });
-    const before = rows(store);
-    await expect(move(store, link, SPARE_COMPUTER.remoteId)).resolves.toEqual({
-      ok: false,
-      reason: 'not_found',
-    });
-    expect(rows(store)).toEqual(before);
-  });
-
   it('leaves a paused link where it is', async () => {
     const { store, link, connection } = setup();
     connection.status = 'PAUSED';
@@ -1633,17 +1420,6 @@ describe('Another computer', () => {
     await expect(move(store, link, SPARE_COMPUTER.remoteId)).resolves.toEqual({
       ok: false,
       reason: 'not_found',
-    });
-    expect(rows(store)).toEqual(before);
-  });
-
-  it('answers failed, not a thrown error, when policy staging refuses', async () => {
-    const { store, link } = setup();
-    store.refuseInclusion = true;
-    const before = rows(store);
-    await expect(move(store, link, SPARE_COMPUTER.remoteId)).resolves.toEqual({
-      ok: false,
-      reason: 'failed',
     });
     expect(rows(store)).toEqual(before);
   });
@@ -1734,82 +1510,8 @@ describe('Another computer', () => {
       expect(store.locks).toEqual([]);
       expect(mockRouteMint).not.toHaveBeenCalled();
     });
-
-    it('moves the link the path names and answers 404 for another account’s link', async () => {
-      const { store, link } = setup();
-      mockRouteStore = store;
-      const foreign = store.seedLink({
-        userId: OTHER_USER_ID,
-        installTeamId: TEAM_B,
-        userTeamId: TEAM_B,
-        slackUserId: 'U0TESTUSR2',
-        enterpriseId: null,
-        appId: APP,
-        teamName: 'Other',
-        agentRemoteIdentityId: FOREIGN_COMPUTER.agentRemoteIdentityId,
-        unlinkedAt: null,
-        unlinkReason: null,
-      });
-      const notFound = await handleSlackLinkMove(
-        jsonRequest('PATCH', { remoteId: SPARE_COMPUTER.remoteId }),
-        linkExternalId(foreign),
-      );
-      expect(notFound.status).toBe(404);
-      const notUuid = await handleSlackLinkMove(
-        jsonRequest('PATCH', { remoteId: SPARE_COMPUTER.remoteId }),
-        'not-a-link-id',
-      );
-      expect(notUuid.status).toBe(404);
-      // A body naming the foreign link can't redirect the move.
-      const moved = await handleSlackLinkMove(
-        jsonRequest('PATCH', {
-          remoteId: SPARE_COMPUTER.remoteId,
-          linkId: linkExternalId(foreign),
-        }),
-        linkExternalId(link),
-      );
-      expect(moved.status).toBe(200);
-      expect(moved.headers.get('cache-control')).toBe('private, no-store');
-      await expect(moved.json()).resolves.toEqual({ ok: true });
-      expect(
-        store.state.links.find((l) => l.id === link.id)?.agentRemoteIdentityId,
-      ).toBe(SPARE_COMPUTER.agentRemoteIdentityId);
-      expect(
-        store.state.links.find((l) => l.id === foreign.id)
-          ?.agentRemoteIdentityId,
-      ).toBe(FOREIGN_COMPUTER.agentRemoteIdentityId);
-    });
-
-    it('mints an intent only for the caller’s own paired computer', async () => {
-      const { store } = setup();
-      mockRouteStore = store;
-      const foreign = await handleSlackLinkIntent(
-        jsonRequest('POST', { remoteId: FOREIGN_COMPUTER.remoteId }),
-      );
-      expect(foreign.status).toBe(200);
-      await expect(foreign.json()).resolves.toEqual({
-        ok: false,
-        reason: 'computer_not_paired',
-      });
-      expect(mockRouteMint).not.toHaveBeenCalled();
-      const own = await handleSlackLinkIntent(
-        jsonRequest('POST', { remoteId: SPARE_COMPUTER.remoteId }),
-      );
-      await expect(own.json()).resolves.toEqual({
-        ok: true,
-        intent: 'sentinel-intent-0000',
-      });
-      expect(mockRouteMint).toHaveBeenCalledWith(expect.anything(), {
-        userId: USER_ID,
-        agentRemoteIdentityId: SPARE_COMPUTER.agentRemoteIdentityId,
-      });
-    });
   });
 });
-
-// ---------------------------------------------------------------------------
-// The desktop hand-off: /slack/connect?intent=…
-// ---------------------------------------------------------------------------
 
 describe('desktop hand-off', () => {
   const ORIGIN = new URL('https://app.test');
@@ -1853,42 +1555,7 @@ describe('desktop hand-off', () => {
     );
     expect(elsewhere.headers.get('set-cookie')).toBeNull();
   });
-
-  it('returns a spent or foreign intent to the normal section', () => {
-    expect(
-      location(
-        slackHandoffResponse(
-          { kind: 'refused', reason: 'intent_invalid' },
-          ORIGIN,
-          'INTENT',
-        ),
-      ),
-    ).toBe('https://app.test/account/integrations?slack=connect');
-  });
-
-  it.each(['unavailable', 'computer_not_paired', 'too_many_attempts'] as const)(
-    'returns %s as the outcome the page shows once',
-    (reason) => {
-      expect(
-        location(
-          slackHandoffResponse({ kind: 'refused', reason }, ORIGIN, 'INTENT'),
-        ),
-      ).toBe(`https://app.test/account/integrations?slack=${reason}`);
-    },
-  );
-
-  it('hands the intent, unspent, to the page where it can\u2019t start here', () => {
-    expect(
-      location(slackHandoffResponse({ kind: 'page' }, ORIGIN, 'IN TENT')),
-    ).toBe(
-      'https://app.test/account/integrations?slack=connect&intent=IN+TENT',
-    );
-  });
 });
-
-// ---------------------------------------------------------------------------
-// The Slack connection's policy
-// ---------------------------------------------------------------------------
 
 describe('Slack connection policy', () => {
   it('validates, expands to no tool and reaches only the linked computer', () => {

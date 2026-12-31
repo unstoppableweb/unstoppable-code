@@ -1,45 +1,21 @@
-// ---------------------------------------------------------------------------
-// The Telegram Bot API calls the adapter makes (CAN-9005), called directly:
-// the CAN-9002 spike found `@chat-adapter/telegram` can't verify or parse
-// without its own state layer, and it renders MarkdownV2 rather than HTML.
-//
-// Every call returns a typed result and never throws. Telegram's errors map
-// to a few stable codes the core classifies (`telegramFailureClass`): a 429
-// is the core's rate limit with Telegram's `retry_after`; a request Telegram
-// answered with 400, 401, 403 or 404 can never land; anything that didn't
-// get an answer may have been delivered.
-//
-// Sends to one chat are paced in this process: about one message a second in
-// a private chat and three seconds apart in a group (Telegram's 20 a minute),
-// so a long reply's parts don't trip the limit. Pods pace independently;
-// Telegram's 429 covers the rest.
-// ---------------------------------------------------------------------------
-
 import {
   CHANNEL_RATE_LIMITED,
   type ChannelCallResult,
   type ChannelFailureClass,
 } from '@/lib/messaging-channels/core/contract';
 
-/** The bot's credential: its token and identity, from configuration. */
 export interface TelegramCredential {
   readonly token: string;
   readonly botId: string;
   readonly username: string;
 }
 
-/** How long one Bot API call may take before it reads as unanswered. */
 export const TELEGRAM_CALL_TIMEOUT_MS = 10_000;
-/** The gap between two sends to one private chat. */
 export const TELEGRAM_PRIVATE_SEND_GAP_MS = 1_000;
-/** The gap between two sends to one group: 20 a minute. */
 export const TELEGRAM_GROUP_SEND_GAP_MS = 3_000;
-/** How many chats the pacing map holds before idle ones are forgotten. */
 const PACING_PRUNE_AT = 256;
-/** Longest pacing wait before a send goes anyway and lets Telegram decide. */
 const MAX_PACING_WAIT_MS = 15_000;
 
-/** The error codes a call reports. */
 export const TELEGRAM_ERRORS = {
   badRequest: 'telegram_bad_request',
   unauthorized: 'telegram_unauthorized',
@@ -64,7 +40,6 @@ const UNKNOWN_DELIVERY: ReadonlySet<string> = new Set([
   TELEGRAM_ERRORS.malformed,
 ]);
 
-/** How the core should read a failed call. */
 export function telegramFailureClass(error: string): ChannelFailureClass {
   if (PERMANENT.has(error)) return 'permanent';
   if (UNKNOWN_DELIVERY.has(error)) return 'unknown';
@@ -81,19 +56,15 @@ export function isTelegramUnknownDelivery(error: string): boolean {
 
 export interface TelegramBotApiDeps {
   readonly fetch: typeof fetch;
-  /** `https://api.telegram.org`, or a test double's. */
   readonly baseUrl: string;
   readonly now: () => number;
   readonly sleep: (ms: number) => Promise<void>;
   readonly timeoutMs?: number;
 }
 
-/** Where a message goes: a chat, and a topic in it. */
 export interface TelegramDestination {
   readonly chatId: string;
-  /** A topic's id; absent outside topics. */
   readonly topicId?: number;
-  /** Whether the chat is a group, for pacing. */
   readonly group: boolean;
 }
 
@@ -114,17 +85,12 @@ export interface TelegramBotApi {
     credential: TelegramCredential,
     to: TelegramDestination,
   ): Promise<ChannelCallResult>;
-  /** Sets the bot's one reaction on a message; null removes it. */
   setReaction(
     credential: TelegramCredential,
     chatId: string,
     messageId: number,
     emoji: string | null,
   ): Promise<ChannelCallResult>;
-  /**
-   * A private chat's person as Telegram names them now: `@username`, else
-   * their first name; null when Telegram doesn't say.
-   */
   chatName(
     credential: TelegramCredential,
     chatId: string,
@@ -158,14 +124,11 @@ function readString(value: unknown, key: string): string {
 
 export function createTelegramBotApi(deps: TelegramBotApiDeps): TelegramBotApi {
   const timeoutMs = deps.timeoutMs ?? TELEGRAM_CALL_TIMEOUT_MS;
-  // When each chat may next be sent to, the send ahead of it, and how many
-  // sends are queued on it.
   const pacing = new Map<
     string,
     { at: number; tail: Promise<void>; pending: number }
   >();
 
-  /** Forgets chats with nothing queued whose gap has passed. */
   function pruneIdle(): void {
     if (pacing.size < PACING_PRUNE_AT) return;
     const now = deps.now();
@@ -249,7 +212,6 @@ export function createTelegramBotApi(deps: TelegramBotApiDeps): TelegramBotApi {
     };
   }
 
-  /** Runs `send` once the chat's pacing allows, in order per chat. */
   function paced(
     to: TelegramDestination,
     send: () => Promise<ChannelCallResult>,
@@ -311,7 +273,6 @@ export function createTelegramBotApi(deps: TelegramBotApiDeps): TelegramBotApi {
         parse_mode: 'HTML',
         link_preview_options: { is_disabled: true },
       });
-      // Repeating an edit with the same text is safe.
       if (!result.ok && result.error === TELEGRAM_ERRORS.notModified)
         return { ok: true, ref: String(messageId) };
       return result;

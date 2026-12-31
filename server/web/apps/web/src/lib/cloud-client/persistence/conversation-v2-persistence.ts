@@ -36,8 +36,6 @@ export interface ConversationV2CacheRecord {
   readonly outboxUpdatedAtMs?: number;
   readonly deliveryUpdatedAtMs?: Readonly<Record<string, number>>;
   readonly outboxOrderUpdatedAtMs?: number;
-  // Advances only when the canonical projection or its cursors change, so a
-  // draft-only or outbox-only write cannot outrank a fresher projection.
   readonly projectionUpdatedAtMs?: number;
   readonly updatedAtMs: number;
 }
@@ -72,7 +70,6 @@ export interface ConversationV2Persistence {
     authGeneration: string,
   ): Promise<void>;
   revokeAccount(accountKey: string, authGeneration: string): Promise<void>;
-  /** Whether this page can't cache the chat until a reload (CAN-6871). */
   uncached(accountKey: string, authGeneration: string): boolean;
   close(): void;
 }
@@ -497,17 +494,6 @@ function acceptedRequestIds(state: ConversationV2State): Set<string> {
   ]);
 }
 
-// Delivery-safety policy for sibling records. Uncertainty wins unless the user
-// explicitly retries it; otherwise, a later attempt wins before status rank.
-// Equal-attempt ranks retain the most informative state:
-//   8 queued retry of an uncertain entry (retryUncertain)
-//   7 uncertain
-//   6 queued retry of a failed entry
-//   5 failed
-//   4 posting
-//   1 fresh queued
-// Ranking uncertain above a plain retry is deliberate: a sibling that saw a
-// definite failure must not replay a request whose first outcome is unknown.
 function deliveryRank(entry: DeliveryOutboxEntry): number {
   if (entry.status === 'queued' && entry.input.retryUncertain === true) {
     return 8;
@@ -556,9 +542,6 @@ function preferredDelivery(
     incoming.status === 'queued' &&
     current.status === 'failed' &&
     current.lastErrorCode === 'continuation_failed';
-  // Credit-held tails have never posted, so attempts cannot distinguish an
-  // explicit retry from their prior hold. Only a queued row retaining that
-  // credit provenance can release it; a stale fresh enqueue cannot.
   const currentRetriesCreditHold =
     current.status === 'queued' &&
     current.attempts === 0 &&
@@ -709,8 +692,6 @@ function mergeOutbox(
   const incomingOrderUpdatedAtMs = outboxOrderUpdatedAtMs(incoming);
   const currentOrderUpdatedAtMs =
     current === null ? null : outboxOrderUpdatedAtMs(current);
-  // Binding authority is not queue-order authority: a newer explicit order
-  // wins, while equal-authority siblings preserve both observed sequences.
   const orderedClientRequestIds =
     currentOrderUpdatedAtMs === null
       ? incoming.state.outbox.map((entry) => entry.clientRequestId)
@@ -736,8 +717,6 @@ function mergeOutbox(
     }
     const currentEntry = currentEntries.get(clientRequestId);
     const incomingEntry = incomingEntries.get(clientRequestId);
-    // Handover changes projection authority, not delivery safety: a matching
-    // entry still merges by attempts and rank so a stale child cannot regress it.
     let selected: DeliveryOutboxEntry;
     let selectedUpdatedAtMs: number;
     if (currentEntry === undefined || current === null) {
@@ -762,9 +741,6 @@ function mergeOutbox(
         incoming,
         incomingEntry.clientRequestId,
       );
-      // A child binding quarantines a receipt that the parent can no longer
-      // reconcile. Preserve that authority boundary instead of reviving the
-      // parent's accepted metadata through the normal delivery-safety merge.
       selected =
         incomingSupersedesCurrent &&
         currentEntry.status === 'accepted' &&
@@ -809,16 +785,12 @@ function richerHistoryState(
   canonical: ConversationV2State,
 ): ConversationV2State {
   const nonCanonical = canonical === current ? incoming : current;
-  // Rows that do not connect to a capped window go, with their cursor: the
-  // window's own cursor pages them in again (CAN-6924).
   if (disconnectsFromWindow(nonCanonical, canonical)) return canonical;
   const { messages, turns } = mergeSnapshotHistory(
     nonCanonical,
     canonical.messages,
     canonical.turns,
   );
-  // The peer's cursor only stays valid when its older history survived pruning
-  // and it was paged against the same snapshot fence as the canonical record.
   const retainedOlderHistory =
     messages.length > canonical.messages.length ||
     turns.length > canonical.turns.length;
@@ -902,8 +874,6 @@ function mergeCacheRecords(
     current?.draftUpdatedAtMs ?? current?.updatedAtMs ?? 0;
   const incomingDraftUpdatedAtMs =
     candidate.draftUpdatedAtMs ?? candidate.updatedAtMs;
-  // Drafts are selected by their own timestamp even across handover so a
-  // stale child cannot overwrite text a sibling tab edited later.
   const latestDraft =
     current === null || incomingDraftUpdatedAtMs >= currentDraftUpdatedAtMs
       ? candidate
@@ -921,7 +891,6 @@ function mergeCacheRecords(
   for (const entry of [...currentOutbox, ...candidate.state.outbox]) {
     if (accepted.has(entry.clientRequestId)) retired.add(entry.clientRequestId);
   }
-  // Never evict this fence: sibling records can outlive bounded history.
   const retiredDeliveryIds = [...retired];
   const retainedRetirements = new Set(retiredDeliveryIds);
   const mergedOutbox = mergeOutbox(
@@ -1020,11 +989,6 @@ class BrowserConversationV2Persistence implements ConversationV2Persistence {
   private readonly memory = new Map<string, ConversationV2CacheRecord>();
   private readonly pending = new Map<string, number>();
   private readonly revoked = new Set<string>();
-  /**
-   * Generations activated while the cache was slow or failed to open
-   * (CAN-6871): nothing is read from or written to the cache for them on
-   * this page. The next load activates them normally.
-   */
   private readonly unconfirmed = new Set<string>();
   private readonly activeMemoryGeneration = new Map<string, string | null>();
   private readonly activationSequence = new Map<string, number>();
@@ -1317,8 +1281,6 @@ class BrowserConversationV2Persistence implements ConversationV2Persistence {
       return;
     }
     if (database === null) {
-      // A slow or failed open never fails the chat (CAN-6871): it opens
-      // without the cache for the rest of the page.
       this.unconfirmed.add(generation);
       this.activeMemoryGeneration.set(accountKey, authGeneration);
       return;
@@ -1471,30 +1433,12 @@ export function createConversationV2Persistence(
   );
 }
 
-/**
- * One page's conversation cache, leased to each chat's binding (CAN-6863).
- * A binding per chat used to open its own database and run its own
- * read-write activation, several times over on one load. Leases share one
- * database, and an account generation activates once for all of them.
- *
- * Memoizing an activation never outlives its generation: revoking it, a cache
- * read that finds it revoked (another tab, or the account lifecycle, wrote the
- * revocation), or activating another generation of the account forgets it,
- * and a revoked generation is refused before any memo is read. A failed
- * activation is not kept. The database closes when the last lease lets go.
- *
- * A lease counts only once its binding takes it after commit: React may drop
- * a render's memoized lease, so taking one during render could keep the
- * database open for good. Using a lease before it is taken is refused.
- */
 export interface ConversationV2PersistenceLease extends ConversationV2Persistence {
-  /** Takes the lease after commit. Taking it again does nothing. */
   acquire(): void;
 }
 
 export interface SharedConversationV2Persistence {
   lease(): ConversationV2PersistenceLease;
-  /** Refuses a generation from now on, even with no lease taken (CAN-6871). */
   markRevoked(accountKey: string, authGeneration: string): void;
 }
 
@@ -1509,12 +1453,7 @@ export function createSharedConversationV2Persistence(
     { readonly accountKey: string; readonly activation: Promise<void> }
   >();
   const revoked = new Set<string>();
-  /**
-   * Generations this page opened without the cache (CAN-6871). They outlive
-   * the backing cache, so a later lease never retries the open before reload.
-   */
   const uncached = new Set<string>();
-  /** Null, or revoked, for a generation this page holds uncached. */
   const uncachedResult = (
     accountKey: string,
     authGeneration: string,
@@ -1590,8 +1529,6 @@ export function createSharedConversationV2Persistence(
           const activation = leased
             .activateAccountGeneration(accountKey, authGeneration)
             .then(() => {
-              // A released cache's late timeout says nothing about its
-              // replacement.
               if (
                 shared === leased &&
                 leased.uncached(accountKey, authGeneration)
@@ -1619,7 +1556,6 @@ export function createSharedConversationV2Persistence(
         close: () => {
           if (released) return;
           released = true;
-          // A lease never taken was never counted.
           if (target === null) return;
           leases -= 1;
           if (leases > 0 || shared !== target) return;
@@ -1634,13 +1570,6 @@ export function createSharedConversationV2Persistence(
 
 let pageShared: SharedConversationV2Persistence | null = null;
 
-/**
- * The page's one shared cache, not one per mount: the chat bindings unmount
- * when the last chat closes, and a page that opened without the cache stays
- * uncached until reload (CAN-6871). The account lifecycle marks revocations
- * on it even with no chat mounted. The first caller's `create` is kept. The
- * database still closes with the last lease.
- */
 export function pageSharedConversationV2Persistence(
   create?: () => ConversationV2Persistence,
 ): SharedConversationV2Persistence {

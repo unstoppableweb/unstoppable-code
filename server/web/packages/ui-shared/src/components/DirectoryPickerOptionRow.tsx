@@ -15,7 +15,6 @@ export interface DirectoryPickerOptionRowProps {
   readonly 'data-testid'?: string;
 }
 
-/** The same working-directory option on desktop and the Portal. */
 export function DirectoryPickerOptionRow({
   name,
   selected,

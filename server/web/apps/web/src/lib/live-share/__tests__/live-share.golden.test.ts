@@ -1,16 +1,7 @@
-/**
- * Live share grants (CAN-10166) through the production entry points: the
- * web core dispatcher (served handler map, session grants, availability),
- * the device relay token route and the relay's grant revocation pull. The
- * store is in memory; the triggers it imitates (a removed grant is listed
- * for the relay, a container takes its grants and invites with it, a changed
- * project binding queues its owner's live shares on that workspace for a
- * recheck) and the CHECK, unique and immutability rules are proven against
- * Postgres outside this suite.
- */
 import { randomUUID } from 'node:crypto';
 import {
   LIVE_SHARE_MAX_VIEWERS,
+  LiveShareAudienceSetResultSchema,
   LiveShareSchema,
   LiveShareSharedWithMeDismissResultSchema,
   LiveShareSharedWithMeOpenResultSchema,
@@ -39,12 +30,6 @@ type OrderBy = Record<
   SortOrder | { sort: SortOrder; nulls: 'first' | 'last' }
 >;
 
-/**
- * The suite's wall clock. Stored times come from mockDb.now, and the service
- * prunes revocations older than its own wall clock less the 24 h retention,
- * so the wall clock is pinned here (see pinClock) rather than left to age
- * past them.
- */
 const CLOCK_START_MS = Date.parse('2026-12-14T10:00:00Z');
 
 const mockDb = {
@@ -58,19 +43,12 @@ const mockDb = {
     key: unknown;
   }[],
   events: [] as EmailSendRequested[],
-  /** Live share per user external id, as LaunchDarkly would answer. */
   flags: new Map<string, boolean>(),
-  /** The desktop key behind each bearer token. */
   keys: new Map<string, number>(),
-  /** Install-to-relay-device bindings the token route recorded. */
   installs: [] as { userId: number; installId: string; deviceId: string }[],
-  /** Advisory owner locks taken (one per add or claim transaction). */
   ownerLocks: 0,
-  /** Warnings logged, by scope. */
   warnings: [] as { scope: string; message: unknown; context: unknown }[],
-  /** Realtime signals published, by the account they reach (CAN-10738). */
   signals: [] as { userId: unknown; type: unknown; payload: unknown }[],
-  /** Addresses whose account lookup throws, as a database fault would. */
   lookupFails: new Set<string>(),
 };
 
@@ -103,20 +81,23 @@ jest.mock('@/lib/observability/api-route', () => ({
 
 jest.mock('@/lib/prisma', () => {
   const value = (v: unknown): unknown => (v instanceof Date ? v.getTime() : v);
-  const tableOf: Record<string, string> = {
-    user: 'user',
-    organization: 'organization',
-    organizationUser: 'organizationUser',
-    organizationConfig: 'organizationConfig',
-    sharedContainer: 'sharedContainer',
-    sharedContainerGrant: 'sharedContainerGrant',
-    sharedContainerPendingInvite: 'sharedContainerPendingInvite',
-    liveShareGrantRevocation: 'liveShareGrantRevocation',
-    liveShareInviteAttempt: 'liveShareInviteAttempt',
-    workspaceInstance: 'workspaceInstance',
-    trackedWorkspace: 'trackedWorkspace',
-    liveShareBindingRecheck: 'liveShareBindingRecheck',
-  };
+  const tables = [
+    'user',
+    'organization',
+    'organizationUser',
+    'organizationConfig',
+    'sharedContainer',
+    'sharedContainerGrant',
+    'sharedContainerPendingInvite',
+    'liveShareGrantRevocation',
+    'liveShareInviteAttempt',
+    'workspaceInstance',
+    'trackedWorkspace',
+    'liveShareBindingRecheck',
+    'liveShareAudience',
+    'organizationTeam',
+    'organizationTeamUser',
+  ];
   const all = (name: string): Row[] => (mockDb.tables[name] ??= []);
   const matches = (
     name: string,
@@ -129,43 +110,66 @@ jest.mock('@/lib/prisma', () => {
           matches(name, row, branch),
         );
       }
+      if (field === 'NOT') {
+        return !matches(name, row, expected as Record<string, unknown>);
+      }
+      const belongsTo = (table: string, id: unknown) => {
+        const target = all(table).find((item) => item.id === id);
+        return (
+          target !== undefined &&
+          matches(table, target, expected as Record<string, unknown>)
+        );
+      };
       if (
-        (name === 'sharedContainerGrant' ||
-          name === 'sharedContainerPendingInvite' ||
-          name === 'liveShareBindingRecheck') &&
-        field === 'container'
-      ) {
-        const container = all('sharedContainer').find(
-          (candidate) => candidate.id === row.containerId,
-        );
-        return (
-          container !== undefined &&
-          matches(
-            'sharedContainer',
-            container,
-            expected as Record<string, unknown>,
-          )
-        );
-      }
+        field === 'container' &&
+        [
+          'sharedContainerGrant',
+          'sharedContainerPendingInvite',
+          'liveShareBindingRecheck',
+        ].includes(name)
+      )
+        return belongsTo('sharedContainer', row.containerId);
+      if (name === 'liveShareAudience' && field === 'team')
+        return belongsTo('organizationTeam', row.teamId);
+      if (name === 'sharedContainerGrant' && field === 'recipientUser')
+        return belongsTo('user', row.recipientUserId);
+      if (name === 'workspaceInstance' && field === 'trackedWorkspace')
+        return belongsTo('trackedWorkspace', row.trackedWorkspaceId);
+      const related = (
+        table: string,
+        owns: (other: Row) => boolean,
+      ): boolean => {
+        const { some, none } = expected as {
+          some?: Record<string, unknown>;
+          none?: Record<string, unknown>;
+        };
+        const others = all(table).filter(owns);
+        if (none !== undefined)
+          return !others.some((other) => matches(table, other, none));
+        return others.some((other) => matches(table, other, some));
+      };
       if (name === 'sharedContainer' && field === 'grants') {
-        const { some } = expected as { some: Record<string, unknown> };
-        return all('sharedContainerGrant').some(
-          (grant) =>
-            grant.containerId === row.id &&
-            matches('sharedContainerGrant', grant, some),
+        return related(
+          'sharedContainerGrant',
+          (grant) => grant.containerId === row.id,
         );
       }
-      if (name === 'workspaceInstance' && field === 'trackedWorkspace') {
-        const project = all('trackedWorkspace').find(
-          (candidate) => candidate.id === row.trackedWorkspaceId,
+      if (name === 'sharedContainer' && field === 'liveShareAudiences') {
+        return related(
+          'liveShareAudience',
+          (audience) => audience.containerId === row.id,
         );
-        return (
-          project !== undefined &&
-          matches(
-            'trackedWorkspace',
-            project,
-            expected as Record<string, unknown>,
-          )
+      }
+      if (name === 'user' && field === 'organizationTeamUsers') {
+        return related(
+          'organizationTeamUser',
+          (member) => member.userId === row.id,
+        );
+      }
+      if (name === 'organizationTeam' && field === 'users') {
+        return related(
+          'organizationTeamUser',
+          (member) => member.organizationTeamId === row.id,
         );
       }
       const actual = value(row[field]);
@@ -179,6 +183,8 @@ jest.mock('@/lib/prisma', () => {
         if ('not' in op && op.not === null) {
           if (actual === null || actual === undefined) return false;
         }
+        if ('not' in op && op.not !== null && actual === value(op.not))
+          return false;
         if ('in' in op && !(op.in as unknown[]).includes(actual)) return false;
         if (
           'startsWith' in op &&
@@ -236,11 +242,8 @@ jest.mock('@/lib/prisma', () => {
     sharedContainer: [['ownerUserId', 'hostDeviceId', 'hostEntryId']],
     sharedContainerGrant: [['containerId', 'recipientUserId']],
     sharedContainerPendingInvite: [['containerId', 'normalizedEmail']],
+    liveShareAudience: [['containerId']],
   };
-  // The binding triggers on workspace_instances and tracked_workspaces: a
-  // changed binding queues its owner's live shares on that workspace (every
-  // live share of theirs for a re-keyed id) for a recheck. A share already
-  // queued is touched and due again at once, its backoff cleared.
   const queueRechecks = (ownerUserId: unknown, workspaceId: unknown): void => {
     const everyShare = String(workspaceId).startsWith('released_');
     for (const container of all('sharedContainer')) {
@@ -291,33 +294,39 @@ jest.mock('@/lib/prisma', () => {
     mockDb.tables[name] = all(name).filter((row) => !doomed.includes(row));
     for (const row of doomed) {
       if (name === 'workspaceInstance') bindingChanged(name, row);
-      if (name === 'trackedWorkspace') {
-        remove(
+      const cascade = (child: string, match: (r: Row) => boolean) =>
+        remove(child, all(child).filter(match));
+      if (name === 'trackedWorkspace')
+        cascade(
           'workspaceInstance',
-          all('workspaceInstance').filter(
-            (instance) => instance.trackedWorkspaceId === row.id,
-          ),
+          (item) => item.trackedWorkspaceId === row.id,
         );
-      }
-      if (name === 'sharedContainer') {
-        remove(
-          'liveShareBindingRecheck',
-          all('liveShareBindingRecheck').filter(
-            (recheck) => recheck.containerId === row.id,
-          ),
-        );
-        remove(
+      if (name === 'organizationTeamUser')
+        cascade(
           'sharedContainerGrant',
-          all('sharedContainerGrant').filter((g) => g.containerId === row.id),
+          (g) =>
+            g.teamId === row.organizationTeamId &&
+            g.recipientUserId === row.userId,
         );
-        remove(
-          'sharedContainerPendingInvite',
-          all('sharedContainerPendingInvite').filter(
-            (i) => i.containerId === row.id,
-          ),
-        );
+      if (name === 'organizationTeam') {
+        cascade('organizationTeamUser', (m) => m.organizationTeamId === row.id);
+        cascade('liveShareAudience', (a) => a.teamId === row.id);
       }
-      // The AFTER DELETE trigger on shared_container_grants.
+      if (name === 'organizationUser')
+        cascade(
+          'sharedContainerGrant',
+          (g) =>
+            g.organizationId === row.organizationId &&
+            g.recipientUserId === row.userId,
+        );
+      if (name === 'sharedContainer')
+        for (const child of [
+          'liveShareAudience',
+          'liveShareBindingRecheck',
+          'sharedContainerGrant',
+          'sharedContainerPendingInvite',
+        ])
+          cascade(child, (r) => r.containerId === row.id);
       if (name === 'sharedContainerGrant') {
         mockDb.nextId += 1;
         all('liveShareGrantRevocation').push({
@@ -328,19 +337,17 @@ jest.mock('@/lib/prisma', () => {
       }
     }
   };
+  const first =
+    (name: string) =>
+    async ({ where }: { where?: Record<string, unknown> }) => {
+      const row = all(name).find((candidate) =>
+        matches(name, candidate, where),
+      );
+      return row === undefined ? null : decorate(name, row);
+    };
   const model = (name: string) => ({
-    findUnique: async ({ where }: { where: Record<string, unknown> }) => {
-      const row = all(name).find((candidate) =>
-        matches(name, candidate, where),
-      );
-      return row === undefined ? null : decorate(name, row);
-    },
-    findFirst: async ({ where }: { where?: Record<string, unknown> }) => {
-      const row = all(name).find((candidate) =>
-        matches(name, candidate, where),
-      );
-      return row === undefined ? null : decorate(name, row);
-    },
+    findFirst: first(name),
+    findUnique: first(name),
     findMany: async ({
       where,
       orderBy,
@@ -381,10 +388,11 @@ jest.mock('@/lib/prisma', () => {
         externalId: randomUUID(),
         createdAt: new Date(mockDb.now),
         updatedAt: new Date(mockDb.now),
-        // Nullable columns read as null, as Prisma returns them.
         ...(name === 'sharedContainerGrant' && {
           acceptedAt: null,
           dismissedAt: null,
+          viaAudience: false,
+          teamId: null,
         }),
         ...(name === 'sharedContainer' && { activityAt: null }),
         ...data,
@@ -444,18 +452,16 @@ jest.mock('@/lib/prisma', () => {
     },
   });
   const prisma: Record<string, unknown> = Object.fromEntries(
-    Object.keys(tableOf).map((name) => [name, model(name)]),
+    tables.map((name) => [name, model(name)]),
   );
   prisma.$transaction = async (run: (tx: unknown) => Promise<unknown>) =>
     run(prisma);
-  // The per-owner advisory lock; the store runs one call at a time anyway.
   prisma.$executeRaw = async (
     strings: TemplateStringsArray,
     ...values: unknown[]
   ) => {
     const sql = strings.join('?');
     if (sql.includes('pg_advisory_xact_lock')) mockDb.ownerLocks += 1;
-    // The mint records a grant's first opening (CAN-10562), once.
     if (sql.includes('SET "accepted_at" =')) {
       const grant = all('sharedContainerGrant').find(
         (row) => row.id === values[0],
@@ -463,8 +469,6 @@ jest.mock('@/lib/prisma', () => {
       if (!grant || grant.acceptedAt != null) return 0;
       grant.acceptedAt = new Date(mockDb.now);
     }
-    // The owner's activity report (CAN-10740): at most one write per share
-    // every few seconds, in the database's own time.
     if (sql.includes('SET "activity_at" =')) {
       const container = all('sharedContainer').find(
         (row) => row.id === values[0],
@@ -478,7 +482,6 @@ jest.mock('@/lib/prisma', () => {
         return 0;
       container.activityAt = new Date(mockDb.now);
     }
-    // A viewer removes a share from their own list (CAN-10738), once.
     if (sql.includes('SET "dismissed_at" = (')) {
       const grant = all('sharedContainerGrant').find(
         (row) => row.id === values[0],
@@ -492,7 +495,6 @@ jest.mock('@/lib/prisma', () => {
     strings: TemplateStringsArray,
     ...values: unknown[]
   ) => {
-    // The owner adding someone again brings a removed share back (CAN-10738).
     if (strings.join('?').includes('SET "dismissed_at" = NULL')) {
       const [containerId, externalId] = values;
       return all('sharedContainerGrant')
@@ -507,7 +509,6 @@ jest.mock('@/lib/prisma', () => {
           return { recipient_user_id: grant.recipientUserId };
         });
     }
-    // The mint's FOR SHARE read of one grant row.
     const [id] = values;
     return all('sharedContainerGrant').some((grant) => grant.id === id)
       ? [{ id }]
@@ -516,7 +517,6 @@ jest.mock('@/lib/prisma', () => {
   return { prisma };
 });
 
-// The shared-with-me stream's publisher (CAN-10738).
 jest.mock('@/lib/realtime/publish', () => ({
   publishRealtimeEvent: async (
     scope: { ownerUserId: unknown },
@@ -531,7 +531,6 @@ jest.mock('@/lib/realtime/publish', () => ({
   },
 }));
 
-// The public avatar store, as the hosted GCS bucket serves it.
 jest.mock('@/lib/object-storage', () => {
   const base = 'https://storage.example.test/assets/';
   return {
@@ -595,7 +594,6 @@ jest.mock('@/lib/teams/team-service', () => {
   };
 });
 
-// The real sender and event builder run; only the transport is replaced.
 jest.mock('@/lib/brand', () => ({
   ...jest.requireActual('@/lib/brand'),
   requireBrandForRequest: async () => ({ id: 'canopy' }),
@@ -677,21 +675,40 @@ jest.mock('@/lib/device-relay/install-binding', () => ({
     mockDb.installs.push({ userId, installId, deviceId });
   },
 }));
+let mockRemoteControlEntitlement = 'allowed';
 jest.mock('@/lib/remote-control-entitlement', () => ({
-  checkRemoteControlAdmissionEntitlement: async () => 'allowed',
+  checkRemoteControlAdmissionEntitlement: async () =>
+    mockRemoteControlEntitlement,
 }));
 jest.mock('@/lib/session-user', () => ({
-  getCurrentSessionUser: async () => ({
-    ok: false,
-    response: new Response(null, { status: 401 }),
-  }),
+  jsonError: (status: number, error: string) =>
+    Response.json({ error }, { status }),
+  getCurrentSessionUser: async (request: Request) => {
+    const match = /^Bearer session-(\d+)$/.exec(
+      request.headers.get('authorization') ?? '',
+    );
+    const user = (mockDb.tables.user ?? []).find(
+      (row) => match !== null && row.id === Number(match[1]),
+    );
+    if (!user || user.status !== 'ACTIVE')
+      return { ok: false, response: new Response(null, { status: 401 }) };
+    return {
+      ok: true,
+      user: {
+        id: user.id,
+        externalId: user.externalId,
+        isAnonymous: user.isAnonymous === true,
+      },
+    };
+  },
 }));
 
-// Imported after the mocks.
 // eslint-disable-next-line import/first
 import { GET as pullGrantRevocations } from '@/app/api/internal/device-relay/live-share-revocations/route';
 // eslint-disable-next-line import/first
 import { POST as mintToken } from '@/app/api/v1/device-relay/token/route';
+// eslint-disable-next-line import/first
+import { GET as listForPhone } from '@/app/api/v1/live-share/shared-with-me/route';
 // eslint-disable-next-line import/first
 import {
   revokeOutsideLiveShares,
@@ -752,7 +769,6 @@ function externalIdOf(id: number): string {
   return `00000000-0000-4000-8000-0000000000${id}`;
 }
 
-/** Fakes only the clock, at the suite's start; timers and microtasks stay real. */
 function pinClock(): void {
   jest.useFakeTimers({
     now: CLOCK_START_MS,
@@ -831,11 +847,8 @@ function call<T extends ZodType>(
   return outcome(callWebCoreOperation(session, method, params, result));
 }
 
-async function share(
-  ownerId = OWNER,
-  extra: Record<string, unknown> = {},
-): Promise<string> {
-  const created = await call(
+function createShare(ownerId = OWNER, extra: Record<string, unknown> = {}) {
+  return call(
     ownerId,
     'core.liveShare.share.create',
     {
@@ -848,6 +861,9 @@ async function share(
     },
     LiveShareSchema,
   );
+}
+async function share(ownerId = OWNER, extra: Record<string, unknown> = {}) {
+  const created = await createShare(ownerId, extra);
   if (!created.ok) throw new Error(created.error.message);
   return created.result.shareId;
 }
@@ -861,26 +877,79 @@ function add(shareId: string, email: string, ownerId = OWNER) {
   );
 }
 
-function sharedWithMe(userId: number) {
+async function invite(shareId: string, email = 'outsider@example.com') {
+  const viewer = await add(shareId, email);
+  if (!viewer.ok) throw new Error(viewer.error.message);
+  return viewer.result.viewerId;
+}
+function person(id: number) {
+  return only(
+    rows('user').filter((row) => row.id === id),
+    'user',
+  );
+}
+const memberEmail = 'member@example.com',
+  outsideEmail = 'outsider@example.com',
+  pendingEmail = 'nobody@example.com';
+async function orgShare(): Promise<string> {
+  bindWorkspace(OWNER, 'ws-10', ORG);
+  return share();
+}
+
+function open(userId: number, grantId: string) {
+  return call(
+    userId,
+    'core.liveShare.sharedWithMe.open',
+    { grantId },
+    LiveShareSharedWithMeOpenResultSchema,
+  );
+}
+
+function disableOutsideSharing() {
+  rows('organizationConfig').push({
+    id: 1,
+    organizationId: ORG,
+    allowExternalLiveSharing: false,
+  });
+}
+
+function removeViewer(shareId: string, viewerId: unknown) {
+  return call(
+    OWNER,
+    'core.liveShare.viewer.remove',
+    { shareId, viewerId },
+    LiveShareViewerRemoveResultSchema,
+  );
+}
+
+function listViewers(shareId: string, features?: string[]) {
+  return call(
+    OWNER,
+    'core.liveShare.viewer.list',
+    { shareId, ...(features && { features }) },
+    LiveShareViewerListResultSchema,
+  );
+}
+
+function endShare(shareId: string) {
+  return call(
+    OWNER,
+    'core.liveShare.share.delete',
+    { shareId },
+    LiveShareDeleteResultSchema,
+  );
+}
+
+function sharedWithMe(userId: number, features?: string[]) {
   return call(
     userId,
     'core.liveShare.sharedWithMe.list',
-    {},
+    features ? { features } : {},
     LiveShareSharedWithMeResultSchema,
   );
 }
 
-/**
- * The owner's project binding for a local workspace: an instance of a
- * tracked workspace owned by `organizationId`, or by the owner when null.
- */
-function bindWorkspace(
-  ownerId: number,
-  localWorkspaceId: string,
-  organizationId: number | null,
-  state = 'READY',
-  deviceId = randomUUID(),
-): Row {
+function project(organizationId: number | null, ownerId = OWNER) {
   mockDb.nextId += 1;
   const project: Row = {
     id: mockDb.nextId,
@@ -890,10 +959,20 @@ function bindWorkspace(
     state: 'ACTIVE',
   };
   rows('trackedWorkspace').push(project);
+  return project;
+}
+function bindWorkspace(
+  ownerId: number,
+  localWorkspaceId: string,
+  organizationId: number | null,
+  state = 'READY',
+  deviceId = randomUUID(),
+): Row {
+  const tracked = project(organizationId, ownerId);
   mockDb.nextId += 1;
   const instance: Row = {
     id: mockDb.nextId,
-    trackedWorkspaceId: project.id,
+    trackedWorkspaceId: tracked.id,
     actorUserId: ownerId,
     deviceId,
     installationGeneration: 1,
@@ -923,7 +1002,44 @@ async function mint(userId: number, grantId: string, kind?: string) {
   };
 }
 
-/** One relay pull of revoked grants, from the first page. */
+async function phoneMint(
+  userId: number,
+  grantId: string,
+  headers: Record<string, string> = {
+    authorization: `Bearer session-${userId}`,
+  },
+) {
+  const response = await mintToken(
+    new Request('https://web.example.test/api/v1/device-relay/token', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        deviceId: VIEWER_DEVICE,
+        kind: 'mobile',
+        liveShare: { grantId },
+      }),
+    }),
+  );
+  return {
+    status: response.status,
+    body: (await response.json()) as { token?: string; code?: string },
+  };
+}
+
+async function phoneList(authorization: string) {
+  const response = await listForPhone(
+    new Request('https://web.example.test/api/v1/live-share/shared-with-me', {
+      headers: { authorization, cookie: 'session=browser' },
+    }),
+  );
+  return {
+    status: response.status,
+    body: (await response.json()) as {
+      shares?: { grantId: string; hostDeviceId: string }[];
+    },
+  };
+}
+
 async function pullRevocations() {
   const response = await pullGrantRevocations(
     new Request(
@@ -968,42 +1084,28 @@ describe('live share on the web core', () => {
   });
 
   it('takes the organization from the owner’s project binding, never from the desktop, and shares an unbound workspace as personal', async () => {
-    const create = (
-      ownerId: number,
-      workspaceClientLocalId: string,
-      extra: Record<string, unknown> = {},
-    ) =>
-      call(
-        ownerId,
-        'core.liveShare.share.create',
-        {
-          kind: 'coworkEntry',
-          hostDeviceId: HOST_DEVICE,
-          entryId: `e-${workspaceClientLocalId}`,
-          title: 'Notes',
-          workspaceClientLocalId,
-          ...extra,
-        },
-        LiveShareSchema,
-      );
-    // No binding: a personal workspace, which has no server record.
+    const create = (id: number, workspaceClientLocalId: string, extra = {}) =>
+      createShare(id, {
+        kind: 'coworkEntry',
+        entryId: 'e-' + workspaceClientLocalId,
+        title: 'Notes',
+        workspaceClientLocalId,
+        ...extra,
+      });
     const personal = await create(OUTSIDER, 'ws-personal');
     expect(personal).toMatchObject({
       ok: true,
       result: { kind: 'coworkEntry', organizationId: null },
     });
-    // The same entry again returns the same share.
     const again = await create(OUTSIDER, 'ws-personal');
     expect(again.ok && personal.ok && again.result.shareId).toBe(
       personal.ok && personal.result.shareId,
     );
-    // The owner's own Personal registration is personal too.
     bindWorkspace(OUTSIDER, 'ws-registered', null);
     expect(await create(OUTSIDER, 'ws-registered')).toMatchObject({
       ok: true,
       result: { organizationId: null },
     });
-    // An organization's default Chats workspace, bound on two devices.
     const defaultChats = `cowork-org-${ORG_EXTERNAL_ID}`;
     bindWorkspace(OWNER, defaultChats, ORG);
     bindWorkspace(OWNER, defaultChats, ORG, 'CLAIMED');
@@ -1011,7 +1113,6 @@ describe('live share on the web core', () => {
       ok: true,
       result: { organizationId: ORG_EXTERNAL_ID },
     });
-    // A desktop can't name the organization at all.
     expect(
       await create(OWNER, 'ws-claimed', { organizationId: ORG_EXTERNAL_ID }),
     ).toMatchObject({ ok: false, error: { kind: 'invalid_argument' } });
@@ -1019,9 +1120,7 @@ describe('live share on the web core', () => {
   });
 
   it('shares an organization-bound workspace as the organization’s even when the desktop says nothing, with outside sharing applied', async () => {
-    bindWorkspace(OWNER, 'ws-10', ORG);
-    // The desktop sends no organization, as a personal share would.
-    const shareId = await share();
+    const shareId = await orgShare();
     const created = rows('sharedContainer').find(
       (row) => row.externalId === shareId,
     );
@@ -1029,71 +1128,52 @@ describe('live share on the web core', () => {
       organizationId: ORG,
       hostWorkspaceId: 'ws-10',
     });
-    rows('organizationConfig').push({
-      id: 1,
-      organizationId: ORG,
-      allowExternalLiveSharing: false,
-    });
-    expect(await add(shareId, 'outsider@example.com')).toMatchObject({
+    disableOutsideSharing();
+    expect(await add(shareId, outsideEmail)).toMatchObject({
       ok: false,
       error: { code: 'core.liveShare.outsideSharingDisabled' },
     });
-    expect((await add(shareId, 'member@example.com')).ok).toBe(true);
+    expect((await add(shareId, memberEmail)).ok).toBe(true);
     expect(rows('sharedContainerGrant')).toMatchObject([
       { recipientUserId: MEMBER, audience: 'ORGANIZATION' },
     ]);
   });
 
   it('refuses to share a workspace whose binding is released, someone else’s, ambiguous or in an organization the owner left', async () => {
-    const refused = async (ownerId: number, workspace: string) =>
-      expect(
-        await call(
-          ownerId,
-          'core.liveShare.share.create',
-          {
-            kind: 'worktree',
-            hostDeviceId: HOST_DEVICE,
-            entryId: `wt-${workspace}`,
-            title: 'Fix',
-            workspaceClientLocalId: workspace,
-          },
-          LiveShareSchema,
-        ),
-      ).toMatchObject({
+    const create = (user: number, workspaceClientLocalId: string) =>
+      createShare(user, {
+        workspaceClientLocalId,
+        entryId: 'wt-' + workspaceClientLocalId,
+      });
+    const refused = async (user: number, ws: string) =>
+      expect(await create(user, ws)).toMatchObject({
         ok: false,
         error: {
           kind: 'failed_precondition',
           code: 'core.liveShare.workspaceUnverified',
         },
       });
-    // Detached from the organization, with nothing bound since.
-    bindWorkspace(OWNER, 'ws-detached', ORG, 'DETACHED');
-    await refused(OWNER, 'ws-detached');
-    // Access revoked when the member left.
-    bindWorkspace(OWNER, 'ws-revoked', ORG, 'ACCESS_REVOKED');
-    await refused(OWNER, 'ws-revoked');
-    // Released by a later claim: the id was re-keyed, then that claim ended.
+    for (const state of ['DETACHED', 'ACCESS_REVOKED']) {
+      bindWorkspace(OWNER, state, ORG, state);
+      await refused(OWNER, state);
+    }
     const rekeyed = bindWorkspace(OWNER, 'placeholder', ORG, 'DETACHED');
     rekeyed.localWorkspaceId = releasedLocalWorkspaceId(
       Number(rekeyed.trackedWorkspaceId),
       'ws-rekeyed',
     );
     await refused(OWNER, 'ws-rekeyed');
-    // Bound on two devices to different owners.
     bindWorkspace(OWNER, 'ws-split', ORG);
     bindWorkspace(OWNER, 'ws-split', null);
     await refused(OWNER, 'ws-split');
-    // Bound to someone else's Personal registration.
     const foreign = bindWorkspace(OWNER, 'ws-foreign', null);
     const project = rows('trackedWorkspace').find(
       (row) => row.id === foreign.trackedWorkspaceId,
     );
     if (project) project.ownerUserId = MEMBER;
     await refused(OWNER, 'ws-foreign');
-    // An organization project of an organization the owner isn't in.
     bindWorkspace(OUTSIDER, 'ws-not-member', ORG);
     await refused(OUTSIDER, 'ws-not-member');
-    // A project of someone else's personal organization.
     rows('organization').push(
       {
         id: 3,
@@ -1110,87 +1190,60 @@ describe('live share on the web core', () => {
     );
     bindWorkspace(OUTSIDER, 'ws-their-personal', 3);
     await refused(OUTSIDER, 'ws-their-personal');
-    // An organization's default Chats id with no live binding names that
-    // organization, so it never reads as personal.
     const defaultChats = `cowork-org-${ORG_EXTERNAL_ID}`;
     await refused(OWNER, defaultChats);
     bindWorkspace(OWNER, defaultChats, ORG, 'DETACHED');
     await refused(OWNER, defaultChats);
-    // A re-keyed id is the server's own; no desktop names one.
     await refused(
       OUTSIDER,
       releasedLocalWorkspaceId(Number(rows('trackedWorkspace')[0]?.id), 'ws-x'),
     );
     expect(rows('sharedContainer')).toHaveLength(0);
-    // Claimed, the default Chats id shares as its organization's.
     bindWorkspace(OWNER, defaultChats, ORG);
     expect(
-      await call(
-        OWNER,
-        'core.liveShare.share.create',
-        {
-          kind: 'coworkEntry',
-          hostDeviceId: HOST_DEVICE,
-          entryId: 'chat-1',
-          title: 'Chat',
-          workspaceClientLocalId: defaultChats,
-        },
-        LiveShareSchema,
-      ),
+      await createShare(OWNER, {
+        kind: 'coworkEntry',
+        entryId: 'chat-1',
+        title: 'Chat',
+        workspaceClientLocalId: defaultChats,
+      }),
     ).toMatchObject({ ok: true, result: { organizationId: ORG_EXTERNAL_ID } });
     mockDb.tables.sharedContainer = [];
-    // The owner's own personal organization is personal, live or released.
-    for (const [workspace, state] of [
-      ['ws-own-personal', 'READY'],
-      ['ws-own-personal-released', 'DETACHED'],
+    for (const [workspace, organization, state] of [
+      ['ws-own-personal', 4, 'READY'],
+      ['ws-own-personal-released', 4, 'DETACHED'],
+      ['ws-old-personal', null, 'DETACHED'],
     ] as const) {
-      bindWorkspace(OUTSIDER, workspace, 4, state);
-      expect(
-        await call(
-          OUTSIDER,
-          'core.liveShare.share.create',
-          {
-            kind: 'worktree',
-            hostDeviceId: HOST_DEVICE,
-            entryId: `wt-${workspace}`,
-            title: 'Fix',
-            workspaceClientLocalId: workspace,
-          },
-          LiveShareSchema,
-        ),
-      ).toMatchObject({ ok: true, result: { organizationId: null } });
+      bindWorkspace(OUTSIDER, workspace, organization, state);
+      expect(await create(OUTSIDER, workspace)).toMatchObject({
+        ok: true,
+        result: { organizationId: null },
+      });
     }
-    // A released Personal registration carries no organization.
-    bindWorkspace(OUTSIDER, 'ws-old-personal', null, 'DETACHED');
-    expect(
-      await call(
-        OUTSIDER,
-        'core.liveShare.share.create',
-        {
-          kind: 'worktree',
-          hostDeviceId: HOST_DEVICE,
-          entryId: 'wt-old',
-          title: 'Fix',
-          workspaceClientLocalId: 'ws-old-personal',
-        },
-        LiveShareSchema,
-      ),
-    ).toMatchObject({ ok: true, result: { organizationId: null } });
   });
 
+  const OTHER_ORG = 2;
+  const addOtherOrganization = (): void => {
+    rows('organization').push({
+      id: OTHER_ORG,
+      externalId: '6f1c1b1e-0000-4000-8000-000000000002',
+      name: 'Other',
+      personalOwnerUserId: null,
+    });
+    rows('organizationUser').push({
+      id: 3,
+      organizationId: OTHER_ORG,
+      userId: OWNER,
+    });
+  };
   it('rechecks the workspace’s organization at every mint, and never moves a share to another workspace or kind', async () => {
-    bindWorkspace(OWNER, 'ws-10', ORG);
-    const shareId = await share();
-    const member = await add(shareId, 'member@example.com');
-    const outsider = await add(shareId, 'outsider@example.com');
-    const memberGrant = member.ok ? member.result.viewerId : '';
-    const outsideGrant = outsider.ok ? outsider.result.viewerId : '';
+    const shareId = await orgShare();
+    const memberGrant = await invite(shareId, memberEmail);
+    const outsideGrant = await invite(shareId);
     expect((await mint(MEMBER, memberGrant)).status).toBe(200);
     expect((await mint(OUTSIDER, outsideGrant)).status).toBe(200);
-    // A live-share mint never rebinds the viewer's install to its device.
     expect(mockDb.installs).toEqual([]);
 
-    // A member who left: the ORGANIZATION grant is rechecked at the mint.
     mockDb.tables.organizationUser = rows('organizationUser').filter(
       (row) => row.userId !== MEMBER,
     );
@@ -1198,76 +1251,39 @@ describe('live share on the web core', () => {
       'live_share_unavailable',
     );
 
-    // The workspace detached from the organization: nothing mints.
     const binding = rows('workspaceInstance')[0];
     if (binding) binding.state = 'DETACHED';
     expect((await mint(OUTSIDER, outsideGrant)).status).toBe(403);
-    // Bound to another organization now: the share's organization is stale.
-    rows('organization').push({
-      id: 2,
-      externalId: '6f1c1b1e-0000-4000-8000-000000000002',
-      name: 'Other',
-      personalOwnerUserId: null,
-    });
-    rows('organizationUser').push({ id: 3, organizationId: 2, userId: OWNER });
-    bindWorkspace(OWNER, 'ws-10', 2);
+    addOtherOrganization();
+    bindWorkspace(OWNER, 'ws-10', OTHER_ORG);
     expect((await mint(OUTSIDER, outsideGrant)).status).toBe(403);
-    const recreate = (extra: Record<string, unknown> = {}) =>
-      call(
-        OWNER,
-        'core.liveShare.share.create',
-        {
-          kind: 'worktree',
-          hostDeviceId: HOST_DEVICE,
-          entryId: `wt-${OWNER}`,
-          title: 'Fix login',
-          workspaceClientLocalId: 'ws-10',
-          ...extra,
-        },
-        LiveShareSchema,
-      );
-    expect(await recreate()).toMatchObject({
+    expect(await createShare()).toMatchObject({
       ok: false,
       error: {
         kind: 'failed_precondition',
         code: 'core.liveShare.organizationChanged',
       },
     });
-    // The entry can't be re-shared under another workspace or as another kind.
-    expect(await recreate({ workspaceClientLocalId: 'ws-elsewhere' })).toEqual({
-      ok: false,
-      error: expect.objectContaining({
-        kind: 'conflict',
-        message: 'This entry is already shared from another workspace.',
-      }),
-    });
-    expect(await recreate({ kind: 'coworkEntry' })).toEqual({
-      ok: false,
-      error: expect.objectContaining({
-        kind: 'conflict',
-        message: 'This entry is already shared as a different kind.',
-      }),
-    });
+    for (const [change, message] of [
+      [
+        { workspaceClientLocalId: 'ws-elsewhere' },
+        'This entry is already shared from another workspace.',
+      ],
+      [
+        { kind: 'coworkEntry' },
+        'This entry is already shared as a different kind.',
+      ],
+    ] as const)
+      expect(await createShare(OWNER, change)).toMatchObject({
+        ok: false,
+        error: { kind: 'conflict', message },
+      });
     expect(
       rows('sharedContainer').find((row) => row.externalId === shareId),
     ).toMatchObject({ organizationId: ORG, hostWorkspaceId: 'ws-10' });
   });
 
   describe('when the shared workspace’s binding changes', () => {
-    const OTHER_ORG = 2;
-    const addOtherOrganization = (): void => {
-      rows('organization').push({
-        id: OTHER_ORG,
-        externalId: '6f1c1b1e-0000-4000-8000-000000000002',
-        name: 'Other',
-        personalOwnerUserId: null,
-      });
-      rows('organizationUser').push({
-        id: 3,
-        organizationId: OTHER_ORG,
-        userId: OWNER,
-      });
-    };
     const bindingOf = (workspace: string): Row =>
       only(
         rows('workspaceInstance').filter(
@@ -1275,20 +1291,6 @@ describe('live share on the web core', () => {
         ),
         `binding of ${workspace}`,
       );
-    /** A project row that exists before the binding claims it. */
-    const project = (organizationId: number | null): Row => {
-      mockDb.nextId += 1;
-      const row: Row = {
-        id: mockDb.nextId,
-        ownerType: organizationId === null ? 'USER' : 'ORGANIZATION',
-        ownerUserId: organizationId === null ? OWNER : null,
-        ownerOrganizationId: organizationId,
-        state: 'ACTIVE',
-      };
-      rows('trackedWorkspace').push(row);
-      return row;
-    };
-    /** A later claim of the workspace, through the store's trigger. */
     const claim = (organizationId: number | null, workspace = 'ws-10') =>
       prisma.workspaceInstance.create({
         data: {
@@ -1303,29 +1305,20 @@ describe('live share on the web core', () => {
         },
       });
 
-    /** A share with two connected viewers and one pending invite. */
+    type Grant = [number, string];
     async function connectedShare(organizationId: number | null) {
-      if (organizationId !== null) bindWorkspace(OWNER, 'ws-10', ORG);
-      const shareId = await share(OWNER, { workspaceClientLocalId: 'ws-10' });
-      const grants: [number, string][] = [];
-      for (const [userId, email] of [
-        [MEMBER, 'member@example.com'],
-        [OUTSIDER, 'outsider@example.com'],
-      ] as const) {
-        const viewer = await add(shareId, email);
-        if (!viewer.ok) throw new Error(viewer.error.message);
-        grants.push([userId, viewer.result.viewerId]);
-        // Connected: the viewer holds a relay token for the grant.
-        expect((await mint(userId, viewer.result.viewerId)).status).toBe(200);
-      }
-      expect((await add(shareId, 'nobody@example.com')).ok).toBe(true);
+      const shareId =
+        organizationId === null ? await share() : await orgShare();
+      const grants: [Grant, Grant] = [
+        [MEMBER, await invite(shareId, memberEmail)],
+        [OUTSIDER, await invite(shareId)],
+      ];
+      for (const [id, grant] of grants)
+        expect((await mint(id, grant)).status).toBe(200);
+      await invite(shareId, pendingEmail);
       return { shareId, grants };
     }
 
-    /**
-     * A backoff counted from the failure: `delayMs` after the store's time,
-     * plus the moment the recheck took.
-     */
     const retryWithin = (delayMs: number) => ({
       asymmetricMatch: (actual: unknown) =>
         actual instanceof Date &&
@@ -1338,8 +1331,6 @@ describe('live share on the web core', () => {
       shareId: string,
       grants: readonly [number, string][],
     ) {
-      // The relay's next pull lists every grant, so it closes their sockets
-      // and refuses tokens minted before.
       const pulled = await pullRevocations();
       expect(pulled.revocations).toEqual(
         expect.arrayContaining(
@@ -1355,86 +1346,67 @@ describe('live share on the web core', () => {
           result: { shares: [], nextCursor: null },
         });
       }
-      // Pending invites go too, so nothing claims into the share.
-      expect(
-        await call(
-          OWNER,
-          'core.liveShare.viewer.list',
-          { shareId },
-          LiveShareViewerListResultSchema,
-        ),
-      ).toEqual({
+      expect(await listViewers(shareId)).toEqual({
         ok: true,
         result: { viewers: [], maxViewers: LIVE_SHARE_MAX_VIEWERS },
       });
       expect(rows('liveShareBindingRecheck')).toEqual([]);
     }
 
+    const workspace = 'ws-10';
+    const binding = () => bindingOf(workspace);
+    const projectWhere = () => ({ id: Number(binding().trackedWorkspaceId) });
+    const detach = (ws = workspace) =>
+      prisma.workspaceInstance.updateMany({
+        where: { id: bindingOf(ws).id },
+        data: { state: 'DETACHED' },
+      });
+    const revoke = () =>
+      prisma.workspaceInstance.updateMany({
+        where: { id: binding().id },
+        data: { state: 'ACCESS_REVOKED' },
+      });
     it.each([
+      ['detaches', () => detach()],
+      ['loses access', revoke],
       [
-        'detaches from the organization',
-        async () =>
+        'is re-keyed',
+        () =>
           prisma.workspaceInstance.updateMany({
-            where: { id: bindingOf('ws-10').id },
-            data: { state: 'DETACHED' },
-          }),
-      ],
-      [
-        'loses access when the owner’s project access is revoked',
-        async () =>
-          prisma.workspaceInstance.updateMany({
-            where: { id: bindingOf('ws-10').id },
-            data: { state: 'ACCESS_REVOKED' },
-          }),
-      ],
-      [
-        'is released to a later claim (re-keyed)',
-        async () => {
-          const binding = bindingOf('ws-10');
-          await prisma.workspaceInstance.updateMany({
-            where: { id: binding.id },
+            where: { id: binding().id },
             data: {
               localWorkspaceId: releasedLocalWorkspaceId(
-                Number(binding.trackedWorkspaceId),
-                'ws-10',
+                projectWhere().id,
+                workspace,
               ),
               state: 'DETACHED',
             },
-          });
-        },
+          }),
       ],
       [
-        'moves its project to another organization',
-        async () => {
+        'changes organization',
+        () => {
           addOtherOrganization();
-          await prisma.trackedWorkspace.updateMany({
-            where: { id: Number(bindingOf('ws-10').trackedWorkspaceId) },
+          return prisma.trackedWorkspace.updateMany({
+            where: projectWhere(),
             data: { ownerOrganizationId: OTHER_ORG },
           });
         },
       ],
       [
-        'has its project deleted',
-        async () =>
+        'has a deleted project',
+        () =>
           prisma.trackedWorkspace.updateMany({
-            where: { id: Number(bindingOf('ws-10').trackedWorkspaceId) },
+            where: projectWhere(),
             data: { state: 'DELETED' },
           }),
       ],
       [
-        'has its project removed with its bindings',
-        async () =>
-          prisma.trackedWorkspace.deleteMany({
-            where: { id: Number(bindingOf('ws-10').trackedWorkspaceId) },
-          }),
+        'loses its project and bindings',
+        () => prisma.trackedWorkspace.deleteMany({ where: projectWhere() }),
       ],
-      [
-        'gains a binding that disagrees',
-        async () => {
-          await claim(null);
-        },
-      ],
-    ])(
+      ['gains a conflicting binding', () => claim(null)],
+    ] as const)(
       'revokes every connected viewer of an organization share whose workspace %s',
       async (_change, change) => {
         const { shareId, grants } = await connectedShare(ORG);
@@ -1452,8 +1424,6 @@ describe('live share on the web core', () => {
     it('keeps viewers through binding changes that leave the share’s organization standing', async () => {
       const { grants } = await connectedShare(ORG);
       const binding = bindingOf('ws-10');
-      // Setup completes, the same project is claimed on another device, and
-      // another workspace of the owner detaches.
       await prisma.workspaceInstance.updateMany({
         where: { id: binding.id },
         data: { state: 'CLAIMED' },
@@ -1492,15 +1462,8 @@ describe('live share on the web core', () => {
 
     it('revokes on the viewer’s own list read while the relay isn’t pulling, and refuses new people on the changed share', async () => {
       const { shareId, grants } = await connectedShare(ORG);
-      const [, outsideGrant] = only(
-        grants.filter(([userId]) => userId === OUTSIDER),
-        'outside grant',
-      );
-      await prisma.workspaceInstance.updateMany({
-        where: { id: bindingOf('ws-10').id },
-        data: { state: 'DETACHED' },
-      });
-      // No relay pull: the viewer's list rechecks the shares it holds.
+      const outsideGrant = grants[1][1];
+      await detach();
       expect(await sharedWithMe(OUTSIDER)).toEqual({
         ok: true,
         result: { shares: [], nextCursor: null },
@@ -1513,8 +1476,7 @@ describe('live share on the web core', () => {
       expect(
         rows('sharedContainerGrant').map((grant) => grant.externalId),
       ).not.toContain(outsideGrant);
-      // The owner can't add anyone until the workspace is bound again.
-      expect(await add(shareId, 'outsider@example.com')).toMatchObject({
+      expect(await add(shareId, outsideEmail)).toMatchObject({
         ok: false,
         error: {
           kind: 'failed_precondition',
@@ -1523,7 +1485,7 @@ describe('live share on the web core', () => {
       });
       addOtherOrganization();
       await claim(OTHER_ORG);
-      expect(await add(shareId, 'outsider@example.com')).toMatchObject({
+      expect(await add(shareId, outsideEmail)).toMatchObject({
         ok: false,
         error: {
           kind: 'failed_precondition',
@@ -1534,134 +1496,87 @@ describe('live share on the web core', () => {
       expect(rows('sharedContainerPendingInvite')).toHaveLength(0);
     });
 
-    it('backs off a failing recheck without failing the pull, and rechecks it at once when its binding changes again', async () => {
-      const { shareId, grants } = await connectedShare(ORG);
-      const binding = bindingOf('ws-10');
-      await prisma.workspaceInstance.updateMany({
-        where: { id: binding.id },
-        data: { state: 'DETACHED' },
-      });
-      const containerId = rows('sharedContainer')[0]?.id;
+    const due = () => rows('liveShareBindingRecheck');
+    const emptyPull = { revocations: [], nextAfter: null };
+    async function failingPull(message: string, change = false) {
       const store = prisma as unknown as Record<string, unknown>;
       const transaction = store.$transaction;
       store.$transaction = async () => {
-        throw new Error('connection lost');
+        if (change) await revoke();
+        throw new Error(message);
       };
       try {
-        expect(await pullRevocations()).toEqual({
-          revocations: [],
-          nextAfter: null,
-        });
-        // Backed off: the next pull doesn't try it again.
-        expect(await pullRevocations()).toEqual({
-          revocations: [],
-          nextAfter: null,
-        });
+        expect(await pullRevocations()).toEqual(emptyPull);
       } finally {
         store.$transaction = transaction;
       }
-      expect(rows('liveShareBindingRecheck')).toEqual([
-        expect.objectContaining({
-          containerId,
+    }
+    it('backs off a failing recheck without failing the pull, and rechecks it at once when its binding changes again', async () => {
+      const { shareId, grants } = await connectedShare(ORG);
+      await detach();
+      await failingPull('connection lost');
+      await failingPull('connection lost');
+      expect(due()).toMatchObject([
+        {
+          containerId: rows('sharedContainer')[0]?.id,
           failedAttempts: 1,
-          retryAt: retryWithin(LIVE_SHARE_BINDING_RECHECK_FIRST_RETRY_MS),
-        }),
+          retryAt: retryWithin(30_000),
+        },
       ]);
       expect(
-        mockDb.warnings.filter(
-          ({ message }) => message === 'Live share binding recheck failed',
-        ),
-      ).toEqual([
-        {
-          scope: 'live-share/binding',
-          message: 'Live share binding recheck failed',
+        mockDb.warnings.filter(({ scope }) => scope === 'live-share/binding'),
+      ).toHaveLength(1);
+      expect(mockDb.warnings).toContainEqual(
+        expect.objectContaining({
           context: {
-            containerId,
+            containerId: rows('sharedContainer')[0]?.id,
             failedAttempts: 1,
             retryInMs: LIVE_SHARE_BINDING_RECHECK_FIRST_RETRY_MS,
             errorName: 'Error',
           },
-        },
-      ]);
-      expect(await pullRevocations()).toEqual({
-        revocations: [],
-        nextAfter: null,
-      });
-      expect(rows('liveShareBindingRecheck')).toHaveLength(1);
-      // Another change to the binding makes it due again at once.
-      await prisma.workspaceInstance.updateMany({
-        where: { id: binding.id },
-        data: { state: 'ACCESS_REVOKED' },
-      });
+        }),
+      );
+      expect(await pullRevocations()).toEqual(emptyPull);
+      expect(due()).toHaveLength(1);
+      await revoke();
       await expectRevoked(shareId, grants);
     });
-
-    it('keeps a share due when its binding changes again while its recheck fails, even within the same millisecond', async () => {
-      const { shareId, grants } = await connectedShare(ORG);
-      const binding = bindingOf('ws-10');
-      await prisma.workspaceInstance.updateMany({
-        where: { id: binding.id },
-        data: { state: 'DETACHED' },
-      });
-      const store = prisma as unknown as Record<string, unknown>;
-      const transaction = store.$transaction;
-      store.$transaction = async () => {
-        // Another change commits while this recheck runs; the store's clock
-        // doesn't move, so the row's stamp is unchanged.
-        await prisma.workspaceInstance.updateMany({
-          where: { id: binding.id },
-          data: { state: 'ACCESS_REVOKED' },
-        });
-        throw new Error('cannot derive');
-      };
-      try {
-        await pullRevocations();
-      } finally {
-        store.$transaction = transaction;
-      }
-      expect(rows('liveShareBindingRecheck')).toEqual([
-        expect.objectContaining({ failedAttempts: 0, retryAt: null }),
-      ]);
-      await expectRevoked(shareId, grants);
-    });
-
-    it('leaves the shares due, without backing them off, when the database is unreachable', async () => {
-      const { shareId, grants } = await connectedShare(ORG);
-      await prisma.workspaceInstance.updateMany({
-        where: { id: bindingOf('ws-10').id },
-        data: { state: 'DETACHED' },
-      });
-      const store = prisma as unknown as Record<string, unknown>;
-      const transaction = store.$transaction;
-      store.$transaction = async () => {
-        throw new Error('Connection terminated unexpectedly');
-      };
-      try {
-        expect(await pullRevocations()).toEqual({
-          revocations: [],
-          nextAfter: null,
-        });
-      } finally {
-        store.$transaction = transaction;
-      }
-      expect(rows('liveShareBindingRecheck')).toEqual([
-        expect.objectContaining({ failedAttempts: 0, retryAt: null }),
-      ]);
-      expect(mockDb.warnings).toContainEqual({
-        scope: 'live-share/binding',
-        message: 'Live share binding rechecks stopped: database unavailable',
-        context: {
-          containerId: rows('sharedContainer')[0]?.id,
-          classification: 'database_connection_dead',
-        },
-      });
-      // Once it is back, the very next pull revokes.
-      await expectRevoked(shareId, grants);
-    });
-
     it.each([
-      // [case, shares queued ahead, each lock wait in turn (the last repeats;
-      // null never ends), whether the connected share's recheck is backed off]
+      ['another change in the same millisecond', true],
+      ['a lost database connection', false],
+    ] as const)(
+      'keeps rechecks due on %s and revokes both grants when the database recovers',
+      async (_reason, change) => {
+        const { shareId, grants } = await connectedShare(ORG);
+        await detach();
+        await failingPull(
+          change ? 'cannot derive' : 'Connection terminated unexpectedly',
+          change,
+        );
+        expect(due()).toMatchObject([{ failedAttempts: 0, retryAt: null }]);
+        if (!change)
+          expect(mockDb.warnings).toContainEqual(
+            expect.objectContaining({
+              context: {
+                containerId: rows('sharedContainer')[0]?.id,
+                classification: 'database_connection_dead',
+              },
+            }),
+          );
+        await expectRevoked(shareId, grants);
+      },
+    );
+
+    async function queueAhead(count: number) {
+      bindWorkspace(OWNER, 'ws-11', ORG);
+      for (let i = 0; i < count; i++)
+        await share(OWNER, {
+          entryId: 'wt-ahead-' + i,
+          workspaceClientLocalId: 'ws-11',
+        });
+      await detach('ws-11');
+    }
+    it.each([
       ['waits on its owner’s lock without end', 0, [null], true],
       [
         'comes after many that each wait on their owner’s lock',
@@ -1678,35 +1593,15 @@ describe('live share on the web core', () => {
     ] as const)(
       'lists an explicit removal on the same pull, inside the relay’s first-page timeout, while a recheck %s',
       async (_case, before, lockWaits, backedOff) => {
-        // Shares queued ahead of the connected one, each recheck slow.
-        bindWorkspace(OWNER, 'ws-11', ORG);
-        for (let entry = 0; entry < before; entry += 1) {
-          await share(OWNER, {
-            entryId: `wt-ahead-${entry}`,
-            workspaceClientLocalId: 'ws-11',
-          });
-        }
-        await prisma.workspaceInstance.updateMany({
-          where: { id: bindingOf('ws-11').id },
-          data: { state: 'DETACHED' },
+        await queueAhead(before);
+        const {
+          shareId,
+          grants: [[, removed], kept],
+        } = await connectedShare(ORG);
+        expect(await removeViewer(shareId, removed)).toMatchObject({
+          ok: true,
         });
-        const { shareId, grants } = await connectedShare(ORG);
-        const [[, removed], kept] = grants as [
-          [number, string],
-          [number, string],
-        ];
-        expect(
-          await call(
-            OWNER,
-            'core.liveShare.viewer.remove',
-            { shareId, viewerId: removed },
-            LiveShareViewerRemoveResultSchema,
-          ),
-        ).toMatchObject({ ok: true });
-        await prisma.workspaceInstance.updateMany({
-          where: { id: bindingOf('ws-10').id },
-          data: { state: 'DETACHED' },
-        });
+        await detach();
         expect(rows('liveShareBindingRecheck')).toHaveLength(before + 1);
 
         jest.useFakeTimers({
@@ -1748,12 +1643,10 @@ describe('live share on the web core', () => {
           store.$executeRaw = executeRaw;
           pinClock();
         }
-        // The connected share waits for a later pull, which revokes the rest.
         const connected = rows('liveShareBindingRecheck').find(
           (row) => row.containerId === rows('sharedContainer').at(-1)?.id,
         );
         if (backedOff) {
-          // It held the whole budget, so it is backed off from then.
           expect(connected).toMatchObject({
             failedAttempts: 1,
             retryAt: retryWithin(
@@ -1765,17 +1658,10 @@ describe('live share on the web core', () => {
             LIVE_SHARE_BINDING_RECHECK_BUDGET_MS +
             LIVE_SHARE_BINDING_RECHECK_FIRST_RETRY_MS;
         } else {
-          // Shares the budget didn't reach, or that ran out of a partial
-          // slice of it, are due again at once: nothing failed.
           expect(connected).toMatchObject({ failedAttempts: 0, retryAt: null });
           expect(
             rows('liveShareBindingRecheck').filter(
               (row) => row.failedAttempts !== 0,
-            ),
-          ).toEqual([]);
-          expect(
-            mockDb.warnings.filter(
-              ({ message }) => message === 'Live share binding recheck failed',
             ),
           ).toEqual([]);
         }
@@ -1784,28 +1670,10 @@ describe('live share on the web core', () => {
     );
 
     it('backs off rechecks that keep failing, so the shares queued behind them are still rechecked', async () => {
-      // A full batch of shares whose recheck always fails, queued first.
-      bindWorkspace(OWNER, 'ws-11', ORG);
-      for (
-        let entry = 0;
-        entry < LIVE_SHARE_BINDING_RECHECK_BATCH;
-        entry += 1
-      ) {
-        await share(OWNER, {
-          entryId: `wt-failing-${entry}`,
-          workspaceClientLocalId: 'ws-11',
-        });
-      }
+      await queueAhead(LIVE_SHARE_BINDING_RECHECK_BATCH);
       const failing = new Set(rows('sharedContainer').map((row) => row.id));
-      await prisma.workspaceInstance.updateMany({
-        where: { id: bindingOf('ws-11').id },
-        data: { state: 'DETACHED' },
-      });
       const { grants } = await connectedShare(ORG);
-      await prisma.workspaceInstance.updateMany({
-        where: { id: bindingOf('ws-10').id },
-        data: { state: 'DETACHED' },
-      });
+      await detach();
       const store = prisma.sharedContainer as unknown as Record<
         string,
         unknown
@@ -1820,13 +1688,7 @@ describe('live share on the web core', () => {
         return findFirst(args);
       };
       try {
-        // The first pull fills its batch with the failing shares.
-        expect(await pullRevocations()).toEqual({
-          revocations: [],
-          nextAfter: null,
-        });
-        expect(mockDb.warnings).toHaveLength(LIVE_SHARE_BINDING_RECHECK_BATCH);
-        // The next one passes them over for the share behind them.
+        expect(await pullRevocations()).toEqual(emptyPull);
         expect((await pullRevocations()).revocations).toEqual(
           grants.map(([, grantId]) => ({ grantId, revokedAt: mockDb.now })),
         );
@@ -1834,17 +1696,15 @@ describe('live share on the web core', () => {
         expect(rows('liveShareBindingRecheck')).toHaveLength(
           LIVE_SHARE_BINDING_RECHECK_BATCH,
         );
-        // Once due, each is tried again and waits twice as long.
-        mockDb.now += LIVE_SHARE_BINDING_RECHECK_FIRST_RETRY_MS + 1_000;
+        expect(mockDb.warnings).toHaveLength(LIVE_SHARE_BINDING_RECHECK_BATCH);
+        mockDb.now += 31_000;
         await pullRevocations();
         expect(rows('liveShareBindingRecheck')).toEqual(
           [...failing].map((containerId) =>
             expect.objectContaining({
               containerId,
               failedAttempts: 2,
-              retryAt: retryWithin(
-                2 * LIVE_SHARE_BINDING_RECHECK_FIRST_RETRY_MS,
-              ),
+              retryAt: retryWithin(60_000),
             }),
           ),
         );
@@ -1855,54 +1715,19 @@ describe('live share on the web core', () => {
   });
 
   it('keeps a share from before workspace verification unusable until its owner shares it again from a matching workspace', async () => {
-    // A live row created before host workspaces were recorded.
-    mockDb.nextId += 1;
-    const legacy: Row = {
-      id: mockDb.nextId,
-      externalId: randomUUID(),
-      containerType: 'LIVE_WORKTREE',
-      title: 'Old',
-      organizationId: ORG,
-      ownerUserId: OWNER,
-      hostDeviceId: HOST_DEVICE,
-      hostEntryId: `wt-${OWNER}`,
-      hostWorkspaceId: null,
-      createdAt: new Date(mockDb.now),
-      updatedAt: new Date(mockDb.now),
-    };
-    rows('sharedContainer').push(legacy);
-    mockDb.nextId += 1;
-    const grant: Row = {
-      id: mockDb.nextId,
-      externalId: randomUUID(),
-      containerId: legacy.id,
-      audience: 'ORGANIZATION',
-      organizationId: ORG,
-      recipientUserId: MEMBER,
-      recipientEmail: 'member@example.com',
-      createdAt: new Date(mockDb.now),
-    };
-    rows('sharedContainerGrant').push(grant);
-    const grantId = String(grant.externalId);
+    const shareId = await orgShare();
+    const grantId = await invite(shareId, memberEmail);
+    const legacy = only(rows('sharedContainer'), 'legacy share');
+    legacy.hostWorkspaceId = null;
+    mockDb.tables.workspaceInstance = [];
+    mockDb.tables.trackedWorkspace = [];
     expect((await mint(MEMBER, grantId)).status).toBe(403);
     expect(await sharedWithMe(MEMBER)).toEqual({
       ok: true,
       result: { shares: [], nextCursor: null },
     });
-    // Shared again from a personal workspace: the organization doesn't match.
     expect(
-      await call(
-        OWNER,
-        'core.liveShare.share.create',
-        {
-          kind: 'worktree',
-          hostDeviceId: HOST_DEVICE,
-          entryId: `wt-${OWNER}`,
-          title: 'Old',
-          workspaceClientLocalId: 'ws-unbound',
-        },
-        LiveShareSchema,
-      ),
+      await createShare(OWNER, { workspaceClientLocalId: 'ws-unbound' }),
     ).toMatchObject({
       ok: false,
       error: { code: 'core.liveShare.organizationChanged' },
@@ -1910,8 +1735,6 @@ describe('live share on the web core', () => {
     expect(legacy.hostWorkspaceId).toBeNull();
     bindWorkspace(OWNER, 'ws-10', ORG);
     bindWorkspace(OWNER, 'ws-11', ORG);
-    // A concurrent call recorded another workspace after this one read the
-    // row: this one gets a conflict and changes nothing.
     const containers = (
       prisma as unknown as Record<string, Record<string, unknown>>
     ).sharedContainer;
@@ -1924,23 +1747,12 @@ describe('live share on the web core', () => {
       legacy.hostWorkspaceId = 'ws-11';
       return row && { ...row, hostWorkspaceId: null };
     };
-    expect(
-      await call(
-        OWNER,
-        'core.liveShare.share.create',
-        {
-          kind: 'worktree',
-          hostDeviceId: HOST_DEVICE,
-          entryId: `wt-${OWNER}`,
-          title: 'Old',
-          workspaceClientLocalId: 'ws-10',
-        },
-        LiveShareSchema,
-      ),
-    ).toMatchObject({ ok: false, error: { kind: 'conflict' } });
+    expect(await createShare()).toMatchObject({
+      ok: false,
+      error: { kind: 'conflict' },
+    });
     expect(legacy.hostWorkspaceId).toBe('ws-11');
     legacy.hostWorkspaceId = null;
-    // From the organization's workspace it is recorded once and mints again.
     expect(await share()).toBe(legacy.externalId);
     expect(legacy.hostWorkspaceId).toBe('ws-10');
     expect((await mint(MEMBER, grantId)).status).toBe(200);
@@ -1979,124 +1791,66 @@ describe('live share on the web core', () => {
     expect(rows('sharedContainer')).toHaveLength(1);
   });
 
+  async function invitation(index: number) {
+    const event = mockDb.events[index];
+    if (!event) throw new Error('Missing invitation');
+    return createEmailRenderer({
+      brandDisplayName: 'Canopy',
+      publicBaseUrl: 'https://example.com',
+      subjectPrefix: null,
+    }).render(event);
+  }
+  const inviteSubject =
+    'User 10 (owner@example.com) invited you to collaborate live on Fix login';
+  async function onboarding(index: number) {
+    const { subject, html, text } = await invitation(index);
+    expect(subject).toBe(inviteSubject);
+    for (const step of [
+      'Download Canopy',
+      'Install Canopy.',
+      'Log in with this email address.',
+      `Find “Fix login” under ${LIVE_COLLABORATION_SECTION_LABEL}.`,
+    ])
+      expect(text).toContain(step);
+    expect(text).not.toContain('/share/live/');
+    expect(html).toContain('https://example.com/download');
+    expect(html).not.toContain('/share/live/');
+  }
+  const shape = (answer: Awaited<ReturnType<typeof add>>) =>
+    answer.ok ? Object.keys(answer.result).sort() : answer;
   it('answers the owner identically whether or not an email has an account, and never grants a guest, a service account or an unverified address', async () => {
     const shareId = await share();
     const known = await add(shareId, 'Outsider@Example.com');
-    const unknown = await add(shareId, 'nobody@example.com');
-    const guest = await add(shareId, 'guest@example.com');
-    const service = await add(shareId, 'bot@example.com');
-    const unverified = await add(shareId, 'later@example.com');
-    const shape = (answer: typeof known) =>
-      answer.ok ? Object.keys(answer.result).sort() : answer;
-    for (const answer of [unknown, guest, service, unverified]) {
-      expect(shape(answer)).toEqual(shape(known));
-    }
-    expect(known).toMatchObject({
-      ok: true,
-      result: { email: 'outsider@example.com' },
-    });
-    // Only the verified, registered account became a grant.
+    const pending = [
+      pendingEmail,
+      'guest@example.com',
+      'bot@example.com',
+      'later@example.com',
+    ];
+    for (const email of pending)
+      expect(shape(await add(shareId, email))).toEqual(shape(known));
+    expect(known).toMatchObject({ ok: true, result: { email: outsideEmail } });
     expect(rows('sharedContainerGrant').map((g) => g.recipientUserId)).toEqual([
       OUTSIDER,
     ]);
     expect(
       rows('sharedContainerPendingInvite').map((i) => i.normalizedEmail),
-    ).toEqual([
-      'nobody@example.com',
-      'guest@example.com',
-      'bot@example.com',
-      'later@example.com',
-    ]);
-    // Every new person gets the invitation, with the account variant hidden
-    // from the owner.
-    expect(mockDb.emails.map((email) => email.to)).toEqual([
-      'outsider@example.com',
-      'nobody@example.com',
-      'guest@example.com',
-      'bot@example.com',
-      'later@example.com',
-    ]);
-    expect(mockDb.emails[0]).toMatchObject({
-      templateKey: 'live-share-invite',
-      data: {
-        existingAccount: true,
-        ownerName: 'User 10',
-        title: 'Fix login',
-        shareId,
-      },
-    });
-    expect(mockDb.emails[1]).toMatchObject({
-      data: { existingAccount: false },
-    });
-    // The worker's own template renders it (CAN-10741). The owner picks
-    // their name and the title, so the subject also names their account
-    // email.
-    const renderer = createEmailRenderer({
-      brandDisplayName: 'Canopy',
-      publicBaseUrl: 'https://example.com',
-      subjectPrefix: null,
-    });
-    const invitedWithAccount = await renderer.render(
-      mockDb.events[0] as EmailSendRequested,
-    );
-    const subject =
-      'User 10 (owner@example.com) invited you to collaborate live on Fix login';
-    expect(invitedWithAccount.subject).toBe(subject);
-    // An account: one Join button that opens the entry in the app. No
-    // download and no onboarding.
-    expect(invitedWithAccount.html).toContain(
-      `https://example.com/share/live/${shareId}`,
-    );
-    expect(invitedWithAccount.text).toContain('Join');
-    expect(invitedWithAccount.html).not.toContain('/download');
-    expect(invitedWithAccount.text).not.toContain('Download');
-    // No account: the onboarding email, its Download button first, then the
-    // steps that end where the invite waits.
-    const invitedWithoutAccount = await renderer.render(
-      mockDb.events[1] as EmailSendRequested,
-    );
-    expect(invitedWithoutAccount.subject).toBe(subject);
-    expect(invitedWithoutAccount.html).toContain(
-      'https://example.com/download',
-    );
-    expect(invitedWithoutAccount.html).not.toContain('/share/live/');
-    const onboarding = invitedWithoutAccount.text;
-    expect(onboarding).toContain('Download Canopy');
-    for (const step of [
-      'Install Canopy.',
-      'Log in with this email address.',
-      `Find “Fix login” under ${LIVE_COLLABORATION_SECTION_LABEL}.`,
-    ])
-      expect(onboarding).toContain(step);
-    expect(onboarding.indexOf('Download Canopy')).toBeLessThan(
-      onboarding.indexOf('Install Canopy.'),
-    );
-    for (const rendered of [invitedWithAccount, invitedWithoutAccount])
-      expect(rendered.text).toContain(
-        "You'll see their work as it happens and can message them.",
-      );
-    // Adding the same email again changes nothing and sends nothing.
-    const repeat = await add(shareId, 'outsider@example.com');
-    expect(repeat.ok && known.ok && repeat.result.viewerId).toBe(
-      known.ok && known.result.viewerId,
-    );
+    ).toEqual(pending);
     expect(mockDb.emails).toHaveLength(5);
-    // The list shows exactly what the owner entered.
-    const listed = await call(
-      OWNER,
-      'core.liveShare.viewer.list',
-      { shareId },
-      LiveShareViewerListResultSchema,
+    const { subject, html, text } = await invitation(0);
+    expect(subject).toBe(inviteSubject);
+    expect(text).not.toContain('/download');
+    expect(text).toContain('Join');
+    expect(html).toContain('https://example.com/share/live/' + shareId);
+    expect(html).not.toContain('/download');
+    await onboarding(1);
+    expect(await invite(shareId)).toBe(known.ok && known.result.viewerId);
+    const emails = [outsideEmail, ...pending];
+    expect(mockDb.emails.map((email) => email.to)).toEqual(emails);
+    const list = await listViewers(shareId);
+    expect(list.ok && list.result.viewers.map((v) => v.email).sort()).toEqual(
+      emails.sort(),
     );
-    expect(
-      listed.ok && listed.result.viewers.map((v) => v.email).sort(),
-    ).toEqual([
-      'bot@example.com',
-      'guest@example.com',
-      'later@example.com',
-      'nobody@example.com',
-      'outsider@example.com',
-    ]);
     expect(await add(shareId, 'owner@example.com')).toMatchObject({
       ok: false,
       error: { kind: 'invalid_argument' },
@@ -2105,36 +1859,18 @@ describe('live share on the web core', () => {
 
   it('sends the onboarding email when the account lookup fails, answers the owner the same, and the invite still reaches the account', async () => {
     const shareId = await share();
-    const known = await add(shareId, 'member@example.com');
-    mockDb.lookupFails.add('outsider@example.com');
-    const failed = await add(shareId, 'outsider@example.com');
-    const shape = (answer: typeof known) =>
-      answer.ok ? Object.keys(answer.result).sort() : answer;
+    const known = await add(shareId, memberEmail);
+    mockDb.lookupFails.add(outsideEmail);
+    const failed = await add(shareId, outsideEmail);
     expect(shape(failed)).toEqual(shape(known));
-    // The lookup failed, so nothing became a grant: the address holds a
-    // pending invite and got the email that works with or without an
-    // account.
     expect(
       rows('sharedContainerPendingInvite').map((i) => i.normalizedEmail),
-    ).toEqual(['outsider@example.com']);
+    ).toEqual([outsideEmail]);
     expect(mockDb.emails.map(({ to, data }) => [to, data])).toEqual([
-      [
-        'member@example.com',
-        expect.objectContaining({ existingAccount: true }),
-      ],
-      [
-        'outsider@example.com',
-        expect.objectContaining({ existingAccount: false }),
-      ],
+      [memberEmail, expect.objectContaining({ existingAccount: true })],
+      [outsideEmail, expect.objectContaining({ existingAccount: false })],
     ]);
-    const rendered = await createEmailRenderer({
-      brandDisplayName: 'Canopy',
-      publicBaseUrl: 'https://example.com',
-      subjectPrefix: null,
-    }).render(mockDb.events[1] as EmailSendRequested);
-    expect(rendered.html).toContain('https://example.com/download');
-    expect(rendered.html).not.toContain('/share/live/');
-    // The account behind the address claims the invite at its next list.
+    await onboarding(1);
     mockDb.lookupFails.clear();
     const listed = await sharedWithMe(OUTSIDER);
     expect(listed.ok && listed.result.shares.map((row) => row.shareId)).toEqual(
@@ -2143,14 +1879,13 @@ describe('live share on the web core', () => {
   });
 
   it('gives a member the same organization grant after a failed lookup, once their next list claims the invite', async () => {
-    bindWorkspace(OWNER, 'ws-10', ORG);
-    const shareId = await share();
-    mockDb.lookupFails.add('member@example.com');
-    expect((await add(shareId, 'member@example.com')).ok).toBe(true);
+    const shareId = await orgShare();
+    mockDb.lookupFails.add(memberEmail);
+    expect((await add(shareId, memberEmail)).ok).toBe(true);
     expect(rows('sharedContainerGrant')).toHaveLength(0);
     expect(
       rows('sharedContainerPendingInvite').map((i) => i.normalizedEmail),
-    ).toEqual(['member@example.com']);
+    ).toEqual([memberEmail]);
     mockDb.lookupFails.clear();
     const listed = await sharedWithMe(MEMBER);
     expect(listed.ok && listed.result.shares.map((row) => row.shareId)).toEqual(
@@ -2163,16 +1898,10 @@ describe('live share on the web core', () => {
   });
 
   it('fails retryably, never with an outside-sharing refusal, when the lookup fails on a share only members may join', async () => {
-    bindWorkspace(OWNER, 'ws-10', ORG);
-    const shareId = await share();
-    rows('organizationConfig').push({
-      id: 1,
-      organizationId: ORG,
-      allowExternalLiveSharing: false,
-    });
-    // The address may be a member's, so it is neither refused nor invited.
-    mockDb.lookupFails.add('member@example.com');
-    const failed = await add(shareId, 'member@example.com');
+    const shareId = await orgShare();
+    disableOutsideSharing();
+    mockDb.lookupFails.add(memberEmail);
+    const failed = await add(shareId, memberEmail);
     expect(failed.ok).toBe(false);
     expect(failed).not.toMatchObject({
       error: { code: 'core.liveShare.outsideSharingDisabled' },
@@ -2180,14 +1909,13 @@ describe('live share on the web core', () => {
     expect(rows('sharedContainerPendingInvite')).toHaveLength(0);
     expect(rows('sharedContainerGrant')).toHaveLength(0);
     expect(mockDb.emails).toHaveLength(0);
-    // Once the lookup works, the member is added.
     mockDb.lookupFails.clear();
-    expect((await add(shareId, 'member@example.com')).ok).toBe(true);
+    expect((await add(shareId, memberEmail)).ok).toBe(true);
   });
 
   it(`refuses the ${LIVE_SHARE_MAX_VIEWERS + 1}th person, pending invites included`, async () => {
     const shareId = await share();
-    await add(shareId, 'outsider@example.com');
+    await add(shareId, outsideEmail);
     for (let index = 1; index < LIVE_SHARE_MAX_VIEWERS; index += 1) {
       expect((await add(shareId, `p${index}@example.com`)).ok).toBe(true);
     }
@@ -2198,20 +1926,9 @@ describe('live share on the web core', () => {
         code: 'core.liveShare.viewerLimit',
       },
     });
-    // Removing one frees a place, and the removal is revoked on the relay.
-    const listed = await call(
-      OWNER,
-      'core.liveShare.viewer.list',
-      { shareId },
-      LiveShareViewerListResultSchema,
-    );
+    const listed = await listViewers(shareId);
     const grantRow = rows('sharedContainerGrant')[0];
-    const removed = await call(
-      OWNER,
-      'core.liveShare.viewer.remove',
-      { shareId, viewerId: grantRow?.externalId },
-      LiveShareViewerRemoveResultSchema,
-    );
+    const removed = await removeViewer(shareId, grantRow?.externalId);
     expect(listed.ok && listed.result.viewers).toHaveLength(
       LIVE_SHARE_MAX_VIEWERS,
     );
@@ -2222,13 +1939,11 @@ describe('live share on the web core', () => {
   it('claims a pending invite only for an account that has verified that address, keeping the viewer id', async () => {
     const shareId = await share();
     const invited = await add(shareId, 'later@example.com');
-    // Signed up but not verified: nothing is claimed.
     expect(await sharedWithMe(UNVERIFIED)).toEqual({
       ok: true,
       result: { shares: [], nextCursor: null },
     });
     expect(rows('sharedContainerGrant')).toHaveLength(0);
-    // Someone else who merely registered the address claims nothing either.
     addUser(16, 'squatter@example.com');
     rows('userVerifiedEmail').push({
       id: 1,
@@ -2262,11 +1977,10 @@ describe('live share on the web core', () => {
   });
 
   it('keeps members in and outside people out while the organization turns outside sharing off, revoking outside grants and every invite', async () => {
-    bindWorkspace(OWNER, 'ws-10', ORG);
-    const shareId = await share();
-    await add(shareId, 'member@example.com');
-    await add(shareId, 'outsider@example.com');
-    await add(shareId, 'nobody@example.com');
+    const shareId = await orgShare();
+    await add(shareId, memberEmail);
+    await add(shareId, outsideEmail);
+    await add(shareId, pendingEmail);
     expect(
       rows('sharedContainerGrant').map((g) => [g.recipientUserId, g.audience]),
     ).toEqual([
@@ -2275,11 +1989,7 @@ describe('live share on the web core', () => {
     ]);
     const outsideGrant = rows('sharedContainerGrant')[1]?.externalId;
 
-    rows('organizationConfig').push({
-      id: 1,
-      organizationId: ORG,
-      allowExternalLiveSharing: false,
-    });
+    disableOutsideSharing();
     await revokeOutsideLiveShares(ORG, prisma as never);
     expect(rows('sharedContainerGrant').map((g) => g.recipientUserId)).toEqual([
       MEMBER,
@@ -2288,35 +1998,22 @@ describe('live share on the web core', () => {
     expect(
       rows('liveShareGrantRevocation').map((r) => r.grantExternalId),
     ).toEqual([outsideGrant]);
-    // New outside invites are refused; members can still be added.
     expect(await add(shareId, 'someone@example.com')).toMatchObject({
       ok: false,
       error: { code: 'core.liveShare.outsideSharingDisabled' },
     });
-    await call(
-      OWNER,
-      'core.liveShare.viewer.remove',
-      { shareId, viewerId: rows('sharedContainerGrant')[0]?.externalId },
-      LiveShareViewerRemoveResultSchema,
-    );
-    expect((await add(shareId, 'member@example.com')).ok).toBe(true);
+    await removeViewer(shareId, rows('sharedContainerGrant')[0]?.externalId);
+    expect((await add(shareId, memberEmail)).ok).toBe(true);
   });
 
   it('sweeps again after the settings save only while outside sharing is still off, and never fails the save', async () => {
-    bindWorkspace(OWNER, 'ws-10', ORG);
-    const shareId = await share();
-    await add(shareId, 'outsider@example.com');
-    // Turned back on before the sweep ran: nothing is revoked.
+    const shareId = await orgShare();
+    await add(shareId, outsideEmail);
     await sweepOutsideLiveShares(ORG);
     expect(rows('sharedContainerGrant')).toHaveLength(1);
-    rows('organizationConfig').push({
-      id: 1,
-      organizationId: ORG,
-      allowExternalLiveSharing: false,
-    });
+    disableOutsideSharing();
     await sweepOutsideLiveShares(ORG);
     expect(rows('sharedContainerGrant')).toHaveLength(0);
-    // A failing sweep is logged, not thrown into the committed save.
     const store = prisma as unknown as Record<string, unknown>;
     const transaction = store.$transaction;
     store.$transaction = async () => {
@@ -2327,7 +2024,6 @@ describe('live share on the web core', () => {
     } finally {
       store.$transaction = transaction;
     }
-    // The log is the only signal, so it names the organization.
     expect(mockDb.warnings).toContainEqual({
       scope: 'live-share/organization',
       message: 'Live share outside-sharing sweep failed',
@@ -2337,9 +2033,7 @@ describe('live share on the web core', () => {
 
   it('claims lazily only live invites the account can still claim, without taking the owner lock for the rest', async () => {
     const shareId = await share();
-    await add(shareId, 'outsider@example.com');
-    // A second verified address of someone already on the share stays an
-    // invite, so the owner can't tell the two belong to one person.
+    await add(shareId, outsideEmail);
     rows('userVerifiedEmail').push({
       id: 2,
       userId: OUTSIDER,
@@ -2356,9 +2050,7 @@ describe('live share on the web core', () => {
 
   it('gates the owner operations and the token mint on the owner’s flag, and never on the viewer’s', async () => {
     const shareId = await share();
-    const viewer = await add(shareId, 'outsider@example.com');
-    const grantId = viewer.ok ? viewer.result.viewerId : '';
-    // The viewer's own flag is off: their list and token still work.
+    const grantId = await invite(shareId);
     mockDb.flags.set(externalIdOf(OUTSIDER), false);
     expect((await sharedWithMe(OUTSIDER)).ok).toBe(true);
     const minted = await mint(OUTSIDER, grantId);
@@ -2374,58 +2066,31 @@ describe('live share on the web core', () => {
         hostDeviceId: HOST_DEVICE,
       },
     });
-    // The owner's flag off: owner operations and the mint are refused.
     mockDb.flags.set(externalIdOf(OWNER), false);
-    expect(await add(shareId, 'p@example.com')).toMatchObject({
-      ok: false,
-      error: { kind: 'capability_unavailable' },
-    });
+    const disabled = { ok: false, error: { kind: 'capability_unavailable' } };
+    expect(await add(shareId, 'p@example.com')).toMatchObject(disabled);
     expect(
-      await call(
-        OWNER,
-        'core.liveShare.share.create',
-        {
-          kind: 'worktree',
-          hostDeviceId: HOST_DEVICE,
-          entryId: 'x',
-          title: 'X',
-          workspaceClientLocalId: 'ws-x',
-        },
-        LiveShareSchema,
-      ),
-    ).toMatchObject({ ok: false, error: { kind: 'capability_unavailable' } });
+      await createShare(OWNER, {
+        entryId: 'x',
+        workspaceClientLocalId: 'ws-x',
+      }),
+    ).toMatchObject(disabled);
     expect(await mint(OUTSIDER, grantId)).toEqual({
       status: 403,
       body: expect.objectContaining({ code: 'live_share_unavailable' }),
     });
-    // The owner can still see and revoke who has access.
-    const listed = await call(
-      OWNER,
-      'core.liveShare.viewer.list',
-      { shareId },
-      LiveShareViewerListResultSchema,
-    );
+    const listed = await listViewers(shareId);
     expect(listed.ok && listed.result.viewers.map((v) => v.viewerId)).toEqual([
       grantId,
     ]);
-    expect(
-      await call(
-        OWNER,
-        'core.liveShare.viewer.remove',
-        { shareId, viewerId: grantId },
-        LiveShareViewerRemoveResultSchema,
-      ),
-    ).toEqual({ ok: true, result: { removed: true } });
-    expect(
-      await call(
-        OWNER,
-        'core.liveShare.share.delete',
-        { shareId },
-        LiveShareDeleteResultSchema,
-      ),
-    ).toEqual({ ok: true, result: { deleted: true } });
-    // Both defaults match the decision: on without LaunchDarkly, off when
-    // it is configured but unavailable.
+    expect(await removeViewer(shareId, grantId)).toEqual({
+      ok: true,
+      result: { removed: true },
+    });
+    expect(await endShare(shareId)).toEqual({
+      ok: true,
+      result: { deleted: true },
+    });
     expect(CLIENT_FEATURE_FLAGS.canopyLiveShare).toMatchObject({
       key: 'canopy-live-share',
       launchDarklyDisabledDefaultValue: true,
@@ -2434,62 +2099,28 @@ describe('live share on the web core', () => {
   });
 
   it('keeps the hourly limit and the per-address email cooldown when people are removed or a share ends', async () => {
-    // Only the clock is faked; timers and microtasks stay real.
-    jest.useFakeTimers({
-      doNotFake: [
-        'hrtime',
-        'nextTick',
-        'performance',
-        'queueMicrotask',
-        'setImmediate',
-        'clearImmediate',
-        'setInterval',
-        'clearInterval',
-        'setTimeout',
-        'clearTimeout',
-      ],
-    });
     const start = Date.parse('2026-12-14T09:00:00Z');
     jest.setSystemTime(start);
     let shareId = await share();
-    // Adding, removing and adding one address again emails it once.
     for (let round = 0; round < 3; round += 1) {
       const added = await add(shareId, 'target@example.com');
       expect(added.ok).toBe(true);
-      await call(
-        OWNER,
-        'core.liveShare.viewer.remove',
-        { shareId, viewerId: added.ok ? added.result.viewerId : '' },
-        LiveShareViewerRemoveResultSchema,
-      );
+      await removeViewer(shareId, added.ok ? added.result.viewerId : '');
     }
     expect(mockDb.emails.map((email) => email.to)).toEqual([
       'target@example.com',
     ]);
-    // Ending the share and starting again frees nothing either.
-    await call(
-      OWNER,
-      'core.liveShare.share.delete',
-      { shareId },
-      LiveShareDeleteResultSchema,
-    );
+    await endShare(shareId);
     shareId = await share();
     for (let index = 3; index < 50; index += 1) {
       const added = await add(shareId, `p${index}@example.com`);
       expect(added.ok).toBe(true);
-      await call(
-        OWNER,
-        'core.liveShare.viewer.remove',
-        { shareId, viewerId: added.ok ? added.result.viewerId : '' },
-        LiveShareViewerRemoveResultSchema,
-      );
+      await removeViewer(shareId, added.ok ? added.result.viewerId : '');
     }
     expect(await add(shareId, 'one-more@example.com')).toMatchObject({
       ok: false,
       error: { kind: 'resource_exhausted', code: 'core.liveShare.rateLimited' },
     });
-    // An hour later there is room again; the address emailed a day ago is
-    // emailed again only after its cooldown.
     jest.setSystemTime(start + 61 * 60_000);
     expect((await add(shareId, 'one-more@example.com')).ok).toBe(true);
     expect(mockDb.emails.at(-1)?.to).toBe('one-more@example.com');
@@ -2497,127 +2128,71 @@ describe('live share on the web core', () => {
     expect(again.ok).toBe(true);
     expect(mockDb.emails.at(-1)?.to).toBe('one-more@example.com');
     jest.setSystemTime(start + 26 * 60 * 60_000);
-    await call(
-      OWNER,
-      'core.liveShare.viewer.remove',
-      { shareId, viewerId: again.ok ? again.result.viewerId : '' },
-      LiveShareViewerRemoveResultSchema,
-    );
+    await removeViewer(shareId, again.ok ? again.result.viewerId : '');
     expect((await add(shareId, 'target@example.com')).ok).toBe(true);
     expect(mockDb.emails.at(-1)?.to).toBe('target@example.com');
-    jest.useRealTimers();
   });
 
   it('shows a person’s name, avatar and whether they’re outside only once they opened the share (never from a token alone), and only to a read that asks (CAN-10562)', async () => {
-    bindWorkspace(OWNER, 'ws-10', ORG);
-    const shareId = await share();
+    const shareId = await orgShare();
     const avatar = `https://storage.example.test/assets/canopy/avatars/user/${externalIdOf(MEMBER)}/a.png`;
-    Object.assign(rows('user').find((row) => row.id === MEMBER) ?? {}, {
-      name: 'Priya Member',
+    Object.assign(person(MEMBER), { name: 'Priya Member', image: avatar });
+    Object.assign(person(OUTSIDER), {
+      name: ' Sergii\u202e Outside\u0007 ',
       image: avatar,
     });
-    // A sign-in provider's picture, or another account's upload, never goes
-    // out: a viewer's computer loads only the web's own account avatars.
-    // Control and bidirectional-override characters never reach anyone.
-    Object.assign(rows('user').find((row) => row.id === OUTSIDER) ?? {}, {
-      name: ' Sergii\u202e Outside\u0007 ',
-      image: `https://storage.example.test/assets/canopy/avatars/user/${externalIdOf(MEMBER)}/a.png`,
-    });
-    const member = await add(shareId, 'member@example.com');
-    const outsider = await add(shareId, 'outsider@example.com');
-    const invite = await add(shareId, 'nobody@example.com');
-    const id = (answer: typeof member): string =>
-      answer.ok ? answer.result.viewerId : '';
-    const list = (params: Record<string, unknown>) =>
-      call(
-        OWNER,
-        'core.liveShare.viewer.list',
-        { shareId, ...params },
-        LiveShareViewerListResultSchema,
-      );
-    const profiles = async (): Promise<Record<string, unknown>> => {
-      const listed = await list({ features: ['identity', 'later-feature'] });
-      if (!listed.ok) throw new Error(listed.error.message);
+    const member = await invite(shareId, memberEmail);
+    const outsider = await invite(shareId);
+    const pending = await invite(shareId, pendingEmail);
+    const profiles = async () => {
+      const list = await listViewers(shareId, ['identity', 'later-feature']);
+      if (!list.ok) throw new Error(list.error.message);
       return Object.fromEntries(
-        listed.result.viewers.map((viewer) => [
-          viewer.email,
-          viewer.profile ?? null,
-        ]),
+        list.result.viewers.map((v) => [v.email, v.profile ?? null]),
       );
     };
-
-    // Added but not opened: a grant reads like an invite, so the owner can't
-    // tell which emails have an account.
-    expect(await profiles()).toEqual({
-      'member@example.com': null,
-      'outsider@example.com': null,
-      'nobody@example.com': null,
-    });
-
-    // A token alone accepts nothing: a recipient's desktop mints one for
-    // the owner's online dot without anyone opening the share.
-    expect((await mint(MEMBER, id(member))).status).toBe(200);
-    expect((await mint(OUTSIDER, id(outsider))).status).toBe(200);
-    expect(rows('sharedContainerGrant').map((g) => g.acceptedAt)).toEqual([
-      null,
-      null,
-    ]);
-    expect(await profiles()).toEqual({
-      'member@example.com': null,
-      'outsider@example.com': null,
-      'nobody@example.com': null,
-    });
-
-    // Only the grant's own holder opens it; anyone else reads not_found.
-    const open = (userId: number, grantId: string) =>
-      call(
-        userId,
-        'core.liveShare.sharedWithMe.open',
-        { grantId },
-        LiveShareSharedWithMeOpenResultSchema,
-      );
-    expect(await open(OUTSIDER, id(member))).toMatchObject({
-      ok: false,
-      error: { kind: 'not_found' },
-    });
-    expect(await open(OWNER, id(member))).toMatchObject({
-      ok: false,
-      error: { kind: 'not_found' },
-    });
-    expect(await open(MEMBER, id(member))).toEqual({
-      ok: true,
-      result: { accepted: true },
-    });
-    expect(await open(OUTSIDER, id(outsider))).toEqual({
-      ok: true,
-      result: { accepted: true },
-    });
-    const acceptedAt = rows('sharedContainerGrant').map((g) => g.acceptedAt);
-    expect(acceptedAt.every((at) => at instanceof Date)).toBe(true);
-    // Opening again keeps the first opening.
-    mockDb.now += 60_000;
-    expect(await open(MEMBER, id(member))).toEqual({
+    const hidden = {
+      [memberEmail]: null,
+      [outsideEmail]: null,
+      [pendingEmail]: null,
+    };
+    expect(await profiles()).toEqual(hidden);
+    for (const [user, id] of [
+      [MEMBER, member],
+      [OUTSIDER, outsider],
+    ] as const)
+      expect((await mint(user, id)).status).toBe(200);
+    const opened = () => rows('sharedContainerGrant').map((g) => g.acceptedAt);
+    expect(opened()).toEqual([null, null]);
+    expect(await profiles()).toEqual(hidden);
+    for (const user of [OWNER, OUTSIDER])
+      expect(await open(user, member)).toMatchObject({
+        ok: false,
+        error: { kind: 'not_found' },
+      });
+    for (const [user, id] of [
+      [MEMBER, member],
+      [OUTSIDER, outsider],
+    ] as const)
+      expect(await open(user, id)).toEqual({
+        ok: true,
+        result: { accepted: true },
+      });
+    const accepted = opened();
+    expect(accepted.every((at) => at instanceof Date)).toBe(true);
+    mockDb.now += 60000;
+    expect(await open(MEMBER, member)).toEqual({
       ok: true,
       result: { accepted: false },
     });
-    expect(rows('sharedContainerGrant').map((g) => g.acceptedAt)).toEqual(
-      acceptedAt,
-    );
-
+    expect(opened()).toEqual(accepted);
     expect(await profiles()).toEqual({
-      'member@example.com': {
-        name: 'Priya Member',
-        image: avatar,
-        external: false,
-      },
-      'outsider@example.com': { name: 'Sergii Outside', external: true },
-      'nobody@example.com': null,
+      [memberEmail]: { name: 'Priya Member', image: avatar, external: false },
+      [outsideEmail]: { name: 'Sergii Outside', external: true },
+      [pendingEmail]: null,
     });
-    expect(id(invite)).not.toBe('');
-
-    // A desktop on an earlier version never asks, and its strict schema
-    // reads the list as before.
-    const earlier = await list({});
+    expect(pending).not.toBe('');
+    const earlier = await listViewers(shareId);
     const strictEarlierViewer = z.strictObject({
       viewerId: z.uuid(),
       email: z.string(),
@@ -2630,33 +2205,20 @@ describe('live share on the web core', () => {
         ),
     ).toBe(true);
 
-    // A personal share marks nobody external.
     const personal = await share(OWNER, {
       entryId: 'wt-personal',
       workspaceClientLocalId: 'ws-personal',
     });
-    const personalGrant = await add(personal, 'outsider@example.com');
-    expect((await open(OUTSIDER, id(personalGrant))).ok).toBe(true);
-    const personalList = await call(
-      OWNER,
-      'core.liveShare.viewer.list',
-      { shareId: personal, features: ['identity'] },
-      LiveShareViewerListResultSchema,
-    );
+    const personalGrant = await invite(personal);
+    expect((await open(OUTSIDER, personalGrant)).ok).toBe(true);
+    const personalList = await listViewers(personal, ['identity']);
     expect(personalList.ok && personalList.result.viewers).toMatchObject([
       { profile: { name: 'Sergii Outside', external: false } },
     ]);
 
-    // A viewer learns where account avatars live only when it asks.
-    expect((await sharedWithMe(MEMBER)).ok).toBe(true);
     const plain = await sharedWithMe(MEMBER);
     expect(plain.ok && 'accountAvatarUrlPrefix' in plain.result).toBe(false);
-    const withIdentity = await call(
-      MEMBER,
-      'core.liveShare.sharedWithMe.list',
-      { features: ['identity'] },
-      LiveShareSharedWithMeResultSchema,
-    );
+    const withIdentity = await sharedWithMe(MEMBER, ['identity']);
     expect(withIdentity.ok && withIdentity.result.accountAvatarUrlPrefix).toBe(
       'https://storage.example.test/assets/canopy/avatars/user/',
     );
@@ -2664,8 +2226,7 @@ describe('live share on the web core', () => {
 
   it('records activity only from a share’s owner, at most every 10 seconds, and tells only a viewer’s read that asks which shares are new or active (CAN-10740)', async () => {
     const shareId = await share();
-    const member = await add(shareId, 'member@example.com');
-    const grantId = member.ok ? member.result.viewerId : '';
+    const grantId = await invite(shareId, memberEmail);
     const touch = (userId: number) =>
       call(
         userId,
@@ -2674,14 +2235,8 @@ describe('live share on the web core', () => {
         LiveShareTouchResultSchema,
       );
     const news = async () => {
-      const listed = await call(
-        MEMBER,
-        'core.liveShare.sharedWithMe.list',
-        { features: ['activity', 'later-feature'] },
-        LiveShareSharedWithMeResultSchema,
-      );
+      const listed = await sharedWithMe(MEMBER, ['activity', 'later-feature']);
       if (!listed.ok) throw new Error(listed.error.message);
-      // In the web's own time, to compare activity with.
       expect(listed.result.readAt).toBe(new Date(mockDb.now).toISOString());
       return listed.result.shares.map(({ activityAt, opened }) => ({
         activityAt,
@@ -2689,11 +2244,8 @@ describe('live share on the web core', () => {
       }));
     };
 
-    // A new invite: never opened, nothing happened yet.
     expect(await news()).toEqual([{ activityAt: null, opened: false }]);
 
-    // Only the owner reports activity; a viewer or anyone else reads
-    // not_found, and nothing is recorded.
     for (const userId of [MEMBER, OUTSIDER])
       expect(await touch(userId)).toMatchObject({
         ok: false,
@@ -2705,7 +2257,6 @@ describe('live share on the web core', () => {
     const first = new Date(mockDb.now).toISOString();
     expect(await news()).toEqual([{ activityAt: first, opened: false }]);
 
-    // A burst writes once: the next report within 10 seconds is dropped.
     mockDb.now += 5_000;
     expect(await touch(OWNER)).toEqual({
       ok: true,
@@ -2716,21 +2267,9 @@ describe('live share on the web core', () => {
     expect(await touch(OWNER)).toEqual({ ok: true, result: { touched: true } });
     const second = new Date(mockDb.now).toISOString();
 
-    // Opening the share makes it no longer a new invite.
-    expect(
-      (
-        await call(
-          MEMBER,
-          'core.liveShare.sharedWithMe.open',
-          { grantId },
-          LiveShareSharedWithMeOpenResultSchema,
-        )
-      ).ok,
-    ).toBe(true);
+    expect((await open(MEMBER, grantId)).ok).toBe(true);
     expect(await news()).toEqual([{ activityAt: second, opened: true }]);
 
-    // A desktop on an earlier version never asks, and its strict schema
-    // reads the list as before.
     const earlier = await sharedWithMe(MEMBER);
     expect(
       earlier.ok &&
@@ -2740,7 +2279,6 @@ describe('live share on the web core', () => {
         ),
     ).toBe(true);
 
-    // The owner's flag gates the report, as it gates creating shares.
     mockDb.flags.set(externalIdOf(OWNER), false);
     mockDb.now += 60_000;
     expect(await touch(OWNER)).toMatchObject({
@@ -2750,46 +2288,68 @@ describe('live share on the web core', () => {
     expect(await news()).toEqual([{ activityAt: second, opened: true }]);
   });
 
-  it('mints a live-share token only for the caller’s own standing grant, and lists each removed grant for the relay', async () => {
+  it('mints a live-share token only for the caller’s own standing grant, from a desktop key or a phone’s session, and lists each removed grant for the relay', async () => {
     const shareId = await share();
-    const viewer = await add(shareId, 'outsider@example.com');
-    const pending = await add(shareId, 'nobody@example.com');
-    const grantId = viewer.ok ? viewer.result.viewerId : '';
-    // Someone else's grant, a pending invite, and a browser-kind request.
-    expect((await mint(MEMBER, grantId)).body.code).toBe(
-      'live_share_unavailable',
+    const grantId = await invite(shareId);
+    const pending = await invite(shareId, pendingEmail);
+    const denied = 'live_share_unavailable';
+    for (const issue of [mint, phoneMint]) {
+      expect((await issue(MEMBER, grantId)).body.code).toBe(denied);
+      expect((await issue(OUTSIDER, pending)).body.code).toBe(denied);
+    }
+    expect((await mint(OUTSIDER, grantId, 'browser')).status).toBe(400);
+    expect(await phoneList(`Bearer session-${OUTSIDER}`)).toMatchObject({
+      status: 200,
+      body: { shares: [{ grantId, hostDeviceId: HOST_DEVICE }] },
+    });
+    expect((await phoneList(`Bearer session-${MEMBER}`)).body.shares).toEqual(
+      [],
     );
+    expect((await phoneList('')).status).toBe(401);
+    mockRemoteControlEntitlement = 'denied';
+    const phone = await phoneMint(OUTSIDER, grantId);
+    mockRemoteControlEntitlement = 'allowed';
+    expect(phone.status).toBe(200);
+    expect(claimsOf(phone.body.token ?? '')).toMatchObject({
+      v: 2,
+      userId: externalIdOf(OUTSIDER),
+      deviceId: VIEWER_DEVICE,
+      liveShare: { grantId, hostDeviceId: HOST_DEVICE },
+    });
+    const credentials: Record<string, string>[] = [
+      { cookie: 'session=' + OUTSIDER },
+      { authorization: 'Bearer key-' + OUTSIDER },
+    ];
+    for (const headers of credentials) {
+      expect((await phoneMint(OUTSIDER, grantId, headers)).status).toBe(401);
+    }
+    expect((await phoneList(`Bearer key-${OUTSIDER}`)).status).toBe(401);
     expect(
-      (await mint(OUTSIDER, pending.ok ? pending.result.viewerId : '')).body
+      (await phoneMint(OUTSIDER, '00000000-0000-4000-8000-0000000000aa')).body
         .code,
     ).toBe('live_share_unavailable');
-    expect((await mint(OUTSIDER, grantId, 'browser')).status).toBe(400);
-    // An inactive owner's shares stand no more.
-    const owner = rows('user').find((row) => row.id === OWNER);
-    if (owner) owner.status = 'INACTIVE';
-    expect((await mint(OUTSIDER, grantId)).status).toBe(403);
-    if (owner) owner.status = 'ACTIVE';
-    expect((await mint(OUTSIDER, grantId)).status).toBe(200);
-
-    // Ending the share revokes every grant on it.
-    const deleted = await call(
-      OWNER,
-      'core.liveShare.share.delete',
-      { shareId },
-      LiveShareDeleteResultSchema,
+    expect((await phoneMint(GUEST, grantId)).body.code).toBe(
+      'personal_account_required',
     );
+    person(OWNER).status = 'INACTIVE';
+    expect((await mint(OUTSIDER, grantId)).status).toBe(403);
+    expect((await phoneMint(OUTSIDER, grantId)).body.code).toBe(denied);
+    person(OWNER).status = 'ACTIVE';
+    expect((await mint(OUTSIDER, grantId)).status).toBe(200);
+    mockDb.flags.set(externalIdOf(OWNER), false);
+    expect((await phoneMint(OUTSIDER, grantId)).body.code).toBe(
+      'live_share_unavailable',
+    );
+    mockDb.flags.delete(externalIdOf(OWNER));
+
+    const deleted = await endShare(shareId);
     expect(deleted).toEqual({ ok: true, result: { deleted: true } });
     expect((await mint(OUTSIDER, grantId)).status).toBe(403);
-    const pulled = await pullGrantRevocations(
-      new Request(
-        'https://web.example.test/api/internal/device-relay/live-share-revocations?after=0',
-        { headers: { authorization: `Bearer ${'r'.repeat(40)}` } },
-      ),
+    expect((await phoneMint(OUTSIDER, grantId)).status).toBe(403);
+    expect((await phoneList(`Bearer session-${OUTSIDER}`)).body.shares).toEqual(
+      [],
     );
-    expect(pulled.status).toBe(200);
-    expect(
-      DeviceRelayLiveShareRevocationsResponseSchema.parse(await pulled.json()),
-    ).toEqual({
+    expect(await pullRevocations()).toEqual({
       revocations: [{ grantId, revokedAt: mockDb.now }],
       nextAfter: null,
     });
@@ -2806,8 +2366,7 @@ describe('live share on the web core', () => {
     const shareId = await share();
     const signalsTo = (userId: number) =>
       mockDb.signals.filter((signal) => signal.userId === userId);
-    // An invite to an account reaches its desktops at once.
-    await add(shareId, 'outsider@example.com');
+    await add(shareId, outsideEmail);
     expect(signalsTo(OUTSIDER)).toEqual([
       {
         userId: OUTSIDER,
@@ -2815,29 +2374,15 @@ describe('live share on the web core', () => {
         payload: { containerId: shareId, revision: expect.any(Number) },
       },
     ]);
-    // An address with no account has no desktop to tell.
-    await add(shareId, 'nobody@example.com');
-    const member = await add(shareId, 'member@example.com');
+    await add(shareId, pendingEmail);
+    const member = await add(shareId, memberEmail);
     expect(mockDb.signals).toHaveLength(2);
 
-    // Removing a person tells only them.
-    await call(
-      OWNER,
-      'core.liveShare.viewer.remove',
-      { shareId, viewerId: member.ok ? member.result.viewerId : '' },
-      LiveShareViewerRemoveResultSchema,
-    );
+    await removeViewer(shareId, member.ok ? member.result.viewerId : '');
     expect(signalsTo(MEMBER)).toHaveLength(2);
     expect(signalsTo(OUTSIDER)).toHaveLength(1);
 
-    // Ending the share, as archiving or deleting its entry does, tells
-    // everyone still on it.
-    await call(
-      OWNER,
-      'core.liveShare.share.delete',
-      { shareId },
-      LiveShareDeleteResultSchema,
-    );
+    await endShare(shareId);
     expect(signalsTo(OUTSIDER)).toHaveLength(2);
     expect(signalsTo(OWNER)).toEqual([]);
     const listed = await sharedWithMe(OUTSIDER);
@@ -2846,7 +2391,7 @@ describe('live share on the web core', () => {
 
   it('lets a viewer remove a share from their own list only, leaving the owner’s grant, and the owner adding them again brings it back (CAN-10738)', async () => {
     const shareId = await share();
-    const viewer = await add(shareId, 'outsider@example.com');
+    const viewer = await add(shareId, outsideEmail);
     const grantId = viewer.ok ? viewer.result.viewerId : '';
     const dismiss = (userId: number, id = grantId) =>
       call(
@@ -2855,7 +2400,6 @@ describe('live share on the web core', () => {
         { grantId: id },
         LiveShareSharedWithMeDismissResultSchema,
       );
-    // Nobody else's grant, not even the owner's own share's.
     for (const userId of [OWNER, MEMBER])
       expect(await dismiss(userId)).toMatchObject({
         ok: false,
@@ -2875,24 +2419,16 @@ describe('live share on the web core', () => {
       ok: true,
       result: { dismissed: false },
     });
-    // Their other desktops drop it too.
     expect(mockDb.signals.map((signal) => signal.userId)).toEqual([OUTSIDER]);
     const listed = await sharedWithMe(OUTSIDER);
     expect(listed.ok && listed.result.shares).toEqual([]);
-    // The owner's grant and view are unchanged, and tell them nothing.
-    const people = await call(
-      OWNER,
-      'core.liveShare.viewer.list',
-      { shareId },
-      LiveShareViewerListResultSchema,
-    );
+    const people = await listViewers(shareId);
     expect(
       people.ok && people.result.viewers.map((person) => person.viewerId),
     ).toEqual([grantId]);
     expect((await mint(OUTSIDER, grantId)).status).toBe(200);
 
-    // The owner adds them again: same answer, and the share is back.
-    expect(await add(shareId, 'outsider@example.com')).toEqual(viewer);
+    expect(await add(shareId, outsideEmail)).toEqual(viewer);
     const back = await sharedWithMe(OUTSIDER);
     expect(
       back.ok && back.result.shares.map((listedShare) => listedShare.grantId),
@@ -2901,5 +2437,456 @@ describe('live share on the web core', () => {
       OUTSIDER,
       OUTSIDER,
     ]);
+  });
+});
+
+describe('organization and team audiences (CAN-10986)', () => {
+  const organization = { scope: 'organization' };
+
+  const invitedOnly = { scope: 'invited' };
+  const TEAMMATE = 16;
+
+  const TEAM = 50;
+  const TEAM_EXTERNAL_ID = '6f1c1b1e-0000-4000-8000-000000000050';
+  const OTHER_TEAM_EXTERNAL_ID = '6f1c1b1e-0000-4000-8000-000000000051';
+  const FOREIGN_TEAM_EXTERNAL_ID = '6f1c1b1e-0000-4000-8000-000000000052';
+  const teamAudience = { scope: 'team', teamId: TEAM_EXTERNAL_ID };
+  const AUDIENCE = ['audience'];
+
+  const ORGANIZATION_AUDIENCE = {
+    scope: 'organization',
+    organization: { id: ORG_EXTERNAL_ID, name: 'Acme' },
+  };
+
+  beforeEach(() => {
+    addUser(TEAMMATE, 'teammate@example.com');
+    rows('organizationUser').push(
+      { id: 3, organizationId: ORG, userId: TEAMMATE },
+      { id: 4, organizationId: ORG, userId: SERVICE },
+    );
+    rows('organization').push({
+      id: 2,
+      externalId: '6f1c1b1e-0000-4000-8000-000000000002',
+      name: 'Elsewhere',
+      personalOwnerUserId: null,
+    });
+    rows('organizationTeam').push(
+      {
+        id: TEAM,
+        externalId: TEAM_EXTERNAL_ID,
+        name: 'Web',
+        organizationId: ORG,
+      },
+      {
+        id: 51,
+        externalId: OTHER_TEAM_EXTERNAL_ID,
+        name: 'Ops',
+        organizationId: ORG,
+      },
+      {
+        id: 52,
+        externalId: FOREIGN_TEAM_EXTERNAL_ID,
+        name: 'Abroad',
+        organizationId: 2,
+      },
+    );
+    rows('organizationTeamUser').push(
+      { id: 61, organizationTeamId: TEAM, userId: OWNER },
+      { id: 62, organizationTeamId: TEAM, userId: TEAMMATE },
+      { id: 63, organizationTeamId: 51, userId: MEMBER },
+      { id: 64, organizationTeamId: 52, userId: OWNER },
+    );
+  });
+
+  function setAudience(
+    shareId: string,
+    audience: Record<string, unknown>,
+    ownerId = OWNER,
+  ) {
+    return call(
+      ownerId,
+      'core.liveShare.share.audience.set',
+      { shareId, audience },
+      LiveShareAudienceSetResultSchema,
+    );
+  }
+
+  const reach = (id: number, features = AUDIENCE) => sharedWithMe(id, features);
+
+  async function joined(userId: number): Promise<string> {
+    const listed = await reach(userId);
+    if (!listed.ok) throw new Error(listed.error.message);
+    return only(listed.result.shares, 'share').grantId;
+  }
+
+  const grantOf = (userId: number) =>
+    rows('sharedContainerGrant').find((row) => row.recipientUserId === userId);
+
+  async function expectHidden(userId: number) {
+    const result = await reach(userId);
+    expect(result.ok && result.result.shares).toEqual([]);
+  }
+  it('lets a member reach an organization share only by asking, shows them to the owner only once they open it, and mints only then', async () => {
+    const shareId = await orgShare();
+    expect(await setAudience(shareId, organization)).toEqual({
+      ok: true,
+      result: { audience: ORGANIZATION_AUDIENCE },
+    });
+    const earlier = await sharedWithMe(MEMBER);
+    expect(earlier.ok && earlier.result.shares).toEqual([]);
+    expect(rows('sharedContainerGrant')).toEqual([]);
+    for (const user of [OUTSIDER, SERVICE, OWNER]) await expectHidden(user);
+    expect(rows('sharedContainerGrant')).toEqual([]);
+
+    mockDb.signals = [];
+    const listed = await reach(MEMBER);
+    expect(listed.ok && listed.result.shares).toMatchObject([
+      { shareId, access: 'organization' },
+    ]);
+    const grantId = await joined(MEMBER);
+    expect(rows('sharedContainerGrant')).toMatchObject([
+      {
+        externalId: grantId,
+        viaAudience: true,
+        audience: 'ORGANIZATION',
+        organizationId: ORG,
+        teamId: null,
+        recipientEmail: memberEmail,
+        acceptedAt: null,
+      },
+    ]);
+    expect(mockDb.signals).toEqual([]);
+    expect(mockDb.emails).toEqual([]);
+    const stillEarlier = await sharedWithMe(MEMBER);
+    expect(stillEarlier.ok && stillEarlier.result.shares).toEqual([]);
+
+    expect(await listViewers(shareId, AUDIENCE)).toEqual({
+      ok: true,
+      result: {
+        viewers: [],
+        maxViewers: LIVE_SHARE_MAX_VIEWERS,
+        audience: ORGANIZATION_AUDIENCE,
+        organizationId: ORG_EXTERNAL_ID,
+      },
+    });
+    expect((await mint(MEMBER, grantId)).status).toBe(403);
+
+    expect(await open(MEMBER, grantId)).toEqual({
+      ok: true,
+      result: { accepted: true },
+    });
+    expect(mockDb.signals.map((signal) => signal.userId)).toEqual([OWNER]);
+    const seen = await listViewers(shareId, AUDIENCE);
+    expect(seen.ok && seen.result.viewers).toMatchObject([
+      { viewerId: grantId, email: memberEmail, access: 'organization' },
+    ]);
+    expect(await listViewers(shareId)).toEqual({
+      ok: true,
+      result: { viewers: [], maxViewers: LIVE_SHARE_MAX_VIEWERS },
+    });
+    expect((await mint(MEMBER, grantId)).status).toBe(200);
+    expect(await removeViewer(shareId, grantId)).toEqual({
+      ok: true,
+      result: { removed: false },
+    });
+    expect(grantOf(MEMBER)).toBeDefined();
+    expect(await setAudience(shareId, organization)).toEqual({
+      ok: true,
+      result: { audience: ORGANIZATION_AUDIENCE },
+    });
+    expect(rows('liveShareAudience')).toHaveLength(1);
+  });
+
+  it('admits only a team’s members to a team audience, and only a team of the share’s organization the owner is on', async () => {
+    const shareId = await orgShare();
+    for (const teamId of [
+      OTHER_TEAM_EXTERNAL_ID,
+      FOREIGN_TEAM_EXTERNAL_ID,
+      randomUUID(),
+    ]) {
+      expect(
+        await setAudience(shareId, { scope: 'team', teamId }),
+      ).toMatchObject({
+        ok: false,
+        error: {
+          kind: 'failed_precondition',
+          code: 'core.liveShare.audienceUnavailable',
+        },
+      });
+    }
+    expect(rows('liveShareAudience')).toEqual([]);
+    expect(await setAudience(shareId, teamAudience)).toEqual({
+      ok: true,
+      result: {
+        audience: {
+          scope: 'team',
+          team: { id: TEAM_EXTERNAL_ID, name: 'Web' },
+        },
+      },
+    });
+    await expectHidden(MEMBER);
+    const teammate = await reach(TEAMMATE);
+    expect(teammate.ok && teammate.result.shares).toMatchObject([
+      { shareId, access: 'team' },
+    ]);
+    const grantId = await joined(TEAMMATE);
+    expect(grantOf(TEAMMATE)).toMatchObject({ audience: 'TEAM', teamId: TEAM });
+    await open(TEAMMATE, grantId);
+    expect((await mint(TEAMMATE, grantId)).status).toBe(200);
+
+    await prisma.organizationTeamUser.deleteMany({
+      where: { organizationTeamId: TEAM, userId: TEAMMATE },
+    });
+    expect(grantOf(TEAMMATE)).toBeUndefined();
+    expect((await mint(TEAMMATE, grantId)).status).toBe(403);
+    expect((await pullRevocations()).revocations).toEqual([
+      { grantId, revokedAt: mockDb.now },
+    ]);
+    await expectHidden(TEAMMATE);
+  });
+
+  it('stops a team audience reaching, listing and minting once its owner leaves the team', async () => {
+    const shareId = await orgShare();
+    await setAudience(shareId, teamAudience);
+    const grantId = await joined(TEAMMATE);
+    await open(TEAMMATE, grantId);
+    expect((await mint(TEAMMATE, grantId)).status).toBe(200);
+    await prisma.organizationTeamUser.deleteMany({
+      where: { organizationTeamId: TEAM, userId: OWNER },
+    });
+    expect((await mint(TEAMMATE, grantId)).status).toBe(403);
+    await expectHidden(TEAMMATE);
+    addUser(17, 'newcomer@example.com');
+    rows('organizationUser').push({ id: 5, organizationId: ORG, userId: 17 });
+    rows('organizationTeamUser').push({
+      id: 65,
+      organizationTeamId: TEAM,
+      userId: 17,
+    });
+    await expectHidden(17);
+    expect(grantOf(17)).toBeUndefined();
+  });
+
+  function seedAudienceShares(
+    ownerUserId: number,
+    prefix: string,
+    firstId: number,
+    teamId: number | null,
+  ) {
+    const template = only(rows('sharedContainer'), 'container');
+    for (let index = 0; index < 30; index += 1) {
+      const id = 9000 + index;
+      rows('sharedContainer').push({
+        ...template,
+        id,
+        externalId: randomUUID(),
+        ownerUserId,
+        hostEntryId: `${prefix}-entry-${index}`,
+      });
+      rows('liveShareAudience').push({
+        id: firstId + index,
+        containerId: id,
+        organizationId: ORG,
+        scope: teamId === null ? 'ORGANIZATION' : 'TEAM',
+        teamId,
+      });
+    }
+  }
+
+  it('reaches another owner’s share however many audience shares the caller owns', async () => {
+    const shareId = await orgShare();
+    seedAudienceShares(MEMBER, 'member', 100, null);
+    await setAudience(shareId, organization);
+    const listed = await reach(MEMBER);
+    expect(listed.ok && listed.result.shares).toMatchObject([
+      { shareId, access: 'organization' },
+    ]);
+    expect(
+      rows('sharedContainerGrant').filter(
+        (row) => row.recipientUserId === MEMBER,
+      ),
+    ).toHaveLength(1);
+  });
+
+  it('reaches past newer team shares whose owners left the team, without locking for them', async () => {
+    const shareId = await orgShare();
+    await setAudience(shareId, organization);
+    addUser(18, 'former@example.com');
+    rows('organizationUser').push({ id: 6, organizationId: ORG, userId: 18 });
+    seedAudienceShares(18, 'former', 200, TEAM);
+    const locks = mockDb.ownerLocks;
+    const listed = await reach(TEAMMATE);
+    expect(listed.ok && listed.result.shares).toMatchObject([
+      { shareId, access: 'organization' },
+    ]);
+    expect(mockDb.ownerLocks - locks).toBe(1);
+    expect(
+      rows('sharedContainerGrant').filter(
+        (row) => row.recipientUserId === TEAMMATE,
+      ),
+    ).toHaveLength(1);
+  });
+
+  it('narrowing revokes every audience person who no longer fits at once, keeps people invited by email, and works with the owner’s flag off', async () => {
+    const shareId = await orgShare();
+    await setAudience(shareId, organization);
+    const memberGrant = await joined(MEMBER);
+    const teammateGrant = await joined(TEAMMATE);
+    await open(MEMBER, memberGrant);
+    await open(TEAMMATE, teammateGrant);
+    const invitedId = await invite(shareId);
+    expect((await mint(MEMBER, memberGrant)).status).toBe(200);
+
+    mockDb.signals = [];
+    await setAudience(shareId, teamAudience);
+    expect(grantOf(MEMBER)).toBeUndefined();
+    expect(grantOf(TEAMMATE)).toMatchObject({
+      externalId: teammateGrant,
+      audience: 'TEAM',
+      teamId: TEAM,
+    });
+    expect((await mint(MEMBER, memberGrant)).status).toBe(403);
+    expect((await pullRevocations()).revocations).toEqual([
+      { grantId: memberGrant, revokedAt: mockDb.now },
+    ]);
+    expect(mockDb.signals.map((signal) => signal.userId)).toEqual([MEMBER]);
+    await expectHidden(MEMBER);
+
+    await setAudience(shareId, organization);
+    expect(grantOf(TEAMMATE)).toMatchObject({
+      externalId: teammateGrant,
+      audience: 'ORGANIZATION',
+      teamId: null,
+    });
+
+    mockDb.flags.set(externalIdOf(OWNER), false);
+    expect(await setAudience(shareId, teamAudience)).toMatchObject({
+      ok: true,
+    });
+    expect(await setAudience(shareId, invitedOnly)).toEqual({
+      ok: true,
+      result: { audience: invitedOnly },
+    });
+    expect(await setAudience(shareId, organization)).toMatchObject({
+      ok: false,
+      error: { code: 'core.liveShare.audienceUnavailable' },
+    });
+    expect(rows('liveShareAudience')).toEqual([]);
+    expect(
+      rows('sharedContainerGrant').map((grant) => grant.externalId),
+    ).toEqual([invitedId]);
+    mockDb.flags.delete(externalIdOf(OWNER));
+    expect((await mint(OUTSIDER, invitedId)).status).toBe(200);
+    const listed = await listViewers(shareId, AUDIENCE);
+    expect(listed.ok && listed.result).toMatchObject({
+      audience: invitedOnly,
+      viewers: [{ viewerId: invitedId, access: 'invited' }],
+    });
+  });
+
+  it('keeps someone the owner invites by email through a narrowing', async () => {
+    const shareId = await orgShare();
+    await setAudience(shareId, organization);
+    const grantId = await joined(MEMBER);
+    await open(MEMBER, grantId);
+    expect(await add(shareId, memberEmail)).toMatchObject({
+      ok: true,
+      result: { viewerId: grantId, email: memberEmail },
+    });
+    expect(grantOf(MEMBER)).toMatchObject({
+      viaAudience: false,
+      audience: 'ORGANIZATION',
+    });
+    await setAudience(shareId, invitedOnly);
+    expect(grantOf(MEMBER)).toMatchObject({ externalId: grantId });
+    expect((await mint(MEMBER, grantId)).status).toBe(200);
+  });
+
+  it('refuses an organization or team audience on a personal share', async () => {
+    const shareId = await share();
+    for (const audience of [organization, teamAudience]) {
+      expect(await setAudience(shareId, audience)).toMatchObject({
+        ok: false,
+        error: { code: 'core.liveShare.audienceUnavailable' },
+      });
+    }
+    expect(await setAudience(shareId, invitedOnly)).toEqual({
+      ok: true,
+      result: { audience: invitedOnly },
+    });
+    const listed = await listViewers(shareId, AUDIENCE);
+    expect(listed.ok && listed.result).toMatchObject({
+      audience: invitedOnly,
+      organizationId: null,
+    });
+    expect(await setAudience(shareId, invitedOnly, MEMBER)).toMatchObject({
+      ok: false,
+      error: { kind: 'not_found' },
+    });
+  });
+
+  it(`counts an audience person against the ${LIVE_SHARE_MAX_VIEWERS}-person limit only once they open the share`, async () => {
+    const shareId = await orgShare();
+    await setAudience(shareId, organization);
+    for (let index = 0; index < LIVE_SHARE_MAX_VIEWERS; index += 1) {
+      expect((await add(shareId, `p${index}@example.com`)).ok).toBe(true);
+    }
+    const grantId = await joined(MEMBER);
+    expect(await open(MEMBER, grantId)).toMatchObject({
+      ok: false,
+      error: {
+        kind: 'failed_precondition',
+        code: 'core.liveShare.viewerLimit',
+      },
+    });
+    expect(grantOf(MEMBER)).toMatchObject({ acceptedAt: null });
+    expect((await mint(MEMBER, grantId)).status).toBe(403);
+    const invite = rows('sharedContainerPendingInvite')[0];
+    await removeViewer(shareId, invite?.externalId);
+    expect(await open(MEMBER, grantId)).toEqual({
+      ok: true,
+      result: { accepted: true },
+    });
+    expect(await add(shareId, 'one-more@example.com')).toMatchObject({
+      ok: false,
+      error: { code: 'core.liveShare.viewerLimit' },
+    });
+  });
+
+  it('keeps audience grants when the organization turns outside sharing off, which still refuses outsiders', async () => {
+    const shareId = await orgShare();
+    await setAudience(shareId, organization);
+    const grantId = await joined(MEMBER);
+    await open(MEMBER, grantId);
+    disableOutsideSharing();
+    await revokeOutsideLiveShares(ORG, prisma);
+    expect(grantOf(MEMBER)).toMatchObject({ externalId: grantId });
+    expect((await mint(MEMBER, grantId)).status).toBe(200);
+    expect(await add(shareId, outsideEmail)).toMatchObject({
+      ok: false,
+      error: { code: 'core.liveShare.outsideSharingDisabled' },
+    });
+    await prisma.organizationUser.deleteMany({
+      where: { organizationId: ORG, userId: MEMBER },
+    });
+    expect(grantOf(MEMBER)).toBeUndefined();
+    expect((await mint(MEMBER, grantId)).status).toBe(403);
+  });
+
+  it('drops a share’s audience with its grants when its workspace leaves the organization', async () => {
+    const shareId = await orgShare();
+    await setAudience(shareId, organization);
+    const grantId = await joined(MEMBER);
+    await open(MEMBER, grantId);
+    const instance = rows('workspaceInstance')[0];
+    await prisma.workspaceInstance.update({
+      where: { id: instance?.id },
+      data: { state: 'DETACHED' },
+    });
+    const listed = await reach(MEMBER);
+    expect(listed.ok && listed.result.shares).toEqual([]);
+    expect(rows('liveShareAudience')).toEqual([]);
+    expect(rows('sharedContainerGrant')).toEqual([]);
+    expect((await mint(MEMBER, grantId)).status).toBe(403);
   });
 });

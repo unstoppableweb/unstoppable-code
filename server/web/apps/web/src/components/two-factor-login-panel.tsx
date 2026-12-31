@@ -41,16 +41,6 @@ import { ErrorBanner } from '@canopy/ui-shared/primitives/StatusBlocks';
 
 const INVALID_CODE_ERROR = 'Invalid verification code.';
 
-/**
- * Second-factor verification UI shown after a provider/password sign-in for a
- * 2FA-enabled account (Frontend plan — Phase C).
- *
- * Submitting the code calls the custom `POST /api/account/two-factor/session`
- * route (Transport B1) — not the bare `authClient.twoFactor.verifyTotp` — so the
- * server can accept either TOTP or backup codes, rotate the session cookie, and
- * set the `canopy.two_factor_verified` completion cookie before the user
- * reaches a protected page.
- */
 export function TwoFactorLoginPanel(): JSX.Element {
   const brand = useBrand();
   const marketing = hasMarketingSurface(brand);
@@ -85,7 +75,6 @@ export function TwoFactorLoginPanel(): JSX.Element {
       });
 
       if (!res.ok) {
-        // 401 (invalid code) and any other non-2xx surface the same message.
         setError(INVALID_CODE_ERROR);
         setSubmitting(false);
         return;
@@ -98,16 +87,10 @@ export function TwoFactorLoginPanel(): JSX.Element {
         return;
       }
 
-      // Resolve the redirect target: query string (social path via
-      // /auth-complete) first, then the sessionStorage stash (email path).
       const target = resolveTwoFactorCallback(
         searchParams.get(CALLBACK_URL_PARAM),
       );
       clearTwoFactorCallback();
-      // Funnel the verified 2FA sign-in back through `/auth-complete` so the
-      // server-side team-landing decision runs for 2FA users too. The session
-      // route above already set the 2FA completion cookie, so auth-complete's
-      // gate is satisfied and won't bounce back here (no loop).
       navigateToHref(buildAuthCompleteUrl(target));
     } catch (error) {
       setError(INVALID_CODE_ERROR);
@@ -120,7 +103,6 @@ export function TwoFactorLoginPanel(): JSX.Element {
     <form onSubmit={handleSubmit} className="flex w-full flex-col gap-4">
       <FormField label="Authentication or backup code">
         {(control) => (
-          // Backup codes are not numeric, so keep every character.
           <OneTimeCodeInput
             {...control}
             format="text"
@@ -159,8 +141,6 @@ export function TwoFactorLoginPanel(): JSX.Element {
   );
 
   if (marketing) {
-    // The marketing login screen (Daniil, 2026-12-02): the title alone, the
-    // one line this step needs, then the form, in one centred column.
     return (
       <AuthFocusStage>
         <AuthFocusTitle>Verify it’s you</AuthFocusTitle>
@@ -184,7 +164,7 @@ export function TwoFactorLoginPanel(): JSX.Element {
         <div className="flex flex-col items-center gap-6">
           <div className="flex items-center gap-2.5">
             <BrandLogo size={36} className="fg-accent" />
-            <span className="font-mono text-xl font-semibold fg-accent">
+            <span className="font-mono text-xl font-medium fg-accent">
               {brand.web.title || brand.displayName}
             </span>
           </div>

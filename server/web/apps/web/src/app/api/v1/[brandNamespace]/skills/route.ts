@@ -1,5 +1,6 @@
 import { v1Route } from '@/lib/observability/api-route';
 import { getCurrentCanopyApiUser } from '@/lib/canopy-api-auth';
+import { canopyApiRefusal } from '@/lib/canopy-api-refusal';
 import { requireBrandForRoute } from '@/lib/brand';
 import {
   createSharedSkill,
@@ -10,10 +11,6 @@ import { readPipelinePackageClientVersion } from '@/lib/pipelines/pipeline-packa
 
 interface SkillsRouteContext {
   params: Promise<{ brandNamespace: string }>;
-}
-
-function jsonError(status: number, error: string): Response {
-  return Response.json({ error }, { status });
 }
 
 export const GET = v1Route(
@@ -27,7 +24,7 @@ export const GET = v1Route(
 
     const authResult = await getCurrentCanopyApiUser(request);
     if (!authResult.ok) {
-      return jsonError(authResult.status, authResult.error);
+      return canopyApiRefusal(authResult);
     }
 
     try {
@@ -58,7 +55,7 @@ export const POST = v1Route(
 
     const authResult = await getCurrentCanopyApiUser(request);
     if (!authResult.ok) {
-      return jsonError(authResult.status, authResult.error);
+      return canopyApiRefusal(authResult);
     }
 
     try {

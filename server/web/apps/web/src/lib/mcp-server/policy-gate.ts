@@ -18,7 +18,6 @@ export function isToolOnServer(
   return toolServers(tool.server).includes(server);
 }
 
-/** Host routes admitted by the connection policy and this call's open gates. */
 export function usableHostKinds(
   tool: Pick<
     ToolDefinition,
@@ -32,7 +31,6 @@ export function usableHostKinds(
     policy.hosts.connected.mode === 'all' ||
     policy.hosts.connected.remoteIds.length > 0;
   if (tool.hostSupport === null) {
-    // Host-less tools are gated by their tool-level gates in gateTool.
     return {
       managed: false,
       connected: false,
@@ -52,7 +50,6 @@ export function usableHostKinds(
   };
 }
 
-/** The registry as the catalog connection-policy validation reads. */
 export function policyCatalog(
   registry: readonly ToolDefinition[],
 ): PolicyToolCatalog {
@@ -77,12 +74,6 @@ export type ToolGate =
   | { allowed: false; reason: 'scope_missing'; scope: string }
   | { allowed: false; reason: 'tool_disabled' };
 
-/**
- * Whether the current policy admits `tool` on `server`. A missing OAuth
- * scope (the policy's group tier) is distinguished from a named or
- * default-off deselection, because only the first is an OAuth challenge.
- * Feature gates are checked against the gates open for this call.
- */
 export function gateTool(
   tool: ToolDefinition,
   policy: ConnectionPolicy,
@@ -113,7 +104,6 @@ export function gateTool(
   return { allowed: true };
 }
 
-/** The tools `tools/list` returns, in deterministic name order. */
 export function listableTools(
   registry: readonly ToolDefinition[],
   policy: ConnectionPolicy,
@@ -129,7 +119,6 @@ export function listableTools(
     .sort((left, right) => (left.name < right.name ? -1 : 1));
 }
 
-/** The tool named `name` on `server`, or null (including the other server's tools). */
 export function findServerTool(
   registry: readonly ToolDefinition[],
   server: HostedMcpServer,

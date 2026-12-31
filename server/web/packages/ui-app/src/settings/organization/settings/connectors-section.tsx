@@ -71,7 +71,6 @@ import {
 
 const CONNECTORS_ERROR_SCOPE = 'settings.organization.connectors';
 
-/** A server that predates the page (desktop against an older web). */
 const LOAD_KNOWN: readonly KnownSettingsError[] = [
   {
     code: 'unsupported_server',
@@ -84,7 +83,6 @@ interface ConnectorsState {
   readonly catalog: readonly SharedConnectionCatalogEntry[];
 }
 
-/** What the page is asking the admin to confirm. */
 type Confirming =
   | { readonly kind: 'connect'; readonly entry: SharedConnectionCatalogEntry }
   | { readonly kind: 'remove'; readonly connection: OrganizationConnection }
@@ -93,13 +91,6 @@ type Confirming =
       readonly connection: OrganizationConnection;
     };
 
-/**
- * The organization's connections (CAN-6245; spec FR-3.1): the tools the
- * organization holds for its projects, who connected each and the projects
- * that use it. Owners and admins connect, reconnect, disconnect and delete
- * them here; members never see this page. Connecting always starts a fresh
- * sign-in owned by the organization, and the dialog says so before it starts.
- */
 export function ConnectorsSection({
   detail,
 }: {
@@ -119,23 +110,13 @@ export function ConnectorsSection({
   const [actionError, setActionError] = useState<SettingsFailure | null>(null);
   const [confirming, setConfirming] = useState<Confirming | null>(null);
   const [busy, setBusy] = useState(false);
-  /** A sign-in opened in the browser; the list is read again on return. */
   const [signingIn, setSigningIn] = useState(false);
-  // The last sign-in opened, offered again in case the browser blocked it:
-  // on web it opens after the start request, outside the click.
   const [signInUrl, setSignInUrl] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [query, setQuery] = useState('');
   const generation = useRef(0);
-  /** The connection whose projects are being chosen. */
   const [choosingId, setChoosingId] = useState<string | null>(null);
-  /** A connection just connected and in no project yet, offered sharing. */
   const [promptId, setPromptId] = useState<string | null>(null);
-  /**
-   * The connection this page's last connect started, named by the server:
-   * once it is connected, and in no project yet, it is offered sharing.
-   * Never another admin's connection, which the list also shows.
-   */
   const startedConnectionId = useRef<string | null>(null);
 
   const reload = useCallback((): void => {
@@ -166,8 +147,6 @@ export function ConnectorsSection({
           )
             setPromptId(started.id);
         }
-        // Connect and reconnect leave the row pending until the sign-in
-        // completes; once none is pending there is nothing left to finish.
         if (
           !result.connections.some(
             (connection) => connection.status === 'pending',
@@ -189,7 +168,6 @@ export function ConnectorsSection({
 
   useReadAgainOnReturn(signingIn, reload);
 
-  /** Opens the sign-in, or shows the connection when none was needed. */
   const followStart = (started: SharedConnectionStartResult): void => {
     if (started.signInPath !== undefined) {
       const url = new URL(started.signInPath, host.webOrigin()).toString();
@@ -229,8 +207,6 @@ export function ConnectorsSection({
             idempotencyKey: crypto.randomUUID(),
           },
         );
-        // A server from before `connectionId` names it only when no
-        // sign-in was needed; without either, nothing is offered.
         startedConnectionId.current =
           started.connection?.id ?? started.connectionId ?? null;
         setPromptId(null);
@@ -318,8 +294,6 @@ export function ConnectorsSection({
 
   return (
     <div className="flex flex-col gap-10" data-testid="organization-connectors">
-      {/* Just connected and in no project yet: offer the next step here,
-          where the person already is, rather than on another tab. */}
       {prompted !== null && (
         <Notice
           intent="positive"
@@ -355,8 +329,6 @@ export function ConnectorsSection({
           Choose the projects that can use it.
         </Notice>
       )}
-      {/* A refresh that failed after the first load: the rows below may be
-          out of date, so say so and offer to read again. */}
       <ErrorBanner
         errorSource="organization-connectors-reload"
         testId="organization-connectors-reload-error"
@@ -466,8 +438,6 @@ export function ConnectorsSection({
               />
             ) : (
               <>
-                {/* Rows split themselves; the scroller after the sign-in
-                    row isn't one, so it draws that row's hairline. */}
                 {signingIn && signInUrl !== null && <Divider />}
                 <ConnectorRowsScroller testId="organization-connectors-catalog-list">
                   {catalog.map((entry) => (
@@ -591,7 +561,6 @@ function ConfirmMessage({
   );
 }
 
-/** Where a connection is used, as its row says it. */
 function ProjectsSummaryText({
   summary,
 }: {
@@ -599,9 +568,6 @@ function ProjectsSummaryText({
 }): JSX.Element {
   switch (summary.kind) {
     case 'every':
-      // A default, never "every project": private projects can switch it
-      // off without being named, so the named exceptions are only those an
-      // admin can see.
       return summary.excluded !== undefined && summary.excluded.length > 0 ? (
         <>
           On by default for projects, except{' '}
@@ -652,8 +618,6 @@ function ConnectionRow({
           >
             {connection.name}
           </p>
-          {/* Who the service sees acting. A person is the usual case, so
-              only a bot is marked. */}
           {connection.identityKind === 'bot' && <Badge>Bot</Badge>}
           {status !== undefined && (
             <Badge
@@ -674,8 +638,6 @@ function ConnectionRow({
               .{' '}
             </>
           )}
-          {/* A sign-in that expired stops it everywhere until an owner or
-              admin signs in again (CAN-6253). */}
           {expired ? (
             <span
               data-testid={`organization-connector-reconnect-prompt-${testKey}`}
@@ -699,7 +661,6 @@ function ConnectionRow({
         </p>
       </div>
       <div className="flex shrink-0 items-center gap-2">
-        {/* Pending until its sign-in completes: nothing to share yet. */}
         {connection.status !== 'pending' && (
           <Button
             size="compact"

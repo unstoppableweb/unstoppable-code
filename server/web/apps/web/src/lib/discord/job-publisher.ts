@@ -1,11 +1,3 @@
-// ---------------------------------------------------------------------------
-// Discord's dispatch and reply jobs (CAN-9007): IDs-only Pub/Sub messages
-// naming a `channel_events` row by `(channel, realm, event_key)`, as the
-// channel core defines them. No message text travels through Pub/Sub.
-// Publishing is on only when both the project and the role's topic are set;
-// `publish` never throws (`AsyncPublisher`).
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { PubSub, type PublishOptions } from '@google-cloud/pubsub';
 import {
@@ -130,7 +122,6 @@ export function publishDiscordReplyJob(
   return publisherFor('reply').publish(job);
 }
 
-/** Whether a role's publishes reach Pub/Sub; the sweeper skips when not. */
 export function isDiscordPublishingEnabled(role: DiscordJobRole): boolean {
   return publisherFor(role).isEnabled;
 }
@@ -142,7 +133,6 @@ const JobBodySchema = z.object({
   eventKey: z.string().min(1).max(128),
 });
 
-/** A dispatch job's body, or null when malformed. */
 export function parseDiscordDispatchJob(
   data: string,
   attributes: Readonly<Record<string, string>> = {},
@@ -152,7 +142,6 @@ export function parseDiscordDispatchJob(
   return { ...body, eventType: attributes.eventType ?? 'mention' };
 }
 
-/** A reply job's body, or null when malformed. */
 export function parseDiscordReplyJob(data: string): ChannelReplyJobBody | null {
   return parseBody(data);
 }

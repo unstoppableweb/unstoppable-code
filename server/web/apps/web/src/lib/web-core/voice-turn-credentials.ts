@@ -10,15 +10,6 @@ import { voiceTurnIssueLimiter } from '@/lib/voice-turn/rate-limit';
 import type { WebCoreSession } from './connections';
 import { defineWebCoreOperation, refuse } from './operations';
 
-/**
- * `core.voice.turnCredentials.issue` (CAN-8471, CAN-8781): short-lived TURN
- * credentials for a phone voice call, minted for the signed-in desktop. The
- * TURN secret never leaves this server. A desktop key only (desktop main is
- * the only caller), an active non-guest account, while the TURN host and
- * secret are configured and `canopy-shared-phone-voice-calls` is on for the
- * account. The dispatcher runs `available` on every call.
- */
-
 export const ISSUE_METHOD = 'core.voice.turnCredentials.issue';
 
 function available(session: WebCoreSession): boolean | Promise<boolean> {
@@ -63,7 +54,6 @@ export const WEB_CORE_VOICE_TURN_OPERATIONS = {
       return Promise.resolve(
         mintVoiceTurnCredentials({
           ...config,
-          // Stable and not personal; the TURN server logs it.
           userId: session.user.externalId,
           now,
         }),

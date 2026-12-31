@@ -32,8 +32,6 @@ export const orgProjectAccessSetInputSchema = z.strictObject({
   grants: z.array(projectGrantSchema).max(ORG_PROJECT_LIMITS.grantsPerProject),
 });
 
-// Delete intentionally remains outside this partial tool. Archive is recovery;
-// restore makes a definition available again and is checked against rollout.
 export const orgProjectLifecycleSetInputSchema = z.strictObject({
   organizationId: organizationIdSchema,
   projectId: projectIdSchema,

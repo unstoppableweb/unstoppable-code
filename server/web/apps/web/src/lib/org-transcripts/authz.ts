@@ -3,7 +3,6 @@ import { isOrganizationTranscriptBrowserEnabled } from '@/lib/feature-flags/orga
 import { assertNotPersonalOrganization } from '@/lib/teams/personal-organization';
 import { requireMembership, TeamServiceError } from '@/lib/teams/team-service';
 
-/** The organization an owner may read transcripts in, after every check. */
 export interface OrgTranscriptAccess {
   userId: number;
   orgId: number;
@@ -11,12 +10,6 @@ export interface OrgTranscriptAccess {
   orgName: string;
 }
 
-/**
- * The one choke point for reading organization transcripts. Checks, in order:
- * membership (404, also for an unknown or soft-deleted org), not Personal
- * (404), the release flag (404, so a disabled feature isn't revealed), and the
- * owner role (403). Every entry point calls it on every request.
- */
 export async function authorizeOrgTranscriptAccess(
   userId: number,
   orgExternalId: string,
@@ -39,7 +32,6 @@ export async function authorizeOrgTranscriptAccess(
   };
 }
 
-/** Like `authorizeOrgTranscriptAccess`, but answers null instead of throwing. */
 export async function tryAuthorizeOrgTranscriptAccess(
   userId: number,
   orgExternalId: string,

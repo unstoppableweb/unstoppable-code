@@ -3,11 +3,6 @@ import { WebWorkflowsProvider } from '@/components/workflows/web-workflows-provi
 import { isCloudAgentsEnabledForBrowserUser } from '@/lib/feature-flags/cloud';
 import { resolveWebWorkflowsUser } from './workflows-access';
 
-/**
- * Every `/portal/workflows` route shares one web core connection and one
- * cloud runs list for the signed-in account (CAN-6341). Keyed by account and
- * auth generation, so another account or session never reuses them.
- */
 export default async function PortalWorkflowsLayout({
   children,
 }: {

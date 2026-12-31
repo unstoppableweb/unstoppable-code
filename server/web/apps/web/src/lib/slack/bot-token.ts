@@ -1,26 +1,3 @@
-// ---------------------------------------------------------------------------
-// The one way to get a workspace's Slack bot token (CAN-7603).
-//
-// The Slack app rotates tokens: a bot token expires about 12 hours after it is
-// issued, and `oauth.v2.access` with `grant_type=refresh_token` returns a new
-// bot token and a new refresh token, invalidating the old refresh token.
-// Everything that posts as the bot (the web server, the Slack worker) calls
-// `getSlackBotToken`, which returns a token valid for at least
-// `SLACK_BOT_TOKEN_REFRESH_MARGIN_MS` more, refreshing it first when needed.
-//
-// One refresh runs per workspace at a time across every process: the refresh
-// holds the install's row lock (`withRefreshLock`), re-reads the row under it,
-// and skips the Slack call when another holder already refreshed. Callers in
-// one process also share a single in-flight refresh. An unusable refresh
-// token or a deleted Slack workspace disables the install.
-// Any other failure keeps the stored pair; the caller gets the current token
-// while it is still unexpired, and an error after that.
-//
-// If Slack rotates the pair but the save then fails (or the response is lost),
-// the stored refresh token is spent: the next refresh is rejected and disables
-// the install, and the workspace must reinstall. Nothing here logs a token.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { loggerFor } from '@/lib/logger';
 import { readSlackInstallConfig } from '@/lib/slack/config';
@@ -45,7 +22,6 @@ export interface SlackBotToken {
   readonly scopes: readonly string[];
 }
 
-/** The token expired and could not be refreshed; the install stays enabled. */
 export class SlackBotTokenRefreshError extends Error {
   override readonly name = 'SlackBotTokenRefreshError';
   readonly code: SlackBotTokenRefreshFailure;
@@ -57,7 +33,6 @@ export class SlackBotTokenRefreshError extends Error {
 }
 
 export interface GetSlackBotTokenOptions {
-  /** Replaced only in tests. */
   readonly store?: SlackBotInstallStore;
   readonly now?: () => Date;
 }
@@ -129,7 +104,6 @@ type RefreshOutcome =
       readonly kind: 'failed';
       readonly code: SlackBotTokenRefreshFailure;
       readonly slackError?: string;
-      /** The current token while it has not expired yet. */
       readonly stillValid: SlackBotToken | null;
     };
 
@@ -146,7 +120,6 @@ async function refreshUnderLock(
       const at = now();
       const state = stateOf(teamId, appId, locked.row, at);
       if (state.kind === 'none') return { kind: 'token', token: null };
-      // Another holder refreshed while this caller waited for the lock.
       if (state.kind === 'fresh') return { kind: 'token', token: state.token };
       const { botUserId, scopes } = state;
       const response = await requestSlackTokenRefresh(
@@ -235,13 +208,6 @@ async function refreshUnderLock(
   }
 }
 
-/**
- * The workspace's bot token while it is valid for at least
- * `SLACK_BOT_TOKEN_REFRESH_MARGIN_MS` more, else `null`. Never refreshes, so
- * it never rotates the token or disables the install: for reads that can
- * skip a call, such as naming an install for the settings card (CAN-8455).
- * Throws on a missing encryption key or a foreign envelope.
- */
 export async function peekSlackBotToken(
   teamId: string,
   appId: string,
@@ -253,19 +219,11 @@ export async function peekSlackBotToken(
   return state.kind === 'fresh' ? state.token : null;
 }
 
-/** Single-flight refreshes per store and workspace, within this process. */
 const inFlight = new WeakMap<
   SlackBotInstallStore,
   Map<string, Promise<SlackBotToken | null>>
 >();
 
-/**
- * The workspace's bot token, valid for at least
- * `SLACK_BOT_TOKEN_REFRESH_MARGIN_MS` more, or `null` when no enabled install
- * exists (never installed, uninstalled, or its refresh token was refused).
- * Throws `SlackBotTokenRefreshError` when an expired token could not be
- * refreshed, and on a missing encryption key or a foreign envelope.
- */
 export async function getSlackBotToken(
   teamId: string,
   appId: string,

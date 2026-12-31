@@ -1,33 +1,18 @@
 import { WORKER_GIT_WORKTREE_WRITE_INSTRUCTION_DEFINITIONS } from './git-worktree-writes';
 import {
   defineCanopyInstructionRegistry,
-  defineCanopyQuery,
   defineCanopyQueryRegistry,
   defineCanopyStream,
   defineCanopyStreamRegistry,
 } from '../definitions';
 import {
-  WorkerFilesystemDirectoryListParamsSchema,
-  WorkerFilesystemDirectoryListErrorSchema,
-  WorkerFilesystemDirectoryListResultSchema,
-  WorkerFilesystemFileReadErrorSchema,
-  WorkerFilesystemFileReadParamsSchema,
-  WorkerFilesystemFileReadResultSchema,
-  WorkerFilesystemLinkResolveErrorSchema,
-  WorkerFilesystemLinkResolveParamsSchema,
-  WorkerFilesystemLinkResolveResultSchema,
-  WorkerFilesystemRootsListParamsSchema,
-  WorkerFilesystemRootsListErrorSchema,
-  WorkerFilesystemRootsListResultSchema,
-  WorkerFilesystemSearchErrorSchema,
-  WorkerFilesystemSearchParamsSchema,
-  WorkerFilesystemSearchResultSchema,
   WorkerFilesystemWatchEndSchema,
   WorkerFilesystemWatchErrorSchema,
   WorkerFilesystemWatchItemSchema,
   WorkerFilesystemWatchOpenResultSchema,
   WorkerFilesystemWatchParamsSchema,
 } from './filesystem';
+import { WORKER_FILESYSTEM_QUERY_DEFINITIONS } from './filesystem-registry';
 import { WORKER_AGENT_PROVIDER_QUERY_DEFINITIONS } from './agent-providers';
 import { WORKER_AGENT_USAGE_LIMITS_QUERY_DEFINITIONS } from './agent-usage-limits';
 import {
@@ -73,66 +58,7 @@ import {
 } from './pipeline';
 import { WORKER_PIPELINE_ADVISOR_INSTRUCTION_DEFINITIONS } from './pipeline-advisor';
 
-export const WORKER_FILESYSTEM_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
-  'worker',
-  {
-    'worker.filesystem.roots.list': defineCanopyQuery({
-      plane: 'worker',
-      domain: 'filesystem',
-      version: 1,
-      placement: 'target-selectable',
-      params: WorkerFilesystemRootsListParamsSchema,
-      result: WorkerFilesystemRootsListResultSchema,
-      error: WorkerFilesystemRootsListErrorSchema,
-      idempotency: 'inherent',
-      requiredGrants: ['worker.filesystem.read'],
-    }),
-    'worker.filesystem.directory.list': defineCanopyQuery({
-      plane: 'worker',
-      domain: 'filesystem',
-      version: 1,
-      placement: 'target-selectable',
-      params: WorkerFilesystemDirectoryListParamsSchema,
-      result: WorkerFilesystemDirectoryListResultSchema,
-      error: WorkerFilesystemDirectoryListErrorSchema,
-      idempotency: 'inherent',
-      requiredGrants: ['worker.filesystem.read'],
-    }),
-    'worker.filesystem.file.read': defineCanopyQuery({
-      plane: 'worker',
-      domain: 'filesystem',
-      version: 1,
-      placement: 'target-selectable',
-      params: WorkerFilesystemFileReadParamsSchema,
-      result: WorkerFilesystemFileReadResultSchema,
-      error: WorkerFilesystemFileReadErrorSchema,
-      idempotency: 'inherent',
-      requiredGrants: ['worker.filesystem.read'],
-    }),
-    'worker.filesystem.search': defineCanopyQuery({
-      plane: 'worker',
-      domain: 'filesystem',
-      version: 1,
-      placement: 'target-selectable',
-      params: WorkerFilesystemSearchParamsSchema,
-      result: WorkerFilesystemSearchResultSchema,
-      error: WorkerFilesystemSearchErrorSchema,
-      idempotency: 'inherent',
-      requiredGrants: ['worker.filesystem.read'],
-    }),
-    'worker.filesystem.link.resolve': defineCanopyQuery({
-      plane: 'worker',
-      domain: 'filesystem',
-      version: 1,
-      placement: 'target-selectable',
-      params: WorkerFilesystemLinkResolveParamsSchema,
-      result: WorkerFilesystemLinkResolveResultSchema,
-      error: WorkerFilesystemLinkResolveErrorSchema,
-      idempotency: 'inherent',
-      requiredGrants: ['worker.filesystem.read'],
-    }),
-  },
-);
+export { WORKER_FILESYSTEM_QUERY_DEFINITIONS } from './filesystem-registry';
 
 export const WORKER_QUERY_DEFINITIONS = defineCanopyQueryRegistry('worker', {
   ...WORKER_AGENT_PROVIDER_QUERY_DEFINITIONS,
@@ -162,7 +88,6 @@ export const WORKER_INSTRUCTION_DEFINITIONS = defineCanopyInstructionRegistry(
     ...WORKER_GIT_WORKTREE_WRITE_INSTRUCTION_DEFINITIONS,
     ...WORKER_SCRIPT_INSTRUCTION_DEFINITIONS,
     ...WORKER_PIPELINE_INSTRUCTION_DEFINITIONS,
-    // CAN-9910 run-advisor S1: served by core-daemon alone.
     ...WORKER_PIPELINE_ADVISOR_INSTRUCTION_DEFINITIONS,
     ...WORKER_CODE_GRAPH_INSTRUCTION_DEFINITIONS,
     ...WORKER_CODE_GRAPH_WRITE_INSTRUCTION_DEFINITIONS,

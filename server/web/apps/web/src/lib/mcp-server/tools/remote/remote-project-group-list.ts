@@ -52,12 +52,6 @@ function tooLarge(): { ok: false; error: ReturnType<typeof toolError> } {
   };
 }
 
-/**
- * True when the snapshot's raw groups could not be listed whole: more groups
- * than a workspace may hold, or a name the projection would clamp. Group
- * names select groups on `task_update`, so a clamped name must never be
- * returned as if it were the group's name.
- */
 function exceedsListLimits(rawGroups: readonly unknown[]): boolean {
   if (rawGroups.length > SIDEBAR_ITEM_GROUP_LIMIT) return true;
   return rawGroups.some(
@@ -68,11 +62,6 @@ function exceedsListLimits(rawGroups: readonly unknown[]): boolean {
   );
 }
 
-/**
- * A project's named groups, read from the workspace's `itemGroups` in a live
- * session snapshot (a group change invalidates that snapshot). A snapshot
- * without readable `itemGroups` is `unavailable`, never an empty list.
- */
 export async function runConnectedProjectGroupList(
   input: HostProjectGroupListInput,
   context: ServerAuthorizedToolContext,
@@ -134,8 +123,6 @@ export async function runConnectedProjectGroupList(
     const groups = projected.map((group) => ({
       name: group.name,
       color: group.color,
-      // One sidebar item per task, as Portal counted: distinct memberships,
-      // never a host-provided aggregate.
       taskCount: new Set(group.memberIds).size,
     }));
     const output = { host: input.host, groups };
@@ -146,8 +133,6 @@ export async function runConnectedProjectGroupList(
       structuredContent: { host: input.host, groups: candidate },
       text: `Loaded ${candidate.length} groups.`,
     }));
-    // This read has no public cursor. Never turn a budget fit into a partial,
-    // apparently complete group list.
     if (fitted === null || fitted.items.length !== groups.length)
       return tooLarge();
 

@@ -1,5 +1,3 @@
-// Per-process token buckets: each user refills 120 signals per minute, with a
-// burst of 120. Budgets reset on restart and are independent per replica.
 const REFILL_PER_MINUTE = 120;
 const BURST = 120;
 const MINUTE_MS = 60_000;

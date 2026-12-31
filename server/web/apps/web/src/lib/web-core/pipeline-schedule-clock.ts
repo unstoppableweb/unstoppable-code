@@ -1,22 +1,5 @@
-// ---------------------------------------------------------------------------
-// When a cloud workflow schedule fires (CAN-6914, plan CP-46): the slots of
-// its trigger, read in its IANA time zone.
-//
-// - A cron expression has desktop's five-field grammar (validated by
-//   `automationCronExpressionError`) and desktop's matching
-//   (`packages/desktop-shared/src/lib/automations.ts`): `*/N` restricts a
-//   field, a day-of-month and a day-of-week that are both restricted match
-//   when either does, and day-of-week 7 is Sunday.
-// - A slot is a wall-clock minute in the zone, named by its key. A minute
-//   the zone skips when its clocks go forward never fires, as on desktop;
-//   a minute it repeats when they go back fires once, at its first instant.
-//   The key names the wall-clock minute, so the repeat is the same slot.
-// - A one-time trigger has one slot, its `runAt`.
-// ---------------------------------------------------------------------------
-
 import type { PipelineScheduleTrigger } from '@canopy/protocol/canopy-core';
 
-/** One time a schedule fires, and the key that names it once. */
 export interface PipelineScheduleSlot {
   readonly key: string;
   readonly at: Date;
@@ -24,7 +7,6 @@ export interface PipelineScheduleSlot {
 
 const MINUTE_MS = 60_000;
 const DAY_MS = 24 * 60 * MINUTE_MS;
-/** How far ahead a cron's next slot is looked for, as on desktop. */
 const LOOKAHEAD_DAYS = 5 * 366;
 
 interface CronField {
@@ -92,7 +74,6 @@ function parseField(
   };
 }
 
-/** A five-field cron expression; null when it doesn't parse. */
 function parseCron(expression: string): ParsedCron | null {
   const sources = expression.trim().split(/\s+/);
   if (sources.length !== 5) return null;
@@ -124,7 +105,6 @@ function formatterFor(timeZone: string): Intl.DateTimeFormat {
   return formatter;
 }
 
-/** The zone's wall-clock minute at `instantMs`, as a UTC timestamp. */
 function wallClockAt(instantMs: number, timeZone: string): number {
   const parts: Record<string, number> = {};
   for (const part of formatterFor(timeZone).formatToParts(instantMs))
@@ -138,10 +118,6 @@ function wallClockAt(instantMs: number, timeZone: string): number {
   );
 }
 
-/**
- * The instants the zone shows `wallMs` (a wall-clock minute written as a UTC
- * timestamp), earliest first: none in a skipped hour, two in a repeated one.
- */
 function instantsOf(wallMs: number, timeZone: string): number[] {
   const offsets = new Set<number>();
   for (const probe of [wallMs - DAY_MS, wallMs, wallMs + DAY_MS]) {
@@ -160,7 +136,6 @@ function pad(value: number, width = 2): string {
   return String(value).padStart(width, '0');
 }
 
-/** The key of a cron slot: its zone and wall-clock minute. */
 function cronSlotKey(timeZone: string, wallMs: number): string {
   const wall = new Date(wallMs);
   return `cron:${timeZone}:${pad(wall.getUTCFullYear(), 4)}-${pad(
@@ -179,10 +154,6 @@ function dayMatches(cron: ParsedCron, day: Date): boolean {
     : dayOfMonth && dayOfWeek;
 }
 
-/**
- * The first slot of `expression` in `timeZone` strictly after `after`, or
- * null when none falls in the next five years or it doesn't parse.
- */
 export function nextCronSlot(
   expression: string,
   timeZone: string,
@@ -200,8 +171,6 @@ export function nextCronSlot(
       for (const minute of cron.minute.values) {
         const wallMs = dayMs + hour * 60 * MINUTE_MS + minute * MINUTE_MS;
         if (wallMs < afterWall) continue;
-        // A repeated minute is one slot, at its first instant: once that
-        // passed, the minute's second showing is not another slot.
         const first = instantsOf(wallMs, timeZone)[0];
         if (first === undefined || first <= afterMs) continue;
         return { key: cronSlotKey(timeZone, wallMs), at: new Date(first) };
@@ -210,15 +179,10 @@ export function nextCronSlot(
   return null;
 }
 
-/** A one-time trigger's only slot. */
 export function oneTimeSlot(runAt: Date): PipelineScheduleSlot {
   return { key: `once:${runAt.toISOString()}`, at: runAt };
 }
 
-/**
- * The trigger's first slot strictly after `after`: the next cron slot, or
- * a one-time trigger's own once it is still ahead.
- */
 export function nextScheduleSlot(
   trigger: PipelineScheduleTrigger,
   after: Date,

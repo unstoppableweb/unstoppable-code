@@ -2,7 +2,7 @@
 title: 'How approval rules apply across projects and chats'
 description: 'Where approval rules live, which one wins, what a repository file can set, and why a message to another chat or some commands get blocked.'
 date: 2026-12-17
-updated: 2026-12-23
+updated: 2026-12-28
 author: drew-steadman
 category: privacy-and-security
 keywords:
@@ -137,13 +137,15 @@ The app blocks commands it can't fully check on purpose. A heredoc that isn't bl
 - Use **Allow once** for a heredoc that asks.
 - Switch only that chat to **Full access**, which skips safety rules.
 
-**MCP tools with a double underscore.** Claude names an MCP tool by joining the server and tool names with a double underscore (`__`). When a server or tool name contains `__` itself, as in `aws___run_script`, the name alone doesn't say which part is the server. In Claude chats, the app checks the name against the servers the chat has connected: its MCP servers in the app, and the servers Claude reports, such as claude.ai connectors and a project's `.mcp.json`. When exactly one connected server fits, the tool asks for approval as usual, and your rules apply to that server and tool only. The app never asks under a guessed name. The call is still blocked, starting "Couldn't tell which MCP server runs", when:
+**MCP tools with a double underscore.** In version 1.36.1, some MCP tools can't be approved in **Ask** or **Accept edits** in Claude chats and some other harnesses. They're the ones whose tool or server name contains a double underscore (`__`). No request appears, and the call fails with "Ambiguous MCP server/tool identity; denied by default." To use the tool, use the server from a Codex chat, which asks about it normally. Or rename the server or tool so its name has no `__`. If someone else runs the server, ask them to rename the tool.
+
+In versions after 1.36.1, the app can approve most of these tools. Claude names an MCP tool by joining the server and tool names with a double underscore (`__`). When a server or tool name contains `__` itself, as in `aws___run_script`, the name alone doesn't say which part is the server. In Claude chats, the app checks the name against the servers the chat has connected: its MCP servers in the app, and the servers Claude reports, such as claude.ai connectors and a project's `.mcp.json`. When exactly one connected server fits, the tool asks for approval as usual, and your rules apply to that server and tool only. The app never asks under a guessed name. The call is still blocked, starting "Couldn't tell which MCP server runs", when:
 
 - Two connected servers fit the name, for example servers named `docs` and `docs__api`. Rename one of them.
 - No connected server fits. Check that the server is connected and try again.
 - The chat can't list its connected servers, as when Claude runs in a terminal. Rename the server or tool so its name has no `__`.
 
-Codex chats, and agents that name the server separately, such as Cursor and Copilot, ask about these tools as usual.
+In those versions, Codex chats, and agents that name the server separately, such as Cursor and Copilot, ask about these tools as usual.
 
 ## Related articles
 

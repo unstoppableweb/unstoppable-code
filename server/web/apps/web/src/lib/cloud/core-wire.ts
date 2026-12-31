@@ -3,26 +3,6 @@ import type {
   CoreWorkspaceFilesRepairResult,
   CoreWorkspaceFilePage,
 } from '@/lib/agentic-core/types';
-// ---------------------------------------------------------------------------
-// The agentic-core wire boundary: every core payload is parsed HERE, once, into
-// internal models the rest of the cloud surface can trust.
-//
-// Core's public contracts are loose in three ways that used to leak into every
-// consumer: `write_artifact` payloads are model-authored free-form JSON (probed
-// for filePath/filename/fileName and content/text/body/markdown at four call
-// sites), `costUsd` is a decimal STRING that is null mid-turn, and SSE frames
-// are untyped JSON. Each probe was a place a core change could go unnoticed.
-// This module owns all of it; downstream code sees only the models below.
-//
-// Two rules hold it together:
-//   1. Browser-safe: zod and types only. It is imported by the SSE mapper the
-//      browser runs, so no server modules and no logger — a parse result CARRIES
-//      the information (`issue`, `cost.raw`, `unparseable`) and the caller logs.
-//   2. Total: malformed data never throws past the boundary. Every parse returns
-//      a discriminated result; `parseWireFrame` cannot fail at all, because a
-//      frame the browser cannot read must still be classified rather than
-//      silently dropped.
-// ---------------------------------------------------------------------------
 
 import { z } from 'zod';
 import {
@@ -67,19 +47,12 @@ import type {
   CodexAgentState,
 } from '@canopy/agent-transcript/types';
 
-/**
- * What a message means for billing. `pending` is the load-bearing one: core
- * prices an assistant message when its turn finishes, so an ABSENT cost is "not
- * yet", never "free". `invalid` carries the raw value so the caller can log the
- * exact thing core sent — a serialization change is invisible otherwise.
- */
 export type CloudCoreCost =
   | { readonly kind: 'billable'; readonly costUsd: string }
   | { readonly kind: 'zero' }
   | { readonly kind: 'pending' }
   | { readonly kind: 'invalid'; readonly raw: unknown };
 
-/** Ordered assistant output persisted by agentic-core for exact reloads. */
 export type CloudCoreAssistantContentBlock =
   | { readonly type: 'text'; readonly text: string }
   | { readonly type: 'reasoning'; readonly text: string }
@@ -91,92 +64,38 @@ export type CloudCoreAssistantContentBlock =
 
 export interface CloudCoreMessage {
   readonly turnId?: string;
-  /** Agent task this message row belongs to; absent for the root transcript (REG-3068). */
   readonly taskId?: string;
   readonly id: string;
   readonly clientRequestId?: string;
-  /** Core's durable 1-based message sequence, when present on the wire. */
   readonly sequence?: number;
   readonly role: 'USER' | 'ASSISTANT' | 'SYSTEM' | 'TOOL';
-  /** Flattened content: a plain string, or the message's text parts joined. */
   readonly text: string;
-  /** Present only for rows persisted after agentic-core REG-2887. */
   readonly contentBlocks?: readonly CloudCoreAssistantContentBlock[];
   readonly cost: CloudCoreCost;
-  /** Model that produced this message, when core reported one. */
   readonly model?: CloudCoreModelRef;
-  /**
-   * Token usage core persisted for this assistant message (REG-2943). The
-   * reload evidence for the composer's context meter: cumulative counters sum
-   * across rows, and the latest row's `contextTokens` is the current fill.
-   */
   readonly usage?: CloudCoreUsage;
-  /** True when the cowork LLM proxy already wrote the authoritative ledger debit. */
   readonly costBilledViaLlmProxy: boolean;
   readonly createdAtMs: number;
   readonly artifacts: readonly CloudCoreArtifact[];
   readonly attachments?: readonly RemoteControlChatMessageAttachment[];
-  /**
-   * Set on a user message a fired watcher delivered, from the hidden event
-   * item Canopy stored with it (`cloud-hidden-context.ts`), never from text.
-   */
   readonly watcherFired?: ChatWatcherFiredInfo;
-  /**
-   * The agent that sent a user message for the owner, from the sender Canopy
-   * stored with it in Core or its MCP provenance row (REG-3118).
-   */
   readonly agentSent?: AgentSentInfo;
-  /**
-   * Core's per-turn namespace for this message. The JOIN KEY for reload
-   * parity: durable `tool.call`/`tool.result` rows carry the same `sourceKey`
-   * their turn's assistant message was written with, and that is the only
-   * evidence tying a persisted tool event to the bubble it belongs under.
-   */
   readonly sourceKey?: string;
-  /**
-   * Summarized reasoning core persisted for this turn (its `thinking` column,
-   * `{reasoningTextAvailable, reasoningText?}`). This is the RELOAD evidence
-   * for reasoning: `message.reasoning` deltas are live-only, so without this a
-   * reload would show a turn's tools but silently lose its thinking block.
-   * Absent when core declared none — never the empty string.
-   */
   readonly reasoningText?: string;
 }
 
-/**
- * One tool invocation, resolved for display.
- *
- * `toolCallId` is optional because core's own contract makes it so: an id-less
- * row is delivered verbatim and NEVER keyed (keying them would collapse every
- * id-less call onto one key and drop all but the first). Consumers must treat
- * an absent id as "cannot correlate", not as a shared identity.
- */
 export interface CloudCoreToolCall {
   readonly agentTask?: CloudAgentTask;
-  /**
-   * Every task a multi-receiver Codex spawn created, gathered by the history
-   * read. Singleton and Claude spawns carry `agentTask` alone.
-   */
   readonly agentTasks?: readonly CloudAgentTask[];
-  /** Agent task the frame belongs to; absent for the root agent (REG-3067). */
   readonly taskId?: string;
   readonly agentSpawn?: CloudAgentSpawn;
   readonly toolCallId?: string;
   readonly toolName: string;
-  /**
-   * Display-ready arguments. Core's `args` is free-form (a string, an object,
-   * or core's own `… [truncated]` clamp), and the shared part renderers read
-   * `data.input` as a STRING on one surface, so the resolution happens here
-   * rather than at each render site.
-   */
   readonly input: string;
-  /** Present on durable rows (the reload join key); absent on live frames. */
   readonly sourceKey?: string;
-  /** Codex collaboration metadata, read once from the call's arguments. */
   readonly codexCollab?: CloudCodexCollab;
 }
 
-/** The Codex collaboration tools, as the runner names them. */
 export const CLOUD_CODEX_COLLAB_TOOLS = [
   'spawnAgent',
   'wait',
@@ -186,14 +105,7 @@ export const CLOUD_CODEX_COLLAB_TOOLS = [
 ] as const;
 export type CloudCodexCollabTool = (typeof CLOUD_CODEX_COLLAB_TOOLS)[number];
 
-/**
- * One Codex collaboration call or result (REG-3075), normalized from the
- * runner's `tool.call.args` / `tool.result.result` JSON. Receiver thread ids
- * are native tree identities; receiver task ids are Core routing identities,
- * and the two are never interchanged.
- */
 export interface CloudCodexCollab {
-  /** Absent on a result that arrived without its tool name. */
   readonly tool?: CloudCodexCollabTool;
   readonly senderThreadId?: string;
   readonly receiverThreadIds: readonly string[];
@@ -206,107 +118,54 @@ export interface CloudCodexCollab {
   readonly receiverAgents?: Readonly<Record<string, CodexAgentReceiver>>;
 }
 
-/**
- * One tool event in a session's history, in the order core recorded it.
- * The unit both the live stream and the reload projection fold into parts.
- */
 export type CloudCoreToolActivity =
   | { readonly kind: 'call'; readonly call: CloudCoreToolCall }
   | { readonly kind: 'result'; readonly result: CloudCoreToolResult };
 
-/** One tool outcome, resolved for display. See {@link CloudCoreToolCall}. */
 export interface CloudCoreToolResult {
-  /** See {@link CloudCoreToolCall.taskId}. */
   readonly taskId?: string;
   readonly toolCallId?: string;
   readonly toolName?: string;
   readonly output: string;
-  /**
-   * Whether core reported the tool as failed. The harness wraps a failure as
-   * `result: {isError: true, errorText}` before clamping, so the flag and the
-   * message both come out of the payload rather than out of a status field.
-   */
   readonly isError: boolean;
   readonly sourceKey?: string;
-  /** See {@link CloudCoreToolCall.codexCollab}. */
   readonly codexCollab?: CloudCodexCollab;
 }
 
-/**
- * One durable CLIENT-visible session event row
- * (`GET agent-sessions/:id/events`). Unlike an SSE frame this carries core's
- * own `occurredAt`, which is why hydration reads this endpoint instead of
- * replaying the stream: an SSE frame has no source timestamp at all, and
- * browser arrival time is not one.
- */
 export interface CloudCoreSessionEvent {
-  /** See {@link CloudCoreToolCall.taskId}. */
   readonly taskId?: string;
   readonly seq: string;
   readonly type: string;
   readonly payload: unknown;
-  /**
-   * Core's observation time, epoch ms. ABSENT when core sent none or sent one
-   * that will not parse — never substituted, since a browser's arrival time is
-   * not when the tool ran, and this feed is read precisely because it is the
-   * one that knows.
-   */
   readonly occurredAtMs?: number;
 }
 
-/**
- * The notice a transcript shows where a worktree rebuild moved the chat onto
- * a fresh session (REG-3022 C3): the agent's runtime context did not carry
- * over. Shared by the v1 transcript (a harness warning) and v2 (a row).
- */
 export const CLOUD_WORKTREE_SESSION_REBUILT_NOTICE =
   "This worktree was rebuilt. The agent starts fresh from here and can't see the messages above.";
 
-/**
- * The notice a transcript shows when a session's notices failed to load (a
- * transient event-log read).
- */
 export const CLOUD_HISTORY_UNAVAILABLE_NOTICE =
   "Couldn't load session notices. Previous project files may be unavailable after continuation. Reload to try again.";
 
-/**
- * The notice before the oldest message a chat can still show when its
- * session chain was cut at its bound (REG-3022 C3).
- */
 export const CLOUD_HISTORY_TRUNCATED_NOTICE =
   "Older messages in this chat aren't available.";
 
-/**
- * The notice after an earlier session's messages whose tool details failed
- * to load (REG-3022 C3): a reload reads them again.
- */
 export const CLOUD_HISTORY_TOOLS_UNAVAILABLE_NOTICE =
   "Couldn't load tool details from before this worktree was rebuilt. Reload to try again.";
 
-/** A non-fatal client-visible warning emitted by an agent harness. */
 export interface CloudHarnessWarning {
   readonly warningCode: string;
   readonly warningMessage?: string;
   readonly warnings?: readonly string[];
   readonly filenames?: readonly string[];
-  /** The execution the warning concerns, when Core names one. */
   readonly sourceKey?: string;
 }
 
-/** The model a turn ran on, as core's snapshot names it. */
 export interface CloudCoreModelRef {
   readonly id: string;
   readonly label?: string;
-  /** Declared context window in tokens, when the snapshot carries one. */
   readonly contextWindow?: number;
 }
 
-/**
- * Token usage for one turn, flattened from core's nested AI-SDK shape. Every
- * field is optional and non-negative; a harness reports what it knows.
- * `contextTokens` is the last API call's input + cache read + cache write —
- * the current context size — and is absent for Codex.
- */
 export interface CloudCoreUsage {
   readonly inputTokens?: number;
   readonly outputTokens?: number;
@@ -318,12 +177,6 @@ export interface CloudCoreUsage {
   readonly contextWindow?: number;
 }
 
-/**
- * A client-visible harness lifecycle event (`harness.event`). Only the kinds
- * the chat surface renders are modelled; every other kind is classified as
- * `ignored` by the frame parser and skipped by the durable reader, so a new
- * harness event can never fail a turn.
- */
 export type CloudHarnessEvent =
   | {
       readonly kind: 'compaction';
@@ -339,27 +192,14 @@ export type CloudHarnessEvent =
       readonly sourceKey?: string;
     };
 
-/**
- * A failure inside an agent task (REG-3095): Core's CLIENT `harness.event`
- * of kind `task_error`, the child counterpart of a root `error` frame. It
- * never fails the root turn.
- */
 export interface CloudAgentTaskError {
   readonly taskId: string;
-  /** The task stream key, `<turnSourceKey>:task:<taskId>`. */
   readonly sourceKey?: string;
   readonly errorCode?: string;
   readonly message: string;
-  /** Core's time for a durable error; a live frame carries none. */
   readonly occurredAtMs?: number;
 }
 
-/**
- * Structured view of an agent-spawning tool call's arguments (Claude `Agent`
- * or `Task`, Codex `spawn_agent`). Derived here so no consumer re-parses the
- * display `input` string. Present only when the call is a spawn tool and its
- * arguments could be read as an object.
- */
 export interface CloudAgentSpawn {
   readonly subagentType: string | null;
   readonly description: string | null;
@@ -368,20 +208,11 @@ export interface CloudAgentSpawn {
   readonly model: string | null;
 }
 
-/**
- * One agent task (a subagent or a background shell), read from Agentic Core's
- * `AgentTaskRef` (REG-3067); the shared row shape (CAN-5976).
- */
 export type CloudAgentTask = AgentTaskRow;
 
-/**
- * Core's atomic one-message transcript projection used to prove a terminal
- * tail before retiring an archived chat from usage reconciliation.
- */
 export interface CloudCoreTerminalTranscriptTail {
   readonly messages: readonly CloudCoreMessage[];
   readonly terminalStable: boolean;
-  /** Core's immutable numeric message-sequence watermark, not a message id. */
   readonly messageWatermark: string;
 }
 
@@ -393,41 +224,20 @@ export interface CloudCoreArtifact {
   readonly label: string;
   readonly storageKind: 'inline' | 'blob';
   readonly sizeBytes?: number;
-  /** THE resolution of the free-form payload's name and content keys. */
   readonly file: { readonly name: string; readonly content?: string };
-  /**
-   * The payload verbatim, for the one thing the boundary cannot decide: an
-   * artifact whose payload holds no content-ish key at all is rendered as raw
-   * JSON by the Files tab. Consumers may serialize this; they must not probe it
-   * for a name or a body — that resolution is `file`, and only `file`.
-   */
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
-/** One of a context account's billing profiles, as the account saga reads it. */
 export interface CloudCoreBillingProfile {
   readonly externalId: string;
   readonly name: string;
 }
 
-/**
- * One of a context account's sandbox templates — the recipe every workspace
- * sandbox is cut from. Read by name, so `name` is as load-bearing as the id.
- */
 export interface CloudCoreSandboxTemplate {
   readonly externalId: string;
   readonly name: string;
 }
 
-/**
- * One repository a GitHub project source's installation lets Core create
- * projects from (`GET .../project-sources/{source}/github/repositories`).
- *
- * TWO identifiers that must never be confused: `externalId` is Core's own UUID
- * (the wire `id`, `GithubAppInstallationRepository.externalId`) and the ONLY
- * value the create-project route accepts; `githubRepositoryId` is GitHub's
- * numeric id as a decimal string, the stable identity to match against.
- */
 export interface CloudCoreProjectSourceRepository {
   readonly externalId: string;
   readonly githubRepositoryId: string;
@@ -436,22 +246,9 @@ export interface CloudCoreProjectSourceRepository {
   readonly name: string;
   readonly private: boolean;
   readonly defaultBranch: string | null;
-  /**
-   * Core's access status as read (`ACTIVE` or `REMOVED` today). Only
-   * `ACTIVE` is usable; any other value, including one Core adds later, is
-   * not, and never fails the listing.
-   */
   readonly accessStatus: string;
 }
 
-/**
- * A Core context-account project, as the repository-backed create returns it
- * (the same bare DTO for a 201 create and a 200 existing project).
- * `externalServiceSourceId` is the repository `fullName` Core keyed the project
- * on, so it can be stale after a GitHub rename; `githubRepositoryId` is the
- * stable id Core recorded in `nonSensitiveConfig`, or `null` when Core holds
- * none that is a canonical GitHub id (an identity check must then fail closed).
- */
 export interface CloudCoreProject {
   readonly externalId: string;
   readonly projectSourceId: string;
@@ -461,11 +258,6 @@ export interface CloudCoreProject {
   readonly githubRepositoryId: string | null;
 }
 
-/**
- * One setup or teardown command row Core stored on a template mount. `cwd` and
- * `timeoutMs` are `null` when Core stored none (absent `cwd` means the mount
- * root); `sortOrder` is Core's stored order (array index unless stated).
- */
 export interface CloudCoreSandboxTemplateCommand {
   readonly externalId: string;
   readonly sortOrder: number;
@@ -475,11 +267,6 @@ export interface CloudCoreSandboxTemplateCommand {
   readonly continueOnError: boolean;
 }
 
-/**
- * A template mount: one project checked out at `/vercel/sandbox/<subdirectoryName>`
- * (Core's `templateProjectDto`). `projectId` is the Core project id, `null` when
- * Core's row carried none, which a caller must refuse rather than adopt.
- */
 export interface CloudCoreSandboxTemplateMount {
   readonly externalId: string;
   readonly projectId: string | null;
@@ -491,26 +278,17 @@ export interface CloudCoreSandboxTemplateMount {
   readonly isEnabled: boolean;
 }
 
-/** A mount as the template detail read returns it: with both command lists. */
 export interface CloudCoreSandboxTemplateMountDetail extends CloudCoreSandboxTemplateMount {
   readonly setupCommands: readonly CloudCoreSandboxTemplateCommand[];
   readonly teardownCommands: readonly CloudCoreSandboxTemplateCommand[];
 }
 
-/** A file mounted into every sandbox cut from the template. */
 export interface CloudCoreSandboxTemplateFile {
   readonly externalId: string;
   readonly mountPath: string;
   readonly isEnabled: boolean;
 }
 
-/**
- * One sandbox template read by id (`GET .../sandbox-templates/{id}`): the only
- * Core read that carries every mount's command lists, so it is what an adopted
- * template is validated against. `envPlaintext` values stay `unknown` because
- * Core does not constrain them to strings. The account scope is the route's:
- * Core answers a template from another account with a 404, never a row.
- */
 export interface CloudCoreSandboxTemplateDetail {
   readonly externalId: string;
   readonly name: string;
@@ -523,71 +301,34 @@ export interface CloudCoreSandboxTemplateDetail {
   readonly files: readonly CloudCoreSandboxTemplateFile[];
 }
 
-/**
- * A context-account sandbox, as the workspace bind reads it back from a create.
- * `status` is carried for logging only: the create is answered 202 with the row
- * already persisted, so the id is usable long before the sandbox materializes.
- */
 export interface CloudCoreSandbox {
   readonly externalId: string;
   readonly name: string;
   readonly status: string;
 }
 
-/** One forwarded route on a live sandbox session (REG-2860 contract §3). */
 export interface CloudCoreSandboxRoute {
   readonly port: number;
   readonly url: string;
 }
 
-/**
- * A sandbox as the host-mode routes read projects it (REG-2860): the live
- * session's forwarded routes plus enough lifecycle to label them. Core reports
- * `routes` only while a sandbox session is live, so a stopped sandbox parses
- * to an empty list rather than an error; `expiresAt` is the current session's
- * deadline when Core states one.
- */
 export interface CloudCoreSandboxDetail {
   readonly externalId: string;
   readonly status: string;
-  /** Core's persisted port declaration, absent on older Core deployments. */
   readonly declaredPorts?: readonly number[];
   readonly routes: readonly CloudCoreSandboxRoute[];
   readonly expiresAt: string | null;
   readonly workspaceRuntime?: 'SHARED_AGENT';
   readonly workspaceMigratedTo?: string;
   readonly workspaceMigration?: WorkspaceMigrationProof;
-  /**
-   * Why the sandbox is `FAILED`, as Core states it (only while `FAILED`; a lost
-   * VM is `SANDBOX_RECOVERY_NEEDED`, sticky). `null` when Core states none,
-   * which includes every body from before worktree sandboxes.
-   */
   readonly errorCode: string | null;
   readonly errorMessage: string | null;
-  /**
-   * The provider generation Core last verified. A changed value alone is not a
-   * lost VM (a snapshot restore changes it); it is the pin a git mutation's
-   * `expectedGeneration` compares.
-   */
   readonly providerSessionId: string | null;
-  /** Checkout/setup state per mount; `[]` for a body that states none. */
   readonly projectMounts: readonly CloudCoreSandboxProjectMount[];
-  /** The sandbox's vCPUs and memory, when Core states them. */
   readonly vcpus?: number;
   readonly memoryMb?: number;
 }
 
-/**
- * One project mount of a sandbox, reduced to what readiness decisions read:
- * `status` (`READY`, `FAILED`, ...) and the mount's own failure
- * (`SANDBOX_CHECKOUT_MISSING`, `SANDBOX_SETUP_COMMAND_FAILED`,
- * `SANDBOX_PROJECT_SETUP_FAILED`, with the message tail). `externalId` is the
- * sandbox's own mount id, the one the git routes call `repoId`: Core resolves
- * a git `repoId` against it, never against the template project id a
- * checkout override names. `refreshPolicy` is `USER_OWNED` for a mount a
- * checkout override created (the mounts git operates on) and `TEMPLATE` for
- * one refreshed from its template; `null` when the body states none.
- */
 export interface CloudCoreSetupCommandResult {
   readonly success: boolean;
   readonly exitCode: number;
@@ -599,11 +340,9 @@ export interface CloudCoreSetupCommandResult {
 export interface CloudCoreSandboxProjectMount {
   readonly commandResults?: readonly CloudCoreSetupCommandResult[] | null;
   readonly setupRun?: CloudCoreProjectSetupRun | null;
-  /** Prior confirmed outcome for display, never a current invocation receipt. */
   readonly setupLastRun?: CloudCoreProjectSetupRun | null;
   readonly setupPending?: { readonly command: string } | null;
   readonly externalId: string;
-  /** `/vercel/sandbox/<subdirectory>`; absent on older Core. */
   readonly mountPath?: string;
   readonly status: string;
   readonly refreshPolicy: string | null;
@@ -611,11 +350,6 @@ export interface CloudCoreSandboxProjectMount {
   readonly errorMessage: string | null;
 }
 
-/**
- * The project mount of the repository checked out at `subdirectoryName`
- * (REG-3023): the one whose `mountPath` is `/vercel/sandbox/<subdirectoryName>`.
- * Null when none or several match, or Core states no `mountPath`.
- */
 export function mountForRepository(
   detail: Pick<CloudCoreSandboxDetail, 'projectMounts'>,
   subdirectoryName: string,
@@ -623,12 +357,10 @@ export function mountForRepository(
   return mountAtPath(detail, repositoryMountPath(subdirectoryName));
 }
 
-/** Where Core checks out the repository at `subdirectoryName`. */
 export function repositoryMountPath(subdirectoryName: string): string {
   return `/vercel/sandbox/${subdirectoryName}`;
 }
 
-/** The one project mount at exactly `mountPath`; null when none or several. */
 export function mountAtPath(
   detail: Pick<CloudCoreSandboxDetail, 'projectMounts'>,
   mountPath: string,
@@ -640,7 +372,6 @@ export function mountAtPath(
   return matches.length === 1 && only !== undefined ? only : null;
 }
 
-/** Setup executes as a generation-pinned command after checkout readiness. */
 export interface CloudCoreProjectSetupRun {
   readonly id: string;
   readonly key: string;
@@ -654,20 +385,13 @@ export interface CloudCoreProjectSetupRun {
   readonly timedOut: boolean;
   readonly canCancel: boolean;
   readonly cancelRequested: boolean;
-  /** Terminal status is not proof that a deferred child was stopped. */
   readonly terminationConfirmed: boolean;
-  /** A deterministic refusal before any child or concurrency lease existed. */
   readonly startError?: {
     readonly code: string;
     readonly message: string;
   };
 }
 
-/**
- * A sandbox command's lifecycle status, exactly Core's enum. `STARTING` is a
- * real in-flight state (a command is claimed `STARTING` before it runs), so a
- * poller treats `QUEUED`, `STARTING` and `RUNNING` as not yet settled.
- */
 export type CloudCoreSandboxCommandStatus =
   | 'QUEUED'
   | 'STARTING'
@@ -677,19 +401,12 @@ export type CloudCoreSandboxCommandStatus =
   | 'CANCELLED'
   | 'TIMED_OUT';
 
-/** What a sandbox command poll reads: identity, status and the exit code. */
 export interface CloudCoreSandboxCommand {
   readonly id: string;
   readonly status: CloudCoreSandboxCommandStatus;
-  /** `null` until the command exits (and for a cancel or timeout). */
   readonly exitCode: number | null;
 }
 
-/**
- * Core's answer to a sandbox teardown. `SKIPPED` means no mount declares
- * teardown commands, so nothing ran; `STARTED` carries the command to poll
- * (`GET sandboxes/:id/commands/:commandId`).
- */
 export type CloudCoreSandboxTeardown =
   | { readonly status: 'SKIPPED' }
   | {
@@ -697,29 +414,19 @@ export type CloudCoreSandboxTeardown =
       readonly command: { readonly id: string; readonly status: string };
     };
 
-/** Core's acknowledgement that a sandbox stop was accepted. */
 export interface CloudCoreSandboxStopRequested {
   readonly requested: true;
 }
 
-/**
- * A sandbox's archive fence (REG-3022). `DRAINING` while Core stops the
- * sandbox to end every writer; `HELD` once it is stopped. Only a call
- * carrying the fence id may wake it again, on a new provider generation.
- */
 export interface CloudCoreSandboxArchiveFence {
   readonly fenceId: string;
   readonly state: 'DRAINING' | 'HELD';
   readonly sandboxStatus: string;
-  /** The current provider generation; `null` while the sandbox is stopped. */
   readonly providerSessionId: string | null;
-  /** The generation the drain stopped. */
   readonly drainedProviderSessionId: string | null;
-  /** When to ask again while `DRAINING`. */
   readonly retryAfterMs: number | null;
 }
 
-/** Core's membership operation states (Add repository, Task 4). */
 export const CORE_SANDBOX_MEMBERSHIP_STATES = [
   'DRAINING',
   'MATERIALIZING',
@@ -733,50 +440,30 @@ export const CORE_SANDBOX_MEMBERSHIP_STATES = [
 export type CloudCoreSandboxMembershipState =
   (typeof CORE_SANDBOX_MEMBERSHIP_STATES)[number];
 
-/**
- * One fenced sandbox membership operation as Web reads it
- * (`…/sandboxes/:id/membership-operations/:opId`). Core never returns the
- * decision digests, the fence id or lease ids; the error message is dropped
- * at this boundary so it can never reach a response.
- */
 export interface CloudCoreSandboxMembershipOperation {
   readonly id: string;
   readonly sandboxId: string;
   readonly state: CloudCoreSandboxMembershipState;
   readonly additions: readonly {
-    /** Pre-generated; the project-mount id once finalized. */
     readonly mountId: string;
     readonly projectId: string;
     readonly mountPath: string;
     readonly checkoutBranch: string;
-    /** Set once verified. */
     readonly headSha: string | null;
   }[];
   readonly retryAfterMs: number | null;
   readonly error: { readonly code: string } | null;
 }
 
-/**
- * One repository of a session's worktree sandbox, sampled by `git/status`. One
- * broken mount is an `ERROR` entry and never fails the read.
- */
 export type CloudCoreGitRepositoryStatus =
   | {
       readonly state: 'OK';
-      /**
-       * The sandbox mount's `externalId` (`projectMounts[].externalId`; Web
-       * stores it as `coreRepoId`), never the template project id.
-       */
       readonly repoId: string;
-      /** `null` when HEAD is detached. */
       readonly branch: string | null;
-      /** `null` when HEAD is unborn. */
       readonly headSha: string | null;
       readonly upstream: string | null;
-      /** Against the local remote-tracking ref; `null` without an upstream. */
       readonly ahead: number | null;
       readonly behind: number | null;
-      /** True when any staged, unstaged or untracked entry exists. */
       readonly dirty: boolean;
     }
   | {
@@ -785,10 +472,8 @@ export type CloudCoreGitRepositoryStatus =
       readonly error: { readonly code: string; readonly message: string };
     };
 
-/** `git/status` of a session's worktree sandbox: a best-effort sample. */
 export interface CloudCoreGitStatus {
   readonly sandboxId: string;
-  /** The `providerSessionId` Core verified when it sampled. */
   readonly generation: string;
   readonly sampledAt: string;
   readonly repositories: readonly CloudCoreGitRepositoryStatus[];
@@ -806,49 +491,35 @@ export type CloudCoreGitChangedFileStatus =
 export interface CloudCoreGitChangedFile {
   readonly filePath: string;
   readonly status: CloudCoreGitChangedFileStatus;
-  /** `null` for a binary file and for truncated output. */
   readonly insertions: number | null;
   readonly deletions: number | null;
   readonly binary: boolean;
 }
 
-/** `git/changes` of one repository: the files sampled against `headSha`. */
 export interface CloudCoreGitChanges {
   readonly headSha: string;
   readonly truncated: boolean;
   readonly files: readonly CloudCoreGitChangedFile[];
 }
 
-/** Which range a git changes or diff read covers (agentic-core `scope`). */
 export type CloudCoreGitScope = 'uncommitted' | 'committed' | 'combined';
 
-/** One changed file with every field Core reports for it. */
 export interface CloudCoreGitChangeSetFile extends CloudCoreGitChangedFile {
-  /** The rename or copy source; `null` otherwise. */
   readonly previousPath: string | null;
-  /** `null` when Core omitted it (committed samples and truncated output). */
   readonly staged: boolean | null;
 }
 
-/**
- * `git/changes` of one repository with the sample's identity and range.
- * Fields an older Core omits read as `null` (unknown), never as a default.
- */
 export interface CloudCoreGitChangeSet {
-  /** The sandbox `providerSessionId` the sample was taken on. */
   readonly generation: string | null;
   readonly repoId: string | null;
   readonly scope: CloudCoreGitScope | null;
-  /** The branch the range was resolved against; `null` for `uncommitted`. */
   readonly base: string | null;
   readonly headSha: string;
   readonly mergeBaseSha: string | null;
-  /** The listing hit Core's 2,000,000-byte bound: files are missing. */
   readonly truncated: boolean;
   readonly files: readonly CloudCoreGitChangeSetFile[];
 }
 
-/** `git/diff` of one path: the patch, cut at 1,048,576 bytes when `truncated`. */
 export interface CloudCoreGitDiff {
   readonly generation: string | null;
   readonly repoId: string | null;
@@ -862,7 +533,6 @@ export interface CloudCoreGitDiff {
   readonly binary: boolean;
 }
 
-/** The mutations the session git facade issues, and so the types it reads back. */
 export type CloudCoreGitOperationType =
   | 'CHECKPOINT'
   | 'RESTORE_CHECKPOINT'
@@ -872,11 +542,6 @@ export type CloudCoreGitOperationType =
   | 'PULL'
   | 'FETCH';
 
-/**
- * A git operation's lifecycle status. `QUEUED`, `STARTING` and `RUNNING` are not
- * settled: the HTTP response ending is never evidence of failure, so the caller
- * polls to a terminal one.
- */
 export type CloudCoreGitOperationStatus =
   | 'QUEUED'
   | 'STARTING'
@@ -886,16 +551,13 @@ export type CloudCoreGitOperationStatus =
   | 'CANCELLED'
   | 'TIMED_OUT';
 
-/** `CHECKPOINT` and `RESTORE_CHECKPOINT` report the same checkpoint fields. */
 interface CloudCoreGitCheckpointFields {
   readonly checkpointSha: string;
   readonly ref: string;
   readonly headSha: string;
-  /** `null` when the checkpointed HEAD is detached. */
   readonly branch: string | null;
 }
 
-/** A succeeded operation's result, discriminated by `type`. */
 export type CloudCoreGitOperationResult =
   | { readonly type: 'FETCH'; readonly headSha: string | null }
   | ({ readonly type: 'CHECKPOINT' } & CloudCoreGitCheckpointFields)
@@ -929,11 +591,6 @@ export type CloudCoreGitOperationResult =
       readonly headSha: string;
     };
 
-/**
- * The only `error.details` keys read off the wire. Core keeps a few more
- * (`upstream_sha`, `where`); a caller that needs one adds it here, so nothing
- * unreviewed (remote output, paths) rides along on an operation error.
- */
 const CORE_GIT_OPERATION_ERROR_DETAIL_KEYS = [
   'remote_sha',
   'actual_checkpoint',
@@ -941,11 +598,6 @@ const CORE_GIT_OPERATION_ERROR_DETAIL_KEYS = [
   'actual_branch',
 ] as const;
 
-/**
- * Why the remote refused a push (`details.reason` of `GIT_PUSH_REJECTED` and
- * `GIT_CHECKPOINT_PUSH_REJECTED`). A Core without it, or a value outside this
- * list, reads as no reason.
- */
 export const CORE_GIT_PUSH_REJECTION_REASONS = [
   'workflow_permission',
   'non_fast_forward',
@@ -963,26 +615,18 @@ export type CloudCoreGitOperationErrorDetails = Readonly<
   > & { reason?: CoreGitPushRejectionReason }
 >;
 
-/**
- * A failed operation's error. `code` is a Core `GitOperationErrorCode` (or a
- * lease/lifecycle code stored on the receipt); it stays a string so a code Core
- * adds later is classified by the caller instead of failing the read.
- */
 export interface CloudCoreGitOperationError {
   readonly code: string;
   readonly message: string;
   readonly details: CloudCoreGitOperationErrorDetails;
 }
 
-/** `agent_session_git_operation`: the receipt of one git mutation. */
 export interface CloudCoreGitOperation {
   readonly id: string;
   readonly type: CloudCoreGitOperationType;
   readonly sandboxId: string;
-  /** The mount `externalId` the operation ran against. */
   readonly repoId: string;
   readonly status: CloudCoreGitOperationStatus;
-  /** Present exactly when `status` is `SUCCEEDED`. */
   readonly result: CloudCoreGitOperationResult | null;
   readonly error: CloudCoreGitOperationError | null;
 }
@@ -1008,7 +652,6 @@ export type CloudCoreSandboxUsageStatus =
   | 'FINALIZED'
   | 'UNAVAILABLE';
 
-/** One cumulative sandbox-usage row from Core's billing endpoint. */
 export interface CloudCoreSandboxUsage {
   readonly coreSandboxId: string;
   readonly status: string;
@@ -1018,35 +661,20 @@ export interface CloudCoreSandboxUsage {
   readonly runningDurationMs: bigint | null;
   readonly networkIngressBytes: bigint | null;
   readonly networkEgressBytes: bigint | null;
-  /** Original decimal string; settlement performs exact Decimal validation. */
   readonly costUsd: string | null;
 }
 
-/** A session as the straggler reconciler and chat bootstrap read it. */
 export interface CloudCoreSessionDetail {
   readonly id: string;
   readonly status: string;
-  /** Core serializes this only for persisted conversation v2 sessions. */
   readonly protocolVersion?: 2;
-  /** Core's current assistant source key, exposed verbatim as the turn id. */
   readonly activeTurnId?: string;
-  /**
-   * How many messages the session's embedded transcript holds (Core's
-   * session read carries it); absent when the body carries none. Every
-   * accepted message, a v2 turn's user message included, is one.
-   */
   readonly messageCount?: number;
-  /** The workflow run Core bound; absent when the body states none. */
   readonly workflowRunId?: string | null;
 }
 
 const CONVERSATION_TURN_SOURCE_KEY = /^conversation-turn:(.+):generation:\d+$/u;
 
-/**
- * The conversation turn an `activeTurnId` names. A conversation v2 session
- * reports its run source key, `conversation-turn:<turnId>:generation:<n>`;
- * other sessions report the turn id itself.
- */
 export function conversationTurnIdOf(activeTurnId: string): string {
   return CONVERSATION_TURN_SOURCE_KEY.exec(activeTurnId)?.[1] ?? activeTurnId;
 }
@@ -1075,11 +703,9 @@ export interface CoreSessionAttachment {
   readonly contentSha256: string;
   readonly storageKind: 'blob';
   readonly contentPath: string;
-  /** Absent from a Core that predates it (agentic-core #457). */
   readonly createdAt?: string;
 }
 
-/** One durable file exported from a cowork session. */
 export interface CloudCoreDeliverable {
   readonly deliverableId: string;
   readonly filename: string;
@@ -1090,66 +716,35 @@ export interface CloudCoreDeliverable {
   readonly contentPath: string;
 }
 
-/**
- * Core's `POST agent-sessions/:id/cancel` reply. Core answers 409
- * AGENT_SESSION_BUSY when it could not take the session terminal, so a 2xx here
- * always carries a terminal `status` — which is the only field this surface
- * reads, to log what the turn actually settled as.
- */
 export interface CloudCoreSessionCancellation {
   readonly agentSessionId: string;
   readonly status: string;
 }
 
-/** One SSE frame, already classified. `ignored`/`unparseable` are frames too. */
 export type CloudWireFrame =
   | {
       readonly type: 'message.start';
       readonly turnId?: string;
-      /** See {@link CloudCoreToolCall.taskId}. */
       readonly taskId?: string;
       readonly sourceKey?: string;
       readonly role: 'assistant' | 'other';
     }
   | {
       readonly type: 'message.delta';
-      /** See {@link CloudCoreToolCall.taskId}. */
       readonly taskId?: string;
       readonly sourceKey?: string;
       readonly textDelta: string;
     }
   | {
       readonly type: 'message.finish';
-      /** See {@link CloudCoreToolCall.taskId}. */
       readonly taskId?: string;
       readonly sourceKey?: string;
       readonly model?: CloudCoreModelRef;
-      /** The turn's token usage, when the harness reported it. */
       readonly usage?: CloudCoreUsage;
-      /** The turn's cost in USD, present only when core priced it. */
       readonly costUsd?: number;
-      /**
-       * The turn's authoritative assistant text, flattened from core's
-       * `finalMessage`. Present only when core sent a non-empty one; absent
-       * means "no terminal text", not "empty text", so a consumer keeps what it
-       * accumulated from deltas rather than blanking the bubble.
-       */
       readonly finalText?: string;
-      /**
-       * The turn's completed reasoning summary, read from core's terminal
-       * `thinking` object. A harness that emits no `message.reasoning` deltas
-       * (staging session `6e3b2f80`: six finished turns, zero reasoning
-       * frames) delivers its whole summary here, so this is the only live
-       * evidence a thinking block has. Absent means NO USABLE SUMMARY — core
-       * declared none, sent none, or sent one this boundary could not read.
-       */
       readonly reasoningText?: string;
-      /** Core's terminal disposition, including interrupted/cancelled turns. */
       readonly finishReason?: string;
-      /**
-       * A task message (REG-3095): the stored row's id and its ordered
-       * blocks. Read only on frames with a `taskId`.
-       */
       readonly messageId?: string;
       readonly contentBlocks?: readonly CloudCoreAssistantContentBlock[];
     }
@@ -1158,7 +753,6 @@ export type CloudWireFrame =
   | { readonly type: 'tool.result'; readonly result: CloudCoreToolResult }
   | {
       readonly type: 'message.reasoning';
-      /** See {@link CloudCoreToolCall.taskId}. */
       readonly taskId?: string;
       readonly sourceKey?: string;
       readonly reasoningDelta: string;
@@ -1187,16 +781,12 @@ export type CloudWireParseResult<T> =
   | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly issue: string };
 
-/** Dedupe/display stand-in for a frame core sent without a tool call id. */
 const UNKNOWN_TOOL_CALL_ID = 'unknown';
 
-/** Payload keys a model may have used for the artifact's path, in priority order. */
 const FILE_NAME_KEYS = ['filePath', 'filename', 'fileName'] as const;
 
-/** Payload keys a model may have used for the artifact's body, in priority order. */
 const CONTENT_KEYS = ['content', 'text', 'body', 'markdown'] as const;
 
-/** Last-resort naming keys before the artifact is named after its tool call. */
 const TITLE_KEYS = ['title', 'name'] as const;
 
 const payloadSchema = z.record(z.string(), z.unknown());
@@ -1208,19 +798,10 @@ const artifactSchema = z.object({
   kind: z.string().catch('artifact'),
   label: z.string().optional().catch(undefined),
   storageKind: z.string().catch('inline'),
-  // Core serializes byte sizes as strings (e.g. "139").
   sizeBytes: z.union([z.string(), z.number()]).optional().catch(undefined),
   payload: payloadSchema.optional().catch(undefined),
 });
 
-/**
- * The model a turn ran on, as core reports it.
- *
- * Core's `model` is a JSON snapshot (`{id, name, ...}`); this boundary used to
- * declare it as a string, so every value failed the schema and was dropped.
- * The id is what the picker needs, so read it out of either shape and keep
- * the display name when there is one.
- */
 const coreModelRefSchema = z
   .union([
     z.string(),
@@ -1248,7 +829,6 @@ function readModelRef(
   };
 }
 
-/** A usable token figure: a finite, non-negative number; anything else is absent. */
 function readTokenCount(value: number | null | undefined): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0
     ? value
@@ -1257,11 +837,6 @@ function readTokenCount(value: number | null | undefined): number | undefined {
 
 const tokenCountSchema = z.number().nullish().catch(null);
 
-/**
- * Core's per-turn usage in its AI-SDK nesting. Every leaf is tolerant and the
- * whole object is too, so a malformed usage reads as ABSENT: usage is display
- * metadata and must never turn an otherwise valid finish into a failed turn.
- */
 const usageSchema = z
   .object({
     inputTokens: tokenCountSchema,
@@ -1316,22 +891,16 @@ function readUsage(
   return present ? usage : undefined;
 }
 
-/** A message row's model reference as `parseCoreMessage` reads it (CAN-6509). */
 export function readCoreMessageModel(
   raw: unknown,
 ): CloudCoreModelRef | undefined {
   return readModelRef(coreModelRefSchema.parse(raw));
 }
 
-/** A message row's token usage as `parseCoreMessage` reads it (CAN-6509). */
 export function readCoreMessageUsage(raw: unknown): CloudCoreUsage | undefined {
   return readUsage(usageSchema.parse(raw));
 }
 
-/** Core's finish-frame cost: `{available: true, totalCostUsd}` or unavailable. */
-// Core sums per-step gateway costs into an exact decimal STRING; only the
-// legacy inline fallback still sends a number. Both must parse, or a summed
-// turn's cost silently vanishes from the usage meter.
 const finishCostSchema = z
   .object({
     available: z.boolean().nullish().catch(null),
@@ -1353,11 +922,6 @@ function readFinishCost(
   return readTokenCount(value);
 }
 
-/**
- * Core's reasoning summary, in the ONE schema covering both producers: the
- * persisted message column and the terminal `message.finish` frame carry the
- * same `{reasoningTextAvailable, reasoningText}` object.
- */
 const thinkingSchema = z
   .object({
     reasoningTextAvailable: z.boolean().nullish().catch(null),
@@ -1381,20 +945,6 @@ const assistantContentBlocksSchema = z
   .optional()
   .catch(undefined);
 
-/**
- * Resolve a reasoning summary to the text a thinking block should show.
- *
- * `reasoningTextAvailable: false` with text attached is core contradicting
- * itself; the flag is the declaration, so it wins. An empty string is not
- * reasoning either — it would hydrate an empty "Thinking" block a live turn
- * never showed.
- *
- * `undefined` therefore means "no usable summary", NOT "core declared none":
- * the schema's `.catch(null)` folds a missing, null, or unreadable `thinking`
- * into the same answer as an explicit declaration of none. The two are not
- * distinguishable here, and no caller needs them to be — both mean the turn
- * shows whatever reasoning it already had.
- */
 function readReasoningText(
   thinking: z.infer<typeof thinkingSchema>,
 ): string | undefined {
@@ -1406,8 +956,6 @@ function readReasoningText(
 }
 
 const messageSchema = z.object({
-  // The only hard requirement on the whole boundary: the ledger's idempotency
-  // key is derived from this id, so a message without one cannot be billed.
   id: z.string(),
   clientRequestId: z.string().min(1).optional().catch(undefined),
   seq: z.number().int().min(1).max(2_147_483_647).optional().catch(undefined),
@@ -1417,8 +965,6 @@ const messageSchema = z.object({
   costUsd: z.unknown(),
   incurredCostUsd: z.unknown(),
   copiedHistoricalCostUsd: z.unknown(),
-  // Core's column is JSON: a model snapshot, not an id. Read as a string too
-  // so an older row that stored one still resolves.
   model: coreModelRefSchema,
   usage: usageSchema,
   costBilledViaLlmProxy: z.boolean().catch(false),
@@ -1430,8 +976,6 @@ const messageSchema = z.object({
   taskId: z.string().nullish().catch(null),
   sourceKey: z.string().nullish().catch(null),
   turnId: z.string().nullish().catch(null),
-  // Core's `thinking` column. `reasoningTextAvailable` gates the text, and the
-  // text itself is a SUMMARY the harness emitted, never a raw chain of thought.
   thinking: thinkingSchema,
 });
 
@@ -1471,13 +1015,10 @@ const terminalTranscriptItemSchema = z.discriminatedUnion('@type', [
 const terminalTranscriptTailSchema = z
   .object({
     '@type': z.literal('agent_session_transcript_page'),
-    // Core applies limit=1 to message-bearing items. Event-only turns are
-    // independently projected and may make the total item count larger.
     items: z.array(terminalTranscriptItemSchema),
     messageWatermark: z.string().regex(/^(0|[1-9][0-9]*)$/),
     eventWatermark: z.string().regex(/^(0|[1-9][0-9]*)$/),
     previousCursor: z.string().nullable(),
-    // A cursor in this direction means Core did not return the newest tail.
     nextCursor: z.null(),
     terminalStable: z.boolean(),
     evidenceComplete: z.boolean(),
@@ -1521,8 +1062,6 @@ const sessionDetailSchema = z.object({
   status: z.string().catch(''),
   protocolVersion: z.literal(2).optional(),
   activeTurnId: z.string().min(1).nullish().catch(null),
-  // Read only as counts and presence (REG-3022 C2, R86); an unreadable
-  // value reads as absent, never as an empty transcript.
   messages: z.array(z.unknown()).optional().catch(undefined),
   workflowRunId: z.string().min(1).nullable().optional().catch(undefined),
 });
@@ -1583,8 +1122,6 @@ const missingCapabilityBlobsSchema = z.object({
 
 const billingProfileListSchema = z.array(
   z.object({
-    // Core's billing-profile DTO exposes the externalId as `id`, like every
-    // other context-account DTO.
     id: z.string(),
     name: z.string().catch(''),
   }),
@@ -1597,14 +1134,10 @@ const sandboxTemplateSchema = z.object({
 
 const sandboxTemplateListSchema = z.array(sandboxTemplateSchema);
 
-// Core's repository DTO (`repositoryDto`) carries no `@type`. `id` is Core's UUID
-// and is refused when it is not one, so GitHub's numeric id can never be parsed
-// into the slot the create-project route reads.
 const githubIdSchema = z.string().refine(isCanonicalGitHubId, {
   message: 'not a canonical GitHub id',
 });
 
-/** Bounds an access status kept as read; Core's own values are short enums. */
 const CORE_REPOSITORY_ACCESS_STATUS_MAX_LENGTH = 64;
 
 const projectSourceRepositorySchema = z.object({
@@ -1631,8 +1164,6 @@ const coreProjectSchema = z.object({
   }),
   externalServiceSourceId: z.string().min(1),
   name: z.string().nullable(),
-  // Free-form JSON: only the one identity key is read, and anything that is
-  // not a canonical GitHub id string reads as "no recorded identity".
   nonSensitiveConfig: z.unknown(),
 });
 
@@ -1659,8 +1190,6 @@ const templateMountSchema = z.object({
   isEnabled: z.boolean(),
 });
 
-// The detail read's mounts must state BOTH command lists: a row without them is
-// a list-shaped row, and "absent" must never be read as "no commands".
 const templateMountDetailSchema = templateMountSchema.extend({
   setupCommands: templateCommandListSchema,
   teardownCommands: templateCommandListSchema,
@@ -1696,17 +1225,6 @@ const sandboxRouteSchema = z.object({
   url: z.string().min(1),
 });
 
-// `routes`/`expiresAt` are session-scoped: Core omits them (or sends null)
-// while no sandbox session is live, so absence parses to the empty shape. A
-// WRONG-TYPED value is different — it fails the read (no `.catch`), so a Core
-// contract break surfaces as the warning state instead of masquerading as
-// "sandbox not running".
-//
-// The worktree fields follow the same split. `errorCode`/`errorMessage`/
-// `providerSessionId`/`projectMounts` are absent or null on a legacy body (they
-// parse to `null`/`[]`), but a present wrong-typed value fails the read, and so
-// does a mount that cannot be read: this is the readiness evidence, and a
-// dropped mount would read as "no failure".
 const sandboxProjectSetupRunSchema = z.object({
   id: z.string().uuid(),
   key: z.string().uuid(),
@@ -1783,14 +1301,10 @@ const sandboxDetailSchema = z.object({
   errorMessage: z.string().nullish(),
   providerSessionId: z.string().nullish(),
   projectMounts: z.array(sandboxProjectMountSchema).nullish(),
-  // The sandbox's size, as Core states it; absent from older bodies.
   vcpus: z.number().int().positive().nullish().catch(null),
   memoryMb: z.number().int().positive().nullish().catch(null),
 });
 
-// Strict, unlike `sandboxSchema`'s `.catch('')`: this list is read to decide
-// whether a sandbox of an exact name already exists, so an unreadable name must
-// fail the list rather than read as "no such sandbox" and mint a second one.
 const sandboxListSchema = z.array(
   z.object({
     id: z.string().min(1),
@@ -1897,7 +1411,6 @@ const gitChangedFileSchema = z.object({
 
 const gitScopeSchema = z.enum(['uncommitted', 'committed', 'combined']);
 
-/** The sample identity both `changes` and `diff` carry; older bodies omit it. */
 const gitSampleSchema = {
   generation: z.string().nullish(),
   repoId: z.string().nullish(),
@@ -1994,7 +1507,6 @@ const gitOperationSchema = z.object({
     .object({
       code: z.string().min(1),
       message: z.string(),
-      // Read by hand (allowlist), never validated as a whole: it is diagnostic.
       details: z.unknown().optional(),
     })
     .nullish(),
@@ -2072,12 +1584,10 @@ const agentTaskSchema = z.object({
   completedAt: nullableTextSchema,
 });
 
-/** A task row's text with credentials masked (CAN-9881); null when empty. */
 function maskedTaskText(value: string | null | undefined): string | null {
   return value ? redactToolCallInputText(value) : null;
 }
 
-/** The value when it is one of `values`, else undefined. Cast-free narrowing. */
 function oneOf<T extends string>(
   values: readonly T[],
   value: string | null,
@@ -2107,8 +1617,6 @@ export function parseCoreAgentTask(
       kind: oneOf(AGENT_TASK_KINDS, raw.kind ?? null) ?? 'unknown',
       harness: oneOf(AGENT_TASK_HARNESSES, raw.harness ?? null) ?? 'unknown',
       native: readAgentTaskNativeIds(raw.native),
-      // Core's copy of the spawn call's arguments, masked as the call's input
-      // is (CAN-9881), before the clamp so it cannot cut a token short.
       title: maskedTaskText(raw.title),
       description: maskedTaskText(raw.description),
       prompt:
@@ -2149,11 +1657,6 @@ export function parseCoreAgentTask(
   };
 }
 
-/**
- * A task row in its parsed JSON form (the parser moved to the shared
- * protocol, CAN-5976), with its title, description and prompt masked as
- * {@link parseCoreAgentTask} masks Core's (CAN-9901).
- */
 export function parseCloudAgentTaskDto(
   value: unknown,
 ): CloudAgentTask | undefined {
@@ -2179,14 +1682,8 @@ const finishFrameSchema = z.object({
   sourceKey: z.string().nullish().catch(null),
   finishReason: z.string().min(1).nullish().catch(null),
   model: coreModelRefSchema,
-  // The turn's token usage and price (REG-2943), read for the composer's
-  // context meter. Both tolerant: display metadata never fails the frame.
   usage: usageSchema,
   cost: finishCostSchema,
-  // The turn's final assistant message (an AI-SDK `ModelMessage`): `content` is
-  // a plain string or a parts array, the same shape a transcript message has.
-  // The runner delivers a recovered turn's whole reply here and nowhere else,
-  // so dropping it loses the answer.
   finalMessage: z
     .object({
       content: z.unknown(),
@@ -2194,11 +1691,7 @@ const finishFrameSchema = z.object({
     })
     .nullish()
     .catch(null),
-  // Set by Core on a stored task message (REG-3095).
   messageId: z.string().min(1).nullish().catch(null),
-  // The turn's completed reasoning summary. The same object core persists on
-  // the message row — read here because a harness that streams no
-  // `message.reasoning` deltas sends its reasoning ONLY on this frame.
   thinking: thinkingSchema,
 });
 
@@ -2208,34 +1701,13 @@ const errorFrameSchema = z.object({
   errorMessage: z.string().nullish().catch(null),
 });
 
-/**
- * Tool frames, in the ONE schema that covers both of core's producers: the SSE
- * stream narrows a tool event to `{toolName?, args|result, toolCallId?}`, while
- * the durable row persists the same fields plus the turn's `sourceKey`. Every
- * field is `.catch`-tolerant because a tool frame is display, not money — a
- * verbose tool that core clamped to a `… [truncated]` string must still render.
- *
- * A `tool.call` carries `args` and no `result`, and a `tool.result` the
- * reverse; neither carries `error`. That is fine and deliberate: `z.unknown()`
- * accepts an ABSENT key, so one schema reads both without either shape
- * failing. Do not "fix" these into `.optional()` — the pinned frames below
- * would catch it, but the churn keeps coming back.
- */
 const toolFrameSchema = z.object({
   taskId: z.string().nullish().catch(null),
   toolCallId: z.string().nullish().catch(null),
   toolName: z.string().nullish().catch(null),
-  // Persisted-only, and preferred when present: core's own poll path prefers
-  // the model-facing name so an external tool reads the same on the durable
-  // row as it does on the live frame (which only ever carries that name).
   modelToolName: z.string().nullish().catch(null),
   args: z.unknown(),
   result: z.unknown(),
-  // Persisted-only. Core's lifecycle reaper writes `status: 'aborted'` with an
-  // `error` when a session expires mid-call. The live contract drops both, so
-  // an aborted call reaches the browser as a result frame with NO result at
-  // all — reading them back here is the only way hydration can say what the
-  // stream could not.
   status: z.string().nullish().catch(null),
   error: z.unknown(),
   sourceKey: z.string().nullish().catch(null),
@@ -2244,7 +1716,6 @@ const toolFrameSchema = z.object({
 const reasoningFrameSchema = z.object({
   taskId: z.string().nullish().catch(null),
   sourceKey: z.string().nullish().catch(null),
-  // `delta` is core's own accepted alias for the same field.
   reasoningDelta: z.string().nullish().catch(null),
   delta: z.string().nullish().catch(null),
 });
@@ -2276,12 +1747,6 @@ const harnessEventSchema = z.object({
   status: z.unknown(),
 });
 
-/**
- * Read one `harness.event` payload into the kinds the chat surface renders.
- * `undefined` means "not for us": an unknown kind, an unreadable status, or a
- * payload that is not an object. Never a parse failure — the event is
- * informational and must not become a failed turn.
- */
 function readHarnessEvent(data: unknown): CloudHarnessEvent | undefined {
   const parsed = harnessEventSchema.safeParse(data);
   if (!parsed.success) return undefined;
@@ -2337,11 +1802,6 @@ const agentTaskErrorSchema = z.object({
   occurredAtMs: z.number().finite().nullish().catch(null),
 });
 
-/**
- * Read a `harness.event` payload of kind `task_error`. Undefined for every
- * other payload, including an unreadable task error, which then stays an
- * ignored harness event.
- */
 function readAgentTaskError(data: unknown): CloudAgentTaskError | undefined {
   const parsed = agentTaskErrorSchema.safeParse(data);
   if (!parsed.success) return undefined;
@@ -2377,13 +1837,6 @@ const sessionEventSchema = z.object({
   occurredAt: z.string().nullish().catch(null),
 });
 
-/**
- * Render one free-form tool value as the string the part renderers read.
- *
- * Core sends `args`/`result` as a string, a JSON-serializable object, or its
- * own truncated string; one shared surface reads `data.input` WITHOUT a
- * stringify fallback, so an object left unresolved renders as nothing at all.
- */
 function toolValueText(value: unknown): string {
   if (value === undefined || value === null) return '';
   if (typeof value === 'string') return value;
@@ -2394,27 +1847,9 @@ function toolValueText(value: unknown): string {
   }
 }
 
-/**
- * A clamped failure envelope, recognized by the only part of it that survives
- * truncation. Anchored, so it cannot match ordinary tool output that merely
- * mentions the words.
- *
- * Covers the two shapes whose failing key core writes FIRST: the harness
- * envelope (`{isError: true, …}`) and the runner convention (`{success: false,
- * …}`). A clamped failure that happened to serialize some other key first is
- * not recoverable from the preview — the flag is simply gone by then.
- */
 const CLAMPED_FAILURE_ENVELOPE =
   /^\{\s*"(?:isError"\s*:\s*true|success"\s*:\s*false)\b/;
 
-/**
- * Whether a tool result body reports failure, using CORE'S OWN predicate
- * (`transcriptToolResultBodyFailed`). Copied deliberately rather than narrowed
- * to one case: core's runner tools signal failure in-band and inconsistently —
- * `success: false` here, `status: 'failed'` there, a populated `error`
- * elsewhere — so matching only the shape in front of you leaves the next tool
- * rendering its failure as a success.
- */
 function toolResultBodyFailed(result: Record<string, unknown>): boolean {
   return (
     result.status === 'failed' ||
@@ -2424,7 +1859,6 @@ function toolResultBodyFailed(result: Record<string, unknown>): boolean {
   );
 }
 
-/** The most useful human-readable text on a failing result body. */
 function failureText(body: Record<string, unknown>): string | undefined {
   const direct = firstString(body, ['errorText', 'stderr', 'message']);
   if (direct !== undefined) return direct;
@@ -2435,10 +1869,6 @@ function failureText(body: Record<string, unknown>): string | undefined {
     : undefined;
 }
 
-/**
- * A command's own output, from the runner's command result body
- * (`{exitCode, output, status}`, the Codex `bash` tool of REG-3080).
- */
 function commandOutput(body: Record<string, unknown>): string | undefined {
   return typeof body.output === 'string' &&
     (typeof body.exitCode === 'number' || body.exitCode === null)
@@ -2446,28 +1876,11 @@ function commandOutput(body: Record<string, unknown>): string | undefined {
     : undefined;
 }
 
-/**
- * Split a tool result into its failure flag and its display text.
- *
- * The harness wraps a failed tool as `{isError: true, errorText}` BEFORE core
- * clamps the value, so the flag lives inside the payload; reading it back out
- * is what lets the renderer draw the error card instead of a success card.
- *
- * Past core's size ceiling that object is replaced by a truncated JSON STRING
- * (core's own contract: "either the original value shape or a string preview"),
- * which is why the string branch has to look for the envelope too. A tool that
- * failed with more output than the ceiling — a stack trace, a compiler dump —
- * would otherwise arrive with no readable flag at all and render as a SUCCESS.
- * The clamped text is kept verbatim rather than unwrapped: re-parsing a JSON
- * string cut mid-escape invents more risk than the surrounding braces cost.
- */
 function resolveToolOutput(value: unknown): {
   output: string;
   isError: boolean;
 } {
   if (isRecord(value)) {
-    // The body that reports the failure: this result, or the one core nests a
-    // level in — the same two places core's own detector looks.
     const failed = toolResultBodyFailed(value)
       ? value
       : value.isError === true
@@ -2495,7 +1908,6 @@ function toolNameOf(raw: z.infer<typeof toolFrameSchema>): string | undefined {
   return raw.modelToolName ?? raw.toolName ?? undefined;
 }
 
-/** Tools that spawn an agent task. Exact, case-sensitive names. */
 const AGENT_SPAWN_TOOL_NAMES: ReadonlySet<string> = new Set([
   'Agent',
   'Task',
@@ -2507,9 +1919,7 @@ export function isAgentSpawnToolName(toolName: string): boolean {
   return AGENT_SPAWN_TOOL_NAMES.has(toolName);
 }
 
-/** The agent task fold's own bound on tasks; receiver lists share it. */
 const CODEX_COLLAB_MAX_ENTRIES = 256;
-/** The runner's bound on one native identity or configuration string. */
 const CODEX_COLLAB_TEXT_MAX_CHARS = 256;
 const CODEX_RECEIVER_FIELDS = [
   'nickname',
@@ -2594,8 +2004,6 @@ function codexCollabOf(
   record: Record<string, unknown>,
 ): CloudCodexCollab {
   const senderThreadId = codexText(record.senderThreadId);
-  // Masked here, the one constructor, since the fold merges a result's
-  // prompt into the spawn card as well as the call's (CAN-9881).
   const prompt =
     typeof record.prompt === 'string' && record.prompt.length > 0
       ? redactToolCallInputText(record.prompt).slice(
@@ -2621,19 +2029,10 @@ function codexCollabOf(
   };
 }
 
-/**
- * The Codex collaboration a tool call's arguments or a result's value
- * describe. A spawn needs only readable arguments, since the runner sends its
- * receivers with the result. A follow-up needs a recognized tool and a
- * receiver list, so a generic tool that happens to share a name stays a tool.
- * A result without a tool name qualifies when it carries a receiver list and
- * a status or state map. Malformed optional metadata is dropped field by field.
- */
 function readCodexCollab(
   toolName: string | undefined,
   value: unknown,
 ): CloudCodexCollab | undefined {
-  // The name first: an input is text now, and parsing every tool's is waste.
   const tool = codexCollabTool(toolName);
   if (toolName !== undefined && tool === undefined) return undefined;
   const record = spawnArgs(value);
@@ -2649,7 +2048,6 @@ function readCodexCollab(
   return codexCollabOf(tool, record);
 }
 
-/** The collaboration a spawn part's display input or output describes. */
 export function readCodexCollabEvidence(
   toolName: string | undefined,
   value: unknown,
@@ -2657,10 +2055,6 @@ export function readCodexCollabEvidence(
   return readCodexCollab(toolName, value);
 }
 
-/**
- * Validate a normalized {@link CloudCodexCollab} that crossed a BFF hop.
- * Invalid metadata yields undefined; the caller keeps the rest of the event.
- */
 export function parseCloudCodexCollabDto(
   value: unknown,
 ): CloudCodexCollab | undefined {
@@ -2678,7 +2072,6 @@ export function parseCloudCodexCollabDto(
   return codexCollabOf(tool, value);
 }
 
-/** Every valid task of a BFF `agentTasks` list, bounded like the fold. */
 export function parseCloudAgentTaskDtoList(
   value: unknown,
 ): readonly CloudAgentTask[] | undefined {
@@ -2744,11 +2137,6 @@ export function agentTaskSpawnKey(
   return `${scope}\u0000${toolCallId}`;
 }
 
-/**
- * The turn-scoped spawn keys a task answers to: its spawn turn and, for a
- * nested task, its parent's task stream in that turn, where the nested spawn
- * call is made.
- */
 export function agentTaskTurnSpawnKeys(
   task: Pick<
     CloudAgentTask,
@@ -2784,12 +2172,6 @@ export function agentTaskTurnIdentity(
   );
 }
 
-/**
- * Every cloud tool call the web reads is built here, so this is where its
- * input is masked (CAN-9881), with desktop's rule (CAN-9834): the stored
- * transcript, the live reply and the subagent rows all read `input`, and the
- * spawn fields are read from the masked text, never from raw `args`.
- */
 function toToolCall(raw: z.infer<typeof toolFrameSchema>): CloudCoreToolCall {
   const toolName = toolNameOf(raw) ?? 'tool';
   const input = redactToolCallInput(toolValueText(raw.args));
@@ -2797,8 +2179,6 @@ function toToolCall(raw: z.infer<typeof toolFrameSchema>): CloudCoreToolCall {
   const codexCollab = readCodexCollab(toolNameOf(raw), input);
   return {
     ...(raw.toolCallId ? { toolCallId: raw.toolCallId } : {}),
-    // An unnamed tool still renders; the shared card falls back to this label
-    // rather than dropping a call the model actually made.
     toolName,
     input,
     ...(raw.sourceKey ? { sourceKey: raw.sourceKey } : {}),
@@ -2812,9 +2192,6 @@ function toToolResult(
   raw: z.infer<typeof toolFrameSchema>,
 ): CloudCoreToolResult {
   const resolved = resolveToolOutput(raw.result);
-  // A durable abort row carries its failure OUTSIDE `result`; prefer it, since
-  // `result` is absent entirely on that row and would otherwise read as a
-  // successful tool that returned nothing.
   const aborted = typeof raw.status === 'string' && raw.status !== 'succeeded';
   const errorText =
     raw.error === undefined ? undefined : toolValueText(raw.error);
@@ -2888,10 +2265,6 @@ const sessionPathMutationResultSchema = z.object({
   createdParentPaths: z.array(z.string()).optional(),
 });
 
-/**
- * One page of Core's live sandbox file search (REG-3122,
- * `POST .../files/search`), the canonical `worker.filesystem.search` walk.
- */
 export interface CoreSessionFileSearchRequest {
   readonly root: string;
   readonly excludeRoots?: readonly string[];
@@ -2919,7 +2292,6 @@ export interface CoreSessionFileSearchPage {
   readonly truncated: boolean;
 }
 
-// No per-match refinement: a page holds up to 25,000 matches.
 const sessionFileSearchPageSchema = z.object({
   matches: z.array(
     z.object({
@@ -2991,7 +2363,6 @@ export function parseCoreSessionPathMutationResult(
     : { ok: false, issue: issueOf(parsed.error) };
 }
 
-/** First non-empty string among `keys` — the free-form payload probe, contained. */
 function firstString(
   source: Readonly<Record<string, unknown>>,
   keys: readonly string[],
@@ -3029,11 +2400,7 @@ function toArtifact(raw: z.infer<typeof artifactSchema>): CloudCoreArtifact {
     toolCallId: raw.toolCallId,
     artifactIndex: raw.artifactIndex,
     kind: raw.kind,
-    // An unlabelled artifact is labelled by its own file name, so display code
-    // never has to re-derive a fallback.
     label: raw.label ?? name,
-    // Only `blob` changes how content is fetched; every other storage kind
-    // (including core's `external`) reads inline-or-nothing.
     storageKind: raw.storageKind === 'blob' ? 'blob' : 'inline',
     sizeBytes: Number.isFinite(size) ? size : undefined,
     file: { name, content },
@@ -3055,24 +2422,12 @@ function flattenContent(content: unknown): string {
   return texts.join('\n\n');
 }
 
-/**
- * Classify a message's cost. Anything this cannot turn into money is reported
- * rather than guessed at: `invalid` is a value core sent that is unusable
- * (unparseable, or negative, which a gateway cost never legitimately is), and
- * the caller is expected to make noise about it — silently skipping it is
- * revenue destroyed with no trace.
- *
- * The BILLABLE value is the original string, never the parsed float, so the
- * Decimal conversion downstream stays exact.
- */
 export function classifyCost(
   role: CloudCoreMessage['role'],
   costUsd: unknown,
   incurredCostUsd: unknown,
   copiedHistoricalCostUsd: unknown,
 ): CloudCoreCost {
-  // Copied history is display-only and never billable in the destination
-  // session. For split rows, incurred cost is the billable source of truth.
   if (
     copiedHistoricalCostUsd !== null &&
     copiedHistoricalCostUsd !== undefined
@@ -3100,12 +2455,6 @@ const CONTEXT_ATTACHMENT_KINDS: ReadonlySet<unknown> = new Set([
   'user-file',
 ]);
 
-/**
- * A user message's attachments, portable fields only (never a path or a hosted
- * source). Core's message DTO carries them in `attachments`; its conversation
- * snapshot only in the blob-stored `user-image` and `user-file` items of
- * `additionalContext`, from which that DTO derives them.
- */
 export function coreUserMessageAttachments(
   attachments: unknown,
   additionalContext: unknown,
@@ -3153,7 +2502,6 @@ export function parseCoreMessage(
       : undefined;
   const agentSent =
     raw.role === 'USER' ? agentSentFromCoreSender(raw.sender) : undefined;
-  // A subagent's USER text is the parent agent's (CAN-9901).
   const masked = maskCoreTaskUserMessage(raw, { inTask: false });
   return {
     ok: true,
@@ -3193,29 +2541,12 @@ export function parseCoreMessage(
   };
 }
 
-/**
- * Parse one durable CLIENT event page (`GET agent-sessions/:id/events`).
- *
- * Per-entry tolerant, unlike the money-carrying lists above: this feed is
- * display evidence for reload, so one unreadable row must not blank a whole
- * transcript's tools. A row keeps its place even when core sent no usable
- * `occurredAt` — it simply carries no source time.
- *
- * The page therefore reports what core SENT (`pageSize`, `lastSeq`) alongside
- * what could be read. Both exist because the caller walks this endpoint by
- * cursor: deciding "was that the last page?" from the readable rows would let
- * one skipped row end the walk, and taking the next cursor from the last
- * readable row would re-read every unreadable row after it forever.
- */
 export interface CloudCoreSessionEventPage {
   readonly events: readonly CloudCoreSessionEvent[];
-  /** Rows core returned, counted BEFORE any was skipped as unreadable. */
   readonly pageSize: number;
-  /** `seq` of core's last row, readable or not; absent if even that was not. */
   readonly lastSeq?: string;
 }
 
-/** A row's `seq`, read on its own — the cursor survives an unreadable row. */
 function rowSeq(item: unknown): string | undefined {
   if (!isRecord(item)) return undefined;
   const seq = item.seq;
@@ -3251,8 +2582,6 @@ export function parseCoreSessionEvents(
       ...(Number.isFinite(occurredAtMs) ? { occurredAtMs } : {}),
     });
   }
-  // Walk backwards: the cursor must come from core's LAST row even when that
-  // row is the one this parser could not read.
   let lastSeq: string | undefined;
   for (let index = items.length - 1; index >= 0 && !lastSeq; index -= 1) {
     lastSeq = rowSeq(items[index]);
@@ -3267,7 +2596,6 @@ export function parseCoreSessionEvents(
   };
 }
 
-/** Strict whole-response parser for Core's atomic terminal-tail contract. */
 export function parseCoreTerminalTranscriptTail(
   data: unknown,
 ): CloudWireParseResult<CloudCoreTerminalTranscriptTail> {
@@ -3312,11 +2640,6 @@ export function parseCoreTerminalTranscriptTail(
   };
 }
 
-/**
- * Resolve a durable `tool.call` / `tool.result` row's payload. Returns
- * `undefined` for every other event type, so a caller can walk a mixed page
- * without re-deriving the type test.
- */
 export function coreSessionEventToolActivity(
   event: CloudCoreSessionEvent,
 ): CloudCoreToolActivity | undefined {
@@ -3336,7 +2659,6 @@ export function coreSessionEventToolActivity(
     : { kind: 'result', result: { ...activity.result, taskId: rowTaskId } };
 }
 
-/** Resolve one durable harness warning without special-casing its code. */
 export function coreSessionEventHarnessWarning(
   event: CloudCoreSessionEvent,
 ): CloudHarnessWarning | undefined {
@@ -3357,11 +2679,6 @@ export function coreSessionEventTaskError(
   });
 }
 
-/**
- * A durable task message (REG-3095) as the message row Core stored for it:
- * a `message.finish` event with a `taskId`, a `messageId` and blocks. A task
- * message carries no cost of its own; it is never billed from here.
- */
 export function coreSessionEventTaskMessage(
   event: CloudCoreSessionEvent,
 ): CloudCoreMessage | undefined {
@@ -3393,7 +2710,6 @@ export function coreSessionEventTaskMessage(
   };
 }
 
-/** Resolve one durable harness event the chat renders; other kinds are skipped. */
 export function coreSessionEventHarnessEvent(
   event: CloudCoreSessionEvent,
 ): CloudHarnessEvent | undefined {
@@ -3487,7 +2803,6 @@ export function parseCoreSessionCancellation(
   };
 }
 
-/** Strict parser for Core's content-addressed blob diff response. */
 export function parseCoreMissingCapabilityBlobs(
   data: unknown,
 ): CloudWireParseResult<readonly string[]> {
@@ -3496,13 +2811,6 @@ export function parseCoreMissingCapabilityBlobs(
   return { ok: true, value: parsed.data.missing };
 }
 
-/**
- * Parse a context account's billing-profile list.
- *
- * Whole-list, not per-entry tolerant: the list is read to decide whether this
- * account already HAS its cloud billing profile, so an entry dropped as
- * unreadable would read as "no profile yet" and buy a second one.
- */
 export function parseCoreBillingProfiles(
   data: unknown,
 ): CloudWireParseResult<readonly CloudCoreBillingProfile[]> {
@@ -3517,14 +2825,6 @@ export function parseCoreBillingProfiles(
   };
 }
 
-/**
- * Parse a context account's sandbox-template list.
- *
- * Whole-list, not per-entry tolerant — the same reason as the billing profiles
- * above: the list is read to decide whether this account already HAS its cloud
- * template, so an entry dropped as unreadable would read as "no template yet"
- * and create a second one under a name Core will not let it keep.
- */
 export function parseCoreSandboxTemplates(
   data: unknown,
 ): CloudWireParseResult<readonly CloudCoreSandboxTemplate[]> {
@@ -3539,7 +2839,6 @@ export function parseCoreSandboxTemplates(
   };
 }
 
-/** Strict whole-list parser for Core's cumulative sandbox-usage contract. */
 export function parseCoreSandboxUsageList(
   data: unknown,
 ): CloudWireParseResult<readonly CloudCoreSandboxUsage[]> {
@@ -3572,13 +2871,6 @@ export function parseCoreSandboxTemplate(
   };
 }
 
-/**
- * Parse a project source's repository listing (a BARE array, no envelope).
- *
- * Whole-list, not per-entry tolerant: the list is searched by GitHub id to
- * decide whether a repository is granted, so an entry dropped as unreadable
- * would read as "not granted" and send the caller to the wrong recovery.
- */
 export function parseCoreProjectSourceRepositories(
   data: unknown,
 ): CloudWireParseResult<readonly CloudCoreProjectSourceRepository[]> {
@@ -3605,7 +2897,6 @@ function recordedGithubRepositoryId(config: unknown): string | null {
   return isCanonicalGitHubId(recorded) ? recorded : null;
 }
 
-/** Parse the bare project DTO a repository-backed create answers (200 or 201). */
 export function parseCoreProject(
   data: unknown,
 ): CloudWireParseResult<CloudCoreProject> {
@@ -3654,10 +2945,6 @@ function toTemplateMount(
   };
 }
 
-/**
- * Parse the command rows a setup/teardown replacement answers with, whole-list.
- * An empty array is a real answer (the cleared set), not a missing one.
- */
 export function parseCoreSandboxTemplateCommands(
   data: unknown,
 ): CloudWireParseResult<readonly CloudCoreSandboxTemplateCommand[]> {
@@ -3666,11 +2953,6 @@ export function parseCoreSandboxTemplateCommands(
   return { ok: true, value: parsed.data.map(toTemplateCommand) };
 }
 
-/**
- * Parse the mount a template-project create answers with. Command arrays the
- * response may also carry are ignored: a fresh mount has none, and the detail
- * read is the only source a caller verifies commands against.
- */
 export function parseCoreSandboxTemplateMount(
   data: unknown,
 ): CloudWireParseResult<CloudCoreSandboxTemplateMount> {
@@ -3679,13 +2961,6 @@ export function parseCoreSandboxTemplateMount(
   return { ok: true, value: toTemplateMount(parsed.data) };
 }
 
-/**
- * Parse one sandbox template read by id, mounts and command lists included.
- *
- * Strict where adoption depends on it: `projects`, `files` and both command
- * lists of every mount must be present, so a list-shaped row (which omits the
- * command arrays) fails the read instead of passing as "an empty template".
- */
 export function parseCoreSandboxTemplateDetail(
   data: unknown,
 ): CloudWireParseResult<CloudCoreSandboxTemplateDetail> {
@@ -3731,13 +3006,6 @@ export function parseCoreSandbox(
   };
 }
 
-/**
- * Parse a sandbox read for the host-mode routes surface (REG-2860).
- *
- * Per-entry tolerant on `routes`, like artifacts: a route is a display
- * concern, so one unreadable entry is dropped and the rest still render. A
- * malformed top-level body still fails the read.
- */
 export function parseCoreSandboxDetail(
   data: unknown,
 ): CloudWireParseResult<CloudCoreSandboxDetail> {
@@ -3796,7 +3064,6 @@ export function parseCoreSandboxDetail(
   };
 }
 
-/** Parse `GET sandboxes`: Core's list is a bare JSON array of sandboxes. */
 export function parseCoreSandboxList(
   data: unknown,
 ): CloudWireParseResult<readonly CloudCoreSandbox[]> {
@@ -3812,10 +3079,6 @@ export function parseCoreSandboxList(
   };
 }
 
-/**
- * Parse the 202 body of `POST sandboxes/:id/stop`. The `@type` is the whole
- * acknowledgement, so a 2xx body without it is not reported as a stop request.
- */
 export function parseCoreSandboxStopRequested(
   data: unknown,
 ): CloudWireParseResult<CloudCoreSandboxStopRequested> {
@@ -3824,7 +3087,6 @@ export function parseCoreSandboxStopRequested(
   return { ok: true, value: { requested: true } };
 }
 
-/** Parse `POST sandboxes/:id/teardown`: `SKIPPED`, or `STARTED` with a command. */
 export function parseCoreSandboxTeardown(
   data: unknown,
 ): CloudWireParseResult<CloudCoreSandboxTeardown> {
@@ -3845,10 +3107,6 @@ export function parseCoreSandboxTeardown(
   };
 }
 
-/**
- * Parse a sandbox archive fence (`POST`/`GET sandboxes/:id/archive-fence`).
- * A body for another fence than the one asked for is unreadable.
- */
 export function parseCoreSandboxArchiveFence(
   data: unknown,
   expectedFenceId: string,
@@ -3871,10 +3129,6 @@ export function parseCoreSandboxArchiveFence(
   };
 }
 
-/**
- * Parse a membership operation, which must be the one asked for (`expected`
- * names the sandbox, and the operation once its id is known).
- */
 export function parseCoreSandboxMembershipOperation(
   data: unknown,
   expected: { readonly sandboxId: string; readonly operationId?: string },
@@ -3904,7 +3158,6 @@ export function parseCoreSandboxMembershipOperation(
   };
 }
 
-/** Parse `GET sandboxes/:id/commands/:commandId` to the fields a poller reads. */
 export function parseCoreSandboxCommand(
   data: unknown,
 ): CloudWireParseResult<CloudCoreSandboxCommand> {
@@ -3920,10 +3173,6 @@ export function parseCoreSandboxCommand(
   };
 }
 
-/**
- * Parse `GET agent-sessions/:id/git/status`. Whole-sample strict: an entry
- * dropped as unreadable would read as a repository that was never sampled.
- */
 export function parseCoreGitStatus(
   data: unknown,
 ): CloudWireParseResult<CloudCoreGitStatus> {
@@ -3961,7 +3210,6 @@ export function parseCoreGitStatus(
   };
 }
 
-/** Parse `GET agent-sessions/:id/git/changes` to the head and the changed files. */
 export function parseCoreGitChanges(
   data: unknown,
 ): CloudWireParseResult<CloudCoreGitChanges> {
@@ -3997,10 +3245,6 @@ function gitSampleOf(sample: GitSample): Omit<CloudCoreGitChangeSet, 'files'> {
   };
 }
 
-/**
- * Parse `GET agent-sessions/:id/git/changes` for any scope, keeping the
- * sample's identity, its range and every file field.
- */
 export function parseCoreGitChangeSet(
   data: unknown,
 ): CloudWireParseResult<CloudCoreGitChangeSet> {
@@ -4011,22 +3255,19 @@ export function parseCoreGitChangeSet(
     ok: true,
     value: {
       ...gitSampleOf(sample),
-      files: files.map(
-        (file): CloudCoreGitChangeSetFile => ({
-          filePath: file.filePath,
-          status: file.status,
-          previousPath: file.previousPath ?? null,
-          staged: file.staged ?? null,
-          insertions: file.insertions ?? null,
-          deletions: file.deletions ?? null,
-          binary: file.binary ?? false,
-        }),
-      ),
+      files: files.map((file): CloudCoreGitChangeSetFile => ({
+        filePath: file.filePath,
+        status: file.status,
+        previousPath: file.previousPath ?? null,
+        staged: file.staged ?? null,
+        insertions: file.insertions ?? null,
+        deletions: file.deletions ?? null,
+        binary: file.binary ?? false,
+      })),
     },
   };
 }
 
-/** Parse `GET agent-sessions/:id/git/diff`: one path's patch and its bounds. */
 export function parseCoreGitDiff(
   data: unknown,
 ): CloudWireParseResult<CloudCoreGitDiff> {
@@ -4036,7 +3277,6 @@ export function parseCoreGitDiff(
   return { ok: true, value: { ...gitSampleOf(sample), path, patch, binary } };
 }
 
-/** Keep only the allowlisted string entries of an error's `details`. */
 function readGitOperationErrorDetails(
   details: unknown,
 ): CloudCoreGitOperationErrorDetails {
@@ -4059,14 +3299,6 @@ function readGitOperationErrorDetails(
   return reason === undefined ? kept : { ...kept, reason };
 }
 
-/**
- * Parse an `agent_session_git_operation` (a mutation's answer, or a poll).
- *
- * The invariants Core documents are enforced rather than trusted, because a
- * caller acts on them without re-checking: `result` is present exactly when the
- * operation `SUCCEEDED`, and its `type` is the operation's own. A body that
- * breaks either is a contract violation, never a result of the wrong shape.
- */
 export function parseCoreGitOperation(
   data: unknown,
 ): CloudWireParseResult<CloudCoreGitOperation> {
@@ -4110,13 +3342,6 @@ export function parseCoreGitOperation(
   };
 }
 
-/**
- * Classify one SSE frame. Total by construction: an event this surface does not
- * handle becomes `ignored`, and data it cannot read becomes `unparseable` — the
- * caller decides what to do with either, but neither can vanish.
- *
- * `data` is whatever `JSON.parse` produced (pass `undefined` when it threw).
- */
 export function parseWireFrame(event: string, data: unknown): CloudWireFrame {
   switch (event) {
     case 'message.start': {
@@ -4187,8 +3412,6 @@ export function parseWireFrame(event: string, data: unknown): CloudWireFrame {
       if (usage) frame.usage = usage;
       const costUsd = readFinishCost(parsed.data.cost);
       if (costUsd !== undefined) frame.costUsd = costUsd;
-      // Only a non-empty flattening is carried: a content array holding no text
-      // part flattens to '', and that must not read as "the answer is empty".
       const finalText = parsed.data.finalMessage
         ? flattenContent(parsed.data.finalMessage.content)
         : '';
@@ -4270,9 +3493,6 @@ export function parseWireFrame(event: string, data: unknown): CloudWireFrame {
     }
 
     case 'harness.event': {
-      // Informational, never fatal: a kind the surface does not render (or a
-      // payload it cannot read) is classified as ignored, not unparseable, so
-      // a new harness event can never fail the turn it arrives in.
       const taskError = readAgentTaskError(data);
       if (taskError !== undefined) return { type: 'task.error', ...taskError };
       const harnessEvent = readHarnessEvent(data);
@@ -4282,9 +3502,6 @@ export function parseWireFrame(event: string, data: unknown): CloudWireFrame {
     }
 
     case 'task.upsert': {
-      // Never fatal: an unreadable task frame is ignored, not unparseable, so
-      // it cannot fail the root turn it arrives in (see the mapper's
-      // `unparseable` case). The frame is `{agentSessionId, task}`.
       const task = isRecord(data) ? parseCoreAgentTask(data.task) : undefined;
       return task?.ok
         ? {
@@ -4300,17 +3517,10 @@ export function parseWireFrame(event: string, data: unknown): CloudWireFrame {
     }
 
     default:
-      // sandbox.status / heartbeat / lifecycle frames are intentionally not
-      // surfaced — but they are classified, so "core sent something new" is
-      // visible to the caller.
       return { type: 'ignored', event };
   }
 }
 
-/**
- * The agent task a parsed frame belongs to; undefined for the root agent and
- * for frames that are not scoped (task.upsert itself, artifacts, errors, ...).
- */
 export function cloudWireFrameTaskId(
   frame: CloudWireFrame,
 ): string | undefined {
@@ -4331,7 +3541,6 @@ export function cloudWireFrameTaskId(
   }
 }
 
-/** The `taskId` on a raw core frame payload, for readers that keep the payload. */
 export function readWireTaskId(payload: unknown): string | undefined {
   if (!isRecord(payload)) return undefined;
   const taskId = payload.taskId;
@@ -4486,7 +3695,6 @@ const sessionTerminalSchema = z.object({
   createdAt: z.string(),
 });
 
-/** A durable sandbox terminal (REG-3104), as Core's daemon describes it. */
 export type CoreSessionTerminal = Omit<
   z.output<typeof sessionTerminalSchema>,
   '@type'
@@ -4501,10 +3709,6 @@ export function parseCoreSessionTerminal(
   return { ok: true, value: terminal };
 }
 
-/**
- * The terminal a create answers. Its `attach` carries a write token: it is
- * neither parsed nor kept here.
- */
 export function parseCoreSessionTerminalCreated(
   value: unknown,
 ): CloudWireParseResult<CoreSessionTerminal> {
@@ -4526,10 +3730,6 @@ const sessionTerminalAttachSchema = z.object({
   expiresAt: z.string(),
 });
 
-/**
- * A durable terminal's attach credential: `token` is a 60 s write token for
- * one terminal and owner. Server-side only: never log, store or return it.
- */
 export type CoreSessionTerminalAttach = Omit<
   z.output<typeof sessionTerminalAttachSchema>,
   '@type'
@@ -4538,7 +3738,6 @@ export type CoreSessionTerminalAttach = Omit<
 export function parseCoreSessionTerminalAttach(
   value: unknown,
 ): CloudWireParseResult<CoreSessionTerminalAttach> {
-  // Core answers `{ terminal, attach }`; only the credential is kept.
   const parsed = z
     .object({ attach: sessionTerminalAttachSchema })
     .safeParse(value);

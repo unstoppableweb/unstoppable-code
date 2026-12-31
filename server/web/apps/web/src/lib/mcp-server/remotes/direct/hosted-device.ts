@@ -55,7 +55,6 @@ function publicIdentity(privateKey: KeyObject): {
   };
 }
 
-/** A user-row lock serializes creation across pods without ever replacing a pin. */
 export async function getOrCreateHostedControllerIdentity(
   userId: number,
 ): Promise<HostedControllerIdentity> {
@@ -84,7 +83,6 @@ export async function getOrCreateHostedControllerIdentity(
       },
     });
   });
-  // Decryption/key-version failures never regenerate the root.
   const privateKey = createPrivateKey({
     key: Buffer.from(
       decryptSecret(
@@ -108,7 +106,6 @@ export async function getOrCreateHostedControllerIdentity(
   return { ...identity, privateKey };
 }
 
-/** The ephemeral identity's key is transcript-bound in hello1. */
 export async function createHostedDelegation(
   userId: number,
   sessionPublicKey: string,
@@ -131,10 +128,6 @@ export async function createHostedDelegation(
   });
 }
 
-/**
- * The root as a session identity for `@canopy/remote-session`. The imported
- * WebCrypto key is non-extractable and lives only for this process.
- */
 export async function loadHostedRootSessionIdentity(
   userId: number,
 ): Promise<DeviceIdentity> {

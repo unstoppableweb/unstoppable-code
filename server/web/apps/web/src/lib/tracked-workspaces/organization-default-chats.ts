@@ -27,8 +27,6 @@ export async function ensureOrganizationDefaultChats(
   actor: { id: number },
   organizationExternalId: string,
 ): Promise<EnsureOrgDefaultChatsResponse> {
-  // Desktops call this on every listing and the row almost always exists, so
-  // answer that case with plain reads; only creation needs SERIALIZABLE.
   const member = await requireOrganizationMembership(
     actor,
     organizationExternalId,

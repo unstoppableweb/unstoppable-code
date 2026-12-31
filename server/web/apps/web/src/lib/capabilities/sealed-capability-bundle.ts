@@ -15,7 +15,6 @@ import {
   type EncryptSecretResult,
 } from '@/lib/crypto/envelope-encryption';
 
-/** Trusted saved chat identity, never supplied by bundle contents. */
 export type CapabilityBundleIdentity = Pick<
   CloudMemoryAdmission,
   'ownerUserId'
@@ -23,7 +22,6 @@ export type CapabilityBundleIdentity = Pick<
   readonly chatExternalId: string;
 };
 
-/** A storage failure never carries recall, paths, hashes or crypto exceptions. */
 export class CapabilityBundleStorageError extends Error {
   constructor() {
     super(

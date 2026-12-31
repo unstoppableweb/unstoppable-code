@@ -2,7 +2,11 @@ import { RpcRemoteError } from '@canopy/remote-session';
 import { createChannelClient } from '@canopy/ipc-canopy-client/channel-client';
 import { createChatRecoveryHandlers } from '@canopy/ipc-canopy-client/chat-recovery';
 import type { RemoteOperationFailure } from '@canopy/protocol/remote-control';
-import { pickPlanReview } from '@/lib/remote-control/plan-review';
+import type { ChatResolvePlanExitResult } from '@canopy/app-core';
+import {
+  approveRemoteControlPlan,
+  pickPlanReview,
+} from '@/lib/remote-control/plan-review';
 import { createDirectControlClient } from '../client';
 import { toDirectError } from '../owner-host';
 import {
@@ -11,15 +15,13 @@ import {
   type TabMessage,
 } from '../protocol';
 
-// Golden (CAN-8678): a web Remote Control plan approval whose bound plan write
-// the computer refuses answers `conflict`. The refusal crosses the paired
-// session as curated advice only (status and retry, no operation code), so the
-// owner hands that advice to the tab and the tab's error keeps it for the
-// shared approval to recognize. Any other failure of the write still answers
-// `approved_not_started`, since it may have applied.
-
 const DEVICE = 'A'.repeat(22);
 const SCOPE = { projectId: 'project-1', worktreeId: 'worktree-1' };
+const APPROVAL = {
+  requestId: 'plan-req-1',
+  planId: 'plan-1',
+  revisionNumber: 2,
+};
 const WAITING_PLAN_STATE = {
   tabsFile: {
     tabs: [
@@ -37,7 +39,6 @@ const WAITING_PLAN_STATE = {
   },
 };
 
-/** An owner that reads the chat and answers the plan write with `failure`. */
 function ownerPort(failure: RpcRemoteError): {
   port: DirectPort;
   channels: string[];
@@ -45,7 +46,6 @@ function ownerPort(failure: RpcRemoteError): {
   const channels: string[] = [];
   let listener: ((data: unknown) => void) | null = null;
   const answer = (message: unknown): void => {
-    // The owner and the tab sit in different contexts: only clones cross.
     queueMicrotask(() => listener?.(structuredClone(message)));
   };
   const port: DirectPort = {
@@ -80,7 +80,12 @@ function ownerPort(failure: RpcRemoteError): {
 
 async function approveOverWeb(
   advice: RemoteOperationFailure | undefined,
-): Promise<{ result: unknown; channels: string[] }> {
+  reply: { outcome: string; reason?: string } = { outcome: 'applied' },
+): Promise<{
+  result: ChatResolvePlanExitResult;
+  channels: string[];
+  commands: number;
+}> {
   const failure = new RpcRemoteError(
     'Something went wrong.',
     'app.unexpected',
@@ -92,19 +97,22 @@ async function approveOverWeb(
     accountKey: 'account-1',
     authGeneration: 'g1',
   });
+  let commands = 0;
   const recovery = createChatRecoveryHandlers({
     channels: createChannelClient(client.transport(DEVICE)),
     now: () => '2026-12-02T10:00:00.000Z',
-    chatCommand: () =>
-      Promise.resolve({ commandId: 'c', reply: { outcome: 'applied' } }),
+    chatCommand: () => {
+      commands += 1;
+      return Promise.resolve({ commandId: 'c', reply });
+    },
   });
   const result = await recovery.resolvePlanExit({
     ...SCOPE,
     chatId: 'chat-1',
-    approval: { requestId: 'plan-req-1', planId: 'plan-1', revisionNumber: 2 },
+    approval: APPROVAL,
   });
   client.detach();
-  return { result, channels };
+  return { result, channels, commands };
 }
 
 describe('web Remote Control plan write refusal (CAN-8678)', () => {
@@ -128,6 +136,35 @@ describe('web Remote Control plan write refusal (CAN-8678)', () => {
     async (_label, advice) => {
       const { result } = await approveOverWeb(advice);
       expect(result).toEqual({ outcome: 'approved_not_started' });
+    },
+  );
+});
+
+describe('web Remote Control plan approval the computer refuses (CAN-9910)', () => {
+  it.each([
+    ['rejected', 'This plan can’t be approved from here.'],
+    ['conflict', 'This plan was already answered'],
+  ])(
+    'answers %s as the computer did, says so, and sends nothing after it',
+    async (outcome, copy) => {
+      const { result, channels, commands } = await approveOverWeb(undefined, {
+        outcome,
+        reason: 'From the computer.',
+      });
+      expect(result).toEqual({ outcome });
+      expect(channels).toEqual(['chat:get-state']);
+      expect(commands).toBe(1);
+      await expect(
+        approveRemoteControlPlan(
+          {
+            send: undefined,
+            target: { ...SCOPE, chatId: 'chat-1' },
+            resolvePlanExit: () => Promise.resolve(result),
+          },
+          { ...APPROVAL, source: 'claude' },
+          APPROVAL,
+        ),
+      ).rejects.toThrow(copy);
     },
   );
 });

@@ -36,50 +36,23 @@ import {
 const SAVE_ACTION = 'save digest settings';
 const SAVE_ERROR_COPY = `Couldn't ${SAVE_ACTION}. Try again.`;
 
-/** A failed read offers Retry; a failed save is retried by saving again. */
 export interface DigestPreferencesError extends SettingsFailure {
   readonly retryLoad: boolean;
 }
 
 export interface DigestPreferencesCardProps {
-  /**
-   * Whose preferences these are. The account owner reads and writes
-   * `account.notifications.digestPreferences.*`; an organization reads and
-   * writes `organization.digests.preferences*`. That is what lets the account
-   * and organization cards be the same component.
-   */
   owner: DigestOwner;
   title: string;
   description: string;
-  /** Distinguishes the account and org instances for automation selectors. */
   testIdPrefix: string;
-  /** Optional trailing content, e.g. a link to the digest archive. */
   footer?: ReactNode;
-  /**
-   * The surface is known to exist (the settings bootstrap says digests are
-   * on), so the card draws its skeleton while it loads instead of nothing.
-   */
   knownAvailable?: boolean;
 }
 
-/**
- * Reads a preferences payload defensively. The routes return the projected
- * preference object, but a flag-off deploy answers 404 with a different shape
- * and we must not coerce that into "all cadences off".
- *
- * This delegates to the shared narrower instead of re-implementing it. The
- * local copy this replaced dropped every key it did not know about, which would
- * have silently discarded the anchors on read and then omitted them from the
- * PATCH body — resetting the user's anchor on the next toggle.
- */
 function parsePreferences(value: unknown): DigestPreferencesValue | null {
   return parseDigestPreferences(value);
 }
 
-/**
- * The surface does not exist for this viewer: the flag is off (404) or org
- * edit rights were revoked (403).
- */
 function isUnavailable(error: unknown): boolean {
   return (
     error instanceof SettingsOperationError &&
@@ -87,73 +60,37 @@ function isUnavailable(error: unknown): boolean {
   );
 }
 
-/**
- * One subject's digest preferences as read from the server, and the one way
- * to write them. Shared by the cadence card and the account's single Work
- * digest row, so both keep the same load, save and unavailable rules.
- */
 export interface DigestPreferencesController {
-  /** False once the server said the surface does not exist (404 or 403). */
   readonly available: boolean;
-  /** True until the first read settles. */
   readonly loading: boolean;
-  /**
-   * Whether `preferences` came from the server. Until it does it holds
-   * placeholder defaults, and nothing may be written from it.
-   */
   readonly resolved: boolean;
   readonly preferences: DigestPreferencesValue;
-  /** The field a save is writing, or `null` while nothing saves. */
   readonly savingField: string | null;
   readonly error: DigestPreferencesError | null;
   readonly retryLoad: () => void;
-  /**
-   * Writes `next` (the complete object) and shows the server's answer.
-   * Ignored until the value is resolved.
-   */
   readonly save: (
     next: DigestPreferencesValue,
     savingKey: string,
   ) => Promise<void>;
 }
 
-/**
- * Reads and writes one owner's digest preferences.
- *
- * Self-gating is deliberate and is why no `digestsEnabled` prop is threaded
- * down from the server: every digest route is wrapped in `requireDigestsEnabled`
- * and answers 404 while the `canopy-digests-enabled` flag is off. A 404 here
- * therefore means "this surface does not exist yet", and `available` turns
- * false — which keeps the flag's single source of truth on the server instead
- * of duplicating it through six organization page components.
- */
 export function useDigestPreferences(
   owner: DigestOwner,
 ): DigestPreferencesController {
   const client = useSettingsClient();
   const errorCopy = useSettingsErrorCopy('digests');
-  // The load effect keys on the owner's identity, not the object, so a parent
-  // that rebuilds `owner` each render does not refetch.
   const organizationId =
     owner.kind === 'organization' ? owner.organizationId : null;
   const [available, setAvailable] = useState(true);
   const [loading, setLoading] = useState(true);
-  // Whether `preferences` actually came from the server. Until it does it holds
-  // placeholder defaults, and toggling from those would PATCH weekly-on back as
-  // if the user had chosen it — silently rewriting settings we failed to read.
   const [resolved, setResolved] = useState(false);
   const [preferences, setPreferences] = useState<DigestPreferencesValue>(
     DEFAULT_DIGEST_PREFERENCES,
   );
   const [savingField, setSavingField] = useState<string | null>(null);
   const [error, setError] = useState<DigestPreferencesError | null>(null);
-  // Bumped by Retry to read the preferences again.
   const [loadAttempt, setLoadAttempt] = useState(0);
-  // Guards against a slow PATCH resolving after the component unmounts, and
-  // against two rapid toggles racing each other's rollback.
   const mounted = useRef(true);
-  // Counts the saves: a read that started before one holds the preferences
-  // from before it, and must not put them back.
   const savesRef = useRef(0);
 
   useEffect(() => {
@@ -180,8 +117,6 @@ export function useDigestPreferences(
           setPreferences(parsed);
           setResolved(true);
           setError(null);
-          // A read that answers means the surface exists again: a kept page
-          // reads once more each time it is shown, after a 404 too.
           setAvailable(true);
         } else {
           setError({ copy: SETTINGS_LOAD_ERROR_COPY, retryLoad: true });
@@ -210,7 +145,6 @@ export function useDigestPreferences(
 
   const save = useCallback(
     async (next: DigestPreferencesValue, savingKey: string): Promise<void> => {
-      // Only a server-resolved value is safe to write from; see `resolved`.
       if (!resolved) return;
       const previous = preferences;
       setPreferences(next);
@@ -220,12 +154,8 @@ export function useDigestPreferences(
         const result = await updateDigestPreferences(client, owner, next);
         savesRef.current += 1;
         if (!mounted.current) return;
-        // The route returns the full preference object, so replace state
-        // wholesale rather than trusting the optimistic value.
         const parsed = parsePreferences(result);
         if (!parsed) {
-          // Treat an unreadable body exactly as the load path does, instead of
-          // showing the optimistic value as though it had been persisted.
           setPreferences(previous);
           setError({ copy: SAVE_ERROR_COPY, retryLoad: false });
           return;
@@ -233,10 +163,6 @@ export function useDigestPreferences(
         setPreferences(parsed);
       } catch (saveError) {
         if (!mounted.current) return;
-        // Same contract the load path honors: the surface no longer exists for
-        // this viewer (flag flipped off, or org edit rights revoked in another
-        // tab), so hide the card rather than leaving toggles that report
-        // "unable to save" on every future click.
         if (isUnavailable(saveError)) {
           setAvailable(false);
           return;
@@ -247,8 +173,6 @@ export function useDigestPreferences(
           retryLoad: false,
         });
       } finally {
-        // Never guarded: `mounted` is also false while a kept page is hidden,
-        // and a flag skipped then would still lock the rows when it is shown.
         setSavingField(null);
       }
     },
@@ -267,12 +191,6 @@ export function useDigestPreferences(
   };
 }
 
-/**
- * The three digest cadence toggles for one subject (a user or an organization),
- * each with its anchor day where it has one. Renders nothing when the
- * surface does not exist for this viewer (see {@link useDigestPreferences}),
- * and while the preferences load unless `knownAvailable` says it exists.
- */
 export function DigestPreferencesCard({
   owner,
   title,
@@ -310,10 +228,6 @@ export function DigestPreferencesCard({
 
   if (!available) return null;
   if (loading) {
-    // Only where the surface is known to exist: with the flag off the route
-    // answers 404 and this card disappears, so drawing it eagerly would flash
-    // an unreleased feature's title, copy and a link to a page that calls
-    // `notFound()`. Elsewhere it renders nothing until the first GET resolves.
     return knownAvailable ? (
       <DelayedLoadingPlaceholder>
         <DigestPreferencesCardSkeleton

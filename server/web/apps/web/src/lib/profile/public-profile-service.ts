@@ -1,13 +1,3 @@
-// ---------------------------------------------------------------------------
-// Public read service for the opt-in `/profile/<username>` surface.
-//
-// Resolves a claimed username to an enabled + ACTIVE profile (fail-closed null
-// otherwise — unknown and unpublished must be indistinguishable), then assembles
-// the serializable `PublicProfileResponse` from cross-org, user-global telemetry
-// rollups. Never surfaces provider account keys/emails, org ids/names, or
-// per-plan usage rows — only aggregate numbers cross the wire.
-// ---------------------------------------------------------------------------
-
 import { prisma } from '@/lib/prisma';
 import {
   computeBilledCostBuckets,
@@ -57,12 +47,10 @@ import {
 } from './profile-artifact-service';
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
-/** Week columns in the GitHub-style contribution heatmap (52 past + current). */
 const HEATMAP_WEEKS = 53;
 
 interface ResolvedProfile {
   userId: number;
-  /** User `externalId` (uuid) — the billing/entitlements lookup key. */
   externalId: string;
   username: string;
   name: string;
@@ -81,11 +69,6 @@ function parseLinks(value: unknown): MemberProfileLink[] {
     : [];
 }
 
-/**
- * Resolve a claimed username to an enabled, ACTIVE profile. Returns null for
- * every negative path (invalid username, no row, disabled, suspended user) so
- * the page/route can `notFound()` uniformly.
- */
 export async function resolvePublicProfile(
   rawUsername: string,
 ): Promise<ResolvedProfile | null> {
@@ -131,10 +114,6 @@ export async function resolvePublicProfile(
   };
 }
 
-/**
- * Compute a single user-global leaderboard row for `[start, end)`. Returns null
- * when the user has no activity in the window.
- */
 async function leaderboardRowForWindow(
   scope: TelemetryRollupScope,
   start: Date,
@@ -152,10 +131,6 @@ async function leaderboardRowForWindow(
     agentWork,
     deliveryEntries,
     coworkSharedRunCounts,
-    // Every call here is deliberately filter-less: the `user-global` scope is
-    // already a bare `created_by_user_id = X`, and passing a
-    // `TelemetryRollupFilter.attributionUserId` on top of it would spread into
-    // the same predicate twice.
   ] = await Promise.all([
     gate.run(() => getOpenedPullRequestRowsForLeaderboard(scope, start, end)),
     gate.run(() => getMergedPullRequestRowsForImpact(scope, start, end)),
@@ -300,12 +275,6 @@ function utcStartOfDay(date: Date): Date {
   );
 }
 
-/**
- * Densify sparse daily turn buckets into one entry per day across the full
- * `[startInclusive, endInclusive]` UTC window, 0-filling days with no activity.
- * `startInclusive` is Sunday-aligned by the caller, so the resulting array
- * renders as a complete GitHub-style grid with the most recent day on the right.
- */
 function mapHeatmap(
   buckets: { day: Date; count: number }[],
   startInclusive: Date,
@@ -343,31 +312,17 @@ async function resolveCanopyTier(
   }
 }
 
-/**
- * Assemble the full public profile DTO for a claimed username, or null when the
- * profile does not resolve (fail-closed). Lifetime cards carry no trend
- * (`previousValue: null`); recent cards compare the last 30 days against the
- * prior 30 days, and week cards compare the last 7 days against the prior 7
- * days. `showCost === false` strips all three money cards everywhere and nulls
- * the subscription lineup; `showHeatmap === false` nulls the heatmap.
- */
 export async function getPublicProfileResponse(
   rawUsername: string,
 ): Promise<PublicProfileResponse | null> {
   return (await getPublicProfilePageData(rawUsername))?.profile ?? null;
 }
 
-/** What the public profile page renders, from one read of the share tables. */
 export interface PublicProfilePageData {
   profile: PublicProfileResponse;
-  /** Every reusable type the owner shares publicly; `profile` lists two. */
   sharedItems: PublicProfileReusableSharedItem[];
 }
 
-/**
- * {@link getPublicProfileResponse} plus the full shared list it is built from,
- * so the profile page does not read the share tables a second time.
- */
 export async function getPublicProfilePageData(
   rawUsername: string,
 ): Promise<PublicProfilePageData | null> {
@@ -386,13 +341,7 @@ export async function getPublicProfilePageData(
   const d14 = new Date(now.getTime() - 14 * MS_PER_DAY);
   const d30 = new Date(now.getTime() - 30 * MS_PER_DAY);
   const d60 = new Date(now.getTime() - 60 * MS_PER_DAY);
-  // Anchor the lifetime window at account creation (minus a day of slack) so the
-  // raw-SQL date ranges stay index-tight; ingest rows cannot predate the user.
   const lifetimeStart = new Date(profile.joinedAt.getTime() - MS_PER_DAY);
-  // GitHub-style heatmap window: the rightmost column is the current week, so
-  // align the start to the Sunday `HEATMAP_WEEKS - 1` weeks before this week's
-  // Sunday. The window is then densified (0-filled) so the grid is always a full
-  // year with today on the right, not a short left-packed run of active days.
   const heatmapEnd = utcStartOfDay(now);
   const heatmapStart = new Date(
     heatmapEnd.getTime() -
@@ -489,9 +438,6 @@ export async function getPublicProfilePageData(
     billedFor(priorWeekAccountMonths, d14, d7, priorWeekRow?.totalCostUsd ?? 0),
   );
 
-  // Subscription lineup: null when cost is hidden; otherwise the Canopy tier
-  // always renders (upsell nudge) and the provider counts come from the same
-  // attribution as savings (empty when none). Never expose raw account keys.
   let subscriptionLineup: ProfileSubscriptionLineup | null = null;
   if (profile.showCost) {
     const planRows = summarizeSubscriptionsByPlan({

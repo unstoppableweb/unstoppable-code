@@ -20,24 +20,11 @@ import {
   LedgerUpdateEntryToolInputSchema,
 } from './schemas';
 
-/*
- * The Feed (Agent Ledger) tools as agents see them, defined once for every
- * host that serves them: AddFeedEntry, SearchFeedEntries and UpdateFeedEntry.
- * This module owns their descriptions, their advertised JSON Schemas (derived
- * from the tool input schemas beside it), and the text each call returns:
- * argument errors, receipts, search pages, refusals and the unavailable
- * answer. Desktop's tools runtime (`@canopy/execution-engine`) and the cloud
- * agent-actions surface (`@canopy/agent-actions`) both render through it, so
- * a model sees the same tool on every host (CAN-6313).
- */
-
-/** What a Feed tool call returns to the agent. */
 export interface LedgerToolTextResult {
   text: string;
   isError?: boolean;
 }
 
-/** JSON data, as a tool's advertised schema is written. */
 export type LedgerToolJsonValue =
   | string
   | number
@@ -46,11 +33,8 @@ export type LedgerToolJsonValue =
   | LedgerToolJsonValue[]
   | { [key: string]: LedgerToolJsonValue };
 
-/** The names the descriptions use for a host's Feed tools. */
 export interface LedgerToolDescriptionNames {
-  /** The product name, such as the brand's display name. */
   readonly appName: string;
-  /** SearchFeedEntries' Codex dynamic-tool name, named beside it. */
   readonly searchCodexToolName: string;
 }
 
@@ -137,11 +121,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * Rebuilds a generated JSON Schema as plain JSON, dropping what only adds
- * noise to a tool prompt: the `$schema` marker, the long UUID regex that
- * accompanies `format: "uuid"`, and safe-integer bounds.
- */
 function toAdvisoryJsonSchema(value: unknown): LedgerToolJsonValue {
   if (
     value === null ||
@@ -152,8 +131,8 @@ function toAdvisoryJsonSchema(value: unknown): LedgerToolJsonValue {
   }
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
   if (Array.isArray(value)) {
-    return value.map(
-      (item: unknown): LedgerToolJsonValue => toAdvisoryJsonSchema(item),
+    return value.map((item: unknown): LedgerToolJsonValue =>
+      toAdvisoryJsonSchema(item),
     );
   }
   if (!isRecord(value)) return null;
@@ -169,11 +148,6 @@ function toAdvisoryJsonSchema(value: unknown): LedgerToolJsonValue {
   return result;
 }
 
-/**
- * A Feed tool's advertised JSON Schema, derived from its protocol schema.
- * JSON Schema is advisory to the model; the protocol schema stays the
- * authority when the call runs.
- */
 function ledgerToolJsonSchema(
   schema: z.ZodType,
   propertyDescriptions: Readonly<Record<string, string>>,
@@ -225,11 +199,6 @@ export const UPDATE_LEDGER_ENTRY_TOOL_JSON_SCHEMA = ledgerToolJsonSchema(
   UPDATE_LEDGER_ENTRY_PROPERTY_DESCRIPTIONS,
 );
 
-// ---------------------------------------------------------------------------
-// Results
-// ---------------------------------------------------------------------------
-
-/** Why a session has no usable Feed tools (E05). */
 export type LedgerToolsUnavailableReason =
   | 'ledger_disabled'
   | 'agent_recording_off'
@@ -238,7 +207,6 @@ export type LedgerToolsUnavailableReason =
   | 'mutation_outcome_unknown'
   | 'session_ended';
 
-/** What the agent is told for each unavailable reason. */
 export const LEDGER_TOOLS_UNAVAILABLE_MESSAGES: {
   readonly [Reason in LedgerToolsUnavailableReason]: string;
 } = {
@@ -254,7 +222,6 @@ export const LEDGER_TOOLS_UNAVAILABLE_MESSAGES: {
     'The Feed is not available right now. Continue without recording.',
 };
 
-/** The result a Feed tool returns when the Feed is unavailable. */
 export function ledgerUnavailableResult(
   reason: LedgerToolsUnavailableReason,
 ): LedgerToolTextResult {
@@ -271,7 +238,6 @@ export function ledgerUnavailableResult(
   };
 }
 
-/** The display names argument errors use for each Feed tool. */
 export type LedgerToolDisplayName =
   | 'AddFeedEntry'
   | 'SearchFeedEntries'
@@ -281,7 +247,6 @@ export type ParsedLedgerToolArgs<Output> =
   | { readonly success: true; readonly data: Output }
   | { readonly success: false; readonly result: LedgerToolTextResult };
 
-/** Validates a Feed tool's arguments, or the error the agent sees. */
 export function parseLedgerToolArgs<Schema extends z.ZodType>(
   schema: Schema,
   rawArgs: unknown,
@@ -305,7 +270,6 @@ export function parseLedgerToolArgs<Schema extends z.ZodType>(
   };
 }
 
-/** Keeps a tool result well inside provider tool-output limits. */
 const MAX_RESULT_CHARACTERS = 40_000;
 
 interface LedgerActorView {
@@ -342,7 +306,6 @@ function projectActor(
     : { actorId: actor.actorId, kind: actor.kind };
 }
 
-/** A receipt's entry, without the content its author just wrote. */
 function projectEntry(
   entry: LedgerEntry,
   selfActorId: string | null,
@@ -409,23 +372,17 @@ function projectOwners(page: LedgerOwnerCandidatePage): {
   readonly nextCursor: string | null;
 } {
   return {
-    candidates: page.candidates.map(
-      (candidate): LedgerOwnerView => ({
-        actorId: candidate.actor.actorId,
-        kind: candidate.actor.kind,
-        displayName: candidate.displayName,
-        eligibilityToken: candidate.eligibilityToken,
-        isSelf: candidate.isSelf,
-      }),
-    ),
+    candidates: page.candidates.map((candidate): LedgerOwnerView => ({
+      actorId: candidate.actor.actorId,
+      kind: candidate.actor.kind,
+      displayName: candidate.displayName,
+      eligibilityToken: candidate.eligibilityToken,
+      isSelf: candidate.isSelf,
+    })),
     nextCursor: page.nextCursor,
   };
 }
 
-/**
- * A committed AddFeedEntry or UpdateFeedEntry: the entry without the content
- * its author just wrote, and an optional hint line after it.
- */
 export function ledgerCommandResult(
   receipt: { readonly changed: boolean; readonly entry: LedgerEntry },
   selfActorId: string | null,
@@ -440,11 +397,6 @@ export function ledgerCommandResult(
   };
 }
 
-/**
- * A bounded search result: entry projections without provenance detail, and
- * the owner page when requested. Entries past the size budget are dropped
- * from the end with a note, and the cursor with them, so nothing is skipped.
- */
 export function ledgerSearchResult(
   result: LedgerEntriesSearchResult,
   selfActorId: string | null,
@@ -477,10 +429,6 @@ export function ledgerSearchResult(
   return { text };
 }
 
-/**
- * The hint after a top-level TASK is added: the open operations it could
- * sit under. Undefined when there are none.
- */
 export function ledgerOpenOperationsHint(
   operations: readonly { readonly entryId: string; readonly title: string }[],
   hasMore: boolean,
@@ -503,7 +451,6 @@ function errorResult(
     readonly limit?: number;
   } = {},
 ): LedgerToolTextResult {
-  // A capped list of open children says it is incomplete (CAN-9223).
   const incomplete =
     extra.openChildEntryIds !== undefined && extra.limit !== undefined;
   return {
@@ -527,28 +474,16 @@ function errorResult(
   };
 }
 
-/** Where a failed Feed call ran: a write (with or without a requestKey) or a search. */
 export interface LedgerToolFailureSite {
   readonly mode: 'command' | 'query';
   readonly explicitKey: boolean;
 }
 
-/**
- * A Feed operation's failure as the tool sees it: the Ledger's typed
- * refusal when it gave one, else the operation error's kind. `null` for a
- * failure that carried neither, whose outcome is unknown.
- */
 export interface LedgerToolFailure {
   readonly details: LedgerErrorDetails | null;
-  /** The operation error's kind, such as `invalid_argument`. */
   readonly kind: string | null;
 }
 
-/**
- * Maps a Feed failure to a short result the model can act on. A command
- * whose outcome is unknown points at a search (or the same requestKey)
- * instead of a blind retry that could duplicate the entry.
- */
 export function ledgerFailureResult(
   failure: LedgerToolFailure | null,
   site: LedgerToolFailureSite,
@@ -575,8 +510,6 @@ export function ledgerFailureResult(
         "No entry with that ID is in this chat's Feed. Search to find the right entry.",
       );
     case 'FORBIDDEN':
-      // `owner` is the one permission an agent can act on; every other
-      // field names a binding or scope this chat cannot use.
       return errorResult(
         details.reason,
         details.field === 'owner'

@@ -10,15 +10,6 @@ import { CANOPY_NOT_ADMITTED_CODE } from '../../errors';
 import { inherentOperationErrorSchema } from '../shared';
 import { CORE_PIPELINE_SHARED_READ_GRANT } from './shared';
 
-/*
- * CAN-9910: the rest of the workflow sharing reads on the core-daemon, under
- * the daemon's Cloud account (CAN-6997 custody), beside the shared workflow
- * ops: the share dialogs' organization and team pickers, and whether the
- * hosted web core serves cloud runs to this account (the Run dialog's
- * "Run on: Cloud"). Same grant and refusal codes as core.pipeline.shared.*,
- * so the desktop reads them through the same admission.
- */
-
 export const CORE_PIPELINE_SHARE_TARGET_OPERATIONS = [
   'core.pipeline.shared.organizations.list',
   'core.pipeline.shared.teams.list',
@@ -40,14 +31,8 @@ const text = z.string();
 const IdSchema = z.string().min(1).max(512);
 const QueryTextSchema = z.string().max(512);
 const LimitSchema = z.number().int().min(1).max(1_000);
-/**
- * How long each Cloud attempt may take before the daemon retries it: a share
- * dialog waits less than the daemon's own 15 s (CAN-9628). The caller ends
- * the whole read by cancelling the call.
- */
 const AttemptTimeoutSchema = z.number().int().min(1).max(15_000);
 
-/** One organization as the hosted organizations list serializes it. */
 export const PipelineShareOrganizationSchema = z.object({
   id: IdSchema,
   name: text,
@@ -60,7 +45,6 @@ export const PipelineShareOrganizationSchema = z.object({
   memberCount: z.number().int().nonnegative().optional(),
 });
 
-/** One team, with its organization, as the hosted teams list serializes it. */
 export const PipelineShareTeamSchema = z.object({
   id: IdSchema,
   name: text,
@@ -82,7 +66,6 @@ export type PipelineSharedOrganizationsListParams = z.output<
 >;
 
 export const PipelineSharedTeamsListParamsSchema = z.strictObject({
-  /** Exact public team ID; the cloud filters before the list limit. */
   id: IdSchema.optional(),
   q: QueryTextSchema.optional(),
   limit: LimitSchema.optional(),
@@ -109,10 +92,6 @@ export type PipelineCloudRunsAvailabilityParams = z.output<
   typeof PipelineCloudRunsAvailabilityParamsSchema
 >;
 
-/**
- * Whether the hosted web core serves every cloud run operation to the
- * daemon's Cloud account. Fails closed: false when it cannot tell.
- */
 export const PipelineCloudRunsAvailabilityResultSchema = z.strictObject({
   pipelineCloudRuns: z.boolean(),
 });

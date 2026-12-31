@@ -4,7 +4,6 @@ import { createContext, useContext, type JSX, type ReactNode } from 'react';
 
 const LedgerFeedNavContext = createContext(false);
 
-/** Whether the signed-in rail serves the Feed row (`canopy-ledger-enabled`). */
 export function LedgerFeedNavProvider({
   enabled,
   children,

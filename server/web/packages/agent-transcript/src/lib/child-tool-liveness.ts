@@ -16,7 +16,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Read and validate a stamp from a raw event record. */
 export function readChildToolLivenessStamp(
   event: unknown,
 ): ChildToolLiveness | undefined {
@@ -69,7 +68,6 @@ const CODEX_TERMINAL_STATUSES: ReadonlySet<string> = new Set([
   'cancelled',
 ]);
 
-/** A parent ending does not imply that its background children have ended. */
 export function shouldCloseToolUseMessage(
   message: Pick<
     PersistedChatMessage,

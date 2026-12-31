@@ -39,7 +39,6 @@ import type {
 
 export interface CloudTryItSetupPort {
   setPhase: (phase: CloudTryItSetupPhase) => void;
-  /** Requeues the record once; false when it no longer waits on setup. */
   resume: () => boolean;
 }
 
@@ -74,12 +73,6 @@ function connectionStateOf(
       : 'not_connected';
 }
 
-/**
- * Correlates the launched MCP identity with the account by source kind and
- * server key, never by position. The catalog row supplies the start metadata
- * (auth, endpoints); a connection the catalog doesn't list falls back to its
- * own state, as the runner's selection check does.
- */
 export function resolveCloudTryItSetupTarget(
   capability: TryItCapability,
   connections: readonly AccountMcpConnection[],
@@ -189,13 +182,6 @@ async function loadSetupFacts(
   return { connections, servers: catalog?.mcpServers ?? null };
 }
 
-/**
- * The signed-in setup step of a cloud Try it chat (CAN-4451): resolves the
- * account MCP target and starts its sign-in through the shared start flow,
- * which opens the popup inside the click and falls back to this tab. The
- * popup's callback, focus and a same-tab return only refresh: the record
- * resumes once the account's own connections show the server connected.
- */
 export function useCloudTryItSetup(input: {
   chatExternalId: string;
   capability: TryItCapability;
@@ -241,8 +227,6 @@ export function useCloudTryItSetup(input: {
     [resolved],
   );
 
-  // The clicked chat's return, captured with the click: a later navigation
-  // never changes where this attempt's blocked popup comes back to.
   const returnTo = useRef<string | null>(null);
   const blockedPopupReturn = useCallback(
     (): AccountMcpBlockedPopupPlan | null =>
@@ -279,7 +263,6 @@ export function useCloudTryItSetup(input: {
       }
     },
   });
-  // Callback messages, focus and a same-tab `connected` return refresh.
   const failure = useMcpCatalogRefresh(true, refresh);
 
   useLayoutEffect(() => {
@@ -292,9 +275,6 @@ export function useCloudTryItSetup(input: {
     };
   }, [identity]);
 
-  // A failure this attempt's server reported, or one naming no server while
-  // this chat waits; never another chat's. After a same-tab return there is
-  // no attempt in memory, so the record's own server is matched.
   const handled = useRef<McpCallbackFailure | null>(null);
   const target = resolved?.kind === 'ready' ? resolved.target : null;
   useEffect(() => {
@@ -310,9 +290,6 @@ export function useCloudTryItSetup(input: {
     fail(attemptRef.current, mcpConnectFailure(failure.code).message);
   }, [failure, target, phase, connection, fail]);
 
-  // A verified connection resumes the record once, whether this session
-  // started the sign-in or a reload or same-tab return found it connected.
-  // A cancellation during this session suppresses it.
   const resumed = useRef<string | null>(null);
   const connected = resolved?.kind === 'ready' && resolved.connected;
   useEffect(() => {
@@ -347,8 +324,6 @@ export function useCloudTryItSetup(input: {
     setMessage(undefined);
     if (failure !== null) dismissMcpCallbackFailure(failure);
     portRef.current.setPhase('active');
-    // Called inside the click with nothing awaited first: the start opens
-    // its popup synchronously.
     void connection
       .start(target)
       .then((outcome) => {
@@ -377,8 +352,6 @@ export function useCloudTryItSetup(input: {
       .catch(() => fail(attempt));
   }, [target, chatExternalId, failure, connection, capability.name, fail]);
 
-  // Works without an attempt in memory too: a remounted notice still shows
-  // the waiting state it left, and Cancel must always end it.
   const cancel = useCallback((): void => {
     const attempt = attemptRef.current;
     attemptRef.current = null;

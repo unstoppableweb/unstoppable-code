@@ -13,12 +13,6 @@ import { parseJsonBody } from '@/lib/teams/route-support';
 
 export const dynamic = 'force-dynamic';
 
-// Desktop bearer-key surface that records which shared items an account has
-// installed, so web can email the installer when the owner ships an update.
-// PUT registers one install source, DELETE removes one. Both answer 200 with a
-// per-item `SharedItemSubscriptionItemResult`; 401 unauthenticated, 403 guest,
-// 400 for a body the protocol parser rejects.
-
 const MAX_BODY_BYTES = 16 * 1024;
 
 function respond<T>(outcome: SharedItemSubscriptionOutcome<T>): Response {

@@ -1,15 +1,3 @@
-/**
- * A worktree's plan, script, hook, pipeline and summary rows over desktop IPC
- * (CAN-5985). The computer reads them with the same builders Portal's
- * worktree snapshot uses and answers with those entity envelopes, so a
- * client projects them exactly as it projects Portal's.
- *
- * `worktree.activityChanged` listens to the pushes the desktop's own panels
- * refresh on (pipeline runs, tracked plans, hook and script runs, the worktree
- * summary), one listener per channel for each subscription, and to changes
- * this client made itself (a log read, a hook pause), which the computer does
- * not announce. Subscribers re-read the rows.
- */
 import type {
   DomainEventMap,
   QueryMap,
@@ -28,13 +16,11 @@ type ActivityEvent = DomainEventMap['worktree.activityChanged'];
 type ActivityReason = ActivityEvent['reason'];
 type ActivityHandler = (event: ActivityEvent) => void;
 
-/** The worktree a change belongs to, when the computer named it. */
 interface ActivityScope {
   readonly projectId?: string;
   readonly worktreeId?: string;
 }
 
-/** The entity types the computer serves for a worktree's panels. */
 const ACTIVITY_ENTITY_TYPES: ReadonlySet<string> = new Set([
   'plan',
   'script_descriptor',
@@ -71,7 +57,6 @@ function stringField(
   return typeof field === 'string' && field.length > 0 ? field : undefined;
 }
 
-/** `{ projectId, worktreeId }`, the scope of every push but pipeline runs. */
 function namedScope(payload: unknown): ActivityScope {
   if (!isRecord(payload)) return {};
   const projectId = stringField(payload, 'projectId');
@@ -82,7 +67,6 @@ function namedScope(payload: unknown): ActivityScope {
   };
 }
 
-/** A pipeline execution event names its run's worktree in the run state. */
 function executionScope(payload: unknown): ActivityScope {
   if (!isRecord(payload) || !isRecord(payload.state)) return {};
   const projectId = stringField(payload.state, 'project_id');
@@ -116,7 +100,6 @@ const ACTIVITY_PUSHES: readonly {
   },
 ];
 
-/** A change outside the filter's worktree; one the computer did not scope passes. */
 function outsideFilter(
   scope: ActivityScope,
   filter: SubscriptionFilter | undefined,
@@ -139,7 +122,6 @@ export interface WorktreeActivityHandlers {
     handler: ActivityHandler,
     filter?: SubscriptionFilter,
   ) => Unsubscribe;
-  /** A change this client made that the computer does not announce. */
   readonly changed: (
     scope: { readonly projectId: string; readonly worktreeId: string },
     reason: ActivityReason,

@@ -6,7 +6,6 @@ const OPTIONS = [
   { value: 'turn', label: 'Turn changes' },
 ] as const;
 
-/** Parent retains the historical turn references and owns source selection. */
 export interface DiffComparisonToggleProps {
   value: 'all' | 'turn';
   onChange: (next: 'all' | 'turn') => void;

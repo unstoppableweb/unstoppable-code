@@ -1,17 +1,3 @@
-// ---------------------------------------------------------------------------
-// Signed `state` for "Add to Slack" (CAN-7689).
-//
-// The start route mints a 32-byte nonce, sets it in a host-only cookie on the
-// callback host, and signs `{ v, kind, nonceHash, frontendOrigin, redirectUri,
-// createdAt }` into `state` with the Better Auth keyring (the GitHub Setup
-// envelope, `lib/github/setup-state.ts`). The callback accepts the code only
-// when the signature verifies, the payload is this flow's exact shape, the
-// signed callback URL is its own, the attempt is fresh, and the browser holds
-// the nonce. Nothing is stored: no table, no migration, no new secret.
-//
-// Pure: no database access and no logging.
-// ---------------------------------------------------------------------------
-
 import {
   GITHUB_SETUP_STATE_TTL_MS,
   GITHUB_SETUP_STATE_TTL_SECONDS,
@@ -27,24 +13,17 @@ import {
 
 export const SLACK_INSTALL_STATE_KIND = 'slack-install';
 export const SLACK_INSTALL_STATE_VERSION = 1;
-/** The nonce cookie. One name, so a newer attempt in a browser replaces an older one. */
 export const SLACK_INSTALL_STATE_COOKIE = 'canopy_slack_install_state';
-/** Lifetime of an install attempt and of its nonce cookie (10 minutes). */
 export const SLACK_INSTALL_STATE_TTL_MS = GITHUB_SETUP_STATE_TTL_MS;
 export const SLACK_INSTALL_STATE_TTL_SECONDS = GITHUB_SETUP_STATE_TTL_SECONDS;
-/** How far ahead of the clock a `createdAt` may be and still count as fresh. */
 export const SLACK_INSTALL_STATE_FUTURE_SKEW_MS = 30_000;
 
 export interface SlackInstallStatePayload {
   readonly v: typeof SLACK_INSTALL_STATE_VERSION;
   readonly kind: typeof SLACK_INSTALL_STATE_KIND;
-  /** SHA-256 hex of the nonce held in the browser's cookie. */
   readonly nonceHash: string;
-  /** The page origin to return the visitor to. */
   readonly frontendOrigin: string;
-  /** The exact `redirect_uri` the authorize URL carried. */
   readonly redirectUri: string;
-  /** Canonical ISO timestamp of the start. */
   readonly createdAt: string;
 }
 
@@ -132,11 +111,6 @@ function freshnessOf(createdAt: string, now: Date): SlackInstallStateFreshness {
   return 'fresh';
 }
 
-/**
- * Mints a nonce and signs a state for one install attempt. Returns `null`
- * when no signing secret is configured. Only the nonce's hash enters `state`;
- * the raw nonce goes to the browser's cookie.
- */
 export function createSlackInstallState(
   input: { readonly frontendOrigin: string; readonly redirectUri: string },
   now: Date,
@@ -154,11 +128,6 @@ export function createSlackInstallState(
   return state === null ? null : { state, nonce };
 }
 
-/**
- * Verifies `state` and classifies its freshness. `unverified` covers a bad
- * signature and any payload that is not exactly this flow's kind, version
- * and shape; nothing in it may be trusted.
- */
 export function inspectSlackInstallState(
   state: string,
   now: Date,
@@ -174,7 +143,6 @@ export function inspectSlackInstallState(
   };
 }
 
-/** Whether the browser's cookie holds the nonce this state was signed for. */
 export function matchesSlackInstallNonce(
   payload: SlackInstallStatePayload,
   cookieValue: string | null,

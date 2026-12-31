@@ -17,13 +17,8 @@ import {
   renewHostedSessionLease,
 } from './session-leases';
 
-/** The desktop user has this long to compare the code and choose Allow. */
 export const HOSTED_PAIRING_TIMEOUT_MS = 3 * 60_000;
 const LINK_WRITE_ATTEMPTS = 3;
-/**
- * How long the result waits on the slot release. A stalled lease store must
- * not hold the pairing result; the slot still frees itself at lease expiry.
- */
 export const HOSTED_PAIRING_RELEASE_WAIT_MS = 3_000;
 
 export type HostedPairingFailure =
@@ -38,21 +33,11 @@ export type HostedRootPairingOutcome =
   | {
       ok: true;
       stableDeviceIdentity: string;
-      /** The computer's key to pin for later delegated sessions. */
       hostPublicKey: string;
       hostName: string;
     }
   | { ok: false; reason: HostedPairingFailure };
 
-/**
- * Connects the account's hosted root to one of its computers. Implementations
- * open a `pair` session with kind `hosted`, always ask for desktop approval
- * (never a link proof), report the code once the handshake has one, and on
- * approval read the computer's stable install identity. Every Connect asks
- * on the computer again, including a retry after a failed link write. The
- * relay only routes within the account, so another account's computer is
- * unreachable.
- */
 export interface HostedRootPairer {
   pair(input: {
     user: HostedAdmissionUser;
@@ -77,21 +62,14 @@ export type HostedPairingAdmission =
   | { ok: true; start(signal: AbortSignal): ReadableStream<Uint8Array> }
   | { ok: false; code: HostedPairingRefusal };
 
-/** The one result of an admitted pairing. */
 export type HostedPairingResult =
   | { ok: true; link: HostedPairingLink }
   | { ok: false; reason: HostedPairingFailure | 'link_failed' };
 
-/**
- * An admitted pairing that holds the account's pairing slot. Call `run`
- * exactly once: it pairs, writes the link and always frees the slot.
- */
 export interface AdmittedHostedPairing {
   run(input: {
-    /** Aborting it cancels the pairing (`cancelled`). */
     signal: AbortSignal;
     onCode(code: string): void;
-    /** Defaults to {@link HOSTED_PAIRING_TIMEOUT_MS}. */
     timeoutMs?: number;
   }): Promise<HostedPairingResult>;
 }
@@ -127,21 +105,11 @@ async function linkWithRetry(
   for (let attempt = 0; attempt < LINK_WRITE_ATTEMPTS; attempt += 1) {
     try {
       return await link(userId, input);
-    } catch {
-      // Retried in place; a later Connect pairs again on the computer.
-    }
+    } catch {}
   }
   return null;
 }
 
-/**
- * Admits one hosted pairing without a transport. Admission, the account's
- * single pairing slot and the root are settled before it returns, so
- * refusals are plain values. `run` reports the code through `onCode` and
- * resolves to exactly one result; it renews the slot while it waits, stops
- * on its timeout, a lost slot or `signal`, and releases the slot on every
- * exit. The SSE route and Slack desktop-connect (CAN-7606) both wrap it.
- */
 export async function admitHostedPairingCore(
   user: HostedAdmissionUser,
   targetDeviceId: string,
@@ -174,10 +142,8 @@ export async function admitHostedPairingCore(
           abort.abort();
         };
         const cancel = (): void => stop('cancelled');
-        // A signal already aborted never fires `abort`; stop before pairing.
         if (signal.aborted) cancel();
         else signal.addEventListener('abort', cancel, { once: true });
-        // A lost slot means another pod may now hold it: stop at once.
         const renewal = setInterval(() => {
           void leases.renew(lease).then(
             (renewed) => {
@@ -193,8 +159,6 @@ export async function admitHostedPairingCore(
           clearInterval(renewal);
           clearTimeout(timeout);
           signal.removeEventListener('abort', cancel);
-          // Guard against a stalled lease store: if release doesn't settle
-          // quickly, answer anyway and let the lease expire naturally.
           let releaseTimeout: ReturnType<typeof setTimeout> | undefined;
           try {
             await Promise.race([
@@ -207,7 +171,6 @@ export async function admitHostedPairingCore(
               }),
             ]);
           } catch {
-            // A failed release is recovered by the lease's existing expiry.
           } finally {
             clearTimeout(releaseTimeout);
           }
@@ -249,12 +212,6 @@ export async function admitHostedPairingCore(
   };
 }
 
-/**
- * Admits one hosted pairing. Admission, the account's single pairing slot and
- * the root are settled before any stream starts, so refusals are plain
- * errors. The stream reports the code, then exactly one result; a client
- * disconnect cancels the pairing and frees the slot.
- */
 export async function admitHostedPairing(
   user: HostedAdmissionUser,
   targetDeviceId: string,
@@ -271,7 +228,6 @@ export async function admitHostedPairing(
       const cancelled = new AbortController();
       const cancel = (): void => cancelled.abort();
       let finished = false;
-      // A request already gone never fires `abort`; stop before pairing.
       if (signal.aborted) cancel();
       else signal.addEventListener('abort', cancel, { once: true });
 
@@ -281,9 +237,7 @@ export async function admitHostedPairing(
             if (finished || signal.aborted) return;
             try {
               controller.enqueue(encoder.encode(text));
-            } catch {
-              // The client went away; the abort listener cancels pairing.
-            }
+            } catch {}
           };
           const send = (event: HostedPairingEvent): void =>
             write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
@@ -307,9 +261,7 @@ export async function admitHostedPairing(
               signal.removeEventListener('abort', cancel);
               try {
                 controller.close();
-              } catch {
-                // Already closed by a disconnect.
-              }
+              } catch {}
             });
         },
         cancel() {

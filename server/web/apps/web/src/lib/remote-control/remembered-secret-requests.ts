@@ -1,11 +1,3 @@
-/**
- * The secret requests paired computers' chats were last seen waiting on
- * (U7), by chat id, so a chat opened or kept open while its computer is
- * away still shows the form, locked with the offline notice, and the ones
- * whose answer the computer took, so a remount never reopens one of those
- * while its rows still show it waiting. Metadata only, never a value, held
- * in this tab's memory and bounded.
- */
 import type { RemoteControlAskUserQuestionState } from '@canopy/protocol/remote-control/shell';
 
 const MAX_REMEMBERED = 32;
@@ -31,11 +23,6 @@ export function rememberSecretRequest(
   changed();
 }
 
-/**
- * The computer is reachable and no longer shows it (settled or withdrawn),
- * or it took the answer to `requestId`. With `requestId`, only that request
- * is forgotten, so a late reply never drops a newer request in the chat.
- */
 export function forgetSecretRequest(chatId: string, requestId?: string): void {
   const entry = entries.get(chatId);
   if (entry === undefined) return;
@@ -48,7 +35,6 @@ function answeredKey(chatId: string, requestId: string): string {
   return JSON.stringify([chatId, requestId]);
 }
 
-/** The computer took the answer to `requestId`: it never shows again here. */
 export function markSecretRequestAnswered(
   chatId: string,
   requestId: string,

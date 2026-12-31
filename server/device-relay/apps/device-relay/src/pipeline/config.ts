@@ -19,14 +19,9 @@ function parsePort(value: string | undefined): number {
   return Number(trimmed);
 }
 
-/**
- * The pipeline relay's own environment. Its secret is never the device
- * relay's: the two relays share no tokens (ADR 31).
- */
 export function parsePipelineRelayEnvironment(
   environment: NodeJS.ProcessEnv,
 ): PipelineRelayConfig {
-  // Trimmed exactly like the web core's signing side.
   const tokenSecret = environment.PIPELINE_RELAY_TOKEN_SECRET?.trim() ?? '';
   if (tokenSecret.length < MIN_PIPELINE_RELAY_TOKEN_SECRET_LENGTH)
     throw new PipelineRelayConfigError(

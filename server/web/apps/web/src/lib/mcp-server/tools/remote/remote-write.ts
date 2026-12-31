@@ -19,16 +19,8 @@ export type RemoteWriteCommandStepInput = {
   type: RemoteControlCommandType;
   target?: unknown;
   payload: unknown;
-  /** Absolute deadline shared by every step in one create operation. */
   deadline?: Date;
-  /**
-   * A failed command never applied its write. When set, a later call (never
-   * the one that just submitted it) retries under the next attempt ID, so a
-   * failure is not replayed forever. Only for a freshly rebuilt payload whose
-   * repeat the desktop deduplicates or rejects safely.
-   */
   retryFailedAttempts?: boolean;
-  /** Inspect an existing command only; never create or retry an attempt. */
   reconcileOnly?: boolean;
 };
 
@@ -44,9 +36,7 @@ export type RemoteWriteCommandResult =
       commandId: string;
       attempt: number;
       delivered: boolean;
-      /** The command row is absent or mismatched, so delivery is unknowable. */
       outcomeUnknown?: true;
-      /** The command belongs to a previous session; it must never be re-enqueued. */
       sessionChanged?: true;
     }
   | {
@@ -63,7 +53,6 @@ export type RemoteWriteCommandResult =
       response: unknown;
     };
 
-/** Refuse writes unless the computer was online when the call resolved it. */
 export function resolveActiveRemoteForWrite(
   remote: ResolvedRemote,
 ): RemoteResolution {
@@ -80,7 +69,6 @@ export function resolveActiveRemoteForWrite(
   return { ok: true, remote };
 }
 
-/** Resolve organization write policy after the caller resolves a project identity. */
 export async function authorizeRemoteProjectWrite(
   context: ServerAuthorizedToolContext,
   project: AgentProject,
@@ -92,11 +80,6 @@ export async function authorizeRemoteProjectWrite(
   });
 }
 
-/**
- * Runs one deterministic write step over the computer's direct session. A
- * step is recorded before it is sent and never replayed with an unknown
- * outcome; see `runDirectWriteStep`.
- */
 export function runRemoteWriteCommandStep(
   context: ServerAuthorizedToolContext,
   remote: ResolvedRemote,
@@ -105,7 +88,6 @@ export function runRemoteWriteCommandStep(
   return runDirectWriteStep(context, remote, input);
 }
 
-/** Make a finished pending write claim immediately resumable without dropping progress. */
 export async function releaseRemoteWriteClaim(
   context: ServerAuthorizedToolContext,
   input: { toolName: string; operationKey: string; claimToken: string },

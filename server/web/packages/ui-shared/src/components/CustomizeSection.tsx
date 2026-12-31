@@ -8,26 +8,13 @@ import { Heading } from '../primitives/Heading';
 import { Divider } from '../primitives/Surface';
 
 export interface CustomizeSectionProps {
-  /** Stable DOM id; also the target of `#customize-section-<id>` anchors. */
   readonly domId: string;
-  /** Text truncates with a tooltip; other content sizes itself. */
   readonly title: ReactNode;
-  /** Matching entries before any preview, shown beside the title. */
   readonly count?: number;
-  /** Trailing heading controls (Update all, pipeline filters). */
   readonly actions?: ReactNode;
-  /** A short line under the heading, above its hairline. */
   readonly description?: ReactNode;
   readonly children: ReactNode;
   readonly footnote?: ReactNode;
-  /**
-   * Lets the person fold the section: a small chevron leads the title and
-   * the rows and footnote hide while `collapsed`. The host owns the state.
-   */
-  /**
-   * The page's tab already names the list: the heading stays for screen
-   * readers, and only its actions show.
-   */
   readonly bare?: boolean;
   readonly collapsible?: {
     readonly collapsed: boolean;
@@ -35,7 +22,6 @@ export interface CustomizeSectionProps {
   };
 }
 
-/** One headed band of the Customize page: heading, hairline, then content. */
 export function CustomizeSection({
   domId,
   title,
@@ -92,8 +78,6 @@ export function CustomizeSection({
             className="min-w-0"
           >
             {collapsible ? (
-              // The chevron, title and count are one button, so the whole
-              // heading folds the section.
               <ControlButton
                 type="button"
                 presentation="section-heading-toggle"

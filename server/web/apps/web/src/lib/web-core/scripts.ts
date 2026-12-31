@@ -1,26 +1,3 @@
-// ---------------------------------------------------------------------------
-// Web core cloud setup scripts (CAN-5708): `worker.script.execute`,
-// `.execution.cancel`, `.execution.get` and `.execution.list` over a cloud
-// repository worktree's setup commands, through the cloud services the REST
-// setup routes call (REG-3022, REG-3113 #7611/#7629).
-//
-// A cloud worktree runs one script per setup command: the command frozen when
-// it was created, for the project or for one repository, under the keys the
-// Scripts panel lists (cloud-worktree-setup-scripts.ts). execute runs that
-// stored command again, so its params must name it exactly; another command,
-// shell, timeout, terminal, context or background priority is
-// capability_unavailable naming it. The cloud keeps each command's latest run
-// only, so get and list read that, under a run id derived from its start.
-//
-// A cloud run is asynchronous, but execute and cancel answer once it ended:
-// each records what it did under its idempotency key, then waits for the run
-// for up to 20 s after the call arrived, or until the request deadline
-// (WAIT_MS keeps the margin under the client and Gateway timeouts). A run
-// still going is deadline_exceeded, retried with the same key, which waits
-// again and never starts a second run or sends a second stop. Every
-// operation is behind the Cloud Git gate, as repository worktrees are.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import { z, type ZodType } from 'zod';
@@ -62,38 +39,20 @@ import {
   type WebCoreDomainOperation,
 } from '@/lib/web-core/operations';
 
-/**
- * How long after it arrives a call waits for a run before asking for a
- * retry, with the one read still in flight (its Core probe times out at 5 s).
- * It bounds only that wait: the start before it can take longer, since a Run
- * on a sleeping sandbox first wakes it (up to 30 s, as the REST Run does). The
- * browser's invoker sets no deadline on these calls, so the 300 s Gateway
- * timeout is the outer bound.
- */
 const WAIT_MS = 20_000;
 const POLL_MS = 2_000;
 
-/** The cloud reads and writes these operations use; injectable for tests. */
 export interface WebCoreScriptDeps {
-  /** The caller's worktree with its setup read back from Core; null when not theirs. */
   readonly readWorktree: (
     userId: number,
     worktreeId: string,
   ) => Promise<CloudWorktreeSummaryDto | null>;
-  /**
-   * The REST Run of the worktree's setup, or one repository's, as the run
-   * `runKey` names: Core runs one command per key.
-   */
   readonly runSetup: (
     userId: number,
     worktreeId: string,
     repositoryId: string | undefined,
     runKey: string,
   ) => Promise<unknown>;
-  /**
-   * The REST Stop of the run `runKey` names only; false when that run is no
-   * longer the current one.
-   */
   readonly cancelSetup: (
     userId: number,
     worktreeId: string,
@@ -106,7 +65,6 @@ export interface WebCoreScriptDeps {
 }
 
 export const DEFAULT_DEPS: WebCoreScriptDeps = {
-  // Loaded lazily: the cloud services bring the persistence layer.
   readWorktree: async (userId, worktreeId) => {
     const [{ getCloudWorktree }, { CloudNotFoundError }] = await Promise.all([
       import('@/lib/cloud/cloud-worktrees'),
@@ -177,7 +135,6 @@ function contextUnavailable(
   });
 }
 
-/** A cloud refusal as the catalog's typed error; anything else propagates. */
 async function refusal(
   error: unknown,
   transient: Extract<
@@ -185,14 +142,11 @@ async function refusal(
     'same_request' | 'same_idempotency_key'
   >,
 ): Promise<WebCoreError> {
-  // Loaded lazily, as the services that throw them are, and the persistence
-  // ones only when the plain errors did not decide.
   const [{ CloudNotFoundError }, { CloudWorktreeError }] = await Promise.all([
     import('@/lib/cloud/cloud-errors'),
     import('@/lib/cloud/cloud-worktree-errors'),
   ]);
   if (error instanceof CloudNotFoundError) return notFound();
-  // The REST Retry-After (a waking sandbox's 2 s), so the page holds as it does.
   if (error instanceof CloudWorktreeError)
     return contextUnavailable(
       error.message,
@@ -206,7 +160,6 @@ async function refusal(
       import('@/lib/cloud/cloud-billing'),
       import('@/lib/agentic-core/core-facade'),
     ]);
-  // The REST 402: nothing changes until the user adds funds.
   if (error instanceof CloudBillingError)
     return contextUnavailable(error.message, {
       reason: 'insufficient_credits',
@@ -222,7 +175,6 @@ async function refusal(
   throw error;
 }
 
-/** The caller's worktree the scope names, read through the REST read. */
 async function worktreeOf(
   deps: WebCoreScriptDeps,
   session: WebCoreSession,
@@ -253,7 +205,6 @@ async function worktreeOf(
   } catch (error) {
     throw await refusal(error, transient);
   }
-  // Another project's worktree is not this scope's.
   if (
     worktree === null ||
     worktree.workspaceId !== canonicalizeUuid(workspaceId)
@@ -275,13 +226,8 @@ const INSTRUCTIONS = WORKER_SCRIPT_INSTRUCTION_DEFINITIONS;
 const EXECUTE = INSTRUCTIONS['worker.script.execute'];
 const CANCEL = INSTRUCTIONS['worker.script.execution.cancel'];
 
-/**
- * A cloud run is never `lost` or `orphaned`: the cloud keeps its outcome, and
- * no restart leaves its process behind.
- */
 type RunStatus = Exclude<WorkerScriptExecution['status'], 'lost' | 'orphaned'>;
 
-/** The run's status, or null while the command has not run. */
 function statusOf(setup: CloudWorktreeSetupStatus): RunStatus | null {
   switch (setup.status) {
     case 'pending':
@@ -293,8 +239,6 @@ function statusOf(setup: CloudWorktreeSetupStatus): RunStatus | null {
     case 'succeeded':
       return 'success';
     case 'failed':
-      // Core reports a stopped run without an exit code (setupFromSandbox);
-      // one that never started says why in startError.
       return setup.exitCode === null &&
         setup.timedOut !== true &&
         setup.startError === undefined
@@ -303,20 +247,13 @@ function statusOf(setup: CloudWorktreeSetupStatus): RunStatus | null {
   }
 }
 
-/** When the run started, or ended when it never started; null before either. */
 function runTime(setup: CloudWorktreeSetupStatus): number | null {
   return setup.startedAtMs ?? setup.finishedAtMs ?? null;
 }
 
-/** Core's run key form: a UUID, versions 1 to 8. */
 const CORE_RUN_KEY =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-/**
- * The run's id: Core's key for it, which is execute's executionId for a run
- * the web core started. A status the cloud recorded before it kept the key
- * gets one derived from the run's start.
- */
 function executionIdOf(
   worktree: CloudWorktreeSummaryDto,
   script: CloudWorktreeSetupScript,
@@ -355,7 +292,6 @@ function descriptorOf(
   };
 }
 
-/** The output the cloud kept: the run's tail, or why it never started. */
 function outputOf(setup: CloudWorktreeSetupStatus): string {
   return setup.output ?? setup.startError ?? '';
 }
@@ -368,14 +304,12 @@ function logOf(
   const { setup } = script;
   const status = statusOf(setup);
   const startedAtMs = runTime(setup);
-  // A command queued but not started yet has no run to read.
   if (status === null || startedAtMs === null) return null;
   const output = outputOf(setup);
   return {
     execution: {
       executionId: executionIdOf(worktree, script),
       script: descriptorOf(script),
-      // shortcut: the cloud does not record who started a run; every run reads as setup's own until it does.
       invocation: 'automatic-setup',
       status,
       startedAt: new Date(startedAtMs).toISOString(),
@@ -408,7 +342,6 @@ function resultOf(
     timedOut: setup.timedOut === true,
     durationMs: setup.durationMs ?? 0,
     outputBytes: Buffer.byteLength(outputOf(setup)),
-    // The cloud keeps the tail, marked with a leading ellipsis, past its cap.
     outputTruncated: (setup.output?.length ?? 0) > SETUP_OUTPUT_MAX_LENGTH,
     recorded: true,
   };
@@ -423,20 +356,12 @@ function setupBlocked(): WebCoreError {
   );
 }
 
-/** The run a call is bound to was replaced; its outcome is not kept. */
 function runReplaced(): WebCoreError {
   return contextUnavailable('A later setup run replaced this one.', {
     reason: 'run_replaced',
   });
 }
 
-/**
- * Reads the script until `classify` says its run is done, up to the wait or
- * the request deadline; until then the retry with the same key waits again.
- * A run also reads blocked between Core's terminal status write and its
- * lease release (termination not yet confirmed), so a blocked setup is waited
- * on too; one still blocked when the wait ends answers why.
- */
 async function settled(
   deps: WebCoreScriptDeps,
   session: WebCoreSession,
@@ -483,20 +408,11 @@ function ended(setup: CloudWorktreeSetupStatus): boolean {
   return status !== null && status !== 'running';
 }
 
-/**
- * The keyed instructions' request metadata. Their schemas leave `_meta` to
- * the envelope, as the kernel does, while the dispatcher keeps it in a keyed
- * call's params, so `keyed` splits it off before the schema reads the rest.
- */
 const KeyedMetaSchema = CanopyRequestMetadataSchema.extend({
   idempotencyKey: z.string().min(1).max(512),
 });
 type KeyedMeta = z.output<typeof KeyedMetaSchema>;
 
-/**
- * What the first call recorded: the run current before it, so a retry can
- * tell its own run not started yet from a later one that replaced it.
- */
 const Started = z.strictObject({ previous: z.string().nullable() });
 
 export async function executeWebCoreScript(
@@ -522,7 +438,6 @@ export async function executeWebCoreScript(
     ...(params.timeoutMs === null ? [] : ['timeoutMs']),
     ...(params.priority === 'normal' ? [] : ['priority']),
     ...(params.terminal === undefined ? [] : ['terminal']),
-    // It becomes Core's key for the run, which Core takes only as a UUID.
     ...(CORE_RUN_KEY.test(params.executionId) ? [] : ['executionId']),
   ];
   if (unserved.length > 0) throw unavailableHere(unserved);
@@ -540,10 +455,7 @@ export async function executeWebCoreScript(
       retry: { kind: 'same_idempotency_key' },
     });
   const key = _meta.idempotencyKey;
-  // The caller's executionId is Core's key for the run, so the run carries
-  // that id in get, list and cancel, and Core never runs one key twice.
   const runKey = params.executionId;
-  // The outcome is kept under the key, so a retry after it replays it.
   return deps.withIdempotency(
     session,
     { name: 'worker.script.execute', result: EXECUTE.result },
@@ -572,9 +484,6 @@ export async function executeWebCoreScript(
         async () => ({ previous: current }),
       );
       if (current !== runKey && current !== previous) throw runReplaced();
-      // Not started yet, refused, left uncertain, or admitted but not yet
-      // acknowledged by Core (pending under this key): ask again under the
-      // same key, which the cloud replays and Core never runs twice.
       if (current !== runKey || script.setup.status === 'pending') {
         if (script.setup.status === 'blocked') throw setupBlocked();
         if (statusOf(script.setup) === 'running')
@@ -590,8 +499,6 @@ export async function executeWebCoreScript(
             runKey,
           );
         } catch (error) {
-          // A start the cloud admitted under this key is this call's run even
-          // when Core's answer is not in yet: wait for it, as a retry would.
           const after = await worktreeOf(
             deps,
             session,
@@ -621,7 +528,6 @@ export async function executeWebCoreScript(
   );
 }
 
-/** What the stop recorded: the run it asked to stop, or null when none ran. */
 const Stopped = z.strictObject({ runKey: z.string().nullable() });
 
 export async function cancelWebCoreScript(
@@ -644,8 +550,6 @@ export async function cancelWebCoreScript(
         params.scope,
         'same_idempotency_key',
       );
-      // The run to stop is recorded before the stop is sent, so a retry after
-      // an uncertain stop can only ever reach that run.
       const target = await deps.withIdempotency(
         session,
         { name: 'worker.script.execution.cancel#target', result: Stopped },
@@ -661,7 +565,6 @@ export async function cancelWebCoreScript(
           )
             return { runKey: null };
           const { runKey } = script.setup;
-          // Only a run Core has keyed can be stopped by name.
           if (
             runKey === undefined ||
             (script.setup.status !== 'stopping' &&
@@ -684,8 +587,6 @@ export async function cancelWebCoreScript(
           const script = scriptOf(worktree, params.scriptKey);
           if (script === undefined || script.setup.runKey !== runKey)
             throw runReplaced();
-          // A run already stopping or ended needs no stop; only one whose
-          // stop never landed is asked again, by its key alone.
           if (
             script.setup.status === 'running' &&
             script.setup.canCancel === true
@@ -699,9 +600,6 @@ export async function cancelWebCoreScript(
                 runKey,
               );
             } catch (error) {
-              // The cloud refuses a stop for a run that already ended before
-              // Core confirmed it, as after a stop whose answer was lost: once
-              // the run reads stopping or ended, answer it as the stop would.
               const after = scriptOf(
                 await worktreeOf(
                   deps,
@@ -714,8 +612,6 @@ export async function cancelWebCoreScript(
               if (after?.runKey !== runKey)
                 throw await refusal(error, 'same_idempotency_key');
               if (after.status !== 'stopping' && !ended(after)) {
-                // The cloud's answer for a stop Core has not confirmed yet:
-                // the same request asks the recorded run again.
                 const { CloudWorktreeError } =
                   await import('@/lib/cloud/cloud-worktree-errors');
                 if (
@@ -842,7 +738,6 @@ function bind<Params, Result>(
   }): Promise<Result> => handler(DEFAULT_DEPS, session, params);
 }
 
-/** Repository worktrees, the only ones with setup, exist under Cloud Git. */
 const available = isCloudGitEnabled;
 
 const QUERIES = WORKER_SCRIPT_QUERY_DEFINITIONS;

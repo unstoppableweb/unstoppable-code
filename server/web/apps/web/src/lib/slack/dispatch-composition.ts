@@ -1,12 +1,3 @@
-// ---------------------------------------------------------------------------
-// The Slack dispatch consumer's production wiring (CAN-7607): the channel stores,
-// the mention resolver, the worker's shared session pool (owned by
-// `worker-composition.ts`, CAN-7608), the bot token read,
-// the Slack Web API client and the reply publisher. The Slack worker loads
-// this with a dynamic import after its secrets are mounted, so every module
-// that reads the environment sees them.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { randomUUID } from 'node:crypto';
 import { resolveBrandById } from '@/lib/brand';
@@ -54,14 +45,8 @@ import {
   userInfo,
 } from './web-api';
 
-/** The brand the Slack bot speaks for; the worker has no request host. */
 export const SLACK_BOT_BRAND_ID = 'unstoppable-code';
 
-/**
- * The bot's product name and link origin, or null when neither the brand's
- * canonical origin nor `BETTER_AUTH_URL` gives one. The consumer doesn't
- * start without it.
- */
 export function resolveSlackBotCopyContext(
   env: NodeJS.ProcessEnv = process.env,
 ): SlackCopyContext | null {
@@ -87,19 +72,14 @@ export interface SlackDispatchConsumer {
     job: SlackDispatchJob | null,
     context: SlackDispatchContext,
   ): Promise<'ack' | 'nack'>;
-  /** Closes the reply publisher's own Pub/Sub client. */
   closePublisher(): Promise<void>;
 }
 
-/** The dispatch consumer over the worker's shared session `pool`. */
 export function createSlackDispatchConsumer(
   copy: SlackCopyContext,
   pool: HostedSessionPool,
 ): SlackDispatchConsumer {
   const slackOptions = { timeoutMs: SLACK_DISPATCH_SLACK_CALL_TIMEOUT_MS };
-  // The greeting dedupe's `conversations.replies` calls spend the workspace's
-  // shared thread-read budget (CAN-7749): each is noted after it settles. A
-  // note never fails or changes the read; it waits at most its lock timeout.
   const repliesNotes = createSlackRepliesNoteBinding(
     createPrismaSlackRepliesBudget(),
   );

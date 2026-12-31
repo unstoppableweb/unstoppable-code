@@ -15,7 +15,6 @@ import {
   type ToolError,
 } from './tool-errors';
 
-/** What a tool's semantic service returns before result shaping. */
 export type ToolServiceOutcome<Output> =
   | { ok: true; output: Output; text: string }
   | { ok: false; error: ToolError };
@@ -57,12 +56,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * The tool's zod object schema as the registry's Draft 2020-12 object
- * schema. Throws at module load for a schema that is not a strict object.
- */
 export function objectJsonSchema(schema: z.ZodType): ObjectJsonSchema {
-  // Input mode keeps a non-strict object open, so strictness is visible.
   const json = z.toJSONSchema(schema, { target: 'draft-2020-12', io: 'input' });
   const properties = json.properties;
   if (
@@ -91,11 +85,6 @@ export function objectJsonSchema(schema: z.ZodType): ObjectJsonSchema {
 
 const SAFE_FIELD_NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 
-/**
- * The top-level argument names a strict input refused, for naming them back
- * to an agent whose cached tool list is older than the served one. Names that
- * do not look like field names are not echoed.
- */
 function unknownTopLevelFields(
   issues: readonly z.core.$ZodIssue[],
 ): string | null {
@@ -108,11 +97,6 @@ function unknownTopLevelFields(
   return names.slice(0, 5).join(', ');
 }
 
-/**
- * The `invalid_argument` message for a refused input. Refinements carry
- * authored rules the agent can act on; unknown fields are ones an older tool
- * list may still show; other mismatches keep the generic sentence.
- */
 function inputErrorMessage(
   toolName: string,
   issues: readonly z.core.$ZodIssue[],
@@ -132,10 +116,6 @@ function inputErrorMessage(
   return `${toolName} does not take ${unknownFields}. If your tool list shows ${pronoun}, refresh it from this server.${others}`;
 }
 
-/**
- * A registry entry from a typed spec: arguments are validated before the
- * service runs and its output is validated before it is returned.
- */
 export function defineTool<
   Input extends Record<string, unknown>,
   Output extends Record<string, unknown>,

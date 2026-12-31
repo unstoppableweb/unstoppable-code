@@ -12,11 +12,6 @@ interface RouteContext {
   params: Promise<{ chatId: string }>;
 }
 
-/**
- * Stops every live background task of a cloud chat's session (CAN-5205,
- * security B6). Core picks the tasks from its own registry; the request
- * names none. Only the owner or a `PROMPT` member may.
- */
 export const POST = cloudRoute(
   'chats/[chatId]/agent-tasks/stop-all',
   async (request: Request, context: RouteContext) => {

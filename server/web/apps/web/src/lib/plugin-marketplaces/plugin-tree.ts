@@ -74,17 +74,13 @@ export interface BuildMarketplacePluginArtifactsInput {
   strict?: boolean;
   format?: 'claude' | 'codex';
   resolvedManifest?: Readonly<Record<string, unknown>>;
-  /** Full publisher tree listing, relative to this plugin root, before filtering. */
   publisherPaths?: readonly string[];
-  /** Standalone skill ingestion has its own semantics, never a synthetic native manifest. */
   itemKind?: 'plugin' | 'skill';
-  /** Original standalone entrypoint, before projection under a generated plugin. */
   sourceSkillFile?: Buffer;
 }
 
 export interface MarketplacePluginArtifacts {
   harnessCompatibility?: HarnessCompatibility;
-  /** Bounded diagnostic only, excluded from runtime artifacts and identity. */
   harnessCompatibilityError?: 'classification_failed';
   listing: MarketplaceListingMetadata;
   artifacts: CuratedPluginTreeArtifacts;
@@ -168,7 +164,6 @@ function pluginManifest(value: Record<string, unknown>): ClaudePluginManifest {
   };
 }
 
-/** Derive only from original source bytes; generated artifacts carry no provenance. */
 function sourceCompatibility(
   input: BuildMarketplacePluginArtifactsInput,
   manifest: Readonly<Record<string, unknown>>,
@@ -197,16 +192,13 @@ function sourceCompatibility(
       continue;
     const bytes = input.files.get(path);
     if (bytes === undefined) {
-      // The download filter fetches only some native manifests.
       unreadPublisherManifests.push(path);
       continue;
     }
     try {
       const value: unknown = JSON.parse(bytes.toString('utf8'));
       publisherManifests.push({ path, manifest: value });
-    } catch {
-      // Malformed optional native evidence must not fail artifact generation.
-    }
+    } catch {}
   }
   const inventory = buildPluginMemberInventory({
     files: input.files,
@@ -243,7 +235,6 @@ function sourceCompatibility(
   for (const path of configPaths) {
     const present = paths?.includes(path);
     if (!present && !input.files.has(path)) {
-      // Defaults may be absent, but an explicitly referenced config may not.
       if (referencedPaths.has(path)) complete = false;
       continue;
     }
@@ -276,8 +267,6 @@ function sourceCompatibility(
       return config ? [config] : [];
     });
   };
-  // Inventory intentionally skips malformed members. That is not evidence
-  // those members are absent: keep conversion metadata unknown instead.
   for (const config of declaredConfigs('hooks', 'hooks/hooks.json')) {
     if (config.hooks !== undefined && !isRecord(config.hooks)) complete = false;
     if (
@@ -366,10 +355,6 @@ function sourceCompatibility(
     cursorMissingSkills: inventory.skills.some(
       (skill) => !cursorSkillPaths.has(skill.path),
     ),
-    // Conventional plugin MCP definitions have no account-only connection
-    // semantics. Unknown definitions are excluded below, not guessed loadable.
-    // Legacy SSE support is not established for every harness, so a plugin
-    // with an SSE server stays unknown rather than reading Full.
     mcpHarnesses: inventory.mcpServers.map(() =>
       legacySse
         ? undefined
@@ -380,8 +365,6 @@ function sourceCompatibility(
     claude?: CompatibilityFacetEvidence;
     codex?: CompatibilityFacetEvidence;
   } = input.format === 'codex' ? { codex: facet } : { claude: facet };
-  // The other publisher facet wins for some targets, but its custom roots
-  // were not necessarily downloaded by this facet's subtree filter.
   if (input.format === 'codex' && paths?.includes('.claude-plugin/plugin.json'))
     facets.claude = { ...facet, complete: false };
   if (input.format !== 'codex' && paths?.includes('.codex-plugin/plugin.json'))
@@ -411,7 +394,6 @@ function renderManifest(value: Readonly<Record<string, unknown>>): Buffer {
   return Buffer.from(`${JSON.stringify(value, null, 2)}\n`, 'utf8');
 }
 
-/** A hooks file reduced to its Mod `modules` list, or null when it has none. */
 function modulesOnlyHooksFile(content: PluginFileContent): string | null {
   try {
     const parsed: unknown = JSON.parse(
@@ -509,7 +491,6 @@ function componentPaths(
   return { roots, manifest };
 }
 
-/** Closed runtime manifest: metadata plus validated component roots only. */
 function runtimeManifest(
   rawManifest: Readonly<Record<string, unknown>>,
   paths: ComponentPaths,
@@ -633,7 +614,6 @@ const COMPONENT_KEYS = [
   'lspServers',
 ] as const;
 
-/** Resolve the provider's marketplace authority rules before reading its tree. */
 export function resolveMarketplacePluginManifest(
   input: BuildMarketplacePluginArtifactsInput,
 ): Readonly<Record<string, unknown>> {
@@ -677,7 +657,6 @@ export function resolveMarketplacePluginManifest(
   return merged;
 }
 
-/** Keep preflight, inventory, and projection scoped to the same declarations. */
 export function marketplacePluginSubtreeFilter(
   pluginKey: string,
   rawManifest: Readonly<Record<string, unknown>>,
@@ -780,7 +759,6 @@ function assertBundleSafeArtifacts(
   }
 }
 
-/** Validate, strip executable hooks, project, cap, hash, and assemble blobs. */
 export function buildMarketplacePluginArtifacts(
   input: BuildMarketplacePluginArtifactsInput,
 ): MarketplacePluginArtifacts {
@@ -790,7 +768,6 @@ export function buildMarketplacePluginArtifacts(
   try {
     harnessCompatibility = sourceCompatibility(input, rawManifest);
   } catch {
-    // Derivation is optional. Never retain stale success or fail the item.
     harnessCompatibility = undefined;
     harnessCompatibilityError = 'classification_failed';
   }
@@ -828,8 +805,6 @@ export function buildMarketplacePluginArtifacts(
     if (!filter(path)) continue;
     if (hookPath(path) || hookPaths.has(path)) {
       removedHookFile = true;
-      // The inventory sees only a hooks file's Mod declaration, so settings
-      // hooks stay out of it as before; `files` never contains hooks.
       const modulesOnly = modulesOnlyHooksFile(content);
       if (modulesOnly !== null) inventoryFiles.set(path, modulesOnly);
       continue;
@@ -846,8 +821,6 @@ export function buildMarketplacePluginArtifacts(
     }
     files.set(path, content);
   }
-  // Inventory keeps file references to hooks so it can find Mods there; an
-  // inline hooks object holds settings hooks only and stays out.
   const inventoryManifest = pluginManifest(
     typeof rawManifest.hooks === 'string' || Array.isArray(rawManifest.hooks)
       ? { ...sanitizedManifest, hooks: rawManifest.hooks }

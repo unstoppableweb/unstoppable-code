@@ -1,22 +1,10 @@
-// ---------------------------------------------------------------------------
-// Pull request REST calls with a user token (REG-3025). Server-only.
-//
-// Thin, validated wrappers over `GitHubUserClient`: each builds one path from
-// validated names, parses GitHub's JSON with a schema that keeps only the
-// fields Canopy reads, and throws `GitHubApiError` kind `invalid-response` for
-// a malformed body. Product policy (which PR counts, what is ready to merge)
-// lives in `lib/cloud/cloud-pull-requests.ts`.
-// ---------------------------------------------------------------------------
-
 import { z } from 'zod';
 import { GitHubApiError } from './app-client';
 import { isGitHubOwnerLogin, isGitHubRepositoryName } from './repository-url';
 import type { GitHubUserClient } from './user-client';
 
 const FULL_SHA = /^[0-9a-f]{40}$/;
-/** GitHub's largest page for these lists. */
 const PAGE_SIZE = 100;
-/** Pages read before a list is reported incomplete (1,000 items). */
 const MAX_PAGES = 10;
 
 export interface GitHubRepositoryRef {
@@ -43,19 +31,14 @@ export interface GitHubPull {
   readonly updatedAt: string;
   readonly title: string;
   readonly body: string;
-  /** Issue comments plus review comments. */
   readonly commentCount: number;
-  /** Issue (conversation) comments only. */
   readonly conversationCommentCount: number;
   readonly labels: readonly GitHubPullLabel[];
   readonly headRef: string;
   readonly headSha: string;
-  /** GitHub's numeric id of the head repository; null when it was deleted. */
   readonly headRepositoryId: string | null;
   readonly baseRef: string;
-  /** The base branch commit GitHub reports for the pull request. */
   readonly baseSha: string | null;
-  /** Only on a single-PR read; `null` while GitHub computes it. */
   readonly mergeable: boolean | null | undefined;
   readonly mergeableState: string | undefined;
 }
@@ -66,10 +49,8 @@ export interface GitHubCheckRun {
   readonly status: string;
   readonly conclusion: string | null;
   readonly detailsUrl: string | null;
-  /** GitHub's opaque node id. */
   readonly nodeId: string | null;
   readonly completedAt: string | null;
-  /** The GitHub App that runs it: one name can be two apps' checks. */
   readonly appId: number | null;
 }
 
@@ -77,21 +58,17 @@ export interface GitHubCommitStatus {
   readonly context: string;
   readonly state: string;
   readonly targetUrl: string | null;
-  /** GitHub's opaque node id. */
   readonly nodeId: string | null;
   readonly createdAt: string | null;
 }
 
 export interface GitHubCombinedStatus {
   readonly sha: string;
-  /** GitHub's combined state over every status of the commit. */
   readonly state: string;
   readonly statuses: readonly GitHubCommitStatus[];
-  /** False when GitHub reports more statuses than were read. */
   readonly complete: boolean;
 }
 
-/** A list read page by page; `complete` is false when pages were left. */
 export interface GitHubList<T> {
   readonly items: readonly T[];
   readonly complete: boolean;
@@ -239,10 +216,6 @@ function assertNumber(number: number): void {
   }
 }
 
-/**
- * Pull requests whose head is `owner:branch`, newest first: the open ones
- * (a head has few; up to 100), or the newest ten closed or of any state.
- */
 export async function listPullRequestsForHead(
   client: GitHubUserClient,
   ref: GitHubRepositoryRef & {
@@ -264,7 +237,6 @@ export async function listPullRequestsForHead(
   return raw.map(toPull);
 }
 
-/** One pull request, with GitHub's mergeability fields. */
 export async function getPullRequest(
   client: GitHubUserClient,
   ref: GitHubRepositoryRef & { readonly number: number },
@@ -282,7 +254,6 @@ function pageQuery(page: number): string {
   return `per_page=${PAGE_SIZE}&page=${page}`;
 }
 
-/** Check runs of exactly one commit, every page up to 1,000 runs. */
 export async function listCheckRuns(
   client: GitHubUserClient,
   ref: GitHubRepositoryRef & { readonly sha: string },
@@ -316,7 +287,6 @@ export async function listCheckRuns(
   return { items: runs, complete: false };
 }
 
-/** Legacy commit statuses of exactly one commit, up to 1,000. */
 export async function getCombinedStatus(
   client: GitHubUserClient,
   ref: GitHubRepositoryRef & { readonly sha: string },
@@ -354,7 +324,6 @@ export async function getCombinedStatus(
   };
 }
 
-/** Submitted reviews of a pull request, oldest first, up to 1,000. */
 export async function listReviews(
   client: GitHubUserClient,
   ref: GitHubRepositoryRef & { readonly number: number },
@@ -380,20 +349,10 @@ const repositorySchema = z.object({
 });
 
 export interface GitHubRepositoryAccess {
-  /** GitHub's numeric id of the repository now at the name. */
   readonly id: string;
-  /**
-   * Whether the token's user may push. A repository read is not push
-   * authorization, so a body without permissions reads as no push.
-   */
   readonly canPush: boolean;
 }
 
-/**
- * The repository now at `owner/repo` and the user's push permission on it, or
- * null when no repository answers there (deleted, hidden, or renamed away: a
- * redirect is never followed).
- */
 export async function getRepositoryAccess(
   client: GitHubUserClient,
   ref: GitHubRepositoryRef,
@@ -426,8 +385,6 @@ const reviewThreadsSchema = z.object({
               .enum(['APPROVED', 'CHANGES_REQUESTED', 'REVIEW_REQUIRED'])
               .nullable()
               .optional()
-              // A decision GitHub adds later reads as none rather than
-              // failing the panel's thread count.
               .catch(null),
             reviewThreads: z.object({
               totalCount: z.number().int().nonnegative(),
@@ -450,21 +407,15 @@ const REVIEW_THREADS_QUERY =
   'query ReviewThreads($owner: String!, $repo: String!, $number: Int!, $after: String) { repository(owner: $owner, name: $repo) { pullRequest(number: $number) { reviewDecision reviewThreads(first: 100, after: $after) { totalCount nodes { isResolved } pageInfo { hasNextPage endCursor } } } } }';
 
 export interface GitHubReviewSummary {
-  /** GitHub's decision; null when the repository requires none. */
   readonly decision:
     | 'APPROVED'
     | 'CHANGES_REQUESTED'
     | 'REVIEW_REQUIRED'
     | null;
   readonly threadCount: number;
-  /** Null when there are more threads than the pages read. */
   readonly unresolvedThreadCount: number | null;
 }
 
-/**
- * The review decision and review threads of a pull request, through GraphQL
- * (REST has neither), reading up to `maxPages` pages of 100 threads.
- */
 export async function readReviewSummary(
   client: GitHubUserClient,
   ref: GitHubRepositoryRef & { readonly number: number },
@@ -511,11 +462,6 @@ export async function readReviewSummary(
   }
 }
 
-/**
- * Unresolved review threads of a pull request, from one page. `null` when it
- * has more threads than that page reads, so the count is unknown. The shared
- * query's decision is for the web core's projection; the panel ignores it.
- */
 export async function countUnresolvedReviewThreads(
   client: GitHubUserClient,
   ref: GitHubRepositoryRef & { readonly number: number },
@@ -523,7 +469,6 @@ export async function countUnresolvedReviewThreads(
   return (await readReviewSummary(client, ref)).unresolvedThreadCount;
 }
 
-/** Opens a same-repository pull request. */
 export async function createPullRequest(
   client: GitHubUserClient,
   ref: GitHubRepositoryRef & {
@@ -553,7 +498,6 @@ const branchSchema = z.object({
   commit: z.object({ sha: z.string().regex(FULL_SHA) }),
 });
 
-/** The SHA a branch points at on GitHub, or null when it does not exist. */
 export async function getBranchHead(
   client: GitHubUserClient,
   ref: GitHubRepositoryRef & { readonly branch: string },
@@ -577,18 +521,12 @@ const compareSchema = z.object({
   ahead_by: z.number().int().min(0),
 });
 
-/**
- * How many commits `branch` on GitHub has past commit `sha` (CAN-6508): its
- * compare's `ahead_by` when `branch` is strictly ahead, else 0 (identical,
- * behind or diverged), and 0 when GitHub has no such commit or branch.
- */
 export async function getBranchCommitsAhead(
   client: GitHubUserClient,
   ref: GitHubRepositoryRef & { readonly branch: string; readonly sha: string },
 ): Promise<number> {
   try {
     const raw = await client.get(
-      // One commit per page: only the counts are read.
       `${repoPath(ref)}/compare/${ref.sha}...${encodeURIComponent(ref.branch)}?per_page=1`,
       parseWith(compareSchema, 'compare'),
     );
@@ -613,7 +551,6 @@ const checkContextSchema = z.union([
     context: z.string(),
     state: z.string(),
   }),
-  // A context type GitHub adds later is skipped rather than failing the read.
   z.object({ __typename: z.string() }).transform(() => null),
 ]);
 
@@ -666,7 +603,6 @@ const pullRequestStatusSchema = z.object({
                       .nullable(),
                   ),
                 })
-                // GitHub leaves it out when the checks are withheld.
                 .nullable()
                 .optional(),
             })
@@ -702,7 +638,6 @@ export type GitHubCheckContext =
       readonly state: string;
     };
 
-/** GitHub's status of one pull request, as its GraphQL API reports it. */
 export interface GitHubPullRequestStatusRead {
   readonly url: string;
   readonly title: string;
@@ -718,14 +653,8 @@ export interface GitHubPullRequestStatusRead {
     | 'CHANGES_REQUESTED'
     | 'REVIEW_REQUIRED'
     | null;
-  /** Null when the pull request is not in a merge queue. */
   readonly mergeQueuePosition: number | null;
   readonly inMergeQueue: boolean;
-  /**
-   * The head commit's check rollup: its state, its first 100 contexts and
-   * their total. Null when the commit has none; `withheld` when GitHub
-   * refused the checks to the credential.
-   */
   readonly checks:
     | 'withheld'
     | {
@@ -745,12 +674,6 @@ function isChecksPath(path: readonly (string | number)[] | undefined): boolean {
   );
 }
 
-/**
- * One pull request's status through GraphQL, in one request: lifecycle,
- * branches, mergeability, review decision, merge queue entry and the head
- * commit's checks. Null when GitHub reports no such repository or pull
- * request, which is also how it answers one the token cannot see.
- */
 export async function readPullRequestStatus(
   client: GitHubUserClient,
   ref: GitHubRepositoryRef & { readonly number: number },
@@ -770,15 +693,12 @@ export async function readPullRequestStatus(
   if (errors.some((error) => error.type === 'RATE_LIMITED')) {
     throw new GitHubApiError('GitHub GraphQL rate limit', 200, true);
   }
-  // Errors confined to the head commit's checks only withhold the checks.
   const others = errors.filter((error) => !isChecksPath(error.path));
   if (others.some((error) => error.type === 'FORBIDDEN')) {
     throw new GitHubApiError('GitHub refused the pull request', 403);
   }
   const pull = raw.data?.repository?.pullRequest ?? null;
   if (pull === null) {
-    // Only GitHub's own NOT_FOUND is "no such pull request"; an answer
-    // without data or errors is unreadable, never a cached absence.
     if (
       others.length > 0 &&
       others.every((error) => error.type === 'NOT_FOUND')

@@ -24,20 +24,12 @@ async function rejectServiceAccountOwnedRecord(
   return user?.isServiceAccount ? false : undefined;
 }
 
-/**
- * Better Auth database hook that prevents API-only service accounts from
- * receiving browser or bearer sessions.
- */
 export async function rejectServiceAccountSessionCreate(
   session: UserOwnedAuthRecord,
 ): Promise<false | undefined> {
   return rejectServiceAccountOwnedRecord(session);
 }
 
-/**
- * Better Auth database hook that prevents social, OAuth, or credential
- * identities from being linked to an API-only service account.
- */
 export async function rejectServiceAccountAccountLink(
   account: UserOwnedAuthRecord,
 ): Promise<false | undefined> {

@@ -12,22 +12,11 @@ interface RouteContext {
   params: Promise<{ chatId: string }>;
 }
 
-/**
- * Rolling-deploy compatibility shim (remove after pre-slim clients drain):
- * clients loaded before the slim contract landed validate `version === 1`, a
- * non-empty per-row `insertText`, and a `section` on every row, and would
- * reject the slim `{ rows }` response until their tab reloads. The current
- * client guard is property-presence based and ignores these extra fields.
- */
 interface LegacyCompatInvocableRow extends CapabilityInvocableInventoryRow {
   insertText: string;
   section: 'promoted' | 'available';
 }
 
-/**
- * List slash-invocable skills for one owned cloud chat (REG-2832). The web
- * core serves the same rows as `core.catalog.invocables.list` (CAN-6111).
- */
 export const GET = cloudRoute(
   'chats/[chatId]/invocables',
   async (request: Request, context: RouteContext) => {
@@ -41,13 +30,6 @@ export const GET = cloudRoute(
       return Response.json({ rows });
     }
 
-    // Shape: `CapabilityInvocableInventoryResponse`
-    // (`@/lib/capabilities/invocable-inventory-contract`) — the slim rows are
-    // the source of truth. `version` and the legacy per-row fields are added
-    // only at this serialization edge for pre-slim clients still open across
-    // a rolling deploy (see `LegacyCompatInvocableRow`).
-    // Those clients always insert `/${name} ` and cannot disable unavailable
-    // rows, so omit anything their contract cannot represent faithfully.
     const compatRows: LegacyCompatInvocableRow[] = rows
       .filter(
         (row) =>

@@ -27,10 +27,6 @@ interface SessionExportMetadataRecord {
   updatedAt: Date;
 }
 
-/**
- * Explicit metadata-only projection for every non-bundle query. Keep `bundle`
- * out of this selector so list/detail/upload responses never load the bytea.
- */
 export const SESSION_EXPORT_METADATA_SELECT = {
   externalId: true,
   title: true,

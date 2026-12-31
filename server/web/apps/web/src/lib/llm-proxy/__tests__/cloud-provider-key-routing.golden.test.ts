@@ -1,35 +1,28 @@
-// Golden: a cloud chat's `byok/` model reaches only Anthropic or OpenAI with
-// the person's own key, through the real proxy routes and the real
-// DNS-pinned transport. It must never touch AI Credits, never forward the
-// session token, never log or echo the key, and refuse with the codes
-// clients read.
+import { POST as messages } from '@/app/api/v1/llm-proxy/anthropic/[...path]/route';
+import { POST as responses } from '@/app/api/v1/llm-proxy/openai/responses/[...path]/route';
 import { byokModelGatewayId } from '@/lib/model-gateway/cloud-model-id';
 
 const USER_ID = 7;
 const PERSONAL_ORG = '33333333-3333-4333-8333-333333333333';
 const ORG = '11111111-1111-4111-8111-111111111111';
-const ANTHROPIC_KEY = 'sk-ant-person-secret-key';
-const OPENAI_KEY = 'sk-proj-person-secret-key';
-const TWINS = [
-  {
-    provider: 'anthropic',
-    providerModelId: 'claude-x-1',
-    hostedGatewayId: 'anthropic/claude-x',
-    label: 'Claude X',
-    contextWindow: 200000,
-    harness: 'claude',
-    thinkingLevels: [],
-  },
-  {
-    provider: 'openai',
-    providerModelId: 'gpt-x',
-    hostedGatewayId: 'openai/gpt-x',
-    label: 'GPT X',
-    contextWindow: 200000,
-    harness: 'codex',
-    thinkingLevels: [],
-  },
-];
+const KEYS = {
+  anthropic: 'sk-ant-person-secret-key',
+  openai: 'sk-proj-person-secret-key',
+};
+const mockTwin = (
+  provider: string,
+  providerModelId: string,
+  hostedGatewayId: string,
+  harness: string,
+) => ({
+  provider,
+  providerModelId,
+  hostedGatewayId,
+  label: hostedGatewayId,
+  contextWindow: 200000,
+  harness,
+  thinkingLevels: [],
+});
 
 type Sent = {
   url: string;
@@ -39,16 +32,26 @@ type Sent = {
 };
 const mockSent: Sent[] = [];
 const mockCredits: string[] = [];
-const mockRejected: unknown[] = [];
 const mockLogs: string[] = [];
-const mockRejectWhere: unknown[] = [];
-let mockUpstream: () => Response;
-let mockProviderKeysOn: boolean;
-let mockGatewayOn: boolean;
-let mockOwner: { kind: 'personal' } | { kind: 'organization' };
-let mockKey: Record<string, unknown>;
-let mockOnlyGateway: boolean;
-let mockPolicyBlocked: boolean;
+const mockDefaults = () => ({
+  upstream: (): Response =>
+    new Response('data: {"type":"message_stop"}\n\n', {
+      headers: { 'content-type': 'text/event-stream' },
+    }),
+  keysOn: true,
+  owner: 'personal',
+  onlyGateway: false,
+  policyBlocked: false,
+  noKey: '',
+  listed: ['claude-x-1-20260101', 'gpt-x'],
+  saved: {
+    userId: USER_ID,
+    provider: 'ANTHROPIC',
+    revision: 5,
+    rejected: false,
+  },
+});
+let mockState = mockDefaults();
 
 jest.mock('@/lib/plugin-marketplaces/public-https-fetch', () => {
   const actual = jest.requireActual(
@@ -83,56 +86,48 @@ jest.mock('@/lib/plugin-marketplaces/public-https-fetch', () => {
               headers: sent.headers,
               body: sent.body,
             });
-            return mockUpstream();
+            return mockState.upstream();
           },
         },
       }),
   };
 });
 jest.mock('@/lib/logger', () => {
-  const record =
-    (level: string) =>
-    (...args: unknown[]): void => {
-      mockLogs.push(`${level} ${JSON.stringify(args)}`);
-    };
+  const record = (...args: unknown[]): void => {
+    mockLogs.push(JSON.stringify(args));
+  };
   const logger = {
-    debug: record('debug'),
-    info: record('info'),
-    warn: record('warn'),
-    error: record('error'),
+    debug: record,
+    info: record,
+    warn: record,
+    error: record,
     child: () => logger,
   };
   return { loggerFor: () => logger, logger };
 });
 jest.mock('@/lib/feature-flags/ai-gateway', () => ({
-  isCloudAiGatewayEnabled: async () => mockGatewayOn,
-  isCloudProviderKeysEnabled: async () => mockProviderKeysOn,
+  isCloudAiGatewayEnabled: async () => true,
+  isCloudProviderKeysEnabled: async () => mockState.keysOn,
 }));
-jest.mock('@/lib/model-gateway/cloud-key', () => ({
-  resolveCloudGatewayKey: async () => ({ ok: false, reason: 'no_key' }),
-  markCloudGatewayKeyRejected: async () => {},
+jest.mock('@/lib/model-provider-keys/provider-key-service', () => ({
+  ...jest.requireActual('@/lib/model-provider-keys/provider-key-service'),
+  resolveProviderKey: async (input: { provider: keyof typeof KEYS }) =>
+    mockState.noKey
+      ? { ok: false, reason: mockState.noKey }
+      : {
+          ok: true,
+          apiKey: KEYS[input.provider],
+          revision: mockState.saved.revision,
+          modelIds: mockState.listed,
+          modelsListed: true,
+        },
 }));
-jest.mock('@/lib/model-provider-keys/provider-key-service', () => {
-  const actual = jest.requireActual(
-    '@/lib/model-provider-keys/provider-key-service',
-  );
-  return {
-    ...actual,
-    resolveProviderKey: async ({ provider }: { provider: string }) =>
-      mockKey.ok === true
-        ? {
-            ...mockKey,
-            apiKey: provider === 'anthropic' ? ANTHROPIC_KEY : OPENAI_KEY,
-          }
-        : mockKey,
-    markProviderKeyRejected: async (input: unknown) => {
-      mockRejected.push(input);
-    },
-  };
-});
 jest.mock('@/lib/cloud/cloud-provider-key-models', () => ({
   ...jest.requireActual('@/lib/cloud/cloud-provider-key-models'),
-  loadProviderKeyTwins: async () => TWINS,
+  loadProviderKeyTwins: async () => [
+    mockTwin('anthropic', 'claude-x-1', 'anthropic/claude-x', 'claude'),
+    mockTwin('openai', 'gpt-x', 'openai/gpt-x', 'codex'),
+  ],
 }));
 jest.mock('@/lib/prisma', () => ({
   prisma: {
@@ -155,16 +150,27 @@ jest.mock('@/lib/prisma', () => ({
                 ],
                 modelGatewayDisplayName: null,
                 enforceMemberModelGateway: true,
-                modelGatewayEnforced: mockOnlyGateway,
+                modelGatewayEnforced: mockState.onlyGateway,
                 modelGatewayPromptCachePassthrough: true,
               },
             }
           : null,
     },
     cloudProviderKey: {
-      updateMany: async ({ where }: { where: unknown }) => {
-        mockRejectWhere.push(where);
-        return { count: 0 };
+      updateMany: async ({
+        where,
+      }: {
+        where: { userId: number; provider: string; revision: number };
+      }) => {
+        const { saved } = mockState;
+        const count =
+          saved.userId === where.userId &&
+          saved.provider === where.provider &&
+          saved.revision === where.revision
+            ? 1
+            : 0;
+        if (count) saved.rejected = true;
+        return { count };
       },
     },
   },
@@ -207,61 +213,57 @@ jest.mock('@/lib/work-owner/resolve-work-owner', () => ({
   requestWorkOwnerNeedsLookup: () => true,
   resolveRequestWorkOwner: async () => ({
     status: 'verified',
-    owner:
-      mockOwner.kind === 'personal'
-        ? { kind: 'personal' }
-        : { kind: 'organization', id: 10, externalId: ORG },
+    owner: { kind: mockState.owner, id: 10, externalId: ORG },
     source: 'core-session',
   }),
 }));
-jest.mock('@/lib/llm-proxy/pending-session-debits', () => {
-  const record = (name: string) => async () => {
-    mockCredits.push(name);
-    return true;
-  };
-  return {
-    cancelSessionAdmission: record('cancelSessionAdmission'),
-    finalizeSessionSpendWithoutDebit: record('finalizeSessionSpend'),
-    recordPendingSessionGeneration: record('recordPendingSessionGeneration'),
-    markPendingSessionDebitDisposition: record('markDisposition'),
-    PENDING_SESSION_DEBIT_DISPOSITION: {},
-    recordProxyAdmissionReceipt: record('recordProxyAdmissionReceipt'),
-    reserveSessionSpendWithReceipt: record('reserveSessionSpend'),
-    settlePendingSessionDebit: record('settlePendingSessionDebit'),
-    updatePendingSessionDebitReceipt: record('updatePendingDebitReceipt'),
-  };
-});
+jest.mock('@/lib/llm-proxy/pending-session-debits', () =>
+  Object.fromEntries(
+    [
+      'cancelSessionAdmission',
+      'finalizeSessionSpendWithoutDebit',
+      'recordPendingSessionGeneration',
+      'markPendingSessionDebitDisposition',
+      'PENDING_SESSION_DEBIT_DISPOSITION',
+      'recordProxyAdmissionReceipt',
+      'reserveSessionSpendWithReceipt',
+      'settlePendingSessionDebit',
+      'updatePendingSessionDebitReceipt',
+    ].map((name) => [
+      name,
+      async () => {
+        mockCredits.push(name);
+        return true;
+      },
+    ]),
+  ),
+);
 jest.mock('@/lib/billing/debit-with-org-fallback', () => ({
   debitWithOrgFallback: async () => {
     mockCredits.push('debit');
   },
 }));
 jest.mock('@/lib/model-policy/model-policy-service', () => ({
-  isModelBlockedForUser: async () => mockPolicyBlocked,
+  isModelBlockedForUser: async () => mockState.policyBlocked,
   resolvePolicyOwner: async () => undefined,
 }));
 jest.mock('@/lib/ai-gateway-models/strict-tool-schemas', () => ({
   isStrictToolSchemaGatewayModel: async () => false,
 }));
 
-// eslint-disable-next-line import/first
-import { POST as messages } from '@/app/api/v1/llm-proxy/anthropic/[...path]/route';
-// eslint-disable-next-line import/first
-import { POST as responses } from '@/app/api/v1/llm-proxy/openai/responses/[...path]/route';
-
 const realFetch = global.fetch;
-const byok = (hostedGatewayId: string, userId = USER_ID) =>
-  byokModelGatewayId({ userId, hostedGatewayId });
 
 function call(
   route: 'messages' | 'responses',
-  body: Record<string, unknown>,
+  hostedGatewayId: string,
+  body: Record<string, unknown> = {},
+  userId = USER_ID,
 ): Promise<Response> {
-  const path =
+  const [url, path] =
     route === 'messages'
-      ? 'anthropic/v1/messages?beta=true'
-      : 'openai/responses/v1/responses';
-  const request = new Request(`https://canopy.test/api/v1/llm-proxy/${path}`, {
+      ? ['anthropic/v1/messages?beta=true', ['v1', 'messages']]
+      : ['openai/responses/v1/responses', ['v1', 'responses']];
+  const request = new Request(`https://canopy.test/api/v1/llm-proxy/${url}`, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -272,29 +274,20 @@ function call(
       'anthropic-beta': 'prompt-caching-2024-07-31',
       'x-openai-internal-codex-responses-lite': '1',
     },
-    body: JSON.stringify({ stream: true, ...body }),
+    body: JSON.stringify({
+      stream: true,
+      model: byokModelGatewayId({ userId, hostedGatewayId }),
+      ...body,
+    }),
   });
+  const context = { params: Promise.resolve({ path }) };
   return route === 'messages'
-    ? messages(request, {
-        params: Promise.resolve({ path: ['v1', 'messages'] }),
-      })
-    : responses(request, {
-        params: Promise.resolve({ path: ['v1', 'responses'] }),
-      });
+    ? messages(request, context)
+    : responses(request, context);
 }
-
-const claude = () =>
-  call('messages', {
-    model: byok('anthropic/claude-x'),
-    messages: [
-      {
-        role: 'user',
-        content: [
-          { type: 'text', text: 'hi', cache_control: { type: 'ephemeral' } },
-        ],
-      },
-    ],
-  });
+const claude = (userId = USER_ID) =>
+  call('messages', 'anthropic/claude-x', { messages: [] }, userId);
+const gpt = () => call('responses', 'openai/gpt-x', { input: [] });
 
 async function expectRefusal(response: Response, code: string): Promise<void> {
   expect(response.status).toBe(400);
@@ -308,15 +301,14 @@ async function expectRefusal(response: Response, code: string): Promise<void> {
       type: 'invalid_request_error',
     },
   });
-  expect(JSON.stringify(body)).not.toContain(ANTHROPIC_KEY);
-  expect(JSON.stringify(body)).not.toContain(OPENAI_KEY);
+  expect(JSON.stringify(body)).not.toMatch(/person-secret-key/);
 }
 
 beforeAll(() => {
   process.env.AI_GATEWAY_API_KEY = 'credits-service-key';
   global.fetch = async () => {
     mockCredits.push('credits-upstream');
-    return new Response('data: {}\n\n', { status: 200 });
+    return new Response('data: {}\n\n');
   };
 });
 afterAll(() => {
@@ -325,238 +317,176 @@ afterAll(() => {
 beforeEach(() => {
   mockSent.length = 0;
   mockCredits.length = 0;
-  mockRejected.length = 0;
-  mockRejectWhere.length = 0;
   mockLogs.length = 0;
-  mockProviderKeysOn = true;
-  mockGatewayOn = true;
-  mockOwner = { kind: 'personal' };
-  mockOnlyGateway = false;
-  mockPolicyBlocked = false;
-  mockKey = {
-    ok: true,
-    revision: 5,
-    modelIds: ['claude-x-1-20260101', 'gpt-x'],
-    modelsListed: true,
-  };
-  mockUpstream = () =>
-    new Response('data: {"type":"message_stop"}\n\n', {
-      status: 200,
-      headers: { 'content-type': 'text/event-stream' },
-    });
+  mockState = mockDefaults();
 });
 afterEach(() => {
-  // The key never reaches a log line, whatever the outcome.
-  for (const line of mockLogs) {
-    expect(line).not.toContain(ANTHROPIC_KEY);
-    expect(line).not.toContain(OPENAI_KEY);
-  }
+  expect(mockCredits).toEqual([]);
+  expect(mockLogs.join()).not.toMatch(/person-secret-key/);
 });
 
-it('streams Anthropic and OpenAI own-key models from the providers without AI Credits', async () => {
-  const anthropic = await claude();
+it('streams a model on your own key straight from its provider, sending only what the provider needs', async () => {
+  const cached = {
+    type: 'text',
+    text: 'hi',
+    cache_control: { type: 'ephemeral' },
+  };
+  const anthropic = await call('messages', 'anthropic/claude-x', {
+    messages: [{ role: 'user', content: [cached] }],
+  });
   expect(anthropic.status).toBe(200);
   expect(await anthropic.text()).toBe('data: {"type":"message_stop"}\n\n');
-  const openai = await call('responses', {
-    model: byok('openai/gpt-x'),
+  const openai = await call('responses', 'openai/gpt-x', {
     input: [],
     prompt_cache_key: 'chat-1',
   });
   expect(openai.status).toBe(200);
   await openai.text();
 
-  expect(mockSent.map(({ url, address }) => [url, address])).toEqual([
-    ['https://api.anthropic.com/v1/messages?beta=true', '160.79.104.10'],
-    ['https://api.openai.com/v1/responses', '104.18.33.45'],
+  expect(
+    mockSent.map(({ body, ...sent }) => ({ ...sent, body: JSON.parse(body) })),
+  ).toEqual([
+    {
+      url: 'https://api.anthropic.com/v1/messages?beta=true',
+      address: '160.79.104.10',
+      headers: {
+        'anthropic-beta': 'prompt-caching-2024-07-31',
+        'anthropic-version': '2023-06-01',
+        'content-type': 'application/json',
+        'x-api-key': KEYS.anthropic,
+      },
+      body: expect.objectContaining({
+        model: 'claude-x-1',
+        messages: [{ role: 'user', content: [cached] }],
+      }),
+    },
+    {
+      url: 'https://api.openai.com/v1/responses',
+      address: '104.18.33.45',
+      headers: {
+        authorization: `Bearer ${KEYS.openai}`,
+        'content-type': 'application/json',
+        'x-openai-internal-codex-responses-lite': '1',
+      },
+      body: expect.objectContaining({
+        model: 'gpt-x',
+        prompt_cache_key: 'chat-1',
+      }),
+    },
   ]);
-  // Anthropic takes `x-api-key`, never `authorization`.
-  expect(Object.keys(mockSent[0].headers).sort()).toEqual([
-    'anthropic-beta',
-    'anthropic-version',
-    'content-type',
-    'x-api-key',
-  ]);
-  expect(mockSent[0].headers['x-api-key']).toBe(ANTHROPIC_KEY);
-  expect(Object.keys(mockSent[1].headers).sort()).toEqual([
-    'authorization',
-    'content-type',
-    'x-openai-internal-codex-responses-lite',
-  ]);
-  expect(mockSent[1].headers.authorization).toBe(`Bearer ${OPENAI_KEY}`);
-  for (const sent of mockSent)
-    expect(JSON.stringify(sent.headers)).not.toMatch(/csk_|session=|x-canopy/);
-
-  const anthropicBody = JSON.parse(mockSent[0].body);
-  expect(anthropicBody.model).toBe('claude-x-1');
-  expect(anthropicBody.messages[0].content[0].cache_control).toEqual({
-    type: 'ephemeral',
-  });
-  const openaiBody = JSON.parse(mockSent[1].body);
-  expect(openaiBody.model).toBe('gpt-x');
-  expect(openaiBody.prompt_cache_key).toBe('chat-1');
-  expect(mockCredits).toEqual([]);
 });
 
-it('maps provider errors to marked refusals and never falls back to AI Credits', async () => {
-  const cases: Array<[() => Response, string]> = [
-    [() => Response.json({}, { status: 403 }), 'provider_refused'],
-    [() => Response.json({}, { status: 402 }), 'provider_billing'],
-    [() => Response.json({}, { status: 404 }), 'provider_model_unavailable'],
-    [
-      () =>
-        Response.json(
-          { error: { type: 'insufficient_quota', code: 'insufficient_quota' } },
-          { status: 429 },
-        ),
-      'provider_billing',
-    ],
-    [
-      () =>
-        Response.json(
-          {
-            error: {
-              type: 'invalid_request_error',
-              message:
-                'Your credit balance is too low to access the Anthropic API.',
-            },
-          },
-          { status: 400 },
-        ),
-      'provider_billing',
-    ],
-    [
-      () =>
-        new Response(null, {
-          status: 302,
-          headers: { location: 'https://elsewhere.example.com' },
-        }),
-      'provider_unreachable',
-    ],
-  ];
-  for (const [upstream, code] of cases) {
-    mockUpstream = upstream;
-    await expectRefusal(await claude(), code);
-  }
-  mockUpstream = () => {
-    throw new Error('connect ECONNREFUSED');
+const failure =
+  (status: number, error: object = {}) =>
+  () =>
+    Response.json({ error }, { status });
+const NO_QUOTA = { type: 'insufficient_quota', code: 'insufficient_quota' };
+const LOW_BALANCE = {
+  type: 'invalid_request_error',
+  message: 'Your credit balance is too low to access the Anthropic API.',
+};
+const redirect = () =>
+  new Response(null, {
+    status: 302,
+    headers: { location: 'https://elsewhere.example.com' },
+  });
+const unreachable = () => {
+  throw new Error('connect ECONNREFUSED');
+};
+
+it.each([
+  ['a refusal', claude, failure(403), 'provider_refused'],
+  ['an unpaid account', claude, failure(402), 'provider_billing'],
+  ['a missing model', claude, failure(404), 'provider_model_unavailable'],
+  ['no quota left', claude, failure(429, NO_QUOTA), 'provider_billing'],
+  ['no OpenAI quota left', gpt, failure(429, NO_QUOTA), 'provider_billing'],
+  ['a low balance', claude, failure(400, LOW_BALANCE), 'provider_billing'],
+  ['a redirect', claude, redirect, 'provider_unreachable'],
+  ['no connection', claude, unreachable, 'provider_unreachable'],
+])(
+  'explains %s from the provider, keeping the key and AI Credits untouched',
+  async (_case, send, upstream, code) => {
+    mockState.upstream = upstream;
+    await expectRefusal(await send(), code);
+    expect(mockState.saved.rejected).toBe(false);
+  },
+);
+
+it.each([
+  ['Anthropic rate limit', claude, 429, '7'],
+  ['OpenAI rate limit', gpt, 429, '7'],
+  ['overload', claude, 529, null],
+])(
+  'passes an ordinary %s through unchanged',
+  async (_case, send, status, retryAfter) => {
+    const error = {
+      type: 'rate_limit_exceeded',
+      code: 'rate_limit_exceeded',
+      message: 'Slow down',
+    };
+    const headers = retryAfter ? { 'retry-after': retryAfter } : undefined;
+    mockState.upstream = () => Response.json({ error }, { status, headers });
+    const response = await send();
+    expect(response.status).toBe(status);
+    expect(response.headers.get('retry-after')).toBe(retryAfter);
+    expect(await response.json()).toEqual({ error });
+  },
+);
+
+it.each([
+  ['asks for the key again when the provider rejects it', 5, true],
+  ['keeps a key saved while the rejected request was running', 6, false],
+])('%s', async (_title, savedRevision, rejected) => {
+  mockState.upstream = () => {
+    mockState.saved.revision = savedRevision;
+    return failure(401)();
   };
-  await expectRefusal(await claude(), 'provider_unreachable');
-  expect(mockRejected).toEqual([]);
-  expect(mockCredits).toEqual([]);
-});
-
-it('maps OpenAI quota exhaustion on the Responses route to a billing refusal', async () => {
-  const gpt = () =>
-    call('responses', { model: byok('openai/gpt-x'), input: [] });
-  // OpenAI reports an exhausted quota as a 429; classified by body, not
-  // passed through as an ordinary rate limit.
-  mockUpstream = () =>
-    Response.json(
-      { error: { type: 'insufficient_quota', code: 'insufficient_quota' } },
-      { status: 429 },
-    );
-  await expectRefusal(await gpt(), 'provider_billing');
-  // An ordinary rate limit stays the provider's own 429.
-  mockUpstream = () =>
-    Response.json(
-      { error: { type: 'rate_limit_exceeded', code: 'rate_limit_exceeded' } },
-      { status: 429 },
-    );
-  expect((await gpt()).status).toBe(429);
-  expect(mockRejected).toEqual([]);
-  expect(mockCredits).toEqual([]);
-});
-
-it('passes ordinary 429 and 5xx through unchanged', async () => {
-  mockUpstream = () =>
-    Response.json(
-      { error: { type: 'rate_limit_error', message: 'Slow down' } },
-      { status: 429, headers: { 'retry-after': '7' } },
-    );
-  const limited = await claude();
-  expect(limited.status).toBe(429);
-  expect(limited.headers.get('retry-after')).toBe('7');
-  expect(await limited.json()).toEqual({
-    error: { type: 'rate_limit_error', message: 'Slow down' },
-  });
-  mockUpstream = () => new Response('overloaded', { status: 529 });
-  const overloaded = await claude();
-  expect(overloaded.status).toBe(529);
-  expect(await overloaded.text()).toBe('overloaded');
-  expect(mockCredits).toEqual([]);
-});
-
-it('marks the key revision the request used as rejected on a 401', async () => {
-  mockUpstream = () => Response.json({}, { status: 401 });
   await expectRefusal(await claude(), 'provider_key_rejected');
-  expect(mockRejected).toEqual([
-    { userId: USER_ID, provider: 'anthropic', revision: 5 },
-  ]);
-  expect(mockCredits).toEqual([]);
+  expect(mockState.saved.rejected).toBe(rejected);
 });
 
-it('marks only that revision, so a late 401 never marks a newer key', async () => {
-  const { markProviderKeyRejected } = jest.requireActual<
-    typeof import('@/lib/model-provider-keys/provider-key-service')
-  >('@/lib/model-provider-keys/provider-key-service');
-  await markProviderKeyRejected({
-    userId: USER_ID,
-    provider: 'anthropic',
-    revision: 4,
-  });
-  expect(mockRejectWhere).toEqual([
-    expect.objectContaining({
-      userId: USER_ID,
-      provider: 'ANTHROPIC',
-      revision: 4,
-      lastRejectedAt: null,
-    }),
-  ]);
-});
-
-it("refuses another person's own-key id", async () => {
-  await expectRefusal(
-    await call('messages', {
-      model: byok('anthropic/claude-x', USER_ID + 1),
-      messages: [],
-    }),
+it.each<[string, Partial<typeof mockState>, () => Promise<Response>, string]>([
+  [
+    "another person's key",
+    {},
+    () => claude(USER_ID + 1),
     'provider_model_unavailable',
-  );
-  expect(mockSent).toEqual([]);
-});
-
-it('refuses an own-key model under "only this gateway"', async () => {
-  mockOnlyGateway = true;
-  await expectRefusal(await claude(), 'gateway_required');
-  expect(mockSent).toEqual([]);
-});
-
-it('refuses with the flag off, for an organization, on a harness mismatch, and without a usable key', async () => {
-  mockProviderKeysOn = false;
-  await expectRefusal(await claude(), 'provider_key_feature_off');
-  mockProviderKeysOn = true;
-
-  mockOwner = { kind: 'organization' };
-  await expectRefusal(await claude(), 'provider_key_owner_unsupported');
-  mockOwner = { kind: 'personal' };
-
-  // An Anthropic model through the Responses route.
-  await expectRefusal(
-    await call('responses', {
-      model: byok('anthropic/claude-x'),
-      input: [],
-    }),
+  ],
+  [
+    'an account limited to its own gateway',
+    { onlyGateway: true },
+    claude,
+    'gateway_required',
+  ],
+  ['keys switched off', { keysOn: false }, claude, 'provider_key_feature_off'],
+  [
+    'work owned by an organization',
+    { owner: 'organization' },
+    claude,
+    'provider_key_owner_unsupported',
+  ],
+  [
+    'a model from the wrong agent',
+    {},
+    () => call('responses', 'anthropic/claude-x', { input: [] }),
     'provider_model_unavailable',
-  );
-
-  mockKey = { ok: false, reason: 'rejected' };
-  await expectRefusal(await claude(), 'provider_key_missing');
-  mockKey = { ok: false, reason: 'no_key' };
-  await expectRefusal(await claude(), 'provider_key_missing');
-
-  mockKey = { ok: true, revision: 5, modelIds: ['gpt-x'], modelsListed: true };
-  await expectRefusal(await claude(), 'provider_model_unavailable');
-
+  ],
+  ['a rejected key', { noKey: 'rejected' }, claude, 'provider_key_missing'],
+  ['no saved key', { noKey: 'no_key' }, claude, 'provider_key_missing'],
+  [
+    'a model the key does not list',
+    { listed: ['gpt-x'] },
+    claude,
+    'provider_model_unavailable',
+  ],
+  [
+    'a model blocked by policy',
+    { policyBlocked: true },
+    claude,
+    'provider_model_unavailable',
+  ],
+])('refuses %s before anything is sent', async (_case, state, send, code) => {
+  Object.assign(mockState, state);
+  await expectRefusal(await send(), code);
   expect(mockSent).toEqual([]);
-  expect(mockCredits).toEqual([]);
 });

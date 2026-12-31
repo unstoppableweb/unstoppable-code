@@ -27,11 +27,6 @@ const REFUSAL_STATUS: Record<string, number> = {
   device_relay_not_configured: 503,
 };
 
-/**
- * Connects one of the account's computers to hosted agents (CAN-5985). One
- * event stream owns the pairing: the code to compare, then one result. The
- * computer always asks for approval; disconnecting cancels the request.
- */
 export const POST = v1Route(
   'mcp/remotes/pair',
   async (request: Request): Promise<Response> => {

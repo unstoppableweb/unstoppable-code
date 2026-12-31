@@ -29,7 +29,6 @@ export interface JsonRpcResponse {
   error?: { code: number; message: string };
 }
 
-/** What one authenticated MCP request can do with the agent surface. */
 export interface AgentActionMcpSession {
   readonly brand: AgentActionBrand;
   tools(): readonly AgentActionToolDefinition<AgentActionToolKey>[];
@@ -66,7 +65,6 @@ function toolKeyOf(name: string): AgentActionToolKey | null {
   );
 }
 
-/** A tool-use id the MCP client attached to the call, when it sent one. */
 function toolUseIdOf(params: Record<string, unknown>): string | undefined {
   const meta = params._meta;
   if (!isRecord(meta)) return undefined;
@@ -132,7 +130,6 @@ async function callTool(
   return ok(id, toolResultContent(result));
 }
 
-/** The request a message carries, or the reply that ends it here. */
 function readRequest(message: unknown):
   | {
       kind: 'request';
@@ -176,7 +173,6 @@ function readRequest(message: unknown):
   };
 }
 
-/** A well-formed tools/call request for a known agent action tool. */
 export interface AgentActionMcpToolCall {
   readonly id: JsonRpcId;
   readonly key: AgentActionToolKey;
@@ -184,11 +180,6 @@ export interface AgentActionMcpToolCall {
   readonly toolUseId?: string;
 }
 
-/**
- * The tool call `message` makes, read as {@link handleAgentActionMcpMessage}
- * reads it, or null for any other message. It neither validates arguments
- * nor checks that the session offers the tool.
- */
 export function readAgentActionMcpToolCall(
   message: unknown,
 ): AgentActionMcpToolCall | null {
@@ -207,7 +198,6 @@ export function readAgentActionMcpToolCall(
   };
 }
 
-/** The reply to the tool call `id` with `result`, as a session call returns it. */
 export function agentActionMcpToolReply(
   id: JsonRpcId,
   result: AgentActionToolResult,
@@ -215,10 +205,6 @@ export function agentActionMcpToolReply(
   return ok(id, toolResultContent(result));
 }
 
-/**
- * Handle one JSON-RPC message for the agent-actions MCP server. Null for a
- * notification or a client response, which take no reply.
- */
 export async function handleAgentActionMcpMessage(
   message: unknown,
   session: AgentActionMcpSession,

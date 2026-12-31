@@ -1,17 +1,5 @@
 'use client';
 
-/**
- * The landing lab's grid panel and guides, for `next dev` only (Daniil,
- * 2026-12-02: "give me as a developer grid and dialkit that we had in the
- * lab"). `LandingDevToolsLoader` imports this module only in development, so
- * production bundles carry neither it nor DialKit.
- *
- * The real grid places cells in CSS on fixed column counts (38 wide, 19 on
- * tablets, 4 on phones), so unlike the lab the column count is shown, not
- * dialled. The panel overrides the grid's other numbers live: max width,
- * margin, section spacing and the 2- and 3-column gaps, at the wide
- * breakpoint where the lab applied them in full. G toggles every guide.
- */
 import { DialRoot, useDialKitController } from 'dialkit';
 import 'dialkit/styles.css';
 import { useEffect, useRef, useState, type JSX } from 'react';
@@ -39,7 +27,6 @@ const DEFAULTS: GridNumbers = {
 
 type Tuple = [number, number, number, number];
 
-/** A dial's value, lowest, highest and step, typed as the tuple it is. */
 function dial(...values: Tuple): Tuple {
   return values;
 }
@@ -58,7 +45,6 @@ const DIAL_CONFIG = {
     columns: false,
     baseline: false,
     outlines: false,
-    // Every padding, margin and gap as a coloured box per preset (S).
     spacing: false,
   },
 };
@@ -87,7 +73,6 @@ function overrideCss(grid: GridNumbers): string {
   ].join('\n');
 }
 
-/** The live grid's numbers, read from the page so the guides match it. */
 function useLiveGrid(): {
   columns: number;
   margin: string;
@@ -162,7 +147,6 @@ export default function LandingGridDevTools(): JSX.Element {
     [],
   );
 
-  // G turns the grid guides on or off, as in the lab; S the spacing guide.
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
       const key = event.key.toLowerCase();

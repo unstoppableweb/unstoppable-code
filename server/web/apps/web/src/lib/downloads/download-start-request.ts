@@ -19,11 +19,6 @@ export interface DownloadStartRequest {
   refreshContent: string | null;
 }
 
-/**
- * Root layouts do not receive searchParams. The proxy overwrites this header
- * with the current path and query, allowing the same request validation to
- * prepare the noscript fallback in the document head without a new transport.
- */
 export function resolveDownloadStartDocument(
   requestHeaders: Headers,
 ): DownloadStartRequest | null {
@@ -50,10 +45,6 @@ export function resolveDownloadStartDocument(
   );
 }
 
-/**
- * Resolve per request, outside shared caches. Null requires a /download redirect.
- * This prepares transport data only; the tracker owns availability and attribution.
- */
 export function resolveDownloadStartRequest(
   params: Record<string, string | string[] | undefined>,
   requestHeaders: Headers,

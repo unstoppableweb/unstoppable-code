@@ -6,8 +6,6 @@ export interface PluginShareCatalogRef {
   pluginKey: string;
 }
 
-/** Accept untrusted stored refs. Extra pin/identity fields cannot be discarded
- * by protocol normalization: they may describe a revision we cannot enrich. */
 export function pluginShareCatalogRef(
   value: unknown,
 ): PluginShareCatalogRef | null {
@@ -44,7 +42,6 @@ export function pluginShareCatalogRef(
     )
       return null;
     if (ref.type === 'codex_plugin') {
-      // The identity is exact, including whitespace and case.
       if (
         !('id' in value.marketplace) ||
         value.marketplace.id !== 'openai-curated' ||

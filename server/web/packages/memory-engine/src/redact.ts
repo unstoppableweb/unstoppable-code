@@ -14,7 +14,6 @@ function redactIp(text: string): string {
   );
 }
 
-/** Redact credentials while preserving ordinary contact and network text. */
 export function redactCredentials(text: string): string {
   let result = text;
   result = result.replace(

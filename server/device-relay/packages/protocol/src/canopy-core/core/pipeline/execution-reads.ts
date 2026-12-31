@@ -21,17 +21,6 @@ import {
 import { OPERATION_LEDGER_GRANTS } from '../operationLedger/registry';
 import { PipelineDefinitionKeyedRequestMetadataSchema } from './schemas';
 
-/*
- * `core.pipeline.execution.*`, `core.pipeline.history.get`, and
- * `core.pipeline.worktree.*` (CAN-3166 S4): local pipeline execution reads,
- * hide/unhide light write, step log & report reads, queued hook pipeline
- * listing, workflow history, and worktree-scoped pipeline/execution reads
- * served by the core daemon over the shared data root.
- *
- * Uses narrow `core.pipeline.execution.read` / `.write` grants so daemon
- * peer admission stays disjoint from `core.pipeline.definition.*` grants.
- */
-
 export const PIPELINE_EXECUTION_GRANTS = {
   read: 'core.pipeline.execution.read',
   write: 'core.pipeline.execution.write',
@@ -87,7 +76,6 @@ const executionStatus = z.enum([
   'cancelled',
 ]);
 
-/** Serialized pipeline execution state as served by the core daemon. */
 export const CorePipelineExecutionStateSchema = z.looseObject({
   id: z.string(),
   pipeline_id: z.string(),
@@ -100,7 +88,6 @@ export const CorePipelineExecutionStateSchema = z.looseObject({
   started_at: z.string(),
 });
 
-/** Serialized execution summary as served by the core daemon. */
 export const CorePipelineExecutionSummarySchema = z.looseObject({
   id: z.string(),
   pipeline_id: z.string(),
@@ -120,7 +107,6 @@ const workflowHistoryEntrySchema = z.looseObject({
   at: z.string(),
 });
 
-/** Serialized workflow history view as served by the core daemon. */
 export const CorePipelineHistoryViewSchema = z.looseObject({
   pipelineId: z.string(),
   entries: z.array(workflowHistoryEntrySchema),
@@ -188,8 +174,6 @@ const advisorReport = z.object({
   recommendations: strings,
 });
 
-// Project only portable fields, including inside reports. Stored paths never
-// select files or cross the daemon boundary.
 export const CorePipelineAdvisorSnapshotSchema = z.object({
   version: z.literal(1),
   executionId: id,
@@ -228,8 +212,6 @@ export type CorePipelineAdvisorSnapshot = z.output<
   typeof CorePipelineAdvisorSnapshotSchema
 >;
 
-// The v1 writer and daemon reader repair legacy records identically. Report
-// identity comes from the enclosing snapshot, including for old SDK output.
 const storedReport = advisorReport
   .omit({ executionId: true })
   .optional()
@@ -345,7 +327,6 @@ export const CorePipelineExecutionReportReadResultSchema = z.looseObject({
   executionId: id,
   kind: CorePipelineExecutionReportKindSchema,
   content: z.string(),
-  /** Path relative to the executions root; never an absolute host path. */
   relativePath,
 });
 
@@ -446,7 +427,6 @@ export const CorePipelineWorktreeListParamsSchema = z.strictObject({
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
 
-/** Minimal bounded share-link metadata carried on worktree pipeline list rows. */
 export const CorePipelineWorktreeShareLinkSchema = z.strictObject({
   accountId: id.optional(),
   remoteId: id,
@@ -457,7 +437,6 @@ export type CorePipelineWorktreeShareLink = z.output<
   typeof CorePipelineWorktreeShareLinkSchema
 >;
 
-/** A valid local-only (`workflow`) project definition that still shadows stored IDs. */
 export const CorePipelineWorktreeLocalOnlyProjectSchema = z.strictObject({
   pipelineId: id,
   checkoutRelativePath: relativePath,
@@ -477,26 +456,19 @@ export const CorePipelineWorktreeListItemSchema = z.looseObject({
   readonly: z.boolean(),
   createdAt: z.string(),
   updatedAt: z.string(),
-  /** Authoritative list/index trigger types when known. */
   triggerTypes: z
     .array(z.enum(API_PIPELINE_TRIGGER_TYPES))
     .max(API_PIPELINE_TRIGGER_TYPES.length)
     .optional(),
-  /** Authoritative list/index step count when known. */
   stepCount: z.number().int().min(0).max(10_000).optional(),
-  /** Authoritative list/index execution scopes when known. */
   scopes: z
     .array(z.enum(PIPELINE_EXECUTION_SCOPES))
     .min(1)
     .max(PIPELINE_EXECUTION_SCOPES.length)
     .optional(),
-  /** Relative path within the checkout's pipelines folder for project pipelines. */
   relativeFilePath: relativePath.optional(),
-  /** Relative path within the checkout root for project pipelines; never a host path. */
   checkoutRelativePath: relativePath.optional(),
-  /** Bounded author-side cloud share link when present on the stored or project definition. */
   remote: CorePipelineWorktreeShareLinkSchema.optional(),
-  /** True when a stored user pipeline is owned by a live automation. */
   ownedByAutomation: z.boolean().optional(),
   content: z.looseObject({}),
   document: z.string(),
@@ -505,34 +477,11 @@ export const CorePipelineWorktreeListItemSchema = z.looseObject({
 export const CorePipelineWorktreeListResultSchema = z.looseObject({
   worktreeId: id.nullable(),
   pipelines: z.array(CorePipelineWorktreeListItemSchema),
-  /**
-   * True when the host resolved worktree scope authoritatively and completed
-   * bounded project discovery with checkout-relative path provenance and no
-   * truncation. Absent or false signals a partial or legacy catalog.
-   */
   complete: z.boolean().optional(),
-  /**
-   * True when the host owned this checkout's project discovery but it was
-   * partial: refused by checkout confinement or excluded descendant roots,
-   * cut at its bounds, or failed mid-scan. Callers must not rescan the
-   * checkout themselves and should present the list as truncated.
-   */
   projectDiscoveryPartial: z.literal(true).optional(),
-  /**
-   * Stored definitions shadowed by a project definition of the same ID,
-   * retained so callers that filter project definitions by resource context
-   * can restore an eligible stored definition if its shadowing project row is
-   * excluded.
-   */
   shadowedStoredPipelines: z
     .array(CorePipelineWorktreeListItemSchema)
     .optional(),
-  /**
-   * Valid project definitions with only local triggers (`workflow`), carried
-   * so callers can apply resource-context authorization and let authorized
-   * local-only project definitions shadow stored definitions before hiding
-   * them from Portal.
-   */
   localOnlyProjectPipelines: z
     .array(CorePipelineWorktreeLocalOnlyProjectSchema)
     .optional(),
@@ -689,8 +638,6 @@ export const CORE_PIPELINE_EXECUTION_QUERY_DEFINITIONS =
     }),
   });
 
-// The ledger owner decides whether the start already won. Peers that can
-// change execution visibility cannot cancel work in the desktop hook queue.
 export const CORE_PIPELINE_QUEUE_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.pipeline.execution.queued.cancel': defineCanopyInstruction({

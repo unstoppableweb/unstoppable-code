@@ -1,23 +1,3 @@
-// ---------------------------------------------------------------------------
-// Links on the channel-neutral table (`channel_account_links`, CAN-9003),
-// written by a channel's own link flow (CAN-9005 Telegram first).
-//
-// A link joins one app identity to one account and one computer through a
-// first-party agent connection, and the two always change together, inside
-// the caller's transaction:
-// - commit: lock the identity key, then the account's key for the channel
-//   and realm; refuse a disabled client; refuse an identity another account
-//   holds (it must be disconnected there first, so a link someone else made
-//   can never move it silently); supersede the account's own active link
-//   and the identity's (revoking its connection); create the connection,
-//   then the link. One identity reaches one computer, and an account holds
-//   one link per channel and realm (CAN-9002 decision);
-// - unlink: revoke the connection, then end the link, in the lock order
-//   External agents' Remove takes (connection row, then link row).
-// Slack's links are rows here too; its stricter link commit lives in
-// `lib/slack/channel-tables/links.ts`.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { Prisma } from '../../../generated/client';
 import { listHostedPairingLinks } from '@/lib/mcp-server/remotes/direct/hosted-linkage';
@@ -35,13 +15,11 @@ import {
   type ChannelLinkFirstPartyChannel,
 } from './first-party-clients';
 
-/** Shared by every transaction over the link and connection rows. */
 export const CHANNEL_LINK_TRANSACTION = {
   maxWait: 5_000,
   timeout: 15_000,
 } as const;
 
-/** Distinct two-key advisory lock classes (Slack's are 760_601 and 760_602). */
 const LOCK_CLASS_IDENTITY = 900_501;
 const LOCK_CLASS_ACCOUNT = 900_502;
 
@@ -50,11 +28,6 @@ export type ChannelLinkUnlinkReason =
   | 'superseded'
   | 'connection_removed';
 
-/**
- * Ends an active link and revokes its connection. With `revokeConnection:
- * false` (the caller is already revoking it, as External agents' Remove
- * does) only the link changes. Returns whether an active link was ended.
- */
 export async function unlinkChannelLinkInTx(
   tx: OAuthDb,
   input: {
@@ -90,7 +63,6 @@ export async function unlinkChannelLinkInTx(
   return ended.count === 1;
 }
 
-/** Ends the active link that owns `agentConnectionId`, if there is one. */
 export async function unlinkChannelLinkForConnectionInTx(
   tx: OAuthDb,
   input: {
@@ -108,16 +80,12 @@ export async function unlinkChannelLinkForConnectionInTx(
   return unlinkChannelLinkInTx(tx, { ...input, linkId: link.id });
 }
 
-/** One of the account's computers, as a link needs it. */
 export interface ChannelLinkComputer {
   readonly agentRemoteIdentityId: number;
-  /** `AgentRemoteIdentity.externalId`, as connection policies store it. */
   readonly remoteId: string;
-  /** Paired for agents, not pending removal, with a pinned host key. */
   readonly paired: boolean;
 }
 
-/** The account's computer, or null when it isn't the account's. */
 export async function findChannelLinkComputer(
   userId: number,
   lookup:
@@ -146,7 +114,6 @@ export async function findChannelLinkComputer(
 export interface ChannelLinkCommit {
   readonly channel: ChannelLinkFirstPartyChannel;
   readonly realm: string;
-  /** The display name of the realm when linked (a bot's username). */
   readonly realmName: string | null;
   readonly externalUserId: string;
   readonly userId: number;
@@ -159,7 +126,6 @@ export interface ChannelLinkCommit {
     readonly brand: string;
     readonly resourceUrl: string;
     readonly issuerUrl: string;
-    /** Informational: where the link was made (a `t.me` address). */
     readonly redirectUri: string;
     readonly policy: ConnectionPolicy;
     readonly catalog: PolicyToolCatalog;
@@ -178,7 +144,6 @@ export type ChannelLinkCommitResult =
       readonly reason: 'client_disabled' | 'linked_elsewhere';
     };
 
-/** A store refusal inside the commit; rolls the transaction back. */
 export class ChannelLinkCommitRefusal extends Error {
   readonly code: string;
 
@@ -189,10 +154,6 @@ export class ChannelLinkCommitRefusal extends Error {
   }
 }
 
-/**
- * Writes one link and its connection inside the caller's transaction. Throws
- * on a store refusal, which rolls back the supersede as well.
- */
 export async function commitChannelLinkInTx(
   tx: OAuthDb,
   commit: ChannelLinkCommit,
@@ -225,7 +186,6 @@ export async function commitChannelLinkInTx(
     select: { id: true, userId: true },
     orderBy: { id: 'asc' },
   });
-  // Under the identity lock: another account's link is never superseded.
   if (active.some((link) => link.userId !== commit.userId))
     return { ok: false, reason: 'linked_elsewhere' };
   for (const link of active)

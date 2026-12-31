@@ -5,32 +5,14 @@ import {
   type TryItLaunch,
 } from '@canopy/protocol/try-it';
 
-/**
- * Recoverable detail-page Try it launches on the web (CAN-4359): one record
- * per account-scoped capability, written before any asynchronous step and
- * advanced to completed after the editor acknowledges a stage-draft launch.
- *
- * Records are separate from the one-slot guest draft, so a launch of another
- * capability never overwrites this one's state, and a consumed draft does not
- * erase the evidence that its send may already be in flight.
- */
-
 export type WebTryItLaunch = TryItLaunch & {
-  /** Explicit intent; legacy launches must never be resumed as sends. */
   operation?: 'stage-draft';
   destination: 'cloud';
-  /**
-   * Set once a continuation was saved from this launch (CAN-4451). That
-   * continuation alone owns the prompt from then on, even after a refusal
-   * retires it, so nothing may save another one from the same launch.
-   */
   continued?: true;
 };
 
 const STORAGE_PREFIX = 'portal:try-it-launch:';
 
-// Time alone never proves a chat was deleted or an uncertain send failed.
-// Keep the receipt identity until an authoritative outcome retires it.
 interface StoredLaunch extends WebTryItLaunch {
   readonly savedAtMs: number;
 }
@@ -96,7 +78,6 @@ function storage(): Storage | null {
   }
 }
 
-/** The live record for this account and capability, or `null`. */
 export function readTryItLaunch(
   accountId: string,
   capability: TryItCapability,
@@ -133,7 +114,6 @@ export function readTryItLaunch(
   };
 }
 
-/** Writes the record; `false` when storage refused it. */
 export function writeTryItLaunch(launch: WebTryItLaunch): boolean {
   const target = storage();
   if (!target) return false;
@@ -149,13 +129,6 @@ export function writeTryItLaunch(launch: WebTryItLaunch): boolean {
   }
 }
 
-/**
- * Settles the named launch once `/chat` knows its fate: `completed` after its
- * editor accepted a stage-draft launch (or a legacy turn was submitted). A
- * failed outcome leaves retry possible. An
- * uncertain outcome is never settled. A record replaced by a newer launch is
- * left alone.
- */
 export function settleTryItLaunch(
   launch: { storageKey: string; requestId: string },
   outcome: 'completed' | 'failed',
@@ -178,15 +151,9 @@ export function settleTryItLaunch(
       launch.storageKey,
       JSON.stringify({ ...stored, status: 'completed', savedAtMs: Date.now() }),
     );
-  } catch {
-    // The record stays pending, which only reopens `/chat` on a repeat.
-  }
+  } catch {}
 }
 
-/**
- * Records that a continuation now owns this launch's prompt. A record replaced
- * by a newer launch is left alone; a refused write only leaves it unmarked.
- */
 export function markTryItLaunchContinued(launch: WebTryItLaunch): void {
   const target = storage();
   if (!target) return;
@@ -196,19 +163,14 @@ export function markTryItLaunchContinued(launch: WebTryItLaunch): void {
     if (!stored || stored.requestId !== launch.requestId || stored.continued)
       return;
     target.setItem(key, JSON.stringify({ ...stored, continued: true }));
-  } catch {
-    // Unmarked, a signed-in chat could offer setup for it once more.
-  }
+  } catch {}
 }
 
-/** Drops the record after a confirmed failure, so a retry starts over. */
 export function clearTryItLaunch(
   accountId: string,
   capability: TryItCapability,
 ): void {
   try {
     storage()?.removeItem(tryItLaunchStorageKey(accountId, capability));
-  } catch {
-    // An unremovable record only reopens `/chat` on the next Try it.
-  }
+  } catch {}
 }

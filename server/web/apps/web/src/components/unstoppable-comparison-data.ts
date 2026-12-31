@@ -1,31 +1,13 @@
-/**
- * Comparison table rows and FAQ copy shared by the homepage sections and the
- * /code and /work landings, so the claims live in exactly one place.
- */
 export type ComparisonValue = boolean | 'partial' | 'unknown';
 export type ComparisonRow = {
   label: string;
   values: readonly ComparisonValue[];
-  /** Rates or other precise comparison data replace boolean glyphs. */
   cellText?: readonly string[];
-  /** Qualifications are exposed on each mark, not hidden in maintainer notes. */
   notes?: readonly (string | undefined)[];
   sources?: readonly string[];
 };
 
-/**
- * Date the competitor capability claims below were last verified against the
- * competing products' own public documentation.
- *
- * MAINTAINER CONTRACT: `COMPARISON_ROWS` and `WORK_COMPARISON_ROWS` make
- * specific, named comparative advertising claims. Those claims require
- * substantiation and go stale silently as competitors ship. Whenever a row is
- * added or a value flipped, re-verify EVERY row against first-party sources and
- * bump this date in the same change. The date is rendered next to the table so
- * readers can judge how current it is.
- */
 export const COMPARISON_VERIFIED_ON = 'October 1, 2026';
-/** Most general-work claims retain their earlier audit; affiliate row notes are dated. */
 export const WORK_COMPARISON_VERIFIED_ON = 'September 2026';
 
 export const COMPARISON_ROWS: readonly ComparisonRow[] = [
@@ -206,26 +188,14 @@ export const WORK_COMPARISON_ROWS: readonly ComparisonRow[] = [
   { label: 'Cloud and local agents', values: [true, true, true] },
 ] as const;
 
-/**
- * The cost answer (CAN-3926). Unconditional, like the hero offer: app features
- * are free for signed-in users, so the copy no longer advertises a trial or
- * plan prices. It must still be honest about AI usage, which is never
- * unlimited: agents run on a bring-your-own subscription or on purchased AI
- * credits (CAN-4770).
- */
 const COST_ANSWER =
   'Every app feature is free when you log in, with no subscription required. Bring your own Claude or ChatGPT subscription to run agents on a plan you already have, or buy AI credits whenever you need them.';
 
-/**
- * FAQ copy, parameterized on the hosting brand's product name (CLAUDE.md
- * forbids a literal one in shared surfaces).
- */
 export function faqItems(
   productName: string,
   {
     includePricing = true,
   }: {
-    /** Whether to include the cost question. */
     includePricing?: boolean;
   } = {},
 ): readonly { question: string; answer: string }[] {
@@ -251,9 +221,6 @@ export function faqItems(
       answer: `You can bring your own. Run Codex, Claude Code, Cursor, or another coding CLI side by side. Connect your existing agent subscription in the desktop app and choose the agent for each task; you don't have to replace the tools you already pay for.`,
     },
     {
-      // The FAQ has no brand access, so "MIT" is a literal here rather than
-      // the brand's `web.marketing.sourceRepository.license`. Update both
-      // together if the client license ever changes.
       question: `Is ${productName} open source?`,
       answer: `Yes. The desktop and mobile apps are open source under the MIT license, and the code is on GitHub. Builds from source connect to our hosted services out of the box, and you can change that config when you build. Our hosted services aren't open source. You're free to fork it.`,
     },

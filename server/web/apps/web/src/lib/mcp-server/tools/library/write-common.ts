@@ -34,7 +34,6 @@ import type { LibraryItemDetail } from './read-adapter';
 export const LIBRARY_PACKAGE_WRITE_PRECONDITION_MESSAGE =
   "This library item has supporting files, which this tool can't keep. Update it where its files can be edited.";
 
-/** Explicit owner choice; no organization or share scope is accepted in content. */
 export const libraryOwnerTargetSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('user') }),
   z.strictObject({
@@ -50,7 +49,6 @@ export const libraryOwnerTargetSchema = z.discriminatedUnion('type', [
 
 export type LibraryOwnerTarget = z.infer<typeof libraryOwnerTargetSchema>;
 
-/** The typed content fields surfaced by the two Library write tools. */
 export const libraryWriteContentFields = {
   rawSkill: z.string().max(1_048_576).optional(),
   agentJson: z
@@ -118,10 +116,6 @@ function parseJsonRecord(value: string): Record<string, unknown> | null {
   }
 }
 
-/**
- * Select exactly the content fields supported by a kind. The selected shape is
- * rebuilt before it reaches a service, so content cannot smuggle owner fields.
- */
 export function parseLibraryServiceContent(
   kind: LibraryKind,
   fields: LibraryWriteContentFields,
@@ -252,7 +246,6 @@ async function resolveOrganizationForLibraryWrite(
   }
 }
 
-/** Resolve a create target through live connection organization policy. */
 export async function resolveLibraryCreateOwner(
   context: ServerAuthorizedToolContext,
   owner: LibraryOwnerTarget,
@@ -298,7 +291,6 @@ export async function resolveLibraryCreateOwner(
   };
 }
 
-/** Resolve live connection policy for an existing organization-owned item. */
 export async function resolveLibraryExistingOwner(
   context: ServerAuthorizedToolContext,
   owner: LibraryItemDetail['owner'],
@@ -350,7 +342,6 @@ export async function resolveLibraryExistingOwner(
   };
 }
 
-/** Build the safe owner fields expected by existing service request parsers. */
 export function libraryCreateRequestBody(
   content: LibraryServiceContent,
   owner: LibraryServiceOwner,
@@ -371,7 +362,6 @@ export function libraryCreateRequestBody(
   }
 }
 
-/** Updates replace content only; every service keeps the stored owner. */
 export function libraryUpdateRequestBody(
   content: LibraryServiceContent,
 ): string {
@@ -424,11 +414,6 @@ export function libraryKindResource(kind: LibraryKind): string {
   }
 }
 
-/**
- * Checks the current record directly by external ID, without applying the
- * caller's read policy. Reconciliation uses this to distinguish a deleted row
- * from an existing row that a policy-filtered library read would hide.
- */
 export async function libraryItemExists(
   kind: LibraryKind,
   externalId: string,
@@ -524,11 +509,6 @@ export async function libraryItemHasPackage(
   }
 }
 
-/**
- * A share refused because a custom skill looks like it holds a secret
- * (CAN-7226): the service's own message plus the skill, file and rule, never
- * the matched text.
- */
 export function sharedSkillSecretRefusal(error: object): ToolError | null {
   if (!('status' in error) || error.status !== 422) return null;
   if (!('body' in error) || !isRecord(error.body)) return null;
@@ -594,8 +574,6 @@ export function libraryWriteError(error: unknown): ToolError {
           LIBRARY_PACKAGE_WRITE_PRECONDITION_MESSAGE,
         );
       }
-      // The chat-form guard (CAN-6455): retrying can't help, the content
-      // must change.
       if (
         'body' in error &&
         isRecord(error.body) &&
@@ -615,7 +593,6 @@ export function libraryWriteError(error: unknown): ToolError {
   return toolError('internal_error', 'The library item could not be changed.');
 }
 
-/** Maps dependency conflicts without returning service or database details. */
 export function libraryRemoveError(error: unknown): ToolError {
   if (isRecord(error) && (error.status === 409 || error.code === 'P2003')) {
     return toolError(
@@ -671,12 +648,6 @@ export function libraryItemName(
 
 export { idempotencyKeySchema, libraryKindSchema };
 
-/**
- * A collection copies the name and hash of each stored custom skill it
- * references, and the service checks those skills against the person's
- * memberships only. Each referenced skill's owner organization must also be
- * open to this connection, or the reference is reported as not found.
- */
 export async function collectionSkillReferenceError(
   context: ServerAuthorizedToolContext,
   rawCollection: string,
@@ -687,7 +658,6 @@ export async function collectionSkillReferenceError(
       .document.items.filter(isStoredCustomSkillItem)
       .map((item) => item.skillId);
   } catch {
-    // The service reports the parse error with its own message.
     return null;
   }
   if (skillIds.length === 0) return null;

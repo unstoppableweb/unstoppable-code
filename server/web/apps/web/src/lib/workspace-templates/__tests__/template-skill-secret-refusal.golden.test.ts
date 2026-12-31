@@ -1,16 +1,5 @@
-/**
- * CAN-7226: installing a shared template creates each of its custom skills
- * through `createSharedSkill`. A template whose skill looks like it holds a
- * secret is refused before any skill is created: the claim on the project is
- * released, its install record is dropped, and no skill row is written. The
- * refusal names the skill, file and rule, never the secret.
- *
- * Retroactive by design: a template shared before this check that holds such
- * a skill can no longer be installed.
- */
 const USER_ID = 7;
 const SHARE_ID = '3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f';
-// Built at runtime so no secret-shaped literal is committed.
 const SENTINEL = `gh${'p'}_${'Q'.repeat(30)}`;
 
 const db = {
@@ -32,8 +21,6 @@ jest.mock('@/lib/prisma', () => {
     installedFromTemplateContentHash: null,
     installedFromTemplateClaimToken: null,
   };
-  // Answers only the template claim and its release; any other model call,
-  // a skill write included, is recorded and refused.
   const model = (name: string): unknown =>
     new Proxy(
       {},
@@ -44,7 +31,6 @@ jest.mock('@/lib/prisma', () => {
             db.calls.push(`${name}.${method}`);
             if (name === 'workspaceTemplateShare' && method === 'findFirst')
               return Promise.resolve(db.share);
-            // CAN-10044 slice 4c: a publication without a key creates a row.
             if (name === 'workspaceTemplateShare' && method === 'create') {
               db.created.push(args);
               return Promise.resolve({
@@ -78,7 +64,6 @@ jest.mock('@/lib/prisma', () => {
             db.calls.push('$transaction');
             return work(client);
           };
-        // A publication key's advisory lock and row lock (CAN-10044 4c).
         if (key === '$executeRaw' || key === '$queryRaw')
           return (): Promise<unknown[]> => {
             db.calls.push(key);
@@ -219,11 +204,9 @@ beforeEach(() => {
 });
 afterEach(() => {
   for (const spy of spies) spy.mockRestore();
-  // The sentinel never reaches a log line on any path.
   expect(logged.join('\n')).not.toContain(SENTINEL);
 });
 
-/** The claim is released: its token cleared on the reserved project. */
 function releasedClaim(): boolean {
   return db.updates.some(
     (update) =>
@@ -238,107 +221,75 @@ function releasedClaim(): boolean {
   );
 }
 
-describe('template install refuses a skill that looks like it holds a secret (CAN-7226)', () => {
-  it('refuses with the skill, file and rule, releases the claim and creates no skill', async () => {
-    const hash = shareWith(
-      template(
-        `---\nname: deploy-helper\ndescription: Deploys.\n---\nUse ${SENTINEL} to deploy.\n`,
-      ),
-    );
-    const error = await install(hash);
+const NPM_TOKEN = `np${'m'}_${'Q'.repeat(36)}`;
+const REFUSED_NAME =
+  "Couldn't install this project template because one of its skills has a name that looks like it contains a secret (a GitHub token). Ask the person who shared it to rename it, then try again.";
 
-    expect(error).toBeInstanceOf(WorkspaceTemplateServiceError);
-    expect(error).toMatchObject({ status: 422 });
-    expect(error instanceof Error && error.message).toBe(
-      'Couldn\'t install this project template because its skill "deploy-helper" looks like it contains a secret (a GitHub token in SKILL.md). Ask the person who shared it to remove it, then try again.',
-    );
-    expect(JSON.stringify(error)).not.toContain(SENTINEL);
-    expect(String(error)).not.toContain(SENTINEL);
-
-    // No skill row is read or written.
-    expect(db.calls.filter((call) => call.startsWith('customSkill.'))).toEqual(
-      [],
-    );
-    expect(completeClaimedWorkspaceTemplateInstallation).not.toHaveBeenCalled();
-    expect(releasedClaim()).toBe(true);
-    expect(removeWorkspaceTemplateCloudInstall).toHaveBeenCalledTimes(1);
-  });
-
+describe('template install refuses a skill that looks like it holds a secret', () => {
   it.each([
-    ['only its name', '---\nname: deploy-helper\n---\nDeploy.\n'],
     [
-      'its name and its text',
+      'a GitHub token in its text',
+      `---\nname: deploy-helper\ndescription: Deploys.\n---\nUse ${SENTINEL} to deploy.\n`,
+      'deploy-helper',
+      'Couldn\'t install this project template because its skill "deploy-helper" looks like it contains a secret (a GitHub token in SKILL.md). Ask the person who shared it to remove it, then try again.',
+      SENTINEL,
+    ],
+    [
+      'an npm token in its text',
+      `---\nname: deploy-helper\ndescription: Deploys.\n---\nPublish with ${NPM_TOKEN}.\n`,
+      'deploy-helper',
+      'Couldn\'t install this project template because its skill "deploy-helper" looks like it contains a secret (an npm token in SKILL.md). Ask the person who shared it to remove it, then try again.',
+      NPM_TOKEN,
+    ],
+    [
+      'a secret in only its name',
+      '---\nname: deploy-helper\n---\nDeploy.\n',
+      `deploy ${SENTINEL}`,
+      REFUSED_NAME,
+      SENTINEL,
+    ],
+    [
+      'a secret in its name and its text',
       `---\nname: deploy-helper\n---\nUse ${SENTINEL} to deploy.\n`,
+      `deploy ${SENTINEL}`,
+      REFUSED_NAME,
+      SENTINEL,
     ],
   ])(
-    'refuses a skill whose name looks like a secret (%s) without showing the name',
-    async (_case, rawSkill) => {
-      const hash = shareWith(template(rawSkill, `deploy ${SENTINEL}`));
-      const error = await install(hash);
+    'refuses a skill with %s, without showing it, releasing the claim and creating no skill',
+    async (_case, rawSkill, name, message, secret) => {
+      const error = await install(shareWith(template(rawSkill, name)));
+
       expect(error).toBeInstanceOf(WorkspaceTemplateServiceError);
       expect(error).toMatchObject({ status: 422 });
-      expect(error instanceof Error && error.message).toBe(
-        "Couldn't install this project template because one of its skills has a name that looks like it contains a secret (a GitHub token). Ask the person who shared it to rename it, then try again.",
-      );
-      expect(JSON.stringify(error)).not.toContain(SENTINEL);
+      expect(error instanceof Error && error.message).toBe(message);
+      expect(JSON.stringify(error)).not.toContain(secret);
+      expect(String(error)).not.toContain(secret);
+      expect(logged.join('\n')).not.toContain(secret);
       expect(
         db.calls.filter((call) => call.startsWith('customSkill.')),
       ).toEqual([]);
+      expect(
+        completeClaimedWorkspaceTemplateInstallation,
+      ).not.toHaveBeenCalled();
       expect(releasedClaim()).toBe(true);
+      expect(removeWorkspaceTemplateCloudInstall).toHaveBeenCalledTimes(1);
     },
   );
 
-  it('still installs a template whose skill only names a placeholder', async () => {
-    const hash = shareWith(
-      template(
-        '---\nname: deploy-helper\n---\nSet api_key: ${{ secrets.API_KEY }}\n',
-      ),
-    );
-    // Past the check the install creates the skill; this database refuses
-    // that write, so the claim is released again, but not by a 422.
-    const error = await install(hash);
-    expect(error).not.toMatchObject({ status: 422 });
-    expect(db.calls).toContain('customSkill.findFirst');
-    expect(releasedClaim()).toBe(true);
-  });
-});
-
-// A template stored before the npm token rule is read again at install, so
-// one whose skill holds a bare npm token is now refused there.
-describe('template install refuses a stored skill holding a bare npm token (CAN-7475)', () => {
-  const NPM_TOKEN = `np${'m'}_${'Q'.repeat(36)}`;
-
-  it('refuses with the skill, file and rule, releases the claim and creates no skill', async () => {
-    const hash = shareWith(
-      template(
-        `---\nname: deploy-helper\ndescription: Deploys.\n---\nPublish with ${NPM_TOKEN}.\n`,
-      ),
-    );
-    const error = await install(hash);
-    expect(error).toBeInstanceOf(WorkspaceTemplateServiceError);
-    expect(error).toMatchObject({ status: 422 });
-    expect(error instanceof Error && error.message).toBe(
-      'Couldn\'t install this project template because its skill "deploy-helper" looks like it contains a secret (an npm token in SKILL.md). Ask the person who shared it to remove it, then try again.',
-    );
-    expect(JSON.stringify(error)).not.toContain(NPM_TOKEN);
-    expect(String(error)).not.toContain(NPM_TOKEN);
-    expect(logged.join('\n')).not.toContain(NPM_TOKEN);
-    expect(db.calls.filter((call) => call.startsWith('customSkill.'))).toEqual(
-      [],
-    );
-    expect(releasedClaim()).toBe(true);
-  });
-
-  it("still installs a template whose skill only names npm's own variables", async () => {
-    const hash = shareWith(
-      template(
-        '---\nname: deploy-helper\n---\nSet npm_config_registry, then run npm publish.\n',
-      ),
-    );
-    const error = await install(hash);
-    expect(error).not.toMatchObject({ status: 422 });
-    expect(db.calls).toContain('customSkill.findFirst');
-  });
+  it.each([
+    ['a placeholder', 'Set api_key: ${{ secrets.API_KEY }}'],
+    ['npm’s own variables', 'Set npm_config_registry, then run npm publish.'],
+  ])(
+    'still installs a template whose skill only names %s',
+    async (_case, text) => {
+      const error = await install(
+        shareWith(template(`---\nname: deploy-helper\n---\n${text}\n`)),
+      );
+      expect(error).not.toMatchObject({ status: 422 });
+      expect(db.calls).toContain('customSkill.findFirst');
+    },
+  );
 });
 
 describe('a project template keeps plugin pins and serves them to reader 2 (CAN-10044 slice 4c)', () => {
@@ -398,7 +349,6 @@ describe('a project template keeps plugin pins and serves them to reader 2 (CAN-
         error: 'Workspace template plugins must all be shareable plugin refs.',
       });
     }
-    // An unpinned document's bytes are unchanged; a pin never moves the hash.
     expect(serializeSharedWorkspaceTemplateForHash(unpinned)).toBe(
       JSON.stringify(unpinned),
     );
@@ -426,8 +376,6 @@ describe('a project template keeps plugin pins and serves them to reader 2 (CAN-
       message: 'Workspace template plugins must all be shareable plugin refs.',
     });
     expect(db.created).toHaveLength(1);
-    // Desktop publishes under its publication key: an existing row is
-    // updated in place, and keeps the pin too.
     db.share = {
       ...storedRow(unpinned),
       curated: false,
@@ -452,11 +400,11 @@ describe('a project template keeps plugin pins and serves them to reader 2 (CAN-
     const reader2 = await getPublicWorkspaceTemplateShare(SHARE_ID, {
       readerVersion: 2,
     });
-    expect(reader2?.template.plugins).toEqual(pinned.plugins);
+    expect(reader2).toMatchObject({ readerVersion: 2, template: pinned });
     for (const options of [{ readerVersion: 1 }, {}]) {
       const reader1 = await getPublicWorkspaceTemplateShare(SHARE_ID, options);
-      expect(reader1?.template.plugins).toEqual(unpinned.plugins);
-      // One hash, which each reader's own copy hashes to.
+      expect(reader1?.template).toEqual(unpinned);
+      expect(reader1 && 'readerVersion' in reader1).toBe(false);
       expect(reader1?.contentHash).toBe(
         reader1 && hashWorkspaceTemplateDocument(reader1.template),
       );
@@ -464,7 +412,6 @@ describe('a project template keeps plugin pins and serves them to reader 2 (CAN-
         reader2 && hashWorkspaceTemplateDocument(reader2.template),
       );
     }
-    // A stored pin reader 2 can't read hides the share from it only.
     db.share = storedRow({
       ...unpinned,
       plugins: [{ ...unpinnedRef, revision: 'bad' }],
@@ -492,18 +439,5 @@ describe('a project template keeps plugin pins and serves them to reader 2 (CAN-
     expect(versionOf('x')).toBe(1);
     expect(versionOf('02')).toBe(1);
     expect(versionOf()).toBe(1);
-  });
-
-  it('U1 (slice 4f): says it served reader 2, and a reader-1 copy is unchanged', async () => {
-    db.share = storedRow(pinned);
-    // A reader compares pins only when the web says it served them.
-    expect(
-      await getPublicWorkspaceTemplateShare(SHARE_ID, { readerVersion: 2 }),
-    ).toMatchObject({ readerVersion: 2, template: pinned });
-    for (const options of [{ readerVersion: 1 }, {}]) {
-      const reader1 = await getPublicWorkspaceTemplateShare(SHARE_ID, options);
-      expect(reader1?.template).toEqual(unpinned);
-      expect(reader1 && 'readerVersion' in reader1).toBe(false);
-    }
   });
 });

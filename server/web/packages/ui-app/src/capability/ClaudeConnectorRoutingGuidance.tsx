@@ -8,11 +8,6 @@ export type ClaudeConnectorSettingsRoute = 'account-proxy' | 'ai-credits';
 const SIGN_IN_TURNS_OFF_CONNECTORS =
   'Claude Code turns off claude.ai connectors when it uses another login.';
 
-/**
- * What the notice says before its connection hint. The account proxy's
- * notice sits in that proxy's own settings, beside the switch that turns it
- * off, so it says only what the proxy costs.
- */
 const ROUTE_COPY = {
   'account-proxy':
     "Claude chats through the account proxy can't use claude.ai connectors.",
@@ -30,11 +25,6 @@ export function ClaudeConnectorRoutingGuidance({
   appName: string;
   route?: ClaudeConnectorSettingsRoute;
   onManageConnections?: () => void;
-  /**
-   * `inline` is one quiet line ending in a Manage connections link, for a
-   * dialog that already says what the setting is (the account proxy's,
-   * Daniil 2026-11-30). `notice` (the default) is the boxed notice.
-   */
   appearance?: 'notice' | 'inline';
 }): JSX.Element {
   if (appearance === 'inline') {

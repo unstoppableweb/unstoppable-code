@@ -1,31 +1,3 @@
-// ---------------------------------------------------------------------------
-// Durable web core operation and delegation records (CAN-6162, plan CP-17).
-//
-// The web core's idempotency records last 24 hours; a cloud run outlives
-// them. This is its store: the operation (kind `core.pipeline.run` for a
-// cloud run, with its pinned definition), the execution target, delegation
-// and delegation lease shaped like `@canopy/protocol` `delegation/records.ts`,
-// the run's execution event log, artifact and checkpoint references to
-// object storage, and the admission queue.
-//
-// ADR 31 lease rules: each grant to a new executor incarnation raises the
-// delegation's lease epoch, separate from the primary's `runEpoch`, and
-// releases the epoch it replaces as `superseded`. Every executor write
-// presents the epoch it was granted and runs under a lock on the delegation
-// row, so it lands only while that epoch is current and unreleased; anything
-// else is a `WebCoreStaleLeaseEpochError`. Only the primary renews, and the
-// lease keeps the last renewal and its actor. An expired lease still takes
-// writes until the primary releases it: expiry proves only loss of contact.
-//
-// Retention (CAN-6870, plan CP-53): a terminal operation records
-// `retainUntil`, 90 days on, as do its artifacts, whose objects are deleted
-// with them. Its checkpoints are due when it ends: nothing resumes a run that
-// ended. `cloud-run-retention.ts` deletes what is due once the run is fenced
-// (every lease epoch released, its supervision ended). Admission policy
-// (CP-18, `cloud-run-service.ts`), the supervisor (CP-19) and serving (CP-20,
-// CP-21) are callers.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
@@ -78,56 +50,36 @@ import {
   type WebCoreLeaseReleaseReason,
   type WebCoreOperation,
   type WebCoreOperationStatus,
+  type WebCoreExecutionSecretSource,
 } from '../../../generated/client';
 import { prisma } from '@/lib/prisma';
 import { workflowSnapshotPipelineDataId } from '@/lib/web-core/cloud-run-workflow-snapshot-ids';
+import { CLOUD_RUN_SECRET_INTEGRATIONS } from '@/lib/web-core/cloud-run-supervisor-staging';
 import { WEB_CORE_RUN_CHANNEL } from '@/lib/realtime/pg-listener';
 
-/** The operation kind of a cloud pipeline run. */
 export const WEB_CORE_PIPELINE_RUN_KIND = 'core.pipeline.run';
 
-/**
- * How long a terminal run's records, logs and artifacts are kept (CAN-6870,
- * plan CP-53): 90 days from the end of the run.
- */
 export const WEB_CORE_RUN_RECORD_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 
-/** The most events one append may carry. */
 export const WEB_CORE_EVENT_APPEND_MAX = 500;
 
-/**
- * The largest start parameters a cloud run records, as UTF-8 JSON: room for
- * a definition document at its 1 MiB limit with its inputs.
- */
 export const WEB_CORE_START_PARAMS_MAX_BYTES = 4 * 1024 * 1024;
 
 const StartParamsSchema = canopyJsonValueSchemaWithin(
   WEB_CORE_START_PARAMS_MAX_BYTES,
 );
 
-/**
- * The largest event payload a run records, as UTF-8 JSON: room for a run
- * read with its detail projection (CAN-6214), past the generic JSON value
- * bound the other events stay well within.
- */
 export const WEB_CORE_EVENT_PAYLOAD_MAX_BYTES = 4 * 1024 * 1024;
 
 export const WebCoreEventPayloadSchema = canopyJsonValueSchemaWithin(
   WEB_CORE_EVENT_PAYLOAD_MAX_BYTES,
 );
 
-/** The lease epoch an executor write presents, with its delegation. */
 export interface WebCoreLeaseFence {
   readonly delegationId: string;
   readonly leaseEpoch: number;
 }
 
-/**
- * An executor write refused by the lease fence. `superseded`: a newer epoch
- * was granted. `unknown`: the presented epoch was never granted. `released`:
- * the presented epoch has ended. `expired`: a renewal came after the TTL; the
- * primary must grant a new epoch instead.
- */
 export class WebCoreStaleLeaseEpochError extends Error {
   readonly name = 'WebCoreStaleLeaseEpochError';
   constructor(
@@ -141,7 +93,6 @@ export class WebCoreStaleLeaseEpochError extends Error {
   }
 }
 
-/** A record write refused for a reason other than the lease fence. */
 export class WebCoreRunRecordError extends Error {
   readonly name = 'WebCoreRunRecordError';
   constructor(
@@ -151,9 +102,6 @@ export class WebCoreRunRecordError extends Error {
     super(message);
   }
 }
-
-// ---------------------------------------------------------------------------
-// Protocol values and their database enums.
 
 const OPERATION_STATUS = {
   queued: 'QUEUED',
@@ -231,15 +179,11 @@ function json(
   return parsed === null ? Prisma.JsonNull : parsed;
 }
 
-/** A nullable column: null is SQL NULL, never a JSON null. */
 function jsonOrNull(
   value: CanopyJsonValue | null,
 ): Prisma.InputJsonValue | typeof Prisma.JsonNull | typeof Prisma.DbNull {
   return value === null ? Prisma.DbNull : json(value);
 }
-
-// ---------------------------------------------------------------------------
-// Row to protocol record.
 
 export interface WebCoreOperationView {
   readonly record: OperationRecord;
@@ -249,7 +193,6 @@ export interface WebCoreOperationView {
     readonly contentHash: string;
     readonly packageDigest: string | null;
   } | null;
-  /** A cloud run's accepted start, as the run service recorded it. */
   readonly startParams: CanopyJsonValue | null;
   readonly retainUntil: string | null;
 }
@@ -386,7 +329,6 @@ function toDelegationRecord(
   });
 }
 
-/** A lease record plus the executor incarnation it was granted to. */
 export interface WebCoreDelegationLeaseView {
   readonly record: DelegationLeaseRecord;
   readonly executor: {
@@ -433,10 +375,6 @@ const LEASE_INCLUDE = {
   executionTarget: { select: { targetId: true } },
 } as const;
 
-/**
- * Wakes the streams following a run (`cloud-run-watch.ts`, CAN-6214) once
- * this transaction commits; Postgres sends nothing for one that rolls back.
- */
 async function notifyRunChanged(
   tx: Prisma.TransactionClient,
   operationId: string,
@@ -446,11 +384,7 @@ async function notifyRunChanged(
   );
 }
 
-// ---------------------------------------------------------------------------
-// Operations.
-
 export interface WebCoreOperationCreate {
-  /** Generated when absent. */
   readonly operationId?: string;
   readonly kind: string;
   readonly status?: OperationStatus;
@@ -471,19 +405,9 @@ export interface WebCoreOperationCreate {
   };
   readonly startParams?: CanopyJsonValue;
   readonly now?: Date;
-  /**
-   * Runs in the insert's transaction before the row is written, and may
-   * refuse it by throwing: a schedule's start takes its firing's row lock
-   * here (CAN-5782).
-   */
   readonly guard?: (tx: Prisma.TransactionClient) => Promise<void>;
 }
 
-/**
- * Records an accepted operation. A retry with the same receipt and
- * fingerprint returns the recorded operation (`created: false`); the same
- * receipt with another fingerprint is a conflict.
- */
 export async function createWebCoreOperation(
   input: WebCoreOperationCreate,
 ): Promise<{ readonly operation: WebCoreOperationView; created: boolean }> {
@@ -574,7 +498,6 @@ export async function createWebCoreOperation(
   }
 }
 
-/** The operation a retry receipt recorded, or null. */
 export async function findWebCoreOperationByReceipt(receipt: {
   readonly caller: string;
   readonly kind: string;
@@ -603,7 +526,6 @@ export async function getWebCoreOperation(
   return row === null ? null : toOperationView(row);
 }
 
-/** Locks an operation row for this transaction and reads its status. */
 async function lockOperationStatus(
   tx: Prisma.TransactionClient,
   operationId: number,
@@ -618,16 +540,9 @@ async function lockOperationStatus(
   return status;
 }
 
-/**
- * Cancels a cloud run nothing was dispatched for (CAN-6214): under a lock on
- * the run, which a dispatch takes too, it ends the run `cancelled` with its
- * cancellation only while no delegation names it as parent. `dispatched`
- * leaves it unchanged for whoever holds it; `ended` means it had ended.
- */
 export async function cancelUndispatchedWebCoreRun(input: {
   readonly operationId: string;
   readonly cancellation: OperationCancellation;
-  /** The revision the caller read; another answers `changed`. */
   readonly expectedRevision?: number;
   readonly now?: Date;
 }): Promise<{
@@ -685,13 +600,6 @@ export async function cancelUndispatchedWebCoreRun(input: {
   });
 }
 
-/**
- * Abandons a cloud run its schedule's firing gave up on (CAN-6914): in one
- * transaction under the run's lock, which a dispatch takes too, it takes a
- * waiting admission entry out of the queue and ends the run `cancelled`.
- * It keeps the run when it is admitted, dispatched or ended other than
- * cancelled; a run an earlier call cancelled answers `cancelled` again.
- */
 export async function abandonUnadmittedWebCoreRun(input: {
   readonly operationId: string;
   readonly cancellation: OperationCancellation;
@@ -714,8 +622,6 @@ export async function abandonUnadmittedWebCoreRun(input: {
       where: { parentOperationId: run.id },
     });
     if (dispatched > 0) return 'kept';
-    // Only a waiting entry leaves the queue: one admitted meanwhile keeps
-    // the run, and nothing else is written.
     const entry = await tx.webCoreAdmissionQueueEntry.findUnique({
       where: { operationId: run.id },
       select: { state: true },
@@ -754,16 +660,10 @@ export interface WebCoreOperationUpdate {
   readonly outcome?: CanopyJsonValue | null;
   readonly error?: OperationFailure | null;
   readonly cancellation?: OperationCancellation | null;
-  /** Present when the change reports the executor's state. */
   readonly fence?: WebCoreLeaseFence;
   readonly now?: Date;
 }
 
-/**
- * Moves an operation at the revision the caller read. A terminal operation
- * never changes again; ending one starts its retention, for its artifacts
- * too, and makes its checkpoints due at once (CAN-6870).
- */
 export async function updateWebCoreOperation(
   input: WebCoreOperationUpdate,
 ): Promise<WebCoreOperationView> {
@@ -839,8 +739,6 @@ export async function updateWebCoreOperation(
         where: { operationId: current.id },
         data: { retainUntil, updatedAt: now },
       });
-      // Nothing resumes an ended run, so its checkpoints are due now; the
-      // retention sweep deletes them once the run's epochs are released.
       await tx.webCoreExecutionCheckpoint.updateMany({
         where: { operationId: current.id },
         data: { retainUntil: now, updatedAt: now },
@@ -859,10 +757,6 @@ export async function updateWebCoreOperation(
   return prisma.$transaction((tx) => write(tx, null));
 }
 
-// ---------------------------------------------------------------------------
-// Execution targets.
-
-/** Registers a target, or updates its descriptors and keeps its first registration time. */
 export async function registerWebCoreExecutionTarget(
   registration: ExecutionTargetRegistration,
   now: Date = new Date(),
@@ -884,25 +778,16 @@ export async function registerWebCoreExecutionTarget(
   return toExecutionTargetRecord(row);
 }
 
-// ---------------------------------------------------------------------------
-// Delegations and their leases.
-
 export interface WebCoreDelegationPrepare {
   readonly parentOperationId: string;
   readonly childOperationId: string;
-  /** Generated when absent. */
   readonly delegationId?: string;
   readonly dispatch: Omit<DelegationDispatchInput, 'delegationId' | 'leaseId'>;
   readonly terms: DelegationLeaseTerms;
-  /** The primary run granting epoch 1. */
   readonly runEpoch: string;
   readonly now?: Date;
 }
 
-/**
- * Records a dispatch with its first lease epoch, before anything is sent to
- * the target, and points the child operation at it.
- */
 export async function prepareWebCoreDelegation(
   input: WebCoreDelegationPrepare,
 ): Promise<{
@@ -938,9 +823,6 @@ export async function prepareWebCoreDelegation(
         'invalid',
         'The child operation belongs to another parent.',
       );
-    // Read under a lock on the parent, so a cancel that ends a run nothing
-    // dispatched (`cancelUndispatchedWebCoreRun`) and this dispatch
-    // serialize: one of them sees the other.
     const locked = await lockOperationStatus(tx, parent.id);
     if (TERMINAL_OPERATION_STATUSES.includes(locked))
       throw new WebCoreRunRecordError(
@@ -983,8 +865,6 @@ export async function prepareWebCoreDelegation(
       ),
       include: LEASE_INCLUDE,
     });
-    // Conditional on the child still being live, so a cancellation racing
-    // this dispatch rolls the delegation and its lease back.
     const { count } = await tx.webCoreOperation.updateMany({
       where: { id: child.id, status: { notIn: TERMINAL_OPERATION_STATUSES } },
       data: {
@@ -1065,11 +945,6 @@ interface HeldLease {
   readonly lease: WebCoreDelegationLease;
 }
 
-/**
- * Runs `write` in a transaction holding the delegation row, only while the
- * fence's epoch is the current one and unreleased. A grant takes the same
- * row lock, so no write lands after the epoch it presented is replaced.
- */
 async function withLeaseFence<T>(
   fence: WebCoreLeaseFence,
   write: (tx: Prisma.TransactionClient, held: HeldLease) => Promise<T>,
@@ -1142,19 +1017,12 @@ async function lockDelegation(
 
 export interface WebCoreLeaseGrant {
   readonly delegationId: string;
-  /** The epoch the caller read; a concurrent grant makes this one stale. */
   readonly expectedEpoch: number;
   readonly terms: DelegationLeaseTerms;
   readonly runEpoch: string;
   readonly now?: Date;
 }
 
-/**
- * Grants the next lease epoch to a new executor incarnation (deadline
- * rollover, restore after sandbox loss, re-grant after expiry). The held
- * epoch is released as `superseded`. Two primaries that read the same epoch
- * never both grant: the second is stale.
- */
 export async function grantWebCoreLeaseEpoch(
   input: WebCoreLeaseGrant,
 ): Promise<WebCoreDelegationLeaseView> {
@@ -1209,10 +1077,6 @@ export async function grantWebCoreLeaseEpoch(
   });
 }
 
-/**
- * Records the incarnation an epoch was granted to. It is set once: an epoch
- * never moves to another sandbox, process or runner bundle.
- */
 export async function bindWebCoreLeaseExecutor(
   fence: WebCoreLeaseFence,
   executor: {
@@ -1251,10 +1115,6 @@ export async function bindWebCoreLeaseExecutor(
   });
 }
 
-/**
- * The primary's renewal: extends the TTL from now and records the actor. An
- * expired lease is not renewed; the primary grants a new epoch instead.
- */
 export async function renewWebCoreLease(
   fence: WebCoreLeaseFence,
   renewedBy: string,
@@ -1280,10 +1140,6 @@ export async function renewWebCoreLease(
   });
 }
 
-/**
- * Revokes the runner credentials still open on a lease (CAN-6170), in the
- * transaction that ends its epoch, so no credential outlives its incarnation.
- */
 async function revokeRunnerCredentials(
   tx: Prisma.TransactionClient,
   leaseId: number,
@@ -1296,10 +1152,6 @@ async function revokeRunnerCredentials(
   });
 }
 
-/**
- * Ends the current epoch and revokes its runner credentials. `superseded` is
- * recorded only by a grant.
- */
 export async function releaseWebCoreLease(
   fence: WebCoreLeaseFence,
   reason: Exclude<DelegationLeaseReleaseReason, 'superseded'>,
@@ -1326,17 +1178,11 @@ export async function releaseWebCoreLease(
 }
 
 export interface WebCoreRunnerCredentialIssue {
-  /** The `credentialId` the runner's token carries. */
   readonly credentialId: string;
   readonly tokenSha256: string;
   readonly expiresAt: Date;
 }
 
-/**
- * Records a runner credential for the fence's epoch (CAN-6170), only while
- * that epoch is current and unreleased. A credential issued again for the
- * same epoch, as when provisioning retries, revokes the one before it.
- */
 export async function issueWebCoreRunnerCredential(
   fence: WebCoreLeaseFence,
   issue: WebCoreRunnerCredentialIssue,
@@ -1370,15 +1216,25 @@ export async function issueWebCoreRunnerCredential(
   });
 }
 
-/**
- * One secret the web core read for a runner incarnation (CAN-6215): its
- * variable name and binding fingerprint, never its value.
- */
+const SECRET_READ_SOURCES = [
+  'environment',
+  ...CLOUD_RUN_SECRET_INTEGRATIONS,
+] as const;
+
+type WebCoreExecutionSecretReadSource = (typeof SECRET_READ_SOURCES)[number];
+
+const STORED_SECRET_READ_SOURCE: Readonly<
+  Record<WebCoreExecutionSecretReadSource, WebCoreExecutionSecretSource>
+> = {
+  environment: 'ENVIRONMENT',
+  linear: 'LINEAR',
+  jira: 'JIRA',
+};
+
 export interface WebCoreExecutionSecretReadInput {
   readonly name: string;
   readonly fingerprint: string;
-  readonly source: 'environment' | 'linear';
-  /** The cloud Environment scope that supplied it; null for an integration. */
+  readonly source: WebCoreExecutionSecretReadSource;
   readonly scopeKey: string | null;
 }
 
@@ -1392,15 +1248,10 @@ export interface WebCoreExecutionSecretReadBatch {
 const SecretReadSchema = z.strictObject({
   name: z.string().min(1).max(256),
   fingerprint: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-  source: z.enum(['environment', 'linear']),
+  source: z.enum(SECRET_READ_SOURCES),
   scopeKey: z.string().min(1).max(128).nullable(),
 });
 
-/**
- * Records which secrets were read for an incarnation, through the lease
- * fence: only while the epoch is current, and only for a credential of that
- * epoch that is not revoked, so a superseded incarnation is never staged.
- */
 export async function recordWebCoreExecutionSecretReads(
   fence: WebCoreLeaseFence,
   batch: WebCoreExecutionSecretReadBatch,
@@ -1434,7 +1285,7 @@ export async function recordWebCoreExecutionSecretReads(
         audienceKey: batch.audience.key,
         name: read.name,
         fingerprint: read.fingerprint,
-        source: read.source === 'linear' ? 'LINEAR' : 'ENVIRONMENT',
+        source: STORED_SECRET_READ_SOURCE[read.source],
         scopeKey: read.scopeKey,
         readAt: now,
         createdAt: now,
@@ -1444,14 +1295,12 @@ export async function recordWebCoreExecutionSecretReads(
   });
 }
 
-/** A runner credential as the relay client checks it on attach. */
 export interface WebCoreRunnerCredentialRecord {
   readonly credentialId: string;
   readonly delegationId: string;
   readonly leaseEpoch: number;
   readonly expiresAt: Date;
   readonly revokedAt: Date | null;
-  /** The delegation's current epoch, and whether that lease has ended. */
   readonly currentLeaseEpoch: number;
   readonly currentLeaseReleased: boolean;
 }
@@ -1491,10 +1340,6 @@ export async function getWebCoreRunnerCredential(
   };
 }
 
-/**
- * Moves a delegation as its executor reports. A settled delegation never
- * changes again.
- */
 export async function recordWebCoreDelegationState(
   fence: WebCoreLeaseFence,
   change: {
@@ -1540,9 +1385,6 @@ export async function recordWebCoreDelegationState(
   });
 }
 
-// ---------------------------------------------------------------------------
-// The execution event log, artifacts and checkpoints.
-
 export interface WebCoreExecutionEventInput {
   readonly sourceEventId: string;
   readonly type: string;
@@ -1561,11 +1403,6 @@ const EventInputSchema = z.object({
   stepLogIndex: z.number().int().min(0).nullish(),
 });
 
-/**
- * Appends a batch of the executor's events to its run's log, in order.
- * Events already recorded for this source runtime and epoch are skipped, so
- * a replay after a lost reply is safe.
- */
 export async function appendWebCoreExecutionEvents(
   fence: WebCoreLeaseFence,
   sourceRuntime: string,
@@ -1633,11 +1470,6 @@ export async function appendWebCoreExecutionEvents(
   });
 }
 
-/**
- * The last event a source runtime recorded under the fence's epoch whose
- * source event id starts with `prefix`, by log order: where a reopened
- * stream resumes (CAN-6170). Null when it recorded none.
- */
 export async function lastWebCoreExecutionEventFrom(
   fence: WebCoreLeaseFence,
   sourceRuntime: string,
@@ -1663,11 +1495,6 @@ export async function lastWebCoreExecutionEventFrom(
       };
 }
 
-/**
- * The highest step log index the fence's run recorded for one step, across
- * every epoch: a step's log continues where the last incarnation left it
- * (CAN-6170). Null when it recorded none.
- */
 export async function maxWebCoreStepLogIndex(
   fence: WebCoreLeaseFence,
   jobId: string,
@@ -1701,7 +1528,6 @@ export interface WebCoreExecutionEventRecord {
   readonly occurredAt: string;
 }
 
-/** Reads a run's events after a sequence, in order. */
 export async function listWebCoreExecutionEvents(
   operationId: string,
   afterSequence: bigint,
@@ -1739,30 +1565,16 @@ function toEventRecord(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Cloud run reads (CAN-6214, plan CP-21): what the web core serves a run's
-// clients from. Callers check the caller may read the run first.
-
-/** Where a run list page continues: after this run, newest first. */
 export interface WebCoreRunListPosition {
   readonly createdAt: Date;
   readonly operationId: string;
 }
 
-/**
- * Cloud runs of the given owners, newest first (by creation, then id),
- * after `after` when given. `definitionId` narrows to one workflow.
- */
-/**
- * The child runs a run's `run-pipeline` steps started (CAN-6868): its
- * `core.pipeline.run` operations whose parent is the run, oldest first.
- */
 export async function listWebCoreChildRuns(
   operationId: string,
 ): Promise<WebCoreOperationView[]> {
   const parsed = uuid.safeParse(operationId);
   if (!parsed.success) return [];
-  // Every child, a page at a time: ending a run's children must see them all.
   const views: WebCoreOperationView[] = [];
   let after: number | undefined;
   for (;;) {
@@ -1782,10 +1594,6 @@ export async function listWebCoreChildRuns(
   }
 }
 
-/**
- * How many delegated child runs (CAN-6868 part 3, `own_sandbox`) of the
- * tree rooted at `rootOperationId` have not ended.
- */
 export async function countLiveWebCoreDelegatedRuns(
   rootOperationId: string,
 ): Promise<number> {
@@ -1801,14 +1609,8 @@ export async function countLiveWebCoreDelegatedRuns(
   });
 }
 
-/** How many child runs one read of a run's children takes. */
 const CHILD_RUNS_PAGE = 1024;
 
-/**
- * Pins a child run's definition hash once a guarded read of it gives one,
- * in place of the placeholder it was recorded with (CAN-6868). Only the
- * placeholder is replaced; a pinned hash never changes.
- */
 export async function pinWebCoreChildRunDefinition(
   operationId: string,
   placeholder: string,
@@ -1842,11 +1644,6 @@ export async function listWebCoreRunOperations(query: {
   });
 }
 
-/**
- * Cloud runs for an administrator (CAN-6377), newest first, across every
- * owner: narrowed to a person's runs (their Personal runs and every run they
- * started), an organization's runs, a status and a pipeline.
- */
 export function listWebCoreRunOperationsForAdmin(query: {
   readonly principalId?: string;
   readonly organizationId?: string;
@@ -1900,8 +1697,6 @@ async function listRunPage(
           ? []
           : [
               {
-                // A child run names its workflow by the id its runner read
-                // it as (CAN-6868); only a child's start has `pipelineId`.
                 OR: [
                   {
                     startParams: {
@@ -1940,20 +1735,13 @@ async function listRunPage(
   return rows.map(toOperationView);
 }
 
-/**
- * The events in which a run's runner reported the run as a whole: an
- * `execution` item, or a read of the run (`refresh` after a lost cursor,
- * `detail` after a lifecycle item) that the events ingest recorded.
- */
 export const WEB_CORE_RUN_REPORT_TYPES = [
   'execution',
   'refresh',
   'detail',
-  // A read whose detail was too large to record: its summary alone.
   'refresh.summary',
   'detail.summary',
 ] as const;
-/** The report events that hold a read with its detail. */
 export const WEB_CORE_RUN_DETAIL_TYPES = ['refresh', 'detail'] as const;
 
 async function newestEvent(
@@ -1973,38 +1761,27 @@ async function newestEvent(
   return row === null ? null : toEventRecord(row);
 }
 
-/** The run's newest report event; null when its runner reported none. */
 export function latestWebCoreRunReport(
   operationId: string,
 ): Promise<WebCoreExecutionEventRecord | null> {
   return newestEvent(operationId, WEB_CORE_RUN_REPORT_TYPES);
 }
 
-/** The run's newest read with a detail; null when none was recorded. */
 export function latestWebCoreRunDetail(
   operationId: string,
 ): Promise<WebCoreExecutionEventRecord | null> {
   return newestEvent(operationId, WEB_CORE_RUN_DETAIL_TYPES);
 }
 
-/** The run's newest event of any type; null when it has none. */
 export function lastWebCoreExecutionEvent(
   operationId: string,
 ): Promise<WebCoreExecutionEventRecord | null> {
   return newestEvent(operationId, null);
 }
 
-/**
- * The most step log events one read of the records takes: one past the most
- * a `core.pipeline.execution.stepLog.read` returns, so it can tell more remain.
- */
 export const WEB_CORE_STEP_LOG_EVENTS_TAKE_MAX =
   CORE_PIPELINE_STEP_LOG_READ_LIMIT_MAX + 1;
 
-/**
- * One step's log events from `fromIndex`, in index order: the output events
- * the events ingest gave a step log index (CAN-6170), at most `limit`.
- */
 export async function listWebCoreStepLogEvents(query: {
   readonly operationId: string;
   readonly jobId: string;
@@ -2028,16 +1805,8 @@ export async function listWebCoreStepLogEvents(query: {
   return rows.map(toEventRecord);
 }
 
-/** How many `job` children of one run a step log read takes, oldest first. */
 const JOB_CHILDREN_MAX = 2048;
 
-/**
- * A run's `job` children, oldest first, each with whether its log holds the
- * step under `jobId` (CAN-7046). A read-only job's variant that ran in a
- * sandbox of its own (CAN-6892) keeps its steps' output there, under the
- * variant's job id in its parent's workflow; a variant sent again after a
- * withdrawal runs in a newer child.
- */
 export async function listWebCoreJobChildren(query: {
   readonly parentOperationId: string;
   readonly jobId: string;
@@ -2076,7 +1845,6 @@ export async function listWebCoreJobChildren(query: {
   }));
 }
 
-/** The job ids a run's log holds the step under, at most `limit`. */
 export async function listWebCoreStepLogJobIds(query: {
   readonly operationId: string;
   readonly stepId: string;
@@ -2097,7 +1865,6 @@ export async function listWebCoreStepLogJobIds(query: {
   return rows.flatMap(({ jobId }) => (jobId === null ? [] : [jobId]));
 }
 
-/** An artifact a run stored, with the object that holds its bytes. */
 export interface WebCoreExecutionArtifactRecord extends WebCoreObjectReference {
   readonly artifactId: string;
   readonly kind: string;
@@ -2125,7 +1892,6 @@ function toArtifactRecord(
   };
 }
 
-/** The run's stored reports, one per kind, job and step. */
 export async function listWebCoreRunReports(
   operationId: string,
 ): Promise<WorkerPipelineArtifact[]> {
@@ -2146,7 +1912,6 @@ export async function listWebCoreRunReports(
   });
 }
 
-/** One of a run's artifacts by id; null when the run holds no such one. */
 export async function getWebCoreExecutionArtifact(
   operationId: string,
   artifactId: string,
@@ -2163,10 +1928,6 @@ export async function getWebCoreExecutionArtifact(
   return row === null ? null : toArtifactRecord(row);
 }
 
-/**
- * The newest artifact of a kind a run stored for a job and step (both null
- * for the run's own); null when it stored none.
- */
 export async function findWebCoreExecutionArtifact(query: {
   readonly operationId: string;
   readonly kind: string;
@@ -2193,11 +1954,6 @@ const ObjectReferenceSchema = z.object({
   sha256: z.string().regex(/^sha256:[0-9a-f]{64}$/),
 });
 
-/**
- * The run's retention, read under a share lock on its row. Ending the run
- * updates that row, so the update either waits for this insert, and stamps
- * it, or commits first and this reads its `retainUntil`.
- */
 async function readRunRetention(
   tx: Prisma.TransactionClient,
   operationId: number,
@@ -2221,7 +1977,6 @@ export interface WebCoreObjectReference {
   readonly sha256: string;
 }
 
-/** Records a saved output stored in object storage, under the run's retention. */
 export async function recordWebCoreExecutionArtifact(
   fence: WebCoreLeaseFence,
   artifact: WebCoreObjectReference & {
@@ -2259,10 +2014,6 @@ export async function recordWebCoreExecutionArtifact(
   });
 }
 
-/**
- * Records a checkpoint stored in object storage. Its event sequence must not
- * pass the run's log.
- */
 export async function recordWebCoreExecutionCheckpoint(
   fence: WebCoreLeaseFence,
   checkpoint: WebCoreObjectReference & {
@@ -2292,7 +2043,6 @@ export async function recordWebCoreExecutionCheckpoint(
         objectKey: reference.objectKey,
         byteSize: reference.byteSize,
         sha256: reference.sha256,
-        // A checkpoint of a run that already ended is due at once (CAN-6870).
         retainUntil: operation.completedAt,
         createdAt: now,
         updatedAt: now,
@@ -2303,7 +2053,6 @@ export async function recordWebCoreExecutionCheckpoint(
   });
 }
 
-/** A run's newest stored checkpoint (CAN-6619): what a new incarnation restores. */
 export interface WebCoreExecutionCheckpointRecord extends WebCoreObjectReference {
   readonly checkpointId: string;
   readonly leaseEpoch: number;
@@ -2333,7 +2082,6 @@ export async function latestWebCoreExecutionCheckpoint(
       };
 }
 
-/** The last event sequence a run's log holds; 0 for none. */
 export async function webCoreRunLastEventSequence(
   operationId: string,
 ): Promise<bigint> {
@@ -2346,12 +2094,6 @@ export async function webCoreRunLastEventSequence(
   return row?.lastEventSequence ?? BigInt(0);
 }
 
-// ---------------------------------------------------------------------------
-// A cloud pipeline's data between runs (CAN-6317, plan CP-35): one archive
-// per run owner and pipeline, which a run's incarnation saves through its
-// lease fence. It belongs to no run, so no run's retention removes it.
-
-/** Whose pipeline data: the run owner and the pinned pipeline. */
 export interface WebCorePipelineDataKey {
   readonly ownerKind: string;
   readonly ownerId: string;
@@ -2373,29 +2115,17 @@ const PipelineDataKeySchema = z.strictObject({
   definitionId: z.string().min(1).max(512),
 });
 
-/** What a run's start names as its pipeline, as the run service records it. */
 const StartPipelineSchema = z.object({
   definitionId: z.string().min(1).max(512),
   source: z.string().min(1).max(16),
   location: z.object({ projectId: z.string().min(1).max(64) }).optional(),
 });
 
-/**
- * The pipeline a data archive is kept for, from a run's recorded start: the
- * definition, or for a project workflow (CAN-6672) its project and a hash
- * of its definition, so two projects with a workflow of the same name keep
- * their own and the key fits whatever path the id names. Null for a start
- * that names no pipeline whose data is kept.
- */
 export function webCorePipelineDataDefinitionIdOf(
   startParams: unknown,
 ): { readonly source: string; readonly definitionId: string } | null {
   const start = StartPipelineSchema.safeParse(startParams);
   if (!start.success) return null;
-  // A schedule's workflow snapshot keeps its desktop pipeline's data across
-  // revisions (CAN-6914): its key without the revision's hash. Its delegated
-  // children (`child:<pipeline>`) keep theirs by their id, as a shared
-  // root's do.
   if (start.data.source === 'user')
     return {
       source: 'user',
@@ -2415,7 +2145,6 @@ export function webCorePipelineDataDefinitionIdOf(
   };
 }
 
-/** Whether a run keeps the pipeline data `key` names: its owner's, its pipeline's. */
 export function webCoreRunKeepsPipelineData(
   run: {
     readonly ownerKind: string;
@@ -2440,7 +2169,6 @@ function pipelineDataWhere(
   return { ownerKind_ownerId_definitionSource_definitionId: key };
 }
 
-/** The advisory lock key that serializes one pipeline's saves. */
 function pipelineDataLockKey(key: WebCorePipelineDataKey): string {
   return JSON.stringify([
     'web_core_pipeline_data',
@@ -2451,7 +2179,6 @@ function pipelineDataLockKey(key: WebCorePipelineDataKey): string {
   ]);
 }
 
-/** The pipeline's saved data, or null when no run saved any yet. */
 export async function getWebCorePipelineData(
   key: WebCorePipelineDataKey,
 ): Promise<WebCorePipelineDataRecord | null> {
@@ -2471,12 +2198,6 @@ export async function getWebCorePipelineData(
       };
 }
 
-/**
- * Records the pipeline's data saved from a run, in place of what was saved
- * before, through the run's lease fence. Refused unless the run is this
- * owner's run of this pipeline. Answers the object it replaced, which the
- * caller deletes once this commits.
- */
 export async function recordWebCorePipelineData(
   fence: WebCoreLeaseFence,
   key: WebCorePipelineDataKey,
@@ -2501,9 +2222,6 @@ export async function recordWebCorePipelineData(
         'conflict',
         "The run does not keep this pipeline's data.",
       );
-    // Saves of one pipeline from different runs hold different delegation
-    // locks, so they take this one too: each reads the object the last save
-    // named and replaces it in turn, and no saved object is left unnamed.
     await tx.$queryRaw(Prisma.sql`
       SELECT pg_advisory_xact_lock(hashtextextended(${pipelineDataLockKey(where)}, 0))::text
     `);
@@ -2546,13 +2264,6 @@ export async function recordWebCorePipelineData(
   });
 }
 
-// ---------------------------------------------------------------------------
-// The admission queue. CP-18 decides who is admitted; this keeps the order.
-
-/**
- * Every dispatch of a run and its children, oldest first, each with every
- * lease epoch and the Core sandbox and process it ran in (CAN-6377).
- */
 export async function listWebCoreRunDelegations(operationId: string): Promise<
   Array<{
     readonly delegation: DelegationRecord;
@@ -2607,7 +2318,6 @@ function toAdmissionEntry(
   };
 }
 
-/** Queues an operation once; queueing it again returns its entry. */
 export async function enqueueWebCoreAdmission(
   operationId: string,
   queueKey: string,
@@ -2634,7 +2344,6 @@ export async function enqueueWebCoreAdmission(
   return toAdmissionEntry(row);
 }
 
-/** The waiting entries of one pool, oldest first. */
 export async function listWebCoreAdmissionQueue(
   queueKey: string,
   limit: number,
@@ -2648,7 +2357,6 @@ export async function listWebCoreAdmissionQueue(
   return rows.map(toAdmissionEntry);
 }
 
-/** How many runs of one pool hold a slot and how many wait (CAN-6377). */
 export async function countWebCoreAdmissions(
   queueKey: string,
 ): Promise<{ readonly admitted: number; readonly waiting: number }> {
@@ -2662,7 +2370,6 @@ export async function countWebCoreAdmissions(
   return { admitted: count('ADMITTED'), waiting: count('WAITING') };
 }
 
-/** An operation's entry, or null when it was never queued. */
 export async function getWebCoreAdmission(
   operationId: string,
 ): Promise<WebCoreAdmissionEntry | null> {
@@ -2675,16 +2382,6 @@ export async function getWebCoreAdmission(
   return row === null ? null : toAdmissionEntry(row);
 }
 
-/**
- * Admits the oldest waiting entries of one pool while fewer than `cap` hold
- * a slot, and returns the operations it admitted. Admissions of one pool are
- * serialized by a transaction lock on its key, so two callers never admit
- * past the cap between them.
- */
-/**
- * The cap an admission reads under its pool's lock, on the admission's own
- * transaction so it needs no second connection while it holds the lock.
- */
 type WebCoreAdmissionCap = (tx: Prisma.TransactionClient) => Promise<number>;
 
 export async function admitWebCoreAdmissionsWithin(
@@ -2695,7 +2392,6 @@ export async function admitWebCoreAdmissionsWithin(
   const key = z.string().min(1).max(256).parse(queueKey);
   return prisma.$transaction(async (tx) => {
     await lockWebCoreAdmissionPool(tx, key);
-    // Read under the lock, which a cap change takes too (CAN-6377).
     const limit = z
       .number()
       .int()
@@ -2713,8 +2409,6 @@ export async function admitWebCoreAdmissionsWithin(
       include: { operation: { select: { externalId: true } } },
     });
     if (waiting.length === 0) return [];
-    // Only the rows this update moved: a release that took an entry since
-    // it was read does not take this pool's lock.
     const moved = await tx.webCoreAdmissionQueueEntry.updateManyAndReturn({
       where: { id: { in: waiting.map((entry) => entry.id) }, state: 'WAITING' },
       data: { state: 'ADMITTED', admittedAt: now, updatedAt: now },
@@ -2727,11 +2421,6 @@ export async function admitWebCoreAdmissionsWithin(
   });
 }
 
-/**
- * Takes one admission pool's lock for the rest of the transaction: admission
- * holds it while it counts and admits, and a change to the pool's cap holds
- * it while it writes, so the two never interleave.
- */
 export async function lockWebCoreAdmissionPool(
   tx: Prisma.TransactionClient,
   queueKey: string,
@@ -2739,7 +2428,6 @@ export async function lockWebCoreAdmissionPool(
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`web-core-admission:${queueKey}`}, 0))`;
 }
 
-/** Admits a waiting entry; false when it was not waiting. */
 export async function admitWebCoreOperation(
   operationId: string,
   now: Date = new Date(),
@@ -2754,7 +2442,6 @@ export async function admitWebCoreOperation(
   return count === 1;
 }
 
-/** Frees an entry's slot or withdraws it; false when it was already released. */
 export async function releaseWebCoreAdmission(
   operationId: string,
   now: Date = new Date(),

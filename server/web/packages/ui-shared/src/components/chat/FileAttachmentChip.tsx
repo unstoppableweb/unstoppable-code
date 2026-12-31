@@ -18,7 +18,6 @@ export interface FileAttachmentChipProps {
   readonly onOpen?: () => void;
 }
 
-/** Compact file chip shared by message attachment surfaces. */
 export const FileAttachmentChip = memo(function FileAttachmentChip({
   filename,
   icon,
@@ -27,13 +26,10 @@ export const FileAttachmentChip = memo(function FileAttachmentChip({
   onMouseLeave,
   onOpen,
 }: FileAttachmentChipProps): JSX.Element {
-  // Session replay records attributes, so the name lives only in blocked
-  // text and the controls name it through aria-describedby.
   const nameId = useId();
   const label = (
     <>
       {icon ?? (
-        // The type comes from the name, so it is blocked with it.
         <FileTypeIcon filename={filename} className={REPLAY_BLOCK_CLASS} />
       )}
       <span
@@ -71,7 +67,6 @@ export const FileAttachmentChip = memo(function FileAttachmentChip({
           variant="ghost"
           size="2xs"
           iconOnly
-          // The chip keeps its text's height.
           className="-my-0.5"
           onClick={onDownload}
           aria-label="Download attached file"

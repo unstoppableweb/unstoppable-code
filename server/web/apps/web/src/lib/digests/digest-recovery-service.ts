@@ -30,7 +30,6 @@ function boundedPositive(value: number | undefined, fallback: number): number {
     : Math.trunc(value);
 }
 
-/** Recover digest rows independently of scheduled digest fan-out. */
 export async function runDigestRecovery(
   options: DigestRecoveryOptions = {},
 ): Promise<DigestRecoveryResult> {
@@ -64,11 +63,6 @@ export async function runDigestRecovery(
 const RECOVERY_MAX_PASSES = 5;
 const RECOVERY_RUN_BUDGET_MS = 40_000;
 
-/**
- * One scheduled recovery run: up to five passes inside a 40-second budget,
- * stopping early once a pass reports no more work. Called by the
- * `digests/run-recovery` route and the scheduler (CAN-7962).
- */
 export async function runDigestRecoveryPasses(): Promise<DigestRecoveryResult> {
   let terminalized = 0;
   let republished = 0;

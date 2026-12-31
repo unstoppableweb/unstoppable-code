@@ -2,7 +2,7 @@
 title: 'Contact support'
 description: 'Send feedback from the desktop app, email the support team, and know who to ask about provider billing and plans.'
 date: 2026-10-05
-updated: 2026-12-17
+updated: 2026-12-30
 author: aaron-quirk
 category: troubleshooting
 keywords:
@@ -30,12 +30,20 @@ In the desktop app, select the **Send feedback** button (a raised hand) beside y
 1. Under **Type**, choose **Idea** or **Bug**. The dialog opens with **Idea** selected.
 2. Describe what happened in **Description**. For a bug, say what you expected and how to make it happen again.
 3. Add a **Title** if you want one. If you leave it blank, a title is summarized from your description.
-4. Check **Sent with your report**. It lists details such as the page you're on, the app version, and your platform. **Include diagnostics** adds logs and app state, shared only with the Unstoppable Code team. It is on by default, and you can turn it off.
+4. Check **Sent with your report**. It lists details such as the page you're on, the app version, and your platform. **Include diagnostics** adds logs and app state, shared only with the Unstoppable Code team. It can also add chats, workflow run files, and crash dumps, as described below. It is on by default, and you can turn it off.
 5. Select **Submit**. When the report goes through, the dialog thanks you. Select **Done** to close it.
 
 ![The Feedback dialog with Type set to Bug, a description, the details sent with the report, Include diagnostics turned on, and a Submit button](/support/troubleshooting/contact-support/feedback-dialog.png)
 
-If your report can't be sent, the dialog shows an error with **Save diagnostics to Downloads**. Save the file and attach it when you email us.
+Logs and app state aren't all that diagnostics can hold. They can also include:
+
+- **Chats.** If you send feedback from a worktree (a separate copy of your repository) or a Work project, its chats.
+- **Workflow run files.** If you send feedback from the **Library** tab in **Workflows**, files from recent runs in any of your projects. These can hold agent replies and code changes.
+- **Crash dumps.** From any page, recent crash dumps. A crash dump is a file saved on your computer when the app, or part of it, crashes. It can hold fragments of what was in the app's memory, such as file contents or access tokens.
+
+While **Include diagnostics** is on, open **What gets sent** to see the list of files before you submit. To leave all of this out, turn off **Include diagnostics**.
+
+If your report can't be sent, the dialog shows an error with **Save diagnostics to Downloads**. Save the file and attach it when you email us. The saved file holds diagnostics even if you turned off **Include diagnostics**, so it can include the same chats, workflow run files, and crash dumps. If you don't want to share them, email us without the file.
 
 ## Email us
 

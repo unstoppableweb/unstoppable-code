@@ -41,7 +41,6 @@ async function accountOf(
       );
 }
 
-/** An account's admitted cloud run cap: default, override and usage (CAN-6377). */
 export const GET = adminRoute(
   'cloud/run-caps/[accountKind]/[accountId]',
   async (request: Request, { params }: RouteContext): Promise<Response> => {
@@ -57,7 +56,6 @@ export const GET = adminRoute(
   },
 );
 
-/** Overrides the account's cap and admits its waiting runs up to it. */
 export const PUT = adminRoute(
   'cloud/run-caps/[accountKind]/[accountId]',
   async (request: Request, { params }: RouteContext): Promise<Response> => {
@@ -77,7 +75,6 @@ export const PUT = adminRoute(
   },
 );
 
-/** Drops the account's override, so the default cap applies again. */
 export const DELETE = adminRoute(
   'cloud/run-caps/[accountKind]/[accountId]',
   async (request: Request, { params }: RouteContext): Promise<Response> => {

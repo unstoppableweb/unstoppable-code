@@ -1,57 +1,3 @@
-// ---------------------------------------------------------------------------
-// Verifying and rebuilding a repository worktree's sandbox (REG-3022 C3).
-// Server-only.
-//
-// Verification (`verifyCloudWorktreeSandboxJob`) lives in
-// `cloud-worktree-verification.ts`; it shares this module's lease, Core port
-// and helpers.
-//
-// Recovery (rebuild) is a durable job under the same lease, started only by
-// an explicit request naming its source and the lifecycle revision the user
-// saw. Every Core call's intent and deterministic key is persisted first, a
-// lost answer is replayed with the same key, and every acknowledgement goes
-// through a write that re-checks the lease, revisions and original sandbox.
-//
-// 1. Source, frozen before any Core call with the next sandbox revision
-//    (`beginWorktreeRecoveryLocked`), one entry per repository (REG-3023)
-//    with its own base, checkout path and receipt: `checkpoint` keeps each
-//    repository's exact stored receipt, its `sourceSandboxId` included (it
-//    may name a retired sandbox; the sandbox just lost is never
-//    substituted); `pushed-branch` pins each remote branch's SHA once; `base`
-//    returns to each mount's frozen spec base. Nothing falls back silently:
-//    one repository without its receipt or branch refuses the whole rebuild.
-// 2. Candidate: account admission (earlier mints keep counting), then
-//    `worktree:<id>:r<n>` on `canopy/recovery/<id>/r<n>` from the pinned
-//    base with the spec's template, env and creation ports, then its
-//    maintenance session (`worktree-recovery-git:<id>:r<n>`). No user turn
-//    runs on it and no chat is bound to it.
-// 3. Sample: the template ran setup before any restore, so the candidate's
-//    actual checkout is read. Setup output (dirty files, commits, ignored
-//    collisions found by Core) refuses the restore; nothing is reset or
-//    cleaned, the candidate stays for diagnosis and the user chooses retry or
-//    cancel.
-// 4. Restore (checkpoint source only), pinned to the sample and the receipt.
-//    A typed refusal leaves the candidate unchanged. An unknown or partial
-//    outcome retires the candidate and its session: a retry allocates a new
-//    revision, so a half-restored tree is never restored again under a fresh
-//    key. A pushed-branch or base source is verified without a restore. The
-//    project's current host ports are then applied, without touching the
-//    frozen create fingerprint.
-// 5. Cutover (`completeWorktreeRecoveryCutoverLocked`): one transaction that
-//    re-reads the parent lifecycle, the lease and the original sandbox, then
-//    swaps the sandbox and control session, retires the old ones and clears
-//    the marker. A guard lost to a purge hands the candidate to cleanup; the
-//    retired sandbox and session are deleted best effort afterwards.
-// 6. Chats: none is rebound by the job. Each chat creates its replacement
-//    session lazily before its next Core-addressing operation
-//    (`ensureCurrentWorktreeChatSession`,
-//    `cloud-worktree-chat-continuation.ts`).
-//
-// A cancel records a durable intent (no lease needed), waits for any restore
-// in flight to settle, retires the candidate and keeps the loss marker.
-// No database lock is held across Core or GitHub I/O.
-// ---------------------------------------------------------------------------
-
 import {
   CLOUD_SANDBOX_TIMEOUT_MS,
   CORE_CONTRACT_VIOLATION,
@@ -165,57 +111,39 @@ import {
 
 const log = loggerFor('cloud-worktree-recovery');
 
-/** How long one user request advances a recovery before it answers pending. */
 export const CLOUD_WORKTREE_RECOVERY_BUDGET_MS = 20_000;
 const POLL_INTERVAL_MS = 1_000;
-/** A keyed request whose answer was lost is replayed no sooner than this. */
 const REPLAY_BACKOFF_MS = 5_000;
-/** Core's busy answers name at most five seconds (`retryAfterMs`). */
 const BUSY_BACKOFF_MS = 5_000;
-/** Core waits at most this long for a git operation before it answers. */
 const MAX_GIT_WAIT_MS = 25_000;
-/** A pass that keeps making progress still ends; the next request goes on. */
 const MAX_PASSES = 200;
-/** Core refused before creating anything under the name. */
 const DEFINITIVE_REFUSALS: readonly number[] = [400, 401, 403, 404, 422];
 export const COMMIT_SHA = /^[0-9a-f]{40}$/;
 
-/** `git/status` entries that mean "not yet", not "broken". */
 export const NOT_READY_GIT_CODES: ReadonlySet<string> = new Set([
   'GIT_REPOSITORY_NOT_READY',
   'SANDBOX_NOT_READY',
 ]);
-/** A checkout that is not there to read: a confirmed loss when verifying. */
 export const MISSING_CHECKOUT_CODES: ReadonlySet<string> = new Set([
   'GIT_CHECKOUT_MISSING',
   'SANDBOX_CHECKOUT_MISSING',
 ]);
-/** Core's busy barriers: the operation waits, it is not refused. */
 const BUSY_CODES: ReadonlySet<string> = new Set([
   'SANDBOX_LEASE_CONFLICT',
   'SANDBOX_COMMAND_TERMINATION_PENDING',
   'SANDBOX_GITHUB_AUTH_CONFLICT',
 ]);
-/**
- * Codes a stored FAILED receipt carries when the operation never ran (a
- * barrier or a dispatch that provably never started): a new sub-key is safe.
- */
 const NEVER_RAN_CODES: ReadonlySet<string> = new Set([
   ...BUSY_CODES,
   'SANDBOX_NOT_READY_FOR_GIT_OPERATION',
   'SANDBOX_COMMAND_DISPATCH_FAILED',
 ]);
-/** The sandbox went to sleep (or is going) under a request. */
 export const ASLEEP_CODES: ReadonlySet<string> = new Set([
   'SANDBOX_NOT_READY',
   'SANDBOX_STOPPING',
 ]);
 const NETWORK_GATE_CODE = 'SANDBOX_GIT_NETWORK_OPERATIONS_DISABLED';
 
-/**
- * Restore refusals Core answers before it changes anything, by code: the
- * candidate stays as it is, for diagnosis, until the user retries or cancels.
- */
 const RESTORE_REFUSAL_REASONS: Readonly<Record<string, string>> = {
   GIT_WORKTREE_NOT_CLEAN: 'worktree-not-clean',
   GIT_RESTORE_PATH_COLLISION: 'path-collision',
@@ -233,17 +161,11 @@ const RESTORE_REFUSAL_REASONS: Readonly<Record<string, string>> = {
   GIT_FETCH_FAILED: 'fetch-failed',
   GIT_CREDENTIALS_UNAVAILABLE: 'credentials-unavailable',
 };
-/** The refusals that mean the saved checkpoint itself is not there. */
 const CHECKPOINT_MISSING_CODES: ReadonlySet<string> = new Set([
   'GIT_CHECKPOINT_NOT_FOUND',
   'GIT_CHECKPOINT_SOURCE_NOT_FOUND',
 ]);
 
-// ---------------------------------------------------------------------------
-// Contract
-// ---------------------------------------------------------------------------
-
-/** The Core calls verification and recovery make; every one is on the facade. */
 export type CloudWorktreeRecoveryCorePort = Pick<
   CoreFacade,
   | 'createSandbox'
@@ -261,37 +183,25 @@ export type CloudWorktreeRecoveryCorePort = Pick<
 
 export interface CloudWorktreeRecoveryDependencies {
   readonly core: CloudWorktreeRecoveryCorePort;
-  /** Pins a pushed branch's SHA once, with the user's token. */
   readonly github: Pick<CloudRepositoryGitHubPort, 'getBranchHead'>;
   readonly connection: Pick<
     GitHubCloudConnectionService,
     'requireGitHubCloudAccess' | 'markGitHubCloudNeedsReauth'
   >;
   readonly now: () => Date;
-  /** Waits between Core polls; timers by default (tests advance a clock). */
   readonly sleep?: (ms: number) => Promise<void>;
 }
 
 export type CloudWorktreeRecoverySource = CloudWorktreeRecoverySourceKind;
 
-/** An explicit choice on a blocked recovery (`recovery.block.choices`). */
 export type CloudWorktreeRecoveryChoice = 'retry' | 'cancel';
 
-/**
- * Where one advance left the recovery: cut over, cancelled (the marker
- * stays), waiting for the user's choice, still working (the next request or
- * the sweep goes on), or not this caller's any more.
- */
 export type CloudWorktreeRecoveryOutcome =
   | { readonly kind: 'recovered' }
   | { readonly kind: 'cancelled' }
   | { readonly kind: 'blocked' }
   | { readonly kind: 'pending' }
   | { readonly kind: 'superseded' };
-
-// ---------------------------------------------------------------------------
-// Shared helpers
-// ---------------------------------------------------------------------------
 
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -308,7 +218,6 @@ export async function sleepFor(
   await new Promise<void>((resolve) => setTimeout(resolve, ms));
 }
 
-/** Transport, timeout, rate limit or 5xx: never a definitive answer. */
 function transientCoreError(error: unknown): boolean {
   return (
     !(error instanceof CoreApiError) ||
@@ -337,7 +246,6 @@ function busyRetryAfterMs(error: unknown): number {
   return BUSY_BACKOFF_MS;
 }
 
-/** The Core tenancy and owner of a worktree's project, read from the row. */
 export async function readWorktreeContext(worktreeId: number): Promise<{
   readonly externalId: string;
   readonly workspaceId: number;
@@ -392,7 +300,6 @@ export async function releaseLease(
   }
 }
 
-/** The one USER_OWNED mount of a sandbox read (a one-repository worktree). */
 export function singleUserOwnedMount(
   detail: Awaited<ReturnType<CloudWorktreeRecoveryCorePort['getSandbox']>>,
 ): string | null {
@@ -403,11 +310,6 @@ export function singleUserOwnedMount(
   return owned.length === 1 && only !== undefined ? only.externalId : null;
 }
 
-// ---------------------------------------------------------------------------
-// The recovery job
-// ---------------------------------------------------------------------------
-
-/** A job holding the worktree's lease. `guard` moves as the job writes. */
 interface RecoveryJob {
   readonly deps: CloudWorktreeRecoveryDependencies;
   readonly worktreeId: number;
@@ -417,9 +319,7 @@ interface RecoveryJob {
   readonly accountId: number;
   readonly ownerUserId: number;
   readonly coreAccountId: string;
-  /** The provisioning spec, or a moved worktree's effective one (Task 5b). */
   readonly spec: CloudWorktreeProvisioningSpecV1;
-  /** A moved worktree's retained path per template project, else null. */
   readonly mountPaths: Readonly<Record<string, string>> | null;
   readonly deadlineMs: number;
   guard: WorktreeJobGuard;
@@ -431,10 +331,8 @@ interface RecoveryRepository {
   readonly externalId: string;
 }
 
-/** What one pass read under the guard; `progress` moves as it writes. */
 interface RecoveryPass {
   progress: CloudWorktreeRecoveryProgressV1;
-  /** In the project's order: the root first. */
   readonly repositories: readonly RecoveryRepository[];
   readonly claims: readonly string[];
 }
@@ -443,12 +341,6 @@ type RepositorySources = Readonly<
   Record<string, CloudWorktreeRecoveryRepositorySource>
 >;
 
-/**
- * The frozen source's entry per worktree repository; a version 1 source (one
- * base, one-repository worktrees only) reads as its single entry. Null
- * unless it names exactly the worktree's repositories and the spec's mounts,
- * each checkpoint repository with its receipt: nothing falls back.
- */
 function sourceRepositories(
   job: RecoveryJob,
   pass: RecoveryPass,
@@ -496,7 +388,6 @@ function sourceRepositories(
     : null;
 }
 
-/** The checked source entries; `advanceStep` blocks before any step else. */
 function sourcesOf(job: RecoveryJob, pass: RecoveryPass): RepositorySources {
   const sources = sourceRepositories(job, pass);
   if (sources === null) {
@@ -542,7 +433,6 @@ function maintenanceOf(pass: RecoveryPass): string {
   return sessionId;
 }
 
-/** Renews the lease once half of it is spent; false after a takeover. */
 async function keepLease(job: RecoveryJob): Promise<boolean> {
   const now = job.deps.now();
   if (now.getTime() - job.renewedAt < WORKTREE_JOB_LEASE_MS / 2) return true;
@@ -556,7 +446,6 @@ async function keepLease(job: RecoveryJob): Promise<boolean> {
   return renewed;
 }
 
-/** Persists the pass's next progress; a stale guard ends the job. */
 async function persist(
   job: RecoveryJob,
   pass: RecoveryPass,
@@ -569,7 +458,6 @@ async function persist(
   pass.progress = progress;
 }
 
-/** Records the intent of an external call before it is made. */
 async function recordIntent(
   job: RecoveryJob,
   pass: RecoveryPass,
@@ -593,7 +481,6 @@ async function recordIntent(
   );
 }
 
-/** The job stops for now and resumes no earlier than `ms` from now. */
 async function waitUntilLater(
   job: RecoveryJob,
   pass: RecoveryPass,
@@ -609,11 +496,6 @@ async function waitUntilLater(
 type RecoveryBlockChoices = readonly ('retry' | 'cancel')[];
 
 const RETRY_OR_CANCEL: RecoveryBlockChoices = ['retry', 'cancel'];
-/**
- * A block a retry cannot clear: the retry reuses the frozen source (a
- * checkpoint that is gone stays gone) or the parent lifecycle refuses any
- * candidate (an archived project). Only a cancel ends it.
- */
 const CANCEL_ONLY: RecoveryBlockChoices = ['cancel'];
 
 function recoveryBlock(
@@ -629,7 +511,6 @@ function recoveryBlock(
   return {
     code,
     repositoryId: options.repositoryId ?? null,
-    // Fixed copy only: never a provider or Core message.
     message: CLOUD_WORKTREE_ERROR_COPY[code],
     retryable: choices.includes('retry'),
     details: readCloudWorktreeErrorDetails({ ...options.details, reason }),
@@ -648,12 +529,6 @@ function failedBlock(
   });
 }
 
-/**
- * Persists a block and stops for the user's choice (retry or cancel).
- * This step's intent and backoff go; the candidate stays, for diagnosis,
- * unless `changes` retires it. An earlier dispatch's unsettled provisioning
- * claim still requires reconciliation before cancellation may complete.
- */
 async function blockRecovery(
   job: RecoveryJob,
   pass: RecoveryPass,
@@ -682,7 +557,6 @@ async function blockRecovery(
   return { next: 'blocked' };
 }
 
-/** Stops a sandbox handed to cleanup; idempotent, never wakes, best effort. */
 async function stopRetiredSandbox(
   job: {
     readonly deps: CloudWorktreeRecoveryDependencies;
@@ -702,12 +576,6 @@ async function stopRetiredSandbox(
   }
 }
 
-/**
- * An unknown or partially applied restore (or a verification that no longer
- * matches it) retires the candidate and its maintenance session in the same
- * write that blocks: a half-restored tree is never restored again under a
- * fresh key, and only an explicit retry (a new revision) goes on.
- */
 async function retireCandidateAndBlock(
   job: RecoveryJob,
   pass: RecoveryPass,
@@ -743,7 +611,6 @@ async function retireCandidateAndBlock(
   return result;
 }
 
-/** Reads the row for the job's guard: null once the guard no longer holds. */
 async function readPass(job: RecoveryJob): Promise<RecoveryPass | null> {
   const row = await prisma.cloudWorktree.findUnique({
     where: { id: job.worktreeId },
@@ -766,8 +633,6 @@ async function readPass(job: RecoveryJob): Promise<RecoveryPass | null> {
   }
   const progress = parseCloudWorktreeRecoveryProgress(row.recoveryProgress);
   if (progress === null) {
-    // Fail closed: nothing is created, restored or published on a progress
-    // the store did not write.
     throw new Error('Cloud worktree recovery progress is unreadable.');
   }
   if (progress.candidate.revision !== guard.sandboxRevision) return null;
@@ -781,11 +646,6 @@ async function readPass(job: RecoveryJob): Promise<RecoveryPass | null> {
   };
 }
 
-/**
- * Advances the job until it ends, blocks, must wait past the deadline, or
- * its guard is lost. Never throws for a lost guard; a guard lost to a purge
- * hands the candidate to cleanup.
- */
 async function runRecovery(
   job: RecoveryJob,
   options: { readonly respectBackoff: boolean },
@@ -837,19 +697,11 @@ async function runPasses(
     }
     return { kind: 'pending' };
   } catch (error) {
-    // A lost guard publishes nothing; the new holder reconciles.
     if (error instanceof WorktreeJobGuardError) return { kind: 'superseded' };
     throw error;
   }
 }
 
-/**
- * A worktree (or its project) purged under a running recovery cannot publish
- * its candidate: the candidate and its maintenance session are handed to the
- * row's cleanup (purge deletes them), the candidate is stopped, and with no
- * row left to own it the candidate is deleted here. A lease merely taken over
- * is left to its new holder.
- */
 async function abandonIfOrphaned(job: RecoveryJob): Promise<void> {
   const row = await prisma.cloudWorktree.findUnique({
     where: { id: job.worktreeId },
@@ -893,11 +745,9 @@ async function abandonIfOrphaned(job: RecoveryJob): Promise<void> {
     await stopRetiredSandbox(job, job.coreAccountId, sandboxId);
     return;
   }
-  // No row can own it any more; it carries this worktree's name (R26).
   try {
     await job.deps.core.deleteSandbox(job.coreAccountId, sandboxId);
   } catch (error) {
-    // Never hidden behind a completed purge: it reopens it (C4).
     const recorded = await recordLateWorktreeResourceForPurge(job.worktreeId, {
       sandboxId,
     }).catch((): boolean => false);
@@ -917,7 +767,6 @@ async function deleteUnownedSession(
   try {
     await job.deps.core.deleteAgentSession(job.coreAccountId, sessionId);
   } catch (error) {
-    // Never hidden behind a completed purge: it reopens it (C4).
     const recorded = await recordLateWorktreeResourceForPurge(job.worktreeId, {
       sessionId,
     }).catch((): boolean => false);
@@ -938,7 +787,6 @@ async function advanceStep(
   if (progress.cancelRequested === true) return cancelStep(job, pass);
   if (progress.block !== undefined) return { next: 'blocked' };
   if (sourceRepositories(job, pass) === null) {
-    // A retry reuses the same frozen source: only a cancel ends it.
     return blockRecovery(
       job,
       pass,
@@ -966,15 +814,10 @@ async function advanceStep(
   return cutover(job, pass);
 }
 
-// ---------------------------------------------------------------------------
-// Candidate sandbox
-// ---------------------------------------------------------------------------
-
 function candidateName(job: RecoveryJob): string {
   return worktreeSandboxName(job.worktreeExternalId, job.guard.sandboxRevision);
 }
 
-/** The name prefix every sandbox of this worktree carries, any revision. */
 function ownSandboxNamePrefix(job: RecoveryJob): string {
   return `worktree:${job.worktreeExternalId}:`;
 }
@@ -989,14 +832,6 @@ type CandidateDispatch =
   | { readonly kind: 'conflict'; readonly code: string | null }
   | { readonly kind: 'ambiguous'; readonly error: unknown };
 
-/**
- * The one Core create of the candidate, from the immutable spec under its
- * deterministic name, each mount on its recovery branch from its own frozen
- * source base. Immediately before it: the project is still mintable from the
- * spec's own template, and the recovery guard still holds. The ports are the
- * spec's creation ports (Core's fingerprint); current ports are applied
- * after verification.
- */
 async function dispatchCandidateSandbox(
   job: RecoveryJob,
   sources: RepositorySources,
@@ -1016,7 +851,6 @@ async function dispatchCandidateSandbox(
         ]),
       ),
     }).map((override) => {
-      // A moved worktree rebuilds in the layout it kept (Core's override).
       const path = mountPaths?.[override.templateProjectId];
       return path === undefined
         ? override
@@ -1057,12 +891,6 @@ async function dispatchCandidateSandbox(
   }
 }
 
-/**
- * Hands every live sandbox Core holds under the candidate's exact name (a
- * prefix of `r1` is `r10`) to the row's cleanup: a 409 means one exists with
- * another body, and it is never adopted. Null means the lookup failed: the
- * create's intent and claim must stay outstanding until it can be resolved.
- */
 async function retainSandboxesNamed(
   job: RecoveryJob,
   name: string,
@@ -1095,7 +923,6 @@ async function retainSandboxesNamed(
   return retained;
 }
 
-/** Releases a fresh admission proven never created, including a refusal. */
 async function releaseUnusedClaim(
   job: RecoveryJob,
   token: string,
@@ -1128,8 +955,6 @@ async function mintCandidate(
     limit: MAX_FRESH_SANDBOXES_PER_WINDOW,
     windowMs: CLOUD_SANDBOX_TIMEOUT_MS,
   });
-  // An archived parent refuses any candidate: blocked for a cancel, never
-  // left pending. A lost lease or a purge ends this worker.
   if (admission.kind === 'lost') return lifecycleRefusal(job);
   if (admission.kind === 'capacity') {
     return waitUntilLater(job, pass, admission.retryAfterSeconds * 1_000);
@@ -1141,7 +966,6 @@ async function mintCandidate(
   switch (outcome.kind) {
     case 'not-dispatched':
       if (outcome.error instanceof WorktreeJobGuardError) {
-        // The new holder replays the same claim.
         throw outcome.error;
       }
       if (fresh) await releaseUnusedClaim(job, token, claimedAt);
@@ -1149,8 +973,6 @@ async function mintCandidate(
         outcome.error instanceof CloudWorktreeError &&
         outcome.error.code === 'cloud-worktree-template-not-ready'
       ) {
-        // A replayed claim stays as the barrier for the name it may have
-        // created before; a fresh one was released above.
         return blockRecovery(
           job,
           pass,
@@ -1164,7 +986,6 @@ async function mintCandidate(
     case 'created':
       return recordCandidate(job, pass, outcome.sandbox, name, token);
     case 'rejected':
-      // Nothing exists under the name; only this request's own claim goes.
       if (fresh) await releaseUnusedClaim(job, token, claimedAt);
       log.warn('cloud worktree recovery candidate refused', {
         worktreeId: job.worktreeId,
@@ -1193,7 +1014,6 @@ async function mintCandidate(
       );
     }
     case 'ambiguous':
-      // The intent and claim stay: the next pass replays the same name/body.
       log.warn('cloud worktree recovery candidate create unresolved', {
         worktreeId: job.worktreeId,
         sandboxName: name,
@@ -1203,12 +1023,6 @@ async function mintCandidate(
   }
 }
 
-/**
- * Records the created candidate in the recovery progress and settles its
- * admission claim in one guarded write. A sandbox answered under another
- * name is never adopted. A guard lost meanwhile hands the candidate to the
- * row's cleanup.
- */
 async function recordCandidate(
   job: RecoveryJob,
   pass: RecoveryPass,
@@ -1241,9 +1055,6 @@ async function recordCandidate(
     { settleClaims: [token] },
   );
   if (!written) {
-    // The lease moved: the new holder replays the same name and adopts the
-    // sandbox while the claim guards it. Anything else (the recovery ended,
-    // the worktree was purged) hands it to the row's cleanup.
     if (!(await stillGuardedByClaim(job, token))) {
       await retainWorktreeSandboxForCleanup(job.worktreeId, sandbox.externalId);
     }
@@ -1257,12 +1068,6 @@ async function recordCandidate(
   return CONTINUE;
 }
 
-/**
- * Whether a resource a lost-guard worker created is still guarded by its
- * intent claim (`token`): the worktree is live and its recovery still waits
- * for this candidate revision, so the next lease holder replays the same key
- * and adopts it. Otherwise the worker hands it to the row's cleanup.
- */
 async function stillGuardedByClaim(
   job: RecoveryJob,
   token: string,
@@ -1285,7 +1090,6 @@ async function stillGuardedByClaim(
   );
 }
 
-/** Why a candidate mount failed, from Core's code. */
 function mountFailureReason(code: string | null): string {
   if (code === 'SANDBOX_SETUP_COMMAND_FAILED') return 'candidate-setup-failed';
   if (code === 'SANDBOX_PROJECT_SETUP_FAILED') return 'candidate-setup-failed';
@@ -1295,11 +1099,6 @@ function mountFailureReason(code: string | null): string {
   return 'candidate-checkout-failed';
 }
 
-/**
- * Waits for the candidate to materialize, then records its own mount per
- * repository (its git `repoId`). A failed setup or checkout blocks with the
- * candidate kept for diagnosis; a lost candidate blocks too.
- */
 async function awaitCandidate(
   job: RecoveryJob,
   pass: RecoveryPass,
@@ -1318,8 +1117,6 @@ async function awaitCandidate(
     ) {
       return blockRecovery(job, pass, failedBlock('candidate-lost'));
     }
-    // Transport, a broken body, rate limits and 5xx are transient, as for a
-    // restore's dispatch: the job stays pending and reads again.
     log.warn('cloud worktree recovery could not read its candidate', {
       worktreeId: job.worktreeId,
       status: error instanceof CoreApiError ? error.status : null,
@@ -1381,12 +1178,6 @@ async function awaitCandidate(
   return CONTINUE;
 }
 
-/**
- * Each repository's own `USER_OWNED` mount on the candidate, by identity and
- * never by position: the one at its frozen checkout path, or a
- * one-repository worktree's single one. Null unless every repository has
- * exactly one and no two share it.
- */
 function candidateMounts(
   job: RecoveryJob,
   pass: RecoveryPass,
@@ -1410,16 +1201,6 @@ function candidateMounts(
     : null;
 }
 
-/**
- * The candidate as Core reports it, read without waking it: `lost` for a
- * DELETED or FAILED-with-SANDBOX_RECOVERY_NEEDED candidate, or one Core no
- * longer has (a 404, as `awaitCandidate` finds it); `unreadable` for a
- * transport failure, a broken body, a rate limit or a 5xx, which decide
- * nothing (the job reads it again). Core BUG-3: a wake requested of a
- * sandbox Core already reports lost is never settled, and Core then never
- * completes its deletion, so nothing that can wake the candidate runs
- * before this read.
- */
 async function readCandidateLife(
   job: RecoveryJob,
   sandboxId: string,
@@ -1450,14 +1231,6 @@ async function readCandidateLife(
   }
 }
 
-/**
- * The candidate's maintenance session: the candidate read first without
- * waking it (FF-3: the start attaches it, which can wake it, and a resumed
- * rebuild may find it lost since its mounts were recorded), then its intent
- * claim (the key) recorded, then the start; a lost answer replays the same
- * key. A guard lost while Core answered hands the session to the row's
- * cleanup.
- */
 async function maintenanceSession(
   job: RecoveryJob,
   pass: RecoveryPass,
@@ -1499,7 +1272,6 @@ async function maintenanceSession(
     if (!(error instanceof WorktreeGitSessionError)) throw error;
     switch (error.reason) {
       case 'start-rejected':
-        // Nothing exists under the key: the intent settles with the block.
         return blockRecovery(
           job,
           pass,
@@ -1527,8 +1299,6 @@ async function maintenanceSession(
     { settleClaims: [token] },
   );
   if (!written) {
-    // As for the candidate: the next holder replays the same key and adopts
-    // the session while its intent guards it; otherwise cleanup owns it.
     if (
       !(await stillGuardedByClaim(job, token)) &&
       !(await retireWorktreeGitSession(job.worktreeId, sessionId, token))
@@ -1544,12 +1314,6 @@ type CandidateStatusRead =
   | { readonly kind: 'read'; readonly status: CoreGitStatus }
   | { readonly kind: 'step'; readonly result: StepResult };
 
-/**
- * One `git/status` of the candidate through its maintenance session, the
- * guard and the candidate verified first. The recovery the user asked for
- * may resume its own candidate: a sleeping candidate is read again with
- * `wake`. Never addresses the sandbox it replaces.
- */
 async function readCandidateStatus(
   job: RecoveryJob,
   pass: RecoveryPass,
@@ -1559,8 +1323,6 @@ async function readCandidateStatus(
   for (const wake of [false, true]) {
     await assertWorktreeRecoveryGuardHeld(job.guard, sandboxId);
     if (wake) {
-      // Core BUG-3: a lost candidate is never woken. An unreadable one is
-      // no safer to wake than to wait for: the job reads it again.
       switch (await readCandidateLife(job, sandboxId)) {
         case 'lost':
           return {
@@ -1603,8 +1365,6 @@ async function readCandidateStatus(
       ) {
         continue;
       }
-      // Transport, a broken body, rate limits and 5xx are transient, as for
-      // a restore's dispatch: the job stays pending and samples again.
       if (
         transientCoreError(error) ||
         (code !== null && BUSY_CODES.has(code))
@@ -1636,7 +1396,6 @@ type CandidateObservation =
     }
   | { readonly kind: 'step'; readonly result: StepResult };
 
-/** What one candidate status read says about every repository. */
 async function observeCandidate(
   job: RecoveryJob,
   pass: RecoveryPass,
@@ -1697,12 +1456,6 @@ async function observeCandidate(
   };
 }
 
-/**
- * Samples the candidate's actual checkout after its setup ran. For a
- * checkpoint source the restore needs a clean destination: setup output
- * (changed or untracked files) refuses here, with nothing reset or cleaned;
- * ignored-path collisions and setup commits are Core's own refusals.
- */
 async function sampleCandidate(
   job: RecoveryJob,
   pass: RecoveryPass,
@@ -1724,10 +1477,6 @@ async function sampleCandidate(
   return CONTINUE;
 }
 
-// ---------------------------------------------------------------------------
-// Restore (checkpoint source)
-// ---------------------------------------------------------------------------
-
 function restoreKey(
   job: RecoveryJob,
   repository: RecoveryRepository,
@@ -1736,7 +1485,6 @@ function restoreKey(
   return `restore:${job.worktreeExternalId}:r${job.guard.sandboxRevision}:${repository.externalId}:d${sub}`;
 }
 
-/** The pinned facts one repository's restore needs. */
 function restorePins(
   job: RecoveryJob,
   pass: RecoveryPass,
@@ -1791,14 +1539,6 @@ async function restoreRepository(
   return settleRestore(job, pass, repository, entry, answer.operation);
 }
 
-/**
- * The one restore POST of a repository on the candidate: its key persisted
- * first, the guard and the candidate verified immediately before; pinned to
- * the candidate's sampled clean HEAD and branch and to the receipt's exact
- * checkpoint SHA and source sandbox. A lost answer keeps the intent and the
- * same key and body are replayed; nothing new is sent to a tree the old key
- * may have changed.
- */
 async function dispatchRestore(
   job: RecoveryJob,
   pass: RecoveryPass,
@@ -1868,7 +1608,6 @@ async function dispatchRestore(
   return { operation };
 }
 
-/** A restore POST that did not answer with an operation. */
 async function restoreDispatchFailed(
   job: RecoveryJob,
   pass: RecoveryPass,
@@ -1894,33 +1633,23 @@ async function restoreDispatchFailed(
     );
   }
   if (status === 409 && code !== null && BUSY_CODES.has(code)) {
-    // Refused before anything ran: the same key is sent again later.
     return waitUntilLater(job, pass, busyRetryAfterMs(error));
   }
   if (status === 409 && code !== null && ASLEEP_CODES.has(code)) {
     if (pass.progress.cancelRequested === true) {
-      // Core answers a replayed key with its stored receipt, so this refusal
-      // proves nothing ran under the key: a cancel drops the intent and
-      // retires the candidate as it is, never waking it.
       await persist(job, pass, { ...pass.progress, pendingIntent: undefined });
       return CONTINUE;
     }
-    // Refused before anything ran, and the restore itself never wakes: the
-    // candidate is woken and observed here (read first, never woken once
-    // Core reports it lost), then the same key and body are sent again
-    // later. Restores that already completed stay as they are.
     const observed = await observeCandidate(job, pass);
     if (observed.kind === 'step') return observed.result;
     return waitUntilLater(job, pass, REPLAY_BACKOFF_MS);
   }
   if (transientCoreError(error)) {
-    // The POST may have been accepted: the intent stays for a replay.
     return waitUntilLater(job, pass, REPLAY_BACKOFF_MS);
   }
   return blockRestoreRefusal(job, pass, repository, code, undefined);
 }
 
-/** Reads a dispatched restore operation back; never wakes. */
 async function pollRestore(
   job: RecoveryJob,
   pass: RecoveryPass,
@@ -1944,7 +1673,6 @@ async function pollRestore(
       error.code !== CORE_CONTRACT_VIOLATION &&
       error.status === 404
     ) {
-      // The operation Core acknowledged is gone: its outcome is unknown.
       return retireCandidateAndBlock(
         job,
         pass,
@@ -1952,8 +1680,6 @@ async function pollRestore(
         repository.externalId,
       );
     }
-    // Transport, a broken body, rate limits and 5xx are transient: the
-    // operation is read again on the next poll.
     log.warn('cloud worktree recovery restore poll failed', {
       worktreeId: job.worktreeId,
       operationId,
@@ -1964,11 +1690,6 @@ async function pollRestore(
   }
 }
 
-/**
- * A typed restore refusal: Core changed nothing, so the candidate stays as
- * it is for diagnosis; correcting it takes the user's explicit retry (a new
- * candidate) or cancel.
- */
 async function blockRestoreRefusal(
   job: RecoveryJob,
   pass: RecoveryPass,
@@ -1997,11 +1718,6 @@ async function blockRestoreRefusal(
   return blockRecovery(job, pass, block, withoutRestore(pass, repository));
 }
 
-/**
- * The progress without one repository's settled restore, so a block it ends
- * leaves nothing outstanding: the user's retry (a new candidate) and cancel
- * both go on.
- */
 function withoutRestore(
   pass: RecoveryPass,
   repository: RecoveryRepository,
@@ -2014,7 +1730,6 @@ function withoutRestore(
   return { ...pass.progress, restores };
 }
 
-/** Settles one terminal (or still running) restore operation. */
 async function settleRestore(
   job: RecoveryJob,
   pass: RecoveryPass,
@@ -2036,7 +1751,6 @@ async function settleRestore(
       return WAIT;
     case 'CANCELLED':
     case 'TIMED_OUT':
-      // Terminal, but whether the tree changed is not known.
       return unknown();
     case 'FAILED': {
       const code = operation.error?.code ?? null;
@@ -2046,8 +1760,6 @@ async function settleRestore(
         code,
       });
       if (code !== null && NEVER_RAN_CODES.has(code)) {
-        // Core settled the key as a barrier and never ran it: a new key on
-        // the same (unchanged) candidate, after the backoff.
         await persist(job, pass, {
           ...pass.progress,
           pendingIntent: undefined,
@@ -2056,9 +1768,6 @@ async function settleRestore(
         return waitUntilLater(job, pass, BUSY_BACKOFF_MS);
       }
       if (code === NETWORK_GATE_CODE) {
-        // Settled before it changed anything, and a retry takes a new
-        // candidate revision: nothing of this restore carries over, so it
-        // goes with the block and never holds the retry back.
         return blockRecovery(
           job,
           pass,
@@ -2075,8 +1784,6 @@ async function settleRestore(
       if (code !== null && RESTORE_REFUSAL_REASONS[code] !== undefined) {
         return blockRestoreRefusal(job, pass, repository, code, operation);
       }
-      // GIT_OPERATION_OUTCOME_UNKNOWN, or anything unrecognized: a restore
-      // may have begun changing the tree.
       return unknown();
     }
     case 'SUCCEEDED':
@@ -2117,16 +1824,6 @@ async function settleRestore(
   return CONTINUE;
 }
 
-// ---------------------------------------------------------------------------
-// Verify, ports, cutover
-// ---------------------------------------------------------------------------
-
-/**
- * Verifies the candidate's checkout before the cutover publishes it: after a
- * restore, each repository must stand at the checkpoint's own HEAD and branch
- * (anything else retires the candidate as an unknown outcome); a pushed-branch
- * or base source records whatever its setup left.
- */
 async function verifyCandidate(
   job: RecoveryJob,
   pass: RecoveryPass,
@@ -2159,11 +1856,6 @@ async function verifyCandidate(
   return CONTINUE;
 }
 
-/**
- * Applies the project's current host ports to the verified candidate (the
- * create used the spec's frozen creation ports, which stay its fingerprint).
- * Best effort: a failure marks the project's drift for the next save.
- */
 async function applyHostPorts(
   job: RecoveryJob,
   pass: RecoveryPass,
@@ -2191,7 +1883,6 @@ async function applyHostPorts(
   return CONTINUE;
 }
 
-/** Deletes the resources a cutover retired; C4's purge retries any failure. */
 async function deleteRetired(
   job: RecoveryJob,
   retired: {
@@ -2229,11 +1920,6 @@ async function deleteRetired(
   }
 }
 
-/**
- * Whether the project's effective host ports differ from the ones applied to
- * the candidate. A progress written before they were recorded compares
- * nothing.
- */
 async function hostPortsMoved(
   tx: Prisma.TransactionClient,
   workspaceId: number,
@@ -2274,11 +1960,6 @@ async function cutover(
   });
   const retired = await prisma.$transaction(async (tx) => {
     await lockCloudWorkspace(tx, job.workspaceId);
-    // Host ports saved since they were applied: a save's own convergence
-    // skips a worktree that is still recovering, so the candidate would keep
-    // the old ones. Compared under the project lock, a save either committed
-    // before (and its ports are applied first) or converges onto the cut
-    // over worktree after.
     if (await hostPortsMoved(tx, job.workspaceId, pass.progress)) {
       return 'ports-moved' as const;
     }
@@ -2310,14 +1991,6 @@ async function cutover(
   return { next: 'recovered' };
 }
 
-/**
- * Why a guarded write (the cutover, the candidate's admission) refused,
- * re-read: a cancel recorded meanwhile is honored next pass; an archived
- * project or worktree blocks for a cancel only (nothing is ever minted or
- * published into it, and a retry could not change that); a purge or a lost
- * lease ends this worker (a purge hands the candidate to cleanup in
- * `runRecovery`).
- */
 async function lifecycleRefusal(job: RecoveryJob): Promise<StepResult> {
   const current = await readPass(job);
   if (current === null) return SUPERSEDED;
@@ -2345,18 +2018,6 @@ async function lifecycleRefusal(job: RecoveryJob): Promise<StepResult> {
   return SUPERSEDED;
 }
 
-// ---------------------------------------------------------------------------
-// Cancel
-// ---------------------------------------------------------------------------
-
-/**
- * Honors the user's cancel once nothing is outstanding: a restore in flight
- * is settled first (replayed by key if its answer was lost, then polled to a
- * terminal status); a create whose answer was lost is looked up by its exact
- * name, so a candidate it made is retired too (unresolved, its claim stays
- * as the purge barrier). Then the candidate goes to cleanup, the recovery
- * ends and the loss marker stays.
- */
 async function cancelStep(
   job: RecoveryJob,
   pass: RecoveryPass,
@@ -2370,9 +2031,6 @@ async function cancelStep(
   const quiet =
     job.deps.now().getTime() - Date.parse(cancelRequestedAt) >
     WORKTREE_PURGE_QUIET_WINDOW_MS;
-  // A lookup error is not absence. Keep the job and its ownership intent
-  // until Core names the resource, or confirms absence after in-flight sends
-  // had time to land. Cancellation never replays a start merely to look it up.
   const sessionKey = worktreeRecoverySessionIdempotencyKey(
     job.worktreeExternalId,
     job.guard.sandboxRevision,
@@ -2432,15 +2090,12 @@ async function cancelStep(
           : await pollRestore(job, pass, repository, entry.operationId);
       if (answer === null) continue;
       if ('next' in answer) {
-        // Still outstanding, or settled by a block (which ended the restore):
-        // either way the cancel is decided again on the next pass.
         if (answer.next === 'superseded') return answer;
         return answer.next === 'wait' || answer.next === 'pending'
           ? WAIT
           : CONTINUE;
       }
       if (!isTerminal(answer.operation)) return WAIT;
-      // Settled: whatever it did, the candidate is retired with the cancel.
       await persist(job, pass, {
         ...pass.progress,
         pendingIntent: undefined,
@@ -2453,9 +2108,6 @@ async function cancelStep(
     }
   } else if (
     progress.pendingIntent?.kind === 'create' ||
-    // A blocked replay can have cleared the intent while its earlier create
-    // remains unsettled. Its claim still requires the same lookup and quiet
-    // window before cancellation may judge the candidate absent.
     pass.claims.some(
       (claim) => readSandboxClaimRevision(claim) === job.guard.sandboxRevision,
     )
@@ -2521,7 +2173,6 @@ function isTerminal(operation: CoreGitOperation): boolean {
   );
 }
 
-/** The live sandbox Core holds under the candidate's exact name, if any. */
 async function findCandidateByName(job: RecoveryJob): Promise<string | null> {
   const name = candidateName(job);
   try {
@@ -2538,10 +2189,6 @@ async function findCandidateByName(job: RecoveryJob): Promise<string | null> {
     throw error;
   }
 }
-
-// ---------------------------------------------------------------------------
-// Entry points
-// ---------------------------------------------------------------------------
 
 async function jobFor(
   deps: CloudWorktreeRecoveryDependencies,
@@ -2571,12 +2218,6 @@ async function jobFor(
   };
 }
 
-/**
- * Advances the recovery of `worktreeId` for a caller already holding its
- * lease (`guard`) until `deadlineMs` (epoch ms): it cuts over, ends after a
- * cancel, blocks for the user, or answers pending. The lease stays the
- * caller's to release (the cutover and the cancel clear it themselves).
- */
 export async function advanceCloudWorktreeRecoveryJob(
   deps: CloudWorktreeRecoveryDependencies,
   worktreeId: number,
@@ -2590,11 +2231,6 @@ export async function advanceCloudWorktreeRecoveryJob(
   return runRecovery(job, { respectBackoff: false });
 }
 
-/**
- * Takes the lease of a recovering worktree and advances its job (the sweep's
- * and a repeated request's entry). Honors the durable next-attempt time and
- * never makes a choice, so a blocked recovery stays blocked.
- */
 export async function resumeCloudWorktreeRecoveryJob(
   deps: CloudWorktreeRecoveryDependencies,
   worktreeId: number,
@@ -2636,14 +2272,11 @@ export async function resumeCloudWorktreeRecoveryJob(
   }
 }
 
-/** The request to start (or replay) a worktree's recovery. */
 export interface CloudWorktreeRecoveryStart {
   readonly userId: number;
   readonly worktreeExternalId: string;
   readonly source: CloudWorktreeRecoverySource;
-  /** The `lifecycleRevision` the caller acted on. */
   readonly expectedRevision: number;
-  /** `pushed-branch` only: the remote branch; defaults to its origin upstream. */
   readonly branchName?: string;
 }
 
@@ -2676,11 +2309,6 @@ function branchRefusal(reason: string): CloudWorktreeError {
   });
 }
 
-/**
- * The pushed branch's head, read once with the user's token before the
- * recovery is claimed: a missing branch refuses the recovery and nothing is
- * claimed, created or changed (the loss marker stays).
- */
 async function readPushedBranchHead(
   deps: CloudWorktreeRecoveryDependencies,
   userId: number,
@@ -2724,16 +2352,6 @@ async function readPushedBranchHead(
 
 type OwnedRow = NonNullable<Awaited<ReturnType<typeof readOwnedWorktreeRow>>>;
 
-/**
- * The immutable source the user chose, resolved per repository before
- * anything is claimed, each repository matched to its own spec mount by
- * identity: its exact stored receipt (every repository needs one, or the
- * recovery refuses with `cloud-worktree-checkpoint-missing` so the user can
- * choose pushed or base explicitly), its pushed branch pinned once (its own
- * origin upstream, or the explicit branch for every repository), or its
- * spec's frozen base. A multi-repo worktree's source is version 2, with each
- * repository's checkout path; a one-repository source stays version 1.
- */
 async function resolveSource(
   deps: CloudWorktreeRecoveryDependencies,
   input: CloudWorktreeRecoveryStart,
@@ -2746,7 +2364,6 @@ async function resolveSource(
   const single = row.repositories.length === 1;
   const branches = new Map<number, string>();
   if (input.source === 'pushed-branch') {
-    // Every branch is known before the first GitHub read.
     for (const repository of row.repositories) {
       const branchName =
         input.branchName ?? readOriginUpstreamBranch(repository.upstreamRef);
@@ -2791,7 +2408,6 @@ async function resolveSource(
     }
     repositories[repository.externalId] = {
       templateProjectId: mount.templateProjectId,
-      // The worktree's own (retained) layout; a legacy row reads its project's.
       mountPath: single
         ? null
         : repositoryMountPath(repository.mountPath ?? project.subdirectoryName),
@@ -2804,8 +2420,6 @@ async function resolveSource(
   if (!single || only === undefined || entry === undefined) {
     return { version: 2, kind: input.source, repositories };
   }
-  // A one-repository rebuild keeps the version 1 shape the previous release
-  // reads, so a rolling deploy or rollback can still resume or cancel it.
   if (entry.receipt !== null) {
     return {
       kind: 'checkpoint',
@@ -2818,7 +2432,6 @@ async function resolveSource(
     : { kind: 'base', base: entry.base };
 }
 
-/** Whether a running recovery is the one this request asks for (a replay). */
 function sameSource(
   progress: CloudWorktreeRecoveryProgressV1,
   input: CloudWorktreeRecoveryStart,
@@ -2874,17 +2487,6 @@ function startRefusal(
   }
 }
 
-/**
- * Starts the owner's explicit recovery (step 2 of C3): the source and the
- * lifecycle revision the user saw are required; a recovery already running
- * with the same source is advanced (a replay), another source is refused.
- * A new rebuild is funded first: the work owner, then the balance (R73).
- * The source is resolved before any claim (a pushed branch is read once from
- * GitHub), then frozen with the next sandbox revision under the project and
- * worktree locks before any Core call, and the job advances within the
- * request's budget. Works with Cloud Git off. Not found for another
- * owner's or a purged worktree.
- */
 export async function startCloudWorktreeRecoveryJob(
   deps: CloudWorktreeRecoveryDependencies,
   input: CloudWorktreeRecoveryStart,
@@ -2917,9 +2519,6 @@ export async function startCloudWorktreeRecoveryJob(
   if (row.lifecycleRevision !== input.expectedRevision) {
     throw cloudWorktreeChanged();
   }
-  // A rebuild mints a candidate sandbox: funded first (R73), after the
-  // refusals that cost nothing and before the source is read or claimed.
-  // A replay of the running rebuild (above) is not a new mint.
   await assertWorktreeComputeFundable(
     input.userId,
     row.cloudWorkspace.ownerOrganization,
@@ -2952,21 +2551,13 @@ export async function startCloudWorktreeRecoveryJob(
   }
 }
 
-/** The user's explicit choice on a recovery, at the revision they saw. */
 export interface CloudWorktreeRecoveryChoiceRequest {
   readonly userId: number;
   readonly worktreeExternalId: string;
-  /** The `lifecycleRevision` the caller acted on. */
   readonly expectedRevision: number;
   readonly choice: CloudWorktreeRecoveryChoice;
 }
 
-/**
- * A retry of a block that offers only a cancel (a missing checkpoint or
- * source, an archived project or worktree: the frozen source cannot fix it)
- * is refused with the block's own typed code and `retry-not-offered` (C6),
- * before any lease or claim. The guarded restart re-checks under the lease.
- */
 function assertRetryOffered(recoveryProgress: unknown): void {
   const block = parseCloudWorktreeRecoveryProgress(recoveryProgress)?.block;
   if (block !== undefined && !block.choices.includes('retry')) {
@@ -2976,16 +2567,6 @@ function assertRetryOffered(recoveryProgress: unknown): void {
   }
 }
 
-/**
- * Applies the owner's choice to the running recovery. `cancel` is accepted
- * at any point before the cutover: its intent is recorded durably first (no
- * lease needed, so it cannot race a stale worker's cutover), then the job is
- * advanced if no other worker holds it. `retry` needs a block that offers it
- * and starts a new attempt on a new candidate (a new sandbox revision),
- * funded first. A stale revision, or a retry with no block, is
- * `cloud-worktree-changed`; a retry the current block does not offer is the
- * block's typed refusal (`retry-not-offered`).
- */
 export async function chooseCloudWorktreeRecoveryJob(
   deps: CloudWorktreeRecoveryDependencies,
   input: CloudWorktreeRecoveryChoiceRequest,
@@ -3027,7 +2608,6 @@ export async function chooseCloudWorktreeRecoveryJob(
     throw cloudWorktreeChanged();
   }
   assertRetryOffered(row.recoveryProgress);
-  // A retry mints the next candidate: funded first (R73). A cancel never is.
   await assertWorktreeComputeFundable(
     input.userId,
     row.cloudWorkspace.ownerOrganization,

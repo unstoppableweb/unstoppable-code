@@ -1,14 +1,3 @@
-// ---------------------------------------------------------------------------
-// The device relay's revoked-token list (CAN-7468).
-//
-// GET /api/internal/device-relay/revocations
-//   Authorization: Bearer <DEVICE_RELAY_REVOCATIONS_SECRET>
-//   ?after=<id> for the page after the previous one's `nextAfter`
-//
-// Pulled by the relay at start and every 10 s. Refused while the secret is
-// unset, so the list stays off until both sides are configured.
-// ---------------------------------------------------------------------------
-
 import { DEVICE_RELAY_REVOCATIONS_AFTER_PARAM } from '@canopy/protocol/device-relay';
 import { verifyCronAuthorization } from '@/lib/billing/cron-auth';
 import { readDeviceRelayRevocationsSecret } from '@/lib/device-relay/config';

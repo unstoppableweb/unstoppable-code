@@ -40,11 +40,8 @@ type CachedClientRow = {
   metadataExpiresAt: Date | null;
 };
 
-/** Margin kept between the fetch deadline and the lease or request end. */
 const FETCH_SAFETY_MARGIN_MS = 500;
-/** Below this, a fetch could not succeed, so none is attempted or recorded. */
 const MIN_FETCH_BUDGET_MS = 1_000;
-/** How long a reviewed origin's last validated document outlives a failing refetch. */
 const STALE_IF_ERROR_MS = 24 * 60 * 60 * 1000;
 
 const log = loggerFor('oauth-server');
@@ -68,16 +65,8 @@ function readCachedClient(clientId: string): Promise<CachedClientRow | null> {
   return prisma.oAuthClient.findUnique({ where: { clientId } });
 }
 
-/**
- * Evidence that a later holder validated this document: a row that is not
- * fresh is reusable only when it was fetched within the lease window this
- * request waited on (`since`) AND strictly after the row it already rejected
- * (`after`). An earlier leader's expired row never qualifies, so a
- * zero-freshness document gets no freshness floor.
- */
 type LeaderResultEvidence = { since: Date; after: Date | null };
 
-/** The cached row as a result, or null when it must be fetched. */
 function resolveCachedClient(
   row: CachedClientRow,
   now: Date,
@@ -113,10 +102,6 @@ function cachedClientResult(row: CachedClientRow): ClientResolutionResult {
   };
 }
 
-/**
- * A reviewed origin's last validated document while its refetch fails for a
- * reason other than an invalid document, or null when none may be served.
- */
 function staleReviewedClient(
   row: CachedClientRow | null,
   now: Date,
@@ -143,7 +128,6 @@ async function releaseSafely(
     await budget.release(leases);
     return true;
   } catch {
-    // Resolution fails closed; cleanup errors must not replace its result.
     return false;
   }
 }
@@ -163,8 +147,6 @@ export async function resolveOAuthClient(input: {
   const budget = input.budget ?? createClientResolutionBudget();
   const now = input.now ?? (() => new Date());
   const sleep = input.sleep ?? timerSleep;
-  // Every step is bounded by the request: stop on abort or once the deadline
-  // has passed, before any further read, write or network work.
   const isStopped = (): boolean =>
     isAborted(input.context) ||
     now().getTime() >= input.context.deadline.getTime();
@@ -172,18 +154,12 @@ export async function resolveOAuthClient(input: {
   let probes: readonly BudgetLease[] = [];
   let inflight: readonly BudgetLease[] = [];
 
-  // Set when this request first finds the URL lease held: the holder claimed
-  // it at most one lease lifetime earlier and fetches after claiming. Only a
-  // row newer than the one this request already rejected is its result.
   let leaderResult: LeaderResultEvidence | undefined;
   let rejectedFetchedAt: Date | null = null;
   const host = URL.canParse(input.clientId)
     ? new URL(input.clientId).host
     : null;
 
-  // A flaky edge on a reviewed origin must not block a client it already
-  // served; an invalid document, a stopped request or a client disabled
-  // meanwhile (hence the re-read) still does.
   const failOrStale = async (
     failure: ClientResolutionResult,
     category?: ClientResolutionFailureCategory,
@@ -317,8 +293,6 @@ export async function resolveOAuthClient(input: {
       );
     }
 
-    // Too little time left for a real attempt is not a remote failure: record
-    // nothing and spend no outbound unit.
     const lease = urlLease;
     const fetchBudgetMs = (): number =>
       Math.min(
@@ -329,11 +303,7 @@ export async function resolveOAuthClient(input: {
       );
     if (fetchBudgetMs() < MIN_FETCH_BUDGET_MS) return unavailable(1);
 
-    // Breakers are checked only once this request holds the URL lease, so a
-    // follower that waited still sees a breaker that opened meanwhile, and a
-    // half-open probe is claimed by the request that will actually fetch.
     const breakerCheck = await budget.checkBreakers(input.context, origin);
-    // Track any probe claim before anything else, so `finally` releases it.
     if (breakerCheck.admitted) probes = breakerCheck.probes;
     if (isStopped()) return unavailable(1);
     if (!breakerCheck.admitted) {
@@ -366,8 +336,6 @@ export async function resolveOAuthClient(input: {
       signal: input.context.signal,
       dependencies: input.dependencies,
     });
-    // One retry inside this admitted fetch for a reviewed origin's flaky edge
-    // (chatgpt.com served intermittent 404s).
     const retry =
       !firstFetch.ok &&
       (firstFetch.category === 'status' || firstFetch.category === 'connect') &&

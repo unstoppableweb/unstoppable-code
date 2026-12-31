@@ -7,22 +7,11 @@ import { formatBlogDate } from '@/lib/blog/blog-presentation';
 export interface AuthorBylineProps {
   authorId: string;
   author: BlogAuthor | undefined;
-  /** Publication date in `YYYY-MM-DD` form. */
   date: string;
-  /** Revision date, rendered only when the post has been updated. */
   updated?: string;
-  /** Renders the author bio beneath the name. Used on the article page. */
   showBio?: boolean;
 }
 
-/**
- * Author attribution line.
- *
- * `author` is optional because the registry is hand-maintained: the content
- * generator rejects unknown ids at build time, but a byline that throws on a
- * missing entry would take a whole page down for a registry typo. Degrading to
- * the date alone keeps the article readable.
- */
 export function AuthorByline({
   author,
   authorId,

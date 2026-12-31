@@ -5,10 +5,6 @@ import { listCuratedBotTemplates } from '@/lib/curated-bot-templates/catalog-ser
 import { isRemoteControlEntitledForBrowserUser } from '@/lib/remote-control-entitlement';
 import { getCurrentSessionUser } from '@/lib/session-user';
 
-/**
- * `GET /api/account/bot-template-catalog/templates`: the Portal's read, with
- * the same session and Remote Control checks as the curated pipelines read.
- */
 export async function respondCuratedBotTemplates(
   request: Request,
 ): Promise<Response> {

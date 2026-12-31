@@ -46,7 +46,6 @@ async function prepareMembersSet(
   };
 }
 
-/** Replaces a team membership set; the service gates additions transactionally. */
 export const orgTeamMembersSet = defineTool({
   name: 'org_team_members_set',
   server: 'account',

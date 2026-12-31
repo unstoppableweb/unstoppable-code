@@ -178,8 +178,6 @@ export const POST = accountRoute(
         );
       }
 
-      // `BillingServiceError` (seat charge declined / no card / unconfirmed) and
-      // `TeamServiceError`; anything else is rethrown for a 500.
       return billingErrorResponse(error);
     }
   },

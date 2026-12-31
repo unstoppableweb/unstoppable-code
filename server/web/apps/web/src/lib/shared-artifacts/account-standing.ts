@@ -2,12 +2,6 @@ import 'server-only';
 import { loggerFor } from '@/lib/logger';
 import { prisma } from '@/lib/prisma';
 
-/**
- * Whether `userId` names an active account that is not a guest: the
- * publisher a signed-out read of a public link rests on. A missing id or
- * account, and a failed read, answer false, so a link whose publisher is gone
- * stops reading.
- */
 export async function isActiveSignedInAccount(
   userId: number | null,
 ): Promise<boolean> {

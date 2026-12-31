@@ -8,11 +8,6 @@ import { unifiedEntryIdForRef } from './unified-entry-id';
 
 const NO_ENTRY_IDS: ReadonlySet<string> = new Set();
 
-/**
- * The plugin shares an MCP card represents: their `refKey` is the exact share
- * target of a card listed as an MCP server. Hosts resolve each card's target.
- * Never mutate the result: every empty join returns the same set.
- */
 export function mcpSharedPluginEntryIds(
   entries: readonly UnifiedPluginEntry[],
   sharedPlugins: readonly Pick<SharedPluginSummary, 'externalId' | 'refKey'>[],

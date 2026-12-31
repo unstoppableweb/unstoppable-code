@@ -1,11 +1,3 @@
-/**
- * Whether this browser can hold an end-to-end encrypted Remote Control
- * connection (CAN-5985). Each check exercises the real primitive, because a
- * present property can still throw: Ed25519 sign/verify, X25519 key agreement,
- * raw deflate both ways, storing a non-extractable key in IndexedDB, and a
- * worker that can own the connection for every tab.
- */
-
 export type DirectSupportGap =
   | 'webcrypto'
   | 'ed25519'
@@ -106,7 +98,6 @@ function requestResult<T>(request: IDBRequest<T>): Promise<T> {
   });
 }
 
-/** Stores and reads back a non-extractable key, then deletes the probe database. */
 async function probeKeyStorage(
   subtle: SubtleCrypto,
   database: string = PROBE_DATABASE,
@@ -142,10 +133,6 @@ async function probeKeyStorage(
   }
 }
 
-/**
- * The fallback owner: one tab per account holds a Web Lock, runs the owner
- * in a dedicated worker, and serves the other tabs over BroadcastChannel.
- */
 export function leaderTabAvailable(): boolean {
   const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
   return (
@@ -160,12 +147,6 @@ function tabCoordination(): 'shared-worker' | 'leader-tab' | null {
   return leaderTabAvailable() ? 'leader-tab' : null;
 }
 
-/**
- * Key storage where this code runs, for an owner context the page probe
- * cannot see into: WebKit stores the key from a page or a dedicated worker
- * but refuses to clone it into IndexedDB from a SharedWorker. Each call uses
- * its own probe database, so tabs probing one worker at once do not collide.
- */
 export async function probeOwnerKeyStorage(): Promise<boolean> {
   const subtle = globalThis.crypto?.subtle;
   if (!subtle) return false;
@@ -177,7 +158,6 @@ export async function probeOwnerKeyStorage(): Promise<boolean> {
 
 let cached: Promise<DirectSupport> | null = null;
 
-/** Probes once per page; the answer does not change while it is open. */
 export function probeDirectRemoteControlSupport(): Promise<DirectSupport> {
   cached ??= (async (): Promise<DirectSupport> => {
     const subtle = globalThis.crypto?.subtle;

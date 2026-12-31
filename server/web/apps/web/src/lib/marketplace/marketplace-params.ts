@@ -26,11 +26,6 @@ export type MarketplaceSearchParams = Record<
   string | string[] | undefined
 >;
 
-/**
- * `/portal/plugins/pipelines` is the signed-in Pipelines home (owned
- * pipelines, then templates). Legacy `?view=discover` links redirect to
- * the combined public Workflows directory.
- */
 export const PIPELINES_VIEW_PARAM = 'view';
 export const PIPELINES_DISCOVER_VIEW = 'discover';
 
@@ -44,7 +39,6 @@ export function normalizeMarketplaceParams(
     typeof params.q === 'string' ? params.q.trim().slice(0, 100) : '';
   const raw = typeof params.page === 'string' ? params.page : '';
   const parsed = /^[1-9]\d*$/.test(raw) ? Number(raw) : 1;
-  // Bound the offset too, so the Prisma skip remains a safe integer.
   const page =
     tab !== 'marketplace' &&
     tab !== 'mcp' &&
@@ -64,9 +58,7 @@ export function normalizeMarketplaceParams(
 }
 
 export interface MarketplaceListPathOptions {
-  /** Legacy Pipelines discovery intent, canonicalized to Workflows. */
   readonly discover?: boolean;
-  /** Legacy ownership links now focus the matching section. */
   readonly ownership?: 'all' | 'shared-by-me';
 }
 
@@ -97,10 +89,6 @@ export function marketplaceListPath(
     : list;
 }
 
-/**
- * New Customize's landing (CAN-6809): `?show=collections` (Only collections) or
- * `?show=agents` on All turns that filter on, then leaves the URL.
- */
 export const CUSTOMIZE_ALSO_SHOW_PARAM = 'show';
 export type CustomizeAlsoShow = 'collections' | 'agents';
 
@@ -110,12 +98,6 @@ export function parseCustomizeAlsoShow(
   return value === 'collections' || value === 'agents' ? value : null;
 }
 
-/**
- * The params a list path is built from (`q`, `page`, the legacy Pipelines
- * `view`) or a legacy landing consumes (`show`). Every other param a link
- * carries (`installed`, `section`, `ownership` and any added later) is the
- * list's own state.
- */
 const REBUILT_LIST_PARAMS: ReadonlySet<string> = new Set([
   'q',
   'page',
@@ -123,10 +105,6 @@ const REBUILT_LIST_PARAMS: ReadonlySet<string> = new Set([
   CUSTOMIZE_ALSO_SHOW_PARAM,
 ]);
 
-/**
- * `path` with every param of `from` that `path` doesn't rebuild. A param
- * `path` already sets keeps the path's value.
- */
 function withForwardedListParams(
   path: string,
   from: MarketplaceSearchParams | URLSearchParams,
@@ -155,12 +133,6 @@ function withForwardedListParams(
   return `${pathname}${params.size > 0 ? `?${params}` : ''}${hash}`;
 }
 
-/**
- * A pager link (Previous and Next): the list path for `page`, keeping the
- * current link's own state (`installed`, `section`, …) through
- * {@link withForwardedListParams}, so a legacy kind route such as Collections
- * or Project templates keeps it from page to page (CAN-9812).
- */
 export function marketplacePagerPath(
   tab: MarketplaceTab,
   query: string,
@@ -174,7 +146,6 @@ export function marketplacePagerPath(
   );
 }
 
-/** Where Settings hands off to Customize; see `useMarketplaceUiState`. */
 export function customizeManagementPath(target: 'active' | 'mcp'): string {
   return target === 'active'
     ? `${marketplaceListPath('marketplace')}?installed=active`
@@ -184,7 +155,6 @@ export function customizeManagementPath(target: 'active' | 'mcp'): string {
 export type MarketplaceShareKind =
   keyof typeof MARKETPLACE_PUBLIC_SHARE_PREFIXES;
 
-/** Destination contract only; existing share helpers switch at integration. */
 export function marketplaceSharePath(
   kind: MarketplaceShareKind,
   id: string,
@@ -198,7 +168,6 @@ export function marketplaceLoginPath(returnPath: string): string {
   return `/login?${new URLSearchParams({ callbackURL: sanitizeCallbackURL(returnPath) })}`;
 }
 
-/** Canonical directory aliases; account-owned Pipelines home stays separate. */
 export function marketplaceDirectoryRedirect(
   tab: string,
   params: MarketplaceSearchParams,

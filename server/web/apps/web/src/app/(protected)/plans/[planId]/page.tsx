@@ -12,8 +12,6 @@ interface SharedPlanPageProps {
   params: Promise<{ planId: string }>;
 }
 
-/** Load the plan or `notFound()` — kept out of the render path so the returned
- * JSX is never constructed inside a try/catch. */
 async function loadPlanDetail(
   user: CurrentCanopyApiUser,
   planId: string,
@@ -28,13 +26,6 @@ async function loadPlanDetail(
   }
 }
 
-/**
- * `/plans/[planId]` — standalone authenticated view of a shared plan (CAN-393).
- * A teammate who can read a team/org-scoped plan can view it here and author,
- * reply to, and resolve comment threads even when the owner's desktop is
- * offline. Owner visibility is pull-on-open/refresh (live propagation is
- * CAN-394).
- */
 export default async function SharedPlanPage({
   params,
 }: SharedPlanPageProps): Promise<JSX.Element> {

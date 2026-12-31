@@ -9,8 +9,6 @@ import {
 import { useWorkspaceContextOrganizations } from '@/components/WorkspaceContextOrganizationsProvider';
 import type { ComputerProjectSource } from './browser-upgrade-port';
 
-// The team flow's upgrade port and transports load when a signed-in share
-// dialog opens, not with every route that can share.
 const ConnectedWebShareResourceDialog = dynamic(
   () =>
     import('./connected-web-share-resource-dialog').then(
@@ -19,11 +17,6 @@ const ConnectedWebShareResourceDialog = dynamic(
   { ssr: false },
 );
 
-/**
- * Every web share setup mounts the same inline team flow as desktop. With
- * `computerProjects`, that flow brings the computer's Personal projects
- * (CAN-7440).
- */
 export function WebShareResourceDialog({
   computerProjects,
   ...props

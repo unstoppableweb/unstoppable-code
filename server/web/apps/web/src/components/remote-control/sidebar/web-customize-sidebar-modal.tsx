@@ -17,9 +17,7 @@ import type { WebSidebarNavLayoutStore } from './web-sidebar-nav-layout';
 
 export interface WebCustomizeSidebarModalProps {
   readonly navLayout: SidebarNavLayout;
-  /** The rail's nav actions: a key with none isn't listed. */
   readonly navItemActions: SidebarSurfaceProps['navItemActions'];
-  /** The Orchestrator row shows (Bots off or unavailable). */
   readonly appAdvisorShown: boolean;
   readonly botsSectionShown: boolean;
   readonly sections: SidebarSectionsStore;
@@ -27,10 +25,6 @@ export interface WebCustomizeSidebarModalProps {
   readonly onClose: () => void;
 }
 
-/**
- * The web's host for the shared Customize sidebar: the rows this rail can
- * open, and the account's nav and section layout in this browser.
- */
 export function WebCustomizeSidebarModal({
   navLayout,
   navItemActions,
@@ -67,7 +61,6 @@ export function WebCustomizeSidebarModal({
     (next: CustomizeSidebarLayout): void => {
       if (!navLayoutStore.save(next.navLayout))
         reportWebAppError(new Error('Could not save the sidebar layout.'));
-      // A failed save rolls back in the rail.
       void sections.setLayout(next.sectionLayout);
     },
     [navLayoutStore, sections],

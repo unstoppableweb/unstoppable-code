@@ -11,15 +11,6 @@ function hasLinkMarker(): boolean {
   }
 }
 
-/**
- * The web review approvals port (CAN-7162): readiness through the browser
- * settings client, and the GitHub identity link in place through the same
- * marker and callback slot the Settings controller uses. The link modules
- * load on the first link, or on a resume when this tab holds a link marker.
- *
- * `userId` is the signed-in session user (the Settings controller's key), so
- * a link started here and one started in Settings share one marker.
- */
 export function createWebReviewApprovalsClient(
   userId: string,
 ): ReviewApprovalsClient {
@@ -43,9 +34,6 @@ export function createWebReviewApprovalsClient(
       });
     },
     resumeLink: async () => {
-      // No link marker in this tab: nothing to resume, so don't load the link
-      // modules. Same key as `GITHUB_CLOUD_LINK_MARKER_KEY`, which can't be
-      // imported here without loading them.
       if (!hasLinkMarker()) return 'none';
       const { resumeGitHubIdentityLink } =
         await import('@canopy/ui-app/settings/github/use-github-cloud-connection');

@@ -1,6 +1,3 @@
-// The cloud run goldens' fixtures (CAN-6214): the run records' semantics in
-// memory, a fake runner with the runner client's shape, and a client that
-// drives a run's events stream as the push pump does.
 import { randomUUID } from 'node:crypto';
 import {
   CORE_PIPELINE_RUN_READ_QUERY_DEFINITIONS,
@@ -79,8 +76,6 @@ export interface Watcher {
   wake(): void;
 }
 
-/** The run records' semantics, in memory. */
-/** A child run's kind, as its start records it (CAN-6868). */
 function childKindOf(startParams: CanopyJsonValue | null): unknown {
   if (typeof startParams !== 'object' || startParams === null) return undefined;
   if (Array.isArray(startParams)) return undefined;
@@ -92,7 +87,6 @@ function childKindOf(startParams: CanopyJsonValue | null): unknown {
 
 export class MemoryRuns implements CloudRunReadStore {
   readonly runs = new Map<string, WebCoreOperationView>();
-  /** Runs a delegation names. */
   readonly dispatched = new Set<string>();
   readonly log = new Map<string, WebCoreExecutionEventRecord[]>();
   readonly artifacts = new Map<
@@ -112,10 +106,8 @@ export class MemoryRuns implements CloudRunReadStore {
     owner: OperationOwner,
     overrides: {
       readonly status?: OperationStatus;
-      /** A delegation names it: a runner took it. */
       readonly dispatched?: boolean;
       readonly definitionId?: string;
-      /** A folder or worktree run's place (CAN-6672); global without. */
       readonly location?:
         | { readonly kind: 'cowork'; readonly projectId: string }
         | {
@@ -123,7 +115,6 @@ export class MemoryRuns implements CloudRunReadStore {
             readonly projectId: string;
             readonly worktreeId: string;
           };
-      /** A child workflow's run (CAN-6868): its parent and its own start. */
       readonly child?: {
         readonly parentOperationId: string;
         readonly startParams: CanopyJsonValue;
@@ -193,7 +184,6 @@ export class MemoryRuns implements CloudRunReadStore {
     return view;
   }
 
-  /** Records an event, as the events ingest does, and wakes its streams. */
   append(
     operationId: string,
     type: string,
@@ -222,7 +212,6 @@ export class MemoryRuns implements CloudRunReadStore {
     return event;
   }
 
-  /** Stores a step log chunk and its output events, as the ingest does. */
   output(
     operationId: string,
     jobId: string,
@@ -347,7 +336,6 @@ export class MemoryRuns implements CloudRunReadStore {
       .filter(
         (run) =>
           query.definitionId === undefined ||
-          // A child run's start names its workflow by `pipelineId` (CAN-6868).
           (run.startParams as { definitionId?: string; pipelineId?: string })
             .definitionId === query.definitionId ||
           (run.startParams as { pipelineId?: string }).pipelineId ===
@@ -544,7 +532,6 @@ export class MemoryRuns implements CloudRunReadStore {
     return { outcome: 'cancelled' as const, operation };
   }
 
-  /** Ends a run as its supervisor would. */
   async finish(
     operationId: string,
     status: 'completed' | 'failed' | 'cancelled',
@@ -712,11 +699,6 @@ export function runnerDetail(): WorkerPipelineExecutionDetail {
   };
 }
 
-/**
- * The run operations as a client calls them: through their production
- * handlers, which validate the params against the protocol definitions,
- * with each answer parsed by its definition's result schema.
- */
 export interface CloudRunWire {
   get(
     who: WebCoreSession,
@@ -743,7 +725,6 @@ export interface CloudRunWire {
 function wireOf(reads: CloudRunReads): CloudRunWire {
   const operations = cloudRunReadOperations(
     () => Promise.resolve(reads),
-    // Each test key is used once; the keyed store is the idempotency golden's.
     (_session, _key, _params, run) => run(),
   );
   const call = async <Result>(
@@ -802,7 +783,6 @@ export interface Harness {
   readonly wire: CloudRunWire;
   readonly runners: Map<string, CloudRunRunner>;
   readonly released: string[];
-  /** `<userId>:<organizationId>` memberships removed since sessions began. */
   readonly removed: Set<string>;
   enabled: boolean;
 }
@@ -847,7 +827,6 @@ export const OURS: OperationOwner = { kind: 'organization', id: ORG };
 
 export type Item = Extract<WebCoreStreamFrame, { readonly kind: 'item' }>;
 
-/** One client's stream of a run, as the push pump drives it. */
 export class Observer {
   readonly frames: WebCoreStreamFrame[] = [];
   readonly done: Promise<void>;
@@ -870,7 +849,6 @@ export class Observer {
     });
     this.done = (async () => {
       for await (const frame of frames) {
-        // As the push pump does: an item whose check refuses ends the stream unsent.
         if (frame.kind === 'item' && frame.ready !== undefined) {
           const refused = await outcome(frame.ready());
           if (!refused.ok) {
@@ -914,7 +892,6 @@ export class Observer {
     return this.frames.find((frame) => frame.kind === 'end');
   }
 
-  /** Resolves once the stream holds `count` frames. */
   async until(count: number): Promise<void> {
     for (let turn = 0; this.frames.length < count && turn < 200; turn += 1)
       await Promise.race([

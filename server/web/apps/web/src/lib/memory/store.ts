@@ -10,6 +10,7 @@ import type {
   ProvenanceInput,
   RankedEntity,
   RankedFact,
+  RetrievedFact,
 } from '@canopy/memory-engine';
 import { MEMORY_CONSTANTS, selectiveTerms } from '@canopy/memory-engine';
 import { Prisma } from '../../../generated/client';
@@ -17,13 +18,12 @@ import { prisma, type RootPrismaClient } from '@/lib/prisma';
 
 type DatabaseClient = RootPrismaClient | Prisma.TransactionClient;
 
-interface RawFact {
+interface RawRetrievedFact {
   id: string;
   organization_id: number;
   fact_text: string;
   evidence_type: string;
   evidence_quote: string | null;
-  embedding: string | null;
   embedding_model: string;
   valid_at: Date | null;
   invalid_at: Date | null;
@@ -34,7 +34,11 @@ interface RawFact {
   source_turn_ids: string[];
 }
 
-interface RawRankedFact extends RawFact {
+interface RawFact extends RawRetrievedFact {
+  embedding: string | null;
+}
+
+interface RawRankedFact extends RawRetrievedFact {
   score: number;
 }
 
@@ -55,13 +59,12 @@ interface RawRankedEntity extends RawEntity {
   trigram: number | null;
 }
 
-const FACT_COLUMNS = Prisma.sql`
+const RETRIEVED_FACT_COLUMNS = Prisma.sql`
   f.id,
   f.organization_id,
   f.fact_text,
   f.evidence_type,
   f.evidence_quote,
-  f.embedding::text AS embedding,
   f.embedding_model,
   f.valid_at,
   f.invalid_at,
@@ -72,6 +75,11 @@ const FACT_COLUMNS = Prisma.sql`
   (SELECT COALESCE(array_agg(s.transcript_turn_id::text), '{}')
    FROM memory_fact_sources s
    WHERE s.fact_id = f.id AND s.transcript_turn_id IS NOT NULL) AS source_turn_ids
+`;
+
+const FACT_COLUMNS = Prisma.sql`
+  ${RETRIEVED_FACT_COLUMNS},
+  f.embedding::text AS embedding
 `;
 
 const ENTITY_COLUMNS = Prisma.sql`
@@ -113,14 +121,13 @@ function entityType(value: string): EntityType {
   throw new Error(`Unexpected memory entity type: ${value}`);
 }
 
-function mapFact(row: RawFact): FactRow {
+function mapRetrievedFact(row: RawRetrievedFact): RetrievedFact {
   return {
     id: row.id,
     organizationId: row.organization_id,
     factText: row.fact_text,
     evidenceType: evidenceType(row.evidence_type),
     evidenceQuote: row.evidence_quote,
-    embedding: parseVector(row.embedding),
     embeddingModel: row.embedding_model,
     validAt: row.valid_at,
     invalidAt: row.invalid_at,
@@ -132,8 +139,15 @@ function mapFact(row: RawFact): FactRow {
   };
 }
 
+function mapFact(row: RawFact): FactRow {
+  return { ...mapRetrievedFact(row), embedding: parseVector(row.embedding) };
+}
+
 function mapRanked(rows: RawRankedFact[]): RankedFact[] {
-  return rows.map((row) => ({ fact: mapFact(row), score: row.score }));
+  return rows.map((row) => ({
+    fact: mapRetrievedFact(row),
+    score: row.score,
+  }));
 }
 
 function mapEntity(row: RawEntity): EntityRow {
@@ -196,19 +210,18 @@ function textArray(values: string[]): Prisma.Sql {
   return Prisma.sql`ARRAY[${Prisma.join(values)}]::text[]`;
 }
 
-// Defensive re-filter for terms interpolated into to_tsquery()/= ANY(...):
-// selectiveTerms() already guarantees this charset, but the store re-checks so
-// a future engine-side change cannot silently widen what reaches the SQL.
 const SAFE_TERM_PATTERN = /^[a-z0-9_][a-z0-9_.-]*$/;
 
 function safeTerms(text: string): string[] {
   return selectiveTerms(text).filter((term) => SAFE_TERM_PATTERN.test(term));
 }
 
-// pgvector supports the hnsw.iterative_scan GUC from 0.8.0 onward. Probe the
-// installed extension version rather than pg_settings: the GUC appears there
-// only after a backend session has loaded pgvector, so a pooled cold connection
-// could otherwise cache a false negative for the process lifetime.
+function isMostlyNonAscii(text: string): boolean {
+  const characters = text.match(/[\p{L}\p{N}]/gu) ?? [];
+  const ascii = text.match(/[a-z0-9]/gi) ?? [];
+  return ascii.length * 2 < characters.length;
+}
+
 let iterativeScanProbe: Promise<boolean> | null = null;
 
 function supportsIterativeScan(db: DatabaseClient): Promise<boolean> {
@@ -224,8 +237,6 @@ function supportsIterativeScan(db: DatabaseClient): Promise<boolean> {
       )
       .then((rows) => rows.length > 0)
       .catch((): boolean => {
-        // A failed probe (e.g. transient connection error) must not disable
-        // iterative scans for the process lifetime; retry on the next call.
         iterativeScanProbe = null;
         return false;
       });
@@ -246,11 +257,6 @@ export class PrismaMemoryStore implements MemoryStore {
     laneLimit: number;
     efSearch: number;
   }): Promise<LaneResults> {
-    // Composition of the two halves so ingest keeps one call while the read
-    // path can schedule them independently. The halves no longer share a
-    // transaction: nothing here reads its own writes, and the only reason a
-    // transaction existed was to scope the `SET LOCAL` GUCs, which each half
-    // now scopes for itself.
     const vectorArgs = {
       organizationId: query.organizationId,
       embedding: query.embedding,
@@ -262,10 +268,6 @@ export class PrismaMemoryStore implements MemoryStore {
       text: query.text,
       laneLimit: query.laneLimit,
     };
-    // Already inside an interactive transaction (`transactionRoot` is null on a
-    // tx-scoped store): that client owns a single connection and cannot serve
-    // two queries at once, so the halves stay sequential there. Only the
-    // pooled, non-transactional caller — the read path — runs them together.
     if (this.transactionRoot === null) {
       const vectorInTx = await this.vectorSearch(vectorArgs);
       const lexicalInTx = await this.lexicalSearch(lexicalArgs);
@@ -299,23 +301,13 @@ export class PrismaMemoryStore implements MemoryStore {
     await this.db.$executeRaw(
       Prisma.sql`SET LOCAL hnsw.ef_search = ${Prisma.raw(String(efSearch))}`,
     );
-    // The org/expired/invalid predicates are applied by pgvector's HNSW scan
-    // as post-filtering. With hnsw.iterative_scan = relaxed_order (pgvector
-    // 0.8+), the scan keeps pulling further index candidates until the filter
-    // has produced enough rows instead of stopping at the first ef_search
-    // batch, so a target org whose live facts are a small fraction of the
-    // shared index still fills laneLimit. The GUC is probed once per process
-    // and skipped on pre-0.8 servers, which then keep the old bounded
-    // post-filter behavior. At much larger scale the next step remains a
-    // per-org partial/partitioned HNSW index so each scan touches only the
-    // org's own vectors.
     if (await supportsIterativeScan(this.db)) {
       await this.db.$executeRaw(
         Prisma.sql`SET LOCAL hnsw.iterative_scan = relaxed_order`,
       );
     }
     const vector = await this.db.$queryRaw<RawRankedFact[]>(Prisma.sql`
-      SELECT ${FACT_COLUMNS}, 1 - (f.embedding <=> ${embedding}::vector) AS score
+      SELECT ${RETRIEVED_FACT_COLUMNS}, 1 - (f.embedding <=> ${embedding}::vector) AS score
       FROM memory_facts f
       WHERE f.organization_id = ${query.organizationId}
         AND f.expired_at IS NULL
@@ -339,20 +331,12 @@ export class PrismaMemoryStore implements MemoryStore {
       );
     }
     const laneLimit = positiveInteger(query.laneLimit, 'laneLimit');
-    // OR-of-selective-terms FTS. The previous websearch_to_tsquery('simple', …)
-    // shape ANDed every word of the query, and the 'simple' dictionary has no
-    // stopwords, so any real multi-word query demanded a fact containing every
-    // word and returned 0 rows — the lane was dead. Selective identifier-ish
-    // terms joined with ' | ' keep the query GIN-servable while actually
-    // matching facts that mention any of the query's distinctive tokens.
-    // The engine guarantees `text` is short (lexicalQueryText), and terms are
-    // sanitized to a to_tsquery-safe charset (defensively re-checked here).
     const ftsTerms = safeTerms(query.text);
     const fts =
       ftsTerms.length === 0
         ? []
         : await this.db.$queryRaw<RawRankedFact[]>(Prisma.sql`
-            SELECT ${FACT_COLUMNS}, ts_rank_cd(f.fact_tsv, q) AS score
+            SELECT ${RETRIEVED_FACT_COLUMNS}, ts_rank_cd(f.fact_tsv, q) AS score
             FROM memory_facts f, to_tsquery('simple', ${ftsTerms.join(' | ')}) q
             WHERE f.organization_id = ${query.organizationId}
               AND f.expired_at IS NULL
@@ -361,27 +345,31 @@ export class PrismaMemoryStore implements MemoryStore {
             ORDER BY score DESC
             LIMIT ${laneLimit}
           `);
-    // Use the indexable `%` operator (backed by gin_trgm_ops) instead of a
-    // `similarity(...) > floor` predicate, which the planner cannot serve from
-    // the trigram GIN index. The threshold is applied via the transaction-local
-    // pg_trgm.similarity_threshold GUC that `%` consults.
     const trigramFloor = finiteNumber(
       MEMORY_CONSTANTS.TRIGRAM_SIMILARITY_FLOOR,
       'trigramFloor',
     );
-    await this.db.$executeRaw(
-      Prisma.sql`SET LOCAL pg_trgm.similarity_threshold = ${Prisma.raw(
-        String(trigramFloor),
-      )}`,
-    );
+    const useTrigramIndex = isMostlyNonAscii(query.text);
+    if (useTrigramIndex) {
+      await this.db.$executeRaw(
+        Prisma.sql`SET LOCAL pg_trgm.similarity_threshold = ${Prisma.raw(
+          String(trigramFloor),
+        )}`,
+      );
+    }
     const trigram = await this.db.$queryRaw<RawRankedFact[]>(Prisma.sql`
-      SELECT ${FACT_COLUMNS}, similarity(f.fact_text, ${query.text}) AS score
-      FROM memory_facts f
-      WHERE f.organization_id = ${query.organizationId}
-        AND f.expired_at IS NULL
-        AND f.invalid_at IS NULL
-        AND f.fact_text % ${query.text}
-      ORDER BY score DESC
+      SELECT ${RETRIEVED_FACT_COLUMNS}, f.score
+      FROM (
+        SELECT live.*, similarity(live.fact_text, ${query.text}) AS score
+        FROM memory_facts live
+        WHERE live.organization_id = ${query.organizationId}
+          AND live.expired_at IS NULL
+          AND live.invalid_at IS NULL
+          ${useTrigramIndex ? Prisma.sql`AND live.fact_text % ${query.text}` : Prisma.empty}
+        OFFSET 0
+      ) f
+      WHERE f.score >= ${trigramFloor}::double precision
+      ORDER BY f.score DESC
       LIMIT ${laneLimit}
     `);
     return { fts: mapRanked(fts), trigram: mapRanked(trigram) };
@@ -398,14 +386,6 @@ export class PrismaMemoryStore implements MemoryStore {
       MEMORY_CONSTANTS.GRAPH_ENTITY_TRIGRAM_FLOOR,
       'graphEntityTrigramFloor',
     );
-    // Two bounded branches, deduped by entity id keeping the MAX score:
-    // (a) exact name/alias hits on the query's selective identifier-ish terms
-    //     (score 1.0) — served by the unique (organization_id, normalized_name)
-    //     btree and the GIN index on aliases;
-    // (b) the fuzzy word_similarity scan against the query text with the
-    //     existing floor — cheap because the engine guarantees `text` is the
-    //     short lexical query (lexicalQueryText), not the enriched multi-line
-    //     prompt.
     const terms = safeTerms(query.text);
     const exactBranch =
       terms.length === 0
@@ -592,14 +572,6 @@ export class PrismaMemoryStore implements MemoryStore {
       'graphHopDecay',
     );
     const embedding = vectorLiteral(query.embedding);
-    // The lexical half of the entity match is the dominant cost of this lane —
-    // a `word_similarity` scan over every entity in the org — and it never
-    // depended on the embedding. When the caller has already run it
-    // concurrently with the embed round trip, its result arrives as
-    // `lexicalSeeds` and only the (cheap, index-served) vector half is
-    // evaluated here. Callers without seeds keep the original single-query
-    // behavior. Both shapes score an entity as the max of its two branch
-    // scores and keep the same floors, so the resulting seed set is the same.
     const lexicalBranch =
       query.lexicalSeeds === undefined
         ? Prisma.sql`
@@ -696,7 +668,7 @@ export class PrismaMemoryStore implements MemoryStore {
         ORDER BY score DESC
         LIMIT ${laneLimit}
       )
-      SELECT ${FACT_COLUMNS}, fact_scores.score
+      SELECT ${RETRIEVED_FACT_COLUMNS}, fact_scores.score
       FROM fact_scores
       JOIN memory_facts f ON f.id = fact_scores.fact_id
       ORDER BY fact_scores.score DESC, f.created_at DESC, f.id ASC
@@ -713,8 +685,6 @@ export class PrismaMemoryStore implements MemoryStore {
         new PrismaMemoryStore(tx, null).insertFact(fact, provenance),
       );
     }
-    // One statement writes the fact and vector. The old create + UPDATE
-    // added a round trip for every fact inside the atomic ingestion batch.
     const id = randomUUID();
     const embedding =
       fact.embedding === null ? null : vectorLiteral(fact.embedding);
@@ -733,7 +703,6 @@ export class PrismaMemoryStore implements MemoryStore {
       RETURNING id
     `);
     if (created === undefined) {
-      // Keep the existing Prisma create contract for idempotent-ingest callers.
       throw new Prisma.PrismaClientKnownRequestError(
         'Memory fact already exists',
         {
@@ -781,14 +750,6 @@ export class PrismaMemoryStore implements MemoryStore {
   }
 
   async listSuppressedFactIds(organizationId: number): Promise<string[]> {
-    // Feedback rows are append-only, so each user's stance is their LATEST
-    // rated row per fact (DISTINCT ON ... ORDER BY created_at DESC, id DESC).
-    // Collapsing to one effective vote per (fact, user) before the threshold
-    // sum means repeated clicks cannot inflate one member's weight and a
-    // later like supersedes an earlier dislike — suppression requires net
-    // dislikes from distinct users. Comment-only rows (rating IS NULL) carry
-    // no vote; the unknown 'DISLIKE'/'LIKE' literals coerce to the
-    // MemoryFeedbackRating enum.
     const rows = await this.db.$queryRaw<{ fact_id: string }[]>(Prisma.sql`
       WITH latest_vote AS (
         SELECT DISTINCT ON (feedback.fact_id, feedback.user_id)
@@ -827,9 +788,6 @@ export class PrismaMemoryStore implements MemoryStore {
     fn: (transaction: MemoryStore) => Promise<T>,
   ): Promise<T> {
     if (this.transactionRoot === null) return fn(this);
-    // Up to five facts plus provenance/invalidation writes form one atomic
-    // batch. Production commits exceeded Prisma's default 5s under load.
-    // Bound the complete batch and each statement; never hold it indefinitely.
     return this.transactionRoot.$transaction(
       async (tx) => {
         await tx.$executeRaw`SET LOCAL statement_timeout = '10s'`;
@@ -851,9 +809,6 @@ export class PrismaMemoryStore implements MemoryStore {
 
   async *streamFactsForReembed(batchSize: number): AsyncIterable<FactRow[]> {
     const limit = positiveInteger(batchSize, 'batchSize');
-    // Page on the native uuid primary key (seeded with the zero UUID) so the
-    // range predicate and sort both use the id index instead of recomputing and
-    // sorting id::text per batch.
     let cursor = '00000000-0000-0000-0000-000000000000';
     for (;;) {
       const rows = await this.db.$queryRaw<RawFact[]>(Prisma.sql`
@@ -923,9 +878,6 @@ export class PrismaMemoryStore implements MemoryStore {
     }
   }
 
-  // CONCURRENTLY keeps the shared HNSW index available to every org's search
-  // during the coordinated re-embed rebuild; it cannot run inside a
-  // transaction, so these must be invoked outside any interactive tx.
   async dropVectorIndex(): Promise<void> {
     await this.db
       .$executeRaw`DROP INDEX CONCURRENTLY IF EXISTS memory_facts_embedding_hnsw`;
@@ -938,14 +890,6 @@ export class PrismaMemoryStore implements MemoryStore {
     `;
   }
 
-  /**
-   * WARNING: global, all-tenant operation. `memory_facts.embedding` is a single
-   * shared column, so this rewrites the type for every organization and nulls
-   * every fact's vector (USING NULL), degrading all orgs to lexical-only search
-   * until a system-wide re-embed completes. Run only as coordinated maintenance
-   * (drop the HNSW index, alter dims, re-embed all facts, recreate the index),
-   * never as a per-org action.
-   */
   async alterEmbeddingDims(dims: number): Promise<void> {
     const validated = positiveInteger(dims, 'dims');
     await this.db.$executeRaw(
@@ -967,8 +911,6 @@ export class PrismaMemoryStore implements MemoryStore {
   }
 
   async deleteOldSearchLogs(): Promise<number> {
-    // Retention window is a compliance-relevant knob, so source it from the
-    // shared MEMORY_CONSTANTS instead of hardcoding it in the query.
     return this.db.$executeRaw`
       DELETE FROM memory_search_logs
       WHERE created_at < now() - make_interval(days => ${MEMORY_CONSTANTS.SEARCH_LOG_TTL_DAYS})

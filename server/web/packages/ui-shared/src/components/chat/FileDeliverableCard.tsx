@@ -62,7 +62,6 @@ function fileType(filename: string): string {
   }
 }
 
-/** Display-only durable-file card; hosts provide all interactions. */
 export const FileDeliverableCard = memo(function FileDeliverableCard({
   filename,
   sizeBytes,
@@ -73,14 +72,10 @@ export const FileDeliverableCard = memo(function FileDeliverableCard({
   onDownload,
   onOpen,
 }: FileDeliverableCardProps): JSX.Element {
-  // Session replay records attributes, so the name and description live
-  // only in blocked text and the controls name them through
-  // aria-describedby.
   const nameId = useId();
   const descriptionId = useId();
   const details = (
     <>
-      {/* The type comes from the name, so it is blocked with it. */}
       <FileTypeIcon
         filename={filename}
         size="xl"
@@ -89,8 +84,6 @@ export const FileDeliverableCard = memo(function FileDeliverableCard({
       <span className="min-w-0 flex-1">
         <span
           id={nameId}
-          // `relative` keeps it above the card's press area, so hovering a cut
-          // name still shows all of it.
           className={`${REPLAY_BLOCK_CLASS} relative block truncate text-xs font-medium fg-primary`}
           title={pathLabel ?? filename}
         >

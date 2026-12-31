@@ -1,16 +1,3 @@
-// ---------------------------------------------------------------------------
-// The chat owner's AI gateway models in cloud chats (CAN-5811).
-//
-// The work owner (Personal or the workspace's organization) may run its own
-// AI gateway. With `canopy-web-cloud-ai-gateway` on, the gateway enabled and
-// the member's cloud key saved, its models join the cloud catalog as
-// `byog/<hex>` rows (see `cloud-model-id.ts`). A row becomes an
-// account-scoped Core definition only when a member first picks it; the LLM
-// proxy (CAN-5810) forwards that gateway id to the member's gateway.
-// "Only this gateway" hides every other model and refuses it server-side.
-// Desktop's semantics are the reference: `desktop-shared/lib/org-model-gateway.ts`.
-// ---------------------------------------------------------------------------
-
 import type { CanopyOrgEnforcedSettings } from '@canopy/protocol';
 import type {
   ModelGatewayEnforcedPolicy,
@@ -72,22 +59,15 @@ const logger = loggerFor('cloud-gateway-models');
 
 const BYOG_PREFIX = 'byog/';
 
-/** The owner's gateway as one cloud chat sees it. */
 export interface CloudGatewayScope {
-  /** External id of the gateway's organization (the Personal org for Personal). */
   readonly organizationId: string;
   readonly personal: boolean;
-  /** Picker heading: the gateway's display name, else the org name or host. */
   readonly name: string;
   readonly models: readonly ModelGatewayModel[];
   readonly onlyGateway: boolean;
-  /** The gateway's base URL; orders its models for a default (CAN-6444). */
   readonly baseUrl?: string;
-  /** The preset a custom URL belongs to; outranks the URL for both uses. */
   readonly gatewayKind?: AiGatewayKind;
-  /** The well-known preset serving this gateway, for its picker icon (CAN-6444). */
   readonly presetId?: string;
-  /** `saved` or `rejected`: the proxy can try the key; a rejection shows per turn. */
   readonly keyUsable: boolean;
 }
 
@@ -111,15 +91,6 @@ function presetIdField(
   };
 }
 
-/**
- * Whether the account demonstrably can't run the persona default: policy
- * blocked it, or its row is locked behind sign-in or a purchase. Locked counts
- * even though signing in or buying would unlock it: until then the user's own
- * gateway is the route that runs now, and the picker still offers the locked
- * default with its unlock action. An unset or
- * unavailable default is NOT that: the client then sends no override and Core
- * keeps choosing (REG-2922), so it is never replaced by a gateway pick.
- */
 function personaDefaultUnrunnable(catalog: CloudModelCatalogResponse): boolean {
   if (catalog.defaultModelBlocked) return true;
   if (catalog.defaultModelId === null) return false;
@@ -167,11 +138,6 @@ async function organizationGateway(
   };
 }
 
-/**
- * Null when the flag is off, the owner is unknown, or its gateway is off.
- * `owner` is the verified work owner the LLM proxy routes by, not the model
- * policy owner, which org projects can clear.
- */
 export async function loadCloudGatewayScope(
   userId: number,
   owner: VerifiedWorkOwner | undefined,
@@ -193,7 +159,6 @@ export async function loadCloudGatewayScope(
       keyUsable: keyStatus === 'saved' || keyStatus === 'rejected',
     };
   } catch (error) {
-    // Flag off, guest, not a member, or an unreadable stored gateway.
     if (error instanceof TeamServiceError) return null;
     throw error;
   }
@@ -227,8 +192,6 @@ function gatewayRow(
 ): CloudModelOption {
   const gatewayId = gatewayIdOf(userId, scope, model);
   return {
-    // Unpicked models have no Core definition yet; the `byog/` id stands in
-    // until create, send or a model switch upserts one.
     id:
       definitions.find((definition) => definition.gatewayId === gatewayId)
         ?.id ?? gatewayId,
@@ -242,12 +205,10 @@ function gatewayRow(
     familyLabel: scope.name,
     funding: 'org-gateway',
     ...(scope.presetId ? { gatewayPresetId: scope.presetId } : {}),
-    // No description: Auto routes only described models, never gateway ones.
     libraryEligibility: 'available',
   };
 }
 
-/** Core rejects `off` for ids it cannot classify, and every `byog/` id is one. */
 function coreThinkingLevels(model: ModelGatewayModel): string[] {
   return model.supportedThinkingLevels.filter(
     (level) => isCoreThinkingLevel(level) && level !== 'off',
@@ -265,7 +226,6 @@ function coreBinding(model: ModelGatewayModel): CoreBinding {
     : ({ provider: 'OPENAI', harness: 'CODEX' } as const);
 }
 
-/** A gateway admin may edit a model in place; keep the member's definition in step. */
 async function syncGatewayDefinition(
   accountId: string,
   definition: CoreModelDefinition,
@@ -289,10 +249,6 @@ async function syncGatewayDefinition(
   });
 }
 
-/**
- * The AI gateway settings page, only for a viewer who can open it: Personal,
- * or a team owner or admin (`canAccessAiGatewaySettings`), with setup on.
- */
 async function settingsHrefFor(
   userId: number,
   scope: CloudGatewayScope,
@@ -322,21 +278,13 @@ async function noticeOf(
     : scope.personal
       ? 'You use only your AI gateway. Add your key to start chatting.'
       : `${scope.name} uses its own AI gateway. Add your key to start chatting.`;
-  // Inline notices lead with the state (docs/ux-writing/errors.md).
   const title = 'No AI gateway key for cloud chats.';
-  // A member who can't open the settings page gets the message without a link.
   const href = await settingsHrefFor(userId, scope);
   return href === null
     ? { title, message }
     : { title, message, href, linkLabel: 'AI gateway settings' };
 }
 
-/**
- * Add the owner's gateway rows to the catalog. Gateway rows are never locked,
- * even for an owner without the model library (their provider bills them), and
- * never offered to Auto; under "only this gateway" they replace every other
- * row. A member without a usable key gets a notice instead.
- */
 export async function withCloudGatewayModels(
   catalog: CloudModelCatalogResponse,
   userId: number,
@@ -352,12 +300,9 @@ export async function withCloudGatewayModels(
     accountId === null
       ? []
       : await getCoreFacade().listAccountModelDefinitions(accountId);
-  // Rows keep the gateway's saved order, as desktop lists them.
   const rows = scope.keyUsable
     ? scope.models.map((model) => gatewayRow(userId, scope, model, definitions))
     : [];
-  // The default pick alone uses the shared order, models the user chose first
-  // (CAN-6444), the same order the desktop resolver uses.
   const [firstDefaultModel] = scope.keyUsable
     ? orderGatewayModelsForDefault(
         scope.baseUrl,
@@ -369,9 +314,6 @@ export async function withCloudGatewayModels(
     firstDefaultModel === undefined
       ? undefined
       : rows[scope.models.indexOf(firstDefaultModel)];
-  // The one fallback: the gateway's first model when "only this gateway" is
-  // on, or when the account can't run the persona default but the owner's
-  // gateway can (CAN-6444).
   const gatewayFallback =
     defaultRow !== undefined &&
     (scope.onlyGateway || personaDefaultUnrunnable(catalog))
@@ -394,7 +336,6 @@ export async function withCloudGatewayModels(
     },
     ...(scope.onlyGateway
       ? {
-          // The persona default is not a gateway model: pin the first one.
           defaultModelId: null,
           defaultModelBlocked: catalog.defaultModelId !== null,
         }
@@ -433,12 +374,6 @@ function refusal(
   );
 }
 
-/**
- * The owner's gateway model behind `modelDefinitionId`, or null for a model
- * that is not a gateway model and that the gateway rule allows. Throws for a
- * model the rule refuses, another org's or user's gateway model, a removed
- * one, or a missing key.
- */
 async function checkedGatewayModel(
   userId: number,
   owner: VerifiedWorkOwner | undefined,
@@ -492,12 +427,6 @@ async function checkedGatewayModel(
   return model;
 }
 
-/**
- * The person's own-key model behind a `byok/` id. Throws a typed refusal when
- * the feature is off, the owner isn't Personal, "only this gateway" is on, the
- * model is no longer offered, or the key is missing or rejected. The org
- * model policy still applies to the twin's hosted id.
- */
 export async function checkedProviderKeyModel(
   userId: number,
   owner: VerifiedWorkOwner | undefined,
@@ -529,9 +458,6 @@ export async function checkedProviderKeyModel(
   );
   if (key === undefined) {
     const keyName = PROVIDER_KEY_KEY_NAMES[model.provider];
-    // No usable key is `provider_key_missing` either way (as the proxy
-    // routes it); a stored key the provider refused says so. The status read
-    // only picks the sentence, so a failed read falls back to the missing one.
     const rejected = await readProviderKeyStatuses(userId).then(
       (statuses) =>
         statuses.some(
@@ -566,10 +492,6 @@ export async function checkedProviderKeyModel(
   return model;
 }
 
-/**
- * The `byok/` id a selection names: the id itself, or the stored Core
- * definition's. Looks nothing up while the provider-keys flag is off.
- */
 async function providerKeyGatewayIdOf(
   userId: number,
   modelDefinitionId: string | undefined,
@@ -588,12 +510,6 @@ async function providerKeyGatewayIdOf(
     : undefined;
 }
 
-/**
- * For the model gates: true for an allowed gateway or own-key model, its
- * `byog/` or `byok/` id included; see `checkedGatewayModel` and
- * `checkedProviderKeyModel`. Paths that store or run a model resolve those
- * ids with `resolveCloudGatewaySelection` first.
- */
 export async function assertCloudGatewayModelAllowed(
   userId: number,
   owner: VerifiedWorkOwner | undefined,
@@ -613,7 +529,6 @@ function providerKeyBinding(model: ProviderKeyTwin): CoreBinding {
     : ({ provider: 'OPENAI', harness: 'CODEX' } as const);
 }
 
-/** The catalog may relabel a twin; keep the person's definition in step. */
 async function syncProviderKeyDefinition(
   accountId: string,
   definition: CoreModelDefinition,
@@ -636,7 +551,6 @@ async function syncProviderKeyDefinition(
   });
 }
 
-/** `resolveCloudGatewaySelection` for a `byok/` id. */
 async function resolveProviderKeySelection(
   input: {
     readonly userId: number;
@@ -677,12 +591,6 @@ async function resolveProviderKeySelection(
   return created.id;
 }
 
-/**
- * The Core definition id for a selection: a `byog/` or `byok/` id becomes the
- * person's account-scoped definition, created on first use; any other id is
- * returned as is. Idempotent: Core's unique `gatewayId` makes a racing create
- * a 409.
- */
 export async function resolveCloudGatewaySelection<
   Id extends string | undefined,
 >(

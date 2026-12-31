@@ -22,8 +22,6 @@ jest.mock('@/lib/feature-flags/context', () => ({
   buildBrowserUserFeatureFlagContext: jest.fn(),
   buildApiUserFeatureFlagContext: jest.fn(),
 }));
-// The only database read admission may make is the identity lookup; the fake
-// has no billing account, subscription or organization model at all.
 const mockFindUser = jest.fn<Promise<{ id: number } | null>, [unknown]>();
 jest.mock('@/lib/prisma', () => ({
   prisma: { user: { findUnique: (args: unknown) => mockFindUser(args) } },
@@ -39,9 +37,6 @@ beforeEach(() => {
   jest
     .mocked(variationWithSource)
     .mockResolvedValue({ value: true, source: 'live' });
-  // A tier-era "no plan" answer. Admission must never consult it: with no
-  // subscription tiers, an existing account is entitled whatever its stored
-  // subscription state.
   jest.mocked(resolveUserEntitlements).mockResolvedValue({
     plan: null,
     source: 'none',
@@ -62,8 +57,6 @@ it('allows billing-off without an identity read and admits billing-on whatever t
   jest
     .mocked(variationWithSource)
     .mockResolvedValue({ value: true, source: 'live' });
-  // The prisma fake has no billing account, subscription or organization
-  // reads, so any subscription lookup would throw and answer 'unavailable'.
   expect(await checkRemoteControlAdmissionEntitlement(user)).toBe('allowed');
   expect(mockFindUser).toHaveBeenCalledTimes(1);
   expect(mockFindUser).toHaveBeenLastCalledWith({
@@ -96,7 +89,6 @@ it('fails closed on unavailable/cached billing decisions and identity resolution
   expect(await checkRemoteControlAdmissionEntitlement(user)).toBe(
     'unavailable',
   );
-  // An externalId that names no account is denied, not admitted.
   mockFindUser.mockResolvedValue(null);
   expect(await checkRemoteControlAdmissionEntitlement(user)).toBe('denied');
 });

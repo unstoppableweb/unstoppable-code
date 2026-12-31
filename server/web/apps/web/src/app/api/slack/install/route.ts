@@ -15,13 +15,6 @@ export const dynamic = 'force-dynamic';
 
 const log = loggerFor('slack/install');
 
-/**
- * Starts "Add to Slack" from the `/slack` lander (CAN-7689): sets the
- * host-only nonce cookie on the callback's host and redirects to Slack with a
- * signed `state`. Anonymous and stateless: it writes nothing. A rejected
- * `?from=` or a missing config returns to `/slack?status=failed` on the
- * fallback origin; the rejected value never becomes a redirect target.
- */
 export const GET = publicRoute(
   'slack/install',
   async (request: Request): Promise<Response> => {

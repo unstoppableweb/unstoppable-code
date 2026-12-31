@@ -7,7 +7,6 @@ import { requireMarketplaceSourcesAccess } from './sources-access';
 
 export const metadata: Metadata = { title: 'Marketplaces' };
 
-/** The Marketplace's Marketplaces tab: the account's plugin sources. */
 export default async function PortalMarketplaceSourcesRoute({
   searchParams,
 }: {

@@ -1,8 +1,3 @@
-/**
- * Browser calls that edit or remove one account MCP connection in place
- * (REG-3015) through the cloud session routes. Both need a cloud that
- * advertises `ACCOUNT_MCP_CONNECTION_EDIT_CAPABILITY`.
- */
 import { ACCOUNT_MCP_CONNECTIONS_CHANGED_EVENT } from '@/lib/remote-control/cloud-mcp-service';
 import type {
   AccountMcpConnection,
@@ -62,11 +57,6 @@ async function readJson(response: Response): Promise<unknown> {
   }
 }
 
-/**
- * Saves an edit to one connection. Omitted fields keep their stored value; a
- * refusal carries the cloud's `code` (or `error`) and, for header problems,
- * the refused header's name.
- */
 export async function updateAccountMcpConnection(
   connectionId: string,
   request: UpdateAccountMcpConnectionRequest,
@@ -92,8 +82,6 @@ export async function updateAccountMcpConnection(
         : undefined;
     if (!isConnection(connection))
       return { ok: false, code: 'invalid_response' };
-    // An edit can make the account usable: the recommendation cues
-    // (CAN-8460) read again.
     window.dispatchEvent(new Event(ACCOUNT_MCP_CONNECTIONS_CHANGED_EVENT));
     return { ok: true, connection };
   }
@@ -108,10 +96,6 @@ export async function updateAccountMcpConnection(
   };
 }
 
-/**
- * Deletes the connection from the account outright instead of leaving it
- * disconnected. Resolves with whether the cloud removed it.
- */
 export async function removeAccountMcpConnection(
   connectionId: string,
 ): Promise<boolean> {
@@ -120,7 +104,6 @@ export async function removeAccountMcpConnection(
       `/cloud/mcp-connections/${encodeURIComponent(connectionId)}?remove=1`,
       { method: 'DELETE' },
     );
-    // What it changes (the recommendation cues, CAN-8460) reads again.
     if (response.ok)
       window.dispatchEvent(new Event(ACCOUNT_MCP_CONNECTIONS_CHANGED_EVENT));
     return response.ok;

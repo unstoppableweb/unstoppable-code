@@ -10,11 +10,8 @@ export interface HostedPairingLink {
   stableDeviceIdentity: string;
   relayDeviceId: string;
   hostedPairedAt: Date;
-  /** Removal asked for and not yet confirmed by the desktop. */
   removalPending: boolean;
-  /** Last name the relay reported for the computer, if any. */
   deviceName: string | null;
-  /** The computer's key, pinned when it approved hosted agents. */
   hostPublicKey: string | null;
 }
 
@@ -35,13 +32,6 @@ function assertStableDeviceIdentity(value: string): void {
     throw new Error('Hosted pairing device identity is invalid.');
 }
 
-/**
- * Records a desktop the hosted root just paired with. Keyed by the account and
- * the desktop's stable install identity, so existing remote IDs, host codes and
- * connection policies carry over. Safe to retry after the desktop paired but
- * this write failed. A relay device can link to only one of the account's
- * identities; a reinstall that changed install identity moves the link.
- */
 export async function linkHostedPairing(
   userId: number,
   input: {
@@ -107,11 +97,6 @@ export async function linkHostedPairing(
   };
 }
 
-/**
- * Persisted linkage, with pending removals excluded. Linkage alone is not
- * evidence that the desktop still authorizes the root: the desktop decides at
- * every handshake, and this only says whether we may try.
- */
 export async function isHostedPairingLinked(
   userId: number,
   relayDeviceId: string,
@@ -161,11 +146,6 @@ export async function listHostedPairingLinks(
   );
 }
 
-/**
- * Stops new admissions at once. The link stays, marked pending, until the
- * desktop confirms it revoked the root, so the UI never claims a revocation
- * that has not happened. Returns the relay device, or null when not linked.
- */
 export async function requestHostedPairingRemoval(
   userId: number,
   remoteId: string,
@@ -182,7 +162,6 @@ export async function requestHostedPairingRemoval(
   return row.relayDeviceId;
 }
 
-/** Remembers the name fresh presence reports, for when it goes offline. */
 export async function rememberHostedDeviceName(
   userId: number,
   relayDeviceId: string,
@@ -196,11 +175,6 @@ export async function rememberHostedDeviceName(
   });
 }
 
-/**
- * The desktop confirmed it no longer pins the root. Clears only a link still
- * marked for removal: pairing the computer again while the revoke ran clears
- * the mark, and that new link must survive the old removal.
- */
 export async function completeHostedPairingRemoval(
   userId: number,
   relayDeviceId: string,

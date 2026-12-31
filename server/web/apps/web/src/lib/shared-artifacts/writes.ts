@@ -8,6 +8,7 @@ import type {
   SharedArtifactReport,
   SharedArtifactReportBody,
   SharedArtifactRepublishParams,
+  SharedArtifactRenameParams,
   SharedArtifactSetPublicParams,
   SharedArtifactStageParams,
   SharedArtifactStagePosterParams,
@@ -40,7 +41,9 @@ import {
   enforceQuota,
   grantDto,
   invalid,
+  isLiveRow,
   kindToDb,
+  liveRefused,
   lockArtifactForWrite,
   lockArtifactRow,
   lockGrantRow,
@@ -64,6 +67,10 @@ import {
   type SharedArtifactActor,
 } from './service-core';
 import {
+  endLiveArtifactViewerSessions,
+  enforceLiveOrganizationLimit,
+} from './live';
+import {
   isShareNotifiableOwner,
   shareNoticeOwnerOf,
   type SharedArtifactShareNotice,
@@ -71,23 +78,15 @@ import {
 
 type Tx = Prisma.TransactionClient;
 
-/**
- * Hooks a write calls once it has made its change. `onShared` receives the
- * share email notice (ids only); the caller sends it after the transaction
- * commits, never inside it.
- */
 export interface SharedArtifactWriteHooks {
   readonly onShared?: (notice: SharedArtifactShareNotice) => void;
+  readonly onLiveRevoked?: (artifactId: string) => void;
 }
 
-/** How long a staged upload accepts bytes. */
 export const SHARED_ARTIFACT_UPLOAD_TTL_MS = 60 * 60 * 1000;
-/** P15: unexpired uncommitted uploads one account may hold. */
 export const SHARED_ARTIFACT_MAX_STAGED_UPLOADS = 20;
-/** P16: past this many stored reports for one artifact, reports are dropped. */
 export const SHARED_ARTIFACT_MAX_REPORTS_PER_ARTIFACT = 1000;
 
-/** An artifact write's stored outcome; the DTO is rebuilt for the caller on every answer. */
 export interface ArtifactRef {
   readonly artifactId: string;
 }
@@ -122,7 +121,6 @@ function readUpload(tx: Tx, externalId: string): Promise<UploadRow | null> {
   });
 }
 
-/** An upload with verified bytes, unexpired and uncommitted. */
 function readyUpload(upload: UploadRow, now: Date) {
   if (
     upload.status !== 'UPLOADED' ||
@@ -139,7 +137,6 @@ function readyUpload(upload: UploadRow, now: Date) {
   };
 }
 
-/** The revision columns a bound poster fills (CAN-8231). */
 interface BoundPoster {
   readonly posterObjectKey: string;
   readonly posterEncryptedDataKey: string;
@@ -149,17 +146,6 @@ interface BoundPoster {
   readonly posterMediaType: string;
 }
 
-/**
- * Takes the poster staged beside `upload` for its revision (CAN-8231), under
- * the poster upload's lock: one whose bytes arrived and that fits in
- * `owner`'s quota beside `addedBytes` of new content is consumed with the
- * content; any other is deleted (its delete trigger queues an object it may
- * already have), so the revision publishes without a poster and a late PUT
- * finds nothing open. A poster never makes a publish go over quota
- * (CAN-8238): the content alone is refused, never the content with its
- * poster. The caller holds the owner lock, and `addedBytes` is what the
- * write adds to the owner's usage once its retirements are subtracted.
- */
 async function takePoster(
   tx: Tx,
   upload: UploadRow,
@@ -209,7 +195,6 @@ async function takePoster(
   };
 }
 
-/** Bytes a revision counts toward quota: its content and its poster. */
 function revisionBytes(row: {
   readonly byteLength: number;
   readonly posterByteLength: number | null;
@@ -225,9 +210,12 @@ function requireManager(
   return row;
 }
 
-// ---------------------------------------------------------------------------
-// stage
-// ---------------------------------------------------------------------------
+function hideLiveUnlessIncluded(
+  row: ArtifactRow | null,
+  includeLive: boolean | undefined,
+): ArtifactRow | null {
+  return row !== null && isLiveRow(row) && includeLive !== true ? null : row;
+}
 
 export async function stageSharedArtifact(
   tx: Tx,
@@ -241,9 +229,6 @@ export async function stageSharedArtifact(
   if (!isSharedArtifactMediaTypeForKind(params.kind, params.mediaType))
     throw refused('unsupportedContent');
   const now = new Date();
-  // Per-process counters cannot bound storage; this row count does (P15).
-  // It is read without a lock, so concurrent stages can briefly exceed it.
-  // A poster's upload rides on its content upload's slot (CAN-8231).
   const staged = await tx.sharedArtifactUpload.count({
     where: {
       createdByUserId: viewer.userId,
@@ -266,6 +251,7 @@ export async function stageSharedArtifact(
       viewer,
       await readArtifact(tx, params.target.artifactId),
     );
+    if (isLiveRow(row)) throw liveRefused('noContent');
     if (row.takenDownAt !== null) throw refused('takenDown');
     if (kindToDb(params.kind) !== row.kind) throw refused('unsupportedContent');
     if (params.target.grantId !== undefined) {
@@ -287,9 +273,6 @@ export async function stageSharedArtifact(
         throw refused('grantRequired');
       republishGrantId = grant.id;
     }
-    // An early refusal; commit and republish enforce quota under the lock.
-    // It counts the content alone: a poster that doesn't fit is left off at
-    // publish instead (CAN-8238).
     const owner = quotaOwnerOf(row);
     const retired =
       row._count.revisions >= MAX_SHARED_ARTIFACT_RETAINED_REVISIONS
@@ -337,18 +320,6 @@ function uploadDto(upload: {
   };
 }
 
-// ---------------------------------------------------------------------------
-// stagePoster
-// ---------------------------------------------------------------------------
-
-/**
- * Stages a poster for the caller's content upload after the fact (CAN-8238),
- * so a client can capture it while the content uploads. Under the content
- * upload's lock, so it and a commit of that upload are ordered: once the
- * content is committed, a poster is refused with `uploadNotReady`. The
- * poster row takes the content upload's target, grant and expiry; `stage`
- * never takes a poster (CAN-8247), so this is the only way one is staged.
- */
 export async function stageSharedArtifactPoster(
   tx: Tx,
   actor: SharedArtifactActor,
@@ -357,7 +328,6 @@ export async function stageSharedArtifactPoster(
   if (isSharedArtifactPublicationDisabled())
     throw refused('publicationDisabled');
   const before = await readUpload(tx, params.uploadId);
-  // Another account's upload, or a poster's, reads as missing.
   if (
     before === null ||
     before.createdByUserId !== actor.viewer.userId ||
@@ -369,7 +339,6 @@ export async function stageSharedArtifactPoster(
   if (upload === null) throw notFound();
   if (upload.status === 'COMMITTED' || upload.expiresAt <= new Date())
     throw refused('uploadNotReady');
-  // One poster per content upload; a replay with its key never gets here.
   const existing = await tx.sharedArtifactUpload.findUnique({
     where: { posterForUploadId: upload.id },
     select: { id: true },
@@ -404,16 +373,6 @@ async function oldestRetainedBytes(
   return oldest === null ? 0 : revisionBytes(oldest);
 }
 
-// ---------------------------------------------------------------------------
-// commit, republish
-// ---------------------------------------------------------------------------
-
-/**
- * Adds the next revision, retires revisions past the newest 20 (their
- * objects are queued by the delete trigger), recomputes `bytesUsed`, enforces
- * the owner's quota, and consumes the upload. The caller holds the owner,
- * artifact and upload locks.
- */
 async function appendRevision(
   tx: Tx,
   actor: SharedArtifactActor,
@@ -497,7 +456,6 @@ export async function commitSharedArtifact(
 ): Promise<ArtifactRef> {
   const { viewer } = actor;
   const before = await readUpload(tx, params.uploadId);
-  // A poster's upload is published only with its content (CAN-8231).
   if (
     before === null ||
     before.createdByUserId !== viewer.userId ||
@@ -524,9 +482,6 @@ export async function commitSharedArtifact(
     );
     if (!sameResolvedOwner(unlocked, audience))
       throw new SharedArtifactError({ kind: 'conflict' });
-    // D14 (CAN-8225): a draft's public link is created with its owner, under
-    // the owner lock, and refused before anything is written, as setPublic
-    // would refuse it.
     const isPublic = params.mode.public === true;
     if (isPublic && !publicLinksAllowed(audience.allowPublicArtifactSharing))
       throw refused('publicSharingDisabled');
@@ -593,9 +548,6 @@ export async function commitSharedArtifact(
         ? [{ eventType: 'PUBLISHED' as const, audience: 'PUBLIC' as const }]
         : []),
     ]);
-    // A create for a team or organization emails its members (an org-owned
-    // public link included, D14). The revise branch below cannot change the
-    // owner, so it never notifies.
     if (isShareNotifiableOwner(audience))
       hooks?.onShared?.({
         artifactId: created.externalId,
@@ -613,7 +565,6 @@ export async function commitSharedArtifact(
     select: { externalId: true },
   });
   if (artifactRef === null) throw notFound();
-  // Authorization is rechecked here, under the locks; stage's is not enough.
   const lockedRow = await lockArtifactForWrite(tx, artifactRef.externalId, {
     actorUserId: viewer.userId,
   });
@@ -642,9 +593,6 @@ export async function republishSharedArtifact(
   const row = await lockArtifactForWrite(tx, params.artifactId, {
     actorUserId: actor.viewer.userId,
   });
-  // Every grant failure, an unknown artifact or a departed account included,
-  // is grantRequired: a departed granter must learn the grant no longer works
-  // (D8).
   if (row === null) throw refused('grantRequired');
   const locked = await lockedActor(tx, actor).catch((error: unknown) => {
     throw error instanceof SharedArtifactError
@@ -652,6 +600,8 @@ export async function republishSharedArtifact(
       : error;
   });
   const { viewer } = locked;
+  if (isLiveRow(row) && isSharedArtifactManager(viewer, row))
+    throw liveRefused('noContent');
   const upload = await readUpload(tx, params.uploadId);
   if (upload !== null) await lockUploadRow(tx, upload.id);
   const grant = await tx.sharedArtifactRepublishGrant.findUnique({
@@ -706,17 +656,19 @@ export async function republishSharedArtifact(
   return { artifactId: row.externalId };
 }
 
-// ---------------------------------------------------------------------------
-// updateAudience, setPublic, unshare
-// ---------------------------------------------------------------------------
-
 export async function updateSharedArtifactAudience(
   tx: Tx,
   actor: SharedArtifactActor,
   params: SharedArtifactUpdateAudienceParams,
   hooks?: SharedArtifactWriteHooks,
 ): Promise<ArtifactRef> {
-  requireManager(actor.viewer, await readArtifact(tx, params.artifactId));
+  requireManager(
+    actor.viewer,
+    hideLiveUnlessIncluded(
+      await readArtifact(tx, params.artifactId),
+      params.includeLive,
+    ),
+  );
   const unlocked = await resolveAudience(tx, actor.viewer, params.audience);
   const lockedRow = await lockArtifactForWrite(tx, params.artifactId, {
     actorUserId: actor.viewer.userId,
@@ -724,8 +676,10 @@ export async function updateSharedArtifactAudience(
   });
   const locked = await lockedActor(tx, actor);
   const { viewer } = locked;
-  const row = requireManager(viewer, lockedRow);
-  // P14: private makes the caller the owner, so only the creator may.
+  const row = requireManager(
+    viewer,
+    hideLiveUnlessIncluded(lockedRow, params.includeLive),
+  );
   if (
     params.audience.scope === 'private' &&
     row.createdByUserId !== viewer.userId
@@ -741,9 +695,11 @@ export async function updateSharedArtifactAudience(
     row.ownerOrganizationTeamId === target.ownerOrganizationTeamId &&
     row.ownerOrganizationId === target.ownerOrganizationId;
   if (unchanged) return { artifactId: row.externalId };
-  // D15 (CAN-8225): a move to an owner that disallows public links clears
-  // the link, so a move never exposes more than the new owner allows. The
-  // global switch alone pauses links and never clears one.
+  if (
+    isLiveRow(row) &&
+    target.governingOrganizationId !== row.governingOrganizationId
+  )
+    await enforceLiveOrganizationLimit(tx, target.governingOrganizationId);
   const clearsPublic = row.isPublic && !target.allowPublicArtifactSharing;
   const now = new Date();
   await tx.sharedArtifact.update({
@@ -774,8 +730,6 @@ export async function updateSharedArtifactAudience(
       ? []
       : [{ eventType: 'PUBLISHED' as const, audience: newScoped }]),
   ]);
-  // A move to a team or organization emails the people who did not reach
-  // the previous owner (the locked row).
   if (isShareNotifiableOwner(target))
     hooks?.onShared?.({
       artifactId: row.externalId,
@@ -786,7 +740,6 @@ export async function updateSharedArtifactAudience(
   return { artifactId: row.externalId };
 }
 
-/** Revokes active grants whose granter cannot edit `row` any more. */
 async function revokeGrantsLosingEdit(
   tx: Tx,
   revoker: SharedArtifactViewer,
@@ -823,7 +776,15 @@ export async function setSharedArtifactPublic(
   });
   const locked = await lockedActor(tx, actor);
   const { viewer } = locked;
-  const row = requireManager(viewer, lockedRow);
+  const row = requireManager(
+    viewer,
+    hideLiveUnlessIncluded(lockedRow, params.includeLive),
+  );
+  if (row.liveSource !== null && row.liveSource.publicLinkOffForInactivityAt)
+    await tx.sharedArtifactLiveSource.update({
+      where: { id: row.liveSource.id },
+      data: { publicLinkOffForInactivityAt: null },
+    });
   if (row.isPublic === params.public) return { artifactId: row.externalId };
   const now = new Date();
   if (params.public) {
@@ -839,7 +800,6 @@ export async function setSharedArtifactPublic(
       },
     });
   } else {
-    // Always allowed for a manager, a taken-down artifact included.
     await tx.sharedArtifact.update({
       where: { id: row.id },
       data: { isPublic: false, unpublishedAt: now, lastChangedAt: now },
@@ -851,32 +811,43 @@ export async function setSharedArtifactPublic(
   return { artifactId: row.externalId };
 }
 
+export async function renameSharedArtifact(
+  tx: Tx,
+  actor: SharedArtifactActor,
+  params: SharedArtifactRenameParams,
+): Promise<ArtifactRef> {
+  const lockedRow = await lockArtifactForWrite(tx, params.artifactId, {
+    actorUserId: actor.viewer.userId,
+  });
+  const { viewer } = await lockedActor(tx, actor);
+  const row = requireManager(viewer, lockedRow);
+  if (row.takenDownAt !== null) throw refused('takenDown');
+  if (row.title !== params.title)
+    await tx.sharedArtifact.update({
+      where: { id: row.id },
+      data: { title: params.title },
+    });
+  return { artifactId: row.externalId };
+}
+
 export async function unshareSharedArtifact(
   tx: Tx,
   actor: SharedArtifactActor,
   params: SharedArtifactUnshareParams,
+  hooks?: SharedArtifactWriteHooks,
 ): Promise<{ unshared: boolean }> {
   requireManager(actor.viewer, await readArtifact(tx, params.artifactId));
   const row = await lockArtifactForWrite(tx, params.artifactId, {
     actorUserId: actor.viewer.userId,
   });
-  // A concurrent unshare already deleted the artifact this caller could see.
   if (row === null) return { unshared: false };
   requireManager((await lockedActor(tx, actor)).viewer, row);
-  // Revisions and uploads cascade; their delete triggers queue every object.
   const deleted = await tx.sharedArtifact.deleteMany({ where: { id: row.id } });
+  if (deleted.count > 0 && isLiveRow(row))
+    hooks?.onLiveRevoked?.(row.externalId);
   return { unshared: deleted.count > 0 };
 }
 
-// ---------------------------------------------------------------------------
-// report
-// ---------------------------------------------------------------------------
-
-/**
- * Stores a report from a caller who can view the artifact (`viewer` null is
- * signed out). Past the per-artifact bound the answer is the same and
- * nothing is stored (P16). No IP address or user agent is ever stored.
- */
 export async function reportSharedArtifact(
   tx: Tx,
   viewer: SharedArtifactViewer | null,
@@ -885,9 +856,6 @@ export async function reportSharedArtifact(
   const before = await readArtifact(tx, body.artifactId);
   if (before === null || !sharedArtifactAccess(viewer, before).view)
     throw notFound();
-  // Counted under the artifact lock, so concurrent reports cannot pass the
-  // P16 bound together. Report takes no owner lock, so this cannot invert
-  // the owner-then-artifact order the other writes take.
   await lockArtifactRow(tx, before.id);
   const row = await readArtifact(tx, body.artifactId);
   if (row === null || !sharedArtifactAccess(viewer, row).view) throw notFound();
@@ -919,18 +887,16 @@ export async function reportSharedArtifact(
   };
 }
 
-// ---------------------------------------------------------------------------
-// takedown (P1, P2)
-// ---------------------------------------------------------------------------
-
 export async function takedownSharedArtifact(
   tx: Tx,
   actor: SharedArtifactActor,
   params: SharedArtifactTakedownParams,
+  hooks?: SharedArtifactWriteHooks,
 ): Promise<ArtifactRef> {
-  const before = await readArtifact(tx, params.artifactId);
-  // Neither a platform administrator nor an Owner/Admin of the governing
-  // organization: not_found, even for a caller who can view the artifact.
+  const before = hideLiveUnlessIncluded(
+    await readArtifact(tx, params.artifactId),
+    params.includeLive,
+  );
   if (before === null || takedownAuthorityFor(actor.viewer, before) === null)
     throw notFound();
   const row = await lockArtifactForWrite(tx, params.artifactId, {
@@ -938,7 +904,10 @@ export async function takedownSharedArtifact(
   });
   const locked = await lockedActor(tx, actor);
   const { viewer } = locked;
-  const authority = row === null ? null : takedownAuthorityFor(viewer, row);
+  const authority =
+    row === null || hideLiveUnlessIncluded(row, params.includeLive) === null
+      ? null
+      : takedownAuthorityFor(viewer, row);
   if (row === null || authority === null) throw notFound();
   const now = new Date();
   const action = params.action;
@@ -964,11 +933,14 @@ export async function takedownSharedArtifact(
           audience,
         })),
       );
+      if (isLiveRow(row)) {
+        await endLiveArtifactViewerSessions(tx, row.id, now);
+        hooks?.onLiveRevoked?.(row.externalId);
+      }
     } else if (
       authority === 'PLATFORM' &&
       row.takedownAuthority === 'ORGANIZATION'
     ) {
-      // Raised to a platform takedown; no audience changes, so no event.
       await tx.sharedArtifact.update({
         where: { id: row.id },
         data: {
@@ -985,7 +957,6 @@ export async function takedownSharedArtifact(
   if (row.takenDownAt === null) return { artifactId: row.externalId };
   if (authority === 'ORGANIZATION' && row.takedownAuthority === 'PLATFORM')
     throw refused('takenDown');
-  // Restore leaves `isPublic` as it was, so a public link resumes.
   await tx.sharedArtifact.update({
     where: { id: row.id },
     data: {
@@ -1009,10 +980,6 @@ export async function takedownSharedArtifact(
   return { artifactId: row.externalId };
 }
 
-// ---------------------------------------------------------------------------
-// grants (D5, D8)
-// ---------------------------------------------------------------------------
-
 export async function createSharedArtifactGrant(
   tx: Tx,
   actor: SharedArtifactActor,
@@ -1023,10 +990,8 @@ export async function createSharedArtifactGrant(
   });
   const { viewer } = await lockedActor(tx, actor);
   const row = requireManager(viewer, lockedRow);
+  if (isLiveRow(row)) throw liveRefused('noContent');
   if (row.takenDownAt !== null) throw refused('takenDown');
-  // D5: one active grant per (artifact, automation, granter), under the
-  // artifact lock. Another manager's grant for the same automation id is
-  // never returned or touched.
   const existing = await tx.sharedArtifactRepublishGrant.findFirst({
     where: {
       artifactId: row.id,
@@ -1054,7 +1019,6 @@ export async function revokeSharedArtifactGrant(
   actor: SharedArtifactActor,
   params: SharedArtifactGrantRevokeParams,
 ): Promise<SharedArtifactRepublishGrant> {
-  // Allowed on a taken-down artifact.
   const lockedRow = await lockArtifactForWrite(tx, params.artifactId, {
     actorUserId: actor.viewer.userId,
   });

@@ -20,13 +20,11 @@ export async function readAiGatewayPageData(
       kind: 'account.ai-gateway' as const,
       data: {
         organizationId: scope.externalId,
-        // `gateway` is the default; `gateways` lists all of them (CAN-10011).
         ...personalAiGatewayRead(scope.externalId, scope.config),
       },
     };
   }
   await requireGatewaySettings(user.id);
-  // Personal's AI gateway subtab edits its owner's account gateway.
   const team = await readOrganizationTeamPageData(user, route.organizationId, {
     allowPersonal: true,
     mobileBrowser: false,
@@ -46,7 +44,6 @@ export async function readAiGatewayPageData(
     );
   return {
     kind: 'organization.settings' as const,
-    // The gate above passed, so the AI gateway subtab is listed.
     data: { ...toOrganizationTeamPageDto(team.data), aiGatewayEnabled: true },
   };
 }

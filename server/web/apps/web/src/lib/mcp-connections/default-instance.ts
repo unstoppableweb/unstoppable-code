@@ -4,10 +4,6 @@ import {
 } from '@canopy/protocol/mcp-servers';
 import type { McpConnectionKind } from '../../../generated/client';
 
-/**
- * The fields the default-account rule reads from a stored connection row.
- * `id` is the row's stable identity (the external id on public rows).
- */
 export interface DefaultRuleRow {
   readonly id: string;
   readonly kind: McpConnectionKind;
@@ -17,13 +13,6 @@ export interface DefaultRuleRow {
   readonly createdAt: Date;
 }
 
-/**
- * The ids of each server key's default account among one person's rows
- * (CAN-6226): the flagged row, else the `default` config, else the oldest row
- * (ties broken by id). A row that a flag write left doubled resolves to the
- * oldest flagged one. Desktop-served rows are never accounts a person picks
- * between, so they take no part.
- */
 export function effectiveDefaultIds(
   rows: readonly DefaultRuleRow[],
 ): Set<string> {
@@ -50,7 +39,6 @@ export function effectiveDefaultIds(
   return ids;
 }
 
-/** A stored connection as the pre-turn check sees it. */
 export interface DefaultMoveRow {
   readonly id: string;
   readonly kind: McpConnectionKind;
@@ -61,30 +49,12 @@ export interface DefaultMoveRow {
   readonly isDefault: boolean;
 }
 
-/** One MCP server a selection uses, and how (directly or through a plugin). */
 export interface DefaultMoveServer {
   readonly serverId: string;
   readonly configId: string;
   readonly via: { readonly kind: 'direct' | 'plugin' };
 }
 
-/**
- * Whether a bundle's curated accounts no longer match the ones the selection
- * reaches now (CAN-6226), so the next turn must not act as the old binding:
- * the person moved their default, or a ref that fell back to the default has
- * an exact account again. Each ref resolves the way the bundle producer
- * resolves it (a plugin's server to the account the selection picks for it
- * directly, else the default account, CAN-6232; a direct ref through
- * {@link resolveAccountMcpRef}).
- *
- * Per curated server the selection uses, the bundle is out of date when it
- * carries an account no ref reaches any more, or lacks a usable account a ref
- * reaches while `skippedKeys` doesn't record the server as left out (the
- * producer records every server it leaves out, and other checks own those).
- * A disconnected account a ref still reaches is not counted here; the proxy
- * refuses it and other checks rebuild it out. A rebuild carries exactly the
- * usable accounts the refs reach, so it is never out of date again.
- */
 export function carriesMovedDefault(
   carriedConnectionIds: ReadonlySet<string>,
   servers: readonly DefaultMoveServer[],
@@ -112,8 +82,6 @@ export function carriesMovedDefault(
           return row ? [[row.id, row] as const] : [];
         }),
     );
-    // An account no ref reaches any more: a former default, or a fallback
-    // a ref no longer needs.
     if (
       rows.some(
         (row) => carriedConnectionIds.has(row.id) && !reached.has(row.id),
@@ -121,7 +89,6 @@ export function carriesMovedDefault(
     )
       return true;
     if (skippedKeys.has(key)) continue;
-    // A usable account a ref reaches that the bundle lacks.
     for (const row of reached.values())
       if (
         row.status === 'CONNECTED' &&
@@ -133,18 +100,11 @@ export function carriesMovedDefault(
   return false;
 }
 
-/** The selection fields {@link defaultMoveServers} reads. */
 interface DefaultMoveSelections {
   readonly pluginRefs: readonly { marketplaceId: string; pluginName: string }[];
   readonly mcpServerRefs?: readonly { serverId: string; configId: string }[];
 }
 
-/**
- * The servers a selection reaches, by source, for {@link carriesMovedDefault}:
- * every direct ref, then every server its plugins bring, resolved on their
- * own so a direct ref with the same key and config never hides a plugin's
- * server (the bundle producer resolves the two apart too).
- */
 export async function defaultMoveServers(
   selections: DefaultMoveSelections,
   pluginServers: (

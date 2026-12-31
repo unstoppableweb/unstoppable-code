@@ -77,16 +77,6 @@ import {
 } from '@/lib/shared-item-updates/notify-service';
 
 interface ParsedCapabilityPackageFields {
-  /**
-   * Digest the publisher says the upload holds.
-   *
-   * Checked alongside the skill's content hash, not instead of it: the
-   * package manifest's `pipelineContentHash` and the skill's `contentHash`
-   * are both a bare sha256 over the same raw SKILL.md bytes, so the two do
-   * share a preimage. (An automation genuinely has none, which is why
-   * `applyAutomationPackageAttachment` binds by digest alone — that
-   * reasoning does not carry over to skills.)
-   */
   expectedPackageDigest?: string;
   committedPackageUploadId?: string;
   preservePackage?: boolean;
@@ -97,11 +87,6 @@ interface ParsedCreateRequest extends ParsedCapabilityPackageFields {
   shareScope: SharedResourceShareScope;
   teamId?: string;
   organizationId?: string;
-  /**
-   * Who the caller consented would see this copy (CAN-7037). An identical
-   * skill the owner already has that reaches anyone else is refused, never
-   * returned or relinked, since the copy wouldn't stay with that audience.
-   */
   expectedAudience?: SharedSkillAudience;
 }
 
@@ -112,20 +97,10 @@ interface ParsedUpdateRequest extends ParsedCapabilityPackageFields {
   teamId?: string;
   organizationId?: string;
   revokePublicShare?: { externalId: string; updatedAt: Date };
-  /**
-   * Who the caller was told sees this copy (CAN-6176): checked against the
-   * row under its lock, so the update reaches no wider audience than that.
-   */
   expectedAudience?: SharedSkillAudience;
-  /**
-   * The package digest the caller read on the copy, or null for none
-   * (CAN-7733): checked under the row lock, so a package another publish
-   * attached since is never replaced.
-   */
   expectedCurrentPackageDigest?: string | null;
 }
 
-/** Who sees a shared skill: its owner scope, or a private one's public link. */
 type SharedSkillAudience = 'private' | 'public_link' | 'team' | 'organization';
 
 const SHARED_SKILL_AUDIENCES: ReadonlySet<string> =
@@ -253,10 +228,6 @@ function recordSkillOwnerTransition(
   }
 }
 
-/**
- * Tell installers a skill they installed has new content. Runs after the
- * owner's write commits. Scheduling must never fail that save.
- */
 export function scheduleSkillUpdateNotification(
   skillId: number,
   contentHash: string,
@@ -271,9 +242,7 @@ export function scheduleSkillUpdateNotification(
       actorUserId,
       trigger,
     });
-  } catch {
-    // The notify service already swallows its own failures.
-  }
+  } catch {}
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -431,13 +400,6 @@ function parseRevokePublicShare(
   return { externalId: value.externalId, updatedAt };
 }
 
-/**
- * Read the capability-package fields off a request envelope.
- *
- * A malformed digest or upload id is an error rather than a silent drop: the
- * publisher believes their supporting files travelled, and a share that
- * quietly degrades to definition-only is the worst outcome available here.
- */
 function parseCapabilityPackageFields(
   body: Record<string, unknown>,
 ): ParsedCapabilityPackageFields {
@@ -657,8 +619,6 @@ async function validateLockedSkillUpdate(
       'Revoke the public link before changing the sharing audience.',
     );
   }
-  // Read under the row lock that publishing or revoking a public link and
-  // moving the skill also take, so the audience can't change before the write.
   assertSkillAudience(
     current,
     expectedAudience,
@@ -666,7 +626,6 @@ async function validateLockedSkillUpdate(
   );
 }
 
-/** Refuses a skill whose audience isn't the one the caller was told. */
 function assertSkillAudience(
   skill: Pick<CustomSkillRecord, 'ownerType' | 'publicShare'>,
   expectedAudience: SharedSkillAudience | undefined,
@@ -685,12 +644,6 @@ function assertSkillAudience(
 const CREATE_AUDIENCE_MESSAGE =
   'This skill is already in your cloud account, shared with more people than this copy would be.';
 
-/**
- * The internal org id that owns a shared skill, or `null` for a USER-owned
- * (private) skill that carries no single org context. Team-owned skills resolve
- * to the team's owning org so an org override applies to a team-shared skill's
- * creator too.
- */
 function skillOwningOrgId(skill: CustomSkillRecord): number | null {
   if (skill.ownerType === 'ORGANIZATION') {
     return skill.ownerOrganizationId ?? null;
@@ -701,14 +654,6 @@ function skillOwningOrgId(skill: CustomSkillRecord): number | null {
   return null;
 }
 
-/**
- * Overlay each org/team-owned skill's `createdBy` name with that owning org's
- * per-member override, mutating `createdByUser.name` in place before mapping.
- * This mirrors the treatment collections give embedded custom skills so a
- * member's overridden display name is consistent whether a skill is viewed
- * standalone (this list/detail path) or nested inside a shared collection.
- * USER-owned (private) skills are left untouched.
- */
 function applySkillCreatorNameOverrides(
   skills: CustomSkillRecord[],
 ): Promise<void> {
@@ -729,9 +674,6 @@ export async function listSharedSkills(
 ) {
   const query = parseListQuery(searchParams);
   const cursor = query.cursor ? decodeCursor(query.cursor) : null;
-  // Shared lists hide private-only rows (USER-owned with no public link):
-  // `private` is a storage value, not an audience. Admin inventory still
-  // sees every row, including those left behind by Remove public link.
   const whereClauses: object[] =
     accessMode === 'admin'
       ? []
@@ -743,7 +685,6 @@ export async function listSharedSkills(
             ],
           },
         ];
-  // Scope is an additional predicate, never a replacement for visibility.
   const shareScope = searchParams.get('shareScope');
   if (shareScope === 'private') {
     whereClauses.push({ ownerType: 'USER', ownerUserId: user.id });
@@ -840,11 +781,6 @@ async function runSkillCreateReceipt(
   });
 }
 
-/**
- * Refuses a skill whose text looks like it holds a secret, before anything is
- * written (CAN-7226). The 422 names the skill, file and rule, never the
- * matched text.
- */
 function assertSkillHoldsNoSecret(skillName: string, rawSkill: string): void {
   const finding = scanSharedSkillForSecrets({
     skillName,
@@ -864,8 +800,6 @@ function assertSkillHoldsNoSecret(skillName: string, rawSkill: string): void {
 export async function createSharedSkill(
   user: CurrentCanopyApiUser,
   bodyText: string,
-  // `keepExistingPackage`: a request without package fields leaves an
-  // existing identical skill's package alone instead of removing it.
   options: SharedSkillDetailOptions &
     LibraryCreateOptions & { keepExistingPackage?: boolean } = {},
 ) {
@@ -885,42 +819,19 @@ export async function createSharedSkill(
     include: CUSTOM_SKILL_INCLUDE,
   });
   if (existing) {
-    // The identical row the caller would get back, or relink, must reach the
-    // audience they consented to and no one else (CAN-7037).
     assertSkillAudience(
       existing,
       createRequest.expectedAudience,
       CREATE_AUDIENCE_MESSAGE,
     );
-    // Same content, but possibly a NEW package: adding a supporting file
-    // beside SKILL.md leaves the content hash untouched, so the ordinary
-    // re-share lands here. `ShareSkillModal` only ever calls `createShared`,
-    // so returning early would make this the one path that silently drops
-    // the publisher's package while reporting success.
     const requestedDigest = createRequest.expectedPackageDigest;
-    // A request that names the package the row already links changes nothing
-    // (including "no package" against "no link"). Answering with the existing
-    // share keeps an ordinary re-share — by anyone on the team — a plain read,
-    // which is what every re-share was before skills carried packages.
     if (requestedDigest === existing.packageLink?.package.digest) {
       if (options.onCommit !== undefined) {
         await runSkillCreateReceipt(options, existing.externalId);
       }
       return toSharedSkillDetail(existing, user, 'standard', options);
     }
-    // Relinking mutates a row this caller may not own. `ownerData` for a
-    // team/organization scope is derived from the REQUESTING user's
-    // membership and carries no creator, so the dedupe above matches any
-    // member's row — without these checks, member B re-sharing member A's
-    // skill would replace the supporting files every recipient downloads
-    // while the attribution stayed A's. Same chain `updateSharedSkill` uses.
     const canMutate = canManageSharedResource(user, existing);
-    // A package-free re-share against a linked row is a removal: the publisher
-    // deleted their supporting files, and the link has to go, or the share
-    // keeps advertising `distributionMode: 'package'` beside content that no
-    // longer has one. Only the owner can remove them. For anyone else the share
-    // they asked for already exists, so they get it back rather than a
-    // permission error for a change they never meant to make.
     if (
       requestedDigest === undefined &&
       (!canMutate || options.keepExistingPackage === true)
@@ -930,11 +841,6 @@ export async function createSharedSkill(
       }
       return toSharedSkillDetail(existing, user, 'standard', options);
     }
-    // What remains is a genuine change: a different package than the row
-    // links. For a non-owner that is refused outright rather than quietly
-    // answered with someone else's share, so the publisher learns their files
-    // did not travel. From the caller's side this was a Share click, not an
-    // edit, so the message says what actually happened and who can change it.
     if (!canMutate) {
       throw new SkillServiceError(
         403,
@@ -946,8 +852,6 @@ export async function createSharedSkill(
       throw new SkillServiceError(404, 'Skill not found');
     }
     const relinked = await prisma.$transaction(async (tx) => {
-      // Again under the row lock a public link takes, so one published
-      // since the read above can't receive this package.
       if (createRequest.expectedAudience !== undefined) {
         const locked = await loadLockedSkill(tx, existing.externalId);
         if (!locked) throw new SkillServiceError(404, 'Skill not found');
@@ -1003,9 +907,6 @@ export async function createSharedSkill(
       }),
     });
 
-    // The row was created before the link existed, so its `include` shows no
-    // package. Re-read only when one was attached, leaving the far more
-    // common package-free create on its original single-write path.
     const attachedPackage = await attachSkillCapabilityPackage(
       tx,
       created.id,
@@ -1029,29 +930,9 @@ export async function createSharedSkill(
   });
 
   recordSkillScopedShareEvent('PUBLISHED', skill, user.id);
-  // The negotiated `options` travel here too, like the dedupe and update paths:
-  // without them a fresh share answers with the default projection rather than
-  // the one the caller's declared package version can read.
   return toSharedSkillDetail(skill, user, 'standard', options);
 }
 
-/**
- * Link the publisher's committed package to the skill row, inside the same
- * transaction that created or updated it.
- *
- * A request with no package leaves the skill definition-only, which is the
- * original shape and stays permanently supported. That case still calls
- * through rather than returning early, because this is the only writer of
- * `CustomSkillPackageLink`: returning early made the detach unreachable, so a
- * publisher who removed their supporting files kept a stale link and went on
- * advertising `distributionMode: 'package'` beside freshly pinned content. The
- * pipeline sibling always calls through for the same reason.
- *
- * Returns whether a package was *attached*, which is the only outcome that
- * leaves a caller's already-fetched `include` stale. A detach needs no re-read:
- * a fresh row never had a link, and the update paths read the row after this
- * runs.
- */
 async function attachSkillCapabilityPackage(
   tx: Prisma.TransactionClient,
   skillId: number,
@@ -1078,10 +959,6 @@ async function attachSkillCapabilityPackage(
     owner: { kind: 'skill', subjectId: skillId },
     ownerUserId,
     expectedDigest: request.expectedPackageDigest,
-    // Skills and their packages share one preimage — both are a bare
-    // sha256 over the raw SKILL.md bytes — so the server can confirm the
-    // package was analyzed from the body being saved. Without this a caller
-    // owning any committed upload could attach it to unrelated content.
     contentHash,
     distributionMode: 'package',
     ...(request.committedPackageUploadId === undefined
@@ -1152,10 +1029,6 @@ export async function updateSharedSkill(
         );
   const parsedSkill = parseSharedSkill(updateRequest.rawSkill);
   const contentChanged = parsedSkill.contentHash !== skill.contentHash;
-  // New text, or the same text reaching a team or organization that doesn't
-  // own it now, is a share. Making it private, revoking a public link or
-  // relinking a package narrows or keeps its audience and isn't refused, so a
-  // skill stored before this check can always be taken down (CAN-7226).
   const reachesNewAudience =
     ownerData !== undefined &&
     ownerData.ownerType !== 'USER' &&
@@ -1176,13 +1049,6 @@ export async function updateSharedSkill(
     ownerData === undefined &&
     updateRequest.revokePublicShare === undefined
   ) {
-    // The content is unchanged, but the package attached to it may not be: the
-    // publisher may be re-sharing with a freshly analyzed package (they added a
-    // supporting file, or reviewed a dependency they had previously excluded),
-    // or with no package at all (they removed the files). Relink
-    // unconditionally rather than returning early and silently keeping a stale
-    // package — gating this on a digest being present made the removal case
-    // keep the very link it was supposed to drop.
     await prisma.$transaction(async (tx) => {
       await validateLockedSkillUpdate(
         tx,
@@ -1308,7 +1174,6 @@ export async function updateSharedSkill(
   if (ownerData !== undefined) {
     recordSkillOwnerTransition(skill, ownerData, updated, user.id);
   }
-  // A revision row is written exactly when the content changed.
   if (contentChanged && skillShareAudience(ownerData ?? skill)) {
     scheduleSkillUpdateNotification(
       skill.id,
@@ -1431,13 +1296,6 @@ export async function deleteSharedSkill(
   recordSkillScopedShareEvent('REVOKED', deletedSkill, user.id);
 }
 
-/**
- * The pinned-snapshot payload every CustomSkillPublicShare writer must use.
- * Centralized so all publish paths (skills API here, profile publishing in
- * `profile-artifact-service.ts`) pin the SAME fields — in particular
- * `pinnedDependencies`, which must never lag behind a re-pinned
- * `pinnedRawSkill`. Names only — MCP/plugin config never enters the share row.
- */
 export function buildSkillSharePinData(skill: {
   rawSkill: string;
   contentHash: string;
@@ -1490,8 +1348,6 @@ export async function publishSkillPublicShare(
         'Move this skill to Private before publishing its public link.',
       );
     }
-    // Publishing makes the stored text public, and it may predate the secret
-    // check, so every publish checks it, re-pins included (CAN-7325).
     assertSkillHoldsNoSecret(skill.name, skill.rawSkill);
     const pinData = buildSkillSharePinData(skill);
     const row = await tx.customSkillPublicShare.upsert({
@@ -1506,10 +1362,6 @@ export async function publishSkillPublicShare(
         publishedByUserId: user.id,
       },
     });
-    // The public share pins its own copy of the package, in the same
-    // transaction that pins the content. Re-publishing a skill that has since
-    // become definition-only must clear the stale pin rather than leave the
-    // previous package served from a link whose content no longer matches it.
     await pinCapabilityPackageForPublicShare(
       tx,
       { kind: 'skill', publicShareId: row.id },
@@ -1577,21 +1429,9 @@ export async function revokeSkillPublicShare(
 
 export interface SaveSharedSkillCopyResult {
   skill: CustomSkill;
-  /**
-   * Dependencies of the SHARE's pinned snapshot (stored list, or read-time
-   * extraction from the pinned content for legacy rows). Deliberately not
-   * derived from the returned copy — an idempotent save can return a
-   * previously saved copy the user has since edited, whose content no longer
-   * matches the share.
-   */
   pinnedDependencies: SkillDependency[];
 }
 
-/**
- * Save the currently pinned public snapshot as a private, user-owned skill.
- * The public-share row is the authorization boundary: revoked or missing
- * shares are deliberately indistinguishable from missing skills.
- */
 export async function saveSharedSkillCopy(
   userId: number,
   skillExternalId: string,
@@ -1600,11 +1440,6 @@ export async function saveSharedSkillCopy(
     throw new SkillServiceError(404, 'Skill not found');
   }
 
-  // Gated exactly like `getPublicSkillShare`: the share PAGE going dark for a
-  // tombstoned org is not enough on its own, because this copy action reads the
-  // same pinned content straight out of the share row (CAN-2220). `findFirst`
-  // rather than `findUnique` because the live-org predicate is an `OR`, which
-  // is not a unique selector.
   const source = await prisma.customSkill.findFirst({
     where: { externalId: skillExternalId, ...LIVE_OWNER_ORGANIZATION_FILTER },
     select: {
@@ -1651,9 +1486,6 @@ export async function saveSharedSkillCopy(
           description: publicShare.pinnedDescription,
           rawSkill: publicShare.pinnedRawSkill,
           contentHash: publicShare.pinnedContentHash,
-          // The pinned copy stores the share's raw document verbatim, so the
-          // flag is re-derived from that same content rather than a re-parse
-          // of name/description (which stay pinned).
           userInvocable: isRawSkillUserInvocable(publicShare.pinnedRawSkill),
           createdByUserId: userId,
           ownerType: 'USER',
@@ -1686,8 +1518,6 @@ export async function saveSharedSkillCopy(
     });
     return { skill: created, pinnedDependencies };
   } catch (error) {
-    // A concurrent save of the same pinned version hit the saved-copy unique
-    // key first; that row is the copy this request wanted.
     if (isUniqueConstraintError(error)) {
       const concurrent = await findExistingCopy();
       if (concurrent) {
@@ -1698,11 +1528,6 @@ export async function saveSharedSkillCopy(
   }
 }
 
-/**
- * Resolves the live-org-gated share source for the saved-copy provenance
- * checks below. Null when the skill/share is unknown, revoked, or tombstoned
- * — the same blunt surface as `getPublicSkillShare`.
- */
 async function findShareSourceForProvenance(
   skillExternalId: string,
 ): Promise<{ id: number; pinnedContentHash: string } | null> {
@@ -1721,11 +1546,6 @@ async function findShareSourceForProvenance(
   };
 }
 
-/**
- * CAN-2361 v2 State-B detection: whether the user already saved THIS pinned
- * version of the shared skill, by the same provenance key
- * `saveSharedSkillCopy` writes.
- */
 export async function hasSavedSharedSkillCopy(
   userId: number,
   skillExternalId: string,
@@ -1738,10 +1558,6 @@ export async function hasSavedSharedSkillCopy(
       ownerUserId: userId,
       savedFromSkillId: source.id,
       savedFromContentHash: source.pinnedContentHash,
-      // Provenance alone is immutable — a copy the user has since edited or
-      // renamed keeps its savedFrom* stamp. Requiring the copy's CURRENT
-      // hash to still equal the pin makes a diverged copy fall back to
-      // State A instead of exposing an Uninstall over the user's edits.
       contentHash: source.pinnedContentHash,
     },
     select: { id: true },
@@ -1749,12 +1565,6 @@ export async function hasSavedSharedSkillCopy(
   return copy !== null;
 }
 
-/**
- * CAN-2361 v2 kebab Uninstall: removes the user's saved copy of the current
- * pinned version (revisions cascade with the row). Returns whether a copy
- * was actually removed; unknown/revoked shares and absent copies are a quiet
- * false, never an error surface.
- */
 export async function uninstallSavedSharedSkillCopy(
   userId: number,
   skillExternalId: string,
@@ -1767,9 +1577,6 @@ export async function uninstallSavedSharedSkillCopy(
       ownerUserId: userId,
       savedFromSkillId: source.id,
       savedFromContentHash: source.pinnedContentHash,
-      // Never delete a copy the user has edited/renamed since saving — the
-      // same current-content guard as hasSavedSharedSkillCopy, so Uninstall
-      // can only remove exactly what State B claimed was installed.
       contentHash: source.pinnedContentHash,
     },
   });
@@ -1785,55 +1592,25 @@ function isUniqueConstraintError(error: unknown): boolean {
   );
 }
 
-/** The pinned snapshot served by the anonymous `/s/skills/<externalId>` page. */
 export interface PublicSkillShareView {
   pinnedName: string;
   pinnedDescription: string;
   pinnedRawSkill: string;
-  /** Version pin of the snapshot; desktop save idempotency keys on it. */
   pinnedContentHash: string;
   updatedAt: string;
-  /** The share author's public username, only when their profile is enabled. */
   authorUsername: string | null;
-  /**
-   * MCP/plugin names the pinned content references. Stored rows serve their
-   * pinned list; legacy rows without stored data fall back to extracting from
-   * the pinned content, which is equivalent because extraction is a pure
-   * function of the pinned snapshot.
-   */
   pinnedDependencies: SkillDependency[];
-  /**
-   * How much of the pinned snapshot travels. Absent means definition-only,
-   * which is every share published before skills carried packages.
-   */
   distributionMode?: PipelineDistributionMode;
   package?: PipelinePackageSummary;
-  /**
-   * The lowest desktop package version that can read `package`, computed from
-   * the pinned manifest. The route projects the package away for a client
-   * below it rather than refusing: an older desktop can still install the
-   * SKILL.md on its own, which a 426 would prevent.
-   */
   packageClientVersion?: PipelinePackageClientVersion;
 }
 
-/**
- * Anonymous read of a public skill share by the SKILL's externalId (the id the
- * `sharePath` returned by {@link publishSkillPublicShare} points at). No auth,
- * no live-skill access — serves only the pinned snapshot the share row stores.
- * Returns null when there is no share for that skill. Author attribution is
- * surfaced only when the author has an enabled public profile (link-sharing
- * predates profiles, so a share must not leak an unpublished profile handle).
- */
 export async function getPublicSkillShare(
   skillExternalId: string,
 ): Promise<PublicSkillShareView | null> {
   if (!isUuid(skillExternalId)) {
     return null;
   }
-  // `findFirst` + the owner-org gate rather than `findUnique`: a share owned by
-  // a tombstoned org goes dark on this public surface, without deleting the row
-  // (CAN-2220).
   const skill = await prisma.customSkill.findFirst({
     where: { externalId: skillExternalId, ...LIVE_OWNER_ORGANIZATION_FILTER },
     select: {
@@ -1851,9 +1628,6 @@ export async function getPublicSkillShare(
           pinnedContentHash: true,
           pinnedDependencies: true,
           updatedAt: true,
-          // The share's OWN pin, not the skill's current link: a public
-          // recipient must receive the package that matches the pinned
-          // content, even after the owner has moved on.
           packageLink: {
             select: {
               package: { select: { digest: true, manifest: true } },

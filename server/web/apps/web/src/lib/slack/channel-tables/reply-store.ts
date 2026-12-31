@@ -1,14 +1,3 @@
-// ---------------------------------------------------------------------------
-// Slack's reply store: the `SlackReplyStore` interface of `reply-store.ts`
-// over `channel_dispatches` and `channel_dispatch_updates`. The claim, the
-// replay-safe post slots, the result claim and work tracking (CAN-8985) keep
-// their guarantees.
-//
-// Both message claims take the same advisory lock (`messageLockKey`), so a
-// single-result row's result claim and a tracked update claim of one message
-// serialize.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { z } from 'zod';
 import { Prisma } from '../../../../generated/client';
@@ -57,9 +46,6 @@ function keyed(key: SlackEventKey) {
   return { channel_realm_eventKey: slackChannelEventKey(key) };
 }
 
-// The final post's text (CAN-10212): an envelope whose AAD binds it to the
-// row's event, so it can't be replayed onto another row. Kept only while the
-// row can still edit its card; `complete` drops it.
 function cardBaseAadOf(key: SlackEventKey): string {
   return ['slack-card-base', key.teamId, key.appId, key.eventId].join(
     AAD_FIELD_SEPARATOR,
@@ -75,10 +61,6 @@ function warnCardBase(event: string, key: SlackEventKey, error: unknown): void {
   });
 }
 
-/**
- * The envelope for a final post's text, or nulls when it can't be sealed: a
- * post Slack accepted is still confirmed, and its edits read the card back.
- */
 function sealCardBase(
   key: SlackEventKey,
   cardBase: string | undefined,
@@ -92,7 +74,6 @@ function sealCardBase(
   }
 }
 
-/** A stored base, or null when there is none or it can't be decrypted. */
 function cardBaseOf(
   key: SlackEventKey,
   envelope: string | null,
@@ -102,7 +83,6 @@ function cardBaseOf(
   try {
     return decryptSecret(envelope, keyVersion, cardBaseAadOf(key));
   } catch (error) {
-    // The edit reads the card back instead.
     warnCardBase('slack.reply.card_base_unreadable', key, error);
     return null;
   }
@@ -298,7 +278,6 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
       messageTs: row.messageId,
       senderUserId: row.senderId,
       userId: row.userId,
-      // A `channel_account_links` id.
       slackAccountLinkId: row.channelAccountLinkId,
       remoteId: row.remoteId,
       relayDeviceId: row.relayDeviceId,
@@ -926,15 +905,6 @@ const AmbientGateRowsSchema = z.array(
   }),
 );
 
-/**
- * Takes the reply lock of the channel `key`'s message is in (CAN-9801)
- * before a final, result or update reservation, so no agent post in that
- * channel is reserved while an ambient reservation reads the thread, and an
- * ambient reply never follows another agent post. The cost is one indexed
- * read and a lock held for the reservation's short transaction: posts in one
- * channel reserve one at a time, while the Slack calls run outside it. Don't
- * drop it without moving the ambient one-post-in-a-row check.
- */
 async function lockChannelOfIn(
   prisma: SlackTx,
   key: SlackEventKey,
@@ -948,15 +918,8 @@ async function lockChannelOfIn(
   }
 }
 
-/** How long a reservation waits for its channel's reply lock. */
 const CHANNEL_REPLY_LOCK_TIMEOUT = '5s';
 
-/**
- * One Slack channel's reply lock, held to the end of the transaction. The
- * wait is bounded: past `CHANNEL_REPLY_LOCK_TIMEOUT` Postgres raises
- * `lock_not_available`, the reservation rolls back unreserved, so nothing is
- * posted, and the reply job fails and is retried like any failed write.
- */
 async function lockAmbientChannelIn(
   prisma: SlackTx,
   realm: string,
@@ -970,14 +933,6 @@ async function lockAmbientChannelIn(
   );
 }
 
-/**
- * The ambient reservation (CAN-9801), under one advisory lock per Slack
- * channel so two agents' replies never both pass the limits or the
- * one-post-in-a-row check. The limits count reservations, so a reply whose
- * send later failed still counts: a failing channel goes quiet sooner, never
- * later. Whether a person answered is the shared rule (`thread-humans.ts`):
- * the message's own sender writing again never counts (CAN-9835).
- */
 async function reserveAmbientFinalIn(
   prisma: SlackTx,
   key: SlackEventKey,
@@ -985,8 +940,6 @@ async function reserveAmbientFinalIn(
   limits: ChannelAmbientLimits,
   now: Date,
 ): Promise<ChannelAmbientReservation> {
-  // The lock comes first, so everything below reads the row as it stands
-  // under it.
   await lockChannelOfIn(prisma, key);
   const row = await prisma.channelDispatch.findUnique({
     where: keyed(key),
@@ -1006,18 +959,9 @@ async function reserveAmbientFinalIn(
   });
   if (row === null || row.replyClaimToken !== token) return 'claim_lost';
   if (row.finalKind !== null) return 'already';
-  // Only an ambient row is held to the ambient gates.
-  // An ambient reservation of a mention's row is a wiring fault; refusing
-  // it keeps the row unposted.
   if (row.source !== 'ambient') return 'claim_lost';
   const owner = row.ownerId ?? row.senderId;
   const since = new Date(now.getTime() - limits.windowMs);
-  // Slack's `event_time` is whole seconds; the message's own second counts
-  // as after it, so a post in that second keeps this reply silent. Here it
-  // meets reservation times on the database clock, so skew between the two
-  // clocks moves the line by the skew. Confirmed posts are also compared by
-  // their own Slack ts below, so only a post reserved within the skew and
-  // not yet confirmed could be missed.
   const after = row.channelEvent.eventTime;
   const thread = Prisma.sql`s."channel" = ${SLACK_CHANNEL}
     AND s."realm" = ${row.realm}

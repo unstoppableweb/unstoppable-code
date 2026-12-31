@@ -1,12 +1,3 @@
-// ---------------------------------------------------------------------------
-// Team activity feed service (CAN-373).
-//
-// Orchestrates the keyset key query and hydration into the wire DTOs. The
-// snapshot instant `asOf` is frozen on the first page and threaded through the
-// cursor so paging is duplicate-free and skip-free even as new telemetry syncs
-// arrive mid-pagination.
-// ---------------------------------------------------------------------------
-
 import type {
   FeedItem,
   FeedItemPermalinkResponse,
@@ -87,7 +78,6 @@ export async function getTeamActivityFeed(
     }
   }
 
-  // First page (no cursor, or malformed) freezes asOf = now().
   const asOf = decoded ? new Date(decoded.asOf) : new Date();
   const keyCursor = decoded
     ? {
@@ -129,10 +119,6 @@ function keyToCursor(asOf: Date, key: FeedKeyRow): FeedCursorPayload {
   };
 }
 
-// ===========================================================================
-// Stable-id parsing for permalinks.
-// ===========================================================================
-
 interface ParsedStableId {
   itemType: FeedItemType;
   externalId?: string;
@@ -153,14 +139,6 @@ const ID_PREFIX_TO_TYPE: Record<string, FeedItemType> = {
   run_failed: 'run_failed',
 };
 
-/**
- * A freshly-loaded (hard-navigation / SSR) permalink can deliver the route
- * segment still percent-encoded (`session%3Auuid%3Achat-...`) instead of the
- * decoded `session:uuid:chat-...`. The literal-colon checks below then fail and
- * the permalink 404s. Decode defensively until a literal colon appears (the
- * prefix delimiter is always a real colon once decoded), but stop as soon as one
- * is present so a clientChatId that legitimately contains `%` is never mangled.
- */
 function decodeStableId(raw: string): string {
   let current = raw;
   for (let i = 0; i < 3; i++) {
@@ -174,8 +152,6 @@ function decodeStableId(raw: string): string {
       }
       current = decoded;
     } catch {
-      // Malformed percent-encoding: hand back what we have and let the parser
-      // reject it.
       return current;
     }
   }
@@ -184,9 +160,6 @@ function decodeStableId(raw: string): string {
 
 function parseStableId(rawStableId: string): ParsedStableId | null {
   const stableId = decodeStableId(rawStableId);
-  // session ids: `session:{worktreeExternalId}:{clientChatId}` — the worktree
-  // external id is a UUID (no colons) and clientChatId may itself contain
-  // colons, so split on the first colon after the prefix.
   if (stableId.startsWith('session:')) {
     const rest = stableId.slice('session:'.length);
     const firstColon = rest.indexOf(':');
@@ -236,7 +209,6 @@ export async function getFeedItemPermalink(
   const before = clampLimit(options.before, WINDOW_DEFAULT, WINDOW_MAX);
   const after = clampLimit(options.after, WINDOW_DEFAULT, WINDOW_MAX);
 
-  // Freeze asOf for the whole permalink response so the window is consistent.
   const asOf = new Date();
 
   const window = await queryFeedWindow(scope, asOf, anchor.key, before, after);
@@ -273,10 +245,6 @@ export async function getFeedItemPermalink(
   };
 }
 
-// ===========================================================================
-// Worktree summary history (append-on-change timeline under a feed card).
-// ===========================================================================
-
 const SUMMARY_HISTORY_DEFAULT_LIMIT = 5;
 const SUMMARY_HISTORY_MAX_LIMIT = 100;
 
@@ -298,7 +266,6 @@ function decodeSummaryHistoryCursor(raw: string): SummaryHistoryCursor | null {
   try {
     decoded = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
   } catch {
-    // Malformed cursor → treat as no cursor.
     return null;
   }
   if (!isRecord(decoded)) {
@@ -317,13 +284,6 @@ function decodeSummaryHistoryCursor(raw: string): SummaryHistoryCursor | null {
   return null;
 }
 
-/**
- * Page a worktree's summary-snapshot history, newest-first. The feed item id is
- * `worktree_updated:<worktreeExternalId>`; the parent worktree is resolved under
- * `buildOwnerScopeFilter(scope)` so ACL is enforced at the parent (returns null
- * when the worktree is out of scope or unknown). Keyset-paged on
- * `(generatedAt, id)` so paging is duplicate-free as new snapshots sync in.
- */
 export async function getWorktreeSummaryHistory(
   scope: TelemetryRollupScope,
   stableId: string,
@@ -397,16 +357,6 @@ export async function getWorktreeSummaryHistory(
   return { entries, nextCursor };
 }
 
-// ===========================================================================
-// Member-filter resolution.
-// ===========================================================================
-
-/**
- * Resolve a member's external id (UUID) to its internal `User.id` for the feed
- * member filter. Returns null when the value is not a UUID or no user matches,
- * so the route can ignore an unresolvable filter rather than narrowing to a
- * non-existent actor.
- */
 export async function resolveActorInternalId(
   externalId: string,
 ): Promise<number | null> {

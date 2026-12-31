@@ -21,30 +21,19 @@ export {
 
 const DEFAULT_MAX_LIKES = 200;
 
-/** Candidate search logs examined per negative-mining run. */
 export const NEGATIVE_MINE_MAX_LOGS_PER_RUN = 25;
 
 export interface DeriveFeedbackEvalPairsOptions {
   signal?: AbortSignal;
-  /** Newest like-feedback rows considered per run. */
   maxLikes?: number;
 }
 
 export interface SyncFeedbackEvalPairsResult {
   derived: number;
   created: number;
-  /** Existing rows whose expectedFactIds were widened by newer likes. */
   updated: number;
 }
 
-/**
- * A derived pair plus the provenance persistence needs: the originating
- * user (erasure cascade + encryption AAD scope), the source log's keyed
- * query hash (stable dedupe identity — the stored query text is encrypted
- * with a random per-row salt, so plaintext equality cannot dedupe it), and
- * the source log's createdAt (the worker anchors the retention TTL on it so
- * the derived copy never outlives the source search's own window).
- */
 export interface DerivedFeedbackEvalPair extends MemoryEvalPairInput {
   sourceUserId: number;
   queryHash: string;
@@ -74,8 +63,6 @@ function decryptQueryText(
       `memory-search-log:v1:${organizationId}:${log.userId}`,
     );
   } catch (error) {
-    // A rotated-away key version or tampered row: skip the pair rather than
-    // failing the whole mining run.
     logger.warn('Skipping feedback eval pair: query decryption failed', {
       organizationId,
       error,
@@ -84,24 +71,6 @@ function decryptQueryText(
   }
 }
 
-/**
- * Turn "like" feedback into labeled retrieval pairs: pair the liked facts
- * with the decrypted query text of the search that injected them. Rows
- * carrying the exact `searchLogId` link (recorded at feedback time,
- * CAN-1812) join that log directly; older rows with a null link fall back to
- * the most recent same-user search (at or before the feedback) whose
- * injection included the fact. Dislikes are deliberately not represented
- * here — they feed suppression and the negative miner instead.
- *
- * Likes are aggregated per originating search (queryHash) BEFORE pairs are
- * built: ONE pair per query whose expectedFactIds is the union of every
- * liked fact attributed to that search. Calibration scores an observation
- * useful only when the TOP injected fact is in its expected set, so
- * splitting a multi-like search into sibling single-fact rows would let at
- * most one sibling ever count as useful and structurally depress precision
- * at every tau — the same one-observation-per-query invariant the near-miss
- * miner keeps for `feedback_judge` rows.
- */
 export async function deriveFeedbackEvalPairs(
   organizationId: number,
   options: DeriveFeedbackEvalPairsOptions = {},
@@ -121,22 +90,12 @@ export async function deriveFeedbackEvalPairs(
     },
   });
 
-  // queryHash is stable per (query, key version), so it groups likes born
-  // from the same search — and dedupes repeat likes of the same fact —
-  // without decrypting first.
   const groups = new Map<
     string,
     { pair: DerivedFeedbackEvalPair; factIds: Set<string> }
   >();
   for (const like of likes) {
     signal?.throwIfAborted();
-    // The exact join re-checks everything the fallback heuristic proves:
-    // same org (defense in depth — recordFactFeedback only links same-org
-    // logs, but a mismatched row must not leak another org's query text),
-    // same user, and the liked fact actually among the log's injected facts.
-    // Without the user+fact constraints, a member could pair an arbitrary
-    // same-org search log id with an arbitrary fact id at feedback time and
-    // mint a false calibration observation.
     const log =
       like.searchLogId !== null
         ? await prisma.memorySearchLog.findFirst({
@@ -184,24 +143,6 @@ export async function deriveFeedbackEvalPairs(
   return [...groups.values()].map((group) => group.pair);
 }
 
-/**
- * Persist derived pairs into memory_eval_pairs, one row per originating
- * search: dedupe/idempotence keys on the queryHash marker in sourceNote —
- * never on expectedFactIds equality, which would mint a sibling row every
- * time a later like widened the derived set. Append-only like the feedback
- * source, with ONE deliberate exception: when the query's existing row holds
- * a subset of the freshly derived fact ids (an earlier run saw only the
- * first like), the row's expectedFactIds is widened in place to the union
- * instead of inserting a sibling — derived rows are regeneratable mining
- * artifacts, sibling rows would violate the one-observation-per-query
- * invariant calibration depends on, and the sourceNote marker stays stable
- * across the update. Stored rows keep the search-log protections: query text
- * is envelope-encrypted under the eval-pair AAD, the originating user is
- * recorded for the erasure cascade, and the worker sweeps derived rows on
- * the search-log TTL anchored to the SOURCE log's createdAt (recorded as
- * sourceLogCreatedAt), so a copy minted from an old log never outlives the
- * source search's own window.
- */
 export async function syncFeedbackEvalPairs(
   organizationId: number,
   options: DeriveFeedbackEvalPairsOptions = {},
@@ -214,9 +155,6 @@ export async function syncFeedbackEvalPairs(
   let updated = 0;
   for (const pair of pairs) {
     signal?.throwIfAborted();
-    // Dedupe by the keyed query hash marker, never by stored query text:
-    // encryption salts every envelope, so equal queries produce different
-    // ciphertexts and only the hash is a stable identity.
     signal?.throwIfAborted();
     const existing = await prisma.memoryEvalPair.findFirst({
       where: {
@@ -227,9 +165,6 @@ export async function syncFeedbackEvalPairs(
       select: { id: true, expectedFactIds: true },
     });
     if (existing !== null) {
-      // Widen in place, never insert a sibling: the union keeps the existing
-      // ids' order and appends newly liked facts. When nothing new was
-      // derived the row is left untouched.
       const known = new Set(existing.expectedFactIds);
       const missing = pair.expectedFactIds.filter((id) => !known.has(id));
       if (missing.length === 0) continue;
@@ -246,8 +181,6 @@ export async function syncFeedbackEvalPairs(
       organizationId,
       pair.sourceUserId,
     );
-    // organizationId scopes the pair so evaluator reads for one org never
-    // see another org's queries/fact ids (curated global slices stay null).
     signal?.throwIfAborted();
     await prisma.memoryEvalPair.create({
       data: {
@@ -304,9 +237,7 @@ function negativeRejectedSourceNote(queryHash: string): string {
 
 export interface MineNegativeEvalPairsOptions {
   signal?: AbortSignal;
-  /** Candidate search logs examined per run. */
   maxLogs?: number;
-  /** Injected for tests; defaults to the shared AI Gateway JSON client. */
   llm?: LlmJson;
 }
 
@@ -314,23 +245,9 @@ export interface MineNegativeEvalPairsResult {
   scanned: number;
   judged: number;
   created: number;
-  /** Judge-rejected candidates marked processed without creating a pair. */
   rejected: number;
 }
 
-/**
- * Mine `feedback_negative` pairs (empty expectedFactIds = retrieval should
- * stay silent) from searches whose gate opened but whose EVERY injected fact
- * now carries net-negative latest-vote feedback. Each candidate is verified
- * by the LLM judge before insert so a query is only labeled negative when
- * nothing relevant should have fired. Idempotent: EVERY judged outcome
- * writes a queryHash-tagged row — a `feedback_negative` pair when the judge
- * confirms silence, a text-free `feedback_negative_rejected` marker when it
- * finds a relevant fact — so a candidate is decrypted and judged (a paid LLM
- * call) at most once. Mirroring mineNearMissEvalPairs, processed hashes are
- * excluded in SQL BEFORE the LIMIT so a fully processed newest window never
- * fills the per-run cap and starves older eligible logs.
- */
 export async function mineNegativeEvalPairs(
   organizationId: number,
   options: MineNegativeEvalPairsOptions = {},
@@ -341,13 +258,6 @@ export async function mineNegativeEvalPairs(
   const llm = options.llm ?? new GatewayLlmJson();
   signal?.throwIfAborted();
   const config = await getMemoryConfig(organizationId);
-  // Latest rated row per (fact, user) — the same effective-vote semantics as
-  // PrismaMemoryStore.listSuppressedFactIds — then net dislikes per fact.
-  // A log qualifies only when every injected fact is net-negative (>= 1).
-  // Already-judged query hashes (created pairs AND rejected markers) are
-  // excluded BEFORE the LIMIT, mirroring mineNearMissEvalPairs: a fully
-  // processed newest window must not repeatedly fill the cap and starve
-  // older eligible logs that have never been judged.
   signal?.throwIfAborted();
   const rows = await prisma.$queryRaw<NegativeCandidateLogRow[]>`
     WITH latest_vote AS (
@@ -398,10 +308,6 @@ export async function mineNegativeEvalPairs(
     signal?.throwIfAborted();
     if (seenHashes.has(row.query_hash)) continue;
     seenHashes.add(row.query_hash);
-    // The SQL above already excludes processed hashes (created pairs and
-    // rejected markers alike); this re-check guards the window between
-    // enumeration and judging against a concurrent pass mining the same
-    // query, mirroring mineNearMissEvalPairs.
     signal?.throwIfAborted();
     const alreadyMined = await prisma.memoryEvalPair.findFirst({
       where: {
@@ -441,12 +347,6 @@ export async function mineNegativeEvalPairs(
     signal?.throwIfAborted();
     result.judged += 1;
     if (verdict.value.anyRelevant) {
-      // Judge-rejected candidate: some injected fact WAS relevant, so no
-      // negative pair exists — but the verdict must still be recorded or the
-      // next pass would re-decrypt and re-judge the same log forever. The
-      // marker row stores no query text (empty, queryKeyVersion null), only
-      // the queryHash tag the SQL exclusion matches; provenance mirrors real
-      // pairs so erasure cascade and the source-anchored sweep apply.
       signal?.throwIfAborted();
       await prisma.memoryEvalPair.create({
         data: {

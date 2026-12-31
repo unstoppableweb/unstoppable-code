@@ -40,12 +40,6 @@ function skillRefKey(sourceId: string, skillName: string): string {
   return `${sourceId}\u0000${skillName}`;
 }
 
-/**
- * The preferred (pre-sanitization) direct-skill name the bundle producer
- * would use for a catalog skill: the stored parse-derived `name` for custom
- * skills, the stable `key` for curated skills (the catalog carries the key as
- * `skillName` and the display name as `name`).
- */
 function preferredSkillName(skill: RemoteControlPluginCatalogSkill): string {
   return skill.sourceId === CLOUD_CURATED_SKILL_SOURCE_ID
     ? skill.skillName
@@ -136,14 +130,10 @@ async function selectedPluginHarness(
       signal,
     ).catch(() => null),
     settleBeforeAbort(
-      getCoreFacade()
-        // Core applies `limit` to the newest transcript tail and returns that
-        // tail oldest-to-newest, so the reverse scan below finds the latest
-        // answer while bounding both response size and work.
-        .listMessages(chat.accountId, chat.coreAgentSessionId, {
-          limit: MODEL_TRANSCRIPT_TAIL_LIMIT,
-          signal,
-        }),
+      getCoreFacade().listMessages(chat.accountId, chat.coreAgentSessionId, {
+        limit: MODEL_TRANSCRIPT_TAIL_LIMIT,
+        signal,
+      }),
       signal,
     ).catch(() => null),
   ]).finally(() => clearTimeout(timeout));
@@ -158,10 +148,6 @@ async function selectedPluginHarness(
       }
     }
   }
-  // The persisted picker selection is authoritative for the next turn. When
-  // it is absent, Core's last answered turn pins an established session before
-  // the current catalog default. If no catalog model identifies the execution
-  // mode, callers omit plugin rows rather than guessing invocation syntax.
   return (
     resolveCapabilityHarness({
       models: catalog.models,
@@ -314,12 +300,6 @@ function persistedPluginInvocableInventory(
   };
 }
 
-/**
- * Read member metadata from the immutable inventory revision pinned by the
- * effective bundle. The live curated-plugin row and capability blobs are
- * deliberately not consulted: either may already describe another revision,
- * and request-time blob hydration/reprojection would make the menu mutable.
- */
 async function loadBundledPluginMembers(
   bundle: CapabilityBundleV1 | undefined,
   harness: AiGatewayHarness | undefined,
@@ -368,9 +348,6 @@ async function loadBundledPluginMembers(
     const inventory = inventoriesByRevision.get(source.revisionHash);
     if (inventory === undefined) continue;
     for (const skill of inventory.skills) {
-      // Hidden plugin skills still MATERIALIZE in the codex projection and
-      // win first-claim name collisions at runtime, so they must claim names
-      // during inventory reconciliation even though they never emit rows.
       members.push({
         selection: source.selection,
         kind: 'skill',
@@ -390,9 +367,6 @@ async function loadBundledPluginMembers(
           inventory.codexGeneratedSkillNames?.[`command:${command.name}`],
       });
     }
-    // Plugin agents materialize in the codex projection as explicit generated
-    // skills and claim their names at runtime, but are never invocable rows
-    // on any harness — they participate here as hidden claimers only.
     for (const agent of inventory.agents ?? []) {
       const codexName =
         inventory.codexGeneratedSkillNames?.[`agent:${agent.name}`];
@@ -434,11 +408,6 @@ function projectSelectedPluginInvocables(
 ): CapabilityInvocableInventoryRow[] {
   const members = [...sourceMembers];
   if (harness === 'codex') {
-    // The runner sorts codex plugin trees lexically by root before its
-    // first-claim collision handling; mirror that order so a name collision
-    // between plugins keeps the same winner the runner materializes.
-    // localeCompare, not relational ordering: the runner sorts tree roots
-    // with localeCompare, and the two disagree on inputs like a-b vs a_b.
     members.sort((a, b) => {
       const rootA = pluginTreeRoots(a.selection)?.codex ?? '';
       const rootB = pluginTreeRoots(b.selection)?.codex ?? '';
@@ -450,17 +419,10 @@ function projectSelectedPluginInvocables(
     const invocationName = harness === 'codex' ? member.codexName : member.name;
     if (invocationName === undefined) continue;
     if (harness === 'codex') {
-      // First-claim in runner order: a member (hidden or visible) claims its
-      // folded name at its sorted position; later same-named members are the
-      // runtime losers and must not be advertised. Hidden members claim
-      // without emitting a row.
       const claimKey = invocationName.toLowerCase();
       if (claimedCodexNames?.has(claimKey)) continue;
       claimedCodexNames?.add(claimKey);
       if (member.hidden === true) continue;
-      // INTERIM(REG-2874): agentic-core REG-2873/REG-2874 flattens Codex
-      // plugin trees into bare skills. Restore `$plugin:member` when the runner
-      // preserves plugin trees and their namespace.
       rows.push({
         name: invocationName,
         pluginName: member.selection.pluginName,
@@ -567,16 +529,6 @@ function codexAdvertisedName(
   return row.insertText.slice(1, -1);
 }
 
-/**
- * Suppresses non-materialized preview rows that collide with a claimed
- * materialized name. Promoted rows are already deduplicated inline in
- * first-claim runner order (direct skills first, then plugin members by
- * lexical tree root), so only the availables are filtered here. Available
- * rows are hypothetical previews from a non-reserving allocator: two
- * unselected skills may legitimately preview to the same name and each would
- * materialize fine if enabled alone, so previews never suppress one another
- * (that would strip an enableRef the composer needs).
- */
 function filterCodexAvailables(
   availables: readonly CapabilityInvocableInventoryRow[],
   claimedCodexNames: ReadonlySet<string>,
@@ -602,14 +554,6 @@ function pluginRefKey(marketplaceId: string, pluginName: string): string {
   return `${marketplaceId}\u0000${pluginName}`;
 }
 
-/**
- * Keys of catalog skills persisted as NOT user-invocable. Reads only the
- * `userInvocable` flag column stamped at skill save/import time (REG-2832) —
- * never raw documents. The ids are taken from the already visibility-filtered
- * catalog, and the result only ever HIDES rows, so no extra scoping clauses
- * are needed. Rows predating the flag (NULL) count as invocable, matching the
- * frontmatter default for an absent flag.
- */
 async function loadNonInvocableSkillKeys(
   skills: readonly RemoteControlPluginCatalogSkill[],
 ): Promise<Set<string>> {
@@ -748,17 +692,10 @@ function buildAvailableInventory(
     : availables;
 }
 
-/**
- * Build a cloud workspace's pre-chat slash inventory from its default
- * selections. Unlike the chat path there is no pinned bundle or transcript;
- * the current catalog supplies both available rows and the selected defaults,
- * while model resolution uses the requested model and current catalog default.
- */
 export async function buildWorkspaceInvocableInventory(
   selections: RemoteControlChatTabPluginSelections | null,
   user: CurrentCanopyApiUser,
   brandExternalId: string,
-  /** Internal owner organization id of the workspace (CAN-3458); null = Personal. */
   ownerOrganizationId: number | null,
   modelDefinitionId?: string,
   ownerUserId: number | null = null,
@@ -834,20 +771,12 @@ export async function buildWorkspaceInvocableInventory(
   ];
 }
 
-/**
- * Build the cloud chat's slash inventory. An ordinary pending bundle is
- * authoritative because Core applies it before processing the next message.
- * A pending original retained after degraded blob delivery is different: its
- * tree commands stay hidden until resynchronization succeeds, so inventory
- * projects the executable degraded active bundle in the meantime.
- */
 export async function buildInvocableInventory(
   chat: OwnedChat,
   user: CurrentCanopyApiUser,
   brandExternalId: string,
   modelDefinitionId?: string,
 ): Promise<CapabilityInvocableInventoryRow[]> {
-  // The chat's workspace owner (CAN-3458); absent reads as Personal.
   const catalogResponse = await buildCapabilityCatalog(user, brandExternalId, {
     ownerOrganizationId: chat.workspaceOwnerOrganizationId ?? null,
     ownerUserId: chat.userId,
@@ -873,11 +802,6 @@ export async function buildInvocableInventory(
   const bundle = storedBundle?.bundle;
 
   const promoted: CapabilityInvocableInventoryRow[] = [];
-  // First-claim mirror of the runner: direct skills claim their RAW names
-  // first — including hidden and fail-closed-excluded ones — then plugin
-  // members claim in lexical tree-root order (inside
-  // loadSelectedPluginInvocables). A later claimer of a taken name is the
-  // runtime loser and must not be advertised; hidden claimers never emit rows.
   const claimedCodexNames = new Set<string>();
   for (const skill of bundle?.skills ?? []) {
     if (harness === 'codex') {
@@ -885,8 +809,6 @@ export async function buildInvocableInventory(
       if (claimedCodexNames.has(claimKey)) continue;
       claimedCodexNames.add(claimKey);
     }
-    // Bundle skills carry their full SKILL.md as `content`, so the promoted
-    // filter reads the flag from data already in hand — no document fetch.
     if (!isRawSkillUserInvocable(skill.content)) continue;
     promoted.push({
       name: skill.name,
@@ -909,10 +831,6 @@ export async function buildInvocableInventory(
       skill,
     ]),
   );
-  // Claim the selected names once, in provenance order, then preview each
-  // available row against that same set — the exact name the producer would
-  // assign if the row alone were appended to the selections. `preview` never
-  // reserves, so rows do not perturb each other's previews.
   const allocator = createCapabilitySkillNameAllocator();
   for (const ref of selectedRefs) {
     const catalogSkill = catalogByKey.get(

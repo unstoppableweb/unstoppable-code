@@ -1,17 +1,3 @@
-// ---------------------------------------------------------------------------
-// Ordered refreshes of a cloud worktree's Changed files lists (REG-3024).
-//
-// Every refresh reads the uncommitted and committed scopes in parallel and
-// publishes one `RemoteControlChangedFiles` for the worktree. Refreshes overlap
-// (panel open, turn completion, push), so each worktree keeps a request
-// sequence: only the newest refresh started for a worktree may publish, and an
-// older answer arriving late is dropped. Nothing is published for a worktree
-// that was forgotten, or after the loader is disposed.
-//
-// Over the web core (CAN-6093) the reads carry no sandbox generation, so a
-// pair whose repositories disagree on HEAD is the split that is read again.
-// ---------------------------------------------------------------------------
-
 import type { CloudSessionGitChanges } from '@canopy/protocol/cloud-session';
 import type { RemoteControlChangedFiles } from '@canopy/protocol/remote-control/shell';
 import {
@@ -25,7 +11,6 @@ import {
 export interface CloudWorktreeChangesTarget {
   readonly workspaceLocalId: string;
   readonly worktreeLocalId: string;
-  /** The external id of the worktree chat whose session reads the sandbox. */
   readonly chatId: string;
 }
 
@@ -35,11 +20,9 @@ export interface CloudWorktreeChangesLoaderDeps {
     worktreeLocalId: string,
     value: RemoteControlChangedFiles,
   ) => void;
-  /** The lists last published for the worktree, if any. */
   readonly read: (
     worktreeLocalId: string,
   ) => RemoteControlChangedFiles | undefined;
-  /** The worktree on the web core, when its reads go there; null: the routes. */
   readonly webCore?: (
     target: CloudWorktreeChangesTarget,
   ) => CloudGitWebCoreTarget | null;
@@ -47,9 +30,7 @@ export interface CloudWorktreeChangesLoaderDeps {
 
 export interface CloudWorktreeChangesLoader {
   refresh(target: CloudWorktreeChangesTarget): Promise<void>;
-  /** Whether this worktree's changes were published in this session. */
   loaded(worktreeLocalId: string): boolean;
-  /** Drops the worktree: in-flight refreshes for it publish nothing. */
   forget(worktreeLocalId: string): void;
   dispose(): void;
 }
@@ -65,18 +46,12 @@ function generationOf(
   return read.kind === 'ok' ? read.value.generation : null;
 }
 
-/**
- * Whether the two scopes were provably sampled on different sandbox
- * generations (a stop or restart between them). An unknown generation never
- * counts as a disagreement.
- */
 function generationsDisagree([uncommitted, committed]: ScopePair): boolean {
   const left = generationOf(uncommitted);
   const right = generationOf(committed);
   return left !== null && right !== null && left !== right;
 }
 
-/** Whether a repository read in both scopes was sampled at two heads. */
 function headsDisagree([uncommitted, committed]: ScopePair): boolean {
   if (uncommitted.kind !== 'ok' || committed.kind !== 'ok') return false;
   const heads = new Map<string, string>();
@@ -126,8 +101,6 @@ export function createCloudWorktreeChangesLoader(
         const core = deps.webCore?.(target) ?? null;
         const split = core === null ? generationsDisagree : headsDisagree;
         let pair = await readPair(target.chatId, core);
-        // One re-read when a stop or restart split the pair; a second split
-        // is applied as is and the next trigger corrects it.
         if (current() && split(pair)) {
           pair = await readPair(target.chatId, core);
         }

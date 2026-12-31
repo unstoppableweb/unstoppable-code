@@ -40,40 +40,18 @@ import { recordSurfacedError } from '@canopy/ui-shared/lib';
 
 export type TeamPanelStatus = 'loading' | 'ready' | 'error';
 
-/** What the page needs to decide whether to show its "New organization". */
 export interface TeamPanelState {
   readonly status: TeamPanelStatus;
   readonly hasOrgs: boolean;
 }
 
 export interface TeamPanelProps {
-  /**
-   * Memberships a server already read (`organization.list` page data). With
-   * {@link initialInvitations} the panel renders them at once instead of
-   * reading on mount; either absent means "read through the table".
-   */
   readonly initialOrganizations?: OrganizationSummary[];
   readonly initialInvitations?: IncomingTeamInvitation[];
-  /**
-   * Starts creating an organization from the empty state's call to action.
-   * The page owns the create dialog, so the header action and the empty
-   * state open the same one.
-   */
   readonly onCreate: () => void;
-  /**
-   * Reports the load status and whether any organization is listed whenever
-   * either changes. Pass a stable callback.
-   */
   readonly onStateChange?: (state: TeamPanelState) => void;
 }
 
-/**
- * The Organizations list body: pending invitations, then the memberships.
- * With no organizations it is a call to action to create one; with one or
- * more it lists each org (name, your role, member + sub-team counts) and
- * links to `/organization/[orgId]` for management. The page owns the header,
- * its "New organization" action and the create dialog.
- */
 export function TeamPanel({
   initialOrganizations,
   initialInvitations,
@@ -85,11 +63,7 @@ export function TeamPanel({
   const { blockClassName } = useSettingsPrivacy();
   const errorCopy = useSettingsErrorCopy('settings.organizations');
   const followMembershipChange = useMembershipChangeFollowUp();
-  // Opening or joining an organization selects it in the app's sidebar too,
-  // so leaving settings lands in that organization.
   const { selectOrganization } = useSettingsWorkspaceContext();
-  // Fixed at mount: a server-prefilled panel never reads on mount, and later
-  // changes (accept, decline) refresh through the table.
   const [prefilled] = useState(
     initialOrganizations !== undefined && initialInvitations !== undefined,
   );
@@ -102,19 +76,12 @@ export function TeamPanel({
   const [invitations, setInvitations] = useState<IncomingTeamInvitation[]>(
     initialInvitations ?? [],
   );
-  // A failed list load offers Retry; a failed accept or decline does not.
   const [loadError, setLoadError] = useState<SettingsFailure | null>(null);
   const [actionError, setActionError] = useState<SettingsFailure | null>(null);
   const [respondingId, setRespondingId] = useState<string | null>(null);
-  // Declining is irreversible, so it confirms via the shared ConfirmDialog.
   const [pendingDecline, setPendingDecline] =
     useState<IncomingTeamInvitation | null>(null);
 
-  // Generation of the latest refresh; bumped by each refresh and invalidated
-  // on unmount and when the client changes. A refresh a pending response
-  // starts after unmount bumps it again and so matches its own generation,
-  // which is why the lifetime flag is separate: live between this client's
-  // mount and its cleanup.
   const refreshGenerationRef = useRef(0);
   const mountedRef = useRef(false);
   useEffect(() => {
@@ -125,26 +92,18 @@ export function TeamPanel({
     };
   }, [client]);
 
-  /** Re-reads the lists; resolves the memberships, or `null` on failure. */
   const refresh = useCallback(async (): Promise<
     OrganizationSummary[] | null
   > => {
-    // A newer refresh, an unmount or a client change supersedes this read.
     refreshGenerationRef.current += 1;
     const generation = refreshGenerationRef.current;
     try {
-      // A refresh after a loaded list keeps the list on screen; only a panel
-      // with nothing to show yet goes back to its skeleton.
       setStatus((current) => (current === 'ready' ? current : 'loading'));
       setLoadError(null);
-      // Invitations are supplementary; a load failure there should not block
-      // the org list, so it resolves to an empty list instead of throwing.
       const loadInvitations = async (): Promise<IncomingTeamInvitation[]> => {
         try {
           return await listIncomingInvitations(client);
         } catch (error: unknown) {
-          // Nothing shows, so this records with no surface. A superseded or
-          // unmounted read is discarded, so its failure is not recorded.
           if (
             mountedRef.current &&
             refreshGenerationRef.current === generation
@@ -182,13 +141,8 @@ export function TeamPanel({
         setRespondingId(invite.id);
         setActionError(null);
         await respondToInvitation(client, invite.id, action);
-        // Accepting adds a membership, so the host's organization switcher
-        // re-reads too; declining changes only this list.
         if (action === 'accept') followMembershipChange();
-        // Refresh so the team appears (accept) or the card clears (decline).
         const listed = await refresh();
-        // The invitation's organization id when the server sends one,
-        // otherwise the one same-named membership the refresh added.
         const match =
           action === 'accept' && listed !== null
             ? resolveJoinedOrganization({
@@ -238,8 +192,6 @@ export function TeamPanel({
     onStateChange?.({ status, hasOrgs });
   }, [onStateChange, status, hasOrgs]);
 
-  // No card of its own: the page header sits directly above, and the rows
-  // keep their own borders.
   return (
     <section className="flex flex-col gap-6" data-testid="team-panel">
       <ErrorBanner
@@ -258,8 +210,6 @@ export function TeamPanel({
 
       {status === 'ready' && invitations.length > 0 && (
         <div className="flex flex-col gap-3" data-testid="team-invitations">
-          {/* The rows' Accept and Decline say what to do, so the heading
-              needs no explanation under it. */}
           <Heading level={2} variant="title">
             Pending invitations
           </Heading>
@@ -284,8 +234,6 @@ export function TeamPanel({
                         <p className="truncate text-s font-medium fg-primary">
                           {invite.organizationName}
                         </p>
-                        {/* One quiet line: the heading above already says
-                            these are invitations. */}
                         <p className="truncate text-xs fg-secondary">
                           {[
                             ROLE_LABEL[invite.role],

@@ -1,7 +1,3 @@
-// Starts the memory worker when it can run. The worker needs a model gateway
-// key that a default install doesn't have; without it this exits 0, so the
-// Compose service (restart: on-failure) stays stopped instead of restarting.
-// Node built-ins only.
 import { existsSync } from 'node:fs';
 
 import { DEFAULT_SECRET_FILES_DIR, loadSecretFiles } from './database-url.mjs';
@@ -20,8 +16,6 @@ if (!process.env[KEY_SETTING]?.trim()) {
   process.exit(0);
 }
 
-// The image keeps worker bundles in /app/dist; a source checkout keeps them
-// in apps/web/dist.
 const candidates = [
   new URL('../../../dist/memory-worker.js', import.meta.url),
   new URL('../dist/memory-worker.js', import.meta.url),

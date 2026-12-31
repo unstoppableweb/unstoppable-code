@@ -65,12 +65,6 @@ export interface RemoteControlMcpConnectionEditDialogProps {
   onSaved: (connection: AccountMcpConnection) => void;
 }
 
-/**
- * Edits one account MCP connection in place (REG-3015). Custom connections
- * can change their name, server URL, headers and access token; curated ones
- * only their access token. Stored header values and the full URL never come
- * back from the cloud, so those fields start empty and replace what is stored.
- */
 export function RemoteControlMcpConnectionEditDialog(
   props: RemoteControlMcpConnectionEditDialogProps,
 ): JSX.Element | null {

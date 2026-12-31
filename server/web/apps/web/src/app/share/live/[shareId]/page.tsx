@@ -29,19 +29,11 @@ export async function generateMetadata({
       `${LIVE_COLLABORATION_JOIN_PATH_PREFIX}/${encodeURIComponent(shareId)}`,
       origin,
     ),
-    // A personal invitation link: never for a search index.
     index: false,
     follow: false,
   });
 }
 
-/**
- * Where the live collaboration invite email's Join lands (CAN-10741): it
- * hands the share to the desktop app, which opens it only when the signed-in
- * person's own "Collaborating with you" list holds it. The page reads
- * nothing about the share, so it says nothing about whether an id names one,
- * and it needs no web session: the person may be signed in only on desktop.
- */
 export default async function JoinLiveCollaborationPage({
   params,
 }: JoinLiveCollaborationPageProps): Promise<JSX.Element> {

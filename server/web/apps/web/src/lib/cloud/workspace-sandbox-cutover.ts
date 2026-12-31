@@ -17,10 +17,6 @@ function sameProof(
   );
 }
 
-/** Operator-only selected-workspace cutover. It never moves or deletes files,
- * provider resources, snapshots or usage history. Core migration must finish
- * first; both live proofs are verified under the account before the local CAS.
- */
 export async function cutoverWorkspaceSandbox(
   receipt: unknown,
   options: { apply?: boolean; maintenanceConfirmed?: boolean } = {},

@@ -10,7 +10,6 @@ import { AccessEventsSkeleton } from './transcripts-skeleton';
 import { AccessEventRow } from './transcripts-views-parts';
 import { useLoadMoreSentinel, usePagedList } from './use-paged-list';
 
-/** Access history: who viewed, downloaded, exported or deleted what, newest first. */
 export function TranscriptAccessView({
   organizationId,
 }: {

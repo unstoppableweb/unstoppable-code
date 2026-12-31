@@ -69,8 +69,6 @@ export function RemoteControlSavedDeliverableViewer({
     file?: CloudDeliverableFile;
     error?: true;
   } | null>(null);
-  // A new connection or a refusal reads again, so a preview whose metadata or
-  // bytes failed while it was down recovers.
   const webCoreReadKey = useWebCoreReadKey(webCore);
   useEffect(() => {
     const controller = new AbortController();
@@ -92,12 +90,10 @@ export function RemoteControlSavedDeliverableViewer({
       active = false;
       controller.abort();
     };
-    // The immutable selection key owns this request, independent of tree refreshes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client, key, webCoreReadKey]);
   const file = state?.key === key ? state.file : undefined;
   const mediaType = file?.mediaType.split(';')[0].trim().toLowerCase() ?? '';
-  // Each metadata read answers a new file, so the bytes follow its re-read.
   const resolveBytes = useCallback(
     (input: RemoteControlFileReadPayload, signal: AbortSignal) =>
       resolveCloudDocumentBytes(input, signal, file, { webCore }),
@@ -157,7 +153,15 @@ export function RemoteControlSavedDeliverableViewer({
       ) : (
         <FindableFileViewer
           findScope={{ key: request.relativePath, title: name }}
-          supportedDocumentKinds={['pdf', 'docx', 'xlsx', 'pptx', 'video']}
+          supportedDocumentKinds={[
+            'pdf',
+            'docx',
+            'xlsx',
+            'pptx',
+            'video',
+            'sqlite',
+            'archive',
+          ]}
           key={key}
           request={request}
           revealLine={reveal}
@@ -166,8 +170,6 @@ export function RemoteControlSavedDeliverableViewer({
           resolveDocumentBytes={resolveBytes}
           renderRichDocument={renderRichDocument}
           renderImageDocument={renderImage}
-          // The panel's chrome row owns the filename; naming it again here
-          // would be the third of four copies this viewer used to stack up.
           renderPathBreadcrumb={() => null}
           unsupportedFileAction={unsupportedFileAction}
           previewByteBudget={1024 * 1024}

@@ -1,14 +1,5 @@
 import type { ReactElement } from 'react';
 
-/*
- * The home page's sunflower (`components/landing/home-sections/
- * open-sunflower.tsx`), as one still frame for the share card. That file
- * draws on a canvas in the browser; Satori has no canvas, so the same seats
- * are set here as SVG circles. The constants and the arithmetic are that
- * file's: change them there first, then here.
- */
-
-/** The golden angle, in radians. */
 const GOLDEN_ANGLE = 2.399963;
 const SPACING = 13;
 const FULL_REACH = 600;
@@ -17,7 +8,6 @@ const RISE = 0.3;
 const DROP = 16;
 const FOOT = 16;
 const INK_STEPS = 8;
-/** The frame the page shows when nothing moves. */
 const STILL_TIME = 2;
 const ACCENT_EVERY = 100;
 const ACCENT_FULL = 0.8;
@@ -26,17 +16,10 @@ function isAccent(index: number): boolean {
   return (Math.imul(index, 2654435761) >>> 8) % ACCENT_EVERY === 0;
 }
 
-/** Two decimals: enough for a 1200px card, and a short, stable tree. */
 function round(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
-/**
- * The sunflower's cap turned a quarter, so its flat edge lies on the box's
- * right side and the round edge reaches left: `depth` wide and `span` tall.
- * The page draws the cap `span` wide and `depth` tall, hanging from the top;
- * here its x runs down the box and its depth runs right to left.
- */
 export function SocialImageSunflower({
   span,
   depth,
@@ -46,10 +29,8 @@ export function SocialImageSunflower({
   left,
   top,
 }: {
-  /** The cap's full width on the page, which sets the disc's size. */
   span: number;
   depth: number;
-  /** How much of the span the card shows, centred; the rest is cut off. */
   visibleSpan: number;
   ink: string;
   accent: string;
@@ -79,8 +60,6 @@ export function SocialImageSunflower({
     const cx = round(depth - across);
     const cy = round(along);
     if (isAccent(index)) {
-      // An accent seat takes the accent with the light and gives it back to
-      // the ink as the light leaves, as on the page.
       const light = 0.22 + 0.78 * wave;
       const share = Math.min(1, wave / ACCENT_FULL);
       dots.push(

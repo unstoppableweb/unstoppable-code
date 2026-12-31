@@ -21,11 +21,8 @@ import { Surface } from '@canopy/ui-shared/components';
 
 export interface McpServerReadDetailProps {
   statusSection?: ReactNode;
-  /** The management card, beneath Status. */
   managementSection?: ReactNode;
-  /** Credential-free portal projection. Raw MCP definitions are forbidden. */
   server: RemoteControlMcpServerDetail;
-  /** Host-owned label for app-managed HTTP auth. */
   appAuthHandlerLabel?: string;
   onConfigure?: () => void;
   onToggleConfig?: (configId: string, enabled: boolean) => void;
@@ -37,11 +34,6 @@ export interface McpServerReadDetailProps {
   >;
 }
 
-/**
- * The extra-headers part of a config's summary line, with its leading
- * separator. Account servers report presence only (names stay in the
- * cloud); with no presence reported, it makes no claim at all.
- */
 function extraHeadersSummary(
   server: RemoteControlMcpServerDetail,
   config: RemoteControlMcpServerDetail['configs'][number],
@@ -98,7 +90,6 @@ export function McpServerReadDetail({
         )}
       </div>
 
-      {/* Facts stay one list: Status, Health, Placement. */}
       <div className="flex flex-col gap-1 empty:hidden">
         {statusSection}
         {managementSection}
@@ -166,7 +157,6 @@ export function McpServerReadDetail({
   );
 }
 
-/** The fields of a server's definition the page may show: names, never values. */
 export type McpServerConfigurationSummary = Pick<
   RemoteControlMcpServerDetail,
   | 'type'
@@ -178,7 +168,6 @@ export type McpServerConfigurationSummary = Pick<
   | 'httpAuthHandler'
 >;
 
-/** Transport, Endpoint, Arguments, Headers, Auth handling and OAuth rows. */
 export function McpServerConfigurationFacts({
   server,
   appAuthHandlerLabel = 'App',
@@ -186,10 +175,6 @@ export function McpServerConfigurationFacts({
 }: {
   server: McpServerConfigurationSummary;
   appAuthHandlerLabel?: string;
-  /**
-   * Session replay keeps a placeholder for each user-configured value
-   * (endpoint, command, names, URLs); labels stay readable.
-   */
   replayValues?: boolean;
 }): JSX.Element {
   const endpoint = server.type === 'http' ? server.url : server.command;
@@ -276,7 +261,6 @@ export function McpServerConfigurationFacts({
   );
 }
 
-/** The server's configurations, each with its toggle or enabled state. */
 export function McpServerConfigList({
   server,
   statusShown,
@@ -284,10 +268,8 @@ export function McpServerConfigList({
   configToggleFeedback,
   replayValues = false,
 }: {
-  /** Session replay keeps a placeholder for each configuration's values. */
   replayValues?: boolean;
   server: RemoteControlMcpServerDetail;
-  /** The page shows a Status row, which owns enabling; no toggles then. */
   statusShown: boolean;
   onToggleConfig?: McpServerReadDetailProps['onToggleConfig'];
   configToggleFeedback?: McpServerReadDetailProps['configToggleFeedback'];
@@ -347,8 +329,6 @@ export function McpServerConfigList({
                         busy={feedback?.pending === true}
                         dataTestId="mcp-server-read-config-toggle"
                       />
-                      {/* The switch only marks itself busy, so the pending
-                        change is named in text the user can see. */}
                       {feedback?.pending === true && (
                         <span className="text-3xs fg-secondary">Saving…</span>
                       )}
@@ -383,10 +363,6 @@ export function McpServerConfigList({
   );
 }
 
-/**
- * New Customize's collapsed Configuration section: the definition's fields
- * and, when known, each configuration.
- */
 export function McpServerConfigurationSection({
   summary,
   appAuthHandlerLabel,

@@ -1,13 +1,3 @@
-// ---------------------------------------------------------------------------
-// The web server's side of a durable terminal's attach socket (Core REG-3104,
-// agentic-core docs/sandbox-terminal.md "Attach"): the in-sandbox daemon on
-// port 4100, reached with a short-lived write token that never leaves this
-// process. The daemon sends one JSON `attached` item, then binary frames (an
-// 8-byte big-endian offset, then the bytes), then, after the final output, a
-// separate JSON `exit` item and close 1000. A client writes binary input and
-// JSON `{"type":"resize","cols","rows"}`.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import type { CoreSessionTerminalAttach } from '@/lib/cloud/core-wire';
 
@@ -16,7 +6,6 @@ export type TerminalSocketEvent =
       readonly kind: 'output';
       readonly fromOffset: number;
       readonly data: Uint8Array;
-      /** Bytes before `fromOffset` that were asked for left the replay. */
       readonly truncatedBefore: boolean;
     }
   | {
@@ -26,38 +15,15 @@ export type TerminalSocketEvent =
       readonly offset: number;
     };
 
-/**
- * shortcut: output queued for a consumer that is not reading is dropped by
- * closing the socket past this many bytes, and the consumer reattaches from
- * its last offset; upgrade when the socket can pause its reads.
- */
 const MAX_QUEUED_BYTES = 4 * 1024 * 1024;
 
-/**
- * shortcut: a daemon still writing a frame past this after the close may
- * overlap the next write; it takes one frame progressing for over a minute.
- */
 const CLOSE_GRACE_MS = 5_000;
 
 export interface TerminalSocket {
-  /** Settles once the daemon accepted the attach; rejects if it never did. */
   readonly opened: Promise<void>;
-  /** The events in order, until the socket closes or `close` is called. */
   events(): AsyncGenerator<TerminalSocketEvent>;
-  /** Offset just past the last byte the terminal is known to have written. */
   readonly endOffset: number;
-  /**
-   * Sends input or a control message; false once the socket is not open or
-   * the terminal has exited.
-   */
   send(data: Uint8Array<ArrayBuffer> | string): boolean;
-  /**
-   * True once the daemon handled every frame sent so far: at once when the
-   * daemon does not acknowledge frames, and when the socket closes. False
-   * after `timeoutMs`: the socket is then closed, and this settles once the
-   * close completes (the daemon reads it only after the frame it is writing)
-   * or `CLOSE_GRACE_MS` later.
-   */
   handled(timeoutMs: number): Promise<boolean>;
   close(): void;
 }
@@ -78,7 +44,6 @@ export function openTerminalSocket(
   query: {
     readonly fromOffset: number;
     readonly maxReplayBytes?: number;
-    /** Asks the daemon to acknowledge each frame (CAN-6272). */
     readonly ack?: boolean;
   },
   WebSocketImpl: typeof WebSocket = WebSocket,
@@ -88,7 +53,6 @@ export function openTerminalSocket(
   if (query.maxReplayBytes !== undefined)
     url.searchParams.set('maxReplayBytes', String(query.maxReplayBytes));
   if (query.ack === true) url.searchParams.set('ack', '1');
-  // The token rides as the second subprotocol, never in the URL.
   const socket = new WebSocketImpl(url, [attach.protocol, attach.token]);
   socket.binaryType = 'arraybuffer';
 
@@ -96,10 +60,8 @@ export function openTerminalSocket(
   let queuedBytes = 0;
   let truncated = false;
   let closed = false;
-  // The daemon discards input after the exit, so none is sent then.
   let exited = false;
   let endOffset = 0;
-  // A daemon from before acks omits `acks`: its frames count as handled.
   let acks = false;
   let unacked = 0;
   const waiting: (() => void)[] = [];
@@ -119,7 +81,6 @@ export function openTerminalSocket(
     notify();
   };
 
-  // Open once the daemon reports the attachment, so `endOffset` is known.
   let attached: () => void = () => undefined;
   const opened = new Promise<void>((resolve, reject) => {
     attached = resolve;
@@ -129,7 +90,6 @@ export function openTerminalSocket(
       { once: true },
     );
   });
-  // Observed here, so an attach nobody awaits never rejects unhandled.
   opened.catch(() => {});
 
   socket.addEventListener('message', (event: MessageEvent<unknown>) => {
@@ -171,7 +131,6 @@ export function openTerminalSocket(
   });
   socket.addEventListener('close', () => {
     closed = true;
-    // Its frames were handled or never will be: nothing waits on them.
     settle();
     notify();
   });

@@ -44,18 +44,10 @@ export const POST = accountRoute(
 
     const { orgId } = await params;
 
-    // Authorization: only publish objects under this org's own logo prefix, so a
-    // body-supplied path cannot target another org's quarantined upload.
     if (!isOwnOrgLogoPath(body.filePath, orgId)) {
       return jsonError(403, ORG_LOGO_COMMIT_ERROR);
     }
 
-    // Verify the caller is an OWNER/ADMIN of this org BEFORE publishing. Path
-    // scoping above only ties the object to the URL orgId, not to the caller's
-    // role, so without this check any authenticated member holding a valid
-    // quarantined path could force moderateAndPublish to copy the object into the
-    // public bucket — setOrganizationLogo would later 403, but the image would
-    // already be public. Mirrors the upload-url route's gate.
     try {
       const membership = await requireMembership(authResult.user.id, orgId);
       if (!canEditOrg(membership.role)) {
@@ -69,8 +61,6 @@ export const POST = accountRoute(
     try {
       moderation = await moderateAndPublish(body.filePath);
     } catch (error) {
-      // Vision/GCS failures should surface as the contract JSON error, not a
-      // generic 500, so the client's error parsing stays consistent.
       logger.error('moderateAndPublish failed', { error });
       return jsonError(500, ORG_LOGO_COMMIT_ERROR);
     }

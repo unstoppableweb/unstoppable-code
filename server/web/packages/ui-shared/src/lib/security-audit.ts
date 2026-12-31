@@ -16,12 +16,6 @@ function isSkillRiskLevel(value: unknown): value is SkillRiskLevel {
   );
 }
 
-/**
- * Validate a plugin-level security audit before rendering it. Catalog rows
- * can be relayed from a desktop or an older server, so the wire type is a
- * promise the UI must not trust: anything but a known level with an optional
- * non-negative integer alert count reads as "no audit".
- */
 export function parseSecurityAudit(value: unknown): SkillRiskInfo | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return null;

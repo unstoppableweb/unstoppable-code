@@ -19,7 +19,6 @@ interface PageParams {
   params: Promise<{ username: string; artifactId: string }>;
 }
 
-/** One load per request, shared by the metadata and the page. */
 const loadPublicArtifact = cache(
   async (username: string, artifactId: string) => {
     const profile = await resolvePublicProfile(username);
@@ -45,12 +44,6 @@ export async function generateMetadata({
   return buildBrandMetadata({ brand, origin, title: detail.title });
 }
 
-/**
- * Public detail page for a published PLAN (markdown) or PIPELINE (YAML). RUN and
- * SKILL rows never resolve here (`getPublicArtifactDetail` returns null for
- * them; skill cards link straight to their `/share/skills/...` share URL), so every
- * miss is a fail-closed `notFound()`.
- */
 export default async function PublicArtifactDetailPage({
   params,
 }: PageParams): Promise<JSX.Element> {
@@ -77,10 +70,6 @@ export default async function PublicArtifactDetailPage({
           {detail.title}
         </h1>
         {detail.kind === 'plan' ? (
-          // Card background so the markdown reads as one document. A brand
-          // without a marketing surface also needs it to keep the text off
-          // the glyph backdrop (mirrors the pipeline branch's <pre> card
-          // below).
           <div className="pt-8 empty:hidden">
             <Surface variant="base" corner="16">
               <div className="p-6 sm:p-8">

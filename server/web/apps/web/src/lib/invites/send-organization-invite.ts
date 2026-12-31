@@ -22,11 +22,6 @@ import {
 } from './invite-email';
 type PublicInviteListItem = Omit<InviteListItem, 'invitedUserExists'>;
 
-/**
- * Keep service-only account-existence metadata behind the route boundary.
- * This is deliberately an allowlist so future internal fields do not become
- * public merely because a service object is spread into a response.
- */
 export function toPublicInvite(invite: InviteListItem): PublicInviteListItem {
   return {
     id: invite.id,
@@ -58,9 +53,7 @@ export interface SendOrganizationInviteOutcome {
 
 export interface SendOrganizationInviteOptions {
   request: NextRequest;
-  /** MCP receipt identity; omitted by browser and bearer route callers. */
   externalId?: string;
-  /** Settles an MCP receipt with the invitation's transaction. */
   onCommit?: CreateInviteOptions['onCommit'];
 }
 
@@ -96,9 +89,6 @@ export async function readOrganizationInviteStatus(
     },
   });
   if (!invite) return { status: 'not-found' };
-  // A synchronous billing rollback revokes a newly created invite. Read its
-  // durable terminal state so a lost refusal can reach explicit retry; a
-  // genuinely missing attempt remains ambiguous and never triggers a resend.
   if (invite.status === 'REVOKED' || invite.status === 'DECLINED')
     throw new TeamServiceError(
       409,
@@ -107,8 +97,6 @@ export async function readOrganizationInviteStatus(
         code: 'invite_refused',
       },
     );
-  // A seat-payment state left on an older invitation is ignored: seat charges
-  // were removed with subscription tiers.
   return {
     inviteId: invite.externalId,
     status:
@@ -121,7 +109,6 @@ export async function readOrganizationInviteStatus(
   };
 }
 
-/** Shared invitation and publication lifecycle for session and bearer callers. */
 export async function sendOrganizationInvite(
   user: { id: number; name: string },
   createInviteInput: CreateInviteInput,
@@ -134,10 +121,6 @@ export async function sendOrganizationInvite(
       ? null
       : resolveInviteEmailDeliveryOrigin(request);
 
-  // Membership first, so a non-member gets the membership layer's 404 before
-  // anything else. The manage-members role check stays inside
-  // `createInviteDetailed`, in the same transaction that inserts the row. An
-  // invitation no longer charges for a seat (subscription tiers were removed).
   if (organizationId !== undefined) {
     await requireMembership(user.id, organizationId);
   }
@@ -157,8 +140,6 @@ export async function sendOrganizationInvite(
   let emailQueued = organizationId === undefined ? undefined : false;
   const emailSuppressed =
     organizationId === undefined ? undefined : !emailSendAllowed;
-  // compat: kept on the wire for shipped clients; delivery is never deferred
-  // for a seat payment any more.
   const emailDeferred = organizationId === undefined ? undefined : false;
   if (
     organizationId !== undefined &&
@@ -166,8 +147,6 @@ export async function sendOrganizationInvite(
     typeof invite.invitedEmail === 'string'
   ) {
     try {
-      // Duplicate creation collapses onto the existing active invite. The
-      // service permits this recovery resend only after its cooldown.
       if (!created) {
         getRequestLog().info('invite_email_resend', {
           count: 1,
@@ -190,8 +169,6 @@ export async function sendOrganizationInvite(
         expiresAt: invite.expiresAt,
       });
     } catch (error) {
-      // Email is best-effort and must not turn a successful invite into a
-      // retryable 500 response.
       getRequestLog().warn('invite_email_send_failed', {
         inviteId: invite.id,
         organizationId,
@@ -226,8 +203,6 @@ export async function sendOrganizationInvite(
         });
       }
     } catch (error) {
-      // Pub/Sub already acknowledged the event. Leave the lease reclaimable
-      // and report the ambiguity; recovery is intentionally at-least-once.
       getRequestLog().warn('invite_email_publication_record_failed', {
         inviteId: invite.id,
         organizationId,
@@ -255,8 +230,6 @@ export async function sendOrganizationInvite(
         });
       }
     } catch (error) {
-      // The invitation remains valid and the copy link remains usable. A
-      // failed best-effort release must not turn that success into a 500.
       getRequestLog().warn('invite_email_reservation_restore_failed', {
         inviteId: invite.id,
         organizationId,

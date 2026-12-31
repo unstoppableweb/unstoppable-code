@@ -31,7 +31,6 @@ function useChatBackgroundWork(
   );
 }
 
-/** A clock that ticks only when the cap warning would change. */
 function useCapClock(
   chat: CloudChatBackgroundWork | null,
   now: () => number,
@@ -58,11 +57,6 @@ export interface CloudBackgroundWorkCapNoticeProps {
   readonly now?: () => number;
 }
 
-/**
- * The composer drawer's warning that a cloud chat's background work stops
- * soon for lack of user activity, with Keep running (CAN-5280, security B1).
- * Shows from Core's `warnAt` while the chat's Core reports the cap.
- */
 export function CloudBackgroundWorkCapNotice({
   chatId,
   store = cloudBackgroundWorkStore,

@@ -14,7 +14,6 @@ import {
 import { botSettingsFailureCopy } from './BotSettingsDialog';
 import { BOT_WORK_AT_ONCE_COPY } from './bots-copy';
 
-/** A Bot's Work at once (CAN-10100): 1, 2 or 3 tasks. */
 export type BotWorkAtOnceValue = 1 | 2 | 3;
 
 const CHOICES: readonly BotWorkAtOnceValue[] = [1, 2, 3];
@@ -28,20 +27,12 @@ const OPTIONS: readonly SettingsSelectOption<string>[] = CHOICES.map(
 );
 
 export interface BotWorkAtOnceSettingProps {
-  /** The stored value; null while it is read or when it couldn't be read. */
   readonly value: BotWorkAtOnceValue | null;
   readonly saving: boolean;
-  /** Why the last save failed; the stored value is read again. */
   readonly failure: BotsWriteFailureReason | null;
-  /** The stored value couldn't be read; Try again reads it again. */
   readonly loadFailed: boolean;
   readonly onRetry: () => void;
   readonly onChange: (value: BotWorkAtOnceValue) => void;
-  /**
-   * Scroll to the field and focus it once its value has loaded, again each
-   * time this number changes: settings opened from a held task's Change
-   * (CAN-10290).
-   */
   readonly focusRequest?: number;
 }
 
@@ -51,10 +42,6 @@ function failureCopy(reason: BotsWriteFailureReason): string {
     : botSettingsFailureCopy(reason);
 }
 
-/**
- * How many tasks a Bot works on at once. Main reads the saved value each
- * time the Bot starts a task; a lower value never stops running tasks.
- */
 export function BotWorkAtOnceSetting({
   value,
   saving,
@@ -80,7 +67,6 @@ export function BotWorkAtOnceSetting({
     field?.focus({ preventScroll: true });
   }, [focusRequest, ready, id]);
   if (value === null && !loadFailed) {
-    // The read is on its way: the field itself, measured with a sample value.
     return (
       <DelayedLoadingPlaceholder>
         <Skeleton

@@ -1,8 +1,3 @@
-/**
- * Error thrown by desktop OAuth / guest auth service flows. Extracted into its
- * own module so leaf services (e.g. `guest-auth-service`) can throw it without
- * importing `desktop-oauth-service`, which would create an import cycle.
- */
 export class DesktopOAuthServiceError extends Error {
   constructor(
     public readonly status: 400 | 403,

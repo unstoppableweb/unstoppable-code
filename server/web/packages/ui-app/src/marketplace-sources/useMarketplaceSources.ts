@@ -43,13 +43,10 @@ function operationsFor(
 }
 
 export interface MarketplaceSourcesAccess {
-  /** Null unless the capability and the client member are both present. */
   readonly client: MarketplaceSourcesClient | null;
-  /** True only when the install capability and `installPlugin` are both present. */
   readonly canInstall: boolean;
 }
 
-/** Default-deny gate: a missing capability or member never renders controls. */
 export function resolveMarketplaceSourcesAccess(
   client: Pick<CanopyClient, 'marketplaceSources'> & {
     readonly capabilities: Pick<
@@ -76,32 +73,22 @@ export function useMarketplaceSourcesAccess(): MarketplaceSourcesAccess {
 }
 
 export interface UseMarketplaceSourcesOptions {
-  /** Only fetch while a source surface is visible. */
   readonly enabled: boolean;
 }
 
 export interface UseMarketplaceSourcesResult {
   readonly sources: readonly MarketplaceSource[] | null;
   readonly lastRefreshedAt: string | null;
-  /** True while the first read is in flight and no rows exist yet. */
   readonly loading: boolean;
   readonly refreshing: boolean;
-  /** Last list read/refresh failure. Existing rows are kept alongside it. */
   readonly listError: string | null;
-  /** Latest unscoped refresh progress; never attributed to a row. */
   readonly listProgress: string | null;
   readonly operations: Readonly<Record<string, MarketplaceSourceOperation>>;
   readonly sourceErrors: Readonly<Record<string, string>>;
   readonly sourceWarnings: Readonly<Record<string, string>>;
   readonly sourceProgress: Readonly<Record<string, string>>;
-  /** Source id → plugin key currently installing. */
   readonly installingPlugins: Readonly<Record<string, string>>;
-  /** Keyed by {@link marketplaceSourcePluginErrorKey}. */
   readonly pluginErrors: Readonly<Record<string, string>>;
-  /**
-   * Source and plugin error messages the host already recorded, so the
-   * banners showing them record nothing.
-   */
   readonly recordedErrors: ReadonlySet<string>;
   readonly canInstall: boolean;
   readonly reload: () => Promise<void>;
@@ -163,11 +150,6 @@ function replacePlugin(
   };
 }
 
-/**
- * List/detail state for marketplace sources. Responses that started before a
- * newer read, a mutation, or a client change are discarded, so a slow read
- * cannot resurrect a removed row or overwrite a freshly installed plugin.
- */
 export function useMarketplaceSources(
   access: MarketplaceSourcesAccess,
   { enabled }: UseMarketplaceSourcesOptions,
@@ -195,8 +177,6 @@ export function useMarketplaceSources(
   const [sourceProgress, setSourceProgress] = useState<Record<string, string>>(
     {},
   );
-  // Rows showing list-refresh progress. The host reports completion only for
-  // the whole refresh, so these rows are cleared when the refresh ends.
   const refreshProgressIdsRef = useRef(new Set<string>());
   const clearRefreshProgress = useCallback(() => {
     const ids = refreshProgressIdsRef.current;
@@ -221,8 +201,6 @@ export function useMarketplaceSources(
     setRecordedErrors((prev) => new Set(prev).add(message));
   }, []);
 
-  // Every read start bumps `readSeqRef`; every applied mutation and client
-  // change bumps `dataRevisionRef`. A read applies only if neither moved.
   const uncertainRef = useRef(new Set<string>());
   const deferredReadRef = useRef(false);
   const snapshotRef = useRef(snapshot);
@@ -415,8 +393,6 @@ export function useMarketplaceSources(
         return true;
       } catch (error) {
         if (current()) {
-          // A failure the host recorded is linked to this session, and its
-          // banners record nothing.
           linkRecordedError(error, 'marketplace-source-operation');
           noteRecorded(error);
           setSourceErrors((prev) => ({
@@ -424,7 +400,6 @@ export function useMarketplaceSources(
             [sourceId]: marketplaceSourceErrorMessage(error),
           }));
           uncertainRef.current.add(sourceId);
-          // The outcome may be uncertain; show authoritative state before retry.
           await read('list', true);
         }
         return false;
@@ -540,7 +515,6 @@ export function useMarketplaceSources(
             }
           } catch (error) {
             if (current()) {
-              // Linked once, where the rethrow lands in `runSourceOperation`.
               noteRecorded(error);
               setPluginErrors((prev) => ({
                 ...prev,
@@ -553,7 +527,6 @@ export function useMarketplaceSources(
       );
       if (isCurrent(target) && lifecycleRef.current === lifecycle) {
         setInstallingPlugins((prev) => omitKey(prev, sourceId));
-        // Install failures stay on the plugin row, not the source row.
         if (!ran) setSourceErrors((prev) => omitKey(prev, sourceId));
       }
       const reconciled =

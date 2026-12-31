@@ -2,10 +2,6 @@ import type { PersonalCatalogProject } from './account';
 
 export type { PersonalCatalogProject } from './account';
 
-/**
- * Narrow one row of the desktop-synced Personal project list
- * (`GET /api/account/projects/personal`), including a parseable `updatedAt`.
- */
 export function isPersonalCatalogProject(
   value: unknown,
 ): value is PersonalCatalogProject {

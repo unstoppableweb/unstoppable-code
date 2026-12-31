@@ -15,28 +15,17 @@ import {
 
 export interface SidebarAiCreditsBalance {
   readonly balanceCredits: number | null;
-  /** Whether a read has answered for this target yet, even with no figure. */
   readonly balanceSettled: boolean;
-  /**
-   * The last settled balance with negatives kept, for the send funding gate
-   * and the first-run card. Unlike `balanceCredits`, a refresh keeps it, so
-   * those readers never flicker. `null` until a read answers with a figure.
-   */
   readonly rawCredits: number | null;
-  /** The owner's sale price per credit from the same summary, when sent. */
   readonly creditPriceUsd: number | null;
   readonly refresh: () => void;
-  /** Coalesced, bounded reconciliation for charges that settle after turn end. */
   readonly refreshAfterTurn: () => void;
 }
 
 interface BalanceEntry {
   credits: number | null;
-  /** Last settled figure, negatives kept; survives a refresh. */
   rawCredits: number | null;
-  /** Last settled sale price per credit; survives a refresh. */
   creditPriceUsd: number | null;
-  /** A read has answered once; a refresh keeps it settled. */
   settled: boolean;
   readonly organizationId: string | undefined;
   readonly listeners: Set<() => void>;
@@ -49,11 +38,8 @@ interface BalanceEntry {
   settlementStream: ReturnType<typeof setTimeout> | null;
 }
 
-// How long a finished turn keeps the personal stream open for its settlement.
 const SETTLEMENT_STREAM_MS = 30_000;
 
-// Sidebar menus and cloud composers share the same account/target read. Entries
-// and in-flight replies expire when their last consumer leaves the scope.
 const balances = new Map<string, BalanceEntry>();
 const noop = (): void => {};
 const unknownBalance = (): null => null;
@@ -139,8 +125,6 @@ function readBalance(key: string, entry: BalanceEntry): void {
   function settle(credits: number | null, priceUsd: number | null): void {
     if (balances.get(key) !== entry) return;
     entry.inFlight = false;
-    // A trigger during the request makes its answer obsolete. Publish only
-    // the follow-up, so an older read cannot briefly restore a stale balance.
     if (entry.queued) {
       entry.queued = false;
       readBalance(key, entry);
@@ -148,8 +132,6 @@ function readBalance(key: string, entry: BalanceEntry): void {
     }
     const finite = credits !== null && Number.isFinite(credits);
     entry.credits = finite && credits >= 0 ? credits : null;
-    // A failed read keeps the last figures: the gate and the first-run card
-    // read the last settled answer, never a blank between two reads.
     if (finite) {
       entry.rawCredits = credits;
       entry.creditPriceUsd =
@@ -163,8 +145,6 @@ function readBalance(key: string, entry: BalanceEntry): void {
 }
 
 function refreshBalance(key: string, organizationId?: string): void {
-  // A newly eligible menu child's mount effect can request its read before
-  // the parent's external-store subscription installs.
   const entry = entryFor(key, organizationId);
   entry.credits = null;
   notify(entry);
@@ -178,8 +158,6 @@ function refreshAfterTurn(
 ): void {
   const entry = entryFor(key, organizationId);
   if (organizationId === undefined) {
-    // Idle composers open no stream; a finished turn listens for its charge.
-    // Taken synchronously, before the turn's own deferred release.
     if (entry.settlementStream === null) retainStream(key, entry, accountKey);
     else clearTimeout(entry.settlementStream);
     entry.settlementStream = setTimeout(() => {
@@ -194,9 +172,6 @@ function refreshAfterTurn(
     entry.settlementQueued = false;
     entry.settlementTimers.forEach(clearTimeout);
     refreshBalance(key, organizationId);
-    // The SSE route can be disabled independently of balance reads. Its live
-    // signal remains authoritative when available; otherwise these two reads
-    // catch a delayed debit without an unbounded poll or estimated deduction.
     entry.settlementTimers = [1500, 4000].map((delay) =>
       setTimeout(() => {
         if (balances.get(key) !== entry) return;
@@ -208,12 +183,7 @@ function refreshAfterTurn(
 }
 
 export interface AiCreditsBalanceOptions {
-  /** Composers need a balance at mount; menus read only when opened. */
   readonly eager?: boolean;
-  /**
-   * Personal cloud composers listen while a turn runs; `refreshAfterTurn`
-   * keeps the stream open for charges that settle after it ends.
-   */
   readonly realtime?: boolean;
 }
 
@@ -246,15 +216,11 @@ export function useSidebarAiCreditsBalance(
     },
     [key, organizationId, eager],
   );
-  // Separate from the store subscription, so starting or ending a turn never
-  // drops the shared entry and its known balance.
   const listen = realtime && key !== null && organizationId === undefined;
   useEffect(() => {
     if (!listen || key === null) return undefined;
     const current = entryFor(key, undefined);
     retainStream(key, current, accountKey);
-    // Deferred: a turn's end runs this cleanup before the composer effect that
-    // takes the settlement hold, which would otherwise reopen the stream.
     return (): void => queueMicrotask(() => releaseStream(current));
   }, [listen, key, accountKey]);
   const balanceCredits = useSyncExternalStore(

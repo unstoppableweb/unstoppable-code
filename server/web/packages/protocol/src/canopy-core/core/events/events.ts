@@ -1,7 +1,5 @@
 import { z } from 'zod';
 
-// Nested core modules use ../../ for common canopy-core contracts.
-
 import { CanopyWorkspaceScopeSchema } from '../../common';
 import {
   CanopyStreamCursorSchema,
@@ -59,11 +57,9 @@ export const CoreEventsAckErrorSchema = inherentOperationErrorSchema([
 export const CoreEventsUnsubscribeParamsSchema = z.strictObject({
   subscriptionId: id,
 });
-/** `unsubscribed` is false when the connection holds no such subscription. */
 export const CoreEventsUnsubscribeResultSchema = z
   .object({ unsubscribed: z.boolean() })
   .catchall(CanopyJsonValueSchema);
-// No operation codes: an unknown id answers `unsubscribed: false`.
 export const CoreEventsUnsubscribeErrorSchema = CanopyErrorPayloadSchema.extend(
   { code: z.never().optional(), retry: CanopyQueryRetryDirectiveSchema },
 );

@@ -49,12 +49,10 @@ const metadata = z.strictObject({
   extraChargeOnly: z.boolean().optional(),
   extraChargeMessage: z.string().optional(),
 });
-// Projection allowlist. Keep registry and billing observations off picker rows.
 export const AdvisorPickerMetadataSchema = metadata
   .omit({ harnessChoices: true })
   .strip();
 
-// Each discovery row lists at most one entry per harness or thinking level.
 const discoveryLevels = levels.max(CHAT_THINKING_LEVELS.length).optional();
 const discoveryChoice = choice.extend({
   supportedThinkingLevels: discoveryLevels,
@@ -67,8 +65,6 @@ const runtime = z.strictObject({
 });
 const native = z.strictObject({ credential: z.boolean(), proxy: z.boolean() });
 
-// Catalog owner revision 3. No preferences, native auth, account identifiers,
-// credentials, instructions, Agent names or resolved defaults on this wire.
 export const AppAdvisorDiscoverySchema = z.strictObject({
   models: z
     .array(
@@ -98,7 +94,6 @@ export const AppAdvisorDiscoverySchema = z.strictObject({
       z.strictObject({
         id,
         updatedAt: id,
-        // Missing while inspection is pending. An empty list is a completed scan.
         harnesses: z.array(harness).max(6).optional(),
       }),
     )

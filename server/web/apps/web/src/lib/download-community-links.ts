@@ -45,7 +45,6 @@ function communityHref(href: string | undefined): string | null {
   }
 }
 
-/** Resolve only this brand's configured destinations, in display order. */
 export function resolveDownloadCommunityLinks(
   marketing?: Pick<BrandWebMarketing, 'socialLinks'> | null,
 ): DownloadCommunityLink[] {

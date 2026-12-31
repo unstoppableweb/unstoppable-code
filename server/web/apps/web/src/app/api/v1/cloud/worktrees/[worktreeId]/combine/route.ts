@@ -20,16 +20,6 @@ interface RouteContext {
   params: Promise<{ worktreeId: string }>;
 }
 
-/**
- * Add repository (Task 5): start, or resume, combining the worktree with the
- * selected projects. Strict body `{ operationId, expectedRevision,
- * selectedWorkspaceIds }`; the same operationId and body replays the
- * operation, another body is `cloud-worktree-idempotency-conflict`. It stops
- * and resumes a billable sandbox, so it needs the same-origin wake proof.
- * Starting a new operation needs `CLOUD_WORKTREE_COMBINE_ENABLED`; a saved
- * one resumes without it. `{ operation, worktree }`: 202 with `Retry-After`
- * while pending, committed or cancelling, 200 otherwise.
- */
 export const POST = cloudRoute(
   'worktrees/[worktreeId]/combine',
   async (request: Request, context: RouteContext) => {

@@ -10,49 +10,16 @@ import {
 import { loggerFor, type WebLogger } from '@/lib/logger';
 import { CLOUD_RUN_TELEMETRY_EVENTS } from '@/lib/web-core/cloud-run-telemetry';
 
-/**
- * The cloud run supervisor worker (CAN-6619, plan CP-19). Each pass adopts
- * admitted cloud runs, claims the due ones with `FOR UPDATE SKIP LOCKED`
- * leases and steps each through its state machine
- * (`lib/web-core/cloud-run-supervisor.ts`); a run whose runner relay client
- * lives in this process stays claimed by it, and its claim is extended while
- * it does. Same lease and shutdown shape as the memory and digest workers.
- * On shutdown the relay clients close and the held claims lapse at once, so
- * another worker takes the runs over: the runners keep running and reattach,
- * which is routine.
- *
- * Beside it, the retention loop (CAN-6870, plan CP-53) sweeps what cloud
- * runs leave behind on its own slower cadence
- * (`lib/web-core/cloud-run-retention.ts`): records past their retention,
- * checkpoints of ended runs, and orphaned lease epochs, runner credentials
- * and staging, never a live run's.
- *
- * And the hooks loop (CAN-6882, plan CP-48) starts the cloud worktree hook
- * firings whose turn came (`lib/web-core/cloud-hooks.ts`): a workflow that
- * waited for the worktree's runs to end, or a start that failed and retries.
- *
- * And the schedules loop (CAN-6914, plan CP-46) fires the cloud workflow
- * schedules that are due and starts their firings
- * (`lib/web-core/cloud-schedules.ts`), with every desktop closed.
- *
- * And the telemetry loop (CAN-6918, plan CP-54) writes, each minute, this
- * worker's loop metrics and runner heartbeats and the supervision census
- * (`lib/web-core/cloud-run-telemetry.ts`), which production's log-based
- * metrics and alerts read.
- */
-
 const HEARTBEAT_FILE = '/tmp/heartbeat';
 const HEARTBEAT_INTERVAL_MS = 30_000;
 const DEFAULT_POLL_INTERVAL_MS = 1_000;
 
 export interface CloudRunSupervisorWorkerDependencies {
   tick(workerId: string): Promise<number>;
-  /** Extends the claims of the runs this worker holds; returns how many. */
   extendHeld(workerId: string): Promise<number>;
   sleep(ms: number, signal: AbortSignal): Promise<void>;
 }
 
-/** Sleeps until the timer or the signal, leaving no listener behind. */
 export function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve();
   return new Promise((resolve) => {
@@ -66,10 +33,6 @@ export function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-/**
- * The retention loop: one sweep, then the sweep interval, until shutdown. A
- * sweep that fails is logged and the next one tries again.
- */
 export async function runCloudRunRetentionLoop(input: {
   signal: AbortSignal;
   intervalMs: number;
@@ -100,7 +63,6 @@ interface DrainLoopInput {
   sleep(ms: number, signal: AbortSignal): Promise<void>;
 }
 
-/** One drain, then the interval, until shutdown; a failed drain is logged. */
 async function runDrainLoop(
   input: DrainLoopInput,
   events: string,
@@ -120,27 +82,14 @@ async function runDrainLoop(
   }
 }
 
-/**
- * The hooks loop: one drain, then the drain interval, until shutdown. A
- * drain that fails is logged and the next one tries again.
- */
 export function runCloudHookLoop(input: DrainLoopInput): Promise<void> {
   return runDrainLoop(input, 'cloud_hooks');
 }
 
-/**
- * The schedules loop (CAN-6914): one tick and drain, then the tick
- * interval, until shutdown. One that fails is logged and the next one tries
- * again.
- */
 export function runCloudScheduleLoop(input: DrainLoopInput): Promise<void> {
   return runDrainLoop(input, 'cloud_schedules');
 }
 
-/**
- * The telemetry loop (CAN-6918): one report, then the interval, until
- * shutdown. A report that throws is logged and the next one tries again.
- */
 export async function runCloudRunTelemetryLoop(input: {
   signal: AbortSignal;
   intervalMs: number;
@@ -150,8 +99,6 @@ export async function runCloudRunTelemetryLoop(input: {
 }): Promise<void> {
   const { signal, logger } = input;
   while (!signal.aborted) {
-    // The first report waits an interval: a window shorter than that would
-    // read as a quiet minute.
     await input.sleep(input.intervalMs, signal);
     if (signal.aborted) return;
     try {
@@ -164,12 +111,10 @@ export async function runCloudRunTelemetryLoop(input: {
   }
 }
 
-/** The supervisor loop: one pass, then a short sleep, until shutdown. */
 export async function runCloudRunSupervisorLoop(input: {
   workerId: string;
   signal: AbortSignal;
   pollIntervalMs: number;
-  /** How often held claims are extended; a third of the claim TTL. */
   extendIntervalMs: number;
   logger: WebLogger;
   deps: CloudRunSupervisorWorkerDependencies;
@@ -218,14 +163,10 @@ export async function runCloudRunSupervisorWorker(): Promise<void> {
     stopAccepting: () => {
       if (heartbeatTimer) clearInterval(heartbeatTimer);
     },
-    // The loop stops at the signal; steps still running finish first.
     drain: () =>
       loop === undefined ? undefined : loop.then(() => drainSteps()),
     inFlight: () => ({ workerId }),
     cleanup: {
-      // The held claims are let go before the database disconnects: the
-      // cleanup steps run side by side, and a write after the pool ends
-      // would leave the runs locked for a whole claim TTL.
       database: async () => {
         closeRunners();
         await lapseHeld().catch(() => undefined);

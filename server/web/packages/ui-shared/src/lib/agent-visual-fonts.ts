@@ -1,34 +1,12 @@
-/**
- * The app's own font faces, mirrored into an agent visual.
- *
- * A visual runs in a sandboxed frame with an opaque origin and a policy that
- * loads fonts only from the allowed CDNs, so it cannot fetch the faces the
- * app bundles. The host therefore posts the bytes of the faces it has loaded,
- * and the bridge registers them under the family names the theme asks for.
- * `--font-sans` and `--font-mono` then resolve in the frame to the app's own
- * faces.
- */
-
 export const AGENT_VISUAL_FONTS_METHOD = 'canopy/visual/fonts';
 
-/**
- * Set on the frame's root, to the number of registered faces, once they have
- * loaded. A page that redraws when the root's style changes, as the guide's
- * theme kit does, then redraws its canvas text in the app font.
- */
 export const AGENT_VISUAL_FONT_FACES_PROPERTY = '--visual-font-faces';
 
-/** The theme variables whose families are mirrored. */
 export const AGENT_VISUAL_FONT_VARIABLES = [
   '--font-sans',
   '--font-mono',
 ] as const;
 
-/**
- * The hook each variable takes its first family from in the shared tokens
- * (`--font-sans: var(--font-inter, 'Inter'), …`). A host whose bundler names
- * its faces itself, as `next/font` does, points the hook at that name.
- */
 export const AGENT_VISUAL_FONT_FAMILY_HOOKS: Record<
   (typeof AGENT_VISUAL_FONT_VARIABLES)[number],
   string
@@ -37,20 +15,10 @@ export const AGENT_VISUAL_FONT_FAMILY_HOOKS: Record<
   '--font-mono': '--font-jetbrains-mono',
 };
 
-/** Upright and italic for a text face and a code face, with room to spare. */
 export const AGENT_VISUAL_FONT_MAX_FACES = 8;
 export const AGENT_VISUAL_FONT_MAX_BYTES = 2 * 1024 * 1024;
 export const AGENT_VISUAL_FONT_DESCRIPTOR_MAX_LENGTH = 256;
-/**
- * A subset face lists its code points, which a browser serializes with a
- * space after each comma: a latin subset alone runs to about a thousand
- * characters, past the plain descriptor limit.
- */
 export const AGENT_VISUAL_FONT_UNICODE_RANGE_MAX_LENGTH = 4096;
-/**
- * A `unicode-range` value: comma-separated code points, spans, and wildcard
- * ranges. Nothing else, so the value can carry no other CSS.
- */
 const UNICODE_RANGE_SOURCE =
   '^ *[Uu]\\+[0-9A-Fa-f?]{1,6}(?:-[0-9A-Fa-f]{1,6})?(?: *, *[Uu]\\+[0-9A-Fa-f?]{1,6}(?:-[0-9A-Fa-f]{1,6})?)* *$';
 const UNICODE_RANGE_PATTERN = new RegExp(UNICODE_RANGE_SOURCE);
@@ -75,7 +43,6 @@ const DESCRIPTOR_KEYS = [
   'unicodeRange',
 ] as const;
 
-/** Characters no descriptor may carry; none of them occur in a real one. */
 export const AGENT_VISUAL_FONT_FORBIDDEN_CHARACTERS: readonly string[] = [
   '<',
   '>',
@@ -91,7 +58,6 @@ export const AGENT_VISUAL_FONT_FORBIDDEN_CHARACTERS: readonly string[] = [
   '\n',
 ];
 
-/** Families a browser resolves by itself; no face is ever mirrored for them. */
 const GENERIC_FAMILIES: ReadonlySet<string> = new Set([
   'serif',
   'sans-serif',
@@ -117,7 +83,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Collapse whitespace and drop the quotes around a family name. */
 export function normalizeFontFamilyName(value: string): string {
   const trimmed = value.trim();
   const unquoted =
@@ -129,10 +94,6 @@ export function normalizeFontFamilyName(value: string): string {
   return unquoted.replace(/\s+/g, ' ').trim();
 }
 
-/**
- * The named families of a `font-family` value, in order, without generic
- * keywords. Commas inside quotes belong to the name.
- */
 export function parseFontFamilyList(value: string): string[] {
   const families: string[] = [];
   let current = '';
@@ -163,14 +124,12 @@ export function parseFontFamilyList(value: string): string[] {
   return names;
 }
 
-/** The first `url()` of an `@font-face` `src`, or null when it names none. */
 export function parseFontFaceSourceUrl(source: string): string | null {
   const match = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]*))\s*\)/i.exec(source);
   const url = match?.[1] ?? match?.[2] ?? match?.[3];
   return url && url.length > 0 ? url : null;
 }
 
-/** True for an ArrayBuffer from any realm, such as a pop-out window's. */
 function isArrayBuffer(value: unknown): value is ArrayBuffer {
   return Object.prototype.toString.call(value) === '[object ArrayBuffer]';
 }
@@ -193,10 +152,6 @@ function isUnicodeRangeSafe(value: unknown): value is string {
   );
 }
 
-/**
- * Keep the faces a frame may register: bounded in count and size, with plain
- * descriptor strings and a non-empty family.
- */
 export function sanitizeAgentVisualFontFaces(
   input: unknown,
 ): AgentVisualFontFace[] {
@@ -223,7 +178,6 @@ export function sanitizeAgentVisualFontFaces(
   return faces;
 }
 
-/** Identifies one face, so a frame registers it once. */
 export function agentVisualFontFaceKey(
   face: AgentVisualFontDescriptors,
 ): string {
@@ -244,11 +198,6 @@ export function buildAgentVisualFontsMessage(
   };
 }
 
-/**
- * The frame-side twin of {@link sanitizeAgentVisualFontFaces}, as source. The
- * relay and the bridge both evaluate it, so neither trusts the other's check.
- * It expects an `isRecord` helper in scope.
- */
 export const AGENT_VISUAL_FONT_FACES_SOURCE = `
   const FONT_LIMITS = ${JSON.stringify({
     faces: AGENT_VISUAL_FONT_MAX_FACES,

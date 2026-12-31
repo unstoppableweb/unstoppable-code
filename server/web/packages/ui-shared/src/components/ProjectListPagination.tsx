@@ -11,11 +11,6 @@ export interface ProjectListPaginationProps {
   readonly touchTargets?: boolean;
 }
 
-/**
- * The project list's one More row, shared by desktop and web: `More` with the
- * projects still hidden on the right until every project shows, then `Less`.
- * It is a single row, never a More and a Less side by side.
- */
 export function ProjectListPagination({
   remainingCount,
   expanded,
@@ -28,7 +23,6 @@ export function ProjectListPagination({
   useLayoutEffect(() => {
     if (!restoreFocus.current) return;
     restoreFocus.current = false;
-    // The row stays put when it turns from More to Less; keep its focus.
     containerRef.current?.querySelector<HTMLButtonElement>('button')?.focus();
   }, [remainingCount, expanded]);
   if (remainingCount === 0 && !expanded) return null;

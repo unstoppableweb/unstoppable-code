@@ -1,23 +1,3 @@
-// ---------------------------------------------------------------------------
-// The web core's client of one cloud runner (CAN-6170, plan CP-20).
-//
-// A web core pod holds one core leg to the pipeline relay per delegation it
-// owns, for the lease epoch it accepts. The relay attaches a runner of that
-// epoch with `pipeline.relay.attached`; the client checks the runner's
-// credential against its record (`verifyRunnerAttachment`) and answers
-// `pipeline.relay.accept`, after which the relay forwards, or
-// `pipeline.relay.refuse`, after which it closes that runner and this leg
-// waits for the next. A revoked, expired or superseded incarnation is never
-// called.
-// A `pipeline.relay.detached` ends that attachment's binding: open calls fail
-// `unavailable` with their retry class, open streams end with that error,
-// and the next call waits for the runner to attach again.
-//
-// Only the current lease epoch's runner is accepted: the core token names
-// the epoch, the relay pairs only that epoch, and the attach check refuses a
-// credential of any other.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   PIPELINE_RELAY_ACCEPT_METHOD,
@@ -79,7 +59,6 @@ import {
 } from './cloud-runner-session';
 import type { WebCoreLeaseFence } from './run-records';
 
-/** A recovery control the web core sends a runner, with its params. */
 export type CloudRunnerControl =
   | {
       readonly operation: 'worker.pipeline.execution.resume';
@@ -98,32 +77,19 @@ export type CloudRunnerControl =
       readonly params: WorkerPipelineMatrixVariantCancelParams;
     };
 
-/** The web core's core leg to the relay, however it is carried. */
 export interface CloudRunnerSocket {
-  /** Sends one text frame; false once the leg is closed. */
   send(text: string): boolean;
   close(): void;
 }
 
 export interface CloudRunnerClientOptions {
-  /** The delegation and the lease epoch this leg accepts. */
   readonly fence: WebCoreLeaseFence;
   readonly socket: CloudRunnerSocket;
-  /** Checks an attached runner's credential; the run records by default. */
   readonly verify?: (attached: {
     readonly credentialId: string;
     readonly leaseEpoch: number;
   }) => Promise<RunnerAttachmentVerdict>;
-  /**
-   * The incarnation's end-to-end session key (ADR 31), by credential id:
-   * derived from the web core's session secret, never stored.
-   */
   readonly sessionKeyOf: (credentialId: string) => Uint8Array;
-  /**
-   * Told when a runner the relay attached is refused: its credential failed
-   * its check, or its session failed (it does not hold the key, or broke a
-   * frame).
-   */
   readonly onRefused?: (reason: CloudRunnerRefusal) => void;
 }
 
@@ -131,7 +97,6 @@ export type CloudRunnerRefusal =
   | RunnerAttachmentRefusal
   | `session_${CloudRunnerSessionFailure}`;
 
-/** The runner incarnation an attachment is for. */
 export interface CloudRunnerAttachment {
   readonly credentialId: string;
   readonly leaseEpoch: number;
@@ -158,10 +123,6 @@ function closedError(): CloudRunnerCallError {
   });
 }
 
-/**
- * One delegation's runner, as the web core calls it. Feed it the core leg's
- * frames with `receive` and its end with `socketClosed`.
- */
 export class CloudRunnerClient {
   readonly fence: WebCoreLeaseFence;
   private readonly socket: CloudRunnerSocket;
@@ -171,7 +132,6 @@ export class CloudRunnerClient {
   private session: CloudRunnerSession | null = null;
   private binding: CloudRunnerBinding | null = null;
   private attachment: CloudRunnerAttachment | null = null;
-  /** Bumped on every attach and detach, so a stale check never binds. */
   private generation = 0;
   private readonly waiters: Waiter[] = [];
   private ended = false;
@@ -187,7 +147,6 @@ export class CloudRunnerClient {
     this.sessionKeyOf = options.sessionKeyOf;
   }
 
-  /** The verified runner incarnation, while one is attached. */
   get attached(): CloudRunnerAttachment | null {
     return this.attachment;
   }
@@ -196,21 +155,17 @@ export class CloudRunnerClient {
     return this.ended;
   }
 
-  /** One frame from the relay. */
   receive(text: string): void {
     if (this.ended) return;
     const control = this.control(text);
     if (control === 'attached' || control === 'detached') return;
-    // Everything else is the session's: ciphertext only the runner can send.
     this.session?.receive(text);
   }
 
-  /** The core leg ended. */
   socketClosed(): void {
     this.close();
   }
 
-  /** Ends the client and its leg; waiting calls fail. */
   close(): void {
     if (this.ended) return;
     this.ended = true;
@@ -219,7 +174,6 @@ export class CloudRunnerClient {
     this.socket.close();
   }
 
-  /** The current attachment's binding, once a verified runner is attached. */
   bound(signal?: AbortSignal): Promise<CloudRunnerBinding> {
     if (this.ended) return Promise.reject(closedError());
     if (signal?.aborted === true) return Promise.reject(cancelledError());
@@ -298,10 +252,6 @@ export class CloudRunnerClient {
     );
   }
 
-  /**
-   * A recovery control (CAN-4141) on a run this runner holds, keyed by the
-   * control's request id, so a resend never applies it twice.
-   */
   async runControl(
     control: CloudRunnerControl,
   ): Promise<WorkerPipelineControlResult> {
@@ -315,10 +265,6 @@ export class CloudRunnerClient {
     );
   }
 
-  /**
-   * Checkpoints one run (CAN-6199): it starts no new step, its running steps
-   * may finish for `drainMs`, and the rest pauses with `host_rollover`.
-   */
   async checkpoint(
     executionId: string,
     drainMs: number,
@@ -334,7 +280,6 @@ export class CloudRunnerClient {
     );
   }
 
-  /** Sends one chunk of a pipeline's data to restore (CAN-6317). */
   async importPipelineData(
     params: WorkerPipelineDataImportParams,
     idempotencyKey: string,
@@ -349,7 +294,6 @@ export class CloudRunnerClient {
     );
   }
 
-  /** Reads one chunk of a pipeline's data to save (CAN-6317). */
   async exportPipelineData(
     params: WorkerPipelineDataExportParams,
     idempotencyKey: string,
@@ -364,7 +308,6 @@ export class CloudRunnerClient {
     );
   }
 
-  /** Sends one chunk of a run's capability delivery (CAN-6439). */
   async importCapabilities(
     params: WorkerPipelineCapabilitiesImportParams,
     idempotencyKey: string,
@@ -379,7 +322,6 @@ export class CloudRunnerClient {
     );
   }
 
-  /** Reads one chunk of an agent step's transcript to keep (CAN-6421). */
   async exportTranscript(
     params: WorkerPipelineExecutionTranscriptExportParams,
     idempotencyKey: string,
@@ -394,7 +336,6 @@ export class CloudRunnerClient {
     );
   }
 
-  /** Follows a run's events, after `cursor` when given (CAN-6161). */
   async events(
     executionId: string,
     cursor: CanopyStreamCursor | undefined,
@@ -410,7 +351,6 @@ export class CloudRunnerClient {
     );
   }
 
-  /** Holds the owner subscription: every pending host request, then live ones. */
   async hostRequests(
     handlers: CloudRunnerStreamHandlers,
   ): Promise<CloudRunnerStreamHandle> {
@@ -433,7 +373,6 @@ export class CloudRunnerClient {
     );
   }
 
-  /** Handles a relay notice; null for a frame that is not one. */
   private control(text: string): 'attached' | 'detached' | null {
     let value: unknown;
     try {
@@ -465,7 +404,6 @@ export class CloudRunnerClient {
       );
     };
     const refuse = (reason: CloudRunnerRefusal | null): void => {
-      // The relay closes the refused runner; this leg waits for the next one.
       answer(PIPELINE_RELAY_REFUSE_METHOD);
       if (reason !== null) this.onRefused?.(reason);
     };
@@ -476,8 +414,6 @@ export class CloudRunnerClient {
           refuse(verdict.reason);
           return;
         }
-        // Accepted first: the relay forwards nothing until it is. Then the
-        // session proves the runner holds the incarnation's key.
         answer(PIPELINE_RELAY_ACCEPT_METHOD);
         const session = createCloudRunnerSession({
           role: 'core',
@@ -488,8 +424,6 @@ export class CloudRunnerClient {
             this.attachment = { credentialId, leaseEpoch };
             const binding = new CloudRunnerBinding({
               send: (frame) => current() && session.send(frame),
-              // A runner that sends what the binding cannot accept is
-              // refused, so a fresh attachment can serve the waiting calls.
               onFailed: () => {
                 if (!current()) return;
                 this.detach();
@@ -513,7 +447,6 @@ export class CloudRunnerClient {
         session.start();
       },
       () => {
-        // The check could not run: refuse rather than call an unchecked runner.
         if (!current()) return;
         refuse(null);
       },
@@ -531,11 +464,6 @@ export class CloudRunnerClient {
   }
 }
 
-/**
- * Opens the web core's core leg to the pipeline relay for one delegation
- * and lease epoch, and the client over it. The caller (CP-19) reopens it
- * when the leg ends.
- */
 export function openCloudRunnerClient(input: {
   readonly fence: WebCoreLeaseFence;
   readonly config: PipelineRelayConfig;

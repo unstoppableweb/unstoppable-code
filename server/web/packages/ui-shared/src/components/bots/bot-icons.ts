@@ -35,7 +35,6 @@ export interface BotIconOption {
   readonly icon: ComponentType<Parameters<typeof RocketLaunchIcon>[0]>;
 }
 
-/** Curated manifest Lucide names, not arbitrary executable component names. */
 export const BOT_ICON_OPTIONS: readonly BotIconOption[] = [
   { name: 'rocket', label: 'Rocket', group: 'Work', icon: RocketLaunchIcon },
   { name: 'bug', label: 'Bug', group: 'Work', icon: BugReportIcon },

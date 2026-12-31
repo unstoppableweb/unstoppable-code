@@ -1,11 +1,3 @@
-// ---------------------------------------------------------------------------
-// The attribution resolver's production wiring (CAN-9800): `users.info` for
-// the owner's Slack name, the owner's own `User.image` (never an
-// organization member's override), and which public URLs are the owner's Bot
-// pictures (their keys in the public store). The dispatch and reply consumers
-// share one resolver per worker process, so they share its cache.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { loggerFor } from '@/lib/logger';
 import { getObjectStore } from '@/lib/object-storage';
@@ -19,7 +11,6 @@ import { SLACK_API_DEFAULT_TIMEOUT_MS, userInfo } from './web-api';
 
 let shared: SlackAttributionResolver | null = null;
 
-/** The worker's one attribution resolver. */
 export function slackAttributionResolver(): SlackAttributionResolver {
   shared ??= createSlackAttributionResolver({
     userInfo: (token, user) =>

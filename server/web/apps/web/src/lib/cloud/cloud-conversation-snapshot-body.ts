@@ -7,13 +7,6 @@ import type { ChatActivityReads } from '@/lib/cloud/cloud-service';
 import { loadOwnedConversationSnapshot } from '@/lib/cloud/cloud-conversation-service';
 import { isUuid } from '@/lib/uuid';
 
-/**
- * A v2 chat's conversation snapshot as the web core's revision 3
- * `core.chat.snapshot.get` carries it (CAN-6863): the first page the removed
- * `GET /api/cloud/chats/:chatId/conversation` answered, now served only here.
- * `snapshot` is the Core snapshot the body spreads, for a caller that reads
- * more from the same load.
- */
 export async function loadConversationSnapshotBody(
   access: CloudChatAccess,
   options: {
@@ -27,8 +20,6 @@ export async function loadConversationSnapshotBody(
   readonly body: Record<string, unknown>;
 }> {
   const chatId = access.chat.chatId;
-  // The tool activity of exactly the sessions the snapshot's rows come from
-  // (a rebuilt chat's chain, REG-3022 C3).
   const {
     snapshot: conversation,
     toolActivity,

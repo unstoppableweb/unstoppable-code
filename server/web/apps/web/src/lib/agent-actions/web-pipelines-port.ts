@@ -1,19 +1,3 @@
-// ---------------------------------------------------------------------------
-// The cloud chat pipelines port (CAN-6339, plan CP-41): `pipeline.run` from a
-// cloud chat starts a cloud run through `core.pipeline.execution.start`.
-//
-// A cloud chat has no computer and its task has no pipeline executor, so
-// every run it starts runs in the cloud, with no project (scope "global"),
-// as desktop's cloud runs do (CAN-6187). The run belongs to the calling
-// chat's project's saved owner, never one the payload names, and records
-// the calling chat as its agent initiator and `agent_origin`.
-//
-// The start runs in process as the chat owner's web core session
-// (`agent-core-session.ts`), behind the dispatcher's grant and availability
-// gates, so the `canopy-cloud-pipelines` rollout flag and the run service's
-// owner, definition, model and admission checks all apply unchanged.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import {
@@ -45,17 +29,12 @@ const log = loggerFor('agent-actions');
 
 const START = 'core.pipeline.execution.start';
 
-/** What the port runs on; tests replace it. */
 export interface WebPipelinesPortDeps {
   readonly session: (host: WebAgentActionHost) => Promise<WebCoreSession>;
-  /** Starts the run once the start operation's gates passed. */
   readonly start: typeof startWebCoreCloudRun;
   readonly served: typeof servedWebCoreOperation;
 }
 
-// Loaded lazily: the web core's handlers and the account reads load the
-// whole server graph, which the agent-actions surface does not need until a
-// run starts.
 const DEFAULT_DEPS: WebPipelinesPortDeps = {
   session: async (host) =>
     (await import('./agent-core-session')).webAgentCoreSession(host),
@@ -79,11 +58,6 @@ function rejected(
   return { status: 'rejected', reason, message };
 }
 
-/**
- * The run owner: the calling chat's project's saved owner. A project owned
- * by the owner's personal organization runs as Personal, as desktop's
- * workspace context reads it.
- */
 export function runOwner(
   host: WebAgentActionHost,
   session: WebCoreSession,
@@ -94,10 +68,6 @@ export function runOwner(
   );
 }
 
-/**
- * The run owner of a project owned by `ownerOrganizationExternalId` (none
- * for a Personal project), as `session`'s user reads it.
- */
 export function projectRunOwner(
   ownerOrganizationExternalId: string | null,
   session: WebCoreSession,
@@ -108,11 +78,6 @@ export function projectRunOwner(
   );
 }
 
-/**
- * A project's owner as a workspace context (`personal` or `org:<id>`): a
- * project owned by no organization, or by the person's own personal
- * organization, is Personal.
- */
 export function projectOwnerContext(
   ownerOrganizationExternalId: string | null,
   personalOrganizationExternalId: string | null,
@@ -126,7 +91,6 @@ export function projectOwnerContext(
   );
 }
 
-/** The calling chat as the run's agent chat address. */
 export function agentChat(
   call: AgentActionCall<WebAgentActionHost>,
 ): CloudRunAgentChat {
@@ -138,11 +102,6 @@ export function agentChat(
   };
 }
 
-/**
- * The start's key: one per tool call, as the family keys its receipt, so a
- * redelivered call is answered with the run the web core recorded. Hashed,
- * since the call's ids may exceed the key's length.
- */
 function startKey(
   action: PipelineRunAction,
   call: AgentActionCall<WebAgentActionHost>,
@@ -172,7 +131,6 @@ function startedResult(
   };
 }
 
-/** The reason a refused start reports, from the web core's refusal. */
 function refusal(payload: CanopyErrorPayload): AgentPipelineRunResult {
   const reason =
     typeof payload.details === 'object' &&
@@ -184,7 +142,6 @@ function refusal(payload: CanopyErrorPayload): AgentPipelineRunResult {
     case 'not_found':
       return rejected('not_found', payload.message);
     case 'permission_denied':
-      // A definition the owner may not use reads as missing, as on desktop.
       return reason === 'access-removed'
         ? rejected('owner_unavailable', payload.message)
         : rejected('not_found', 'No workflow you can run has this id.');
@@ -201,17 +158,10 @@ function refusal(payload: CanopyErrorPayload): AgentPipelineRunResult {
   }
 }
 
-/**
- * The cloud `AgentPipelinesPort`: a run where the calling chat's task is
- * (`scope` omitted) or on this computer (`runOn: 'local'`) is refused, since
- * cloud chats start runs only in the cloud with no project.
- */
 export function createWebPipelinesPort(
   deps: WebPipelinesPortDeps = DEFAULT_DEPS,
 ): AgentPipelinesPort<WebAgentActionHost> {
   return {
-    // A cloud chat keeps no local workflow history; its capabilities never
-    // offer pipeline.history, so this only answers a direct port call.
     history() {
       return Promise.reject(
         new AgentPortError(

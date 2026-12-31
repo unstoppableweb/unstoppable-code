@@ -38,7 +38,6 @@ interface SearchInput {
   readonly chatId?: string;
 }
 
-/** Owns discovery and request lifetime; sandbox snapshots belong to the client. */
 export class CloudFileMentionSearch {
   private root: { ids: readonly string[]; loadedAt: number } | undefined;
   private workspace:
@@ -46,7 +45,6 @@ export class CloudFileMentionSearch {
     | undefined;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private settle: ((options: FileMentionOption[]) => void) | undefined;
-  /** Aborts the current search's reads when it is canceled or replaced. */
   private controller: AbortController | undefined;
   private request = 0;
   private active = false;
@@ -88,7 +86,6 @@ export class CloudFileMentionSearch {
     const current = (): boolean => this.active && this.request === request;
     const controller = new AbortController();
     this.controller = controller;
-    // Null when the workspace files source does not take part in the search.
     const workspaceOptions = async (): Promise<FileMentionOption[] | null> => {
       if (!this.workspaceFilesEnabled || !workspaceFilesSurfaceEnabled())
         return null;
@@ -118,7 +115,6 @@ export class CloudFileMentionSearch {
         }));
     };
     const sandboxOptions = async (): Promise<FileMentionOption[]> => {
-      // A failed index read rereads the roots once; a second failure rejects.
       let failure: unknown;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         if (
@@ -130,8 +126,6 @@ export class CloudFileMentionSearch {
             worktreeId: worktreeLocalId,
           });
           if (!current()) return [];
-          // A repository worktree over the web core has one root per
-          // checkout (CAN-6093 A2); a mention names the workspace path.
           const ids = roots
             .map((root) => root.fileRootLocalId)
             .filter(isCloudSandboxFileRootId);
@@ -182,8 +176,6 @@ export class CloudFileMentionSearch {
           (results): void => {
             if (!current()) return;
             this.settle = undefined;
-            // The search fails only when every source taking part failed;
-            // one that answered lists its matches.
             const participating = results.filter(
               (result) => result.status === 'rejected' || result.value !== null,
             );

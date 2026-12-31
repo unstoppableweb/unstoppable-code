@@ -7,18 +7,6 @@ import type {
 import { TrackedWorkspaceServiceError } from './errors';
 import { CANONICAL_GITHUB_REPOSITORY_ID } from './github-repository-id';
 
-/**
- * Storage for GitHub App seeding of organization projects (CAN-3410, slice of
- * CAN-3387): the seeded marker on a definition and the organization's list of
- * repositories an administrator hid from seeding.
- *
- * These are storage primitives. They take the internal organization and
- * definition ids and perform no membership or role checks: callers (the
- * seeding job, the admin hide/unhide routes) authorize first. Every function
- * accepts an optional transaction client so a caller can compose it into its
- * own SERIALIZABLE write.
- */
-
 type Client = Prisma.TransactionClient;
 
 const PROVIDER_REPO_ID_MAX_LENGTH = 64;
@@ -28,11 +16,6 @@ function invalid(message: string): TrackedWorkspaceServiceError {
   return new TrackedWorkspaceServiceError(400, message, 'invalid_request');
 }
 
-// ---------------------------------------------------------------------------
-// Seeded marker
-// ---------------------------------------------------------------------------
-
-/** True for a definition created automatically from the GitHub App. */
 export function isSeededProject(project: {
   source: TrackedWorkspaceSource;
   purpose: 'PROJECT' | 'DEFAULT_CHATS';
@@ -40,10 +23,6 @@ export function isSeededProject(project: {
   return project.source === 'SEEDED' && project.purpose === 'PROJECT';
 }
 
-/**
- * The source of an organization project, or null when the id names no
- * organization-owned definition (a Personal definition is never seeded).
- */
 export async function getOrganizationProjectSource(
   trackedWorkspaceId: number,
   client: Client = prisma,
@@ -55,12 +34,6 @@ export async function getOrganizationProjectSource(
   return row?.source ?? null;
 }
 
-/**
- * Mark an organization project as seeded. The marker is metadata, so neither
- * `revision` nor `authorizationVersion` changes. Returns false when the id
- * names no organization-owned definition. A seeder may instead set
- * `source: 'SEEDED'` directly in the create data.
- */
 export async function markOrganizationProjectSeeded(
   trackedWorkspaceId: number,
   client: Client = prisma,
@@ -72,20 +45,13 @@ export async function markOrganizationProjectSeeded(
   return count > 0;
 }
 
-// ---------------------------------------------------------------------------
-// Admin-hidden repositories
-// ---------------------------------------------------------------------------
-
 export interface HiddenRepositoryKey {
   organizationId: number;
-  /** The provider's immutable id, as `TrackedWorkspaceRepository.providerRepoId` stores it. */
   providerRepoId: string;
-  /** Defaults to GITHUB, the only provider seeding reads. */
   provider?: TrackedWorkspaceRepositoryProvider;
 }
 
 export interface HideRepositoryInput extends HiddenRepositoryKey {
-  /** The administrator who hid it; null for a system action. */
   hiddenByUserId: number | null;
   ownerLogin?: string | null;
   repoName?: string | null;
@@ -97,7 +63,6 @@ export interface HiddenOrganizationRepository {
   providerRepoId: string;
   ownerLogin: string | null;
   repoName: string | null;
-  /** Null for a system action or once the hiding administrator's account is deleted. */
   hiddenByUserId: number | null;
   hiddenAt: Date;
 }
@@ -167,11 +132,6 @@ function uniqueWhere(
   return { organizationId_provider_providerRepoId: key };
 }
 
-/**
- * Hide a repository from seeding for one organization. Idempotent: hiding an
- * already hidden repository keeps the first record (its actor, time, and
- * display names) and reports `created: false`, so a refresh never rewrites it.
- */
 export async function hideOrganizationRepository(
   input: HideRepositoryInput,
   client: Client = prisma,
@@ -179,8 +139,6 @@ export async function hideOrganizationRepository(
   const key = normalizeKey(input);
   const ownerLogin = normalizeDisplayName(input.ownerLogin, 'Owner');
   const repoName = normalizeDisplayName(input.repoName, 'Repository name');
-  // ON CONFLICT DO NOTHING: a concurrent hide of the same repository is a
-  // no-op rather than a unique-violation error.
   const { count } = await client.trackedWorkspaceHiddenRepository.createMany({
     data: [
       {
@@ -199,7 +157,6 @@ export async function hideOrganizationRepository(
   return { repository: toHiddenRepository(row), created: count > 0 };
 }
 
-/** Unhide a repository. Returns false when it was not hidden. */
 export async function unhideOrganizationRepository(
   key: HiddenRepositoryKey,
   client: Client = prisma,
@@ -210,7 +167,6 @@ export async function unhideOrganizationRepository(
   return count > 0;
 }
 
-/** Whether an administrator hid this repository from the organization's seeding. */
 export async function isOrganizationRepositoryHidden(
   key: HiddenRepositoryKey,
   client: Client = prisma,
@@ -222,7 +178,6 @@ export async function isOrganizationRepositoryHidden(
   return row !== null;
 }
 
-/** The hidden record for one repository, or null when it is not hidden. */
 export async function getHiddenOrganizationRepository(
   key: HiddenRepositoryKey,
   client: Client = prisma,
@@ -234,7 +189,6 @@ export async function getHiddenOrganizationRepository(
   return row === null ? null : toHiddenRepository(row);
 }
 
-/** Every repository the organization's administrators hid, oldest first. */
 export async function listHiddenOrganizationRepositories(
   organizationId: number,
   client: Client = prisma,
@@ -247,7 +201,6 @@ export async function listHiddenOrganizationRepositories(
   return rows.map(toHiddenRepository);
 }
 
-/** The hidden provider ids for one provider, for filtering a seeding pass. */
 export async function loadHiddenRepositoryIds(
   organizationId: number,
   provider: TrackedWorkspaceRepositoryProvider = 'GITHUB',

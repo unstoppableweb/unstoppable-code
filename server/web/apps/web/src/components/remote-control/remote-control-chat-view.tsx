@@ -2,7 +2,11 @@
 import { useRouter } from 'next/navigation';
 import { customizeManagementPath } from '@/lib/marketplace/marketplace-params';
 
-import { outputlessProjectedAutoResumes } from '@canopy/ui-shared/components/chat';
+import {
+  AutomaticResumesProvider,
+  automaticProjectedResumes,
+  outputlessProjectedAutoResumes,
+} from '@canopy/ui-shared/components/chat';
 import { resumeFailureUserIndex } from '@canopy/protocol/session-recovery';
 import {
   ComposerNoticeRank,
@@ -10,6 +14,22 @@ import {
   SessionResumeNotice,
 } from '@canopy/ui-shared/components';
 import { carriedComposerDrafts } from '@/lib/remote-control/composer-draft-cache';
+import {
+  BufferedSendFailure,
+  type ReturnedSend,
+} from '@/lib/remote-control/returned-sends';
+import {
+  chatDraftText,
+  firstChatSendOf,
+  keepReturnedSend,
+  moveChatDraft,
+  returnSentFiles,
+  saveChatDraft,
+  saveFirstChatSend,
+  useChatDraftKey,
+  type FirstChatSend,
+} from '@/lib/remote-control/chat-drafts';
+import { cloudFileReferencesForEditor } from '@/lib/remote-control/remote-file-references';
 import { RemoteControlFailureRecoveryPanel } from './chat/remote-control-failure-recovery';
 import {
   useArchiveScheduleCheck,
@@ -33,6 +53,7 @@ import {
 } from '@/lib/cloud-client/cloud-turn-latency';
 import {
   Fragment,
+  memo,
   useCallback,
   useContext,
   useEffect,
@@ -58,6 +79,7 @@ import { requestChatComposerText } from '@canopy/app-core';
 import type {
   RemoteControlChatMessage,
   RemoteControlChatTurnGroup,
+  RemoteControlPluginSaveBase,
 } from '@canopy/protocol/remote-control/shell';
 import {
   placeAgentActivity,
@@ -72,10 +94,14 @@ import {
 } from '@canopy/ui-app/agent-activity';
 import { webAgentArtifactAction } from './chat/web-agent-artifact-tile-host';
 import { useWebPipelineRunReceiptHost } from './chat/web-pipeline-run-receipt-host';
+import {
+  firstTurnHeader,
+  trackStandaloneSubmission,
+  type PendingStandaloneSend,
+  type StandaloneSubmission,
+} from '@/lib/remote-control/first-turn-header';
 import { viewToRemoteControlChatMessage } from '@/lib/canopy-client/remote-control-chat-validation';
 
-// Native anchors also work in standalone/shared transcript hosts without a router.
-// The Portal has no live Agent activity section, so no run is placed in one.
 const NO_LIVE_RUNS: ReadonlySet<string> = new Set();
 
 const LEGACY_ARTIFACT_HOST: AgentArtifactTileHost = {
@@ -84,8 +110,10 @@ const LEGACY_ARTIFACT_HOST: AgentArtifactTileHost = {
 
 import {
   ChatVisualHostProvider,
+  composerDraftContentEquals,
   useGitHubStarPromptStore,
 } from '@canopy/ui-app';
+import type { SerializedFileReference } from '@canopy/ui-rich/types';
 import {
   QueuedEditComposerSlot,
   QueuedMessageComposer,
@@ -142,6 +170,8 @@ import {
   buildRemoteControlChatSetModelCommand,
   buildRemoteControlChatSetPlanModeCommand,
   buildRemoteControlChatSetPluginSelectionsCommand,
+  RemoteControlPluginSaveRefusedError,
+  saveRemoteControlChatPluginSelections,
   saveRemoteControlStandalonePluginSelections,
   saveRemoteControlDeferredPluginPolicy,
   buildRemoteControlChatSetThinkingLevelCommand,
@@ -150,8 +180,9 @@ import {
   Stack,
   ScrollToBottomButton,
   TurnWorkHeader,
-  isStartingTurnOutput,
   QueuedMessageBubble,
+  QueuedMessagesStallNotice,
+  queuedMessagesStall,
   CenteredLoadingSpinner,
   DelayedLoadingPlaceholder,
   MESSAGE_NO_LONGER_EDITABLE_NOTICE,
@@ -160,6 +191,7 @@ import {
   useIsPhone,
   type UnsavedMessageEdit,
   ErrorBanner,
+  MemoryHoldNotice,
   ErrorState,
   Surface,
   ChatEmptyState,
@@ -170,8 +202,8 @@ import {
   type CreditsNoticePurchase,
 } from '@canopy/ui-app/credits';
 import {
-  isCreditHeldQueuedMessage,
   queuedMessageForceKind,
+  waitsForCreditsOnly,
 } from '@canopy/ui-shared/lib/queued-message-force';
 import { queuedEntryMoves } from '@canopy/ui-shared/lib';
 import {
@@ -191,6 +223,7 @@ import {
 import type { DirectoryPickerOption } from '@canopy/ui-app';
 import {
   PluginsPickerDefaultsChangedError,
+  PluginsPickerSaveRefusedError,
   type PluginsPickerSaveBase,
 } from '@canopy/ui-app';
 import { ChatTabBar } from './chat/chat-tab-bar';
@@ -281,11 +314,6 @@ import { VoiceModeViewHost } from '@canopy/ui-app/voice';
 import { BrandLogo } from '@/components/canopy-logo';
 import { COWORK_HOME_WORKTREE_ID } from '@canopy/protocol/chat-targets';
 
-/**
- * A held queued message's notice. The paired desktop's composer offers
- * provider choice, so the Portal's only says the message is saved and offers
- * no purchase; the owner is the personal default, as before (CAN-6860).
- */
 const REMOTE_CONTROL_QUEUED_CREDITS_OWNER: CreditsNoticeOwner = {
   kind: 'personal',
 };
@@ -293,12 +321,10 @@ const REMOTE_CONTROL_QUEUED_CREDITS_PURCHASE: CreditsNoticePurchase = {
   kind: 'elsewhere',
 };
 
-/** The product mark in voice mode's view and bar, for a chat with no Bot. */
 function renderVoiceModeProductMark(size: number): ReactNode {
   return <BrandLogo size={size} aria-hidden />;
 }
 
-/** Fence primary bodies without remounting the transcript or collapsing cards. */
 function RemoteControlPrimaryOutputProvider({
   source,
   epoch,
@@ -334,7 +360,6 @@ function RemoteControlPrimaryOutputProvider({
       const abort = (): void => controller.abort();
       signal.addEventListener('abort', abort, { once: true });
       pending.add(controller);
-      // A core read target, not a Portal command target.
       const primary: PrimaryReadTarget = {
         kind: 'primary',
         chatId: source.scope.chatId,
@@ -390,11 +415,6 @@ function RemoteControlTranscriptReadProviders({
   children,
 }: {
   readonly host: TranscriptReadHost | null;
-  /**
-   * The scope's `primaryContentReads` capability. Only it lets a primary
-   * tool output read its full body; `host.v2Available` speaks for delegate
-   * block reads alone (CAN-7432).
-   */
   readonly primaryContentReads: boolean;
   readonly children: ReactNode;
 }): ReactNode {
@@ -416,12 +436,6 @@ function RemoteControlTranscriptReadProviders({
   );
 }
 
-/**
- * A live Cowork chat's delegate reads, on the scope its history uses: the
- * project and its Work Entry, or the Cowork home (CAN-7432). An archived
- * standalone chat has none: its archive is not read on direct Remote Control.
- * Kept stable independently of mutable shell projections.
- */
 function useStandaloneTranscriptReadHost(
   projectId: string | undefined,
   worktreeId: string,
@@ -453,12 +467,11 @@ function useStandaloneTranscriptReadHost(
 function hideCreditHeldForceAction(
   message: RemoteControlQueuedMessage,
 ): RemoteControlQueuedMessage {
-  return isCreditHeldQueuedMessage(message)
+  return waitsForCreditsOnly(message)
     ? { ...message, forceLocked: true }
     : message;
 }
 
-/** Explain a transcript-scoped command gate without covering cached history. */
 function TranscriptPendingNotice(): ReactNode {
   return (
     <div className="px-4">
@@ -469,11 +482,9 @@ function TranscriptPendingNotice(): ReactNode {
   );
 }
 
-/** A send the connected desktop rejected, shown above that chat's composer. */
 interface SendFailure {
   chatId: string;
   message: string;
-  /** The desktop's own sentence for a stable refusal (CAN-6701). */
   authored?: boolean;
 }
 
@@ -484,10 +495,6 @@ function generateClientChatId(): string {
   );
 }
 
-/**
- * Stable, order-independent fingerprint of a plugin-selection set (CAN-1219),
- * used to clear the optimistic override once the projected detail catches up.
- */
 function pluginSelectionsFingerprint(
   selections: RemoteControlChatTabPluginSelections | undefined,
 ): string {
@@ -510,11 +517,6 @@ function pluginSelectionsFingerprint(
   });
 }
 
-/**
- * Whether the projection confirms a legacy Fast or Regular command. Hosts that
- * project the exact speed are compared by speed, because Ultra fast also
- * projects `fastMode: false`; older hosts keep the boolean comparison.
- */
 function projectionConfirmsFastMode(
   summary:
     | Pick<RemoteControlChatSummaryEntity, 'speed' | 'fastMode'>
@@ -526,6 +528,22 @@ function projectionConfirmsFastMode(
     : summary?.fastMode === fastMode;
 }
 
+function chatHasConversation(
+  summary: RemoteControlChatSummaryEntity | undefined,
+  loadedMessageCount: number,
+): boolean {
+  if (
+    loadedMessageCount > 0 ||
+    summary?.turnActive === true ||
+    (summary?.chatTurnGroups?.length ?? 0) > 0
+  )
+    return true;
+  return summary?.messageCount === undefined
+    ? summary?.lastMessageRole !== undefined ||
+        summary?.lastMessageAt !== undefined
+    : summary.messageCount > 0;
+}
+
 interface RemoteControlChatViewProps {
   failureRetrySupported?: boolean;
   sessionId: string;
@@ -534,33 +552,13 @@ interface RemoteControlChatViewProps {
   visibleStatus: RemoteControlConnectionStatus;
   commandsDisabled: boolean;
   hydrating: boolean;
-  /** True while the selected cloud chat's stage-two transcript is unresolved. */
   transcriptPending?: boolean;
   onSendCommand: NonNullable<RemoteControlPanelProps['onSendCommand']>;
   effectiveWorktreeChatId?: string;
-  /** True when a bound panel pane owns `effectiveWorktreeChatId` (CAN-2519). */
   chatIdIsBound?: boolean;
   selectedWorktreeChat?: { worktreeLocalId: string; chatId: string };
   onSelectedChatIdChange?: ChatSelectionChangeHandler;
-  /**
-   * Suppress the in-panel chat tab strip. When each chat owns its own panel
-   * (CAN-2519) the PANEL tab strip already lists the chats, exactly as on
-   * desktop; rendering this one too stacked a second tab row beneath it.
-   */
   hideChatTabBar?: boolean;
-  /**
-   * Publishes this view's new-chat action to the host, so a control OUTSIDE
-   * the transcript column can reach the very same optimistic-create flow the
-   * tab strip's `+` calls.
-   *
-   * It exists because the phone hides the strip at one chat, which takes the
-   * only creation path with it; the mobile top bar's trailing slot takes it
-   * over. Publishing the existing handler rather than giving the top bar its
-   * own implementation is the whole point: `handleCreateNewChat` mints the
-   * command id, seeds the optimistic placeholder tab, writes the persisted
-   * selection, and registers the rollback, and a second copy of that would
-   * drift the moment either changed. Called with `null` on unmount.
-   */
   onRegisterCreateChat?: (create: (() => void) | null) => void;
   emptyState?: ReactNode;
   onOpenCode?: (selection: RemoteControlCodeViewerSelection) => void;
@@ -576,15 +574,12 @@ interface RemoteControlChatViewProps {
   viewOnlySharedChatIds?: readonly string[];
   olderFormatChatIds?: readonly string[];
   accessLostSharedChatContainers?: Readonly<Record<string, string | null>>;
-  /**
-   * The New Task send that created this Cowork chat. The shell opens the chat
-   * as soon as it syncs, which can be before the desktop finishes the send, so
-   * the chat view reports a late rejection of that send.
-   */
-  pendingStandaloneSend?: { chatId: string; commandId: string };
+  pendingStandaloneSend?: PendingStandaloneSend;
 }
 
 interface BufferedFirstChatSend {
+  userMessageId: string;
+  giveBack: (chatId: string) => void;
   id: string;
   payload: Record<string, unknown>;
   attachments?: readonly RemoteControlChatCloudAttachmentRef[];
@@ -598,6 +593,7 @@ function discardBufferedFirstSend(
   chatId: string,
   reason: 'cancelled' | 'interrupted',
   webCore: WebCoreConnection | null,
+  returnChatId?: string,
 ): void {
   if (buffered.attachmentAttempt)
     completeAttachmentSendIdentity(buffered.attachmentAttempt.key);
@@ -610,22 +606,41 @@ function discardBufferedFirstSend(
         webCore,
       }).catch(() => undefined),
     ),
-  ).then(() =>
-    buffered.rejectDelivery?.(new AttachmentSendDiscardedError(reason)),
-  );
+  ).then(() => {
+    if (reason === 'cancelled' && buffered.attachmentAttempt === undefined) {
+      buffered.resolveDelivery?.();
+      return;
+    }
+    const discarded = new AttachmentSendDiscardedError(reason);
+    buffered.rejectDelivery?.(
+      returnChatId === undefined
+        ? discarded
+        : new BufferedSendFailure(returnChatId, discarded),
+    );
+  });
+}
+
+interface RefusedStandaloneSend {
+  readonly draftKey: string;
+  readonly uploads?: readonly RemoteControlChatCloudAttachmentRef[];
+  readonly send: ReturnedSend;
 }
 
 interface PendingFirstSend {
+  draftKey: string;
+  startedChatId?: string;
   workspaceLocalId: string;
   worktreeLocalId: string;
   userMessageId: string;
   selectedChatId: string;
   buffered: BufferedFirstChatSend[];
   stopRequested: boolean;
+  giveBack: () => void;
   optimisticLocalId?: string;
   commandId?: string;
   deadlineTimer?: ReturnType<typeof setTimeout>;
   adopting: boolean;
+  chatId?: string;
 }
 
 function clearPendingFirstSendDeadline(pending: PendingFirstSend): void {
@@ -747,24 +762,10 @@ interface RemoteControlWorktreeChatViewProps {
   transcriptPending?: boolean;
   onSendCommand: NonNullable<RemoteControlPanelProps['onSendCommand']>;
   effectiveChatId?: string;
-  /** True when a bound panel pane owns `effectiveChatId` (CAN-2519). */
   chatIdIsBound?: boolean;
   shellSelectedChat?: { worktreeLocalId: string; chatId: string };
   onSelectedChatIdChange?: ChatSelectionChangeHandler;
   hideChatTabBar?: boolean;
-  /**
-   * Publishes this view's new-chat action to the host, so a control OUTSIDE
-   * the transcript column can reach the very same optimistic-create flow the
-   * tab strip's `+` calls.
-   *
-   * It exists because the phone hides the strip at one chat, which takes the
-   * only creation path with it; the mobile top bar's trailing slot takes it
-   * over. Publishing the existing handler rather than giving the top bar its
-   * own implementation is the whole point: `handleCreateNewChat` mints the
-   * command id, seeds the optimistic placeholder tab, writes the persisted
-   * selection, and registers the rollback, and a second copy of that would
-   * drift the moment either changed. Called with `null` on unmount.
-   */
   onRegisterCreateChat?: (create: (() => void) | null) => void;
   onOpenCode?: (selection: RemoteControlCodeViewerSelection) => void;
   composerNotice?: (chatId: string) => ReactNode;
@@ -779,6 +780,29 @@ interface RemoteControlWorktreeChatViewProps {
   viewOnlySharedChatIds?: readonly string[];
   olderFormatChatIds?: readonly string[];
   accessLostSharedChatContainers?: Readonly<Record<string, string | null>>;
+}
+
+function pickerBase(base: PluginsPickerSaveBase | undefined): {
+  basedOnChatPlugins?: RemoteControlPluginSaveBase;
+} {
+  return base === undefined
+    ? {}
+    : {
+        basedOnChatPlugins: {
+          pluginSelections: base.selections,
+          ...(base.deferredToolsAllowed === undefined
+            ? {}
+            : { deferredToolsAllowed: base.deferredToolsAllowed }),
+        },
+      };
+}
+
+function withPickerRefusal(save: Promise<void>): Promise<void> {
+  return save.catch((error: unknown) => {
+    throw error instanceof RemoteControlPluginSaveRefusedError
+      ? new PluginsPickerSaveRefusedError(error.message)
+      : error;
+  });
 }
 
 function RemoteControlWorktreeChatView({
@@ -808,8 +832,7 @@ function RemoteControlWorktreeChatView({
   accessLostSharedChatContainers,
 }: RemoteControlWorktreeChatViewProps): ReactNode {
   const { workspaceLocalId, worktreeLocalId } = target;
-  // Discarded first sends delete their attachments over the web core when it
-  // is connected (CAN-6108); a ref, so a new connection reruns no cleanup.
+  const draftKeyOf = useChatDraftKey();
   const webCore = useContext(WebCoreCloudChatsContext)?.connection ?? null;
   const webCoreRef = useRef(webCore);
   useLayoutEffect(() => {
@@ -828,8 +851,6 @@ function RemoteControlWorktreeChatView({
   const canUsePlanMode =
     targetCapabilities.workspaceCreation === 'remote-clone' ||
     targetCapabilities.workspaceCreation === 'full';
-  // Pipeline run cards in this worktree's turns read its runs from session
-  // state and cancel through the Portal command path.
   const pipelineRunHost = useWebPipelineRunReceiptHost({
     state,
     workspaceLocalId,
@@ -855,19 +876,17 @@ function RemoteControlWorktreeChatView({
     (state) => state.noteWorktreeChatCreated,
   );
 
-  // CAN-1233: the `+` tab button optimistically creates a new chat. The browser
-  // mints the chat id, selects it, and fires `portal.chat.create_tab`; the
-  // desktop appends the empty tab and re-projects it. Until that projected
-  // summary arrives, hold the id here and synthesize a placeholder tab so the
-  // new tab renders and stays selected (otherwise the restore block below would
-  // clobber the selection, since the id is not yet in the projected summaries).
   const [pendingNewChats, setPendingNewChats] = useState<
     Array<{
       chatId: string;
       worktreeLocalId: string;
       createdAt: string;
+      startedAsNew?: boolean;
     }>
   >([]);
+  const [firstSends, setFirstSends] = useState<
+    Record<string, FirstChatSend | undefined>
+  >({});
   const pendingNewChatPredecessorsRef = useRef(
     new Map<string, string | undefined>(),
   );
@@ -889,10 +908,6 @@ function RemoteControlWorktreeChatView({
     }
     return predecessor;
   };
-  // Only honor optimistic tabs for the worktree they were created in. This
-  // component is intentionally not re-keyed on `worktreeLocalId` (CAN-1225), so
-  // a stored pending id must not leak a phantom "New chat" tab into a different
-  // worktree after a mid-create switch.
   const livePendingNewChats = useMemo(
     () =>
       pendingNewChats.filter(
@@ -902,10 +917,6 @@ function RemoteControlWorktreeChatView({
       ),
     [pendingNewChats, summaries, worktreeLocalId],
   );
-  // Drop entries once their projected summary lands (the tab is now real), or
-  // when they no longer belong to the visible worktree. The rendered tab list
-  // already uses `livePendingNewChats`; this effect commits the matching state
-  // and ref cleanup while it can still observe the removed ids.
   useEffect(() => {
     if (livePendingNewChats.length === pendingNewChats.length) return;
     const livePendingChatIds = new Set(
@@ -920,20 +931,9 @@ function RemoteControlWorktreeChatView({
     setPendingNewChats(livePendingNewChats);
   }, [livePendingNewChats, pendingNewChats]);
 
-  // Optimistically-closed chat tabs (the tab close button). The close round-trips
-  // to the desktop, which archives/discards the tab and emits a `chat_summary`
-  // removal delta; until that delta evicts the projected summary we hide the tab
-  // locally so the click feels instant. Scoped by worktree (this component is not
-  // re-keyed on `worktreeLocalId`, CAN-1225) so a close in one worktree cannot
-  // hide a same-id tab elsewhere.
   const [closedChats, setClosedChats] = useState<
     { chatId: string; worktreeLocalId: string }[]
   >([]);
-  // Drop a closed entry once its projected summary is gone for the current
-  // worktree (the removal delta landed), so a later same-id chat is never
-  // wrongly hidden. Render-phase, guarded so it cannot loop. Computed as a plain
-  // value (not a state-updater closure) so it never reads as a mutation of the
-  // memoized `summaries`.
   const liveClosedChats = closedChats.filter(
     (c) =>
       c.worktreeLocalId !== worktreeLocalId ||
@@ -943,14 +943,6 @@ function RemoteControlWorktreeChatView({
     setClosedChats(liveClosedChats);
   }
 
-  // Backstop: if an optimistically-closed tab's removal delta never arrives, the
-  // reconcile above can never drop it and the tab would stay hidden forever. The
-  // desktop `closeTab` guard declines (without persisting or emitting a removal)
-  // a streaming/queued/pending-plan chat; the close button is hidden for
-  // streaming tabs, but a queued/pending-plan chat can still slip through. Bound
-  // every optimistic entry so it is restored if no removal lands in time. A close
-  // that DID persist evicts its summary first, dropping the entry via the
-  // reconcile above and clearing this timer before it fires.
   useEffect(() => {
     if (closedChats.length === 0) return;
     const timers = closedChats.map((entry) =>
@@ -971,8 +963,6 @@ function RemoteControlWorktreeChatView({
     };
   }, [closedChats]);
 
-  // The tab list the bar and selection logic see: the projected summaries, minus
-  // optimistically-closed tabs, plus the optimistic placeholder while pending.
   const tabSummaries = useMemo<RemoteControlChatSummaryEntity[]>(() => {
     const closedIds = new Set(
       closedChats
@@ -1010,37 +1000,7 @@ function RemoteControlWorktreeChatView({
     tabSummariesRef.current = tabSummaries;
   }, [tabSummaries]);
 
-  /**
-   * Whether the in-panel chat tab strip renders at all.
-   *
-   * ON PHONE IT NEEDS MORE THAN ONE CHAT TO EARN ITS ROW. A tabbed interface
-   * showing a single tab is chrome describing itself: at 412px it spends a full
-   * row above a transcript that shows about six lines, truncates the one label
-   * it has, and carries two controls that both sit under the 44px touch floor
-   * (the `+` is roughly 33x29 and each close button roughly 20x20). No
-   * competitor puts conversation switching in the transcript column on a phone.
-   * The drawer still lists every chat, and new chat moves to the top bar, so
-   * nothing becomes unreachable.
-   *
-   * ZERO IS NOT ONE, and both are hidden. An empty `tabSummaries` means "still
-   * hydrating", not "nothing to show", and today that case renders a synthetic
-   * `FallbackTab` reading "New chat" — a fake tab for a chat that does not
-   * exist yet, which is exactly the self-describing chrome this removes.
-   *
-   * DRIVEN OFF THE RECONCILED LIST, deliberately. `tabSummaries` already folds
-   * projected summaries together with the optimistic placeholder for a pending
-   * new tab and with optimistically-closed tabs, so it can transiently read 2
-   * and settle to 1 during a create or close round-trip. Reading the same list
-   * the bar itself consumes is what keeps the strip from blinking in and out
-   * mid-flight; a second count derived from `summaries` would not.
-   *
-   * Tablet and desktop keep the strip unconditionally: there is room for it
-   * there and the behaviour is well understood.
-   */
   const isPhoneLayout = useIsPhone();
-  // Until the worktree's chats are read, an empty list is not a worktree
-  // with no chats: the bar would only hold the fake "New chat" tab, so it
-  // waits for the list. The panel strip above shows the wait.
   const chatListStatus = selectWorktreeChatListStatus(
     state,
     workspaceLocalId,
@@ -1053,13 +1013,6 @@ function RemoteControlWorktreeChatView({
 
   if (tabSummaries.length > 0) {
     if (selectedChatId === null) {
-      // CAN-1225: on a fresh mount (e.g. after reload) prefer the chat tab the
-      // user last had open for this worktree, when it still exists. Falls back
-      // to the desktop-active tab, then the first tab. This is intentionally
-      // reload-scoped: this component is not re-keyed on `worktreeLocalId`, so
-      // switching worktrees within a live session keeps a non-null
-      // `selectedChatId` and takes the reset branch below rather than re-reading
-      // the persisted tab — matching the ticket's page-reload restore scope.
       const persistedChatId = readPersistedRemoteControlChatId(
         sessionId,
         workspaceLocalId,
@@ -1080,15 +1033,6 @@ function RemoteControlWorktreeChatView({
     setSelectedChatId(null);
   }
 
-  // CAN-1990: the sidebar chat search selects a chat at the SHELL level, so
-  // this component must adopt that pick — otherwise the transcript (driven by
-  // the shell derivation) and the tab-bar highlight (driven by the local
-  // `selectedChatId`) would show two different chats. Selections this
-  // component itself reports back round-trip to an equal value, so the
-  // inequality guard makes those a no-op (and stops this from looping); a
-  // fresh reload leaves `shellSelectedChat` unset, keeping the CAN-1225
-  // persisted-tab restore above untouched. Render-phase (not an effect) so
-  // the adoption applies before paint, matching the reconcile blocks above.
   if (
     shellSelectedChat !== undefined &&
     shellSelectedChat.worktreeLocalId === worktreeLocalId &&
@@ -1104,10 +1048,6 @@ function RemoteControlWorktreeChatView({
     setSelectedChatId(shellSelectedChat.chatId);
   }
 
-  // The portal shell supplies this derivation so its sibling activity rail
-  // switches in the same render. Keep the local fallback for isolated embeds
-  // and component tests that intentionally render RemoteControlChatView without the
-  // shell.
   const derivedChatId =
     shellEffectiveChatId ??
     selectedChatId ??
@@ -1119,18 +1059,7 @@ function RemoteControlWorktreeChatView({
         message.worktreeLocalId === worktreeLocalId,
     )?.localChatId;
 
-  // Clamp to a chat the tab bar can actually show. `tabSummaries` hides
-  // optimistically-closed chats immediately, but `shellEffectiveChatId` -- which
-  // wins the chain above -- keeps resolving the closed chat until the desktop
-  // delta lands. In that window the transcript rendered a chat with no tab to
-  // highlight, which is the exact highlight/transcript mismatch this view is
-  // meant to prevent (CAN-2446). Clamping the derivation (rather than just the
-  // tab-bar prop) keeps every downstream consumer on the same chat.
-  // An empty `tabSummaries` means "still hydrating", not "nothing visible", so
-  // it is left alone.
   const effectiveChatId =
-    // A bound panel pane supplies its own chat id and is the authority for it;
-    // clamping would drop a just-created chat before its summary arrives.
     chatIdIsBound ||
     derivedChatId === undefined ||
     tabSummaries.length === 0 ||
@@ -1142,8 +1071,6 @@ function RemoteControlWorktreeChatView({
     effectiveChatIdRef.current = effectiveChatId;
   }, [effectiveChatId]);
 
-  // Persist the user's chat-tab pick so reload restores it (CAN-1225). The tab
-  // bar can also emit `null` (e.g. deselect); only a real id is worth storing.
   const handleSelectChatTab = (chatId: string | null): void => {
     effectiveChatIdRef.current = chatId ?? undefined;
     if (chatId) {
@@ -1162,9 +1089,6 @@ function RemoteControlWorktreeChatView({
     onSelectedChatIdChange?.(chatId ?? undefined);
   };
 
-  // CAN-1233: the `+` tab button. Mint a bare command id (a UUID satisfies the
-  // desktop `validateId` `[a-z0-9-]` rule), but keep cloud optimistic state in
-  // the same namespaced form its projection will emit.
   const [resumeRecoveryDraftChats, setResumeRecoveryDraftChats] = useState<
     ReadonlySet<string>
   >(() => new Set());
@@ -1174,7 +1098,7 @@ function RemoteControlWorktreeChatView({
       sessionId,
       workspaceLocalId,
       worktreeLocalId,
-      chatId,
+      draftKeyOf(chatId),
     ]);
   const handleCreateNewChat = (): void => createNewChat();
   const createNewChat = (recovery?: {
@@ -1205,6 +1129,7 @@ function RemoteControlWorktreeChatView({
         chatId: newChatId,
         worktreeLocalId,
         createdAt: new Date().toISOString(),
+        startedAsNew: true,
       },
     ]);
     effectiveChatIdRef.current = newChatId;
@@ -1289,15 +1214,6 @@ function RemoteControlWorktreeChatView({
       );
   };
 
-  // Close a chat tab (the tab close button). Optimistically hide it, move the
-  // selection to a neighbor if the closed tab was selected, and ask the desktop
-  // to close it. The desktop honors its own streaming/queued/pending-plan guard.
-  // The close button is hidden for streaming tabs (see ChatTabBar), so the common
-  // declined-close cannot be triggered here; the bounded timeout above is the
-  // backstop for any other decline (no removal delta) so a tab can never stay
-  // hidden indefinitely.
-  // The paired computer's schedules the closed chat runs, checked first, as
-  // in the panel grid.
   const archiveTargetRef = useRef<ArchiveScheduleCheckTarget>({
     sessionId,
     workspaceLocalId,
@@ -1314,8 +1230,6 @@ function RemoteControlWorktreeChatView({
     readArchiveTarget,
     JSON.stringify([sessionId, workspaceLocalId, worktreeLocalId]),
   );
-  // A close confirmed after the read picks its neighbor from the tabs and
-  // selection as they are then, not as they were at the click.
   const closeSelectionRef = useRef({ tabSummaries, selectedChatId });
   useEffect(() => {
     closeSelectionRef.current = { tabSummaries, selectedChatId };
@@ -1330,8 +1244,6 @@ function RemoteControlWorktreeChatView({
     const neighbor =
       index === -1 ? null : (visible[index - 1] ?? visible[index + 1] ?? null);
     const nextChatId = neighbor?.chatId ?? null;
-    // Seen at once by a close confirmed in the same warning: it picks its
-    // neighbor from the tabs left, and from the selection this one made.
     closeSelectionRef.current = {
       tabSummaries: visible.filter((summary) => summary.chatId !== chatId),
       selectedChatId: selected === chatId ? nextChatId : selected,
@@ -1358,8 +1270,6 @@ function RemoteControlWorktreeChatView({
         );
       }
       setSelectedChatId(nextChatId);
-      // The closed chat is gone, so its neighbor replaces it in the URL
-      // rather than leaving a Back step to a chat that no longer opens.
       onSelectedChatIdChange?.(nextChatId ?? undefined, { automatic: true });
     }
     setClosedChats((prev) =>
@@ -1378,9 +1288,6 @@ function RemoteControlWorktreeChatView({
     );
   };
 
-  // Snapshot transcript for the active chat, mapped to the neutral wire shape
-  // that seeds and extends the shared chat store as fuller history arrives.
-  // Live deltas arrive via the store's own `chat.message` subscription.
   const snapshotViewMessages = useMemo(
     () => selectChatMessagesByChatId(state.chatMessages, effectiveChatId),
     [state.chatMessages, effectiveChatId],
@@ -1408,11 +1315,13 @@ function RemoteControlWorktreeChatView({
       ? undefined
       : snapshotMessages[resumeFailedUserIndex];
 
-  // The shared ChatPanel needs a stable id before the host resolves (or reuses)
-  // the worktree's canonical empty tab. Keep the optimistic turn under this
-  // local-only key, then atomically adopt it into the returned chat below.
   const provisionalChatId = provisionalWorktreeChatId(worktreeLocalId);
+  const provisionalDraftKey = draftKeyOf(provisionalChatId);
   const activeChatId = effectiveChatId ?? provisionalChatId;
+  const startedAsNewChat = livePendingNewChats.some(
+    (pending) =>
+      pending.chatId === effectiveChatId && pending.startedAsNew === true,
+  );
   const cloudBackgroundTasks = useCloudChatBackgroundTasks(activeChatId);
   const cloudTaskStops = useCloudChatTaskStops(
     { projectId: workspaceLocalId, worktreeId: worktreeLocalId },
@@ -1424,8 +1333,6 @@ function RemoteControlWorktreeChatView({
   const transcriptReadHost = useMemo<TranscriptReadHost | null>(() => {
     if (!workspaceLocalId || !worktreeLocalId || !effectiveChatId) return null;
     if (workspaceLocalId.startsWith(CLOUD_ID_PREFIX))
-      // A cloud chat reads its delegates' own chats over the web core
-      // (CAN-6303); its field bodies stay unread here (no v2 content).
       return cloudDelegatePages
         ? {
             source: {
@@ -1471,10 +1378,6 @@ function RemoteControlWorktreeChatView({
   const lostShareId = accessLostSharedChatContainers?.[activeChatId];
   const accessLost = lostShareId !== undefined;
 
-  // The active chat's composer settings from the shared store (the shared
-  // ChatPanel's toggles write there, keyed by `activeChatId`). Carried inline
-  // on each send so the desktop honors the browser composer's plan-mode /
-  // thinking-level / proposal-mode. Primitive selectors — no shallow needed.
   const composerPlanMode = useChatStore(
     (s) => s.threads[activeChatId]?.planMode,
   );
@@ -1486,9 +1389,6 @@ function RemoteControlWorktreeChatView({
     (s) => s.threads[activeChatId]?.proposalMode,
   );
 
-  // Lazy per-chat history fetch. Fires a `portal.state.request` with scope
-  // `chat` whenever the user selects an unseen chat so the snapshot transcript
-  // (which seeds the store) is fetched on demand instead of bundled eagerly.
   const { loading: historyLoading } = useChatHistory({
     sessionId,
     chatId: effectiveChatId ?? null,
@@ -1500,26 +1400,24 @@ function RemoteControlWorktreeChatView({
     send: onSendCommand,
   });
 
-  // Pull the active summary before resolving the selected model's explicit
-  // harness below. Cloud summaries do not carry desktop's providerType.
   const activeSummary = useMemo(
     () => summaries.find((s) => s.chatId === effectiveChatId),
     [summaries, effectiveChatId],
   );
-  // The chat this pane shows is not known until the worktree's chats are
-  // read: the pane waits for them instead of offering a new chat, and a
-  // send waits too, so it can't start a chat beside the ones on their way.
   const chatUnknown = activeSummary === undefined && chatListStatus !== 'ready';
   const retryChatList = useCallback((): void => {
     const request = { workspaceLocalId, worktreeLocalId };
-    // A refused request never starts a read, so the list stays failed and
-    // Try again stays on screen to press again.
     void onSendCommand({
       type: 'portal.state.request',
       target: request,
       payload: { scope: 'worktree', target: request },
     }).catch(() => undefined);
   }, [onSendCommand, workspaceLocalId, worktreeLocalId]);
+  const pluginsUnread = activeSummary?.pluginSelectionsUnread === true;
+  const unreadPluginSelections = useMemo(
+    () => (pluginsUnread ? { onRetry: retryChatList } : undefined),
+    [pluginsUnread, retryChatList],
+  );
   const isCloudChat = workspaceLocalId.startsWith(CLOUD_ID_PREFIX);
   const awaitingFirstCloudChat =
     isCloudChat &&
@@ -1529,11 +1427,6 @@ function RemoteControlWorktreeChatView({
         worktree.localId === worktreeLocalId &&
         worktree.setupPhase === 'git-pending',
     );
-  // New Task's first message the server holds for this cloud worktree
-  // (REG-3094): shown sent, under the setup status, until it is in the first
-  // chat, with Stop taking it back. One taken back, or refused, stays on the server
-  // with its text and shows here as the send-failure notice: Edit puts the
-  // text in this composer, and Dismiss (or a send from here) lets it go.
   const heldFirstMessageRow = state.worktrees.find(
     (worktree) => worktree.localId === worktreeLocalId,
   );
@@ -1544,7 +1437,6 @@ function RemoteControlWorktreeChatView({
   const [restoredFirstMessage, setRestoredFirstMessage] = useState<{
     readonly workspaceLocalId: string;
     readonly worktreeLocalId: string;
-    /** The reserved first chat's id, so the restore follows its adoption. */
     readonly chatId: string;
     readonly nonce: number;
     readonly text: string;
@@ -1553,6 +1445,57 @@ function RemoteControlWorktreeChatView({
     heldFirstMessage === undefined
       ? null
       : `${CLOUD_ID_PREFIX}${heldFirstMessage.chatId}`;
+  const firstSend =
+    provisionalDraftKey in firstSends
+      ? firstSends[provisionalDraftKey]
+      : firstChatSendOf(provisionalDraftKey);
+  useEffect(() => {
+    saveFirstChatSend(provisionalDraftKey, firstSend);
+  }, [firstSend, provisionalDraftKey]);
+  const unansweredFirstChatId =
+    firstSend?.answered === true ? undefined : firstSend?.chatId;
+  if (firstSend !== undefined) {
+    if (firstSend.listed !== true) {
+      if (summaries.some((summary) => summary.chatId === firstSend.chatId))
+        setFirstSends((current) => ({
+          ...current,
+          [provisionalDraftKey]: { ...firstSend, listed: true },
+        }));
+    } else if (firstSend.answered === true && effectiveChatId === undefined) {
+      setFirstSends((current) => ({
+        ...current,
+        [provisionalDraftKey]: undefined,
+      }));
+    }
+  }
+  const isComposersOwnChat = (chatId: string): boolean => {
+    if (startedAsNewChat) return false;
+    if (firstSend !== undefined)
+      return (
+        firstSend.chatId === chatId ||
+        (firstSend.answered !== true &&
+          snapshotViewMessages.some(
+            (message) => message.localMessageId === firstSend.userMessageId,
+          ))
+      );
+    if (firstMessageChatId !== null) return firstMessageChatId === chatId;
+    if (chatHasConversation(activeSummary, snapshotViewMessages.length))
+      return false;
+    return (
+      !isCloudChat ||
+      (!transcriptPending &&
+        activeSummary?.cloudTitleIsPlaceholder === true &&
+        activeSummary.usage === undefined)
+    );
+  };
+  const continuesProvisionalChat =
+    effectiveChatId !== undefined && isComposersOwnChat(effectiveChatId);
+  const [composerChatId, setComposerChatId] = useState(activeChatId);
+  const composerMovesToChat =
+    composerChatId === provisionalChatId &&
+    activeChatId !== provisionalChatId &&
+    continuesProvisionalChat;
+  if (composerChatId !== activeChatId) setComposerChatId(activeChatId);
   const firstMessageWaiting =
     heldFirstMessage !== undefined &&
     (heldFirstMessage.status === 'held' ||
@@ -1576,7 +1519,6 @@ function RemoteControlWorktreeChatView({
             origin: 'portal',
             promptSource: 'human',
             enqueuedAtMs: 0,
-            // Shown as a sent prompt; only Stop applies: the server owns it.
             delivering: true,
             editLocked: true,
           },
@@ -1603,10 +1545,6 @@ function RemoteControlWorktreeChatView({
               }),
         }
       : null;
-  /**
-   * Stop on the held message, or Dismiss on one not sent: the server takes
-   * it back (Stop keeps its text for Edit; Dismiss lets the text go).
-   */
   const withdrawFirstMessage = async (
     mode: 'stop' | 'dismiss' = 'stop',
   ): Promise<void> => {
@@ -1628,9 +1566,6 @@ function RemoteControlWorktreeChatView({
       setWithdrawingFirstMessage(null);
     }
   };
-  // Edit restores from the server's copy, into this composer, at the click:
-  // keyed to the chat shown, so it is put back after the first chat is
-  // adopted and the composer resets for it, and only ever into that chat.
   const editFirstMessage = (text: string): void => {
     if (heldFirstMessage === undefined) return;
     setRestoredFirstMessage({
@@ -1649,13 +1584,9 @@ function RemoteControlWorktreeChatView({
     showsFirstMessage
       ? restoredFirstMessage
       : null;
-  // Its composer keeps the draft but sends nothing until the message is in
-  // (desktop queues follow-ups instead). Retry keeps the same held message.
   const firstMessageBlocksSend =
     (firstMessageWaiting || withdrawingFirstMessage !== null) &&
     showsFirstMessage;
-  // The cloud catalog exists before the worktree's first chat does. Keep
-  // using its owner-scoped projection while that chat is being provisioned.
   const availableModels =
     activeSummary?.availableModels ??
     (awaitingFirstCloudChat ? state.availableModels : undefined);
@@ -1663,8 +1594,6 @@ function RemoteControlWorktreeChatView({
     activeSummary?.providerAvailability ??
     (awaitingFirstCloudChat ? state.providerAvailability : undefined);
 
-  // Multi-repo directory-picker data. The workspace's child repos come from the
-  // projected shell state; the picker only renders for multi-repo workspaces.
   const activeWorkspace = useMemo(
     () => state.workspaces.find((w) => w.localId === workspaceLocalId),
     [state.workspaces, workspaceLocalId],
@@ -1677,21 +1606,14 @@ function RemoteControlWorktreeChatView({
       })),
     [activeWorkspace],
   );
-  // A cloud agent always starts at the worktree root (REG-3023), so a cloud
-  // multi-repo chat has no directory to pick.
   const isMultiRepo =
     !isCloudChat &&
     activeWorkspace?.type === 'multi-repo' &&
     childRepos.length > 0;
-  // The worktree chat tip (CAN-4904) names the project and the worktree as
-  // the desktop does: its label, else its branch. A new worktree's projected
-  // label is the generic "New worktree"; its branch is its own name.
   const activeWorktree = useMemo(
     () => state.worktrees.find((w) => w.localId === worktreeLocalId),
     [state.worktrees, worktreeLocalId],
   );
-  // The first turn's setup status reads this worktree's Git setup phase,
-  // clocked from its creation.
   const activeWorktreeSetupPhase = activeWorktree?.setupPhase;
   const activeWorktreeCreatedAt = activeWorktree?.createdAt;
   const activeWorktreeSetup = useMemo(
@@ -1717,57 +1639,26 @@ function RemoteControlWorktreeChatView({
     };
   }, [activeWorkspace, activeWorktree]);
 
-  // The provider session's cwd is fixed once the chat has started (its first
-  // turn spawns the process), so the directory picker must lock after that —
-  // mirroring desktop, which disables its picker once `hasStartedSession`.
-  // A chat has started when the projected summary already has a turn group or
-  // any transcript message is cached; a brand-new pending chat has neither.
   const hasStartedSession =
     (activeSummary?.chatTurnGroups?.length ?? 0) > 0 ||
     snapshotViewMessages.length > 0;
 
-  // Optimistic send-time composer state with no projection yet (CAN-1217):
-  //  - fast-mode has no projected value, so it starts off and is user-owned.
-  //  - the directory picker seeds from the projected `selectedRepoId` until the
-  //    user overrides it.
-  // Each is a single most-recently-touched `{chatId, value}` slot guarded by
-  // `chatId === activeChatId`: switching to a different chat deactivates the
-  // override (the composer falls back to that chat's projection/default), and it
-  // only reactivates if the user returns to the same chat before touching
-  // another. Touching a control in a second chat overwrites the slot, so an
-  // untouched-since prior chat is not remembered — acceptable because this is
-  // provisional, non-persisted state pending the CAN-1217 projection.
   const [repoOverride, setRepoOverride] = useState<{
     chatId: string;
     repoId: string | undefined;
   } | null>(null);
+  if (composerMovesToChat && repoOverride?.chatId === provisionalChatId)
+    setRepoOverride({ ...repoOverride, chatId: activeChatId });
   const repoOverrideActive = repoOverride?.chatId === activeChatId;
-  // Display value for the picker chip: an explicit root override shows as
-  // `undefined` ("Project root"); otherwise the projected repo id.
   const effectiveSelectedRepoId = repoOverrideActive
     ? repoOverride.repoId
     : activeSummary?.selectedRepoId;
-  // Wire value: an explicit root override must carry the `__workspace_root__`
-  // sentinel (not `undefined`) so the desktop overwrites a previously-selected
-  // child repo instead of preserving it (`chat-service` treats a null
-  // `selectedRepoId` as "no change"). See `resolveSendRepoId`.
   const wireSelectedRepoId = resolveSendRepoId({
     overrideActive: repoOverrideActive,
     overrideRepoId: repoOverride?.repoId,
     projectedRepoId: activeSummary?.selectedRepoId,
   });
 
-  // Optimistic model selection (CAN-1218). Unlike fast-mode, the model IS
-  // projected (`activeSummary.model`), so the override only bridges the brief
-  // window between the click and the projection round-trip: it is cleared once
-  // the projection catches up to the picked model (or the user switches chats),
-  // so a later desktop-side model change is always reflected. A rejected
-  // `portal.chat.set_model` never re-projects the model, so the override also
-  // rolls back on the command's streamed failure (`failedCommandErrors`,
-  // mirroring fast-mode) — otherwise the chip would stay stuck on a model the
-  // desktop refused (e.g. a flag-gated id its registry does not have).
-  // Render-phase reset (guarded so it can't loop), mirroring the directory
-  // picker.
   const [modelOverride, setModelOverride] = useState<{
     chatId: string;
     model: string;
@@ -1781,8 +1672,6 @@ function RemoteControlWorktreeChatView({
     executionHarness: modelOverride?.executionHarness,
   });
   const modelOverrideOption = modelOverrideMetadata.metadataRow;
-  // A provisional choice follows first-chat adoption, never an optimistic
-  // sibling tab (which is not counted in the projected summaries yet).
   const activeChatFollowsProvisional =
     isCloudChat &&
     !livePendingNewChats.some((pending) => pending.chatId === activeChatId) &&
@@ -1853,8 +1742,6 @@ function RemoteControlWorktreeChatView({
     providerHint: activeSummary?.providerType,
   });
   const effectiveModelOption = effectiveModelMetadata.metadataRow;
-  // Sign-in on add (REG-3030): a picker save or a Getting started row starts
-  // sign-in for the MCP servers it attaches; the Activity rail lists the rest.
   const mcpSignInWorkspaceId =
     cloudCapabilityCatalogWorkspaceId(workspaceLocalId);
   const mcpSignIn = useMcpSignInOnAdd({
@@ -1864,7 +1751,6 @@ function RemoteControlWorktreeChatView({
       ? {}
       : { workspaceId: mcpSignInWorkspaceId }),
   });
-  // Fast uses a separate chat-scoped setter; offer it once that chat exists.
   const fastModeSupported = isCloudChat
     ? activeSummary !== undefined &&
       effectiveModelOption?.supportsFastMode === true
@@ -1884,21 +1770,7 @@ function RemoteControlWorktreeChatView({
     effectiveModelOption?.harness ??
     effectiveModelOption?.provider ??
     activeProviderType;
-  // Keystone tri-state (design §9 A2): absent → provider fallback; [] →
-  // chip hidden; non-empty → the row's declared set, verbatim. Resolved
-  // through the same shared helper (and the same captured-harness fallback)
-  // the composer uses, so the transmitted level always equals the displayed
-  // one — including on legacy hosts that project only `thinkingLevels`.
   const effectiveThinkingLevels = effectiveModelMetadata.thinkingLevels;
-  // Pending cloud thinking settings, keyed by chat id — NOT a single
-  // most-recently-touched slot like the overrides above. A pending setter must
-  // survive the user visiting another chat and touching its thinking control;
-  // only the entry for the chat whose command was handled may be written,
-  // rolled back, or cleared.
-  // Each entry clears render-phase once the projection confirms it (mirroring
-  // the model override) so a later desktop-side change is always reflected;
-  // until confirmation the map is bounded by chats with an unresolved setter
-  // in this mounted view.
   const [thinkingSettingOverrides, setThinkingSettingOverrides] = useState<{
     readonly [chatId: string]: RemoteControlChatThinkingSetting;
   }>({});
@@ -1923,8 +1795,6 @@ function RemoteControlWorktreeChatView({
       : isCloudChat && activeSummary?.thinkingLevel === undefined
         ? 'default'
         : (composerThinkingLevel ?? 'off');
-  // Use the same model-aware clamp as desktop and the shared effort controls;
-  // a declared Low must survive even when Medium is also supported.
   const transmittedThinkingLevel =
     effectiveThinkingSetting === 'default' ||
     effectiveThinkingLevels.length === 0
@@ -1933,27 +1803,27 @@ function RemoteControlWorktreeChatView({
           effectiveThinkingSetting,
           effectiveThinkingLevels,
         );
-  // Inheritance defers on the wire and displays the host's High default. The
-  // store may still contain the concrete override being cleared.
   const displayedThinkingLevel = clampComposerThinkingLevel(
     effectiveThinkingSetting === 'default' ? 'high' : effectiveThinkingSetting,
     effectiveThinkingLevels,
   );
 
-  // Optimistic plugin-selection override (CAN-1219), mirroring the model
-  // override: hold the just-saved selection until the projected detail catches
-  // up (compared by a stable fingerprint), then clear it render-phase so a later
-  // desktop-side change is always reflected.
   const [pluginOverride, setPluginOverride] = useState<{
     chatId: string;
     selections: RemoteControlChatTabPluginSelections;
     fingerprint: string;
+    reported?: string;
   } | null>(null);
+  const reportedPlugins = pluginSelectionsFingerprint(
+    activeSummary?.pluginSelectionsDetail,
+  );
   if (
     pluginOverride &&
     (pluginOverride.chatId !== activeChatId ||
-      pluginSelectionsFingerprint(activeSummary?.pluginSelectionsDetail) ===
-        pluginOverride.fingerprint)
+      reportedPlugins === pluginOverride.fingerprint ||
+      (pluginOverride.reported !== undefined &&
+        activeSummary?.pluginSelectionsUnread !== true &&
+        reportedPlugins !== pluginOverride.reported))
   ) {
     setPluginOverride(null);
   }
@@ -1962,10 +1832,6 @@ function RemoteControlWorktreeChatView({
       ? pluginOverride.selections
       : activeSummary?.pluginSelectionsDetail;
 
-  // Selected capabilities the chat's bundle could not carry (REG-3042), as
-  // the server recorded them. The picker renders them as rows with a status
-  // and Remove; the producer's warnings are debug text and never shown.
-  // Desktop projections never set `capabilityBundles`.
   const pluginSelectionsUnavailable =
     activeSummary?.capabilityBundles?.unavailable;
 
@@ -1974,7 +1840,9 @@ function RemoteControlWorktreeChatView({
     value: boolean;
     commandId?: string;
   } | null>(null);
-  if (
+  if (composerMovesToChat && fastModeOverride?.chatId === provisionalChatId) {
+    setFastModeOverride({ ...fastModeOverride, chatId: activeChatId });
+  } else if (
     fastModeOverride &&
     (fastModeOverride.chatId !== activeChatId ||
       projectionConfirmsFastMode(activeSummary, fastModeOverride.value) ||
@@ -1984,18 +1852,12 @@ function RemoteControlWorktreeChatView({
     setFastModeOverride(null);
   }
   const fastModeTouched = fastModeOverride?.chatId === activeChatId;
-  // Seed the fast-mode chip from projected state. An untouched chip mirrors
-  // the host, while a touched chip stays optimistic until projection catches up.
   const effectiveFastMode =
     fastModeSupported === false
       ? false
       : fastModeTouched
         ? fastModeOverride.value
         : (activeSummary?.fastMode ?? false);
-  // The exact speed behind the chip. A touched chip is an explicit legacy Fast
-  // or Regular command until the projection confirms it; otherwise the
-  // projected speed wins, so a desktop Ultra fast choice is never shown as
-  // Regular from its `false` boolean.
   const effectiveSpeed: CodexSpeed | undefined =
     fastModeSupported === false
       ? undefined
@@ -2005,36 +1867,38 @@ function RemoteControlWorktreeChatView({
           : 'standard'
         : activeSummary?.speed;
 
-  // Reconcile the shared store's plan/thinking composer settings from the
-  // projected desktop state (CAN-1217, desktop → portal). `seedTabSettings`
-  // applies WITHOUT re-persisting so it never echoes back to the desktop. Keyed
-  // on the projected values only; the current store values ride refs so an
-  // unrelated local change never re-triggers the reconcile AND a field the
-  // desktop does not project is preserved (`seedTabSettings` writes all three
-  // at once, so a missing projected field must fall back to the live value
-  // rather than a hardcoded default that would clobber it).
   const seedTabSettings = useChatStore((s) => s.seedTabSettings);
-  // Roll a pre-host optimistic send back on a `portal.chat.send` rejection
-  // (CAN-1429). Selected by reference like the sibling store actions above —
-  // zustand actions are closure-based (they capture `set`/`get`, never `this`),
-  // so calling the detached reference is safe and the store makes stale or
-  // authoritative-superseded rollbacks a no-op.
   const rollbackOptimisticSend = useChatStore((s) => s.rollbackOptimisticSend);
-  // Pair each dispatched send's optimistic echo with its wire `userMessageId`
-  // so the store reconciles the authoritative echo by identity even when the
-  // host round trip outlives the text-skew window.
   const bindOptimisticSend = useChatStore((s) => s.bindOptimisticSend);
   const adoptThread = useChatStore((s) => s.adoptThread);
   const chatStoreApi = useChatStoreApi();
+  const activeDraftKey = draftKeyOf(activeChatId);
+  const chatSummariesRef = useRef(state.chatSummaries);
+  useLayoutEffect(() => {
+    chatSummariesRef.current = state.chatSummaries;
+  }, [state.chatSummaries]);
+  const firstSendReturnChatId = useCallback(
+    ({ chatId, startedChatId }: PendingFirstSend): string | undefined =>
+      chatId ??
+      chatSummariesRef.current.find(
+        (summary) => summary.chatId === startedChatId,
+      )?.chatId,
+    [],
+  );
   const pendingFirstSendsRef = useRef(new Map<string, PendingFirstSend>());
   const failedCommandErrorsRef = useRef(state.failedCommandErrors);
   const failedCommandRefusalsRef = useRef(state.failedCommandRefusals);
   const [sendFailure, setSendFailure] = useState<SendFailure | null>(null);
-  // Sends the desktop accepted but has not finished, keyed by command id. A
-  // rejection can still stream in as a failed command after the waited
-  // response returned.
   const acceptedSendsRef = useRef(
-    new Map<string, { chatId: string; optimisticLocalId?: string }>(),
+    new Map<
+      string,
+      {
+        chatId: string;
+        userMessageId: string;
+        giveBack: () => void;
+        optimisticLocalId?: string;
+      }
+    >(),
   );
   const showSendFailure = useCallback(
     (failure: SendFailure): void => {
@@ -2052,13 +1916,23 @@ function RemoteControlWorktreeChatView({
           localId: accepted.optimisticLocalId,
         });
       }
+      const shown =
+        chatStoreApi.getState().threads[accepted.chatId]?.messages ?? [];
+      if (
+        !shown.some(
+          (sent) =>
+            sent.messageId === accepted.userMessageId &&
+            !isOptimisticMessage(sent),
+        )
+      )
+        accepted.giveBack();
       setSendFailure({
         chatId: accepted.chatId,
         message,
         authored: failedCommandRefusalsRef.current?.[commandId] !== undefined,
       });
     },
-    [rollbackOptimisticSend, setSendFailure],
+    [chatStoreApi, rollbackOptimisticSend, setSendFailure],
   );
   const [localQueuedMessages, setLocalQueuedMessages] = useState<
     Array<{ chatId: string; message: RemoteControlQueuedMessage }>
@@ -2066,10 +1940,6 @@ function RemoteControlWorktreeChatView({
   const [pendingAdoptionTargets, setPendingAdoptionTargets] = useState<
     Record<string, string>
   >({});
-  // Keep each pending first send's latest visible selection without coupling
-  // canonical thread adoption to that selection. A later command response may
-  // still adopt/flush the pending turn, but only this mutable snapshot decides
-  // whether it is also allowed to navigate the shell.
   useEffect(() => {
     const sourceChatId = provisionalChatId;
     const pending = pendingFirstSendsRef.current.get(sourceChatId);
@@ -2086,12 +1956,13 @@ function RemoteControlWorktreeChatView({
             sourceChatId,
             'interrupted',
             webCoreRef.current,
+            firstSendReturnChatId(pending),
           );
         }
       }
       pendingFirstSends.clear();
     };
-  }, []);
+  }, [firstSendReturnChatId]);
   const rollbackPendingFirstSend = useCallback(
     (sourceChatId: string, expected?: PendingFirstSend): void => {
       const pending = pendingFirstSendsRef.current.get(sourceChatId);
@@ -2107,18 +1978,24 @@ function RemoteControlWorktreeChatView({
       const bufferedIds = new Set(
         pending.buffered.map((buffered) => buffered.id),
       );
+      const returnChatId = firstSendReturnChatId(pending);
       for (const buffered of pending.buffered.splice(0)) {
         discardBufferedFirstSend(
           buffered,
           sourceChatId,
           'interrupted',
           webCoreRef.current,
+          returnChatId,
         );
       }
       setLocalQueuedMessages((current) =>
         current.filter((entry) => !bufferedIds.has(entry.message.id)),
       );
       pendingFirstSendsRef.current.delete(sourceChatId);
+      setFirstSends((current) => ({
+        ...current,
+        [pending.draftKey]: undefined,
+      }));
       setPendingAdoptionTargets((current) => {
         if (current[sourceChatId] === undefined) return current;
         const next = { ...current };
@@ -2126,8 +2003,18 @@ function RemoteControlWorktreeChatView({
         return next;
       });
     },
-    [rollbackOptimisticSend, setLocalQueuedMessages],
+    [
+      firstSendReturnChatId,
+      rollbackOptimisticSend,
+      setFirstSends,
+      setLocalQueuedMessages,
+    ],
   );
+  useEffect(() => {
+    for (const [sourceChatId, pending] of pendingFirstSendsRef.current)
+      if (draftKeyOf(sourceChatId) !== pending.draftKey)
+        rollbackPendingFirstSend(sourceChatId, pending);
+  }, [draftKeyOf, rollbackPendingFirstSend]);
   const adoptPendingFirstSend = useCallback(
     async (
       sourceChatId: string,
@@ -2140,13 +2027,20 @@ function RemoteControlWorktreeChatView({
       ) {
         return;
       }
-      // Claim the handoff synchronously: the store adoption and selection
-      // update below can trigger the projection effect before buffered commands
-      // finish, and only one path may flush them.
       pending.adopting = true;
+      pending.chatId = targetChatId;
       setPendingAdoptionTargets((current) => ({
         ...current,
         [sourceChatId]: targetChatId,
+      }));
+      setFirstSends((current) => ({
+        ...current,
+        [pending.draftKey]: {
+          ...current[pending.draftKey],
+          userMessageId: pending.userMessageId,
+          chatId: targetChatId,
+          answered: true,
+        },
       }));
       clearPendingFirstSendDeadline(pending);
       adoptThread(sourceChatId, targetChatId);
@@ -2217,10 +2111,31 @@ function RemoteControlWorktreeChatView({
               result.result?.optimisticEchoOwnedByHost === true;
             if (buffered.attachmentAttempt)
               completeAttachmentSendIdentity(buffered.attachmentAttempt.key);
+            if (!isCloudLocalId(pending.workspaceLocalId)) {
+              const receiptId = result.result?.userMessageId;
+              acceptedSendsRef.current.set(result.commandId, {
+                chatId: targetChatId,
+                userMessageId:
+                  typeof receiptId === 'string'
+                    ? receiptId
+                    : buffered.userMessageId,
+                giveBack: () => buffered.giveBack(targetChatId),
+              });
+              const refusal = failedCommandErrorsRef.current[result.commandId];
+              if (refusal !== undefined)
+                failAcceptedSend(result.commandId, refusal);
+            }
             buffered.resolveDelivery?.();
           } catch (error) {
-            buffered.rejectDelivery?.(error);
-            // The command transport surfaces the queued-send failure.
+            buffered.rejectDelivery?.(
+              new BufferedSendFailure(targetChatId, error),
+            );
+            if (!isCloudLocalId(pending.workspaceLocalId))
+              showSendFailure({
+                chatId: targetChatId,
+                message: sendFailureMessage(error),
+                authored: isAuthoredSendFailure(error),
+              });
             setLocalQueuedMessages((current) =>
               current.filter((entry) => entry.message.id !== buffered.id),
             );
@@ -2248,13 +2163,8 @@ function RemoteControlWorktreeChatView({
               chatId: targetChatId,
             },
           });
-        } catch {
-          // Cancel is best-effort; the command transport surfaces failure.
-        }
+        } catch {}
       }
-      // A follow-up can be composed while the cancel round trip is pending.
-      // Drain again before deleting the provisional record so it cannot be
-      // stranded after the adoption claim.
       await flushBuffered();
       pendingFirstSendsRef.current.delete(sourceChatId);
       setPendingAdoptionTargets((current) => {
@@ -2266,19 +2176,18 @@ function RemoteControlWorktreeChatView({
     },
     [
       adoptThread,
+      failAcceptedSend,
       onSelectedChatIdChange,
       onSendCommand,
       sessionId,
+      setFirstSends,
       setLocalQueuedMessages,
       setPendingNewChats,
       setSelectedChatId,
+      showSendFailure,
     ],
   );
 
-  // A waited command may be accepted without returning a chat id (for example,
-  // while the desktop is reconnecting or when the HTTP wait expires). In that
-  // case the authoritative chat-summary/message projection completes the same
-  // pending-to-canonical handoff without dropping the optimistic in-flight UI.
   useEffect(() => {
     const sourceChatId = provisionalChatId;
     const pending = pendingFirstSendsRef.current.get(sourceChatId);
@@ -2302,9 +2211,6 @@ function RemoteControlWorktreeChatView({
     worktreeLocalId,
   ]);
 
-  // An accepted command can also fail asynchronously. Roll back only once the
-  // streamed command-failure projection names that command; a missing chat id
-  // in the immediate accepted response is not itself a failure.
   useEffect(() => {
     failedCommandErrorsRef.current = state.failedCommandErrors;
     failedCommandRefusalsRef.current = state.failedCommandRefusals;
@@ -2314,10 +2220,11 @@ function RemoteControlWorktreeChatView({
           ? undefined
           : state.failedCommandErrors[pending.commandId];
       if (error !== undefined) {
+        if (!pending.adopting) pending.giveBack();
         rollbackPendingFirstSend(sourceChatId, pending);
         if (!isCloudLocalId(pending.workspaceLocalId)) {
           showSendFailure({
-            chatId: sourceChatId,
+            chatId: pending.chatId ?? sourceChatId,
             message: error,
             authored:
               pending.commandId !== undefined &&
@@ -2373,8 +2280,6 @@ function RemoteControlWorktreeChatView({
     seedTabSettings,
   ]);
 
-  // Fire a persistent composer setter (CAN-1217, portal → desktop). Resolved
-  // command errors and transport rejections both invoke the rollback callback.
   const fireComposerSetter = (
     command: {
       type: string;
@@ -2400,24 +2305,7 @@ function RemoteControlWorktreeChatView({
         return false;
       });
   };
-  /**
-   * Publishes {@link handleCreateNewChat} to the host (the mobile top bar).
-   *
-   * Two indirections, both load-bearing. `handleCreateNewChat` is a plain
-   * function rebuilt on every render, so registering it directly would re-run
-   * the effect every render and hand the host a new identity each time; the
-   * ref holds the latest closure while the registered wrapper stays stable, so
-   * the host's button never re-renders for that reason and never calls a stale
-   * closure either. Deregistering with `null` on unmount matters because the
-   * top bar outlives this view: navigating from an active conversation to the
-   * New Task surface unmounts the chat view, and a top bar still holding the
-   * old handler would offer new chat on a surface that IS a new chat.
-   */
   const createNewChatRef = useRef(handleCreateNewChat);
-  // Refreshed in an effect, not during render: writing a ref while rendering is
-  // a lint error here and a correctness hazard in general. The `useRef` seed
-  // already holds the first render's closure, and effects run after every
-  // render, so the ref is current well before any tap can reach it.
   useEffect(() => {
     createNewChatRef.current = handleCreateNewChat;
   });
@@ -2504,9 +2392,6 @@ function RemoteControlWorktreeChatView({
   const handleThinkingLevelCommand = (next: ThinkingSetting): void => {
     if (!effectiveChatId) return;
     const previous = effectiveThinkingSetting;
-    // Capture the chat this command belongs to: the write below and the
-    // rollback on failure must touch only ITS map entry, even if the user has
-    // switched to another chat by the time the setter resolves.
     const commandChatId = activeChatId;
     if (isCloudChat) {
       setThinkingSettingOverrides((current) => ({
@@ -2569,12 +2454,6 @@ function RemoteControlWorktreeChatView({
   ): Promise<boolean> => {
     if (!effectiveChatId && !awaitingFirstCloudChat)
       return Promise.resolve(false);
-    // Optimistic chip update, then the persistent `portal.chat.set_model`
-    // setter. On success the desktop re-projects the authoritative model,
-    // which clears the override above; on rejection (the desktop validates via
-    // `resolveKnownModel`) the recorded commandId matches the streamed failure
-    // and rolls the override back, and a transport rejection clears it
-    // directly (mirroring `handleFastModeCommand`).
     const selectionToken = Symbol();
     setModelOverride({
       chatId: activeChatId,
@@ -2599,8 +2478,6 @@ function RemoteControlWorktreeChatView({
       buildRemoteControlChatSetModelCommand({
         workspaceLocalId,
         worktreeLocalId,
-        // The cloud adapter resolves this provisional panel to the first chat
-        // before issuing its PATCH; no provisional id reaches the server.
         chatId: effectiveChatId ?? provisionalChatId,
         model: nextModel,
         executionHarness,
@@ -2668,13 +2545,13 @@ function RemoteControlWorktreeChatView({
     next: RemoteControlChatTabPluginSelections,
     base?: PluginsPickerSaveBase,
   ): Promise<void> => {
-    // Optimistic chip/selector update, then the persistent
-    // `portal.chat.set_plugin_selections` setter. The desktop normalizes and
-    // re-projects the authoritative selections, which clears the override.
     setPluginOverride({
       chatId: activeChatId,
       selections: next,
       fingerprint: pluginSelectionsFingerprint(next),
+      ...(isCloudLocalId(workspaceLocalId)
+        ? {}
+        : { reported: reportedPlugins }),
     });
     if (!effectiveChatId) return Promise.resolve();
     const command = buildRemoteControlChatSetPluginSelectionsCommand({
@@ -2682,19 +2559,11 @@ function RemoteControlWorktreeChatView({
       worktreeLocalId,
       chatId: effectiveChatId,
       selections: next,
-      // A cloud chat's save names the defaults the picker showed (CAN-9977).
       ...(isCloudLocalId(workspaceLocalId) &&
       base?.defaultsRevision !== undefined
         ? { basedOnDefaultsRevision: base.defaultsRevision }
         : {}),
     });
-    // Preserve the desktop-connected portal's existing best-effort behavior.
-    // Only cloud slash rows need to await the version-guarded hot swap before
-    // their invocation text is inserted.
-    if (!isCloudLocalId(workspaceLocalId)) {
-      void fireComposerSetter(command);
-      return Promise.resolve();
-    }
     const clearMatchingOverride = (): void => {
       setPluginOverride((current) =>
         current?.chatId === activeChatId &&
@@ -2703,11 +2572,23 @@ function RemoteControlWorktreeChatView({
           : current,
       );
     };
+    if (!isCloudLocalId(workspaceLocalId))
+      return withPickerRefusal(
+        saveRemoteControlChatPluginSelections(onSendCommand, {
+          workspaceLocalId,
+          worktreeLocalId,
+          chatId: effectiveChatId,
+          selections: next,
+          ...pickerBase(base),
+        }),
+      ).catch((error: unknown) => {
+        clearMatchingOverride();
+        throw error;
+      });
     return onSendCommand(command)
       .then((response) => {
         if (response.error !== undefined) {
           clearMatchingOverride();
-          // The picker keeps the person's edits for the chat it shows next.
           if (response.errorCode === 'workspace_defaults_changed')
             throw new PluginsPickerDefaultsChangedError();
           throw new Error(response.error);
@@ -2751,7 +2632,6 @@ function RemoteControlWorktreeChatView({
       ? createCloudSubmissionTiming('send')
       : undefined;
     const sendChatId = activeChatId;
-    // Cloud chats report send failures through the cloud send banner.
     const reportsSendFailure = !isCloudLocalId(workspaceLocalId);
     setSendFailure(null);
     const signature = JSON.stringify({
@@ -2778,13 +2658,9 @@ function RemoteControlWorktreeChatView({
     const payload = buildChatSendPayload({
       workspaceLocalId,
       worktreeLocalId,
-      // Preserve the host's empty-tab reuse contract on the first send. The
-      // canonical id is returned by the command and adopted below.
       selectedChatId: effectiveChatId ?? null,
       text: trimmed,
       userMessageId,
-      // Serialized `@`-mention pills minted by the shared panel's composer
-      // (CAN-742 follow-up); the desktop persists them with the user message.
       fileReferences: sharedChat ? undefined : context.fileReferences,
       cloudAttachments: sharedChat ? undefined : context.cloudAttachments,
       planReviewApproval: sharedChat ? undefined : context.planReviewApproval,
@@ -2796,15 +2672,31 @@ function RemoteControlWorktreeChatView({
             : false,
       thinkingLevel: sharedChat ? undefined : transmittedThinkingLevel,
       proposalMode: sharedChat ? undefined : composerProposalMode,
-      // Only carry fast-mode once the user has actually toggled it, so an
-      // untouched composer never overrides the desktop chat's default.
       fastMode: !sharedChat && fastModeTouched ? effectiveFastMode : undefined,
       selectedRepoId: sharedChat ? undefined : wireSelectedRepoId,
     });
     if (cloudTurnTiming !== undefined)
       bindCloudSubmissionTiming(payload, cloudTurnTiming);
+    const returned: ReturnedSend = context.planReviewApproval
+      ? { text: '', fileReferences: [] }
+      : {
+          text: trimmed,
+          fileReferences: cloudFileReferencesForEditor(context.fileReferences),
+        };
+    let startedFirstSend: PendingFirstSend | undefined;
+    const giveBack = (targetChatId?: string): void => {
+      const returnChatId =
+        targetChatId ??
+        (startedFirstSend && firstSendReturnChatId(startedFirstSend));
+      const returnKey =
+        returnChatId === undefined ? activeDraftKey : draftKeyOf(returnChatId);
+      keepReturnedSend(returnKey, returned);
+      returnSentFiles(returnKey, context.cloudAttachments);
+    };
     const pendingFirstSend =
-      pendingFirstSendsRef.current.get(provisionalChatId);
+      sendChatId === provisionalChatId || sendChatId === firstSend?.chatId
+        ? pendingFirstSendsRef.current.get(provisionalChatId)
+        : undefined;
     if (pendingFirstSend) {
       const id =
         cloudTurnTiming === undefined
@@ -2812,19 +2704,23 @@ function RemoteControlWorktreeChatView({
           : conversationV2RequestEntryId(cloudTurnTiming.requestId);
       const buffered: BufferedFirstChatSend = {
         id,
+        userMessageId,
+        giveBack,
         payload,
         attachments: context.cloudAttachments,
         attachmentAttempt: attachmentAttempt
           ? { key: attachmentAttempt.key, signature }
           : undefined,
       };
-      const delivery = attachmentAttempt
-        ? new Promise<void>((resolveDelivery, rejectDelivery) => {
-            buffered.resolveDelivery = resolveDelivery;
-            buffered.rejectDelivery = rejectDelivery;
-          })
-        : undefined;
+      const delivery = new Promise<void>((resolveDelivery, rejectDelivery) => {
+        buffered.resolveDelivery = resolveDelivery;
+        buffered.rejectDelivery = rejectDelivery;
+      });
       pendingFirstSend.buffered.push(buffered);
+      if (context.optimisticLocalId !== undefined)
+        rollbackOptimisticSend(sendChatId, {
+          localId: context.optimisticLocalId,
+        });
       setLocalQueuedMessages((current) => [
         ...current,
         {
@@ -2842,13 +2738,20 @@ function RemoteControlWorktreeChatView({
     }
     const { optimisticLocalId } = context;
     if (!effectiveChatId) {
+      const startedChatId = isCloudChat
+        ? `${CLOUD_ID_PREFIX}${crypto.randomUUID()}`
+        : undefined;
+      if (startedChatId !== undefined) payload.startedChatId = startedChatId;
       const pending: PendingFirstSend = {
+        draftKey: provisionalDraftKey,
+        startedChatId,
         workspaceLocalId,
         worktreeLocalId,
         userMessageId,
         selectedChatId: sendChatId,
         buffered: [],
         stopRequested: false,
+        giveBack,
         optimisticLocalId,
         adopting: false,
       };
@@ -2856,24 +2759,17 @@ function RemoteControlWorktreeChatView({
         rollbackPendingFirstSend(sendChatId, pending);
       }, REMOTE_CONTROL_COMMAND_DEFAULT_EXPIRATION_MS);
       pendingFirstSendsRef.current.set(sendChatId, pending);
+      startedFirstSend = pending;
+      setFirstSends((current) => ({
+        ...current,
+        [provisionalDraftKey]: { userMessageId, chatId: startedChatId },
+      }));
     }
-    // Bind the panel-minted optimistic echo to the `userMessageId` this send
-    // carries on the wire: the desktop's authoritative echo returns under that
-    // id with a dispatch-time `createdAtMs`, which a slow round trip pushes
-    // past the store's text-skew reconcile window. The identity binding
-    // removes the optimistic bubble regardless; rollback below clears it.
     if (optimisticLocalId !== undefined) {
       bindOptimisticSend(sendChatId, { optimisticLocalId, userMessageId });
     }
-    // Capture the chat id and optimistic id AT SEND TIME. A rejection that
-    // resolves after the user has switched tabs must roll back the thread where
-    // the optimistic bubble was created — `activeChatId` here — not whatever
-    // thread is selected when the rejection lands (CAN-1429). `optimisticLocalId`
-    // is present only for an idle-path send; a queued follow-up leaves it
-    // undefined so its rejection can never lower the active host turn.
     return (async (): Promise<void> => {
       try {
-        // A replacement must retire the server's copy under the same rollback handling.
         if (notSentFirstMessage !== null) await withdrawFirstMessage('dismiss');
         const result = await onSendCommand({
           type: 'portal.chat.send',
@@ -2885,11 +2781,6 @@ function RemoteControlWorktreeChatView({
         }
         if (attachmentAttempt)
           completeAttachmentSendIdentity(attachmentAttempt.key);
-        // A retry after a lost response (same `userMessageId`) starts no turn
-        // and emits no new echo, so nothing else would reconcile its
-        // optimistic row; the committed message stands. The desktop answers
-        // `already_applied`, or the server replays the lost attempt's own
-        // receipt after its echo already reached this thread.
         const receiptMessageId = result.result?.userMessageId;
         const appliedMessageId =
           typeof receiptMessageId === 'string'
@@ -2912,6 +2803,26 @@ function RemoteControlWorktreeChatView({
         }
         const next = result.chatId;
         const pending = pendingFirstSendsRef.current.get(sendChatId);
+        if (
+          startedFirstSend !== undefined &&
+          pending === undefined &&
+          startedFirstSend.chatId === undefined
+        ) {
+          startedFirstSend.chatId = next;
+          const late: FirstChatSend = {
+            userMessageId,
+            chatId: next ?? startedFirstSend.startedChatId,
+            answered: next !== undefined,
+          };
+          const saved = firstChatSendOf(provisionalDraftKey);
+          if (saved === undefined || saved.userMessageId === userMessageId)
+            saveFirstChatSend(provisionalDraftKey, late);
+          setFirstSends((current) =>
+            current[provisionalDraftKey] === undefined
+              ? { ...current, [provisionalDraftKey]: late }
+              : current,
+          );
+        }
         if (pending) {
           pending.commandId = result.commandId;
           if (failedCommandErrorsRef.current[result.commandId] !== undefined) {
@@ -2924,9 +2835,12 @@ function RemoteControlWorktreeChatView({
               'Portal chat send failed.',
             );
           }
-        } else if (reportsSendFailure) {
+        }
+        if (reportsSendFailure && (!pending || next)) {
           acceptedSendsRef.current.set(result.commandId, {
-            chatId: sendChatId,
+            chatId: next ?? sendChatId,
+            userMessageId: appliedMessageId,
+            giveBack,
             optimisticLocalId: echoNotOwnedHere ? undefined : optimisticLocalId,
           });
           const streamedError =
@@ -2939,12 +2853,16 @@ function RemoteControlWorktreeChatView({
           await adoptPendingFirstSend(sendChatId, next, pending);
         }
       } catch (error) {
-        // Pre-host rejection: return the composer to idle by rolling this exact
-        // optimistic send back. The store no-ops the call when the raise was
-        // already superseded (an authoritative frame won the race, or a newer
-        // send owns it) or when there was no optimistic row (a queued send), so
-        // this never lowers an authoritative or newer turn.
+        const returnChatId =
+          startedFirstSend && firstSendReturnChatId(startedFirstSend);
         const pending = pendingFirstSendsRef.current.get(sendChatId);
+        if (
+          pending === undefined &&
+          firstChatSendOf(provisionalDraftKey)?.userMessageId ===
+            userMessageId &&
+          startedFirstSend?.chatId === undefined
+        )
+          saveFirstChatSend(provisionalDraftKey, undefined);
         if (pending) {
           rollbackPendingFirstSend(sendChatId, pending);
         } else if (optimisticLocalId !== undefined) {
@@ -2952,15 +2870,14 @@ function RemoteControlWorktreeChatView({
         }
         if (reportsSendFailure) {
           setSendFailure({
-            chatId: sendChatId,
+            chatId: returnChatId ?? sendChatId,
             message: sendFailureMessage(error),
             authored: isAuthoredSendFailure(error),
           });
         }
-        // The command transport surfaces its own delivery/error UI. Propagate
-        // failure to the composer as the delivery acknowledgement so ready
-        // attachment refs remain available for retry.
-        throw error;
+        throw returnChatId === undefined
+          ? error
+          : new BufferedSendFailure(returnChatId, error);
       }
     })();
   };
@@ -2987,7 +2904,6 @@ function RemoteControlWorktreeChatView({
   };
 
   const handleStop = (): void => {
-    // The held first message has no turn to cancel: Stop takes it back.
     if (firstMessageWaiting && showsFirstMessage) {
       void withdrawFirstMessage('stop').catch(() => undefined);
       return;
@@ -3010,13 +2926,10 @@ function RemoteControlWorktreeChatView({
             chatId: effectiveChatId,
           },
         });
-      } catch {
-        // Cancel is best-effort; ignore rejection to avoid an unhandled reject.
-      }
+      } catch {}
     })();
   };
 
-  // A cloud chat's agent asks in the composer, as on desktop (CAN-5652).
   const cloudQuestion = useCloudComposerQuestion(
     isCloudChat ? activeChatId : undefined,
   );
@@ -3029,7 +2942,6 @@ function RemoteControlWorktreeChatView({
     failedCommandErrors: state.failedCommandErrors,
     onSendCommand,
   });
-  // A paired desktop's question is asked in the composer too.
   const remoteControlQuestion = useRemoteControlComposerQuestion(
     isCloudChat ? null : askUserInteraction,
     isCloudChat
@@ -3037,14 +2949,9 @@ function RemoteControlWorktreeChatView({
       : {
           workspaceLocalId,
           chatId: effectiveChatId,
-          // A missing row means the computer's rows are withheld: treat the
-          // request as unreachable, never as settled.
           offline: commandsDisabled || activeSummary === undefined,
         },
   );
-  // CAN-4716: "Use <model>" on a Codex account model notice switches this
-  // paired chat's model, then resends the prior user message. Cloud chats and
-  // view-only shares render the notice read-only.
   const modelAccessInteraction = useRemoteControlModelAccessRecoveryInteraction(
     {
       messages: snapshotMessages,
@@ -3090,7 +2997,8 @@ function RemoteControlWorktreeChatView({
   }, [setLocalQueuedMessages, visibleHostEntryIds]);
 
   const queuedMessages = useMemo(() => {
-    const pendingTargetChatId = pendingAdoptionTargets[provisionalChatId];
+    const pendingTargetChatId =
+      pendingAdoptionTargets[provisionalChatId] ?? unansweredFirstChatId;
     const showPendingQueue =
       activeChatId === provisionalChatId ||
       activeChatId === pendingTargetChatId;
@@ -3114,10 +3022,12 @@ function RemoteControlWorktreeChatView({
     localQueuedMessages,
     pendingAdoptionTargets,
     provisionalChatId,
+    unansweredFirstChatId,
     visibleHostEntryIds,
   ]);
   const pendingQueuedMessageIds = useMemo(() => {
-    const pendingTargetChatId = pendingAdoptionTargets[provisionalChatId];
+    const pendingTargetChatId =
+      pendingAdoptionTargets[provisionalChatId] ?? unansweredFirstChatId;
     const showPendingQueue =
       activeChatId === provisionalChatId ||
       activeChatId === pendingTargetChatId;
@@ -3140,35 +3050,13 @@ function RemoteControlWorktreeChatView({
     localQueuedMessages,
     pendingAdoptionTargets,
     provisionalChatId,
+    unansweredFirstChatId,
     visibleHostEntryIds,
   ]);
 
-  /**
-   * A chat whose FIRST send is still in flight: queued work exists, and the
-   * transcript has not produced anything yet.
-   *
-   * This is the last leg of the guest handoff, and nothing else covered it.
-   * `transcriptPending` is false because stage two settled; `historyLoading` is
-   * false because it clears when the history request DISPATCHES rather than
-   * when data lands; and the `messageCount > 0` clause that covers that same
-   * post-dispatch window for an existing chat cannot fire on a chat that has no
-   * messages yet. What rendered instead was the generic "send a message" empty
-   * state — an idle instruction, on a chat whose send was already in flight,
-   * which is why the surface read as finished and static until the first turn
-   * event arrived.
-   *
-   * Deliberately keyed on the QUEUE rather than on message counts: a chat the
-   * user opened and has not sent on is genuinely empty and must be allowed to
-   * reach its resting state, so a signal that can never clear (an empty
-   * transcript) would spin forever.
-   *
-   * It drives the "starting your chat" row under the queued bubble inside the
-   * transcript column, not the full-area empty-state placeholder.
-   */
   const firstSendInFlight =
     queuedMessages.length > 0 && snapshotViewMessages.length === 0;
 
-  // Voice mode's view covers this panel, never the sidebar (CAN-8468).
   const [voiceModeHost, setVoiceModeHost] = useState<HTMLElement | null>(null);
   const voiceModeComputerName =
     useSelectedDirectComputerClient().selection?.name;
@@ -3194,14 +3082,6 @@ function RemoteControlWorktreeChatView({
             <div className="shrink-0">
               <ChatTabBar
                 summaries={tabSummaries}
-                // Highlight what is actually RENDERED, not the local pick. The
-                // transcript below is driven by `effectiveChatId`, which prefers the
-                // shell's derivation; highlighting `selectedChatId` let the two
-                // diverge whenever the shell resolved a chat the local state had not
-                // adopted — e.g. opening a worktree whose live chat was started by a
-                // hook, which rendered the hook chat while the tab bar highlighted
-                // the restored first tab (CAN-2446). The standalone tab bar below
-                // already highlights the id it renders.
                 selectedChatId={effectiveChatId ?? null}
                 onSelect={handleSelectChatTab}
                 onCreateNew={sharedChat ? undefined : handleCreateNewChat}
@@ -3222,9 +3102,6 @@ function RemoteControlWorktreeChatView({
               />
             </div>
           )}
-          {/* Without the tab bar (a bound panel), the cloud chat's Secrets
-          control floats at the panel's top edge; it renders nothing while
-          the chat holds no secret. */}
           {isCloudChat &&
           effectiveChatId &&
           (hideChatTabBar || !showChatTabBar) ? (
@@ -3235,13 +3112,6 @@ function RemoteControlWorktreeChatView({
               />
             </div>
           ) : null}
-          {/* Height-constrained slot for the shared ChatPanel: the panel renders
-          `h-full`, so it must sit in a `min-h-0 flex-1` flex child rather than
-          competing with the tab bar's height inside the section's flex column.
-          Without this the panel's `h-full` resolves to the full section height,
-          the tab-bar height overflows the section, and (with a long transcript)
-          the composer's toolbar row is pushed below the viewport fold instead
-          of the transcript scrolling internally (CAN-1221). */}
           <div className="flex min-h-0 flex-1 flex-col">
             <PipelineRunReceiptHostProvider host={pipelineRunHost}>
               <ModelAccessRecoveryInteractionProvider
@@ -3260,8 +3130,6 @@ function RemoteControlWorktreeChatView({
                       messages: snapshotMessages,
                       turnEnd: activeSummary?.lastTurnEnd,
                       turnActive: activeSummary?.turnActive,
-                      // Worktree chats only; Cowork retry stays a recorded
-                      // divergence (CAN-7435).
                       supported:
                         failureRetrySupported &&
                         !isCloudChat &&
@@ -3282,8 +3150,6 @@ function RemoteControlWorktreeChatView({
                       sharedChat ? undefined : activeSummary?.forkContext
                     }
                     composerNotice={
-                      // Each member takes its rank in the composer's one-notice
-                      // slot here: the fragment is opaque to the panel.
                       <>
                         {transcriptPending &&
                         snapshotViewMessages.length > 0 ? (
@@ -3320,17 +3186,15 @@ function RemoteControlWorktreeChatView({
                                 row.retryBlockedReason ===
                                 'insufficient_credits',
                             ),
-                            // This view renders no No billing source notice;
-                            // the paired desktop's composer owns it.
                             noBillingSource: false,
                             aiCreditsBannerVisible: false,
                           }).queuedCreditNoticeVisible && (
-                            // Provider choice lives on the paired desktop's
-                            // composer notice (CAN-6860), so this one only says
-                            // the message is saved and offers no purchase.
                             <ComposerNoticeRank kind="credits-held">
                               <CreditsNotice
                                 condition="queued_held"
+                                heldUntilRetry={queuedMessages.some(
+                                  (row) => row.heldUntilRetry === true,
+                                )}
                                 owner={REMOTE_CONTROL_QUEUED_CREDITS_OWNER}
                                 placement="composer"
                                 purchase={
@@ -3340,8 +3204,6 @@ function RemoteControlWorktreeChatView({
                             </ComposerNoticeRank>
                           )}
                         {sendFailure?.chatId === activeChatId ? (
-                          // A later send's failure: news only, dropped when
-                          // outranked.
                           <ComposerNoticeRank kind="send-refused">
                             <SendFailureNotice
                               message={sendFailure.message}
@@ -3351,8 +3213,6 @@ function RemoteControlWorktreeChatView({
                           </ComposerNoticeRank>
                         ) : null}
                         {notSentFirstMessage !== null ? (
-                          // Not a plain clear: dismissing withdraws the
-                          // message, so it waits as a blocker, never drops.
                           <ComposerNoticeRank kind="first-send-failed">
                             <SendFailureNotice
                               message={notSentFirstMessage.message}
@@ -3374,16 +3234,18 @@ function RemoteControlWorktreeChatView({
                       firstMessageBlocksSend || modelOverride !== null
                     }
                     draftCarryKey={
-                      // Creating a bound panel mounts another view instance; its
-                      // local recovery set is empty, but the staged draft survives.
                       resumeRecoveryDraftChats.has(activeChatId) ||
                       carriedComposerDrafts.has(
                         resumeRecoveryDraftKey(activeChatId),
                       )
                         ? resumeRecoveryDraftKey(activeChatId)
                         : heldFirstMessage !== undefined && showsFirstMessage
-                          ? provisionalChatId
+                          ? provisionalDraftKey
                           : undefined
+                    }
+                    firstSendAnswered={firstSend?.answered}
+                    startedAsChatId={
+                      continuesProvisionalChat ? provisionalChatId : undefined
                     }
                     restoreDraft={
                       restoresFirstMessage === null
@@ -3401,6 +3263,9 @@ function RemoteControlWorktreeChatView({
                     question={cloudQuestion ?? remoteControlQuestion}
                     chatId={activeChatId}
                     snapshotMessages={snapshotMessages}
+                    snapshotHasOlderMessages={
+                      state.cloudChatHasOlderMessages?.[activeChatId]
+                    }
                     snapshotTurnGroups={activeSummary?.chatTurnGroups}
                     projectName={activeWorkspace?.name}
                     transcriptEpoch={transcriptEpochByChat?.[activeChatId]}
@@ -3512,17 +3377,20 @@ function RemoteControlWorktreeChatView({
                               effectiveChatId,
                             ]),
                             allowed: activeSummary.deferredToolsAllowed,
-                            save: (selections, allowed): Promise<void> =>
-                              saveRemoteControlDeferredPluginPolicy(
-                                onSendCommand,
-                                {
-                                  kind: 'worktree',
-                                  workspaceLocalId,
-                                  worktreeLocalId,
-                                  chatId: effectiveChatId,
-                                  selections,
-                                  deferredToolsAllowed: allowed,
-                                },
+                            save: (selections, allowed, base): Promise<void> =>
+                              withPickerRefusal(
+                                saveRemoteControlDeferredPluginPolicy(
+                                  onSendCommand,
+                                  {
+                                    kind: 'worktree',
+                                    workspaceLocalId,
+                                    worktreeLocalId,
+                                    chatId: effectiveChatId,
+                                    selections,
+                                    ...pickerBase(base),
+                                    deferredToolsAllowed: allowed,
+                                  },
+                                ),
                               ),
                           }
                         : undefined
@@ -3531,6 +3399,9 @@ function RemoteControlWorktreeChatView({
                     {...(pluginSelectionsUnavailable === undefined
                       ? {}
                       : { pluginSelectionsUnavailable })}
+                    {...(unreadPluginSelections === undefined
+                      ? {}
+                      : { unreadPluginSelections })}
                     visibleStatus={visibleStatus}
                     fastMode={effectiveFastMode}
                     speed={effectiveSpeed}
@@ -3579,7 +3450,7 @@ interface RemoteControlStandaloneChatViewProps {
   hydrating: boolean;
   transcriptPending?: boolean;
   onSendCommand: NonNullable<RemoteControlPanelProps['onSendCommand']>;
-  pendingSend?: { chatId: string; commandId: string };
+  pendingSend?: PendingStandaloneSend;
 }
 
 function RemoteControlStandaloneChatView({
@@ -3598,10 +3469,6 @@ function RemoteControlStandaloneChatView({
   const router = useRouter();
   const composerContainer = useRef<HTMLDivElement>(null);
   const gitHubStarPromptStore = useGitHubStarPromptStore();
-  // TODO(CAN-932): standalone/cowork chat still owns the legacy transcript,
-  // optimistic merge, and composer adapter. Its shared ChatPanel adoption and
-  // the deletion of those remaining portal-chat helpers are intentionally
-  // deferred from the CAN-742 worktree-chat corrective scope.
   const targetChatId = target.standaloneChatId;
   const [overrideChat, setOverrideChat] = useState<{
     baseChatId: string;
@@ -3620,16 +3487,27 @@ function RemoteControlStandaloneChatView({
   const [optimisticMessages, setOptimisticMessages] = useState<
     RemoteControlChatMessageView[]
   >([]);
-  // Sends the desktop accepted but has not finished. A rejection can still
-  // stream in as a failed command; it ends the optimistic turn like an
-  // immediate rejection does.
+  const [submittedPrompts, setSubmittedPrompts] = useState<
+    ReadonlyMap<string, StandaloneSubmission>
+  >(() => new Map());
+  const trackedSubmissions = trackStandaloneSubmission(
+    submittedPrompts,
+    pendingSend,
+    resolvedChatId,
+    messages,
+  );
+  if (trackedSubmissions !== submittedPrompts)
+    setSubmittedPrompts(trackedSubmissions);
   const [acceptedSends, setAcceptedSends] = useState<
     Array<{
       commandId: string;
       chatId: string;
-      text: string;
+      returned: RefusedStandaloneSend;
       optimisticIds: ReadonlySet<string>;
     }>
+  >([]);
+  const [refusedSends, setRefusedSends] = useState<
+    readonly RefusedStandaloneSend[]
   >([]);
   const [sendFailure, setSendFailure] = useState<SendFailure | null>(null);
   const [reportedPendingSend, setReportedPendingSend] = useState<string | null>(
@@ -3650,19 +3528,14 @@ function RemoteControlStandaloneChatView({
   const standaloneChat = state.standaloneChats.find(
     (c) => c.localId === targetChatId,
   );
-  // A typed send while the turn runs may steer it (CAN-10289). Sends decide
-  // from the chat they go to, as the latest shell state has it.
   const coworkSteer = useCoworkRunningTurnSend(
     state.standaloneChats.find((c) => c.localId === resolvedChatId),
   );
-  // The first send that steers wears the first-steer note (CAN-10306).
   const noteSteeredSend = useFirstSteerNoteArming();
   const standaloneChatsRef = useRef(state.standaloneChats);
   useLayoutEffect(() => {
     standaloneChatsRef.current = state.standaloneChats;
   }, [state.standaloneChats]);
-  // This view's sends still waiting for their receipt: another send meanwhile
-  // queues behind them rather than asking to steer.
   const sendsInFlightRef = useRef(0);
   const transcriptReads = useRemoteControlTranscriptReads();
   const ownerProjectId = standaloneChat?.projectLocalId;
@@ -3679,9 +3552,6 @@ function RemoteControlStandaloneChatView({
   const standaloneCapabilities = useWorkspaceCapabilities(
     standaloneProjectLocalId ?? '',
   );
-  // A live Cowork chat's visuals, read from the paired computer on the pair
-  // its history uses (CAN-7432). An archived standalone chat and a cloud
-  // chat have none.
   const canopyClient = useCanopyClient();
   const visualsEnabled =
     standaloneCapabilities.chatVisuals === true &&
@@ -3696,8 +3566,6 @@ function RemoteControlStandaloneChatView({
     visualWorktreeId,
     resolvedChatId,
   );
-  // Skipped-Mod notices resolve this chat's folder on the desktop the way
-  // its launches do: the cowork project and its work entry (or home).
   const modsSkippedProjectId = standaloneChat?.projectLocalId;
   const modsSkippedWorktreeId =
     standaloneChat?.workEntryId ?? COWORK_HOME_WORKTREE_ID;
@@ -3712,7 +3580,6 @@ function RemoteControlStandaloneChatView({
         }
       : null;
   const chatTitle = standaloneChat?.title ?? 'Standalone chat';
-  // The desktop answers a Cowork chat's questions through its work entry.
   const questionChat = state.standaloneChats.find(
     (c) => c.localId === resolvedChatId,
   );
@@ -3725,7 +3592,6 @@ function RemoteControlStandaloneChatView({
     failedCommandErrors: state.failedCommandErrors,
     onSendCommand,
   });
-  // The standalone chat's composer asks its questions (CAN-5652).
   const standaloneQuestion = useRemoteControlComposerQuestion(
     askUserInteraction,
     {
@@ -3735,11 +3601,6 @@ function RemoteControlStandaloneChatView({
     },
   );
 
-  // Lazy per-chat history fetch for standalone chats. Mirrors the worktree
-  // branch above so re-selecting a standalone chat already in the cache is
-  // instant — the dedupe Set inside the hook also short-circuits the
-  // re-fire when `useRemoteControlStateRequest`'s `standalone_chat` scope has
-  // already pulled the transcript for that chat once this session.
   const { loading: chatHistoryLoading } = useChatHistory({
     sessionId,
     chatId: resolvedChatId ?? null,
@@ -3750,10 +3611,6 @@ function RemoteControlStandaloneChatView({
     send: onSendCommand,
   });
 
-  // Synthesize a single-tab summary so the standalone chat reuses the same
-  // ChatTabBar component as worktree chats. Forward the chat's `providerType`
-  // so the tab leading icon dispatches to the Claude/Codex logo the same way
-  // worktree-scoped tabs do.
   const isPhoneStandalone = useIsPhone();
   const singleSummary: RemoteControlChatSummaryEntity[] = [
     {
@@ -3769,9 +3626,6 @@ function RemoteControlStandaloneChatView({
     },
   ];
 
-  // Optimistic model override (CAN-1219), mirroring the worktree model chip:
-  // hold the just-selected model until the projected standalone summary catches
-  // up, then clear it render-phase so a later desktop-side change is reflected.
   const [modelOverride, setModelOverride] = useState<{
     chatId: string;
     model: string;
@@ -3838,23 +3692,55 @@ function RemoteControlStandaloneChatView({
       });
   };
 
-  const [composerText, setComposerText] = useState('');
+  const draftKeyOf = useChatDraftKey();
+  const targetDraftKey = draftKeyOf(targetChatId);
+  const draftKey = draftKeyOf(resolvedChatId);
+  const [composerDraft, setComposerDraft] = useState(() =>
+    chatDraftText(draftKey),
+  );
+  const composerText = composerDraft.text;
+  const updateComposerDraft = useCallback(
+    (change: Partial<typeof composerDraft>): void =>
+      setComposerDraft((current) => {
+        const next = { ...current, ...change };
+        return composerDraftContentEquals(current, next) ? current : next;
+      }),
+    [],
+  );
+  const setComposerText = useCallback(
+    (text: string): void => updateComposerDraft({ text }),
+    [updateComposerDraft],
+  );
+  const setComposerFileReferences = useCallback(
+    (fileReferences: SerializedFileReference[]): void =>
+      updateComposerDraft({ fileReferences }),
+    [updateComposerDraft],
+  );
+  useEffect(() => {
+    saveChatDraft(draftKey, composerDraft);
+  }, [composerDraft, draftKey]);
   const failSend = (
     failure: SendFailure,
     optimisticIds: ReadonlySet<string>,
-    text: string,
-    restoreText = true,
   ): void => {
+    setSubmittedPrompts((current) => {
+      const prompt = current.get(failure.chatId);
+      if (!prompt || !optimisticIds.has(prompt.userMessageId)) return current;
+      const next = new Map(current);
+      next.delete(failure.chatId);
+      return next;
+    });
     setOptimisticMessages((current) =>
       current.filter((message) => !optimisticIds.has(message.localMessageId)),
     );
     setSendFailure(failure);
-    if (restoreText && text && failure.chatId === targetChatId) {
-      setComposerText((current) => (current === '' ? text : current));
-    }
   };
-  // Settle accepted sends against the streamed command outcome, render-phase
-  // (the state-adjusting pattern the model override above uses).
+  useEffect(() => {
+    for (const { draftKey: key, send, uploads } of refusedSends) {
+      keepReturnedSend(key, send);
+      returnSentFiles(key, uploads);
+    }
+  }, [refusedSends]);
   if (acceptedSends.length > 0) {
     const settled = acceptedSends.filter(
       (send) =>
@@ -3865,6 +3751,11 @@ function RemoteControlStandaloneChatView({
       setAcceptedSends((current) =>
         current.filter((send) => !settled.includes(send)),
       );
+      const refused = settled.filter(
+        (send) => state.failedCommandErrors[send.commandId] !== undefined,
+      );
+      if (refused.length > 0)
+        setRefusedSends(refused.map((send) => send.returned));
       for (const send of settled) {
         const error = state.failedCommandErrors[send.commandId];
         if (error === undefined) continue;
@@ -3876,7 +3767,6 @@ function RemoteControlStandaloneChatView({
               state.failedCommandRefusals?.[send.commandId] !== undefined,
           },
           send.optimisticIds,
-          send.text,
         );
       }
     }
@@ -3897,32 +3787,16 @@ function RemoteControlStandaloneChatView({
         state.failedCommandRefusals?.[pendingSend.commandId] !== undefined,
     });
   }
-  // Cowork/standalone chats have no projected composer state, so the
-  // thinking/fast chips are controlled locally here (CAN-1217). They carry onto
-  // the `portal.standalone_chat.send` payload's additive `thinkingLevel` /
-  // `modelConfig.fastMode` fields.
   const [standaloneThinking, setStandaloneThinking] =
     useState<ThinkingLevel>('off');
   const [standaloneFast, setStandaloneFast] = useState(false);
-  // Track whether the user actually cycled each chip. Standalone chats have no
-  // projected value to seed from, so an UNTOUCHED chip must omit its field on
-  // send — otherwise every send would persist `thinkingLevel: 'off'` onto the
-  // desktop tab and silently clobber a level the user set on desktop.
   const [standaloneThinkingTouched, setStandaloneThinkingTouched] =
     useState(false);
   const [standaloneFastTouched, setStandaloneFastTouched] = useState(false);
-  // Clear the draft when the user switches to a different standalone chat so
-  // composer text never leaks across chats. Keyed on `targetChatId` (the
-  // sidebar selection), not `resolvedChatId`, so the canonical-id override that
-  // lands mid-send does not wipe the in-flight draft. Derived-state-from-
-  // previous-render pattern (no effect → no setState-in-effect).
-  const [draftChatId, setDraftChatId] = useState(targetChatId);
-  if (targetChatId !== draftChatId) {
-    setDraftChatId(targetChatId);
-    setComposerText('');
-    // Reset the locally-controlled thinking/fast chips too, so switching to a
-    // different standalone chat never carries the prior chat's composer
-    // settings into that chat's first send.
+  const [openDraftKey, setOpenDraftKey] = useState(targetDraftKey);
+  if (targetDraftKey !== openDraftKey) {
+    setOpenDraftKey(targetDraftKey);
+    setComposerDraft(chatDraftText(draftKey));
     setStandaloneThinking('off');
     setStandaloneFast(false);
     setStandaloneThinkingTouched(false);
@@ -3945,8 +3819,6 @@ function RemoteControlStandaloneChatView({
     id: string;
     text: string;
   } | null>(null);
-  // The editor focuses itself once when it opens, unless the user started
-  // typing elsewhere (the composer) while the lock was pending.
   const [queueEditAutoFocus, setQueueEditAutoFocus] = useState(true);
   const [queueEditPending, setQueueEditPending] = useState(false);
   const latestQueue = useRef({
@@ -4053,7 +3925,6 @@ function RemoteControlStandaloneChatView({
           payload: { ...queueTarget, entryId: message.id, locked: true },
         });
       } catch (error) {
-        // A refusal for a chat the user has left explains nothing here.
         if (epoch !== queueEditEpoch.current) return;
         throw error;
       }
@@ -4090,7 +3961,6 @@ function RemoteControlStandaloneChatView({
       }
     }
   };
-  /** Saves `text` to the queued entry, or with no text cancels the edit. */
   const finishQueueEdit = async (text?: string): Promise<void> => {
     const owner = queueEditOwner.current;
     if (!owner || !queueEdit || queueEditBusy.current) return;
@@ -4120,9 +3990,6 @@ function RemoteControlStandaloneChatView({
     }
   };
 
-  // A row can leave the queue while its editor is open (another client
-  // cancelled it). Release the edit so other rows stay editable, and keep any
-  // changed text visible so the user can copy it.
   const standaloneQueuedMessages = standaloneChat?.queuedMessages;
   const visibleStandaloneQueued = (standaloneQueuedMessages ?? []).filter(
     (queuedMessage) => queueEdit?.id !== queuedMessage.id,
@@ -4130,6 +3997,23 @@ function RemoteControlStandaloneChatView({
   const visibleStandaloneQueuedIds = visibleStandaloneQueued.map(
     (queuedMessage) => queuedMessage.id,
   );
+  const memoryHeldStandalone = visibleStandaloneQueued.filter(
+    (queuedMessage) => queuedMessage.waitingReason === 'memory',
+  );
+  const oldestMemoryHeld = memoryHeldStartRow(
+    visibleStandaloneQueued,
+    commandsDisabled,
+  );
+  const startOldestMemoryHeld =
+    queueTarget && oldestMemoryHeld !== undefined
+      ? (): void =>
+          runQueueAction(() =>
+            sendQueueCommand({
+              type: 'portal.chat.queue.force',
+              payload: { ...queueTarget, entryId: oldestMemoryHeld.id },
+            }),
+          )
+      : undefined;
   const canReorderStandaloneQueue =
     !commandsDisabled &&
     queueTarget !== undefined &&
@@ -4158,6 +4042,29 @@ function RemoteControlStandaloneChatView({
       });
   };
   const pairedStandalone = !isCloudLocalId(resolvedChatId);
+  const standaloneQueueStall = queuedMessagesStall(
+    standaloneQueuedMessages ?? [],
+  );
+  const standaloneQueueStallRow =
+    standaloneQueueStall === undefined
+      ? undefined
+      : pairedStandalone
+        ? hideCreditHeldForceAction(standaloneQueueStall.row)
+        : standaloneQueueStall.row;
+  const startStandaloneQueueNow =
+    queueTarget &&
+    !commandsDisabled &&
+    standaloneQueueStallRow !== undefined &&
+    queueEdit?.id !== standaloneQueueStallRow.id &&
+    !(standaloneQueueStallRow.forceLocked ?? standaloneQueueStallRow.editLocked)
+      ? (): void =>
+          runQueueAction(() =>
+            sendQueueCommand({
+              type: 'portal.chat.queue.force',
+              payload: { ...queueTarget, entryId: standaloneQueueStallRow.id },
+            }),
+          )
+      : undefined;
   useEffect(() => {
     const owner = queueEditOwner.current;
     if (
@@ -4184,7 +4091,6 @@ function RemoteControlStandaloneChatView({
       })
       .catch(() => undefined);
   }, [queueEdit, standaloneQueuedMessages]);
-  // The entry being edited takes the composer's place (CAN-3607).
   const editingQueuedMessage =
     queueEdit === null
       ? undefined
@@ -4256,12 +4162,9 @@ function RemoteControlStandaloneChatView({
         ...(steerIntent === undefined ? {} : { steerIntent }),
         cloudAttachments: input?.cloudAttachments,
         fileReferences: input?.fileReferences,
-        // Only carry a chip the user actually touched, so an untouched composer
-        // preserves the desktop chat's own default instead of overwriting it.
         ...(standaloneThinkingTouched
           ? { thinkingLevel: standaloneThinking }
           : {}),
-        // Fast mode is a Codex-only capability; only carry it for Codex chats.
         ...(standaloneFastTouched &&
         resolveRemoteControlExecutionHarness(
           standaloneChat?.providerType,
@@ -4273,10 +4176,17 @@ function RemoteControlStandaloneChatView({
     );
     if (!request) return;
     const sendChatId = resolvedChatId;
+    const returned = {
+      text: input?.text ?? composerText,
+      fileReferences: input?.fileReferences ?? [],
+    };
+    const nowMs = Date.now();
     const optimisticTurn = turnInFlight
       ? []
       : createOptimisticRemoteControlTurn({
           scope: 'standalone',
+          userMessageId,
+          nowMs,
           localChatId: sendChatId,
           workspaceLocalId: standaloneChat?.projectLocalId,
           text,
@@ -4284,13 +4194,33 @@ function RemoteControlStandaloneChatView({
     const optimisticIds: ReadonlySet<string> = new Set(
       optimisticTurn.map((message) => message.localMessageId),
     );
-    if (optimisticTurn.length > 0)
+    if (optimisticTurn.length > 0) {
+      if (
+        !messages.some(
+          (message) => message.role === 'user' && !message.continuesTurn,
+        )
+      ) {
+        setSubmittedPrompts((current) => {
+          const next = new Map(current);
+          for (const id of next.keys()) {
+            if (!state.standaloneChats.some((chat) => chat.localId === id))
+              next.delete(id);
+          }
+          next.set(sendChatId, {
+            chatId: sendChatId,
+            userMessageId,
+            startedAt: nowMs,
+          });
+          return next;
+        });
+      }
       setOptimisticMessages((current) => [
         ...pruneOptimisticChatMessages(current, messages),
         ...optimisticTurn,
       ]);
+    }
     setSendFailure(null);
-    setComposerText('');
+    updateComposerDraft({ text: '', fileReferences: [] });
     let result: Awaited<ReturnType<typeof onSendCommand>>;
     sendsInFlightRef.current += 1;
     try {
@@ -4306,25 +4236,32 @@ function RemoteControlStandaloneChatView({
           authored: isAuthoredSendFailure(error),
         },
         optimisticIds,
-        text,
-        !input?.cloudAttachments?.length,
       );
+      keepReturnedSend(draftKey, returned);
       throw error;
     } finally {
       sendsInFlightRef.current -= 1;
     }
     if (attachmentAttempt)
       completeAttachmentSendIdentity(attachmentAttempt.key);
-    // An accepted Cowork turn counts toward the GitHub star prompt, as on
-    // desktop (CAN-5604).
     void gitHubStarPromptStore?.getState().noteTurnSent();
     const commandId = result.commandId;
+    const next = result.chatId;
     setAcceptedSends((current) => [
       ...current,
-      { commandId, chatId: sendChatId, text, optimisticIds },
+      {
+        commandId,
+        chatId: sendChatId,
+        returned: {
+          draftKey: next ? draftKeyOf(next) : draftKey,
+          uploads: input?.cloudAttachments,
+          send: returned,
+        },
+        optimisticIds,
+      },
     ]);
-    const next = result.chatId;
     if (next && next !== resolvedChatId) {
+      moveChatDraft(draftKey, draftKeyOf(next));
       setOverrideChat({ baseChatId: targetChatId, chatId: next });
     }
   };
@@ -4336,7 +4273,6 @@ function RemoteControlStandaloneChatView({
     await onSendCommand(request);
   };
 
-  // Voice mode's view covers this panel, never the sidebar (CAN-8468).
   const [voiceModeHost, setVoiceModeHost] = useState<HTMLElement | null>(null);
   const voiceModeComputerName =
     useSelectedDirectComputerClient().selection?.name;
@@ -4348,8 +4284,6 @@ function RemoteControlStandaloneChatView({
           standaloneCapabilities.primaryContentReads === true
         }
       >
-        {/* A Cowork chat's attachments and file links had only the Portal
-          session's reads, so neither is offered here (CAN-5986). */}
         <ChatMessageAttachmentInteractionProvider value={null}>
           <TranscriptFileLinkInteractionProvider value={null}>
             <Surface
@@ -4358,7 +4292,6 @@ function RemoteControlStandaloneChatView({
               variant="workspace-panel"
               className="relative flex min-w-0 flex-1 flex-col overflow-hidden"
               data-testid="remote-control-panel-standalone-chat"
-              // Chat keeps plain line breaks (see canopy-tokens-core.css).
               data-chat-window
             >
               <VoiceModeViewHost
@@ -4367,14 +4300,6 @@ function RemoteControlStandaloneChatView({
                 computerName={voiceModeComputerName ?? null}
                 renderProductMark={renderVoiceModeProductMark}
               >
-                {/*
-        Hidden on phone, for the same reason the worktree strip is (D10) and
-        with even less to lose: this bar is ALWAYS exactly one read-only tab
-        with a dead `+` and no close button, so at phone width it is a full row
-        above the transcript describing a tabbed interface that has no second
-        tab to switch to. There is no action to relocate — `onCreateNew` is
-        already a no-op here — so it simply goes. Tablet and desktop keep it.
-      */}
                 {isPhoneStandalone ? null : (
                   <ChatTabBar
                     summaries={singleSummary}
@@ -4390,6 +4315,7 @@ function RemoteControlStandaloneChatView({
                   <ClaudeModsSkippedHostProvider value={modsSkippedHost}>
                     <ChatTranscript
                       messages={visibleMessages}
+                      submittedPrompt={trackedSubmissions.get(resolvedChatId)}
                       hydrating={hydrating}
                       turnInFlight={turnInFlight}
                       chatHistoryLoading={
@@ -4419,12 +4345,14 @@ function RemoteControlStandaloneChatView({
                             (row) =>
                               row.retryBlockedReason === 'insufficient_credits',
                           ) === true,
-                        // No No billing source notice renders here (see above).
                         noBillingSource: false,
                         aiCreditsBannerVisible: false,
                       }).queuedCreditNoticeVisible && (
                         <CreditsNotice
                           condition="queued_held"
+                          heldUntilRetry={standaloneQueuedMessages?.some(
+                            (row) => row.heldUntilRetry === true,
+                          )}
                           owner={REMOTE_CONTROL_QUEUED_CREDITS_OWNER}
                           placement="composer"
                           purchase={REMOTE_CONTROL_QUEUED_CREDITS_PURCHASE}
@@ -4451,11 +4379,6 @@ function RemoteControlStandaloneChatView({
                         )
                       }
                       onRestore={(draft) => {
-                        // Into the live editor, which this view's ChatInput takes
-                        // for this chat (insertChatId): the held text reaches an
-                        // editor only while it is empty. The edit stays until the
-                        // composer took it, and a cleared edit sends nothing
-                        // (CAN-6801).
                         if (
                           resolvedChatId !== undefined &&
                           requestChatComposerText({
@@ -4468,8 +4391,20 @@ function RemoteControlStandaloneChatView({
                           );
                       }}
                     />
-                    {/* The entry being edited steps out of the queue: its editor
-                         takes the composer's place (CAN-3607). */}
+                    {memoryHeldStandalone.length > 0 ? (
+                      <MemoryHoldNotice
+                        count={memoryHeldStandalone.length}
+                        {...(startOldestMemoryHeld
+                          ? { onStartNow: startOldestMemoryHeld }
+                          : {})}
+                      />
+                    ) : null}
+                    {standaloneQueueStall === undefined ? null : (
+                      <QueuedMessagesStallNotice
+                        stall={standaloneQueueStall.stall}
+                        onStartNow={startStandaloneQueueNow}
+                      />
+                    )}
                     {visibleStandaloneQueued.map((queuedMessage, pos) => {
                       const message = pairedStandalone
                         ? hideCreditHeldForceAction(queuedMessage)
@@ -4567,6 +4502,11 @@ function RemoteControlStandaloneChatView({
                               ? forceQueuedMessage
                               : undefined
                           }
+                          onStartNow={
+                            forceKind === 'start-now'
+                              ? forceQueuedMessage
+                              : undefined
+                          }
                         />
                       );
                     })}
@@ -4592,11 +4532,6 @@ function RemoteControlStandaloneChatView({
                     />
                   </div>
                 ) : null}
-                {/* The surface's own composer gutter. `ChatInput` no longer carries a
-          horizontal inset of its own, so the 16px that used to come from the
-          control is stated here instead; `shrink-0` moves with it, because this
-          wrapper is now the flex item the flex-1 transcript would otherwise
-          squeeze. */}
                 <QueuedEditComposerSlot editor={queuedMessageEditor}>
                   <div ref={composerContainer} className="shrink-0 px-4">
                     <ClaudeConnectorNotice
@@ -4616,18 +4551,19 @@ function RemoteControlStandaloneChatView({
                       }
                     />
                     <ChatInput
+                      key={targetDraftKey}
+                      draftKey={draftKey}
                       question={standaloneQuestion}
-                      // A Cowork chat's attachments went through the Portal
-                      // session, retired with Portal (CAN-5986): none here.
                       cloudAttachmentChatId={resolvedChatId}
                       insertChatId={resolvedChatId}
-                      // Voice mode talks in the chat once the computer has it:
-                      // the same project, Work Entry and chat desktop uses.
                       voiceModeChatId={
                         standaloneChat ? resolvedChatId : undefined
                       }
                       composerText={composerText}
+                      initialText={composerText}
+                      initialFileReferences={composerDraft.fileReferences}
                       setComposerText={setComposerText}
+                      onFileReferencesChange={setComposerFileReferences}
                       commandsDisabled={commandsDisabled}
                       turnInFlight={turnInFlight}
                       runningTurnSendMode={coworkSteer.mode}
@@ -4647,10 +4583,6 @@ function RemoteControlStandaloneChatView({
                       worktreeLocalId={
                         standaloneChat?.workEntryId ?? COWORK_HOME_WORKTREE_ID
                       }
-                      // The computer resolves a Cowork chat's `/` inventory only
-                      // once it has a Work Entry; until then the menu lists the
-                      // computer's discovery rows (CAN-7217). The computer reads
-                      // the tab by the chat's canonical id, as the queue does.
                       standaloneInventoryChatId={
                         standaloneChat?.workEntryId ? resolvedChatId : undefined
                       }
@@ -4661,9 +4593,6 @@ function RemoteControlStandaloneChatView({
                         )?.usage
                       }
                       modelLabel={standaloneChat?.modelLabel}
-                      // Standalone/cowork model picker (CAN-1219): mirrors desktop cowork's
-                      // persistent picker. The catalog + availability come projected on the
-                      // standalone summary; selecting fires `portal.standalone_chat.set_model`.
                       model={effectiveModel}
                       availableModels={standaloneChat?.availableModels}
                       providerAvailability={
@@ -4677,14 +4606,18 @@ function RemoteControlStandaloneChatView({
                         standaloneChat.pluginSelectionsDetail &&
                         standaloneCapabilities.deferredPluginPolicy === true &&
                         !commandsDisabled
-                          ? (selections): Promise<void> =>
-                              saveRemoteControlStandalonePluginSelections(
-                                onSendCommand,
-                                {
-                                  projectLocalId: standaloneChat.projectLocalId,
-                                  chatId: resolvedChatId,
-                                  selections,
-                                },
+                          ? (selections, base): Promise<void> =>
+                              withPickerRefusal(
+                                saveRemoteControlStandalonePluginSelections(
+                                  onSendCommand,
+                                  {
+                                    projectLocalId:
+                                      standaloneChat.projectLocalId,
+                                    chatId: resolvedChatId,
+                                    selections,
+                                    ...pickerBase(base),
+                                  },
+                                ),
                               )
                           : undefined
                       }
@@ -4705,27 +4638,28 @@ function RemoteControlStandaloneChatView({
                                 resolvedChatId,
                               ]),
                               allowed: standaloneChat.deferredToolsAllowed,
-                              save: (selections, allowed): Promise<void> =>
-                                saveRemoteControlDeferredPluginPolicy(
-                                  onSendCommand,
-                                  {
-                                    kind: 'standalone',
-                                    projectLocalId: standaloneProjectLocalId,
-                                    chatId: resolvedChatId,
-                                    selections,
-                                    deferredToolsAllowed: allowed,
-                                  },
+                              save: (
+                                selections,
+                                allowed,
+                                base,
+                              ): Promise<void> =>
+                                withPickerRefusal(
+                                  saveRemoteControlDeferredPluginPolicy(
+                                    onSendCommand,
+                                    {
+                                      kind: 'standalone',
+                                      projectLocalId: standaloneProjectLocalId,
+                                      chatId: resolvedChatId,
+                                      selections,
+                                      ...pickerBase(base),
+                                      deferredToolsAllowed: allowed,
+                                    },
+                                  ),
                                 ),
                             }
                           : undefined
                       }
                       onSelectModel={handleSelectModel}
-                      // Cowork/standalone chats have no plan mode on desktop (the composer
-                      // disables it for cowork targets and sends dispatch with
-                      // `planMode: false`), so hide the chip here for parity. Thinking-level
-                      // and fast-mode are controlled here and carried on the
-                      // `portal.standalone_chat.send` payload's additive `thinkingLevel` /
-                      // `modelConfig.fastMode` fields (CAN-1217).
                       canUsePlanMode={false}
                       thinkingLevel={standaloneThinking}
                       onCycleThinking={(next): void => {
@@ -4752,46 +4686,30 @@ function RemoteControlStandaloneChatView({
 }
 
 export interface ChatTranscriptProps {
+  submittedPrompt?: StandaloneSubmission;
   messages: RemoteControlChatMessageView[];
   hydrating: boolean;
   turnInFlight: boolean;
-  /**
-   * Lazy-load plan: true while the active chat's transcript is being
-   * fetched on demand. Renders a skeleton/spinner placeholder so the user
-   * sees feedback during the round-trip; an empty-state hint replaces it
-   * once the response arrives.
-   */
   chatHistoryLoading?: boolean;
-  /** Delegations whose internal request is queued for this parent chat. */
   waitingDelegationIds?: readonly string[];
-  /**
-   * Identity of the chat being rendered.
-   *
-   * The transcript instance is REUSED across chat switches (the render site
-   * passes no `key`), so without this the scroll pin and the DOM `scrollTop`
-   * both survive into the next conversation: opening a chat from the drawer
-   * after scrolling up in the previous one lands at an arbitrary offset with
-   * the return control already showing. Supplying the id lets the pin re-arm
-   * on the switch, which is what makes a freshly opened chat show its latest
-   * turn.
-   */
   chatId?: string | null;
-  /** Interactive AskUserQuestion state for this chat's question cards. */
   interaction?: AskUserQuestionInteraction | null;
 }
 
-/**
- * Internal renderer for the message list. Exported so unit tests can pin
- * the lazy-load skeleton path without standing up the full
- * {@link RemoteControlChatView} + hook scaffolding.
- */
-/**
- * Wake timers whose stamp this transcript hides. It lists every timer as its
- * own stamp and draws no wake rows, so a wake's turn whose last run is a
- * later one (a continuation, a Resume) shows only that run's stamp. The
- * wake's timer stays in the messages: it marks where the wake's turn starts,
- * which turn grouping and run-card placement read.
- */
+export function memoryHeldStartRow(
+  rows: readonly RemoteControlQueuedMessage[],
+  commandsDisabled: boolean,
+): RemoteControlQueuedMessage | undefined {
+  if (commandsDisabled) return undefined;
+  const oldest = rows.find((row) => row.waitingReason === 'memory');
+  if (
+    oldest === undefined ||
+    (oldest.forceLocked ?? oldest.editLocked) === true
+  )
+    return undefined;
+  return oldest;
+}
+
 export function redundantWakeTimerIds(
   messages: readonly RemoteControlChatMessage[],
   turns: readonly RemoteControlChatTurnGroup[],
@@ -4819,12 +4737,6 @@ export function redundantWakeTimerIds(
   return hidden;
 }
 
-/**
- * Where a wake's shown stamp renders: after the last reply of its turn. The
- * display order puts a wake's own timer first, since it opens the turn, so
- * its stamp and the cards on it would otherwise sit above the output they
- * close. Maps a reply's id to the wake timer rendered after it.
- */
 export function wakeStampsAfterReply(
   messages: readonly RemoteControlChatMessage[],
   turns: readonly RemoteControlChatTurnGroup[],
@@ -4862,8 +4774,9 @@ export function wakeStampsAfterReply(
   return after;
 }
 
-export function ChatTranscript({
+export const ChatTranscript = memo(function ChatTranscript({
   messages,
+  submittedPrompt,
   hydrating,
   turnInFlight,
   chatHistoryLoading = false,
@@ -4883,56 +4796,28 @@ export function ChatTranscript({
     });
     return { neutralMessages: neutral, interruptedRefusals: refusals.ids() };
   }, [messages]);
-  const showStarting = useMemo(() => {
-    return (
-      turnInFlight &&
-      neutralMessages.filter((message) => message.role === 'user').length ===
-        1 &&
-      !neutralMessages.some(
-        (message) =>
-          message.status === 'failed' ||
-          message.status === 'cancelled' ||
-          (message.role === 'assistant' &&
-            (message.text.trim().length > 0 ||
-              message.parts?.some((part) =>
-                isStartingTurnOutput(part.kind, part.data),
-              ))) ||
-          message.parts?.some(
-            (part) =>
-              part.kind === 'turn_timer' &&
-              typeof part.data === 'object' &&
-              part.data !== null &&
-              'completedAt' in part.data &&
-              typeof part.data.completedAt === 'number',
-          ),
-      )
-    );
-  }, [neutralMessages, turnInFlight]);
   const renderedMessages = useMemo(
     () =>
-      messages.filter((message, index) => {
-        const isEmptyAssistantTurnPlaceholder =
-          message.role === 'assistant' &&
-          (message.status === 'pending' || message.status === 'streaming') &&
-          !message.content &&
-          (!Array.isArray(message.parts) || message.parts.length === 0);
-        const neutral = neutralMessages[index];
-        const isStartingTimer =
-          showStarting &&
-          neutral.text.trim().length === 0 &&
-          (neutral.parts?.length ?? 0) > 0 &&
-          neutral.parts?.every((part) => part.kind === 'turn_timer') === true;
-        return !isEmptyAssistantTurnPlaceholder && !isStartingTimer;
-      }),
-    [messages, neutralMessages, showStarting],
+      messages.filter(
+        (message) =>
+          !(
+            message.role === 'assistant' &&
+            (message.status === 'pending' || message.status === 'streaming') &&
+            !message.content &&
+            (!Array.isArray(message.parts) || message.parts.length === 0)
+          ),
+      ),
+    [messages],
   );
 
   const outputlessResumes = useMemo(
     () => outputlessProjectedAutoResumes(neutralMessages, turnInFlight),
     [neutralMessages, turnInFlight],
   );
-  // One conversion and one turn grouping, read by the run-card slots and the
-  // wake stamps this transcript hides.
+  const automaticResumes = useMemo(
+    () => automaticProjectedResumes(neutralMessages),
+    [neutralMessages],
+  );
   const neutralRendered = useMemo(
     () => renderedMessages.map(viewToRemoteControlChatMessage),
     [renderedMessages],
@@ -4946,6 +4831,21 @@ export function ChatTranscript({
         turnInFlight,
       ),
     [chatId, neutralRendered, turnInFlight],
+  );
+  const messagesById = useMemo(() => {
+    const byId: Record<string, RemoteControlChatMessage> = Object.create(null);
+    for (const row of neutralRendered) byId[row.messageId] = row;
+    return byId;
+  }, [neutralRendered]);
+  const firstRun = useMemo(
+    () =>
+      firstTurnHeader(
+        renderedTurns,
+        messagesById,
+        submittedPrompt,
+        turnInFlight,
+      ),
+    [renderedTurns, messagesById, submittedPrompt, turnInFlight],
   );
   const hiddenWakeStamps = useMemo(
     () => redundantWakeTimerIds(neutralRendered, renderedTurns),
@@ -4968,10 +4868,6 @@ export function ChatTranscript({
     };
   }, [neutralRendered, renderedTurns, hiddenWakeStamps, renderedMessages]);
   const artifactSlots = useMemo(() => {
-    const neutral = neutralRendered;
-    const byId = new Map(
-      neutral.map((message) => [message.messageId, message]),
-    );
     const slots = new Map<
       string,
       {
@@ -4991,7 +4887,7 @@ export function ChatTranscript({
           ...turn.finalMessageIds,
         ]
       ).flatMap((id) => {
-        const message = byId.get(id);
+        const message = messagesById[id];
         return message ? [message] : [];
       });
       const last = turnMessages[turnMessages.length - 1];
@@ -5009,8 +4905,6 @@ export function ChatTranscript({
         latest: index === turns.length - 1,
       });
     }
-    // Each run renders once across the chat (CAN-4690). The Portal has no
-    // live section, so a run stays in its home turn while it runs.
     const placement = placeAgentActivity(
       Object.fromEntries(
         Array.from(slots, ([id, slot]) => [id, slot.receipts]),
@@ -5022,11 +4916,7 @@ export function ChatTranscript({
       slot.receipts = placement.byTurn[id] ?? slot.receipts;
     }
     return slots;
-  }, [neutralRendered, renderedTurns]);
-  // The rows this list draws now, in draw order, for agent-sent runs
-  // (`agentSentRuns`): a user message is its message, and anything else
-  // that draws is `null`. A turn's artifact and file slot draws only from
-  // assistant parts, so a slot over user messages alone is skipped.
+  }, [messagesById, renderedTurns]);
   const agentSentRows = useMemo(() => {
     const neutralById = new Map(
       neutralRendered.map((message) => [message.messageId, message]),
@@ -5082,9 +4972,14 @@ export function ChatTranscript({
             {files}
           </>
         ) : null}
-        {hiddenWakeStamps.has(message.localMessageId) ? null : (
+        {hiddenWakeStamps.has(message.localMessageId) ||
+        (firstRun?.live &&
+          firstRun.timerId === message.localMessageId) ? null : (
           <ChatMessageRenderer
             message={message}
+            turnTimerOutcomeInHeader={
+              firstRun?.timerId === message.localMessageId
+            }
             outputlessAutoResume={outputlessResumes.has(message.localMessageId)}
             waitingDelegationIds={waitingDelegationIds}
             interaction={interaction}
@@ -5103,31 +4998,8 @@ export function ChatTranscript({
     );
   };
 
-  /**
-   * Whether the transcript is currently PINNED to its tail.
-   *
-   * The effect below used to assign `scrollTop = scrollHeight` on every delta
-   * unconditionally. On a desktop viewport that is invisible, because the tail
-   * is usually already on screen. On a phone showing roughly six lines it makes
-   * the transcript unreadable during a turn: scrolling up to re-read anything
-   * is undone by the very next token, and there was no affordance to get back
-   * down either. The guard is width-independent on purpose — the behaviour was
-   * wrong at every width, the phone is just where it became impossible to
-   * ignore — so it lands for desktop too.
-   *
-   * State, not a ref, because the scroll-to-bottom control has to render off
-   * it. It starts pinned: a freshly opened chat should show its latest turn.
-   */
   const [pinnedToBottom, setPinnedToBottom] = useState(true);
 
-  /**
-   * How far from the tail still counts as "at the bottom", in CSS pixels.
-   *
-   * Generous rather than exact. Sub-pixel layout, a fractional device pixel
-   * ratio, and a streaming row that grows between the scroll event and the
-   * measurement all put `scrollTop` a few pixels short of the true maximum, and
-   * a tight threshold would silently unpin a user who never scrolled at all.
-   */
   const BOTTOM_THRESHOLD_PX = 48;
 
   const handleTranscriptScroll = useCallback((): void => {
@@ -5142,22 +5014,9 @@ export function ChatTranscript({
     const node = scrollRef.current;
     if (!node) return;
     node.scrollTop = node.scrollHeight;
-    // Set directly rather than waiting for the scroll event: the control has to
-    // disappear on the tap that was aimed at it, and a programmatic assignment
-    // does not always fire a scroll event in every engine.
     setPinnedToBottom(true);
   }, []);
 
-  /**
-   * The tail user message, or `null` when the reader has not sent anything.
-   *
-   * Used to detect a SEND. Sending is an explicit request to be at the tail —
-   * nobody types a message hoping to watch it appear off-screen — so it re-arms
-   * the pin even when the reader had scrolled up to re-read something. Derived
-   * from the transcript rather than plumbed down from the composer so it holds
-   * for every path that can append a user message (composer, retry, a queued
-   * message flushing) instead of only the one wired up today.
-   */
   const lastUserMessageId = ((): string | null => {
     for (let index = renderedMessages.length - 1; index >= 0; index -= 1) {
       const message = renderedMessages[index];
@@ -5168,73 +5027,28 @@ export function ChatTranscript({
     return null;
   })();
 
-  // RE-ARM THE PIN, during render rather than from an effect.
-  //
-  // Two events mean "the reader wants to be at the tail again", and neither was
-  // handled before:
-  //
-  // - A SEND. Nobody types a message hoping to watch it appear off-screen. If
-  //   the reader had scrolled up to re-read something, their own message and the
-  //   streaming reply would land behind the 44px return pill.
-  // - A CHAT SWITCH. This component is reused across chats (the render site
-  //   passes no `key`), so a stale `false` pin and a stale `scrollTop` would
-  //   both survive into the next conversation and open it at an arbitrary
-  //   offset.
-  //
-  // This is React's documented "adjusting state when a prop changes" pattern —
-  // comparing against previous state during render and calling the setter
-  // immediately, so React re-renders before committing rather than painting a
-  // wrong frame and cascading. An effect would be the wrong tool twice over: it
-  // would paint the wrong frame first, and `react-hooks/set-state-in-effect`
-  // (correctly) rejects it.
   const [armedChatId, setArmedChatId] = useState(chatId);
   const [armedUserMessageId, setArmedUserMessageId] =
     useState(lastUserMessageId);
   if (armedChatId !== chatId) {
     setArmedChatId(chatId);
-    // Adopt the new chat's tail message as already-seen, so switching INTO a
-    // chat that happens to end in a user message does not immediately read as
-    // a fresh send on the next comparison.
     setArmedUserMessageId(lastUserMessageId);
     setPinnedToBottom(true);
   } else if (armedUserMessageId !== lastUserMessageId) {
     setArmedUserMessageId(lastUserMessageId);
-    // `null -> firstId` on a brand-new transcript is not a send, and it is
-    // already pinned; re-arming there would be a redundant jump.
     if (lastUserMessageId !== null) {
       setPinnedToBottom(true);
     }
   }
 
-  // `useLayoutEffect`, not `useEffect`, and that is load-bearing rather than
-  // cargo-culted: a passive effect runs AFTER paint, so on a chat switch the
-  // browser would show the new transcript at the previous chat's `scrollTop`
-  // for one frame before this corrected it — precisely the artifact the
-  // chat-switch re-arm exists to remove. The render-phase re-arm above only
-  // removes the wrong frame for the return pill; this removes it for the
-  // scroll position itself. The write is a single `scrollTop` assignment
-  // against a ref, so the cost of running it before paint is negligible.
   useLayoutEffect(() => {
     const node = scrollRef.current;
     if (!node) return;
-    // THE WHOLE POINT: only follow the tail for a reader who is already there.
     if (!pinnedToBottom) return;
     node.scrollTop = node.scrollHeight;
-    // `pinnedToBottom` is deliberately NOT a dependency, and that omission is
-    // what keeps the guard honest: scrolling manually back down to within the
-    // threshold flips the flag but changes none of these deps, so it does NOT
-    // re-run and jump the reader to a tail that has moved on. `chatId` and
-    // `lastUserMessageId` ARE deps, because the two re-arms above set the flag
-    // during render — by the time this commits, `pinnedToBottom` is already
-    // `true` and the dep change is what lets the jump actually happen.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [renderedMessages.length, turnInFlight, chatId, lastUserMessageId]);
 
-  /**
-   * A new turn arriving while the reader is scrolled up is exactly when the
-   * control has to be there, so it is offered whenever there is transcript to
-   * return to and the reader has left the tail.
-   */
   const showScrollToBottom = !pinnedToBottom && renderedMessages.length > 0;
 
   const transcript = (
@@ -5275,6 +5089,23 @@ export function ChatTranscript({
                   if (wakeStampPlacement.deferred.has(message.localMessageId)) {
                     return [];
                   }
+                  if (firstRun?.prompt.messageId === message.localMessageId) {
+                    return [
+                      renderTranscriptRow(message),
+                      <TurnWorkHeader
+                        key={`first-run-${firstRun.prompt.chatId}-${firstRun.runId ?? 'initial'}`}
+                        {...firstRun.timer}
+                        live={firstRun.live}
+                        completionStatus={firstRun.completionStatus}
+                        starting={firstRun.starting}
+                        dataTestId={
+                          firstRun.starting
+                            ? 'turn-starting-status'
+                            : 'turn-work-header'
+                        }
+                      />,
+                    ];
+                  }
                   const wakeAfter = wakeStampPlacement.after.get(
                     message.localMessageId,
                   );
@@ -5287,26 +5118,14 @@ export function ChatTranscript({
                 })}
               </AgentSentRunsProvider>
             </AgentArtifactTileHostProvider>
-            {/* Fallback working indicator for the send→timer-frame gap; once
-                a live streaming timer row is in the transcript tail it owns
-                the spinner (CAN-2342). */}
-            {showStarting ? (
-              <TurnWorkHeader starting dataTestId="turn-starting-status" />
-            ) : turnInFlight && !hasLiveStreamingTimer(renderedMessages) ? (
+            {!firstRun?.live &&
+            turnInFlight &&
+            !hasLiveStreamingTimer(renderedMessages) ? (
               <TurnTimer isStreaming />
             ) : null}
           </Stack>
         )}
       </div>
-      {/*
-        The way back down, and the other half of the conditional auto-scroll
-        above: taking the hijack away without offering a return would trade one
-        stuck state for another.
-
-        A sibling of the scroll container rather than a child of it, so it stays
-        put instead of riding the content it is offering to scroll. The shared
-        Button provides the opaque surface and coarse-pointer hit area.
-      */}
       {showScrollToBottom ? (
         <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center">
           <ScrollToBottomButton
@@ -5324,8 +5143,10 @@ export function ChatTranscript({
       hasContent={renderedMessages.length > 0}
     >
       <InterruptedCreditRefusalsProvider ids={interruptedRefusals}>
-        {transcript}
+        <AutomaticResumesProvider ids={automaticResumes}>
+          {transcript}
+        </AutomaticResumesProvider>
       </InterruptedCreditRefusalsProvider>
     </StreamingTranscript>
   );
-}
+});

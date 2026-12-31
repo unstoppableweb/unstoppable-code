@@ -9,33 +9,16 @@ import { Prisma } from '../../../generated/client';
 import { memorySyncFailure, type MemorySyncFailure } from './results';
 import { isMemoryUuid, MEMORY_SCOPE_TRANSACTION } from './scope-store';
 
-/*
- * Device sessions (CAN-5183, contract section 8.3), after the Ledger's writer
- * session. A device registers once per launch with its installation
- * generation and a per-launch nonce. The same nonce replays its session; a
- * higher generation, or a new nonce for the same generation, mints a new
- * session and supersedes the last, so a second app instance on the same data
- * directory stops writing. A lower generation is refused. Writes name their
- * session, and a superseded session is told it is stale. An account syncs
- * from at most `devicesPerAccount` devices: its registrations take one
- * account lock, so the device count and the insert agree, and a device
- * already registered always re-registers (CAN-5184).
- */
-
-/** Superseded sessions a device remembers; older ones read as unknown. */
 const SUPERSEDED_SESSIONS_KEPT = 16;
 
-/** Attempts when two first registrations of one device race. */
 const REGISTER_ATTEMPTS = 2;
 
-/** How stale `lastSeenAt` may get before a session check refreshes it. */
 const LAST_SEEN_REFRESH_MS = 60_000;
 
 export interface RegisterMemorySyncDeviceInput {
   readonly userId: number;
   readonly device: MemoryDeviceRegisterRequest['device'];
   readonly protocolVersion: number;
-  /** The label to show: the API key's name when it has one (PR 5). */
   readonly label: string;
   readonly now?: Date;
 }
@@ -44,7 +27,6 @@ export type RegisterMemorySyncDeviceResult =
   | {
       readonly ok: true;
       readonly deviceSessionId: string;
-      /** Whether this registration superseded an earlier session. */
       readonly superseded: boolean;
     }
   | MemorySyncFailure;
@@ -134,7 +116,6 @@ async function registerInTransaction(
   return { ok: true, deviceSessionId: sessionId, superseded: true };
 }
 
-/** Registers a device launch for the account. */
 export async function registerMemorySyncDevice(
   input: RegisterMemorySyncDeviceInput,
 ): Promise<RegisterMemorySyncDeviceResult> {
@@ -146,7 +127,6 @@ export async function registerMemorySyncDevice(
         MEMORY_SCOPE_TRANSACTION,
       );
     } catch (error) {
-      // A concurrent first registration created the row: register again.
       if (!isUniqueConstraintError(error) || attempt >= REGISTER_ATTEMPTS) {
         throw error;
       }
@@ -164,10 +144,6 @@ export type MemorySyncDeviceSessionResult =
   | { readonly ok: true; readonly session: MemorySyncDeviceSession }
   | MemorySyncFailure;
 
-/**
- * Whether `sessionId` is the account's current session for its device:
- * stale once a newer session superseded it, unregistered when unknown.
- */
 export async function resolveMemorySyncDeviceSession(
   tx: Prisma.TransactionClient,
   userId: number,
@@ -190,7 +166,6 @@ export async function resolveMemorySyncDeviceSession(
   );
 }
 
-/** Checks a write's device session and refreshes the device's last seen time. */
 export async function checkMemorySyncDeviceSession(input: {
   readonly userId: number;
   readonly sessionId: string;

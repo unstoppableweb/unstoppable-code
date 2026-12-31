@@ -33,11 +33,6 @@ import {
 } from './DeferredToolOutput';
 import { DelegationChildRowNotice } from './delegation-child-rows';
 
-/**
- * Validate block/preview against the host model; never derive an ordinal from an
- * array index. Apply replay blocking narrowly to private body content, not the
- * host's card titles or controls. Omitted-field readers are mounted by this UI.
- */
 export type DelegationBlockRenderer = (
   entry: TranscriptBlockEntry,
   row: PortableChildRow,
@@ -48,20 +43,16 @@ export interface DelegationRowBlocksProps {
   readonly row: PortableChildRow;
   readonly epoch: number;
   readonly streamRevisionHint?: number;
-  /** Feed a resolved block revision into the owning child's existing hint path. */
   readonly onRevision?: (revision: number) => void;
   readonly renderEntry: DelegationBlockRenderer;
-  /** Live v2 availability; the owning host's capability remains required too. */
   readonly available?: boolean;
 }
-/** UI-local authorization metadata, never a transcript transport field. */
 type DelegationBodyIdentity = ToolOutputIdentity & {
   readonly streamRevision: number;
 };
 const PAGE_COUNT = 16;
 const WINDOW_PAGES = 4;
 
-/** No acquisition until explicit expansion; key all window/controller state to provenance. */
 export const DelegationRowBlocks = memo(function DelegationRowBlocks(
   props: DelegationRowBlocksProps,
 ): JSX.Element {
@@ -78,11 +69,6 @@ export const DelegationRowBlocks = memo(function DelegationRowBlocks(
   return <BlockWindow key={identity} {...props} available={enabled} />;
 });
 
-/**
- * The host renders a preview's structure only: its omitted fields are blank,
- * because each one's own viewer below shows the preview and the full body. A
- * text or thinking block with only omitted text has nothing else to render.
- */
 function hostEntry(entry: TranscriptBlockEntry): TranscriptBlockEntry | null {
   if (entry.kind !== 'preview') return entry;
   const block: unknown = entry.block;
@@ -142,8 +128,6 @@ function BlockWindow({
   renderEntry,
   available,
 }: DelegationRowBlocksProps): JSX.Element {
-  // The wrapper keys the full provenance. Equal-by-value host objects share
-  // this lifetime and must not release another reader's source lease.
   const [source] = useState(incomingSource);
   const [target] = useState(incomingTarget);
   const store = useDelegationPagesStore();

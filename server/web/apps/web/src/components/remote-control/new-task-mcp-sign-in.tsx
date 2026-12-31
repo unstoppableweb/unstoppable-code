@@ -26,32 +26,13 @@ import {
 import type { AccountMcpBlockedPopupPlan } from './chat/AccountMcpConnection';
 
 export interface NewTaskMcpSignInProps {
-  /** A cloud project whose composer can change the task's plugins. */
   readonly enabled: boolean;
-  /** The composer picker's catalog scope, so a refresh from either lands in both. */
   readonly scope?: string;
   readonly workspaceId?: string;
-  /**
-   * The draft's plugin selection: its direct MCP servers and the servers its
-   * plugins bring (REG-3030).
-   */
   readonly selections: CoworkMcpSelections;
-  /**
-   * Where a sign-in whose popup was blocked returns (the saved draft), or
-   * `'stay'` when the draft can't leave the tab.
-   */
   readonly blockedPopupReturn?: () => AccountMcpBlockedPopupPlan | null;
 }
 
-/**
- * The New Task composer's MCP sign-in strip: the draft's account servers that
- * still need sign-in, selected directly or brought by a plugin, with the
- * Activity rail card's rows, Connect flow and catalog refresh, so a sign-in
- * started here, or by the Plugins picker on add, finishes exactly as it does
- * in a chat. A server that needs no sign-in turns on by itself, and shows
- * only if that fails, with its error and **Enable**. A server with several
- * endpoints asks which one in the sign-in step once Sign in is pressed.
- */
 export function NewTaskMcpSignIn({
   enabled,
   scope,
@@ -71,9 +52,6 @@ export function NewTaskMcpSignIn({
   });
   useCoworkMcpAutoStart(model, enabled && selectsAny);
   const steps = useCoworkMcpSignInSteps(model, { inlineCredentials: true });
-  // A server that needs no sign-in turns on by itself (REG-3030): it is left
-  // out until its start has run and while one runs, so it shows only when
-  // turning it on failed.
   const servers = useMemo(
     () =>
       model.chatServers
@@ -82,8 +60,6 @@ export function NewTaskMcpSignIn({
             server.target.connectionRequiresAuth !== false ||
             (server.connecting !== true && mcpAutoStartClaimed(server.key)),
         )
-        // The endpoint is chosen in the step Sign in opens, so its absence
-        // never disables Sign in.
         .map((server) =>
           server.connectDisabled === true &&
           coworkMcpStartNeedsEndpoint(model, server)
@@ -126,7 +102,6 @@ export function NewTaskMcpSignIn({
         onCancelSignIn={(server): void => model.cancelAuthorization(server.key)}
         renderRowExtra={coworkMcpRowExtraRenderer(model)}
         summary={summary}
-        // A sign-in failure for none of these rows, e.g. an expired flow.
         {...(model.chatCallbackError === null && model.error === null
           ? {}
           : {
@@ -173,10 +148,6 @@ export function NewTaskMcpSignIn({
   );
 }
 
-/**
- * The strip's summary: the servers that need sign-in, or, when only servers
- * that need none are left (their start failed), a neutral line naming them.
- */
 export function newTaskMcpSummary(
   pending: readonly McpServersSectionItem[],
   noSignIn: ReadonlySet<string>,

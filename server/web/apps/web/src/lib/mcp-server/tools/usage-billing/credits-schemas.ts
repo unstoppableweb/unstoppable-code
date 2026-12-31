@@ -17,7 +17,6 @@ export const creditsSummaryOutputSchema = z.strictObject({
     purchasedCredits: z.string(),
   }),
   allotmentTotalCredits: z.number(),
-  // Retired daily free credits (CAN-4771): always 0, off, and null.
   dailyDripCapCredits: z.literal(0),
   dailyDrip: z.strictObject({
     enabled: z.literal(false),

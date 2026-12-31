@@ -10,12 +10,6 @@ import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connectio
 
 const noChanges = (): void => undefined;
 
-/**
- * A cloud chat's image URLs. With the web core connection, each comes from
- * worker.artifact.download.open (CAN-6108) and the tile is a file tile until
- * it answers; the route is stable, so one answer per attachment holds. A
- * lookup that failed is asked again once a new connection comes online.
- */
 export function useCloudAttachmentImageSrc(
   chatId: string | undefined,
   webCore: WebCoreConnection | null,
@@ -24,7 +18,6 @@ export function useCloudAttachmentImageSrc(
     (listener: () => void) => webCore?.subscribe(listener) ?? noChanges,
     [webCore],
   );
-  // A new identity per connection re-runs the callers' memoized lookups.
   const generation = useSyncExternalStore(
     subscribe,
     () => webCore?.getSnapshot().generation ?? 0,
@@ -58,7 +51,6 @@ export function useCloudAttachmentImageSrc(
       );
       return null;
     },
-    // `generation` only renews the identity, so a failed lookup runs again.
     [chatId, webCore, urls, generation],
   );
 }

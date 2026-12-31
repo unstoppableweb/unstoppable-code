@@ -5,11 +5,6 @@ import {
 } from '@/lib/device-relay/revocations';
 import { prisma } from '@/lib/prisma';
 
-/**
- * Revokes the desktop's own OAuth key (`UserApiKey` has no soft-revoke
- * column, so revoking deletes it). With `relayDeviceId`, that computer's
- * relay device is revoked in the same step (CAN-7468).
- */
 export async function revokeCurrentOAuthDesktopApiKey(input: {
   apiKeyId: number;
   userId: number;

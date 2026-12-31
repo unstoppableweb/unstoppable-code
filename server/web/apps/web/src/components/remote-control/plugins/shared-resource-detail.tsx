@@ -50,7 +50,6 @@ import { useRemoteControlRelatedSection } from './remote-control-customize-relat
 import type { RemoteControlSharedByYouResource } from './shared-detail-unshare';
 import type { SharedDetailAudience } from './shared-detail-params';
 
-/** The reusable types with a signed-in Marketplace detail for a shared row. */
 export type RemoteControlSharedDetailKind =
   | 'skill'
   | 'pipeline'
@@ -59,11 +58,6 @@ export type RemoteControlSharedDetailKind =
   | 'plugin'
   | 'blueprint';
 
-/**
- * How a team or organization share reaches the desktop app, which is where it
- * is installed. The desktop resolves the id with the member's own access, the
- * same way it opens a `/share/*` link to a team share.
- */
 export interface RemoteControlSharedResourceInstall {
   entity:
     | 'skill'
@@ -72,20 +66,11 @@ export interface RemoteControlSharedResourceInstall {
     | 'plugin'
     | 'workspace'
     | 'collection';
-  /** Shared resource id the desktop resolves. */
   externalId: string;
   audience: SharedDetailAudience;
-  /** Pins a pipeline handoff to the definition rendered on this page. */
   expectedPipelineContentHash?: string;
-  /** Pins a collection handoff to the snapshot rendered on this page. */
   expectedCollectionContentHash?: string;
-  /**
-   * How the pinned resource travels. Defaults to the definition alone, which
-   * is how a team or organization pipeline is read live; a pipeline that also
-   * has a public link is pinned as that snapshot, which may carry a package.
-   */
   expectedDistributionMode?: PipelineDistributionMode;
-  /** The pinned snapshot's package, when it travels with one. */
   expectedPackageDigest?: string;
   expectedWorkspaceTemplateContentHash?: string;
 }
@@ -93,36 +78,19 @@ export interface RemoteControlSharedResourceInstall {
 export interface RemoteControlSharedResourceDetailPageProps {
   kind: RemoteControlSharedDetailKind;
   origin?: string;
-  /**
-   * The owner's Unshare, present only when the viewer's current member
-   * verdict is `canDelete === true`. It sits last in the header's ⋯ menu.
-   */
   unshare?: RemoteControlSharedResourceUnshare;
-  /** The owner's audiences, listed after the body (CAN-4842). */
   sharedByYou?: RemoteControlSharedByYouResource;
   name: string;
-  /** Markdown, or `null` when the share has none. */
   description: string | null;
-  /** Who it comes from, which organization owns it, and with whom it is shared. */
   provenance: SharedResourceProvenance;
-  /** Publisher from the catalog tile when it differs from the page author. */
   relatedPublisher?: string | null;
-  /** Who else can see the share. */
   visibilityNote: string;
-  /** `null` for a type the desktop cannot open from a link. */
   install: RemoteControlSharedResourceInstall | null;
-  /** Where to install from instead, shown when there is no handoff. */
   installNote?: string;
-  /**
-   * False on mobile browsers: the mobile app has no share handler, so the
-   * handoff button would lead nowhere.
-   */
   showDesktopCta: boolean;
-  /** What the share contains. */
   children: ReactNode;
 }
 
-/** The ⋯ menu's Copy link for a share: its Marketplace link and audience. */
 export function sharedResourceCopyTarget({
   kind,
   origin,
@@ -144,15 +112,6 @@ export function sharedResourceCopyTarget({
   return link && access ? { link, access } : null;
 }
 
-/**
- * Signed-in Marketplace detail for a team or organization share: what it is,
- * who shared it, and the way to install it on the desktop. The same frame as
- * the shared automation detail, for every other reusable type. The item
- * header (CAN-4266) carries the title, a one-line description and who it is
- * shared with; its actions are `[⋯ Unshare] [Share] [Install]`, with Get the
- * desktop app when Install is not possible here. The breadcrumb is the way
- * back, so there is no Back link.
- */
 export function RemoteControlSharedResourceDetailPage({
   kind,
   origin,
@@ -188,7 +147,6 @@ export function RemoteControlSharedResourceDetailPage({
       presentation={sharingInHeader ? 'dialog' : undefined}
     />
   );
-  // Shared by you owns the audience details when the viewer can see its row.
   const audienceListedBelow =
     sharedByYou !== undefined &&
     sharedByYouAudienceCount(sharedByYou.facts, personalOrganizationId) > 0;
@@ -217,8 +175,6 @@ export function RemoteControlSharedResourceDetailPage({
                 'remote-control-shared-detail-audience',
                 { audienceListedBelow },
               ),
-              // A public link means more than members can view it; the note
-              // would contradict the Public audience, so it is left out.
               audienceListedBelow ||
               provenance.audience?.audience === 'public' ||
               !visibilityNote.trim() ? null : (
@@ -253,8 +209,6 @@ export function RemoteControlSharedResourceDetailPage({
             ) : undefined
           }
         >
-          {/* Install is the page's primary action, beside Share at the right
-            of the header; where it cannot run here, Get the desktop app. */}
           <DetailPageActions
             primary={
               install !== null && showDesktopCta ? (
@@ -277,8 +231,6 @@ export function RemoteControlSharedResourceDetailPage({
                           ? {
                               expectedPackageDigest:
                                 install.expectedPackageDigest,
-                              // As on `/share/pipelines`: keeps the link parseable
-                              // by released v1 desktop clients.
                               packageVersion: 1 as const,
                             }
                           : {}),
@@ -325,7 +277,6 @@ export function RemoteControlSharedResourceDetailPage({
           {!sharingInHeader && sharing && (
             <div className="pt-8 empty:hidden">{sharing}</div>
           )}
-          {/* Related last, after every other section. */}
           {related !== null && <div className="pt-8">{related}</div>}
         </MarketplaceDetailPageShell>
       </DetailEntityTypeProvider>
@@ -342,12 +293,9 @@ export function RemoteControlSharedSkillBody({
 }): JSX.Element {
   const content = useMemo(() => parseFrontmatterAndBody(rawSkill), [rawSkill]);
   return (
-    // The read core pads itself (`px-5`) for the panel it sits in on desktop;
-    // here it sits in the detail column, so the wrapper cancels that inset.
     <div className="-mx-5 flex min-h-0 flex-col">
       <SkillReadDetail
         skill={{ sourceId: 'share', name }}
-        // The page's own header shows the name and description (CAN-4261).
         hostHeader={{
           title: name,
           ...(typeof content.frontmatter.description === 'string'
@@ -368,7 +316,6 @@ export function RemoteControlSharedSkillBody({
   );
 }
 
-/** A shared pipeline's jobs and steps, or a note when they cannot be shown. */
 export function RemoteControlSharedPipelineBody({
   definition,
   truncated,
@@ -403,7 +350,6 @@ function pluginProviderLabel(ref: ShareablePluginRef): string {
   return 'Claude and Codex';
 }
 
-/** What a shared plugin reference points at. Nothing is copied into a share. */
 export function RemoteControlSharedPluginBody({
   pluginRef,
   marketplaceOrigin,

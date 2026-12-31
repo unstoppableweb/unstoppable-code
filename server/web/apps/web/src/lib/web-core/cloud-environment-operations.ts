@@ -1,10 +1,3 @@
-// ---------------------------------------------------------------------------
-// Cloud Environment operations (CAN-6215, plan CP-27), served by the web core
-// only, behind the cloud pipelines rollout flag. Browsers and desktops reach
-// them over their web core connections; neither desktop nor the daemon
-// serves them (`capability_unavailable`).
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   CORE_CLOUD_ENVIRONMENT_INSTRUCTION_DEFINITIONS,

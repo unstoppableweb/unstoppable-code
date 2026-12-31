@@ -41,8 +41,6 @@ export async function mutateCloudItemGroups(
       raw !== null &&
       'code' in raw &&
       raw.code === 'item_groups_changed';
-    // Creation never rebases into an absent group: it may have committed and
-    // then been deleted after a lost response. A new user action mints a new id.
     if (
       response.status !== 409 ||
       !changed ||
@@ -55,10 +53,7 @@ export async function mutateCloudItemGroups(
   throw new Error('The sidebar groups kept changing. Try again.');
 }
 
-// A module instance belongs to one browser tab; it excludes its own ACK from
-// invalidation so a committed local patch does not retire an in-flight create.
 const publisherId = crypto.randomUUID();
-/** Identifier-only invalidation; each authenticated tab reloads its own authoritative projection. */
 export function subscribeCloudItemGroupChanges(
   listener: () => void,
 ): () => void {

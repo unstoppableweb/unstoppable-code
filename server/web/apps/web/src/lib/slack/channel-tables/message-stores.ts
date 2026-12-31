@@ -1,13 +1,3 @@
-// ---------------------------------------------------------------------------
-// Slack's message stores: the interfaces of `event-store.ts`,
-// `dispatch-store.ts` and `follow-up-store.ts` over `channel_events`,
-// `channel_dispatches`, `channel_dispatch_updates` and
-// `channel_setup_notices`.
-//
-// Rows are addressed by Slack's keys (`keys.ts`); the numeric ids these
-// stores hand out are `channel_*` ids.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { z } from 'zod';
 import { Prisma } from '../../../../generated/client';
@@ -60,19 +50,13 @@ import {
 } from './thread-humans';
 import { inSlackWrite, type SlackTx } from './write';
 
-/** The unique-key lookup of a Slack event's channel row. */
 function keyed(key: SlackEventKey) {
   return { channel_realm_eventKey: slackChannelEventKey(key) };
 }
 
-/** A token-guarded `updateMany` where on a Slack event's channel row. */
 function where(key: SlackEventKey) {
   return slackChannelEventKey(key);
 }
-
-// ---------------------------------------------------------------------------
-// Ingress and the sweeper
-// ---------------------------------------------------------------------------
 
 const IdRowsSchema = z.array(z.object({ id: z.bigint() }));
 
@@ -85,18 +69,12 @@ const ClaimedRowsSchema = z.array(
   }),
 );
 
-/** Rolls back an untagged path's row whose message another path claimed. */
 class MessageClaimedError extends Error {
   override readonly name = 'MessageClaimedError';
 }
 
 const MessageClaimRowsSchema = z.array(z.object({ id: z.bigint() }));
 
-/**
- * Records the message's claim for the event row just inserted (CAN-9801). A
- * mention takes the claim from an untagged path; an untagged path never
- * takes one, and its row is rolled back.
- */
 async function claimMessageIn(
   prisma: SlackTx,
   record: SlackEventRecord,
@@ -129,8 +107,6 @@ async function claimMessageIn(
       RETURNING "id"
     `),
   );
-  // A mention answered by an earlier mention row keeps going: the dispatch
-  // mapping's message index still sends it once.
   if (claimed.length === 0 && kind !== 'mention') {
     throw new MessageClaimedError();
   }
@@ -176,7 +152,6 @@ export const CHANNEL_SLACK_EVENT_STORE: SlackEventStore = {
         },
       );
     } catch (error) {
-      // Another path holds the message: nothing was recorded.
       if (error instanceof MessageClaimedError) return 'duplicate';
       throw error;
     }
@@ -227,8 +202,6 @@ export const CHANNEL_SLACK_EVENT_STORE: SlackEventStore = {
   },
   abandonStale: async (createdBefore, now, limit) => {
     if (limit <= 0) return 0;
-    // Oldest first, skipping rows a publisher holds; raw SQL skips Prisma's
-    // `@updatedAt`, so the statement sets it.
     return inSlackWrite(async (prisma) => {
       const abandoned = IdRowsSchema.parse(
         await prisma.$queryRaw(Prisma.sql`
@@ -277,14 +250,10 @@ export const CHANNEL_SLACK_EVENT_STORE: SlackEventStore = {
         where: { channel: SLACK_CHANNEL, createdAt: { lt: createdBefore } },
         limit,
       });
-      // A thread's state (CAN-9801) lives as long as the events around it:
-      // past retention no window can still be open.
       await prisma.channelThread.deleteMany({
         where: { channel: SLACK_CHANNEL, updatedAt: { lt: createdBefore } },
         limit,
       });
-      // A member list (CAN-9802) nobody filled or changed in that long is
-      // stale anyway; its members go with it.
       await prisma.channelMemberList.deleteMany({
         where: { channel: SLACK_CHANNEL, updatedAt: { lt: createdBefore } },
         limit,
@@ -292,10 +261,6 @@ export const CHANNEL_SLACK_EVENT_STORE: SlackEventStore = {
       return count;
     }),
 };
-
-// ---------------------------------------------------------------------------
-// The dispatch worker's claim on the event row
-// ---------------------------------------------------------------------------
 
 const ClaimRowsSchema = z.array(z.object({ dispatch_attempts: z.number() }));
 
@@ -365,7 +330,6 @@ export const CHANNEL_SLACK_DISPATCH_EVENT_STORE: SlackDispatchEventStore = {
   claim: (key, token, leaseMs) =>
     inSlackWrite(async (prisma): Promise<SlackDispatchClaimResult> => {
       const realm = slackRealm(key.teamId, key.appId);
-      // The columns are UTC `timestamp`.
       const claimed = ClaimRowsSchema.parse(
         await prisma.$queryRaw(Prisma.sql`
           UPDATE "channel_events"
@@ -504,10 +468,6 @@ export const CHANNEL_SLACK_DISPATCH_EVENT_STORE: SlackDispatchEventStore = {
     }),
 };
 
-// ---------------------------------------------------------------------------
-// The dispatch mapping row and setup notices
-// ---------------------------------------------------------------------------
-
 export const CHANNEL_SLACK_DISPATCH_STORE: SlackDispatchStore = {
   findByEvent: async (key) => {
     const { prisma } = await import('@/lib/prisma');
@@ -540,7 +500,6 @@ export const CHANNEL_SLACK_DISPATCH_STORE: SlackDispatchStore = {
       messageTs: row.messageId,
       senderUserId: row.senderId,
       userId: row.userId,
-      // A `channel_account_links` id.
       slackAccountLinkId: row.channelAccountLinkId,
       remoteId: row.remoteId,
       relayDeviceId: row.relayDeviceId,
@@ -563,7 +522,6 @@ async function insertMappingIn(
   insert: SlackMentionDispatchInsert,
 ): Promise<SlackMappingInsertResult> {
   const realm = slackRealm(key.teamId, key.appId);
-  // No conflict target: the event, key and message indexes all count.
   const inserted = await prisma.$executeRaw(Prisma.sql`
     INSERT INTO "channel_dispatches" (
       "channel_event_id", "channel", "realm", "event_key", "conversation_id",
@@ -681,10 +639,6 @@ async function reserveNoticeIn(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Follow-ups
-// ---------------------------------------------------------------------------
-
 const WindowRowsSchema = z.array(
   z.object({ open: z.boolean().nullable(), anchor: z.date().nullable() }),
 );
@@ -714,11 +668,6 @@ const AmbientBudgetRowsSchema = z.array(
   z.object({ owner: z.string().nullable(), count: z.number() }),
 );
 
-/**
- * The thread's dispatch rows (`conv`, with each row's owner) and every agent
- * post among them (`posts`: a posted reply, result or update, with its
- * owner, time and message `ts`).
- */
 function threadPostsCte(key: SlackThreadKey): Prisma.Sql {
   return Prisma.sql`
     conv AS MATERIALIZED (
@@ -750,7 +699,6 @@ function threadPostsCte(key: SlackThreadKey): Prisma.Sql {
     )`;
 }
 
-/** The `channel_threads` row of a thread, read as `t`. */
 function threadRowFilter(key: SlackThreadKey): Prisma.Sql {
   return Prisma.sql`t."channel" = ${SLACK_CHANNEL}
     AND t."realm" = ${slackRealm(key.teamId, key.appId)}
@@ -758,10 +706,6 @@ function threadRowFilter(key: SlackThreadKey): Prisma.Sql {
     AND t."thread_id" = ${key.threadTs}`;
 }
 
-/**
- * Stops ambient replies in a thread, keeping an earlier stop. The row lives
- * as long as the events around it (`deleteExpired`).
- */
 async function stopThreadAmbientIn(
   prisma: SlackTx,
   key: SlackThreadKey,
@@ -884,9 +828,6 @@ export const CHANNEL_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
     inSlackWrite((prisma) =>
       noteHumanMessageIn(prisma, thread, messageTs, senderUserId, true),
     ),
-  // A tagged person is linked when they have an active link for the app,
-  // under any install team, as the resolver reads it (`links.ts`); a tag
-  // names a user of the install's own team.
   linkedPeople: async (tagged) => {
     if (tagged.userIds.length === 0) return [];
     const { prisma } = await import('@/lib/prisma');
@@ -908,10 +849,6 @@ export const CHANNEL_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
       linked.has(slackLinkIdentity(tagged.teamId, userId)),
     );
   },
-  // A read outside the write transaction: the claim it checks was committed
-  // with the event row before the dispatch job was published, and a miss
-  // reads as ineligible, so a replica gap can only drop a reply, never send
-  // one.
   isAmbientEligible: async (message) => {
     const { prisma } = await import('@/lib/prisma');
     const realm = slackRealm(message.teamId, message.appId);
@@ -942,8 +879,6 @@ export const CHANNEL_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
       !humanAnsweredAfter(row, message)
     );
   },
-  // Topic rows are written at ingress and kept for 7 days, so the hour's
-  // count is always there to read.
   topicTriageLoad: async (channel, people, since) => {
     const { prisma } = await import('@/lib/prisma');
     const realm = slackRealm(channel.teamId, channel.appId);
@@ -976,8 +911,6 @@ export const CHANNEL_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
     }
     return { channel: total, people: counts };
   },
-  // Read without the reservation's lock: a budget it reads as open may still
-  // refuse the reply, never the other way round.
   ambientBudget: async (channel, owners, limits, now) => {
     const { prisma } = await import('@/lib/prisma');
     const since = new Date(now.getTime() - limits.windowMs);
@@ -1027,7 +960,6 @@ export const CHANNEL_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
             LIMIT 1
          )
       `);
-      // Anyone's stop silences every agent's ambient replies in the thread.
       await stopThreadAmbientIn(prisma, key, now);
     }),
   stopByReaction: async (input) => {
@@ -1043,7 +975,6 @@ export const CHANNEL_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
                            FROM "channel_dispatch_updates" u
                           WHERE u."message_ref" = ${input.replyTs}))
     `;
-    // The reactor's own conversation: a row they own.
     const ownReacted = Prisma.sql`${reacted}
       AND COALESCE(r."owner_id", r."sender_id") = ${input.reactorUserId}`;
     await inSlackWrite(async (prisma) => {
@@ -1089,8 +1020,6 @@ export const CHANNEL_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
            AND t."tracking_state" = 'active'
            AND t."reply_completed_at" IS NULL
       `);
-      // Anyone's ✋ on any of the bot's posts silences every agent's ambient
-      // replies in that post's thread (CAN-9801).
       await prisma.$executeRaw(Prisma.sql`
         INSERT INTO "channel_threads" (
           "channel", "realm", "conversation_id", "thread_id",
@@ -1111,17 +1040,6 @@ export const CHANNEL_SLACK_FOLLOW_UP_STORE: SlackFollowUpStore = {
   },
 };
 
-/**
- * Notes a human message in a thread an agent is in: one with a dispatch row,
- * or one a recorded tagged message opened (`open`, CAN-9802), whose row it
- * creates; a thread with neither gets no row. The row keeps the latest human
- * message and its sender, and the latest from anyone else (CAN-9835), in any
- * arrival order: the rule `noteSlackThreadHuman` states, which this upsert
- * applies in one statement. Noting a message again changes nothing. Known
- * limit: a message that arrives before the thread's first dispatch row or
- * its open isn't noted; the reply reservation still sees every agent post
- * after it.
- */
 async function noteHumanMessageIn(
   prisma: SlackTx,
   key: SlackThreadKey,
@@ -1143,20 +1061,12 @@ async function noteHumanMessageIn(
   const last = tsNumeric('"channel_threads"."last_human_message_id"');
   const other = tsNumeric('"channel_threads"."last_other_human_message_id"');
   const noted = tsNumeric('EXCLUDED."last_human_message_id"');
-  // The noted message is the latest so far (or the row had none).
   const newer = Prisma.sql`(${noted} IS NOT NULL
     AND (${last} IS NULL OR ${last} < ${noted}))`;
-  // The stored sender is the latest's only while it names the latest
-  // (`threadHumansOf`); otherwise, as on a row from before CAN-9835 or one a
-  // writer from before it moved, the latest's sender is unknown: someone
-  // else.
   const sameSender = Prisma.sql`("channel_threads"."last_human_sender_id"
       = EXCLUDED."last_human_sender_id"
     AND "channel_threads"."last_human_sender_message_id"
       = "channel_threads"."last_human_message_id")`;
-  // The latest so far was the latest from everyone, so once someone else
-  // writes later it becomes the latest from anyone but them; an older
-  // message from someone else can only move the latest from anyone else.
   await prisma.$executeRaw(Prisma.sql`
     INSERT INTO "channel_threads" (
       "channel", "realm", "conversation_id", "thread_id",

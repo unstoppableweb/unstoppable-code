@@ -26,19 +26,10 @@ export interface WebPipelineRunReceiptHostArgs {
   readonly workspaceLocalId: string;
   readonly worktreeLocalId: string;
   readonly capabilities: Pick<CanopyCapabilities, 'pipelines'>;
-  /** True while the Portal cannot send commands, as for the Activity rail. */
   readonly commandsDisabled?: boolean;
   readonly onSendCommand?: RemoteControlPanelProps['onSendCommand'];
 }
 
-/**
- * The Portal's host for the pipeline run cards in a worktree chat: the
- * worktree's runs from session state, and Cancel through the same
- * `portal.pipeline.cancel` command the Activity rail sends. Cancel exists only
- * when the target can execute pipelines, commands are enabled and a command
- * transport is wired; the other run actions stay in the Activity rail, so
- * their chips are absent.
- */
 export function useWebPipelineRunReceiptHost({
   state,
   workspaceLocalId,
@@ -47,8 +38,6 @@ export function useWebPipelineRunReceiptHost({
   commandsDisabled = false,
   onSendCommand,
 }: WebPipelineRunReceiptHostArgs): PipelineRunReceiptHost {
-  // Keyed on the run list, which keeps its identity across chat and other
-  // session deltas, so the host object stays stable between run updates.
   const pipelineRuns = state.pipelineRuns;
   const { summaries, statesById } = useMemo(() => {
     const runs = selectPipelineRunsForWorktree(
@@ -75,10 +64,6 @@ export function useWebPipelineRunReceiptHost({
     setCancelCommandId(null);
   }, []);
 
-  // The cancel settles through the run's own status; a run that is already
-  // terminal, or that session state never had, cannot leave Cancel pending.
-  // A completed or failed cancel command also settles it, as in the Activity
-  // rail, so a run the executor kept running does not stay "Cancelling…".
   const { completedCommandIds, failedCommandErrors } = state;
   useEffect(() => {
     if (cancellingId === null) return;

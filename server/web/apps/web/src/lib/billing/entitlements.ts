@@ -1,19 +1,3 @@
-// ---------------------------------------------------------------------------
-// Capability entitlements resolver (CAN-1018 / CAN-1024 T6).
-//
-// There are no subscription tiers: every signed-in user and every organization
-// holds every billing capability, with no plan, trial, seat coverage, lapse or
-// monthly allotment. The tier-era fields stay on the wire as constants
-// (`legacy-wire-constants.ts`) for shipped clients. What still varies per
-// caller is the model library access, the organization a user can manage
-// billing for, and the per-credit sale price (`credit-price.ts`).
-//
-// This module ignores `canopy-billing-enabled`: callers own that flag check.
-//
-// EXTERNAL IDs ONLY at the boundary: inputs are user/org externalIds (uuids).
-// Internal numeric DB ids are never accepted or returned.
-// ---------------------------------------------------------------------------
-
 import {
   can,
   type Entitlements,
@@ -26,10 +10,12 @@ import { prisma } from '@/lib/prisma';
 import { logger } from '@/lib/logger';
 import { resolveModelLibraryAccess } from './model-library-access';
 import { isModelLibraryRequiresPurchaseForBrowserUser } from '@/lib/feature-flags/model-library';
-import { isPersonalOrganization } from '@/lib/teams/personal-organization';
+import {
+  isPersonalOrganization,
+  visibleMembershipWhere,
+} from '@/lib/teams/personal-organization';
 import { canEditOrg } from '@/lib/teams/team-permissions';
 import type { OrgTeamsLapseReason } from '@/lib/teams/types';
-import { listOrganizationsForUser } from '@/lib/teams/team-service';
 
 import { type Prisma } from '../../../generated/client';
 
@@ -47,34 +33,20 @@ import {
   legacyAllCapabilities,
 } from './legacy-wire-constants';
 
-// `Entitlements`, `EntitlementSource`, and the pure `can()` helper are the
-// serializable/pure wire contract and live in `@canopy/protocol` (shared with
-// desktop). Re-exported here so existing web importers keep working.
 export type { Entitlements, EntitlementSource };
 export { can };
 
-// The grant/sale price resolver lives in `credit-price.ts`; re-exported for the
-// charge and top-up services that import it from here.
 export { resolveOwnerCreditPriceUsd } from './credit-price';
 
-/** compat: the retired pending-cancel window. Always `null` now. */
 export interface EntitlementPendingCancellation {
-  /** ISO date the plan ends. */
   effectiveAt: string;
-  /** ISO date the cancellation was recorded, when known. */
   requestedAt: string | null;
 }
 
-/** {@link Entitlements} plus the web-only (always `null`) cancellation signal. */
 export interface UserEntitlements extends Entitlements {
   pendingCancellation: EntitlementPendingCancellation | null;
 }
 
-/**
- * An organization's entitlements. The tier-era fields (`plan`, `source`,
- * `trial`, `trialEndedAt`, `lapseReason`, `billingActive`) are constants for
- * every real organization and are kept only because shipped clients read them.
- */
 export interface OrgEntitlements {
   freeAccess?: boolean;
   aiCreditPriceUsd?: number;
@@ -88,28 +60,22 @@ export interface OrgEntitlements {
   capabilities: BillingCapability[];
 }
 
-// ---------------------------------------------------------------------------
-// Entitlements.
-// ---------------------------------------------------------------------------
-
-/**
- * Resolve the single org this user can manage billing for (OWNER/ADMIN), for
- * desktop deep-link routing to `/organization/{id}/settings?tab=billing`.
- * Returns an org only when exactly one can be managed; zero or multiple
- * matches return `null` so callers never guess which organization the user
- * intended. Only resolved when `resolveUserEntitlements` is called with
- * `includeManageableOrg: true` (the desktop `/api/v1/entitlements` route).
- */
 export async function resolveBillingManageableOrg(user: {
   id: number;
 }): Promise<{ id: string; name: string } | null> {
-  const orgs = await listOrganizationsForUser(user);
-  const manageable = orgs.filter((org) => canEditOrg(org.role));
+  const memberships = await prisma.organizationUser.findMany({
+    where: visibleMembershipWhere(user.id),
+    select: {
+      role: true,
+      organization: { select: { externalId: true, name: true } },
+    },
+  });
+  const manageable = memberships.filter(({ role }) => canEditOrg(role));
   if (manageable.length !== 1) {
     return null;
   }
-  const only = manageable[0];
-  return { id: only.id, name: only.name };
+  const { organization } = manageable[0];
+  return { id: organization.externalId, name: organization.name };
 }
 
 export async function resolveUserEntitlements(
@@ -118,7 +84,6 @@ export async function resolveUserEntitlements(
     includeManageableOrg?: boolean;
     modelLibraryRequiresPurchase?: boolean;
     modelLibraryIsGuest?: boolean;
-    /** Chrome may omit unavailable model library access; enforcement stays strict. */
     optionalModelLibrary?: boolean;
   },
 ): Promise<UserEntitlements> {
@@ -176,8 +141,6 @@ export async function resolveUserEntitlements(
     );
   }
 
-  // Every capability, no plan/trial/seat framing. Nothing here reads a
-  // subscription, so older desktop builds unlock from the capability list.
   return {
     freeAccess: LEGACY_FREE_ACCESS,
     modelLibrary,
@@ -186,12 +149,10 @@ export async function resolveUserEntitlements(
     trial: LEGACY_TRIAL,
     capabilities: legacyAllCapabilities(),
     coveringOrgs: [],
-    // compat: shipped clients default a missing value to false.
     hasPaidOrgSeatCoverage: false,
     billingManageableOrg: opts?.includeManageableOrg
       ? await resolveBillingManageableOrg({ id: user.id })
       : null,
-    // compat: shipped clients fall back to `plan` when this is missing.
     displayPlan: null,
     aiCreditPriceUsd: creditPriceUsdFromOverride(
       user.billingAccount?.creditPriceOverrideUsd,
@@ -200,7 +161,6 @@ export async function resolveUserEntitlements(
   };
 }
 
-/** The org columns {@link entitlementsForOrg} reads. */
 const ORG_ENTITLEMENT_SELECT = {
   externalId: true,
   personalOwnerUserId: true,
@@ -220,8 +180,6 @@ function entitlementsForOrg(org: OrgEntitlementRow): OrgEntitlements {
       freeAccess: LEGACY_FREE_ACCESS,
     };
   }
-  // The org holds every capability and is never lapsed (shipped mobile builds
-  // key off the lapse fields).
   return {
     freeAccess: LEGACY_FREE_ACCESS,
     aiCreditPriceUsd: creditPriceUsdFromOverride(
@@ -237,10 +195,6 @@ function entitlementsForOrg(org: OrgEntitlementRow): OrgEntitlements {
   };
 }
 
-/**
- * What an org that does not exist (or was not found) is entitled to: nothing.
- * A personal organization reports the same shape, marked `personal`.
- */
 function noOrgEntitlements(): OrgEntitlements {
   return {
     billingActive: false,
@@ -253,7 +207,6 @@ function noOrgEntitlements(): OrgEntitlements {
   };
 }
 
-/** Entitlements for ONE org, read fresh. */
 export async function resolveOrgEntitlements(
   organizationExternalId: string,
 ): Promise<OrgEntitlements> {
@@ -264,11 +217,6 @@ export async function resolveOrgEntitlements(
   return org ? entitlementsForOrg(org) : noOrgEntitlements();
 }
 
-/**
- * Entitlements for MANY orgs in one org query. Keyed by external id; an id
- * with no matching org gets the same empty entitlements the single-org path
- * returns, so callers never have to distinguish "absent" from "free".
- */
 export async function resolveOrgEntitlementsBatch(
   organizationExternalIds: readonly string[],
 ): Promise<Map<string, OrgEntitlements>> {

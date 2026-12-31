@@ -62,7 +62,6 @@ export interface RemoteControlSubagentChatPanelHostProps {
   readonly context: RemoteControlPanelRegistryContext;
 }
 
-/** Portal adapter for a single managed subagent's chat transcript. */
 export function RemoteControlSubagentChatPanelHost({
   panel,
   context,
@@ -74,16 +73,11 @@ export function RemoteControlSubagentChatPanelHost({
   const transcriptReads = useRemoteControlTranscriptReads();
   const ownerWorkspaceId = context.target.workspaceLocalId;
   const ownerWorktreeId = context.target.worktreeLocalId;
-  // A cloud root's delegates, live, as the Subagents panel reads them.
-  // While the root's turn runs, its agent may start a new run on a settled
-  // delegate: read on, as the chat panel does.
   const rootTurnActive = context.state.chatMessages.some(
     (message) =>
       message.localChatId === rootChatId &&
       (message.status === 'streaming' || message.status === 'pending'),
   );
-  // A managed delegate's page reads its own state with the chat's first
-  // read: the open-only list leaves out a finished one (CAN-6789).
   const managedDelegationId =
     instance?.subagentKind === 'managed' ? instance.subagentId : undefined;
   const delegations = useCloudManagedDelegations({
@@ -102,7 +96,6 @@ export function RemoteControlSubagentChatPanelHost({
   const transcriptReadHost = useMemo<TranscriptReadHost | null>(() => {
     if (!ownerWorkspaceId || !ownerWorktreeId || !rootChatId) return null;
     if (ownerWorkspaceId.startsWith(CLOUD_ID_PREFIX))
-      // A cloud delegate's own chat, over the web core (CAN-6303).
       return cloudDelegatePages
         ? {
             source: {
@@ -115,8 +108,6 @@ export function RemoteControlSubagentChatPanelHost({
             renderRows: renderRemoteControlDelegationChildRows,
             renderBlock: renderRemoteControlDelegationChildBlock,
             v2Available: false,
-            // Bumps when this delegate changes: no child stream revision
-            // exists.
             epoch: subagentEpoch,
           }
         : null;
@@ -160,8 +151,6 @@ export function RemoteControlSubagentChatPanelHost({
       rootChatId === undefined || delegations.snapshots.size === 0
         ? cloud.inputs
         : {
-            // Without Core task reads (native agents) the delegates still
-            // read live.
             ...(cloud.inputs ?? {}),
             managedSnapshotsByChatId: new Map([
               [rootChatId, delegations.snapshots],
@@ -177,7 +166,6 @@ export function RemoteControlSubagentChatPanelHost({
     ...(cloudInputs ? { cloud: cloudInputs } : {}),
   });
   const closedRoot = rootData.closedRoot !== undefined;
-  // The root's cards: each is read on its own once it closes.
   const shownDelegationIds = Array.from(
     rootData.treeData?.partsByDelegationId.keys() ?? [],
   ).join('\n');
@@ -219,13 +207,9 @@ export function RemoteControlSubagentChatPanelHost({
     transcriptPending ||
     (history.loading && !rootData.messagesLoaded) ||
     (rootData.treeData === null && cloud.rootTaskRows?.status === 'loading') ||
-    // Until its state is read, the delegate's card still holds the state it
-    // was started in: a finished one would show Queued for a moment.
     (managedDelegationId !== undefined &&
       !delegations.isSettled(managedDelegationId));
 
-  // A native agent whose card the loaded transcript lacks or cut short reads
-  // its own Core transcript pages, with older pages on demand (CAN-5206).
   const selectedNode =
     instance === undefined
       ? undefined

@@ -1,35 +1,3 @@
-/**
- * Discord bot worker (CAN-9007): one process, separate from the web app,
- * that holds Discord's gateway connection and runs Discord's two job
- * consumers. Built with `pnpm --filter @canopy/web run build:worker:discord`
- * into `dist/discord-worker.js` and run as `node dist/discord-worker.js`
- * from the web image. Run exactly one replica: the gateway lease keeps a
- * second copy idle until the first releases or its lease expires.
- * `docs/discord-gateway-worker.md` has its config and how to run it.
- *
- * - Gateway (`lib/discord/gateway`): mentions and DMs enter the channel core
- *   in this process, through the workers' trusted entry point
- *   (`receiveTrustedEvent`). There is no HTTP ingress for them: the trust
- *   boundary is the bot token, which only this process and Discord's TLS
- *   gateway share. A restart resumes the Discord session from the last
- *   event it finished recording, so nothing is lost, and the core's
- *   record-once makes a replayed message a duplicate.
- * - Dispatch and reply consumers: pull Discord's two subscriptions and run
- *   the channel core's dispatch and reply workers, through the shared
- *   channel host (`channel-consumers.ts`, CAN-9039) that the Slack worker
- *   runs Telegram and the webhook on. Each starts only when its subscription
- *   is set; this worker never reads the shared subscriptions.
- * - Sweeper: the shared host's sweep over Discord's rows only. Once a
- *   minute it republishes Discord's pending rows whose publish failed, to
- *   Discord's own topic, in several passes while rows remain, and applies
- *   the channel tables' retention.
- *
- * Never-exit rule (as the Slack worker): no configuration, credential,
- * database or Pub/Sub state makes this process exit; it logs and idles
- * until a shutdown signal. Shutdown stops taking events, lets the event
- * being recorded finish, saves the gateway sequence, closes without ending
- * the Discord session, and drains the consumers.
- */
 import { safeErrorMeta } from '@canopy/backend-logging';
 import { Duration, PubSub, type Message } from '@google-cloud/pubsub';
 import type { SubscriptionHandle } from '@canopy/pubsub';
@@ -56,7 +24,6 @@ import {
 type Env = Record<string, string | undefined>;
 type Logger = ReturnType<typeof loggerFor>;
 
-/** What the worker needs before anything connects. */
 const REQUIRED_SETTINGS = [
   'DATABASE_URL',
   'DISCORD_APPLICATION_ID',
@@ -66,7 +33,6 @@ const REQUIRED_SETTINGS = [
   'DEVICE_RELAY_URL',
 ] as const;
 
-/** Names (never values) of the worker's missing settings. */
 export function missingDiscordWorkerSettings(env: Env): string[] {
   return REQUIRED_SETTINGS.filter((name) => (env[name]?.trim() ?? '') === '');
 }
@@ -94,8 +60,6 @@ function adaptSubscription(
             ? { deliveryAttempt: message.deliveryAttempt }
             : {}),
           ack: () => {
-            // A rejected ack must never become an unhandled rejection; the
-            // message redelivers and finds its row done.
             void message.ackWithResponse().catch(() => {
               logger.error(`discord_worker.${role}_ack_failed`, {
                 messageId: message.id,
@@ -190,7 +154,6 @@ export async function runDiscordWorker(
     );
 
   async function startDiscord(): Promise<void> {
-    // Loaded after the secrets are in the environment.
     const [
       { readDiscordConfig },
       { createDiscordWorkers },
@@ -219,7 +182,6 @@ export async function runDiscordWorker(
       logger.warn('discord_worker.idle', { missing: ['DISCORD_*'] });
       return;
     }
-    // The channel workers' own pool: a released session closes at once.
     const sessionPool = createSlackWorkerSessionPool();
     pool = sessionPool;
     const workers: ChannelWorkers | null = createDiscordWorkers({
@@ -234,7 +196,6 @@ export async function runDiscordWorker(
     gateway = new GatewayClient({
       token: config.botToken,
       intents: DISCORD_GATEWAY_INTENTS,
-      // The application id is the bot's user id; READY confirms it.
       botUserId: config.applicationId,
       gatewayUrl: async () => {
         const result = await discordRest(discordFetch, {
@@ -258,7 +219,6 @@ export async function runDiscordWorker(
         socket.addEventListener('close', (event) =>
           handlers.onClose(event.code),
         );
-        // A failed connection also closes, which reconnects.
         socket.addEventListener('error', () => undefined);
         return {
           send: (data) => {
@@ -267,9 +227,7 @@ export async function runDiscordWorker(
           close: (code) => {
             try {
               socket.close(code);
-            } catch {
-              // Already closed.
-            }
+            } catch {}
           },
         };
       },
@@ -291,8 +249,6 @@ export async function runDiscordWorker(
       logger.error('discord_worker.gateway_failed', safeErrorMeta(error));
     });
 
-    // Discord's consumers and sweeper, on the shared channel host over
-    // Discord's own subscriptions and topic.
     const consumers = loadDiscordChannelConsumers(env, logger, workers, jobs);
     const projectId = env.GOOGLE_CLOUD_PROJECT?.trim() ?? '';
     if (projectId === '') {
@@ -423,7 +379,6 @@ export async function runDiscordWorker(
         });
     });
   } catch (error) {
-    // Reachable only through a programming error, given the never-exit rule.
     await shutdown.run(error);
     throw error;
   } finally {

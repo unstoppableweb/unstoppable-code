@@ -7,7 +7,6 @@ export interface ParsedSharedSkill {
   description: string;
   rawSkill: string;
   contentHash: string;
-  /** Frontmatter `user-invocable` flag; see {@link isRawSkillUserInvocable}. */
   userInvocable: boolean;
 }
 
@@ -62,12 +61,6 @@ export function hashRawSkill(rawSkill: string): string {
   return createHash('sha256').update(rawSkill).digest('hex');
 }
 
-/**
- * Whether a SKILL.md document may be invoked directly by the user (slash
- * invocation). Anything but an explicit frontmatter `user-invocable: false`
- * is invocable — the flag is an opt-out. Persisted on skill rows at write
- * time (REG-2832) so menu-building paths never re-parse raw documents.
- */
 export function isRawSkillUserInvocable(rawSkill: string): boolean {
   return parseSkillFrontmatter(rawSkill)?.['user-invocable'] !== false;
 }

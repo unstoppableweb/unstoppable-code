@@ -7,11 +7,6 @@ import { listReviewApprovalRepositories } from '@/lib/github/review-approval-pol
 import { teamErrorResponse } from '@/lib/teams/route-support';
 import { getCurrentSessionUser, jsonError } from '@/lib/session-user';
 
-/**
- * The repositories a code review approval policy can select, from the
- * owner's GitHub App installation. The service applies the review approvals
- * flag.
- */
 export const GET = v1Route(
   'github/review-approval-policy/repositories',
   async (request: Request): Promise<Response> => {

@@ -11,17 +11,6 @@ import { isLedgerEnabledForBrowserUser } from '@/lib/feature-flags/ledger';
 
 export const metadata: Metadata = { title: LEDGER_FEED_TITLE };
 
-/**
- * The Feed (CAN-4545): the signed-in person's Agent Ledger entries from every
- * device, and their teammates', read from the mirror. It needs no paired
- * desktop or organization project, so it applies only the protected-route
- * gate (a layout is not re-run on client navigation) and the Ledger flag the
- * read routes also check. Hiding the rail row is visibility only.
- *
- * The page is keyed by account, so a different account never reuses the
- * Feed's state or its pending reads. `?run=` narrows it to one workflow
- * run's entries (CAN-6422); a run ID the mirror can't take shows them all.
- */
 export default async function PortalFeedPage({
   searchParams,
 }: {

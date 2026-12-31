@@ -14,16 +14,6 @@ import {
   MEMORY_SCOPE_TRANSACTION,
 } from './scope-store';
 
-/*
- * Memory sync maintenance (CAN-5184, contract sections 10.4, 14.2 and 19),
- * run by the memory worker: the daily D19 retention sweep, paged through
- * every scope one transaction at a time, with tombstone and rate window
- * cleanup; the D17 sweep, which withholds pending user-scope notes whose
- * origin organization now blocks personal memory sync, in suspended scopes
- * too; and the operator's per-scope suspension switch. Logs carry counts
- * only.
- */
-
 const logger = loggerFor('memory-sync-maintenance');
 const DAY_MS = 24 * 60 * 60_000;
 const RETENTION_PAGE = 100;
@@ -49,7 +39,6 @@ export interface MemorySyncRetentionPassResult {
   readonly rateWindows: number;
 }
 
-/** Applies D19 retention to every scope, a page of scope IDs at a time. */
 export async function runMemorySyncRetentionPass(
   options: MemorySyncPassOptions = {},
 ): Promise<MemorySyncRetentionPassResult> {
@@ -119,10 +108,6 @@ async function blockedOrganizationExternalIds(): Promise<string[]> {
   return rows.map((row) => row.organization.externalId);
 }
 
-/**
- * Withholds one scope's notes under its lock, suspended or not; how many it
- * withheld and the feed cursor after them.
- */
 async function withholdScopeNotes(
   scopeRowId: number,
   noteIds: readonly string[],
@@ -155,13 +140,6 @@ async function withholdScopeNotes(
   }, MEMORY_SCOPE_TRANSACTION);
 }
 
-/**
- * The D17 sweep: pending user-scope notes saved in a project of an
- * organization that now blocks personal memory sync become `withheld`, and
- * their scopes' devices are nudged. A suspended scope is swept too, since it
- * keeps serving snapshots and changes. The saving device keeps its copy as a
- * local-only note; documents already consolidated are left as they are.
- */
 export async function runMemorySyncOriginPolicyPass(
   options: MemorySyncPassOptions = {},
 ): Promise<{ readonly withheld: number; readonly scopes: number }> {
@@ -217,11 +195,6 @@ export async function runMemorySyncOriginPolicyPass(
   return { withheld, scopes: nudged.size };
 }
 
-/**
- * The per-scope kill switch, for an operator: a suspended scope refuses
- * writes with a retryable 503 and keeps serving reads. Devices learn of it
- * through a `scope_updated` feed entry.
- */
 export async function setMemoryScopeSuspension(input: {
   readonly scopeId: string;
   readonly suspended: boolean;

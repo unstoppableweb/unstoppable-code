@@ -83,10 +83,6 @@ export type ExternalAgentsServiceResult<T> =
       error: ExternalAgentsServiceError;
     };
 
-/**
- * `failed_precondition`: the connection's access is fixed, because the
- * product itself owns it (the CAN-7606 Slack connection).
- */
 type ExternalAgentsServiceError =
   | 'not_found'
   | 'conflict'
@@ -123,8 +119,6 @@ async function findOwnedConnection(
   user: ExternalAgentsUser,
   connectionId: string,
 ): Promise<ExternalAgentConnectionRecord | null> {
-  // externalId is a @db.Uuid column; a malformed path id would raise instead
-  // of matching nothing.
   if (!isCanonicalUuid(connectionId)) return null;
   const connection = await prisma.agentConnection.findFirst({
     where: {
@@ -233,7 +227,6 @@ async function detailForConnection(input: {
   return detail === null ? failure('invalid_policy') : success(detail);
 }
 
-/** The signed-in owner’s canonical dashboard overview for the active brand. */
 export async function getExternalAgentsOverview(input: {
   user: ExternalAgentsUser;
   identity: import('@/lib/oauth-server/issuer').OAuthServerIdentity;
@@ -382,8 +375,6 @@ export async function updateExternalAgentAccess(input: {
   const now = input.now ?? new Date();
   const connection = await findOwnedConnection(input.user, input.connectionId);
   if (connection === null) return failure('not_found');
-  // A first-party connection's access is fixed (CAN-7606 Slack): the access
-  // editor is hidden and a hand-made update is refused.
   if (isFirstPartyExternalAgentConnection(connection)) {
     return failure('failed_precondition');
   }
@@ -444,8 +435,6 @@ export async function updateExternalAgentAccess(input: {
         brand: result.value.brand,
       });
     } catch {
-      // The policy is committed; the helper normally logs its own failure,
-      // but keep a defensive failure non-fatal without leaking its details.
       logger.error('External agent notice failed');
     }
   }
@@ -523,16 +512,9 @@ export async function removeExternalAgentConnection(input: {
   const connection = await findOwnedConnection(input.user, input.connectionId);
   if (connection === null) return failure('not_found');
 
-  // Do not pre-reject effective expiry: ACTIVE/PAUSED rows can still be
-  // revoked by the store. A materialized EXPIRED row is terminal there.
   const now = input.now ?? new Date();
   const firstParty = isFirstPartyExternalAgentConnection(connection);
   const result = await prisma.$transaction(async (tx) => {
-    // `revokeConnectionInTx` treats an already ended connection as done; a
-    // Remove of a connection that had already ended keeps reporting it as
-    // `expired`. This read takes no row lock, so a revoke that lands between
-    // it and `revokeConnectionInTx` makes this Remove succeed as a no-op
-    // instead. Either way the connection ends revoked.
     const current = await tx.agentConnection.findUnique({
       where: { id: connection.id },
       select: { status: true },
@@ -551,9 +533,6 @@ export async function removeExternalAgentConnection(input: {
       ownerUserId: input.user.id,
       now,
     });
-    // Removing a channel's connection here (Slack's included) also ends its
-    // link, so the two surfaces agree (CAN-7606, CAN-9005). It finds no link
-    // for a connection no channel link owns.
     if (revoked.ok && firstParty) {
       await unlinkChannelLinkForConnectionInTx(tx, {
         agentConnectionId: connection.id,

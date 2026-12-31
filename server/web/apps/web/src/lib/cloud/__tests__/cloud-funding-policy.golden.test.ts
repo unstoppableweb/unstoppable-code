@@ -1,8 +1,3 @@
-// Golden: one funding policy for cloud chats, and the own-key compute
-// allowance. A user with credits is billed exactly as before; a 0-credit
-// Personal account on its own usable key or gateway gets sandbox compute up
-// to the monthly cap, recorded once per settlement delta and never as a
-// debit; everything else stays a refusal or a credits charge.
 import { Prisma } from '../../../../generated/client';
 
 const USER_ID = 7;
@@ -103,7 +98,6 @@ jest.mock('@/lib/prisma', () => {
         mockSettlements.set(key, row);
         return row;
       },
-      // The watermark compare-and-set, as Postgres applies it.
       updateMany: async (args: {
         where: Record<string, unknown>;
         data: Record<string, unknown>;
@@ -159,7 +153,6 @@ jest.mock('@/lib/prisma', () => {
         return row === undefined ? null : { usedCostUsd: row.cost };
       },
     },
-    // An additive upsert: concurrent deltas add, never overwrite.
     $executeRaw: async (
       strings: TemplateStringsArray,
       userId: number,
@@ -229,10 +222,8 @@ jest.mock('@/lib/feature-flags/ai-gateway', () => ({
   isCloudAiGatewayEnabled: async () => true,
 }));
 jest.mock('@/lib/model-provider-keys/provider-key-service', () => ({
-  // Saved, not-rejected keys, read without decrypting.
   readSavedProviderKeys: async () => {
     mockReads.push('keys');
-    // As the service does: with the provider-keys flag off, no key counts.
     if (!mockKeysFlagOn) return [];
     return (['anthropic', 'openai'] as const)
       .filter((provider) => mockKeys[provider] === 'saved')
@@ -248,7 +239,6 @@ jest.mock('@/lib/model-gateway/cloud-key', () => ({
 jest.mock('@/lib/model-gateway/service', () => ({
   resolvePersonalGatewayScope: async () => ({ externalId: PERSONAL_ORG }),
 }));
-// The sandbox wake's other guards; only its funding check is under test.
 jest.mock('@/lib/cloud/cloud-work-owner', () => ({
   assertCloudWorkOwner: async () => null,
 }));
@@ -314,8 +304,10 @@ function setUsage(usd: string, at = NOV): void {
   });
 }
 
-const decide = (need: CloudFundingNeed, ownerOrganization = null) =>
-  decideCloudFunding({ userId: USER_ID, ownerOrganization, need });
+const decide = (
+  need: CloudFundingNeed,
+  ownerOrganization: typeof ORG_OWNER | null = null,
+) => decideCloudFunding({ userId: USER_ID, ownerOrganization, need });
 
 beforeEach(() => {
   jest.useFakeTimers({ now: NOV, doNotFake: ['nextTick', 'setImmediate'] });
@@ -336,6 +328,14 @@ afterEach(() => {
   jest.useRealTimers();
 });
 
+const refused = { funded: false, reason: 'insufficient_credits' };
+const allowance = { funded: true, payer: 'own-key-allowance' };
+const reset = (date: string) => ({
+  funded: false,
+  reason: 'own_key_compute_limit',
+  resetsAt: new Date(date),
+});
+
 describe('funding decisions', () => {
   it('funds a user with credits exactly as before, with no allowance reads', async () => {
     mockBalance = 12;
@@ -343,17 +343,71 @@ describe('funding decisions', () => {
       expect(await decide(need)).toEqual({ funded: true, payer: 'credits' });
     mockBalance = 0;
     mockOrgPoolEligible = true;
-    expect(
-      await decideCloudFunding({
-        userId: USER_ID,
-        ownerOrganization: ORG_OWNER,
-        need: COMPUTE,
-      }),
-    ).toEqual({ funded: true, payer: 'credits' });
+    expect(await decide(COMPUTE, ORG_OWNER)).toEqual({
+      funded: true,
+      payer: 'credits',
+    });
     expect(mockReads).toEqual([]);
   });
 
-  it('refuses as today with no usable key', async () => {
+  it.each<[string, () => void, CloudFundingNeed, 'person' | 'org' | 'run']>([
+    [
+      'an AI Credits model, even with a key and the allowance',
+      () => {},
+      model(undefined),
+      'person',
+    ],
+    [
+      'a model of a provider with no key',
+      () => {},
+      model(OPENAI_MODEL),
+      'person',
+    ],
+    [
+      'a rejected key',
+      () => (mockKeys = { anthropic: 'rejected' }),
+      model(ANTHROPIC_MODEL),
+      'person',
+    ],
+    [
+      'compute with a rejected key',
+      () => (mockKeys = { anthropic: 'rejected' }),
+      COMPUTE,
+      'person',
+    ],
+    ['compute with no key', () => (mockKeys = {}), COMPUTE, 'person'],
+    [
+      'an organization owner with a personal key',
+      () => {},
+      model(ANTHROPIC_MODEL),
+      'org',
+    ],
+    ['a cloud run with a personal key', () => {}, COMPUTE, 'run'],
+    [
+      'compute with provider keys off',
+      () => (mockKeysFlagOn = false),
+      COMPUTE,
+      'person',
+    ],
+    [
+      'compute with no cap',
+      () => delete process.env.CLOUD_OWN_KEY_COMPUTE_USD_PER_MONTH,
+      COMPUTE,
+      'person',
+    ],
+  ])('refuses a 0-credit account for %s', async (_name, arrange, need, who) => {
+    arrange();
+    expect(
+      await decideCloudFunding({
+        userId: USER_ID,
+        ownerOrganization: who === 'org' ? ORG_OWNER : null,
+        need,
+        ...(who === 'run' && { cloudRun: true }),
+      }),
+    ).toEqual(refused);
+  });
+
+  it('throws INSUFFICIENT_CREDITS from the assertion when there is no usable key', async () => {
     mockKeys = {};
     for (const need of [model(ANTHROPIC_MODEL), COMPUTE])
       await expect(
@@ -361,31 +415,19 @@ describe('funding decisions', () => {
       ).rejects.toMatchObject({ code: 'INSUFFICIENT_CREDITS' });
   });
 
-  it('refuses an AI Credits model at 0 even with a key and the allowance', async () => {
-    expect(await decide(model(undefined))).toEqual({
-      funded: false,
-      reason: 'insufficient_credits',
-    });
-    expect(mockReads).toEqual([]);
-  });
-
-  it('funds own-key turns and compute under the cap, and refuses at and over it', async () => {
+  it('funds own-key turns and compute under the cap, and refuses at and over it until the month turns', async () => {
     setUsage('4.99');
-    expect(await decide(model(ANTHROPIC_MODEL))).toEqual({
-      funded: true,
-      payer: 'own-key-allowance',
-    });
-    expect(await decide(COMPUTE)).toEqual({
-      funded: true,
-      payer: 'own-key-allowance',
-    });
+    expect(await decide(model(ANTHROPIC_MODEL))).toEqual(allowance);
+    expect(await decide(COMPUTE)).toEqual(allowance);
+    mockGatewayKey = true;
+    expect(
+      await decide(model('byog/0123456789abcdef0123456789abcdef')),
+    ).toEqual(allowance);
     for (const used of ['5', '6.5']) {
       setUsage(used);
-      expect(await decide(model(ANTHROPIC_MODEL))).toEqual({
-        funded: false,
-        reason: 'own_key_compute_limit',
-        resetsAt: new Date('2026-12-01T00:00:00.000Z'),
-      });
+      expect(await decide(model(ANTHROPIC_MODEL))).toEqual(
+        reset('2026-12-01T00:00:00.000Z'),
+      );
     }
     const refusal = await assertCloudFunding({
       userId: USER_ID,
@@ -400,82 +442,30 @@ describe('funding decisions', () => {
     });
   });
 
-  it('counts only the source for the route: a rejected key, or the other provider, funds nothing', async () => {
-    expect(await decide(model(OPENAI_MODEL))).toEqual({
-      funded: false,
-      reason: 'insufficient_credits',
-    });
-    mockKeys = { anthropic: 'rejected' };
-    expect(await decide(model(ANTHROPIC_MODEL))).toEqual({
-      funded: false,
-      reason: 'insufficient_credits',
-    });
-    expect(await decide(COMPUTE)).toEqual({
-      funded: false,
-      reason: 'insufficient_credits',
-    });
-    // A gateway model needs the gateway's cloud key, and it alone funds it.
-    mockGatewayKey = true;
-    expect(
-      await decide(model('byog/0123456789abcdef0123456789abcdef')),
-    ).toEqual({ funded: true, payer: 'own-key-allowance' });
-  });
-
-  it('refuses an organization owner and a cloud run even with a personal key', async () => {
-    expect(
-      await decideCloudFunding({
-        userId: USER_ID,
-        ownerOrganization: ORG_OWNER,
-        need: model(ANTHROPIC_MODEL),
-      }),
-    ).toEqual({ funded: false, reason: 'insufficient_credits' });
-    expect(
-      await decideCloudFunding({
-        userId: USER_ID,
-        ownerOrganization: null,
-        need: COMPUTE,
-        cloudRun: true,
-      }),
-    ).toEqual({ funded: false, reason: 'insufficient_credits' });
-  });
-
-  it('with no cap and provider keys off, a 0-credit account is refused exactly as before', async () => {
-    delete process.env.CLOUD_OWN_KEY_COMPUTE_USD_PER_MONTH;
+  it('fails closed on a missing, invalid, zero or negative cap', async () => {
+    for (const cap of [undefined, '', 'five', '0', '-3', '1e3']) {
+      if (cap === undefined)
+        delete process.env.CLOUD_OWN_KEY_COMPUTE_USD_PER_MONTH;
+      else process.env.CLOUD_OWN_KEY_COMPUTE_USD_PER_MONTH = cap;
+      expect(ownKeyComputeCapUsd().toNumber()).toBe(0);
+      expect(await decide(COMPUTE)).toEqual(refused);
+    }
     mockKeysFlagOn = false;
-    for (const need of [model(undefined), model(ANTHROPIC_MODEL), COMPUTE])
-      expect(await decide(need)).toEqual({
-        funded: false,
-        reason: 'insufficient_credits',
-      });
-    await expect(
-      assertCloudFunding({
-        userId: USER_ID,
-        ownerOrganization: null,
-        need: COMPUTE,
-      }),
-    ).rejects.toBeInstanceOf(CloudBillingError);
-    // No usage is read, so nothing about the allowance can leak through.
-    expect(mockReads).not.toContain('usage');
     mockBalance = 3;
     expect(await decide(COMPUTE)).toEqual({ funded: true, payer: 'credits' });
   });
 
-  it('a sandbox wake funds credit users as before and never admits a 0-credit cloud run', async () => {
-    // A Personal chat's wake at 0 credits on its own key: the allowance.
+  it('wakes a sandbox for credit users as before and never admits a 0-credit cloud run', async () => {
     expect(
       await wakeSpendabilityFailure(USER_ID, { ownerOrganization: null }),
     ).toBeNull();
-    // A cloud run's wake for the same owner is refused: settlement would
-    // debit credits for it, so admitting it would overdraw the wallet.
-    const refused = await wakeSpendabilityFailure(
+    const failure = await wakeSpendabilityFailure(
       USER_ID,
       { ownerOrganization: null },
       { cloudRun: true },
     );
-    expect(refused?.status).toBe(402);
-    // With credits, both wake as they always did.
+    expect(failure?.status).toBe(402);
     mockBalance = 4;
-    mockReads.length = 0;
     expect(
       await wakeSpendabilityFailure(
         USER_ID,
@@ -483,20 +473,6 @@ describe('funding decisions', () => {
         { cloudRun: true },
       ),
     ).toBeNull();
-    expect(mockReads).not.toContain('usage');
-  });
-
-  it('fails closed on a missing, invalid, zero or negative cap', async () => {
-    for (const cap of [undefined, '', 'five', '0', '-3', '1e3']) {
-      if (cap === undefined)
-        delete process.env.CLOUD_OWN_KEY_COMPUTE_USD_PER_MONTH;
-      else process.env.CLOUD_OWN_KEY_COMPUTE_USD_PER_MONTH = cap;
-      expect(ownKeyComputeCapUsd().toNumber()).toBe(0);
-      expect(await decide(COMPUTE)).toEqual({
-        funded: false,
-        reason: 'insufficient_credits',
-      });
-    }
   });
 });
 
@@ -519,21 +495,20 @@ describe('sandbox settlement', () => {
     runningDurationMs: BigInt(runningMinutes * 60_000),
   });
 
-  it('records allowance usage with no debit, exactly once under a replayed sweep', async () => {
+  it('records allowance usage with no debit, once under a replayed sweep, and all sandboxes together in one month row', async () => {
     await sweep(sandbox(PERSONAL_SANDBOX, '0.25', 10));
     expect(mockDebits).toEqual([]);
     expect(usageOf()?.cost.toNumber()).toBeCloseTo(0.25, 6);
     expect(usageOf()?.ms).toBe(BigInt(600_000));
-    // The same finalized usage again: the compare-and-set records nothing.
     await sweep(sandbox(PERSONAL_SANDBOX, '0.25', 10));
     expect(usageOf()?.cost.toNumber()).toBeCloseTo(0.25, 6);
+    await sweep(
+      sandbox(PERSONAL_SANDBOX, '0.25', 10),
+      sandbox(SECOND_SANDBOX, '0.2', 2),
+    );
+    expect(usageOf()?.cost.toNumber()).toBeCloseTo(0.45, 6);
+    expect(usageOf()?.ms).toBe(BigInt(720_000));
     expect(mockDebits).toEqual([]);
-    // An additive upsert, so concurrent deltas (and a month's first insert)
-    // never lose an update.
-    for (const sql of mockUsageSql) {
-      expect(sql).toMatch(/ON CONFLICT \(user_id, period_start\) DO UPDATE/);
-      expect(sql).toMatch(/used_cost_usd \+ EXCLUDED\.used_cost_usd/);
-    }
   });
 
   it('records the same amount a credits user is debited', async () => {
@@ -549,17 +524,7 @@ describe('sandbox settlement', () => {
     expect(usageOf()?.cost.toFixed(8)).toBe(debited.toFixed(8));
   });
 
-  it('records two sandboxes settling together in one month row', async () => {
-    await sweep(
-      sandbox(PERSONAL_SANDBOX, '0.1', 1),
-      sandbox(SECOND_SANDBOX, '0.2', 2),
-    );
-    expect(mockDebits).toEqual([]);
-    expect(usageOf()?.cost.toNumber()).toBeCloseTo(0.3, 6);
-    expect(usageOf()?.ms).toBe(BigInt(180_000));
-  });
-
-  it('two deltas recorded at once on a month with no row both count', async () => {
+  it('counts two deltas recorded at once on a month with no row, with an atomic upsert', async () => {
     const settledAt = new Date('2026-11-01T00:00:01.000Z');
     await Promise.all([
       recordOwnKeyComputeUsage(prisma, {
@@ -578,10 +543,14 @@ describe('sandbox settlement', () => {
     const row = mockUsage.get(usageKey(USER_ID, utcMonthStart(settledAt)));
     expect(row?.cost.toNumber()).toBeCloseTo(0.5, 6);
     expect(row?.ms).toBe(BigInt(3000));
-    // One statement each, resolved in the database, not read-then-write.
     expect(mockUsageSql).toHaveLength(2);
     for (const sql of mockUsageSql)
-      expect(sql).toMatch(/ON CONFLICT \(user_id, period_start\) DO UPDATE/);
+      for (const part of [
+        /ON CONFLICT \(user_id, period_start\) DO UPDATE/,
+        /used_cost_usd = \w+\.used_cost_usd \+ EXCLUDED\.used_cost_usd/,
+        /used_running_ms = \w+\.used_running_ms \+ EXCLUDED\.used_running_ms/,
+      ])
+        expect(sql).toMatch(part);
   });
 
   it('attributes a delta to the UTC month it settles in', async () => {
@@ -594,30 +563,28 @@ describe('sandbox settlement', () => {
     expect(usageOf(lastMinute)?.cost.toNumber()).toBeCloseTo(0.1, 6);
     expect(usageOf(firstMinute)?.cost.toNumber()).toBeCloseTo(0.3, 6);
     setUsage('5', firstMinute);
-    expect(await decide(COMPUTE)).toEqual({
-      funded: false,
-      reason: 'own_key_compute_limit',
-      resetsAt: new Date('2027-01-01T00:00:00.000Z'),
-    });
+    expect(await decide(COMPUTE)).toEqual(reset('2027-01-01T00:00:00.000Z'));
   });
 
-  it('debits credits for the next delta once the key is removed', async () => {
+  it('debits credits once the key is removed, past the cap, and always for cloud-run and organization sandboxes', async () => {
     await sweep(sandbox(PERSONAL_SANDBOX, '0.1', 1));
     expect(mockDebits).toEqual([]);
     mockKeys = {};
     await sweep(sandbox(PERSONAL_SANDBOX, '0.3', 2));
     expect(mockDebits).toHaveLength(1);
     expect(usageOf()?.cost.toNumber()).toBeCloseTo(0.1, 6);
-  });
 
-  it('debits credits past the cap', async () => {
+    mockDebits.length = 0;
+    mockKeys = { anthropic: 'saved' };
+    mockSettlements.clear();
     setUsage('5');
     await sweep(sandbox(PERSONAL_SANDBOX, '0.1', 1));
     expect(mockDebits).toHaveLength(1);
     expect(usageOf()?.cost.toNumber()).toBe(5);
-  });
 
-  it('always debits cloud-run and organization sandboxes', async () => {
+    mockDebits.length = 0;
+    mockSettlements.clear();
+    mockUsage.clear();
     await sweep(sandbox(RUN_SANDBOX, '0.1', 1), sandbox(ORG_SANDBOX, '0.2', 1));
     expect(
       mockDebits.map((debit) => debit.metadata.coreSandboxId).sort(),

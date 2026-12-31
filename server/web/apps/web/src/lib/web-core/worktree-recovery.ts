@@ -1,10 +1,3 @@
-// Cloud worktree recovery and provisioning retries over the web core
-// (CAN-6110). Each operation calls the service its `/api/cloud` route calls
-// (`POST worktrees/[id]/recover`, `.../retry`, `workspaces/[id]/repository/
-// retry`), parses and gates as the route does, and answers what it answers:
-// the route's 200 body, its 202 body with `retryAfterMs`, and its refusals
-// with the route's status as the kind and its error code in `details`.
-
 import 'server-only';
 import { z, type ZodType } from 'zod';
 import {
@@ -32,11 +25,6 @@ const DEFS = CORE_CLOUD_RECOVERY_INSTRUCTION_DEFINITIONS;
 export const WORKTREE_RETRY_AFTER_MS =
   CLOUD_WORKTREE_PENDING_RETRY_AFTER_SECONDS * 1000;
 
-/**
- * The routes' services and error mappings, loaded on use as `archive.ts`
- * loads its services: they bring auth and persistence, which the manifest's
- * other importers never load.
- */
 export async function routes() {
   const [
     repositories,
@@ -75,7 +63,6 @@ export async function routes() {
   };
 }
 
-/** JSON as the route sends it: an absent optional field drops out. */
 export function json(value: unknown): CanopyJsonValue {
   return JSON.parse(JSON.stringify(value ?? null));
 }
@@ -86,12 +73,6 @@ function field(value: unknown, key: string): unknown {
     : undefined;
 }
 
-/**
- * A route's refusal as a typed one: its status as the kind and its retry, as
- * `fromResponse` reads them, and its error code (nested or top-level), its
- * recovery, its reset date and its allowlisted details in `details`, so a
- * client can tell the route's codes apart.
- */
 export async function refusal(
   response: Response,
   keyed: boolean,
@@ -104,7 +85,6 @@ export async function refusal(
   const error = field(body, 'error');
   const cloudCode = field(error, 'code') ?? field(body, 'code');
   const recovery = field(error, 'recovery');
-  // The own-key cap's reset date, which the client shows (CAN-6924).
   const resetsAt = field(error, 'resetsAt');
   const cloudDetails = json(field(error, 'details'));
   if (typeof cloudCode !== 'string') return new WebCoreError(payload);
@@ -124,11 +104,6 @@ export async function refusal(
   });
 }
 
-/**
- * A worktree service failure as its route answers it: the route's own mapping,
- * then its `cloudRoute` wrapper's (a locked model, Core's status); anything
- * neither maps propagates.
- */
 export const worktreeFailure =
   (keyed: boolean, endpoint: string) =>
   async (error: unknown): Promise<never> => {
@@ -144,19 +119,10 @@ export const worktreeFailure =
     throw await refusal(response, keyed);
   };
 
-/** Thrown inside the keyed store so it keeps no pending answer. */
 class PendingAnswer extends Error {}
 
-/** The key's binding to its target, stored on first use. */
 const BOUND = z.object({});
 
-/**
- * Runs a keyed retry once its work settles: a finished answer is stored and
- * replayed for the key, but a pending one (the route's 202) releases the key,
- * so the client's re-ask with the same key resumes the work as the route's
- * poll does. A separate record binds the key to its params first, so a
- * released key still refuses another target.
- */
 async function settledOnce<Result extends ZodType>(
   session: WebCoreSession,
   operation: { readonly name: string; readonly result: Result },
@@ -187,9 +153,6 @@ async function settledOnce<Result extends ZodType>(
   }
 }
 
-// Recover and the worktree retry have no `available` predicate: they open
-// nothing beyond the cloud worktrees the connection's cloud surface gate
-// already serves, and their routes work with Cloud Git off.
 export const WEB_CORE_WORKTREE_RECOVERY_OPERATIONS = {
   'core.worktree.recover': defineWebCoreOperation(
     'core.worktree.recover',
@@ -209,7 +172,6 @@ export const WEB_CORE_WORKTREE_RECOVERY_OPERATIONS = {
           cloudWorktreeErrorResponse(new CloudWorktreeError(action.code)),
           false,
         );
-      // `wake: true` is the consent; the proof shows it came from the page.
       if (cloudWorktreeRecoverActionWakes(action.value))
         requireWakeProof(session);
       const answer = await applyCloudWorktreeRecoverAction(
@@ -309,7 +271,6 @@ export const WEB_CORE_WORKTREE_RECOVERY_OPERATIONS = {
         },
       );
     },
-    // Hidden while Cloud Git is off, as its route answers 404.
     isCloudGitEnabled,
   ),
 };

@@ -36,7 +36,6 @@ export function buildMcpConnectionAad(input: {
   serverKey: string;
   configId: string;
 }): string {
-  // Reject the separator so callers cannot alias another scope's AAD.
   if (
     [input.serverKey, input.configId].some((field) =>
       field.includes(AAD_FIELD_SEPARATOR),
@@ -50,11 +49,6 @@ export function buildMcpConnectionAad(input: {
     input.configId,
   ].join(AAD_FIELD_SEPARATOR);
 }
-/**
- * The AAD of a connection the organization owns (CAN-6244): bound to the
- * organization, never to the person who signed it in, under its own prefix
- * so it can never equal a personal row's AAD.
- */
 export function buildOrganizationMcpConnectionAad(input: {
   organizationId: number;
   serverKey: string;
@@ -74,13 +68,11 @@ export function buildOrganizationMcpConnectionAad(input: {
   ].join(AAD_FIELD_SEPARATOR);
 }
 
-/** The fields of a connection row that decide its token AAD. */
 export type McpConnectionAadScope = Pick<
   McpConnection,
   'ownerType' | 'userId' | 'ownerOrganizationId' | 'serverKey' | 'configId'
 >;
 
-/** The AAD scope of a person's own connection, for the personal lane. */
 export function personalMcpConnectionAadScope(input: {
   userId: number;
   serverKey: string;
@@ -95,12 +87,6 @@ export function personalMcpConnectionAadScope(input: {
   };
 }
 
-/**
- * The AAD for a connection row, by its owner lane. A personal row keeps the
- * exact bytes it always had; an organization row is bound to its
- * organization. A row whose owner fields disagree with its lane (the database
- * check forbids it) is refused rather than encrypted under a guessed owner.
- */
 export function mcpConnectionAadFor(row: McpConnectionAadScope): string {
   if (row.ownerType === 'ORGANIZATION') {
     if (row.ownerOrganizationId === null || row.userId !== null)
@@ -150,12 +136,6 @@ export function isRegistrationStale(
   );
 }
 
-/**
- * Retires a shared registration its token endpoint rejected
- * (`invalid_client`), so the next start registers a fresh client. A platform
- * client is the operator's to replace, never something to swap for a dynamic
- * registration, so its rejection is logged for them instead.
- */
 export async function evictRejectedRegistration(
   registration: McpOAuthClientRegistration,
 ): Promise<void> {
@@ -182,33 +162,18 @@ function storedJson(
   return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
 }
 
-/**
- * Whether the registration is a Client ID Metadata Document client rather
- * than one the server registered or the user brought. Its sign-ins always
- * require the server's RFC 9207 `iss`.
- */
 export function isClientIdMetadataDocumentRegistration(
   registration: Pick<McpOAuthClientRegistration, 'source'>,
 ): boolean {
   return registration.source === 'METADATA_DOCUMENT';
 }
 
-/**
- * Whether the registration is a client the user brought. It is read from the
- * row's recorded source, never from its callback origin: retiring a shared
- * dynamic registration clears that origin while connections still reference
- * it.
- */
 export function isSuppliedClientRegistration(
   registration: Pick<McpOAuthClientRegistration, 'source'>,
 ): boolean {
   return registration.source === 'SUPPLIED';
 }
 
-/**
- * Whether the registration recorded that its server takes PKCE with S256.
- * One stored before that was recorded has not been checked yet.
- */
 export function hasRecordedPkceSupport(
   registration: McpOAuthClientRegistration,
 ): boolean {
@@ -216,7 +181,6 @@ export function hasRecordedPkceSupport(
   return Array.isArray(methods) && methods.includes('S256');
 }
 
-/** The registration's stored metadata with the server's PKCE methods added. */
 export function withRecordedPkceSupport(
   registration: McpOAuthClientRegistration,
   codeChallengeMethods: readonly string[],
@@ -238,10 +202,6 @@ function storedMetadata(registration: McpOAuthClientRegistration): {
   return stored && metadata ? { stored, metadata } : null;
 }
 
-/**
- * An authorization server's metadata under its wire names, which
- * `parseAuthorizationServerMetadata` reads back unchanged.
- */
 export function authorizationServerMetadataJson(
   metadata: AuthorizationServerMetadata,
 ): Prisma.InputJsonObject {
@@ -265,11 +225,6 @@ export function authorizationServerMetadataJson(
   };
 }
 
-/**
- * The `metadata` JSON a registration row stores: the server's metadata under
- * its wire names, which {@link registrationConfig} validates again on every
- * use, and the client's own token endpoint method (RFC 7591).
- */
 export function registrationMetadataJson(
   metadata: AuthorizationServerMetadata,
   tokenEndpointAuthMethod: TokenEndpointAuthMethod,
@@ -277,8 +232,6 @@ export function registrationMetadataJson(
 ): Prisma.InputJsonObject {
   return {
     ...authorizationServerMetadataJson(metadata),
-    // The client's own method (RFC 7591), which every token request for this
-    // registration uses; see registrationConfig.
     token_endpoint_auth_method: tokenEndpointAuthMethod,
     ...(options.clientIdMetadataDocument
       ? { client_id_metadata_document: true }
@@ -289,7 +242,6 @@ export function registrationMetadataJson(
 export function registrationConfig(
   registration: McpOAuthClientRegistration,
 ): RegistrationConfig {
-  // Stored metadata uses the wire names, so validation remains identical on refresh.
   const parsed = storedMetadata(registration);
   if (!parsed) throw new OAuthError('invalid_metadata');
   const { stored, metadata } = parsed;
@@ -301,8 +253,6 @@ export function registrationConfig(
           registrationAad(registration.authServerIssuer),
         )
       : undefined;
-  // A registration stored before its method was recorded keeps the one it
-  // always used.
   const storedMethod = stored.token_endpoint_auth_method;
   return {
     ...metadata,
@@ -318,11 +268,6 @@ export function registrationConfig(
   };
 }
 
-/**
- * The endpoint a URL names, for comparison with a catalog pin: scheme, host,
- * port and path, where one trailing slash names the same path. A query or
- * fragment names no other endpoint.
- */
 function pinnedEndpointIdentity(value: string): string | null {
   let url: URL;
   try {
@@ -341,11 +286,6 @@ function isPinnedEndpoint(pin: string, endpoint: string): boolean {
   return pinned !== null && pinned === pinnedEndpointIdentity(endpoint);
 }
 
-/**
- * Whether metadata names exactly the pinned authorization and token
- * endpoints: the same scheme, host, port and path, where one trailing slash
- * names the same path and a query or fragment is ignored.
- */
 export function namesPinnedEndpoints(
   pins: { readonly authorizationUrl: string; readonly tokenUrl: string },
   metadata: Pick<
@@ -359,12 +299,6 @@ export function namesPinnedEndpoints(
   );
 }
 
-/**
- * Whether the catalog pins this entry's authorization server and, given
- * metadata, the metadata names exactly the pinned authorization and token
- * endpoints. A pin is a pair of endpoint URLs, not an origin: the same host
- * under another path can be another tenant's authorization server.
- */
 export function isSuppliedSecretIssuerPinned(
   entry: { oauthHints?: CuratedMcpOAuthHints } | undefined,
   metadata?: Pick<
@@ -394,12 +328,6 @@ type PlatformClientPins = Pick<
   'id' | 'issuer' | 'clientId' | 'authorizationEndpoint' | 'tokenEndpoint'
 >;
 
-/**
- * Whether a registration materialized from a platform client still matches
- * it: the client's own row for its current client ID, stored under its exact
- * issuer (the secret's AAD), whose stored metadata names exactly the client's
- * pinned endpoints.
- */
 export function isPlatformRegistrationPinned(
   client: PlatformClientPins,
   registration: McpOAuthClientRegistration,
@@ -420,13 +348,6 @@ export function isPlatformRegistrationPinned(
   );
 }
 
-/**
- * Whether a connection may sign in or refresh with a platform client's
- * registration: the client is active, still bound to the connection's curated
- * server key, and the registration still names its pinned endpoints. So
- * unbinding a key, deactivating the client or moving a pin stops every grant
- * on its next callback or refresh. A custom connection never qualifies.
- */
 export function isPlatformClientUsableFor(
   connection: Pick<McpConnection, 'kind' | 'serverKey'>,
   client: PlatformClientPins &
@@ -441,7 +362,6 @@ export function isPlatformClientUsableFor(
   );
 }
 
-/** Whether the registration holds a client secret the user supplied. */
 function holdsSuppliedClientSecret(
   registration: Pick<McpOAuthClientRegistration, 'source' | 'clientSecretEnc'>,
 ): boolean {
@@ -451,15 +371,6 @@ function holdsSuppliedClientSecret(
   );
 }
 
-/**
- * Whether a token request (code exchange or refresh) may send this
- * registration's client secret. A secret the user supplied goes only to the
- * endpoints the catalog currently pins for the connection's entry, so a
- * registration stored under an older rule, or a pin the catalog has since
- * changed, never sends it anywhere else. A platform client's registration is
- * used at all only while {@link isPlatformClientUsableFor} holds. A secret the
- * server issued is its own.
- */
 export async function mayUseClientSecret(
   connection: Pick<McpConnection, 'brandId' | 'serverKey' | 'kind'>,
   registration: McpOAuthClientRegistration,
@@ -519,7 +430,6 @@ export type PublicConnection<
 > = Omit<T, 'externalId' | 'upstreamUrl' | 'extraHeadersEnc'> & {
   id: string;
   upstreamHost: string;
-  /** Header names and values never leave the vault. */
   hasExtraHeaders: boolean;
 };
 

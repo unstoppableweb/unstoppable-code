@@ -27,7 +27,6 @@ export function parseReleaseVersion(
   return { major, minor, patch, rc, normalized: `${major}.${minor}.${patch}` };
 }
 
-/** Compare release identities, deliberately treating RC and stable as equal. */
 export function compareReleaseVersions(
   left: ParsedReleaseVersion,
   right: ParsedReleaseVersion,
@@ -67,8 +66,6 @@ export function decideReleaseHighlights(
     return { action: 'none' };
   const entry = resolveReleaseNotesEntry(current.normalized, entries);
   if (!entry) {
-    // No entry for this exact version yet: preserve history so a later launch can
-    // present an entry published after the app was installed.
     return { action: 'none' };
   }
   return isPresentableReleaseNotesEntry(entry, current)
@@ -76,10 +73,6 @@ export function decideReleaseHighlights(
     : { action: 'none' };
 }
 
-/**
- * A stable build presents only published entries, so a release that ships
- * before its database entry is approved never shows draft copy.
- */
 export function isPresentableReleaseNotesEntry(
   entry: ReleaseNotesEntry,
   current: ParsedReleaseVersion,
@@ -128,10 +121,6 @@ function isCalendarDate(date: string): boolean {
   );
 }
 
-/**
- * Whether an entry is approved for public publication: a canonical stable
- * version with a valid `releasedOn` date.
- */
 export function isPublishedReleaseNotesEntry(
   entry: ReleaseNotesEntry,
 ): boolean {
@@ -142,11 +131,6 @@ export function isPublishedReleaseNotesEntry(
   );
 }
 
-/**
- * Fail closed if malformed publication data reaches the public projection:
- * an entry without a valid date or a canonical version is omitted, so the
- * page never reaches `changelogAnchor` with a version it would reject.
- */
 export function publishedReleaseNotesEntries(
   entries: readonly ReleaseNotesEntry[],
 ): readonly ReleaseNotesEntry[] {
@@ -165,7 +149,6 @@ export function changelogPath(entry?: ReleaseNotesEntry | null): string {
     : '/changelog';
 }
 
-/** A root-relative route stays correct with trailing slashes or a base path. */
 export function changelogUrl(
   origin: string,
   entry?: ReleaseNotesEntry | null,
@@ -203,7 +186,6 @@ function validateReleaseNotesContent(entry: ReleaseNotesEntry): void {
   }
 }
 
-/** Validate maintained catalog content without relying on host-specific code. */
 export function validateReleaseNotesCatalog(
   entries: readonly ReleaseNotesEntry[],
 ): void {
@@ -226,7 +208,6 @@ export function validateReleaseNotesCatalog(
   }
 }
 
-/** Bound both hosted payloads and local review files before decoding. */
 export const MAX_RELEASE_NOTES_BYTES = 1_048_576;
 export const RELEASE_NOTES_API_PATH = '/api/v1/release-notes';
 
@@ -251,7 +232,6 @@ function notesArray(value: unknown, max: number): readonly unknown[] {
   return value;
 }
 
-/** Decode untrusted JSON into display-only fields; never evaluate content. */
 export function parseReleaseNotesEntry(value: unknown): ReleaseNotesEntry {
   const data = notesRecord(value);
   const entry: ReleaseNotesEntry = {
@@ -290,11 +270,9 @@ export function parseReleaseNotesEntry(value: unknown): ReleaseNotesEntry {
 export interface ReleaseNotesFeed {
   readonly schemaVersion: 1;
   readonly entries: readonly ReleaseNotesEntry[];
-  /** Exclusive stable-version cursor for the next history page. */
   readonly nextBefore?: string;
 }
 
-/** Public feeds contain only approved, published entries, newest first. */
 export function parseReleaseNotesFeed(json: string): ReleaseNotesFeed {
   if (json.length > MAX_RELEASE_NOTES_BYTES)
     throw new Error('Release notes feed exceeds 1 MiB');

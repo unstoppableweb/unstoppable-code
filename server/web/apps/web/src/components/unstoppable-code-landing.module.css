@@ -1,63 +1,14 @@
 .root {
-  /* The page surface. The sticky header paints the same surface, so a page
-     that sets its own background sets this too. */
   --uc-page-surface: var(--bg-secondary);
   min-height: 100vh;
   overflow-x: clip;
   background: var(--uc-page-surface);
   color: var(--fg-primary);
   font-family: var(--font-inter), 'Helvetica Neue', Arial, sans-serif;
-  /* Inherited by every heading, paragraph, and label on the landing. */
   text-wrap: pretty;
-  /* The sticky header's height. The header and the phone menu derive from it,
-     and so do the main min-height and the public-body offset in
-     `unstoppable-marketing-pages.module.css`, whose `.marketingMain` always
-     renders inside this root. */
   --uc-header-height: 65px;
 }
 
-/*
- * Mode-aware color aliases for this stylesheet.
- *
- * `--primitive-*` ramps are byte-identical in `[data-theme='unstoppable']`
- * and `[data-theme='unstoppable'].dark` (see
- * packages/ui-shared/src/styles/generated-theme-tokens.css) - only the
- * semantic layer (`--bg-*`, `--fg-*`, `--line-*`) inverts. A primitive
- * referenced straight from a declaration is therefore exactly as mode-blind
- * as a raw hex literal, so every non-semantic color in this sheet is bound
- * here first and re-pointed in the `:global(.dark)` block below.
- * `scripts/brand/check-theme-token-usage.mjs` enforces both halves.
- *
- * Why `--uc-` and not a bare `--u-`: CSS Modules scope CLASS names, never
- * custom properties. `unstoppable-marketing-pages.module.css` renders its
- * `.marketingMain` INSIDE this sheet's `.root` (see
- * unstoppable-marketing-shell.tsx), so any alias name the two sheets shared
- * would be one inherited cascade with two owners - and the two already
- * disagreed by a hair on `--u-ink-on-inverse` (accent-200 there, blue-200
- * here). Hoisting the shared names into a third sheet was the alternative,
- * but Next.js only allows global CSS at the root layout, so that would make
- * these marketing-only aliases visible to every unrelated surface - the
- * opposite of the containment wanted here. Per-module prefixes (`--uc-` for
- * this sheet, `--um-` for the marketing pages) make the collision structurally
- * impossible instead, and each sheet stays self-contained.
- * `scripts/brand/check-theme-token-usage.mjs` verifies either shape: it keys
- * off any custom property that binds a `--primitive-*` ramp, whatever it is
- * named, and now also requires the dark definition to sit on the same selector
- * as the light one.
- *
- * Two surface families live in this sheet, and they move in OPPOSITE
- * directions between modes:
- *
- *   page    - painted with --bg-secondary / --bg-primary / --bg-base / --bg-depth
- *             (white in light, near-black in dark). Ink must get LIGHTER in dark.
- *   inverse - painted with --bg-inverse
- *             (black in light, white in dark). Ink must get DARKER in dark.
- *
- * Aliases suffixed `-on-inverse` belong to the second family.
- * Aliases with the same value in both blocks are intentionally mode-agnostic
- * (saturated mid-tones that clear 3:1 against both surface families); they are
- * restated in the dark block so the decision stays explicit and reviewable.
- */
 .root {
   --uc-accent-solid: var(--primitive-accent-500);
   --uc-accent-soft: var(--primitive-accent-400);
@@ -65,14 +16,6 @@
   --uc-accent-text: var(--primitive-accent-500);
   --uc-accent-wash: var(--primitive-accent-500);
   --uc-on-accent-ink: var(--bg-secondary);
-  /*
-   * The composer submit control. `--uc-send-idle` is the ENABLED resting
-   * surface, so it has to hold `--uc-on-accent-ink` (white in both modes) at the
-   * 3:1 that WCAG 1.4.11 asks of the arrow glyph: accent-400 (#3A78FF) is
-   * 3.95:1, where the previous blue-100 (#A7C8FF) was 1.70:1. The pale tone
-   * moves to `--uc-send-disabled`, which is what it always read as - and
-   * disabled controls are exempt from the contrast minimums.
-   */
   --uc-send-idle: var(--primitive-accent-400);
   --uc-send-disabled: var(--primitive-blue-100);
   --uc-card-hover-line: var(--primitive-blue-150);
@@ -85,13 +28,6 @@
   --uc-positive-on-inverse: var(--primitive-green-300);
   --uc-special-solid: var(--primitive-purple-350);
   --uc-special-text: var(--primitive-purple-400);
-  /*
-   * Ink for `.partial`, which paints it on `--uc-attention-surface`. In light
-   * mode that surface is orange-25 (#FFE2D3), so the ink has to be a dark end
-   * of the ramp: orange-700 (#A52200) is 6.04:1, where orange-200 (#FF956E)
-   * was 1.75:1 and left the glyph effectively invisible. Dark mode inverts
-   * both halves and is handled in the `.dark` block below.
-   */
   --uc-attention-text: var(--primitive-orange-700);
   --uc-attention-line: var(--primitive-orange-200);
   --uc-attention-surface: var(--primitive-orange-25);
@@ -117,7 +53,6 @@
   --uc-accent-text: var(--primitive-accent-350);
   --uc-accent-wash: var(--primitive-accent-350);
   --uc-on-accent-ink: var(--fg-primary);
-  /* Same pair as the light block above; see the note there. */
   --uc-send-idle: var(--primitive-accent-400);
   --uc-send-disabled: var(--primitive-blue-100);
   --uc-card-hover-line: var(--primitive-blue-150);
@@ -157,16 +92,6 @@
   box-sizing: border-box;
 }
 
-/*
- * The redesigned pages' surfaces (Daniil, 2026-12-02), chosen with the shell's
- * `surface` prop: the page, the sticky header and the footer sit on bg-depth
- * (changelog, download, login) or bg-base (home, connectors). The webpage
- * behind them, what shows when it is scrolled past either end, is bg-depth.
- * The lab paints it #000, but no theme role is pure black in dark mode
- * (bg-depth is #060606 there) and this sheet may not hold color literals
- * (`check-theme-token-usage`), so the darkest role stands in until the design
- * system has a black role.
- */
 .root[data-page-surface='depth'] {
   --uc-page-surface: var(--bg-depth);
 }
@@ -180,14 +105,6 @@
   background: var(--bg-depth);
 }
 
-/* The page's scrollbar never takes room (Daniil, 2026-12-02: "make sure
- * scrollbar doesn't affect layout distribution"). The shared theme's custom
- * `::-webkit-scrollbar` takes 10px whenever a page scrolls, and overlay-mode
- * browsers ignore the reserved gutter, so a page that scrolls (home) sat 5px
- * left of one that doesn't (log in) and the header shifted between them.
- * Setting the standard `scrollbar-color` gives the page the browser's own
- * scrollbar instead: an overlay one takes no width, and an always-visible one
- * keeps the reserved gutter, so every page lays out the same. */
 :global(html):has(.root[data-page-surface]) {
   scrollbar-color: color-mix(in oklab, var(--fg-primary) 30%, transparent)
     transparent;
@@ -198,15 +115,11 @@
   color: var(--uc-on-accent-ink);
 }
 
-/* The redesigned pages (a page surface set) invert instead: a primary-ink
- * highlight with the page's ink, as in the lab (Daniil, 2026-12-02). */
 .root[data-page-surface] ::selection {
   background: var(--fg-primary);
   color: var(--bg-base);
 }
 
-/* A reset, so it sits in Tailwind's base layer: the design system's buttons
- * and links (utilities layer) keep their own ink and underline. */
 @layer base {
   .root a {
     color: inherit;
@@ -217,7 +130,6 @@
 .root button,
 .root a {
   -webkit-tap-highlight-color: transparent;
-  /* Controls are never text to select. */
   user-select: none;
 }
 
@@ -230,12 +142,6 @@
   background: var(--uc-page-surface, var(--bg-secondary));
 }
 
-/* Figma 48:16874: a 1200px column, logo | centred links | actions, 24px apart.
- * Once the page has scrolled under the header, a hairline runs along its
- * bottom at that column's width, not edge to edge, in the section dividers'
- * colour (Daniil, 2026-12-01). The header itself has no background
- * transition: fading from transparent left it see-through for a moment as the
- * page started scrolling. */
 .headerInner {
   position: relative;
   display: flex;
@@ -261,9 +167,6 @@
   opacity: 1;
 }
 
-/* The lockup's 139 viewBox units (UNSTOPPABLE_AI_LOGO_VIEW_WIDTH) at the 157px
- * per 132 units the mark has always been drawn at, so the mark keeps its size
- * and the bigger lettering (2026-12-02) adds the width. */
 .brandLogo {
   display: block;
   width: calc(139 * 157px / 132);
@@ -272,9 +175,6 @@
   color: var(--bg-inverse);
 }
 
-/* The centre links: Changelog, Connectors, GitHub and Domains, centred in the
- * header whatever the widths of the logo and the actions (Daniil,
- * 2026-12-02). 8 between the links, so their texts sit 32 apart. */
 .headerLinks {
   position: absolute;
   top: 50%;
@@ -285,9 +185,6 @@
   transform: translate(-50%, -50%);
 }
 
-/* Each link is a 28px ghost capsule: 12px sides, 14/20 at weight 450, the
- * secondary ink turning primary on hover and focus; the page that's open
- * stays primary. */
 .headerLink {
   position: relative;
   z-index: 1;
@@ -311,21 +208,12 @@
   color: var(--fg-primary);
 }
 
-/* A hit area 8 bigger above and below each link, and 4 each side so the 8
- * between links leaves no dead gap (Daniil, 2026-12-02: "tolerance, so my
- * cursor can be 8px higher and still I can click on the item and see
- * hover"). Invisible; the link stays 28 tall. */
 .headerLink::before {
   content: '';
   position: absolute;
   inset: -8px -4px;
 }
 
-/* The links' shared hover background (`HeaderNavLinks`): one bg-subtle
- * capsule that slides between them. Placed by --hl-x and --hl-w; it moves on
- * transform and resizes on width (a 28px-tall pill, so the width change
- * costs next to nothing), 150ms on a strong ease-out, and fades in and out
- * over 120ms. */
 .headerLinkHighlight {
   position: absolute;
   top: 50%;
@@ -348,7 +236,6 @@
   opacity: 1;
 }
 
-/* Placed without the slide on the first hover, then faded in where it is. */
 .headerLinkHighlight[data-instant] {
   transition: opacity 120ms ease;
 }
@@ -366,15 +253,12 @@
   gap: 12px;
 }
 
-/* Keep the existing capsule while swapping only its download behavior. */
 .headerSmartDownload,
 .headerSmartDownload > div {
   width: auto;
   max-width: none;
 }
 
-/* The header actions are design system buttons (`buttonClassName`); these
- * classes only show, hide and place them. */
 .headerSignUpPhone {
   display: none;
 }
@@ -396,11 +280,6 @@
   height: 20px;
 }
 
-/* The menu button's two lines, set 1.5 units further apart than Lucide
- * draws them (Daniil, 2026-12-03: "bigger gap between lines"). Open, each
- * slides to the middle and turns 45 degrees its own way, a little longer,
- * so the pair reads as the close mark (240ms, the strong ease-out). Units
- * are the icon's 24 grid. */
 .menuGlyph {
   display: grid;
   place-items: center;
@@ -425,29 +304,11 @@
   transform: translateY(-3px) rotate(-45deg) scaleX(1.2);
 }
 
-/*
- * The phone menu (Daniil, 2026-12-03: "polish hamburger menu on phones,
- * animation on open, buttons, links"). One surface with the header over it,
- * the page's 24px side inset, the links in the page title's 32/40 close
- * together with no lines, and the header's two actions as full-width design
- * system buttons at its foot.
- *
- * Motion: the surface fades in (140ms); the rows and the actions rise 8px
- * into place one after another, 30ms apart, on the strong ease-out. Closing
- * is one quicker fade (160ms, `MOBILE_MENU_CLOSE_MS`), with no stagger.
- * Reduced motion keeps the fades and drops the rise.
- */
 .header {
   --uc-menu-surface: var(--bg-primary);
   --uc-menu-ease: cubic-bezier(0.23, 1, 0.32, 1);
 }
 
-/* The header's part of the menu's surface: a layer over the header's own
- * background (the home page's is transparent at the top) and under its logo
- * and buttons, reaching the panel's top edge. It fades in and out with the
- * panel, so the whole background moves as one (Daniil, 2026-12-03: "animate
- * hamburger menu bg fully, not partially"). The header drops its hairline
- * meanwhile: header and links are one surface. */
 .header[data-menu-open='true']::before {
   content: '';
   position: absolute;
@@ -480,10 +341,7 @@
   padding: 42px 24px max(24px, env(safe-area-inset-bottom));
   animation: uc-menu-in 140ms ease-out both;
   background: var(--uc-menu-surface);
-  /* A scroll that reaches the list's end stays in the menu. */
   overscroll-behavior: contain;
-  /* No visible scrollbar (touch devices overlay theirs anyway), so the
-     list growing past the fold never shifts it and both insets stay 24px. */
   scrollbar-width: none;
   -webkit-user-select: none;
   user-select: none;
@@ -536,7 +394,6 @@
   --uc-menu-row: 4;
 }
 
-/* A pressed row answers at once. */
 .mobileMenu > nav > a:active {
   color: var(--fg-secondary);
 }
@@ -547,7 +404,6 @@
   outline-offset: 2px;
 }
 
-/* Another site's mark (Lucide's arrow-up-right), quiet beside the label. */
 .mobileMenu > nav > a svg {
   width: 24px;
   height: 24px;
@@ -555,10 +411,6 @@
   color: var(--fg-tertiary);
 }
 
-/* The current section's row in the accent ink with an underline: colour
-   alone would not mark it for a reader who cannot tell the accent from the
-   body ink. The underline is the word's own colour at 30%, the download
-   page's link underline (Daniil, 2026-12-03: "alpha underline"). */
 .mobileMenu > nav > a[aria-current='page'] {
   color: var(--uc-accent-text);
   text-decoration: underline;
@@ -567,8 +419,6 @@
   text-underline-offset: 6px;
 }
 
-/* The actions: two full-width design system buttons (`buttonClassName`),
- * the main one on top; these rules only place them. */
 .mobileMenuActions {
   display: grid;
   margin-top: auto;
@@ -608,8 +458,6 @@
   }
 }
 
-/* The menu button is gone from here up, so is the menu (it closes itself on
- * the way, and would show for its fade out). */
 @media (min-width: 1025px) {
   .mobileMenu {
     display: none;
@@ -752,7 +600,6 @@
     transform 120ms ease;
 }
 
-/* Keep composer-first prompts compact without compressing the desktop offer. */
 .workHeroComposer .workUseCases button,
 .productHomepageHeroWithComposer .workUseCases button {
   min-height: 76px;
@@ -834,20 +681,6 @@
   display: block;
   white-space: nowrap;
 }
-
-/*
- * CAN-2585: keep the shared platform-aware download behavior from CAN-1727,
- * but fit it to this landing's compact platform-action row. Windows visitors
- * get the same primary treatment as Mac visitors instead of having to discover
- * Windows in the supporting compatibility links.
- */
-
-/*
- * Internal-stream hero row: one link pill + "Book a demo", so two columns
- * rather than the public row's three. The 3-across rule above fills the 624px
- * max width exactly, so a 2-across row needs explicit centering or it hugs the
- * left edge.
- */
 
 .providerStrip,
 .providerStripCompact {
@@ -1353,15 +1186,6 @@
   -webkit-line-clamp: 2;
 }
 
-/*
- * The site footer (Daniil, 2026-12-02), on the landing grid and in the design
- * system's text styles: everything at text-s (14/20), headings in the primary
- * ink, links tertiary turning primary on hover, links on a 32px pitch with
- * the first 40 under its heading. Rows span the grid's content width; from
- * 1080px the mark sits on column line 1 and the three groups start on column
- * line 14 of the 38. It paints the page surface, or `--uc-footer-surface`
- * when a page sets one.
- */
 .landingFooter {
   background: var(--uc-footer-surface, var(--uc-page-surface));
   color: var(--fg-primary);
@@ -1375,9 +1199,6 @@
   margin-inline: auto;
 }
 
-/* The divider above the footer spans the grid's content width, not the page,
- * in the section dividers' colour. 64 from it to the mark and headings, 96
- * under the links. */
 .footerTop {
   position: relative;
   display: grid;
@@ -1444,9 +1265,6 @@
   color: var(--fg-primary);
 }
 
-/* The bottom row a step smaller, text-xs (13/18): the copyright in the
- * primary ink and the legal links beside it in tertiary, 32 apart, with the
- * same 32 above and below. */
 .footerBottom {
   position: relative;
   display: flex;
@@ -1477,15 +1295,11 @@
   color: var(--fg-primary);
 }
 
-/* Phones: the legal links are the Legal column up in the groups, so the
- * bottom row holds the copyright alone (Daniil, 2026-12-03: the six links
- * wrapped to three lines there). */
 @media (max-width: 719px) {
   .footerLegal {
     display: none;
   }
 
-  /* 48 from the divider to the mark there (Daniil, 2026-12-03: was 64). */
   .footerTop {
     padding-top: 48px;
   }
@@ -1501,10 +1315,6 @@
   }
 }
 
-/* On the 38-column grid: the mark from line 1, three equal groups from line
- * 14 to the right edge (seven columns each, two-column gutters, on lines 14,
- * 23 and 32), and in the bottom row the legal links from line 14 under the
- * first group. */
 @media (min-width: 1080px) {
   .footerTop,
   .footerBottom {
@@ -1607,7 +1417,6 @@
 }
 
 @media (max-width: 1024px) {
-  /* Marketing scrollbars overlay; a reserved gutter leaves a blank edge. */
   :global(html):has(.root) {
     scrollbar-gutter: auto;
   }
@@ -1623,14 +1432,10 @@
     width: 100%;
   }
 
-  /* The header keeps the page's 24px side inset (`100% - 48px`), no extra padding. */
   .headerInner {
     padding: 0;
   }
 
-  /* The centre links fold into the menu, as the old primary navigation did,
-     or they would push the page wider on a phone. On a phone Log in is the
-     one action, as a ghost button; Download lives in the open menu. */
   .headerLinks,
   .headerSmartDownload,
   .headerDownloadLink,
@@ -1638,38 +1443,26 @@
     display: none;
   }
 
-  /* Log in and the menu button stand 4px closer than the desktop actions
-     (Daniil, 2026-12-03). */
   .headerActions {
     gap: 8px;
   }
 
-  /* The ghost button's ink at rest is the secondary grey; here it is the
-     header's one text action beside the logo, so it takes the primary ink
-     (Daniil, 2026-12-03: "fg primary"). A deviation from the ghost recipe,
-     on this button only. */
   .header .headerSignUpPhone {
     display: inline-flex;
     margin-left: auto;
     color: var(--fg-primary);
   }
 
-  /* The glyph, not the 32px hit area, aligns with the header's right edge:
-     the button's 6px around its 20px icon, and the 4 of the icon's 24 units
-     from the lines' round ends to its edge. */
   :where(.header) [data-control='marketing-nav-menu'] {
     display: inline-flex;
     margin-right: calc(-6px - 20px * 4 / 24);
   }
 
-  /* The open menu carries its own Download, so the header's steps aside. */
   .header[data-menu-open='true'] .headerDownloadLink,
   .header[data-menu-open='true'] .headerSmartDownload {
     display: none;
   }
 
-  /* So does the header's Log in: the menu has it at its foot. It keeps its
-     room, so the menu button does not move. */
   .headerSignUpPhone {
     transition:
       opacity 150ms ease,
@@ -1682,18 +1475,12 @@
   }
 }
 
-/* Phones: the lockup sits 1px lower in the header, level with Log in and the
- * menu button (Daniil, 2026-12-03: "1px lower"). */
 @media (max-width: 719px) {
   .brandLogo {
     translate: 0 1px;
   }
 }
 
-/* Below this the lockup, Log in and the menu button cannot share the row, so
- * the logo's link shows the mark alone: it clips the lockup after the mark's
- * 22 viewBox units (Daniil, 2026-12-03: "in such small breakpoints hide
- * unstoppable.ai label"). */
 @media (max-width: 319px) {
   .brandLink {
     width: calc(22 * 155px / 132);
@@ -1702,7 +1489,6 @@
   }
 }
 
-/* Below this the logo, Download, and menu control cannot share the row. */
 @media (max-width: 359px) {
   .headerDownloadLink,
   .headerSmartDownload {
@@ -2019,17 +1805,6 @@
   }
 }
 
-/* `animation-duration`, `animation-iteration-count`, and `transition-duration`
- * are deliberately ABSENT here: `@canopy/ui-shared/styles/canopy-tokens.css`
- * (imported by `app/globals.css`) already applies all three under this same
- * media query to `*, *::before, *::after`, which strictly contains this
- * subtree. Restating them bought nothing.
- *
- * `scroll-behavior` is the one the global rule does not carry, and it is doing
- * real work: `.websiteBuilderExamples` above is a `scroll-snap-type: x
- * proximity` rail declared `scroll-behavior: smooth`, so without this the
- * snap-back and focus-scroll animations keep running for a visitor who asked
- * for reduced motion. */
 @media (prefers-reduced-motion: reduce) {
   .root *,
   .root *::before,
@@ -2038,7 +1813,6 @@
   }
 }
 
-/* The shared strip owns both sides of the gap between prompts and features. */
 .hero.workHero,
 .hero.productHomepageHeroWithComposer {
   min-height: 0;

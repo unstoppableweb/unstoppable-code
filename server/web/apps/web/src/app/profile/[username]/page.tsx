@@ -30,7 +30,6 @@ export async function generateMetadata({
     getRequestOrigin(),
   ]);
   if (!profile) {
-    // Fail-closed: unknown and unpublished must be indistinguishable.
     return buildBrandMetadata({
       brand,
       origin,
@@ -46,30 +45,19 @@ export async function generateMetadata({
     description: profile.identity.bio ?? undefined,
     canonicalPath: PROFILE_PUBLIC_PATH(profile.identity.username),
     canonicalScope: 'app',
-    // The profile's stats card, from the sibling `opengraph-image.tsx`.
     segmentImageFile: true,
   });
 }
 
-/**
- * Public opt-in profile page. Always renders (the page is public); the
- * surrounding chrome is session-aware via {@link PublicPageShell}, while the
- * profile body stays identical for signed-in and signed-out viewers. Every
- * negative path is a fail-closed `notFound()`.
- */
 export default async function PublicProfilePage({
   params,
 }: PageParams): Promise<JSX.Element> {
   const { username } = await params;
   const [profile, sharedItems, brand, origin, ctaVariant] = await Promise.all([
     loadPublicProfile(username),
-    // Every reusable type the owner shares publicly. Like the CTA below, it
-    // never decides whether the page 404s.
     loadPublicProfileSharedItems(username),
     getBrandForCurrentRequest(),
     getRequestOrigin(),
-    // Viewer-state only. Never allowed to influence whether the page 404s — the
-    // `notFound()` fail-closed path below stays keyed on `profile` alone.
     loadProfileCtaVariant(),
   ]);
   if (!profile) {

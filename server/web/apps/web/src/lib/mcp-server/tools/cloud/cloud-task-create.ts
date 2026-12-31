@@ -231,7 +231,6 @@ async function resolveCreateTarget(
     return { ok: false, error: projectNotSelected().error };
   }
 
-  // Project kind is resolved before any create-specific validation or writes.
   if (
     workspace.executionKind !== 'COWORK' &&
     workspace.executionKind !== 'REPOSITORY'
@@ -591,8 +590,6 @@ async function runManaged(
     chatRowExists = existing !== null;
   }
 
-  // A retry adopts the existing chat, so settings are resolved only before it
-  // exists; a refusal after its claim started is not definitive.
   let firstChatSettings: Pick<
     CreateCloudChatForActorInput,
     | 'modelDefinitionId'
@@ -817,7 +814,6 @@ async function runManaged(
       if (error instanceof CloudWriteClaimLostError) {
         return storedResult(output);
       }
-      // The task and any accepted first turn are known; the keyed retry adopts them.
       return storedResult(output);
     }
   } catch (error) {

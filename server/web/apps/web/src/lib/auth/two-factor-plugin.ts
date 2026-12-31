@@ -16,7 +16,6 @@ import type { DBAdapter } from '@better-auth/core/db/adapter';
 import { prisma } from '@/lib/prisma';
 import { lockAuthEmail } from './security-state';
 
-/** Serialize factor consumption with reset and OAuth credential invalidation. */
 async function verifyAtomically<T>(
   ctx: Parameters<typeof getSessionFromCtx>[0],
   callback: (adapter: DBAdapter) => Promise<T>,
@@ -78,9 +77,6 @@ async function verifyAtomically<T>(
         { timeout: 15_000 },
       ),
   };
-  // Better Auth 1.7 consumes challenges in runWithTransaction. Establish the
-  // transaction here so those nested operations join the locked adapter and
-  // after-commit hooks run only after Prisma commits.
   const outcome = await runWithTransaction(transactionAdapter, async () => {
     try {
       return {
@@ -99,8 +95,6 @@ async function verifyAtomically<T>(
           'OTP_HAS_EXPIRED',
         ].includes(error.body?.code ?? '')
       ) {
-        // These rejected proofs persist counters or retire exhausted codes.
-        // Throw only after commit; unexpected failures must still roll back.
         return { error };
       }
       throw error;

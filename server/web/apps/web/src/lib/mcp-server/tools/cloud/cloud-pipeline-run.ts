@@ -40,7 +40,6 @@ import { readCloudRun } from './cloud-pipeline-run-get';
 const START = 'core.pipeline.execution.start';
 const PIPELINE_NOT_FOUND = 'This pipeline was not found.';
 
-/** Whether the web core already recorded a start under this call's key. */
 async function cloudRunRecorded(
   context: ServerAuthorizedToolContext,
   session: WebCoreSession,
@@ -57,11 +56,6 @@ async function cloudRunRecorded(
   );
 }
 
-/**
- * A run spends credits, and a configured ceiling cannot be reserved yet, so
- * it refuses new work. A start already recorded under the key replays, so
- * its caller can still find the run after a ceiling was set.
- */
 async function ceilingRefusal(
   context: ServerAuthorizedToolContext,
   session: WebCoreSession,
@@ -144,12 +138,6 @@ async function startCloudRun(
   };
 }
 
-/**
- * The pipeline the confirmation names, once the start is served for this
- * owner: its rollout flag and grants. The web core serves no definition read
- * for a cloud run, so the confirmation names the pipeline by its ID, and the
- * start itself reads the definition under its owner policy.
- */
 async function prepareCloudRun(
   input: HostPipelineRunInput,
   context: ServerAuthorizedToolContext,
@@ -175,11 +163,6 @@ async function prepareCloudRun(
   };
 }
 
-/**
- * Whether this connection may still act for the run owner and reach the
- * start. A recorded outcome is collected under this alone, so a start whose
- * definition has since been deleted, or a ceiling set since, still answers.
- */
 async function authorizeCloudRunCollection(
   input: HostPipelineRunInput,
   context: ServerAuthorizedToolContext,
@@ -202,11 +185,6 @@ async function authorizeCloudRunCollection(
   }
 }
 
-/**
- * The outcome of a confirmed start whose result was not saved. Only a start
- * the web core recorded under this key answers, by replaying it; without a
- * record the outcome stays unknown and nothing starts.
- */
 async function reconcileCloudRun(
   input: HostPipelineRunInput,
   context: ServerAuthorizedToolContext,
@@ -221,7 +199,6 @@ async function reconcileCloudRun(
   return checked.success ? toolSuccessResult(checked.data, outcome.text) : null;
 }
 
-/** Starts a cloud run through `core.pipeline.execution.start`. */
 export const managedPipelineRunRoute: ManagedHostRoute<
   HostPipelineRunInput,
   HostPipelineRunResult

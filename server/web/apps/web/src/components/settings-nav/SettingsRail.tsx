@@ -9,18 +9,10 @@ import { WebSettingsNav } from './WebSettingsNav';
 
 export interface SettingsRailProps {
   readonly model: SettingsNavModel;
-  /** The server layout's route identity; independent of pending client URLs. */
   readonly scopePath: string;
   readonly includeDescendants?: boolean;
 }
 
-/**
- * Publishes the settings navigation into the app frame's rail and drawer.
- * Mount exactly once per settings route owner (the account, admin, and
- * organization layouts, and the organization list page). The frame shows it
- * only on settings routes; cleanup is owner-scoped, so an outgoing publisher
- * cannot clear a newer one.
- */
 export function SettingsRail({
   model,
   scopePath,

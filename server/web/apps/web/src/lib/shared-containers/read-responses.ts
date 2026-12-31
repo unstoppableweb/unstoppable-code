@@ -4,18 +4,13 @@ import {
   listSharedWithMe,
 } from '@/lib/shared-containers/container-service';
 import {
-  authenticateSharedContainerAccount,
+  authenticateSharedContainerList,
   sharedContainerErrorResponse,
 } from '@/lib/shared-containers/route-auth';
 import { parseSharedContainerList } from '@/lib/shared-containers/shared-container-errors';
 
-/**
- * `GET /api/account/shared-containers/shared-with-me`. The route handler and
- * the server-rendered first screen share this responder, so the read has one
- * authorization path and one reader.
- */
 export async function respondSharedWithMe(request: Request): Promise<Response> {
-  const user = await authenticateSharedContainerAccount(request);
+  const user = await authenticateSharedContainerList(request);
   if (user instanceof Response) return user;
   try {
     const { organizationId, ...pageOptions } =
@@ -31,9 +26,8 @@ export async function respondSharedWithMe(request: Request): Promise<Response> {
   }
 }
 
-/** `GET /api/account/shared-containers/shared-by-me`; see `respondSharedWithMe`. */
 export async function respondSharedByMe(request: Request): Promise<Response> {
-  const user = await authenticateSharedContainerAccount(request);
+  const user = await authenticateSharedContainerList(request);
   if (user instanceof Response) return user;
   try {
     const { organizationId, ...pageOptions } =

@@ -25,27 +25,13 @@ const OFFLINE_INPUTS: readonly StandingConditionInput[] = [
 const ONLINE_INPUTS: readonly StandingConditionInput[] = [];
 const NO_PINNED: readonly PinnedToast[] = [];
 
-// The app-level stack carries only the standing condition, and only while no
-// page stack is mounted; a page's own stack carries it otherwise.
 const appToastStore = createToastStore();
 
-/**
- * The top standing condition as a pinned card in a toast stack (CAN-6361),
- * the same card desktop shows. Device offline only: web has no local
- * runtimes or activity sync, and an expired session redirects on the next
- * navigation, so the card has no action, count or reference. Imported
- * statically, since a chunk loaded after going offline could never arrive.
- * Offline is not reported because the web's surfaced-error port is
- * unregistered (CAN-5813). Closing the card is owned here, not by the stack
- * that shows it, so it holds when the carrying stack changes.
- */
 export function WebStandingConditions(): JSX.Element | null {
   const online = useOnlineStatus();
   const conditions = useStandingConditions(
     online ? ONLINE_INPUTS : OFFLINE_INPUTS,
   );
-  // Closed here, once, so the close holds whichever stack carries the card.
-  // It lasts while the closed condition stays on top.
   const [closedReference, setClosedReference] = useState<string | null>(null);
   const topReference =
     visibleStandingConditions(conditions)[0]?.error.referenceId;

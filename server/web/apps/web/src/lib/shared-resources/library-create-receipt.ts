@@ -16,11 +16,6 @@ export type LibraryCreateOptions = {
   ) => Promise<void>;
 };
 
-/**
- * The owner a caller authorized before an update, as the service's detail
- * serializer reports it. Under the row lock the update keeps the stored
- * owner and is refused as not found when that owner is no longer this one.
- */
 export type LibraryExpectedOwner = {
   type: 'user' | 'team' | 'organization';
   id: string;
@@ -28,7 +23,6 @@ export type LibraryExpectedOwner = {
 
 export type LibraryUpdateOptions = {
   expectedOwner?: LibraryExpectedOwner;
-  /** The update is refused when the locked row has a package link. */
   expectNoPackage?: boolean;
 };
 

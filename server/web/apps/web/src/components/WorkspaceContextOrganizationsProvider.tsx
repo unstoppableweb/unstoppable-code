@@ -32,11 +32,8 @@ import {
 export interface WorkspaceContextOrganizationsProviderProps {
   accountId: number;
   enabled: boolean;
-  /** The context switcher shows; defaults to `enabled`. */
   switcherEnabled?: boolean;
-  /** Organization digests are on: the switcher offers an organization's Digests. */
   organizationDigestsEnabled?: boolean;
-  /** Your own digests are on: the switcher offers Personal's Digests. */
   personalDigestsEnabled?: boolean;
   organizations: readonly WorkspaceContextOrganization[] | null;
   personalOrganizationId?: string | null;
@@ -78,13 +75,10 @@ export function WorkspaceContextOrganizationsProvider({
         PERSONAL_CONTEXT_SENTINEL,
       );
     if (selection?.accountId !== accountId || selection.id !== nextId) {
-      // Restore after hydration and reconcile authoritative membership changes.
       // eslint-disable-next-line react-hooks/set-state-in-effect
       setSelection({ accountId, id: nextId });
     }
   }, [accountId, availableOrganizations, loaded, selection]);
-  // Memoized: every rail and page consumer re-rendered on each provider render
-  // because the value, the resolved context, and the setter were new objects.
   const workspaceContext = useMemo(
     () =>
       resolvePersistedWorkspaceContext(
@@ -93,10 +87,6 @@ export function WorkspaceContextOrganizationsProvider({
       ),
     [availableOrganizations, selectedId],
   );
-  // The one place this tab learns of context changes (CAN-8552): a sign-in's
-  // "All projects" choice ends once another account or scope settles. Only
-  // the selection restored for this account counts, never the first render's
-  // Personal before it.
   const restored = loaded && selection?.accountId === accountId;
   const settledScopeKey = restored
     ? serializeWorkspaceContext(workspaceContext)

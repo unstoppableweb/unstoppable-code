@@ -1,14 +1,3 @@
-// ---------------------------------------------------------------------------
-// Organization transcripts compatibility and download routes under
-// `/api/v1/settings/organization/[orgId]/transcripts/` (docs/organization-transcripts.md).
-//
-// The browser doesn't reach the web core connection from Settings yet
-// (CAN-4094), so the pages read and write here, over the same service and
-// keyed idempotency as the `core.organizationTranscripts.*` operations.
-// Downloads are plain authenticated GETs that stream; they never redirect to
-// a signed URL. Route files stay thin over these handlers.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import type { Readable } from 'node:stream';
 import { z } from 'zod';
@@ -62,7 +51,6 @@ function errorBody(
   );
 }
 
-/** Maps service refusals to the settings error contract. Never renders server text in the UI. */
 export function orgTranscriptRefusal(error: unknown): Response {
   if (error instanceof TeamServiceError) {
     return error.status === 403
@@ -118,8 +106,6 @@ export function orgTranscriptRefusal(error: unknown): Response {
         );
     }
   }
-  // The keyed store's refusals: a key reused with other params, or an
-  // outcome it couldn't store (the same key may run again).
   if (error instanceof WebCoreError) {
     return error.payload.kind === 'invalid_argument'
       ? errorBody(400, error.payload.message)
@@ -131,7 +117,6 @@ export function orgTranscriptRefusal(error: unknown): Response {
   return errorBody(500, 'Request failed');
 }
 
-/** Refuses a request another site initiated, so a link elsewhere can't forge access events. */
 function crossSiteRefusal(request: Request): Response | null {
   if (request.headers.get('sec-fetch-site') === 'cross-site') {
     return errorBody(403, 'Invalid request origin');
@@ -139,7 +124,6 @@ function crossSiteRefusal(request: Request): Response | null {
   return null;
 }
 
-/** Write routes: the origin check the organization settings write routes use. */
 function originRefusal(request: Request): Response | null {
   const origin = request.headers.get('origin');
   const trusted =
@@ -175,8 +159,6 @@ async function authorize(
     options.allowDesktopKey === true &&
     request.headers.get('authorization') !== null
   ) {
-    // Desktop main downloads with the signed-in account's desktop key; no
-    // other key kind (and never an agent session) reaches these routes.
     const auth = await getCurrentCanopyApiUser(request);
     if (!auth.ok) return jsonError(auth.status, auth.error);
     if (auth.user.apiKeySource !== 'OAUTH_DESKTOP') {
@@ -220,7 +202,6 @@ function filterParams(orgId: string, query: Record<string, string>) {
   };
 }
 
-/** GET `.../transcripts/sessions` */
 export async function handleOrgTranscriptSessions(
   request: Request,
   orgId: string,
@@ -256,13 +237,11 @@ export async function handleOrgTranscriptSessions(
   }
 }
 
-/** GET `.../transcripts/sessions/[sessionId]` */
 export async function handleOrgTranscriptSession(
   request: Request,
   orgId: string,
   sessionId: string,
 ): Promise<Response> {
-  // The first page records SESSION_VIEWED, so it gets the download routes' check.
   const crossSite = crossSiteRefusal(request);
   if (crossSite !== null) return crossSite;
   const authorized = await authorize(request, orgId);
@@ -282,7 +261,6 @@ export async function handleOrgTranscriptSession(
   }
 }
 
-/** GET `.../transcripts/sessions/[sessionId]/download?format=md|jsonl` */
 export async function handleOrgTranscriptSessionDownload(
   request: Request,
   orgId: string,
@@ -330,7 +308,6 @@ function downloadHeaders(
   };
 }
 
-/** GET (list) and POST (create) `.../transcripts/exports` */
 export async function handleOrgTranscriptExports(
   request: Request,
   orgId: string,
@@ -378,7 +355,6 @@ export async function handleOrgTranscriptExports(
   }
 }
 
-/** GET `.../transcripts/exports/estimate` */
 export async function handleOrgTranscriptExportEstimate(
   request: Request,
   orgId: string,
@@ -402,7 +378,6 @@ export async function handleOrgTranscriptExportEstimate(
   }
 }
 
-/** DELETE `.../transcripts/exports/[exportId]` */
 export async function handleOrgTranscriptExportDelete(
   request: Request,
   orgId: string,
@@ -431,7 +406,6 @@ export async function handleOrgTranscriptExportDelete(
   }
 }
 
-/** GET `.../transcripts/exports/[exportId]/download` */
 export async function handleOrgTranscriptExportDownload(
   request: Request,
   orgId: string,
@@ -462,7 +436,6 @@ export async function handleOrgTranscriptExportDownload(
   }
 }
 
-/** Pull-based, so the storage read only advances as the client reads. */
 function toWebStream(
   stream: Readable,
   onCancel: () => void,
@@ -481,8 +454,6 @@ function toWebStream(
           value instanceof Uint8Array ? value : Buffer.from(String(value)),
         );
       } catch (error) {
-        // A failed tag or an object deleted mid-stream: the client sees a
-        // short body against content-length.
         onCancel();
         controller.error(error);
       }
@@ -493,7 +464,6 @@ function toWebStream(
   });
 }
 
-/** GET `.../transcripts/access-events` */
 export async function handleOrgTranscriptAccessEvents(
   request: Request,
   orgId: string,

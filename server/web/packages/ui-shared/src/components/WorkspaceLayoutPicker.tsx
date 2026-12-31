@@ -31,7 +31,6 @@ function IllustrationDivider({
     </svg>
   );
 }
-// Updated Figma artwork 15:344, retaining the exported divider assets.
 function LayoutIllustration({
   advanced = false,
 }: {

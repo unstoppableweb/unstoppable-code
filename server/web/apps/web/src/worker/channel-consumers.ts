@@ -1,36 +1,3 @@
-/**
- * The channel-table consumers (CAN-9005): the dispatch and reply
- * subscribers and the sweeper for every channel on the channel-neutral
- * tables, and the one place a hosting process registers its channels
- * (CAN-9039). Two processes host them, each over its own subscriptions:
- *
- * - The Slack bot worker (`slack-worker.ts`) hosts Telegram and the personal
- *   webhook (CAN-9006) on the shared `MESSAGING_CHANNEL_{DISPATCH,REPLY}`
- *   subscriptions (`loadChannelConsumers`).
- * - The Discord worker (`discord-worker.ts`) hosts Discord on Discord's own
- *   `DISCORD_{DISPATCH,REPLY}` subscriptions (`loadDiscordChannelConsumers`),
- *   beside the gateway only it can hold (CAN-9007).
- *
- * A host registers each channel once ({@link HostedChannel}): its workers,
- * and how its deferred rows are republished. Its registry and its sweep list
- * both come from that one list, so a channel can't be consumed without being
- * swept, or swept to another channel's topic. Each job names its channel,
- * and a job for a channel this process has no workers for is nacked, never
- * handled by another channel's. Slack's own consumers are unchanged and
- * don't depend on any of this.
- *
- * The sweeper runs in each host, once a minute while its consumers run,
- * rather than as a CronJob: it republishes rows whose publish at ingress was
- * deferred, clears message text after 24 hours, deletes rows after 7 days and
- * prunes setup notices, through the core's `sweepChannelEvents`. It claims
- * only its own channels' rows, each channel in up to several passes within
- * its own share of the budget, so one busy channel never skips another's
- * claim. Every replica runs it; the core's claim lease keeps two from
- * republishing one row at once, and a duplicate job is harmless (the
- * dispatch claim runs a row once). Beside it, each channel's own periodic
- * work runs every few seconds: the webhook's signed callbacks and its answer
- * retention (CAN-9006).
- */
 import { safeErrorMeta } from '@canopy/backend-logging';
 import {
   AsyncSubscriber,
@@ -54,7 +21,6 @@ import type { WorkflowWebhookWakeJob } from '@/lib/messaging-channels/runtime/jo
 type Env = Record<string, string | undefined>;
 type Logger = Pick<WebLogger, 'info' | 'warn' | 'error'>;
 
-/** What the channel consumers need to start. */
 const CHANNEL_REQUIRED_SETTINGS = [
   'GOOGLE_CLOUD_PROJECT',
   'MESSAGING_CHANNEL_DISPATCH_PUBSUB_SUBSCRIPTION',
@@ -64,72 +30,44 @@ const CHANNEL_REQUIRED_SETTINGS = [
   'DEVICE_RELAY_URL',
 ] as const;
 
-/** Names (never values) of the channel consumers' missing settings. */
 export function missingChannelSettings(env: Env): string[] {
   return CHANNEL_REQUIRED_SETTINGS.filter(
     (name) => (env[name]?.trim() ?? '') === '',
   );
 }
 
-/** Dispatch handlers at once, as for Slack. */
 export const CHANNEL_DISPATCH_MAX_MESSAGES = 4;
 export const CHANNEL_DISPATCH_MAX_EXTENSION_MS = 180_000;
-/** Reply handlers at once, as for Slack. */
 export const CHANNEL_REPLY_MAX_MESSAGES = 8;
 export const CHANNEL_REPLY_MAX_EXTENSION_MS = 240_000;
-/** How often the sweeper runs while the consumers run. */
 export const CHANNEL_SWEEP_INTERVAL_MS = 60_000;
-/** How often each channel's own periodic work runs (webhook callbacks). */
 export const CHANNEL_TICK_INTERVAL_MS = 5_000;
-/** Claims per channel per run, while a pass leaves more to claim. */
 export const CHANNEL_SWEEP_MAX_PASSES = 5;
-/** One run's budget, shared out evenly: each channel gets its own part. */
 export const CHANNEL_SWEEP_BUDGET_MS = 40_000;
-/**
- * The least a channel's part may be: the core claims only while
- * `CHANNEL_SWEEP_CLAIM_BUDGET_MS` (10 s) remains, after its retention work.
- * A host with many channels gives each at least this, and its run may then
- * outlast a minute; the next run waits for it (one run at a time).
- */
 export const CHANNEL_SWEEP_MIN_CHANNEL_BUDGET_MS = 15_000;
 
-/** Opens one subscription with the worker's flow control. */
 export type OpenChannelSubscription = (input: {
   readonly name: string;
   readonly maxMessages: number;
   readonly maxExtensionMs: number;
 }) => SubscriptionHandle;
 
-/** Every loaded channel's workers, by channel id. */
 export type ChannelWorkerRegistry = ReadonlyMap<string, ChannelWorkers>;
 
-/**
- * One channel a host consumes and sweeps, registered once: its workers, and
- * how a deferred row's dispatch job is republished to the channel's own
- * topic.
- */
 export interface HostedChannel {
   readonly id: ChannelId;
   readonly workers: ChannelWorkers;
   republish(job: ChannelDispatchJobBody): Promise<PublishResult>;
-  /** Whether that topic's publishes reach Pub/Sub; the sweep skips when not. */
   isPublishingEnabled(): boolean;
-  /** The ids the sweep logs for a row; the channel and realm unless given. */
   logIds?(key: ChannelEventKey): Record<string, unknown>;
 }
 
-/** The registry the subscribers read, from the host's one channel list. */
 export function channelRegistry(
   channels: readonly HostedChannel[],
 ): ChannelWorkerRegistry {
   return new Map(channels.map((channel) => [channel.id, channel.workers]));
 }
 
-/**
- * A typed job that shares the dispatch topic without being a channel event:
- * today the workflow webhook's wake signal. `parse` claims a message by its
- * own attribute and returns null for anything else.
- */
 export interface DispatchTopicJobs<J> {
   parse(data: string, attributes: Readonly<Record<string, string>>): J | null;
   handle(job: J, signal: AbortSignal): Promise<void>;
@@ -146,7 +84,6 @@ function isTyped<J>(
   return delivery !== null && 'typed' in delivery;
 }
 
-/** The dispatch subscription's consumer over each channel's workers. */
 export class ChannelDispatchSubscriber<J = never> extends AsyncSubscriber<
   DispatchDelivery<J>
 > {
@@ -182,7 +119,6 @@ export class ChannelDispatchSubscriber<J = never> extends AsyncSubscriber<
     );
   }
 
-  /** Every message reaches `handle`, which acks a malformed one. */
   protected acceptsMessage(): boolean {
     return true;
   }
@@ -199,16 +135,12 @@ export class ChannelDispatchSubscriber<J = never> extends AsyncSubscriber<
     context: MessageContext,
   ): Promise<void> {
     if (isTyped(delivery)) {
-      // A wake only signals; the queue state is in the database and the
-      // sweep recovers a lost one, so it is acked whatever happens.
       await this.typedJobs
         ?.handle(delivery.typed, context.signal)
         .catch(() => undefined);
       return;
     }
     const job = delivery;
-    // A channel this process has no workers for (its configuration is
-    // missing here) waits for a process that has them, never dropped.
     if (job !== null && !this.registry.has(job.channel)) {
       context.nack();
       return;
@@ -218,7 +150,6 @@ export class ChannelDispatchSubscriber<J = never> extends AsyncSubscriber<
         ? firstWorkers(this.registry)
         : this.registry.get(job.channel);
     if (workers === undefined) return;
-    // A malformed job (null) is acked by the core.
     const result = await workers.handleDispatch(job, {
       deliveryAttempt: context.deliveryAttempt,
       signal: context.signal,
@@ -232,7 +163,6 @@ interface ChannelReplyDelivery {
   readonly deliveryAttempt: number | undefined;
 }
 
-/** The reply subscription's consumer over each channel's workers. */
 export class ChannelReplySubscriber extends AsyncSubscriber<ChannelReplyDelivery> {
   protected readonly subscriptionName: string;
   protected readonly enabled = true;
@@ -266,7 +196,6 @@ export class ChannelReplySubscriber extends AsyncSubscriber<ChannelReplyDelivery
     return true;
   }
 
-  /** The subscriber defaults a missing attempt to 1, so keep the raw value. */
   protected decode(message: IncomingMessage): ChannelReplyDelivery {
     return {
       job: this.parse(message.data.toString('utf8')),
@@ -296,7 +225,6 @@ export class ChannelReplySubscriber extends AsyncSubscriber<ChannelReplyDelivery
   }
 }
 
-/** Any loaded channel's workers, to ack a malformed job. */
 function firstWorkers(registry: ChannelWorkerRegistry): ChannelWorkers {
   const first = registry.values().next();
   if (first.done === true)
@@ -315,14 +243,11 @@ export interface LoadedChannelConsumers {
   ) => ChannelDispatchJobBody | null;
   readonly parseReply: (data: string) => ChannelReplyJobBody | null;
   readonly sweep: ChannelSweep;
-  /** Typed jobs on the dispatch topic (the workflow webhook's wakes). */
   readonly dispatchJobs?: DispatchTopicJobs<WorkflowWebhookWakeJob>;
 }
 
-/** A channel's own periodic work; never throws. */
 export type ChannelTick = () => Promise<void>;
 
-/** The log events a host's sweep writes. */
 export interface ChannelSweepEvents {
   readonly swept: string;
   readonly failed: string;
@@ -333,10 +258,6 @@ const SHARED_SWEEP_EVENTS: ChannelSweepEvents = {
   failed: 'slack_worker.channel_sweep_failed',
 };
 
-/**
- * A host's consumers over its channels, registered once: the registry and
- * the sweep list both come from `channels`.
- */
 export function hostChannelConsumers(input: {
   readonly channels: readonly HostedChannel[];
   readonly dispatchSubscription: string;
@@ -363,11 +284,6 @@ export function hostChannelConsumers(input: {
   };
 }
 
-/**
- * The Slack worker's channels over the shared session `pool`: Telegram when
- * configured, and the personal webhook, on the shared subscriptions. Or
- * undefined (logged) when the consumers can't start.
- */
 export async function loadChannelConsumers(
   env: Env,
   logger: Logger,
@@ -386,7 +302,6 @@ export async function loadChannelConsumers(
     ]);
     const pool = await loadPool();
     if (pool === undefined) return undefined;
-    // Both republish to the shared dispatch topic these subscriptions read.
     const shared = (id: ChannelId, workers: ChannelWorkers): HostedChannel => ({
       id,
       workers,
@@ -396,11 +311,7 @@ export async function loadChannelConsumers(
     const channels: HostedChannel[] = [];
     const telegram = createTelegramWorkers(pool);
     if (telegram !== null) channels.push(shared('telegram', telegram));
-    // The personal webhook (CAN-9006) needs no configuration of its own;
-    // its flag gates each token's messages.
     channels.push(shared('webhook', webhook.createWebhookWorkers(pool)));
-    // Workflow webhooks ride the same process and topics: their queue
-    // advances on wake jobs and on the webhook tick, over this pool.
     const workflows = await import('@/lib/workflow-webhooks/hosting');
     const workflowHost = workflows.createWorkflowWebhookHost(pool, logger);
     return {
@@ -430,7 +341,6 @@ export async function loadChannelConsumers(
   }
 }
 
-/** What Discord's host needs from its job module (`lib/discord/job-publisher`). */
 export interface DiscordChannelJobs {
   parseDiscordDispatchJob(
     data: string,
@@ -443,13 +353,6 @@ export interface DiscordChannelJobs {
   isDiscordPublishingEnabled(role: 'dispatch' | 'reply'): boolean;
 }
 
-/**
- * The Discord worker's one channel (CAN-9007, hosted here since CAN-9039):
- * Discord's workers on Discord's own subscriptions, republishing to
- * Discord's own topic. A subscription that isn't set is empty, and the
- * worker leaves that consumer idle. It never reads the shared
- * subscriptions, whose jobs it has no workers for.
- */
 export function loadDiscordChannelConsumers(
   env: Env,
   logger: Logger,
@@ -463,7 +366,6 @@ export function loadDiscordChannelConsumers(
         workers,
         republish: (job) => jobs.publishDiscordDispatchJob(job),
         isPublishingEnabled: () => jobs.isDiscordPublishingEnabled('dispatch'),
-        // As Discord's own sweeper logged: the channel, never a server id.
         logIds: (key) => ({ channel: key.channel }),
       },
     ],
@@ -487,13 +389,6 @@ export interface ChannelSweep {
   inFlight(): Promise<void> | undefined;
 }
 
-/**
- * The channel-table sweeper on a timer, over the host's own channels' rows
- * only, and each channel's own `ticks` on a faster one; one run of each at
- * a time, each tick on its own, so a slow tick (the workflow webhook pass
- * waiting on computers) never delays another (message webhook delivery). Each channel gets its own share of the run's budget, starting when
- * its turn comes, and claims in up to several passes while rows remain.
- */
 export function createChannelSweep(
   logger: Logger,
   channels: readonly HostedChannel[],
@@ -517,7 +412,6 @@ export function createChannelSweep(
         import('@/lib/messaging-channels/stores/prisma-channel-stores'),
       ]);
     for (const channel of channels) {
-      // One channel's failure never skips the channels after it.
       try {
         const deadline = Date.now() + channelBudgetMs;
         for (
@@ -556,7 +450,6 @@ export function createChannelSweep(
           if (!result.hasMore) break;
         }
       } catch (error) {
-        // Name and code only: a Prisma message can quote ciphertext or ids.
         logger.error(events.failed, {
           channel: channel.id,
           ...safeErrorMeta(error),
@@ -569,7 +462,6 @@ export function createChannelSweep(
     if (stopped || running) return;
     running = run()
       .catch((error: unknown) => {
-        // Name and code only: a Prisma message can quote ciphertext or ids.
         logger.error(events.failed, safeErrorMeta(error));
       })
       .finally(() => {

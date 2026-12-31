@@ -28,12 +28,6 @@ export function toPipelinePackageSummary(
   return summarizePipelinePackage(link.package.digest, link.package.manifest);
 }
 
-/**
- * Pure manifest -> reviewable-summary projection for self-contained pipeline
- * packages. Kept in its own module (rather than in `pipeline-package-service`)
- * because `pipeline-api` needs it while staying free of the Prisma client:
- * importing the service pulls `@/lib/prisma` in at module scope.
- */
 export function summarizePipelinePackage(
   digest: string,
   manifest: PipelinePackageManifestV1,
@@ -43,8 +37,6 @@ export function summarizePipelinePackage(
     Array<{ jobId: string; stepId: string }>
   >();
   for (const binding of manifest.bindings) {
-    // A whole-share binding has no step to attribute: its resources belong to
-    // the subject itself, so the summary lists them with no location.
     if (isCapabilityPackageSubjectBinding(binding)) continue;
     for (const resourceId of binding.resourceIds) {
       const steps = affectedSteps.get(resourceId) ?? [];
@@ -52,8 +44,6 @@ export function summarizePipelinePackage(
       affectedSteps.set(resourceId, steps);
     }
   }
-  // A skill packaged for both providers is one item to a reader, so twins
-  // share a row, named by their Claude invocation, with each file counted once.
   const groups = groupCapabilityPackageProviderTwins(manifest.resources);
   const resources = groups.flatMap((group) => {
     const [lead] = group;

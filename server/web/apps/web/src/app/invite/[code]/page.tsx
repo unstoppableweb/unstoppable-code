@@ -45,32 +45,13 @@ export async function generateMetadata({
     title: 'Invitation',
     description: `You have been invited to join ${brand.web.title || brand.displayName}.`,
     url: new URL(`/invite/${encodeURIComponent(code)}`, origin),
-    // The code is a redeemable capability token, so the lander must never reach
-    // a search index. Link unfurls are unaffected (unfurlers ignore robots).
     index: false,
     follow: false,
   });
 }
 
-/**
- * Chrome flags every card on this page must forward.
- *
- * REQUIRED, with no defaults, on purpose. This page renders the public
- * marketing chrome from every branch, and an optional `= true` once made a
- * dropped flag invisible on the already-active branch. Making them required
- * turns the next such omission into a compile error.
- */
 interface InviteChromeFlags {
-  /**
-   * Whether sign-ups self-activate. With it off there is no trial to offer and
-   * the chrome's primary CTA is "Request access", not "Try it free".
-   */
   autoActivateSignups: boolean;
-  /**
-   * Viewer is signed in but still awaiting approval. Without it a PENDING
-   * invitee is offered a trial they cannot take, while `app/(marketing)/page.tsx` gives that same viewer "Request status"
-   * in the same session.
-   */
   pendingSession: boolean;
 }
 
@@ -140,11 +121,6 @@ function InviteCard({
   );
 }
 
-/**
- * Single generic card for every invalid state — unknown code, expired,
- * revoked, already redeemed, INACTIVE viewer, or kill switch off. Identical
- * rendering for every reason so the page never leaks which one applied.
- */
 function InvalidInviteCard({
   marketing = false,
   ...flags
@@ -164,18 +140,6 @@ function InvalidInviteCard({
   );
 }
 
-/**
- * Shown after the accept route returns the `wrong-email` outcome (redirected
- * here with `?error=wrong-email`). The invite is bound to a specific, verified
- * email; we intentionally do not reveal which address so the bound recipient is
- * not leaked to whoever is holding the link.
- *
- * Invite matching now considers every verified email on the signed-in account
- * (primary plus all verified GitHub addresses), so this card is the rarer
- * remaining case: the account genuinely does not own the bound address. We show
- * the user their own current email so it is clear which account they are signed
- * in as, without revealing the invited address.
- */
 function WrongEmailInviteCard({
   currentEmail,
   marketing = false,
@@ -215,11 +179,6 @@ function WrongEmailInviteCard({
   );
 }
 
-/**
- * Shown to ACTIVE viewers when the invite has nothing organization-scoped to
- * offer them: a valid personal invite, or any invite opened in a guest session
- * (whose semantics are unchanged here).
- */
 function AlreadyActiveInviteCard({
   productName,
   marketing,
@@ -255,9 +214,6 @@ export default async function InviteLanderPage({
   const wrongEmail = Array.isArray(error)
     ? error.includes('wrong-email')
     : error === 'wrong-email';
-  // This page is public (the proxy exempts `/invite/<code>`), so the session is
-  // nullable. Fetched exactly once, in the same `Promise.all` as the brand and
-  // the other flags so the anonymous path pays no extra serial round trip.
   const currentHeaders = await headers();
   const [brand, autoActivateSignups, session, emailAuthEnabled] =
     await Promise.all([
@@ -268,16 +224,12 @@ export default async function InviteLanderPage({
     ]);
   const marketing = hasMarketingSurface(brand);
   const productName = brand.web.title || brand.displayName;
-  // Spread into every card below so a new branch cannot forward one flag and
-  // forget the other.
   const chromeFlags: InviteChromeFlags = {
     autoActivateSignups,
     pendingSession: session?.user.status === 'PENDING',
   };
 
   const activeSession = session?.user.status === 'ACTIVE';
-  // Guest sessions keep their existing shortcut, before any viewer lookup, so
-  // they can never reach the membership or Accept cards below.
   if (activeSession && session.user.isAnonymous === true) {
     return (
       <AlreadyActiveInviteCard
@@ -288,8 +240,6 @@ export default async function InviteLanderPage({
     );
   }
 
-  // Viewer identity comes only from the trusted session, never the URL. It is
-  // advisory: the accept route revalidates email, membership, and billing.
   const viewerEmail = activeSession ? session.user.email : '';
   const invite = await getInviteForLander(
     code,
@@ -301,15 +251,10 @@ export default async function InviteLanderPage({
   }
 
   if (session && session.user.status === 'INACTIVE') {
-    // Never resurrect deactivated users — collapse into the generic card.
     return <InvalidInviteCard {...chromeFlags} marketing={marketing} />;
   }
 
   if (wrongEmail) {
-    // The accept route already determined the redeemer's email does not match
-    // (or is unverified for) this bound invite. The invite itself is still
-    // valid for the right recipient, so explain the mismatch instead of the
-    // generic invalid card or re-offering the accept button in a loop.
     return (
       <WrongEmailInviteCard
         {...chromeFlags}
@@ -336,8 +281,6 @@ export default async function InviteLanderPage({
     invite.organizationExternalId !== null &&
     invite.viewerIsMember
   ) {
-    // Membership does not prove THIS invite was redeemed, so the copy stays
-    // invitation-independent.
     return (
       <InviteCard
         {...chromeFlags}
@@ -357,16 +300,8 @@ export default async function InviteLanderPage({
     );
   }
 
-  // Signed-in users can accept directly. Everyone else signs in with a social
-  // provider straight from here; Better Auth carries this accept path through
-  // the OAuth round trip and returns them to it, so there is no detour via
-  // /login. Email sign-up needs the /login steps and returns through the
-  // validated callback.
   const acceptPath = `/invite/${encodeURIComponent(code)}/accept`;
   const emailSignupPath = `/login?mode=signup&${CALLBACK_URL_PARAM}=${encodeURIComponent(acceptPath)}`;
-  // Only configured providers get a button (CAN-7959). With none and email
-  // off, /login is the way in: it may offer Single Sign-On, which this lander
-  // deliberately doesn't.
   const socialProviders = browserSocialProviders();
   const loginPath = `/login?${CALLBACK_URL_PARAM}=${encodeURIComponent(acceptPath)}`;
   const consentList = (
@@ -383,10 +318,6 @@ export default async function InviteLanderPage({
   );
 
   if (activeSession) {
-    // ACTIVE non-member of the inviting organization. Their account is already
-    // active, so none of the activation wording below applies. Only this card
-    // offers the desktop app: its accept needs an ACTIVE account, so PENDING and
-    // signed-out viewers keep the web flow. Phones have no desktop app.
     const roleLabel = invite.role ? ROLE_LABEL[invite.role] : null;
     const mobileBrowser = isMobileUserAgent(currentHeaders.get('user-agent'));
     return (
@@ -410,7 +341,6 @@ export default async function InviteLanderPage({
           </>
         }
         cta={
-          // One `lg` Button family with the shared Open in app button.
           <div className="flex flex-wrap items-center justify-center gap-3">
             <Link
               href={acceptPath}

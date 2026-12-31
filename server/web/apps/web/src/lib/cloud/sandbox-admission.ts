@@ -18,11 +18,6 @@ import {
 } from './cloud-worktree-store';
 import { prisma } from '@/lib/prisma';
 
-/**
- * One account-wide budget of fresh sandboxes covers Cowork project mints and
- * worktree mints alike (REG-3022). Every admission takes this advisory lock
- * first, then the project lock, then the worktree lock.
- */
 async function lockAccountAdmission(
   tx: Prisma.TransactionClient,
   accountId: number,
@@ -33,14 +28,6 @@ async function lockAccountAdmission(
 
 const worktreeMintRowsSchema = z.array(z.object({ mintedAt: z.date() }));
 
-/**
- * The account's held mints inside the window, oldest first, at most `limit`:
- * every Cowork project's `sandboxMintedAt`, every worktree's current
- * `sandboxMintedAt` and every prior revision in its `sandboxMintHistory`,
- * scoped through the project's account. `exclude` drops only the caller's
- * own already-counted current claim (so a retry is not refused by itself);
- * a worktree's prior revisions are never excluded.
- */
 export async function countHeldSandboxMints(
   tx: Prisma.TransactionClient,
   accountId: number,
@@ -59,7 +46,6 @@ export async function countHeldSandboxMints(
       sandboxMintedAt: { gte: windowStart },
     },
     select: { id: true, sandboxMintedAt: true },
-    // `id` breaks ties a shared millisecond would leave to the planner.
     orderBy: [{ sandboxMintedAt: 'asc' }, { id: 'asc' }],
     take: limit,
   });
@@ -94,7 +80,6 @@ export async function countHeldSandboxMints(
     .slice(0, limit);
 }
 
-/** Seconds until the oldest held mint leaves the window. */
 function retryAfterSecondsFor(
   held: readonly { mintedAt: Date }[],
   claimedAt: Date,
@@ -107,10 +92,6 @@ function retryAfterSecondsFor(
   );
 }
 
-/** Serialize account admission, count durable in-flight claims (Cowork and
- * worktree mints alike), then claim the workspace in one short transaction.
- * Provider calls happen after it commits.
- */
 export async function claimWorkspaceSandboxAdmission(input: {
   accountId: number;
   workspaceId: number;
@@ -173,9 +154,6 @@ export async function claimWorkspaceSandboxAdmission(input: {
   });
 }
 
-/** Only call after proving this attempt never created a sandbox. Its admission
- * timestamp and token must retire together so a crash cannot lose absence proof.
- */
 export async function releaseRejectedWorkspaceSandboxAdmission(input: {
   workspaceId: number;
   provisioningToken: string;
@@ -200,18 +178,6 @@ export async function releaseRejectedWorkspaceSandboxAdmission(input: {
   });
 }
 
-/**
- * The worktree twin of `claimWorkspaceSandboxAdmission`, under the same
- * account lock and budget. Only a candidate claims: a live worktree in a
- * live project of this account, CREATING or READY, with no current sandbox
- * and no fresh claim. A worktree that still has its old sandbox (a recovery
- * that has not allocated a new revision) is no candidate and keeps its mint.
- * Its own current claim is excluded from the count; its prior revisions are
- * not. The claim names the sandbox revision it was admitted for, so a later
- * attempt replays exactly the deterministic name this claim may have created
- * (and a rebuild never mistakes it for its own). Provider calls happen after
- * this commits.
- */
 export async function claimWorktreeSandboxAdmission(input: {
   accountId: number;
   worktreeId: number;
@@ -226,7 +192,6 @@ export async function claimWorktreeSandboxAdmission(input: {
 }> {
   return prisma.$transaction(async (tx) => {
     await lockAccountAdmission(tx, input.accountId);
-    // Only picks the project lock; the worktree lock re-checks the parent.
     const target = await tx.cloudWorktree.findUnique({
       where: { id: input.worktreeId },
       select: { cloudWorkspaceId: true },
@@ -310,12 +275,6 @@ export async function claimWorktreeSandboxAdmission(input: {
   });
 }
 
-/**
- * Only call after proving this attempt never created a sandbox. Clears the
- * admission stamp only for the exact matching candidate claim (no sandbox
- * recorded, same stamp, token still held), then retires the exact token. A
- * worktree's recorded sandbox or prior-revision history is never erased.
- */
 export async function releaseRejectedWorktreeSandboxAdmission(input: {
   worktreeId: number;
   provisioningToken: string;
@@ -359,17 +318,6 @@ export async function releaseRejectedWorktreeSandboxAdmission(input: {
   });
 }
 
-/**
- * The recovery twin of `claimWorktreeSandboxAdmission` (REG-3022 C3), under
- * the same account lock and budget, for the recovery job holding `guard`
- * (re-checked under the worktree lock): one mint for the candidate revision
- * the recovery allocated (`guard.sandboxRevision`). The worktree still holds
- * its original sandbox, whose mint keeps counting: the current admission
- * stamp moves into `sandboxMintHistory` (inside the window, or while it is
- * still unsettled) instead of being overwritten, so no earlier mint is ever
- * erased. Nothing is claimed twice for one revision: a claim already pending
- * for it is answered as `replay`. Provider calls happen after this commits.
- */
 export async function claimWorktreeRecoveryAdmission(input: {
   accountId: number;
   guard: WorktreeJobGuard;
@@ -453,7 +401,6 @@ export async function claimWorktreeRecoveryAdmission(input: {
     const history = row.sandboxMintHistory.filter(
       (mintedAt) => mintedAt.getTime() >= windowStart,
     );
-    // The original sandbox's mint (or a retired candidate's) keeps counting.
     const current = row.sandboxMintedAt;
     if (current !== null && current.getTime() >= windowStart) {
       history.push(current);
@@ -486,14 +433,6 @@ export async function claimWorktreeRecoveryAdmission(input: {
   });
 }
 
-/**
- * Only call for a freshly claimed recovery candidate proven never created.
- * The row still names its original sandbox: match the recovery guard and
- * candidate revision instead of requiring an empty current sandbox. Release
- * the exact candidate's stamp and token together; a takeover, recorded
- * candidate or different admission keeps both. Earlier mints stay in history.
- * A replay may already have dispatched and must never use this release.
- */
 export async function releaseRejectedWorktreeRecoveryAdmission(input: {
   guard: WorktreeJobGuard;
   provisioningToken: string;

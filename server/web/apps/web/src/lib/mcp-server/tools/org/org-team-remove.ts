@@ -113,7 +113,6 @@ async function runTeamRemoval(
   }
 }
 
-/** Deletes an existing organization team after destructive confirmation. */
 export const orgTeamRemove = defineTool({
   name: 'org_team_remove',
   server: 'account',

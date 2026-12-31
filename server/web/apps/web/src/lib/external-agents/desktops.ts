@@ -10,11 +10,6 @@ import type { ListExternalAgentDesktops } from '@/lib/mcp-server/remotes/types';
 
 const DESKTOP_LIST_LIMIT = 100;
 
-/**
- * The computers connected for agents, for the External agents desktop
- * selector: hosted pairings not pending removal, online only from fresh relay
- * presence (CAN-5986: Portal sessions no longer list desktops).
- */
 export const listExternalAgentDesktops: ListExternalAgentDesktops = async (
   userId,
 ) => {

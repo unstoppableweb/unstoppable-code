@@ -2,7 +2,6 @@ import { orgProjectNameIdentity } from '@canopy/protocol/org-projects';
 import type { Prisma } from '../../../generated/client';
 import { TrackedWorkspaceServiceError } from './errors';
 
-/** Must run under SERIALIZABLE, including other creation and rename writers. */
 export async function assertOrganizationProjectNameAvailable(
   tx: Prisma.TransactionClient,
   organizationId: number,
@@ -40,7 +39,6 @@ export async function assertOrganizationProjectNameAvailable(
   }
 }
 
-/** Private creation keeps its naming policy except for reserved shared names. */
 export function assertNoSharedMultiRepoNameCollision(
   tx: Prisma.TransactionClient,
   organizationId: number,

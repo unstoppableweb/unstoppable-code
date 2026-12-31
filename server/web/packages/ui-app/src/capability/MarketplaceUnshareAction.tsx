@@ -23,23 +23,11 @@ import {
 
 export interface MarketplaceUnshareActionProps {
   readonly kind: MarketplaceShareLinkKind;
-  /** The share's user-authored name, masked for session replay. */
   readonly name: string;
-  /** The organization or team it is shared with, when known. */
   readonly ownerName?: string | null;
-  /**
-   * Deletes the account share. Resolves only once the server acknowledged
-   * the delete; rejects with a `MarketplaceUnshareError` for a refusal the
-   * dialog can explain, or anything else for a generic retry.
-   */
   readonly onUnshare: () => Promise<void>;
-  /**
-   * Runs once after a confirmed delete: refresh inventories, navigate away,
-   * notify. Its own failures are not reported as a failed Unshare.
-   */
   readonly onUnshared: () => void;
   readonly dataTestId?: string;
-  /** Compact row trigger; detail buttons keep their visible label. */
   readonly iconOnly?: boolean;
   readonly renderTrigger?: (unshare: MarketplaceUnshare) => ReactNode;
 }
@@ -49,30 +37,16 @@ export type UseMarketplaceUnshareOptions = Omit<
   'dataTestId'
 > & {
   readonly dataTestId?: string;
-  /** Where focus returns when the confirmation closes. */
   readonly restoreFocusRef?: RefObject<HTMLElement | null>;
 };
 
 export interface MarketplaceUnshare {
-  /** Opens the confirmation. */
   readonly open: () => void;
-  /** True while the delete is in flight or after it completed. */
   readonly disabled: boolean;
-  /**
-   * The ⋯ More menu item: last, destructive, with the broken-link glyph
-   * (CAN-4266). Hosts that use it render {@link dialog} beside the menu.
-   */
   readonly item: DetailMoreMenuItem;
-  /** The confirmation, or `null` while closed. */
   readonly dialog: ReactNode;
 }
 
-/**
- * The owner's Unshare flow without its trigger: a confirmation that waits
- * for the server and keeps itself open with a retryable error on refusal.
- * {@link MarketplaceUnshareAction} renders it as a button; a detail header
- * puts its `item` last in the ⋯ More menu.
- */
 export function useMarketplaceUnshare({
   kind,
   name,
@@ -84,17 +58,12 @@ export function useMarketplaceUnshare({
 }: UseMarketplaceUnshareOptions): MarketplaceUnshare {
   const [isOpen, setOpen] = useState(false);
   const [pending, setPending] = useState(false);
-  // `refused`: the server explained why it would not delete (the page is out
-  // of date, or shared collections still use it), a state to act on rather
-  // than a failure to record. `alreadyReported`: the adapter recorded it.
   const [error, setError] = useState<{
     readonly message: string;
     readonly refused: boolean;
     readonly alreadyReported: boolean;
   } | null>(null);
   const [completed, setCompleted] = useState(false);
-  // A ref, not state: a second confirm in the same frame must not send a
-  // second delete before `pending` re-renders the trigger disabled.
   const inFlight = useRef(false);
 
   const open = useCallback((): void => setOpen(true), []);
@@ -117,10 +86,7 @@ export function useMarketplaceUnshare({
         setOpen(false);
         try {
           onUnshared();
-        } catch {
-          // The share is gone; a refresh or navigation failure afterwards
-          // must not read as a failed delete or invite another one.
-        }
+        } catch {}
       },
       (reason: unknown) => {
         inFlight.current = false;
@@ -182,11 +148,6 @@ export function useMarketplaceUnshare({
   };
 }
 
-/**
- * The owner's Unshare on a shared Marketplace detail as a visible button,
- * for a host that has no ⋯ More menu. Hosts gate it on the viewer's
- * `canDelete` verdict.
- */
 export function MarketplaceUnshareAction({
   dataTestId = 'marketplace-unshare',
   iconOnly = false,

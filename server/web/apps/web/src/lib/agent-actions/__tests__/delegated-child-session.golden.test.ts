@@ -1,7 +1,3 @@
-// CAN-6302: the agent-actions MCP endpoint serves a managed delegation child
-// only what its Core grant allows. Drives the real request handler with the
-// caller's session credential, chat row and Core faked at their boundaries.
-
 import type { CapabilityBundleV1 } from '@canopy/protocol/capability-bundle';
 
 interface FakeRow {
@@ -146,7 +142,10 @@ import { handleAgentActionMcpRequest } from '../mcp-endpoint';
 
 let rpcIds = 0;
 
-async function rpc(method: string, params?: unknown): Promise<unknown> {
+async function rpc(
+  method: string,
+  params?: unknown,
+): Promise<{ status: number; body: unknown }> {
   rpcIds += 1;
   const response = await handleAgentActionMcpRequest(
     new Request('https://canopy.test/api/v1/agent-actions/mcp', {
@@ -204,8 +203,27 @@ beforeEach(() => {
   state.delegationReads = [];
 });
 
+const WRITES = [
+  'chat.create',
+  'chat.send_message',
+  'pull_request.create',
+  'projects.send_message',
+  'projects.create_task',
+  'projects.create_task_chat',
+  'chat.interrupt',
+  'chat.cancel',
+  'chat.archive',
+  'pipeline.run',
+  'pipeline.execution_cancel',
+];
+const READS = [
+  'projects.list',
+  'projects.list_tasks',
+  'projects.list_task_chats',
+];
+
 describe('agent actions for a delegated child', () => {
-  it('gives a root chat the full surface and a read-only child only reads', async () => {
+  it('gives a root chat the full surface, a read-only child only reads, and a full-write child its writes but nothing outside the tree', async () => {
     const root = await listTools();
     expect(root.names).toEqual(
       expect.arrayContaining([
@@ -230,41 +248,53 @@ describe('agent actions for a delegated child', () => {
     expect(state.delegationReads).toEqual([
       ['account-1', 'parent-session', DELEGATION],
     ]);
-    expect(child.names).not.toContain('StartForkedAgent');
-    expect(child.names).not.toContain('SetupWatchers');
-    expect(child.names).not.toContain('DeleteWatchers');
+    for (const name of ['StartForkedAgent', 'SetupWatchers', 'DeleteWatchers'])
+      expect(child.names).not.toContain(name);
     expect(child.names).toEqual(
       expect.arrayContaining(['SearchActions', 'DispatchAction']),
     );
-    expect(child.actionTypes).toEqual(
-      expect.arrayContaining([
-        'projects.list',
-        'projects.list_tasks',
-        'projects.list_task_chats',
-      ]),
-    );
-    for (const refused of [
-      'chat.create',
-      'chat.send_message',
-      'pull_request.create',
-      'projects.send_message',
-      'projects.create_task',
-      'projects.create_task_chat',
-      'chat.interrupt',
-      'chat.cancel',
-      'chat.archive',
-      'pipeline.run',
-      'pipeline.execution_cancel',
-    ]) {
+    expect(child.actionTypes).toEqual(expect.arrayContaining(READS));
+    for (const refused of WRITES)
       expect(child.actionTypes).not.toContain(refused);
-    }
+
+    state.grant = 'full';
+    const full = await listTools();
+    expect(full.actionTypes).toContain('pull_request.create');
+    expect(full.names).toContain('DeleteWatchers');
+    for (const name of ['StartForkedAgent', 'SetupWatchers'])
+      expect(full.names).not.toContain(name);
+    for (const outside of ['chat.create', 'projects.send_message'])
+      expect(full.actionTypes).not.toContain(outside);
   });
 
-  it('refuses a child outside-tree and write actions with policy_blocked, even in a shared container', async () => {
+  it('falls back to the read-only surface when the grant cannot be proven, and refuses a child that cannot name its delegation', async () => {
+    for (const setup of [
+      (): void => {
+        state.grant = 'unreadable';
+      },
+      (): void => {
+        state.grantSession = 'another-session';
+      },
+      (): void => {
+        state.row = childRow({ delegationParentCoreSessionId: null });
+      },
+    ]) {
+      state.row = childRow();
+      state.grant = 'full';
+      state.grantSession = 'session-1';
+      setup();
+      const child = await listTools();
+      expect(child.actionTypes).not.toContain('pull_request.create');
+      expect(child.names).not.toContain('DeleteWatchers');
+      expect(child.actionTypes).toContain('projects.list');
+    }
+    state.row = childRow({ delegationId: null });
+    expect((await rpc('tools/list')).status).toBe(404);
+  });
+
+  it('refuses a child its outside-tree and write actions with policy_blocked, even in a shared container and with a full grant', async () => {
     state.row = childRow();
     state.shared = true;
-    // A recipient's turn in the owner's chat would be refused outright; a
-    // child is never an owner-prompted caller, and gets its own refusal.
     state.turnAuthor = 99;
     for (const [type, fields] of [
       ['chat.create', { message: 'Hello' }],
@@ -279,6 +309,10 @@ describe('agent actions for a delegated child', () => {
         error: { code: 'policy_blocked', retryable: false },
       });
     }
+    state.grant = 'full';
+    expect(await dispatch('chat.create', { message: 'Hi' })).toMatchObject({
+      error: { code: 'policy_blocked' },
+    });
     const forked = (await rpc('tools/call', {
       name: 'StartForkedAgent',
       arguments: { followUpInstruction: 'Continue.' },
@@ -301,50 +335,6 @@ describe('agent actions for a delegated child', () => {
       JSON.parse(forked.body.result.content[0]?.text ?? '{}'),
     ).toMatchObject({ error: { code: 'authorization_conflict' } });
   });
-
-  it('gives a full-write child its writes and nothing outside the tree', async () => {
-    state.row = childRow();
-    state.grant = 'full';
-    const child = await listTools();
-    expect(child.actionTypes).toContain('pull_request.create');
-    expect(child.names).toContain('DeleteWatchers');
-    expect(child.names).not.toContain('StartForkedAgent');
-    expect(child.names).not.toContain('SetupWatchers');
-    expect(child.actionTypes).not.toContain('chat.create');
-    expect(child.actionTypes).not.toContain('projects.send_message');
-    expect(await dispatch('chat.create', { message: 'Hi' })).toMatchObject({
-      error: { code: 'policy_blocked' },
-    });
-  });
-
-  it('falls back to the read-only surface when the grant cannot be proven', async () => {
-    for (const setup of [
-      (): void => {
-        state.grant = 'unreadable';
-      },
-      (): void => {
-        state.grantSession = 'another-session';
-      },
-      (): void => {
-        state.row = childRow({ delegationParentCoreSessionId: null });
-      },
-    ]) {
-      state.row = childRow();
-      state.grant = 'full';
-      state.grantSession = 'session-1';
-      setup();
-      const child = await listTools();
-      expect(child.actionTypes).not.toContain('pull_request.create');
-      expect(child.names).not.toContain('DeleteWatchers');
-      expect(child.actionTypes).toContain('projects.list');
-    }
-  });
-
-  it('refuses a claimed child row that cannot name its delegation', async () => {
-    state.row = childRow({ delegationId: null });
-    const reply = (await rpc('tools/list')) as { status: number };
-    expect(reply.status).toBe(404);
-  });
 });
 
 describe("a delegated child's capability bundle", () => {
@@ -366,47 +356,25 @@ describe("a delegated child's capability bundle", () => {
     },
     warnings: [],
   };
-
-  it('keeps only the restricted agent-actions server for a read-only child', () => {
-    const result = delegatedChildCapabilityBundle(bundle, {
-      writeGrant: 'read_only',
+  const grant = (
+    writeGrant: 'read_only' | 'full',
+    assignedMcpServerNames: string[],
+  ) =>
+    delegatedChildCapabilityBundle(bundle, {
+      writeGrant,
       toolNamespace: 'canopy',
-      assignedMcpServerNames: [],
+      assignedMcpServerNames,
     });
-    expect(result).toEqual({
-      ok: true,
-      value: {
-        ...bundle,
-        mcpServers: [
-          {
-            name: 'canopy',
-            url: 'https://canopy.test/api/v1/agent-actions/mcp',
-          },
-        ],
-      },
-    });
-  });
 
-  it('refuses assigning a read-only child another MCP server', () => {
-    expect(
-      delegatedChildCapabilityBundle(bundle, {
-        writeGrant: 'read_only',
-        toolNamespace: 'canopy',
-        assignedMcpServerNames: ['github'],
-      }),
-    ).toMatchObject({
+  it('keeps only the restricted agent-actions server for a read-only child, refuses it another, and keeps every server for a full-write child', () => {
+    expect(grant('read_only', [])).toEqual({
+      ok: true,
+      value: { ...bundle, mcpServers: [bundle.mcpServers[0]] },
+    });
+    expect(grant('read_only', ['github'])).toMatchObject({
       ok: false,
       error: { code: 'capability_unavailable', retryable: false },
     });
-  });
-
-  it('keeps every server for a full-write child', () => {
-    expect(
-      delegatedChildCapabilityBundle(bundle, {
-        writeGrant: 'full',
-        toolNamespace: 'canopy',
-        assignedMcpServerNames: ['github'],
-      }),
-    ).toEqual({ ok: true, value: bundle });
+    expect(grant('full', ['github'])).toEqual({ ok: true, value: bundle });
   });
 });

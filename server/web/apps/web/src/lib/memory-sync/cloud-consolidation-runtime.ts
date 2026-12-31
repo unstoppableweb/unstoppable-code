@@ -9,14 +9,6 @@ import {
   type CloudConsolidationDependencies,
 } from './cloud-consolidation';
 
-/*
- * The production ports of the Cloud consolidation backstop (CAN-5187): the
- * memory worker's AI Gateway client for the model, the AI credit ledger for
- * spend checks and debits, and the memory sync rollout evaluated for each
- * scope's owner.
- */
-
-/** A consolidation answer can be long; the desktop allows its helper 25 minutes. */
 const CLOUD_MODEL_TIMEOUT_MS = 20 * 60_000;
 const CLOUD_MODEL_RETRIES = 1;
 

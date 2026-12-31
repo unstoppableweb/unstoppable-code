@@ -28,7 +28,6 @@ export {
   BLOG_INDEX_TITLE,
 } from '@/components/blog/blog-hero';
 
-/** Guides beside the lead story, and product update cards. */
 const FEATURED_SIDE_COUNT = 3;
 const PRODUCT_UPDATE_COUNT = 4;
 
@@ -160,17 +159,10 @@ function ProductUpdates({
 }
 
 export interface BlogIndexProps {
-  /** Current page slice, produced by `paginateBlogPosts`. */
   postPage: BlogPostPage;
-  /** Full published corpus, newest first. */
   allPosts: readonly BlogPost[];
 }
 
-/**
- * `/blog` and `/blog/page/<n>`. Page 1 is the lander: hero, featured guides,
- * product updates, then the newest posts. Later pages keep the search box
- * and the post list.
- */
 export function BlogIndex({ allPosts, postPage }: BlogIndexProps): JSX.Element {
   const isFirstPage = postPage.page === 1;
   return (

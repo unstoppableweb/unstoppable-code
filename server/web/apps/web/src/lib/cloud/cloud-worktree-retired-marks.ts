@@ -1,53 +1,12 @@
-// ---------------------------------------------------------------------------
-// Deletion marks of a live worktree's retired Core resources (REG-3022 C5,
-// R69). Server-only, pure.
-//
-// A worktree keeps every Core sandbox and git session it no longer uses in
-// its retired lists (`retiredCoreSandboxIds`, `retiredCoreSessionIds`) until
-// its purge. The sweep deletes them earlier, while the worktree is live, and
-// a mark makes that safe: it is taken under the worktree lock before the Core
-// delete, and every path that could adopt a retired id back (the sandbox
-// recording, the git-session publication and a rebuild's cutover) refuses an
-// id that carries one. A deleted id stays marked, so it is never adopted
-// again; the record is bounded (`MAX_RETIRED_CLEANUP_MARKS`): only once it is
-// full is the oldest `deleted` mark dropped, an id that left every retired
-// list. A mark on an id still retired (`deleting`, `failed`,
-// `deleted-retained`) is never dropped.
-//
-// The marks live in the row's existing `provisioning_progress` JSON, under
-// `retiredCleanup` (an additive field next to `unprovenSandboxIds`, the other
-// cleanup record kept there); every provisioning write carries it forward.
-//
-// Each mark ends truthfully:
-// - `deleting`: taken, its Core delete is in flight (or its worker died; it
-//   is due again once `nextAttemptAt` passes);
-// - `failed`: the delete failed or did not complete; retried on a growing
-//   backoff until `RETIRED_CLEANUP_MAX_ATTEMPTS`, then final (`nextAttemptAt`
-//   null) and left in the retired list for the purge;
-// - `deleted`: Core confirmed it gone; the id left the retired list (due
-//   again only if it is ever retired again);
-// - `deleted-retained`: Core confirmed it gone, but the id stays retired for
-//   the purge (its ref journal was unreadable, or the worktree was tombstoned
-//   meanwhile): never due again, never deleted again by the sweep.
-// ---------------------------------------------------------------------------
-
 import { z } from 'zod';
 import type { Prisma } from '../../../generated/client';
 
-/** The most Core deletes one retired resource gets before it is final. */
 export const RETIRED_CLEANUP_MAX_ATTEMPTS = 6;
 
-/** A mark whose delete never answered (the worker died) is due again after this. */
 export const RETIRED_CLEANUP_STALE_MS = 10 * 60_000;
 
-/**
- * The most marks a row keeps. Retired resources grow only with explicit
- * retries and rebuilds; past this, the oldest `deleted` mark makes room, and
- * with none to drop no new delete is marked (the purge still owns the rest).
- */
 export const MAX_RETIRED_CLEANUP_MARKS = 64;
 
-/** The wait after the n-th unsuccessful attempt (n = 1…MAX-1). */
 const RETRY_DELAYS_MS: readonly number[] = [
   60_000,
   5 * 60_000,
@@ -74,41 +33,25 @@ export interface RetiredResource {
 
 export interface RetiredCleanupMarkV1 extends RetiredResource {
   readonly status: RetiredCleanupStatus;
-  /**
-   * Core deletes dispatched and answered for this resource. A mark never
-   * dispatched (the pass ran out of time, or its worker died before the
-   * delete) counts nothing: only a recorded outcome moves it.
-   */
   readonly attempts: number;
-  /** When the current (last) attempt was marked. */
   readonly markedAt: string;
-  /** When it is due again; null once final (deleted, or a final `failed`). */
   readonly nextAttemptAt: string | null;
-  /** A short token: why the last attempt did not delete it. */
   readonly reason: string | null;
 }
 
-/** `provisioning_progress.retiredCleanup`. */
 export interface RetiredCleanupV1 {
   readonly version: 1;
   readonly marks: readonly RetiredCleanupMarkV1[];
 }
 
-/**
- * A mark taken for one attempt: the attempt number its recorded outcome will
- * count as, and when it was marked (the fence a later re-mark moves).
- */
 export interface RetiredResourceMarking {
   readonly cleanup: RetiredCleanupV1;
   readonly attempt: number;
   readonly markedAt: string;
 }
 
-/** One attempt's outcome, as the sweep classified Core's answer. */
 export type RetiredCleanupAttempt =
-  /** Core deleted it, or answered that it does not exist. */
   | { readonly kind: 'deleted' }
-  /** An outage, a refusal or a delete Core did not complete. */
   | { readonly kind: 'failed'; readonly reason: string };
 
 const RESOURCE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
@@ -144,7 +87,6 @@ const cleanupSchema = z.strictObject({
   marks: z.array(markSchema).max(MAX_RETIRED_CLEANUP_MARKS),
 });
 
-/** What the row's progress holds: no marks yet, the marks, or unreadable. */
 export type RetiredCleanupRead =
   | { readonly kind: 'none' }
   | { readonly kind: 'marks'; readonly cleanup: RetiredCleanupV1 }
@@ -158,7 +100,6 @@ function progressObject(
   return progress;
 }
 
-/** Reads the marks a row's `provisioningProgress` keeps. Fails closed. */
 export function readRetiredCleanup(progress: unknown): RetiredCleanupRead {
   if (
     typeof progress !== 'object' ||
@@ -175,7 +116,6 @@ export function readRetiredCleanup(progress: unknown): RetiredCleanupRead {
     : { kind: 'unreadable' };
 }
 
-/** The progress JSON with its marks replaced; every other field is kept. */
 export function withRetiredCleanup(
   progress: Prisma.JsonValue | null,
   cleanup: RetiredCleanupV1,
@@ -198,11 +138,6 @@ function markOf(
   );
 }
 
-/**
- * Whether an id must never be adopted back: it carries a mark. With marks
- * that cannot be read, every retired id counts as marked (fail closed): only
- * a retired id is ever adopted back, and none is while the record is unsure.
- */
 export function retiredResourceMarked(
   row: {
     readonly provisioningProgress: unknown;
@@ -223,12 +158,6 @@ export function retiredResourceMarked(
   return markOf(read.cleanup, resource) !== undefined;
 }
 
-/**
- * Whether a retired resource may be marked for a delete at `now`: never
- * marked, or marked and due again (a stale delete in flight, a failure whose
- * backoff passed, or a deleted id that was retired again). A final failure,
- * or a deleted id the retired list keeps for the purge, never is.
- */
 export function retiredResourceDue(
   cleanup: RetiredCleanupV1,
   resource: RetiredResource,
@@ -244,10 +173,6 @@ export function retiredResourceDue(
   );
 }
 
-/**
- * Marks a resource `deleting` for one more attempt (the intent recorded
- * before its Core delete). Null when no room is left for a new mark.
- */
 export function markRetiredResource(
   cleanup: RetiredCleanupV1,
   resource: RetiredResource,
@@ -260,8 +185,6 @@ export function markRetiredResource(
     if (oldestDeleted === undefined) return null;
     others = others.filter((mark) => mark !== oldestDeleted);
   }
-  // A deleted id retired again starts a fresh count. Marking counts nothing:
-  // only the recorded outcome of a dispatched delete does.
   const attempts =
     existing === undefined || existing.status === 'deleted'
       ? 0
@@ -293,13 +216,6 @@ function retryAfter(attempts: number, now: Date): string | null {
   return new Date(now.getTime() + delay).toISOString();
 }
 
-/**
- * Records the outcome of the dispatched attempt the caller marked, counting
- * it. Null when that mark is no longer the caller's (a later sweep re-marked
- * it after it went stale, or it already ended): the newer attempt records its
- * own outcome. `retained`: the deleted id stays in the retired list for the
- * purge.
- */
 export function recordRetiredResourceAttempt(
   cleanup: RetiredCleanupV1,
   resource: RetiredResource,
@@ -338,7 +254,6 @@ export function recordRetiredResourceAttempt(
   };
 }
 
-/** The marks a row without any starts from. */
 export const EMPTY_RETIRED_CLEANUP: RetiredCleanupV1 = {
   version: 1,
   marks: [],

@@ -35,8 +35,6 @@ export function readDate(
   if (raw === null || raw.trim().length === 0) {
     return undefined;
   }
-  // Day-granularity upper bounds are inclusive: '2026-07-29' as an end
-  // boundary means the whole selected day, not midnight at its start.
   const dayOnly = /^\d{4}-\d{2}-\d{2}$/.test(raw.trim());
   const parsed =
     boundary === 'end' && dayOnly

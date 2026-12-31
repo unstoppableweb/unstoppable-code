@@ -2,21 +2,8 @@ import { safeErrorMeta } from '@canopy/backend-logging';
 
 const PRISMA_ERROR_NAME = /^PrismaClient[A-Za-z]*Error$/;
 
-/** Levels of a cause chain kept: the error and up to two causes below it. */
 const MAX_CAUSE_LEVELS = 3;
 
-/**
- * The log field for the caught error behind a web-core refusal or a failed
- * supervisor action (CAN-7125). A Prisma error goes to the logger whole: the
- * sanitizer reduces it to a message-free summary (class, code, model,
- * operation, stack frames). Any other error, such as a `CoreApiError` whose
- * message quotes Core's response, is cut down to its name, a validated error
- * code, its HTTP status and its stack frames, never its message or the
- * stack's `Name: message` header. Its own `cause` is projected the same way
- * under a `cause` key, so a wrapper (a `CloudRunSecretsError` around a
- * `WebCoreError` around a database error) keeps the error behind it, for at
- * most three levels.
- */
 export function webCoreCauseLogField(cause: unknown): unknown {
   return projectCause(cause, 1);
 }

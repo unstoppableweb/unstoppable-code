@@ -1,14 +1,3 @@
-// ---------------------------------------------------------------------------
-// Billing admin — account service (CAN-1029 / T14).
-//
-// Account read model + per-account override writes. `lookupAccount` composes the
-// resolver, the account row, its historical subscriptions (read-only; nothing
-// writes them since subscription tiers were removed), and the live wallet
-// balance (via `getBalance`) into one admin view. `setAccountOverrides` upserts
-// the per-account credit price override, creating the billing account row on
-// demand for an owner that does not have one yet. No raw SQL.
-// ---------------------------------------------------------------------------
-
 import { prisma } from '@/lib/prisma';
 import { loggerFor } from '@/lib/logger';
 import type { Prisma } from '../../../../generated/client';
@@ -20,8 +9,6 @@ import { resolveBillingOwner, type ResolvedOwner } from './account-resolver';
 
 const logger = loggerFor('billing-admin-accounts');
 
-// Read-only view of historical `billing_subscriptions` rows (moved here from the
-// retired admin subscription service).
 export type AdminSubscriptionStatus =
   | 'TRIALING'
   | 'ACTIVE'
@@ -109,7 +96,6 @@ function toSubscriptionView(row: RawSubscriptionRow): AdminSubscriptionView {
   };
 }
 
-/** LIVE subscription statuses (mirrors the partial-unique index predicate). */
 const LIVE_STATUSES = ['TRIALING', 'ACTIVE', 'PAST_DUE'] as const;
 
 export interface AdminCardSummary {
@@ -177,7 +163,6 @@ function toAccountDetails(
   };
 }
 
-/** Derive the current plan key from the live subscription's `plan:<key>` product. */
 function deriveCurrentPlanKey(
   subscriptions: AdminSubscriptionView[],
 ): string | null {
@@ -271,6 +256,5 @@ export async function setAccountOverrides(
     adminId,
   });
 
-  // Re-resolve so the returned view reflects the freshly-written account row.
   return lookupAccount(externalId);
 }

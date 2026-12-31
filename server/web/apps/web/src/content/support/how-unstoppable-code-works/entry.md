@@ -2,7 +2,7 @@
 title: 'How Unstoppable Code works'
 description: 'What you do in Unstoppable Code day to day: run agents in parallel worktrees, plan and review their work, automate with Workflows, and check in remotely.'
 date: 2026-10-19
-updated: 2026-12-17
+updated: 2026-12-24
 author: drew-steadman
 category: getting-started
 keywords:
@@ -44,7 +44,7 @@ For a second opinion, run the bundled **Code Review (Multi-Provider)** workflow.
 - An **On demand** workflow is a saved series of steps, such as agents, scripts, and checks, that runs as one job. Start one with **Workflow** in a new task's **+** menu, from a plan, from a hook, or from a scheduled workflow.
 - A **Watcher** waits for one event, such as a workflow run ending, then sends a message to a chat so it can continue. Agents usually create them for you.
 
-Its three tabs show them in different ways. **Runs** lists what ran and what is running, **Schedule** shows scheduled workflows on a calendar, and **Library** lists your workflows. To create one, open the **Schedule** or **Library** tab, select **New workflow**, then choose **On a schedule** or **When you start it**.
+Its three tabs show them in different ways. **Runs** lists what ran and what is running, **Schedule** shows scheduled workflows on a calendar, and **Library** lists your workflows. To create one, open the **Schedule** tab, select **New workflow**, then choose **On a schedule** or **When you start it**.
 
 To react to pull request events, such as failing checks, merge conflicts, or new review comments, add a hook in the project's settings under **Hooks**.
 
@@ -54,7 +54,7 @@ With [Remote control](/products/remote-control), you can follow your agents and 
 
 ## Use Work for tasks without code
 
-Work in Unstoppable Code is for tasks that are not code, such as writing, research, and reports. A Work project holds files and chats, with no branches or worktrees. When you add a folder that is not a git repository, it becomes a Work project. When you create a new project, choose the **Cowork** type. The [Work page](/work) shows what Work is built for.
+Work in Unstoppable Code is for tasks that are not code, such as writing, research, and reports. A Work project holds files and chats, with no branches or worktrees. When you add a folder that is not a git repository, or create a project with only a name, it becomes a Work project. The [Work page](/work) shows what Work is built for.
 
 ## What is free, and how agents run
 

@@ -12,7 +12,6 @@ interface RouteContext {
   params: Promise<{ operationId: string }>;
 }
 
-/** One cloud run, with its Core sandboxes, processes and context accounts (CAN-6377). */
 export const GET = adminRoute(
   'cloud/runs/[operationId]',
   async (request: Request, { params }: RouteContext): Promise<Response> => {

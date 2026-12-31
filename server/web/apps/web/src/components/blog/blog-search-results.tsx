@@ -22,7 +22,6 @@ import marketingStyles from '@/components/unstoppable-marketing-pages.module.css
 import styles from '@/components/blog/blog-lander.module.css';
 
 export interface BlogSearchResultsProps {
-  /** Trimmed query; empty when browsing a kind. */
   query: string;
   kind?: BlogPostKind;
   searchPage: BlogSearchPage;
@@ -43,7 +42,6 @@ function resultsHeading(
   return kind === undefined ? postCount(total) : blogPostKindInfo(kind).label;
 }
 
-/** `/blog?q=…&type=…`: ranked results, or one kind's posts, newest first. */
 export function BlogSearchResults({
   kind,
   query,
@@ -69,7 +67,6 @@ export function BlogSearchResults({
           {resultsHeading(query, kind, searchPage.total)}
         </h1>
         <nav aria-label="Filter results" className={styles.segments}>
-          {/* Without a query, "All" is the lander, which lists every post. */}
           <Link
             aria-current={kind === undefined ? 'page' : undefined}
             className={styles.segment}

@@ -1,13 +1,3 @@
-// CAN-6439 (cloud pipelines CP-25): a cloud run's plugin collections and
-// model aliases resolve on the web core before the run starts. Defaults
-// match the run owner's cloud catalog without adding or syncing anything;
-// each collection becomes one capability bundle whose refs the start
-// records; a required default the cloud can't provide refuses the start
-// (R10, R6 for a server only a computer reaches); and the recorded bundles
-// reach the runner with their plugin trees' blobs, in chunks, before the
-// run's start on each incarnation.
-
-// The database is reached only through the injected ports.
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
 
 import { createHash } from 'node:crypto';
@@ -57,8 +47,6 @@ const CATALOG: CloudRunCapabilityCatalog = {
     {
       marketplaceId: 'marketplace:9a1f',
       pluginName: 'frontend-design',
-      // Its files live in another repository; the default names the
-      // marketplace's.
       marketplaceRepo: 'anthropics/claude-plugins-official',
       skills: ['frontend-design'],
     },
@@ -85,56 +73,54 @@ function sha256(bytes: Uint8Array): string {
 
 const MANIFEST = Buffer.from(JSON.stringify({ name: 'frontend-design' }));
 
-/** A producer that bundles each selected plugin's tree, as the real one does. */
+function pluginTree(root: string, manifest: string) {
+  return {
+    root,
+    entries: [
+      { path: manifest, sha256: sha256(MANIFEST), size: MANIFEST.byteLength },
+    ],
+  };
+}
+
+type Selections = Parameters<CloudRunCapabilityDeps['produce']>[0];
 function producer(
   options: {
     unavailable?: CapabilityBundleV1['provenance']['unavailable'];
   } = {},
 ): {
-  readonly calls: unknown[];
+  readonly calls: Selections[];
   readonly produce: CloudRunCapabilityDeps['produce'];
 } {
-  const calls: unknown[] = [];
+  const calls: Selections[] = [];
+  const make = bundleProducer((selections) => ({
+    skills: selections.skillRefs.map((ref) => ({
+      name: ref.skillName,
+      description: ref.skillName,
+      content: `# ${ref.skillName}`,
+    })),
+    mcpServers: selections.pluginRefs.some((ref) => ref.pluginName === 'linear')
+      ? [{ name: 'linear', url: `${ORIGIN}/api/v1/mcp-proxy/r1` }]
+      : [],
+    fileTrees: selections.pluginRefs
+      .filter((ref) => ref.pluginName === 'frontend-design')
+      .map(() =>
+        pluginTree(
+          'plugins/claude/frontend-design',
+          '.claude-plugin/plugin.json',
+        ),
+      ),
+    provenance: {
+      skillRefs: selections.skillRefs,
+      pluginRefs: selections.pluginRefs,
+      ...(options.unavailable && { unavailable: options.unavailable }),
+    },
+    warnings: options.unavailable ? ['left out'] : [],
+  }));
   return {
     calls,
     produce: async (selections) => {
       calls.push(selections);
-      const bundle: CapabilityBundleV1 = {
-        version: 1,
-        instructions: [],
-        skills: selections.skillRefs.map((ref) => ({
-          name: ref.skillName,
-          description: ref.skillName,
-          content: `# ${ref.skillName}`,
-        })),
-        mcpServers: selections.pluginRefs.some(
-          (ref) => ref.pluginName === 'linear',
-        )
-          ? [{ name: 'linear', url: `${ORIGIN}/api/v1/mcp-proxy/r1` }]
-          : [],
-        fileTrees: selections.pluginRefs
-          .filter((ref) => ref.pluginName === 'frontend-design')
-          .map(() => ({
-            root: 'plugins/claude/frontend-design',
-            entries: [
-              {
-                path: '.claude-plugin/plugin.json',
-                sha256: sha256(MANIFEST),
-                size: MANIFEST.byteLength,
-              },
-            ],
-          })),
-        provenance: {
-          collectionIds: [],
-          skillRefs: selections.skillRefs,
-          pluginRefs: selections.pluginRefs,
-          mcpServerRefs: [],
-          resolved: [],
-          ...(options.unavailable && { unavailable: options.unavailable }),
-        },
-        warnings: options.unavailable ? ['left out'] : [],
-      };
-      return { bundle, digest: digestOf(bundle) };
+      return make(selections);
     },
   };
 }
@@ -146,7 +132,6 @@ function deps(
   return { catalog: async () => CATALOG, produce, proxyOrigin };
 }
 
-/** The plugin-collection-skills example's collection, with a GitHub plugin. */
 const EXAMPLE: Pick<Pipeline, 'plugin_collections' | 'model_aliases'> = {
   plugin_collections: [
     {
@@ -185,81 +170,183 @@ const EXAMPLE: Pick<Pipeline, 'plugin_collections' | 'model_aliases'> = {
   ],
 };
 
-describe('matching collection defaults', () => {
-  it('matches built-in, curated and GitHub defaults to cloud refs, read-only', () => {
-    expect(
-      matchCloudPluginDefault(
-        {
-          type: 'skill',
-          source: { type: 'builtin', id: 'app' },
-          skill_name: 'canopy-config',
-        },
-        CATALOG,
-      ),
-    ).toEqual({ kind: 'builtin_skill', skillName: 'canopy-config' });
-    expect(
-      matchCloudPluginDefault(
-        {
-          type: 'claude_plugin',
-          marketplace: { type: 'builtin', id: 'app' },
-          plugin_name: 'Linear',
-        },
-        CATALOG,
-      ),
-    ).toEqual({
+type CollectionDefault = NonNullable<
+  Pipeline['plugin_collections']
+>[number]['defaults'][number];
+
+const resolve = (
+  defaults: CollectionDefault[],
+  produce: CloudRunCapabilityDeps['produce'] = producer().produce,
+  proxyOrigin: string | null = ORIGIN,
+) =>
+  resolveCloudRunCapabilities(
+    { plugin_collections: [{ id: 'c', name: 'C', defaults }] },
+    deps(produce, proxyOrigin),
+  );
+
+const builtinPlugin = (
+  required?: boolean,
+  name = 'linear',
+): CollectionDefault => ({
+  type: 'claude_plugin',
+  marketplace: { type: 'builtin', id: 'app' },
+  plugin_name: name,
+  ...(required !== undefined && { required }),
+});
+const frontendDesign = (required?: boolean): CollectionDefault => ({
+  type: 'claude_plugin',
+  marketplace: { type: 'github', repo: 'anthropics/claude-plugins-official' },
+  plugin_name: 'frontend-design',
+  ...(required !== undefined && { required }),
+});
+const skillOf = (
+  source: 'builtin' | string,
+  skillName: string,
+  required?: boolean,
+): CollectionDefault => ({
+  type: 'skill',
+  source:
+    source === 'builtin'
+      ? { type: 'builtin', id: 'app' }
+      : { type: 'github', repo: source },
+  skill_name: skillName,
+  ...(required !== undefined && { required }),
+});
+const prismaSkill = (required?: boolean, skillName = 'prisma-cli') =>
+  skillOf('prisma/skills', skillName, required);
+const degraded = (
+  marketplaceId: string,
+  pluginName: string,
+  displayName: string,
+): NonNullable<CapabilityBundleV1['provenance']['unavailable']> => [
+  {
+    ref: {
       kind: 'plugin',
+      marketplaceId,
+      pluginName,
+      via: { kind: 'direct' },
+    },
+    displayName,
+    reason: 'partial',
+    disposition: 'degraded',
+  },
+];
+
+const bundleProducer =
+  (
+    make: (
+      selections: Parameters<CloudRunCapabilityDeps['produce']>[0],
+    ) => Omit<Partial<CapabilityBundleV1>, 'provenance'> & {
+      provenance?: Partial<CapabilityBundleV1['provenance']>;
+    },
+  ): CloudRunCapabilityDeps['produce'] =>
+  async (selections) => {
+    const { provenance, ...rest } = make(selections);
+    const bundle: CapabilityBundleV1 = {
+      version: 1,
+      instructions: [],
+      skills: [],
+      mcpServers: [],
+      fileTrees: [],
+      warnings: [],
+      ...rest,
+      provenance: {
+        collectionIds: [],
+        skillRefs: [],
+        pluginRefs: [],
+        mcpServerRefs: [],
+        resolved: [],
+        ...provenance,
+      },
+    };
+    return { bundle, digest: digestOf(bundle) };
+  };
+
+const codexTree = (root: string) => [
+  pluginTree(root, '.codex-plugin/plugin.json'),
+];
+
+const figmaOnDesktop = {
+  ref: {
+    kind: 'mcpServer' as const,
+    serverId: 'figma',
+    configId: 'default',
+    via: {
+      kind: 'plugin' as const,
       marketplaceId: 'cloud-curated',
       pluginName: 'linear',
-    });
-    expect(
-      matchCloudPluginDefault(
-        {
-          type: 'skill',
-          source: { type: 'github', repo: 'Prisma/Skills' },
-          skill_name: 'prisma-cli',
-        },
-        CATALOG,
-      ),
-    ).toEqual({
-      kind: 'skill',
-      sourceId: 'marketplace:7c2e',
-      skillName: 'prisma-cli',
-      pluginName: 'prisma',
-    });
-    // A repository the owner has no marketplace for, and a Codex-native
-    // plugin, have no cloud ref.
-    expect(
-      matchCloudPluginDefault(
-        {
-          type: 'plugin',
-          marketplace: { type: 'github', repo: 'someone/else' },
-          plugin_name: 'frontend-design',
-        },
-        CATALOG,
-      ),
-    ).toBeNull();
-    expect(
-      matchCloudPluginDefault(
-        {
-          type: 'codex_plugin',
-          marketplace: { type: 'codex-builtin', id: 'openai-curated' },
-          plugin_name: 'codex-security',
-        },
-        CATALOG,
-      ),
-    ).toBeNull();
+    },
+  },
+  displayName: 'Figma',
+  reason: 'desktop_only' as const,
+  disposition: 'unsupported' as const,
+};
+
+async function recordExample() {
+  const { calls, produce } = producer();
+  const resolution = await resolveCloudRunCapabilities(EXAMPLE, deps(produce));
+  if (!resolution.ok || resolution.capabilities === null)
+    throw new Error('expected capabilities');
+  const [asked] = calls;
+  if (asked === undefined) throw new Error('expected a bundle request');
+  const made = await producer().produce(asked);
+  return { calls, capabilities: resolution.capabilities, ...made };
+}
+
+describe('matching collection defaults', () => {
+  it.each<
+    [
+      string,
+      Parameters<typeof matchCloudPluginDefault>[0],
+      ReturnType<typeof matchCloudPluginDefault>,
+    ]
+  >([
+    [
+      'built-in skill',
+      skillOf('builtin', 'canopy-config'),
+      { kind: 'builtin_skill', skillName: 'canopy-config' },
+    ],
+    [
+      'built-in plugin, any case',
+      builtinPlugin(undefined, 'Linear'),
+      { kind: 'plugin', marketplaceId: 'cloud-curated', pluginName: 'linear' },
+    ],
+    [
+      'GitHub skill, any case',
+      skillOf('Prisma/Skills', 'prisma-cli'),
+      {
+        kind: 'skill',
+        sourceId: 'marketplace:7c2e',
+        skillName: 'prisma-cli',
+        pluginName: 'prisma',
+      },
+    ],
+    [
+      'unknown GitHub marketplace',
+      {
+        type: 'plugin',
+        marketplace: { type: 'github', repo: 'someone/else' },
+        plugin_name: 'frontend-design',
+      },
+      null,
+    ],
+    [
+      'Codex plugin',
+      {
+        type: 'codex_plugin',
+        marketplace: { type: 'codex-builtin', id: 'openai-curated' },
+        plugin_name: 'codex-security',
+      },
+      null,
+    ],
+  ])('matches a %s as the cloud sees it', (_label, value, expected) => {
+    expect(matchCloudPluginDefault(value, CATALOG)).toEqual(expected);
   });
 });
 
 describe('resolving a run', () => {
   it("records each collection's bundle and the refs the runner installs it under", async () => {
-    const { calls, produce } = producer();
-    const resolution = await resolveCloudRunCapabilities(
-      EXAMPLE,
-      deps(produce),
-    );
-    if (!resolution.ok || resolution.capabilities === null)
-      throw new Error('expected capabilities');
+    const { calls, capabilities, bundle, digest } = await recordExample();
     expect(calls).toEqual([
       {
         collectionIds: [],
@@ -270,10 +357,7 @@ describe('resolving a run', () => {
         mcpServerRefs: [],
       },
     ]);
-    const recorded = resolution.capabilities.collections.skill_inventory_tools;
-    const { bundle, digest } = await producer().produce(
-      calls[0] as Parameters<CloudRunCapabilityDeps['produce']>[0],
-    );
+    const recorded = capabilities.collections.skill_inventory_tools;
     expect(recorded?.digest).toBe(digest);
     const plan = cloudRunCapabilityPlan(digest, bundle);
     expect(recorded?.snapshot).toEqual({
@@ -286,8 +370,6 @@ describe('resolving a run', () => {
         pluginRefs: plan.selections.pluginRefs,
         mcpServerRefs: [],
       },
-      // The optional Codex-native default stays out, as desktop leaves out
-      // one that isn't installed.
       missingOptionalDefaults: [
         expect.objectContaining({
           defaultKey: expect.stringContaining('codex-security'),
@@ -295,135 +377,128 @@ describe('resolving a run', () => {
       ],
       unresolvedRequiredDefaults: [],
     });
-    expect(cloudRunCapabilityLaunch(resolution.capabilities)).toEqual({
+    expect(cloudRunCapabilityLaunch(capabilities)).toEqual({
       pluginCollectionSnapshots: { skill_inventory_tools: recorded?.snapshot },
     });
   });
 
-  it("refuses a required default the cloud can't provide, and one the bundle left out", async () => {
-    const missing = await resolveCloudRunCapabilities(
-      {
-        plugin_collections: [
-          {
-            id: 'c',
-            name: 'C',
-            defaults: [
-              {
-                type: 'claude_plugin',
-                marketplace: { type: 'github', repo: 'someone/private' },
-                plugin_name: 'local-only',
-                required: true,
-              },
-            ],
-          },
-        ],
-      },
-      deps(producer().produce),
-    );
-    expect(missing).toEqual({
-      ok: false,
-      refusals: [
-        expect.objectContaining({
-          reason: 'plugin_collections',
-          parityId: 'R10',
-          message: expect.stringContaining('local-only'),
-        }),
+  it.each<
+    [
+      string,
+      CollectionDefault[],
+      CloudRunCapabilityDeps['produce'] | undefined,
+      string | null,
+      { reason?: string; parityId?: string; message: string },
+    ]
+  >([
+    [
+      'a required default the cloud cannot provide',
+      [
+        {
+          type: 'claude_plugin',
+          marketplace: { type: 'github', repo: 'someone/private' },
+          plugin_name: 'local-only',
+          required: true,
+        },
       ],
-    });
-    const desktopOnly = await resolveCloudRunCapabilities(
-      {
-        plugin_collections: [
-          {
-            id: 'c',
-            name: 'C',
-            defaults: [
-              {
-                type: 'claude_plugin',
-                marketplace: { type: 'builtin', id: 'app' },
-                plugin_name: 'linear',
-                required: true,
-              },
-            ],
-          },
-        ],
+      undefined,
+      ORIGIN,
+      { reason: 'plugin_collections', parityId: 'R10', message: 'local-only' },
+    ],
+    [
+      'a required built-in skill the runner does not ship',
+      [skillOf('builtin', 'not-shipped', true)],
+      undefined,
+      ORIGIN,
+      { parityId: 'R10', message: 'not-shipped' },
+    ],
+    [
+      'a required plugin whose server only a computer reaches',
+      [builtinPlugin(true)],
+      producer({ unavailable: [figmaOnDesktop] }).produce,
+      ORIGIN,
+      { parityId: 'R6', message: 'Figma' },
+    ],
+    [
+      'a required plugin left with only its Codex tree',
+      [frontendDesign(true)],
+      bundleProducer((selections) => ({
+        fileTrees: codexTree('plugins/codex/marketplaces/9a1f/frontend-design'),
+        provenance: {
+          pluginRefs: selections.pluginRefs,
+          unavailable: degraded(
+            'marketplace:9a1f',
+            'frontend-design',
+            'Frontend Design',
+          ),
+        },
+        warnings: ['Claude tree missing'],
+      })),
+      ORIGIN,
+      { parityId: 'R10', message: 'Frontend Design' },
+    ],
+    [
+      'a degraded required plugin the bundle carries no tree of',
+      [builtinPlugin(true)],
+      producer({ unavailable: degraded('cloud-curated', 'linear', 'Linear') })
+        .produce,
+      ORIGIN,
+      { parityId: 'R10', message: 'Linear' },
+    ],
+    [
+      'a required marketplace skill whose plugin reaches Claude only through Codex',
+      [prismaSkill(true)],
+      bundleProducer((selections) => ({
+        fileTrees: codexTree('plugins/codex/marketplaces/7c2e/prisma'),
+        provenance: { skillRefs: selections.skillRefs },
+      })),
+      ORIGIN,
+      { parityId: 'R10', message: 'prisma' },
+    ],
+    [
+      'an MCP server outside the run proxy origin',
+      [builtinPlugin()],
+      undefined,
+      'https://other.example.test',
+      { parityId: 'R6', message: 'linear' },
+    ],
+    [
+      'a collection too large for a cloud run',
+      [skillOf('builtin', 'writing', false)],
+      async () => {
+        throw new CapabilityBundleTooLargeError(9 * 1024 * 1024);
       },
-      deps(
-        producer({
-          unavailable: [
-            {
-              ref: {
-                kind: 'mcpServer',
-                serverId: 'figma',
-                configId: 'default',
-                via: {
-                  kind: 'plugin',
-                  marketplaceId: 'cloud-curated',
-                  pluginName: 'linear',
-                },
-              },
-              displayName: 'Figma',
-              reason: 'desktop_only',
-              disposition: 'unsupported',
-            },
-          ],
-        }).produce,
-      ),
-    );
-    expect(desktopOnly).toEqual({
-      ok: false,
-      refusals: [
-        expect.objectContaining({
-          parityId: 'R6',
-          message: expect.stringContaining('Figma'),
-        }),
-      ],
-    });
+      ORIGIN,
+      { reason: 'plugin_collections', message: '"C"' },
+    ],
+  ])(
+    'refuses the run for %s',
+    async (_label, defaults, produce, origin, expected) => {
+      const resolution = await resolve(defaults, produce, origin);
+      expect(resolution.ok).toBe(false);
+      if (resolution.ok) return;
+      expect(resolution.refusals).toHaveLength(1);
+      expect(resolution.refusals[0]).toMatchObject({
+        ...(expected.reason && { reason: expected.reason }),
+        ...(expected.parityId && { parityId: expected.parityId }),
+        message: expect.stringContaining(expected.message),
+      });
+    },
+  );
+
+  it('passes a failure that is not a refusal through', async () => {
+    await expect(
+      resolve([prismaSkill()], async () => {
+        throw new Error('database unavailable');
+      }),
+    ).rejects.toThrow('database unavailable');
   });
 
   it('leaves an optional plugin with a server only a computer reaches out of the bundle, not just the record', async () => {
-    const { calls, produce } = producer({
-      unavailable: [
-        {
-          ref: {
-            kind: 'mcpServer',
-            serverId: 'figma',
-            configId: 'default',
-            via: {
-              kind: 'plugin',
-              marketplaceId: 'cloud-curated',
-              pluginName: 'linear',
-            },
-          },
-          displayName: 'Figma',
-          reason: 'desktop_only',
-          disposition: 'unsupported',
-        },
-      ],
-    });
-    const resolution = await resolveCloudRunCapabilities(
-      {
-        plugin_collections: [
-          {
-            id: 'c',
-            name: 'C',
-            defaults: [
-              {
-                type: 'claude_plugin',
-                marketplace: { type: 'builtin', id: 'app' },
-                plugin_name: 'linear',
-                required: false,
-              },
-              {
-                type: 'skill',
-                source: { type: 'builtin', id: 'app' },
-                skill_name: 'writing',
-                required: true,
-              },
-            ],
-          },
-        ],
-      },
-      deps(produce),
+    const { calls, produce } = producer({ unavailable: [figmaOnDesktop] });
+    const resolution = await resolve(
+      [builtinPlugin(false), skillOf('builtin', 'writing', true)],
+      produce,
     );
     expect(calls).toEqual([
       expect.objectContaining({
@@ -438,173 +513,15 @@ describe('resolving a run', () => {
     const snapshot = resolution.capabilities?.collections.c?.snapshot;
     expect(snapshot?.selections.pluginRefs).toEqual([]);
     expect(snapshot?.missingOptionalDefaults).toEqual([
-      expect.objectContaining({
-        warning: expect.stringContaining('Figma'),
-      }),
+      expect.objectContaining({ warning: expect.stringContaining('Figma') }),
     ]);
-  });
-
-  it("refuses a required built-in skill the runner doesn't ship, and a required plugin left with only its Codex tree", async () => {
-    expect(
-      await resolveCloudRunCapabilities(
-        {
-          plugin_collections: [
-            {
-              id: 'c',
-              name: 'C',
-              defaults: [
-                {
-                  type: 'skill',
-                  source: { type: 'builtin', id: 'app' },
-                  skill_name: 'not-shipped',
-                  required: true,
-                },
-              ],
-            },
-          ],
-        },
-        deps(producer().produce),
-      ),
-    ).toEqual({
-      ok: false,
-      refusals: [expect.objectContaining({ parityId: 'R10' })],
-    });
-    const codexOnly: CloudRunCapabilityDeps['produce'] = async (selections) => {
-      const bundle: CapabilityBundleV1 = {
-        version: 1,
-        instructions: [],
-        skills: [],
-        mcpServers: [],
-        fileTrees: [
-          {
-            root: 'plugins/codex/marketplaces/9a1f/frontend-design',
-            entries: [
-              {
-                path: '.codex-plugin/plugin.json',
-                sha256: sha256(MANIFEST),
-                size: MANIFEST.byteLength,
-              },
-            ],
-          },
-        ],
-        provenance: {
-          collectionIds: [],
-          skillRefs: [],
-          pluginRefs: selections.pluginRefs,
-          mcpServerRefs: [],
-          resolved: [],
-          unavailable: [
-            {
-              ref: {
-                kind: 'plugin',
-                marketplaceId: 'marketplace:9a1f',
-                pluginName: 'frontend-design',
-                via: { kind: 'direct' },
-              },
-              displayName: 'Frontend Design',
-              reason: 'partial',
-              disposition: 'degraded',
-            },
-          ],
-        },
-        warnings: ['Claude tree missing'],
-      };
-      return { bundle, digest: digestOf(bundle) };
-    };
-    expect(
-      await resolveCloudRunCapabilities(
-        {
-          plugin_collections: [
-            {
-              id: 'c',
-              name: 'C',
-              defaults: [
-                {
-                  type: 'claude_plugin',
-                  marketplace: {
-                    type: 'github',
-                    repo: 'anthropics/claude-plugins-official',
-                  },
-                  plugin_name: 'frontend-design',
-                  required: true,
-                },
-              ],
-            },
-          ],
-        },
-        deps(codexOnly),
-      ),
-    ).toEqual({
-      ok: false,
-      refusals: [
-        expect.objectContaining({
-          parityId: 'R10',
-          message: expect.stringContaining('Frontend Design'),
-        }),
-      ],
-    });
-  });
-
-  it('refuses a degraded required plugin the bundle carries no tree of', async () => {
-    // The curated catalog's skills-only fallback: stale artifacts, so the
-    // plugin is degraded, and nothing of it may have been inlined.
-    expect(
-      await resolveCloudRunCapabilities(
-        {
-          plugin_collections: [
-            {
-              id: 'c',
-              name: 'C',
-              defaults: [
-                {
-                  type: 'claude_plugin',
-                  marketplace: { type: 'builtin', id: 'app' },
-                  plugin_name: 'linear',
-                  required: true,
-                },
-              ],
-            },
-          ],
-        },
-        deps(
-          producer({
-            unavailable: [
-              {
-                ref: {
-                  kind: 'plugin',
-                  marketplaceId: 'cloud-curated',
-                  pluginName: 'linear',
-                  via: { kind: 'direct' },
-                },
-                displayName: 'Linear',
-                reason: 'partial',
-                disposition: 'degraded',
-              },
-            ],
-          }).produce,
-        ),
-      ),
-    ).toEqual({
-      ok: false,
-      refusals: [
-        expect.objectContaining({
-          parityId: 'R10',
-          message: expect.stringContaining('Linear'),
-        }),
-      ],
-    });
   });
 
   it('refuses collections whose one delivery holds more files than the runner takes', async () => {
     let call = 0;
-    const many: CloudRunCapabilityDeps['produce'] = async (selections) => {
+    const many = bundleProducer((selections) => {
       call += 1;
-      const bundle: CapabilityBundleV1 = {
-        version: 1,
-        instructions: [],
-        skills: [],
-        mcpServers: [],
-        // Each collection fits; together they pass the runner's 8,192.
+      return {
         fileTrees: [
           {
             root: 'plugins/claude/frontend-design',
@@ -615,30 +532,13 @@ describe('resolving a run', () => {
             })),
           },
         ],
-        provenance: {
-          collectionIds: [],
-          skillRefs: [],
-          pluginRefs: selections.pluginRefs,
-          mcpServerRefs: [],
-          resolved: [],
-        },
-        warnings: [],
+        provenance: { pluginRefs: selections.pluginRefs },
       };
-      return { bundle, digest: digestOf(bundle) };
-    };
+    });
     const collection = (id: string) => ({
       id,
       name: id,
-      defaults: [
-        {
-          type: 'claude_plugin' as const,
-          marketplace: {
-            type: 'github' as const,
-            repo: 'anthropics/claude-plugins-official',
-          },
-          plugin_name: 'frontend-design',
-        },
-      ],
+      defaults: [frontendDesign()],
     });
     expect(
       await resolveCloudRunCapabilities(
@@ -664,44 +564,14 @@ describe('resolving a run', () => {
 
   it('selects the whole plugin for skills that share its tree', async () => {
     const { calls, produce } = producer();
-    const resolution = await resolveCloudRunCapabilities(
-      {
-        plugin_collections: [
-          {
-            id: 'c',
-            name: 'C',
-            defaults: [
-              {
-                type: 'skill',
-                source: { type: 'github', repo: 'prisma/skills' },
-                skill_name: 'prisma-cli',
-              },
-              {
-                type: 'skill',
-                source: { type: 'github', repo: 'prisma/skills' },
-                skill_name: 'prisma-migrate',
-              },
-              {
-                type: 'claude_plugin',
-                marketplace: {
-                  type: 'github',
-                  repo: 'anthropics/claude-plugins-official',
-                },
-                plugin_name: 'frontend-design',
-              },
-              {
-                type: 'skill',
-                source: {
-                  type: 'github',
-                  repo: 'anthropics/claude-plugins-official',
-                },
-                skill_name: 'frontend-design',
-              },
-            ],
-          },
-        ],
-      },
-      deps(produce),
+    const resolution = await resolve(
+      [
+        prismaSkill(),
+        prismaSkill(undefined, 'prisma-migrate'),
+        frontendDesign(),
+        skillOf('anthropics/claude-plugins-official', 'frontend-design'),
+      ],
+      produce,
     );
     expect(resolution.ok).toBe(true);
     expect(calls).toEqual([
@@ -717,129 +587,14 @@ describe('resolving a run', () => {
     ]);
   });
 
-  it('refuses a required marketplace skill whose plugin trees reach Claude only through Codex', async () => {
-    const codexOnly: CloudRunCapabilityDeps['produce'] = async (selections) => {
-      const bundle: CapabilityBundleV1 = {
-        version: 1,
-        instructions: [],
-        skills: [],
-        mcpServers: [],
-        fileTrees: [
-          {
-            root: 'plugins/codex/marketplaces/7c2e/prisma',
-            entries: [
-              {
-                path: '.codex-plugin/plugin.json',
-                sha256: sha256(MANIFEST),
-                size: MANIFEST.byteLength,
-              },
-            ],
-          },
-        ],
-        provenance: {
-          collectionIds: [],
-          skillRefs: selections.skillRefs,
-          pluginRefs: [],
-          mcpServerRefs: [],
-          resolved: [],
-        },
-        warnings: [],
-      };
-      return { bundle, digest: digestOf(bundle) };
-    };
-    expect(
-      await resolveCloudRunCapabilities(
-        {
-          plugin_collections: [
-            {
-              id: 'c',
-              name: 'C',
-              defaults: [
-                {
-                  type: 'skill',
-                  source: { type: 'github', repo: 'prisma/skills' },
-                  skill_name: 'prisma-cli',
-                  required: true,
-                },
-              ],
-            },
-          ],
-        },
-        deps(codexOnly),
-      ),
-    ).toEqual({
-      ok: false,
-      refusals: [expect.objectContaining({ parityId: 'R10' })],
-    });
-  });
-
-  it("refuses a collection too large for a cloud run as the workflow's to change", async () => {
-    await expect(
-      resolveCloudRunCapabilities(
-        {
-          plugin_collections: [
-            {
-              id: 'c',
-              name: 'Big',
-              defaults: [
-                {
-                  type: 'skill',
-                  source: { type: 'builtin', id: 'app' },
-                  skill_name: 'writing',
-                  required: false,
-                },
-              ],
-            },
-          ],
-        },
-        deps(async () => {
-          throw new CapabilityBundleTooLargeError(9 * 1024 * 1024);
-        }),
-      ),
-    ).resolves.toEqual({
-      ok: false,
-      refusals: [
-        expect.objectContaining({
-          reason: 'plugin_collections',
-          message: expect.stringContaining('"Big"'),
-        }),
-      ],
-    });
-    await expect(
-      resolveCloudRunCapabilities(
-        {
-          plugin_collections: [
-            {
-              id: 'c',
-              name: 'C',
-              defaults: [
-                {
-                  type: 'skill',
-                  source: { type: 'builtin', id: 'app' },
-                  skill_name: 'writing',
-                },
-              ],
-            },
-          ],
-        },
-        deps(async () => {
-          throw new Error('database unavailable');
-        }),
-      ),
-    ).rejects.toThrow('database unavailable');
-  });
-
   it("names a run's MCP proxy routes on the run origin, not the broker origin", () => {
     const broker = 'https://broker.example.test';
-    const saved = {
-      origin: process.env.CAPABILITY_MCP_PROXY_ORIGIN,
-      origins: process.env.CAPABILITY_MCP_PROXY_ORIGINS,
-    };
-    process.env.CAPABILITY_MCP_PROXY_ORIGIN = broker;
-    process.env.CAPABILITY_MCP_PROXY_ORIGINS = broker;
+    const env = jest.replaceProperty(process, 'env', {
+      ...process.env,
+      CAPABILITY_MCP_PROXY_ORIGIN: broker,
+      CAPABILITY_MCP_PROXY_ORIGINS: broker,
+    });
     try {
-      // A cloud chat's bundle goes through the broker; a run's runner sends
-      // its session key only to the run origin.
       expect(mcpProxyUrlForRoute('mcpr_1', ORIGIN)).toBe(
         `${broker}/api/v1/mcp-proxy/mcpr_1`,
       );
@@ -849,38 +604,8 @@ describe('resolving a run', () => {
         }),
       ).toBe(`${ORIGIN}/api/v1/mcp-proxy/mcpr_1`);
     } finally {
-      for (const [name, value] of [
-        ['CAPABILITY_MCP_PROXY_ORIGIN', saved.origin],
-        ['CAPABILITY_MCP_PROXY_ORIGINS', saved.origins],
-      ] as const)
-        if (value === undefined) delete process.env[name];
-        else process.env[name] = value;
+      env.restore();
     }
-  });
-
-  it('refuses an MCP server outside the run proxy origin, which the runner would refuse', async () => {
-    const resolution = await resolveCloudRunCapabilities(
-      {
-        plugin_collections: [
-          {
-            id: 'c',
-            name: 'C',
-            defaults: [
-              {
-                type: 'claude_plugin',
-                marketplace: { type: 'builtin', id: 'app' },
-                plugin_name: 'linear',
-              },
-            ],
-          },
-        ],
-      },
-      deps(producer().produce, 'https://other.example.test'),
-    );
-    expect(resolution).toEqual({
-      ok: false,
-      refusals: [expect.objectContaining({ parityId: 'R6' })],
-    });
   });
 
   it('resolves inline model aliases, and a workflow with neither records nothing', async () => {
@@ -915,29 +640,6 @@ describe('resolving a run', () => {
 });
 
 describe('delivering to the runner', () => {
-  async function recorded(): Promise<{
-    bundle: CapabilityBundleV1;
-    digest: string;
-    capabilities: NonNullable<
-      Extract<
-        Awaited<ReturnType<typeof resolveCloudRunCapabilities>>,
-        { ok: true }
-      >['capabilities']
-    >;
-  }> {
-    const { calls, produce } = producer();
-    const resolution = await resolveCloudRunCapabilities(
-      EXAMPLE,
-      deps(produce),
-    );
-    if (!resolution.ok || resolution.capabilities === null)
-      throw new Error('expected capabilities');
-    const made = await producer().produce(
-      calls[0] as Parameters<CloudRunCapabilityDeps['produce']>[0],
-    );
-    return { ...made, capabilities: resolution.capabilities };
-  }
-
   function store(
     bundles: Map<string, CapabilityBundleV1>,
     blobs: Map<string, Uint8Array>,
@@ -957,7 +659,7 @@ describe('delivering to the runner', () => {
   }
 
   it('sends every recorded bundle with its plugin blobs, in chunks, until the runner completes', async () => {
-    const { bundle, digest, capabilities } = await recorded();
+    const { bundle, capabilities } = await recordExample();
     const big = Buffer.alloc(WORKER_PIPELINE_DATA_CHUNK_MAX_BYTES + 10, 7);
     const withBig: CapabilityBundleV1 = {
       ...bundle,
@@ -1020,11 +722,10 @@ describe('delivering to the runner', () => {
     expect(document.blobs.map((blob) => blob.sha256).sort()).toEqual(
       [sha256(MANIFEST), sha256(big)].sort(),
     );
-    void digest;
   });
 
   it('sends nothing for a run with no bundle, and refuses a recorded bundle or blob gone from storage', async () => {
-    const { bundle, digest, capabilities } = await recorded();
+    const { bundle, digest, capabilities } = await recordExample();
     const runner = {
       importCapabilities: () => Promise.reject(new Error('not called')),
     };
@@ -1053,7 +754,6 @@ describe('delivering to the runner', () => {
 });
 
 describe('a confirmed model on an inline alias', () => {
-  // Normalization trims a padded alias id, which the run's steps then name.
   it.each(['reviewer', ' reviewer '])(
     'keeps the alias instructions and collection, inside a composite too (id %j)',
     async (aliasId) => {
@@ -1121,7 +821,6 @@ describe('a confirmed model on an inline alias', () => {
           plugin_collection_id: 'tools',
         },
       });
-      // The copy runs as written now, and resolves before the start.
       expect(
         findCloudModelItems(outcome.pipeline, {
           catalog,

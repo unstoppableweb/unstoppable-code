@@ -1,19 +1,3 @@
-/**
- * Keeps a chat tab's close behind its own create.
- *
- * The `+` button and the tab's close button each submit an independent
- * command, and the server orders commands by when their request arrives. A
- * close sent while the create request is still in flight could therefore be
- * queued first: the desktop ran the close against a tab that did not exist yet,
- * then applied the create, and the chat the user had closed came back as the
- * active tab. The next fresh Portal page selected it.
- *
- * Holding the close until the create's submission settles (accepted, failed or
- * rejected) gives the create the earlier sequence, so the desktop applies the
- * two in the order the user performed them. A failed create still lets the
- * close through; the desktop treats a close for an unknown tab as a no-op.
- */
-
 type ChatTabCommand = {
   type: string;
   target?: Record<string, string | undefined>;

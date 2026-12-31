@@ -1,16 +1,3 @@
-// ---------------------------------------------------------------------------
-// Row reads of a cloud chat transcript (CAN-6309): the byte ranges
-// `core.chat.content.read` answers and the block pages
-// `core.chat.transcript.blocks.page` answers, over one projected row.
-//
-// A cloud row keeps every field inline (Core stores no body apart from its
-// row), so a `logical` read ranges the inline field as desktop ranges an
-// inline field (`readInlineBodyRange`), and a `stored` read finds no body.
-// A block cursor binds the chat, the row, the projection and a digest of the
-// row's blocks, not the chat's revision: the caller's own chat changes with
-// every event while its finished rows stay put.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import {
@@ -42,7 +29,6 @@ function field(value: unknown, name: string): unknown {
     : undefined;
 }
 
-/** The inline body `field` names on `block`, as desktop's `inlineBodyField`. */
 export function inlineBodyField(
   block: unknown,
   name: TranscriptContentField,
@@ -60,7 +46,6 @@ export function inlineBodyField(
 const invalidRange = (message: string): Error =>
   refuse('invalid_argument', message);
 
-/** UTF-16 when the text holds an unpaired surrogate, which UTF-8 cannot. */
 function bodyEncoding(text: string): 'utf8' | 'utf16le' {
   return /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(
     text,
@@ -80,11 +65,6 @@ const splitsPair = (bytes: Buffer, at: number): boolean =>
   bytes.readUInt16LE(at) >= 0xdc00 &&
   bytes.readUInt16LE(at) <= 0xdfff;
 
-/**
- * A byte range of an inline field in its stored encoding, ending on a
- * character boundary; `nextOffset` continues it. An offset inside a
- * character, or past the end, is refused.
- */
 export function inlineBodyRange(
   text: string,
   offset: number,
@@ -129,11 +109,6 @@ function notice(
   };
 }
 
-/**
- * One block as a bounded entry, as desktop's bounded projection makes it: a
- * readable field over the preview length is cut, and named in
- * `omittedFields`, to read in full with a `logical` content read.
- */
 function boundedEntry(
   block: unknown,
   ordinal: number,
@@ -167,7 +142,6 @@ function boundedEntry(
   return parsed.success ? parsed.data : notice(ordinal, 'tooLarge', type);
 }
 
-/** What a block cursor binds besides its position. */
 export interface BlocksCursorBinding {
   readonly chatId: string;
   readonly messageId: string;
@@ -204,10 +178,6 @@ const staleCursor = (): Error =>
     { code: 'core.chat.transcript.blocks.page.staleCursor' },
   );
 
-/**
- * The block ordinal `cursor` continues from. A cursor of another chat, row,
- * projection, or of the row before its blocks changed, is stale.
- */
 export function blocksCursorOrdinal(
   cursor: string,
   binding: BlocksCursorBinding,
@@ -251,7 +221,6 @@ function checkFirst({ binding, first }: BlocksPageInput): void {
     throw refuse('invalid_argument', 'The block ordinal is past the row end.');
 }
 
-/** A raw page: the row's blocks as the transcript row holds them. */
 export function rawBlocksPage(
   input: BlocksPageInput,
 ): CoreChatTranscriptRawBlocksPageResult {
@@ -270,11 +239,6 @@ export function rawBlocksPage(
   });
 }
 
-/**
- * A `bounded-v1` page within its byte budget, as desktop's bounded page
- * fits it: entries stop before the one that would overflow, and a first
- * block that alone overflows is a `tooLarge` notice.
- */
 export function boundedBlocksPage(
   input: BlocksPageInput,
 ): CoreChatTranscriptBoundedBlocksPageResult {
@@ -288,7 +252,6 @@ export function boundedBlocksPage(
     blockCount: binding.blocks.length,
     transcriptRevision: input.transcriptRevision,
   };
-  // Reserve the largest continuation, so an entry that fits leaves room for it.
   let bytes = Buffer.byteLength(
     JSON.stringify({
       ...page,

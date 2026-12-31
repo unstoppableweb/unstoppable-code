@@ -12,18 +12,9 @@ export const InstalledItemStatusSchema = z.enum([
 ]);
 export type InstalledItemStatus = z.infer<typeof InstalledItemStatusSchema>;
 
-/**
- * Why a marketplace plugin has no Uninstall. Hosts that can open the owning
- * marketplace offer that instead of this text.
- */
 export const INSTALLED_ITEM_MARKETPLACE_OWNED_REASON =
   'This plugin uses its marketplace source. Remove it through the marketplace instead.';
 
-/**
- * The uninstall error code for a copy an item's Add linked that the item's
- * uninstall could not remove (CAN-9832). The item itself is gone; the copy
- * stays installed as its own item.
- */
 export const INSTALLED_ITEM_COMPANION_NOT_REMOVED = 'companion_not_removed';
 
 export const InstalledItemRefSchema = z.discriminatedUnion('kind', [
@@ -52,17 +43,12 @@ export const InstalledItemRefSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('account-mcp'), connectionId: identity }).strict(),
 ]);
 export type InstalledItemRef = z.infer<typeof InstalledItemRefSchema>;
-export type DisableableInstalledItemRef = Exclude<
-  InstalledItemRef,
-  { kind: 'mcp-config' | 'account-mcp' }
->;
 
 export const InstalledItemTargetSchema = z.union([
   InstalledItemRefSchema,
   z.object({ kind: z.literal('mcp-server'), serverId: identity }).strict(),
 ]);
 export type InstalledItemTarget = z.infer<typeof InstalledItemTargetSchema>;
-// A device configuration cannot authorize deletion of its sibling configurations.
 export const InstalledItemUninstallTargetSchema = z.union([
   InstalledItemRefSchema.options[0],
   InstalledItemRefSchema.options[1],
@@ -82,11 +68,6 @@ export function normalizeInstalledItemRef(
     : ref;
 }
 
-/**
- * A selection ref spread into an installed-item ref may carry its selection
- * owner (CAN-6235). Which organization or person selected an item doesn't
- * change which installed item it is, so the key ignores it.
- */
 function withoutSelectionOwner(ref: InstalledItemRef): InstalledItemRef {
   if (!('owner' in ref)) return ref;
   switch (ref.kind) {
@@ -111,7 +92,6 @@ function withoutSelectionOwner(ref: InstalledItemRef): InstalledItemRef {
   }
 }
 
-/** Versioned JSON encoding: separators and percent characters are ordinary data. */
 export function installedItemKey(ref: InstalledItemRef): string {
   const value = normalizeInstalledItemRef(
     InstalledItemRefSchema.parse(withoutSelectionOwner(ref)),
@@ -198,7 +178,6 @@ export function aggregateInstalledItemStatus(
   return statuses.length ? 'disabled' : null;
 }
 
-/** Resolve aliases only when the catalog identifies exactly one marketplace. */
 export function canonicalInstalledItemRef(
   ref: InstalledItemRef,
   marketplaces: readonly {
@@ -282,10 +261,6 @@ export const InstalledItemSnapshotEntrySchema = z
       .object({ serverId: identity, configId: identity })
       .strict()
       .optional(),
-    /**
-     * A plugin listed in its marketplace under another name: that listing's
-     * name, from the link recorded when it was added (CAN-9996).
-     */
     listingName: identity.optional(),
     notices: z.array(InstalledItemNoticeSchema),
   })
@@ -334,11 +309,6 @@ export type SetInstalledItemStatusRequest = z.infer<
 export const UninstallInstalledItemRequestSchema = z
   .object({
     target: InstalledItemUninstallTargetSchema,
-    /**
-     * The linked copies the confirmation listed for a plugin's uninstall
-     * (CAN-9832). Main removes only these, and only while the item still
-     * links them; absent, every copy stays installed as its own item.
-     */
     companions: z.array(InstalledItemRefSchema.options[0]).max(16).optional(),
     context: InstalledItemStatusContextSchema.optional(),
     expectedWorkspaceRevision: z.number().int().nonnegative().optional(),
@@ -361,10 +331,6 @@ export const InstalledItemMutationResultSchema = z
           code: z.string(),
           message: z.string(),
           retryable: z.boolean(),
-          /**
-           * The host removed this device MCP server before a later cleanup
-           * step failed. Absent means the server's removal is unconfirmed.
-           */
           serverRemoved: z.literal(true).optional(),
         })
         .strict(),
@@ -375,7 +341,6 @@ export type InstalledItemMutationResult = z.infer<
   typeof InstalledItemMutationResultSchema
 >;
 
-/** Installed identities only. Catalog rows without an exact binding stay read-only. */
 export function installedItemTargetForEntry(
   ref: UnifiedEntryRef,
   snapshot: InstalledItemSnapshot,
@@ -442,7 +407,6 @@ export function installedItemTargetForEntry(
   };
 }
 
-/** Count server aggregates, not their individual configurations or selections. */
 export function summarizeInstalledMcpServers(snapshot: InstalledItemSnapshot): {
   installed: number;
   active: number;

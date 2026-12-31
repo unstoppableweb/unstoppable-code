@@ -21,34 +21,7 @@ import type { PipelinePackageSummary } from '@canopy/protocol/pipelines';
 import { Heading } from '@canopy/ui-shared/primitives/Heading';
 import { Divider, Surface } from '@canopy/ui-shared/primitives/Surface';
 
-/**
- * Secondary package review for the anonymous pipeline and automation share
- * pages. It follows the entity's own projection and uses a native disclosure
- * so the compact summary remains accessible without client state or
- * JavaScript.
- *
- * A `definition_only` share renders the incompleteness warning instead; the
- * page must never describe such a share as self-contained.
- *
- * The `pipeline-share-*` test ids are shared across both entities on purpose:
- * this is one component with one rendered shape, and cross-entity reuse of
- * the ids keeps the existing automation-free selectors stable.
- */
-
 interface CapabilityPackageSummarySectionProps {
-  /**
-   * Which capability owns this package. Drives exactly two things: the
-   * definition-only warning copy, and whether per-resource step attribution
-   * renders. Every automation resource binds to one synthetic
-   * `automation.action` step, so the attribution line would read "Used by
-   * automation.action" and tell the reader nothing. A skill binds to itself
-   * and has no steps at all.
-   *
-   * A skill page lists what the skill requires above its body for every
-   * share, including ones published before packages existed, so this section
-   * leaves the setup requirements to it rather than listing them twice. A
-   * collection page does the same: its contents list names what to set up.
-   */
   entity:
     | 'pipeline'
     | 'automation'
@@ -95,9 +68,6 @@ export function CapabilityPackageSummarySection({
   const showStepAttribution = entity === 'pipeline';
   const showSetupRequirements = entity !== 'skill' && entity !== 'collection';
   if (distributionMode !== 'package' || !summary) {
-    // A skill with nothing packaged is complete: SKILL.md is the whole share.
-    // So is a collection, which is a list of references. Only a pipeline or
-    // automation is missing something without its package.
     if (entity === 'skill' || entity === 'collection') return <></>;
     return (
       <div className="pt-6 empty:hidden">

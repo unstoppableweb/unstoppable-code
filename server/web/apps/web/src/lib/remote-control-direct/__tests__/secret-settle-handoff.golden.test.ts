@@ -12,13 +12,6 @@ import {
 import type { DirectPort, TabMessage } from '../protocol';
 import { createWorkerOwnerHost } from '../worker-owner-host';
 
-// Golden (U7): a paired browser's answer to a secret form leaves its tab only
-// toward the connection owner in the same context. In leader-tab mode the
-// leader hands it to its owner in memory; a follower tab, whose messages
-// cross the account's BroadcastChannel that every same-origin tab reads,
-// refuses before anything leaves it. The answer is sent once and never
-// resent, even when no owner answers.
-
 const CANARY = 'canary-5d1e7c3b-follower';
 const DEVICE = 'A'.repeat(22);
 const REQUEST = '5b1f0f2e-4d8a-4c1e-9b3a-2f6d7e8c9a01';
@@ -29,7 +22,6 @@ const PROVIDE = {
   useHeld: [],
 };
 
-/** Same-origin BroadcastChannels: every message, as any tab would read it. */
 function channelHub(): {
   open: (name: string) => BroadcastChannelLike;
   seen: unknown[];
@@ -62,7 +54,6 @@ function channelHub(): {
   };
 }
 
-/** The first tab to ask holds the lock until it closes; later tabs wait. */
 function singleLock(): LockManagerLike {
   let held = false;
   return {
@@ -74,7 +65,6 @@ function singleLock(): LockManagerLike {
   };
 }
 
-/** An owner that records what tabs hand it and never answers. */
 function recordingOwner(received: TabMessage[]): DirectOwnerHost {
   return {
     connect(port: DirectPort) {
@@ -85,11 +75,6 @@ function recordingOwner(received: TabMessage[]): DirectOwnerHost {
   };
 }
 
-/**
- * An owner that answers `attach`, advertising core calls or not (an owner
- * from a build before them never does), records the rest, and answers nothing
- * else.
- */
 function attachingOwner(
   received: TabMessage[],
   coreCalls: boolean,
@@ -142,7 +127,6 @@ describe('paired secret answer handoff (U7)', () => {
     expect(client.sendsSecretsPrivately()).toBe(true);
     const answer = client.settleSecretRequest(DEVICE, PROVIDE);
     expect(settles(ownerSaw)).toHaveLength(1);
-    // No owner answers: the wait ends on its own and nothing is resent.
     jest.advanceTimersByTime(DIRECT_SECRET_SETTLE_TIMEOUT_MS + 1);
     await expect(answer).rejects.toThrow();
     expect(settles(ownerSaw)).toHaveLength(1);
@@ -218,8 +202,6 @@ describe('paired secret answer handoff (U7)', () => {
           : undefined,
       )
       .find((value) => typeof value === 'string');
-    // Anything on the account's channel, a follower tab or a forger, posts
-    // a settle to the leader's owner.
     const attacker = hub.open('canopy-remote-control:account-1');
     const replies: unknown[] = [];
     attacker.addEventListener('message', (event) => {
@@ -258,10 +240,6 @@ describe('paired secret answer handoff (U7)', () => {
   });
 });
 
-// CAN-8398 4b-1: in leader-tab mode a tab can meet an owner from an older
-// build, which drops a core message it doesn't know. The tab asks an owner for
-// a core listing only when the owner's `attached` advertised core calls, so it
-// never waits on one that won't answer; otherwise it keeps today's channel.
 describe('core calls across owner builds (CAN-8398 4b-1)', () => {
   const coreListings = (received: readonly TabMessage[]): TabMessage[] =>
     received.filter((message) => message.type === 'core-lists');
@@ -288,7 +266,6 @@ describe('core calls across owner builds (CAN-8398 4b-1)', () => {
     const lists = client
       .core(DEVICE)
       .lists('worker.filesystem.directory.list', 1);
-    // Closing the tab rejects a call its owner never answered.
     lists.catch(() => undefined);
     return {
       received,

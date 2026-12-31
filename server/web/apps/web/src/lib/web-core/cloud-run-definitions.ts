@@ -1,23 +1,3 @@
-// ---------------------------------------------------------------------------
-// Cloud run definitions (CAN-6169, plan CP-18): `core.pipeline.definition.get`
-// with a run owner, as the web core answers it for a cloud run.
-//
-// As on desktop (`run-definition-admission.ts`), naming an owner reads the
-// definition as that owner may use it: the source's current owner goes
-// through the owner policy, so a definition the run owner may not use is
-// refused rather than returned. The run service reads this way at start and
-// again on every replay, which is how an owner change blocks a resume, retry
-// or rerun (CAN-3568).
-//
-// The web core serves the sources it stores: shared definitions
-// (`shared:<serverId>:<remoteId>`) and curated ones (`curated:<key>`).
-// Bundled definitions ship only with the desktop, so they are
-// `capability_unavailable`. A project definition (`project--<path>`) lives
-// in a project's repository: the run service reads it from the checkout a
-// folder or worktree run starts from (`projectRunDefinition`, CAN-6672),
-// never through this read.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
@@ -49,26 +29,21 @@ import {
   type CloudRunAccount,
 } from '@/lib/web-core/cloud-run-owner-policy';
 
-/** The server id shared definitions name for this cloud, as desktop names it. */
 const CLOUD_SERVER_ID = 'canopy-cloud';
 const CURATED_PREFIX = 'curated:';
 
-/** A stored definition as its source holds it now. */
 export interface CloudRunDefinitionRow {
   readonly rawPipeline: string;
   readonly name: string;
   readonly description: string;
   readonly icon: string;
   readonly owner: ResourceOwner;
-  /** Whether the reading account may see it at all. */
   readonly readable: boolean;
-  /** The package it runs with; null for a definition-only workflow. */
   readonly packageDigest: string | null;
   readonly createdAt: Date;
   readonly updatedAt: Date;
 }
 
-/** The stores a cloud run reads definitions from. */
 export interface CloudRunDefinitionSources {
   shared(
     remoteId: string,
@@ -77,13 +52,11 @@ export interface CloudRunDefinitionSources {
   curated(brandId: string, key: string): Promise<CloudRunDefinitionRow | null>;
 }
 
-/** `core.pipeline.definition.get`'s result, with the package it pins. */
 export interface CloudRunDefinitionRead {
   readonly definition: PipelineDefinition;
   readonly packageDigest: string | null;
 }
 
-/** Who reads a definition, and under which brand's curated catalog. */
 export interface CloudRunDefinitionReader {
   readonly account: CloudRunAccount;
   readonly brandId: string;
@@ -101,7 +74,6 @@ const NOT_FOUND = (): Error =>
 
 const NormalizedSchema = z.record(z.string(), z.unknown());
 
-/** The document's diagnostics and normalized form, as definition reads report them. */
 function analyze(
   raw: string,
 ): Pick<
@@ -153,22 +125,12 @@ function analyze(
   }
 }
 
-/**
- * The execution scopes a document declares, exactly as a definition read
- * reports them; none when it doesn't parse or validate. For rows saved before their scopes were
- * stored (CAN-6341).
- */
 export function documentExecutionScopes(
   raw: string,
 ): PipelineDefinition['executionScopes'] {
   return analyze(raw).executionScopes;
 }
 
-/**
- * A document's diagnostics, normalized form, triggers and scopes, as every
- * definition read reports them; for sources defined beside this module,
- * such as workflow snapshots (CAN-6914).
- */
 export function analyzeCloudRunDefinitionDocument(
   raw: string,
 ): Pick<
@@ -178,7 +140,6 @@ export function analyzeCloudRunDefinitionDocument(
   return analyze(raw);
 }
 
-/** The definition's owner as a serialized context; null for a SYSTEM one. */
 export function definitionOwnerField(owner: ResourceOwner): string | null {
   switch (owner.type) {
     case 'system':
@@ -192,18 +153,8 @@ export function definitionOwnerField(owner: ResourceOwner): string | null {
   }
 }
 
-/**
- * A project workflow's id: its YAML file's path inside the project's
- * pipelines folder (`<config folder>/pipelines`), as desktop discovers it.
- */
 export const PROJECT_DEFINITION_PREFIX = 'project--';
 
-/**
- * The YAML path, inside the pipelines folder, that a project definition id
- * names, or null when it names none: one of desktop's discovered pipeline
- * files, never a path that leaves that folder (`validation.ts` checks the
- * same).
- */
 export function projectDefinitionPath(definitionId: string): string | null {
   if (!definitionId.startsWith(PROJECT_DEFINITION_PREFIX)) return null;
   const path = definitionId.slice(PROJECT_DEFINITION_PREFIX.length);
@@ -223,10 +174,6 @@ export function projectDefinitionPath(definitionId: string): string | null {
     : path;
 }
 
-/**
- * A project workflow as a run reads it (CAN-6672): its document as the
- * pinned commit holds it, owned by the project's owner.
- */
 export function projectRunDefinition(
   definitionId: string,
   document: string,
@@ -282,7 +229,6 @@ function toDefinition(
   };
 }
 
-/** A failed source read: transient, so a replay stays resumable (CAN-3568). */
 async function readSource(
   read: () => Promise<CloudRunDefinitionRow | null>,
 ): Promise<CloudRunDefinitionRow | null> {
@@ -297,7 +243,6 @@ async function readSource(
   }
 }
 
-/** The stored definition the id names, as the reading account may see it. */
 async function readDefinitionRow(
   sources: CloudRunDefinitionSources,
   definitionId: string,
@@ -329,11 +274,6 @@ async function readDefinitionRow(
   return { source, row };
 }
 
-/**
- * `core.pipeline.definition.get` for the reading account, with no run owner
- * (CAN-6341): what a client shows before it starts a run, such as the inputs
- * a workflow declares. Whether it can run for an owner is the start's check.
- */
 export function createCloudDefinitionRead(
   sources: CloudRunDefinitionSources,
 ): (
@@ -350,11 +290,6 @@ export function createCloudDefinitionRead(
   };
 }
 
-/**
- * `core.pipeline.definition.get` for a run owner over `sources`. Refuses
- * with the protocol's definition codes; an owner policy denial is
- * `core.pipeline.contextMismatch` with the desktop reason in `details`.
- */
 export function createCloudRunDefinitionGet(
   sources: CloudRunDefinitionSources,
 ): CloudRunDefinitionGet {
@@ -381,8 +316,6 @@ export function createCloudRunDefinitionGet(
           details: { reason: decision.reason },
         },
       );
-    // Typed, so every surface reads it as this refusal and shows its words,
-    // never as a start that may have been recorded (CAN-7470).
     if (
       row.packageDigest !== null &&
       !isPipelinePackageDigest(row.packageDigest)
@@ -401,11 +334,6 @@ const PACKAGE_SELECT = {
   select: { package: { select: { digest: true } } },
 } as const;
 
-/**
- * The web core's own stores. A shared definition is readable as its access
- * rules read it (`canReadPipeline`): its owner, a member of its team, or a
- * member of its organization.
- */
 export const PRISMA_CLOUD_RUN_DEFINITION_SOURCES: CloudRunDefinitionSources = {
   async shared(remoteId, account) {
     if (!isUuid(remoteId)) return null;
@@ -505,7 +433,6 @@ export const PRISMA_CLOUD_RUN_DEFINITION_SOURCES: CloudRunDefinitionSources = {
       name: row.name,
       description: row.shortDescription,
       icon: row.icon,
-      // Curated workflows replay as SYSTEM on desktop too (CAN-3568).
       owner: { type: 'system' },
       readable: true,
       packageDigest: row.packageLink?.package.digest ?? null,

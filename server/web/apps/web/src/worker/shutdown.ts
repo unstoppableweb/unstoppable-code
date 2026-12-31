@@ -15,7 +15,6 @@ export interface WorkerShutdownOptions {
   cleanupMs: number;
   watchdogMs?: number;
   stopAccepting(): void;
-  /** Budget abort is synchronous, before the timeout event (e.g. for abandon). */
   drain(budget: AbortSignal): Task | Task[];
   inFlight(): Record<string, unknown>;
   cleanup: Record<string, () => void | Promise<void>>;
@@ -37,7 +36,6 @@ export function readDurationMs(
   return Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }
 
-/** Owns shutdown independently of the worker loop; no SDK acquisition here. */
 export function createWorkerShutdown(options: WorkerShutdownOptions) {
   const controller = new AbortController();
   const now = options.now ?? (() => performance.now());
@@ -81,16 +79,12 @@ export function createWorkerShutdown(options: WorkerShutdownOptions) {
         options.activeResources ?? (() => process.getActiveResourcesInfo())
       )(),
     };
-    // Synchronous fallback guarantees the last event survives immediate exit,
-    // even when the configured logger buffers asynchronous writes.
     try {
       writeSync(
         2,
         `${JSON.stringify({ event: `${options.eventPrefix}.forced`, ...data })}\n`,
       );
-    } catch {
-      /* stderr may already be closed */
-    }
+    } catch {}
     exit(2);
   };
   async function bounded(
@@ -152,7 +146,6 @@ export function createWorkerShutdown(options: WorkerShutdownOptions) {
         started + options.drainMs + options.cleanupMs + watchdogMs - now(),
       ),
     );
-    // Defer callbacks until the shared promise is assigned, including reentry.
     promise = Promise.resolve().then(async () => {
       phase = 'drain';
       emit('drain.started');
@@ -190,8 +183,6 @@ export function createWorkerShutdown(options: WorkerShutdownOptions) {
       setExitCode(code);
       completed = true;
       phase = 'exit';
-      // `code` is redacted by shared backend logging; retain the contract key
-      // and expose the numeric process outcome under a nonsensitive key.
       emit('exit', { code, exitCode: code });
       clearTimeout(hardTimer);
       const finalTimer = timer(
@@ -228,18 +219,12 @@ export function createWorkerShutdown(options: WorkerShutdownOptions) {
 }
 
 export interface WorkerProcessHandlerOptions {
-  /** Delay before exiting so buffered log writes can flush. */
   flushMs?: number;
   exit?: (code: number) => void;
   setExitCode?: (code: number) => void;
   target?: Pick<NodeJS.Process, 'on'>;
 }
 
-/**
- * Logs an unhandled rejection or uncaught exception once, with message-free metadata
- * containing its name, code and stack frames, then exits
- * non-zero. Without this a crashing pod leaves only Node's stderr line.
- */
 export function installWorkerProcessHandlers(
   log: Pick<Logger, 'error'>,
   options: WorkerProcessHandlerOptions = {},
@@ -258,12 +243,8 @@ export function installWorkerProcessHandlers(
     handled = true;
     setExitCode(1);
     try {
-      // The top-level `stack` frames are intentional (frames only, no message
-      // text); see `safeErrorMeta`. Match this event by prefix or substring.
       log.error(message, safeErrorMeta(error));
-    } catch {
-      /* logging must not mask the exit */
-    }
+    } catch {}
     setTimeout(() => exit(1), flushMs);
   };
   target.on('unhandledRejection', onFatal('Unhandled promise rejection'));

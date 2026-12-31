@@ -1,12 +1,3 @@
-/**
- * The thinking level wire clamp is a contract with Agentic Core (CAN-6855).
- * The clients clamp a level they send, and Core clamps a level a turn
- * inherits, so a turn runs the same level whichever side clamped it. Both
- * sides are pinned to one case table, kept as two identical copies: this
- * one and Core's (libs/workflow-contracts/fixtures/thinking-effort-clamp-cases.json).
- * The digest below is the same in both repositories' tests, so a change to
- * either copy fails here until both copies and both digests move together.
- */
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -31,7 +22,6 @@ const raw = readFileSync(
 );
 const table = JSON.parse(raw) as { cases: ClampCase[] };
 
-/** The clients send no level for a model that declares none. */
 function clampForWire(
   level: CoreThinkingLevel,
   declaredLevels: readonly string[],

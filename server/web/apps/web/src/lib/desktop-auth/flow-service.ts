@@ -1,44 +1,3 @@
-// In-app desktop sign-in through an identity provider (CAN-10018).
-//
-// The desktop shows its own account screen, and the person picks a provider
-// there. The browser then shows only the identity provider's pages, never a
-// Canopy login picker or a "connect this desktop" confirmation. The legacy
-// `/desktop-auth` consent flow stays in place for older desktops and as the
-// fallback for servers without this capability.
-//
-// Authorization boundary
-// ----------------------
-// Removing the consent page must not let an arbitrary browser link authorize a
-// desktop, so each attempt is bound at every hop:
-//
-// 1. Create (desktop -> server, direct HTTPS). The desktop that holds the PKCE
-//    verifier registers the S256 challenge, its exact loopback callback, its
-//    `state`, the provider, and (if it is a guest) its single-use guest-link
-//    ticket. The server returns a single-use start code. No browser is
-//    involved, so a web page cannot create or alter a flow's bindings.
-// 2. Start (browser). The start code is consumed atomically, so a forwarded
-//    or replayed start link fails. The server sets a per-flow, httpOnly,
-//    SameSite=Lax nonce cookie and starts Better Auth's provider redirect from
-//    this same browser, so Better Auth's state cookie lands in the browser
-//    that will receive the callback.
-// 3. Provider. Google is asked to show its account chooser. Better Auth
-//    enforces its own state, account-linking, sign-up and policy rules.
-// 4. Complete (browser). The nonce cookie must match, proving this is the
-//    browser that ran start. The session must have been created after start,
-//    by this provider, so an existing browser session can never authorize the
-//    desktop silently. Account status and the two-factor gate are enforced.
-//    Only then is an ordinary desktop authorization code minted, and it goes
-//    only to the loopback callback registered in step 1.
-// 5. Exchange (desktop -> server). Unchanged: the code is redeemable once,
-//    only with the desktop-held PKCE verifier, before it expires.
-//
-// What this does not prove: like every loopback OAuth client (RFC 8252), it
-// cannot authenticate the desktop binary itself. Another local process that
-// can bind the loopback port still lacks the verifier. A person tricked into
-// opening someone else's start link authenticates as themselves, and the code
-// is delivered to their own machine's loopback, where the attacker's verifier
-// is absent, so the attacker learns nothing and no guest merge runs.
-
 import 'server-only';
 
 import { safeErrorMeta } from '@canopy/backend-logging';
@@ -74,23 +33,11 @@ import { consumeDesktopAuthRateLimit } from './rate-limit';
 import { isDesktopSignInProviderOffered } from './sign-in-options';
 import { oauthStateVerificationIdentifier } from '@/lib/oauth-state-identifier';
 
-/**
- * The whole browser leg must finish within this window. Better Auth's own
- * database state lives about five minutes, so this is never the binding limit
- * for an ordinary provider sign-in; it bounds an attempt someone abandons.
- */
 export const DESKTOP_AUTH_FLOW_TTL_MS = 10 * 60 * 1000;
-/** A second-factor challenge gives time to open an authenticator. */
 export const DESKTOP_AUTH_TWO_FACTOR_TTL_MS = 5 * 60 * 1000;
 
 export const DESKTOP_AUTH_FLOWS_PATH = '/api/v1/desktop-auth/flows';
 const NONCE_COOKIE_PREFIX = 'desktop_auth_nonce';
-/**
- * Clock allowance between the start row's timestamp and Better Auth's session
- * row. Start and the provider callback may run on different instances, so
- * this absorbs clock skew between them. Defense in depth only: the callback
- * binding below already proves the session came from this flow's callback.
- */
 const SESSION_FRESHNESS_SKEW_MS = 30_000;
 
 const MAX_STATE_LENGTH = 512;
@@ -129,12 +76,6 @@ type FlowOutcome =
   | 'completion_race'
   | 'provider_error';
 
-/**
- * One privacy-safe line per transition, enough to measure completion and
- * abandonment. Never logs the start code, nonce, state, code, challenge,
- * session, guest ticket, or any account detail; `browserLegMs` and the
- * provider id are the only measurements.
- */
 function recordFlowOutcome(
   outcome: FlowOutcome,
   meta: {
@@ -186,10 +127,6 @@ function requireString(value: unknown, maxLength: number): string {
 const REAP_INTERVAL_MS = 60 * 1000;
 let lastReapAt = 0;
 
-/**
- * Opportunistic, bounded cleanup; never blocks a sign-in. At most once a
- * minute per instance, so an unauthenticated create is not a delete each time.
- */
 async function reapExpiredFlows(): Promise<void> {
   const now = Date.now();
   if (now - lastReapAt < REAP_INTERVAL_MS) return;
@@ -198,9 +135,7 @@ async function reapExpiredFlows(): Promise<void> {
     await prisma.desktopAuthFlow.deleteMany({
       where: { expiresAt: { lt: new Date() } },
     });
-  } catch {
-    // Best effort.
-  }
+  } catch {}
 }
 
 export interface CreateDesktopAuthFlowInput {
@@ -217,20 +152,11 @@ export interface CreateDesktopAuthFlowInput {
 }
 
 export interface CreatedDesktopAuthFlow {
-  /** Browser URL that starts this attempt. Single use. */
   startUrl: string;
-  /** Bearer for cancelling, presented together with the PKCE verifier. */
   flowId: string;
   expiresAt: string;
 }
 
-/**
- * Step 1: the desktop registers an attempt. The guest-link ticket is consumed
- * here (it is single use and only ever presented by the desktop over HTTPS);
- * the resolved guest rides the flow to the minted code, so the merge still
- * happens only at token exchange. A rejected ticket fails open, as on the
- * legacy path: sign-in proceeds without a merge.
- */
 export async function createDesktopAuthFlow(
   request: Request,
   input: CreateDesktopAuthFlowInput,
@@ -264,7 +190,6 @@ export async function createDesktopAuthFlow(
   const clientName = requireString(input.clientName, MAX_CLIENT_NAME_LENGTH);
   const guestLinkTicket = normalizeOptional(input.guestLinkTicket, 512);
 
-  // Not awaited: cleanup never delays a sign-in, and it handles its errors.
   void reapExpiredFlows();
 
   const startCode = generateFlowSecret();
@@ -312,11 +237,6 @@ export async function createDesktopAuthFlow(
   };
 }
 
-/**
- * The desktop abandons an attempt (cancel, retry, timeout). Requires the PKCE
- * verifier as well as the flow id, so only the creating desktop can cancel.
- * Idempotent, and silent about whether anything matched.
- */
 export async function cancelDesktopAuthFlow(
   request: Pick<Request, 'headers'>,
   input: {
@@ -344,14 +264,10 @@ export async function cancelDesktopAuthFlow(
   ) {
     return;
   }
-  // An unfinished browser leg, or a second factor still waiting: both end
-  // here, and a waiting factor's stored session token is dropped at once.
   if (flow.cancelledAt || (flow.completedAt && !flow.challengeCodeHash)) {
     return;
   }
   const cancelled = await prisma.desktopAuthFlow.updateMany({
-    // Re-checked in the write: a completion or verify that wins the race
-    // leaves the flow as it finished.
     where: {
       id: flow.id,
       cancelledAt: null,
@@ -368,12 +284,7 @@ export async function cancelDesktopAuthFlow(
   }
 }
 
-// ---------------------------------------------------------------------------
-// Browser leg
-// ---------------------------------------------------------------------------
-
 export function desktopAuthNonceCookieName(startCode: string): string {
-  // Domain separated from the row's `startCodeHash` key.
   return `${NONCE_COOKIE_PREFIX}_${hashFlowSecret(`nonce-cookie:${startCode}`).slice(0, 16)}`;
 }
 
@@ -414,11 +325,6 @@ const NO_STORE_HEADERS = {
   'Referrer-Policy': 'no-referrer',
 };
 
-/**
- * A plain page for a request this server cannot bind to a desktop attempt. It
- * deliberately does not redirect to any loopback callback: an unbound request
- * must not be able to end, or speak for, a desktop's sign-in.
- */
 function unboundPage(title: string, body: string): Response {
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title><style>body{font-family:system-ui,-apple-system,sans-serif;max-width:32rem;margin:15vh auto;padding:0 1.5rem;line-height:1.5;color:#1f2328;background:#fff}@media (prefers-color-scheme:dark){body{color:#e6edf3;background:#0d1117}}h1{font-size:1.25rem;margin:0 0 .5rem}p{margin:0}</style></head><body><h1>${title}</h1><p>${body}</p></body></html>`;
   return new Response(html, {
@@ -444,8 +350,6 @@ function loopbackRedirect(
     | { error: DesktopSignInErrorCode },
   setCookies: string[] = [],
 ): Response {
-  // The redirect target is the loopback URI the desktop registered over
-  // HTTPS at create, validated then and never taken from this request.
   const target = new URL(flow.redirectUri);
   target.searchParams.set('state', decryptFlowCredential(flow.state));
   if ('code' in result) {
@@ -471,16 +375,6 @@ function isHttpsUrl(value: string): boolean {
   }
 }
 
-/**
- * Every provider must show at least one screen of its own (CAN-10018). With
- * no Canopy confirmation page, an existing provider session would otherwise
- * let a start link complete with no click at all, so a process that
- * registered its own flow could sign in as whoever uses this browser.
- * Google and GitHub show their account chooser; single sign-on asks the
- * identity provider to authenticate again (OIDC `prompt=login`, which every
- * conforming provider honors, where `select_account` is often ignored).
- * Merged rather than replaced, so a configured `consent` survives.
- */
 const REQUIRED_PROMPT: Record<DesktopSignInProviderId, string> = {
   google: 'select_account',
   github: 'select_account',
@@ -514,7 +408,6 @@ function flowCallbackUrl(
   return url.toString();
 }
 
-/** Step 2: the browser opens the start link the desktop received. */
 export async function resolveDesktopAuthFlowStart(
   request: Request,
 ): Promise<Response> {
@@ -542,8 +435,6 @@ export async function resolveDesktopAuthFlowStart(
   }
 
   const browserNonce = generateFlowSecret();
-  // Single use: a second open of the same link (forwarded, replayed, or
-  // reloaded) loses this race and gets the unbound page.
   const claimed = await prisma.desktopAuthFlow.updateMany({
     where: {
       id: flow.id,
@@ -561,9 +452,6 @@ export async function resolveDesktopAuthFlowStart(
     });
     return unboundPage(LINK_UNUSABLE_TITLE, LINK_UNUSABLE_BODY);
   }
-  // From here this browser holds the flow's only claim, so the failures below
-  // can report to the desktop: no other request can reach them, and the flow
-  // is spent either way. Before the claim, every refusal is the unbound page.
   if (!isDesktopSignInProviderId(flow.provider)) {
     return loopbackRedirect(flow, { error: 'provider_unavailable' });
   }
@@ -585,8 +473,6 @@ export async function resolveDesktopAuthFlowStart(
 
   let response: Response;
   try {
-    // Ambient cookies are not forwarded: the provider redirect must not be
-    // shaped by whatever session this browser already holds.
     response = await authForRequest(request.headers).api.signInSocial({
       body: {
         provider,
@@ -622,8 +508,6 @@ export async function resolveDesktopAuthFlowStart(
     return loopbackRedirect(flow, { error: 'provider_error' });
   }
 
-  // Remember which provider round trip belongs to this flow, so completion
-  // can require the session that exact callback creates.
   const providerState = new URL(target).searchParams.get('state');
   if (!providerState) {
     recordDesktopOAuthRequestDiagnostic(
@@ -641,8 +525,6 @@ export async function resolveDesktopAuthFlowStart(
       where: { id: flow.id, providerStateHash: null },
       data: { providerStateHash: hashFlowSecret(providerState) },
     });
-    // Without the state this flow can never bind a session; report it now
-    // rather than send the person through the provider for nothing.
     if (recorded.count !== 1) throw new Error('provider state not recorded');
   } catch (error) {
     recordDesktopOAuthRequestDiagnostic(
@@ -676,10 +558,6 @@ type LoadedFlow = NonNullable<
   Awaited<ReturnType<typeof prisma.desktopAuthFlow.findUnique>>
 >;
 
-/**
- * Loads the flow named in the request and proves this browser ran its start.
- * Returns `null` (with the unbound page to answer) when it cannot.
- */
 async function loadBoundFlow(
   request: Request,
 ): Promise<
@@ -703,8 +581,6 @@ async function loadBoundFlow(
       response: unboundPage(LINK_UNUSABLE_TITLE, LINK_UNUSABLE_BODY),
     };
   }
-  // Checked before anything else and without consuming the flow, so a stray
-  // or forged request can neither burn nor end a legitimate attempt.
   const nonce = readCookieValue(request, desktopAuthNonceCookieName(startCode));
   if (!nonce) {
     recordFlowOutcome('nonce_missing', {
@@ -732,7 +608,6 @@ async function loadBoundFlow(
   return { kind: 'bound', flow, startCode };
 }
 
-/** Marks a bound flow finished without a code, then reports to the desktop. */
 async function failBoundFlow(
   request: Request,
   flow: LoadedFlow,
@@ -757,7 +632,6 @@ async function failBoundFlow(
   ]);
 }
 
-/** Step 4: Better Auth returns here after the provider callback. */
 export async function resolveDesktopAuthFlowComplete(
   request: Request,
 ): Promise<Response> {
@@ -766,8 +640,6 @@ export async function resolveDesktopAuthFlowComplete(
   const { flow, startCode } = bound;
   const now = new Date();
 
-  // From here this is provably the browser that started the attempt, so a
-  // terminal problem is reported to the desktop instead of a web page.
   if (flow.completedAt || flow.cancelledAt || !flow.startedAt) {
     recordFlowOutcome('flow_used', {
       provider: flow.provider,
@@ -801,9 +673,6 @@ export async function resolveDesktopAuthFlowComplete(
       'invalid_flow',
     );
   }
-  // The session must come from this attempt's provider callback. A session
-  // that predates start belongs to an earlier browser sign-in, and reusing it
-  // would authorize the desktop with no provider authentication at all.
   if (
     session.session.createdAt.getTime() <
     flow.startedAt.getTime() - SESSION_FRESHNESS_SKEW_MS
@@ -816,10 +685,6 @@ export async function resolveDesktopAuthFlowComplete(
       'invalid_flow',
     );
   }
-  // ...and it must be the session this flow's own provider callback created
-  // (desktop-auth/callback-binding-plugin.ts). A fresh session from anywhere
-  // else in this browser, such as another tab's sign-in or a one-time auth
-  // link, is refused, so no session can be swapped into this sign-in.
   if (!flow.sessionId || String(session.session.id) !== flow.sessionId) {
     return failBoundFlow(
       request,
@@ -829,8 +694,6 @@ export async function resolveDesktopAuthFlowComplete(
       'invalid_flow',
     );
   }
-  // getFreshSessionUser returns null for a service account, so a service
-  // account's session ends here as well as a missing user.
   const user = await getFreshSessionUser(request, { disableCookieCache: true });
   if (!user || user.id !== Number(session.user.id)) {
     return failBoundFlow(
@@ -851,9 +714,6 @@ export async function resolveDesktopAuthFlowComplete(
       user.id,
     );
   }
-  // The authenticated identity must belong to the provider this attempt
-  // started. Better Auth links accounts by its own trusted-provider rules;
-  // this only refuses a session that came from somewhere else.
   const linked = await prisma.account.findFirst({
     where: { userId: user.id, providerId: flow.provider },
     select: { id: true },
@@ -890,9 +750,6 @@ export async function resolveDesktopAuthFlowComplete(
   }
 
   if (!hasSatisfiedTwoFactorGate({ requestOrHeaders: request, user })) {
-    // The second factor is entered in the desktop. The session token waits,
-    // encrypted, behind a single-use challenge that only the PKCE verifier
-    // holder can redeem; the browser is told nothing more.
     const token = session.session.token;
     const challenge = generateFlowSecret();
     const issued = await prisma.desktopAuthFlow.updateMany({
@@ -928,8 +785,6 @@ export async function resolveDesktopAuthFlowComplete(
     ]);
   }
 
-  // Claim the flow and mint the code in one transaction: exactly one
-  // completion can ever produce a code, and a failed mint leaves no claim.
   const code = await prisma.$transaction(async (tx) => {
     const claimed = await tx.desktopAuthFlow.updateMany({
       where: {
@@ -973,7 +828,6 @@ export async function resolveDesktopAuthFlowComplete(
   ]);
 }
 
-/** Provider error and cancellation codes are short slugs; nothing else passes. */
 function classifyProviderError(value: string | null): {
   logged: string;
   reported: DesktopSignInErrorCode;
@@ -987,26 +841,18 @@ function classifyProviderError(value: string | null): {
   return { logged, reported: 'provider_error' };
 }
 
-/**
- * Step 3, failure branch: Better Auth sends the browser here when the provider
- * callback fails (the person backed out, sign-up is closed, a policy hook
- * refused). Only a bound browser reaches the desktop.
- */
 export async function resolveDesktopAuthFlowError(
   request: Request,
 ): Promise<Response> {
   const bound = await loadBoundFlow(request);
   if (bound.kind === 'unbound') return bound.response;
   const { flow, startCode } = bound;
-  // Better Auth may append its own `error` to the URL; any closed-sign-up
-  // value anywhere wins, everything else collapses to a short slug.
   const errors = new URL(request.url).searchParams.getAll('error');
   const classified = errors.some(
     (value) => classifyProviderError(value).reported === 'signup_closed',
   )
     ? { logged: 'SIGN_UP_CLOSED', reported: 'signup_closed' as const }
     : classifyProviderError(errors.at(-1) ?? null);
-  // A cancelled or finished flow is reported as expired, as on completion.
   const burned = await prisma.desktopAuthFlow.updateMany({
     where: { id: flow.id, completedAt: null, cancelledAt: null },
     data: { completedAt: new Date() },
@@ -1023,14 +869,6 @@ export async function resolveDesktopAuthFlowError(
   );
 }
 
-/**
- * Generic OAuth providers (single sign-on) report errors on Better Auth's
- * `/oauth2/callback/<id>` before Better Auth parses its state, so the catch-
- * all auth route recovers this flow's own error callback from Better Auth's
- * stored state. Accepts only this server's desktop error path with a `flow`
- * parameter and nothing else; the desktop error handler then re-checks the
- * browser nonce before telling any desktop anything.
- */
 export async function resolveDesktopProviderErrorCallback(
   requestUrl: URL,
 ): Promise<string | null> {

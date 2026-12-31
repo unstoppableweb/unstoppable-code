@@ -1,24 +1,3 @@
-// ---------------------------------------------------------------------------
-// The Slack work-tracking waker (slack work tracking). A tracked reply row
-// parks between updates: its job is acked and nothing redelivers it. Every
-// 15 seconds the waker stamps up to 25 due rows on the database clock and
-// publishes a reply job for each:
-//
-// - a wake was requested since the last wake (the desktop's push through
-//   `POST /api/v1/slack/thread-updates`, a ✋ stop, or a newer tracked row in
-//   the tab); or
-// - nothing happened for `SLACK_TRACKING_BACKSTOP_MS` (a lost push, the
-//   72-hour limit).
-//
-// It runs in the Slack worker, the only deployment that can publish to the
-// reply topic; web pods only write the request column. A failed publish
-// clears its stamp so the next tick retries; a crash between the stamp and
-// the publish is covered by the backstop. A duplicate job is harmless: the
-// claim lease makes the second copy nack, and it reruns after the first.
-//
-// Never-exit rule: every tick catches and logs. Logs carry counts only.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import type { PublishResult } from '@canopy/pubsub';
 import { SLACK_TRACKING_BACKSTOP_MS } from './reply';
@@ -28,9 +7,7 @@ import {
 } from './reply-publisher';
 import type { SlackTrackingWakeStore } from './reply-store';
 
-/** How often the waker looks for due rows. */
 export const SLACK_TRACKING_WAKE_INTERVAL_MS = 15_000;
-/** Rows one tick wakes at most. */
 export const SLACK_TRACKING_WAKE_BATCH = 25;
 
 export interface SlackTrackingWakerDeps {
@@ -45,11 +22,8 @@ export interface SlackTrackingWakerDeps {
 
 export interface SlackTrackingWaker {
   start(): void;
-  /** Stops the timer; a tick in flight finishes (see `inFlight`). */
   stop(): void;
-  /** The tick in flight, for the shutdown drain. */
   inFlight(): Promise<void> | undefined;
-  /** One tick, for tests and the first run. */
   tick(): Promise<void>;
 }
 
@@ -91,7 +65,6 @@ export function createSlackTrackingWaker(
         try {
           await store.clearWake(wake.id, wake.stamp);
         } catch {
-          // The backstop retries it; counted so a stuck row can be traced.
           clearFailed += 1;
         }
       }

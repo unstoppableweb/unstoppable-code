@@ -2,7 +2,7 @@
 title: 'Connect other tools with webhooks'
 description: 'Let Shortcuts, n8n, Zapier, Home Assistant, CI, or a script message Orchestrator on your computer or run a workflow there and get the results back.'
 date: 2026-12-08
-updated: 2026-12-17
+updated: 2026-12-28
 author: drew-steadman
 category: messaging-and-webhooks
 keywords:
@@ -27,7 +27,7 @@ There are two kinds, and you can use both:
 
 - **Sign-in required.** Webhook tokens belong to your Unstoppable Code account.
 - The computer that does the work needs the desktop app open and online. A message sent while it's offline isn't delivered: the reply says the computer is offline, so send it again later. A workflow webhook waits or refuses the request, as you choose when you set it up.
-- A token works only on the computer you pick when you create it. Keep it secret, like a password: anyone holding it can send requests to that computer.
+- A token works only on the computer you pick when you create it. Keep it secret, like a password: anyone holding it can send requests to that computer. A message token can only message that computer and read its own replies, but Orchestrator acts on those messages. A workflow token can only start its own webhook and read the runs it started.
 
 Webhooks are in **Settings** under **Connections**, in the **Webhooks** section. You can set them up in the desktop app or at app.unstoppable.ai.
 
@@ -59,7 +59,7 @@ curl -X POST https://app.unstoppable.ai/api/v1/messaging/webhook/messages \
   -d '{"text":"Summarize my open pull requests","conversationId":"daily"}'
 ```
 
-The answer includes a `messageId`. Read the reply from `/api/v1/messaging/webhook/messages/<messageId>` with the same token, and check again until `status` is `replied` or `failed`. To also get the reply pushed to you, add a `callbackUrl` to the request. Messages with the same `conversationId` continue one conversation, so Orchestrator remembers what came before.
+The answer includes a `messageId`. Read the reply from `/api/v1/messaging/webhook/messages/<messageId>` with the same token, and check again until `status` is `replied` or `failed`. To also get the reply pushed to you, add a `callbackUrl` to the request. If there is no reply within 2 hours, `status` usually changes to `failed`. If Orchestrator replied but its task takes longer than that, the result isn't sent back and `status` usually reads `replied`. Stop checking after 2 hours whatever `status` says, and look in the app. For example, `status` can stay at `working` if you disconnect the computer. Messages with the same `conversationId` continue one conversation, so Orchestrator remembers what came before.
 
 The conversation shows up in Orchestrator on your computer, where you can read along or reply. When the request needs your approval, its status reads `needs_approval` until you answer in the app.
 
@@ -109,6 +109,59 @@ Each workflow webhook runs one request at a time. If the workflow asks for an ap
 
 If you edit the workflow, its webhook shows **Needs review** and refuses new requests until you select **Review workflow changes** and approve the new version.
 
+### Start a workflow that uses the browser
+
+A workflow with a **Browser Actions** step can post, fill in a form, or read a page on sites where you're logged in, and send back what it read. This one posts the text it receives and returns the link of the new post:
+
+```yaml
+name: Post an update
+on:
+  dispatch:
+    inputs:
+      text:
+        type: string
+        required: true
+jobs:
+  post:
+    outputs:
+      link: ${{ steps.publish.outputs.read_link }}
+    steps:
+      - id: publish
+        uses: builtin/browser-actions
+        with:
+          sites: news.example.com
+          signed_out_url: '*/login*'
+          actions: |
+            - type: browser.open
+              url: https://news.example.com/new
+            - type: browser.fill
+              locator: '#text'
+              text: ${{ inputs.text }}
+            - type: browser.click
+              locator: '#publish'
+            - type: browser.read_elements
+              locator: 'a.permalink'
+              attributes: [href]
+```
+
+Set `text` to **Request**, return `link` as **Text**, and send:
+
+```sh
+curl -X POST https://app.unstoppable.ai/api/v1/webhook/workflows/<bindingId>/runs \
+  -H "Authorization: Bearer cwh_..." \
+  -H "Idempotency-Key: update-2026-12-29" \
+  -H "Content-Type: application/json" \
+  -d '{"inputs":{"text":"Version 2 is out"}}'
+```
+
+When `status` is `succeeded`, the link is in `outputs.link`.
+
+- **Read the review before you allow it.** It lists the sites the workflow can use. Anyone with the token can start it, and it acts there as you. Editing the workflow, or one it calls, asks for a new review.
+- **Choose where it runs.** Under **Run in**, pick a task to use that task's browser. A workflow that a Bot wrote uses that Bot's browser instead.
+- **Uploads can wait for you.** When a Bot's workflow needs your approval to upload a file, `status` is `needs_approval` until you answer in the app.
+- **Log in again when asked.** If a site has logged you out, the run fails with the error code `needs_sign_in`. Log in to that site in the same browser before you try again.
+- **Check the site after any failure, including `needs_sign_in`.** A click may have gone through even though the run failed. A new `Idempotency-Key` runs every action again, so make sure the post isn't already there.
+
 ### Ideas for workflow webhooks
 
 - **First look at an incident.** When your monitoring tool opens an incident, send its link to a triage workflow. The workflow reads the recent logs and commits and returns a `summary` and a JSON `severity`, which your incident tool posts to the on-call channel.
@@ -121,11 +174,11 @@ Inputs come from whoever holds the token, so treat them as untrusted text in the
 
 ## Limits
 
-- **Message webhooks:** up to 16,000 characters a message, and 20 messages a minute and 500 a day per token. Replies are kept for 24 hours.
-- **Workflow webhooks:** 20 starts a minute and 500 a day per token, and one run at a time per webhook, with up to 100 waiting. A request can wait in the queue from 1 minute to 24 hours (1 hour unless you change it). A request body and a run's results can each be up to 64 KiB. Results are kept for 24 hours after a run ends.
+- **Message webhooks:** up to 16,000 characters a message, and 20 messages a minute and 500 a day per token. An account can have 20 message tokens. Replies are kept for 24 hours.
+- **Workflow webhooks:** 20 starts a minute and 500 a day per token, and one run at a time per webhook, with up to 100 waiting. An account can have 50 workflow webhooks that aren't disabled, each with up to 10 tokens. A request can wait in the queue from 1 minute to 24 hours (1 hour unless you change it). A request body and a run's results can each be up to 64 KiB. Results are kept for 24 hours after a run ends.
 - **Callbacks** must be public `https` addresses. Each one carries `webhook-id`, `webhook-timestamp`, and `webhook-signature` headers. The signature is `v1,` followed by a base64 HMAC-SHA256 of `{webhook-id}.{webhook-timestamp}.{body}`. Its key is the HMAC-SHA256 of the text `webhook-callback-v1` with your token as the key. Compute the same value from the raw request body, and ignore a callback that doesn't match or whose timestamp is more than five minutes old.
 
-To stop a tool, open **Manage** and revoke its token. It stops working right away.
+To stop a tool, open **Manage** and revoke its token. It stops working right away. Requests it sent that are still waiting in a workflow webhook's queue fail.
 
 ## Next steps
 

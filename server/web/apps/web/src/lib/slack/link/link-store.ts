@@ -1,12 +1,3 @@
-// ---------------------------------------------------------------------------
-// The ports Sign in with Slack keeps its state behind (CAN-7606), and the
-// pieces of the Postgres adapter its link commit shares: the two advisory
-// locks, the connection a commit creates and the host reads. The adapter
-// itself is `CHANNEL_SLACK_LINK_STORE` (`channel-tables/links.ts`), over the
-// channel tables. The link service only sees these ports, so its golden runs
-// over an in-memory store.
-// ---------------------------------------------------------------------------
-
 import { Prisma } from '../../../../generated/client';
 import { createAgentConnection } from '@/lib/oauth-server/connections';
 import type {
@@ -25,15 +16,9 @@ import {
   ensureSlackFirstPartyClient,
 } from './first-party-client';
 
-/** One of the account's computers, as Connect Slack needs it. */
 export interface SlackLinkComputer {
   readonly agentRemoteIdentityId: number;
-  /** `AgentRemoteIdentity.externalId`, as connection policies store it. */
   readonly remoteId: string;
-  /**
-   * In the account's hosted pairing links: paired for agents, not pending
-   * removal, with a pinned host key.
-   */
   readonly paired: boolean;
 }
 
@@ -41,7 +26,6 @@ export type SlackLinkComputerLookup =
   | { readonly remoteId: string }
   | { readonly agentRemoteIdentityId: number };
 
-/** The Slack identity and computer one link commit writes. */
 export interface SlackLinkCommitInput {
   readonly userId: number;
   readonly userExternalId: string;
@@ -66,21 +50,17 @@ export interface SlackLinkCommitInput {
   readonly now: Date;
 }
 
-/** The writes inside one link transaction. */
 export interface SlackLinkTx {
-  /** `pg_advisory_xact_lock` on the app + Slack user key. Always taken first. */
   lockSlackUser(
     appId: string,
     userTeamId: string,
     slackUserId: string,
   ): Promise<void>;
-  /** `pg_advisory_xact_lock` on the account + install team key. Always second. */
   lockAccountTeam(userId: number, installTeamId: string): Promise<void>;
   readFirstPartyClient(): Promise<{
     readonly id: number;
     readonly isEnabled: boolean;
   } | null>;
-  /** Active links holding either unique key of the new link. */
   findActiveLinks(keys: {
     readonly appId: string;
     readonly userTeamId: string;
@@ -88,9 +68,7 @@ export interface SlackLinkTx {
     readonly userId: number;
     readonly installTeamId: string;
   }): Promise<readonly { readonly id: number }[]>;
-  /** Ends the link as `superseded` and revokes its connection (any owner). */
   supersede(linkId: number, now: Date): Promise<void>;
-  /** The "Slack" connection; `ok: false` when the store refuses it. */
   createConnection(input: {
     readonly oauthClientId: number;
     readonly commit: SlackLinkCommitInput;
@@ -119,30 +97,19 @@ export interface SlackLinkStore {
     | { readonly ok: true; readonly agentRemoteIdentityId: number }
     | { readonly ok: false }
   >;
-  /** The account's computer, or `null` when it isn't the account's. */
   findComputer(
     userId: number,
     lookup: SlackLinkComputerLookup,
   ): Promise<SlackLinkComputer | null>;
   isInstallEnabled(teamId: string, appId: string): Promise<boolean>;
-  /** Insert-if-missing of the `canopy:slack` client row, outside the link transaction. */
   ensureFirstPartyClient(): Promise<void>;
   transaction<T>(fn: (tx: SlackLinkTx) => Promise<T>): Promise<T>;
 }
 
-/** Distinct two-key advisory lock classes, so the keys never collide. */
 const LOCK_CLASS_SLACK_USER = 760_601;
 const LOCK_CLASS_ACCOUNT_TEAM = 760_602;
-/** Shared by every transaction over the link and connection rows. */
 export const LINK_TRANSACTION = { maxWait: 5_000, timeout: 15_000 } as const;
 
-/**
- * The link transaction's two advisory locks. Slack's two link rules (one
- * active link per app and Slack user, one per account and install team) have
- * no unique index on `channel_account_links`, so every writer that creates an
- * active Slack link or changes the keys those rules use takes them. A move to
- * another computer changes neither key, so it doesn't.
- */
 export async function lockSlackUserKey(
   tx: OAuthDb,
   appId: string,
@@ -166,7 +133,6 @@ export async function lockSlackAccountTeamKey(
   );
 }
 
-/** The `canopy:slack` client row, read inside a link transaction. */
 export function readSlackFirstPartyClient(
   tx: OAuthDb,
 ): Promise<{ readonly id: number; readonly isEnabled: boolean } | null> {
@@ -176,7 +142,6 @@ export function readSlackFirstPartyClient(
   });
 }
 
-/** The "Slack" connection a link commit creates. */
 export async function createSlackLinkConnection(
   tx: OAuthDb,
   oauthClientId: number,
@@ -215,7 +180,6 @@ async function loadPrisma(): Promise<typeof import('@/lib/prisma').prisma> {
   return prisma;
 }
 
-/** The link store's reads of hosted rows outside the link tables. */
 export const SLACK_LINK_HOST_READS: Pick<
   SlackLinkStore,
   'findComputer' | 'isInstallEnabled' | 'ensureFirstPartyClient'

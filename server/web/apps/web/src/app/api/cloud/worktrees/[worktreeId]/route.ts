@@ -29,13 +29,6 @@ interface RouteContext {
   params: Promise<{ worktreeId: string }>;
 }
 
-/**
- * One owned worktree and its first chat's completion result:
- * `{ worktree, creation: { pending, chat } }`. Stored state only, so it
- * creates no session, advances no job and needs neither Cloud Git nor
- * the readiness switch; a client that reloads while a create was pending
- * finds the chat here once it exists.
- */
 export const GET = cloudRoute(
   ENDPOINT,
   async (request: Request, context: RouteContext) => {
@@ -57,12 +50,6 @@ export const GET = cloudRoute(
   },
 );
 
-/**
- * Edit a worktree's metadata: `{ label?: string | null; hidden?: boolean;
- * baseBranch?: string }`. The label is a display name, not a git rename;
- * `baseBranch` is the comparison base the client diffs against, validated
- * with Core's branch rules and never a git operation.
- */
 export const PATCH = cloudRoute(
   ENDPOINT,
   async (request: Request, context: RouteContext) => {
@@ -91,14 +78,6 @@ export const PATCH = cloudRoute(
   },
 );
 
-/**
- * Archive or delete a worktree (REG-3022 C6):
- * `?mode=archive|delete&expectedRevision=` is exactly the lifecycle route's
- * `{ state: 'archived' | 'deleted', expectedRevision }` (mode defaults to
- * archive). A READY worktree is archived through its archive job (202 with
- * `Retry-After` while it works) and must be archived before it is deleted
- * (`cloud-worktree-archive-first`); a delete needs the trash gate.
- */
 export const DELETE = cloudRoute(
   ENDPOINT,
   async (request: Request, context: RouteContext) => {

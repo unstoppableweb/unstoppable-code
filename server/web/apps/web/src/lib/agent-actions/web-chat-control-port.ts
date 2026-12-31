@@ -5,13 +5,6 @@ import {
 import type { WebAgentActionHost } from './host-context';
 import type { WebAgentBackend } from './web-environment-port';
 
-/**
- * `chat.interrupt`, `chat.cancel` and `chat.archive` for a cloud chat's
- * agent, as the chat's owner (CAN-6306). The family has already found the
- * target in the calling chat's project and refused the calling chat. A
- * stop is recorded as the agent's; an archive is the owner's own archive,
- * which the user can restore.
- */
 export function createWebChatControlPort(
   backend: WebAgentBackend,
 ): AgentChatControlPort<WebAgentActionHost> {
@@ -33,8 +26,6 @@ export function createWebChatControlPort(
       })),
     }),
     archive: async (target, call) => {
-      // A task's root archives the task, tabs included, so archiving the
-      // root of the calling chat's own task would archive the caller.
       if (target.chatId === call.host.scope.worktreeId)
         throw new AgentPortError(
           'invalid_target',

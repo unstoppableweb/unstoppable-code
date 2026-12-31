@@ -6,13 +6,6 @@ interface PortalPluginsIndexPageProps {
   searchParams?: Promise<Record<string, string | string[] | undefined>>;
 }
 
-/**
- * `/portal/plugins` has one canonical landing path. The principal is resolved
- * first so an account whose section flags are off still gets the section's
- * 404 rather than a redirect that discloses the route. The query carries on:
- * an MCP sign-in returns here with its outcome (`mcp_error`, …) when it
- * started nowhere else, and the Marketplace is the page that reports it.
- */
 export default async function PortalPluginsIndexPage({
   searchParams,
 }: PortalPluginsIndexPageProps = {}): Promise<never> {

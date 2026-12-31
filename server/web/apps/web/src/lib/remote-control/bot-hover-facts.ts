@@ -1,10 +1,3 @@
-/**
- * The facts a web Bots rail row's hover card shows (CAN-10656), from what the
- * controlled computer sends the browser. A line the browser can't know is
- * left out, never guessed: the direct client sends no turn start, no reply
- * times, no watcher counts and no task monitors, and it reports the Bot's
- * Primary chat as read, so neither those lines nor an unread count show here.
- */
 import type {
   BotSchedulesRead,
   CanopyClient,
@@ -17,7 +10,6 @@ import { botUpcomingRuns } from '@canopy/ui-app/bots';
 
 export type BotHoverChatList = QueryMap['appAdvisor.chats']['result'];
 
-/** How long one Bot's chat list serves later openings of its card. */
 export const BOT_HOVER_CHATS_TTL_MS = 20_000;
 
 interface CachedRead {
@@ -25,15 +17,8 @@ interface CachedRead {
   readonly read: Promise<BotHoverChatList>;
 }
 
-// The shell's client outlives a computer switch, so the computer is in the
-// key as well: one computer's Bots never answer for another's.
 const cache = new WeakMap<CanopyClient, Map<string, CachedRead>>();
 
-/**
- * The Bot's chat list, shared by every opening of its card for a while:
- * the read costs one call per Work Entry on the computer. A failed read is
- * forgotten at once, so the next opening asks again.
- */
 export function readBotHoverChats(
   client: CanopyClient,
   authorityId: string,
@@ -46,8 +31,6 @@ export function readBotHoverChats(
   const cached = reads.get(key);
   if (cached !== undefined && now - cached.at < BOT_HOVER_CHATS_TTL_MS)
     return cached.read;
-  // The Orchestrator's list is read as the Bot page reads it: no Bot named.
-  // A malformed Bot ID is never read as the Orchestrator.
   const args =
     botId === APP_ADVISOR_BOT_ID ? {} : isBotId(botId) ? { botId } : null;
   if (args === null) return Promise.reject(new Error('Not a Bot ID'));
@@ -60,10 +43,6 @@ export function readBotHoverChats(
   return read;
 }
 
-/**
- * The card's facts from a chat list (`undefined` while it is read, `null`
- * when it couldn't be) and a schedules reply (same convention).
- */
 export function webBotHoverFacts({
   chats: list,
   schedules,
@@ -76,7 +55,6 @@ export function webBotHoverFacts({
   const chats = list?.chats ?? [];
   const running = chats.find((chat) => chat.turnActive === true);
   const title = running?.title.trim();
-  // Idle only from a whole list: one cut at the cap may hide a running chat.
   const complete =
     list !== null &&
     list !== undefined &&

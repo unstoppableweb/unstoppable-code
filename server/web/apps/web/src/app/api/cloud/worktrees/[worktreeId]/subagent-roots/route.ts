@@ -9,12 +9,6 @@ interface RouteContext {
   params: Promise<{ worktreeId: string }>;
 }
 
-/**
- * The Subagents roots of one owned sidebar row (a Cowork task chat id or a
- * repository worktree id): open tabs with their Core task counts, plus
- * closed tabs whose work is still live. `{ available: false }` when agent
- * tasks are off or Core cannot read scoped task summaries.
- */
 export const GET = cloudRoute(
   'worktrees/[worktreeId]/subagent-roots',
   async (request: Request, context: RouteContext) => {

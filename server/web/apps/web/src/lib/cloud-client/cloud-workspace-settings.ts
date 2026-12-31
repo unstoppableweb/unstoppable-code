@@ -3,22 +3,9 @@ import { fetchBackendUrl } from '@/lib/backend-api/base';
 import type { FirstScreenRead } from '@/lib/first-screen/first-screen-payload';
 import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
 
-/**
- * One cloud workspace settings read shared by everything that asks at once.
- *
- * `/chat` mounts three readers of the same settings route for the selected
- * project as it paints: New Task's starter prompts, its default plugins, and
- * the Getting started project setup. Each sent its own request, and the two
- * that follow seed provenance each fetched the same Blueprint after it.
- *
- * Only requests still in flight are shared. A settled answer is never served
- * again, so a save in the settings dialog, another tab, or another device is
- * visible to the next read exactly as before; there is nothing to invalidate.
- */
 export interface SharedJsonRead {
   readonly ok: boolean;
   readonly status: number;
-  /** The parsed body, or `null` when it was not JSON. */
   readonly body: unknown;
 }
 
@@ -28,11 +15,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * How long one shared read may take, body included. A stalled request is
- * aborted, so it leaves the shared slot and the next read starts afresh
- * instead of joining it.
- */
 const SHARED_READ_DEADLINE_MS = 30_000;
 
 async function readJson(path: string): Promise<SharedJsonRead> {
@@ -47,7 +29,6 @@ async function readJson(path: string): Promise<SharedJsonRead> {
     try {
       body = await response.json();
     } catch (error) {
-      // A body cut off by the deadline is a failed read, not an empty one.
       if (controller.signal.aborted) throw error;
       body = null;
     }
@@ -70,12 +51,6 @@ function sharedRead(
   return request;
 }
 
-/**
- * The settings GET's body from `core.workspace.get` revision 2 (CAN-6093):
- * its `cloudSettings` is that body's `workspace` with
- * `defaultPluginSelectionsUnavailable`. A refusal answers as the route's
- * error status, with the server's text.
- */
 async function readOverWebCore(
   webCore: WebCoreConnection,
   workspaceExternalId: string,
@@ -107,12 +82,6 @@ async function readOverWebCore(
   };
 }
 
-/**
- * `GET /cloud/workspaces/:id/settings`, shared with concurrent readers, or
- * the server's first-screen read of it when the caller has one. With a web
- * core connection that advertises `core.workspace.get` revision 2
- * (CAN-6093), the same body from its `cloudSettings`.
- */
 export function readCloudWorkspaceSettings(
   workspaceExternalId: string,
   primed?: FirstScreenRead,
@@ -132,7 +101,6 @@ export function readCloudWorkspaceSettings(
     : sharedRead(path);
 }
 
-/** The public Blueprint a project was seeded from, shared likewise. */
 export function readSeededBlueprint(
   apiNamespace: string,
   blueprintExternalId: string,

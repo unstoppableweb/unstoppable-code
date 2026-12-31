@@ -1,4 +1,3 @@
-/** Browser-safe identities; membership here alone never authorizes share mapping. */
 export const PUBLIC_SYSTEM_IDS: Readonly<Record<string, string>> = {
   'claude-plugins-official': 'claude-plugins-official',
   'anthropic-skills': 'anthropic-skills',

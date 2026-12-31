@@ -8,31 +8,6 @@ import {
   type SharedItemUnsubscribeScope,
 } from '@/lib/shared-item-updates/unsubscribe-token';
 
-/**
- * Unsubscribe links in shared item update emails, mirroring
- * `app/digests/unsubscribe/route.ts`.
- *
- * `GET` never mutates and never verifies. Mail security gateways and link
- * scanners fetch every URL in an email, so a mutating GET would unsubscribe
- * people who never clicked, and verifying would make the endpoint a signature
- * oracle. Because the token is not verified, the page cannot know which item
- * it names, so the copy never names one. The token appears only in the form's
- * hidden field.
- *
- * `POST` verifies and applies. A bare POST (RFC 8058 one-click shape, token in
- * the query string) answers 204. A form submission (`?confirm=1`) redirects to
- * the notification settings with the scope that was applied. An invalid or
- * expired token is 400 for a bare POST and a plain expired-link page for a
- * form. A token whose subscription no longer exists succeeds.
- *
- * `List-Unsubscribe` headers are not emitted: the transactional pipeline has
- * no per-message header channel yet (see the digest route).
- *
- * The token is minted per recipient and names one user, so this needs no
- * session. Its path is in the anonymous allowlist (`lib/routes/public-routes.ts`)
- * and the capability URL list (`lib/sensitive-url.ts`).
- */
-
 const SETTINGS_PATH = '/account/notifications';
 
 const COOKIE_PREFERENCES_FOOTER = `<p style="margin-top: 2rem; font-size: 0.875rem;"><a href="${COOKIE_PREFERENCES_HREF}" rel="noreferrer">Cookie preferences</a></p>`;
@@ -57,7 +32,6 @@ function jsonError(status: number, error: string): Response {
   return Response.json({ error }, { status });
 }
 
-/** A standalone HTML document that still carries an honest status code. */
 function page(status: number, title: string, body: string): Response {
   return new Response(
     `<!doctype html>
@@ -96,7 +70,6 @@ const EXPIRED_BODY = `<h1 style="font-size: 1.25rem;">This link has expired</h1>
 async function showUnsubscribePage(request: NextRequest): Promise<Response> {
   const token = new URL(request.url).searchParams.get('token');
   if (!token) return jsonError(400, 'Missing unsubscribe token');
-  // Deliberately not verified: see the header comment.
   return page(200, 'Stop update emails', confirmationBody(token));
 }
 
@@ -114,8 +87,6 @@ async function unsubscribe(request: NextRequest): Promise<Response> {
     contentType.includes('application/x-www-form-urlencoded') ||
     contentType.includes('multipart/form-data')
   ) {
-    // Mail clients and scanners send half-formed posts. A body `formData()`
-    // cannot read is a bad request, not a 500.
     try {
       const form = await request.formData();
       const field = form.get('token');
@@ -136,10 +107,7 @@ async function unsubscribe(request: NextRequest): Promise<Response> {
 
   const applied = await redeemSharedItemUnsubscribe(payload, requested);
 
-  // A mail client's one-click request wants a bare success.
   if (!confirmed) return new Response(null, { status: 204 });
-  // Resolved from forwarded headers, never `request.url`, whose authority is
-  // the in-cluster bind address.
   return Response.redirect(
     new URL(
       `${SETTINGS_PATH}?installUpdatesUnsubscribed=${applied}`,

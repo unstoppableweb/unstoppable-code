@@ -40,8 +40,6 @@ function suggestedName(entries: readonly SavedWorkspaceLayout[]): string {
   return 'Layout ' + n;
 }
 
-// Keep Up and Down on the layout names. Right steps into a row's controls,
-// and Left from the name goes back to the parent menu as usual.
 function navigateLayouts(event: KeyboardEvent<HTMLDivElement>): void {
   const active = event.currentTarget.ownerDocument.activeElement;
   if (!active) return;
@@ -122,8 +120,6 @@ function LayoutSwitcher(props: LayoutSwitcherProps): JSX.Element {
   );
 }
 
-// Keep the action menu inside the flyout's lifetime. Its button is a sibling
-// of the full-width choice so a click on More cannot also switch layouts.
 function LayoutChoices({
   entries,
   selectedId,
@@ -145,7 +141,6 @@ function LayoutChoices({
         const checked = selectedId === layout.id;
         const isDefault = defaultId === layout.id;
         const showMore = open || highlighted === layout.id;
-        // A hidden button can blur after the next row is already highlighted.
         const clearHighlight = (): void => {
           setHighlighted((current) => (current === layout.id ? null : current));
         };
@@ -153,8 +148,6 @@ function LayoutChoices({
           <div
             key={layout.id}
             data-layout-row=""
-            // Closing the menu can uncover a different row under a still pointer.
-            // Wait for movement so Escape keeps focus on the original button.
             onPointerMove={() => {
               if (!showMore) setHighlighted(layout.id);
             }}
@@ -303,7 +296,6 @@ function LayoutChoices({
   );
 }
 
-/** Standalone windows can keep their mode picker above the same layout actions. */
 export function WorkspaceLayoutTools({
   layouts,
   modePicker,
@@ -337,8 +329,6 @@ export function WorkspaceLayoutTools({
       setEntries([]);
       setStatus({ tone: 'failure', text: "Couldn't read saved layouts." });
     }
-    // A native default is independent from user-named snapshots. Ignore a
-    // delayed read after a later opening of the menu.
     void layouts.previous.read().then(
       (savedId) => {
         if (request !== readId.current) return;
@@ -356,14 +346,11 @@ export function WorkspaceLayoutTools({
   };
   const setDefault = async (id: string): Promise<void> => {
     if (!layouts.makeDefault || busy || id === defaultId) return;
-    // A pending default read must not overwrite the user's choice.
     ++readId.current;
     setBusy(true);
     setStatus(undefined);
     try {
       if (await layouts.makeDefault.save(id).catch(() => false)) {
-        // The previous default may be the open layout. Its checkmark
-        // should stay with that layout when the default is replaced.
         if (layouts.selection.read() === 'saved') {
           const current = selectedId === 'saved' ? null : selectedId;
           layouts.selection.set(current);
@@ -466,7 +453,6 @@ export function WorkspaceLayoutTools({
         return;
       }
     } catch {
-      // Storage can become unavailable between selecting a layout and applying it.
     } finally {
       setBusy(false);
     }

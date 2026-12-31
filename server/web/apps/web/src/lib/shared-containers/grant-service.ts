@@ -92,7 +92,6 @@ async function lockCloudChatGrantSubjects(
     select: { id: true, workspaceId: true },
   });
   if (!chat) throw new SharedContainerServiceError(404, 'Cloud chat not found');
-  // Workspace archive holds this lock before invalidating its chats.
   await lockCloudWorkspace(tx, chat.workspaceId);
   const [locked] = await tx.$queryRaw<{ id: number }[]>`
     SELECT id FROM cloud_chats
@@ -213,8 +212,6 @@ async function upsertGrantForContainer(
   recipientUserId: number,
   capabilities: SharedContainerCreateRequest['capabilities'],
 ) {
-  // Every grant writer takes the parent lock before touching a grant row.
-  // Revision publication uses the same parent-to-child lock order.
   const locked = await tx.$queryRaw<Array<{ id: number }>>(Prisma.sql`
     SELECT id
     FROM shared_containers
@@ -235,20 +232,11 @@ async function upsertGrantForContainer(
     throw new SharedContainerServiceError(404, 'Source worktree not found');
   }
   if (container.organizationId !== organizationId) {
-    // A container with no grants, pending invites, revision/staging lineage, or
-    // actor attribution carries no shared authorization, artifact, or
-    // collaborator identity state, so it may follow its owner to another
-    // organization. The guarded update is also the concurrency lock: once
-    // competing shared state exists, re-homing fails closed. The explicit row
-    // lock serializes FK checks before the relation filters run under READ
-    // COMMITTED, so rows are visible to this snapshot.
     const rehomed = await tx.sharedContainer.updateMany({
       where: {
         id: container.id,
         ownerUserId,
         grants: { none: {} },
-        // A removed recipient can still restore, so their tombstone pins the
-        // container to its organization exactly like a live grant.
         dismissals: { none: {} },
         pendingInvites: { none: {} },
         revisions: { none: {} },
@@ -320,8 +308,6 @@ async function upsertGrantForContainer(
 }
 
 function shareEventSurface(user: CurrentCanopyApiUser): 'API' | 'WEB' {
-  // Account routes adapt their cookie session to the API-user contract with
-  // apiKeyId 0; persisted API keys always have positive database identities.
   return user.apiKeyId === 0 ? 'WEB' : 'API';
 }
 
@@ -370,9 +356,6 @@ export async function searchActiveOrganizationMembers(
   limit: number,
   teamExternalId?: string,
 ): Promise<SharedContainerMemberSummary[]> {
-  // This picker is shared by worktree and cloud flows, so it intentionally
-  // stays an ACTIVE-member search. Cloud grant creation applies the stricter
-  // recipient eligibility policy after a person is selected.
   const membership = await authorizeOrg(user.id, organizationExternalId);
   const q = query.trim();
   const searchPattern = `%${q}%`;
@@ -433,8 +416,6 @@ export async function createContainerGrant(
     kind: 'member' as const,
     userId: request.recipientUserId,
   };
-  // Worktree and Cowork shares are retired (CAN-10121); only cloud chats
-  // create grants.
   if (request.cloudChatId === undefined) {
     throw new SharedContainerServiceError(
       410,
@@ -502,9 +483,6 @@ export async function createContainerGrant(
   if (!chat || chat.protocolVersion !== 2 || chat.ownerIsGuest) {
     throw new SharedContainerServiceError(404, 'Cloud chat not found');
   }
-  // CAN-3458: an org-owned chat carries that organization's capabilities, so
-  // it stays inside it. Personal (null) chats carry only personal and global
-  // content and may be shared into any organization the owner belongs to.
   const ownerOrganizationId = chat.workspaceOwnerOrganizationId ?? null;
   if (
     ownerOrganizationId !== null &&
@@ -544,7 +522,6 @@ export async function createContainerGrant(
         cloudChatId,
         recipient.userId,
       );
-      // Delete CLOUD_CHAT containers before rolling back to a pre-CAN-3290 image.
       const container = await tx.sharedContainer.upsert({
         where: { cloudChatId: lockedSubjects.cloudChatId },
         create: {
@@ -625,8 +602,6 @@ export async function listContainerRecipients(
   containerExternalId: string,
   opts: SharedContainerListOptions = {},
 ): Promise<SharedContainerPage<SharedContainerGrantSummary>> {
-  // Match revoke authorization: an owner who remains an organization member
-  // must be able to inspect and remove existing grants after billing lapses.
   const access = await resolveContainerAccess(
     user,
     containerExternalId,
@@ -702,8 +677,6 @@ export async function listContainerRecipients(
           orderBy: [{ createdAt: 'asc' }, { externalId: 'asc' }],
           take: limit + 1,
         }),
-        // A removed share keeps the removed grant's id and creation time, so
-        // the owner sees the row where it was and can revoke it by that id.
         tx.sharedContainerDismissal.findMany({
           where: {
             containerId: access.container.id,
@@ -811,12 +784,6 @@ export async function listContainerRecipients(
   };
 }
 
-/**
- * Deletes a dismissal row left by a recipient's earlier removal; the owner
- * reaches it by the removed grant's id. It records no share event on purpose:
- * the removal already recorded DISMISSED, and deleting the row changes no
- * one's access.
- */
 async function revokeDismissal(
   where: Prisma.SharedContainerDismissalWhereInput,
 ): Promise<boolean> {
@@ -824,7 +791,6 @@ async function revokeDismissal(
   return deleted.count > 0;
 }
 
-/** Delete one grant and record the revocation; callers authorize. */
 async function revokeGrantRecord(
   actorUserId: number,
   containerExternalId: string,
@@ -835,10 +801,6 @@ async function revokeGrantRecord(
   emitShareEvent: boolean,
   grantExternalId?: string,
 ): Promise<void> {
-  // The database BEFORE DELETE triggers atomically remove stale replay rows
-  // and insert/notify the revocation event. They also cover FK cascades.
-  // A grantless container is intentionally retained so a later regrant keeps
-  // its stable external identity; owner listings hide it until then.
   try {
     const deleted = await prisma.sharedContainerGrant.deleteMany({
       where: {

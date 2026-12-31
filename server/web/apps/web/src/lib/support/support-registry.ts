@@ -4,7 +4,6 @@ import {
   type SupportCategory,
 } from '@/content/support/categories';
 
-/** `path` on the support silo's canonical origin; see `supportCanonicalOrigin`. */
 export function supportCanonicalUrl(path: string, origin: string): string {
   return new URL(path, origin).toString();
 }

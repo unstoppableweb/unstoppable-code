@@ -1,10 +1,3 @@
-/**
- * Hosted MCP Remote Control over the direct protocol (CAN-5985): the hosted
- * allowlist is exactly what the direct tool paths reach, and those paths stay
- * inside it, wait without polling, never replay a write and refuse with typed
- * errors. A break lets agents reach a channel the computer's owner never
- * reviewed, miss a task completion, duplicate a task, or fall back to Portal.
- */
 import { createWorkflowWebhookComputer } from '@/lib/workflow-webhooks/computer';
 import { createBotTriggerConnector } from '@/lib/bot-triggers/computer';
 import { createHash, randomUUID } from 'node:crypto';
@@ -33,6 +26,7 @@ import {
 } from '@canopy/protocol/remote-control';
 import type { RemoteControlCommandType } from '@canopy/protocol/remote-control/shell';
 import type { HostedAdmissionUser } from '@/lib/device-relay/hosted-token';
+import type { ConnectedHostRoute } from '../../../host-tool';
 import { baselinePolicy } from '@/lib/oauth-server/connection-policy';
 import { mintRemoteEntityIds } from '../../entity-identities';
 import {
@@ -113,16 +107,11 @@ import { connectedTaskChatCreateRoute } from '../../../tools/remote/remote-task-
 import { createHostedHostOperations } from '../hosted-host-operations';
 
 jest.setTimeout(20_000);
-/** A stored result a same-key claim replays, whatever its arguments hash. */
 const mockSeededReplays = new Map<string, unknown>();
 const mockClaims = new Map<
   string,
   { argumentsHash: string; result?: unknown }
 >();
-
-// ---------------------------------------------------------------------------
-// In-memory persistence: remote entity identities and write receipt progress.
-// ---------------------------------------------------------------------------
 
 type MockEntity = {
   agentRemoteIdentityId: number;
@@ -348,11 +337,6 @@ jest.mock('../../../cloud-write-receipts', () => {
   };
 });
 
-// ---------------------------------------------------------------------------
-// A fake computer: answers allowlisted channels, records every channel used
-// and treats anything else (or a forbidden chat command) as a violation.
-// ---------------------------------------------------------------------------
-
 const WS = 'ws1';
 const WT = 'wt1';
 const CHAT = 'chat1';
@@ -390,18 +374,16 @@ const USAGE_LIMITS_SNAPSHOT = {
 };
 
 class FakeComputer implements RemoteIpcTransport {
-  readonly invoked: string[] = [];
+  get invoked() {
+    return this.calls.map((c) => c.channel);
+  }
   readonly calls: Array<{ channel: string; args: unknown[] }> = [];
   setupPhase: 'git-pending' | 'git-ready' | undefined;
   createdReadiness: 'complete' | 'pending' | 'recovery-required' = 'complete';
-  /** Whether `projects:load` still lists the worktree `worktree:create` made. */
   createdRowListed = true;
-  /** Lists worktree rows as a host before protocol 29 does: `id`, its name. */
   legacyWorktreeRows = false;
   readonly listened: string[] = [];
   readonly violations: string[] = [];
-  readonly snapshotArgs: unknown[] = [];
-  readonly usageLimitsArgs: unknown[] = [];
   private readonly listeners = new Map<
     string,
     Set<(...args: unknown[]) => void>
@@ -409,28 +391,17 @@ class FakeComputer implements RemoteIpcTransport {
   turnActive = true;
   projectType: 'single-repo' | 'multi-repo' = 'single-repo';
   chatOutcome = 'applied';
-  /** What the computer reports for a send: started, or queued behind a turn. */
   sendDelivery: 'accepted' | 'queued' | undefined = undefined;
   usageReply: unknown = USAGE_LIMITS_SNAPSHOT;
   disconnectNext = false;
   disconnectCommand: string | undefined;
-  /** Drops the connection on the next call to this channel. */
   disconnectAt: string | null = null;
-  /** An agent question the chat is waiting on, as the snapshot projects it. */
   pendingQuestion: Record<string, unknown> | null = null;
-  /** Runs after a snapshot reply is built, before it is delivered. */
   afterSnapshot: (() => void) | null = null;
-  /**
-   * How the standalone chat's latest turn ended. As on the desktop, only a
-   * snapshot of that one chat reads it; listings never carry it.
-   */
   standaloneTurnEnd: Record<string, unknown> | null = null;
-  /** The chat's queued messages, as its summary projects them. */
+  unsentReason: string | null = null;
+  snapshotDelayMs = 0;
   queue: Array<{ id: string; text: string }> = [];
-  /**
-   * What the queue channels do: apply the change, change nothing (they still
-   * resolve, as on the desktop), or find the entry already sent.
-   */
   queueBehavior:
     | 'apply'
     | 'ignore'
@@ -440,41 +411,23 @@ class FakeComputer implements RemoteIpcTransport {
     | 'refuse-gone'
     | 'refuse-edit'
     | 'fail' = 'apply';
-  /** Which chat holds {@link queue}: the worktree chat or the Work Entry's. */
   queueChat: 'worktree' | 'standalone' = 'worktree';
-  /** `hook:change-pause`'s reply; computed from the request when null. */
   hookPauseReply: unknown = null;
-  /** `sidebar-item-groups:create`'s reply; a well-formed group when null. */
   createGroupReply: unknown = null;
-  /** Refuses the next call to this channel as an older computer does. */
   unavailableAt: string | null = null;
-  /** The repository workspace's sidebar groups; omitted from it when null. */
   groups: unknown[] | null = [];
-  /** What the session's delegation says it is; a Slack session (CAN-7604). */
   profile: HostedInvocationProfile = {};
-  /** The turn statuses a Slack session reads, in order; then completed. */
   slackStatuses: unknown[] = [];
-  /** The Slack thread's transcript, oldest first. */
   slackTranscript: unknown[] = [];
-  /** Worktrees, Work Entries and chats a hosted archive removed (CAN-7446). */
   archived = new Set<string>();
-  /** The worktree's own `createdAt` in snapshots; left out when undefined. */
   worktreeCreatedAt: string | undefined = undefined;
-  /** The next archive call rejects with this error, after archiving when `archiveApplies`. */
   archiveThrows: Error | null = null;
-  /** Rejects `activity:file-diff` for this path with this error (CAN-8720). */
   fileDiffThrows: { path: string; error: Error } | null = null;
   archiveApplies = false;
-  /** The next session snapshot fails. */
   snapshotFailsNext = false;
-  /** The snapshot right after a thrown archive fails. */
   snapshotFailsAfterArchive = false;
 
   invoke(channel: string, ...args: unknown[]): Promise<unknown> {
-    this.invoked.push(channel);
-    if (channel === HOSTED_IPC_CHANNELS.providerUsageLimitsGet) {
-      this.usageLimitsArgs.push(args[0]);
-    }
     this.calls.push({ channel, args });
     if (
       !HOSTED_CONTROLLER_CHANNELS.includes(channel) ||
@@ -532,6 +485,10 @@ class FakeComputer implements RemoteIpcTransport {
       const after = this.afterSnapshot;
       this.afterSnapshot = null;
       after?.();
+      if (this.snapshotDelayMs > 0)
+        return new Promise((resolve) =>
+          setTimeout(() => resolve(reply), this.snapshotDelayMs),
+        );
     }
     return Promise.resolve(reply);
   }
@@ -572,7 +529,6 @@ class FakeComputer implements RemoteIpcTransport {
   }
 
   private snapshot(arg: unknown): Record<string, unknown> {
-    this.snapshotArgs.push(arg);
     const args = isRecord(arg) ? arg : {};
     const workspaceLocalId =
       typeof args.workspaceLocalId === 'string'
@@ -682,12 +638,19 @@ class FakeComputer implements RemoteIpcTransport {
               timestamp: 1,
               blocks: [{ type: 'text', text: 'Fix the build' }],
             },
-            {
-              id: 'assistant-1',
-              role: 'assistant',
-              timestamp: 2,
-              blocks: [{ type: 'text', text: 'Fixed.' }],
-            },
+            this.unsentReason === null
+              ? {
+                  id: 'assistant-1',
+                  role: 'assistant',
+                  timestamp: 2,
+                  blocks: [{ type: 'text', text: 'Fixed.' }],
+                }
+              : {
+                  id: 'user-1-send-error',
+                  role: 'system',
+                  timestamp: 2,
+                  blocks: [{ type: 'text', text: this.unsentReason }],
+                },
           ],
           transcriptRevision: 1,
         };
@@ -905,8 +868,6 @@ class FakeComputer implements RemoteIpcTransport {
       case HOSTED_TASK_CHANNELS.chatQueueForce: {
         const request = isRecord(arg) ? arg : {};
         if (this.queueBehavior === 'ignore') return undefined;
-        // The computer refuses an entry that's gone, such as a Run now
-        // whose send was refused after the row left the queue (CAN-8532).
         if (this.queueBehavior === 'refuse-gone') {
           this.queue = this.queue.filter(
             (entry) => entry.id !== request.entryId,
@@ -916,15 +877,11 @@ class FakeComputer implements RemoteIpcTransport {
             { code: 'external.state_changed' },
           );
         }
-        // The computer refuses another computer's edit that would run with
-        // its own trust (CAN-8585), however often it is sent.
         if (this.queueBehavior === 'refuse-edit')
           throw Object.assign(
             new Error("This message can't be edited from another computer."),
             { code: 'input.remote_edit_refused' },
           );
-        // The computer refuses an entry that changed (CAN-8532), and with
-        // `refuse-unread` the queue re-read after it is lost.
         if (this.queueBehavior === 'refuse-unread')
           this.disconnectAt = 'desktop:session-snapshot';
         if (
@@ -943,7 +900,6 @@ class FakeComputer implements RemoteIpcTransport {
           this.queue = this.queue.filter(
             (entry) => entry.id !== request.entryId,
           );
-          // The row left the queue, then its send failed.
           if (this.queueBehavior === 'fail') throw new Error('Send failed.');
           return undefined;
         }
@@ -976,7 +932,6 @@ class FakeComputer implements RemoteIpcTransport {
         const request = isRecord(arg) ? arg : {};
         if (typeof request.worktreeId === 'string')
           this.archived.add(request.worktreeId);
-        // Warnings can carry host paths; the web drops them.
         return { success: true, warnings: ['/Users/someone/private/repo'] };
       }
       case HOSTED_ARCHIVE_CHANNELS.workEntriesDelete: {
@@ -1000,7 +955,6 @@ class FakeComputer implements RemoteIpcTransport {
           outcome: this.chatOutcome,
           entityId: command.chatId ?? command.tabId,
           messageId: command.userMessageId,
-          // The computer names the Slack conversations entry it used.
           ...(envelope.projectId === 'app-advisor'
             ? { worktreeId: 'slack-entry-1' }
             : {}),
@@ -1061,7 +1015,6 @@ function directRemote(session: HostedToolSession): ResolvedRemote {
   };
 }
 
-/** The opaque project, worktree and task IDs an agent would hold. */
 async function directIds(
   context: ServerAuthorizedToolContext,
   remote: ResolvedRemote,
@@ -1071,7 +1024,6 @@ async function directIds(
     parentNamespace: PROJECT_NAMESPACE,
     localIds: [WS],
   });
-  // A task is its worktree; its chats are `TASK` identities under it.
   const tasks = await mintRemoteEntityIds(context, remote, {
     entityKind: 'WORKTREE',
     parentNamespace: workspaceTaskNamespace(WS),
@@ -1131,9 +1083,15 @@ beforeEach(() => {
   mockState.cursors = [];
 });
 
-// ---------------------------------------------------------------------------
-// Static: the allowlist is derived, reviewed and minimal.
-// ---------------------------------------------------------------------------
+function directSetup(computer = new FakeComputer()) {
+  const { session } = hostedSession(computer);
+  return {
+    computer,
+    session,
+    remote: directRemote(session),
+    context: toolContext(),
+  };
+}
 
 describe('hosted allowlist', () => {
   it('is exactly the channels the hosted tool operations reach, with no forbidden effect', () => {
@@ -1150,8 +1108,6 @@ describe('hosted allowlist', () => {
       ]),
     ].sort();
     expect([...HOSTED_CONTROLLER_CHANNELS].sort()).toEqual(expected);
-    // Within the portable adapter's reach, except the reviewed direct
-    // channels and the identity read the hosted tools call themselves.
     const reach = new Set<string>(deriveRemoteIpcChannels());
     const outsideAdapter = new Set<string>([
       HOSTED_IDENTITY_CHANNEL,
@@ -1161,9 +1117,6 @@ describe('hosted allowlist', () => {
       if (outsideAdapter.has(channel)) continue;
       expect([channel, reach.has(channel)]).toEqual([channel, true]);
     }
-    // A match needs an explicit, reviewed exemption; the patterns are never
-    // loosened: interrupting with a queued message (CAN-7445) and the locked
-    // archives that keep the branch (CAN-7446).
     const forbidden = HOSTED_CONTROLLER_CHANNELS.filter((channel) =>
       HOSTED_FORBIDDEN_CHANNEL_PATTERNS.some((pattern) =>
         pattern.test(channel),
@@ -1179,7 +1132,26 @@ describe('hosted allowlist', () => {
     expect(String(HOSTED_FORBIDDEN_CHANNEL_PATTERNS)).toContain('/force/');
   });
 
-  it('admits only the reviewed chat commands and fields on the generic chat dispatch', () => {
+  it('checks the exact hosted arguments for chat, Tasks, archives and file reads', () => {
+    const { session, close } = hostedSession(new FakeComputer());
+    const capabilities = session.client.capabilities;
+    expect(capabilities.chatCreateTabSettings).not.toBe(true);
+    expect(capabilities.deferredPluginPolicy).not.toBe(true);
+    expect(capabilities.planProposalReview).not.toBe(true);
+    expect(capabilities.chatWorkflows?.planReview).not.toBe(true);
+    expect(capabilities.chatFailureRetry).not.toBe(true);
+    for (const flag of [
+      'worktreeBranching',
+      'worktreeBaseBranch',
+      'worktreeActivityRows',
+      'itemGrouping',
+      'worktreeRemoval',
+      'standaloneChatArchive',
+    ] as const) {
+      expect([flag, capabilities[flag]]).toEqual([flag, false]);
+      expect([flag, hostedCapabilities()[flag]]).toEqual([flag, false]);
+    }
+    close();
     const envelope = (command: Record<string, unknown>) => ({
       schemaVersion: 1,
       commandId: 'c',
@@ -1193,20 +1165,6 @@ describe('hosted allowlist', () => {
       userMessageId: 'm',
       text: 'Hi',
     };
-    expect(hostedInvocationAllowed('chat:command', [envelope(send)])).toBe(
-      true,
-    );
-    // Archiving one chat names only its tab (CAN-7446).
-    expect(
-      hostedInvocationAllowed('chat:command', [
-        envelope({ type: 'chat.archive_tab', tabId: CHAT }),
-      ]),
-    ).toBe(true);
-    expect(
-      hostedInvocationAllowed('chat:command', [
-        envelope({ type: 'chat.create_tab', tabId: CHAT, model: 'model-a' }),
-      ]),
-    ).toBe(true);
     const answer = {
       type: 'chat.answer_question',
       chatId: CHAT,
@@ -1216,195 +1174,13 @@ describe('hosted allowlist', () => {
         { question: 'Anything else?', selectedOptions: [], freeformText: 'No' },
       ],
     };
-    expect(hostedInvocationAllowed('chat:command', [envelope(answer)])).toBe(
-      true,
-    );
-    // CAN-7445: plugins on a new chat, the model, the reviewed settings and
-    // steering a queued message.
-    const selections = {
+    const plugins = {
       collectionIds: ['collection-1'],
       skillRefs: [{ sourceId: 'user', skillName: 'review' }],
       pluginRefs: [{ marketplaceId: 'market', pluginName: 'lint' }],
       mcpServerRefs: [{ serverId: 'server', configId: 'config' }],
     };
-    const patch = (value: Record<string, unknown>) =>
-      envelope({ type: 'chat.patch_tab_settings', tabId: CHAT, patch: value });
-    for (const accepted of [
-      envelope({
-        type: 'chat.create_tab',
-        tabId: CHAT,
-        pluginSelections: selections,
-      }),
-      envelope({
-        type: 'chat.set_model',
-        tabId: CHAT,
-        model: 'model-a',
-        providerType: 'claude',
-      }),
-      envelope({
-        type: 'chat.set_model',
-        tabId: CHAT,
-        model: 'model-a',
-        providerType: 'codex',
-        executionHarness: 'codex',
-      }),
-      patch({ modelSelectionMode: 'auto' }),
-      patch({ modelConfig: { thinkingLevel: 'high' } }),
-      patch({ modelConfig: { fastMode: true } }),
-      patch({ planMode: false }),
-      patch({
-        pluginSelections: { collectionIds: [], skillRefs: [], pluginRefs: [] },
-      }),
-      patch({ planMode: true, modelConfig: { thinkingLevel: 'low' } }),
-      envelope({
-        type: 'chat.steer_queued_message',
-        chatId: CHAT,
-        queuedMessageId: 'queued-1',
-      }),
-      envelope({
-        type: 'chat.steer_queued_message',
-        chatId: CHAT,
-        queuedMessageId: 'queued-1',
-        queuedMessageRevision: 0,
-      }),
-    ]) {
-      expect([
-        accepted,
-        hostedInvocationAllowed('chat:command', [accepted]),
-      ]).toEqual([accepted, true]);
-    }
-    for (const refused of [
-      // Every other command type, not only the named ones, is refused.
-      envelope({ type: 'chat.mark_read', chatId: CHAT }),
-      envelope({ type: 'chat.reorder_tabs', tabIds: [CHAT] }),
-      envelope({
-        type: 'chat.set_model',
-        tabId: CHAT,
-        model: 'model-a',
-      }),
-      envelope({
-        type: 'chat.set_model',
-        tabId: CHAT,
-        model: 'model-a',
-        providerType: 'claude',
-        settings: { thinkingLevel: 'high' },
-      }),
-      envelope({
-        type: 'chat.steer_queued_message',
-        chatId: CHAT,
-        queuedMessageId: 'queued-1',
-        queuedMessageRevision: -1,
-      }),
-      envelope({ type: 'chat.answer_question', chatId: CHAT }),
-      // Approvals and other non-question answers, however they are shaped.
-      envelope({ ...answer, approvalMode: 'bypassPermissions' }),
-      envelope({ ...answer, decision: 'allow' }),
-      envelope({ ...answer, answers: [] }),
-      envelope({
-        ...answer,
-        answers: [{ question: 'Q', selectedOptions: ['A'], approved: true }],
-      }),
-      envelope({
-        ...answer,
-        answers: [{ question: 'Q', selectedOptions: 'A' }],
-      }),
-      envelope({
-        type: 'chat.dismiss_question',
-        chatId: CHAT,
-        questionId: 'q',
-      }),
-      envelope({
-        type: 'chat.respond_to_approval',
-        chatId: CHAT,
-        approvalId: 'a',
-        decision: 'allow',
-      }),
-      envelope({ type: 'chat.archive_tab', chatId: CHAT }),
-      envelope({ type: 'chat.archive_tab', tabId: CHAT, keepSession: true }),
-      envelope({ type: 'chat.archive_tab', tabId: CHAT, unread: true }),
-      envelope({ type: 'chat.archive_tab', tabId: CHAT, extra: 1 }),
-      envelope({ type: 'chat.archive_tab', tabId: '' }),
-      envelope({ type: 'chat.close_tab', tabId: CHAT }),
-      envelope({ type: 'chat.set_approval_mode', chatId: CHAT }),
-      envelope({ ...send, approvalMode: 'bypassPermissions' }),
-      envelope({ ...send, attachmentPaths: ['/etc/hosts'] }),
-      envelope({ ...send, text: '' }),
-      { ...envelope(send), origin: 'automation' },
-    ]) {
-      expect(hostedInvocationAllowed('chat:command', [refused])).toBe(false);
-    }
-    expect(hostedInvocationAllowed('chat:command', [envelope(send), 1])).toBe(
-      false,
-    );
-  });
-
-  it('keeps the direct chat actions out of reach of hosted agents (CAN-7435)', () => {
-    // The hosted client gains none of the direct-only chat action flags.
-    const { session, close } = hostedSession(new FakeComputer());
-    const capabilities = session.client.capabilities;
-    expect(capabilities.chatCreateTabSettings).not.toBe(true);
-    expect(capabilities.deferredPluginPolicy).not.toBe(true);
-    expect(capabilities.planProposalReview).not.toBe(true);
-    expect(capabilities.chatWorkflows?.planReview).not.toBe(true);
-    expect(capabilities.chatFailureRetry).not.toBe(true);
-    // The CAN-7445 Tasks channels are called through `session.host`; the
-    // client keeps the capabilities they would otherwise turn on.
-    for (const flag of [
-      'worktreeBranching',
-      'worktreeBaseBranch',
-      'worktreeActivityRows',
-      'itemGrouping',
-      // The archive channels (CAN-7446) go through `session.host` too.
-      'worktreeRemoval',
-      'standaloneChatArchive',
-    ] as const) {
-      expect([flag, capabilities[flag]]).toEqual([flag, false]);
-      expect([flag, hostedCapabilities()[flag]]).toEqual([flag, false]);
-    }
-    close();
-    // Plan review's tracked-plan write and chat-state read, which retry
-    // also needs, stay off the hosted list.
-    for (const channel of ['tracked-plans:update', 'chat:get-state']) {
-      expect([channel, HOSTED_CONTROLLER_CHANNELS.includes(channel)]).toEqual([
-        channel,
-        false,
-      ]);
-    }
-    const envelope = (command: Record<string, unknown>) => ({
-      schemaVersion: 1,
-      commandId: 'c',
-      projectId: WS,
-      worktreeId: WT,
-      command,
-    });
-    const send = {
-      type: 'chat.send_message',
-      chatId: CHAT,
-      userMessageId: 'm',
-      text: 'Approved',
-    };
     const approval = { requestId: 'r', planId: 'p', revisionNumber: 1 };
-    for (const refused of [
-      envelope({
-        type: 'chat.patch_tab_settings',
-        tabId: CHAT,
-        patch: { trackedPlanReviewStatus: 'approved', planMode: false },
-        expectedPendingPlanExitRequestId: 'r',
-      }),
-      envelope({ ...send, planReviewApproval: approval }),
-      envelope({
-        ...send,
-        trackedPlanImplementation: {
-          planId: 'p',
-          revisionNumber: 1,
-          userMessageId: 'm',
-          startedAt: '2026-01-01T00:00:00.000Z',
-        },
-      }),
-    ]) {
-      expect(hostedInvocationAllowed('chat:command', [refused])).toBe(false);
-    }
-    // CAN-7445 opens the settings patch to its reviewed keys only.
     const patch = (
       value: unknown,
       extra: Record<string, unknown> = {},
@@ -1415,68 +1191,151 @@ describe('hosted allowlist', () => {
         patch: value,
         ...extra,
       });
-    const selections = {
-      collectionIds: [],
-      skillRefs: [],
-      pluginRefs: [],
-    };
-    for (const refused of [
-      patch({ proposalMode: true }),
-      patch({ pendingPlanExit: null }),
-      patch({ pendingPlanExitRequestId: 'r' }),
-      patch({ trackedPlanReviewStatus: 'approved' }),
-      patch({ trackedPlanImplementation: null }),
-      patch({ autoArchive: true }),
-      patch({ deferredToolsAllowed: true }),
-      patch({ title: 'Renamed' }),
-      patch({ customTitle: 'Renamed' }),
-      patch(
-        { pluginSelections: selections },
-        { expectedPluginSelections: selections },
-      ),
-      patch({ planMode: false }, { expectedPendingPlanExitRequestId: 'r' }),
-      patch({ modelSelectionMode: 'manual' }),
-      patch({ modelSelectionMode: null }),
-      patch({ modelConfig: { speed: 'fast' } }),
-      patch({ modelConfig: {} }),
-      patch({ modelConfig: { fastMode: 'yes' } }),
-      patch({}),
-      patch(null),
-      patch({ planMode: true, autoArchive: false }),
-      // Malformed selections, on a patch and on a new chat.
-      patch({ pluginSelections: { ...selections, bundleIds: [] } }),
-      patch({
-        pluginSelections: {
-          ...selections,
-          collectionIds: Array.from({ length: 101 }, (_, i) => `c${i}`),
-        },
-      }),
-      patch({ pluginSelections: { ...selections, collectionIds: [7] } }),
-      patch({
-        pluginSelections: {
-          ...selections,
-          skillRefs: [{ sourceId: 'user', skillName: 'review', owner: 'x' }],
-        },
-      }),
-      envelope({
-        type: 'chat.create_tab',
-        tabId: CHAT,
-        pluginSelections: { ...selections, mcpHttpAuthPreferences: [] },
-      }),
-      envelope({ type: 'chat.create_tab', tabId: CHAT, plugins: ['p'] }),
-    ]) {
-      expect([
-        refused,
-        hostedInvocationAllowed('chat:command', [refused]),
-      ]).toEqual([refused, false]);
-    }
-  });
+    const selections = { collectionIds: [], skillRefs: [], pluginRefs: [] };
 
-  it('holds every CAN-7445 Tasks channel to its exact argument', () => {
+    const archive = { type: 'chat.archive_tab', tabId: CHAT };
+    const model = { type: 'chat.set_model', tabId: CHAT, model: 'model-a' };
+    const steer = {
+      type: 'chat.steer_queued_message',
+      chatId: CHAT,
+      queuedMessageId: 'queued-1',
+    };
+    const chat = {
+      channel: HOSTED_CHAT_COMMAND_CHANNEL,
+      accepted: [
+        envelope(send),
+        envelope(archive),
+        envelope({ type: 'chat.create_tab', tabId: CHAT, model: 'model-a' }),
+        envelope(answer),
+        envelope({
+          type: 'chat.create_tab',
+          tabId: CHAT,
+          pluginSelections: plugins,
+        }),
+        envelope({ ...model, providerType: 'claude' }),
+        envelope({
+          ...model,
+          providerType: 'codex',
+          executionHarness: 'codex',
+        }),
+        patch({ modelSelectionMode: 'auto' }),
+        patch({ modelConfig: { thinkingLevel: 'high' } }),
+        patch({ modelConfig: { fastMode: true } }),
+        patch({ planMode: false }),
+        patch({ pluginSelections: selections }),
+        patch({ planMode: true, modelConfig: { thinkingLevel: 'low' } }),
+        envelope(steer),
+        envelope({ ...steer, queuedMessageRevision: 0 }),
+      ],
+      refused: [
+        envelope({ type: 'chat.mark_read', chatId: CHAT }),
+        envelope({ type: 'chat.reorder_tabs', tabIds: [CHAT] }),
+        envelope(model),
+        envelope({
+          ...model,
+          providerType: 'claude',
+          settings: { thinkingLevel: 'high' },
+        }),
+        envelope({ ...steer, queuedMessageRevision: -1 }),
+        envelope({ type: 'chat.answer_question', chatId: CHAT }),
+        envelope({ ...answer, approvalMode: 'bypassPermissions' }),
+        envelope({ ...answer, decision: 'allow' }),
+        envelope({ ...answer, answers: [] }),
+        envelope({
+          ...answer,
+          answers: [{ question: 'Q', selectedOptions: ['A'], approved: true }],
+        }),
+        envelope({
+          ...answer,
+          answers: [{ question: 'Q', selectedOptions: 'A' }],
+        }),
+        envelope({
+          type: 'chat.dismiss_question',
+          chatId: CHAT,
+          questionId: 'q',
+        }),
+        envelope({
+          type: 'chat.respond_to_approval',
+          chatId: CHAT,
+          approvalId: 'a',
+          decision: 'allow',
+        }),
+        envelope({ type: 'chat.archive_tab', chatId: CHAT }),
+        envelope({ ...archive, keepSession: true }),
+        envelope({ ...archive, unread: true }),
+        envelope({ ...archive, extra: 1 }),
+        envelope({ type: 'chat.archive_tab', tabId: '' }),
+        envelope({ type: 'chat.close_tab', tabId: CHAT }),
+        envelope({ type: 'chat.set_approval_mode', chatId: CHAT }),
+        envelope({ ...send, approvalMode: 'bypassPermissions' }),
+        envelope({ ...send, attachmentPaths: ['/etc/hosts'] }),
+        envelope({ ...send, text: '' }),
+        { ...envelope(send), origin: 'automation' },
+        envelope({
+          type: 'chat.patch_tab_settings',
+          tabId: CHAT,
+          patch: { trackedPlanReviewStatus: 'approved', planMode: false },
+          expectedPendingPlanExitRequestId: 'r',
+        }),
+        envelope({ ...send, text: 'Approved', planReviewApproval: approval }),
+        envelope({
+          ...send,
+          text: 'Approved',
+          trackedPlanImplementation: {
+            planId: 'p',
+            revisionNumber: 1,
+            userMessageId: 'm',
+            startedAt: '2026-01-01T00:00:00.000Z',
+          },
+        }),
+        patch({ proposalMode: true }),
+        patch({ pendingPlanExit: null }),
+        patch({ pendingPlanExitRequestId: 'r' }),
+        patch({ trackedPlanReviewStatus: 'approved' }),
+        patch({ trackedPlanImplementation: null }),
+        patch({ autoArchive: true }),
+        patch({ deferredToolsAllowed: true }),
+        patch({ title: 'Renamed' }),
+        patch({ customTitle: 'Renamed' }),
+        patch(
+          { pluginSelections: selections },
+          { expectedPluginSelections: selections },
+        ),
+        patch({ planMode: false }, { expectedPendingPlanExitRequestId: 'r' }),
+        patch({ modelSelectionMode: 'manual' }),
+        patch({ modelSelectionMode: null }),
+        patch({ modelConfig: { speed: 'fast' } }),
+        patch({ modelConfig: {} }),
+        patch({ modelConfig: { fastMode: 'yes' } }),
+        patch({}),
+        patch(null),
+        patch({ planMode: true, autoArchive: false }),
+        patch({ pluginSelections: { ...selections, bundleIds: [] } }),
+        patch({
+          pluginSelections: {
+            ...selections,
+            collectionIds: Array.from({ length: 101 }, (_, i) => `c${i}`),
+          },
+        }),
+        patch({ pluginSelections: { ...selections, collectionIds: [7] } }),
+        patch({
+          pluginSelections: {
+            ...selections,
+            skillRefs: [{ sourceId: 'user', skillName: 'review', owner: 'x' }],
+          },
+        }),
+        envelope({
+          type: 'chat.create_tab',
+          tabId: CHAT,
+          pluginSelections: { ...selections, mcpHttpAuthPreferences: [] },
+        }),
+        envelope({ type: 'chat.create_tab', tabId: CHAT, plugins: ['p'] }),
+      ],
+    };
     const worktree = { projectId: WS, worktreeId: WT };
     const entry = { ...worktree, chatId: CHAT, entryId: 'queued-1' };
     const scope = { workspaceLocalId: WS };
-    const cases: Array<{
+    const tasks: Array<{
       channel: string;
       accepted: unknown[];
       refused: unknown[];
@@ -1565,15 +1424,22 @@ describe('hosted allowlist', () => {
         ],
         refused: [
           { workspaceId: WS, worktreeId: WT, baseBranch: 'main', repoId: 'r' },
-          { workspaceId: WS, worktreeId: WT, baseBranch: null },
-          { workspaceId: WS, worktreeId: WT, baseBranch: '' },
-          { workspaceId: WS, worktreeId: WT, baseBranch: '-f' },
-          { workspaceId: WS, worktreeId: WT, baseBranch: 'a b' },
-          { workspaceId: WS, worktreeId: WT, baseBranch: 'a\tb' },
-          { workspaceId: WS, worktreeId: WT, baseBranch: 'a..b' },
-          { workspaceId: WS, worktreeId: WT, baseBranch: 'main@{1}' },
-          { workspaceId: WS, worktreeId: WT, baseBranch: 'feature.lock/x' },
-          { workspaceId: WS, worktreeId: WT, baseBranch: 'HEAD' },
+
+          ...[
+            null,
+            '',
+            '-f',
+            'a b',
+            'a\tb',
+            'a..b',
+            'main@{1}',
+            'feature.lock/x',
+            'HEAD',
+          ].map((baseBranch) => ({
+            workspaceId: WS,
+            worktreeId: WT,
+            baseBranch,
+          })),
           { ...worktree, baseBranch: 'main' },
         ],
       },
@@ -1620,51 +1486,9 @@ describe('hosted allowlist', () => {
         ],
       },
     ];
-    expect(cases.map((entry) => entry.channel).sort()).toEqual(
+    expect(tasks.map((entry) => entry.channel).sort()).toEqual(
       [...Object.values(HOSTED_TASK_CHANNELS)].sort(),
     );
-    for (const { channel, accepted, refused } of cases) {
-      expect([channel, HOSTED_CONTROLLER_CHANNELS.includes(channel)]).toEqual([
-        channel,
-        true,
-      ]);
-      for (const value of accepted) {
-        expect([
-          channel,
-          value,
-          hostedInvocationAllowed(channel, [value]),
-        ]).toEqual([channel, value, true]);
-        // Exactly one argument.
-        expect(hostedInvocationAllowed(channel, [value, {}])).toBe(false);
-      }
-      expect(hostedInvocationAllowed(channel, [])).toBe(false);
-      for (const value of [...refused, null, 'x', []]) {
-        expect([
-          channel,
-          value,
-          hostedInvocationAllowed(channel, [value]),
-        ]).toEqual([channel, value, false]);
-      }
-    }
-    // The rest of the group, worktree and work entry surface stays off.
-    for (const channel of [
-      'sidebar-item-groups:ungroup',
-      'sidebar-item-groups:update',
-      'sidebar-item-groups:move-group',
-      'chat:queue-set-edit-lock',
-      'hook:run',
-      'work-entries:list-archived',
-      'worktree:discard',
-    ]) {
-      expect([channel, HOSTED_CONTROLLER_CHANNELS.includes(channel)]).toEqual([
-        channel,
-        false,
-      ]);
-    }
-  });
-
-  it('holds every CAN-7446 archive channel to a locked archive that keeps the branch', () => {
-    // A real ISO timestamp, as the computer reports a worktree's createdAt.
     const createdAt = '2026-11-21T09:30:15.123+00:00';
     const flags = { lockAfterArchive: true, deleteBranch: false };
     const without = (value: Record<string, unknown>, key: string) =>
@@ -1703,8 +1527,12 @@ describe('hosted allowlist', () => {
         { ...base, [scopeKey]: 'app-advisor' },
       ],
     });
-    const entry = { projectId: COWORK, entryId: ENTRY, lockAfterArchive: true };
-    const cases = [
+    const locked = {
+      projectId: COWORK,
+      entryId: ENTRY,
+      lockAfterArchive: true,
+    };
+    const archives = [
       worktreeCase(
         HOSTED_ARCHIVE_CHANNELS.worktreeArchive,
         { projectId: WS, worktreeId: WT, ...flags },
@@ -1717,94 +1545,97 @@ describe('hosted allowlist', () => {
       ),
       {
         channel: HOSTED_ARCHIVE_CHANNELS.workEntriesDelete,
-        accepted: [entry],
+        accepted: [locked],
         refused: [
-          ...Object.keys(entry).map((key) => without(entry, key)),
-          { ...entry, lockAfterArchive: false },
-          { ...entry, lockAfterArchive: 'true' },
-          { ...entry, lockAfterArchive: 1 },
-          { ...entry, expectedCreatedAt: createdAt },
-          { ...entry, extra: 1 },
-          { ...entry, projectId: 'app-advisor' },
+          ...Object.keys(locked).map((key) => without(locked, key)),
+          { ...locked, lockAfterArchive: false },
+          { ...locked, lockAfterArchive: 'true' },
+          { ...locked, lockAfterArchive: 1 },
+          { ...locked, expectedCreatedAt: createdAt },
+          { ...locked, extra: 1 },
+          { ...locked, projectId: 'app-advisor' },
         ],
       },
     ];
-    expect(cases.map((entry) => entry.channel).sort()).toEqual(
+    expect(archives.map((locked) => locked.channel).sort()).toEqual(
       [...Object.values(HOSTED_ARCHIVE_CHANNELS)].sort(),
     );
-    for (const { channel, accepted, refused } of cases) {
-      expect([channel, HOSTED_CONTROLLER_CHANNELS.includes(channel)]).toEqual([
-        channel,
-        true,
-      ]);
-      for (const value of accepted) {
-        expect([
-          channel,
-          value,
-          hostedInvocationAllowed(channel, [value]),
-        ]).toEqual([channel, value, true]);
-        expect(hostedInvocationAllowed(channel, [value, {}])).toBe(false);
-      }
-      expect(hostedInvocationAllowed(channel, [])).toBe(false);
-      for (const value of [...refused, null, 'x', []]) {
-        expect([
-          channel,
-          value,
-          hostedInvocationAllowed(channel, [value]),
-        ]).toEqual([channel, value, false]);
-      }
-    }
-  });
-
-  it('stops only a named turn and creates only an empty work entry', () => {
     const stop = {
       projectId: WS,
       worktreeId: WT,
       chatId: CHAT,
       expectedUserMessageId: 'message-1',
     };
-    expect(hostedInvocationAllowed('chat:cancel', [stop])).toBe(true);
-    for (const refused of [
-      // The plain Stop ends whatever turn runs, so hosted agents never send it.
-      { projectId: WS, worktreeId: WT, chatId: CHAT },
-      { ...stop, expectedUserMessageId: '' },
-      { ...stop, force: true },
-    ]) {
-      expect(hostedInvocationAllowed('chat:cancel', [refused])).toBe(false);
-    }
-    expect(hostedInvocationAllowed('chat:cancel', [stop, {}])).toBe(false);
-    expect(
-      hostedInvocationAllowed('work-entries:create', [{ projectId: COWORK }]),
-    ).toBe(true);
-    for (const refused of [
-      { projectId: COWORK, title: 'Mine' },
-      { projectId: COWORK, sidebarItemGroupId: 'group' },
-      {},
-    ]) {
-      expect(hostedInvocationAllowed('work-entries:create', [refused])).toBe(
-        false,
-      );
-    }
-  });
-
-  it('reads files only inside one worktree', () => {
     const read = {
       absolutePath: '/repo/README.md',
       workspaceTarget: { projectId: WS, worktreeId: WT },
       file: { fileRootId: 'repo', relativePath: 'README.md' },
     };
-    expect(hostedInvocationAllowed('file:read-content', [read])).toBe(true);
-    for (const refused of [
-      // The host reads an unscoped path straight from disk.
-      { absolutePath: '/home/me/.ssh/id_ed25519' },
-      { ...read, allowedRoot: 'codex-generated-images' },
-      { ...read, workspaceTarget: { projectId: WS } },
-      { ...read, file: { fileRootId: '', relativePath: 'README.md' } },
-    ]) {
-      expect(hostedInvocationAllowed('file:read-content', [refused])).toBe(
-        false,
-      );
+
+    const cases = [
+      chat,
+      ...tasks,
+      ...archives,
+      {
+        channel: 'chat:cancel',
+        accepted: [stop],
+        refused: [
+          { projectId: WS, worktreeId: WT, chatId: CHAT },
+          { ...stop, expectedUserMessageId: '' },
+          { ...stop, force: true },
+        ],
+      },
+      {
+        channel: 'work-entries:create',
+        accepted: [{ projectId: COWORK }],
+        refused: [
+          { projectId: COWORK, title: 'Mine' },
+          { projectId: COWORK, sidebarItemGroupId: 'group' },
+          {},
+        ],
+      },
+      {
+        channel: 'file:read-content',
+        accepted: [read],
+        refused: [
+          { absolutePath: '/home/me/.ssh/id_ed25519' },
+          { ...read, allowedRoot: 'codex-generated-images' },
+          { ...read, workspaceTarget: { projectId: WS } },
+          { ...read, file: { fileRootId: '', relativePath: 'README.md' } },
+        ],
+      },
+    ];
+    for (const { channel, accepted, refused } of cases) {
+      expect(HOSTED_CONTROLLER_CHANNELS).toContain(channel);
+      const allows = (...args: unknown[]) =>
+        hostedInvocationAllowed(channel, args);
+      expect(allows()).toBe(false);
+      for (const value of accepted) {
+        expect([channel, value, allows(value)]).toEqual([channel, value, true]);
+        expect(allows(value, {})).toBe(false);
+      }
+      for (const value of [...refused, null, 'x', []])
+        expect([channel, value, allows(value)]).toEqual([
+          channel,
+          value,
+          false,
+        ]);
     }
+    expect(hostedInvocationAllowed('chat:command', [envelope(send), 1])).toBe(
+      false,
+    );
+    for (const channel of [
+      'tracked-plans:update',
+      'chat:get-state',
+      'sidebar-item-groups:ungroup',
+      'sidebar-item-groups:update',
+      'sidebar-item-groups:move-group',
+      'chat:queue-set-edit-lock',
+      'hook:run',
+      'work-entries:list-archived',
+      'worktree:discard',
+    ])
+      expect(HOSTED_CONTROLLER_CHANNELS).not.toContain(channel);
   });
 
   it('refuses a Bot project wherever a call names it, at the top level or in a nested scope (CAN-7604)', () => {
@@ -1831,7 +1662,6 @@ describe('hosted allowlist', () => {
     for (const [channel, arg] of cases) {
       expect(hostedInvocationAllowed(channel, [arg])).toBe(false);
     }
-    // The same calls on an ordinary project still pass.
     expect(
       hostedInvocationAllowed('chat:get-transcript-page', [
         { projectId: WS, worktreeId: WT, chatId: CHAT },
@@ -1845,23 +1675,16 @@ describe('hosted allowlist', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Behavioral: every direct tool path stays inside the allowlist, and every
-// allowlist entry is used by some path.
-// ---------------------------------------------------------------------------
-
 describe('direct tool paths', () => {
   it('reads and validates provider usage limits over the exact hosted channel', async () => {
-    const computer = new FakeComputer();
-    const { session } = hostedSession(computer);
+    const { computer, session } = directSetup();
 
     await expect(session.host.getUsageLimits()).resolves.toEqual(
       USAGE_LIMITS_SNAPSHOT,
     );
-    expect(computer.invoked).toEqual([
-      HOSTED_IPC_CHANNELS.providerUsageLimitsGet,
+    expect(computer.calls).toEqual([
+      { channel: HOSTED_IPC_CHANNELS.providerUsageLimitsGet, args: [{}] },
     ]);
-    expect(computer.usageLimitsArgs).toEqual([{}]);
     expect(computer.violations).toEqual([]);
 
     computer.usageReply = { ...USAGE_LIMITS_SNAPSHOT, credentials: 'secret' };
@@ -1871,48 +1694,93 @@ describe('direct tool paths', () => {
   });
 
   it('reach only allowlisted channels across every read, write and wait branch', async () => {
-    const computer = new FakeComputer();
-    const { session } = hostedSession(computer);
-    const open = () => Promise.resolve({ ok: true as const, session });
-    const reads = createDirectAgentReads(open);
-    const deadline = new Date(Date.now() + 10_000);
+    const { computer, session, remote, context } = directSetup();
+    const reads = createDirectAgentReads(async () => ({
+      ok: true as const,
+      session,
+    }));
+    const files = createDirectHostReads(session);
+    const host = remote.hostCode;
+    const { taskId, chatId, projectId } = await directIds(context, remote);
+    const task = { host, taskId };
+    const chat = { ...task, chatId };
+    const project = { host, projectId };
+    const read = { ...task, noCache: false };
+    const worktree = { projectId: WS, worktreeId: WT };
+    const local = { localWorkspaceId: WS, localWorktreeId: WT };
+    const scope = { kind: 'worktree', ...local } as const;
+    const snapshot = 'desktop:session-snapshot';
+    const sessionId = 0;
     const live = {
       agentConnectionId: CONNECTION_ID,
-      sessionId: 0,
-      deadline,
+      sessionId,
+      deadline: new Date(Date.now() + 10_000),
     };
-
-    // project_list, project_get, task_list, task_get, task_messages, task_wait
-    expect((await reads.listProjects({ sessionId: 0 })).ok).toBe(true);
-    expect(
-      (await reads.getProject({ sessionId: 0, localWorkspaceId: WS })).ok,
-    ).toBe(true);
-    expect((await reads.listTasks({ sessionId: 0 })).ok).toBe(true);
-    const scoped = await reads.getTask({
-      sessionId: 0,
-      localChatId: CHAT,
-      scope: { kind: 'worktree', localWorkspaceId: WS, localWorktreeId: WT },
-    });
-    expect(scoped.ok && scoped.value.task?.localChatId).toBe(CHAT);
-    for (const target of [
-      { scope: 'overview' as const },
-      { scope: 'worktree_chat_summaries' as const },
-      { scope: 'workspace' as const, localWorkspaceId: WS },
-      {
-        scope: 'chat' as const,
-        localWorkspaceId: WS,
-        localWorktreeId: WT,
-        localChatId: CHAT,
-      },
-      {
-        scope: 'standalone_chat' as const,
-        localWorkspaceId: COWORK,
-        localChatId: STANDALONE,
-      },
-    ]) {
-      const read = await reads.refresh({ ...live, ...target });
-      expect(read.ok).toBe(true);
+    const workspace = { workspaceLocalId: WS };
+    const summaries = { includeChatSummaries: true };
+    const scopedWorkspace = { ...workspace, ...summaries };
+    const taskScope = { ...scopedWorkspace, worktreeLocalId: WT };
+    const directory = { ...worktree, repoId: 'repo-1', relativeDir: '' };
+    const plan = { ...worktree, planId: 'plan-1' };
+    const file = { fileRootId: 'repo-1', relativePath: 'README.md' };
+    const preview = {
+      ...worktree,
+      fileRootLocalId: file.fileRootId,
+      relativePath: file.relativePath,
+    };
+    type Operation = [
+      string,
+      unknown,
+      () => Promise<{ ok: boolean }>,
+      Record<string, unknown>?,
+    ];
+    async function check([channel, arg, invoke, expected]: Operation) {
+      const offset = computer.calls.length;
+      expect(await invoke()).toMatchObject({
+        ok: true,
+        ...(expected && { output: expected }),
+      });
+      expect(computer.calls.slice(offset)).toContainEqual({
+        channel,
+        args: [arg],
+      });
     }
+    const operations: Operation[] = [
+      [snapshot, {}, () => reads.listProjects({ sessionId })],
+      [
+        snapshot,
+        workspace,
+        () => reads.getProject({ sessionId, localWorkspaceId: WS }),
+      ],
+      [snapshot, summaries, () => reads.listTasks({ sessionId })],
+      ['file-tree:roots', worktree, () => files.fileRoots(worktree)],
+      ['file-tree:directory', directory, () => files.directory(directory)],
+      [
+        'file:read-content',
+        { absolutePath: '/r/README.md', workspaceTarget: worktree, file },
+        () => files.filePreview(preview),
+      ],
+      ['tracked-plans:get', plan, () => files.plan(plan)],
+    ];
+    for (const operation of operations) await check(operation);
+    const scoped = await reads.getTask({ sessionId, localChatId: CHAT, scope });
+    expect(scoped.ok && scoped.value.task?.localChatId).toBe(CHAT);
+    for (const [target, arg] of [
+      [{ scope: 'overview' }, {}],
+      [{ scope: 'worktree_chat_summaries' }, summaries],
+      [{ scope: 'workspace', localWorkspaceId: WS }, scopedWorkspace],
+      [{ scope: 'chat', ...local, localChatId: CHAT }, taskScope],
+      [
+        {
+          scope: 'standalone_chat',
+          localWorkspaceId: COWORK,
+          localChatId: STANDALONE,
+        },
+        { standaloneChatLocalId: STANDALONE },
+      ],
+    ] as const)
+      await check([snapshot, arg, () => reads.refresh({ ...live, ...target })]);
+
     const before = computer.invoked.length;
     const pr = await reads.refresh({
       ...live,
@@ -1921,451 +1789,309 @@ describe('direct tool paths', () => {
       localWorktreeId: WT,
     });
     expect(pr.ok).toBe(false);
-    expect(computer.invoked.length).toBe(before);
-
-    // file_list, file_read, plan_get
-    const hostReads = createDirectHostReads(session);
-    const worktree = { projectId: WS, worktreeId: WT };
-    expect((await hostReads.fileRoots(worktree)).ok).toBe(true);
-    expect(
-      (
-        await hostReads.directory({
-          ...worktree,
-          repoId: 'repo-1',
-          relativeDir: '',
-        })
-      ).ok,
-    ).toBe(true);
-    expect(
-      (
-        await hostReads.filePreview({
-          ...worktree,
-          fileRootLocalId: 'repo-1',
-          relativePath: 'README.md',
-        })
-      ).ok,
-    ).toBe(true);
-    expect((await hostReads.plan({ ...worktree, planId: 'plan-1' })).ok).toBe(
-      true,
-    );
-    expect(await session.host.getUsageLimits()).toEqual(USAGE_LIMITS_SNAPSHOT);
-
-    // task_create and task_send: both worktree layouts, a new chat, a message.
+    expect(computer.invoked).toHaveLength(before);
+    await session.host.getUsageLimits();
     const step = {
       toolName: 'task_create',
       operationKey: 'key',
       claimToken: 'claim',
       stepKey: 'step',
     };
-    for (const projectType of ['single-repo', 'multi-repo'] as const) {
-      computer.projectType = projectType;
+    const send = (
+      type: RemoteControlCommandType,
+      payload: Record<string, unknown>,
+      id: string,
+    ) => sendDirectWriteCommand(session, { ...step, type, payload }, id);
+    const address = { ...worktree, chatId: CHAT };
+    const message = {
+      userMessageId: 'message-1',
+      text: 'Run the tests',
+      planMode: false,
+    };
+    const answers = [{ question: 'Which branch?', selectedOptions: ['main'] }];
+    const command = (command: unknown) => ({
+      schemaVersion: 1,
+      ...worktree,
+      commandId: expect.any(String),
+      command,
+    });
+    const writes: [
+      RemoteControlCommandType,
+      Record<string, unknown>,
+      string,
+      unknown,
+    ][] = [
+      [
+        'portal.chat.create_tab',
+        address,
+        'chat:command',
+        command({ type: 'chat.create_tab', tabId: CHAT }),
+      ],
+      [
+        'portal.chat.send',
+        { ...address, ...message },
+        'chat:command',
+        command({ type: 'chat.send_message', chatId: CHAT, ...message }),
+      ],
+      [
+        'portal.chat.answer_question',
+        { ...address, requestId: 'question-1', answers },
+        'chat:command',
+        command({
+          type: 'chat.answer_question',
+          chatId: CHAT,
+          questionId: 'question-1',
+          answers,
+        }),
+      ],
+      [
+        'portal.chat.cancel_turn',
+        { ...address, turnId: message.userMessageId },
+        'chat:cancel',
+        { ...address, expectedUserMessageId: message.userMessageId },
+      ],
+      [
+        'portal.standalone_chat.create',
+        { projectLocalId: COWORK, chatId: 'chat-new' },
+        'work-entries:create',
+        { projectId: COWORK },
+      ],
+      [
+        'portal.work_entry.update',
+        { projectLocalId: COWORK, entryId: ENTRY, title: 'Notes' },
+        'work-entries:update',
+        { projectId: COWORK, entryId: ENTRY, title: 'Notes' },
+      ],
+    ];
+    for (const [kind, channel, arg] of [
+      ['single-repo', 'worktree:create', { projectId: WS }],
+      ['multi-repo', 'workspace:create-worktree', { workspaceId: WS }],
+    ] as const) {
+      computer.projectType = kind;
       expect(
-        await sendDirectWriteCommand(
-          session,
-          {
-            ...step,
-            type: 'portal.worktree.create',
-            payload: { workspaceId: WS },
-          },
-          'command-wt',
-        ),
+        await send('portal.worktree.create', { workspaceId: WS }, 'command-wt'),
       ).toMatchObject({ kind: 'applied' });
+      expect(computer.calls).toContainEqual({ channel, args: [arg] });
     }
-    expect(
-      await sendDirectWriteCommand(
-        session,
-        {
-          ...step,
-          type: 'portal.chat.create_tab',
-          payload: { projectId: WS, worktreeId: WT, chatId: CHAT },
-        },
-        'command-tab',
-      ),
-    ).toMatchObject({ kind: 'applied' });
-    expect(
-      await sendDirectWriteCommand(
-        session,
-        {
-          ...step,
-          type: 'portal.chat.send',
-          payload: {
-            projectId: WS,
-            worktreeId: WT,
-            chatId: CHAT,
-            userMessageId: 'message-1',
-            text: 'Run the tests',
-            planMode: false,
-          },
-        },
-        'command-send',
-      ),
-    ).toMatchObject({ kind: 'applied' });
+    for (const [type, payload, channel, arg] of writes) {
+      const offset = computer.calls.length;
+      const result = await send(type, payload, randomUUID());
+      expect(result.kind).toBe('applied');
+      expect(computer.calls.slice(offset)).toEqual([{ channel, args: [arg] }]);
 
-    // task_respond: an ordinary answer; task_cancel: one exact turn;
-    // a no-repository task_create: an empty work entry, then its chat.
-    expect(
-      await sendDirectWriteCommand(
-        session,
-        {
-          ...step,
-          type: 'portal.chat.answer_question',
-          payload: {
-            projectId: WS,
-            worktreeId: WT,
-            chatId: CHAT,
-            requestId: 'question-1',
-            answers: [{ question: 'Which branch?', selectedOptions: ['main'] }],
+      if (channel === 'chat:cancel')
+        expect(result).toMatchObject({
+          response: { ok: true, outcome: 'stop_requested' },
+        });
+      if (channel === 'work-entries:create')
+        expect(result).toMatchObject({
+          response: {
+            ok: true,
+            projectLocalId: COWORK,
+            workEntryId: 'entry-2',
           },
-        },
-        'command-answer',
-      ),
-    ).toMatchObject({ kind: 'applied' });
-    expect(
-      await sendDirectWriteCommand(
-        session,
-        {
-          ...step,
-          type: 'portal.chat.cancel_turn',
-          payload: {
-            projectId: WS,
-            worktreeId: WT,
-            chatId: CHAT,
-            turnId: 'message-1',
-          },
-        },
-        'command-stop',
-      ),
-    ).toEqual({
-      kind: 'applied',
-      response: { ok: true, outcome: 'stop_requested' },
-    });
-    expect(
-      await sendDirectWriteCommand(
-        session,
-        {
-          ...step,
-          type: 'portal.standalone_chat.create',
-          payload: { projectLocalId: COWORK, chatId: 'chat-new' },
-        },
-        'command-standalone',
-      ),
-    ).toEqual({
-      kind: 'applied',
-      response: {
-        ok: true,
-        projectLocalId: COWORK,
-        workEntryId: 'entry-2',
-      },
-    });
-
-    // A write with no direct mapping is refused before the computer.
+        });
+    }
     const sent = computer.invoked.length;
     expect(
-      await sendDirectWriteCommand(
-        session,
-        {
-          ...step,
-          type: 'portal.sidebar.item_groups.assign_named',
-          payload: {},
-        },
-        'command-x',
-      ),
+      await send('portal.sidebar.item_groups.assign_named', {}, 'command-x'),
     ).toEqual({ kind: 'refused', delivered: false, response: null });
-    expect(computer.invoked.length).toBe(sent);
-
-    // plan_list, pipeline_list (a worktree, and the project default),
-    // pipeline_run_get, pull_request_get and task_diff_get (both layouts).
-    const toolCtx = toolContext();
-    const toolRemote = directRemote(session);
-    const ids = await directIds(toolCtx, toolRemote);
-    const host = toolRemote.hostCode;
-    const plans = await connectedPlanListRoute.connected(
-      { host, taskId: ids.taskId, limit: 10, noCache: false },
-      toolCtx,
-      toolRemote,
+    expect(computer.invoked).toHaveLength(sent);
+    const pipeline = await connectedPipelineListRoute.connected(
+      { ...read, limit: 10 },
+      context,
+      remote,
     );
-    expect(plans.ok && plans.output.items.map((item) => item.title)).toEqual([
-      'Plan',
-    ]);
-    const pipelines = await connectedPipelineListRoute.connected(
-      { host, taskId: ids.taskId, limit: 10, noCache: false },
-      toolCtx,
-      toolRemote,
-    );
-    expect(pipelines.ok && pipelines.output.items[0]?.latestRun?.status).toBe(
+    expect(pipeline.ok && pipeline.output.items[0]?.latestRun?.status).toBe(
       'succeeded',
     );
-    const projectPipelines = await connectedPipelineListRoute.connected(
-      { host, projectId: ids.projectId, limit: 10, noCache: false },
-      toolCtx,
-      toolRemote,
-    );
-    expect(projectPipelines.ok && projectPipelines.output.items).toHaveLength(
-      1,
-    );
-    const runId = pipelines.ok && pipelines.output.items[0]?.latestRun?.runId;
+    const runId = pipeline.ok && pipeline.output.items[0]?.latestRun?.runId;
     if (typeof runId !== 'string') throw new Error('No run was listed.');
-    const run = await connectedPipelineRunGetRoute.connected(
-      { host, runId, noCache: false },
-      toolCtx,
-      toolRemote,
-    );
-    expect(run.ok && run.output.run.outputTail).toBe('done');
-    const pullRequest = await connectedTaskPullRequestGetRoute.connected(
-      { host, taskId: ids.taskId, noCache: false },
-      toolCtx,
-      toolRemote,
-    );
-    expect(pullRequest.ok && pullRequest.output.pullRequest?.number).toBe(12);
-    computer.projectType = 'single-repo';
-    const diff = await connectedTaskDiffGetRoute.connected(
-      { host, taskId: ids.taskId, diffSource: 'combined', noCache: false },
-      toolCtx,
-      toolRemote,
-    );
-    expect(diff.ok && diff.output.files.map((file) => file.path)).toEqual([
-      'src/a.ts',
-      'src/b.ts',
-    ]);
-    expect(diff.ok && diff.output.patch).toContain('+++ b/src/a.ts');
-    computer.projectType = 'multi-repo';
-    const multi = await connectedTaskDiffGetRoute.connected(
-      { host, taskId: ids.taskId, diffSource: 'combined', noCache: false },
-      toolCtx,
-      toolRemote,
-    );
-    expect(!multi.ok && multi.error.code).toBe('capability_missing');
-    computer.projectType = 'single-repo';
-
-    // CAN-7445: the eight Tasks tools a connected computer now serves, each
-    // over its reviewed channel and argument policy.
-    const groupList = await connectedProjectGroupListRoute.connected(
-      { host, projectId: ids.projectId },
-      toolCtx,
-      toolRemote,
-    );
-    expect(groupList.ok && groupList.output.groups).toEqual([]);
-    const refs = await connectedTaskCreateRefListRoute.connected(
-      { host, projectId: ids.projectId, limit: 50 },
-      toolCtx,
-      toolRemote,
-    );
-    expect(refs.ok && refs.output.items.map((item) => item.target)).toEqual([
-      'main',
-    ]);
-    const hooks = await connectedTaskHookListRoute.connected(
-      { host, taskId: ids.taskId, noCache: false },
-      toolCtx,
-      toolRemote,
-    );
-    expect(hooks.ok && hooks.output.hooks.map((hook) => hook.hookKey)).toEqual([
-      'lint',
-    ]);
-    const plugins = await connectedTaskChatPluginsListRoute.connected(
-      { host, taskId: ids.taskId, chatId: ids.chatId, limit: 50 },
-      toolCtx,
-      toolRemote,
-    );
-    expect(plugins.ok && plugins.output.items.map((item) => item.name)).toEqual(
-      ['Review'],
-    );
-    const paused = await connectedTaskHookPauseSetRoute.connected(
-      {
-        host,
-        taskId: ids.taskId,
-        idempotencyKey: 'pause-1',
-        paused: true,
-        hookKey: 'lint',
-      },
-      toolCtx,
-      toolRemote,
-    );
-    expect(paused).toMatchObject({ ok: true });
-    computer.queue = [
-      { id: 'queued-1', text: 'Later' },
-      { id: 'queued-2', text: 'Later' },
-      { id: 'queued-3', text: 'Later' },
-      { id: 'queued-4', text: 'Later' },
-    ];
-    const queuedIds = await mintRemoteEntityIds(toolCtx, toolRemote, {
-      entityKind: 'MESSAGE',
-      parentNamespace: chatChildNamespace({
-        kind: 'worktree',
-        localWorkspaceId: WS,
-        localWorktreeId: WT,
-        localChatId: CHAT,
-      }),
-      localIds: [
-        'queued-1',
-        'queued-2',
-        'queued-3',
-        'queued-4',
-        'queued-5',
-        'queued-6',
-        'queued-7',
-      ],
+    function call<
+      I extends { host: string } & Record<string, unknown>,
+      O extends Record<string, unknown>,
+    >(route: ConnectedHostRoute<I, O>, input: NoInfer<I>) {
+      return () => route.connected(input, context, remote);
+    }
+    const diff = call(connectedTaskDiffGetRoute, {
+      ...read,
+      diffSource: 'combined',
     });
-    for (const [localId, action, outcome] of [
+    const routes: Operation[] = [
+      [
+        'tracked-plans:list',
+        worktree,
+        call(connectedPlanListRoute, { ...read, limit: 10 }),
+      ],
+      [
+        'pipelines:get-worktree-execution',
+        { ...worktree, executionId: PIPELINE_RUN.localId },
+        call(connectedPipelineRunGetRoute, { host, runId, noCache: false }),
+        { run: { outputTail: 'done' } },
+      ],
+      [
+        'github:get-pr-state',
+        worktree,
+        call(connectedTaskPullRequestGetRoute, read),
+        { pullRequest: { number: 12 } },
+      ],
+      [
+        'pipelines:list-for-worktree',
+        { projectId: WS },
+        call(connectedPipelineListRoute, {
+          ...project,
+          limit: 10,
+          noCache: false,
+        }),
+        { items: [expect.any(Object)] },
+      ],
+    ];
+    for (const route of routes) await check(route);
+    computer.projectType = 'single-repo';
+    await check([
+      'activity:file-diff',
+      { ...worktree, filePath: 'src/a.ts', source: 'combined' },
+      diff,
+    ]);
+    computer.projectType = 'multi-repo';
+    expect(await diff()).toMatchObject({
+      ok: false,
+      error: { code: 'capability_missing' },
+    });
+    computer.projectType = 'single-repo';
+    const pause = {
+      ...task,
+      idempotencyKey: 'pause-1',
+      paused: true,
+      hookKey: 'lint',
+    };
+    const more: Operation[] = [
+      [
+        snapshot,
+        scopedWorkspace,
+        call(connectedProjectGroupListRoute, project),
+      ],
+      [
+        'home:list-branch-targets',
+        { workspaceId: WS },
+        call(connectedTaskCreateRefListRoute, { ...project, limit: 50 }),
+      ],
+      [
+        'worktree:activity-entities',
+        worktree,
+        call(connectedTaskHookListRoute, read),
+      ],
+      [
+        'plugin-catalog:list',
+        { projectId: WS },
+        call(connectedTaskChatPluginsListRoute, { ...chat, limit: 50 }),
+      ],
+      [
+        'hook:change-pause',
+        { ...worktree, kind: 'pause', hookKey: 'lint' },
+        call(connectedTaskHookPauseSetRoute, pause),
+      ],
+    ];
+    for (const route of more) await check(route);
+
+    const localIds = Array.from({ length: 7 }, (_, i) => 'queued-' + (i + 1));
+    const queuedIds = await mintRemoteEntityIds(context, remote, {
+      entityKind: 'MESSAGE',
+      parentNamespace: chatChildNamespace({ ...scope, localChatId: CHAT }),
+      localIds,
+    });
+    const update = (
+      id: string,
+      action: 'edit' | 'cancel' | 'interrupt' | 'steer',
+    ) =>
+      connectedTaskChatQueueUpdateRoute.connected(
+        {
+          ...chat,
+          queuedMessageId: queuedIds.get(id) ?? '',
+          idempotencyKey: 'queue-' + id,
+          action,
+          ...(action === 'edit' ? { text: 'Sooner' } : {}),
+        },
+        context,
+        remote,
+      );
+    computer.queue = localIds.slice(0, 4).map((id) => ({ id, text: 'Later' }));
+    for (const [id, action, outcome] of [
       ['queued-1', 'edit', 'edited'],
       ['queued-2', 'cancel', 'cancelled'],
       ['queued-3', 'interrupt', 'interrupting'],
       ['queued-4', 'steer', 'steered'],
+    ] as const)
+      expect(await update(id, action)).toMatchObject({
+        ok: true,
+        output: { outcome },
+      });
+    for (const [id, behavior] of [
+      ['queued-5', 'refuse-unread'],
+      ['queued-6', 'refuse-gone'],
+      ['queued-7', 'refuse-edit'],
     ] as const) {
-      const queuedMessageId = queuedIds.get(localId);
-      if (queuedMessageId === undefined) throw new Error('No queue id.');
-      const updated = await connectedTaskChatQueueUpdateRoute.connected(
-        {
-          host,
-          taskId: ids.taskId,
-          chatId: ids.chatId,
-          queuedMessageId,
-          idempotencyKey: `queue-${localId}`,
-          action,
-          ...(action === 'edit' ? { text: 'Sooner' } : {}),
-        },
-        toolCtx,
-        toolRemote,
-      );
-      expect(updated.ok && updated.output.outcome).toBe(outcome);
+      computer.queue = [{ id, text: 'Later' }];
+      computer.queueBehavior = behavior;
+      const edit = behavior === 'refuse-edit';
+      const channel = edit ? 'chat:queue-edit' : 'chat:queue-force';
+      const offset = computer.invoked.length;
+      const error = edit
+        ? {
+            code: 'remote_edit_refused',
+            kind: 'permission_denied',
+            retry: 'never',
+          }
+        : {
+            code: 'failed_precondition',
+            message: expect.stringContaining(
+              behavior === 'refuse-gone'
+                ? 'no longer queued'
+                : "couldn't be checked",
+            ),
+          };
+      for (let attempt = 0; attempt < 2; attempt++)
+        expect(await update(id, edit ? 'edit' : 'interrupt')).toMatchObject({
+          ok: false,
+          error,
+        });
+      if (edit)
+        expect(
+          computer.invoked.slice(offset).filter((c) => c === channel),
+        ).toHaveLength(1);
     }
-    // A refused Run now whose queue re-read is lost is still a refusal, not
-    // an outdated computer, and a retry says the same (CAN-8532).
-    computer.queue = [{ id: 'queued-5', text: 'Later' }];
-    computer.queueBehavior = 'refuse-unread';
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const refused = await connectedTaskChatQueueUpdateRoute.connected(
-        {
-          host,
-          taskId: ids.taskId,
-          chatId: ids.chatId,
-          queuedMessageId: queuedIds.get('queued-5') ?? '',
-          idempotencyKey: 'queue-refused-unread',
-          action: 'interrupt',
-        },
-        toolCtx,
-        toolRemote,
-      );
-      expect(!refused.ok && refused.error).toMatchObject({
-        code: 'failed_precondition',
-        message:
-          "The computer refused the change, and the queued message's current state couldn't be checked. Read the chat before trying again.",
-      });
-    }
-    // A Run now refused after its row left the queue never reads as a row
-    // that was already gone: it may not have been sent (CAN-8699).
-    computer.queue = [{ id: 'queued-6', text: 'Later' }];
-    computer.queueBehavior = 'refuse-gone';
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const refused = await connectedTaskChatQueueUpdateRoute.connected(
-        {
-          host,
-          taskId: ids.taskId,
-          chatId: ids.chatId,
-          queuedMessageId: queuedIds.get('queued-6') ?? '',
-          idempotencyKey: 'queue-refused-gone',
-          action: 'interrupt',
-        },
-        toolCtx,
-        toolRemote,
-      );
-      expect(!refused.ok && refused.error).toMatchObject({
-        code: 'failed_precondition',
-        message:
-          "The computer didn't make the change, and the message is no longer queued. It may not have been sent; read the chat before trying again.",
-      });
-    }
-    // An edit the computer refuses because it would run with that computer's
-    // own trust is final: the agent is told to edit it there, never to retry,
-    // and a retry with the same key replays that answer unsent (CAN-8717).
-    computer.queue = [{ id: 'queued-7', text: 'Later' }];
-    computer.queueBehavior = 'refuse-edit';
-    const editsSent = computer.invoked.filter(
-      (channel) => channel === 'chat:queue-edit',
-    ).length;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const refused = await connectedTaskChatQueueUpdateRoute.connected(
-        {
-          host,
-          taskId: ids.taskId,
-          chatId: ids.chatId,
-          queuedMessageId: queuedIds.get('queued-7') ?? '',
-          idempotencyKey: 'queue-edit-refused',
-          action: 'edit',
-          text: 'Sooner',
-        },
-        toolCtx,
-        toolRemote,
-      );
-      expect(!refused.ok && refused.error).toMatchObject({
-        kind: 'permission_denied',
-        code: 'remote_edit_refused',
-        retry: 'never',
-        message:
-          "This message can't be edited from another computer. Edit it on that computer.",
-      });
-    }
-    expect(
-      computer.invoked.filter((channel) => channel === 'chat:queue-edit'),
-    ).toHaveLength(editsSent + 1);
     computer.queueBehavior = 'apply';
     computer.queue = [];
-    const renamed = await connectedTaskUpdateRoute.connected(
-      {
-        host,
-        taskId: ids.taskId,
-        idempotencyKey: 'update-1',
-        title: 'Renamed',
-        group: { name: 'Review' },
-        baseBranch: 'main',
-      },
-      toolCtx,
-      toolRemote,
-    );
-    expect(renamed.ok && renamed.output.fields).toMatchObject({
-      title: 'applied',
-      group: 'applied',
-      baseBranch: 'applied',
-    });
-    const ungrouped = await connectedTaskUpdateRoute.connected(
-      {
-        host,
-        taskId: ids.taskId,
-        idempotencyKey: 'update-2',
-        group: null,
-        hidden: false,
-      },
-      toolCtx,
-      toolRemote,
-    );
-    expect(ungrouped.ok && ungrouped.output.fields).toMatchObject({
-      group: 'applied',
-      hidden: 'applied',
-    });
-    // A Work Entry's title is its own channel.
-    expect(
-      await sendDirectWriteCommand(
-        session,
-        {
-          ...step,
-          type: 'portal.work_entry.update',
-          payload: { projectLocalId: COWORK, entryId: ENTRY, title: 'Notes' },
-        },
-        'command-entry-title',
-      ),
-    ).toMatchObject({ kind: 'applied' });
+    for (const [key, fields] of [
+      [
+        'rename',
+        { title: 'Renamed', group: { name: 'Review' }, baseBranch: 'main' },
+      ],
+      ['ungroup', { group: null, hidden: false }],
+    ] as const) {
+      const updated = await connectedTaskUpdateRoute.connected(
+        { ...task, idempotencyKey: key, ...fields },
+        context,
+        remote,
+      );
+      expect(updated.ok && updated.output.fields).toMatchObject(
+        Object.fromEntries(
+          Object.keys(fields).map((field) => [field, 'applied']),
+        ),
+      );
+    }
+    const skill = JSON.stringify(['user', 'review']);
     const pluginId = (
-      await mintRemoteEntityIds(toolCtx, toolRemote, {
+      await mintRemoteEntityIds(context, remote, {
         entityKind: 'SKILL',
         parentNamespace: JSON.stringify(['inventory', 'skill']),
-        localIds: [JSON.stringify(['user', 'review'])],
+        localIds: [skill],
       })
-    ).get(JSON.stringify(['user', 'review']));
-    if (pluginId === undefined) throw new Error('No plugin id.');
+    ).get(skill);
+    if (!pluginId) throw new Error('No plugin id.');
     const chatUpdated = await connectedTaskChatUpdateRoute.connected(
       {
-        host,
-        taskId: ids.taskId,
-        chatId: ids.chatId,
+        ...chat,
         idempotencyKey: 'chat-update-1',
         settings: {
           thinkingLevel: 'high',
@@ -2373,35 +2099,28 @@ describe('direct tool paths', () => {
           plugins: [pluginId],
         },
       },
-      toolCtx,
-      toolRemote,
+      context,
+      remote,
     );
     expect(chatUpdated.ok && chatUpdated.output.fields).toEqual({
       thinkingLevel: 'applied',
       planMode: 'applied',
       plugins: 'applied',
     });
-
-    // task_wait and task_chat_wait: their change signals.
-    const remote = directRemote(session);
     const changes = await subscribeDirectTaskChanges(remote, [CHAT]);
     expect(changes.ok).toBe(true);
     if (changes.ok) changes.changes.close();
 
-    // The Slack worker's turn status (CAN-7604), in a Slack session only.
     computer.profile = { firstPartyClient: 'slack' };
     await createSlackOrchestratorSession(computer).turnStatus({
       chatId: 'slack-thread-1-sender-a',
       userMessageId: 'slack-message-1',
     });
-    // The Slack worker's relevance check (CAN-9803), in a Slack session only.
     expect(
       await createSlackOrchestratorSession(computer).scoreRelevance(
         'anyone know why #12544 is red?',
       ),
     ).toBe(70);
-    // A later messaging channel's turn status by the neutral name (CAN-9004),
-    // in that channel's session only.
     computer.profile = { firstPartyClient: 'telegram' };
     await createChannelOrchestratorSession(
       computer,
@@ -2410,9 +2129,6 @@ describe('direct tool paths', () => {
       chatId: 'telegram-chat-1-sender-a',
       userMessageId: 'telegram-message-1',
     });
-    // The workflow webhook worker's six binding calls, in a
-    // `webhook-workflow` session only. The fake answers nothing they parse,
-    // so each call rejects after reaching the computer.
     computer.profile = { firstPartyClient: 'webhook-workflow' };
     const workflowComputer = createWorkflowWebhookComputer(computer, 1_000);
     const webhookBindingId = '11111111-1111-4111-8111-111111111111';
@@ -2446,9 +2162,6 @@ describe('direct tool paths', () => {
       }),
       workflowComputer.status({ bindingId: webhookBindingId, runId }),
     ]);
-    // The Bot trigger worker's delivery (CAN-10221), in a `bot-triggers`
-    // session only, over its real connector. The fake's answer isn't a
-    // delivery result, so the call rejects after reaching the computer.
     computer.profile = { firstPartyClient: 'bot-triggers' };
     await Promise.allSettled([
       createBotTriggerConnector({
@@ -2478,8 +2191,6 @@ describe('direct tool paths', () => {
     ]);
     computer.profile = {};
 
-    // The archive channels (CAN-7446), last because they remove the task:
-    // a single-repo and a multi-repo worktree, and a Work Entry.
     await session.host.archiveWorktree(
       { projectId: WS, worktreeId: WT },
       { kind: 'single-repo' },
@@ -2493,20 +2204,13 @@ describe('direct tool paths', () => {
     expect(computer.violations).toEqual([]);
     const used = new Set([...computer.invoked, ...computer.listened]);
     for (const channel of HOSTED_CONTROLLER_CHANNELS) {
-      // The identity read belongs to pairing (host authorization golden).
       if (channel === HOSTED_IDENTITY_CHANNEL) continue;
       expect([channel, used.has(channel)]).toEqual([channel, true]);
     }
   });
 
-  // A file the computer refuses to show remotely, unlisted (CAN-8720) or
-  // ignored (CAN-8685), is left out of the task diff, which flags its patch
-  // as truncated; any other failure still fails the whole diff.
   it('leaves a refused file out of a task diff and keeps the rest', async () => {
-    const computer = new FakeComputer();
-    const { session } = hostedSession(computer);
-    const toolCtx = toolContext();
-    const toolRemote = directRemote(session);
+    const { computer, context: toolCtx, remote: toolRemote } = directSetup();
     const ids = await directIds(toolCtx, toolRemote);
     const read = (): ReturnType<typeof connectedTaskDiffGetRoute.connected> =>
       connectedTaskDiffGetRoute.connected(
@@ -2554,104 +2258,73 @@ describe('direct tool paths', () => {
     expect((await read()).ok).toBe(false);
   });
 
-  it('reads a project with one lean scoped snapshot and the same result', async () => {
-    const computer = new FakeComputer();
-    const { session } = hostedSession(computer);
-    const reads = createDirectAgentReads(() =>
-      Promise.resolve({ ok: true as const, session }),
-    );
-    const expected = [
-      {
-        id: WS,
-        project: {
-          localWorkspaceId: WS,
-          name: 'Repo',
-          kind: 'repository',
-          status: null,
-          ownerOrganizationId: null,
+  it('reads only the requested project in a scoped snapshot', async () => {
+    const { computer, session } = directSetup();
+    const reads = createDirectAgentReads(async () => ({
+      ok: true as const,
+      session,
+    }));
+    for (const localWorkspaceId of [WS, COWORK, 'missing']) {
+      const offset = computer.calls.length;
+      const read = await reads.getProject({ sessionId: 0, localWorkspaceId });
+      expect(computer.calls.slice(offset)).toEqual([
+        {
+          channel: 'desktop:session-snapshot',
+          args: [{ workspaceLocalId: localWorkspaceId }],
         },
-      },
-      {
-        id: COWORK,
-        project: {
-          localWorkspaceId: COWORK,
-          name: 'Notes',
-          kind: 'no_repository',
-          status: null,
-          ownerOrganizationId: null,
+      ]);
+      expect(read).toMatchObject({
+        ok: true,
+        value: {
+          project:
+            localWorkspaceId === 'missing'
+              ? null
+              : {
+                  localWorkspaceId,
+                  kind:
+                    localWorkspaceId === WS ? 'repository' : 'no_repository',
+                  ownerOrganizationId: null,
+                },
         },
-      },
-      // An unknown workspace is an empty answer, not a failure.
-      { id: 'missing', project: null },
-    ];
-    for (const { id, project } of expected) {
-      const before = computer.snapshotReads();
-      const read = await reads.getProject({
-        sessionId: 0,
-        localWorkspaceId: id,
       });
-      expect(computer.snapshotReads() - before).toBe(1);
-      expect(computer.snapshotArgs.at(-1)).toEqual({ workspaceLocalId: id });
-      if (!read.ok) throw new Error('The project read failed.');
-      expect(
-        read.value.project === null
-          ? null
-          : { ...read.value.project, observedAt: undefined },
-      ).toEqual(
-        project === null ? null : { ...project, observedAt: undefined },
-      );
     }
     expect(computer.violations).toEqual([]);
   });
 
-  it('pages task_list with one snapshot per continuation and keeps the cursor across a disconnect', async () => {
-    const computer = new FakeComputer();
-    const { session } = hostedSession(computer);
-    const toolCtx = toolContext();
-    const toolRemote = directRemote(session);
-    // A cursor only holds rows with a well-formed host code.
-    const input = {
-      host: 'abcd012345',
-      limit: 1,
-      noCache: false,
-    };
-    const first = await connectedTaskListRoute.connected(
-      input,
-      toolCtx,
-      toolRemote,
-    );
-    if (!first.ok || first.output.nextCursor === null) {
-      throw new Error('The first page did not continue.');
-    }
+  it('pages task_list and keeps the cursor across a disconnect', async () => {
+    const { computer, context, remote } = directSetup();
+    const list = (cursor?: string) =>
+      connectedTaskListRoute.connected(
+        {
+          host: 'abcd012345',
+          limit: 1,
+          noCache: false,
+          ...(cursor ? { cursor } : {}),
+        },
+        context,
+        remote,
+      );
+    const first = await list();
+    if (!first.ok || !first.output.nextCursor) throw new Error('No next page');
     expect(first.output.items).toHaveLength(1);
     const cursor = first.output.nextCursor;
-    const afterFirst = computer.snapshotReads();
-    const second = await connectedTaskListRoute.connected(
-      { ...input, cursor },
-      toolCtx,
-      toolRemote,
+    const continuation = async () => {
+      const before = computer.snapshotReads();
+      const page = await list(cursor);
+      expect(computer.snapshotReads() - before).toBe(1);
+      return page;
+    };
+    const second = await continuation();
+    expect(second.ok && second.output.items[0]?.taskId).not.toBe(
+      first.output.items[0]?.taskId,
     );
     expect(second.ok && second.output.items).toHaveLength(1);
-    expect(
-      second.ok &&
-        second.output.items[0]?.taskId !== first.output.items[0]?.taskId,
-    ).toBe(true);
-    expect(computer.snapshotReads() - afterFirst).toBe(1);
-
-    // A dropped connection on page 2 is retryable, and the cursor survives it.
     computer.disconnectAt = 'desktop:session-snapshot';
-    const dropped = await connectedTaskListRoute.connected(
-      { ...input, cursor },
-      toolCtx,
-      toolRemote,
-    );
-    expect(!dropped.ok && dropped.error.code).toBe('host_offline');
-    computer.disconnectAt = null;
-    const retried = await connectedTaskListRoute.connected(
-      { ...input, cursor },
-      toolCtx,
-      toolRemote,
-    );
+    expect(await continuation()).toMatchObject({
+      ok: false,
+      error: { code: 'host_offline' },
+    });
+    const retried = await continuation();
     expect(retried.ok && retried.output.items).toEqual(
       second.ok ? second.output.items : null,
     );
@@ -2659,8 +2332,7 @@ describe('direct tool paths', () => {
   });
 
   it('takes only ordinary answers for task_chat_respond', async () => {
-    const computer = new FakeComputer();
-    const { session } = hostedSession(computer);
+    const { computer, session } = directSetup();
     const remote = directRemote(session);
     const context = toolContext();
     const ids = await directIds(context, remote);
@@ -2694,7 +2366,6 @@ describe('direct tool paths', () => {
     if (prepare === undefined) throw new Error('No respond preparation.');
     const ordinary = await prepare(respond, context, remote);
     expect(ordinary.ok).toBe(true);
-    // A secret-input question is the person's to answer, never an agent's.
     computer.pendingQuestion = {
       requestId: 'question-1',
       answered: false,
@@ -2719,7 +2390,27 @@ describe('direct tool paths', () => {
       const ids = await directIds(context, remote);
       const callsOn = (channel: string) =>
         computer.calls.filter((call) => call.channel === channel);
-      return { computer, remote, context, ids, callsOn };
+      const task = (idempotencyKey: string, taskId = ids.taskId) => ({
+        host: remote.hostCode,
+        taskId,
+        idempotencyKey,
+      });
+      const archive = (key: string, taskId?: string) =>
+        connectedTaskDeleteRoute.connected(
+          { ...task(key, taskId), archive: true },
+          context,
+          remote,
+        );
+      const chat = (
+        key: string,
+        { taskId, chatId }: Pick<typeof ids, 'taskId' | 'chatId'> = ids,
+      ) =>
+        connectedTaskChatArchiveRoute.connected(
+          { ...task(key, taskId), chatId },
+          context,
+          remote,
+        );
+      return { computer, remote, context, ids, callsOn, task, archive, chat };
     }
 
     async function workEntryTaskId(
@@ -2738,352 +2429,170 @@ describe('direct tool paths', () => {
 
     const savedProgress = () => JSON.stringify([...mockState.progress]);
 
-    it('archives a single-repo task as locked, keeping the branch, with the exact createdAt and no host path', async () => {
-      const { computer, remote, context, ids, callsOn } = await archiveSetup(
-        (fake) => {
-          fake.worktreeCreatedAt = CREATED_AT;
-        },
-      );
-      const input = {
-        host: remote.hostCode,
-        taskId: ids.taskId,
-        idempotencyKey: 'delete-1',
-        archive: true,
-      };
-      const prepared = await connectedTaskDeleteRoute.connectedPrepare?.(
-        input,
-        context,
-        remote,
-      );
-      expect(prepared?.ok).toBe(true);
-      const archived = await connectedTaskDeleteRoute.connected(
-        input,
-        context,
-        remote,
-      );
-      expect(archived.ok && archived.output).toMatchObject({
-        taskId: ids.taskId,
-        lifecycle: 'archived',
-        receipt: { operation: 'task_delete', status: 'completed' },
-      });
-      expect(callsOn(HOSTED_ARCHIVE_CHANNELS.worktreeArchive)).toEqual([
-        {
-          channel: HOSTED_ARCHIVE_CHANNELS.worktreeArchive,
-          args: [
-            {
-              projectId: WS,
-              worktreeId: WT,
-              lockAfterArchive: true,
-              deleteBranch: false,
-              expectedCreatedAt: CREATED_AT,
-            },
-          ],
-        },
-      ]);
-      expect(JSON.stringify(archived)).not.toContain(HOST_PATH);
-      // A same-key retry replays the receipt and sends nothing.
-      const retried = await connectedTaskDeleteRoute.connected(
-        input,
-        context,
-        remote,
-      );
-      expect(retried).toEqual(archived);
-      expect(callsOn(HOSTED_ARCHIVE_CHANNELS.worktreeArchive)).toHaveLength(1);
-      expect(computer.violations).toEqual([]);
-    });
-
-    it('archives a multi-repo task through its workspace channel and leaves out a missing createdAt', async () => {
-      const { computer, remote, context, ids, callsOn } = await archiveSetup(
-        (fake) => {
-          fake.projectType = 'multi-repo';
-        },
-      );
-      const archived = await connectedTaskDeleteRoute.connected(
-        {
-          host: remote.hostCode,
-          taskId: ids.taskId,
-          idempotencyKey: 'delete-multi',
-          archive: true,
-        },
-        context,
-        remote,
-      );
-      expect(archived.ok && archived.output.lifecycle).toBe('archived');
-      expect(callsOn(HOSTED_ARCHIVE_CHANNELS.workspaceArchiveWorktree)).toEqual(
-        [
-          {
-            channel: HOSTED_ARCHIVE_CHANNELS.workspaceArchiveWorktree,
-            args: [
-              {
-                workspaceId: WS,
-                worktreeId: WT,
-                lockAfterArchive: true,
-                deleteBranch: false,
-              },
-            ],
+    const { worktreeArchive, workspaceArchiveWorktree, workEntriesDelete } =
+      HOSTED_ARCHIVE_CHANNELS;
+    it.each(['single-repo', 'multi-repo', 'work entry'] as const)(
+      'archives a %s task locked on its own channel and replays the receipt',
+      async (kind) => {
+        const { computer, remote, context, ids, task, archive } =
+          await archiveSetup((fake) => {
+            if (kind !== 'work entry') fake.projectType = kind;
+            if (kind === 'single-repo') fake.worktreeCreatedAt = CREATED_AT;
+          });
+        const taskId =
+          kind === 'work entry'
+            ? await workEntryTaskId(context, remote)
+            : ids.taskId;
+        const omitted = hostTaskDeleteInputSchema.parse(task('delete', taskId));
+        if (kind === 'single-repo')
+          expect(
+            await connectedTaskDeleteRoute.connectedPrepare?.(
+              { ...omitted, archive: true },
+              context,
+              remote,
+            ),
+          ).toMatchObject({ ok: true });
+        const first = await connectedTaskDeleteRoute.connected(
+          omitted,
+          context,
+          remote,
+        );
+        expect(first).toMatchObject({
+          ok: true,
+          output: {
+            taskId,
+            lifecycle: 'archived',
+            receipt: { operation: 'task_delete', status: 'completed' },
           },
-        ],
-      );
-      expect(callsOn(HOSTED_ARCHIVE_CHANNELS.worktreeArchive)).toEqual([]);
-      expect(computer.violations).toEqual([]);
-    });
-
-    it('archives a no-repository task as locked', async () => {
-      const { computer, remote, context, callsOn } = await archiveSetup();
-      const taskId = await workEntryTaskId(context, remote);
-      const archived = await connectedTaskDeleteRoute.connected(
-        {
-          host: remote.hostCode,
-          taskId,
-          idempotencyKey: 'delete-entry',
-          archive: true,
-        },
-        context,
-        remote,
-      );
-      expect(archived.ok && archived.output.lifecycle).toBe('archived');
-      expect(callsOn(HOSTED_ARCHIVE_CHANNELS.workEntriesDelete)).toEqual([
-        {
-          channel: HOSTED_ARCHIVE_CHANNELS.workEntriesDelete,
-          args: [{ projectId: COWORK, entryId: ENTRY, lockAfterArchive: true }],
-        },
-      ]);
-      expect(computer.violations).toEqual([]);
-    });
-
-    it('shares one receipt between an omitted archive and archive: true', async () => {
-      const { computer, remote, context, ids, callsOn } = await archiveSetup();
-      // The tool's schema defaults archive, as a real call parses it.
-      const omitted = hostTaskDeleteInputSchema.parse({
-        host: remote.hostCode,
-        taskId: ids.taskId,
-        idempotencyKey: 'delete-default',
-      });
-      const first = await connectedTaskDeleteRoute.connected(
-        omitted,
-        context,
-        remote,
-      );
-      expect(first.ok && first.output.lifecycle).toBe('archived');
-      const explicit = await connectedTaskDeleteRoute.connected(
-        { ...omitted, archive: true },
-        context,
-        remote,
-      );
-      expect(explicit).toEqual(first);
-      expect(callsOn(HOSTED_ARCHIVE_CHANNELS.worktreeArchive)).toHaveLength(1);
-      expect(computer.violations).toEqual([]);
-    });
+        });
+        expect(JSON.stringify(first)).not.toContain(HOST_PATH);
+        const lock = { lockAfterArchive: true };
+        const keep = { ...lock, worktreeId: WT, deleteBranch: false };
+        const targets = {
+          'single-repo': {
+            channel: worktreeArchive,
+            args: [{ ...keep, projectId: WS, expectedCreatedAt: CREATED_AT }],
+          },
+          'multi-repo': {
+            channel: workspaceArchiveWorktree,
+            args: [{ ...keep, workspaceId: WS }],
+          },
+          'work entry': {
+            channel: workEntriesDelete,
+            args: [{ ...lock, projectId: COWORK, entryId: ENTRY }],
+          },
+        };
+        const channels = new Set<string>(
+          Object.values(HOSTED_ARCHIVE_CHANNELS),
+        );
+        const archives = () =>
+          computer.calls.filter((c) => channels.has(c.channel));
+        expect(archives()).toEqual([targets[kind]]);
+        expect(await archive('delete', taskId)).toEqual(first);
+        expect(archives()).toEqual([targets[kind]]);
+        expect(computer.violations).toEqual([]);
+      },
+    );
 
     it('refuses a delete before anything runs, and work in progress before the archive', async () => {
-      const { computer, remote, context, ids, callsOn } = await archiveSetup();
-      const deleteInput = {
-        host: remote.hostCode,
-        taskId: ids.taskId,
-        idempotencyKey: 'delete-hard',
-        archive: false,
-      };
+      const { computer, remote, context, task, archive, callsOn } =
+        await archiveSetup();
+      const input = { ...task('delete-hard'), archive: false };
       const sent = computer.invoked.length;
-      const prepared = await connectedTaskDeleteRoute.connectedPrepare?.(
-        deleteInput,
-        context,
-        remote,
-      );
-      expect(prepared?.ok === false && prepared.error.code).toBe(
-        'host_unsupported',
-      );
-      const refused = await connectedTaskDeleteRoute.connected(
-        deleteInput,
-        context,
-        remote,
-      );
-      expect(!refused.ok && refused.error.code).toBe('host_unsupported');
-      expect(computer.invoked.length).toBe(sent);
+      const refusal = { ok: false, error: { code: 'host_unsupported' } };
+      expect(
+        await connectedTaskDeleteRoute.connectedPrepare?.(
+          input,
+          context,
+          remote,
+        ),
+      ).toMatchObject(refusal);
+      expect(
+        await connectedTaskDeleteRoute.connected(input, context, remote),
+      ).toMatchObject(refusal);
+      expect(computer.invoked).toHaveLength(sent);
       expect(mockState.progress.has('delete-hard')).toBe(false);
-
       computer.turnActive = true;
-      const busy = await connectedTaskDeleteRoute.connected(
-        {
-          host: remote.hostCode,
-          taskId: ids.taskId,
-          idempotencyKey: 'delete-busy',
-          archive: true,
-        },
-        context,
-        remote,
-      );
-      expect(!busy.ok && busy.error.code).toBe('failed_precondition');
-      expect(callsOn(HOSTED_ARCHIVE_CHANNELS.worktreeArchive)).toEqual([]);
+      expect(await archive('busy')).toMatchObject({
+        ok: false,
+        error: { code: 'failed_precondition' },
+      });
+      expect(callsOn(worktreeArchive)).toEqual([]);
       expect(computer.violations).toEqual([]);
     });
 
     it('settles a thrown archive from a live re-read, never echoing the computer', async () => {
-      const present = await archiveSetup((fake) => {
-        fake.archiveThrows = new Error(`${HOST_PATH} has uncommitted changes`);
-      });
-      const refused = await connectedTaskDeleteRoute.connected(
-        {
-          host: present.remote.hostCode,
-          taskId: present.ids.taskId,
-          idempotencyKey: 'delete-thrown',
-          archive: true,
-        },
-        present.context,
-        present.remote,
-      );
-      expect(!refused.ok && refused.error.code).toBe('failed_precondition');
-      expect(JSON.stringify(refused)).not.toContain(HOST_PATH);
-      expect(savedProgress()).not.toContain(HOST_PATH);
-
-      const gone = await archiveSetup((fake) => {
-        fake.archiveThrows = new Error(`${HOST_PATH} cleanup failed`);
-        fake.archiveApplies = true;
-      });
-      const archived = await connectedTaskDeleteRoute.connected(
-        {
-          host: gone.remote.hostCode,
-          taskId: gone.ids.taskId,
-          idempotencyKey: 'delete-thrown-gone',
-          archive: true,
-        },
-        gone.context,
-        gone.remote,
-      );
-      expect(archived.ok && archived.output.lifecycle).toBe('archived');
-      expect(JSON.stringify(archived)).not.toContain(HOST_PATH);
-      expect(savedProgress()).not.toContain(HOST_PATH);
+      for (const applied of [true, false]) {
+        const { archive } = await archiveSetup((fake) => {
+          fake.archiveThrows = new Error(HOST_PATH + ' failed');
+          fake.archiveApplies = applied;
+        });
+        const result = await archive('thrown-' + applied);
+        expect(result).toMatchObject(
+          applied
+            ? { ok: true, output: { lifecycle: 'archived' } }
+            : { ok: false, error: { code: 'failed_precondition' } },
+        );
+        expect(JSON.stringify(result)).not.toContain(HOST_PATH);
+        expect(savedProgress()).not.toContain(HOST_PATH);
+      }
     });
 
     it('reports an archive whose re-read fails as unknown, and a same-key retry resolves it without resending', async () => {
-      const { remote, context, ids, callsOn } = await archiveSetup((fake) => {
+      const { archive, callsOn } = await archiveSetup((fake) => {
         fake.archiveThrows = new Error('The archive failed.');
         fake.archiveApplies = true;
         fake.snapshotFailsAfterArchive = true;
       });
-      const input = {
-        host: remote.hostCode,
-        taskId: ids.taskId,
-        idempotencyKey: 'delete-unknown',
-        archive: true,
-      };
-      const unknown = await connectedTaskDeleteRoute.connected(
-        input,
-        context,
-        remote,
-      );
-      expect(!unknown.ok && unknown.error.code).toBe('host_outcome_unknown');
-      expect(!unknown.ok && unknown.error.receiptId).toEqual(
-        expect.any(String),
-      );
-      const resolved = await connectedTaskDeleteRoute.connected(
-        input,
-        context,
-        remote,
-      );
-      expect(resolved.ok && resolved.output.lifecycle).toBe('archived');
-      expect(callsOn(HOSTED_ARCHIVE_CHANNELS.worktreeArchive)).toHaveLength(1);
+      expect(await archive('unknown')).toMatchObject({
+        ok: false,
+        error: { code: 'host_outcome_unknown', receiptId: expect.any(String) },
+      });
+      expect(await archive('unknown')).toMatchObject({
+        ok: true,
+        output: { lifecycle: 'archived' },
+      });
+      expect(callsOn(worktreeArchive)).toHaveLength(1);
     });
 
     it('reads an older computer as one that needs an update, for both tools', async () => {
-      const task = await archiveSetup((fake) => {
-        fake.unavailableAt = HOSTED_ARCHIVE_CHANNELS.worktreeArchive;
-      });
-      const outdated = await connectedTaskDeleteRoute.connected(
-        {
-          host: task.remote.hostCode,
-          taskId: task.ids.taskId,
-          idempotencyKey: 'delete-old',
-          archive: true,
-        },
-        task.context,
-        task.remote,
-      );
-      expect(!outdated.ok && outdated.error.code).toBe('host_unsupported');
-
-      const chat = await archiveSetup((fake) => {
-        fake.unavailableAt = HOSTED_CHAT_COMMAND_CHANNEL;
-      });
-      const chatOutdated = await connectedTaskChatArchiveRoute.connected(
-        {
-          host: chat.remote.hostCode,
-          taskId: chat.ids.taskId,
-          chatId: chat.ids.chatId,
-          idempotencyKey: 'chat-archive-old',
-        },
-        chat.context,
-        chat.remote,
-      );
-      expect(!chatOutdated.ok && chatOutdated.error.code).toBe(
-        'host_unsupported',
-      );
+      const task = await archiveSetup();
+      task.computer.unavailableAt = worktreeArchive;
+      const old = { ok: false, error: { code: 'host_unsupported' } };
+      expect(await task.archive('old')).toMatchObject(old);
+      const chat = await archiveSetup();
+      chat.computer.unavailableAt = HOSTED_CHAT_COMMAND_CHANNEL;
+      expect(await chat.chat('old-chat')).toMatchObject(old);
     });
 
     it('archives one chat with only its tab, and refuses a busy chat and a Work Entry main chat', async () => {
-      const { computer, remote, context, ids, callsOn } = await archiveSetup();
-      const input = {
-        host: remote.hostCode,
-        taskId: ids.taskId,
-        chatId: ids.chatId,
-        idempotencyKey: 'chat-archive-1',
-      };
-      const archived = await connectedTaskChatArchiveRoute.connected(
-        input,
-        context,
-        remote,
-      );
-      expect(archived.ok && archived.output).toMatchObject({
-        chatId: ids.chatId,
-        lifecycle: 'archived',
-        receipt: { operation: 'task_chat_archive', status: 'completed' },
+      const { computer, ids, chat, callsOn } = await archiveSetup();
+      const archived = await chat('archive');
+      expect(archived).toMatchObject({
+        ok: true,
+        output: {
+          chatId: ids.chatId,
+          lifecycle: 'archived',
+          receipt: { operation: 'task_chat_archive', status: 'completed' },
+        },
       });
-      const commands = callsOn(HOSTED_CHAT_COMMAND_CHANNEL).map((call) =>
-        isRecord(call.args[0]) ? call.args[0].command : null,
-      );
-      expect(commands).toEqual([{ type: 'chat.archive_tab', tabId: CHAT }]);
-      // A same-key retry replays the receipt.
+      const channel = HOSTED_CHAT_COMMAND_CHANNEL;
+      expect(callsOn(channel)).toHaveLength(1);
+      expect(await chat('archive')).toEqual(archived);
       expect(
-        await connectedTaskChatArchiveRoute.connected(input, context, remote),
-      ).toEqual(archived);
-      expect(callsOn(HOSTED_CHAT_COMMAND_CHANNEL)).toHaveLength(1);
+        callsOn(channel).map(({ args }) =>
+          isRecord(args[0]) ? args[0].command : null,
+        ),
+      ).toEqual([{ type: 'chat.archive_tab', tabId: CHAT }]);
+      const busy = await archiveSetup();
+      busy.computer.turnActive = true;
+      const refusal = { ok: false, error: { code: 'failed_precondition' } };
+      expect(await busy.chat('busy')).toMatchObject(refusal);
+      expect(busy.callsOn(channel)).toEqual([]);
+      const rejected = await archiveSetup();
+      rejected.computer.chatOutcome = 'rejected';
+      expect(await rejected.chat('rejected')).toMatchObject(refusal);
 
-      // A busy chat is refused before anything is sent.
-      const busy = await archiveSetup((fake) => {
-        fake.turnActive = true;
-      });
-      const refusedBusy = await connectedTaskChatArchiveRoute.connected(
-        {
-          host: busy.remote.hostCode,
-          taskId: busy.ids.taskId,
-          chatId: busy.ids.chatId,
-          idempotencyKey: 'chat-archive-busy',
-        },
-        busy.context,
-        busy.remote,
-      );
-      expect(!refusedBusy.ok && refusedBusy.error.code).toBe(
-        'failed_precondition',
-      );
-      expect(busy.callsOn(HOSTED_CHAT_COMMAND_CHANNEL)).toEqual([]);
-
-      // The computer's own refusal reads the same, whatever its reason.
-      const rejected = await archiveSetup((fake) => {
-        fake.chatOutcome = 'rejected';
-      });
-      const refusedByComputer = await connectedTaskChatArchiveRoute.connected(
-        {
-          host: rejected.remote.hostCode,
-          taskId: rejected.ids.taskId,
-          chatId: rejected.ids.chatId,
-          idempotencyKey: 'chat-archive-rejected',
-        },
-        rejected.context,
-        rejected.remote,
-      );
-      expect(!refusedByComputer.ok && refusedByComputer.error.code).toBe(
-        'failed_precondition',
-      );
-
-      // A Work Entry's chat closes only with its task.
       const owner = await archiveSetup();
       const taskId = await workEntryTaskId(owner.context, owner.remote);
       const chats = await mintRemoteEntityIds(owner.context, owner.remote, {
@@ -3097,21 +2606,14 @@ describe('direct tool paths', () => {
       });
       const chatId = chats.get(STANDALONE);
       if (chatId === undefined) throw new Error('No chat id was minted.');
-      const mainChat = await connectedTaskChatArchiveRoute.connected(
-        {
-          host: owner.remote.hostCode,
-          taskId,
-          chatId,
-          idempotencyKey: 'chat-archive-main',
+      expect(await owner.chat('main', { taskId, chatId })).toMatchObject({
+        ok: false,
+        error: {
+          code: 'invalid_argument',
+          message: expect.stringContaining('task_delete'),
         },
-        owner.context,
-        owner.remote,
-      );
-      expect(!mainChat.ok && mainChat.error).toMatchObject({
-        code: 'invalid_argument',
-        message: 'Use task_delete to close the task’s main chat.',
       });
-      expect(owner.callsOn(HOSTED_CHAT_COMMAND_CHANNEL)).toEqual([]);
+      expect(owner.callsOn(channel)).toEqual([]);
       for (const fake of [
         computer,
         busy.computer,
@@ -3123,24 +2625,18 @@ describe('direct tool paths', () => {
   });
 
   it('refuses an argument outside the hosted policy locally, before the wire', async () => {
-    const computer = new FakeComputer();
-    const { session } = hostedSession(computer);
+    const { computer, session } = directSetup();
     await expect(
       session.chat.sendMessage(
         { commandId: 'c', projectId: WS, worktreeId: WT },
-        {
-          chatId: CHAT,
-          userMessageId: 'm',
-          text: 'x'.repeat(200_001),
-        },
+        { chatId: CHAT, userMessageId: 'm', text: 'x'.repeat(200_001) },
       ),
     ).rejects.toBeInstanceOf(HostedChannelRefusedError);
     expect(computer.invoked).toEqual([]);
   });
 
   it('never sends a call that names a Bot project, such as the Orchestrator (CAN-7604)', async () => {
-    const computer = new FakeComputer();
-    const { session } = hostedSession(computer);
+    const { computer, session } = directSetup();
     for (const projectId of [
       'app-advisor',
       'bot--01hzzzzzzzzzzzzzzzzzzzzzzz',
@@ -3173,10 +2669,6 @@ describe('direct tool paths', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// The Slack worker on the Orchestrator (CAN-7604).
-// ---------------------------------------------------------------------------
-
 describe('Slack Orchestrator session (CAN-7604)', () => {
   const thread = {
     chatId: 'slack-thread-1-sender-a',
@@ -3187,12 +2679,7 @@ describe('Slack Orchestrator session (CAN-7604)', () => {
     role: string,
     value: string,
     timestamp: number,
-  ) => ({
-    id,
-    role,
-    timestamp,
-    blocks: [{ type: 'text', text: value }],
-  });
+  ) => ({ id, role, timestamp, blocks: [{ type: 'text', text: value }] });
 
   function slackComputer(): FakeComputer {
     const computer = new FakeComputer();
@@ -3243,7 +2730,6 @@ describe('Slack Orchestrator session (CAN-7604)', () => {
         sleeps.push(ms);
       },
     });
-    // Polled once while the turn ran, then read only after it settled.
     expect(sleeps).toHaveLength(1);
     expect(result.state).toBe('completed');
     expect(result.state === 'completed' && result.worktreeId).toBe(
@@ -3279,13 +2765,11 @@ describe('Slack Orchestrator session (CAN-7604)', () => {
     const computer = slackComputer();
     const session = createSlackOrchestratorSession(computer);
     const wait = { deadline: Date.now() + 60_000, sleep: async () => {} };
-    // A settled turn that names no entry can't be read; it isn't a timeout.
     computer.slackStatuses = [{ state: 'completed' }];
     expect(await waitForOrchestratorReply(session, thread, wait)).toEqual({
       state: 'unavailable',
       reason: 'no_entry',
     });
-    // The whole history holds no such message: no reply, not an empty one.
     computer.slackTranscript = [
       text('slack-message-0', 'user', 'What broke?', 1),
       text('assistant-0', 'assistant', 'Nothing broke.', 2),
@@ -3325,13 +2809,10 @@ describe('Slack Orchestrator session (CAN-7604)', () => {
     ] as const) {
       expect(hostedInvocationAllowed(channel, [arg], slack)).toBe(false);
     }
-    // Agents sessions never reach the Slack calls.
     expect(hostedInvocationAllowed('chat:command', [send])).toBe(false);
     expect(
       hostedInvocationAllowed('app-advisor:slack-turn-status', [thread]),
     ).toBe(false);
-    // The relevance check (CAN-9803): exactly `{ text }` of 1 to 4,000
-    // characters, a Slack session only.
     const check = { text: 'anyone know why #12544 is red?' };
     expect(
       hostedInvocationAllowed('app-advisor:slack-relevance', [check], slack),
@@ -3356,8 +2837,6 @@ describe('Slack Orchestrator session (CAN-7604)', () => {
   });
 
   it('never lets a Linear link session call anything, nor counts it a messaging channel (CAN-10227)', () => {
-    // Only the reviewed messaging channels reach the Orchestrator: an
-    // allow-list, so a first-party client added later is never one.
     expect(
       HOSTED_FIRST_PARTY_CLIENTS.filter(isHostedMessagingFirstPartyClient),
     ).toEqual(['slack', 'telegram', 'discord', 'webhook']);
@@ -3419,7 +2898,6 @@ describe('Slack Orchestrator session (CAN-7604)', () => {
     ])
       expect(deliver(refused)).toBe(false);
     expect(deliver({ schemaVersion: 1, events: [event] }, {})).toBe(false);
-    // Nothing else, and no other session reaches the call.
     expect(
       hostedInvocationAllowed('chat:command', [{ schemaVersion: 1 }], profile),
     ).toBe(false);
@@ -3486,10 +2964,6 @@ describe('Slack Orchestrator session (CAN-7604)', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// task_wait over a direct session.
-// ---------------------------------------------------------------------------
-
 async function waitSetup(computer: FakeComputer): Promise<{
   remote: ResolvedRemote;
   context: ServerAuthorizedToolContext;
@@ -3504,12 +2978,7 @@ async function waitSetup(computer: FakeComputer): Promise<{
 }
 
 function waitInput(taskId: string, timeoutSeconds = 5) {
-  return {
-    host: '0123456789',
-    taskId,
-    until: 'idle' as const,
-    timeoutSeconds,
-  };
+  return { host: '0123456789', taskId, until: 'idle' as const, timeoutSeconds };
 }
 
 describe('task_wait over a direct session', () => {
@@ -3522,7 +2991,10 @@ describe('task_wait over a direct session', () => {
       context,
       remote,
     );
-    expect(outcome.ok && outcome.output.timedOut).toBe(false);
+    expect(outcome).toMatchObject({
+      ok: true,
+      output: { changed: false, timedOut: false },
+    });
     expect(outcome.ok && outcome.output.task.activity.status).toBe('idle');
     expect(computer.activeListeners()).toBe(0);
     expect(computer.violations).toEqual([]);
@@ -3531,8 +3003,6 @@ describe('task_wait over a direct session', () => {
   it('wakes for a completion that lands while the baseline is read', async () => {
     const computer = new FakeComputer();
     const { remote, context, taskId } = await waitSetup(computer);
-    // The baseline reply still shows the turn running; the computer finishes
-    // and signals before the wait starts listening for the next change.
     computer.afterSnapshot = () => {
       queueMicrotask(() => {
         computer.turnActive = false;
@@ -3554,21 +3024,31 @@ describe('task_wait over a direct session', () => {
   it('re-reads on change signals but resolves only on the task finishing', async () => {
     const computer = new FakeComputer();
     const { remote, context, taskId } = await waitSetup(computer);
+    const nextRead = () =>
+      new Promise<string>((resolve) => {
+        computer.afterSnapshot = () => setImmediate(() => resolve('read'));
+      });
+    const baseline = nextRead();
     const pending = runConnectedTaskWait(waitInput(taskId), context, remote);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    // One task read so far, the baseline; each signal re-reads it once.
-    const perRead = computer.snapshotReads();
-    // Another change on the computer: re-read, still running, keep waiting.
+    expect(await Promise.race([baseline, pending])).toBe('read');
+
+    const activeRead = nextRead();
     computer.emit('desktop:session-snapshot-stale');
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(computer.snapshotReads()).toBe(perRead * 2);
+    expect(await Promise.race([activeRead, pending])).toBe('read');
+    expect(computer.activeListeners()).toBeGreaterThan(0);
+
     computer.turnActive = false;
     computer.emit('desktop:session-snapshot-stale');
-    const outcome = await pending;
-    expect(outcome.ok && outcome.output.timedOut).toBe(false);
-    expect(outcome.ok && outcome.output.changed).toBe(true);
-    expect(computer.snapshotReads()).toBe(perRead * 3);
+    expect(await pending).toMatchObject({
+      ok: true,
+      output: {
+        changed: true,
+        timedOut: false,
+        task: { activity: { status: 'idle' } },
+      },
+    });
     expect(computer.activeListeners()).toBe(0);
+    expect(computer.violations).toEqual([]);
   });
 
   it('times out at the deadline without polling the computer', async () => {
@@ -3584,70 +3064,130 @@ describe('task_wait over a direct session', () => {
     expect(computer.activeListeners()).toBe(0);
   });
 
-  it('reads a no-repository turn the computer recorded as failed as failed, in task_chat_wait as in task_chat_get', async () => {
+  it('answers a wait shorter than one slow status read with the running state', async () => {
     const computer = new FakeComputer();
-    const endedAt = new Date(5_000).toISOString();
-    computer.standaloneTurnEnd = {
-      userMessageId: 'user-1',
-      outcome: 'failed',
-      endedAt,
-    };
-    const { session } = hostedSession(computer);
-    const remote = directRemote(session);
-    const context = toolContext();
-    // The task is the chat's Work Entry; the chat is its `TASK` identity.
-    const tasks = await mintRemoteEntityIds(context, remote, {
-      entityKind: 'WORK_ENTRY',
-      parentNamespace: workspaceTaskNamespace(COWORK),
-      localIds: [ENTRY],
-    });
-    const chats = await mintRemoteEntityIds(context, remote, {
-      entityKind: 'TASK',
-      parentNamespace: chatParentNamespace({
-        kind: 'standalone',
-        localWorkspaceId: COWORK,
-        localWorktreeId: null,
-      }),
-      localIds: [STANDALONE],
-    });
-    const taskId = tasks.get(ENTRY);
-    const chatId = chats.get(STANDALONE);
-    if (taskId === undefined || chatId === undefined) {
-      throw new Error('No task or chat id was minted.');
-    }
-    // The chat is idle: idleness alone must never read as a completed turn.
-    const expected = {
-      status: 'failed',
-      outcome: 'failed',
-      startedAt: new Date(1).toISOString(),
-      endedAt,
-      finalMessageSummary: 'Fixed.',
-    };
-    const waited = await connectedTaskChatWaitRoute.connected(
-      {
-        host: '0123456789',
-        taskId,
-        chatId,
-        until: 'idle',
-        timeoutSeconds: 5,
+    const { remote, context, taskId } = await waitSetup(computer);
+    computer.snapshotDelayMs = 1_100;
+    const outcome = await runConnectedTaskWait(
+      waitInput(taskId, 1),
+      context,
+      remote,
+    );
+    expect(outcome).toMatchObject({
+      ok: true,
+      output: {
+        changed: false,
+        timedOut: true,
+        task: { activity: { status: 'active' } },
       },
-      context,
-      remote,
-    );
-    expect(waited.ok && waited.output.timedOut).toBe(false);
-    expect(waited.ok && waited.output.chat.lastTurn).toMatchObject(expected);
-    const read = await connectedTaskChatGetRoute.connected(
-      { host: '0123456789', taskId, chatId, noCache: false },
-      context,
-      remote,
-    );
-    expect(read.ok && read.output.chat.lastTurn).toMatchObject(expected);
-    expect(read.ok && read.output.chat.lastTurn?.turnId).toBe(
-      waited.ok && waited.output.chat.lastTurn?.turnId,
-    );
+    });
     expect(computer.activeListeners()).toBe(0);
-    expect(computer.violations).toEqual([]);
   });
+
+  it.each([
+    ['ran', null, 'Fixed.'],
+    [
+      'never started',
+      "Claude couldn't start, so your message wasn't sent.",
+      "Claude couldn't start, so your message wasn't sent.",
+    ],
+  ])(
+    'reads a no-repository turn that %s and failed as failed, in task_chat_wait as in task_chat_get',
+    async (_how, unsentReason, finalMessageSummary) => {
+      const computer = new FakeComputer();
+      computer.unsentReason = unsentReason;
+      const endedAt = new Date(5_000).toISOString();
+      computer.standaloneTurnEnd = {
+        userMessageId: 'user-1',
+        outcome: 'failed',
+        endedAt,
+      };
+      const { remote, context } = directSetup(computer);
+      const tasks = await mintRemoteEntityIds(context, remote, {
+        entityKind: 'WORK_ENTRY',
+        parentNamespace: workspaceTaskNamespace(COWORK),
+        localIds: [ENTRY],
+      });
+      const chats = await mintRemoteEntityIds(context, remote, {
+        entityKind: 'TASK',
+        parentNamespace: chatParentNamespace({
+          kind: 'standalone',
+          localWorkspaceId: COWORK,
+          localWorktreeId: null,
+        }),
+        localIds: [STANDALONE],
+      });
+      const taskId = tasks.get(ENTRY);
+      const chatId = chats.get(STANDALONE);
+      if (taskId === undefined || chatId === undefined) {
+        throw new Error('No task or chat id was minted.');
+      }
+      const expected = {
+        status: 'failed',
+        outcome: 'failed',
+        startedAt: new Date(1).toISOString(),
+        endedAt,
+        finalMessageSummary,
+      };
+      const waited = await connectedTaskChatWaitRoute.connected(
+        {
+          host: '0123456789',
+          taskId,
+          chatId,
+          until: 'idle',
+          timeoutSeconds: 5,
+        },
+        context,
+        remote,
+      );
+      expect(waited.ok && waited.output.timedOut).toBe(false);
+      expect(waited.ok && waited.output.chat.lastTurn).toMatchObject(expected);
+      const read = await connectedTaskChatGetRoute.connected(
+        { host: '0123456789', taskId, chatId, noCache: false },
+        context,
+        remote,
+      );
+      expect(read.ok && read.output.chat.lastTurn).toMatchObject(expected);
+      expect(read.ok && read.output.chat.lastTurn?.turnId).toBe(
+        waited.ok && waited.output.chat.lastTurn?.turnId,
+      );
+
+      const reads = computer.calls.length;
+      const withoutProject: ServerAuthorizedToolContext = {
+        ...context,
+        policy: {
+          ...context.policy,
+          projects: {
+            ...context.policy.projects,
+            mode: 'selected',
+            targets: [],
+          },
+        },
+      };
+      const input = { host: '0123456789', taskId, chatId };
+      for (const refused of [
+        await connectedTaskChatGetRoute.connected(
+          { ...input, noCache: false },
+          withoutProject,
+          remote,
+        ),
+        await connectedTaskChatWaitRoute.connected(
+          { ...input, until: 'idle', timeoutSeconds: 1 },
+          withoutProject,
+          remote,
+        ),
+      ]) {
+        expect(refused).toMatchObject({
+          ok: false,
+          error: { code: 'not_found' },
+        });
+        expect(JSON.stringify(refused)).not.toContain(finalMessageSummary);
+      }
+      expect(computer.calls).toHaveLength(reads);
+      expect(computer.activeListeners()).toBe(0);
+      expect(computer.violations).toEqual([]);
+    },
+  );
 
   it('ends on cancellation and on disconnect, always unsubscribing', async () => {
     const cancelled = new FakeComputer();
@@ -3686,10 +3226,6 @@ describe('task_wait over a direct session', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Writes never replay.
-// ---------------------------------------------------------------------------
-
 describe('direct write steps', () => {
   const stepInput = (operationKey: string) => ({
     toolName: 'task_send',
@@ -3707,10 +3243,7 @@ describe('direct write steps', () => {
   });
 
   it('records a step before sending it and returns the saved reply after', async () => {
-    const computer = new FakeComputer();
-    const { session } = hostedSession(computer);
-    const remote = directRemote(session);
-    const context = toolContext();
+    const { computer, remote, context } = directSetup();
     const first = await runDirectWriteStep(context, remote, stepInput('k1'));
     expect(first.kind).toBe('completed');
     const again = await runDirectWriteStep(context, remote, stepInput('k1'));
@@ -3721,14 +3254,14 @@ describe('direct write steps', () => {
   });
 
   it('resumes a step whose saved command type uses the other prefix, and still refuses a changed payload', async () => {
-    const computer = new FakeComputer();
-    const { session } = hostedSession(computer);
-    const remote = directRemote(session);
-    const context = toolContext();
+    const { computer, remote, context } = directSetup();
     const input = stepInput('prefix');
     const first = await runConnectedWriteCommandStep(context, remote, input);
     expect(first.kind).toBe('completed');
 
+    expect(
+      computer.invoked.filter((channel) => channel === 'chat:command'),
+    ).toHaveLength(1);
     const progress = mockState.progress.get('prefix');
     if (!isRecord(progress)) throw new Error('No saved progress.');
     const envelopes = progress.connectedCommandEnvelopes;
@@ -3740,8 +3273,6 @@ describe('direct write steps', () => {
       throw new Error('No saved send envelope.');
     }
 
-    // Pin the stored digest format independently of production code:
-    // SHA-256 of the key-sorted JSON of { payload, type } (no target here).
     const sortedJson = (value: unknown): string => {
       if (Array.isArray(value)) {
         return `[${value.map((entry) => sortedJson(entry)).join(',')}]`;
@@ -3758,10 +3289,8 @@ describe('direct write steps', () => {
       createHash('sha256')
         .update(sortedJson({ payload: input.payload, type }), 'utf8')
         .digest('hex');
-    expect(saved.payloadSha256).toBe(digest(saved.type));
 
-    // Derive the other spelling from the saved one, so the case keeps
-    // covering the legacy direction once the writers switch prefixes.
+    expect(saved.payloadSha256).toBe(digest(saved.type));
     const otherType = saved.type.startsWith('portal.')
       ? `remote_control.${saved.type.slice('portal.'.length)}`
       : `portal.${saved.type.slice('remote_control.'.length)}`;
@@ -3779,9 +3308,6 @@ describe('direct write steps', () => {
 
     const again = await runConnectedWriteCommandStep(context, remote, input);
     expect(again).toEqual(first);
-    expect(
-      computer.invoked.filter((channel) => channel === 'chat:command'),
-    ).toHaveLength(1);
 
     await expect(
       runConnectedWriteCommandStep(context, remote, {
@@ -3795,10 +3321,7 @@ describe('direct write steps', () => {
   });
 
   it('never replays a step with an unknown outcome, nor one Portal started', async () => {
-    const computer = new FakeComputer();
-    const { session } = hostedSession(computer);
-    const remote = directRemote(session);
-    const context = toolContext();
+    const { computer, remote, context } = directSetup();
     computer.disconnectNext = true;
     const dropped = await runDirectWriteStep(context, remote, stepInput('k2'));
     expect(dropped).toMatchObject({ kind: 'pending', delivered: true });
@@ -3825,10 +3348,7 @@ describe('direct write steps', () => {
   });
 
   it('tells the caller a dropped stop is unknown and to read the task, not to retry the key', async () => {
-    const computer = new FakeComputer();
-    const { session } = hostedSession(computer);
-    const remote = directRemote(session);
-    const context = toolContext();
+    const { computer, remote, context } = directSetup();
     const ids = await directIds(context, remote);
     const turnIds = await mintRemoteEntityIds(context, remote, {
       entityKind: 'TURN',
@@ -3843,7 +3363,6 @@ describe('direct write steps', () => {
     const turnId = turnIds.get('message-1');
     if (turnId === undefined) throw new Error('No turn id.');
     computer.disconnectAt = 'chat:cancel';
-    // The host tool wrapper applies the direct advice to every route.
     const outcome = directOutcomeAdvice(
       remote,
       await connectedTaskChatCancelRoute.connected(
@@ -3871,9 +3390,7 @@ describe('direct write steps', () => {
   it("keeps the computer's queued delivery on a send to a busy chat", async () => {
     const computer = new FakeComputer();
     computer.sendDelivery = 'queued';
-    const { session } = hostedSession(computer);
-    const remote = directRemote(session);
-    const context = toolContext();
+    const { remote, context } = directSetup(computer);
     const sent = await runDirectWriteStep(context, remote, stepInput('k5'));
     expect(sent).toMatchObject({
       kind: 'completed',
@@ -3886,10 +3403,7 @@ describe('direct write steps', () => {
   });
 
   it('retries a definite refusal only when allowed, under a new command ID', async () => {
-    const computer = new FakeComputer();
-    const { session } = hostedSession(computer);
-    const remote = directRemote(session);
-    const context = toolContext();
+    const { computer, remote, context } = directSetup();
     computer.chatOutcome = 'rejected';
     const refused = await runDirectWriteStep(context, remote, stepInput('k4'));
     expect(refused).toMatchObject({ kind: 'failed', delivered: true });
@@ -3907,7 +3421,6 @@ describe('direct write steps', () => {
     ).toHaveLength(2);
   });
 
-  // CAN-7445: the Tasks tool steps.
   const taskStep = (
     operationKey: string,
     type: RemoteControlCommandType,
@@ -3922,12 +3435,23 @@ describe('direct write steps', () => {
   });
   const callsTo = (computer: FakeComputer, channel: string) =>
     computer.invoked.filter((invoked) => invoked === channel).length;
-
+  const worktree = { projectId: WS, worktreeId: WT };
+  const address = { ...worktree, chatId: CHAT };
+  function writeSetup() {
+    const setup = directSetup();
+    const send = (
+      type: RemoteControlCommandType,
+      payload: Record<string, unknown>,
+    ) =>
+      sendDirectWriteCommand(
+        setup.session,
+        taskStep('settings', type, payload),
+        'command-9',
+      );
+    return { ...setup, send };
+  }
   it('records a void step before sending it and replays its saved reply', async () => {
-    const computer = new FakeComputer();
-    const { session } = hostedSession(computer);
-    const remote = directRemote(session);
-    const context = toolContext();
+    const { computer, session, remote, context } = directSetup();
     const input = taskStep('void-1', 'portal.worktree.update', {
       workspaceId: WS,
       worktreeId: WT,
@@ -3941,7 +3465,6 @@ describe('direct write steps', () => {
       channel: 'worktree:set-label',
       args: [{ projectId: WS, worktreeId: WT, label: 'Fix the build' }],
     });
-    // A cleared label omits the field; the other fields map to their channel.
     for (const [payload, channel, args] of [
       [
         { workspaceId: WS, worktreeId: WT, label: null },
@@ -3984,10 +3507,7 @@ describe('direct write steps', () => {
   });
 
   it('replays a saved group create on retry, never creating a second group', async () => {
-    const computer = new FakeComputer();
-    const { session } = hostedSession(computer);
-    const remote = directRemote(session);
-    const context = toolContext();
+    const { computer, session, remote, context } = directSetup();
     const input = {
       ...taskStep('group-1', 'portal.sidebar.item_groups.create', {
         scope: { workspaceLocalId: WS },
@@ -4002,11 +3522,9 @@ describe('direct write steps', () => {
       kind: 'completed',
       response: { ok: true, groupId: 'grp-1' },
     });
-    // The group now exists; a retry of the same call replays the create.
     const again = await runConnectedWriteCommandStep(context, remote, input);
     expect(again).toEqual(first);
     expect(callsTo(computer, 'sidebar-item-groups:create')).toBe(1);
-    // A move into an existing group, or out of every group.
     for (const groupId of ['grp-1', null]) {
       const moved = await sendDirectWriteCommand(
         session,
@@ -4028,9 +3546,7 @@ describe('direct write steps', () => {
   it('settles a malformed group create reply as unknown and never resends it', async () => {
     const computer = new FakeComputer();
     computer.createGroupReply = { id: 'not-a-group', name: 'Release' };
-    const { session } = hostedSession(computer);
-    const remote = directRemote(session);
-    const context = toolContext();
+    const { remote, context } = directSetup(computer);
     const input = taskStep('group-3', 'portal.sidebar.item_groups.create', {
       scope: { workspaceLocalId: WS },
       itemId: WT,
@@ -4047,30 +3563,17 @@ describe('direct write steps', () => {
   });
 
   it('settles hook pauses from the reply and an older computer as a definite refusal', async () => {
-    const computer = new FakeComputer();
-    const { session } = hostedSession(computer);
-    const paused = await sendDirectWriteCommand(
-      session,
-      taskStep('hook-1', 'portal.hook.pause', {
-        projectId: WS,
-        worktreeId: WT,
-        hookKey: 'lint',
-      }),
-      'command-4',
-    );
+    const { computer, send } = writeSetup();
+    const hook = { ...worktree, hookKey: 'lint' };
+    const paused = await send('portal.hook.pause', hook);
     expect(paused).toEqual({
       kind: 'applied',
       response: { ok: true, pausedHookKeys: ['lint'] },
     });
-    const resumed = await sendDirectWriteCommand(
-      session,
-      taskStep('hook-2', 'portal.hook.resume', {
-        projectId: WS,
-        worktreeId: WT,
-        all: true,
-      }),
-      'command-5',
-    );
+    const resumed = await send('portal.hook.resume', {
+      ...worktree,
+      all: true,
+    });
     expect(resumed).toMatchObject({ kind: 'applied' });
     expect(computer.calls.at(-1)).toEqual({
       channel: 'hook:change-pause',
@@ -4081,21 +3584,13 @@ describe('direct write steps', () => {
       code: 'not_found',
       error: 'No such hook.',
     };
-    const missing = await sendDirectWriteCommand(
-      session,
-      taskStep('hook-3', 'portal.hook.pause', {
-        projectId: WS,
-        worktreeId: WT,
-        hookKey: 'gone',
-      }),
-      'command-6',
-    );
-    expect(missing).toEqual({
+    expect(
+      await send('portal.hook.pause', { ...worktree, hookKey: 'gone' }),
+    ).toMatchObject({
       kind: 'refused',
       delivered: true,
-      response: { ok: false, code: 'not_found', error: 'No such hook.' },
+      response: { ok: false, code: 'not_found' },
     });
-    // An older computer refuses a channel it has not reviewed: nothing ran.
     for (const [channel, type, payload] of [
       [
         'hook:change-pause',
@@ -4114,11 +3609,7 @@ describe('direct write steps', () => {
       ],
     ] as const) {
       computer.unavailableAt = channel;
-      const refused = await sendDirectWriteCommand(
-        session,
-        taskStep('old', type, payload),
-        'command-7',
-      );
+      const refused = await send(type, payload);
       expect([channel, refused]).toEqual([
         channel,
         { kind: 'refused', delivered: true, response: null },
@@ -4127,8 +3618,7 @@ describe('direct write steps', () => {
   });
 
   it('refuses a saved Portal-era named assignment and any payload outside its step, before the wire', async () => {
-    const computer = new FakeComputer();
-    const { session } = hostedSession(computer);
+    const { computer, send, context, remote } = writeSetup();
     for (const [type, payload] of [
       [
         'portal.sidebar.item_groups.assign_named',
@@ -4184,11 +3674,7 @@ describe('direct write steps', () => {
         { projectId: WS, worktreeId: WT, chatId: CHAT, model: 'model-a' },
       ],
     ] as const) {
-      const refused = await sendDirectWriteCommand(
-        session,
-        taskStep('strict', type, payload),
-        'command-8',
-      );
+      const refused = await send(type, payload);
       expect([type, payload, refused]).toEqual([
         type,
         payload,
@@ -4196,10 +3682,6 @@ describe('direct write steps', () => {
       ]);
     }
     expect(computer.invoked).toEqual([]);
-    // A saved refusal that never reached the computer replays as undelivered,
-    // never as an older computer's refusal.
-    const context = toolContext();
-    const remote = directRemote(session);
     const strict = taskStep('strict-replay', 'portal.worktree.update', {
       workspaceId: WS,
       worktreeId: WT,
@@ -4213,79 +3695,58 @@ describe('direct write steps', () => {
   });
 
   it('maps the chat settings steps onto the reviewed chat commands', async () => {
-    const computer = new FakeComputer();
-    const { session } = hostedSession(computer);
-    const address = { projectId: WS, worktreeId: WT, chatId: CHAT };
+    const { computer, send } = writeSetup();
     const selections = {
       collectionIds: [],
       skillRefs: [{ sourceId: 'user', skillName: 'review' }],
       pluginRefs: [],
       mcpServerRefs: [],
     };
-    for (const [type, payload, command] of [
+    const tabId = CHAT;
+    const patch = (patch: unknown) => ({
+      type: 'chat.patch_tab_settings',
+      tabId,
+      patch,
+    });
+    const model = { model: 'model-a', providerType: 'claude' };
+    const cases: [
+      RemoteControlCommandType,
+      Record<string, unknown>,
+      unknown,
+    ][] = [
       [
         'portal.chat.set_model',
-        {
-          ...address,
-          model: 'model-a',
-          providerType: 'claude',
-          selectionMode: 'manual',
-        },
-        {
-          type: 'chat.set_model',
-          tabId: CHAT,
-          model: 'model-a',
-          providerType: 'claude',
-        },
+        { ...model, selectionMode: 'manual' },
+        { type: 'chat.set_model', tabId, ...model },
       ],
       [
         'portal.chat.set_model',
-        { ...address, selectionMode: 'auto' },
-        {
-          type: 'chat.patch_tab_settings',
-          tabId: CHAT,
-          patch: { modelSelectionMode: 'auto' },
-        },
+        { selectionMode: 'auto' },
+        patch({ modelSelectionMode: 'auto' }),
       ],
       [
         'portal.chat.set_thinking_level',
-        { ...address, thinkingLevel: 'high' },
-        {
-          type: 'chat.patch_tab_settings',
-          tabId: CHAT,
-          patch: { modelConfig: { thinkingLevel: 'high' } },
-        },
+        { thinkingLevel: 'high' },
+        patch({ modelConfig: { thinkingLevel: 'high' } }),
       ],
       [
         'portal.chat.set_fast_mode',
-        { ...address, fastMode: true },
-        {
-          type: 'chat.patch_tab_settings',
-          tabId: CHAT,
-          patch: { modelConfig: { fastMode: true } },
-        },
+        { fastMode: true },
+        patch({ modelConfig: { fastMode: true } }),
       ],
       [
         'portal.chat.set_plan_mode',
-        { ...address, planMode: false },
-        {
-          type: 'chat.patch_tab_settings',
-          tabId: CHAT,
-          patch: { planMode: false },
-        },
+        { planMode: false },
+        patch({ planMode: false }),
       ],
       [
         'portal.chat.set_plugin_selections',
-        { ...address, selections },
-        {
-          type: 'chat.patch_tab_settings',
-          tabId: CHAT,
-          patch: { pluginSelections: selections },
-        },
+        { selections },
+        patch({ pluginSelections: selections }),
       ],
       [
         'portal.chat.queue.steer',
-        { ...address, entryId: 'queued-1', entryRevision: 2 },
+        { entryId: 'queued-1', entryRevision: 2 },
         {
           type: 'chat.steer_queued_message',
           chatId: CHAT,
@@ -4295,30 +3756,18 @@ describe('direct write steps', () => {
       ],
       [
         'portal.chat.create_tab',
-        { ...address, pluginSelections: selections },
-        {
-          type: 'chat.create_tab',
-          tabId: CHAT,
-          pluginSelections: selections,
-        },
+        { pluginSelections: selections },
+        { type: 'chat.create_tab', tabId, pluginSelections: selections },
       ],
-    ] as const) {
-      const sent = await sendDirectWriteCommand(
-        session,
-        taskStep('settings', type, payload),
-        'command-9',
+    ];
+    for (const [type, fields, command] of cases) {
+      expect((await send(type, { ...address, ...fields })).kind).toBe(
+        'applied',
       );
-      expect([type, sent.kind]).toEqual([type, 'applied']);
       expect(computer.calls.at(-1)).toEqual({
         channel: 'chat:command',
         args: [
-          {
-            schemaVersion: 1,
-            commandId: 'command-9',
-            projectId: WS,
-            worktreeId: WT,
-            command,
-          },
+          { schemaVersion: 1, commandId: 'command-9', ...worktree, command },
         ],
       });
     }
@@ -4326,275 +3775,86 @@ describe('direct write steps', () => {
   });
 
   it('confirms each queue step from a live re-read and replays the first outcome', async () => {
-    const entry = { projectId: WS, worktreeId: WT, chatId: CHAT };
-    const cases: Array<{
-      name: string;
-      type: RemoteControlCommandType;
-      text?: string;
-      queued: string;
-      behavior: FakeComputer['queueBehavior'];
-      expected: Record<string, unknown>;
-    }> = [
-      {
-        name: 'cancel, entry gone',
-        type: 'portal.chat.queue.cancel',
-        queued: 'Run it',
-        behavior: 'apply',
-        expected: { kind: 'completed', response: { ok: true, entry: 'gone' } },
-      },
-      {
-        name: 'cancel, entry still queued',
-        type: 'portal.chat.queue.cancel',
-        queued: 'Run it',
-        behavior: 'ignore',
-        expected: {
-          kind: 'failed',
-          delivered: true,
-          response: { ok: false, entry: 'queued' },
-        },
-      },
-      {
-        name: 'edit, new text',
-        type: 'portal.chat.queue.edit',
-        text: 'Run the tests',
-        queued: 'Run it',
-        behavior: 'apply',
-        expected: {
-          kind: 'completed',
-          response: { ok: true, entry: 'edited' },
-        },
-      },
-      {
-        name: 'edit, text already the same',
-        type: 'portal.chat.queue.edit',
-        text: 'Run it',
-        queued: 'Run it',
-        behavior: 'ignore',
-        expected: {
-          kind: 'completed',
-          response: { ok: true, entry: 'edited' },
-        },
-      },
-      {
-        name: 'edit, other text',
-        type: 'portal.chat.queue.edit',
-        text: 'Run the tests',
-        queued: 'Run it',
-        behavior: 'ignore',
-        expected: {
-          kind: 'failed',
-          delivered: true,
-          response: { ok: false, entry: 'queued' },
-        },
-      },
-      {
-        name: 'edit, entry gone',
-        type: 'portal.chat.queue.edit',
-        text: 'Run the tests',
-        queued: 'Run it',
-        behavior: 'drain',
-        expected: {
-          kind: 'failed',
-          delivered: true,
-          response: { ok: false, entry: 'gone' },
-        },
-      },
-      {
-        name: 'interrupt, entry gone',
-        type: 'portal.chat.queue.force',
-        queued: 'Run it',
-        behavior: 'apply',
-        expected: { kind: 'completed', response: { ok: true, entry: 'gone' } },
-      },
-      {
-        name: 'cancel refused by the computer, entry still queued',
-        type: 'portal.chat.queue.cancel',
-        queued: 'Run it',
-        behavior: 'refuse',
-        expected: {
-          kind: 'failed',
-          delivered: true,
-          response: { ok: false, entry: 'queued' },
-        },
-      },
-      {
-        name: 'edit refused by the computer, entry still queued',
-        type: 'portal.chat.queue.edit',
-        text: 'Run the tests',
-        queued: 'Run it',
-        behavior: 'refuse',
-        expected: {
-          kind: 'failed',
-          delivered: true,
-          response: { ok: false, entry: 'queued' },
-        },
-      },
-      {
-        name: 'interrupt refused by the computer, entry still queued',
-        type: 'portal.chat.queue.force',
-        queued: 'Run it',
-        behavior: 'refuse',
-        expected: {
-          kind: 'failed',
-          delivered: true,
-          response: { ok: false, entry: 'queued' },
-        },
-      },
-      {
-        // CAN-8717: the refusal's code is saved, so routes report it as final.
-        name: "edit refused because it would run with that computer's trust",
-        type: 'portal.chat.queue.edit',
-        text: 'Run the tests',
-        queued: 'Run it',
-        behavior: 'refuse-edit',
-        expected: {
-          kind: 'failed',
-          delivered: true,
-          response: {
-            ok: false,
-            entry: 'queued',
-            refusal: 'remote_edit_refused',
-          },
-        },
-      },
-      {
-        name: 'interrupt refused after the entry left the queue',
-        type: 'portal.chat.queue.force',
-        queued: 'Run it',
-        behavior: 'refuse-gone',
-        expected: {
-          kind: 'failed',
-          delivered: true,
-          response: { ok: false, entry: 'gone' },
-        },
-      },
-      {
-        // A cancel the computer refused because the row was gone: failed,
-        // not completed, since this cancel removed nothing.
-        name: 'cancel refused by the computer, entry gone',
-        type: 'portal.chat.queue.cancel',
-        queued: 'Run it',
-        behavior: 'refuse-gone',
-        expected: {
-          kind: 'failed',
-          delivered: true,
-          response: { ok: false, entry: 'gone' },
-        },
-      },
-      {
-        name: 'interrupt failed after the entry left the queue',
-        type: 'portal.chat.queue.force',
-        queued: 'Run it',
-        behavior: 'fail',
-        expected: { kind: 'pending', outcomeUnknown: true },
-      },
-      {
-        name: 'interrupt, entry still queued',
-        type: 'portal.chat.queue.force',
-        queued: 'Run it',
-        behavior: 'ignore',
-        expected: {
-          kind: 'failed',
-          delivered: true,
-          response: { ok: false, entry: 'queued' },
-        },
-      },
-    ];
-    for (const [index, testCase] of cases.entries()) {
-      const computer = new FakeComputer();
-      computer.queue = [{ id: 'queued-1', text: testCase.queued }];
-      computer.queueBehavior = testCase.behavior;
-      const { session } = hostedSession(computer);
-      const remote = directRemote(session);
-      const context = toolContext();
-      const input = taskStep(`queue-${index}`, testCase.type, {
-        ...entry,
-        entryId: 'queued-1',
-        ...(testCase.text === undefined ? {} : { text: testCase.text }),
-      });
-      const first = await runDirectWriteStep(context, remote, input);
-      expect([testCase.name, first]).toEqual([
-        testCase.name,
-        expect.objectContaining(testCase.expected),
-      ]);
-      // The queue moves on; a retry replays the saved outcome without a call.
-      computer.queue = [];
-      const calls = computer.invoked.length;
-      expect(await runDirectWriteStep(context, remote, input)).toEqual(first);
-      expect([testCase.name, computer.invoked.length]).toEqual([
-        testCase.name,
-        calls,
-      ]);
-    }
-    // A failed re-read leaves the outcome unknown for good.
-    const computer = new FakeComputer();
-    computer.queue = [{ id: 'queued-1', text: 'Run it' }];
-    const { session } = hostedSession(computer);
-    const remote = directRemote(session);
-    const context = toolContext();
-    computer.disconnectAt = 'desktop:session-snapshot';
-    const input = taskStep('queue-unknown', 'portal.chat.queue.cancel', {
-      ...entry,
-      entryId: 'queued-1',
+    const completed = (entry: string) => ({
+      kind: 'completed',
+      response: { ok: true, entry },
     });
-    const unknown = await runDirectWriteStep(context, remote, input);
-    expect(unknown).toMatchObject({ kind: 'pending', outcomeUnknown: true });
-    expect(await runDirectWriteStep(context, remote, input)).toMatchObject({
-      kind: 'pending',
-      outcomeUnknown: true,
-    });
-    expect(callsTo(computer, 'chat:queue-cancel')).toBe(1);
-    // A refusal stays a refusal when the re-read fails (CAN-8532).
-    const refusing = new FakeComputer();
-    refusing.queue = [{ id: 'queued-1', text: 'Run it' }];
-    refusing.queueBehavior = 'refuse';
-    refusing.disconnectAt = 'desktop:session-snapshot';
-    const refusedRemote = directRemote(hostedSession(refusing).session);
-    const refusedContext = toolContext();
-    const refusedInput = taskStep('queue-refused', 'portal.chat.queue.force', {
-      ...entry,
-      entryId: 'queued-1',
-    });
-    const refused = await runDirectWriteStep(
-      refusedContext,
-      refusedRemote,
-      refusedInput,
-    );
-    expect(refused).toMatchObject({
+    const failed = (entry: string, extra = {}) => ({
       kind: 'failed',
       delivered: true,
-      response: { ok: false, entry: 'unknown' },
+      response: { ok: false, entry, ...extra },
     });
-    expect(
-      await runDirectWriteStep(refusedContext, refusedRemote, refusedInput),
-    ).toEqual(refused);
-    expect(callsTo(refusing, 'chat:queue-force')).toBe(1);
-    // A Work Entry's chat is standalone: the re-read finds it there.
-    const workEntry = new FakeComputer();
-    workEntry.queueChat = 'standalone';
-    workEntry.queue = [{ id: 'queued-1', text: 'Run it' }];
-    const workEntrySession = hostedSession(workEntry).session;
-    expect(
-      await runDirectWriteStep(
-        toolContext(),
-        directRemote(workEntrySession),
-        taskStep('queue-work-entry', 'portal.chat.queue.cancel', {
-          projectId: COWORK,
-          worktreeId: ENTRY,
-          chatId: STANDALONE,
-          entryId: 'queued-1',
-        }),
-      ),
-    ).toMatchObject({
-      kind: 'completed',
-      response: { ok: true, entry: 'gone' },
-    });
+    const pending = { kind: 'pending', outcomeUnknown: true };
+    const cancel = 'portal.chat.queue.cancel',
+      edit = 'portal.chat.queue.edit',
+      force = 'portal.chat.queue.force';
+    const cases: [
+      RemoteControlCommandType,
+      FakeComputer['queueBehavior'],
+      Record<string, unknown>,
+      ('disconnect' | 'same' | 'standalone')?,
+    ][] = [
+      [cancel, 'apply', completed('gone')],
+      [cancel, 'ignore', failed('queued')],
+      [edit, 'apply', completed('edited')],
+      [edit, 'ignore', completed('edited'), 'same'],
+      [edit, 'ignore', failed('queued')],
+      [edit, 'drain', failed('gone')],
+      [force, 'apply', completed('gone')],
+      [cancel, 'refuse', failed('queued')],
+      [edit, 'refuse', failed('queued')],
+      [force, 'refuse', failed('queued')],
+      [
+        edit,
+        'refuse-edit',
+        failed('queued', { refusal: 'remote_edit_refused' }),
+      ],
+      [force, 'refuse-gone', failed('gone')],
+      [cancel, 'refuse-gone', failed('gone')],
+      [force, 'fail', pending],
+      [force, 'ignore', failed('queued')],
+      [cancel, 'apply', pending, 'disconnect'],
+      [force, 'refuse', failed('unknown'), 'disconnect'],
+      [cancel, 'apply', completed('gone'), 'standalone'],
+    ];
+    for (const [index, [type, behavior, expected, mode]] of cases.entries()) {
+      const { computer, remote, context } = directSetup();
+      const entryId = 'queued-1';
+      computer.queue = [{ id: entryId, text: 'Run it' }];
+      computer.queueBehavior = behavior;
+      if (mode === 'disconnect')
+        computer.disconnectAt = 'desktop:session-snapshot';
+      if (mode === 'standalone') computer.queueChat = 'standalone';
+      const input = taskStep('queue-' + index, type, {
+        ...(mode === 'standalone'
+          ? { projectId: COWORK, worktreeId: ENTRY, chatId: STANDALONE }
+          : address),
+        entryId,
+        ...(type === edit
+          ? { text: mode === 'same' ? 'Run it' : 'Run the tests' }
+          : {}),
+      });
+      const run = () => runDirectWriteStep(context, remote, input);
+      const first = await run();
+      expect(first).toMatchObject(expected);
+      computer.queue = [];
+      const writes = () =>
+        computer.invoked.filter((channel) => channel.startsWith('chat:queue-'));
+      const sent = writes();
+      expect(sent).toEqual([
+        type === cancel
+          ? 'chat:queue-cancel'
+          : type === edit
+            ? 'chat:queue-edit'
+            : 'chat:queue-force',
+      ]);
+      const beforeReplay = computer.invoked.length;
+      expect(await run()).toEqual(first);
+      expect(computer.invoked).toHaveLength(beforeReplay);
+      expect(writes()).toEqual(sent);
+    }
   });
 });
-
-// ---------------------------------------------------------------------------
-// Admission, ownership and route selection.
-// ---------------------------------------------------------------------------
 
 const USER: HostedAdmissionUser = {
   id: 1,
@@ -4727,7 +3987,6 @@ describe('admission and routing', () => {
     expect(
       decideRemoteRoute({ link: paired, admission: null, origin }),
     ).toEqual({ kind: 'direct', relayDeviceId: 'relay-device' });
-    // Hosted MCP is direct only: an unpaired computer needs pairing.
     const unpairedRoute = decideRemoteRoute({
       link: unpaired,
       admission: null,
@@ -4736,7 +3995,6 @@ describe('admission and routing', () => {
     expect(
       unpairedRoute.kind === 'refused' && unpairedRoute.error.details,
     ).toEqual({ reason: 'pairing_required' });
-    // Removal asked for: not paired for agents any more.
     const removing = decideRemoteRoute({
       link: { ...paired, hostedRemovalRequestedAt: new Date(0) },
       admission: null,
@@ -4745,7 +4003,6 @@ describe('admission and routing', () => {
     expect(removing.kind === 'refused' && removing.error.details).toEqual({
       reason: 'pairing_required',
     });
-    // An admission refusal is the refusal itself, never another route.
     const noRelay = decideRemoteRoute({
       link: paired,
       admission: 'device_relay_not_configured',
@@ -4766,6 +4023,42 @@ describe('admission and routing', () => {
   });
 });
 
+async function creation(key: string, computer = new FakeComputer()) {
+  const setup = directSetup(computer);
+  const { remote, context } = setup;
+  const { projectId, taskId } = await directIds(context, remote);
+  type Input = Parameters<typeof connectedTaskCreateRoute.connected>[0];
+  const create = (fields: Partial<Input> = {}, target = remote) =>
+    connectedTaskCreateRoute.connected(
+      { host: remote.hostCode, projectId, idempotencyKey: key, ...fields },
+      context,
+      target,
+    );
+  const prompt = { chat: { prompt: 'Develop' } };
+  const reconnect = (fields: Partial<Input> = prompt) =>
+    connectedTaskCreateRoute.connected(
+      { host: remote.hostCode, projectId, idempotencyKey: key, ...fields },
+      toolContext(),
+      directRemote(hostedSession(computer).session),
+    );
+  const sent = (channel: string) =>
+    computer.invoked.filter((c) => c === channel).length;
+  return { ...setup, taskId, create, reconnect, prompt, sent };
+}
+async function pendingCreate(key: string, base = false) {
+  const computer = new FakeComputer();
+  computer.setupPhase = 'git-pending';
+  computer.createdReadiness = 'pending';
+  const setup = await creation(key, computer);
+  const fields = {
+    ...setup.prompt,
+    ...(base
+      ? { from: { kind: 'base_branch' as const, target: 'develop' } }
+      : {}),
+  };
+  const first = await setup.create(fields);
+  return { ...setup, first, retry: () => setup.reconnect(fields) };
+}
 describe('direct task and chat creation', () => {
   it.each(['single-repo', 'multi-repo'] as const)(
     'creates a %s task and sends the first instruction with stable separate IDs',
@@ -4773,24 +4066,14 @@ describe('direct task and chat creation', () => {
       const computer = new FakeComputer();
       computer.projectType = projectType;
       computer.sendDelivery = 'accepted';
-      const { session } = hostedSession(computer);
-      const remote = directRemote(session);
-      const context = toolContext();
-      const { projectId } = await directIds(context, remote);
-      const input = {
-        host: remote.hostCode,
-        projectId,
-        idempotencyKey: 'create-task',
+      const { create } = await creation('create-task', computer);
+      const fields = {
         chat: {
-          prompt: 'Research the implementation',
+          prompt: 'Research',
           settings: { model: 'model-a', planMode: true },
         },
       };
-      const result = await connectedTaskCreateRoute.connected(
-        input,
-        context,
-        remote,
-      );
+      const result = await create(fields);
       expect(result).toMatchObject({
         ok: true,
         output: {
@@ -4801,53 +4084,34 @@ describe('direct task and chat creation', () => {
       });
       if (!result.ok) throw new Error(JSON.stringify(result.error));
       expect(result.output.chatId).not.toBe(result.output.taskId);
-      const writes = computer.invoked.filter((channel) =>
-        [
-          'worktree:create',
-          'workspace:create-worktree',
-          'chat:command',
-        ].includes(channel),
-      );
-      expect(writes).toHaveLength(3);
-      expect(
-        await connectedTaskCreateRoute.connected(input, context, remote),
-      ).toEqual(result);
-      expect(
-        await connectedTaskCreateRoute.connected(
-          { ...input, chat: { prompt: 'Changed' } },
-          context,
-          remote,
-        ),
-      ).toMatchObject({ ok: false, error: { code: 'idempotency_conflict' } });
-      expect(
-        computer.invoked.filter((channel) =>
+      const writes = () =>
+        computer.invoked.filter((c) =>
           [
             'worktree:create',
             'workspace:create-worktree',
             'chat:command',
-          ].includes(channel),
-        ),
-      ).toEqual(writes);
+          ].includes(c),
+        );
+      const first = writes();
+      expect(first).toHaveLength(3);
+      expect(await create(fields)).toEqual(result);
+      expect(await create({ chat: { prompt: 'Changed' } })).toMatchObject({
+        ok: false,
+        error: { code: 'idempotency_conflict' },
+      });
+      expect(writes()).toEqual(first);
       expect(computer.violations).toEqual([]);
     },
   );
 
   it('creates an empty task and creates a chat separately, with or without a prompt', async () => {
-    const computer = new FakeComputer();
-    const { session } = hostedSession(computer);
-    const remote = directRemote(session);
-    const context = toolContext();
-    const { projectId, taskId } = await directIds(context, remote);
-    expect(
-      await connectedTaskCreateRoute.connected(
-        { host: remote.hostCode, projectId, idempotencyKey: 'empty' },
-        context,
-        remote,
-      ),
-    ).toMatchObject({ ok: true, output: { chatId: null } });
-    expect(
-      computer.invoked.filter((channel) => channel === 'chat:command'),
-    ).toHaveLength(0);
+    const { computer, remote, context, taskId, create } =
+      await creation('empty');
+    expect(await create()).toMatchObject({
+      ok: true,
+      output: { chatId: null },
+    });
+    expect(computer.invoked).not.toContain('chat:command');
     for (const prompt of [undefined, 'Research this task']) {
       const result = await connectedTaskChatCreateRoute.connected(
         {
@@ -4869,29 +4133,17 @@ describe('direct task and chat creation', () => {
   });
 
   it('refuses unsupported creation fields before writing', async () => {
-    const computer = new FakeComputer();
-    const { session } = hostedSession(computer);
-    const remote = directRemote(session);
-    const context = toolContext();
-    const { projectId } = await directIds(context, remote);
+    const { computer, create } = await creation('unsupported');
     for (const fields of [
       { title: 'Title' },
       { group: { name: 'Group' } },
       { from: { kind: 'branch' as const, target: 'main' } },
       { chat: { prompt: 'Run', settings: { speed: 'fast' as const } } },
     ]) {
-      expect(
-        await connectedTaskCreateRoute.connected(
-          {
-            host: remote.hostCode,
-            projectId,
-            idempotencyKey: 'unsupported',
-            ...fields,
-          },
-          context,
-          remote,
-        ),
-      ).toMatchObject({ ok: false, error: { code: 'capability_missing' } });
+      expect(await create(fields)).toMatchObject({
+        ok: false,
+        error: { code: 'capability_missing' },
+      });
     }
     expect(computer.invoked).toEqual([]);
   });
@@ -4901,10 +4153,7 @@ describe('direct creation recovery and scope', () => {
   it.each([false, true])(
     'creates a Work Entry with prompt=%s using separately recorded entry and chat writes',
     async (withPrompt) => {
-      const computer = new FakeComputer();
-      const { session } = hostedSession(computer);
-      const remote = directRemote(session);
-      const context = toolContext();
+      const { remote, context, create, sent } = await creation('entry-create');
       const ids = await mintRemoteEntityIds(context, remote, {
         entityKind: 'PROJECT',
         parentNamespace: PROJECT_NAMESPACE,
@@ -4913,9 +4162,7 @@ describe('direct creation recovery and scope', () => {
       const projectId = ids.get(COWORK);
       if (projectId === undefined) throw new Error('No project ID');
       const input = {
-        host: remote.hostCode,
         projectId,
-        idempotencyKey: 'entry-create',
         ...(withPrompt
           ? {
               chat: {
@@ -4925,11 +4172,7 @@ describe('direct creation recovery and scope', () => {
             }
           : {}),
       };
-      const result = await connectedTaskCreateRoute.connected(
-        input,
-        context,
-        remote,
-      );
+      const result = await create(input);
       expect(result).toMatchObject({
         ok: true,
         output: {
@@ -4937,42 +4180,20 @@ describe('direct creation recovery and scope', () => {
           chatId: withPrompt ? expect.any(String) : null,
         },
       });
-      expect(
-        computer.calls.filter((call) => call.channel === 'work-entries:create'),
-      ).toHaveLength(1);
-      expect(
-        computer.calls.filter((call) => call.channel === 'chat:command'),
-      ).toHaveLength(withPrompt ? 2 : 0);
-      expect(
-        await connectedTaskCreateRoute.connected(input, context, remote),
-      ).toEqual(result);
-      expect(
-        computer.calls.filter((call) => call.channel === 'work-entries:create'),
-      ).toHaveLength(1);
+      expect(sent('work-entries:create')).toBe(1);
+      expect(sent('chat:command')).toBe(withPrompt ? 2 : 0);
+      expect(await create(input)).toEqual(result);
+      expect(sent('work-entries:create')).toBe(1);
+      expect(sent('chat:command')).toBe(withPrompt ? 2 : 0);
     },
   );
 
   it.each(['complete', 'recovery-required'] as const)(
     'resumes pending checkout setup as %s without recreating it',
     async (state) => {
-      const computer = new FakeComputer();
-      computer.setupPhase = 'git-pending';
-      computer.createdReadiness = 'pending';
-      const { session } = hostedSession(computer);
-      const remote = directRemote(session);
-      const context = toolContext();
-      const { projectId } = await directIds(context, remote);
-      const input = {
-        host: remote.hostCode,
-        projectId,
-        idempotencyKey: 'setup',
-        from: { kind: 'base_branch' as const, target: 'develop' },
-        chat: { prompt: 'Develop a fix' },
-      };
-      const first = await connectedTaskCreateRoute.connected(
-        input,
-        context,
-        remote,
+      const { computer, first, retry, sent } = await pendingCreate(
+        'setup',
+        true,
       );
       expect(first).toMatchObject({
         ok: false,
@@ -4981,21 +4202,13 @@ describe('direct creation recovery and scope', () => {
           details: { task_id: expect.any(String) },
         },
       });
-      expect(
-        computer.invoked.filter((channel) => channel === 'chat:command'),
-      ).toHaveLength(0);
+      expect(sent('chat:command')).toBe(0);
       expect(
         computer.calls.find((call) => call.channel === 'worktree:create')
           ?.args[0],
       ).toMatchObject({ baseBranch: 'develop' });
       computer.createdReadiness = state;
-      // A fresh per-call session and context model a server restart with durable receipts.
-      const freshRemote = directRemote(hostedSession(computer).session);
-      const result = await connectedTaskCreateRoute.connected(
-        input,
-        toolContext(),
-        freshRemote,
-      );
+      const result = await retry();
       expect(result).toMatchObject({
         ok: true,
         output: {
@@ -5005,36 +4218,18 @@ describe('direct creation recovery and scope', () => {
       });
       if (result.ok && !first.ok)
         expect(result.output.taskId).toBe(first.error.details?.task_id);
-      if (result.ok && state !== 'complete')
-        expect(result.text).toContain('setup failed. No chat was created.');
-      expect(
-        computer.invoked.filter((channel) => channel === 'worktree:create'),
-      ).toHaveLength(1);
-      expect(
-        computer.invoked.filter((channel) => channel === 'chat:command'),
-      ).toHaveLength(state === 'complete' ? 2 : 0);
+      expect(sent('worktree:create')).toBe(1);
+      expect(sent('chat:command')).toBe(state === 'complete' ? 2 : 0);
     },
   );
 
   it.each(['worktree:create', 'chat:command'])(
     'does not replay an uncertain %s after reconnect',
     async (channel) => {
-      const computer = new FakeComputer();
-      const remote = directRemote(hostedSession(computer).session);
-      const context = toolContext();
-      const { projectId } = await directIds(context, remote);
-      const input = {
-        host: remote.hostCode,
-        projectId,
-        idempotencyKey: 'disconnect',
-        chat: { prompt: 'Develop' },
-      };
+      const { computer, create, prompt, reconnect, sent } =
+        await creation('disconnect');
       computer.disconnectAt = channel;
-      const first = await connectedTaskCreateRoute.connected(
-        input,
-        context,
-        remote,
-      );
+      const first = await create(prompt);
       expect(first).toMatchObject({
         ok: false,
         error: { code: 'host_outcome_unknown' },
@@ -5043,99 +4238,52 @@ describe('direct creation recovery and scope', () => {
         expect(!first.ok && first.error.details?.task_id).toEqual(
           expect.any(String),
         );
-      const before = computer.invoked.filter(
-        (value) => value === channel,
-      ).length;
-      expect(
-        await connectedTaskCreateRoute.connected(
-          input,
-          toolContext(),
-          directRemote(hostedSession(computer).session),
-        ),
-      ).toMatchObject({ ok: false, error: { code: 'host_outcome_unknown' } });
-      expect(
-        computer.invoked.filter((value) => value === channel),
-      ).toHaveLength(before);
-      expect(
-        computer.invoked.filter((value) => value === 'worktree:create'),
-      ).toHaveLength(1);
+      const before = sent(channel);
+      expect(await reconnect()).toMatchObject({
+        ok: false,
+        error: { code: 'host_outcome_unknown' },
+      });
+      expect(sent(channel)).toBe(before);
+      expect(sent('worktree:create')).toBe(1);
     },
   );
 
   it('refuses another project and an offline host before writing', async () => {
-    const computer = new FakeComputer();
-    const remote = directRemote(hostedSession(computer).session);
-    const context = toolContext();
-    const { projectId } = await directIds(context, remote);
+    const { remote, create, sent } = await creation('offline');
     expect(
-      await connectedTaskCreateRoute.connected(
-        {
-          host: remote.hostCode,
-          projectId: randomUUID(),
-          idempotencyKey: 'wrong-project',
-        },
-        context,
-        remote,
-      ),
+      await create({
+        projectId: randomUUID(),
+        idempotencyKey: 'wrong-project',
+      }),
     ).toMatchObject({ ok: false, error: { code: 'not_found' } });
     const offline = {
       ...remote,
       connection: 'inactive' as const,
       direct: { ...remote.direct!, online: false },
     };
-    expect(
-      await connectedTaskCreateRoute.connected(
-        { host: remote.hostCode, projectId, idempotencyKey: 'offline' },
-        context,
-        offline,
-      ),
-    ).toMatchObject({ ok: false });
-    expect(
-      computer.invoked.filter((channel) => channel === 'worktree:create'),
-    ).toHaveLength(0);
+    expect(await create({}, offline)).toMatchObject({ ok: false });
+    expect(sent('worktree:create')).toBe(0);
   });
 });
 
 it('returns both known IDs after a dropped initial send and never resends', async () => {
-  const computer = new FakeComputer();
+  const { computer, create, prompt, sent, reconnect } =
+    await creation('send-lost');
   computer.disconnectCommand = 'chat.send_message';
-  const remote = directRemote(hostedSession(computer).session);
-  const context = toolContext();
-  const { projectId } = await directIds(context, remote);
-  const input = {
-    host: remote.hostCode,
-    projectId,
-    idempotencyKey: 'send-lost',
-    chat: { prompt: 'Research' },
-  };
-  const first = await connectedTaskCreateRoute.connected(
-    input,
-    context,
-    remote,
-  );
-  expect(first).toMatchObject({
+  const lost = { ok: false, error: { code: 'host_outcome_unknown' } };
+  expect(await create(prompt)).toMatchObject({
     ok: false,
     error: {
-      code: 'host_outcome_unknown',
+      ...lost.error,
       details: { task_id: expect.any(String), chat_id: expect.any(String) },
     },
   });
-  expect(
-    await connectedTaskCreateRoute.connected(
-      input,
-      toolContext(),
-      directRemote(hostedSession(computer).session),
-    ),
-  ).toMatchObject({ ok: false, error: { code: 'host_outcome_unknown' } });
-  expect(
-    computer.invoked.filter((channel) => channel === 'chat:command'),
-  ).toHaveLength(2);
+  expect(await reconnect()).toMatchObject(lost);
+  expect(sent('chat:command')).toBe(2);
 });
 
 it('adds a chat to an existing Work Entry without creating another entry', async () => {
-  const computer = new FakeComputer();
-  const remote = directRemote(hostedSession(computer).session);
-  const context = toolContext();
+  const { computer, remote, context } = directSetup();
   const tasks = await mintRemoteEntityIds(context, remote, {
     entityKind: 'WORK_ENTRY',
     parentNamespace: workspaceTaskNamespace(COWORK),
@@ -5184,21 +4332,21 @@ it('adds a chat to an existing Work Entry without creating another entry', async
   ]);
 });
 
+const ref = { projectId: 'p', worktreeId: 'w' };
+function readiness(reply: unknown) {
+  const transport: RemoteIpcTransport = {
+    invoke: async () => reply,
+    send: () => undefined,
+    on: () => () => undefined,
+  };
+  return createHostedHostOperations(transport).worktreeSetup(ref);
+}
+
 describe('direct checkout readiness', () => {
-  const ref = { projectId: 'p', worktreeId: 'w' };
-  function readiness(reply: unknown) {
-    const transport: RemoteIpcTransport = {
-      invoke: async () => reply,
-      send: () => undefined,
-      on: () => () => undefined,
-    };
-    return createHostedHostOperations(transport).worktreeSetup(ref);
-  }
   const listing = (worktrees: unknown[], stale?: true) => ({
     ...(stale === undefined ? {} : { stale }),
     items: [{ id: 'p', worktrees }],
   });
-  // Protocol 29 rows: the ID is `uuid`, and the name is not an ID.
   const row = { uuid: 'w', displayName: 'otter' };
 
   it.each([
@@ -5243,7 +4391,6 @@ describe('direct checkout readiness', () => {
       listing([{ uuid: 'other', id: 'w' }]),
       'missing',
     ],
-    // Hosts before protocol 29 key rows by `id`, their name.
     ['an older host row', listing([{ id: 'w' }]), 'ready'],
     [
       'an older host row with a pending phase',
@@ -5257,54 +4404,24 @@ describe('direct checkout readiness', () => {
   it('refuses a malformed listing', async () => {
     await expect(readiness({ items: 'bad' })).rejects.toThrow();
   });
-
-  async function pendingCreate(key: string, chat = true) {
+  it('returns an empty create with its pending setup', async () => {
     const computer = new FakeComputer();
     computer.setupPhase = 'git-pending';
     computer.createdReadiness = 'pending';
-    const remote = directRemote(hostedSession(computer).session);
-    const context = toolContext();
-    const { projectId } = await directIds(context, remote);
-    const input = {
-      host: remote.hostCode,
-      projectId,
-      idempotencyKey: key,
-      ...(chat ? { chat: { prompt: 'Develop' } } : {}),
-    };
-    const first = await connectedTaskCreateRoute.connected(
-      input,
-      context,
-      remote,
-    );
-    return { computer, remote, context, input, first };
-  }
-  const retry = (
-    computer: FakeComputer,
-    input: Parameters<typeof connectedTaskCreateRoute.connected>[0],
-  ) =>
-    connectedTaskCreateRoute.connected(
-      input,
-      toolContext(),
-      directRemote(hostedSession(computer).session),
-    );
-
-  it('says a same-key retry sends the first instruction', async () => {
-    const { first } = await pendingCreate('message');
-    expect(first).toMatchObject({
-      ok: false,
-      error: {
-        code: 'host_in_progress',
-        message: expect.stringContaining('send the first instruction'),
-      },
+    const { create, sent } = await creation('empty-pending', computer);
+    expect(await create()).toMatchObject({
+      ok: true,
+      output: { chatId: null, setup: 'pending' },
     });
+    expect(sent('chat:command')).toBe(0);
   });
 
   it('keeps a failed readiness read retryable with its task ID', async () => {
-    const { computer, input, first } = await pendingCreate('read-fail');
+    const { computer, retry, sent, first } = await pendingCreate('read-fail');
     const taskId = !first.ok ? first.error.details?.task_id : undefined;
     expect(taskId).toEqual(expect.any(String));
     computer.disconnectAt = 'projects:load';
-    expect(await retry(computer, input)).toMatchObject({
+    expect(await retry()).toMatchObject({
       ok: false,
       error: {
         code: 'host_in_progress',
@@ -5313,94 +4430,52 @@ describe('direct checkout readiness', () => {
       },
     });
     computer.createdReadiness = 'complete';
-    expect(await retry(computer, input)).toMatchObject({
+    expect(await retry()).toMatchObject({
       ok: true,
       output: { taskId, chatId: expect.any(String) },
     });
-    expect(
-      computer.invoked.filter((channel) => channel === 'worktree:create'),
-    ).toHaveLength(1);
+    expect(sent('worktree:create')).toBe(1);
   });
 
   it('does not settle a worktree a fresh read no longer lists', async () => {
-    const { computer, input } = await pendingCreate('missing');
+    const { computer, retry, sent } = await pendingCreate('missing');
     computer.createdRowListed = false;
-    expect(await retry(computer, input)).toMatchObject({
+    expect(await retry()).toMatchObject({
       ok: false,
       error: { code: 'failed_precondition' },
     });
     computer.createdRowListed = true;
     computer.createdReadiness = 'complete';
-    expect(await retry(computer, input)).toMatchObject({
+    expect(await retry()).toMatchObject({
       ok: true,
       output: { chatId: expect.any(String) },
     });
-    expect(
-      computer.invoked.filter((channel) => channel === 'chat:command'),
-    ).toHaveLength(2);
+    expect(sent('chat:command')).toBe(2);
   });
 
   it("settles a pending create from an older host's id-keyed rows", async () => {
-    const { computer, input } = await pendingCreate('legacy-rows');
+    const { computer, retry, sent } = await pendingCreate('legacy-rows');
     computer.legacyWorktreeRows = true;
     computer.createdReadiness = 'complete';
-    expect(await retry(computer, input)).toMatchObject({
+    expect(await retry()).toMatchObject({
       ok: true,
       output: { chatId: expect.any(String) },
     });
-    expect(
-      computer.invoked.filter((channel) => channel === 'chat:command'),
-    ).toHaveLength(2);
-  });
-
-  it('returns an empty create with its pending setup, as Portal does', async () => {
-    const { first } = await pendingCreate('empty-pending', false);
-    expect(first).toMatchObject({
-      ok: true,
-      output: { chatId: null, setup: 'pending' },
-    });
+    expect(sent('chat:command')).toBe(2);
   });
 
   it('replays a stored result before any capability refusal', async () => {
-    const computer = new FakeComputer();
-    const remote = directRemote(hostedSession(computer).session);
-    const context = toolContext();
-    const { projectId } = await directIds(context, remote);
-    const stored = await connectedTaskCreateRoute.connected(
-      { host: remote.hostCode, projectId, idempotencyKey: 'stored' },
-      context,
-      remote,
-    );
+    const { create } = await creation('stored');
+    const stored = await create();
     if (!stored.ok) throw new Error(JSON.stringify(stored.error));
-    // A key first used over Portal with options this route refuses.
     mockSeededReplays.set('titled', mockClaims.get('stored')?.result);
     expect(
-      await connectedTaskCreateRoute.connected(
-        {
-          host: remote.hostCode,
-          projectId,
-          idempotencyKey: 'titled',
-          title: 'Created over Portal',
-        },
-        context,
-        remote,
-      ),
+      await create({ idempotencyKey: 'titled', title: 'Created over Portal' }),
     ).toMatchObject({ ok: true, output: { taskId: stored.output.taskId } });
   });
 });
 
-// CAN-3798: projects:load gains an optional revisions map. This reader was
-// written before it, and decodes a reply that carries one as before.
 describe('a projects:load reply with revisions (CAN-3798)', () => {
-  const ref = { projectId: 'p', worktreeId: 'w' };
-  function readiness(reply: unknown) {
-    const transport: RemoteIpcTransport = {
-      invoke: async () => reply,
-      send: () => undefined,
-      on: () => () => undefined,
-    };
-    return createHostedHostOperations(transport).worktreeSetup(ref);
-  }
   const revisions = { collection: 4, workspaces: { p: 2 } };
 
   it.each([

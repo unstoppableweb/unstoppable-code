@@ -1,4 +1,3 @@
-/** Platform keys mirror `DesktopDownloadInfo['platforms']` in the download service. */
 export type DownloadFeedPlatform =
   | 'macArm64'
   | 'macIntel'
@@ -6,24 +5,12 @@ export type DownloadFeedPlatform =
   | 'linuxX64'
   | 'linuxArm64';
 
-/**
- * Which download CTA fired the beacon. `'github'` is the download table in the
- * public client source README.
- */
 export type DownloadFeedSource =
   | 'hero'
   | 'download-page'
   | 'dashboard'
   | 'github';
 
-/**
- * Surfaces whose first run/launch counts as an install.
- *
- * Distinct from `DownloadFeedPlatform` on purpose: a download is a CLICK on a
- * web CTA (intent, before a byte is transferred), while an install is the app
- * actually running on a device for the first time. They are different funnel
- * stages and the feed keeps them as different lines.
- */
 export type InstallFeedPlatform = 'desktop' | 'ios' | 'android';
 
 const PLATFORMS: readonly DownloadFeedPlatform[] = [
@@ -47,7 +34,6 @@ export interface DownloadStartIntent {
   source: DownloadFeedSource;
 }
 
-/** Full-document destination for stable desktop installer controls. */
 export function downloadStartedHref(
   platform: DownloadFeedPlatform,
   source: DownloadFeedSource,
@@ -55,7 +41,6 @@ export function downloadStartedHref(
   return `${DOWNLOAD_STARTED_PATH}?${new URLSearchParams({ platform, source }).toString()}`;
 }
 
-/** Page intents require exactly one explicit value for each field. */
 export function parseDownloadStartIntent(
   params: Record<string, string | string[] | undefined>,
 ): DownloadStartIntent | null {
@@ -73,18 +58,12 @@ export function parseDownloadStartIntent(
     : null;
 }
 
-/**
- * Mobile platforms report a first launch rather than a download click: an app
- * store install is not observable from here, so the app's own first run is the
- * earliest install signal available.
- */
 type MobileInstallPlatform = Extract<InstallFeedPlatform, 'ios' | 'android'>;
 const MOBILE_INSTALL_PLATFORMS: readonly MobileInstallPlatform[] = [
   'ios',
   'android',
 ];
 
-/** Discriminates the mobile first-launch beacon from a web download click. */
 export const APP_FIRST_LAUNCH_SOURCE = 'app-first-launch';
 
 function isDownloadFeedPlatform(value: unknown): value is DownloadFeedPlatform {
@@ -139,7 +118,6 @@ export function parseDownloadTrackPayload(
   return { kind: 'download', platform, source };
 }
 
-/** Native links record server-side, including when JavaScript is disabled. */
 export function downloadIntentHref(
   platform: DownloadFeedPlatform,
   source: DownloadFeedSource,

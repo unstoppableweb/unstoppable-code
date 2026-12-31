@@ -17,17 +17,10 @@ import {
   type AiGatewayListScope,
 } from './gateway-list-service';
 
-/** Which owner a request names: the caller's Personal, or an organization. */
 export type AiGatewayRouteOwner =
   | { kind: 'personal' }
   | { kind: 'organization'; organizationId: string };
 
-/**
- * The routes behind `*.settings.ai-gateways.*` (CAN-10011): auth, request
- * shape and the response, over the gateway list service. Personal writes
- * carry `expectedOrganizationId`, so a Personal promoted since the page loaded
- * is refused rather than written.
- */
 export type AiGatewayRouteAction =
   | { kind: 'collection' }
   | { kind: 'gateway'; gatewayId: string }
@@ -40,7 +33,6 @@ function invalid(): Response {
   return jsonError(400, 'AI gateway update is invalid.');
 }
 
-/** A write's fields; Personal also names the organization it expects. */
 function writeSchema<T extends z.ZodRawShape>(fields: T) {
   return z.strictObject({
     expectedOrganizationId:
@@ -49,7 +41,6 @@ function writeSchema<T extends z.ZodRawShape>(fields: T) {
   });
 }
 
-/** The write's scope, or null when the body names the wrong one. */
 function writeScope(
   owner: AiGatewayRouteOwner,
   expectedOrganizationId: string | undefined,
@@ -137,7 +128,6 @@ async function respond(
     if (!input.success || scope === null) return invalid();
     const { expectedRevision, displayName, baseUrl, kind, models, enabled } =
       input.data;
-    // An update must change something.
     if (
       [displayName, baseUrl, kind, models, enabled].every(
         (field) => field === undefined,

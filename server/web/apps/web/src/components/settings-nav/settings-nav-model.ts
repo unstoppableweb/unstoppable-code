@@ -16,12 +16,10 @@ export {
   type SettingsNavRow,
 } from '@canopy/ui-app/settings/navigation';
 
-/** The web rail adds the global Admin group, which desktop never shows. */
 export type SettingsNavGroupId = SharedSettingsNavGroupId | 'admin';
 
 export type SettingsNavGroup = SharedSettingsNavGroup<SettingsNavGroupId>;
 
-/** The global Admin group, for ADMIN viewers; it closes the web rail. */
 export function adminNavGroups(
   model: SettingsNavModel,
 ): readonly SettingsNavGroup[] {
@@ -55,7 +53,6 @@ function webLogicalRowKey(
   return settingsNavLogicalRowKey(pathname, organizationId);
 }
 
-/** {@link selectSharedSettingsNavRow} including the Admin rows. */
 export function selectSettingsNavRow(
   groups: readonly SettingsNavGroup[],
   pathname: string | null | undefined,

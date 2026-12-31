@@ -9,7 +9,6 @@ import {
 
 export const dynamic = 'force-dynamic';
 
-/** Cloud runs across every account, narrowed by person, organization, pipeline and status (CAN-6377). */
 export const GET = adminRoute(
   'cloud/runs',
   async (request: Request): Promise<Response> => {

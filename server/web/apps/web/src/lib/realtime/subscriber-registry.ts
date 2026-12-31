@@ -1,19 +1,3 @@
-// ---------------------------------------------------------------------------
-// Real-time subscriber registry (CAN-387).
-//
-// Per-pod fan-out: a `Map<scopeKey, Set<Subscriber>>` keyed by owner scope.
-// When the backplane delivers a NOTIFY, `relay` wakes only the subscribers in
-// the matching scope bucket. The NOTIFY payload is id + owner identity only —
-// it gates *whether to wake*; the actual row read is gated independently by
-// `ownerPredicate` in `sse-core.ts`, so a mis-keyed NOTIFY wakes a subscriber
-// that then reads zero rows rather than leaking across scopes.
-//
-// The registry is a per-pod singleton (mirrors `src/lib/prisma.ts`) so Next's
-// standalone runtime and dev HMR share one fan-out map. The first `register`
-// ensures the LISTEN client is connected; the listener stays warm after the
-// last `deregister`.
-// ---------------------------------------------------------------------------
-
 import type { TelemetryOwnerType } from '../../../generated/client';
 import type { TelemetryRollupScope } from '@/lib/telemetry/telemetry-rollup';
 import {
@@ -23,20 +7,11 @@ import {
 
 const DEFAULT_MAX_SUBSCRIBERS_PER_SCOPE = 1000;
 
-/**
- * A waitable subscriber. `wake` is a coalescing signal that durable rows may be
- * available; the subscriber is responsible for reading (gated) and emitting.
- * It must be cheap and non-throwing.
- */
 export interface RealtimeSubscriber {
   readonly scopeKey: string;
   wake(): void;
 }
 
-/**
- * The id-only NOTIFY payload published alongside every durable row. Carries the
- * owner identity so the registry can route, but never the row body.
- */
 export interface RealtimeNotifyPayload {
   id: number;
   ownerType: TelemetryOwnerType;
@@ -105,16 +80,11 @@ function requireResolvedOwnerId(
   return value;
 }
 
-/** Stable scope key for a resolved owner scope (`USER:42`/`TEAM:7`/`ORG:3`). */
 export function scopeKey(scope: TelemetryRollupScope): string {
   if (scope.kind === 'user-global') {
     return `USER_GLOBAL:${scope.createdByUserId}`;
   }
   if (scope.kind === 'team-members') {
-    // Team-members is only ever a subscriber scope (no NOTIFY payload maps to
-    // it), so this key just needs to be stable and distinct. Row visibility is
-    // still gated by `ownerPredicate`; live catch-up relies on the keepalive
-    // poll rather than instant NOTIFY wake.
     return `TEAM_MEMBERS:${requireResolvedOwnerId(
       scope.ownerOrganizationId,
       'ORGANIZATION',
@@ -136,7 +106,6 @@ export function scopeKey(scope: TelemetryRollupScope): string {
   }
 }
 
-/** Scope key for a NOTIFY payload, mirroring {@link scopeKey}. */
 export function scopeKeyForNotify(
   payload: RealtimeNotifyPayload,
 ): string | null {
@@ -207,10 +176,6 @@ function parseNotifyPayload(raw: string): RealtimeNotifyPayload | null {
   };
 }
 
-/**
- * Route a NOTIFY payload to exactly the subscribers in its owner scope. A
- * cross-scope or unparseable payload is a no-op.
- */
 export function relayRealtimeNotification(raw: string): void {
   const payload = parseNotifyPayload(raw);
   if (!payload) {
@@ -247,10 +212,6 @@ export function assertSubscriberCapacity(key: string): void {
   }
 }
 
-/**
- * Register a subscriber and ensure the backplane LISTEN client is connected.
- * Resolves once the listener is ready so callers can safely attach after.
- */
 export async function registerSubscriber(
   subscriber: RealtimeSubscriber,
 ): Promise<void> {
@@ -273,7 +234,6 @@ export async function registerSubscriber(
   await ensureRealtimeListener();
 }
 
-/** Deregister a subscriber. The listener intentionally stays warm. */
 export function deregisterSubscriber(subscriber: RealtimeSubscriber): void {
   const state = getState();
   const bucket = state.subscribers.get(subscriber.scopeKey);

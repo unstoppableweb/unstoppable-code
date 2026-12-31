@@ -22,22 +22,13 @@ export interface CloudArchivedRowItem {
 
 export interface CloudArchivedRowProps {
   readonly item: CloudArchivedRowItem;
-  /** A lifecycle request for this row (or its project) is in flight. */
   readonly busy: boolean;
-  /** An item whose project is itself retained must wait for the project. */
   readonly restoreBlocked: boolean;
-  /** Why restore waits, shown under it while it does. */
   readonly restoreBlockedReason: string;
-  /** A further fact about the item's state, under its description. */
   readonly stateNote?: string;
   readonly onRestore: () => void;
-  /** Archived → Delete (start retention); Deleted → Archive (keep). */
   readonly onToggleState: () => void;
   readonly onDeletePermanently: () => void;
-  /**
-   * A fixed date for sample rows. The skeleton also renders on the server, where
-   * a locale-formatted date could differ from the browser's.
-   */
   readonly sampleDate?: string;
 }
 
@@ -45,13 +36,6 @@ function formatMs(ms: number): string {
   return formatDate(new Date(ms).toISOString());
 }
 
-/**
- * One retained cloud chat, project or repository worktree, on the shared
- * archived-row shell.
- * The lifecycle service keeps the original `archivedAtMs` when an item
- * switches between Archived and Deleted, so an Archived row shows when it
- * was first retained while a Deleted row shows the date it will be removed.
- */
 export function CloudArchivedRow({
   item,
   busy,

@@ -1,16 +1,3 @@
-// ---------------------------------------------------------------------------
-// The workflow webhook store over Postgres (see `store.ts`).
-//
-// `withBinding` runs its body in one interactive transaction that first
-// takes `pg_advisory_xact_lock` on the binding, so admission, the FIFO
-// claim, the slot and every transition with its event are serialized per
-// binding across web pods and workers, and released at commit or rollback.
-// The partial unique index `workflow_webhook_requests_one_active_uq` backs
-// the slot in the database itself: a second request in a slot-holding state
-// for one binding fails to commit. Callback claims use
-// `FOR UPDATE SKIP LOCKED`, so runners on other pods take other rows.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { z } from 'zod';
 import {
@@ -145,7 +132,6 @@ function bindingData(
     data.definitionRevision = patch.definitionRevision;
   if (patch.currentDefinitionRevision !== undefined)
     data.currentDefinitionRevision = patch.currentDefinitionRevision;
-  // A recorded manifest is only ever replaced, never cleared.
   if (patch.manifest !== undefined && patch.manifest !== null)
     data.manifest = patch.manifest;
   if (patch.outputs !== undefined) data.outputs = patch.outputs;
@@ -192,7 +178,6 @@ function requestRecord(row: RequestRow): RequestRecord {
     deadlineAt: row.deadlineAt,
     executionId: row.executionId,
     executionStatus: row.executionStatus,
-    // Stored as BIGINT (epoch milliseconds); a JS number holds it exactly.
     executionRevision:
       row.executionRevision === null ? null : Number(row.executionRevision),
     projectId: row.projectId,
@@ -483,7 +468,6 @@ export const PRISMA_WORKFLOW_WEBHOOK_STORE: WorkflowWebhookStore = {
   async createBinding(data: NewBinding, max) {
     return prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`workflow-webhook-bindings:${data.userId}`}, 0))`;
-      // A retry of one setup finds the binding it made.
       const existing = await tx.workflowWebhookBinding.findUnique({
         where: {
           userId_creationKey: {
@@ -493,7 +477,6 @@ export const PRISMA_WORKFLOW_WEBHOOK_STORE: WorkflowWebhookStore = {
         },
       });
       if (existing !== null) return bindingRecord(existing);
-      // Disabled bindings don't hold a place, up to a ceiling of all rows.
       const [live, all] = await Promise.all([
         tx.workflowWebhookBinding.count({
           where: { userId: data.userId, state: { not: 'disabled' } },
@@ -554,8 +537,6 @@ export const PRISMA_WORKFLOW_WEBHOOK_STORE: WorkflowWebhookStore = {
   },
   async createWorkflowToken(data: NewWorkflowToken, max) {
     return prisma.$transaction(async (tx) => {
-      // The binding's own lock first, the one Disable holds, then the
-      // token count's.
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`workflow-webhook-binding:${data.bindingId}`}, 0))`;
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`workflow-webhook-tokens:${data.bindingId}`}, 0))`;
       const binding = await tx.workflowWebhookBinding.findUnique({
@@ -632,12 +613,6 @@ export const PRISMA_WORKFLOW_WEBHOOK_STORE: WorkflowWebhookStore = {
   },
   async bindingsWithWork(now, limit) {
     const { Prisma } = await import('../../../generated/client');
-    // Due work only, least recently served first, so every binding rotates
-    // in: an active run whose status read is due, or a queue whose slot is
-    // free, ranked by its head (the dispatcher stamps a head it checked but
-    // couldn't start, so a queue behind an offline computer goes to the
-    // back without waiting longer). A queue behind an active run waits for
-    // that run.
     const slotStates = Prisma.join([...SLOT_STATES]);
     const rows = IdRowsSchema.parse(
       await prisma.$queryRaw(Prisma.sql`
@@ -689,13 +664,11 @@ export const PRISMA_WORKFLOW_WEBHOOK_STORE: WorkflowWebhookStore = {
         RETURNING e."id", e."callback_attempts", e."callback_claimed_till"
       `),
     );
-    return rows.map(
-      (row): ClaimedEvent => ({
-        id: row.id,
-        attempts: row.callback_attempts,
-        lease: row.callback_claimed_till,
-      }),
-    );
+    return rows.map((row): ClaimedEvent => ({
+      id: row.id,
+      attempts: row.callback_attempts,
+      lease: row.callback_claimed_till,
+    }));
   },
   async loadEventForDelivery(id): Promise<EventForDelivery | null> {
     const row = await prisma.workflowWebhookEvent.findUnique({
@@ -765,9 +738,6 @@ export const PRISMA_WORKFLOW_WEBHOOK_STORE: WorkflowWebhookStore = {
   },
 
   async expireResults(cutoff, now, limit) {
-    // A settled run's callback URL goes once no delivery is pending, also
-    // for runs whose results expired while a delivery still was. Batched
-    // like the rest of the pass.
     const spent = await prisma.workflowWebhookRequest.findMany({
       where: {
         finishedAt: { lt: cutoff },

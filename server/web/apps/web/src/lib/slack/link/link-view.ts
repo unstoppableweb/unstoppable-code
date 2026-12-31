@@ -12,11 +12,6 @@ export type SlackLinkView =
       readonly attentionReason: SlackLinkAttentionReason | null;
     };
 
-/**
- * How the panel shows one active link. A revoked or expired connection reads
- * as unlinked, so the link is hidden; a paused one is `paused`; any other
- * refusal needs attention with its reason.
- */
 export function slackLinkViewOf(
   installEnabled: boolean,
   evaluation: SlackLinkEvaluation,

@@ -50,8 +50,6 @@ function createClientStoreRegistry(client: CanopyClient): ClientStoreRegistry {
     ): ClientStore<TState> {
       const existing = stores.get(key);
       if (existing !== undefined) {
-        // `key` is private to one `createClientStore` closure, so an entry under
-        // it can only have been created by this same typed factory.
         return existing as ClientStore<TState>;
       }
       const store = factory(client);
@@ -65,9 +63,6 @@ function createClientStoreRegistry(client: CanopyClient): ClientStoreRegistry {
       });
       return (): void => {
         const releaseGeneration = ++lifecycleGeneration;
-        // React StrictMode intentionally runs effect setup → cleanup → setup
-        // on mount. Defer disposal one microtask so the second setup can retain
-        // this committed registry before its subscriptions are torn down.
         queueMicrotask(() => {
           if (lifecycleGeneration === releaseGeneration) dispose();
         });
@@ -87,19 +82,10 @@ const CanopyClientContext = createContext<CanopyClientContextValue | null>(
 );
 
 export interface CanopyClientProviderProps {
-  /**
-   * The platform transport adapter — desktop wraps `window.api`/IPC, web wraps
-   * the portal REST/long-poll (later WS/SSE) layer. Shared stores and feature
-   * components consume it through this provider, never directly.
-   */
   readonly client: CanopyClient;
   readonly children: ReactNode;
 }
 
-/**
- * Injects a {@link CanopyClient} into the React tree. Desktop mounts this in
- * `main.tsx`; web mounts it inside a `'use client'` boundary.
- */
 export function CanopyClientProvider({
   client,
   children,
@@ -116,15 +102,10 @@ export function CanopyClientProvider({
   );
 }
 
-/**
- * The active {@link CanopyClient}, or null outside a provider. For a host
- * component that nests its own provider and must also reach the outer one.
- */
 export function useOptionalCanopyClient(): CanopyClient | null {
   return useContext(CanopyClientContext)?.client ?? null;
 }
 
-/** Read the active {@link CanopyClient}. Throws if used outside the provider. */
 export function useCanopyClient(): CanopyClient {
   const ctx = useContext(CanopyClientContext);
   if (!ctx) {
@@ -135,7 +116,6 @@ export function useCanopyClient(): CanopyClient {
   return ctx.client;
 }
 
-/** Resolve one lazily-created store in the current provider lifecycle. */
 export function useCanopyClientStore<TState>(
   key: symbol,
   factory: (client: CanopyClient) => ClientStore<TState>,
@@ -153,12 +133,10 @@ export function useCanopyClientStore<TState>(
   return store;
 }
 
-/** Read the host's capability flags. Shared components branch on these. */
 export function useCapabilities(): CanopyCapabilities {
   return useCanopyClient().capabilities;
 }
 
-/** Read capability flags for one workspace or worktree local id. */
 export function useWorkspaceCapabilities(localId: string): CanopyCapabilities {
   const client = useCanopyClient();
   return client.capabilitiesFor?.(localId) ?? client.capabilities;

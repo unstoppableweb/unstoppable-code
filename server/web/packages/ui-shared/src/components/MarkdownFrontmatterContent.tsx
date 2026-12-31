@@ -15,29 +15,17 @@ export type FrontmatterValue = unknown;
 
 export interface MarkdownFrontmatterContentProps {
   readonly markdownOptions?: MarkdownProps['options'];
-  /** Whether the underlying content fetch is in flight. */
   readonly loading: boolean;
-  /** Error message string ('' = no error). */
   readonly error: string;
-  /** The raw failure text behind `error`, offered through `Copy details`. */
   readonly errorDetails?: string;
-  /** Loaded content. `null` while loading or after an error. */
   readonly content: {
     readonly frontmatter: Record<string, FrontmatterValue>;
     readonly body: string;
   } | null;
-  /** Text shown when both `frontmatter` is empty and `body.trim()` is empty. */
   readonly emptyText: string;
-  /** Offered on the error banner as `Try again`. */
   readonly onRetry?: () => void;
 }
 
-/**
- * Repeated loading + error + frontmatter `<dl>` + markdown body + empty-state
- * block used by the desktop skills/plugins detail views. Class names and copy
- * match the previous desktop inline implementations exactly so tests/selectors
- * and visual diffs are unchanged.
- */
 export function MarkdownFrontmatterContent({
   markdownOptions,
   loading,
@@ -54,7 +42,6 @@ export function MarkdownFrontmatterContent({
   return (
     <>
       {loading && (
-        // A spinner, not a measured skeleton: the body's markdown shape is unknown until it loads.
         <DelayedLoadingPlaceholder>
           <CenteredLoadingSpinner spacing="section" />
         </DelayedLoadingPlaceholder>

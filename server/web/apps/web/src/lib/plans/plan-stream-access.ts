@@ -7,18 +7,6 @@ import { PlanServiceError } from '@/lib/plans/plan-errors';
 import { loadReadableSharedPlanOwner } from '@/lib/plans/plan-service';
 import { memoizeStreamAccess } from '@/lib/realtime/revalidate-memo';
 
-/**
- * Rechecks that a plan stream's subscriber can still read the plan
- * (CAN-9502), at the organization feed's cadence. Read access rides on the
- * org and team ids loaded with the user at connect, so each check loads the
- * user again before it reads the plan. A member removed from the plan's team
- * or organization, an ended or changed session, a deleted plan, or a plan
- * moved to another owner ends the stream.
- *
- * Follows the `revalidate` contract in `sse-core.ts`: `false` only for a
- * definitive refusal; any other failure rejects, which withholds that delivery
- * without closing the stream.
- */
 export function createPlanStreamAccessRevalidator(
   planId: string,
   connected: { readonly userId: number; readonly scope: unknown },

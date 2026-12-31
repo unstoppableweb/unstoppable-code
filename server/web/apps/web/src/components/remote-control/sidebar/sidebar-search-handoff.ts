@@ -16,27 +16,6 @@ import {
   isCloudRepositoryWorktree,
 } from '@/lib/cloud-client/cloud-snapshot';
 
-/**
- * Hand-offs from the rail on every route but `/chat`, where rows have no local
- * surface to open. A cloud chat has its own URL (REG-3030), so a cloud row or
- * search result navigates straight to `/chat/<chatId>`. Everything else,
- * including a cloud repository worktree with no chat yet (REG-3022), still
- * records the selection plus an `open-selection` intent and navigates to
- * `/chat`, which consumes them once.
- *
- * Either way the selection is persisted, since it is also the last-opened hint
- * a bare `/chat` uses.
- */
-
-/**
- * The chat a cloud row opens on, as the shell would choose it, or `null` when
- * the row has none to name.
- *
- * A Cowork task row is named after the chat that owns it, which is always
- * one of its tabs, so that chat is the answer when no summaries have synced
- * yet. A repository row (REG-3022) is a worktree: its id names no chat, so
- * one with no chat on it has no URL of its own.
- */
 function cloudTaskChatId(
   target: {
     readonly workspaceLocalId: string;
@@ -66,7 +45,6 @@ function cloudTaskChatId(
   return cloudExternalIdOf(target.worktreeLocalId);
 }
 
-/** Persist a rail selection and return where to navigate for it. */
 export function handOffSidebarSelection(
   selection: NonNullable<SidebarSelection>,
   snapshot: RemoteControlSessionShellState | null,
@@ -77,18 +55,12 @@ export function handOffSidebarSelection(
     isCloudLocalId(selection.workspaceLocalId)
   ) {
     const chatId = cloudTaskChatId(selection, snapshot);
-    // A chat-less repository worktree opens through `/chat`, which lands on
-    // the persisted selection: the empty worktree, ready for a first chat.
     if (chatId !== null) return chatRoutePath(chatId);
   }
   writeRemoteControlOpenIntent(CHAT_SHELL_SESSION_ID, 'open-selection');
   return CHAT_PAGE;
 }
 
-/**
- * Persist the complete off-route search handoff and return where to navigate:
- * the chat's own URL for a cloud chat, else `/chat`.
- */
 export function persistSidebarSearchHandoff(
   result: SidebarChatSearchResult,
 ): string {

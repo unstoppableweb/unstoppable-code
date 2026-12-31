@@ -25,14 +25,12 @@ import { useOptionalSettingsHost } from '@canopy/ui-app/settings/host';
 import { useWorkspaceContextOrganizations } from '@/components/workspace-context-organizations-context';
 import { lazyWebSettingsClient } from '@/lib/canopy-client/lazy-web-settings-client';
 
-/** How long an older invitation waits for refreshed memberships. */
 const MEMBERSHIP_TIMEOUT_MS = 15_000;
 
 const PendingInvitationsContext = createContext<
   SidebarContextInvitations | undefined
 >(undefined);
 
-/** One account-scoped list above both rails, surviving their route handoff. */
 export function WebPendingInvitationsProvider({
   children,
   enabled = true,
@@ -64,12 +62,6 @@ function projectsPath(organizationId: string): string {
   });
 }
 
-/**
- * The web switcher's pending organization invitations (CAN-3672), on both
- * the Portal and cloud rails. The protected layout's membership snapshot is
- * the account-refresh signal: each router refresh hands the provider a new
- * snapshot, even when its contents did not change.
- */
 function useWebPendingInvitationsState(
   enabled: boolean,
   initialSnapshot: PendingOrganizationInvitationsOptions['initialSnapshot'],
@@ -91,7 +83,6 @@ function useWebPendingInvitationsState(
     for (const listener of membershipListeners.current) listener();
   }, [organizations]);
 
-  /** The joined membership once refreshed data lists it, else `null`. */
   const waitForJoinedMembership = useCallback(
     (
       invitation: IncomingTeamInvitation,
@@ -133,9 +124,6 @@ function useWebPendingInvitationsState(
       before,
       signal,
     }: AcceptedInvitationFollowUp): Promise<string | null> => {
-      // The id is known: register the selection, open Projects, then refresh
-      // so the destination's layout lists the membership the selection waits
-      // for, as other membership follow-ups do.
       const organizationId = invitation.organizationId;
       if (organizationId !== undefined) {
         const selected = new Promise<boolean>((resolve) => {
@@ -149,8 +137,6 @@ function useWebPendingInvitationsState(
           ? null
           : ACCEPTED_FOLLOW_UP_FALLBACK_COPY;
       }
-      // An older server names the organization only: refresh first and
-      // pick the one same-named membership the refresh added.
       router.refresh();
       const joined = await waitForJoinedMembership(invitation, before, signal);
       if (signal.aborted) return null;

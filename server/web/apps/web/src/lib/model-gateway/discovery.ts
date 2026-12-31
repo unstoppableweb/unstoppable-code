@@ -10,7 +10,6 @@ import type { AiGatewayKind } from '@canopy/protocol/model-gateway/presets';
 import { fetchPublicHttpsResponse } from '@/lib/plugin-marketplaces/public-https-fetch';
 import { ibmBobWebUserAgent } from './ibm-bob-client';
 
-/** Transient key: no logging, telemetry, persistence, or response-body error detail. */
 export async function discoverPublicGateway(input: {
   baseUrl: string;
   apiKey?: string;

@@ -41,13 +41,6 @@ function blockText(block: unknown): string | null {
     : null;
 }
 
-/**
- * The text an assistant message ends its turn with, as desktop reads a
- * turn's final assistant message: the last run of text blocks with any text,
- * after the tool calls before it (CAN-6857). A conversation v2 turn keeps its
- * text and tool calls in one message, so its whole text would also carry
- * what it said before each tool ran. Without blocks, its whole text.
- */
 export function finalTextOfConversationMessage(message: {
   readonly content: unknown;
   readonly contentBlocks?: readonly unknown[];

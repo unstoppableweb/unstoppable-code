@@ -7,16 +7,6 @@ import type {
   ShareEventType,
 } from '../../../generated/client';
 
-/**
- * Desktop-handoff funnel events (CAN-2361 v2):
- * CTA_CLICKED (web) → APP_OPENED → INSTALLED → TRY_NOW (desktop), joined per
- * `entityExternalId`. The web CTA reports via a same-origin beacon; the
- * desktop app posts to the same route, anonymously when signed out —
- * accepted deliberately so the funnel does not undercount signed-out opens.
- *
- * Privacy: ids and enums only, per the `share_events` schema invariant.
- */
-
 const HANDOFF_ENTITY_TYPES = [
   'SKILL',
   'PIPELINE',
@@ -66,7 +56,6 @@ function isOneOf<T extends string>(
   return list.some((allowed) => allowed === value);
 }
 
-/** Strict body parse; anything off-shape is null (the route 400s). */
 export function parseShareHandoffEvent(
   value: unknown,
 ): ShareHandoffEvent | null {
@@ -90,11 +79,6 @@ export function parseShareHandoffEvent(
   };
 }
 
-/**
- * Records one funnel event. Surface is derived server-side — the client never
- * chooses it: the CTA click happens on the web page, everything else in the
- * desktop app.
- */
 export async function recordShareHandoffEvent(
   event: ShareHandoffEvent,
   actorUserId: number | null,
@@ -109,13 +93,6 @@ export async function recordShareHandoffEvent(
   });
 }
 
-// ---------------------------------------------------------------------------
-// Coarse per-IP backstop for the unauthenticated beacon route. Same pattern
-// and rationale as `@/lib/mobile/rate-limit`: in-memory, per-instance,
-// deliberately generous — it bounds a single client hammering the endpoint,
-// not determined abuse (the events are ids+enums noise at worst).
-// ---------------------------------------------------------------------------
-
 const RATE_LIMIT_MAX = 120;
 const RATE_LIMIT_WINDOW_MS = 60 * 1000;
 
@@ -124,15 +101,9 @@ interface RateLimitBucket {
   windowStartedAt: number;
 }
 
-// Entries are never evicted: one tiny struct per distinct IP, bounded by pod
-// restart cadence — the `mobile/rate-limit` precedent this mirrors made the
-// same trade-off.
 const buckets = new Map<string, RateLimitBucket>();
 
 export function consumeShareHandoffRateLimit(request: Request): boolean {
-  // Callers with no resolvable client address all share the `ip:unknown`
-  // bucket — acceptable for a backstop limiter on fire-and-forget beacons (a
-  // shared-bucket 429 just drops noise counts); this is not an abuse control.
   const key = `ip:${resolveTrustedClientIp(request) ?? 'unknown'}`;
   const now = Date.now();
   const existing = buckets.get(key);

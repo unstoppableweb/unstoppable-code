@@ -1,29 +1,3 @@
-// ---------------------------------------------------------------------------
-// Shared in-memory Prisma fake for the External Billing full-stack tests
-// (CAN-1543, Layer A).
-//
-// This amortizes the fragile raw-SQL stubbing the ledger service relies on into
-// one reusable seam so the full-stack route suites can exercise the REAL service
-// + ledger layer with only Prisma (and Stripe) mocked. It backs
-// `jest.mock('@/lib/prisma', () => ({ prisma: getBillingPrismaFake().prisma }))`
-// via the `require`-inside-factory + stable-singleton pattern, so a `beforeEach`
-// `reset()` mutates the SAME store the factory already captured.
-//
-// It stores rows for `user`, `billingAccount`, `billingSubscription`,
-// `billingPlan`, `billingCharge` (keyed on its unique `stripePaymentIntentId`,
-// for the Stripe webhook path), and the append-only `aiCreditLedgerEntry`,
-// enforces the unique
-// constraints the ledger dedupe relies on (`usageRequestId` /
-// `stripePaymentIntentId` / `idempotencyKey`, plus `User.email` /
-// `BillingAccount.userId`) by throwing a structural `{ code: 'P2002' }`, and
-// models `$transaction((cb) => cb(fake))` single-connection semantics plus
-// `$queryRaw` branching on the `FOR UPDATE` owner-lock and the `SUM(balance)`
-// aggregate. So `getBalance` computes a real signed balance (overdraft goes
-// negative), idempotency dedupe is emergent, and provisioning is idempotent —
-// none of it hand-simulated. A `failNextLedgerCreate({ code: 'P2034' })` hook
-// injects a serialization failure to exercise the `503 billing_unavailable` map.
-// ---------------------------------------------------------------------------
-
 import { Prisma } from '../../../generated/client';
 
 type Decimal = Prisma.Decimal;
@@ -33,8 +7,6 @@ function dec(value: Decimal | number | string): Decimal {
 }
 
 const ZERO: Decimal = new Prisma.Decimal(0);
-
-// --- Row shapes -------------------------------------------------------------
 
 interface UserRow {
   id: number;
@@ -110,8 +82,6 @@ interface LedgerRow {
   createdAt: Date;
 }
 
-// --- Query argument shapes (only what the exercised services pass) ----------
-
 interface OrderByField {
   [field: string]: 'asc' | 'desc';
 }
@@ -147,7 +117,6 @@ interface LedgerCreateData {
   frontierConsumedCredits?: Decimal | null;
 }
 
-/** A `BillingCharge` row: the fields the webhook charge writer reads back. */
 interface ChargeRow {
   id: number;
   billingAccountId: number;
@@ -166,8 +135,6 @@ interface StructuralPrismaError {
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
-
-// --- Seed helper inputs -----------------------------------------------------
 
 export interface SeedAccountInput {
   stripeCustomerId?: string | null;
@@ -212,12 +179,7 @@ export interface SeedLedgerInput {
   metadata?: unknown;
 }
 
-// --- The fake ---------------------------------------------------------------
-
 export interface BillingPrismaFake {
-  // Intentionally typed as unknown-surfaced Prisma stand-in: the real services
-  // consume a narrow slice of the Prisma client; this exposes exactly that
-  // slice. Cast to the app's `prisma` import happens at the jest.mock boundary.
   prisma: unknown;
   reset(): void;
   seedUser(input: SeedUserInput): SeededUser;
@@ -366,8 +328,6 @@ function createFake(): BillingPrismaFake {
     });
   }
 
-  // --- ledger where matching + sorting -------------------------------------
-
   function matchLedger(
     row: LedgerRow,
     where: LedgerWhere | undefined,
@@ -473,14 +433,11 @@ function createFake(): BillingPrismaFake {
     return Array.isArray(orderBy) ? orderBy : [orderBy];
   }
 
-  // --- Prisma-like client --------------------------------------------------
-
   interface UserFindUniqueArgs {
     where: { id?: number; email?: string; externalId?: string };
   }
   interface UserUpdateArgs {
     where: { id: number };
-    /** Accepted for shape parity; the fake models no updatable user field. */
     data: Record<string, unknown>;
   }
   interface UserCreateArgs {
@@ -554,8 +511,6 @@ function createFake(): BillingPrismaFake {
     },
   };
 
-  // Historical Business-org bootstrap anchors: no suite seeds one, so a lookup
-  // finds none.
   const billingBusinessBootstrapClient = {
     findUnique(): Promise<null> {
       return Promise.resolve(null);
@@ -937,7 +892,6 @@ function createFake(): BillingPrismaFake {
     return true;
   }
 
-  // `select` is ignored: callers read only fields the full row carries.
   const billingChargeClient = {
     findUnique(args: ChargeFindUniqueArgs): Promise<ChargeRow | null> {
       return Promise.resolve(
@@ -991,8 +945,6 @@ function createFake(): BillingPrismaFake {
     },
   };
 
-  // No suite seeds an invitation, so a seat-payment lookup by PaymentIntent
-  // finds none.
   const userInviteClient = {
     findMany(): Promise<never[]> {
       return Promise.resolve([]);
@@ -1010,18 +962,11 @@ function createFake(): BillingPrismaFake {
     ...values: unknown[]
   ): Promise<unknown[]> {
     const sql = Array.isArray(strings) ? strings.join(' ') : String(strings);
-    // Routing is intentionally loose substring matching against the real raw
-    // SQL in ledger-service.ts (`FOR UPDATE` owner lock, `SUM(amount_credits)`
-    // balance, `user_id` vs org discriminator). It mirrors the current queries
-    // exactly; if that SQL is ever reworded so these substrings misroute, the
-    // affected suite fails loudly rather than silently — tighten the match here
-    // if that happens.
     if (sql.includes('FOR UPDATE')) {
       const id = typeof values[0] === 'number' ? values[0] : Number(values[0]);
       if (sql.includes('FROM users')) {
         return Promise.resolve(users.some((u) => u.id === id) ? [{ id }] : []);
       }
-      // No organizations are seeded by these suites; an org owner lock misses.
       return Promise.resolve([]);
     }
     if (sql.includes('SUM')) {
@@ -1085,13 +1030,6 @@ function createFake(): BillingPrismaFake {
 
 let singleton: BillingPrismaFake | null = null;
 
-/**
- * The process-wide singleton billing Prisma fake. The `jest.mock('@/lib/prisma')`
- * factory (via `require`) and the test body (via `import`) resolve the SAME
- * module instance, so both see this one fake; `beforeEach` calls `reset()` +
- * seed helpers to mutate its state in place while the captured `prisma` object
- * reference stays stable.
- */
 export function getBillingPrismaFake(): BillingPrismaFake {
   if (!singleton) {
     singleton = createFake();

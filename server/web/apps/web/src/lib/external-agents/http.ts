@@ -18,7 +18,6 @@ export type ExternalAgentsAuthorization =
   | { ok: true; user: ExternalAgentsUser }
   | { ok: false; response: Response };
 
-/** Clone a response with a private, non-cacheable policy. */
 export function externalAgentsNoStoreResponse(response: Response): Response {
   const headers = new Headers(response.headers);
   headers.set('Cache-Control', 'no-store');
@@ -29,7 +28,6 @@ export function externalAgentsNoStoreResponse(response: Response): Response {
   });
 }
 
-/** Apply the no-store policy even to responses produced by route instrumentation. */
 export function externalAgentsNoStoreRoute<
   Req extends Request,
   Args extends unknown[],
@@ -47,11 +45,6 @@ export function externalAgentsJsonResponse(
   return Response.json(body, { status, headers: NO_STORE_HEADERS });
 }
 
-/**
- * Browser decision writes require an exact brand-origin and Fetch Metadata
- * check. `same-site` is allowed for the separate API deployment; all missing
- * or unrecognized values fail closed.
- */
 export function externalAgentsDecisionCsrfResponse(
   request: Request,
   canonicalOrigin: string,
@@ -87,7 +80,6 @@ export function externalAgentsDecisionCsrfResponse(
   return null;
 }
 
-/** Session authentication deliberately precedes the feature gate. */
 export async function authorizeExternalAgentsRequest(
   request: Request,
 ): Promise<ExternalAgentsAuthorization> {
@@ -130,7 +122,6 @@ export type ExternalAgentsJsonBody<T> =
   | { ok: true; value: T }
   | { ok: false; response: Response };
 
-/** Parse a route JSON body and fail closed on malformed JSON or schema drift. */
 export async function readExternalAgentsJson<T>(
   request: Request,
   schema: ExternalAgentsJsonSchema<T>,

@@ -1,13 +1,8 @@
-// The query of the cloud worktree git read routes (REG-3024). Free of the
-// session layer's dependencies so route handlers validate a request before
-// any persistence or Core module loads.
-
 import {
   CLOUD_SESSION_GIT_SCOPES,
   type CloudSessionGitScope,
 } from '@canopy/protocol/cloud-session';
 
-/** A failed parse: the route's HTTP status and body. */
 export interface CloudSessionGitQueryFailure {
   readonly ok: false;
   readonly status: 400;
@@ -24,10 +19,6 @@ function isScope(value: string): value is CloudSessionGitScope {
   return CLOUD_SESSION_GIT_SCOPES.some((scope) => scope === value);
 }
 
-/**
- * The read's query. `wake` may only be absent or `false`: these routes never
- * wake, so a request for one is refused rather than silently downgraded.
- */
 export function parseCloudSessionGitQuery(
   url: URL,
   kind: 'changes' | 'diff',

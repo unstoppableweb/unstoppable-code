@@ -49,10 +49,6 @@ function storedAuthMethod(metadata: unknown): StoredAuthMethod {
     : { kind: 'invalid' };
 }
 
-/**
- * Whether a confidential client's stored method list also accepts `none`, or
- * null when the list is malformed. The parser stores only these two methods.
- */
 function confidentialAlsoAcceptsNone(metadata: unknown): boolean | null {
   if (
     !isRecord(metadata) ||
@@ -188,7 +184,6 @@ async function verifyPrivateAssertion(
     ) {
       return null;
     }
-    // No replay store: authorization codes and refresh tokens are already single-use.
     return verifiedIssuer;
   } catch {
     return null;
@@ -236,7 +231,6 @@ export async function authenticateOAuthClient(
   if (alsoAcceptsNone === null) {
     return { ok: false, response: invalidClientResponse() };
   }
-  // Any assertion parameter is verified below; a bad one never falls back.
   if (
     alsoAcceptsNone &&
     !params.has('client_assertion') &&

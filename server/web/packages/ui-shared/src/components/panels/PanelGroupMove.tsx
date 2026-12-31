@@ -67,7 +67,6 @@ interface MoveProps extends Pick<
   canPopOut?: boolean;
 }
 
-// Measure only once per gesture. Moving the pointer never edits the live grid.
 function measure(
   title: HTMLElement,
   source: string,
@@ -97,7 +96,6 @@ function measure(
   }
   const group = title.closest('.canopy-panel-group');
   const inset = group ? parseFloat(getComputedStyle(group).marginLeft) : 0;
-  // Cache valid and rejected edges alike until the gesture ends.
   const boxes = new Map<string, Box | null>();
   return {
     host,
@@ -164,9 +162,6 @@ interface SnapPoint {
   target: Target;
 }
 
-// Measure from the last point clearly inside the selected zone. A few
-// pixels of drift at the boundary shouldn't turn a split into a swap.
-// Empty space, an invalid drop and leaving the grid clear it immediately.
 function snapTarget(
   previous: SnapPoint | undefined,
   target: Target | null,
@@ -185,8 +180,6 @@ function snapTarget(
 
 const directions = ['up', 'left', 'right', 'down'] as const;
 
-// A tab only moves the whole panel with Shift. Ignore interactive controls
-// and menus that bubble through the title from a React portal.
 function dragOrigin(
   title: HTMLElement,
   target: EventTarget,
@@ -232,14 +225,11 @@ export function PanelGroupMove({
     grid?: Surface;
     snap?: SnapPoint;
   } | null>(null);
-  // Follow the pointer without laying out the grid or re-rendering the bar.
-  // Stop at the boundary instead of jumping to the other side of the cursor.
   const positionChip = useCallback((element: HTMLDivElement | null) => {
     chip.current = element;
     const point = pointer.current;
     if (!element || !point?.grid) return;
     const { x, y, grid } = point;
-    // Leave room for the two 4px layers behind the front tab.
     const top = `clamp(${grid.bounds.top + 4}px, ${y + 22}px, ${grid.bounds.bottom - 12}px - 100%)`;
     const left = `clamp(${grid.bounds.left + 4}px, ${x + 12}px, ${grid.bounds.right - 12}px - 100%)`;
     element.style.transform = `translate(${left}, ${top})`;
@@ -286,7 +276,6 @@ export function PanelGroupMove({
     if (!surface) return;
     const doc = surface.host.ownerDocument;
     const win = doc.defaultView;
-    // The focused arrow can have its own tooltip. One Escape cancels placement.
     const cancelPlacement = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
       const path = event.composedPath();
@@ -432,7 +421,6 @@ export function PanelGroupMove({
             event.shiftKey,
           );
           if (!origin) return;
-          // Suppress the native single-tab drag for this gesture only.
           if (event.shiftKey && origin.draggable) event.preventDefault();
           pointer.current = {
             id: event.pointerId,
@@ -440,7 +428,6 @@ export function PanelGroupMove({
             x: event.clientX,
             y: event.clientY,
           };
-          // Keep the click on the tab until the pointer crosses the threshold.
           origin.setPointerCapture(event.pointerId);
         }}
         {...gesture}

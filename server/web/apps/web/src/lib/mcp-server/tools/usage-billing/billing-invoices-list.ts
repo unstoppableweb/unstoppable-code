@@ -40,7 +40,6 @@ function internalError(): ToolError {
   return toolError('internal_error', 'Billing history could not be loaded.');
 }
 
-/** List customer-visible invoice periods or charge history for a billing owner. */
 export const billingInvoicesList = defineTool({
   name: 'billing_invoices_list',
   server: 'account',

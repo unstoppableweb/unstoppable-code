@@ -13,13 +13,6 @@ import {
 } from '@/lib/bots/bot-avatar-image';
 import { consumeBotAvatarUploadRateLimit } from '@/lib/bots/bot-avatar-rate-limit';
 
-/**
- * A signed-in person's desktop stores a Bot's image avatar with their
- * profile pictures, for the Slack line that names the Bot
- * (`lib/bots/bot-avatar-image.ts`). A guest or a service account has no
- * profile to store it in, so it is refused before the body is read, as is a
- * person past their hourly upload budget.
- */
 export const POST = v1Route('bots/avatars', async (request: Request) => {
   const auth = await getCurrentCanopyApiUser(request);
   if (!auth.ok) {

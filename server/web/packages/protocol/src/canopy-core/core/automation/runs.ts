@@ -8,12 +8,6 @@ import { CanopyQueryRequestMetadataSchema } from '../../common';
 import { AUTOMATION_EXECUTION_LOCATIONS } from '../../../automations';
 import { inherentOperationErrorSchema } from '../shared';
 
-/*
- * Automation run archive reads (`core.automation.run.list`, CAN-9910 S8).
- * Served read-only by core-daemon from `<data>/automation-runs/<activityId>.jsonl`
- * while AutomationsService stays in Electron main until Lanes 2/3 land.
- */
-
 export const AUTOMATION_GRANTS = {
   read: 'core.automation.read',
 } as const;
@@ -40,14 +34,9 @@ export const CORE_AUTOMATION_SKIP_REASONS = [
   'if_command_exit',
   'idempotency',
   'already_running',
-  // CAN-9910 A1 (Q2): due while no desktop was attached to core-daemon.
   'host_unavailable',
 ] as const;
 
-/**
- * CAN-9910 A1 (Q2/Q4, provisional until Nick decides): the run history text
- * of an occurrence skipped as `host_unavailable`. One edit changes it.
- */
 export const AUTOMATION_HOST_UNAVAILABLE_SKIP_MESSAGE =
   'The app was not running when this was due, so it was skipped.';
 
@@ -57,7 +46,6 @@ export const CORE_AUTOMATION_FAILURE_REASONS = [
   'access_removed',
   'service_unavailable',
   'artifact_not_published',
-  // CAN-5727: the run's agent was refused because its AI Credits ran out.
   'no_credits',
 ] as const;
 
@@ -85,6 +73,8 @@ export const CoreAutomationRunResultSchema = z.strictObject({
   chatId: z.string().optional(),
   userMessageId: z.string().optional(),
   pipelineExecutionId: z.string().optional(),
+  delivery: z.enum(['not_sent', 'unconfirmed', 'paused']).optional(),
+  attemptedMessageId: z.string().optional(),
 });
 
 export const CoreAutomationRunRecordSchema = z.strictObject({
@@ -146,11 +136,7 @@ export const CORE_AUTOMATION_RUN_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
     'core.automation.run.list': defineCanopyQuery({
       plane: 'core',
       domain: 'automation',
-      // 2: `host_unavailable` skip reason (CAN-9910 A1).
-      // 3: `service_unavailable` failure reason (CAN-10252).
-      // 4: `artifact_not_published` failure reason (CAN-10634).
-      // 5: `no_credits` failure reason (CAN-5727).
-      version: 5,
+      version: 6,
       placement: 'core-only',
       params: CoreAutomationRunListParamsSchema,
       result: CoreAutomationRunListResultSchema,

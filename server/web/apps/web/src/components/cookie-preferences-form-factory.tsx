@@ -24,7 +24,6 @@ export interface CookiePreferencesFormHost {
 const RELOAD_NOTICE =
   'Saving will reload this page to stop marketing tracking.';
 const SAVE_ERROR = 'We couldn’t save your preferences. Please try again.';
-// An absent `usageAnalytics` (a legacy cookie) reads as the category default.
 function draftFrom(choices: StoredConsentChoices | null): ConsentChoices {
   return {
     marketing: choices?.marketing ?? CONSENT_CATEGORY_DEFAULTS.marketing,
@@ -35,7 +34,6 @@ function draftFrom(choices: StoredConsentChoices | null): ConsentChoices {
   };
 }
 
-/** One view implementation, with the existing page's React/store/control owners. */
 export function createCookiePreferencesForm({
   React,
   Button,
@@ -79,8 +77,6 @@ export function createCookiePreferencesForm({
         className="flex flex-col gap-4 text-pretty px-6 pb-6 pt-4"
       >
         {CONSENT_CATEGORIES.map((category: ConsentCategory) => (
-          // The shared row's label names the switch, so its text is a real
-          // activation target.
           <SettingsRowsRow
             key={category}
             label={CONSENT_CATEGORY_COPY[category].label}
@@ -101,10 +97,6 @@ export function createCookiePreferencesForm({
           />
         ))}
 
-        {/*
-              Named and described rather than shown as a locked switch: a
-              disabled control invites the visitor to try to turn it off.
-            */}
         <div className="flex items-start justify-between gap-4 border-t-0 pt-1">
           <div className="min-w-0">
             <p className="text-s font-medium fg-primary">
@@ -134,7 +126,6 @@ export function createCookiePreferencesForm({
           />
         ) : null}
 
-        {/* Twice the rows' gap over the buttons (Daniil, 2026-12-04). */}
         <div className="flex justify-end gap-2 pt-4">
           <Button
             type="button"

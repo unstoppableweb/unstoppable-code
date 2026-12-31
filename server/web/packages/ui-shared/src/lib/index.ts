@@ -1,6 +1,3 @@
-// Pure display helpers shared between the desktop renderer and the web app.
-// Helpers in this barrel must not access browser globals beyond standard DOM
-// APIs, must not touch Node, and must not depend on Electron or Next.
 export * from './agent-citations';
 export * from './background-process-status';
 export * from './billing-charge-display';
@@ -45,7 +42,6 @@ export * from './customize-harness-rows';
 export * from './plugin-companions';
 export * from './description-markdown-hint';
 export * from './markdown-plain-text';
-export * from './marketplace-card-subtitle';
 export * from './customize-row-copy';
 export * from './customize-source';
 export * from './marketplace-share';

@@ -2,7 +2,7 @@
 title: 'Log in to your account'
 description: 'Use the desktop app as a guest, or sign in to your account on the web or from the app. Switch accounts or sign out when you need to.'
 date: 2026-10-05
-updated: 2026-12-17
+updated: 2026-12-28
 author: aaron-quirk
 category: accounts-and-billing
 keywords:
@@ -42,19 +42,20 @@ On the [sign-in page](/login), choose one of the options shown, such as **Contin
 
 ## Sign in from the desktop app
 
-1. Open the account menu in the sidebar and select **Log in**. As a guest, the item may read **Log in for more**. It opens a short dialog first: select **Log in with Unstoppable Code**.
-2. Your browser opens the Unstoppable Code sign-in page. Sign in there with one of the options it shows, as described above.
-3. Return to the desktop app. It finishes signing you in on its own.
+1. Open the account menu in the sidebar and select **Log in**. A dialog opens.
+2. Sign in the way the dialog offers:
+   - If it lists sign-in options, choose one. With an email and password, you finish in the dialog. With a service such as Google, your browser opens, and the app signs you in when you finish there.
+   - If it shows **Log in with Unstoppable Code**, select it. Your browser opens the Unstoppable Code sign-in page. Sign in there, as described above, then return to the app. It finishes signing you in on its own.
 
-You can also sign in from **Settings**: select **Account**, then **Log in**. To connect with an API key instead, select **Use an API key instead**. See [Create an API key](/support/accounts-and-billing/create-an-api-key).
+You can also sign in from **Settings**: select **Account**, then **Log in**. If you see **Use an API key instead**, you can connect with an API key. See [Create an API key](/support/accounts-and-billing/create-an-api-key).
 
 ## Switch accounts or sign out
 
-- **Switch accounts:** open **Settings**, select **Account**, and select **Switch account**. Your browser opens so you can sign in with the other account.
+- **Switch accounts:** open **Settings**, select **Account**, and select **Switch account**. Then sign in with the other account, in the dialog or in your browser.
 - **Sign out:** open the account menu, select **Sign out**, then select **Sign out** again to confirm. Your account and data stay intact.
 
 ## Next steps
 
+- [Connect your AI models](/support/agents-and-models/connect-claude-codex-or-a-local-model)
 - [Start your first project](/support/getting-started/start-your-first-project)
 - [Set up two-factor authentication](/support/privacy-and-security/set-up-two-factor-authentication)
-- [AI credits and usage limits](/support/accounts-and-billing/ai-credits-and-usage-limits)

@@ -12,18 +12,9 @@ import styles from './legal-document.module.css';
 export interface LegalDocumentSection {
   readonly heading: string;
   readonly paragraphs: readonly string[];
-  /** A control shown under the section's text, such as cookie preferences. */
   readonly after?: ReactNode;
 }
 
-/**
- * The Terms and Privacy pages in the landing redesign (Daniil, 2026-12-02:
- * "update terms and privacy too based on the new designs"). There is no lab
- * page for them, so they follow the changelog, the redesign's other long
- * read: the title alone as the hero, the effective date in grey
- * with the intro under it, then one block per section with its heading in a
- * sticky left column and its text on the right, a hairline apart.
- */
 export function LegalDocument({
   title,
   effectiveDate,

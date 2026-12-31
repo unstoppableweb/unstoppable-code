@@ -8,20 +8,6 @@ import { prisma } from '@/lib/prisma';
 import { getRecipientCloudChatSummary } from '@/lib/shared-containers/container-service';
 import { isUuid } from '@/lib/uuid';
 
-/**
- * What `/chat/<chatId>` should show the signed-in user (REG-3030).
- *
- * - `chat`: the user may open it, as its owner or through a teammate share.
- *   A share also carries `sharedChat`, what the page needs to list the chat
- *   without its own shared-chat discovery, which fails softly.
- * - `archived`: the user's own chat, or a chat in the user's own project, sits
- *   in Archived and deleted. It is not openable as a live chat, so the page
- *   sends the owner to the archived view that can restore it: the project's
- *   own list, or the global list when the whole project is archived.
- * - `unavailable`: anything else. Unknown, malformed, permanently deleted,
- *   never provisioned, and someone else's chat all answer the same way, so a
- *   URL never reveals whether another account's chat exists.
- */
 export type CloudChatRouteResolution =
   | {
       readonly kind: 'chat';
@@ -49,8 +35,6 @@ export async function resolveCloudChatRoute(
     };
   }
 
-  // Guests have no Archived and deleted view (`/chat/archived` 404s for them),
-  // so there is nowhere better to send one.
   if (user.isAnonymous) return UNAVAILABLE;
 
   const retained = await prisma.cloudChat.findUnique({
@@ -87,16 +71,9 @@ export async function resolveCloudChatRoute(
       workspaceExternalId: retained.workspace.externalId,
     };
   }
-  // Live, owned, and READY, yet `resolveCloudChatAccess` refused it. Nothing
-  // in the archived view would show it either.
   return UNAVAILABLE;
 }
 
-/**
- * The share behind a recipient's access, in the shape their own listing
- * reports it. `null` for the owner, whose chats the page always lists, and
- * for a share that is gone again, which leaves the page to its discovery.
- */
 async function routeSharedChat({
   chat,
   actor,

@@ -15,10 +15,6 @@ const SuspensionSchema = z.strictObject({
   reason: z.string().trim().min(1).max(256).nullable(),
 });
 
-/**
- * The per-scope memory sync kill switch (CAN-5184): an operator suspends a
- * scope's writes, which devices retry later, or resumes them. Reads continue.
- */
 export const PUT = adminRoute(
   'memory-sync/scopes/[scopeId]/suspension',
   async (request: Request, { params }: RouteContext): Promise<Response> => {

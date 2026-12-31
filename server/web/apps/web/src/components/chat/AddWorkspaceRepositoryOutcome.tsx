@@ -1,15 +1,5 @@
 'use client';
 
-// ---------------------------------------------------------------------------
-// What Add project shows once a repository project exists but is not set up
-// yet (REG-3021): its setup is still running (`pending`), or it stopped
-// (`failed-with-workspace`). The project is never created again here: the
-// view reads its stored setup through `useCloudRepositorySetup` (only while
-// the page is visible, bounded), offers Check again and, only when the server
-// says it can help, Retry setup, and always Open project settings, where the
-// same recovery lives. READY closes the dialog and lands on the project.
-// ---------------------------------------------------------------------------
-
 import { useEffect, useRef, useState, type JSX } from 'react';
 import {
   Button,
@@ -45,7 +35,6 @@ import {
 } from './CloudRepositorySetupButtons';
 import { linkedRepositoriesSummary } from './cloud-workspace-repository-presentation';
 
-/** A repository project the create answered with, before it is set up. */
 export type AddWorkspaceRepositoryOutcomeState =
   | {
       readonly kind: 'pending';
@@ -59,18 +48,13 @@ export type AddWorkspaceRepositoryOutcomeState =
       readonly failure: CloudWorkspaceCreateFailure;
     };
 
-/** What a repository create's answer does to the dialog (B2's model). */
 export type RepositoryCreateStep =
-  /** READY (or an older host's success): close. */
   | { readonly kind: 'close' }
-  /** An older host's failure message. */
   | { readonly kind: 'message'; readonly message: string }
-  /** The project exists but is not set up: show its setup state. */
   | {
       readonly kind: 'outcome';
       readonly outcome: AddWorkspaceRepositoryOutcomeState;
     }
-  /** Nothing was created: show why, with its recovery. */
   | { readonly kind: 'failure'; readonly failure: CloudWorkspaceCreateFailure };
 
 export function repositoryCreateStep(
@@ -106,23 +90,17 @@ export function repositoryCreateStep(
 }
 
 export interface UseAddWorkspaceRepositoryCreateOptions {
-  /** Cloud Git's entry; the account's draft is released on completion. */
   readonly cloudGit: AddProjectCloudGit | undefined;
-  /** The dialog's one controller, checked again when a create met a changed connection. */
   readonly controller: GitHubCloudConnectionController | null;
   readonly onClose: () => void;
   readonly setSubmitting: (submitting: boolean) => void;
-  /** Shows (or, with null, clears) a message on the destination's error line. */
   readonly onMessage: (message: string | null) => void;
 }
 
 export interface AddWorkspaceRepositoryCreate {
-  /** The project the create made and is still setting up, or null. */
   readonly outcome: AddWorkspaceRepositoryOutcomeState | null;
-  /** Why the last create made nothing, with its recovery; or null. */
   readonly failure: CloudWorkspaceCreateFailure | null;
   readonly clearFailure: () => void;
-  /** Sends one create through the host (never with a Blueprint) and settles it. */
   readonly submit: (
     create: (
       name: string,
@@ -133,12 +111,6 @@ export interface AddWorkspaceRepositoryCreate {
   ) => Promise<void>;
 }
 
-/**
- * One repository create from Add project and what its answer does to the
- * dialog: READY releases the draft and closes; a project not set up yet shows
- * its setup; a create that made nothing keeps the form with the reason. Never
- * sent twice by itself.
- */
 export function useAddWorkspaceRepositoryCreate({
   cloudGit,
   controller,
@@ -158,8 +130,6 @@ export function useAddWorkspaceRepositoryCreate({
     const step = repositoryCreateStep(result);
     switch (step.kind) {
       case 'close':
-        // Completion releases the request before the dialog closes, so
-        // closing never keeps a finished claim (B1); the host already landed.
         if (cloudGit !== undefined) clearRepositoryCreateDraft(cloudGit.userId);
         onClose();
         return;
@@ -171,8 +141,6 @@ export function useAddWorkspaceRepositoryCreate({
         return;
       case 'failure':
         setFailure(step.failure);
-        // The connection changed under the create: let the Connect step say
-        // what to do (Reconnect, Install) after one fresh check.
         if (isGitHubCloudConnectionChangedCode(step.failure.code)) {
           void controller?.verify();
         }
@@ -202,15 +170,10 @@ export function useAddWorkspaceRepositoryCreate({
   };
 }
 
-/** How the setup state reads in the dialog. */
 interface OutcomeView {
-  /** A failure to show as the state itself (setup stopped). */
   readonly failure: CloudWorkspaceCreateFailure | null;
-  /** Setup is running: the spinner shows. */
   readonly running: boolean;
-  /** The bounded wait ended: Check again (and maybe Retry setup). */
   readonly stalled: boolean;
-  /** A failed Check again or Retry setup, said under the pending state. */
   readonly detail: string | undefined;
   readonly offerCheck: boolean;
 }
@@ -219,7 +182,6 @@ function describeOutcome(
   outcome: AddWorkspaceRepositoryOutcomeState,
   setup: CloudRepositorySetupController,
 ): OutcomeView {
-  // Until its stored setup is read, a failed create is shown as it failed.
   const answered =
     outcome.kind === 'failed-with-workspace' && setup.phase === 'loading'
       ? outcome.failure
@@ -245,7 +207,6 @@ interface OutcomeActionsProps {
   readonly offerCheck: boolean;
 }
 
-/** Open project settings always; Check again and Retry setup when they help. */
 function OutcomeActions({
   workspaceId,
   setup,
@@ -276,7 +237,6 @@ export interface AddWorkspaceRepositoryOutcomeProps {
   readonly userKey: string;
   readonly outcome: AddWorkspaceRepositoryOutcomeState;
   readonly host: CloudRepositoryCreateHost | undefined;
-  /** Setup reached READY: the dialog closes and the host lands on it. */
   readonly onReady: (workspaceId: string) => void;
   readonly onClose: () => void;
 }
@@ -295,21 +255,18 @@ export function AddWorkspaceRepositoryOutcome({
     webCore: host?.webCore ?? null,
     userKey,
     workspaceId,
-    // A failure reads its stored state first; a pending answer is known.
     initial: pending?.repository ?? null,
     retryAfterSeconds: pending?.retryAfterSeconds ?? null,
     active: visible,
     onReady: () => onReady(workspaceId),
   });
 
-  // The form this replaced held focus; keep it inside the dialog.
   const regionRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     regionRef.current?.focus();
   }, []);
 
   const view = describeOutcome(outcome, setup);
-  // A multi-repo project (REG-3023) says what it brings in beside the root.
   const linkedCount = (setup.repository?.children ?? []).length;
   const actions = (
     <OutcomeActions
@@ -340,7 +297,6 @@ export function AddWorkspaceRepositoryOutcome({
         </Notice>
       ) : (
         <Notice
-          // A running setup is announced politely; it is not an error.
           role="status"
           icon={view.running ? <LoadingSpinner decorative quiet /> : undefined}
           intent={view.stalled ? 'attention' : 'neutral'}

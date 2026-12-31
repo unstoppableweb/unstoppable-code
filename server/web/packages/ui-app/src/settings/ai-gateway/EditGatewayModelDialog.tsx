@@ -27,7 +27,6 @@ export interface EditGatewayModelDialogProps {
   readonly onSave: (model: ModelGatewayModel) => Promise<void>;
 }
 
-/** How one model runs. Its ID, gateway ID and name stay as they are. */
 export function EditGatewayModelDialog({
   model,
   busy,
@@ -147,8 +146,6 @@ export function EditGatewayModelDialog({
                 ...model,
                 harness,
                 contextWindow: parsedContext,
-                // Canonical ascending order, whatever the click order; a
-                // level outside the selectable set (`low`) is kept as stored.
                 supportedThinkingLevels: AI_GATEWAY_THINKING_LEVELS.filter(
                   (level) =>
                     SELECTABLE_THINKING_LEVELS.includes(level)

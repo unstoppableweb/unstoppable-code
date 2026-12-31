@@ -1,7 +1,6 @@
 import type { CloudSessionFileLinkResolution } from '@canopy/protocol/cloud-session';
 import { fetchBackendUrl } from '@/lib/backend-api/base';
 
-/** Matches the route's bound; longer hrefs are never workspace files. */
 const MAX_FILE_LINK_HREF_LENGTH = 4096;
 
 function isFileLinkResolution(
@@ -15,14 +14,6 @@ function isFileLinkResolution(
   );
 }
 
-/**
- * Resolve an agent-authored link against a cloud chat's session workspace
- * (CAN-3172). Returns the canonical workspace-relative path of an existing
- * file, or `null` when the target is outside the workspace or missing.
- * Transport and protocol failures reject so the transcript link remains
- * retryable. The server does the classification so no host path ever needs to
- * reach the browser.
- */
 export async function resolveCloudFileLink(args: {
   readonly chatId: string;
   readonly href: string;

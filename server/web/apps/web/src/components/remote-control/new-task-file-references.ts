@@ -228,12 +228,6 @@ function formatForCwd(absolutePath: string, cwd: string): string {
   return file.segments.slice(root.segments.length).join(separator);
 }
 
-/**
- * Re-root draft mentions from the editor-catalog checkout onto the newly
- * provisioned worktree, then keep the serialized text and pill display paths
- * aligned with the target chat cwd. Root ids are stable across worktrees, so
- * multi-repo references map without guessing from their display label.
- */
 export function rewriteNewTaskFileReferences(input: {
   text: string;
   fileReferences: readonly SerializedFileReference[];

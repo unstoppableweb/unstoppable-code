@@ -1,15 +1,6 @@
-/**
- * Plain names for rendered colors, so a swatch is announced as "Green", not
- * "Color 2". The palette's slots change hue with the theme and brand, so the
- * name comes from the color on screen (CAN-6407).
- */
-
 export interface Oklch {
-  /** Lightness, 0 to 1. */
   l: number;
-  /** Chroma, 0 and up. */
   c: number;
-  /** Hue in degrees, 0 to 360. */
   h: number;
 }
 
@@ -35,7 +26,6 @@ function toLinear(value: number): number {
   return Math.sign(value) * linear;
 }
 
-/** Display P3 in linear light to linear sRGB (CSS Color 4). */
 function p3ToSrgbLinear([r, g, b]: Rgb): Rgb {
   return [
     1.2249401 * r - 0.2249404 * g,
@@ -59,10 +49,6 @@ function oklchFromLinearSrgb([r, g, b]: Rgb): Oklch {
   };
 }
 
-/**
- * Reads a computed CSS color: `rgb()`/`rgba()`, hex, `color(srgb …)`,
- * `color(display-p3 …)` or `oklch()`. Null when it can't be read.
- */
 export function parseCssColor(value: string): Oklch | null {
   const text = value.trim().toLowerCase();
   const hex = /^#([\da-f]{3}|[\da-f]{6})(?:[\da-f]{2})?$/.exec(text)?.[1];
@@ -80,7 +66,6 @@ export function parseCssColor(value: string): Oklch | null {
   }
   const rgbBody = /^rgba?\((.*)\)$/.exec(text)?.[1];
   if (rgbBody !== undefined) {
-    // Percentages are already 0 to 1; plain channels are 0 to 255.
     const percent = rgbBody.includes('%');
     const [r, g, b] = channels(rgbBody).map((part) =>
       percent ? part : part / 255,
@@ -106,10 +91,8 @@ export function parseCssColor(value: string): Oklch | null {
   return null;
 }
 
-// Below this chroma a color reads as gray, whatever its hue.
 const GRAY_CHROMA = 0.04;
 
-// Upper bounds of OKLCH hue ranges, in degrees; past the last is Pink again.
 const HUE_NAMES: readonly (readonly [number, string])[] = [
   [15, 'Pink'],
   [40, 'Red'],
@@ -125,17 +108,11 @@ const HUE_NAMES: readonly (readonly [number, string])[] = [
   [360, 'Pink'],
 ];
 
-/** One color's name, from its hue, or Gray when it has almost none. */
 export function colorName(color: Oklch): string {
   if (color.c < GRAY_CHROMA) return 'Gray';
   return HUE_NAMES.find(([bound]) => color.h < bound)?.[1] ?? 'Pink';
 }
 
-/**
- * Names for a row of colors, each unique: colors that share a name are told
- * apart as "Light …" and "Dark …" by lightness, and any still left the same
- * get a number. Unreadable colors (null) take `fallback(index)`.
- */
 export function uniqueColorNames(
   colors: readonly (Oklch | null)[],
   fallback: (index: number) => string,

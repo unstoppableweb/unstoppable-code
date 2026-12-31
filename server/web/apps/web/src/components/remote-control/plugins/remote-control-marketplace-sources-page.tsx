@@ -36,12 +36,10 @@ import {
 } from './marketplace-tabs';
 
 export interface RemoteControlMarketplaceSourcesPageProps {
-  /** Detail route when set; the list otherwise. */
   readonly sourceId?: string;
   readonly pluginDestinations?: Readonly<Record<string, string>>;
   readonly initialFilters?: MarketplaceSourcePluginFilters;
   readonly catalogQuery?: string;
-  /** Shared custom agents, resolved on the server for the principal. */
   readonly sharedAgentsEnabled: boolean;
 }
 
@@ -60,10 +58,6 @@ function changeSummary(review: MarketplaceSourceUpdateReview): string {
   return `Plugins: ${parts.join(', ')}. Updating pins the marketplace to the latest revision.`;
 }
 
-/**
- * Decides on a previewed cloud update before it is confirmed, so Update never
- * auto-confirms changes the user has not seen.
- */
 function useUpdateReviewDialog(
   client: MarketplaceSourcesClient | null,
 ): JSX.Element | null {
@@ -117,10 +111,6 @@ function useUpdateReviewDialog(
   );
 }
 
-/**
- * The web Marketplaces tab (CAN-4262): the shared source list and detail over
- * the account's cloud marketplaces. Cloud sources have no plugin installs.
- */
 export function RemoteControlMarketplaceSourcesPage({
   sourceId,
   catalogQuery = '',
@@ -158,8 +148,6 @@ export function RemoteControlMarketplaceSourcesPage({
   });
   const ui = useMarketplaceUiState('sources');
   const reviewDialog = useUpdateReviewDialog(access.client);
-  // New Customize (CAN-6809): its tabs, none selected here. Its list
-  // view is the Marketplaces page (CAN-6814); the detail keeps its route.
   const discoveryEnabled = useCustomizeDiscoveryEnabled();
   const tabs = useMemo(
     () =>
@@ -187,8 +175,6 @@ export function RemoteControlMarketplaceSourcesPage({
             Marketplaces are not available right now.
           </p>
         ) : (
-          // New Customize (CAN-6814): Marketplaces is its own page, opened
-          // from the Filter menu and from the old tab's links.
           <MarketplacesManagePage
             state={state}
             headerInset="none"

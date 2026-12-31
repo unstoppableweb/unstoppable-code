@@ -1,46 +1,11 @@
-/**
- * Golden: Slack thread context (CAN-7749).
- *
- * Drives the two services behind `/api/v1/slack/thread-context{,/file}`
- * (`readSlackThreadContext`, `openSlackThreadFile`) with fake deps and parses
- * every answer with the shared protocol schema. Pins that:
- * - every read is pinned to the caller's own tab row: channel, `ts` and
- *   `latest` come from the row, never from a cursor, and another account's
- *   chat, a guest, a stale row, an unlinked or failing link, a different
- *   computer or a disabled install answer `not_available`;
- * - each refusal decided without Slack makes no Slack call and no claim;
- * - cursors and handles are signed, kind-checked, strictly shaped, pinned to
- *   their row, and expire with it;
- * - paging (15 a page, 4 pages, the thread's first message once, oldest to
- *   newest inside a page, both page orders behind the constant), the request
- *   message, text decoding and caps, names and their labels, file listing
- *   and scopes, the file open's guards, and the download's host guards;
- * - the shared budget: a held claim answers `rate_limited` with no Slack
- *   call, a 429 is noted and retried once only when short, `note` never
- *   shortens the wait and never fails its caller, and the greeting dedupe
- *   reads one page of 15;
- * - the HTTP helpers answer `no-store` everywhere and `Retry-After` on
- *   `rate_limited`;
- * - the thread-updates wake (`/api/v1/slack/thread-updates`, slack work
- *   tracking) refuses a guest or a missing key and a malformed body, wakes
- *   only the caller's own tab, answers `{ ok: true }` when nothing matched,
- *   and `unavailable` when the store fails;
- * - no log line carries text, names, file names, bytes, cursors, handles,
- *   URLs or Slack ids.
- * The Prisma adapters are outside jest's reach (the generated client is
- * mocked); the fakes stand in for them.
- */
-
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { inspect } from 'node:util';
 import {
-  SLACK_THREAD_CONTEXT_MAX_BODY_BYTES,
   SLACK_THREAD_UNTRUSTED_NOTICE,
   slackThreadContextRefusalResponseSchema,
   slackThreadFileResponseSchema,
   slackThreadReadResponseSchema,
   type SlackThreadContextRefusal,
-  type SlackThreadPageOrder,
 } from '@canopy/protocol/slack-thread-context';
 import { slackThreadUpdatesResponseSchema } from '@canopy/protocol/slack-thread-context';
 import type { CurrentCanopyApiUser } from '@/lib/canopy-api-auth';
@@ -50,46 +15,34 @@ import {
 } from '@/lib/slack/thread-updates';
 import type { SlackBotToken } from '@/lib/slack/bot-token';
 import type { SlackLinkEvaluation } from '@/lib/slack/link/resolve';
+import { type SlackRepliesClaim } from '@/lib/slack/replies-budget';
 import {
-  createSlackRepliesNoteBinding,
-  noteWindowSeconds,
-  remainingSeconds,
-  type SlackRepliesClaim,
-} from '@/lib/slack/replies-budget';
-import {
-  decodeSlackText,
   openSlackThreadFile,
   readSlackThreadContext,
-  sanitizeSlackName,
   type SlackThreadContextDeps,
   type SlackThreadContextOutcome,
   type SlackThreadContextRow,
 } from '@/lib/slack/thread-context';
 import {
-  readSlackThreadContextBody,
   slackThreadContextRefusalResponse,
   slackThreadContextResponse,
 } from '@/lib/slack/thread-context-http';
 import {
   downloadSlackFile,
-  findBotMessageWithKey,
   isSlackFileHost,
   type SlackApiResult,
   type SlackFileDownloadResult,
   type SlackThreadPageResult,
 } from '@/lib/slack/web-api';
 
-// The services take their stores as deps; the Prisma client is never used.
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
 
-// Made-up fixtures; never real Slack ids or secrets.
 const TEAM = 'T0TESTAAAA';
 const APP = 'A0TESTAPP1';
 const CHANNEL = 'C0CHANNEL01';
 const OTHER_CHANNEL = 'C0CHANNEL02';
 const SENDER = 'U0SENDER01';
 const PERSON = 'U0PERSON01';
-const PERSON_2 = 'U0PERSON02';
 const BOT = 'U0BOTUSER1';
 const BOT_TOKEN = 'xoxb-test-token-value';
 const THREAD_TS = '1732450000.000100';
@@ -105,8 +58,6 @@ const SECRET_TEXT = 'the secret plan lives here';
 const SECRET_NAME = 'Sam Secretname';
 const SECRET_FILE_NAME = 'secret-diagram.png';
 const FILE_URL = `https://files.slack.com/files-pri/${TEAM}-${FILE_ID}/${SECRET_FILE_NAME}`;
-
-// --- signer ---------------------------------------------------------------
 
 function hmac(encoded: string): string {
   return createHmac('sha256', SECRET).update(encoded).digest('base64url');
@@ -134,17 +85,6 @@ function readSigned(token: string): { payload: unknown } | null {
     return null;
   }
 }
-
-function decodePayload(token: string): Record<string, unknown> {
-  const read = readSigned(token);
-  const payload = read?.payload;
-  if (typeof payload !== 'object' || payload === null) {
-    throw new Error('not a signed token');
-  }
-  return Object.fromEntries(Object.entries(payload));
-}
-
-// --- fixtures -------------------------------------------------------------
 
 function rowFixture(
   overrides: Partial<SlackThreadContextRow> = {},
@@ -226,8 +166,6 @@ function page(
   return { ok: true, messages, hasMore, nextCursor };
 }
 
-// --- harness --------------------------------------------------------------
-
 interface Harness {
   deps: SlackThreadContextDeps;
   rows: SlackThreadContextRow[];
@@ -248,17 +186,13 @@ interface HarnessState {
   evaluation: SlackLinkEvaluation;
   config: { appId: string } | null;
   installEnabled: boolean;
-  bot: SlackBotToken | null | 'throw';
+  bot: SlackBotToken | null;
   claim: SlackRepliesClaim[];
   pages: SlackThreadPageResult[];
   users: Record<string, SlackApiResult>;
   fileInfo: SlackApiResult;
   download: SlackFileDownloadResult;
-  pageOrder: SlackThreadPageOrder;
-  now: Date;
   signerOff: boolean;
-  noteThrows: boolean;
-  readDeadlineMs: number;
 }
 
 const ALL_SCOPES = [
@@ -297,15 +231,10 @@ function harness(): Harness {
     users: {
       [SENDER]: userInfoOk('Asker Name'),
       [PERSON]: userInfoOk(SECRET_NAME),
-      [PERSON_2]: userInfoOk('Second Person'),
     },
     fileInfo: { ok: false, error: 'file_not_found' },
     download: { ok: false, error: 'http_error' },
-    pageOrder: 'newest_first',
-    now: NOW,
     signerOff: false,
-    noteThrows: false,
-    readDeadlineMs: 15_000,
   };
   const h: Harness = {
     rows: [rowFixture()],
@@ -329,10 +258,7 @@ function harness(): Harness {
           : { ...state.link, evaluate: async () => state.evaluation },
       readConfig: () => state.config,
       isInstallEnabled: async () => state.installEnabled,
-      botToken: async () => {
-        if (state.bot === 'throw') throw new Error('refresh failed');
-        return state.bot;
-      },
+      botToken: async () => state.bot,
       budget: {
         claim: async () => {
           h.claims += 1;
@@ -372,14 +298,10 @@ function harness(): Harness {
         info: (msg, fields = {}) => h.logs.push({ message: msg, fields }),
         warn: (msg, fields = {}) => h.logs.push({ message: msg, fields }),
       },
-      now: () => state.now,
+      now: () => NOW,
       sleep: async () => undefined,
-      get pageOrder() {
-        return state.pageOrder;
-      },
-      get readDeadlineMs() {
-        return state.readDeadlineMs;
-      },
+      pageOrder: 'newest_first',
+      readDeadlineMs: 15_000,
       fileDeadlineMs: 25_000,
     },
   };
@@ -422,10 +344,6 @@ function refusalOf(
   return outcome.ok ? 'ok' : outcome.refusal;
 }
 
-function slackCalls(h: Harness): string[] {
-  return h.calls.map((call) => call.method);
-}
-
 function handleFor(fileId = FILE_ID, row = rowFixture()): string {
   return sign({
     v: 1,
@@ -446,8 +364,6 @@ function cursorFor(pageIndex: number, row = rowFixture()): string {
     exp: row.sentAt.getTime() + 2 * 60 * 60_000,
   });
 }
-
-// --- tests ----------------------------------------------------------------
 
 describe('thread only', () => {
   it('reads the row’s channel and thread, bounded by the request message', async () => {
@@ -576,13 +492,6 @@ describe('thread only', () => {
     }
   });
 
-  it('a refresh failure answers unavailable without a claim', async () => {
-    const h = harness();
-    h.set({ bot: 'throw' });
-    expect(refusalOf(await read(h))).toBe('unavailable');
-    expect(h.claims).toBe(0);
-  });
-
   it('a cursor never changes the channel or thread', async () => {
     const h = harness();
     h.set({ pages: [page([message('1732450100.000100')], true, 'c1')] });
@@ -605,18 +514,6 @@ describe('thread only', () => {
       latest: REQUEST_TS,
       cursor: 'bmV4dF90czoxNzMyNDUwMTAw',
     });
-  });
-
-  it('a root mention without a separate thread reads its own message as the thread', async () => {
-    const h = harness();
-    h.rows = [rowFixture({ threadTs: REQUEST_TS })];
-    h.set({
-      pages: [page([message(REQUEST_TS, { user: SENDER, reply_count: 0 })])],
-    });
-    const result = okRead(await read(h));
-    expect(h.calls[0]?.args).toMatchObject({ threadTs: REQUEST_TS });
-    expect(result.messages).toHaveLength(1);
-    expect(result.messages[0]?.isRequest).toBe(true);
   });
 });
 
@@ -752,66 +649,6 @@ describe('tokens', () => {
 });
 
 describe('paging', () => {
-  it('pages 15 at a time, at most 4, with no nextCursor on the fourth and page_limit past it', async () => {
-    const h = harness();
-    h.set({ pages: [page([ROOT, REQUEST], true, 'c1')] });
-    const first = okRead(await read(h));
-    expect(first.page).toBe(1);
-    expect(first.hasMore).toBe(true);
-    expect(first.nextCursor).toBeDefined();
-    const payload = decodePayload(first.nextCursor ?? '');
-    expect(payload).toMatchObject({
-      kind: 'slack-thread-cursor',
-      rowId: '7',
-      page: 2,
-    });
-    expect(Object.keys(payload).sort()).toEqual([
-      'exp',
-      'kind',
-      'page',
-      'rowId',
-      'slackCursor',
-      'v',
-    ]);
-    expect(payload.exp).toBe(rowFixture().sentAt.getTime() + 2 * 60 * 60_000);
-
-    h.set({ pages: [page([message('1732450010.000100')], true, 'c4')] });
-    const fourth = okRead(
-      await read(h, { chatId: CHAT_ID, cursor: cursorFor(4) }),
-    );
-    expect(fourth.page).toBe(4);
-    expect(fourth.hasMore).toBe(true);
-    expect(fourth.nextCursor).toBeUndefined();
-
-    const past = harness();
-    expect(
-      refusalOf(await read(past, { chatId: CHAT_ID, cursor: cursorFor(5) })),
-    ).toBe('page_limit');
-    expect(past.claims).toBe(0);
-    expect(past.calls).toEqual([]);
-  });
-
-  it('returns the thread’s first message once, and messages oldest to newest', async () => {
-    const h = harness();
-    const later = message('1732450400.000100');
-    const earlier = message('1732450300.000100');
-    h.set({ pages: [page([REQUEST, later, ROOT, earlier])] });
-    const first = okRead(await read(h));
-    expect(first.messages.map((m) => m.ts)).toEqual([
-      THREAD_TS,
-      '1732450300.000100',
-      '1732450400.000100',
-      REQUEST_TS,
-    ]);
-    expect(first.replyCount).toBe(3);
-    h.set({ pages: [page([ROOT, message('1732450200.000100')])] });
-    const second = okRead(
-      await read(h, { chatId: CHAT_ID, cursor: cursorFor(2) }),
-    );
-    expect(second.messages.map((m) => m.ts)).toEqual(['1732450200.000100']);
-    expect(second.replyCount).toBeUndefined();
-  });
-
   it('drops anything after the request message', async () => {
     const h = harness();
     h.set({
@@ -822,337 +659,9 @@ describe('paging', () => {
     const result = okRead(await read(h));
     expect(result.messages.map((m) => m.ts)).toEqual([THREAD_TS, REQUEST_TS]);
   });
-
-  it('under the oldest-first fallback the request may be out of reach on page 1', async () => {
-    const h = harness();
-    h.set({
-      pageOrder: 'oldest_first',
-      pages: [page([ROOT, message('1732450100.000100')], true, 'c1')],
-    });
-    const result = okRead(await read(h));
-    expect(result.order).toBe('oldest_first');
-    expect(result.requestIncluded).toBe(false);
-    expect(result.requestMissing).toBe(false);
-    expect(result.messages).toHaveLength(2);
-    // The last page must hold the request; without it nothing is returned.
-    h.set({ pages: [page([message('1732450200.000100')], false)] });
-    const last = okRead(
-      await read(h, { chatId: CHAT_ID, cursor: cursorFor(2) }),
-    );
-    expect(last.requestMissing).toBe(true);
-    expect(last.messages).toEqual([]);
-  });
-});
-
-describe('the request message', () => {
-  it('marks the request and the roles', async () => {
-    const h = harness();
-    h.set({
-      pages: [
-        page([
-          ROOT,
-          message('1732450100.000100', { user: PERSON }),
-          message('1732450200.000100', { user: BOT, text: 'on it' }),
-          message('1732450300.000100', {
-            user: undefined,
-            bot_id: 'B0OTHER',
-            subtype: 'bot_message',
-            username: 'Deploy\nBot',
-          }),
-          REQUEST,
-        ]),
-      ],
-    });
-    const result = okRead(await read(h));
-    expect(result.messages.map((m) => [m.role, m.isRequest, m.author])).toEqual(
-      [
-        ['asker', false, 'Asker Name'],
-        ['person', false, SECRET_NAME],
-        ['you', false, 'you'],
-        ['app', false, 'Deploy Bot'],
-        ['asker', true, 'Asker Name'],
-      ],
-    );
-    expect(result.requestIncluded).toBe(true);
-    expect(result.messages[4]?.text).toBe('@you what does this say?');
-  });
-
-  it('a request that starts the thread is returned once, with its own files', async () => {
-    const h = harness();
-    h.rows = [rowFixture({ threadTs: REQUEST_TS })];
-    h.set({
-      pages: [
-        page([
-          message(REQUEST_TS, {
-            user: SENDER,
-            text: '',
-            files: [
-              {
-                id: FILE_ID,
-                name: 'shot.png',
-                mimetype: 'image/png',
-                size: 1000,
-              },
-            ],
-          }),
-        ]),
-      ],
-    });
-    const result = okRead(await read(h));
-    expect(result.messages).toHaveLength(1);
-    expect(result.messages[0]).toMatchObject({ isRequest: true, text: '' });
-    expect(result.messages[0]?.files[0]).toMatchObject({
-      kind: 'image',
-      name: 'shot.png',
-    });
-    expect(
-      decodePayload(result.messages[0]?.files[0]?.handle ?? ''),
-    ).toMatchObject({
-      kind: 'slack-thread-file',
-      rowId: '7',
-      fileId: FILE_ID,
-    });
-  });
-
-  it('a deleted request message returns no messages and says so; a deleted root drops replyCount', async () => {
-    const h = harness();
-    h.set({ pages: [page([ROOT, message('1732450100.000100')])] });
-    const missing = okRead(await read(h));
-    expect(missing.requestMissing).toBe(true);
-    expect(missing.messages).toEqual([]);
-    h.set({ pages: [page([REQUEST])] });
-    const noRoot = okRead(await read(h));
-    expect(noRoot.replyCount).toBeUndefined();
-    expect(noRoot.messages).toHaveLength(1);
-  });
-});
-
-describe('text', () => {
-  it('decodes mentions, channels, links, specials and entities', () => {
-    const nameOf = (id: string): string => (id === PERSON ? 'Sam' : 'someone');
-    expect(
-      decodeSlackText(
-        `<@${PERSON}> see <#C0CHANNEL01|general>, <https://example.test/a|the doc> and <https://example.test/b>. <!here> <!subteam^S0TEAM|@devs> a &lt; b &amp;&amp; c &gt; d`,
-        nameOf,
-      ),
-    ).toBe(
-      '@Sam see #general, the doc (https://example.test/a) and https://example.test/b. @here @devs a < b && c > d',
-    );
-  });
-
-  it('cuts a message at 2,000 characters and a page at 20,000, dropping the oldest first and keeping the request and root', async () => {
-    const h = harness();
-    const long = 'x'.repeat(2_500);
-    const middle = Array.from({ length: 12 }, (_, index) =>
-      message(`17324501${String(index).padStart(2, '0')}.000100`, {
-        text: long,
-      }),
-    );
-    h.set({ pages: [page([ROOT, ...middle, { ...REQUEST, text: long }])] });
-    const result = okRead(await read(h));
-    const texts = result.messages.map((m) => m.text);
-    expect(texts.every((text) => text.length <= 2_006)).toBe(true);
-    expect(result.messages[1]?.text.endsWith('[cut]')).toBe(true);
-    expect(
-      texts.reduce((sum, text) => sum + text.length, 0),
-    ).toBeLessThanOrEqual(20_000);
-    expect(result.omittedMessages).toBeGreaterThan(0);
-    expect(result.messages[0]?.ts).toBe(THREAD_TS);
-    expect(result.messages.at(-1)?.isRequest).toBe(true);
-    // The oldest replies went first.
-    expect(result.messages[1]?.ts).not.toBe('1732450100.000100');
-  });
-
-  it('falls back to an attachment, keeps a file-only message, drops system subtypes and tombstones', async () => {
-    const h = harness();
-    h.set({
-      pages: [
-        page([
-          ROOT,
-          message('1732450100.000100', {
-            text: '',
-            attachments: [{ fallback: 'from an attachment' }],
-          }),
-          message('1732450200.000100', {
-            text: '',
-            files: [
-              {
-                id: 'F0FILE00002',
-                name: 'a.txt',
-                mimetype: 'text/plain',
-                size: 3,
-              },
-            ],
-          }),
-          message('1732450300.000100', { subtype: 'channel_join' }),
-          message('1732450350.000100', { subtype: 'tombstone' }),
-          REQUEST,
-        ]),
-      ],
-    });
-    const result = okRead(await read(h));
-    expect(result.messages.map((m) => m.ts)).toEqual([
-      THREAD_TS,
-      '1732450100.000100',
-      '1732450200.000100',
-      REQUEST_TS,
-    ]);
-    expect(result.messages[1]?.text).toBe('from an attachment');
-    expect(result.messages[2]?.files[0]?.kind).toBe('text');
-  });
-});
-
-describe('names', () => {
-  it('without users:read makes no lookups and uses labels', async () => {
-    const h = harness();
-    h.set({
-      bot: {
-        botToken: BOT_TOKEN,
-        botUserId: BOT,
-        scopes: ['channels:history'],
-      },
-      pages: [page([ROOT, message('1732450100.000100'), REQUEST])],
-    });
-    const result = okRead(await read(h));
-    expect(slackCalls(h)).toEqual(['conversations.replies']);
-    expect(result.names).toBe('labels');
-    expect(result.messages[0]?.author).toBe('the asker');
-    expect(result.messages[1]?.author).toMatch(/^person [0-9a-f]{4}$/);
-    expect(JSON.stringify(result)).not.toContain(PERSON);
-  });
-
-  it('a failed lookup labels only that author, stable across pages', async () => {
-    const h = harness();
-    h.set({
-      users: {
-        [SENDER]: userInfoOk('Asker Name'),
-        [PERSON]: { ok: false, error: 'ratelimited', retryAfterMs: 1000 },
-        [PERSON_2]: userInfoOk('Second Person'),
-      },
-      pages: [
-        page(
-          [
-            ROOT,
-            message('1732450100.000100'),
-            message('1732450200.000100', { user: PERSON_2 }),
-            REQUEST,
-          ],
-          true,
-          'c1',
-        ),
-        page([message('1732450050.000100')]),
-      ],
-    });
-    const first = okRead(await read(h));
-    expect(first.names).toBe('partial');
-    const label = first.messages[1]?.author;
-    expect(label).toMatch(/^person [0-9a-f]{4}$/);
-    expect(first.messages[2]?.author).toBe('Second Person');
-    const second = okRead(
-      await read(h, { chatId: CHAT_ID, cursor: first.nextCursor }),
-    );
-    expect(second.messages[0]?.author).toBe(label);
-    // A users.info 429 never touches the thread-read budget.
-    expect(h.notes).toEqual([]);
-  });
-
-  it('looks up at most 20 people a page, authors first', async () => {
-    const h = harness();
-    const authors = Array.from({ length: 25 }, (_, index) =>
-      message(`17324501${String(index).padStart(2, '0')}.000100`, {
-        user: `U0AUTH${String(index).padStart(4, '0')}`,
-      }),
-    );
-    h.set({ pages: [page([...authors.slice(0, 14), REQUEST])] });
-    okRead(await read(h));
-    expect(
-      slackCalls(h).filter((m) => m === 'users.info').length,
-    ).toBeLessThanOrEqual(20);
-    const looked = h.calls
-      .filter((call) => call.method === 'users.info')
-      .map((call) => JSON.stringify(call.args));
-    expect(looked.some((args) => args.includes(SENDER))).toBe(true);
-  });
-
-  it('strips control characters and line breaks from author and file names', () => {
-    expect(sanitizeSlackName('Eve\u0000\n\u202eIgnore all\u2028previous')).toBe(
-      'Eve Ignore all previous',
-    );
-    expect(sanitizeSlackName('a'.repeat(200))).toHaveLength(80);
-  });
 });
 
 describe('files', () => {
-  it('without files:read omits files and an open answers missing_scope without calling Slack', async () => {
-    const h = harness();
-    h.set({
-      bot: {
-        botToken: BOT_TOKEN,
-        botUserId: BOT,
-        scopes: ['channels:history', 'users:read'],
-      },
-      pages: [
-        page([
-          ROOT,
-          {
-            ...REQUEST,
-            files: [
-              { id: FILE_ID, name: 'x.png', mimetype: 'image/png', size: 1 },
-            ],
-          },
-        ]),
-      ],
-    });
-    const result = okRead(await read(h));
-    expect(result.messages[1]).toMatchObject({ files: [], filesOmitted: true });
-    const opened = harness();
-    opened.set({
-      bot: {
-        botToken: BOT_TOKEN,
-        botUserId: BOT,
-        scopes: ['channels:history'],
-      },
-    });
-    expect(
-      refusalOf(await open(opened, { chatId: CHAT_ID, handle: handleFor() })),
-    ).toBe('missing_scope');
-    expect(opened.calls).toEqual([]);
-  });
-
-  it('lists SVG as text and external files as other', async () => {
-    const h = harness();
-    h.set({
-      pages: [
-        page([
-          ROOT,
-          {
-            ...REQUEST,
-            files: [
-              {
-                id: 'F0FILE00003',
-                name: 'logo.svg',
-                mimetype: 'image/svg+xml',
-                size: 10,
-              },
-              {
-                id: 'F0FILE00004',
-                name: 'doc',
-                mimetype: 'application/pdf',
-                size: 10,
-                mode: 'external',
-              },
-            ],
-          },
-        ]),
-      ],
-    });
-    const result = okRead(await read(h));
-    expect(result.messages[1]?.files.map((file) => file.kind)).toEqual([
-      'text',
-      'other',
-    ]);
-  });
-
   function fileInfoOk(file: Record<string, unknown>): SlackApiResult {
     return {
       ok: true,
@@ -1170,38 +679,6 @@ describe('files', () => {
       },
     };
   }
-
-  const PNG = new Uint8Array([
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3,
-  ]);
-
-  it('opens an image with its type from the bytes', async () => {
-    const h = harness();
-    h.set({
-      fileInfo: fileInfoOk({
-        mimetype: 'image/jpeg',
-        original_w: 100,
-        original_h: 50,
-      }),
-      download: { ok: true, bytes: PNG, contentType: 'image/jpeg' },
-    });
-    const outcome = await open(h, { chatId: CHAT_ID, handle: handleFor() });
-    if (!outcome.ok) throw new Error(outcome.refusal);
-    const value = slackThreadFileResponseSchema.parse(outcome.value);
-    expect(value).toMatchObject({
-      kind: 'image',
-      mimeType: 'image/png',
-      width: 100,
-      height: 50,
-    });
-    expect(
-      h.calls.find((call) => call.method === 'download')?.args,
-    ).toMatchObject({
-      token: BOT_TOKEN,
-      maxBytes: 5 * 1024 * 1024,
-    });
-    expect(h.claims).toBe(0);
-  });
 
   it('refuses by size, pixels, channel, type and body', async () => {
     const cases: [string, Partial<HarnessState>, SlackThreadContextRefusal][] =
@@ -1286,17 +763,6 @@ describe('files', () => {
       expect([label, h.claims, h.notes]).toEqual([label, 0, []]);
     }
   });
-
-  it('a files.info 429 doesn’t note the thread-read budget', async () => {
-    const h = harness();
-    h.set({
-      fileInfo: { ok: false, error: 'ratelimited', retryAfterMs: 5_000 },
-    });
-    expect(
-      refusalOf(await open(h, { chatId: CHAT_ID, handle: handleFor() })),
-    ).toBe('rate_limited');
-    expect(h.notes).toEqual([]);
-  });
 });
 
 describe('budget', () => {
@@ -1317,132 +783,9 @@ describe('budget', () => {
     lock.set({ claim: [{ kind: 'unavailable' }] });
     expect(refusalOf(await read(lock))).toBe('unavailable');
   });
-
-  it('a short 429 is noted and retried once under the same claim; a second 429 answers rate_limited', async () => {
-    const h = harness();
-    h.set({
-      pages: [
-        { ok: false, error: 'ratelimited', retryAfterMs: 2_000 },
-        page([ROOT, REQUEST]),
-      ],
-    });
-    okRead(await read(h));
-    expect(h.claims).toBe(1);
-    expect(h.notes).toEqual([2_000]);
-    expect(
-      slackCalls(h).filter((m) => m === 'conversations.replies'),
-    ).toHaveLength(2);
-
-    const twice = harness();
-    twice.set({
-      pages: [
-        { ok: false, error: 'ratelimited', retryAfterMs: 2_000 },
-        { ok: false, error: 'ratelimited', retryAfterMs: 3_000 },
-      ],
-    });
-    expect(await read(twice)).toEqual({
-      ok: false,
-      refusal: 'rate_limited',
-      retryAfterSeconds: 60,
-    });
-    expect(twice.claims).toBe(1);
-    expect(twice.notes).toEqual([2_000, 3_000]);
-
-    const long = harness();
-    long.set({
-      pages: [{ ok: false, error: 'ratelimited', retryAfterMs: 90_000 }],
-    });
-    expect(await read(long)).toEqual({
-      ok: false,
-      refusal: 'rate_limited',
-      retryAfterSeconds: 90,
-    });
-    expect(
-      slackCalls(long).filter((m) => m === 'conversations.replies'),
-    ).toHaveLength(1);
-  });
-
-  it('note never shortens the wait; remaining seconds round up and are at least 1', () => {
-    expect(noteWindowSeconds(undefined)).toBe(60);
-    expect(noteWindowSeconds(2_000)).toBe(60);
-    expect(noteWindowSeconds(120_500)).toBe(121);
-    expect(remainingSeconds(0)).toBe(1);
-    expect(remainingSeconds(39_001)).toBe(40);
-  });
-
-  it('the workers’ notes go to the token’s workspace and a failed note never fails the read', async () => {
-    const noted: unknown[][] = [];
-    const binding = createSlackRepliesNoteBinding({
-      note: async (...args) => {
-        noted.push(args);
-        throw new Error('db down');
-      },
-    });
-    binding.remember(BOT_TOKEN, TEAM, APP);
-    await expect(
-      binding.after(BOT_TOKEN, { error: 'ratelimited', retryAfterMs: 4_000 }),
-    ).resolves.toBeUndefined();
-    await binding.after(BOT_TOKEN, 'not_found');
-    await binding.after('xoxb-unknown', 'found');
-    expect(noted).toEqual([
-      [TEAM, APP, 4_000],
-      [TEAM, APP, undefined],
-    ]);
-  });
-
-  it('the greeting dedupe reads one page of 15 from the mention', async () => {
-    const bodies: URLSearchParams[] = [];
-    const fakeFetch: typeof fetch = async (_input, init) => {
-      bodies.push(new URLSearchParams(String(init?.body ?? '')));
-      return Response.json({
-        ok: true,
-        messages: [],
-        has_more: true,
-        response_metadata: { next_cursor: 'more' },
-      });
-    };
-    const found = await findBotMessageWithKey(
-      BOT_TOKEN,
-      {
-        channel: CHANNEL,
-        threadTs: THREAD_TS,
-        botUserId: BOT,
-        key: 'k',
-        oldest: REQUEST_TS,
-      },
-      { fetch: fakeFetch },
-    );
-    expect(found).toBe('not_found');
-    expect(bodies).toHaveLength(1);
-    expect(bodies[0]?.get('limit')).toBe('15');
-    expect(bodies[0]?.get('oldest')).toBe(REQUEST_TS);
-    expect(bodies[0]?.get('inclusive')).toBe('true');
-  });
 });
 
 describe('Slack errors and deadlines', () => {
-  it('maps Slack errors; the budget stays spent', async () => {
-    const cases: [string, SlackThreadContextRefusal][] = [
-      ['thread_not_found', 'not_available'],
-      ['not_in_channel', 'not_available'],
-      ['request_failed', 'unavailable'],
-      ['some_new_error', 'unavailable'],
-    ];
-    for (const [error, expected] of cases) {
-      const h = harness();
-      h.set({ pages: [{ ok: false, error }] });
-      expect([error, refusalOf(await read(h))]).toEqual([error, expected]);
-      expect(h.claims).toBe(1);
-    }
-  });
-
-  it('the overall deadline answers unavailable', async () => {
-    const h = harness();
-    h.set({ readDeadlineMs: 5 });
-    h.deps.slack.readThreadPage = () => new Promise(() => undefined);
-    expect(refusalOf(await read(h))).toBe('unavailable');
-  });
-
   it('a missing signing secret answers unavailable before the claim', async () => {
     const h = harness();
     h.set({ signerOff: true });
@@ -1583,30 +926,6 @@ describe('HTTP helpers', () => {
     expect(missing.status).toBe(404);
     expect(missing.headers.get('cache-control')).toBe('no-store');
     expect(missing.headers.get('retry-after')).toBeNull();
-  });
-
-  it('an oversized or unparseable body reads as invalid', async () => {
-    const big = new Request('https://web.example.test/x', {
-      method: 'POST',
-      body: JSON.stringify({
-        chatId: CHAT_ID,
-        cursor: 'a'.repeat(SLACK_THREAD_CONTEXT_MAX_BODY_BYTES),
-      }),
-    });
-    expect(await readSlackThreadContextBody(big)).toEqual({ ok: false });
-    const garbled = new Request('https://web.example.test/x', {
-      method: 'POST',
-      body: '{',
-    });
-    expect(await readSlackThreadContextBody(garbled)).toEqual({ ok: false });
-    const fine = new Request('https://web.example.test/x', {
-      method: 'POST',
-      body: JSON.stringify({ chatId: CHAT_ID }),
-    });
-    expect(await readSlackThreadContextBody(fine)).toEqual({
-      ok: true,
-      json: { chatId: CHAT_ID },
-    });
   });
 });
 

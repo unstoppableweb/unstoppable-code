@@ -1,30 +1,9 @@
 'use client';
 
-// ---------------------------------------------------------------------------
-// A directly controlled computer's plan, script, hook, pipeline and summary
-// rows (CAN-5985).
-//
-// The web panels read those rows from the shell state (`plans`, `pipelines`,
-// `pipelineRuns`, `hookDescriptors`, `hookRuns`, `scriptDescriptors`,
-// `scriptRuns`, `worktreeSummaries`). A Portal session fills them from its
-// worktree snapshot and event stream. Here, when the worktree view asks for a
-// worktree (`portal.state.request` scope `worktree`, or one panel's scope),
-// the computer's own client reads that worktree's rows (`worktree.activity`:
-// the entity envelopes Portal's snapshot carries, built by the same readers)
-// and they are applied with Portal's own entity projection, so each panel
-// lists the rows a Portal session would.
-//
-// One `worktree.activityChanged` subscription per session re-reads a worktree
-// asked for when the computer announces a change to it (a pipeline run, a
-// plan, a hook or script run, the summary) or this client made one (a log
-// read, a hook pause), at most once a second, with one read of a worktree at
-// a time. The shell asks for every listed worktree's scripts and pipelines,
-// so a change that names neither a project nor a worktree re-reads only the
-// few asked for most recently. Nothing is kept across a reconnect: every opening is its own
-// epoch.
-// ---------------------------------------------------------------------------
-
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { RemoteControlSidebarTarget } from '@/components/remote-control/remote-control-target-types';
+import { isTargetAvailable } from '@/components/remote-control/remote-control-targets';
+import { reportWebAppError } from '@/lib/web-app-error';
 import type { CanopyClient } from '@canopy/app-core';
 import {
   applyRemoteControlEntity,
@@ -38,8 +17,8 @@ import {
 } from '@/lib/remote-control-direct/computer-refresh';
 
 const CHANGE_REFRESH_MS = 1_000;
+const RETRY_DELAYS_MS = [1_000, 2_000, 4_000];
 
-/** Panel scopes a state request may name for one worktree. */
 const ACTIVITY_SCOPES: ReadonlySet<unknown> = new Set([
   'worktree',
   'plans',
@@ -48,7 +27,6 @@ const ACTIVITY_SCOPES: ReadonlySet<unknown> = new Set([
   'pipelines',
 ]);
 
-/** The shell state rows this projection owns, for one worktree. */
 type ActivityRows = Pick<
   RemoteControlSessionShellState,
   | 'plans'
@@ -69,7 +47,6 @@ interface WorktreeKey {
 interface ActivityProjection {
   readonly child: CanopyClient;
   readonly epoch: number;
-  /** Each requested worktree and its rows, by `workspace|worktree`. */
   readonly rows: Readonly<
     Record<
       string,
@@ -95,7 +72,6 @@ function rowsOf(state: RemoteControlSessionShellState): ActivityRows {
   };
 }
 
-/** Whether a row belongs to a worktree whose rows this projection owns. */
 function ownedBy(
   row: {
     readonly workspaceLocalId?: string;
@@ -118,34 +94,51 @@ export interface DirectActivityProjection {
   readonly project: (
     state: RemoteControlSessionShellState | null,
   ) => RemoteControlSessionShellState | null;
-  /**
-   * Serves a worktree (or one panel's) state request; returns whether it
-   * did. The worktree's rows land in the projected state once read.
-   */
   readonly request: (
     scope: unknown,
     target: Readonly<Record<string, string | undefined>> | undefined,
+    refresh?: boolean,
   ) => boolean;
 }
 
 export function useDirectActivityProjection(input: {
+  readonly base: RemoteControlSessionShellState | null;
+  readonly selectedWorktree:
+    | Extract<RemoteControlSidebarTarget, { kind: 'worktree' }>
+    | undefined;
   readonly child: CanopyClient | null;
+  readonly deviceId: string | null;
   readonly open: boolean;
   readonly epoch: number;
 }): DirectActivityProjection {
-  const { child, open, epoch } = input;
+  const { base, selectedWorktree, child, deviceId, open, epoch } = input;
   const served =
-    open && child !== null && child.capabilities.worktreeActivityRows === true;
+    open &&
+    deviceId !== null &&
+    child?.capabilities.worktreeActivityRows === true;
   const [projection, setProjection] = useState<ActivityProjection | null>(null);
-  const readerRef = useRef<((worktree: WorktreeKey) => void) | null>(null);
+  const pendingRef = useRef(
+    new Map<
+      string,
+      { deviceId: string; epoch: number; worktree: WorktreeKey }
+    >(),
+  );
+  const readerRef = useRef<{
+    deviceId: string;
+    epoch: number;
+    selectedKey: string | undefined;
+    read: (worktree: WorktreeKey, refresh?: boolean) => void;
+  } | null>(null);
 
   useEffect(() => {
-    if (!served || child === null) {
+    if (!served || child === null || deviceId === null) {
       readerRef.current = null;
+      if (!open || child !== null) pendingRef.current.clear();
       return undefined;
     }
     let cancelled = false;
     const watched = new Map<string, WorktreeKey>();
+    const needsRead = new Set<string>();
     const recent = new Map<string, WorktreeKey>();
     const timers = new Map<string, ReturnType<typeof setTimeout>>();
     const readRows = async (worktree: WorktreeKey): Promise<ActivityRows> => {
@@ -160,20 +153,19 @@ export function useDirectActivityProjection(input: {
         ),
       );
     };
-    // One read of a worktree at a time: a read asked for while one runs
-    // starts once it settles, so the latest change is still read.
     const slots = new Map<string, { again: boolean }>();
-    const read = (worktree: WorktreeKey): void => {
+    const read = (worktree: WorktreeKey, attempt = 0): void => {
       const key = keyOf(worktree);
       const running = slots.get(key);
       if (running !== undefined) {
         running.again = true;
         return;
       }
+      needsRead.delete(key);
+      clearTimeout(timers.get(key));
+      timers.delete(key);
       const slot = { again: false };
       slots.set(key, slot);
-      // A read that times out frees the slot, and its late result is
-      // dropped so it can never replace a newer read's rows.
       void withReadTimeout(readRows(worktree), WORKTREE_READ_TIMEOUT_MS)
         .then((rows) => {
           if (cancelled) return;
@@ -190,46 +182,71 @@ export function useDirectActivityProjection(input: {
             },
           }));
         })
-        .catch(() => undefined)
+        .catch((error: unknown) => {
+          if (cancelled || slot.again || timers.has(key)) return;
+          const delay = RETRY_DELAYS_MS[attempt];
+          if (delay === undefined) {
+            needsRead.add(key);
+            reportWebAppError(error);
+          } else schedule(worktree, delay, attempt + 1);
+        })
         .finally(() => {
           if (slots.get(key) === slot) slots.delete(key);
           if (slot.again && !cancelled) read(worktree);
         });
     };
-    const reader = (worktree: WorktreeKey): void => {
-      watched.set(keyOf(worktree), worktree);
-      rememberRecentWorktree(recent, keyOf(worktree), worktree);
+    const reader = (worktree: WorktreeKey, refresh = false): void => {
+      const key = keyOf(worktree);
+      rememberRecentWorktree(recent, key, worktree);
+      if (!refresh && watched.has(key) && !needsRead.has(key)) return;
+      watched.set(key, worktree);
       read(worktree);
     };
-    const refreshSoon = (worktree: WorktreeKey): void => {
+    const schedule = (
+      worktree: WorktreeKey,
+      delay: number,
+      attempt = 0,
+    ): void => {
       const key = keyOf(worktree);
       if (timers.has(key)) return;
       timers.set(
         key,
         setTimeout(() => {
           timers.delete(key);
-          if (!cancelled) read(worktree);
-        }, CHANGE_REFRESH_MS),
+          if (!cancelled) read(worktree, attempt);
+        }, delay),
       );
     };
     const stop = child.subscribe('worktree.activityChanged', (event) => {
-      // A notice that names a project re-reads that project's watched
-      // worktrees; one that names nothing re-reads only the recent few.
-      const candidates =
-        event.worktreeId === undefined && event.projectId === undefined
-          ? recent
-          : watched;
-      for (const worktree of candidates.values()) {
+      if (event.worktreeId === undefined && event.projectId === undefined) {
+        for (const key of watched.keys()) {
+          if (!recent.has(key)) needsRead.add(key);
+        }
+        for (const worktree of recent.values())
+          schedule(worktree, CHANGE_REFRESH_MS);
+        return;
+      }
+      for (const worktree of watched.values()) {
         if (
           (event.projectId === undefined ||
             event.projectId === worktree.workspaceLocalId) &&
           (event.worktreeId === undefined ||
             event.worktreeId === worktree.worktreeLocalId)
         )
-          refreshSoon(worktree);
+          schedule(worktree, CHANGE_REFRESH_MS);
       }
     });
-    readerRef.current = reader;
+    readerRef.current = {
+      deviceId,
+      epoch,
+      selectedKey: undefined,
+      read: reader,
+    };
+    for (const pending of pendingRef.current.values()) {
+      if (pending.deviceId === deviceId && pending.epoch === epoch)
+        reader(pending.worktree);
+    }
+    pendingRef.current.clear();
     return (): void => {
       cancelled = true;
       readerRef.current = null;
@@ -238,28 +255,51 @@ export function useDirectActivityProjection(input: {
       timers.clear();
       slots.clear();
     };
-  }, [served, child, epoch]);
+  }, [open, served, child, deviceId, epoch]);
+
+  useEffect(() => {
+    const reader = readerRef.current;
+    if (!reader) return;
+    if (!selectedWorktree) {
+      reader.selectedKey = undefined;
+      return;
+    }
+    const key = keyOf(selectedWorktree);
+    if (reader.selectedKey === key) return;
+    reader.selectedKey = undefined;
+    if (!base || !isTargetAvailable(selectedWorktree, base)) return;
+    reader.selectedKey = key;
+    reader.read(selectedWorktree);
+  }, [base, selectedWorktree, open, served, child, deviceId, epoch]);
 
   const request = useCallback(
     (
       scope: unknown,
       target: Readonly<Record<string, string | undefined>> | undefined,
+      refresh = false,
     ): boolean => {
       const reader = readerRef.current;
       if (
-        reader === null ||
+        !open ||
+        deviceId === null ||
+        (reader !== null &&
+          (reader.deviceId !== deviceId || reader.epoch !== epoch)) ||
+        (child !== null && !served) ||
         !ACTIVITY_SCOPES.has(scope) ||
         target?.workspaceLocalId === undefined ||
         target.worktreeLocalId === undefined
       )
         return false;
-      reader({
+      const worktree = {
         workspaceLocalId: target.workspaceLocalId,
         worktreeLocalId: target.worktreeLocalId,
-      });
+      };
+      if (reader === null)
+        pendingRef.current.set(keyOf(worktree), { deviceId, epoch, worktree });
+      else reader.read(worktree, refresh || scope !== 'worktree');
       return true;
     },
-    [],
+    [open, child, deviceId, served, epoch],
   );
 
   const project = useCallback(

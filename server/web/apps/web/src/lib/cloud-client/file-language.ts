@@ -15,7 +15,6 @@ const LANGUAGE_BY_EXTENSION: Readonly<Record<string, string>> = {
   txt: 'plaintext',
 };
 
-/** Viewer language hint from a filename's extension; undefined when unknown. */
 export function languageForFilename(name: string): string | undefined {
   const extension = name.split('.').pop()?.toLowerCase();
   return extension ? LANGUAGE_BY_EXTENSION[extension] : undefined;

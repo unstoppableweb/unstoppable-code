@@ -11,18 +11,12 @@ import { ListRow, ListRowStatic } from '../primitives/ListRow';
 import { Tooltip } from '../primitives/Tooltip';
 import { PlayIcon, RetryIcon, StopFilledIcon } from '../icons/AppIcons';
 
-/**
- * True inside the Activity card. A section body reads it to draw its card
- * form: one row per item, status on the left, quiet facts and actions on the
- * right (the vocabulary below), instead of the side panel's richer rows.
- */
 export const ActivityCardLayoutContext = createContext(false);
 
 export function useInActivityCard(): boolean {
   return useContext(ActivityCardLayoutContext);
 }
 
-/** The card's inset for content that is not a row (labels, notes, text). */
 export const ACTIVITY_CARD_INSET_CLASS = 'px-[var(--row-x,10px)]';
 
 type TriggerProps = Omit<
@@ -31,29 +25,18 @@ type TriggerProps = Omit<
 >;
 
 export interface ActivityCardItemProps {
-  /** Menu anchors, progress popovers and other button semantics. */
   readonly buttonProps?: TriggerProps;
-  /** A status glyph or a quiet 14px icon, in the leading slot. */
   readonly icon?: ReactNode;
   readonly label: ReactNode;
-  /** The full text for a label that may be cut. */
   readonly title?: string;
-  /** Quiet facts at the right end (`42s`, `$3.10`): `ActivityCardState`. */
   readonly children?: ReactNode;
-  /** The row's inline buttons: `ActivityCardIconAction`, links. */
   readonly actions?: ReactNode;
-  /** Opens the item. Absent, the row is plain text with its actions. */
   readonly onClick?: MouseEventHandler<HTMLButtonElement>;
   readonly disabled?: boolean;
   readonly testId?: string;
   readonly ariaLabel?: string;
 }
 
-/**
- * One item in an Activity card section. Status lives on the left (a status
- * glyph in the icon slot); the right end holds quiet facts and, apart from
- * them, the row's actions.
- */
 export function ActivityCardItem({
   buttonProps,
   icon,
@@ -66,8 +49,6 @@ export function ActivityCardItem({
   testId,
   ariaLabel,
 }: ActivityCardItemProps): JSX.Element {
-  // Leading icons are quieter than the list row's default; status glyphs
-  // keep their own colors.
   const leading =
     icon === undefined ? undefined : (
       <span className="inline-flex fg-tertiary">{icon}</span>
@@ -78,8 +59,6 @@ export function ActivityCardItem({
     children === false ? undefined : (
       <span className="inline-flex items-center gap-2">{children}</span>
     );
-  // The sidebar's fade at the cut instead of an ellipsis. A block of its
-  // own, so the list row's ellipsis never draws.
   const text = (
     <span className="block truncate-fade text-xs" title={title}>
       {label}
@@ -106,7 +85,6 @@ export function ActivityCardItem({
       icon={leading}
       trailing={trailing}
       actions={actions}
-      // Actions stay up: a running script's Stop is how you find it.
       actionsReveal={false}
       onClick={onClick}
       disabled={disabled}
@@ -118,7 +96,6 @@ export function ActivityCardItem({
   );
 }
 
-/** Whole-row actions share the item's hit area, typography and hover fill. */
 export function ActivityActionRow({
   icon,
   label,
@@ -143,7 +120,6 @@ export function ActivityActionRow({
   );
 }
 
-/** A row's quiet fact at its right end (`12m`, `Open`). */
 export function ActivityCardState({
   children,
   tone = 'quiet',
@@ -160,7 +136,6 @@ export function ActivityCardState({
   );
 }
 
-/** The quiet last line of a long section (`Show more`). */
 export function ActivityCardShowMore({
   children,
   onClick,
@@ -181,11 +156,6 @@ export function ActivityCardShowMore({
   );
 }
 
-/**
- * A quiet label over a group of rows (`Uncommitted`, `Completed`). The same
- * air above every label, the first included, so the gap under the section
- * header equals the gap between groups: 8 above its 16px line, 4 below.
- */
 export function ActivityCardGroup({
   children,
   trailing,
@@ -203,11 +173,6 @@ export function ActivityCardGroup({
   );
 }
 
-/**
- * A full-width notice line inside a section. It takes the group label's 8px
- * of air above its line, so a section that opens on a note leaves the same
- * gap under its header as one that opens on a label or a row.
- */
 export function ActivityCardNote({
   children,
   tone = 'quiet',
@@ -227,11 +192,6 @@ export function ActivityCardNote({
   );
 }
 
-/**
- * A row's icon action: the 28px quiet icon button with corners nested inside
- * the row's, so its hover fill follows the row's curve. `-mr-0.5` takes the
- * row's 4px actions inset to 2px, so the gap matches the 2px above and below.
- */
 export function ActivityCardIconAction({
   buttonProps,
   revealOnHover = false,
@@ -242,7 +202,6 @@ export function ActivityCardIconAction({
   testId,
 }: {
   readonly buttonProps?: TriggerProps;
-  /** Keep its space in the row. Touch and keyboard users can still reach it. */
   readonly revealOnHover?: boolean;
   readonly label: string;
   readonly children: ReactNode;
@@ -281,11 +240,9 @@ interface ActivityCardActionProps {
   readonly onClick: MouseEventHandler<HTMLButtonElement>;
   readonly disabled?: boolean;
   readonly testId?: string;
-  /** Overrides the default name (`Run`, `Stop`). */
   readonly label?: string;
 }
 
-/** Starts a script or hook that is not running. Filled, like Stop. */
 export function ActivityCardRunAction({
   label = 'Run',
   ...props
@@ -297,7 +254,6 @@ export function ActivityCardRunAction({
   );
 }
 
-/** Stops (or cancels, while queued) a running item. */
 export function ActivityCardStopAction({
   label = 'Stop',
   ...props
@@ -309,7 +265,6 @@ export function ActivityCardStopAction({
   );
 }
 
-/** Picks a paused item back up. */
 export function ActivityCardResumeAction({
   label = 'Resume',
   ...props
@@ -332,10 +287,6 @@ export function ActivityCardRetryAction({
   );
 }
 
-/**
- * An action with no clear icon (`Log in`, `Share`): an accent link at the
- * row's value size, on the values' right edge, underlined on hover.
- */
 export function ActivityCardLinkAction({
   children,
   onClick,
@@ -350,7 +301,6 @@ export function ActivityCardLinkAction({
   return (
     <span className="inline-flex h-7 items-center pr-1.5 text-xs">
       <Button
-        // The app's one link look: accent ink, underlined on hover.
         variant="link"
         onClick={onClick}
         disabled={disabled}
@@ -362,10 +312,6 @@ export function ActivityCardLinkAction({
   );
 }
 
-/**
- * A section's lead text (Summary): a title and caption where a group label
- * would sit, in the row label's style.
- */
 export function ActivityCardText({
   title,
   children,

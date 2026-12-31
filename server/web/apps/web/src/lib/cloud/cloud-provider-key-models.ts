@@ -1,15 +1,3 @@
-// ---------------------------------------------------------------------------
-// A person's own Anthropic and OpenAI keys in cloud chats.
-//
-// With `canopy-web-cloud-provider-keys` on and a usable key saved, the
-// catalog's Anthropic (Claude Code) and OpenAI (Codex) models that carry a
-// server-only `providerModelId` join the cloud catalog as `byok/<hex>` twins
-// (see `cloud-model-id.ts`). A twin becomes an account-scoped Core definition
-// only when the person first picks it; the LLM proxy forwards that id to the
-// provider with the person's key. Personal owner only; "only this gateway"
-// removes every non-gateway row and provider keys don't override it.
-// ---------------------------------------------------------------------------
-
 import type { AiGatewayHarness } from '@canopy/protocol/ai-gateway-models';
 import type { ProviderKeyProvider } from '@canopy/protocol/canopy-core';
 import { byokModelGatewayId } from '@/lib/model-gateway/cloud-model-id';
@@ -24,17 +12,13 @@ import type {
 
 export const BYOK_PREFIX = 'byok/';
 
-/** A catalog model one provider's own key can run directly. */
 export interface ProviderKeyTwin {
   readonly provider: ProviderKeyProvider;
-  /** The provider's own model id, sent upstream in place of the twin's id. */
   readonly providerModelId: string;
-  /** The hosted catalog row's gateway id; org model policy applies to it. */
   readonly hostedGatewayId: string;
   readonly label: string;
   readonly contextWindow: number;
   readonly harness: AiGatewayHarness;
-  /** Core thinking levels, without `off`: Core can't classify `byok/` ids. */
   readonly thinkingLevels: readonly string[];
 }
 
@@ -48,7 +32,6 @@ const THINKING_LEVEL_BY_PRISMA: Readonly<Record<string, string>> = {
   ULTRA: 'ultra',
 };
 
-/** The harness each provider's wire API runs under. */
 export const PROVIDER_KEY_HARNESS: Readonly<
   Record<ProviderKeyProvider, AiGatewayHarness>
 > = { anthropic: 'claude', openai: 'codex' };
@@ -58,14 +41,8 @@ const FAMILY_LABEL: Readonly<Record<ProviderKeyProvider, string>> = {
   openai: 'Your ChatGPT key',
 };
 
-/** `-YYYYMMDD` or `-YYYY-MM-DD`, the providers' dated-alias suffixes. */
 const DATE_SUFFIX = /^-(?:\d{8}|\d{4}-\d{2}-\d{2})$/;
 
-/**
- * Whether a key's listed models include `providerModelId`: an equal id, or
- * one id equal to the other followed by a date suffix. No other prefix
- * matching, so `gpt-4o` never matches `gpt-4o-mini`.
- */
 export function providerModelListed(
   providerModelId: string,
   listedIds: readonly string[],
@@ -90,7 +67,6 @@ function providerOf(
   return null;
 }
 
-/** Every active catalog model with a provider twin, in catalog order. */
 export async function loadProviderKeyTwins(): Promise<ProviderKeyTwin[]> {
   const rows = await prisma.aiGatewayModel.findMany({
     where: { active: true, providerModelId: { not: null } },
@@ -125,16 +101,10 @@ export async function loadProviderKeyTwins(): Promise<ProviderKeyTwin[]> {
   });
 }
 
-/** A twin the person's saved key offers, with its `byok/` id. */
 export interface OfferedProviderKeyModel extends ProviderKeyTwin {
   readonly byokId: string;
 }
 
-/**
- * The twins the person's saved, not-rejected keys offer. A key whose models
- * weren't listed offers every twin for its provider; a listed key offers only
- * the twins it listed. Empty when the flag is off.
- */
 export async function offeredProviderKeyModels(
   userId: number,
 ): Promise<OfferedProviderKeyModel[]> {
@@ -164,8 +134,6 @@ function providerKeyRow(
   definitionId: string | undefined,
 ): CloudModelOption {
   return {
-    // Unpicked models have no Core definition yet; the `byok/` id stands in
-    // until create, send or a model switch upserts one.
     id: definitionId ?? model.byokId,
     gatewayId: model.byokId,
     label: model.label,
@@ -176,7 +144,6 @@ function providerKeyRow(
     family: `provider-key-${model.provider}`,
     familyLabel: FAMILY_LABEL[model.provider],
     funding: 'provider-key',
-    // No description: Auto routes only described models, never these.
     libraryEligibility: 'available',
   };
 }
@@ -202,25 +169,17 @@ async function coreDefinitionIds(
   );
 }
 
-/**
- * Add the person's own-key rows to the catalog: Personal owner only, never
- * locked (the person's provider bills them), never offered to Auto, and
- * nothing under "only this gateway". Runs no key query while the flag is off.
- */
 export async function withCloudProviderKeyModels(
   catalog: CloudModelCatalogResponse,
   userId: number,
   owner: VerifiedWorkOwner | undefined,
 ): Promise<CloudModelCatalogResponse> {
   if (owner?.kind !== 'personal') return catalog;
-  // Checks the flag before any key query.
   const offered = await offeredProviderKeyModels(userId);
   if (offered.length === 0) return catalog;
   const { loadCloudGatewayScope } = await import('./cloud-gateway-models');
   if ((await loadCloudGatewayScope(userId, owner))?.onlyGateway === true)
     return catalog;
-  // The hosted catalog hides a model the owner's policy blocks; so do its
-  // own-key twins, which the turn and proxy would refuse anyway.
   const { getModelPolicyForUser, isModelBlockedByPolicy } =
     await import('@/lib/model-policy/model-policy-service');
   const policy = await getModelPolicyForUser(userId);
@@ -244,7 +203,6 @@ export async function withCloudProviderKeyModels(
   };
 }
 
-/** The catalog without own-key rows, for a client that didn't ask for them. */
 export function withoutProviderKeyModels(
   catalog: CloudModelCatalogResponse,
 ): CloudModelCatalogResponse {

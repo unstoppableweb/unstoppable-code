@@ -13,18 +13,10 @@ import { sanitizeCallbackURL } from '@/lib/callback-url';
 import { inviteCodeFromCallback } from '@/lib/invite-code';
 
 interface SocialSignInButtonProps {
-  /** OAuth provider to start the sign-in flow with. */
   provider: SocialProviderId;
-  /** Internal path to return to after the OAuth round trip. */
   callbackURL: string;
 }
 
-/**
- * Standardized social sign-in button. Starts the OAuth flow directly via Better
- * Auth and returns the user to `callbackURL` afterward, so callers never need to
- * bounce through the login page first. Used by surfaces (like the invite lander)
- * that want a one-click provider hand-off straight to a specific destination.
- */
 export function SocialSignInButton({
   provider,
   callbackURL,
@@ -32,8 +24,6 @@ export function SocialSignInButton({
   const handleClick = (): void => {
     clearPendingSignOut();
     const safeCallbackURL = sanitizeCallbackURL(callbackURL);
-    // An invite accept path carries the code closed sign-up needs to admit a
-    // new account (CAN-7959).
     const inviteCode = inviteCodeFromCallback(safeCallbackURL);
     void authClient.signIn.social({
       provider,

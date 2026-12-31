@@ -6,7 +6,6 @@ import { usageEntitlementsGet } from './usage-billing/usage-entitlements-get';
 import { billingGet } from './usage-billing/billing-get';
 import { billingInvoicesList } from './usage-billing/billing-invoices-list';
 
-// Usage and billing tools for account plans and consumption.
 export const USAGE_BILLING_TOOLS: readonly ToolDefinition[] = [
   usageGet,
   usageCreditsGet,

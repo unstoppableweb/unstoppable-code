@@ -3,8 +3,6 @@ import { handleSlackLinkPause } from '@/lib/settings/slack-link-pause';
 
 export const dynamic = 'force-dynamic';
 
-// `account.slack.link.pause` (CAN-9004): Pause or Resume from Settings →
-// Connections.
 export const PUT = v1Route(
   'settings/slack-links/[linkId]/paused',
   async (

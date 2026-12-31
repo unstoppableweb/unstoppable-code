@@ -15,7 +15,6 @@ const ClientIdSchema = z
   .string()
   .min(1)
   .max(MAX_TURN_FEEDBACK_CLIENT_ID_LENGTH);
-/** The hosted id of a recorded rating; absent while the rating is queued. */
 const FeedbackIdSchema = z.string().min(1).max(128);
 const ContextSchema = z.string().min(1).max(256);
 const WorkIdSchema = z.string().min(1).max(512);
@@ -34,11 +33,9 @@ export const CoreFeedbackTurnRateParamsSchema = z.strictObject({
   model: ContextSchema.optional(),
   eventType: ContextSchema.optional(),
   chatMode: ContextSchema.optional(),
-  // The host derives the work owner from these; params never carry it.
   projectId: WorkIdSchema.optional(),
   worktreeId: WorkIdSchema.optional(),
 });
-/** A queued rating has no hosted id yet; a delivered or dropped one may. */
 export const CoreFeedbackTurnRateResultSchema = z.union([
   z.strictObject({ recorded: z.literal(false), queued: z.literal(true) }),
   z.strictObject({
@@ -52,10 +49,6 @@ const TurnUpdateTarget = {
   clientUserMessageId: ClientIdSchema,
   feedbackId: FeedbackIdSchema.optional(),
 };
-/**
- * A reason, a comment or both: never neither. The branches don't overlap, so
- * the catalog's oneOf accepts both fields together.
- */
 export const CoreFeedbackTurnUpdateParamsSchema = z.union([
   z.strictObject({
     ...TurnUpdateTarget,
@@ -78,7 +71,6 @@ export const CoreFeedbackTurnDeleteResultSchema = z.strictObject({
 export const CoreFeedbackTurnListParamsSchema = z.strictObject({
   clientChatId: ClientIdSchema,
 });
-/** A rating as the client renders it. Never carries the comment text. */
 export const CoreFeedbackTurnSummarySchema = z.strictObject({
   feedbackId: FeedbackIdSchema.optional(),
   clientUserMessageId: ClientIdSchema,
@@ -99,15 +91,10 @@ const MemoryFactTarget = {
   factId: z.uuid(),
 };
 const MemoryFeedbackRatingSchema = z.enum(MEMORY_FEEDBACK_RATINGS);
-// The hosted endpoint refuses a blank comment.
 const MemoryFeedbackCommentSchema = z
   .string()
   .max(MEMORY_FEEDBACK_COMMENT_MAX_CHARS)
   .regex(/\S/);
-/**
- * Feedback on one organization memory fact: a rating, a comment or both.
- * `kind` lets the product report kinds join later as an addition (CAN-5747).
- */
 export const CoreFeedbackSubmitParamsSchema = z.union([
   z.strictObject({
     ...MemoryFactTarget,
@@ -118,7 +105,6 @@ export const CoreFeedbackSubmitParamsSchema = z.union([
 ]);
 export const CoreFeedbackSubmitResultSchema = z.strictObject({
   recorded: z.boolean(),
-  /** The stored row; on a duplicate submission, the original one. */
   feedback: z
     .strictObject({
       rating: MemoryFeedbackRatingSchema.optional(),

@@ -5,11 +5,6 @@ import type {
 } from './index';
 import { mergeLatestAgentArtifacts } from './validation';
 
-/**
- * How much a receipt says about the item it is about. Within one turn a
- * receipt yields to any receipt of the same item with a higher rank, so an
- * item the agent found and then ran shows once, as the run.
- */
 export type AgentArtifactItemPrecedence =
   | 'found'
   | 'recommended'
@@ -21,11 +16,8 @@ export const AGENT_ARTIFACT_ITEM_PRECEDENCE: Readonly<
 > = { found: 0, recommended: 1, mutation: 2, run: 3 };
 
 const SHARED_PIPELINE_ID_PREFIX = 'shared:';
-// Project pipeline ids are paths relative to their checkout, so they only
-// identify an item together with the project and worktree.
 const PROJECT_PIPELINE_ID_PREFIX = 'project--';
 
-/** undefined for receipts that never collapse (github_workflow_run, references with an unknown relation). */
 export function agentArtifactItemPrecedence(
   receipt: AgentArtifactReceiptV1,
 ): AgentArtifactItemPrecedence | undefined {
@@ -33,7 +25,6 @@ export function agentArtifactItemPrecedence(
     case 'pipeline_run':
     case 'automation_run':
       return 'run';
-    // Created, updated and deleted receipts rank the same.
     case 'pipeline':
     case 'skill':
     case 'automation':
@@ -48,18 +39,6 @@ export function agentArtifactItemPrecedence(
   }
 }
 
-/**
- * Identity keys of the item a receipt is about; [] when it has none. Empty id
- * parts never produce a key.
- *
- * Identity comes from the receipt's own id fields or its navigation target;
- * names and `aliases` are never consulted, so a rename keeps both receipts.
- * Shared pipelines also key on their remote id, which ignores the remote
- * name: two remotes exposing the same remote id would collapse together.
- * Project pipelines key on their project and worktree as well and have no
- * identity when either is unknown. The repo is not part of the key because
- * references don't carry it.
- */
 export function agentArtifactItemKeys(
   receipt: AgentArtifactReceiptV1,
 ): readonly string[] {
@@ -79,12 +58,6 @@ export function agentArtifactItemKeys(
   }
 }
 
-/**
- * Drops every receipt whose item has a higher-precedence receipt in the same
- * list. Survivor order is preserved, equal ranks never drop, and receipts
- * without a precedence or identity never drop. Returns the input array when
- * nothing drops.
- */
 export function collapseAgentArtifactsByItem<T extends AgentArtifactReceiptV1>(
   receipts: readonly T[],
 ): readonly T[] {
@@ -113,14 +86,6 @@ export function collapseAgentArtifactsByItem<T extends AgentArtifactReceiptV1>(
   return kept.length === receipts.length ? receipts : kept;
 }
 
-/**
- * `mergeLatestAgentArtifacts`, except an incoming receipt never replaces a
- * same-key receipt of higher precedence. References to one item share a
- * dedupe key whatever their relation, so without this a Found that follows a
- * Recommended would erase the recommendation and its reason before
- * `collapseAgentArtifactsByItem` could rank them. Equal and unranked
- * receipts keep latest-wins.
- */
 export function mergeAgentArtifactsByPrecedence(
   current: readonly AgentArtifactReceiptV1[],
   incoming: readonly AgentArtifactReceiptV1[],
@@ -184,7 +149,6 @@ function pipelineRunKeys({
 }
 
 function navigationTargetKeys(
-  // Persisted receipts may predate the navigation target.
   target: AgentArtifactNavigationRequest | undefined,
 ): readonly string[] {
   if (target === undefined) return [];

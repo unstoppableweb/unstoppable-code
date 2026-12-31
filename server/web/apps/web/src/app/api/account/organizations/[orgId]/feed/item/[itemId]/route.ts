@@ -28,7 +28,6 @@ export const GET = accountRoute(
       return authResult.response;
     }
     const { orgId, itemId } = await params;
-    // Overlaps the permalink work; used only to decide whether to attach links.
     const linkAccess = startTranscriptLinkAccess(authResult.user.id, orgId);
     const url = new URL(request.url);
     const teamId = url.searchParams.get('teamId');
@@ -44,7 +43,6 @@ export const GET = accountRoute(
       if (!permalink) {
         return jsonError(404, 'Timeline item not found');
       }
-      // Viewer-specific, so applied after the shared hydration.
       const linked = await withFeedTranscriptLinks(linkAccess, [
         permalink.anchor,
         ...permalink.newer,

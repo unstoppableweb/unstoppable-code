@@ -1,13 +1,3 @@
-// ---------------------------------------------------------------------------
-// The Archived and deleted page over the web core (CAN-6109).
-//
-// With the web core client on, the page lists retained items through
-// `core.archive.container.list` and changes them through the container
-// operations instead of its `/api/cloud` routes. An item's ids come from the
-// summary's `scope`; the `archiveId` stays opaque. A refusal is the
-// `CloudRequestError` the route's answer would have been.
-// ---------------------------------------------------------------------------
-
 import {
   ArchiveContainerListResultSchema,
   ArchiveContainerUpdateResultSchema,
@@ -24,16 +14,13 @@ import { keyedParams, webCoreRequest } from '../web-core-requests';
 const LOAD_FAILED = "Couldn't load archived and deleted items.";
 const UPDATE_FAILED = "Couldn't update archived and deleted items.";
 
-/** What a container operation names an item by. */
 export interface WebCoreArchiveRef {
   readonly archiveId: string;
   readonly revision: number;
   readonly workspaceId: string;
-  /** Archived: the web core deletes only an unlocked (Trash) container. */
   readonly locked: boolean;
 }
 
-/** A listed container as the page's retained item. */
 export type WebCoreArchivedItem = RetainedItem & {
   readonly archive: WebCoreArchiveRef;
 } & (
@@ -53,12 +40,10 @@ function itemOf(container: ArchiveContainerSummary): WebCoreArchivedItem {
       : container.kind === 'worktree'
         ? scope?.worktreeId
         : scope?.chatId;
-  // The web core sets both; a host that does not is not one this page reads.
   if (externalId === undefined || revision === null)
     throw new Error(LOAD_FAILED);
   const item = {
     externalId,
-    // An untitled task comes with an empty name (CAN-6792).
     title:
       container.kind === 'work-entry'
         ? retainedTaskTitle(container.name)
@@ -89,7 +74,6 @@ function itemOf(container: ArchiveContainerSummary): WebCoreArchivedItem {
   };
 }
 
-/** Every retained item of the caller, in the route's order. */
 export async function listArchivedOverWebCore(
   connection: WebCoreConnection,
 ): Promise<readonly WebCoreArchivedItem[]> {
@@ -100,7 +84,6 @@ export async function listArchivedOverWebCore(
   return parsed.data.containers.map(itemOf);
 }
 
-/** The lock change, answering the container's revision after it. */
 async function setLocked(
   connection: WebCoreConnection,
   { archiveId, revision: expectedRevision, workspaceId }: WebCoreArchiveRef,
@@ -118,13 +101,6 @@ async function setLocked(
   return revision;
 }
 
-/**
- * The route's lifecycle change as its container operation, fenced by the
- * revision the item was listed at: Archived and Trash are a lock change,
- * active a restore in place, purged a permanent delete. The route purges
- * an Archived item directly; the web core deletes only from the Trash, so
- * it is unlocked first, then deleted at the revision that answered.
- */
 export async function changeArchivedOverWebCore(
   connection: WebCoreConnection,
   ref: WebCoreArchiveRef,

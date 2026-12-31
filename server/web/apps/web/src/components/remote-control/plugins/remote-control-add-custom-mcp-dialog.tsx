@@ -46,18 +46,9 @@ interface SubmitFailure {
   message: string | McpConnectFailure;
 }
 
-/**
- * A custom server that registers no OAuth clients connects with an access
- * token here; the broker never stores a client secret for a custom URL.
- */
 const CLIENT_REGISTRATION_UNAVAILABLE_CODES: ReadonlySet<string | null> =
   new Set(['registration_unavailable', 'client_credentials_required']);
 
-/**
- * A custom server whose registration takes approved apps only: an app
- * registered with its provider would sign in, but the broker never stores a
- * client secret for a custom URL, so an access token is the way in here.
- */
 const REGISTRATION_REFUSED_FAILURE: SubmitFailure = {
   intent: 'attention',
   title: 'This server only lets approved apps log in.',
@@ -107,21 +98,11 @@ const BASE_TARGET: AccountMcpConnectionTarget = {
 const TARGETS: readonly AccountMcpConnectionTarget[] = [BASE_TARGET];
 
 interface RemoteControlAddCustomMcpDialogProps {
-  /** Re-reads the account's connections; the new row appears through it. */
   onRefresh: () => Promise<void>;
   onClose: () => void;
-  /** Names the server a direct connect added, so its detail can open. */
   onCreated?: (server: CreatedCustomItem) => void;
 }
 
-/**
- * Adds a custom MCP server to the account from the web Marketplace
- * (REG-3009). It creates a CUSTOM account connection through the same start
- * flow the connection panel uses, so it is usable from cloud chats and the
- * paired desktop alike. Custom servers without dynamic client registration
- * connect with an access token: the broker only accepts a supplied OAuth
- * client for catalog-pinned issuers.
- */
 export function RemoteControlAddCustomMcpDialog({
   onRefresh,
   onClose,
@@ -160,7 +141,6 @@ export function RemoteControlAddCustomMcpDialog({
     setErrors((current) => ({ ...current, name: undefined }));
   };
 
-  /** Advanced stays mounted, but a closed body cannot take focus yet. */
   const focusInAdvanced = (focus: () => void): void => {
     setAdvancedOpen(true);
     requestAnimationFrame(focus);

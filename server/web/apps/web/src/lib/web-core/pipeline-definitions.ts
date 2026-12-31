@@ -1,21 +1,3 @@
-// ---------------------------------------------------------------------------
-// Pipeline definition reads on the web core (CAN-6341, plan CP-39):
-// `core.pipeline.definition.list` and `core.pipeline.definition.get` for the
-// workflows a cloud run can use, so the web Workflows page lists them and its
-// Run dialog reads the inputs one declares.
-//
-// The web core serves the sources it stores: curated definitions
-// (`curated:<key>`) in the brand's catalog and shared ones
-// (`shared:canopy-cloud:<id>`) the account may read, which are the ones a
-// cloud run may start (`cloud-run-definitions.ts`). Rows come curated first,
-// then shared, as on desktop. Bundled, user, workspace and project
-// definitions live with a desktop or a checkout, so a listing that asks for
-// them names them in `unavailableSources`.
-//
-// A read with a run `owner` needs `core.pipeline.ownerRead`, which no web
-// core caller holds; the cloud run service reads that way itself.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   PIPELINE_DEFINITION_DOCUMENT_MAX_LENGTH,
@@ -53,22 +35,17 @@ import {
 
 const CLOUD_SERVER_ID = 'canopy-cloud';
 
-/** The sources this core reads, in listing order. */
 const SERVED_SOURCES = ['curated', 'shared'] as const;
 type ServedSource = (typeof SERVED_SOURCES)[number];
 
-/** One stored workflow as a listing shows it; the document is not read. */
 export interface CloudDefinitionListRow {
-  /** The curated key, or the shared workflow's external id. */
   readonly key: string;
   readonly name: string;
   readonly description: string;
   readonly icon: string;
   readonly owner: ResourceOwner;
-  /** Lower-case trigger names, as the row stored them. */
   readonly triggerTypes: readonly string[];
   readonly scopes: readonly string[];
-  /** The document's SHA-256 in hex when the row stored it. */
   readonly contentHash: string | null;
   readonly createdAt: Date;
   readonly updatedAt: Date;
@@ -80,13 +57,11 @@ export interface CloudDefinitionPageRequest {
   readonly limit: number;
 }
 
-/** One page of a source, and whether it has more after it. */
 export interface CloudDefinitionPage {
   readonly rows: readonly CloudDefinitionListRow[];
   readonly more: boolean;
 }
 
-/** Where a listing reads each source's rows, each in its own order. */
 export interface CloudDefinitionListing {
   curated(
     brandId: string,
@@ -156,7 +131,6 @@ function toSummary(
     icon: row.icon,
     enabled: true,
     readonly: true,
-    // A listing doesn't read the document; `get` reports its own format.
     format: 'yaml',
     revision: 0,
     checksum: row.contentHash === null ? null : `sha256:${row.contentHash}`,
@@ -182,11 +156,6 @@ export interface PipelineDefinitionReads {
   ): Promise<PipelineDefinitionGetResult>;
 }
 
-/**
- * The reads over `listing` and `sources`. A source that fails is named in
- * `unavailableSources` and the listing goes on with the next one, as on
- * desktop, so a catalog outage never hides the account's own workflows.
- */
 export function createPipelineDefinitionReads(
   listing: CloudDefinitionListing,
   sources: CloudRunDefinitionSources,
@@ -208,7 +177,6 @@ export function createPipelineDefinitionReads(
         params.cursor === undefined ? null : decodeCursor(params.cursor);
       if (cursor !== null && !wanted.includes(cursor.source))
         throw INVALID_CURSOR();
-      // Every definition here is enabled: there is no disabled cloud list.
       if (params.enabled === false || wanted.length === 0)
         return {
           items: [],
@@ -256,7 +224,6 @@ export function createPipelineDefinitionReads(
           "This core doesn't read workflows for a run owner.",
         );
       const definition = await read(params.definitionId, reader);
-      // A hosted save takes larger documents than a read may carry.
       if (definition.document.length > PIPELINE_DEFINITION_DOCUMENT_MAX_LENGTH)
         throw refuse(
           'failed_precondition',
@@ -268,10 +235,6 @@ export function createPipelineDefinitionReads(
   };
 }
 
-/**
- * Rows saved before their scopes were stored have none; their documents are
- * read for them, so a listing and a read report the same scopes.
- */
 async function withDocumentScopes(
   rows: readonly CloudDefinitionListRow[],
   readDocuments: (
@@ -300,7 +263,6 @@ const TRIGGER_NAMES = {
   WORKFLOW: 'workflow',
 } as const;
 
-/** The web core's own stores, readable as `PRISMA_CLOUD_RUN_DEFINITION_SOURCES` reads them. */
 export const PRISMA_CLOUD_DEFINITION_LISTING: CloudDefinitionListing = {
   async curated(brandId, { query, offset, limit }) {
     const rows = await prisma.curatedPipeline.findMany({
@@ -340,21 +302,18 @@ export const PRISMA_CLOUD_DEFINITION_LISTING: CloudDefinitionListing = {
         updatedAt: true,
       },
     });
-    const listed = rows.slice(0, limit).map(
-      (row): CloudDefinitionListRow => ({
-        key: row.key,
-        name: row.name,
-        description: row.shortDescription,
-        icon: row.icon,
-        // Curated workflows run as SYSTEM, as their reads say.
-        owner: { type: 'system' },
-        triggerTypes: row.triggerTypes.map((type) => TRIGGER_NAMES[type]),
-        scopes: row.scopes,
-        contentHash: row.contentHash,
-        createdAt: row.createdAt,
-        updatedAt: row.updatedAt,
-      }),
-    );
+    const listed = rows.slice(0, limit).map((row): CloudDefinitionListRow => ({
+      key: row.key,
+      name: row.name,
+      description: row.shortDescription,
+      icon: row.icon,
+      owner: { type: 'system' },
+      triggerTypes: row.triggerTypes.map((type) => TRIGGER_NAMES[type]),
+      scopes: row.scopes,
+      contentHash: row.contentHash,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    }));
     return {
       rows: await withDocumentScopes(listed, async (keys) =>
         (
@@ -368,8 +327,6 @@ export const PRISMA_CLOUD_DEFINITION_LISTING: CloudDefinitionListing = {
     };
   },
   async shared(account, { query, offset, limit }) {
-    // Readable as a shared definition's access rules read it: its owner, a
-    // member of its team, or a member of its organization.
     const rows = await prisma.pipeline.findMany({
       where: {
         AND: [
@@ -502,7 +459,6 @@ const reads = createPipelineDefinitionReads(
 async function readerOf(
   session: WebCoreSession,
 ): Promise<CloudRunDefinitionReader> {
-  // Loaded lazily, as the cloud run operations load the run service.
   const { cloudRunAccountOf } =
     await import('@/lib/web-core/cloud-run-service');
   return { account: cloudRunAccountOf(session), brandId: session.brandId };
@@ -516,7 +472,6 @@ function servedScope(
   if (unserved !== null) throw unserved;
 }
 
-/** Behind the cloud pipelines flag, as the runs these definitions start. */
 export const WEB_CORE_PIPELINE_DEFINITION_OPERATIONS = {
   'core.pipeline.definition.list': defineWebCoreOperation(
     'core.pipeline.definition.list',

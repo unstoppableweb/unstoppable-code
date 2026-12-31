@@ -10,14 +10,6 @@ import {
   curatedPluginMcpServerRefs,
 } from '@/lib/capabilities/capability-catalog-service';
 
-/**
- * The MCP servers a chat's selection uses, server-side (REG-3030): the direct
- * selections plus the account servers each selected curated plugin brings,
- * through the same resolver the browser runs over the capability catalog.
- * Only the selected curated plugins' links are read, with the catalog's brand
- * visibility and kill switch, so a plugin the catalog would not serve adds
- * nothing here either.
- */
 export async function resolveSelectionMcpServers(
   selections: Pick<
     RemoteControlChatTabPluginSelections,

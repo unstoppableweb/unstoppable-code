@@ -16,15 +16,9 @@ function writeCookie(name: string, value: string | null): void {
       value === null
         ? `${name}=; Path=/; Max-Age=0; SameSite=Lax${secure ? '; Secure' : ''}`
         : `${name}=${value}${firstScreenCookieAttributes(secure)}`;
-  } catch {
-    // A browser that refuses cookies keeps today's client-side restore.
-  }
+  } catch {}
 }
 
-/**
- * Mirror the chat surface's selected target. Only a cloud project (and its
- * task) can be painted by the server; any other target clears the cookie.
- */
 export function mirrorChatSelection(
   accountKey: string | undefined,
   target: RemoteControlSidebarTarget | null,

@@ -1,21 +1,3 @@
-// ---------------------------------------------------------------------------
-// Channel ingress (CAN-7605, generalized by CAN-9003): record each message
-// once with its text encrypted, then announce it with an IDs-only job.
-//
-// One row per channel event key: a provider retry of the same delivery
-// inserts nothing. The text is kept as an envelope-encrypted secret whose AAD
-// binds it to the row's key, so a row's ciphertext cannot be replayed under
-// another event. A publish that fails or runs past its deadline leaves the
-// row pending for the sweeper, which republishes it; the endpoint still
-// answers success, so the provider doesn't retry what it can't fix.
-//
-// `recordChannelEvent` records a normalized message on the channel tables;
-// `receiveChannelWebhook` is the generic endpoint for an adapter with a
-// `ChannelIngress`, and `receiveTrustedChannelEvent` takes a message a
-// trusted worker already verified. Slack's endpoint keeps its own intake on
-// its own tables and publishes through `publishJobAndStamp`.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import type { PublishResult } from '@canopy/pubsub';
 import {
@@ -36,31 +18,19 @@ import type {
   ChannelEventRecordFields,
 } from './ports';
 
-/** The publish ceiling for one job at ingress; the sweeper does the rest. */
 export const CHANNEL_INGRESS_PUBLISH_TIMEOUT_MS = 1_500;
 
 export const CHANNEL_DISPATCH_JOB_SCHEMA_VERSION = 1;
 
-/**
- * The longest message text the core records, in UTF-16 code units. Well
- * above any chat app's own limit (Slack's is 40,000 characters), so only an
- * adapter bug reaches it.
- */
 export const CHANNEL_EVENT_TEXT_MAX = 65_536;
 
-/**
- * The most files one message may name: `file_count` is a 32-bit `Int`
- * column, so a larger count would fail the insert, and a retry can't fix it.
- */
 export const CHANNEL_EVENT_FILE_COUNT_MAX = 2_147_483_647;
 
-/** The dispatch job body: IDs only, never text. */
 export interface ChannelDispatchJobBody extends ChannelEventKey {
   readonly schemaVersion: typeof CHANNEL_DISPATCH_JOB_SCHEMA_VERSION;
   readonly eventType: string;
 }
 
-/** The reply job body: IDs only, never text. */
 export interface ChannelReplyJobBody extends ChannelEventKey {
   readonly schemaVersion: typeof CHANNEL_DISPATCH_JOB_SCHEMA_VERSION;
 }
@@ -71,11 +41,6 @@ function textAadOf(key: ChannelEventKey): string {
   );
 }
 
-/**
- * Encrypts a message's text for its row. Empty text is stored as `null`.
- * The key's fields must be channel identifiers, which exclude the AAD
- * separator.
- */
 export function encryptChannelEventText(
   key: ChannelEventKey,
   text: string,
@@ -85,10 +50,6 @@ export function encryptChannelEventText(
   return { textEnc: envelope, keyVersion };
 }
 
-/**
- * Decrypts a row's text, in memory only, for the dispatch worker. Throws on
- * a missing key or an envelope that belongs to another event.
- */
 export function decryptChannelEventText(
   key: ChannelEventKey,
   textEnc: string,
@@ -99,20 +60,8 @@ export function decryptChannelEventText(
 
 const TIMED_OUT = Symbol('timed-out');
 
-/**
- * - `published`: the job was published and the row stamped.
- * - `deferred`: publishing is disabled, failed or passed the deadline; the
- *   row stays pending (a late success still stamps it).
- * - `stamp_failed`: the job was published but the stamp failed; the row
- *   stays pending and will be republished.
- */
 export type ChannelPublishOutcome = 'published' | 'deferred' | 'stamp_failed';
 
-/**
- * Publishes one IDs-only job with a deadline and stamps the row once the
- * publish is acknowledged. Never rejects: a failed stamp is reported through
- * `onStampFailed` and leaves the row for the sweeper.
- */
 export async function publishJobAndStamp<K>(input: {
   readonly key: K;
   readonly publish: () => Promise<PublishResult>;
@@ -130,8 +79,6 @@ export async function publishJobAndStamp<K>(input: {
       return false;
     }
   };
-  // Started inside the chain, so a publish that throws synchronously reads
-  // as failed like one that rejects.
   const publishing: Promise<PublishResult['status']> = Promise.resolve()
     .then(() => input.publish())
     .then(
@@ -145,7 +92,6 @@ export async function publishJobAndStamp<K>(input: {
   const first = await Promise.race([publishing, deadline]);
   clearTimeout(timer);
   if (first === TIMED_OUT) {
-    // A late success still stamps; `stamp` never rejects.
     void publishing.then((status) =>
       status === 'published' ? stamp() : undefined,
     );
@@ -155,7 +101,6 @@ export async function publishJobAndStamp<K>(input: {
   return (await stamp()) ? 'published' : 'stamp_failed';
 }
 
-/** A message row on the channel-neutral tables, text encrypted. */
 export interface ChannelEventRecord
   extends ChannelEventKey, ChannelEventRecordFields {
   readonly conversationId: string;
@@ -169,18 +114,12 @@ export interface ChannelEventRecord
 export interface ChannelIngressDeps {
   readonly store: ChannelEventIngressStore<ChannelEventKey, ChannelEventRecord>;
   publishDispatch(job: ChannelDispatchJobBody): Promise<PublishResult>;
-  /** Whether the channel takes messages for this realm right now. */
   isEnabled(message: InboundMessage): Promise<boolean>;
   now(): Date;
   onStampFailed(key: ChannelEventKey, error: unknown): void;
-  /**
-   * A failed enablement read or insert, which the caller retries. A hook
-   * that throws is ignored, so ingress still answers with its outcome.
-   */
   onIngressFailed(key: ChannelEventKey, error: unknown): void;
 }
 
-/** Reports an ingress failure; a throwing hook never escapes. */
 function reportIngressFailed(
   deps: ChannelIngressDeps,
   key: ChannelEventKey,
@@ -188,9 +127,7 @@ function reportIngressFailed(
 ): void {
   try {
     deps.onIngressFailed(key, error);
-  } catch {
-    // The caller still gets its typed error; a logger can't change that.
-  }
+  } catch {}
 }
 
 function keyOf(message: InboundMessage): ChannelEventKey {
@@ -207,15 +144,7 @@ export type ChannelRecordOutcome =
   | 'publish_deferred'
   | 'malformed';
 
-/**
- * Whether a message can be recorded: every address field is a channel
- * identifier, the file count is a non-negative integer that fits its column,
- * the time is valid and the text fits. Checked before anything is read, so a
- * malformed message costs no enablement read and is never retried.
- */
 function isWellFormed(message: InboundMessage): boolean {
-  // A message whose shape can't even be checked is malformed too, never an
-  // error that escapes ingress.
   try {
     return hasWellFormedFields(message);
   } catch {
@@ -246,11 +175,6 @@ function hasWellFormedFields(message: InboundMessage): boolean {
   ].every(isChannelIdentifier);
 }
 
-/**
- * Records one normalized message once and publishes its dispatch job.
- * Throws only when encryption or the insert fails, which the endpoint
- * answers with a retryable error.
- */
 export async function recordChannelEvent(
   message: InboundMessage,
   deps: ChannelIngressDeps,
@@ -272,7 +196,6 @@ export async function recordChannelEvent(
     fileCount: message.fileCount,
     createdAt: deps.now(),
   });
-  // A provider retry: the original's publish, or the sweeper, announces it.
   if (inserted === 'duplicate') return 'duplicate';
   const published = await publishJobAndStamp({
     key,
@@ -290,23 +213,11 @@ export async function recordChannelEvent(
   return published === 'deferred' ? 'publish_deferred' : 'published';
 }
 
-/**
- * Records a message a trusted worker already received and verified: a
- * gateway connection the web runs itself (Discord, CAN-9007), not an HTTP
- * request the core must authenticate. The caller is the trust boundary, so
- * this is only for in-process workers holding the app's credential; it
- * applies the same enablement check, well-formedness check and record-once
- * path as a webhook message.
- */
 export async function receiveTrustedChannelEvent(
   message: InboundMessage,
   deps: ChannelIngressDeps,
 ): Promise<ChannelRecordOutcome | 'disabled' | 'error'> {
-  // A malformed event is dropped before the enablement read: a retry can't
-  // fix it, and a failed read would otherwise make it look retryable.
   if (!isWellFormed(message)) return 'malformed';
-  // A failed enablement read or insert is a typed `error` the worker
-  // retries, as the webhook answers it with a 500.
   try {
     if (!(await deps.isEnabled(message))) return 'disabled';
     return await recordChannelEvent(message, deps);
@@ -316,19 +227,12 @@ export async function receiveTrustedChannelEvent(
   }
 }
 
-/** The endpoint's answer: a status, a body, and the outcome to log. */
 export interface ChannelWebhookResponse {
   readonly status: 200 | 401 | 500;
   readonly body: string;
   readonly outcome: string;
 }
 
-/**
- * The generic webhook endpoint for an adapter with a `ChannelIngress`: an
- * unverified request touches nothing, a challenge is echoed, and a message
- * is recorded once while the channel is enabled. Everything a retry can't
- * fix answers 200.
- */
 export async function receiveChannelWebhook(
   channel: ChannelId,
   ingress: ChannelIngress,
@@ -336,7 +240,6 @@ export async function receiveChannelWebhook(
   rawBody: string,
   deps: ChannelIngressDeps,
 ): Promise<ChannelWebhookResponse> {
-  // A verifier that throws is a refusal, never a pass.
   let verified: ChannelVerifyResult;
   try {
     verified = ingress.verify(headers, rawBody);
@@ -350,7 +253,6 @@ export async function receiveChannelWebhook(
       outcome: `unauthorized:${verified.reason}`,
     };
   }
-  // A body the adapter can't parse can't be fixed by a retry.
   let parsed: ChannelIngressResult;
   try {
     parsed = ingress.parse(rawBody);
@@ -365,15 +267,12 @@ export async function receiveChannelWebhook(
     case 'message':
       break;
   }
-  // An adapter only records under its own channel's key.
   if (parsed.message.address.channel !== channel) {
     return { status: 200, body: '', outcome: 'ignored:wrong_channel' };
   }
-  // A malformed message is dropped before the enablement read, as above.
   if (!isWellFormed(parsed.message)) {
     return { status: 200, body: '', outcome: 'ignored:malformed' };
   }
-  // The enablement read and the insert may fail for a reason a retry fixes.
   let recorded: ChannelRecordOutcome;
   try {
     if (!(await deps.isEnabled(parsed.message))) {

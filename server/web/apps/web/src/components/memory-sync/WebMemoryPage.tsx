@@ -45,11 +45,6 @@ type ScopesState =
   | { readonly status: 'error' }
   | { readonly status: 'ready'; readonly scopes: readonly MemoryPanelScope[] };
 
-/**
- * The web Memory page (CAN-5193): the shared Memory panel over the signed-in
- * account's synced memory. The client lives as long as the page, which the
- * route keys by account, so nothing outlives a sign-out.
- */
 export function WebMemoryPage({
   client: providedClient,
 }: {
@@ -60,13 +55,9 @@ export function WebMemoryPage({
   );
   const [state, setState] = useState<ScopesState>({ status: 'loading' });
   const [attempt, setAttempt] = useState(0);
-  // The page's own notification stack: saves confirm and deletes offer Undo
-  // through it. Leaving the page clears its timers.
   const [toasts] = useState(createToastStore);
   useEffect((): (() => void) => (): void => toasts.reset(), [toasts]);
 
-  // A scope synced, removed or renamed while the page is open replaces the
-  // panel's scopes; the client publishes it before the refresh it causes.
   useEffect(() => {
     let current = true;
     const show = (scopes: readonly WebMemoryScope[]): void => {
@@ -86,7 +77,6 @@ export function WebMemoryPage({
     };
   }, [client, attempt]);
 
-  // Memory titles can be the memory's own words, so replay never records them.
   const notify = useCallback(
     (notice: LocalMemoryNotice): void => {
       toasts.add({
@@ -131,7 +121,6 @@ export function WebMemoryPage({
           <MemoryPanel client={client} notify={notify} scopes={scopes} />
         </div>
       )}
-      {/* Fixed-position, so it stays visible over the page and its dialogs. */}
       <ToastHost store={toasts} />
     </main>
   );

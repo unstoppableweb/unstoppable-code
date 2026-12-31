@@ -23,10 +23,6 @@ type GroupableWorktree = SnapshotWorktree & {
   readonly pinned?: boolean;
 };
 
-/**
- * Orders roots and siblings by the section's mode, then keeps each known
- * branch-stack child attached to its parent.
- */
 export function orderWorktreesForSidebar<T extends GroupableWorktree>(
   worktrees: readonly T[],
   mode: SidebarSortMode = 'manual',
@@ -40,9 +36,6 @@ export function orderWorktreesForSidebar<T extends GroupableWorktree>(
   const byId = new Map(
     matching.map((worktree) => [worktree.localId, worktree]),
   );
-  // Pinning is section-scoped: a pinned row leads the section, so it and
-  // every row beneath a pinned ancestor stay out of the nesting (desktop's
-  // rule), while the depth badges keep the true structure.
   const hasPinnedAncestor = (worktree: T): boolean => {
     const visited = new Set<string>();
     let parentId = worktree.branchGroupingParentWorktreeId;
@@ -55,12 +48,6 @@ export function orderWorktreesForSidebar<T extends GroupableWorktree>(
     }
     return false;
   };
-  // Desktop groups every descendant under its TOP-MOST ancestor, keeping the
-  // descendants in their own order (a grandchild does not jump ahead of its
-  // parent's later sibling); this mirrors the legacy `computeWorktreeGroups`
-  // attachment-root buckets rather than a depth-first walk. Hosts insert new
-  // worktrees at the top of the manual order, so each bucket is then stably
-  // sorted by depth: a parent always renders above its descendants.
   const rootAndDepthOf = (
     worktree: T,
   ): { root: string; depth: number } | null => {
@@ -130,11 +117,6 @@ const WORKSPACE_COLORS = [
 const TEMPORARY_WORKSPACE_COLOR = '#8A8F98';
 const HEX_COLOR_PATTERN = /^#[0-9a-f]{6}$/i;
 
-/**
- * The colour a project's badge paints with: its stored colour, else one
- * derived from its id, so every surface that shows the project's badge (the
- * sidebar header, a worktree top bar) agrees on it.
- */
 export function workspaceColor(
   workspace: Pick<SidebarWorkspace, 'localId' | 'color' | 'temporary'>,
 ): string {
@@ -151,12 +133,6 @@ export function workspaceColor(
   );
 }
 
-/**
- * The workspace's CLASSIFICATION, for the kind badge. Follows `type` and
- * nothing else — a cloud workspace is repoless and so reports `'cowork'`, with
- * no `backend` special-case (REG-2819). Placement is a separate axis; see
- * `workspaceLayout`.
- */
 export function workspaceKind(workspace: SidebarWorkspace): WorkspaceKind {
   if (workspace.type === 'multi-repo') return 'multi-repo';
   if (workspace.type === 'single-repo') return 'single-repo';
@@ -211,7 +187,6 @@ function isMergeReady(status: RepoPrStatus): boolean {
   return (
     status.state === 'open' &&
     !status.hasConflicts &&
-    // A queued PR has nothing left to merge or enqueue.
     !isInMergeQueue(status) &&
     status.reviewStatus === 'approved' &&
     status.checkStatus === 'passing'
@@ -233,9 +208,6 @@ export function derivePrBadgeStatus(
       status.repos.length > 1,
     );
   const checks = openRepos.map((repo) => repo.status.checkStatus);
-  // Preserve the legacy portal contract: the compact check badge only exposes
-  // actionable passing/failing states, while ciStatus retains pending/neutral
-  // for the richer status presentation.
   const effectiveCheckStatus: WorktreePrBadgeCheckStatus = checks.includes(
     'failing',
   )
@@ -266,8 +238,6 @@ export function derivePrBadgeStatus(
       ciStatus: aggregateCheckStatus(checks),
       unresolvedCommentCount,
       hasConflicts,
-      // The row reads "in merge queue" only when every open PR is queued.
-      // Position and phase are per-PR, so the summary never carries them.
       ...(openRepos.every((repo) => isInMergeQueue(repo.status))
         ? { inMergeQueue: true }
         : {}),

@@ -52,10 +52,6 @@ export const PENDING_ACTION_DECISION_SOURCES = [
 export type PendingActionDecisionSource =
   (typeof PENDING_ACTION_DECISION_SOURCES)[number];
 
-/**
- * The only shape `AgentConnectionEvent.details` may take. No prompts,
- * arguments, paths, credentials, OAuth state or free-form error text.
- */
 export type AgentConnectionAuditDetails = {
   userId: string;
   actorUserId?: string;
@@ -67,7 +63,6 @@ export type AgentConnectionAuditDetails = {
   durationMs?: number;
   requestId?: string;
   protocolVersion?: McpProtocolVersion;
-  /** How a call's connected host was reached; absent without one. */
   route?: McpCallRoute;
   coarseIp?: string;
   accessWidened?: boolean;
@@ -106,7 +101,6 @@ const DETAIL_KEYS = new Set([
   'outcomeCode',
 ]);
 
-/** Present on, and only on, `MCP_CALL_COMPLETED`. */
 const CALL_ONLY_KEYS = [
   'toolGroup',
   'access',
@@ -334,10 +328,6 @@ function validatePendingActionFields(
   }
 }
 
-/**
- * Every rule `AgentConnectionAuditDetails` carries, for one event type.
- * Returns the problems found; an empty list means the details may be stored.
- */
 export function validateAuditDetails(
   eventType: AgentConnectionEventType,
   details: AgentConnectionAuditDetails,
@@ -411,11 +401,6 @@ export type RecordConnectionEventInput = {
   details: AgentConnectionAuditDetails;
 };
 
-/**
- * Insert one bounded audit event in the caller's transaction. Invalid input is
- * a programming error, so it throws `AuditDetailsError` rather than storing a
- * malformed or oversized row.
- */
 export async function recordConnectionEvent(
   tx: OAuthDb,
   input: RecordConnectionEventInput,
@@ -441,7 +426,6 @@ export async function recordConnectionEvent(
   });
 }
 
-/** Details for a non-call event: the subject snapshots plus an outcome. */
 export function lifecycleAuditDetails(
   subject: AuditSubject,
   outcomeCode: AuditOutcomeCode = 'ok',
@@ -484,11 +468,6 @@ function expandIpv6(address: string): number[] | null {
     : null;
 }
 
-/**
- * The coarse network recorded for an address: IPv4 `/24`, IPv6 `/48`
- * (IPv4-mapped IPv6 is treated as IPv4). Null when `ip` is not an address.
- * The raw address itself is never stored.
- */
 export function coarseNetworkForIp(ip: string): string | null {
   const version = isIP(ip);
   if (version === 4) {
@@ -511,7 +490,6 @@ export function coarseNetworkForIp(ip: string): string | null {
   return `${kept.map((hextet) => hextet.toString(16)).join(':')}::/48`;
 }
 
-/** Whether `value` is exactly a network `coarseNetworkForIp` would produce. */
 export function isCoarseNetwork(value: string): boolean {
   const slash = value.lastIndexOf('/');
   if (slash < 0) return false;

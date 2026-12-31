@@ -41,8 +41,6 @@ async function handle(request: Request): Promise<Response> {
       return Response.json(await removePersonalCatalog(auth.user));
     const body = await parseJsonBody(request, { maxBytes: 256 * 1024 });
     if (!body.ok) return body.response;
-    // Duplicate Personal projects merge only inside the memory sync rollout,
-    // which gates project identity (CAN-5189).
     return Response.json(
       await registerPersonalCatalog(auth.user, body.body, {
         mergeDuplicates: await isMemorySyncEnabledForApiUser(auth.user),

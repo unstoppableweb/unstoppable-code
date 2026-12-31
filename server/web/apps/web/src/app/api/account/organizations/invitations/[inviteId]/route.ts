@@ -15,8 +15,6 @@ interface RouteContext {
   params: Promise<{ inviteId: string }>;
 }
 
-// Accept or decline a pending team invitation. A single PATCH carries the
-// action so the invitee surface has one endpoint to drive both buttons.
 export const PATCH = accountRoute(
   'organizations/invitations/[inviteId]',
   async (request: Request, { params }: RouteContext): Promise<Response> => {
@@ -38,10 +36,6 @@ export const PATCH = accountRoute(
 
     try {
       if (action === 'accept') {
-        // `acceptIncomingInvite` validates the invitation, the email binding
-        // and the organization in its own claim transaction. Joining no longer
-        // depends on a paid plan, and a seat reservation left on an older
-        // invitation is ignored.
         await acceptIncomingInvite(authResult.user, inviteId);
       } else {
         await declineIncomingInvite(authResult.user, inviteId);
@@ -51,8 +45,6 @@ export const PATCH = accountRoute(
       if (error instanceof InviteServiceError) {
         return jsonError(error.status, error.message);
       }
-      // Keeps structured `TeamServiceError` details; anything else is rethrown
-      // for a 500, exactly as before.
       return teamErrorResponse(error);
     }
   },

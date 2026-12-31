@@ -19,7 +19,6 @@ interface RouteContext {
   params: Promise<{ connectionId: string }>;
 }
 
-/** One JSON-RPC message on the connection, answered in the response body. */
 export const POST = cloudRoute(
   'core/connections/[connectionId]',
   async (request: Request, context: RouteContext): Promise<Response> => {
@@ -38,7 +37,6 @@ export const POST = cloudRoute(
     } catch (error) {
       if (error instanceof RequestBodyTooLargeError)
         return jsonError(413, 'message is too large');
-      // An unreadable or malformed body is served as an invalid message.
     }
     const reply = await serveWebCoreMessage(
       session,
@@ -56,7 +54,6 @@ export const POST = cloudRoute(
   },
 );
 
-/** Closes the connection; its lease ends with it. */
 export const DELETE = cloudRoute(
   'core/connections/[connectionId]',
   async (request: Request, context: RouteContext): Promise<Response> => {

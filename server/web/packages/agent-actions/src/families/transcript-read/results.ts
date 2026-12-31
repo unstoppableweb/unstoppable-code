@@ -26,7 +26,6 @@ const structuralPathFields: ReadonlySet<string> = new Set([
   'attachmentPromptContexts',
   'transcriptPath',
 ]);
-/** Result keys holding persisted rows, block entries or a stored body. */
 const persistedKeys: Readonly<
   Record<TranscriptReadActionType, ReadonlySet<string>>
 > = {
@@ -35,12 +34,6 @@ const persistedKeys: Readonly<
   'chat.transcript.blocks.page': new Set(['entries']),
 };
 
-/**
- * Persisted rows carry user and model text in many fields (prompts, display
- * inputs, agent paths), so their strings pass verbatim and only the
- * protocol's structural path metadata is rejected there. Strings outside
- * the persisted keys stay subject to the strict host-path check.
- */
 function leaksPath(value: AgentJson, persisted: boolean): boolean {
   if (Array.isArray(value))
     return value.some((item) => leaksPath(item, persisted));
@@ -53,7 +46,6 @@ function leaksPath(value: AgentJson, persisted: boolean): boolean {
   );
 }
 
-/** Only the human viewing the original transcript may follow a challenge. */
 function redactVerificationLinks(value: AgentJson): void {
   if (value === null || typeof value !== 'object') return;
   if (
@@ -66,18 +58,11 @@ function redactVerificationLinks(value: AgentJson): void {
   for (const child of Object.values(value)) redactVerificationLinks(child);
 }
 
-/**
- * Preserve sanctioned persisted strings, including unpaired code units. Check
- * original JSON, not a stripping DTO parse, so unexpected structural metadata
- * cannot disappear before the portability guard. Never clip rows or cursors.
- */
 export function transcriptReadResult(
   call: AgentActionCall<unknown>,
   type: TranscriptReadActionType,
   result: ReadResult,
 ): AgentActionResponse {
-  // Optional protocol keys may hold undefined (a final page's cursor); drop
-  // them as the reply's JSON would. The round trip keeps unpaired code units.
   let encoded: unknown;
   try {
     encoded = JSON.parse(JSON.stringify(result));
@@ -109,15 +94,12 @@ export function transcriptReadResult(
       'The transcript read returned nonportable metadata or an invalid result.',
     );
   }
-  // This validated JSON copy belongs to the reply, not the owner's transcript.
   redactVerificationLinks(root);
   const response: AgentActionResponse = {
     requestId: call.toolUseId ?? '',
     ok: true,
     result: root,
   };
-  // The shared engine pretty-prints the reply. Also bound the JSON text-tool
-  // envelope (including double escaping), not only compact protocol JSON.
   const serialized = JSON.stringify(response, null, 2);
   const wrapper = JSON.stringify({
     content: [{ type: 'text', text: serialized }],

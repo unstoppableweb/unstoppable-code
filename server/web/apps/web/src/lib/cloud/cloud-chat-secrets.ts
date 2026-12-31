@@ -1,11 +1,3 @@
-/**
- * Agent secret requests in cloud chats (agent-secret-requests, unit U5): a
- * person's answer to the agent's `RequestSecrets` call, and the chat's
- * secret list and revoke for its Secrets chip. Agentic Core stores the
- * values encrypted for the chat's session; they pass through here once, on
- * the way in, and are never logged, kept or returned. Callers authorize the
- * person first: a signed-in member who may send in the chat.
- */
 import 'server-only';
 import type { CurrentAccountUser } from '@/lib/account/auth-gate-service';
 import { CoreApiError, getCoreFacade } from '@/lib/agentic-core/core-facade';
@@ -31,13 +23,6 @@ type ChatSession = Pick<
   'chatId' | 'accountId' | 'coreAgentSessionId'
 >;
 
-/**
- * Who may answer a chat's secret requests and manage its secrets: a
- * signed-in person who may send in the chat (`PROMPT`). A guest may answer
- * questions but never provide secrets.
- * `not-found` hides a chat the person can't send in, as the question routes
- * do.
- */
 export type CloudSecretAccess =
   | { readonly kind: 'allowed'; readonly chat: CloudChatAccess['chat'] }
   | { readonly kind: 'not-found' }
@@ -55,12 +40,6 @@ export async function resolveCloudSecretAccess(
   return { kind: 'allowed', chat: access.chat };
 }
 
-/**
- * Whether a send by `actor` announces `secret_requests` to Agentic Core, so
- * the agent may ask for secrets in that turn: a signed-in person whose
- * client announced it (`announcesSecretRequests`). A guest, an agent's or a
- * server's send never does: none of them could answer.
- */
 export async function senderAnswersSecretRequests(
   actor:
     | {
@@ -76,10 +55,8 @@ export async function senderAnswersSecretRequests(
 
 export interface CloudSecretSubmission {
   readonly interactionId: string;
-  /** Core's idempotency key; a retry sends the same one. */
   readonly submissionId: string;
   readonly action: 'provide' | 'decline';
-  /** Provide only: the entered values by name. */
   readonly values?: Readonly<Record<string, string>>;
 }
 
@@ -97,12 +74,10 @@ export type CloudSecretSubmitResult =
   | { readonly kind: 'already-resolved' }
   | {
       readonly kind: 'invalid';
-      /** The refused field (`values.NAME`, `action`) and Core's reason code. */
       readonly field: string;
       readonly reason: string;
     };
 
-/** Whether `error` is Core's answer with this status and code. */
 function isCoreError(error: unknown, status: number, code?: string): boolean {
   return (
     error instanceof CoreApiError &&
@@ -111,7 +86,6 @@ function isCoreError(error: unknown, status: number, code?: string): boolean {
   );
 }
 
-/** Core's error body `metadata`, where its `SECRET_REQUEST_INVALID` details live. */
 function metadataOf(error: CoreApiError): unknown {
   const body = error.body;
   return typeof body === 'object' && body !== null && 'metadata' in body
@@ -119,12 +93,6 @@ function metadataOf(error: CoreApiError): unknown {
     : undefined;
 }
 
-/**
- * Answers the chat session's secret request as `personUserId`. Core settles
- * it once, storing the values and resuming the agent in one transaction; a
- * retry with the same `submissionId` replays the first answer. A request of
- * another session is `not-found`.
- */
 export async function submitCloudChatSecrets(
   chat: ChatSession,
   submission: CloudSecretSubmission,
@@ -163,7 +131,6 @@ export async function submitCloudChatSecrets(
     }
     throw error;
   }
-  // Identifiers, the decision and counts only: never a value or its length.
   logger.info('cloud chat secret request answered', {
     chatId: chat.chatId,
     interactionId: result.interactionId,
@@ -180,7 +147,6 @@ export async function submitCloudChatSecrets(
   };
 }
 
-/** The chat session's usable secrets; none before it has a session. */
 export async function listCloudChatSecrets(
   chat: ChatSession,
 ): Promise<CoreSessionSecret[]> {
@@ -191,7 +157,6 @@ export async function listCloudChatSecrets(
   );
 }
 
-/** Revokes one of the chat session's secrets; false for a name it never held. */
 export async function revokeCloudChatSecret(
   chat: ChatSession,
   name: string,
@@ -204,7 +169,6 @@ export async function revokeCloudChatSecret(
       name,
     );
   } catch (error) {
-    // SECRET_NOT_FOUND, or a session Core no longer has.
     if (isCoreError(error, 404)) return false;
     throw error;
   }

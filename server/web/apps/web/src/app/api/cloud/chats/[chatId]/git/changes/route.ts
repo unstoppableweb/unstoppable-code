@@ -11,11 +11,6 @@ interface RouteContext {
   params: Promise<{ chatId: string }>;
 }
 
-/**
- * The changed files of a chat's repository worktree for one scope
- * (REG-3024): every repository, or the one named by `repoId`. Read-only and
- * never waking; absent while this deployment does not offer Cloud Git.
- */
 export const GET = cloudRoute(
   'chats/[chatId]/git/changes',
   async (request: Request, context: RouteContext) => {

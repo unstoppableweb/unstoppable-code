@@ -7,15 +7,6 @@ interface AccountInvoicePageProps {
   params: Promise<{ invoiceId: string }>;
 }
 
-/**
- * `/account/billing/invoices/[invoiceId]` — the shareable personal invoice
- * document for one billing period. Thin server component: resolves via
- * {@link loadAccountInvoicePageData}, then renders the shared invoice page
- * (the same `InvoiceDetailPage` the org route renders) with the loaded DTO.
- *
- * The layout's `AccountPageHeader` prefix-matches `/account/billing`, so the
- * page is still titled Billing here and the rail keeps Billing current.
- */
 export default async function AccountInvoicePage({
   params,
 }: AccountInvoicePageProps): Promise<JSX.Element> {
@@ -32,8 +23,6 @@ export default async function AccountInvoicePage({
     notFound();
   }
 
-  // `account/layout.tsx` already renders the page `h1`; the shared page uses
-  // an `h2` and returns to `/account/billing`.
   return (
     <SharedAccountInvoicePage
       route={{ scope: 'account', page: 'billing', invoiceId }}

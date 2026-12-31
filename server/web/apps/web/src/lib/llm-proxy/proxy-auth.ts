@@ -1,7 +1,26 @@
-import type { User, UserApiKey } from '../../../generated/client';
+import type {
+  OrganizationUser,
+  User,
+  UserApiKey,
+} from '../../../generated/client';
 import { prisma } from '@/lib/prisma';
+import { executeWithPrismaReadRetry } from '@/lib/prisma-resilience';
 
-type ProxyAuthKey = Pick<
+interface CallerMembership {
+  organizationId: number;
+  role: OrganizationUser['role'];
+  organization: {
+    externalId: string;
+    personalOwnerUserId: number | null;
+    deletedAt: string | null;
+  };
+}
+
+interface ScopedCallerMembership extends Omit<CallerMembership, 'role'> {
+  role?: never;
+}
+
+type CallerKey<Membership> = Pick<
   UserApiKey,
   | 'id'
   | 'source'
@@ -25,10 +44,7 @@ type ProxyAuthKey = Pick<
     | 'isAnonymous'
     | 'isServiceAccount'
   > & {
-    organizationUsers: {
-      organizationId: number;
-      organization: { externalId: string; personalOwnerUserId?: number | null };
-    }[];
+    organizationUsers: Membership[];
     organizationTeamUsers: {
       organizationTeamId: number;
       organizationTeam: {
@@ -40,10 +56,10 @@ type ProxyAuthKey = Pick<
   };
 };
 
-export async function loadProxyAuthKey(
+async function queryCallerKey(
   tokenHash: string,
-): Promise<ProxyAuthKey | null> {
-  const rows = await prisma.$queryRaw<ProxyAuthKey[]>`
+): Promise<CallerKey<CallerMembership> | null> {
+  const rows = await prisma.$queryRaw<CallerKey<CallerMembership>[]>`
     SELECT k.id, k.source, k.token_hash AS "tokenHash", k.scope,
       k.expires_at AS "expiresAt", k.last_used_at AS "lastUsedAt",
       k.core_session_id AS "coreSessionId",
@@ -55,11 +71,14 @@ export async function loadProxyAuthKey(
         'isAnonymous', u.is_anonymous, 'isServiceAccount', u.is_service_account,
         'organizationUsers', COALESCE((
           SELECT jsonb_agg(jsonb_build_object(
-            'organizationId', m.organization_id,
-            'organization', jsonb_build_object('externalId', o.external_id, 'personalOwnerUserId', o.personal_owner_user_id)
+            'organizationId', m.organization_id, 'role', m.role,
+            'organization', jsonb_build_object(
+              'externalId', o.external_id, 'personalOwnerUserId', o.personal_owner_user_id,
+              'deletedAt', o.deleted_at
+            )
           ) ORDER BY m.organization_id)
           FROM organization_users m JOIN organizations o ON o.id = m.organization_id
-          WHERE m.user_id = u.id AND o.deleted_at IS NULL
+          WHERE m.user_id = u.id
         ), '[]'::jsonb),
         'organizationTeamUsers', COALESCE((
           SELECT jsonb_agg(jsonb_build_object(
@@ -76,4 +95,34 @@ export async function loadProxyAuthKey(
     WHERE k.token_hash = ${tokenHash}
   `;
   return rows[0] ?? null;
+}
+
+export function loadApiKeyCaller(
+  tokenHash: string,
+): Promise<CallerKey<CallerMembership> | null> {
+  return executeWithPrismaReadRetry({
+    operation: 'findUnique',
+    args: tokenHash,
+    query: () => queryCallerKey(tokenHash),
+    inInteractiveTransaction: false,
+  });
+}
+
+export async function loadProxyAuthKey(
+  tokenHash: string,
+): Promise<CallerKey<ScopedCallerMembership> | null> {
+  const key = await queryCallerKey(tokenHash);
+  if (!key) return null;
+  return {
+    ...key,
+    user: {
+      ...key.user,
+      organizationUsers: key.user.organizationUsers
+        .filter(({ organization }) => organization.deletedAt === null)
+        .map(({ organizationId, organization }) => ({
+          organizationId,
+          organization,
+        })),
+    },
+  };
 }

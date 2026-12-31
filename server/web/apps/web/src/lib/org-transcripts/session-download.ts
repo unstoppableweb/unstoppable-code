@@ -36,12 +36,6 @@ export const SESSION_DOWNLOAD_CONTENT_TYPES: Record<
   jsonl: 'application/x-ndjson',
 };
 
-/**
- * Renders a whole session for download. Sessions over 50 MiB (by the size
- * estimate) are refused with `too_large` ("Use Export"). The file is rendered
- * fully and `SESSION_DOWNLOADED` recorded before the caller sends a byte, so a
- * storage error is a clean refusal and never a partial file.
- */
 export async function renderOrgTranscriptSessionDownload(
   access: OrgTranscriptAccess,
   sessionId: string,

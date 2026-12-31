@@ -1,20 +1,3 @@
-// ---------------------------------------------------------------------------
-// Merge a cloud worktree's pull request and align the worktree's base with
-// it (REG-3025). Server-only.
-//
-// Merge reads the PR afresh and refuses (`stale-state`) unless it is still
-// the open, same-repository PR with the number, base, head branch and head
-// SHA the user saw; then it requires the shared merge readiness and merges
-// with GitHub's own `sha` guard, so a head that moves in between is GitHub's
-// 409, never a merge of something the user did not see. A lost answer is
-// reconciled by reading the PR again. A 405 names a merge queue when the
-// base branch's rules require one: enqueueing is not supported here yet.
-//
-// Align base is desktop's "Align base branch with PR?": the worktree's
-// tracked base adopts the PR's, so later creates and diffs compare against the
-// same base. The PR is never retargeted and nothing is rebased.
-// ---------------------------------------------------------------------------
-
 import { GitHubApiError } from '@/lib/github/app-client';
 import {
   openGitHubUserClient,
@@ -56,13 +39,7 @@ export interface CloudPullRequestMergeExpectation {
   readonly expectedBaseBranch: string;
   readonly expectedHeadBranch: string;
   readonly expectedHeadSha: string;
-  /** Epoch ms; past it, nothing is merged (the web core's deadline). */
   readonly deadlineAt?: number;
-  /**
-   * The method the caller asked for (web core): merged with exactly it, and
-   * refused when it is no longer the repository's preferred one. Absent, the
-   * preferred method is used, as the panel does.
-   */
   readonly method?: GitHubMergeMethod;
 }
 
@@ -71,17 +48,14 @@ export interface CloudPullRequestMergeDeps {
   readonly refresh: (
     target: CloudPullRequestTarget,
   ) => Promise<CloudPullRequestView>;
-  /** Fetches remote refs through Core, following a running operation on retry. */
   readonly fetchBase: (
     target: CloudPullRequestTarget,
     input: CloudGitFetchInput,
   ) => Promise<CloudGitFetchResult>;
-  /** Verifies the fetched base supports the committed comparison, without waking. */
   readonly readBase: (
     target: CloudPullRequestTarget,
     baseBranch: string,
   ) => Promise<void>;
-  /** Records the worktree's new tracked base branch. */
   readonly updateWorktreeBase: (
     target: CloudPullRequestTarget,
     baseBranch: string,
@@ -95,7 +69,6 @@ function refOf(target: CloudPullRequestTarget): {
   return { owner: target.repository.owner, repo: target.repository.name };
 }
 
-/** The open same-repository PR `number`, or `stale-state`. */
 async function openPull(
   target: CloudPullRequestTarget,
   client: GitHubUserClient,
@@ -113,10 +86,6 @@ async function openPull(
   return pull;
 }
 
-/**
- * A repeated merge (a retry after a lost answer, a second tab): the PR
- * already merged at exactly the head the user saw counts as done.
- */
 async function alreadyMerged(
   target: CloudPullRequestTarget,
   client: GitHubUserClient,
@@ -230,17 +199,9 @@ export async function mergeCloudPullRequest(
   } catch (error) {
     throw toCloudPullRequestGitHubError(error);
   }
-  // The merge landed: a view that cannot be read now is filled in by the
-  // next refresh, never reported as a failed merge.
   return deps.refresh(target).catch((): null => null);
 }
 
-/**
- * Desktop's "Align base branch with PR?" (REG-3025): the worktree adopts the
- * base its PR targets. Only the worktree's tracked base changes; the PR is
- * never retargeted and nothing is rebased. Refuses when the PR or its base
- * moved since the user saw them.
- */
 export interface CloudBaseAlignmentInput extends CloudGitFetchInput {
   readonly expectedPrNumber: number;
   readonly baseBranch: string;
@@ -277,7 +238,6 @@ export async function alignCloudWorktreeBase(
   };
 }
 
-/** The open same-repository PR `expectedPrNumber` targets `baseBranch`. */
 async function verifyAlignedPull(
   target: CloudPullRequestTarget,
   input: CloudBaseAdoption,
@@ -298,26 +258,16 @@ export type CloudBaseAdoption = Pick<
   CloudBaseAlignmentInput,
   'expectedPrNumber' | 'baseBranch'
 > & {
-  /** Epoch ms; past it, nothing is recorded (the web core's deadline). */
   readonly deadlineAt?: number;
 };
 
-/**
- * Align base after its fetch settled (the web core's
- * `core.pullRequest.alignBase`, whose caller fetched first): checks the PR
- * again, then records the base and answers the refreshed view, null when
- * that read failed. Refuses `stale-state` when the PR or its base moved.
- */
 export async function adoptCloudWorktreeBase(
   target: CloudPullRequestTarget,
   input: CloudBaseAdoption,
   deps: CloudPullRequestMergeDeps = defaultCloudPullRequestMergeDeps(),
 ): Promise<CloudPullRequestView | null> {
-  // Fetch may have outlived the PR snapshot. A moved/deleted base must leave
-  // the prior tracked base intact, rather than turn drift into a broken diff.
   await verifyAlignedPull(target, input, deps);
   await deps.readBase(target, input.baseBranch);
-  // The reads can outlast the caller's deadline: write nothing past it.
   refuseCloudPastDeadline(input.deadlineAt, Date.now());
   await deps.updateWorktreeBase(target, input.baseBranch);
   return deps

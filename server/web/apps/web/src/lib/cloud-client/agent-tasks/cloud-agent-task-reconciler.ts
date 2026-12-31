@@ -1,20 +1,3 @@
-/**
- * Reconciliation of cloud background tasks against Core (CAN-5279), the
- * cloud counterpart of desktop's stale-Running fix (#6223). Stream updates
- * can be missed: a stream that was down when a task settled, a legacy stream
- * closed after its turn, a tab asleep in the background. While the browser
- * shows a chat's background task as live it re-reads Core's live list for
- * that chat on reconnect, when the page becomes visible or focused, and on a
- * slow timer, then reads the rows of tasks Core no longer lists as live, so
- * nothing reads Running after its task settled.
- *
- * The reads use the chat's task list route (`GET /api/cloud/chats/:chatId/
- * agent-tasks`, CAN-5206), or `core.chat.agentTask.list` on the web core
- * connection `useCloudWorkspaces` starts it with (CAN-6107). Rows go to the task store (drawer, Activity,
- * spinners) and to every sink a transport registered for the chat (its fold:
- * agent cards and Subagents). A chat whose server cannot list tasks is left
- * alone for a while.
- */
 import { isLiveBackgroundTask } from '@/lib/cloud/cloud-background-tasks';
 import type { CloudAgentTask } from '@/lib/cloud/core-wire';
 import {
@@ -34,12 +17,6 @@ export interface CloudAgentTaskListQuery {
   readonly taskIds?: readonly string[];
 }
 
-/**
- * A chat's tasks matching `query` from CAN-5206's task list route, or null
- * when the chat cannot list them (agent tasks off, a Core without the list,
- * or a chat the server no longer finds). Other failures throw and are retried
- * on the next cycle.
- */
 export async function readChatTasksForReconcile(
   chatId: string,
   query: CloudAgentTaskListQuery,
@@ -65,22 +42,15 @@ export type CloudAgentTaskReconcileReason = 'reconnect' | 'visible' | 'timer';
 export type CloudAgentTaskSink = (tasks: readonly CloudAgentTask[]) => void;
 
 export interface CloudAgentTaskReconciler {
-  /** Re-reads the chat's tasks soon, if it shows live background work. */
   readonly request: (
     chatId: string,
     reason: CloudAgentTaskReconcileReason,
   ) => void;
-  /** Receives every reconciled row of the chat; returns its removal. */
   readonly registerSink: (
     chatId: string,
     sink: CloudAgentTaskSink,
   ) => () => void;
-  /**
-   * Starts the timer and page listeners; returns their removal. Reads go
-   * over the web core while `webCore` answers a connection (CAN-6107).
-   */
   readonly start: (webCore?: () => WebCoreConnection | null) => () => void;
-  /** Forgets in-flight reads and unavailable chats (account change). */
   readonly reset: () => void;
 }
 
@@ -92,15 +62,12 @@ export interface CloudAgentTaskReconcilerOptions {
     webCore: WebCoreConnection | null,
   ) => Promise<readonly CloudAgentTask[] | null>;
   readonly intervalMs?: number;
-  /** A chat is read at most once in this window, whatever asks. */
   readonly minSpacingMs?: number;
-  /** How long a chat whose server cannot list tasks is left alone. */
   readonly unavailableMs?: number;
   readonly now?: () => number;
   readonly page?: ReconcilerPage;
 }
 
-/** The page signals reconciliation listens to; absent outside a browser. */
 export interface ReconcilerPage {
   readonly isVisible: () => boolean;
   readonly onVisible: (listener: () => void) => () => void;
@@ -254,6 +221,5 @@ export function createCloudAgentTaskReconciler(
   return reconciler;
 }
 
-/** The page's one reconciler, over the page's task store. */
 export const cloudAgentTaskReconciler: CloudAgentTaskReconciler =
   createCloudAgentTaskReconciler();

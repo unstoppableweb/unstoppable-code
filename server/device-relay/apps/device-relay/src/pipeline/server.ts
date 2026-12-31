@@ -32,59 +32,37 @@ export const PIPELINE_RELAY_HEALTH_PATH = '/healthz';
 
 const DEFAULT_MAX_CONNECTIONS = 2_048;
 const DEFAULT_SOCKET_HIGH_WATER_BYTES = 16 * 1024 * 1024;
-/** Bytes queued to every leg together before senders stop being read. */
 const DEFAULT_MAX_QUEUED_BYTES = 256 * 1024 * 1024;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000;
 const DEFAULT_MAX_MISSED_PONGS = 2;
 const DEFAULT_STALL_TIMEOUT_MS = 30_000;
 const DEFAULT_SHUTDOWN_GRACE_MS = 5_000;
-/**
- * Bytes a paused leg may hold: what `ws` can still decode from its current
- * read chunk after the pause, which is at most one whole message plus the
- * rest of the chunk. More than that is a flood.
- */
 const HELD_CHUNK_ALLOWANCE_BYTES = 1024 * 1024;
-/** What one held message costs beyond its bytes. */
 const HELD_MESSAGE_OVERHEAD_BYTES = 64;
 const DEFAULT_CLOSE_GRACE_MS = 1_000;
-/**
- * Legs one delegation may hold open at once, closing ones included: its two
- * live legs, and room for replacements still finishing their close.
- */
 const DEFAULT_MAX_LEGS_PER_DELEGATION = 8;
 const EMPTY = Buffer.alloc(0);
 
 export interface PipelineRelayServerOptions {
-  /** TCP port; `0` binds an ephemeral port (see `PipelineRelayServer.port`). */
   port: number;
   host?: string;
-  /** HMAC secret shared with the web core that signs relay tokens. */
   tokenSecret: string;
   logger: Logger;
-  /** Clock for token expiry. */
   now?: () => number;
-  /** Legs open at once, runners and cores together. */
   maxConnections?: number;
-  /** Largest message forwarded; defaults to the protocol's limit. */
   maxMessageBytes?: number;
-  /** Bytes queued to one leg before its peer stops being read. */
   socketHighWaterBytes?: number;
-  /** Bytes queued to every leg together before senders stop being read. */
   maxQueuedBytes?: number;
   heartbeatIntervalMs?: number;
   maxMissedPongs?: number;
-  /** How long a leg may hold queued bytes without draining any. */
   stallTimeoutMs?: number;
-  /** How long a leg the relay closes has to finish its close handshake. */
   closeGraceMs?: number;
-  /** Legs one delegation may hold open at once, closing ones included. */
   maxLegsPerDelegation?: number;
   shutdownGraceMs?: number;
 }
 
 export interface PipelineRelayServer {
   readonly port: number;
-  /** Bytes queued for sending, all legs together. */
   queuedBytes(): number;
   close(): Promise<void>;
 }
@@ -94,38 +72,23 @@ type Role = PipelineRelayTokenClaims['role'];
 interface Leg {
   readonly socket: WebSocket;
   readonly claims: PipelineRelayTokenClaims;
-  /** A runner leg's attachment, which the core accepts or refuses. */
   readonly attachmentId: string;
-  /**
-   * The latest notice for a core leg whose queue was over its mark, sent
-   * once it drains: only the latest attachment state matters.
-   */
   pendingNotice: PipelineRelayAttached | PipelineRelayDetached | null;
   queuedBytes: number;
   lastDrainAt: number;
-  /** Peers paused until this leg drains. */
   readonly waiting: Set<Leg>;
-  /** What this leg is paused for: its peer's queue, or the relay's total. */
   blockedBy: Leg | 'relay' | null;
-  /** Messages decoded after this leg was paused, processed when it resumes. */
   readonly held: Buffer[];
   heldBytes: number;
-  /** Ends a close handshake the peer does not finish. */
   closeTimer: NodeJS.Timeout | null;
   unansweredPings: number;
   closing: boolean;
-  /** Its queued bytes were released from the relay total. */
   released: boolean;
 }
 
-/**
- * One delegation's two legs. A runner and a core pair at the same epoch, and
- * exchange messages only once the core accepted the runner's attachment.
- */
 interface Route {
   runner: Leg | null;
   core: Leg | null;
-  /** The runner leg the current core leg accepted. */
   accepted: Leg | null;
 }
 
@@ -177,26 +140,6 @@ function listen(server: Server, port: number, host: string): Promise<number> {
   });
 }
 
-/**
- * The pipeline relay (CAN-6170): pairs a cloud runner incarnation and the
- * web core pod that owns its delegation, and forwards each text message
- * between them unchanged. It stores nothing: the runner keeps what the web
- * core missed (CAN-6161's event journal).
- *
- * - Both legs authenticate before the upgrade, with a token whose claims
- *   name the delegation and lease epoch; the path names the role.
- * - One leg per role per delegation. A leg of a newer epoch supersedes the
- *   other role's older leg and either role's older one; a leg older than
- *   what the delegation holds is refused. The same epoch again replaces,
- *   except a runner the core accepted, which only the core can end.
- * - The relay is payload-blind (ADR 31): every forwarded message is a
- *   session frame the two ends encrypt and authenticate with a key the relay
- *   never has. It reads only a message's shape: it refuses anything that is
- *   not a session frame, and a runner message posing as its own. It tells
- *   the core leg which runner credential attached, and forwards nothing
- *   either way until the core accepted that attachment.
- * - A leg whose peer stops draining is paused; one that stalls is closed.
- */
 export async function createPipelineRelayServer(
   options: PipelineRelayServerOptions,
 ): Promise<PipelineRelayServer> {
@@ -211,7 +154,6 @@ export async function createPipelineRelayServer(
   const lowWater = Math.floor(highWater / 2);
   const maxQueued = options.maxQueuedBytes ?? DEFAULT_MAX_QUEUED_BYTES;
   const relayLowWater = Math.floor(maxQueued / 2);
-  /** Senders paused until the relay's total drains. */
   const relayWaiting = new Set<Leg>();
   const maxMissedPongs = options.maxMissedPongs ?? DEFAULT_MAX_MISSED_PONGS;
   const stallTimeoutMs = options.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
@@ -220,7 +162,6 @@ export async function createPipelineRelayServer(
   const maxLegsPerDelegation =
     options.maxLegsPerDelegation ?? DEFAULT_MAX_LEGS_PER_DELEGATION;
   const maxHeldBytes = maxMessageBytes + HELD_CHUNK_ALLOWANCE_BYTES;
-  /** Open sockets per delegation, from the upgrade until they close. */
   const delegationSockets = new Map<string, number>();
   const releaseDelegationSocket = (delegationId: string): void => {
     const count = (delegationSockets.get(delegationId) ?? 1) - 1;
@@ -252,10 +193,6 @@ export async function createPipelineRelayServer(
       : null;
   };
 
-  // ---------------------------------------------------------------------
-  // Sending and flow control
-  // ---------------------------------------------------------------------
-
   const onDrained = (leg: Leg): void => {
     if (relayWaiting.size > 0 && totalQueued <= relayLowWater)
       for (const source of Array.from(relayWaiting)) resume(source);
@@ -268,10 +205,6 @@ export async function createPipelineRelayServer(
     for (const source of Array.from(leg.waiting)) resume(source);
   };
 
-  /**
-   * The one way the relay sends: counts the bytes until `ws` reports them
-   * flushed. False when the leg is not open.
-   */
   const enqueue = (
     destination: Leg,
     kind: 'text' | 'ping' | 'pong',
@@ -305,10 +238,6 @@ export async function createPipelineRelayServer(
     return true;
   };
 
-  /**
-   * Tells the core leg about its runner. A core over its mark keeps only the
-   * latest notice, so runner churn cannot grow its queue.
-   */
   const notify = (
     core: Leg,
     message: PipelineRelayAttached | PipelineRelayDetached,
@@ -320,7 +249,6 @@ export async function createPipelineRelayServer(
     enqueue(core, 'text', Buffer.from(JSON.stringify(message), 'utf8'));
   };
 
-  /** Stops reading `source` until `blocker` (a leg, or the relay) drains. */
   const pause = (source: Leg, blocker: Leg | 'relay'): void => {
     if (source.closing || source.blockedBy !== null) return;
     source.blockedBy = blocker;
@@ -335,8 +263,6 @@ export async function createPipelineRelayServer(
     if (blocker === 'relay') relayWaiting.delete(source);
     else blocker.waiting.delete(source);
     source.blockedBy = null;
-    // Held messages were for the peer it waited on; one that replaced it
-    // never receives them.
     if (blocker !== 'relay' && peerOf(source) !== blocker) {
       source.held.length = 0;
       source.heldBytes = 0;
@@ -359,14 +285,6 @@ export async function createPipelineRelayServer(
       source.socket.resume();
   }
 
-  // ---------------------------------------------------------------------
-  // Routing
-  // ---------------------------------------------------------------------
-
-  /**
-   * Starts the close handshake, and ends the socket if the peer does not
-   * finish it in time, so closing legs cannot pile up.
-   */
   const close = (leg: Leg, code: CloseCode, reason: string): void => {
     if (leg.closing) return;
     leg.closing = true;
@@ -417,7 +335,6 @@ export async function createPipelineRelayServer(
     if (message !== null) notify(core, message);
   };
 
-  /** Takes `leg` off its route; tells a paired core its runner left. */
   const detach = (leg: Leg): void => {
     const { delegationId, role } = leg.claims;
     const route = routes.get(delegationId);
@@ -448,17 +365,6 @@ export async function createPipelineRelayServer(
       routes.delete(delegationId);
   };
 
-  /**
-   * Whether a new leg may join its route: never below an epoch the route
-   * already holds.
-   */
-  /**
-   * Whether a new leg may join its route: never below an epoch the route
-   * already holds, and never in place of a runner the core accepted at the
-   * same epoch. Only the core decides a runner; a newcomer holding a
-   * revoked but unexpired credential cannot evict the accepted one. A
-   * reconnect waits until the relay drops the old leg (missed pongs).
-   */
   const admits = (claims: PipelineRelayTokenClaims): boolean => {
     const route = routes.get(claims.delegationId);
     if (route === undefined) return true;
@@ -475,7 +381,6 @@ export async function createPipelineRelayServer(
     );
   };
 
-  /** Logs a leg a newcomer displaces: identifiers and epochs, never a payload. */
   const logSuperseded = (
     leg: Leg,
     byLeaseEpoch: number,
@@ -517,7 +422,6 @@ export async function createPipelineRelayServer(
     if (role === 'runner') current.runner = leg;
     else {
       current.core = leg;
-      // A new core leg checks the runner again before anything crosses.
       current.accepted = null;
     }
     logger.info('pipeline relay leg connected', {
@@ -528,10 +432,6 @@ export async function createPipelineRelayServer(
     announceAttached(current);
   };
 
-  // ---------------------------------------------------------------------
-  // Messages
-  // ---------------------------------------------------------------------
-
   const refuseMessage = (leg: Leg, reason: 'invalid' | 'control'): void => {
     logger.warn('pipeline relay refused a message', {
       delegationId: leg.claims.delegationId,
@@ -541,7 +441,6 @@ export async function createPipelineRelayServer(
     close(leg, PIPELINE_RELAY_CLOSE_CODES.invalidMessage, 'invalid message');
   };
 
-  /** The core's answer about its runner's attachment. */
   const answerAttachment = (
     core: Leg,
     answer: 'accept' | 'refuse',
@@ -549,7 +448,6 @@ export async function createPipelineRelayServer(
   ): void => {
     const route = routes.get(core.claims.delegationId);
     const runner = peerOf(core);
-    // An answer about an attachment that is gone changes nothing.
     if (route === undefined || runner === null) return;
     if (runner.attachmentId !== attachmentId) return;
     if (answer === 'accept') {
@@ -563,7 +461,6 @@ export async function createPipelineRelayServer(
     close(runner, PIPELINE_RELAY_CLOSE_CODES.unauthorized, 'refused');
   };
 
-  /** The peer to forward to: paired, and accepted by the core. */
   const acceptedPeerOf = (leg: Leg): Leg | null => {
     const peer = peerOf(leg);
     if (peer === null) return null;
@@ -606,8 +503,6 @@ export async function createPipelineRelayServer(
         return;
       }
     }
-    // Not paired, or not yet accepted: nobody may receive it. The binding
-    // resends or reopens once the core accepted a runner.
     const peer = acceptedPeerOf(leg);
     if (peer === null || !enqueue(peer, 'text', data)) return;
     if (peer.queuedBytes > highWater) pause(leg, peer);
@@ -634,10 +529,6 @@ export async function createPipelineRelayServer(
     leg.held.push(data);
   };
 
-  /**
-   * Answers a peer's ping through the queue (`autoPong` is off), so pongs
-   * count against the leg's limits; a paused or full leg gets none.
-   */
   const handlePing = (leg: Leg, data: Buffer): void => {
     if (
       leg.closing ||
@@ -652,7 +543,6 @@ export async function createPipelineRelayServer(
   const handleClosed = (leg: Leg, code: number): void => {
     leg.closing = true;
     legs.delete(leg);
-    // Its queue is gone with the socket.
     if (!leg.released) {
       leg.released = true;
       totalQueued -= leg.queuedBytes;
@@ -668,7 +558,6 @@ export async function createPipelineRelayServer(
     leg.closeTimer = null;
     releaseDelegationSocket(leg.claims.delegationId);
     for (const source of Array.from(leg.waiting)) resume(source);
-    // Its queue left the total too.
     if (relayWaiting.size > 0 && totalQueued <= relayLowWater)
       for (const source of Array.from(relayWaiting)) resume(source);
     detach(leg);
@@ -676,7 +565,6 @@ export async function createPipelineRelayServer(
       delegationId: leg.claims.delegationId,
       role: leg.claims.role,
       leaseEpoch: leg.claims.leaseEpoch,
-      // Not `code`: the backend logger redacts that key (OAuth codes).
       closeCode: code,
     });
   };
@@ -722,8 +610,6 @@ export async function createPipelineRelayServer(
     socket.on('close', (code) => {
       handleClosed(leg, code);
     });
-    // Checked again now that the upgrade completed: another leg may have
-    // joined the route meanwhile.
     if (!admits(claims)) {
       close(leg, PIPELINE_RELAY_CLOSE_CODES.staleEpoch, 'stale epoch');
       return;
@@ -739,7 +625,6 @@ export async function createPipelineRelayServer(
       request.method === 'GET' &&
       pathnameOf(request.url) === PIPELINE_RELAY_HEALTH_PATH
     ) {
-      // Draining: take the pod out of the load balancer while legs close.
       const status = shuttingDown ? 503 : 200;
       response.writeHead(status, {
         'content-type': 'text/plain; charset=utf-8',
@@ -815,8 +700,6 @@ export async function createPipelineRelayServer(
       rejectUpgrade(socket, '409 Conflict');
       return;
     }
-    // Reserved now; the leg releases it when it closes, or the raw socket
-    // does if the upgrade never completes.
     delegationSockets.set(claims.delegationId, open + 1);
     let handedOver = false;
     socket.once('close', () => {
@@ -836,7 +719,6 @@ export async function createPipelineRelayServer(
         terminate(leg, 'stalled');
         continue;
       }
-      // A leg over its mark, or paused, is judged by draining, not pongs.
       if (leg.queuedBytes > highWater || leg.blockedBy !== null) continue;
       if (leg.unansweredPings >= maxMissedPongs) {
         terminate(leg, 'missed_pongs');

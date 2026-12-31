@@ -1,379 +1,185 @@
-/**
- * The connections an organization holds (CAN-6245). Only its owners and
- * admins list and manage them; a plain member is refused and a stranger is
- * not told the organization exists. The list says which projects use each
- * connection. Removing one takes it out of the organization's defaults and
- * every project (added, switched off and limited) under a new revision, so a
- * deleted connection is never left bound anywhere. Slack uses a personal
- * sign-in. A break here lets a member manage
- * the organization's credentials or leaves a removed connection bound.
- *
- * Archiving a project offers its owners and admins the connections no active
- * project uses any more, and an admin demoted while a reconnect starts never
- * rewrites the organization's connection (CAN-6253).
- */
-jest.mock('server-only', () => ({}));
+import {
+  CAPABILITY_SETUP_ITEM_LIMIT,
+  CORE_INTEGRATION_ORGANIZATION_CONNECTION_INSTRUCTION_DEFINITIONS,
+} from '@canopy/protocol/canopy-core';
+import {
+  connectionsOnlyArchivedProjectUsed,
+  connectOrganizationConnection,
+  disconnectOrganizationConnection,
+  listOrganizationConnections,
+  listOrganizationConnectionTools,
+  listSharedConnectionUses,
+  reconnectOrganizationConnection,
+  removeOrganizationConnection,
+  setOrganizationConnectionProjects,
+} from '../organization-connections';
 
-interface Row {
-  id: number;
-  externalId: string;
-  routeId?: string;
-  ownerOrganizationId: number;
-  serverKey: string;
-  configId: string;
-  displayName: string;
-  label: string | null;
-  identityKind: 'USER' | 'BOT';
-  status: 'CONNECTED' | 'DISCONNECTED' | 'PENDING' | 'REAUTH_REQUIRED';
-  connectedAt: Date | null;
-  clientRegistrationId: number | null;
-  connectedByUser: { name: string } | null;
+type Row = Record<string, unknown>;
+interface Query {
+  readonly where?: Row;
+  readonly take?: number;
+  readonly orderBy?: unknown;
 }
 
-const ORG = { id: 1, externalId: '00000000-0000-4000-8000-0000000000a1' };
+const uuid = (tail: string) =>
+  `00000000-0000-4000-8000-${tail.padStart(12, '0')}`;
+const ORG = uuid('a1');
 const ADMIN = 10;
 const MEMBER = 11;
 const STRANGER = 12;
-const LINEAR = '00000000-0000-4000-8000-0000000000c1';
-const GITHUB = '00000000-0000-4000-8000-0000000000c2';
-const WEB = '00000000-0000-4000-8000-0000000000b1';
-const MOBILE = '00000000-0000-4000-8000-0000000000b2';
+const LINEAR = uuid('c1');
+const GITHUB = uuid('c2');
+const FOREIGN = uuid('c3');
+const RETIRED_SLACK = uuid('c4');
+const NEW = uuid('c9');
+const WEB = uuid('b1');
+const MOBILE = uuid('b2');
+const PRIVATE = uuid('b9');
+const ref = (id: string) => ({ kind: 'connector', id });
 
-const retired: number[] = [];
-const started: unknown[] = [];
-/** The admin's own connections (CAN-6251). */
-const OWN_ROWS = [
-  { serverKey: 'sentry', displayName: 'Sentry', label: null },
-  { serverKey: 'slack', displayName: 'Slack', label: null },
-  { serverKey: 'notion', displayName: 'Notion', label: null },
-  { serverKey: 'notion', displayName: 'Notion', label: 'Second' },
-  { serverKey: 'linear', displayName: 'Linear', label: 'My Linear' },
-];
-const world = {
-  /**
-   * The signing-in admin's role as a write reads and holds it: a demotion
-   * that landed after the first check (CAN-6253).
-   */
+const world: {
+  heldRole: string;
+  onLock: () => void;
+  beforeProjectWrite: (id: unknown) => void;
+  retired: unknown[];
+  started: unknown[];
+  outbound: string[];
+} = {
   heldRole: 'ADMIN',
-  /** A concurrent sign-in that commits while a removal waits on the lock. */
-  onLock: undefined as (() => void) | undefined,
-  beforeProjectWrite: undefined as ((id: number) => void) | undefined,
-  connections: [] as Row[],
-  defaults: { connectorItems: [] as unknown, revision: 1 } as {
-    connectorItems: unknown;
-    revision: number;
-  } | null,
-  projects: [] as {
-    id: number;
-    externalId: string;
-    name: string;
-    state: string;
-    visibility?: string;
-    purpose?: string;
-    capabilitySetup: unknown;
-    capabilitySetupRevision: number;
-  }[],
+  onLock: () => {},
+  beforeProjectWrite: () => {},
+  retired: [],
+  started: [],
+  outbound: [],
 };
+let tables: Record<
+  'connections' | 'defaults' | 'projects' | 'people' | 'uses',
+  Row[]
+>;
 
-/**
- * What the hosted connections service's sign-in wrote, and
- * where it sent requests on the way.
- */
-const signIn = {
-  rows: [] as Record<string, unknown>[],
-  outbound: [] as string[],
-};
-
-function reset(): void {
-  retired.splice(0);
-  started.splice(0);
-  signIn.rows = [];
-  signIn.outbound = [];
-  world.heldRole = 'ADMIN';
-  world.onLock = undefined;
-  world.beforeProjectWrite = undefined;
-  world.connections = [
-    {
-      id: 1,
-      externalId: LINEAR,
-      ownerOrganizationId: ORG.id,
-      serverKey: 'linear',
-      configId: 'org-aaaa',
-      displayName: 'Linear',
-      label: 'Acme Linear',
-      identityKind: 'USER',
-      status: 'CONNECTED',
-      connectedAt: new Date('2026-11-01T00:00:00Z'),
-      clientRegistrationId: null,
-      connectedByUser: { name: 'Dana' },
-    },
-    {
-      id: 2,
-      externalId: GITHUB,
-      ownerOrganizationId: ORG.id,
-      serverKey: 'github',
-      configId: 'org-bbbb',
-      displayName: 'GitHub',
-      label: null,
-      identityKind: 'USER',
-      status: 'CONNECTED',
-      connectedAt: null,
-      clientRegistrationId: null,
-      // The person who connected it was deleted; it keeps working.
-      connectedByUser: null,
-    },
-  ];
-  world.defaults = {
-    connectorItems: [{ kind: 'connector', id: LINEAR }],
-    revision: 1,
-  };
-  const setup = (connectors: unknown) => ({
-    version: 1,
-    added: [],
-    removed: [],
-    dismissedRecommendations: [],
-    connectors,
+function matches(row: Row, where: Row = {}): boolean {
+  return Object.entries(where).every(([key, wanted]) => {
+    const value = row[key];
+    if (wanted === undefined) return true;
+    if (wanted === null || typeof wanted !== 'object')
+      return (value ?? null) === wanted;
+    const test: Row = { ...wanted };
+    if (Array.isArray(test.in)) return test.in.includes(value);
+    if ('not' in test) return value !== test.not;
+    if (typeof test.lt === 'bigint') return Number(value) < Number(test.lt);
+    return matches(key in row ? Object(value) : row, test);
   });
-  world.projects = [
-    {
-      id: 1,
-      externalId: WEB,
-      name: 'Acme web',
-      state: 'ACTIVE',
-      visibility: 'ORGANIZATION',
-      purpose: 'PROJECT',
-      capabilitySetup: setup({
-        added: [{ kind: 'connector', id: GITHUB }],
-        removed: [],
-        limits: { [LINEAR]: ['list_issues'] },
-      }),
-      capabilitySetupRevision: 3,
-    },
-    {
-      id: 2,
-      externalId: MOBILE,
-      name: 'Acme mobile',
-      state: 'ACTIVE',
-      visibility: 'ORGANIZATION',
-      purpose: 'PROJECT',
-      capabilitySetup: setup({
-        added: [],
-        removed: [{ kind: 'connector', id: LINEAR }],
-        limits: {},
-      }),
-      capabilitySetupRevision: 5,
-    },
-  ];
 }
 
-const db = {
-  organization: {
-    findFirst: async ({ where }: { where: { externalId: string } }) =>
-      where.externalId === ORG.externalId ? ORG : null,
-  },
-  organizationUser: {
-    findUnique: async ({
-      where,
-    }: {
-      where: { organizationId_userId: { userId: number } };
-    }) => {
-      const userId = where.organizationId_userId.userId;
-      return userId === ADMIN
-        ? { role: 'ADMIN' }
-        : userId === MEMBER
-          ? { role: 'MEMBER' }
-          : null;
+function assign(row: Row, data: Row): Row {
+  for (const [key, value] of Object.entries(data))
+    row[key] = Object(value).increment ? Number(row[key]) + 1 : value;
+  return row;
+}
+
+function table(name: keyof typeof tables) {
+  const find = async ({ where }: Query) => {
+    const row = tables[name].find((entry) => matches(entry, where));
+    return row ? { ...row } : null;
+  };
+  return {
+    findFirst: find,
+    findUnique: find,
+    findUniqueOrThrow: async (query: Query) => {
+      const row = await find(query);
+      if (!row) throw new Error(`no row in ${name}`);
+      return row;
     },
-  },
-  mcpConnection: {
-    findMany: async (args?: {
-      where?: {
-        ownerType?: string;
-        userId?: number;
-        serverKey?: { in: string[] };
-      };
-    }) =>
-      args?.where?.ownerType === 'USER'
-        ? args.where.userId === ADMIN
-          ? OWN_ROWS.filter((row) =>
-              (args.where?.serverKey?.in ?? []).includes(row.serverKey),
-            )
-          : []
-        : [...world.connections],
-    findFirst: async ({
-      where,
-    }: {
-      where: { externalId?: string; routeId?: string };
-    }) =>
-      world.connections.find((row) =>
-        where.externalId !== undefined
-          ? row.externalId === where.externalId
-          : where.routeId !== undefined && row.routeId === where.routeId,
-      ) ?? null,
-    delete: async ({ where }: { where: { id: number } }) => {
-      const removed = world.connections.find((row) => row.id === where.id);
-      world.connections = world.connections.filter(
-        (row) => row.id !== where.id,
-      );
+    findMany: async ({ where, take }: Query) => {
+      const rows = tables[name].filter((row) => matches(row, where));
+      return (name === 'uses' ? rows.reverse() : rows).slice(0, take);
+    },
+    create: async ({ data }: { data: Row }) => {
+      const row = { id: 100, externalId: uuid('e1'), userId: null, ...data };
+      tables[name].push(row);
+      return row;
+    },
+    createMany: async ({ data }: { data: Row[] }) => {
+      if (tables[name].length === 0) tables[name].push(...data);
+    },
+    updateMany: async ({ where, data }: Query & { data: Row }) => {
+      if (name === 'projects') world.beforeProjectWrite(where?.id);
+      const rows = tables[name].filter((row) => matches(row, where));
+      for (const row of rows) assign(row, data);
+      return { count: rows.length };
+    },
+    delete: async (query: Query) => {
+      const removed = await find(query);
+      tables[name] = tables[name].filter((row) => !matches(row, query.where));
       return removed;
     },
-    update: async ({
-      where,
-      data,
-    }: {
-      where: { id: number };
-      data: { status?: Row['status'] };
-    }) => {
-      const row = world.connections.find((entry) => entry.id === where.id);
-      if (row && data.status) row.status = data.status;
-      return row;
-    },
-    // A connection the hosted connections service creates.
-    create: async ({ data }: { data: Record<string, unknown> }) => {
-      const row = {
-        userId: null,
-        ...data,
-        id: 100 + signIn.rows.length,
-        externalId: '00000000-0000-4000-8000-0000000000e1',
-      };
-      signIn.rows.push(row);
-      return row;
+  };
+}
+
+const mockDb = {
+  organization: {
+    findFirst: async ({ where }: Query) => {
+      const row = { id: 1, externalId: ORG, deletedAt: null };
+      return matches(row, where) ? row : null;
     },
   },
+  organizationUser: table('people'),
+  mcpConnection: table('connections'),
+  organizationCapabilityDefaults: table('defaults'),
+  trackedWorkspace: table('projects'),
+  sharedConnectionUsageEvent: table('uses'),
   mcpOAuthPendingFlow: { deleteMany: async () => ({ count: 0 }) },
   brand: { findUnique: async () => ({ id: 3, key: 'canopy' }) },
   $queryRaw: async () => [{ role: world.heldRole }],
-  organizationCapabilityDefaults: {
-    createMany: async () => {
-      if (world.defaults) return { count: 0 };
-      world.defaults = { connectorItems: [], revision: 1 };
-      return { count: 1 };
-    },
-    findUnique: async () => (world.defaults ? { ...world.defaults } : null),
-    updateMany: async ({
-      where,
-      data,
-    }: {
-      where: { revision: number };
-      data: { connectorItems: unknown };
-    }) => {
-      if (!world.defaults || where.revision !== world.defaults.revision)
-        return { count: 0 };
-      world.defaults = {
-        connectorItems: data.connectorItems,
-        revision: world.defaults.revision + 1,
-      };
-      return { count: 1 };
-    },
-  },
-  trackedWorkspace: {
-    findMany: async (args?: { where?: { state?: string } }) =>
-      world.projects
-        .filter(
-          (project) =>
-            args?.where?.state === undefined ||
-            project.state === args.where.state,
-        )
-        .map((project) => ({ ...project })),
-    findFirst: async ({
-      where,
-    }: {
-      where: { id: number; state: string; archivedAt: null };
-    }) => {
-      const project = world.projects.find(
-        (row) => row.id === where.id && row.state === where.state,
-      );
-      return project ? { ...project } : null;
-    },
-    findUnique: async ({ where }: { where: { id: number } }) => {
-      const project = world.projects.find((row) => row.id === where.id);
-      return project ? { ...project } : null;
-    },
-    updateMany: async ({
-      where,
-      data,
-    }: {
-      where: { id: number; capabilitySetupRevision: number };
-      data: { capabilitySetup?: unknown };
-    }) => {
-      // An editor saving between the read and this write (CAN-6245 review).
-      world.beforeProjectWrite?.(where.id);
-      const project = world.projects.find((row) => row.id === where.id);
-      if (
-        !project ||
-        project.capabilitySetupRevision !== where.capabilitySetupRevision
-      )
-        return { count: 0 };
-      if ('capabilitySetup' in data)
-        project.capabilitySetup = data.capabilitySetup;
-      project.capabilitySetupRevision += 1;
-      return { count: 1 };
-    },
-  },
-  $transaction: async <T>(run: (tx: unknown) => Promise<T>) => run(db),
-  $executeRaw: async () => {
-    world.onLock?.();
-    return 0;
+  $executeRaw: async () => world.onLock(),
+  $transaction: async (run: (tx: unknown) => Promise<unknown>) => {
+    const before = structuredClone(tables);
+    try {
+      return await run(mockDb);
+    } catch (error) {
+      tables = before;
+      throw error;
+    }
   },
 };
+const mockWorld = world;
 
+jest.mock('server-only', () => ({}));
 jest.mock('@/lib/prisma', () => ({
   get prisma() {
-    return db;
+    return mockDb;
   },
 }));
 jest.mock('@/lib/mcp-connections/service', () => ({
-  // A start leaves a pending organization connection and a sign-in.
-  startConnection: async (input: unknown) => {
-    started.push(input);
-    world.connections.push({
-      id: 3,
-      externalId: '00000000-0000-4000-8000-0000000000c9',
-      ownerOrganizationId: 1,
-      serverKey: 'notion',
-      configId: 'org-cccc',
-      displayName: 'Notion',
-      label: null,
-      identityKind: 'USER',
-      status: 'PENDING',
-      connectedAt: null,
-      clientRegistrationId: null,
-      connectedByUser: { name: 'Dana' },
-    });
+  startConnection: async (input: { serverKey: string }) => {
+    mockWorld.started.push(input);
+    tables.connections.push(
+      connection(3, NEW, input.serverKey, { status: 'PENDING' }),
+    );
     return {
-      authorizationUrl: 'https://linear.app/oauth',
-      signInPath: '/api/mcp-connections/authorize?state=s',
-      pendingOrganizationConnectionId: '00000000-0000-4000-8000-0000000000c9',
+      authorizationUrl: 'https://notion.example/oauth',
+      signInPath: '/authorize?state=s',
+      pendingOrganizationConnectionId: NEW,
     };
   },
-  disconnectConnectionRow: async (
-    tx: { mcpConnection: typeof db.mcpConnection },
-    row: { id: number },
-  ) =>
-    tx.mcpConnection.update({
-      where: { id: row.id },
+  disconnectConnectionRow: async (tx: typeof mockDb, { id }: { id: unknown }) =>
+    tx.mcpConnection.updateMany({
+      where: { id },
       data: { status: 'DISCONNECTED' },
     }),
-  deleteUnreferencedPrivateRegistration: async (_tx: unknown, id: number) => {
-    retired.push(id);
-  },
-  lockOrganizationConnection: async (tx: { $executeRaw: () => unknown }) =>
-    tx.$executeRaw(),
+  deleteUnreferencedPrivateRegistration: async (_tx: unknown, id: unknown) =>
+    mockWorld.retired.push(id),
+  lockOrganizationConnection: async () => mockWorld.onLock(),
 }));
-
-// Who may use which project's shared connections (CAN-6247), and what each
-// project holds: a member on Acme web, which holds Linear (CAN-6252).
 jest.mock('@/lib/shared-connections/use-policy', () => ({
-  canUseProjectSharedConnections: async (userId: number, projectId: string) =>
-    userId === 11 && projectId === '00000000-0000-4000-8000-0000000000b1'
+  canUseProjectSharedConnections: async (userId: number, externalId: string) =>
+    userId === MEMBER
       ? {
           ok: true,
           project: {
-            trackedWorkspaceId: 1,
-            externalId: projectId,
-            name: 'Acme web',
+            externalId,
             organizationId: 1,
-            organizationExternalId: '00000000-0000-4000-8000-0000000000a1',
+            organizationExternalId: externalId === WEB ? ORG : uuid('a2'),
           },
         }
       : { ok: false, reason: 'notOnProject' },
@@ -382,34 +188,27 @@ jest.mock('@/lib/curated-mcp/catalog-service', () => ({
   listActiveCuratedServers: async () => [
     { key: 'linear', name: 'Linear', url: 'https://mcp.linear.app/mcp' },
     { key: 'notion', name: 'Notion' },
-    // A person's own Slack signs in to Slack's hosted MCP server.
     { key: 'slack', name: 'Slack', url: 'https://mcp.slack.com/mcp' },
-    // Several endpoints: the share can't choose one yet.
     {
       key: 'sentry',
       name: 'Sentry',
-      urlOptions: [
-        { url: 'https://us.sentry.example/mcp' },
-        { url: 'https://eu.sentry.example/mcp' },
-      ],
+      urlOptions: [{ url: 'us' }, { url: 'eu' }],
     },
   ],
   getCuratedMcpConnectionFields: async () => ({}),
-  missingCloudUsableCuratedMcpKeys: async () => new Set<string>(),
+  missingCloudUsableCuratedMcpKeys: async () => new Set(),
 }));
-// The hosted connections service itself, for real sign-in starts:
-// every request it sends is recorded and goes nowhere.
-jest.mock('@/lib/mcp-connections/outbound', () => ({
-  validateUpstreamUrl: (url: string) => new URL(url),
-  oauthFetch: async (url: string) => {
-    signIn.outbound.push(String(url));
+jest.mock('@/lib/mcp-connections/outbound', () => {
+  const offline = async (url: string) => {
+    mockWorld.outbound.push(String(url));
     throw new Error('offline');
-  },
-  fetchUpstreamStream: async (url: string) => {
-    signIn.outbound.push(String(url));
-    throw new Error('offline');
-  },
-}));
+  };
+  return {
+    validateUpstreamUrl: (url: string) => new URL(url),
+    oauthFetch: offline,
+    fetchUpstreamStream: offline,
+  };
+});
 jest.mock('@/lib/cloud/cloud-service', () => ({}));
 jest.mock('@/lib/cloud/cloud-errors', () => ({}));
 jest.mock('@/lib/backend-api/config', () => ({
@@ -417,964 +216,725 @@ jest.mock('@/lib/backend-api/config', () => ({
   resolveBackendApiBase: () => 'https://api.example/agent',
 }));
 jest.mock('@/lib/crypto/envelope-encryption', () => ({
-  encryptSecret: (value: string, aad: string) => ({
-    envelope: `sealed(${value.length}):${aad}`,
-    keyVersion: 'k1',
-  }),
-  decryptSecret: () => 'verifier',
+  encryptSecret: () => ({ envelope: 'sealed', keyVersion: 'k1' }),
 }));
-// The setup editor's project access (CAN-6251): the admin administers Acme
-// web; Acme mobile is the organization's but not theirs to change.
 jest.mock('@/lib/capability-setup/prisma-store', () => ({
   createPrismaCapabilitySetupStore: () => ({
-    projectAccess: async (userId: number, projectId: string) => {
-      const known: Record<string, number> = {
-        '00000000-0000-4000-8000-0000000000b1': 1,
-        '00000000-0000-4000-8000-0000000000b2': 2,
-      };
-      const id = known[projectId];
-      if (id === undefined || userId !== 10) return null;
-      return {
-        trackedWorkspaceId: id,
-        projectExternalId: projectId,
-        organization: {
-          id: 1,
-          externalId: '00000000-0000-4000-8000-0000000000a1',
-        },
-        canRead: true,
-        canEdit: id === 1,
-      };
+    projectAccess: async (_userId: number, externalId: string) => {
+      const project = tables.projects.find(
+        (row) => row.externalId === externalId,
+      );
+      return project
+        ? {
+            trackedWorkspaceId: project.id,
+            organization: { id: project.ownerOrganizationId },
+            canEdit: externalId !== MOBILE,
+          }
+        : null;
     },
   }),
 }));
 jest.mock('@/lib/capability-setup/service', () => ({
-  projectConnectorsInUse: async () => [
-    {
-      ref: { kind: 'connector', id: '00000000-0000-4000-8000-0000000000c1' },
-      source: 'organization',
-      limit: null,
-    },
-  ],
+  projectConnectorsInUse: async () => [{ ref: ref(LINEAR) }],
 }));
 jest.mock('@/lib/mcp-connections/tool-listing', () => ({
-  listOrganizationUpstreamTools: async (
-    _user: unknown,
-    organizationId: number,
-    id: string,
-  ) => [
-    { name: 'list_issues', title: `${organizationId}:${id}`, readOnly: true },
-    { name: 'create_issue', readOnly: false },
+  listOrganizationUpstreamTools: async () => [
+    { name: 'list_issues', title: 'List', description: 'All', readOnly: true },
+    { name: 'create_issue', inputSchema: {} },
   ],
 }));
-import { CORE_INTEGRATION_ORGANIZATION_CONNECTION_INSTRUCTION_DEFINITIONS } from '@canopy/protocol/canopy-core';
-import {
-  connectionsOnlyArchivedProjectUsed,
-  connectOrganizationConnection,
-  disconnectOrganizationConnection,
-  listOrganizationConnectionTools,
-  listOrganizationConnections,
-  listSharedConnectionUses,
-  reconnectOrganizationConnection,
-  removeOrganizationConnection,
-  setOrganizationConnectionProjects,
-} from '../organization-connections';
 
-beforeEach(reset);
+const realService = () =>
+  jest.requireActual<typeof import('@/lib/mcp-connections/service')>(
+    '@/lib/mcp-connections/service',
+  );
 
-async function codeOf(run: () => Promise<unknown>): Promise<string> {
-  try {
-    await run();
-  } catch (error) {
-    return (error as { code: string }).code;
-  }
-  throw new Error('not refused');
+function connection(
+  id: number,
+  externalId: string,
+  serverKey: string,
+  overrides: Row = {},
+): Row {
+  return {
+    id,
+    externalId,
+    serverKey,
+    ownerType: 'ORGANIZATION',
+    ownerOrganizationId: 1,
+    kind: 'CURATED',
+    enabled: true,
+    configId: `org-${id}`,
+    displayName: serverKey,
+    label: null,
+    identityKind: 'USER',
+    status: 'CONNECTED',
+    connectedAt: null,
+    clientRegistrationId: null,
+    connectedByUser: null,
+    ...overrides,
+  };
 }
 
-describe('the organization’s connections (CAN-6245)', () => {
-  it('lists them for admins, with who connected each and where it is used', async () => {
-    // A private project that switched the default off: admins can't see it
-    // in their project list, so it is not named among the exclusions.
-    world.projects.push({
-      id: 9,
-      externalId: '00000000-0000-4000-8000-0000000000a9',
-      name: 'Private notes',
-      state: 'ACTIVE',
-      visibility: 'PRIVATE',
-      purpose: 'PROJECT',
-      capabilitySetup: {
-        version: 1,
-        added: [],
-        removed: [],
-        dismissedRecommendations: [],
-        connectors: {
-          added: [],
-          removed: [{ kind: 'connector', id: LINEAR }],
-          limits: {},
-        },
-      },
-      capabilitySetupRevision: 1,
+const setup = (added: string[], removed: string[], limits: Row = {}) => ({
+  version: 1,
+  added: [],
+  removed: [],
+  dismissedRecommendations: [],
+  connectors: { added: added.map(ref), removed: removed.map(ref), limits },
+});
+
+const project = (
+  id: number,
+  externalId: string,
+  name: string,
+  capabilitySetup: unknown,
+  overrides: Row = {},
+): Row => ({
+  id,
+  externalId,
+  name,
+  capabilitySetup,
+  capabilitySetupRevision: 1,
+  ownerType: 'ORGANIZATION',
+  ownerOrganizationId: 1,
+  state: 'ACTIVE',
+  archivedAt: null,
+  visibility: 'ORGANIZATION',
+  purpose: 'PROJECT',
+  ...overrides,
+});
+
+const stored = (externalId: string): Row => {
+  const row = tables.projects.find((entry) => entry.externalId === externalId);
+  if (!row) throw new Error('no such project');
+  return row;
+};
+const connectorsOf = (externalId: string) =>
+  Object(stored(externalId).capabilitySetup).connectors;
+const heldConnections = () =>
+  tables.connections
+    .filter((row) => row.ownerOrganizationId === 1)
+    .map((row) => row.externalId);
+
+const as = (userId: number) => ({
+  user: { id: userId },
+  brand: { id: 'canopy', displayName: 'Canopy' },
+  organizationId: ORG,
+});
+const connect = (serverKey: string, projectId?: string, userId = ADMIN) =>
+  connectOrganizationConnection({
+    ...as(userId),
+    serverKey,
+    ...(projectId === undefined ? {} : { projectId }),
+  });
+type Projects = Parameters<typeof setOrganizationConnectionProjects>[3];
+const setProjects = (id: string, input: Projects, userId = ADMIN) =>
+  setOrganizationConnectionProjects(userId, ORG, id, input);
+const NO_CHANGE = {
+  everyProject: false,
+  expectedEveryProject: false,
+  changes: [],
+};
+
+beforeEach(() => {
+  Object.assign(world, {
+    heldRole: 'ADMIN',
+    onLock: () => {},
+    beforeProjectWrite: () => {},
+    retired: [],
+    started: [],
+    outbound: [],
+  });
+  const own = (id: number, serverKey: string, overrides: Row = {}) =>
+    connection(id, uuid(`f${id}`), serverKey, {
+      ownerType: 'USER',
+      ownerOrganizationId: null,
+      userId: ADMIN,
+      ...overrides,
     });
-    const listed = await listOrganizationConnections(ADMIN, ORG.externalId);
-    expect(listed.connections).toEqual([
-      expect.objectContaining({
-        id: LINEAR,
-        name: 'Acme Linear',
-        serviceName: 'Linear',
-        connectedBy: { name: 'Dana' },
-        organizationDefault: true,
-        // A default, switched off on Acme mobile.
-        projects: [{ id: WEB, name: 'Acme web' }],
-        excludedProjects: [{ id: MOBILE, name: 'Acme mobile' }],
+  tables = {
+    connections: [
+      connection(1, LINEAR, 'linear', {
+        displayName: 'Linear',
+        label: 'Acme Linear',
+        connectedAt: new Date('2026-11-01T00:00:00Z'),
+        connectedByUser: { name: 'Dana' },
       }),
-      expect.objectContaining({
-        id: GITHUB,
-        name: 'GitHub',
-        connectedBy: null,
-        organizationDefault: false,
-        projects: [{ id: WEB, name: 'Acme web' }],
-        excludedProjects: [],
+      connection(2, GITHUB, 'github', { displayName: 'GitHub' }),
+      connection(4, FOREIGN, 'linear', { ownerOrganizationId: 2 }),
+      connection(5, RETIRED_SLACK, 'slack', {
+        identityKind: 'BOT',
+        routeId: 'old-slack',
       }),
-    ]);
+      own(20, 'sentry'),
+      own(21, 'slack'),
+      own(22, 'notion', { displayName: 'Notion' }),
+      own(23, 'notion', { label: 'Second' }),
+      own(24, 'linear', { label: 'My Linear' }),
+      own(25, 'linear', { label: 'Someone else’s', userId: MEMBER }),
+    ],
+    defaults: [
+      { organizationId: 1, connectorItems: [ref(LINEAR)], revision: 1 },
+    ],
+    projects: [
+      project(
+        1,
+        WEB,
+        'Acme web',
+        setup([GITHUB], [], { [LINEAR]: ['list_issues'] }),
+      ),
+      project(2, MOBILE, 'Acme mobile', setup([], [LINEAR])),
+    ],
+    people: [
+      {
+        organizationId: 1,
+        userId: ADMIN,
+        role: 'ADMIN',
+        user: { externalId: uuid('d1'), name: 'Priya' },
+      },
+      {
+        organizationId: 1,
+        userId: MEMBER,
+        role: 'MEMBER',
+        user: { externalId: uuid('d2'), name: 'Sam' },
+      },
+    ],
+    uses: [],
+  };
+});
+
+describe('who manages the organization’s connections', () => {
+  const OPERATIONS: Record<
+    string,
+    (userId: number, id: string) => Promise<unknown>
+  > = {
+    list: (userId) => listOrganizationConnections(userId, ORG),
+    'usage list': (userId) =>
+      listSharedConnectionUses(userId, { organizationId: ORG }),
+    connect: (userId) => connect('notion', undefined, userId),
+    tools: (userId, id) => listOrganizationConnectionTools(userId, ORG, id),
+    disconnect: (userId, id) =>
+      disconnectOrganizationConnection(userId, ORG, id),
+    remove: (userId, id) => removeOrganizationConnection(userId, ORG, id),
+    reconnect: (userId, id) =>
+      reconnectOrganizationConnection({ ...as(userId), connectionId: id }),
+    'set projects': (userId, id) => setProjects(id, NO_CHANGE, userId),
+  };
+
+  it.each(Object.keys(OPERATIONS))(
+    'refuses %s to members, hides the organization from strangers, and never reaches another organization’s or a retired Slack connection',
+    async (name) => {
+      const run = OPERATIONS[name];
+      const before = structuredClone(tables);
+      const denied = { code: 'permissionDenied' };
+      const hidden = { code: 'notFound' };
+      await expect(run(MEMBER, LINEAR)).rejects.toMatchObject(denied);
+      await expect(run(STRANGER, LINEAR)).rejects.toMatchObject(hidden);
+      if (run.length > 1)
+        for (const id of [uuid('ff'), 'not-an-id', FOREIGN, RETIRED_SLACK])
+          await expect(run(ADMIN, id)).rejects.toMatchObject(hidden);
+      expect(tables).toEqual(before);
+      expect(world.started).toEqual([]);
+    },
+  );
+
+  it('refuses a reconnect or a project change by an admin demoted after the first check', async () => {
+    tables.connections = [connection(1, LINEAR, 'linear')];
+    const start = () =>
+      realService().startConnection({
+        ...as(ADMIN),
+        serverKey: 'linear',
+        bearerToken: 'lin_api_0123456789abcdef',
+        owner: { organizationId: 1 },
+      });
+    world.heldRole = 'MEMBER';
+    await expect(setProjects(LINEAR, NO_CHANGE)).rejects.toMatchObject({
+      code: 'permissionDenied',
+    });
+    await expect(start()).rejects.toMatchObject({
+      code: 'organization_admin_required',
+    });
+    expect(tables.connections).toHaveLength(1);
+    world.heldRole = 'ADMIN';
+    await start();
+    expect(tables.connections[1]).toMatchObject({
+      ownerType: 'ORGANIZATION',
+      ownerOrganizationId: 1,
+      status: 'CONNECTED',
+    });
   });
 
-  it('refuses members and hides the organization from strangers', async () => {
+  it('keeps Slack personal: old organization routes are dead and only a personal sign-in starts', async () => {
+    const service = realService();
     expect(
-      await codeOf(() => listOrganizationConnections(MEMBER, ORG.externalId)),
-    ).toBe('permissionDenied');
+      await service.getOrganizationProxyConnection('old-slack', 'canopy'),
+    ).toEqual({ ok: false, reason: 'not_found' });
     expect(
-      await codeOf(() => listOrganizationConnections(STRANGER, ORG.externalId)),
-    ).toBe('notFound');
-    expect(
-      await codeOf(() =>
-        disconnectOrganizationConnection(MEMBER, ORG.externalId, LINEAR),
-      ),
-    ).toBe('permissionDenied');
-    expect(
-      await codeOf(() =>
-        removeOrganizationConnection(MEMBER, ORG.externalId, LINEAR),
-      ),
-    ).toBe('permissionDenied');
+      await service.getOrganizationProxyConnectionById(1, RETIRED_SLACK),
+    ).toBeNull();
+    const slack = { ...as(ADMIN), serverKey: 'slack' };
+    await expect(
+      service.startConnection({ ...slack, owner: { organizationId: 1 } }),
+    ).rejects.toMatchObject({ code: 'server_not_found' });
+    expect(world.outbound).toEqual([]);
+    await expect(service.startConnection(slack)).rejects.toMatchObject({
+      code: 'transient',
+    });
+    expect(world.outbound[0]).toMatch(/^https:\/\/mcp\.slack\.com\//);
   });
+});
 
-  it('lists a connection’s tools for admins only, for its own organization', async () => {
+describe('reading connections', () => {
+  it('shows an admin who connected each, where it is used, and their own connectors they could share', async () => {
+    tables.projects.push(
+      project(9, PRIVATE, 'Private notes', setup([], [LINEAR]), {
+        visibility: 'PRIVATE',
+      }),
+    );
+    const web = { id: WEB, name: 'Acme web' };
     expect(
-      await listOrganizationConnectionTools(ADMIN, ORG.externalId, LINEAR),
+      await listOrganizationConnections(ADMIN, ORG, undefined, 'canopy'),
     ).toEqual({
-      tools: [
-        { name: 'list_issues', title: `${ORG.id}:${LINEAR}`, readOnly: true },
-        { name: 'create_issue', readOnly: false },
+      organizationId: ORG,
+      connections: [
+        {
+          id: LINEAR,
+          serverKey: 'linear',
+          configId: 'org-1',
+          name: 'Acme Linear',
+          serviceName: 'Linear',
+          label: 'Acme Linear',
+          identityKind: 'user',
+          status: 'connected',
+          connectedBy: { name: 'Dana' },
+          connectedAt: '2026-11-01T00:00:00.000Z',
+          organizationDefault: true,
+          projects: [web],
+          excludedProjects: [{ id: MOBILE, name: 'Acme mobile' }],
+        },
+        expect.objectContaining({
+          id: GITHUB,
+          name: 'GitHub',
+          connectedBy: null,
+          organizationDefault: false,
+          projects: [web],
+          excludedProjects: [],
+        }),
+      ],
+      catalog: ['linear', 'notion', 'sentry'].map((serverKey) =>
+        expect.objectContaining({ serverKey }),
+      ),
+      yours: [
+        { serverKey: 'linear', name: 'My Linear' },
+        { serverKey: 'notion', name: 'Notion' },
       ],
     });
-    expect(
-      await codeOf(() =>
-        listOrganizationConnectionTools(MEMBER, ORG.externalId, LINEAR),
-      ),
-    ).toBe('permissionDenied');
-    expect(
-      await codeOf(() =>
-        listOrganizationConnectionTools(
-          ADMIN,
-          ORG.externalId,
-          '00000000-0000-4000-8000-0000000000ff',
-        ),
-      ),
-    ).toBe('notFound');
   });
 
-  it('lists a connection’s tools to a member on a project that holds it, for an automation’s writes', async () => {
-    expect(
-      (
-        await listOrganizationConnectionTools(
-          MEMBER,
-          ORG.externalId,
-          LINEAR,
-          WEB,
-        )
-      ).tools.map((tool) => tool.name),
-    ).toEqual(['list_issues', 'create_issue']);
-    // Not on the project, or a connection the project doesn't hold.
-    expect(
-      await codeOf(() =>
-        listOrganizationConnectionTools(STRANGER, ORG.externalId, LINEAR, WEB),
-      ),
-    ).toBe('permissionDenied');
-    expect(
-      await codeOf(() =>
-        listOrganizationConnectionTools(MEMBER, ORG.externalId, GITHUB, WEB),
-      ),
-    ).toBe('notFound');
+  it('lists tools to admins, and to a member only through a project that holds the connection', async () => {
+    const tools = [
+      {
+        name: 'list_issues',
+        title: 'List',
+        description: 'All',
+        readOnly: true,
+      },
+      { name: 'create_issue' },
+    ];
+    const list = (userId: number, id: string, projectId?: string) =>
+      listOrganizationConnectionTools(userId, ORG, id, projectId);
+    expect(await list(ADMIN, LINEAR)).toEqual({ tools });
+    expect(await list(MEMBER, LINEAR, WEB)).toEqual({ tools });
+    await expect(list(STRANGER, LINEAR, WEB)).rejects.toMatchObject({
+      code: 'permissionDenied',
+    });
+    for (const [id, projectId] of [
+      [GITHUB, WEB],
+      [LINEAR, MOBILE],
+    ])
+      await expect(list(MEMBER, id, projectId)).rejects.toMatchObject({
+        code: 'notFound',
+      });
   });
+
+  it('pages and filters who used what, newest first', async () => {
+    const use = (n: number, by: number, overrides: Row = {}): Row => ({
+      id: BigInt(n),
+      organizationId: 1,
+      createdAt: new Date(Date.UTC(2026, 10, 17, 0, n)),
+      connectionId: 1,
+      connectionName: 'Acme Linear',
+      connection: { externalId: LINEAR },
+      userId: tables.people[by].userId,
+      user: tables.people[by].user,
+      trackedWorkspaceId: 1,
+      trackedWorkspace: { externalId: WEB },
+      projectName: 'Acme web',
+      chatId: `chat-${n}`,
+      runKind: 'attended',
+      method: 'tools/call',
+      tool: 'list_issues',
+      outcome: 'ALLOWED',
+      reason: null,
+      ...overrides,
+    });
+    tables.uses = [
+      use(1, 0),
+      use(2, 0, { connectionId: 2 }),
+      use(3, 1, { outcome: 'REFUSED', reason: 'toolLimited' }),
+      use(4, 1, { trackedWorkspaceId: null, projectName: null, chatId: null }),
+      use(5, 1, { organizationId: 2 }),
+    ];
+    const list = (
+      input: Omit<
+        Parameters<typeof listSharedConnectionUses>[1],
+        'organizationId'
+      >,
+    ) => listSharedConnectionUses(ADMIN, { organizationId: ORG, ...input });
+    const first = await list({ limit: 2 });
+    expect(first).toMatchObject({
+      uses: [
+        { id: '4', project: null, chatId: null, outcome: 'allowed' },
+        {
+          id: '3',
+          at: '2026-11-17T00:03:00.000Z',
+          connection: { id: LINEAR, name: 'Acme Linear' },
+          person: { id: uuid('d2'), name: 'Sam' },
+          project: { id: WEB, name: 'Acme web' },
+          outcome: 'refused',
+          reason: 'toolLimited',
+        },
+      ],
+      nextCursor: '3',
+      filters: {
+        projects: [{ name: 'Acme web' }, { name: 'Acme mobile' }],
+        people: [{ name: 'Priya' }, { name: 'Sam' }],
+      },
+    });
+    const ids = async (input: Parameters<typeof list>[0]) => {
+      const { uses, nextCursor } = await list(input);
+      expect(nextCursor).toBeNull();
+      return uses.map(({ id }) => id).join();
+    };
+    expect(await ids({ limit: 2, cursor: '3' })).toBe('2,1');
+    expect(await ids({ connectionId: GITHUB })).toBe('2');
+    expect(await ids({ projectId: WEB, personId: uuid('d1') })).toBe('2,1');
+    for (const nothing of [
+      { connectionId: FOREIGN },
+      { projectId: uuid('ff') },
+      { personId: 'not-an-id' },
+      { cursor: 'not-a-cursor' },
+    ])
+      expect(await ids(nothing)).toBe('');
+  });
+
+  it('offers to end the connections only an archived project used, to admins', async () => {
+    const offered = (userId: number): Promise<unknown> =>
+      Reflect.apply(connectionsOnlyArchivedProjectUsed, undefined, [
+        mockDb,
+        userId,
+        1,
+        1,
+      ]);
+    stored(WEB).state = 'ARCHIVED';
+    expect(await offered(ADMIN)).toEqual([
+      { id: LINEAR, name: 'Acme Linear' },
+      { id: GITHUB, name: 'GitHub' },
+    ]);
+    expect(await offered(MEMBER)).toEqual([]);
+    stored(MOBILE).capabilitySetup = setup([GITHUB], [LINEAR]);
+    expect(await offered(ADMIN)).toEqual([{ id: LINEAR, name: 'Acme Linear' }]);
+    tables.connections[0].status = 'DISCONNECTED';
+    expect(await offered(ADMIN)).toEqual([]);
+  });
+});
+
+describe('ending a connection', () => {
+  const remove = (id: string) => removeOrganizationConnection(ADMIN, ORG, id);
 
   it('disconnects one and keeps it listed', async () => {
-    const connection = await disconnectOrganizationConnection(
-      ADMIN,
-      ORG.externalId,
-      LINEAR,
-    );
-    expect(connection).toMatchObject({ id: LINEAR, status: 'disconnected' });
+    expect(
+      await disconnectOrganizationConnection(ADMIN, ORG, LINEAR),
+    ).toMatchObject({ id: LINEAR, status: 'disconnected' });
+    expect(heldConnections()).toContain(LINEAR);
   });
 
-  it('removes one from the defaults and every project, with new revisions', async () => {
-    // A project with no setup of its own: it used the connection only as a
-    // default, and a save checked before the removal must fail its revision
-    // check rather than store a binding to it.
-    world.projects.push({
-      id: 3,
-      externalId: '00000000-0000-4000-8000-0000000000b3',
-      name: 'Acme docs',
-      state: 'ACTIVE',
-      capabilitySetup: null,
-      capabilitySetupRevision: 2,
-    });
-    expect(
-      await removeOrganizationConnection(ADMIN, ORG.externalId, LINEAR),
-    ).toEqual({
+  it('removes one from the defaults and every project, keeping an edit saved meanwhile', async () => {
+    tables.projects.push(project(3, uuid('b3'), 'Acme docs', null));
+    tables.connections[0].clientRegistrationId = 41;
+    world.onLock = () => {
+      tables.connections[0].clientRegistrationId = 42;
+    };
+    world.beforeProjectWrite = () => {
+      world.beforeProjectWrite = () => {};
+      assign(stored(WEB), {
+        capabilitySetup: setup([GITHUB, LINEAR], [], {
+          [LINEAR]: ['list_issues'],
+          [GITHUB]: ['read_repo'],
+        }),
+        capabilitySetupRevision: { increment: 1 },
+      });
+    };
+    expect(await remove(LINEAR)).toEqual({
       projects: [
         { id: WEB, name: 'Acme web' },
-        { id: '00000000-0000-4000-8000-0000000000b3', name: 'Acme docs' },
+        { id: uuid('b3'), name: 'Acme docs' },
       ],
     });
-    expect(world.projects[2]).toMatchObject({
-      capabilitySetup: null,
-      capabilitySetupRevision: 3,
-    });
-    expect(world.connections.map((row) => row.externalId)).toEqual([GITHUB]);
-    expect(world.defaults).toEqual({ connectorItems: [], revision: 2 });
-    expect(
-      world.projects
-        .slice(0, 2)
-        .map((project) => [
-          (project.capabilitySetup as { connectors: unknown }).connectors,
-          project.capabilitySetupRevision,
-        ]),
-    ).toEqual([
-      [
-        { added: [{ kind: 'connector', id: GITHUB }], removed: [], limits: {} },
-        4,
-      ],
-      [{ added: [], removed: [], limits: {} }, 6],
+    expect(heldConnections()).toEqual([GITHUB, RETIRED_SLACK]);
+    expect(tables.defaults).toMatchObject([
+      { connectorItems: [], revision: 2 },
     ]);
-  });
-
-  it('keeps an edit saved while a removal cleans up, and removes the connection from it', async () => {
-    let raced = false;
-    world.beforeProjectWrite = (id) => {
-      if (id !== 1 || raced) return;
-      raced = true;
-      // Another admin adds GitHub's limit to Acme web just before the write.
-      const project = world.projects[0];
-      const setup = project.capabilitySetup as {
-        connectors: { limits: Record<string, string[]> };
-      };
-      project.capabilitySetup = {
-        ...setup,
-        connectors: {
-          ...setup.connectors,
-          limits: { ...setup.connectors.limits, [GITHUB]: ['read_repo'] },
-        },
-      };
-      project.capabilitySetupRevision += 1;
-    };
-    await removeOrganizationConnection(ADMIN, ORG.externalId, LINEAR);
-    expect(raced).toBe(true);
-    expect(world.projects[0]).toMatchObject({
-      capabilitySetup: {
-        connectors: {
-          added: [{ kind: 'connector', id: GITHUB }],
-          limits: { [GITHUB]: ['read_repo'] },
-        },
+    expect(tables.projects).toMatchObject([
+      {
+        capabilitySetup: setup([GITHUB], [], { [GITHUB]: ['read_repo'] }),
+        capabilitySetupRevision: 3,
       },
-      capabilitySetupRevision: 5,
-    });
+      { capabilitySetup: setup([], []), capabilitySetupRevision: 2 },
+      { capabilitySetup: null, capabilitySetupRevision: 2 },
+    ]);
+    expect(world.retired).toEqual([42]);
   });
 
-  it('retires the client registration a concurrent reconnect left, not the one it read first', async () => {
-    world.connections[0].clientRegistrationId = 41;
-    // A reconnect swaps in registration 42 (retiring 41) and commits while
-    // the removal waits on the connection's lock.
-    world.onLock = () => {
-      world.connections[0].clientRegistrationId = 42;
-      world.onLock = undefined;
+  it('blocks a first defaults save that was checked before the removal', async () => {
+    tables.defaults = [];
+    await remove(GITHUB);
+    expect(tables.defaults).toMatchObject([{ revision: 2 }]);
+  });
+
+  it('gives up with a retryable answer, removing nothing, when projects keep changing', async () => {
+    world.beforeProjectWrite = () => {
+      assign(stored(WEB), { capabilitySetupRevision: { increment: 1 } });
     };
-    await removeOrganizationConnection(ADMIN, ORG.externalId, LINEAR);
-    expect(retired).toEqual([42]);
-  });
-
-  it('fences a first defaults save that checked a connection before its removal', async () => {
-    // No defaults row yet: a first save would create one at revision 1,
-    // expecting none. The removal takes revision 1 (and moves past it).
-    world.defaults = null;
-    await removeOrganizationConnection(ADMIN, ORG.externalId, GITHUB);
-    expect(world.defaults).toEqual({ connectorItems: [], revision: 2 });
-  });
-
-  it('answers a cleanup that keeps losing races with a retry under the same key', async () => {
-    world.beforeProjectWrite = (id) => {
-      const project = world.projects.find((row) => row.id === id);
-      if (project) project.capabilitySetupRevision += 1;
-    };
-    const failure = await removeOrganizationConnection(
-      ADMIN,
-      ORG.externalId,
-      LINEAR,
-    ).then(
-      () => null,
-      (error: unknown) => error,
-    );
+    const failure = await remove(LINEAR).catch((error: unknown) => error);
     expect(failure).toMatchObject({
       payload: { kind: 'unavailable', retry: { kind: 'same_idempotency_key' } },
     });
     expect(
       CORE_INTEGRATION_ORGANIZATION_CONNECTION_INSTRUCTION_DEFINITIONS[
         'core.integration.sharedConnection.remove'
-      ].error.safeParse((failure as { payload: unknown }).payload).success,
+      ].error.safeParse(Object(failure).payload).success,
     ).toBe(true);
-  });
-
-  it('names the new connection a connect started, so the page can offer its projects once it is connected', async () => {
-    const result = await connectOrganizationConnection({
-      user: { id: ADMIN },
-      brand: { id: 'canopy', displayName: 'Canopy' },
-      organizationId: ORG.externalId,
-      serverKey: 'notion',
-    });
-    expect(result).toEqual({
-      authorizationUrl: 'https://linear.app/oauth',
-      signInPath: '/api/mcp-connections/authorize?state=s',
-      connectionId: '00000000-0000-4000-8000-0000000000c9',
-    });
-  });
-
-  it('refuses Slack and custom servers as organization connections', async () => {
-    const start = (serverKey: string) => () =>
-      connectOrganizationConnection({
-        user: { id: ADMIN },
-        brand: { id: 'canopy', displayName: 'Canopy' },
-        organizationId: ORG.externalId,
-        serverKey,
-      });
-    expect(await codeOf(start('slack'))).toBe('serverUnavailable');
-    expect(
-      await codeOf(start('custom:00000000-0000-4000-8000-000000000001')),
-    ).toBe('serverUnavailable');
+    expect(heldConnections()).toContain(LINEAR);
   });
 });
 
-describe('setting where a connection is used, in one transaction', () => {
-  const PRIVATE = '00000000-0000-4000-8000-0000000000b9';
-  const connectorsOf = (externalId: string): unknown =>
-    (
-      world.projects.find((project) => project.externalId === externalId)
-        ?.capabilitySetup as { connectors?: unknown } | undefined
-    )?.connectors;
-  const addPrivateProject = (): void => {
-    world.projects.push({
-      id: 9,
-      externalId: PRIVATE,
-      name: 'Private notes',
-      state: 'ACTIVE',
-      visibility: 'PRIVATE',
-      purpose: 'PROJECT',
-      capabilitySetup: null,
-      capabilitySetupRevision: 1,
+describe('connecting for the organization', () => {
+  it('starts a sign-in as the organization and names the new connection', async () => {
+    expect(await connect('notion')).toEqual({
+      authorizationUrl: 'https://notion.example/oauth',
+      signInPath: '/authorize?state=s',
+      connectionId: NEW,
     });
-  };
+    expect(world.started).toEqual([
+      expect.objectContaining({
+        serverKey: 'notion',
+        owner: { organizationId: 1 },
+      }),
+    ]);
+  });
 
-  it('makes it a default while every project it didn’t change keeps its use, private ones included', async () => {
-    addPrivateProject();
-    // A tool limit Acme mobile kept for GitHub while not using it stays.
-    const mobile = world.projects.find(
-      (project) => project.externalId === MOBILE,
+  it('shares it with a project at once, keeping the project’s other connectors', async () => {
+    expect(await connect('notion', WEB)).toMatchObject({ connectionId: NEW });
+    expect(connectorsOf(WEB)).toEqual({
+      added: [ref(GITHUB), ref(NEW)],
+      removed: [],
+      limits: { [LINEAR]: ['list_issues'] },
+    });
+    expect(stored(WEB).capabilitySetupRevision).toBe(2);
+  });
+
+  const full = () =>
+    setup(
+      Array.from({ length: CAPABILITY_SETUP_ITEM_LIMIT }, (_, n) =>
+        uuid(String(n)),
+      ),
+      [],
     );
-    const mobileSetup = mobile?.capabilitySetup as {
-      connectors: { limits: Record<string, string[]> };
+  it.each<[string, string, string | undefined, Row, object]>([
+    ['Slack', 'slack', undefined, {}, { code: 'serverUnavailable' }],
+    [
+      'a custom server',
+      `custom:${uuid('1')}`,
+      undefined,
+      {},
+      { code: 'serverUnavailable' },
+    ],
+    ['an unknown project', 'notion', uuid('ff'), {}, { code: 'notFound' }],
+    [
+      'another organization’s project',
+      'notion',
+      WEB,
+      { ownerOrganizationId: 2 },
+      { code: 'notFound' },
+    ],
+    [
+      'a project the admin can’t change',
+      'notion',
+      MOBILE,
+      {},
+      { code: 'permissionDenied' },
+    ],
+    [
+      'a deleted project',
+      'notion',
+      WEB,
+      { state: 'DELETED' },
+      { code: 'notFound' },
+    ],
+    [
+      'a full project',
+      'notion',
+      WEB,
+      { capabilitySetup: full() },
+      { payload: { kind: 'failed_precondition' } },
+    ],
+  ])(
+    'refuses %s before anything is created',
+    async (_name, serverKey, projectId, state, refusal) => {
+      Object.assign(stored(WEB), state);
+      await expect(connect(serverKey, projectId)).rejects.toMatchObject(
+        refusal,
+      );
+      expect(world.started).toEqual([]);
+    },
+  );
+
+  it('takes the new connection away again when the project keeps changing', async () => {
+    let interfering = 5;
+    world.beforeProjectWrite = () => {
+      if (interfering-- > 0)
+        assign(stored(WEB), { capabilitySetupRevision: { increment: 1 } });
     };
-    mobileSetup.connectors.limits = { [GITHUB]: ['search'] };
-    const connection = await setOrganizationConnectionProjects(
-      ADMIN,
-      ORG.externalId,
-      GITHUB,
-      { everyProject: true, expectedEveryProject: false, changes: [] },
+    await expect(connect('notion', WEB)).rejects.toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'same_idempotency_key' } },
+    });
+    expect(heldConnections()).not.toContain(NEW);
+  });
+
+  it('never writes back a connection removed while it is being shared', async () => {
+    world.beforeProjectWrite = () => {
+      world.beforeProjectWrite = () => {};
+      tables.connections = tables.connections.filter(
+        (row) => row.externalId !== NEW,
+      );
+      assign(stored(WEB), { capabilitySetupRevision: { increment: 1 } });
+    };
+    await expect(connect('notion', WEB)).rejects.toMatchObject({
+      code: 'notFound',
+    });
+    expect(JSON.stringify(tables.projects)).not.toContain(NEW);
+  });
+});
+
+describe('choosing where a connection is used', () => {
+  beforeEach(() => {
+    tables.projects.push(
+      project(9, PRIVATE, 'Private notes', null, { visibility: 'PRIVATE' }),
     );
-    expect(connection).toMatchObject({
+  });
+
+  it('becomes a default while every project not chosen, private ones included, stays off', async () => {
+    stored(MOBILE).capabilitySetup = setup([], [LINEAR], {
+      [GITHUB]: ['search'],
+    });
+    expect(
+      await setProjects(GITHUB, { ...NO_CHANGE, everyProject: true }),
+    ).toMatchObject({
       organizationDefault: true,
       projects: [{ id: WEB, name: 'Acme web' }],
     });
-    expect(world.defaults?.connectorItems).toEqual([
-      { kind: 'connector', id: LINEAR },
-      { kind: 'connector', id: GITHUB },
+    expect(tables.defaults).toMatchObject([
+      { connectorItems: [ref(LINEAR), ref(GITHUB)], revision: 2 },
     ]);
-    // Neither used it, so each is switched off rather than given it.
-    expect(connectorsOf(MOBILE)).toMatchObject({
-      removed: [
-        { kind: 'connector', id: LINEAR },
-        { kind: 'connector', id: GITHUB },
-      ],
-    });
-    expect(connectorsOf(PRIVATE)).toMatchObject({
-      removed: [{ kind: 'connector', id: GITHUB }],
-    });
-    expect(connectorsOf(MOBILE)).toMatchObject({
+    expect(connectorsOf(MOBILE)).toEqual({
+      added: [],
+      removed: [ref(LINEAR), ref(GITHUB)],
       limits: { [GITHUB]: ['search'] },
     });
+    expect(connectorsOf(PRIVATE)).toMatchObject({ removed: [ref(GITHUB)] });
   });
 
-  it('stops being a default, applying the changed projects and keeping the rest', async () => {
-    // A private project that only inherited the default: admins can't see
-    // it to choose, so it doesn't keep it, but its own tool limit stays.
-    addPrivateProject();
-    const privateProject = world.projects.find(
-      (project) => project.externalId === PRIVATE,
+  it('stops being a default: visible projects keep it, chosen ones gain it, private and archived ones are not bound', async () => {
+    const limited = setup([], [], { [LINEAR]: ['search'] });
+    stored(PRIVATE).capabilitySetup = limited;
+    tables.projects.push(
+      project(8, uuid('b8'), 'Old', null, { state: 'ARCHIVED' }),
     );
-    if (privateProject)
-      privateProject.capabilitySetup = {
-        version: 1,
-        added: [],
-        removed: [],
-        dismissedRecommendations: [],
-        connectors: {
-          added: [],
-          removed: [],
-          limits: { [LINEAR]: ['search'] },
-        },
-      };
-    const connection = await setOrganizationConnectionProjects(
-      ADMIN,
-      ORG.externalId,
-      LINEAR,
-      {
-        everyProject: false,
-        expectedEveryProject: true,
-        changes: [{ projectId: MOBILE, use: true, using: false }],
-      },
-    );
-    expect(connection.organizationDefault).toBe(false);
-    expect(connection.projects.map((project) => project.id).sort()).toEqual(
-      [WEB, MOBILE].sort(),
-    );
-    expect(connection.projects.map((project) => project.id)).not.toContain(
-      PRIVATE,
-    );
-    expect(connectorsOf(PRIVATE)).toEqual({
-      added: [],
-      removed: [],
-      limits: { [LINEAR]: ['search'] },
+    const { organizationDefault, projects } = await setProjects(LINEAR, {
+      everyProject: false,
+      expectedEveryProject: true,
+      changes: [{ projectId: MOBILE, use: true, using: false }],
     });
-    // Web used it through the default: it now holds it, with its limit.
-    expect(connectorsOf(WEB)).toMatchObject({
-      added: [
-        { kind: 'connector', id: GITHUB },
-        { kind: 'connector', id: LINEAR },
-      ],
+    expect(organizationDefault).toBe(false);
+    expect(projects.map(({ id }) => id)).toEqual([WEB, MOBILE]);
+    expect(stored(PRIVATE).capabilitySetup).toEqual(limited);
+    expect(stored(uuid('b8')).capabilitySetup).toBeNull();
+    expect(connectorsOf(WEB)).toEqual({
+      added: [ref(GITHUB), ref(LINEAR)],
+      removed: [],
       limits: { [LINEAR]: ['list_issues'] },
     });
   });
 
-  it('never binds an archived project that only inherited the default', async () => {
-    world.projects.push({
-      id: 8,
-      externalId: '00000000-0000-4000-8000-0000000000b8',
-      name: 'Old service',
-      state: 'ARCHIVED',
-      visibility: 'ORGANIZATION',
-      purpose: 'PROJECT',
-      capabilitySetup: null,
-      capabilitySetupRevision: 1,
-    });
-    await setOrganizationConnectionProjects(ADMIN, ORG.externalId, LINEAR, {
-      everyProject: false,
-      expectedEveryProject: true,
-      changes: [],
-    });
-    // Restored later, it doesn't have it.
-    expect(
-      connectorsOf('00000000-0000-4000-8000-0000000000b8'),
-    ).toBeUndefined();
-  });
-
-  it('keeps a switch-off a project stored while it adds the connection itself', async () => {
-    const mobile = world.projects.find(
-      (project) => project.externalId === MOBILE,
-    );
-    if (mobile)
-      mobile.capabilitySetup = {
-        version: 1,
-        added: [],
-        removed: [],
-        dismissedRecommendations: [],
-        connectors: {
-          added: [{ kind: 'connector', id: LINEAR }],
-          removed: [{ kind: 'connector', id: LINEAR }],
-          limits: {},
-        },
-      };
-    await setOrganizationConnectionProjects(ADMIN, ORG.externalId, LINEAR, {
+  it('turns one project off, with its tool limits, and leaves other projects’ choices alone', async () => {
+    const both = setup([LINEAR], [LINEAR]);
+    stored(MOBILE).capabilitySetup = both;
+    await setProjects(LINEAR, {
       everyProject: true,
       expectedEveryProject: true,
       changes: [{ projectId: WEB, use: false, using: true }],
     });
-    expect(connectorsOf(MOBILE)).toMatchObject({
-      added: [{ kind: 'connector', id: LINEAR }],
-      removed: [{ kind: 'connector', id: LINEAR }],
+    expect(connectorsOf(WEB)).toEqual({
+      added: [ref(GITHUB)],
+      removed: [ref(LINEAR)],
+      limits: {},
     });
+    expect(stored(MOBILE).capabilitySetup).toEqual(both);
   });
 
-  it('refuses, writing nothing, when the default or a changed project moved since it was read', async () => {
-    const before = JSON.stringify(world.projects);
-    const refused = (
-      input: Parameters<typeof setOrganizationConnectionProjects>[3],
-    ) =>
-      codeOf(() =>
-        setOrganizationConnectionProjects(ADMIN, ORG.externalId, LINEAR, input),
-      );
-    // Read as not a default; it is one.
-    expect(
-      await refused({
-        everyProject: true,
-        expectedEveryProject: false,
-        changes: [],
-      }),
-    ).toBe('changed');
-    // Read Acme web as not using it; it does.
-    expect(
-      await refused({
-        everyProject: true,
-        expectedEveryProject: true,
-        changes: [{ projectId: WEB, use: false, using: false }],
-      }),
-    ).toBe('changed');
-    expect(JSON.stringify(world.projects)).toBe(before);
+  const change = (projectId: string, use: boolean, using: boolean) => ({
+    everyProject: true,
+    expectedEveryProject: true,
+    changes: [{ projectId, use, using }],
   });
-
-  it('never changes a project an admin can’t see, and refuses members', async () => {
-    addPrivateProject();
-    expect(
-      await codeOf(() =>
-        setOrganizationConnectionProjects(ADMIN, ORG.externalId, GITHUB, {
-          everyProject: false,
-          expectedEveryProject: false,
-          changes: [{ projectId: PRIVATE, use: true, using: false }],
-        }),
-      ),
-    ).toBe('notFound');
-    expect(
-      await codeOf(() =>
-        setOrganizationConnectionProjects(MEMBER, ORG.externalId, GITHUB, {
-          everyProject: true,
-          expectedEveryProject: false,
-          changes: [],
-        }),
-      ),
-    ).toBe('permissionDenied');
-  });
-});
-
-it('hides retired Slack rows and refuses their old routes and tool listings', async () => {
-  const { getOrganizationProxyConnection, getOrganizationProxyConnectionById } =
-    jest.requireActual<typeof import('@/lib/mcp-connections/service')>(
-      '@/lib/mcp-connections/service',
-    );
-  const existing = world.connections[0];
-  if (!existing) throw new Error('missing connection fixture');
-  Object.assign(existing, {
-    serverKey: 'slack',
-    identityKind: 'BOT',
-    routeId: 'old-slack',
-  });
-
-  const { connections } = await listOrganizationConnections(
-    ADMIN,
-    ORG.externalId,
-  );
-  expect(connections.map(({ id }) => id)).not.toContain(existing.externalId);
-  await expect(
-    reconnectOrganizationConnection({
-      user: { id: ADMIN },
-      brand: { id: 'canopy', displayName: 'Canopy' },
-      organizationId: ORG.externalId,
-      connectionId: existing.externalId,
-    }),
-  ).rejects.toMatchObject({ code: 'notFound' });
-  await expect(
-    getOrganizationProxyConnection('old-slack', 'canopy'),
-  ).resolves.toEqual({
-    ok: false,
-    reason: 'not_found',
-  });
-  await expect(
-    getOrganizationProxyConnectionById(ORG.id, existing.externalId),
-  ).resolves.toBeNull();
-});
-
-it('starts personal Slack discovery and refuses organization Slack before discovery', async () => {
-  const { startConnection } = jest.requireActual<
-    typeof import('@/lib/mcp-connections/service')
-  >('@/lib/mcp-connections/service');
-  const slack = {
-    user: { id: ADMIN },
-    brand: { id: 'canopy', displayName: 'Canopy' },
-    serverKey: 'slack',
-  };
-  await expect(
-    startConnection({ ...slack, owner: { organizationId: ORG.id } }),
-  ).rejects.toMatchObject({ code: 'server_not_found' });
-  expect(signIn.outbound).toEqual([]);
-  await startConnection(slack).catch(() => null);
-  expect(signIn.outbound[0]).toMatch(/^https:\/\/mcp\.slack\.com\//);
-});
-
-describe('clean endings (CAN-6253)', () => {
-  const service = (): typeof import('@/lib/mcp-connections/service') =>
-    jest.requireActual('@/lib/mcp-connections/service');
-  const BRAND = { id: 'canopy', displayName: 'Canopy' };
-  const archive = (externalId: string) => {
-    const project = world.projects.find((row) => row.externalId === externalId);
-    if (project) project.state = 'ARCHIVED';
-    return project?.id ?? 0;
-  };
-
-  it('offers an admin who archived a project the connections no active project uses now', async () => {
-    // Acme web holds Linear (a default Acme mobile switched off) and GitHub.
-    const web = archive(WEB);
-    expect(
-      await connectionsOnlyArchivedProjectUsed(db as never, ADMIN, ORG.id, web),
-    ).toEqual([
-      { id: LINEAR, name: 'Acme Linear' },
-      { id: GITHUB, name: 'GitHub' },
-    ]);
-    // A plain member can't disconnect them, so is offered nothing.
-    expect(
-      await connectionsOnlyArchivedProjectUsed(
-        db as never,
-        MEMBER,
-        ORG.id,
-        web,
-      ),
-    ).toEqual([]);
-  });
-
-  it('never offers a connection another active project still uses, or one already disconnected', async () => {
-    const mobile = world.projects.find((row) => row.externalId === MOBILE);
-    if (mobile)
-      mobile.capabilitySetup = {
-        version: 1,
-        added: [],
-        removed: [],
-        dismissedRecommendations: [],
-        connectors: {
-          added: [{ kind: 'connector', id: GITHUB }],
-          removed: [],
-          limits: {},
-        },
-      };
-    const linear = world.connections.find((row) => row.externalId === LINEAR);
-    if (linear) linear.status = 'DISCONNECTED';
-    expect(
-      await connectionsOnlyArchivedProjectUsed(
-        db as never,
-        ADMIN,
-        ORG.id,
-        archive(WEB),
-      ),
-    ).toEqual([]);
-  });
-
-  it('refuses a reconnect whose admin was demoted after the first check, before the connection is rewritten', async () => {
-    // A reconnect of a bearer-token connection checks the role, then rewrites
-    // the row; the admin is demoted in between.
-    world.heldRole = 'MEMBER';
-    expect(
-      await codeOf(() =>
-        service().startConnection({
-          user: { id: ADMIN },
-          brand: BRAND,
-          serverKey: 'linear',
-          bearerToken: 'lin_api_0123456789abcdef',
-          owner: { organizationId: ORG.id },
-        }),
-      ),
-    ).toBe('organization_admin_required');
-    expect(signIn.rows).toEqual([]);
-    // Still an admin, the same start is written (what it answers after the
-    // write isn't the point here).
-    world.heldRole = 'ADMIN';
-    await service()
-      .startConnection({
-        user: { id: ADMIN },
-        brand: BRAND,
-        serverKey: 'linear',
-        bearerToken: 'lin_api_0123456789abcdef',
-        owner: { organizationId: ORG.id },
-      })
-      .catch(() => null);
-    expect(signIn.rows).toEqual([
-      expect.objectContaining({
-        ownerType: 'ORGANIZATION',
-        ownerOrganizationId: ORG.id,
-        status: 'CONNECTED',
-      }),
-    ]);
-  });
-});
-
-describe('sharing an admin’s own connector with a project (CAN-6251)', () => {
-  const NEW = '00000000-0000-4000-8000-0000000000c9';
-  const share = (projectId: string) => () =>
-    connectOrganizationConnection({
-      user: { id: ADMIN },
-      brand: { id: 'canopy', displayName: 'Canopy' },
-      organizationId: ORG.externalId,
-      serverKey: 'notion',
-      projectId,
-    });
-
-  it('offers an admin their own connectors the organization can hold, one per service, and never their sign-in', async () => {
-    const listed = await listOrganizationConnections(
-      ADMIN,
-      ORG.externalId,
-      undefined,
-      'canopy',
-    );
-    expect(listed.catalog?.map((entry) => entry.serverKey)).not.toContain(
-      'slack',
-    );
-    // Sentry has several endpoints, which the share cannot choose between.
-    // Sorted by the name shown, the label when there is one.
-    expect(listed.yours).toEqual([
-      { serverKey: 'linear', name: 'My Linear' },
-      { serverKey: 'notion', name: 'Notion' },
-    ]);
-  });
-
-  it('starts a fresh sign-in as the organization and adds the new connection to the project at once', async () => {
-    const result = await share(WEB)();
-    expect(result).toMatchObject({
-      signInPath: '/api/mcp-connections/authorize?state=s',
-      connectionId: NEW,
-    });
-    // The organization's own sign-in, never a copy of the admin's.
-    expect(started).toEqual([
-      expect.objectContaining({
-        serverKey: 'notion',
-        owner: { organizationId: ORG.id },
-      }),
-    ]);
-    const web = world.projects.find((project) => project.id === 1);
-    expect(web?.capabilitySetupRevision).toBe(4);
-    expect(web?.capabilitySetup).toMatchObject({
-      connectors: {
-        added: [
-          { kind: 'connector', id: GITHUB },
-          { kind: 'connector', id: NEW },
-        ],
-        limits: { [LINEAR]: ['list_issues'] },
-      },
-    });
-  });
-
-  it('takes the new connection away again when it can’t be added to the project', async () => {
-    // Editors keep saving over the project while the share adds to it.
-    let interfering = 5;
-    world.beforeProjectWrite = (id) => {
-      const project = world.projects.find((row) => row.id === id);
-      if (project && interfering > 0) {
-        interfering -= 1;
-        project.capabilitySetupRevision += 1;
-      }
-    };
-    await expect(share(WEB)()).rejects.toMatchObject({
-      payload: { kind: 'unavailable', retry: { kind: 'same_idempotency_key' } },
-    });
-    expect(world.connections.map((row) => row.externalId)).toEqual([
-      LINEAR,
-      GITHUB,
-    ]);
-  });
-
-  it('refuses a project the admin can’t change, or that isn’t active, before anything is created', async () => {
-    expect(await codeOf(share('00000000-0000-4000-8000-0000000000ff'))).toBe(
+  it.each<[string, Projects, string]>([
+    [
+      'the default moved since it was read',
+      { ...NO_CHANGE, everyProject: true },
+      'changed',
+    ],
+    [
+      'a chosen project moved since it was read',
+      change(WEB, false, false),
+      'changed',
+    ],
+    [
+      'the admin can’t see a chosen project',
+      change(PRIVATE, false, true),
       'notFound',
-    );
-    expect(await codeOf(share(MOBILE))).toBe('permissionDenied');
-    const web = world.projects.find((project) => project.id === 1);
-    if (web) web.state = 'DELETED';
-    expect(await codeOf(share(WEB))).toBe('notFound');
-    expect(started).toEqual([]);
+    ],
+  ])('writes nothing when %s', async (_name, input, code) => {
+    const before = structuredClone(tables);
+    await expect(setProjects(LINEAR, input)).rejects.toMatchObject({ code });
+    expect(tables).toEqual(before);
   });
 
-  it('never writes back a connection removed while the share adds it', async () => {
-    world.beforeProjectWrite = (id) => {
-      const project = world.projects.find((row) => row.id === id);
-      // The admin deletes the new connection between the read and the write.
-      world.connections = world.connections.filter(
-        (row) => row.externalId !== NEW,
-      );
-      if (project) project.capabilitySetupRevision += 1;
-      world.beforeProjectWrite = undefined;
-    };
-    expect(await codeOf(share(WEB))).toBe('notFound');
-    expect(JSON.stringify(world.projects)).not.toContain(NEW);
-  });
-});
-
-describe('the usage list (CAN-6249)', () => {
-  const PRIYA = {
-    id: ADMIN,
-    externalId: '00000000-0000-4000-8000-0000000000d1',
-    name: 'Priya',
-  };
-  const SAM = {
-    id: MEMBER,
-    externalId: '00000000-0000-4000-8000-0000000000d2',
-    name: 'Sam',
-  };
-  const events = [1, 2, 3, 4, 5].map((n) => ({
-    id: BigInt(n),
-    organizationId: ORG.id,
-    createdAt: new Date(Date.UTC(2026, 10, 17, 0, n)),
-    connectionId: n % 2 === 0 ? 2 : 1,
-    connectionName: n % 2 === 0 ? 'GitHub' : 'Acme Linear',
-    userId: n <= 3 ? ADMIN : MEMBER,
-    trackedWorkspaceId: n === 5 ? null : 1,
-    projectName: n === 5 ? null : 'Acme web',
-    chatId: n === 5 ? null : `chat-${n}`,
-    runKind: 'attended',
-    method: 'tools/call',
-    tool: 'list_issues',
-    outcome: n === 4 ? 'REFUSED' : 'ALLOWED',
-    reason: n === 4 ? 'toolLimited' : null,
-  }));
-  type Where = {
-    organizationId?: number;
-    connectionId?: number;
-    trackedWorkspaceId?: number;
-    userId?: number;
-    id?: { lt: bigint };
-    externalId?: string;
-    user?: { externalId: string };
-  };
-  const people = [PRIYA, SAM];
-  const usageDb = {
-    ...db,
-    organizationUser: {
-      ...db.organizationUser,
-      findFirst: async ({ where }: { where: Where }) => {
-        const person = people.find(
-          (entry) => entry.externalId === where.user?.externalId,
-        );
-        return person ? { userId: person.id } : null;
+  it('refuses one more default than an organization can hold', async () => {
+    tables.defaults[0].connectorItems = full();
+    await expect(
+      setProjects(GITHUB, { ...NO_CHANGE, everyProject: true }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        code: 'core.integration.sharedConnection.tooMany',
       },
-      findMany: async () =>
-        people.map((person) => ({
-          user: { externalId: person.externalId, name: person.name },
-        })),
-    },
-    trackedWorkspace: {
-      ...db.trackedWorkspace,
-      findFirst: async ({ where }: { where: Where }) =>
-        world.projects.find((row) => row.externalId === where.externalId) ??
-        null,
-      findMany: async () =>
-        world.projects.map((row) => ({
-          externalId: row.externalId,
-          name: row.name,
-        })),
-    },
-    mcpConnection: {
-      ...db.mcpConnection,
-      findMany: async () =>
-        world.connections.map((row) => ({
-          externalId: row.externalId,
-          label: row.label,
-          displayName: row.displayName,
-        })),
-    },
-    sharedConnectionUsageEvent: {
-      findMany: async ({ where, take }: { where: Where; take: number }) =>
-        events
-          .filter(
-            (row) =>
-              row.organizationId === where.organizationId &&
-              (where.connectionId === undefined ||
-                row.connectionId === where.connectionId) &&
-              (where.trackedWorkspaceId === undefined ||
-                row.trackedWorkspaceId === where.trackedWorkspaceId) &&
-              (where.userId === undefined || row.userId === where.userId) &&
-              (where.id === undefined || row.id < where.id.lt),
-          )
-          .sort((left, right) => Number(right.id - left.id))
-          .slice(0, take)
-          .map((row) => ({
-            ...row,
-            connection:
-              world.connections.find(
-                (entry) => entry.id === row.connectionId,
-              ) ?? null,
-            user: people.find((person) => person.id === row.userId) ?? null,
-            trackedWorkspace:
-              world.projects.find(
-                (entry) => entry.id === row.trackedWorkspaceId,
-              ) ?? null,
-          })),
-    },
-  } as unknown as Parameters<typeof listSharedConnectionUses>[2];
-
-  const list = (
-    userId: number,
-    input: Omit<
-      Parameters<typeof listSharedConnectionUses>[1],
-      'organizationId'
-    > = {},
-  ) =>
-    listSharedConnectionUses(
-      userId,
-      { organizationId: ORG.externalId, ...input },
-      usageDb,
-    );
-
-  it('pages newest first, with who, where and what, for admins only', async () => {
-    const first = await list(ADMIN, { limit: 2 });
-    expect(first.uses.map((use) => use.id)).toEqual(['5', '4']);
-    expect(first.uses[1]).toMatchObject({
-      connection: { id: GITHUB, name: 'GitHub' },
-      person: { id: SAM.externalId, name: 'Sam' },
-      project: { id: WEB, name: 'Acme web' },
-      outcome: 'refused',
-      reason: 'toolLimited',
     });
-    // A use without a valid claim has no project.
-    expect(first.uses[0]?.project).toBeNull();
-    expect(first.nextCursor).toBe('4');
-    const rest = await list(ADMIN, { limit: 5, cursor: '4' });
-    expect(rest.uses.map((use) => use.id)).toEqual(['3', '2', '1']);
-    expect(rest.nextCursor).toBeNull();
-    expect(first.filters.people.map((person) => person.name)).toEqual([
-      'Priya',
-      'Sam',
-    ]);
-    expect(await codeOf(() => list(MEMBER))).toBe('permissionDenied');
   });
 
-  it('filters by connection, project and person; a foreign one matches nothing', async () => {
-    expect(
-      (await list(ADMIN, { connectionId: LINEAR })).uses.map((use) => use.id),
-    ).toEqual(['5', '3', '1']);
-    expect(
-      (await list(ADMIN, { personId: SAM.externalId })).uses.map(
-        (use) => use.id,
-      ),
-    ).toEqual(['5', '4']);
-    expect(
-      (
-        await list(ADMIN, { projectId: WEB, personId: PRIYA.externalId })
-      ).uses.map((use) => use.id),
-    ).toEqual(['3', '2', '1']);
-    expect(
-      (
-        await list(ADMIN, {
-          connectionId: '00000000-0000-4000-8000-0000000000ff',
-        })
-      ).uses,
-    ).toEqual([]);
-  });
+  function full() {
+    return Array.from({ length: CAPABILITY_SETUP_ITEM_LIMIT }, (_, n) =>
+      ref(uuid(String(n))),
+    );
+  }
 });

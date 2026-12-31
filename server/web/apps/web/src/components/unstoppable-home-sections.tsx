@@ -76,28 +76,10 @@ import {
   PRIVACY_SUBTITLE,
 } from '@/content/unstoppable-privacy-page';
 
-/**
- * Homepage sections for the hosted marketing surface, implemented 1:1 from the
- * "Unstoppable homepage" Figma capture (node 48:16868): the split hero with its
- * full-bleed action band and framed desktop-app window, the alternating
- * power-user feature rows, tool feature cards, and the inverse CTA.
- *
- * Shared by the homepage and `/code`; `/work` keeps its own layout. All
- * colors come from the design-system tokens (see the module CSS); the Figma
- * hex values are mapped there, never restated here.
- */
-
-/** Stable-vs-internal download configuration the smart hero button needs. */
 export type HomeHeroDownload = MarketingDownloadConfig;
 
 export { HOME_HERO_SUBTITLE } from '@/lib/landing-copy';
 
-/**
- * The 20px provider marks from the action band (Figma 48:16940). Each
- * path is the exported Figma asset verbatim; Claude keeps its official brand
- * orange, the monochrome marks inherit the band's ink so they invert with the
- * color mode.
- */
 function ClaudeProviderMark({ size }: { size?: number } = {}): JSX.Element {
   return (
     <svg
@@ -148,11 +130,6 @@ const PROVIDER_MARKS: readonly {
   { id: 'cursor', label: 'Cursor', Mark: CursorProviderMark },
 ];
 
-/*
- * The homepage subtitle already says to use your own subscriptions, so its
- * row only names the agents and notes that more are supported. Product
- * heroes keep the subscription framing.
- */
 const PROVIDER_ROW_COPY = {
   subscription: { label: 'Bring your own subscription with', more: null },
   'works-with': { label: 'Works with', more: 'and more' },
@@ -163,14 +140,12 @@ const PROVIDER_LIST_FORMAT = new Intl.ListFormat('en', {
   type: 'conjunction',
 });
 
-/** Identical provider marks in every download-first marketing hero. */
 export function HomeAgentProviders({
   variant = 'subscription',
 }: {
   variant?: keyof typeof PROVIDER_ROW_COPY;
 }): JSX.Element {
   const copy = PROVIDER_ROW_COPY[variant];
-  // Built from the marks, so the accessible name always lists what is shown.
   const providerNames = PROVIDER_MARKS.map(({ label }) => label);
   const groupLabel = `${copy.label} ${PROVIDER_LIST_FORMAT.format(
     copy.more === null ? providerNames : [...providerNames, 'more'],
@@ -208,11 +183,6 @@ export function HomeAgentProviders({
   );
 }
 
-/**
- * Centered hero: announcement pill, headline and lede, the download actions
- * and provider row, then the framed desktop-app window on the tiled inverse
- * panel.
- */
 export function HomeHero({
   defaultColorMode,
   nonce,
@@ -228,7 +198,6 @@ export function HomeHero({
   defaultColorMode?: 'light' | 'dark' | 'system';
   subtitle?: string;
   headline?: readonly string[];
-  /** Renders the open-source announcement pill above the headline. */
   sourceRepository?: BrandSourceRepository | null;
 }): JSX.Element {
   return (
@@ -247,9 +216,6 @@ export function HomeHero({
             target="_blank"
           >
             <span className={styles.announcementBody}>
-              {/* Only one variant is displayed per breakpoint, and
-                  `display: none` keeps the other out of the accessibility
-                  tree, so the link reads once. */}
               <span className={styles.announcementFull}>
                 Our desktop and mobile apps are open source
               </span>
@@ -289,7 +255,6 @@ export function HomeHero({
   );
 }
 
-/** The same framed app preview, including its theme-aware phone raster. */
 export function HomeHeroPreview({
   nonce,
   defaultColorMode,
@@ -318,15 +283,12 @@ export function HomeHeroPreview({
 
 interface ScaleRow {
   id: keyof typeof WORK_FEATURE_COPY;
-  /** Product capture floating on the row's tiled panel. */
   Mock: () => JSX.Element;
-  /** Heading lines, one per array entry, exactly as the design breaks them. */
   headline: readonly string[];
   body: string;
   graphic?: ProductGraphicKind;
 }
 
-/** Explicit product-only copy/art overrides; the shared defaults stay intact. */
 export type HomeFeatureOverrides = Partial<
   Record<
     ScaleRow['id'],
@@ -465,11 +427,6 @@ function ScaleFeatureRow({
   );
 }
 
-/**
- * "Less to keep in your head" (Figma 57:28492): feature rows
- * alternating a tiled panel with a product capture and a hairline-topped text
- * column.
- */
 function HomeScaleSection({
   heroDownload,
   mobileApps,
@@ -519,9 +476,7 @@ interface FrontierCard {
   id: string;
   title: string;
   body: string;
-  /** Capture that floats over the card on hover (Figma 64:31817). */
   graphic?: () => JSX.Element;
-  /** The work page keeps its own capture where the code card's differs. */
   workGraphic?: () => JSX.Element;
 }
 
@@ -693,10 +648,6 @@ const TOOL_APPLETS = [
   { kind: 'terminal', provider: 'cursor', x: 110, y: 74, turn: -8 },
 ] as const;
 
-/**
- * Server and browser `Math.atan2`/`Math.hypot` can differ in the last digits,
- * so the vortex transforms are rounded to a fixed precision to hydrate stably.
- */
 const roundTransformValue = (value: number): number => Number(value.toFixed(3));
 
 const TOOL_VORTEX_TRANSFORMS = TOOL_APPLETS.map(({ x, y }) => {
@@ -707,7 +658,6 @@ const TOOL_VORTEX_TRANSFORMS = TOOL_APPLETS.map(({ x, y }) => {
   return `translate(200 160) rotate(${angle}) scale(${scale}) translate(-200 -160)`;
 });
 
-/** Each tapered spiral begins beneath an applet and collapses into the hub. */
 function ToolsGraphic({
   audience = 'code',
 }: {
@@ -839,7 +789,6 @@ function QuietGraphic(): JSX.Element {
   );
 }
 
-/** One session, two views: the chat view beside Claude Code's own TUI. */
 function ChatOrTerminalGraphic(): JSX.Element {
   return (
     <div
@@ -918,7 +867,6 @@ const FRONTIER_CARDS: readonly FrontierCard[] = [
   },
 ];
 
-/** The homepage's feature-card styling, with the former /code slideshow copy. */
 export function HomeFrontierSection({
   audience = 'code',
 }: {
@@ -1068,17 +1016,8 @@ function HomeMobileFeature({
   );
 }
 
-/**
- * "Built from the ground up for agentic coding" (Figma 57:29268): inverse band
- * with the tile pattern fading out beneath the heading.
- */
 const COMPARISON_COMPETITORS = ['Cursor', 'Orca', 'Conductor'] as const;
 
-/**
- * One comparison glyph. The state and any qualification are real (visually
- * hidden) cell text, read with the cell's row and column headers; the icon is
- * decorative. Qualified results also expose a native keyboard/touch disclosure.
- */
 function CompareMark({
   value,
   note,
@@ -1137,7 +1076,6 @@ function CompareMark({
   );
 }
 
-/** Shared comparison rows in the homepage's own styling. */
 export function HomeCompareSection({
   mode = 'code',
   productName = 'this workspace',
@@ -1221,11 +1159,6 @@ export function HomeCompareSection({
   );
 }
 
-/**
- * One FAQ row. `armed` flips on the first toggle so the closing animation
- * only ever plays after a real open, never on page load.
- */
-/** "Frequently asked questions": the shared FAQ in the homepage's own styling. */
 export function HomeFaqSection({
   items,
   title = 'FAQs',
@@ -1331,7 +1264,6 @@ function HomePrivacyFeature({
 }: {
   visualSide?: 'start' | 'end';
   body?: string;
-  /** Adds a "Read the source" link: open source backs the privacy claim. */
   sourceRepository?: BrandSourceRepository | null;
 }): JSX.Element {
   return (
@@ -1367,7 +1299,6 @@ function HomePrivacyFeature({
   );
 }
 
-/** The final feature row leads into comparison, reusing its graphic and download UI. */
 function HomeFactorySection({
   heroDownload,
   mobileApps,
@@ -1500,7 +1431,6 @@ export function OrderedHomeFeature({
   }
 }
 
-/** Shared verbatim features; focused products may lead with a relevant row. */
 export function HomeFeatureSections({
   heroDownload,
   mobileApps,
@@ -1520,7 +1450,6 @@ export function HomeFeatureSections({
   startIndex?: number;
   audience?: 'code' | 'work';
   overrides?: HomeFeatureOverrides;
-  /** Links the privacy row to the source. Never forwarded to `work` rows. */
   sourceRepository?: BrandSourceRepository | null;
 }): JSX.Element {
   if (audience === 'work') {

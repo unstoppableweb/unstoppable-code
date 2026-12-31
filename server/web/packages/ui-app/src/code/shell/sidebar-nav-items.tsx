@@ -11,6 +11,7 @@ import {
   CustomizeIcon,
   FeedIcon,
   HistoryIcon,
+  RaisedHandIcon,
   RemoteControlIcon,
   ShareIcon,
   WorkflowsIcon,
@@ -18,21 +19,10 @@ import {
 import { ClaudeLogo } from '@canopy/ui-shared/icons';
 import { ARTIFACTS_PAGE_TITLE } from '../../shared-artifacts/page-labels';
 import { OrchestratorGlyph } from '../../orchestrator/OrchestratorGlyph';
+import { DECISIONS_COPY } from '../../bots/decisions/decisions-copy';
 
-/**
- * Re-exported so hosts get the key union from one import alongside the
- * registry. Deriving it locally from `SIDEBAR_NAV_ITEM_KEYS` would collapse to
- * `string` — that export is deliberately widened for untrusted persisted
- * layouts — and silently drop the exhaustiveness `Record<SidebarNavItemKey,
- * SidebarNavItemDef>` below is there to enforce.
- */
 export type { SidebarNavItemKey };
 
-/**
- * Desktop's sidebar row icon size, which the shared sidebar now matches (web
- * chat parity, slice 6). Hosts may still pass their own size rather than the
- * registry baking one in.
- */
 const DEFAULT_NAV_ICON_SIZE = 16;
 
 export interface SidebarNavItemDef {
@@ -41,15 +31,6 @@ export interface SidebarNavItemDef {
   readonly icon: JSX.Element;
 }
 
-/**
- * Label + icon per canonical nav key, shared by the desktop sidebar and the
- * web portal sidebar so the two render one vocabulary rather than two
- * hand-maintained lists.
- *
- * Presentation-only: ordering comes from the `SidebarNavLayout` model in
- * `@canopy/protocol/sidebar`, and activation, active-page state, and
- * availability are resolved by each host at render time.
- */
 export function getSidebarNavItemDefs(
   iconSize: number = DEFAULT_NAV_ICON_SIZE,
 ): Record<SidebarNavItemKey, SidebarNavItemDef> {
@@ -57,7 +38,6 @@ export function getSidebarNavItemDefs(
     'app-advisor': {
       key: 'app-advisor',
       label: ORCHESTRATOR_LABEL,
-      // CAN-10020: the avatar picked in its settings, else its mark.
       icon: (
         <OrchestratorGlyph
           size="xs"
@@ -65,7 +45,11 @@ export function getSidebarNavItemDefs(
         />
       ),
     },
-    // One row for the Automations, Pipelines and Watchers panels (CAN-3980).
+    decisions: {
+      key: 'decisions',
+      label: DECISIONS_COPY.title,
+      icon: <RaisedHandIcon size={iconSize} aria-hidden="true" />,
+    },
     workflows: {
       key: 'workflows',
       label: 'Workflows',

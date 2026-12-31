@@ -2,7 +2,7 @@
 title: 'Steer or queue a message'
 description: 'Write to an agent while it works. Most Claude and Codex chats take your message mid-turn by default; others queue it. Choose Steer or Queue in Settings.'
 date: 2026-12-17
-updated: 2026-12-21
+updated: 2026-12-28
 author: drew-steadman
 category: agents-and-models
 keywords:
@@ -50,7 +50,7 @@ If the agent can't take a steer, the message goes back to the queue and says why
 
 A queued message appears in a list above the composer and sends when the current turn ends. Before it goes out, you can:
 
-- Drag it by its handle (**Drag to reorder**) to change the order.
+- Drag it by its handle (**Drag to reorder**) to change the order, or open **More actions** (•••) and choose **Move up** or **Move down**.
 - Open **More actions** (•••) and choose **Edit message**. The message opens in the composer's place with **Cancel** and **Save**, and your draft comes back afterwards.
 - Open **More actions** (•••) and choose **Delete** to remove it.
 
@@ -94,7 +94,7 @@ When a turn ends without any reply, tool result, or file change, the chat shows 
 - **Try again** sends your message again. It's off when the turn already ran tools, because it could repeat work that's done.
 - **Report this** opens a form to report the empty reply to us.
 
-A turn that another chat, a Bot, or a watcher started can end without a reply, and it doesn't show this notice. A message from a workflow or an automation still shows it, and so does a hook's prompt. If you get the notice after your own message that needed no answer, close it. Nothing is lost.
+In versions after 1.36.1, a turn that another chat, a Bot, or a watcher started can end without a reply, and it doesn't show this notice. Version 1.36.1 can show it for those turns too, and you can close it. A message from a workflow or an automation still shows it, and so does a hook's prompt. If you get the notice after your own message that needed no answer, close it. Nothing is lost.
 
 ## Next steps
 

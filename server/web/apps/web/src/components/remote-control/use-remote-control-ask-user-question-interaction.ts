@@ -25,16 +25,6 @@ type QuestionMutation = {
   failed?: boolean;
 };
 
-/**
- * Interactive AskUserQuestion (portal → desktop) for one desktop chat,
- * addressed by its workspace, worktree and chat. A Chats or cowork chat is
- * addressed by its project and work entry. Per-request in-flight/error state
- * is keyed by requestId; a projection turning the entry answered/removed, or
- * a failed command, clears/faults the busy state. Mutations are NOT added to
- * the route's waited-command allowlist — each mutation is followed by a
- * serial chat-scoped `portal.state.request` (the authoritative
- * reconciliation), mirroring the composer-setter pattern.
- */
 export function useRemoteControlAskUserQuestionInteraction(input: {
   states: RemoteControlChatSummaryEntity['pendingQuestions'];
   workspaceLocalId: string | undefined;
@@ -115,7 +105,6 @@ export function useRemoteControlAskUserQuestionInteraction(input: {
               },
             };
           });
-          // Serial chat-scoped state request = authoritative reconciliation.
           const reconcile = buildRemoteControlChatHistoryRequestCommand({
             workspaceLocalId,
             worktreeLocalId,
@@ -141,9 +130,6 @@ export function useRemoteControlAskUserQuestionInteraction(input: {
             });
           }
         } catch {
-          // Pre-host rejection: surface the retry error and drop busy so the
-          // user can try again. Host-side failures are read from
-          // failedCommandErrors.
           setQuestionMutations((prev) => {
             const current = prev[requestId];
             if (!current || current.action !== action) return prev;
@@ -163,7 +149,6 @@ export function useRemoteControlAskUserQuestionInteraction(input: {
       states,
       getDraft: getAskUserQuestionDraft,
       onDraftChange: setAskUserQuestionDraft,
-      // Disconnected relay → read-only cached cards with the reconnect helper.
       disconnected,
       getRequestStatus: (requestId) => {
         const mutation = questionMutations[requestId];

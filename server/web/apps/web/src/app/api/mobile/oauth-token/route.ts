@@ -5,9 +5,6 @@ import {
 import { consumeMobileOAuthRateLimit } from '@/lib/mobile/rate-limit';
 import { mobileRoute } from '@/lib/observability/api-route';
 
-// no-store on every response: the success body carries a reusable bearer token
-// that must not be retained by any cache, and error responses should not be
-// cached either.
 const NO_STORE_HEADERS = { 'Cache-Control': 'no-store' };
 
 function jsonError(status: number, error: string): Response {

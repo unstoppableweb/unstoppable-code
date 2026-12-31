@@ -19,15 +19,6 @@ export async function requireDigestsEnabled(
     : jsonError(404, 'Not found');
 }
 
-/**
- * Parse a preferences PATCH body.
- *
- * Deliberately returns the PATCH shape, not a fully-defaulted
- * `DigestPreferences`: an anchor the client omitted must reach the write path
- * as `undefined` so the stored value is preserved. Already-shipped desktop
- * builds send only `{daily, weekly, monthly}`, and defaulting here would reset
- * a user's chosen anchor every time they toggled a cadence.
- */
 export async function parseDigestPreferencesPatch(
   request: Request,
 ): Promise<DigestPreferencesPatch | Response> {
@@ -54,7 +45,6 @@ const OnDemandDigestRequestSchema = z.object({
 
 export type ParsedOnDemandDigestRequest = OnDemandDigestRange;
 
-/** Parse an on-demand request body; see `onDemandDigestRange` for the rules. */
 export async function parseOnDemandDigestRequest(
   request: Request,
   now: Date,
@@ -81,19 +71,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** A validated digest sharing mutation. */
 export type DigestShareUpdate =
   | { action: 'rotate' }
   | { action: 'set-sharing'; sharingEnabled: boolean };
 
-/**
- * Narrow a sharing-update request body without asserting its shape.
- *
- * Both share routes previously cast `await request.json()` to
- * `Record<string, unknown>`, which the repo's "no `as` casting" rule forbids
- * and which quietly asserts the body is an object — a JSON array or scalar
- * would have reached the property reads.
- */
 export async function parseDigestShareUpdate(
   request: Request,
 ): Promise<DigestShareUpdate | null> {

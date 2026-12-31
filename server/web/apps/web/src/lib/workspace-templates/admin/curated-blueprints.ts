@@ -5,20 +5,6 @@ export interface CuratedBlueprintSeed {
   document: SharedWorkspaceTemplateDocument;
 }
 
-/**
- * The first-party role Blueprints seeded by `npm run seed:curated-blueprints`.
- *
- * `externalId` is the row identity the seed upserts on, so it is permanent:
- * editing a document in place updates the live Blueprint, while changing an id
- * strands the old row as a second curated entry. Starter prompt ids are
- * globally unique across every Blueprint (asserted in the spec) because they
- * travel as telemetry keys, and they are stable for the same reason. Add
- * prompts by appending; edit text in place rather than renumbering.
- *
- * Each Blueprint carries more starter prompts than any surface displays. The
- * pickers show three, chosen at random per empty state, so a deep pool is what
- * makes a project feel different on the second visit.
- */
 export const CURATED_BLUEPRINTS: readonly CuratedBlueprintSeed[] = [
   {
     externalId: '6b589a6d-3747-4dd4-a6f6-6aa1a0d18de1',

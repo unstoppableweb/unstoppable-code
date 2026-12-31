@@ -1,9 +1,3 @@
-// ---------------------------------------------------------------------------
-// The cloud run location resolver over the database (CAN-6672): the
-// caller's cloud projects and worktrees as the cloud service reads them, and
-// a repository project's checkouts as a new worktree would pin them.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { CloudNotFoundError } from '@/lib/cloud/cloud-errors';
 import { CloudWorktreeError } from '@/lib/cloud/cloud-worktree-errors';
@@ -43,7 +37,6 @@ export const PRISMA_CLOUD_RUN_LOCATION_SOURCE: CloudRunLocationSource = {
       await import('@/lib/work-owner/verified-work-owner');
     let ownerAllowed = true;
     try {
-      // An owner who left the project's organization reaches nothing (REG-3091).
       await assertCloudWorkOwner(userId, row.ownerOrganization);
     } catch (error) {
       if (!(error instanceof WorkOwnerRefusedError)) throw error;
@@ -94,7 +87,6 @@ export const PRISMA_CLOUD_RUN_LOCATION_SOURCE: CloudRunLocationSource = {
   },
 };
 
-/** A checkout resolution's failure as the start's refusal. */
 export function checkoutRefusal(error: unknown): unknown {
   if (error instanceof CloudNotFoundError)
     return refuse('not_found', 'This project or worktree was not found.');
@@ -108,9 +100,6 @@ export function checkoutRefusal(error: unknown): unknown {
           details: { reason: 'github_reauth' },
         },
       );
-    // Not connected, or the app can't see the repository: asking again
-    // changes nothing until the person does (CAN-6869). Only a transient
-    // GitHub or setup state is worth retrying.
     if (error.code === 'github-cloud-disconnected')
       return refuse(
         'failed_precondition',

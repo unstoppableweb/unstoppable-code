@@ -14,7 +14,6 @@ import {
 } from '@canopy/ui-shared/lib/replay-privacy';
 import { LIFECYCLE_JOURNAL_QUARANTINE_TEST_ID } from './test-ids';
 
-/** A path or name: replay-blocked, selectable, breaking anywhere. */
 function Detail({
   label,
   value,
@@ -125,10 +124,6 @@ function EntryMessage({
   );
 }
 
-/**
- * Opens `client`'s review for a refusal; a review already open keeps its
- * state. `LifecycleJournalQuarantineHost` calls it once this module loads.
- */
 export function openLifecycleJournalQuarantineReview(
   client: CanopyClient,
 ): void {
@@ -136,7 +131,6 @@ export function openLifecycleJournalQuarantineReview(
   if (view.phase === 'closed') void open();
 }
 
-/** CAN-5335: the review and its store, loaded by `LifecycleJournalQuarantineHost`. */
 export function LifecycleJournalQuarantineReview({
   client,
   supported,
@@ -193,7 +187,6 @@ export function LifecycleJournalQuarantineReview({
         message="Deleting and archiving stay paused for every project until this folder can be read. Check its permissions, then check again."
         confirmLabel="Check again"
         errorMessage={moveError}
-        // A failure the host recorded is linked, not recorded again.
         {...(moveRecorded
           ? { errorRecordingDisabled: true as const }
           : { errorSource: 'lifecycle-journal-quarantine-move' })}
@@ -220,9 +213,7 @@ export function LifecycleJournalQuarantineReview({
             : 'Nothing is pausing deleting or archiving now. Try your action again.'
         }
         confirmLabel="Done"
-        // A failed move's re-read can land here; keep what it reported.
         errorMessage={moveError}
-        // A failure the host recorded is linked, not recorded again.
         {...(moveRecorded
           ? { errorRecordingDisabled: true as const }
           : { errorSource: 'lifecycle-journal-quarantine-move' })}
@@ -269,11 +260,9 @@ export function LifecycleJournalQuarantineReview({
       busy={moving}
       confirmDisabled={!entry.identityVerified}
       errorMessage={moveError}
-      // A failure the host recorded is linked, not recorded again.
       {...(moveRecorded
         ? { errorRecordingDisabled: true as const }
         : { errorSource: 'lifecycle-journal-quarantine-move' })}
-      // Lifts a fence for every project: Enter must not confirm by accident.
       focusCancel
       onConfirm={() => void quarantine(entry)}
       onCancel={close}

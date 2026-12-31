@@ -39,17 +39,6 @@ import {
   lockOrganizationConnection,
 } from '@/lib/mcp-connections/service';
 
-// ---------------------------------------------------------------------------
-// The connections an organization holds (CAN-6245; spec FR-3.1, NFR-1).
-//
-// Organization owners and admins list, connect, reconnect, disconnect and
-// remove them; other members are refused (they use a connection through a
-// project, never manage it). Connecting always starts a fresh sign-in as the
-// organization through the hosted connections service. Removing one takes
-// it out of the organization's defaults and every project's setup in the
-// same transaction.
-// ---------------------------------------------------------------------------
-
 const log = loggerFor('shared-connections/organization-connections');
 
 export type OrganizationConnectionErrorCode =
@@ -73,7 +62,6 @@ interface AdminOrganization {
   readonly externalId: string;
 }
 
-/** The organization, if the caller is one of its owners or admins. */
 async function adminOrganization(
   db: Prisma.TransactionClient,
   userId: number,
@@ -145,13 +133,8 @@ function storedDefaults(value: unknown): CapabilitySetupConnectorRef[] {
   return parsed.success ? parsed.data : [];
 }
 
-/** The most projects a connection's `excludedProjects` names. */
 const EXCLUDED_PROJECTS_MAX = 2048;
 
-/**
- * Each connection's projects: added there, or a default not switched off;
- * and, for a default, the projects that switched it off.
- */
 async function projectsByConnection(
   db: Prisma.TransactionClient,
   organizationId: number,
@@ -202,8 +185,6 @@ async function projectsByConnection(
       used.add(ref.id);
       append(byConnection, ref.id, entry);
     }
-    // Exclusions name only the projects an admin's project list shows
-    // (organization-visible projects, not private ones or default chats).
     if (project.visibility === 'ORGANIZATION' && project.purpose === 'PROJECT')
       for (const ref of organizationDefaults)
         if (!used.has(ref.id)) append(excluded, ref.id, entry);
@@ -234,7 +215,6 @@ function view(
     connectedAt: row.connectedAt?.toISOString() ?? null,
     organizationDefault: usage.defaults.has(row.externalId),
     projects: usage.projects.get(row.externalId) ?? [],
-    // The protocol caps the list at 2048 entries.
     excludedProjects: (usage.excluded.get(row.externalId) ?? []).slice(
       0,
       EXCLUDED_PROJECTS_MAX,
@@ -265,11 +245,6 @@ async function organizationRow(
   return row;
 }
 
-/**
- * {@link organizationRow} read again under the connection's write lock, so a
- * disconnect or removal acts on what a concurrent sign-in left: the client
- * registration it retires is the one the row holds.
- */
 async function lockedOrganizationRow(
   tx: Prisma.TransactionClient,
   organizationId: number,
@@ -306,7 +281,6 @@ export async function listOrganizationConnections(
   userId: number,
   organizationExternalId: string,
   db: Prisma.TransactionClient = prisma,
-  /** The brand whose catalog the connect dialog offers; none to leave it out. */
   brandId?: string,
 ): Promise<{
   organizationId: string;
@@ -329,8 +303,6 @@ export async function listOrganizationConnections(
       orderBy: [{ displayName: 'asc' }, { createdAt: 'asc' }],
       take: 512,
     }),
-    // The defaults and the project setups from one snapshot: the connector
-    // projects update changes both in one commit.
     db === prisma
       ? prisma.$transaction((tx) => projectsByConnection(tx, organization.id), {
           isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
@@ -351,19 +323,12 @@ export async function listOrganizationConnections(
   };
 }
 
-/**
- * The caller's own signed-in connections to catalog servers the organization
- * can hold (CAN-6251), one per server, for "Share with this project". Only
- * the server and its name: sharing one never reads its sign-in.
- */
 async function ownConnections(
   db: Prisma.TransactionClient,
   userId: number,
   catalog: readonly SharedConnectionCatalogEntry[],
   brandId: string,
 ): Promise<SharedConnectionOwn[]> {
-  // A service with several endpoints needs the admin to choose one, which
-  // the share doesn't ask yet (deferred), so it isn't offered.
   const severalEndpoints = new Set(
     (await listActiveCuratedServers(brandId))
       .filter((entry) => (entry.urlOptions?.length ?? 0) > 1)
@@ -386,21 +351,15 @@ async function ownConnections(
     take: 512,
   });
   const seen = new Set<string>();
-  return (
-    rows
-      .flatMap((row) => {
-        if (row.serverKey === null || seen.has(row.serverKey)) return [];
-        seen.add(row.serverKey);
-        return [
-          { serverKey: row.serverKey, name: row.label ?? row.displayName },
-        ];
-      })
-      // By the name shown, which is the label when there is one.
-      .sort((left, right) => left.name.localeCompare(right.name))
-  );
+  return rows
+    .flatMap((row) => {
+      if (row.serverKey === null || seen.has(row.serverKey)) return [];
+      seen.add(row.serverKey);
+      return [{ serverKey: row.serverKey, name: row.label ?? row.displayName }];
+    })
+    .sort((left, right) => left.name.localeCompare(right.name));
 }
 
-/** Where the admin signs in, or the new connection when none is needed. */
 async function startResult(
   started: StartConnectionResult,
   organizationId: number,
@@ -432,7 +391,6 @@ export async function connectOrganizationConnection(input: {
   readonly label?: string;
   readonly endpointUrl?: string;
   readonly returnTo?: string;
-  /** "Share with this project" (CAN-6251): add the new connection to it. */
   readonly projectId?: string;
 }): Promise<
   Awaited<ReturnType<typeof startResult>> & { connectionId?: string }
@@ -450,11 +408,8 @@ export async function connectOrganizationConnection(input: {
   if (!isOrganizationShareableMcpServer(input.serverKey))
     throw new OrganizationConnectionError(
       'serverUnavailable',
-      // Stale clients can still submit Slack from an earlier catalog.
       'Connect your own Slack account to use Slack.',
     );
-  // The project is checked before anything is created, so a project that
-  // isn't the organization's leaves no connection behind.
   const project =
     input.projectId === undefined
       ? null
@@ -476,8 +431,6 @@ export async function connectOrganizationConnection(input: {
     owner: { organizationId: organization.id },
   });
   const result = await startResult(started, organization.id);
-  // Named on every connect, also while its sign-in is pending, so the page
-  // that started it can offer its projects once it is connected.
   const connectionId =
     started.connection?.id ?? started.pendingOrganizationConnectionId;
   if (project === null)
@@ -490,9 +443,6 @@ export async function connectOrganizationConnection(input: {
   try {
     await addConnectorRef(organization.id, project.id, connectionId);
   } catch (error) {
-    // The connection was made for this project: one that couldn't be added
-    // to it is taken away again, so a retry under the same key starts one
-    // fresh connection rather than leaving one behind per attempt.
     await removeOrganizationConnection(
       input.user.id,
       input.organizationId,
@@ -507,7 +457,6 @@ export async function connectOrganizationConnection(input: {
   return { ...result, connectionId };
 }
 
-/** A project setup with nothing stored yet. */
 const EMPTY_SETUP: StoredProjectCapabilitySetup = {
   version: 1,
   added: [],
@@ -518,12 +467,6 @@ const EMPTY_SETUP: StoredProjectCapabilitySetup = {
 const FULL_PROJECT_COPY =
   'This project holds as many connectors as it can. Remove one from the project, then share the connector again.';
 
-/**
- * The organization project a share adds to, checked as the setup editor's
- * saves are: the caller may administer it (ADMINISTER on the tracked
- * workspace, the editor's own check), it is active and not archived, and it
- * has room for another connector. Checked before anything is created.
- */
 async function organizationProject(
   db: Prisma.TransactionClient,
   userId: number,
@@ -561,13 +504,6 @@ async function organizationProject(
   return { id: project.id };
 }
 
-/**
- * Adds a connection to a project's connectors, checked against the revision
- * it read as the setup editor's saves are, and reading again after losing a
- * race. Each write holds the connection's lock and checks it still exists, so
- * a removal that lands in between is never written back, and the project is
- * still active. A connection the project already holds is left as it is.
- */
 async function addConnectorRef(
   organizationId: number,
   projectId: number,
@@ -651,12 +587,6 @@ export async function reconnectOrganizationConnection(input: {
   );
 }
 
-/**
- * Every tool an organization connection's server offers (CAN-6248), for an
- * owner or admin choosing a project's tool limit, or for a person on
- * `projectExternalId`, which holds the connection, choosing an automation's
- * allowed writes (CAN-6252).
- */
 export async function listOrganizationConnectionTools(
   userId: number,
   organizationExternalId: string,
@@ -679,24 +609,17 @@ export async function listOrganizationConnectionTools(
     connectionExternalId,
   );
   return {
-    tools: tools.map(
-      (tool: AccountMcpUpstreamTool): SharedConnectionTool => ({
-        name: tool.name,
-        ...(tool.title === undefined ? {} : { title: tool.title }),
-        ...(tool.description === undefined
-          ? {}
-          : { description: tool.description }),
-        ...(tool.readOnly === undefined ? {} : { readOnly: tool.readOnly }),
-      }),
-    ),
+    tools: tools.map((tool: AccountMcpUpstreamTool): SharedConnectionTool => ({
+      name: tool.name,
+      ...(tool.title === undefined ? {} : { title: tool.title }),
+      ...(tool.description === undefined
+        ? {}
+        : { description: tool.description }),
+      ...(tool.readOnly === undefined ? {} : { readOnly: tool.readOnly }),
+    })),
   };
 }
 
-/**
- * The organization, when the person may use `projectExternalId`'s shared
- * connections and the project holds the connection; refused otherwise, as
- * the proxy would refuse their calls to it.
- */
 async function projectUserOrganization(
   userId: number,
   organizationExternalId: string,
@@ -719,7 +642,6 @@ async function projectUserOrganization(
         ? 'The project was not found.'
         : 'You need to be on the project to use its shared connections.',
     );
-  // One snapshot of the setup and the defaults, as the proxy reads them.
   const inUse = await prisma.$transaction(
     (tx) =>
       projectConnectorsInUse(
@@ -763,11 +685,6 @@ export async function disconnectOrganizationConnection(
   });
 }
 
-/**
- * Deletes an organization connection and takes it out of the organization's
- * defaults and every project's setup (added, switched off and limits), each
- * under its own revision, in one transaction. Answers the projects it left.
- */
 export async function removeOrganizationConnection(
   userId: number,
   organizationExternalId: string,
@@ -799,15 +716,8 @@ export async function removeOrganizationConnection(
   });
 }
 
-/** A connection's place in one project's connector setup. */
 type StoredConnectors = NonNullable<StoredProjectCapabilitySetup['connectors']>;
 
-/**
- * A project's connectors with `ref` used (`use`) or not, under defaults that
- * do (`defaultOn`) or don't name it, changing as little as it can: an
- * addition or a switch-off it already has is kept, and only a project that
- * stops using it (`wasUsing`) loses its tool limit there.
- */
 function connectorsWithUse(
   connectors: StoredConnectors,
   ref: CapabilitySetupConnectorRef,
@@ -826,8 +736,6 @@ function connectorsWithUse(
         ? connectors.added
         : [...connectors.added, ref]
     : others(connectors.added);
-  // A project that adds it itself keeps a switch-off it stored: it uses it
-  // through the addition, and the switch-off still applies if that goes.
   const removed = defaultOn
     ? use
       ? wasAdded
@@ -845,11 +753,6 @@ function connectorsWithUse(
 
 const TOO_MANY = 'core.integration.sharedConnection.tooMany';
 
-/**
- * Refuses anyone but the organization's owners and admins. A keyed write's
- * caller checks it before a replay, so a stored outcome never answers a
- * caller who lost the role.
- */
 export async function assertOrganizationAdmin(
   userId: number,
   organizationExternalId: string,
@@ -864,20 +767,6 @@ function changedElsewhere(): OrganizationConnectionError {
   );
 }
 
-/**
- * Sets where an organization connection is used, in the caller's
- * transaction: every project (an organization default) or only the projects
- * that use it, with the caller's per-project changes. The caller's admin
- * role, the defaults row and every project row of the organization are
- * locked first, so no role change, default change or setup save interleaves
- * with this one. The default must still be what the caller read, and each
- * changed project must still use it as the caller read; otherwise nothing is
- * written (`changed`). Every project the caller didn't change, private and
- * archived ones included, keeps its use across a default change, so
- * switching the default never gives or takes the connection anywhere the
- * caller didn't ask. Each written setup and the defaults are checked against
- * their storage limits and written under the revision read, bumping it.
- */
 export async function applyOrganizationConnectionProjects(
   tx: Prisma.TransactionClient,
   userId: number,
@@ -891,8 +780,6 @@ export async function applyOrganizationConnectionProjects(
     organizationExternalId,
   );
   await lockedOrganizationRow(tx, organization.id, connectionExternalId);
-  // The role again, held until commit: a demotion either lands first (and
-  // refuses this) or waits for it.
   const held = await tx.$queryRaw<{ role: string }[]>`
       SELECT role FROM organization_users
       WHERE organization_id = ${organization.id} AND user_id = ${userId}
@@ -906,16 +793,12 @@ export async function applyOrganizationConnectionProjects(
     kind: 'connector',
     id: connectionExternalId,
   };
-  // With no defaults row yet, one is created so the write below is
-  // revision-checked like every other.
   await tx.organizationCapabilityDefaults.createMany({
     data: [
       { organizationId: organization.id, revision: 1, updatedByUserId: userId },
     ],
     skipDuplicates: true,
   });
-  // The defaults and every project of the organization, locked until
-  // commit, so what is read below is what the writes replace.
   await tx.$executeRaw`
       SELECT 1 FROM organization_capability_defaults
       WHERE organization_id = ${organization.id}
@@ -962,7 +845,6 @@ export async function applyOrganizationConnectionProjects(
   const changes = new Map<string, boolean>();
   for (const change of input.changes) {
     const project = byId.get(change.projectId);
-    // Only the projects an admin's project list shows can be changed.
     if (
       !project ||
       project.state !== 'ACTIVE' ||
@@ -991,10 +873,6 @@ export async function applyOrganizationConnectionProjects(
   for (const project of projects) {
     const current = connectorsOf(project.capabilitySetup);
     const wasUsing = uses(project.capabilitySetup);
-    // A project an admin's list doesn't show (private, default chats,
-    // archived) never
-    // gets the connection from here: it keeps a use only while the default
-    // it inherits stays on, or when it added the connection itself.
     const shown =
       project.state === 'ACTIVE' &&
       project.visibility === 'ORGANIZATION' &&
@@ -1012,8 +890,6 @@ export async function applyOrganizationConnectionProjects(
         `A connection can be used in at most ${SHARED_CONNECTION_PROJECT_USES_MAX} projects.`,
         { code: TOO_MANY },
       );
-    // A project the admin can't see keeps its tool limit: only its own
-    // admins change that, and it applies again if the default returns.
     const next = connectorsWithUse(
       current,
       ref,
@@ -1044,8 +920,6 @@ export async function applyOrganizationConnectionProjects(
     });
     if (written.count === 0) throw changedElsewhere();
   }
-  // The defaults are written under their revision even when unchanged, so
-  // a concurrent default change can't interleave with these writes.
   const written = await tx.organizationCapabilityDefaults.updateMany({
     where: {
       organizationId: organization.id,
@@ -1074,7 +948,6 @@ export interface OrganizationConnectionProjectsInput {
   }[];
 }
 
-/** `applyOrganizationConnectionProjects` in a transaction of its own. */
 export function setOrganizationConnectionProjects(
   userId: number,
   organizationExternalId: string,
@@ -1092,14 +965,6 @@ export function setOrganizationConnectionProjects(
   );
 }
 
-/**
- * The organization connections an archived project used that no active
- * project uses any more (CAN-6253), for an owner or admin to choose to
- * disconnect after the archive. Read in the archive's own transaction, after
- * the project left the active ones. Empty for anyone else (they can't
- * disconnect), and leaves out connections already disconnected. Nothing is
- * changed here: the archive only offers.
- */
 export async function connectionsOnlyArchivedProjectUsed(
   tx: Prisma.TransactionClient,
   userId: number,
@@ -1157,18 +1022,8 @@ export async function connectionsOnlyArchivedProjectUsed(
     .map((row) => ({ id: row.externalId, name: row.label ?? row.displayName }));
 }
 
-/** How often a revision-checked cleanup write reads again after losing a race. */
 const CLEANUP_ATTEMPTS = 5;
 
-/**
- * Takes a connection out of the organization's default connections and each
- * of its projects' connector setups. Each write is checked against the
- * revision it read, as the setup editors' are, and bumps it, for every
- * project and the defaults whether or not they held the connection: an
- * editor who saved in between is read again rather than overwritten, and a
- * save checked against the old revision (which may have checked the
- * connection before it was deleted) fails rather than storing it.
- */
 export async function removeConnectorRefs(
   tx: Prisma.TransactionClient,
   organizationId: number,
@@ -1176,9 +1031,6 @@ export async function removeConnectorRefs(
 ): Promise<void> {
   const others = (refs: readonly CapabilitySetupConnectorRef[]) =>
     refs.filter((ref) => ref.id !== connectionExternalId);
-  // With no defaults row yet, a first save expects revision 0 and creates
-  // one. Creating it here (or finding a concurrent one) and moving its
-  // revision below makes such a save, checked before this removal, fail.
   await tx.organizationCapabilityDefaults.createMany({
     data: [{ organizationId, revision: 1 }],
     skipDuplicates: true,
@@ -1215,9 +1067,6 @@ export async function removeConnectorRefs(
       const connectors = setup?.connectors;
       const limits = { ...connectors?.limits };
       delete limits[connectionExternalId];
-      // Every setup's revision moves, even one without the connection: a
-      // save that checked the connection before this removal then fails its
-      // revision check instead of storing a binding to a deleted connection.
       const written = await tx.trackedWorkspace.updateMany({
         where: { id, capabilitySetupRevision: project.capabilitySetupRevision },
         data: {
@@ -1242,21 +1091,16 @@ export async function removeConnectorRefs(
   }
 }
 
-/** Editors kept saving over the cleanup; the removal is rolled back. */
 function cleanupConflict(): WebCoreError {
   return new WebCoreError({
     kind: 'unavailable',
     message: 'The organization’s setup kept changing. Try again.',
-    // A keyed operation's retry: the claim is released on failure.
     retry: { kind: 'same_idempotency_key' },
   });
 }
 
-// --- The usage list (CAN-6249, phase 08) -------------------------------------
-
 const USAGE_DEFAULT_PAGE = 50;
 
-/** The id of a row of the organization's, or null when it names none. */
 async function usageFilterId(
   db: Prisma.TransactionClient,
   organizationId: number,
@@ -1301,12 +1145,6 @@ async function usageFilterId(
   );
 }
 
-/**
- * The uses of the organization's connections (CAN-6249; spec FR-9), newest
- * first, for its owners and admins: filtered by connection, project and
- * person, a page at a time. A filter naming something that isn't the
- * organization's matches nothing. Uses are kept 180 days.
- */
 export async function listSharedConnectionUses(
   userId: number,
   input: {
@@ -1368,39 +1206,36 @@ export async function listSharedConnectionUses(
   const page = rows.slice(0, limit);
   const last = page.at(-1);
   return {
-    uses: page.map(
-      (row): SharedConnectionUse => ({
-        id: row.id.toString(),
-        at: row.createdAt.toISOString(),
-        connection: {
-          id: row.connection?.externalId ?? null,
-          name: row.connectionName,
-        },
-        person: row.user
-          ? { id: row.user.externalId, name: row.user.name }
-          : null,
-        project:
-          row.projectName === null
-            ? null
-            : {
-                id: row.trackedWorkspace?.externalId ?? null,
-                name: row.projectName,
-              },
-        chatId: row.chatId,
-        runKind: row.runKind,
-        method: row.method,
-        tool: row.tool,
-        outcome: row.outcome === 'ALLOWED' ? 'allowed' : 'refused',
-        reason: row.reason,
-      }),
-    ),
+    uses: page.map((row): SharedConnectionUse => ({
+      id: row.id.toString(),
+      at: row.createdAt.toISOString(),
+      connection: {
+        id: row.connection?.externalId ?? null,
+        name: row.connectionName,
+      },
+      person: row.user
+        ? { id: row.user.externalId, name: row.user.name }
+        : null,
+      project:
+        row.projectName === null
+          ? null
+          : {
+              id: row.trackedWorkspace?.externalId ?? null,
+              name: row.projectName,
+            },
+      chatId: row.chatId,
+      runKind: row.runKind,
+      method: row.method,
+      tool: row.tool,
+      outcome: row.outcome === 'ALLOWED' ? 'allowed' : 'refused',
+      reason: row.reason,
+    })),
     nextCursor:
       rows.length > limit && last !== undefined ? last.id.toString() : null,
     filters,
   };
 }
 
-/** What the usage filters can choose, by name. */
 async function usageFilterOptions(
   db: Prisma.TransactionClient,
   organizationId: number,

@@ -46,7 +46,6 @@ export function parseTrashTargets(
       !('externalId' in row) ||
       (row.kind !== 'chat' &&
         row.kind !== 'workspace' &&
-        // A repository worktree (REG-3022) is its own retained item.
         row.kind !== 'worktree') ||
       typeof row.externalId !== 'string' ||
       !row.externalId.trim() ||

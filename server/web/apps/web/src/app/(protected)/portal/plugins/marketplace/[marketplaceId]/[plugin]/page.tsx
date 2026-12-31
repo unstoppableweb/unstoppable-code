@@ -30,11 +30,6 @@ type CloudPluginDetail = NonNullable<
   Awaited<ReturnType<typeof loadPublicMarketplacePluginDetail>>
 >;
 
-/**
- * The cloud catalog's plugin as the client pages take it: a system catalog
- * plugin keeps its rich detail model, and a curated manifest, which has no
- * rich model, becomes the shared catalog summary's entry.
- */
 function cloudPlugin(cloud: CloudPluginDetail): RemoteControlCloudPlugin {
   if (cloud.source === 'catalog') {
     return { source: 'catalog', model: cloud.detail };
@@ -62,10 +57,6 @@ function cloudPlugin(cloud: CloudPluginDetail): RemoteControlCloudPlugin {
   };
 }
 
-/**
- * Public metadata only for a plugin the cloud catalog lists. A plugin known
- * only to a paired desktop stays noindex, for a signed-in visitor too.
- */
 export async function generateMetadata({
   params,
 }: PageProps): Promise<Metadata> {
@@ -80,35 +71,11 @@ export async function generateMetadata({
   const validPluginName = validateRemoteControlCatalogParam(plugin);
   return buildMarketplacePluginMetadata(
     { brand, origin },
-    // An invalid id matches no catalog plugin, so it stays noindex.
     validMarketplaceId ?? '',
     validPluginName ?? '',
   );
 }
 
-/**
- * `/portal/plugins/marketplace/[marketplaceId]/[plugin]` — the plugin detail
- * page, a real deep-linkable route.
- *
- * Route params arrive still percent-encoded from the router; they are decoded
- * and validated as plain catalog identifiers before they reach a catalog read
- * or a portal command payload: the marketplace id may carry one namespace
- * slash (`curated/cloud`), the plugin name none, and path-shaped values
- * (`..`, backslashes, empty segments) 404.
- *
- * The cloud catalog is read first, for every principal (CAN-2989):
- *
- * - a guest, or an account without Remote Control, gets the cloud catalog's
- *   detail, or a 404 when the cloud catalog does not list the plugin;
- * - an entitled account gets the cloud catalog's detail under a connect
- *   banner; the paired-desktop detail came over Portal, which is retired
- *   (CAN-5986). A plugin only the desktop knows has no fallback, so it shows
- *   the connect prompt and never becomes public through one.
- *
- * A system catalog plugin renders the rich detail public plugin shares use; a
- * curated manifest keeps its summary. A failed catalog read throws: it is an
- * error, not a missing plugin.
- */
 export default async function PortalPluginDetailRoutePage({
   params,
 }: PageProps) {
@@ -155,7 +122,6 @@ export default async function PortalPluginDetailRoutePage({
   if (!principal.remoteControlEntitled) {
     if (!plugin) notFound();
     return (
-      // Installing needs a paired desktop, so Add leads to the plans.
       <>
         {structuredData}
         <RemoteControlCloudPluginDetailPage

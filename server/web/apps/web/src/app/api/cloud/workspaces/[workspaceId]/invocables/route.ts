@@ -17,11 +17,6 @@ interface LegacyCompatInvocableRow extends CapabilityInvocableInventoryRow {
   section: 'promoted' | 'available';
 }
 
-/**
- * List slash-invocable defaults and available capabilities before a chat
- * exists. The web core serves the same rows as `core.catalog.invocables.list`
- * (CAN-6111).
- */
 export const GET = cloudRoute(
   'workspaces/[workspaceId]/invocables',
   async (request: Request, context: RouteContext) => {

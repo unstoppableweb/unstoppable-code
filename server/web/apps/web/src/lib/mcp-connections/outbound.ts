@@ -11,12 +11,6 @@ import {
 
 const LOCAL_UPSTREAM_HOSTS = new Set(['127.0.0.1', 'localhost']);
 
-/**
- * Test-only loopback upstream seam, gated like the account-connections flag
- * override: the cloud E2E harness can only serve MCP upstreams on loopback
- * HTTP, which the public-HTTPS pinning below rightly refuses. The NODE_ENV gate
- * keeps a stray env pair from opening loopback in a deployed environment.
- */
 function isLocalUpstreamAllowed(): boolean {
   return (
     process.env.NODE_ENV !== 'production' &&
@@ -42,25 +36,10 @@ function allowedLocalUpstream(url: string): URL | null {
     : null;
 }
 
-/**
- * Whether a URL is on a loopback HTTP origin the E2E harness may use where
- * OAuth otherwise takes only public HTTPS, such as the web server's own
- * origin as a client metadata document's host.
- */
 export function isE2eLoopbackUrl(url: string): boolean {
   return allowedLocalUpstream(url) !== null;
 }
 
-/**
- * The cloud E2E harness's mock OAuth server, `https://p<port>.mcp-e2e.example`.
- * OAuth discovery only follows public HTTPS origins, which loopback never is,
- * so the mock answers under this name and the same override sends it to
- * loopback port `<port>` over HTTP. `.example` is reserved (RFC 2606) and never
- * resolves, so without the override the name reaches nothing. The literal
- * `NODE_ENV` test wraps the whole body, host pattern included, so a
- * production build strips it without inlining `isLocalUpstreamAllowed`
- * (CAN-8179).
- */
 function mappedE2eOAuthUpstream(url: string): URL | null {
   if (process.env.NODE_ENV !== 'production' && isLocalUpstreamAllowed()) {
     let parsed: URL;
@@ -89,7 +68,6 @@ function mappedE2eOAuthUpstream(url: string): URL | null {
   return null;
 }
 
-/** Where an upstream request goes directly instead of the pinned transport. */
 function localUpstreamTarget(url: string): URL | null {
   return allowedLocalUpstream(url) ?? mappedE2eOAuthUpstream(url);
 }
@@ -105,14 +83,12 @@ function fetchLocalUpstream(
     body: init.body,
     signal,
     redirect: 'manual',
-    // Some undici versions fail a streamed body's 401 in their credentials retry.
     credentials: 'omit',
     ...(init.body instanceof ReadableStream ? { duplex: 'half' } : {}),
   };
   return fetch(url, request);
 }
 
-/** DNS pinning and private-network checks are shared with marketplace sync. */
 export function validateUpstreamUrl(url: string): URL {
   const local = allowedLocalUpstream(url);
   if (local) return local;
@@ -126,15 +102,6 @@ export function validateUpstreamUrl(url: string): URL {
     throw new Error('invalid_url');
   return parsed;
 }
-/**
- * Sent with every discovery, registration and token request. Some providers'
- * edges refuse a bare product token (Brevo answers `canopy-web` with 503).
- *
- * The contact URL is the first brand pack's canonical marketing origin
- * (CAN-7958), read from the pack rather than the served brand: it identifies
- * the operator to the provider, whatever the marketing switch says. A pack
- * set without one sends the token alone.
- */
 const MCP_OAUTH_USER_AGENT_CONTACT = WEB_BRANDS.find(
   (brand) => brand.web.marketing?.canonicalOrigin !== undefined,
 )?.web.marketing?.canonicalOrigin;

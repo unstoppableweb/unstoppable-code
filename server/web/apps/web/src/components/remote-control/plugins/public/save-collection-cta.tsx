@@ -28,7 +28,6 @@ export function SaveCollectionCta({
             try {
               const result = await save();
               if (result.ok) setSaved(true);
-              // A pending two-factor proof (CAN-10454): verify first.
               else if (result.twoFactorRequired === true) reloadForTwoFactor();
               else setError(result.error ?? "Couldn't save this collection.");
             } catch {

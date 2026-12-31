@@ -1,6 +1,3 @@
-// Environment-neutral helpers for the IBM Bob Chat Completions adapter: plain
-// JSON readers and a Server-Sent Events reader and writer over web streams.
-
 export type JsonRecord = Record<string, unknown>;
 
 export function isRecord(value: unknown): value is JsonRecord {
@@ -41,7 +38,6 @@ export function arrayField(
   return Array.isArray(value) ? value : undefined;
 }
 
-/** Thrown for a client request the adapter can't express to Bob. */
 export class BobTranslationError extends Error {
   constructor(message: string) {
     super(message);
@@ -63,10 +59,6 @@ export function parseJsonObject(bytes: Uint8Array): JsonRecord {
 
 const MAX_MESSAGE_LENGTH = 500;
 
-/**
- * An upstream message made safe to show: control characters become spaces,
- * each secret is replaced, and the result is bounded.
- */
 export function cleanUpstreamMessage(
   message: string,
   redact: readonly string[] = [],
@@ -82,34 +74,20 @@ export function cleanUpstreamMessage(
   return clean.slice(0, MAX_MESSAGE_LENGTH);
 }
 
-/**
- * Most characters one stream element may hold: a pending SSE line plus the
- * event it belongs to, or one output item's text or arguments. Past it the
- * stream fails rather than buffering without limit.
- */
 export const MAX_STREAM_ITEM_CHARS = 8 * 1024 * 1024;
 
 export function encodeJson(value: unknown): Uint8Array<ArrayBuffer> {
   return new TextEncoder().encode(JSON.stringify(value));
 }
 
-/**
- * One parsed SSE event, or a comment line (`: ping`), which carries no data
- * and is reported so a translator can keep the client's stream alive.
- */
 export interface SseEvent {
   readonly event?: string;
   readonly data: string;
   readonly comment?: true;
 }
 
-/**
- * Incremental SSE reader. Accepts LF, CRLF and CR line endings, joins
- * multi-line `data:` fields with `\n`, and skips comments and unknown fields.
- */
 export class SseReader {
   private buffer = '';
-  /** Set once a line outgrew the limit; the reader drops the rest. */
   overflowed = false;
   private dataLines: string[] = [];
   private pendingDataChars = 0;
@@ -129,7 +107,6 @@ export class SseReader {
     return events;
   }
 
-  /** Flush at end of stream; a trailing event without a blank line counts. */
   end(): SseEvent[] {
     this.buffer += this.decoder.decode();
     return this.drain(true);
@@ -140,7 +117,6 @@ export class SseReader {
     for (;;) {
       const match = /\r\n|\r|\n/.exec(this.buffer);
       if (!match) break;
-      // A lone CR at the end of the buffer may be the first half of CRLF.
       if (match[0] === '\r' && match.index === this.buffer.length - 1 && !final)
         break;
       const line = this.buffer.slice(0, match.index);
@@ -190,12 +166,10 @@ export function encodeSseEvent(
   return new TextEncoder().encode(`${prefix}data: ${JSON.stringify(data)}\n\n`);
 }
 
-/** A bare SSE comment: every SSE client ignores it, idle timers see bytes. */
 export const SSE_KEEPALIVE: Uint8Array = new TextEncoder().encode(
   ': keepalive\n\n',
 );
 
-/** Random suffix for IDs the adapter mints; never derived from content. */
 export function randomId(prefix: string): string {
   const bytes = new Uint8Array(12);
   crypto.getRandomValues(bytes);
@@ -204,7 +178,6 @@ export function randomId(prefix: string): string {
   return `${prefix}${hex}`;
 }
 
-/** Bob's Chat Completions usage, read leniently. */
 export interface BobUsage {
   readonly promptTokens: number;
   readonly completionTokens: number;
@@ -238,7 +211,6 @@ export function readBobUsage(value: unknown): BobUsage | undefined {
   };
 }
 
-/** A tool call as Bob returns it, arguments still a JSON string. */
 export interface BobToolCall {
   readonly id: string;
   readonly name: string;
@@ -261,11 +233,6 @@ export function readMessageToolCalls(message: JsonRecord): BobToolCall[] {
   return calls;
 }
 
-/**
- * The stream index of a tool-call fragment. Chat Completions numbers parallel
- * calls with `index`; a fragment without one continues the open call unless
- * it carries a different `id`, which starts a new call.
- */
 export function toolCallIndex(
   call: JsonRecord,
   open: { readonly toolIndex: number; readonly id: string } | undefined,
@@ -278,14 +245,6 @@ export function toolCallIndex(
   return highestIndex + 1;
 }
 
-/**
- * Chat Completions ordering both translators share:
- * - A tool result whose call isn't in the history (for example after a
- *   harness compacted it away) becomes user text, rather than an orphan Bob
- *   refuses.
- * - Consecutive user messages, and consecutive plain assistant messages,
- *   join into one.
- */
 export function normalizeChatMessages(messages: JsonRecord[]): JsonRecord[] {
   const out: JsonRecord[] = [];
   const calls = new Set<string>();
@@ -302,7 +261,6 @@ export function normalizeChatMessages(messages: JsonRecord[]): JsonRecord[] {
           content: `Result of an earlier tool call (${id}): ${stringField(message, 'content') ?? ''}`,
         };
     }
-    // An assistant turn with neither text nor tool calls carries nothing.
     if (
       message.role === 'assistant' &&
       message.tool_calls === undefined &&
@@ -330,7 +288,6 @@ export function normalizeChatMessages(messages: JsonRecord[]): JsonRecord[] {
   return out;
 }
 
-/** Parse tool arguments into the object both client protocols need. */
 export function parseToolArguments(raw: string): JsonRecord | undefined {
   if (raw.trim() === '') return {};
   try {
@@ -341,7 +298,6 @@ export function parseToolArguments(raw: string): JsonRecord | undefined {
   }
 }
 
-/** Text from Bob's `message.content`: a string, or text parts. */
 export function readMessageText(message: JsonRecord): string {
   const content = message.content;
   if (typeof content === 'string') return content;

@@ -16,7 +16,6 @@ import { ArchiveScheduleConfirmDialog } from '@canopy/ui-shared/components';
 import { isCloudLocalId } from '@/lib/canopy-client/workspaces-canopy-client';
 import { captureWebAppError } from '@/lib/web-app-error';
 
-/** The paired computer's task a chat close archives from. */
 export interface ArchiveScheduleCheckTarget {
   readonly sessionId: string;
   readonly workspaceLocalId: string;
@@ -24,16 +23,10 @@ export interface ArchiveScheduleCheckTarget {
 }
 
 export interface ArchiveScheduleCheck {
-  /**
-   * Runs `archive` now, or after the person confirms the schedules the
-   * paired computer reports for `chatIds`. A computer without the read, or a
-   * failed read, archives as before.
-   */
   readonly checkArchive: (
     chatIds: readonly string[],
     archive: () => void,
   ) => void;
-  /** The confirmation, rendered by the caller while one is pending. */
   readonly dialog: ReactNode;
 }
 
@@ -44,11 +37,6 @@ interface PendingWarning {
   readonly archive: () => void;
 }
 
-/**
- * The schedule warning before a browser closes a chat on a paired computer,
- * shared by the panel grid and the narrow chat strip. `readTarget` must be
- * stable and read the current target; `targetKey` changes with it.
- */
 export function useArchiveScheduleCheck(
   readTarget: () => ArchiveScheduleCheckTarget,
   targetKey: string,
@@ -56,17 +44,12 @@ export function useArchiveScheduleCheck(
   const archiveImpact = useOptionalCanopyClient()?.archiveScheduleImpact;
   const [pending, setPending] = useState<PendingWarning | null>(null);
   const warning = pending?.key === targetKey ? pending : null;
-  // Each target gets a new generation: leaving it (even to come back) or
-  // unmounting retires the checks it started. Reads for different chats run
-  // side by side; a second close of the same chats while its read runs is
-  // the same close.
   const generationRef = useRef(0);
   const inFlight = useRef(new Set<string>());
   useEffect(() => {
     generationRef.current += 1;
     return (): void => {
       generationRef.current += 1;
-      // Its warning goes too: coming back starts a fresh check.
       setPending(null);
     };
   }, [targetKey]);
@@ -115,8 +98,6 @@ export function useArchiveScheduleCheck(
                 if (current()) archive();
               },
             };
-            // A warning already open for this task takes this close too, so
-            // confirming it archives both.
             setPending((previous) => {
               if (previous === null || previous.key !== key) return entry;
               const byId = new Map(
@@ -137,8 +118,6 @@ export function useArchiveScheduleCheck(
             });
           },
           (error: unknown) => {
-            // The warning is advisory: a failed read must not block the
-            // close, matching desktop.
             captureWebAppError(error, 'panel');
             if (current()) archive();
           },
@@ -157,7 +136,7 @@ export function useArchiveScheduleCheck(
         scope={warning.scope}
         onOpenWorkflow={
           archiveImpact.openWorkflow &&
-          ((schedule): void => {
+          ((schedule: ArchiveScheduleImpact): void => {
             setPending(null);
             archiveImpact.openWorkflow?.(schedule);
           })

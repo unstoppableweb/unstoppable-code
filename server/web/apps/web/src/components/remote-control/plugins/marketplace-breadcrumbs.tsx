@@ -6,7 +6,6 @@ interface MarketplaceBreadcrumbsProps {
   items: readonly { label: string; href?: string; privateLabel?: boolean }[];
 }
 
-/** The shared Customize breadcrumb with Next.js links, as desktop renders it. */
 export function MarketplaceBreadcrumbs({
   items,
 }: MarketplaceBreadcrumbsProps): JSX.Element {

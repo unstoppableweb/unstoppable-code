@@ -70,11 +70,6 @@ const PIPELINE_INPUT_TYPES = new Set<PipelineInputType>([
   'json',
 ]);
 
-/**
- * Identifiers used in expressions (job keys, step ids) must be safe for the
- * expression evaluator's property-access syntax. Hyphens are parsed as minus,
- * whitespace breaks tokenisation, and leading digits confuse the lexer.
- */
 const VALID_IDENTIFIER = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 const VALID_RUNTIME_IDENTIFIER = /^[a-zA-Z_][a-zA-Z0-9_-]*$/;
 const RESERVED_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -99,12 +94,6 @@ export function resolvePipelineModelAlias(model: string): string {
   return model;
 }
 
-/**
- * Non-throwing variant for display/edit surfaces (hook editors, activity
- * views) that render configs they did not validate: known aliases resolve to
- * their target model, anything else — including an unknown `$...` id — is
- * returned unchanged for the caller to render as-is.
- */
 export function resolvePipelineModelAliasLenient(model: string): string {
   return PIPELINE_MODEL_ALIASES[model] ?? model;
 }
@@ -145,11 +134,6 @@ export function validatePipelineIdentifier(
   }
 }
 
-/**
- * Validates a persisted runtime identifier used as a lookup key or log-path
- * segment. This accepts the hyphenated identifiers written by older state
- * versions while excluding path separators and traversal syntax.
- */
 export function validatePipelineRuntimeIdentifier(
   value: string,
   kind: string,
@@ -232,14 +216,6 @@ export function isExpressionTemplate(value: string): boolean {
   );
 }
 
-/**
- * YAML (JSON_SCHEMA) parses unquoted `if: false` / `if: true` to booleans,
- * not strings, even though the schema types declare `if?: string`. Coerce
- * booleans to the equivalent condition strings so `evaluateCondition`
- * receives a string expression (the evaluator understands `true`/`false`
- * literals) instead of crashing the execution at runtime. Any other
- * non-string value is a definition error surfaced at save/normalize time.
- */
 function normalizeCondition(
   rawValue: unknown,
   location: string,
@@ -384,7 +360,6 @@ function extractTriggerInputs(on: PipelineTrigger): ExtractedTriggerInputs {
   return result;
 }
 
-/** Normalize input declarations without creating the workflow's jobs or matrix. */
 export function normalizePipelineInputs(
   inputs: Record<string, PipelineInputDef> | undefined,
 ): Record<string, PipelineInputDef> | undefined {
@@ -505,8 +480,6 @@ export function normalizePipelineInputs(
           `Pipeline input "${inputName}" has invalid hint-picker value: expected a string`,
         );
       }
-      // A picker only fits a string input. An unknown value is dropped rather
-      // than refused, so a workflow using a later picker still loads here.
       const normalizedPicker =
         resolvedType === 'string' && isPipelineInputPicker(rawPicker)
           ? rawPicker
@@ -608,8 +581,6 @@ function normalizePluginDefault(
   if (!isRecord(value)) {
     throw new Error(`${context} must be an object`);
   }
-  // Collection defaults are projected into dependency rows, so they carry
-  // the same no-credentials contract as explicit manifest entries.
   assertNoSecretLikeContent(value, context);
 
   const required = normalizeRequired(value.required, context);
@@ -851,11 +822,6 @@ function dedupeAffectedSteps(
   return deduped;
 }
 
-/**
- * Resolve bare manifest step ids against every job that defines them. Step
- * ids are only unique within a job, so one bare id may resolve to several
- * job/step pairs.
- */
 function resolveDependencyAffectedSteps(
   jobs: Record<string, NormalizedJob>,
   stepIds: readonly string[] | undefined,
@@ -882,11 +848,6 @@ function resolveDependencyAffectedSteps(
   return dedupeAffectedSteps(resolved);
 }
 
-/**
- * Steps a plugin collection reaches: those referencing it directly via
- * `with.plugin_collection_id`, plus those whose `with.model` resolves to a
- * model alias carrying that collection id.
- */
 function resolvePluginCollectionAffectedSteps(
   jobs: Record<string, NormalizedJob>,
   collectionId: string,
@@ -929,13 +890,6 @@ function resolvePluginCollectionAffectedSteps(
   return dedupeAffectedSteps(affected);
 }
 
-/**
- * Build the unified dependency rows (CAN-1314): validated manifest entries
- * first, then one projected row per `plugin_collections` default that no
- * manifest entry claimed by portable ref key. A manifest entry that matches a
- * default is enriched (join key, required-OR, inherited affected steps) so a
- * plugin never appears as two rows.
- */
 function normalizePipelineDependencies(
   rawDependencies: unknown,
   jobs: Record<string, NormalizedJob>,
@@ -1011,17 +965,12 @@ function normalizePipelineDependencies(
       if (manifestEntry) {
         manifestEntry.plugin_collection_default_key = defaultKey;
         manifestEntry.required = manifestEntry.required || required;
-        // Promotion to required must not leave a defaulted `skip` fallback in
-        // place; an explicitly declared fallback is author intent and wins.
         if (
           manifestEntry.required &&
           !explicitFallbackIds.has(manifestEntry.id)
         ) {
           manifestEntry.fallback = 'block';
         }
-        // A merged entry inherits the collection's referencing steps unless
-        // the author declared `steps` explicitly. An unreferenced collection
-        // must not erase a manifest entry's pipeline-wide reach.
         if (manifestEntry.steps === undefined && collectionSteps.length > 0) {
           manifestEntry.scope = 'steps';
           manifestEntry.affected_steps = dedupeAffectedSteps([
@@ -1498,14 +1447,6 @@ function normalizeJob(
 }
 
 export interface NormalizePipelineOptions {
-  /**
-   * Default shell to use when a step does not specify one and no pipeline-
-   * or job-level default is set. Callers running in an environment that knows
-   * the host platform (e.g. the main process) should pass the platform-
-   * appropriate shell here. Renderer/browser callers should rely on the
-   * fallback `'bash'` or pass an explicit value derived from
-   * `window.platform`.
-   */
   defaultShell?: ShellType;
 }
 
@@ -1605,7 +1546,6 @@ export function normalizePipeline(
   );
   const assets = normalizePipelineAssets(pipeline.assets);
   const localState = normalizePipelineLocalState(pipeline.local_state);
-  // Only a cloud run reads the sandbox hint; every host refuses a bad one.
   const sandboxProblem = validatePipelineSandboxHint(pipeline.sandbox);
   if (sandboxProblem !== null) throw new Error(sandboxProblem);
   const interruptedRuns: unknown = pipeline.interrupted_runs;

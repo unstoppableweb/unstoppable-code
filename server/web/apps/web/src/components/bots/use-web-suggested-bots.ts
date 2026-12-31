@@ -1,17 +1,5 @@
 'use client';
 
-/**
- * The organization's suggested Bots in the web Bots section (CAN-9877), as
- * the paired computer lists them: not hidden by this person and not added
- * there. Anything the computer can't answer shows no rows and no error.
- *
- * Rows show only for the account, organization and computer (its Bots
- * client) whose answer produced them, compared on every render. Hide is this
- * browser's own `core.catalog.suggestedBots.hide`; Turn on opens the Bot's
- * Portal page, which offers Add to the desktop. Clicking the row opens that
- * same page as the preview (CAN-10751); it is a page of its own with no
- * suggestion to hide, so Hide stays on the row.
- */
 import {
   useCallback,
   useEffect,
@@ -37,7 +25,6 @@ const HIDE = 'core.catalog.suggestedBots.hide';
 const NO_HIDES: ReadonlyMap<string, SuggestedBotHideState> = new Map();
 const noSubscription = (): (() => void) => () => undefined;
 
-/** What a list was read for; rows never show for anything else. */
 interface SuggestionsScope {
   readonly bots: BotsClient;
   readonly accountId: string;
@@ -51,15 +38,10 @@ interface SuggestionsView {
 }
 
 export interface WebSuggestedBotsInput {
-  /** The Bots section shows: Labs Bots is on and the computer lists Bots. */
   readonly enabled: boolean;
-  /** The paired computer's Bots client; one object per computer. */
   readonly bots: BotsClient | undefined;
-  /** The viewer's external id, as the computer's account names it. */
   readonly accountId: string | undefined;
-  /** The organization this browser shows; null for Personal. */
   readonly organization: { readonly id: string; readonly name: string } | null;
-  /** This browser's own web core connection, for Hide. */
   readonly webCore: WebCoreConnection | null;
   readonly openPath: (path: string) => void;
 }
@@ -86,8 +68,6 @@ export function useWebSuggestedBots({
   const [view, setView] = useState<SuggestionsView | null>(null);
   const readAgain = useRef<() => void>(() => undefined);
 
-  // Every trigger reads at once and only the newest read's answer shows, so
-  // a read that hangs on a dropped link can't keep old rows on screen.
   useEffect(() => {
     if (scope === null) return undefined;
     let newest = 0;
@@ -110,7 +90,6 @@ export function useWebSuggestedBots({
       if (document.visibilityState === 'visible') trigger();
     };
     readAgain.current = trigger;
-    // The computer's cue, and every change of the link to it.
     const unsubscribe = scope.bots.subscribe(trigger);
     document.addEventListener('visibilitychange', onVisible);
     trigger();
@@ -141,7 +120,6 @@ export function useWebSuggestedBots({
   const onHide = useCallback(
     (botId: string): void => {
       if (scope === null || webCore === null) return;
-      // Touches only the rows this Hide was pressed on.
       const settle = (
         change: (shown: SuggestionsView) => SuggestionsView,
       ): void =>
@@ -172,7 +150,6 @@ export function useWebSuggestedBots({
                 bots: shown.bots.filter((bot) => bot.botId !== botId),
               };
             }),
-          // A lost reply may have hidden it: the read below finds out.
           () => mark('failed'),
         )
         .finally(() => readAgain.current());

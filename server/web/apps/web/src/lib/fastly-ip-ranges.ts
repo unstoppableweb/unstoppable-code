@@ -1,8 +1,5 @@
 import { BlockList, isIP } from 'node:net';
 
-// Source: https://api.fastly.com/public-ip-list
-// Retrieved and validated 2026-10-12. Web backend maintainers refresh before releases
-// and after Fastly range announcements; see docs/external-billing-api.md.
 const FASTLY_RANGES = [
   '23.235.32.0/20',
   '43.249.72.0/22',
@@ -36,7 +33,6 @@ for (const cidr of FASTLY_RANGES) {
   );
 }
 
-/** Input is a validated literal with IPv4-mapped IPv6 already unwrapped. */
 export function isFastlyIp(address: string): boolean {
   const family = isIP(address);
   return family !== 0 && ranges.check(address, family === 4 ? 'ipv4' : 'ipv6');

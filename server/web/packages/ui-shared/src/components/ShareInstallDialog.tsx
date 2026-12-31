@@ -5,26 +5,10 @@ import { DialogModal } from '../primitives/DialogModal';
 import { focusableWithin } from '../lib/focusable';
 import { Button } from '../primitives/Button';
 
-/**
- * The install review for a shared resource (CAN-3710): one small dialog with
- * the item's name and type, who shared it, a short plain-text description,
- * what installing it does, any input the install cannot proceed without, and
- * exactly one primary action.
- *
- * There is no Cancel: the close button, Escape and the backdrop dismiss it,
- * and all three are inert while `busy` so an install is never abandoned
- * halfway. Warnings, opt-ins and dependency lists deliberately have no slot;
- * setup a result still needs is shown where the install lands.
- *
- * Focus moves into the review on open (the close button first, never the
- * primary), Tab stays inside it, and closing returns focus to the opener.
- */
-
 export interface ShareInstallDialogPrimary {
   readonly label: ReactNode;
   readonly onClick: () => void;
   readonly disabled?: boolean;
-  /** Shows the button's own spinner; `busyLabel` replaces the label meanwhile. */
   readonly busy?: boolean;
   readonly busyLabel?: string;
   readonly testId?: string;
@@ -32,30 +16,18 @@ export interface ShareInstallDialogPrimary {
 }
 
 export interface ShareInstallDialogProps {
-  /** The item's name, or a placeholder (`Shared skill`) while it loads. */
   readonly title: ReactNode;
-  /** The item's type (`Skill`, `Plugin`, `Project`, …). */
   readonly typeLabel?: string;
-  /** Who shared it. A node, so the host can block the person's name from replay. */
   readonly publisher?: ReactNode;
-  /** Plain text, clamped to about three lines. */
   readonly description?: string;
-  /** One line on what installing does: where the copy lands and how it updates. */
   readonly effect?: ReactNode;
-  /** Required inputs only, with defaults preselected wherever possible. */
   readonly inputs?: ReactNode;
-  /** One line for a genuine blocker or the install's progress. */
   readonly blocker?: ReactNode;
-  /** A one-line installed status, shown in place of a blocker. */
   readonly status?: ReactNode;
   readonly statusTestId?: string;
-  /** The loading state's body. */
   readonly loading?: ReactNode;
-  /** Omitted while there is nothing to do (loading, or a dead end). */
   readonly primary?: ShareInstallDialogPrimary;
-  /** The installed ⋯ menu, beside the primary. */
   readonly menu?: ReactNode;
-  /** True while the install writes: every close affordance is inert. */
   readonly busy?: boolean;
   readonly onClose: () => void;
   readonly dataTestId?: string;
@@ -82,9 +54,6 @@ export function ShareInstallDialog({
 }: ShareInstallDialogProps): JSX.Element {
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const primaryDisabled = primary?.disabled === true || primary?.busy === true;
-  // Disabling or removing the focused primary can drop focus to the page.
-  // Prefer the remaining Tab stop (normally close); when every control is
-  // busy, the body holds focus and DialogModal prevents Tab from escaping.
   useLayoutEffect(() => {
     const body = bodyRef.current;
     if (!body) return;
@@ -163,7 +132,6 @@ export function ShareInstallDialog({
             {inputs}
           </div>
         )}
-        {/* Each region is mounted before its text arrives, so assistive technology announces it; `contents` adds no gap while empty. */}
         <div role="status" className="contents">
           {blocker !== undefined && blocker !== null && blocker !== '' && (
             <p

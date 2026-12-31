@@ -44,7 +44,6 @@ function CommunityCard({ link }: { link: DownloadCommunityLink }): JSX.Element {
     </span>
   );
   if (link.href === null) {
-    // Unavailable destinations stay inert: no anchor, handler, or hover state.
     return (
       <div className={styles.card} data-testid="download-community-card">
         {icon}
@@ -80,13 +79,6 @@ function CommunityCard({ link }: { link: DownloadCommunityLink }): JSX.Element {
   );
 }
 
-/**
- * Post-download confirmation (CAN-447). The route owns the automatic start;
- * the signing child loads public identity metadata. The copy never claims the
- * download finished.
- * Intentional exception to DESIGN.md "Reject these defaults" for this page:
- * see `download-started-page.module.css`.
- */
 export function DownloadStartedPage({
   communityLinks,
   platform,
@@ -94,7 +86,6 @@ export function DownloadStartedPage({
 }: {
   platform: DownloadPlatformKey;
   communityLinks: readonly DownloadCommunityLink[];
-  /** Same-origin support article, or null on brands without support pages. */
   ubuntuGuideHref: string | null;
 }): JSX.Element {
   const showCommunity = communityLinks.some((link) => link.href !== null);
@@ -103,7 +94,7 @@ export function DownloadStartedPage({
       <h1 className={styles.heading}>Your download should start soon.</h1>
       <p className={styles.lede}>
         Click{' '}
-        {/* Full-document navigation back to the picker, never a client route. */}
+        {/* eslint-disable-next-line @next/next/no-html-link-for-pages -- left as a full page load */}
         <a className={`${styles.recovery} focus-ring`} href="/download">
           here
           <span className="sr-only"> to return to the download page</span>

@@ -2,7 +2,6 @@ import { oauthError } from './oauth-http';
 import type { OAuthServerIdentity } from './issuer';
 import { revokeToken, type RevokeTokenInput } from './token-families';
 
-/** Handle one RFC 7009 token revocation request. */
 export async function handleRevokeRequest(
   params: ReadonlyMap<string, string>,
   identity: OAuthServerIdentity,

@@ -2,6 +2,7 @@
 title: 'Continue a chat when something finishes'
 description: "A watcher waits for one event, such as a chat's turn or a workflow run ending, then messages a chat so its agent continues. It doesn't alert you."
 date: 2026-12-17
+updated: 2026-12-24
 author: drew-steadman
 category: workflows
 keywords:
@@ -53,7 +54,7 @@ The same dialog lists the watchers on this chat. Use **Edit** to change a follow
 
 ## Find your watchers
 
-Select **Workflows**, then **Runs**. Watchers show with the kind **Watcher** and a status such as **Watching**, **Fired**, or **Delivery failed**. A chat that a watcher will notify shows an **Active watchers** button.
+Select **Workflows**, then **Runs**. A watcher that is waiting shows **Watching** in the **Active** table. Later ones show **Fired** or **Delivery failed**. To list only watchers, select **Filter**, then **Kind**, then **Watcher**. A chat that a watcher will notify shows an **Active watchers** button.
 
 A watcher stops when you delete it, or when you remove its task or project. Archiving the chat it notifies doesn't remove the watcher, but the watcher can't deliver its message to an archived or deleted chat.
 

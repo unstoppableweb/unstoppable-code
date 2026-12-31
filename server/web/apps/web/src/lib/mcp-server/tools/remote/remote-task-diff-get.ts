@@ -64,7 +64,6 @@ function isDiffHeaderPath(value: string): boolean {
   return false;
 }
 
-/** Reject path-bearing headers that cannot be unambiguously projected. */
 function hasSafePatchHeaders(patch: string): boolean {
   let inHunk = false;
   let oldLinesRemaining = 0;
@@ -134,9 +133,6 @@ function hasSafePatchHeaders(patch: string): boolean {
       if (!isDiffHeaderPath(path)) return false;
     }
   }
-  // The desktop trims the patch's trailing whitespace, which drops blank
-  // context lines from the end of the final hunk; those count equally against
-  // both sides, so an equal shortfall is that trim, not a header problem.
   return !inHunk || oldLinesRemaining === newLinesRemaining;
 }
 
@@ -241,7 +237,6 @@ function utf8Prefix(
   return { value: prefix, truncated: false };
 }
 
-/** Builds the caller's final response, so fitting measures what is returned. */
 type DiffResponse = (output: DiffResult) => McpToolResult;
 
 function outputFitsToolResult(
@@ -276,7 +271,6 @@ function longestFittingPatch(
   return outputFitsToolResult(candidate, respond) ? candidate : null;
 }
 
-/** Reserve the actual serialized MCP envelope, including JSON escaping. */
 function fitToolResult(
   output: DiffResult,
   respond: DiffResponse,
@@ -333,13 +327,11 @@ function refusedByComputer(error: unknown): boolean {
     typeof error === 'object' &&
     error !== null &&
     'code' in error &&
-    // Not a listed path (CAN-8720), or an ignored file (CAN-8685).
     (error.code === 'input.not_accepted' ||
       error.code === 'input.remote_ignored_file_refused')
   );
 }
 
-/** The roster `readDiff` lists for a source; combined lets uncommitted win. */
 function directRoster(
   files: HostedChangedFiles,
   source: DirectDiffSource,
@@ -354,15 +346,6 @@ function directRoster(
   );
 }
 
-/**
- * A direct remote's worktree diff, composed from the computer's changed-file
- * list (`activity:changed-files`) and one file's diff at a time
- * (`activity:file-diff` through `diff.read`), with the same bounds the Portal
- * read applies: at most {@link MAX_DIFF_FILES} files and
- * {@link MAX_PATCH_BYTES} of patch. File patches are read in roster order
- * only until the patch bound is reached, and a file whose patch headers
- * cannot be projected safely is left out and marks the patch truncated.
- */
 async function directDiffGet(
   input: RemoteDiffGetInput,
   target: RemoteReadTarget,
@@ -396,8 +379,6 @@ async function directDiffGet(
           break;
         }
         if (file.binary === true) continue;
-        // A file the computer refuses to show remotely (CAN-8720) is left
-        // out and marks the patch truncated; any other failure still fails.
         const diff = await session.client
           .query('diff.read', {
             workspaceId: target.localWorkspaceId,

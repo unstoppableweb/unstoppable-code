@@ -29,22 +29,13 @@ interface ProviderQuotaPanelProps {
   projection?: RemoteControlProviderUsageProjection;
   disabled?: boolean;
   isVisible: boolean;
-  /**
-   * Replaces the "not available from this desktop yet" line when the host
-   * knows why there is no projection (an older desktop, for example).
-   */
   unavailableMessage?: string;
-  /** Called when the panel shows, for a host that loads quotas on demand. */
   onVisible?: () => void;
-  /** Receives each projection a Refresh answered, for a host that holds it. */
   onProjection?: (projection: RemoteControlProviderUsageProjection) => void;
-  /** Captures a host version token when manual Refresh starts. */
   onRefreshStart?: () => number;
-  /** Called when a manual Refresh fails so the host can clear stale data. */
   onRefreshFailed?: (error: unknown, refreshToken?: number) => void;
 }
 
-/** A short state beside a proxy account that cannot serve now. */
 function accountState(
   account: RemoteControlProviderUsageAccount,
 ): string | null {
@@ -64,10 +55,6 @@ function accountState(
   }
 }
 
-/**
- * The desktop's multi-account proxy accounts for a provider, in place of
- * its native sign-in while the proxy serves the provider's work.
- */
 function AccountProxyAccounts({
   accounts,
   providerLabel,
@@ -197,7 +184,6 @@ function QuotaGroup({
   );
 }
 
-/** The newest read across the groups the panel shows. */
 function projectionUpdatedAt(
   projection: RemoteControlProviderUsageProjection,
 ): number | null {
@@ -222,7 +208,6 @@ function QuotaCards({
   onRefreshFailed,
 }: Omit<ProviderQuotaPanelProps, 'isVisible'>): JSX.Element {
   const nowMs = useMinuteClock();
-  // Mounted only while visible, so this runs each time the panel shows.
   useEffect(() => {
     onVisible?.();
   }, [onVisible]);
@@ -247,9 +232,6 @@ function QuotaCards({
       </p>
     );
     if (!onVisible) return message;
-    // A host that loads on demand keeps Refresh here too: after a failed
-    // read cleared the usage, it reads again once the host recovers, without
-    // leaving the panel (CAN-9909).
     return (
       <div className="flex flex-col">
         <div className="px-4 pt-4">
@@ -310,7 +292,6 @@ function QuotaCards({
   );
 }
 
-/** Host-independent presentation; the selected workspace's client owns refresh. */
 export function ProviderQuotaPanel(
   props: ProviderQuotaPanelProps,
 ): JSX.Element | null {

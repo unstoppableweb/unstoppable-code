@@ -25,7 +25,6 @@ import {
   type ScriptTypeaheadKeyEvent,
 } from '@canopy/ui-app/script-actions/typeahead';
 
-/** The worktree a Portal composer's `!` typeahead targets. */
 export interface RemoteControlScriptActionsTarget {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -33,13 +32,6 @@ export interface RemoteControlScriptActionsTarget {
   readonly multiRepo?: boolean;
 }
 
-/**
- * The Portal composer's `!` typeahead target, or null while it must stay off.
- * It needs both a terminal (`terminalPty`) and the script-action API
- * (`scriptActions`), a selected worktree and a writable chat. Remote Control
- * keeps `terminalPty` false and cloud chats have no `scriptActions`, so today
- * this is null everywhere and `!` stays ordinary text.
- */
 export function remoteControlScriptActionsTarget({
   capabilities,
   workspaceLocalId,
@@ -71,9 +63,7 @@ export function remoteControlScriptActionsTarget({
   };
 }
 
-/** What the composer forwards to the mounted typeahead. */
 export interface RemoteControlScriptTypeaheadHandle {
-  /** Typeahead keys, then Enter as a terminal send; true when handled. */
   readonly handleKeyDown: (event: ScriptTypeaheadKeyEvent) => boolean;
   readonly onSelectionChange: () => void;
   readonly send: () => Promise<boolean>;
@@ -84,16 +74,10 @@ export interface RemoteControlScriptTypeaheadProps {
   readonly draftText: string;
   readonly getSelection: () => ComposerCaretRange | null | undefined;
   readonly replaceDraft: (text: string) => void;
-  /** Clears the draft after a command reached the terminal. */
   readonly onSent: () => void;
   readonly anchorRef: RefObject<HTMLElement | null>;
 }
 
-/**
- * The shared `!` typeahead and terminal-mode send, mounted in the Portal
- * composer only behind {@link remoteControlScriptActionsTarget}. Sends go through the
- * client's terminal spawn/write path; nothing reaches the agent.
- */
 function RemoteControlScriptTypeaheadInner(
   {
     target,
@@ -106,7 +90,6 @@ function RemoteControlScriptTypeaheadInner(
   ref: ForwardedRef<RemoteControlScriptTypeaheadHandle>,
 ): JSX.Element | null {
   const client = useCanopyClient();
-  // Selection moves re-render only this binding, not the whole composer.
   const [, setSelectionRevision] = useState(0);
   const typeahead = useScriptTypeahead({
     available: true,

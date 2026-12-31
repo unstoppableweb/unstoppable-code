@@ -2,36 +2,6 @@
 
 import { TextLink } from '@canopy/ui-shared/components';
 
-// ---------------------------------------------------------------------------
-// The Repository tab of the cloud project settings dialog (REG-3021).
-//
-// Read-only. It shows what a repository project stored (the repository, its
-// default branch, visibility, GitHub account and setup state) from the
-// settings answer alone: no live GitHub connection is needed to read it, and
-// nothing here edits a repository or template field.
-//
-// With Cloud Git on (`cloudGit`) it also keeps the setup honest:
-//
-// - PENDING shows Finishing setup and re-reads the stored setup while the
-//   page is visible, for a bounded wait (`useCloudRepositorySetup`), then
-//   offers Check again and Retry setup instead of an endless spinner;
-// - FAILED shows the typed failure as fixed copy, with Retry setup only when
-//   the stored setup offers it (`provisioning.retryable`);
-// - when the stored failure is something GitHub access can repair, the one
-//   GitHub for cloud controller is mounted for this tab alone (never just for
-//   opening settings) and its Connect step offers Reconnect, Install or
-//   Check again, plus Manage access on GitHub where the app cannot reach the
-//   repository. Nothing retries a setup by itself afterwards.
-//
-// READY means the project template is configured. It never means chats are
-// enabled: the tab says repository projects cannot run chats yet.
-//
-// With Cloud Git off the stored identity and state stay readable, a fixed
-// notice says the tab is unavailable, the dedicated repository routes (which
-// answer a fixed 404) are never called, and Retry setup and the GitHub action
-// show disabled where they would apply.
-// ---------------------------------------------------------------------------
-
 import { useEffect, useRef, useState, type JSX, type ReactNode } from 'react';
 import {
   Disclosure,
@@ -78,44 +48,20 @@ import {
   ValueRows,
 } from '@canopy/ui-shared/components/settings/ValueRows';
 
-/**
- * Present only with the Cloud Git gate on for this account. Absent, the
- * tab shows the stored repository and disables its actions.
- */
 export interface CloudWorkspaceSettingsCloudGit {
-  /** The authenticated account's stable key, as Add project's. */
   readonly userId: string;
-  /** The page's web core while it has one, for Retry setup (CAN-6110). */
   readonly webCore?: WebCoreConnection | null;
 }
 
 export interface CloudWorkspaceRepositoryTabProps {
-  /** The project's id (the create's `externalId`). */
   readonly workspaceId: string;
-  /**
-   * The stored repository the settings read carried, or the latest this
-   * dialog saw; null when the stored state could not be read.
-   */
   readonly repository: CloudWorkspaceRepositoryDto | null;
   readonly cloudGit: CloudWorkspaceSettingsCloudGit | undefined;
-  /**
-   * Other tabs hold edits that are not saved. Leaving for GitHub discards
-   * them, so those controls wait.
-   */
   readonly unsavedChanges: boolean;
-  /** The repository the live setup last read, kept by the dialog across tabs. */
   readonly onRepositoryChange: (
     repository: CloudWorkspaceRepositoryDto,
   ) => void;
-  /**
-   * A Retry setup finished, answered or refused: the dialog refetches the
-   * settings, so what it holds is what the server now stores.
-   */
   readonly onRetried: () => void;
-  /**
-   * A combined (Add repository) project, which has no single repository to
-   * show: its repositories in order and whether it is Temporary.
-   */
   readonly composition?: {
     readonly temporary: boolean;
     readonly repositoryNames: readonly string[];
@@ -151,7 +97,6 @@ function CombinedRepositories({
           data-testid={`${TEST_ID}-combined-list`}
         >
           {composition.repositoryNames.map((name, index) => (
-            // The list is the composition's frozen order: position is its id.
             <li key={`${index}:${name}`} className="font-mono">
               {name}
             </li>
@@ -163,16 +108,10 @@ function CombinedRepositories({
   );
 }
 
-// ---------------------------------------------------------------------------
-// The stored repository: rows, warnings, linked repositories (REG-3023),
-// secondary details
-// ---------------------------------------------------------------------------
-
 interface RowProps {
   readonly label: string;
   readonly testId: string;
   readonly children: ReactNode;
-  /** Full value for a long one-line value. */
   readonly title?: string;
   readonly mono?: boolean;
 }
@@ -245,14 +184,9 @@ interface RepositoryWarningsProps {
   readonly warnings: readonly CloudRepositoryWarningDto[];
   readonly title: string;
   readonly testId: string;
-  /**
-   * A linked repository's list sits under the Linked repositories heading.
-   * It is no named region of its own, so no two regions share a name.
-   */
   readonly nested?: boolean;
 }
 
-/** Warnings about the manifest, said where the user can see them. */
 function RepositoryWarnings({
   warnings,
   title,
@@ -288,7 +222,6 @@ function RepositoryWarnings({
   );
 }
 
-/** One linked repository: where it comes from and where it is checked out. */
 function ChildRepository({
   child,
   warnings,
@@ -344,11 +277,6 @@ function ChildRepository({
   );
 }
 
-/**
- * The project's own warnings, then its linked repositories, each with the
- * warnings that name it. A warning naming no listed repository stays the
- * project's.
- */
 function RepositoryManifest({
   repository,
 }: {
@@ -401,7 +329,6 @@ function RepositoryManifest({
   );
 }
 
-/** Template and manifest diagnostics: secondary, collapsed until asked for. */
 function RepositoryDiagnostics({
   repository,
 }: {
@@ -443,10 +370,6 @@ function RepositoryDetails({
     </>
   );
 }
-
-// ---------------------------------------------------------------------------
-// Cloud Git is off: the stored state, with every action disabled
-// ---------------------------------------------------------------------------
 
 function StoredRepository({
   repository,
@@ -520,17 +443,12 @@ function StoredRepository({
   );
 }
 
-// ---------------------------------------------------------------------------
-// Cloud Git is on: the live setup
-// ---------------------------------------------------------------------------
-
 interface SetupStatusProps {
   readonly setup: CloudRepositorySetupController;
 }
 
 function SetupStatus({ setup }: SetupStatusProps): JSX.Element {
   const offerCheck = setupOffersCheck(setup.phase);
-  // No actions at all (a setup Retry setup cannot help) reserves no row.
   const actions =
     offerCheck || setup.canRetry ? (
       <CloudRepositorySetupButtons
@@ -607,20 +525,8 @@ interface RecoveryProps {
   readonly unsavedChanges: boolean;
 }
 
-function noop(): void {
-  // The Connect step reports readiness; nothing retries by itself afterwards.
-}
+function noop(): void {}
 
-/**
- * Reconnect, install or manage access for a setup GitHub access can repair.
- * It owns the one GitHub for cloud controller for this tab, and exists only
- * while the stored failure needs it: opening Settings, or a setup that is
- * running, finished or failed for another reason, reads no connection.
- *
- * Connect and Install leave for GitHub in this window, so while other tabs
- * hold unsaved edits the controls wait (a disabled fieldset) instead of
- * discarding them.
- */
 function RepositoryRecoveryView({
   userId,
   workspaceId,
@@ -628,8 +534,6 @@ function RepositoryRecoveryView({
   recovery,
   unsavedChanges,
 }: RecoveryProps): JSX.Element {
-  // Where the GitHub round-trip lands: the page the user is on, which then
-  // reopens this project's Repository tab (`repositorySettings`).
   const [returnTo] = useState(() =>
     repositorySettingsReturnTo(workspaceId, window.location),
   );
@@ -672,7 +576,6 @@ function RepositoryRecoveryView({
   );
 }
 
-/** Opens the app's installation on GitHub, to grant it this repository. */
 function ManageAccessAction({
   controller,
   installationId,
@@ -701,7 +604,6 @@ function ManageAccessAction({
   );
 }
 
-/** After a pressed request settles, a control that left must not strand focus. */
 function useKeepFocus(
   busy: CloudRepositorySetupController['busy'],
   rootRef: { readonly current: HTMLElement | null },
@@ -719,7 +621,6 @@ function useKeepFocus(
   }, [busy, rootRef]);
 }
 
-/** Calls `onRetried` once a Retry setup the user pressed has settled. */
 function useAfterRetry(
   busy: CloudRepositorySetupController['busy'],
   onRetried: () => void,
@@ -811,8 +712,6 @@ export function CloudWorkspaceRepositoryTab({
   onRetried,
   composition,
 }: CloudWorkspaceRepositoryTabProps): JSX.Element {
-  // A combined project has no single repository: the settings read says
-  // null, which is its shape, not a read failure.
   if (repository === null && composition)
     return <CombinedRepositories composition={composition} />;
   if (cloudGit === undefined)

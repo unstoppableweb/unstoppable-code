@@ -169,7 +169,6 @@ it('answers a pairing promptly when the lease store stalls on release', async ()
         leases: {
           acquire: async () => ({ ok: true, lease }),
           renew: async () => true,
-          // A stalled store: release never settles.
           release: (held) => {
             released.push(held);
             return new Promise<never>(() => undefined);

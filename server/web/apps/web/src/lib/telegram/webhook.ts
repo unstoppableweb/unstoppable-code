@@ -1,19 +1,3 @@
-// ---------------------------------------------------------------------------
-// `POST /api/v1/telegram/webhook` (CAN-9005): the hosted bot's one webhook.
-//
-// 1. No bot configured: not found, and nothing is read.
-// 2. The secret header is checked in constant time before the body is read;
-//    a request without the exact secret is refused (401) and touches
-//    nothing. Only then is the body read, through a reader that stops at
-//    1 MB whatever `Content-Length` says.
-// 3. `/start <token>` in a private chat is the deep-link handshake, handled
-//    only while the bot takes messages: the link flow consumes the token
-//    once and the bot answers in that chat.
-// 4. Every other update goes to the channel core's generic endpoint, which
-//    records a message once per update id, its text encrypted, and announces
-//    it with an IDs-only job; the core answers what Telegram should see.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { MCP_POLICY_CATALOG } from '@/lib/mcp-server/catalog';
 import {
@@ -54,12 +38,10 @@ import {
 
 const log = loggerFor('telegram/webhook');
 
-/** Telegram's own updates are small; anything larger isn't one. */
 export const TELEGRAM_WEBHOOK_BODY_MAX = 1_000_000;
 
 const UNNAMED_COMPUTER = 'your computer';
 
-/** What the bot answers a `/start` with. */
 export function telegramLinkReplyText(
   outcome: TelegramLinkOutcome,
   context: { readonly product: string; readonly origin: string },
@@ -98,7 +80,6 @@ async function computerName(agentRemoteIdentityId: number): Promise<string> {
   return row?.hostedDeviceName ?? UNNAMED_COMPUTER;
 }
 
-/** The production dependencies of `completeTelegramLink`. */
 export const PRISMA_TELEGRAM_LINK_DEPS: TelegramLinkCompleteDeps = {
   config: () => readTelegramConfig(),
   attempts: PRISMA_CHANNEL_LINK_ATTEMPT_STORE,
@@ -128,8 +109,6 @@ export const PRISMA_TELEGRAM_LINK_DEPS: TelegramLinkCompleteDeps = {
       where: { id: userId },
       select: { isAnonymous: true },
     });
-    // Any signed-in account may link Telegram; a guest never does. Status and
-    // service accounts are checked by `loadAccount` above.
     return user !== null && !user.isAnonymous;
   },
   findComputer: findChannelLinkComputer,
@@ -186,7 +165,6 @@ export const PRISMA_TELEGRAM_LINK_DEPS: TelegramLinkCompleteDeps = {
   },
 };
 
-/** Completes a `/start` and answers it in the person's private chat. */
 async function handleStart(
   start: TelegramStart,
   config: TelegramConfig,
@@ -207,11 +185,6 @@ async function handleStart(
     });
 }
 
-/**
- * The body as UTF-8 text, or null once it passes `max` bytes: read chunk by
- * chunk and cancelled at the cap, so neither a missing nor a false
- * `Content-Length` lets a large body be buffered.
- */
 export async function readBoundedBody(
   request: Request,
   max: number = TELEGRAM_WEBHOOK_BODY_MAX,
@@ -240,7 +213,6 @@ export async function handleTelegramWebhook(
 ): Promise<Response> {
   const config = readTelegramConfig();
   if (config === null) return new Response(null, { status: 404 });
-  // The secret is a header: check it before reading a byte of the body.
   const verified = verifyTelegramSecret(request.headers, config.webhookSecret);
   if (!verified.ok) {
     log.warn('telegram_webhook.unauthorized', { reason: verified.reason });

@@ -116,10 +116,6 @@ function normalizeUrlOptions(
   return normalized;
 }
 
-/**
- * The connection-relevant fields exactly as the catalog wire carries them, so
- * a check on a stored row answers what a catalog entry would.
- */
 function connectionFields(
   row: Omit<ConnectionFieldsRow, 'key'>,
 ): Pick<
@@ -131,9 +127,6 @@ function connectionFields(
   | 'urlOptions'
 > {
   const oauthHints = normalizeOAuthHints(row.oauthHints);
-  // Validated rather than passed through: the desktop guard rejects a
-  // malformed connector, and an entry that fails validation there takes the
-  // whole catalog down with it. Emitting nothing is the safer degradation.
   const connector = row.providerConnector;
   const providerConnector = isCuratedMcpProviderConnector(connector)
     ? {
@@ -150,7 +143,6 @@ function connectionFields(
     row.requiredConfigFields,
   );
   const urlOptions = normalizeUrlOptions(row.urlOptions);
-  // Absent means everywhere, the only reading older clients have.
   const availability: CuratedMcpAvailability | undefined =
     row.availability === 'DESKTOP' ? 'desktop' : undefined;
   return {
@@ -199,11 +191,6 @@ function toCatalogEntry(
   };
 }
 
-/** List active curated servers for one resolved brand. */
-/**
- * A server is in one brand's catalog when it is linked to that brand and the
- * link is explicitly active, or the link inherits an active base server.
- */
 export function curatedMcpServerBrandWhere(
   brandExternalId: string,
 ): Prisma.CuratedMcpServerWhereInput {
@@ -217,10 +204,6 @@ export function curatedMcpServerBrandWhere(
   };
 }
 
-/**
- * {@link curatedMcpServerBrandWhere} for a caller the request host does not
- * name: a server any brand still lists by that rule.
- */
 function curatedMcpServerAnyBrandWhere(): Prisma.CuratedMcpServerWhereInput {
   return {
     OR: [
@@ -230,7 +213,6 @@ function curatedMcpServerAnyBrandWhere(): Prisma.CuratedMcpServerWhereInput {
   };
 }
 
-/** The catalog table a read needs, on the root client or a transaction. */
 type CatalogReadClient = Pick<Prisma.TransactionClient, 'curatedMcpServer'>;
 
 export async function listActiveCuratedServers(
@@ -275,12 +257,6 @@ export async function listActiveCuratedServers(
   );
 }
 
-/**
- * The connection-relevant fields of one curated server, active or not, for a
- * write that must not revive a connection the catalog no longer lets the
- * cloud use (REG-3035). Read fresh: these paths are rare. Null when the key
- * names no curated server.
- */
 export async function getCuratedMcpConnectionFields(
   key: string,
 ): Promise<CuratedMcpConnectionFields | null> {
@@ -291,10 +267,6 @@ export async function getCuratedMcpConnectionFields(
   return row ? connectionFields(row) : null;
 }
 
-/**
- * {@link getCuratedMcpConnectionFields} for several keys in one read, by key.
- * A key that names no curated server is absent from the map.
- */
 export async function getCuratedMcpConnectionFieldsByKey(
   keys: readonly string[],
 ): Promise<Map<string, CuratedMcpConnectionFields>> {
@@ -310,7 +282,6 @@ export async function getCuratedMcpConnectionFieldsByKey(
   );
 }
 
-/** Display and eligibility fields for the servers one brand lists. */
 export async function listBrandCuratedMcpConnectionFields(
   brandExternalId: string,
   client: CatalogReadClient = prisma,
@@ -335,13 +306,6 @@ export async function listBrandCuratedMcpConnectionFields(
   }));
 }
 
-/**
- * The connection-relevant fields of each of `keys` that `brandExternalId`'s
- * catalog lists ({@link curatedMcpServerBrandWhere}), read in one statement
- * so a server's brand standing and its connection fields come from the same
- * catalog state. A key the brand doesn't list is absent. `client` lets a
- * caller inside a transaction read on that transaction's connection.
- */
 export async function getBrandCuratedMcpConnectionFieldsByKey(
   brandExternalId: string,
   keys: readonly string[],
@@ -362,12 +326,6 @@ export async function getBrandCuratedMcpConnectionFieldsByKey(
   );
 }
 
-/**
- * How long one process trusts its cached view of which curated servers the
- * cloud may use. Bounds how long a newly marked, deactivated or delisted
- * server stays reachable through the cloud proxy on a pod that did not take
- * the catalog write.
- */
 export const DESKTOP_ONLY_CURATED_KEYS_TTL_MS = 30_000;
 
 const CLOUD_AVAILABILITY_SELECT = {
@@ -380,7 +338,6 @@ type CloudAvailabilityRow = Prisma.CuratedMcpServerGetPayload<{
   select: typeof CLOUD_AVAILABILITY_SELECT;
 }>;
 
-/** One curated server as the cloud proxy and token refresh weigh it. */
 interface CuratedMcpCloudServer {
   readonly key: string;
   readonly active: boolean;
@@ -391,7 +348,6 @@ interface CuratedMcpCloudServer {
   }>;
 }
 
-/** Each curated server as the cloud proxy and token refresh weigh it. */
 interface CuratedMcpCloudAvailability {
   readonly desktopOnly: ReadonlySet<string>;
   readonly servers: readonly CuratedMcpCloudServer[];
@@ -434,10 +390,6 @@ interface CloudAvailabilityEntry {
   readonly availability: Promise<CuratedMcpCloudAvailability>;
 }
 
-/**
- * The catalog is small, so one process reads it whole at most once per
- * {@link DESKTOP_ONLY_CURATED_KEYS_TTL_MS}; a failed read is not cached.
- */
 function curatedMcpCloudAvailability(
   now: number,
 ): Promise<CuratedMcpCloudAvailability> {
@@ -463,26 +415,12 @@ function readCloudAvailabilityIntoCache(now: number): CloudAvailabilityEntry {
   return entry;
 }
 
-/**
- * Keys of every curated server only the desktop can connect
- * (`curatedMcpDesktopOnly`), for token refresh to skip (REG-3035).
- * Availability is set on the server, not per brand.
- */
 export async function listDesktopOnlyCuratedMcpKeys(
   now: number = Date.now(),
 ): Promise<ReadonlySet<string>> {
   return (await curatedMcpCloudAvailability(now)).desktopOnly;
 }
 
-/**
- * Keys of the curated servers a cloud chat may still reach through the MCP
- * proxy (REG-3042): in the catalog of `brandExternalId` by the same rule
- * {@link curatedMcpServerBrandWhere} applies, and not desktop only. A
- * connection outlives its server's catalog entry, so the proxy refuses a
- * deleted, deactivated or delisted server the way it refuses a desktop-only
- * one, even for a bundle built while it was listed. Without a brand (a caller
- * the request host does not name), a server any brand still lists counts.
- */
 export async function listCloudUsableCuratedMcpKeys(
   brandExternalId: string | null,
   now: number = Date.now(),
@@ -504,12 +442,6 @@ function cloudUsableKeys(
   );
 }
 
-/**
- * Where one curated server stands for a cloud chat of one brand (any brand
- * when null), in the order the bundle producer weighs it (REG-3042): no row
- * at all, out of the brand's catalog by {@link curatedMcpServerBrandWhere},
- * desktop only, or usable.
- */
 export type CuratedMcpCloudStanding =
   | 'missing'
   | 'unlisted'
@@ -541,14 +473,6 @@ function standingsOf(
   );
 }
 
-/**
- * The standing of each of `keys` for `brandExternalId`, for the recovery
- * markers of curated servers a bundle skipped (REG-3042). A key whose cached
- * standing `trusted` accepts is answered with no read; the cache can be behind
- * a catalog write another process took, so every other key is read fresh, in
- * one read, and the fresh standing decides. When it contradicts the cache,
- * the cache is refreshed. Read failures propagate.
- */
 export async function curatedMcpCloudStandings(
   brandExternalId: string | null,
   keys: readonly string[],
@@ -576,21 +500,11 @@ export async function curatedMcpCloudStandings(
   const stale = [...fresh].some(
     ([key, standing]) => cached.get(key) !== standing,
   );
-  // Concurrent turns that disagreed with the same entry refresh it once.
   if (stale && cloudAvailabilityCache === entry)
     readCloudAvailabilityIntoCache(now);
   return new Map([...cached, ...fresh]);
 }
 
-/**
- * Which of `keys` the cloud may no longer use for `brandExternalId` (any
- * brand when null), for the pre-turn check and the MCP proxy (REG-3042). A key the cached availability has counts as
- * usable with no read. The cache can be behind a catalog write another
- * process took, so a key it misses is confirmed in one read by the rule the
- * producer applies (in the brand's catalog, {@link curatedMcpServerBrandWhere},
- * and not desktop only) before it counts as missing; when that read finds
- * one, the cache is refreshed. Read failures propagate.
- */
 export async function missingCloudUsableCuratedMcpKeys(
   brandExternalId: string | null,
   keys: readonly string[],
@@ -615,13 +529,11 @@ export async function missingCloudUsableCuratedMcpKeys(
       .filter((row) => !curatedMcpDesktopOnly(connectionFields(row)))
       .map((row) => row.key),
   );
-  // Concurrent turns that missed against the same entry refresh it once.
   if (found.size > 0 && cloudAvailabilityCache === entry)
     readCloudAvailabilityIntoCache(now);
   return new Set(misses.filter((key) => !found.has(key)));
 }
 
-/** Drop this process's cached cloud availability after a catalog write. */
 export function invalidateDesktopOnlyCuratedMcpKeys(): void {
   cloudAvailabilityCache = null;
 }

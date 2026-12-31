@@ -1,22 +1,3 @@
-/*
- * A cloud chat's sandbox state (CAN-6766): asleep, waking, ready or unknown,
- * as `core.chat.snapshot.get` and the `sandbox.changed` chat event report it.
- *
- * Core pushes nothing about a sandbox, so the web core keeps the state itself,
- * from two inputs:
- *
- * - Core's sandbox record, read without waking it: when a snapshot is read
- *   (cached briefly per sandbox), and every few seconds while it says the
- *   sandbox is starting.
- * - Its own observations: a wake it starts, a not-awake refusal, a Core call
- *   that succeeded, and a turn reported running.
- *
- * The state is stored on every live chat of the sandbox
- * (`cloud_chats.sandbox_state`), so the chat feed trigger carries a change to
- * every instance's event stream. Each write is one statement per sandbox; it
- * applies only to chats whose stored observation is older, and it never
- * touches `updated_at` or any column that orders or marks a chat unread.
- */
 import type { CoreChatSandbox } from '@canopy/protocol/canopy-core';
 import type { CloudCoreSandboxDetail } from '@/lib/cloud/core-wire';
 import { loggerFor } from '@/lib/logger';
@@ -27,10 +8,8 @@ const log = loggerFor('web-core-chat-sandbox-state');
 
 export type ChatSandboxState = CoreChatSandbox['state'];
 
-/** The sandbox an observation is about, and the project whose chats use it. */
 export interface ChatSandboxTarget {
   readonly accountId: string;
-  /** The project's external id; a sandbox serves chats of one project only. */
   readonly workspaceId: string;
   readonly sandboxId: string;
 }
@@ -49,7 +28,6 @@ const FROM_STORED: Readonly<Record<CloudChatSandboxState, ChatSandboxState>> = {
   UNKNOWN: 'unknown',
 };
 
-/** A stored state as the protocol reports it; null (never written) is unknown. */
 export function chatSandboxStateFromStored(
   stored: CloudChatSandboxState | null,
 ): ChatSandboxState {
@@ -65,13 +43,6 @@ const FROM_CORE_STATUS: ReadonlyMap<string, ChatSandboxState> = new Map([
   ['STOPPED', 'asleep'],
 ]);
 
-/**
- * Core's sandbox record as a state. FAILED, DELETING, DELETED and any status
- * Core adds later are unknown: failed and lost sandboxes keep their own
- * surfaces (Try again, and the worktree banner's Rebuild). A READY record
- * whose session deadline has passed is asleep: the runner's session ended
- * while the record still says READY (CAN-6654).
- */
 export function sandboxStateFromCoreRecord(
   record: Pick<CloudCoreSandboxDetail, 'status' | 'expiresAt'>,
   now: Date,
@@ -84,12 +55,6 @@ export function sandboxStateFromCoreRecord(
   return state;
 }
 
-/**
- * A not-awake refusal as a state. `SANDBOX_NOT_READY` answers for a starting
- * sandbox as well as a stopped one, so it says nothing on its own:
- * `read_record` asks for the record to be read instead. Null: the code is not
- * about the sandbox.
- */
 export function sandboxStateFromRefusal(
   code: unknown,
 ): ChatSandboxState | 'read_record' | null {
@@ -106,7 +71,6 @@ export function sandboxStateFromRefusal(
   }
 }
 
-/** The chat facts a target is resolved from. */
 export interface ChatSandboxTargetChat {
   readonly accountId: string;
   readonly workspaceId: string;
@@ -114,10 +78,6 @@ export interface ChatSandboxTargetChat {
   readonly worktree?: { readonly coreSandboxId: string | null } | null;
 }
 
-/**
- * The sandbox a chat runs on now: its worktree's for a repository chat, its
- * project's for a Cowork chat. Null before the sandbox exists.
- */
 export function chatSandboxTarget(
   chat: ChatSandboxTargetChat,
 ): ChatSandboxTarget | null {
@@ -133,18 +93,6 @@ export function chatSandboxTarget(
       };
 }
 
-/**
- * Records one observation of the sandbox on every live chat that uses it now,
- * in one statement. A chat applies it only when its stored observation is
- * older (compare-and-set on `sandbox_state_at`), so an observation that
- * arrives after a newer one is dropped. The same state seen again still
- * moves the timestamp, or an older observation could pass it; the feed
- * trigger records only a changed state, so that write sends nothing. Only
- * `sandbox_state` and `sandbox_state_at` are written: raw SQL keeps Prisma's
- * `@updatedAt` from moving `updated_at`, and no ordering, unread or activity
- * column changes.
- * Returns how many chats changed.
- */
 export async function recordChatSandboxState(
   target: ChatSandboxTarget,
   state: ChatSandboxState,
@@ -176,7 +124,6 @@ export async function recordChatSandboxState(
   `);
 }
 
-/** Records an observation; a failed write is logged, never the caller's failure. */
 export async function observeChatSandbox(
   target: ChatSandboxTarget | null,
   state: ChatSandboxState,
@@ -194,7 +141,6 @@ export async function observeChatSandbox(
   }
 }
 
-/** Reads Core's sandbox record without waking it; the facade is injectable for tests. */
 export type ReadSandboxRecord = (
   accountId: string,
   sandboxId: string,
@@ -205,11 +151,8 @@ const readRecordFromCore: ReadSandboxRecord = async (accountId, sandboxId) => {
   return getCoreFacade().getSandbox(accountId, sandboxId);
 };
 
-/** A record read is reused for this long per sandbox on one instance. */
 const RECORD_CACHE_MS = 5_000;
-/** While the record says the sandbox is starting, it is read again this often. */
 const POLL_MS = 3_000;
-/** A sandbox that is still starting after this long is left to the next read. */
 const POLL_LIMIT_MS = 5 * 60_000;
 
 const recentReads = new Map<
@@ -218,11 +161,6 @@ const recentReads = new Map<
 >();
 const polling = new Set<string>();
 
-/**
- * Reads the sandbox's record and records it, stamped with the time the read
- * started, so an observation made while the read was in flight wins. Null
- * when the record cannot be read: the stored state stands.
- */
 export function refreshChatSandboxFromCore(
   target: ChatSandboxTarget,
   options: {
@@ -254,14 +192,12 @@ export function refreshChatSandboxFromCore(
     }
   })();
   recentReads.set(target.sandboxId, { at: startedAt.getTime(), state });
-  // Bounded: entries past their window are dropped as new reads arrive.
   for (const [sandboxId, entry] of recentReads)
     if (startedAt.getTime() - entry.at >= RECORD_CACHE_MS)
       recentReads.delete(sandboxId);
   return state;
 }
 
-/** Reads the record every few seconds until the sandbox is no longer starting. */
 function pollWhileWaking(
   target: ChatSandboxTarget,
   options: { readonly read?: ReadSandboxRecord; readonly now?: () => Date },
@@ -281,12 +217,6 @@ function pollWhileWaking(
   tick();
 }
 
-/**
- * Observes one Core call on the sandbox: a call that may wake it marks it
- * waking first; a success marks it ready; a not-awake refusal marks it as
- * its code says, or has the record read when the code alone cannot tell.
- * The call's own result or error is returned unchanged.
- */
 export async function observeSandboxCall<T>(
   target: ChatSandboxTarget | null,
   wakes: boolean,
@@ -324,17 +254,11 @@ async function observeRefusal(
   else await observeChatSandbox(target, state);
 }
 
-/** Test seam: forgets cached record reads and running polls. */
 export function resetChatSandboxStateForTests(): void {
   recentReads.clear();
   polling.clear();
 }
 
-/**
- * The chat's sandbox for `core.chat.snapshot.get`: the record is read first
- * (cached briefly), then the chat's stored state, which every instance's
- * observations share. A chat whose sandbox does not exist yet is unknown.
- */
 export async function chatSnapshotSandbox(
   chat: ChatSandboxTargetChat & { readonly chatId: string },
 ): Promise<CoreChatSandbox> {

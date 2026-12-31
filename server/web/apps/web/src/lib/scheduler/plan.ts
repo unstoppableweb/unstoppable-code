@@ -1,19 +1,3 @@
-/**
- * Which scheduled jobs the self-host scheduler runs, and when (CAN-7962).
- * Pure: it reads only its arguments. See docs/web-scheduled-jobs.md.
- *
- * - `hosted` entries never register; `default` entries do; `optional`
- *   entries register only when their feature is configured.
- * - `CANOPY_SCHEDULE_<JOB_ID>` (the id in upper case, `-` as `_`, matched
- *   exactly as written) overrides a job's schedule: `off` in any letter case,
- *   or a five-field cron expression in the job's own time zone. Values are
- *   trimmed, and an empty value is unset whatever its name.
- * - An invalid value, and any non-empty `CANOPY_SCHEDULE_*` setting that names
- *   no public job (a hosted id included), is an error. Every error is
- *   reported together, naming the setting and never its value.
- * - A schedule for an optional job whose feature is not configured does not
- *   register it; the plan warns instead.
- */
 import { automationCronExpressionError } from '@canopy/protocol/automations';
 import type { EnvSource } from '@/lib/config/env';
 import { nextCronSlot } from '@/lib/web-core/pipeline-schedule-clock';
@@ -27,36 +11,29 @@ import {
 
 export const SCHEDULE_SETTING_PREFIX = 'CANOPY_SCHEDULE_';
 
-/** A job the scheduler runs. */
 export interface PlannedJob {
   id: string;
-  /** The job's override setting, `CANOPY_SCHEDULE_<JOB_ID>`. */
   setting: string;
   schedule: string;
   timeZone: string;
   timeoutSeconds: number;
   drain: ScheduleDrain | null;
-  /** Whether the schedule is the manifest's or the override setting's. */
   source: 'default' | 'override';
 }
 
-/** A public job the scheduler does not run, and why. */
 export interface SkippedJob {
   id: string;
   setting: string;
   reason: 'off' | 'feature_not_configured';
-  /** The feature an optional job is waiting for, else null. */
   feature: ScheduleFeature | null;
 }
 
-/** A schedule set for an optional job whose feature is not configured. */
 export interface SchedulePlanWarning {
   setting: string;
   job: string;
   feature: ScheduleFeature;
 }
 
-/** A setting that stops the scheduler. `reason` never quotes the value. */
 export interface SchedulePlanError {
   setting: string;
   reason: string;
@@ -72,11 +49,6 @@ export type SchedulePlanResult =
   | { ok: true; plan: SchedulePlan }
   | { ok: false; errors: readonly SchedulePlanError[] };
 
-/**
- * Why `expression` is not a usable schedule in `timeZone`, or null. A valid
- * schedule has five fields, the automation cron grammar, and an upcoming
- * slot in the zone. The message never quotes the expression.
- */
 export function scheduleExpressionError(
   expression: string,
   timeZone: string,
@@ -105,14 +77,12 @@ function isTimeZone(timeZone: string): boolean {
   }
 }
 
-/** The plan for `entries` under `env` and the configured `features`. */
 export function resolveSchedulePlan(
   entries: readonly ScheduleEntry[],
   env: EnvSource,
   features: ScheduleFeatures,
   now: Date = new Date(),
 ): SchedulePlanResult {
-  // Read by iterating the keys: the names are exact and never computed.
   const settings = new Map<string, string>();
   for (const [name, raw] of Object.entries(env)) {
     if (!name.startsWith(SCHEDULE_SETTING_PREFIX)) continue;

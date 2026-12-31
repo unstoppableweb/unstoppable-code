@@ -15,23 +15,6 @@ import { jsonError } from '@/lib/remote-control/api';
 import { isRemoteControlEntitledForBrowserUser } from '@/lib/remote-control-entitlement';
 import { getCurrentSessionUser } from '@/lib/session-user';
 
-/**
- * `GET /api/account/desktop-inventory` (CAN-6037).
- *
- * Browser read of the synced desktop inventory. Cookie-session auth and the
- * Remote Control entitlement (CAN-5986: rollout flags and relay config are
- * no longer part of it; the inventory is a credential-free projection).
- * Query: repeatable `kind` (defaults to every kind), optional `deviceId` (an
- * install ID), optional `relayDeviceId` (the selected computer's relay
- * device, CAN-7441; never together with `deviceId`), and optional `cursor`
- * (a previous response's `nextCursor`, which pins the continuation to the
- * device it was issued for and wins over `relayDeviceId`) to continue a
- * truncated read. Device resolution lives in the service (explicit →
- * selected computer's relay device → most recently synced).
- *
- * The route handler and the server-rendered first screen share this responder,
- * so the read has one authorization path and one reader.
- */
 export async function respondBrowserDesktopInventory(
   request: Request,
 ): Promise<Response> {
@@ -63,8 +46,6 @@ export async function respondBrowserDesktopInventory(
   ) {
     return jsonError(400, 'Invalid deviceId.');
   }
-  // Only an absent parameter means "no computer named": an empty value is
-  // rejected like any other malformed one.
   const relayDeviceId = searchParams.get('relayDeviceId');
   if (relayDeviceId !== null && deviceId !== null) {
     return jsonError(400, 'Send deviceId or relayDeviceId, not both.');

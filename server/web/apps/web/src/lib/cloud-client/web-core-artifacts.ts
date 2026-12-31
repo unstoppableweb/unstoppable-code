@@ -1,14 +1,3 @@
-// ---------------------------------------------------------------------------
-// Cloud chat attachments and workspace files over the web core (CAN-6108).
-//
-// With the web core client on, the browser uploads and deletes them
-// through `worker.artifact.*` on its connection instead of their `/api/cloud`
-// routes: it hashes the file, opens the upload, writes it in chunks, then
-// commits. Downloads and previews take each artifact's content route from
-// `worker.artifact.download.open`. A refusal reaches the caller as the status
-// its route would have answered, so every existing copy mapping still reads it.
-// ---------------------------------------------------------------------------
-
 import {
   WorkerArtifactDownloadOpenResultSchema,
   WorkerArtifactSchema,
@@ -20,7 +9,6 @@ import {
 } from '@canopy/protocol/canopy-core';
 import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
 
-/** Builds the caller's own error from the route's status and the refusal. */
 export type WebCoreArtifactFailure = (
   status: number,
   error: CanopyErrorPayload,
@@ -31,7 +19,6 @@ const STATUS_BY_KIND: Readonly<Record<string, number>> = {
   unauthenticated: 401,
   permission_denied: 403,
   not_found: 404,
-  // The routes answer 404 while the kind is turned off.
   capability_unavailable: 404,
   conflict: 409,
   failed_precondition: 409,
@@ -40,14 +27,12 @@ const STATUS_BY_KIND: Readonly<Record<string, number>> = {
   deadline_exceeded: 504,
 };
 
-/** The status the REST route answers for the same refusal. */
 export function routeStatus(error: CanopyErrorPayload): number {
   if (error.code?.endsWith('.tooLarge')) return 413;
   if (error.code?.endsWith('.unsupportedType')) return 415;
   return STATUS_BY_KIND[error.kind] ?? 500;
 }
 
-/** Rejects once `signal` aborts; the invoker itself takes no signal. */
 export function aborted(signal: AbortSignal): Promise<never> {
   return new Promise((_, reject) => {
     if (signal.aborted) reject(signal.reason);
@@ -65,7 +50,6 @@ export async function requestArtifactOverWebCore(
   signal: AbortSignal | undefined,
 ): Promise<unknown> {
   const request = connection.invoker.request(method, params);
-  // An abort settles the call at once, so the caller frees its upload slot.
   const reply = await (signal === undefined
     ? request
     : Promise.race([request, aborted(signal)]));
@@ -75,20 +59,17 @@ export async function requestArtifactOverWebCore(
 
 function base64(bytes: Uint8Array): string {
   let binary = '';
-  // Bounded pieces: one spread of megabytes overflows the call stack.
   for (let at = 0; at < bytes.byteLength; at += 0x8000)
     binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
   return btoa(binary);
 }
 
-/** Uploads `file` as `artifactId`, answering the stored artifact. */
 export async function uploadArtifactOverWebCore(
   connection: WebCoreConnection,
   args: {
     readonly artifactId: string;
     readonly scope: CanopyWorkspaceScope;
     readonly file: File;
-    /** The open's key: a retry with the same key resumes the same upload. */
     readonly idempotencyKey: string;
     readonly expectedVersionId?: string;
     readonly signal?: AbortSignal;
@@ -140,8 +121,6 @@ export async function uploadArtifactOverWebCore(
     ).nextOffset;
   }
   args.signal?.throwIfAborted();
-  // Not raced: commit can't be recalled once sent, so an abort still
-  // answers the stored artifact, which the caller's abort path deletes.
   return WorkerArtifactSchema.parse(
     await requestArtifactOverWebCore(
       connection,
@@ -158,7 +137,6 @@ export async function uploadArtifactOverWebCore(
   );
 }
 
-/** The content route of `artifactId`, after `/api` (see `backendApiUrl`). */
 export async function openArtifactDownloadOverWebCore(
   connection: WebCoreConnection,
   artifactId: string,
@@ -177,7 +155,6 @@ export async function openArtifactDownloadOverWebCore(
   ).contentPath;
 }
 
-/** Deletes `artifactId`. */
 export async function deleteArtifactOverWebCore(
   connection: WebCoreConnection,
   artifactId: string,

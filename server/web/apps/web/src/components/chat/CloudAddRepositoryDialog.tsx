@@ -1,27 +1,5 @@
 'use client';
 
-// ---------------------------------------------------------------------------
-// Add repository for a cloud repository worktree (Task 6): the shared Add
-// project dialog in New worktrees mode, over the combine routes.
-//
-// - Combine POSTs an operationId with the worktree's `lifecycleRevision`,
-//   then reads the operation on its `Retry-After` until it is decided. The
-//   id and body are kept until the attempt settles, so a retry after a lost
-//   answer replays the same request instead of starting a second one. A
-//   definitive refusal (a non-retryable 4xx) saved nothing, so it drops them
-//   and the next Combine sends the worktree's current revision. Only one read
-//   loop runs at a time.
-// - Closing the dialog only stops reading. A running combine keeps going on
-//   the server's sweep; a blocked one keeps the worktree paused until it is
-//   resumed or cancelled.
-// - A saved attempt (the worktree's `activeCombine`, after a reload or from
-//   another tab) is read once and offered to resume or cancel; it never
-//   starts by itself. Resuming a failed materialization asks for Core's
-//   retry (`…/retry`); any other resume reads.
-// - Once COMMIT is recorded the host lands on the moved worktree. A landing
-//   that fails is said here, not reported as a failed combine.
-// ---------------------------------------------------------------------------
-
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import { AddRepositoryDialog } from '@canopy/ui-app/code/shell/AddRepositoryDialog';
 import { Notice } from '@canopy/ui-shared/components';
@@ -50,17 +28,11 @@ import {
 } from './cloud-worktree-lifecycle-requests';
 import { CloudRequestError } from './cloud-request-error';
 
-/** What the moved worktree's landing came to. */
 export type CloudAddRepositoryLanding = 'opened' | 'not-listed';
 
 export interface CloudAddRepositoryDialogProps {
-  /** The source worktree as the page last read it. */
   readonly worktree: CloudWorktreeSummaryDto;
   readonly options: readonly CloudWorktreeCombineOption[];
-  /**
-   * Refresh both projects and open the moved worktree, unless `signal` is
-   * aborted by then: the dialog was closed, so nothing is opened.
-   */
   readonly onCommitted: (
     destination: {
       readonly projectId: string;
@@ -68,15 +40,9 @@ export interface CloudAddRepositoryDialogProps {
     },
     signal: AbortSignal,
   ) => Promise<CloudAddRepositoryLanding>;
-  /** A combine ended without moving: refresh the listing. */
   readonly onSettled: () => void;
-  /**
-   * The worktree a still-open combine answered with (its `activeCombine`),
-   * so a dialog reopened without a reload offers Resume and Cancel.
-   */
   readonly onWorktreeRead?: (worktree: CloudWorktreeSummaryDto) => void;
   readonly onClose: () => void;
-  /** With the web core client on, the combine goes over it (CAN-6093). */
   readonly webCore?: WebCoreConnection | null;
 }
 
@@ -85,10 +51,8 @@ const PAUSE_NOTICE =
   'Combining pauses this worktree’s cloud environment, so its terminals and background processes end. Its files and chats stay.';
 const NOT_LISTED_MESSAGE =
   'Repositories added. The combined project isn’t in the sidebar yet. Refresh the page to open it.';
-/** Busy answers (with `Retry-After`) a read loop waits out before it stops. */
 const BUSY_RETRIES = 5;
 
-/** The start request kept until its attempt settles, for an exact replay. */
 interface PendingStart {
   readonly operationId: string;
   readonly selectedWorkspaceIds: readonly string[];
@@ -96,10 +60,6 @@ interface PendingStart {
   readonly worktree: CloudWorktreeSummaryDto;
 }
 
-/**
- * A refusal that saved no operation: a 4xx other than a timeout or a busy
- * answer. Anything else (network, 5xx, unreadable) may have been saved.
- */
 function isDefinitiveRefusal(error: unknown): boolean {
   return (
     error instanceof CloudRequestError &&
@@ -131,8 +91,6 @@ export function CloudAddRepositoryDialog({
   webCore = null,
 }: CloudAddRepositoryDialogProps): JSX.Element {
   const worktreeId = worktree.externalId;
-  // Chosen once: the web core reads a commit off the project the worktree
-  // was in when the dialog opened.
   const [transport] = useState<CloudWorktreeCombineTransport>(() =>
     webCore === null
       ? CLOUD_WORKTREE_COMBINE_ROUTES
@@ -148,17 +106,11 @@ export function CloudAddRepositoryDialog({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [landingMessage, setLandingMessage] = useState<string | null>(null);
   const lifetimeRef = useRef<AbortController | null>(null);
-  /** The one read loop running now; a new one aborts it first. */
   const loopRef = useRef<AbortController | null>(null);
   const pendingStartRef = useRef<PendingStart | null>(null);
-  /** Operations whose outcome the host has already been told. */
   const settledRef = useRef(new Set<string>());
-  /** The operation this dialog itself follows (started, resumed, cancelled). */
   const ownIdRef = useRef<string | null>(null);
   const savedId = worktree.activeCombine?.id ?? null;
-  // A saved attempt's first read can take a while (near the commit it
-  // advances the journal); until it answers, the attempt shows busy, never
-  // the picker.
   const [checkingSaved, setCheckingSaved] = useState(savedId !== null);
 
   useEffect(() => {
@@ -170,7 +122,6 @@ export function CloudAddRepositoryDialog({
     };
   }, []);
 
-  /** Apply one answer; true while the operation still needs reading. */
   const apply = useCallback(
     async (answer: CloudWorktreeCombineAnswer): Promise<boolean> => {
       const next = answer.operation;
@@ -186,14 +137,12 @@ export function CloudAddRepositoryDialog({
         const lifetime = lifetimeRef.current;
         if (next.destination === null || lifetime === null) return false;
         const landing = await onCommitted(next.destination, lifetime.signal);
-        // A closed dialog's landing must not close the one opened since.
         if (lifetime.signal.aborted) return false;
         if (landing === 'opened') onClose();
         else setLandingMessage(NOT_LISTED_MESSAGE);
         return false;
       }
       if (next.status === 'cancelled') {
-        // Refused before anything changed, or cancelled: back to the picker.
         setOperation(null);
         setErrorMessage(
           next.failure === null
@@ -210,10 +159,6 @@ export function CloudAddRepositoryDialog({
     [onClose, onCommitted, onSettled, onWorktreeRead],
   );
 
-  /**
-   * Read the operation on its `Retry-After` until it needs nobody. Aborts
-   * the loop running before it, so answers are applied by one loop only.
-   */
   const follow = useCallback(
     async (
       operationId: string,
@@ -249,7 +194,6 @@ export function CloudAddRepositoryDialog({
           }
           if (signal.aborted) return;
           busy = 0;
-          // The answer's own id: the web core derives it from the key.
           const readId = read.answer.operation.id;
           ownIdRef.current = readId;
           if (!(await apply(read.answer)) || signal.aborted) return;
@@ -264,8 +208,6 @@ export function CloudAddRepositoryDialog({
         if (signal.aborted) return;
         setErrorMessage(failureMessage(error));
         if (pendingStartRef.current?.operationId === operationId) {
-          // A lost answer may still be saved (the listing shows it as the
-          // saved attempt) and is replayed; a definitive refusal is not.
           if (isDefinitiveRefusal(error)) pendingStartRef.current = null;
           onSettled();
         }
@@ -280,15 +222,11 @@ export function CloudAddRepositoryDialog({
     [apply, onSettled, transport, worktreeId],
   );
 
-  // The host's callbacks change identity with its renders; the read below
-  // must not run again for that.
   const applyRef = useRef(apply);
   useEffect(() => {
     applyRef.current = apply;
   }, [apply]);
 
-  // A saved attempt is read once, so the dialog can say where it stands. One
-  // this dialog already follows is left to that loop.
   useEffect(() => {
     if (savedId === null || savedId === ownIdRef.current) return;
     const signal = lifetimeRef.current?.signal;
@@ -298,7 +236,6 @@ export function CloudAddRepositoryDialog({
       .read(worktreeId, savedId, signal)
       .then(({ answer }) => {
         if (signal.aborted) return;
-        // Cleared with the answer applied, so the picker never flashes.
         setCheckingSaved(false);
         if (ownIdRef.current === savedId) return;
         if (isCloudWorktreeCombinePending(answer.operation.status)) {
@@ -318,7 +255,6 @@ export function CloudAddRepositoryDialog({
     if (following || selectedWorkspaceIds.length === 0) return;
     const selected = selectedWorkspaceIds.map((id) => id.toLowerCase());
     const kept = pendingStartRef.current;
-    // The same selection retries the same request: the server replays it.
     const start: PendingStart =
       kept !== null && sameSelection(kept.selectedWorkspaceIds, selected)
         ? kept
@@ -337,8 +273,6 @@ export function CloudAddRepositoryDialog({
   const resume = (): void => {
     if (operation === null || following) return;
     const operationId = operation.id;
-    // A failed materialization needs Core's retry; a read alone would only
-    // record the same failure again.
     const retry =
       operation.failure?.code ===
       'cloud-worktree-combine-materialization-failed';
@@ -353,7 +287,6 @@ export function CloudAddRepositoryDialog({
     if (operation === null || cancelling) return;
     const { id: operationId, revision } = operation;
     setCancelling(true);
-    // `follow` stops the running loop before the cancel is sent.
     void follow(operationId, (signal) =>
       transport.cancel(worktreeId, operationId, revision, signal),
     ).finally(() => {

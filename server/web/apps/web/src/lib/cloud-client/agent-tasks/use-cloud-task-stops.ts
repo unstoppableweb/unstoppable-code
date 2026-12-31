@@ -36,7 +36,6 @@ import {
 
 const NO_CONTROLS: CloudAgentTaskControls = { stop: false, stopAll: false };
 
-/** The failure notice for a stop the server refused, as desktop words it. */
 export function cloudTaskStopFailureMessage(error: unknown): string {
   const detail = error instanceof Error ? error.message.trim() : '';
   return detail === ''
@@ -44,7 +43,6 @@ export function cloudTaskStopFailureMessage(error: unknown): string {
     : `${TASK_STOP_FAILED_LABEL} ${detail}`;
 }
 
-/** Raises a stop failure in the shell's notification stack. */
 export function useCloudTaskStopErrorReporter(): (error: unknown) => void {
   const toasts = useOptionalRemoteControlToastStore();
   return useCallback(
@@ -58,7 +56,6 @@ export function useCloudTaskStopErrorReporter(): (error: unknown) => void {
   );
 }
 
-/** The stops a cloud chat's Core offers this viewer; none for other chats. */
 export function useCloudChatTaskControls(
   chatId: string | undefined,
   store: CloudAgentTaskStore = cloudAgentTaskStore,
@@ -73,10 +70,6 @@ export function useCloudChatTaskControls(
   );
 }
 
-/**
- * The cloud background task actions for one worktree: the detail modal and,
- * for a cloud worktree, Stop with its failure notice.
- */
 export function useCloudBackgroundTaskActions(
   scope: CloudTaskStopScope | null,
   store: CloudAgentTaskStore = cloudAgentTaskStore,
@@ -98,11 +91,6 @@ export function useCloudBackgroundTaskActions(
   );
 }
 
-/**
- * Clears the pending stop of every background task of `chatId` that has
- * settled, as desktop's `useReconcileNativeTaskStops` does: a drawer row
- * leaves when its task ends, so it never sees the end itself.
- */
 export function useReconcileCloudTaskStops(
   scope: CloudTaskStopScope | null,
   chatId: string | undefined,
@@ -144,23 +132,11 @@ export function useReconcileCloudTaskStops(
 const STOP_ALL_FAILED_LABEL = "Couldn't stop the background work.";
 
 export interface CloudChatTaskStops {
-  /**
-   * The chat's cloud task actions, with Stop only for a cloud worktree. The
-   * view hands them to the drawer through `chatBackgroundTaskActions`, which
-   * keeps them off Remote Control chats.
-   */
   readonly backgroundTaskActions: BackgroundTaskHostActions;
-  /** Stop on the chat's transcript agent cards; null outside cloud chats. */
   readonly agentCardTaskStop: AgentCardTaskStopHost | null;
-  /** The drawer's Stop all background work, while Core offers it. */
   readonly onStopAllBackgroundWork?: () => Promise<boolean>;
 }
 
-/**
- * Everything one cloud chat view needs for Stop (CAN-5205): the drawer and
- * card stop targets, Stop all background work, the failure notices, and the
- * pending-stop reconciliation.
- */
 export function useCloudChatTaskStops(
   scope: CloudTaskStopScope,
   chatId: string,

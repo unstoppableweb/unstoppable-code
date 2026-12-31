@@ -21,7 +21,6 @@ const OPTIONS: readonly {
     label: 'Compact',
   },
 ];
-/** Pure display: hosts own persistence and map their saved choice to a style. */
 export function SidebarStylePicker({
   value,
   disabled = false,

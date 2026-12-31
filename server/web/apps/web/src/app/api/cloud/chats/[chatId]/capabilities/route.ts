@@ -24,17 +24,6 @@ interface RouteContext {
   params: Promise<{ chatId: string }>;
 }
 
-/**
- * Hot-swap a cloud chat's capability selections (REG-2782). The body carries
- * the chat's desired effective selection; the service splits it into
- * overrides against the workspace defaults (REG-3015). Thin transport
- * adapter: auth + ownership, body-shape validation, one
- * `hotSwapChatCapabilities` call, and the serialization of its typed result —
- * the swap semantics (revert-vs-stage decision, bundle resolution and
- * persistence, race recovery, resulting-bundle details) live in the service.
- * Producer-context resolution is request-scoped, so it rides in as a thunk
- * the service invokes only when the swap actually resolves selections.
- */
 export const PUT = cloudRoute(
   'chats/[chatId]/capabilities',
   async (request: Request, context: RouteContext) => {
@@ -56,7 +45,6 @@ export const PUT = cloudRoute(
       if (!parsedSelections.ok) {
         return jsonError(400, parsedSelections.error);
       }
-      // The defaults the picker showed (CAN-9977); absent from older clients.
       const basedOn = parsed.body.basedOnDefaultsRevision;
       if (
         basedOn !== undefined &&
@@ -67,14 +55,10 @@ export const PUT = cloudRoute(
         return jsonError(400, 'basedOnDefaultsRevision is invalid');
       }
 
-      // The owner's save gives a chat without a catalog brand this request's
-      // (REG-3042); the bundle is then built against the chat's brand.
       const ownerChat = await adoptOwnerRequestCatalogBrand(chat, request);
       const result = await hotSwapChatCapabilities(
         ownerChat,
         parsedSelections.selections,
-        // Only a chat still without a brand needs this request's; a host that
-        // maps to none then propagates its own 404 rather than a 401.
         () =>
           resolveOwnChatCapabilityProducerContext(
             ownerChat,

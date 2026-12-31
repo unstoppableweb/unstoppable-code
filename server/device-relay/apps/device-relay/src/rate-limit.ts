@@ -1,14 +1,3 @@
-/**
- * Per-connection token buckets: one for bytes and one for messages.
- *
- * Data is shaped, never dropped: `charge` always admits the message and
- * returns how long the connection must stop being read for its buckets to
- * recover, so a fast sender is slowed to the limit without losing frames
- * (the desktops' encrypted sessions do not tolerate gaps). `tryConsume` is
- * for messages that may be dropped instead, such as device updates.
- */
-
-/** One limiter's buckets. */
 export interface ConnectionRateLimits {
   burstBytes: number;
   bytesPerSecond: number;
@@ -17,10 +6,6 @@ export interface ConnectionRateLimits {
 }
 
 export interface DeviceRelayRateLimits extends ConnectionRateLimits {
-  /**
-   * `device.update` messages, each re-announced to every device of the
-   * account, have a bucket of their own.
-   */
   burstDeviceUpdates: number;
   deviceUpdatesPerSecond: number;
 }
@@ -35,13 +20,7 @@ export const DEFAULT_DEVICE_RELAY_RATE_LIMITS: DeviceRelayRateLimits = {
 };
 
 export interface ConnectionRateLimiter {
-  /**
-   * Charges one message of `bytes`, which is always admitted. Returns the
-   * milliseconds the sender must wait before the buckets are back above
-   * zero, or 0.
-   */
   charge(bytes: number): number;
-  /** Charges one message only if both buckets can pay for it. */
   tryConsume(bytes: number): boolean;
 }
 

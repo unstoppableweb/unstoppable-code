@@ -1,9 +1,7 @@
 import type { CanopyCapabilities } from '@canopy/app-core';
 
-/** What the shell edits. Each kind supplies its own section content. */
 export type WorkflowEditKind = 'pipeline' | 'automation';
 
-/** The shell's sections, in tab order. The draft spans all three. */
 export type WorkflowEditSection = 'definition' | 'trigger' | 'runs';
 
 export const WORKFLOW_EDIT_SECTIONS: readonly WorkflowEditSection[] = [
@@ -20,7 +18,6 @@ export const WORKFLOW_EDIT_SECTION_LABELS: Readonly<
   runs: 'Runs',
 };
 
-/** The header's actions. `toggle` is the enable switch. */
 export type WorkflowEditActionId =
   | 'save'
   | 'discard'
@@ -30,11 +27,6 @@ export type WorkflowEditActionId =
   | 'delete'
   | 'toggle';
 
-/**
- * The actions the shell's More menu holds, in menu order. Run, Share and the
- * primary action stay buttons; these are rarer, and Delete sits last, below
- * a divider.
- */
 export const WORKFLOW_EDIT_MENU_ACTIONS = [
   'toggle',
   'duplicate',
@@ -47,11 +39,9 @@ export type WorkflowEditMenuActionId =
 export interface WorkflowEditActionState {
   readonly visible: boolean;
   readonly disabled: boolean;
-  /** Why a visible action is disabled, when the user can do something about it. */
   readonly reason?: string;
 }
 
-/** The save-state text beside the name. */
 export type WorkflowEditSaveState =
   | 'new'
   | 'read-only'
@@ -59,7 +49,6 @@ export type WorkflowEditSaveState =
   | 'saving'
   | 'saved';
 
-/** `null`: a saved item shows no save-state text. */
 export const WORKFLOW_EDIT_SAVE_STATE_LABELS: Readonly<
   Record<WorkflowEditSaveState, string | null>
 > = {
@@ -75,29 +64,18 @@ export interface WorkflowEditPlanInput {
   readonly readOnly: boolean;
   readonly dirty: boolean;
   readonly saving: boolean;
-  /** Never saved. */
   readonly draft: boolean;
-  /** The form or editor reports it can be submitted. */
   readonly canSubmit: boolean;
-  /** Pipelines: the user's own definition. Automations pass `true`. */
   readonly userOwned: boolean;
-  /** Defaults to `true`. `false` hides Share (resume automations). */
   readonly shareable?: boolean;
-  /** Defaults to `true`. `false` hides Run. */
   readonly runnable?: boolean;
-  /** Defaults to `true`. `false` hides Delete (shared pipelines you can't delete). */
   readonly deletable?: boolean;
   readonly capabilities: Pick<CanopyCapabilities, 'pipelines' | 'automations'>;
 }
 
 export interface WorkflowEditPlan {
-  /** The accent action at the end of the action bar. */
   readonly primary: 'save' | 'duplicate';
   readonly saveState: WorkflowEditSaveState;
-  /**
-   * The item holds unsaved edits. A new draft with edits is dirty although
-   * its save state stays `new`; a read-only item never is.
-   */
   readonly dirty: boolean;
   readonly actions: Readonly<
     Record<WorkflowEditActionId, WorkflowEditActionState>
@@ -114,12 +92,6 @@ export const WORKFLOW_EDIT_SHARE_DRAFT_REASON = 'Save it first to share it';
 
 const HIDDEN: WorkflowEditActionState = { visible: false, disabled: true };
 
-/**
- * A visible action that acts on the saved version: disabled while a save
- * runs, and while dirty with `dirtyReason`, so it never acts on the draft.
- * A never-saved draft has no saved version yet, so the action stays in place
- * with `draftReason` instead of appearing only after the first save.
- */
 function savedVersionAction(
   input: WorkflowEditPlanInput,
   dirtyReason: string,
@@ -149,21 +121,11 @@ function resolveSaveState(input: WorkflowEditPlanInput): WorkflowEditSaveState {
   return 'saved';
 }
 
-/**
- * Which header actions a pipeline or automation shows, and which of them are
- * available, from the item's state and the host's capabilities (CAN-4072).
- * The shell renders exactly this; it never branches on the host.
- *
- * Capabilities gate Run only. A host that cannot edit an item passes
- * `readOnly`, which is what hides Save, Discard, Delete and the toggle.
- */
 export function resolveWorkflowEditPlan(
   input: WorkflowEditPlanInput,
 ): WorkflowEditPlan {
   const { kind, readOnly, draft } = input;
 
-  // A never-saved draft can be saved while clean; a saved item only once it
-  // has changes.
   const save: WorkflowEditActionState = readOnly
     ? HIDDEN
     : {
@@ -181,8 +143,6 @@ export function resolveWorkflowEditPlan(
     ? savedVersionAction(input, WORKFLOW_EDIT_DUPLICATE_DIRTY_REASON)
     : HIDDEN;
 
-  // Run and Share keep their place on a draft, so the bar's shape does not
-  // change on the first save; only what can never apply is hidden.
   const run =
     !readOnly && input.runnable !== false && canRunKind(input)
       ? savedVersionAction(
@@ -206,8 +166,6 @@ export function resolveWorkflowEditPlan(
       ? HIDDEN
       : { visible: true, disabled: input.saving };
 
-  // A draft has nothing to turn on or off yet; an automation draft sets
-  // Enabled in its form, saved with the rest.
   const toggle: WorkflowEditActionState =
     readOnly || draft ? HIDDEN : { visible: true, disabled: input.saving };
 

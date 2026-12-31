@@ -47,16 +47,11 @@ function workOwnerNotMemberResponse(): Response {
   );
 }
 
-/**
- * `GET /api/cloud/models[?workspaceId=|?organizationId=][&providerKeyModels=1]`;
- * shared with the first screen (see `workspaces.ts`).
- */
 export async function respondCloudModels(request: Request): Promise<Response> {
   const catalog = await loadCloudModels(request);
   return catalog instanceof Response ? catalog : Response.json(catalog);
 }
 
-/** The catalog `respondCloudModels` serves, or its error response. */
 export async function loadCloudModels(
   request: Request,
 ): Promise<CloudModelCatalogResponse | Response> {
@@ -112,14 +107,8 @@ export async function loadCloudModels(
     () => isModelLibraryRequiresPurchaseForBrowserUser(auth.user),
   )(verifiedOwner ?? { kind: 'personal' });
   return loadCloudModelCatalogForUser(auth.user.id, {
-    // Own-key rows only for a caller that asks: an older client would show a
-    // `byok/` row as an ordinary credits model. Web and desktop ask through
-    // the web core's catalog at revision 6.
     providerKeyModels:
       searchParams.get(CLOUD_MODELS_PROVIDER_KEY_PARAM) === '1',
-    // Any locked owner runs the allowlisted default when no
-    // model is named, so that is the default this listing displays. The
-    // persona default would be a locked row the client then sends back.
     guestDisplayDefault: modelLibrary !== 'unlocked',
     modelLibrary,
     ...(verifiedOwner ? { owner } : {}),

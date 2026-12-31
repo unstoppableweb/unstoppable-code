@@ -15,9 +15,7 @@ import {
 export interface BilledCostParams {
   accountMonths: readonly SubscriptionAccountMonth[];
   overrides: ReadonlyMap<string, number>;
-  /** Inclusive range start. */
   rangeStart: Date;
-  /** Exclusive range end. */
   rangeEnd: Date;
   granularity: TelemetryTimeGranularity;
 }
@@ -25,7 +23,6 @@ export interface BilledCostParams {
 export interface BilledCostBuckets {
   byBucket: TelemetryCostBucket[];
   totalUsd: number;
-  /** Distinct accounts whose plan has no catalog default or override. */
   unpricedAccountCount: number;
 }
 
@@ -35,8 +32,6 @@ interface Contribution {
   planKey: string;
   usd: number;
 }
-
-// --- UTC calendar helpers (DB truncation is UTC in deployment) --------------
 
 const MS_PER_HOUR = 3_600_000;
 const MS_PER_DAY = 86_400_000;
@@ -58,7 +53,6 @@ function truncHour(d: Date): Date {
   );
 }
 
-/** Monday-truncated week, matching Postgres `date_trunc('week', ...)`. */
 function truncWeek(d: Date): Date {
   const day = truncDay(d);
   const mondayOffset = (day.getUTCDay() + 6) % 7;
@@ -90,15 +84,6 @@ function bucketStartFor(
   return truncDay(instant);
 }
 
-/**
- * Distribute every priceable account-month into per-bucket contributions.
- *
- * The subscription's effective monthly price is amortized as a flat daily rate
- * (`price / daysInMonth`). For hour granularity each hour carries `dailyRate /
- * 24`; for day/week each intersecting day carries the full `dailyRate` assigned
- * to its (day- or Monday-week-) truncated bucket. Only the portion of the
- * month intersecting `[rangeStart, rangeEnd)` contributes.
- */
 function computeContributions(params: BilledCostParams): {
   contributions: Contribution[];
   unpricedAccountKeys: Set<string>;
@@ -171,10 +156,6 @@ function normalizeProvider(provider: string): SubscriptionProvider | null {
   return lowered === 'claude' || lowered === 'codex' ? lowered : null;
 }
 
-/**
- * Aggregate billed cost into `provider`-keyed time buckets for the cost chart /
- * table, plus a range total and the unpriced-account tally.
- */
 export function computeBilledCostBuckets(
   params: BilledCostParams,
 ): BilledCostBuckets {
@@ -211,11 +192,6 @@ export function computeBilledCostBuckets(
   };
 }
 
-/**
- * Summarize billed cost grouped by provider + normalized plan key. Includes
- * unpriced plans (with `effectiveMonthlyUsd: null` and `billedUsd: 0`) so the
- * Subscriptions panel can surface them. No per-account rows are emitted.
- */
 export function summarizeSubscriptionsByPlan(
   params: BilledCostParams,
 ): SubscriptionPlanUsageRow[] {

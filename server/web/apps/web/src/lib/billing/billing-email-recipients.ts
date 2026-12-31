@@ -1,17 +1,3 @@
-// ---------------------------------------------------------------------------
-// Billing email recipient resolution (CAN-1546 / G7).
-//
-// Maps a `LedgerOwner` to the set of `EmailRecipient`s that should receive a
-// billing notification:
-//   - user owner → the single user's email;
-//   - org owner  → every org OWNER/ADMIN (multi-admin awareness).
-//
-// Launch-template event construction and publishing are delegated to the
-// domain-neutral transactional email sender under `lib/email/`.
-//
-// SERVER-ONLY. Reuses `prisma` + the ledger owner discriminator.
-// ---------------------------------------------------------------------------
-
 import {
   isLaunchEmailTemplate,
   MAX_EMAIL_IDENTIFIER_LENGTH,
@@ -39,11 +25,6 @@ import {
 } from './billing-page-path';
 import { isUserOwner, type LedgerOwner } from './ledger-types';
 
-/**
- * Build a recipient from a raw email/name pair. Drops blank emails and treats a
- * whitespace-only display name as absent, so trimmed-blank names never reach the
- * transport as odd display strings.
- */
 function toRecipient(
   email: string | null | undefined,
   name: string | null | undefined,
@@ -58,13 +39,6 @@ function toRecipient(
     : { email: trimmedEmail };
 }
 
-/**
- * Resolve the billing-email recipients for `owner`.
- *
- * User owner → `[{ email, name? }]` for the user (empty if the user or their
- * email is gone). Org owner → all OWNER/ADMIN members' emails. Empty emails are
- * filtered; returns `[]` when nothing resolves.
- */
 export async function resolveOwnerRecipients(
   owner: LedgerOwner,
 ): Promise<EmailRecipient[]> {
@@ -95,15 +69,6 @@ export async function resolveOwnerRecipients(
   return recipients;
 }
 
-/**
- * Resolve which account a billing email concerns, so the worker can name it
- * and link to its billing page.
- *
- * Never throws: an org lookup failure (or a missing/deleted org) still yields
- * an organization context with `organizationName: null`, so the receipt is sent
- * and reads "your organization" instead of being dropped. A missing app origin
- * yields `billingUrl: null`, which the worker replaces with its default link.
- */
 export async function resolveBillingEmailOwnerContext(
   owner: LedgerOwner,
   log?: WebLogger,
@@ -145,11 +110,6 @@ export async function resolveBillingEmailOwnerContext(
   }
 }
 
-/**
- * Best-effort billing-email enqueue: resolves `owner`'s recipients, skips when
- * there are none, and swallows every error (recipient lookup or enqueue) so a
- * notification failure can never break the money-moving flow that called it.
- */
 export type BillingEmailEnqueueOutcome =
   | 'enqueued'
   | 'not-enqueued'
@@ -291,9 +251,6 @@ function topUpFailedData(
   return {
     amountUsd: topUpAmountUsd(data),
     paymentIntentId: topUpPaymentIntentId(data),
-    // Trimmed to the event limit so an unusually long provider message can't
-    // push the payload past the worker's schema and drop the email; only the
-    // mapped phrase is ever rendered.
     reason:
       data.reason === null ? null : data.reason.slice(0, MAX_REASON_LENGTH),
     ownerContext: ownerContextData(data),
@@ -341,7 +298,6 @@ function isDeferredChargebackDisable(data: unknown): boolean {
   );
 }
 
-/** The worker-owned `owner` + `billingUrl` shape for top-up templates. */
 function workerOwnerFields(context: BillingEmailOwnerContext): {
   owner: { type: 'personal' } | { type: 'organization'; name: string | null };
   billingUrl: string | null;
@@ -363,7 +319,6 @@ type GenericBillingEmailTemplate =
   | 'top-up-failed'
   | 'auto-top-up-disabled';
 
-/** Deferred billing templates that now publish through the open Avro branch. */
 export const GENERIC_BILLING_EMAIL_ROUTES: Record<
   GenericBillingEmailTemplate,
   GenericBillingEmailRoute
@@ -388,9 +343,6 @@ export const GENERIC_BILLING_EMAIL_ROUTES: Record<
       return { creditsRemaining, expiresAt };
     },
   },
-  // The AI credit top-up keys keep their launch names. The generic key
-  // namespace is separate, and the dedupe granularity (one email per
-  // PaymentIntent) matches the closed branch they replace.
   'top-up-receipt': {
     templateKey: 'top-up-receipt',
     businessKey(data) {
@@ -456,13 +408,6 @@ function genericBillingEmailRoute(
   }
 }
 
-/**
- * Build the shared `safeEnqueueBillingEmail` used by every billing service. This
- * replaces what was five verbatim copies (charge / credit-expiry /
- * auto-top-up / payment-method), each differing only in its captured logger, so
- * the resolve → skip-when-empty → swallow-and-log contract stays in one place and
- * can't drift between touchpoints. The caller passes its own scoped logger.
- */
 export function makeSafeEnqueueBillingEmail(
   log: WebLogger,
   submit?: SubmitEmailEvent,
@@ -480,9 +425,6 @@ export function makeSafeEnqueueBillingEmail(
           if (result.status === 'accepted') {
             published = true;
           } else if (result.status === 'failed') {
-            // A transport cannot always distinguish a failure before the
-            // hand-off from an acknowledgement lost after it (a Pub/Sub ack,
-            // or an SMTP reply after DATA).
             uncertain = true;
           }
           return result;
@@ -504,9 +446,6 @@ export function makeSafeEnqueueBillingEmail(
         return 'not-enqueued';
       }
 
-      // Chargeback delivery is intentionally deferred. Keep the existing
-      // logger-only seam explicit so adding the eligible generic route below
-      // cannot accidentally turn the legacy chargeback payload into an email.
       if (
         template === 'auto-top-up-disabled' &&
         isDeferredChargebackDisable(data)
@@ -515,8 +454,6 @@ export function makeSafeEnqueueBillingEmail(
         return 'enqueued';
       }
 
-      // Generic routes are checked first: the top-up keys share their names
-      // with closed launch branches, which would otherwise win.
       const genericRoute = genericBillingEmailRoute(template);
       if (genericRoute !== undefined) {
         await sendTransactionalEmail('generic-template', recipients, {

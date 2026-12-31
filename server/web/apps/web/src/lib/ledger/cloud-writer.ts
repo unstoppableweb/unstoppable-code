@@ -1,27 +1,3 @@
-// ---------------------------------------------------------------------------
-// The web core's cloud Ledger writer (CAN-6422, plan CP-75).
-//
-// A cloud run's agent steps record their Feed entries in the mirror itself,
-// with no device in between (docs/planning/2026-11-11-can-6422-cloud-run-feed).
-// The web core is one more writer: it binds one global Ledger per run owner
-// and account, registers each attempt's agent as an actor, and writes entries
-// as that actor. Each rule has one owner, which this writer calls rather than
-// copies:
-//
-// - who may author, own and update an entry, the update order, the close and
-//   auto-start cascades, the parent rules and the masking of entry text: the
-//   protocol's Ledger policy (`@canopy/protocol/canopy-core`);
-// - how a revision and its mutation are shaped: the protocol's revision
-//   builders, which the desktop store uses too;
-// - frozen fields, revision continuity, the hierarchy, scope and actor
-//   membership: the mirror's push application, which this writer appends
-//   through in-process, so a cloud event is checked like a device's;
-// - audience, owner pinning and the summaries policy: the mirror's register
-//   service.
-//
-// A keyed write runs once per attempt and key (`withTransactionalIdempotency`).
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -79,14 +55,10 @@ import { applyLedgerPushInTransaction } from './push-service';
 import { registerLedgerScope } from './register-service';
 import { lockLedgerScope } from './scope-lock';
 
-/** How the Feed names where a cloud run's entries were written. */
 const CLOUD_WRITER_LABEL = 'Cloud';
-/** The writer session's device: one fixed session per cloud Ledger. */
 const CLOUD_WRITER_DEVICE_ID = 'canopy-cloud';
-/** The name the person's own actor is registered under, as on desktop. */
 const USER_ACTOR_DISPLAY_NAME = 'You';
 const USER_ACTOR_ORIGIN_KEY = 'user:cloud';
-/** Names an actor falls back to, as desktop's actor directory names them. */
 const DEFAULT_ACTOR_NAMES: Readonly<
   Record<Exclude<LedgerActorKind, 'user'>, string>
 > = {
@@ -97,7 +69,6 @@ const DEFAULT_ACTOR_NAMES: Readonly<
   ledger_sidecar: 'Feed sidecar',
 };
 
-/** A Ledger refusal: the protocol's reason and details. */
 export class CloudLedgerError extends Error {
   constructor(readonly details: LedgerErrorDetails) {
     super(details.reason);
@@ -119,14 +90,11 @@ function refuseViolation(violation: LedgerPolicyViolation): CloudLedgerError {
   );
 }
 
-/** The person a cloud Ledger belongs to: the run's initiator. */
 export interface CloudLedgerAccount {
   readonly id: number;
-  /** The account's external ID: the mirror's `accountId`. */
   readonly externalId: string;
 }
 
-/** One bound cloud Ledger: a run owner's global Ledger for one account. */
 export interface CloudLedgerScope {
   readonly account: CloudLedgerAccount;
   readonly owner: LedgerGlobalOwner;
@@ -134,19 +102,15 @@ export interface CloudLedgerScope {
   readonly userActor: LedgerActorRef;
 }
 
-/** An agent attempt's binding: who writes, as what, from where. */
 export interface CloudLedgerAttempt {
-  /** Keys the attempt's idempotency records. */
   readonly attemptKey: string;
   readonly ledger: CloudLedgerScope;
   readonly actor: LedgerActorRef;
   readonly authorDetails: LedgerAuthorDetails;
   readonly origin: LedgerOrigin;
-  /** Exact values masked out of every entry; never sent anywhere. */
   readonly secretValues: readonly string[];
 }
 
-/** A version 8 UUID from a hash of its parts: stable across retries. */
 function derivedUuid(...parts: readonly string[]): string {
   const digest = createHash('sha256')
     .update(parts.join('\u0000'), 'utf8')
@@ -157,7 +121,6 @@ function derivedUuid(...parts: readonly string[]): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
-/** The cloud Ledger of one owner and account. */
 export function cloudLedgerId(
   accountExternalId: string,
   owner: LedgerGlobalOwner,
@@ -173,7 +136,6 @@ function cloudActorId(ledgerId: string, originKey: string): string {
   return derivedUuid('canopy-cloud-ledger-actor/v1', ledgerId, originKey);
 }
 
-/** The payload's canonical JSON; a payload that is not JSON data is refused. */
 function canonicalJson(payload: unknown): string {
   if (!isLedgerCanonicalValue(payload)) throw refuse('INVALID_INPUT');
   return toLedgerCanonicalJson(payload);
@@ -183,15 +145,10 @@ function sha256Hex(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
-/** Whether a stored policy prohibits sharing summaries: nothing is written. */
 async function assertMayWrite(account: CloudLedgerAccount): Promise<void> {
   if (await hasSummariesProhibition(account.id))
     throw refuse('WRITER_UNAVAILABLE');
 }
-
-// ---------------------------------------------------------------------------
-// Appending through the mirror
-// ---------------------------------------------------------------------------
 
 type EventDraft =
   | {
@@ -204,11 +161,6 @@ type EventDraft =
       readonly mutation: LedgerMutation;
     };
 
-/**
- * Appends events to the scope inside `tx`, after the last one the mirror
- * holds, through the mirror's own push checks. The scope row stays locked to
- * the end of the transaction, so concurrent writes queue.
- */
 async function appendEvents(
   tx: Prisma.TransactionClient,
   ledger: CloudLedgerScope,
@@ -267,18 +219,6 @@ function syncEvent(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Binding a cloud Ledger and its actors
-// ---------------------------------------------------------------------------
-
-/**
- * Binds the run owner's cloud Ledger for the account, registering it with
- * the mirror on first use and renewing its audience after: an organization's
- * Ledger asks for the organization, which the mirror grants only under its
- * membership, teams and summaries rules; a Personal one stays private. Null
- * when the account's organizations prohibit sharing summaries: nothing is
- * written, and the step runs without Feed tools.
- */
 export async function bindCloudLedger(
   account: CloudLedgerAccount,
   owner: LedgerGlobalOwner,
@@ -367,10 +307,6 @@ function actorRegistered(
   };
 }
 
-/**
- * Registers an actor in the cloud Ledger once, by its origin: a retried or
- * resumed attempt keeps the same actor.
- */
 export async function registerCloudLedgerActor(
   ledger: CloudLedgerScope,
   actor: {
@@ -402,8 +338,6 @@ export async function registerCloudLedgerActor(
         actorRegistered(
           ref,
           actor.originKey,
-          // A host-supplied name, normalized as every writer does, so the
-          // mirror takes it as it was hashed.
           toLedgerDisplayName(
             actor.displayName,
             DEFAULT_ACTOR_NAMES[actor.kind],
@@ -415,10 +349,6 @@ export async function registerCloudLedgerActor(
   });
   return ref;
 }
-
-// ---------------------------------------------------------------------------
-// Reading entries inside a write
-// ---------------------------------------------------------------------------
 
 interface CurrentEntry {
   readonly entry: LedgerEntry;
@@ -433,7 +363,6 @@ async function scopeIdOf(
   return scope.id;
 }
 
-/** Current revisions by entry ID, read with their latest version. */
 async function readEntries(
   tx: Prisma.TransactionClient,
   scopeId: number,
@@ -464,7 +393,6 @@ async function readEntry(
   return (await readEntries(tx, scopeId, { externalId: entryId }))[0];
 }
 
-/** An entry and its ancestors, enough for the parent and auto-start rules. */
 async function readAncestry(
   tx: Prisma.TransactionClient,
   scopeId: number,
@@ -472,7 +400,6 @@ async function readAncestry(
 ): Promise<Map<string, CurrentEntry>> {
   const found = new Map<string, CurrentEntry>();
   let next: string | undefined = entryId;
-  // Three levels at most (operation › task › subtask), plus one for damage.
   for (let depth = 0; next !== undefined && depth < 5; depth += 1) {
     if (found.has(next)) break;
     const current = await readEntry(tx, scopeId, next);
@@ -483,7 +410,6 @@ async function readAncestry(
   return found;
 }
 
-/** Every entry under `entryId`, by parent, for the close cascade. */
 async function readSubtree(
   tx: Prisma.TransactionClient,
   scopeId: number,
@@ -516,7 +442,6 @@ function requireFrom(
   return found;
 }
 
-/** The parent check, with the tree reads it may need already loaded. */
 async function checkParent(
   tx: Prisma.TransactionClient,
   scopeId: number,
@@ -554,7 +479,6 @@ async function checkParent(
   if (violation !== null) throw refuseViolation(violation);
 }
 
-/** TASK levels beneath a task, for moving it. */
 function taskDepthBeneath(
   children: ReadonlyMap<string, CurrentEntry[]>,
   entryId: string,
@@ -570,10 +494,6 @@ function taskDepthBeneath(
   return deepest;
 }
 
-// ---------------------------------------------------------------------------
-// Writes
-// ---------------------------------------------------------------------------
-
 function attributionOf(attempt: CloudLedgerAttempt): LedgerAttribution {
   return {
     kind: 'self_reported',
@@ -583,11 +503,6 @@ function attributionOf(attempt: CloudLedgerAttempt): LedgerAttribution {
   };
 }
 
-/**
- * The token that lets an attempt name `actorId` as an owner. It is bound to
- * the attempt's key, which only the runner and the web core hold, so the
- * agent cannot mint one; it gets them from `core.ledger.owners.list`.
- */
 export function cloudLedgerEligibilityToken(
   attempt: CloudLedgerAttempt,
   actorId: string,
@@ -600,7 +515,6 @@ export function cloudLedgerEligibilityToken(
     .digest('hex');
 }
 
-/** The owners an attempt may assign: the run's person and itself. */
 export function cloudLedgerOwnerActors(
   attempt: CloudLedgerAttempt,
 ): readonly { readonly actor: LedgerActorRef; readonly isSelf: boolean }[] {
@@ -610,11 +524,6 @@ export function cloudLedgerOwnerActors(
   ];
 }
 
-/**
- * The owner a write names: the agent for `self` or nothing, or an actor
- * whose eligibility token this attempt issued. Null for anything else,
- * which the writer refuses as unavailable.
- */
 export function resolveCloudLedgerOwner(
   attempt: CloudLedgerAttempt,
   target: LedgerOwnerTarget | undefined,
@@ -649,12 +558,10 @@ function receiptOf(
     changed: mutation !== null,
     mutationId: mutation?.mutationId ?? null,
     localSequence: sequence.toString(),
-    // The mirror is the only copy: what it acknowledged is mirrored.
     syncState: 'mirrored',
   };
 }
 
-/** `core.ledger.entry.add` for an attempt's agent. */
 export async function addCloudLedgerEntry(
   attempt: CloudLedgerAttempt,
   params: LedgerEntryAddParams,
@@ -668,8 +575,6 @@ export async function addCloudLedgerEntry(
     meta.idempotencyKey,
     params,
     async (tx) => {
-      // The agents' tools always send a title; a cloud Ledger has no
-      // background helper to write a missing one.
       if (entry.title === undefined)
         throw refuse('INVALID_INPUT', { field: 'title' });
       const redaction = redactLedgerEntryText(entry, attempt.secretValues);
@@ -759,7 +664,6 @@ export async function addCloudLedgerEntry(
   );
 }
 
-/** The auto-start of a child's `TODO` operation (L04), as a system change. */
 async function autoStart(
   tx: Prisma.TransactionClient,
   scopeId: number,
@@ -794,7 +698,6 @@ async function autoStart(
   ];
 }
 
-/** `core.ledger.entry.update` for an attempt's agent. */
 export async function updateCloudLedgerEntry(
   attempt: CloudLedgerAttempt,
   params: LedgerEntryUpdateParams,

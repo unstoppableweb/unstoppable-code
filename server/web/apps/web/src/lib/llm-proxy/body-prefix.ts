@@ -9,9 +9,6 @@ export class DuplicateRoutingFieldError extends Error {
   }
 }
 
-// Track JSON structure without retaining prompt strings. Continue the same
-// check while forwarding so a duplicate routing key in the tail cannot change
-// the model authorized from the prefix (JSON.parse otherwise takes the last).
 class RoutingFieldsScanner {
   readonly payload: Partial<Record<RoutingField, unknown>> = {};
   private depth = 0;
@@ -115,8 +112,6 @@ export async function scanBodyPrefix(
     }
     return undefined;
   } finally {
-    // A tee branch's cancellation waits for its sibling; awaiting it here
-    // would deadlock until fetch consumes the untouched forwarding branch.
     void reader.cancel().catch(() => {});
   }
 }

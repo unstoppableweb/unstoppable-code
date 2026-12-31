@@ -1,12 +1,5 @@
 import type { JSX, ReactNode } from 'react';
 
-/**
- * The live state of a provider connection, as a 10px dot beside its name in
- * a Settings row: `connected` green, `failed` red, `limited` amber (at a usage
- * limit), `pending` blue (signing in), `idle` grey (stopped or turned off),
- * and `signed-out` a hollow grey ring (nothing is wrong, it is just not
- * connected yet).
- */
 export type ProviderStatusDotTone =
   | 'connected'
   | 'failed'
@@ -26,13 +19,8 @@ const DOT_TONE_CLASS: Readonly<Record<ProviderStatusDotTone, string>> = {
 
 export interface ProviderStatusDotProps {
   readonly tone: ProviderStatusDotTone;
-  /**
-   * Names the state for assistive technology (`Ready`). Omit when the row's
-   * text already says it; the dot is then decorative.
-   */
   readonly label?: string;
   readonly 'data-testid'?: string;
-  /** A host's own state name, kept on the dot for automation. */
   readonly 'data-status'?: string;
 }
 
@@ -56,14 +44,11 @@ export function ProviderStatusDot({
 }
 
 export interface ProviderRowLabelProps {
-  /** The provider's mark at 16px. */
   readonly icon?: ReactNode;
   readonly name: ReactNode;
-  /** A `ProviderStatusDot`, or nothing while there is no connection to report. */
   readonly status?: ReactNode;
 }
 
-/** A provider's mark, name and status dot, as a Settings row label. */
 export function ProviderRowLabel({
   icon,
   name,

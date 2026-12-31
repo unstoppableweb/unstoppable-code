@@ -67,8 +67,6 @@ async function resolveUpdateTarget(
   }
   const item = await readLibraryItem(input.kind, input.id, context);
   if (!item.ok) return item;
-  // This is the current service's mutation decision, including current-owner
-  // semantics for private copies. Organization roles do not bypass it.
   if (!item.item.canUpdate) {
     return {
       ok: false,
@@ -116,7 +114,6 @@ async function prepareUpdate(
   };
 }
 
-/** Replaces item content without accepting caller-controlled owner or sharing fields. */
 export const libraryItemUpdate = defineTool({
   name: 'library_item_update',
   server: 'account',
@@ -208,8 +205,6 @@ export const libraryItemUpdate = defineTool({
     }
 
     const body = libraryUpdateRequestBody(content);
-    // Each service keeps the locked owner and refuses the update as not
-    // found when it is no longer the owner authorized above.
     const options = {
       expectedOwner: {
         type: resolved.target.item.owner.type,

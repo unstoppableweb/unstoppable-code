@@ -2,6 +2,7 @@
 title: 'Start work from Telegram'
 description: 'Message the Unstoppable Code bot in Telegram, and Orchestrator on your computer starts the work and replies in the chat, from any phone.'
 date: 2026-12-08
+updated: 2026-12-28
 author: drew-steadman
 category: messaging-and-webhooks
 keywords:
@@ -45,7 +46,13 @@ Small requests get an answer in the chat. Bigger ones start a task on your compu
 
 Orchestrator reads the text of your messages and the captions on photos and files. It can't open photos, files, or voice messages, and it can't read earlier messages in the chat, so put what it needs in the message itself.
 
-When a step needs your approval, the bot says "Waiting for your approval in Unstoppable Code on your computer." Answer it in the app. In a group, status notes go to your private chat with the bot, so start that chat first.
+When a step needs your approval, the bot says "Waiting for your approval in Unstoppable Code on your computer." Answer it in the app.
+
+In a group, everyone can see the answers, the approval note, and notes that work is still running or stopped. Notes about setup, or about a computer that is offline or can't be reached, go to your private chat with the bot. Start that chat first.
+
+The bot waits up to 2 hours for an answer or a task's result. After that, it says the work is still running and sends nothing more for that request, so check the app.
+
+When Bots are available on your account, one of your Bots can answer instead of Orchestrator. Turn on **Answer Telegram messages** for that Bot, then start your message with its name. The chat stays with that Bot until you start a message with the name of another Bot or Orchestrator. See [Start a Bot on a schedule or trigger](/support/agents-and-models/start-a-bot-on-a-schedule-or-trigger).
 
 ## Ideas for Telegram
 

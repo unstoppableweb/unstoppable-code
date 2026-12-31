@@ -17,7 +17,6 @@ import { RelayUnsupportedError } from './errors';
 import { defaultScheduler, type SchedulerPort } from './scheduler';
 import type { RelayTransport } from './session-manager';
 
-/** The socket surface the relay client needs; hosts inject the factory. */
 export interface RelaySocket {
   readonly bufferedAmount: number;
   transmit(data: string | Uint8Array<ArrayBuffer>): void;
@@ -31,17 +30,12 @@ export interface RelaySocketHandlers {
   onClose(): void;
 }
 
-/**
- * Opens a socket to `url` offering `protocols`, which carry the relay token
- * (the relay authenticates before the upgrade).
- */
 export type RelaySocketFactory = (
   url: string,
   protocols: string[],
   handlers: RelaySocketHandlers,
 ) => RelaySocket;
 
-/** The structural part of the WHATWG `WebSocket` the default factory uses. */
 interface WebSocketLike {
   binaryType: string;
   readonly bufferedAmount: number;
@@ -55,10 +49,6 @@ type WebSocketConstructorLike = new (
   protocols: string[],
 ) => WebSocketLike;
 
-/**
- * A factory over a WHATWG `WebSocket` constructor: the browser or worker
- * global, or Node 22+'s global `WebSocket`.
- */
 export function createWebSocketRelaySocketFactory(
   WebSocketConstructor: WebSocketConstructorLike,
 ): RelaySocketFactory {
@@ -76,9 +66,7 @@ export function createWebSocketRelaySocketFactory(
         handlers.onBinary(new Uint8Array(data));
     });
     socket.addEventListener('close', () => handlers.onClose());
-    socket.addEventListener('error', () => {
-      // A close event always follows; reconnect is driven from there.
-    });
+    socket.addEventListener('error', () => {});
     return {
       get bufferedAmount(): number {
         return socket.bufferedAmount;
@@ -95,34 +83,16 @@ export type RelayConnectionStatus =
   | 'connected'
   | 'reconnecting'
   | 'unavailable'
-  /** The relay lacks a required feature; stopped until `start()` again. */
   | 'unsupported'
-  /** `mintToken` failed in a way the host marked permanent; stopped. */
   | 'failed';
 
 export interface RelayClientOptions {
-  /** This client's device kind; minted into every token and sent in hello. */
   kind: DeviceKind;
-  /**
-   * Mints a fresh relay token for `kind`. Called for every connection
-   * attempt; a token is never reused across reconnects.
-   */
   mintToken: (kind: DeviceKind) => Promise<DeviceRelayTokenResponse>;
-  /** This device as announced to the relay (its `kind` is set from `kind`). */
   deviceInfo: () => Omit<DeviceRelayDeviceInfo, 'kind'>;
   createSocket: RelaySocketFactory;
-  /**
-   * Whether a `mintToken` failure is worth retrying. Return false for
-   * permanent refusals (entitlement denied, signed out) to stop with
-   * `failed`. Defaults to retrying.
-   */
   isRetryableTokenError?: (error: unknown) => boolean;
   onStatusChange?: (status: RelayConnectionStatus, detail?: string) => void;
-  /**
-   * The relay reported an error, for example `too_many_devices` when the
-   * account already has the most devices connected. The client still
-   * handles it (reconnecting with a fresh token where that can help).
-   */
   onRelayError?: (code: DeviceRelayErrorCode, message: string) => void;
   onPeersChange?: (peers: ReadonlyArray<DeviceRelayDeviceInfo>) => void;
   scheduler?: SchedulerPort;
@@ -133,30 +103,17 @@ export interface RelayClientOptions {
   maxQueuedBytes?: number;
 }
 
-/**
- * Bytes the socket may hold before frames wait in this client's own queue,
- * which drains as the socket does. Frames are never sent out of order or
- * dropped for backpressure: the encrypted sessions do not tolerate gaps.
- */
 const SOCKET_HIGH_WATER_BYTES = 8 * 1024 * 1024;
-/** Room for two of the largest messages in flight. */
 const DEFAULT_MAX_QUEUED_BYTES = 2 * MAX_MESSAGE_BYTES;
 const DRAIN_POLL_MS = 10;
 export const RELAY_PING_INTERVAL_MS = 10_000;
 export const RELAY_READY_TIMEOUT_MS = 15_000;
 export const RELAY_MIN_RECONNECT_DELAY_MS = 500;
 export const RELAY_MAX_RECONNECT_DELAY_MS = 30_000;
-/** Backoff growth per failed attempt, as the desktop uses. */
 export const RELAY_RECONNECT_BACKOFF_FACTOR = 1.5;
-/** Failed attempts after which the relay is reported unavailable. */
 const ATTEMPTS_BEFORE_UNAVAILABLE = 5;
-/** Pings without any reply after which the socket counts as dead. */
 const MISSED_PINGS_BEFORE_RECONNECT = 3;
 
-/**
- * Delay before reconnect attempt `attempt` (0-based): exponential with
- * factor 1.5 between `min` and `max`, jittered over its upper half.
- */
 export function reconnectDelayMs(
   attempt: number,
   min: number,
@@ -173,14 +130,6 @@ function relayConnectUrl(relayUrl: string): string {
   return url.toString();
 }
 
-/**
- * This device's outbound connection to the device relay: a fresh token per
- * connection, authentication, presence, frame routing, keepalive and
- * reconnect with jittered backoff (0.5 s to 30 s, ×1.5), ported from the
- * desktop. A portable client also requires the relay to advertise
- * `device-kind` in `ready.features`; without it the client stops with
- * `unsupported` instead of running on a relay that ignores its kind.
- */
 export class RelayClient implements RelayTransport {
   private socket: RelaySocket | null = null;
   private status: RelayConnectionStatus = 'stopped';
@@ -201,7 +150,6 @@ export class RelayClient implements RelayTransport {
   private attempt = 0;
   private generation = 0;
   private authenticated = false;
-  /** Another connection took this device's place: wait the longest backoff. */
   private contested = false;
   private lastInboundAt = 0;
   private lastErrorValue: Error | null = null;
@@ -215,7 +163,6 @@ export class RelayClient implements RelayTransport {
     return this.status;
   }
 
-  /** Why the client stopped with `unsupported` or `failed`, if it did. */
   get lastError(): Error | null {
     return this.lastErrorValue;
   }
@@ -255,7 +202,6 @@ export class RelayClient implements RelayTransport {
     this.setStatus(status, detail);
   }
 
-  /** Drops the connection and reconnects at once with a fresh token. */
   reconnectNow(): void {
     if (
       this.status === 'stopped' ||
@@ -273,7 +219,6 @@ export class RelayClient implements RelayTransport {
     void this.connect();
   }
 
-  /** Re-announces this device after a settings change. */
   announce(): void {
     if (!this.authenticated) return;
     this.sendControl({ type: 'device.update', device: this.deviceInfo() });
@@ -283,10 +228,6 @@ export class RelayClient implements RelayTransport {
     return { ...this.options.deviceInfo(), kind: this.options.kind };
   }
 
-  /**
-   * Sends a frame, or queues it behind earlier ones while the socket is
-   * backed up. Returns false only when not connected or the queue is full.
-   */
   sendFrame(peerDeviceId: string, payload: Uint8Array): boolean {
     const socket = this.socket;
     if (!socket || !this.authenticated) return false;
@@ -306,7 +247,6 @@ export class RelayClient implements RelayTransport {
     return true;
   }
 
-  /** WebSocket has no drain event: poll until the socket takes the queue. */
   private scheduleDrain(): void {
     if (this.drainTimer !== null) return;
     this.drainTimer = this.scheduler.setTimeout(() => {
@@ -367,7 +307,6 @@ export class RelayClient implements RelayTransport {
     const generation = this.generation;
     let token: DeviceRelayTokenResponse;
     try {
-      // A fresh token for every attempt; none is kept between attempts.
       token = await this.options.mintToken(this.options.kind);
       const expiresAt = Date.parse(token.expiresAt);
       if (!Number.isNaN(expiresAt) && expiresAt <= this.scheduler.now()) {
@@ -390,7 +329,6 @@ export class RelayClient implements RelayTransport {
     if (generation !== this.generation) return;
     this.authenticated = false;
     try {
-      // The deadline also covers an upgrade that never completes.
       this.startReadyTimer(generation);
       this.socket = this.options.createSocket(
         relayConnectUrl(token.relayUrl),
@@ -475,8 +413,6 @@ export class RelayClient implements RelayTransport {
     if (code === 'rate_limited' || code === 'invalid_message') return;
     if (code === 'replaced' || code === 'too_many_devices')
       this.contested = true;
-    // The relay closes the socket after these; the close handler retries
-    // with a fresh token.
     this.setStatus('reconnecting', message);
   }
 
@@ -551,8 +487,6 @@ export class RelayClient implements RelayTransport {
     if (this.pingTimer !== null) this.scheduler.clearInterval(this.pingTimer);
     const interval = this.options.pingIntervalMs ?? RELAY_PING_INTERVAL_MS;
     this.pingTimer = this.scheduler.setInterval(() => {
-      // Wall-clock, so a socket that silently died while the device slept is
-      // noticed on the first tick after waking.
       if (
         this.scheduler.now() - this.lastInboundAt >
         interval * MISSED_PINGS_BEFORE_RECONNECT
@@ -566,7 +500,6 @@ export class RelayClient implements RelayTransport {
     }, interval);
   }
 
-  /** A relay that accepts the socket but never says ready is as dead. */
   private startReadyTimer(generation: number): void {
     this.clearReadyTimer();
     this.readyTimer = this.scheduler.setTimeout(() => {
@@ -595,14 +528,11 @@ export class RelayClient implements RelayTransport {
   private closeSocket(): void {
     const socket = this.socket;
     this.socket = null;
-    // Queued frames belong to sessions that end with this socket.
     this.clearOutbound();
     this.authenticated = false;
     if (!socket) return;
     try {
       socket.close();
-    } catch {
-      // Already closed.
-    }
+    } catch {}
   }
 }

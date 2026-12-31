@@ -1,14 +1,10 @@
 /** @jest-environment jsdom */
 
-// A custom Bot's page on a directly controlled computer (CAN-8412): it shows
-// the Bot's Primary chat and sends to it, and keeps doing so on a page left
-// open while the Primary changes many times. Each change re-reads the
-// transcript, and the settled-read history keeps only recent reads. An
-// empty Primary chat shows the Bot's setup as read (CAN-10615).
-
 import { act, type JSX, type ReactNode } from 'react';
+import type * as ReactModule from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type {
+  BotModeRead,
   BotSchedulesRead,
   BotsClient,
   BotTriggersRead,
@@ -29,7 +25,6 @@ import {
   BotEmptyState,
   BotSidebarRow,
   BotsSidebarSection,
-  NOTHING_STARTS_BOT,
   botRowMenuItems,
   type BotRowStatus,
   type BotsSidebarSuggestions,
@@ -55,6 +50,7 @@ import { DirectControlError } from '@/lib/remote-control-direct/client';
 import { settingsRouteToPath } from '@canopy/protocol/settings';
 import type { AccountTelegramLinks } from '@canopy/protocol/settings/account-telegram-link';
 import { WebBotTriggersTab } from '@/components/bots/web-bot-triggers-tab';
+import { WebBotModeSetting } from '@/components/bots/web-bot-mode-setting';
 import { WebBotSchedulesTab } from '@/components/bots/web-bot-schedules-tab';
 import { WebBotEmptyState } from '@/components/bots/web-bot-empty-state';
 import {
@@ -73,20 +69,28 @@ import { EMPTY_REMOTE_CONTROL_SHELL_STATE } from '../remote-control-types';
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
-// The shared chat panel draws the transcript and composer; the Bot page
-// decides whether it is loading, what it shows and where a send goes.
 jest.mock('../remote-control-shared-chat-panel', () => {
   const actual = jest.requireActual('../remote-control-shared-chat-panel');
-  return {
-    ...actual,
-    RemoteControlSharedChatPanel: (props: {
-      readonly snapshotMessages: readonly { readonly text: string }[];
-      readonly historyLoading?: boolean;
-      readonly onSend?: (text: string, context: object) => void;
-    }) => (
+  const { useState } = jest.requireActual<typeof ReactModule>('react');
+  function SharedChatPanelStandIn(props: {
+    readonly snapshotMessages: readonly { readonly text: string }[];
+    readonly historyLoading?: boolean;
+    readonly emptyState?: ReactNode;
+    readonly onSend?: (text: string, context: object) => void | Promise<void>;
+  }): JSX.Element {
+    const [draft, setDraft] = useState('Hi there');
+    const send = (): void => {
+      setDraft('');
+      void Promise.resolve(props.onSend?.(draft, {})).catch(() =>
+        setDraft(draft),
+      );
+    };
+    return (
       <div>
         {props.historyLoading === true ? (
           <div data-testid="remote-control-chat-history-loading" />
+        ) : props.snapshotMessages.length === 0 ? (
+          props.emptyState
         ) : (
           props.snapshotMessages.map((message, index) => (
             <p key={index}>{message.text}</p>
@@ -96,12 +100,17 @@ jest.mock('../remote-control-shared-chat-panel', () => {
           type="button"
           data-testid="composer-send"
           disabled={props.onSend === undefined}
-          onClick={() => props.onSend?.('Hi there', {})}
+          onClick={send}
         >
           Send
         </button>
+        <output data-testid="composer-draft">{draft}</output>
       </div>
-    ),
+    );
+  }
+  return {
+    ...actual,
+    RemoteControlSharedChatPanel: SharedChatPanelStandIn,
   };
 });
 
@@ -123,13 +132,18 @@ const bot = BotRecordSchema.parse({
   deletedAt: null,
 });
 
-/** A paired computer serving the Bot's chats; `change` reports a new reply. */
-function fakeComputer(): {
+const pinnedBot = BotRecordSchema.parse({
+  ...bot,
+  description: 'Fixes red CI.',
+  pins: [{ projectId: 'p-1', pinnedAt: '2026-11-01T00:00:00.000Z' }],
+});
+
+function fakeComputer(initialVersion = 1): {
   readonly client: CanopyClient;
   readonly historyReads: () => number;
   readonly change: () => void;
 } {
-  let version = 1;
+  let version = initialVersion;
   let historyReads = 0;
   const listeners = new Map<string, Set<() => void>>();
   const client = {
@@ -154,16 +168,19 @@ function fakeComputer(): {
       }
       historyReads += 1;
       return {
-        messages: [
-          {
-            messageId: 'm-1',
-            chatId: 'chat-1',
-            role: 'assistant',
-            status: 'complete',
-            text: 'Hello from the Bot',
-            createdAtMs: 1_700_000_000_000,
-          },
-        ],
+        messages:
+          version === 0
+            ? []
+            : [
+                {
+                  messageId: 'm-1',
+                  chatId: 'chat-1',
+                  role: 'assistant',
+                  status: 'complete',
+                  text: 'Hello from the Bot',
+                  createdAtMs: 1_700_000_000_000,
+                },
+              ],
       };
     },
     subscribe: (event: string, listener: () => void): (() => void) => {
@@ -215,7 +232,7 @@ afterEach(() => {
 });
 
 it("keeps a custom Bot's Primary chat and composer after more than 100 transcript reads", async () => {
-  const computer = fakeComputer();
+  const computer = fakeComputer(0);
   const onSendCommand = jest.fn(
     async (): Promise<RemoteControlCommandResult> => ({
       commandId: 'send-1',
@@ -227,7 +244,8 @@ it("keeps a custom Bot's Primary chat and composer after more than 100 transcrip
     root.render(
       <CanopyClientProvider client={computer.client}>
         <RemoteControlBotChat
-          bot={bot}
+          bot={pinnedBot}
+          emptyState={<WebBotEmptyState bot={pinnedBot} />}
           client={computer.client}
           state={EMPTY_REMOTE_CONTROL_SHELL_STATE}
           sessionId=""
@@ -241,6 +259,17 @@ it("keeps a custom Bot's Primary chat and composer after more than 100 transcrip
     );
   });
   await settle();
+  const empty = container.querySelector('[data-testid="bot-empty-state"]');
+  expect(empty?.textContent).toContain(pinnedBot.name);
+  expect(
+    empty?.querySelector('[data-testid="bot-empty-job"]')?.textContent,
+  ).toBe(pinnedBot.description);
+  expect(empty?.querySelector('[data-testid^="bot-empty-tile-"]')).toBeNull();
+  expect(empty?.querySelector('button')).toBeNull();
+
+  computer.change();
+  await settle();
+  expect(container.querySelector('[data-testid="bot-empty-state"]')).toBeNull();
   expectPrimaryChatShown(container);
 
   for (let i = 0; i < 110; i += 1) {
@@ -264,9 +293,83 @@ it("keeps a custom Bot's Primary chat and composer after more than 100 transcrip
   );
 });
 
+const SEND_ANSWERS: readonly [
+  string,
+  () => Promise<RemoteControlCommandResult>,
+  string,
+][] = [
+  [
+    'is refused, as after its pairing was revoked',
+    () =>
+      Promise.reject(
+        new Error('The paired session no longer authorizes this send.'),
+      ),
+    'Hi there',
+  ],
+  [
+    'is answered as refused, as while the Bot replies',
+    () =>
+      Promise.resolve({
+        commandId: 'send-1',
+        queuedWhileReconnecting: false,
+        ok: false,
+        error:
+          'This Bot is still replying. Send your message when it finishes.',
+      }),
+    'Hi there',
+  ],
+  [
+    'is accepted',
+    () =>
+      Promise.resolve({
+        commandId: 'send-1',
+        queuedWhileReconnecting: false,
+        ok: true,
+      }),
+    '',
+  ],
+];
+
+async function draftAfterSend(): Promise<string | null | undefined> {
+  await settle();
+  act(() =>
+    container
+      .querySelector<HTMLButtonElement>('[data-testid="composer-send"]')
+      ?.click(),
+  );
+  await settle();
+  return container.querySelector('[data-testid="composer-draft"]')?.textContent;
+}
+
+it.each(SEND_ANSWERS)(
+  "a message to a custom Bot that %s leaves the composer's text right",
+  async (_name, answer, draft) => {
+    const computer = fakeComputer();
+    const onSendCommand = jest.fn(answer);
+    act(() => {
+      root.render(
+        <CanopyClientProvider client={computer.client}>
+          <RemoteControlBotChat
+            bot={bot}
+            client={computer.client}
+            state={EMPTY_REMOTE_CONTROL_SHELL_STATE}
+            sessionId=""
+            visibleStatus="active"
+            commandsDisabled={false}
+            onSendCommand={onSendCommand}
+            onClose={(): void => undefined}
+            onOpenBotsList={(): void => undefined}
+          />
+        </CanopyClientProvider>,
+      );
+    });
+    await expect(draftAfterSend()).resolves.toBe(draft);
+    expect(onSendCommand).toHaveBeenCalledTimes(1);
+  },
+);
+
 type SuggestedRow = { readonly botId: string; readonly name: string };
 
-/** A paired computer that holds each suggested Bots read until answered. */
 function suggestingComputer(): {
   readonly bots: BotsClient;
   readonly reads: {
@@ -284,7 +387,6 @@ function suggestingComputer(): {
           request,
           answer: (rows) =>
             act(async () => {
-              // A new object per reply, as a decoded one is.
               resolve(rows === null ? null : rows.map((row) => ({ ...row })));
             }),
         });
@@ -319,8 +421,6 @@ it("shows the organization's suggested Bots only for the account, organization a
     serves: (method: string) => method === 'core.catalog.suggestedBots.hide',
     invoker: {
       request: (method: string, params: unknown) => {
-        // As the real client: it sends only what its own table lists, in
-        // the operation's shape.
         const definition = WEB_CORE_CLIENT_DEFINITIONS.instructions[method];
         if (definition === undefined)
           return Promise.reject(new Error(`not in the client: ${method}`));
@@ -332,6 +432,7 @@ it("shows the organization's suggested Bots only for the account, organization a
   } as unknown as WebCoreConnection;
   let shown: BotsSidebarSuggestions | undefined;
   function Probe(props: WebSuggestedBotsInput): null {
+    // eslint-disable-next-line react-hooks/globals -- the probe hands the value to the test
     shown = useWebSuggestedBots(props);
     return null;
   }
@@ -355,7 +456,6 @@ it("shows the organization's suggested Bots only for the account, organization a
     expectedAccountId: 'account-1',
   });
   expect(shown).toBeUndefined();
-  // The Bot is added while the list loads: the older answer never shows.
   first.cue();
   await first.reads[0].answer([docs, notes]);
   expect(shown).toBeUndefined();
@@ -365,8 +465,6 @@ it("shows the organization's suggested Bots only for the account, organization a
   shown?.onTurnOn(docs.botId);
   expect(opened).toEqual([`/portal/bots/${docs.botId}`]);
 
-  // Another organization: the rows go in the same render, and the answer
-  // for the one left behind is dropped.
   first.cue();
   render({ organization: { id: 'org-2', name: 'Other' } });
   expect(shown).toBeUndefined();
@@ -374,7 +472,6 @@ it("shows the organization's suggested Bots only for the account, organization a
   expect(shown).toBeUndefined();
   await first.reads[3].answer([notes]);
   expect(names()).toEqual(['Notes']);
-  // Another computer, then another account, then Personal, then Bots off.
   render({ bots: second.bots });
   expect(shown).toBeUndefined();
   await second.reads[0].answer([docs]);
@@ -387,7 +484,6 @@ it("shows the organization's suggested Bots only for the account, organization a
   expect(shown).toBeUndefined();
   expect(second.reads).toHaveLength(2);
 
-  // Hide: the browser's own web core, then the list is read again.
   render({ enabled: true, bots: first.bots });
   await first.reads[4].answer([docs, notes]);
   hideAnswer = () => Promise.reject(new Error('lost'));
@@ -405,7 +501,6 @@ it("shows the organization's suggested Bots only for the account, organization a
   ]);
   expect(shown?.hideStateFor?.(docs.botId)).toBe('failed');
   expect(names()).toEqual(['Docs', 'Notes']);
-  // The lost Hide had committed: the read after it takes the row away.
   await first.reads[5].answer([notes]);
   expect(names()).toEqual(['Notes']);
   hideAnswer = () => Promise.resolve({ ok: true, value: {} });
@@ -413,15 +508,12 @@ it("shows the organization's suggested Bots only for the account, organization a
   expect(shown).toBeUndefined();
   await first.reads[6].answer([docs]);
   expect(names()).toEqual(['Docs']);
-  // The link drops while a read hangs: the newer read, which can't reach the
-  // computer, takes the rows away, and the hung one never brings them back.
   first.cue();
   first.cue();
   await first.reads[8].answer(null);
   expect(shown).toBeUndefined();
   await first.reads[7].answer([docs]);
   expect(shown).toBeUndefined();
-  // No web core that serves Hide: the row offers only Turn on.
   render({ webCore: null });
   first.cue();
   await first.reads[9].answer([docs]);
@@ -464,9 +556,6 @@ it('shows only the actions on a hovered or focused Bot row and keeps its status 
     return slot;
   }
   function expectYieldsToActions(slot: HTMLElement): void {
-    // At rest the status shows; a hovered or focused row (fine pointer)
-    // moves it to sr-only, out of sight but still announced, so only the
-    // revealed Settings, Pin and ••• show.
     expect(slot.classList).not.toContain('hidden');
     expect(slot.classList).not.toContain('sr-only');
     expect(slot.classList).toContain(
@@ -477,8 +566,6 @@ it('shows only the actions on a hovered or focused Bot row and keeps its status 
     );
     const row = slot.closest<HTMLElement>('.group\\/sidebar-item');
     if (row === null) throw new Error('no row group');
-    // The title keeps clear of the revealed buttons while the status is out
-    // of the flow.
     const title = [...row.querySelectorAll('span')].find(
       (span) => span.textContent === 'Helper' && span.children.length === 0,
     );
@@ -494,7 +581,6 @@ it('shows only the actions on a hovered or focused Bot row and keeps its status 
       row.querySelector('button[aria-label="More actions"]'),
     ];
     for (const button of buttons) {
-      // Its tooltip wrapper reveals it on the same hover or focus.
       expect(
         button?.closest(
           '[class*="group-hover/sidebar-item:opacity-100"][class*="group-focus-within/sidebar-item:opacity-100"]',
@@ -515,13 +601,11 @@ it('shows only the actions on a hovered or focused Bot row and keeps its status 
   const unread = renderRow({ hasUnread: true });
   const dot = unread.querySelector(`[data-testid="${rowId('-unread')}"]`);
   expect(dot?.getAttribute('aria-label')).toBe('Unread messages');
-  // It opens no preview here, so it is no tab stop that would vanish.
   expect(dot?.hasAttribute('tabindex')).toBe(false);
   expectYieldsToActions(unread);
 });
 
 it("offers a web Bot row only what Remote Control serves, and keeps a pinned row's pin on hover (CAN-10099)", () => {
-  // The web's Remote Control client serves Archive but no placement writes.
   const archived: string[] = [];
   const actions: BotsSidebarActions = {
     writable: true,
@@ -554,15 +638,12 @@ it("offers a web Bot row only what Remote Control serves, and keeps a pinned row
   });
   const find = (suffix: string): Element | null =>
     container.querySelector(`[data-testid="${rowId(suffix)}"]`);
-  // Settings and ••• on hover; no Pin button, since the web can't pin.
   const settings = find('-settings-button');
   expect(settings).not.toBeNull();
   expect(find('-pin-button')).toBeNull();
   expect(
     container.querySelector('button[aria-label="More actions"]'),
   ).not.toBeNull();
-  // The pinned Bot keeps its pin: at rest in the row, and on hover as a
-  // read-only mark in the Pin slot, never an empty slot.
   expect(find('-pinned')?.classList).toContain(
     'group-hover/sidebar-item:hidden',
   );
@@ -577,8 +658,6 @@ it("offers a web Bot row only what Remote Control serves, and keeps a pinned row
   });
   expect(settingsOpened).toEqual([BOT_ID]);
 
-  // The menu holds Settings and Archive only: no Pin to top, Pin to project
-  // or Hide from sidebar the computer would refuse.
   const items = botRowMenuItems({
     bot: pinned,
     actions,
@@ -590,7 +669,6 @@ it("offers a web Bot row only what Remote Control serves, and keeps a pinned row
   items.find((item) => item.key === 'archive')?.onSelect?.();
   expect(archived).toEqual([BOT_ID]);
 
-  // A host that serves placement writes keeps desktop's full menu.
   expect(
     botRowMenuItems({
       bot: pinned,
@@ -600,8 +678,6 @@ it("offers a web Bot row only what Remote Control serves, and keeps a pinned row
     }).map((item) => item.key),
   ).toEqual(['pin-to-top', 'pin-to-project', 'hide-from-sidebar', 'archive']);
 
-  // The gate itself: placement follows the client's servesPlacement, which
-  // only a host that routes placement writes (desktop) sets.
   const ready = { status: 'ready', bots: [pinned], writable: true } as const;
   function PlacementProbe({ client }: { readonly client: BotsClient }) {
     const shown = useBotsSidebarActions(client, ready);
@@ -627,7 +703,6 @@ it("offers a web Bot row only what Remote Control serves, and keeps a pinned row
   });
   expect(placement()).toBe('true/true');
 
-  // No settings view and no archive (the default Bot here): no ••• at all.
   act(() => {
     root.render(
       <BotSidebarRow
@@ -675,7 +750,6 @@ it('lists each Bot once in the Bots section and opens it from its row, with no c
   });
   const rows = container.querySelector('[data-testid="sidebar-bots-rows"]');
   if (rows === null) throw new Error('No Bots rows');
-  // One row per Bot, each its own destination, and nothing listed under it.
   expect(
     [...rows.querySelectorAll('[data-testid^="sidebar-bot-"]')]
       .map((row) => row.getAttribute('data-testid'))
@@ -694,8 +768,6 @@ it('lists each Bot once in the Bots section and opens it from its row, with no c
   expect(opened).toEqual([BOT_ID]);
 });
 
-// CAN-10466: a custom Bot's settings on the web show its triggers read-only,
-// in the same sub-tabs as desktop, from what the paired computer stores.
 it("shows a custom Bot's triggers read-only, without its webhook URL (CAN-10466)", async () => {
   const replies: ((reply: BotTriggersRead | null) => void)[] = [];
   const asked: string[] = [];
@@ -724,15 +796,15 @@ it("shows a custom Bot's triggers read-only, without its webhook URL (CAN-10466)
   act(() => {
     root.render(
       <ReadOnlyBotSettingsDialog
-        snapshot={{ status: 'ready', bots: [bot], writable: false }}
+        snapshot={{ status: 'ready', bots: [pinnedBot], writable: false }}
         botId={BOT_ID}
-        projects={[]}
+        projects={[{ id: 'p-1', name: 'canopy' }]}
         triggers={(slack) => (
           <WebBotTriggersTab
             read={read}
             botId={BOT_ID}
             botName={bot.name}
-            hasPinnedProjects={false}
+            hasPinnedProjects={true}
             repositories={[]}
             slack={slack}
             deviceId={null}
@@ -743,11 +815,12 @@ it("shows a custom Bot's triggers read-only, without its webhook URL (CAN-10466)
       />,
     );
   });
+  expect(document.body.textContent).toContain('Pinned projects');
+  expect(document.body.textContent).toContain('canopy');
   click('bot-settings-settings-tab-triggers');
   expect(asked).toEqual([BOT_ID]);
   expect(find('bot-settings-triggers-skeleton')).not.toBeNull();
   await act(async () => replies[0]?.(okReply));
-  // Desktop's sub-tabs in desktop's order (Slack isn't shown here).
   expect(
     [
       ...document.querySelectorAll(
@@ -764,35 +837,28 @@ it("shows a custom Bot's triggers read-only, without its webhook URL (CAN-10466)
   expect(find('bot-settings-triggers-read-only')?.textContent).toContain(
     'Change this Bot’s triggers in the app on your computer.',
   );
-  // The stored events, shown but not changed here; no Remove or Change label.
   const assigned = find('bot-settings-triggers-linear-event-assigned');
   const mentioned = find('bot-settings-triggers-linear-event-mentioned');
   expect(assigned?.getAttribute('aria-checked')).toBe('true');
   expect(mentioned?.getAttribute('aria-checked')).toBe('false');
   expect(assigned).toHaveProperty('disabled', true);
   expect(find('bot-settings-triggers-linear-more')).toBeNull();
-  // A source not set up says where to set it up, with no button.
   click('bot-settings-triggers-tab-github');
   expect(find('bot-settings-triggers-github-empty')?.textContent).toContain(
     'Set it up in the app on your computer.',
   );
   expect(find('bot-settings-triggers-github-setup')).toBeNull();
-  // The webhook says only that its URL is set.
   click('bot-settings-triggers-tab-webhook');
   expect(find('bot-settings-triggers-webhook-url-read-only')?.textContent).toBe(
     'A URL is set. Copy it in the app on your computer.',
   );
   expect(find('bot-settings-triggers-webhook-url')).toBeNull();
   expect(find('bot-settings-triggers-webhook-available-soon')).toBeNull();
-  // CAN-10507: a computer that sends no Gmail entry leaves Gmail unknown,
-  // never "not set up".
   click('bot-settings-triggers-tab-gmail');
   expect(find('bot-settings-triggers-gmail-unknown')?.textContent).toContain(
     'Gmail settings can’t be shown for this computer.',
   );
   expect(find('bot-settings-triggers-gmail-setup')).toBeNull();
-  // Gmail set up there: its filter and the computer's status, read only;
-  // From addresses stay out of session replay; nothing checks or connects.
   act(() => window.dispatchEvent(new Event('focus')));
   expect(asked).toHaveLength(2);
   await act(async () =>
@@ -835,7 +901,6 @@ it("shows a custom Bot's triggers read-only, without its webhook URL (CAN-10466)
   expect(find('bot-settings-triggers-gmail-check')).toBeNull();
   expect(find('bot-settings-triggers-gmail-connect')).toBeNull();
   expect(find('bot-settings-triggers-gmail-more')).toBeNull();
-  // Focus reads again; a computer with triggers off says so.
   act(() => window.dispatchEvent(new Event('focus')));
   expect(asked).toHaveLength(3);
   await act(async () => replies[2]?.({ status: 'off' }));
@@ -869,17 +934,12 @@ it("drops a Bot's triggers read that answers after another Bot shows (CAN-10466)
   expect(
     container.querySelector('[data-testid="bot-settings-triggers-skeleton"]'),
   ).not.toBeNull();
-  // A computer that can't say shows the read's failure with Retry.
   await act(async () => replies.get('bot_b')?.(null));
   expect(
     container.querySelector('[data-testid="bot-settings-triggers-load-error"]'),
   ).not.toBeNull();
 });
 
-// CAN-10513: a custom Bot's settings on the web show its schedules read
-// only, in Triggers (CAN-10653: no Schedules tab), from the paired
-// computer's read, with times in the computer's zone and no way to change
-// them.
 it("shows a custom Bot's schedules read-only in Triggers (CAN-10513)", async () => {
   const replies = new Map<string, (reply: BotSchedulesRead | null) => void>();
   const asked: string[] = [];
@@ -909,13 +969,11 @@ it("shows a custom Bot's schedules read-only in Triggers (CAN-10513)", async () 
       onClose={() => undefined}
     />
   );
-  // Schedules never get a tab of their own.
   act(() => root.render(dialog(false)));
   expect(tabs()).toEqual([
     'bot-settings-settings-tab-defaults',
     'bot-settings-settings-tab-triggers',
   ]);
-  // A host that reads schedules but not triggers still has Triggers.
   act(() =>
     root.render(
       <ReadOnlyBotSettingsDialog
@@ -969,7 +1027,6 @@ it("shows a custom Bot's schedules read-only in Triggers (CAN-10513)", async () 
   expect(find('bot-settings-schedules-row-routine-1-when')?.textContent).toBe(
     'Every weekday at 09:00',
   );
-  // The computer's zone names the time, not this browser's.
   expect(
     find('bot-settings-schedules-row-routine-1-status')?.textContent,
   ).toContain('9:00');
@@ -979,14 +1036,12 @@ it("shows a custom Bot's schedules read-only in Triggers (CAN-10513)", async () 
   expect(
     find('bot-settings-schedules-row-routine-2-status')?.textContent,
   ).toContain('Came with a shared Bot');
-  // Nothing here changes a schedule.
   for (const id of ['routine-1', 'routine-2']) {
     expect(find(`bot-settings-schedules-row-${id}-switch`)).toBeNull();
     expect(find(`bot-settings-schedules-row-${id}-more`)).toBeNull();
     expect(find(`bot-settings-schedules-row-${id}-review`)).toBeNull();
   }
   expect(find('bot-settings-schedules-new')).toBeNull();
-  // An older computer says to update; a lost read offers Retry.
   act(() => window.dispatchEvent(new Event('focus')));
   await act(async () => replies.get(BOT_ID)?.({ status: 'unsupported' }));
   expect(find('bot-settings-schedules-unsupported')?.textContent).toBe(
@@ -1021,11 +1076,6 @@ it("drops a Bot's schedules read that answers after another Bot shows (CAN-10513
   ).toContain('No schedules yet');
 });
 
-// CAN-10499: the Telegram tab on the web shows the controlled computer's
-// Telegram status and the Bot's Answer Telegram messages switch, read only;
-// an older computer that doesn't send the switch reads as unknown, not off.
-// CAN-10612 (T6): a link elsewhere shows the setup step read only, with no
-// button; Manage in Connections sits beside the ready line, not in it.
 it("shows a Bot's Telegram tab read-only against the controlled computer (CAN-10499)", async () => {
   const telegramBot = 'bot_telegram_tab';
   const studio = {
@@ -1092,7 +1142,6 @@ it("shows a Bot's Telegram tab read-only against the controlled computer (CAN-10
     container.querySelector(`[data-testid="${id}"]`);
   await act(async () => root.render(tab()));
   expect(settingsReads).toEqual(['account.telegram.link.read']);
-  // Telegram follows Slack, before every saved source.
   expect(
     [
       ...container.querySelectorAll(
@@ -1119,7 +1168,6 @@ it("shows a Bot's Telegram tab read-only against the controlled computer (CAN-10
   expect(opened).toEqual([
     settingsRouteToPath({ scope: 'account', page: 'integrations' }),
   ]);
-  // Linked to another computer: the step names both, with no button here.
   linked = laptop;
   await act(async () => window.dispatchEvent(new Event('focus')));
   const elsewhere = find('bot-settings-triggers-telegram-step-elsewhere');
@@ -1129,11 +1177,9 @@ it("shows a Bot's Telegram tab read-only against the controlled computer (CAN-10
   );
   expect(find('bot-settings-triggers-telegram-step-action')).toBeNull();
   expect(find('bot-settings-triggers-telegram-answers')).toBeNull();
-  // Back on the controlled computer, from an older computer.
   linked = studio;
   answersTelegram = undefined;
   await act(async () => window.dispatchEvent(new Event('focus')));
-  // The older computer said nothing about the switch.
   expect(
     find('bot-settings-triggers-telegram-answers')?.getAttribute(
       'aria-checked',
@@ -1144,9 +1190,6 @@ it("shows a Bot's Telegram tab read-only against the controlled computer (CAN-10
   ).toBe('Update the app on your computer to see this here.');
 });
 
-// CAN-10646: the default Bot's web settings show its triggers and schedules
-// read only, in Triggers with its Slack settings, as a custom Bot's do; it
-// has no Telegram switch, so no Telegram tab and no Telegram link read.
 it("shows the default Bot's triggers and schedules read-only in its web settings, with no Telegram (CAN-10646)", async () => {
   const settingsReads: string[] = [];
   const host = {
@@ -1205,7 +1248,6 @@ it("shows the default Bot's triggers and schedules read-only in its web settings
       ),
     );
   };
-  // Bots off on the web or the computer: no Triggers tab, as before.
   await render(false);
   expect(find('remote-control-app-advisor-settings-tab-triggers')).toBeNull();
   expect(asked).toEqual([]);
@@ -1230,7 +1272,6 @@ type LoadedRemoteSettings = NonNullable<
   Awaited<ReturnType<OrchestratorRemoteSettingsSource['onLoad']>>
 >;
 
-/** The Orchestrator's settings as a paired computer answers them. */
 function loadedRemoteSettings(
   signal: AbortSignal,
   save: LoadedRemoteSettings['save'],
@@ -1273,8 +1314,6 @@ function loadedRemoteSettings(
 }
 
 test('OrchestratorRemoteSettingsModal shows refresh-first copy instead of retry after an unconfirmed daemon save (CAN-9910)', async () => {
-  // Host-relayed `core.runtime.outcomeUnknown` arrives as a DirectControlError
-  // carrying curated `operationFailure: { status: 'unavailable', retry: { kind: 'never' } }`.
   const hostUncertain = new DirectControlError({
     name: 'RpcRemoteError',
     message:
@@ -1346,8 +1385,6 @@ test('OrchestratorRemoteSettingsModal shows refresh-first copy instead of retry 
     settingsActionErrorCopy(retryableOutage, { action: 'save settings' }),
   ).toBe("Couldn't save settings. Try again.");
 
-  // A stable-restored local IPC carrier keeps curated operationFailure so
-  // settingsActionErrorCopy still returns refresh-first copy.
   const localIpcCarrier = new IpcAppErrorRejection(
     'Error: The change may have completed. Reload to check before you save again.',
     undefined,
@@ -1375,8 +1412,6 @@ test('OrchestratorRemoteSettingsModal shows refresh-first copy instead of retry 
     settingsActionErrorCopy(restoredLocalIpc, { action: 'save settings' }),
   ).toBe(SETTINGS_UNCERTAIN_ERROR_COPY);
 
-  // Untrusted errors with throwing name/status accessors do not crash copy
-  // classification.
   const hostileError = new Error('boom');
   Object.defineProperty(hostileError, 'name', {
     get(): string {
@@ -1387,7 +1422,6 @@ test('OrchestratorRemoteSettingsModal shows refresh-first copy instead of retry 
     settingsActionErrorCopy(hostileError, { action: 'save settings' }),
   ).toBe("Couldn't save settings. Try again.");
 
-  // Uncertain outcome still wins over a stale browser offline guess.
   const onlineDesc = Object.getOwnPropertyDescriptor(
     window.navigator,
     'onLine',
@@ -1408,7 +1442,6 @@ test('OrchestratorRemoteSettingsModal shows refresh-first copy instead of retry 
     }
   }
 
-  // Exercise the real rendered OrchestratorRemoteSettingsModal save flow.
   const abort = new AbortController();
   const save = jest.fn().mockRejectedValue(hostUncertain);
   await act(async () => {
@@ -1463,94 +1496,76 @@ test('OrchestratorRemoteSettingsModal shows refresh-first copy instead of retry 
   );
 });
 
-it("shows a custom Bot's setup in its empty Primary chat, as read and without pencils (CAN-10615)", async () => {
-  const triggersReply: BotTriggersRead = {
+it("shows a Bot's mode read only in its settings, and hides it where the computer has Bot modes off", async () => {
+  let reply: BotModeRead | null = {
     status: 'ok',
-    triggers: {
-      linear: null,
-      github: {
-        events: { ci_failed: true, pr_merged: false, review_requested: false },
-      },
-      webhook: null,
+    botMode: {
+      mode: 'asks-first',
+      source: 'bot',
+      cappedByOrg: true,
+      org: { name: 'Acme', known: true },
     },
-    answersTelegram: true,
   };
-  const schedulesReply: BotSchedulesRead = {
+  const asked: string[] = [];
+  const read = (botId: string): Promise<BotModeRead | null> => {
+    asked.push(botId);
+    return Promise.resolve(reply);
+  };
+  const shown = (): Element | null =>
+    document.body.querySelector('[data-testid="bot-mode-setting"]');
+  const show = async (key: string): Promise<void> => {
+    act(() =>
+      root.render(
+        <ReadOnlyBotSettingsDialog
+          key={key}
+          snapshot={{ status: 'ready', bots: [bot], writable: false }}
+          botId={bot.botId}
+          projects={[]}
+          mode={
+            <WebBotModeSetting read={read} botId={bot.botId} layout="field" />
+          }
+          onClose={jest.fn()}
+        />,
+      ),
+    );
+    await settle();
+  };
+  await show('ok');
+  expect(asked).toEqual([bot.botId]);
+  expect(shown()?.textContent).toContain('Asks first');
+  expect(shown()?.textContent).toContain('limited by Acme');
+  expect(shown()?.textContent).toContain('Change it in the app');
+  expect(shown()?.querySelector('input, button, [role="radio"]')).toBeNull();
+  for (const hidden of [
+    { status: 'off' },
+    { status: 'unsupported' },
+  ] as const) {
+    reply = hidden;
+    await show(hidden.status);
+    expect(shown()).toBeNull();
+  }
+  for (const failed of [null, { status: 'unreadable' }] as const) {
+    reply = failed;
+    await show(`failed-${failed?.status ?? 'offline'}`);
+    expect(shown()?.textContent).toContain('Couldn’t load this Bot’s mode.');
+    expect(shown()?.textContent).not.toContain('Decides small things');
+  }
+  reply = {
     status: 'ok',
-    timeZone: 'Asia/Tokyo',
-    rows: [
-      {
-        id: 'routine-1',
-        name: 'Morning summary',
-        kind: 'chat',
-        schedule: { kind: 'cron', expression: '0 9 * * 1-5' },
-        status: { kind: 'on' },
-        local: true,
-        switchable: true,
-      },
-      {
-        id: 'routine-2',
-        name: 'Held',
-        kind: 'chat',
-        schedule: { kind: 'cron', expression: '0 18 * * *' },
-        status: { kind: 'held', hold: 'bot-template' },
-        local: true,
-        switchable: true,
-      },
-    ],
+    botMode: {
+      mode: 'autopilot',
+      source: 'personal-default',
+      cappedByOrg: false,
+      org: null,
+    },
   };
-  const described = BotRecordSchema.parse({
-    ...bot,
-    description: 'Fixes red CI.',
-    pins: [{ projectId: 'p-1', pinnedAt: '2026-11-01T00:00:00.000Z' }],
-  });
-  act(() =>
-    root.render(
-      <WebBotEmptyState
-        bot={described}
-        pinNames={['canopy']}
-        triggersRead={async () => triggersReply}
-        schedulesRead={async () => schedulesReply}
-      />,
-    ),
+  const retry = document.body.querySelector<HTMLButtonElement>(
+    '[data-testid="bot-mode-retry"]',
   );
+  act(() => retry?.click());
   await settle();
-  const tile = (id: string): string =>
-    container.querySelector(`[data-testid="bot-empty-tile-${id}"]`)
-      ?.textContent ?? '';
-  // The job shows once, under the name, not as a tile (CAN-10885).
-  expect(
-    container.querySelector('[data-testid="bot-empty-job"]')?.textContent,
-  ).toBe('Fixes red CI.');
-  expect(
-    container.querySelector('[data-testid="bot-empty-tile-job"]'),
-  ).toBeNull();
-  // Only what is on, one line each, named as the Triggers tab names it:
-  // the held routine and PR merged don't start the Bot (CAN-10650).
-  const startsLines = [
-    ...container.querySelectorAll(
-      '[data-testid="bot-empty-tile-starts"] [data-testid="bot-starts-when-list"] li',
-    ),
-  ].map((line) => line.textContent);
-  expect(startsLines).toHaveLength(4);
-  expect(startsLines[0]).toBe('You message me');
-  expect(startsLines[1]).not.toBe('0 9 * * 1-5');
-  expect(startsLines.slice(2)).toEqual([
-    'CI failed',
-    'Answer Telegram messages',
-  ]);
-  expect(tile('starts')).not.toContain('PR merged');
-  expect(tile('starts')).not.toContain('18:00');
-  expect(tile('works-in')).toContain('canopy');
-  // Telegram is a Starts when line, not a tile of its own.
-  expect(
-    container.querySelector('[data-testid="bot-empty-tile-answers-on"]'),
-  ).toBeNull();
-  // The Portal can't change a Bot: no pencils, no Mode.
-  expect(container.querySelector('[data-testid$="-change"]')).toBeNull();
-  expect(
-    container.querySelector('[data-testid="bot-empty-tile-mode"]'),
-  ).toBeNull();
+  expect(shown()?.textContent).toContain('Autopilot');
+  expect(shown()?.textContent).toContain('your default');
 });
 
 it("opens a Bot's settings where its job is edited from the pencil after it (CAN-10885)", () => {
@@ -1563,10 +1578,6 @@ it("opens a Bot's settings where its job is edited from the pencil after it (CAN
           name="CI fixer"
           isDefault={isDefault}
           description={description}
-          pinCount={0}
-          pinNames={[]}
-          startsWhen={NOTHING_STARTS_BOT}
-          triggersTab
           onEdit={(tab): void => {
             opened.push(tab);
           }}
@@ -1577,12 +1588,15 @@ it("opens a Bot's settings where its job is edited from the pencil after it (CAN
     const pencil = container.querySelector<HTMLButtonElement>(
       '[data-testid="bot-empty-job-change"]',
     );
+    expect(
+      container.querySelector('[data-testid="bot-empty-tile-starts"]'),
+    ).toBeNull();
+    expect(
+      container.querySelector('[data-testid="bot-empty-tile-works-in"]'),
+    ).toBeNull();
     expect(pencil?.getAttribute('aria-label')).toBe(BOT_EMPTY_STATE_COPY.edit);
     act(() => pencil?.click());
   };
-  // A Bot's description is on General, so its pencil opens it, also when
-  // the Bot isn't described yet; the Orchestrator's job is shaped by its
-  // Instructions.
   show(false, 'Fixes red CI.');
   show(false, null);
   expect(

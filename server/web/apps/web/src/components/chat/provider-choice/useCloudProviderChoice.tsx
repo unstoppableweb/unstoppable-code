@@ -44,69 +44,29 @@ import type { ModelCatalog } from '@canopy/protocol/models';
 import { DOWNLOAD_URL } from '@/lib/marketing-links';
 import { useWebOwnSources, type OwnSourceModel } from './web-own-sources';
 
-/**
- * The web's provider choice for a cloud recovery notice (CAN-6860). The
- * credits row runs the notice's inline checkout. Subscription rows need the
- * desktop app (`subscriptionProviders` is unset on every web client). With
- * the `providerApiKeys` capability and a host that can move the chat
- * (`onUseModel`), the Claude and ChatGPT rows are the person's own keys
- * instead, and their AI gateway joins once its models are listed
- * (CAN-7502). A cloud chat never changes harness, so a key for the other
- * harness is unavailable to a chat that has run.
- */
 export interface CloudProviderChoiceInput {
   readonly condition: CreditsPromptCondition;
   readonly viewer: CreditsPromptViewer;
   readonly owner: CreditsPromptOwner;
   readonly billingEnabled: boolean;
-  /**
-   * The shared purchase action's mode for the work owner's wallet, as
-   * `CreditsNotice` reads it (`null` while the host checks), so the credits
-   * row offers Buy only when a purchase can start.
-   */
   readonly purchaseMode: CreditsPurchaseMode | null;
-  /** The credits row's buy (or a guest's sign-in to buy). */
   readonly onBuy: () => void;
   readonly onSignInToBuy: () => void;
-  /**
-   * The chat's model label, when the notice can reach it, so rows read
-   * "Stays on {model}". Without it they read "Stays on your current model".
-   * Web dispatches nothing from it.
-   */
   readonly modelLabel?: string;
-  /** The model catalog, for own-source rows' models. */
   readonly catalog?: ModelCatalog;
-  /**
-   * The chat's model id, when the host has it, and its harness once it has
-   * run. Without the id, `modelLabel` finds a key's twin.
-   */
   readonly chatModel?: { readonly id?: string; readonly harness?: string };
-  /**
-   * Moves the work onto an own source's model and sends it again. Without
-   * it, own sources get no rows: nothing here could use them.
-   */
   readonly onUseModel?: (model: OwnSourceModel) => void;
-  /** A key was saved or removed: refetch the catalog. */
   readonly onKeyConnected?: () => void;
 }
 
 export interface CloudProviderChoice {
   readonly choices: ProviderChoices;
-  /**
-   * At least one row other than credits can be used: its outcome keeps or
-   * switches the chat's model. Only then is the provider list worth
-   * offering; without it the notice offers its own purchase. False on every
-   * web client today, whose subscription rows need the desktop app
-   * (`subscriptionProviders` unset).
-   */
   readonly available: boolean;
   readonly notice: (testId: string) => CreditsNoticeProviderChoice;
   readonly dialog: JSX.Element;
-  /** The AI gateway setup a gateway row's Set up opens, for the host to mount. */
   readonly gatewayDialog: ReactNode;
 }
 
-/** The credits row's purchase owner, from a cloud notice's owner. */
 export function cloudPromptOwner(
   owner: CreditsNoticeOwner,
 ): CreditsPromptOwner {
@@ -147,9 +107,6 @@ export function useCloudProviderChoice({
   onKeyConnected,
 }: CloudProviderChoiceInput): CloudProviderChoice {
   const client = useOptionalCanopyClient();
-  // The credits row keeps the brand app name.
-  // Every mount sits under the root BrandProvider; the fallback only keeps
-  // the row named outside it.
   const brand = useBrandOptional();
   const appName = brand?.displayName ?? 'Credits';
   const presentation = useMemo<ProviderChoicePresentations>(
@@ -157,11 +114,9 @@ export function useCloudProviderChoice({
       ...SUBSCRIPTION_PRESENTATION,
       credits: {
         name: appName,
-        // The brand mark, as the desktop row shows it; none outside a brand.
         ...(brand !== null
           ? { icon: <BrandLogo brand={brand} size={16} aria-hidden /> }
           : {}),
-        // A cloud recovery notice's balance is always empty.
         description: CREDITS_ROW_EMPTY_DESCRIPTION,
       },
     }),
@@ -174,9 +129,6 @@ export function useCloudProviderChoice({
 
   const label = modelLabel?.trim();
   const chatModelId = chatModel?.id;
-  // The chat's catalog row when known, so a key's twin is found and its
-  // route dispatched. Otherwise a label with a display-only id names the
-  // model for the rows.
   const target = useMemo(() => {
     const option =
       chatModelId === undefined
@@ -199,7 +151,6 @@ export function useCloudProviderChoice({
     target,
     ...(chatModel?.harness !== undefined ? { harness: chatModel.harness } : {}),
     ...(onKeyConnected !== undefined ? { onKeyConnected } : {}),
-    // Without a way to move the chat, own rows aren't shown: read nothing.
     active: onUseModel !== undefined,
   });
   const ownRows = own.enabled && onUseModel !== undefined;
@@ -214,7 +165,6 @@ export function useCloudProviderChoice({
       }),
     );
     return resolveProviderChoices({
-      // A cloud chat out of credits bills credits now.
       current: 'credits',
       condition,
       target,
@@ -227,7 +177,6 @@ export function useCloudProviderChoice({
           billingEnabled,
           viewer,
           owner,
-          // A guest's sign-in needs no wallet; anyone else needs a mode.
           purchaseMode:
             viewer === 'guest' ? 'inline' : (purchaseMode ?? 'unavailable'),
           pending: false,
@@ -295,8 +244,6 @@ export function useCloudProviderChoice({
           action="set-up"
           recommended={recommended}
           onClick={(): void => {
-            // The setup dialog takes over from the list, and the list
-            // comes back when it closes.
             close();
             own.openGatewaySetup(() => setOpen(true));
           }}
@@ -319,7 +266,6 @@ export function useCloudProviderChoice({
             action="buy"
             recommended={recommended}
             onClick={(): void => {
-              // The provider dialog closes before the checkout sheet opens.
               close();
               onBuy();
             }}
@@ -348,8 +294,6 @@ export function useCloudProviderChoice({
     notice: (testId: string): CreditsNoticeProviderChoice => ({
       primary: choices.primary,
       providerName: own.continueName(choices.recommended),
-      // "Continue with …" uses the one ready own source; anything else
-      // opens the list.
       onContinue: (): void => {
         if (recommendedRow?.action === 'use') chooseOwnSource(recommendedRow);
         else openDialog();

@@ -10,14 +10,6 @@ import {
 
 export type { MemberProfilePageData };
 
-/**
- * Loader for `/organization/[orgId]/members/[userId]`. Mirrors `loadTeamPageData`:
- * validates both UUIDs and the session, then reads the profile through
- * `readMemberProfilePageData`, which the hosted settings endpoint shares.
- * Every gate (bad UUID, unauthed, non-member viewer, unknown subject)
- * resolves to `notFound()` so the page is invisible rather than leaking who
- * exists.
- */
 export async function loadMemberProfilePageData(
   orgId: string,
   userId: string,

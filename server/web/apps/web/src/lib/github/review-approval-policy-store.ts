@@ -1,10 +1,3 @@
-// ---------------------------------------------------------------------------
-// Code review approval policy reads: the person's review connection and the
-// effective policy for a decision. Kept apart from the policy service, which
-// loads the repository picker and the account graph, so the review publisher
-// (and the cloud run modules that import it) never load them.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   DEFAULT_REVIEW_APPROVAL_POLICY,
@@ -15,10 +8,6 @@ import { z } from 'zod';
 import { prisma } from '@/lib/prisma';
 import { isUsableReviewTarget } from './review-installations';
 
-/**
- * The person's GitHub connection and their usable installation target on
- * their own GitHub account (USER account whose id is the connection's).
- */
 export async function loadPersonalReviewConnection(userId: number): Promise<{
   githubAccountId: string;
   githubLogin: string | null;
@@ -98,11 +87,6 @@ export function policyFromRow(row: PolicyRow): ReviewApprovalPolicy {
   };
 }
 
-/**
- * The stored policy when it is bound to `bound`, otherwise the default. With
- * no current account (`bound === null`) the stored policy is shown as saved:
- * nothing can be approved without a connection anyway.
- */
 export function effectivePolicy(
   row: PolicyRow | null,
   bound: string | null,
@@ -123,10 +107,6 @@ export function loadPolicyRow(
   });
 }
 
-/**
- * The policy a review decision uses: the stored one only while it is bound to
- * the GitHub account the decision runs under, otherwise the default (off).
- */
 export async function loadEffectiveReviewApprovalPolicy(
   where: { organizationId: number } | { userId: number },
   bound: string,

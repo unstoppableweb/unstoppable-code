@@ -8,12 +8,6 @@ import {
 
 export const dynamic = 'force-dynamic';
 
-/**
- * Desktop Connect Slack, step one (CAN-7606): checks this computer belongs
- * to the account and would be admitted, before the desktop changes any
- * setting, and returns the hosted root relay device id it arms its
- * prompt-free pairing expectation with. Authenticated by the desktop's key.
- */
 export const POST = v1Route(
   'slack/link/desktop-connect/prepare',
   async (request: Request): Promise<Response> => {

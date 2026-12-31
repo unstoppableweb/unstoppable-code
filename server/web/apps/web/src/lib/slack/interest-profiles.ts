@@ -1,21 +1,3 @@
-// ---------------------------------------------------------------------------
-// Linked people's Slack interest profiles (CAN-9803), in
-// `channel_interest_profiles`: the derived terms each person's computer says
-// they work on, stored by `core.slack.interestProfile.put` and read by the
-// events endpoint's topic prefilter.
-//
-// - One row per account, the terms an envelope-encrypted JSON list whose
-//   additional data binds it to the channel and the account, so a row's
-//   ciphertext can't be replayed under another account.
-// - A row counts until `expires_at`, three days after the last put; the
-//   Slack event sweep deletes it after that. An empty put deletes it at once.
-// - Only an account with an active Slack link stores a profile.
-// - The prefilter reads the unexpired profiles of the people linked through
-//   the install itself: one read of their versions, on the links' channel
-//   and realm index, then the rows that changed since this process last
-//   decrypted them. Terms are never logged.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { z } from 'zod';
 import { Prisma } from '../../../generated/client';
@@ -41,7 +23,6 @@ import {
   slackRealm,
 } from './channel-tables/keys';
 
-/** The most linked people one team's prefilter reads. */
 export const SLACK_INTEREST_PROFILES_PER_TEAM_MAX = 500;
 
 const StoredTermsSchema = z.array(SlackInterestTermSchema);
@@ -52,7 +33,6 @@ function termsAadOf(userId: number): string {
   );
 }
 
-/** The terms a put stores: whole, deduplicated by text and kind. */
 function storedTermsOf(
   terms: readonly SlackInterestTerm[],
 ): readonly SlackInterestTerm[] {
@@ -75,10 +55,6 @@ export type SlackInterestProfilePutOutcome =
     }
   | { readonly kind: 'not_linked' };
 
-/**
- * Replaces the account's profile with `terms`, or deletes it when there are
- * none. A nonempty profile needs an active Slack link.
- */
 export async function putSlackInterestProfile(
   userId: number,
   terms: readonly SlackInterestTerm[],
@@ -116,20 +92,12 @@ export async function putSlackInterestProfile(
   return { kind: 'stored', stored: kept.length, expiresAt };
 }
 
-/** One linked person's unexpired profile, ready to match. */
 export interface SlackInterestProfileForMatch {
-  /** Their Slack user id in the install's team. */
   readonly slackUserId: string;
   readonly terms: readonly PreparedInterestTerm[];
 }
 
-/** What a team's prefilter reads. */
 export interface SlackInterestProfileReader {
-  /**
-   * The unexpired profiles of the people with an active link authorized
-   * through the install (`teamId` and the app) in its own team, never `exceptSlackUserId`'s, at most
-   * {@link SLACK_INTEREST_PROFILES_PER_TEAM_MAX}.
-   */
   linkedProfiles(input: {
     readonly teamId: string;
     readonly appId: string;
@@ -147,24 +115,12 @@ const VersionRowsSchema = z.array(
 
 const log = loggerFor('slack/interest-profiles');
 
-/** The most decrypted profiles one process keeps. */
 const SLACK_INTEREST_PROFILE_CACHE_MAX = 2_000;
 
-/**
- * The most decrypted terms one process keeps, across profiles: one team at
- * the read cap (500 full profiles of 300) fits, so its posts never thrash,
- * and the whole cache stays within a few tens of MB.
- */
 const SLACK_INTEREST_PROFILE_CACHE_TERMS_MAX = 160_000;
 
-/** Terms held in `decrypted`, kept in step with it. */
 let decryptedTerms = 0;
 
-/**
- * Decrypted profiles by account, while their row is unchanged; null for a
- * row that can't be read, so it isn't decrypted again on every post. In
- * read order, least recent first, and bounded.
- */
 const decrypted = new Map<
   number,
   {
@@ -188,17 +144,10 @@ function decryptTerms(
   }
 }
 
-/**
- * How long a team read with no profile at all is trusted, so the posts of a
- * team nobody shares a profile in cost no query. A profile stored meanwhile
- * is matched once it runs out.
- */
 const SLACK_INTEREST_EMPTY_TEAM_TTL_MS = 60_000;
 
-/** The most teams with no profile one process remembers. */
 const SLACK_INTEREST_EMPTY_TEAMS_MAX = 10_000;
 
-/** Teams read with no profile, by app and team, until when; oldest first. */
 const emptyTeams = new Map<string, number>();
 
 export const CHANNEL_SLACK_INTEREST_PROFILE_READER: SlackInterestProfileReader =
@@ -227,8 +176,6 @@ export const CHANNEL_SLACK_INTEREST_PROFILE_READER: SlackInterestProfileReader =
            LIMIT ${SLACK_INTEREST_PROFILES_PER_TEAM_MAX}
         `),
       );
-      // The sender is left out here, not in the read, so an empty read means
-      // the team has no profile at all.
       if (rows.length === 0) {
         emptyTeams.set(teamKey, Date.now() + SLACK_INTEREST_EMPTY_TEAM_TTL_MS);
         for (const key of emptyTeams.keys()) {
@@ -274,21 +221,15 @@ export const CHANNEL_SLACK_INTEREST_PROFILE_READER: SlackInterestProfileReader =
           continue;
         profiles.push({ slackUserId: identity.slackUserId, terms });
       }
-      // Counts only: the read stops at the cap, the most recently refreshed
-      // profiles first, so those not refreshed for longest wait their turn.
       if (rows.length >= SLACK_INTEREST_PROFILES_PER_TEAM_MAX) {
         log.warn('slack.topic.profiles_capped', { profiles: rows.length });
       }
-      // Least recently read first: the rows just read move to the end, and
-      // the oldest go past the bound.
       for (const row of rows) {
         const entry = decrypted.get(row.userId);
         if (entry === undefined) continue;
         decrypted.delete(row.userId);
         decrypted.set(row.userId, entry);
       }
-      // Bounded by profiles and by terms: a team of full profiles evicts by
-      // size long before the profile count.
       for (const [userId, entry] of decrypted) {
         if (
           decrypted.size <= SLACK_INTEREST_PROFILE_CACHE_MAX &&
@@ -302,7 +243,6 @@ export const CHANNEL_SLACK_INTEREST_PROFILE_READER: SlackInterestProfileReader =
     },
   };
 
-/** Deletes up to `batch` expired profiles; answers how many. */
 export async function deleteExpiredSlackInterestProfiles(
   batch: number,
 ): Promise<number> {

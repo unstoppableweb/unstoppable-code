@@ -174,7 +174,6 @@ function safeReadFailure(error: unknown, project: boolean): ToolError {
   }
 }
 
-/** Shared managed model-listing behavior for the legacy and unified tools. */
 export async function runCloudModelList(
   input: CloudModelListInput,
   context: ServerAuthorizedToolContext,
@@ -182,8 +181,6 @@ export async function runCloudModelList(
   const isProjectRead = input.projectId !== undefined;
   try {
     let verifiedOwner: VerifiedWorkOwner | undefined;
-    // The AI gateway follows the verified owner, Personal included; the model
-    // policy owner stays unset for Personal, as before (CAN-5811).
     let workOwner: VerifiedWorkOwner | undefined;
     if (input.projectId !== undefined) {
       const project = await resolveCloudProject(context, {
@@ -231,7 +228,6 @@ export async function runCloudModelList(
         ? undefined
         : await resolvePolicyOwner(featureIdentity, verifiedOwner);
     const modelLibraryAccess = createModelLibraryAccessResolver(
-      // Cloud MCP connections are signed-in account connections, not guest sessions.
       { id: context.user.id, isGuest: false },
       () => isModelLibraryRequiresPurchaseForBrowserUser(featureIdentity),
     );

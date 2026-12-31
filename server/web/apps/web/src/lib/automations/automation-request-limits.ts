@@ -1,10 +1,3 @@
-/**
- * Whole-request byte ceiling for automation route bodies, enforced before
- * JSON parsing so envelope padding cannot amplify buffering beyond the
- * document-level `MAX_SHARED_AUTOMATION_BYTES` cap (2x allowance for the
- * envelope fields). Kept free of service imports so route tests exercising
- * the limit run the real implementation while the service module is mocked.
- */
 export const MAX_AUTOMATION_REQUEST_BYTES = 512 * 1024;
 
 export async function readBoundedAutomationRequestText(
@@ -27,8 +20,6 @@ export async function readBoundedAutomationRequestText(
   ) {
     return oversized();
   }
-  // Stream the body and stop at the cap: a chunked / lengthless request must
-  // not buffer past the ceiling before the check (request.text() would).
   const body = request.body;
   if (!body) {
     return { ok: true, text: '' };

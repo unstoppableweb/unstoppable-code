@@ -5,11 +5,6 @@ import type {
   RemoteControlPlanDetail,
 } from '@canopy/protocol/remote-control/shell';
 
-/**
- * Results of a computer's file, directory and plan reads. A failure carries
- * an HTTP-style status the remote tools map to a typed tool error.
- */
-
 export type RemoteControlFilePreviewReadResult =
   | { readonly ok: true; readonly preview: RemoteControlFilePreview }
   | {

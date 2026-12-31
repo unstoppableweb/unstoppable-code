@@ -3,7 +3,6 @@
 import { useRef, type JSX, type ReactNode } from 'react';
 import { useEffect } from 'react';
 
-/** Give each step an equal share of the grid's travel past the reading line. */
 export function FrontierInteractions({
   children,
   className,
@@ -44,7 +43,6 @@ export function FrontierInteractions({
       if (frame === null)
         frame = window.requestAnimationFrame(updateReadingStep);
     };
-    // Two layout reads per scroll frame, no React renders or idle animation loop.
     window.addEventListener('scroll', schedule, { passive: true });
     window.addEventListener('resize', schedule, { passive: true });
     const observer =

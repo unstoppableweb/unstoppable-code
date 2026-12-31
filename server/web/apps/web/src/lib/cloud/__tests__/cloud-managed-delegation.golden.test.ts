@@ -1,156 +1,222 @@
-// Cloud managed delegation service (CAN-6301; cloud delegation contract 04,
-// sections 4 and 8.1): what the core.managedDelegation web core operations
-// and the agent tools reach. Core's snapshot projects onto the shared one;
-// a delegation is read under the Core session that created it; a delegate
-// without a settled result reads as result null; stopAll stops only live
-// direct delegates; a retired chat's delegates stop, and none of a chat that
-// isn't archived; a delegate's bundle keeps only the agent-actions server
-// when it is read-only and carries the delegate's guidance; a model the
-// owner's picker doesn't offer, or a locked one, is refused before Core; an
-// interrupt Core left uncertain isn't offered as a retry; a waiting run says
-// whether it waits on the tree or for a machine slot; and a user's Stop all
-// fences the chat's new runs, round after round, until none is live (CAN-6492).
-// A delegate's model is named as the owner's catalog names it, never by its
-// Core definition id alone, and a name that can't be read keeps the id
-// (CAN-6786). A model named by its label, gateway id or a provider alias of
-// it runs on its own Core definition, and a name no model or two models
-// answer to keeps the refusal (CAN-6795). Every create sends the owner's
-// account delegation limits, or the defaults (5 at once, 3 levels) when the
-// owner never chose, and none when they can't be read (CAN-7571). Core, Prisma,
-// the bundle store and the model catalog are faked at their boundaries.
-const mockTx = {
-  $queryRaw: jest.fn(),
-  cloudChat: { update: jest.fn(), findUnique: jest.fn() },
+import type { CoreDelegationSnapshot } from '@/lib/agentic-core/core-delegations';
+
+type Row = Record<string, unknown>;
+interface Delegate extends CoreDelegationSnapshot {
+  readonly account: string;
+  readonly session: string;
+  stuck?: boolean;
+}
+interface World {
+  rows: Row[];
+  delegates: Delegate[];
+  settings: Row | Error | null;
+  databaseDown: boolean;
+  coreError: Error | null;
+  result: Row | Error;
+  definitions: { id: string; name: string }[] | Error;
+  bundle: unknown;
+  created: Row[];
+  afterStop: () => void;
+  duringStop: () => Promise<void>;
+  outcomes: Map<string, unknown>;
+}
+const mockWorld: World = {
+  rows: [],
+  delegates: [],
+  settings: null,
+  databaseDown: false,
+  coreError: null,
+  result: {},
+  definitions: [],
+  bundle: null,
+  created: [],
+  afterStop: () => undefined,
+  duringStop: async () => undefined,
+  outcomes: new Map(),
 };
+
+const isRow = (value: unknown): value is Row =>
+  typeof value === 'object' && value !== null && !(value instanceof Date);
+const matches = (row: unknown, where: Row): boolean =>
+  isRow(row) &&
+  Object.entries(where).every(([key, want]) => {
+    const value = row[key] ?? null;
+    if (key === 'OR')
+      return Array.isArray(want) && want.some((other) => matches(row, other));
+    if (want instanceof Date)
+      return value instanceof Date && value.getTime() === want.getTime();
+    if (!isRow(want)) return value === want;
+    if ('in' in want) return Array.isArray(want.in) && want.in.includes(value);
+    if ('not' in want) return value !== want.not;
+    if ('gt' in want)
+      return (
+        value instanceof Date && want.gt instanceof Date && value > want.gt
+      );
+    return matches(value, want);
+  });
+const table = (where: Row): Row[] => {
+  if (mockWorld.databaseDown) throw new Error('db down');
+  return mockWorld.rows.filter((row) => matches(row, where));
+};
+const first = async ({ where }: { where: Row }) => table(where)[0] ?? null;
+const change = async ({ where, data }: { where: Row; data: Row }) =>
+  table(where).forEach((row) => Object.assign(row, data));
 const mockPrisma = {
   cloudChat: {
-    findFirst: jest.fn(),
-    findUnique: jest.fn(),
-    findMany: jest.fn(),
-    updateMany: jest.fn(),
-    count: jest.fn(),
+    findFirst: first,
+    findUnique: first,
+    findMany: async ({ where }: { where: Row }) => table(where),
+    count: async ({ where }: { where: Row }) => table(where).length,
+    update: change,
+    updateMany: change,
   },
-  user: { findUnique: jest.fn() },
-  $transaction: jest.fn(),
+  user: {
+    findUnique: async () => {
+      if (mockWorld.settings instanceof Error) throw mockWorld.settings;
+      return mockWorld.settings;
+    },
+  },
+  $queryRaw: async () => [],
+  $transaction: async (run: (tx: unknown) => unknown) => run(mockPrisma),
 };
 jest.mock('@/lib/prisma', () => ({
   get prisma() {
     return mockPrisma;
   },
 }));
-const mockCore = {
-  getAgentDelegation: jest.fn(),
-  listAgentDelegations: jest.fn(),
-  stopAgentDelegation: jest.fn(),
-  readAgentDelegationResult: jest.fn(),
-  messageAgentDelegation: jest.fn(),
-  interruptAgentDelegation: jest.fn(),
-  requestAgentDelegationSteering: jest.fn(),
-  listAccountModelDefinitions: jest.fn(),
+
+const under = (caller: string, session: string | undefined): boolean =>
+  session !== undefined &&
+  (session === caller ||
+    under(
+      caller,
+      mockWorld.delegates.find((one) => one.agentSessionId === session)
+        ?.session,
+    ));
+const seenBy = (account: string, caller: string): Delegate[] => {
+  if (mockWorld.coreError !== null) throw mockWorld.coreError;
+  return mockWorld.delegates.filter(
+    (one) => one.account === account && under(caller, one.session),
+  );
 };
-jest.mock('@/lib/agentic-core/core-facade', () => {
-  const actual = jest.requireActual('@/lib/agentic-core/core-facade');
-  return { ...actual, getCoreFacade: () => mockCore };
-});
-// Core's shared model definitions, as the picker's cached snapshot reads them.
-const mockDefinitions = jest.fn();
-jest.mock('@/lib/agentic-core/core-model-definition-snapshot', () => ({
-  loadCoreModelDefinitionSnapshot: () => mockDefinitions(),
+const find = (account: string, caller: string, id: string): Delegate => {
+  const found = seenBy(account, caller).find((one) => one.delegationId === id);
+  if (found === undefined)
+    throw new CoreApiError(404, 'Not found', 'DELEGATION_NOT_FOUND');
+  return found;
+};
+const mockCore = {
+  getAgentDelegation: async (account: string, caller: string, id: string) =>
+    find(account, caller, id),
+  listAgentDelegations: async (
+    account: string,
+    caller: string,
+    { cursor }: { cursor?: string },
+  ) => {
+    const all = seenBy(account, caller);
+    const open = all
+      .slice(all.findIndex((one) => one.delegationId === cursor) + 1)
+      .filter((one) => one.state === 'active');
+    return {
+      items: open.slice(0, 2),
+      nextCursor: open.length > 2 ? open[1].delegationId : null,
+    };
+  },
+  stopAgentDelegation: async (account: string, caller: string, id: string) => {
+    const target = find(account, caller, id);
+    await mockWorld.duringStop();
+    if (target.stuck !== true)
+      for (const one of mockWorld.delegates)
+        if (one === target || under(target.agentSessionId, one.session))
+          one.state = 'closed';
+    mockWorld.afterStop();
+    return { accepted: true };
+  },
+  readAgentDelegationResult: async () => {
+    if (mockWorld.result instanceof Error) throw mockWorld.result;
+    return mockWorld.result;
+  },
+  interruptAgentDelegation: async (
+    account: string,
+    caller: string,
+    id: string,
+  ) => find(account, caller, id),
+  messageAgentDelegation: async (account: string, caller: string, id: string) =>
+    find(account, caller, id),
+  listAccountModelDefinitions: async () => [
+    { id: 'def-gw', name: 'Acme Sonnet' },
+  ],
+};
+jest.mock('@/lib/agentic-core/core-facade', () => ({
+  ...jest.requireActual('@/lib/agentic-core/core-facade'),
+  getCoreFacade: () => mockCore,
 }));
-const mockCreate = jest.fn();
+jest.mock('@/lib/agentic-core/core-model-definition-snapshot', () => ({
+  loadCoreModelDefinitionSnapshot: async () => {
+    if (mockWorld.definitions instanceof Error) throw mockWorld.definitions;
+    return mockWorld.definitions;
+  },
+}));
+const mockStarted = (modelDefinitionId: unknown) => ({
+  ok: true,
+  childChatId: 'child',
+  snapshot: snap({ route: { ...ROUTE, modelDefinitionId } }),
+});
 jest.mock('../cloud-delegated-children', () => ({
   ...jest.requireActual('../cloud-delegated-children'),
-  createDelegatedChild: (input: unknown) => mockCreate(input),
+  createDelegatedChild: async ({ request }: { request: Row }) => {
+    mockWorld.created.push(request);
+    return mockStarted(request.modelDefinitionId);
+  },
 }));
-const mockBundle = jest.fn();
 jest.mock('@/lib/capabilities/capability-bundle-service', () => ({
-  getCapabilityBundleByDigest: (digest: string) => mockBundle(digest),
+  getCapabilityBundleByDigest: async () => ({ bundle: mockWorld.bundle }),
 }));
-const mockOwned = jest.fn();
-jest.mock('../cloud-service', () => ({
-  getOwnedChat: (userId: number, chatId: string) => mockOwned(userId, chatId),
-}));
+jest.mock('../cloud-service', () => ({}));
 jest.mock('../model-catalog', () => ({
-  loadCloudModelCatalogForUser: () =>
-    Promise.resolve({
-      models: [
-        { id: 'M1', label: 'M1', provider: null, harness: 'claude' },
-        // A gateway model its first use made a Core definition.
-        {
-          id: 'def-gw',
-          gatewayId: 'byog/acme/model',
-          label: 'Gateway',
-          provider: null,
-          harness: 'claude',
-        },
-        {
-          id: 'LOCKED',
-          label: 'L',
-          provider: null,
-          harness: 'claude',
-          libraryEligibility: 'locked',
-        },
-        // A curated model whose Core definition id isn't a name an agent
-        // would write (CAN-6795).
-        {
-          id: 'def-haiku',
-          gatewayId: 'anthropic/claude-haiku-4.5',
-          label: 'Claude Haiku 4.5',
-          provider: null,
-          harness: 'claude',
-        },
-        // Two models with one label: naming it is ambiguous.
-        { id: 'twin-a', label: 'Twin', provider: null, harness: 'claude' },
-        { id: 'twin-b', label: 'Twin', provider: null, harness: 'claude' },
-      ],
-      defaultModelId: 'M1',
-      defaultModelBlocked: false,
-      modelHarnesses: {},
-    }),
+  loadCloudModelCatalogForUser: async () => ({
+    models: [
+      { id: 'M1', label: 'M1' },
+      { id: 'def-gw', gatewayId: 'byog/acme/model', label: 'Gateway' },
+      { id: 'LOCKED', label: 'L', libraryEligibility: 'locked' },
+      {
+        id: 'def-haiku',
+        gatewayId: 'anthropic/claude-haiku-4.5',
+        label: 'Claude Haiku 4.5',
+      },
+      { id: 'twin-a', label: 'Twin' },
+      { id: 'twin-b', label: 'Twin' },
+    ].map((model) => ({ provider: null, harness: 'claude', ...model })),
+    defaultModelId: 'M1',
+  }),
 }));
-// Resolves a gateway id to its Core definition; any other id passes through.
-const mockResolveGateway = jest.fn<Promise<string> | undefined, [string]>();
 jest.mock('../cloud-gateway-models', () => ({
-  resolveCloudGatewaySelection: (_input: unknown, id: string) =>
-    mockResolveGateway(id) ?? Promise.resolve(id),
+  resolveCloudGatewaySelection: async (_owner: unknown, id: string) => {
+    if (id === 'def-gw') throw new Error('not a gateway selection');
+    return id === 'byog/acme/model' ? 'def-gw' : id;
+  },
 }));
 jest.mock('@/lib/model-policy/model-policy-service', () => ({
-  resolvePolicyOwner: () => Promise.resolve(undefined),
+  resolvePolicyOwner: async () => undefined,
 }));
 jest.mock('@/lib/feature-flags/cloud-managed-delegation', () => ({
-  isCloudManagedDelegationEnabledFor: () => Promise.resolve(true),
+  isCloudManagedDelegationEnabledFor: async () => true,
 }));
-// The chats a session's user owns, for the web core operations' parent
-// check (CAN-7245): chat id to its Core session.
-const mockOwnedChatSessions = new Map<string, string>();
 jest.mock('@/lib/web-core/chat', () => ({
   WEB_CORE_CHAT_HANDLERS: {},
-  chatInScope: (
+  chatInScope: async (
     session: { user: { id: number } },
     _scope: unknown,
     chatId: string,
-  ) => {
-    const sessionId = mockOwnedChatSessions.get(chatId);
-    if (sessionId === undefined)
-      return Promise.reject(new Error('The chat was not found.'));
-    return Promise.resolve({
-      chat: {
-        chatId,
-        accountId: 'acct',
-        coreAgentSessionId: sessionId,
-        catalogBrand: 'canopy',
-        workspaceOwnerOrganization: null,
-      },
-      actor: {
-        userId: session.user.id,
-        isOwner: true,
-        capabilities: ['VIEW', 'PROMPT'],
-      },
-    });
-  },
+  ) => ({
+    chat: chatOf(chatId),
+    actor: {
+      userId: session.user.id,
+      isOwner: true,
+      capabilities: ['VIEW', 'PROMPT'],
+    },
+  }),
 }));
-// Replays a stored outcome per key, as the web core's keyed store does.
-const mockStoredOutcomes = new Map<string, unknown>();
 jest.mock('@/lib/web-core/idempotency', () => ({
   withIdempotency: async (
     _session: unknown,
@@ -159,54 +225,47 @@ jest.mock('@/lib/web-core/idempotency', () => ({
     _params: unknown,
     run: () => Promise<unknown>,
   ) => {
-    if (mockStoredOutcomes.has(key)) return mockStoredOutcomes.get(key);
-    const outcome = await run();
-    mockStoredOutcomes.set(key, outcome);
-    return outcome;
+    const { outcomes } = mockWorld;
+    if (!outcomes.has(key)) outcomes.set(key, await run());
+    return outcomes.get(key);
   },
 }));
 
 import { agentActionInstructions } from '@canopy/agent-actions';
 import {
-  CORE_MANAGED_DELEGATION_INSTRUCTION_DEFINITIONS,
-  CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS,
-} from '@canopy/protocol/canopy-core';
-import {
   DELEGATE_OF_CHAT_A,
   DELEGATION_STOP_REFUSAL,
   FORGED_DELEGATION_STOP,
-  MISSING_DELEGATION_STOP,
 } from '@canopy/protocol/canopy-core/core/managedDelegation/testing';
-import { WEB_CORE_MANAGED_DELEGATION_OPERATIONS } from '@/lib/web-core/managed-delegation-operations';
 import type { CapabilityBundleV1 } from '@canopy/protocol/capability-bundle';
-import {
-  parseCoreDelegationSnapshot,
-  type CoreDelegationSnapshot,
-} from '@/lib/agentic-core/core-delegations';
-import { ownedChat } from '@/lib/agent-actions/__tests__/fixtures';
-import { outcome, webCoreTestSession } from '@/lib/web-core/__tests__/outcome';
-import { CoreApiError } from '@/lib/agentic-core/core-facade';
 import { bundleOffersManagedDelegation } from '@/lib/agent-actions/bundle-server';
+import { ownedChat } from '@/lib/agent-actions/__tests__/fixtures';
 import { delegationErrorOfOperation } from '@/lib/agent-actions/web-managed-delegation-port';
+import { CoreApiError } from '@/lib/agentic-core/core-facade';
+import { WEB_CORE_MANAGED_DELEGATION_OPERATIONS } from '@/lib/web-core/managed-delegation-operations';
+import { outcome, webCoreTestSession } from '@/lib/web-core/__tests__/outcome';
 import {
+  getManagedDelegation,
+  listManagedDelegations,
   messageManagedDelegation,
   projectDelegationSnapshot,
   readManagedDelegationOutput,
   spawnManagedDelegation,
-  stopAllManagedDelegations,
   stopAllManagedDelegationsUnderFence,
   stopDelegatesOfRetiredChat,
-  getManagedDelegation,
-  listManagedDelegations,
 } from '../cloud-managed-delegation';
 
-const D1 = '7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
-const snap = (
-  over: Partial<CoreDelegationSnapshot> = {},
-): CoreDelegationSnapshot => ({
-  delegationId: D1,
+const id = (n: number) => `7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c${10 + n}`;
+const ROUTE = {
+  modelDefinitionId: 'M1',
+  harness: null,
+  thinkingEffort: null,
+  fastMode: false,
+};
+const snap = (over: Row = {}): CoreDelegationSnapshot => ({
+  delegationId: id(1),
   clientKey: 'ck',
-  agentSessionId: 'child-sess',
+  agentSessionId: 'child',
   parentDelegationId: null,
   depth: 1,
   state: 'active',
@@ -216,239 +275,236 @@ const snap = (
   resultIndex: 1,
   status: 'running',
   approvalPending: false,
-  route: {
-    modelDefinitionId: 'M1',
-    harness: 'CLAUDE',
-    thinkingEffort: null,
-    fastMode: false,
-  },
+  route: ROUTE,
   writeGrant: 'read_only',
   nestedAllowed: false,
   name: 'Review',
   description: 'Review it',
-  usage: { costUsd: '0.42' },
+  usage: { costUsd: null },
   stopReason: null,
   createdAt: 'x',
   activatedAt: 'y',
   closedAt: null,
   ...over,
 });
-const chat = ownedChat({
-  chatId: 'parent-chat',
-  accountId: 'acct',
-  coreAgentSessionId: 'parent-sess',
-  catalogBrand: 'canopy',
-  workspaceOwnerOrganization: null,
+const delegate = (
+  delegationId: string,
+  session: string,
+  over: Row & { stuck?: boolean } = {},
+): Delegate => ({
+  ...snap({ delegationId, agentSessionId: `in-${delegationId}`, ...over }),
+  account: 'acct',
+  session,
+  stuck: over.stuck,
+});
+const chatOf = (chatId: string) =>
+  ownedChat({
+    chatId,
+    accountId: 'acct',
+    coreAgentSessionId: `sess-${chatId}`,
+  });
+const account = { userId: 7, coreContextAccountId: 'acct' };
+const chatRow = (externalId: string, over: Row = {}): Row => ({
+  id: externalId,
+  externalId,
+  coreAgentSessionId: `sess-${externalId}`,
+  workspaceId: 5,
+  workspace: { account },
+  ...over,
 });
 const { user } = webCoreTestSession(7);
+const parent = { user, chat: chatOf('chat-A') };
+const OF_CHAT_B = id(20);
+const NESTED = id(21);
+const OF_ANOTHER_ACCOUNT = id(22);
+const active = () =>
+  mockWorld.delegates
+    .filter((one) => one.state === 'active')
+    .map((one) => one.delegationId);
+const row = (externalId = 'chat-A') =>
+  mockWorld.rows.find((one) => one.externalId === externalId) ?? {};
 
 beforeEach(() => {
-  jest.clearAllMocks();
   process.env.CAPABILITY_MCP_PROXY_ORIGINS = 'https://x.example';
-  mockDefinitions.mockResolvedValue([]);
-  mockCore.listAccountModelDefinitions.mockResolvedValue([]);
-  mockPrisma.user.findUnique.mockResolvedValue({
-    cloudDelegationMaxDepth: null,
-    cloudDelegationMaxConcurrent: null,
-  });
-});
-
-test('projects a Core snapshot', () => {
-  expect(
-    projectDelegationSnapshot(
-      snap({ stopReason: 'user', status: 'cancelled' }),
-    ),
-  ).toEqual({
-    delegationId: D1,
-    status: 'cancelled',
-    phase: 'running',
-    depth: 1,
-    runGeneration: 2,
-    resultIndex: 1,
-    requestedModelId: 'M1',
-    nestedDelegation: 'not_enabled',
-    approvalPending: false,
-    outputTruncated: false,
-    usage: { costUsd: 0.42 },
-    stopReason: 'user_cancelled',
-    cancelledByUser: true,
-    stoppedBy: { kind: 'user' },
-  });
-});
-
-test("reports the child's harness from Core's route, as the desktop's harness ids (CAN-6787)", () => {
-  const harnessOf = (harness: string | null) =>
-    projectDelegationSnapshot(snap({ route: { ...snap().route, harness } }))
-      .reportedRoute;
-  expect(harnessOf('CLAUDE_CODE')).toEqual({ harnessId: 'claude' });
-  expect(harnessOf('CODEX')).toEqual({ harnessId: 'codex' });
-  // A harness Core doesn't name, or none, reports nothing: the card says
-  // Not reported rather than guessing.
-  expect(harnessOf('SOMETHING_NEW')).toBeUndefined();
-  expect(harnessOf(null)).toBeUndefined();
-});
-
-// Core's snapshot as agentic-core #589 sends it: the route's runtime model
-// and the usage's token counts. Staging's shape is still to be confirmed.
-const reporting = (
-  runtimeModel: CoreDelegationSnapshot['route']['runtimeModel'],
-  usage: Partial<CoreDelegationSnapshot['usage']> = {},
-): CoreDelegationSnapshot =>
-  snap({
-    status: 'completed',
-    route: { ...snap().route, harness: 'CLAUDE_CODE', runtimeModel },
-    usage: {
-      costUsd: '0.42',
-      inputTokens: 1200,
-      outputTokens: 300,
-      totalTokens: 1500,
-      ...usage,
-    },
-  });
-
-test("reports the child's runtime model and tokens from Core's snapshot (CAN-6787)", () => {
-  const named = projectDelegationSnapshot(
-    reporting({
-      modelDefinitionId: 'M1',
-      gatewayId: 'claude-sonnet-4-5',
-      name: 'Sonnet 4.5',
-    }),
-  );
-  expect(named.reportedRoute).toEqual({
-    harnessId: 'claude',
-    runtimeModelId: 'M1',
-    runtimeModelLabel: 'Sonnet 4.5',
-  });
-  expect(named.usage).toEqual({
-    inputTokens: 1200,
-    outputTokens: 300,
-    costUsd: 0.42,
-  });
-
-  // Without a name, the gateway id names the model.
-  expect(
-    projectDelegationSnapshot(
-      reporting({
-        modelDefinitionId: 'M1',
-        gatewayId: 'openai/gpt-5',
-        name: null,
+  Object.assign(mockWorld, {
+    rows: [chatRow('chat-A'), chatRow('chat-B')],
+    delegates: [
+      delegate(DELEGATE_OF_CHAT_A, 'sess-chat-A'),
+      delegate(NESTED, `in-${DELEGATE_OF_CHAT_A}`, {
+        parentDelegationId: DELEGATE_OF_CHAT_A,
       }),
-    ).reportedRoute,
-  ).toEqual({
-    harnessId: 'claude',
-    runtimeModelId: 'M1',
-    runtimeModelLabel: 'openai/gpt-5',
-  });
-  // A gateway id that isn't a plain model name names nothing: an opaque
-  // AI gateway id, a URL, or one with spaces. The card says Not reported.
-  for (const gatewayId of [
-    'byog/9f2c4e',
-    'https://gateway.example/v1/models/x',
-    'my model',
-    '',
-  ])
-    expect(
-      projectDelegationSnapshot(
-        reporting({ modelDefinitionId: 'M1', gatewayId, name: null }),
-      ).reportedRoute,
-    ).toEqual({ harnessId: 'claude' });
-
-  // A total above input plus output keeps the parts as Core reported them,
-  // with no cache split guessed from the difference.
-  expect(
-    projectDelegationSnapshot(reporting(null, { totalTokens: 2100 })).usage,
-  ).toEqual({ inputTokens: 1200, outputTokens: 300, costUsd: 0.42 });
-
-  // Before a message reports tokens, usage keeps the cost alone; with
-  // neither, there is no usage.
-  const noTokens = { inputTokens: null, outputTokens: null, totalTokens: null };
-  expect(projectDelegationSnapshot(reporting(null, noTokens)).usage).toEqual({
-    costUsd: 0.42,
-  });
-  expect(
-    projectDelegationSnapshot(reporting(null, { ...noTokens, costUsd: null }))
-      .usage,
-  ).toBeUndefined();
-  // An older Core's snapshot, with neither field, still parses and projects.
-  const older = parseCoreDelegationSnapshot(snap());
-  expect(older.ok).toBe(true);
-  if (older.ok)
-    expect(projectDelegationSnapshot(older.value).usage).toEqual({
-      costUsd: 0.42,
-    });
-});
-
-test('reads under the child row parent session', async () => {
-  mockPrisma.cloudChat.findFirst.mockResolvedValue({
-    delegationParentCoreSessionId: 'old-sess',
-  });
-  mockCore.getAgentDelegation.mockResolvedValue(snap());
-  const r = await getManagedDelegation({ user, chat }, D1);
-  expect(r.ok).toBe(true);
-  expect(mockCore.getAgentDelegation).toHaveBeenCalledWith(
-    'acct',
-    'old-sess',
-    D1,
-  );
-  const bad = await getManagedDelegation({ user, chat }, 'not-a-uuid');
-  expect(bad).toMatchObject({
-    ok: false,
-    error: { code: 'parent_unavailable' },
-  });
-  mockCore.getAgentDelegation.mockRejectedValue(
-    new CoreApiError(404, 'x', 'DELEGATION_NOT_FOUND'),
-  );
-  expect(await getManagedDelegation({ user, chat }, D1)).toMatchObject({
-    ok: false,
-    error: { code: 'parent_unavailable' },
-  });
-  mockCore.getAgentDelegation.mockRejectedValue(new CoreApiError(503, 'x'));
-  expect(await getManagedDelegation({ user, chat }, D1)).toMatchObject({
-    ok: false,
-    error: { code: 'runtime_error', retryable: true },
+      delegate(OF_CHAT_B, 'sess-chat-B'),
+      { ...delegate(OF_ANOTHER_ACCOUNT, 'sess-chat-A'), account: 'other' },
+    ],
+    settings: null,
+    databaseDown: false,
+    coreError: null,
+    definitions: [],
+    bundle: PARENT_BUNDLE,
+    created: [],
+    afterStop: () => undefined,
+    duringStop: async () => undefined,
+    outcomes: new Map(),
   });
 });
 
-test('latest output with no settled result answers null', async () => {
-  mockPrisma.cloudChat.findFirst.mockResolvedValue(null);
-  mockCore.getAgentDelegation.mockResolvedValue(
-    snap({ resultIndex: null, runGeneration: 1 }),
-  );
-  mockCore.readAgentDelegationResult.mockRejectedValue(
-    new CoreApiError(404, 'x', 'DELEGATION_RESULT_NOT_FOUND', {
-      code: 'DELEGATION_RESULT_NOT_FOUND',
-      metadata: { current: { runGeneration: 1, phase: 'running' } },
-    }),
-  );
-  const r = await readManagedDelegationOutput(
-    { user, chat },
-    { delegationId: D1 },
-  );
-  expect(r).toEqual({
-    ok: true,
-    value: {
-      delegationId: D1,
-      currentRunGeneration: 1,
-      currentStatus: 'running',
-      latestResultIndex: null,
-      result: null,
-      currentPhase: 'running',
+describe('what a delegate shows', () => {
+  const runs = (gatewayId: string, name: string | null = null) => ({
+    route: {
+      ...ROUTE,
+      harness: 'CLAUDE_CODE',
+      runtimeModel: { modelDefinitionId: 'M1', gatewayId, name },
     },
   });
-  const pinned = await readManagedDelegationOutput(
-    { user, chat },
-    { delegationId: D1, resultIndex: 3 },
-  );
-  expect(pinned).toMatchObject({
-    ok: false,
-    error: { code: 'invalid_request' },
+  const claude = { reportedRoute: { harnessId: 'claude' } };
+  it.each<[string, Row, Row]>([
+    ['a read-only run', {}, {}],
+    [
+      'a delegate that may write',
+      { writeGrant: 'full' },
+      { permissions: { writePaths: ['.'] } },
+    ],
+    [
+      'one the user stopped',
+      { stopReason: 'user', status: 'cancelled' },
+      {
+        status: 'cancelled',
+        stopReason: 'user_cancelled',
+        cancelledByUser: true,
+        stoppedBy: { kind: 'user' },
+      },
+    ],
+    [
+      'one its parent stopped',
+      { stopReason: 'parent', status: 'cancelled' },
+      {
+        status: 'cancelled',
+        stopReason: 'stopped_by_parent',
+        stoppedBy: { kind: 'agent', depth: 0 },
+      },
+    ],
+    [
+      'one waiting for a machine',
+      { status: 'waiting', waitingFor: 'vm_slot' },
+      {
+        status: 'pending',
+        queue: { id: 'default', name: 'Delegates', waitingFor: 'slot' },
+      },
+    ],
+    [
+      'one waiting for other delegates',
+      { status: 'pending', waitingFor: 'tree_limit' },
+      {
+        status: 'pending',
+        queue: { id: 'default', name: 'Delegates', waitingFor: 'queue' },
+      },
+    ],
+    [
+      'Codex',
+      { route: { ...ROUTE, harness: 'CODEX' } },
+      { reportedRoute: { harnessId: 'codex' } },
+    ],
+    [
+      'no harness it does not know',
+      { route: { ...ROUTE, harness: 'SOMETHING_NEW' } },
+      {},
+    ],
+    [
+      'the running model by name',
+      runs('claude-sonnet-4-5', 'Sonnet 4.5'),
+      {
+        reportedRoute: {
+          harnessId: 'claude',
+          runtimeModelId: 'M1',
+          runtimeModelLabel: 'Sonnet 4.5',
+        },
+      },
+    ],
+    [
+      'an unnamed running model by its public id',
+      runs('openai/gpt-5'),
+      {
+        reportedRoute: {
+          harnessId: 'claude',
+          runtimeModelId: 'M1',
+          runtimeModelLabel: 'openai/gpt-5',
+        },
+      },
+    ],
+    ['no private gateway id', runs('byog/9f2c4e'), claude],
+    ['no gateway address', runs('https://gateway.example/v1/x'), claude],
+    [
+      'tokens and cost',
+      { usage: { costUsd: '0.42', inputTokens: 1200, outputTokens: 300 } },
+      { usage: { inputTokens: 1200, outputTokens: 300, costUsd: 0.42 } },
+    ],
+    [
+      'only the cost an older Core reports',
+      { usage: { costUsd: '0.42' } },
+      { usage: { costUsd: 0.42 } },
+    ],
+  ])('shows %s', (_name, core, shown) => {
+    expect(projectDelegationSnapshot(snap(core))).toEqual({
+      delegationId: id(1),
+      status: 'running',
+      phase: 'running',
+      depth: 1,
+      runGeneration: 2,
+      resultIndex: 1,
+      requestedModelId: 'M1',
+      nestedDelegation: 'not_enabled',
+      approvalPending: false,
+      outputTruncated: false,
+      ...shown,
+    });
+  });
+
+  it('names models as the catalog does, and still answers without names', async () => {
+    mockWorld.definitions = [{ id: 'M1', name: 'Claude Haiku 4.5' }];
+    mockWorld.delegates = ['M1', 'def-gw', 'retired'].map((model, n) =>
+      delegate(id(n), 'sess-chat-A', {
+        route: { ...ROUTE, modelDefinitionId: model },
+      }),
+    );
+    const pages = [
+      await listManagedDelegations(parent, {}),
+      await listManagedDelegations(parent, { cursor: id(1) }),
+    ];
+    expect(
+      pages.flatMap((page) =>
+        page.ok
+          ? page.value.delegations.map((one) => one.requestedModelLabel)
+          : [],
+      ),
+    ).toEqual(['Claude Haiku 4.5', 'Acme Sonnet', undefined]);
+    expect(pages[0]).toMatchObject({ value: { nextCursor: id(1) } });
+    mockWorld.definitions = new Error('Core down');
+    expect(await getManagedDelegation(parent, id(0))).toMatchObject({
+      ok: true,
+      value: { requestedModelId: 'M1' },
+    });
+  });
+
+  it('finds a delegate started before the chat’s session was replaced', async () => {
+    mockWorld.delegates = [delegate(id(1), 'old-session')];
+    expect(await getManagedDelegation(parent, id(1))).toMatchObject({
+      ok: false,
+      error: { code: 'parent_unavailable' },
+    });
+    mockWorld.rows.push({
+      delegationId: id(1),
+      spawnedByChatExternalId: 'chat-A',
+      delegationParentCoreSessionId: 'old-session',
+    });
+    expect(await getManagedDelegation(parent, id(1))).toMatchObject({
+      ok: true,
+      value: { delegationId: id(1) },
+    });
   });
 });
 
-test('paged output', async () => {
-  mockPrisma.cloudChat.findFirst.mockResolvedValue(null);
-  mockCore.getAgentDelegation.mockResolvedValue(snap());
-  mockCore.readAgentDelegationResult.mockResolvedValue({
+describe('reading a delegate’s output', () => {
+  const page = {
     resultIndex: 1,
     runGeneration: 1,
     status: 'completed',
@@ -457,389 +513,262 @@ test('paged output', async () => {
     settledAt: 's',
     text: 'abcd',
     offset: 0,
-    nextOffset: 4,
-    totalBytes: 8,
-    truncated: false,
-    current: null,
-  });
-  const r = await readManagedDelegationOutput(
-    { user, chat },
-    { delegationId: D1, resultIndex: 1, limit: 4 },
-  );
-  expect(r).toMatchObject({
-    ok: true,
-    value: {
-      result: { answer: { text: 'abcd', nextOffset: 4, byteLength: 8 } },
-    },
-  });
-  mockCore.readAgentDelegationResult.mockResolvedValue({
-    resultIndex: 1,
-    runGeneration: 1,
-    status: 'completed',
-    errorCode: null,
-    exitReason: null,
-    settledAt: 's',
-    text: 'all',
-    offset: 0,
     nextOffset: null,
-    totalBytes: 3,
+    totalBytes: 4,
     truncated: false,
     current: null,
-  });
-  const whole = await readManagedDelegationOutput(
-    { user, chat },
-    { delegationId: D1 },
-  );
-  expect(whole).toMatchObject({
-    ok: true,
-    value: { result: { finalText: 'all' } },
-  });
-});
-
-test("names a delegate's model as the catalog does, keeping its id (CAN-6786)", async () => {
-  const D2 = '8b2c3d4e-5f6a-4b7c-9d8e-0f1a2b3c4d5e';
-  const D3 = '9c3d4e5f-6a7b-4c8d-8e9f-1a2b3c4d5e6f';
-  const on = (modelDefinitionId: string) => ({
-    modelDefinitionId,
-    harness: 'CLAUDE',
-    thinkingEffort: null,
-    fastMode: false,
-  });
-  mockDefinitions.mockResolvedValue([
-    { id: 'M1', name: 'Claude Haiku 4.5' },
-    { id: 'unused', name: 'Unused' },
-  ]);
-  // An AI gateway model's definition is the account's own.
-  mockCore.listAccountModelDefinitions.mockResolvedValue([
-    { id: 'def-gw', name: 'Acme Sonnet' },
-  ]);
-  mockCore.listAgentDelegations.mockResolvedValue({
-    items: [
-      snap(),
-      snap({ delegationId: D2, route: on('def-gw') }),
-      snap({ delegationId: D3, route: on('retired-def') }),
-    ],
-    nextCursor: null,
-  });
-  const listed = await listManagedDelegations({ user, chat }, {});
-  expect(listed.ok).toBe(true);
-  if (!listed.ok) return;
-  expect(
-    listed.value.delegations.map((delegation) => [
-      delegation.requestedModelId,
-      delegation.requestedModelLabel,
-    ]),
-  ).toEqual([
-    ['M1', 'Claude Haiku 4.5'],
-    ['def-gw', 'Acme Sonnet'],
-    // A definition no catalog names keeps its id alone.
-    ['retired-def', undefined],
-  ]);
-  expect(mockCore.listAccountModelDefinitions).toHaveBeenCalledWith('acct');
-
-  // Core's shared definitions name it: the account's aren't read.
-  mockCore.listAccountModelDefinitions.mockClear();
-  mockPrisma.cloudChat.findFirst.mockResolvedValue(null);
-  mockCore.getAgentDelegation.mockResolvedValue(snap());
-  expect(await getManagedDelegation({ user, chat }, D1)).toMatchObject({
-    ok: true,
-    value: { requestedModelId: 'M1', requestedModelLabel: 'Claude Haiku 4.5' },
-  });
-  expect(mockCore.listAccountModelDefinitions).not.toHaveBeenCalled();
-
-  // A name that can't be read leaves the read answering, on the id.
-  mockDefinitions.mockRejectedValue(new Error('Core down'));
-  const read = await getManagedDelegation({ user, chat }, D1);
-  expect(read).toMatchObject({ ok: true, value: { requestedModelId: 'M1' } });
-  expect(read.ok && read.value.requestedModelLabel).toBeUndefined();
-});
-
-test('a waiting run names what it waits for', () => {
-  expect(
-    projectDelegationSnapshot(
-      snap({ status: 'pending', waitingFor: 'vm_slot' }),
-    ).queue,
-  ).toEqual({ id: 'default', name: 'Delegates', waitingFor: 'slot' });
-  expect(
-    projectDelegationSnapshot(
-      snap({ status: 'pending', waitingFor: 'tree_limit' }),
-    ).queue,
-  ).toEqual({ id: 'default', name: 'Delegates', waitingFor: 'queue' });
-  expect(projectDelegationSnapshot(snap()).queue).toBeUndefined();
-});
-
-test("a user's Stop all fences new runs and stops one started behind it", async () => {
-  mockPrisma.$transaction.mockImplementation(
-    (run: (tx: typeof mockTx) => Promise<unknown>) => run(mockTx),
-  );
-  mockPrisma.cloudChat.findUnique.mockResolvedValueOnce({
-    id: 11,
-    workspaceId: 5,
-  });
-  mockPrisma.cloudChat.count.mockResolvedValue(0);
-  mockCore.listAgentDelegations
-    // Round one: the pass stops D1, but d5 started just before the fence.
-    .mockResolvedValueOnce({ items: [snap()], nextCursor: null })
-    .mockResolvedValueOnce({
-      items: [snap({ delegationId: 'd5' })],
-      nextCursor: null,
-    })
-    // Round two stops d5; nothing is live after it.
-    .mockResolvedValueOnce({
-      items: [snap({ delegationId: 'd5' })],
-      nextCursor: null,
-    })
-    .mockResolvedValueOnce({ items: [], nextCursor: null });
-  mockCore.stopAgentDelegation.mockResolvedValue({ accepted: true });
-  const r = await stopAllManagedDelegationsUnderFence({ user, chat });
-  expect(r).toEqual({ ok: true, value: { stopped: 2 } });
-  expect(mockCore.stopAgentDelegation.mock.calls.map((c) => c[2])).toEqual([
-    D1,
-    'd5',
-  ]);
-  // The fence went up under the workspace lock a claim takes, and came down.
-  expect(mockTx.$queryRaw).toHaveBeenCalled();
-  const until: unknown =
-    mockTx.cloudChat.update.mock.calls[0]?.[0]?.data?.delegationStopAllUntil;
-  expect(until).toBeInstanceOf(Date);
-  expect(mockPrisma.cloudChat.updateMany).toHaveBeenCalledWith({
-    where: { externalId: 'parent-chat', delegationStopAllUntil: until },
-    data: { delegationStopAllUntil: null },
-  });
-
-  // A round that stops nothing ends only once nothing is live.
-  mockPrisma.cloudChat.findUnique.mockResolvedValueOnce({
-    id: 11,
-    workspaceId: 5,
-  });
-  mockCore.stopAgentDelegation.mockClear();
-  mockCore.listAgentDelegations
-    .mockResolvedValueOnce({ items: [], nextCursor: null })
-    .mockResolvedValueOnce({
-      items: [snap({ delegationId: 'd6' })],
-      nextCursor: null,
-    })
-    .mockResolvedValueOnce({
-      items: [snap({ delegationId: 'd6' })],
-      nextCursor: null,
-    })
-    .mockResolvedValueOnce({ items: [], nextCursor: null });
-  expect(await stopAllManagedDelegationsUnderFence({ user, chat })).toEqual({
-    ok: true,
-    value: { stopped: 1 },
-  });
-  expect(mockCore.stopAgentDelegation.mock.calls.map((c) => c[2])).toEqual([
-    'd6',
-  ]);
-
-  // Rounds that never leave the chat quiet don't report success.
-  mockPrisma.cloudChat.findUnique.mockResolvedValueOnce({
-    id: 11,
-    workspaceId: 5,
-  });
-  mockCore.listAgentDelegations.mockResolvedValue({
-    items: [snap({ delegationId: 'd7' })],
-    nextCursor: null,
-  });
-  expect(
-    await stopAllManagedDelegationsUnderFence({ user, chat }),
-  ).toMatchObject({ ok: false, error: { retryable: true } });
-  mockCore.listAgentDelegations.mockReset();
-
-  // Only a failed spawn's claim is pending: nothing runs, so the stop
-  // succeeds and the fence stays up for its lease, refusing that claim.
-  mockPrisma.cloudChat.findUnique.mockResolvedValueOnce({
-    id: 11,
-    workspaceId: 5,
-  });
-  mockPrisma.cloudChat.count.mockResolvedValue(1);
-  mockPrisma.cloudChat.updateMany.mockClear();
-  mockCore.listAgentDelegations.mockResolvedValue({
-    items: [],
-    nextCursor: null,
-  });
-  expect(await stopAllManagedDelegationsUnderFence({ user, chat })).toEqual({
-    ok: true,
-    value: { stopped: 0 },
-  });
-  expect(mockPrisma.cloudChat.updateMany).not.toHaveBeenCalled();
-  mockPrisma.cloudChat.count.mockResolvedValue(0);
-
-  mockCore.listAgentDelegations.mockReset();
-
-  // A Stop all that finds another's fence up joins it: it waits for that
-  // pass, runs none of its own and leaves the fence to its owner. It
-  // succeeds only once nothing is live, so a pass that failed or gave up
-  // isn't reported as done.
-  const joinRunningStopAll = (): void => {
-    mockPrisma.cloudChat.findUnique
-      .mockResolvedValueOnce({ id: 11, workspaceId: 5 })
-      // The running pass released its fence.
-      .mockResolvedValueOnce({ delegationStopAllUntil: null });
-    mockTx.cloudChat.findUnique.mockResolvedValueOnce({
-      delegationStopAllUntil: new Date(Date.now() + 60_000),
-    });
   };
-  mockTx.cloudChat.update.mockClear();
-  mockCore.stopAgentDelegation.mockClear();
-  joinRunningStopAll();
-  mockCore.listAgentDelegations.mockResolvedValueOnce({
-    items: [snap({ delegationId: 'd7', state: 'closed' })],
-    nextCursor: null,
+  const read = (over: Row = {}) =>
+    readManagedDelegationOutput(parent, {
+      delegationId: DELEGATE_OF_CHAT_A,
+      ...over,
+    });
+
+  it.each<[string, Row, Row, Row]>([
+    ['a whole answer', {}, {}, { status: 'completed', finalText: 'abcd' }],
+    [
+      'one page of a long answer',
+      { limit: 4 },
+      { nextOffset: 4, totalBytes: 8 },
+      {
+        answer: {
+          text: 'abcd',
+          offset: 0,
+          nextOffset: 4,
+          byteLength: 8,
+          notice: expect.stringContaining('resultIndex 1 and offset 4'),
+        },
+      },
+    ],
+    [
+      'the last page',
+      { offset: 4 },
+      { offset: 4, totalBytes: 8 },
+      { answer: { text: 'abcd', offset: 4, byteLength: 8 } },
+    ],
+    [
+      'a failed run',
+      {},
+      { status: 'failed', errorCode: 'X', exitReason: 'out of memory' },
+      {
+        status: 'failed',
+        error: { message: 'The delegate’s run ended: out of memory.' },
+      },
+    ],
+  ])('returns %s', async (_name, request, over, result) => {
+    mockWorld.result = { ...page, ...over };
+    expect(await read(request)).toMatchObject({
+      ok: true,
+      value: { currentStatus: 'running', latestResultIndex: 1, result },
+    });
   });
-  expect(await stopAllManagedDelegationsUnderFence({ user, chat })).toEqual({
-    ok: true,
-    value: { stopped: 0 },
+
+  it('has no result yet while the first run is going, and refuses one asked for by number', async () => {
+    mockWorld.delegates = [
+      delegate(DELEGATE_OF_CHAT_A, 'sess-chat-A', { resultIndex: null }),
+    ];
+    mockWorld.result = new CoreApiError(
+      404,
+      'x',
+      'DELEGATION_RESULT_NOT_FOUND',
+      {
+        code: 'DELEGATION_RESULT_NOT_FOUND',
+        metadata: { current: { runGeneration: 3, phase: 'running' } },
+      },
+    );
+    expect(await read()).toEqual({
+      ok: true,
+      value: {
+        delegationId: DELEGATE_OF_CHAT_A,
+        currentRunGeneration: 3,
+        currentStatus: 'running',
+        latestResultIndex: null,
+        result: null,
+        currentPhase: 'running',
+      },
+    });
+    expect(await read({ resultIndex: 3 })).toMatchObject({
+      ok: false,
+      error: { code: 'invalid_request' },
+    });
   });
-  joinRunningStopAll();
-  mockCore.listAgentDelegations.mockResolvedValueOnce({
-    items: [snap({ delegationId: 'd7' })],
-    nextCursor: null,
+});
+
+it('offers a retry when Core is unreachable, but never for an interrupt that may have landed', async () => {
+  mockWorld.coreError = new CoreApiError(504, 'timed out');
+  expect(await getManagedDelegation(parent, id(1))).toMatchObject({
+    ok: false,
+    error: { code: 'runtime_error', retryable: true },
   });
   expect(
-    await stopAllManagedDelegationsUnderFence({ user, chat }),
-  ).toMatchObject({ ok: false, error: { retryable: true } });
-  expect(mockTx.cloudChat.update).not.toHaveBeenCalled();
-  expect(mockPrisma.cloudChat.updateMany).not.toHaveBeenCalled();
-  expect(mockCore.stopAgentDelegation).not.toHaveBeenCalled();
-  mockCore.listAgentDelegations.mockReset();
-
-  // While a Stop all holds the fence, a follow-up starts no run.
-  mockPrisma.cloudChat.findFirst.mockResolvedValue(null);
-  mockPrisma.cloudChat.findUnique.mockResolvedValueOnce({
-    delegationStopAllUntil: new Date(Date.now() + 60_000),
-  });
-  const refused = await messageManagedDelegation(
-    { user, chat },
-    { delegationId: D1, operation: 'follow_up', message: 'more' },
-    'op-1',
-    'user',
-  );
-  expect(refused).toMatchObject({
-    ok: false,
-    error: { code: 'policy_blocked', retryable: true },
-  });
-  expect(mockCore.messageAgentDelegation).not.toHaveBeenCalled();
-});
-
-test('stopAll stops direct live delegates only', async () => {
-  mockCore.listAgentDelegations
-    .mockResolvedValueOnce({
-      items: [
-        snap(),
-        snap({ delegationId: 'd2', parentDelegationId: D1 }),
-        snap({ delegationId: 'd3', state: 'closed' }),
-      ],
-      nextCursor: 'c2',
-    })
-    .mockResolvedValueOnce({
-      items: [snap({ delegationId: 'd4' })],
-      nextCursor: null,
-    });
-  mockCore.stopAgentDelegation
-    .mockResolvedValueOnce({ accepted: true })
-    .mockRejectedValueOnce(new CoreApiError(404, 'x', 'DELEGATION_NOT_FOUND'));
-  const r = await stopAllManagedDelegations({ chat });
-  expect(r).toEqual({ ok: true, value: { stopped: 1 } });
-  expect(mockCore.stopAgentDelegation.mock.calls.map((c) => c[2])).toEqual([
-    D1,
-    'd4',
-  ]);
-  expect(mockCore.listAgentDelegations.mock.calls[1][2]).toEqual({
-    cursor: 'c2',
-  });
-});
-
-test('retire stops delegates and archives activated rows', async () => {
-  mockPrisma.cloudChat.findMany
-    .mockResolvedValueOnce([
-      {
-        externalId: 'parent-chat',
-        coreAgentSessionId: 'parent-sess',
-        workspace: { account: { coreContextAccountId: 'acct' } },
-      },
-      {
-        externalId: 'tab-2',
-        coreAgentSessionId: 's2',
-        workspace: { account: { coreContextAccountId: 'acct' } },
-      },
-    ])
-    .mockResolvedValueOnce([
-      { id: 11, spawnedByChatExternalId: 'parent-chat' },
-    ]);
-  mockOwned.mockResolvedValue(chat);
-  mockCore.listAgentDelegations.mockResolvedValue({
-    items: [snap()],
-    nextCursor: null,
-  });
-  mockCore.stopAgentDelegation.mockResolvedValue({ accepted: true });
-  await stopDelegatesOfRetiredChat(
-    7,
-    '0b6c5a1e-2d3f-4a8b-9c1d-2e3f4a5b6c7d',
-    'task',
-  );
-  expect(mockCore.stopAgentDelegation).toHaveBeenCalledWith(
-    'acct',
-    'parent-sess',
-    D1,
-    'user',
-  );
-  expect(mockPrisma.cloudChat.updateMany).toHaveBeenCalledWith({
-    where: {
-      id: { in: [11] },
-      archivedAt: null,
-      delegationActivatedAt: { not: null },
-    },
-    data: { archivedAt: expect.any(Date) },
-  });
-});
-
-test('retire with no delegates makes no Core call', async () => {
-  mockPrisma.cloudChat.findMany
-    .mockResolvedValueOnce([
-      {
-        externalId: 'parent-chat',
-        coreAgentSessionId: 'parent-sess',
-        workspace: { account: { coreContextAccountId: 'acct' } },
-      },
-    ])
-    .mockResolvedValueOnce([]);
-  await stopDelegatesOfRetiredChat(
-    7,
-    '0b6c5a1e-2d3f-4a8b-9c1d-2e3f4a5b6c7d',
-    'task',
-  );
-  expect(mockCore.listAgentDelegations).not.toHaveBeenCalled();
-});
-
-test('retire tolerates Core failure', async () => {
-  mockPrisma.cloudChat.findMany
-    .mockResolvedValueOnce([
-      {
-        externalId: 'parent-chat',
-        coreAgentSessionId: 'parent-sess',
-        workspace: { account: { coreContextAccountId: 'acct' } },
-      },
-    ])
-    .mockResolvedValueOnce([{ id: 1, spawnedByChatExternalId: 'parent-chat' }]);
-  mockOwned.mockResolvedValue(chat);
-  mockCore.listAgentDelegations.mockRejectedValue(new Error('down'));
-  await expect(
-    stopDelegatesOfRetiredChat(
-      7,
-      '0b6c5a1e-2d3f-4a8b-9c1d-2e3f4a5b6c7d',
-      'task',
+    await messageManagedDelegation(
+      parent,
+      { delegationId: id(1), operation: 'interrupt' },
+      'op',
+      'agent',
     ),
-  ).resolves.toBeUndefined();
-  expect(mockPrisma.cloudChat.updateMany).not.toHaveBeenCalled();
+  ).toMatchObject({
+    ok: false,
+    error: { code: 'launch_uncertain', retryable: false },
+  });
 });
 
-const brand = { displayName: 'Canopy', toolNamespace: 'canopy' };
-const parentBundle: CapabilityBundleV1 = {
+describe('Stop all', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+  const stopAll = async () => {
+    const answer = stopAllManagedDelegationsUnderFence(parent);
+    await jest.advanceTimersByTimeAsync(60_000);
+    return answer;
+  };
+  const again = {
+    ok: false,
+    error: { code: 'runtime_error', retryable: true },
+  };
+  const late = () => delegate(id(5), 'sess-chat-A');
+
+  it('stops every page of the chat’s delegates and one that starts meanwhile, refusing new runs until it ends', async () => {
+    const more = Array.from({ length: 10 }, (_, n) => id(40 + n));
+    mockWorld.delegates.push(
+      ...more.map((one) => delegate(one, 'sess-chat-A')),
+    );
+    let refused: unknown;
+    mockWorld.duringStop = async () => {
+      refused = await messageManagedDelegation(
+        parent,
+        { delegationId: id(40), operation: 'follow_up', message: 'more' },
+        'op-1',
+        'user',
+      );
+    };
+    mockWorld.afterStop = () => {
+      if (active().length === 2 && mockWorld.delegates.length === 14)
+        mockWorld.delegates.push(late());
+    };
+    expect(await stopAll()).toEqual({ ok: true, value: { stopped: 12 } });
+    expect(active()).toEqual([OF_CHAT_B, OF_ANOTHER_ACCOUNT]);
+    expect(refused).toMatchObject({
+      ok: false,
+      error: { code: 'policy_blocked', retryable: true },
+    });
+    expect(row().delegationStopAllUntil).toBeNull();
+  });
+
+  it('asks to try again when a delegate will not stop', async () => {
+    mockWorld.delegates.push({ ...late(), stuck: true });
+    expect(await stopAll()).toMatchObject(again);
+    expect(row().delegationStopAllUntil).toBeNull();
+  });
+
+  it('keeps refusing new runs after it ends while a delegate is still being started', async () => {
+    mockWorld.rows.push({
+      spawnedByChatExternalId: 'chat-A',
+      delegationClaimedAt: new Date(Date.now() + 30_000),
+    });
+    expect(await stopAll()).toEqual({ ok: true, value: { stopped: 1 } });
+    expect(row().delegationStopAllUntil).toEqual(expect.any(Date));
+  });
+
+  it.each([
+    ['ended them', () => [], { ok: true, value: { stopped: 0 } }],
+    ['left one running', () => [late()], again],
+  ])(
+    'waits for a Stop all already running, and answers whether it %s',
+    async (_name, left, answer) => {
+      const until = new Date(Date.now() + 5_000);
+      row().delegationStopAllUntil = until;
+      mockWorld.delegates = left();
+      expect(await stopAll()).toMatchObject(answer);
+      expect(active()).toHaveLength(left().length);
+      expect(row().delegationStopAllUntil).toBe(until);
+    },
+  );
+});
+
+describe('retiring a chat', () => {
+  const CHAT = id(30);
+  const TAB = id(31);
+  const archivedAt = new Date();
+  const child = (parentChat: string, over: Row = {}): Row => ({
+    id: `child-${parentChat}`,
+    externalId: `child-${parentChat}`,
+    workspace: { account },
+    spawnedByChatExternalId: parentChat,
+    delegationClaimedAt: archivedAt,
+    delegationActivatedAt: archivedAt,
+    ...over,
+  });
+  const archived = () =>
+    mockWorld.rows
+      .filter((one) => String(one.id).startsWith('child-') && one.archivedAt)
+      .map((one) => one.id);
+  beforeEach(() => {
+    mockWorld.rows = [
+      chatRow(CHAT, { archivedAt }),
+      chatRow(TAB, { archivedAt, taskChatExternalId: CHAT }),
+      child(CHAT),
+      child(CHAT, { id: 'child-starting', delegationActivatedAt: null }),
+      child(TAB),
+    ];
+    mockWorld.delegates = [
+      delegate(id(1), `sess-${CHAT}`),
+      delegate(id(2), `sess-${TAB}`),
+    ];
+  });
+
+  it.each<[string, () => unknown, 'chat' | 'task', string[], string[]]>([
+    [
+      'stops and archives the delegates of every tab of a task',
+      () => undefined,
+      'task',
+      [],
+      [`child-${CHAT}`, `child-${TAB}`],
+    ],
+    [
+      'leaves the delegates of a task’s other tabs when one chat goes',
+      () => undefined,
+      'chat',
+      [id(2)],
+      [`child-${CHAT}`],
+    ],
+    [
+      'archives no delegate Core could not stop',
+      () => (mockWorld.coreError = new Error('down')),
+      'task',
+      [id(1), id(2)],
+      [],
+    ],
+    [
+      'touches nothing for a chat of another user',
+      () =>
+        mockWorld.rows.forEach(
+          (one) => (one.workspace = { account: { ...account, userId: 8 } }),
+        ),
+      'task',
+      [id(1), id(2)],
+      [],
+    ],
+  ])('%s', async (_name, arrange, scope, running, gone) => {
+    arrange();
+    await stopDelegatesOfRetiredChat(7, CHAT, scope);
+    expect(active()).toEqual(running);
+    expect(archived()).toEqual(gone);
+  });
+
+  it('never fails the retirement itself', async () => {
+    mockWorld.databaseDown = true;
+    await expect(
+      stopDelegatesOfRetiredChat(7, CHAT, 'task'),
+    ).resolves.toBeUndefined();
+  });
+});
+
+const BRAND = { displayName: 'Canopy', toolNamespace: 'canopy' };
+const PARENT_BUNDLE: CapabilityBundleV1 = {
   version: 1,
   instructions: [
     'workspace says hi',
-    agentActionInstructions(brand, { managedDelegation: true }),
+    agentActionInstructions(BRAND, { managedDelegation: true }),
   ],
   skills: [],
   mcpServers: [
@@ -856,872 +785,223 @@ const parentBundle: CapabilityBundleV1 = {
   warnings: [],
 };
 
-test('spawn builds a narrowed child bundle and the Core create body', async () => {
-  mockPrisma.cloudChat.findUnique.mockResolvedValue({
-    activeCapabilityBundleDigest: 'cb:v1:abc',
-  });
-  mockBundle.mockResolvedValue({ bundle: parentBundle });
-  mockCreate.mockResolvedValue({
-    ok: true,
-    childChatId: 'child',
-    snapshot: snap(),
-  });
-  const r = await spawnManagedDelegation(
-    { user, chat },
-    {
-      request: {
-        modelId: 'M1',
-        description: 'Review',
-        prompt: 'Do it',
-        executionMode: 'background',
-        contextPolicy: 'task_only',
-        isolation: 'shared_worktree',
-        thinkingLevel: 'high',
-      },
+describe('starting a delegate', () => {
+  const REQUEST = {
+    modelId: 'M1',
+    description: 'Review',
+    prompt: 'Do it',
+    executionMode: 'background',
+    contextPolicy: 'task_only',
+    isolation: 'shared_worktree',
+  } as const;
+  const spawn = (over: Row = {}) =>
+    spawnManagedDelegation(parent, {
+      request: { ...REQUEST, ...over },
       parentTurnId: 'turn',
       callKey: 'key',
-    },
-  );
-  expect(r.ok).toBe(true);
-  const body = mockCreate.mock.calls[0][0];
-  expect(body.request).toMatchObject({
-    parentTurnId: 'turn',
-    callKey: 'key',
-    modelDefinitionId: 'M1',
-    thinkingEffort: 'high',
-    writeGrant: 'read_only',
-    limits: { maxConcurrent: 5, maxDepth: 3 },
-    noticeBrand: brand,
-  });
-  expect(
-    body.request.capabilityBundle.payload.mcpServers.map(
-      (s: { name: string }) => s.name,
-    ),
-  ).toEqual(['canopy']);
-  expect(body.request.capabilityBundle.payload.instructions[0]).toBe(
-    'workspace says hi',
-  );
-  expect(body.request.capabilityBundle.payload.instructions[1]).toMatch(
-    /You are a delegate/,
-  );
-  expect(body.request.capabilityBundle.payload.instructions).toHaveLength(2);
-});
+    });
 
-const spawnRequest = {
-  modelId: 'M1',
-  description: 'Review',
-  prompt: 'Do it',
-  executionMode: 'background',
-  contextPolicy: 'task_only',
-  isolation: 'shared_worktree',
-} as const;
-
-test('spawn sends the owner account delegation limits to Core', async () => {
-  mockPrisma.cloudChat.findUnique.mockResolvedValue({
-    activeCapabilityBundleDigest: 'cb:v1:abc',
-  });
-  mockBundle.mockResolvedValue({ bundle: parentBundle });
-  mockCreate.mockResolvedValue({
-    ok: true,
-    childChatId: 'child',
-    snapshot: snap(),
-  });
-  mockPrisma.user.findUnique.mockResolvedValue({
-    cloudDelegationMaxDepth: 6,
-    cloudDelegationMaxConcurrent: 12,
-  });
-  const r = await spawnManagedDelegation(
-    { user, chat },
-    { request: spawnRequest, parentTurnId: 'turn', callKey: 'key' },
-  );
-  expect(r.ok).toBe(true);
-  // Read from the parent chat's owner, never from the call.
-  expect(mockPrisma.user.findUnique).toHaveBeenCalledWith(
-    expect.objectContaining({ where: { id: user.id } }),
-  );
-  expect(mockCreate.mock.calls[0][0].request.limits).toEqual({
-    maxConcurrent: 12,
-    maxDepth: 6,
-  });
-});
-
-test('spawn sends the defaults for an owner who never chose or has no user row', async () => {
-  mockPrisma.cloudChat.findUnique.mockResolvedValue({
-    activeCapabilityBundleDigest: 'cb:v1:abc',
-  });
-  mockBundle.mockResolvedValue({ bundle: parentBundle });
-  mockCreate.mockResolvedValue({
-    ok: true,
-    childChatId: 'child',
-    snapshot: snap(),
-  });
-  // A value outside the range (a manual edit) also reads as the default.
-  mockPrisma.user.findUnique
-    .mockResolvedValueOnce({
-      cloudDelegationMaxDepth: 9,
-      cloudDelegationMaxConcurrent: 0,
-    })
-    .mockResolvedValueOnce(null);
-  for (const callKey of ['k1', 'k2'])
-    await spawnManagedDelegation(
-      { user, chat },
-      { request: spawnRequest, parentTurnId: 'turn', callKey },
-    );
-  expect(mockCreate.mock.calls.map((call) => call[0].request.limits)).toEqual([
-    { maxConcurrent: 5, maxDepth: 3 },
-    { maxConcurrent: 5, maxDepth: 3 },
-  ]);
-});
-
-test('spawn starts no delegate when the owner settings cannot be read', async () => {
-  mockPrisma.cloudChat.findUnique.mockResolvedValue({
-    activeCapabilityBundleDigest: 'cb:v1:abc',
-  });
-  mockBundle.mockResolvedValue({ bundle: parentBundle });
-  mockPrisma.user.findUnique.mockRejectedValue(new Error('db down'));
-  const r = await spawnManagedDelegation(
-    { user, chat },
-    { request: spawnRequest, parentTurnId: 'turn', callKey: 'key' },
-  );
-  expect(r).toMatchObject({
-    ok: false,
-    error: { code: 'runtime_error', retryable: true },
-  });
-  expect(mockCreate).not.toHaveBeenCalled();
-});
-
-test('spawn with inherit false starts from an empty bundle', async () => {
-  mockPrisma.cloudChat.findUnique.mockResolvedValue({
-    activeCapabilityBundleDigest: 'cb:v1:abc',
-  });
-  mockBundle.mockResolvedValue({ bundle: parentBundle });
-  mockCreate.mockResolvedValue({
-    ok: true,
-    childChatId: 'child',
-    snapshot: snap(),
-  });
-  await spawnManagedDelegation(
-    { user, chat },
-    {
-      request: {
-        modelId: 'M1',
-        description: 'Review',
-        prompt: 'Do it',
-        executionMode: 'background',
-        contextPolicy: 'task_only',
-        isolation: 'shared_worktree',
-        inheritCapabilities: false,
-        permissions: { writePaths: ['.'] },
-      },
-      parentTurnId: 'turn',
-      callKey: 'key',
-    },
-  );
-  const b = mockCreate.mock.calls[0][0].request;
-  expect(b.writeGrant).toBe('full');
-  expect(b.capabilityBundle.payload.instructions).toHaveLength(1);
-  expect(
-    b.capabilityBundle.payload.mcpServers.map((s: { name: string }) => s.name),
-  ).toEqual(['canopy']);
-});
-
-test('spawn refuses unsupported fields and thinking levels', async () => {
-  expect(
-    await spawnManagedDelegation(
-      { user, chat },
-      {
-        request: {
-          modelId: 'M1',
-          description: 'R',
-          prompt: 'P',
-          executionMode: 'background',
-          contextPolicy: 'task_only',
-          isolation: 'shared_worktree',
-          permissions: { writePaths: ['src'] },
-        },
-        parentTurnId: 't',
-        callKey: 'k',
-      },
-    ),
-  ).toMatchObject({ ok: false, error: { code: 'capability_unavailable' } });
-  expect(mockCreate).not.toHaveBeenCalled();
-});
-
-test('bundleOffersManagedDelegation', () => {
-  expect(bundleOffersManagedDelegation(parentBundle)).toBe(true);
-  expect(
-    bundleOffersManagedDelegation({
-      ...parentBundle,
-      instructions: [agentActionInstructions(brand)],
-    }),
-  ).toBe(false);
-  expect(
-    bundleOffersManagedDelegation({ ...parentBundle, mcpServers: [] }),
-  ).toBe(false);
-});
-
-test('retire never throws', async () => {
-  mockPrisma.cloudChat.findMany.mockRejectedValueOnce(new Error('db down'));
-  await expect(
-    stopDelegatesOfRetiredChat(
-      7,
-      '0b6c5a1e-2d3f-4a8b-9c1d-2e3f4a5b6c7d',
-      'task',
-    ),
-  ).resolves.toBeUndefined();
-});
-
-test('retire queries only archived chats, scoped', async () => {
-  mockPrisma.cloudChat.findMany.mockResolvedValueOnce([]);
-  await stopDelegatesOfRetiredChat(
-    7,
-    '0b6c5a1e-2d3f-4a8b-9c1d-2e3f4a5b6c7d',
-    'chat',
-  );
-  expect(mockPrisma.cloudChat.findMany.mock.calls[0][0].where).toMatchObject({
-    archivedAt: { not: null },
-    externalId: '0b6c5a1e-2d3f-4a8b-9c1d-2e3f4a5b6c7d',
-  });
-  expect(
-    mockPrisma.cloudChat.findMany.mock.calls[0][0].where.OR,
-  ).toBeUndefined();
-});
-
-test("sends the child bundle in Core's session envelope", async () => {
-  mockPrisma.cloudChat.findUnique.mockResolvedValue({
-    activeCapabilityBundleDigest: 'cb:v1:abc',
-  });
-  mockBundle.mockResolvedValue({ bundle: parentBundle });
-  mockCreate.mockResolvedValue({
-    ok: true,
-    childChatId: 'child',
-    snapshot: snap(),
-  });
-  await spawnManagedDelegation(
-    { user, chat },
-    {
-      request: {
-        modelId: 'M1',
-        description: 'Review',
-        prompt: 'Do it',
-        executionMode: 'background',
-        contextPolicy: 'task_only',
-        isolation: 'shared_worktree',
-      },
-      parentTurnId: 'turn',
-      callKey: 'key',
-    },
-  );
-  const envelope = mockCreate.mock.calls[0][0].request.capabilityBundle;
-  expect(envelope.digest).toMatch(/^cb:v1:/);
-});
-
-test('an uncertain interrupt is not offered as a retry', async () => {
-  mockPrisma.cloudChat.findFirst.mockResolvedValue(null);
-  mockCore.interruptAgentDelegation.mockRejectedValueOnce(
-    new CoreApiError(504, 'timed out'),
-  );
-  expect(
-    await messageManagedDelegation(
-      { user, chat },
-      { delegationId: D1, operation: 'interrupt' },
-      'op',
-      'agent',
-    ),
-  ).toMatchObject({
-    ok: false,
-    error: { code: 'launch_uncertain', retryable: false },
-  });
-});
-
-test('spawn refuses a model outside the picker or locked', async () => {
-  for (const modelId of ['internal-hidden', 'LOCKED']) {
-    expect(
-      await spawnManagedDelegation(
-        { user, chat },
+  it.each<[string, Row, string, unknown[]]>([
+    [
+      'the chat’s guidance, read-only',
+      { thinkingLevel: 'high' },
+      'read_only',
+      ['workspace says hi', expect.stringMatching(/You are a delegate/)],
+    ],
+    [
+      'nothing from the chat when told not to inherit, with write access when given',
+      { inheritCapabilities: false, permissions: { writePaths: ['.'] } },
+      'full',
+      [expect.stringMatching(/You are a delegate/)],
+    ],
+  ])(
+    'gives a delegate %s, and never the chat’s own servers',
+    async (_name, over, writeGrant, instructions) => {
+      row().activeCapabilityBundleDigest = 'cb:v1:abc';
+      expect(await spawn(over)).toMatchObject({ ok: true });
+      expect(mockWorld.created).toEqual([
         {
-          request: {
-            modelId,
-            description: 'R',
-            prompt: 'P',
-            executionMode: 'background',
-            contextPolicy: 'task_only',
-            isolation: 'shared_worktree',
-          },
-          parentTurnId: 't',
-          callKey: 'k',
-        },
-      ),
-    ).toMatchObject({ ok: false, error: { code: 'route_unavailable' } });
-  }
-  expect(mockCreate).not.toHaveBeenCalled();
-});
-
-const spawnOn = (modelId: string) =>
-  spawnManagedDelegation(
-    { user, chat },
-    {
-      request: {
-        modelId,
-        description: 'R',
-        prompt: 'P',
-        executionMode: 'background',
-        contextPolicy: 'task_only',
-        isolation: 'shared_worktree',
-      },
-      parentTurnId: 't',
-      callKey: 'k',
-    },
-  );
-
-test("spawn resolves a model's label, gateway id or provider alias to its definition (CAN-6795)", async () => {
-  mockPrisma.cloudChat.findUnique.mockResolvedValue({
-    activeCapabilityBundleDigest: null,
-  });
-  mockCreate.mockResolvedValue({
-    ok: true,
-    childChatId: 'child',
-    snapshot: snap({
-      route: {
-        modelDefinitionId: 'def-haiku',
-        harness: 'CLAUDE',
-        thinkingEffort: null,
-        fastMode: false,
-      },
-    }),
-  });
-  for (const modelId of [
-    'anthropic/claude-haiku-4.5',
-    'claude-haiku-4.5',
-    'claude-haiku-4-5',
-    'CLAUDE-HAIKU-4-5',
-    'Claude Haiku 4.5',
-    'claude haiku 4.5',
-  ]) {
-    mockCreate.mockClear();
-    expect(await spawnOn(modelId)).toMatchObject({
-      ok: true,
-      value: {
-        requestedModelId: 'def-haiku',
-        requestedModelLabel: 'Claude Haiku 4.5',
-      },
-    });
-    expect(mockCreate.mock.calls[0][0].request.modelDefinitionId).toBe(
-      'def-haiku',
-    );
-  }
-});
-
-test("a member's gateway model named any way resolves through its byog id (CAN-6795)", async () => {
-  mockPrisma.cloudChat.findUnique.mockResolvedValue({
-    activeCapabilityBundleDigest: null,
-  });
-  mockCreate.mockResolvedValue({
-    ok: true,
-    childChatId: 'child',
-    snapshot: snap(),
-  });
-  for (const modelId of ['gateway', 'def-gw', 'byog/acme/model']) {
-    mockCreate.mockClear();
-    mockResolveGateway.mockClear();
-    mockResolveGateway.mockResolvedValueOnce('def-gw');
-    expect((await spawnOn(modelId)).ok).toBe(true);
-    // The byog id is what finds the definition and syncs it with the
-    // member's current gateway settings.
-    expect(mockResolveGateway.mock.calls).toEqual([['byog/acme/model']]);
-    expect(mockCreate.mock.calls[0][0].request.modelDefinitionId).toBe(
-      'def-gw',
-    );
-  }
-});
-
-test('spawn refuses an unknown, ambiguous or locked name with the current error (CAN-6795)', async () => {
-  for (const modelId of ['claude-haiku-5-5', 'Twin', 'twin', 'l']) {
-    expect(await spawnOn(modelId)).toMatchObject({
-      ok: false,
-      error: {
-        code: 'route_unavailable',
-        message:
-          'That model isn’t available for delegates. Pick one from ListDelegates with includeModels: true.',
-      },
-    });
-  }
-  expect(mockCreate).not.toHaveBeenCalled();
-});
-
-test('spawn accepts a gateway model by its stable id after its first use', async () => {
-  mockPrisma.cloudChat.findUnique.mockResolvedValue({
-    activeCapabilityBundleDigest: null,
-  });
-  mockCreate.mockResolvedValue({
-    ok: true,
-    childChatId: 'child',
-    snapshot: snap(),
-  });
-  mockResolveGateway.mockResolvedValueOnce('def-gw');
-  const result = await spawnManagedDelegation(
-    { user, chat },
-    {
-      request: {
-        modelId: 'byog/acme/model',
-        description: 'R',
-        prompt: 'P',
-        executionMode: 'background',
-        contextPolicy: 'task_only',
-        isolation: 'shared_worktree',
-      },
-      parentTurnId: 't',
-      callKey: 'k',
-    },
-  );
-  expect(result.ok).toBe(true);
-  expect(mockCreate.mock.calls[0][0].request.modelDefinitionId).toBe('def-gw');
-});
-
-test("spawn's first snapshot names the model as the picker does (CAN-6786)", async () => {
-  mockPrisma.cloudChat.findUnique.mockResolvedValue({
-    activeCapabilityBundleDigest: null,
-  });
-  mockCreate.mockResolvedValue({
-    ok: true,
-    childChatId: 'child',
-    snapshot: snap({
-      route: {
-        modelDefinitionId: 'def-gw',
-        harness: 'CLAUDE',
-        thinkingEffort: null,
-        fastMode: false,
-      },
-    }),
-  });
-  mockResolveGateway.mockResolvedValueOnce('def-gw');
-  const result = await spawnManagedDelegation(
-    { user, chat },
-    {
-      request: {
-        modelId: 'byog/acme/model',
-        description: 'R',
-        prompt: 'P',
-        executionMode: 'background',
-        contextPolicy: 'task_only',
-        isolation: 'shared_worktree',
-      },
-      parentTurnId: 't',
-      callKey: 'k',
-    },
-  );
-  expect(result).toMatchObject({
-    ok: true,
-    value: { requestedModelId: 'def-gw', requestedModelLabel: 'Gateway' },
-  });
-  // The catalog already named it; no definitions are read.
-  expect(mockDefinitions).not.toHaveBeenCalled();
-});
-
-describe("a cloud chat's own delegates, read and stopped through the web core (CAN-7245)", () => {
-  /**
-   * Core's delegation tree as agentic-core keeps it, at
-   * libs/prisma/src/database/agent-delegations-db.provider.ts @ 8166c08e:
-   * a caller session sees a delegation only in its own account and when it
-   * is an ancestor of the delegation's parent session (findVisibleDelegationTx
-   * :1831-1847, inSubtreeTx :1850-1871). A stop resolves its target that way
-   * first (stopTarget :769-797), so one outside the tree is
-   * DELEGATION_NOT_FOUND and nothing stops; a list returns the caller's
-   * subtree only (list :585-615, subtreeParentIdsTx :1873). A change there
-   * must change this fake.
-   */
-  interface FakeDelegation {
-    readonly delegationId: string;
-    readonly accountId: string;
-    readonly parentSessionId: string;
-    readonly parentDelegationId: string | null;
-    state: 'active' | 'closed';
-  }
-  const SESSION_PARENTS = new Map<string, string | null>([
-    ['sess-A', null],
-    ['sess-B', null],
-    // The session chat A's delegate runs in.
-    ['sess-A-child', 'sess-A'],
-  ]);
-  const DELEGATE_OF_CHAT_B = '9b2e7c14-6a3f-4d58-8e91-c0d4b7a2f365';
-  const DELEGATE_OF_ANOTHER_ACCOUNT = 'e4a8d2c6-1f7b-4e93-a5c0-3b9d6f8e2a17';
-  const NESTED_IN_CHAT_A = '2f9c6b3e-8d14-4a7f-b6e2-91c5a0d7e348';
-  let delegations: FakeDelegation[] = [];
-  const coreStops: { sessionId: string; delegationId: string }[] = [];
-
-  const isAncestor = (caller: string, sessionId: string): boolean => {
-    let current: string | null = sessionId;
-    while (current !== null) {
-      if (current === caller) return true;
-      current = SESSION_PARENTS.get(current) ?? null;
-    }
-    return false;
-  };
-  const visible = (
-    accountId: string,
-    caller: string,
-    delegationId: string,
-  ): FakeDelegation => {
-    const found = delegations.find(
-      (delegation) =>
-        delegation.delegationId === delegationId &&
-        delegation.accountId === accountId,
-    );
-    if (found === undefined || !isAncestor(caller, found.parentSessionId))
-      throw new CoreApiError(
-        404,
-        'Delegation not found',
-        'DELEGATION_NOT_FOUND',
-      );
-    return found;
-  };
-  const subtree = (accountId: string, caller: string): FakeDelegation[] =>
-    delegations.filter(
-      (delegation) =>
-        delegation.accountId === accountId &&
-        delegation.state === 'active' &&
-        isAncestor(caller, delegation.parentSessionId),
-    );
-
-  /** The child rows the web core's own lookup reads, by its real where. */
-  const rows = [
-    {
-      delegationId: DELEGATE_OF_CHAT_A,
-      spawnedByChatExternalId: 'chat-A',
-      delegationParentCoreSessionId: 'sess-A',
-    },
-    {
-      delegationId: DELEGATE_OF_CHAT_B,
-      spawnedByChatExternalId: 'chat-B',
-      delegationParentCoreSessionId: 'sess-B',
-    },
-  ];
-
-  beforeEach(() => {
-    delegations = [
-      {
-        delegationId: DELEGATE_OF_CHAT_A,
-        accountId: 'acct',
-        parentSessionId: 'sess-A',
-        parentDelegationId: null,
-        state: 'active',
-      },
-      {
-        delegationId: NESTED_IN_CHAT_A,
-        accountId: 'acct',
-        parentSessionId: 'sess-A-child',
-        parentDelegationId: DELEGATE_OF_CHAT_A,
-        state: 'active',
-      },
-      {
-        delegationId: DELEGATE_OF_CHAT_B,
-        accountId: 'acct',
-        parentSessionId: 'sess-B',
-        parentDelegationId: null,
-        state: 'active',
-      },
-      {
-        delegationId: DELEGATE_OF_ANOTHER_ACCOUNT,
-        accountId: 'acct-other',
-        parentSessionId: 'sess-X',
-        parentDelegationId: null,
-        state: 'active',
-      },
-    ];
-    coreStops.length = 0;
-    mockStoredOutcomes.clear();
-    mockOwnedChatSessions.clear();
-    mockOwnedChatSessions.set('chat-A', 'sess-A');
-    mockOwnedChatSessions.set('chat-B', 'sess-B');
-    mockPrisma.cloudChat.findFirst.mockImplementation(
-      (query: {
-        where: Record<string, unknown>;
-        select: Record<string, boolean>;
-      }) => {
-        const row = rows.find((candidate) =>
-          Object.entries(query.where).every(
-            ([field, value]) => Reflect.get(candidate, field) === value,
-          ),
-        );
-        return Promise.resolve(
-          row === undefined
-            ? null
-            : Object.fromEntries(
-                Object.keys(query.select).map((field) => [
-                  field,
-                  Reflect.get(row, field),
-                ]),
-              ),
-        );
-      },
-    );
-    mockCore.stopAgentDelegation.mockImplementation(
-      (accountId: string, sessionId: string, delegationId: string) => {
-        const target = visible(accountId, sessionId, delegationId);
-        coreStops.push({ sessionId, delegationId });
-        target.state = 'closed';
-        return Promise.resolve({ accepted: true });
-      },
-    );
-    mockCore.listAgentDelegations.mockImplementation(
-      (accountId: string, sessionId: string) =>
-        Promise.resolve({
-          items: subtree(accountId, sessionId).map((delegation) =>
-            snap({
-              delegationId: delegation.delegationId,
-              parentDelegationId: delegation.parentDelegationId,
+          parentTurnId: 'turn',
+          callKey: 'key',
+          description: 'Review',
+          prompt: 'Do it',
+          modelDefinitionId: 'M1',
+          ...('thinkingLevel' in over && { thinkingEffort: 'high' }),
+          writeGrant,
+          limits: { maxConcurrent: 5, maxDepth: 3 },
+          noticeBrand: BRAND,
+          capabilityBundle: {
+            digest: expect.stringMatching(/^cb:v1:/),
+            payload: expect.objectContaining({
+              instructions,
+              mcpServers: [expect.objectContaining({ name: 'canopy' })],
             }),
-          ),
-          nextCursor: null,
-        }),
-    );
-    mockCore.getAgentDelegation.mockImplementation(
-      (accountId: string, sessionId: string, delegationId: string) =>
-        Promise.resolve(
-          snap({
-            delegationId: visible(accountId, sessionId, delegationId)
-              .delegationId,
-          }),
-        ),
-    );
-    // Stop all's fence, under the workspace lock a claim takes.
-    mockPrisma.$transaction.mockImplementation(
-      (run: (tx: typeof mockTx) => Promise<unknown>) => run(mockTx),
-    );
-    mockPrisma.cloudChat.findUnique.mockResolvedValue({
-      id: 11,
-      workspaceId: 5,
-      delegationStopAllUntil: null,
-    });
-    mockPrisma.cloudChat.count.mockResolvedValue(0);
-  });
+          },
+        },
+      ]);
+    },
+  );
 
-  const session = webCoreTestSession(7);
-  const SCOPE = { workspaceId: 'ws-1', worktreeId: 'wt-1' };
-  /** One request through the web core operation, as the relay sends it. */
-  const call = (
-    method: string,
-    raw: Record<string, unknown>,
-  ): ReturnType<typeof outcome> => {
-    const definition =
-      method in CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS
-        ? Reflect.get(CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS, method)
-        : Reflect.get(CORE_MANAGED_DELEGATION_INSTRUCTION_DEFINITIONS, method);
-    const operation = Reflect.get(
-      WEB_CORE_MANAGED_DELEGATION_OPERATIONS,
-      method,
-    );
-    // The web core's dispatcher parses a request with its catalog schema.
-    const params: unknown = Reflect.get(Object(definition), 'params').parse(
-      raw,
-    );
-    return outcome(
-      Reflect.get(Object(operation), 'handle')({ session, params }),
-    );
-  };
-  const stopOf = (
-    chatId: string,
-    delegationId: string,
-    key: string,
-  ): Record<string, unknown> => ({
-    scope: SCOPE,
-    chatId,
-    delegationId,
-    _meta: { idempotencyKey: key },
-  });
-  const active = (delegationId: string): boolean =>
-    delegations.find((delegation) => delegation.delegationId === delegationId)
-      ?.state === 'active';
-
-  it('answers a foreign delegate not_found and stops nothing (a)', async () => {
-    for (const [delegationId, key] of [
-      ['not-a-uuid', 'k-a1'],
-      [DELEGATE_OF_ANOTHER_ACCOUNT, 'k-a2'],
-      ['7c1e4b9a-3d26-4f85-a0b7-e2d9c6f1a483', 'k-a3'],
-    ] as const)
-      await expect(
-        call(
-          'core.managedDelegation.stop',
-          stopOf('chat-A', delegationId, key),
-        ),
-      ).resolves.toEqual({ ok: false, error: DELEGATION_STOP_REFUSAL });
-    expect(coreStops).toEqual([]);
-    expect(active(DELEGATE_OF_ANOTHER_ACCOUNT)).toBe(true);
-  });
-
-  it("refuses another of the same user's chats' delegate, as it refuses a delegate that doesn't exist (b)", async () => {
-    const other = await call(
-      'core.managedDelegation.stop',
-      stopOf('chat-A', DELEGATE_OF_CHAT_B, 'k-b1'),
-    );
-    const missing = await call(
-      'core.managedDelegation.stop',
-      stopOf('chat-A', '7c1e4b9a-3d26-4f85-a0b7-e2d9c6f1a483', 'k-b2'),
-    );
-    expect(other).toEqual(missing);
-    expect(other).toEqual({ ok: false, error: DELEGATION_STOP_REFUSAL });
-    // The lookup found no row of chat A's for it, so Core was asked with
-    // chat A's own session, never chat B's, and refused.
-    expect(mockCore.stopAgentDelegation.mock.calls.map((c) => c[1])).toEqual([
-      'sess-A',
-      'sess-A',
-    ]);
-    expect(coreStops).toEqual([]);
-    expect(active(DELEGATE_OF_CHAT_B)).toBe(true);
-    // Its read is refused the same way.
-    await expect(
-      call('core.managedDelegation.get', {
-        scope: SCOPE,
-        chatId: 'chat-A',
-        delegationId: DELEGATE_OF_CHAT_B,
-      }),
-    ).resolves.toEqual({ ok: false, error: DELEGATION_STOP_REFUSAL });
-    // Chat A's own delegate stops, under chat A's session.
-    await expect(
-      call(
-        'core.managedDelegation.stop',
-        stopOf('chat-A', DELEGATE_OF_CHAT_A, 'k-b3'),
-      ),
-    ).resolves.toEqual({ ok: true, result: { accepted: true } });
-    expect(coreStops).toEqual([
-      { sessionId: 'sess-A', delegationId: DELEGATE_OF_CHAT_A },
-    ]);
-  });
-
-  it("stops all of a chat's own delegates and none of another chat's (c)", async () => {
-    await expect(
-      call('core.managedDelegation.stopAll', {
-        scope: SCOPE,
-        chatId: 'chat-A',
-        _meta: { idempotencyKey: 'k-c1' },
-      }),
-    ).resolves.toEqual({ ok: true, result: { stopped: 1 } });
-    // Its direct delegate stops (and its own delegates with it, in Core);
-    // chat B's delegate keeps running.
-    expect(coreStops).toEqual([
-      { sessionId: 'sess-A', delegationId: DELEGATE_OF_CHAT_A },
-    ]);
-    expect(active(DELEGATE_OF_CHAT_B)).toBe(true);
-    expect(
-      new Set(mockCore.listAgentDelegations.mock.calls.map((c) => c[1])),
-    ).toEqual(new Set(['sess-A']));
-    // The list it reads is chat A's tree only.
-    await expect(
-      call('core.managedDelegation.list', { scope: SCOPE, chatId: 'chat-B' }),
-    ).resolves.toMatchObject({
-      ok: true,
-      result: { items: [{ delegationId: DELEGATE_OF_CHAT_B }] },
-    });
-  });
-
-  it('answers the renderer-forged stop of the shared fixture exactly as it answers a missing delegate, and stops nothing (end to end, web half)', async () => {
-    const forged = await call(
-      FORGED_DELEGATION_STOP.method,
-      FORGED_DELEGATION_STOP.params,
-    );
-    const missing = await call(
-      MISSING_DELEGATION_STOP.method,
-      MISSING_DELEGATION_STOP.params,
-    );
-    expect(forged).toEqual(missing);
-    expect(forged).toEqual({ ok: false, error: DELEGATION_STOP_REFUSAL });
-    expect(coreStops).toEqual([]);
-    expect(active(DELEGATE_OF_CHAT_A)).toBe(true);
-    // Chat B stopping its own delegate is allowed by design: the same user
-    // owns it, and the web lets them.
-    await expect(
-      call(
-        'core.managedDelegation.stop',
-        stopOf('chat-B', DELEGATE_OF_CHAT_B, 'k-own'),
-      ),
-    ).resolves.toEqual({ ok: true, result: { accepted: true } });
-  });
-
-  it('answers a repeated stop or Stop all with the same idempotency key with its first outcome, and never stops twice', async () => {
-    const stop = stopOf('chat-A', DELEGATE_OF_CHAT_A, 'k-repeat');
-    const first = await call('core.managedDelegation.stop', stop);
-    expect(first).toEqual({ ok: true, result: { accepted: true } });
-    // The delegate is back as a new run under the same id: a replay must
-    // not stop it.
-    const again = delegations.find(
-      (delegation) => delegation.delegationId === DELEGATE_OF_CHAT_A,
-    );
-    if (again !== undefined) again.state = 'active';
-    await expect(call('core.managedDelegation.stop', stop)).resolves.toEqual(
-      first,
-    );
-    expect(coreStops).toHaveLength(1);
-    expect(active(DELEGATE_OF_CHAT_A)).toBe(true);
-
-    const stopAll = {
-      scope: SCOPE,
-      chatId: 'chat-A',
-      _meta: { idempotencyKey: 'k-repeat-all' },
+  it.each([
+    ['the owner’s limits', 6, 12, { maxDepth: 6, maxConcurrent: 12 }],
+    ['defaults for invalid limits', 9, 0, { maxDepth: 3, maxConcurrent: 5 }],
+  ])('sends %s', async (_name, depth, concurrent, limits) => {
+    mockWorld.settings = {
+      cloudDelegationMaxDepth: depth,
+      cloudDelegationMaxConcurrent: concurrent,
     };
-    const all = await call('core.managedDelegation.stopAll', stopAll);
-    expect(all).toEqual({ ok: true, result: { stopped: 1 } });
-    if (again !== undefined) again.state = 'active';
+    await spawn();
+    expect(mockWorld.created).toMatchObject([{ limits }]);
+  });
+
+  it.each([
+    ['anthropic/claude-haiku-4.5', 'def-haiku', 'Claude Haiku 4.5'],
+    ['CLAUDE-HAIKU-4-5', 'def-haiku', 'Claude Haiku 4.5'],
+    ['claude haiku 4.5', 'def-haiku', 'Claude Haiku 4.5'],
+    ['gateway', 'def-gw', 'Gateway'],
+    ['def-gw', 'def-gw', 'Gateway'],
+    ['byog/acme/model', 'def-gw', 'Gateway'],
+  ])('runs %s on the model it names', async (modelId, model, label) => {
+    expect(await spawn({ modelId })).toMatchObject({
+      ok: true,
+      value: { requestedModelId: model, requestedModelLabel: label },
+    });
+    expect(mockWorld.created).toMatchObject([{ modelDefinitionId: model }]);
+  });
+
+  it.each<[string, Row, string]>([
+    [
+      'narrower write access than it can enforce',
+      { permissions: { writePaths: ['src'] } },
+      'capability_unavailable',
+    ],
+    ['an unknown model', { modelId: 'claude-haiku-5-5' }, 'route_unavailable'],
+    ['an empty model name', { modelId: '' }, 'route_unavailable'],
+    ['a locked model', { modelId: 'LOCKED' }, 'route_unavailable'],
+    ['a locked model by its label', { modelId: 'l' }, 'route_unavailable'],
+    ['a name two models share', { modelId: 'twin' }, 'route_unavailable'],
+    ['an unknown thinking level', { thinkingLevel: 'x' }, 'invalid_request'],
+  ])('refuses %s', async (_name, over, code) => {
+    expect(await spawn(over)).toMatchObject({ ok: false, error: { code } });
+    expect(mockWorld.created).toEqual([]);
+  });
+
+  it('starts nothing when the owner’s limits cannot be read', async () => {
+    mockWorld.settings = new Error('db down');
+    expect(await spawn()).toMatchObject({
+      ok: false,
+      error: { code: 'runtime_error', retryable: true },
+    });
+    expect(mockWorld.created).toEqual([]);
+  });
+
+  it('refuses the agent of a chat that used cloud memory', async () => {
+    row().memoryUsedAt = new Date();
+    const session = webCoreTestSession(7);
     await expect(
-      call('core.managedDelegation.stopAll', stopAll),
-    ).resolves.toEqual(all);
-    expect(coreStops).toHaveLength(2);
-    expect(active(DELEGATE_OF_CHAT_A)).toBe(true);
+      WEB_CORE_MANAGED_DELEGATION_OPERATIONS['core.managedDelegation.spawn']
+        .handle({
+          session: {
+            ...session,
+            auth: {
+              kind: 'agent-chat',
+              chatId: 'chat-A',
+              delegationCall: { parentTurnId: 'turn', callKey: 'key' },
+            },
+          },
+          params: {
+            scope: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+            chatId: 'chat-A',
+            ...REQUEST,
+            _meta: { idempotencyKey: 'key' },
+          },
+        })
+        .catch(delegationErrorOfOperation),
+    ).resolves.toMatchObject({ code: 'policy_blocked', retryable: false });
+    expect(mockWorld.created).toEqual([]);
+  });
+
+  it.each([
+    ['a chat with the tools and their guidance', PARENT_BUNDLE, true],
+    [
+      'no chat without the guidance',
+      { ...PARENT_BUNDLE, instructions: [agentActionInstructions(BRAND)] },
+      false,
+    ],
+    ['no chat without the tools', { ...PARENT_BUNDLE, mcpServers: [] }, false],
+  ])('is offered to %s', (_name, bundle, offered) => {
+    expect(bundleOffersManagedDelegation(bundle)).toBe(offered);
   });
 });
 
-test('refuses delegation after tool memory exposure even without a memory bundle', async () => {
-  mockPrisma.cloudChat.findUnique.mockResolvedValue({
-    activeCapabilityBundleDigest: null,
-    memoryUsedAt: new Date(),
-  });
-  await expect(
-    spawnManagedDelegation(
-      { user, chat },
-      {
-        request: {
-          modelId: 'M1',
-          description: 'Review',
-          prompt: 'Do it',
-          executionMode: 'background',
-          contextPolicy: 'task_only',
-          isolation: 'shared_worktree',
-        },
-        parentTurnId: 'turn',
-        callKey: 'exposed',
-      },
-    ),
-  ).resolves.toMatchObject({
-    ok: false,
-    error: { code: 'policy_blocked', retryable: false },
-  });
-  mockOwnedChatSessions.set(chat.chatId, chat.coreAgentSessionId);
+describe('a person’s access to the delegates of a chat', () => {
   const session = webCoreTestSession(7);
-  const operation =
-    WEB_CORE_MANAGED_DELEGATION_OPERATIONS['core.managedDelegation.spawn'];
-  await expect(
-    operation
-      .handle({
-        session: {
-          ...session,
-          auth: {
-            kind: 'agent-chat',
-            chatId: chat.chatId,
-            delegationCall: { parentTurnId: 'turn', callKey: 'exposed-tool' },
-          },
-        },
+  const scope = { workspaceId: 'ws-1', worktreeId: 'wt-1' };
+  const operations = WEB_CORE_MANAGED_DELEGATION_OPERATIONS;
+  const get = (chatId: string, delegationId: string) =>
+    outcome(
+      operations['core.managedDelegation.get'].handle({
+        session,
+        params: { scope, chatId, delegationId },
+      }),
+    );
+  const stop = (chatId: string, delegationId: string) =>
+    outcome(
+      operations['core.managedDelegation.stop'].handle({
+        session,
         params: {
-          scope: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
-          chatId: chat.chatId,
-          modelId: 'M1',
-          description: 'Review',
-          prompt: 'Do it',
-          executionMode: 'background',
-          contextPolicy: 'task_only',
-          isolation: 'shared_worktree',
-          _meta: { idempotencyKey: 'exposed-tool' },
+          scope,
+          chatId,
+          delegationId,
+          _meta: { idempotencyKey: `${chatId}:${delegationId}` },
         },
-      })
-      .catch(delegationErrorOfOperation),
-  ).resolves.toMatchObject({ code: 'policy_blocked', retryable: false });
-  expect(mockCreate).not.toHaveBeenCalled();
+      }),
+    );
+  const stopAll = () =>
+    outcome(
+      operations['core.managedDelegation.stopAll'].handle({
+        session,
+        params: {
+          scope,
+          chatId: 'chat-A',
+          _meta: { idempotencyKey: 'all' },
+        },
+      }),
+    );
+  const refused = { ok: false, error: DELEGATION_STOP_REFUSAL };
+  const forged = FORGED_DELEGATION_STOP.params;
+
+  it.each([
+    ['a malformed id', 'chat-A', 'not-a-uuid'],
+    ['a missing delegate', 'chat-A', id(40)],
+    ['another account’s delegate', 'chat-A', OF_ANOTHER_ACCOUNT],
+    ['a delegate of the person’s other chat', 'chat-A', OF_CHAT_B],
+    ['a delegate a forged request names', forged.chatId, forged.delegationId],
+  ])(
+    'refuses %s with the same answer, and stops nothing',
+    async (_name, chatId, delegationId) => {
+      const before = active();
+      expect(await get(chatId, delegationId)).toEqual(refused);
+      expect(await stop(chatId, delegationId)).toEqual(refused);
+      expect(active()).toEqual(before);
+    },
+  );
+
+  it.each([
+    [
+      'stop',
+      () => stop('chat-A', DELEGATE_OF_CHAT_A),
+      { ok: true, result: { accepted: true } },
+    ],
+    ['stopAll', stopAll, { ok: true, result: { stopped: 1 } }],
+  ])(
+    '%s ends only the chat’s own delegates, and a repeat stops nothing more',
+    async (_name, send, answer) => {
+      expect(await send()).toEqual(answer);
+      expect(active()).toEqual([OF_CHAT_B, OF_ANOTHER_ACCOUNT]);
+      mockWorld.delegates.forEach((one) => (one.state = 'active'));
+      expect(await send()).toEqual(answer);
+      expect(active()).toHaveLength(4);
+    },
+  );
 });

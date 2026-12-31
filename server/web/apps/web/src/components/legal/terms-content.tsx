@@ -3,13 +3,6 @@ import type { JSX } from 'react';
 import { LegalDocument } from '@/components/landing/legal-document';
 import { LEGAL_ENTITY } from '@/lib/landing-copy';
 
-/**
- * This Terms of Service mirrors the structure and tone of the Unstoppable
- * Domains terms, adapted for an AI-powered development environment. The product
- * is a developer tool: there is intentionally NOTHING here about blockchain,
- * web3, crypto, NFTs, wallets, or domains.
- */
-
 interface LegalSection {
   heading: string;
   body: string[];
@@ -17,7 +10,6 @@ interface LegalSection {
 
 const EFFECTIVE_DATE = 'October 6, 2026';
 
-/** The entity's name ends in "Inc.", which closes the sentence too. */
 const INTRO = `Please read these Terms carefully. They govern your use of the Service provided by ${LEGAL_ENTITY}${LEGAL_ENTITY.endsWith('.') ? '' : '.'}`;
 
 const SECTIONS: LegalSection[] = [
@@ -132,11 +124,6 @@ const SECTIONS: LegalSection[] = [
   },
 ];
 
-/**
- * The closing Contact section, named by the brand's `web.legalEmail`
- * (CAN-7958). A brand without one omits the section; it is the last one, so
- * no other heading's number shifts.
- */
 function contactSection(contactEmail: string): LegalSection {
   return {
     heading: '17. Contact',
@@ -146,18 +133,11 @@ function contactSection(contactEmail: string): LegalSection {
   };
 }
 
-/**
- * Readable Terms of Service body. Rendered inside the legal page layout
- * (shared header/footer). Token-styled typography via plain Tailwind, since the
- * repo has no typography plugin.
- */
 export function TermsContent({
   contactEmail,
   layout = 'plain',
 }: {
-  /** The resolved brand's `web.legalEmail`; null omits the Contact section. */
   contactEmail: string | null;
-  /** `landing` is the redesigned marketing page (see `LegalDocument`). */
   layout?: 'plain' | 'landing';
 }): JSX.Element {
   const sections =

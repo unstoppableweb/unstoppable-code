@@ -11,8 +11,6 @@ const dateTimeSchema = z.iso.datetime().max(40);
 export const MEMORY_FACTS_LIST_DEFAULT_LIMIT = 6;
 export const MEMORY_FACTS_LIST_MAX_LIMIT = 6;
 
-// These character caps are sized against worst-case JSON escaping (six bytes
-// per UTF-16 code unit), not only the UTF-8 size of ordinary text.
 const MAX_FACT_TEXT = 512;
 const MAX_EVIDENCE_QUOTE = 256;
 const MAX_ENTITY_NAME = 64;

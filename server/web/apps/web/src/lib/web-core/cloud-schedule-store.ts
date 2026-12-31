@@ -1,18 +1,3 @@
-// ---------------------------------------------------------------------------
-// The cloud schedules' store (CAN-6914, plan CP-46) over Prisma. See
-// `cloud-schedules.ts` for the rules.
-//
-// - A tick leases due schedules with `FOR UPDATE SKIP LOCKED`, as the cloud
-//   watcher poller leases watchers, and writes a schedule only while its
-//   lease and revision still hold. The scheduler's writes are raw SQL so they
-//   never move `updated_at`: the schedule's own changes keep it, and a
-//   revision is armed from the last of them.
-// - A slot is a `core.initiatedWork.run` web core operation keyed by its
-//   receipt, with its start frozen in the operation's `startParams`, and one
-//   `web_core_cloud_schedule_firings` row, unique per schedule and slot and
-//   per operation, made from that start; a retry restores the first record's.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
@@ -73,12 +58,10 @@ const STATUS_TO_ROW: Readonly<
 
 const GateSchema = z.enum(INITIATED_WORK_GATES);
 
-/** The cancellation `abandonUnadmittedCloudRun` records. */
 const AbandonedCancellationSchema = z.object({
   requestedBy: z.literal('cloud-schedules'),
 });
 
-/** A firing operation's `startParams`: its person and the start it froze. */
 const RunStartSchema = z.strictObject({
   cloudSchedule: z.strictObject({
     v: z.literal(1),
@@ -89,7 +72,6 @@ const RunStartSchema = z.strictObject({
 type RunStart = z.output<typeof RunStartSchema>['cloudSchedule'];
 
 function json(value: unknown): Prisma.InputJsonValue {
-  // Plain JSON by construction: strings, numbers and nested records.
   return z.json().parse(JSON.parse(JSON.stringify(value))) ?? {};
 }
 
@@ -136,7 +118,6 @@ function toFiring(row: FiringWithOperation): CloudScheduleFiring {
   };
 }
 
-/** A firing from its operation's recorded start; skipped when one exists. */
 async function insertRecordedFiring(
   operationRowId: number,
   start: RunStart,
@@ -174,15 +155,8 @@ const ActiveRunKeysSchema = z.array(
   z.object({ idempotency_key: z.string().nullable() }),
 );
 
-/** Bounds the active-run read; a schedule has one active run at a time. */
 const CLOUD_SCHEDULE_ACTIVE_RUNS_MAX = 100;
 
-/**
- * Takes a firing's row lock in a run insert's transaction and refuses the
- * insert unless the firing is still launching: the unapproved skip takes the
- * same lock, so a scheduled start's run and that skip never both land
- * (CAN-5782).
- */
 export async function lockLaunchingFiring(
   tx: Prisma.TransactionClient,
   firingId: string,
@@ -208,7 +182,6 @@ const FiringLockSchema = z.object({
   claim_token: z.string().nullable(),
 });
 
-/** Whether a firing is still launching, so its start may record a run. */
 export async function cloudScheduleFiringLaunching(
   firingId: string,
 ): Promise<boolean> {
@@ -252,8 +225,6 @@ export const PRISMA_CLOUD_SCHEDULE_STORE: CloudScheduleStore = {
       try {
         schedule = pipelineScheduleRowOf(row);
       } catch {
-        // A row the checks allow always maps; one that doesn't stays
-        // leased until it lapses rather than fire as something else.
         continue;
       }
       claims.push({
@@ -295,9 +266,6 @@ export const PRISMA_CLOUD_SCHEDULE_STORE: CloudScheduleStore = {
   },
 
   async recordFiring({ receiptKey, launch, userId, owner, origin, now }) {
-    // The slot counts as fired before its firing exists (CAN-6917): a tick
-    // that dies between the two loses the slot rather than letting a
-    // desktop that takes the schedule back fire it again.
     await prisma.$executeRaw(Prisma.sql`
       UPDATE cloud_workflow_schedules
          SET fired_through = GREATEST(coalesce(fired_through, ${new Date(launch.slot.at)}), ${new Date(launch.slot.at)})
@@ -309,16 +277,13 @@ export const PRISMA_CLOUD_SCHEDULE_STORE: CloudScheduleStore = {
       scope: {},
       owner,
       origin,
-      // No person asked: the schedule did, for its owner.
       initiatorId: null,
       receipt: {
         caller: CLOUD_SCHEDULE_CALLER,
         idempotencyKey: receiptKey,
         fingerprint: sha256(receiptKey),
       },
-      // The start travels with the receipt, so a replay restores it.
       startParams: RunStartSchema.parse(
-        // Plain JSON by construction: the start's strings and numbers.
         JSON.parse(JSON.stringify({ cloudSchedule: { v: 1, userId, launch } })),
       ),
       now,
@@ -375,12 +340,7 @@ export const PRISMA_CLOUD_SCHEDULE_STORE: CloudScheduleStore = {
 
   async claimFirings({ now, leaseUntil, limit }) {
     if (limit <= 0) return [];
-    // One token per claim: only this claim settles what it launches.
     const claimToken = randomUUID();
-    // Claims are serialized, and each takes at most one firing of a
-    // schedule, none while another of its firings holds a live claim: a
-    // schedule's starts are decided one at a time, so its busy check and
-    // its start act as one step and two drains never start two of its runs.
     const claimed = await prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${'cloud-schedule-firings:claim'}, 0))`;
       return ClaimedIdsSchema.parse(
@@ -474,7 +434,6 @@ export const PRISMA_CLOUD_SCHEDULE_STORE: CloudScheduleStore = {
               message: bounded(change.message),
               failureCode: change.failureCode?.slice(0, 512) ?? null,
               nextAttemptAt: null,
-              // The cleanup intent, in the same write as the refusal.
               ...(change.worktreeId === undefined
                 ? {}
                 : { worktreeId: change.worktreeId }),
@@ -487,7 +446,6 @@ export const PRISMA_CLOUD_SCHEDULE_STORE: CloudScheduleStore = {
   },
 
   async activeRunKeys(scheduleId) {
-    // Every owner's: a schedule moved to another owner keeps its last run.
     const rows = ActiveRunKeysSchema.parse(
       await prisma.$queryRaw(Prisma.sql`
         SELECT DISTINCT "idempotency_key" FROM "web_core_operations"
@@ -543,7 +501,6 @@ export const PRISMA_CLOUD_SCHEDULE_STORE: CloudScheduleStore = {
         now,
       });
     } catch (error) {
-      // Another drain ended it first with the same record.
       if (error instanceof WebCoreRunRecordError && error.code === 'conflict')
         return;
       throw error;
@@ -621,8 +578,6 @@ export const PRISMA_CLOUD_SCHEDULE_STORE: CloudScheduleStore = {
           gate: 'executionContext',
           message: bounded(change.message),
           failureCode: change.failureCode.slice(0, 512),
-          // From here they count and time its worktree cleanup's tries: due
-          // now, in line behind cleanups that came due earlier.
           attempts: 0,
           nextAttemptAt: new Date(),
           ...(change.worktreeId === undefined
@@ -696,8 +651,6 @@ export const PRISMA_CLOUD_SCHEDULE_STORE: CloudScheduleStore = {
         kind: CLOUD_SCHEDULE_RUN_KIND,
         retainUntil: { lte: now },
         status: { in: ['COMPLETED', 'FAILED', 'CANCELLED'] },
-        // A firing still holding a worktree cleanup keeps its record until
-        // the cleanup is done (CAN-5782).
         NOT: {
           scheduleFiring: {
             is: {
@@ -712,7 +665,6 @@ export const PRISMA_CLOUD_SCHEDULE_STORE: CloudScheduleStore = {
       orderBy: { retainUntil: 'asc' },
       take: limit,
     });
-    // Its firing goes with it (ON DELETE CASCADE).
     const runs =
       rows.length === 0
         ? 0
@@ -721,7 +673,6 @@ export const PRISMA_CLOUD_SCHEDULE_STORE: CloudScheduleStore = {
               where: { id: { in: rows.map((row) => row.id) } },
             })
           ).count;
-    // A snapshot kept for a firing that settled since goes too.
     return runs + (await deleteUnneededWorkflowSnapshots(prisma, { limit }));
   },
 };

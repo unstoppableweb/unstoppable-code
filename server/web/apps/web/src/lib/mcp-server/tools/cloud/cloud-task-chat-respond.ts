@@ -431,8 +431,6 @@ async function run(
       });
       return storedResult(saved);
     } catch {
-      // The service accepted the answer. A receipt-storage failure cannot
-      // turn that known outcome into an unknown dispatch.
       return storedResult(output);
     }
   } catch {
@@ -441,8 +439,6 @@ async function run(
       return { ok: false, error: unavailable() };
     }
     if (claimToken !== undefined && !answered) {
-      // A service/network error may have answered the question. Keep its
-      // claim pending; retries must not claim a proved no-effect outcome.
       return {
         ok: false,
         error: toolError(

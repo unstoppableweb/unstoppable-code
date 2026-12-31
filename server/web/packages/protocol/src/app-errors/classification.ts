@@ -19,7 +19,6 @@ export interface ErrorClassification {
   copy?: AppErrorCopy;
 }
 
-/** Mark at the trusted source, without replacing or enumerably changing it. */
 export function classifyError<ErrorValue, Code extends AppErrorCode>(
   error: ErrorValue,
   code: Code,
@@ -36,15 +35,10 @@ export function classifyError<ErrorValue, Code extends AppErrorCode>(
         configurable: true,
       });
     }
-  } catch {
-    // Frozen objects and hostile proxies still propagate unchanged.
-  }
+  } catch {}
   return error;
 }
 
-/** Outermost usable marker wins; inspect the value and at most four causes.
- * Validation belongs to the consumer so this module never loads the catalog
- * or Zod into runtime-light protocol entrypoints. */
 export function readErrorClassification(
   error: unknown,
   usable: (
@@ -64,9 +58,7 @@ export function readErrorClassification(
     try {
       const candidate: unknown = Reflect.get(current, marker);
       if (usable(candidate)) return candidate;
-    } catch {
-      // An unusable marker does not hide a usable cause.
-    }
+    } catch {}
     try {
       current = Reflect.get(current, 'cause');
     } catch {
@@ -76,7 +68,6 @@ export function readErrorClassification(
   return undefined;
 }
 
-// Exhaustive, type-checked code membership without loading the runtime catalog.
 const classificationCodes: Record<AppErrorCode, true> = {
   'app.unexpected': true,
   'app.runtime_unreachable': true,
@@ -116,6 +107,7 @@ const classificationCodes: Record<AppErrorCode, true> = {
   'external.worktree_branch_in_use': true,
   'external.bot_work_limit': true,
   'external.bot_work_limit_unreadable': true,
+  'external.worktree_origin_unchecked': true,
   'external.sign_in_start_unavailable': true,
   'external.worktree_branch_not_found': true,
   'external.worktree_branch_changed': true,
@@ -132,6 +124,16 @@ const classificationCodes: Record<AppErrorCode, true> = {
   'external.shared_plugin_version_unavailable': true,
   'external.shared_plugin_not_installed': true,
   'external.file_comment_unchangeable': true,
+  'external.worktree_combine_unavailable': true,
+  'external.chat_message_saved_not_sent': true,
+  'external.chat_message_not_sent': true,
+  'external.chat_message_delivery_unknown': true,
+  'external.chat_unread': true,
+  'external.chat_history_owed': true,
+  'external.chat_history_owed_until_back': true,
+  'external.chat_plugins_unread': true,
+  'external.worktree_message_queued': true,
+  'external.worktree_chats_unchecked': true,
   'external.remote_request_timed_out': true,
   'external.sign_in_timed_out': true,
   'external.sign_in_incomplete': true,

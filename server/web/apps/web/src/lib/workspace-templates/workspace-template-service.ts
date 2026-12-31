@@ -56,10 +56,6 @@ import {
 } from '@/lib/shared-resources/shared-resource-auth';
 import { CLOUD_WORKSPACE_REVISION_BUMP } from '@/lib/cloud/cloud-workspace-revision';
 
-/**
- * A refused audience that keeps the shared-resource refusal body, so share
- * clients can explain an organization without a plan or a viewer role.
- */
 class WorkspaceTemplateRefusalError extends WorkspaceTemplateServiceError {
   constructor(
     status: number,
@@ -70,12 +66,6 @@ class WorkspaceTemplateRefusalError extends WorkspaceTemplateServiceError {
   }
 }
 
-/**
- * Refuses an install before any of the template's skills is created when one
- * of them looks like it holds a secret, so a refused install writes no skill.
- * The person installing can't edit the template, so the copy points them to
- * whoever shared it.
- */
 function assertTemplateSkillsHoldNoSecret(
   document: SharedWorkspaceTemplateDocument,
 ): void {
@@ -92,14 +82,6 @@ function assertTemplateSkillsHoldNoSecret(
   }
 }
 
-/**
- * Whether an existing share's new audience reaches people it doesn't reach
- * now. A public share already reaches everyone, so moving it never widens it,
- * and an organization share moved to one of that organization's own teams
- * narrows it. Anything else that changes the audience widens it: a team to
- * its organization, one team to another, or anything to public. A team whose
- * organization can't be read counts as widening.
- */
 async function templateAudienceWidens(
   tx: Prisma.TransactionClient,
   current: {
@@ -235,11 +217,6 @@ function recordTemplatePublication(
   });
 }
 
-/**
- * Tell installers a template they installed was republished with new content.
- * Runs after the owner's write commits, only when the pinned hash moved.
- * Scheduling must never fail that save.
- */
 function scheduleTemplateRepublishNotification(
   shareId: number,
   previousContentHash: string,
@@ -255,22 +232,9 @@ function scheduleTemplateRepublishNotification(
       actorUserId,
       trigger: 'template-republish',
     });
-  } catch {
-    // The notify service already swallows its own failures.
-  }
+  } catch {}
 }
 
-// Re-exported so the existing route, action, and test call sites keep importing
-// these from the service. The definitions live in the leaf module so the
-// curated Blueprint seed can take them without this file's Prisma/Next graph.
-//
-// The re-export means production reaches ONE class through two specifiers, so
-// `instanceof WorkspaceTemplateServiceError` (which `serializeWorkspaceTemplateError`
-// depends on) holds for errors thrown from either. A test that `jest.mock`s
-// this module with a locally declared error class breaks that identity, and
-// would silently turn a 4xx from `blueprint-admin-service` into a 500. Every
-// such test today also mocks `blueprint-admin-service`, which is what keeps
-// them correct; keep mocking both, or mock neither.
 export {
   hashWorkspaceTemplateDocument,
   WorkspaceTemplateServiceError,
@@ -295,7 +259,6 @@ export interface ResolvedTemplateAudience {
   ownerOrganizationId: number | null;
 }
 
-/** Checks the caller may share to the audience; reads outside any transaction. */
 export async function resolveTemplateAudience(
   user: CurrentCanopyApiUser,
   input: WorkspaceTemplateAudienceInput,
@@ -345,11 +308,6 @@ function validatedDocument(
   return result.document;
 }
 
-/**
- * CAN-10044 rule W4: a desktop's publication keeps the plugin pins its main
- * process read from its own catalog (`keepPluginPins`); a cloud workspace's
- * has no reviewed commit to pin, so it keeps the unpinned read.
- */
 function validatedPublicationDocument(
   value: unknown,
   keepPluginPins = false,
@@ -580,11 +538,6 @@ export interface SourceWorkspaceTemplatePublishResult extends WorkspaceTemplateS
   created: boolean;
 }
 
-/**
- * A caller's transaction to write in (CAN-6924: the web core commits its
- * replay outcome with the share). Effects that must follow the commit, such
- * as notifications and share events, go to `afterCommit`.
- */
 export interface TemplateShareTransaction {
   readonly tx: Prisma.TransactionClient;
   readonly afterCommit: (effect: () => void) => void;
@@ -596,15 +549,11 @@ export async function publishWorkspaceTemplateShareForSource(
   value: unknown,
   options: {
     skillPackages?: Array<{ clientKey: string; packageId: number }>;
-    /** Resolved before a caller's transaction, whose connection it can't share. */
     resolvedAudience?: ResolvedTemplateAudience;
   } & WorkspaceTemplateAudienceInput = {},
   inTransaction?: TemplateShareTransaction,
 ): Promise<SourceWorkspaceTemplatePublishResult> {
   const document = validatedPublicationDocument(value);
-  // A new share is always checked. Republishing the same text to the same or
-  // a narrower audience isn't, so a stored share can still be narrowed
-  // (CAN-7325, the rule CAN-7226 uses for skill updates).
   const secretRefusal = templatePublicationSecretRefusal(document);
   const pinnedContentHash = hashDocument(document);
   const audience =
@@ -973,8 +922,6 @@ export async function republishWorkspaceTemplateShare(
       current,
       audience?.audience ?? current.audience,
     );
-    // New text, or the same text reaching people it doesn't reach now, is a
-    // publication; the same text to the same or a narrower audience isn't.
     if (
       secretRefusal &&
       (current.pinnedContentHash !== pinnedContentHash ||
@@ -1098,7 +1045,6 @@ async function readWorkspaceTemplateShareSnapshot(
   options: {
     clientPackageVersion?: number | null;
     user?: CurrentCanopyApiUser;
-    /** CAN-10044: 2 reads plugin pins; anything less, or absent, doesn't. */
     readerVersion?: number;
   } = {},
 ): Promise<PublicWorkspaceTemplateShareSnapshot | null> {
@@ -1142,8 +1088,6 @@ async function readWorkspaceTemplateShareSnapshot(
     !canReadWorkspaceTemplateShare(options.user, share)
   )
     return null;
-  // A reader 1 parses exactly as before, so a stored pin it can't read never
-  // hides the share from it.
   const readerVersion = options.readerVersion ?? 1;
   const parsed = validateSharedWorkspaceTemplateDocument(share.pinnedDocument, {
     keepPluginPins: readerVersion >= SHARED_WORKSPACE_TEMPLATE_READER_VERSION,
@@ -1179,8 +1123,6 @@ async function readWorkspaceTemplateShareSnapshot(
     externalId: share.externalId,
     template: workspaceTemplateForReader(parsed.document, readerVersion),
     contentHash: share.pinnedContentHash,
-    // CAN-10044 rule U1: say that this template is a reader-2 projection, so
-    // a reader compares pins only with a web that stores and serves them.
     ...(readerVersion >= SHARED_WORKSPACE_TEMPLATE_READER_VERSION
       ? { readerVersion: SHARED_WORKSPACE_TEMPLATE_READER_VERSION }
       : {}),
@@ -1208,7 +1150,6 @@ export async function getPublicWorkspaceTemplateShare(
   return readWorkspaceTemplateShareSnapshot(externalId, options);
 }
 
-/** Member-authorized pinned snapshot for Team and Organization recipients. */
 export async function getReadableWorkspaceTemplateShare(
   user: CurrentCanopyApiUser,
   externalId: string,
@@ -1236,18 +1177,7 @@ export async function seedCuratedBlueprintWorkspace(
   externalId: string,
   expectedContentHash: string,
   name?: string,
-  /**
-   * The caller's own workspace uuid claim, forwarded verbatim so a retried
-   * seed (the create can come back 503 + `Retry-After` while the account's
-   * tenancy provisions) replays onto the SAME row instead of creating a
-   * second seeded workspace.
-   */
   claimedWorkspaceExternalId?: string,
-  /**
-   * Internal owner organization id (CAN-3458), already membership-checked by
-   * the caller through `resolveCloudWorkspaceOwnerOrganization`. Null =
-   * Personal.
-   */
   ownerOrganizationId: number | null = null,
 ): Promise<SeedCuratedBlueprintWorkspaceResult> {
   if (!isUuid(externalId)) {
@@ -1309,7 +1239,6 @@ export async function seedCuratedBlueprintWorkspace(
   return { workspace, unresolvedRefs: [] };
 }
 
-/** Create from a member-visible Team/Organization template after rechecking its pin. */
 export async function seedSharedWorkspaceTemplateWorkspace(
   user: Pick<CurrentCanopyApiUser, 'id'>,
   externalId: string,
@@ -1532,8 +1461,6 @@ export async function installWorkspaceTemplateShare(
       throw new WorkspaceTemplateServiceError(404, 'Share not found.');
     }
     const reservationData = {
-      // The reservation row intentionally defers best-effort sandbox minting.
-      // The first chat uses the ordinary lazy workspace sandbox path.
       accountId: account.id,
       archivedAt: claimedAt,
       name: parsed.document.name,
@@ -1570,8 +1497,6 @@ export async function installWorkspaceTemplateShare(
     if (!current)
       throw new WorkspaceTemplateServiceError(404, 'Project not found.');
     existing = current;
-    // An installer can detach this row between our upsert and lock acquisition.
-    // Retry against the account/share slot rather than claiming it twice.
     if (existing.installedFromTemplateShareId !== share.id) {
       throw new WorkspaceTemplateServiceError(
         409,
@@ -1698,8 +1623,6 @@ export async function installWorkspaceTemplateShare(
           installedFromTemplateClaimedAt: null,
         },
       });
-      // The claim wrote the install record. Drop it while the install is
-      // still unfinished and ours, so a failed install sends no update emails.
       if (released.count === 1)
         await removeWorkspaceTemplateCloudInstall(tx, {
           userId: user.id,

@@ -26,7 +26,6 @@ export interface CloudChatDebugInfo {
   }[];
 }
 
-/** Only identifiers and runtime metadata are retained, never transcript bodies. */
 export interface CloudChatDebugActivity {
   readonly activeTurnId?: string;
   readonly lastTurnId?: string;
@@ -97,7 +96,6 @@ export function buildCloudChatDebugInfo(
       row.workspaceLocalId === input.workspaceLocalId &&
       row.worktreeLocalId === input.worktreeLocalId,
   );
-  // A row can own several chat tabs. Never substitute its worktree id for a chat id.
   const summary =
     input.chatId !== undefined
       ? summaries.find((row) => row.chatId === input.chatId)

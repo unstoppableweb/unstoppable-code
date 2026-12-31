@@ -13,10 +13,6 @@ export const WORKSPACE_TEMPLATE_SHARE_PATH_PREFIX =
 export const LEGACY_BLUEPRINT_SHARE_PATH_PREFIX = '/share/blueprints';
 export const LEGACY_WORKSPACE_TEMPLATE_SHARE_PATH_PREFIX = '/share/workspaces';
 
-/**
- * User-facing name for a shared workspace template. Internal wire, persisted,
- * and API vocabulary intentionally remains `blueprint` / `workspace template`.
- */
 export const WORKSPACE_TEMPLATE_SHARE_LABEL = 'Project template';
 export const WORKSPACE_TEMPLATE_SHARE_LABEL_PLURAL = 'Project templates';
 export const WORKSPACE_TEMPLATE_SHARE_LABEL_LOWER = 'project template';
@@ -89,11 +85,6 @@ export interface SharedWorkspaceTemplateCustomSkill {
   rawSkill: string;
 }
 
-/**
- * An account MCP server by server key (curated catalog key or
- * `custom:<uuid>`) plus config, the ref shape desktop and cloud sessions
- * share. Device-only servers never travel in a template.
- */
 export interface WorkspaceTemplateMcpServerRef {
   serverId: string;
   configId: string;
@@ -122,10 +113,6 @@ export interface SharedWorkspaceTemplateDocumentV1 {
   description: string;
   color?: string;
   instructions: string;
-  /**
-   * A GitHub plugin may carry the commit its sharer reviewed (CAN-10044),
-   * kept only by a read with `keepPluginPins`.
-   */
   plugins: PinnedShareablePluginRef[];
   customSkills: SharedWorkspaceTemplateCustomSkill[];
 }
@@ -136,35 +123,20 @@ export interface SharedWorkspaceTemplateDocument extends Omit<
 > {
   version: 2;
   starterPrompts: WorkspaceTemplateStarterPrompt[];
-  /** Omitted when empty so documents without MCP servers keep their hash. */
   mcpServerRefs?: WorkspaceTemplateMcpServerRef[];
-  /** Omitted when absent so existing documents keep their content hash. */
   startPage?: ProjectStartPage;
 }
 
-/**
- * Canonical bytes used by Blueprint share pins and capability packages.
- * CAN-10044 rule W2: plugin pins are left out, so a pinned document and its
- * reader-1 projection hash equal, and an unpinned document's bytes are
- * unchanged.
- */
 export function serializeSharedWorkspaceTemplateForHash(
   document: SharedWorkspaceTemplateDocument,
 ): string {
   return JSON.stringify(workspaceTemplateForReader(document, 1));
 }
 
-/** CAN-10044: the template reader version a pin-reading client asks for. */
 export const SHARED_WORKSPACE_TEMPLATE_READER_VERSION = 2;
 export const SHARED_WORKSPACE_TEMPLATE_READER_VERSION_HEADER =
   'X-Shared-Workspace-Template-Reader-Version';
 
-/**
- * CAN-10044 rule W4: a template as a reader of `readerVersion` may read it.
- * A reader before version 2 doesn't read plugin pins, so it gets the
- * document without them. Only the `revision` key is removed, so every other
- * key keeps its order.
- */
 export function workspaceTemplateForReader(
   document: SharedWorkspaceTemplateDocument,
   readerVersion: number,
@@ -296,11 +268,6 @@ function validateWorkspaceTemplateMcpServerRefs(
   return { ok: true, mcpServerRefs };
 }
 
-/**
- * CAN-10044 rule W1: with `keepPluginPins`, a GitHub plugin keeps a valid
- * commit pin and an invalid one is refused; every other read drops pins as
- * before.
- */
 export function validateSharedWorkspaceTemplateDocument(
   value: unknown,
   options: { readonly keepPluginPins?: boolean } = {},

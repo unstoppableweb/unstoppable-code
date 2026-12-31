@@ -1,15 +1,3 @@
-// ---------------------------------------------------------------------------
-// Web core "All projects" accounts (CAN-7661).
-//
-// `core.integration.mcpAccount.claimScope` saves which of the caller's own
-// accounts every project of a scope should use, and `releaseScope` ends that
-// for new projects; `scopeProjects` is what the Projects editor shows of it
-// (CAN-8553). Keyed, so a retry after a lost reply answers as the first
-// call did. The desktop core does not serve them; the desktop's main window
-// reaches them here through main's relay. Projects then take the account; the
-// connections cron reaches the rest.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   CORE_INTEGRATION_MCP_SCOPE_ACCOUNT_INSTRUCTION_DEFINITIONS,
@@ -34,7 +22,6 @@ const READ = 'core.integration.mcpAccount.scopeProjects';
 const readDefinition =
   CORE_INTEGRATION_MCP_SCOPE_ACCOUNT_QUERY_DEFINITIONS[READ];
 
-/** A person's own choice: never an agent, a run or a guest acting for them. */
 function chosenInPerson(session: WebCoreSession): boolean {
   return (
     !session.user.isAnonymous &&

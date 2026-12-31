@@ -1,16 +1,3 @@
-// ---------------------------------------------------------------------------
-// The cloud hooks' store (CAN-6882, plan CP-48) over Prisma: a hook run is a
-// `core.initiatedWork.run` web core operation, keyed by its receipt, and its
-// actions are `web_core_cloud_hook_firings` rows. See `cloud-hooks.ts` for
-// the rules.
-//
-// A launch decision for a worktree runs under a transaction-scoped advisory
-// lock on that worktree, so two drains never both start a firing that must
-// run alone: the second sees the first's claim. A worktree's active runs are
-// its cloud runs not yet ended, read by their owners' index: the project's
-// person and, for an organization project, the organization.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
@@ -86,7 +73,6 @@ function launchOf(
 ): CloudHookStoredLaunch | null {
   if (value === null) return null;
   const parsed = StoredLaunchSchema.safeParse(value);
-  // A launch that no longer parses has nothing to start: it is refused.
   return parsed.success ? parsed.data : null;
 }
 
@@ -94,7 +80,6 @@ function launchJson(
   launch: CloudHookStoredLaunch | null,
 ): Prisma.InputJsonValue | typeof Prisma.DbNull {
   if (launch === null) return Prisma.DbNull;
-  // Plain JSON by construction: strings, and the origin's JSON values.
   const value: unknown = JSON.parse(JSON.stringify(launch));
   return z.json().parse(value) ?? Prisma.DbNull;
 }
@@ -108,10 +93,6 @@ const DraftSchema = z.strictObject({
   failureCode: z.string().nullable(),
 });
 
-/**
- * A hook run's `startParams`: where its actions run and the drafts its
- * event recorded, so its firings can be made from it alone.
- */
 const RunStartSchema = z.strictObject({
   cloudHook: z.strictObject({
     v: z.literal(1),
@@ -127,7 +108,6 @@ function runStartOf(
   worktree: CloudHookWorktree,
   drafts: readonly CloudHookFiringDraft[],
 ): z.output<typeof RunStartSchema> {
-  // Plain JSON by construction: strings, numbers and the origin's values.
   const value: unknown = JSON.parse(
     JSON.stringify({
       v: 1,
@@ -140,7 +120,6 @@ function runStartOf(
   return { cloudHook: RunStartSchema.shape.cloudHook.parse(value) };
 }
 
-/** A run's firings from its recorded start; one statement, so all or none. */
 async function insertRecordedFirings(
   operationRowId: number,
   start: RunStart,
@@ -159,12 +138,10 @@ async function insertRecordedFirings(
       message: draft.message === null ? null : bounded(draft.message),
       failureCode: draft.failureCode,
     })),
-    // An action a first try recorded stays as it is.
     skipDuplicates: true,
   });
 }
 
-/** How long a dispatched or failed event is kept. */
 const EVENT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 const DueWorktreesSchema = z.array(z.object({ worktree_id: z.string() }));
@@ -207,7 +184,6 @@ function bounded(message: string): string {
   return message.length > MESSAGE_MAX ? message.slice(0, MESSAGE_MAX) : message;
 }
 
-/** The owners a worktree's runs are recorded under. */
 async function worktreeRunOwners(
   tx: Prisma.TransactionClient,
   worktreeId: string,
@@ -247,17 +223,8 @@ const ActiveRunKeysSchema = z.array(
   z.object({ idempotency_key: z.string().nullable() }),
 );
 
-/**
- * Bounds the active-run read. Admission caps a worktree's runs far below
- * it; past it, a firing whose own run went unread only waits.
- */
 const CLOUD_HOOK_ACTIVE_RUNS_MAX = 1000;
 
-/**
- * The start keys of the worktree's cloud runs not yet ended, each once. The
- * planner tells a firing's own run, which its keyed retry answers or admits
- * (a start whose admission failed left it queued), from the others.
- */
 async function activeRunKeysOf(
   tx: Prisma.TransactionClient,
   worktreeId: string,
@@ -296,7 +263,6 @@ function cloudHookEventRow(
   event: CloudHookEvent,
   now: Date,
 ) {
-  // Plain JSON by construction: the event's strings and numbers.
   const value: unknown = JSON.parse(JSON.stringify(event));
   return {
     receiptKey,
@@ -307,11 +273,6 @@ function cloudHookEventRow(
   };
 }
 
-/**
- * Accepts hook events in the caller's transaction, each once by its
- * receipt, as `enqueueEvent` does: the PR sweep's hooks accept a look's
- * events with the state that names them (CAN-6882).
- */
 export async function acceptCloudHookEvents(
   tx: Prisma.TransactionClient,
   events: readonly CloudHookEvent[],
@@ -404,14 +365,12 @@ export const PRISMA_CLOUD_HOOK_STORE: CloudHookStore = {
       },
       owner: worktree.operationOwner,
       origin,
-      // No person asked: the hook did, for the project's owner.
       initiatorId: null,
       receipt: {
         caller: CLOUD_HOOK_CALLER,
         idempotencyKey: receiptKey,
         fingerprint: sha256(receiptKey),
       },
-      // The actions travel with the receipt, so a replay restores them.
       startParams: runStartOf(worktree, drafts),
       now,
     });
@@ -459,7 +418,6 @@ export const PRISMA_CLOUD_HOOK_STORE: CloudHookStore = {
   async enqueueEvent({ receiptKey, event, now }) {
     await prisma.webCoreCloudHookEvent.createMany({
       data: [cloudHookEventRow(receiptKey, event, now)],
-      // An event accepted before stays as it is.
       skipDuplicates: true,
     });
   },
@@ -529,9 +487,6 @@ export const PRISMA_CLOUD_HOOK_STORE: CloudHookStore = {
   },
 
   async dueWorktrees(now, limit) {
-    // The worktree whose due firing waited longest comes first; a firing
-    // that waits behind work is put off (`recheckAt`), so it leaves the due
-    // set and never holds the others' turn.
     const rows = DueWorktreesSchema.parse(
       await prisma.$queryRaw(Prisma.sql`
         SELECT "worktree_id"::text AS "worktree_id"
@@ -564,8 +519,6 @@ export const PRISMA_CLOUD_HOOK_STORE: CloudHookStore = {
         now,
       });
       if (decided.wait.length > 0)
-        // A lapsed claim that waits gives up its claim: its start settles
-        // nothing now.
         await tx.webCoreCloudHookFiring.updateMany({
           where: { externalId: { in: [...decided.wait] } },
           data: {
@@ -577,7 +530,6 @@ export const PRISMA_CLOUD_HOOK_STORE: CloudHookStore = {
           },
         });
       if (decided.launch.length === 0) return [];
-      // One token per claim: only this claim settles what it launches.
       const claimToken = randomUUID();
       await tx.webCoreCloudHookFiring.updateMany({
         where: { externalId: { in: [...decided.launch] } },
@@ -597,7 +549,6 @@ export const PRISMA_CLOUD_HOOK_STORE: CloudHookStore = {
 
   async settle(firing, change) {
     if (firing.claimToken === null) return false;
-    // A claim another drain took over since settles nothing.
     const held = {
       externalId: firing.id,
       status: 'LAUNCHING' as const,
@@ -651,7 +602,6 @@ export const PRISMA_CLOUD_HOOK_STORE: CloudHookStore = {
         now,
       });
     } catch (error) {
-      // Another drain ended it first with the same record.
       if (error instanceof WebCoreRunRecordError && error.code === 'conflict')
         return;
       throw error;
@@ -685,7 +635,6 @@ export const PRISMA_CLOUD_HOOK_STORE: CloudHookStore = {
       orderBy: { retainUntil: 'asc' },
       take: limit,
     });
-    // Its firings go with it (ON DELETE CASCADE).
     const runs =
       rows.length === 0
         ? 0
@@ -721,11 +670,6 @@ const PrecommitLogRowsSchema = z.array(
   }),
 );
 
-/**
- * Recorded pre-commit failures of cloud worktree runs since `since` whose
- * hook event wasn't accepted (CAN-6882), oldest first: never a local
- * worktree's run or a run a pre-commit hook started, which fire nothing.
- */
 export async function readUnacceptedCloudRunPrecommitFailures(
   since: Date,
   limit: number,

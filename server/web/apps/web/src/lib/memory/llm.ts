@@ -58,8 +58,6 @@ async function acquire(signal?: AbortSignal): Promise<void> {
     activeCompletions += 1;
     return;
   }
-  // Wait for a slot; the releaser hands its slot directly to us without
-  // decrementing, so activeCompletions already accounts for this holder.
   await new Promise<void>((resolve, reject) => {
     const waiter: CompletionWaiter = {
       resume: () => {
@@ -69,7 +67,6 @@ async function acquire(signal?: AbortSignal): Promise<void> {
     };
     const cancel = (): void => {
       const index = waiters.indexOf(waiter);
-      // `release()` already transferred the slot and removed the listener.
       if (index === -1) return;
       waiters.splice(index, 1);
       signal?.removeEventListener('abort', cancel);
@@ -77,7 +74,6 @@ async function acquire(signal?: AbortSignal): Promise<void> {
     };
     waiters.push(waiter);
     signal?.addEventListener('abort', cancel, { once: true });
-    // Abort can race the initial check and listener registration.
     if (signal?.aborted) cancel();
   });
 }
@@ -85,8 +81,6 @@ async function acquire(signal?: AbortSignal): Promise<void> {
 function release(): void {
   const next = waiters.shift();
   if (next !== undefined) {
-    // Transfer the slot to the next waiter instead of freeing it, so the
-    // active count never dips below the true number of in-flight holders.
     next.resume();
     return;
   }
@@ -175,12 +169,6 @@ export class GatewayLlmJson implements LlmJson {
     private readonly requestPolicy?: GatewayRequestPolicy,
   ) {}
 
-  /**
-   * `maxTokens` is a budget the truncation repair may DOUBLE, so callers must
-   * size it with headroom for one doubling rather than at a model's output
-   * ceiling. A doubled value the model rejects turns a recoverable truncation
-   * into an HTTP 400 from the gateway.
-   */
   async complete<T>(input: {
     signal?: AbortSignal;
     model: string;
@@ -189,7 +177,6 @@ export class GatewayLlmJson implements LlmJson {
     schema: object;
     maxTokens?: number;
     reasoningEffort?: 'low' | 'medium' | 'high';
-    /** Awaited before every gateway request this call sends, repairs and retries included. */
     beforeRequest?: () => Promise<void>;
   }): Promise<{
     value: T;
@@ -219,10 +206,6 @@ export class GatewayLlmJson implements LlmJson {
       await acquire(signal);
       acquired = true;
       let repair: 'none' | 'prompt' | 'truncation' = 'none';
-      // Usage is CUMULATIVE across attempts: the JSON-repair retry is a second
-      // billable gateway request, so budget/cost consumers must see the sum of
-      // every attempt's tokens, not just the final attempt's. `attempts`
-      // exposes how many billable requests backed this one complete() call.
       for (;;) {
         const user =
           repair === 'prompt'
@@ -241,8 +224,6 @@ export class GatewayLlmJson implements LlmJson {
               { role: 'system', content: input.system },
               { role: 'user', content: user },
             ],
-            // json_schema instead of json_object: the gpt-5.6 family rejects
-            // response_format json_object with HTTP 400 at the AI Gateway.
             response_format: {
               type: 'json_schema',
               json_schema: { name: 'memory_response', schema: input.schema },
@@ -255,9 +236,6 @@ export class GatewayLlmJson implements LlmJson {
           this.retryDependencies,
           policy,
         );
-        // A successful gateway request may still carry a malformed completion
-        // envelope. Capture its billable usage before validating `choices` so
-        // the error path cannot silently turn a paid response into zero usage.
         const completionUsage = readCompletionUsage(payload);
         attempts += 1;
         inputTokens += completionUsage.inputTokens;
@@ -289,13 +267,6 @@ export class GatewayLlmJson implements LlmJson {
             }
             throw error instanceof Error ? error : new Error(String(error));
           }
-          // Only choose the truncation repair when the budget can actually
-          // grow. Without a caller-supplied `maxTokens` there is nothing to
-          // double and the truncation branch also drops the repair prompt, so
-          // the retry would be a byte-identical replay of the request that
-          // just truncated — a second billable call guaranteed to fail the
-          // same way. Falling through to the prompt repair at least changes
-          // the request.
           repair =
             error instanceof SyntaxError &&
             completion.finishReason === 'length' &&
@@ -305,9 +276,6 @@ export class GatewayLlmJson implements LlmJson {
         }
       }
     } catch (error) {
-      // Existing memory callers retain their exact error contract. The
-      // usage-carrying wrapper is opt-in with the digest-specific request
-      // policy so memory retry/alert grouping remains unchanged.
       if (this.requestPolicy === undefined) throw error;
       if (error instanceof LlmCompletionError) throw error;
       throw new LlmCompletionError(error, {

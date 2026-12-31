@@ -25,7 +25,6 @@ import {
 
 type Context = Pick<BuildBrandMetadataOptions, 'brand' | 'origin'>;
 
-/** Individual pages opt in; protected layouts keep their default noindex. */
 export function buildMarketplaceListMetadata(
   context: Context,
   tab: string,
@@ -53,7 +52,6 @@ export function buildMarketplaceListMetadata(
   };
 }
 
-/** Public reads only: never redirects or discloses member-scoped metadata. */
 export async function buildMarketplaceShareSeo(
   context: Context,
   kind: MarketplaceShareKind,
@@ -127,8 +125,6 @@ export async function buildMarketplaceShareSeo(
           ? { images: [new URL(logoUrl, appCanonicalOrigin()).href] }
           : {}),
         url,
-        // A Bot's "Anyone with the link" share is handed out, not published:
-        // keep its link preview but out of search (CAN-9526).
         index: kind !== 'bot',
         follow: kind !== 'bot',
       }),
@@ -137,7 +133,6 @@ export async function buildMarketplaceShareSeo(
   };
 }
 
-/** Retained metadata interface uses the same authorized projection as JSON-LD. */
 export async function buildMarketplaceShareMetadata(
   context: Context,
   kind: MarketplaceShareKind,
@@ -146,7 +141,6 @@ export async function buildMarketplaceShareMetadata(
   return (await buildMarketplaceShareSeo(context, kind, id)).metadata;
 }
 
-/** A desktop-only plugin gets no public metadata even for a signed-in visitor. */
 export async function buildMarketplacePluginSeo(
   context: Context,
   marketplaceId: string,

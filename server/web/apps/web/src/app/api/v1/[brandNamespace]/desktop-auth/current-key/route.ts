@@ -34,7 +34,6 @@ export const DELETE = v1Route(
       );
     }
 
-    // Optional: the computer's relay device, revoked with the key (CAN-7468).
     let relayDeviceId: string | undefined;
     try {
       const text = await readBoundedRequestText(request, MAX_REQUEST_BYTES);

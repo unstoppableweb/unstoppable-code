@@ -19,10 +19,6 @@ const SCOPE_HELP_TITLE = 'How project defaults work';
 const SCOPE_SUMMARY =
   'Defaults for every chat in this project. A chat can still turn one off.';
 
-/**
- * Catalog provenance and scope shared by desktop project settings surfaces:
- * one line, with the full guidance in a popover the info button opens.
- */
 export function PluginSelectionScopeHelp(): JSX.Element {
   const [open, setOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);

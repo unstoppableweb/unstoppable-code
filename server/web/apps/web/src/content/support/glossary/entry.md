@@ -3,7 +3,7 @@ title: 'Glossary'
 seoTitle: 'Unstoppable Code glossary: terms and definitions'
 description: 'Plain definitions of the words Unstoppable Code uses, from project, worktree, and chat to Workflows, Plan mode, and AI credits.'
 date: 2026-10-19
-updated: 2026-12-22
+updated: 2026-12-28
 author: drew-steadman
 category: getting-started
 keywords:
@@ -24,8 +24,9 @@ This glossary defines the words Unstoppable Code uses in the app and in these he
 - **[Agent](/support/agents-and-models/connect-claude-codex-or-a-local-model)**: The AI that does the work in a chat.
 - **[AI credits](/support/accounts-and-billing/ai-credits-and-usage-limits)**: Credits on your Unstoppable Code account. They run hosted models and can keep a chat going when a Claude or Codex usage limit runs out.
 - **[AI gateway](/support/agents-and-models/connect-an-ai-gateway)**: A service, such as OpenRouter or LiteLLM, that offers many models through one URL and one API key. Connect one in **Settings** under **Providers**, and its models appear in the model picker. The gateway bills its owner, so those models don't use AI credits.
+- **[Bot](/support/agents-and-models/create-and-run-a-bot)**: An assistant you name and give a standing job, such as reviewing pull requests. It works across your projects by starting and watching tasks in them, and it can start on a schedule or when something happens. Orchestrator is the default Bot.
 - **Chat**: A conversation with an agent. In a Code project, each chat runs in a worktree.
-- **Customize**: Where you browse and add plugins, MCP servers, skills, workflows, collections, and model presets.
+- **Customize**: Where you browse and add plugins, MCP servers, skills, collections, and model presets.
 - **[Harness](/support/agents-and-models/choose-which-harness-runs-a-model)**: The agent program that runs a model and its tools in a chat, such as Claude Code, Codex, or Cursor. Some models can run on more than one harness.
 - **[Helper agents](/support/agents-and-models/helper-agents-and-subagents)**: Separate agents that the agent in a Code chat can hand part of a task to, each on a model it picks from the ones you allow. Turn them on with **Use helper agents** in **Settings** under **Labs**. They're off by default. Claude Code and Codex have their own subagents, which work differently.
 - **[Hook](/support/workflows/react-to-code-events-with-hooks)**: An action that runs when a commit or pull request event happens, such as a failed check or a new review. Set hooks up in project settings under **Hooks**.

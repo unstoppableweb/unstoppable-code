@@ -14,7 +14,6 @@ import {
   accountPublicArtifactSet,
 } from './account/artifacts';
 
-// Account tools for profile and settings operations.
 export const ACCOUNT_TOOLS: readonly ToolDefinition[] = [
   accountProfileUpdate,
   accountNotificationSettingsGet,

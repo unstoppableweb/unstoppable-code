@@ -27,26 +27,14 @@ export interface PublicSkillDetailBodyProps {
     | 'distributionMode'
     | 'package'
   >;
-  /** Set for a publisher catalog skill, which carries its own provenance. */
   publisher?: MarketplaceSkillShare['publisher'];
-  /**
-   * Set when the page serves a member-scoped read instead of a public
-   * snapshot: the owning team's or organization's name, or `null` when the
-   * share reports none.
-   */
   scopedOwnerName?: string | null;
   audience: 'PUBLIC' | 'TEAM' | 'ORGANIZATION';
-  /** False on mobile browsers, which have no share handler. */
   showDesktopCta: boolean;
-  /** The signed-in account already saved this pinned version. */
   hasSavedCopy: boolean;
   brand: Pick<WebBrandRuntime, 'internalName' | 'displayName' | 'web'>;
 }
 
-/**
- * A shared skill's detail: identity, install actions, requirements, package
- * contents and SKILL.md.
- */
 export function PublicSkillDetailBody({
   shareId,
   share,
@@ -58,8 +46,6 @@ export function PublicSkillDetailBody({
   brand,
 }: PublicSkillDetailBodyProps): JSX.Element {
   return (
-    // One column under the shared detail header, as the desktop detail
-    // (CAN-4261): title, description, a quiet meta line and the actions.
     <div className="min-w-0">
       <DetailHeader
         dataTestId="public-skill-detail-header"
@@ -129,9 +115,6 @@ export function PublicSkillDetailBody({
           </div>
         )}
         <SharedSkillRequirements dependencies={share.pinnedDependencies} />
-        {/* What installing brings besides SKILL.md. The requirements above
-            stay the single list of what to connect, for every share, so this
-            section lists only packaged files. */}
         {share.distributionMode === 'package' && share.package && (
           <CapabilityPackageSummarySection
             entity="skill"

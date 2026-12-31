@@ -16,12 +16,6 @@ import type { OAuthServerIdentity } from './issuer';
 export type ConsentAccess = {
   user: CurrentSessionUser;
   identity: OAuthServerIdentity;
-  /**
-   * Always true: Remote control tools are always offered since
-   * `canopy-web-mcp-remote-control` was retired. The field stays so the
-   * consent view and a web bundle from the previous deploy keep parsing;
-   * remove it once no web deploy predating remote-control protocol 32 runs.
-   */
   remoteControlEnabled: true;
   sessionHash: string;
 };

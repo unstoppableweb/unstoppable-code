@@ -1,21 +1,3 @@
-// ---------------------------------------------------------------------------
-// The personal webhook's send and status (CAN-9006).
-//
-// Send: `POST /api/v1/messaging/webhook/messages` with
-// `Authorization: Bearer cwh_…` and `{ text, conversationId?, callbackUrl? }`.
-// The token is checked before anything is recorded: an unknown or revoked
-// token, or one whose account or computer fails a live check, is refused and
-// nothing is written. A message is then recorded once through the channel
-// core's trusted record-once path and answered `202` with its message ID. An
-// `Idempotency-Key` header makes a retry find the first request: one message,
-// one turn, the same message ID. Each token may send 20 messages a minute and
-// 500 a day.
-//
-// Status: `GET /api/v1/messaging/webhook/messages/{messageId}` with the same
-// token returns the turn's state and the answer. A message another token
-// sent is not found, even for the same account.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
@@ -38,7 +20,6 @@ import {
   type WebhookTokenForEvaluation,
 } from './tokens';
 
-/** The longest message text, in characters. */
 export const WEBHOOK_MESSAGE_TEXT_MAX = 16_000;
 export const WEBHOOK_MESSAGES_PER_MINUTE = 20;
 export const WEBHOOK_MESSAGES_PER_DAY = 500;
@@ -54,7 +35,6 @@ const SendBodySchema = z.strictObject({
   callbackUrl: z.string().optional(),
 });
 
-/** An answer the route serializes as is. */
 export interface WebhookApiResponse {
   readonly status: number;
   readonly body: Record<string, unknown>;
@@ -74,14 +54,12 @@ function refusal(
   };
 }
 
-/** The answer to a missing, unknown or revoked token. */
 export const INVALID_TOKEN = refusal(
   401,
   'invalid_token',
   'The token is missing, unknown or revoked.',
 );
 
-/** The checks every request makes, before it reads or writes anything else. */
 async function authorize(
   bearer: string | null,
   deps: WebhookTokenDeps | undefined,
@@ -121,7 +99,6 @@ async function authorize(
     case 'connection_expired':
     case 'connection_paused':
     case 'desktop_unpaired':
-      // Reading an answer doesn't need the computer.
       if (!options.requireComputer) return { ok: true, token };
       return {
         ok: false,
@@ -134,7 +111,6 @@ async function authorize(
   }
 }
 
-/** A stable ID from a purpose and its parts: a version 8 UUID. */
 function derivedUuid(...parts: readonly string[]): string {
   const digest = createHash('sha256')
     .update(['canopy-webhook-message-v1', ...parts].join('\u001f'), 'utf8')
@@ -146,7 +122,6 @@ function derivedUuid(...parts: readonly string[]): string {
 }
 
 export interface WebhookSendDeps {
-  /** The core's trusted record-once path for the webhook channel. */
   receive(
     message: InboundMessage,
   ): Promise<ChannelRecordOutcome | 'disabled' | 'wrong_channel' | 'error'>;
@@ -157,12 +132,10 @@ export interface WebhookSendDeps {
 export interface WebhookSendRequest {
   readonly bearer: string | null;
   readonly idempotencyKey: string | null;
-  /** The parsed body, or how to read it: called only once the token passed. */
   readonly body: unknown;
   readonly readBody?: () => Promise<unknown>;
 }
 
-/** Sends one message to the token's computer. */
 export async function sendWebhookMessage(
   request: WebhookSendRequest,
   deps: WebhookSendDeps,
@@ -220,7 +193,6 @@ export async function sendWebhookMessage(
       'An idempotency key is 1 to 128 printable characters with no spaces.',
     );
 
-  // The key is hashed, so the caller's value is never stored or logged.
   const eventKey =
     request.idempotencyKey === null
       ? `r-${randomUUID()}`
@@ -229,14 +201,10 @@ export async function sendWebhookMessage(
   const conversationId = conversationInput ?? messageId;
 
   const now = deps.now();
-  // One send at a time per token, so the limit check and the insert can't
-  // interleave with another request's, and two requests with one key both
-  // read back the row the first one stored.
   const admitted = await prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`channel-webhook-send:${token.id}`}, 0))`;
     const where = { tokenId_eventKey: { tokenId: token.id, eventKey } };
     const select = { externalId: true, conversationId: true } as const;
-    // A retry with the same key answers the first request.
     const existing = await tx.channelWebhookMessage.findUnique({
       where,
       select,
@@ -305,11 +273,6 @@ export async function sendWebhookMessage(
     );
   const inserted = admitted.kind === 'inserted';
   const recordedConversation = admitted.row.conversationId;
-  // Nothing was recorded: the row this request added goes too, so it neither
-  // counts against the limit nor stands for a message that was never sent.
-  // Only when the event is certainly absent: an insert that committed but
-  // reported failure, or a same-key retry that recorded it meanwhile, keeps
-  // its message row.
   const forget = async (): Promise<void> => {
     if (!inserted) return;
     try {
@@ -327,9 +290,7 @@ export async function sendWebhookMessage(
       await prisma.channelWebhookMessage.deleteMany({
         where: { tokenId: token.id, eventKey },
       });
-    } catch {
-      // The row stays; it only counts against the limit.
-    }
+    } catch {}
   };
   if (!isChannelIdentifier(recordedConversation)) {
     await forget();
@@ -339,7 +300,6 @@ export async function sendWebhookMessage(
       'Use another conversation ID.',
     );
   }
-  // Recording is idempotent too, so a retry after a failed record finishes it.
   const outcome = await deps.receive({
     eventKey,
     address: {
@@ -395,7 +355,6 @@ export async function sendWebhookMessage(
   };
 }
 
-/** Where a message's turn stands. */
 export type WebhookMessageState =
   | 'queued'
   | 'working'
@@ -406,7 +365,6 @@ export type WebhookMessageState =
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** Status reads per token per minute, per web instance. */
 export const WEBHOOK_STATUS_READS_PER_MINUTE = 60;
 
 const statusReads = new Map<
@@ -414,13 +372,6 @@ const statusReads = new Map<
   { count: number; windowStartedAt: number }
 >();
 
-/**
- * A coarse per-instance backstop for polling, shared by the message and
- * workflow status endpoints, counted after a cheap lookup
- * of the token by hash and before the full checks, so a read over the limit
- * costs one indexed query and no flag evaluation. Keyed by real token ids,
- * so made-up bearers can't grow or reset it; in memory, per web pod.
- */
 export function consumeWebhookStatusRead(
   tokenId: number,
   now: number,
@@ -438,7 +389,6 @@ export function consumeWebhookStatusRead(
   return true;
 }
 
-/** The kind of the most recently posted (or edited) post. */
 function latestKind(
   posts: readonly { readonly kind: string; readonly createdAt: Date }[],
 ): string | null {
@@ -454,7 +404,6 @@ const NOT_FOUND = refusal(
   'No message with this ID was sent with this token.',
 );
 
-/** The state and answer of one message the token sent. */
 export async function readWebhookMessageStatus(
   request: { readonly bearer: string | null; readonly messageId: string },
   deps: {
@@ -504,8 +453,6 @@ export async function readWebhookMessageStatus(
     },
   });
   if (message === null || message.tokenId !== token.id) return NOT_FOUND;
-  // Each post is kept for a day after it was posted, and the message for its
-  // key's week: it has expired once it is a day old with no post newer.
   const newest = message.posts.reduce(
     (latest, post) => (post.createdAt > latest ? post.createdAt : latest),
     message.createdAt,
@@ -537,7 +484,6 @@ export async function readWebhookMessageStatus(
       },
     }),
   ]);
-  // A post that can't be decrypted is left out rather than failing the read.
   const posts = message.posts.flatMap((post) => {
     try {
       return [
@@ -552,10 +498,6 @@ export async function readWebhookMessageStatus(
     }
   });
   const reply = posts.find((post) => post.kind === 'reply');
-  // The turn started a task: its result comes as another post, so a poller
-  // that stops at `replied` would only have the acknowledgement.
-  // A dispatch the core completed without a result (none needed, or the
-  // post failed) has nothing more coming.
   const resultPending =
     dispatch !== null &&
     dispatch.resultExpectedAt !== null &&
@@ -569,7 +511,6 @@ export async function readWebhookMessageStatus(
   )
     state = 'failed';
   else if (dispatch !== null)
-    // Waiting on the person only while the approval is the latest news.
     state =
       latestKind(message.posts) === 'approval' ? 'needs_approval' : 'working';
   else if (

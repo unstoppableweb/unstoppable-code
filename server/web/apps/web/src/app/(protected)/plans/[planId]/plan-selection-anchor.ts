@@ -5,11 +5,6 @@ export interface BlockOffsets {
   end: number;
 }
 
-/**
- * Walk up from a selection range to the nearest rendered block carrying source
- * offsets (stamped by the shared source-position markdown renderer). Returns
- * null when the selection spans multiple blocks or sits outside that content.
- */
 export function resolveBlockOffsets(
   range: Range,
   container: HTMLElement,
@@ -32,15 +27,6 @@ export function resolveBlockOffsets(
   return null;
 }
 
-/**
- * Build a document anchor from a rendered text selection (CAN-393).
- *
- * When the selection's containing block offsets are known, anchor the `quote`
- * to that block's raw markdown — a verbatim substring of `content` — while
- * keeping the user's highlighted text as `renderedText` for display. Otherwise
- * fall back to locating the selection verbatim, and finally to the rendered
- * text alone (a usable substring match for the desktop anchor reconciler).
- */
 export function buildAnchorFromSelection(
   selectedText: string,
   content: string,

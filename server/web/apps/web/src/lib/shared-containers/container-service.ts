@@ -32,13 +32,6 @@ export interface SharedContainerListOptions {
   limit?: number;
   cursor?: string;
   surface?: 'account' | 'desktop';
-  /**
-   * Additional owner-organization visibility for a delegated account reader.
-   * When omitted, existing browser and V1 callers retain their current view.
-   * On an unscoped account read this expands the direct/personal lane to
-   * connection-permitted organizations; it never grants organization access
-   * by itself.
-   */
   allowedOrganizationIds?: readonly number[];
 }
 
@@ -47,10 +40,6 @@ export interface SharedContainerPage<T> {
   nextCursor: string | null;
 }
 
-/**
- * Live shares (CAN-10166) are never shared-container summaries: every list
- * here filters to cloud chats, so a live row reaching one is a bug.
- */
 function summaryContainerType(
   type: ContainerRecord['containerType'],
 ): SharedContainerSummary['containerType'] {
@@ -115,12 +104,6 @@ function toSummary(
   };
 }
 
-/**
- * One cloud chat share as its recipient's organization listing reports it
- * (`listSharedWithMe`), for a caller that has already authorized the
- * recipient: the `/chat/<chatId>` route hands it to the page (REG-3030).
- * `null` when the container is gone or is not a cloud chat.
- */
 export async function getRecipientCloudChatSummary(
   containerId: number,
   capabilities: readonly SharedContainerCapability[],
@@ -155,7 +138,6 @@ export async function listSharedByMe(
   organizationExternalId: string | undefined,
   opts: SharedContainerListOptions = {},
 ): Promise<SharedContainerPage<SharedContainerSummary>> {
-  // Owner management reads require organization membership.
   const membership = organizationExternalId
     ? await authorizeOrgMembership(user.id, organizationExternalId)
     : null;
@@ -198,8 +180,6 @@ export async function listSharedByMe(
               workspace: { archivedAt: null, purgedAt: null },
             },
           }));
-  // Only cloud chats are shared; worktree and Cowork shares are retired
-  // (CAN-10121) and their leftover rows are never listed.
   if (cloudChatOwnerFilters.length === 0)
     return { items: [], nextCursor: null };
   const surfaceFilter: Prisma.SharedContainerWhereInput = {
@@ -256,10 +236,6 @@ interface RecipientGrantRow {
   readonly container: Pick<ContainerRecord, 'containerType' | 'ownerUserId'>;
 }
 
-/**
- * The owners of the `PROMPT` cloud chat grants in `rows` who have background
- * tasks on, or none while cloud chat sharing is off and every chat is VIEW.
- */
 function cloudChatOwnersWithAgentTasksIn(
   rows: readonly RecipientGrantRow[],
   cloudChatSharingEnabled: boolean,
@@ -276,13 +252,6 @@ function cloudChatOwnersWithAgentTasksIn(
   );
 }
 
-/**
- * A recipient's capabilities on an organization grant, as
- * `resolveCloudChatAccess` answers them for a cloud chat: VIEW while cloud
- * chat sharing is off, and VIEW in
- * place of `PROMPT` while background tasks are on for the chat's owner
- * (REG-3074 C2).
- */
 function recipientCapabilities(
   row: RecipientGrantRow,
   cloudChatsViewOnly: boolean,
@@ -471,8 +440,6 @@ export async function listSharedWithMe(
   opts: SharedContainerListOptions = {},
 ): Promise<SharedContainerPage<SharedContainerSummary>> {
   if (!organizationExternalId) {
-    // Cloud chats are shared only inside an organization, so an unscoped read
-    // lists only the organizations a delegated reader names.
     if (opts.allowedOrganizationIds === undefined) {
       return { items: [], nextCursor: null };
     }
@@ -484,11 +451,6 @@ export async function listSharedWithMe(
   return listOrganizationSharedWithMe(user, organizationExternalId, opts);
 }
 
-/**
- * One organization's `listSharedWithMe` rows: a pure read that needs only the
- * caller's eligibility facts. The web core's
- * `core.sharing.chats.sharedWithMe.list` calls it (CAN-6046).
- */
 export async function listOrganizationSharedWithMe(
   user: CloudChatEligibilitySubject,
   organizationExternalId: string,

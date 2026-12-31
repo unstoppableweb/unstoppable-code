@@ -15,15 +15,9 @@ const logger = loggerFor('memory-nearmiss-eval');
 
 export { FEEDBACK_JUDGE_EVAL_SLICE };
 
-/** Near-miss search logs examined per mining run. */
 export const NEARMISS_MINE_MAX_LOGS_PER_RUN = 25;
-/** Top retrieval candidates shown to the judge per near-miss query. */
 export const NEARMISS_JUDGE_CANDIDATES = 5;
 
-/**
- * The retrieval surface the miner replays queries through. Matches
- * `MemoryEngine.retrieve`; injected so tests can script candidates.
- */
 export interface NearMissRetriever {
   retrieve(
     query: {
@@ -70,11 +64,8 @@ function queryHashTag(queryHash: string): string {
 
 export interface MineNearMissEvalPairsOptions {
   signal?: AbortSignal;
-  /** Near-miss search logs examined per run. */
   maxLogs?: number;
-  /** Injected for tests; defaults to the shared AI Gateway JSON client. */
   llm?: LlmJson;
-  /** Injected for tests; defaults to the singleton memory engine. */
   retriever?: NearMissRetriever;
 }
 
@@ -85,24 +76,6 @@ export interface MineNearMissEvalPairsResult {
   negativesCreated: number;
 }
 
-/**
- * Censoring fix for feedback-driven calibration: users can only rate facts
- * that were injected, so gate false-negatives (relevant fact retrieved but
- * gate closed) never appear in feedback. This miner samples recent search
- * logs where the gate stayed closed while candidates existed and asks the
- * LLM judge about them. A query with clearly relevant candidates becomes ONE
- * positive `feedback_judge` pair listing every relevant fact; a query with no
- * relevant candidate becomes a `feedback_negative` pair (retrieval should
- * stay silent).
- *
- * Search logs persist only score arrays for candidates — not their fact ids
- * (`injectedFactIds` is empty for closed-gate logs) — so the miner re-runs
- * retrieval on the decrypted query and judges the CURRENT candidates.
- *
- * Idempotent: every insert carries a queryHash tag in sourceNote which later
- * runs use as a processed marker; repeat logs for the same query are skipped
- * within and across runs. Decrypt failures skip the log.
- */
 export async function mineNearMissEvalPairs(
   organizationId: number,
   options: MineNearMissEvalPairsOptions = {},
@@ -114,11 +87,6 @@ export async function mineNearMissEvalPairs(
   const retriever = options.retriever ?? getMemoryEngine();
   signal?.throwIfAborted();
   const config = await getMemoryConfig(organizationId);
-  // Closed gate with a non-empty rrf score array ⇔ candidates existed
-  // (topScores.rrf carries one entry per merged candidate). Already-mined
-  // query hashes are excluded BEFORE the LIMIT: a fully processed newest
-  // window must not repeatedly fill the cap and starve older eligible
-  // near-miss logs that have never been judged.
   signal?.throwIfAborted();
   const rows = await prisma.$queryRaw<NearMissLogRow[]>`
     SELECT log.id, log.query_text_encrypted, log.query_key_version,
@@ -148,9 +116,6 @@ export async function mineNearMissEvalPairs(
     signal?.throwIfAborted();
     if (seenHashes.has(row.query_hash)) continue;
     seenHashes.add(row.query_hash);
-    // The SQL above already excludes processed hashes; this re-check guards
-    // the window between enumeration and judging against a concurrent pass
-    // mining the same query.
     signal?.throwIfAborted();
     const alreadyMined = await prisma.memoryEvalPair.findFirst({
       where: {
@@ -187,9 +152,6 @@ export async function mineNearMissEvalPairs(
     );
     signal?.throwIfAborted();
     const candidates = retrieval.postRerank.slice(0, NEARMISS_JUDGE_CANDIDATES);
-    // The corpus may have changed since the logged search; with no current
-    // candidates there is nothing to judge, and labeling the query negative
-    // on that basis alone would overstate what the judge saw.
     if (candidates.length === 0) continue;
     signal?.throwIfAborted();
     const verdict = await llm.complete<NearMissJudgeResponse>({
@@ -207,10 +169,6 @@ export async function mineNearMissEvalPairs(
     });
     signal?.throwIfAborted();
     result.judged += 1;
-    // The schema only constrains indexes to integers, so a malformed verdict
-    // like [99] must be rejected — dropping unresolvable indexes and falling
-    // through would record a negative indistinguishable from a genuine
-    // all-irrelevant answer. No marker is written, so a later run retries.
     const returnedIndexes = [...new Set(verdict.value.relevantIndexes)];
     const invalidIndexes = returnedIndexes.filter(
       (index) =>
@@ -251,11 +209,6 @@ export async function mineNearMissEvalPairs(
       result.negativesCreated += 1;
       continue;
     }
-    // One observation per query carrying EVERY relevant fact: calibration
-    // scores an observation useful when the top injected fact is in the
-    // expected set, so splitting multi-relevant judgments into sibling rows
-    // would count a query as failed whenever a different approved fact
-    // happened to rank first.
     signal?.throwIfAborted();
     await prisma.memoryEvalPair.create({
       data: {

@@ -30,6 +30,7 @@ const PART_KIND_FLAGS: Record<RemoteControlChatPart['kind'], true> = {
   hook_start: true,
   automation_start: true,
   terminal_sync_warning: true,
+  session_restart: true,
   revert: true,
   rebase_resolution: true,
   pull_request_workflow: true,
@@ -69,7 +70,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Check the discriminated part envelope without trusting view/wire casts. */
 export function isRemoteControlChatPart(
   value: unknown,
 ): value is RemoteControlChatPart {
@@ -83,19 +83,12 @@ export function isRemoteControlChatPart(
   );
 }
 
-/** Accept a parts array only when every entry is a valid discriminated part. */
 export function isRemoteControlChatParts(
   value: unknown,
 ): value is RemoteControlChatPart[] {
   return Array.isArray(value) && value.every(isRemoteControlChatPart);
 }
 
-/**
- * Keep the valid portion of a wire parts array while tolerating version skew.
- * Desktop and web can deploy independently, so a newer producer may send a
- * part discriminator an older browser does not know yet. Dropping that one
- * part preserves the message's text and every understood tool/thinking block.
- */
 export function filterRemoteControlChatParts(
   value: unknown,
 ): RemoteControlChatPart[] | undefined {
@@ -106,10 +99,6 @@ export function filterRemoteControlChatParts(
   return filtered.length > 0 || value.length === 0 ? filtered : undefined;
 }
 
-/**
- * Drop read metadata the browser cannot trust: an invalid locator, and a
- * damaged occurrence together with every locator it vouches for.
- */
 function validateToolIdentity(
   part: RemoteControlChatPart,
 ): RemoteControlChatPart {
@@ -147,7 +136,6 @@ function validateToolIdentity(
   };
 }
 
-/** Map a browser `RemoteControlChatMessageView` to the neutral wire `RemoteControlChatMessage`. */
 export function viewToRemoteControlChatMessage(
   view: RemoteControlChatMessageView,
 ): RemoteControlChatMessage {
@@ -191,13 +179,17 @@ export function viewToRemoteControlChatMessage(
     role,
     status: normalizeStatus(view.status),
     text: view.content,
-    parts,
+    parts: view.resumedTurnTimer
+      ? parts?.map((part) =>
+          part.kind === 'turn_timer' && isRecord(part.data)
+            ? { ...part, data: { ...part.data, resumedTurnTimer: true } }
+            : part,
+        )
+      : parts,
     ...(view.hasAgentActivity === true ? { hasAgentActivity: true } : {}),
     ...(view.attachments !== undefined && view.attachments.length > 0
       ? { attachments: view.attachments }
       : {}),
-    // A custom Bot's silent reply and chip project, read from its history
-    // (CAN-8412); absent for every other chat.
     ...(role === 'assistant' && view.silent === true
       ? {
           silent: true,

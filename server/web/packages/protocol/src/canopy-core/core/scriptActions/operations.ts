@@ -20,14 +20,6 @@ import {
 } from '../../errors';
 import { inherentOperationErrorSchema } from '../shared';
 
-/*
- * `core.scriptActions.*` (CAN-9910): core-daemon is the sole writer and scanner
- * of workspace script review metadata (`<data>/workspaces/{id}/script-actions.json`),
- * personal shell-alias preferences (`<data>/script-aliases.json`), and add-scan
- * receipts. Operations are served only to the launching desktop's proven peer
- * holding `core.scriptActions.read` / `core.scriptActions.write`.
- */
-
 export const CORE_SCRIPT_ACTIONS_GRANTS = {
   read: 'core.scriptActions.read',
   write: 'core.scriptActions.write',
@@ -305,7 +297,6 @@ const common = {
   idempotency: 'inherent' as const,
 };
 
-/** Daemon-only queries; never in the desktop in-process registry. */
 export const CORE_SCRIPT_ACTIONS_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
   {
@@ -326,7 +317,6 @@ export const CORE_SCRIPT_ACTIONS_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   },
 );
 
-/** Daemon-only instructions; never in the desktop in-process registry. */
 export const CORE_SCRIPT_ACTIONS_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.scriptActions.rescan': defineCanopyInstruction({
@@ -387,7 +377,6 @@ export const CORE_SCRIPT_ACTIONS_INSTRUCTION_DEFINITIONS =
     }),
   });
 
-/** Daemon-only event stream bridging `script-actions:changed` and `script-actions:found`. */
 export const CORE_SCRIPT_ACTIONS_STREAM_DEFINITIONS =
   defineCanopyStreamRegistry('core', {
     'core.scriptActions.events': defineCanopyStream({

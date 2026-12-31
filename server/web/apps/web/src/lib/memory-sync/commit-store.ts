@@ -54,25 +54,6 @@ import {
 import { usedMemoryDocumentPaths } from './usage-store';
 import { appendConsolidationState } from './consolidation-state';
 
-/*
- * Commits (CAN-5183, contract sections 11.1, 12.2, 13 and 14.1). One
- * transaction under the scope lock checks, in order: a replay of the commit
- * ID, the lease fence for leased kinds, that the person still allows a Cloud
- * lease's commit (sync on, not kept on devices, consent to server
- * consolidation, CAN-5187), the expected base revision, that every consumed
- * note is still pending, that every note a Cloud run read is still one it may
- * consolidate and that no topic the commit prunes was used since (CAN-5187),
- * the topic limit, and that the versions the revision adds keep the scope
- * within its stored-byte quota (a replay answers its stored result whatever
- * the quota now); then it writes the document versions, closes the consumed
- * notes, records the revision, appends its feed entry and records what a
- * Cloud run owes (CAN-5187). The size, path and secret checks on content are
- * the commit service's (PR 5), except that a revision's document changes and
- * consumed note IDs must fit a commit request (at most `commitChangesMax`
- * changes, which a full restore always fits, within `commitRequestMaxBytes`),
- * so its feed entry fits one changes page.
- */
-
 const LEASED_KINDS: ReadonlySet<MemoryRevisionKind> = new Set([
   'consolidation',
   'import',
@@ -90,7 +71,6 @@ const NO_METADATA: CommitMetadata = {
 
 export interface CommittedMemoryRevision {
   readonly ok: true;
-  /** Whether the commit ID had already landed; nothing changed. */
   readonly replayed: boolean;
   readonly revision: MemoryRevisionRecord;
   readonly cursor: string;
@@ -155,9 +135,7 @@ function canonicalCommitRequest(
       metadata.inputHash,
     ],
     restoredFromRevision,
-    // Left out when nothing is pruned, so earlier commits' digests still match.
     ...(pruned.length === 0 ? [] : [pruned]),
-    // Preserve earlier request digests when an older client has no metrics.
     ...(metadata.consolidation === undefined
       ? []
       : [
@@ -220,10 +198,6 @@ async function replayedCommit(
   };
 }
 
-/**
- * The holder a leased commit records: its current ACTIVE lease's, provided
- * the fence names that grant and its hard cap has not passed.
- */
 async function leaseHolder(
   tx: Prisma.TransactionClient,
   scope: LockedMemoryScope,
@@ -519,22 +493,9 @@ async function applyCommit(
 export interface CommitMemoryRevisionInput {
   readonly scope: MemoryScopeAddress;
   readonly request: MemoryCommitRequest;
-  /** Who commits an unleased kind; a leased commit records its lease's holder. */
   readonly holder: MemoryHolder;
-  /**
-   * Every note a Cloud run read as input, consumed or not: each must still
-   * be one the Cloud may consolidate, else `memory_notes_changed`.
-   */
   readonly inputNoteIds?: readonly string[];
-  /**
-   * Topics the commit deletes because the holder judged them unused: each
-   * must still have no use counted, else `memory_notes_changed`.
-   */
   readonly prunedTopicPaths?: readonly string[];
-  /**
-   * A Cloud run's model cost, recorded with its commit so a crash before
-   * the debit cannot lose it; see `cloud-charge-store.ts`.
-   */
   readonly cloudCharge?: MemoryCloudChargeInput;
   readonly now?: Date;
   readonly env?: EncryptionEnv;
@@ -565,10 +526,6 @@ function sealPuts(
   return sealed;
 }
 
-/**
- * Records a consolidation, import, merge or manual edit as the scope's next
- * revision, or answers the revision a replay of its commit ID recorded.
- */
 export async function commitMemoryRevision(
   input: CommitMemoryRevisionInput,
 ): Promise<CommitMemoryRevisionResult> {
@@ -678,10 +635,6 @@ export async function commitMemoryRevision(
   });
 }
 
-/**
- * Writes one document as a manual edit, provided the scope is still at
- * `expectedRevision`; otherwise answers `memory_revision_conflict`.
- */
 export async function writeMemoryDocument(input: {
   readonly scope: MemoryScopeAddress;
   readonly commitId: string;
@@ -772,9 +725,10 @@ async function planRestore(
     .filter((version) => !targetIdentities.has(version.pathIdentity))
     .map((version) => ({ path: version.path, versionId: version.id }));
   wire.push(
-    ...deletes.map(
-      (removed): MemoryDocumentChange => ({ op: 'delete', path: removed.path }),
-    ),
+    ...deletes.map((removed): MemoryDocumentChange => ({
+      op: 'delete',
+      path: removed.path,
+    })),
   );
   return {
     planned: { puts, deletes },
@@ -782,10 +736,6 @@ async function planRestore(
   };
 }
 
-/**
- * Restores the documents of a retained revision as the scope's next
- * revision (kind `restore`), provided the scope is still at `baseRevision`.
- */
 export async function restoreMemoryRevision(input: {
   readonly scope: MemoryScopeAddress;
   readonly commitId: string;

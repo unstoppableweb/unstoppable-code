@@ -42,28 +42,16 @@ export interface WebTryItRunnerPorts {
     payload: unknown;
   }) => Promise<{ error?: unknown }>;
   navigate: (href: string) => void;
-  /** A page of the chat's conversation over the web core (CAN-6924). */
   readConversationPage: (
     chatId: string,
     cursor?: string,
   ) => Promise<TryItConversationPage>;
 }
 
-/**
- * The REST conversation body for one page, or why there is none: a v1 chat,
- * a chat this account may not read (`gone`), a failed read, or a read that
- * cannot start yet (the connection or the chat's scope is not there).
- */
 export type TryItConversationPage =
   | { readonly page: unknown }
   | { readonly refused: 'v1' | 'gone' | 'unknown' | 'not-ready' };
 
-/**
- * `readConversationPage` over the page's web core connection, at the chat's
- * scope. Waits (`not-ready`) while either is not there yet, including before
- * the connection exists. A chat the account's loaded shell lacks (`absent`)
- * is `gone`, as the route's 404 was.
- */
 export async function readTryItConversationPage(
   connection: WebCoreConnection | null,
   scope:
@@ -99,7 +87,6 @@ export async function readTryItConversationPage(
     details.reason === 'conversation_v1'
   )
     return { refused: 'v1' };
-  // The connection dropped or timed out: wait for the next one, as offline.
   if (kind === 'unavailable') return { refused: 'not-ready' };
   return {
     refused:
@@ -111,15 +98,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * How long each request the runner makes inside the chat's lock may take,
- * body included. A request past it rejects, so the run fails retryably and
- * releases the lock instead of queueing every later run for the chat behind
- * a hung request (CAN-10299).
- */
 export const TRY_IT_REQUEST_TIMEOUT_MS = 15_000;
 
-/** One backend request under the runner's deadline, with its JSON body when `ok`. */
 function requestBackend(
   path: string,
   init: RequestInit,
@@ -133,7 +113,6 @@ function requestBackend(
   });
 }
 
-/** The same small narrowing helper handles GET summaries and PUT responses. */
 export function tryItCapabilityFields(value: unknown): {
   selections: RemoteControlChatTabPluginSelections;
   unavailable: ReturnType<typeof unavailableFields>;
@@ -228,8 +207,6 @@ async function resolveSelections(
   accountKey: string,
 ): Promise<RemoteControlChatTabPluginSelections | null | 'unknown'> {
   const capability = record.capability;
-  // The catalog load is shared with other readers, so the deadline ends this
-  // run's wait without aborting it.
   const catalog = await withDeadline(TRY_IT_REQUEST_TIMEOUT_MS, undefined, () =>
     fetchCloudCapabilityCatalog({ scope: accountKey, forceRefresh: true }),
   );
@@ -302,7 +279,6 @@ async function resolveSelections(
   return next;
 }
 
-/** Only canonical server responses enter this path; optimistic shell rows do not. */
 async function reconcile(
   record: WebTryItContinuation,
   accountKey: string,
@@ -316,11 +292,8 @@ async function reconcile(
     const read = await readPage(chatId, cursor);
     if (!current()) return 'unknown';
     if ('refused' in read) {
-      // A v1 destination can't take the turn and its transcript isn't read on
-      // the web (CAN-6924): the caller stops before staging anything.
       if (read.refused === 'v1')
         return cursor === undefined ? read.refused : 'unknown';
-      // Not readable yet, on any page: the caller waits to run again.
       if (read.refused === 'not-ready') return 'not-ready';
       return read.refused;
     }
@@ -389,14 +362,8 @@ function settleReceipt(
 }
 
 const running = new Map<string, Promise<void>>();
-/** The one pending follow-up per chat, with the latest trigger's ports. */
 const followUps = new Map<string, WebTryItRunnerPorts>();
 
-/**
- * Whether this page is unloading. A reload or navigation cancels the page's
- * in-flight requests; that ends this run, it is not a failed continuation,
- * and the next page load resumes the untouched record.
- */
 let pageHidden = false;
 let pageLifecycleBound = false;
 function bindPageLifecycle(): void {
@@ -410,18 +377,12 @@ function bindPageLifecycle(): void {
   });
 }
 
-/**
- * Resolves after the current task. Navigation cancels requests in the same
- * task that dispatches `pagehide`, possibly before this module's listener
- * runs; after one task the page is either gone or known to be hidden.
- */
 function afterCurrentTask(): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, 0);
   });
 }
 
-/** Web Locks serializes tabs; the server's stable create/turn IDs own acceptance. */
 export function runWebTryItContinuation(
   sourceChatId: string,
   ports: WebTryItRunnerPorts,
@@ -429,8 +390,6 @@ export function runWebTryItContinuation(
   bindPageLifecycle();
   const active = running.get(sourceChatId);
   if (active) {
-    // A trigger during a run gets one fresh run after it (its ports read the
-    // live account, record and scope); later triggers collapse into it.
     if (!followUps.has(sourceChatId))
       void active
         .catch(() => undefined)
@@ -465,22 +424,10 @@ export function runWebTryItContinuation(
   return promise;
 }
 
-/**
- * Whether an owned-chat GET's status says this account can no longer reach
- * the chat: forbidden, not found or gone. Every other status, server errors
- * included, leaves the chat's fate unknown.
- */
 function isChatGoneStatus(status: number): boolean {
   return status === 403 || status === 404 || status === 410;
 }
 
-/**
- * A setup-required record waits in its own chat for account setup. Once that
- * chat is deleted, New Task shows its notice with nothing to act on, so the
- * record fails as handoff-blocked, as a pending record does, and the notice
- * offers a retry (CAN-10281). A chat the shell still lists, a shell not yet
- * loaded, or a probe that does not answer that the chat is gone keeps it.
- */
 async function retireOrphanedSetup(
   sourceChatId: string,
   record: WebTryItContinuation,
@@ -506,7 +453,6 @@ async function retireOrphanedSetup(
       false,
     ));
   } catch {
-    // Unanswered: the record stays as it is for the next run.
     return;
   }
   if (!isChatGoneStatus(status)) return;
@@ -542,7 +488,6 @@ async function run(
     !owner.signedIn ||
     record.status === 'completed' ||
     record.status === 'setup-required' ||
-    // Only a signed-in launch's own record, bound to its account, runs.
     record.destinationAccountKey !== accountKey
   )
     return;
@@ -592,16 +537,12 @@ async function run(
       current,
       ports.readConversationPage,
     );
-    // Not readable yet: the hook runs it again as the page settles.
     if (receipt === true || receipt === 'not-ready' || !current()) return;
     if (receipt === 'v1') {
       await fail('handoff-blocked');
       return;
     }
     const destination = record.destinationChatId ?? sourceChatId;
-    // The conversation was never read when it is `gone`: a fresh run reads it
-    // once the chat's scope is there, so nothing stages from this one and its
-    // body is not needed.
     const response = await requestBackend(
       `/cloud/chats/${encodeURIComponent(destination)}`,
       { cache: 'no-store' },
@@ -623,12 +564,8 @@ async function run(
       .shell?.chatSummaries.find(
         (chat) => cloudExternalIdOf(chat.chatId) === destination,
       );
-    // Wait for shell hydration; retry is keyed by shell readiness in the hook.
     if (!summary?.workspaceLocalId || !summary.worktreeLocalId) return;
     const chat = isRecord(body) ? body.chat : null;
-    // The owned-chat GET is lightweight. Its successful ownership check lets
-    // us use the same account's hydrated workspace selections, which it omits.
-    // An explicitly malformed selection still fails closed.
     const fields = tryItCapabilityFields(
       isRecord(chat) &&
         chat.externalId === destination &&

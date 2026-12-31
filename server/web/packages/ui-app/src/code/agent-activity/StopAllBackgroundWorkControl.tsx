@@ -10,19 +10,12 @@ function backgroundWorkStopAllPrompt(count: number): string {
 }
 
 export interface StopAllBackgroundWorkControlProps {
-  /** The chat's live background work a Stop all covers. */
   readonly liveTaskIds: readonly string[];
-  /** Stops it all; resolves `true` once the host accepted it. */
   readonly onStopAll: () => Promise<boolean>;
   readonly appearance?: 'default' | 'section';
   readonly testId?: string;
 }
 
-/**
- * Stop all background work of one chat (security B6): every live background
- * task and agent, chosen by the host's backend, after an inline
- * confirmation. Hosts key it by chat so a confirmation never carries over.
- */
 export function StopAllBackgroundWorkControl({
   liveTaskIds,
   onStopAll,

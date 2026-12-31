@@ -6,11 +6,6 @@ import {
 } from '@canopy/protocol/runs';
 import type { RemoteControlChatMessageView } from '@/components/remote-control/remote-control-types';
 
-/**
- * Assemble the downloadable run-package envelope from an assembled viewer
- * detail. Pure so the download path can be unit-tested without the DOM: the
- * client component only owns the Blob/anchor click.
- */
 export function buildRunPackage(
   detail: SharedRunDetail,
   generatedAt: string,
@@ -22,11 +17,6 @@ export function buildRunPackage(
   };
 }
 
-/**
- * Project a wire `RemoteControlChatMessage` into the loose view shape the shared
- * `ChatMessageRenderer` consumes (it narrows `parts` structurally, so the
- * projected parts render drop-in).
- */
 export function toRunMessageView(
   message: RemoteControlChatMessage,
 ): RemoteControlChatMessageView {
@@ -47,7 +37,6 @@ export function formatRunTokens(value: number): string {
 }
 
 export function formatRunCost(value: number): string {
-  // Sub-dollar runs need more precision than 2 decimals to read as non-zero.
   return `$${value.toFixed(value < 1 ? 4 : 2)}`;
 }
 

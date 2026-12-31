@@ -1,14 +1,3 @@
-// ---------------------------------------------------------------------------
-// Discord's interactions endpoint for `/ask` (CAN-9007): verify, then parse.
-//
-// Discord signs every interaction with the application's Ed25519 key over
-// the timestamp header followed by the raw body. A request whose signature
-// is missing, malformed or wrong, or whose timestamp is more than five
-// minutes away, is refused before anything is parsed. Parsing is pure: a
-// PING, an `/ask` from a server the bot is installed in or from a DM with the
-// bot, or something the endpoint answers without recording.
-// ---------------------------------------------------------------------------
-
 import { createPublicKey, verify, type KeyObject } from 'node:crypto';
 import type {
   ChannelVerifyResult,
@@ -17,23 +6,15 @@ import type {
 import { snowflakeField } from './rest';
 import { DISCORD_DM_REALM, interactionMessageId } from './text';
 
-/** The `/ask` command's name and its one option. */
 export const DISCORD_ASK_COMMAND = 'ask';
 export const DISCORD_ASK_OPTION = 'question';
 
-/** How far a signed timestamp may be from now. */
 export const DISCORD_SIGNATURE_MAX_SKEW_MS = 5 * 60_000;
 
-/**
- * How long an interaction's token is used for its response: Discord's 15
- * minutes, less a margin so a call never starts on a token about to expire.
- */
 export const DISCORD_INTERACTION_TOKEN_TTL_MS = 14 * 60_000;
 
-/** The DER prefix of an Ed25519 public key in SubjectPublicKeyInfo form. */
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 
-/** The application's public key from its 64-character hex form, or null. */
 export function discordPublicKey(hex: string): KeyObject | null {
   if (!/^[0-9a-fA-F]{64}$/.test(hex)) return null;
   try {
@@ -47,7 +28,6 @@ export function discordPublicKey(hex: string): KeyObject | null {
   }
 }
 
-/** Verifies an interaction request. Never throws. */
 export function verifyDiscordInteraction(
   publicKey: KeyObject,
   headers: Headers,
@@ -80,18 +60,15 @@ export function verifyDiscordInteraction(
   }
 }
 
-/** A verified interaction, as the endpoint acts on it. */
 export type DiscordInteraction =
   | { readonly kind: 'ping' }
   | {
       readonly kind: 'ask';
       readonly interactionId: string;
       readonly token: string;
-      /** The server the bot is installed in, or null in a DM with the bot. */
       readonly guildId: string | null;
       readonly message: InboundMessage;
     }
-  /** Answered with a short note only the sender sees; nothing recorded. */
   | {
       readonly kind: 'refused';
       readonly reason:
@@ -118,7 +95,6 @@ function numberField(value: unknown, name: string): number | null {
   return typeof field === 'number' ? field : null;
 }
 
-/** The `question` option's text; '' when absent. */
 function questionOf(data: unknown): string {
   const options = objectField(data, 'options');
   if (!Array.isArray(options)) return '';
@@ -130,19 +106,13 @@ function questionOf(data: unknown): string {
   return '';
 }
 
-/** Thread channel types: announcement, public and private threads. */
 const THREAD_TYPES: ReadonlySet<number> = new Set([10, 11, 12]);
 
-/** The time a snowflake was made, from its top 42 bits. */
 export function snowflakeTime(id: string): Date {
   const discordEpochMs = BigInt(1_420_070_400_000);
   return new Date(Number((BigInt(id) >> BigInt(22)) + discordEpochMs));
 }
 
-/**
- * Parses a verified interaction body for application `applicationId`.
- * Never throws: a body it can't read is `ignored`.
- */
 export function parseDiscordInteraction(
   rawBody: string,
   applicationId: string,
@@ -177,9 +147,6 @@ export function parseDiscordInteraction(
   const context = numberField(body, 'context');
   const messageId = interactionMessageId(interactionId);
   if (guildId !== null) {
-    // Only a server the bot is installed in: Discord names the guild as the
-    // install's owner. A person's own install of the app elsewhere is not
-    // enough, since the bot can't post there.
     const owners = objectField(body, 'authorizing_integration_owners');
     if (stringField(owners, '0') !== guildId)
       return { kind: 'refused', reason: 'not_installed_here' };
@@ -216,8 +183,6 @@ export function parseDiscordInteraction(
       },
     };
   }
-  // A DM with the bot (context 1). A group DM or a DM between other people
-  // (context 2, a person's own install) never reaches the bot.
   if (context !== null && context !== 1)
     return { kind: 'refused', reason: 'unsupported_context' };
   const senderId = snowflakeField(objectField(body, 'user'), 'id');
@@ -245,12 +210,9 @@ export function parseDiscordInteraction(
   };
 }
 
-/** The immediate answer to an `/ask` Discord gets: "thinking…". */
 export const DISCORD_DEFERRED_RESPONSE = { type: 5 } as const;
-/** The answer to a PING. */
 export const DISCORD_PONG_RESPONSE = { type: 1 } as const;
 
-/** An answer only the sender sees, for a refused or failed `/ask`. */
 export function discordEphemeralResponse(content: string): {
   readonly type: 4;
   readonly data: {

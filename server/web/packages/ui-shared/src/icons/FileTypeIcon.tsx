@@ -11,13 +11,6 @@ import {
 } from './file-type-icons.generated';
 import { DEFAULT_ICON_SIZE, ICON_SIZE_PX, type IconSize } from './icon-size';
 
-/**
- * The icon a file's name resolves to, in the file-type family (Material Icon
- * Theme; docs/design/icons.md#file-types): its exact name, then each
- * extension from the longest (`d.ts` before `ts`), directly or through the
- * VS Code language it belongs to, then the `language` hint (a chat artifact's
- * language id), then the generic file.
- */
 export function resolveFileTypeIcon(
   filename: string,
   options: { readonly language?: string } = {},
@@ -45,15 +38,8 @@ export function resolveFileTypeIcon(
   return hinted ?? FILE_TYPE_DEFAULT_ICON;
 }
 
-/** Whether an icon's markup points at its own gradients or clip paths. */
 const REFERENCES_ID = /url\(#|href="#/;
 
-/**
- * An icon's markup for one instance on the page. Ids are page-global: two
- * copies of an icon would share them, and a copy in a hidden panel would
- * break the gradient of a visible one, so an icon that references its own
- * definitions gets ids unique to this instance.
- */
 function instanceBody(
   def: FileTypeIconDef,
   id: string,
@@ -67,35 +53,19 @@ function iconDef(id: string): FileTypeIconDef | undefined {
   return FILE_TYPE_ICONS[id] ?? FILE_TYPE_ICONS[FILE_TYPE_DEFAULT_ICON];
 }
 
-/** The id whose definition `iconDef` returned (its fallback included). */
 function iconDefId(id: string): string {
   return FILE_TYPE_ICONS[id] ? id : FILE_TYPE_DEFAULT_ICON;
 }
 
 export interface FileTypeIconProps {
-  /** A file name or path; only its last segment is read. */
   readonly filename: string;
-  /** A language id (`typescript`) for a name with no known extension. */
   readonly language?: string;
-  /** A step of the icon scale. Defaults to `sm` (14px). */
   readonly size?: IconSize;
-  /**
-   * Fill the box `className` gives instead of a step of the scale, as a
-   * catalog icon does with the same flag: an inline chip sizes its glyph to
-   * the surrounding text.
-   */
   readonly exactSize?: boolean;
   readonly className?: string;
-  /** Names the icon for assistive tech; without it the icon is decorative. */
   readonly title?: string;
 }
 
-/**
- * A file's type icon, in its own colors, on desktop and the web. Where the
- * icon has a light-background variant it shows in light mode, the default in
- * dark. The markup is vendored and trusted (generated from a pinned package),
- * so it renders as inner SVG rather than one component per icon.
- */
 export const FileTypeIcon = memo(function FileTypeIcon({
   filename,
   language,
@@ -132,9 +102,6 @@ export const FileTypeIcon = memo(function FileTypeIcon({
       />
     </svg>
   );
-  // One element carries the name; with a light variant, only one of the two
-  // pictures shows (the light one in light mode). The theme is the `.dark`
-  // class on desktop and the web alike, not the OS color scheme.
   return (
     <span
       role={title === undefined ? undefined : 'img'}

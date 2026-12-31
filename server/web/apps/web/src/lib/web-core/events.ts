@@ -1,17 +1,3 @@
-// ---------------------------------------------------------------------------
-// Cloud chat events over the web core (CAN-4157): `core.events.subscribe`
-// for the chat family (the account families are in account-events.ts), `core.events.ack` and `core.events.unsubscribe`.
-//
-// A subscription names one chat and replays Core's own per-session event
-// stream: each durable `conversation.changed` frame becomes one item whose cursor sequence
-// is Core's global event sequence, so a resume is Core's `after=<sequence>`
-// and no second cursor store exists. Live deltas and composite stream
-// positions are not items. A cursorless open starts with one resync item this
-// host synthesizes at the snapshot position (see `open`). A cursor from another web core epoch, or Core's
-// `conversation.recovery_required`, asks the client to read
-// `core.chat.snapshot.get` again (`core.events.snapshotRequired`).
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
@@ -52,9 +38,7 @@ const UNSUBSCRIBE =
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS['core.events.unsubscribe'];
 type SubscribeParams = z.output<typeof SUBSCRIBE.params>;
 
-/** The one family served: a cloud chat's canonical conversation changes. */
 const CHAT_FAMILY = 'core.chat';
-/** Not a catalog-registered event name yet (CAN-5466). */
 export const CHAT_CONVERSATION_CHANGED = 'core.chat.conversation.changed';
 const DEFAULT_MAX_IN_FLIGHT = 256;
 const SCOPE = ['workspaceId', 'worktreeId', 'chatId'] as const;
@@ -65,40 +49,20 @@ export interface ChatScope {
   readonly chatId: string;
 }
 
-/** One chat's Core event replay, as the caller may read it. */
 export interface ChatEventSource {
-  /**
-   * The chat's current snapshot, read once: Core's durable event position
-   * (`eventAfter`, over every event type) and the conversation state and
-   * session at it.
-   */
   snapshot(): Promise<{
     readonly eventAfter: string;
     readonly stateVersion: string;
     readonly sessionId: string;
   }>;
-  /**
-   * Core's SSE event stream after the durable `after` sequence, or null
-   * while Core is unavailable (the pump resumes later). Typed refusals are
-   * terminal.
-   */
   events(
     after: string,
     signal: AbortSignal,
   ): Promise<ReadableStream<Uint8Array> | null>;
-  /**
-   * Whether the caller may still view the chat. A shared chat's access is
-   * rechecked at most every 20 s, as the cloud events route does.
-   */
   viewable(): Promise<boolean>;
 }
 
 export interface WebCoreChatEventSources {
-  /**
-   * The chat when the caller can view it in `scope` (a typed not_found
-   * otherwise), or null for a conversation v1 chat, which has no
-   * conversation events.
-   */
   chat(
     session: WebCoreSession,
     scope: ChatScope,
@@ -135,7 +99,6 @@ const conversationV1 = (): WebCoreError =>
     { details: { reason: 'conversation_v1' } },
   );
 
-/** One `core.chat.conversation.changed` item at Core's event `sequence`. */
 function conversationChanged(
   scope: ChatScope,
   sequence: number,
@@ -143,7 +106,6 @@ function conversationChanged(
 ): Extract<WebCoreStreamFrame, { readonly kind: 'item' }> {
   const cursor = { daemonEpoch: WEB_CORE_CURSOR_EPOCH, sequence };
   const eventId = `core-event:${sequence}`;
-  // Core's frame carries no time; this is when the change was relayed.
   const occurredAt = new Date().toISOString();
   return {
     kind: 'item',
@@ -190,18 +152,10 @@ async function open(
       throw refuse('invalid_argument', 'The cursor sequence is out of range.');
     return { from: cursor, acceptedCursor: cursor, maxInFlight };
   }
-  // From now. The client read its snapshot before this open, so a change in
-  // between would be lost; as the daemon replays its latest entry for a null
-  // cursor, the stream opens with one resync change at the current snapshot
-  // position, carrying its state version, and a client on an older revision
-  // reads again. It is synthesized: eventAfter spans every Core event type,
-  // so Core's latest event is usually a tool or message event this stream
-  // filters out, and Core has no read for its latest conversation change.
   const { eventAfter, stateVersion, sessionId } = await chat.snapshot();
   const sequence = /^\d+$/.test(eventAfter) ? Number(eventAfter) : Number.NaN;
   if (!Number.isSafeInteger(sequence))
     throw refuse('internal', 'The chat has no readable event position.');
-  // No Core event yet: nothing can have been missed.
   if (sequence === 0)
     return {
       from: { daemonEpoch: WEB_CORE_CURSOR_EPOCH, sequence },
@@ -209,7 +163,6 @@ async function open(
       maxInFlight,
     };
   return {
-    // Just before the resync item, so acknowledging it moves the cursor.
     from: { daemonEpoch: WEB_CORE_CURSOR_EPOCH, sequence: sequence - 1 },
     acceptedCursor: null,
     maxInFlight,
@@ -229,7 +182,6 @@ interface SseFrame {
   readonly data: string;
 }
 
-/** The frames of an SSE body; comments and data-less frames are skipped. */
 export async function* sseFrames(
   body: ReadableStream<Uint8Array>,
 ): AsyncGenerator<SseFrame> {
@@ -240,7 +192,6 @@ export async function* sseFrames(
     for (;;) {
       const chunk = await reader.read();
       if (chunk.done) return;
-      // A trailing CR waits for the next chunk: it may begin a CRLF.
       buffer = (buffer + decoder.decode(chunk.value, { stream: true })).replace(
         /\r\n|\r(?!$)/g,
         '\n',
@@ -272,7 +223,6 @@ export async function* sseFrames(
   }
 }
 
-/** JSON.parse yields JSON values only, so an object is a JSON object. */
 function isJsonObject(
   value: unknown,
 ): value is Record<string, CanopyJsonValue> {
@@ -290,7 +240,6 @@ export function jsonObject(
   }
 }
 
-/** A typed refusal ends the stream; anything else pauses it until a resume. */
 function pauseUnlessRefused(error: unknown): void {
   if (error instanceof WebCoreError) throw error;
   log.warn('web core chat events unavailable', { error });
@@ -312,8 +261,6 @@ async function* frames(
   const scope = chatScope(context.session, stored.data.scope);
   let chat: ChatEventSource | null;
   try {
-    // Every (re)connect checks access again and follows the chat to its
-    // current session: Core's sequence is global, so `after` still holds.
     chat = await sources.chat(context.session, scope);
   } catch (error) {
     pauseUnlessRefused(error);
@@ -324,7 +271,6 @@ async function* frames(
   const stillViewable = async (): Promise<void> => {
     if (!(await source.viewable())) throw chatNotFound();
   };
-  // The stored opening item first, checked like any item before it is sent.
   if (context.first !== undefined)
     yield { ...context.first, ready: stillViewable };
   let last = context.first?.cursor.sequence ?? context.from.sequence;
@@ -338,8 +284,6 @@ async function* frames(
   if (body === null) return;
   for await (const frame of sseFrames(body)) {
     if (context.signal.aborted) return;
-    // Checked per Core frame, and again before an item that waited for room
-    // is sent: delivery stops at once.
     await stillViewable();
     if (frame.event === 'conversation.recovery_required') {
       const { payload } = snapshotRequired(
@@ -355,7 +299,6 @@ async function* frames(
     const read = jsonObject(frame.data);
     if (read === null)
       throw refuse('internal', 'Core sent an unreadable chat change.');
-    // Task rows and subagent prompts leave the server masked (CAN-9901).
     const payload = maskConversationChangedPayload(read);
     last = sequence;
     yield {
@@ -374,16 +317,12 @@ async function ack(
   const notFound = refuse('not_found', 'The subscription was not found.', {
     code: 'core.events.notFound',
   });
-  // Lazy: the store loads Prisma, which the manifest must not.
   const { ackWebCoreSubscription } = await import('@/lib/web-core/streams');
   const acknowledgedCursor = await ackWebCoreSubscription(
     connection,
     params.subscriptionId,
     params.cursor,
   );
-  // Any stream of the connection acks here, each in its own cursor epoch
-  // (a terminal attach in its daemon's, CAN-4160); a cursor from another
-  // epoch moves nothing and is foreign.
   if (
     acknowledgedCursor === null ||
     acknowledgedCursor.daemonEpoch !== params.cursor.daemonEpoch
@@ -392,7 +331,6 @@ async function ack(
   return { acknowledgedCursor };
 }
 
-/** Drops any stream subscription of the connection, whatever its method. */
 async function unsubscribe(
   connection: { readonly id: number; readonly externalId: string } | undefined,
   params: z.output<typeof UNSUBSCRIBE.params>,
@@ -411,11 +349,6 @@ async function unsubscribe(
 
 export const WEB_CORE_EVENT_HANDLERS = { open, frames, ack, unsubscribe };
 
-/**
- * A shared chat viewer's access recheck for a stream of the chat, as the
- * cloud events route revalidates it (at most one read per 20 s while it
- * holds); null for the chat's owner.
- */
 export async function chatViewerRecheck(
   session: WebCoreSession,
   actor: CloudChatAccess['actor'],
@@ -431,8 +364,6 @@ export async function chatViewerRecheck(
     actor.organizationExternalId,
     actor.containerExternalId,
     async () => {
-      // A desktop-key connection re-checks its key, as a browser
-      // connection re-reads its session (CAN-5989).
       if (session.auth.kind === 'desktop-key')
         return (
           (await desktopKeyHolder(session.auth.userApiKeyId)) === actor.userId
@@ -440,7 +371,6 @@ export async function chatViewerRecheck(
       const refreshed = await getCurrentSessionUser(session.request, {
         allowAnonymous: true,
         disableCookieCache: true,
-        // A recheck never extends the session (CAN-7895).
         disableRefresh: true,
       });
       return refreshed.ok && refreshed.user.id === actor.userId;
@@ -448,10 +378,6 @@ export async function chatViewerRecheck(
   );
 }
 
-/**
- * Core's replay for a cloud chat the caller can view, with every failure
- * typed or a pause; null for a conversation v1 chat.
- */
 export async function cloudChatEventSource(
   session: WebCoreSession,
   { chat, actor }: CloudChatAccess,
@@ -472,15 +398,14 @@ export async function cloudChatEventSource(
     import('@/lib/cloud/cloud-turn-provenance-senders'),
   ]);
   if (chat.protocolVersion !== 2) return null;
-  // As the cloud client asks: task frames carry the agent task lineage.
   const agentTasks = await isCloudAgentTasksEnabledForChat(chat);
-  // The cloud events route's shared-chat revalidation, unchanged.
   const revalidate = await chatViewerRecheck(session, actor);
   return {
     viewable: () => revalidate?.() ?? Promise.resolve(true),
     async snapshot() {
       const { snapshot } = await loadOwnedConversationSnapshot(chat, {
         limit: 1,
+        activity: false,
       }).catch((error: unknown) =>
         translated(error, false, conversationRouteError),
       );
@@ -509,7 +434,6 @@ export async function cloudChatEventSource(
   };
 }
 
-/** Core's replay for the chat `scope` names, as the caller may view it. */
 export const CLOUD_CHAT_EVENTS: WebCoreChatEventSources = {
   async chat(session, scope) {
     const { chatInScope } = await import('@/lib/web-core/chat');
@@ -524,8 +448,6 @@ export const WEB_CORE_EVENT_OPERATIONS: Readonly<
   'core.events.subscribe': defineWebCoreStream(
     'core.events.subscribe',
     SUBSCRIBE,
-    // The account families (CAN-6113) read the caller's realtime rows; the
-    // chat family reads one chat's Core replay.
     ({ session, params }) =>
       isAccountSubscription(params.families)
         ? openAccountEvents(REALTIME_ACCOUNT_EVENTS, session, params)
@@ -536,7 +458,6 @@ export const WEB_CORE_EVENT_OPERATIONS: Readonly<
         ? accountEventFrames(REALTIME_ACCOUNT_EVENTS, context)
         : frames(CLOUD_CHAT_EVENTS, context);
     },
-    // Items reach the client only over the connection's push stream.
     isRealtimeStreamEnabled,
   ),
   'core.events.ack': defineWebCoreOperation(

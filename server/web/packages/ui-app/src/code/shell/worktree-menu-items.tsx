@@ -53,25 +53,18 @@ import {
 import { LIVE_COLLABORATION_ACTION_LABEL } from '../../sharing/live-collaboration-copy';
 
 export interface WorktreeMenuContext {
-  /** The row's user-facing unit. Cowork tree rows are sessions, not worktrees. */
   readonly subject: 'worktree' | 'session';
   readonly retentionDays?: number;
   readonly label: string;
   readonly branch: string;
   readonly hidden: boolean;
-  /** Pinned to the top of its section; only hosts with pinning set it. */
   readonly pinned?: boolean;
   readonly done: boolean;
   readonly backend?: RemoteControlRowBackend;
   readonly launchAvailable: boolean;
   readonly launchRunning: boolean;
-  /**
-   * Host-owned: one or more of the row's scripts (launch, setup or any other)
-   * is running and the host can stop them. Absent reads as none running.
-   */
   readonly scriptsRunning?: boolean;
   readonly pipelineAvailable: boolean;
-  /** Early access: rows read in sentence case ("Dispatch pipeline"). */
   readonly sentenceCaseLabels?: boolean;
   readonly splitPrEligible: boolean;
   readonly splitPrLocked: boolean;
@@ -84,54 +77,23 @@ export interface WorktreeMenuContext {
       | 'group-with-base';
   };
   readonly addRepositoryAvailable: boolean;
-  /** A saved attempt to resume or cancel keeps the item enabled. */
   readonly addRepositoryResumable?: boolean;
   readonly hasActiveSession: boolean;
   readonly setupPhase?: 'git-pending' | 'running-setup';
   readonly removalLockedBySplitPr: boolean;
-  /**
-   * Host-owned verdict that the hover-revealed removal chip may show on a row
-   * that is not done: desktop shows Delete on a clean worktree (no line
-   * changes, nothing uncommitted, nothing ahead or unpushed, or one created
-   * moments ago whose stats have not loaded). The shared code has none of
-   * that local-git state, so the host decides and the menu only renders it.
-   */
   readonly directRemovalAvailable?: boolean;
-  /**
-   * Host-owned: this row's removal is already in flight (teardown, capture).
-   * Removal is disabled, so the hover chip leaves the row, as on the legacy
-   * desktop row.
-   */
   readonly removalInProgress?: boolean;
-  /**
-   * Host-owned saved notification choice for this space. Absent when the host
-   * cannot identify the space, in which case no choices are offered rather
-   * than a default the host cannot vouch for.
-   */
   readonly notifications?: SpaceNotificationMenuState;
-  /**
-   * Early access: the label row reads "Rename" with a pencil, as the Cowork
-   * row's own menu does. Absent, it keeps "Set label" with the label glyph.
-   */
   readonly renameLabelAction?: boolean;
-  /** The row is in the bulk selection: its Select multiple item reads Deselect. */
   readonly multiSelected?: boolean;
-  /**
-   * The row belongs to a bulk selection of 2 or more. Its menu is then the
-   * selection's: its state actions, Archive N, Delete N, and Clear
-   * selection, nothing else.
-   */
   readonly bulkSelection?: {
     readonly count: number;
     readonly availability: SidebarBatchActionAvailability;
-    /** Names the rows: worktrees, or chats for cloud chat sessions. */
     readonly unitLabel: SidebarBatchUnitLabel;
-    /** What every selected row's own menu offers: Pin, Hide, Notifications. */
     readonly stateActions?: SidebarBulkStateActions;
   };
 }
 
-/** Neutral equivalent of the desktop deriveSplitPrEligibilityInputs result. */
 export interface SplitPrEligibilityInputs {
   readonly prState?: 'open' | 'closed' | 'merged' | 'draft';
   readonly prAdditions?: number;
@@ -179,31 +141,21 @@ export interface WorktreeMenuCallbacks {
   readonly onBranchInfoRequested?: () => void;
   readonly onDebugInfoRequested?: () => void;
   readonly onLaunchRequested?: () => void;
-  /** Stops every script running in the row's worktree. */
   readonly onStopRunningScriptsRequested?: () => void;
   readonly onDispatchPipelineRequested?: () => void;
   readonly onSplitPrRequested?: () => void;
   readonly onCreateBranchRequested?: () => void;
   readonly onGroupingRequested?: () => void | Promise<void>;
   readonly onAddRepositoryRequested?: () => void;
-  /**
-   * Opens the host's Move to organization dialog for the row's project. The
-   * host supplies it only for a Personal project it can move.
-   */
   readonly onMoveToOrganizationRequested?: () => void;
-  /** Opens the live-share dialog for the row's entry (CAN-10120). */
   readonly onShareRequested?: () => void;
   readonly onToggleHiddenRequested?: () => void;
-  /** Pin or unpin the row at the top of its section; desktop only. */
   readonly onTogglePinnedRequested?: () => void;
   readonly onRemovalRequested?: (mode?: 'archive' | 'delete') => void;
-  /** Opens the batch confirm for the whole selection. */
   readonly onBulkRemovalRequested?: (mode: 'archive' | 'delete') => void;
-  /** Runs one state action on every selected row that needs it. */
   readonly onBulkStateActionRequested?: (
     action: SidebarBulkStateAction,
   ) => void;
-  /** Saves this space's notification choice; `null` clears the override. */
   readonly onNotificationChoiceRequested?: (
     choice: SpaceNotificationMenuChoice,
   ) => void;
@@ -221,23 +173,15 @@ export type WorktreeMenuTestIdKey =
   | 'grouping'
   | 'addRepository'
   | 'moveToOrganization'
-  /** "Collaborate live…", live share (CAN-10120, CAN-10741). */
   | 'share'
   | 'createBranch'
   | 'toggleHidden'
   | 'togglePin'
-  /** Prefix for the notification rows: `<id>-notify-mute`, `<id>-status`. */
   | 'notifications'
   | 'removal'
   | 'directRemoval'
-  /** The hover-revealed Show chip on a hidden row. */
   | 'directShow'
   | 'delete'
-  /**
-   * The single removal item when it presents as Delete. Hosts that address
-   * Delete apart from Archive (desktop's automation) set it; the shared
-   * `removal` id serves otherwise, so the portal's contract is unchanged.
-   */
   | 'removalDelete'
   | 'bulkPin'
   | 'bulkStopScripts'
@@ -258,11 +202,6 @@ const GROUPING_LABELS = {
 
 export type WorktreeGroupingActionKind = keyof typeof GROUPING_LABELS;
 
-/**
- * The shared and fallback desktop rails use the same action glyphs. Stack
- * direction and scope each have a distinct catalog glyph. Pin/Unpin
- * intentionally share a glyph as opposite states of the same action.
- */
 export const WORKTREE_GROUPING_GLYPHS: Readonly<
   Record<WorktreeGroupingActionKind, JSX.Element>
 > = {
@@ -272,10 +211,6 @@ export const WORKTREE_GROUPING_GLYPHS: Readonly<
   'ungroup-children': <WorktreeIcon />,
 };
 
-/**
- * Rows that are rare or for advanced setups. The compact menu moves them into
- * one "More" submenu so the frequent rows stay short; nothing is removed.
- */
 const MORE_MENU_KEYS: ReadonlySet<WorktreeMenuItem['key']> = new Set([
   'branch-info',
   'debug-info',
@@ -291,11 +226,6 @@ const MORE_MENU_KEYS: ReadonlySet<WorktreeMenuItem['key']> = new Set([
   'toggle-hidden',
 ]);
 
-/**
- * Early access: folds the rare rows of a worktree menu into "More ›", placed
- * just before the removal rows (Archive, Delete), which keep a divider above
- * them. Every row stays reachable; the order inside More keeps the menu's.
- */
 export function foldWorktreeMenuIntoMore(
   items: readonly WorktreeMenuItem[],
 ): WorktreeMenuItem[] {
@@ -325,20 +255,13 @@ export function foldWorktreeMenuIntoMore(
   ];
 }
 
-/** The per-row facts that decide whether a removal can run right now. */
 export interface WorktreeRemovalBlockInputs {
   readonly removalLockedBySplitPr: boolean;
   readonly removalInProgress: boolean;
-  /** A streaming chat or a live managed delegate on the worktree. */
   readonly hasActiveSession?: boolean;
   readonly setupPhase?: 'git-pending' | 'running-setup';
 }
 
-/**
- * Why a worktree's removal can't run right now, or `undefined` when nothing
- * blocks it. Bulk removal lists a blocked row under Not included with this
- * reason, so it and the single row say the same thing.
- */
 export function worktreeRemovalBlockedReason({
   removalLockedBySplitPr,
   removalInProgress,
@@ -354,11 +277,6 @@ export function worktreeRemovalBlockedReason({
   return undefined;
 }
 
-/**
- * Why a worktree's Archive can't run right now, for a control that stays
- * shown while unavailable (early-access compact rows). An active session is
- * the remaining case when the caller has no other fact.
- */
 export function worktreeArchiveBlockedReason(
   inputs: WorktreeRemovalBlockInputs,
 ): string {
@@ -400,7 +318,6 @@ export function deriveWorktreeMenuItems(
   }
   const items: WorktreeMenuItem[] = [];
   if (callbacks.onTogglePinnedRequested) {
-    // Same wording and first position as the desktop's own row menu.
     items.push({
       key: 'toggle-pin',
       label: context.pinned ? 'Unpin' : 'Pin to top',
@@ -479,13 +396,10 @@ export function deriveWorktreeMenuItems(
   }
   if (
     capabilities.worktreeSplitPr === true &&
-    // A done worktree's PR has shipped; the legacy row never offered it one.
     !context.done &&
     context.splitPrEligible &&
     callbacks.onSplitPrRequested
   ) {
-    // A blocked Split PR stays in the menu, disabled, and explains itself in
-    // a hover card (title plus one line per blocker), as desktop's row did.
     const splitPrBlockedReasons = context.splitPrLocked
       ? ['A Split PR is already in progress for this worktree.']
       : context.splitPrBlockers;
@@ -562,7 +476,6 @@ export function deriveWorktreeMenuItems(
     });
   }
   if (callbacks.onMoveToOrganizationRequested) {
-    // The move unit is the project: every worktree in it moves together.
     items.push({
       key: 'move-to-organization',
       label: 'Move to org…',
@@ -622,8 +535,6 @@ export function deriveWorktreeMenuItems(
             : `Kept for ${context.retentionDays} ${context.retentionDays === 1 ? 'day' : 'days'}, then removed`,
         onSelect: () => callbacks.onRemovalRequested?.('delete'),
         disabled,
-        // Retained for the window, then removed: recoverable, so it reads
-        // neutral like Archive. Only permanent deletion is destructive.
         tone: 'default',
         testId: callbacks.testIds?.delete,
       });
@@ -653,13 +564,10 @@ export function deriveWorktreeMenuItems(
       ? item.key === 'delete'
       : item.key === 'archive' || item.key === 'delete',
   );
-  // Cloud task rows have no desktop done/merged lifecycle. Their retention
-  // shortcut uses the same availability and confirmation as menu Delete.
   const directRemovalEligible =
     context.done ||
     (retention && context.backend === 'cloud') ||
     context.directRemovalAvailable === true;
-  // A hidden row reveals Show ahead of any removal chip, as desktop does.
   const showAction: WorktreeDirectAction[] =
     context.hidden && callbacks.onToggleHiddenRequested
       ? [
@@ -679,8 +587,6 @@ export function deriveWorktreeMenuItems(
           {
             key: 'remove',
             icon: destructiveIcon(directPresentation),
-            // A session names itself, never its branch: an untitled cloud
-            // session's branch is the synthetic `cloud` placeholder.
             label: `${directPresentation === 'delete' ? 'Delete' : 'Archive'} ${
               context.subject === 'session'
                 ? context.label
@@ -689,8 +595,6 @@ export function deriveWorktreeMenuItems(
                 : context.label || context.branch
             }`,
             onSelect: removalItem.onSelect,
-            // A retained Delete is recoverable and reads neutral, as the
-            // menu item does; only a permanent delete is destructive.
             tone:
               directPresentation === 'delete' && !retention
                 ? 'destructive'
@@ -706,12 +610,6 @@ export function deriveWorktreeMenuItems(
   };
 }
 
-/**
- * Moves the notification choices out of the menu's own rows and
- * into one "Notifications ›" submenu, in the place the group held. The choices
- * keep their checks, pending spinner and status line; the submenu's label
- * replaces the group heading.
- */
 export function foldWorktreeNotificationsIntoSubmenu(
   items: readonly WorktreeMenuItem[],
 ): WorktreeMenuItem[] {
@@ -739,10 +637,6 @@ export function foldWorktreeNotificationsIntoSubmenu(
   ];
 }
 
-/**
- * The three notification choices as one labelled radio group. The selected
- * row is always the choice the server last acknowledged.
- */
 function deriveNotificationItems(
   context: WorktreeMenuContext,
   callbacks: WorktreeMenuCallbacks,

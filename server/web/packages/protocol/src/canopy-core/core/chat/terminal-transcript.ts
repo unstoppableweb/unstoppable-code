@@ -8,22 +8,6 @@ import {
 import { keyedOperationErrorSchema } from '../shared';
 import { CoreChatScopeSchema } from './scope';
 
-/*
- * CAN-6995 (boss ruling, push 12 item 4c): a Claude Code terminal chat's
- * transcript import, committed by core-daemon. Under the daemon agent host
- * route Electron main never reads or writes chat storage, so its transcript
- * sync parses the terminal's JSONL as before and sends only what it parsed;
- * core-daemon reads the chat in full from its own repository, correlates the
- * imported prompts with the chat's retained terminal input, drops a replayed
- * prefix, settles, appends, and answers with ids and outcomes only.
- *
- * Only the launching desktop's proven peer calls it. No params or result
- * carry a host path: an extracted attachment is named by file name only and
- * the daemon resolves it under the scope's own attachments root, every block
- * is a closed shape with no host-path field, and a turn diff carries
- * repository-relative paths only.
- */
-
 const id = z.string().min(1).max(512);
 const segmentId = z
   .string()
@@ -36,29 +20,18 @@ const keyedMetadata = CanopyRequestMetadataSchema.extend({
 const timestamp = z.number().finite().nonnegative();
 const count = z.number().int().nonnegative();
 
-/** The most transcript messages one import carries: a full replay included. */
 export const CORE_CHAT_TERMINAL_TRANSCRIPT_MAX_MESSAGES = 20_000;
-/** The most characters of one block's text, tool input or output. */
 export const CORE_CHAT_TERMINAL_TRANSCRIPT_TEXT_MAX_CHARS = 16 * 1024 * 1024;
-/** The most blocks one imported message holds. */
 export const CORE_CHAT_TERMINAL_TRANSCRIPT_MAX_BLOCKS = 4096;
-/** The most attachments one imported prompt names. */
 export const CORE_CHAT_TERMINAL_TRANSCRIPT_MAX_ATTACHMENTS = 64;
-/** The most files one turn diff lists. */
 export const CORE_CHAT_TERMINAL_TRANSCRIPT_MAX_DIFF_FILES = 20_000;
-/**
- * The most root turns a result lists. A chat with more refuses with
- * `core.chat.terminalTranscript.resultTooLarge` before anything is written;
- * a result is never truncated.
- */
 export const CORE_CHAT_TERMINAL_TRANSCRIPT_MAX_ROOTS = 20_000;
+export const CORE_CHAT_TERMINAL_TRANSCRIPT_TURN_WINDOW_REVISION = 2;
 
-/** A file the sync wrote under the scope's attachments root, by name. */
 const attachmentFileName = z
   .string()
   .regex(/^claude-terminal-[0-9a-f]{16}\.[a-z0-9]{1,8}$/);
 
-/** A repository-relative path: never absolute, never a drive or UNC path. */
 const repositoryPath = z
   .string()
   .min(1)
@@ -75,10 +48,6 @@ const repositoryPath = z
 const text = z.string().max(CORE_CHAT_TERMINAL_TRANSCRIPT_TEXT_MAX_CHARS);
 const label = z.string().max(4096);
 
-/**
- * The blocks a terminal transcript projects, each closed: a field outside
- * them (a host path among them) fails the schema.
- */
 export const CoreChatTerminalTranscriptBlockSchema = z.discriminatedUnion(
   'type',
   [
@@ -124,7 +93,6 @@ export const CoreChatTerminalTranscriptMessageSchema = z.strictObject({
     .max(CORE_CHAT_TERMINAL_TRANSCRIPT_MAX_BLOCKS),
   claudeUuid: id.optional(),
   parentToolUseId: id.optional(),
-  /** Inline attachments the sync extracted, by file name only. */
   attachmentFileNames: z
     .array(attachmentFileName)
     .min(1)
@@ -179,22 +147,12 @@ export const CoreChatTerminalTranscriptTurnDiffSchema = z.strictObject({
 export const CoreChatTerminalTranscriptImportParamsSchema = z.strictObject({
   scope: CoreChatScopeSchema,
   chatId: segmentId,
-  /**
-   * False for a sync that only reads (a Claude worker's): the daemon answers
-   * as it would, writes nothing, and never asks for a reconcile.
-   */
   persist: z.boolean(),
-  /**
-   * The sync's cursor had read past the transcript's start, so a missing or
-   * empty chat means the import must start over (`outcome: reconcile`).
-   */
   cursorAdvanced: z.boolean(),
-  /** The messages come from a read of the transcript from its start. */
   replayedFromStart: z.boolean(),
   messages: z
     .array(CoreChatTerminalTranscriptMessageSchema)
     .max(CORE_CHAT_TERMINAL_TRANSCRIPT_MAX_MESSAGES),
-  /** Settings the terminal changed, as the transcript showed them. */
   detected: z
     .strictObject({
       model: z.string().min(1).max(256).optional(),
@@ -202,12 +160,19 @@ export const CoreChatTerminalTranscriptImportParamsSchema = z.strictObject({
     })
     .optional(),
   turnDiff: CoreChatTerminalTranscriptTurnDiffSchema.optional(),
-  /** The turn timer to add when the transcript recorded none. */
   fallbackTurnTimer: z
     .strictObject({
       id,
       startedAt: timestamp.optional(),
       completedAt: timestamp,
+    })
+    .optional(),
+  turnWindow: z
+    .strictObject({
+      userMessageId: id.optional(),
+      promptAt: timestamp.optional(),
+      after: timestamp,
+      until: timestamp,
     })
     .optional(),
   _meta: keyedMetadata,
@@ -217,19 +182,11 @@ export type CoreChatTerminalTranscriptImportParams = z.output<
 >;
 
 export const CoreChatTerminalTranscriptImportResultSchema = z.strictObject({
-  /**
-   * `applied`: committed. `unchanged`: nothing to commit (or `persist` was
-   * false). `tabMissing`: the chat is not in the scope; nothing written.
-   * `reconcile`: the chat is missing or empty while the cursor had advanced;
-   * re-send the import read from the transcript's start. Nothing written.
-   */
   outcome: z.enum(['applied', 'unchanged', 'tabMissing', 'reconcile']),
-  /** The imported messages in commit order, by id. */
   imported: z
     .array(
       z.strictObject({
         id,
-        /** The parsed message's id, when correlation gave it another one. */
         sourceId: id.optional(),
         kind: z.enum(['message', 'correlatedPrompt', 'fallbackTimer']),
       }),
@@ -243,7 +200,6 @@ export const CoreChatTerminalTranscriptImportResultSchema = z.strictObject({
     .optional(),
   turnDiff: z.enum(['none', 'matched', 'unmatched']),
   turnDiffUserMessageId: id.optional(),
-  /** The chat's root turns after the import, for watcher delivery. */
   roots: z
     .array(
       z.strictObject({

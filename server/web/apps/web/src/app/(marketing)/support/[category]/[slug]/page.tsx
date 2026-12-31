@@ -49,8 +49,6 @@ interface LoadedSupportArticle {
   category: SupportCategory;
 }
 
-// cache() dedupes the corpus lookup between generateMetadata and the page body
-// within a single request.
 const loadSupportArticle = cache(
   (categoryId: string, slug: string): LoadedSupportArticle | undefined => {
     const article = findPublishedSupportArticle(categoryId, slug);
@@ -100,13 +98,10 @@ export async function generateMetadata({
     origin,
     path: supportArticlePath(article),
     publishedTime: article.date,
-    // Same split as the blog: the SEO title drives `<title>`/`og:title`, the
-    // editorial title stays on the `<h1>`, JSON-LD, and breadcrumb.
     title: article.seoTitle ?? article.title,
   });
 }
 
-/** `/support/<category>/<slug>` — one published support article. */
 export default async function SupportArticlePage({
   params,
 }: SupportArticleParams): Promise<JSX.Element> {
@@ -124,9 +119,6 @@ export default async function SupportArticlePage({
   const supportOrigin = supportCanonicalOrigin(brand, requestOrigin);
   const loaded = loadSupportArticle(categoryId, slug);
   if (loaded === undefined) {
-    // An article that moved to another category keeps its old URL working.
-    // Slugs are unique across categories (the generator enforces it), so any
-    // category segment with a published slug redirects to its canonical URL.
     const moved = findPublishedSupportArticleBySlug(slug);
     if (moved !== undefined) permanentRedirect(supportArticlePath(moved));
     notFound();

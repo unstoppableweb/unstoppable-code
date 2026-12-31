@@ -44,11 +44,8 @@ export async function verifyPassword({
   hash: string;
   password: string;
 }): Promise<boolean> {
-  // Configuration errors must escape the invalid-hash catch below.
   const input = passwordInput(password);
   try {
-    // Better Auth's original scrypt format predates our peppered Argon2
-    // writer. Successful proof is upgraded with a compare-and-swap at signin.
     if (/^[a-f0-9]{32}:[a-f0-9]{128}$/i.test(hash)) {
       const [salt, expected] = hash.split(':');
       const derived = await new Promise<Buffer>((resolve, reject) => {

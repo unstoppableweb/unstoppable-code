@@ -21,16 +21,8 @@ import {
   type ProviderKeyProbeResult,
 } from './provider-key-probe';
 
-/**
- * A person's own Anthropic and OpenAI API keys for cloud chats. One key per
- * (person, provider), envelope-encrypted with its AAD bound to the person and
- * the provider. The key never leaves this module except through
- * `resolveProviderKey`, for server-side use within one request.
- */
-
 const log = loggerFor('model-provider-keys');
 
-/** Saves allowed per person per hour, failed probes included. */
 export const PROVIDER_KEY_SAVES_PER_HOUR = 10;
 
 const PRISMA_PROVIDER = {
@@ -91,7 +83,6 @@ function errorMessage(
   }
 }
 
-/** A typed failure. Its message never contains key material. */
 export class ProviderKeyError extends Error {
   readonly status: number;
   readonly code: ProviderKeyErrorCode | null;
@@ -113,7 +104,6 @@ export type ProviderKeyResolution =
   | {
       readonly ok: true;
       readonly apiKey: string;
-      /** Pass to `markProviderKeyRejected` so a newer key is never marked. */
       readonly revision: number;
       readonly modelIds: readonly string[];
       readonly modelsListed: boolean;
@@ -158,7 +148,6 @@ function aadOf(userExternalId: string, provider: ProviderKeyProvider): string {
   );
 }
 
-/** An eligible signed-in person, or null. */
 async function loadUser(userId: number): Promise<{
   readonly id: number;
   readonly externalId: string;
@@ -193,7 +182,6 @@ async function requireUser(userId: number) {
   return user;
 }
 
-/** Whether the provider-keys flag is on for this person. Never throws. */
 export async function providerKeysEnabledFor(userId: number): Promise<boolean> {
   try {
     const user = await loadUser(userId);
@@ -252,10 +240,8 @@ export async function readProviderKeyStatuses(
   );
 }
 
-/** Printable ASCII with no spaces: anything else can't be a provider key. */
 const KEY_SHAPE = /^[\x21-\x7e]+$/;
 
-/** The trimmed key, or a typed `invalid` refusal before any probe. */
 export function normalizeProviderApiKey(raw: string): string {
   const key = raw.trim();
   if (key.length === 0 || key.length > PROVIDER_KEY_MAX_LENGTH)
@@ -264,10 +250,6 @@ export function normalizeProviderApiKey(raw: string): string {
   return key;
 }
 
-/**
- * One fixed one-hour window per person, shared across replicas: a single
- * atomic upsert counts the attempt. Fails closed as `storage_unavailable`.
- */
 async function consumeSaveAttempt(userId: number): Promise<void> {
   let row: { request_count: number; retry_after_seconds: number } | undefined;
   try {
@@ -299,10 +281,8 @@ async function consumeSaveAttempt(userId: number): Promise<void> {
     throw new ProviderKeyError('rate_limited', null, row.retry_after_seconds);
 }
 
-/** Last four characters only, never more. */
 const keyHintOf = (key: string): string => key.slice(-4);
 
-/** Injectable for tests. */
 export const PROVIDER_KEY_SERVICE_DEPS: {
   probe: (
     provider: ProviderKeyProvider,
@@ -310,11 +290,6 @@ export const PROVIDER_KEY_SERVICE_DEPS: {
   ) => Promise<ProviderKeyProbeResult>;
 } = { probe: probeProviderKey };
 
-/**
- * Probes the key with its provider, then compare-and-sets under a lock. The
- * probe runs outside the transaction. A rejected or unreachable probe leaves
- * any saved key untouched. `expectedRevision` omitted means last write wins.
- */
 export async function saveProviderKey(input: {
   readonly userId: number;
   readonly provider: ProviderKeyProvider;
@@ -330,7 +305,6 @@ export async function saveProviderKey(input: {
     throw new ProviderKeyError('rejected', provider);
   if (probe.status === 'unreachable')
     throw new ProviderKeyError('unreachable', provider);
-  // The flag may have turned off during the probe.
   await requireUser(user.id);
   let sealed: { envelope: string; keyVersion: string };
   try {
@@ -351,8 +325,6 @@ export async function saveProviderKey(input: {
   let saved: KeyRow;
   try {
     saved = await prisma.$transaction(async (tx) => {
-      // The person's row first: serializes saves and removals per person,
-      // even before any key row exists.
       await tx.$queryRaw`SELECT id FROM users WHERE id = ${user.id} FOR NO KEY UPDATE`;
       await tx.$queryRaw`SELECT id FROM cloud_provider_keys WHERE user_id = ${user.id} AND provider = ${prismaProvider}::"CloudModelProvider" FOR UPDATE`;
       const current = await tx.cloudProviderKey.findUnique({
@@ -388,11 +360,6 @@ export async function saveProviderKey(input: {
   return statusOf(provider, saved);
 }
 
-/**
- * Clears the key fields (or creates a cleared row) rather than deleting, so
- * the revision always advances and a save that probed before this removal
- * fails its compare-and-set. Clearing a key that doesn't exist succeeds.
- */
 export async function removeProviderKey(input: {
   readonly userId: number;
   readonly provider: ProviderKeyProvider;
@@ -413,8 +380,6 @@ export async function removeProviderKey(input: {
   let row: KeyRow;
   try {
     row = await prisma.$transaction(async (tx) => {
-      // The person's row lock, which saves take too, serializes this clear
-      // with every save, so no key-row lock is needed.
       await tx.$queryRaw`SELECT id FROM users WHERE id = ${user.id} FOR NO KEY UPDATE`;
       const current = await tx.cloudProviderKey.findUnique({
         where: {
@@ -422,8 +387,6 @@ export async function removeProviderKey(input: {
         },
         select: { revision: true, apiKeyEnc: true },
       });
-      // Clearing a key that doesn't exist succeeds, so a retried clear whose
-      // first attempt landed isn't refused for the revision it advanced.
       if (
         input.expectedRevision !== undefined &&
         current?.apiKeyEnc != null &&
@@ -452,10 +415,6 @@ export async function removeProviderKey(input: {
   return statusOf(provider, row);
 }
 
-/**
- * For the proxy on a provider 401. Compare-and-set on `revision`, so a late
- * rejection of a request made with an older key never marks a newer one.
- */
 export async function markProviderKeyRejected(input: {
   readonly userId: number;
   readonly provider: ProviderKeyProvider;
@@ -478,12 +437,6 @@ export async function markProviderKeyRejected(input: {
     });
 }
 
-/**
- * Server-only: the person's usable key for a provider. Fails closed; every
- * failure reason means "do not route through this key". The decrypted key
- * lives only for the caller's request and is never cached. "Usable key"
- * everywhere means this returns `ok: true`.
- */
 export async function resolveProviderKey(input: {
   readonly userId: number;
   readonly provider: ProviderKeyProvider;
@@ -517,11 +470,6 @@ export async function resolveProviderKey(input: {
   }
 }
 
-/**
- * Which providers have a saved, not-rejected key, without decrypting. For
- * catalog and funding reads that must not hold key material; a send still
- * goes through `resolveProviderKey`.
- */
 export async function readSavedProviderKeys(userId: number): Promise<
   ReadonlyArray<{
     readonly provider: ProviderKeyProvider;

@@ -26,13 +26,6 @@ import { TeamServiceError } from '@/lib/teams/team-service';
 import type { WebCoreSession } from './connections';
 import { defineWebCoreOperation, refuse, WebCoreError } from './operations';
 
-/**
- * Organization transcripts on the web core (docs/organization-transcripts.md).
- * Owners only, browser or desktop-key sessions only, never an agent session.
- * `available` is computed once per session; every call authorizes again
- * through `authorizeOrgTranscriptAccess`, so a stale answer is safe.
- */
-
 const log = loggerFor('web-core-organization-transcripts');
 const availability = new WeakMap<WebCoreSession, Promise<boolean>>();
 
@@ -64,7 +57,6 @@ async function available(session: WebCoreSession): Promise<boolean> {
   }
   let pending = availability.get(session);
   if (pending === undefined) {
-    // Fail closed, and don't remember a failure: the next call asks again.
     pending = computeAvailable(session).catch((error: unknown) => {
       availability.delete(session);
       log.warn('Organization transcripts availability check failed', {
@@ -77,7 +69,6 @@ async function available(session: WebCoreSession): Promise<boolean> {
   return pending;
 }
 
-/** Maps service refusals to typed web-core errors; `keyed` picks the retry directive. */
 function mapError(error: unknown, keyed: boolean): unknown {
   if (error instanceof WebCoreError) return error;
   if (error instanceof TeamServiceError) {

@@ -28,14 +28,8 @@ export const LEDGER_LIMITS = {
   rollupsPageMax: 200,
   rollupOpenLeafOwnersMax: 10,
   rollupInProgressLeavesMax: 10,
-  /** Open entries a work summary lists. */
   workSummaryOpenEntriesMax: 10,
-  /**
-   * Actor labels in one read result: every author, owner and mutation actor
-   * an entry page or an entry with a history page can name.
-   */
   actorLabelsMax: 512,
 } as const;
 
-/** At most this many keys per receipt-key lookup. */
 export const LEDGER_RECEIPT_KEYS_MAX = 100;

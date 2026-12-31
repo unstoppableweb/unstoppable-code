@@ -133,7 +133,6 @@ export async function fetchClientMetadataDocument(
   }
 
   if (response.status !== 200) {
-    // Bot protection and rate limits at client edges, plus upstream outages, are transient.
     if (
       response.status === 403 ||
       response.status === 408 ||
@@ -292,7 +291,6 @@ export function parseClientMetadataDocument(
   if (
     Object.hasOwn(json, 'client_secret') ||
     Object.hasOwn(json, 'jwks') ||
-    // Only a reviewed confidential client, already checked above, may carry one.
     (Object.hasOwn(json, 'jwks_uri') && confidentialClient === null)
   ) {
     return { ok: false, category: 'validation' };
@@ -321,12 +319,9 @@ export function parseClientMetadataDocument(
       : Array.from(domain).slice(0, 120).join('');
   const metadata: Record<string, string | string[]> = {};
   addAllowedMetadata(json, metadata, redirectUris);
-  // Keep only the sanitized name, never the raw claimed string.
   if (suppliedName.length > 0) metadata.client_name = suppliedName;
   else delete metadata.client_name;
   if (confidentialClient !== null) {
-    // The client picks any method both sides list (SEP-3149), so a reviewed
-    // confidential client that also lists none may exchange without an assertion.
     const supported = json.token_endpoint_auth_methods_supported;
     metadata.token_endpoint_auth_methods_supported =
       isStringArray(supported) && supported.includes('none')
@@ -363,12 +358,6 @@ function clampFreshness(seconds: number): number {
   );
 }
 
-/**
- * Remaining freshness, per RFC 9111 §4.2: the freshness lifetime (`max-age`,
- * else `Expires` minus `Date`) minus the response's current age (the larger of
- * `Age` and the time since `Date`). No floor; clamped to 0..24 h; 1 h when the
- * response carries no usable cache header.
- */
 export function metadataFreshnessSeconds(headers: Headers, now: Date): number {
   const cacheControl = headers.get('cache-control');
   const directives =
@@ -392,7 +381,6 @@ export function metadataFreshnessSeconds(headers: Headers, now: Date): number {
   const currentAgeSeconds = Math.max(ageHeaderSeconds, apparentAgeSeconds);
 
   for (const directive of directives) {
-    // Recipients accept the quoted form senders must not generate (RFC 9111).
     const match = /^max-age\s*=\s*"?(\d+)"?$/i.exec(directive);
     const maxAge = parseNonNegativeInteger(match?.[1] ?? null);
     if (maxAge !== null) return clampFreshness(maxAge - currentAgeSeconds);
@@ -401,7 +389,6 @@ export function metadataFreshnessSeconds(headers: Headers, now: Date): number {
   const expires = headers.get('expires');
   const expiresMs = expires === null ? Number.NaN : Date.parse(expires);
   if (Number.isFinite(expiresMs)) {
-    // Without a Date header the lifetime is measured from now, so only Age applies.
     const lifetimeSeconds = Number.isFinite(dateMs)
       ? (expiresMs - dateMs) / 1000
       : (expiresMs - now.getTime()) / 1000;
@@ -427,9 +414,6 @@ export async function persistMetadataClient(
     where: { clientId: document.clientId },
     select: { kind: true },
   });
-  // Only a CIMD row may be refreshed from a metadata document: a
-  // PRE_REGISTERED or FIRST_PARTY (`canopy:slack`, CAN-7606) row is never
-  // overwritten.
   if (existing && existing.kind !== OAuthClientKind.CIMD) return null;
 
   const metadataExpiresAt = new Date(

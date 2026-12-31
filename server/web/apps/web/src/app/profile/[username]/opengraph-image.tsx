@@ -8,7 +8,6 @@ import {
 import type { TelemetryHeadlineCard } from '@canopy/protocol/telemetry';
 import { loadPublicProfile } from './profile-page-data';
 
-// Buffer (for the SVG logo data URI) requires the Node.js runtime.
 export const runtime = 'nodejs';
 
 export const size = { width: 1200, height: 630 };
@@ -24,11 +23,6 @@ interface ImageParams {
   params: Promise<{ username: string }>;
 }
 
-/**
- * Dynamic branded OG / Twitter card for a public profile: leads with tokens
- * processed and dollars of AI work orchestrated (every unfurl doubles as an ad).
- * Fail-closed 404 when the profile does not resolve, byte-identical to the page.
- */
 export default async function ProfileOpengraphImage({
   params,
 }: ImageParams): Promise<ImageResponse | Response> {

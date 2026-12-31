@@ -21,7 +21,6 @@ import { toPipelinePackageSummary } from '@/lib/pipelines/pipeline-package-summa
 import { AutomationCatalogError, invalidAutomationField } from './admin/errors';
 import { readAutomationKey } from './admin/schemas';
 
-/** Deliberately excludes rawAutomation so list queries cannot hydrate documents. */
 export const AUTOMATION_CATALOG_SELECT = {
   key: true,
   name: true,
@@ -349,13 +348,6 @@ export async function listAdminCuratedAutomations(
   };
 }
 
-/**
- * `raw_automation` is `jsonb`, which does not preserve key order, and the
- * protocol validator orders fields differently from the canonical form the
- * write path hashed. Re-canonicalize on read so the served bytes are the bytes
- * `contentHash` and `contentSizeBytes` cover: the desktop re-hashes the
- * document and rejects the entry on a mismatch.
- */
 function automationDocument(value: unknown): SharedAutomationDocument {
   try {
     return parseSharedAutomation(value).automation;

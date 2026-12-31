@@ -9,7 +9,6 @@ import type {
 } from '@canopy/protocol/settings';
 import { useOrganizationMemberships } from './settings/organization-settings-viewer';
 
-/** What the header shows for an organization, from the best source known. */
 export interface OrganizationHeaderModel {
   readonly id: string;
   readonly name: string;
@@ -18,11 +17,6 @@ export interface OrganizationHeaderModel {
   readonly isPersonal: boolean;
 }
 
-/**
- * What is known about an organization: from its detail when known (a tab
- * loaded it, or a change updated it), otherwise from the bootstrap
- * membership, otherwise `null`.
- */
 export function organizationHeaderModel(
   organizationId: string,
   detail: OrganizationDetail | null,
@@ -49,10 +43,6 @@ export function organizationHeaderModel(
   };
 }
 
-/**
- * The header model from the settings store's caches: the last detail any tab
- * loaded, else the bootstrap membership. Without a store (web), `null`.
- */
 export function useOrganizationHeaderModel(
   organizationId: string,
 ): OrganizationHeaderModel | null {

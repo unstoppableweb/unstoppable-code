@@ -1,55 +1,3 @@
-// ---------------------------------------------------------------------------
-// Best-effort automatic branch rename after a worktree's first turn
-// (REG-3022 C8, D7). Server-only.
-//
-// A new worktree checks out a generated placeholder branch
-// (`dormouse-1759900000000`). Once its root chat has a title from the model,
-// the branch is renamed after what the task is about:
-//
-// 1. Request (`recordPendingBranchRename`, on the success path of the title
-//    upgrade): only for the worktree's root chat, and only for a repository
-//    whose branch is still the spec's generated name (no branch was chosen at
-//    create, nothing renamed it since) and is not locked. The name comes from
-//    the shared `DEFAULT_BRANCH_NAMING_SYSTEM_PROMPT` through the web model
-//    gateway and the shared sanitizer, and is persisted as
-//    `pendingBranchRename { name, titleGeneration, … }` under the project and
-//    worktree locks. Nothing is sent to Core then: `git/branch` takes the
-//    sandbox's EXCLUSIVE lease and answers busy while a turn runs.
-// 2. Attempt (`attemptPendingBranchRename`, after the turn ends: the
-//    turn-end runner in `cloud-turn-end-effects.ts`, and the usage-sync
-//    cron's `renames` step as a backstop; only a request's first turn end
-//    skips the backoff, FR-2): the
-//    branch is sampled with `git/status` (`wake=false`), the dispatch is
-//    recorded as the request's `inFlight` intent together with a `rename`
-//    execution claim (the archive and recovery fence), and `git/branch` is
-//    posted with
-//    `{ repoId, expectedBranch, expectedHeadSha, name, onlyIfUnpublished }`,
-//    `wake=false`, through the worktree's recorded git control session.
-//
-// Never: wake a sandbox, start a session (R56: no `ensureWorktreeGitSession`
-// without wake consent; with no recorded session the request waits), mint a
-// sandbox, hold a database lock across Core or model I/O, or throw into a
-// turn. Each outcome:
-// - RENAMED: the branch name is recorded and the upstream cleared (Core
-//   unsets it); UNCHANGED records the name it already had.
-// - SKIPPED_PUBLISHED: automatic naming is locked (`pushed`).
-// - GIT_BRANCH_EXISTS: one retry with a 4-character suffix on a fresh key,
-//   then the request is dropped.
-// - Busy (`SANDBOX_LEASE_CONFLICT` and the other barriers) and transient
-//   failures: counted, at most `BRANCH_RENAME_MAX_ATTEMPTS`, each on a fresh
-//   key (a running turn's conflict spends the key).
-// - The network gate (503) and a sleeping sandbox: pending, not counted.
-// - An unknown outcome: reconciled from `git/status` before any new key.
-// - A lost answer: the same key and body are sent again.
-// - A branch someone changed by hand (status on another branch with no
-//   rename in flight): automatic naming is locked (`user-renamed`).
-//
-// Lock order: project → worktree. Every write re-reads the record under the
-// locks and applies only over the version this attempt read. The mapping of
-// each Core answer to the request's next state, and those writes, live in
-// `cloud-worktree-branch-rename-outcomes.ts`.
-// ---------------------------------------------------------------------------
-
 import { randomBytes } from 'node:crypto';
 import { stableStringify } from '@canopy/protocol/plans';
 import { DEFAULT_BRANCH_NAMING_SYSTEM_PROMPT } from '@canopy/protocol/worktree-branch-names';
@@ -115,7 +63,6 @@ const log = loggerFor('cloud-worktree-branch-rename');
 const NAMING_MODEL = 'anthropic/claude-haiku-4.5';
 const NAMING_MAX_TOKENS = 64;
 const NAMING_TIMEOUT_MS = 10_000;
-/** The prompt the namer sees: enough to name a task, bounded. */
 const NAMING_PROMPT_MAX_CHARS = 4_000;
 const NAMING_SCHEMA = {
   type: 'object',
@@ -124,23 +71,12 @@ const NAMING_SCHEMA = {
   properties: { branchName: { type: 'string' } },
 } as const;
 
-/** What one turn's end may spend on the rename. */
 const TURN_END_BUDGET_MS = 20_000;
-/** Core waits at most this long for the rename before it answers. */
 const MAX_GIT_WAIT_MS = 10_000;
-/** Read, reconcile, dispatch and one collision retry in one attempt. */
 const MAX_STEPS = 4;
 
 const SUFFIX_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789';
 
-// ---------------------------------------------------------------------------
-// Dependencies
-// ---------------------------------------------------------------------------
-
-/**
- * The shared branch-naming prompt through the web model gateway: one
- * request, no retries, the same small model as chat titles.
- */
 export async function suggestBranchNameThroughGateway(
   prompt: string,
 ): Promise<string> {
@@ -170,11 +106,6 @@ function randomSuffix(): string {
   return suffix;
 }
 
-/**
- * The production wiring. The facade is resolved when a step first reaches
- * Core, inside its own error handling, so building the wiring never throws
- * (a request that needs no Core never reaches it).
- */
 function defaultDependencies(): CloudWorktreeBranchRenameDependencies {
   return {
     get core(): CloudWorktreeBranchRenameCore {
@@ -198,11 +129,6 @@ function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-// ---------------------------------------------------------------------------
-// Rows
-// ---------------------------------------------------------------------------
-
-/** A branch named in the create request was the user's choice: never renamed. */
 function branchChosenAtCreate(createRequest: unknown): boolean {
   if (!isRecord(createRequest)) return true;
   const checkout = createRequest.checkout;
@@ -213,7 +139,6 @@ function branchChosenAtCreate(createRequest: unknown): boolean {
   );
 }
 
-/** The spec's generated branch for one repository; null when it was chosen. */
 function generatedBranchOf(
   row: RenameWorktreeRow,
   repository: RenameRepositoryRow,
@@ -221,9 +146,6 @@ function generatedBranchOf(
   if (branchChosenAtCreate(row.createRequest)) return null;
   const projectRepositoryId = repository.cloudWorkspaceRepository.externalId;
   if (row.effectiveSpec != null) {
-    // A moved worktree (Task 5b): its rows are rebound to the destination,
-    // which only the effective spec names. An added repository took the
-    // worktree's branch at the combine; it was never generated for it.
     const mount = parseCloudWorktreeEffectiveSpec(
       row.effectiveSpec,
     )?.mounts.find(
@@ -244,7 +166,6 @@ function generatedBranchOf(
     : null;
 }
 
-/** Archived, purged, or in an archived or purged project. */
 function retained(row: RenameWorktreeRow): boolean {
   return (
     row.purgedAt !== null ||
@@ -255,7 +176,6 @@ function retained(row: RenameWorktreeRow): boolean {
   );
 }
 
-/** A repository whose generated, unlocked branch may get a request. */
 function requestable(
   row: RenameWorktreeRow,
   repository: RenameRepositoryRow,
@@ -263,21 +183,11 @@ function requestable(
   return (
     !retained(row) &&
     repository.branchNameLockedReason === null &&
-    // A manual label edit leaves a durable cancellation even if inference
-    // has not published a request yet. Rechecked under the locks below.
     repository.pendingBranchRename === null &&
     repository.branchName === generatedBranchOf(row, repository)
   );
 }
 
-// ---------------------------------------------------------------------------
-// The request
-// ---------------------------------------------------------------------------
-
-/**
- * Records a bounded pending rename request for the root chat's worktree, on
- * the title upgrade's success path. Best effort: never throws.
- */
 export async function recordPendingBranchRename(
   chatExternalId: string,
   prompt: string,
@@ -324,7 +234,6 @@ async function recordRequest(
   ) {
     return;
   }
-  // Model I/O, with no lock held.
   const name = deriveBranchRenameName(
     await deps.suggestBranchName(prompt.slice(0, NAMING_PROMPT_MAX_CHARS)),
   );
@@ -358,16 +267,6 @@ async function recordRequest(
   });
 }
 
-// ---------------------------------------------------------------------------
-// The attempt
-// ---------------------------------------------------------------------------
-
-/**
- * Advances the pending renames of the worktree whose root chat this is,
- * after one of its turns ended. Rejects on an unexpected failure (a database
- * or worktree read), so the turn-end runner retries it once on the next
- * sweep; a rename's own Git outcomes are recorded on the request instead.
- */
 export async function attemptPendingBranchRename(
   chatExternalId: string,
   injected?: CloudWorktreeBranchRenameDependencies,
@@ -389,11 +288,6 @@ export async function attemptPendingBranchRename(
   );
 }
 
-/**
- * The cron's entry point (and the turn end's): advances every pending rename
- * of one worktree until `deadlineMs`. Throws only for an unexpected database
- * failure, which the sweep logs and counts.
- */
 export async function advanceWorktreeBranchRenames(
   worktreeId: number,
   options: { readonly deadlineMs: number; readonly ignoreBackoff?: boolean },
@@ -464,10 +358,6 @@ async function readSnapshot(
   };
 }
 
-/**
- * The worktree's recorded git control session on its current sandbox, or
- * null (R56: never started here; the request waits for one).
- */
 function recordedSession(
   snapshot: RenameSnapshot,
 ): { readonly sessionId: string; readonly sandboxId: string } | null {
@@ -477,12 +367,10 @@ function recordedSession(
     : { sessionId: gitCoreSessionId, sandboxId: coreSandboxId };
 }
 
-/** Not now: provisioning, archive, recovery, a combine, or nothing to address yet. */
 function notExecutable(snapshot: RenameSnapshot): boolean {
   const { row, repository } = snapshot;
   return (
     row.state !== 'READY' ||
-    // Add repository: waits for the combine (never counted as a failure).
     row.activeCombineId != null ||
     row.recoveryProgress !== null ||
     row.sandboxRecoveryNeededAt !== null ||
@@ -505,14 +393,10 @@ async function stepOnce(
   }
   if (notExecutable(snapshot)) return waitOrEnd(run, snapshot, record, ended);
   if (record.inFlight !== null) {
-    // An ended request whose dispatch may have run is read back once from
-    // git/status, never sent again; that read decides how it ends.
     return ended === null
       ? reconcileInFlight(run, snapshot, record, record.inFlight)
       : reconcileFromStatus(run, snapshot, record, record.inFlight, ended);
   }
-  // A turn end skips the backoff once per request (FR-2): repeated finish
-  // frames of a turn (every viewer's stream, a reload) wait for it.
   const firstTurnEnd = run.ignoreBackoff && !record.turnEndAttempted;
   if (
     !firstTurnEnd &&
@@ -527,12 +411,6 @@ async function stepOnce(
   );
 }
 
-/**
- * "Not now" for a request, except an ended one past the hard ceiling: a
- * sandbox asleep that long never gives its final read, so the request ends
- * without it (it would otherwise stay selected, and block a new request and
- * the observed-change lock). The next verification records what landed.
- */
 async function waitOrEnd(
   run: RenameRun,
   snapshot: RenameSnapshot,
@@ -545,11 +423,6 @@ async function waitOrEnd(
     : 'waiting';
 }
 
-/**
- * Why a request ends now, or null. With a dispatch in flight only its expiry
- * and its exhausted attempts end it (after a final git/status read); a
- * cancel is reconciled like any in-flight dispatch.
- */
 function endedReason(
   run: RenameRun,
   snapshot: RenameSnapshot,
@@ -617,12 +490,6 @@ async function startFresh(
   });
 }
 
-/**
- * A dispatch recorded earlier: an unknown outcome (or one on a sandbox the
- * worktree no longer uses, or cancelled before its answer was saved) is read
- * back from `git/status`; a known operation is polled; a lost answer is sent
- * again with the same key and body.
- */
 async function reconcileInFlight(
   run: RenameRun,
   snapshot: RenameSnapshot,
@@ -642,11 +509,6 @@ async function reconcileInFlight(
   return dispatch(run, snapshot, record, inFlight);
 }
 
-/**
- * Reads back what a dispatch did. `ended` (expired, exhausted) makes it the
- * request's final read: whatever it shows ends the request, and a read that
- * fails ends it too; nothing is ever sent again.
- */
 async function reconcileFromStatus(
   run: RenameRun,
   snapshot: RenameSnapshot,
@@ -667,7 +529,6 @@ async function reconcileFromStatus(
   if (sample.branch !== inFlight.expectedBranch) {
     return lockAndDrop(run, snapshot, record, 'user-renamed', sample.branch);
   }
-  // Nothing was renamed: the spent key is left behind.
   if (ended !== null) return drop(run, snapshot, ended);
   if (record.cancelled) return drop(run, snapshot, 'cancelled');
   return write(run, snapshot, {
@@ -693,7 +554,6 @@ async function pollOperation(
     );
   } catch (error) {
     if (error instanceof CoreApiError && error.status === 404) {
-      // Core holds no such operation: read the branch back now.
       return markUnknown(
         run,
         snapshot,
@@ -709,10 +569,6 @@ async function pollOperation(
   return applyOperation(run, snapshot, record, inFlight, operation);
 }
 
-// ---------------------------------------------------------------------------
-// Core I/O
-// ---------------------------------------------------------------------------
-
 type BranchSample =
   | {
       readonly kind: 'read';
@@ -722,7 +578,6 @@ type BranchSample =
   | { readonly kind: 'asleep' }
   | { readonly kind: 'failed'; readonly code: string };
 
-/** The repository's entry of a status sample, as the rename reads it. */
 function sampleOf(
   status: Awaited<
     ReturnType<CloudWorktreeBranchRenameCore['getSessionGitStatus']>
@@ -753,11 +608,6 @@ function sampleOf(
   return { kind: 'read', branch: entry.branch, headSha: entry.headSha };
 }
 
-/**
- * One `git/status` sample of the repository through the recorded session,
- * never waking (a READONLY lease: it never blocks a turn), aborted at the
- * attempt's deadline (a read cut off there is "not now", not a failure).
- */
 async function readBranch(
   run: RenameRun,
   snapshot: RenameSnapshot,
@@ -771,8 +621,6 @@ async function readBranch(
       snapshot.coreAccountId,
       session.sessionId,
       { key: 'cloud', wake: false, repoId },
-      // A share of the sweep's deadline can be fractional; the timer takes
-      // whole milliseconds only (it throws on anything else).
       { signal: AbortSignal.timeout(Math.max(1, Math.floor(left))) },
     );
     return sampleOf(status, session.sandboxId, repoId);
@@ -798,14 +646,6 @@ type DispatchResult =
       readonly error: unknown;
     };
 
-/**
- * The one Core mutation. Under the project and worktree locks, the record is
- * re-checked, a `rename` execution claim is admitted against the worktree's
- * current sandbox and lifecycle (the archive and recovery fence: refused
- * while either runs, and waited for by an archive), and the intent is
- * recorded, all in one transaction, before Core is called. The claim is
- * settled after the answer.
- */
 async function dispatchRename(
   run: RenameRun,
   snapshot: RenameSnapshot,
@@ -824,8 +664,6 @@ async function dispatchRename(
       worktreeId: snapshot.worktreeId,
       kind: 'rename',
       sandboxId: inFlight.sandboxId,
-      // The lifecycle the sample was read under: an archive started and
-      // cancelled since moved it, and the attempt samples again.
       lifecycleRevision: snapshot.row.lifecycleRevision,
       idempotencyKey: inFlight.key,
       now: run.deps.now(),
@@ -849,7 +687,6 @@ async function dispatchRename(
         run.deps.now(),
       ))
     ) {
-      // Reaped by an archive fence before Core was called: nothing was sent.
       return { kind: 'fenced', reason: 'claim-reaped' };
     }
     const operation = await run.deps.core.postSessionGitBranchRename(
@@ -873,7 +710,6 @@ async function dispatchRename(
   }
 }
 
-/** Core's wait for the answer: whole milliseconds, 0 to `MAX_GIT_WAIT_MS`. */
 function gitWaitMs(run: RenameRun): number {
   const left = run.deadlineMs - run.deps.now().getTime() - 1_000;
   return Math.max(0, Math.min(MAX_GIT_WAIT_MS, Math.floor(left)));
@@ -886,7 +722,6 @@ async function settleClaim(
   try {
     await settleWorktreeExecutionClaim(snapshot.worktreeId, claimId);
   } catch (error) {
-    // The archive's reaper settles what this could not.
     log.warn('cloud worktree branch rename claim was not settled', {
       worktreeId: snapshot.worktreeId,
       claimId,
@@ -910,7 +745,6 @@ async function dispatch(
         worktreeId: snapshot.worktreeId,
         reason: sent.reason,
       });
-      // A moved lifecycle or sandbox: sample again; any other fence waits.
       return sent.reason === 'stale-lifecycle' ||
         sent.reason === 'stale-sandbox'
         ? 'continue'

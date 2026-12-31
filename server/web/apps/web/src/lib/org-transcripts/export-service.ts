@@ -30,16 +30,9 @@ import {
 } from './export-filters';
 import { estimateSelection } from './session-query';
 
-/** Export requests per owner per 24 h, across all orgs, counting every created row. */
 export const EXPORT_REQUESTS_PER_DAY = 5;
-/**
- * The download estimate: transcripts compress well, so the ZIP is about a
- * twentieth of the bytes it reads. Staging measured 23x on 2026-11-28 (937 MB
- * read, 40 MB ZIP), and Claude transcripts measure 25 to 27x locally.
- */
 const EXPECTED_COMPRESSION_RATIO = 20;
 const DAY_MS = 24 * 60 * 60 * 1000;
-/** Namespaces this feature's advisory locks away from every other lock. */
 const EXPORT_LOCK_NAMESPACE = Prisma.sql`hashtext('canopy.organization-transcript-export')`;
 
 const EXPORT_SELECT = {
@@ -134,14 +127,6 @@ async function toExportDto(
   return dto;
 }
 
-/**
- * Counts sessions for the dialog, by the worker's selection rule, with the
- * expected download size. Too large means more sessions or transcript bytes
- * than one export processes. The download cap is the worker's: under the
- * content cap the expected download stays far below it, so only an
- * unusually incompressible selection reaches it, and only the ZIP's real
- * size can tell.
- */
 export async function estimateOrgTranscriptExport(
   access: OrgTranscriptAccess,
   params: OrgTranscriptExportRequestParams,
@@ -179,7 +164,6 @@ function isActiveExportUniqueViolation(error: unknown): boolean {
 }
 
 export interface CreateExportCaller {
-  /** `user:<externalId>`, the idempotency namespace both paths share. */
   principalId: string;
   idempotencyKey: string;
 }
@@ -187,13 +171,6 @@ export interface CreateExportCaller {
 export const CREATE_EXPORT_OPERATION =
   'core.organizationTranscripts.exports.create';
 
-/**
- * Creates a QUEUED export. The size check runs outside the transaction; the
- * idempotency record, the requester lock, the rate-limit count, the
- * one-active check, the insert and the access event share one transaction, so
- * a replayed key returns the original export without a second row or event.
- * The web-core handler and the compat route both call this.
- */
 export async function createOrgTranscriptExport(
   access: OrgTranscriptAccess,
   params: OrgTranscriptExportRequestParams,
@@ -271,7 +248,6 @@ export async function createOrgTranscriptExport(
       },
     );
   } catch (error) {
-    // A unique violation aborted the transaction; answer outside it.
     if (isActiveExportUniqueViolation(error)) {
       throw new OrgTranscriptError(
         'active_export_exists',
@@ -282,7 +258,6 @@ export async function createOrgTranscriptExport(
   }
 }
 
-/** The Exports tab: newest first, `DELETED` hidden, with the active export and storage state. */
 export async function listOrgTranscriptExports(
   access: OrgTranscriptAccess,
   input: { cursor?: string; limit?: number },
@@ -327,11 +302,6 @@ export async function listOrgTranscriptExports(
 export const DELETE_EXPORT_OPERATION =
   'core.organizationTranscripts.exports.delete';
 
-/**
- * Marks an export `DELETED` and clears its wrapped key, so its object is
- * unreadable at once; the worker's sweep removes the object. An already
- * deleted export is returned unchanged; a preparing one isn't deletable.
- */
 export async function deleteOrgTranscriptExport(
   access: OrgTranscriptAccess,
   exportId: string,

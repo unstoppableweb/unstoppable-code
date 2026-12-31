@@ -8,14 +8,8 @@ import type {
 } from '@canopy/protocol/remote-control/shell';
 import type { SidebarSurfaceProps } from '@canopy/ui-app';
 
-/**
- * How long the server may take to accept the command and return its ID.
- * The completion wait has a separate deadline based on the server's command
- * start deadline. Reaching it does not cancel work on the desktop.
- */
 export const STANDALONE_CHAT_ARCHIVE_SUBMIT_TIMEOUT_MS = 30_000;
 
-/** How long the refreshed overview may take to drop an archived chat. */
 export const STANDALONE_CHAT_ARCHIVE_SYNC_TIMEOUT_MS = 15_000;
 
 export const STANDALONE_CHAT_ARCHIVE_TIMEOUT_MESSAGE =
@@ -27,7 +21,6 @@ export const STANDALONE_CHAT_ARCHIVE_UNCONFIRMED_MESSAGE =
 export const STANDALONE_CHAT_ARCHIVE_SYNC_MESSAGE =
   'The chat was archived, but the sidebar could not refresh.';
 
-/** Settles once the archive is confirmed and listed, or has failed. */
 export type ArchiveStandaloneChat = (
   chat: Parameters<
     NonNullable<SidebarSurfaceProps['onArchiveStandaloneChat']>
@@ -39,33 +32,23 @@ const STANDALONE_CHAT_ARCHIVE_COMPLETION_GRACE_MS = 5_000;
 interface SendCommandResponse {
   readonly commandId: string;
   readonly archiveDeadlineRemainingMs?: number;
-  /** Archive is not a waited command; a result here is still honored. */
   readonly result?: Record<string, unknown>;
-  /** The server refused the command at acceptance. */
   readonly error?: string;
 }
 
 export interface UseStandaloneChatArchiveCommandInput {
-  /** Paired session plus account generation; replacement cancels old work. */
   readonly sessionId: string;
-  /**
-   * The Remote Control connection is live and accepts commands. Turning
-   * false (disconnect, reconnecting) ends a pending wait.
-   */
   readonly enabled: boolean;
   readonly sendCommand: (request: {
     type: string;
     target?: Record<string, string | undefined>;
     payload: unknown;
   }) => Promise<SendCommandResponse>;
-  /** Remote Control commands the desktop finished. */
   readonly completedCommandIds: readonly string[];
   readonly completedCommandResults: Readonly<
     Record<string, Record<string, unknown>>
   >;
-  /** Remote Control commands that failed, by id. */
   readonly failedCommandErrors: Readonly<Record<string, string | undefined>>;
-  /** The chats the latest overview lists. */
   readonly standaloneChats: readonly {
     readonly localId: string;
     readonly projectLocalId?: string;
@@ -88,7 +71,6 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-/** The command may still finish on the desktop after the browser stops waiting. */
 class ArchiveUnconfirmedError extends Error {
   constructor() {
     super(STANDALONE_CHAT_ARCHIVE_UNCONFIRMED_MESSAGE);
@@ -96,7 +78,6 @@ class ArchiveUnconfirmedError extends Error {
   }
 }
 
-/** A terminal failure stays visible even if the connection has dropped. */
 class ArchiveTerminalError extends Error {}
 
 type ArchiveCommandEvents = Pick<
@@ -108,12 +89,9 @@ type ArchiveSettlement =
   | { kind: 'failed'; error: ArchiveTerminalError; result?: never }
   | { kind: 'completed'; result: Record<string, unknown> | undefined };
 
-// The shell records failed IDs in completedCommandIds too. Resolve failure
-// before consulting either the result map or that terminal-ID list.
 function archiveSettlement(
   commandId: string,
   events: ArchiveCommandEvents,
-  /** The result the server returned with the command, if any. */
   responseResult?: Record<string, unknown>,
 ): ArchiveSettlement | undefined {
   const eventFailure = events.failedCommandErrors[commandId];
@@ -125,10 +103,6 @@ function archiveSettlement(
   return undefined;
 }
 
-/**
- * Detach on teardown, and bound the wait when `timeoutMs` is given. Without
- * it, only `signal` (disconnect, session change, unmount) ends the wait.
- */
 function settleWithin<T>(
   promise: Promise<T>,
   signal: AbortSignal,
@@ -195,7 +169,6 @@ function archiveResult(
   };
 }
 
-/** Await durable archive, then an overview that no longer lists the Work Entry. */
 export function useStandaloneChatArchiveCommand({
   sessionId,
   enabled,
@@ -222,8 +195,6 @@ export function useStandaloneChatArchiveCommand({
     sessionId,
     inFlight: new Map<string, Promise<void>>(),
   });
-  // Archives interrupted by a disconnect wait here for the same pairing to
-  // come back (with its new signal), or for null on session change/unmount.
   const reconnects = useRef(
     new Set<{
       sessionId: string;
@@ -271,8 +242,6 @@ export function useStandaloneChatArchiveCommand({
   const waitForReconnect = useCallback(
     (forSession: string, stop?: AbortSignal): Promise<AbortSignal | null> => {
       const current = lifecycle.current;
-      // The pairing was replaced (or the hook unmounted) before this wait
-      // began: end it, as a session change does.
       if (!current || current.sessionId !== forSession || stop?.aborted)
         return Promise.resolve(null);
       if (current.enabled && !current.controller.signal.aborted)
@@ -340,8 +309,6 @@ export function useStandaloneChatArchiveCommand({
       ]);
       const existing = inFlight.get(key);
       if (existing) return existing;
-      // The desktop requires the displayed Work Entry identity, as the
-      // desktop host does; refuse rather than send a payload it rejects.
       const workEntryId = chat.workEntryId;
       if (!workEntryId)
         return Promise.reject(
@@ -383,8 +350,6 @@ export function useStandaloneChatArchiveCommand({
           return outcome?.result;
         };
         let result: unknown = terminalResult(response.result);
-        // Follow the event stream only while this pairing and the
-        // completion wait are live.
         const follow = async (followSignal: AbortSignal): Promise<unknown> => {
           const settled = new AbortController();
           const stop = (): void => settled.abort();
@@ -492,9 +457,6 @@ export function useStandaloneChatArchiveCommand({
                   (row) =>
                     row.projectLocalId === archivedEntry.projectLocalId &&
                     !row.archived &&
-                    // The archived entry's own chats. A chat restored since
-                    // keeps its id but gets a new Work Entry, so match by
-                    // chat id only for rows that carry no Work Entry id.
                     (row.workEntryId !== undefined
                       ? row.workEntryId === archivedEntry.workEntryId
                       : row.localId === archivedEntry.chatId),

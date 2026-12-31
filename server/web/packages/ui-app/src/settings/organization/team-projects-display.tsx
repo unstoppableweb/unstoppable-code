@@ -4,17 +4,6 @@ import type { JSX } from 'react';
 import { GitIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { useSettingsPrivacy } from '../host';
 
-/**
- * Display pieces shared by the organization admin Projects tab and its
- * Repositories dialog (CAN-3466).
- */
-
-/**
- * The Projects and Repositories search rule (CAN-3466): a case-insensitive
- * substring of a project name or a repository name. The `owner/` prefix never
- * matches, so typing `uns` does not match every `unstoppabledomains/*`
- * repository. Callers pass only names, never the owner or the full name.
- */
 export function matchesProjectSearch(
   query: string,
   names: ReadonlyArray<string | null | undefined>,
@@ -33,7 +22,6 @@ interface RepositoryLabelProps {
   'data-testid'?: string;
 }
 
-/** `owner/name` in the code face with the git glyph, as one quiet line. */
 export function RepositoryLabel({
   owner,
   name,

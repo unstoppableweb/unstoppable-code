@@ -15,11 +15,6 @@ interface MarketplaceSourceRouteProps {
   searchParams?: Promise<MarketplaceSearchParams>;
 }
 
-/**
- * One source's plugins. Reloads directly: the client reads the account's own
- * visible sources, so an inaccessible id renders the unavailable state and
- * never another account's data.
- */
 export default async function PortalMarketplaceSourceRoute({
   params,
   searchParams,
@@ -28,7 +23,6 @@ export default async function PortalMarketplaceSourceRoute({
     params,
     requireMarketplaceSourcesAccess(),
   ]);
-  // Cloud source ids are UUIDs; anything else cannot name a source.
   if (!isUuid(marketplaceId)) notFound();
   const pluginDestinations =
     await marketplaceSourcePluginDestinations(marketplaceId);

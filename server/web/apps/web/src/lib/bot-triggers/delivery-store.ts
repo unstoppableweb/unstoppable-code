@@ -1,13 +1,3 @@
-// ---------------------------------------------------------------------------
-// The Bot trigger delivery store over Postgres (CAN-10230). `claim` runs in
-// one transaction that first takes `pg_advisory_xact_lock` on the account,
-// so the lease check-and-take is decided by one holder at a time across web
-// pods and the sweep, and released at commit.
-// Every settle and drop matches `state = 'queued'`, and a settle also the
-// claim's own `leaseUntil`, so a row another pass re-leased, delivered or
-// dropped is never changed by a late settle.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { BOT_TRIGGER_CLOUD_SOURCES } from '@canopy/protocol/bots/bot-trigger-delivery';
 import { prisma } from '@/lib/prisma';
@@ -44,7 +34,6 @@ const CLAIM_SELECT = {
   keyVersion: true,
 } as const;
 
-/** Overflow rows dropped per pass; the rest go on the next one. */
 const OVERFLOW_BATCH = 1_000;
 
 export const PRISMA_BOT_TRIGGER_DELIVERY_STORE: BotTriggerDeliveryStore = {

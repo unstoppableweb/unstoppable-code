@@ -1,31 +1,3 @@
-// ---------------------------------------------------------------------------
-// "GitHub for cloud" generation-fenced storage (REG-3020).
-//
-// Prisma transactions only: no network call ever runs inside one. Every write
-// that publishes evidence or changes consent is fenced by the connection's
-// operation `generation`:
-//   - an explicit Connect, a Disconnect/unlink, a live sync start, an
-//     install-callback claim and a durable NEEDS_REAUTH each advance
-//     `generation`, so any operation that captured an older value can no
-//     longer publish;
-//   - a publication transaction's FIRST statement is a guarded `updateMany`
-//     on (id, generation[, consent not DISCONNECTED]); a zero count means the
-//     operation was superseded, and the row lock it takes on success holds
-//     until the short transaction commits, so a concurrent Disconnect either
-//     commits first (the claim then matches nothing) or waits for the
-//     publication to commit and then supersedes it;
-//   - `verifiedGeneration` is the generation of the last SUCCESSFULLY
-//     published evidence; a target is current only while its
-//     `verificationGeneration` equals it, so a sync that advanced
-//     `generation` and then failed transiently leaves the projection intact.
-//
-// Only an operation begun by an explicit Connect/reauth (`kind: 'connect'`)
-// may publish over DISCONNECTED consent or switch the stored GitHub identity
-// (retiring the old identity's targets). An ordinary sync or install callback
-// never can: its publication aborts with `github-cloud-needs-reauth` and
-// writes nothing.
-// ---------------------------------------------------------------------------
-
 import { prisma, type RootPrismaClient } from '@/lib/prisma';
 import type { Prisma } from '../../../generated/client';
 import {
@@ -44,23 +16,15 @@ export type GitHubCloudReauthReason =
   | 'token-refresh-rejected'
   | 'credential-expired';
 
-/** A unit of fenced work, captured before its first network call. */
 export interface GitHubCloudOperation {
   readonly userId: number;
   readonly connectionId: number;
   readonly generation: number;
-  /**
-   * Only `connect` (an explicit Connect/reauth) may publish over
-   * DISCONNECTED consent or switch the stored GitHub identity.
-   */
   readonly kind: 'connect' | 'sync';
 }
 
-/** Validated, complete GitHub evidence for one credential. */
 export interface GitHubCloudEvidence {
-  /** `/user`, already checked to equal the token's linked account id. */
   readonly identity: { readonly id: string; readonly login: string };
-  /** The complete installation list (Task 6), never a partial page. */
   readonly installations: readonly GitHubUserInstallation[];
 }
 
@@ -106,13 +70,6 @@ export type GitHubCloudVerificationStart =
   | { readonly outcome: 'disconnected' }
   | { readonly outcome: 'install-pending' };
 
-/**
- * A Core adoption response, persisted only for the operation's generation:
- * - `adopted`: usable source for this generation;
- * - `transient`: Core could not answer; keep any historical source id for
- *   audit, record the error, not ready;
- * - `unavailable`: Core refused the installation; clear usable metadata.
- */
 export type GitHubCloudAdoptionOutcome =
   | { readonly kind: 'adopted'; readonly projectSourceId: string }
   | { readonly kind: 'transient'; readonly errorCode: string }
@@ -127,75 +84,46 @@ export interface GitHubCloudNeedsReauthInput {
   readonly userId: number;
   readonly generation: number;
   readonly reason: GitHubCloudReauthReason;
-  /** When set, only the connection published for this GitHub identity. */
   readonly githubAccountId?: string;
-  /** When set, only while this rejected-credential observation is stored. */
   readonly refreshRejectedCredentialVersion?: string;
 }
 
 export interface GitHubCloudConnectionStore {
   read(userId: number): Promise<GitHubCloudConnectionSnapshot | null>;
-  /**
-   * Advances `generation` and clears a pending install. An explicit Connect
-   * upserts; an OAuth continuation atomically claims only its issued generation.
-   */
   beginConnect(
     userId: number,
     continuationGeneration?: number,
   ): Promise<GitHubCloudOperation>;
-  /**
-   * Advances `generation` only when consent is not DISCONNECTED and no
-   * unexpired install nonce is pending (that flow is preserved instead).
-   */
   beginVerification(
     userId: number,
     now: Date,
   ): Promise<GitHubCloudVerificationStart>;
-  /**
-   * Throws `github-cloud-operation-superseded` when the fence fails, and
-   * `github-cloud-needs-reauth` when a `sync` operation's evidence names
-   * another GitHub identity than the stored one; neither writes anything.
-   */
   publishEvidence(
     operation: GitHubCloudOperation,
     evidence: GitHubCloudEvidence,
     now: Date,
   ): Promise<void>;
   isCurrent(operation: GitHubCloudOperation): Promise<boolean>;
-  /** False when the response is stale for its operation, target or owner. */
   recordAdoption(
     operation: GitHubCloudOperation,
     target: { readonly installationId: string; readonly ownerId: string },
     outcome: GitHubCloudAdoptionOutcome,
     now: Date,
   ): Promise<boolean>;
-  /** Throws `github-cloud-operation-superseded` when the fence fails. */
   savePendingInstall(
     operation: GitHubCloudOperation,
     pending: { readonly nonceHash: string; readonly expiresAt: Date },
   ): Promise<void>;
-  /**
-   * Atomically consumes the pending install nonce issued for `generation`
-   * and starts a new operation; null when not (or no longer) claimable.
-   */
   claimPendingInstall(input: {
     readonly userId: number;
     readonly generation: number;
     readonly nonceHash: string;
     readonly now: Date;
   }): Promise<GitHubCloudOperation | null>;
-  /**
-   * Without a fence: upserts even an absent row. With one: only while the
-   * row is still at that generation. Returns whether the write applied.
-   */
   disconnect(
     userId: number,
     fence?: { readonly generation: number },
   ): Promise<boolean>;
-  /**
-   * Durable NEEDS_REAUTH for the fenced generation; also advances
-   * `generation`, superseding every operation that captured it.
-   */
   markNeedsReauth(input: GitHubCloudNeedsReauthInput): Promise<boolean>;
   observeRefreshRejection(input: {
     readonly userId: number;
@@ -237,12 +165,6 @@ function isUniqueViolation(error: unknown): boolean {
   );
 }
 
-/**
- * Upsert by the unique user id. Prisma runs this as one native
- * `INSERT ... ON CONFLICT DO UPDATE`; should it ever fall back to
- * find-then-create, a concurrent insert surfaces as a unique violation and
- * the retry takes the update path.
- */
 async function upsertConnection(
   client: Client,
   userId: number,
@@ -264,13 +186,6 @@ async function upsertConnection(
   }
 }
 
-/**
- * Disconnect/unlink: advance the fence, drop consent, the verified evidence
- * generation, any pending install and any refresh-rejection observation.
- * Upserts even an absent row, so it also fences a Connect that started
- * earlier but has not found a token yet. Accepts a transaction client so an
- * account-unlink transaction can include it.
- */
 export async function writeGitHubCloudDisconnect(
   client: Client,
   userId: number,
@@ -341,8 +256,6 @@ async function writeTargets(
         },
       },
       create: { connectionId, installationId: installation.id, ...fields },
-      // Adoption must be re-proven for this generation; a historical source
-      // id stays for audit unless the installation's owner changed.
       update: {
         ...fields,
         adoptedAt: null,
@@ -354,7 +267,6 @@ async function writeTargets(
       },
     });
   }
-  // Only a complete list reaches here, so an unseen installation is removed.
   await tx.gitHubUserInstallationTarget.updateMany({
     where: {
       connectionId,
@@ -448,8 +360,6 @@ async function read(
       ...CONNECTION_FIELDS,
       targets: {
         select: TARGET_FIELDS,
-        // Creation order; display order is the projection's job, so it does
-        // not depend on database collation.
         orderBy: { id: 'asc' },
       },
     },
@@ -501,7 +411,6 @@ async function publishEvidence(
   now: Date,
 ): Promise<void> {
   await db.$transaction(async (tx) => {
-    // The fence: first write, row lock held until commit.
     const claim = await tx.gitHubUserConnection.updateMany({
       where: claimWhere(operation),
       data: { verifiedAt: now },
@@ -515,13 +424,9 @@ async function publishEvidence(
       current.githubAccountId !== null &&
       current.githubAccountId !== evidence.identity.id
     ) {
-      // Only an explicit Connect/reauth may switch identity. Throwing here
-      // rolls back the claim, so a sync or callback writes nothing.
       if (operation.kind !== 'connect') {
         throw new GitHubCloudConnectionError('github-cloud-needs-reauth');
       }
-      // Retire every target, readiness and source/error association of the
-      // old identity before publishing the new one.
       await tx.gitHubUserInstallationTarget.deleteMany({
         where: { connectionId: operation.connectionId },
       });
@@ -569,9 +474,6 @@ async function recordAdoption(
       status: 'ACTIVE',
       permissionsApproved: true,
     } satisfies Prisma.GitHubUserInstallationTargetWhereInput;
-    // A late transient answer (from the gate or the verify writer) never
-    // undoes an adoption already recorded for this generation. The claim's
-    // connection row lock serializes the two writers.
     if (outcome.kind === 'transient') {
       const adopted = await tx.gitHubUserInstallationTarget.count({
         where: { ...where, adoptedAt: { not: null }, adoptErrorCode: null },
@@ -644,8 +546,6 @@ async function observeRefreshRejection(
         ? 'confirmed'
         : 'waiting';
     }
-    // First sighting of this version: replace any other observation, but
-    // only if nobody recorded one in between.
     const recorded = await tx.gitHubUserConnection.updateMany({
       where: {
         userId: input.userId,
@@ -660,7 +560,6 @@ async function observeRefreshRejection(
   });
 }
 
-/** The Prisma-backed store. Pass a client to target another database. */
 export function createGitHubCloudConnectionStore(
   db: RootPrismaClient = prisma,
 ): GitHubCloudConnectionStore {
@@ -669,9 +568,6 @@ export function createGitHubCloudConnectionStore(
     async beginConnect(userId, continuationGeneration) {
       if (continuationGeneration !== undefined) {
         return db.$transaction(async (tx) => {
-          // Claim and advance under the same row lock. A Disconnect that
-          // commits first invalidates the predicate; one that commits later
-          // supersedes this operation's evidence publication as usual.
           const claim = await tx.gitHubUserConnection.updateMany({
             where: { userId, generation: continuationGeneration },
             data: {
@@ -770,9 +666,6 @@ export function createGitHubCloudConnectionStore(
                   input.refreshRejectedCredentialVersion,
               }),
         },
-        // Advancing the fence in the same guarded write means no operation
-        // that captured this generation (a sync, callback or Core adoption
-        // with pre-401 evidence) can publish ACTIVE over it afterwards.
         data: {
           status: 'NEEDS_REAUTH',
           reauthReason: input.reason,

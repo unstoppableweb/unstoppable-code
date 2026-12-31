@@ -1,10 +1,3 @@
-// ---------------------------------------------------------------------------
-// Where a webhook token's posts are kept (CAN-9006): `channel_webhook_posts`,
-// one row per message and post key, the text only as an envelope bound to
-// that post. A post on a message with a callback URL is queued for the
-// callback runner (`callbacks.ts`).
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import type {
   WebhookPostFind,
@@ -21,14 +14,12 @@ import {
 import { prisma } from '@/lib/prisma';
 import { channelPostKey, type ChannelEventKey } from '../core/ids';
 
-/** The longest post the store keeps, in characters; well above the reply cap. */
 const WEBHOOK_POST_TEXT_MAX = 32_000;
 
 export function webhookPostAad(messageId: string, postKey: string): string {
   return ['channel-webhook-post', messageId, postKey].join(AAD_FIELD_SEPARATOR);
 }
 
-/** Decrypts a post's text, in memory only. */
 export function decryptWebhookPostText(
   messageId: string,
   post: {
@@ -50,11 +41,6 @@ interface LoadedMessage {
   readonly hasCallback: boolean;
 }
 
-/**
- * What a key posts: the core's slots by their derived keys, a status by its
- * own prefix. The final slot is the answer only when the reply worker
- * reserved it as one; otherwise it is a terminal status.
- */
 async function kindOf(
   key: ChannelEventKey,
   postKey: string,
@@ -78,11 +64,6 @@ async function kindOf(
   return 'status';
 }
 
-/**
- * The post port for one token, `tokenExternalId` being its realm. `now` is the
- * composition's clock: a post's due time and posted time come from the same
- * clock the callback runner claims by.
- */
 export function createWebhookPostPort(
   token: {
     readonly id: number;
@@ -129,8 +110,6 @@ export function createWebhookPostPort(
         webhookPostAad(messageId, postKey),
       );
       const postedAt = now();
-      // `skipDuplicates` is `ON CONFLICT DO NOTHING` on (message, key): a
-      // repeated post is the same post.
       await prisma.channelWebhookPost.createMany({
         data: [
           {
@@ -185,7 +164,6 @@ export function createWebhookPostPort(
         webhookPostAad(messageId, row.postKey),
       );
       const editedAt = now();
-      // An edit is delivered again, under a new webhook id (callbacks.ts).
       await prisma.channelWebhookPost.update({
         where: { id: BigInt(ref) },
         data: {
@@ -193,17 +171,12 @@ export function createWebhookPostPort(
           keyVersion,
           ...(message.hasCallback
             ? {
-                // The attempt count resets and the lease stays: a runner
-                // still delivering the old text settles nothing, and the
-                // edit is claimed once that lease lapses (callbacks.ts).
                 callbackStatus: 'pending',
                 callbackAttempts: 0,
                 callbackNextAt: editedAt,
                 callbackLastError: null,
               }
             : {}),
-          // An edited post counts as posted again, for the status endpoint
-          // and for retention.
           createdAt: editedAt,
         },
       });

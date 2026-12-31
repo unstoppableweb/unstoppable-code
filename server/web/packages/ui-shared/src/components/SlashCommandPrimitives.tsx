@@ -2,7 +2,6 @@ import type { JSX } from 'react';
 import { Badge } from '../primitives/Badge';
 import { LoadingSpinner } from '../primitives/LoadingSpinner';
 
-/** Selecting this row explicitly enables it before insertion. */
 export function SlashCommandAvailabilityTag(): JSX.Element {
   return (
     <Badge
@@ -15,7 +14,6 @@ export function SlashCommandAvailabilityTag(): JSX.Element {
   );
 }
 
-/** Pending spinner while a slash command enables. */
 export function SlashCommandPendingSpinner(): JSX.Element {
   return <LoadingSpinner decorative sizePx={14} />;
 }
@@ -24,11 +22,6 @@ export interface SlashCommandAvailableDividerProps {
   testId?: string;
 }
 
-/**
- * The "Available to enable" section divider rendered once before the first
- * `section: 'available'` row, so slash-row surfaces cannot let the divider
- * markup drift.
- */
 export function SlashCommandAvailableDivider({
   testId = 'slash-command-available-divider',
 }: SlashCommandAvailableDividerProps): JSX.Element {
@@ -41,7 +34,6 @@ export function SlashCommandAvailableDivider({
   );
 }
 
-/** Shared heading for collected groups and contiguous ranked runs. */
 export function SlashCommandGroupHeading({
   label,
   compact = false,

@@ -19,7 +19,6 @@ import { PipelineCatalogError, invalidField } from './admin/errors';
 import { readPipelineKey } from './admin/schemas';
 import { toPipelinePackageSummary } from '@/lib/pipelines/pipeline-package-summary';
 
-/** Deliberately scalar-only: never load rawPipeline just to discard it. */
 export const PIPELINE_CATALOG_SELECT = {
   key: true,
   name: true,
@@ -68,7 +67,6 @@ const TRIGGERS = {
 export function toCatalogSummary(row: Row): CuratedPipelineSummary {
   return {
     ...row,
-    // A stored trigger this build doesn't know is skipped, not fatal.
     triggerTypes: row.triggerTypes.flatMap((type) =>
       API_PIPELINE_TRIGGER_TYPES.filter((key) => TRIGGERS[key] === type),
     ),

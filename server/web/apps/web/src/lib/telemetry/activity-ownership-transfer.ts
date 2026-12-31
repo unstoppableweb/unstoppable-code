@@ -1,51 +1,3 @@
-// ---------------------------------------------------------------------------
-// Activity ownership transfer (CAN-3418, CAN-3517).
-//
-// Uploaded telemetry keeps the owner it was first written with:
-// `assertOwnerScopeUnchanged` in `telemetry-service.ts` rejects every re-sync
-// that names another owner, and this module does not relax that guard. It is
-// the one separate, explicit path that changes the owner of rows that already
-// exist, and it is reachable only through a conversion the server can see:
-//
-// - Move: the member who uploaded a checkout's activity as Personal converted
-//   that checkout into an organization project (a READY instance of the
-//   project, claimed by the same member, bound to the same local workspace
-//   id). The telemetry `Workspace` they uploaded under that id, and everything
-//   beneath it, becomes owned by the project's organization.
-// - Return: the same member moves the project back to Personal; exactly the
-//   rows the move changed, as far as the organization still owns them, return
-//   to the member. Activity the organization gained later stays with it.
-// - Repair (CAN-3517): before CAN-3515 the sidebar selection chose where
-//   activity was uploaded. The move above also takes a bound (not only a
-//   converted) checkout's private rows, and a Personal checkout's rows filed
-//   in an organization return to the member through
-//   `returnMisfiledActivityToPersonal`, which the server verifies against the
-//   member's own instances. Both are recorded, and
-//   `reverseActivityOwnershipTransfer` undoes any recorded transfer.
-//
-// - Fallback id (CAN-3601): when a legacy organization row already held the
-//   checkout's bare id, the desktop uploaded the member's Personal rows under
-//   the private fallback id (`telemetryPrivateOwnerConflictClientLocalId`).
-//   The move and the return take the member's rows under both ids, bare id
-//   first, and leave the legacy row alone.
-//
-// Each move is one row in `activity_ownership_transfers` per telemetry
-// workspace, with every row it changed in `activity_ownership_transfer_rows`;
-// the return stamps `reversedAt` on it. Both are idempotent: a replay changes
-// nothing.
-//
-// Bodies: turn and plan bodies are sealed server-side (AES-256-GCM, keys held
-// by this server). Since CAN-2622 the AAD is the row's immutable `externalId`
-// alone, so a body written since then decrypts under any owner. Rows written
-// before that bind the owner into the AAD; before their owner changes, the
-// move re-encrypts them (hot and archived) under the immutable AAD, exactly as
-// `scripts/transcript-aad-recovery.ts` does for guest merges. Every body that
-// would move is examined before anything is written, and one that cannot be
-// decrypted refuses the move. Afterwards the bodies decrypt under the
-// organization and, after a return, under the member again, so the return has
-// nothing to re-key.
-// ---------------------------------------------------------------------------
-
 import { createHash } from 'node:crypto';
 import {
   ORG_PROJECT_ACTIVITY_KINDS,
@@ -103,11 +55,8 @@ const DEFAULT_DEPS: ActivityTransferDeps = {
   readArchive: readTranscriptArchiveObject,
 };
 
-/** Rows re-keyed per read; bodies are at most a few MiB each. */
 const REKEY_BATCH = 50;
-/** Ids per load of one archive object's rows; one object can hold many. */
 const ARCHIVE_ID_CHUNK = 1000;
-/** Passes before a still-changing workspace is reported as a conflict. */
 const MAX_REKEY_PASSES = 5;
 const TRANSACTION_OPTIONS = { maxWait: 5_000, timeout: 30_000 } as const;
 
@@ -134,7 +83,6 @@ function isActivityKind(value: unknown): value is OrgProjectActivityKind {
   return ORG_PROJECT_ACTIVITY_KINDS.some((kind) => kind === value);
 }
 
-/** The kinds a repair move must not carry (CAN-3517); empty for conversions. */
 function withheldKindsOf(
   request: OrgProjectActivityTransferRequest,
 ): ReadonlySet<OrgProjectActivityKind> {
@@ -144,10 +92,6 @@ function withheldKindsOf(
   }
   return new Set(kinds);
 }
-
-// ===========================================================================
-// Authorization.
-// ===========================================================================
 
 interface MovePlan {
   kind: 'move';
@@ -171,10 +115,6 @@ type WorkspaceMove =
   | MovePlan
   | { kind: 'already-moved'; workspaceId: number; transfer: StoredTransfer };
 
-/**
- * What a move does to each of the member's telemetry workspaces for the
- * checkout, bare id first; empty when the member uploaded none.
- */
 type MoveDecision = WorkspaceMove[];
 
 const TRANSFER_SELECT = {
@@ -200,17 +140,12 @@ function countsOf(transfer: StoredTransfer): OrgProjectActivityTransferCounts {
   };
 }
 
-/**
- * Every condition a move needs, re-derived from live state. Missing and
- * inaccessible projects answer the same 404 an id probe would get.
- */
 async function decideMove(
   tx: Prisma.TransactionClient,
   actor: CurrentCanopyApiUser,
   projectExternalId: string,
   localWorkspaceId: string,
 ): Promise<MoveDecision> {
-  // The same role gate an organization-scope upload of this activity passes.
   if (!canPublishSharedResource(actor)) {
     refuse(
       403,
@@ -218,7 +153,6 @@ async function decideMove(
       'forbidden',
     );
   }
-  // Current membership plus an effective use grant on an ACTIVE project.
   const access = await resolveTrackedWorkspaceAccess(
     actor,
     projectExternalId.toLowerCase(),
@@ -235,8 +169,6 @@ async function decideMove(
   ) {
     throw trackedWorkspaceNotFound();
   }
-  // The conversion is real: this member's own READY instance of the project
-  // is bound to this very checkout.
   const instance = await tx.workspaceInstance.findFirst({
     where: {
       trackedWorkspaceId: access.workspace.id,
@@ -272,10 +204,6 @@ async function decideMove(
   });
   const activeFor = (workspaceId: number) =>
     active.find((transfer) => transfer.activeWorkspaceId === workspaceId);
-  // The member's Personal rows and the rows a move holds take part. A row
-  // that is neither, such as the legacy organization row that made the
-  // desktop switch to the fallback id, is left alone; when it is the only
-  // row, it answers the refusal it always did.
   const taking = workspaces.filter(
     (workspace) =>
       (workspace.ownerType === 'USER' && workspace.ownerUserId === actor.id) ||
@@ -299,12 +227,9 @@ async function decideMove(
       }
       refuse(409, 'This activity was already moved elsewhere', 'conflict');
     }
-    // Only the member's own Personal rows move. Anything else keeps the
-    // owner-scope lock.
     if (workspace.ownerType !== 'USER' || workspace.ownerUserId !== actor.id) {
       refuse(409, 'Only Personal activity can move', 'not_personal');
     }
-    // Activity already bound to a source project may only follow that project.
     if (
       workspace.trackedBinding !== null &&
       workspace.trackedBinding.trackedWorkspaceId !== access.workspace.id
@@ -325,13 +250,6 @@ async function decideMove(
   return decision;
 }
 
-/**
- * The member's telemetry workspaces for a checkout, bare id first. Personal
- * rows normally live on the bare local id; when a legacy organization row
- * already held it, the desktop uploaded them under the private fallback id
- * instead (CAN-3601). Both can be Personal: a legacy row returned to the
- * member (CAN-3517) after the fallback was in use.
- */
 async function findCheckoutWorkspaces(
   client: Prisma.TransactionClient,
   memberId: number,
@@ -365,10 +283,6 @@ async function findCheckoutWorkspaces(
   );
 }
 
-/**
- * The answer for a checkout's moves, bare id first: the first transfer
- * names the move, and the counts add up every transfer.
- */
 function moveAnswer(
   outcome: 'moved' | 'already-moved',
   transfers: readonly StoredTransfer[],
@@ -388,12 +302,6 @@ function plansOf(decision: MoveDecision): MovePlan[] {
   return decision.filter((entry): entry is MovePlan => entry.kind === 'move');
 }
 
-/**
- * Everything under the workspace must be the member's own Personal activity.
- * Ingest keeps a workspace's rows under one owner, so this only refuses
- * anomalies: a move takes the whole workspace or nothing, and never examines
- * or re-seals another owner's body.
- */
 async function assertUniformlyPersonal(
   tx: Prisma.TransactionClient,
   plan: MovePlan,
@@ -420,13 +328,6 @@ async function assertUniformlyPersonal(
   }
 }
 
-/**
- * Definition repositories are allowed. A parsed GitHub repository outside the
- * definition is allowed unless another organization's non-deleted,
- * organization-visible project holds it (including archived projects and
- * non-member organizations). Malformed URLs and repository-less CODE projects
- * still refuse the entire move; lookup failures propagate without any writes.
- */
 async function assertRepositoryMatches(
   tx: Prisma.TransactionClient,
   plan: MovePlan,
@@ -440,8 +341,6 @@ async function assertRepositoryMatches(
     where: { trackedWorkspaceId: plan.trackedWorkspaceId },
     select: { host: true, ownerLogin: true, repoName: true },
   });
-  // A Cowork project (an org Cowork workspace or default Chats, CAN-3517) has
-  // no repository, so its activity moves only while it holds no pull request.
   if (project.kind === 'COWORK' && repositories.length === 0) {
     const pullRequests = await tx.worktreePullRequest.count({
       where: {
@@ -486,7 +385,6 @@ async function assertRepositoryMatches(
   const checked = new Set<string>();
   for (const { prUrl } of pullRequests) {
     const parsed = parsePrUrl(prUrl);
-    // Encoded coordinates must not bypass either repository ownership check.
     if (
       parsed === null ||
       parsed.owner.includes('%') ||
@@ -498,7 +396,6 @@ async function assertRepositoryMatches(
         'repository_mismatch',
       );
     }
-    // parsePrUrl accepts only GitHub's public host (and its www alias).
     const repository = {
       host: 'github.com',
       ownerLogin: parsed.owner.toLowerCase(),
@@ -527,11 +424,6 @@ async function assertRepositoryMatches(
   }
 }
 
-/**
- * An organization that enforces member data sharing and turns a data kind
- * off must not receive that kind through a move either. Nor may a repair
- * carry a kind the member does not share with the organization (CAN-3517).
- */
 async function assertOrganizationPolicyAllows(
   tx: Prisma.TransactionClient,
   plan: MovePlan,
@@ -610,10 +502,6 @@ async function assertOrganizationPolicyAllows(
   }
 }
 
-// ===========================================================================
-// Body re-keying (historical owner-bound AAD -> immutable AAD).
-// ===========================================================================
-
 interface BodyOwner {
   externalId: string;
   ownerType: string;
@@ -644,13 +532,6 @@ function refuseUnreadableBody(): never {
   );
 }
 
-/**
- * `null` when the envelope already opens under the immutable AAD; otherwise
- * the plaintext of a historical owner-bound envelope, to be re-sealed. A body
- * that opens under neither AAD, or is sealed with a key version this server
- * does not hold, refuses the move: a move must never carry a body it could
- * not examine.
- */
 function historicalPlaintext(
   envelope: string,
   keyVersion: string | null,
@@ -663,9 +544,7 @@ function historicalPlaintext(
   try {
     decryptSecret(envelope, keyVersion, buildTelemetryAad(owner), env);
     return null;
-  } catch {
-    // Not sealed under the immutable AAD; try the historical owner-bound one.
-  }
+  } catch {}
   try {
     return decryptSecret(
       envelope,
@@ -682,28 +561,16 @@ interface BodyScan {
   deps: ActivityTransferDeps;
   workspaceId: number;
   memberId: number;
-  /** The owner the rows move from: the member, or an organization. */
   from: OwnerTuple;
-  /** `false` only examines (and counts) the bodies; `true` re-seals them. */
   write: boolean;
-  /**
-   * Archived rows a pass found already sealed under the immutable AAD; later
-   * passes skip them, and an object's download when all its listed rows are
-   * here. Nothing reseals a body under a historical AAD, so clean stays clean.
-   */
   cleanRows?: Set<number>;
 }
 
 interface RekeyPass {
-  /** Bodies re-sealed, or (when examining) that need it. */
   rekeyed: number;
   raced: number;
 }
 
-/**
- * Exactly the rows the owner rewrite will move: the member's own rows under
- * the workspace that `from` owns. Nothing else is examined or re-sealed.
- */
 function movingRows(scan: BodyScan): {
   worktree: { workspaceId: number };
   createdByUserId: number;
@@ -740,8 +607,6 @@ async function rekeyHotBodies(
   scan: BodyScan,
 ): Promise<RekeyPass> {
   const result: RekeyPass = { rekeyed: 0, raced: 0 };
-  // A turn found clean (or re-keyed) while hot stays clean once archived, so
-  // later passes need not read its archive. Plan ids are another table's.
   const clean = table === 'transcript_turns' ? scan.cleanRows : undefined;
   let cursor = 0;
   for (;;) {
@@ -786,9 +651,6 @@ async function rekeyHotBodies(
         buildTelemetryAad(row),
         scan.deps.env,
       );
-      // Compare-and-set on the envelope, and no `updated_at` bump: re-keying
-      // is not an amendment and must not resurface the row in feeds or reset
-      // its archive clock.
       const changed = await prisma.$executeRaw(Prisma.sql`
         UPDATE ${Prisma.raw(table)}
         SET encrypted_body = ${next.envelope}, key_version = ${next.keyVersion}
@@ -803,24 +665,10 @@ async function rekeyHotBodies(
   }
 }
 
-/**
- * Archived envelopes live in immutable GCS objects. A historical one is
- * re-sealed and brought back hot, clearing the pointer exactly as the
- * rehydrate path does; the database trigger then queues the old object for
- * its grace-period deletion once no row references it, and the archiver
- * archives the row again later.
- */
-/**
- * The moving archived rows above `after`, as ids grouped by archive object.
- * Paged by id, so each page is a primary-key range scan; ordering by archive
- * key has no index and re-sorts every matching row on each page.
- */
 async function archivedIdsByObject(
   scan: BodyScan,
   after: number,
 ): Promise<{ byObject: Map<string, number[]>; lastId: number }> {
-  // shortcut: holds one id per archived row, so this grows with the row count
-  // (about 20 MB at 1M rows); spill to a keyset per object past a few million.
   const byObject = new Map<string, number[]>();
   let lastId = after;
   for (;;) {
@@ -848,28 +696,18 @@ async function archivedIdsByObject(
 
 async function rekeyArchivedBodies(scan: BodyScan): Promise<RekeyPass> {
   const result: RekeyPass = { rekeyed: 0, raced: 0 };
-  // Only the current object is held. Each pass reads it again: memory over
-  // bandwidth.
-  // shortcut: one archive object is still read whole, so a single object
-  // larger than the heap still fails; stream records if archives can grow
-  // that big.
   let after = 0;
-  // A row archived while a walk's objects are processed has a higher id, so
-  // walk again from the last id until a walk finds nothing new.
   for (;;) {
     const walk = await archivedIdsByObject(scan, after);
     if (walk.byObject.size === 0) return result;
     after = walk.lastId;
     for (const [objectKey, ids] of walk.byObject) {
-      // Only rows an earlier pass found clean are skipped; an object with any
-      // unseen row (one archived after that pass listed it) is read again.
       const todo = ids.filter((id) => !scan.cleanRows?.has(id));
       if (todo.length > 0) await rekeyObject(scan, objectKey, todo, result);
     }
   }
 }
 
-/** Re-key one object's listed rows, holding only that object. */
 async function rekeyObject(
   scan: BodyScan,
   objectKey: string,
@@ -879,7 +717,6 @@ async function rekeyObject(
   let records: Map<string, string> | null = null;
   for (let start = 0; start < ids.length; start += ARCHIVE_ID_CHUNK) {
     const chunk = ids.slice(start, start + ARCHIVE_ID_CHUNK);
-    // Still this owner's, still archived in this object.
     const rows = await prisma.transcriptTurn.findMany({
       where: {
         ...movingRows(scan),
@@ -898,20 +735,15 @@ async function rekeyObject(
         ownerOrganizationId: true,
       },
     });
-    // A listed row that no longer matches (rehydrated, re-archived) is a race:
-    // another pass rescans it, hot or archived, before the owner changes.
     result.raced += chunk.length - rows.length;
     for (const row of rows) {
       if (records === null) {
-        // A read failure propagates: an unexamined body must not move.
         const read = await scan.deps.readArchive(objectKey);
         records = new Map(
           read.map((record) => [record.externalId, record.encryptedBody]),
         );
       }
       const envelope = records.get(row.externalId);
-      // A pointer to a record the object lacks cannot be read under any
-      // owner, and the archive loader treats it as an integrity error too.
       if (envelope === undefined) refuseUnreadableBody();
       const plaintext = historicalPlaintext(
         envelope,
@@ -961,11 +793,6 @@ async function scanBodies(scan: BodyScan): Promise<RekeyPass> {
   );
 }
 
-/**
- * Examine every scan, read-only, until a whole round sees no race: a raced
- * row's body is unexamined, and an unreadable one must refuse the move before
- * any write. Returns the bodies still to re-key; 409 if it never settles.
- */
 async function examineSettled(
   scans: Array<Omit<BodyScan, 'write'>>,
 ): Promise<number> {
@@ -982,26 +809,12 @@ async function examineSettled(
   refuse(409, 'This activity is changing; try again', 'conflict');
 }
 
-/**
- * Re-seal every historical owner-bound body that will move before its owner
- * changes. Every body is examined first, without writing anything, so an
- * unreadable one refuses the move with nothing changed. The re-seal keeps the
- * plaintext and the row's owner; new writes always use the immutable AAD, so
- * once a pass finds nothing left to race, nothing can reintroduce a
- * historical envelope. A row that changed under a pass (an amend, the
- * archiver) is examined again on the next one.
- */
 async function rekeyHistoricalBodies(
   scan: Omit<BodyScan, 'write'>,
 ): Promise<number> {
   const settled = { ...scan, cleanRows: new Set<number>() };
   let pending = await examineSettled([settled]);
   let total = 0;
-  // A row that moved between a round's hot and archived passes (archived or
-  // rehydrated) is missed by that round but still by the next, so only a
-  // clean round after the last one ends the re-key.
-  // shortcut: a row that moves during every round is still missed; hold the
-  // workspace lock across the re-key if rows can flip that often.
   for (let round = 0; round < MAX_REKEY_PASSES; round += 1) {
     if (pending > 0) total += await writeUntilSettled(settled);
     pending = await examineSettled([settled]);
@@ -1021,10 +834,6 @@ async function writeUntilSettled(
   }
   refuse(409, 'This activity is changing; try again', 'conflict');
 }
-
-// ===========================================================================
-// Owner rewrite.
-// ===========================================================================
 
 type OwnerTuple =
   | { type: 'USER'; userId: number }
@@ -1046,7 +855,6 @@ function ownerAssignment(owner: OwnerTuple): Prisma.Sql {
         owner_organization_id = ${owner.organizationId}`;
 }
 
-/** `worktree_pull_requests.owner_scope_key` for an owner (see the schema). */
 function ownerScopeKey(owner: OwnerTuple): string {
   return owner.type === 'USER'
     ? `${owner.userId}:0:0`
@@ -1058,12 +866,10 @@ interface RewriteCounts {
   turns: number;
   plans: number;
   pullRequests: number;
-  /** Rows left in place, or (on a return) removed, because of a duplicate. */
   pullRequestDuplicates: number;
   pipelineRuns: number;
 }
 
-/** `activity_ownership_transfer_rows.kind`: the table a recorded row is in. */
 type TransferRowKind =
   | 'WORKSPACE'
   | 'WORKTREE'
@@ -1073,24 +879,9 @@ type TransferRowKind =
   | 'PIPELINE_RUN';
 
 function rowKind(kind: TransferRowKind): Prisma.Sql {
-  // A closed set of constants, never caller input.
   return Prisma.raw(`'${kind}'::"ActivityOwnershipTransferRowKind"`);
 }
 
-/**
- * Change the owner of the workspace and everything beneath it that `from`
- * owns, authored by `authorId`. A move takes every such row and records each
- * one against `transferId`; a return takes only the recorded rows, so
- * activity the organization gained after the move never leaves it.
- * `updated_at` is deliberately left alone, so moved activity keeps its place
- * in time-ordered feeds and archive windows.
- *
- * A pull request identity is unique per creator, URL and owner. When `to`
- * already has its own row for the same pull request, a move leaves the
- * Personal row where it is (the organization already counts that pull
- * request), and a return removes the organization's moved-in copy (the member
- * keeps their own row).
- */
 async function rewriteOwner(
   tx: Prisma.TransactionClient,
   transferId: number,
@@ -1120,7 +911,6 @@ async function rewriteOwner(
     return Prisma.sql`${inWorkspace} AND ${owned}`;
   };
   const assign = ownerAssignment(to);
-  /** One table's owner rewrite; a move also records each row it changed. */
   const rewrite = (
     kind: TransferRowKind,
     table: string,
@@ -1168,7 +958,6 @@ async function rewriteOwner(
     'pull',
     Prisma.sql`NOT ${duplicateOfTarget}`,
   );
-  // On a move, whatever `from` still owns here duplicated a target row.
   const pullRequestDuplicates =
     direction === 'return'
       ? removedDuplicates
@@ -1196,25 +985,11 @@ async function lockWorkspace(
   tx: Prisma.TransactionClient,
   workspaceId: number,
 ): Promise<void> {
-  // Every ingest writes the workspace row first, so holding its lock
-  // serializes this change with concurrent uploads for the same workspace.
   await tx.$queryRaw(
     Prisma.sql`SELECT id FROM workspaces WHERE id = ${workspaceId} FOR UPDATE`,
   );
 }
 
-// ===========================================================================
-// Entry points.
-// ===========================================================================
-
-/**
- * Move a bound checkout's already-uploaded Personal activity to the
- * organization that owns its project: a converted checkout's past (CAN-3418),
- * or, for any bound checkout, activity the member uploaded privately before
- * CAN-3515 (CAN-3517). The server needs only the member's own READY instance
- * bound to the checkout, whoever created the workspace. A repair names the
- * kinds the member withholds from the organization in `withheldKinds`.
- */
 export async function moveConvertedActivityToOrganization(
   actor: CurrentCanopyApiUser,
   projectExternalId: string,
@@ -1223,8 +998,6 @@ export async function moveConvertedActivityToOrganization(
 ): Promise<OrgProjectActivityTransferResponse> {
   const localWorkspaceId = assertRequest(request);
   const withheld = withheldKindsOf(request);
-  // Every condition, including what the workspace holds. Read-only, so the
-  // pre-check can refuse before anything is written.
   const decide = async (
     tx: Prisma.TransactionClient,
   ): Promise<MoveDecision> => {
@@ -1234,7 +1007,6 @@ export async function moveConvertedActivityToOrganization(
       projectExternalId,
       localWorkspaceId,
     );
-    // Every workspace that would move passes every check before any moves.
     for (const plan of plansOf(decision)) {
       await assertUniformlyPersonal(tx, plan, actor.id);
       await assertOrganizationPolicyAllows(tx, plan, withheld);
@@ -1258,8 +1030,6 @@ export async function moveConvertedActivityToOrganization(
     memberId: actor.id,
     from: { type: 'USER', userId: actor.id },
   });
-  // Every body under every workspace that would move is examined before any
-  // is re-sealed, so an unreadable one changes nothing anywhere.
   await examineSettled(firstPlans.map(scanOf));
   const rekeyed = new Map<number, number>();
   for (const plan of firstPlans) {
@@ -1267,9 +1037,6 @@ export async function moveConvertedActivityToOrganization(
   }
 
   return prisma.$transaction(async (tx) => {
-    // Every workspace the decision named, already-moved ones included, so a
-    // concurrent reversal cannot split them; in id order, so concurrent moves
-    // of the same checkout cannot deadlock.
     const workspaceIds = first.map((entry) => entry.workspaceId);
     for (const workspaceId of [...workspaceIds].sort((a, b) => a - b)) {
       await lockWorkspace(tx, workspaceId);
@@ -1293,7 +1060,6 @@ export async function moveConvertedActivityToOrganization(
         transfers.push(entry.transfer);
         continue;
       }
-      // Created first so each moved row can be recorded against it.
       const created = await tx.activityOwnershipTransfer.create({
         data: {
           workspaceId: entry.workspaceId,
@@ -1340,11 +1106,6 @@ export async function moveConvertedActivityToOrganization(
   }, TRANSACTION_OPTIONS);
 }
 
-/**
- * Undo one recorded transfer inside `tx`, which must hold the workspace lock:
- * exactly the rows it recorded, as far as the side they moved to still owns
- * them, go back. A `TO_ORGANIZATION` move frees its active slot.
- */
 async function reverseRecordedTransfer(
   tx: Prisma.TransactionClient,
   transfer: {
@@ -1389,13 +1150,6 @@ async function reverseRecordedTransfer(
   }
 }
 
-/**
- * Return a moved checkout's activity to the member it moved from. This is the
- * rollback of the member's own conversion, so, like detaching an instance, it
- * needs neither the rollout flag nor current access to the project. It
- * returns only the rows the move recorded, so it can restore no more than the
- * member's own pre-conversion activity.
- */
 export async function returnConvertedActivityToPersonal(
   actor: { id: number },
   projectExternalId: string,
@@ -1408,7 +1162,6 @@ export async function returnConvertedActivityToPersonal(
     transferId: null,
     counts: null,
   };
-  // The bare and the private fallback id (CAN-3601), as the move took them.
   const workspaceIds = (
     await findCheckoutWorkspaces(prisma, actor.id, localWorkspaceId)
   ).map((workspace) => workspace.id);
@@ -1452,11 +1205,6 @@ export async function returnConvertedActivityToPersonal(
   }, TRANSACTION_OPTIONS);
 }
 
-// ===========================================================================
-// Personal work filed in an organization (CAN-3517).
-// ===========================================================================
-
-/** Leading characters every clamped form of a local id keeps. */
 const CLIENT_LOCAL_ID_PREFIX_LENGTH = 100;
 
 interface MisfiledCandidate {
@@ -1476,13 +1224,6 @@ function organizationClientLocalId(
   );
 }
 
-/**
- * The member's organization-owned telemetry workspaces for this checkout: the
- * organization-namespaced id the desktop uploaded under while that
- * organization was selected, or a legacy row that took the bare id before
- * namespacing. Ids are recomputed exactly, so another checkout whose id
- * merely shares a prefix is never included.
- */
 async function findMisfiledCandidates(
   memberId: number,
   localWorkspaceId: string,
@@ -1526,26 +1267,6 @@ async function findMisfiledCandidates(
   return candidates;
 }
 
-/**
- * Whether one candidate may return, re-derived from live state. A candidate
- * that may not is left exactly where it is:
- *
- * - it is no longer the organization's, or the organization was deleted
- *   (its retained data stays with its tombstone);
- * - an organization-project move holds it (CAN-3418): that project's own
- *   return owns it;
- * - it carries a tracked-project binding: ingest binds a telemetry workspace
- *   to the organization project it was uploaded as, first upload wins, and
- *   the binding is never changed or removed while the workspace exists, so
- *   it is the complete history. Such activity was project work whatever the
- *   desktop now says, even with no instance (another device, or a pruned
- *   one);
- * - an instance of one of that organization's projects binds, or ever bound,
- *   this checkout for the member (a released binding keeps a digest of it):
- *   the desktop's "Personal" is stale, or what it uploaded there while bound
- *   was that project's;
- * - anything beneath it is someone else's or another owner's.
- */
 async function mayReturn(
   tx: Prisma.TransactionClient,
   memberId: number,
@@ -1706,17 +1427,6 @@ function sumCounts(
   return total;
 }
 
-/**
- * Return a Personal checkout's activity that was uploaded to an organization
- * before CAN-3515 to the member (CAN-3517). The desktop asks for it for a
- * workspace bound to no organization project; the server verifies, for each
- * organization, that none of its instances binds or ever bound the checkout
- * for this member before anything moves. Only the member's own rows move, one recorded
- * `TO_PERSONAL` transfer per organization; a replay finds nothing left.
- *
- * It needs no membership: it only takes the member's own activity out of an
- * organization, so a member who left can still reclaim it.
- */
 export async function returnMisfiledActivityToPersonal(
   actor: { id: number },
   request: PersonalActivityReturnRequest,
@@ -1746,20 +1456,8 @@ export async function returnMisfiledActivityToPersonal(
   };
 }
 
-// ===========================================================================
-// Operator rollback (CAN-3517).
-// ===========================================================================
-
 export type ActivityTransferReversalOutcome = 'reversed' | 'already-reversed';
 
-/**
- * Undo one recorded transfer in either direction: the rows it recorded, as
- * far as the side they moved to still owns them, go back. This is the
- * rollback for the automatic repair, run by an operator
- * (`scripts/reverse-activity-ownership-transfer.ts`); members undo a
- * conversion's move with the project route instead. Returning rows to a
- * deleted organization is refused.
- */
 export async function reverseActivityOwnershipTransfer(
   transferExternalId: string,
   reversedByUserId: number | null,

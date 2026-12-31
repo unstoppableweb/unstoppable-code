@@ -1,20 +1,3 @@
-// ---------------------------------------------------------------------------
-// Moving a Slack account link to another computer: `account.slack.link.move`.
-//
-// The Slack user stays proven by the link's Sign in with Slack, and both
-// computers are the account's own, so a move needs no new Slack sign-in. It
-// changes only which of the person's computers a mention runs on. In one
-// transaction, in the lock order unlink uses (connection row, then link
-// row), it:
-// - locks the link's "Slack" connection and replaces its policy with the
-//   one linking builds for the new computer (the policy's one connected
-//   host is what the resolver re-checks), which records POLICY_CHANGED;
-// - points the link at the new computer, only while it is still active.
-// A link superseded or disconnected meanwhile has a revoked connection, so
-// the policy replace refuses and nothing changes. A paused link stays where
-// it is: Resume it on External agents first.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import type { AccountSlackLinkMoveResult } from '@canopy/protocol/settings/account-slack-link';
 import { MCP_POLICY_CATALOG } from '@/lib/mcp-server/catalog';
@@ -40,7 +23,6 @@ import {
 
 const log = loggerFor('slack/link/move');
 
-/** Ends without a write: the transaction rolls back. */
 class MoveRefused extends Error {
   constructor(
     readonly reason: 'not_found' | 'failed',
@@ -77,10 +59,6 @@ function defaultDeps(): SlackLinkMoveDeps {
   };
 }
 
-/**
- * Points the caller's active link at another of their computers paired for
- * agents. `not_found` when the link isn't the caller's active link.
- */
 export async function moveAccountSlackLink(
   userId: number,
   linkExternalId: string,
@@ -88,9 +66,6 @@ export async function moveAccountSlackLink(
   given?: SlackLinkMoveDeps,
 ): Promise<SlackLinkMoveOutcome> {
   const deps = given ?? defaultDeps();
-  // Read before the transaction. A computer unpaired before the commit
-  // leaves a link the resolver refuses as desktop_unpaired at the next
-  // mention, which Change computer then fixes.
   const computer = await deps.store.findComputer(userId, { remoteId });
   if (computer === null || !computer.paired)
     return { ok: false, reason: 'computer_not_paired' };
@@ -115,8 +90,6 @@ export async function moveAccountSlackLink(
         catalog: deps.catalog,
         now,
       });
-      // failed_precondition: the connection was revoked or expired, so the
-      // link was superseded or disconnected since it was read.
       if (!replaced.ok)
         throw replaced.error === 'failed_precondition'
           ? new MoveRefused('not_found')
@@ -129,8 +102,6 @@ export async function moveAccountSlackLink(
       if (!moved) throw new MoveRefused('not_found');
     });
   } catch (error) {
-    // The Slack policy selects no organization, so staging can't refuse it
-    // today; if a later policy did, the move fails rather than answering 500.
     if (error instanceof OrganizationInclusionRefusal) {
       log.warn('slack.link.move_failed', { reason: 'policy_refused' });
       return { ok: false, reason: 'failed' };

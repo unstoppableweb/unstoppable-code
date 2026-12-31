@@ -19,8 +19,6 @@ export function FaqItem({
     >
       <summary className={styles.faqQuestion}>
         <span>{question}</span>
-        {/* Two bars: the plus twists to 45° while the upright bar folds onto
-            the flat one, then the merged line settles back to a minus. */}
         <span aria-hidden="true" className={styles.faqIcon}>
           <span className={styles.faqBar} />
           <span className={`${styles.faqBar} ${styles.faqBarUpright}`} />

@@ -45,8 +45,6 @@ function parseUpdate(value: unknown): UpdatePublicProfileRequest | null {
     if (!Array.isArray(value.links)) {
       return null;
     }
-    // Shape is validated in the service (validateSocialLinks); the route only
-    // guards the top-level container type here.
     parsed.links = value.links;
   }
   if ('showCost' in value) {

@@ -27,7 +27,6 @@ export function SkillMarkdownBody({
   options,
 }: {
   markdown: string;
-  /** Rendering overrides, such as headings demoted under a page title. */
   options?: ComponentProps<typeof Markdown>['options'];
 }): JSX.Element {
   return (

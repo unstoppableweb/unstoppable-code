@@ -1,5 +1,6 @@
 import { MAX_TELEMETRY_INGEST_REQUEST_BYTES } from '@canopy/protocol/telemetry';
 import { getCurrentCanopyApiUser } from '@/lib/canopy-api-auth';
+import { canopyApiRefusal } from '@/lib/canopy-api-refusal';
 import { requireBrandForRoute } from '@/lib/brand';
 import { v1Route } from '@/lib/observability/api-route';
 import {
@@ -30,7 +31,7 @@ export const POST = v1Route(
 
     const authResult = await getCurrentCanopyApiUser(request);
     if (!authResult.ok) {
-      return jsonError(authResult.status, authResult.error);
+      return canopyApiRefusal(authResult);
     }
 
     try {

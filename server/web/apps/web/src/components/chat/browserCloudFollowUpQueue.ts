@@ -13,7 +13,6 @@ export interface BrowserCloudQueueEntry {
   readonly enqueuedAtMs: number;
   readonly payload: RemoteControlChatSendPayload;
   readonly editLocked?: boolean;
-  /** A refused send's row: only its own explicit retry may drain it. */
   readonly heldForRetry?: boolean;
 }
 
@@ -58,11 +57,6 @@ export class BrowserCloudFollowUpQueue {
     return entry;
   }
 
-  /**
-   * Keeps a definitively refused send as exactly one row for `timing`'s
-   * request, reusing a row that already carries it. The row survives edits
-   * and unlocks but never drains automatically; see {@link beginDrain}.
-   */
   holdForRetry(
     chatId: string,
     payload: RemoteControlChatSendPayload,
@@ -180,10 +174,6 @@ export class BrowserCloudFollowUpQueue {
     return true;
   }
 
-  /**
-   * Starts sending one row: the head, or `entryId` when the user chose it.
-   * A held head stops automatic drains until its explicit retry.
-   */
   beginDrain(chatId: string, entryId?: string): BrowserCloudQueueDrain | null {
     const state = this.states.get(chatId);
     if (!state || state.draining) return null;
@@ -312,9 +302,7 @@ export class BrowserCloudChatLease {
     if (this.read(chatId)?.ownerId !== this.options.ownerId) return;
     try {
       this.options.storage.removeItem(this.key(chatId));
-    } catch {
-      // localStorage is a best-effort cross-tab guardrail.
-    }
+    } catch {}
   }
 
   private key(chatId: string): string {

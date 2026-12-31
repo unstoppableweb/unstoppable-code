@@ -70,7 +70,6 @@ export const PUT = v1Route(
           'standard',
           {
             clientPackageVersion: readPipelinePackageClientVersion(request),
-            // CAN-10044 rule C3: the desktop's reviewed plugin pins.
             keepPluginPins: true,
           },
         ),

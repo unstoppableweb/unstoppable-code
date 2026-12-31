@@ -20,7 +20,6 @@ function resultFits(
   );
 }
 
-/** Truncate display text by Unicode code point and make the loss visible. */
 export function truncateReadText(
   value: string,
   maxCharacters: number,
@@ -38,7 +37,6 @@ export function truncateReadText(
   return `${result}…`;
 }
 
-/** Bound one question's encoded JSON while preserving every option index. */
 export function boundQuestionForRead(question: Question): Question {
   const textLengths = [
     question.prompt.length,
@@ -77,7 +75,6 @@ function questionAtLimit(question: Question, limit: number): Question {
   };
 }
 
-/** Fit chat queue previews to the complete serialized success envelope. */
 export function fitPreviewQueue<T extends { preview: string }>(
   resultWithoutQueue: Record<string, unknown>,
   queue: readonly T[],
@@ -90,22 +87,18 @@ export function fitPreviewQueue<T extends { preview: string }>(
 
   let low = 1;
   let high = Math.max(1, ...queue.map((item) => item.preview.length));
-  let best = queue.map(
-    (item): T => ({
-      ...item,
-      preview: truncateReadText(item.preview, 1),
-    }),
-  );
+  let best = queue.map((item): T => ({
+    ...item,
+    preview: truncateReadText(item.preview, 1),
+  }));
   if (!fits(best)) return null;
 
   while (low <= high) {
     const limit = Math.floor((low + high) / 2);
-    const candidate = queue.map(
-      (item): T => ({
-        ...item,
-        preview: truncateReadText(item.preview, limit),
-      }),
-    );
+    const candidate = queue.map((item): T => ({
+      ...item,
+      preview: truncateReadText(item.preview, limit),
+    }));
     if (fits(candidate)) {
       best = candidate;
       low = limit + 1;

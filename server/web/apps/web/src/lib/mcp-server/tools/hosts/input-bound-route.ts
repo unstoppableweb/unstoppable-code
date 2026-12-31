@@ -51,7 +51,6 @@ function invalidReplay<O extends HostOutput>(
       );
 }
 
-/** Validates fresh host outputs and saved successful results against the request. */
 export function withInputBoundHostOutput<
   I extends HostInput,
   O extends HostOutput,

@@ -3,13 +3,9 @@ import { Tooltip } from '../primitives/Tooltip';
 import { BADGE_BASE_CLASS, badgeClassName } from '../lib/badge';
 
 export interface PrLabelBadgeProps {
-  /** Label text. */
   name: string;
-  /** GitHub label color as a 6-digit hex string, with or without a leading `#`. */
   color: string;
-  /** Optional description surfaced as a tooltip. */
   description?: string | null;
-  /** Test ID hook for automation. */
   dataTestId?: string;
 }
 
@@ -67,23 +63,15 @@ function rgbToHsl({ r, g, b }: Rgb): Hsl {
   return { h: Math.round(h), s: Math.round(s * 100), l: Math.round(l * 100) };
 }
 
-/** Perceived (relative luminance) lightness of an RGB color, in `[0, 1]`. */
 function perceivedLightness({ r, g, b }: Rgb): number {
   return (r * 0.2126 + g * 0.7152 + b * 0.0722) / 255;
 }
 
-// GitHub lightens dark labels toward this lightness threshold so their text and
-// border stay legible on the dark tinted background.
 const DARK_LIGHTNESS_THRESHOLD = 0.6;
 const DARK_BACKGROUND_ALPHA = 0.18;
 const DARK_BORDER_ALPHA = 0.3;
 const LIGHT_BORDER = 'rgba(0, 0, 0, 0.12)';
 
-/**
- * The six CSS custom properties that drive `.canopy-pr-label` in
- * `canopy-tokens.css`. Extends `CSSProperties` so the custom-property keys can
- * be set inline without casting.
- */
 interface LabelColorStyle extends CSSProperties {
   '--pr-label-bg': string;
   '--pr-label-fg': string;
@@ -93,23 +81,14 @@ interface LabelColorStyle extends CSSProperties {
   '--pr-label-border-dark': string;
 }
 
-/**
- * Builds the label's color custom properties. Light mode uses a solid fill with
- * contrasting text (GitHub's light treatment); dark mode uses GitHub's Primer
- * treatment — a translucent tint of the label color with a lightened,
- * label-hued border and text.
- */
 function computeLabelColors(rgb: Rgb): LabelColorStyle {
   const { r, g, b } = rgb;
   const hsl = rgbToHsl(rgb);
   const lightness = perceivedLightness(rgb);
 
-  // Light mode: solid fill, black/white text via the YIQ contrast formula.
   const yiq = (r * 299 + g * 587 + b * 114) / 1000;
   const solidText = yiq >= 128 ? '#000000' : '#ffffff';
 
-  // Dark mode: lift the label lightness for dark colors so text/border read
-  // against the translucent tint; already-light colors are left as-is.
   const lightenBy = Math.max(0, DARK_LIGHTNESS_THRESHOLD - lightness) * 100;
   const darkL = Math.min(100, Math.round(hsl.l + lightenBy));
 
@@ -123,22 +102,9 @@ function computeLabelColors(rgb: Rgb): LabelColorStyle {
   };
 }
 
-// `Badge`'s 18px capsule and label type, so a label sits level with the
-// markers beside it; only the fill, ink and hairline are the label's own.
 const LABEL_CLASS = `${BADGE_BASE_CLASS} max-w-full truncate canopy-pr-label`;
-// A label whose color doesn't parse is the neutral badge.
 const FALLBACK_CLASS = `${badgeClassName('neutral')} max-w-full truncate`;
 
-/**
- * Pure GitHub-style PR label, on `Badge`'s size and shape. Keeps GitHub's
- * Primer label colors in both color modes: a solid fill with contrasting text
- * in light mode, and a translucent label-color tint with a lightened,
- * label-hued border and text in dark mode. The color math is computed here
- * and handed to `.canopy-pr-label` (in
- * `@canopy/ui-shared/styles/canopy-tokens.css`) via CSS custom properties so
- * the light/dark switch stays in CSS. Shared between the desktop renderer and
- * the web portal.
- */
 export function PrLabelBadge({
   name,
   color,
@@ -157,8 +123,6 @@ export function PrLabelBadge({
       <span
         data-testid={dataTestId}
         style={rgb ? computeLabelColors(rgb) : undefined}
-        // The tooltip alone shows the description, so keyboards need a stop;
-        // a labelled image, as HelpHint does, carries it to screen readers.
         {...(description
           ? {
               role: 'img',

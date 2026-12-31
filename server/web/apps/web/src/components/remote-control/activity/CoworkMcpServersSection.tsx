@@ -57,12 +57,6 @@ export type RowExtraRenderer = (
   server: McpServersSectionItem,
 ) => JSX.Element | null;
 
-/**
- * Host-owned content under a New Task sign-in strip row: the access-token or
- * OAuth app prompt and the row's latest failure. A pending sign-in stays on
- * the row itself ({@link McpServersSectionItem.signInUrl}), and the endpoint
- * is chosen in the sign-in step that Sign in opens.
- */
 export function coworkMcpRowExtraRenderer(
   model: CoworkMcpServersModel,
 ): RowExtraRenderer {
@@ -72,8 +66,6 @@ export function coworkMcpRowExtraRenderer(
     const row = model.rowState(server);
     const disconnectError = model.rowError(server);
     if (row === undefined) return null;
-    // The disconnect is the latest thing the user did to the row, so its
-    // failure outranks whatever an earlier connect attempt left behind.
     const error: McpConnectFailure | null =
       disconnectError ??
       (row.error === null ? null : { message: row.error, code: row.errorCode });
@@ -124,12 +116,10 @@ export function coworkMcpRowExtraRenderer(
 export interface CoworkMcpServerListProps {
   readonly model: CoworkMcpServersModel;
   readonly servers: readonly CoworkMcpServerItem[];
-  /** A callback failure that matched none of {@link servers}, shown above them. */
   readonly callbackError: McpConnectFailure | null;
   readonly emptyLabel: string;
 }
 
-/** The latest failure on a row: its own action first, then its last start. */
 function cardRowError(
   model: CoworkMcpServersModel,
   item: CoworkMcpServerItem,
@@ -142,11 +132,6 @@ function cardRowError(
     : { message: row.error, code: row.errorCode };
 }
 
-/**
- * The MCP Servers card's rows, in the dialog's vocabulary: the description
- * (or the plugin that brought the server), a status only when the server
- * needs the user, and the dialog's ⋯ menu for a signed-in server.
- */
 export function CoworkMcpServerList({
   model,
   servers,
@@ -206,16 +191,14 @@ export function CoworkMcpServerList({
       ) : (
         <Surface variant="subtle" corner="8" className="overflow-hidden">
           <ul className="divide-y" data-testid="mcp-servers-card-list">
-            {rows.map(
-              (row): JSX.Element => (
-                <CoworkMcpServerCardRow
-                  key={row.item.key}
-                  row={row}
-                  model={model}
-                  steps={steps}
-                />
-              ),
-            )}
+            {rows.map((row): JSX.Element => (
+              <CoworkMcpServerCardRow
+                key={row.item.key}
+                row={row}
+                model={model}
+                steps={steps}
+              />
+            ))}
           </ul>
         </Surface>
       )}
@@ -373,7 +356,6 @@ function CoworkMcpServerCardRow({
   );
 }
 
-/** Whether the card has anything to list or report for the active chat. */
 export function coworkMcpServersCardHasContent(
   model: Pick<
     CoworkMcpServersModel,
@@ -392,10 +374,6 @@ export interface CoworkMcpServersEmptyCardProps {
   readonly onManage: () => void;
 }
 
-/**
- * The card when the active chat uses no MCP server: one full-card action
- * that opens Manage MCP servers, as desktop's empty card opens its picker.
- */
 export function CoworkMcpServersEmptyCard({
   onManage,
 }: CoworkMcpServersEmptyCardProps): JSX.Element {
@@ -414,7 +392,6 @@ export interface CoworkMcpServersManageButtonProps {
   readonly onManage: () => void;
 }
 
-/** The card header's Manage MCP servers action. */
 export function CoworkMcpServersManageButton({
   onManage,
 }: CoworkMcpServersManageButtonProps): JSX.Element {
@@ -425,7 +402,6 @@ export function CoworkMcpServersManageButton({
       aria-label={COWORK_MCP_MANAGE_LABEL}
       data-testid="mcp-servers-card-manage"
       onClick={(event): void => {
-        // The header row toggles the section; the action must not.
         event.stopPropagation();
         onManage();
       }}
@@ -437,19 +413,9 @@ export function CoworkMcpServersManageButton({
 
 export interface CoworkMcpServersSectionProps {
   readonly model: CoworkMcpServersModel;
-  /**
-   * Render the Manage MCP servers action inside the body. Only the grid's
-   * activity card needs it: it renders the body without the header that
-   * carries the action on the rail.
-   */
   readonly onManage?: () => void;
 }
 
-/**
- * The cowork MCP Servers card body: the servers the active chat selected,
- * each with its status and Connect, Reconnect or Disconnect. Every other
- * account server lives in Manage MCP servers.
- */
 export function CoworkMcpServersSection({
   model,
   onManage,

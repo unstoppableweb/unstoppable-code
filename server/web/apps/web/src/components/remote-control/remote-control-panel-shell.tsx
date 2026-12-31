@@ -209,10 +209,6 @@ export function RemoteControlCommandButton({
   );
 }
 
-/**
- * A run status as the shared `Badge`: its tone, whether it is quiet, the
- * leading `StatusGlyph` state (if any) and the label.
- */
 export function remoteControlRunStatusBadge(
   status: RemoteControlRunStatus | string | undefined,
 ): {
@@ -230,13 +226,6 @@ export function remoteControlRunStatusBadge(
   };
 }
 
-/**
- * Run status → the shared status-badge tone. Its leading glyph comes from
- * the shared status glyph map, so a running run is the neutral spinner on a
- * neutral badge, never the blue one. Queued work wears the quiet (muted)
- * neutral tint, as the shared pipeline-run rows render it: nothing needs the
- * user until it runs.
- */
 function runStatusBadgeTone(
   status: RemoteControlRunStatus | string | undefined,
 ): {

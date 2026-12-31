@@ -1,21 +1,3 @@
-// ---------------------------------------------------------------------------
-// Starting Sign in with Slack (CAN-7606): `POST /api/v1/slack/link/start`.
-//
-// Body `{ remoteId }` (the computer chosen in the panel) or `{ intent }` (a
-// desktop Connect Slack intent). Checks run gate and config first, then the
-// intent, then the computer, so a gate refusal burns nothing:
-// - an intent is consumed in one conditional update and gives its computer;
-//   a miss is `intent_invalid` and starts nothing. Once redeemed it stays
-//   consumed even if the computer check then fails; the response then
-//   carries the intent's `remoteId` so the panel can preselect it;
-// - the computer must be in the account's hosted pairing links (paired for
-//   agents, not pending removal, with a host key).
-// The attempt pins the brand, the frontend origin and the exact callback URL
-// from the server's routing decision; state and nonce are 32 random bytes
-// each, stored hashed. The state cookie is host-only on the completion host,
-// scoped to the callback's public pathname.
-// ---------------------------------------------------------------------------
-
 import type { GitHubCloudInstallRouting } from '@/lib/github/cloud-install-state';
 import type { SlackLinkConfig } from '@/lib/slack/config';
 import {
@@ -26,19 +8,15 @@ import type { SlackLinkComputer, SlackLinkStore } from './link-store';
 import { buildSlackOidcAuthorizeUrl } from './oidc';
 import { hashLinkSecret, mintLinkSecret } from './tokens';
 
-/** The route as mounted inside the pod and on same-origin hosts. */
 export const SLACK_LINK_CALLBACK_SAME_ORIGIN_PATH =
   '/api/v1/slack/link/callback';
-/** The callback after the backend API base (`/api` or the split prefix). */
 export const SLACK_LINK_CALLBACK_ROUTE_SUFFIX = '/v1/slack/link/callback';
-/** The state cookie. One name, so a newer attempt in a browser replaces an older one. */
 export const SLACK_LINK_STATE_COOKIE = 'canopy_slack_link_state';
 
 export type SlackLinkStartBody =
   | { readonly remoteId: string }
   | { readonly intent: string };
 
-/** Parses the start body: exactly one of `remoteId` or `intent`. */
 export function parseSlackLinkStartBody(
   value: unknown,
 ): SlackLinkStartBody | null {
@@ -72,14 +50,12 @@ export type SlackLinkStartResult =
   | {
       readonly ok: true;
       readonly authorizeUrl: string;
-      /** The computer the attempt pinned. */
       readonly remoteId: string;
       readonly cookie: SlackLinkStateCookie;
     }
   | {
       readonly ok: false;
       readonly reason: SlackLinkStartRefusal;
-      /** Set only when an intent of this account named the computer. */
       readonly remoteId?: string;
     };
 
@@ -96,7 +72,6 @@ export interface SlackLinkStartInput {
   readonly sessionId: string;
   readonly body: SlackLinkStartBody;
   readonly routing: GitHubCloudInstallRouting;
-  /** The request's brand id, or `null` when it has none we can link under. */
   readonly brand: string | null;
   readonly now?: Date;
 }
@@ -105,11 +80,9 @@ export interface SlackLinkStartDeps {
   readonly store: SlackLinkStore;
   readonly config: () => SlackLinkConfig | null;
   readonly gateEnabled: () => Promise<boolean>;
-  /** Whether the brand has an OAuth server identity to hold the connection. */
   readonly brandLinkable: (brand: string) => boolean;
 }
 
-/** Serializes the state cookie: host-only, HttpOnly, SameSite=Lax. */
 export function serializeSlackLinkStateCookie(
   cookie: SlackLinkStateCookie,
 ): string {
@@ -123,7 +96,6 @@ export function serializeSlackLinkStateCookie(
   ].join('; ');
 }
 
-/** The cookie that clears the state cookie at `path`. */
 export function clearSlackLinkStateCookie(
   path: string,
   secure: boolean,

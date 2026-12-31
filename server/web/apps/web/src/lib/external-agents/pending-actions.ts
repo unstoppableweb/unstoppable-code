@@ -17,7 +17,6 @@ export type ExternalAgentPendingActionResult<T> =
   | { ok: true; value: T }
   | { ok: false; error: 'not_found' | 'conflict' | 'expired' };
 
-/** Reads one action for the browser through the confirmation engine. */
 export async function readExternalAgentPendingActionForBrowser(input: {
   user: ExternalAgentsUser;
   pendingActionId: string;
@@ -32,7 +31,6 @@ export async function readExternalAgentPendingActionForBrowser(input: {
   });
 }
 
-/** The session id is resolved from the authenticated browser cookie, never the request body. */
 export async function decideExternalAgentPendingActionForBrowser(input: {
   user: ExternalAgentsUser;
   sessionId: number;
@@ -53,7 +51,6 @@ export async function decideExternalAgentPendingActionForBrowser(input: {
   });
 }
 
-/** Waiting actions are account-wide, independent of the request's brand. */
 export async function listExternalAgentWaitingActions(input: {
   user: ExternalAgentsUser;
   connectionId?: number;

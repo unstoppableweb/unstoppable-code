@@ -2,25 +2,13 @@ import { hashApiKey } from '@/lib/api-keys';
 import { prisma } from '@/lib/prisma';
 import { generateSingleUseCode } from '@/lib/single-use-code';
 
-/**
- * Short TTL for an auth-link code. Long enough to survive the desktop→browser
- * hand-off (mint, `shell.openExternal`, browser cold start, redirect) but short
- * enough that a leaked code is useless within a couple of minutes.
- */
 export const AUTH_LINK_CODE_TTL_MS = 2 * 60 * 1000;
 
-/** Result of consuming a code: the owning user and where to send the browser. */
 export interface ConsumedAuthLink {
   userId: number;
   redirectPath: string;
 }
 
-/**
- * Mint a single-use, short-TTL auth-link code bound to `userId` and carrying the
- * (already sanitized) `redirectPath`. Returns the raw code exactly once; only
- * its hash is stored. Opportunistically reaps expired rows so the table cannot
- * grow without bound — a reaper failure must never block a mint.
- */
 export async function createAuthLinkCode(
   userId: number,
   redirectPath: string,
@@ -32,9 +20,7 @@ export async function createAuthLinkCode(
     await prisma.authLinkCode.deleteMany({
       where: { expiresAt: { lt: new Date(now) } },
     });
-  } catch {
-    // Best-effort cleanup only; continue minting.
-  }
+  } catch {}
 
   await prisma.authLinkCode.create({
     data: {
@@ -48,13 +34,6 @@ export async function createAuthLinkCode(
   return code;
 }
 
-/**
- * Atomically consume an auth-link code. Returns `{ userId, redirectPath }` on
- * success, or `null` when the code is missing, already consumed, or expired.
- * Single-use is enforced by the conditional `updateMany` (`consumedAt: null`,
- * `expiresAt > now`): only the caller that flips `count === 1` wins, so a
- * replay or a concurrent second redemption fails closed.
- */
 export async function consumeAuthLinkCode(
   rawCode: string,
 ): Promise<ConsumedAuthLink | null> {

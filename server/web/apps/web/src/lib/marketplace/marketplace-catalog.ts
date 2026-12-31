@@ -76,10 +76,6 @@ function canonicalEntry(item: MarketplacePublicEntry): MarketplacePublicEntry {
   return { ...item, sharePath: marketplaceSharePath(item.kind, itemId(item)) };
 }
 
-/**
- * The plugin catalogs a Marketplace detail page's Related section lists.
- * Read once by the plugins layout; a failed lane is reported, not thrown.
- */
 export async function loadRemoteControlRelatedCatalog(
   brandExternalId: string,
   viewerId: string | null,
@@ -105,11 +101,6 @@ export async function loadRemoteControlRelatedCatalog(
   };
 }
 
-/**
- * Every lane is supplied, even when empty: consumers must use these server
- * seeds for guests instead of falling back to account/catalog HTTP requests.
- * This loader does not cache account enrichment across requests or users.
- */
 export async function loadMarketplaceCatalog(
   principal: RemoteControlPluginsPrincipal,
   brandExternalId: string,
@@ -316,7 +307,6 @@ export async function loadMarketplaceCatalog(
   let installedIds: string[] = [];
   if (principal.kind === 'account') {
     const user = accountUser;
-    // An expired/ineligible account is not a successful guest fallback.
     if (!user || user.isAnonymous || user.email !== principal.user.email) {
       throw Object.assign(new Error('Marketplace account is unavailable'), {
         status: 401,

@@ -19,7 +19,6 @@ interface RouteContext {
   params: Promise<{ chatId: string }>;
 }
 
-/** Continue in place or create an explicit branch fork of one owned chat. */
 export const POST = cloudRoute(
   'chats/[chatId]/fork',
   async (request: Request, context: RouteContext) => {
@@ -92,8 +91,6 @@ export const POST = cloudRoute(
     } catch (error) {
       const mapped = cloudForkRouteErrorResponse(error);
       if (mapped !== undefined) return mapped;
-      // CAN-4002: a live pre-fix v1 continuation blocks this v2 chat; a
-      // branch fork still carries its history forward.
       if (error instanceof CloudContinuationReceiptConflictError) {
         return Response.json(
           {
@@ -111,7 +108,6 @@ export const POST = cloudRoute(
         (mode === 'continue' &&
           error instanceof CoreApiError &&
           error.status === 409 &&
-          // An older-format chat (CAN-6924) answers as cloudRoute does.
           error.code !== 'AGENT_CONVERSATION_PROTOCOL_MISMATCH')
       ) {
         return Response.json(

@@ -39,7 +39,6 @@ export function isMergeQueueAgentHandling(
   return MERGE_QUEUE_AGENT_HANDLING_VALUES.some((mode) => mode === value);
 }
 
-/** Null selects the upstream default; zero does not disable multi-agent. */
 export function normalizeCodexMaxConcurrentSubagents(
   value: unknown,
 ): number | null {

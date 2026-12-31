@@ -1,4 +1,4 @@
-import type { FactRow } from '../types';
+import type { RetrievedFact } from '../types';
 
 export type JudgeVerdict = 'DUPLICATE' | 'UPDATES' | 'CONTRADICTS' | 'NEW';
 export interface JudgeResponse {
@@ -29,7 +29,7 @@ function date(value: Date | null): string {
 export function buildJudgeUserPrompt(
   factText: string,
   validAt: Date | null,
-  candidates: FactRow[],
+  candidates: RetrievedFact[],
 ): string {
   const existing = candidates
     .map(

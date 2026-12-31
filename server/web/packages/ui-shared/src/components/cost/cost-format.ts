@@ -19,10 +19,6 @@ export interface CostSegment {
   readonly label: string;
   readonly value: number;
   readonly color: string;
-  /**
-   * Records with tokens and no price, set only on a segment with no dollars
-   * (an organization gateway step), so the legend can still name it.
-   */
   readonly notPricedCount?: number;
 }
 
@@ -43,13 +39,9 @@ export const COST_BILLING_LABELS: Readonly<Record<CostBillingBasis, string>> = {
   local: 'Local',
   unknown: 'Unknown',
 };
-
-export const COST_NOT_TIED_LABEL = 'Not tied to a chat';
 export const COST_NOT_PRICED_LABEL = 'Not priced';
-/** An included subagent whose turn is still running has no share yet. */
 export const COST_PRICED_AT_TURN_END_LABEL = 'Priced when the turn ends';
 
-/** True while an included item waits for its turn's cost. */
 export function isCostItemPending(item: {
   readonly inclusion: 'included' | 'additional';
   readonly status?: string;
@@ -62,7 +54,6 @@ export function isCostItemPending(item: {
   );
 }
 
-/** What an attributed item with no amount shows in place of one. */
 export function unpricedCostItemLabel(item: {
   readonly inclusion: 'included' | 'additional';
   readonly status?: string;
@@ -73,34 +64,21 @@ export function unpricedCostItemLabel(item: {
     : COST_NOT_PRICED_LABEL;
 }
 
-/** formatCost, except zero reads `$0.00` (formatCost prints under a cent to four places). */
 export function formatCostAmount(usd: number): string {
   if (!Number.isFinite(usd) || usd <= 0) return '$0.00';
   return formatCost(usd);
 }
 
-/**
- * The units a host shows cost in (CAN-6180). `usd` is every amount in US
- * dollars. `credits` shows AI Credits work as credits at the ledger's burn
- * rate, with USD alongside; a credits-only account (CAN-5028) sees credits
- * for every amount and never USD.
- */
 export type CostCurrency =
   | { readonly kind: 'usd' }
   | {
       readonly kind: 'credits';
-      /** US dollars per AI Credit, as the ledger debits them. */
       readonly usdPerCredit: number;
       readonly creditsOnly: boolean;
     };
 
 export const USD_COST_CURRENCY: CostCurrency = { kind: 'usd' };
 
-/**
- * `4 credits`, `1 credit`, up to two decimals. A nonzero amount under 0.01
- * credits keeps two significant digits (`0.002 credits`), so real spend
- * never reads as zero, as formatCost keeps sub-cent dollars.
- */
 export function formatCostCredits(usd: number, usdPerCredit: number): string {
   const credits =
     Number.isFinite(usd) && usd > 0 && usdPerCredit > 0
@@ -113,17 +91,6 @@ export function formatCostCredits(usd: number, usdPerCredit: number): string {
   return `${label} ${label === '1' ? 'credit' : 'credits'}`;
 }
 
-/**
- * An amount in the host's units. When `billedOnlyToAiCredits`, it reads in
- * credits with USD alongside (`4 credits · $0.60`); otherwise in USD. A
- * credits-only account reads every amount in credits.
- *
- * Whether an amount is all AI Credits is a fact about its billing, never a
- * comparison of amounts: a total and its billing buckets are rounded
- * separately, so comparing them reads float noise as other spend. Decide it
- * from a billing split with `billedOnlyToAiCredits`, or from an item's own
- * billing basis.
- */
 export function formatCostAmountIn(
   usd: number,
   currency: CostCurrency,
@@ -137,7 +104,6 @@ export function formatCostAmountIn(
     : formatCostAmount(usd);
 }
 
-/** A legend or bar part in the host's units: the AI Credits part reads in credits. */
 export function formatCostSegmentIn(
   segment: Pick<CostSegment, 'key' | 'value'>,
   currency: CostCurrency,
@@ -149,11 +115,6 @@ export function formatCostSegmentIn(
   );
 }
 
-/**
- * formatCostTotal in the host's units; `Not priced` stays as it is. A row
- * without a billing split (a model row) reads in USD, or in credits for a
- * credits-only account.
- */
 export function formatCostTotalIn(
   totals: Pick<CostTotals, 'usd' | 'notPricedCount'> & {
     readonly byBilling?: CostTotals['byBilling'];
@@ -169,10 +130,6 @@ export function formatCostTotalIn(
   );
 }
 
-/**
- * Whether a billing split is all AI Credits: AI Credits has spend and no
- * other billing does. The one place a split decides credits versus USD.
- */
 export function billedOnlyToAiCredits(
   byBilling: CostTotals['byBilling'],
 ): boolean {
@@ -184,7 +141,6 @@ export function billedOnlyToAiCredits(
   );
 }
 
-/** A total for display: `Not priced` when usd is 0 and notPricedCount > 0; otherwise formatCostAmount(usd). */
 export function formatCostTotal(totals: {
   readonly usd: number;
   readonly notPricedCount: number;
@@ -195,7 +151,6 @@ export function formatCostTotal(totals: {
   return formatCostAmount(totals.usd);
 }
 
-/** Whole percent of total: '0%' when total <= 0, '<1%' for a nonzero share under 1%, else Math.round. */
 export function formatCostShare(value: number, total: number): string {
   if (total <= 0) return '0%';
   const share = (value / total) * 100;
@@ -203,7 +158,6 @@ export function formatCostShare(value: number, total: number): string {
   return `${Math.round(share)}%`;
 }
 
-/** Segments in COST_SOURCES order (optionally only `sources`), with labels and COST_SOURCE_COLORS. Zero values are kept (components skip them). */
 export function costSourceSegments(
   bySource: Readonly<Record<CostSource, number>>,
   sources?: readonly CostSource[],
@@ -216,11 +170,6 @@ export function costSourceSegments(
   }));
 }
 
-/**
- * Segments in COST_BILLING_BASES order with labels and COST_BILLING_COLORS.
- * A basis with no dollars and unpriced records (`notPricedByBilling`) carries
- * `notPricedCount`, so the legend shows it as `Not priced`.
- */
 export function costBillingSegments(
   byBilling: Readonly<Record<CostBillingBasis, number>>,
   notPricedByBilling?: CostTotals['notPricedByBilling'],
@@ -238,10 +187,6 @@ export function costBillingSegments(
   });
 }
 
-/**
- * The billing bases a total used, in COST_BILLING_BASES order: each basis
- * with dollars or unpriced records. A resumed workflow step can name two.
- */
 export function costBillingBasesUsed(
   totals: Pick<CostTotals, 'byBilling' | 'notPricedByBilling'>,
 ): CostBillingBasis[] {
@@ -252,7 +197,6 @@ export function costBillingBasesUsed(
   );
 }
 
-/** costSourceSegments(totals.bySource) or costBillingSegments(totals.byBilling, totals.notPricedByBilling). */
 export function costTotalsSegments(
   totals: Pick<CostTotals, 'bySource' | 'byBilling' | 'notPricedByBilling'>,
   dimension: CostDimension,
@@ -262,7 +206,6 @@ export function costTotalsSegments(
     : costBillingSegments(totals.byBilling, totals.notPricedByBilling);
 }
 
-/** Bar scale 0..1: value / max, 0 when max <= 0, clamped. */
 export function costBarScale(value: number, max: number): number {
   if (max <= 0) return 0;
   const scale = value / max;
@@ -315,7 +258,6 @@ function parseCostDate(iso: string): Date | null {
   return Number.isFinite(date.getTime()) ? date : null;
 }
 
-/** `Oct 1` from an ISO day ('2026-10-01') or ISO timestamp, in the local calendar, en-US short month; an ISO day must not shift by time zone (parse its parts). Returns null for unparsable input. */
 export function formatCostDay(iso: string): string | null {
   const parts = isoDayParts(iso);
   if (parts !== null) {
@@ -334,7 +276,6 @@ export function formatCostDay(iso: string): string | null {
   return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
 }
 
-/** Freshness copy: null updatedAt -> null; under 1 min -> 'Updated just now'; under 60 min -> 'Updated N min ago'; under 24 h -> 'Updated N hr ago'; else 'Updated Oct 6'. */
 export function formatCostUpdated(
   updatedAt: string | null,
   now: number,
@@ -364,7 +305,6 @@ function hasSameLocalDay(left: Date, right: Date): boolean {
   );
 }
 
-/** A run's start: 'Today 9:12 AM', 'Yesterday 4:31 PM', else 'Oct 6 4:31 PM' (en-US, numeric hour, 2-digit minute). */
 export function formatCostRunStart(startedAt: string, now: number): string {
   const started = parseCostDate(startedAt);
   if (started === null) return startedAt;

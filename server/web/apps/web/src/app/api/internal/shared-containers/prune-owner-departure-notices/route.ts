@@ -10,8 +10,6 @@ export const maxDuration = 30;
 
 const log = loggerFor('shared-containers/prune-owner-departure-notices');
 
-// This URL is separate from artifact GC so an older pod rejects the request
-// during rollout or rollback instead of falling back to artifact deletion.
 export const POST = internalRoute(
   'shared-containers/prune-owner-departure-notices',
   async (request: Request): Promise<Response> => {

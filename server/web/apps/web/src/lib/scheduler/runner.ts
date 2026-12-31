@@ -1,28 +1,8 @@
-/**
- * Runs a schedule plan in-process (CAN-7962). See docs/web-scheduled-jobs.md.
- *
- * - One timer per job, armed for its next slot and capped at an hour; a timer
- *   that wakes before its slot re-arms, which covers long waits and clock
- *   changes. A slot that fires re-arms at once, then starts the run.
- * - A slot fires at most once: the next slot is always after the last fired
- *   one, so a clock that steps back cannot repeat it. Nothing runs at
- *   startup, and missed slots are not replayed.
- * - Jobs run concurrently, but a job never overlaps itself: a slot that
- *   arrives while it runs is skipped. The first skip is logged and the count
- *   is reported when the run settles.
- * - Each run takes the job's lock first, and skips the slot when another
- *   holder has it or the lock is unavailable. At its timeout the run's signal
- *   aborts and the overrun is logged; it stays running, with its lock held,
- *   until its promise settles. The lock is released however the run ends.
- * - Failures are logged by job, duration and a fixed reason, with error names
- *   and codes only, and never stop the scheduler.
- */
 import { safeErrorMeta } from '@canopy/backend-logging';
 import { nextCronSlot } from '@/lib/web-core/pipeline-schedule-clock';
 import type { ScheduledJobLoader } from './jobs';
 import type { PlannedJob } from './plan';
 
-/** The longest a job timer sleeps before checking its slot again. */
 export const MAX_TIMER_DELAY_MS = 60 * 60 * 1000;
 
 export interface SchedulerLogger {
@@ -43,7 +23,6 @@ export type SchedulerLockAttempt =
   | { status: 'held' }
   | { status: 'unavailable'; error: unknown };
 
-/** Per-job mutual exclusion across scheduler processes. */
 export interface SchedulerLockPort {
   tryAcquire(jobId: string): Promise<SchedulerLockAttempt>;
 }
@@ -53,17 +32,13 @@ export interface SchedulerOptions {
   loaders: Readonly<Partial<Record<string, ScheduledJobLoader>>>;
   lock: SchedulerLockPort;
   logger: SchedulerLogger;
-  /** Epoch milliseconds. */
   now?: () => number;
   timers?: SchedulerTimers;
 }
 
 export interface Scheduler {
-  /** Arms every job for its first slot. Runs nothing. */
   start(): void;
-  /** Clears the timers and aborts running jobs; nothing starts after it. */
   stop(): void;
-  /** Resolves when no job is running. */
   idle(): Promise<void>;
   runningJobs(): string[];
 }
@@ -86,7 +61,6 @@ interface JobState {
   skipped: number;
 }
 
-/** Error names and codes, never the message. */
 function errorMeta(error: unknown): Record<string, unknown> {
   return Object.fromEntries(
     Object.entries(safeErrorMeta(error)).filter(([name]) => name !== 'stack'),
@@ -198,7 +172,6 @@ export function createScheduler(options: SchedulerOptions): Scheduler {
       return;
     }
     if (stopped) {
-      // Stopped while the lock was being taken: give it back unused.
       await attempt.release().catch((error: unknown) => {
         logger.warn('scheduler.lock_release_failed', {
           job: job.id,

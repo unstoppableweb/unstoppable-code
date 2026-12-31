@@ -4,11 +4,6 @@ import {
   type MobileAppQrLink,
 } from '@canopy/ui-shared/components/MobileAppQrPromo';
 
-/**
- * Reuse the desktop's QR/badge presentation with the request brand's listings.
- * `links` arrive already encoded (`encodeStoreQrLinks`) so the tiles are part
- * of the server HTML; a link without `qrSrc` keeps only its store badge.
- */
 export function MobileProductDownloads({
   brandDisplayName,
   links,
@@ -22,9 +17,6 @@ export function MobileProductDownloads({
       className="pt-6 flex w-full flex-wrap justify-center gap-4"
       data-testid="mobile-product-downloads"
     >
-      {/* Official store badges identify each platform without redundant titles.
-          Empty copy is hidden by the marketing host's p:empty rule;
-          its tile selector also controls the outline and mobile breakpoint. */}
       {links.map((link) => (
         <MobileAppQrPromo
           key={link.store}

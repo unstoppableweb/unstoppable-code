@@ -14,7 +14,6 @@ interface ResolveCapabilityHarnessInput {
   readonly defaultModelId?: string | null;
 }
 
-/** Resolve the capability invocation harness without inferring it from vendor. */
 export function resolveCapabilityHarness(
   input: ResolveCapabilityHarnessInput,
 ): AiGatewayHarness | undefined {

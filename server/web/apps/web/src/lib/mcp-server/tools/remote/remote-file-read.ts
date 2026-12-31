@@ -131,7 +131,6 @@ function boundedOutput<Output extends Record<string, unknown>>(
   return project(output);
 }
 
-/** Reads files within an authorized connected scope. */
 async function runConnectedFileRead<Output extends Record<string, unknown>>(
   input: RemoteFileReadInput,
   context: ServerAuthorizedToolContext,

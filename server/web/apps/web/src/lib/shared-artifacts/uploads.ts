@@ -22,14 +22,12 @@ import {
 
 const logger = loggerFor('shared-artifact-uploads');
 
-/** The upload route's answer; the route maps it to a response. */
 export type SharedArtifactUploadOutcome =
   | { readonly ok: true }
   | {
       readonly ok: false;
       readonly status: 404 | 408 | 409 | 411 | 422 | 429 | 503;
       readonly error: string;
-      /** Set on 429 and on the busy 503: when to try again. */
       readonly retryAfterSeconds?: number;
     };
 
@@ -44,22 +42,11 @@ const fail = (
 
 const OUTCOME_OK: SharedArtifactUploadOutcome = { ok: true };
 
-/**
- * How long one upload may take to send its body before it is cut off: a
- * minute plus the time its bytes take at 64 KiB/s, the slowest link an upload
- * is guaranteed to finish on (about three minutes for 8 MiB).
- */
 const UPLOAD_MIN_BYTES_PER_SECOND = 64 * 1024;
 function sharedArtifactUploadDeadlineMs(byteLength: number): number {
   return 60_000 + Math.ceil(byteLength / UPLOAD_MIN_BYTES_PER_SECOND) * 1000;
 }
 
-/**
- * Reads exactly `length` bytes, hashing as they arrive; more or fewer bytes
- * is `mismatch`. The buffer never grows past `length`. A body still arriving
- * after the deadline is cancelled (`timeout`), so a stalled client cannot
- * hold an upload slot.
- */
 async function readExactly(
   body: ReadableStream<Uint8Array>,
   length: number,
@@ -98,13 +85,6 @@ async function readExactly(
   return { kind: 'read', bytes, sha256: hash.digest('hex') };
 }
 
-/**
- * `PUT /api/v1/shared-artifacts/uploads/<id>` (CAN-8016), after the route
- * authenticated a desktop key and checked the publication switch.
- * Nothing is stored unless the bytes match the staged length and SHA-256 and
- * pass the content check. A repeat of a completed upload answers the same
- * success with one object.
- */
 export async function acceptSharedArtifactUpload(input: {
   readonly userId: number;
   readonly uploadId: string;
@@ -131,7 +111,6 @@ export async function acceptSharedArtifactUpload(input: {
   if (upload.status === 'COMMITTED' || upload.expiresAt <= new Date())
     return fail(409, 'The upload is no longer open');
 
-  // Both length checks run before any body byte is read.
   if (input.contentLength === null)
     return fail(411, 'Content-Length is required');
   if (
@@ -140,12 +119,6 @@ export async function acceptSharedArtifactUpload(input: {
   )
     return fail(422, 'Content-Length does not match the staged length');
   if (input.body === null) return fail(422, 'The body is empty');
-  // P15 bounds one account's staged uploads, not its requests. Each request
-  // holds its plaintext, its ciphertext and the cipher's working chunks
-  // until it answers, so it reserves those bytes before reading the body:
-  // against its account's share of the pod and the pod's whole upload
-  // budget (memory-budget.ts), beside the count caps that bound open
-  // request streams.
   const mine = inFlightUploadsByUser.get(input.userId) ?? 0;
   if (mine >= MAX_IN_FLIGHT_UPLOADS_PER_USER) return accountBusy();
   if (inFlightUploads >= MAX_IN_FLIGHT_UPLOADS) return podBusy();
@@ -168,23 +141,18 @@ export async function acceptSharedArtifactUpload(input: {
   }
 }
 
-/** Uploads this process buffers at once. */
 const MAX_IN_FLIGHT_UPLOADS = 16;
-/** Uploads one account may buffer at once in this process. */
 const MAX_IN_FLIGHT_UPLOADS_PER_USER = 3;
 const UPLOAD_RETRY_AFTER_SECONDS = 5;
 let inFlightUploads = 0;
-/** Entries exist only while an upload runs, so the map never outgrows the pod cap. */
 const inFlightUploadsByUser = new Map<number, number>();
 
-/** This account already holds its share of the pod's upload buffers. */
 const accountBusy = () =>
   fail(
     429,
     'Too many of your uploads are in progress. Try again shortly.',
     UPLOAD_RETRY_AFTER_SECONDS,
   );
-/** The pod's upload buffers are full. */
 const podBusy = () =>
   fail(
     503,
@@ -208,8 +176,6 @@ async function storeUpload(
     return fail(408, 'The upload took too long to send');
   if (read.kind === 'mismatch' || read.sha256 !== upload.declaredHash)
     return fail(422, 'The bytes do not match the staged length and SHA-256');
-  // A poster (CAN-8231) is checked as a bounded PNG or WebP; content by its
-  // media type, which also counts a site bundle's pages.
   let sitePageCount: number | null = null;
   if (upload.posterForUploadId !== null) {
     if (!isSharedArtifactPosterValid(upload.mediaType, read.bytes))
@@ -223,7 +189,6 @@ async function storeUpload(
 
   const objectKey = sharedArtifactObjectKey(upload.externalId);
   try {
-    // Claim the data key first, so concurrent requests encrypt under one key.
     const fresh = createSharedArtifactDataKey(objectKey);
     const claimed = await prisma.sharedArtifactUpload.updateMany({
       where: { id: upload.id, status: 'OPEN', objectKey: null },
@@ -246,7 +211,6 @@ async function storeUpload(
       });
       if (current === null || current.status === 'COMMITTED')
         return fail(409, 'The upload is no longer open');
-      // A completed upload: the bytes were verified above; nothing to write.
       if (current.status === 'UPLOADED') return OUTCOME_OK;
       if (
         current.objectKey !== objectKey ||
@@ -278,8 +242,6 @@ async function storeUpload(
       });
       if (current?.status === 'UPLOADED') return OUTCOME_OK;
       if (current === null) {
-        // Collected mid-request: the row's delete trigger may have run before
-        // the object existed, so queue the key again.
         await prisma.$executeRaw(Prisma.sql`
           INSERT INTO shared_artifact_object_deletions (object_key)
           VALUES (${objectKey})

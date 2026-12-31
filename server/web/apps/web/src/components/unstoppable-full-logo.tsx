@@ -1,45 +1,22 @@
 import React from 'react';
 
 export enum UnstoppableLogoVariant {
-  /** Cyan ray + blue mark and wordmark — for light backgrounds. */
   Default = 'default',
-  /** Cyan ray + white mark and wordmark — for dark backgrounds. */
   White = 'white',
-  /** Single-color striped art, inherits `currentColor`. */
   Mono = 'mono',
-  /** Cyan ray + blue mark, wordmark in `currentColor` — the marketing header. */
   InkWordmark = 'ink-wordmark',
-  /** Daniil's .ai lockup: blue striped U, wordmark in `currentColor`. */
   AiInkWordmark = 'ai-ink-wordmark',
-  /** Daniil's .ai lockup: blue striped U and white wordmark for dark surfaces. */
   AiWhite = 'ai-white',
-  /**
-   * The .ai lockup all in `currentColor`: the solid U with one filled ray at
-   * 56%, instead of the striped rays (Daniil, 2026-12-01, the landing header).
-   */
   AiSolidInk = 'ai-solid-ink',
 }
 
 const RAY_FILL = '#00C9FF';
 const DEFAULT_FILL = '#0D67FE';
 
-// ---------------------------------------------------------------------------
-// Lockup tuning knobs. Everything below (transform, viewBox width, consumer
-// pixel sizes) derives from these two values, so tweak them freely. The
-// static exports of the same artwork (client/public/images/
-// unstoppable-logo-dark.svg, the p2p blog-template SVGs, CDN rasters) do NOT
-// follow automatically and must be regenerated to match.
-// ---------------------------------------------------------------------------
-
-/** Gap between the mark's right edge and the wordmark, in viewBox units.
- *  The design-kit export ships with 5. */
 const MARK_WORDMARK_GAP = 7;
 
-/** Wordmark scale relative to the design-kit export (about its left edge and
- *  vertical center, so the gap and optical centerline hold). */
 const WORDMARK_SCALE = 1.1;
 
-// Fixed geometry of the design-kit export.
 const MARK_RIGHT = 22;
 const KIT_WORDMARK_LEFT = 27;
 const KIT_WORDMARK_RIGHT = 101;
@@ -50,31 +27,14 @@ const WORDMARK_TRANSFORM = `translate(${
   WORDMARK_LEFT - WORDMARK_SCALE * KIT_WORDMARK_LEFT
 } ${KIT_WORDMARK_CENTER_Y * (1 - WORDMARK_SCALE)}) scale(${WORDMARK_SCALE})`;
 
-/**
- * The landing header draws the `.ai` lockup at 157px for the 132 units it was
- * before the 2026-12-02 resize, about 1.19px per unit. The gap and drop below
- * are set in header pixels and converted with this.
- */
 const AI_HEADER_PX_PER_UNIT = 157 / 132;
 
-/** Gap between the mark and the `.ai` lettering, in viewBox units: exactly
- *  12px in the landing header (Daniil, 2026-12-02; it was 9 units, 10.7px).
- *  The Mono.svg lettering sits 6 after the mark. */
 const AI_MARK_WORDMARK_GAP = 12 / AI_HEADER_PX_PER_UNIT;
 
-/** `.ai` lettering scale relative to Mono.svg, about its left edge and
- *  vertical center, like WORDMARK_SCALE. 6% bigger than the earlier 1.05
- *  (Daniil, 2026-12-02: "scale label just a biiit"). */
 const AI_WORDMARK_SCALE = 1.05 * 1.06;
 
-/**
- * How far the lettering sits below the mark's vertical center, in viewBox
- * units. The lab moved it "1px lower" (Daniil, 2026-12-02) from a step that
- * sat 0.72px above the center, so it ends 0.28px below it in the header.
- */
 const AI_WORDMARK_DROP = 0.235;
 
-// Fixed geometry of the Mono.svg `.ai` lettering.
 const KIT_AI_WORDMARK_LEFT = 28;
 const KIT_AI_WORDMARK_RIGHT = 123.34;
 
@@ -85,16 +45,11 @@ const AI_WORDMARK_TRANSFORM = `translate(${
   KIT_WORDMARK_CENTER_Y * (1 - AI_WORDMARK_SCALE) + AI_WORDMARK_DROP
 }) scale(${AI_WORDMARK_SCALE})`;
 
-/** viewBox width of the `.ai` lockup: the lettering's right edge, rounded
- *  up, so the box fits the art (139 units since 2026-12-02; was 132).
- *  Consumers size the lockup from it at their own pixels per unit. */
 export const UNSTOPPABLE_AI_LOGO_VIEW_WIDTH = Math.ceil(
   AI_WORDMARK_LEFT +
     AI_WORDMARK_SCALE * (KIT_AI_WORDMARK_RIGHT - KIT_AI_WORDMARK_LEFT),
 );
 
-/** viewBox size of the lockup; consumers derive pixel widths from a height
- *  via the exported UNSTOPPABLE_LOGO_ASPECT. */
 const UNSTOPPABLE_LOGO_VIEW_HEIGHT = 24;
 const UNSTOPPABLE_LOGO_VIEW_WIDTH = Math.ceil(
   WORDMARK_LEFT + WORDMARK_SCALE * (KIT_WORDMARK_RIGHT - KIT_WORDMARK_LEFT),
@@ -107,11 +62,6 @@ const RAY_PATH = 'M22 2.34473V9.93093L0 18.8965L22 2.34473Z';
 const MARK_PATH =
   'M17.875 2V15.1034C17.875 18.9122 14.7968 22 11 22C7.20315 22 4.125 18.9122 4.125 15.1034V9.58621L8.25 7.31035V15.1034C8.25 15.7436 8.50351 16.3576 8.95477 16.8103C9.40603 17.2629 10.0181 17.5172 10.6562 17.5172C11.2944 17.5172 11.9065 17.2629 12.3577 16.8103C12.809 16.3576 13.0625 15.7436 13.0625 15.1034V4.65517L17.875 2Z';
 
-/**
- * The solid mark alone, in the current ink: the U and its ray at 56%, on the
- * lockup's 24-unit grid. The download page's QR codes draw it in their
- * centre.
- */
 export function UnstoppableSolidMark(): React.JSX.Element {
   return (
     <>
@@ -121,7 +71,6 @@ export function UnstoppableSolidMark(): React.JSX.Element {
   );
 }
 
-/** Wordmark glyphs; geometry shared by Default and White. */
 const WORDMARK_PATHS: string[] = [
   'M31.4875 8.79712V12.8551C31.4875 14.2161 30.7294 14.9361 29.7838 14.9361C29.0134 14.9361 28.4102 14.4783 28.4102 13.2338V8.79712H27V13.3379C27 15.0818 27.913 16.2055 29.4129 16.2055C29.8372 16.2099 30.2547 16.0959 30.6203 15.8759C30.9858 15.6559 31.2857 15.3381 31.4875 14.9569H31.5119V15.9933H32.8977V8.79712H31.4875Z',
   'M37.6419 8.58863C37.2077 8.5813 36.7796 8.69335 36.4024 8.91302C36.0253 9.1327 35.7129 9.45192 35.498 9.83723H35.4736V8.79673H34.0878V15.997H35.498V11.9391C35.498 10.5781 36.2806 9.85804 37.2669 9.85804C38.0821 9.85804 38.7179 10.3159 38.7179 11.5603V15.997H40.1281V11.4438C40.1281 9.71237 39.1948 8.58863 37.6419 8.58863Z',
@@ -136,16 +85,12 @@ const WORDMARK_PATHS: string[] = [
   'M101 11.7443C101 9.93799 99.5898 8.58949 97.666 8.58949C95.6281 8.58949 94.1934 10.0129 94.1934 12.3977C94.1934 14.6869 95.5873 16.206 97.666 16.206C99.3697 16.206 100.641 15.1863 100.927 13.7837H99.3901C99.2592 14.141 99.0214 14.4472 98.7105 14.6586C98.3995 14.8701 98.0312 14.9761 97.6578 14.9615C96.6063 14.9615 95.836 14.1916 95.6688 12.9097H100.992L101 11.7443ZM95.7015 11.6236C95.7592 11.1302 95.9916 10.6755 96.355 10.3451C96.7184 10.0146 97.1876 9.83135 97.6741 9.82977C98.1557 9.82718 98.6203 10.0107 98.9749 10.3434C99.3294 10.6761 99.5476 11.1334 99.5857 11.6236H95.7015Z',
 ];
 
-/** Striped mono mark (different geometry than the colored variants). */
 const MONO_MARK_PATHS: string[] = [
   'M0 18.8966L0.001375 18.8955L0.004125 18.8934L0 18.8966L0.00790625 18.8907L4.15667 15.7697C4.13572 15.5504 4.125 15.3282 4.125 15.1034V9.58621L8.25 7.31034V12.6897L13.0625 9.06897V4.65517L17.875 2V5.44793L22 2.34483V3.03448L17.875 6.00828V6.56862L22 3.72414V4.41379L17.875 7.12897V7.68931L22 5.10345V5.7931L17.875 8.24966V8.81035L22 6.48276V7.17241L17.875 9.37069V9.93069L22 7.86207V8.55172L17.875 10.491V11.0514L22 9.24138V9.93103L17.875 11.6117V15.1034C17.875 18.9123 14.797 22 11 22C7.89394 22 5.26896 19.9337 4.41652 17.0967L0.00275 18.8952L0 18.8966ZM4.34789 16.8519L0.0055 18.8934L0.00378125 18.8945L4.38081 16.9737C4.36948 16.9333 4.3585 16.8927 4.34789 16.8519ZM4.2008 16.131L0.00790625 18.8907L0.004125 18.8934L4.21975 16.251C4.21309 16.2112 4.20677 16.1711 4.2008 16.131ZM4.2897 16.6108L0.011 18.8907L4.31755 16.731C4.30792 16.691 4.29864 16.651 4.2897 16.6108ZM4.16928 15.8905L0.0130625 18.8872L4.184 16.011C4.17875 15.971 4.17384 15.9308 4.16928 15.8905ZM13.0625 13.5731L8.28568 15.5199C8.48239 16.6545 9.46889 17.5172 10.6562 17.5172C11.9852 17.5172 13.0625 16.4366 13.0625 15.1034V13.5731ZM13.0625 12.7538L8.25 15.0169V15.1034C8.25 15.1604 8.25197 15.2169 8.25583 15.2729L13.0625 13.1634V12.7538ZM13.0625 11.9355L8.25 14.5V14.7583L13.0625 12.3445V11.9355ZM13.0625 11.1159L8.25 13.9824V14.2414L13.0625 11.5259V11.1159ZM13.0625 10.2969L8.25 13.4652V13.7238L13.0625 10.7066V10.2969ZM13.0625 9.47828L8.25 12.9483V13.2066L13.0625 9.88759V9.47828ZM0.00378125 18.8945L0.00275 18.8952L0.0055 18.8934L4.26411 16.4906C4.25599 16.4507 4.24821 16.4106 4.24077 16.3705L0.004125 18.8934L0.00275 18.8952L0.001375 18.8955L0.00378125 18.8945Z',
 ];
 
-// The mono variant shares the wordmark geometry; only its mark art and
-// currentColor fill differ (both handled at the render site).
 const MONO_WORDMARK_PATHS: string[] = WORDMARK_PATHS;
 
-/** Outlined unstoppable.ai lettering from Daniil's Mono.svg (2026-09-30). */
 const AI_WORDMARK_PATHS: string[] = [
   'M32.9119 8.48855V12.8847C32.9119 14.3591 32.0821 15.1391 31.0471 15.1391C30.2039 15.1391 29.5436 14.6431 29.5436 13.295V8.48855H28V13.4077C28 15.2969 28.9993 16.5143 30.6411 16.5143C31.1056 16.5191 31.5626 16.3956 31.9627 16.1572C32.3629 15.9189 32.6911 15.5746 32.9119 15.1617H32.9387V16.2844H34.4556V8.48855H32.9119Z',
   'M39.6485 8.26268C39.1733 8.25474 38.7047 8.37612 38.2919 8.61411C37.879 8.85209 37.5371 9.19791 37.3019 9.61534H37.2751V8.48812H35.7582V16.2884H37.3019V11.8923C37.3019 10.4179 38.1585 9.63788 39.2381 9.63788C40.1304 9.63788 40.8263 10.1339 40.8263 11.482V16.2884H42.37V11.3558C42.37 9.48007 41.3483 8.26268 39.6485 8.26268Z',
@@ -168,7 +113,6 @@ type Props = React.SVGProps<SVGSVGElement> & {
   variant?: UnstoppableLogoVariant;
 };
 
-/** Standalone striped mark, using the same design-kit artwork as the lockup. */
 export function UnstoppableStripedMark(
   props: React.SVGProps<SVGSVGElement>,
 ): React.JSX.Element {
@@ -186,13 +130,6 @@ export function UnstoppableStripedMark(
   );
 }
 
-/**
- * Full "unstoppable" logo lockup (mark + wordmark) — design-kit geometry
- * with the wordmark adjusted by WORDMARK_TRANSFORM.
- * Single source of truth for the lockup rendered inline; image-based
- * surfaces (emails, OG images, CDN assets) are generated from the same
- * artwork.
- */
 export const UnstoppableFullLogo: React.FC<Props> = ({
   variant = UnstoppableLogoVariant.Default,
   ...props
@@ -212,8 +149,6 @@ export const UnstoppableFullLogo: React.FC<Props> = ({
           solidInk
         ? 'currentColor'
         : mainFill;
-  // The .ai and mono lockups share the lettering group below; only the
-  // default and white lockups draw the colored ray beside the kit wordmark.
   const monoLettering = aiWordmark || variant === UnstoppableLogoVariant.Mono;
   const stripedMarkFill =
     variant === UnstoppableLogoVariant.Mono ? 'currentColor' : DEFAULT_FILL;
@@ -272,26 +207,11 @@ export const UnstoppableFullLogo: React.FC<Props> = ({
   );
 };
 
-/**
- * Mark + wordmark lockup that paints correctly on first paint in either
- * theme. Both variants render and the class-driven `dark:` utilities pick
- * one, so no client read of the theme is needed and nothing swaps after
- * hydration (full rationale on `LandingHeader` in
- * unstoppable-landing-chrome.tsx). The caller sizes the wrapper (height and
- * width) and sets its `color`, which the light wordmark inherits through
- * `currentColor`. Both SVGs are `aria-hidden`; pass `role` and `aria-label`
- * when the wrapper is the element that must carry an accessible name.
- */
 export function UnstoppableBrandLockup({
   className,
   mark = 'striped',
   ...rest
 }: React.HTMLAttributes<HTMLSpanElement> & {
-  /**
-   * `solid` draws the whole lockup in the wrapper's `color`: the solid U and
-   * one ray at 56% (the landing header, Daniil, 2026-12-01). One SVG serves
-   * both themes then, since nothing in it is a fixed color.
-   */
   mark?: 'striped' | 'solid';
 }): React.JSX.Element {
   if (mark === 'solid') {
@@ -314,7 +234,6 @@ export function UnstoppableBrandLockup({
       className={className}
       {...rest}
     >
-      {/* The .ai lockup; the U stays blue on either surface. */}
       <UnstoppableFullLogo
         className="block h-full w-full dark:hidden"
         variant={UnstoppableLogoVariant.AiInkWordmark}

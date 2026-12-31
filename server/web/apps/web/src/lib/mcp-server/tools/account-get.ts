@@ -7,8 +7,6 @@ const outputSchema = z.strictObject({
   user: z.strictObject({
     userId: z.string().uuid(),
     name: z.string().max(512),
-    // Output validation guards shape, not address syntax: a stored address
-    // that is unusual but real must not turn into an internal error.
     email: z.string().max(320),
   }),
   personalOrganizationId: z.string().uuid().nullable(),
@@ -23,7 +21,6 @@ const outputSchema = z.strictObject({
   ),
 });
 
-/** Returns the authenticated user's profile and current organization state. */
 export const accountGet = defineTool({
   name: 'account_get',
   server: 'account',

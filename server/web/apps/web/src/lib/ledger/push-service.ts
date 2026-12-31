@@ -54,25 +54,8 @@ import {
   type LockedLedgerScope,
 } from './scope-lock';
 
-/*
- * Applies a scope's outbox batch (phase 12, LD02). A batch is one scope's
- * contiguous events; it is applied whole or not at all. An exact replay of
- * acknowledged events returns the same watermark, and new events must
- * continue it without a gap. Every push re-applies the owner's organization
- * policy first: a `summaries` prohibition acknowledges nothing and removes
- * the scope's organization audience.
- *
- * A batch's schema version names its scope's kind: 1 for a task scope, 2 for
- * a global scope (CAN-4545). Every container an event names must be the
- * registered kind and, for a global scope, the owner its registration pinned.
- * A global scope has no lifecycle, so it is never archived or restored. A
- * push never grants or renews an audience; only a registration does.
- */
-
-/** Interactive transaction budget for one batch of at most 100 events. */
 const PUSH_TRANSACTION_TIMEOUT_MS = 20_000;
 
-/** A scope's first sequence, and the step between consecutive events. */
 const ONE = BigInt(1);
 
 interface PreparedBase {
@@ -82,7 +65,6 @@ interface PreparedBase {
   readonly occurredAt: Date;
 }
 
-/** An event's payload, parsed for its kind. */
 type PreparedPayload =
   | {
       readonly kind: 'scope_registered';
@@ -108,18 +90,12 @@ function sha256Hex(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
-/** Half of a surrogate pair on its own: not a character Postgres stores. */
 const UNPAIRED_SURROGATE = /\p{Cs}/u;
 
 function isStorableText(text: string): boolean {
   return !text.includes('\0') && !UNPAIRED_SURROGATE.test(text);
 }
 
-/**
- * Whether the database can store every key and string of a payload. The
- * contract bounds opaque IDs and settings by length only, and Postgres takes
- * neither U+0000 nor an unpaired surrogate in text or JSON.
- */
 function isStorable(value: unknown): boolean {
   if (typeof value === 'string') return isStorableText(value);
   if (typeof value !== 'object' || value === null) return true;
@@ -129,7 +105,6 @@ function isStorable(value: unknown): boolean {
   );
 }
 
-/** The payload parsed strictly for the event's kind; null when it does not fit. */
 function parsePayload(
   event: LedgerSyncEvent,
   schemaVersion: LedgerSyncPushRequest['schemaVersion'],
@@ -153,8 +128,6 @@ function parsePayload(
           event.payload,
         );
         if (!parsedV1.success) return null;
-        // V1 is parsed with its frozen strict schema first. Normalize the
-        // accepted shape to the V2 DTO for storage and common validation.
         const normalized = LedgerEntryRevisionPayloadV2Schema.safeParse(
           parsedV1.data,
         );
@@ -185,7 +158,6 @@ function parsePayload(
   }
 }
 
-/** Whether the envelope names the entry revision its payload carries, if any. */
 function envelopeNamesPayload(
   event: LedgerSyncEvent,
   parsed: PreparedPayload,
@@ -196,7 +168,6 @@ function envelopeNamesPayload(
     : event.entryId === null && event.entryRevision === null;
 }
 
-/** The event's payload, parsed by kind once its hash checks out. */
 function prepareEvent(
   event: LedgerSyncEvent,
   sequence: bigint,
@@ -214,15 +185,12 @@ function prepareEvent(
     );
   }
   const parsed = parsePayload(event, schemaVersion);
-  // What is stored must be what was hashed: a payload that parsing would
-  // alter, such as untrimmed text, is not one the Ledger wrote.
   if (
     parsed === null ||
     toLedgerCanonicalJson(parsed.payload) !== hashed ||
     !envelopeNamesPayload(event, parsed) ||
     !isStorable(event.payload)
   ) {
-    // The message names the event, never its content.
     throw ledgerIllegalEvent(
       `Event ${event.scopeSequence} has an invalid ${event.kind} payload.`,
     );
@@ -236,7 +204,6 @@ function prepareEvent(
   };
 }
 
-/** Contiguous, unique and hash-checked events, before any database work. */
 function prepareBatch(request: LedgerSyncPushRequest): PreparedEvent[] {
   const prepared: PreparedEvent[] = [];
   const eventIds = new Set<string>();
@@ -256,13 +223,11 @@ function prepareBatch(request: LedgerSyncPushRequest): PreparedEvent[] {
   return prepared;
 }
 
-/** An actor of the scope, by the desktop's actor ID. */
 interface ScopeActor {
   readonly id: number;
   readonly kind: string;
 }
 
-/** The indexed columns needed to validate a current parent relationship. */
 interface ParentEntryRecord {
   readonly id: number;
   readonly externalId: string;
@@ -271,13 +236,10 @@ interface ParentEntryRecord {
   readonly parentEntryExternalId: string | null;
 }
 
-/** A moved subtree row whose open root-membership interval must be replaced. */
 type SubtreeEntryRecord = ParentEntryRecord;
 
-/** The account a batch is pushed for. */
 type ScopeOwner = Pick<CurrentCanopyApiUser, 'id' | 'externalId'>;
 
-/** Mirror state one batch reads and writes. */
 class BatchApplier {
   private readonly actors = new Map<string, ScopeActor>();
   private authorityId: string | null;
@@ -304,8 +266,6 @@ class BatchApplier {
     if (event.kind !== 'scope_registered' && this.authorityId === null) {
       throw ledgerIllegalEvent("A scope's first event must register it.");
     }
-    // The desktop refuses every write to an archived scope; so does its
-    // mirror, until an event restores the scope.
     if (
       this.state === 'ARCHIVED' &&
       (event.kind === 'actor_registered' || event.kind === 'entry_revision')
@@ -354,13 +314,9 @@ class BatchApplier {
         'The scope registration does not match the registered scope.',
       );
     }
-    // A scope only ever syncs to the account it was first used under (LD02).
-    // One first used signed out names no account and never uploads.
     if (accountId === null) {
       throw ledgerIllegalEvent('The scope was first used signed out.');
     }
-    // The batch names the caller's account; the scope's first event must
-    // too, or name a guest account since merged into the caller's.
     if (!(await ownsLedgerAccount(this.tx, this.owner, accountId))) {
       throw ledgerIllegalEvent(
         'The scope was first used under another account.',
@@ -369,10 +325,6 @@ class BatchApplier {
     this.authorityId = scope.authorityId;
   }
 
-  /**
-   * Whether the reference names a container of the registered kind and, for
-   * a global scope, of the pinned owner.
-   */
   private namesOwnContainer(ref: LedgerScopeRef): boolean {
     return containerMatchesScope(
       ref.container,
@@ -381,10 +333,6 @@ class BatchApplier {
     );
   }
 
-  /**
-   * A rebind moves a scope to another container, never to another kind, and
-   * a global scope never to another owner.
-   */
   private assertOwnScope(ref: LedgerScopeRef): void {
     if (
       ref.ledgerId !== this.scope.externalId ||
@@ -426,7 +374,6 @@ class BatchApplier {
     this.actors.set(actor.actorId, created);
   }
 
-  /** A registered actor of this scope, matching the reference's kind. */
   private async actor(ref: LedgerActorRef): Promise<ScopeActor> {
     let actor = this.actors.get(ref.actorId);
     if (actor === undefined) {
@@ -454,7 +401,6 @@ class BatchApplier {
     return actor;
   }
 
-  /** Every actor an entry and its mutation name must be registered. */
   private async checkActors(
     entry: LedgerEntry,
     mutation: LedgerMutation,
@@ -590,10 +536,6 @@ class BatchApplier {
     });
   }
 
-  /**
-   * A correction links an entry of its own scope, which an earlier event
-   * created. One in another scope reads as missing, as it does on the desktop.
-   */
   private async assertCorrects(entryId: string | undefined): Promise<void> {
     if (entryId === undefined) return;
     const corrected = await this.tx.ledgerEntry.findUnique({
@@ -654,7 +596,6 @@ class BatchApplier {
         ? describesV2Change(before, entry, mutation)
         : describesChange(before, entry, mutation))
     ) {
-      // Version 1 batches keep the message they always had.
       throw ledgerIllegalEvent(
         payloadSchemaVersion === 2
           ? 'The revision does not describe a supported change.'
@@ -735,7 +676,6 @@ class BatchApplier {
     return version.id;
   }
 
-  /** Validates the current parent tree without requiring that the parent be open. */
   private async assertValidParent(
     childType: LedgerEntry['type'],
     parentEntryExternalId: string | null,
@@ -790,7 +730,6 @@ class BatchApplier {
     }
   }
 
-  /** Finds an entry's indexed current projection, including across scopes. */
   private async parentEntry(
     externalId: string,
   ): Promise<ParentEntryRecord | null> {
@@ -806,7 +745,6 @@ class BatchApplier {
     });
   }
 
-  /** Counts TASK ancestors; an OPERATION is the top of a task chain. */
   private async taskAncestorDepth(parent: ParentEntryRecord): Promise<number> {
     const visited = new Set<string>();
     let current: ParentEntryRecord | null = parent;
@@ -836,7 +774,6 @@ class BatchApplier {
     return depth;
   }
 
-  /** Maximum TASK-only depth below a moved task, excluding the moved task. */
   private async maxTaskDescendantDepth(
     entryExternalId: string,
   ): Promise<number> {
@@ -875,7 +812,6 @@ class BatchApplier {
     return visit(entryExternalId, 0);
   }
 
-  /** Returns a moved entry and all its descendants, regardless of status. */
   private async subtreeEntries(
     entryExternalId: string,
   ): Promise<SubtreeEntryRecord[]> {
@@ -912,7 +848,6 @@ class BatchApplier {
     return result;
   }
 
-  /** The open root currently assigned to an existing entry. */
   private async currentRootForEntry(entryExternalId: string): Promise<string> {
     const entry = await this.parentEntry(entryExternalId);
     if (entry === null || entry.scopeId !== this.scope.id) {
@@ -936,7 +871,6 @@ class BatchApplier {
     return root.rootEntryExternalId;
   }
 
-  /** Closes only open intervals, then opens their replacements at one version. */
   private async moveSubtreeRoots(
     subtree: readonly SubtreeEntryRecord[],
     rootEntryExternalId: string,
@@ -988,12 +922,10 @@ class BatchApplier {
       { kind: 'scope_archived' | 'scope_restored' }
     >,
   ): void {
-    // A global scope has no container that could be archived.
     if (this.scope.kind === 'GLOBAL') {
       throw ledgerIllegalEvent('A global scope is never archived or restored.');
     }
     this.assertOwnScope(event.payload.scope);
-    // The desktop numbers a lifecycle event only when the state changes.
     if (event.kind === 'scope_archived') {
       if (this.state === 'ARCHIVED') {
         throw ledgerIllegalEvent('The scope is already archived.');
@@ -1012,7 +944,6 @@ function parseStoredEntry(value: Prisma.JsonValue): LedgerEntry {
   return LedgerEntrySchema.parse(value);
 }
 
-/** What a revision may never change: everything but status, owner, parent and time. */
 function immutableFields(entry: LedgerEntry): string {
   return toLedgerCanonicalJson({
     entryId: entry.entryId,
@@ -1036,7 +967,6 @@ function sameImmutableFields(before: LedgerEntry, after: LedgerEntry): boolean {
   return immutableFields(before) === immutableFields(after);
 }
 
-/** Whether a creation records the status and owner its entry starts with. */
 function describesCreation(
   entry: LedgerEntry,
   mutation: LedgerMutation,
@@ -1049,10 +979,6 @@ function describesCreation(
   );
 }
 
-/**
- * Whether the mutation records exactly the status and owner change between
- * the two revisions. A revision always changes one of them.
- */
 function describesChange(
   before: LedgerEntry,
   after: LedgerEntry,
@@ -1072,10 +998,6 @@ function describesChange(
   return statusRecorded && ownerRecorded;
 }
 
-/**
- * V2 may also change parent, and a left-open-only revision is meaningful
- * even when status, owner and parent are unchanged.
- */
 function describesV2Change(
   before: LedgerEntry,
   after: LedgerEntry,
@@ -1110,7 +1032,6 @@ function describesV2Change(
   return statusRecorded && ownerRecorded && parentRecorded;
 }
 
-/** An acknowledged event resent in a batch must match what was stored. */
 async function verifyReplay(
   tx: Prisma.TransactionClient,
   scopeId: number,
@@ -1159,7 +1080,6 @@ async function applyBatch(
   if (scope === null || scope.userId !== user.id) {
     throw ledgerScopeNotRegistered();
   }
-  // Versions per kind of scope; a batch never carries the other's.
   if (
     isLedgerSyncGlobalVersion(request.schemaVersion) !==
     (scope.kind === 'GLOBAL')
@@ -1173,7 +1093,6 @@ async function applyBatch(
   }
   const acknowledged = scope.acknowledgedSequence;
   if (BigInt(request.acknowledgedSequence) > acknowledged) {
-    // The mirror holds less than the desktop saw acknowledged.
     throw ledgerSequenceGap(acknowledged + ONE);
   }
   const replayed = prepared.filter((event) => event.sequence <= acknowledged);
@@ -1204,12 +1123,6 @@ async function applyBatch(
   };
 }
 
-/**
- * Applies one batch inside the caller's transaction, after the caller has
- * applied the summaries policy: what the web core's cloud writer appends
- * goes through the same checks as a device's push (CAN-6422). A unique
- * violation is left to the caller, as the transaction fails with it.
- */
 export async function applyLedgerPushInTransaction(
   tx: Prisma.TransactionClient,
   user: ScopeOwner,
@@ -1219,16 +1132,11 @@ export async function applyLedgerPushInTransaction(
   return applyBatch(tx, user, request, prepareBatch(request));
 }
 
-/**
- * Applies one batch for its owner. Refusals are `LedgerSyncError`s; a refused
- * batch applies and acknowledges nothing.
- */
 export async function pushLedgerEvents(
   user: ScopeOwner,
   request: LedgerSyncPushRequest,
 ): Promise<LedgerSyncPushResponse> {
   if (request.accountId !== user.externalId) throw ledgerStaleBinding();
-  // Policy first, so no batch, however malformed, keeps the audience alive.
   if (await hasSummariesProhibition(user.id)) {
     await dropLedgerScopeAudiences(user, request.ledgerId);
     throw ledgerScopeProhibited();

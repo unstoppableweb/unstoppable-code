@@ -1,7 +1,3 @@
-// Curated animal names used as generated worktree ids. Kept free of runtime
-// imports so the desktop and the cloud server draw from one list.
-// Keep entries lowercase, unique, and free of retired names.
-
 export const ANIMAL_NAMES = [
   'aardvark',
   'albatross',

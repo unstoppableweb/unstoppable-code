@@ -1,11 +1,3 @@
-/**
- * Home Continue attention model (CAN-4958). Hosts normalize their own state
- * into {@link ContinueAttentionItem}s; these pure helpers deduplicate, rank,
- * cap, and describe them so desktop Home and Portal New Task present the same
- * order and copy. Nothing here knows which host produced an item.
- */
-
-/** Attention kinds, in presentation priority order (highest first). */
 export const CONTINUE_ATTENTION_KINDS = [
   'question',
   'tool-approval',
@@ -15,14 +7,8 @@ export const CONTINUE_ATTENTION_KINDS = [
 
 export type ContinueAttentionKind = (typeof CONTINUE_ATTENTION_KINDS)[number];
 
-/** Kinds that need the user's input, as opposed to unread results. */
 export type ContinueNeedsInputKind = Exclude<ContinueAttentionKind, 'unread'>;
 
-/**
- * Where a row leads. A chat target names one exact chat; a worktree target is
- * an aggregate fallback for when the host cannot yet identify the chats, and
- * never carries a chat id.
- */
 export type ContinueAttentionTarget =
   | {
       readonly kind: 'chat';
@@ -41,51 +27,25 @@ export interface ContinueAttentionItem {
   readonly target: ContinueAttentionTarget;
   readonly workspaceName: string;
   readonly worktreeName: string;
-  /** Display title of the chat; chat targets only. */
   readonly chatTitle?: string;
-  /** Epoch milliseconds of the event behind the item, when known. */
   readonly eventAt?: number;
-  /**
-   * Unread items only: the host has evidence that the chat's turn finished.
-   * Without it, copy says the chat "has unread updates" rather than claiming
-   * it finished.
-   */
   readonly completed?: boolean;
 }
 
-/** The startup "Last viewed" destination, when the host persists one. */
 export interface ContinueLastViewed {
   readonly workspaceId: string;
-  /** Absent for destinations that are not a worktree (a cowork chat). */
   readonly worktreeId?: string;
   readonly destinationName: string;
   readonly workspaceName: string;
-  /**
-   * What the host already knows about the destination ("Agent working",
-   * "New activity"), or null. Hosts without that state omit it.
-   */
   readonly activity?: string | null;
-  /**
-   * The chat the host associates with the destination, shown as secondary
-   * text. Hosts omit it when unknown or when it is already the destination.
-   */
   readonly chatTitle?: string;
-  /**
-   * The worktree's branch, shown as secondary text when the chat title names
-   * the destination. Hosts omit it for labeled worktrees and generated
-   * default branches.
-   */
   readonly worktreeName?: string;
 }
 
 export interface LastViewedNameInput {
-  /** The user's explicit worktree label. */
   readonly worktreeLabel?: string;
-  /** The chat the host associates with the destination. */
   readonly chatTitle?: string;
-  /** An informative branch name; hosts omit generated default branches. */
   readonly branchName?: string;
-  /** The host's existing display name when nothing else is usable. */
   readonly fallbackName: string;
 }
 
@@ -99,12 +59,6 @@ function usableName(value: string | undefined): string | undefined {
   return trimmed ? trimmed : undefined;
 }
 
-/**
- * Names a worktree Last viewed destination: its label, else its chat title,
- * else its branch, else the host fallback. The chat title and branch appear
- * as secondary text only when they add something the destination does not
- * already say.
- */
 export function resolveLastViewedNames({
   worktreeLabel,
   chatTitle,
@@ -127,11 +81,6 @@ export function resolveLastViewedNames({
   };
 }
 
-/**
- * The worktree a single named interrupted chat belongs to. While that row is
- * visible, a Last viewed offer for the same workspace and worktree is merged
- * into it rather than shown again.
- */
 export interface ContinueInterruptedTarget {
   readonly workspaceId: string;
   readonly worktreeId: string;
@@ -144,10 +93,8 @@ const KIND_PRIORITY: Readonly<Record<ContinueAttentionKind, number>> = {
   unread: 3,
 };
 
-/** How many unread chat rows show before an overflow link takes over. */
 export const CONTINUE_UNREAD_ROW_LIMIT = 3;
 
-/** Stable identity of a target; chat ids alone are not unique across worktrees. */
 export function continueAttentionTargetKey(
   target: ContinueAttentionTarget,
 ): string {
@@ -172,7 +119,6 @@ function compareItems(
   const leftAt = validEventAt(left);
   const rightAt = validEventAt(right);
   if (leftAt !== rightAt) {
-    // Known timestamps first, newest first; never substitute render time.
     if (leftAt === undefined) return 1;
     if (rightAt === undefined) return -1;
     return rightAt - leftAt;
@@ -182,7 +128,6 @@ function compareItems(
   return leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0;
 }
 
-/** Whether `candidate` should replace `current` for the same target. */
 function supersedes(
   candidate: ContinueAttentionItem,
   current: ContinueAttentionItem,
@@ -195,11 +140,6 @@ function supersedes(
   return currentAt === undefined || candidateAt > currentAt;
 }
 
-/**
- * One row per target, keeping its highest-priority kind (newest event among
- * duplicates of that kind), sorted by kind priority, then event time
- * descending, then identity. Hosts filter ineligible items before calling.
- */
 export function rankContinueAttention(
   items: readonly ContinueAttentionItem[],
 ): ContinueAttentionItem[] {
@@ -216,18 +156,13 @@ export function rankContinueAttention(
 
 export interface ContinueSectionModel {
   readonly needsInput: readonly ContinueAttentionItem[];
-  /** Unread rows on screen. */
   readonly unread: readonly ContinueAttentionItem[];
-  /** Every unread row after deduplication, including any past the cap. */
   readonly unreadTotal: number;
-  /** Unread rows behind the overflow link; 0 when every row shows. */
   readonly unreadOverflowCount: number;
-  /** Needs-input then unread rows, capped at `shownAttentionRows`. */
   readonly shownAttention: readonly ContinueAttentionItem[];
   readonly hiddenAttentionCount: number;
   readonly lastViewedVisible: boolean;
   readonly interruptedVisible: boolean;
-  /** Whether the section renders anything at all. */
   readonly visible: boolean;
 }
 
@@ -235,18 +170,11 @@ export interface ContinueSectionModelInput {
   readonly attention: readonly ContinueAttentionItem[];
   readonly lastViewed?: ContinueLastViewed | null;
   readonly interruptedVisible?: boolean;
-  /** The visible interrupted row's worktree, when it names one chat. */
   readonly interruptedTarget?: ContinueInterruptedTarget | null;
-  /** Whether the host has a destination exposing every unread result. */
   readonly hasUnreadOverflowDestination?: boolean;
-  /** How many needs-input and unread rows are shown; the rest wait behind Show more. */
   readonly shownAttentionRows?: number;
 }
 
-/**
- * Last viewed is redundant while an attention row already leads to the same
- * worktree. Suppression is display-only: hosts keep the offer itself.
- */
 export function isLastViewedSuppressed(
   lastViewed: ContinueLastViewed,
   attention: readonly ContinueAttentionItem[],
@@ -259,11 +187,6 @@ export function isLastViewedSuppressed(
   );
 }
 
-/**
- * Last viewed is also redundant while the visible interrupted row names a
- * chat in the same worktree; that row opens the chat itself. Both ids must
- * match, since worktree ids are not unique across workspaces.
- */
 export function isLastViewedMergedIntoInterrupted(
   lastViewed: ContinueLastViewed,
   interruptedTarget: ContinueInterruptedTarget | null,
@@ -280,7 +203,6 @@ export function isLastViewedMergedIntoInterrupted(
   );
 }
 
-/** The visibility, order, and capping decisions behind `ContinueSection`. */
 export function buildContinueSectionModel({
   attention,
   lastViewed = null,
@@ -292,7 +214,6 @@ export function buildContinueSectionModel({
   const ranked = rankContinueAttention(attention);
   const needsInput = ranked.filter((item) => item.kind !== 'unread');
   const allUnread = ranked.filter((item) => item.kind === 'unread');
-  // Capping is only honest when the rest stay reachable elsewhere.
   const unread =
     hasUnreadOverflowDestination && allUnread.length > CONTINUE_UNREAD_ROW_LIMIT
       ? allUnread.slice(0, CONTINUE_UNREAD_ROW_LIMIT)
@@ -301,7 +222,6 @@ export function buildContinueSectionModel({
     0,
     shownAttentionRows,
   );
-  // Only a row on screen makes Last viewed redundant.
   const lastViewedVisible =
     lastViewed !== null &&
     !isLastViewedSuppressed(lastViewed, shownAttention) &&
@@ -328,7 +248,6 @@ export function buildContinueSectionModel({
   };
 }
 
-/** The status phrase after a row's subject. */
 export function continueAttentionStatus(item: ContinueAttentionItem): string {
   switch (item.kind) {
     case 'question':
@@ -344,14 +263,12 @@ export function continueAttentionStatus(item: ContinueAttentionItem): string {
   }
 }
 
-/** The row's subject: the chat title, or the worktree for a fallback. */
 export function continueAttentionSubject(item: ContinueAttentionItem): string {
   return item.target.kind === 'chat' && item.chatTitle
     ? item.chatTitle
     : item.worktreeName;
 }
 
-/** Field-wise equality, so host selectors can keep a stable reference. */
 export function sameContinueAttentionItems(
   left: readonly ContinueAttentionItem[],
   right: readonly ContinueAttentionItem[],
@@ -374,7 +291,6 @@ export function sameContinueAttentionItems(
   });
 }
 
-/** Counts by kind, for host state reporters. */
 export function countContinueAttentionByKind(
   items: readonly ContinueAttentionItem[],
 ): Record<ContinueAttentionKind, number> {

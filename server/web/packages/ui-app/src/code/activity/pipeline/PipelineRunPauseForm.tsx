@@ -89,7 +89,6 @@ export function initialPauseAnswers(
   );
 }
 
-/** A choice field's options; an optional field can be cleared. */
 function choiceOptions(
   field: PipelineRunDetailPauseField,
 ): { value: string; label: string }[] {
@@ -102,7 +101,6 @@ function choiceOptions(
     : options;
 }
 
-/** The chosen option, or `null` so the select shows its placeholder. */
 function choiceValue(
   field: PipelineRunDetailPauseField,
   value: PipelineRunPauseScalar | undefined,
@@ -181,11 +179,6 @@ export interface PipelineRunPauseFormProps {
   readonly onSubmit: (responses: readonly PipelineRunPauseResponse[]) => void;
 }
 
-/**
- * The paused-checkpoint form. Its submit button IS the resume affordance —
- * the detail deliberately suppresses its bare Resume chip while this is
- * showing, because a second control would discard typed answers.
- */
 export function PipelineRunPauseForm({
   checkpoints,
   submitting = false,
@@ -232,8 +225,6 @@ export function PipelineRunPauseForm({
   );
 
   return (
-    // Keeps its own height up to the cap in a column the log fills, so the
-    // question and its fields stay readable; the fields scroll past the cap.
     <div className="flex max-h-[40vh] shrink-0 flex-col">
       <Surface
         variant="subtle"
@@ -242,8 +233,8 @@ export function PipelineRunPauseForm({
         className="flex min-h-0 flex-col"
         data-testid="pipeline-run-pause-form"
       >
-        <p className="text-xs font-semibold fg-warning">
-          {pipelinePauseInputHeading(checkpoints.length)}
+        <p className="text-xs font-medium fg-warning">
+          {pipelinePauseInputHeading(checkpoints)}
         </p>
         <div
           className="flex min-h-0 flex-col gap-2 overflow-y-auto overscroll-contain pr-1 pt-2"
@@ -317,7 +308,9 @@ export function PipelineRunPauseForm({
           >
             {submitting
               ? 'Resuming…'
-              : checkpoints.some((checkpoint) => checkpoint.request)
+              : checkpoints.some(
+                    (checkpoint) => checkpoint.request?.fields.length,
+                  )
                 ? 'Submit responses'
                 : 'Resume'}
           </Button>

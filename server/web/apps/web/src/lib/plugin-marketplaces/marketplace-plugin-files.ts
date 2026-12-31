@@ -30,7 +30,6 @@ function validateIdentity(marketplaceId: string, pluginKey: string): boolean {
   );
 }
 
-/** Full content integrity precedes decoding/truncation, even for large docs. */
 async function verifiedBlob(
   entry: CapabilityBundleFileTreeEntry,
 ): Promise<Uint8Array | null> {
@@ -112,8 +111,6 @@ export async function readMarketplacePluginComponent(
   const decoded = boundedUtf8Text(content, COMPONENT_MARKDOWN_MAX_BYTES);
   if (!decoded) return null;
   const parsed = parseFrontmatterAndBody(decoded.text);
-  // A closed scalar display allowlist prevents YAML aliases, nested objects,
-  // or operational metadata from making an unbounded/arbitrary JSON response.
   const frontmatter: Record<string, unknown> = {};
   for (const key of [
     'name',

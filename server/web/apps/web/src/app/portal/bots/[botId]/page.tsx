@@ -25,26 +25,6 @@ export async function generateMetadata({
   return portalShareMetadata('bot', (await params).botId);
 }
 
-/**
- * `/portal/bots/[botId]`: a shared Bot (CAN-9526), the page a Bot share link
- * opens, as a compact landing without the portal's navigation (CAN-10052).
- * Old `/portal/plugins/bots/<id>` links redirect here (CAN-10095).
- *
- * Like shared Agents, a PUBLIC Bot is found by its link id (CAN-9780) and
- * renders for everyone, signed in or not. A Bot shared with a
- * team or organization is read with the member's own access: a guest is sent
- * to log in first, and an account that can't read it gets the same 404 as a
- * Bot that doesn't exist. Unlike Agents, no rollout flag gates the page.
- *
- * It sits OUTSIDE `(protected)` only to leave that layout's app frame and
- * rail behind. Access is unchanged because the page runs the same two gates
- * it ran inside it, the layout's first: `gateProtectedRoute` (the
- * `(protected)` layout's whole gate: session, account status, guest scoping
- * and 2FA, on the same `x-canopy-pathname`), then `resolvePortalShare` (the
- * plugins principal and the share read the page always ran). The wrappers the
- * layout gave it come along: the remote image policy for the Bot's Markdown
- * and the guest gate Add asks to sign in through.
- */
 export default async function PortalSharedBotDetailRoutePage({
   params,
 }: PageProps): Promise<JSX.Element> {
@@ -83,7 +63,6 @@ export default async function PortalSharedBotDetailRoutePage({
       <SharedBotDetailPage
         bot={share.bot}
         authorUsername={share.authorUsername}
-        // Rule T (CAN-9780): "Add" opens the link it came from, not the Bot.
         externalId={resolved.itemId}
         audience="PUBLIC"
         showDesktopCta={context.showDesktopCta}
@@ -98,7 +77,6 @@ export default async function PortalSharedBotDetailRoutePage({
   return frame(
     <SharedBotDetailPage
       bot={detail.bot}
-      // Members see the Bot without the sharer's public profile.
       authorUsername={null}
       externalId={detail.id}
       audience={audience}

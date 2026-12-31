@@ -1,7 +1,3 @@
-// Per-process fixed windows: each person stores at most 30 Bot pictures an
-// hour. Each new picture costs a decode, a write and a safety check, and a
-// desktop uploads one only when a Bot's picture changes or after a restart.
-// Budgets reset on restart and are independent per replica.
 const WINDOW_MS = 60 * 60_000;
 const MAX_UPLOADS_PER_WINDOW = 30;
 const MAX_TRACKED_USERS = 10_000;

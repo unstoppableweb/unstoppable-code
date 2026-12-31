@@ -1,17 +1,3 @@
-// ---------------------------------------------------------------------------
-// A repository project's New task worktree create over the web core
-// (CAN-6093).
-//
-// With the web core client on, the create the page sends to
-// `POST /api/cloud/workspaces/<id>/worktrees` goes as `core.worktree.create`,
-// with the same worktree and first-chat claims, defaults and first message,
-// and is answered as that route answers: the worktree read back over
-// `core.worktree.get` (`{ worktree, creation }`, which the page reads as it
-// reads the route's `{ worktree, pending, chat }`), the route's Retry-After
-// while it works, and each refusal as the route's error, under its status and
-// code. A create whose setup failed is the route's 502.
-// ---------------------------------------------------------------------------
-
 import {
   CoreWorktreeCreateParamsSchema,
   CoreWorktreeCreateResultSchema,
@@ -37,7 +23,6 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const isWorktreeCode = (code: string): code is CloudWorktreeErrorCode =>
   Object.hasOwn(CLOUD_WORKTREE_ERROR_STATUS, code);
 
-/** The route body's fields, renamed to `core.worktree.create`'s params. */
 function createParams(
   workspaceId: string,
   body: Record<string, unknown>,
@@ -63,7 +48,6 @@ function createParams(
       pluginSelections,
     }).filter(([, value]) => value !== undefined),
   );
-  // The page sends only a new branch from the project's default base.
   return keyedParams({
     workspaceId,
     ...(externalId === undefined ? {} : { worktreeId: externalId }),
@@ -73,12 +57,6 @@ function createParams(
   });
 }
 
-/**
- * Whether `body` (the route's JSON) fits `core.worktree.create`'s params. A
- * create the catalog bounds tighter than the route (a plugin selection past
- * the 32 KiB JSON value, say) stays on the route, so nothing the route
- * accepts is refused with the flag on.
- */
 export function worktreeCreateFitsWebCore(
   workspaceId: string,
   body: string,
@@ -91,11 +69,6 @@ export function worktreeCreateFitsWebCore(
   );
 }
 
-/**
- * A refusal under the route's status for its code: the web core answers a
- * kind (`capability_unavailable` for the route's 403, say), and the page
- * branches on the route's status.
- */
 export function asRouteError(error: unknown): unknown {
   if (!(error instanceof CloudRequestError) || error.code === null)
     return error;
@@ -113,7 +86,6 @@ export function asRouteError(error: unknown): unknown {
       );
 }
 
-/** `run`, settling when `signal` aborts, as the route's fetch does. */
 function abortable<T>(run: Promise<T>, signal: AbortSignal | null): Promise<T> {
   if (signal === null) return run;
   return Promise.race([
@@ -127,11 +99,6 @@ function abortable<T>(run: Promise<T>, signal: AbortSignal | null): Promise<T> {
   ]);
 }
 
-/**
- * `POST /cloud/workspaces/<workspaceId>/worktrees` with `body` (the route's
- * JSON) as `core.worktree.create`, under a fresh key: the worktree claim in
- * the body makes a repeat the same create, as on the route.
- */
 export async function createWorktreeOverWebCore(
   connection: WebCoreConnection,
   workspaceId: string,
@@ -156,9 +123,6 @@ export async function createWorktreeOverWebCore(
     throw asRouteError(error);
   }
   if (receipt.status === 'failed')
-    // shortcut: a replayed claim whose row already FAILED answers this too,
-    // where the route answers 201 with that row; the page then reads the
-    // row as it does after the route's 502. Upgrade if the result says which.
     throw new CloudRequestError(
       CLOUD_WORKTREE_ERROR_STATUS['cloud-worktree-provisioning-failed'],
       'cloud-worktree-provisioning-failed',

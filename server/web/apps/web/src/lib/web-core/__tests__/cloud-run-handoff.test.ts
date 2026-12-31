@@ -1,10 +1,3 @@
-// CAN-6619 (cloud pipelines CP-19) part 4: a cloud run moves between runner
-// incarnations with its handoff (CAN-6376). The web core reads the archive
-// from the runner in order, by its snapshot, checks it against the digest
-// the runner named and stores it as the run's checkpoint; a dropped snapshot
-// is read again once. A new incarnation gets the newest checkpoint back in
-// order, then the run's portable start without secrets and a resume that
-// carries them, its grant naming that resume.
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
 jest.mock('@/lib/cloud/cloud-service', () => ({ ensureAccount: jest.fn() }));
 jest.mock('@/lib/uploads/private-object-storage', () => ({
@@ -38,7 +31,6 @@ function sha(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
-/** A runner that serves one archive, by snapshot, as CAN-6376 does. */
 function exportingRunner(
   archive: Uint8Array,
   options: { dropSnapshotOnce?: boolean } = {},
@@ -112,7 +104,6 @@ describe('a cloud run’s handoff between incarnations (CP-19 part 4)', () => {
       WORKER_PIPELINE_DATA_CHUNK_MAX_BYTES,
       WORKER_PIPELINE_DATA_CHUNK_MAX_BYTES * 2,
     ]);
-    // Every call is keyed by its offset, so a resend joins the first.
     expect(new Set(calls.map((call) => call.requestId)).size).toBe(3);
   });
 
@@ -209,17 +200,11 @@ describe('the runner port’s save and resume (CP-19 part 4)', () => {
     stored: Uint8Array | null,
     faults: {
       resume?: number;
-      /** The runner refuses the start while it restores. */
       startRestoring?: boolean;
-      /** The restored run's pause reasons; a rollover's checkpoint by default. */
       reasons?: Array<{ id: string; kind: string }>;
-      /** The staging store has no envelope key, so it keeps nothing. */
       unkeyed?: boolean;
-      /** A resume kept for the run while it had no sandbox. */
       asked?: CloudRunResumeRequest;
-      /** The answers of a person's resume that landed, and its checkpoint. */
       carried?: CloudRunCarriedAnswers;
-      /** Imports the runner answers busy, all when true. */
       importBusy?: boolean | number;
     } = {},
   ) {
@@ -233,7 +218,6 @@ describe('the runner port’s save and resume (CP-19 part 4)', () => {
           : (faults.importBusy ?? 0);
     const audiences: unknown[] = [];
     const saved: Array<{ reason: string; bytes: Uint8Array }> = [];
-    /** The restored run's pause reasons as the runner reads them now. */
     const reasons = {
       now: faults.reasons ?? [{ id: 'checkpoint-1', kind: 'host_rollover' }],
     };
@@ -289,6 +273,7 @@ describe('the runner port’s save and resume (CP-19 part 4)', () => {
         relayUrl: 'wss://relay.example/v1/runner',
         expiresAt: new Date(NOW.getTime() + 3_600_000).toISOString(),
       })) as never,
+      resolveSecrets: async () => ({ env: {}, secrets: [] }),
       stageSecrets: (async (input: { audience: unknown }) => {
         audiences.push(input.audience);
         return {
@@ -304,7 +289,6 @@ describe('the runner port’s save and resume (CP-19 part 4)', () => {
           guardValues: [],
         };
       }) as never,
-      // No pipeline has data saved yet.
       pipelineData: {
         records: {
           get: async () => null,
@@ -314,7 +298,6 @@ describe('the runner port’s save and resume (CP-19 part 4)', () => {
       },
       staging: {
         save: async (ref, staging) => {
-          // As the store with no envelope key: nothing is kept.
           if (keepFails.unkeyed) return false;
           kept.set(ref.incarnationId, staging);
           return true;
@@ -406,7 +389,6 @@ describe('the runner port’s save and resume (CP-19 part 4)', () => {
       { reason: 'host_rollover', bytes: expect.anything() },
     ]);
     expect(Buffer.from(h.saved[0]?.bytes ?? []).equals(h.archive)).toBe(true);
-    // A paused run is only exported.
     const paused = harness(null);
     await paused.port.activation(REF);
     paused.port.attached(REF);
@@ -419,7 +401,6 @@ describe('the runner port’s save and resume (CP-19 part 4)', () => {
     const stored = Buffer.from('a stored handoff');
     const h = harness(stored);
     await h.port.activation(REF);
-    // The grant names the resume, not the start.
     expect(h.audiences).toEqual([
       { operation: 'worker.pipeline.execution.resume', key: `resume:${RUN}:2` },
     ]);
@@ -453,9 +434,6 @@ describe('the runner port’s save and resume (CP-19 part 4)', () => {
       ok: false,
       error: 'transient',
     });
-    // The first resume landed though its answer was lost, and the run
-    // paused again meanwhile: the retry sends the same resume under its
-    // request id, which the runner answers from its receipt.
     h.reasons.now = [
       { id: 'unavailable-2', kind: 'provider_temporarily_unavailable' },
     ];
@@ -486,7 +464,6 @@ describe('the runner port’s save and resume (CP-19 part 4)', () => {
     });
     expect(h.order.filter((step) => step === 'import')).toHaveLength(15);
     expect(h.order.slice(-2)).toEqual(['start', 'resume']);
-    // Done with its restore: a retry sends no import.
     h.order.length = 0;
     expect(await h.port.launch(REF, 'resume')).toEqual({
       ok: true,
@@ -585,7 +562,6 @@ describe('the runner port’s save and resume (CP-19 part 4)', () => {
     expect(h.client.runControl.mock.calls[0]?.[0]).toMatchObject({
       params: { statusReasonIds: ['checkpoint-1'] },
     });
-    // Only pauses a person must answer left: nothing is resumed.
     const waiting = harness(Buffer.from('a stored handoff'), {
       reasons: [
         { id: 'ask-1', kind: 'input_required' },
@@ -617,16 +593,12 @@ describe('the runner port’s save and resume (CP-19 part 4)', () => {
     });
     await h.port.activation(REF);
     h.port.attached(REF);
-    // The first resume lands but its answer is lost, and the run moves on
-    // before the replay: the replay sends the same resume.
     expect(await h.port.launch(REF, 'resume')).toMatchObject({ ok: false });
     h.reasons.now = [{ id: 'approve-2', kind: 'action_paused' }];
     expect(await h.port.launch(REF, 'resume')).toMatchObject({ ok: true });
     const [first, second] = h.client.runControl.mock.calls.map(
       ([control]) => control,
     );
-    // The person's answers and selection, and what the rollover paused; the
-    // pause they did not select stays.
     expect(first).toMatchObject({
       params: {
         initiationSource: 'user',
@@ -638,10 +610,6 @@ describe('the runner port’s save and resume (CP-19 part 4)', () => {
   });
 
   it('answers again what a person answered when a host loss resumes the same checkpoint', async () => {
-    // The person answered the input pause the run stored its checkpoint at;
-    // the incarnation that took their answers was lost before a newer
-    // checkpoint (CAN-6673). The resume from that checkpoint, which no
-    // person asked for, finds the pause pending again and answers it.
     const answers = [
       {
         checkpointId: 'ask-1',
@@ -664,8 +632,6 @@ describe('the runner port’s save and resume (CP-19 part 4)', () => {
     expect(h.client.runControl.mock.calls[0]?.[0]).toMatchObject({
       params: { initiationSource: 'automation', pauseResponses: answers },
     });
-    // Answers given over an older checkpoint are in the newer one already:
-    // none is sent again.
     const newer = harness(Buffer.from('a stored handoff'), {
       reasons: [{ id: 'reason-ask-1', kind: 'input_required' }],
       carried: { pauseResponses: answers, checkpointId: 'cp-0' },
@@ -687,8 +653,6 @@ describe('the runner port’s save and resume (CP-19 part 4)', () => {
       ok: true,
       resumed: true,
     });
-    // As for a run with a sandbox: no selection, so the runner resumes
-    // every pause it can.
     const control = h.client.runControl.mock.calls[0]?.[0];
     expect(control).toMatchObject({
       params: { requestId: expect.any(String), initiationSource: 'user' },

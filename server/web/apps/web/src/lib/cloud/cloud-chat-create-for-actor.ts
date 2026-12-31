@@ -39,35 +39,20 @@ import { verifiedWorkOwnerForWorkspace } from '@/lib/work-owner/verified-work-ow
 
 export interface CreateCloudChatForActorInput {
   readonly workspaceId: string;
-  /** Repository chat execution target; validated by the create saga. */
   readonly worktreeId?: string;
-  /**
-   * Client-minted chat id. A create retried with the same id adopts the
-   * existing claim or replays the settled chat instead of creating another.
-   */
   readonly externalId?: string;
   readonly title?: string;
-  /** Opening turn posted once the session starts. */
   readonly prompt?: string;
-  /** Idempotency key of the opening turn; a UUID is required for Auto. */
   readonly clientRequestId?: string;
   readonly modelDefinitionId?: string;
   readonly modelSelectionMode?: 'auto';
   readonly thinkingLevel?: CoreThinkingUpdate;
   readonly fastMode?: boolean;
-  /** Set => create as a tab of that task chat. */
   readonly taskChatExternalId?: string;
   readonly sidebarItemGroupId?: string;
-  /**
-   * Absent follows the workspace defaults; an explicit selection, even an
-   * empty one, is the caller's own.
-   */
   readonly pluginSelections?: RemoteControlChatTabPluginSelections;
-  /** Set when an agent action starts the chat. */
   readonly agentLineage?: CloudChatAgentLineage;
-  /** Refuse instead of creating a conversation protocol 1 chat. */
   readonly requireConversationV2?: boolean;
-  /** Refuse instead of creating the chat under another id when `externalId` is taken. */
   readonly requireExternalId?: boolean;
 }
 
@@ -77,12 +62,9 @@ export type CreateCloudChatForActorResult =
       readonly chat: CloudChatSummary;
       readonly capabilityWarnings?: string[];
       readonly warnings: readonly McpNotConnectedWarning[];
-      /** Authoritative groups, only when the create targeted a sidebar group. */
       readonly itemGroups?: CloudItemGroupState;
     }
-  /** The session's request host maps to no brand: its own response, a 404. */
   | { readonly kind: 'producer-response'; readonly response: Response }
-  /** The session evaporated between authentication and the create. */
   | { readonly kind: 'unauthorized' };
 
 function assertCreateInput(
@@ -114,13 +96,6 @@ function assertCreateInput(
   }
 }
 
-/**
- * Create a cloud chat as an already-authenticated actor: the work-owner and
- * model-policy gates, the guest model pin, Auto routing of the opening
- * prompt, the sidebar group target, and the workspace plugin defaults.
- * Refusals throw the cloud service's typed errors, or
- * {@link CloudChatActorInputError} for input the actor may not submit.
- */
 export async function createCloudChatForActor(
   actor: CloudChatActor,
   input: CreateCloudChatForActorInput,
@@ -139,16 +114,10 @@ export async function createCloudChatForActor(
     workspaceId,
     requestContext,
   );
-  // The create saga validates the worktree binding for repository projects.
   await assertCloudWorkOwner(user, workspace.ownerOrganization);
   const workOwner = verifiedWorkOwnerForWorkspace(workspace.ownerOrganization);
   const policyOwner = await resolvePolicyOwner(user, workOwner);
-  // `createChat` checks every selection, a guest's included, against the
-  // owner's model library access inside the saga, so idempotent retries and
-  // claim re-entry cannot skip it (CAN-3026, CAN-4028).
   const modelDefinitionId = input.modelDefinitionId;
-  // Defaults are authorized once, at the final service gate. An explicit
-  // selection keeps the early coded policy refusal as well.
   const authorizedModelDefinitionId =
     modelDefinitionId === undefined
       ? undefined
@@ -161,8 +130,6 @@ export async function createCloudChatForActor(
           ),
         );
 
-  // The chat keeps the creating owner's brand for every later bundle build,
-  // whoever sends the turn (REG-3042).
   const catalogBrand = await cloudChatActorCatalogBrand(actor);
   const result = await createChatWithWorkspaceDefaults(user.id, workspaceId, {
     requestSelections: input.pluginSelections,
@@ -189,7 +156,6 @@ export async function createCloudChatForActor(
       openingClientRequestId: clientRequestId,
       ...(options.onEffect === undefined ? {} : { onEffect: options.onEffect }),
       onOpeningTurnAccepted: async (accepted) => {
-        // The opening turn is the chat's oldest; any later turn supersedes it.
         await recordCloudChatTurnSender(
           accepted.chatExternalId,
           user.id,
@@ -260,9 +226,6 @@ export async function createCloudChatForActor(
       ...(input.agentLineage === undefined
         ? {}
         : { agentLineage: input.agentLineage }),
-      // The policy assertion above already ran for this id, so a claim
-      // re-entry provisioning the same id can skip re-proving the org policy
-      // (catalog eligibility is still re-checked on every attempt).
       policyAssertedModelDefinitionId:
         modelDefinitionId === undefined
           ? undefined
@@ -270,8 +233,6 @@ export async function createCloudChatForActor(
     },
   });
   if (result.kind !== 'created') return result;
-  // `createChat` reads the capability warnings off the chat's active bundle,
-  // so an idempotent retry answers with the warnings the original create did.
   const { chat, capabilityWarnings } = result.created;
   const itemGroups =
     input.sidebarItemGroupId === undefined

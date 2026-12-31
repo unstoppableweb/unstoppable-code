@@ -12,11 +12,6 @@ import type {
 
 const NO_STORE = { 'Cache-Control': 'no-store' } as const;
 
-/**
- * The thread-context routes' JSON body, read before the service runs; the
- * service authenticates first, then validates the shape. Too large,
- * unreadable or not JSON reads as `{ ok: false }` (`invalid_request`).
- */
 export async function readSlackThreadContextBody(
   request: Request,
 ): Promise<SlackThreadContextBody> {
@@ -47,8 +42,6 @@ export function slackThreadContextRefusalResponse(
       ? Math.max(1, Math.ceil(retryAfterSeconds))
       : undefined;
   if (retry !== undefined) headers.set('Retry-After', String(retry));
-  // `code` is what the desktop cloud client reads a refusal from
-  // (`serverCode`); `error` alone only reaches its prose message.
   return Response.json(
     {
       error: refusal,

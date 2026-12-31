@@ -23,7 +23,6 @@ export interface SidebarProjectsReturnProps {
   ) => SidebarProjectsReturnTarget | null;
 }
 
-/** Returns to the real Projects band before this stand-in becomes hidden. */
 export function SidebarProjectsReturn({
   ref,
   label,
@@ -47,7 +46,6 @@ export function SidebarProjectsReturn({
           target.focusTarget ??
           header.querySelector<HTMLElement>(FOCUSABLE_CONTROL) ??
           header;
-        // A heading without a toggle still needs a landing point for focus.
         if (focusTarget === header && !header.hasAttribute('tabindex')) {
           header.tabIndex = -1;
         }

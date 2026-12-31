@@ -11,7 +11,6 @@ import { withServerActionLog } from '@/lib/observability/server-action';
 export interface SaveSharedCollectionActionResult {
   ok: boolean;
   error?: string;
-  /** The viewer's two-factor proof is pending; nothing was saved (CAN-10454). */
   twoFactorRequired?: true;
 }
 

@@ -2,7 +2,6 @@ import type { PluginFileContent } from './types';
 
 const UTF8_DECODER = new TextDecoder();
 
-/** Locale-independent code-unit ordering for plugin-relative paths. */
 export function comparePluginPaths(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }

@@ -1,11 +1,3 @@
-/**
- * The browser's reads and revokes of a cloud chat's secrets, for its
- * Secrets chip (agent secret requests): `GET /api/cloud/chats/:chatId/secrets`
- * and `DELETE .../secrets/:name`, as `core.chat.secret.list` and
- * `core.chat.secret.revoke` answer over the web core. Names and dates only.
- * With the page's web core connection (the web core client), the chip
- * calls those operations instead, each refusal read as the route's status.
- */
 import { fetchBackendUrl } from '@/lib/backend-api/base';
 import { cloudExternalIdOf } from '@/lib/cloud-client/cloud-snapshot';
 import {
@@ -13,7 +5,6 @@ import {
   type WebCoreConnection,
 } from '@/lib/web-core-client/web-core-connection';
 
-/** One secret a cloud chat's agent holds: metadata only. */
 export interface CloudChatSecret {
   readonly name: string;
   readonly lastUsedAt: string | null;
@@ -28,12 +19,6 @@ function secretsPath(chatId: string): string {
   return `/cloud/chats/${encodeURIComponent(cloudExternalIdOf(chatId))}/secrets`;
 }
 
-/**
- * The refusals the routes answer 404: no such chat or secret
- * (`core.chat.secret.notFound`), or the feature off (`capability_unavailable`,
- * coded by the handler or not by the rollout gate). A lost connection's 404
- * is also `not_found`, with no code, and says nothing about the secret.
- */
 const answersRoute404 = (error: {
   readonly kind: string;
   readonly code?: string;
@@ -57,17 +42,11 @@ function readSecrets(body: unknown): CloudChatSecret[] {
   );
 }
 
-/**
- * The chat's secrets; none when it can't have any for this person (403,
- * 404); null when the read failed for now (an outage, the network), so what
- * shows stays.
- */
 export async function listCloudChatSecrets(
   chatId: string,
   fetchBackend: CloudChatSecretsFetch = fetchBackendUrl,
   webCore: WebCoreConnection | null = null,
 ): Promise<CloudChatSecret[] | null> {
-  // Refused for good, the routes stand in (CAN-6859).
   const connection = webCoreUnlessRefused(webCore);
   try {
     if (connection !== null) {
@@ -75,7 +54,6 @@ export async function listCloudChatSecrets(
         chatId: cloudExternalIdOf(chatId),
       });
       if (reply.ok) return readSecrets(reply.value);
-      // The route's 403 (sign in) and 404 (no chat, or the feature off).
       return answersRoute404(reply.error) ||
         reply.error.code === 'core.chat.secret.signInRequired'
         ? []
@@ -89,7 +67,6 @@ export async function listCloudChatSecrets(
   }
 }
 
-/** Revokes one; true once it is gone (404: it already was). */
 export async function revokeCloudChatSecret(
   chatId: string,
   name: string,

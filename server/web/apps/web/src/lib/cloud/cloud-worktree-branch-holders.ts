@@ -48,7 +48,6 @@ async function listCloudWorktreeBranchHoldersWithClient(
   return holders;
 }
 
-/** Branches held by the oldest live worktree checkout in the root repository. */
 export async function listCloudWorktreeBranchHolders(input: {
   workspaceId: number;
   repositoryExternalId: string;
@@ -56,12 +55,6 @@ export async function listCloudWorktreeBranchHolders(input: {
   return listCloudWorktreeBranchHoldersWithClient(prisma, input);
 }
 
-/**
- * The same live checkout map read through the caller's transaction while it
- * holds the project lock. The lock serializes a create against every other
- * create in the project; archived and purged rows no longer reserve their
- * branch, while pending and failed rows still do.
- */
 export async function listCloudWorktreeBranchHoldersLocked(
   tx: Prisma.TransactionClient,
   input: {

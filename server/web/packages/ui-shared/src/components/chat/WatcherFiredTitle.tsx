@@ -22,31 +22,18 @@ import {
 
 interface WatcherFiredTitleProps {
   watcherFired: ChatWatcherFiredInfo;
-  /**
-   * `block` (the default) is the title line above a bubble's text. `inline`
-   * is the leading label of a one-line queued row: the row's own text size,
-   * truncating, with no line below it.
-   */
   layout?: 'block' | 'inline';
 }
 
-/**
- * Title line rendered above the content of watcher-generated chat messages
- * (both queued and sent), mirroring the `hook_info` "Chat initiated by …"
- * pattern: a small broadcast icon followed by
- * "<kind> watcher has fired".
- */
 export const WatcherFiredTitle = memo(function WatcherFiredTitle({
   watcherFired,
   layout = 'block',
 }: WatcherFiredTitleProps): JSX.Element {
   const inline = layout === 'inline';
   const combinedWatchers = watcherFired.combinedWatchers;
-  // CAN-10217: a Bot trigger event names its source, not a watcher.
   const trigger = combinedWatchers?.length
     ? null
     : parseBotTriggerWatcherKind(watcherFired.kind);
-  // A Bot's check-in on its open work reads as "Check-in", not a watcher.
   const title = combinedWatchers?.length
     ? watcherFired.kind
     : trigger !== null
@@ -70,7 +57,6 @@ export const WatcherFiredTitle = memo(function WatcherFiredTitle({
       }${combinedWatchers?.length ? ' cursor-help' : ''}`}
     >
       <Glyph size="sm" className="shrink-0" />
-      {/* The kind names the watched chat and project: mask it, as titles are. */}
       <span
         className={inline ? `truncate ${REPLAY_MASK_CLASS}` : REPLAY_MASK_CLASS}
       >
@@ -88,10 +74,6 @@ export const WatcherFiredTitle = memo(function WatcherFiredTitle({
   );
 });
 
-/**
- * The details of several watchers delivered together: each one's kind and
- * report, opened from the trigger it wraps on hover or focus.
- */
 export function CombinedWatchersTooltip({
   combinedWatchers,
   children,
@@ -138,14 +120,6 @@ export function CombinedWatchersTooltip({
   );
 }
 
-/**
- * How a bubble shows a fired watcher's message: the visible notice, without
- * any instruction block the message text still carries. Only the host's own
- * marker (`watcherFired`, recorded where the host delivered the watcher)
- * earns the watcher title and the info tint; a block in the text alone could
- * have been typed by anyone, so it only loses the block. Undefined for a
- * message that is neither.
- */
 export interface WatcherFiredPresentation {
   readonly text: string;
   readonly title?: JSX.Element;

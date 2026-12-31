@@ -9,36 +9,16 @@ import {
   readGatewayCostUsdFromCompletion,
 } from '@/lib/llm-proxy/cost-extractor';
 
-/**
- * The AI gateway's speech endpoint for `core.voice.speech.synthesize`. A raw
- * `fetch` like every other gateway call in this app (the `ai` SDK is not a
- * dependency): a 10 s timeout, no redirects and no retry. The desktop's own
- * per-request deadline is 15 s, so the server gives up first and never debits
- * after the desktop has stopped waiting for a reason of its own.
- *
- * The response body is never logged or put in an error: it can echo the text.
- */
-
-/** The path and headers `@ai-sdk/gateway`'s speech model sends. */
 const SPEECH_PATH = '/v4/ai/speech-model';
 const SPEECH_SPEC_VERSION = '4';
-// The gateway answers 400 "Unsupported gateway protocol version" without it.
 const GATEWAY_PROTOCOL_VERSION = '0.0.1';
 const GATEWAY_TIMEOUT_MS = 10_000;
 const MIN_SAMPLE_RATE = 8000;
 const MAX_SAMPLE_RATE = 48_000;
 
-/**
- * The longest audio a request may return: a generous reading of its text
- * (about five times as slow as the model's slowest speed), and never past
- * the 120 s the desktop accepts for one phrase (`MAX_CLOUD_AUDIO_SAMPLES`).
- * Longer audio is refused as `bad_audio` before it is billed, so a gateway
- * fault cannot charge for audio the desktop would discard.
- */
 const AUDIO_BASE_SECONDS = 5;
 const AUDIO_SECONDS_PER_CHARACTER = 0.5;
 const AUDIO_MAX_SECONDS = 120;
-/** Room for a WAV container's chunks and the JSON around the audio. */
 const AUDIO_ENVELOPE_BYTES = 64 * 1024;
 
 function maxAudioSeconds(text: string): number {
@@ -49,12 +29,10 @@ function maxAudioSeconds(text: string): number {
   );
 }
 
-/** PCM16 bytes at the highest accepted sample rate, before the rate is known. */
 function maxAudioBytes(seconds: number): number {
   return Math.ceil(seconds * MAX_SAMPLE_RATE) * 2;
 }
 
-/** The base64 length of `bytes` bytes plus the container's room. */
 function maxEncodedLength(bytes: number): number {
   return Math.ceil((bytes + AUDIO_ENVELOPE_BYTES) / 3) * 4;
 }
@@ -64,12 +42,6 @@ export interface SpeechGatewayConfig {
   readonly apiKey: string;
 }
 
-/**
- * The speech URL and key, or null when either is missing. The URL replaces
- * the trailing `/v1` of the gateway base URL, which keeps any proxy path
- * prefix; a base URL without that suffix leaves speech unavailable rather
- * than guessing.
- */
 export function readSpeechGatewayConfig(): SpeechGatewayConfig | null {
   const apiKey = process.env.AI_GATEWAY_API_KEY?.trim();
   if (!apiKey) return null;
@@ -85,7 +57,6 @@ export type SpeechGatewayFailure =
   | 'malformed'
   | 'bad_audio';
 
-/** A failed gateway call. Carries no response body and no request text. */
 export class SpeechGatewayError extends Error {
   readonly failure: SpeechGatewayFailure;
   readonly status: number | undefined;
@@ -110,10 +81,8 @@ export interface SpeechGatewayRequest {
 }
 
 export interface SpeechGatewayAudio {
-  /** Little-endian signed 16-bit mono PCM. */
   readonly pcm16: Buffer;
   readonly sampleRate: number;
-  /** The gateway's cost in USD, when the response reports one. */
   readonly costUsd: number | undefined;
   readonly generationId: string | undefined;
 }
@@ -137,10 +106,6 @@ function readGenerationId(
   return candidates.find(isGatewayGenerationId);
 }
 
-/**
- * PCM16 mono from a WAV container, or null when `bytes` is not a WAV file.
- * Throws `bad_audio` for a WAV that is not 16-bit mono PCM.
- */
 function pcmFromWav(
   bytes: Buffer,
 ): { pcm16: Buffer; sampleRate: number } | null {
@@ -166,7 +131,6 @@ function pcmFromWav(
       sampleRate = bytes.readUInt32LE(body + 4);
     } else if (id === 'data') {
       if (sampleRate === undefined) break;
-      // A streamed WAV may carry a placeholder size; take what is there.
       const end = Math.min(bytes.length, body + size);
       return { pcm16: bytes.subarray(body, end), sampleRate };
     }
@@ -180,7 +144,6 @@ function decodeAudio(
   model: CloudSpeechModel,
   maxSeconds: number,
 ): { pcm16: Buffer; sampleRate: number } {
-  // Checked before decoding, so oversize audio is never copied out in full.
   if (base64.length > maxEncodedLength(maxAudioBytes(maxSeconds)))
     throw new SpeechGatewayError('bad_audio');
   const bytes = Buffer.from(base64, 'base64');
@@ -233,14 +196,10 @@ export async function synthesizeWithGateway(
     );
   }
   if (!response.ok) {
-    // Drain without reading the body into anything that could be logged.
     await response.body?.cancel().catch(() => undefined);
     throw new SpeechGatewayError('http', response.status);
   }
   const maxSeconds = maxAudioSeconds(request.text);
-  // Only a declared length can be checked before reading. A compressed
-  // length is smaller, so this stays lenient; a chunked body relies on the
-  // checks after decoding and the request timeout.
   const declaredLength = Number(response.headers.get('content-length'));
   if (
     Number.isFinite(declaredLength) &&

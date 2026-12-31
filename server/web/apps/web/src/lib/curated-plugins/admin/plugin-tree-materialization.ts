@@ -23,10 +23,6 @@ import { PluginCatalogAdminServiceError } from './errors';
 export const CORE_CAPABILITY_BLOB_MAX_BYTES = 4 * 1024 * 1024;
 const SKILL_DOCUMENT_PATH = 'SKILL.md';
 export const CURATED_PLUGIN_TREE_MAX_FILES = 512;
-/**
- * Admin writes must not accept a plugin tree pair that can never fit in the
- * producer's aggregate materialized-tree budget, even when selected alone.
- */
 export const CURATED_PLUGIN_MAX_MATERIALIZED_BYTES =
   MAX_CAPABILITY_BUNDLE_MATERIALIZED_TREE_BYTES;
 
@@ -170,7 +166,6 @@ export interface CuratedPluginTreeArtifacts {
   claudeTree: { entries: CapabilityBundleFileTreeEntry[] };
   codexTree: { entries: CapabilityBundleFileTreeEntry[] };
   memberInventory: PluginMemberInventory;
-  /** Namespaced source/projection paths, retained for deterministic tests. */
   files: ReadonlyMap<string, Buffer>;
   blobs: readonly CapabilityBlobWrite[];
 }
@@ -181,7 +176,6 @@ export interface PluginTreeArtifactInput {
   manifest: ClaudePluginManifest | null;
   rawManifest?: Readonly<Record<string, unknown>>;
   files: ReadonlyMap<string, PluginFileContent>;
-  /** Optional richer source used only for inventory, never for projection. */
   inventoryManifest?: ClaudePluginManifest | null;
   inventoryFiles?: ReadonlyMap<string, PluginFileContent>;
   qualifiedReferenceMap?: ReadonlyMap<string, string>;
@@ -265,7 +259,6 @@ async function loadCuratedPluginProjectionCatalogStateRead(
   return state;
 }
 
-/** One constant-size snapshot used to fence request-time artifact reads. */
 export async function loadCuratedPluginProjectionCatalogSnapshot(
   db: Prisma.TransactionClient | typeof prisma,
 ): Promise<CuratedPluginProjectionCatalogSnapshot> {
@@ -276,7 +269,6 @@ export async function loadCuratedPluginProjectionCatalogSnapshot(
   };
 }
 
-/** Terminal O(1) fence after selected plugin rows and blobs have been read. */
 export async function isCuratedPluginProjectionCatalogGenerationCurrent(
   db: Prisma.TransactionClient | typeof prisma,
   expectedGeneration: bigint,
@@ -285,14 +277,12 @@ export async function isCuratedPluginProjectionCatalogGenerationCurrent(
   return state.is_current && state.catalog_generation === expectedGeneration;
 }
 
-/** One bounded row read used by request-time artifact validation. */
 export async function loadCuratedPluginProjectionCatalogHash(
   db: Prisma.TransactionClient | typeof prisma,
 ): Promise<string | null> {
   return (await loadCuratedPluginProjectionCatalogSnapshot(db)).catalogHash;
 }
 
-/** Captures the non-blocking invalidation generation before catalog reads. */
 export async function loadCuratedPluginProjectionCatalogGeneration(
   db: Prisma.TransactionClient | typeof prisma,
 ): Promise<bigint> {
@@ -300,11 +290,6 @@ export async function loadCuratedPluginProjectionCatalogGeneration(
     .catalogGeneration;
 }
 
-/**
- * Captures the committed invalidation frontier and MVCC snapshot before a
- * catalog refresh reads any projection inputs. The final publication rejects
- * every committed old-writer event that was not visible here.
- */
 export async function loadCuratedPluginProjectionCatalogRefreshFence(
   db: Prisma.TransactionClient | typeof prisma,
 ): Promise<CuratedPluginProjectionCatalogRefreshFence> {
@@ -338,10 +323,6 @@ export async function loadCuratedPluginProjectionCatalogRefreshFence(
   };
 }
 
-/**
- * Publishes the catalog hash only after the caller has refreshed every
- * runtime-visible projection in the same transaction.
- */
 export async function saveCuratedPluginProjectionCatalogHash(
   db: Prisma.TransactionClient | typeof prisma,
   catalogHash: string,
@@ -544,12 +525,6 @@ function renderJson(value: unknown): string {
   return `${JSON.stringify(value, null, 2)}\n`;
 }
 
-/**
- * Cloud-curated plugins contain linked skills only, so their selection-wide
- * Claude-to-Codex reference map is stable from plugin and skill keys alone.
- * Building it across the active catalog converts references such as
- * `/beta:main` while each plugin tree is still materialized independently.
- */
 export function curatedPluginQualifiedReferenceMap(
   plugins: readonly CuratedPluginQualifiedReferenceSource[],
 ): Map<string, string> {
@@ -629,7 +604,6 @@ function effectiveDeclaredFileSize(
   return size;
 }
 
-/** Reject impossible trees using metadata only, before any file body query. */
 function assertCuratedPluginTreePreflight(
   plugin: CuratedPluginTreePreflight,
 ): void {
@@ -651,12 +625,9 @@ function assertCuratedPluginTreePreflight(
     }
   }
   assertTreeFileCountValue(plugin.key, 'Claude', fileCount);
-  // The source tree is part of the aggregate pair, so exceeding the aggregate
-  // ceiling here is sufficient to reject without hydrating any bodies.
   assertAggregateBytes(`curated plugin "${plugin.key}"`, sourceBytes);
 }
 
-/** Pure, deterministic tree assembly used by admin writes and the backfill. */
 export function buildCuratedPluginTreeArtifacts(
   plugin: CuratedPluginTreeSource,
   qualifiedReferenceMap?: ReadonlyMap<string, string>,
@@ -687,7 +658,6 @@ export function buildCuratedPluginTreeArtifacts(
   });
 }
 
-/** Shared capped projection/blob assembly for curated and marketplace trees. */
 export function buildPluginTreeArtifacts(
   input: PluginTreeArtifactInput,
 ): CuratedPluginTreeArtifacts {
@@ -696,7 +666,6 @@ export function buildPluginTreeArtifacts(
     input.projectionCatalogHash ?? curatedPluginProjectionCatalogHash([]);
   assertTreeFileCount(subject, 'Claude', input.files);
   const claudeBytes = treeByteLength(input.files);
-  // Reject an oversized source tree before projection or Buffer construction.
   assertAggregateBytes(subject, claudeBytes);
 
   const sourceMemberInventory = buildPluginMemberInventory({
@@ -796,7 +765,6 @@ function inputJson(value: unknown): Prisma.InputJsonValue {
   return JSON.parse(JSON.stringify(value));
 }
 
-/** Prisma adapter kept here so assembly stays independently unit-testable. */
 export function curatedPluginTreeStore(
   db: Prisma.TransactionClient | typeof prisma,
   qualifiedReferenceCatalog?: CuratedPluginQualifiedReferenceCatalog,
@@ -843,9 +811,6 @@ export function curatedPluginTreeStore(
         skipDuplicates: true,
       });
       const result = await db.curatedPlugin.updateMany({
-        // PostgreSQL rechecks this predicate after waiting on a concurrent
-        // writer. A backfill that read an older plugin revision therefore
-        // cannot attach its stale manifests to the newer content hash.
         where: {
           id: pluginId,
           contentHash: artifacts.sourceContentHash,
@@ -881,7 +846,6 @@ export async function materializeCuratedPluginTreesInDb(
   pluginId: number,
   qualifiedReferenceCatalog?: CuratedPluginQualifiedReferenceCatalog,
 ): Promise<CuratedPluginTreeArtifacts | null> {
-  // This transaction also collects orphans, so avoid a shared-to-exclusive lock upgrade.
   await lockCapabilityBlobReferences(db, 'exclusive');
   return materializeCuratedPluginTrees(
     curatedPluginTreeStore(db, qualifiedReferenceCatalog),

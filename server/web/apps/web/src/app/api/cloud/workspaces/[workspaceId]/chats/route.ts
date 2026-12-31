@@ -30,9 +30,6 @@ export const POST = cloudRoute(
       if (!auth.ok) return auth.response;
       const { workspaceId } = await context.params;
 
-      // Every field is optional, so an absent body is fine — but a body that was
-      // sent and did not parse is rejected rather than silently provisioning a
-      // chat (and its Core session) from fields that never arrived.
       const parsed = await readJsonObjectBody(request);
       if (!parsed.ok) return parsed.response;
       const createRequest = parseCloudChatCreateRequest(parsed.body);

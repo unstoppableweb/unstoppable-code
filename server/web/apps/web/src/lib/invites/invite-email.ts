@@ -31,13 +31,6 @@ export interface SendInviteEmailInput extends InviteEmailContentInput {
   request: NextRequest;
 }
 
-/**
- * Every name-shaped field on the invite contract is capped at
- * `MAX_RECIPIENT_NAME_LENGTH`, while the team service accepts organization and
- * sub-team names up to 256 characters. An unbounded value fails the payload
- * parse inside the sender, which swallows it as `invalid_event` — the whole
- * email disappears while the admin UI should report it as not queued.
- */
 function boundedName(name: string | null): string | null {
   const trimmed = name?.trim();
   if (!trimmed) return null;
@@ -81,14 +74,12 @@ async function sendInviteEmailAtOrigin(
   return emailQueued;
 }
 
-/** Resolve and retain only trusted request origins. */
 export function resolveInviteEmailDeliveryOrigin(
   request: NextRequest,
 ): string | null {
   return resolveTrustedOrigin(getRequestOriginFromHeaders(request).origin);
 }
 
-/** Publish a generic invite email on the validated origin used by the inviter. */
 export async function sendInviteEmail(
   input: SendInviteEmailInput,
 ): Promise<boolean> {
@@ -98,7 +89,6 @@ export async function sendInviteEmail(
   );
 }
 
-/** Publish deferred delivery on the validated origin persisted with the invite. */
 export async function sendInviteEmailFromOrigin(
   input: InviteEmailContentInput,
   origin: string,

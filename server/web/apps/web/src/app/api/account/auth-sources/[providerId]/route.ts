@@ -37,7 +37,6 @@ export const DELETE = accountRoute(
       userId: authResult.user.id,
       providerId,
       accountId: await readAccountId(request),
-      // The same helper as the GET route, so `canUnlink` and this answer agree.
       emailPasswordAuthEnabled: await isEmailPasswordAuthEnabledForBrowserUser(
         authResult.user,
       ),

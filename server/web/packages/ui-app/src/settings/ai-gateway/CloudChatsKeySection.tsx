@@ -37,7 +37,6 @@ import { AI_GATEWAY_ERROR_SCOPE } from './ai-gateway-copy';
 export type CloudKeyStatus =
   SettingsOperationResult<'organization.settings.ai-gateway.cloud-key.read'>['status'];
 
-// One line per stored state; `stale_url` is a key saved for an older address.
 const STATUS_COPY: Record<CloudKeyStatus, string> = {
   none: 'Add your key so cloud chats can use this gateway.',
   saved: 'Key saved for cloud chats.',
@@ -46,7 +45,6 @@ const STATUS_COPY: Record<CloudKeyStatus, string> = {
     'The gateway address changed since you saved your key. Save it again.',
 };
 
-// An address that isn't public HTTPS fails the server's probe as unreachable.
 const SAVE_ERRORS: readonly KnownSettingsError[] = [
   {
     serverCode: 'key_rejected',
@@ -70,7 +68,6 @@ const SAVE_ERRORS: readonly KnownSettingsError[] = [
   },
 ];
 
-/** Codes after which the status on screen may be out of date. */
 const REFRESH_CODES: ReadonlySet<string | undefined> = new Set([
   'gateway_changed',
   'key_changed',
@@ -82,12 +79,6 @@ function gatewayChanged(expected?: string, actual?: string | null): boolean {
   return expected !== undefined && actual !== undefined && expected !== actual;
 }
 
-/**
- * The member's cloud chats key state for this organization's gateway, whether
- * or not the gateway is on: `off` while cloud keys are off (the key routes
- * answer 404), `null` until the read answers or when it fails for another
- * reason. The setter takes a status the key section just saved or removed.
- */
 export function useCloudChatsKeyState(
   organizationId: string | undefined,
   sectionVisible: boolean,
@@ -147,30 +138,15 @@ export function useCloudChatsKeyState(
   return [state?.scope === scope ? state.status : null, report];
 }
 
-/**
- * The member's own key for cloud chats, saved on the server for this
- * organization's gateway (Personal included). Cloud chats can't reach a
- * device's secure storage, so this is separate from any desktop key. The
- * routes answer 404 while cloud keys are off, and the section then renders
- * nothing. It needs only the organization id and a settings host, so it can
- * also mount outside the settings page, such as in a dialog.
- */
 interface CloudChatsKeyProps {
   readonly personal: boolean;
   readonly organizationId: string;
   readonly gatewayName?: string;
-  /** Re-reads the status when the gateway address changes. */
   readonly baseUrl?: string;
-  /**
-   * The default gateway's id in the owner's list (CAN-10012), so a key saves
-   * only for it, even beside another gateway at the same URL.
-   */
   readonly gatewayId?: string;
-  /** Re-reads the status after a key is saved elsewhere on the page. */
   readonly revision?: number;
   readonly onInvalidate: () => void;
   readonly onGatewayChanged?: () => void;
-  /** Told every status the section settles on, read or written. */
   readonly onStatusChange?: (status: CloudChatsKeyState | null) => void;
 }
 
@@ -214,8 +190,6 @@ function CloudChatsKeyForm({
   const saved = status === 'saved' && !replacing;
   const [reads, setReads] = useState(0);
   const busyRef = useRef(false);
-  // Bumped by every save or removal, so a read that started earlier can't
-  // replace the status the mutation returned.
   const readGenerationRef = useRef(0);
   const reportRef = useRef<CloudChatsKeyProps['onStatusChange'] | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -302,7 +276,6 @@ function CloudChatsKeyForm({
     readGenerationRef.current += 1;
     setBusy(action);
     setError(null);
-    // The banner shows this action's outcome, not an older failed re-read.
     setLoadError(null);
     try {
       const result = await call();
@@ -357,7 +330,6 @@ function CloudChatsKeyForm({
         <Heading level={2} variant="section">
           Cloud chats
         </Heading>
-        {/* Your provider bills the model; the cloud machine is still ours. */}
         <p
           className={SETTINGS_CARD_SUBTITLE_CLASS}
           data-testid="ai-gateway-cloud-key-credits"
@@ -440,8 +412,6 @@ function CloudChatsKeyForm({
                   aria-label="API key for cloud chats"
                   autoComplete="off"
                   value={key}
-                  // Read-only, not disabled: disabling the focused field drops
-                  // focus to the page when Enter saves.
                   readOnly={busy !== null}
                   data-testid="ai-gateway-cloud-key-input"
                   onChange={(event) => setKey(event.target.value)}

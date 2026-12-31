@@ -17,7 +17,6 @@ export function parseAccountMcpNavigation(
   const keys = params.getAll('mcpServer');
   const configs = params.getAll('mcpConfig');
   if (!keys.length && !configs.length) return { kind: 'none' };
-  // Query values are already decoded. Never decode twice or treat a partial target as a default.
   const valid = (value: string | undefined): value is string =>
     value !== undefined &&
     value.trim().length > 0 &&
@@ -33,7 +32,6 @@ export function parseAccountMcpNavigation(
   return { kind: 'target', serverKey: keys[0], configId: configs[0] };
 }
 
-/** Resolve only an authorized exact configuration; an absent custom connection is stale. */
 export function resolveAccountMcpNavigation(
   target: Extract<AccountMcpNavigationRequest, { kind: 'target' }>,
   connections: readonly AccountMcpConnection[],

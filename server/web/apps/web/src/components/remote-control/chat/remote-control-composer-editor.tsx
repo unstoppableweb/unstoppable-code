@@ -24,19 +24,11 @@ import type {
   RemoteControlSlateEditorHandle,
   RemoteControlSlateEditorProps,
 } from './remote-control-slate-editor';
-// The shared editor's own classes, so the island has the editor's geometry.
-// The editor barrel is already in this bundle (`usePendingSlashCommand`).
 import {
   COMPOSER_DENSITY_CLASS_NAMES,
   type ComposerDensity,
 } from '@canopy/ui-rich/editor';
 
-// DESIGN.md exception to "Text fields use the shared TextInput, TextArea, and
-// Select": the composer stand-in is a raw textarea. It is not a field; it
-// stands in for the composer editor until the editor chunk loads, inside the
-// composer box that already draws the edge and focus. The shared TextArea's
-// own `shadow-field` edge and focus halo would draw a second field inside it,
-// and its padding would shift the text when the editor replaces it.
 const ISLAND_TEXTAREA_CLASS_NAME =
   'block w-full resize-none border-0 p-0 placeholder:fg-tertiary';
 
@@ -50,26 +42,13 @@ interface ComposerIsland {
   readonly initialText: string | undefined;
   readonly disabled: boolean;
   readonly onTextChange: (text: string) => void;
-  /** Records whether the island owned focus when the editor replaced it. */
   readonly reportFocusAtHandoff: (focused: boolean) => void;
-  /** Enter was pressed in the island; the editor sends once it attaches. */
   readonly requestSubmit: () => void;
-  /**
-   * Text the host put into the draft itself (cleared it on send, or restored
-   * it after a failed send). The field takes it on each new revision.
-   */
   readonly hostSync: { readonly revision: number; readonly text: string };
 }
 
 const ComposerIslandContext = createContext<ComposerIsland | null>(null);
 
-/**
- * Whether the composer should hold focus after replacing the server field.
- * Hydration can client-render the boundary around the composer, deleting the
- * field while it has focus; the capture then records a blur and focus falls to
- * the body, so later keys go nowhere. Nothing focused after an interaction
- * means that, not a user who moved on.
- */
 function shouldTakeFocusAtHandoff(
   captured: ComposerIslandCapture,
   doc: Document,
@@ -79,13 +58,6 @@ function shouldTakeFocusAtHandoff(
   return active === null || active === doc.body;
 }
 
-/**
- * What the composer shows until the Slate editor's chunk has arrived: a plain
- * textarea with the editor's own geometry and placeholder, so nothing on
- * screen changes when the editor replaces it. It is a real input, so anything
- * typed (including before hydration, from the server-rendered HTML) is handed
- * to the editor as its initial text, and focus moves with it.
- */
 function ComposerEditorIsland(): JSX.Element {
   const island = useContext(ComposerIslandContext);
   const densityClasses =
@@ -103,19 +75,11 @@ function ComposerEditorIsland(): JSX.Element {
 
   useLayoutEffect(() => {
     const textarea = textareaRef.current;
-    // On a send handoff the capture script showed the sent message in the
-    // server-rendered field and held typing there. That hold ends here, always.
-    // Should this be that very field, its text goes back to the host's seed:
-    // the host restores the message itself, and must be what the field shows.
     const handoffField = releaseComposerIslandHandoff();
     if (textarea && handoffField === textarea) {
       textarea.defaultValue = initialText;
       textarea.value = initialText;
     }
-    // Hydration resets the server-rendered field to the value it was rendered
-    // with, wiping anything typed before the page hydrated. The root layout's
-    // capture script recorded it; put it back (with focus) before the first
-    // paint, then hand it to the composer.
     const captured = takeComposerIslandCapture();
     if (textarea && captured !== null) {
       if (captured.text !== '' && textarea.value !== captured.text) {
@@ -136,15 +100,11 @@ function ComposerEditorIsland(): JSX.Element {
       onTextChange?.(textarea.value);
     }
     return (): void => {
-      // Runs before React removes the textarea, while focus is still on it.
       reportFocusAtHandoff?.(
         textarea !== null && textarea.ownerDocument.activeElement === textarea,
       );
-      // What this field recorded is handed off with it; a later stand-in
-      // must not restore it.
       takeComposerIslandCapture();
     };
-    // Mount-time only: `initialText` is a seed, like the editor's.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -162,21 +122,14 @@ function ComposerEditorIsland(): JSX.Element {
     },
     [onTextChange],
   );
-  // The editor sends on Enter (fine pointers only, like the editor). The
-  // island cannot send, so it records the request and the editor sends what
-  // was typed once it attaches; a plain Enter never becomes a newline the user
-  // did not mean to type. Shift+Enter still inserts one.
   const requestSubmit = island?.requestSubmit;
   const islandDisabled = island?.disabled ?? false;
   const handleKeyDown = useCallback(
     (event: KeyboardEvent<HTMLTextAreaElement>): void => {
       if (event.key !== 'Enter' || event.shiftKey || event.metaKey) return;
-      // An input method confirms its candidate with Enter; that Enter is
-      // the input method's, not a send. Safari reports it as keyCode 229.
       if (event.nativeEvent.isComposing || event.keyCode === 229) return;
       if (window.matchMedia?.('(pointer: coarse)').matches) return;
       event.preventDefault();
-      // A disabled composer cannot send, so it records nothing either.
       if (islandDisabled) return;
       if (event.currentTarget.value.trim().length > 0) requestSubmit?.();
     },
@@ -204,9 +157,6 @@ function ComposerEditorIsland(): JSX.Element {
   );
 }
 
-// Slate has no SSR support, so the editor is code-split and client-only; the
-// island above stands in for it (also in the server HTML) until it arrives.
-// `preloadRemoteControlSlateEditor` fetches the same chunk ahead of the composer.
 const RemoteControlSlateEditor = dynamic(
   () =>
     import('./remote-control-slate-editor').then((mod) => ({
@@ -215,13 +165,6 @@ const RemoteControlSlateEditor = dynamic(
   { ssr: false, loading: ComposerEditorIsland },
 );
 
-/**
- * An Enter still waiting for the editor when its composer unmounted. A host
- * that remounts the composer in place (New Task re-keys it when the provisioned
- * workspace arrives) mounts the replacement in the same commit, which claims
- * it; anything unclaimed by the end of that task is dropped, so a composer
- * mounted later never inherits a stale send.
- */
 let unclaimedSubmit: { readonly text: string } | null = null;
 
 function assignRef<T>(ref: ForwardedRef<T>, value: T | null): void {
@@ -230,11 +173,6 @@ function assignRef<T>(ref: ForwardedRef<T>, value: T | null): void {
 }
 
 interface RemoteControlComposerEditorProps extends RemoteControlSlateEditorProps {
-  /**
-   * The host's live draft. The island cannot be reset through the editor
-   * handle (there is none yet), so a host that sends from its own state and
-   * clears the draft must say so here, or the sent text would seed the editor.
-   */
   readonly draftText?: string;
 }
 
@@ -251,12 +189,8 @@ function RemoteControlComposerEditorInner(
     initialFileReferences,
     onSubmit,
   } = props;
-  // `null` until something is typed into the island; then that text seeds the
-  // editor instead of the host's (which the island itself started from).
   const [islandText, setIslandText] = useState<string | null>(null);
   const focusedAtHandoff = useRef(false);
-  // The host-sync revision an Enter in the island was pressed at; any host
-  // change to the draft since (a send, a restore) makes it stale.
   const submitRequestedAt = useRef<number | null>(null);
   const submitRequestedText = useRef('');
   const editorHandle = useRef<RemoteControlSlateEditorHandle | null>(null);
@@ -265,9 +199,6 @@ function RemoteControlComposerEditorInner(
   useLayoutEffect(() => {
     latestOnSubmit.current = onSubmit;
   }, [onSubmit]);
-  // A draft owner (New Task) takes text and references together and passes
-  // no text setter. The island holds no pills, so the references are the ones
-  // the editor will start from.
   const handleIslandText = useCallback(
     (text: string): void => {
       setIslandText(text);
@@ -279,7 +210,6 @@ function RemoteControlComposerEditorInner(
     },
     [initialFileReferences, onDraftChange, onTextChange],
   );
-  // Read by `attach`, which stays stable so the editor ref is not re-attached.
   const latestIslandSeed = useRef({
     refs: initialFileReferences ?? [],
     report: handleIslandText,
@@ -293,16 +223,7 @@ function RemoteControlComposerEditorInner(
   const reportFocusAtHandoff = useCallback((focused: boolean): void => {
     focusedAtHandoff.current = focused;
   }, []);
-  // The island only reports what is typed into it; drafts the host changes
-  // itself flow back here, adjusted during render. A clear means the host sent
-  // the draft. A restore after that clear means the send failed; it only fills
-  // an island the user has not typed into since.
   const [hostSync, setHostSync] = useState({ revision: 0, text: '' });
-  // Until something is typed into it, the island shows the host's seed: the
-  // text the editor will start from. A seed set after the island mounted (New
-  // Task restores a guest's sent message from storage on the client) is put
-  // in here too, because a field whose value has been written, as the server
-  // stand-in's has, no longer follows `defaultValue`.
   const [seededText, setSeededText] = useState(initialText ?? '');
   if (islandText === null && (initialText ?? '') !== seededText) {
     setSeededText(initialText ?? '');
@@ -328,15 +249,12 @@ function RemoteControlComposerEditorInner(
   useLayoutEffect(() => {
     currentText.current = islandText ?? initialText ?? '';
   }, [islandText, initialText]);
-  // Sends an Enter waiting for the editor once both exist: the editor attaches
-  // either before or after a handed-over Enter is taken, so both call this.
   const sendWaitingSubmit = useCallback((): void => {
     const handle = editorHandle.current;
     const requestedAt = submitRequestedAt.current;
     if (handle === null || requestedAt === null) return;
     submitRequestedAt.current = null;
     if (requestedAt !== hostSyncRevision.current) return;
-    // After the commit that mounted the editor, as its own Enter would.
     queueMicrotask((): void => {
       const payload = handle.serialize();
       if (payload.text.trim().length > 0) {
@@ -344,9 +262,6 @@ function RemoteControlComposerEditorInner(
       }
     });
   }, []);
-  // Hand an Enter waiting for the editor to an in-place replacement, and take
-  // one handed over by the composer this one replaces, if the draft is the
-  // one it was pressed on.
   useLayoutEffect(() => {
     const handed = unclaimedSubmit;
     unclaimedSubmit = null;
@@ -365,7 +280,6 @@ function RemoteControlComposerEditorInner(
       });
     };
   }, [sendWaitingSubmit]);
-  // Disabling the composer withdraws an Enter still waiting for the editor.
   useLayoutEffect(() => {
     if (disabled) submitRequestedAt.current = null;
   }, [disabled]);
@@ -401,10 +315,6 @@ function RemoteControlComposerEditorInner(
     (handle: RemoteControlSlateEditorHandle | null): void => {
       assignRef(ref, handle);
       editorHandle.current = handle;
-      // An editor whose chunk was already loaded replaces the server-rendered
-      // stand-in directly, so no stand-in mounted to restore what was typed
-      // into it before hydration (the stand-in's removal takes the capture,
-      // so this only finds one when it never mounted).
       const captured = handle ? takeComposerIslandCapture() : null;
       if (handle && captured !== null) {
         if (captured.text !== '' && captured.text !== currentText.current) {
@@ -434,10 +344,6 @@ function RemoteControlComposerEditorInner(
   );
 }
 
-/**
- * The web composer's editor with its island fallback (see
- * `ComposerEditorIsland`). Same props and handle as `RemoteControlSlateEditor`.
- */
 export const RemoteControlComposerEditor = forwardRef<
   RemoteControlSlateEditorHandle,
   RemoteControlComposerEditorProps

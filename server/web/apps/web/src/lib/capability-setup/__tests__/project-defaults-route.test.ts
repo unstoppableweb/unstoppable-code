@@ -1,14 +1,3 @@
-/**
- * The browser's Project defaults and organization recommended connectors routes
- * (CAN-6237):
- * GET and PUT /api/v1/settings/organization/[orgId]/project-defaults run the
- * organization defaults service under the same keyed write as
- * core.catalog.organizationDefaults.update, and
- * GET /api/v1/settings/organization/[orgId]/recommended-connectors plus
- * POST /api/v1/settings/organization/[orgId]/recommended-connectors/projects
- * run over the same service and keyed write as
- * core.catalog.recommendedConnectors.organization.list and .projects.update.
- */
 jest.mock('server-only', () => ({}));
 jest.mock('@/lib/feature-flags/context', () => ({
   buildBrowserUserFeatureFlagContext: async () => ({
@@ -122,6 +111,7 @@ function memoryStore(): CapabilitySetupStore &
     items: unknown;
     connectorItems: unknown;
     recommendedConnectorItems: unknown;
+    issueTracker?: unknown;
     revision: number;
   } = {
     items: [],
@@ -178,6 +168,10 @@ function memoryStore(): CapabilitySetupStore &
         items: JSON.parse(JSON.stringify(written.items)),
         connectorItems: JSON.parse(JSON.stringify(written.connectorItems)),
         recommendedConnectorItems: written.recommendedConnectorItems,
+        issueTracker:
+          written.issueTracker === undefined
+            ? defaults.issueTracker
+            : written.issueTracker,
         revision: expected + 1,
       };
       return { ok: true, revision: defaults.revision };
@@ -324,6 +318,35 @@ test('signed out is 401', async () => {
   expect((await get()).status).toBe(401);
 });
 
+test('an admin saves the issue tracker default; a member is refused and still reads it (CAN-11066)', async () => {
+  const issueTracker = { providerId: 'acme-tracker', site: 'one.acme.example' };
+  mockUser.current = as(10);
+  const saved = await put({
+    expectedRevision: 0,
+    items: [],
+    issueTracker,
+    idempotencyKey: 'tracker-admin',
+  });
+  expect(saved.status).toBe(200);
+  expect(await saved.json()).toMatchObject({ revision: 1, issueTracker });
+  mockUser.current = as(11);
+  expect(
+    (
+      await put({
+        expectedRevision: 1,
+        items: [],
+        issueTracker: null,
+        idempotencyKey: 'tracker-member',
+      })
+    ).status,
+  ).toBe(403);
+  expect(await (await get()).json()).toMatchObject({
+    revision: 1,
+    canEdit: false,
+    issueTracker,
+  });
+});
+
 test('a member reads with canEdit false and cannot save', async () => {
   mockUser.current = as(11);
   const read = await get();
@@ -361,8 +384,6 @@ test('an admin saves under the web core keyed write; a stale revision is 409 rev
     principal: 'user:ext-10',
     name: 'core.catalog.organizationDefaults.update',
     key: 'k1',
-    // A save without recommendations keeps the plain params as its digest,
-    // so a key committed before them still replays.
     params: {
       organizationId: ORG.externalId,
       expectedRevision: 0,
@@ -653,7 +674,6 @@ test('organization recommended connectors POST validates trusted Origin and GET 
     else process.env.BETTER_AUTH_URL = previousAuthUrl;
   }
 
-  // Filtered GET returns nextProjectsCursor and rejects invalid cursor combos.
   const filtered = await getOrgRecommended(
     '?serverKey=linear&projectsCursor=0',
   );
@@ -671,7 +691,6 @@ test('organization recommended connectors POST validates trusted Origin and GET 
     (await getOrgRecommended('?serverKey=linear&projectsCursor=bad')).status,
   ).toBe(400);
 
-  // removeEverywhere refuses when an active recommending project is omitted or everyProject is true.
   const staleRemove = await postOrgRecommendedProjects({
     serverKey: 'linear',
     everyProject: false,
@@ -697,7 +716,6 @@ test('organization recommended connectors POST validates trusted Origin and GET 
     ).status,
   ).toBe(400);
 
-  // Server-issued fingerprints work over the route and reject stale values with 409 changed.
   const listedBody = (await (
     await getOrgRecommended('?serverKey=linear')
   ).json()) as {
@@ -730,7 +748,6 @@ test('organization recommended connectors POST validates trusted Origin and GET 
   expect(removedByFingerprint.status).toBe(200);
   expect(await removedByFingerprint.json()).toEqual({ item: null });
 
-  // Bulk applyEveryVisibleProject and overview query/cursor work over the route.
   const bulkEvery = await postOrgRecommendedProjects({
     serverKey: 'linear',
     everyProject: true,

@@ -16,24 +16,14 @@ function envSwitchEnabled(raw: string | undefined): boolean {
   );
 }
 
-/** On unless `LLM_PROXY_SAFETY_IDENTIFIER_ENABLED` is false. */
 function isSafetyIdentifierInjectionEnabled(): boolean {
   return envSwitchEnabled(process.env.LLM_PROXY_SAFETY_IDENTIFIER_ENABLED);
 }
 
-/** On unless `LLM_PROXY_CODEX_OPENAI_ONLY_ENABLED` is false. */
 function isCodexOpenAiOnlyEnabled(): boolean {
   return envSwitchEnabled(process.env.LLM_PROXY_CODEX_OPENAI_ONLY_ENABLED);
 }
 
-/**
- * OpenAI blocks abusive end users by safety identifier, and blocks the whole
- * account when none is sent. The value is per user, never per organization,
- * so one member's block cannot reach the rest of their organization. It is a
- * hash of the user's random external id: stable across a session's parent and
- * child requests, opaque to the provider, and 64 hex characters, which is the
- * Gateway's and OpenAI's limit.
- */
 export function openAiSafetyIdentifier(userExternalId: string): string {
   return createHash('sha256')
     .update(`${SAFETY_IDENTIFIER_NAMESPACE}${userExternalId}`)
@@ -41,9 +31,7 @@ export function openAiSafetyIdentifier(userExternalId: string): string {
 }
 
 export interface OpenAiRoutingEdits {
-  /** Added as top-level `safety_identifier` unless the caller sent one. */
   safetyIdentifier: string | null;
-  /** Merge `providerOptions.gateway.only: ['openai']`. */
   openAiOnly: boolean;
 }
 
@@ -56,7 +44,6 @@ function headerIsSet(value: string | null): boolean {
   return normalized === '1' || normalized === 'true';
 }
 
-/** The body edits an `openai/*` Responses request gets, or null for none. */
 export function planOpenAiRoutingEdits(options: {
   request: Request;
   wireApi: GatewayWireApi;
@@ -69,9 +56,6 @@ export function planOpenAiRoutingEdits(options: {
     options.userExternalId && isSafetyIdentifierInjectionEnabled()
       ? openAiSafetyIdentifier(options.userExternalId)
       : null;
-  // A Gateway fallback to another provider would drop the encrypted task a
-  // Codex v2 child receives, starting it empty; restricting the request to
-  // OpenAI turns that into a visible error instead.
   const openAiOnly =
     isCodexOpenAiOnlyEnabled() &&
     headerIsSet(
@@ -85,7 +69,6 @@ export function planOpenAiRoutingEdits(options: {
 export interface OpenAiRoutingReport {
   safetyIdentifier: 'injected' | 'caller' | 'skipped' | 'off';
   openAiOnly: 'applied' | 'skipped' | 'off';
-  /** Why an edit was skipped, when one was. */
   skipReason?:
     | 'not-an-object'
     | 'provider-options-unreadable'
@@ -237,7 +220,6 @@ class OpenAiRoutingBodyEditor {
     );
   }
 
-  /** Jumps over string content, which is nearly all of a body's bytes. */
   private skipStringContent(cursor: ChunkCursor, index: number): number {
     if (!this.inString || this.escaped || this.readingKey()) return index;
     const end = cursor.chunk.byteLength;
@@ -452,16 +434,6 @@ class OpenAiRoutingBodyEditor {
   }
 }
 
-/**
- * Applies {@link OpenAiRoutingEdits} to a streamed JSON request body without
- * buffering it. Only the top-level object's structure is tracked, byte by
- * byte: JSON's structural characters are ASCII and never occur inside a UTF-8
- * multi-byte sequence. Bytes are forwarded as they arrive, except a top-level
- * `providerOptions` value, which is held back until it ends so it can be
- * merged. New members are written just before the closing brace, once the
- * whole body has shown whether the caller already set them. A body that is
- * not a JSON object passes through unchanged.
- */
 export function createOpenAiRoutingBodyEditor(
   edits: OpenAiRoutingEdits,
   onComplete: (report: OpenAiRoutingReport) => void,

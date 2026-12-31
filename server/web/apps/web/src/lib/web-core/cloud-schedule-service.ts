@@ -1,10 +1,3 @@
-// ---------------------------------------------------------------------------
-// The production cloud schedules (CAN-6914, plan CP-46): the Prisma store,
-// the schedule's person's session, the cloud projects and worktrees its
-// destination names (through the cloud host steps' ports, CAN-6780), the
-// workflow as the run will read it, and the cloud run service's start.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { getDefaultBrand } from '@/lib/brand';
 import { loggerFor } from '@/lib/logger';
@@ -42,12 +35,10 @@ async function sessionFor(
   userId: number,
   firingId: string,
 ): Promise<WebCoreSession | null> {
-  // Loaded lazily: the account loader brings in the whole auth graph.
   const { loadCurrentAccountUser } =
     await import('@/lib/account/auth-gate-service');
   const user = await loadCurrentAccountUser(userId);
   if (user === null) return null;
-  // Loaded lazily: the in-process gates load the whole web core manifest.
   const { cloudScheduleWebCoreSession } = await import('./in-process');
   return cloudScheduleWebCoreSession({
     firingId,
@@ -56,19 +47,15 @@ async function sessionFor(
   });
 }
 
-/** The session's person, as the host ports act for them. */
 function personOf(session: WebCoreSession): Promise<CloudHostPerson | null> {
   return PRISMA_CLOUD_RUN_HOST_PORTS.person(session.principalId);
 }
 
-/** The cloud projects and worktrees a schedule's destination names. */
 const DESTINATIONS: CloudScheduleDestinations = {
   async project(session, runOwner, projectId) {
     const person = await personOf(session);
     if (person === null) return null;
     try {
-      // The project must be the run owner's own (D10), as a run's host
-      // steps check it.
       const { project } = await ownedCloudHostProject(
         PRISMA_CLOUD_RUN_HOST_PORTS,
         { executionId: 'cloud-schedule', owner: runOwner, person },
@@ -141,9 +128,6 @@ const DESTINATIONS: CloudScheduleDestinations = {
       );
       return worktreeId;
     } catch (error) {
-      // A limit that asks for the same create again later (the account's
-      // fresh sandboxes, a create in progress) retries with the firing's
-      // backoff under the same key; only a lasting refusal ends the slot.
       if (error instanceof CloudHostRefusal && !error.retryable)
         throw new CloudScheduleRefusal(
           error.message,
@@ -154,8 +138,6 @@ const DESTINATIONS: CloudScheduleDestinations = {
   },
 
   async worktreeIdFor(session, key) {
-    // As `createWebCoreWorktree` names a keyed create's worktree. Loaded
-    // lazily, as the worktree create itself is.
     const { webCoreDerivedId } = await import('./workspace-lifecycle');
     return webCoreDerivedId(
       session.principalId,
@@ -178,11 +160,6 @@ const DESTINATIONS: CloudScheduleDestinations = {
       if (error instanceof CloudNotFoundError) return 'absent';
       throw error;
     }
-    // One read gives its project and both revisions: the change below is
-    // fenced on both, so a combine that moves it to another project since
-    // refuses it (CAN-4158).
-    // Ids compared canonically: a schedule keeps the casing it was saved
-    // with, the worktree read answers the database's.
     if (current.workspaceId.toLowerCase() !== projectId.toLowerCase())
       return 'absent';
     if (current.lifecycle !== 'active') return 'removed';
@@ -191,14 +168,6 @@ const DESTINATIONS: CloudScheduleDestinations = {
       expectedRevision: current.lifecycleRevision,
       expectedAggregateRevision: current.revision,
     };
-    // Only a setup still being created is cancelled, which archives it with
-    // no job, so it never waits on a sleeping sandbox; a restore never makes
-    // one. A READY worktree (its generated root chat ready) is never
-    // archived automatically, because nothing durable records whether
-    // someone has used it since: the cleanup stays pending until it needs
-    // attention, and its owner decides. One that is ARCHIVED or FAILED (as
-    // its owner archived or restored it, or its setup failed) is left to its
-    // owner: the cleanup ends with no change (CAN-5782).
     if (current.state === 'ARCHIVED' || current.state === 'FAILED')
       return 'removed';
     if (current.state !== 'CREATING') return 'pending';
@@ -218,16 +187,10 @@ const DESTINATIONS: CloudScheduleDestinations = {
   },
 };
 
-/**
- * Cancels a recorded cloud run its schedule's firing gave up on, unless it
- * was admitted (CAN-6914): one nothing admitted, or still waiting in the
- * queue, would never run and would hold the schedule's later slots.
- */
 export async function abandonUnadmittedCloudRun(
   executionId: string,
 ): Promise<'cancelled' | 'kept'> {
   const { abandonUnadmittedWebCoreRun } = await import('./run-records');
-  // One transaction: it leaves the queue and is cancelled, or neither.
   return abandonUnadmittedWebCoreRun({
     operationId: executionId,
     cancellation: {
@@ -238,7 +201,6 @@ export async function abandonUnadmittedCloudRun(
   });
 }
 
-/** The run service's own read: a schedule's snapshot reads as its run's will. */
 const definitions = withWorkflowSnapshots(
   createCloudRunDefinitionGet(PRISMA_CLOUD_RUN_DEFINITION_SOURCES),
   PRISMA_CLOUD_RUN_WORKFLOW_SNAPSHOTS,
@@ -246,7 +208,6 @@ const definitions = withWorkflowSnapshots(
 
 const composed = new Map<string, CloudSchedules>();
 
-/** The cloud schedules over the database and the cloud run service. */
 export function webCoreCloudSchedules(workerId: string): CloudSchedules {
   let schedules = composed.get(workerId);
   if (schedules !== undefined) return schedules;
@@ -267,7 +228,6 @@ export function webCoreCloudSchedules(workerId: string): CloudSchedules {
     },
     destinations: DESTINATIONS,
     async workflowFacts(session, { definitionId, owner }) {
-      // A project workflow is read only from the run's checkout.
       if (definitionId.startsWith(PROJECT_DEFINITION_PREFIX)) return null;
       const read = await definitions(
         { definitionId, scope: {}, owner },
@@ -277,7 +237,6 @@ export function webCoreCloudSchedules(workerId: string): CloudSchedules {
     },
     abandonRun: abandonUnadmittedCloudRun,
     async start(session, request) {
-      // Loaded lazily: the run service reads the rollout flag's module.
       const { webCoreCloudRunService } = await import('./cloud-run-service');
       const started = await webCoreCloudRunService.start(session, request);
       return started.operation.record.operationId;

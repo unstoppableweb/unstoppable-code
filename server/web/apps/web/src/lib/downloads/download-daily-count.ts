@@ -9,13 +9,7 @@ import {
 
 const log = loggerFor('download-daily-count');
 
-/**
- * Counter writes in flight per pod. Every write for one day, brand, kind,
- * platform and source queues on one row, so each blocked write holds a pool
- * connection; a report over the cap is dropped, not queued.
- */
 const MAX_CONCURRENT_WRITES = 4;
-/** A hot or foreign-locked row must not hold a connection for long. */
 const WRITE_LOCK_TIMEOUT_MS = 2_000;
 const WRITE_STATEMENT_TIMEOUT_MS = 4_000;
 const BUSY_WARNING_INTERVAL_MS = 60_000;
@@ -23,15 +17,6 @@ const BUSY_WARNING_INTERVAL_MS = 60_000;
 let writesInFlight = 0;
 let lastBusyWarningAt = Number.NEGATIVE_INFINITY;
 
-/**
- * Add one to the daily total for an accepted download click or mobile first
- * launch. Only parser-validated values and the host-resolved brand reach the
- * row; nothing identifies the visitor. One atomic `INSERT ... ON CONFLICT`
- * inside a batch transaction with transaction-local lock and statement
- * timeouts, as in `usage-analytics/opt-out-ping.ts`. The day binds as a
- * `YYYY-MM-DD` string cast to `date`, so the session time zone cannot shift it.
- * Never throws, and logs no request data.
- */
 export async function recordDownloadDailyCount(
   brandId: string,
   payload: DownloadTrackPayload,
@@ -73,7 +58,6 @@ export async function recordDownloadDailyCount(
       `,
     ]);
   } catch (error) {
-    // The class only: a Prisma error message prints the bound values.
     log.warn('Download daily count write failed', {
       databaseFailure: classifyDatabaseRequestError(error) ?? 'unclassified',
     });

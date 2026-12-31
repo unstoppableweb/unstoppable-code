@@ -48,11 +48,6 @@ import type {
 } from './use-cowork-mcp-servers';
 import { useCoworkMcpSignInSteps } from './use-cowork-mcp-sign-in-steps';
 
-/**
- * Rows rendered at once. The curated catalog runs to hundreds of servers; the
- * ones that need the user or are on sort first, so they always fit, and
- * search reaches the rest.
- */
 export const COWORK_MCP_MANAGE_RENDER_LIMIT = 100;
 
 export const COWORK_MCP_MANAGE_TITLE = 'MCP servers';
@@ -76,17 +71,11 @@ export function coworkMcpManageTruncatedLabel(
   return `Showing ${String(shown)} of ${String(total)} servers. Narrow the search to see the rest.`;
 }
 
-/** One row with its case-folded search text. */
 export interface CoworkMcpServerSearchEntry {
   readonly item: CoworkMcpServerItem;
   readonly text: string;
 }
 
-/**
- * The rows whose name, description, configuration or server key contains
- * every word of the query, in their existing order. Case-folding happens once
- * per row set ({@link coworkMcpServerSearchEntries}), not per keystroke.
- */
 export function filterCoworkMcpServers(
   entries: readonly CoworkMcpServerSearchEntry[],
   query: string,
@@ -114,7 +103,6 @@ export function coworkMcpServerSearchEntries(
   }));
 }
 
-/** What an empty list says: the search, the filter, or the account. */
 export function coworkMcpManageEmptyLabel(
   query: string,
   filter: CoworkMcpManageFilter,
@@ -130,12 +118,6 @@ export interface CoworkManageMcpServersDialogProps {
   readonly onClose: () => void;
 }
 
-/**
- * MCP servers: every account server, with a switch for whether chats can use
- * it and its sign-in only where it has one. Servers that need the user come
- * first, then those that are on, then the rest, each by name. Choosing which
- * servers a chat uses stays in the Plugins picker.
- */
 export function CoworkManageMcpServersDialog({
   model,
   onClose,
@@ -143,11 +125,8 @@ export function CoworkManageMcpServersDialog({
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<CoworkMcpManageFilter>('all');
   const steps = useCoworkMcpSignInSteps(model);
-  // Typing paints before the list re-filters, as in the plugin picker.
   const deferredQuery = useDeferredValue(query);
   const searchRef = useRef<HTMLInputElement | null>(null);
-  // Row facts that depend on the whole catalog (a server's configuration
-  // count) are read before the search narrows it.
   const allRows = useMemo(
     () => coworkMcpManageRows(model.servers),
     [model.servers],
@@ -164,12 +143,8 @@ export function CoworkManageMcpServersDialog({
   }, [allRows, deferredQuery, entries]);
   const counts = useMemo(() => coworkMcpManageCounts(rows), [rows]);
   const filters = coworkMcpManageFilters(counts);
-  // A chip that went away takes its selection with it, so it does not come
-  // back selected when its count does.
   if (!filters.includes(filter)) setFilter('all');
   const activeFilter = filters.includes(filter) ? filter : 'all';
-  // Rows keep the places the list last gave them until the search or the
-  // filter changes, or the dialog opens again.
   const trimmedQuery = deferredQuery.trim();
   const layoutId = `${trimmedQuery}\u0000${activeFilter}`;
   const [layout, setLayout] = useState<CoworkMcpManageLayout>(() =>
@@ -285,18 +260,16 @@ export function CoworkManageMcpServersDialog({
                 {coworkMcpManageEmptyLabel(trimmedQuery, activeFilter)}
               </p>
             ) : (
-              view.sections.map(
-                (section): JSX.Element => (
-                  <ManageSection
-                    key={section.group}
-                    section={section}
-                    model={model}
-                    onToggle={handleToggle}
-                    onReconnect={handleReconnect}
-                    onMenuAction={handleMenuAction}
-                  />
-                ),
-              )
+              view.sections.map((section): JSX.Element => (
+                <ManageSection
+                  key={section.group}
+                  section={section}
+                  model={model}
+                  onToggle={handleToggle}
+                  onReconnect={handleReconnect}
+                  onMenuAction={handleMenuAction}
+                />
+              ))
             )}
             {shownCount < view.total && (
               <p
@@ -333,7 +306,6 @@ interface ManageSectionProps {
   readonly onMenuAction: CoworkMcpManageServerRowProps['onMenuAction'];
 }
 
-/** One group of rows under its label and count. */
 function ManageSection({
   section,
   model,
@@ -360,21 +332,19 @@ function ManageSection({
         <span className="text-xs fg-tertiary">{section.rows.length}</span>
       </div>
       <ul>
-        {section.rows.map(
-          (row): JSX.Element => (
-            <CoworkMcpManageServerRow
-              key={row.item.key}
-              row={row}
-              error={model.rowError(row.item) ?? rowStartError(model, row.item)}
-              onToggle={onToggle}
-              onReconnect={onReconnect}
-              onCancelSignIn={(target): void =>
-                model.cancelAuthorization(target.item.key)
-              }
-              onMenuAction={onMenuAction}
-            />
-          ),
-        )}
+        {section.rows.map((row): JSX.Element => (
+          <CoworkMcpManageServerRow
+            key={row.item.key}
+            row={row}
+            error={model.rowError(row.item) ?? rowStartError(model, row.item)}
+            onToggle={onToggle}
+            onReconnect={onReconnect}
+            onCancelSignIn={(target): void =>
+              model.cancelAuthorization(target.item.key)
+            }
+            onMenuAction={onMenuAction}
+          />
+        ))}
       </ul>
     </section>
   );

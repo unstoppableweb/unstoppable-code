@@ -27,7 +27,6 @@ function accessRank(access: (typeof TOOL_ACCESS)[number]): number {
   return TOOL_ACCESS.indexOf(access);
 }
 
-/** The policy allows at least one host kind the tool runs on. */
 function policyAllowsHostKind(
   policy: ConnectionPolicy,
   support: CatalogHostSupport,
@@ -41,10 +40,6 @@ function policyAllowsHostKind(
   );
 }
 
-/**
- * Resolve the ordered tool set permitted by the policy's group ceiling and
- * explicit tool exceptions.
- */
 export function expandPolicyTools(
   policy: ConnectionPolicy,
   server: HostedMcpServer,
@@ -75,7 +70,6 @@ export function expandPolicyTools(
     .map((entry) => entry.name);
 }
 
-/** Validate the stored shape, catalog membership, expansion size and expiry. */
 export function validateConnectionPolicy(
   input: unknown,
   ctx: ConnectionPolicyValidationContext,
@@ -147,7 +141,6 @@ export function validateConnectionPolicy(
   return issues.length > 0 ? storeError('invalid_policy', issues) : parsed;
 }
 
-/** The conservative default policy for a newly connected hosted MCP server. */
 export function baselinePolicy(server: HostedMcpServer): ConnectionPolicy {
   return {
     schemaVersion: CONNECTION_POLICY_SCHEMA_VERSION,

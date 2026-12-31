@@ -23,10 +23,6 @@ export interface RemoteControlDeliveryListProps {
   readonly send: (request: RemoteControlCommandRequest) => Promise<void>;
 }
 
-/**
- * A waiting steer's status line: the first-steer note on that one message
- * (CAN-10306), with the picker the chat view provides, else the label.
- */
 function FirstSteerStatus({
   rowId,
   label,
@@ -40,13 +36,6 @@ function FirstSteerStatus({
   );
 }
 
-/**
- * A standalone chat's delivery list in web Remote Control. A row the desktop
- * opened for editing takes no focus or draft from this browser until its
- * Edit is pressed here. A host that checks the editor's session (protocol
- * 31, CAN-8815) gets its token, and drafts save only within this browser's
- * own session; an older one keeps the editor as it was.
- */
 export function RemoteControlDeliveryList({
   rows,
   target,

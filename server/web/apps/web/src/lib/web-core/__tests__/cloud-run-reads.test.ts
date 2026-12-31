@@ -1,7 +1,3 @@
-// CAN-6214 (cloud pipelines CP-21): the web core serves a cloud run's reads,
-// live events and cancel from its records, to its owner only. The run
-// records are an in-memory store with the run records' semantics; a runner
-// this pod holds is a fake with the runner client's shape.
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
 
 import { randomUUID } from 'node:crypto';
@@ -40,7 +36,6 @@ import {
 } from './cloud-run-fixtures';
 import { outcome } from './outcome';
 
-/** A job child's step log index base (CAN-7046), from when it was recorded. */
 function baseOf(
   parent: { readonly record: { readonly createdAt: string } },
   child: { readonly record: { readonly createdAt: string } },
@@ -58,8 +53,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     const operations = cloudRunReadOperations(() =>
       Promise.resolve(harness().reads),
     );
-    // The start (CAN-6187) and the controls (cloud-run-controls.ts) serve
-    // the rest of the group.
     for (const name of Object.keys(operations))
       expect(CORE_PIPELINE_CLOUD_RUN_OPERATIONS).toContain(name);
     expect(
@@ -135,7 +128,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     expect(live.detail?.pendingPauses.map((pause) => pause.id)).toEqual([
       'pause-1',
     ]);
-    // The pin is the run's, and a stored report is listed beside the runner's.
     expect(live.detail?.definition.contentHash).toBe('c'.repeat(64));
     expect(live.detail?.artifacts).toEqual(
       expect.arrayContaining([
@@ -156,7 +148,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     expect(ended.detail?.revision).not.toBe(live.detail?.revision);
   });
 
-  // CAN-6868: a run's child workflow reads as a run of its own, under its parent.
   it('reads a child workflow’s run as its own workflow and place, naming the run that started it', async () => {
     const { store, wire, reads } = harness();
     const run = store.add(MINE, { status: 'running' });
@@ -178,7 +169,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
       },
     });
     const id = child.record.operationId;
-    // Before the runner's report reaches its log, the child reads from its start.
     const started = await wire.get(ME, { executionId: id });
     expect(started.execution).toMatchObject({
       executionId: id,
@@ -206,18 +196,15 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
       status: 'running',
       parentExecutionId: parentId,
     });
-    // The run itself still names no parent.
     expect(
       (await wire.get(ME, { executionId: parentId })).execution
         .parentExecutionId,
     ).toBeNull();
-    // Listed under its workflow too.
     expect(
       (
         await wire.list(ME, { pipelineId: 'code-review-multi-provider.yaml' })
       ).executions.map((view) => view.execution.executionId),
     ).toEqual([id]);
-    // It has no runner of its own to stop: it ends with the run that started it.
     expect(
       await outcome(reads.cancel(ME, { operationId: id, idempotencyKey: 'k' })),
     ).toMatchObject({
@@ -293,7 +280,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     expect(
       (await wire.list(ME, { pipelineId: 'shared:canopy-cloud:2' })).executions,
     ).toHaveLength(1);
-    // A live run's status is its runner's.
     store.append(personal.record.operationId, 'execution', {
       item: {
         kind: 'execution',
@@ -309,7 +295,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     expect((await wire.list(ME, { statuses: ['pending'] })).executions).toEqual(
       [],
     );
-    // Cloud runs run on the cloud target.
     expect(
       (await wire.list(ME, { scope: { targetId: 'cloud_sandbox_worker' } }))
         .executions,
@@ -320,8 +305,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     expect(
       (await wire.list(ME, { runScopes: ['worktree'] })).executions,
     ).toEqual([]);
-    // A run in a project or worktree (CAN-6672) is listed for its place,
-    // and reads as a run of that project and worktree.
     const PROJECT = '00000000-0000-4000-8000-0000000000a1';
     const WORKTREE = '00000000-0000-4000-8000-0000000000b1';
     const inWorktree = store.add(MINE, {
@@ -418,7 +401,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     const run = store.add(MINE, { status: 'running' });
     const id = run.record.operationId;
     store.output(id, 'build', 'compile', ['one', 'two', 'three']);
-    // A line carrying a secret value was never stored.
     store.append(id, 'redaction.rejected', { kind: 'output' });
     store.output(id, 'build', 'compile', ['four', 'five']);
     const read = (fromIndex: number, limit: number) =>
@@ -444,7 +426,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
       'four',
       'five',
     ]);
-    // Still running: more may come.
     expect(rest).toMatchObject({ nextIndex: 5, complete: false });
     await store.finish(id, 'completed');
     expect(await read(5, 10)).toEqual({
@@ -466,9 +447,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     });
   });
 
-  // CAN-7046: a read-only job's variant that ran as a `job` child of its
-  // run (CAN-6892) keeps its steps' output in the child's log, under the
-  // variant's job id in its parent's workflow.
   it("reads a read-only job variant's step log from its parent's variant job and from its own run", async () => {
     const { store, wire } = harness();
     const parent = store.add(MINE, { status: 'running' });
@@ -503,12 +481,10 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
           },
         },
       });
-    // A child workflow of another kind with the same ids is not a variant.
     const other = jobChild('pipeline');
     store.output(other.record.operationId, '__matrix__shard__0', 'probe', [
       'not the variant',
     ]);
-    // A shard that ran in the parent's sandbox keeps its own log there.
     store.output(parentId, '__matrix__shard__1', 'probe', ['shard b\n']);
     const read = (
       executionId: string,
@@ -541,10 +517,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
       ],
       nextIndex: withdrawnBase + 2,
     });
-    // Sent again after a withdrawal, the variant runs in a newer child,
-    // whose indexes start at a base of its own, from when it was recorded:
-    // its newest attempt is the one shown, and a reader paging on reads it
-    // from its first line.
     const variant = jobChild('job');
     const variantId = variant.record.operationId;
     const base = baseOf(parent, variant);
@@ -558,10 +530,8 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     ).toEqual({
       entries: [expect.objectContaining({ index: base, text: 'shard a\n' })],
       nextIndex: base + 1,
-      // The parent still runs, so it may send the variant again.
       complete: false,
     });
-    // The older attempt's log stays on its own run.
     expect(
       (await read(withdrawn.record.operationId, 'shard')).entries.map(
         ({ text }) => text,
@@ -569,13 +539,11 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     ).toEqual(['one', 'two', 'cancelled']);
     await store.finish(withdrawn.record.operationId, 'cancelled');
     await store.finish(parentId, 'completed');
-    // Once the parent and the attempt shown ended, the log is whole.
     expect(await read(parentId, '__matrix__shard__0', base + 1)).toEqual({
       entries: [],
       nextIndex: base + 1,
       complete: true,
     });
-    // Its own run names the variant's job by its parent's logical id.
     const own = await read(variantId, 'shard');
     expect(own).toMatchObject({
       entries: [{ index: 0, text: 'shard a\n' }],
@@ -586,13 +554,11 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
       entries: [{ index: 0, text: 'shard b\n' }],
       complete: true,
     });
-    // Nothing is read for a job no variant ran.
     expect(await read(parentId, 'build')).toEqual({
       entries: [],
       nextIndex: 0,
       complete: true,
     });
-    // Another person reads neither run.
     expect(
       await outcome(
         wire.stepLog(session(2), {
@@ -658,8 +624,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
       nextIndex: firstBase + 1,
       complete: false,
     });
-    // A variant child that hasn't written yet keeps the log open after its
-    // parent ended.
     const third = variantChild();
     await store.finish(first.record.operationId, 'completed');
     await store.finish(second.record.operationId, 'completed');
@@ -757,7 +721,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
         },
         { kind: 'notification', stepId: 'compile', title: 'Hi', body: 'there' },
       ]);
-      // Recorded events are sent at their log position.
       expect(observer.cursors().slice(1)).toEqual([
         {
           daemonEpoch: cloudRunEventsEpoch(id),
@@ -769,7 +732,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
         },
       ]);
     }
-    // Bob cancels through core.operation.cancel: no runner took the run yet.
     const cancelled = await cancelWebCoreOperation(
       bob,
       { operationId: id, reason: 'Not needed' },
@@ -811,7 +773,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
         error: null,
       });
     }
-    // Alice reads the cancelled run through core.operation.get.
     const read = await getWebCoreOperation(
       alice,
       { operationId: id },
@@ -879,7 +840,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     );
     expect(released).toEqual([held.record.operationId]);
 
-    // Dispatched, but its runner is on no pod here: the request waits.
     const away = store.add(MINE, {
       status: 'running',
       dispatched: true,
@@ -898,7 +858,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     });
     expect(again?.run.record.cancellation).toEqual(asked);
     expect(released).toEqual([held.record.operationId]);
-    // A runner still stopping keeps the run until it reports it ended.
     const stopping = store.add(MINE, {
       status: 'running',
       dispatched: true,
@@ -914,8 +873,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
         })
       )?.outcome,
     ).toBe('requested');
-    // An ended run answers as it is, and frees its slot again in case the
-    // cancel that ended it lost its release; a stale revision is refused.
     expect(
       (
         await reads.cancel(ME, {
@@ -940,7 +897,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
       ok: false,
       error: { kind: 'conflict', code: 'core.operation.revisionConflict' },
     });
-    // A runner that answers the run had already failed keeps its error.
     const failing = store.add(MINE, { status: 'running', dispatched: true });
     const failed = fakeRunner(() => ({
       execution: reported(failing, { error: 'Step build failed.' }),
@@ -971,14 +927,12 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     );
     const runner = fakeRunner(() => ({ execution: reported(theirs) }));
     runners.set(theirs.record.operationId, runner);
-    // The owner's cancel can't reach another person's run.
     expect(
       await reads.cancel(ME, {
         operationId: theirs.record.operationId,
         idempotencyKey: 'not-mine',
       }),
     ).toBeNull();
-    // The rollout flag hides runs from people, never from administrators.
     h.enabled = false;
     const cancelled = await reads.adminCancel({
       operationId: theirs.record.operationId,
@@ -993,7 +947,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
       reason: 'Support: stuck run.',
     });
     expect(released).toEqual([theirs.record.operationId]);
-    // A run nothing was dispatched for ends at once and frees its slot.
     const queued = store.add(OURS);
     expect(
       (
@@ -1008,7 +961,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     expect(store.runs.get(queued.record.operationId)?.record.status).toBe(
       'cancelled',
     );
-    // An unknown id is no run.
     expect(
       await reads.adminCancel({
         operationId: randomUUID(),
@@ -1019,8 +971,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     ).toBeNull();
   });
 
-  // CAN-6868 part 3b: a delegated child its parent ended without
-  // withdrawing is cancelled through the same cancel, as its parent's ask.
   it('cancels a delegated child for the run that started it, and no other run', async () => {
     const { store, reads, runners } = harness();
     const run = store.add(MINE, { status: 'running' });
@@ -1047,7 +997,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     const id = child.record.operationId;
     const runner = fakeRunner(() => ({ execution: reported(child) }));
     runners.set(id, runner);
-    // Another run can't cancel it, nor is a child in its parent's host one.
     expect(
       await reads.cancelDelegated({
         operationId: id,
@@ -1060,7 +1009,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
         parentExecutionId: parentId,
       }),
     ).toBeNull();
-    // Nor a run whose host didn't raise it.
     expect(
       await reads.cancelDelegated({
         operationId: id,
@@ -1084,7 +1032,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     const stored = new Map<string, unknown>();
     const operations = cloudRunReadOperations(
       () => Promise.resolve(reads),
-      // A keyed store that replays an answered key without running it.
       async (_session, key, _params, effect) => {
         if (stored.has(key))
           return stored.get(key) as Awaited<ReturnType<typeof effect>>;
@@ -1102,7 +1049,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
         },
       });
     await cancel();
-    // A later request carries the caller's memberships as they are now.
     expect(await outcome(cancel(session(1)))).toMatchObject({
       ok: false,
       error: { kind: 'not_found', code: 'worker.pipeline.executionNotFound' },
@@ -1182,7 +1128,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
       `line ${String(CORE_PIPELINE_STEP_LOG_READ_LIMIT_MAX)}`,
     ]);
     expect(rest.complete).toBe(true);
-    // The run records take one more line than the largest read returns.
     expect(WEB_CORE_STEP_LOG_EVENTS_TAKE_MAX).toBeGreaterThan(
       CORE_PIPELINE_STEP_LOG_READ_LIMIT_MAX,
     );
@@ -1193,7 +1138,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     const run = store.add(MINE);
     const id = run.record.operationId;
     const original = store.cancelUndispatched.bind(store);
-    // Something else changes the run between the caller's read and the cancel.
     jest
       .spyOn(store, 'cancelUndispatched')
       .mockImplementationOnce(async (input) => {
@@ -1265,10 +1209,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     const id = run.record.operationId;
     const observer = await Observer.open(reads, ME, id);
     await observer.until(1);
-    // The last output commits between the stream's log read and its read
-    // of the ended run.
-    // Each pass reads the run twice: for access, then after the log read.
-    // The output lands as the second read of the ended run happens.
     const original = store.getRun.bind(store);
     let endedReads = 0;
     let raced = false;
@@ -1310,7 +1250,6 @@ describe('cloud run reads through the web core (CAN-6214)', () => {
     const id = run.record.operationId;
     store.output(id, 'build', 'compile', ['a', 'b', 'c']);
     const observer = await Observer.open(reads, ME, id);
-    // A new stream starts after what was recorded.
     await observer.until(1);
     store.output(id, 'build', 'compile', ['d']);
     await observer.until(2);

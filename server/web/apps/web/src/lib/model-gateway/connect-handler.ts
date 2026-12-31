@@ -5,7 +5,6 @@ import { parseJsonBody, teamErrorResponse } from '@/lib/teams/route-support';
 import { authorizeGatewayConnection } from './service';
 import { discoverPublicGateway } from './discovery';
 
-/** The request body is never attached to errors or observability. */
 export async function handleGatewayConnect(
   request: Request,
   kind: 'personal' | 'organization',

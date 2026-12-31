@@ -42,13 +42,6 @@ export function buildBlogPostingJsonLd(
   };
 }
 
-/**
- * `FAQPage` markup for a post's Q&A section, or undefined when it has none.
- *
- * The entries come from the rendered Markdown (see `BlogPost.faq`), so the
- * marked-up questions and answers are the same text a reader sees, which is
- * what Google requires of FAQ structured data.
- */
 export function buildBlogFaqJsonLd(post: BlogPost) {
   return buildMarkdownFaqJsonLd(post);
 }
@@ -95,7 +88,6 @@ export function buildBlogJsonLd(
   };
 }
 
-/** Escapes HTML-significant `<` before embedding JSON in a script element. */
 export function serializeJsonLd(value: unknown): string {
   return serializeMarkdownJsonLd(value);
 }

@@ -12,21 +12,12 @@ export async function generateMetadata(): Promise<Metadata> {
     getBrandForCurrentRequest(),
     getRequestOrigin(),
   ]);
-  // No `url`: the canonical and OpenGraph URLs fall back to the origin, so the
-  // token never appears in either.
   return {
     ...buildBrandMetadata({ brand, origin, index: false, follow: false }),
-    // Belt-and-braces with the `Referrer-Policy` response header
-    // (`src/lib/capability-url-headers.ts`): the URL was a capability.
     referrer: 'no-referrer',
   };
 }
 
-/**
- * Whole-workspace share links are retired (CAN-10121). Every token answers
- * the same unavailable state without reading the token, the session, or the
- * database.
- */
 export default function SharedContainerLinkPage(): JSX.Element {
   return (
     <PublicPageShell>

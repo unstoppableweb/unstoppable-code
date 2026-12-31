@@ -1,10 +1,5 @@
 'use client';
 
-/**
- * React hooks that project a worktree's chats into subagent tree data. A chat
- * the shared chat store holds is read from there, since a cloud chat's live
- * turns reach that store before the shell projects them.
- */
 import { useState } from 'react';
 import { useChatStore, useRetainChatThreads } from '@canopy/app-state';
 import type { RemoteControlChatMessage } from '@canopy/protocol/remote-control/shell';
@@ -35,14 +30,8 @@ type RemoteControlWorktreeTarget = Extract<
 >;
 
 export interface RemoteControlWorktreeSubagents {
-  /** Root picker rows for the worktree (see `remoteControlSubagentRootChats`). */
   readonly rootChats: readonly SubagentRootChatSummary[];
-  /** Tree data per root chat id, for chats with at least one delegation. */
   readonly treeDataByChatId: ReadonlyMap<string, RemoteControlSubagentTreeData>;
-  /**
-   * Open chat ids of the worktree in tab order, then listed closed roots
-   * (for forgetting removed roots).
-   */
   readonly openChatIds: readonly string[];
 }
 
@@ -108,7 +97,6 @@ function liveMessageView(
   return view;
 }
 
-/** The chat store's messages for a chat, or undefined when it holds none. */
 function liveChatMessages(
   messages: LiveChatMessages,
   target: RemoteControlWorktreeTarget,
@@ -125,8 +113,6 @@ function useLiveMessages(
   chatIds: readonly string[],
   isVisible: boolean,
 ): readonly LiveChatMessages[] {
-  // An evicted thread holds at most the frames that arrived since; the shell
-  // transcript stays authoritative until a hydrate completes the thread.
   return useChatStore(
     useShallow((state) =>
       isVisible
@@ -276,17 +262,11 @@ interface WorktreeVisibleSnapshot {
   readonly result: RemoteControlWorktreeSubagents;
 }
 
-/**
- * All root chats of the target worktree with their partial trees. While
- * `isVisible` is false the hook keeps returning the result from the last
- * visible render and does no projection work.
- */
 export function useRemoteControlWorktreeSubagents(input: {
   readonly state: RemoteControlSessionShellState;
   readonly target: RemoteControlWorktreeTarget;
   readonly isVisible: boolean;
   readonly isChatTranscriptPending?: (chatId: string | undefined) => boolean;
-  /** Cloud worktrees only; must keep its identity while unchanged. */
   readonly cloud?: RemoteControlCloudSubagentInputs;
 }): RemoteControlWorktreeSubagents {
   const [lastVisible, setLastVisible] =
@@ -337,13 +317,9 @@ export function useRemoteControlWorktreeSubagents(input: {
 }
 
 export interface RemoteControlRootChatSubagents {
-  /** The open root chat's summary, or undefined when it is not projected. */
   readonly rootSummary: RemoteControlChatSummaryEntity | undefined;
-  /** A cloud root shown although its tab is closed. */
   readonly closedRoot?: RemoteControlClosedSubagentRoot;
-  /** Partial tree for the root chat, or null when no delegation is loaded. */
   readonly treeData: RemoteControlSubagentTreeData | null;
-  /** True when at least one message of the root chat is loaded. */
   readonly messagesLoaded: boolean;
 }
 
@@ -410,16 +386,11 @@ function projectRootChatSubagents(
   };
 }
 
-/**
- * One root chat's partial tree. While `isVisible` is false the hook keeps
- * returning the result from the last visible render.
- */
 export function useRemoteControlRootChatSubagents(input: {
   readonly state: RemoteControlSessionShellState;
   readonly target: RemoteControlWorktreeTarget;
   readonly rootChatId: string | undefined;
   readonly isVisible: boolean;
-  /** Cloud worktrees only; must keep its identity while unchanged. */
   readonly cloud?: RemoteControlCloudSubagentInputs;
 }): RemoteControlRootChatSubagents {
   const [lastVisible, setLastVisible] = useState<RootVisibleSnapshot | null>(

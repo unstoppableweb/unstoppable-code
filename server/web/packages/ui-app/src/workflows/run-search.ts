@@ -10,13 +10,6 @@ import {
 } from './workflow-run-model';
 import { workflowSearchAlias } from '@canopy/ui-shared/lib/workflow-labels';
 
-/**
- * Runs search (CAN-3981): free text plus `status:`, `kind:` and `by:` tokens.
- * A token whose value is not one of the names below matches nothing, so a
- * typo never silently widens the result; the message under the search field
- * names valid values.
- */
-
 const STATUS_TOKENS: Readonly<Record<string, readonly WorkflowRunStatus[]>> = {
   running: ['running'],
   queued: ['queued'],
@@ -34,11 +27,6 @@ const STATUS_TOKENS: Readonly<Record<string, readonly WorkflowRunStatus[]>> = {
   fired: ['fired'],
 };
 
-/**
- * Kind tokens use the Kind column's words (`Scheduled`, `On demand`); the
- * former names `automation` and `pipeline` stay accepted as aliases but are
- * not offered in the hint (CAN-4651).
- */
 const KIND_TOKENS: Readonly<Record<string, WorkflowRunKind>> = {
   scheduled: 'automation',
   schedule: 'automation',
@@ -70,7 +58,6 @@ const STARTER_TOKENS: Readonly<Record<string, WorkflowRunStarter>> = {
   hook: 'hook',
 };
 
-/** The token values the unknown-token message and the tests name as valid. */
 export const RUN_SEARCH_STATUS_VALUES: readonly string[] = [
   'running',
   'waiting',
@@ -101,17 +88,13 @@ export const RUN_SEARCH_STARTER_VALUES: readonly string[] = [
 ];
 
 export interface ParsedRunSearch {
-  /** Lower-cased free-text terms; every one must match. */
   readonly terms: readonly string[];
-  /** One entry per `status:` token: the statuses it accepts. */
   readonly statuses: readonly (readonly WorkflowRunStatus[])[];
   readonly kinds: readonly WorkflowRunKind[];
   readonly starters: readonly WorkflowRunStarter[];
-  /** Tokens whose value is not known, as typed (`status:fialed`). */
   readonly unknownTokens: readonly string[];
 }
 
-/** The dropdown filters beside the search field. `null` is "any". */
 export interface WorkflowRunFilters {
   readonly status: WorkflowRunStatus | null;
   readonly kind: WorkflowRunKind | null;
@@ -136,10 +119,6 @@ export function workflowRunFiltersActive(
   );
 }
 
-/**
- * A token table's own entry for what the user typed. `constructor` and the
- * like are inherited by every object and are not tokens.
- */
 function ownToken<Value>(
   table: Readonly<Record<string, Value>>,
   value: string,
@@ -194,7 +173,6 @@ function searchableText(row: WorkflowRunRow): string {
     .toLowerCase();
 }
 
-/** Whether one row passes the parsed search. */
 export function matchesRunSearch(
   row: WorkflowRunRow,
   search: ParsedRunSearch,
@@ -212,7 +190,6 @@ export function matchesRunSearch(
   return search.terms.every((term) => text.includes(term));
 }
 
-/** Applies the search text and the dropdown filters, keeping row order. */
 export function filterWorkflowRunRows(
   rows: readonly WorkflowRunRow[],
   query: string,
@@ -229,10 +206,6 @@ export function filterWorkflowRunRows(
   });
 }
 
-/**
- * The message under the search field. It names the valid values once a token
- * is not recognized, and is `null` otherwise.
- */
 export function runSearchHint(query: string): string | null {
   const { unknownTokens } = parseRunSearch(query);
   const first = unknownTokens[0];

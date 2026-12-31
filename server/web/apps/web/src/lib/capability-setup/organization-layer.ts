@@ -23,55 +23,20 @@ import {
   type CapabilitySetupStore,
 } from './service';
 
-// ---------------------------------------------------------------------------
-// The organization layer of a cloud chat (CAN-6237 web reader, CAN-6240).
-//
-// A cloud workspace an organization owns (`CloudWorkspace.ownerOrganizationId`)
-// gives its chats the organization's default skills and plugins beside the
-// workspace's own defaults. Cloud workspaces are not linked to organization
-// projects, so the layer is the organization's defaults only: no project
-// additions or switch-offs.
-//
-// Each item becomes a cloud selection ref the bundle producer understands,
-// owned by the organization:
-//
-// - a skill is its `CustomSkill`: `cloud-custom/<externalId>`;
-// - a shared plugin's portable ref is matched, read-only, the way a cloud
-//   run's collection default is (`matchCloudPluginDefault`): a built-in
-//   plugin or skill is the curated catalog's, a GitHub-hosted one is the one a
-//   marketplace of the organization (or the system's) synced from that
-//   repository serves. One that matches nothing is left out;
-// - agents and pipelines are not selections.
-//
-// Whether the chat's owner may load each ref stays with the producer's
-// visibility rules; which items are the organization's stays with the
-// capability setup service, so neither rule is repeated here.
-// ---------------------------------------------------------------------------
-
-/** The workspace owner, as the cloud chat reads carry it. */
 export interface OrganizationLayerOwner {
   readonly id: number;
   readonly externalId: string;
 }
 
-/** Marketplaces read to match GitHub-hosted plugins, at most. */
 const MARKETPLACES_LIMIT = 50;
-/** Plugins read per marketplace, at most. */
 const MARKETPLACE_PLUGINS_LIMIT = 500;
 
-/**
- * The organization layer for a workspace `owner` owns, or null for a Personal
- * workspace (`owner` null) and an organization that never set defaults.
- * `db` is the shared client or the caller's transaction.
- */
 export async function readOrganizationCapabilityLayer(
   owner: OrganizationLayerOwner | null,
   db: Prisma.TransactionClient = prisma,
   store?: CapabilitySetupStore,
 ): Promise<OrganizationDefaultsLayer | null> {
   if (owner === null) return null;
-  // Loaded on first use: the store module binds the shared client when it
-  // loads, and the cloud service that imports this loads with every route.
   const setupStore =
     store ??
     (await import('./prisma-store')).createPrismaCapabilitySetupStore(db);
@@ -130,7 +95,6 @@ export async function readOrganizationCapabilityLayer(
   };
 }
 
-/** Each shared plugin's portable ref, by its external id; unreadable ones out. */
 async function sharedPluginRefs(
   db: Prisma.TransactionClient,
   ids: readonly string[],
@@ -143,14 +107,11 @@ async function sharedPluginRefs(
   for (const row of rows) {
     try {
       refs.set(row.externalId, normalizeShareablePluginRef(row.ref));
-    } catch {
-      // A stored ref this version cannot read names nothing to load.
-    }
+    } catch {}
   }
   return refs;
 }
 
-/** `owner/repo` of a marketplace's stored GitHub source, or undefined. */
 function githubRepoOf(sourceSpec: unknown): string | undefined {
   if (typeof sourceSpec !== 'object' || sourceSpec === null) return undefined;
   const type: unknown = Reflect.get(sourceSpec, 'type');
@@ -163,7 +124,6 @@ function githubRepoOf(sourceSpec: unknown): string | undefined {
     : undefined;
 }
 
-/** The member skill names a marketplace plugin's stored inventory lists. */
 function memberSkillNames(inventory: unknown): string[] {
   if (typeof inventory !== 'object' || inventory === null) return [];
   const skills: unknown = Reflect.get(inventory, 'skills');
@@ -182,12 +142,6 @@ function namesOf(refs: readonly ShareablePluginRef[]): string[] {
   return [...new Set([...names, ...names.map((name) => name.toLowerCase())])];
 }
 
-/**
- * The part of a cloud catalog these refs can match: curated rows by name,
- * and the plugins of the organization's and the system's synced
- * marketplaces when a ref is GitHub-hosted. Read-only; the producer still
- * decides what the chat's owner may load.
- */
 async function pluginCatalog(
   db: Prisma.TransactionClient,
   organizationId: number,
@@ -242,7 +196,6 @@ async function pluginCatalog(
       : [],
   ]);
   return {
-    // A cloud chat's runner does not stage `builtin:app` skills.
     builtinSkills: new Set<string>(),
     skills: curatedSkills.map((row) => ({
       sourceId: CLOUD_CURATED_SKILL_SOURCE_ID,

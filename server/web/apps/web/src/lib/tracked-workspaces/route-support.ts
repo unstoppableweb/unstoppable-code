@@ -3,15 +3,8 @@ import { TeamServiceError } from '@/lib/teams/team-permissions';
 import { jsonError } from '@/lib/session-user';
 import { TrackedWorkspaceServiceError } from './errors';
 
-/** Small project mutation bodies (metadata, preference, lifecycle). */
 export const ORG_PROJECT_SMALL_BODY_MAX_BYTES = 8 * 1024;
 
-/**
- * Map a thrown error onto a response: a `TrackedWorkspaceServiceError` becomes
- * `{ error, code }` (and its `reason`, when set) with its status; anything
- * else is rethrown so Next surfaces a 500 instead of a misleading client
- * error.
- */
 export function trackedWorkspaceErrorResponse(error: unknown): Response {
   if (error instanceof TrackedWorkspaceServiceError) {
     return Response.json(
@@ -26,11 +19,6 @@ export function trackedWorkspaceErrorResponse(error: unknown): Response {
   throw error;
 }
 
-/**
- * Like {@link trackedWorkspaceErrorResponse}, for routes whose service also
- * reaches the GitHub App: a `TeamServiceError` keeps its typed
- * `{ error, code }` envelope (a missing connection, a GitHub rate limit) so the client can branch on `code`.
- */
 export function organizationGitHubErrorResponse(error: unknown): Response {
   if (error instanceof TeamServiceError) {
     return teamErrorResponse(error);
@@ -43,7 +31,6 @@ export interface ListQuery {
   limit?: number;
 }
 
-/** Parse `?cursor=&limit=`; an invalid limit is a 400. */
 export function parseListQuery(
   searchParams: URLSearchParams,
 ): { ok: true; value: ListQuery } | { ok: false; response: Response } {

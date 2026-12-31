@@ -9,28 +9,18 @@ import { Badge } from '../primitives/Badge';
 import { PipelineSourceLabel } from './EntrySourceLabel';
 import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 
-/** One row in a related-items section (CAN-2382). */
 export interface RelatedItemRow {
   key: string;
-  /** Emoji tile shown before the title (pipelines); omitted for capabilities. */
   icon?: string;
   title: string;
   subtitle?: string;
-  /** A resource kind or role, e.g. "Skill", "Plugin". */
   badge?: string;
-  /** Routine workflow provenance, e.g. "Bundled", shown as plain metadata. */
   sourceLabel?: string;
-  /** The item's kind: a list badge takes the Customize type tint. */
   kind?: UnifiedEntryKind;
-  /** Why this item is related, when it is not obvious. */
   reason?: string;
-  /** A user's own name (a workflow, an automation): masked in session replay. */
   privateTitle?: boolean;
-  /** The row's own logo in a list (the tile's), instead of a monogram. */
   logo?: ReactNode;
-  /** The subtitle's own replay class (a person's name is blocked). */
   subtitleReplayClass?: string;
-  /** In a list, say the reason after the subtitle instead of hiding it. */
   reasonInline?: boolean;
   onOpen: () => void;
 }
@@ -44,11 +34,9 @@ interface RelatedItemsSectionProps {
   testId: string;
   presentation?: 'cards' | 'list';
   hideWhenEmpty?: boolean;
-  /** Said inside the section, under its rows: a partial read's failure. */
   footer?: ReactNode;
 }
 
-/** The row's second line: the subtitle, then why the item is related. */
 function relatedItemDescription(
   item: RelatedItemRow,
   list: boolean,
@@ -66,13 +54,6 @@ function relatedItemDescription(
   );
 }
 
-/**
- * Sectioned list of related items shown on skill, plugin, and pipeline detail
- * surfaces. Follows the pipeline-settings section idiom (heading, optional
- * description, rows) so it reads natively on every host. Renders a
- * small empty state when there are no items; renders nothing while loading so
- * the empty state never flashes.
- */
 export function RelatedItemsSection({
   title,
   description,
@@ -99,8 +80,6 @@ export function RelatedItemsSection({
           {emptyLabel}
         </p>
       ) : (
-        // `list` rows sit in the same grid as Installed and Browse (CAN-4261):
-        // an avatar and the name with its tinted type.
         <div className="@container">
           <div
             data-testid={`${testId}-rows`}

@@ -17,7 +17,6 @@ function viewportSnapshot(): HeroViewportState {
 function serverSnapshot(): HeroViewportState {
   return 'server';
 }
-/** Phones never mount the desktop chat's state/effects, including first hydration. */
 export function HeroViewport({
   children,
   raster,

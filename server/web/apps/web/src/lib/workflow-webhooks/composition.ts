@@ -1,10 +1,3 @@
-// ---------------------------------------------------------------------------
-// The production workflow webhook dependencies: the Prisma store, envelope
-// encryption, the flags and deployment gate, the relay presence read, the
-// wake publisher, and sessions to computers over a hosted session pool (the
-// worker's own pool, or the web pod's for settings calls).
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { safeErrorMeta } from '@canopy/backend-logging';
 import { loadHostedAdmissionUser } from '@/lib/mcp-server/remotes/direct/admission-user';
@@ -29,7 +22,6 @@ import type { WorkflowWebhookSettingsDeps } from './bindings';
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** The production deps over `pool` (the web pod's runtime pool when absent). */
 export function productionWorkflowWebhookDeps(
   pool?: HostedSessionPool,
 ): WorkflowWebhookDeps {
@@ -58,12 +50,10 @@ export function productionWorkflowWebhookDeps(
     },
     now: () => new Date(),
     newId: newUuid,
-    // Metadata only: ids, states, reasons and counts.
     log: (event, fields) => logger.info(event, fields),
   };
 }
 
-/** The settings deps for one web request. */
 export function productionWorkflowWebhookSettingsDeps(): WorkflowWebhookSettingsDeps {
   return {
     ...productionWorkflowWebhookDeps(),

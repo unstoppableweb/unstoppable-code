@@ -1,21 +1,3 @@
-// ---------------------------------------------------------------------------
-// Background cloud chats with the web core client on (CAN-6092).
-//
-// A REST conversation binding not bound from its web core thread (CAN-6509)
-// once held the legacy event stream (removed in CAN-6924), so binding every
-// listed chat held one per chat and starved the web core's lease requests on
-// the shared connection.
-// With the flag on, only open chats, chats with a live reply, a send or a
-// delivery in flight, and chats not known as v2 keep a binding; a turn Core
-// reports running holds none by itself (CAN-6772). A background chat's rail
-// state comes from the web core's task list (`core.chat.task.list`, kept live by
-// `core.chat.task.events`), which lists cowork tasks and a git project's
-// worktree root chats alike (CAN-6106). Its subagent count badge comes from
-// Core's background work report (CAN-4050, CAN-6509). Its server side effects
-// run without a stream (CAN-6105) and its attention comes from the
-// account-wide stream (CAN-6113).
-// ---------------------------------------------------------------------------
-
 import { useMemo } from 'react';
 import {
   createCoreCoworkStore,
@@ -32,12 +14,6 @@ import {
   subscribeWebCoreCloudChatThreads,
 } from '@/lib/web-core-client/cloud-chat-threads';
 
-/**
- * The chats that keep a REST conversation binding. Flag off: every chat, as
- * before. Flag on: the open chats (with those that have a send, a turn or a
- * delivery in flight), and a chat not known as conversation v2, which the
- * web core does not serve.
- */
 export function boundCloudChatIds(input: {
   readonly summaries: readonly {
     readonly chatId: string;
@@ -58,11 +34,6 @@ export function boundCloudChatIds(input: {
   );
 }
 
-/**
- * The chats the cloud listing names conversation v2 (CAN-6744), as local ids.
- * Each summary carries its row's protocol, so these need no discovery read to
- * be known v2; a summary without one (an older server) is still discovered.
- */
 export function listedV2ChatIds(
   workspaces: readonly {
     readonly chats: readonly {
@@ -78,14 +49,6 @@ export function listedV2ChatIds(
   );
 }
 
-/**
- * The chats that keep a REST binding, and those among them held only because
- * their protocol is unknown or their own binding is still discovering: they
- * would not be bound if every chat were known v2. A discovery-only binding
- * stops at a v2 answer, with no snapshot fetch (CAN-6092). Open and
- * delivering chats are never discovery-only, and with the flag off none is. `openChatIds` must not hold the discovery marks: a
- * chat's own discovery would make it a full binding and rebuild it mid-way.
- */
 export function cloudBindingSets(
   input: Parameters<typeof boundCloudChatIds>[0] & {
     readonly discoveringChatIds: ReadonlySet<string>;
@@ -114,14 +77,6 @@ export function cloudBindingSets(
 const isActiveStatus = (status: string): boolean =>
   status === 'streaming' || status === 'pending';
 
-/**
- * The chats whose binding reports a send, a live reply or a delivery in
- * flight: they keep it until that settles, as unbinding would leave their
- * marks unsettled and cancel their delivery retry. A transcript's projected
- * status is not one: a turn Core reports running projects as streaming for
- * as long as Core says so, and an unbound chat's mark comes from its task
- * row (CAN-6772). Sorted, each once.
- */
 export function activeBindingChatIds(input: {
   readonly optimisticPendingChatIds: readonly string[];
   readonly liveMessages: readonly {
@@ -141,13 +96,8 @@ export function activeBindingChatIds(input: {
   ].sort();
 }
 
-/** Task states the rail shows as working, as a bound chat's live reply does. */
 const ACTIVE = new Set(['running', 'queued', 'awaiting_user']);
 
-/**
- * The local chat ids of the tasks that are working now: cowork tasks and a
- * git project's worktree root chats (CAN-6106).
- */
 export function webCoreActiveTaskChatIds(
   tasksByProject: Readonly<
     Record<
@@ -159,21 +109,15 @@ export function webCoreActiveTaskChatIds(
   return Object.values(tasksByProject).flatMap((tasks) =>
     tasks
       .filter((task) => ACTIVE.has(task.state))
-      // A task is its root chat: its id is the chat's external id.
       .map((task) => cloudChatLocalId(task.worktreeId)),
   );
 }
 
 export interface WebCoreBackgroundChatsState {
-  /** The chats a pane shows (the web core thread pins). */
   readonly shownChatIds: ReadonlySet<string>;
-  /** The rail's worktree rows on screen. */
   readonly shownWorktreeIds: ReadonlySet<string>;
-  /** The local chat ids of the tasks that are working now. */
   readonly activeTaskChatIds: readonly string[];
-  /** The cowork task list, as the shared cowork store holds it. */
   readonly tasksByProject: TasksByProject;
-  /** Parked chats' live background tasks, from Core (CAN-4050). */
   readonly parkedCounts: ReadonlyMap<string, number>;
 }
 
@@ -198,30 +142,12 @@ export const NO_BACKGROUND_CHATS: WebCoreBackgroundChatsState = {
 
 export interface ParkedWorkRead {
   readonly chatId: string;
-  /** The task's `updatedAt`. */
   readonly version: string;
   readonly state: string;
 }
 
-/**
- * A working task's unbound chats read Core's background work at most once
- * per this, and at once when the task's state changes; an idle task's chats
- * read on each change. shortcut: a hidden chat of a working task shows its badge
- * up to this late, not live; move it onto a pushed agent-work change once
- * CAN-4094 has one.
- */
 export const WORKING_TASK_READ_INTERVAL_MS = 5_000;
 
-/**
- * The unbound chats of each task, whose background work Core runs during a
- * turn and may still run after it ended (parked, REG-3081), each with its
- * task's version and state: a read is due once per task change, throttled
- * while the task works (`WORKING_TASK_READ_INTERVAL_MS`). Only a task whose
- * rail row is shown, or that holds an open chat (its tab strip and the
- * rail's pinned selected row show the badge), needs one, so an off-screen
- * task is read once it shows: reading every idle task on load drained the
- * web core's pool (CAN-6096).
- */
 export function parkedWorkReads(input: {
   readonly summaries: readonly {
     readonly chatId: string;
@@ -229,9 +155,7 @@ export function parkedWorkReads(input: {
   }[];
   readonly bound: ReadonlySet<string>;
   readonly tasksByProject: TasksByProject;
-  /** Worktree rows on screen, and collapsed groups' members. */
   readonly shownWorktreeIds: ReadonlySet<string>;
-  /** The chats a pane shows or the route opens. */
   readonly openChatIds: ReadonlySet<string>;
 }): ParkedWorkRead[] {
   const worktreeOf = new Map(
@@ -258,25 +182,15 @@ export function parkedWorkReads(input: {
   );
 }
 
-/**
- * The chats the rail marks as working. `bound` null: the flag is off or the
- * listing is not known, so none is marked here.
- */
 export function webCoreStreamingChatIds(
   bound: ReadonlySet<string> | null,
   activeTaskChatIds: readonly string[],
   threadRunningChatIds: Iterable<string> = [],
 ): string[] {
   if (bound === null) return [];
-  return [
-    // A task marks its worktree while any of its chats runs, bound or not.
-    ...activeTaskChatIds,
-    // An open chat's thread says so with no REST stream (CAN-6509).
-    ...threadRunningChatIds,
-  ];
+  return [...activeTaskChatIds, ...threadRunningChatIds];
 }
 
-/** A collapsed item group's members: its header shows their activity. */
 export function collapsedGroupWorktreeIds(
   workspaces: readonly {
     readonly itemGroups?: readonly {
@@ -300,12 +214,6 @@ const sameIds = (
   return ids.length === right.size && ids.every((id) => right.has(id));
 };
 
-/**
- * Background chats for one account while the flag is on, known from the
- * first render. Keyed like the web core connection, not on it: the
- * connection exists only after an effect, and until background chats exist
- * the bound set is "every chat", so every chat would bind and fetch.
- */
 export function useWebCoreBackgroundChats(input: {
   readonly enabled: boolean;
   readonly accountKey: string | undefined;
@@ -321,11 +229,6 @@ export function useWebCoreBackgroundChats(input: {
   );
 }
 
-/**
- * The flag-on wiring of background chats, outside React so it is testable:
- * the cowork task list on each new connection, the pane-shown chats and the
- * on-screen rail rows. The caller derives the bound set from it in render.
- */
 export function createWebCoreBackgroundChats(
   createStore: typeof createCoreCoworkStore = createCoreCoworkStore,
 ): {
@@ -340,10 +243,6 @@ export function createWebCoreBackgroundChats(
 } {
   let generation: number | null = null;
   let invoker: CoreCoworkInvoker | null = null;
-  // One request with no response leaves the connection standing, so no new
-  // generation reconnects the store: it reconnects itself on this one
-  // (CAN-6442).
-  // A git worktree's working mark and badge come from its task row too.
   const tasks = createStore({
     reconnect: () => invoker,
     repositoryTasks: true,
@@ -351,10 +250,6 @@ export function createWebCoreBackgroundChats(
   const listeners = new Set<() => void>();
   let shownWorktreeIds: ReadonlySet<string> = new Set();
   let state = NO_BACKGROUND_CHATS;
-  /**
-   * Per read chat: the task version and state read last, when, its live
-   * count, and a throttled read's timer.
-   */
   const parked = new Map<
     string,
     {
@@ -385,7 +280,6 @@ export function createWebCoreBackgroundChats(
         const read = reply.ok
           ? CoreChatAgentWorkGetResultSchema.safeParse(reply.value)
           : null;
-        // Only the entry that asked, unless a new connection voided it.
         if (
           !read?.success ||
           parked.get(chatId) !== asked ||
@@ -395,7 +289,6 @@ export function createWebCoreBackgroundChats(
         asked.count = read.data.backgroundWork?.liveTaskCount ?? 0;
         publishParked();
       })
-      // A failed read keeps the last count until the task changes.
       .catch(() => {});
   };
   const publishParked = (): void => {
@@ -412,7 +305,6 @@ export function createWebCoreBackgroundChats(
   const update = (): void => {
     const shown = shownWebCoreCloudChats();
     const active = webCoreActiveTaskChatIds(tasks.getState().tasksByProject);
-    // Unchanged values keep their identity, so the rail's memos hold.
     const next = {
       shownChatIds: sameIds(shown, state.shownChatIds)
         ? state.shownChatIds
@@ -454,12 +346,10 @@ export function createWebCoreBackgroundChats(
         listeners.delete(listener);
       };
     },
-    /** Reads the task list again on each new connection; drops it offline. */
     setConnection(next, onlineGeneration) {
       if (onlineGeneration === generation) return;
       generation = onlineGeneration;
       invoker = onlineGeneration === null ? null : next;
-      // A new connection reads every parked chat again.
       for (const entry of parked.values()) {
         entry.version = '';
         entry.readAt = -Infinity;
@@ -468,16 +358,6 @@ export function createWebCoreBackgroundChats(
       if (next !== null && onlineGeneration !== null)
         void tasks.getState().connect(next);
     },
-    /**
-     * Reads Core's background work report of each chat whose task changed,
-     * at most once per WORKING_TASK_READ_INTERVAL_MS while the task works
-     * and in the same state; the last change in an interval reads once it
-     * ends. shortcut: Core counts its live background work, which the
-     * badge's background tasks may not match exactly; check once staging
-     * runs a parked subagent. shortcut: a parked task that ends without a
-     * wake turn sends no task change, so its count holds until the next
-     * one; a poll fixes it if staging shows it.
-     */
     readParkedWork(reads) {
       const due = new Set(reads.map(({ chatId }) => chatId));
       let dropped = false;
@@ -499,7 +379,6 @@ export function createWebCoreBackgroundChats(
           ask(chatId, version, state);
           continue;
         }
-        // Throttled: the latest version reads once the interval ends.
         clearTimeout(entry.timer);
         entry.timer = setTimeout(() => {
           if (parked.get(chatId) === entry) ask(chatId, version, state);

@@ -57,9 +57,9 @@ const metadata = {
   },
   idempotency: 'keyed',
   parityTestReference: {
-    status: 'wired',
-    path: 'apps/web/src/lib/mcp-server/__tests__/tasks-tools-golden.test.ts',
-    testCase: 'starts, reads and stops a pipeline run on linux-managed',
+    status: 'pending',
+    path: null,
+    testCase: null,
   },
   shippingPreconditions: [],
   shippingSlice: 'S7',

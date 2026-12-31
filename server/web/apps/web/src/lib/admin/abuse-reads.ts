@@ -112,11 +112,6 @@ export function clusterAbuseCandidates(
   };
 }
 
-/**
- * The typed IP plus its stored spelling. Audit IPs come from the trusted
- * resolver, which writes IPv6 expanded and unwraps mapped IPv4, while older
- * rows keep whatever was sent; matching both finds either. Never empty.
- */
 function abuseIpCandidates(ip: string): string[] {
   const normalized = normalizeIpLiteral(ip);
   return normalized && normalized !== ip ? [ip, normalized] : [ip];

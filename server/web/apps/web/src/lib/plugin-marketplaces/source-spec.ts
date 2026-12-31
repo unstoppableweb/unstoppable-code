@@ -5,21 +5,12 @@ export interface GitHubMarketplaceSourceSpec {
   owner: string;
   repo: string;
   ref?: string;
-  /** Exact skill page slug from a GitHub-backed skills.sh URL. */
   skill?: string;
-  /**
-   * Plugin keys to ingest from the marketplace manifest. Every other plugin
-   * is dropped before any subtree work, and a listed key the manifest no
-   * longer carries fails the sync instead of silently shrinking the set.
-   * Declared only by SYSTEM seeds; a user-entered source string cannot
-   * express it.
-   */
   plugins?: string[];
 }
 
 const MARKETPLACE_PLUGIN_ALLOWLIST_MAX = 512;
 
-/** Non-empty, case-insensitively unique, portable plugin keys. */
 export function isValidMarketplacePluginAllowlist(
   value: unknown,
 ): value is string[] {
@@ -149,8 +140,6 @@ function parseSkillsShUrl(value: string): GitHubMarketplaceSourceSpec | null {
     return null;
   const parts = url.pathname.replace(/\/$/, '').split('/').slice(1);
   if (parts.length !== 2 && parts.length !== 3) return null;
-  // skills.sh also indexes domain-backed sources. Only GitHub user/org names
-  // can be normalized without resolving a separate hosting provider.
   if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i.test(parts[0] ?? '')) return null;
   const github = githubSpec(parts[0] ?? '', parts[1] ?? '');
   if (github === null) return null;
@@ -183,9 +172,6 @@ export function parseMarketplaceSourceSpec(
   }
   const skillsSh = parseSkillsShUrl(value);
   if (skillsSh !== null) return skillsSh;
-  // Case-insensitive dispatch: hostnames like GitHub.com are valid and the
-  // URL parser lowercases the hostname anyway; matching only the lowercase
-  // literal would bounce them to the shorthand parser and reject them.
   const github = value.toLowerCase().includes('github.com/')
     ? parseGitHubUrl(value)
     : parseGitHubShorthand(value);
@@ -200,17 +186,11 @@ export function parseMarketplaceSourceSpec(
       url.search.length === 0 &&
       url.hash.length === 0 &&
       url.pathname.endsWith('/marketplace.json') &&
-      // Bound the CANONICAL form, not just the raw input: percent-encoding of
-      // non-ASCII input can expand well past the input length, and the
-      // canonical URL feeds the VARCHAR(2560) source_key column ('url:' +
-      // url). Oversized canonical URLs get the uniform validation error.
       url.toString().length <= 2048
     ) {
       return { type: 'url', url: url.toString() };
     }
-  } catch {
-    // Uniform validation error below.
-  }
+  } catch {}
   throw new MarketplaceSourceSpecError(
     'Marketplace source must be a public GitHub repository, a GitHub-backed skills.sh URL, or an HTTPS marketplace.json URL',
   );
@@ -222,19 +202,6 @@ export function marketplaceSourceLabel(spec: MarketplaceSourceSpec): string {
     : spec.url;
 }
 
-/**
- * Canonical dedupe key for a marketplace source. The owner/repo, ref and skill
- * forms are mirrored by the migration backfill in
- * 20260901150000_add_plugin_marketplace_source_key. Owner/repo and skill
- * selectors fold to lowercase; refs stay case-sensitive.
- *
- * An allowlisted spec appends a sorted, lowercased `#plugins=` suffix so two
- * subsets of one repository never dedupe as the same source. Today only user
- * registration stores a key, from a string that cannot carry an allowlist,
- * and SYSTEM seeds leave `source_key` NULL, so the suffix is defensive: it
- * matters only if a future path stores allowlisted specs. `source_key` is
- * VARCHAR(2560); a stored allowlisted key must be bounded by that column.
- */
 export function marketplaceSourceKey(spec: MarketplaceSourceSpec): string {
   if (spec.type !== 'github') return `url:${spec.url}`;
   const allowlist =

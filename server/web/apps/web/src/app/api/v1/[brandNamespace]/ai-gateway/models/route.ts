@@ -17,12 +17,6 @@ export const GET = v1Route(
     const brand = await requireBrandForRoute(request, context.params);
     if (brand instanceof Response) return brand;
 
-    // Serve the highest shape this route supports that the client can still
-    // parse. Matching the current constant exactly would break the previous
-    // client generation on every bump: a shipped v2 client asking for 2 once
-    // the constant is 3 would silently receive v1, reject it, and fall back to
-    // package-only models. Anything absent, unparseable, or older than the
-    // oldest supported shape stays on version 1.
     const requestedVersion = negotiateAiGatewayModelCatalogVersion(
       new URL(request.url).searchParams.get('catalogVersion'),
     );

@@ -1,5 +1,3 @@
-// Per-process token buckets: each user/action refills 60 mutations per minute,
-// with a burst of 60. Budgets reset on restart and are independent per replica.
 const REFILL_PER_MINUTE = 60;
 const BURST = 60;
 const MINUTE_MS = 60_000;
@@ -47,7 +45,6 @@ export function consumeOrgProjectBearerRateLimit(
             MINUTE_MS,
       )
     : BURST;
-  // Bound memory using the same oldest-scope eviction as sibling limiters.
   buckets.delete(key);
   while (buckets.size >= MAX_TRACKED_SCOPES) {
     const oldest = buckets.keys().next().value;

@@ -18,19 +18,9 @@ const AUTHOR_SELECT = {
   select: { publicProfile: { select: { username: true, enabled: true } } },
 } as const;
 
-/**
- * Scan only the newest 50 saved copies per kind (copy updatedAt, then id),
- * retaining unedited current pins and returning at most 50 public snapshots.
- * This maximum-work policy deliberately allows stale/edited copies to consume
- * scan slots; older valid saves may be absent from the strip.
- */
 export async function listSavedPublicShares(
   userId: number,
 ): Promise<PublicShareDirectoryItem[]> {
-  // hasSavedSharedSkillCopy / hasSavedSharedPipelineCopy resolve one source
-  // before querying its copies. Prisma cannot compare columns across these
-  // relations in a list filter, so apply their same current-pin predicates
-  // below, after selecting only this user's copies of live public sources.
   const [skills, pipelines] = await Promise.all([
     prisma.customSkill.findMany({
       take: SAVED_SHARE_SCAN_LIMIT,
@@ -70,7 +60,6 @@ export async function listSavedPublicShares(
         id: true,
         savedFromContentHash: true,
         savedFromPackageDigest: true,
-        // Compared with the pin so a user's edits never read as installed.
         contentHash: true,
         savedFromPipeline: {
           select: {
@@ -158,15 +147,6 @@ interface SavedPublicShareIds {
   pipelineExternalIds: Set<string>;
 }
 
-/**
- * Saved state for the shares on the displayed page, independent of the strip
- * cap. Two bounded steps so the row count is bounded by the page, not by the
- * viewer's history: first the CURRENT pin of every candidate (one share row
- * per source), then the viewer's copies matched on the exact provenance tuple
- * (source id, pinned content hash, package digest, and current content), which
- * the schema keys uniquely per user — a source republished many times leaves
- * many historical copies, and only the tuple match can be the installed one.
- */
 export async function listSavedPublicShareIds(
   userId: number,
   candidates: SavedPublicShareCandidates,
@@ -248,8 +228,6 @@ export async function listSavedPublicShareIds(
               savedFromPipelineId: pin.pipeline.id,
               savedFromContentHash: pin.pinnedContentHash,
               savedFromPackageDigest: pin.packageLink?.package.digest ?? '',
-              // An edited copy fails this match (same guard as the lander).
-              // Copies saved before `contentHash` was stored are checked below.
               OR: [
                 { contentHash: pin.pinnedContentHash },
                 { contentHash: null },

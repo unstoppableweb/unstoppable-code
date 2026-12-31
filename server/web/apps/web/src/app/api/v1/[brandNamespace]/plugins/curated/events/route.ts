@@ -11,7 +11,6 @@ interface RouteContext {
   params: Promise<{ brandNamespace: string }>;
 }
 
-/** Records a curated plugin install reported by the desktop. */
 export const POST = v1Route(
   '[brandNamespace]/plugins/curated/events',
   async (request: Request, { params }: RouteContext): Promise<Response> => {
@@ -47,8 +46,6 @@ export const POST = v1Route(
       );
     }
 
-    // A replay answers 200 like the original write: the desktop retried a post
-    // that already landed, which is success from the client's point of view.
     await recordCuratedPluginEvent({
       event: body,
       userId: auth.user.id,

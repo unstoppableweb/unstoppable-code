@@ -1,66 +1,3 @@
-// ---------------------------------------------------------------------------
-// The archive job of a repository worktree (REG-3022 C2). Server-only.
-//
-// Archiving saves a worktree's changes as a checkpoint, runs its teardown
-// and stops its sandbox, in that order (Core requires it), and then retains
-// the worktree. It is a durable job under the worktree's one job lease
-// (D10): every step's intent and Core idempotency key is persisted before
-// the call, a lost answer is replayed with the same key, and every
-// acknowledgement re-checks the lease token, attempt, revisions and sandbox
-// so a worker whose lease expired cannot publish, tear down or stop.
-//
-// FENCED (`establishWorktreeJobLocked`, under the project and worktree
-//   locks): the worktree is ARCHIVING, so no turn, chat, fork, file write,
-//   terminal or rename is admitted any more, and the lifecycle revision moved.
-//   The job waits for the operations already admitted (reaping a claim its
-//   handler abandoned past `WORKTREE_EXECUTION_CLAIM_ABANDONED_MS`) and
-//   interrupts every running turn of every session of the worktree: open
-//   tabs, closed tabs and their superseded sessions alike. A settled claim
-//   is not proof that a stream or a PTY closed; only the fence below is.
-// Wake and safety: `git/status` with `wake=false` on the worktree's own git
-//   session (D6: no chat is needed). Asking to archive is consent to wake a
-//   sleeping sandbox long enough to save it (CAN-6981), recorded when the
-//   job is admitted if the user could fund the wake (R73, R75); with it the
-//   wake goes through the status read. Without it (an unfunded user, a
-//   former member's archive) a sleeping sandbox blocks with
-//   `cloud-worktree-wake-required`, R56. A lost one blocks with its loss and
-//   is never woken (R89). With no session recorded, one is started without
-//   consent only on a sandbox that reads running, re-read right before the
-//   start (an immediate attach could wake it).
-//   Then the C0 fence for the sampled generation, obtained only through
-//   `resolveArchiveSafety`: absent or refused, the archive blocks
-//   (`cloud-worktree-archive-isolation-unavailable` or the LFS refusal) and
-//   nothing is saved, torn down or stopped. Diff statistics never stand in.
-//   Core's fence drains by stopping the sandbox (`pending` until it holds);
-//   held, the checkout is sampled again under it, the read waking the
-//   sandbox as the fence's owner (`archiveFenceId`), and the fence pins that
-//   generation. Every later git and teardown call carries the fence id.
-// CHECKPOINTING: per repository, `checkpoint:<id>:<attempt>:<repo>:d<sub>`
-//   pinned to the sampled HEAD, branch and generation. A success counts only
-//   with a valid receipt and a fence still held; receipt, `lastCheckpointAt`
-//   and this attempt's `lastArchiveOutcome` are written together. CANCELLED
-//   and TIMED_OUT block distinctly; an unknown outcome earns one new key
-//   after a re-sample; drift renews the fence and re-samples (bounded); Core
-//   barriers wait with a durable next-attempt time.
-// CHECKPOINT_BLOCKED: waits for an explicit choice the block offers (retry,
-//   discard, cancel, wake). Retry is a new attempt (new keys); discard
-//   records SKIPPED_BY_USER and keeps the last successful receipt; cancel
-//   returns to READY once nothing is outstanding and the fence is released.
-//   A checkpoint Core may still be running is never forgotten (R58): its key
-//   is replayed and its operation settled before any choice acts.
-// TEARDOWN: once, by key, after the checkpoint (or the explicit discard). A
-//   confirmed nonzero exit is a warning; an end with no confirmed exit is
-//   `teardown-termination-unconfirmed` (R55), kept on the archive outcome,
-//   and the stop still follows; an ambiguous dispatch stays pending and
-//   replays its key.
-// STOPPING → ARCHIVED: the guard and the fence are confirmed right before the
-//   stop, and the stop is confirmed by the sandbox's state (stopped, deleted,
-//   or a confirmed loss), never by the answer to the request. The terminal
-//   write (`completeWorktreeArchiveLocked`) stamps `archivedAt`.
-//
-// No database lock is held across Core or provider I/O.
-// ---------------------------------------------------------------------------
-
 import {
   CORE_CONTRACT_VIOLATION,
   CoreApiError,
@@ -138,36 +75,25 @@ import { projectWorktreeSetup } from './cloud-worktree-setup-status';
 
 const log = loggerFor('cloud-worktree-archive');
 
-/** How long one user request advances the archive before it answers pending. */
 export const CLOUD_WORKTREE_ARCHIVE_BUDGET_MS = 20_000;
 const POLL_INTERVAL_MS = 1_000;
-/** A keyed request whose answer was lost is replayed no sooner than this. */
 const REPLAY_BACKOFF_MS = 5_000;
-/** Core's busy answers name at most five seconds (`retryAfterMs`). */
 const BUSY_BACKOFF_MS = 5_000;
-/** A sandbox in a FAILED state that is not a confirmed loss is re-read later. */
 const FAILED_SANDBOX_BACKOFF_MS = 30_000;
-/** Fence renewals and re-samples one attempt may take after drift. */
 const MAX_RESAMPLES = 2;
-/** Core waits at most this long for a git operation before it answers. */
 const MAX_GIT_WAIT_MS = 25_000;
-/** A pass that keeps making progress still ends; the next request goes on. */
 const MAX_PASSES = 200;
 
-/** `git/status` entries that mean "not yet", not "broken". */
 const NOT_READY_GIT_CODES: ReadonlySet<string> = new Set([
   'GIT_REPOSITORY_NOT_READY',
   'SANDBOX_NOT_READY',
 ]);
-/** Core's busy barriers: the operation waits, it is not refused. */
 const BUSY_CODES: ReadonlySet<string> = new Set([
   'SANDBOX_LEASE_CONFLICT',
   'SANDBOX_COMMAND_TERMINATION_PENDING',
   'SANDBOX_GITHUB_AUTH_CONFLICT',
-  // The archive's own fence, still draining.
   'ARCHIVE_FENCE_DRAINING',
 ]);
-/** The sandbox went to sleep (or is going) under a request. */
 const ASLEEP_CODES: ReadonlySet<string> = new Set([
   'SANDBOX_NOT_READY',
   'SANDBOX_STOPPING',
@@ -175,26 +101,16 @@ const ASLEEP_CODES: ReadonlySet<string> = new Set([
 const NETWORK_GATE_CODE = 'SANDBOX_GIT_NETWORK_OPERATIONS_DISABLED';
 const COMMIT_SHA = /^[0-9a-f]{40}$/;
 
-/** Session statuses with work running in them (`isLiveChatSession`). */
 const RUNNING_SESSION_STATUSES: ReadonlySet<string> = new Set([
   'STARTING',
   'RUNNING',
   'CANCELLING',
 ]);
-/**
- * Queued statuses: running soon, unless an unstarted continuation, or (R86)
- * a session that never took a message (`neverTookAMessage`).
- */
 const QUEUED_SESSION_STATUSES: ReadonlySet<string> = new Set([
   'QUEUED',
   'CONTINUE_REQUESTED',
 ]);
 
-// ---------------------------------------------------------------------------
-// Contract
-// ---------------------------------------------------------------------------
-
-/** The Core calls the archive job makes; every one exists on the facade. */
 export type CloudWorktreeArchiveCorePort = Pick<
   CoreFacade,
   | 'getSandbox'
@@ -210,27 +126,15 @@ export type CloudWorktreeArchiveCorePort = Pick<
 
 export interface CloudWorktreeArchiveDependencies {
   readonly core: CloudWorktreeArchiveCorePort;
-  /**
-   * The C0 fence. Absent means blocked, never allowed: the job reads it only
-   * through `resolveArchiveSafety`.
-   */
   readonly archiveSafety?: CloudWorktreeArchiveSafetyPort;
-  /**
-   * The spend gate before waking a worktree's sandbox to save it (rulings
-   * R73, R75): resolves when the user can fund the wake, throws the refusal
-   * (work owner, then balance) otherwise. The one funding decision for every
-   * wake consent the job records; absent, it records none.
-   */
   readonly assertArchiveWakeFundable?: (
     userId: number,
     ownerOrganization: WorkspaceOwnerOrganizationRef | null,
   ) => Promise<void>;
   readonly now: () => Date;
-  /** Waits between Core polls; timers by default (tests advance a clock). */
   readonly sleep?: (ms: number) => Promise<void>;
 }
 
-/** An explicit choice on a blocked archive (`block.choices`). */
 export type CloudWorktreeArchiveChoice =
   | 'retry'
   | 'discard'
@@ -244,11 +148,6 @@ const ARCHIVE_CHOICES: readonly CloudWorktreeArchiveChoice[] = [
   'wake',
 ];
 
-/**
- * Where one advance left the job: ARCHIVED, back to READY, waiting for the
- * user's choice, still working (the next request or the sweep goes on), or
- * not this caller's any more (another worker holds the job, or it moved).
- */
 export type CloudWorktreeArchiveOutcome =
   | { readonly kind: 'archived' }
   | { readonly kind: 'cancelled' }
@@ -256,11 +155,6 @@ export type CloudWorktreeArchiveOutcome =
   | { readonly kind: 'pending' }
   | { readonly kind: 'superseded' };
 
-// ---------------------------------------------------------------------------
-// The job
-// ---------------------------------------------------------------------------
-
-/** A job holding the worktree's lease. `guard` moves as the job writes. */
 interface ArchiveJob {
   readonly deps: CloudWorktreeArchiveDependencies;
   readonly safety: CloudWorktreeArchiveSafetyPort;
@@ -277,11 +171,9 @@ interface ArchiveJob {
 interface ArchiveRepository {
   readonly id: number;
   readonly externalId: string;
-  /** The sandbox's own mount: Core's git `repoId` (never `coreMountId`). */
   readonly coreRepoId: string | null;
 }
 
-/** What one pass read under the guard; `step` and `progress` move as it writes. */
 interface ArchivePass {
   step: CloudWorktreeArchiveStep;
   progress: CloudWorktreeArchiveProgressV1;
@@ -321,7 +213,6 @@ async function sleepFor(
   await new Promise<void>((resolve) => setTimeout(resolve, ms));
 }
 
-/** Renews the lease once half of it is spent; false after a takeover. */
 async function keepLease(job: ArchiveJob): Promise<boolean> {
   const now = job.deps.now();
   if (now.getTime() - job.renewedAt < WORKTREE_JOB_LEASE_MS / 2) return true;
@@ -350,7 +241,6 @@ function intentKey(
   return `${kind}:${job.worktreeExternalId}:${job.guard.attempt}`;
 }
 
-/** Persists the pass's next step and progress; a stale guard ends the job. */
 async function persist(
   job: ArchiveJob,
   pass: ArchivePass,
@@ -364,7 +254,6 @@ async function persist(
   pass.progress = progress;
 }
 
-/** Records the intent of an external call before it is made. */
 async function recordIntent(
   job: ArchiveJob,
   pass: ArchivePass,
@@ -381,7 +270,6 @@ async function recordIntent(
   });
 }
 
-/** The job stops for now and resumes no earlier than `ms` from now. */
 async function waitUntilLater(
   job: ArchiveJob,
   pass: ArchivePass,
@@ -394,7 +282,6 @@ async function waitUntilLater(
   return { next: 'pending' };
 }
 
-/** Removes one repository's entry from a per-repository record. */
 function withoutRepository<T>(
   record: Readonly<Record<string, T>> | undefined,
   repositoryId: string,
@@ -404,7 +291,6 @@ function withoutRepository<T>(
   );
 }
 
-/** A checkpoint operation the attempt dispatched and has not settled. */
 function checkpointUnsettled(
   progress: CloudWorktreeArchiveProgressV1,
 ): boolean {
@@ -414,7 +300,6 @@ function checkpointUnsettled(
   );
 }
 
-/** Reads the row for the job's guard: null once the guard no longer holds. */
 async function readPass(job: ArchiveJob): Promise<ArchivePass | null> {
   const row = await prisma.cloudWorktree.findUnique({
     where: { id: job.worktreeId },
@@ -436,8 +321,6 @@ async function readPass(job: ArchiveJob): Promise<ArchivePass | null> {
   }
   const progress = parseCloudWorktreeArchiveProgress(row.archiveProgress);
   if (progress === null || progress.attempt !== guard.attempt) {
-    // Fail closed: nothing is checkpointed, torn down or stopped on a
-    // progress the store did not write.
     throw new Error('Cloud worktree archive progress is unreadable.');
   }
   return {
@@ -451,10 +334,6 @@ async function readPass(job: ArchiveJob): Promise<ArchivePass | null> {
   };
 }
 
-/**
- * Advances the job until it ends, blocks, must wait past the deadline, or
- * its guard is lost. Never throws for a lost guard.
- */
 async function runArchive(
   job: ArchiveJob,
   options: { readonly respectBackoff: boolean },
@@ -497,7 +376,6 @@ async function runArchive(
     }
     return { kind: 'pending' };
   } catch (error) {
-    // A lost guard publishes nothing; the new holder reconciles.
     if (error instanceof WorktreeJobGuardError) return { kind: 'superseded' };
     throw error;
   }
@@ -508,9 +386,6 @@ async function advanceStep(
   pass: ArchivePass,
 ): Promise<StepResult> {
   const { progress } = pass;
-  // A checkpoint Core may still be running is settled before a block or a
-  // requested cancel is honored (ruling R58): nothing is released, cancelled
-  // or retried while it may write.
   if (
     checkpointUnsettled(progress) &&
     (progress.block !== undefined || progress.cancelRequested === true)
@@ -547,10 +422,6 @@ function isCancellableStep(step: CloudWorktreeArchiveStep): boolean {
   );
 }
 
-// ---------------------------------------------------------------------------
-// Blocks
-// ---------------------------------------------------------------------------
-
 type ArchiveBlockChoices = CloudWorktreeArchiveBlockDto['choices'];
 
 const BEFORE_TEARDOWN_CHOICES: ArchiveBlockChoices = [
@@ -558,7 +429,6 @@ const BEFORE_TEARDOWN_CHOICES: ArchiveBlockChoices = [
   'discard',
   'cancel',
 ];
-/** Once teardown has run, cancel can no longer un-fence the sandbox. */
 const AFTER_TEARDOWN_CHOICES: ArchiveBlockChoices = ['retry', 'discard'];
 
 function archiveBlock(
@@ -574,7 +444,6 @@ function archiveBlock(
   return {
     code,
     repositoryId: options.repositoryId ?? null,
-    // Fixed copy only: never a provider or Core message.
     message: options.message ?? CLOUD_WORKTREE_ERROR_COPY[code],
     retryable: choices.includes('retry'),
     details: readCloudWorktreeErrorDetails({
@@ -609,14 +478,12 @@ function fenceLostBlock(afterTeardown: boolean): CloudWorktreeArchiveBlockDto {
   );
 }
 
-/** A refused fence: the port's code, with fixed copy (never its text). */
 function safetyBlock(
   result: Extract<ArchiveSafetyResult, { kind: 'blocked' }>,
 ): CloudWorktreeArchiveBlockDto {
   if (result.code === 'cloud-worktree-checkpoint-lfs-unsupported') {
     return archiveBlock(result.code, BEFORE_TEARDOWN_CHOICES);
   }
-  // Not transient: no retry is offered, only discard or cancel.
   return archiveBlock(
     'cloud-worktree-archive-isolation-unavailable',
     ['discard', 'cancel'],
@@ -632,13 +499,6 @@ const SANDBOX_LOST_BLOCK = (): CloudWorktreeArchiveBlockDto =>
     reason: 'sandbox-lost',
   });
 
-/**
- * Persists a block and stops for the user's choice; a held fence stays held.
- * A checkpoint Core may have accepted is never forgotten (ruling R58): its
- * intent and its operation id stay, so every choice waits for it to settle.
- * Callers that know no operation exists under the key (a definitive refusal,
- * a settled operation) clear them first. A requested cancel goes on.
- */
 async function blockArchive(
   job: ArchiveJob,
   pass: ArchivePass,
@@ -666,16 +526,11 @@ async function blockArchive(
     : { next: 'blocked' };
 }
 
-/** The pass without a checkpoint intent: no operation exists under its key. */
 function withoutCheckpointIntent(pass: ArchivePass): ArchivePass {
   return pass.progress.pendingIntent?.kind === 'checkpoint'
     ? { ...pass, progress: { ...pass.progress, pendingIntent: undefined } }
     : pass;
 }
-
-// ---------------------------------------------------------------------------
-// FENCED: quiet every writer the web can reach
-// ---------------------------------------------------------------------------
 
 async function fencedStep(
   job: ArchiveJob,
@@ -690,8 +545,6 @@ async function fencedStep(
   if (progress.sample === undefined) return sampleCheckout(job, pass);
   if (progress.safety === undefined) return acquireFence(job, pass);
   if (progress.safety.providerSessionId !== progress.sample.generation) {
-    // The fence covers another generation than the sample: renew the proof
-    // and re-sample under it.
     return renewFenceAndResample(job, pass, null);
   }
   await persist(job, pass, 'CHECKPOINTING', {
@@ -703,18 +556,9 @@ async function fencedStep(
 
 interface WorktreeSession {
   readonly sessionId: string;
-  /**
-   * A Core continuation fork whose first message never came: nothing runs.
-   * Never a rebuilt worktree's replacement session (REG-3022 C3), which is
-   * a fresh session, not a fork held for its first message.
-   */
   readonly unstartedContinuation: boolean;
 }
 
-/**
- * Every Core session a chat of the worktree has held: open tabs, closed and
- * archived tabs, and their superseded (continued-from) sessions.
- */
 async function listWorktreeSessions(
   worktreeId: number,
 ): Promise<readonly WorktreeSession[]> {
@@ -739,8 +583,6 @@ async function listWorktreeSessions(
             successorCoreAgentSessionId: true,
           },
         });
-  // The sessions a rebuild's swap reached (a purged predecessor still says
-  // how its successor came to be).
   const rebound = new Set(
     history.flatMap((row) =>
       row.successorKind === 'RECOVERY_REBIND' &&
@@ -772,7 +614,6 @@ async function listWorktreeSessions(
   return [...sessions.values()];
 }
 
-/** One running turn's interrupt, verified against the guard first. */
 async function interruptSessionTurn(
   job: ArchiveJob,
   sessionId: string,
@@ -786,7 +627,6 @@ async function interruptSessionTurn(
       turnId,
     );
   } catch (error) {
-    // Reconciled by the next read of the session, never assumed stopped.
     log.warn('cloud worktree archive interrupt unresolved', {
       worktreeId: job.worktreeId,
       sessionId,
@@ -795,10 +635,6 @@ async function interruptSessionTurn(
   }
 }
 
-/**
- * Interrupts every running turn of `sessions`. True only when every session
- * already read quiet: an interrupted turn is confirmed on a later read.
- */
 async function quietSessions(
   job: ArchiveJob,
   sessions: readonly WorktreeSession[],
@@ -842,23 +678,6 @@ async function quietSessions(
   return quiet;
 }
 
-/**
- * Whether a QUEUED session never took a message (ruling R86), as Core itself
- * records it. Core reports a session started without a message (every web
- * session starts that way, protocol v1 or v2) as QUEUED until its first
- * message arrives, for good if none ever does: a "+" tab never typed into, a
- * worktree made through the API. Its session read then embeds an empty
- * transcript and names no workflow run, so nothing can run in it. Only that
- * counts: an accepted message (a v1 message, or a v2 turn's user message)
- * is in the transcript and is waited on; a bound workflow run, a requested
- * continue, a turn id, or a body without a transcript is never read as quiet.
- *
- * Why this is safe at the fence: it is read on the pass after every execution
- * claim settled, and ARCHIVING admits no new one, so no web path can post a
- * first message after it. A first turn being admitted holds its claim (its
- * handler settles it only after Core accepted or refused the message) and
- * the fence waits for it; the message it posted then shows here.
- */
 function neverTookAMessage(
   status: string,
   detail: Awaited<ReturnType<CloudWorktreeArchiveCorePort['getAgentSession']>>,
@@ -871,12 +690,6 @@ function neverTookAMessage(
   );
 }
 
-/**
- * Waits for every admitted operation (reaping abandoned claims) and for
- * every session to be quiet, interrupting running turns, before anything is
- * read from the sandbox. The second session pass sees anything a settling
- * claim started after the first.
- */
 async function quiesce(
   job: ArchiveJob,
   pass: ArchivePass,
@@ -885,8 +698,6 @@ async function quiesce(
   await quietSessions(job, await listWorktreeSessions(job.worktreeId));
   const row = await readOwnedWorktreeRow(job.userId, job.worktreeExternalId);
   if (row === null) return { next: 'superseded' };
-  // Setup was admitted before the archive's lifecycle fence. Its exact
-  // terminal receipt may settle that claim; an unknown child keeps it held.
   let setupOutcome;
   try {
     setupOutcome = await reconcileWorktreeSetup(job.deps.core, row);
@@ -915,15 +726,11 @@ async function quiesce(
       : setupOutcome === 'sandbox-lost'
         ? SANDBOX_LOST_BLOCK()
         : checkpointBlock('sandbox-failed', null);
-  // Sandbox loss never proves that an unresolved child exited. Its claim
-  // cannot be reaped by age, including after an explicit discard.
   if (setupUnresolved) {
     if (setupBlock !== null && pass.progress.discarded !== true)
       return blockArchive(job, pass, setupBlock, 'FENCED');
     return WAIT;
   }
-  // A terminal receipt may have been published before its handler settled
-  // the claim. Reap abandoned handlers here on both healthy and loss paths.
   const claims = await reapAbandonedWorktreeExecutionClaims(job.guard, {
     now: job.deps.now(),
     ttlMs: WORKTREE_EXECUTION_CLAIM_ABANDONED_MS,
@@ -938,8 +745,6 @@ async function quiesce(
       dispatchedAt: claim.dispatchedAt,
     });
   }
-  // The second session pass has not confirmed quiescence yet. A discard
-  // must return through FENCED even when every execution claim has settled.
   if (setupBlock !== null && pass.progress.discarded !== true)
     return blockArchive(job, pass, setupBlock, 'FENCED');
   if (claims.remaining > 0) return WAIT;
@@ -954,10 +759,6 @@ async function quiesce(
   return CONTINUE;
 }
 
-// ---------------------------------------------------------------------------
-// Wake and safety
-// ---------------------------------------------------------------------------
-
 type SandboxLife =
   | 'running'
   | 'asleep'
@@ -967,7 +768,6 @@ type SandboxLife =
   | 'starting'
   | 'unknown';
 
-/** The sandbox's state from a non-waking read. */
 async function readSandboxLife(job: ArchiveJob): Promise<SandboxLife> {
   let detail: Awaited<ReturnType<CloudWorktreeArchiveCorePort['getSandbox']>>;
   try {
@@ -985,7 +785,6 @@ async function readSandboxLife(job: ArchiveJob): Promise<SandboxLife> {
     case 'DELETED':
       return 'lost';
     case 'FAILED':
-      // Only Core's sticky VM-loss code is a confirmed loss.
       return detail.errorCode === 'SANDBOX_RECOVERY_NEEDED' ? 'lost' : 'failed';
     case 'STOPPED':
       return 'asleep';
@@ -998,22 +797,6 @@ async function readSandboxLife(job: ArchiveJob): Promise<SandboxLife> {
   }
 }
 
-/**
- * The worktree's git session for the guard's sandbox. The recorded one is
- * read without any Core call. None recorded, starting one attaches the
- * sandbox with an immediate launch, which wakes a sleeping sandbox, so a
- * sleeping one is started on only with wake consent (ruling R56), which an
- * archive the user asked for and could fund has from its start (CAN-6981).
- * A running one needs none (CAN-6417): its start re-reads the sandbox right
- * before it goes out and is withheld if it no longer reads running, and the
- * next pass then asks to wake. Core offers no attach that refuses to launch,
- * so a sandbox that sleeps between that read and Core taking the start is
- * still woken; the archive stops it again at its end. A sandbox Core already
- * reports lost is never started on (ruling R89), and the start goes only to
- * one that reads running or asleep (FS-M2): a failed one blocks as sampling
- * does, and one stopping, starting or unreadable is waited for, never
- * attached to blind.
- */
 async function archiveGitSession(
   job: ArchiveJob,
   pass: ArchivePass,
@@ -1022,9 +805,6 @@ async function archiveGitSession(
   if (recorded !== null && recorded.sandboxId === job.guard.coreSandboxId) {
     return { sessionId: recorded.sessionId };
   }
-  // Ruling R89: the sandbox is read first, without waking it. One Core
-  // already reports lost takes the loss block: waking a lost sandbox leaves
-  // Core unable to finish deleting it.
   const life = await readSandboxLife(job);
   if (life === 'lost') return blockArchive(job, pass, SANDBOX_LOST_BLOCK());
   if (life === 'failed') {
@@ -1032,10 +812,8 @@ async function archiveGitSession(
   }
   const consented = pass.progress.wakeConsent === true;
   if (life === 'asleep' && !consented) {
-    // The user chooses whether to wake it.
     return blockArchive(job, pass, WAKE_REQUIRED_BLOCK());
   }
-  // Settling, or not known to be alive or lost: never attached to blind.
   if (life !== 'running' && life !== 'asleep') return WAIT;
   try {
     const session = await ensureWorktreeGitSession(
@@ -1049,14 +827,11 @@ async function archiveGitSession(
     );
     return { sessionId: session.sessionId };
   } catch (error) {
-    // It slept (or stopped reading running) since the read: the next pass
-    // reads it again and asks to wake.
     if (error instanceof WorktreeGitSessionStartWithheldError) return WAIT;
     if (!(error instanceof WorktreeGitSessionError)) throw error;
     switch (error.reason) {
       case 'start-unresolved':
       case 'account-unavailable':
-        // The same key replays on the next pass.
         return waitUntilLater(job, pass, REPLAY_BACKOFF_MS);
       case 'start-rejected':
         return blockArchive(
@@ -1082,11 +857,6 @@ type StatusRead =
   | { readonly kind: 'transient' }
   | { readonly kind: 'refused'; readonly code: string | null };
 
-/**
- * One `git/status` read through the worktree's git session, verified against
- * the guard first. `wake` is true only from `wakeThroughStatus`, or as the
- * owner of the job's own draining fence (`archiveFenceId`).
- */
 async function readGitStatus(
   job: ArchiveJob,
   sessionId: string,
@@ -1132,12 +902,6 @@ async function readGitStatus(
   }
 }
 
-/**
- * The billable wake, only with the user's consent and its intent recorded:
- * a status read with `wake` that resumes the sleeping sandbox. Its one caller
- * reads the sandbox without waking it first and wakes only a STOPPED one,
- * never one Core reports lost (ruling R89).
- */
 async function wakeThroughStatus(
   job: ArchiveJob,
   pass: ArchivePass,
@@ -1155,7 +919,6 @@ type SampleResult =
   | { readonly kind: 'wait' }
   | { readonly kind: 'block'; readonly block: CloudWorktreeArchiveBlockDto };
 
-/** What one status read says about every repository of the worktree. */
 function sampleOf(
   repositories: readonly ArchiveRepository[],
   status: CoreGitStatus,
@@ -1195,22 +958,12 @@ function sampleOf(
   };
 }
 
-/**
- * Samples the checkout the checkpoint is pinned to, never waking without
- * consent: a sleeping sandbox blocks for the user's choice, a lost one
- * blocks with its loss, and with consent the wake goes through the status
- * read so the sample (and so the receipt) is the woken generation's.
- */
 async function sampleCheckout(
   job: ArchiveJob,
   pass: ArchivePass,
 ): Promise<StepResult> {
   const session = await archiveGitSession(job, pass);
   if ('next' in session) return session;
-  // Under the job's own draining fence the read is the owner's wake: Core
-  // stopped the sandbox to drain it, and the sample before the fence already
-  // took the consent rule (it read the sandbox running, or woke it with
-  // consent). The fence then pins the generation this read woke.
   const fenceId = ownerFenceId(job, pass);
   let read = await readGitStatus(
     job,
@@ -1239,7 +992,6 @@ async function sampleCheckout(
         worktreeId: job.worktreeId,
         code: read.code,
       });
-      // A sandbox Core lost answers its own way; it is never woken (R89).
       if ((await readSandboxLife(job)) === 'lost') {
         return blockArchive(job, pass, SANDBOX_LOST_BLOCK());
       }
@@ -1276,21 +1028,12 @@ async function sampleCheckout(
   return CONTINUE;
 }
 
-/**
- * The fence id Core admits as the archive's own (`archiveFenceId`), once the
- * job holds a fence that drained the sandbox.
- */
 function ownerFenceId(job: ArchiveJob, pass: ArchivePass): string | undefined {
   return job.safety.drainsSandbox === true
     ? pass.progress.safety?.fenceId
     : undefined;
 }
 
-/**
- * The C0 fence for this attempt, with its intent recorded first. A port
- * failure waits like a fence still draining: the intent stays, so a cancel
- * releases whatever the acquire took.
- */
 async function acquireSafety(
   job: ArchiveJob,
   pass: ArchivePass,
@@ -1318,12 +1061,6 @@ async function acquireSafety(
   return result;
 }
 
-/**
- * The acquire can land after this worker lost the job (a slow call outlasting
- * its lease). A replacement worker of the same attempt adopts the attempt's
- * fence, so it is kept; once the attempt itself is over (cancelled, retried,
- * finished) nothing else will release it, so this worker does, then stops.
- */
 async function assertFenceOwner(
   job: ArchiveJob,
   fence: { readonly sandboxId: string; readonly fenceId: string },
@@ -1348,7 +1085,6 @@ async function assertFenceOwner(
   }
 }
 
-/** Releases a fence; false (logged) when the port could not confirm it. */
 async function releaseFence(
   job: ArchiveJob,
   fence: { readonly sandboxId: string; readonly fenceId: string },
@@ -1369,12 +1105,6 @@ async function releaseFence(
   }
 }
 
-/**
- * An acquire that may have landed without its answer (its intent is still
- * recorded, no fence is): taken again, same attempt, and whatever it holds or
- * drains is released. False when the release is deferred, including when the
- * port fails to answer the re-acquire.
- */
 async function releaseUnansweredFence(
   job: ArchiveJob,
   pass: ArchivePass,
@@ -1390,7 +1120,6 @@ async function releaseUnansweredFence(
   return releaseFence(job, result);
 }
 
-/** Whether the held fence still holds; a port failure is not a yes. */
 async function verifyFence(
   job: ArchiveJob,
   safety: NonNullable<CloudWorktreeArchiveProgressV1['safety']>,
@@ -1410,7 +1139,6 @@ async function verifyFence(
   }
 }
 
-/** Takes the C0 fence for the sampled generation, or blocks without one. */
 async function acquireFence(
   job: ArchiveJob,
   pass: ArchivePass,
@@ -1437,7 +1165,6 @@ async function acquireFence(
   await persist(job, pass, 'FENCED', {
     ...pass.progress,
     pendingIntent: undefined,
-    // A draining fence stopped the sandbox: sample again under it.
     sample:
       job.safety.drainsSandbox === true ? undefined : pass.progress.sample,
     safety: {
@@ -1450,11 +1177,6 @@ async function acquireFence(
   return CONTINUE;
 }
 
-/**
- * Drift (HEAD, branch or generation) under the attempt: the proof is renewed
- * (the fence released, a new one taken after a new sample), bounded per
- * attempt. `repository` moves to its next checkpoint key.
- */
 async function renewFenceAndResample(
   job: ArchiveJob,
   pass: ArchivePass,
@@ -1467,8 +1189,6 @@ async function renewFenceAndResample(
   const { progress } = pass;
   const resamples = (progress.resamples ?? 0) + 1;
   if (resamples > MAX_RESAMPLES) {
-    // Reached only after a refusal or a settled operation: nothing runs
-    // under the key any more.
     return blockArchive(
       job,
       {
@@ -1489,10 +1209,6 @@ async function renewFenceAndResample(
       ),
     );
   }
-  // A draining fence still admits only this job, so it is kept: releasing it
-  // would leave the drained sandbox asleep and ask the person to wake it.
-  // The re-sample under it re-pins the generation (or is refused when Core
-  // no longer holds it).
   const keepFence = ownerFenceId(job, pass) !== undefined;
   if (progress.safety !== undefined && !keepFence) {
     if (!(await releaseFence(job, progress.safety))) {
@@ -1524,10 +1240,6 @@ async function renewFenceAndResample(
   return CONTINUE;
 }
 
-// ---------------------------------------------------------------------------
-// CHECKPOINTING
-// ---------------------------------------------------------------------------
-
 async function checkpointingStep(
   job: ArchiveJob,
   pass: ArchivePass,
@@ -1548,14 +1260,12 @@ async function checkpointingStep(
   return CONTINUE;
 }
 
-/** The fence holds for the next irreversible step, or the user discarded. */
 async function fenceHeld(job: ArchiveJob, pass: ArchivePass): Promise<boolean> {
   if (pass.progress.discarded === true) return true;
   const { safety } = pass.progress;
   return safety !== undefined && verifyFence(job, safety);
 }
 
-/** The pinned facts one repository's checkpoint needs, or an Error. */
 function pinned(
   pass: ArchivePass,
   repository: ArchiveRepository,
@@ -1608,11 +1318,6 @@ async function checkpointRepository(
   return settleCheckpoint(job, pass, repository, entry, answer.operation);
 }
 
-/**
- * The one checkpoint POST: its key and entry persisted first, the guard and
- * the fence verified immediately before. A lost answer keeps the intent; the
- * next pass replays the same key and body.
- */
 async function dispatchCheckpoint(
   job: ArchiveJob,
   pass: ArchivePass,
@@ -1621,10 +1326,6 @@ async function dispatchCheckpoint(
 ): Promise<{ readonly operation: CoreGitOperation } | StepResult> {
   const facts = pinned(pass, repository);
   const key = checkpointKey(job, repository, entry.sub);
-  // A key already recorded may have reached Core with its answer lost. It is
-  // sent again, same key and body, only to learn that operation (ruling
-  // R58), so the fence does not gate it; a success it settles into still
-  // counts only while the fence holds. A new key is gated by the fence.
   const intent = pass.progress.pendingIntent;
   const replay = intent?.kind === 'checkpoint' && intent.idempotencyKey === key;
   if (!replay) {
@@ -1639,7 +1340,6 @@ async function dispatchCheckpoint(
   }
   await assertWorktreeJobGuardHeld(job.guard);
   if (!replay && !(await verifyFence(job, facts.safety))) {
-    // Nothing was sent under the new key.
     return blockArchive(
       job,
       withoutCheckpointIntent(pass),
@@ -1676,8 +1376,6 @@ async function dispatchCheckpoint(
     operation.sandboxId !== job.guard.coreSandboxId ||
     operation.repoId !== facts.repoId
   ) {
-    // Core holds this operation under the key: it is followed to a terminal
-    // state like any other, and its receipt is refused there.
     log.error('cloud worktree archive checkpoint answered another operation', {
       worktreeId: job.worktreeId,
       operationId: operation.id,
@@ -1695,7 +1393,6 @@ async function dispatchCheckpoint(
   return { operation };
 }
 
-/** A checkpoint POST that did not answer with an operation. */
 async function checkpointDispatchFailed(
   job: ArchiveJob,
   pass: ArchivePass,
@@ -1713,7 +1410,6 @@ async function checkpointDispatchFailed(
     error: errorMessage(error),
   });
   if (code === NETWORK_GATE_CODE) {
-    // Refused before anything ran: no operation exists under the key.
     return blockArchive(
       job,
       withoutCheckpointIntent(pass),
@@ -1727,7 +1423,6 @@ async function checkpointDispatchFailed(
     );
   }
   if (status === 409 && code !== null && BUSY_CODES.has(code)) {
-    // Refused before anything ran: the same key is sent again later.
     return waitUntilLater(job, pass, busyRetryAfterMs(error));
   }
   if (
@@ -1735,8 +1430,6 @@ async function checkpointDispatchFailed(
     code !== null &&
     (ASLEEP_CODES.has(code) || code === 'SANDBOX_PROVIDER_GENERATION_MISMATCH')
   ) {
-    // The sandbox slept or its generation moved since the sample: renew the
-    // proof and re-sample, on a new key (the body changes).
     return renewFenceAndResample(job, pass, {
       externalId: repository.externalId,
       entry,
@@ -1750,10 +1443,8 @@ async function checkpointDispatchFailed(
     status === 429 ||
     status >= 500
   ) {
-    // The POST may have been accepted: the intent stays for a replay.
     return waitUntilLater(job, pass, REPLAY_BACKOFF_MS);
   }
-  // A definitive refusal: no operation exists under the key.
   return blockArchive(
     job,
     withoutCheckpointIntent(pass),
@@ -1778,7 +1469,6 @@ function busyRetryAfterMs(error: unknown): number {
   return BUSY_BACKOFF_MS;
 }
 
-/** Reads a dispatched checkpoint operation back; never wakes. */
 async function pollCheckpoint(
   job: ArchiveJob,
   pass: ArchivePass,
@@ -1801,7 +1491,6 @@ async function pollCheckpoint(
       error.status === 404 &&
       error.code !== CORE_CONTRACT_VIOLATION
     ) {
-      // The operation Core acknowledged is gone: its outcome is unknown.
       return blockArchive(
         job,
         {
@@ -1826,7 +1515,6 @@ async function pollCheckpoint(
   }
 }
 
-/** The receipt a SUCCEEDED operation proves, or null when it proves nothing. */
 function receiptOf(
   job: ArchiveJob,
   operation: CoreGitOperation,
@@ -1857,7 +1545,6 @@ function receiptOf(
   });
 }
 
-/** Settles one terminal (or still running) checkpoint operation. */
 async function settleCheckpoint(
   job: ArchiveJob,
   pass: ArchivePass,
@@ -1887,7 +1574,6 @@ async function settleCheckpoint(
         checkpointBlock('checkpoint-cancelled', repository.externalId),
       );
     case 'TIMED_OUT':
-      // Terminal, but without a verified receipt its outcome is unknown.
       return blockArchive(
         job,
         settled,
@@ -1911,7 +1597,6 @@ async function settleCheckpoint(
       checkpointBlock('checkpoint-receipt-invalid', repository.externalId),
     );
   }
-  // A success counts only while the fence still holds.
   if (!(await verifyFence(job, facts.safety))) {
     return blockArchive(job, settled, fenceLostBlock(false));
   }
@@ -1943,10 +1628,6 @@ async function settleCheckpoint(
   return CONTINUE;
 }
 
-/**
- * The checkpoint of this attempt Core may still be running: an operation id
- * not yet settled, or a recorded key whose POST may have been accepted.
- */
 function outstandingCheckpoint(
   job: ArchiveJob,
   pass: ArchivePass,
@@ -1972,21 +1653,12 @@ function outstandingCheckpoint(
   return null;
 }
 
-/**
- * Settles the checkpoint Core may still be running before a block or a
- * requested cancel is honored (ruling R58): the recorded key is replayed to
- * learn its operation, which is polled to a terminal state. Nothing new is
- * dispatched. With no block it settles as usual; under a block it is only
- * reconciled: the block stays, and a success is not counted while the user's
- * choice is pending.
- */
 async function settleOutstandingCheckpoint(
   job: ArchiveJob,
   pass: ArchivePass,
 ): Promise<StepResult> {
   const outstanding = outstandingCheckpoint(job, pass);
   if (outstanding === null) {
-    // A recorded key that names no repository of this attempt.
     await persist(job, pass, pass.step, {
       ...pass.progress,
       pendingIntent: undefined,
@@ -2031,12 +1703,6 @@ async function settleOutstandingCheckpoint(
   return CONTINUE;
 }
 
-/**
- * Settles an outstanding checkpoint within the request's budget before a
- * choice that would act on the attempt. Still unsettled at the deadline: the
- * choice is refused with `cloud-worktree-archiving` (`operation-settling`)
- * and the client asks again.
- */
 async function settleBeforeChoice(
   job: ArchiveJob,
   pass: ArchivePass,
@@ -2068,7 +1734,6 @@ async function settleBeforeChoice(
   return current;
 }
 
-/** Checkpoint refusals the user can act on, by Core code. */
 const CHECKPOINT_FAILURE_REASONS: Readonly<Record<string, string>> = {
   GIT_CHECKPOINT_PUSH_REJECTED: 'push-rejected',
   GIT_CREDENTIALS_UNAVAILABLE: 'credentials-unavailable',
@@ -2077,7 +1742,6 @@ const CHECKPOINT_FAILURE_REASONS: Readonly<Record<string, string>> = {
   GIT_HEAD_UNBORN: 'head-unborn',
 };
 
-/** Allowlisted details of a failed git operation. */
 function failureDetails(
   operation: CoreGitOperation,
 ): CloudWorktreeErrorDetails {
@@ -2112,7 +1776,6 @@ async function checkpointFailed(
         checkpointBlock('checkpoint-outcome-unknown', repository.externalId),
       );
     }
-    // Reconcile the checkout under the held fence, then one new key.
     await persist(job, pass, 'FENCED', {
       ...pass.progress,
       pendingIntent: undefined,
@@ -2136,7 +1799,6 @@ async function checkpointFailed(
     });
   }
   if (code !== null && BUSY_CODES.has(code)) {
-    // Core settled the key as a barrier: a new key, after the backoff.
     await persist(job, pass, 'CHECKPOINTING', {
       ...pass.progress,
       pendingIntent: undefined,
@@ -2161,7 +1823,6 @@ async function checkpointFailed(
     );
   }
   if (code === 'GIT_CHECKPOINT_LFS_UNSUPPORTED') {
-    // Core refused an LFS-filtered tree: nothing was saved.
     return blockArchive(
       job,
       pass,
@@ -2183,10 +1844,6 @@ async function checkpointFailed(
     ),
   );
 }
-
-// ---------------------------------------------------------------------------
-// TEARDOWN
-// ---------------------------------------------------------------------------
 
 type TeardownOutcome = NonNullable<CloudWorktreeArchiveProgressV1['teardown']>;
 
@@ -2211,11 +1868,6 @@ async function finishTeardown(
   return CONTINUE;
 }
 
-/**
- * The fence for the next irreversible step: the held one verified, the
- * explicit discard, or (after a retry of a lost fence) a new one for this
- * attempt. False when there is none; a wait while a new one drains.
- */
 async function ensureFence(
   job: ArchiveJob,
   pass: ArchivePass,
@@ -2260,8 +1912,6 @@ async function teardownStep(
     return pollTeardown(job, pass, progress.teardownCommandId);
   }
   if (progress.pendingIntent?.kind !== 'teardown') {
-    // Nothing dispatched yet: the fence (or the discard) first, and nothing
-    // is torn down on a sandbox that is not running (never a wake).
     const fence = await ensureFence(job, pass);
     if (fence === false) return blockArchive(job, pass, fenceLostBlock(false));
     if (fence !== true) return fence;
@@ -2291,11 +1941,6 @@ async function teardownStep(
   return dispatchTeardown(job, pass);
 }
 
-/**
- * The one teardown POST under `teardown:<id>:<attempt>`: intent first, the
- * guard verified immediately before. Core replays the same key, so a lost
- * answer never runs the hooks twice.
- */
 async function dispatchTeardown(
   job: ArchiveJob,
   pass: ArchivePass,
@@ -2337,7 +1982,6 @@ async function dispatchTeardown(
       });
     }
     if (status === 409 && code !== null && BUSY_CODES.has(code)) {
-      // Termination not confirmed yet: pending, the same key later.
       return waitUntilLater(job, pass, busyRetryAfterMs(error));
     }
     if (
@@ -2348,7 +1992,6 @@ async function dispatchTeardown(
       status === 429 ||
       status >= 500
     ) {
-      // Ambiguous dispatch: the same key replays later.
       return waitUntilLater(job, pass, REPLAY_BACKOFF_MS);
     }
     return finishTeardown(job, pass, {
@@ -2424,14 +2067,6 @@ async function pollTeardown(
   }
 }
 
-/**
- * Why a teardown that Core ended unsuccessfully is a warning (ruling R55). An
- * exit code confirms the hooks' process exited. Without one (FAILED,
- * CANCELLED or TIMED_OUT and no exit), its termination is unconfirmed: the
- * job still goes on to the stop, which ends the provider session and any
- * live child, and ARCHIVED still waits for a confirmed stopped read. The
- * reason outlives the job on the archive outcome.
- */
 function teardownFailureReason(
   status: 'FAILED' | 'CANCELLED' | 'TIMED_OUT',
   exitCode: number | null,
@@ -2447,15 +2082,6 @@ function teardownFailureReason(
   }
 }
 
-// ---------------------------------------------------------------------------
-// STOPPING → ARCHIVED
-// ---------------------------------------------------------------------------
-
-/**
- * Confirms the stop by the sandbox's own state, requesting it while the
- * sandbox still runs. A stop answer (or its loss) proves nothing; neither do
- * transport errors, 5xx or a FAILED state that is not Core's confirmed loss.
- */
 async function stoppingStep(
   job: ArchiveJob,
   pass: ArchivePass,
@@ -2475,11 +2101,6 @@ async function stoppingStep(
   }
 }
 
-/**
- * The stop request: the fence (or the discard) and then the guard confirmed
- * immediately before it, its intent recorded. Its answer is not trusted; the
- * next pass reads the state.
- */
 async function dispatchStop(
   job: ArchiveJob,
   pass: ArchivePass,
@@ -2505,14 +2126,11 @@ async function dispatchStop(
   return WAIT;
 }
 
-/** The terminal write, after the fence held through the stop is released. */
 async function finishArchive(
   job: ArchiveJob,
   pass: ArchivePass,
 ): Promise<StepResult> {
   const { safety } = pass.progress;
-  // The sandbox is stopped, but a fence left held would refuse its next
-  // wake (the worktree's restore): an unconfirmed release waits.
   if (
     !(await (safety === undefined
       ? releaseUnansweredFence(job, pass)
@@ -2535,22 +2153,11 @@ async function finishArchive(
   return { next: 'archived' };
 }
 
-// ---------------------------------------------------------------------------
-// Explicit choices
-// ---------------------------------------------------------------------------
-
-/**
- * Back to READY, only before teardown and once nothing is outstanding: an
- * unsettled checkpoint is reconciled first (the fence stays meanwhile), a
- * fence taken or possibly taken is released, and the CAS ends the job.
- */
 async function cancelArchive(
   job: ArchiveJob,
   pass: ArchivePass,
 ): Promise<StepResult> {
   if (!isCancellableStep(pass.step)) throw cloudWorktreeChanged();
-  // Recorded before any cleanup, so a deferred release or a failed call
-  // never lets a later pass carry on with the archive.
   if (pass.progress.cancelRequested !== true) {
     await persist(job, pass, pass.step, {
       ...pass.progress,
@@ -2558,7 +2165,6 @@ async function cancelArchive(
     });
   }
   if (checkpointUnsettled(pass.progress)) {
-    // Settle the operation first; the cancel follows on a later pass.
     return settleOutstandingCheckpoint(job, pass);
   }
   const { safety } = pass.progress;
@@ -2590,7 +2196,6 @@ async function cancelArchive(
   return { next: 'cancelled' };
 }
 
-/** A choice only counts when the current block offers it. */
 function assertOffered(
   pass: ArchivePass,
   choice: CloudWorktreeArchiveChoice,
@@ -2606,12 +2211,9 @@ async function applyChoice(
   job: ArchiveJob,
   pass: ArchivePass,
   choice: CloudWorktreeArchiveChoice,
-  /** A retry is asking to archive again: its new attempt's wake consent. */
   retryWakeConsent = false,
 ): Promise<StepResult> {
   if (choice !== 'cancel' && checkpointUnsettled(pass.progress)) {
-    // Ruling R58: a retry, discard or wake waits for the checkpoint Core may
-    // still be running (a cancel waits durably instead, `cancelRequested`).
     return applyChoice(
       job,
       await settleBeforeChoice(job, pass),
@@ -2621,8 +2223,6 @@ async function applyChoice(
   }
   switch (choice) {
     case 'cancel': {
-      // Cancel is also accepted while still working before teardown, but a
-      // block must offer it.
       if (pass.progress.block !== undefined) assertOffered(pass, 'cancel');
       if (!isCancellableStep(pass.step)) throw cloudWorktreeChanged();
       return cancelArchive(job, pass);
@@ -2641,8 +2241,6 @@ async function applyChoice(
     case 'retry': {
       assertOffered(pass, 'retry');
       const { safety } = pass.progress;
-      // The same attempt re-takes a draining fence by its id: Core refuses a
-      // released id, so it is kept rather than released and re-acquired.
       const keepFence =
         pass.step !== 'CHECKPOINT_BLOCKED' &&
         ownerFenceId(job, pass) !== undefined;
@@ -2654,7 +2252,6 @@ async function applyChoice(
         return waitUntilLater(job, pass, REPLAY_BACKOFF_MS);
       }
       if (pass.step === 'CHECKPOINT_BLOCKED') {
-        // A new attempt: new keys, nothing of the old one reused.
         await persist(job, pass, pass.step, {
           ...pass.progress,
           safety: undefined,
@@ -2669,7 +2266,6 @@ async function applyChoice(
         job.guard = next;
         return CONTINUE;
       }
-      // Retain cleanup ownership while the same attempt re-takes its fence.
       if (keepFence) {
         await recordIntent(job, pass, 'safety', intentKey(job, 'safety'));
       }
@@ -2734,11 +2330,6 @@ async function applyChoice(
   }
 }
 
-// ---------------------------------------------------------------------------
-// Entry points
-// ---------------------------------------------------------------------------
-
-/** What a job needs from the row besides its guard. */
 async function readJobContext(worktreeId: number): Promise<{
   readonly externalId: string;
   readonly workspaceId: number;
@@ -2802,12 +2393,6 @@ async function releaseLease(worktreeId: number, token: string): Promise<void> {
   }
 }
 
-/**
- * Advances the archive job of `worktreeId` for a caller already holding its
- * lease (`guard`) until `deadlineMs` (epoch ms): the job ends (ARCHIVED, or
- * READY after a cancel), blocks for the user, or answers pending. The lease
- * stays the caller's to release.
- */
 export async function advanceCloudWorktreeArchiveJob(
   deps: CloudWorktreeArchiveDependencies,
   worktreeId: number,
@@ -2821,11 +2406,6 @@ export async function advanceCloudWorktreeArchiveJob(
   return runArchive(job, { respectBackoff: false });
 }
 
-/**
- * Takes the lease of an ARCHIVING worktree and advances its job (the sweep's
- * and a repeated start's entry). Honors the durable next-attempt time; never
- * applies a choice, so a blocked archive stays blocked.
- */
 export async function resumeCloudWorktreeArchiveJob(
   deps: CloudWorktreeArchiveDependencies,
   worktreeId: number,
@@ -2869,11 +2449,9 @@ export interface CloudWorktreeArchiveContinuation {
   readonly worktreeExternalId: string;
   readonly expectedArchiveAttempt: number;
   readonly expectedRevision: number;
-  /** The aggregate `revision` the caller saw, when it names one (CAN-4158). */
   readonly expectedAggregateRevision?: number;
 }
 
-/** Continues only the owner's observed archive; never starts or chooses. */
 export async function continueCloudWorktreeArchiveJob(
   deps: CloudWorktreeArchiveDependencies,
   input: CloudWorktreeArchiveContinuation,
@@ -2897,37 +2475,15 @@ export async function continueCloudWorktreeArchiveJob(
   });
 }
 
-/** The request to start (or nudge) a worktree's archive. */
 export interface CloudWorktreeArchiveStart {
   readonly userId: number;
   readonly worktreeExternalId: string;
-  /** The `lifecycleRevision` the caller acted on. */
   readonly expectedRevision: number;
-  /**
-   * The user's explicit consent to wake (bill) a sleeping sandbox to save
-   * it. Funded here, like the consent an archive gives on its own: an
-   * explicit wake the user cannot fund is refused with that refusal, while
-   * an archive without one records no consent instead (CAN-6981).
-   */
   readonly wake?: boolean;
-  /**
-   * No user asked for this archive (a former member's worktrees): it records
-   * no wake consent, so a sleeping sandbox blocks for a choice.
-   */
   readonly system?: boolean;
-  /** The aggregate `revision` the caller saw, when it names one (CAN-4158). */
   readonly expectedAggregateRevision?: number;
 }
 
-/**
- * Whether an archive a user asked for may wake its sleeping sandbox to save
- * it: asking to archive is consent (CAN-6981), within what the user can fund
- * (R73, R75). The only place the job decides funding: a caller's `wake` flag
- * is never taken as funded. Fails closed: an explicit wake the gate refuses,
- * or cannot read, is refused with it; an archive that only asked records no
- * consent, so a sleeping sandbox blocks for the wake choice. An archive no
- * one asked for (`system`) never consents.
- */
 async function consentsToArchiveWake(
   deps: CloudWorktreeArchiveDependencies,
   input: Pick<CloudWorktreeArchiveStart, 'userId' | 'wake' | 'system'>,
@@ -2936,7 +2492,6 @@ async function consentsToArchiveWake(
   if (input.system === true) return false;
   const gate = deps.assertArchiveWakeFundable;
   if (gate === undefined) {
-    // A wiring without the gate can fund nothing.
     if (input.wake === true) {
       throw new Error('An archive wake needs the spend gate.');
     }
@@ -2954,11 +2509,6 @@ async function consentsToArchiveWake(
   }
 }
 
-/**
- * An archive paused only because it may not wake its sleeping sandbox: one
- * the user asks for again takes the wake choice instead of showing the
- * pause again (CAN-6981).
- */
 function pausedForWake(row: { readonly archiveProgress: unknown }): boolean {
   return (
     parseCloudWorktreeArchiveProgress(row.archiveProgress)?.block?.code ===
@@ -2966,12 +2516,6 @@ function pausedForWake(row: { readonly archiveProgress: unknown }): boolean {
   );
 }
 
-/**
- * A request to archive a worktree already archiving: the job goes on as it
- * stands, unless it is paused only to ask to wake, which the request
- * answers through the wake choice when it consents. A choice that lost a
- * race (another tab chose, a worker holds the lease) resumes instead.
- */
 async function resumeAskedArchive(
   deps: CloudWorktreeArchiveDependencies,
   input: CloudWorktreeArchiveStart,
@@ -2999,16 +2543,6 @@ async function resumeAskedArchive(
   return resumeCloudWorktreeArchiveJob(deps, row.id, { deadlineMs });
 }
 
-/**
- * Starts the owner's worktree archive: under the project lock and then the
- * worktree lock, re-reading ownership, the parent and the row, a READY
- * worktree at `expectedRevision` is fenced (ARCHIVING, a new attempt, the
- * lease) and advanced within the request's budget. A worktree already
- * archiving is advanced (the revision it moved to is not required); one
- * already archived answers so. Not found for another owner's or a purged
- * one; a typed refusal for a worktree whose setup is unfinished or whose
- * recovery runs.
- */
 export async function startCloudWorktreeArchiveJob(
   deps: CloudWorktreeArchiveDependencies,
   input: CloudWorktreeArchiveStart,
@@ -3053,9 +2587,7 @@ export async function startCloudWorktreeArchiveJob(
     ) {
       throw new CloudNotFoundError('worktree not found');
     }
-    // Before the revision check: a combine's claim moved it.
     await assertWorktreeNotCombiningLocked(tx, current.activeCombineId);
-    // Raced with another start: that fence is this request's too.
     if (current.state === 'ARCHIVING') return null;
     if (
       current.lifecycleRevision !== input.expectedRevision ||
@@ -3071,8 +2603,6 @@ export async function startCloudWorktreeArchiveJob(
       throw new CloudWorktreeError('cloud-worktree-recovery-in-progress');
     }
     if (current.state !== 'READY') {
-      // A setup that never finished is cancelled, not archived (C1); a
-      // worktree whose VM is ARCHIVED already is retained by the lifecycle.
       throw new CloudWorktreeError('cloud-worktree-archive-first', {
         details: {
           reason:
@@ -3089,7 +2619,6 @@ export async function startCloudWorktreeArchiveJob(
       ttlMs: WORKTREE_JOB_LEASE_MS,
       archive: { wakeConsent },
     });
-    // Another job holds the worktree's lease: still settling, try again.
     if (established === null) {
       throw new CloudWorktreeError('cloud-worktree-provisioning-in-progress');
     }
@@ -3112,7 +2641,6 @@ export async function startCloudWorktreeArchiveJob(
   }
 }
 
-/** The user's explicit choice on an archive, for the attempt they saw. */
 export interface CloudWorktreeArchiveChoiceRequest {
   readonly userId: number;
   readonly worktreeExternalId: string;
@@ -3120,14 +2648,6 @@ export interface CloudWorktreeArchiveChoiceRequest {
   readonly choice: CloudWorktreeArchiveChoice;
 }
 
-/**
- * Applies the owner's choice to the archive attempt they saw, under the
- * job's lease: one the current block offers (retry, discard, wake), or a
- * cancel before teardown. Then advances within the request's budget. A
- * stale attempt, a choice not offered, or a cancel after teardown is
- * `cloud-worktree-changed`; a lease another worker holds answers
- * `cloud-worktree-archiving` with when to try again.
- */
 export async function chooseCloudWorktreeArchiveJob(
   deps: CloudWorktreeArchiveDependencies,
   input: CloudWorktreeArchiveChoiceRequest,
@@ -3150,7 +2670,6 @@ export async function chooseCloudWorktreeArchiveJob(
   ) {
     throw cloudWorktreeChanged();
   }
-  // A retry starts a new attempt, asked for as the archive was (CAN-6981).
   const retryWakeConsent =
     input.choice === 'retry' &&
     (await consentsToArchiveWake(deps, { userId: input.userId }, row));

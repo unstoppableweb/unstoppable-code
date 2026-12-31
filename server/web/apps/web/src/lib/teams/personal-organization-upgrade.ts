@@ -17,7 +17,6 @@ import {
 } from './personal-organization';
 import { TeamServiceError } from './team-permissions';
 
-/** Durable marker survives a failed follow-up. Replay retries only invalidation. */
 async function completeInvalidation(
   receiptId: number,
   organizationId: number,
@@ -41,7 +40,6 @@ async function completeInvalidation(
   }
 }
 
-/** Account refresh also replays pending policy invalidations after a lost response. */
 export async function retryPersonalOrganizationUpgradeInvalidations(
   userId: number,
 ): Promise<void> {

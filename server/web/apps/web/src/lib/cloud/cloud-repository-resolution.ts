@@ -1,24 +1,3 @@
-// ---------------------------------------------------------------------------
-// Repository project provisioning (REG-3021): GitHub identity resolution and
-// Create new. Server-only.
-//
-// Everything here uses the signed-in user's own token (a Core installation
-// token never substitutes for the user's authorization) and makes no Core
-// call. An existing source resolves to GitHub's stable ids: the picker by the
-// repository id it pinned, a URL by owner/name, a created repository by the
-// id its POST returned. The identity is accepted only when the stable owner
-// id and login match the installation, the user can write, the repository is
-// unarchived with a default-branch head, the installation covers it, and
-// REG-3020's current target hands back an adopted Core source. With the
-// multi-repo creation switch open, a root canopy.json `repos[]` resolves each
-// child by the same rules (REG-3023) and composes one snapshot for the root.
-//
-// Create new sends its single POST only after the durable claim, every
-// precondition and CREATE_DISPATCHED are recorded; the receipt is recorded
-// before any other await. A lost answer is CREATE_UNCERTAIN: never a second
-// POST, never adoption of a same-named repository.
-// ---------------------------------------------------------------------------
-
 import {
   evaluateRepositoryCreationCapability,
   type GitHubRepositoryCreateRefusal,
@@ -53,19 +32,15 @@ import type {
   CloudWorkspaceRepositoryMetadata,
 } from './cloud-repository-store';
 
-/** `cloud_workspace_repositories.description` column width. */
 const DESCRIPTION_COLUMN_MAX_LENGTH = 1024;
 
-/** A repository resolved and validated for one provisioning attempt. */
 export interface ResolvedRepository {
   readonly identity: CloudRepositoryResolvedIdentity;
   readonly metadata: CloudWorkspaceRepositoryMetadata;
-  /** Each canopy.json child's, in `identity.children` order (REG-3023). */
   readonly childMetadata: readonly CloudWorkspaceRepositoryMetadata[];
   readonly snapshot: CloudManifestSnapshot;
 }
 
-/** A canopy.json child resolved like the root, with its own scripts. */
 interface ResolvedChild {
   readonly identity: CloudRepositoryChildIdentity;
   readonly metadata: CloudWorkspaceRepositoryMetadata;
@@ -74,10 +49,6 @@ interface ResolvedChild {
 
 type IdentityFields = Omit<CloudRepositoryResolvedIdentity, 'children'>;
 
-/**
- * The GitHub reads and the REG-3020 target a re-verification needs; a
- * provisioning run is one, and so is a combined project's authorization.
- */
 export type CloudRepositoryGitHubRun = Pick<
   ProvisioningRun,
   'github' | 'target'
@@ -87,10 +58,6 @@ type CreateNewSource = Extract<
   CloudRepositorySourceInput,
   { source: 'create-new' }
 >;
-
-// ---------------------------------------------------------------------------
-// Reads
-// ---------------------------------------------------------------------------
 
 async function listInstallations(
   run: CloudRepositoryGitHubRun,
@@ -117,12 +84,6 @@ function sameLogin(left: string, right: string): boolean {
   return left.toLowerCase() === right.toLowerCase();
 }
 
-/**
- * Whether the installation exposes the repository to this user right now. An
- * all-repositories installation covers every repository its account owns; a
- * selected one is scanned through the same page range as the picker. An
- * incomplete scan cannot prove missing access and stays a setup failure.
- */
 async function installationCovers(
   run: CloudRepositoryGitHubRun,
   installation: GitHubUserInstallation,
@@ -158,10 +119,6 @@ async function installationCovers(
   return false;
 }
 
-/**
- * The checks every resolution shares, in the order the user can act on them,
- * ending with REG-3020's current target (its adopted Core source).
- */
 async function eligibleSource(
   run: CloudRepositoryGitHubRun,
   repository: GitHubUserRepository,
@@ -190,7 +147,6 @@ async function eligibleSource(
   return run.target(installation.id);
 }
 
-/** The branch head every read of one repository is pinned to (A4). */
 async function readHead(
   run: ProvisioningRun,
   repository: GitHubUserRepository,
@@ -200,17 +156,12 @@ async function readHead(
     port.getBranchHead(token, repository.owner.login, repository.name, branch),
   );
   if (head === null) throw repositoryFailure('cloud-repository-empty');
-  // GitHub followed a rename between the two reads: read again later.
   if (head.name !== branch) {
     throw repositoryFailure('cloud-repository-provisioning-failed');
   }
   return head.commitSha;
 }
 
-/**
- * The default-branch head and the manifest pinned to it (A4). A multi-repo
- * root (switch open) resolves its children and composes the v2 snapshot.
- */
 async function readSnapshot(
   run: ProvisioningRun,
   repository: GitHubUserRepository,
@@ -252,10 +203,6 @@ async function readSnapshot(
   return { snapshot: composed.snapshot, children };
 }
 
-/**
- * The frozen children, built only here: from the composed snapshot's `repos`
- * (same order, `manifestRepoId` = its id), each as resolved on GitHub.
- */
 function childrenOf(
   snapshot: CloudManifestSnapshot,
   resolved: readonly ResolvedChild[],
@@ -291,7 +238,6 @@ function metadataOf(
   };
 }
 
-/** The identity fields of a repository that passed every check. */
 async function eligibleIdentity(
   run: ProvisioningRun,
   repository: GitHubUserRepository,
@@ -341,7 +287,6 @@ async function resolveWith(
   };
 }
 
-/** The installation of a repository's owner, an active one first. */
 function ownerInstallation(
   installations: readonly GitHubUserInstallation[],
   repository: GitHubUserRepository,
@@ -364,12 +309,6 @@ function fullNameOf(identity: {
   return `${identity.ownerLogin}/${identity.repoName}`;
 }
 
-/**
- * One canopy.json child: `GET /repos/{owner}/{repo}` with the user's token,
- * its owner's installation, the root's eligibility rules, its default-branch
- * head and its own manifest there. A repository already mounted (the root's
- * or another child's) is an invalid manifest: one mount per repository.
- */
 async function resolveChild(
   run: ProvisioningRun,
   child: CloudManifestMultiRepoChild,
@@ -406,11 +345,6 @@ async function resolveChild(
   };
 }
 
-/**
- * Each canopy.json child in manifest order (REG-3023), resolved by the rules
- * the root is, reusing one installation listing. A failure keeps the root's
- * typed code and names the child (`repositoryFullName`).
- */
 async function resolveChildRepositories(
   run: ProvisioningRun,
   children: readonly CloudManifestMultiRepoChild[],
@@ -444,11 +378,6 @@ function installationById(
   return installation;
 }
 
-// ---------------------------------------------------------------------------
-// Existing sources and a confirmed new repository
-// ---------------------------------------------------------------------------
-
-/** A picked repository: by the id and installation the picker pinned. */
 export async function resolvePickedRepository(
   run: ProvisioningRun,
   source: Extract<CloudRepositorySourceInput, { source: 'github-picker' }>,
@@ -459,7 +388,6 @@ export async function resolvePickedRepository(
   return resolveWith(run, repository, installation, installations);
 }
 
-/** A URL: by owner/name, then GitHub's stable ids and its owner's installation. */
 export async function resolveUrlRepository(
   run: ProvisioningRun,
   source: Extract<CloudRepositorySourceInput, { source: 'github-url' }>,
@@ -480,7 +408,6 @@ export async function resolveUrlRepository(
   );
 }
 
-/** A repository this attempt created: only by the receipt's id. */
 export async function resolveCreatedRepository(
   run: ProvisioningRun,
   source: CreateNewSource,
@@ -492,11 +419,6 @@ export async function resolveCreatedRepository(
   return resolveWith(run, repository, installation, installations);
 }
 
-/**
- * One frozen repository: the same stable id, owner and name (and, before the
- * workspace exists, default branch), installation and adopted source, still
- * writable and covered.
- */
 async function revalidateFrozen(
   run: ProvisioningRun,
   frozen: IdentityFields,
@@ -548,15 +470,6 @@ function sameChildren(
   );
 }
 
-/**
- * Resumption of a frozen identity: the same repository (stable id, owner and
- * name), installation and adopted source, still writable and covered, and so
- * is every frozen canopy.json child. A rename, transfer or changed source is
- * identity-changed, never silently a second project. Before the workspace
- * exists the snapshot is read at the frozen default branch and its children
- * must resolve to exactly the frozen ones; afterwards the stored snapshot
- * stands, no manifest is read and each child is re-checked by its id.
- */
 export async function revalidateFrozenRepository(
   run: ProvisioningRun,
   frozen: CloudRepositoryResolvedIdentity,
@@ -603,7 +516,6 @@ export async function revalidateFrozenRepository(
   };
 }
 
-/** A repository a project already stores, as its row names it. */
 export interface CloudStoredRepositoryAccess {
   readonly providerRepoId: string;
   readonly ownerLogin: string;
@@ -612,15 +524,6 @@ export interface CloudStoredRepositoryAccess {
   readonly coreProjectSourceId: string;
 }
 
-/**
- * Fresh authorization for repositories other projects already store (Add
- * repository): each must still be the same repository (stable id, owner and
- * name), writable by this user, unarchived, covered by the stored
- * installation, and that installation's current target must hand back the
- * stored Core source. Only the user's token and the current generation are
- * used, never anything another project recorded. Throws the typed failure,
- * naming the repository.
- */
 export async function reverifyStoredRepositories(
   run: CloudRepositoryGitHubRun,
   repositories: readonly CloudStoredRepositoryAccess[],
@@ -649,10 +552,6 @@ export async function reverifyStoredRepositories(
   }
 }
 
-// ---------------------------------------------------------------------------
-// Create new
-// ---------------------------------------------------------------------------
-
 function capabilityFailure(
   state: Exclude<GitHubRepositoryCreationCapabilityState, 'READY'>,
 ): CloudRepositoryTypedFailure {
@@ -662,7 +561,6 @@ function capabilityFailure(
     case 'NEEDS_INSTALL':
       return connectionFailure('github-cloud-needs-install');
     case 'NEEDS_APPROVAL':
-      // No dedicated code: the installation does not allow creating here.
       return repositoryFailure('cloud-repository-forbidden');
   }
 }
@@ -705,10 +603,6 @@ function creationUncertain(run: ProvisioningRun): CloudRepositoryError {
   });
 }
 
-/**
- * A dispatch with no receipt is uncertain. Recording it is best effort: when
- * this lease is refused, the next holder records the same thing.
- */
 export async function markCreationUncertain(
   run: ProvisioningRun,
 ): Promise<CloudRepositoryError> {
@@ -718,11 +612,6 @@ export async function markCreationUncertain(
   return creationUncertain(run);
 }
 
-/**
- * Only the lease that saw the definitive answer may return the attempt to
- * ADMITTED; if this lease was refused meanwhile, a later holder marks it
- * uncertain instead (A1).
- */
 async function undoDispatch(run: ProvisioningRun): Promise<void> {
   await run.deps.store.persistCreationProgress(run.lease, {
     phase: 'ADMITTED',
@@ -734,8 +623,6 @@ async function assertNameFree(
   installation: GitHubUserInstallation,
   name: string,
 ): Promise<void> {
-  // A preflight only: it can reject an existing name but never proves the
-  // POST is idempotent.
   const existing = await run.github((port, token) =>
     port.getRepository(token, installation.accountLogin, name),
   );
@@ -748,12 +635,6 @@ async function assertNameFree(
   }
 }
 
-/**
- * Create the repository with one POST and return its receipt (GitHub's
- * repository id). Every precondition is checked against fresh installation
- * evidence and the current target first; CREATE_DISPATCHED is fenced and
- * persisted immediately before the POST.
- */
 export async function dispatchCreateNew(
   run: ProvisioningRun,
   source: CreateNewSource,
@@ -784,7 +665,6 @@ export async function dispatchCreateNew(
       description: source.description ?? null,
     });
   } catch {
-    // Not a classified GitHub answer: the request may have been sent.
     throw await markCreationUncertain(run);
   }
   switch (outcome.outcome) {

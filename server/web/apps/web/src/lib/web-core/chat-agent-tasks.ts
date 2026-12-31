@@ -1,8 +1,3 @@
-// A cloud chat's agent tasks, background work and wake turns over the web
-// core (CAN-6107). Each operation calls the service its `/api/cloud` route
-// calls, with the route's access check and flag gate, so REST and the web
-// core answer alike.
-
 import 'server-only';
 import {
   CORE_CHAT_AGENT_TASK_INSTRUCTION_DEFINITIONS,
@@ -59,7 +54,6 @@ const INSTRUCTIONS = CORE_CHAT_AGENT_TASK_INSTRUCTION_DEFINITIONS;
 const notFound = (): WebCoreError =>
   refuse('not_found', 'The chat was not found.');
 
-/** The flag gate the routes answer as unavailable, as a typed refusal. */
 const unavailable = (
   reason: 'agent_tasks_off' | 'core_unsupported',
 ): WebCoreError =>
@@ -67,19 +61,16 @@ const unavailable = (
     details: { reason },
   });
 
-/** An event bound before every seq: the stream read from its newest row. */
 const EVERY_EVENT = '999999999999999999';
 
 const fitsTranscriptPage = (page: unknown): boolean =>
   Buffer.byteLength(JSON.stringify(page)) <=
   CORE_CHAT_AGENT_TASK_TRANSCRIPT_PAGE_MAX_BYTES;
 
-/** JSON as the wire carries it: an absent optional field drops out. */
 function json(value: unknown): CanopyJsonValue {
   return JSON.parse(JSON.stringify(value ?? null));
 }
 
-/** Any other service failure, as the refusal its route would answer. */
 const failed = (keyed: boolean) => (error: unknown) =>
   translated(error, keyed, () => null);
 
@@ -93,7 +84,6 @@ async function readTarget(
   return target;
 }
 
-/** The chat when the caller holds `capability` on it, as the routes check. */
 async function chatAccess(
   session: WebCoreSession,
   chatId: string,
@@ -107,7 +97,6 @@ async function chatAccess(
   return access;
 }
 
-/** The routes' 400 for a cursor the service or Core cannot read. */
 const badCursor =
   (field: 'cursor' | 'before') =>
   (error: unknown): never => {
@@ -124,7 +113,6 @@ function notStoppable(): WebCoreError {
   });
 }
 
-/** A stop's refusal, as the stop routes answer it. */
 function stopRefusal(
   result: Exclude<
     CloudAgentTaskStopResult | CloudAgentTaskStopAllResult,
@@ -156,13 +144,10 @@ async function stopTasks(
 }
 
 function sessionless(error: unknown): never {
-  // A chat without a Core session has no tasks: the routes' 404.
   if (error instanceof CloudNotFoundError) throw notFound();
   throw error;
 }
 
-// No `available` predicate: it sees only the session, but the flag is
-// evaluated for each chat's owner, so each handler gates as its route does.
 export const WEB_CORE_CHAT_AGENT_TASK_OPERATIONS = {
   'core.chat.agentTask.list': defineWebCoreOperation(
     'core.chat.agentTask.list',
@@ -175,7 +160,6 @@ export const WEB_CORE_CHAT_AGENT_TASK_OPERATIONS = {
         .catch(failed(false));
       if (!page.available) throw unavailable('core_unsupported');
       return {
-        // The snapshot's row shape, so a client reads both alike.
         tasks: page.tasks.flatMap((task) => {
           const parsed = parseCoreAgentTask(task);
           return parsed.ok ? [json(parsed.value)] : [];
@@ -189,12 +173,9 @@ export const WEB_CORE_CHAT_AGENT_TASK_OPERATIONS = {
     'core.chat.agentTask.transcript.page',
     QUERIES['core.chat.agentTask.transcript.page'],
     async ({ session, params }) => {
-      // As the route answers: Core mints UUID-shaped task ids only.
       if (!isAgentTaskId(params.taskId))
         throw refuse('not_found', 'The task was not found.');
       const target = await readTarget(session, params.chatId);
-      // A page over the budget is read again with half the rows, so Core
-      // still sets `before` and no row is cut; only one huge row is refused.
       for (
         let limit = params.limit ?? AGENT_TASK_TRANSCRIPT_PAGE_DEFAULT;
         ;
@@ -211,7 +192,6 @@ export const WEB_CORE_CHAT_AGENT_TASK_OPERATIONS = {
           .catch(badCursor('before'))
           .catch(failed(false));
         if (!page.available) throw unavailable('core_unsupported');
-        // The list's row shape; a row the list drops is not found here either.
         const task = parseCoreAgentTask(page.task);
         if (!task.ok) throw refuse('not_found', 'The task was not found.');
         const result = {
@@ -222,9 +202,6 @@ export const WEB_CORE_CHAT_AGENT_TASK_OPERATIONS = {
         };
         if (fitsTranscriptPage(result)) return result;
         if (limit > 1) continue;
-        // Core pages messages and events side by side, so one row of each
-        // can still overflow: send the message and hold the event stream
-        // where this page began, for the next page to carry.
         const split = {
           ...result,
           events: [],
@@ -251,7 +228,6 @@ export const WEB_CORE_CHAT_AGENT_TASK_OPERATIONS = {
     QUERIES['core.chat.agentWork.get'],
     async ({ session, params }) => {
       const access = await chatAccess(session, params.chatId, 'VIEW');
-      // As the controls route: no stop for a member who may only view.
       const controls = access.actor.capabilities.includes('PROMPT')
         ? await readChatAgentTaskControls(access.chat).catch(failed(false))
         : NO_AGENT_TASK_CONTROLS;
@@ -259,6 +235,7 @@ export const WEB_CORE_CHAT_AGENT_TASK_OPERATIONS = {
         return { controls, backgroundWork: null, wakeParked: null };
       const { snapshot } = await loadOwnedConversationSnapshot(access.chat, {
         limit: 1,
+        activity: false,
       }).catch((error: unknown) =>
         translated(error, false, conversationRouteError),
       );
@@ -330,8 +307,6 @@ export const WEB_CORE_CHAT_AGENT_TASK_OPERATIONS = {
       ).catch(failed(false));
       if (result === null)
         throw refuse('not_found', 'The worktree was not found.');
-      // shortcut: the service does not say whether the flag or Core refused,
-      // so no details.reason; upgrade when a client needs to tell them apart.
       if (!result.available)
         throw refuse(
           'capability_unavailable',

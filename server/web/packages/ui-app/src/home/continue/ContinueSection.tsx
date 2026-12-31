@@ -29,44 +29,26 @@ import {
   type ContinueLastViewed,
 } from './continue-attention';
 
-/**
- * One interrupted chat or pipeline, named instead of counted. The row reads
- * `{prefix} {title} {suffix}`, such as "Resume Fix login" or "Fix login
- * waiting for Codex reset", with `Interrupted · {kind} · {worktree} ·
- * {workspace}` as context; blank context segments are left out.
- */
 export interface ContinueInterruptedSession {
-  /** Non-empty display title; hosts fall back to the count row otherwise. */
   readonly title: string;
   readonly prefix?: string;
   readonly suffix?: string;
-  /** A kind label for entries that are not chats, such as "Pipeline". */
   readonly kindLabel?: string;
   readonly worktreeName?: string;
   readonly workspaceName?: string;
-  /** The chat's worktree; a matching Last viewed offer merges into this row. */
   readonly mergeTarget?: ContinueInterruptedTarget;
-  /** Navigates to the session without resuming it; absent without a destination. */
   readonly onOpen?: () => void;
 }
 
-/** The interrupted-sessions row, on hosts that track interrupted sessions. */
 export interface ContinueSectionInterrupted {
   readonly count: number;
-  /** Names the single interrupted entry; the count copy shows otherwise. */
   readonly session?: ContinueInterruptedSession | null;
-  /**
-   * Host copy when it knows more than the count, such as sessions waiting
-   * for a usage reset. Defaults to "Resume N interrupted sessions".
-   */
   readonly label?: string;
-  /** Full text for a label the visible row may truncate. */
   readonly accessibleLabel?: string;
   readonly onResume: () => void;
   readonly onDismiss: () => void;
 }
 
-/** Attention rows shown before Show more, and how many each click adds. */
 export const CONTINUE_FIRST_PAGE_ROWS = 5;
 export const CONTINUE_SHOW_MORE_ROWS = 10;
 
@@ -85,11 +67,6 @@ function interruptedContext(session: ContinueInterruptedSession): string {
     .join(' · ');
 }
 
-/**
- * Last viewed's masked secondary text: chat, worktree, then workspace. Blank
- * names and names that repeat the destination or an earlier segment are left
- * out, whether or not the host already resolved them.
- */
 function LastViewedContext({
   lastViewed,
 }: {
@@ -124,23 +101,13 @@ function LastViewedContext({
 
 export interface ContinueSectionProps {
   readonly onVisibilityChange?: (visible: boolean) => void;
-  /** Host observers share the lifetime of the visible section. */
   readonly children?: ReactNode;
   readonly attention: readonly ContinueAttentionItem[];
   readonly onOpenAttention: (item: ContinueAttentionItem) => void;
-  /** Hosts without a persisted destination pass none. */
   readonly lastViewed?: ContinueLastViewed | null;
   readonly onOpenLastViewed?: () => void;
   readonly interrupted?: ContinueSectionInterrupted | null;
-  /**
-   * A destination listing every unread result. Without one, every unread row
-   * shows, since capping would hide results with no way to reach them.
-   */
   readonly onOpenUnreadOverflow?: () => void;
-  /**
-   * Hosts that also read the model (App Advisor) own how many attention rows
-   * are shown; the section keeps its own count otherwise.
-   */
   readonly attentionPaging?: ContinueAttentionPaging;
 }
 
@@ -149,7 +116,6 @@ export interface ContinueAttentionPaging {
   readonly onShowMore: () => void;
 }
 
-/** Section-owned paging: 5 rows, then 10 more per Show more. */
 export function useContinueAttentionPaging(): ContinueAttentionPaging {
   const [shownRows, setShownRows] = useState(CONTINUE_FIRST_PAGE_ROWS);
   const onShowMore = useCallback(
@@ -199,17 +165,12 @@ function AttentionRow({
         data-testid="home-continue-attention-button"
         onClick={(): void => onOpen(item)}
       >
-        {/* Titles and names are user-authored: masked, and the accessible
-            name comes from this same masked text rather than an attribute. */}
         <span
           data-testid="home-continue-attention-subject"
           className={REPLAY_MASK_CLASS}
         >
           {continueAttentionSubject(item)}
         </span>{' '}
-        {/* An unread row's icon already says what happened (a check for a
-            finished chat, a bubble for a reply), so its status phrase is
-            for screen readers only. */}
         <span className={item.kind === 'unread' ? 'sr-only' : undefined}>
           {continueAttentionStatus(item)}
         </span>
@@ -225,12 +186,6 @@ function AttentionRow({
   );
 }
 
-/**
- * Shared "Continue" recommendations below the Home composer (desktop Home and
- * Portal New Task): the interrupted-sessions row, chats waiting for input,
- * unread results, then the Last viewed destination. Hosts own state,
- * navigation, and read semantics; this component only orders and renders.
- */
 export function ContinueSection({
   onVisibilityChange,
   children,
@@ -276,7 +231,6 @@ export function ContinueSection({
             <SuggestionRow
               icon={<WarningIcon size={16} aria-hidden="true" />}
               data-testid="home-interrupted-sessions-resume"
-              // A named row's accessible name is its own visible text.
               {...(interruptedSession === null
                 ? {
                     'aria-label':
@@ -297,7 +251,6 @@ export function ContinueSection({
                   {interruptedSession.prefix
                     ? `${interruptedSession.prefix} `
                     : ''}
-                  {/* Titles and names are user-authored: masked. */}
                   <span
                     data-testid="home-interrupted-sessions-title"
                     className={REPLAY_MASK_CLASS}
@@ -349,10 +302,6 @@ export function ContinueSection({
             onOpen={onOpenAttention}
           />
         ))}
-        {/* Right under the rows it reveals, before Last viewed. */}
-        {/* Deviation from docs/design/interaction.md ("Show more" opens with
-            Disclosure): Continue pages its rows with one more SuggestionRow,
-            so the control keeps the rows' pitch (Daniil, 2026-11-03). */}
         {model.hiddenAttentionCount > 0 ? (
           <li>
             <SuggestionRow

@@ -37,10 +37,6 @@ async function readReportJson(request: Request): Promise<unknown> {
   return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
 }
 
-/**
- * Files a first-class feedback report as a Linear issue. Accepts any
- * authenticated Canopy Cloud user, including guests (no UD link required).
- */
 export const POST = v1Route(
   'feedback/reports',
   async (request: Request): Promise<Response> => {

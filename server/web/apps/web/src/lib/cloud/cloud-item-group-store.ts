@@ -6,7 +6,6 @@ import {
 import type { Prisma } from '../../../generated/client';
 import { readCloudItemGroups } from './cloud-item-group-model';
 
-/** Caller holds lockCloudWorkspace; metadata and revision commit together. */
 export async function writeCloudItemGroupsLocked(
   tx: Prisma.TransactionClient,
   workspaceId: number,
@@ -32,7 +31,6 @@ export async function writeCloudItemGroupsLocked(
   });
 }
 
-/** Durable lifecycle cleanup, including the last-member/empty-group case. */
 export async function removeCloudItemGroupMemberLocked(
   tx: Prisma.TransactionClient,
   workspace: { id: number; itemGroups?: unknown },
@@ -60,7 +58,6 @@ export async function removeCloudItemGroupMemberLocked(
     await writeCloudItemGroupsLocked(tx, workspace.id, next);
 }
 
-/** Pending intent is persisted with the provisioning claim, never supplied by its retry. */
 export async function attachCloudItemGroupMemberLocked(
   tx: Prisma.TransactionClient,
   workspace: { id: number; itemGroups?: unknown },
@@ -89,7 +86,6 @@ export async function attachCloudItemGroupMemberLocked(
     await writeCloudItemGroupsLocked(tx, workspace.id, next);
 }
 
-/** Root-tab promotion keeps the task in its group; a last-tab close removes it. */
 export async function replaceCloudItemGroupMemberLocked(
   tx: Prisma.TransactionClient,
   workspace: { id: number; itemGroups?: unknown },

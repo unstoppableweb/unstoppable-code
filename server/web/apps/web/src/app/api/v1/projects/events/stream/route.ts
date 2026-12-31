@@ -8,11 +8,6 @@ import { requireProjectIdentityApiUser } from '@/lib/tracked-workspaces/project-
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
 
-/**
- * The caller's `project.lifecycle` signals (CAN-5189): a project they own
- * or have a device bound to has a new lifecycle event. Refetch-only; the
- * events themselves come from `GET /api/v1/projects/{projectId}/events`.
- */
 export const GET = v1Route(
   'projects/events/stream',
   async (request: Request): Promise<Response> => {

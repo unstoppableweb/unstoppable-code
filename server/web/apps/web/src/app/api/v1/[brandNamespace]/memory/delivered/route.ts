@@ -57,14 +57,10 @@ function parseRequest(value: unknown): MemoryDeliveredRequest | null {
   ) {
     return null;
   }
-  // Attribution fields are optional (absent means a legacy client, treated as
-  // delivered), but a present field must be valid — same reject-on-invalid
-  // stance as the required fields above.
   const outcome = 'outcome' in value ? value.outcome : undefined;
   if (outcome !== undefined && !isDeliveryOutcome(outcome)) return null;
   const dropReason = 'dropReason' in value ? value.dropReason : undefined;
   if (dropReason !== undefined) {
-    // A drop reason only makes sense on a dropped ack.
     if (outcome !== 'dropped' || !isDropReason(dropReason)) return null;
   }
   const clientElapsedMs =
@@ -92,10 +88,6 @@ function parseRequest(value: unknown): MemoryDeliveredRequest | null {
   };
 }
 
-// No rate limiter here, unlike the feedback route: an ack is a single cheap
-// guarded UPDATE keyed by an unguessable uuid the caller already holds, so
-// there is no fan-out or storage growth to protect. Revisit if the handler
-// ever grows heavier work.
 export const POST = v1Route(
   '[brandNamespace]/memory/delivered',
   async (request: Request, { params }: RouteContext): Promise<Response> => {
@@ -114,10 +106,6 @@ export const POST = v1Route(
     if (body === null)
       return errorResponse(400, 'Invalid memory delivered request');
 
-    // Mirror the feedback route's no-oracle stance: non-members and orgs
-    // without the memory capability get the same 200 {recorded:false} an
-    // unknown or already-acked searchId produces, so this endpoint cannot
-    // probe membership or search existence across organizations.
     const membership = organizationMemberships(auth.user).find(
       (organization) => organization.externalId === body.organizationExternalId,
     );
@@ -144,7 +132,6 @@ export const POST = v1Route(
           ? { clientChatId: body.clientChatId }
           : {}),
       });
-      // Outcome/reason only — never any text content.
       logger.info('memory.delivery.recorded', {
         outcome: body.outcome ?? 'delivered',
         reason: body.dropReason ?? null,

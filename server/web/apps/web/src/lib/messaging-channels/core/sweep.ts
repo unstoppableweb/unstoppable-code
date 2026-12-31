@@ -1,21 +1,3 @@
-// ---------------------------------------------------------------------------
-// The channel event sweeper (CAN-7605, generalized by CAN-9003). It is the
-// only thing that recovers, clears and deletes a channel's message rows. One
-// pass:
-//
-// 1. abandons pending rows older than 1 hour (a message answered that late
-//    is worse than none);
-// 2. claims pending rows past a 30-second grace period, clear of in-flight
-//    endpoint publishes, under a 60-second lease (so overlapping sweeps do
-//    not double-publish), and republishes them; skipped entirely while
-//    publishing is disabled;
-// 3. clears the text of rows older than 24 hours and deletes rows older than
-//    7 days, one batch each;
-// 4. deletes setup notice rows last sent more than 2 days ago, one batch.
-//
-// A deleted event takes its dispatch mapping with it (cascade).
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import type { PublishResult } from '@canopy/pubsub';
 import type { ChannelId } from './contract';
@@ -34,7 +16,6 @@ export const CHANNEL_EVENT_ROW_RETENTION_MS = 7 * 24 * 60 * 60_000;
 export const CHANNEL_SETUP_NOTICE_RETENTION_MS = 2 * 24 * 60 * 60_000;
 export const CHANNEL_EVENT_SWEEP_BATCH = 25;
 const PUBLISH_CONCURRENCY = 5;
-/** About one claimed batch's worth of publishing: 5 rounds of 1.5 seconds. */
 export const CHANNEL_SWEEP_CLAIM_BUDGET_MS = 10_000;
 const CLAIM_BUDGET_MS = CHANNEL_SWEEP_CLAIM_BUDGET_MS;
 
@@ -52,7 +33,6 @@ export interface ChannelEventSweepDeps<K> {
   publish(event: ChannelClaimedEvent<K>): Promise<PublishResult>;
   isPublishingEnabled(): Promise<boolean>;
   readonly logger: ChannelWorkerLogger;
-  /** Log fields for a key: IDs only. */
   logIds(key: K): Record<string, unknown>;
 }
 
@@ -84,14 +64,12 @@ async function republish<K>(
   return published;
 }
 
-/** One sweep pass with one claim batch. */
 export async function sweepChannelEvents<K>(
   deps: ChannelEventSweepDeps<K>,
   options: {
     readonly now?: () => Date;
     readonly limit?: number;
     readonly budgetMs?: number;
-    /** Claim only this channel's pending rows (see `ChannelEventClaimOptions`). */
     readonly channel: ChannelId;
   },
 ): Promise<ChannelEventSweepResult> {

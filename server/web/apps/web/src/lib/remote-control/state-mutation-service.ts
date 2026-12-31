@@ -1,14 +1,4 @@
 import type { AgentExecutionHarness } from '@canopy/protocol/models';
-/**
- * Client-side service helpers for portal UI state that is persisted
- * server-side via the protocol. These wrap the `portal.session.set_view_mode`
- * and `portal.workspace.set_section_order` commands so route handlers and
- * components do not assemble portal command envelopes inline.
- *
- * Both helpers post via the existing
- * `/api/portal/sessions/[sessionId]/commands` route; the local app's session
- * adapter persists the change and the next state snapshot reflects it.
- */
 import type {
   RemoteControlAskUserQuestionAnswer,
   RemoteControlChatAnswerQuestionPayload,
@@ -24,6 +14,7 @@ import type {
   RemoteControlChatThinkingSetting,
   RemoteControlWorktreeCreatePayload,
   RemoteControlChatTabPluginSelections,
+  RemoteControlPluginSaveBase,
   RemoteControlSetSectionOrderPayload,
   RemoteControlSetViewModePayload,
   RemoteControlStandaloneChatSetPluginSelectionsPayload,
@@ -41,11 +32,6 @@ export interface RemoteControlCommandSender {
   }): Promise<{ commandId: string; queuedWhileReconnecting: boolean }>;
 }
 
-/**
- * Build the wire payload for `portal.session.set_view_mode`. Pure helper so
- * tests and component code can assert the exact shape without spinning up a
- * fetch mock.
- */
 export function buildRemoteControlSetViewModeCommand(
   viewMode: RemoteControlViewMode,
 ): {
@@ -58,10 +44,6 @@ export function buildRemoteControlSetViewModeCommand(
   };
 }
 
-/**
- * Build the wire payload for `portal.workspace.set_section_order`. Pure
- * helper for the same reason as the view-mode helper above.
- */
 export function buildRemoteControlSetSectionOrderCommand(input: {
   workspaceLocalId: string;
   order: string[];
@@ -80,11 +62,6 @@ export function buildRemoteControlSetSectionOrderCommand(input: {
   };
 }
 
-/**
- * Dispatch a `portal.session.set_view_mode` command. Errors from the
- * transport bubble up; callers are expected to swallow them when the user is
- * offline because the visible mode stays optimistic locally.
- */
 export async function dispatchRemoteControlSetViewMode(input: {
   send: RemoteControlCommandSender;
   viewMode: RemoteControlViewMode;
@@ -92,10 +69,6 @@ export async function dispatchRemoteControlSetViewMode(input: {
   await input.send(buildRemoteControlSetViewModeCommand(input.viewMode));
 }
 
-/**
- * Dispatch a `portal.workspace.set_section_order` command. Mirrors the
- * view-mode helper above.
- */
 export async function dispatchRemoteControlSetSectionOrder(input: {
   send: RemoteControlCommandSender;
   workspaceLocalId: string;
@@ -109,12 +82,6 @@ export async function dispatchRemoteControlSetSectionOrder(input: {
   );
 }
 
-/**
- * Routing target shared by the persistent composer setter commands
- * (`portal.chat.set_*`, CAN-1217). `workspaceLocalId`/`worktreeLocalId` also
- * ride the wire `target` so the server correlates the command with the same
- * worktree scope as `portal.chat.send`.
- */
 export interface RemoteControlChatSetterTargetInput {
   workspaceLocalId: string;
   worktreeLocalId: string;
@@ -131,7 +98,6 @@ function composerSetterTarget(input: RemoteControlChatSetterTargetInput): {
   };
 }
 
-/** Build the `portal.chat.set_model` command envelope. */
 export function buildRemoteControlChatSetModelCommand(
   input: RemoteControlChatSetterTargetInput &
     (
@@ -166,7 +132,6 @@ export function buildRemoteControlChatSetModelCommand(
   };
 }
 
-/** Build the `portal.chat.set_thinking_level` command envelope. */
 export function buildRemoteControlChatSetThinkingLevelCommand(
   input: RemoteControlChatSetterTargetInput & {
     thinkingLevel: RemoteControlChatThinkingSetting;
@@ -188,7 +153,6 @@ export function buildRemoteControlChatSetThinkingLevelCommand(
   };
 }
 
-/** Build the `portal.chat.set_plan_mode` command envelope. */
 export function buildRemoteControlChatSetPlanModeCommand(
   input: RemoteControlChatSetterTargetInput & { planMode: boolean },
 ): {
@@ -208,7 +172,6 @@ export function buildRemoteControlChatSetPlanModeCommand(
   };
 }
 
-/** Build the `portal.chat.set_fast_mode` command envelope. */
 export function buildRemoteControlChatSetFastModeCommand(
   input: RemoteControlChatSetterTargetInput & { fastMode: boolean },
 ): {
@@ -228,22 +191,15 @@ export function buildRemoteControlChatSetFastModeCommand(
   };
 }
 
-/** Build a New Task or workspace-header worktree create command. */
 export function buildRemoteControlWorktreeCreateCommand(input: {
   workspaceLocalId: string;
   existingWorktreeIds: string[];
   chatId: string;
-  /** A claim; only sent when the workspace publishes `worktreeIdClaimPrefix`. */
   worktreeId?: string;
   sidebarItemGroupId?: string;
   baseWorktreeId?: string;
   forkOpenTabs?: boolean;
   holdFirstMessage: boolean;
-  /**
-   * `baseBranch` is an exact (`local:`/`remote:`) New Task base picked from
-   * the computer's catalogue (CAN-7437). It is forwarded with the encoding
-   * marker only when no `baseWorktreeId` is set; a base worktree wins.
-   */
   submission?: {
     text: string;
     baseBranch?: string;
@@ -311,7 +267,6 @@ export function buildRemoteControlWorktreeCreateCommand(input: {
   };
 }
 
-/** Stop/Dismiss the server-held first message; plain Stop omits this marker. */
 export function buildRemoteControlFirstMessageWithdrawCommand(
   input: RemoteControlChatSetterTargetInput & { mode?: 'stop' | 'dismiss' },
 ): {
@@ -336,12 +291,6 @@ export function buildRemoteControlFirstMessageWithdrawCommand(
   };
 }
 
-/**
- * Build the `portal.chat.create_tab` command envelope (CAN-1233). Creates a new
- * empty worktree chat tab on the desktop with the browser-minted `chatId`, so
- * the portal `+` tab button matches the desktop (which appends an empty tab
- * immediately). The desktop re-projects the new tab as a `chat_summary` delta.
- */
 export function buildRemoteControlChatCreateTabCommand(
   input: RemoteControlChatSetterTargetInput &
     Pick<
@@ -374,12 +323,6 @@ export function buildRemoteControlChatCreateTabCommand(
   };
 }
 
-/**
- * Build the `portal.chat.close_tab` command envelope. Closes an existing
- * worktree chat tab on the desktop (archives one with messages, discards an
- * empty one, replaces the last tab with a fresh empty one). The desktop persist
- * emits a `chat_summary` removal delta so the portal evicts the closed tab.
- */
 export function buildRemoteControlChatCloseTabCommand(
   input: RemoteControlChatSetterTargetInput,
 ): {
@@ -398,10 +341,10 @@ export function buildRemoteControlChatCloseTabCommand(
   };
 }
 
-/** Build the `portal.chat.set_plugin_selections` command envelope (CAN-1219). */
 export function buildRemoteControlChatSetPluginSelectionsCommand(
   input: RemoteControlChatSetterTargetInput & {
     selections: RemoteControlChatTabPluginSelections;
+    basedOnChatPlugins?: RemoteControlPluginSaveBase;
     deferredToolsAllowed?: boolean;
     basedOnDefaultsRevision?: string;
   },
@@ -418,6 +361,9 @@ export function buildRemoteControlChatSetPluginSelectionsCommand(
       worktreeId: input.worktreeLocalId,
       chatId: input.chatId,
       selections: input.selections,
+      ...(input.basedOnChatPlugins !== undefined
+        ? { basedOnChatPlugins: input.basedOnChatPlugins }
+        : {}),
       ...(input.deferredToolsAllowed !== undefined
         ? { deferredToolsAllowed: input.deferredToolsAllowed }
         : {}),
@@ -428,7 +374,6 @@ export function buildRemoteControlChatSetPluginSelectionsCommand(
   };
 }
 
-/** Build the standalone selection command without changing an omitted policy. */
 function buildRemoteControlStandaloneChatSetPluginSelectionsCommand(
   input: RemoteControlStandaloneChatSetPluginSelectionsPayload,
 ): {
@@ -443,6 +388,9 @@ function buildRemoteControlStandaloneChatSetPluginSelectionsCommand(
       projectLocalId: input.projectLocalId,
       chatId: input.chatId,
       selections: input.selections,
+      ...(input.basedOnChatPlugins !== undefined
+        ? { basedOnChatPlugins: input.basedOnChatPlugins }
+        : {}),
       ...(input.deferredToolsAllowed !== undefined
         ? { deferredToolsAllowed: input.deferredToolsAllowed }
         : {}),
@@ -450,7 +398,26 @@ function buildRemoteControlStandaloneChatSetPluginSelectionsCommand(
   };
 }
 
-/** Save standalone selections through the Portal command owner. */
+export class RemoteControlPluginSaveRefusedError extends Error {
+  public constructor(reason: string) {
+    super(reason);
+    this.name = 'RemoteControlPluginSaveRefusedError';
+  }
+}
+
+export async function saveRemoteControlChatPluginSelections(
+  sendCommand: (
+    request: Parameters<RemoteControlCommandSender>[0],
+  ) => Promise<{ error?: string }>,
+  input: Parameters<typeof buildRemoteControlChatSetPluginSelectionsCommand>[0],
+): Promise<void> {
+  const response = await sendCommand(
+    buildRemoteControlChatSetPluginSelectionsCommand(input),
+  );
+  if (response.error)
+    throw new RemoteControlPluginSaveRefusedError(response.error);
+}
+
 export async function saveRemoteControlStandalonePluginSelections(
   sendCommand: (
     request: Parameters<RemoteControlCommandSender>[0],
@@ -460,10 +427,10 @@ export async function saveRemoteControlStandalonePluginSelections(
   const response = await sendCommand(
     buildRemoteControlStandaloneChatSetPluginSelectionsCommand(input),
   );
-  if (response.error) throw new Error(response.error);
+  if (response.error)
+    throw new RemoteControlPluginSaveRefusedError(response.error);
 }
 
-/** Persist the atomic selection/policy update through the current Portal owner. */
 export async function saveRemoteControlDeferredPluginPolicy(
   sendCommand: (
     request: Parameters<RemoteControlCommandSender>[0],
@@ -474,6 +441,7 @@ export async function saveRemoteControlDeferredPluginPolicy(
   ) & {
     chatId: string;
     selections: RemoteControlChatTabPluginSelections;
+    basedOnChatPlugins?: RemoteControlPluginSaveBase;
     deferredToolsAllowed: boolean;
   },
 ): Promise<void> {
@@ -482,16 +450,12 @@ export async function saveRemoteControlDeferredPluginPolicy(
       ? buildRemoteControlChatSetPluginSelectionsCommand(input)
       : buildRemoteControlStandaloneChatSetPluginSelectionsCommand(input);
   const response = await sendCommand(command);
-  if (response.ok !== true || response.error)
+  if (response.error)
+    throw new RemoteControlPluginSaveRefusedError(response.error);
+  if (response.ok !== true)
     throw new Error('Plugin settings save is not confirmed. Try again.');
 }
 
-/**
- * Routing target shared by the interactive AskUserQuestion answer/dismiss
- * commands. `requestId` correlates to the awaiting projected question state;
- * the wire `target` carries the `chatLocalId` (unlike the composer setters)
- * so the desktop adapter can address the exact chat holding the prompt.
- */
 export interface RemoteControlChatQuestionMutationInput {
   workspaceLocalId: string;
   worktreeLocalId: string;
@@ -513,12 +477,6 @@ function questionMutationTarget(
   };
 }
 
-/**
- * Build the `portal.chat.answer_question` command envelope. Pure helper so the
- * exact command/target/payload can be pinned in tests. `answers` carry the raw
- * freeform text (the desktop redacts secret answers for display AFTER the
- * provider receives them).
- */
 export function buildRemoteControlChatAnswerQuestionCommand(
   input: RemoteControlChatQuestionMutationInput & {
     answers: RemoteControlAskUserQuestionAnswer[];
@@ -545,10 +503,6 @@ export function buildRemoteControlChatAnswerQuestionCommand(
   };
 }
 
-/**
- * Build the `portal.chat.dismiss_question` command envelope. Same routing
- * contract as {@link buildRemoteControlChatAnswerQuestionCommand}, without answers.
- */
 export function buildRemoteControlChatDismissQuestionCommand(
   input: RemoteControlChatQuestionMutationInput,
 ): {
@@ -572,13 +526,6 @@ export function buildRemoteControlChatDismissQuestionCommand(
   };
 }
 
-/**
- * Dispatch a persistent composer setter (`portal.chat.set_*`, CAN-1217/1219).
- * The command mutates the desktop chat tab's composer state WITHOUT sending a
- * message; the desktop re-projects the change so the portal chip reconciles.
- * Transport errors bubble up — callers keep the optimistic chip state and let
- * the next projection reconcile.
- */
 export async function dispatchRemoteControlChatComposerSetter(input: {
   send: RemoteControlCommandSender;
   command:
@@ -595,34 +542,14 @@ export async function dispatchRemoteControlChatComposerSetter(input: {
   });
 }
 
-/**
- * Per-chat history fetch input — identifies a single chat thread that the
- * web portal wants the desktop to project. Either the worktree-scoped
- * `(workspaceLocalId, worktreeLocalId, chatLocalId)` triple OR the
- * standalone `standaloneChatLocalId` must be set; the desktop snapshot
- * builder picks the right loader based on which target keys are present.
- */
 export interface RemoteControlChatHistoryRequestInput {
   workspaceLocalId?: string;
   worktreeLocalId?: string;
-  /** Local id of the chat thread (worktree-scoped tab id). */
   chatLocalId?: string;
-  /** Local id of a standalone chat thread. */
   standaloneChatLocalId?: string;
-  /** Local id of the owning standalone chat project, when known. */
   projectLocalId?: string;
 }
 
-/**
- * Build the canonical `portal.state.request` envelope for fetching a
- * single chat thread's transcript lazily. Frontend lazy-load plan: the
- * worktree-scoped snapshot returns chat *summaries* only; the per-tab
- * transcript is fetched on-demand via the existing `chat` snapshot scope.
- *
- * Returns `null` when the input lacks enough keys to uniquely identify a
- * chat (e.g. no worktree pair and no standalone chat id) — callers should
- * skip the dispatch in that case rather than send an unresolvable request.
- */
 export function buildRemoteControlChatHistoryRequestCommand(
   input: RemoteControlChatHistoryRequestInput,
 ): {
@@ -655,11 +582,6 @@ export function buildRemoteControlChatHistoryRequestCommand(
   };
 }
 
-/**
- * Dispatch a per-chat `portal.state.request` so local Canopy projects the
- * matching transcript into the session cache. Returns `true` when a command
- * was queued, `false` when the input did not resolve to a valid target.
- */
 export async function dispatchRemoteControlChatHistoryRequest(input: {
   send: RemoteControlCommandSender;
   request: RemoteControlChatHistoryRequestInput;

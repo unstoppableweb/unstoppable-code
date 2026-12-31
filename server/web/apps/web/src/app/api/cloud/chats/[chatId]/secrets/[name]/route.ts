@@ -13,11 +13,6 @@ interface RouteContext {
   params: Promise<{ chatId: string; name: string }>;
 }
 
-/**
- * Revokes one secret the chat's agent holds, from its Secrets chip, as
- * `core.chat.secret.revoke` does over the web core. Revoking a revoked
- * secret answers the same; a name the chat never held is 404.
- */
 export const DELETE = cloudRoute(
   'chats/[chatId]/secrets/[name]',
   async (request: Request, context: RouteContext) => {

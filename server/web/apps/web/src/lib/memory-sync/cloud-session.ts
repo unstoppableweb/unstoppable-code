@@ -40,19 +40,6 @@ import {
   type CloudMemoryScopeRow,
 } from './cloud-memory-policy';
 
-/*
- * The memory a cloud session receives (CAN-5193, contract section 24.1):
- * the `<local_memory>` block the desktop would inject, rendered by the same
- * renderer from the synced user and project scopes, and those scopes'
- * current documents as content-addressed files Agentic Core materializes
- * under `.canopy/memory/` (CAN-5194). The person's choices apply as they do
- * on a device: sync off sends nothing, a device-only scope stays out, and a
- * private-memory project keeps both its own and the user's memory away from
- * its chats. Not wired into chat creation yet: storing the payload in the
- * capability bundle row would keep memory in plaintext (D12), so delivery
- * waits for CAN-5640.
- */
-
 const logger = loggerFor('memory-sync-cloud-session');
 
 const UPLOAD_CONCURRENCY = 4;
@@ -66,13 +53,11 @@ interface ScopeMemory {
 
 export interface MemoryCloudSession {
   readonly payload: MemoryCloudSessionPayload;
-  /** Each file's bytes by SHA-256, uploaded to Core before the bundle. */
   readonly contents: ReadonlyMap<string, Uint8Array<ArrayBuffer>>;
 }
 
 const EMPTY_INDEX: BoundaryClip = { text: '', truncated: false };
 
-/** A note's text without a leading front matter block, as the desktop reads it. */
 function noteText(body: string): string {
   const lines = normalizeMemoryText(body).split('\n');
   const end = lines[0] === '---' ? lines.indexOf('---', 1) : -1;
@@ -142,10 +127,6 @@ async function readScopeMemory(
   );
 }
 
-/**
- * The memory payload for an admitted owner turn. Null when nothing may be sent or the
- * scopes hold nothing.
- */
 export async function buildMemoryCloudSessionPayload(input: {
   readonly admission: CloudMemoryAdmission;
   readonly now?: Date;
@@ -203,12 +184,6 @@ export async function buildMemoryCloudSessionPayload(input: {
   return { payload: payload.data, contents };
 }
 
-/**
- * The capability bundle with the session's memory attached: every memory
- * file uploaded to the session's context account, the payload at `memory`
- * and its files as the one `.canopy/memory` tree. When an upload fails or
- * the result would not validate, the bundle goes out without memory.
- */
 export async function attachMemoryToCapabilityBundle(input: {
   readonly admission: CloudMemoryAdmission;
   readonly accountId: string;
@@ -300,7 +275,6 @@ export async function attachMemoryToCapabilityBundle(input: {
   return { digest: digestCapabilityBundle(payload), payload };
 }
 
-/** Remove only the structured memory projection; provider/HOME cleanup is a separate admission prerequisite. */
 function withoutCloudMemory(
   bundle: SessionCapabilityBundle,
 ): SessionCapabilityBundle {

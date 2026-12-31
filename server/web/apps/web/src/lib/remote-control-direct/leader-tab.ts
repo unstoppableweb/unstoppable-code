@@ -1,18 +1,7 @@
-/**
- * Connection ownership without SharedWorker (CAN-5985). One tab per account
- * holds a Web Lock and runs the owner; the others reach it over an
- * account-scoped BroadcastChannel. Each leader has a random epoch: every
- * message carries it, so after a takeover replies from the old leader are
- * ignored and requests meant for it are never served by the new one. The
- * tab's last `attach` is replayed to each new leader, whose `attached` reply
- * makes the client reject what was pending and subscribe again.
- */
 import type { DirectPort, OwnerMessage, TabMessage } from './protocol';
 
-/** The owner side: accepts one port per tab. */
 export interface DirectOwnerHost {
   connect(port: DirectPort): void;
-  /** Ends an owner this tab started, when the tab closes its port. */
   stop?(): void;
 }
 
@@ -86,7 +75,6 @@ export interface LeaderTabOptions {
   tabId: string;
   locks: LockManagerLike;
   openChannel(name: string): BroadcastChannelLike;
-  /** Starts the owner when this tab wins the lock. */
   startOwner(): DirectOwnerHost;
   newEpoch?: () => string;
 }
@@ -95,7 +83,6 @@ function isAttach(message: TabMessage | OwnerMessage): boolean {
   return message.type === 'attach';
 }
 
-/** Creates a tab's port to whichever tab owns the account's connection. */
 export function createLeaderTabPort(options: LeaderTabOptions): DirectPort {
   const name = `canopy-remote-control:${options.accountKey}`;
   const channel = options.openChannel(name);
@@ -107,7 +94,6 @@ export function createLeaderTabPort(options: LeaderTabOptions): DirectPort {
   let lastAttach: TabMessage | OwnerMessage | null = null;
   let queued: Array<TabMessage | OwnerMessage> = [];
   let closed = false;
-  // Leader side: a virtual port per remote tab, and the local loopback.
   const remoteTabs = new Map<string, Set<(data: unknown) => void>>();
   let localOwnerListeners: Set<(data: unknown) => void> | null = null;
   let startedOwner: DirectOwnerHost | null = null;
@@ -138,7 +124,6 @@ export function createLeaderTabPort(options: LeaderTabOptions): DirectPort {
     leaderEpoch = epoch;
     const backlog = queued;
     queued = [];
-    // A new leader starts from this tab's attach; nothing else carries over.
     if (lastAttach && !backlog.some(isAttach)) sendToOwner(lastAttach);
     for (const message of backlog) sendToOwner(message);
   }
@@ -223,7 +208,6 @@ export function createLeaderTabPort(options: LeaderTabOptions): DirectPort {
     }
   });
 
-  // Held until this tab closes; the browser then hands it to another tab.
   void options.locks
     .request(name, { mode: 'exclusive', signal: release.signal }, () => {
       if (closed) return Promise.resolve();
@@ -243,8 +227,6 @@ export function createLeaderTabPort(options: LeaderTabOptions): DirectPort {
       if (isAttach(message)) lastAttach = message;
       sendToOwner(message);
     },
-    // Only the leader hands messages to its owner in this tab; a follower's
-    // cross the account's BroadcastChannel.
     sendsPrivately: () => localOwnerListeners !== null,
     onMessage(listener) {
       listeners.add(listener);
@@ -253,8 +235,6 @@ export function createLeaderTabPort(options: LeaderTabOptions): DirectPort {
     close() {
       closed = true;
       release.abort();
-      // A sign-out or account switch closes the port while the tab lives on,
-      // so the owner it started would otherwise outlive it.
       startedOwner?.stop?.();
       startedOwner = null;
       channel.close();

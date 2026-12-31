@@ -41,7 +41,6 @@ export function publishSlackDispatchJob(
   return getSlackDispatchPublisher().publish(job);
 }
 
-/** Whether a publish would reach Pub/Sub; the sweeper skips republishing when not. */
 export function isSlackDispatchPublishingEnabled(): boolean {
   return getSlackDispatchPublisher().isEnabled;
 }

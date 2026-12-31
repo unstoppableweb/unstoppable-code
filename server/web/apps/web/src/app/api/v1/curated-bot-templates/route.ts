@@ -6,7 +6,6 @@ import { listCuratedBotTemplates } from '@/lib/curated-bot-templates/catalog-ser
 
 export const dynamic = 'force-dynamic';
 
-/** The desktop's read: the templates the key's brand sees. */
 export const GET = v1Route(
   'curated-bot-templates',
   async (request: Request): Promise<Response> => {

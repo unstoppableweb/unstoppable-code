@@ -23,11 +23,6 @@ async function loadCuratedAutomation(
   }
 }
 
-/**
- * `/portal/plugins/workflows/curated/[key]`: a curated catalog workflow
- * in the signed-in Marketplace. Catalog keys are validated before they reach
- * the service, and an entry this brand cannot see 404s like an unknown key.
- */
 export default async function PortalCuratedAutomationDetailRoutePage({
   params,
 }: {

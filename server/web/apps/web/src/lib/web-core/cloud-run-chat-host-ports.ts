@@ -1,11 +1,3 @@
-// ---------------------------------------------------------------------------
-// What a cloud run's project and chat host steps act on in production
-// (CAN-6857): the web projects port (CAN-6086) as the run's person, their
-// cloud chats' conversation turns in Core, and the run's waits
-// (`WebCoreCloudRunHostWait`). The steps themselves are
-// `cloud-run-chat-host-actions.ts`.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   WorkerPipelineHostResultSchema,
@@ -38,26 +30,15 @@ import {
   cloudHostAccount,
 } from './cloud-run-host-ports';
 
-/** Turns one history page reads. */
 const HISTORY_PAGE_LIMIT = 100;
-/**
- * History pages one turn read walks at most, beyond the snapshot. The
- * pages are the chat's chained history, so a turn of a session the chat
- * was continued from (recovery, compaction) is found as history.
- */
 const HISTORY_PAGES_MAX = 20;
 
-/**
- * The person's chat, when it is in that project and task (its root chat's
- * id, as the cloud names a task), read as the chat's own routes read it.
- */
 async function ownedChat(
   person: CloudHostPerson,
   chat: CloudHostChatAddress,
 ): Promise<OwnedChat | null> {
   if (!isUuid(chat.projectId) || !isUuid(chat.taskId) || !isUuid(chat.chatId))
     return null;
-  // Loaded on use, as the projects port is: the chat service reaches auth.
   const { getOwnedChat } = await import('@/lib/cloud/cloud-service');
   const owned = await getOwnedChat(
     person.userId,
@@ -89,7 +70,6 @@ const TURN_STATUSES: Readonly<
   INTERRUPTED: 'interrupted',
 };
 
-/** When an ended turn ended, from Core's `completedAt`; null otherwise. */
 function endedAtOf(turn: ConversationTurn): number | null {
   if (turn.status === 'QUEUED' || turn.status === 'RUNNING') return null;
   const at =
@@ -116,13 +96,6 @@ function hostTurn(turn: ConversationTurn): CloudHostTurn {
 
 type Page = Pick<ConversationSnapshot, 'turns' | 'messages'>;
 
-/**
- * The chat's conversation pages, newest first: the snapshot, which always
- * holds every queued or running turn, then up to a few history pages, where
- * an ended turn that paged out is found. Pages are read through the chat's
- * chained history (`loadOwnedConversation`), so they reach the sessions the
- * chat was continued from, each row marked with its `historySegment`.
- */
 async function* conversationPages(chat: OwnedChat): AsyncGenerator<Page> {
   const { loadOwnedConversation, CloudConversationCursorError } =
     await import('@/lib/cloud/cloud-conversation-service');
@@ -142,7 +115,6 @@ async function* conversationPages(chat: OwnedChat): AsyncGenerator<Page> {
         limit: HISTORY_PAGE_LIMIT,
       });
     } catch (error) {
-      // An expired cursor ends the walk; the next read starts over.
       if (
         (error instanceof CoreApiError && error.status === 400) ||
         error instanceof CloudConversationCursorError
@@ -156,7 +128,6 @@ async function* conversationPages(chat: OwnedChat): AsyncGenerator<Page> {
   }
 }
 
-/** Whether `a` comes after `b`: by session first, as queue orders restart. */
 function laterTurn(a: ConversationTurn, b: ConversationTurn): boolean {
   const segment = (a.historySegment ?? 0) - (b.historySegment ?? 0);
   if (segment !== 0) return segment > 0;
@@ -170,7 +141,6 @@ function newest(turns: readonly ConversationTurn[]): ConversationTurn | null {
   return latest;
 }
 
-/** The turn a selector finds, and the page it was found on. */
 async function findTurn(
   chat: OwnedChat,
   selector: CloudHostTurnSelector,
@@ -184,7 +154,6 @@ async function findTurn(
 > {
   for await (const page of conversationPages(chat)) {
     if (selector.kind === 'current') {
-      // The snapshot alone decides: it holds every queued or running turn.
       const running = page.turns.find((turn) => turn.status === 'RUNNING');
       if (running !== undefined) return { kind: 'found', turn: running, page };
       if (page.turns.some((turn) => turn.status === 'QUEUED'))
@@ -256,7 +225,6 @@ async function readWait(
   return hostWait(row);
 }
 
-/** A unique-constraint conflict: another request recorded the row first. */
 function isUniqueConflict(error: unknown): boolean {
   return (
     typeof error === 'object' &&
@@ -270,7 +238,6 @@ export const PRISMA_CLOUD_RUN_CHAT_HOST_PORTS: CloudRunChatHostPorts = {
   ...PRISMA_CLOUD_RUN_HOST_PORTS,
 
   async dispatchProject(person, dispatch): Promise<CloudHostProjectAnswer> {
-    // Loaded on use: the projects port reaches the web core's handlers.
     const [{ dispatchWebPipelineProjectAction }, { cloudRunWebCoreSession }] =
       await Promise.all([
         import('@/lib/agent-actions/web-project-port'),
@@ -332,7 +299,6 @@ export const PRISMA_CLOUD_RUN_CHAT_HOST_PORTS: CloudRunChatHostPorts = {
         archivedAt: null,
         purgedAt: null,
         provisioningState: 'READY',
-        // Nothing was ever sent to it, not even an opening prompt.
         lastTurnSentAt: null,
         workspace: {
           externalId: canonicalizeUuid(projectId),
@@ -343,7 +309,6 @@ export const PRISMA_CLOUD_RUN_CHAT_HOST_PORTS: CloudRunChatHostPorts = {
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
       take: 10,
     });
-    // The task's root (its founding chat) first.
     return (
       chats.find((chat) => chat.externalId === task)?.externalId ??
       chats[0]?.externalId ??
@@ -370,8 +335,6 @@ export const PRISMA_CLOUD_RUN_CHAT_HOST_PORTS: CloudRunChatHostPorts = {
     const { turn, page } = found;
     if (turn.status === 'QUEUED' || turn.status === 'RUNNING')
       return { kind: 'not_settled' };
-    // The turn's final assistant message with text, read from its last
-    // text after its tool calls, as desktop's final assistant message.
     const message = [...page.messages]
       .reverse()
       .find(
@@ -381,7 +344,6 @@ export const PRISMA_CLOUD_RUN_CHAT_HOST_PORTS: CloudRunChatHostPorts = {
           finalTextOfConversationMessage(entry).trim().length > 0,
       );
     if (message === undefined)
-      // Core names the turn's reply before the page carries it: read again.
       return turn.assistantMessageId !== null &&
         !page.messages.some((entry) => entry.id === turn.assistantMessageId)
         ? { kind: 'not_settled' }
@@ -409,7 +371,6 @@ export const PRISMA_CLOUD_RUN_CHAT_HOST_PORTS: CloudRunChatHostPorts = {
         },
       });
     } catch (error) {
-      // A replay: the first request's record stands.
       if (!isUniqueConflict(error)) throw error;
     }
     return readWait(executionId, key);

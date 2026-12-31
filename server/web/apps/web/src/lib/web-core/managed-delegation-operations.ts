@@ -1,19 +1,3 @@
-// ---------------------------------------------------------------------------
-// Managed delegation operations (CAN-6291, served by CAN-6301; cloud
-// delegation contract section 8), registered behind the cloud managed
-// delegation rollout flag and served from Core's delegation API through
-// `cloud-managed-delegation.ts`. The agent tools on the cloud agent action
-// server call these same handlers in process, so agents and the UI share
-// one implementation.
-//
-// Every call needs the parent chat's owner (security addendum, section 7):
-// a recipient of a shared chat can't read, start, message or stop its
-// delegates. What only a calling agent's own turn can do comes from the
-// session's binding, never from params: spawning needs the chat's running
-// turn and the tool call's key, and a steering request needs the calling
-// delegate's own chat.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   CORE_MANAGED_DELEGATION_INSTRUCTION_DEFINITIONS,
@@ -48,7 +32,6 @@ import {
   type WebCoreDomainOperation,
 } from '@/lib/web-core/operations';
 
-/** One flag evaluation per request session, shared by every operation. */
 const enabled = new WeakMap<WebCoreSession, Promise<boolean>>();
 
 function cloudManagedDelegationEnabled(
@@ -56,8 +39,6 @@ function cloudManagedDelegationEnabled(
 ): Promise<boolean> {
   let answer = enabled.get(session);
   if (answer === undefined) {
-    // Loaded lazily: the flag client is server-only. Fails closed, so a
-    // failure never rejects the manifest's availability pass.
     answer = import('@/lib/feature-flags/cloud-managed-delegation')
       .then(({ isCloudManagedDelegationEnabledFor }) =>
         isCloudManagedDelegationEnabledFor(session.user),
@@ -76,7 +57,6 @@ function notAvailable(message: string): WebCoreError {
   });
 }
 
-/** The value, or the delegation error as the operation's refusal. */
 function served<T>(
   result: AgentDelegationResult<T>,
   kind: 'query' | 'instruction',
@@ -85,11 +65,6 @@ function served<T>(
   throw new WebCoreError(managedDelegationErrorPayload(result.error, kind));
 }
 
-/**
- * The parent chat `params` names, when the session's user owns it and it
- * belongs to the task `scope` names; not_found otherwise, so a chat someone
- * else owns, or only shared with the caller, reveals nothing.
- */
 async function parentChat(
   session: WebCoreSession,
   params: {
@@ -111,7 +86,6 @@ async function parentChat(
   return { user: session.user, chat: access.chat };
 }
 
-/** Whether this session is the chat's own agent, not the UI. */
 function isAgent(session: WebCoreSession, chatId: string): boolean {
   return session.auth.kind === 'agent-chat' && session.auth.chatId === chatId;
 }
@@ -158,8 +132,6 @@ export const WEB_CORE_MANAGED_DELEGATION_OPERATIONS: Readonly<
     'core.managedDelegation.models.list',
     DEFINITIONS['core.managedDelegation.models.list'],
     async ({ session, params }) => {
-      // Delegates take no explicit capabilities in cloud chats yet, so
-      // there is nothing to list for `includeCapabilities`.
       const parent = await parentChat(session, params);
       return served(await listManagedDelegationModels(parent), 'query');
     },
@@ -184,7 +156,6 @@ export const WEB_CORE_MANAGED_DELEGATION_OPERATIONS: Readonly<
     },
     cloudManagedDelegationEnabled,
   ),
-  // Core keeps the workspace lifetime count and has no route that reads it.
   'core.managedDelegation.lifetime.get': defineWebCoreOperation(
     'core.managedDelegation.lifetime.get',
     DEFINITIONS['core.managedDelegation.lifetime.get'],
@@ -201,7 +172,6 @@ export const WEB_CORE_MANAGED_DELEGATION_OPERATIONS: Readonly<
     DEFINITIONS['core.managedDelegation.spawn'],
     async ({ session, params }) => {
       const parent = await parentChat(session, params);
-      // Only the chat's own agent starts delegates, in its running turn.
       const call =
         session.auth.kind === 'agent-chat' &&
         session.auth.chatId === parent.chat.chatId
@@ -209,7 +179,6 @@ export const WEB_CORE_MANAGED_DELEGATION_OPERATIONS: Readonly<
           : undefined;
       if (call === undefined)
         throw notAvailable('Only a chat’s own agent can start a delegate.');
-      // The spawn request's own fields, parsed again by their authority.
       const fields = Object.fromEntries(
         Object.entries(params).filter(
           ([field]) =>
@@ -282,8 +251,6 @@ export const WEB_CORE_MANAGED_DELEGATION_OPERATIONS: Readonly<
     'core.managedDelegation.stop',
     DEFINITIONS['core.managedDelegation.stop'],
     async ({ session, params }) => {
-      // Cloud delegations carry no run generation, so a guarded stop cannot
-      // be enforced here; refuse it rather than stop an unintended run.
       if (params.expectedRunGeneration !== undefined)
         throw refuse(
           'invalid_argument',
@@ -337,7 +304,6 @@ export const WEB_CORE_MANAGED_DELEGATION_OPERATIONS: Readonly<
     'core.managedDelegation.steering.request',
     DEFINITIONS['core.managedDelegation.steering.request'],
     async ({ session, params }) => {
-      // The caller is the delegate: its own chat from the binding.
       if (session.auth.kind !== 'agent-chat')
         throw notAvailable('Only a delegate can ask for steering.');
       const childChatId = session.auth.chatId;
@@ -365,7 +331,6 @@ export const WEB_CORE_MANAGED_DELEGATION_OPERATIONS: Readonly<
     },
     cloudManagedDelegationEnabled,
   ),
-  // Isolated cloud delegates arrive in phase A3.
   'core.managedDelegation.workspace.manage': defineWebCoreOperation(
     'core.managedDelegation.workspace.manage',
     DEFINITIONS['core.managedDelegation.workspace.manage'],

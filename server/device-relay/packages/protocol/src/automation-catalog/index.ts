@@ -29,7 +29,6 @@ export interface AutomationCatalogErrorResponse {
   issues: AutomationCatalogIssue[];
 }
 
-/** Bounded persisted metadata. The canonical Automation document is detail-only. */
 export interface CuratedAutomationSummary {
   key: string;
   name: string;

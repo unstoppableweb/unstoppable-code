@@ -40,24 +40,6 @@ export function parseLocalServiceAccountKey(
 let runtimeAuth: GoogleAuth | null = null;
 let storageClient: Storage | null = null;
 
-/**
- * `GoogleAuth` that impersonates the runtime GSA, used for every GCS call under
- * Workload Identity (object read/write and v4 URL signing).
- *
- * The web pod's Kubernetes SA is intentionally left unannotated so its
- * federated principal keeps the Secret Manager CSI grants. As a result the
- * pod's default credentials are that KSA principal, not the runtime GSA: the
- * metadata server reports the pool name (`<project>.svc.id.goog`) rather than
- * the GSA email — so v4 signing fails with `Invalid form of account ID` and the
- * GSA's bucket grants do not apply. Self-impersonating the runtime GSA fixes
- * both: the KSA principal (source) mints SignBlob / access tokens for the GSA
- * (target), authorized by the KSA principal's `serviceAccountTokenCreator`
- * grant on the GSA (see the canopy-web infra module), and signing then routes
- * through the GSA's real email.
- *
- * `GCS_RUNTIME_SERVICE_ACCOUNT` must be the runtime GSA email wherever
- * Workload Identity is used; it is unused when a local key is present.
- */
 export function requireRuntimeServiceAccount(): string {
   const targetPrincipal = process.env.GCS_RUNTIME_SERVICE_ACCOUNT;
   if (!targetPrincipal) {
@@ -68,10 +50,6 @@ export function requireRuntimeServiceAccount(): string {
   return targetPrincipal;
 }
 
-/**
- * v9 auth used by @google-cloud/storage@7 and v4 URL signing. It must come from
- * Storage's own copy of the library; see docs/web-avatar-uploads-deployment.md.
- */
 export async function getRuntimeAuth(): Promise<GoogleAuth> {
   if (runtimeAuth) return runtimeAuth;
   const sourceClient = await new GoogleAuth({ scopes: GCP_SCOPES }).getClient();

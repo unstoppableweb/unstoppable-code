@@ -1,41 +1,23 @@
-/**
- * Multi-page site artifacts (CAN-8079, docs/shared-artifacts.md). A `site`
- * revision is one stored object: a versioned JSON bundle of prepared HTML
- * pages. Desktop main builds it, the hosted upload route validates it with
- * `parseSharedArtifactSiteBundle`, and the browser viewer parses it and
- * resolves every page link with `resolveSharedArtifactSiteNavigation`, so all
- * three agree on the format and the navigation rules.
- *
- * Dependency-free (no Zod, Node or network), like the rest of this module.
- * Nothing here throws.
- */
-
 export const SHARED_ARTIFACT_SITE_MEDIA_TYPE =
   'application/vnd.canopy.site+json';
 export const SHARED_ARTIFACT_SITE_BUNDLE_VERSION = 1;
 export const SHARED_ARTIFACT_SITE_ENTRY_PATH = 'index.html';
 export const MAX_SHARED_ARTIFACT_SITE_PAGES = 50;
-/** Characters, after NFC normalization. */
 export const MAX_SHARED_ARTIFACT_SITE_PAGE_PATH_LENGTH = 512;
 export const MAX_SHARED_ARTIFACT_SITE_PAGE_PATH_SEGMENTS = 16;
-/** Longest link the frame forwards and the resolver reads. */
 export const MAX_SHARED_ARTIFACT_SITE_HREF_LENGTH = 2048;
 
 export interface SharedArtifactSitePage {
-  /** Site-relative, normalized by `normalizeSharedArtifactSitePagePath`. */
   readonly path: string;
-  /** The prepared page: assets inlined, no `<base>`, no http-equiv metas. */
   readonly html: string;
 }
 
 export interface SharedArtifactSiteBundle {
   readonly version: typeof SHARED_ARTIFACT_SITE_BUNDLE_VERSION;
   readonly entry: typeof SHARED_ARTIFACT_SITE_ENTRY_PATH;
-  /** Sorted by path in code-unit order when built by the serializer. */
   readonly pages: readonly SharedArtifactSitePage[];
 }
 
-/** Why `parseSharedArtifactSiteBundle` refused a document. */
 export const SHARED_ARTIFACT_SITE_BUNDLE_REFUSALS = [
   'malformed',
   'unknownKey',
@@ -50,11 +32,6 @@ export const SHARED_ARTIFACT_SITE_BUNDLE_REFUSALS = [
 export type SharedArtifactSiteBundleRefusal =
   (typeof SHARED_ARTIFACT_SITE_BUNDLE_REFUSALS)[number];
 
-/**
- * Why desktop refused to publish a folder as a site. Carried locally beside
- * `core.sharedArtifact.unsupportedContent` (IPC failures, agent refusal text),
- * never sent to the server. Listed in the order preparation checks them.
- */
 export const SHARED_ARTIFACT_SITE_REFUSAL_REASONS = [
   'entryMissing',
   'folderTooLarge',
@@ -79,16 +56,9 @@ export function isSharedArtifactSiteRefusalReason(
 }
 
 const PAGE_SUFFIX = '.html';
-// C0 controls, DEL and C1 controls.
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHARACTER = /[\u0000-\u001f\u007f-\u009f]/;
 
-/**
- * The normalized site-relative path of a page, or null when `value` is not a
- * page path: NFC; `/`-separated; no empty, `.` or `..` segment; no leading
- * `/`, backslash or control character; ending in lower-case `.html` after a
- * non-empty name; within the length and segment bounds.
- */
 export function normalizeSharedArtifactSitePagePath(
   value: unknown,
 ): string | null {
@@ -128,7 +98,6 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   );
 }
 
-/** Own keys only, so a parsed `__proto__` key is seen and refused. */
 function hasExactKeys(
   record: Record<string, unknown>,
   keys: readonly string[],
@@ -149,12 +118,6 @@ export type SharedArtifactSiteBundleParseResult =
   | { readonly ok: true; readonly bundle: SharedArtifactSiteBundle }
   | { readonly ok: false; readonly reason: SharedArtifactSiteBundleRefusal };
 
-/**
- * Parses and validates a bundle document. Refuses unknown or missing keys,
- * another version or entry, an entry missing from `pages`, zero or more than
- * `MAX_SHARED_ARTIFACT_SITE_PAGES` pages, a non-string `html`, a path not
- * already in normalized form, and paths that collide case-insensitively.
- */
 export function parseSharedArtifactSiteBundle(
   text: string,
 ): SharedArtifactSiteBundleParseResult {
@@ -213,12 +176,6 @@ function compareCodeUnits(left: string, right: string): number {
   return left > right ? 1 : 0;
 }
 
-/**
- * The bundle document for `pages`: fixed key order, pages sorted by path in
- * code-unit order, no whitespace. The same pages give the same text in any
- * order and locale. Callers validate the result with
- * `parseSharedArtifactSiteBundle`.
- */
 export function serializeSharedArtifactSiteBundle(
   pages: readonly SharedArtifactSitePage[],
 ): string {
@@ -232,10 +189,6 @@ export function serializeSharedArtifactSiteBundle(
   });
 }
 
-/**
- * The page at `path`: an exact match, then a case-insensitive one (paths are
- * unique case-insensitively, so the fallback is unambiguous).
- */
 export function findSharedArtifactSitePage(
   bundle: SharedArtifactSiteBundle,
   path: string,
@@ -269,6 +222,18 @@ function decodeSegment(segment: string): string | null {
   }
 }
 
+export function isSharedArtifactSitePageSegments(
+  segments: readonly string[],
+): boolean {
+  const decoded: string[] = [];
+  for (const segment of segments) {
+    const value = decodeSegment(segment);
+    if (value === null || value.includes('%')) return false;
+    decoded.push(value);
+  }
+  return normalizeSharedArtifactSitePagePath(decoded.join('/')) !== null;
+}
+
 function decodeFragment(hash: string): string | null {
   if (hash.length <= 1) return null;
   const raw = hash.slice(1);
@@ -284,14 +249,6 @@ export interface SharedArtifactSiteLink {
   readonly fragment: string | null;
 }
 
-/**
- * Resolves a link clicked on the page at `currentPath` to a page path, or null
- * when it is not a page link. Root-absolute links resolve against the site
- * root and `..` past the root clamps there (URL semantics); a directory link
- * means its `index.html`; the query is dropped and the fragment decoded.
- * Absolute URLs, protocol-relative links, malformed escapes, an encoded `/`
- * and hrefs over `MAX_SHARED_ARTIFACT_SITE_HREF_LENGTH` are not page links.
- */
 export function resolveSharedArtifactSiteLink(
   currentPath: string,
   href: string,
@@ -334,12 +291,6 @@ export type SharedArtifactSiteNavigation =
   | { readonly kind: 'missing'; readonly path: string }
   | { readonly kind: 'ignored' };
 
-/**
- * What a click on `href` from the page at `currentPath` does. A page link to
- * another page navigates; one to the page already shown only scrolls; a valid
- * page path the bundle lacks shows the page-not-found state; anything else is
- * ignored (the frame keeps today's behavior for it).
- */
 export function resolveSharedArtifactSiteNavigation(
   bundle: SharedArtifactSiteBundle,
   currentPath: string,
@@ -355,10 +306,6 @@ export function resolveSharedArtifactSiteNavigation(
   return { kind: 'page', path: target.path, fragment: link.fragment };
 }
 
-/**
- * The web address of a site page: the artifact's share path for the entry
- * page, otherwise the share path plus each segment percent-encoded.
- */
 export function sharedArtifactSitePagePath(
   artifactId: string,
   pagePath: string,

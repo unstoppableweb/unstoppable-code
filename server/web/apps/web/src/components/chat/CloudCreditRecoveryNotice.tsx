@@ -27,12 +27,9 @@ import {
 import type { OwnSourceModel } from './provider-choice/web-own-sources';
 import type { CloudCreditRecoveryNotice as Recovery } from './use-cloud-workspaces';
 
-/** A refused move onto an own key's model (CAN-7502). */
 export const MOVE_MODEL_FAILED = "Couldn't switch the model.";
 
-/** Where every out-of-credits recovery sends the user to buy credits. */
 const CLOUD_BILLING_PATH = '/account/billing';
-/** The guest's sign-in prompt before buying credits. */
 export const BUY_CREDITS_SIGN_IN_PROMPT = {
   title: AI_CREDITS_GUEST_PURCHASE_LABEL,
   body: 'Log in and this chat comes with you. You can buy credits after logging in.',
@@ -45,25 +42,11 @@ export const BUY_CREDITS_SIGN_IN_PROMPT = {
 interface CloudCreditRecoveryNoticeProps {
   readonly recovery: Recovery;
   readonly onDismiss: () => void;
-  /**
-   * A checkout completed: re-read whether the wallet is funded. Only that
-   * recheck lifts a hold; completing checkout does not send.
-   */
   readonly onFundingChanged: () => void;
-  /**
-   * The person's own keys and gateway, offered where the host can move the
-   * work onto their model (CAN-7502). Without it, the notice is as before.
-   */
   readonly ownSources?: Pick<
     CloudProviderChoiceInput,
     'catalog' | 'chatModel' | 'modelLabel' | 'onKeyConnected'
   > & {
-    /**
-     * Moves the work onto a row's model; resolves false when the move was
-     * refused, which the notice then says. What sends next is the host's:
-     * a New Task draft sends at once, a chat's composer draft on Send, and
-     * a queued row on its Retry.
-     */
     readonly moveToModel: (model: OwnSourceModel) => Promise<boolean>;
   };
 }
@@ -75,8 +58,6 @@ export function CloudCreditRecoveryNotice({
   ownSources,
 }: CloudCreditRecoveryNoticeProps): JSX.Element {
   const guestGate = useGuestGate();
-  // An organization's workspace runs on its pool (CAN-3463): a member who
-  // can't fund it asks its admin.
   const owner: CreditsNoticeOwner =
     recovery.organizationId === undefined
       ? { kind: 'personal' }
@@ -86,13 +67,10 @@ export function CloudCreditRecoveryNotice({
           canFund: recovery.canPurchase,
           creditPool: true,
         };
-  // Read when the checkout reports, so it re-reads with the current handler.
   const onFundingChangedRef = useRef(onFundingChanged);
   useEffect(() => {
     onFundingChangedRef.current = onFundingChanged;
   }, [onFundingChanged]);
-  // The checkout belongs to this account, owner and offer: it closes when
-  // any of them changes, as it did when this notice rendered it.
   const checkoutRef = useRef<CreditsCheckoutHandle | null>(null);
   const offerKey = `${guestGate.accountKey ?? ''}|${
     recovery.organizationId ?? 'personal'
@@ -110,7 +88,6 @@ export function CloudCreditRecoveryNotice({
     source: 'banner',
     chatId: recovery.chatId,
   };
-  // CAN-4766: chat recovery never offers free daily credits.
   const openGuestRecovery = (): void => {
     guestGate.interceptSignIn(
       BUY_CREDITS_SIGN_IN_PROMPT,
@@ -121,12 +98,8 @@ export function CloudCreditRecoveryNotice({
     );
   };
 
-  // The credits row's purchase: the same inline checkout the notice's own
-  // button started, for the same wallet.
   const paymentOwner = creditsNoticePaymentOwner(owner);
   const purchase = useCreditsPurchase(paymentOwner);
-  // The own-key compute cap (CAN-7502): only credits can pay for compute
-  // now, so it keeps its single Buy credits and offers no provider choice.
   const ownKeyLimit = recovery.ownKeyLimit;
   const condition =
     ownKeyLimit !== undefined
@@ -134,7 +107,6 @@ export function CloudCreditRecoveryNotice({
       : recovery.origin === 'queue'
         ? 'queued_held'
         : 'out_of_credits';
-  // The error belongs to the refusal it was shown for: a new one starts clean.
   const [moveErrorState, setMoveErrorState] = useState<{
     readonly recovery: Recovery;
     readonly text: string;
@@ -146,8 +118,6 @@ export function CloudCreditRecoveryNotice({
     viewer: guestGate.isGuest ? 'guest' : 'signed-in',
     owner: cloudPromptOwner(owner),
     billingEnabled: recovery.canPurchase,
-    // Without a wallet to pay (an organization whose id is missing), a
-    // signed-in viewer can't start a purchase, as `CreditsNotice` reads it.
     purchaseMode: paymentOwner === null ? 'unavailable' : purchase.mode,
     onBuy: (): void => {
       const begun = purchase.start(intent, {
@@ -157,8 +127,6 @@ export function CloudCreditRecoveryNotice({
       checkoutRef.current = begun.mode === 'inline' ? begun.checkout : null;
     },
     onSignInToBuy: openGuestRecovery,
-    // A key can't fund this work unless the own-key allowance can pay;
-    // offering one then would only refuse again.
     ...(recovery.ownSourcesCanFund === true && ownSources !== undefined
       ? {
           catalog: ownSources.catalog,
@@ -184,19 +152,12 @@ export function CloudCreditRecoveryNotice({
         }
       : {}),
   });
-  // Provider choice (CAN-6860) only where a row other than credits can be
-  // used. Otherwise the notice offers its own purchase: Buy credits for a
-  // viewer who can buy for this owner (a guest signs in first), and the
-  // ask-an-admin line for an organization member who can't.
   const offerProviderChoice =
     ownKeyLimit === undefined && providerChoice.available;
   const creditsPrimary = providerChoice.choices.current?.creditsPrompt?.primary;
   const canBuy =
     !offerProviderChoice &&
     (creditsPrimary === 'buy' || creditsPrimary === 'sign-in');
-  // Without a purchase on the notice, the line only says the message is safe.
-  // A held queued message takes `CreditsNotice`'s own line, which knows the
-  // notice's button and audience.
   const messageCopy =
     ownKeyLimit !== undefined
       ? ownKeyLimitMessage(ownKeyResetDayLabel(ownKeyLimit.resetsAt))
@@ -211,8 +172,6 @@ export function CloudCreditRecoveryNotice({
         owner={owner}
         placement="composer"
         viewer={guestGate.isGuest ? 'guest' : 'signed-in'}
-        // The recovery read's `canPurchase` is the billing flag and, for an
-        // organization, whether this user funds its pool.
         billingEnabled={recovery.canPurchase}
         purchase={{
           kind: 'shared',
@@ -235,7 +194,6 @@ export function CloudCreditRecoveryNotice({
               ),
             }
           : {})}
-        // A cloud chat's work could run on the desktop app instead.
         desktopAlternative
         onDesktopAlternative={(): void =>
           recordPaidSendAction({

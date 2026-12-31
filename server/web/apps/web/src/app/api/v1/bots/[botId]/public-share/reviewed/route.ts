@@ -9,13 +9,6 @@ interface Context {
   params: Promise<{ botId: string }>;
 }
 
-/**
- * The reviewed public-link publish (CAN-9525 rule R4): `POST
- * /api/v1/bots/<botId>/public-share`, but the reviewed content hash,
- * revision and public link are required and compared under the row lock.
- * A desktop publishes only here, so a server without this route answers
- * 404 and publishes nothing.
- */
 export const POST = v1Route(
   'bots/[botId]/public-share/reviewed',
   async (request: Request, { params }: Context) =>

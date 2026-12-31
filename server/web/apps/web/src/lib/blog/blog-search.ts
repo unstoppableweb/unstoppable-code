@@ -18,25 +18,18 @@ interface BlogSearchResult {
 }
 
 export interface BlogSearchPage {
-  /** This page's results. */
   readonly results: readonly BlogSearchResult[];
-  /** Matches per kind, before the kind filter, for the filter counts. */
   readonly kindCounts: Readonly<Record<BlogPostKind, number>>;
-  /** Matches after the kind filter. */
   readonly total: number;
   readonly page: number;
   readonly pageCount: number;
-  /** The requested page was past the last one; `page` is the last page. */
   readonly pageOutOfRange: boolean;
 }
 
 interface BlogSearchOptions {
-  /** Trimmed query; empty lists every post of `kind`, newest first. */
   readonly query: string;
   readonly kind?: BlogPostKind;
-  /** 1-based; a page past the last falls back to the last. */
   readonly page?: number;
-  /** Published posts, newest first; defaults to the published corpus. */
   readonly posts?: readonly BlogPost[];
   readonly pageSize?: number;
 }
@@ -47,11 +40,6 @@ function newerFirst(left: BlogPost, right: BlogPost): number {
   );
 }
 
-/**
- * One page of `/blog` search results. With a query, posts are ranked by
- * `searchContent` with ties going to the newest; without one, every post of
- * `kind` is listed newest first.
- */
 export function searchBlogPosts({
   kind,
   page = 1,
@@ -89,7 +77,6 @@ export function searchBlogPosts({
   };
 }
 
-/** A `?page=` parameter as a positive integer, or 1. */
 export function parseBlogSearchPage(
   value: string | readonly string[] | undefined,
 ): number {
@@ -103,7 +90,6 @@ interface BlogSearchHrefOptions {
   readonly page?: number;
 }
 
-/** `/blog?q=…&type=…&page=…`, leaving out empty parts. */
 export function blogSearchHref({
   kindParam,
   page,

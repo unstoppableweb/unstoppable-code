@@ -41,17 +41,11 @@ export interface RecommendationDismissal {
 export interface RecommendedConnectorsStore {
   readonly setup: CapabilitySetupStore;
   organizations(userId: number): Promise<MemberRecommendationOrganization[]>;
-  /** Projects the member may use; only `projectExternalId` when given. */
   projects(
     userId: number,
     organizationIds: readonly number[],
     projectExternalId?: string,
   ): Promise<MemberRecommendationProject[]>;
-  /**
-   * Holds off the organization's setup writes until the transaction ends, so
-   * one that removes the recommendation, with its cleanup, can't interleave
-   * with a dismissal.
-   */
   lockScope(organizationId: number): Promise<void>;
   accounts(userId: number): Promise<McpConnectionStatusRow[]>;
   accountEligible(
@@ -90,11 +84,6 @@ export interface RecommendationsLeavingScope {
   readonly serverKeys: readonly string[];
 }
 
-/**
- * The servers a setup write takes out of each scope's effective
- * recommendations, whose Not now rows are deleted with the write. A project's
- * effective set includes the organization recommendations it inherits.
- */
 export function recommendationsLeaving(
   defaults: { readonly before: unknown; readonly after: unknown },
   projects: readonly {
@@ -234,8 +223,6 @@ export async function listRecommendedConnectors(
           kind: 'organization',
           organizationId: org.externalId,
           organizationName: clip(org.name, 512),
-          // On a project's read, a Not now set in that project for this
-          // inherited recommendation counts too.
           dismissed:
             dismissed(org.id, 'organization', ref.serverKey) ||
             (filteredProject !== undefined &&
@@ -274,8 +261,6 @@ export async function listRecommendedConnectors(
   const items: CatalogRecommendedConnectorsListResult['items'] = [];
   for (const record of catalog) {
     const entries = scopes.get(record.key);
-    // A saved recommendation stays visible when the catalog moves it to
-    // desktop only. An inactive or delisted entry still stays hidden.
     if ((!record.available && !record.desktopOnly) || !entries?.length)
       continue;
     const description = recommendationItem(
@@ -287,7 +272,6 @@ export async function listRecommendedConnectors(
         .filter((row) => row.serverKey === record.key)
         .map((row) => accountView(store, row, brandId, record.desktopOnly)),
     );
-    // Usable accounts first, so the cap never hides the one that counts.
     const accounts = views
       .sort(
         (a, b) =>

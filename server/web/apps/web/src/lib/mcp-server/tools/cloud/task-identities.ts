@@ -410,10 +410,6 @@ async function finishTaskResolution(
   };
 }
 
-/**
- * Mints stable public task IDs for cowork owner chats. Task listings should
- * call this helper rather than creating identity rows directly.
- */
 export async function mintCloudWorkEntryTaskIds(
   context: ServerAuthorizedToolContext,
   ownerChatIds: readonly string[],
@@ -425,7 +421,6 @@ export async function mintCloudWorkEntryTaskIds(
   });
 }
 
-/** Resolves a task identity before any Core-facing service is called. */
 export async function resolveCloudTask(
   context: ServerAuthorizedToolContext,
   input: { readonly taskId: string; readonly organizationId?: string },
@@ -461,7 +456,6 @@ export async function resolveCloudTask(
       return notFound('This task was not found.');
     }
     if (worktreeRow.cloudWorkspace.account.userId === context.user.id) {
-      // Owner reads do not require an active share for the task's root chat.
     } else if (mode !== 'view') {
       return notFound('This task was not found.');
     }
@@ -565,7 +559,6 @@ function chatBelongsToTaskWhere(
   };
 }
 
-/** Resolves a chat only after proving it belongs to the named task. */
 export async function resolveCloudTaskChat(
   context: ServerAuthorizedToolContext,
   input: {

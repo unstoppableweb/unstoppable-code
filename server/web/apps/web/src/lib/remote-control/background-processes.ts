@@ -16,10 +16,6 @@ function pickMember<T extends string>(
   return options.find((option) => option === value);
 }
 
-/**
- * One cached `background_process` row as the browser keeps it (turn-state
- * phase 41e), or `null` when a required field is missing or malformed.
- */
 export function parseRemoteControlBackgroundProcess(
   value: unknown,
   localId?: string,

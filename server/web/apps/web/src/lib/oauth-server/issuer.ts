@@ -8,21 +8,12 @@ import {
   type OAuthIssuerBinding,
 } from './contract';
 
-/**
- * Per-environment canonical origins (D15): comma-separated `brand=origin`
- * pairs, for example `canopy=https://canopy.dev,unstoppable-code=https://app.unstoppable.ai`.
- * OAuth metadata, issuers and resources are built only from these values,
- * never from the request's Host.
- */
 export const MCP_CANONICAL_ORIGINS_ENV = 'CANOPY_WEB_MCP_CANONICAL_ORIGINS';
 
-/** The local development origin of the default brand. */
 export const LOCAL_MCP_ORIGIN = 'http://localhost:3000';
 
-/** Everything an OAuth or MCP route says about who it is. */
 export type OAuthServerIdentity = {
   brand: AgentConnectionBrand;
-  /** Canonical origin, without a trailing slash. */
   origin: string;
   issuer: OAuthIssuerBinding;
   resources: Readonly<Record<HostedMcpServer, string>>;
@@ -38,11 +29,6 @@ function canonicalOrigin(value: string): string | null {
   return url.origin === value ? value : null;
 }
 
-/**
- * The configured origin of each brand, or null when any entry is malformed,
- * repeats a brand, or names an unknown brand: a typo fails closed rather than
- * serving a partial configuration.
- */
 export function parseCanonicalOrigins(
   value: string | undefined,
 ): ReadonlyMap<AgentConnectionBrand, string> | null {
@@ -67,10 +53,6 @@ function defaultBrand(env: NodeJS.ProcessEnv): AgentConnectionBrand {
     : 'canopy';
 }
 
-/**
- * The canonical origin of `brand`. With the variable unset outside
- * production, the default brand serves on the local development origin.
- */
 export function canonicalOriginFor(
   brand: AgentConnectionBrand,
   env: NodeJS.ProcessEnv = process.env,
@@ -100,7 +82,6 @@ export function oauthServerIdentityFor(
   };
 }
 
-/** The server whose canonical resource is exactly `resource` at this identity. */
 export function serverForIdentityResource(
   identity: OAuthServerIdentity,
   resource: string,

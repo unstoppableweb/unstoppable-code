@@ -4,10 +4,6 @@ import {
   type CurrentCanopyApiUser,
 } from '@/lib/canopy-api-auth';
 
-/**
- * Desktop bearer auth for the account notification preference resources.
- * Guests have no email address to send to, so they are refused (403).
- */
 export async function requireAccount(
   request: Request,
 ): Promise<CurrentCanopyApiUser | Response> {

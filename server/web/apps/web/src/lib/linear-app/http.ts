@@ -1,12 +1,3 @@
-// ---------------------------------------------------------------------------
-// Route bodies for the Linear app install (CAN-10228).
-// `/api/v1/linear/install/callback` is Linear's redirect after an admin's
-// consent, registered on the web origin. Signed out, it sends the browser to
-// sign in and back, spending nothing; otherwise it finishes the install and
-// returns to Settings → Connections with `?linear=<outcome>`. An agent never
-// calls it: an agent never grants its own access (agent-actions allowlist).
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { settingsRouteToPath } from '@canopy/protocol/settings/route-paths';
 import { isBotTriggersEnabledFor } from '@/lib/feature-flags/bot-triggers';
@@ -30,11 +21,6 @@ const CONNECTIONS_PATH = settingsRouteToPath({
   page: 'integrations',
 });
 
-/**
- * The step after a member's link (CAN-10227 calls this from its callback,
- * behind the same flag): Linear's install screen for an admin of a workspace
- * without the app, else what the Triggers tab shows.
- */
 export function continueToLinearInstallAfterLink(input: {
   readonly userId: number;
   readonly organizationId: string;
@@ -59,7 +45,6 @@ function seeOther(location: string): Response {
   });
 }
 
-/** `GET /api/v1/linear/install/callback`. */
 export async function handleLinearInstallCallback(
   request: Request,
 ): Promise<Response> {
@@ -67,7 +52,6 @@ export async function handleLinearInstallCallback(
   const origin = linearAppWebOrigin() ?? '';
   const auth = await getCurrentSessionUser(request);
   if (!auth.ok) {
-    // Sign in, then come back here with Linear's code and state unspent.
     const back = `${LINEAR_INSTALL_CALLBACK_PATH}${url.search}`;
     return seeOther(`${origin}/login?callbackURL=${encodeURIComponent(back)}`);
   }

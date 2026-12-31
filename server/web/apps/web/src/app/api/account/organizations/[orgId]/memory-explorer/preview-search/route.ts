@@ -27,10 +27,6 @@ function readQuery(value: unknown): string | null {
   return query.trim();
 }
 
-// Admin-gated "what would the agent see" preview: runs the exact turn-time
-// search pipeline with diagnostics always included. Unlike the /api/v1 memory
-// search route this surface is already restricted to memory-settings admins,
-// so gate-fail retrieval internals are safe to return unconditionally.
 export const POST = accountRoute(
   'organizations/[orgId]/memory-explorer/preview-search',
   async (request: Request, { params }: RouteContext): Promise<Response> => {
@@ -47,8 +43,6 @@ export const POST = accountRoute(
         return invalidQueryResponse('Invalid query');
       }
 
-      // Previews reach the same paid embed + rerank pipeline as real turns, so
-      // they share the per-user turn-time search budget.
       const rateLimit = await consumeMemorySearchRateLimit(access.userId);
       if (rateLimit.limited) {
         return Response.json(

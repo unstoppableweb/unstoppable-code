@@ -5,25 +5,14 @@ import {
 
 export const DEFAULT_DEVICE_RELAY_PORT = 8080;
 export const MIN_DEVICE_RELAY_TOKEN_SECRET_LENGTH = 32;
-/** Google's front ends close any WebSocket after a day, whatever the setting. */
 export const MAX_DEVICE_RELAY_CONNECTION_AGE_SEC = 86_400;
 
 export interface DeviceRelayConfig {
   port: number;
   tokenSecret: string;
-  /** Memory the relay's buffers may use; every limit derives from it. */
   memoryBudgetBytes: number;
-  /**
-   * The load balancer's WebSocket timeout, advertised to clients in `ready`;
-   * undefined when nothing in front of the relay limits connection age.
-   */
   maxConnectionAgeMs: number | undefined;
-  /** The revoked-token pull (CAN-7468); undefined when not configured. */
   revocations: { url: string; secret: string } | undefined;
-  /**
-   * The live-share kill switch (CAN-10166), `DEVICE_RELAY_LIVE_SHARE_ENABLED`:
-   * off unless exactly `true`. Needs the revocation pull.
-   */
   liveShareEnabled: boolean;
 }
 
@@ -38,7 +27,6 @@ function parsePort(value: string | undefined): number {
     throw new DeviceRelayConfigError('PORT must be an integer.');
   }
   const port = Number(trimmed);
-  // `0` binds an ephemeral port, which tests use.
   if (port > 65_535) {
     throw new DeviceRelayConfigError('PORT must be between 0 and 65535.');
   }
@@ -81,7 +69,6 @@ function parseMaxConnectionAge(value: string | undefined): number | undefined {
   return seconds * 1000;
 }
 
-/** 127.0.0.0/8, ::1 or localhost, as `URL` normalizes them. */
 function isLoopbackHost(hostname: string): boolean {
   return (
     hostname === 'localhost' ||
@@ -90,7 +77,6 @@ function isLoopbackHost(hostname: string): boolean {
   );
 }
 
-/** Both revocation settings or neither; a half-set pair is a mistake. */
 function parseRevocations(
   environment: NodeJS.ProcessEnv,
 ): DeviceRelayConfig['revocations'] {
@@ -110,8 +96,6 @@ function parseRevocations(
       'DEVICE_RELAY_REVOCATIONS_URL must be a URL.',
     );
   }
-  // The pull carries the bearer secret and decides which sockets close, so
-  // it never crosses a network in plaintext.
   if (
     parsed.protocol !== 'https:' &&
     !(parsed.protocol === 'http:' && isLoopbackHost(parsed.hostname))
@@ -120,7 +104,6 @@ function parseRevocations(
       'DEVICE_RELAY_REVOCATIONS_URL must be an https URL; http is allowed only for a loopback host.',
     );
   }
-  // fetch refuses a URL with credentials, so every pull would fail open.
   if (parsed.username !== '' || parsed.password !== '') {
     throw new DeviceRelayConfigError(
       'DEVICE_RELAY_REVOCATIONS_URL must not carry credentials; the secret is set on its own.',
@@ -145,7 +128,6 @@ function parseLiveShareEnabled(
       'DEVICE_RELAY_LIVE_SHARE_ENABLED must be true or false.',
     );
   }
-  // A revoked grant closes its sockets only through the pull.
   if (revocations === undefined) {
     throw new DeviceRelayConfigError(
       'DEVICE_RELAY_LIVE_SHARE_ENABLED needs DEVICE_RELAY_REVOCATIONS_URL and DEVICE_RELAY_REVOCATIONS_SECRET.',
@@ -157,8 +139,6 @@ function parseLiveShareEnabled(
 export function parseDeviceRelayEnvironment(
   environment: NodeJS.ProcessEnv,
 ): DeviceRelayConfig {
-  // Trimmed exactly like the web app's minting side, so a trailing newline in
-  // a mounted secret file cannot make the two HMAC keys differ.
   const tokenSecret = environment.DEVICE_RELAY_TOKEN_SECRET?.trim() ?? '';
   if (tokenSecret.length < MIN_DEVICE_RELAY_TOKEN_SECRET_LENGTH) {
     throw new DeviceRelayConfigError(

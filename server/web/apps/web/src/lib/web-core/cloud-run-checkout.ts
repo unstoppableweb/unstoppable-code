@@ -1,30 +1,3 @@
-// ---------------------------------------------------------------------------
-// A local worktree's run in the cloud (CAN-6869, plan CP-36).
-//
-// A start may name a pushed branch (`checkout`) instead of a cloud project
-// and worktree. It resolves here, before the run service reads anything,
-// into the place the run executes in:
-//
-// 1. The branch's head on GitHub, read with the caller's own token, must be
-//    the head the caller pushed: a run never starts at a commit the caller
-//    didn't see, and never at one GitHub doesn't hold.
-// 2. The run owner's cloud worktree on that branch is reused: a ready one,
-//    the most recently active first. One still being set up answers
-//    `core.pipeline.worktreePreparing`, which the caller retries.
-// 3. With none, one is created on the existing branch, in the run owner's
-//    repository project for that repository, keyed by the start's own key,
-//    so a retried start never creates a second one. It answers
-//    `core.pipeline.worktreePreparing` too, until it is ready.
-//
-// Version 1 serves projects whose only repository is the branch's: a
-// multi-repository project's worktree checks out every repository on the
-// branch, which a local worktree of one repository can't name.
-//
-// The place goes on with the head pinned (`CloudRunPinnedHead`): a project
-// workflow is read at that commit, and the run supervisor moves the
-// worktree's checkout to it before the runner starts.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import {
@@ -37,48 +10,31 @@ import type { WebCoreSession } from '@/lib/web-core/connections';
 import { refuse, WebCoreError } from '@/lib/web-core/operations';
 import type { CloudRunPinnedHead, CloudRunPlace } from './cloud-run-location';
 
-/** How long a caller waits before asking again for a preparing worktree. */
 export const CLOUD_RUN_WORKTREE_PREPARING_RETRY_MS = 10_000;
 
-/** A cloud worktree on the branch, as the resolver weighs it. */
 export interface CloudRunCheckoutWorktree {
   readonly projectId: string;
   readonly worktreeId: string;
-  /** READY and free to run; `preparing` while it is still being set up. */
   readonly state: 'ready' | 'preparing';
-  /** Its last activity, else its creation: the most recent is reused. */
   readonly activeAt: Date;
 }
 
-/** What the resolver reads and does; Prisma, GitHub and the web core's create in production. */
 export interface CloudRunCheckoutSource {
-  /** The branch's head on GitHub, with the caller's token; null when it has none. */
   branchHead(
     userId: number,
     repository: { readonly owner: string; readonly name: string },
     branch: string,
   ): Promise<string | null>;
-  /**
-   * The run owner's live repository projects whose only repository is this
-   * one, oldest first: `owner` is `personal` or `org:<uuid>`.
-   */
   projects(
     userId: number,
     owner: string,
     repository: { readonly owner: string; readonly name: string },
   ): Promise<readonly string[]>;
-  /** Live (not failed or archived) worktrees of these projects on the branch. */
   worktrees(
     userId: number,
     projectIds: readonly string[],
     branch: string,
   ): Promise<readonly CloudRunCheckoutWorktree[]>;
-  /**
-   * Creates a worktree on the existing branch under `key`; a resent key
-   * answers the same create. Answers that worktree's state now, not the
-   * create's stored receipt, so a setup that failed after the create was
-   * accepted reads `failed`; a failed worktree is never reused.
-   */
   create(
     session: Pick<WebCoreSession, 'principalId' | 'brandId' | 'user'>,
     projectId: string,
@@ -90,7 +46,6 @@ export interface CloudRunCheckoutSource {
   >;
 }
 
-/** A checkout start's place, with the head the run executes at. */
 export interface CloudRunCheckoutPlace {
   readonly place: CloudRunPlace;
   readonly head: CloudRunPinnedHead;
@@ -111,13 +66,6 @@ const refused = (message: string, reason: string): WebCoreError =>
     details: { reason },
   });
 
-/**
- * A worktree create's refusal as the start's own (CAN-6869): the start
- * declares `core.pipeline.*` codes only, and a client fails any other code
- * closed as an internal error, losing the reason. One the start declares
- * passes as it is; any other keeps its kind, message and retry under
- * `core.pipeline.cloudRunRefused`, naming the create's code.
- */
 export function cloudRunCreateRefusal(
   payload: CanopyErrorPayload,
 ): WebCoreError {
@@ -134,7 +82,6 @@ export function cloudRunCreateRefusal(
   });
 }
 
-/** The refusal a caller answers by asking again after the delay. */
 export function cloudRunWorktreePreparing(branch: string): WebCoreError {
   return refuse(
     'unavailable',
@@ -149,10 +96,6 @@ export function cloudRunWorktreePreparing(branch: string): WebCoreError {
   );
 }
 
-/**
- * The worktree create's key for a start: one per caller and start key, so
- * every retry of one start asks for the same worktree.
- */
 export function cloudRunCheckoutCreateKey(
   principalId: string,
   idempotencyKey: string,
@@ -201,8 +144,6 @@ export function cloudRunCheckoutResolver(
         head,
       };
     if (worktrees.length > 0) throw cloudRunWorktreePreparing(checkout.branch);
-    // None live on the branch: this start's own worktree, made once under
-    // its key, read as it stands now.
     const created = await source.create(
       session,
       home,
@@ -215,8 +156,6 @@ export function cloudRunCheckoutResolver(
         head,
       };
     if (created.state === 'failed')
-      // Every retry of this start reads the same worktree's failure; a new
-      // start makes a new attempt.
       throw refused(
         `The cloud worktree for ${checkout.branch} couldn't be set up. Run again to try once more.`,
         'worktree_failed',
@@ -225,7 +164,6 @@ export function cloudRunCheckoutResolver(
   };
 }
 
-/** The production source: Prisma rows, GitHub as the caller, and `core.worktree.create`. */
 export const PRISMA_CLOUD_RUN_CHECKOUT_SOURCE: CloudRunCheckoutSource = {
   async branchHead(userId, repository, branch) {
     const [{ openGitHubUserClient }, { getBranchHead }, { checkoutRefusal }] =
@@ -320,7 +258,6 @@ export const PRISMA_CLOUD_RUN_CHECKOUT_SOURCE: CloudRunCheckoutSource = {
     return rows.map((row) => ({
       projectId: row.cloudWorkspace.externalId,
       worktreeId: row.externalId,
-      // As the location resolver reads a worktree that may run work now.
       state:
         row.state === 'READY' &&
         row.activeCombineId === null &&
@@ -377,7 +314,6 @@ export const PRISMA_CLOUD_RUN_CHECKOUT_SOURCE: CloudRunCheckoutSource = {
   },
 };
 
-/** The wire start's resolver; an object so a golden can stand in for it. */
 export const webCoreCloudRunCheckouts: { resolve: CloudRunCheckoutResolver } = {
   resolve: cloudRunCheckoutResolver(PRISMA_CLOUD_RUN_CHECKOUT_SOURCE),
 };

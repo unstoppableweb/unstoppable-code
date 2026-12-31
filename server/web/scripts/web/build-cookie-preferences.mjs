@@ -1,5 +1,3 @@
-// A tiny, browser-native ESM boundary lets a failed preferences download retry
-// without Turbopack's permanently rejected chunk promise or a document reload.
 import { buildSync } from 'esbuild';
 import { createHash } from 'node:crypto';
 import {

@@ -9,6 +9,7 @@ import {
   type VisibleMessagePart,
 } from '@canopy/agent-transcript';
 import { Markdown } from '../../../Markdown';
+import { TRANSCRIPT_PROSE_CLASS } from '../../../transcript-prose';
 import { UserBubble } from '../../../UserBubble';
 import { WatcherFiredTitle } from '../../WatcherFiredTitle';
 import { SubagentIcon } from '../../../../icons/SubagentIcon';
@@ -22,9 +23,7 @@ import {
 export interface SubagentTaskBubbleProps {
   readonly sender: string;
   readonly kind: 'task' | 'follow_up';
-  /** The message as the delegate received it, including hidden context. */
   readonly text: string;
-  /** Messages the transcript already shows, such as a user's follow-up. */
   readonly shownTexts?: readonly string[];
 }
 
@@ -48,7 +47,6 @@ function PartBubble({
             ) : (
               <span className="flex items-center gap-1.5 text-2xs fg-secondary">
                 <SubagentIcon size={12} />
-                {/* It names the parent: a chat, workflow or agent title. */}
                 <span className={REPLAY_MASK_CLASS}>
                   {part.kind === 'steering_request' && part.requestedBy
                     ? subagentSteeringRequestFromLabel(part.requestedBy)
@@ -63,7 +61,7 @@ function PartBubble({
               {SUBAGENT_HIDDEN_INSTRUCTIONS_LABEL}
             </div>
           ) : (
-            <div className={`${REPLAY_BLOCK_CLASS} text-s`}>
+            <div className={`${REPLAY_BLOCK_CLASS} ${TRANSCRIPT_PROSE_CLASS}`}>
               <Markdown>{text}</Markdown>
             </div>
           )}
@@ -73,15 +71,6 @@ function PartBubble({
   );
 }
 
-/**
- * The parent's initial task or later follow-up, presented as agent messages.
- * Host messages carry their content as hidden instructions, and one that
- * arrives while a follow-up is queued is folded into that run's prompt, so
- * each part gets its own bubble: a watcher notification shows like the main
- * chat's watcher message, a delegate's steering request shows its request,
- * and other hidden instructions are not shown. Text the transcript already
- * shows as an authored message is left out.
- */
 export function SubagentTaskBubble({
   sender,
   kind,

@@ -16,7 +16,6 @@ const outputSchema = z.strictObject({
 
 type LibraryGetOutput = z.infer<typeof outputSchema>;
 
-/** Reads one library item through its existing service and current policy. */
 export const libraryGet = defineTool({
   name: 'library_get',
   server: 'account',

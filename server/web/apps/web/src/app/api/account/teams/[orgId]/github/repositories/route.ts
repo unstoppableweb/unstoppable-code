@@ -10,7 +10,6 @@ interface RouteContext {
   params: Promise<{ orgId: string }>;
 }
 
-/** Repository picker for organization admins (CAN-2945). Read-only. */
 export const GET = accountRoute(
   'teams/[orgId]/github/repositories',
   async (request: Request, { params }: RouteContext): Promise<Response> => {

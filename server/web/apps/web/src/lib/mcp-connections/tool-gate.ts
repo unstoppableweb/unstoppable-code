@@ -1,4 +1,3 @@
-/** Pure JSON-RPC gate. No transport, persistence, or token dependencies. */
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -9,10 +8,6 @@ export class McpToolGate {
   private readonly enabled: Set<string> | null;
   private readonly refusalMessage: (tool: string | null) => string;
 
-  /**
-   * `refusalMessage` explains a refused call to the agent; a shared
-   * connection names the project that turned the tool off (CAN-6248).
-   */
   constructor(
     enabledTools: string[] | null,
     refusalMessage: (tool: string | null) => string = () =>
@@ -50,7 +45,6 @@ export class McpToolGate {
 
   rejectDisabledToolCall(json: unknown): unknown | null {
     if (this.enabled === null) return null;
-    // Match the desktop execution gate: never partially forward a tool batch.
     if (Array.isArray(json)) {
       return json.some(
         (item: unknown): boolean =>
@@ -85,7 +79,6 @@ export class McpToolGate {
     };
   }
 
-  /** Buffer one bounded frame, never the stream. Unchanged frames retain raw bytes. */
   createSseTransformer(): TransformStream<
     Uint8Array<ArrayBuffer>,
     Uint8Array<ArrayBuffer>
@@ -122,8 +115,6 @@ export class McpToolGate {
           if (!continuesCr) {
             terminators = byte === 0x0d || byte === 0x0a ? terminators + 1 : 0;
           }
-          // CR ends a line immediately. A following LF belongs to that same
-          // terminator, even across chunks or after an already emitted frame.
           if (terminators === 2 || (continuesCr && size === 1)) {
             parts.push(chunk.slice(start, index + 1));
             emit(controller);
@@ -153,7 +144,6 @@ export class McpToolGate {
       const json: unknown = JSON.parse(data);
       const filtered = this.filterToolsListResponse(json);
       if (filtered === json) return raw;
-      // Keep event/id/retry/comment lines and the original frame delimiter.
       let replaced = false;
       const output: string[] = [];
       for (let index = 0; index < fields.length; index += 2) {

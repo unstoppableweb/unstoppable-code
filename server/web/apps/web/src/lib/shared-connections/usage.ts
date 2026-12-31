@@ -3,17 +3,8 @@ import { loggerFor } from '@/lib/logger';
 import { prisma } from '@/lib/prisma';
 import { Prisma } from '../../../generated/client';
 
-// ---------------------------------------------------------------------------
-// The usage record of shared connections (CAN-6249; spec FR-9). The proxy
-// records every tool call to an organization connection, allowed or refused,
-// with the person and key it authenticated and the project and chat of the
-// claim it verified: the server's own knowledge of the call, never what the
-// app reports. Payloads and results are never recorded. Kept 180 days.
-// ---------------------------------------------------------------------------
-
 const log = loggerFor('shared-connections/usage');
 
-/** How long a use stays listed. */
 export const SHARED_CONNECTION_USAGE_RETENTION_DAYS = 180;
 const RETENTION_MS = SHARED_CONNECTION_USAGE_RETENTION_DAYS * 24 * 60 * 60_000;
 
@@ -24,7 +15,6 @@ export interface SharedConnectionUse {
   readonly organizationId: number;
   readonly connection: { readonly id: number; readonly name: string };
   readonly userId: number;
-  /** The claim's project, when the claim was valid. */
   readonly project: {
     readonly trackedWorkspaceId: number;
     readonly name: string;
@@ -37,10 +27,6 @@ export interface SharedConnectionUse {
   readonly reason: string | null;
 }
 
-/**
- * Records one use. Never throws: a failure to record must not change what the
- * call does, so it is logged and the call goes on.
- */
 export async function recordSharedConnectionUse(
   use: SharedConnectionUse,
   db: Prisma.TransactionClient = prisma,
@@ -72,7 +58,6 @@ export async function recordSharedConnectionUse(
         })) !== null
       )
         throw error;
-      // Match the foreign key's SET NULL behavior when removal won the race.
       await db.sharedConnectionUsageEvent.create({
         data: { ...data, connectionId: null },
       });
@@ -86,7 +71,6 @@ export async function recordSharedConnectionUse(
   }
 }
 
-/** Deletes one bounded batch of uses older than the retention period. */
 export async function pruneExpiredSharedConnectionUsage(
   options: { batchSize?: number; now?: Date } = {},
   db: Prisma.TransactionClient = prisma,
@@ -108,7 +92,6 @@ export async function pruneExpiredSharedConnectionUsage(
   return { deleted: count, hasMore: rows.length === batchSize };
 }
 
-/** The JSON-RPC method, id and tool of one request body, when it is one. */
 export function jsonRpcCall(json: unknown): {
   readonly method: string;
   readonly id: string | number | null;

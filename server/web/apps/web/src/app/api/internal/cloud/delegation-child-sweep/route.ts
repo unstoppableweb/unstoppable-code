@@ -1,16 +1,3 @@
-// ---------------------------------------------------------------------------
-// Delegation child sweep trigger (CAN-6298, cloud delegation contract 6.4).
-//
-// POST /api/internal/cloud/delegation-child-sweep
-//   Authorization: Bearer <CANOPY_BILLING_CRON_SECRET | admin csk_ API key>
-//
-// Every minute from its own CronJob. Adopts delegated child rows whose Core
-// child was activated and closes and archives the rest, through
-// `sweepDelegatedChildRows`. Reuses the billing cron secret, and is not gated
-// on the managed delegation flag: rows only exist where the flag opened, and
-// one left behind must still be closed after the flag turns off.
-// ---------------------------------------------------------------------------
-
 import { isAgenticCoreConfigured } from '@/lib/agentic-core/config';
 import { authorizeBillingCronRequest } from '@/lib/billing/cron-auth';
 import { sweepDelegatedChildRows } from '@/lib/cloud/cloud-delegated-children';

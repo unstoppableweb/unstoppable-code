@@ -6,13 +6,6 @@ import {
 } from '@canopy/protocol/settings/account-delegation';
 import { prisma } from '@/lib/prisma';
 
-/**
- * Account → Delegation (CAN-7571): the owner's limits for delegates in
- * their cloud chats, read by the settings route and by every delegation
- * create, which sends them to Core as `limits`. They live on the user, so
- * one owner's choice covers every workspace they own, and only the owner's
- * own session changes them.
- */
 const SELECT = {
   cloudDelegationMaxDepth: true,
   cloudDelegationMaxConcurrent: true,

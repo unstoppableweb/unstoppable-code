@@ -4,12 +4,6 @@ import type {
   RemoteControlFileReadPayload,
 } from '@canopy/protocol/remote-control/shell';
 
-/**
- * The file each worktree's grid file pane is bound to, by the worktree's
- * in-memory layout key (`remoteControlPanelWorktreeKey`). Session memory only: a
- * reload cannot restore a document request. Module-scoped like the panel
- * layouts it pairs with, so a combine's move can discard both together.
- */
 let selections: ReadonlyMap<string, RemoteControlCodeViewerSelection> =
   new Map();
 const listeners = new Set<() => void>();
@@ -26,7 +20,6 @@ function subscribe(listener: () => void): () => void {
   return () => listeners.delete(listener);
 }
 
-/** Every worktree's file selection, as it stands now. */
 export function readWorktreeCodeSelections(): ReadonlyMap<
   string,
   RemoteControlCodeViewerSelection
@@ -34,7 +27,6 @@ export function readWorktreeCodeSelections(): ReadonlyMap<
   return selections;
 }
 
-/** Every worktree's file selection; re-renders when any changes. */
 export function useWorktreeCodeSelections(): ReadonlyMap<
   string,
   RemoteControlCodeViewerSelection
@@ -46,7 +38,6 @@ export function useWorktreeCodeSelections(): ReadonlyMap<
   );
 }
 
-/** Binds (or, with `null`, clears) a worktree's file selection. */
 export function setWorktreeCodeSelection(
   worktreeKey: string,
   selection: RemoteControlCodeViewerSelection | null,
@@ -63,17 +54,12 @@ export function setWorktreeCodeSelection(
   publish(next);
 }
 
-/** Drops every selection that is not `sessionId`'s (a re-pair). */
 export function keepSessionCodeSelections(sessionId: string): void {
   const prefix = `${sessionId}:`;
   if ([...selections.keys()].every((key) => key.startsWith(prefix))) return;
   publish(new Map([...selections].filter(([key]) => key.startsWith(prefix))));
 }
 
-/**
- * The file selection at its new path after `from` (a file or folder, in the
- * same root) was renamed to `toRelativePath`, or null when it is elsewhere.
- */
 export function renamedFileSelection(
   selection: RemoteControlCodeViewerSelection,
   from: RemoteControlFileReadPayload,

@@ -1,25 +1,18 @@
-// CAN-6183 (plan CP-71): the web core stores cloud workflow schedules, one
-// per desktop record and several per workflow, for owners the caller may act
-// for, pinned to a definition readable for that owner or to an uploaded
-// snapshot, and answers a deleted schedule so a desktop can rebuild its local
-// record from it. The records are an in-memory store with the Prisma store's
-// semantics; definition reads go through the real owner policy.
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
 
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  PIPELINE_SCHEDULE_MAX_PER_USER,
   PipelineScheduleResultSchema,
   type PipelineScheduleCreateParams,
   type PipelineScheduleWorkflowInput,
 } from '@canopy/protocol/canopy-core';
-import type { ResourceOwner } from '@canopy/protocol/resource-owner';
 import {
   createCloudRunDefinitionGet,
   type CloudRunDefinitionRow,
 } from '../cloud-run-definitions';
 import {
   createPipelineScheduleService,
-  type PipelineScheduleIdempotency,
   type PipelineScheduleRow,
   type PipelineScheduleStore,
 } from '../pipeline-schedules';
@@ -27,9 +20,6 @@ import { outcome, webCoreTestSession } from './outcome';
 
 const ORG_A = '00000000-0000-4000-8000-00000000000a';
 const ORG_B = '00000000-0000-4000-8000-00000000000b';
-const SHARED_ID = '00000000-0000-4000-8000-0000000000f1';
-const DIGEST = `pp:v1:${'A'.repeat(43)}`;
-
 const DOCUMENT = `name: Hello
 scope: global
 on: dispatch
@@ -38,450 +28,7 @@ jobs:
     steps:
       - run: echo hello
 `;
-
-function sha256(text: string): string {
-  return createHash('sha256').update(text, 'utf8').digest('hex');
-}
-
-/** An in-memory store with the Prisma store's semantics. */
-function memoryStore(): PipelineScheduleStore<null> & {
-  readonly rows: Map<string, PipelineScheduleRow>;
-  readonly snapshots: Map<string, string>;
-} {
-  const rows = new Map<string, PipelineScheduleRow>();
-  const snapshots = new Map<string, string>();
-  let clock = 0;
-  const tick = (): Date => new Date(Date.UTC(2026, 10, 10) + ++clock * 1000);
-  const pin = (userId: number, workflow: PipelineScheduleWorkflowInput) => {
-    if (workflow.kind === 'definition') return workflow;
-    snapshots.set(
-      `${userId}:${workflow.contentHash}:${workflow.packageDigest}`,
-      workflow.document,
-    );
-    return {
-      kind: 'snapshot' as const,
-      contentHash: workflow.contentHash,
-      packageDigest: workflow.packageDigest,
-    };
-  };
-  const dropUnpinned = () => {
-    for (const key of [...snapshots.keys()]) {
-      const pinned = [...rows.values()].some(
-        (row) =>
-          row.workflow.kind === 'snapshot' &&
-          key ===
-            `${row.userId}:${row.workflow.contentHash}:${row.workflow.packageDigest}`,
-      );
-      if (!pinned) snapshots.delete(key);
-    }
-  };
-  return {
-    rows,
-    snapshots,
-    async count(_tx, userId) {
-      return [...rows.values()].filter((row) => row.userId === userId).length;
-    },
-    async create(_tx, input) {
-      const taken = [...rows.values()].find(
-        (row) =>
-          row.userId === input.userId &&
-          row.sourceRecordId === input.sourceRecordId,
-      );
-      if (taken) return { taken: taken.scheduleId };
-      const now = tick();
-      const row: PipelineScheduleRow = {
-        scheduleId: randomUUID(),
-        userId: input.userId,
-        revision: 1,
-        runOwner: input.runOwner,
-        name: input.name,
-        sourcePipelineId: input.sourcePipelineId,
-        sourceRecordId: input.sourceRecordId,
-        workflow: pin(input.userId, input.workflow),
-        trigger: input.trigger,
-        runCondition: input.runCondition,
-        enabled: input.enabled,
-        inputs: { ...input.inputs },
-        destination: input.destination,
-        createdAt: now,
-        updatedAt: now,
-        firedThrough: input.firedThrough,
-      };
-      rows.set(row.scheduleId, row);
-      return row;
-    },
-    async findBySourceRecord(userId, sourceRecordId) {
-      return (
-        [...rows.values()].find(
-          (row) =>
-            row.userId === userId && row.sourceRecordId === sourceRecordId,
-        )?.scheduleId ?? null
-      );
-    },
-    async get(userId, scheduleId) {
-      const row = rows.get(scheduleId);
-      return row && row.userId === userId ? row : null;
-    },
-    async list(userId, filter, after, limit) {
-      return [...rows.values()]
-        .filter(
-          (row) =>
-            row.userId === userId &&
-            (filter.sourcePipelineId === undefined ||
-              row.sourcePipelineId === filter.sourcePipelineId) &&
-            (filter.sourceRecordId === undefined ||
-              row.sourceRecordId === filter.sourceRecordId) &&
-            (filter.runOwner === undefined || row.runOwner === filter.runOwner),
-        )
-        .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
-        .filter(
-          (row) =>
-            after === null ||
-            row.createdAt > after.createdAt ||
-            (row.createdAt.getTime() === after.createdAt.getTime() &&
-              row.scheduleId > after.scheduleId),
-        )
-        .slice(0, limit);
-    },
-    async update(_tx, userId, scheduleId, expectedRevision, change) {
-      const row = rows.get(scheduleId);
-      if (!row || row.userId !== userId) return null;
-      if (row.revision !== expectedRevision) return 'conflict';
-      const next: PipelineScheduleRow = {
-        ...row,
-        ...(change.runOwner === undefined ? {} : { runOwner: change.runOwner }),
-        ...(change.name === undefined ? {} : { name: change.name }),
-        ...(change.workflow === undefined
-          ? {}
-          : { workflow: pin(userId, change.workflow) }),
-        ...(change.trigger === undefined ? {} : { trigger: change.trigger }),
-        ...(change.runCondition === undefined
-          ? {}
-          : { runCondition: change.runCondition }),
-        ...(change.enabled === undefined ? {} : { enabled: change.enabled }),
-        ...(change.inputs === undefined ? {} : { inputs: change.inputs }),
-        ...(change.destination === undefined
-          ? {}
-          : { destination: change.destination }),
-        revision: row.revision + 1,
-        updatedAt: tick(),
-      };
-      rows.set(scheduleId, next);
-      dropUnpinned();
-      return next;
-    },
-    async delete(_tx, userId, scheduleId, expectedRevision) {
-      const row = rows.get(scheduleId);
-      if (!row || row.userId !== userId) return null;
-      if (expectedRevision !== undefined && row.revision !== expectedRevision)
-        return 'conflict';
-      rows.delete(scheduleId);
-      dropUnpinned();
-      return row;
-    },
-  };
-}
-
-/** A key store that answers a recorded result for a reused key. */
-function memoryIdempotency(): PipelineScheduleIdempotency<null> {
-  const results = new Map<string, { params: string; result: unknown }>();
-  return async (session, operation, key, params, run) => {
-    const id = `${session.principalId}:${operation.name}:${key}`;
-    const recorded = results.get(id);
-    if (recorded) {
-      if (recorded.params !== JSON.stringify(params))
-        throw new Error('key reused');
-      return PipelineScheduleResultSchema.parse(recorded.result);
-    }
-    const result = await run(null);
-    results.set(id, { params: JSON.stringify(params), result });
-    return result;
-  };
-}
-
-function definitionRow(
-  owner: ResourceOwner,
-  readable = true,
-): CloudRunDefinitionRow {
-  return {
-    rawPipeline: DOCUMENT,
-    name: 'Hello',
-    description: '',
-    icon: '',
-    owner,
-    readable,
-    packageDigest: null,
-    createdAt: new Date(0),
-    updatedAt: new Date(0),
-  };
-}
-
-function harness(
-  options: { enabled?: boolean; shared?: CloudRunDefinitionRow | null } = {},
-) {
-  const store = memoryStore();
-  const service = createPipelineScheduleService({
-    store,
-    definitions: createCloudRunDefinitionGet({
-      async shared() {
-        return options.shared === undefined
-          ? definitionRow({ type: 'organization', id: ORG_A, name: 'A' })
-          : options.shared;
-      },
-      async curated() {
-        return definitionRow({ type: 'system' });
-      },
-    }),
-    enabled: async () => options.enabled ?? true,
-    idempotent: memoryIdempotency(),
-  });
-  return { store, service };
-}
-
-/** User 1, a member of organization A only. */
-const session = {
-  ...webCoreTestSession(1),
-  user: {
-    ...webCoreTestSession(1).user,
-    organizationExternalIds: [ORG_A],
-  },
-};
-const otherSession = webCoreTestSession(2);
-
-const SNAPSHOT: PipelineScheduleWorkflowInput = {
-  kind: 'snapshot',
-  document: DOCUMENT,
-  contentHash: sha256(DOCUMENT),
-  packageDigest: DIGEST,
-};
-
-function create(
-  overrides: Partial<PipelineScheduleCreateParams> = {},
-): PipelineScheduleCreateParams {
-  return {
-    owner: 'personal',
-    name: 'Morning digest',
-    sourcePipelineId: 'pipeline-1',
-    sourceRecordId: `record-${randomUUID()}`,
-    workflow: SNAPSHOT,
-    trigger: {
-      kind: 'cron',
-      expression: '0 9 * * 1-5',
-      timeZone: 'Europe/Paris',
-    },
-    enabled: true,
-    inputs: { project_id: 'p-1' },
-    destination: { kind: 'global' },
-    _meta: { idempotencyKey: randomUUID() },
-    ...overrides,
-  };
-}
-
-describe('cloud workflow schedules on the web core (CAN-6183)', () => {
-  it('serves nothing while the cloud pipelines flag is off', async () => {
-    const { service, store } = harness({ enabled: false });
-    const answers = await Promise.all([
-      outcome(service.create(session, create())),
-      outcome(service.list(session, {})),
-      outcome(service.get(session, { scheduleId: randomUUID() })),
-      outcome(
-        service.delete(session, {
-          scheduleId: randomUUID(),
-          _meta: { idempotencyKey: randomUUID() },
-        }),
-      ),
-    ]);
-    for (const answer of answers)
-      expect(answer).toMatchObject({
-        ok: false,
-        error: { kind: 'capability_unavailable' },
-      });
-    expect(store.rows.size).toBe(0);
-  });
-
-  it('stores several schedules per workflow, one per desktop record', async () => {
-    const { service, store } = harness();
-    const first = await service.create(session, create());
-    const second = await service.create(
-      session,
-      create({
-        trigger: {
-          kind: 'one_time',
-          runAt: '2026-12-01T08:00:00.000Z',
-          timeZone: 'America/New_York',
-        },
-      }),
-    );
-    expect(first.schedule).toMatchObject({
-      revision: 1,
-      sourcePipelineId: 'pipeline-1',
-      workflow: {
-        kind: 'snapshot',
-        contentHash: sha256(DOCUMENT),
-        packageDigest: DIGEST,
-      },
-    });
-    // Two schedules share one snapshot, and reads never carry its document.
-    expect(store.snapshots.size).toBe(1);
-    const listed = await service.list(session, {
-      sourcePipelineId: 'pipeline-1',
-    });
-    expect(listed.schedules.map((schedule) => schedule.scheduleId)).toEqual([
-      first.schedule.scheduleId,
-      second.schedule.scheduleId,
-    ]);
-    expect(JSON.stringify(listed)).not.toContain('echo hello');
-
-    // A second schedule for the same record names the one it already has.
-    const again = await outcome(
-      service.create(
-        session,
-        create({ sourceRecordId: first.schedule.sourceRecordId }),
-      ),
-    );
-    expect(again).toMatchObject({
-      ok: false,
-      error: {
-        kind: 'already_exists',
-        code: 'core.pipeline.schedule.sourceRecordTaken',
-        details: { scheduleId: first.schedule.scheduleId },
-      },
-    });
-
-    // A resend with the same key answers the recorded schedule.
-    const params = create();
-    const once = await service.create(session, params);
-    const replay = await service.create(session, params);
-    expect(replay.schedule.scheduleId).toBe(once.schedule.scheduleId);
-    expect(store.rows.size).toBe(3);
-  });
-
-  it('pages the list with an opaque cursor', async () => {
-    const { service } = harness();
-    for (let index = 0; index < 3; index++)
-      await service.create(session, create());
-    const page = await service.list(session, { limit: 2 });
-    expect(page.schedules).toHaveLength(2);
-    expect(page.nextCursor).not.toBeNull();
-    const rest = await service.list(session, {
-      limit: 2,
-      cursor: page.nextCursor ?? undefined,
-    });
-    expect(rest.schedules).toHaveLength(1);
-    expect(rest.nextCursor).toBeNull();
-  });
-
-  it('runs only for owners the caller belongs to', async () => {
-    const { service } = harness();
-    await expect(
-      service.create(session, create({ owner: `org:${ORG_A}` })),
-    ).resolves.toBeDefined();
-    expect(
-      await outcome(service.create(session, create({ owner: `org:${ORG_B}` }))),
-    ).toMatchObject({
-      ok: false,
-      error: {
-        kind: 'permission_denied',
-        code: 'core.pipeline.schedule.ownerDenied',
-      },
-    });
-  });
-
-  it('pins a definition readable for the owner, and refuses one that is not', async () => {
-    const shared: PipelineScheduleWorkflowInput = {
-      kind: 'definition',
-      source: 'shared',
-      definitionId: `shared:canopy-cloud:${SHARED_ID}`,
-    };
-    const readable = harness();
-    const pinned = await readable.service.create(
-      session,
-      create({ owner: `org:${ORG_A}`, workflow: shared }),
-    );
-    expect(pinned.schedule.workflow).toEqual(shared);
-    expect(
-      (
-        await readable.service.create(
-          session,
-          create({
-            workflow: {
-              kind: 'definition',
-              source: 'curated',
-              definitionId: 'curated:hello',
-            },
-          }),
-        )
-      ).schedule.workflow,
-    ).toMatchObject({ source: 'curated' });
-
-    // Organization A's workflow can't run for Personal.
-    expect(
-      await outcome(
-        readable.service.create(
-          session,
-          create({ owner: 'personal', workflow: shared }),
-        ),
-      ),
-    ).toMatchObject({
-      ok: false,
-      error: {
-        kind: 'failed_precondition',
-        code: 'core.pipeline.schedule.workflowUnavailable',
-      },
-    });
-    const hidden = harness({
-      shared: definitionRow({ type: 'user', id: 'u-9', name: 'Nine' }, false),
-    });
-    expect(
-      await outcome(
-        hidden.service.create(session, create({ workflow: shared })),
-      ),
-    ).toMatchObject({
-      ok: false,
-      error: { code: 'core.pipeline.schedule.workflowUnavailable' },
-    });
-    expect(hidden.store.rows.size).toBe(0);
-
-    // Moving the schedule to an owner that can't run its workflow is refused.
-    expect(
-      await outcome(
-        readable.service.update(session, {
-          scheduleId: pinned.schedule.scheduleId,
-          expectedRevision: 1,
-          owner: 'personal',
-          _meta: { idempotencyKey: randomUUID() },
-        }),
-      ),
-    ).toMatchObject({
-      ok: false,
-      error: { code: 'core.pipeline.schedule.workflowUnavailable' },
-    });
-  });
-
-  it('refuses a snapshot whose hash does not match its document', async () => {
-    const { service, store } = harness();
-    expect(
-      await outcome(
-        service.create(
-          session,
-          create({
-            workflow: { ...SNAPSHOT, contentHash: sha256('something else') },
-          }),
-        ),
-      ),
-    ).toMatchObject({
-      ok: false,
-      error: {
-        kind: 'invalid_argument',
-        code: 'core.pipeline.schedule.digestMismatch',
-      },
-    });
-    expect(store.rows.size).toBe(0);
-  });
-
-  it('refuses a converted Orchestrator workflow, which never runs in the cloud', async () => {
-    const { service, store } = harness();
-    const orchestrator = `name: Advisor check-in
+const ORCHESTRATOR = `name: Advisor check-in
 scope: global
 on:
   dispatch:
@@ -496,170 +43,408 @@ jobs:
           bot_id: \${{ inputs.bot_id }}
           title: Advisor check-in
 `;
-    expect(
-      await outcome(
-        service.create(
-          session,
-          create({
-            workflow: {
-              kind: 'snapshot',
-              document: orchestrator,
-              contentHash: sha256(orchestrator),
-              packageDigest: null,
-            },
-          }),
-        ),
-      ),
-    ).toMatchObject({
-      ok: false,
-      error: {
-        kind: 'failed_precondition',
-        code: 'core.pipeline.schedule.workflowUnavailable',
-        details: { reason: 'orchestrator' },
-      },
-    });
-    expect(store.rows.size).toBe(0);
+const SHARED: PipelineScheduleWorkflowInput = {
+  kind: 'definition',
+  source: 'shared',
+  definitionId: 'shared:canopy-cloud:00000000-0000-4000-8000-0000000000f1',
+};
+const CURATED: PipelineScheduleWorkflowInput = {
+  kind: 'definition',
+  source: 'curated',
+  definitionId: 'curated:hello',
+};
+
+const sha256 = (text: string): string =>
+  createHash('sha256').update(text, 'utf8').digest('hex');
+const snapshot = (document: string) => ({
+  kind: 'snapshot' as const,
+  document,
+  contentHash: sha256(document),
+  packageDigest: null,
+});
+const meta = () => ({ _meta: { idempotencyKey: randomUUID() } });
+const create = (
+  overrides: Partial<PipelineScheduleCreateParams> = {},
+): PipelineScheduleCreateParams => ({
+  owner: 'personal',
+  name: 'Morning digest',
+  sourcePipelineId: 'pipeline-1',
+  sourceRecordId: `record-${randomUUID()}`,
+  workflow: snapshot(DOCUMENT),
+  trigger: {
+    kind: 'cron',
+    expression: '0 9 * * 1-5',
+    timeZone: 'Europe/Paris',
+  },
+  enabled: true,
+  inputs: { project_id: 'p-1' },
+  destination: { kind: 'global' },
+  ...meta(),
+  ...overrides,
+});
+
+const base = webCoreTestSession(1);
+const me = {
+  ...base,
+  user: { ...base.user, organizationExternalIds: [ORG_A] },
+};
+const other = webCoreTestSession(2);
+
+function harness() {
+  const rows = new Map<string, PipelineScheduleRow>();
+  const answers = new Map<string, unknown>();
+  const world = { enabled: true, readable: true, count: 0 };
+  let clock = Date.UTC(2026, 10, 10);
+  const tick = (): Date => new Date((clock += 1000));
+  const pin = (workflow: PipelineScheduleWorkflowInput) => {
+    if (workflow.kind === 'definition') return workflow;
+    const { document: _document, ...pinned } = workflow;
+    return pinned;
+  };
+  const mine = (userId: number, scheduleId: string) => {
+    const row = rows.get(scheduleId);
+    return row?.userId === userId ? row : null;
+  };
+  const holder = (userId: number, sourceRecordId: string) =>
+    [...rows.values()].find(
+      (row) => row.userId === userId && row.sourceRecordId === sourceRecordId,
+    )?.scheduleId ?? null;
+  const save = (row: PipelineScheduleRow): PipelineScheduleRow => {
+    rows.set(row.scheduleId, row);
+    return row;
+  };
+  const store: PipelineScheduleStore<null> = {
+    count: async () => world.count,
+    create: async (_tx, { workflow, ...input }) => {
+      const taken = holder(input.userId, input.sourceRecordId);
+      if (taken !== null) return { taken };
+      const now = tick();
+      return save({
+        ...input,
+        scheduleId: randomUUID(),
+        revision: 1,
+        workflow: pin(workflow),
+        createdAt: now,
+        updatedAt: now,
+      });
+    },
+    findBySourceRecord: async (userId, record) => holder(userId, record),
+    get: async (userId, scheduleId) => mine(userId, scheduleId),
+    list: async (userId, filter, after, limit) =>
+      [...rows.values()]
+        .filter(
+          (row) =>
+            row.userId === userId &&
+            row.sourcePipelineId ===
+              (filter.sourcePipelineId ?? row.sourcePipelineId) &&
+            row.runOwner === (filter.runOwner ?? row.runOwner) &&
+            row.createdAt > (after?.createdAt ?? new Date(0)),
+        )
+        .slice(0, limit),
+    update: async (
+      _tx,
+      userId,
+      scheduleId,
+      expected,
+      { workflow, ...change },
+    ) => {
+      const row = mine(userId, scheduleId);
+      if (row === null) return null;
+      if (row.revision !== expected) return 'conflict';
+      return save({
+        ...row,
+        ...change,
+        ...(workflow && { workflow: pin(workflow) }),
+        revision: row.revision + 1,
+        updatedAt: tick(),
+      });
+    },
+    delete: async (_tx, userId, scheduleId, expected) => {
+      const row = mine(userId, scheduleId);
+      if (row === null) return null;
+      if (row.revision !== (expected ?? row.revision)) return 'conflict';
+      rows.delete(scheduleId);
+      return row;
+    },
+  };
+  const definition = (
+    owner: CloudRunDefinitionRow['owner'],
+  ): CloudRunDefinitionRow => ({
+    rawPipeline: DOCUMENT,
+    name: 'Hello',
+    description: '',
+    icon: '',
+    owner,
+    readable: world.readable,
+    packageDigest: null,
+    createdAt: new Date(0),
+    updatedAt: new Date(0),
+  });
+  const service = createPipelineScheduleService({
+    store,
+    definitions: createCloudRunDefinitionGet({
+      shared: async () =>
+        definition({ type: 'organization', id: ORG_A, name: 'A' }),
+      curated: async () => definition({ type: 'system' }),
+    }),
+    enabled: async () => world.enabled,
+    idempotent: async (session, operation, key, _params, run) => {
+      const id = `${session.principalId}:${operation.name}:${key}`;
+      if (!answers.has(id)) answers.set(id, await run(null));
+      return PipelineScheduleResultSchema.parse(answers.get(id));
+    },
+  });
+  return { rows, world, service };
+}
+
+const refused = (kind: string, code?: string, details?: unknown) => ({
+  ok: false,
+  error: {
+    kind,
+    ...(code && { code: `core.pipeline.schedule.${code}` }),
+    ...(details !== undefined && { details }),
+  },
+});
+
+describe('cloud workflow schedules', () => {
+  it('answer nothing while cloud pipelines are off', async () => {
+    const { service, rows, world } = harness();
+    const { schedule } = await service.create(me, create());
+    world.enabled = false;
+    const { scheduleId } = schedule;
+    for (const attempt of [
+      () => service.create(me, create()),
+      () => service.list(me, {}),
+      () => service.get(me, { scheduleId }),
+      () => service.update(me, { scheduleId, expectedRevision: 1, ...meta() }),
+      () => service.delete(me, { scheduleId, ...meta() }),
+    ])
+      expect(await outcome<unknown>(attempt())).toMatchObject(
+        refused('capability_unavailable'),
+      );
+    expect([...rows.values()]).toMatchObject([{ scheduleId, revision: 1 }]);
   });
 
-  it('updates at the revision read, and re-pins a saved workflow', async () => {
-    const { service, store } = harness();
-    const { schedule } = await service.create(session, create());
-    const stale = await outcome(
-      service.update(session, {
-        scheduleId: schedule.scheduleId,
-        expectedRevision: 2,
-        enabled: false,
-        _meta: { idempotencyKey: randomUUID() },
+  it.each<[string, object, Partial<PipelineScheduleCreateParams>, object]>([
+    [
+      'for an organization the caller is not in',
+      {},
+      { owner: `org:${ORG_B}` },
+      refused('permission_denied', 'ownerDenied'),
+    ],
+    [
+      'of a workflow its owner can’t read',
+      {},
+      { workflow: SHARED },
+      refused('failed_precondition', 'workflowUnavailable'),
+    ],
+    [
+      'of a workflow the caller can’t read',
+      { readable: false },
+      { owner: `org:${ORG_A}`, workflow: SHARED },
+      refused('failed_precondition', 'workflowUnavailable'),
+    ],
+    [
+      'of a workflow from another source than it names',
+      {},
+      { workflow: { ...SHARED, source: 'curated' } },
+      refused('invalid_argument'),
+    ],
+    [
+      'of a document that doesn’t match its hash',
+      {},
+      { workflow: { ...snapshot(DOCUMENT), contentHash: sha256('else') } },
+      refused('invalid_argument', 'digestMismatch'),
+    ],
+    [
+      'of an Orchestrator workflow, which only runs on a desktop',
+      {},
+      { workflow: snapshot(ORCHESTRATOR) },
+      refused('failed_precondition', 'workflowUnavailable', {
+        reason: 'orchestrator',
+      }),
+    ],
+    [
+      'past the limit for one person',
+      { count: PIPELINE_SCHEDULE_MAX_PER_USER },
+      {},
+      refused('resource_exhausted', 'limitReached'),
+    ],
+  ])('refuse one %s', async (_case, change, params, refusal) => {
+    const { service, rows, world } = harness();
+    Object.assign(world, change);
+    expect(await outcome(service.create(me, create(params)))).toMatchObject(
+      refusal,
+    );
+    expect(rows.size).toBe(0);
+  });
+
+  it('are kept one per desktop record, several per workflow, and created once per key', async () => {
+    const { service, rows } = harness();
+    const params = create();
+    const first = await service.create(me, params);
+    expect(first.schedule).toMatchObject({
+      revision: 1,
+      sourcePipelineId: 'pipeline-1',
+      workflow: { kind: 'snapshot', contentHash: sha256(DOCUMENT) },
+    });
+    expect(await service.create(me, params)).toEqual(first);
+    const second = await service.create(
+      me,
+      create({
+        trigger: {
+          kind: 'one_time',
+          runAt: '2026-12-01T08:00:00.000Z',
+          timeZone: 'America/New_York',
+        },
       }),
     );
-    expect(stale).toMatchObject({
-      ok: false,
-      error: {
-        kind: 'conflict',
-        code: 'core.pipeline.schedule.revisionConflict',
-      },
+    const { scheduleId, sourceRecordId } = first.schedule;
+    expect(
+      await outcome(service.create(me, create({ sourceRecordId }))),
+    ).toMatchObject(
+      refused('already_exists', 'sourceRecordTaken', { scheduleId }),
+    );
+    const listed = await service.list(me, { sourcePipelineId: 'pipeline-1' });
+    expect(listed.schedules).toEqual([first.schedule, second.schedule]);
+    expect(JSON.stringify(listed)).not.toContain('echo hello');
+    expect(rows.size).toBe(2);
+  });
+
+  it('are listed a page at a time, to their owner only', async () => {
+    const { service } = harness();
+    const ids: string[] = [];
+    for (let index = 0; index < 3; index++)
+      ids.push((await service.create(me, create())).schedule.scheduleId);
+    const page = await service.list(me, { limit: 2 });
+    const rest = await service.list(me, {
+      limit: 2,
+      cursor: page.nextCursor ?? undefined,
     });
-    const saved = `${DOCUMENT}      - run: echo again\n`;
-    const updated = await service.update(session, {
-      scheduleId: schedule.scheduleId,
+    expect(
+      [page, rest].map(({ schedules }) =>
+        schedules.map(({ scheduleId }) => scheduleId),
+      ),
+    ).toEqual([ids.slice(0, 2), ids.slice(2)]);
+    expect(rest.nextCursor).toBeNull();
+    expect(await outcome(service.list(me, { cursor: 'nope' }))).toMatchObject(
+      refused('invalid_argument'),
+    );
+    expect((await service.list(other, {})).schedules).toEqual([]);
+  });
+
+  it('keep a shared workflow only for an owner that can read it', async () => {
+    const { service } = harness();
+    expect(
+      (await service.create(me, create({ workflow: CURATED }))).schedule
+        .workflow,
+    ).toEqual(CURATED);
+    const { schedule } = await service.create(
+      me,
+      create({ owner: `org:${ORG_A}`, workflow: SHARED }),
+    );
+    expect(schedule.workflow).toEqual(SHARED);
+    const move = (owner: string) =>
+      outcome(
+        service.update(me, {
+          scheduleId: schedule.scheduleId,
+          expectedRevision: 1,
+          owner,
+          ...meta(),
+        }),
+      );
+    expect(await move('personal')).toMatchObject(
+      refused('failed_precondition', 'workflowUnavailable'),
+    );
+    expect(await move(`org:${ORG_B}`)).toMatchObject(
+      refused('permission_denied', 'ownerDenied'),
+    );
+  });
+
+  it('change and go only for their owner, at the revision read', async () => {
+    const { service, rows } = harness();
+    const { schedule } = await service.create(me, create());
+    const { scheduleId } = schedule;
+    const saved = snapshot(`${DOCUMENT}      - run: echo again\n`);
+    const change = {
+      scheduleId,
       expectedRevision: 1,
+      name: 'Evening digest',
       enabled: false,
       runCondition: 'test -f ready',
-      workflow: {
-        kind: 'snapshot',
-        document: saved,
-        contentHash: sha256(saved),
-        packageDigest: null,
+      trigger: {
+        kind: 'cron' as const,
+        expression: '30 7 * * *',
+        timeZone: 'UTC',
       },
-      _meta: { idempotencyKey: randomUUID() },
-    });
+      inputs: { project_id: 'p-2' },
+      workflow: saved,
+    };
+    const conflict = refused('conflict', 'revisionConflict');
+    const notFound = refused('not_found', 'notFound');
+    for (const [attempt, refusal] of [
+      [() => service.get(other, { scheduleId }), notFound],
+      [() => service.update(other, { ...change, ...meta() }), notFound],
+      [() => service.delete(other, { scheduleId, ...meta() }), notFound],
+      [
+        () => service.update(me, { ...change, expectedRevision: 2, ...meta() }),
+        conflict,
+      ],
+      [
+        () =>
+          service.delete(me, { scheduleId, expectedRevision: 2, ...meta() }),
+        conflict,
+      ],
+    ] as const)
+      expect(await outcome<unknown>(attempt())).toMatchObject(refusal);
+
+    const updated = await service.update(me, { ...change, ...meta() });
     expect(updated.schedule).toMatchObject({
       revision: 2,
+      name: 'Evening digest',
       enabled: false,
       runCondition: 'test -f ready',
-      workflow: { contentHash: sha256(saved), packageDigest: null },
+      trigger: change.trigger,
+      inputs: change.inputs,
+      workflow: { contentHash: sha256(`${DOCUMENT}      - run: echo again\n`) },
     });
-    // The old snapshot went with the last schedule that pinned it.
-    expect([...store.snapshots.values()]).toEqual([saved]);
+    const goodbye = { scheduleId, ...meta() };
+    expect(await service.delete(me, goodbye)).toEqual(updated);
+    expect(await service.delete(me, goodbye)).toEqual(updated);
+    expect(rows.size).toBe(0);
+    expect(await outcome(service.get(me, { scheduleId }))).toMatchObject(
+      notFound,
+    );
   });
 
-  it('deletes a schedule and answers it as it was, only for its owner', async () => {
-    const { service, store } = harness();
-    const { schedule } = await service.create(session, create());
-    await service.update(session, {
-      scheduleId: schedule.scheduleId,
-      expectedRevision: 1,
-      trigger: { kind: 'cron', expression: '30 7 * * *', timeZone: 'UTC' },
-      _meta: { idempotencyKey: randomUUID() },
-    });
-
-    // Another person can neither see nor delete it.
-    expect(
-      await outcome(
-        service.get(otherSession, { scheduleId: schedule.scheduleId }),
-      ),
-    ).toMatchObject({
-      ok: false,
-      error: { kind: 'not_found', code: 'core.pipeline.schedule.notFound' },
-    });
-    expect(
-      await outcome(
-        service.delete(otherSession, {
-          scheduleId: schedule.scheduleId,
-          _meta: { idempotencyKey: randomUUID() },
-        }),
-      ),
-    ).toMatchObject({ ok: false, error: { kind: 'not_found' } });
-
-    const key = randomUUID();
-    const deleted = await service.delete(session, {
-      scheduleId: schedule.scheduleId,
-      _meta: { idempotencyKey: key },
-    });
-    // The answer carries the edit made since the desktop last read it.
-    expect(deleted.schedule).toMatchObject({
-      revision: 2,
-      trigger: { expression: '30 7 * * *', timeZone: 'UTC' },
-    });
-    expect(store.rows.size).toBe(0);
-    expect(store.snapshots.size).toBe(0);
-    // A retry answers the same deleted schedule; nothing is left to fire.
-    const retried = await service.delete(session, {
-      scheduleId: schedule.scheduleId,
-      _meta: { idempotencyKey: key },
-    });
-    expect(retried.schedule.scheduleId).toBe(schedule.scheduleId);
-    expect(
-      await outcome(service.get(session, { scheduleId: schedule.scheduleId })),
-    ).toMatchObject({ ok: false, error: { kind: 'not_found' } });
-  });
-
-  it('keeps the slot a desktop fired before the move, answered only at revision 2 (CAN-6917)', async () => {
-    const { service, store } = harness();
+  it('keep the slot a desktop fired before the move, telling only clients at revision 2', async () => {
+    const { service, rows } = harness();
     const firedThrough = '2026-11-16T08:00:00.000Z';
-    const created = await service.create(
-      session,
+    const { schedule } = await service.create(
+      me,
       create({ firedThrough, revision: 2 }),
     );
-    expect(created.schedule.firedThrough).toBe(firedThrough);
-    // The id each scheduled run reads, which the model preflight takes: a
-    // snapshot's names its desktop pipeline and content hash.
-    expect(created.schedule.runDefinitionId).toMatch(
-      new RegExp(`^workflow-snapshot:[0-9a-f]{64}:${sha256(DOCUMENT)}$`),
-    );
-    const row = store.rows.get(created.schedule.scheduleId);
-    expect(row?.firedThrough?.toISOString()).toBe(firedThrough);
-    // A caller that doesn't send the revision gets the previous output.
-    const plain = await service.get(session, {
-      scheduleId: created.schedule.scheduleId,
+    expect(schedule).toMatchObject({
+      firedThrough,
+      runDefinitionId: expect.stringMatching(
+        new RegExp(`^workflow-snapshot:[0-9a-f]{64}:${sha256(DOCUMENT)}$`),
+      ),
     });
-    expect(Object.hasOwn(plain.schedule, 'firedThrough')).toBe(false);
-    expect(Object.hasOwn(plain.schedule, 'runDefinitionId')).toBe(false);
-    expect(PipelineScheduleResultSchema.safeParse(plain).success).toBe(true);
-    // A schedule no desktop fired answers null.
-    const fresh = await service.create(session, create({ revision: 2 }));
-    expect(fresh.schedule.firedThrough).toBeNull();
+    const { scheduleId } = schedule;
+    const plain = await service.get(me, { scheduleId });
+    expect(plain.schedule).not.toHaveProperty('firedThrough');
+    expect(plain.schedule).not.toHaveProperty('runDefinitionId');
+    expect(
+      (await service.create(me, create({ revision: 2 }))).schedule.firedThrough,
+    ).toBeNull();
 
-    // The scheduler fires a later slot; the delete a desktop moves back
-    // with answers it, so the desktop fires only after it.
-    if (row !== undefined)
-      store.rows.set(row.scheduleId, {
-        ...row,
-        firedThrough: new Date('2026-11-16T09:00:00.000Z'),
-      });
-    const key = randomUUID();
-    const deleted = await service.delete(session, {
-      scheduleId: created.schedule.scheduleId,
-      revision: 2,
-      _meta: { idempotencyKey: key },
-    });
-    expect(deleted.schedule.firedThrough).toBe('2026-11-16T09:00:00.000Z');
-    // A retry after a lost answer replays it.
-    const retried = await service.delete(session, {
-      scheduleId: created.schedule.scheduleId,
-      revision: 2,
-      _meta: { idempotencyKey: key },
-    });
-    expect(retried.schedule.firedThrough).toBe('2026-11-16T09:00:00.000Z');
+    const later = '2026-11-16T09:00:00.000Z';
+    const row = rows.get(scheduleId);
+    if (row) rows.set(scheduleId, { ...row, firedThrough: new Date(later) });
+    const goodbye = { scheduleId, revision: 2 as const, ...meta() };
+    for (let attempt = 0; attempt < 2; attempt++)
+      expect((await service.delete(me, goodbye)).schedule.firedThrough).toBe(
+        later,
+      );
   });
 });

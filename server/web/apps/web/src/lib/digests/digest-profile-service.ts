@@ -148,7 +148,6 @@ export async function listDigestProfileAudiences(
       organizationId: membership.organization.externalId,
       organizationName: membership.organization.name,
       featured: featuredOrganizationIds.has(membership.organizationId),
-      // compat: the protocol still requires `lapsed`; no org lapses.
       lapsed: false,
     }))
     .sort((left, right) =>
@@ -167,10 +166,6 @@ export async function setDigestProfileFeature(input: {
 
   try {
     await prisma.$transaction(async (tx) => {
-      // Keep the ownership, READY-state, and current-membership checks in the
-      // same transaction as the grant write. The join table cannot encode the
-      // digest-owner invariant itself, so splitting these reads from the write
-      // would let a stale authorization decision authorize a later insert.
       const digest = await requireOwnedReadyDigest(
         input.ownerUserId,
         digestExternalId,
@@ -196,7 +191,6 @@ export async function setDigestProfileFeature(input: {
       }
     });
   } catch (error) {
-    // Membership or digest deletion can race the initial authorization reads.
     if (isForeignKeyFailure(error)) notFound();
     throw error;
   }
@@ -210,18 +204,6 @@ export async function listMemberProfileDigests(input: {
   viewerUserId: number;
   organizationExternalId: string;
   memberExternalId: string;
-  /**
-   * `'profile'` (default) — what the member-profile Digests tab lists. The
-   * subject sees their COMPLETE archive on their own profile; everyone else
-   * sees only what was featured for this org.
-   *
-   * `'featured'` — strictly what this org may open, for every viewer including
-   * the subject. Required by anything that turns the list into links into
-   * `/organization/:orgId/members/:userId/digests/:digestId`, because that
-   * route serves featured READY digests only. Under `'profile'` the subject's
-   * own non-featured and non-READY rows are included, so those links would
-   * 404 — see the detail page's neighbor computation.
-   */
   scope?: 'profile' | 'featured';
 }): Promise<DigestArchiveItem[]> {
   requireUuid(input.organizationExternalId);
@@ -239,9 +221,6 @@ export async function listMemberProfileDigests(input: {
   });
 }
 
-/**
- * Tab-visibility probe: does this subject feature anything for this org?
- */
 export async function hasFeaturedMemberDigests(input: {
   organizationExternalId: string;
   memberExternalId: string;

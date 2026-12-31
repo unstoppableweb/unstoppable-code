@@ -1,20 +1,3 @@
-// ---------------------------------------------------------------------------
-// Messaging desktop setup, web side (CAN-9002, for every channel).
-//
-// Pins the one place the web gets a desktop ready for a messaging channel,
-// which Slack, Telegram and the webhook all go through before their own
-// step: the channel must be offered to the account (each channel's own
-// rule, nothing else), the key must be a full, active account's, the relay
-// device must be the account's own install, and hosted admission must admit
-// it; a computer already paired is admitted again and not paired twice
-// unless the desktop asks to repair; a fresh one is paired through the
-// shared admission, slot and pairer and answered with its agent remote id;
-// and Slack's desktop-connect is this same core plus its intent. A break
-// pairs a computer for a channel the account doesn't have, pairs another
-// account's device, pairs twice, or leaves Telegram and webhooks depending
-// on Slack.
-// ---------------------------------------------------------------------------
-
 const mockGates = {
   slack: jest.fn<Promise<boolean>, [unknown]>(),
   telegram: jest.fn<Promise<boolean>, [unknown]>(),
@@ -88,7 +71,6 @@ const ACCOUNT = {
 };
 
 interface World {
-  /** The account's devices, by install id. */
   devices: Map<string, string>;
   admission: string | null;
   paired: { id: number; remoteId: string } | null;
@@ -185,13 +167,11 @@ describe('one setup for every channel', () => {
       expect(
         await prepareDesktopSetup(request(), body(channel), deps(state)),
       ).toEqual({ ok: true, value: { controllerDeviceId: ROOT_DEVICE } });
-      // Prepare takes nothing.
       expect(state.pairings).toEqual([]);
       expect(
         await runDesktopSetup(request(), body(channel, true), deps(state)),
       ).toEqual({ ok: true, value: { remoteId: REMOTE_ID } });
       expect(state.pairings).toEqual([DEVICE_ID]);
-      // Only this channel's own rule was asked.
       for (const [other, gate] of Object.entries(mockGates))
         expect(gate.mock.calls.length > 0).toBe(other === channel);
     },
@@ -206,7 +186,6 @@ describe('one setup for every channel', () => {
     expect(state.pairings).toEqual([]);
     expect(state.reads).toContain('admission');
 
-    // A lapsed entitlement still refuses a paired computer.
     state.admission = 'entitlement_denied';
     expect(
       await runDesktopSetup(request(), body('telegram'), deps(state)),
@@ -235,7 +214,6 @@ describe('one setup for every channel', () => {
 describe('refusals', () => {
   it("refuses a channel the account doesn't have, or one with no setup, before reading anything else", async () => {
     mockGates.telegram.mockResolvedValue(false);
-    // Bot triggers (CAN-10271) behind its own release flag.
     mockGates['bot-triggers'].mockResolvedValue(false);
     const state = world();
     for (const channel of ['telegram', 'discord', 'bot-triggers'] as const) {

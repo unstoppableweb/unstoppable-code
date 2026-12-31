@@ -8,13 +8,6 @@ import { prepareDesktopSetup } from '@/lib/messaging-channels/desktop-setup/serv
 
 export const dynamic = 'force-dynamic';
 
-/**
- * Messaging desktop setup, step one: checks the channel is offered, this
- * computer belongs to the account and would be admitted, before the desktop
- * changes any setting, and returns the hosted root relay device id it arms
- * its prompt-free pairing expectation with. Authenticated by the desktop's
- * key.
- */
 export const POST = v1Route(
   'messaging/desktop-setup/prepare',
   async (request: Request): Promise<Response> => {

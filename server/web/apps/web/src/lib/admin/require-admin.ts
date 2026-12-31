@@ -1,13 +1,3 @@
-// ---------------------------------------------------------------------------
-// Universal /api/admin authentication and authorization gate.
-//
-// Every route under /api/admin must reach this guard, either directly through
-// requireAdminApi or through a domain wrapper such as requireBillingAdminApi.
-// It supports the two established admin authentication paths:
-//   - a csk Bearer key belonging to an active global ADMIN user;
-//   - an active global ADMIN browser session with its 2FA gate satisfied.
-// ---------------------------------------------------------------------------
-
 import {
   getCurrentCanopyApiUser,
   isAdmin,
@@ -26,7 +16,6 @@ export interface AdminPrincipal {
   role: 'ADMIN';
   via: 'csk' | 'session';
   isServiceAccount: boolean;
-  /** Full resource-auth shape used by administrative resource services. */
   resourceUser: CurrentCanopyApiUser;
 }
 
@@ -40,8 +29,6 @@ function sessionUserToResourceUser(
   user: CurrentAccountUser,
 ): CurrentCanopyApiUser {
   return {
-    // Cookie sessions have no API key. These inert sentinels match the existing
-    // session bridge used by shared-plan authorization.
     apiKeyId: 0,
     personalOrganizationId: user.personalOrganizationId,
     personalOrganizationExternalId: user.personalOrganizationExternalId,
@@ -53,12 +40,8 @@ function sessionUserToResourceUser(
     image: user.image,
     role: 'ADMIN',
     status: 'ACTIVE',
-    // Threaded rather than hard-coded `false`, so this stays honest if the
-    // ADMIN check above ever changes shape. A guest can never be ADMIN.
     isAnonymous: user.isAnonymous,
     isServiceAccount: false,
-    // Admin resource mode bypasses internal membership checks. External ids are
-    // retained for feature-flag targeting.
     organizationIds: [],
     organizationTeamIds: [],
     organizationExternalIds: user.organizationExternalIds,
@@ -68,7 +51,6 @@ function sessionUserToResourceUser(
 
 export async function requireAdmin(
   request: Request,
-  // A stream's recheck: no per-request memo, cookie cache or session refresh.
   options: { readonly fresh?: boolean } = {},
 ): Promise<RequireAdminResult> {
   const apiUser = await getCurrentCanopyApiUser(

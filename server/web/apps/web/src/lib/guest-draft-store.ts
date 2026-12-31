@@ -4,84 +4,37 @@ import type { SerializedFileReference } from '@canopy/ui-rich/types';
 import type { RemoteControlChatTabPluginSelections } from '@canopy/protocol/remote-control/shell';
 import { parsePluginSelectionsInput } from '@/lib/capabilities/cloud-chat-capabilities';
 
-/**
- * Which composer a stashed draft belongs to. `new-task` is the New Task view's
- * composer; `chat` is the shared chat panel for one specific chat, so a restore
- * cannot leak a draft into a sibling conversation.
- */
 export type GuestDraftTarget =
   | { readonly kind: 'new-task' }
   | { readonly kind: 'chat'; readonly chatId: string };
 
-/**
- * What the composer had in it at the moment a guest reached for an attachment.
- *
- * Binary files are deliberately absent, and nothing is lost by that: the guest
- * gate intercepts *before* the file is staged, so at the moment we navigate to
- * sign-in there is no `File` in flight — only typed text and `@`-mention pills.
- */
 export interface GuestDraftSnapshot {
+  readonly savedId?: string;
   readonly target: GuestDraftTarget;
   readonly text: string;
   readonly fileReferences: readonly SerializedFileReference[];
-  /**
-   * The draft is a send that already happened, not composer contents to
-   * restore. The pre-session composer writes this when the guest presses send
-   * and we navigate into the real chat shell: the far side routes it into the
-   * queued-draft flusher so it sends itself, rather than dropping the text back
-   * into an empty box for the guest to press send a second time.
-   *
-   * Absent (or `false`) is the original sign-in stash, which must stay in the
-   * composer for the guest to review and send themselves.
-   */
   readonly autoSend?: boolean;
-  /**
-   * The send waits on sign-in and, with `autoSend`, on a funded balance
-   * (CAN-4769), so the take leaves it in place for
-   * {@link claimPendingGuestSend}. Every draft keeps for
-   * {@link PENDING_SEND_TTL_MS}, so this flag no longer changes the lifetime.
-   */
   readonly awaitFunding?: true;
-  /**
-   * Model the guest picked in the pre-session composer. Model choice there is
-   * local composer state with no session behind it, so without carrying it the
-   * selection silently reverts to the catalog default across the navigation.
-   */
   readonly modelId?: string;
-  /**
-   * Capabilities the send selects (detail-page Try it, CAN-4359), including
-   * catalog identities that are not installed yet.
-   */
   readonly pluginSelections?: RemoteControlChatTabPluginSelections;
-  /** The send must start a cloud chat, never a paired desktop's. */
   readonly destination?: 'cloud';
-  /** The Try it launch this send belongs to, acknowledged once submitted. */
   readonly tryItLaunch?: GuestDraftTryItLaunch;
 }
 
-/** Identifies one Try it launch record; see `try-it-launch-store`. */
 export interface GuestDraftTryItLaunch {
   readonly intent?: 'stage-draft';
   readonly capabilityName?: string;
   readonly editorAccepted?: boolean;
-  /** The user cleared this starter; later typing is a new editable draft. */
   readonly draftCleared?: boolean;
   readonly storageKey: string;
   readonly requestId: string;
-  /** Better Auth owner; absent legacy launches must not auto-restore. */
   readonly accountKey?: string;
   readonly chatId?: string;
   readonly workspaceLocalId?: string;
-  /** Sign-in continuation handoff; readiness must be checked before auto-send. */
   readonly continuationSourceChatId?: string;
-  /**
-   * Harnesses the capability supports, when not all of them; `/chat` starts
-   * the chat on a supported one (`resolveTryItModelId`).
-   */
   readonly harnessSupport?: TryItCloudHarnessSupport;
 }
 
-/** The detail page's Claude and Codex Harness rows. */
 export interface TryItCloudHarnessSupport {
   readonly claude: boolean;
   readonly codex: boolean;
@@ -104,15 +57,8 @@ interface StoredGuestDraft extends GuestDraftSnapshot {
 
 const STORED_VERSION = 1;
 
-/**
- * How long any stashed draft stays restorable, a sign-in stash or a send
- * waiting on sign-in and a purchase. Sign-up, account approval and checkout
- * all fit inside it, and a draft older than a day comes back as a clean
- * composer rather than a fragment the person no longer recognises.
- */
 export const PENDING_SEND_TTL_MS = 24 * 60 * 60 * 1000;
 
-/** Try it launches never age out here; their launch record owns expiry. */
 function isStoredDraftExpired(
   stored: StoredGuestDraft,
   nowMs: number,
@@ -121,12 +67,6 @@ function isStoredDraftExpired(
   return nowMs - stored.savedAtMs > PENDING_SEND_TTL_MS;
 }
 
-/**
- * Keyed by the Chat shell session constant (`CHAT_SHELL_SESSION_ID`), not the
- * auth session: signing in *replaces* the guest's identity, so anything keyed
- * to the anonymous session would be unreadable on the far side of the very
- * navigation this exists to survive.
- */
 export function guestDraftStorageKey(sessionId: string): string {
   return `portal:guest-draft:${sessionId}`;
 }
@@ -162,8 +102,6 @@ function parseStoredDraft(raw: string): StoredGuestDraft | null {
   try {
     parsed = JSON.parse(raw);
   } catch {
-    // A half-written or hand-edited entry is not worth surfacing; the draft is
-    // a convenience, and a clean composer is the safe fallback.
     return null;
   }
   if (typeof parsed !== 'object' || parsed === null) return null;
@@ -192,11 +130,10 @@ function parseStoredDraft(raw: string): StoredGuestDraft | null {
   const tryItLaunch = parseTryItLaunch(record.tryItLaunch);
   return {
     version: STORED_VERSION,
+    ...(typeof record.savedId === 'string' ? { savedId: record.savedId } : {}),
     target,
     text: record.text,
     fileReferences,
-    // Both are additive: a draft stored by an older build simply reads back
-    // without them, which is the pre-existing sign-in-restore behavior.
     ...(autoSend &&
     (record.pluginSelections === undefined || selections?.ok) &&
     (record.tryItLaunch === undefined || tryItLaunch !== undefined)
@@ -204,7 +141,6 @@ function parseStoredDraft(raw: string): StoredGuestDraft | null {
       : {}),
     ...(record.awaitFunding === true ? { awaitFunding: true } : {}),
     ...(modelId !== undefined ? { modelId } : {}),
-    // Malformed selections drop the selection, not the draft.
     ...(selections?.ok ? { pluginSelections: selections.selections } : {}),
     ...(record.destination === 'cloud' ? { destination: 'cloud' } : {}),
     ...(tryItLaunch ? { tryItLaunch } : {}),
@@ -245,7 +181,6 @@ function parseTryItLaunch(value: unknown): GuestDraftTryItLaunch | undefined {
     : undefined;
 }
 
-/** The Try it fields a draft carries, spread onto a snapshot only when set. */
 function tryItFields(
   draft: Pick<
     GuestDraftSnapshot,
@@ -266,11 +201,6 @@ function tryItFields(
   };
 }
 
-/**
- * The send waiting in storage for `/chat`, read without consuming it: `null`
- * when none is, otherwise the Try it request it belongs to, or `null` inside
- * for an ordinary send.
- */
 export function peekPendingGuestSend(
   sessionId: string,
 ): { readonly tryItRequestId: string | null } | null {
@@ -292,7 +222,6 @@ export function peekPendingGuestSend(
   return { tryItRequestId: stored.tryItLaunch?.requestId ?? null };
 }
 
-/** Protect ordinary editable drafts as well as sends from a Try it overwrite. */
 export function hasRecoverableGuestDraft(sessionId: string): boolean | null {
   if (typeof window === 'undefined') return false;
   try {
@@ -305,32 +234,17 @@ export function hasRecoverableGuestDraft(sessionId: string): boolean | null {
       (stored.text.trim().length > 0 || stored.fileReferences.length > 0)
     );
   } catch {
-    // Unknown storage cannot safely be overwritten.
     return null;
   }
 }
 
-/**
- * Stash the composer contents ahead of a navigation that would otherwise lose
- * them.
- *
- * Two writers, both one-shot, both consumed by the same {@link takeGuestDraft}
- * so they cannot stack:
- *
- * - **Sign-in stash** (`autoSend` absent). Called only when the guest actually
- *   activates "Sign in" — never when the prompt merely opens — so dismissing
- *   the prompt cannot leave a stale draft behind to ambush the next visit.
- * - **Send handoff** (`autoSend: true`). The pre-session composer's send, which
- *   navigates into the real chat shell. The guest already pressed send, so the
- *   far side must send it rather than re-present it. With `awaitFunding` it
- *   waits on sign-in and a funded balance first.
- */
 export function writeGuestDraft(
   sessionId: string,
   snapshot: GuestDraftSnapshot,
 ): boolean {
   if (typeof window === 'undefined') return false;
-  return storeGuestDraft(sessionId, snapshot, Date.now());
+  const savedId = snapshot.savedId ?? globalThis.crypto?.randomUUID?.();
+  return storeGuestDraft(sessionId, { ...snapshot, savedId }, Date.now());
 }
 
 function storeGuestDraft(
@@ -340,6 +254,7 @@ function storeGuestDraft(
 ): boolean {
   const stored: StoredGuestDraft = {
     version: STORED_VERSION,
+    savedId: snapshot.savedId,
     target: snapshot.target,
     text: snapshot.text,
     fileReferences: snapshot.fileReferences,
@@ -362,22 +277,16 @@ function storeGuestDraft(
     publishGuestDraft(sessionId);
     return true;
   } catch {
-    // Sign-in callers deliberately ignore this result so blocked storage never
-    // blocks authentication. Send handoffs require it so they can keep the
-    // composer mounted instead of navigating away without the draft.
     return false;
   }
 }
 
-/** Drop any stashed draft for this session. */
 export function clearGuestDraft(sessionId: string): void {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.removeItem(guestDraftStorageKey(sessionId));
     publishGuestDraft(sessionId);
-  } catch {
-    // Nothing actionable — the draft is already effectively unreachable.
-  }
+  } catch {}
 }
 
 const GUEST_DRAFT_CHANGE_EVENT = 'canopy:guest-draft-change';
@@ -388,7 +297,6 @@ function publishGuestDraft(sessionId: string): void {
   );
 }
 
-/** Draft changes in this document and other tabs share one subscription. */
 export function subscribeGuestDraft(
   sessionId: string,
   listener: () => void,
@@ -413,25 +321,6 @@ function targetsMatch(a: GuestDraftTarget, b: GuestDraftTarget): boolean {
   return b.kind === 'chat' && a.chatId === b.chatId;
 }
 
-/**
- * Read the stashed draft and delete it in the same breath, so a restore happens
- * exactly once. Returns `null` when there is nothing to restore, when the entry
- * is unparseable, or when it aged out past {@link PENDING_SEND_TTL_MS}.
- *
- * Pass `expected` when the caller only wants its own composer's draft. A draft
- * addressed to a different composer is then left in place rather than consumed,
- * which is load-bearing: sign-in returns the guest to `/chat`, which lands on
- * the New Task view, so New Task always mounts before the chat panel does. A
- * take that consumed unconditionally would let New Task swallow and discard a
- * chat-addressed draft on the way past, and the chat composer would never see
- * it. Whatever is left over still ages out on {@link PENDING_SEND_TTL_MS}.
- *
- * A send that waits on funding (`awaitFunding` with `autoSend`) is the one
- * non-Try-it exception to clearing: the take returns it with `autoSend` and
- * leaves the entry untouched. The caller settles it with
- * {@link claimPendingGuestSend} once the balance check answers, so a view that
- * remounts during that check resumes the send instead of losing it.
- */
 export function takeGuestDraft(
   sessionId: string,
   expected?: GuestDraftTarget,
@@ -446,12 +335,8 @@ export function takeGuestDraft(
   }
   if (!raw) return null;
   const stored = parseStoredDraft(raw);
-  // Unreadable or aged out: drop it either way, so a poisoned entry cannot sit
-  // in storage failing every reader until the TTL lapses.
   if (!stored || isStoredDraftExpired(stored, Date.now())) {
     clearGuestDraft(sessionId);
-    // A send that waited on sign-in and a purchase past the draft lifetime
-    // is dropped unsent: the funnel counts it (CAN-7493).
     if (stored?.awaitFunding === true && stored.autoSend === true)
       recordPaidSendAction({
         name: 'paid_send:prompt_cancel',
@@ -467,8 +352,6 @@ export function takeGuestDraft(
   )
     return null;
   if (stored.tryItLaunch) {
-    // Keep a recoverable draft until submission is acknowledged. A refresh
-    // may restore it for inspection, but cannot auto-send an uncertain turn.
     if (
       !writeGuestDraft(sessionId, {
         ...stored,
@@ -481,18 +364,14 @@ export function takeGuestDraft(
     )
       return null;
   } else if (stored.awaitFunding === true && stored.autoSend === true) {
-    // Left for `claimPendingGuestSend`, which consumes the auto-send flag.
   } else {
     clearGuestDraft(sessionId);
   }
   return {
+    savedId: stored.savedId,
     target: stored.target,
     text: stored.text,
     fileReferences: stored.fileReferences,
-    // Spread rather than always-present: the two handoff fields are absent by
-    // construction for a sign-in stash, and `autoSend: false` on the restored
-    // snapshot would read as a deliberate "do not send" rather than as "this
-    // was never a send".
     ...(stored.autoSend === true && stored.tryItLaunch === undefined
       ? { autoSend: true }
       : {}),
@@ -502,17 +381,6 @@ export function takeGuestDraft(
   };
 }
 
-/**
- * Claim a taken funding-wait send (CAN-4769): consume its `autoSend` flag and
- * leave an editable stash with the original `savedAtMs`, so a reload or a
- * second tab restores the text without sending it again. Returns `false` when
- * nothing is left to claim (another tab or an earlier mount claimed it, or the
- * entry is gone), in which case the caller must not send.
- *
- * Synchronous read-rewrite, so of two tabs racing on the same entry at most
- * one claims it. If the stash cannot be written the entry is cleared, so the
- * flag still cannot fire twice.
- */
 export function claimPendingGuestSend(sessionId: string): boolean {
   if (typeof window === 'undefined') return false;
   let raw: string | null = null;
@@ -541,7 +409,6 @@ export function claimPendingGuestSend(sessionId: string): boolean {
   return true;
 }
 
-/** Non-consuming read used to check conflicts before a continuation handoff. */
 export function peekGuestDraft(sessionId: string): GuestDraftSnapshot | null {
   if (typeof window === 'undefined') return null;
   try {
@@ -553,7 +420,16 @@ export function peekGuestDraft(sessionId: string): GuestDraftSnapshot | null {
   }
 }
 
-/** Acknowledgement cannot remove a newer draft that occupies the same slot. */
+export function cancelSavedGuestSend(
+  sessionId: string,
+  savedId: string | undefined,
+): void {
+  const stored = peekGuestDraft(sessionId);
+  if (stored === null || stored.savedId !== savedId) return;
+  if (savedId === undefined) claimPendingGuestSend(sessionId);
+  else clearGuestDraft(sessionId);
+}
+
 export function acknowledgeGuestTryItDraft(
   sessionId: string,
   requestId: string,
@@ -564,12 +440,9 @@ export function acknowledgeGuestTryItDraft(
     const stored = raw ? parseStoredDraft(raw) : null;
     if (stored?.tryItLaunch?.requestId === requestId)
       clearGuestDraft(sessionId);
-  } catch {
-    // Keeping the draft blocks a duplicate launch; never assume acknowledgement.
-  }
+  } catch {}
 }
 
-/** Bind a launch to its first cloud destination before create can reach it. */
 export function bindGuestTryItWorkspace(
   sessionId: string,
   launch: GuestDraftTryItLaunch,
@@ -589,7 +462,6 @@ export function bindGuestTryItWorkspace(
   return bound;
 }
 
-/** A canonical cloud turn receipt, never chat creation, completes Try it. */
 export function acknowledgeGuestTryItReceipt(
   sessionId: string,
   requestId: string,
@@ -608,7 +480,5 @@ export function acknowledgeGuestTryItReceipt(
       return;
     settleTryItLaunch(launch, 'completed');
     acknowledgeGuestTryItDraft(sessionId, requestId);
-  } catch {
-    /* Keep the recoverable draft when its receipt cannot be applied. */
-  }
+  } catch {}
 }

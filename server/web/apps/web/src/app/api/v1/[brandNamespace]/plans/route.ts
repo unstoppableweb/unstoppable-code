@@ -1,14 +1,11 @@
 import { v1Route } from '@/lib/observability/api-route';
 import { getCurrentCanopyApiUser } from '@/lib/canopy-api-auth';
+import { canopyApiRefusal } from '@/lib/canopy-api-refusal';
 import { requireBrandForRoute } from '@/lib/brand';
 import { createSharedPlan, serializePlanError } from '@/lib/plans/plan-service';
 
 interface PlansRouteContext {
   params: Promise<{ brandNamespace: string }>;
-}
-
-function jsonError(status: number, error: string): Response {
-  return Response.json({ error }, { status });
 }
 
 export const POST = v1Route(
@@ -22,7 +19,7 @@ export const POST = v1Route(
 
     const authResult = await getCurrentCanopyApiUser(request);
     if (!authResult.ok) {
-      return jsonError(authResult.status, authResult.error);
+      return canopyApiRefusal(authResult);
     }
 
     try {

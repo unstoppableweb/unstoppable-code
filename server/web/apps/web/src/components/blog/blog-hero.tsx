@@ -14,11 +14,9 @@ export const BLOG_INDEX_DESCRIPTION =
 
 export interface BlogSearchBoxProps {
   query?: string;
-  /** The `?type=` filter a new search keeps, if any. */
   kindParam?: string;
 }
 
-/** `/blog`'s search form: a GET form to `/blog?q=…`. */
 export function BlogSearchBox({
   kindParam,
   query = '',
@@ -37,12 +35,10 @@ export function BlogSearchBox({
 }
 
 export interface BlogHeroProps {
-  /** Published posts in total. */
   postCount: number;
   kindCounts: Readonly<Record<BlogPostKind, number>>;
 }
 
-/** The lander's hero: heading, post count, search, and browse links. */
 export function BlogHero({
   kindCounts,
   postCount,

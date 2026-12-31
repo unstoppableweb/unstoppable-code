@@ -1,9 +1,3 @@
-/**
- * Browser reads for the account-level MCP rows of the portal Marketplace
- * (REG-3007). These go straight to the cloud `/api/cloud/*` routes with the
- * session cookie, so they work without a paired desktop. Reads resolve failures to `null` so callers render a
- * retryable notice; the tool-policy calls throw for the editor to report.
- */
 import {
   isCuratedMcpServerListResponse,
   type CuratedMcpServerEntry,
@@ -30,7 +24,6 @@ export interface AccountMcpStartData {
   connection?: { serverKey?: unknown; configId?: unknown };
 }
 
-/** A successful Marketplace start takes ownership only for an accepted target. */
 export function acknowledgeAccountMcpStart(
   requests: AccountMcpStartRequests | undefined,
   target: { serverKey: string; configId: string; addAccount?: true },
@@ -57,11 +50,9 @@ export function acknowledgeAccountMcpStart(
 
 interface CloudMcpFetchOptions {
   signal?: AbortSignal;
-  /** A first-screen read that answers this request in place of the network. */
   firstScreen?: FirstScreenRead | PromiseLike<FirstScreenRead | undefined>;
 }
 
-/** The curated servers a `/cloud/mcp-servers/curated` answer lists. */
 export function curatedMcpServersOf(
   status: number,
   body: unknown,
@@ -128,17 +119,12 @@ function isAccountMcpConnection(value: unknown): value is AccountMcpConnection {
   );
 }
 
-/**
- * The signed-in account's MCP connections. A 404 (from an older server
- * whose rollout was off for this user) is "no connections", not a failure.
- */
 export async function fetchAccountMcpConnections(
   options: CloudMcpFetchOptions = {},
 ): Promise<AccountMcpConnection[] | null> {
   return (await fetchAccountMcpConnectionRead(options)).rows;
 }
 
-/** A complete account-list result can settle the absence of a saved row. */
 export async function fetchAccountMcpConnectionRead(
   options: CloudMcpFetchOptions = {},
 ): Promise<{ rows: AccountMcpConnection[] | null; complete: boolean }> {
@@ -162,7 +148,6 @@ export async function fetchAccountMcpConnectionRead(
   }
 }
 
-/** The connections a `/cloud/mcp-connections` answer lists. */
 export function accountMcpConnectionsOf(
   status: number,
   body: unknown,
@@ -180,11 +165,6 @@ export function accountMcpConnectionsOf(
   return body.connections;
 }
 
-/** Resolves with whether the cloud removed the connection. */
-/**
- * Dispatched on the window after an account connection is disconnected, so
- * readers of what it changes (the recommendation cues, CAN-8460) read again.
- */
 export const ACCOUNT_MCP_CONNECTIONS_CHANGED_EVENT =
   'canopy:account-mcp-connections-changed';
 
@@ -217,7 +197,6 @@ function toUpstreamTool(value: unknown): AccountMcpUpstreamTool | null {
   };
 }
 
-/** Every tool the connection's server offers, before its tool policy applies. */
 export async function fetchAccountMcpUpstreamTools(
   connectionId: string,
 ): Promise<AccountMcpUpstreamTool[]> {
@@ -239,7 +218,6 @@ export async function fetchAccountMcpUpstreamTools(
     .filter((tool): tool is AccountMcpUpstreamTool => tool !== null);
 }
 
-/** Turns the connection on or off for chats; its sign-in and tools stay. */
 export async function saveAccountMcpConnectionEnabled(
   connectionId: string,
   enabled: boolean,
@@ -255,7 +233,6 @@ export async function saveAccountMcpConnectionEnabled(
   if (!response.ok) throw new Error('update_failed');
 }
 
-/** Saves the connection's tool policy; null allows every tool. */
 export async function saveAccountMcpEnabledTools(
   connectionId: string,
   enabledTools: string[] | null,

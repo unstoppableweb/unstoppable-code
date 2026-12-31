@@ -10,15 +10,6 @@ import {
 import { Prisma } from '../../../../generated/client';
 import { TrackedWorkspaceServiceError } from '../errors';
 
-/*
- * The repository set of a cloud project (CAN-5189, contract section 21). A
- * repository keeps its external ID for as long as the project lists it, and
- * again when it is added back: a write matches each entry to an existing row
- * by ID, then by the provider's immutable ID, then by remote key, and a row
- * no entry matches is marked removed rather than deleted. Device selections
- * name these IDs, so they must not change under a rewrite.
- */
-
 export const PROJECT_REPOSITORY_SELECT = {
   id: true,
   externalId: true,
@@ -43,7 +34,6 @@ export type ProjectRepositoryRow = Prisma.TrackedWorkspaceRepositoryGetPayload<{
 const PROVIDER_REPO_ID = /^[1-9][0-9]{0,19}$/;
 const ORDINAL_SHIFT = 100_000;
 
-/** The `normalizeRepoRemote` key of stored host, owner and name coordinates. */
 export function remoteKeyFromCoordinates(coordinates: {
   host: string;
   ownerLogin: string;
@@ -56,7 +46,6 @@ export function remoteKeyFromCoordinates(coordinates: {
   );
 }
 
-/** A row's remote key: the stored one when it is normalized, else derived. */
 export function repositoryRemoteKey(
   row: Pick<
     ProjectRepositoryRow,
@@ -94,7 +83,6 @@ export function repositoryFingerprint(
   };
 }
 
-/** SHA-256 of `cloudProjectFingerprintMaterial`; null for no repositories. */
 export function fingerprintDigest(
   remoteKeys: readonly string[],
 ): string | null {
@@ -104,12 +92,6 @@ export function fingerprintDigest(
     : createHash('sha256').update(material).digest('hex');
 }
 
-/**
- * A portable checkout directory for each live row, in ordinal order: the
- * stored name when it is portable and free, else one derived from the
- * repository name that avoids every stored name. A row read before its name
- * was stored gets the name it will be stored with.
- */
 export function directoryNamesFor(
   rows: readonly Pick<
     ProjectRepositoryRow,
@@ -125,7 +107,6 @@ export function directoryNamesFor(
   );
 }
 
-/** The manifest entries of a project's live rows, skipping unusable rows. */
 export function manifestRepositories(
   liveRows: readonly ProjectRepositoryRow[],
 ): { repositories: CloudProjectRepository[]; rootRepositoryId: string | null } {
@@ -159,11 +140,8 @@ export function manifestRepositories(
   return { repositories, rootRepositoryId };
 }
 
-/** One repository a write asks the project to list, in list order. */
 export interface RepositoryEntry {
-  /** An existing manifest repository this entry must update. */
   repositoryId: string | null;
-  /** Null only for a legacy registration whose coordinates do not normalize. */
   remoteKey: string | null;
   host: string;
   ownerLogin: string;
@@ -175,7 +153,6 @@ export interface RepositoryEntry {
   isRoot: boolean;
 }
 
-/** Coordinates for a normalized remote key: host, owner path, name. */
 export function coordinatesFromRemoteKey(remoteKey: string): {
   host: string;
   ownerLogin: string;
@@ -250,12 +227,6 @@ function findMatch(
   );
 }
 
-/**
- * Make `entries` the project's live repository list, in order. Unlisted live
- * rows are marked removed; a removed row an entry matches is restored with its
- * ID. Returns the live rows and every listed repository whose remote key
- * changed under the same ID.
- */
 export async function writeProjectRepositories(
   tx: Prisma.TransactionClient,
   trackedWorkspaceId: number,
@@ -294,8 +265,6 @@ export async function writeProjectRepositories(
     });
   });
 
-  // Live ordinals and the root are unique: park every live row out of the
-  // way first, so rewriting them one by one never collides.
   await tx.$executeRaw(Prisma.sql`
     UPDATE "tracked_workspace_repositories"
     SET "ordinal" = "ordinal" + ${ORDINAL_SHIFT}, "is_root" = false
@@ -356,7 +325,6 @@ export async function writeProjectRepositories(
   return { rows: live, remoteChanges };
 }
 
-/** Recompute a Personal project's fingerprint from its live repositories. */
 export async function refreshFingerprintDigest(
   tx: Prisma.TransactionClient,
   trackedWorkspaceId: number,

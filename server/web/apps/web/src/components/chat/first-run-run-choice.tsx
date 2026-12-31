@@ -69,22 +69,15 @@ type FirstRunChoiceAction =
   | 'first_run_choice:click'
   | 'first_run_choice:purchase_complete';
 
-/**
- * RUM, not PostHog: `apps/web` has no PostHog client (see
- * `paid-send-telemetry.ts`). Fixed strings only.
- */
 function record(
   name: FirstRunChoiceAction,
   payload?: { readonly choice: 'credits' | 'desktop' },
 ): void {
   try {
     browserTelemetry.addProductAction(name, payload);
-  } catch {
-    // Instrumentation is observation, not behavior.
-  }
+  } catch {}
 }
 
-/** The readiness source a connected own source makes ready. */
 function ownSourceGateSource(
   source: PaidSendOwnSource,
 ): BillingSetupGateSource {
@@ -92,32 +85,11 @@ function ownSourceGateSource(
 }
 
 export interface FirstRunRunChoiceOptions {
-  /** The personal wallet, for the AI Credits row. */
   readonly creditsBalance: CreditsBalanceState;
-  /**
-   * A key connected from the chooser; the page moves an unfunded draft onto
-   * it (CAN-7502 decision 8).
-   */
   readonly onSourceConnected: (source: PaidSendOwnSource) => void;
-  /** A key was removed: its models leave the catalog. */
   readonly onSourceRemoved?: (() => void) | undefined;
 }
 
-/**
- * The choice of how agents run, for an account whose personal wallet is
- * empty or overdrawn, or `undefined` when it doesn't show. Any credits,
- * granted ones included, are a way to run, so a funded account never sees
- * it. The caller decides `show` from the work owner: only personal cloud
- * work bills this wallet. With the `providerApiKeys` capability it is the
- * compact provider chooser, where the person's own Claude and ChatGPT keys
- * connect in place (CAN-7502).
- *
- * A hook so the page owns the purchase and the view count: the New task view
- * remounts the section when it moves between its waiting and composer
- * layouts, and a purchase owned by the section would close its checkout then.
- * The view records when the section mounts, once per showing, so a chat page
- * that never renders New task counts none.
- */
 export function useFirstRunRunChoice(
   show: boolean,
   {
@@ -143,7 +115,6 @@ export function useFirstRunRunChoice(
     record('first_run_choice:view');
   };
 
-  // `null` while the host checks; a click then would do nothing.
   const canBuy = purchase.mode === 'inline' || purchase.mode === 'handoff';
   const buy = (): void => {
     record('first_run_choice:click', { choice: 'credits' });
@@ -154,8 +125,6 @@ export function useFirstRunRunChoice(
         onComplete: (): void => {
           record('first_run_choice:purchase_complete');
           setPurchased(true);
-          // Reload the server's billing snapshot, so the model library
-          // unlock this purchase grants reaches the page.
           router.refresh();
         },
       },
@@ -173,10 +142,6 @@ export function useFirstRunRunChoice(
   );
 }
 
-/**
- * The capability is read where the section mounts, inside the page's client
- * provider. Without `providerApiKeys` it is the run choice as it was.
- */
 function FirstRunChoiceSection({
   onBuy,
   onView,
@@ -190,7 +155,6 @@ function FirstRunChoiceSection({
   readonly purchaseMode: ReturnType<typeof useCreditsPurchase>['mode'];
   readonly creditsBalance: CreditsBalanceState;
   readonly onSourceConnected: (source: PaidSendOwnSource) => void;
-  /** A key was removed: its models leave the catalog. */
   readonly onSourceRemoved?: (() => void) | undefined;
 }): JSX.Element {
   const canopyClient = useOptionalCanopyClient();
@@ -209,21 +173,10 @@ function FirstRunChoiceSection({
   );
 }
 
-/**
- * The compact provider chooser under the New Task composer: the person's
- * own Claude and ChatGPT keys, their AI gateway (with its flag on) and AI
- * Credits as equal rows, the same rows as the first-visit card, and the
- * desktop app as a quiet link. The first-visit card, when it shows, takes
- * this slot instead.
- */
 export function FirstRunProviderChooser(
   props: FirstRunProviderChooserProps,
 ): JSX.Element | null {
-  // Whether the gateway is a row is known once its settings answer: the
-  // list waits for that, briefly, rather than add a row under the person.
-  // The key statuses read at the same time.
   const gateway = usePersonalGatewaySetup(true);
-  // No initial statuses: the hook reads them once on mount.
   const keys = useProviderKeys(props.providerKeysClient);
   return gateway.settled ? (
     <FirstRunProviderList
@@ -235,15 +188,8 @@ export function FirstRunProviderChooser(
   ) : null;
 }
 
-/**
- * The billing setup gate's variant of the chooser: it replaces the New Task
- * composer, takes the gate's title and intro, and drops the key and gateway
- * rows when connecting one could not fund a send.
- */
 export interface BillingSetupGateVariant {
-  /** The own-key allowance can fund a send now (`ownSourcesCanFundOf`). */
   readonly ownSourcesCanFund: boolean;
-  /** Focus the panel when it mounts: focus was in the composer it replaced. */
   readonly focusOnMount: boolean;
   readonly onClick: (
     action: BillingSetupGateAction,
@@ -258,9 +204,7 @@ export interface FirstRunProviderChooserProps {
   readonly creditsBalance: CreditsBalanceState;
   readonly providerKeysClient: Parameters<typeof useProviderKeys>[0];
   readonly onSourceConnected: (source: PaidSendOwnSource) => void;
-  /** A key was removed: its models leave the catalog. */
   readonly onSourceRemoved?: (() => void) | undefined;
-  /** Render as the billing setup gate instead of the first-run section. */
   readonly gate?: BillingSetupGateVariant;
 }
 
@@ -277,7 +221,6 @@ function FirstRunProviderList({
   gate,
 }: Omit<FirstRunProviderChooserProps, 'providerKeysClient'> & {
   readonly keys: ProviderKeys;
-  /** The Personal gateway's setup, or `null` when it isn't offered. */
   readonly gateway: PersonalGatewaySetup | null;
   readonly onGatewaySaved: ReturnType<typeof usePersonalGatewaySetup>['saved'];
 }): JSX.Element {
@@ -286,7 +229,6 @@ function FirstRunProviderList({
   const [gatewayOpen, setGatewayOpen] = useState(false);
   const creditsPresentation = useCreditsRowPresentation();
   const gatewaySummary = gateway?.summary ?? null;
-  // The gate offers a key or the gateway only when connecting one clears it.
   const ownSourcesShown = gate === undefined || gate.ownSourcesCanFund;
   const choices = useMemo(
     () =>
@@ -365,8 +307,6 @@ function FirstRunProviderList({
           href={DOWNLOAD_URL}
           className="self-start text-xs underline underline-offset-2 fg-secondary transition-colors hover:fg-primary"
           onClick={(): void => {
-            // The gate variant is not the first-run section: keep its clicks
-            // out of the first-run funnel.
             if (gate === undefined)
               record('first_run_choice:click', { choice: 'desktop' });
           }}
@@ -393,8 +333,6 @@ function FirstRunProviderList({
         onClose={() => setGatewayOpen(false)}
         onSaved={(config) => {
           onGatewaySaved(config);
-          // Its models join the catalog, and the page moves an unfunded
-          // draft onto them, as it does for a key.
           if (gatewaySummaryOf(gateway.organizationId, config) !== null)
             onSourceConnected('gateway');
           setGatewayOpen(false);
@@ -421,22 +359,14 @@ function FirstRunProviderList({
   );
 }
 
-/**
- * Under the New task composer, in place of the suggested prompts: AI Credits
- * here, or a Claude or ChatGPT plan in the desktop app. Cloud chats can't use
- * a subscription, so that row points at the desktop app. Desktop's "Let's get
- * started" uses the same shared row.
- */
 function FirstRunRunChoice({
   onBuy,
   onView,
 }: {
-  /** Absent while no purchase can start. */
   readonly onBuy: (() => void) | undefined;
   readonly onView: () => void;
 }): JSX.Element {
   const brand = useBrandOptional();
-  // `onView` dedupes itself, so later renders record nothing.
   useEffect(onView, [onView]);
   return (
     <HomeSection
@@ -452,8 +382,6 @@ function FirstRunRunChoice({
                 <BrandLogo brand={brand} size={16} aria-hidden />
               )
             }
-            // Named by how you pay, like the plan row below: "AI Credits" means
-            // nothing to someone new, so the product term goes in the line.
             name="Pay as you go"
             description="Uses AI Credits. Runs here on the web."
             control={

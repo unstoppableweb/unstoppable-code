@@ -29,8 +29,6 @@ export function FeedbackDialogShell({
       }
       maxWidth="lg"
       scrollableBody={false}
-      // Opens over fallbacks and pages that trap focus themselves: without its
-      // own trap, keyboard users stay behind the scrim and can't reach the form.
       trapFocus
       dataTestId="feedback-modal"
     >

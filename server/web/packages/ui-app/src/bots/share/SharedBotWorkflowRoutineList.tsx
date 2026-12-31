@@ -8,7 +8,6 @@ import { describeFiveFieldCron } from '@canopy/ui-shared/lib/cron-description';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { SHARED_BOT_PREVIEW_COPY } from '../bots-copy';
 
-/** The steps the install check allows (`SHARED_BOT_WORKFLOW_STEPS`). */
 const STEP_LABELS: ReadonlyMap<unknown, string> = new Map([
   ['builtin/create-bot-entry', SHARED_BOT_PREVIEW_COPY.workflowStep.startChat],
   [
@@ -22,10 +21,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * What a workflow's steps do, each once, in the text's order. Empty when any
- * of it can't be read or named, so the row never says less than it runs.
- */
 function workflowStepLabels(rawPipeline: string): string[] {
   let parsed: unknown;
   try {
@@ -33,7 +28,6 @@ function workflowStepLabels(rawPipeline: string): string[] {
   } catch {
     return [];
   }
-  // A saved workflow's text has its definition under `pipeline`.
   const pipeline =
     isRecord(parsed) && 'pipeline' in parsed ? parsed.pipeline : parsed;
   if (!isRecord(pipeline) || !isRecord(pipeline.jobs)) return [];
@@ -68,9 +62,6 @@ function WorkflowRoutineRow({
   ];
   return (
     <li className="flex min-w-0 flex-col" data-testid={rowTestId}>
-      {/* What the routine is called, when it runs and what it does: Bot
-          content, blocked in session replay, as CodeBlock blocks its own. The
-          toggle names nothing and stays recordable. */}
       <div className={`${REPLAY_BLOCK_CLASS} flex min-w-0 flex-col`}>
         <span className="flex min-w-0 flex-wrap items-baseline gap-x-2">
           <span className="min-w-0 wrap-anywhere fg-primary">{name}</span>
@@ -105,17 +96,10 @@ function WorkflowRoutineRow({
 
 export interface SharedBotWorkflowRoutineListProps {
   readonly routines: readonly SharedWorkflowRoutine[];
-  /** The list's test id, and its rows'. */
   readonly dataTestId: string;
   readonly rowTestId: string;
 }
 
-/**
- * A shared Bot's workflow routines (CAN-9550), each by name, when it runs,
- * the steps it uses, the inputs its creator set (names only) and its whole
- * text: the rows the sharer reviews in Share and the person adding it reviews
- * in Add, and what the Bot's page shows.
- */
 export function SharedBotWorkflowRoutineList({
   routines,
   dataTestId,

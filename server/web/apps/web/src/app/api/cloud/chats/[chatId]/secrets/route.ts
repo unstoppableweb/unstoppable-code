@@ -12,11 +12,6 @@ interface RouteContext {
   params: Promise<{ chatId: string }>;
 }
 
-/**
- * The secrets the chat's agent holds, for its Secrets chip: names and dates
- * only, as `core.chat.secret.list` answers over the web core. A signed-in
- * person who may send in the chat, with the feature on for them.
- */
 export const GET = cloudRoute(
   'chats/[chatId]/secrets',
   async (request: Request, context: RouteContext) => {

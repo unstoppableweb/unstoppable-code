@@ -1,12 +1,7 @@
-// Object storage errors (CAN-7960). The predicates check the numeric `code`
-// (or `statusCode`) by shape, so they accept native GCS errors, which the GCS
-// backend passes through unwrapped, and `ObjectStoreError` alike.
-
 export type ObjectStoreErrorStatus = 400 | 404 | 412;
 
 export class ObjectStoreError extends Error {
   override readonly name = 'ObjectStoreError';
-  /** The HTTP-like status; absent for I/O and configuration failures. */
   readonly code: ObjectStoreErrorStatus | undefined;
   readonly statusCode: ObjectStoreErrorStatus | undefined;
 

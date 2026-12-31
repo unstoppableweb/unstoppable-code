@@ -6,11 +6,6 @@ import type {
   RankedFact,
 } from './types';
 
-/**
- * An entity seed seen by the graph lane, carrying the lexical score it was
- * matched with. Kept separate from `RankedEntity` because the graph lane only
- * needs the id and score, not the whole row.
- */
 export interface GraphEntitySeed {
   entityId: string;
   score: number;
@@ -24,31 +19,17 @@ export interface MemoryStore {
     laneLimit: number;
     efSearch: number;
   }): Promise<LaneResults>;
-  /**
-   * The embedding-independent half of `hybridSearch`. Split out so the read
-   * path can run it concurrently with the embed round trip instead of behind
-   * it — these lanes are sequential scans whose cost grows with the corpus, so
-   * keeping them off the critical path is what stops corpus growth from
-   * eating the caller's latency budget.
-   */
   lexicalSearch(q: {
     organizationId: number;
     text: string;
     laneLimit: number;
   }): Promise<{ fts: RankedFact[]; trigram: RankedFact[] }>;
-  /** The embedding-dependent half of `hybridSearch`. */
   vectorSearch(q: {
     organizationId: number;
     embedding: number[];
     laneLimit: number;
     efSearch: number;
   }): Promise<RankedFact[]>;
-  /**
-   * Lexical entity seeds for the graph lane. This is the graph lane's dominant
-   * cost (a `word_similarity` scan over every entity in the org) and it never
-   * needed the embedding, so it runs concurrently with the embed and its
-   * result is handed back to `graphSearch`.
-   */
   matchGraphEntitiesByText(q: {
     organizationId: number;
     text: string;
@@ -67,12 +48,6 @@ export interface MemoryStore {
   insertEntity(e: Omit<EntityRow, 'id' | 'createdAt'>): Promise<string>;
   addEntityAlias(entityId: string, alias: string): Promise<void>;
   linkFactEntities(factId: string, entityIds: string[]): Promise<void>;
-  /**
-   * `lexicalSeeds` carries the result of `matchGraphEntitiesByText` so the
-   * entity match is not recomputed here. `text` remains accepted for callers
-   * that have no precomputed seeds (they get the original single-query
-   * behavior).
-   */
   graphSearch(q: {
     organizationId: number;
     embedding: number[];
@@ -80,12 +55,6 @@ export interface MemoryStore {
     laneLimit: number;
     lexicalSeeds?: GraphEntitySeed[];
   }): Promise<RankedFact[]>;
-  /**
-   * Fact ids whose net feedback (dislikes minus likes, counting each user's
-   * latest vote once) has reached
-   * `MEMORY_CONSTANTS.FEEDBACK_SUPPRESS_NET_DISLIKES`. Retrieval drops these
-   * candidates before reranking; the facts themselves stay live in the store.
-   */
   listSuppressedFactIds(organizationId: number): Promise<string[]>;
   insertFact(
     f: Omit<FactRow, 'id' | 'createdAt' | 'sourceTurnIds'>,
@@ -128,10 +97,6 @@ export interface ProvenanceInput {
 export interface Embedder {
   readonly id: string;
   readonly dims: number;
-  // embedderId is the resolved per-org/global MemoryConfigSnapshot.embedderId.
-  // When provided it overrides the embedder's default model so config changes
-  // take effect without rebuilding the (singleton) engine; omitted callers keep
-  // the embedder's constructed default.
   embed(
     texts: string[],
     embedderId?: string,
@@ -140,10 +105,6 @@ export interface Embedder {
 }
 export interface Reranker {
   readonly id: string;
-  // rerankerId is the resolved per-org/global MemoryConfigSnapshot.rerankerId.
-  // When provided it overrides the reranker's default model so config changes
-  // take effect without rebuilding the (singleton) engine; omitted callers keep
-  // the reranker's constructed default.
   rank(
     query: string,
     docs: string[],

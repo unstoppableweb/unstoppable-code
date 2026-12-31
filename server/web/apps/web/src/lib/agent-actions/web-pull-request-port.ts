@@ -20,10 +20,7 @@ import { isCloudGitEnabled } from '@/lib/cloud/cloud-git-enabled';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { agentActionUuid, type WebAgentActionHost } from './host-context';
 
-// shortcut: one MCP request drives the chain for up to this long, then the
-// agent retries; move to a background operation if chains routinely outlast it.
 const CHAIN_BUDGET_MS = 60_000;
-/** The browser's wait before resending a step Core is still running. */
 const PENDING_RETRY_MS = 3_000;
 
 const NOT_AVAILABLE =
@@ -31,7 +28,6 @@ const NOT_AVAILABLE =
 const CONNECT_GITHUB =
   "The user hasn't linked GitHub. Ask them to link GitHub in Settings → Git, then retry.";
 
-/** Agent-facing refusals; unlisted codes are retryable with the button's copy. */
 const REFUSALS: Partial<
   Record<
     CloudPullRequestErrorCode,
@@ -92,7 +88,6 @@ const REFUSALS: Partial<
 
 function refusal(error: CloudPullRequestError): AgentPortError {
   if (error.code === 'repository-required') {
-    // A multi-repository worktree (REG-3023): the tool names no repository.
     return new AgentPortError(
       'unsupported_action',
       `This worktree has more than one repository (${error.repositoryNames.join(', ')}), and the agent can't choose one. Ask the user to use the Create PR button in the chat header, which opens a pull request in each repository with changes.`,
@@ -106,11 +101,6 @@ function refusal(error: CloudPullRequestError): AgentPortError {
   return new AgentPortError(code, message ?? error.message, retryable);
 }
 
-/**
- * Create PR for the chat's owner, as the header button runs it: the same
- * chain, resent server-side until it settles. The trusted host names the
- * user and chat; nothing comes from the tool input.
- */
 export const webPullRequestPort: AgentPullRequestPort<WebAgentActionHost> = {
   async create(idempotencyKey, { host, signal }) {
     if (!isCloudGitEnabled()) {
@@ -123,8 +113,6 @@ export const webPullRequestPort: AgentPullRequestPort<WebAgentActionHost> = {
       );
     try {
       let target = await resolveTarget();
-      // The agent is the actor: it pins the head it reads now, as the
-      // button pins the one the user saw.
       const before = await refreshCloudPullRequest(target);
       const headSha = before.git?.headSha ?? null;
       if (headSha === null)
@@ -139,7 +127,6 @@ export const webPullRequestPort: AgentPullRequestPort<WebAgentActionHost> = {
           expectedHeadBranch: branch,
           expectedHeadSha: headSha,
         };
-      // Only this path lets Core run git steps beside the running turn.
       const deps: CloudPullRequestCommandDeps = {
         ...defaultCloudPullRequestCommandDeps(),
         gitAction: (kind, at, input) =>
@@ -148,10 +135,6 @@ export const webPullRequestPort: AgentPullRequestPort<WebAgentActionHost> = {
       const deadline = Date.now() + CHAIN_BUDGET_MS;
       let command = start;
       for (;;) {
-        // Checked right before every step, after each awaited lookup.
-        // shortcut: a step already dispatched still finishes (the shared
-        // button chain takes no signal); thread one through if turn stops
-        // are shown to abort the MCP request mid-step.
         if (signal?.aborted) throw new CloudPullRequestError('cancelled');
         const outcome = await runCloudPullRequestAction(target, command, deps);
         if (!outcome.pending) {
@@ -173,14 +156,11 @@ export const webPullRequestPort: AgentPullRequestPort<WebAgentActionHost> = {
           );
         }
         if (outcome.operationId !== null) {
-          // Rejects only on abort, which the loop's check reports.
           await sleep(PENDING_RETRY_MS, undefined, { signal }).catch(
             () => undefined,
           );
         }
-        // Fresh each step: a base moved since `start` is refused as stale.
         target = await resolveTarget();
-        // The resend the browser sends after `pending`.
         command = {
           ...start,
           ...(outcome.operationId === null

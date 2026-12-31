@@ -34,7 +34,6 @@ const archiveItemSchema = z.strictObject({
 const contributorSchema = z.union([
   z.strictObject({}),
   z.strictObject({
-    // Null for the aggregated row of activity with no resolvable actor.
     userExternalId: canonicalUuidSchema.nullable(),
     userName: z.string().nullable(),
     turnCount: z.number().finite().nullable(),
@@ -79,9 +78,6 @@ const digestDetailOutputSchema = z.strictObject({
   sharingEnabled: z.boolean().optional(),
 });
 
-// The service also returns owner/editor-only bearer link fields. This
-// non-strict source schema intentionally strips service-only and database
-// fields before the finite MCP DTO is validated below.
 const digestDetailSourceSchema = z.object({
   externalId: canonicalUuidSchema,
   subjectType: z.enum(['USER', 'ORGANIZATION']),
@@ -105,7 +101,6 @@ const digestListInputSchema = z.strictObject({
 const digestListOutputSchema = z.strictObject({
   items: z.array(archiveItemSchema).max(100),
   nextCursor: canonicalUuidSchema.nullable(),
-  // Recent in-flight or failed on-demand requests; first page only.
   inFlight: z.array(archiveItemSchema).max(20),
 });
 
@@ -204,7 +199,6 @@ async function listArchive(
   };
 }
 
-/** Lists the caller's personal archive or an explicitly selected org archive. */
 export const digestsList = defineTool({
   name: 'digests_list',
   server: 'account',
@@ -278,7 +272,6 @@ function projectDigestDetail(value: unknown): DigestDetailOutput | null {
   return projected.success ? projected.data : null;
 }
 
-/** Reads a READY digest owned by the caller or the selected organization. */
 export const digestsGet = defineTool({
   name: 'digests_get',
   server: 'account',

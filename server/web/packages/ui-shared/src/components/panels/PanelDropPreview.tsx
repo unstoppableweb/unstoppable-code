@@ -8,7 +8,6 @@ interface Props {
   testId: string;
 }
 
-/** Only the overlay moves. The grid adopts the projected box on release. */
 export function PanelDropPreview({ box, edge, testId }: Props): JSX.Element {
   return (
     <div

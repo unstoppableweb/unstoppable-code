@@ -5,12 +5,6 @@ import { loadSettingsNavViewer } from '@/lib/settings-nav/load-organization-sett
 import { readAiGatewayPageData } from '@/lib/model-gateway/page-data';
 import { TeamServiceError } from '@/lib/teams/team-permissions';
 
-/**
- * AI gateway tab: the Personal AI gateway. The gateway service re-checks the
- * setup flag and the account, so direct navigation while either is off goes
- * back to the account tab like Integrations does. The session/PENDING gate
- * and the shared page header live in the account layout.
- */
 export default async function AccountAiGatewayPage(): Promise<JSX.Element> {
   const user = await loadSettingsNavViewer();
   if (user === null) redirect('/login');

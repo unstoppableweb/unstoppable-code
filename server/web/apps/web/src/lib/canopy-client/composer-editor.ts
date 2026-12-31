@@ -13,12 +13,6 @@ import {
   type ClaudeModsSkippedMod,
 } from '@canopy/ui-shared/components';
 
-/**
- * Typeahead rows for the shared chat editor, read from a computer's editor
- * results (slash commands, file mentions, invocable inventory), whichever
- * client serves the composer.
- */
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -85,7 +79,6 @@ function isFileMentionRow(
   );
 }
 
-/** `/` rows from a `portal.editor.list_slash_commands` result. */
 export function slashCommandOptionsFromResult(
   result: Record<string, unknown> | undefined,
 ): SlashCommandOption[] {
@@ -101,7 +94,6 @@ export function slashCommandOptionsFromResult(
   }));
 }
 
-/** `@` rows from a `portal.editor.list_file_mentions` result. */
 export function fileMentionOptionsFromResult(
   result: Record<string, unknown> | undefined,
 ): FileMentionOption[] {
@@ -119,10 +111,6 @@ export function fileMentionOptionsFromResult(
   }));
 }
 
-/**
- * Inventory-backed `/` rows from a `portal.editor.list_invocables` result,
- * or null when it is malformed.
- */
 export function invocableOptionsFromResult(
   result: Record<string, unknown> | undefined,
 ): SlashCommandOption[] | null {
@@ -144,17 +132,12 @@ export function invocableOptionsFromResult(
   }));
 }
 
-/**
- * The Mods an `editor.invocables` result says the chat's next launch would
- * skip. A host that predates the field, or a malformed entry, gives none.
- */
 export function skippedModsFromResult(
   result: Record<string, unknown> | undefined,
 ): ClaudeModsSkippedMod[] {
   return readClaudeModsSkippedMods({ mods: result?.skippedMods });
 }
 
-/** The insert text of a `portal.editor.resolve_invocable` result, or null. */
 export function insertTextFromResult(
   result: Record<string, unknown> | undefined,
 ): { insertText: string } | null {
@@ -164,7 +147,6 @@ export function insertTextFromResult(
     : null;
 }
 
-/** Opaque selection payload for an inventory row. */
 interface RemoteControlInvocableCommandData {
   portalInvocableEntryId: string;
 }
@@ -179,10 +161,6 @@ export function isRemoteControlInvocableCommandData(
   );
 }
 
-/**
- * Embedded chat scopes, such as App Advisor, that the desktop refuses as
- * invocable inventory targets; their `/` menu keeps the discovery listing.
- */
 const EMBEDDED_CHAT_WORKSPACE_IDS: ReadonlySet<string> = new Set([
   'app-advisor',
   'pipeline-editor',
@@ -194,10 +172,6 @@ export function isRemoteControlInvocableWorkspace(
   return !EMBEDDED_CHAT_WORKSPACE_IDS.has(workspaceLocalId);
 }
 
-/**
- * Asks the host's computer to confirm one file as a chat reference, through
- * the host's own command transport, and returns the reference it confirmed.
- */
 export async function selectRemoteControlFileMention(request: {
   workspaceLocalId: string;
   worktreeLocalId: string;

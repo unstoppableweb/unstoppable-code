@@ -24,13 +24,6 @@ import {
   ledgerIngestDisabled,
 } from './errors';
 
-/*
- * The Ledger routes' shared transport: bearer authentication, the ingest kill
- * switch, the negotiated read version, and a capped, schema-checked JSON body
- * or history page. Services do the rest.
- */
-
-/** The calling desktop's account, or the authentication failure to return. */
 export async function authenticateLedgerRequest(
   request: Request,
 ): Promise<CurrentCanopyApiUser | Response> {
@@ -40,19 +33,16 @@ export async function authenticateLedgerRequest(
     : Response.json({ error: auth.error }, { status: auth.status });
 }
 
-/** Refuses ingest while `canopy-ledger-ingest-enabled` is off. */
 export async function requireLedgerIngest(): Promise<void> {
   if (!(await isLedgerIngestEnabled())) throw ledgerIngestDisabled();
 }
 
-/** Whether the caller opts into V2 operations and hierarchy mirror reads. */
 export function ledgerMirrorOperationsEnabled(request: Request): boolean {
   return hasLedgerMirrorOperationsCapability(
     request.headers.get(LEDGER_MIRROR_CAPABILITIES_HEADER),
   );
 }
 
-/** Reads a JSON body of at most `maxBytes` and parses it with `schema`. */
 export async function readLedgerRequest<Schema extends z.ZodType>(
   request: Request,
   maxBytes: number,
@@ -85,14 +75,12 @@ export async function readLedgerRequest<Schema extends z.ZodType>(
   return parsed.data;
 }
 
-/** The read version a request negotiates; version 1 without the header. */
 export function ledgerReadVersion(request: Request): LedgerMirrorReadVersion {
   return parseLedgerMirrorReadVersion(
     request.headers.get(LEDGER_MIRROR_VERSION_HEADER),
   );
 }
 
-/** A positive integer query parameter, or undefined when absent. */
 function positiveInteger(
   searchParams: URLSearchParams,
   name: string,
@@ -106,7 +94,6 @@ function positiveInteger(
   return Number(value);
 }
 
-/** The history page an entry read asks for: `beforeRevision` and `limit`. */
 export function ledgerHistoryPage(request: Request): {
   beforeRevision?: number;
   limit?: number;

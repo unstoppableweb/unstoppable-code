@@ -8,12 +8,6 @@ import { parseEgressAllowedHosts } from '@/lib/cloud/egress-allowed-hosts';
 import { parseWorkspaceSettingsPatch } from '@/lib/cloud/workspace-settings-input';
 import { parseHostPortsInput } from '@/components/chat/CloudWorkspaceSettingsDialog';
 
-// CAN-7053: a cloud project's egress hosts and host ports are validated by one
-// shared parser, in @canopy/protocol, wherever they are entered or carried:
-// the web's REST and web core boundary, the web and desktop dialogs, and the
-// desktop relay. These pin that the web's paths are that parser, not a copy,
-// and that the web's answers are unchanged.
-
 describe('cloud project settings input, shared with desktop (CAN-7053)', () => {
   it("the web's paths are the shared parsers themselves", () => {
     expect(parseEgressAllowedHosts).toBe(sharedEgressParser);

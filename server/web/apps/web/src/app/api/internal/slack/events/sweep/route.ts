@@ -11,11 +11,6 @@ export const maxDuration = 55;
 
 const log = loggerFor('slack/event-sweep');
 
-/**
- * Recovers, expires and deletes recorded Slack mentions (CAN-7605); called
- * every minute by the `slack-event-sweep` CronJob. Works without the Slack
- * signing secret: it only needs the table.
- */
 export const POST = internalRoute(
   'slack/events/sweep',
   async (request: Request): Promise<Response> => {
@@ -27,7 +22,6 @@ export const POST = internalRoute(
       log.info('Slack event sweep completed', { ...totals });
       return Response.json(totals);
     } catch (error) {
-      // Name and code only: a Prisma message can quote ciphertext or ids.
       log.error('Slack event sweep failed', errorLogFields(error));
       return jsonError(500, 'slack event sweep failed');
     }

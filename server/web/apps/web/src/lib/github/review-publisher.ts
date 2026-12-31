@@ -1,20 +1,3 @@
-// ---------------------------------------------------------------------------
-// Review publisher: posts one packaged code review to its pull request as the
-// GitHub App, approving when the owner's approval policy says so, behind the
-// `canopy-github-app-reviews` flag. Desktop and daemon runs reach it through
-// `core.pullRequest.review.publish`; cloud runs call it directly.
-//
-// Steps 1 to 5 (flag, replay, installation, verification, decision) write
-// nothing, to GitHub or the database. An `unavailable` result always means
-// nothing was posted, so the host's `gh` fallback is safe; a `failed` result
-// never falls back. Rows hold ids and outcomes only: never the review text,
-// the raw idempotency key or a token, and nothing here logs them.
-//
-// Time budget: four review POSTs at 20 s (the App client's review deadline)
-// plus 45 s of replies, resolves and dismissals, plus the bounded lookups,
-// stays under the 180 s upstream read timeout in front of the web core.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import {
@@ -66,7 +49,6 @@ const log = loggerFor('github/review-publisher');
 
 export interface PublishReviewInput {
   actor: { userId: number };
-  /** The run's execution owner: `personal` or `org:<org external id>`. */
   runOwner: string;
   pr: { owner: string; repo: string; number: number };
   reviewedHead: string;
@@ -77,7 +59,6 @@ export interface PublishReviewInput {
   idempotencyKey: string;
 }
 
-/** The GitHub App calls the publisher makes; injectable for tests. */
 export interface ReviewPublisherGitHub {
   getInstallationRepositoryByName: typeof getInstallationRepositoryByName;
   prepareReviewWriteToken: typeof prepareReviewWriteToken;
@@ -93,7 +74,6 @@ export interface ReviewPublisherGitHub {
 
 export interface ReviewPublisherDeps {
   github: ReviewPublisherGitHub;
-  /** The rollout flag for the acting user. Fails closed. */
   flagEnabled: (userId: number) => Promise<boolean>;
   now: () => number;
   sleep: (ms: number) => Promise<void>;
@@ -137,12 +117,9 @@ const PRODUCTION_DEPS: ReviewPublisherDeps = {
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 };
 
-/** How long a request waits on another request's `PENDING` key. */
 export const REVIEW_PUBLISH_PENDING_WAIT_MS = 15_000;
 const PENDING_POLL_INTERVAL_MS = 1_000;
-/** Replies, resolves and dismissals stop starting this long after the POST. */
 export const REVIEW_PUBLISH_FOLLOW_UP_BUDGET_MS = 45_000;
-/** GitHub's review body limit; the omitted section is truncated to fit it. */
 const GITHUB_REVIEW_BODY_MAX_CHARS = 65_536;
 export const SUPERSEDED_APPROVAL_MESSAGE =
   "Superseded by a newer review that didn't pass.";
@@ -150,7 +127,6 @@ export const SUPERSEDED_APPROVAL_MESSAGE =
 const FULL_SHA = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/;
 const ORG_OWNER = /^org:([0-9a-fA-F-]{36})$/;
 
-/** SHA-256 hex of the key: the raw key can be too long for a unique index. */
 export function reviewPublishKeyHash(idempotencyKey: string): string {
   return createHash('sha256').update(idempotencyKey, 'utf8').digest('hex');
 }
@@ -167,7 +143,6 @@ function failed(
   return { status: 'failed', reason };
 }
 
-/** A thrown token-mint or HTTP status, or null for anything else. */
 function statusOf(error: unknown): number | null {
   return isGitHubApiError(error) ? error.status : null;
 }
@@ -176,13 +151,10 @@ function isRateLimited(error: unknown): boolean {
   return isGitHubApiError(error) && error.rateLimited;
 }
 
-/** A failure after which the review may exist: timeout, transport or 5xx. */
 function mayHavePosted(error: unknown): boolean {
   if (!isGitHubApiError(error)) return false;
   return error.status === 0 || error.status >= 500;
 }
-
-// --- Step 2: replay ---------------------------------------------------------
 
 interface KeyRef {
   requestedByUserId: number;
@@ -198,10 +170,6 @@ function storedResult(result: unknown): ReviewPublishResult {
   return parsed.success ? parsed.data : failed('outcome_unknown');
 }
 
-/**
- * The settled result of an existing row for this key, waiting up to 15 s on
- * a `PENDING` one; `null` when there is no row.
- */
 async function replay(
   key: KeyRef,
   deps: ReviewPublisherDeps,
@@ -219,15 +187,11 @@ async function replay(
   }
 }
 
-// --- Step 3: installation ---------------------------------------------------
-
 interface ResolvedInstallation {
   kind: 'organization' | 'personal';
   installationId: number;
-  /** The GitHub account the owner's policy must be bound to. */
   bound: string;
   policyWhere: { organizationId: number } | { userId: number };
-  /** Personal scope: the target's account id, which the repo owner must match. */
   targetAccountId: string | null;
   repoOnOwnAccount: boolean;
 }
@@ -236,7 +200,6 @@ async function resolveOrganizationInstallation(
   userId: number,
   organizationId: string,
 ): Promise<ResolvedInstallation | ReviewPublishResult> {
-  // Not a member, unknown, personal and unconnected are the same answer.
   const resolved = await resolveOrganizationReviewInstallation(
     userId,
     organizationId,
@@ -294,8 +257,6 @@ function isResult(
   return 'status' in value;
 }
 
-// --- Step 4: verification ---------------------------------------------------
-
 interface VerifiedTarget {
   owner: string;
   name: string;
@@ -332,7 +293,6 @@ async function verify(
     installation.kind === 'personal' &&
     repository.ownerId !== installation.targetAccountId
   ) {
-    // A stale or reused login: the target's account no longer owns it.
     return unavailable('repo_not_installed');
   }
   try {
@@ -366,22 +326,12 @@ async function verify(
   }
 }
 
-// --- Step 5: the requester's write access -----------------------------------
-
-/**
- * Whether the requester's own linked GitHub account can push to the
- * repository. Fails closed, which still posts the review, as a comment:
- * no usable linked account (missing or needing sign-in again) is
- * `not_connected`; a denial or any lookup failure is `not_writer`.
- */
 async function requesterAccess(
   input: PublishReviewInput,
   installation: ResolvedInstallation,
   target: VerifiedTarget,
   deps: ReviewPublisherDeps,
 ): Promise<RequesterAccess> {
-  // Personal scope on the person's own account: verify() already matched the
-  // repository's owner id to their connected account, so they own it.
   if (installation.repoOnOwnAccount) return 'writer';
   try {
     const identity = await reviewRequesterIdentity(input.actor.userId);
@@ -402,15 +352,12 @@ async function requesterAccess(
   }
 }
 
-// --- Step 7: the review POST ladder -----------------------------------------
-
 interface ReviewAttempt {
   event: 'COMMENT' | 'APPROVE';
   body: string;
   comments: GitHubReviewCommentInput[];
   commitId: string | undefined;
   omitted: number;
-  /** Set when this rung downgrades an approval. */
   downgraded: boolean;
 }
 
@@ -448,7 +395,6 @@ function reviewLadder(
   const rungs: ReviewAttempt[] = [];
   const push = (attempt: ReviewAttempt): void => {
     const previous = rungs.at(-1);
-    // A rung identical to the previous one would only repeat the refusal.
     if (
       previous !== undefined &&
       previous.event === attempt.event &&
@@ -573,8 +519,6 @@ async function postReview(
   return { kind: 'error' };
 }
 
-// --- Steps 8 and 9: follow-ups ----------------------------------------------
-
 interface FollowUpCounts {
   fileLevel: number;
   replies: number;
@@ -679,12 +623,6 @@ async function postFollowUps(
   return counts;
 }
 
-/**
- * Dismiss earlier App approvals on this PR that a non-approving review
- * superseded, except an approval of the PR's current head when this review
- * covered another commit (a late review of an older commit). A row is marked
- * only when GitHub confirms; a 404 or 422 counts as dismissed.
- */
 async function dismissSupersededApprovals(
   input: PublishReviewInput,
   installationId: number,
@@ -746,8 +684,6 @@ async function dismissSupersededApprovals(
   }
   return dismissed;
 }
-
-// --- The publisher ----------------------------------------------------------
 
 function isUniqueViolation(error: unknown): boolean {
   return (
@@ -813,20 +749,14 @@ async function publishClaimed(
     deps,
   );
   if (outcome.kind === 'refused') {
-    // Nothing was posted: release the key so a later attempt runs again.
     await prisma.gitHubReviewPublication.delete({ where: { id: rowId } });
     return unavailable('app_permissions_missing');
   }
   const deadline = deps.now() + REVIEW_PUBLISH_FOLLOW_UP_BUDGET_MS;
-  // A review refused only for the requester's access (no linked GitHub
-  // account, or no write access) passed every other check, so it doesn't
-  // supersede earlier approvals.
   const refusedForAccessOnly =
     decision.reason === 'requester_not_writer' ||
     decision.reason === 'requester_not_connected';
   if (outcome.kind !== 'posted') {
-    // A failed non-approving review still supersedes earlier approvals. A
-    // failed approving review leaves them: nothing replaced them.
     if (!decision.approve && !refusedForAccessOnly)
       await dismissSupersededApprovals(
         input,
@@ -894,7 +824,6 @@ async function publishClaimed(
   });
 }
 
-/** Publish one review as the App. Never throws. */
 export async function publishReview(
   input: PublishReviewInput,
   deps?: Partial<ReviewPublisherDeps>,
@@ -914,25 +843,20 @@ export async function publishReview(
   let policy: ReviewApprovalPolicy;
   let decision: ReturnType<typeof decideApproval>;
   try {
-    // 1. Flag.
     if (!(await resolved.flagEnabled(input.actor.userId))) {
       log.info('Review publish refused: flag off for the acting user', {
         userId: input.actor.userId,
       });
       return unavailable('flag_off');
     }
-    // 2. Replay.
     const replayed = await replay(key, resolved);
     if (replayed !== null) return replayed;
-    // 3. Installation.
     const resolvedInstallation = await resolveInstallation(input);
     if (isResult(resolvedInstallation)) return resolvedInstallation;
     installation = resolvedInstallation;
-    // 4. Verify.
     const verified = await verify(input, installation, resolved);
     if ('status' in verified) return verified;
     target = verified;
-    // 5. Decide.
     policy = await loadEffectiveReviewApprovalPolicy(
       installation.policyWhere,
       installation.bound,
@@ -950,8 +874,6 @@ export async function publishReview(
       repoId: target.repoId,
       pr: target.head,
     };
-    // Write access is the last check: look it up only when every other check
-    // would approve, so a review that can't approve costs no extra request.
     decision = decideApproval(policy, facts, {
       ...context,
       requesterAccess: 'writer',
@@ -967,7 +889,6 @@ export async function publishReview(
         ),
       });
     }
-    // 6. Claim the key.
     try {
       const row = await prisma.gitHubReviewPublication.create({
         data: {
@@ -1010,8 +931,6 @@ export async function publishReview(
       resolved,
     );
   } catch (error) {
-    // The review may exist (its id may already be on the row): never post
-    // again for this key.
     log.warn('Review publication failed after claiming its key', {
       prNumber: input.pr.number,
       status: statusOf(error),

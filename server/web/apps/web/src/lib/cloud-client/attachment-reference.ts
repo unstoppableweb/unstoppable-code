@@ -26,7 +26,6 @@ function attachmentIdForReference(ref: unknown): string | null {
   return isUuid(id) ? id : null;
 }
 
-/** Unfinished uploads reserve a slot; ready uploads and mentions share one ID set. */
 export function countComposerCloudAttachments(
   pending: readonly { readonly uploaded?: { readonly attachmentId: string } }[],
   references: readonly unknown[],
@@ -44,7 +43,6 @@ export function countComposerCloudAttachments(
   return ids.size + unfinished;
 }
 
-/** Resolve persisted mention pills against this chat's current attachment inventory. */
 export async function resolveCloudAttachmentReferences(
   chatId: string,
   value: unknown,

@@ -136,8 +136,6 @@ function specificKeyConflict(error: unknown): boolean {
       target.includes('idempotency_key')
     );
   if (target === 'admin_audit_events_action_idempotency_key_key') return true;
-  // Prisma's pg adapter reports the constraint name (7.10+) or its fields
-  // under driverAdapterError.
   const adapter = z
     .object({
       modelName: z.literal('AdminAuditEvent'),
@@ -248,7 +246,6 @@ async function mutate(
     payload: AbuseAuditPayload;
     audit: AdminAuditEvent | null;
     idempotent: boolean;
-    /** Grants a re-enable revoked that escaped the disable (CAN-8014). */
     escapedGrants?: { userIds: number[]; count: number };
   };
   try {
@@ -256,9 +253,6 @@ async function mutate(
       prisma.$transaction(
         async (tx) => {
           await tx.$executeRaw`SET LOCAL statement_timeout = '15s'`;
-          // A concurrent winner may have committed since the outside lookup,
-          // especially before a serialization retry. Replay its decision before
-          // reclassifying changed targets or enforcing expectedCount again.
           if (!input.dryRun && lookup) {
             const existing = await tx.adminAuditEvent.findUnique({
               where: lookup,
@@ -279,7 +273,6 @@ async function mutate(
           const selector = ids
             ? Prisma.sql`id IN (${Prisma.join(ids)})`
             : Prisma.sql`external_id IN (${Prisma.join((externalIds ?? []).map((id) => Prisma.sql`${id}::uuid`))})`;
-          // Ordered locks serialize with all existing ledger writers. Classify after locking.
           const users = await tx.$queryRaw<TargetUser[]>(
             Prisma.sql`SELECT id, external_id AS "externalId", email, role, status, is_service_account AS "isServiceAccount" FROM users WHERE ${selector} ORDER BY id ASC FOR UPDATE`,
           );
@@ -385,18 +378,11 @@ async function mutate(
                   data: { status },
                 });
             }
-            // A grant committed while the disable waited for the account's
-            // lock escaped it; it must not come back with the account.
-            // Revoking every active grant is right only because `eligible`
-            // holds INACTIVE accounts with an abuse-disable provenance, which
-            // could create no grant since that disable.
             const escaped =
               await revokeSharedArtifactGrantsOnAccountReactivation(
                 tx,
                 eligibleIds,
               );
-            // Logged after commit (CAN-8220): a retried or rolled-back
-            // attempt revoked nothing.
             if (escaped > 0)
               escapedGrants = { userIds: eligibleIds, count: escaped };
           }

@@ -21,7 +21,6 @@ function observedAt(payload: Readonly<Record<string, unknown>>): string | null {
     : null;
 }
 
-/** Preserve container facts independently of whether it currently has chats. */
 export function projectRemoteControlAgentTaskEntities(
   entities: readonly Entity[],
 ): AgentTaskEntity[] {
@@ -61,7 +60,6 @@ export function projectRemoteControlAgentTaskEntities(
       ...payload,
     };
     if (kind === 'work_entry') {
-      // Each chat can carry an older projection of its shared container.
       for (const field of [
         'workEntryLastMessageAt',
         'workEntryLastTouchedAt',
@@ -132,7 +130,6 @@ export function projectRemoteControlAgentTaskEntities(
   });
 }
 
-/** Watcher projections are separate entities, scoped to the subscribing chat. */
 export function withRemoteControlAgentWatchers(
   chat: AgentTask,
   entities: readonly Entity[],

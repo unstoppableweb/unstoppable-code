@@ -87,7 +87,6 @@ export class ModelRoutingInProgressError extends Error {
 export interface ResolveAutoModelRoutingInput {
   userId: number;
   fundingOrganizationId: number | null;
-  /** Immutable host-owned chat identity used to fence cloud request-id replay. */
   routingScopeId?: string;
   request: AutoModelRoutingRequestV1;
   owner?: VerifiedWorkOwner;
@@ -107,13 +106,6 @@ function routingInputDigest(
       ? { kind: owner.kind, externalId: owner.externalId.toLowerCase() }
       : (owner ?? null);
   if (request.surface !== 'cloud') return digest({ request, policyOwner });
-  // A cloud retry arrives after Core may already have accepted the turn. At
-  // that point both the transcript and the chat's current/fallback model can
-  // reflect the accepted decision. A first-turn cross-harness choice also
-  // narrows the next snapshot from every eligible harness to the selected
-  // harness. Hash the immutable host-owned chat scope and user-authored turn
-  // inputs, but not either mutable routing snapshot, so the durable decision
-  // can reach Core's clientRequestId replay path.
   return digest({
     schemaVersion: request.schemaVersion,
     requestId: request.requestId,
@@ -286,7 +278,6 @@ async function replayStoredDecision(
   return responseFromDecision(recovered.decision);
 }
 
-/** Replay a durable decision before applying policy or funding to new work. */
 export async function replayAutoModelRoutingDecision(input: {
   userId: number;
   routingScopeId?: string;
@@ -300,7 +291,6 @@ export async function replayAutoModelRoutingDecision(input: {
   );
 }
 
-/** Persist a host-side executable fallback under the same replay fence as Jev. */
 export async function persistAutoModelRoutingFallback(input: {
   userId: number;
   routingScopeId?: string;
@@ -337,11 +327,6 @@ export async function persistAutoModelRoutingFallback(input: {
   return responseFromDecision(terminal.decision);
 }
 
-/**
- * Whether this user/request pair has a terminal decision safe to replay after
- * rollout changes. An active decision must finish before a host can provision
- * from it, otherwise the retry fallback can race the evaluator's final model.
- */
 export async function getAutoModelRoutingDecisionStatus(input: {
   userId: number;
   requestId: string;
@@ -374,7 +359,6 @@ async function validateCandidateSnapshot(
   policyRevision: string;
   valid: boolean;
   failureReason?: 'policy_blocked';
-  /** The request's candidates this server recognizes, in request order. */
   candidates: AutoModelRoutingRequestV1['candidates'];
 }> {
   const settings = await getModelPolicyForUser(userId);
@@ -391,7 +375,6 @@ async function validateCandidateSnapshot(
     if (request.executionLane !== 'ai_credits') {
       return { policyRevision: digest(settings), valid: false, candidates: [] };
     }
-    // Auto never routes to AI gateway models, so their rows are not needed.
     const catalog = await loadCloudModelCatalogForUser(userId, {
       owner,
       workOwner: undefined,
@@ -455,9 +438,6 @@ async function validateCandidateSnapshot(
     for (const model of NATIVE_CAPABLE_MODELS) {
       const catalogIdentity = known.get(model.policyId);
       if (catalogIdentity === undefined) {
-        // Running on the user's own provider sign-in needs no AI Credits
-        // catalog row, so a native model whose row is inactive, filtered by
-        // catalog version, or absent stays eligible on this lane.
         known.set(model.id, {
           harness: model.recommendedHarness,
           policyId: model.policyId,
@@ -478,11 +458,6 @@ async function validateCandidateSnapshot(
     }
   }
 
-  // A policy-blocked candidate still refuses the whole snapshot: the desktop's
-  // policy view is out of date, and routing must not quietly substitute. A
-  // candidate this server simply doesn't recognize (a retired or not-yet-
-  // released model) is dropped instead, so one catalog difference can't turn
-  // Auto off for a whole harness. The fallback itself must be recognized.
   const blocked = request.candidates.some((candidate) => {
     const model = known.get(candidate.modelId);
     return (
@@ -518,7 +493,6 @@ async function validateCandidateSnapshot(
   };
 }
 
-/** Resolve the same personal-first, eligible-org-second funding admission used by the proxy. */
 export async function resolveModelRoutingFunding(
   userId: number,
   organization: FundingOrganization | null,
@@ -529,11 +503,6 @@ export async function resolveModelRoutingFunding(
     : null;
 }
 
-/**
- * Bounded maintenance for short-lived decision rows. Pending debit receipts
- * remain the authority for ambiguous Gateway spend, so a terminal decision is
- * deleted only after its retention deadline and only when its receipt is gone.
- */
 export async function runModelRoutingDecisionMaintenance(
   now = new Date(),
 ): Promise<{ abandoned: number; deleted: number }> {
@@ -606,11 +575,6 @@ function parseStoredModelRoutingAttribution(
   return value as unknown as ModelRoutingAttributionV1;
 }
 
-/**
- * Complete routing attribution after the generic debit sweep recovers an
- * authoritative Jev generation cost. The caller invokes this before deleting
- * the pending receipt, so any failed backfill remains retryable.
- */
 export async function reconcileSettledModelRoutingDebit(input: {
   userId: number;
   amountCredits: { toNumber(): number };
@@ -889,9 +853,6 @@ async function settlePreparedRoutingEvaluation(input: {
         replayable: true,
       });
     }
-    // The terminal decision and Gateway evidence are persisted before debit.
-    // Record the exact charge while the recovery receipt still exists so a
-    // failed patch remains recoverable by the generic pending-debit sweep.
     await prisma.modelRoutingDecision.updateMany({
       where: { id: input.decisionId, billedCredits: null },
       data: { billedCredits: credits },
@@ -907,8 +868,6 @@ async function settlePreparedRoutingEvaluation(input: {
   try {
     await settlePendingSessionDebit({ usageRequestId: input.receiptId });
   } catch (error) {
-    // Billing and its terminal attribution are already durable. Keep the
-    // receipt for an idempotent reconciliation pass if deletion failed.
     logger.error('Jev routing receipt cleanup deferred to reconciliation', {
       decisionId: input.decisionExternalId,
       requestId: input.requestId,
@@ -986,15 +945,12 @@ async function execute(
 
   let evaluated: Awaited<ReturnType<typeof evaluateModelChoice>>;
   try {
-    // Jev only chooses among the candidates this server recognizes.
     evaluated = await evaluateModelChoice({
       ...request,
       candidates: candidateSnapshot.candidates,
     });
   } catch (error) {
     if (error instanceof JevRequestNotSentError) {
-      // No Gateway request exists to recover or bill. Remove the zero-cost
-      // admission receipt now so it cannot dead-letter and pin this decision.
       await settlePendingSessionDebit({ usageRequestId: receiptId });
     }
     const failureCode = evaluatorFailureReason(error);
@@ -1057,9 +1013,6 @@ async function execute(
     return responseFromDecision({ ...completed, billedCredits });
   }
 
-  // Jev judges the turn in isolation. Switching away from a model whose prompt
-  // cache is warm makes the new model re-read the whole conversation, so a
-  // cheaper pick that would cost more than it saves keeps the current model.
   const currentModelId = request.currentModelId;
   const keptForCache =
     currentModelId !== undefined &&
@@ -1104,7 +1057,6 @@ async function execute(
     selectedModelId,
     benchmarkModelId: benchmarkModelId ?? null,
     gatewayGenerationId: evaluated.gatewayGenerationId ?? null,
-    // Jev's probability describes its own pick, not a cache-kept model.
     selectedProbability:
       evaluated.selectedProbability === undefined || keptForCache
         ? null

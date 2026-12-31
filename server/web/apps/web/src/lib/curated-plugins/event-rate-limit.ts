@@ -1,17 +1,5 @@
 import { resolveTrustedClientIp } from '@/lib/client-ip';
 
-// Coarse per-instance ingestion backstop for curated-plugin telemetry. The
-// durable idempotency key prevents duplicate counting, but without a request
-// cap a caller can continuously generate new UUIDs and create unbounded rows.
-//
-// Each request consumes two buckets:
-//   1. Per API key, so one desktop cannot flood ingestion.
-//   2. Per source IP, so rotating disposable guest API keys cannot bypass the
-//      per-key limit.
-//
-// The IP allowance is intentionally much larger because legitimate desktops
-// can share NAT egress. This limiter is per process and resets on restart; a
-// shared store would be required for strict cross-instance enforcement.
 const EVENT_RATE_LIMIT_PER_API_KEY = 30;
 const EVENT_RATE_LIMIT_PER_IP = 300;
 const EVENT_RATE_LIMIT_WINDOW_MS = 60 * 1000;

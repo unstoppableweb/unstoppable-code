@@ -1,20 +1,3 @@
-/**
- * Browser state of a cloud worktree an Add repository combine moved to
- * another project. Browser-safe.
- *
- * Nothing carries over, by design: the worktree lands fresh in its new
- * project. Once the client learns the move (this page's listing, or the last
- * listing this browser recorded, after a reload), the state it kept under
- * the OLD project's keys is discarded: saved and live panel layouts, the
- * grid file pane's selection, the Activity rail's collapse marker, the
- * selected chat tab, and a persisted target naming the worktree there. The
- * caller discards its terminal history and records too.
- *
- * Held follow-ups (unsent user messages) are the exception: dropping them
- * loses what the user wrote, so they are re-targeted to the new project.
- * Chat-keyed state (drafts, outbox, leases, transcript caches) is unaffected.
- */
-
 import { usePanelLayoutStore } from '@canopy/ui-app/panel-layout-store';
 import { listHeldFollowUps, saveHeldFollowUp } from './held-follow-up-store';
 import {
@@ -34,7 +17,6 @@ import { setWorktreeCodeSelection } from '@/lib/remote-control/worktree-code-sel
 
 export interface CloudWorktreeMoveClientScope {
   readonly accountKey: string;
-  /** The portal session the layout and selection keys are scoped by. */
   readonly sessionId: string;
   readonly worktreeLocalId: string;
   readonly fromWorkspaceLocalId: string;
@@ -61,7 +43,6 @@ export function discardMovedCloudWorktreeClientState(
   const fromKey = remoteControlPanelWorktreeKey(from);
   usePanelLayoutStore.getState().disposeLayout(fromKey);
   setWorktreeCodeSelection(fromKey, null);
-  // Clears the in-memory mirror even when storage refuses the removal.
   writeRemoteControlActivityAutoCollapse(from, 'none', storage);
   if (storage !== null) {
     const target = readPersistedRemoteControlTarget(sessionId, storage);
@@ -82,9 +63,7 @@ export function discardMovedCloudWorktreeClientState(
     for (const key of stale) {
       try {
         storage.removeItem(key);
-      } catch {
-        // Best effort: nothing reads the old project's keys for it again.
-      }
+      } catch {}
     }
   }
   for (const row of listHeldFollowUps(accountKey)) {
@@ -126,12 +105,6 @@ function readLastSeen(
   }
 }
 
-/**
- * The worktrees `rows` lists in another project than last seen: in this
- * page's previous listing (`previous`), else in the last listing any page of
- * this browser recorded, which is how a reload or another tab still learns a
- * move a combine finished meanwhile. Records `rows` as last seen.
- */
 export function movedCloudWorktrees(
   scope: { readonly accountKey: string; readonly sessionId: string },
   previous: ReadonlyMap<string, string> | null,
@@ -156,11 +129,7 @@ export function movedCloudWorktrees(
     lastSeen.set(row.localId, row.workspaceLocalId);
   }
   try {
-    // shortcut: never pruned (a listing may be one context of several), a
-    // few dozen bytes per worktree ever listed; prune by age if it grows.
     storage?.setItem(key, JSON.stringify(Object.fromEntries(lastSeen)));
-  } catch {
-    // Best effort: without it only an in-page move is followed.
-  }
+  } catch {}
   return moves;
 }

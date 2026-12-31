@@ -12,12 +12,6 @@ import {
 import { getCurrentSessionUser, jsonError } from '@/lib/session-user';
 import { parseJsonBody } from '@/lib/teams/route-support';
 
-/**
- * Compatibility route for `account.settings.model-providers.*`: the same
- * service as `core.integration.providerKey.*`. Authenticates, validates and
- * calls it; nothing else. The PUT body holds a secret and is never logged;
- * responses carry status only and are never cached.
- */
 export const dynamic = 'force-dynamic';
 
 const NO_STORE = { 'cache-control': 'private, no-store' };

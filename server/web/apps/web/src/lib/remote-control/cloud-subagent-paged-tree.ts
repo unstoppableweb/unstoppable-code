@@ -1,9 +1,3 @@
-/**
- * The Subagents tree data a cloud subagent chat renders (CAN-5206): the
- * opened node's card replaced by the one built from its paged Core task
- * transcript, so the chat shows every fetched row while the tree's own card
- * stays bounded.
- */
 import type { RemoteControlChatPart } from '@canopy/protocol/remote-control/shell';
 import type { RemoteControlSubagentTreeData } from '@/components/remote-control/subagents/remote-control-subagent-types';
 

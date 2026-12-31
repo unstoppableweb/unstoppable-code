@@ -1,54 +1,19 @@
-// ---------------------------------------------------------------------------
-// Verified work owner (CAN-3462).
-//
-// Desktop sends the owner of the work it is doing (`x-canopy-work-owner`:
-// `personal` | `org:<uuid>`); Cloud sessions are owned by the workspace their
-// chat lives in. Billing (CAN-3463) and policy (CAN-3464) must act on a
-// VERIFIED owner, never on the raw claim. This module is the single place that
-// turns each entry point's owner source into one of three outcomes:
-//
-// - `verified`: the owner is Personal, or an organization the principal is a
-//   member of right now;
-// - `missing`: no owner could be established (an older desktop that sends no
-//   header, or a Core session no chat is bound to yet). Callers keep today's
-//   behavior and log it; refusing these is deliberately out of scope;
-// - `refused`: the owner is malformed, or an organization the principal does
-//   not belong to. Callers refuse the request. A refusal never falls back to
-//   Personal or to another organization.
-//
-// Membership is checked in memory against the principal's memberships, which
-// the auth layer already loaded. Removing a member deletes its
-// `OrganizationUser` row and deleting an organization purges them, so the
-// loaded set is authoritative and the hot path pays no extra query. Any
-// `OrganizationUser` row counts as membership whatever its role; role-based
-// refusal belongs to policy (CAN-3464).
-//
-// This module is pure (no Prisma, no logging) so browser-route services can
-// import it; the database-backed Core-session lookup and the request-level
-// helpers live in `resolve-work-owner.ts`.
-// ---------------------------------------------------------------------------
-
 import {
   AI_CREDITS_WORK_OWNER_REFUSED_MESSAGE,
   parseWorkspaceContext,
 } from '@canopy/protocol';
 import type { OrganizationMembershipRef } from '@/lib/canopy-api-auth';
 
-/** An owner the server has verified against the principal's memberships. */
 export type VerifiedWorkOwner =
   | { kind: 'personal' }
   | {
       kind: 'organization';
-      /** Organization internal id, so billing can pick the pool directly. */
       id: number;
-      /** Organization wire id (lower-case UUID). */
       externalId: string;
     };
 
-/** Where a verified owner came from. */
 export type WorkOwnerSourceKind = 'claim' | 'cloud-workspace' | 'core-session';
 
-/** Refusal codes; both are members of `CanopyProxyErrorCode`. */
 export type WorkOwnerRefusalCode = 'invalid_request' | 'work_owner_not_member';
 
 export type WorkOwnerResolution =
@@ -65,7 +30,6 @@ export type WorkOwnerRefusal = Extract<
   { status: 'refused' }
 >;
 
-/** The organization that owns a Cloud workspace, or `null` for Personal. */
 export interface WorkspaceOwnerOrganizationRef {
   id: number;
   externalId: string;
@@ -84,14 +48,11 @@ export function verifiedWorkOwnerForWorkspace(
 }
 
 export type WorkOwnerSource =
-  /** The desktop's `x-canopy-work-owner` header value, as received. */
   | { kind: 'claim'; header: string | null }
-  /** A Cloud workspace whose owner the caller has already loaded. */
   | {
       kind: 'cloud-workspace';
       ownerOrganization: WorkspaceOwnerOrganizationRef | null;
     }
-  /** A Core session; the owner is the workspace of the chat bound to it. */
   | { kind: 'core-session'; coreSessionId: string | null; userId: number };
 
 const MALFORMED_CLAIM_MESSAGE = 'The work owner is not valid.';
@@ -126,7 +87,6 @@ function verifyOrganization(
   };
 }
 
-/** Current or superseded chat rows bound to a Core session. */
 export interface CoreSessionBinding {
   workspace: {
     ownerOrganization: WorkspaceOwnerOrganizationRef | null;
@@ -148,8 +108,6 @@ function resolveClaim(
   if (context.kind === 'personal') {
     return { status: 'verified', owner: { kind: 'personal' }, source: 'claim' };
   }
-  // An unknown organization and one the user is not (or no longer) in are the
-  // same answer: the claim names nothing this principal may bill against.
   const membership = memberships.find(
     (candidate) =>
       candidate.externalId.toLowerCase() === context.organizationId,
@@ -166,12 +124,6 @@ function resolveClaim(
   };
 }
 
-/**
- * Decide the owner of a Core session from the chats bound to it (at most two
- * are read). Agentic-core mints the first key before any chat carries the
- * session id. Superseded sessions are included from `CloudChatCoreSession`, so
- * both current and historical bindings resolve through the same rules.
- */
 export function verifyCoreSessionWorkOwner(
   bindings: readonly CoreSessionBinding[],
   userId: number,
@@ -192,10 +144,6 @@ export function verifyCoreSessionWorkOwner(
   return verifyOrganization(ownerOrganization, memberships, 'core-session');
 }
 
-/**
- * Verify an owner that needs no database read: the desktop's claim, or a Cloud
- * workspace owner the caller already loaded.
- */
 export function verifyWorkOwner(
   source: Exclude<WorkOwnerSource, { kind: 'core-session' }>,
   memberships: readonly OrganizationMembershipRef[],
@@ -216,17 +164,10 @@ export function verifyWorkOwner(
       );
 }
 
-/** HTTP status for a refusal: a malformed owner is 400, a non-member 403. */
 export function workOwnerRefusalStatus(code: WorkOwnerRefusalCode): 400 | 403 {
   return code === 'invalid_request' ? 400 : 403;
 }
 
-/**
- * A refusal thrown by services whose callers map errors to responses (Cloud
- * auto routing, CAN-3462). Routes answer the coded
- * `{ error: { code, message } }` body with {@link WorkOwnerRefusedError.status};
- * nothing is routed, funded, or recorded.
- */
 export class WorkOwnerRefusedError extends Error {
   readonly code: WorkOwnerRefusalCode;
   readonly status: 400 | 403;

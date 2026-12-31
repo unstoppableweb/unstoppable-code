@@ -3,25 +3,18 @@ import type { CspContribution } from '@/lib/hosted-ports/csp';
 
 export type CspMode = 'off' | 'report-only' | 'enforce';
 
-// The product's own origins. Deployment additions (marketing tags, browser
-// RUM) arrive as a `CspContribution` from the proxy registry (CAN-7961) and
-// are spliced at fixed positions, so the hosted policy keeps its bytes.
-
-/** Script hosts the app itself loads in older browsers without strict-dynamic. */
 const SCRIPT_FALLBACK_SOURCES = [
   'us-assets.i.posthog.com',
   'js.stripe.com',
   '*.js.stripe.com',
 ] as const;
 
-/** Uploads and product analytics. */
 const CONNECT_SOURCES = [
   'https://storage.googleapis.com',
   'https://us.i.posthog.com',
   'https://us-assets.i.posthog.com',
 ] as const;
 
-/** Billing. */
 const BILLING_CONNECT_SOURCES = [
   'https://api.stripe.com',
   'https://m.stripe.network',
@@ -30,7 +23,6 @@ const BILLING_CONNECT_SOURCES = [
   'https://merchant-ui-api.stripe.com',
 ] as const;
 
-/** The billing frames. */
 const FRAME_SOURCES = [
   'js.stripe.com',
   '*.js.stripe.com',
@@ -38,10 +30,6 @@ const FRAME_SOURCES = [
   'https://m.stripe.network',
 ] as const;
 
-/**
- * Vercel Sandbox PTY credentials use ephemeral subdomains below vercel.run.
- * The wildcard is scoped to that service-owned host family.
- */
 export const SANDBOX_TERMINAL_CONNECT_SOURCES = ['wss://*.vercel.run'] as const;
 
 const DEV_TERMINAL_CONNECT_SOURCES = [
@@ -93,6 +81,7 @@ export function buildContentSecurityPolicy({
   mode,
   backendApiOrigin,
   marketingFormUrl,
+  liveArtifactFormAction,
   contribution,
 }: {
   nonce: string;
@@ -100,6 +89,7 @@ export function buildContentSecurityPolicy({
   mode: CspMode;
   backendApiOrigin?: string;
   marketingFormUrl?: string;
+  liveArtifactFormAction?: string;
   contribution: CspContribution;
 }): string {
   const backendOrigin = validOrigin(backendApiOrigin);
@@ -147,6 +137,7 @@ export function buildContentSecurityPolicy({
       "'self'",
       ...contribution.formActionSources,
       ...(marketingFormOrigin ? [marketingFormOrigin] : []),
+      ...(liveArtifactFormAction ? [liveArtifactFormAction] : []),
     ]),
     "frame-ancestors 'none'",
   ];

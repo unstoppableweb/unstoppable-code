@@ -11,19 +11,6 @@ import {
 import { MarketingPhotoAvatar } from './marketing-photo-avatar';
 import styles from './unstoppable-home-mockups.module.css';
 
-/**
- * Static product mockups shown inside the homepage power-user feature
- * tiles (Figma 57:28694 organization dashboard, 57:28997 team feed,
- * 57:29501 digest). They are decorative captures of the hosted app, so every
- * root is `aria-hidden` and nothing inside is focusable. Text, numbers, and
- * truncations are reproduced verbatim from the design.
- */
-
-/**
- * Organization avatar from the dashboard capture (Figma `Frame 496`). Also
- * used by the hero app window as the project mark, so the two captures show
- * the same team.
- */
 export { DotsGlyph } from './marketing-hero-composer-toolbar';
 import { DotsGlyph } from './marketing-hero-composer-toolbar';
 
@@ -50,7 +37,6 @@ interface StatTile {
   label: string;
   value: string;
   delta: string;
-  /** Whether the delta is good news (green) or bad news (red). */
   tone: 'good' | 'bad';
 }
 
@@ -83,11 +69,6 @@ function StatCard({
   );
 }
 
-/*
- * `tone` colors the delta: `bad` (red) for a rise in cost or a drop in output,
- * `good` (green) otherwise, so the numbers read like a real dashboard rather
- * than a wall of red.
- */
 const DASHBOARD_STATS: readonly StatTile[][] = [
   [
     { label: 'Observed usage', value: '$49.99K', delta: '+13.1%', tone: 'bad' },
@@ -111,7 +92,6 @@ const DASHBOARD_STATS: readonly StatTile[][] = [
   ],
 ];
 
-/* The app's own icons, at the design's 13px. */
 const DASHBOARD_TABS: readonly { label: string; icon: JSX.Element }[] = [
   { label: 'Timeline', icon: <FeedIcon size="sm" /> },
   { label: 'Statistics', icon: <BarChart4BarsIcon size="sm" /> },
@@ -120,7 +100,6 @@ const DASHBOARD_TABS: readonly { label: string; icon: JSX.Element }[] = [
   { label: 'Teams', icon: <BuildingIcon size="sm" /> },
 ];
 
-/** The original organization capture; four-step cards keep its cost summary. */
 export function HomeDashboardMock({
   variant = 'summary',
 }: {
@@ -203,7 +182,6 @@ const FEED_ENTRIES: readonly FeedEntry[] = [
   },
 ];
 
-/** Team feed capture (Figma 57:28997, 305×460, bottom edge clipped by its tile). */
 export function HomeFeedMock(): JSX.Element {
   return (
     <div
@@ -265,7 +243,6 @@ const DIGEST_HIGHLIGHTS: readonly string[] = [
   'Plugin picker and Codex invocation improvements: dollar-sign trigger gaps, prefix normalization, capability tree hygiene',
 ];
 
-/** Digest capture (Figma 57:29501, 600×424). */
 export function HomeDigestMock(): JSX.Element {
   return (
     <div

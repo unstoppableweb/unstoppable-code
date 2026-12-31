@@ -21,16 +21,6 @@ type ProductPageParams = {
   params: Promise<{ productSlug: string }>;
 };
 
-/**
- * Resolve a product page by slug WITHOUT consulting the prototype chain.
- *
- * `productPages` is a plain object literal, so a bare `productPages[slug]` with
- * an unvalidated URL segment resolves inherited `Object.prototype` members:
- * `/products/constructor`, `/products/toString`, and `/products/__proto__` all
- * came back truthy, sailed past the `notFound()` guard, and then threw in the
- * renderer on `page.features[1]` — a 500 where the route's own contract says
- * 404. `Object.hasOwn` keeps the lookup to keys the corpus actually declares.
- */
 function findProductPage(
   brandId: string,
   productSlug: string,
@@ -41,31 +31,6 @@ function findProductPage(
   }
   return productPages[productSlug];
 }
-
-// ---------------------------------------------------------------------------
-// WHY THERE IS NO `generateStaticParams` HERE.
-//
-// These ~40 product pages are content-only and look like the textbook case for
-// build-time static generation. They are not, and adding `generateStaticParams`
-// would be inert rather than helpful — which is worse than leaving it out,
-// because the export reads as "these are prerendered".
-//
-// `requireMarketingBrandForCurrentRequest()` resolves the brand from the
-// request `Host` header. `apps/web` serves multiple branded hostnames from one
-// deployment and each corpus-backed route must fail closed for a brand that
-// does not own the marketing copy, so the brand is load-bearing for the entire
-// response — including the 404 decision — and cannot be hoisted to build time.
-// Reading `headers()` opts the segment into dynamic rendering, and Next honors
-// that over `generateStaticParams`. Verified against Next 16.1.6 with a minimal
-// two-route probe app: the route with `generateStaticParams` alone builds as
-// `● (SSG)` with its params prerendered, while the otherwise-identical route
-// that also awaits `headers()` builds as `ƒ (Dynamic)` and prerenders nothing.
-//
-// Making these static needs Cache Components (`cacheComponents: true` plus
-// `use cache` around the brand-independent body and a Suspense boundary for the
-// brand-dependent part). That is an app-wide rendering-model change for every
-// route in `apps/web`, not a per-route fix, so it belongs in its own change.
-// ---------------------------------------------------------------------------
 
 export async function generateMetadata({
   params,
@@ -89,9 +54,6 @@ export default async function ProductPage({
 }: ProductPageParams): Promise<JSX.Element> {
   const { productSlug } = await params;
   const currentHeaders = await headers();
-  // See `app/code/page.tsx`: the public chrome's primary CTA and sign-in
-  // destination are both viewer-dependent, so they are resolved
-  // through the shared `resolveMarketingChromeFlags` rather than guessed.
   const brand = await requireMarketingBrandForCurrentRequest();
   const page = findProductPage(brand.id, productSlug);
   if (!page) notFound();

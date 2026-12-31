@@ -108,7 +108,6 @@ export function TeamExternalAgentsSection({
     return null;
   }
 
-  // Keyed so another organization starts from a fresh load.
   return <ExternalAgentsCard key={detail.id} detail={detail} />;
 }
 
@@ -296,8 +295,6 @@ function ExternalAgentsCard({
           chokePoint: 'notice',
           surface: 'inline',
           identifier: 'team-external-agent-remove',
-          // A structured error reaches the handler each time, so repeats count
-          // instead of being dropped as duplicate text sightings.
           error: createAppError('app.unexpected'),
         });
         setRemovalError(
@@ -616,7 +613,6 @@ function ExternalAgentsCard({
             busyLabel="Removing…"
             busy={removalBusy}
             errorMessage={removalError?.copy}
-            // handleRemove records this failure.
             errorRecordingDisabled
             errorDetails={removalError?.details}
             destructive

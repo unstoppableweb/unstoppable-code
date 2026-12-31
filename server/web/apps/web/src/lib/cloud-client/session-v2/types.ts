@@ -42,16 +42,11 @@ export interface DeliveryOutboxEntry {
   readonly attempts: number;
   readonly acceptedStateVersion?: string;
   readonly acceptedTurnId?: string;
-  /** Core's id for the accepted message: its transcript row retires the send (CAN-6509). */
   readonly acceptedMessageId?: string;
   readonly nextAttemptAtMs?: number;
   readonly lastError?: string;
   readonly lastErrorCode?: string;
   readonly lastErrorStatus?: number;
-  /**
-   * This tab paused the delivery while its queued row is being edited.
-   * Transient and per tab: never persisted or adopted from a sibling.
-   */
   readonly editHeld?: true;
 }
 
@@ -82,22 +77,13 @@ export interface ConversationV2SnapshotError {
   readonly retryable: boolean;
 }
 
-/** Background work of a session (agentic-core REG-3081, B1 and W12). */
 export interface ConversationBackgroundWorkState {
-  /** `backgroundWorkCap`: the report and Keep running apply. */
   readonly cap: boolean;
-  /** `backgroundWorkHold`: queued turns may wait for background work. */
   readonly hold: boolean;
-  /**
-   * `backgroundWorkHoldPreview`: each queued turn says whether Core would hold
-   * it now, and which settings differ (`ConversationTurn.backgroundWorkHold`).
-   */
   readonly holdPreview?: boolean;
-  /** Live background work; null when none runs. */
   readonly work: CloudBackgroundWork | null;
 }
 
-/** Why Core stopped starting wake turns, and since when (REG-3078 B8). */
 export interface ConversationWakeParked {
   readonly reason: string;
   readonly since: string;
@@ -105,32 +91,17 @@ export interface ConversationWakeParked {
 
 export interface ConversationV2State {
   readonly agentTaskLive: AgentTaskFoldState;
-  /**
-   * Core paused wake turns (null: not paused). Undefined until a snapshot
-   * from a Core that reports it; never restored from the cache.
-   */
   readonly wakeParked?: ConversationWakeParked | null;
   readonly binding: ConversationBinding;
   readonly status: ConversationV2Status;
   readonly stateVersion: string | null;
   readonly queuedEditHoldSupported: boolean;
   readonly queuedEditHoldUnsupportedVersion?: string;
-  /**
-   * Core's background work report and the capabilities that gate its UI.
-   * Undefined until a snapshot from a Core that reports them; never restored
-   * from the cache.
-   */
   readonly backgroundWork?: ConversationBackgroundWorkState;
-  /** Held messages the user ran now on the background work's settings. */
   readonly keptSettingsWarnings?: readonly KeptSettingsWarning[];
   readonly sessionStatus: ConversationSnapshot['sessionStatus'] | 'UNKNOWN';
   readonly messages: readonly ConversationMessage[];
   readonly turns: readonly ConversationTurn[];
-  /**
-   * Durable tool activity from the snapshot plus live `tool.call` /
-   * `tool.result` frames, oldest first. Tool results are event rows, not
-   * message rows, so this is the only place a projected tool call finds them.
-   */
   readonly toolActivity: readonly CloudCoreToolActivity[];
   readonly sharedSince: string | null | undefined;
   readonly actor: ConversationSnapshot['actor'];
@@ -148,7 +119,6 @@ export interface ConversationV2State {
     Record<string, RemoteControlTurnTimerAutoRoutedModel>
   >;
   readonly pendingTurnCount: number;
-  /** Earlier messages are unavailable, including when this read has no rows. */
   readonly historyIncomplete?: boolean;
   readonly hasMoreHistory: boolean;
   readonly historyCursor: string | null;
@@ -158,7 +128,6 @@ export interface ConversationV2State {
   readonly lastStreamToken: string | null;
   readonly attachment: ConversationV2Attachment;
   readonly provisional: ProvisionalConversationOutput | null;
-  /** Preserves streamed work when a failed turn replaces it with a canned reply. */
   readonly streamedAgentActivityTurnId?: string;
   readonly outbox: readonly DeliveryOutboxEntry[];
   readonly quarantinedLegacyDeliveries: readonly QuarantinedLegacyDelivery[];
@@ -206,7 +175,6 @@ export type ConversationV2Event =
       readonly page: ConversationHistoryPage;
     }
   | {
-      /** Task rows read from Core's task list (reconciliation, CAN-5279). */
       readonly type: 'tasks.reconciled';
       readonly binding: ConversationBinding;
       readonly tasks: readonly CloudAgentTask[];
@@ -232,14 +200,9 @@ export type ConversationV2Event =
       readonly binding: ConversationBinding;
       readonly clientRequestId: string;
       readonly receipt: ConversationSendReceipt;
-      /** The web core transcript's ids, seen while the send was posting (CAN-6509). */
       readonly observedMessageIds?: ReadonlySet<string>;
     }
   | {
-      /**
-       * The messages the chat's web core transcript holds (CAN-6509): an
-       * accepted send whose message is among them has landed.
-       */
       readonly type: 'delivery.observed';
       readonly messageIds: ReadonlySet<string>;
     }
@@ -256,11 +219,6 @@ export type ConversationV2Event =
       readonly nowMs?: number;
     }
   | {
-      /**
-       * Accepted on the chat's new session (REG-3022 C3): delivered, so no
-       * error, but this binding cannot see the turn; it stays `uncertain`
-       * (never sent again) until the new session's snapshot retires it.
-       */
       readonly type: 'delivery.rebound';
       readonly binding: ConversationBinding;
       readonly clientRequestId: string;
@@ -277,10 +235,6 @@ export type ConversationV2Event =
       readonly content: unknown;
     }
   | {
-      /**
-       * The chat moved onto a model that needs no credits (CAN-7502): the
-       * credit-refused rows and the rows queued behind them send on it.
-       */
       readonly type: 'delivery.retargetCreditHeld';
       readonly modelDefinitionId: string;
     }
@@ -322,7 +276,6 @@ export type ConversationV2Event =
       readonly type: 'continuation.failed';
       readonly binding: ConversationBinding;
       readonly message: string;
-      /** Set when the refusal is a wait: the queue stays and retries then. */
       readonly retryAtMs?: number;
     }
   | {

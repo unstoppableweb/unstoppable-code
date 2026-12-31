@@ -1,7 +1,3 @@
-// Golden: the web first-visit "Connect your subscriptions" card shows once, only
-// to a new signed-in account while a provider flag is on, and a 0-credit
-// send on the person's own key goes out instead of waiting for credits
-// (CAN-7502). Both flags off must cost no reads and change nothing.
 import type { CurrentAccountUser } from '@/lib/account/auth-gate-service';
 import { resolveConnectProvidersOnboarding } from '@/lib/account/connect-providers-onboarding';
 import {
@@ -245,8 +241,6 @@ describe('a 0-credit send decides by how its model is paid', () => {
   });
 });
 
-// The billing setup gate replaces the New Task composer only on a confirmed
-// `none`; anything still unread, a guest, or a paired desktop never gates.
 describe('web billing readiness for the setup gate', () => {
   const ownKeys = (
     connected: { anthropic?: boolean; gateway?: boolean },
@@ -325,7 +319,6 @@ describe('web billing readiness for the setup gate', () => {
       canPurchase: false,
       organizationId: 'org-1',
     };
-    // No project chosen: no scoped read, so no gate.
     expect(
       resolve({
         target: { ...org, workspaceLocalId: null },
@@ -348,7 +341,6 @@ describe('web billing readiness for the setup gate', () => {
         },
       }).state,
     ).toBe('ready');
-    // A late answer for a project no longer selected is discarded.
     expect(
       resolve({
         target: org,

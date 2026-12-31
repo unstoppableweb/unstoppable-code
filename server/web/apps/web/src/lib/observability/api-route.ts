@@ -1,28 +1,6 @@
-// ---------------------------------------------------------------------------
-// Per-family pass-through route wrappers for every `apps/web` API surface.
-//
-// Each binding is `makeInstrumentedRoute` with NO injected auth or serializer —
-// "pass-through" mode: the route keeps its existing body and inline auth
-// untouched, and the wrapper only adds a correlation id, request
-// received/completed/failed logging (leveled by response status), and the
-// uncaught-exception funnel. Wrapping a route is a purely additive change:
-//
-//   export const GET = accountRoute('profile', async (request) => { ...body... });
-//
-// The `endpoint` label (path relative to the family, e.g. `organizations/[orgId]`)
-// is stamped on every emitted line; the HTTP method is logged separately, so a
-// file's GET and POST can share the same label.
-//
-// External billing keeps its own richer wrapper (`withExternalBillingRoute`),
-// which additionally owns auth + the typed `{ error: { code, message } }`
-// envelope. New families that grow a typed error taxonomy can graduate the same
-// way by passing `authenticate` / `serializeError` to `makeInstrumentedRoute`.
-// ---------------------------------------------------------------------------
-
 import type { CurrentAccountUser } from '@/lib/account/auth-gate-service';
 import { makeInstrumentedRoute } from './instrumented-route';
 
-/** Build a pass-through wrapper for one API family. */
 function makeApiRoute(
   scope: string,
   eventNamespace: string,
@@ -30,37 +8,25 @@ function makeApiRoute(
   return makeInstrumentedRoute({ scope, eventNamespace });
 }
 
-/** `api/account/**` — session-authed user + organization routes. */
 export const accountRoute = makeApiRoute('api/account', 'account');
 
-/** `api/admin/**` — admin-authed console routes. */
 export const adminRoute = makeApiRoute('api/admin', 'admin');
 
-/**
- * `api/v1/**` — CSK-authed desktop/mobile client routes. The retired Portal
- * trees answer 410 through their catch-all tombstones (CAN-5986).
- */
 export const v1Route = makeApiRoute('api/v1', 'v1');
 
-/** `api/internal/**` — cron / internal-secret authed jobs. */
 export const internalRoute = makeApiRoute('api/internal', 'internal');
 
-/** `api/mobile/**` — unauthenticated, rate-limited mobile OAuth exchange. */
 export const mobileRoute = makeApiRoute('api/mobile', 'mobile');
 
-/** `api/webhooks/**` — signature-authed inbound webhooks (e.g. Stripe). */
 export const webhookRoute = makeApiRoute('api/webhooks', 'webhook');
 
-/** `api/external/agentic-core/**` — bearer-authed calls from Agentic Core. */
 export const agenticCoreExternalRoute = makeApiRoute(
   'api/external/agentic-core',
   'external_agentic_core',
 );
 
-/** `api/auth/**` — Better Auth catch-all delegation. */
 export const authRoute = makeApiRoute('api/auth', 'auth');
 
-/** `api/integrations/**` — third-party install callbacks. */
 export const integrationsRoute = makeApiRoute(
   'api/integrations',
   'integrations',
@@ -68,7 +34,6 @@ export const integrationsRoute = makeApiRoute(
 
 const instrumentedCloudRoute = makeApiRoute('api/cloud', 'cloud');
 
-/** The caller the cloud family gate authenticates. */
 export type CloudSurfaceUser = Pick<
   CurrentAccountUser,
   | 'externalId'
@@ -84,49 +49,25 @@ export interface CloudRouteOptions<
   Req extends Request,
   Args extends unknown[],
 > {
-  /**
-   * Resolves the gate's caller from this route's own credential instead of
-   * the browser session cookie: the web core connection routes, which a
-   * desktop also reaches with its key (CAN-5989). Returns the refusal to send
-   * when there is no valid caller. The surface checks are the same.
-   */
   readonly surfaceUser?: (
     request: Req,
     ...args: Args
   ) => Promise<CloudSurfaceUser | Response>;
 }
 
-/**
- * The family gate every `/api/cloud/*` request passes, as the response it
- * refuses with or `null` when the cloud surface is open to this request. The
- * server-rendered first-screen reads apply the same gate.
- */
 export async function cloudSurfaceRefusal(
   request: Request,
 ): Promise<Response | null> {
   const { getCurrentSessionUser } = await import('@/lib/session-user');
-  // Read as the handlers read it, so they share one session read per request;
-  // the default policy answers a guest exactly as no session (CAN-6924).
   const auth = await getCurrentSessionUser(request);
   if (!auth.ok) return auth.response;
   return cloudSurfaceDeploymentRefusal();
 }
 
-/**
- * The cloud family gate's deployment checks, once the caller is resolved:
- * the surface is the same for every signed-in person.
- */
 export async function cloudSurfaceDeploymentRefusal(): Promise<Response | null> {
   const { jsonError } = await import('@/lib/session-user');
   const { resolveCloudSurface } = await import('@/lib/feature-flags/cloud');
 
-  // The chart-level kill switch (agenticCore.enabled → AGENTIC_CORE_ENABLED)
-  // 404s: Helm cannot un-mount the secret or drop the AGENTIC_CORE_* extraEnv
-  // per feature, so the resolver's deployment check is what makes the toggle
-  // close the surface. A runtime without the Agentic Core connection settings
-  // (a self-host install, CAN-7958) answers 501 `capability_unavailable`
-  // instead of 500ing on every call. That is the steady state there, so it is
-  // not logged per request.
   const state = await resolveCloudSurface();
   if (state === 'available') return null;
   if (state === 'unconfigured') {
@@ -135,42 +76,6 @@ export async function cloudSurfaceDeploymentRefusal(): Promise<Response | null> 
   return jsonError(404, 'not found');
 }
 
-/**
- * `api/cloud/**` — session-authed Cloud chat routes (agentic-core).
- *
- * The only family wrapper that gates as well as instruments: EVERY
- * `/api/cloud/*` request re-checks the cloud surface here (the deployment kill
- * switch and the Agentic Core settings) and is refused while it is closed.
- * Keeping the check in the wrapper (rather than per route) means a new cloud
- * route cannot ship un-gated.
- *
- * An auth failure short-circuits with the route's own response, which is
- * exactly what the handler would have returned. Each handler re-resolves the
- * session for its own user — one extra session read per cloud request, the
- * cost of leaving handler signatures alone.
- *
- * Guests (anonymous sessions, browser or mobile) get no cloud surface
- * (CAN-6924): a guest is answered exactly as no session is, so they are sent
- * to sign in and never reach a handler, a workspace or `ensureAccount`:
- * `getCurrentSessionUser`'s default policy refuses them, here and in every
- * handler.
- *
- * It also owns the error mappings for the whole family: agentic-core sits
- * behind every cloud route, and a `CoreApiError` escaping a handler would
- * otherwise be rethrown by the pass-through wrapper and served as a generic
- * 500 — which is what clients read to decide whether to retry. Its status is
- * passed through instead, so an expired session stays a 404, an upstream rate
- * limit stays a 429, and a transient core failure stays a 5xx. Likewise any
- * route that executes in a repository chat's worktree can surface the
- * execution guard's typed refusal (`CloudWorktreeError`, REG-3022): it is
- * served as the nested cloud envelope with its contract status, allowlisted
- * details and `Retry-After`. Everything else still rethrows.
- *
- * The gate's dependencies are imported lazily (the pattern `session-user.ts`
- * already uses for `@/lib/auth`): every one of this module's ~200 consumers
- * would otherwise eagerly load Prisma and Better Auth
- * just to declare a wrapper it never calls.
- */
 export const cloudRoute = <
   Req extends Request = Request,
   Args extends unknown[] = [],
@@ -197,11 +102,6 @@ export const cloudRoute = <
     }
   });
 
-/**
- * The answer `cloudRoute` serves for a failure its handler did not map (see
- * above); anything else is rethrown. The web core answers a route's service
- * failure through it too (CAN-6110).
- */
 export async function cloudRouteFailureResponse(
   error: unknown,
   endpoint: string,
@@ -210,7 +110,6 @@ export async function cloudRouteFailureResponse(
   const { CloudWorktreeError } =
     await import('@/lib/cloud/cloud-worktree-errors');
   if (error instanceof CloudWorktreeError) {
-    // The same serializer the worktree routes' own error mapping uses.
     const { cloudWorktreeErrorResponse } =
       await import('@/lib/cloud/cloud-worktree-responses');
     return cloudWorktreeErrorResponse(error);
@@ -246,8 +145,6 @@ export async function cloudRouteFailureResponse(
   if (!(error instanceof CoreApiError)) throw error;
   const { jsonError } = await import('@/lib/session-user');
   if (error.status >= 500) {
-    // The instrumented wrapper only sees the status once this returns a
-    // response, so the upstream detail is logged here or nowhere.
     const { loggerFor } = await import('@/lib/logger');
     loggerFor('api/cloud').error('cloud.core_upstream_failed', {
       endpoint,
@@ -259,8 +156,10 @@ export async function cloudRouteFailureResponse(
   return jsonError(error.status, error.message);
 }
 
-/**
- * Public / unauthenticated routes and route handlers outside `api/` (health,
- * download, `.well-known`, badges, auth-complete, etc.).
- */
 export const publicRoute = makeApiRoute('api/public', 'public');
+
+export const healthRoute = makeInstrumentedRoute({
+  scope: 'api/public',
+  eventNamespace: 'public',
+  quietSuccessUnderMs: 1_000,
+});

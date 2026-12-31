@@ -37,25 +37,9 @@ export interface SidebarValueInput {
   readonly chatSearchHydrating: boolean;
   readonly worktreeChats: readonly SidebarChatSearchWorktreeChat[];
   readonly onChatSearchSelect: (result: SidebarChatSearchResult) => void;
-  /** Host details that are neither data-tier policy nor route-owned frame chrome. */
   readonly surfaceProps: SidebarSurfaceValueProps;
-  /**
-   * Legs (`cloud`, `remote-control`) whose rows `snapshot` fully represents.
-   * The footer's other-context updates reconcile only these (CAN-3522);
-   * absent means none, so nothing is treated as vanished.
-   */
   readonly activitySources?: readonly ContextActivitySource[];
-  /**
-   * Live owners only: the owner's cloud rows alone (Remote Control rows are
-   * re-admitted through the baseline's own liveness check). Handed back when
-   * the owner releases, so the next route paints them instead of a skeleton
-   * until the baseline answers. See `getReleaseSeed`.
-   */
   readonly releaseSeed?: RemoteControlSessionShellState | null;
-  /**
-   * Baseline only: hand a Bots row to `/chat`. The rail lists the app-wide
-   * Bots read with these; `/chat` passes its own Bots section instead.
-   */
   readonly botsHandOff?: SidebarBotsHandOff;
 }
 
@@ -65,30 +49,13 @@ export interface SidebarValue extends SidebarValueInput {
 
 export type SidebarBaselinePatch = Partial<SidebarValueInput>;
 
-/** Route-owned chrome requests, published by the route and read by the frame. */
 export interface SidebarChrome {
   readonly railHidden: boolean;
   readonly railOverride: ReactNode | null;
   readonly ownsMobileTopBar: boolean;
-  /**
-   * `/chat` deliberately remains outside a size container until New Task's
-   * fixed scrim is portalled to `document.body`. A `100cqh` child there thus
-   * measures against a different box from other protected routes.
-   */
   readonly contentContainment: 'size' | 'none';
-  /**
-   * The settings navigation, published by the settings route that owns it.
-   * The frame renders it only on `settings` routes; until it arrives there,
-   * the frame reserves the rail's geometry rather than showing the main rail.
-   * Main routes ignore it, and `railOverride` is ignored on settings routes.
-   */
   readonly settingsNav: ReactNode | null;
   readonly activeNavKey?: SidebarRoutedNavKey;
-  /**
-   * Returns the section behind `activeNavKey` to its root when its current
-   * row is clicked, beyond what routing to the row's href resets. `attention`
-   * is whether the row's dot showed.
-   */
   readonly onReturnToRoot?: (attention: boolean) => void;
 }
 
@@ -119,24 +86,11 @@ export function sidebarChromeScopeMatches(
 export interface SidebarStore {
   subscribeValue(listener: () => void): () => void;
   getValue(): SidebarValue;
-  /** Claim changes are rare; the provider subscribes only to this. */
   subscribeClaim(listener: () => void): () => void;
   getTier(): SidebarTier;
   publishBaseline(patch: SidebarBaselinePatch): void;
-  /**
-   * The provider's first-render baseline, applied during that render so the
-   * server HTML (and the hydration pass) paint the rail's brand row, account
-   * menu and handlers instead of the placeholder value. Applies once; later
-   * values go through `publishBaseline`. Does not notify: nothing has read
-   * the store yet.
-   */
   seedBaseline(value: SidebarValueInput): void;
-  /**
-   * Claim the live tier. Releasing hands the owner's last published
-   * `releaseSeed` to the baseline (`getReleaseSeed`).
-   */
   claimLive(owner: symbol): () => void;
-  /** Cloud rows the last live owner handed back on release; claim listeners fire. */
   getReleaseSeed(): RemoteControlSessionShellState | null;
   publishLive(owner: symbol, value: SidebarValueInput): void;
   subscribeChrome(listener: () => void): () => void;
@@ -158,11 +112,6 @@ function emit(listeners: ReadonlySet<() => void>): void {
   for (const listener of listeners) listener();
 }
 
-/**
- * Loading is monotonic: once the rail has painted its skeleton, a later
- * `waiting` (which renders nothing) would blank it and the next `loading`
- * would bring the skeleton back. Hold the skeleton until there is content.
- */
 function holdPaintedLoading(
   painted: SidebarValue,
   next: SidebarValueInput,
@@ -172,23 +121,10 @@ function holdPaintedLoading(
     : next;
 }
 
-/**
- * A live owner that is still hydrating has nothing to show. While the rail
- * already shows baseline rows, adopting it would swap those rows for a blank
- * or a skeleton and then back to the same rows, so the baseline stays painted
- * until the live projection has an answer of its own.
- */
 function liveStillHydrating(value: SidebarValueInput): boolean {
   return value.contentState === 'waiting' || value.contentState === 'loading';
 }
 
-/**
- * Baseline rows kept on screen for a live owner that is still hydrating. What
- * the rail shows stays the baseline's; what a click does is the live owner's.
- * The baseline's handlers hand a selection to `/chat` through an intent that
- * `/chat` reads only when it mounts, and the live owner is that `/chat`,
- * already mounted, so a click routed through them would go nowhere.
- */
 function retainRows(
   painted: SidebarValueInput,
   owner: SidebarValueInput,
@@ -211,8 +147,6 @@ export function createSidebarStore(
   let baseline = initialBaseline;
   let liveOwner: symbol | null = null;
   let live: SidebarValueInput | null = null;
-  // Whether the painted value is the live one. A claimed but still hydrating
-  // owner keeps the baseline rows painted (`liveStillHydrating`).
   let liveAdopted = false;
   let releaseSeed: RemoteControlSessionShellState | null = null;
   let seeded = false;
@@ -282,10 +216,6 @@ export function createSidebarStore(
         if (seed !== null) releaseSeed = seed;
         if (wasLive) {
           if (wasAdopted) {
-            // A baseline that never answered (it stood by while `/chat` owned
-            // the rail) would paint a skeleton for the one render before the
-            // provider republishes it from `seed`. Keep the rows on screen
-            // with the baseline's handlers until then.
             const keepRows =
               seed !== null &&
               baseline.snapshot === null &&
@@ -300,7 +230,6 @@ export function createSidebarStore(
                 }
               : { ...baseline, tier: 'baseline' };
           } else {
-            // Retained rows carried the owner's handlers (`retainRows`).
             currentValue = { ...baseline, tier: 'baseline' };
           }
           emit(claimListeners);

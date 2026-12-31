@@ -12,8 +12,6 @@ export interface BrandThemeStylesheet {
   readonly byteLength: number;
 }
 
-// Build once from the finite catalog. No request state or filesystem projection
-// participates in either URL selection or the response body.
 const stylesheets: readonly BrandThemeStylesheet[] = Object.freeze(
   WEB_BRANDS.map((brand): BrandThemeStylesheet => {
     const css = buildBrandDefaultThemeCss(brand.theme.default);
@@ -36,14 +34,12 @@ export function getBrandThemeStylesheets(): readonly BrandThemeStylesheet[] {
   return stylesheets;
 }
 
-/** Use from server rendering; the client only needs the returned URL. */
 export function getBrandThemeStylesheetHref(brandId: string): string {
   const sheet = byBrand.get(brandId);
   if (!sheet) throw new Error(`Unknown stylesheet brand: ${brandId}`);
   return sheet.href;
 }
 
-/** Exact allowlist lookup: never interpret the filename as a path or brand. */
 export function findBrandThemeStylesheet(
   file: string,
 ): BrandThemeStylesheet | undefined {

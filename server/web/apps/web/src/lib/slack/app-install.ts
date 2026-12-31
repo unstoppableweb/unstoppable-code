@@ -1,46 +1,3 @@
-// ---------------------------------------------------------------------------
-// "Add to Slack" install flow for the public `/slack` lander.
-//
-// One Slack app serves every environment. The shareable authorize URL comes
-// from `SLACK_APP_INSTALL_URL`; the start route pins its `redirect_uri` to
-// this deployment's `/api/slack/callback`, so staging and production each get
-// their own round trip. Slack accepts any `redirect_uri` that matches or sits
-// beneath a Redirect URL registered on the app, so every public callback URL
-// must be registered there.
-//
-// The callback URL follows the backend API base: `<page origin>/api/slack/callback`
-// by default, or `<BACKEND_API_URL_PREFIX>/slack/callback` when the split
-// deployment is enabled. The start route (`/api/slack/install`, or
-// `<prefix>/slack/install`) always runs on the callback's host, because its
-// nonce cookie is host-only.
-//
-// CSRF (CAN-7689): the start mints a nonce, sets it in a host-only cookie
-// scoped to the callback path, and signs `state` (`install-state.ts`) with the
-// page origin, the exact callback URL and the start time. The callback
-// exchanges the code only when `state` verifies, names this callback, is
-// fresh, and matches the browser's nonce; any refusal exchanges and writes
-// nothing. A callback with no `state` at all is an install started inside
-// Slack: it goes back through the start route once to approve with our state.
-// Every callback response clears the cookie.
-//
-// The callback exchanges the code with `oauth.v2.access`, which is what
-// completes the install. The bot token it returns is kept with its refresh
-// token and expiry (the app rotates tokens), envelope-encrypted and keyed by
-// Slack team and app (`bot-installs.ts`, CAN-7603); everything that posts as
-// the bot gets the token through `getSlackBotToken` (`bot-token.ts`). The user
-// token is deliberately discarded: each user's own client signs in
-// separately. Never revoke either — revoking an app's last token uninstalls
-// the app.
-//
-// Forwarded workspaces (CAN-7905): a team in `SLACK_EVENTS_FORWARD_TEAM_IDS`
-// uses staging's install, and production forwards its events there. Its
-// callback still exchanges the code (the team is known only after
-// `oauth.v2.access`), then stores nothing and answers `forwarded`. The tokens
-// are discarded, never revoked, and no Slack call follows the exchange.
-//
-// Config absent → feature off: without both env values the page 404s.
-// ---------------------------------------------------------------------------
-
 import {
   LOCAL_BACKEND_API_BASE,
   resolveBackendApiBase,
@@ -78,20 +35,12 @@ const log = loggerFor('slack/app-install');
 const SLACK_OAUTH_ACCESS_URL = 'https://slack.com/api/oauth.v2.access';
 
 export const SLACK_INSTALL_PAGE_PATH = '/slack';
-/**
- * The next step after installing: link your own Slack account to your
- * account and computer (CAN-7606), through sign-in when needed.
- */
 export const SLACK_CONNECT_PAGE_PATH = '/slack/connect';
-/** Paths after the backend API base, which is `/api` unless split deployment is on. */
 const SLACK_INSTALL_CALLBACK_API_PATH = '/slack/callback';
 const SLACK_INSTALL_START_API_PATH = '/slack/install';
-/** The callback route as mounted inside the pod and on same-origin hosts. */
 export const SLACK_INSTALL_CALLBACK_SAME_ORIGIN_PATH = `${LOCAL_BACKEND_API_BASE}${SLACK_INSTALL_CALLBACK_API_PATH}`;
-/** The callback route after the backend API base. */
 export const SLACK_INSTALL_CALLBACK_ROUTE_SUFFIX =
   SLACK_INSTALL_CALLBACK_API_PATH;
-/** The split deployment's start link names the page origin in this query parameter. */
 export const SLACK_INSTALL_FROM_PARAM = 'from';
 
 const EXCHANGE_TIMEOUT_MS = 10_000;
@@ -101,20 +50,14 @@ export type SlackInstallStatus =
   | 'cancelled'
   | 'failed'
   | 'expired'
-  // The workspace is in the forward list and uses staging's install (CAN-7905).
   | 'forwarded';
 
-/** Headers on every start and callback redirect. */
 const REDIRECT_HEADERS = {
   'cache-control': 'no-store',
   'referrer-policy': 'no-referrer',
   'X-Robots-Tag': 'noindex',
 } as const;
 
-/**
- * The public callback URL. `origin` is the host that served the request; it
- * only applies when the API base is the same-origin `/api`.
- */
 export function slackInstallCallbackUrl(origin: URL): string {
   return new URL(
     `${resolveBackendApiBase()}${SLACK_INSTALL_CALLBACK_API_PATH}`,
@@ -122,13 +65,6 @@ export function slackInstallCallbackUrl(origin: URL): string {
   ).toString();
 }
 
-/**
- * The start route the Add to Slack link targets. It sits on the callback's
- * host in every deployment mode, so the nonce cookie it sets reaches the
- * callback. In a split deployment a top-level link sends no `Origin`, so the
- * page origin rides along as `?from=`, which the start checks against the
- * allowed client origins.
- */
 export function slackInstallStartUrl(
   origin: URL,
   frontendOrigin?: string,
@@ -141,7 +77,6 @@ export function slackInstallStartUrl(
   return url.toString();
 }
 
-/** `/slack?status=<status>` on `origin`. */
 export function slackInstallPageUrl(
   origin: string,
   status: SlackInstallStatus,
@@ -156,13 +91,6 @@ export interface SlackInstallStart {
   readonly cookie: SlackLinkStateCookie;
 }
 
-/**
- * Starts one install attempt for the server's routing decision: the authorize
- * URL with this deployment's `redirect_uri` and a signed `state`, and the
- * nonce cookie. Every other configured parameter, `user_scope` included,
- * passes through untouched. `null` when the feature is not configured or no
- * signing secret is. Writes nothing.
- */
 export function startSlackInstall(input: {
   readonly routing: GitHubCloudInstallRouting;
   readonly now?: Date;
@@ -194,10 +122,6 @@ export function startSlackInstall(input: {
   };
 }
 
-/**
- * The start route's 303: to Slack with the nonce cookie, or, when the start
- * is unavailable, to `failedLocation` with no cookie.
- */
 export function slackInstallStartResponse(
   start: SlackInstallStart | null,
   failedLocation: string,
@@ -224,13 +148,11 @@ function nonEmptyString(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
-/** `expires_in` seconds: absent → `null`; anything but a number → `NaN`. */
 function readExpiresIn(value: unknown): number | null {
   if (value === undefined || value === null) return null;
   return typeof value === 'number' ? value : Number.NaN;
 }
 
-/** Comma-separated scopes → a clean list; anything else → none. */
 function parseScopes(value: unknown): string[] {
   if (typeof value !== 'string') return [];
   return value
@@ -239,7 +161,6 @@ function parseScopes(value: unknown): string[] {
     .filter((scope) => scope.length > 0);
 }
 
-/** Classifies an `ok: true` exchange response. Total over any JSON value. */
 function classifyInstallResponse(body: unknown): SlackInstallResponse {
   const botToken =
     readField(body, 'token_type') === 'bot'
@@ -257,19 +178,16 @@ function classifyInstallResponse(body: unknown): SlackInstallResponse {
     install: {
       teamId,
       teamName: readOauthTeamName(body),
-      // Missing ids pass on as empty, which the save rejects as `failed`.
       appId: nonEmptyString(readField(body, 'app_id')) ?? '',
       botUserId: nonEmptyString(readField(body, 'bot_user_id')) ?? '',
       botToken,
       refreshToken: nonEmptyString(readField(body, 'refresh_token')) ?? null,
-      // A malformed expiry passes on as-is, which the save rejects as `failed`.
       expiresInSeconds: readExpiresIn(readField(body, 'expires_in')),
       scopes: parseScopes(readField(body, 'scope')),
     },
   };
 }
 
-/** Logs and saves the bot install the exchange returned, when there is one. */
 async function storeInstallResponse(
   body: unknown,
   store: SlackBotInstallStore,
@@ -281,8 +199,6 @@ async function storeInstallResponse(
     responseTeamId !== undefined &&
     readSlackForwardedTeamIds().has(responseTeamId)
   ) {
-    // Store nothing and never revoke: revoking the last token uninstalls the
-    // app, which staging's install shares.
     log.warn('Slack install refused', {
       teamId: responseTeamId,
       reason: 'forwarded_workspace',
@@ -315,17 +231,13 @@ export type SlackInstallCallbackResult =
   | {
       readonly kind: 'done';
       readonly status: SlackInstallStatus;
-      /** The verified attempt's page origin when still trusted, else `null`. */
       readonly frontendOrigin: string | null;
     }
-  /** An install started inside Slack: approve once more through our start. */
   | { readonly kind: 'restart' };
 
 export interface SlackInstallCallbackInput {
   readonly params: URLSearchParams;
-  /** The install nonce cookie's value, or `null`. */
   readonly stateCookie: string | null;
-  /** This host's own callback URL, `slackInstallCallbackUrl(origin)`. */
   readonly callbackUrl: string;
   readonly now?: Date;
 }
@@ -360,11 +272,6 @@ function sameUrl(a: string, b: string): boolean {
   }
 }
 
-/**
- * A callback with no `state` (or an empty one): an install started inside
- * Slack (the Shareable URL, a Marketplace listing, "Add apps"). Never
- * exchanges the code.
- */
 function completeStatelessInstall(
   input: SlackInstallCallbackInput,
 ): SlackInstallCallbackResult {
@@ -375,8 +282,6 @@ function completeStatelessInstall(
   if (!input.params.get('code')) {
     return refuse('stateless_no_code', 'failed', null);
   }
-  // We already sent this browser to Slack with our state, and it came back
-  // without one: stop rather than loop.
   if (isLinkSecretShape(input.stateCookie)) {
     return refuse('stateless_loop', 'failed', null);
   }
@@ -386,12 +291,6 @@ function completeStatelessInstall(
   return { kind: 'restart' };
 }
 
-/**
- * Completes an install from Slack's redirect parameters and stores the
- * workspace's bot install, once the signed `state`, its callback URL, its
- * freshness and the browser's nonce cookie all check out. Any refusal
- * exchanges and stores nothing. `store` is replaced only in tests.
- */
 export async function completeSlackInstall(
   input: SlackInstallCallbackInput,
   store: SlackBotInstallStore = PRISMA_SLACK_BOT_INSTALL_STORE,
@@ -426,10 +325,6 @@ export async function completeSlackInstall(
   return { kind: 'done', status, frontendOrigin };
 }
 
-/**
- * Exchanges the code with the signed `redirectUri` (Slack rejects any other)
- * and stores the bot install.
- */
 async function exchangeAndStore(
   params: URLSearchParams,
   redirectUri: string,
@@ -472,11 +367,6 @@ async function exchangeAndStore(
   return storeInstallResponse(body, store);
 }
 
-/**
- * The callback's 303: to `/slack?status=` on the attempt's origin (or the
- * fallback), or, for an install started inside Slack, to `restartUrl`.
- * Always clears the nonce cookie at the callback path.
- */
 export function slackInstallCallbackResponse(
   result: SlackInstallCallbackResult,
   options: {

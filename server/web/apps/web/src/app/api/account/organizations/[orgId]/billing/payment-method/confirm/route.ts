@@ -12,10 +12,6 @@ import { requireMembership, TeamServiceError } from '@/lib/teams/team-service';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-// Saves the confirmed card as the organization's default and nothing else.
-// Shipped clients may still send the tier-era `planKey` and `subscribeNow`
-// fields; they are ignored so an old build saves its card without an error.
-// compat
 interface RouteContext {
   params: Promise<{ orgId: string }>;
 }

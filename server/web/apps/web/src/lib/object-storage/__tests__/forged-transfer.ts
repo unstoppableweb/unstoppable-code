@@ -1,7 +1,3 @@
-// Test helper, not a test file (CAN-8151): relay URLs for arbitrary claims,
-// signed with the configured secret but without the relay signers, exactly as
-// a holder of the signing secret could mint them.
-
 import { z } from 'zod';
 import { createSignedToken } from '@/lib/email/signed-token';
 import type { EnvSource } from '@/lib/config/env';
@@ -29,7 +25,6 @@ export function forgedTransferUrl(
   return `${serverOrigin(env)}${STORAGE_TRANSFER_PATH}?token=${encodeURIComponent(token)}`;
 }
 
-/** An upload URL whose claims satisfy the relay's payload schema. */
 export function forgedPutUrl(
   store: ObjectStoreName,
   key: string,
@@ -49,7 +44,6 @@ export function forgedPutUrl(
   );
 }
 
-/** A download URL whose claims satisfy the relay's payload schema. */
 export function forgedGetUrl(
   store: ObjectStoreName,
   key: string,

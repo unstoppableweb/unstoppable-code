@@ -13,7 +13,6 @@ import {
 import { SETTINGS_GROUP_GRID_CLASS } from '@canopy/ui-shared/components/settings/SettingsCard';
 import { MEMBER_LIST_COLUMNS_CLASS, TeamMemberRow } from './team-member-row';
 
-/** Plain sample members: a name and an email, no teams. */
 const SAMPLE_MEMBERS: readonly OrganizationMember[] = [
   {
     id: 'sample-member-1',
@@ -43,11 +42,6 @@ const SAMPLE_MEMBERS: readonly OrganizationMember[] = [
 
 const noop = (): void => undefined;
 
-/**
- * The ⋯ menu's sample. The viewer's own row always has one (Leave), so the
- * list always has the menu column; one sample row holds it, so the roles sit
- * where the loaded list draws them.
- */
 const SAMPLE_MENU_ITEMS: readonly DetailMoreMenuItem[] = [
   {
     id: 'sample',
@@ -58,11 +52,6 @@ const SAMPLE_MENU_ITEMS: readonly DetailMoreMenuItem[] = [
   },
 ];
 
-/**
- * The `organization.members` route's loading body: the Members section's
- * list with sample members in the real rows, measured by `Skeleton`, so the
- * section replaces it in place.
- */
 export function OrganizationMembersLoadingBody(
   route: SettingsRoute,
 ): JSX.Element {
@@ -92,7 +81,6 @@ export function OrganizationMembersLoadingBody(
                     items={SAMPLE_MENU_ITEMS}
                     variant="ghost"
                     placement="bottom-right"
-                    // Not the loaded row's ids, so a test never finds the sample.
                     triggerTestId="team-member-more-sample"
                     menuTestId="team-member-more-menu-sample"
                   />

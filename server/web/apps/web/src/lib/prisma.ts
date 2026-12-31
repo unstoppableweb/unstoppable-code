@@ -42,21 +42,10 @@ const POOL_CONFIG = {
 } as const;
 
 const READINESS_STATEMENT_TIMEOUT_MS = 1_000;
-/**
- * A cold pod's first connect (TCP, TLS, auth) can pass a second on its own
- * (CAN-6096), so it gets its own budget; both stay under the probe's 3 s.
- */
 const READINESS_CONNECT_TIMEOUT_MS = 1_500;
 const READINESS_FAILURES_BEFORE_RESET = 3;
 const POOL_RESET_COOLDOWN_MS = 30_000;
 
-/**
- * The app's root client type. Its type arguments match the client that
- * `Prisma.TransactionClient` is built from, so relating the two (`tx ?? prisma`,
- * or `prisma` passed as a transaction client) is an identity check instead of a
- * delegate-by-delegate comparison of the whole schema, which cost the web
- * typecheck about 25 million instantiations and 2.5 GB.
- */
 export type RootPrismaClient = PrismaClient<never, undefined>;
 
 function isPrismaClient(value: unknown): value is RootPrismaClient {
@@ -118,12 +107,6 @@ function createManagedPrisma() {
     return closePromise;
   };
 
-  // Prisma's query extension callback does not expose whether it is running in
-  // a transaction. Route every transaction form through the unextended base
-  // client, so neither interactive nor sequential transaction statements can
-  // be retried after an ambiguous connection failure. The conservative batch
-  // behavior is safe because a retry outside the transaction boundary would
-  // require replaying the entire transaction, which this extension never does.
   Object.defineProperty(extendedClient, '$transaction', {
     configurable: true,
     value: async (...args: unknown[]) => {
@@ -260,7 +243,6 @@ async function selectOneWithStatementTimeout(
     }
     waitingForFullPool = false;
     client = connectedClient;
-    // Connected within its budget: the queries now get theirs.
     clearTimeout(deadline);
     deadline = setTimeout(expire, READINESS_STATEMENT_TIMEOUT_MS);
     await client.query('BEGIN');
@@ -289,7 +271,6 @@ async function selectOneWithStatementTimeout(
   }
 }
 
-/** Probe the current pool and self-heal it after sustained failures. */
 export async function probeDatabaseReadiness(): Promise<
   { classification: DatabaseAvailabilityClassification } | undefined
 > {
@@ -300,7 +281,6 @@ export async function probeDatabaseReadiness(): Promise<
   } catch (error) {
     const classification =
       classifyDatabaseAvailabilityError(error) ?? 'database_unreachable';
-    // 53300 still reports as unreachable, but resetting would add connections.
     const failureState =
       classification === 'database_pool_exhausted' ||
       isTooManyConnectionsError(error)

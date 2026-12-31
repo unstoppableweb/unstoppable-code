@@ -27,16 +27,9 @@ export interface PublicTemplateDetailBodyProps {
   share: NonNullable<
     Awaited<ReturnType<typeof getPublicWorkspaceTemplateShare>>
   >;
-  /** Whether the viewer has a session; the install action checks it again. */
   signedIn: boolean;
-  /** The viewer's installed copy of this template, when they have one. */
   installedWorkspaceExternalId: string | null;
-  /**
-   * The resume route rejected an install because the template was edited
-   * after the visitor reviewed it. Explained only to a visitor with no copy.
-   */
   contentChanged: boolean;
-  /** False on mobile browsers, which have no share handler to probe for. */
   desktopFirst: boolean;
   brand: Pick<WebBrandRuntime, 'internalName' | 'web'>;
 }
@@ -72,10 +65,6 @@ function countLabel(
   return `${String(count)} ${count === 1 ? singular : plural}`;
 }
 
-/**
- * A public project template's detail: what it brings, the one install action,
- * and the audit disclosure.
- */
 export function PublicTemplateDetailBody({
   shareId,
   share,
@@ -132,19 +121,12 @@ export function PublicTemplateDetailBody({
           </div>
         )}
 
-        {/* Next to the install action, never deferred into the disclosure
-        below. One line, framed as what the visitor gets. The skills and
-        plugins clause stays because a Blueprint arrives with things that
-        execute, and the resume route installs with no further gesture. */}
         <p role="note" className={SHARE_NOTICE_CLASS}>
           Install it to get your own copy, set up automatically to kickstart
           your workflow.
           {hasCapabilities ? ' Skills and plugins come along.' : ''}
         </p>
 
-        {/* ONE button, like the pipeline lander. It tries the desktop app and
-        falls back to the browser install, so the visitor never has to
-        answer "do I have the desktop app?" themselves. */}
         <div className="flex flex-wrap items-center gap-3">
           <AddWorkspaceTemplateCta
             shareId={shareId}
@@ -153,9 +135,6 @@ export function PublicTemplateDetailBody({
             installedWorkspaceExternalId={installedWorkspaceExternalId}
             scheme={brand.internalName}
             apiNamespace={brand.web.apiNamespace}
-            // The mobile app has no share handler, so probing for it there only
-            // buys a stall before the browser install that was always going to
-            // run.
             desktopFirst={desktopFirst}
           />
           {installedWorkspaceExternalId && (
@@ -196,7 +175,6 @@ export function PublicTemplateDetailBody({
       {(hasCapabilities || template.instructions) && (
         <div className="pt-8 flex flex-col gap-4">
           <Divider />
-          {/* Keep this public audit content usable without client JavaScript. */}
           <NativeDisclosure
             label="Details"
             description={detailsSummary}

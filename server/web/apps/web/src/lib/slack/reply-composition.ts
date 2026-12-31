@@ -1,10 +1,3 @@
-// ---------------------------------------------------------------------------
-// The Slack reply consumer's production wiring (CAN-7608): the channel reply
-// store, the mention resolver, the worker's shared session pool, the bot token
-// read and the Slack Web API client. The Slack worker loads this with a
-// dynamic import after its secrets are mounted.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { randomUUID } from 'node:crypto';
 import { WEB_BRANDS } from '@canopy/brand/web';
@@ -48,28 +41,15 @@ export interface SlackReplyConsumer {
   ): Promise<'ack' | 'nack'>;
 }
 
-/**
- * The reply consumer over the worker's shared session `pool`.
- * `trackingEnabled` is true only while the tracking waker runs (the reply
- * publisher is configured); without it, no row starts work tracking.
- */
 export function createSlackReplyConsumer(
   copy: SlackCopyContext,
   pool: HostedSessionPool,
   options: { readonly trackingEnabled: boolean } = { trackingEnabled: false },
 ): SlackReplyConsumer {
   const slackOptions = { timeoutMs: SLACK_REPLY_SLACK_CALL_TIMEOUT_MS };
-  // The paired computer records `DispatchAction` under its own build's tool
-  // namespace, which need not be the Slack bot's brand, so every web brand's
-  // names count. Each brand's namespace is distinct, so none matches another
-  // tool.
   const dispatchActionToolNames = new Set(
     WEB_BRANDS.flatMap((brand) => [...slackDispatchActionToolNames(brand)]),
   );
-  // The read-back's `conversations.replies` calls spend the workspace's
-  // shared thread-read budget (CAN-7749): each is noted after it settles. A
-  // note never fails or changes the read-back; it waits at most its lock
-  // timeout.
   const repliesNotes = createSlackRepliesNoteBinding(
     createPrismaSlackRepliesBudget(),
   );

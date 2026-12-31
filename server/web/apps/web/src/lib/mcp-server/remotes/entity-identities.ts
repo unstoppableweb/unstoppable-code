@@ -34,7 +34,6 @@ function validParentNamespace(parentNamespace: string): boolean {
   );
 }
 
-/** Task identities share the workspace namespace, independent of task kind. */
 export function workspaceTaskNamespace(localWorkspaceId: string): string {
   return JSON.stringify(['workspace', localWorkspaceId]);
 }
@@ -120,11 +119,6 @@ function validIdentityScope(
   );
 }
 
-/**
- * Creates stable opaque IDs for local entities underneath one remote. Local
- * IDs and parent namespaces are private identity material: they are never
- * logged or included in errors.
- */
 export const mintRemoteEntityIds: MintRemoteEntityIds = async (
   context,
   remote,
@@ -140,8 +134,6 @@ export const mintRemoteEntityIds: MintRemoteEntityIds = async (
     return result;
   }
 
-  // A genuine SHA-256 collision in one request is extraordinarily unlikely,
-  // but fail closed rather than choosing one of the colliding local IDs.
   const localIdByHash = new Map<string, string | null>();
   for (const localId of input.localIds) {
     if (!validLocalId(localId)) continue;
@@ -219,7 +211,6 @@ export const mintRemoteEntityIds: MintRemoteEntityIds = async (
   }
 };
 
-/** Resolves an opaque entity ID only within its owning user and remote. */
 export const resolveRemoteEntity: ResolveRemoteEntity = async (
   context,
   remote,
@@ -268,7 +259,6 @@ export const resolveRemoteEntity: ResolveRemoteEntity = async (
   }
 };
 
-/** Resolve a task ID only from its task-level identity kind and workspace tuple. */
 export async function resolveRemoteTaskEntityIdentity(
   context: Parameters<ResolveRemoteEntity>[0],
   remote: Parameters<ResolveRemoteEntity>[1],

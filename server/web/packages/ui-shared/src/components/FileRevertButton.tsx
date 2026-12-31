@@ -5,18 +5,10 @@ import { Button } from '../primitives/Button';
 export interface FileRevertButtonProps {
   onClick: () => void;
   disabled?: boolean;
-  /** Accessible label — caller supplies the file path. */
   ariaLabel: string;
-  /** Test ID hook for automation. Defaults to `activity-file-revert`. */
   dataTestId?: string;
 }
 
-/**
- * Hover-revealed revert button rendered alongside an entry in Changed Files.
- * Pure display: the parent owns the actual revert dispatch. The wrapper owns
- * the reveal (it takes the place of the row's change counts on hover), and the
- * 28px quiet icon button overhangs the row's text line rather than growing it.
- */
 export function FileRevertButton({
   onClick,
   disabled = false,

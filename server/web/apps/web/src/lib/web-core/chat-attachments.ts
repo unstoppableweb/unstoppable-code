@@ -1,8 +1,3 @@
-// `core.chat.attachment.upload` (CAN-5988): one attachment's bytes, as
-// base64, into an owned cloud chat. The same service as the REST upload route
-// stores it, under the same per-user upload slots; the reference it returns is
-// what `core.chat.message.send` takes in `attachments`.
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import {
@@ -29,11 +24,7 @@ import {
 
 const UPLOAD = CORE_CHAT_ATTACHMENT_DEFINITIONS['core.chat.attachment.upload'];
 
-/** The decoded bytes, or a refusal naming the field that is wrong. */
 function decoded(params: CoreChatAttachmentUploadParams): Uint8Array {
-  // Node's decoder skips characters outside the alphabet, so only data that
-  // re-encodes to itself is canonical base64. Linear, unlike a regex over
-  // megabytes.
   const buffer = Buffer.from(params.data, 'base64');
   if (buffer.toString('base64') !== params.data)
     throw refuse('invalid_argument', 'The attachment data is not base64.', {
@@ -63,7 +54,6 @@ function decoded(params: CoreChatAttachmentUploadParams): Uint8Array {
   return bytes;
 }
 
-/** The upload service's refusal, as the same refusal on the wire. */
 function uploadRefusal(error: CloudChatAttachmentError): WebCoreError {
   if (error.status === 429)
     return refuse('resource_exhausted', error.message, {
@@ -90,10 +80,6 @@ function uploadRefusal(error: CloudChatAttachmentError): WebCoreError {
   return refuse('invalid_argument', error.message);
 }
 
-/**
- * Agentic Core's refusal, as the REST route forwards its status, without
- * Core's own message: an outage stays retryable under the same key.
- */
 function coreRefusal(error: CoreApiError): WebCoreError {
   if (error.status === 413)
     return refuse('resource_exhausted', 'The attachment is too large.', {
@@ -132,7 +118,6 @@ export async function uploadWebCoreChatAttachment(
     params.chatId,
     'PROMPT',
   );
-  // As on the REST route, only the chat's owner attaches files.
   if (!access.actor.isOwner)
     throw refuse(
       'permission_denied',
@@ -154,7 +139,6 @@ export async function uploadWebCoreChatAttachment(
           mediaType: params.mediaType,
           signal: session.request.signal,
         });
-        // The service already checked Core's filename, type, size and digest.
         return {
           attachment: {
             attachmentId: uploaded.attachmentId,
@@ -176,7 +160,6 @@ export async function uploadWebCoreChatAttachment(
   );
 }
 
-/** The rollout gate the REST upload route checks too. */
 export function attachmentUploadAvailable(): boolean {
   return CLOUD_CHAT_CAPABILITIES.chatAttachments === true;
 }

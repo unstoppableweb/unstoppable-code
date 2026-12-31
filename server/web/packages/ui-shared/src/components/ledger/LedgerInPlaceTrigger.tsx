@@ -9,7 +9,6 @@ export type LedgerInPlaceTriggerProps = Omit<
   'type' | 'className'
 >;
 
-/** An entry's owner, changed in place on the first line of its row. */
 export const LedgerInPlaceTrigger = forwardRef<
   HTMLButtonElement,
   LedgerInPlaceTriggerProps

@@ -14,7 +14,6 @@ export type HostedLeaseAdmission =
   | { ok: true; lease: HostedSessionLease }
   | { ok: false; code: 'hosted_capacity' | 'hosted_pairing_busy' };
 
-/** Account row lock + four unique slots makes admission atomic across pods. */
 export async function acquireHostedSessionLease(
   userId: number,
   relayDeviceId: string,
@@ -67,7 +66,6 @@ export async function acquireHostedSessionLease(
   });
 }
 
-/** An expired lease cannot be resurrected; the caller must close on false/error. */
 export async function renewHostedSessionLease(
   lease: HostedSessionLease,
 ): Promise<boolean> {

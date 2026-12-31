@@ -12,10 +12,6 @@ export const WEB_GITHUB_STAR_PROMPT_STORAGE_PREFIX =
   'web.github-star-prompt.v1:';
 const log = clientLoggerFor('github-star-prompt');
 
-/**
- * Account-bound writer for the GitHub star prompt (CAN-5604). Web Locks
- * serialize the read/merge/write across tabs. Counts stay in this browser.
- */
 export function createWebGitHubStarPromptScope(accountKey: string) {
   const key =
     WEB_GITHUB_STAR_PROMPT_STORAGE_PREFIX + encodeURIComponent(accountKey);
@@ -25,7 +21,6 @@ export function createWebGitHubStarPromptScope(accountKey: string) {
   }
   function read(): { record: GitHubStarPromptRecord; persisted: boolean } {
     checkActive();
-    // Without a cross-tab writer lock, never claim coordinated persistence.
     if (navigator.locks === undefined)
       throw new Error('Browser storage coordination is unavailable.');
     const raw = localStorage.getItem(key);
@@ -55,9 +50,6 @@ export function createWebGitHubStarPromptScope(accountKey: string) {
     },
   });
   const onStorage = (event: StorageEvent): void => {
-    // A null key means site data was cleared. The re-read loads the default,
-    // which merges under this tab's record by maximum, so an open tab keeps
-    // its count and its next write restores it; only a fresh load starts over.
     if (event.key !== key && event.key !== null) return;
     if (event.newValue !== null) {
       try {
@@ -65,12 +57,8 @@ export function createWebGitHubStarPromptScope(accountKey: string) {
           JSON.parse(event.newValue),
         );
         if (incoming) store.getState().reconcile(incoming);
-      } catch {
-        /* The authoritative re-read below sets the error state. */
-      }
+      } catch {}
     }
-    // Re-read under the same ordering queue. Corrupt or unavailable storage
-    // makes hydration error/hidden instead of replacing it with defaults.
     void store.getState().hydrate();
   };
   const onFocus = (): void => {

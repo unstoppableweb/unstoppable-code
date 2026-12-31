@@ -1,8 +1,8 @@
 ---
 title: 'Install the desktop app'
-description: 'Download Unstoppable Code for macOS, Windows, or Linux, pick the right build, accept the terms, and set up Git if the app asks for it.'
+description: 'Download Unstoppable Code for macOS, Windows, or Linux, pick the right build, and follow the first-run steps, including Git if you need it.'
 date: 2026-10-05
-updated: 2026-11-19
+updated: 2026-12-30
 author: aaron-quirk
 category: getting-started
 keywords:
@@ -67,27 +67,26 @@ To read the script before you run it, use `wget` instead of `curl`, or fix an er
 
 ## Open the desktop app for the first time
 
-1. Open Unstoppable Code. The **Welcome to Unstoppable Code** screen asks you to review the terms.
-2. Select the box next to "I agree to the Terms of Service and Privacy Policy".
-3. Select **Agree & continue**.
+The first time you open Unstoppable Code, a setup dialog walks you through a few steps. You don't need an account to start. You can sign in later.
 
-You don't need an account to start. You can sign in later.
+The app needs Git to work with your projects. If your computer doesn't have it, you set up Git first. Follow the section for your computer below.
 
-The app also checks for Git, which it needs to work with your projects. If Git is missing, a **Git installation is required** screen opens. Follow the section for your computer below.
+1. On **Welcome to Unstoppable Code**, read the linked Terms of Service and Privacy Policy. If the dialog shows switches for sharing data, set them the way you want. Select **Get started** to agree to the terms and continue.
+2. On **Connect an agent** or **Connect an account**, select a provider, such as Claude or Codex, and sign in. Then select **Next**. You can also select **Next** without connecting anything, and [connect your AI models](/support/agents-and-models/connect-claude-codex-or-a-local-model) later.
+3. Finish with the step the dialog shows:
+   - **Import your projects** lists projects it found on this computer. Check the ones you want, or select **Choose a folder** to add another, then select **Done**. To add none, select **Skip**. Your source folders stay where they are.
+   - If Bots are available on your account and you connected a provider, you meet Orchestrator, the app's built-in assistant, instead. The app gives it a name and an avatar, so you go straight to its first job. Pick one and select **Start**, or select **Skip**. To change the name or avatar later, select the gear in its page header. You can [add a project](/support/getting-started/start-your-first-project) afterward.
 
 ## Set up Git on macOS
 
-On a Mac, the app can get Git from Apple's Command Line Tools. The **Git installation is required** screen has three options:
+On a Mac without Git, the setup dialog starts with **Install Git**. Git comes free from Apple and takes a few minutes to install.
 
-- **Install Command Line Tools** opens Apple's installer. In Apple's dialog, choose **Install** and accept the license. The app continues by itself when Git is ready.
-- **Browse for Git** points the app at a Git installation you already have.
-- **Recheck** looks for Git again, for example after you installed it yourself.
-
-When **Recheck** or **Browse for Git** finds Git, the screen shows **Git is ready**. Select **Continue** to open the app.
+- To install it, select **Install**, then follow the steps in Apple's window. The dialog moves on by itself when Git is ready.
+- If you already have Git, select **Check again**. If the app still can't find it, select **Browse** and choose your Git installation.
 
 ## Set up Git on Windows
 
-On Windows, the **Git installation is required** screen gives you three ways forward:
+If Git is missing on Windows, a **Git installation is required** screen opens before the setup dialog. It gives you three ways forward:
 
 - **Install** sets up Git for you. This option requires winget. The app continues by itself when the install finishes.
 - **Manual** opens the [Git for Windows download page](https://git-scm.com/install/windows) so you can install it yourself.
@@ -95,13 +94,9 @@ On Windows, the **Git installation is required** screen gives you three ways for
 
 If you installed Git yourself, select **Recheck**. When **Recheck** or **Browse** finds Git, the screen shows **Git is ready**. Select **Continue** to open the app.
 
-## Import your work
+## Set up Git on Linux
 
-The first time the app opens with no projects, it shows **Let's get started**:
-
-1. Connect Claude or Codex: select **Connect** on its row, or leave it for later. Without either, agents can run on AI credits that you buy. See [AI credits and usage limits](/support/accounts-and-billing/ai-credits-and-usage-limits).
-2. If the page found recent Claude or Codex projects on this computer, check the ones you want and select the **Import** button, such as **Import 3 projects**. Your source folders stay where they are. To import nothing, select **Skip for now**.
-3. If it found none, select **Choose a folder** to add a project, or select **Continue without a project**.
+If Git is missing on Linux, the same screen opens with instructions for installing it from a terminal. After you install it, select **Recheck**. If you already have Git, select **Browse** and choose your Git installation. When the screen shows **Git is ready**, select **Continue**.
 
 ## Get the mobile app
 
@@ -109,4 +104,6 @@ The [download page](/download) also links to the iOS app on the [App Store](http
 
 ## Next steps
 
-[Log in to your account](/support/accounts-and-billing/sign-in-to-your-account), then [start your first project](/support/getting-started/start-your-first-project).
+- [Log in to your account](/support/accounts-and-billing/sign-in-to-your-account)
+- [Connect your AI models](/support/agents-and-models/connect-claude-codex-or-a-local-model)
+- [Start your first project](/support/getting-started/start-your-first-project)

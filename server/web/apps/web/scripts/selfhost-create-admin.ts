@@ -1,16 +1,3 @@
-/**
- * Operator entrypoint: `pnpm run selfhost:create-admin --email <address>`
- * creates a self-host install's first admin, or with `--promote-existing`
- * makes an existing account an admin (CAN-7959). Refused outside the
- * `selfhost` profile.
- *
- * Built by `build:selfhost:create-admin` into `dist/selfhost-create-admin.cjs`.
- * Run it with the app's resolved environment: it needs `DATABASE_URL` and
- * `AUTH_PASSWORD_PEPPER`, and it does not read `*_FILE` secrets itself.
- *
- * The password comes from a hidden prompt or `--password-stdin`, never from
- * arguments or the environment. Prints the user id and email only.
- */
 import { hashPasswordWithPolicy } from '../src/lib/auth/password-policy';
 import {
   CREATE_ADMIN_COMMAND,
@@ -19,8 +6,6 @@ import {
   runCreateAdmin,
 } from '../src/lib/selfhost/create-admin';
 
-// The Prisma module throws on import without `DATABASE_URL`, so it loads only
-// once the environment checks have passed.
 let disconnect: (() => Promise<void>) | null = null;
 
 async function main(): Promise<void> {

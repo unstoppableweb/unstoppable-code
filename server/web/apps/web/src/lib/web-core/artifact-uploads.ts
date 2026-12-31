@@ -1,25 +1,3 @@
-// ---------------------------------------------------------------------------
-// Web core artifact uploads and deletes (CAN-6108): `worker.artifact.upload.*`
-// and `worker.artifact.delete` over a cloud chat's attachments
-// (`attachment:<id>`, scoped by `chatId`) and a workspace's files
-// (`workspace-file:<id>`, scoped by `workspaceId`).
-//
-// An upload spans calls that may reach any web pod, so its state lives in the
-// private object bucket under `web-core-uploads/<uploadId>/`: the record,
-// written once per opening; and under that opening's epoch, one object per
-// chunk, named by its offset and created only if absent, so one write claims
-// each offset, and the committed artifact, so a repeated commit stores
-// nothing. The `uploadId` is derived from the caller and the open's key, so
-// a retried open resumes its upload, or reopens it under a new epoch once
-// expired, by one conditional overwrite of the record. Commit assembles the chunks inside the store
-// service's upload slot, checks them against the declared size and hash, and
-// hands them to the same services as the REST routes. The web core sweep
-// deletes uploads after an hour. Deletes call the REST routes' services.
-// `worker.artifact.download.open` answers an owned artifact's content route;
-// `worker.artifact.download.read` answers a range of its bytes, for a caller
-// with no web session to fetch that route (desktop main, CAN-6175 R8d).
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
@@ -93,7 +71,6 @@ export const ARTIFACT_UPLOAD_TTL_MS = 60 * 60 * 1000;
 const CHUNK_SIZE_BYTES = WORKER_ARTIFACT_UPLOAD_CHUNK_MAX_BYTES;
 
 type Kind = 'attachment' | 'workspace-file';
-/** What a download reads: also a chat's deliverables (CAN-6587). */
 type DownloadKind = Kind | 'deliverable';
 const SCOPE_FIELD = {
   attachment: 'chatId',
@@ -104,16 +81,13 @@ const SCOPE_FIELD = {
 const UploadRecordSchema = z.strictObject({
   userId: z.number().int(),
   kind: z.enum(['attachment', 'workspace-file']),
-  /** The chat or workspace. */
   ownerId: z.string(),
-  /** The workspace file a new version is for. */
   fileId: z.string().nullable(),
   expectedVersionId: z.string().nullable(),
   name: z.string(),
   mediaType: z.enum(CLOUD_ATTACHMENT_MEDIA_TYPES),
   sizeBytes: z.number().int(),
   sha256: z.string(),
-  /** This opening's: its chunks and commit live under it. */
   epoch: z.string(),
   createdAt: z.string(),
 });
@@ -129,7 +103,6 @@ const chunkKey = (uploadId: string, epoch: string, offset: number): string =>
   `${chunkPrefix(uploadId, epoch)}${String(offset).padStart(12, '0')}`;
 const CHUNK_NAME = /\/chunks\/(\d{12})$/;
 
-/** The caller's upload for an open key, as a version 5 UUID. */
 function uploadIdFor(userId: number, key: string): string {
   const hex = createHash('sha256').update(`${userId}\n${key}`).digest('hex');
   const variant = ((Number.parseInt(hex.charAt(16), 16) & 3) | 8).toString(16);
@@ -153,7 +126,6 @@ function kindAvailable(kind: DownloadKind): boolean {
     : workspaceFilesEnabled();
 }
 
-/** The typed id's kind and item, or a refusal naming the field. */
 function parseArtifactId(artifactId: string): {
   kind: Kind;
   itemId: string;
@@ -169,7 +141,6 @@ function parseArtifactId(artifactId: string): {
   return { kind: prefix, itemId: artifactId.slice(at + 1) };
 }
 
-/** The typed id of something a download reads, or a refusal naming the field. */
 function parseDownloadId(artifactId: string): {
   kind: DownloadKind;
   itemId: string;
@@ -180,7 +151,6 @@ function parseDownloadId(artifactId: string): {
   return parseArtifactId(artifactId);
 }
 
-/** Whether the caller owns the chat or workspace `ownerId` names. */
 async function owns(
   session: WebCoreSession,
   kind: DownloadKind,
@@ -197,7 +167,6 @@ async function owns(
   );
 }
 
-/** The scope's chat or workspace for `kind`, checked served and on. */
 function scopedOwner(
   session: WebCoreSession,
   kind: DownloadKind,
@@ -223,13 +192,8 @@ function isMissing(error: unknown): boolean {
   );
 }
 
-/** A private-object store failure that is not a missing object (CAN-6924). */
 class StoreFailure extends Error {}
 
-/**
- * An upload's private-object list or write; any failure, a 404 from a missing
- * bucket included, is a {@link StoreFailure}.
- */
 async function stored<T>(call: Promise<T>): Promise<T> {
   try {
     return await call;
@@ -238,7 +202,6 @@ async function stored<T>(call: Promise<T>): Promise<T> {
   }
 }
 
-/** A read of one object: a 404 is that object missing, not a store failure. */
 async function storedRead(key: string): Promise<Buffer> {
   try {
     return await readPrivateObject(key);
@@ -248,12 +211,6 @@ async function storedRead(key: string): Promise<Buffer> {
   }
 }
 
-/**
- * An upload call's store failure as a typed refusal, in the text the untyped
- * failure showed (CAN-6924): a store this host never configured as a
- * rejection no retry clears, and a configured store's failure `unavailable`
- * with the operation's own retry.
- */
 async function refusingStoreFailure<T>(
   run: Promise<T>,
   retry: 'same_idempotency_key' | 'same_request',
@@ -290,10 +247,6 @@ async function readRecord(uploadId: string): Promise<UploadRecord | null> {
   return record.success ? record.data : null;
 }
 
-/**
- * The record with a generation no newer than it: listed first, so a record
- * replaced in between only makes a write conditioned on it fail.
- */
 async function readRecordGeneration(
   uploadId: string,
 ): Promise<{ record: UploadRecord; generation: string } | null> {
@@ -310,7 +263,6 @@ async function readRecordGeneration(
 const expired = (record: UploadRecord): boolean =>
   Date.now() - Date.parse(record.createdAt) > ARTIFACT_UPLOAD_TTL_MS;
 
-/** Deletes every object of the upload. */
 async function removeUpload(uploadId: string): Promise<void> {
   for (const { name } of await stored(
     listPrivateObjects(`${ROOT}${uploadId}/`),
@@ -318,13 +270,11 @@ async function removeUpload(uploadId: string): Promise<void> {
     await stored(deletePrivateObject(name));
 }
 
-/** The caller's live upload, checked against `scope` when one is given. */
 async function uploadOf(
   session: WebCoreSession,
   uploadId: string,
   scope: CanopyWorkspaceScope | undefined,
 ): Promise<UploadRecord> {
-  // The id names an object prefix: only a UUID reaches the bucket.
   if (!isUuid(uploadId)) throw uploadNotFound();
   const record = await readRecord(uploadId);
   if (record === null || record.userId !== session.user.id || expired(record))
@@ -349,7 +299,6 @@ async function uploadOf(
   return record;
 }
 
-/** The upload's chunks by offset, each with its end. */
 async function chunksOf(
   uploadId: string,
   epoch: string,
@@ -364,7 +313,6 @@ async function chunksOf(
     .sort((a, b) => a.offset - b.offset);
 }
 
-/** Where the bytes written from 0 without a gap end. */
 function contiguousEnd(chunks: readonly { offset: number; end: number }[]) {
   let end = 0;
   for (const chunk of chunks) if (chunk.offset === end) end = chunk.end;
@@ -409,7 +357,6 @@ async function open(
       `The ${kind}'s ${SCOPE_FIELD[kind]} was not found.`,
     );
   const uploadId = uploadIdFor(session.user.id, params._meta.idempotencyKey);
-  // In the schema's key order: the replay check compares serializations.
   const opening: UploadRecord = {
     userId: session.user.id,
     kind,
@@ -438,10 +385,6 @@ async function open(
       ? opening
       : ((await readRecordGeneration(uploadId))?.record ?? null);
   const found = await readRecordGeneration(uploadId);
-  // An expired upload reopens under the same id, so Core's write key holds.
-  // One conditional overwrite of its record claims it; a concurrent open
-  // that loses reads the winner's. The new epoch leaves the old chunks to
-  // the sweep, so nothing a winner wrote is ever deleted here.
   const record =
     found === null
       ? await claim({ ifAbsent: true })
@@ -478,16 +421,12 @@ async function write(
   params: WorkerArtifactUploadWriteParams,
 ) {
   const record = await uploadOf(session, params.uploadId, params.scope);
-  // Node's decoder skips characters outside the alphabet: only data that
-  // re-encodes to itself is canonical.
   const bytes = Buffer.from(params.data, 'base64');
   if (bytes.toString('base64') !== params.data)
     throw refuse('invalid_argument', 'The chunk data is not base64.', {
       details: { field: 'data' },
     });
   const end = params.offset + bytes.byteLength;
-  // Every chunk but the last is exactly chunkSizeBytes, so a file is at most
-  // ceil(size / chunkSizeBytes) chunks: three under the 10 MiB limit.
   if (
     bytes.byteLength !==
     Math.min(CHUNK_SIZE_BYTES, record.sizeBytes - params.offset)
@@ -517,14 +456,11 @@ async function write(
     )
       return { nextOffset: end };
   }
-  // A lost reply's retry, or a concurrent write that claimed the offset
-  // first: the same bytes answer again; others conflict.
   if ((await storedRead(key)).equals(bytes))
     return { nextOffset: Math.max(nextOffset, end) };
   throw refuse('conflict', 'Other bytes were written at this offset.');
 }
 
-/** A store service's refusal as the same refusal on the wire; null if none. */
 function storeRefusal(error: unknown): WebCoreError | null {
   if (error instanceof WebCoreError) return error;
   if (error instanceof CloudNotFoundError)
@@ -546,7 +482,6 @@ function storeRefusal(error: unknown): WebCoreError | null {
     !(error instanceof CoreApiError)
   )
     return null;
-  // Core's own message stays server-side.
   const message =
     error instanceof CoreApiError ? 'The file was refused.' : error.message;
   const { status } = error;
@@ -584,7 +519,6 @@ function storeRefusal(error: unknown): WebCoreError | null {
   return refuse('invalid_argument', message);
 }
 
-/** The bytes `bytes` answers, stored as the upload's attachment or file. */
 async function store(
   session: WebCoreSession,
   uploadId: string,
@@ -622,7 +556,6 @@ async function store(
     contentLength: String(record.sizeBytes),
     bytes,
     signal: session.request.signal,
-    // Core's write key, so a commit retried after a lost reply writes once.
     operationId: uploadId,
     ...(record.fileId === null
       ? {}
@@ -660,7 +593,6 @@ async function commit(
         details: { field },
       },
     );
-  // Checked before any byte is read, so a bad commit costs one listing.
   if (params.finalSizeBytes !== record.sizeBytes)
     throw mismatch('finalSizeBytes');
   if (params.sha256 !== record.sha256) throw mismatch('sha256');
@@ -673,13 +605,11 @@ async function commit(
   }
   if (end !== record.sizeBytes)
     throw invalidState('Not all of the file has been written.');
-  // Read inside the store service's upload slot.
   const assembled = async (): Promise<Uint8Array> => {
     const parts: Buffer[] = [];
     for (const { name } of chunks) parts.push(await storedRead(name));
     const bytes = new Uint8Array(Buffer.concat(parts));
     if (createHash('sha256').update(bytes).digest('hex') !== record.sha256) {
-      // Written chunks never change, so this upload can never commit.
       await removeUpload(params.uploadId);
       throw mismatch('sha256');
     }
@@ -753,7 +683,6 @@ async function openDownload(
 ) {
   const { kind, itemId } = parseDownloadId(params.artifactId);
   const ownerId = scopedOwner(session, kind, params.scope);
-  // The ids become route segments: only UUIDs reach them.
   if (
     !isUuid(ownerId) ||
     !isUuid(itemId) ||
@@ -762,7 +691,6 @@ async function openDownload(
     throw refuse('not_found', 'The artifact was not found.', {
       code: 'worker.artifact.notFound',
     });
-  // shortcut: returns the cookie-authenticated content route, so only a browser with the web session can fetch it; other clients read bytes with worker.artifact.download.read, or mint a signed URL if streaming them matters
   return {
     contentPath:
       kind === 'workspace-file'
@@ -771,7 +699,6 @@ async function openDownload(
   };
 }
 
-/** `[offset, offset + length)` of `body` and the body's whole size. */
 async function rangeOf(
   body: ReadableStream<Uint8Array> | null,
   offset: number,
@@ -802,8 +729,6 @@ async function readDownload(
   if (!isUuid(ownerId) || !isUuid(itemId)) throw notFound();
   let response: Response;
   try {
-    // A deliverable is read from the chat the scope names, which the caller
-    // must own; one of another chat's sessions is not found there.
     response =
       kind === 'deliverable'
         ? await downloadCloudChatDeliverable({
@@ -842,9 +767,6 @@ async function readDownload(
     }
     throw error;
   }
-  // shortcut: Core serves no ranges, so each range reads the stream through to
-  // learn the size; attachments are at most 10 MiB. Ask Core for ranges if
-  // larger workspace files come this way often.
   const { bytes, sizeBytes } = await rangeOf(
     response.body,
     params.offset,
@@ -863,17 +785,13 @@ async function readDownload(
   };
 }
 
-/** Deletes upload objects older than the upload lifetime; answers how many. */
 export async function sweepWebCoreArtifactUploads(
   limit: number,
 ): Promise<number> {
   const cutoff = Date.now() - ARTIFACT_UPLOAD_TTL_MS;
-  // shortcut: lists every upload object each run; uploads live an hour, so
-  // the prefix stays small. Upgrade to a bucket lifecycle rule if it grows.
   const expired = (await listPrivateObjects(ROOT))
     .filter(({ createdAt }) => createdAt.getTime() <= cutoff)
     .slice(0, limit);
-  // Only the generation listed: an upload reopened since keeps its objects.
   for (const { name, generation } of expired)
     await deletePrivateObject(name, generation);
   return expired.length;
@@ -888,7 +806,6 @@ export const WEB_CORE_ARTIFACT_UPLOAD_OPERATIONS: Readonly<
   'worker.artifact.upload.open': defineWebCoreOperation(
     'worker.artifact.upload.open',
     DEFS['worker.artifact.upload.open'],
-    // Keyed: an outage replays by its key.
     ({ session, params }) =>
       refusingStoreFailure(open(session, params), 'same_idempotency_key'),
     available,

@@ -29,7 +29,6 @@ import { prisma } from '@/lib/prisma';
 import { projectUserOrganizationContext } from '@/lib/account/user-organization-context';
 
 export { validateLoopbackRedirectUri } from '@/lib/desktop-loopback-redirect';
-// Re-exported so existing importers of `@/lib/desktop-oauth-service` keep working.
 export { DesktopOAuthServiceError } from '@/lib/desktop-oauth-error';
 
 export const DESKTOP_OAUTH_CODE_TTL_MS = 10 * 60 * 1000;
@@ -49,14 +48,6 @@ export interface DesktopOAuthAuthorizeInput {
   clientHostname?: string | null;
   createdIp: string | null;
   userAgent: string | null;
-  /**
-   * Raw guest-link ticket presented by a guest→real sign-in. Consumed here
-   * INSIDE the authorization transaction — after all request validation and
-   * atomically with the OAuth code row — so a validation failure never burns
-   * the single-use ticket, and the resolved guest is persisted on the code for
-   * merge at token exchange. A missing/invalid/expired ticket resolves to null
-   * and sign-in proceeds with no merge (fail open).
-   */
   guestLinkTicket?: string | null;
 }
 
@@ -70,7 +61,6 @@ export interface DesktopOAuthTokenInput {
   clientVersion?: string | null;
   clientHostname?: string | null;
   correlationId?: string | null;
-  /** Receives the server-stored state hash once the authorization row loads. */
   onCorrelationIdResolved?: (
     correlationId: string,
     correlationIdMismatch: boolean,
@@ -78,47 +68,16 @@ export interface DesktopOAuthTokenInput {
   createdIp: string | null;
 }
 
-/**
- * Response body for `POST /api/v1/[brandNamespace]/desktop-auth/token`.
- *
- * The shape is a locked transport contract shared by the web backend (producer)
- * and the desktop main process (consumer). The service logic that constructs
- * this response is owned by the Backend plan; only the shape is declared here.
- *
- * The raw `token` crosses the wire exactly once, in this response — it is never
- * persisted in plaintext, logged, or echoed in any other cross-boundary shape.
- * The `account`, `capabilities`, `organizations`, and `teams` fields mirror the
- * existing `/api/v1/[brandNamespace]/account` response so the desktop client can
- * reuse the same account-state construction.
- */
 export interface DesktopOAuthTokenResponse {
-  /** Raw `csk_...` token. Returned ONCE in this response and never stored. */
   token: string;
   userApiKey: UserApiKeyListItem;
   account: CanopyServerAccountInfo;
   capabilities: readonly string[];
   organizations: CanopyOrganizationSummary[];
   teams: CanopyTeamSummary[];
-  /**
-   * Per-org billing state (CAN-2311), spread in from the shared account
-   * response. Declared here because the desktop parses it straight off this
-   * response at sign-in (`canopy-cloud/oauth-login.ts`), so it is part of this
-   * contract in fact and should be part of it on paper. Omitted when the user
-   * belongs to no organization.
-   */
   orgBillingStates?: CanopyOrgBillingState[];
-  /**
-   * Organization-memory eligibility, spread in from the shared account
-   * response. See `CanopyAccountResponse`; the single-org field is deprecated.
-   */
   memorySearchOrganizationExternalId?: string;
   memorySearchOrganizationExternalIds?: string[];
-  /**
-   * Present only when the sign-in carried a guest-link ticket. `true` when the
-   * guest's data was merged onto this user; `false` when a merge was requested
-   * but failed (fail-open — the key is still valid and the desktop can surface a
-   * "previous guest data not merged" notice).
-   */
   guestDataMerged?: boolean;
 }
 
@@ -213,8 +172,6 @@ function buildApiUserFromOAuthCode(
   return {
     apiKeyId,
     apiKeySource: 'OAUTH_DESKTOP',
-    // A desktop OAuth code is only ever issued to a signed-in real user; the
-    // guest half of that flow is the separate `guestUserId` merge above.
     isAnonymous: false,
     id: row.user.id,
     externalId: row.user.externalId,
@@ -228,14 +185,6 @@ function buildApiUserFromOAuthCode(
   };
 }
 
-/**
- * The redirect URI recorded on codes minted without a browser redirect: an
- * in-app email-password sign-in or second-factor verification (CAN-10018).
- * Such a code is returned in a direct HTTPS response to the desktop that holds
- * its PKCE verifier, so there is no callback to bind. The exchange still
- * requires an exact match, so a direct code can never be redeemed as a
- * loopback code or the reverse. Old desktops never send it.
- */
 export const DESKTOP_DIRECT_REDIRECT_URI = 'urn:x-desktop-auth:direct';
 
 function isAcceptedTokenRedirectUri(uri: string): boolean {
@@ -246,7 +195,6 @@ function isAcceptedTokenRedirectUri(uri: string): boolean {
 
 export interface DesktopOAuthCodeIssueInput {
   userId: number;
-  /** The desktop's raw loopback `state`, only hashed into a correlation id. */
   state: string;
   codeChallenge: string;
   redirectUri: string;
@@ -259,12 +207,6 @@ export interface DesktopOAuthCodeIssueInput {
   guestUserId: number | null;
 }
 
-/**
- * Writes one desktop authorization code row in the caller's transaction and
- * returns the raw code. Every issuer (the legacy consent page and the in-app
- * flows) validates its own inputs first; this only re-checks the invariants
- * the token exchange depends on.
- */
 export async function issueDesktopOAuthCode(
   tx: Prisma.TransactionClient,
   input: DesktopOAuthCodeIssueInput,
@@ -340,10 +282,6 @@ export async function createDesktopOAuthAuthorization(
     256,
   );
 
-  // Consume the guest-link ticket and create the code atomically: all throwing
-  // validation above has already passed, so the single-use ticket is only ever
-  // burned when the code row is actually written. If the create fails the
-  // transaction rolls back and the ticket stays available for a retry.
   const { code, guestTicketRejected } = await prisma.$transaction(
     async (tx) => {
       const guestUserId = input.guestLinkTicket
@@ -501,9 +439,7 @@ export async function exchangeDesktopOAuthCode(
   if (correlationId) {
     try {
       input.onCorrelationIdResolved?.(correlationId, correlationIdMismatch);
-    } catch {
-      // Correlation plumbing is diagnostic-only and must not block exchange.
-    }
+    } catch {}
   }
   const correlationIdTrust = correlationId ? 'server_verified' : undefined;
   if (row.consumedAt) {
@@ -595,8 +531,6 @@ export async function exchangeDesktopOAuthCode(
 
       let merged = false;
       if (withMerge && guestUserId !== null && guestUserId !== undefined) {
-        // Merge in the SAME transaction that mints the key so the returned
-        // payload already reflects merged ownership.
         await mergeGuestIntoUser(guestUserId, row.userId, tx);
         merged = true;
       }
@@ -609,13 +543,9 @@ export async function exchangeDesktopOAuthCode(
     try {
       result = await runExchangeTransaction(true);
     } catch (error) {
-      // A genuine auth failure (invalid/consumed code, etc.) must propagate.
       if (error instanceof DesktopOAuthServiceError) {
         throw error;
       }
-      // Fail open: a merge error must not block sign-in. Retry mint-only in a
-      // fresh transaction (the failed one rolled back, so the code is unconsumed)
-      // and signal that the guest data was not merged.
       logger.error(
         'Guest merge failed during token exchange; signing in without merge',
         {

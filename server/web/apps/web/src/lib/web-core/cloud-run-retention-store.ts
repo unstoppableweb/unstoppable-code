@@ -1,16 +1,3 @@
-// ---------------------------------------------------------------------------
-// The retention sweep's store (CAN-6870, plan CP-53): reads one cloud run
-// under the locks its writers take, in their order, and makes the sweep's
-// writes in that transaction. See `cloud-run-retention.ts` for the rules.
-//
-// Lock order: the run's delegation rows (`FOR UPDATE`, as `withLeaseFence`,
-// grants and renewals take them), then its operation row, then its
-// supervision row. Every run record writer takes a delegation row before the
-// operation row, or the operation row alone, and the supervisor's claim and
-// saves take only the supervision row, so the sweep waits for a writer in
-// flight and never deadlocks with one.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { z } from 'zod';
 import { Prisma } from '../../../generated/client';
@@ -37,7 +24,6 @@ const uuid = z.string().uuid();
 const TERMINAL = Prisma.sql`('COMPLETED'::"WebCoreOperationStatus",
   'FAILED'::"WebCoreOperationStatus", 'CANCELLED'::"WebCoreOperationStatus")`;
 
-/** A supervision that holds no incarnation, by its columns. */
 const IDLE_SUPERVISION = Prisma.sql`(s."phase" = 'ENDED'::"WebCoreRunSupervisionPhase"
   OR (s."phase" = 'PAUSED'::"WebCoreRunSupervisionPhase"
       AND s."incarnation_id" IS NULL))`;
@@ -78,10 +64,7 @@ export const PRISMA_CLOUD_RUN_RETENTION_STORE: CloudRunRetentionStore = {
   async candidates({ now, orphanLeaseGraceMs, limit, exclude }) {
     const unrenewedSince = new Date(now.getTime() - orphanLeaseGraceMs);
     const left = exclude.filter((id) => uuid.safeParse(id).success);
-    // Runs whose cleanup failed a moment ago, so the ones behind them go on.
     const included = Prisma.sql`NOT (o."external_id" = ANY(${left}::uuid[]))`;
-    // Each kind of due work is bounded on its own, so one kind that keeps
-    // finding runs not fenced yet never starves the others.
     const rows: unknown = await prisma.$queryRaw(Prisma.sql`
       SELECT "id" FROM (
         (SELECT o."external_id"::text AS "id"
@@ -162,7 +145,6 @@ export const PRISMA_CLOUD_RUN_RETENTION_STORE: CloudRunRetentionStore = {
         select: { id: true, externalId: true },
       });
       if (run === null) return null;
-      // 1. The delegations, as every executor write takes them.
       const delegations = DelegationRowsSchema.parse(
         await tx.$queryRaw(Prisma.sql`
           SELECT "id", "external_id"::text AS "external_id"
@@ -172,7 +154,6 @@ export const PRISMA_CLOUD_RUN_RETENTION_STORE: CloudRunRetentionStore = {
           FOR UPDATE
         `),
       );
-      // 2. The operation.
       const operation = OperationRowsSchema.parse(
         await tx.$queryRaw(Prisma.sql`
           SELECT "status"::text AS "status", "retain_until"
@@ -181,7 +162,6 @@ export const PRISMA_CLOUD_RUN_RETENTION_STORE: CloudRunRetentionStore = {
         `),
       )[0];
       if (operation === undefined) return null;
-      // 3. The supervision, as the supervisor's claim and saves take it.
       const supervisionRow = SupervisionRowsSchema.parse(
         await tx.$queryRaw(Prisma.sql`
           SELECT "id", "phase"::text AS "phase", "incarnation_id",
@@ -192,7 +172,6 @@ export const PRISMA_CLOUD_RUN_RETENTION_STORE: CloudRunRetentionStore = {
           FOR UPDATE
         `),
       )[0];
-      // Its child runs' delegations, whose objects go with it (CAN-6868).
       const childDelegations = DelegationRowsSchema.parse(
         await tx.$queryRaw(Prisma.sql`
           SELECT d."id", d."external_id"::text AS "external_id"
@@ -270,7 +249,6 @@ export const PRISMA_CLOUD_RUN_RETENTION_STORE: CloudRunRetentionStore = {
           const ids = keys.filter((key) =>
             leases.some((lease) => lease.id === key),
           );
-          // An orphaned epoch ends as expired: no one renewed it.
           await tx.webCoreRunnerCredential.updateMany({
             where: { leaseId: { in: ids }, revokedAt: null },
             data: { revokedAt: at, revokeReason: 'EXPIRED', updatedAt: at },
@@ -310,9 +288,6 @@ export const PRISMA_CLOUD_RUN_RETENTION_STORE: CloudRunRetentionStore = {
           });
         },
         async deleteRun() {
-          // Model routes and host waits name the run without a key that
-          // cascades; a wait's saved answer holds the reply text. A child
-          // run's routes name the child (CAN-6868), so its tree's go too.
           const tree = await tx.webCoreOperation.findMany({
             where: { rootExternalId: run.externalId },
             select: { externalId: true },
@@ -327,8 +302,6 @@ export const PRISMA_CLOUD_RUN_RETENTION_STORE: CloudRunRetentionStore = {
           await tx.webCoreCloudRunHostWait.deleteMany({
             where: { operationId: run.externalId },
           });
-          // A same-target child's recorded capabilities (CAN-6868) are
-          // kept by run until the run goes, for its tree's runs too.
           await tx.webCoreIdempotencyRecord.deleteMany({
             where: {
               operation: CLOUD_RUN_CHILD_CAPABILITIES_OPERATION.name,
@@ -339,8 +312,6 @@ export const PRISMA_CLOUD_RUN_RETENTION_STORE: CloudRunRetentionStore = {
               },
             },
           });
-          // Its delegations, epochs, credentials, events, artifacts,
-          // checkpoints, admission and supervision cascade.
           await tx.webCoreOperation.delete({ where: { id: run.id } });
         },
       };

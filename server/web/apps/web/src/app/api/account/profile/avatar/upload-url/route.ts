@@ -57,9 +57,6 @@ export const POST = accountRoute(
         size,
       }));
     } catch (error) {
-      // Misconfigured credentials / missing bucket is a server-side failure, so
-      // surface it as the contract JSON error with a 5xx status (matching the
-      // commit route) rather than a 400 that would imply bad client input.
       logger.error('createSignedUploadUrl failed', { error });
       return jsonError(500, AVATAR_UPLOAD_ERROR);
     }

@@ -1,15 +1,3 @@
-// ---------------------------------------------------------------------------
-// The organization Settings Project defaults page's compatibility route
-// (CAN-6237): GET and PUT `/api/v1/settings/organization/[orgId]/project-defaults`.
-//
-// The browser does not reach the web core connection from Settings yet
-// (CAN-4094), so the page reads and saves here, over the same service, store
-// and keyed idempotency as `core.catalog.organizationDefaults.get` /
-// `.update`. Desktop main calls those operations directly. The service owns
-// permissions and the revision compare-and-set; this only maps its refusals
-// to the settings error contract.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { requireBrandForRequest } from '@/lib/brand';
 import { z } from 'zod';
@@ -17,6 +5,7 @@ import {
   CAPABILITY_SETUP_ITEM_LIMIT,
   CapabilitySetupConnectorRefSchema,
   CapabilitySetupItemRefSchema,
+  IssueTrackerConnectionSchema,
   StoredOrganizationRecommendedConnectorsSchema,
   StoredOrganizationSuggestedBotsSchema,
 } from '@canopy/protocol/canopy-core';
@@ -44,19 +33,17 @@ const UPDATE = 'core.catalog.organizationDefaults.update';
 const updateSchema = z.strictObject({
   expectedRevision: z.number().int().min(0),
   items: z.array(CapabilitySetupItemRefSchema).max(CAPABILITY_SETUP_ITEM_LIMIT),
-  /** The default connections (CAN-6246); absent leaves them unchanged. */
   connectors: z
     .array(CapabilitySetupConnectorRefSchema)
     .max(CAPABILITY_SETUP_ITEM_LIMIT)
     .optional(),
   recommendedConnectors:
     StoredOrganizationRecommendedConnectorsSchema.optional(),
-  /** The Bots suggested to every member (CAN-9817); absent keeps them. */
   suggestedBots: StoredOrganizationSuggestedBotsSchema.optional(),
+  issueTracker: IssueTrackerConnectionSchema.nullable().optional(),
   idempotencyKey: z.string().min(1).max(512),
 });
 
-/** GET reads the defaults and candidates; PUT replaces the defaults. */
 export async function handleProjectDefaults(
   request: Request,
   organizationId: string,
@@ -86,8 +73,6 @@ export async function handleProjectDefaults(
     if (!parsed.success) return jsonError(400, 'Invalid project defaults');
     const { idempotencyKey, ...input } = parsed.data;
     const params = { organizationId, ...input };
-    // The key stores a receipt without Bot details (CAN-9817); the answer
-    // describes the suggested Bots from a live read.
     const receipt = await keyedCapabilitySetupWrite(
       principalId,
       { name: UPDATE, result: OrganizationDefaultsUpdateReceiptSchema },

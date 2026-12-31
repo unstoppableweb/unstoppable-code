@@ -41,18 +41,12 @@ import {
 import { CreditsNotice } from '../credits/CreditsNotice';
 import { useReadAloudTurnState, useVoiceFeatures } from './use-voice-features';
 
-/** What Preview reads, under its own read aloud key. */
 const PREVIEW_KEY = 'voice-settings-preview';
 const PREVIEW_TEXT = 'Hi! This is how replies sound when you read them aloud.';
 
-/** Speaking speeds Settings offers. */
 const SPEEDS = ['0.75', '1', '1.25', '1.5', '2'] as const;
 type SpeedValue = (typeof SPEEDS)[number];
 
-/**
- * The step that shows `speed`: its nearest step, so a speed saved from the
- * paid voice's steps (1.2×) does not read as 1× on the Standard voice.
- */
 function speedValue(speed: number): SpeedValue {
   let best: SpeedValue = '1';
   if (!Number.isFinite(speed)) return best;
@@ -63,11 +57,9 @@ function speedValue(speed: number): SpeedValue {
   return best;
 }
 
-/** The free voice's value in the voice model picker. */
 const LOCAL_SPEECH_MODEL = 'local';
 type SpeechModelValue = typeof LOCAL_SPEECH_MODEL | CloudSpeechModelId;
 
-/** The voice model picker's choices: the free voice, then the paid ones. */
 const SPEECH_MODEL_OPTIONS: readonly SettingsSelectItem<SpeechModelValue>[] = [
   { value: LOCAL_SPEECH_MODEL, label: 'Standard', description: 'Free' },
   ...CLOUD_SPEECH_MODELS.map((model) => ({
@@ -77,16 +69,10 @@ const SPEECH_MODEL_OPTIONS: readonly SettingsSelectItem<SpeechModelValue>[] = [
   })),
 ];
 
-/** A speed step's label: `1.2×`. */
 function speedLabel(speed: number): string {
   return `${speed}×`;
 }
 
-/**
- * Whether the paid voice can speak now. False while the first answer is
- * still coming, and on hosts without it, so the tab never offers a voice
- * that would not speak. Read again when the host says it may have changed.
- */
 function useCloudSpeechAvailable(voice: VoiceFeaturesClient): boolean {
   const cloud = voice.cloudSpeech;
   const [available, setAvailable] = useState(false);
@@ -98,8 +84,6 @@ function useCloudSpeechAvailable(voice: VoiceFeaturesClient): boolean {
     let cancelled = false;
     let latest = 0;
     const read = (): void => {
-      // Only the newest read answers: one started before an account change
-      // may settle after it, for the account that left.
       const mine = (latest += 1);
       const apply = (next: boolean): void => {
         if (!cancelled && mine === latest) setAvailable(next);
@@ -110,7 +94,6 @@ function useCloudSpeechAvailable(voice: VoiceFeaturesClient): boolean {
       );
     };
     read();
-    // A change may be a sign-in change: offer no paid voice until it answers.
     const unsubscribe = cloud.subscribe(() => {
       setAvailable(false);
       read();
@@ -123,11 +106,6 @@ function useCloudSpeechAvailable(voice: VoiceFeaturesClient): boolean {
   return cloud ? available : false;
 }
 
-/**
- * The paid voice's funding while `active` (a paid voice speaks), or null.
- * Nothing reads the balance while the free voice is chosen; choosing it
- * drops the last answer at once.
- */
 function useCloudSpeechFunding(
   voice: VoiceFeaturesClient,
   active: boolean,
@@ -158,7 +136,6 @@ function useCloudSpeechFunding(
   return active ? funding : null;
 }
 
-/** A download size as the recognition model's row says it: `106 MB`. */
 function formatSize(bytes: number): string {
   const megabytes = bytes / 1_000_000;
   return megabytes >= 10
@@ -166,7 +143,6 @@ function formatSize(bytes: number): string {
     : `${megabytes.toFixed(1)} MB`;
 }
 
-/** How often the model's status is read while it downloads. */
 const DOWNLOAD_POLL_MS = 500;
 
 function percentOf(status: VoiceModelStatus): number {
@@ -178,10 +154,6 @@ function percentOf(status: VoiceModelStatus): number {
   );
 }
 
-/**
- * The voices' status, read on mount and again every half second while they
- * download or are checked, and after each action.
- */
 function useVoiceModelStatus(voice: VoiceFeaturesClient): {
   readonly status: VoiceModelStatus | null;
   readonly busy: boolean;
@@ -239,7 +211,6 @@ function useVoiceModelStatus(voice: VoiceFeaturesClient): {
   return { status, busy, error, act };
 }
 
-/** The voices' row: status, download progress, Download, Cancel, Remove. */
 function VoiceModelRow({
   voice,
 }: {
@@ -351,12 +322,6 @@ function VoiceModelRow({
   );
 }
 
-/**
- * The voice and speed. A change shows and saves at once; when its save
- * fails, the controls go back to what is stored and `saveFailed` is set
- * until the next change. `whenSaved` resolves once every change so far
- * settled: true when none of them failed meanwhile.
- */
 function useSavedVoicePreferences(voice: VoiceFeaturesClient): {
   readonly preferences: VoicePreferences | null;
   readonly saveFailed: boolean;
@@ -368,7 +333,6 @@ function useSavedVoicePreferences(voice: VoiceFeaturesClient): {
   const saves = useRef<Promise<void>>(Promise.resolve());
   const changes = useRef(0);
   const failures = useRef(0);
-  /** A save failed while a later change was still saving. */
   const stale = useRef(false);
 
   useEffect(() => {
@@ -389,7 +353,6 @@ function useSavedVoicePreferences(voice: VoiceFeaturesClient): {
         current ? { ...current, ...patch } : current,
       );
       setSaveFailed(false);
-      /** Shows what is stored, once the last change settled. */
       const showStored = async (): Promise<void> => {
         if (change !== changes.current) return;
         stale.current = false;
@@ -421,16 +384,6 @@ function useSavedVoicePreferences(voice: VoiceFeaturesClient): {
   return { preferences, saveFailed, save, whenSaved };
 }
 
-/**
- * The voice model (only while the paid voice can speak), the voice picker
- * with Preview, and the speaking speed. A change saves at once, and Preview
- * waits for it: main reads the voice when a session starts, so Preview plays
- * what the next read aloud will (a billed read with the paid voice).
- *
- * The voice and speed rows follow the voice that speaks now: with the paid
- * voice unavailable they show the free voice's choices, whatever is saved,
- * and the saved choice comes back once it is available again.
- */
 function SpeakingVoiceRows({
   voice,
   cloudModel,
@@ -441,7 +394,6 @@ function SpeakingVoiceRows({
   whenSaved,
 }: {
   readonly voice: VoiceFeaturesClient;
-  /** The paid model that speaks now, or null for the free voice. */
   readonly cloudModel: CloudSpeechModel | null;
   readonly available: boolean;
   readonly preferences: VoicePreferences | null;
@@ -470,7 +422,6 @@ function SpeakingVoiceRows({
       voice.readAloud.toggle(PREVIEW_KEY, PREVIEW_TEXT);
       return;
     }
-    // A failed save shows its message instead of playing the old voice.
     void whenSaved().then((saved) => {
       if (saved) voice.readAloud.toggle(PREVIEW_KEY, PREVIEW_TEXT);
     });
@@ -478,8 +429,6 @@ function SpeakingVoiceRows({
 
   const voices = cloudModel ? cloudModel.voices : localVoices;
   const savedVoice = cloudModel ? preferences?.cloudVoice : preferences?.voice;
-  // Main speaks with the default voice when the saved one isn't offered (a
-  // local voice not installed, a cloud voice no longer listed); show it.
   const shownVoice =
     preferences === null
       ? null
@@ -491,8 +440,6 @@ function SpeakingVoiceRows({
   const speeds: readonly string[] = cloudModel
     ? cloudModel.speeds.map(String)
     : SPEEDS;
-  // Each voice model shows the stored speed as its nearest step, and keeps
-  // the stored speed until the person picks a step.
   const shownSpeed =
     preferences === null
       ? null
@@ -588,11 +535,6 @@ function SpeakingVoiceRows({
   );
 }
 
-/**
- * Under the Speaking voice group while a paid voice speaks and a conclusive
- * read says no wallet that could pay has credits. Speech then uses the free
- * voice, so the notice says so and offers the purchase.
- */
 function CloudSpeechCreditsNotice(): JSX.Element {
   return (
     <CreditsNotice
@@ -608,11 +550,6 @@ function CloudSpeechCreditsNotice(): JSX.Element {
   );
 }
 
-/**
- * The Speaking voice section: one voice for read aloud, voice mode and
- * calls. The paid model applies only while it can speak; the credits notice
- * shows only while it does.
- */
 function SpeakingVoiceSection({
   voice,
 }: {
@@ -647,16 +584,10 @@ function SpeakingVoiceSection({
   );
 }
 
-/** The Default choice's value in Settings' voice mode pickers. */
 const DEFAULT_CHOICE = 'default';
 
 type UnavailableAgentModel = NonNullable<VoiceAgentModelChoices['unavailable']>;
 
-/**
- * The voice agent model picker's items (CAN-8635): a saved model the host
- * no longer offers, shown as unavailable as Settings, Models shows one,
- * then the Small tasks model and the host's models by provider.
- */
 function agentModelItems(
   choices: VoiceAgentModelChoices | null,
   unavailable: UnavailableAgentModel | null,
@@ -665,7 +596,6 @@ function agentModelItems(
     ...(unavailable
       ? [{ value: unavailable.id, label: `${unavailable.label} (unavailable)` }]
       : []),
-    // The same name Settings gives the model this follows.
     { value: DEFAULT_CHOICE, label: 'Small tasks' },
     ...(choices?.groups ?? []).map((group) => ({
       label: group.label,
@@ -674,11 +604,6 @@ function agentModelItems(
   ];
 }
 
-/**
- * Under the voice agent model row while its saved model can't run. Voice
- * mode never answers with another model in its place, so the warning says
- * it can't answer, and Choose a model opens the picker.
- */
 function UnavailableAgentModelNotice({
   model,
   onChooseModel,
@@ -708,11 +633,6 @@ function UnavailableAgentModelNotice({
   );
 }
 
-/**
- * Voice mode's settings (CAN-8468): the voice agent's model (the quick-tasks
- * model unless the person picks another), whether it asks before handing
- * work off, and the microphone it listens with. A change saves at once.
- */
 function VoiceModeRows({
   voice,
 }: {
@@ -726,7 +646,6 @@ function VoiceModeRows({
   const modelPickerRef = useRef<HTMLButtonElement>(null);
   const savedModel = preferences?.agentModel ?? null;
 
-  // Read again for each saved model: the host says whether it still offers it.
   useEffect(() => {
     let cancelled = false;
     void voice.agentModels(savedModel).then((next) => {
@@ -757,8 +676,6 @@ function VoiceModeRows({
     setPreferences((current) => (current ? { ...current, ...patch } : current));
     void voice.preferences.set(patch);
   };
-  // Only the answer for the model saved now: a reply for the one before
-  // may still be showing.
   const unavailable =
     models?.unavailable && models.unavailable.id === savedModel
       ? models.unavailable
@@ -770,7 +687,7 @@ function VoiceModeRows({
         label="Voice agent model"
         htmlFor="settings-voice-agent-model"
         dataTestId="voice-agent-model-row"
-        description="Answers you in voice mode and reads the chat's recent messages to do it. Real work goes to the chat's own agent."
+        description="Answers you in voice mode and reads the chat's recent messages to do it. Real work goes to the chat's own agent. An account pinned to a chat pays for its spoken replies only if this model is from the same provider."
         control={
           <SettingsSelect
             ref={modelPickerRef}
@@ -848,17 +765,9 @@ function VoiceModeRows({
   );
 }
 
-/**
- * The Voice settings tab's shared sections (CAN-8467, CAN-8468, CAN-9879):
- * the speaking voice (its model, voice and speed), voice mode's settings,
- * then the speech models voice features download. Renders nothing
- * where voice features are unavailable or off. Hosts add their own rows
- * after these (desktop's Dictation).
- */
 export function VoiceSettingsSections({
   modelRows,
 }: {
-  /** Host rows after the voices' row, such as another speech model's. */
   readonly modelRows?: ReactNode;
 } = {}): JSX.Element | null {
   const voice = useVoiceFeatures();

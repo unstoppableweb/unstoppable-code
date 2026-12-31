@@ -1,15 +1,3 @@
-/**
- * Wire contract for install subscriptions on shared items.
- *
- * Desktop registers the shared items a signed-in user installs (and later
- * uninstalls) so web can email them when the owner publishes an update. The
- * email worker is framework-free and keeps its own copy of the kind enum,
- * pinned to {@link SHARED_ITEM_KINDS} by a test.
- *
- * Every parser here is strict: a missing, extra or wrong-typed field returns
- * `null`.
- */
-
 export const SHARED_ITEM_KINDS = [
   'skill',
   'pipeline',
@@ -21,19 +9,12 @@ export const SHARED_ITEM_KINDS = [
 
 export type SharedItemKind = (typeof SHARED_ITEM_KINDS)[number];
 
-/**
- * `shared` items are reached through a team or organization share and are
- * addressed by the item's `externalId`. `public` items are reached through a
- * public share link.
- */
 export const SHARED_ITEM_SOURCE_KINDS = ['shared', 'public'] as const;
 
 export type SharedItemSourceKind = (typeof SHARED_ITEM_SOURCE_KINDS)[number];
 
-/** Upper bound on upserts plus removals in one batch request. */
 export const MAX_SHARED_ITEM_BATCH_SIZE = 200;
 
-/** Matches the `shared_item_installs.source_key` column width. */
 export const MAX_SHARED_ITEM_SOURCE_KEY_LENGTH = 128;
 
 const MAX_REMOTE_ID_LENGTH = 256;
@@ -44,15 +25,10 @@ export interface SharedItemInstallRemoval {
   kind: SharedItemKind;
   remoteId: string;
   sourceKind: SharedItemSourceKind;
-  /** `desktop:<clientDeviceId>` or `cloud:<cloudWorkspaceExternalId>`. */
   sourceKey: string;
 }
 
 export interface SharedItemInstallUpsert extends SharedItemInstallRemoval {
-  /**
-   * The content hash the installer holds, or `null` when it is unknown (a
-   * backfilled install). The server records the live hash for `null`.
-   */
   contentHash: string | null;
 }
 
@@ -75,16 +51,11 @@ export type SharedItemSubscriptionItemResult =
   | { ok: true }
   | { ok: false; code: SharedItemSubscriptionErrorCode };
 
-/** Results in the same order as the request's `upserts` and `removals`. */
 export interface SharedItemSubscriptionBatchResult {
   upserts: SharedItemSubscriptionItemResult[];
   removals: SharedItemSubscriptionItemResult[];
 }
 
-/**
- * Per-item codes that will never succeed on retry. Desktop marks these synced
- * instead of re-sending them. `error` is transient.
- */
 export function isPermanentSharedItemSubscriptionError(
   code: SharedItemSubscriptionErrorCode,
 ): boolean {
@@ -177,11 +148,6 @@ export function parseSharedItemInstallUpsert(
   return { ...removal, contentHash };
 }
 
-/**
- * Parse a batch body. Returns `null` for any malformed entry. Size is not
- * checked here so the route can answer an oversize batch distinctly; use
- * {@link isSharedItemSubscriptionBatchOversize}.
- */
 export function parseSharedItemSubscriptionBatch(
   value: unknown,
 ): SharedItemSubscriptionBatch | null {
@@ -248,7 +214,6 @@ export function parseSharedItemSubscriptionBatchResult(
   return { upserts: parsedUpserts, removals: parsedRemovals };
 }
 
-/** The desktop ledger key for one installed item. */
 export function sharedItemSubscriptionKey(item: {
   kind: SharedItemKind;
   sourceKind: SharedItemSourceKind;

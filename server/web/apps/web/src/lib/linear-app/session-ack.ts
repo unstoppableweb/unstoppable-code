@@ -1,18 +1,3 @@
-// ---------------------------------------------------------------------------
-// The agent session ack (CAN-10231). Assigning, delegating or @mentioning the
-// "Unstoppable" app in Linear opens an agent session; Linear shows the app as
-// unresponsive unless it posts an activity within 10 seconds. The Linear
-// receiver (CAN-10229) calls `acknowledgeLinearAgentSession` with each
-// verified `AgentSessionEvent`, after it answers Linear, and this posts one
-// fixed `thought` with the workspace's app token. Session events are never
-// forwarded as trigger events: the Issue and Comment webhooks carry those.
-// https://linear.app/developers/agent-interaction
-//
-// One ack per session, across retries, processes and restarts: the activity
-// id is derived from the session id, so a repeat names the same activity.
-// Logs carry ids and the outcome only, never the token or the event's text.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
@@ -25,38 +10,22 @@ import type { LinearFetch } from './oauth';
 
 const log = loggerFor('linear-app/session-ack');
 
-/**
- * Shown in Linear under the app's name. Fixed and true for every session: the
- * cloud only relays, and only a member who set up a Linear trigger has a Bot
- * that acts on it.
- */
 export const LINEAR_SESSION_ACK_THOUGHT =
   'Received. A Bot with a Linear trigger picks this up on its owner’s computer.';
 
-/**
- * Our whole budget from the receiver getting the event, inside Linear's 10
- * seconds from the session's start.
- */
 export const LINEAR_SESSION_ACK_DEADLINE_MS = 8_000;
 
-/** A second send only while at least this much of the budget is left. */
 const RETRY_MIN_REMAINING_MS = 1_500;
 
 export type LinearSessionAckOutcome =
-  /** Linear accepted the thought. */
   | 'acked'
-  /** Not a new session of this app: another action, app or shape. */
   | 'ignored'
-  /** No enabled install in that workspace, or the app is not configured. */
   | 'not_installed'
-  /** Linear refused it or could not be reached, and no posted ack was found. */
   | 'failed'
-  /** The budget ran out; a send still in flight may yet land. */
   | 'timed_out';
 
 const linearId = z.string().refine(isLinearId);
 
-/** Only the fields the ack reads; everything else in the payload is ignored. */
 const createdSessionEvent = z.object({
   type: z.literal('AgentSessionEvent'),
   action: z.literal('created'),
@@ -66,7 +35,6 @@ const createdSessionEvent = z.object({
   agentSession: z.object({ id: linearId }),
 });
 
-/** A UUID v4-shaped id that is the same for every ack of one session. */
 export function linearSessionAckActivityId(agentSessionId: string): string {
   const bytes = createHash('sha256')
     .update(['linear-session-ack', agentSessionId].join(AAD_FIELD_SEPARATOR))
@@ -116,11 +84,6 @@ async function sendThought(
     : 'refused';
 }
 
-/**
- * Whether this session's ack is already in Linear. A repeat of an ack that
- * landed (a lost answer, Linear's retry, another process) is refused as a
- * duplicate id; reading the id back tells that apart from a real refusal.
- */
 async function ackIsPosted(
   fetchImpl: LinearFetch,
   accessToken: string,
@@ -144,7 +107,6 @@ async function ackIsPosted(
 
 interface AckResult {
   readonly outcome: LinearSessionAckOutcome;
-  /** A fixed code for the log line; never text from Linear. */
   readonly reason?: string;
 }
 
@@ -172,7 +134,6 @@ async function acknowledge(
   const sessionId = event.agentSession.id;
   const left = (): number => Math.max(deadline - Date.now(), 1);
   let sent = await sendThought(fetchImpl, token.accessToken, sessionId, left());
-  // The same activity id makes a second send safe if the first landed.
   if (sent === 'unreachable' && deadline - Date.now() >= RETRY_MIN_REMAINING_MS)
     sent = await sendThought(fetchImpl, token.accessToken, sessionId, left());
   if (sent === 'acked') return { outcome: 'acked' };
@@ -185,18 +146,10 @@ async function acknowledge(
 }
 
 export interface LinearSessionAckOptions extends GetLinearAppTokenOptions {
-  /** When the receiver got Linear's request; the budget counts from it. */
   readonly receivedAt?: Date;
   readonly deadlineMs?: number;
 }
 
-/**
- * Posts the fixed ack for a verified `AgentSessionEvent` webhook body, once
- * per session, within `LINEAR_SESSION_ACK_DEADLINE_MS` of `receivedAt`. Any
- * other body is `ignored`. Never throws; the outcome is logged with ids only.
- * The receiver runs it after answering Linear (`after()` from `next/server`),
- * so the webhook's answer never waits for it.
- */
 export async function acknowledgeLinearAgentSession(
   event: unknown,
   options: LinearSessionAckOptions = {},
@@ -219,9 +172,10 @@ export async function acknowledgeLinearAgentSession(
   });
   try {
     const { outcome, reason } = await Promise.race([
-      acknowledge(parsed.data, options, deadline).catch(
-        (): AckResult => ({ outcome: 'failed', reason: 'internal' }),
-      ),
+      acknowledge(parsed.data, options, deadline).catch((): AckResult => ({
+        outcome: 'failed',
+        reason: 'internal',
+      })),
       timedOut,
     ]);
     const meta = { ...ids, outcome, reason };

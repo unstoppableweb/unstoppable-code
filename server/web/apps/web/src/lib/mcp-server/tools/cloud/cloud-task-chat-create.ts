@@ -84,7 +84,6 @@ const TOOL_NAME = 'task_chat_create';
 const NOT_FOUND_MESSAGE = 'This task could not be found.';
 const UNAVAILABLE_MESSAGE = 'The chat could not be created.';
 
-/** Settings progress is private to this route; keep the shared scope strict. */
 const createPendingProgressSchema = z.strictObject({
   operation: z.literal(TOOL_NAME),
   projectId: z.string(),
@@ -799,8 +798,6 @@ async function runManaged(
           input.prompt === undefined
             ? 'New chat'
             : (deriveChatTitle(input.prompt) ?? 'New chat'),
-        // Provision on the preflighted model, not a possibly blocked default;
-        // the receipted model step then finds it already applied.
         ...(settings.settings.modelDefinitionId === undefined
           ? {}
           : { modelDefinitionId: settings.settings.modelDefinitionId }),
@@ -899,7 +896,6 @@ async function runManaged(
       input.settings?.auto === true ||
       input.settings?.plugins !== undefined
     ) {
-      // Use the updated model and capability bundle for the opening turn.
       chat = await getOwnedChat(context.user.id, chatExternalId);
       if (chat === null) return { ok: false, error: outcomeUnknown() };
     }

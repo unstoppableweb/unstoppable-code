@@ -98,7 +98,6 @@ function currentMemberLabel(input: {
   const currentName = input.nameOverride ?? input.user.name;
   const trimmedName = currentName?.trim() ?? '';
   const label = trimmedName.length > 0 ? trimmedName : input.user.email.trim();
-  // Cut by character so a long name never splits a surrogate pair.
   return Array.from(label).slice(0, 120).join('');
 }
 
@@ -355,8 +354,6 @@ export async function removeOrganizationFromAgentConnection(input: {
   ) {
     return failure('invalid_request');
   }
-  // Only an owner may learn whether a connection includes this organization;
-  // the transaction below re-checks authority on locked rows.
   const access = await requireOrganizationOwner({
     userId: input.user.id,
     organizationId: input.organizationId,

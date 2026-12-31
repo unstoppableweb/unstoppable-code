@@ -7,10 +7,6 @@ import {
   useTerminalActivityStore,
 } from '@canopy/app-state/terminal';
 
-/**
- * The activity-store key for a web task: the cloud runtime stamps terminal
- * events with the task's workspace and worktree local ids.
- */
 export function webTerminalWorktreeKey(
   workspaceLocalId: string,
   worktreeLocalId: string,
@@ -18,17 +14,6 @@ export function webTerminalWorktreeKey(
   return `${workspaceLocalId}/${worktreeLocalId}`;
 }
 
-/**
- * Answers the shared terminal activity store's `isWorktreeSelected` with the
- * task the user can actually see (`null` while App Advisor, the archive, or
- * New Task covers it), and marks a task's terminals seen when it becomes that
- * task.
- *
- * The store asks from event handlers, so the answer is read from a ref rather
- * than a captured render value. The callback is bound to one terminal client:
- * it is installed when that client binds and removed when it is replaced,
- * disposed, or this host unmounts.
- */
 export function useWebTerminalSelectionHost(
   visibleWorktreeKey: string | null,
 ): void {

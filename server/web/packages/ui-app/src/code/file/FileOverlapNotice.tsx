@@ -44,33 +44,18 @@ import { SparkleIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { isProseFilePath } from './file-kind';
 
-/** Quotes longer than this show collapsed until expanded. */
 const COLLAPSED_QUOTE_LINES = 6;
-/** A single line longer than this also collapses (very long lines wrap). */
 const COLLAPSED_QUOTE_CHARS = 480;
 
 export interface FileOverlapNoticeProps {
   readonly session: FileViewerSession;
   readonly overlap: FileOverlapComparison;
-  /**
-   * Moves focus to the viewer (Save, else the header) when an action inside
-   * the notice removes it.
-   */
   readonly onFocusFallback: () => void;
-  /**
-   * The last explicit save request this viewer has focused. Owned by the
-   * viewer so switching presentations does not focus the notice again.
-   */
   readonly handledFocusRequestRef: RefObject<number>;
   readonly appName?: string;
-  /**
-   * Inserts a follow-up draft into the file's chat. Shown only for an
-   * attributed agent change; never sends, edits the file, or resolves.
-   */
   readonly onAskToKeepEdits?: (prompt: string) => void;
 }
 
-/** The first passage still awaiting a choice, or `null` once all are chosen. */
 export function firstUnresolvedPassage(
   overlap: FileOverlapComparison,
 ): number | null {
@@ -89,13 +74,11 @@ function quoteCollapses(text: string): boolean {
   );
 }
 
-/** `80% → 85%, 1,200 → 1,350`, with ` and N more` when some aren't shown. */
 function spanList(spans: readonly OverlapEditSpan[], more: number): string {
   const list = spans.map(formatOverlapEditSpan).join(', ');
   return more > 0 ? `${list} and ${more} more` : list;
 }
 
-/** One note line: plain copy, then file content kept out of session replay. */
 function OverlapNote({
   testId,
   lead,
@@ -120,10 +103,6 @@ function OverlapNote({
   );
 }
 
-/**
- * The user's edits when the quote cannot show them: larger edits, which are
- * not marked, and short ones when a collapsed quote may hide their marks.
- */
 function yourChangeNote(
   edits: OverlapSideEdits,
   quoteCollapsed: boolean,
@@ -159,10 +138,6 @@ function yourChangeNote(
   }
 }
 
-/**
- * What a choice drops from the other wording's edits: `Drops your change:
- * 80% → 85%`, or `May drop …` when analysis cannot confirm the loss.
- */
 function droppedNote(
   consequence: OverlapEditConsequence,
   owner: string,
@@ -188,12 +163,6 @@ function droppedNote(
   );
 }
 
-/**
- * One choice: a row whose mark and label are the control, the version's
- * full wording, and what choosing it drops. Pressing anywhere on the row
- * chooses it; only the label is in the button, so the wording and notes stay
- * readable to assistive technology.
- */
 function OverlapOption({
   side,
   label,
@@ -209,19 +178,14 @@ function OverlapOption({
   onChoose,
 }: {
   readonly side: OverlapChoice;
-  /** The choice's visible label: `Keep mine`, `Keep {App}'s`, `Keep latest`. */
   readonly label: string;
-  /** Names the wording for the expand control: `your wording`. */
   readonly wordingName: string;
   readonly text: string;
-  /** Exact segments of `text`; changed ones are marked, removed ones struck. */
   readonly segments: readonly OverlapQuoteSegment[];
-  /** Prose files quote in the body font; code keeps the monospace font. */
   readonly prose: boolean;
   readonly notes: ReactNode;
   readonly selected: boolean;
   readonly disabled: boolean;
-  /** Accessible name, with ` for passage N` when there are several. */
   readonly choiceLabel: string;
   readonly passageNumber: number;
   readonly onChoose: () => void;
@@ -229,7 +193,6 @@ function OverlapOption({
   const [expanded, setExpanded] = useState(false);
   const notesId = useId();
   const collapses = quoteCollapses(text);
-  // Display drops one final line break: the quote shows whole lines.
   const trimmed = text.endsWith('\n');
   const display = trimmed ? text.slice(0, -1) : text;
   const marked = segments.some((segment) => segment.changed);
@@ -246,7 +209,6 @@ function OverlapOption({
     ) {
       return;
     }
-    // Selecting this row's wording to copy is not a choice.
     const selection = window.getSelection();
     if (
       selection !== null &&
@@ -322,7 +284,6 @@ function OverlapOption({
   );
 }
 
-/** Quote text with each small edit marked and deleted words struck. */
 function QuoteSegments({
   segments,
   dropFinalBreak,
@@ -330,7 +291,6 @@ function QuoteSegments({
   readonly segments: readonly OverlapQuoteSegment[];
   readonly dropFinalBreak: boolean;
 }): JSX.Element {
-  // The final line break belongs to the last segment of the side's own text.
   let last = -1;
   segments.forEach((segment, index) => {
     if (segment.removed !== true) last = index;
@@ -365,7 +325,6 @@ function QuoteSegments({
   );
 }
 
-/** The notes under a choice, or `null` when none applies. */
 function optionNotes(
   first: JSX.Element | null,
   second: JSX.Element | null = null,
@@ -379,15 +338,6 @@ function optionNotes(
   );
 }
 
-/**
- * Compares each passage both the user and a newer version changed: two
- * choices per passage, **Keep mine** and **Keep {App}'s** / **Keep latest**,
- * each quoting its wording with its own edits marked and noting which of
- * the other side's edits it drops. Changes outside the passages are kept.
- * Choices apply to the buffer once every passage has one; nothing is written
- * until Save. For an attributed agent change, **Combine with AI** drafts a
- * follow-up in the file's chat.
- */
 export function FileOverlapNotice({
   session,
   overlap,
@@ -440,8 +390,6 @@ export function FileOverlapNotice({
         ? `Couldn't load the latest version. ${change.error}`
         : undefined;
 
-  // Focus the first enabled choice once per explicit save request; never for
-  // autosave, refreshes, or typing.
   const focusRequest = saveConflict?.focusRequest ?? 0;
   useEffect(() => {
     if (focusRequest <= handledFocusRequestRef.current) return;
@@ -454,8 +402,6 @@ export function FileOverlapNotice({
       ?.focus();
   }, [busy, focusRequest, handledFocusRequestRef]);
 
-  // Keep the active passage in view inside the bounded list without
-  // scrolling any ancestor.
   useLayoutEffect(() => {
     const list = listRef.current;
     if (!list || active === null) return;
@@ -467,8 +413,6 @@ export function FileOverlapNotice({
     const bottom = top + passage.offsetHeight;
     if (top < list.scrollTop) list.scrollTop = top;
     else if (bottom > list.scrollTop + list.clientHeight) {
-      // A long expanded passage cannot fit: keep its heading and first
-      // wording visible rather than jumping straight to its bottom.
       list.scrollTop = Math.min(top, bottom - list.clientHeight);
     }
   }, [active, overlap.token]);
@@ -481,8 +425,6 @@ export function FileOverlapNotice({
     ).length;
     chooseOverlapVersion(session.key, overlap.token, index, choice);
     if (!ownedFocus) return;
-    // After React commits: the next passage's choice, or the header once
-    // the final choice removes the comparison.
     setTimeout(() => {
       const notice = noticeRef.current;
       if (remaining === 0 || notice === null || !notice.isConnected) {

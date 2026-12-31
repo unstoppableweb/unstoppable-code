@@ -40,34 +40,17 @@ export interface McpServersSectionItem extends McpCardDisplayServer {
   readonly canRefresh?: boolean;
   readonly authStatusLabel: string;
   readonly canConnect: boolean;
-  /** Keep the Connect action visible but inert, e.g. while a token is missing. */
   readonly connectDisabled?: boolean;
-  /**
-   * This row's own connection attempt is in flight. Hosts that can connect
-   * several rows at once set it per row; `connectingKey` still marks a single
-   * row for hosts that connect one at a time.
-   */
   readonly connecting?: boolean;
   readonly waitingForSignIn?: boolean;
   readonly canCancelSignIn?: boolean;
-  /** This row's own disconnect is in flight; `disconnectingKey` still marks a single row. */
   readonly disconnecting?: boolean;
   readonly connectLabel?: string;
-  /**
-   * Replaces the row's Sign in or Reconnect label, e.g. **Enable** for an
-   * account server that needs no sign-in (web). It never adds an action to
-   * a row that has none.
-   */
   readonly connectActionLabel?: string;
   readonly canDisconnect?: boolean;
   readonly lastError?: string;
   readonly canToggleCanopyProxy?: boolean;
   readonly canopyProxyEnabled?: boolean;
-  /**
-   * The sign-in page of a sign-in that waits in another tab. The row reads
-   * **Waiting…** and offers **Reopen** and a cancel control in place of its
-   * Sign in or Reconnect.
-   */
   readonly signInUrl?: string;
 }
 
@@ -84,11 +67,8 @@ export interface McpServersSectionBodyProps {
   readonly proxyLogo: ReactNode;
   readonly onConnect?: (server: McpServersSectionItem) => void;
   readonly onDisconnect?: (server: McpServersSectionItem) => void;
-  /** Stops waiting on a row's {@link McpServersSectionItem.signInUrl}. */
   readonly onCancelSignIn?: (server: McpServersSectionItem) => void;
-  /** Host-owned content rendered under a row (token prompts, inline errors). */
   readonly renderRowExtra?: (server: McpServersSectionItem) => ReactNode;
-  /** Opt into the row-owned 6px footer gap; the callback then supplies no outer margin. */
   readonly rowExtraLayout?: 'footer';
   readonly onSetCanopyProxyEnabled?: (
     server: McpServersSectionItem,
@@ -102,14 +82,9 @@ export interface McpServersSectionBodyProps {
     server: McpServersSectionItem,
   ) => McpRowDestination | undefined;
   readonly emptyLabel?: string;
-  /**
-   * Opens what a load warning names (`unslop`), so the Activity card's
-   * failed rows lead somewhere to fix them. Absent, those rows are text.
-   */
   readonly onOpenLoadFailure?: (name: string) => void;
 }
 
-/** Plain servers the loading skeleton measures. */
 const SAMPLE_SERVERS: readonly McpServersSectionItem[] = [
   {
     key: 'mcp-sample-1',
@@ -219,9 +194,6 @@ export function McpServersSectionBody({
           data-testid="mcp-servers-card-list"
         >
           {servers.map((server) => {
-            // A shared connection is managed in its project's settings, not
-            // on this computer, so its row opens nothing here. It has no
-            // action either, so even a compact row keeps its source and state.
             const shared = server.source === 'shared';
             const compactRow = compact && !shared;
             const authConnectLabel = mcpAuthConnectLabel(
@@ -251,7 +223,6 @@ export function McpServersSectionBody({
             const signInUrl = server.signInUrl;
             const proxyActive = server.canopyProxyEnabled === true;
             const proxyUpdating = proxyUpdatingKey === server.key;
-            // In the card, a status earns space only when it needs the user.
             const compactStatusInk =
               server.authStatus === 'error'
                 ? 'fg-destructive'
@@ -392,7 +363,6 @@ export function McpServersSectionBody({
                               ? 'Connecting…'
                               : 'Opening login…'
                           }
-                          // A static name would hide the busy label from screen readers.
                           aria-label={
                             connectLabel === 'Log in' &&
                             !isConnecting &&
@@ -462,7 +432,6 @@ export function McpServersSectionBody({
   );
 }
 
-/** The row's "source · context" line under its name. */
 function McpRowSecondaryLine({
   server,
 }: {
@@ -476,7 +445,6 @@ function McpRowSecondaryLine({
       </p>
     );
   }
-  // A name the person gave the account or configuration, often an email.
   return (
     <p className="truncate text-2xs fg-secondary">
       <span className={REPLAY_BLOCK_CLASS} title={text}>
@@ -490,7 +458,6 @@ interface ProxyToggleProps {
   readonly active: boolean;
   readonly updating: boolean;
   readonly ariaLabel: string;
-  /** An off toggle in the card's compact rows shows on the row's hover. */
   readonly revealOnRowHover: boolean;
   readonly heading: string;
   readonly action: string;
@@ -509,7 +476,6 @@ function ProxyToggle({
   onToggle,
 }: ProxyToggleProps): JSX.Element {
   return (
-    // The row's hover shows an off toggle; one that is on always shows.
     <span
       className={`inline-flex shrink-0 ${
         revealOnRowHover && !active
@@ -523,7 +489,6 @@ function ProxyToggle({
           size="sm"
           iconOnly
           iconShape="nested"
-          // An update takes a moment; dimming it would read as a flicker.
           quietWhenDisabled
           onClick={onToggle}
           disabled={updating}
@@ -538,7 +503,6 @@ function ProxyToggle({
   );
 }
 
-/** The grouped box a row sits in, except in the compact list, which has none. */
 function BoxUnlessCompact({
   compact,
   children,

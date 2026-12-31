@@ -1,13 +1,3 @@
-// ---------------------------------------------------------------------------
-// The Slack reply job (CAN-7607 → CAN-7608): an IDs-only Pub/Sub message the
-// dispatch worker publishes after a mention's mapping row commits, telling
-// the reply worker to wait for the turn and answer in the thread. The reply
-// worker reads `channel_dispatches` by the triple. No text or user IDs
-// travel through Pub/Sub. The same job can arrive more than once (a dispatch
-// retry republishes it), so the reply worker dedupes on the triple.
-// `publish` never throws (`AsyncPublisher`).
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   AsyncPublisher,
@@ -21,12 +11,10 @@ import type { SlackEventKey } from './event-store';
 
 export const SLACK_REPLY_JOB_SCHEMA_VERSION = 1;
 
-/** The job body: `{ schemaVersion, teamId, appId, eventId }`. */
 export interface SlackReplyJob extends SlackEventKey {
   readonly schemaVersion: typeof SLACK_REPLY_JOB_SCHEMA_VERSION;
 }
 
-/** The worker isn't answering Slack; a publish may take a few seconds. */
 export const SLACK_REPLY_PUBLISH_TIMEOUT_MS = 5_000;
 
 export interface SlackReplyTopicPublishOptions {
@@ -50,7 +38,6 @@ export interface SlackReplyPubSubClient {
   ): TopicPublishHandle;
 }
 
-/** The job body as JSON. */
 export function serializeSlackReplyJob(job: SlackReplyJob): string {
   return JSON.stringify({
     schemaVersion: job.schemaVersion,
@@ -67,7 +54,6 @@ const SlackReplyJobSchema = z.object({
   eventId: z.string().min(1).max(32),
 });
 
-/** Reads a reply job's body, or `null` when it is malformed. */
 export function parseSlackReplyJob(data: string): SlackReplyJob | null {
   let body: unknown;
   try {
@@ -124,7 +110,6 @@ export class SlackReplyPublisher extends AsyncPublisher<SlackReplyJob> {
   }
 }
 
-/** Publishing is on only when both the project and the topic are set. */
 export function readSlackReplyPublisherConfig(
   env: Record<string, string | undefined>,
 ): SlackReplyPublisherConfig {

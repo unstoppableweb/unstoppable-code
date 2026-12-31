@@ -67,7 +67,6 @@ function Workflow(): JSX.Element {
       {[AutomationsIcon, ClaudeIcon, CheckIcon].map((Icon, index) => (
         <div className={styles.flowStep} key={index}>
           <div>
-            {/* Illustration artwork scales with the Run logo, not UI icon tiers. */}
             <Icon exactSize={index !== 1} size="2em" />
           </div>
           <span>{['Schedule', 'Run', 'Review'][index]}</span>
@@ -172,7 +171,6 @@ function Memory(): JSX.Element {
   );
 }
 
-/** One shared notebook, fed by completed work and reused across agents. */
 function SharedMemory(): JSX.Element {
   return (
     <div className={styles.sharedMemory} data-testid="shared-memory-graphic">
@@ -356,7 +354,6 @@ function Privacy(): JSX.Element {
         className={styles.privacyShield}
         data-testid="privacy-content-shield"
       >
-        {/* Decorative artwork scales with the illustration, not the 14/20px UI-icon tiers. */}
         <ShieldIcon exactSize size="14em" />
         <CheckIcon exactSize size="4em" />
       </div>
@@ -389,7 +386,6 @@ const GRAPHICS: Record<ProductGraphicKind, ComponentType> = {
   privacy: Privacy,
 };
 
-/** Decorative, static art: one clear concept, no fake controls or dense UI. */
 export function MarketingFeatureGraphic({
   kind,
 }: {

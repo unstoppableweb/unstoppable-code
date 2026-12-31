@@ -11,7 +11,6 @@ export interface DigestModelCircuitBreakerOptions {
   now?: () => number;
 }
 
-/** Process-local protection against repeatedly waiting on an unhealthy model. */
 export class DigestModelCircuitBreaker {
   private readonly states = new Map<string, CircuitState>();
   private readonly failureThreshold: number;
@@ -39,7 +38,6 @@ export class DigestModelCircuitBreaker {
     this.states.delete(model);
   }
 
-  /** Release a probe without treating a semantic response as provider health. */
   recordNeutral(model: string): void {
     const state = this.states.get(model);
     if (state !== undefined) state.halfOpenProbeInFlight = false;

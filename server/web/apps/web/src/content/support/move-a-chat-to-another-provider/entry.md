@@ -2,7 +2,7 @@
 title: 'Move a chat to another provider'
 description: 'Switch a started chat to another model, subscription, AI credits, or an AI gateway, and see what a long Codex chat keeps when it moves.'
 date: 2026-12-17
-updated: 2026-12-18
+updated: 2026-12-28
 author: drew-steadman
 category: agents-and-models
 keywords:
@@ -32,6 +32,8 @@ You can move a chat that has already started to another model, or to another way
    - **A local Ollama model.** It can't take over a started chat. The app asks, for example, **Start a new chat with the Claude harness?** Select **Start a new chat**. The old chat stays as it is.
    - **OpenCode.** OpenCode models usually can't be picked in a started chat that runs on another harness: the row is unavailable, with "Start a new chat to change its execution harness." Start a new chat with the OpenCode model instead.
 3. Between Claude and Codex, the dialog also offers **Start new chat**. It opens a new chat that starts from a written summary of this one, and leaves the old chat open.
+
+**Orchestrator** and Bot chats never offer **Switch chat**. Between Claude and Codex, only two kinds offer **Start new chat**: a Bot's **Primary chat**, and **Orchestrator** chats other than its **Primary chat**. In the rest, you can't change the harness after the first message.
 
 To change which harness runs a model, see [Choose which harness runs a model](/support/agents-and-models/choose-which-harness-runs-a-model).
 

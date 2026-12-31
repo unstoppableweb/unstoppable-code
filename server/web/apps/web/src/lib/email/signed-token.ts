@@ -1,42 +1,15 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { z } from 'zod';
 
-/**
- * HMAC-signed, expiring bearer tokens for links in email (unsubscribe links
- * and the like), extracted from the digest unsubscribe token so every email
- * capability shares one construction.
- *
- * Wire format: `<base64url(JSON payload)>.<base64url(HMAC-SHA256)>`. The HMAC
- * covers `<context>.<body>`, so a token minted for one purpose is never valid
- * for another even when both payload schemas would accept it. Bumping a
- * context's version invalidates its outstanding tokens by design.
- */
 export interface SignedTokenOptions<TPayload extends { exp: number }> {
-  /** Domain separation prefix, for example `digest-unsubscribe:v1`. */
   readonly context: string;
-  /** Strict payload schema. It must require `exp` (epoch seconds). */
   readonly schema: z.ZodType<TPayload>;
-  /** How long a minted token stays redeemable. */
   readonly ttlSeconds: number;
-  /** Names the feature in the missing-key error, for example `digest unsubscribe links`. */
   readonly purpose: string;
 }
 
 type SigningEnv = Record<string, string | undefined>;
 
-/**
- * Signing keys, newest first, matching `getSigningSecrets()`
- * (`two-factor-session.ts`): the `BETTER_AUTH_SECRETS` rotation list followed
- * by the legacy single `BETTER_AUTH_SECRET`.
- *
- * Reading only `BETTER_AUTH_SECRET` would kill every outstanding token at a
- * key rotation, and these tokens live for weeks. Signing uses the first key;
- * verification accepts any, so tokens minted before a rotation keep working
- * through it.
- *
- * Duplicated rather than imported so the `env` injection point keeps working
- * in tests; `getSigningSecrets()` reads `process.env` directly.
- */
 function signingSecrets(env: SigningEnv, purpose: string): string[] {
   const rotated = (env.BETTER_AUTH_SECRETS ?? '')
     .split(',')
@@ -57,10 +30,6 @@ function signBody(context: string, body: string, secret: string): Buffer {
   return createHmac('sha256', secret).update(`${context}.${body}`).digest();
 }
 
-/**
- * Mint a token for `claims`, adding `exp = now + ttlSeconds`. Throws when the
- * claims do not satisfy the schema, so a malformed token is never emailed.
- */
 export function createSignedToken<TPayload extends { exp: number }>(
   options: SignedTokenOptions<TPayload>,
   claims: Omit<TPayload, 'exp'>,
@@ -80,10 +49,6 @@ export function createSignedToken<TPayload extends { exp: number }>(
   return `${body}.${signature}`;
 }
 
-/**
- * The verified payload, or `null` for a forged, malformed or expired token.
- * The caller cannot tell those apart, which is intended.
- */
 export function verifySignedToken<TPayload extends { exp: number }>(
   options: SignedTokenOptions<TPayload>,
   token: string,
@@ -98,8 +63,6 @@ export function verifySignedToken<TPayload extends { exp: number }>(
   } catch {
     return null;
   }
-  // Every key is tried so a token minted before a rotation survives it. The
-  // comparison stays constant-time per candidate.
   const matched = signingSecrets(env, options.purpose).some((candidate) => {
     const expected = signBody(options.context, body, candidate);
     return (
@@ -115,8 +78,6 @@ export function verifySignedToken<TPayload extends { exp: number }>(
   } catch {
     return null;
   }
-  // Checked AFTER the signature so an expired token is indistinguishable from
-  // a forged one, and so `exp` itself cannot be tampered with.
   if (payload.exp * 1000 <= now.getTime()) return null;
   return payload;
 }

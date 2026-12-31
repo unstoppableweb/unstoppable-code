@@ -1,11 +1,5 @@
 import type { JSX, SVGProps } from 'react';
 
-/**
- * Official Antigravity one-color mark from https://antigravity.google/press.
- * Source: /assets/image/brand/antigravity-icon__one-color.svg, retrieved
- * 2026-11-11 (SHA-256 5b5d0cfd07cb79ba5d299d80b754e7c91d782dc1199811688dec67a0a11ba240).
- * The original path and viewBox are preserved; the ink follows the theme.
- */
 export function AntigravityLogo(props: SVGProps<SVGSVGElement>): JSX.Element {
   return (
     <svg

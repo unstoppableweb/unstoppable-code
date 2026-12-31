@@ -5,15 +5,12 @@ import type {
 } from '@canopy/protocol/canopy-core';
 import type { ProviderKeysClient } from '@canopy/app-core';
 
-/** What a save or removal did: done, or the host's error to describe. */
 export type ProviderKeyWriteResult =
   | { readonly ok: true; readonly key: ProviderKeyStatus }
   | { readonly ok: false; readonly error: unknown };
 
 export interface ProviderKeysState {
-  /** Every provider's last-known status; empty until the first read. */
   readonly keys: readonly ProviderKeyStatus[];
-  /** True once a read (or the host's initial statuses) has answered. */
   readonly loaded: boolean;
   readonly statusFor: (provider: ProviderKeyProvider) => ProviderKeyStatus;
   readonly save: (
@@ -23,12 +20,10 @@ export interface ProviderKeysState {
   readonly remove: (
     provider: ProviderKeyProvider,
   ) => Promise<ProviderKeyWriteResult>;
-  /** Reads the statuses again; the failure, if any, is in `loadError`. */
   readonly reread: () => void;
   readonly loadError: unknown;
 }
 
-/** A provider with no stored key. */
 export function emptyProviderKeyStatus(
   provider: ProviderKeyProvider,
 ): ProviderKeyStatus {
@@ -53,14 +48,6 @@ export function providerKeyStatusOf(
   );
 }
 
-/**
- * A person's own provider keys through `CanopyClient.providerKeys`
- * (CAN-7502): their statuses, and Save and Remove with the revision last
- * seen, so a key changed elsewhere is refused instead of overwritten. With
- * no client (the `providerApiKeys` capability unset) it makes no call and
- * every write fails. `initial` seeds the statuses a host already read
- * (a settings page's data); without it, the statuses are read once on mount.
- */
 export function useProviderKeys(
   client: ProviderKeysClient | undefined,
   initial?: readonly ProviderKeyStatus[],
@@ -73,8 +60,6 @@ export function useProviderKeys(
     keysRef.current = keys;
   });
 
-  // Only the latest read applies: an earlier one (a previous client's, say)
-  // that answers later is dropped.
   const readSeqRef = useRef(0);
   const apply = useCallback((next: ProviderKeyStatus): void => {
     setKeys((current) => [
@@ -91,8 +76,6 @@ export function useProviderKeys(
     void client.list().then(
       (result) => {
         if (seq !== readSeqRef.current) return;
-        // A save or removal that answered first is newer: keep the higher
-        // revision for each provider.
         setKeys((current) =>
           result.map((read) => {
             const written = current.find(

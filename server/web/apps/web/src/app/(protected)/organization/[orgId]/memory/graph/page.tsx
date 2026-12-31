@@ -11,9 +11,6 @@ export default async function MemoryGraphPage({
   params,
 }: MemoryGraphPageProps): Promise<JSX.Element> {
   const { orgId } = await params;
-  // The page only gates access; the graph payload itself is fetched by the
-  // client from the authz-checked graph API route and cached per org, so tab
-  // switches don't recompute the full graph server-side.
   const [{ enabled }, team] = await Promise.all([
     loadMemoryExplorerPageAccess(orgId),
     loadMemoryTeam(orgId),

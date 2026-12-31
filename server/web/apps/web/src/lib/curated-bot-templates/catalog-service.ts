@@ -35,10 +35,6 @@ interface Cursor {
   key: string;
 }
 
-/**
- * A brand sees an entry only through its link: `true` shows it, `false`
- * hides it, `null` follows the entry's `active`. No link, nothing shown.
- */
 export function curatedBotTemplateVisibility(
   brand: string,
 ): Prisma.CuratedBotTemplateWhereInput {
@@ -80,17 +76,10 @@ function readCursor(raw: string): Cursor {
         sortOrder: value.sortOrder,
         key: value.key,
       };
-  } catch {
-    // Reported below with a fixed message.
-  }
+  } catch {}
   return invalid('cursor', 'Invalid pagination cursor');
 }
 
-/**
- * Reads `limit` (1 to 100, default 25), `cursor` and `q`. Refusals name the
- * parameter only when it is one of these, with fixed messages: a refusal
- * never repeats what was sent.
- */
 function parseQuery(search: URLSearchParams) {
   const allowed = new Set(['limit', 'cursor', 'q']);
   for (const name of new Set(search.keys()))
@@ -110,11 +99,6 @@ function parseQuery(search: URLSearchParams) {
   };
 }
 
-/**
- * The row as served, or `null` when its stored content no longer passes the
- * validator or no longer hashes to `contentHash`. jsonb reorders keys, so the
- * content is re-canonicalized from the stored value.
- */
 function toSummary(row: Row): CuratedBotTemplateSummary | null {
   const result = validateBotTemplateContent(row.content, '');
   if (
@@ -139,7 +123,6 @@ function toSummary(row: Row): CuratedBotTemplateSummary | null {
   };
 }
 
-/** The templates `brand` sees: popular first, then `sortOrder`, then key. */
 export async function listCuratedBotTemplates(
   brand: string,
   search: URLSearchParams,
@@ -173,7 +156,6 @@ export async function listCuratedBotTemplates(
     select: CATALOG_SELECT,
   });
   const page = rows.slice(0, query.limit);
-  // The cursor follows the stored rows, so a left-out row never ends paging.
   const last = page.at(-1);
   return {
     version: BOT_TEMPLATE_CATALOG_API_VERSION,

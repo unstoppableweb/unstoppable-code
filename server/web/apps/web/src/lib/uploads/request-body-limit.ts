@@ -119,7 +119,6 @@ export async function parseMultipartFormData(
   }).formData();
 }
 
-/** The request body was shorter or longer than the exact length it declared. */
 export class RequestBodyLengthMismatchError extends Error {}
 
 function waitForDrainOrClose(sink: Writable): Promise<void> {
@@ -147,15 +146,6 @@ function waitForDrainOrClose(sink: Writable): Promise<void> {
   });
 }
 
-/**
- * Streams the request body into `sink` without buffering it whole, with the
- * same per-chunk idle deadline as {@link readRequestBodyWithLimit}. Resolves
- * once the sink has finished (for an object store write stream, once the
- * object is stored). The body must be exactly `expectedBytes` long: a shorter
- * or longer body rejects with {@link RequestBodyLengthMismatchError}. On any
- * failure (mismatch, timeout, client abort, sink error) the sink is destroyed,
- * so a store write discards its partial object, and the reader is cancelled.
- */
 export async function pipeRequestBodyToSink(
   request: Request,
   sink: Writable,
@@ -167,11 +157,6 @@ export async function pipeRequestBodyToSink(
     (options.totalTimeoutMs ?? DEFAULT_REQUEST_BODY_TOTAL_TIMEOUT_MS);
   const reader = request.body?.getReader();
   let received = BigInt(0);
-  // The sink can fail while no write is pending (a store write stream fails
-  // asynchronously, for example on ENOSPC). Listen for that from the start so
-  // the error rejects the pipe instead of going unhandled. The listener stays
-  // attached, so an error emitted after the pipe settles is not unhandled
-  // either.
   let onSinkError: (error: Error) => void = () => undefined;
   const sinkFailed = new Promise<never>((_, reject) => {
     onSinkError = reject;
@@ -210,9 +195,6 @@ export async function pipeRequestBodyToSink(
   } finally {
     try {
       reader?.releaseLock();
-    } catch {
-      // A read the deadline gave up on may still be pending; the cancel
-      // above settles it, and the lock no longer matters.
-    }
+    } catch {}
   }
 }

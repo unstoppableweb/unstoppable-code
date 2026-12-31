@@ -59,7 +59,6 @@ const outputSchema = z.strictObject({
       latencyMs: z.number(),
     })
     .optional(),
-  /** True when the human-readable text block is shortened. */
   textTruncated: z.boolean(),
 });
 
@@ -85,8 +84,6 @@ function memorySearchOutcome(
 ):
   | { ok: true; output: SearchOutput; text: string }
   | { ok: false; error: ReturnType<typeof toolError> } {
-  // Transcript provenance can carry internal numeric turn IDs; only canonical
-  // external UUIDs are exposed, so other source IDs are dropped.
   const facts = response.facts.map((fact) => ({
     ...fact,
     sourceTurnIds: fact.sourceTurnIds.filter(isCanonicalUuid),
@@ -101,8 +98,6 @@ function memorySearchOutcome(
       ? {}
       : { diagnostics: response.diagnostics }),
   };
-  // Preserve fact identities and the committed occurrence even when a legacy
-  // fact has oversized text or provenance. Normal responses stay route-shaped.
   if (toolSuccessResult(output, text).isError) {
     output = {
       ...output,
@@ -140,7 +135,6 @@ function memorySearchOutcome(
   return { ok: true, output, text };
 }
 
-/** Search organization memory for the authenticated connection user. */
 export const memorySearch = defineTool({
   name: 'memory_search',
   server: 'account',

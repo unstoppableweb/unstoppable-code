@@ -1,20 +1,3 @@
-// ---------------------------------------------------------------------------
-// Add repository's combine over the web core (CAN-6093).
-//
-// With the web core client on, the dialog's start, read, retry and
-// cancel go as `core.workspace.composition.combine`, `core.operation.get`,
-// `core.workspace.composition.retry` and `core.operation.cancel` (the writes
-// with the same-origin wake proof), and each answer is rebuilt as the
-// route's `{ operation, worktree }` from the operation record and the
-// worktree read back over `core.worktree.get`. A running record is the
-// status the worktree's saved combine names (`committed`, `cancelling`), or
-// `committed` once its scope left the source project, so the dialog lands
-// on the destination as it does on the route.
-//
-// Known limit with the flag on (orchestrator-accepted): the operation
-// carries no Retry-After, so the dialog polls on its fallback interval.
-// ---------------------------------------------------------------------------
-
 import {
   CoreOperationCancelResultSchema,
   CoreOperationGetResultSchema,
@@ -52,7 +35,6 @@ const CANCEL_REASON = 'Cancelled from Add repository.';
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
-/** `run`, settling when `signal` aborts, as the route's fetch does. */
 function abortable<T>(run: Promise<T>, signal: AbortSignal): Promise<T> {
   return Promise.race([
     run,
@@ -65,13 +47,11 @@ function abortable<T>(run: Promise<T>, signal: AbortSignal): Promise<T> {
   ]);
 }
 
-/** The worktree's saved combine, when it is this one, and its project. */
 interface SavedCombine {
   readonly status: 'committed' | 'cancelling';
   readonly workspaceId: string;
 }
 
-/** The route's operation from the web core's record of it. */
 function routeOperation(
   record: OperationRecord,
   sourceWorkspaceId: string,
@@ -96,8 +76,6 @@ function routeOperation(
     : undefined;
   const cloudCode = details?.cloudCode;
   const { worktreeId } = record.scope;
-  // A worktree read after the record names the commit's project itself, so
-  // a record read before the commit still lands on the destination.
   const workspaceId =
     status === 'committed' && saved?.status === 'committed'
       ? saved.workspaceId
@@ -105,10 +83,7 @@ function routeOperation(
   return {
     id: record.operationId,
     status,
-    // shortcut: the record carries no journal phase or created flag, and
-    // the dialog reads neither; upgrade if a caller starts to.
     phase: record.status,
-    // The record's revision is the journal's plus one.
     revision: record.revision - 1,
     destination:
       (status === 'committed' || status === 'completed') &&
@@ -122,11 +97,6 @@ function routeOperation(
   };
 }
 
-/**
- * The combine routes' requests over the web core. `sourceWorkspaceId` is the
- * project the worktree was in when the dialog opened: a record whose scope
- * left it has committed.
- */
 export function webCoreCombineTransport(
   connection: WebCoreConnection,
   sourceWorkspaceId: string,
@@ -152,7 +122,6 @@ export function webCoreCombineTransport(
     }
   };
 
-  /** The route's answer for `record`, with the worktree read back. */
   const answer = async (
     worktreeId: string,
     record: OperationRecord,
@@ -198,13 +167,6 @@ export function webCoreCombineTransport(
     );
 
   return {
-    // The dialog's operationId is the key, so a repeat is the same combine.
-    // Fenced as the route fences, by the lifecycle revision the dialog read:
-    // setup or a first message moves only the aggregate one (CAN-6110), so
-    // the current aggregate one is sent while the lifecycle holds. Once it
-    // moved (also by this key's own claim, before a replay), the revision
-    // the dialog read is sent: the web core replays a known key before its
-    // fence, and refuses anything else as the route's worktree changed.
     start: async (worktreeId, request, signal) => {
       let expectedRevision: number;
       try {
@@ -263,8 +225,6 @@ export function webCoreCombineTransport(
           ),
         );
       } catch (error) {
-        // A cancel that lost the race with the commit (or a newer revision)
-        // is refused; the route answered the combine as it stands instead.
         if (signal.aborted) throw error;
         const current = await read(worktreeId, operationId, signal).catch(
           () => null,

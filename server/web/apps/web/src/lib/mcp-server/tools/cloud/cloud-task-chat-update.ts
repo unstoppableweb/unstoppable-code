@@ -257,8 +257,6 @@ async function run(
       managedChatModelProviderError(input.settings, modelOption.provider) ===
         null;
 
-    // Validate selection identities before any field can change. Only the
-    // bounded prepared reference survives a retry; the catalog is never saved.
     if (
       input.settings.plugins !== undefined &&
       progress.fields.plugins === undefined &&
@@ -430,9 +428,7 @@ async function run(
       });
       if (target.ok)
         chat = (await readManagedChat(context, target, input.chatId)).chat;
-    } catch {
-      /* Field outcomes remain authoritative if refresh is unavailable. */
-    }
+    } catch {}
     const output = hostTaskChatUpdateResultSchemaForInput(input).parse({
       host: input.host,
       chat,
@@ -526,7 +522,6 @@ export const managedTaskChatUpdateRoute: ManagedHostRoute<
           stored(input, row.resultJson) === null
         )
           return { ok: false, error: unavailable() };
-        // A replay returns saved results, so it needs the project access a new call would.
         const authorized = await authorizeCollection(input, context);
         if (!authorized.ok) return authorized;
       } else {

@@ -41,17 +41,6 @@ export async function generateMetadata({
   return portalShareMetadata('pipeline', (await params).pipelineId);
 }
 
-/**
- * `/portal/plugins/pipelines/shared/[pipelineId]`: a shared pipeline in the
- * Marketplace. The paired desktop's own pipelines keep
- * `/portal/plugins/pipelines/[pipelineId]`.
- *
- * A pipeline with a public link renders, for everyone, as that pinned
- * snapshot, and its Install is pinned to it. That is also what the desktop
- * opens a pipeline link through first, so a team pipeline that also has a
- * public link is reviewed here as the snapshot its install resolves to.
- * Without one, a member sees the live definition, read with their own access.
- */
 export default async function PortalSharedPipelineDetailRoutePage({
   params,
 }: PageProps) {
@@ -96,7 +85,6 @@ export default async function PortalSharedPipelineDetailRoutePage({
         <PublicPipelineDetailBody
           shareId={context.id}
           share={share}
-          // Best-effort: invalid legacy content renders a fallback note.
           projection={projectPipelineDefinition(
             share.pinnedRawPipeline,
             share.pinnedContentHash,
@@ -152,8 +140,6 @@ export default async function PortalSharedPipelineDetailRoutePage({
         entity: 'pipeline',
         externalId: detail.id,
         audience,
-        // Pin exactly the definition rendered on this page. A team or
-        // organization pipeline read live travels as its definition alone.
         expectedPipelineContentHash: contentHash,
         expectedDistributionMode: 'definition_only',
       }}

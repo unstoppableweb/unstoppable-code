@@ -1,19 +1,9 @@
-// ---------------------------------------------------------------------------
-// One GraphQL request to Linear with the workspace's app token: the session
-// ack (CAN-10231) and the Bot trigger labels (CAN-10221). The answer says
-// only whether Linear answered with data, refused, or couldn't be reached.
-// Linear rate-limits with a 400 whose error code is `RATELIMITED`, which
-// reads as unreachable (try later), not refused.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { LINEAR_GRAPHQL_URL, type LinearFetch } from './oauth';
 
 export type GraphqlResult =
   | { readonly kind: 'data'; readonly data: unknown }
-  /** Linear answered without data: a GraphQL error or a 4xx. */
   | { readonly kind: 'refused' }
-  /** No answer, a 429 or a 5xx: the request may or may not have applied. */
   | { readonly kind: 'unreachable' };
 
 export async function postLinearGraphql(

@@ -1,16 +1,3 @@
-// ---------------------------------------------------------------------------
-// The cloud's one call to a member's computer for Bot triggers (CAN-10230):
-// a `bot-triggers` first-party Remote Control session, held to
-// `bot-triggers:deliver` alone (`hostedInvocationAllowed`, checked here
-// before the wire and again by the computer). The reply is parsed against
-// its schema; an unreadable reply, a timeout or a dropped session is an
-// unknown outcome, so the caller resends the same events later.
-//
-// A computer released before Bot triggers refuses the client at the
-// handshake; one that knows the client but doesn't serve the call yet
-// refuses the channel. Both read as `unsupported`: nothing ran there.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   BOT_TRIGGERS_DELIVER_CHANNEL,
@@ -23,7 +10,6 @@ import type { HostedAdmissionUser } from '@/lib/device-relay/hosted-token';
 import type { HostedSessionPool } from '@/lib/mcp-server/remotes/direct/session-pool';
 import type { BotTriggerComputerConnector } from './delivery';
 
-/** How long the call may take before its outcome counts as unknown. */
 export const BOT_TRIGGER_CALL_TIMEOUT_MS = 20_000;
 
 const PROFILE = { firstPartyClient: 'bot-triggers' } as const;
@@ -49,7 +35,6 @@ export interface BotTriggerConnectorDeps {
   readonly timeoutMs?: number;
 }
 
-/** The production connector over a hosted session pool. */
 export function createBotTriggerConnector(
   deps: BotTriggerConnectorDeps,
 ): BotTriggerComputerConnector {

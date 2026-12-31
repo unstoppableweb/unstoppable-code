@@ -40,7 +40,6 @@ export function parseSandboxPtyExitFrame(text: string): number | null {
       value.type !== 'exit'
     )
       return null;
-    // Vercel omits the code field on a successful shell exit.
     if (!('code' in value)) return 0;
     return typeof value.code === 'number' && Number.isInteger(value.code)
       ? value.code

@@ -1,22 +1,3 @@
-// An in-memory S3 for the object storage goldens (CAN-7960, CAN-8115). It is
-// a helper, not a test file. A test installs it with
-//
-//   jest.mock('@aws-sdk/client-s3', () =>
-//     jest
-//       .requireActual<typeof import('./fake-s3')>('./fake-s3')
-//       .fakeS3Module(
-//         jest.requireActual<typeof import('@aws-sdk/client-s3')>(
-//           '@aws-sdk/client-s3',
-//         ),
-//       ),
-//   );
-//
-// Only the SDK client is replaced; the command classes stay real, so a
-// backend's requests are inspected exactly as it builds them. Everything
-// from the SDK is imported as a type: loading the SDK here at runtime would
-// re-enter the mock factory. Plain functions only, because `resetMocks`
-// clears every `jest.fn` between tests.
-
 import { Readable } from 'node:stream';
 import { buffer } from 'node:stream/consumers';
 import type { S3ClientConfig, S3ServiceException } from '@aws-sdk/client-s3';
@@ -59,7 +40,6 @@ function actualSdk(): S3Module {
   return sdk;
 }
 
-/** Clears stored objects and sent commands and restores the defaults. */
 export function resetFakeS3(): void {
   fakeS3State.objects.clear();
   fakeS3State.sent = [];
@@ -85,7 +65,6 @@ async function bodyBytes(body: unknown): Promise<Buffer> {
   throw new Error('Unexpected body type.');
 }
 
-/** The fake's map key for a bucket and object key. */
 export function fakeS3ObjectKey(
   bucket: string | undefined,
   key: string | undefined,
@@ -118,9 +97,6 @@ async function send(command: unknown): Promise<unknown> {
   state.sent.push(command);
   if (command instanceof PutObjectCommand) {
     const { Bucket, Key, IfNoneMatch, IfMatch } = command.input;
-    // The body is read before the conditions are checked, so the check and
-    // the store happen with no await between them, as S3 applies them
-    // atomically to concurrent writes.
     const body = await bodyBytes(command.input.Body);
     const existing = state.objects.get(fakeS3ObjectKey(Bucket, Key));
     if (IfNoneMatch === '*' && existing && !state.ignoreIfNoneMatch) {
@@ -239,7 +215,6 @@ class FakeS3Client {
   }
 }
 
-/** The `@aws-sdk/client-s3` module with its client replaced by the fake. */
 export function fakeS3Module(actual: S3Module) {
   sdk = actual;
   return { ...actual, S3Client: FakeS3Client };

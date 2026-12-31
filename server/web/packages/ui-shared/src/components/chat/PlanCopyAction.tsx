@@ -19,20 +19,10 @@ import {
 import { Tooltip } from '../../primitives/Tooltip';
 import type { PlanTurnResolution } from './exit-plan-mode-plan';
 
-/** The action's name on every surface (CAN-5354). */
 export const COPY_PLAN_LABEL = 'Copy plan';
-/**
- * Its visible label: every surface already reads as the plan's, so the
- * button only says `Copy`, and the name keeps `plan` for screen readers.
- */
 const COPY_PLAN_VISIBLE_LABEL = 'Copy';
 const COPY_PLAN_FAILED = "Couldn't copy the plan";
 
-/**
- * What a Copy plan action can copy. `ready` holds the plan's exact Markdown;
- * `loading` and `unavailable` keep the action in view, inert, with the reason
- * as its description. A recognized plan never falls back to other text.
- */
 export type PlanCopyState =
   | { readonly status: 'ready'; readonly markdown: string }
   | { readonly status: 'loading' }
@@ -42,7 +32,6 @@ const LOADING_REASON = 'Loading the plan…';
 const MISSING_REASON = "The plan's text isn't available";
 const TRUNCATED_REASON = 'Only part of the plan arrived here';
 
-/** The Copy plan state of a turn that proposes a plan. */
 export function planCopyStateFromResolution(
   resolution: Exclude<PlanTurnResolution, { kind: 'none' }>,
 ): PlanCopyState {
@@ -56,7 +45,6 @@ export function planCopyStateFromResolution(
   };
 }
 
-/** The Copy plan state for plan Markdown a host has, or is still loading. */
 export function planCopyStateFromMarkdown(
   markdown: string | null | undefined,
   options: { readonly loading?: boolean } = {},
@@ -69,34 +57,16 @@ export function planCopyStateFromMarkdown(
     : { status: 'unavailable', reason: MISSING_REASON };
 }
 
-/**
- * Where the action sits: `footer` is a turn's quiet icon beside its stamp,
- * `composer` the labeled capsule beside Open plan, `control` the 28px
- * secondary button beside Share, and `card` the plan card's `compact`
- * secondary capsule beside its other actions.
- */
 export type PlanCopyAppearance = 'footer' | 'composer' | 'control' | 'card';
 
 export interface PlanCopyActionProps {
   readonly state: PlanCopyState;
   readonly appearance: PlanCopyAppearance;
   readonly dataTestId: string;
-  /** `control` only: icon-only, its name in a tooltip, in a narrow row. */
   readonly compact?: boolean;
-  /** Host clipboard writer; defaults to the browser clipboard. */
   readonly write?: (text: string, ownerDocument?: Document) => Promise<boolean>;
 }
 
-/**
- * The persistent Copy plan action (CAN-5354): copies a plan's raw Markdown,
- * exactly, and a polite status announces `Copied` after every successful
- * copy, or that copying failed. Every turn, prompt, header and card that
- * offers a plan mounts this one control so its behavior cannot drift.
- *
- * Without copyable Markdown the action stays in view and focusable but inert
- * (`aria-disabled`), its reason in the tooltip and description. Changing the
- * Markdown remounts the control, dropping feedback from the previous plan.
- */
 export function PlanCopyAction(props: PlanCopyActionProps): JSX.Element {
   const key =
     props.state.status === 'ready'
@@ -139,8 +109,6 @@ function PlanCopyActionControl({
   const unavailable = markdown === null;
   const buttonProps: PlanCopyButtonProps = {
     onClick: handleClick,
-    // Interactive plan cards also handle Enter/Space. Keep activation on the
-    // native button, without letting the card cancel it and navigate instead.
     onKeyDown: (event): void => {
       if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
     },
@@ -157,8 +125,6 @@ function PlanCopyActionControl({
     buttonProps,
   });
 
-  // Icon-only looks name themselves in the tooltip; labeled ones only need
-  // it to explain why they cannot copy yet.
   const iconOnly =
     appearance === 'footer' || (appearance === 'control' && compact);
   return (
@@ -197,7 +163,6 @@ function planCopyGlyph(copied: boolean): ReactNode {
   );
 }
 
-/** The action's button in its surface's look. */
 function renderPlanCopyControl({
   appearance,
   compact,
@@ -210,8 +175,6 @@ function renderPlanCopyControl({
   readonly buttonProps: PlanCopyButtonProps;
 }): JSX.Element {
   const visibleLabel = copied ? 'Copied' : COPY_PLAN_VISIBLE_LABEL;
-  // An inert action keeps its geometry and stays reachable; it only reads
-  // as unavailable. `Button` styles `aria-disabled` itself.
   switch (appearance) {
     case 'footer':
       return (

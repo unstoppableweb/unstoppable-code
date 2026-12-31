@@ -1,36 +1,3 @@
-// ---------------------------------------------------------------------------
-// Repository-backed cloud project creation: durable claim and fenced store
-// (REG-3021). Server-only.
-//
-// A creation attempt is claimed, keyed by the client's idempotency key,
-// before any GitHub POST, and is never expired or deleted by this module: its
-// fingerprint and receipts outlive retry, archive and purge, so an old key can
-// never recreate a deleted project.
-//
-// One lease fences every phase of an attempt: a random token with a 60 s
-// expiry, bound to the GitHub connection `generation` (REG-3020's operation
-// fence) that was current when it was acquired. Every publication runs in one
-// short transaction that row-locks, in this order,
-//   1. the user's GitHub connection (FOR SHARE): consent ACTIVE, the
-//      attempt's GitHub account, and the bound generation;
-//   2. the attempt (FOR UPDATE): matching token, unexpired lease, not a
-//      terminal phase;
-//   3. the linked workspace (FOR UPDATE, the lifecycle lock): neither
-//      archived nor purged, and not removed,
-// and only then writes. A concurrent Disconnect, reauthorization, sync,
-// takeover, archive or purge either commits first (the checks then refuse) or
-// waits for this short transaction. Every refusal is a typed
-// `CloudRepositoryFenceRefusal`, never a generic throw. No transaction here
-// spans network I/O; callers renew between bounded provider calls, and a
-// timed-out holder must reacquire before progressing.
-//
-// Lease maintenance (acquire/renew/release) and the narrow late-receipt path
-// are separate from publishing readiness. A stale holder, or one whose GitHub
-// authorization changed, can never publish READY or FAILED, overwrite an id,
-// or clear a newer holder's lease. Only the lease that dispatched Create new
-// may undo that dispatch; anyone else must treat it as CREATE_UNCERTAIN.
-// ---------------------------------------------------------------------------
-
 import { randomUUID } from 'node:crypto';
 import { isCanopyJsonId } from '@canopy/protocol/canopy-json';
 import { prisma, type RootPrismaClient } from '@/lib/prisma';
@@ -62,12 +29,9 @@ import {
 } from './cloud-repository-contracts';
 import { fingerprintCloudRepositoryRequest } from './cloud-repository-fingerprint';
 
-/** Lifetime of a creation lease; renew between bounded provider calls. */
 export const CLOUD_REPOSITORY_CREATION_LEASE_MS = 60_000;
 
-/** The host every REG-3021 repository lives on. */
 const GITHUB_HOST = 'github.com';
-/** The template revision READY publishes. */
 const READY_TEMPLATE_REVISION = 1;
 const DEFAULT_BRANCH_MAX_LENGTH = 255;
 const UNKNOWN_STORED_FAILURE: CloudRepositoryFailureCode =
@@ -84,25 +48,6 @@ export const CLOUD_REPOSITORY_CREATION_PHASES = [
 export type CloudRepositoryCreationPhase =
   (typeof CLOUD_REPOSITORY_CREATION_PHASES)[number];
 
-/**
- * Why a fenced operation wrote nothing. Suggested mapping for callers:
- * - `github-disconnected` / `github-needs-reauth`: the matching
- *   `GitHubCloudConnectionError` (Reconnect);
- * - `github-identity-changed`: the signed-in GitHub identity is not the one
- *   the request was admitted for (identity-changed / reconnect);
- * - `authorization-superseded`: the connection generation moved (sync,
- *   reconnect); reverify with `requireGitHubCloudAccess`, release, reacquire;
- * - `attempt-not-found`: no attempt with this key for this user (foreign keys
- *   look exactly the same);
- * - `attempt-complete`: already READY, replay instead;
- * - `attempt-uncertain`: CREATE_UNCERTAIN, needs the user's explicit import;
- * - `lease-superseded`: another holder took over or the lease was released;
- *   stop without side effects;
- * - `lease-expired`: this holder timed out; reacquire before progressing;
- * - `workspace-archived` / `workspace-purged`: stop; never resurrect;
- * - `invalid-transition`: a phase or id invariant would break (a lost race
- *   or a caller bug); nothing was written.
- */
 export const CLOUD_REPOSITORY_FENCE_REFUSALS = [
   'github-disconnected',
   'github-needs-reauth',
@@ -120,36 +65,21 @@ export const CLOUD_REPOSITORY_FENCE_REFUSALS = [
 export type CloudRepositoryFenceRefusal =
   (typeof CLOUD_REPOSITORY_FENCE_REFUSALS)[number];
 
-/**
- * The repository identity frozen at IDENTITY_RESOLVED. Retries resume from it
- * and must not silently follow a rename, transfer or changed source.
- */
 export interface CloudRepositoryResolvedIdentity {
-  /** GitHub's immutable repository id (canonical decimal string). */
   readonly providerRepoId: string;
-  /** GitHub's immutable owner account id. */
   readonly ownerId: string;
   readonly ownerLogin: string;
   readonly repoName: string;
   readonly defaultBranch: string;
-  /** The App installation that covered the repository when resolved. */
   readonly installationId: string;
-  /** The Core project source adopted for that installation. */
   readonly coreProjectSourceId: string;
-  /**
-   * The canopy.json children of a multi-repo project (REG-3023), frozen with
-   * the root, in manifest order (never empty when present). Absent for a
-   * single-repository project. Every root check reads the root fields only.
-   */
   readonly children?: readonly CloudRepositoryChildIdentity[];
 }
 
-/** A canopy.json child as frozen: its own identity and its manifest id. */
 export type CloudRepositoryChildIdentity = Omit<
   CloudRepositoryResolvedIdentity,
   'children'
 > & {
-  /** The canopy.json `repos[].id`; mounted at `workspace/repos/<id>`. */
   readonly manifestRepoId: string;
 };
 
@@ -164,25 +94,17 @@ export interface CloudRepositoryAttemptWorkspace {
   readonly provisioningState: RepositoryProvisioningState | null;
 }
 
-/** What the attempt's owner may see; never another user's data. */
 export interface CloudRepositoryCreationAttemptRecord {
   readonly externalId: string;
-  /** The normalized request, re-validated (fail closed) on every read. */
   readonly request: CloudRepositoryCreateRequest;
   readonly requestFingerprint: string;
   readonly githubAccountId: string;
   readonly phase: CloudRepositoryCreationPhase;
   readonly providerRepoId: string | null;
   readonly resolvedIdentity: CloudRepositoryResolvedIdentity | null;
-  /** Unknown stored codes read as `cloud-repository-provisioning-failed`. */
   readonly errorCode: CloudRepositoryFailureCode | null;
   readonly workspace: CloudRepositoryAttemptWorkspace | null;
-  /**
-   * The attempt created a workspace whose row no longer exists. Like a purged
-   * workspace, it must never be recreated under this key.
-   */
   readonly workspaceRemoved: boolean;
-  /** When the current holder's lease lapses; null when no lease is live. */
   readonly leaseExpiresAt: Date | null;
 }
 
@@ -195,18 +117,12 @@ export type CloudRepositoryClaimResult =
       readonly kind: 'existing';
       readonly attempt: CloudRepositoryCreationAttemptRecord;
     }
-  /**
-   * The key exists with another fingerprint or GitHub identity, or belongs
-   * to another user. Deliberately identical in both cases: no metadata.
-   */
   | { readonly kind: 'idempotency-conflict' };
 
-/** Proof of holding an attempt's lease. Pass it back unchanged. */
 export interface CloudRepositoryCreationLease {
   readonly userId: number;
   readonly externalId: string;
   readonly githubAccountId: string;
-  /** The GitHub connection generation this lease is bound to. */
   readonly authorizationGeneration: number;
   readonly token: string;
   readonly expiresAt: Date;
@@ -214,7 +130,6 @@ export interface CloudRepositoryCreationLease {
 
 export type CloudRepositoryLeaseAcquisition =
   | { readonly kind: 'acquired'; readonly lease: CloudRepositoryCreationLease }
-  /** Another holder's unexpired lease; retry after `leaseExpiresAt`. */
   | { readonly kind: 'busy'; readonly leaseExpiresAt: Date }
   | { readonly kind: 'refused'; readonly refusal: CloudRepositoryFenceRefusal };
 
@@ -222,7 +137,6 @@ export type CloudRepositoryFencedResult<T> =
   | { readonly kind: 'written'; readonly value: T }
   | { readonly kind: 'refused'; readonly refusal: CloudRepositoryFenceRefusal };
 
-/** The attempt as locked by the fence. */
 export interface CloudRepositoryFencedAttempt {
   readonly id: number;
   readonly userId: number;
@@ -233,14 +147,9 @@ export interface CloudRepositoryFencedAttempt {
   readonly providerRepoId: string | null;
   readonly resolvedIdentity: CloudRepositoryResolvedIdentity | null;
   readonly cloudWorkspaceId: number | null;
-  /**
-   * This lease persisted CREATE_DISPATCHED (and so saw the POST's outcome).
-   * False for a takeover, or for the dispatcher after it had to reacquire.
-   */
   readonly dispatchedByThisLease: boolean;
 }
 
-/** The linked workspace as locked by the fence (active by construction). */
 export interface CloudRepositoryFencedWorkspace {
   readonly id: number;
   readonly externalId: string;
@@ -253,18 +162,12 @@ export interface CloudRepositoryFencedWorkspace {
 }
 
 export interface CloudRepositoryFencedState {
-  /** The store clock, read once when the fence was checked. */
   readonly now: Date;
   readonly lease: CloudRepositoryCreationLease;
   readonly attempt: CloudRepositoryFencedAttempt;
-  /** Null before WORKSPACE_CREATED. */
   readonly workspace: CloudRepositoryFencedWorkspace | null;
 }
 
-/**
- * Thrown inside a fenced write to roll the transaction back and report a
- * typed refusal instead of an error.
- */
 export class CloudRepositoryFenceAbort extends Error {
   readonly refusal: CloudRepositoryFenceRefusal;
 
@@ -275,17 +178,6 @@ export class CloudRepositoryFenceAbort extends Error {
   }
 }
 
-/**
- * Phase progress that only touches the attempt:
- * - CREATE_DISPATCHED: Create new, persisted before the single POST; binds
- *   the dispatch to this lease's token;
- * - ADMITTED: back from CREATE_DISPATCHED only by the lease that dispatched,
- *   when its POST was refused before sending or definitively rejected (no
- *   repository exists) and no receipt was recorded;
- * - IDENTITY_RESOLVED: freezes the identity (an existing source from
- *   ADMITTED, Create new from CREATE_DISPATCHED with the receipt's id);
- * - CREATE_UNCERTAIN: a dispatch with no receipt; terminal, frees the lease.
- */
 export type CloudRepositoryCreationProgress =
   | { readonly phase: 'CREATE_DISPATCHED' }
   | { readonly phase: 'ADMITTED' }
@@ -295,7 +187,6 @@ export type CloudRepositoryCreationProgress =
     }
   | { readonly phase: 'CREATE_UNCERTAIN' };
 
-/** GitHub display metadata read with the identity, for the repository row. */
 export interface CloudWorkspaceRepositoryMetadata {
   readonly visibility: GitHubRepositoryVisibility | null;
   readonly description: string | null;
@@ -303,10 +194,8 @@ export interface CloudWorkspaceRepositoryMetadata {
   readonly verifiedAt: Date;
 }
 
-/** Core ids to persist under the lease; each is set once, never replaced. */
 export interface CloudRepositoryCoreResources {
   readonly coreSandboxTemplateId?: string;
-  /** Per repository row, by ordinal (0 is the root); each must exist. */
   readonly repositories: readonly CloudRepositoryRowCoreResources[];
 }
 
@@ -316,54 +205,30 @@ export interface CloudRepositoryRowCoreResources {
   readonly coreMountId?: string;
 }
 
-/**
- * - recorded: the id is now the attempt's receipt;
- * - already-recorded: the same id was already recorded (idempotent);
- * - refused: not CREATE_DISPATCHED, another receipt, or not this user's.
- */
 export type CloudRepositoryReceiptResult =
   | 'recorded'
   | 'already-recorded'
   | 'refused';
 
 export interface CloudRepositoryStore {
-  /**
-   * Inserts the attempt or returns the owner's matching one. `request` must
-   * be `parseCloudRepositoryCreateRequest` output; `githubAccountId` is the
-   * identity `requireGitHubCloudAccess` verified.
-   */
   claimCreationAttempt(input: {
     readonly userId: number;
     readonly request: CloudRepositoryCreateRequest;
     readonly githubAccountId: string;
   }): Promise<CloudRepositoryClaimResult>;
-  /** The attempt behind one of the user's workspaces (retry/read paths). */
   readCreationAttemptByWorkspace(
     userId: number,
     workspaceExternalId: string,
   ): Promise<CloudRepositoryCreationAttemptRecord | null>;
-  /**
-   * Binds a new lease to the caller's freshly verified authorization
-   * (`requireGitHubCloudAccess`'s `githubAccountId` and `generation`), which
-   * must be current and the attempt's own GitHub identity.
-   */
   acquireCreationLease(input: {
     readonly userId: number;
     readonly externalId: string;
     readonly githubAccountId: string;
     readonly generation: number;
   }): Promise<CloudRepositoryLeaseAcquisition>;
-  /** Full fence check, then extends the lease from now. Call before each external mutation. */
   renewCreationLease(
     lease: CloudRepositoryCreationLease,
   ): Promise<CloudRepositoryFencedResult<CloudRepositoryCreationLease>>;
-  /**
-   * Lease maintenance under the token and expiry only, so a holder refused
-   * for authorization or lifecycle can always step aside. With `errorCode`
-   * (a known failure code) it also notes on the attempt why the holder
-   * stopped; it never changes the phase or the workspace's provisioning
-   * state.
-   */
   releaseCreationLease(
     lease: CloudRepositoryCreationLease,
     errorCode?: CloudRepositoryFailureCode,
@@ -372,50 +237,21 @@ export interface CloudRepositoryStore {
     lease: CloudRepositoryCreationLease,
     progress: CloudRepositoryCreationProgress,
   ): Promise<CloudRepositoryFencedResult<CloudRepositoryCreationPhase>>;
-  /**
-   * Late receipt: records GitHub's repository id for a CREATE_DISPATCHED
-   * attempt of this lease's user and identity, even after the lease lapsed or
-   * was taken over. Sets the id only while none is stored, never advances the
-   * phase and never replaces a different receipt.
-   */
   recordCreationReceipt(
     lease: CloudRepositoryCreationLease,
     providerRepoId: string,
   ): Promise<CloudRepositoryReceiptResult>;
-  /**
-   * Persists the Core template id and per-row project/mount ids under the
-   * full fence. An ordinal with no row for the workspace is
-   * `invalid-transition`, and nothing is written.
-   */
   recordRepositoryCoreResources(
     lease: CloudRepositoryCreationLease,
     resources: CloudRepositoryCoreResources,
   ): Promise<CloudRepositoryFencedResult<null>>;
-  /**
-   * Publishes READY (template revision 1), completes the attempt and frees
-   * the lease. Requires the template, every repository's project and mount,
-   * and a valid manifest snapshot.
-   */
   settleCreationAttempt(
     lease: CloudRepositoryCreationLease,
   ): Promise<CloudRepositoryFencedResult<null>>;
-  /**
-   * Publishes a failure under the full fence: a known failure code on the
-   * attempt and (when linked, and not READY) FAILED on the workspace, then
-   * frees the lease. A holder whose authorization or lease is gone is
-   * refused; it can still `releaseCreationLease(lease, errorCode)`.
-   */
   failCreationAttempt(
     lease: CloudRepositoryCreationLease,
     errorCode: CloudRepositoryFailureCode,
   ): Promise<CloudRepositoryFencedResult<null>>;
-  /**
-   * The publication primitive: checks the full fence under row locks, then
-   * runs `write` in the same transaction. `write` must not perform network
-   * I/O or write the GitHub connection; throwing `CloudRepositoryFenceAbort`
-   * rolls back and returns its refusal; any other throw rolls back and
-   * propagates.
-   */
   runFencedAttemptWrite<T>(
     lease: CloudRepositoryCreationLease,
     write: (
@@ -426,15 +262,9 @@ export interface CloudRepositoryStore {
 }
 
 export interface CloudRepositoryStoreOptions {
-  /** Another database client (integration tests); defaults to the facade. */
   readonly db?: RootPrismaClient;
-  /** Lease clock; defaults to wall time. */
   readonly now?: () => Date;
 }
-
-// ---------------------------------------------------------------------------
-// Validation
-// ---------------------------------------------------------------------------
 
 type Tx = Prisma.TransactionClient;
 
@@ -472,7 +302,6 @@ function assertLease(lease: CloudRepositoryCreationLease): void {
   }
 }
 
-/** Whitespace or a control character never occurs in a valid ref name. */
 function hasSpaceOrControl(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
     const code = value.charCodeAt(index);
@@ -540,11 +369,6 @@ function readIdentityFields(
   };
 }
 
-/**
- * Stored children: 1 to 15, unique manifest ids of at most 100 characters,
- * every repository distinct from the root and each other, and never children
- * of their own.
- */
 function readChildren(
   value: unknown,
   rootRepoId: string,
@@ -577,7 +401,6 @@ function readChildren(
   return children;
 }
 
-/** JSON without `children` (every single-repository identity) has none. */
 function readIdentity(value: unknown): CloudRepositoryResolvedIdentity | null {
   if (!isRecord(value)) return null;
   const root = readIdentityFields(value);
@@ -603,10 +426,6 @@ function coreId(value: string | undefined, name: string): string | null {
   if (!isUuid(value)) throw new RangeError(`${name} must be a UUID`);
   return canonicalizeUuid(value);
 }
-
-// ---------------------------------------------------------------------------
-// Stored JSON
-// ---------------------------------------------------------------------------
 
 function sourceJson(
   source: CloudRepositorySourceInput,
@@ -656,7 +475,6 @@ function identityFieldsJson(identity: IdentityFields): Prisma.InputJsonObject {
   };
 }
 
-/** A single-repository identity is stored exactly as before REG-3023. */
 function identityJson(
   identity: CloudRepositoryResolvedIdentity,
 ): Prisma.InputJsonObject {
@@ -673,7 +491,6 @@ function identityJson(
   };
 }
 
-/** Only exact parser output is stored, so every stored request re-reads. */
 function requireNormalizedRequest(
   request: CloudRepositoryCreateRequest,
 ): CloudRepositoryCreateRequest {
@@ -690,10 +507,6 @@ function requireNormalizedRequest(
   }
   return parsed.request;
 }
-
-// ---------------------------------------------------------------------------
-// Rows
-// ---------------------------------------------------------------------------
 
 const ATTEMPT_FIELDS = {
   id: true,
@@ -748,7 +561,6 @@ const WORKSPACE_SUMMARY_FIELDS = {
   repositoryProvisioningState: true,
 } as const;
 
-/** Thrown when stored data no longer satisfies its own invariants. */
 function corrupt(what: string): Error {
   return new Error(`Stored repository creation ${what} is invalid`);
 }
@@ -862,21 +674,12 @@ function toFencedWorkspace(row: WorkspaceRow): CloudRepositoryFencedWorkspace {
   };
 }
 
-// ---------------------------------------------------------------------------
-// The fence: locks and checks, always in this order
-// ---------------------------------------------------------------------------
-
 interface Binding {
   readonly userId: number;
   readonly githubAccountId: string;
   readonly generation: number;
 }
 
-/**
- * 1. The connection. FOR SHARE blocks a concurrent Disconnect, reauth or
- * generation bump (each an UPDATE of this row) until commit without
- * serializing this user's other fenced writes against each other.
- */
 async function checkConnection(
   tx: Tx,
   binding: Binding,
@@ -899,10 +702,6 @@ async function checkConnection(
   return null;
 }
 
-/**
- * 2. The attempt, scoped to its owner: another user's key reads as absent and
- * is never locked, so probing a key cannot hold up its owner.
- */
 async function lockAttempt(
   tx: Tx,
   userId: number,
@@ -944,13 +743,11 @@ type WorkspaceCheck =
   | { readonly refusal: CloudRepositoryFenceRefusal }
   | { readonly refusal: null; readonly workspace: WorkspaceRow | null };
 
-/** 3. The linked workspace, under the shared lifecycle lock. */
 async function checkWorkspace(
   tx: Tx,
   row: AttemptRow,
 ): Promise<WorkspaceCheck> {
   if (row.cloudWorkspaceId === null) {
-    // A created workspace whose row is gone (FK set null) is never relinked.
     return isWorkspacePhase(row.phase)
       ? { refusal: 'workspace-purged' }
       : { refusal: null, workspace: null };
@@ -972,9 +769,7 @@ async function checkWorkspace(
 }
 
 interface FenceScope {
-  /** Check the GitHub connection first (every publication; not release). */
   readonly connection: boolean;
-  /** Check (and lock) the linked workspace's lifecycle. */
   readonly workspace: boolean;
 }
 
@@ -1041,7 +836,6 @@ async function runFenced<T>(
   }
 }
 
-/** Every write to a locked attempt also compares the token. */
 async function updateLockedAttempt(
   tx: Tx,
   state: CloudRepositoryFencedState,
@@ -1057,10 +851,6 @@ async function updateLockedAttempt(
 }
 
 const RELEASED = { leaseToken: null, leaseExpiresAt: null } as const;
-
-// ---------------------------------------------------------------------------
-// Phase rules
-// ---------------------------------------------------------------------------
 
 function identityMatchesRequest(
   identity: CloudRepositoryResolvedIdentity,
@@ -1088,7 +878,6 @@ function progressAllowed(
     case 'CREATE_DISPATCHED':
       return createNew && attempt.phase === 'ADMITTED';
     case 'ADMITTED':
-      // Only the holder that saw the POST's outcome may undo the dispatch.
       return (
         attempt.phase === 'CREATE_DISPATCHED' &&
         attempt.providerRepoId === null &&
@@ -1147,7 +936,6 @@ function progressData(
   }
 }
 
-/** Set-once: a stored id may be repeated, never replaced. */
 function setOnce(
   stored: string | null,
   next: string | null,
@@ -1164,26 +952,6 @@ const VISIBILITY = {
   internal: 'INTERNAL',
 } as const;
 
-// ---------------------------------------------------------------------------
-// Fenced helpers for workspace insertion (A6)
-// ---------------------------------------------------------------------------
-
-/**
- * Inside `runFencedAttemptWrite`, after inserting a REPOSITORY workspace
- * (PENDING, with its manifest snapshot) for the attempt's user: inserts its
- * repository rows from the attempt's frozen identity and links the attempt
- * (IDENTITY_RESOLVED -> WORKSPACE_CREATED). A single repository is ordinal 0
- * mounted at its name. A multi-repo root (REG-3023) is ordinal 0 mounted at
- * `workspace`, and child i is ordinal i + 1 at `workspace/repos/<id>`. The
- * GitHub display metadata in `input.repository` is the root's; child i's is
- * `input.children[i]` (without it a child carries none beyond the root's
- * verification time). Throws
- * `CloudRepositoryFenceAbort('invalid-transition')`, rolling the whole write
- * back, unless the attempt is IDENTITY_RESOLVED and unlinked and the
- * workspace is that user's active, PENDING REPOSITORY workspace owned by
- * `input.ownerOrganizationId` (the resolved internal org id; null is
- * Personal).
- */
 export async function linkCreationAttemptWorkspace(
   tx: Prisma.TransactionClient,
   state: CloudRepositoryFencedState,
@@ -1278,10 +1046,6 @@ export async function linkCreationAttemptWorkspace(
   });
 }
 
-// ---------------------------------------------------------------------------
-// Store
-// ---------------------------------------------------------------------------
-
 async function readWorkspaceSummary(
   db: RootPrismaClient,
   workspaceId: number | null,
@@ -1306,8 +1070,6 @@ async function claimCreationAttempt(
   assertGitHubId(input.githubAccountId, 'githubAccountId');
   const request = requireNormalizedRequest(input.request);
   const requestFingerprint = fingerprintCloudRepositoryRequest(request);
-  // INSERT ... ON CONFLICT DO NOTHING: a concurrent claim of the same key
-  // waits for the first insert and then reads the winner below.
   const inserted = await db.cloudRepositoryCreationAttempt.createMany({
     data: [
       {
@@ -1437,8 +1199,6 @@ async function recordCreationReceipt(
     userId: lease.userId,
     githubAccountId: lease.githubAccountId,
   };
-  // One guarded statement; deliberately neither the token nor the expiry: a
-  // takeover may have replaced the lease while the POST was answering.
   const recorded = await db.cloudRepositoryCreationAttempt.updateMany({
     where: { ...owner, phase: 'CREATE_DISPATCHED', providerRepoId: null },
     data: { providerRepoId },
@@ -1483,7 +1243,6 @@ function rowCoreIds(
   });
 }
 
-/** Checks every row before writing any, so a refusal writes nothing. */
 async function recordCoreResources(
   tx: Tx,
   state: CloudRepositoryFencedState,
@@ -1612,8 +1371,6 @@ async function fail(
 ): Promise<null> {
   await updateLockedAttempt(tx, state, { errorCode, ...RELEASED });
   if (state.workspace !== null) {
-    // Never downgrade READY (a READY workspace's attempt is COMPLETE and
-    // already refused by the fence; the predicate keeps that true).
     await tx.cloudWorkspace.updateMany({
       where: {
         id: state.workspace.id,
@@ -1628,7 +1385,6 @@ async function fail(
   return null;
 }
 
-/** The Prisma-backed store. Pass a client or clock to override defaults. */
 export function createCloudRepositoryStore(
   options: CloudRepositoryStoreOptions = {},
 ): CloudRepositoryStore {

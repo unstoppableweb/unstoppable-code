@@ -20,7 +20,6 @@ import type { SupportArticle } from '@/lib/support/support-schema';
 export const LLMS_TXT_BLOG_POST_LIMIT = 10;
 
 interface LlmsTxtOptions {
-  /** The served brand; its canonical marketing origin governs its aliases. */
   brand: WebBrandRuntime;
   brandName: string;
   summary: string;
@@ -29,7 +28,6 @@ interface LlmsTxtOptions {
   blogOrigin: string;
   blogPosts: readonly BlogPost[];
   supportArticles: readonly SupportArticle[];
-  /** Public client source; adds an external Product line when declared. */
   sourceRepository?: { url: string; license: string } | null;
 }
 
@@ -44,17 +42,13 @@ function plainText(value: string): string {
 }
 
 function markdownText(value: string): string {
-  // Escaping ASCII punctuation also prevents HTML/entity and Markdown injection.
   return plainText(value).replace(/[!-/:-@\[-`{-~]/g, '\\$&');
 }
 
 function markdownDestination(url: string): string {
-  // URL has already serialized whitespace and HTML delimiters. Preserve existing
-  // percent escapes and encode only Markdown's destination delimiters.
   return url.replaceAll('(', '%28').replaceAll(')', '%29');
 }
 
-/** Pure, deterministic catalog of eligible public pages and discovery resources. */
 export function buildLlmsTxt(options: LlmsTxtOptions): string {
   const { content, origin, blogOrigin, blogPosts, supportArticles } = options;
   const eligible = new Set(
@@ -96,7 +90,6 @@ export function buildLlmsTxt(options: LlmsTxtOptions): string {
     if (lines.length > 0) sections.push(`## ${title}\n\n${lines.join('\n')}`);
   }
 
-  // The repository is off-site, so it bypasses the sitemap eligibility check.
   const sourceRepository = options.sourceRepository;
   const sourceRepositoryLines = sourceRepository
     ? [

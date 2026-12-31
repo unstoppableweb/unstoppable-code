@@ -1,7 +1,3 @@
-// A cloud chat's delegates, live, over the browser's web core connection
-// (CAN-6303). The store is shared with the desktop in
-// `@canopy/app-state/core-cowork`; this binds it to the page's connection.
-
 import {
   createCloudManagedDelegationStore,
   type CloudDelegationChatScope,

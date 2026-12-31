@@ -171,7 +171,6 @@ async function reconcileUpdate(
   }
 }
 
-/** Updates project metadata using the same revisioned service as the browser route. */
 export const orgProjectUpdate = defineTool<
   OrgProjectUpdateInput,
   OrgProjectWriteOutput

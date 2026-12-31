@@ -2,12 +2,6 @@ import { visibleMembershipWhere } from './personal-organization';
 import { prisma } from '@/lib/prisma';
 import type { OrganizationRole } from './types';
 
-/**
- * The caller's role per internal organization id, read from
- * `OrganizationUser` (CAN-2940). One query for every organization in a
- * response; an organization without a row (a race with removal, or a service
- * account) simply yields no role, and the wire field stays absent.
- */
 export async function loadOrganizationRolesForUser(
   userId: number,
   organizationIds: readonly number[],

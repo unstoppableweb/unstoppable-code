@@ -206,11 +206,9 @@ export type NormalizeWatchGitHubItemsRequestResult =
   | { ok: true; value: NormalizedWatchGitHubItemsRequest }
   | Extract<WatchGitHubItemsResult, { ok: false }>;
 
-/** Fully validated pull request watcher request, items in request order. */
 export interface NormalizedWatchGitHubPullRequestsRequest {
   family: 'pull_request';
   items: GitHubPullRequestTarget[];
-  /** Omitted for the default (merge, close, and queue removal only). */
   notifyOn?: GitHubPullRequestNotificationSelection;
   label?: string;
   followUpInstruction?: string;
@@ -317,11 +315,6 @@ function hasInvalidScalarFields(value: Record<string, unknown>): boolean {
   );
 }
 
-/**
- * Validate a WatchGitHubItems request and route it to one target family.
- * Pull request items are fully normalized here (no GitHub request needed);
- * workflow-run items keep raw references for the async run resolver.
- */
 export function normalizeWatchGitHubItemsFamilyRequest(
   input: unknown,
   options: { repositoryCandidates?: readonly string[] } = {},
@@ -369,7 +362,6 @@ export function isDefaultPullRequestNotificationSelection(
   return !selection.queueEntered && selection.queuePhases.length === 0;
 }
 
-/** `"any"` or a list of known phases, deduplicated in lifecycle order. */
 function normalizeQueuePhases(value: unknown): PrMergeQueueKnownPhase[] | null {
   if (value === undefined) return [];
   if (value === 'any') return [...PR_MERGE_QUEUE_KNOWN_PHASES];
@@ -379,10 +371,6 @@ function normalizeQueuePhases(value: unknown): PrMergeQueueKnownPhase[] | null {
   return PR_MERGE_QUEUE_KNOWN_PHASES.filter((phase) => value.includes(phase));
 }
 
-/**
- * Normalize pull request `notifyOn`; `selection` is omitted for the default
- * (absent, `{}`, or a queue selection that selects nothing).
- */
 function normalizePullRequestNotifyOn(
   value: unknown,
 ):
@@ -421,11 +409,6 @@ function normalizePullRequestNotifyOn(
     : { ok: true, selection };
 }
 
-/**
- * Validate the bounded workflow-run request envelope without resolving
- * workflow references. Pull request items are rejected; route mixed-family
- * callers through {@link normalizeWatchGitHubItemsFamilyRequest}.
- */
 export function normalizeWatchGitHubItemsRequest(
   input: unknown,
 ): NormalizeWatchGitHubItemsRequestResult {
@@ -547,7 +530,6 @@ function normalizeWorkflowRunRequest(
   };
 }
 
-/** Validate and canonicalize a model-supplied WatchGitHubItems request. */
 export function normalizeWatchGitHubItemsInput(
   input: unknown,
 ): NormalizeWatchGitHubItemsResult {
@@ -643,7 +625,6 @@ export function normalizeWatchGitHubItemsInput(
 
 const MAX_GITHUB_WATCHER_DISPLAY_SAMPLES = 5;
 
-/** Persisted only when it differs from the default; phases are unique. */
 function isPersistedPullRequestNotificationSelection(
   value: unknown,
 ): value is GitHubPullRequestNotificationSelection {
@@ -663,7 +644,6 @@ function isPersistedPullRequestNotificationSelection(
   });
 }
 
-/** Strict shape check for a persisted `github_pull_requests` target. */
 export function isPersistedGitHubPullRequestTarget(
   value: unknown,
 ): value is Extract<AppAdvisorWatcherTarget, { kind: 'github_pull_requests' }> {

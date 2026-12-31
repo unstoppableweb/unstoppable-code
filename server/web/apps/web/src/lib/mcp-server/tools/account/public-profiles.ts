@@ -332,7 +332,6 @@ function projectPublicProfile(
   };
 }
 
-/** Returns only the caller's public-profile settings and optional handle check. */
 export const accountPublicProfileGet = defineTool({
   name: 'account_public_profile_get',
   server: 'account',
@@ -407,7 +406,6 @@ export const accountPublicProfileGet = defineTool({
   },
 });
 
-/** Updates the caller's opt-in public profile through its settings service. */
 export const accountPublicProfileUpdate = defineTool({
   name: 'account_public_profile_update',
   server: 'account',
@@ -513,7 +511,6 @@ export const accountPublicProfileUpdate = defineTool({
   },
 });
 
-/** Returns the public DTO for an enabled profile owned by an active user. */
 export const publicProfileGet = defineTool({
   name: 'public_profile_get',
   server: 'account',

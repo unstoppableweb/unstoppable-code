@@ -14,28 +14,10 @@ import {
 } from '@canopy/ui-shared/components';
 
 export interface QueuedEditComposerSlotProps {
-  /**
-   * The queued-message editor while one is open, otherwise null. It takes the
-   * composer's place in the chat column.
-   */
   readonly editor: ReactElement | null;
-  /** The chat's composer. */
   readonly children: ReactNode;
 }
 
-/**
- * The composer position of a chat surface, shared by every host (CAN-3607).
- *
- * Editing a queued message happens in the composer's place rather than in a
- * second editor inside the transcript. The composer stays mounted, only
- * hidden, so the person's unsent draft, attachments and caret come back
- * exactly as they were when the edit is saved or cancelled. When the edit
- * ends while focus was in the editor, focus returns to the composer at its
- * last caret.
- *
- * Whichever of the two shows hosts the composer tray (the compact queue),
- * so the tray stays on the visible box.
- */
 export function QueuedEditComposerSlot({
   editor,
   children,
@@ -44,9 +26,6 @@ export function QueuedEditComposerSlot({
   const composerRef = useRef<HTMLDivElement>(null);
   const editorFocusedRef = useRef(false);
   const wasEditingRef = useRef(editing);
-  // The composer's last caret. A rich-text composer keeps no DOM selection
-  // of its own once the editor takes it, and focusing it again would put
-  // the caret at the start of the draft.
   const composerCaretRef = useRef<Range | null>(null);
 
   useEffect(() => {
@@ -79,8 +58,6 @@ export function QueuedEditComposerSlot({
     );
     if (!input) return;
     input.focus();
-    // A textarea keeps its own selection; a contenteditable needs its caret
-    // put back.
     const caret = composerCaretRef.current;
     if (
       input instanceof HTMLTextAreaElement ||
@@ -116,8 +93,6 @@ export function QueuedEditComposerSlot({
         className={editing ? 'hidden' : 'contents'}
         data-queued-edit-hidden={editing ? 'true' : undefined}
       >
-        {/* The hidden composer leaves the chat's one-notice slot to the
-            editor, so its notices neither hold the slot nor drop. */}
         <ComposerNoticeSuspend suspended={editing}>
           <ComposerTrayHost active={!editing}>{children}</ComposerTrayHost>
         </ComposerNoticeSuspend>

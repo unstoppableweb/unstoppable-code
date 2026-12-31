@@ -1,31 +1,3 @@
-/**
- * Organization skills and plugins for every project (CAN-6236, CAN-6237,
- * CAN-6238). The web core serves an organization's defaults and each
- * organization project's own setup, and every reader (desktop sessions, cloud
- * chats, the settings pages) trusts what these operations answer. The test
- * drives the four operations through their web core handlers over an
- * in-memory store: who may read and write, the revision compare-and-set,
- * keyed replays, item validation, and the resolution
- * `added ∪ (defaults − removed)`. A break here lets a member change the
- * team's setup, loses an admin's change, or loads a removed item everywhere.
- *
- * Cloud chats read the same defaults (CAN-6237, web): a chat in a workspace
- * the organization owns inherits them beside the workspace's own, as refs
- * owned by the organization, picks up a change on its next turn, and loses an
- * organization pick the defaults no longer hold; a Personal workspace is
- * unchanged, and pruning an unavailable organization ref leaves a person's
- * own ref of the same item. A managed write that resends an organization
- * default without its owner keeps it the organization's, an item withdrawn
- * without a revision change makes a bundle that carries it stale, and a chat
- * from before overrides gains a new organization default.
- *
- * Organization connections (CAN-6246, CAN-6248) sit beside the other items:
- * an admin names the organization's own connections as defaults or project
- * additions, and limits a connection's tools in one project. A writer from
- * before connectors (no `connectors` field) must never drop them, and another
- * organization's or a person's connection must never be accepted. A break
- * here shares a connection with the wrong project or silently unshares it.
- */
 jest.mock('server-only', () => ({}));
 jest.mock('@/lib/feature-flags/context', () => ({
   buildBrowserUserFeatureFlagContext: async () => ({
@@ -102,7 +74,7 @@ import {
   withOnlyAllowedOrganizationOverrides,
   withSelectionOwnersRestored,
 } from '@/lib/capabilities/plugin-selection-overrides';
-import type { Prisma } from '../../../../generated/client';
+import { Prisma } from '../../../../generated/client';
 import { readOrganizationCapabilityLayer } from '../organization-layer';
 import { CapabilitySetupSuggestedBotItemSchema } from '@canopy/protocol/canopy-core';
 import type {
@@ -156,7 +128,6 @@ const OTHER_PROJECT = '00000000-0000-4000-8000-0000000000b2';
 const ADMIN = 10;
 const MEMBER = 11;
 const STRANGER = 12;
-/** A plain member who administers the project because they created it. */
 const CREATOR = 13;
 const OWNER = 14;
 
@@ -180,7 +151,6 @@ const SLACK = connector('00000000-0000-4000-8000-00000000d001');
 const LINEAR = connector('00000000-0000-4000-8000-00000000d002');
 const OTHER_ORG_SLACK = connector('00000000-0000-4000-8000-00000000d003');
 const PERSONAL_SLACK = connector('00000000-0000-4000-8000-00000000d004');
-/** People the shared connections use rule lets use the project's. */
 const sharedConnectionUsers = new Set<number>();
 const connectorRecords: ConnectorRecord[] = [
   {
@@ -223,7 +193,6 @@ const connectorRecords: ConnectorRecord[] = [
   },
 ];
 
-/** Bots shared with the whole of each organization (CAN-9817). */
 const DESIGN_BOT = '00000000-0000-4000-8000-00000000e001';
 const TRIAGE_BOT = '00000000-0000-4000-8000-00000000e002';
 const TEAM_BOT = '00000000-0000-4000-8000-00000000e003';
@@ -232,16 +201,9 @@ let orgBots: Array<{
   name: string;
   description: string | null;
   contentHash: string;
-  /** The organization the Bot is shared with; null for a person or team. */
   organizationId: number | null;
-  /** What the `custom_bots` trigger keeps: one more per audience change. */
   shareVersion: number;
 }> = [];
-/**
- * Changes who a Bot is shared with the way any server does, older or rolled
- * back, with no prune: the database trigger bumps its share version
- * (rule S). `null` makes it a person's or a team's; `undefined` deletes it.
- */
 function moveBot(id: string, organizationId: number | null | undefined) {
   orgBots = orgBots.flatMap((record) =>
     record.id !== id
@@ -257,13 +219,9 @@ function moveBot(id: string, organizationId: number | null | undefined) {
           ],
   );
 }
-/** The fake `suggested_bot_hides` rows (CAN-9818): member|org|Bot. */
 let suggestedBotHides = new Set<string>();
-/** The members whose role a write read under a row lock, in order. */
 let roleLocks: number[] = [];
-/** A member whose demotion committed before the write's role lock. */
 let demotedBeforeRoleLock: number | null = null;
-/** A member who has since left the organization. */
 let departedMember: number | null = null;
 
 let catalog: Array<RecommendedCatalogServer & { brandId: string }> = [];
@@ -285,7 +243,6 @@ function memoryStore(): CapabilitySetupStore {
       organizationId: ORG.id,
       shareVersion: 1,
     },
-    // Shared with another organization, so never ORG's to suggest.
     {
       id: TEAM_BOT,
       name: 'Other Bot',
@@ -349,7 +306,6 @@ function memoryStore(): CapabilitySetupStore {
       brandId: 'test-brand',
     },
     {
-      // A URL the catalog accepts but longer than 512 UTF-16 code units.
       key: 'long-logo',
       name: 'Long logo',
       logoUrl: `https://x.test/${'\u{1F600}'.repeat(300)}.png`,
@@ -363,11 +319,17 @@ function memoryStore(): CapabilitySetupStore {
     connectorItems: [] as unknown,
     recommendedConnectorItems: [] as unknown,
     suggestedBotItems: [] as unknown,
+    issueTracker: null as unknown,
     revision: 0,
   };
   const setups = new Map<
     number,
-    { setup: unknown; recommendedConnectorSetup: unknown; revision: number }
+    {
+      setup: unknown;
+      recommendedConnectorSetup: unknown;
+      issueTracker?: unknown;
+      revision: number;
+    }
   >();
   records = [
     {
@@ -439,13 +401,14 @@ function memoryStore(): CapabilitySetupStore {
         suggestedBotItems: JSON.parse(
           JSON.stringify(written.suggestedBotItems),
         ),
+        issueTracker:
+          written.issueTracker === undefined
+            ? defaults.issueTracker
+            : written.issueTracker,
         revision: expected + 1,
       };
       return { ok: true, revision: defaults.revision };
     },
-    // A member's hides (CAN-9818): one row per member, organization and Bot
-    // however often it is set, as the unique key keeps it; an id no Bot has
-    // sets nothing. A deleted Bot's hides go with it (cascade).
     suggestedBotHides: async (userId, organizationId, botIds) =>
       botIds.filter(
         (botId) =>
@@ -458,9 +421,6 @@ function memoryStore(): CapabilitySetupStore {
       else if (orgBots.some((record) => record.id === botId))
         suggestedBotHides.add(key);
     },
-    // One statement decides access and visibility (rule K): only a caller
-    // who is a member when the Bots are read, and for candidates an owner or
-    // admin, sees any; a ref matches only at its share version (rule S).
     organizationBots: async (organizationId, viewer, refs) =>
       orgBots
         .filter(
@@ -493,6 +453,7 @@ function memoryStore(): CapabilitySetupStore {
       setup: StoredProjectCapabilitySetup,
       expected,
       recommendedConnectorSetup,
+      issueTracker,
     ) => {
       const current = setups.get(id) ?? {
         setup: null,
@@ -503,6 +464,10 @@ function memoryStore(): CapabilitySetupStore {
       setups.set(id, {
         setup: JSON.parse(JSON.stringify(setup)),
         recommendedConnectorSetup,
+        issueTracker:
+          issueTracker === undefined
+            ? setups.get(id)?.issueTracker
+            : issueTracker,
         revision: expected + 1,
       });
       return { ok: true, revision: expected + 1 };
@@ -519,7 +484,6 @@ function memoryStore(): CapabilitySetupStore {
       connectorRecords.filter(
         (record) => record.ownerOrganizationId === organizationId,
       ),
-    // The shared connections use rule (CAN-6247): a direct or team grant.
     canUseSharedConnections: async (userId) =>
       sharedConnectionUsers.has(userId),
   };
@@ -729,6 +693,7 @@ describe('member recommended connectors (CAN-8460)', () => {
         connectorItems: [],
         recommendedConnectorItems: org.map(ref),
         suggestedBotItems: [],
+        issueTracker: null,
       },
       0,
       ADMIN,
@@ -738,6 +703,7 @@ describe('member recommended connectors (CAN-8460)', () => {
       { version: 1, added: [], removed: [], dismissedRecommendations: [] },
       0,
       { added: added.map(ref), removed: removed.map(ref) },
+      null,
     );
   }
 
@@ -910,6 +876,7 @@ describe('member recommended connectors (CAN-8460)', () => {
       },
       1,
       { added: [ref('linear')], removed: [] },
+      null,
     );
     expect((await list()).items.map((item) => item.serverKey)).toEqual([
       'slack',
@@ -938,6 +905,7 @@ describe('member recommended connectors (CAN-8460)', () => {
       },
       1,
       { added: [], removed: [ref('slack')] },
+      null,
     );
     expect((await list({ projectId: PROJECT })).items).toEqual([]);
     expect((await list()).items).toHaveLength(2);
@@ -962,7 +930,6 @@ describe('member recommended connectors (CAN-8460)', () => {
     ): Promise<unknown> =>
       (await list(params)).items.find((item) => item.serverKey === 'slack')
         ?.scopes;
-    // Read back on that project's read; the organization-wide one is untouched.
     expect(await slackScopes({ projectId: PROJECT })).toMatchObject([
       { kind: 'organization', dismissed: true },
     ]);
@@ -974,6 +941,7 @@ describe('member recommended connectors (CAN-8460)', () => {
       { version: 1, added: [], removed: [], dismissedRecommendations: [] },
       1,
       { added: [ref('linear')], removed: [ref('slack')] },
+      null,
     );
     await expect(
       dismiss(projectScope, 'slack', true, 'switched-off'),
@@ -1040,7 +1008,6 @@ describe('member recommended connectors (CAN-8460)', () => {
       after,
     });
     const none = { added: [], removed: [] };
-    // Leaving the organization clears it there and in projects inheriting it.
     expect(
       recommendationsLeaving(defaults(['slack', 'jira'], ['jira']), [
         project(none, none),
@@ -1049,13 +1016,10 @@ describe('member recommended connectors (CAN-8460)', () => {
       { scopeKey: 'organization', serverKeys: ['slack'] },
       { scopeKey: `project:${PROJECT}`, serverKeys: ['slack'] },
     ]);
-    // A project that still adds it keeps its own Not now.
     const adds = { added: [ref('slack')], removed: [] };
     expect(
       recommendationsLeaving(defaults(['slack'], []), [project(adds, adds)]),
     ).toEqual([{ scopeKey: 'organization', serverKeys: ['slack'] }]);
-    // Switching off an inherited one, or dropping an addition, clears only
-    // that project.
     expect(
       recommendationsLeaving(defaults(['slack'], ['slack']), [
         project(
@@ -1077,6 +1041,7 @@ describe('member recommended connectors (CAN-8460)', () => {
       createPrismaRecommendedConnectorsStore,
     } = jest.requireActual<typeof import('../prisma-store')>('../prisma-store');
     const calls: unknown[] = [];
+    const trackers: unknown[] = [];
     let stored: { defaults: unknown; project: unknown } = {
       defaults: [ref('slack')],
       project: { added: [ref('linear')], removed: [] },
@@ -1098,8 +1063,9 @@ describe('member recommended connectors (CAN-8460)', () => {
           recommendedConnectorItems: stored.defaults,
         }),
         updateMany: async (args: {
-          data: { recommendedConnectorItems: unknown };
+          data: { recommendedConnectorItems: unknown; issueTracker?: unknown };
         }) => {
+          trackers.push(args.data.issueTracker);
           stored = { ...stored, defaults: args.data.recommendedConnectorItems };
           return { count: 1 };
         },
@@ -1114,8 +1080,12 @@ describe('member recommended connectors (CAN-8460)', () => {
           { externalId: PROJECT, recommendedConnectorSetup: stored.project },
         ],
         updateMany: async (args: {
-          data: { recommendedConnectorSetup: unknown };
+          data: {
+            recommendedConnectorSetup: unknown;
+            capabilityIssueTracker?: unknown;
+          };
         }) => {
+          trackers.push(args.data.capabilityIssueTracker);
           stored = { ...stored, project: args.data.recommendedConnectorSetup };
           return { count: 1 };
         },
@@ -1131,7 +1101,6 @@ describe('member recommended connectors (CAN-8460)', () => {
         },
       },
     };
-    // A transaction double: only the delegates these writes use.
     const db = tx as unknown as Parameters<
       typeof createPrismaCapabilitySetupStore
     >[0];
@@ -1143,6 +1112,7 @@ describe('member recommended connectors (CAN-8460)', () => {
         connectorItems: [],
         recommendedConnectorItems: [],
         suggestedBotItems: [],
+        issueTracker: null,
       },
       1,
       ADMIN,
@@ -1176,6 +1146,7 @@ describe('member recommended connectors (CAN-8460)', () => {
       { version: 1, added: [], removed: [], dismissedRecommendations: [] },
       1,
       { added: [], removed: [] },
+      null,
     );
     expect(calls).toEqual([
       ['lock', 'exclusive', ORG.id],
@@ -1189,6 +1160,37 @@ describe('member recommended connectors (CAN-8460)', () => {
           },
         },
       ],
+    ]);
+    trackers.length = 0;
+    const tracker = { providerId: 'linear', site: null };
+    for (const issueTracker of [undefined, null, tracker]) {
+      await setupStore.writeDefaults(
+        ORG.id,
+        {
+          items: [],
+          connectorItems: [],
+          recommendedConnectorItems: [],
+          suggestedBotItems: [],
+          issueTracker,
+        },
+        1,
+        ADMIN,
+      );
+      await setupStore.writeProjectSetup(
+        100,
+        { version: 1, added: [], removed: [], dismissedRecommendations: [] },
+        1,
+        { added: [], removed: [] },
+        issueTracker,
+      );
+    }
+    expect(trackers).toStrictEqual([
+      undefined,
+      undefined,
+      Prisma.DbNull,
+      Prisma.DbNull,
+      tracker,
+      tracker,
     ]);
     calls.length = 0;
     const memberStore = createPrismaRecommendedConnectorsStore(db);
@@ -1218,7 +1220,6 @@ describe('suggested Bots (CAN-9817)', () => {
     botId,
     shareVersion,
   });
-  // Readers parse each entry on its own.
   const refsOf = (entries: unknown) =>
     (Array.isArray(entries) ? entries : []).map(
       (entry) => CapabilitySetupSuggestedBotItemSchema.parse(entry).ref,
@@ -1262,7 +1263,6 @@ describe('suggested Bots (CAN-9817)', () => {
       ),
     ).toMatchObject({ kind: 'permission_denied' });
 
-    // Members read the suggestion; only editors are offered candidates.
     const member = await defaultsGet(MEMBER, {
       organizationId: ORG.externalId,
     });
@@ -1276,8 +1276,6 @@ describe('suggested Bots (CAN-9817)', () => {
   });
 
   it('authorizes the write by the role read under a row lock, so a demotion that commits first refuses it (rule L)', async () => {
-    // The unlocked check saw ADMIN; the demotion committed before the write
-    // held the membership row (`FOR SHARE`), so the locked read decides.
     demotedBeforeRoleLock = ADMIN;
     expect(
       await refusal(
@@ -1291,7 +1289,6 @@ describe('suggested Bots (CAN-9817)', () => {
       (await defaultsGet(MEMBER, { organizationId: ORG.externalId }))
         .suggestedBots?.items,
     ).toEqual([]);
-    // Still an admin: the write goes through.
     demotedBeforeRoleLock = null;
     await defaultsUpdate(ADMIN, suggest([bot(DESIGN_BOT)], 0, 'kept'));
     expect(roleLocks).toEqual([ADMIN, ADMIN]);
@@ -1310,7 +1307,6 @@ describe('suggested Bots (CAN-9817)', () => {
         code: 'core.catalog.capabilitySetup.invalidItem',
       });
     await defaultsUpdate(ADMIN, suggest([bot(DESIGN_BOT)], 0, 'on'));
-    // A writer from before suggestions leaves them as they are.
     const older = await defaultsUpdate(ADMIN, {
       organizationId: ORG.externalId,
       expectedRevision: 1,
@@ -1330,8 +1326,6 @@ describe('suggested Bots (CAN-9817)', () => {
       suggest([bot(TRIAGE_BOT)], 1, 'design-off'),
     );
     expect(refsOf(off.suggestedBots?.items)).toEqual([bot(TRIAGE_BOT)]);
-    // Stop sharing: the Bot is no longer the organization's, so no reader is
-    // shown it, and an admin can't turn it back on.
     moveBot(TRIAGE_BOT, null);
     expect(
       (await defaultsGet(MEMBER, { organizationId: ORG.externalId }))
@@ -1359,9 +1353,6 @@ describe('suggested Bots (CAN-9817)', () => {
     expect(
       await createPrismaCapabilitySetupStore(tx).lockRole(ORG.id, ADMIN),
     ).toBe('ADMIN');
-    // The first defaults insert takes the organization row's key-share lock
-    // for its foreign key; taking it here first keeps every path in the
-    // organization → membership order, so a demotion cannot deadlock it.
     expect(statements).toEqual([
       expect.stringMatching(/FROM organizations WHERE id = \? FOR KEY SHARE$/),
       expect.stringMatching(/FROM organization_users .* FOR SHARE$/),
@@ -1375,7 +1366,6 @@ describe('suggested Bots (CAN-9817)', () => {
       bot(DESIGN_BOT),
       bot(TRIAGE_BOT),
     ]);
-    // Renamed and one share stopped since: the retry shows what is live.
     moveBot(TRIAGE_BOT, null);
     orgBots = orgBots.map((record) =>
       record.id === DESIGN_BOT ? { ...record, name: 'Renamed Bot' } : record,
@@ -1385,8 +1375,6 @@ describe('suggested Bots (CAN-9817)', () => {
     expect(retried.suggestedBots?.items).toEqual([
       expect.objectContaining({ ref: bot(DESIGN_BOT), name: 'Renamed Bot' }),
     ]);
-    // The caller left the organization: the retry still answers the write's
-    // revision, but no Bot detail, id or hash.
     departedMember = ADMIN;
     const departed = await defaultsUpdate(ADMIN, params);
     expect(departed.revision).toBe(1);
@@ -1399,8 +1387,6 @@ describe('suggested Bots (CAN-9817)', () => {
       'a'.repeat(64),
     ])
       expect(text).not.toContain(leaked);
-    // A later write moved the defaults on: the block would answer for
-    // another revision, so the retry of the first write leaves it out.
     departedMember = null;
     await defaultsUpdate(ADMIN, suggest([bot(DESIGN_BOT)], 1, 'replay-later'));
     const stale = await defaultsUpdate(ADMIN, params);
@@ -1420,8 +1406,6 @@ describe('suggested Bots (CAN-9817)', () => {
       },
       'test-brand',
     );
-    // An older server replays the stored receipt as it is, without checking
-    // membership again, so it names no Bot.
     expect(receipt).not.toHaveProperty('suggestedBotIds');
     expect(JSON.stringify(receipt)).not.toContain(DESIGN_BOT);
     expect(
@@ -1430,7 +1414,6 @@ describe('suggested Bots (CAN-9817)', () => {
           .suggestedBots?.items,
       ),
     ).toEqual([bot(DESIGN_BOT)]);
-    // A receipt stored before this change parses; its ids are never echoed.
     const older = OrganizationDefaultsUpdateReceiptSchema.parse({
       ...receipt,
       suggestedBotIds: [TRIAGE_BOT],
@@ -1448,8 +1431,6 @@ describe('suggested Bots (CAN-9817)', () => {
       { organizationId: ORG.externalId, expectedRevision: 1, items: [] },
       'test-brand',
     );
-    // The role check passes; the membership is revoked before the Bots are
-    // read, in a statement of its own.
     const racing: CapabilitySetupStore = {
       ...store,
       role: async (organizationId, userId) => {
@@ -1544,19 +1525,15 @@ describe('suggested Bots (CAN-9817)', () => {
   ] as const)(
     'a suggestion lives only as long as the share it was approved under: a server that %s, with no prune, ends it (rule S)',
     async (history, moves: readonly (number | null | undefined)[]) => {
-      // Receipts outlive a test, so each history keys its own writes.
       const key = (step: string) => `rule-s-${step}-${history}`;
       const params = suggest([bot(DESIGN_BOT), bot(TRIAGE_BOT)], 0, key('on'));
       await defaultsUpdate(ADMIN, params);
-      // Any server, older or rolled back, changes the audience; only the
-      // database trigger runs, bumping the share version.
       for (const organizationId of moves) moveBot(DESIGN_BOT, organizationId);
       const live = orgBots.find(
         (record) =>
           record.id === DESIGN_BOT && record.organizationId === ORG.id,
       );
 
-      // Get, a fresh update without the block, and a replay: not suggested.
       const member = await defaultsGet(MEMBER, {
         organizationId: ORG.externalId,
       });
@@ -1573,13 +1550,11 @@ describe('suggested Bots (CAN-9817)', () => {
       });
       for (const result of [member, admin, replay, older])
         expect(refsOf(result.suggestedBots?.items)).toEqual([bot(TRIAGE_BOT)]);
-      // An admin is offered it again only at its new version.
       expect(refsOf(admin.suggestedBots?.candidates)).toEqual(
         live === undefined
           ? [bot(TRIAGE_BOT)]
           : expect.arrayContaining([bot(DESIGN_BOT, live.shareVersion)]),
       );
-      // A stale page that echoes the old ref cannot turn it back on.
       expect(
         await refusal(
           'core.catalog.organizationDefaults.update',
@@ -1588,7 +1563,6 @@ describe('suggested Bots (CAN-9817)', () => {
         ),
       ).toMatchObject({ code: 'core.catalog.capabilitySetup.invalidItem' });
       if (live === undefined) return;
-      // Turning it on again is a new approval at the candidate's version.
       const again = await defaultsUpdate(
         ADMIN,
         suggest(
@@ -1668,16 +1642,12 @@ describe('suggested Bots (CAN-9817)', () => {
       expect(migration).toContain(
         `NEW.${column} IS DISTINCT FROM OLD.${column}`,
       );
-    // Bumped when the audience changes, kept otherwise: an update never
-    // sets it.
     expect(migration).toContain(
       'NEW.share_version := OLD.share_version + 1; ELSE NEW.share_version := OLD.share_version;',
     );
   });
 
   it('keeps the suggestedBots block within an older reader’s 32,768-character budget at its largest (rule 3)', async () => {
-    // Fifty Bots shared with the organization, each with the longest name
-    // and description, made of characters JSON escapes; twenty suggested.
     const escaped = '"\u0001'.repeat(100);
     const ids = Array.from(
       { length: 50 },
@@ -1702,9 +1672,7 @@ describe('suggested Bots (CAN-9817)', () => {
       expect(refsOf(result.suggestedBots?.items)).toEqual(suggested);
       expect(isBoundedCanopyJsonValue(result.suggestedBots)).toBe(true);
     }
-    // Candidates are offered as far as the budget allows.
     expect(read.suggestedBots?.candidates.length).toBeGreaterThan(0);
-    // A desktop from before suggestions reads the block as unknown JSON.
     expect(
       CatalogOrganizationDefaultsGetResultSchema.omit({ suggestedBots: true })
         .catchall(CanopyJsonValueSchema)
@@ -1733,7 +1701,6 @@ describe('hiding a suggested Bot (CAN-9818)', () => {
       hidden,
       _meta: meta(key(name)),
     });
-  // Idempotency keys outlive a test's store, so each run's keys are new.
   let run = 0;
   const key = (name: string) => `${name}-${run}`;
   const hiddenFor = async (userId: number) =>
@@ -1757,11 +1724,9 @@ describe('hiding a suggested Bot (CAN-9818)', () => {
       botId: DESIGN_BOT,
       hidden: true,
     });
-    // The same key replays; another key keeps one hide.
     await hide(DESIGN_BOT, 'h1');
     await hide(DESIGN_BOT, 'h2');
     expect(await hiddenFor(MEMBER)).toEqual([DESIGN_BOT]);
-    // Items stay whole: an admin's card still lists the hidden Bot.
     expect(
       (
         await defaultsGet(ADMIN, { organizationId: ORG.externalId })
@@ -1770,8 +1735,6 @@ describe('hiding a suggested Bot (CAN-9818)', () => {
       ),
     ).toEqual([DESIGN_BOT, TRIAGE_BOT]);
     expect(await hiddenFor(ADMIN)).toBeUndefined();
-    // The organization updates the Bot, then shares it again and approves it
-    // at the new share version: still hidden.
     orgBots = orgBots.map((record) =>
       record.id === DESIGN_BOT
         ? { ...record, contentHash: 'd'.repeat(64) }
@@ -1788,7 +1751,6 @@ describe('hiding a suggested Bot (CAN-9818)', () => {
       _meta: meta(key('again')),
     });
     expect(await hiddenFor(MEMBER)).toEqual([DESIGN_BOT]);
-    // Clearing always succeeds and shows it again.
     await hide(DESIGN_BOT, 'show', false);
     expect(await hiddenFor(MEMBER)).toBeUndefined();
   });
@@ -1813,7 +1775,6 @@ describe('hiding a suggested Bot (CAN-9818)', () => {
 
   it('serves only hides of Bots suggested now (rule R)', async () => {
     await hide(TRIAGE_BOT, 'h');
-    // The organization stops suggesting it: the hide is not served.
     await defaultsUpdate(OWNER, {
       organizationId: ORG.externalId,
       expectedRevision: 1,
@@ -1861,8 +1822,6 @@ describe('organization defaults (CAN-6237)', () => {
     expect(written.items).toEqual([
       expect.objectContaining({ ref: REVIEW, name: 'Review', available: true }),
     ]);
-    // Mutation outcomes omit user attribution so idempotency replays never
-    // retain a name after account deletion.
     expect('sharedBy' in written.items[0]!).toBe(false);
   });
 
@@ -1899,6 +1858,157 @@ describe('organization defaults (CAN-6237)', () => {
   });
 });
 
+describe('issue tracker (CAN-11066)', () => {
+  const LINEAR = { providerId: 'linear', site: null };
+  const ACME = { providerId: 'acme-tracker', site: 'one.acme.example' };
+  let saves = 0;
+  const defaultsWrite = (
+    userId: number,
+    expectedRevision: number,
+    change: object,
+  ) =>
+    defaultsUpdate(userId, {
+      organizationId: ORG.externalId,
+      expectedRevision,
+      items: [],
+      _meta: meta(`tracker-default-${++saves}`),
+      ...change,
+    });
+  const projectWrite = (
+    userId: number,
+    expectedRevision: number,
+    change: object,
+  ) =>
+    setupUpdate(userId, {
+      projectId: PROJECT,
+      expectedRevision,
+      added: [],
+      removed: [],
+      dismissedRecommendations: [],
+      _meta: meta(`tracker-project-${++saves}`),
+      ...change,
+    });
+  const trackersOf = async (userId: number) =>
+    Promise.all(
+      [PROJECT, OTHER_PROJECT].map(
+        async (projectId) =>
+          (await setupGet(userId, { projectId })).issueTracker,
+      ),
+    );
+
+  it('reaches every project that made no choice, and keeps the choice of one that did', async () => {
+    expect(await trackersOf(MEMBER)).toEqual([
+      { chosen: null, organizationDefault: null },
+      { chosen: null, organizationDefault: null },
+    ]);
+
+    expect(
+      (await defaultsWrite(ADMIN, 0, { issueTracker: ACME })).issueTracker,
+    ).toEqual(ACME);
+    expect(await trackersOf(MEMBER)).toEqual([
+      { chosen: null, organizationDefault: ACME },
+      { chosen: null, organizationDefault: ACME },
+    ]);
+
+    expect(
+      (await projectWrite(CREATOR, 0, { issueTracker: LINEAR })).issueTracker,
+    ).toEqual({ chosen: LINEAR, organizationDefault: ACME });
+    await defaultsWrite(ADMIN, 1, { issueTracker: null });
+    expect(await trackersOf(MEMBER)).toEqual([
+      { chosen: LINEAR, organizationDefault: null },
+      { chosen: null, organizationDefault: null },
+    ]);
+
+    await projectWrite(CREATOR, 1, { issueTracker: null });
+    expect(await trackersOf(MEMBER)).toEqual([
+      { chosen: null, organizationDefault: null },
+      { chosen: null, organizationDefault: null },
+    ]);
+  });
+
+  it('is changed only by an owner or admin, or by who manages the project, and every member sees it', async () => {
+    await defaultsWrite(ADMIN, 0, { issueTracker: ACME });
+    for (const userId of [MEMBER, CREATOR])
+      expect(
+        await refusal('core.catalog.organizationDefaults.update', userId, {
+          organizationId: ORG.externalId,
+          expectedRevision: 1,
+          items: [],
+          issueTracker: LINEAR,
+          _meta: meta(`refused-${userId}`),
+        }),
+      ).toMatchObject({ kind: 'permission_denied' });
+    expect(
+      await refusal('core.catalog.projectSetup.update', MEMBER, {
+        projectId: PROJECT,
+        expectedRevision: 0,
+        added: [],
+        removed: [],
+        dismissedRecommendations: [],
+        issueTracker: LINEAR,
+        _meta: meta('refused-project'),
+      }),
+    ).toMatchObject({ kind: 'permission_denied' });
+    expect(
+      await defaultsGet(MEMBER, { organizationId: ORG.externalId }),
+    ).toMatchObject({ canEdit: false, revision: 1, issueTracker: ACME });
+    expect(
+      (await setupGet(MEMBER, { projectId: PROJECT })).issueTracker,
+    ).toEqual({ chosen: null, organizationDefault: ACME });
+  });
+
+  it('stays stored when this server can’t read it and a save does not name it', async () => {
+    const NEWER = { providerId: 'Newer Tracker', site: null };
+    await store.writeDefaults(
+      ORG.id,
+      {
+        items: [],
+        connectorItems: [],
+        recommendedConnectorItems: [],
+        suggestedBotItems: [],
+        issueTracker: NEWER,
+      },
+      0,
+      ADMIN,
+    );
+    await store.writeProjectSetup(
+      100,
+      { version: 1, added: [], removed: [], dismissedRecommendations: [] },
+      0,
+      { added: [], removed: [] },
+      NEWER,
+    );
+    expect((await defaultsWrite(ADMIN, 1, {})).issueTracker).toBeNull();
+    await projectWrite(ADMIN, 1, {});
+    expect((await store.readDefaults(ORG.id)).issueTracker).toEqual(NEWER);
+    expect((await store.readProjectSetup(100)).issueTracker).toEqual(NEWER);
+  });
+
+  it('is kept by a save that does not name it, and refuses a value that names no tracker', async () => {
+    await defaultsWrite(ADMIN, 0, { issueTracker: ACME });
+    await projectWrite(ADMIN, 0, { issueTracker: LINEAR });
+    await defaultsWrite(ADMIN, 1, { items: [REVIEW] });
+    await projectWrite(ADMIN, 1, { removed: [REVIEW] });
+    expect(await trackersOf(ADMIN)).toEqual([
+      { chosen: LINEAR, organizationDefault: ACME },
+      { chosen: null, organizationDefault: ACME },
+    ]);
+    for (const issueTracker of [
+      { providerId: 'github', site: null },
+      { providerId: 'acme-tracker', site: null, token: 'not-stored' },
+    ])
+      expect(
+        await refusal('core.catalog.organizationDefaults.update', ADMIN, {
+          organizationId: ORG.externalId,
+          expectedRevision: 2,
+          items: [],
+          issueTracker,
+          _meta: meta(`invalid-${issueTracker.providerId}`),
+        }),
+      ).toMatchObject({ kind: 'invalid_argument' });
+  });
+});
+
 describe('organization connections in the store (CAN-6246, CAN-6248)', () => {
   it('holds default connections apart from the other items', async () => {
     const before = await defaultsGet(ADMIN, { organizationId: ORG.externalId });
@@ -1923,7 +2033,6 @@ describe('organization connections in the store (CAN-6246, CAN-6248)', () => {
       }),
     ]);
     expect('connectedBy' in written.connectors!.items[0]!).toBe(false);
-    // A writer from before connectors (no `connectors`) leaves them alone.
     await defaultsUpdate(ADMIN, {
       organizationId: ORG.externalId,
       expectedRevision: 1,
@@ -2010,7 +2119,6 @@ describe('organization connections in the store (CAN-6246, CAN-6248)', () => {
       [LINEAR.id, 'project', null],
     ]);
 
-    // Switching the default off here leaves it in the other project.
     await setupUpdate(ADMIN, {
       projectId: PROJECT,
       expectedRevision: 1,
@@ -2031,7 +2139,6 @@ describe('organization connections in the store (CAN-6246, CAN-6248)', () => {
       ).connectors?.effective.map(({ item }) => item.ref),
     ).toEqual([SLACK]);
 
-    // A writer from before connectors keeps the project's connections.
     await setupUpdate(ADMIN, {
       projectId: PROJECT,
       expectedRevision: 2,
@@ -2057,8 +2164,6 @@ describe('organization connections in the store (CAN-6246, CAN-6248)', () => {
       connectors: { added: [LINEAR], removed: [], limits: {} },
       _meta: meta('conn-creator-seed'),
     });
-    // A member who administers the project (they created it) sees no
-    // organization connections to add and may not bind one.
     const read = await setupGet(CREATOR, { projectId: PROJECT });
     expect(read.canEdit).toBe(true);
     expect(read.connectors).toMatchObject({
@@ -2066,8 +2171,6 @@ describe('organization connections in the store (CAN-6246, CAN-6248)', () => {
       candidates: [],
       canUse: false,
     });
-    // Whether they may use the connections follows the use rule, not
-    // whether they may change them.
     sharedConnectionUsers.add(CREATOR);
     expect(
       (await setupGet(CREATOR, { projectId: PROJECT })).connectors?.canUse,
@@ -2099,7 +2202,6 @@ describe('organization connections in the store (CAN-6246, CAN-6248)', () => {
         _meta: meta('conn-creator-limit'),
       }),
     ).toMatchObject({ kind: 'permission_denied' });
-    // Resending the connections unchanged still saves their other changes.
     const saved = await setupUpdate(CREATOR, {
       projectId: PROJECT,
       expectedRevision: 1,
@@ -2208,7 +2310,6 @@ describe('project setup (CAN-6236, CAN-6238)', () => {
       [STYLE, 'organization'],
     ]);
 
-    // Removing the defaults leaves the project's own addition only here.
     await defaultsUpdate(ADMIN, {
       organizationId: ORG.externalId,
       expectedRevision: 1,
@@ -2269,10 +2370,6 @@ describe('project setup (CAN-6236, CAN-6238)', () => {
         _meta: meta('w3'),
       }),
     ).toMatchObject({ code: 'core.catalog.capabilitySetup.invalidItem' });
-    // CAN-10044: the protocol reads a pinned marketplace plugin, but a
-    // project's setup stores none, since released desktops read the setup
-    // with a schema that refuses one. Refused in either list and in any
-    // order (the item key ignores the pin), without echoing it.
     const commit = 'ab'.repeat(20);
     const pinned = {
       ...RECOMMENDED,
@@ -2298,8 +2395,6 @@ describe('project setup (CAN-6236, CAN-6238)', () => {
     const kept = await setupGet(ADMIN, { projectId: PROJECT });
     expect(kept.revision).toBe(1);
     expect(JSON.stringify(kept)).not.toContain(commit);
-    // A pin on a ref that can't carry one is refused by the params schema,
-    // before the service.
     expect(
       await refusal('core.catalog.projectSetup.update', ADMIN, {
         ...params,
@@ -2321,7 +2416,6 @@ describe('project setup (CAN-6236, CAN-6238)', () => {
         code: 'core.catalog.capabilitySetup.invalidItem',
       }),
     );
-    // The same plugin unpinned still saves.
     expect(
       (
         await setupUpdate(ADMIN, {
@@ -2355,7 +2449,6 @@ describe('what readers are shown (review)', () => {
     const written = await defaultsUpdate(ADMIN, params);
     expect(written.items[0]?.description?.length).toBeLessThanOrEqual(4000);
     expect(written.items[0]?.name).toHaveLength(512);
-    // A keyed replay re-reads the stored outcome through the result schema.
     expect((await defaultsUpdate(ADMIN, params)).revision).toBe(1);
     const read = await defaultsGet(MEMBER, { organizationId: ORG.externalId });
     expect(read.candidates[0]?.description?.length).toBeLessThanOrEqual(4000);
@@ -2377,7 +2470,6 @@ describe('what readers are shown (review)', () => {
 });
 
 describe("cloud chats in an organization's workspace (CAN-6237, web)", () => {
-  // Skill defaults only: mapping them reads nothing beyond the store.
   const db = {} as Prisma.TransactionClient;
   const owner = {
     type: 'organization' as const,
@@ -2416,7 +2508,6 @@ describe("cloud chats in an organization's workspace (CAN-6237, web)", () => {
       revision: 1,
       selections: selection([organizationRef(REVIEW), organizationRef(STYLE)]),
     });
-    // The chat turned STYLE off; it inherits REVIEW and the workspace's own.
     const overrides = {
       added: selection([]),
       removed: selection([organizationRef(STYLE)]),
@@ -2453,12 +2544,9 @@ describe("cloud chats in an organization's workspace (CAN-6237, web)", () => {
     });
     const now = await readOrganizationCapabilityLayer(ORG, db, store);
     expect(now?.revision).toBe(2);
-    // The chat's bundle was built at revision 1: its next turn rebuilds.
     expect(organizationDefaultsBehind(built?.revision, now?.revision)).toBe(
       true,
     );
-    // An organization pick the defaults no longer hold leaves the chat; the
-    // person's own pick of the same item stays.
     const picks = {
       added: selection([organizationRef(REVIEW), personalRef(REVIEW)]),
       removed: selection([]),
@@ -2467,7 +2555,6 @@ describe("cloud chats in an organization's workspace (CAN-6237, web)", () => {
       withOnlyAllowedOrganizationOverrides(picks, now)?.added.skillRefs,
     ).toEqual([personalRef(REVIEW)]);
 
-    // An item that left the organization is not loaded.
     records = records.map((record) =>
       record.id === STYLE.id
         ? { ...record, ownerOrganizationId: null }
@@ -2511,7 +2598,6 @@ describe("cloud chats in an organization's workspace (CAN-6237, web)", () => {
       added: selection([]),
       removed: selection([]),
     });
-    // A managed writer sends the chat's set back by identity, owners lost.
     const resent = selection([personalRef(REVIEW), personalRef(OWN)]);
     const overrides = splitPluginSelections(
       withSelectionOwnersRestored(resent, { previous, layer }),
@@ -2520,7 +2606,6 @@ describe("cloud chats in an organization's workspace (CAN-6237, web)", () => {
     expect(overrides.removed.skillRefs).toEqual([]);
     expect(overrides.added.skillRefs).toEqual([]);
 
-    // The organization removes it: the chat stops loading it.
     await defaultsUpdate(ADMIN, {
       organizationId: ORG.externalId,
       expectedRevision: 1,
@@ -2535,7 +2620,6 @@ describe("cloud chats in an organization's workspace (CAN-6237, web)", () => {
       ).skillRefs,
     ).toEqual([personalRef(OWN)]);
 
-    // A chat with both the person's and the organization's ref keeps both.
     expect(
       withSelectionOwnersRestored(selection([personalRef(REVIEW)]), {
         previous: selection([organizationRef(REVIEW), personalRef(REVIEW)]),
@@ -2571,7 +2655,6 @@ describe("cloud chats in an organization's workspace (CAN-6237, web)", () => {
       _meta: meta('cloud-7'),
     });
     const layer = await readOrganizationCapabilityLayer(ORG, db, store);
-    // Its bundle predates the organization's default.
     const overrides = legacyChatPluginSelectionOverrides(
       selection([personalRef(OWN)]),
       workspaceOwn,
@@ -2625,7 +2708,6 @@ describe('personal-account recommendations', () => {
     expect(
       org.recommendedConnectors?.items.map((item) => item.ref.serverKey),
     ).toEqual(['slack', 'linear']);
-    // A project creator can recommend even though they cannot bind shared credentials.
     const project = await setupUpdate(
       CREATOR,
       projectWrite({
@@ -2702,7 +2784,6 @@ describe('personal-account recommendations', () => {
       name: 'linear',
       available: false,
     });
-    // An unchanged stored addition need not pass current catalog validation.
     await setupUpdate(
       CREATOR,
       projectWrite(
@@ -2765,9 +2846,6 @@ describe('personal-account recommendations', () => {
   });
 
   it('keeps a project block at its largest within what older readers accept', async () => {
-    // Ten organization defaults and ten project additions, each with the
-    // longest catalog name and logo URL: the block older readers take as
-    // bounded JSON must still fit.
     const key = (prefix: string, index: number) =>
       `${prefix}-${index}`.padEnd(64, 'k');
     const longest = (serverKey: string) => ({
@@ -2805,8 +2883,6 @@ describe('personal-account recommendations', () => {
   });
 
   it('lists no candidates and limits changes by the setup permission, not shared-credential permissions', async () => {
-    // Candidates are not part of these results, so a large catalog never
-    // pushes them past an older reader's limits.
     const admin = await defaultsGet(ADMIN, { organizationId: ORG.externalId });
     expect(admin.recommendedConnectors).not.toHaveProperty('candidates');
     expect(
@@ -2848,7 +2924,6 @@ test('a setup write digests its brand only when it carries recommendations', () 
   };
   const digest = capabilitySetupDigestInput(withRecommendations, 'brand-a');
   expect(digest).toEqual({ ...withRecommendations, brandId: 'brand-a' });
-  // `_meta` stays at the top level, where the idempotency helper strips it.
   expect(digest._meta).toBe(meta);
   expect(
     capabilitySetupDigestInput(withRecommendations, 'brand-b'),
@@ -3298,8 +3373,6 @@ describe('organization recommended connectors management', () => {
       excludedProjects: [{ id: OTHER_PROJECT, name: 'Beta' }],
     });
 
-    // Private project is outside the org admin's bulk scope: its setup and
-    // revision are never written and no exclusion slot is consumed.
     const privateAfter = orgProjects.find(
       (project) => project.externalId === PRIVATE_PROJECT,
     );
@@ -3321,8 +3394,6 @@ describe('organization recommended connectors management', () => {
       excludedProjects: [{ id: OTHER_PROJECT, name: 'Beta' }],
     });
 
-    // Switching back off every project and clearing Alpha removes it completely
-    // and cleans up member dismissals for the scopes it left.
     const removed = CatalogRecommendedConnectorProjectsUpdateResultSchema.parse(
       await updateOrgProjects(ADMIN, {
         serverKey: 'linear',
@@ -3380,7 +3451,6 @@ describe('organization recommended connectors management', () => {
       },
     });
 
-    // An already-recommended inactive server can still be removed everywhere.
     orgDefaults.recommendedConnectorItems = [
       { kind: 'recommendedConnector', serverKey: 'inactive' },
     ];
@@ -3396,8 +3466,6 @@ describe('organization recommended connectors management', () => {
     });
     expect(removedInactive).toEqual({ item: null });
 
-    // Stale switch-offs for servers no longer in defaults are pruned before
-    // enforcing the 10-item cap on a project exclusion.
     orgDefaults.recommendedConnectorItems = [
       { kind: 'recommendedConnector', serverKey: 'slack' },
     ];
@@ -3430,7 +3498,6 @@ describe('organization recommended connectors management', () => {
       },
     });
 
-    // Filling all 10 org defaults refuses an 11th default with tooMany.
     orgDefaults.recommendedConnectorItems = Array.from(
       { length: 10 },
       (_, index) => ({
@@ -3601,7 +3668,6 @@ describe('organization recommended connectors management', () => {
   });
 
   test('removes >2,048 affected projects by fingerprint, revalidates visible projects when enabling everyProject, and preserves private-project exclusions', async () => {
-    // 1) Atomic removal above 2,048 affected active org-visible projects via server-issued fingerprint.
     orgDefaults.recommendedConnectorItems = [
       { kind: 'recommendedConnector', serverKey: 'linear' },
     ];
@@ -3625,7 +3691,6 @@ describe('organization recommended connectors management', () => {
     expect(largeItem.projects).toHaveLength(2048);
     expect(largeItem.affectedProjectsFingerprint).toEqual(expect.any(String));
 
-    // A stale fingerprint (after another active project starts inheriting) is refused with changed.
     orgProjects.push({
       id: 2051,
       externalId: '00000000-0000-4000-8000-000000002051',
@@ -3654,7 +3719,6 @@ describe('organization recommended connectors management', () => {
       },
     });
 
-    // Re-reading yields the updated fingerprint and removes all 2,051 projects atomically.
     const refreshedLarge =
       CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
         await listOrg(ADMIN),
@@ -3677,7 +3741,6 @@ describe('organization recommended connectors management', () => {
       ).items,
     ).toEqual([]);
 
-    // 2) Revalidating visibleProjectsFingerprint when enabling everyProject catches newly created projects.
     orgProjects = [
       {
         id: 1,
@@ -3725,7 +3788,6 @@ describe('organization recommended connectors management', () => {
       },
     });
 
-    // After refreshing, both Alpha and Beta are included with no silent exclusion on Beta.
     const snapshotAfterNewProject =
       CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
         await listOrg(ADMIN, { serverKey: 'linear' }),
@@ -3751,8 +3813,6 @@ describe('organization recommended connectors management', () => {
       projectCount: 2,
     });
 
-    // 3) Private projects are never mutated by org-default updates: existing
-    // exclusions (even at the 10-item cap) and revision stay completely untouched.
     const existingPrivateRemoved = Array.from({ length: 10 }, (_, index) => ({
       kind: 'recommendedConnector' as const,
       serverKey: `private-opt-out-${index}`,
@@ -3795,7 +3855,6 @@ describe('organization recommended connectors management', () => {
   });
 
   test('supports bulk every-project saves above 2,048 projects, snapshot-bound membership pagination, and overview pagination/search above 200 connectors', async () => {
-    // 1) Bulk applyEveryVisibleProject across 2,050 projects with 1 exclusion.
     orgProjects = Array.from({ length: 2050 }, (_, index) => ({
       id: index + 1,
       externalId: `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
@@ -3836,15 +3895,11 @@ describe('organization recommended connectors management', () => {
       excludedProjects: [{ id: excludedId, name: 'Project 0002' }],
     });
 
-    // 2) Snapshot-bound projectsCursor refuses with changed if a rename shifts
-    // name-ordered pagination between pages, while keeping affectedProjectsFingerprint
-    // order-independent for write preconditions.
     const page1 =
       CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
         await listOrg(ADMIN, { serverKey: 'linear' }),
       );
     expect(page1.nextProjectsCursor).toMatch(/^2048:[0-9a-f]{64}$/);
-    // Rename Project 0001 to sort after Project 2050 without changing the ID set.
     Object.assign(orgProjects[0]!, { name: 'ZZZ Project 0001' });
     await expect(
       listOrg(ADMIN, {
@@ -3865,7 +3920,6 @@ describe('organization recommended connectors management', () => {
       page1.affectedProjectsFingerprint,
     );
     expect(afterRename.nextProjectsCursor).not.toBe(page1.nextProjectsCursor);
-    // Membership changes also invalidate the cursor.
     Object.assign(orgProjects[0]!, {
       recommendedConnectorSetup: {
         added: [],
@@ -3884,7 +3938,6 @@ describe('organization recommended connectors management', () => {
       },
     });
 
-    // 3) Overview pagination and full-set search cover >200 connectors without hiding rows.
     orgDefaults.recommendedConnectorItems = [];
     orgProjects = Array.from({ length: 21 }, (_, pIdx) => ({
       id: pIdx + 1,
@@ -3920,7 +3973,6 @@ describe('organization recommended connectors management', () => {
     expect(overview2.nextCursor).toBeNull();
     expect(overview2.items[9]?.serverKey).toBe('conn-210');
 
-    // Full-set search finds connectors sorted beyond the 200-row page cap.
     const searched =
       CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
         await listOrg(ADMIN, { query: 'conn-210' }),
@@ -3953,7 +4005,6 @@ describe('organization recommended connectors management', () => {
     expect(secondRan).toBe(false);
 
     releaseFirst();
-    // Next microtask releases the gate so a subsequent write proceeds.
     await new Promise((resolve) => setTimeout(resolve, 0));
     await expect(
       withOrganizationRecommendationWriteGate(ORG.externalId, async () => 'ok'),
@@ -3990,8 +4041,6 @@ describe('organization recommended connectors management', () => {
         return read({
           ...baseStore,
           readDefaults: async () => {
-            // Mutate live state mid-read to simulate a concurrent save converting
-            // the org default into a project-specific addition.
             orgDefaults = { recommendedConnectorItems: [], revision: 2 };
             return frozenDefaults;
           },

@@ -1,15 +1,5 @@
 'use client';
 
-// The connect dialog for direct Remote Control (CAN-5985): the account's
-// computers (C1), the code check (C2), connected (C3) and an expired link
-// (C4), drawn by the shared pairing flow.
-//
-// A `/portal/pair#device=&secret=` link stashed for this account pairs by
-// proof on arrival, with no prompt: possessing the link is the approval. The
-// stash is cleared the moment it is read, and the secret goes only to the
-// connection owner; it is never logged or sent to this site's server. Portal
-// is retired (CAN-5986), so there is no code entry.
-
 import { type JSX, useCallback, useEffect, useRef, useState } from 'react';
 import { DialogModal } from '@canopy/ui-shared/components';
 import {
@@ -28,12 +18,10 @@ import {
   peekRemoteControlPairingHandoff,
 } from '@/lib/remote-control-direct/pairing-handoff-stash';
 import { directFailureCodeOf } from '@/lib/remote-control-direct/direct-failure-code';
+import { firstFilesOnlyWorktree } from './use-direct-remote-control';
 
-/** What the page hands the dialog to pair and select computers directly. */
 export interface DirectPairingPort {
-  /** The signed-in account the pairing-link stash is bound to. */
   readonly stashAccountId: string;
-  /** The connection owner's client; null while it is still attaching. */
   readonly client: DirectControlClient | null;
   readonly state: DirectState | null;
   readonly onSelect: (selection: DirectSelection) => void;
@@ -41,7 +29,6 @@ export interface DirectPairingPort {
 }
 
 type Phase =
-  /** Before the tab's stash has been read (server render, pre-hydration). */
   | { readonly kind: 'checking' }
   | { readonly kind: 'list' }
   | {
@@ -54,13 +41,42 @@ type Phase =
       readonly computer: RemoteControlComputerChoice;
       readonly sas: string | null;
     }
-  | { readonly kind: 'connected'; readonly name: string }
+  | {
+      readonly kind: 'connected';
+      readonly deviceId: string;
+      readonly name: string;
+    }
   | { readonly kind: 'link-expired' }
   | { readonly kind: 'failed'; readonly message: string };
 
 const TEST_ID_PREFIX = 'chat-connect-direct';
 
-/** Copy for a pairing refusal; anything else is the generic line. */
+const CONNECTED_MESSAGES = {
+  unknown:
+    'This browser is paired. You can remove it anytime on that computer.',
+  filesOnly:
+    "This browser is paired. Open that computer's project files here. You can remove this browser anytime on that computer.",
+  noProjects:
+    'This browser is paired, but that computer shares no projects yet. You can remove this browser anytime on that computer.',
+  noFiles:
+    'This browser is paired, but that computer has no files to open yet. You can remove this browser anytime on that computer.',
+  control:
+    "This browser can control it now. You can remove it anytime from that computer's settings.",
+};
+
+function pairedAccess(
+  state: DirectState | null,
+  deviceId: string,
+): keyof typeof CONNECTED_MESSAGES {
+  const computer = state?.computers.find((each) => each.deviceId === deviceId);
+  if (computer?.session !== 'open') return 'unknown';
+  if (computer.filesOnly === undefined) return 'control';
+  if (computer.filesOnly.projects.length === 0) return 'noProjects';
+  return firstFilesOnlyWorktree(computer.filesOnly) === null
+    ? 'noFiles'
+    : 'filesOnly';
+}
+
 function pairingFailureMessage(code: string | null): string {
   switch (code) {
     case 'pairing_denied':
@@ -81,11 +97,15 @@ function pairingFailureMessage(code: string | null): string {
 export interface DirectConnectDialogProps {
   readonly direct: DirectPairingPort;
   readonly onClose: () => void;
+  readonly selectedDeviceId?: string | undefined;
+  readonly onOpenFiles?: (() => void) | undefined;
 }
 
 export function DirectConnectDialog({
   direct,
   onClose,
+  selectedDeviceId,
+  onOpenFiles,
 }: DirectConnectDialogProps): JSX.Element {
   const brand = useBrandOptional();
   const productName = brand?.displayName ?? 'the app';
@@ -108,13 +128,11 @@ export function DirectConnectDialog({
     };
   }, []);
 
-  // Read after hydration, once (StrictMode remounts must not read twice).
   useEffect(() => {
     if (stashReadRef.current) return;
     stashReadRef.current = true;
     const handoff = peekRemoteControlPairingHandoff(stashAccountId);
     if (handoff !== null) {
-      // Taken out of storage now: a link is redeemed at most once per scan.
       clearRemoteControlPairingCode();
       // eslint-disable-next-line react-hooks/set-state-in-effect -- syncs from browser-only storage after hydration
       setPhase({
@@ -127,8 +145,6 @@ export function DirectConnectDialog({
     setPhase({ kind: 'list' });
   }, [stashAccountId]);
 
-  // Pair by link once the owner's relay connection is up, so the one-time
-  // secret is spent on a settled connection; no prompt, no code.
   const relayUp = state?.connection === 'connected';
   useEffect(() => {
     if (
@@ -148,7 +164,7 @@ export function DirectConnectDialog({
             .getState()
             ?.computers.find((each) => each.deviceId === deviceId)?.name ?? '';
         onSelectRef.current({ deviceId, name });
-        if (mountedRef.current) setPhase({ kind: 'connected', name });
+        if (mountedRef.current) setPhase({ kind: 'connected', deviceId, name });
       })
       .catch((error: unknown) => {
         if (!mountedRef.current) return;
@@ -165,9 +181,9 @@ export function DirectConnectDialog({
   const connect = useCallback(
     (computer: RemoteControlComputerChoice): void => {
       if (client === null) return;
-      const known = client
-        .getState()
-        ?.computers.find((each) => each.deviceId === computer.deviceId);
+      const known = state?.computers.find(
+        (each) => each.deviceId === computer.deviceId,
+      );
       if (known?.paired === 'paired') {
         onSelectRef.current({
           deviceId: computer.deviceId,
@@ -193,7 +209,11 @@ export function DirectConnectDialog({
             name: computer.name,
           });
           if (mountedRef.current)
-            setPhase({ kind: 'connected', name: computer.name });
+            setPhase({
+              kind: 'connected',
+              deviceId: computer.deviceId,
+              name: computer.name,
+            });
         })
         .catch((error: unknown) => {
           if (!mountedRef.current) return;
@@ -203,7 +223,7 @@ export function DirectConnectDialog({
           setPhase({ kind: 'failed', message: pairingFailureMessage(code) });
         });
     },
-    [client, onClose],
+    [client, state, onClose],
   );
 
   const chooseComputer: RemoteControlPairingAction = {
@@ -265,23 +285,41 @@ export function DirectConnectDialog({
         testId: `${TEST_ID_PREFIX}-compare`,
       };
       break;
-    case 'connected':
+    case 'connected': {
+      const access = pairedAccess(state, phase.deviceId);
+      const openFiles =
+        access === 'filesOnly' && selectedDeviceId === phase.deviceId
+          ? onOpenFiles
+          : undefined;
       title = phase.name ? `Connected to ${phase.name}` : 'Connected';
       step = {
         kind: 'outcome',
-        message:
-          "This browser can control it now. You can remove it anytime from that computer's settings.",
+        message: CONNECTED_MESSAGES[access],
         testId: `${TEST_ID_PREFIX}-connected`,
       };
       actions = [
         {
           label: 'Done',
           onSelect: onClose,
-          primary: true,
+          primary: openFiles === undefined,
           testId: `${TEST_ID_PREFIX}-done`,
         },
+        ...(openFiles === undefined
+          ? []
+          : [
+              {
+                label: 'Open files',
+                onSelect: (): void => {
+                  onClose();
+                  openFiles();
+                },
+                primary: true,
+                testId: `${TEST_ID_PREFIX}-open-files`,
+              },
+            ]),
       ];
       break;
+    }
     case 'link-expired':
       title = 'This pairing link has expired';
       step = {

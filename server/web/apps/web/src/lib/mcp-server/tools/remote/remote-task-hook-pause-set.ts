@@ -53,12 +53,6 @@ import {
 } from './remote-write';
 import { remoteAgentReads } from './target';
 
-/**
- * `task_hook_pause_set` on a computer connected directly for agents
- * (CAN-7445): one `hook:change-pause` step, after a live hook read that
- * refuses an unknown `hookKey` before anything is sent. The reply's
- * `pausedHookKeys` is the authoritative pause set, for `all` too.
- */
 const OPERATION = 'task_hook_pause_set';
 const SUCCESS_TEXT = 'Updated task hook pause state.';
 const savedTargetSchema = z.strictObject({
@@ -224,8 +218,6 @@ async function resolveTarget(
     loaded.value.project,
   );
   if (!authorized.ok) return authorized;
-  // A live read: an older computer refuses it, so the call ends
-  // `host_unsupported` before any write.
   const read = await readConnectedTaskHooks(active.remote, identity);
   if (!read.ok) return read;
   if (
@@ -369,10 +361,6 @@ async function releaseFailure(
   }
 }
 
-/**
- * The saved `hook:change-pause` reply: `{ok: true, pausedHookKeys}` when
- * applied, `{ok: false, code, error}` when the computer refused it.
- */
 function hookPauseReply(response: unknown): HostedHookPauseReply | null {
   if (!isRecord(response)) return null;
   if (
@@ -404,7 +392,6 @@ async function run(
   if (invalid !== null) return { ok: false, error: invalid };
   let claimToken: string | null = null;
   try {
-    // Kind refusal precedes a claim, including calls that bypass preparation.
     const identity = await resolveConnectedTaskIdentity(
       context,
       remote,
@@ -541,8 +528,6 @@ async function run(
         : null,
     );
     if (step.kind !== 'completed') {
-      // Only the computer's own `not_found` means the hook is gone; an
-      // `invalid_payload` refusal is the generic delivered refusal.
       const error =
         step.kind === 'failed' &&
         reply?.ok === false &&
@@ -566,15 +551,11 @@ async function run(
         unknownOutcome(context, input),
       );
     }
-    // Descriptor reads are not a second mutation. Retain the scoped pre-command
-    // descriptors if the cache is temporarily unavailable after acceptance.
     let hooks = target.hooks;
     try {
       const read = await readConnectedTaskHooks(activeRemote, target);
       if (read.ok) hooks = read.hooks;
-    } catch {
-      // The reply still supplies the authoritative pause set.
-    }
+    } catch {}
     const pausedKeys = new Set(reply.pausedHookKeys);
     const output = readResult(
       {
@@ -622,9 +603,7 @@ async function run(
           operationKey: input.idempotencyKey,
           claimToken,
         });
-      } catch {
-        /* Preserve the original keyed receipt. */
-      }
+      } catch {}
     }
     return {
       ok: false,

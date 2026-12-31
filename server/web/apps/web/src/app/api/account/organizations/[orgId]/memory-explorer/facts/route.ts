@@ -47,10 +47,7 @@ export const GET = accountRoute(
         return invalidQueryResponse('Invalid liveness');
       }
 
-      // Text search honors the same filters as the paged list.
       if (query !== undefined && query.length > 0) {
-        // Search reaches the paid embed + rerank pipeline — meter it with the
-        // same per-user limiter as the production memory search route.
         const rateLimit = await consumeMemorySearchRateLimit(access.userId);
         if (rateLimit.limited) {
           return Response.json(

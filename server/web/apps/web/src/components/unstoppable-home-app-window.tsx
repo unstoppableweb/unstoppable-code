@@ -42,23 +42,6 @@ import {
 import { DotsGlyph, LukonLogo } from '@/components/unstoppable-home-mockups';
 import styles from './unstoppable-home-app-window.module.css';
 
-/**
- * Static, decorative mockup of the desktop app window rendered inside the
- * homepage hero's black panel. Pixel-faithful to Figma node 48:16961
- * (1080x700): the sidebar (220) | chat pane (560) | side panels (300).
- * The scene matches the "Quiet until it's your turn" card: one task waits
- * on the visitor and the rest work or wait in the background.
- *
- * It has no interactivity and no focusable content, so the whole tree is
- * `aria-hidden`. Glyphs come from the shared app icon set where a matching
- * export exists; the remaining glyphs are embedded verbatim from the design
- * export below so nothing here is hand-drawn.
- */
-/**
- * The chrome (sidebar, top bar, tabs, activity panel) is decorative and hidden
- * from assistive technology. The composer is real: visitors can type a prompt
- * and send it, and the transcript answers with the desktop download link.
- */
 export function HomeHeroAppWindow({
   interactive = true,
 }: {
@@ -86,11 +69,6 @@ const NAV_ITEMS: readonly { label: string; icon: JSX.Element }[] = [
   { label: 'More', icon: <DotsGlyph size={15} /> },
 ];
 
-/**
- * The bar across the top of the window: window controls over the sidebar,
- * then the open worktree and its actions. The real bar also carries CI,
- * Split PR, Merge and panel toggles; the hero leaves those out to stay legible.
- */
 function WindowBar(): JSX.Element {
   return (
     <div aria-hidden="true" className={styles.windowBar}>
@@ -104,7 +82,6 @@ function WindowBar(): JSX.Element {
             <span className={styles.titleButton}>
               <BackIcon size="sm" />
             </span>
-            {/* Forward has no history here, so it stays disabled with no hover. */}
             <span className={styles.titleNavForward}>
               <ForwardIcon size="sm" />
             </span>
@@ -164,7 +141,6 @@ function Sidebar(): JSX.Element {
   return (
     <div aria-hidden="true" className={styles.sidebar}>
       <div className={styles.sidebarBody}>
-        {/* The context picker, with Activity and Search as buttons beside it. */}
         <div className={styles.contextRow}>
           <div className={styles.contextPicker}>
             <PersonIcon size="sm" />
@@ -195,7 +171,6 @@ function Sidebar(): JSX.Element {
 
           <p className={styles.sectionLabel}>Projects</p>
 
-          {/* A code project: one row per worktree, its name and diff beneath. */}
           <div className={styles.projectRow}>
             {PROJECT_MARKS.code}
             <p className={`${styles.projectName} ${styles.truncate}`}>Lukon</p>
@@ -208,7 +183,6 @@ function Sidebar(): JSX.Element {
             age="2m"
             trailing={<DoneCheck />}
           />
-          {/* The one task waiting on the visitor: the only lit row. */}
           <SidebarRow
             attention
             title="Add checkout tests"
@@ -226,7 +200,6 @@ function Sidebar(): JSX.Element {
 
           <div className={styles.rowSpacer} />
 
-          {/* A cowork project has no worktrees, so its chats carry no subline. */}
           <div className={styles.projectRow}>
             {PROJECT_MARKS.cowork}
             <p className={`${styles.projectName} ${styles.truncate}`}>
@@ -263,7 +236,6 @@ function DoneCheck(): JSX.Element {
   );
 }
 
-/** One sidebar row: a leading dot, the title, then its state and age. */
 function SidebarRow({
   title,
   sub,
@@ -313,19 +285,6 @@ function SidebarRow({
   );
 }
 
-/** Reply shown once a visitor sends a prompt from the composer. */
-
-/** The composer's action row; `send` is the trailing control. */
-/*
- * App icons carry their size as an inline style, so the large capture
- * passes bigger sizes through props instead of CSS. The plus glyph draws
- * small inside its viewBox, so it gets a few extra pixels to read the same.
- */
-/**
- * Static, decorative copy of the composer for the "Stay on the frontier"
- * card graphic (Figma 64:46473): the live composer's chrome at the design's
- * larger 318x132 size, without the activity spinner, nothing focusable.
- */
 export function ComposerPreview(): JSX.Element {
   return (
     <div
@@ -348,9 +307,6 @@ export function ComposerPreview(): JSX.Element {
   );
 }
 
-/**
- * Three distinct worktrees, with their pull requests readable at a glance.
- */
 export function ParallelPreview(): JSX.Element {
   const tasks = [
     {
@@ -444,10 +400,6 @@ const REVIEW_SEVERITIES: readonly {
   { label: 'Critical', count: 2, tone: 'critical' },
 ];
 
-/**
- * The product's 3x3 thinking spinner, frozen on one of three frames so the
- * captures read as agents caught at different moments.
- */
 function DeckSpinner({ frame }: { frame: 0 | 1 | 2 }): JSX.Element {
   return (
     <span className={styles.deckSpinner} data-frame={frame}>
@@ -458,11 +410,6 @@ function DeckSpinner({ frame }: { frame: 0 | 1 | 2 }): JSX.Element {
   );
 }
 
-/**
- * Static capture for the "Review with Claude and Codex" card (Figma 65:9832):
- * both review passes in flight, each with its progress tinted behind the row,
- * and the findings so far grouped by severity.
- */
 export function ReviewPreview(): JSX.Element {
   return (
     <div aria-hidden="true" className={styles.review}>
@@ -539,10 +486,6 @@ const QUIET_ICONS = {
   cursor: CursorIcon,
 } as const;
 
-/**
- * Static capture for the "Quiet until it's your turn" card: every task dimmed
- * except the one waiting on the visitor, which carries the attention dot.
- */
 export function QuietPreview(): JSX.Element {
   return (
     <div
@@ -600,11 +543,6 @@ const PANEL_ITEMS: readonly {
   { label: 'Cost', value: '$1.84', icon: <CostIcon size="sm" /> },
 ];
 
-/**
- * The right-hand column: a short cut of the worktree's panel list, then the
- * built-in browser. The real list is longer (Summary, Plugins, Scripts,
- * Hooks, Memory); three rows are enough to show what it is.
- */
 function ActivityPanel(): JSX.Element {
   return (
     <div aria-hidden="true" className={styles.activity}>
@@ -637,7 +575,6 @@ function ActivityPanel(): JSX.Element {
   );
 }
 
-/** Decorative browser split, styled like the rest of the desktop preview. */
 function BrowserPreview(): JSX.Element {
   return (
     <div className={styles.browserPane} data-testid="home-hero-browser-preview">
@@ -683,7 +620,6 @@ function BrowserPreview(): JSX.Element {
   );
 }
 
-/** The signed-in user's initial, shown only on the account row. */
 function Avatar(): JSX.Element {
   return (
     <span className={styles.avatar}>
@@ -692,10 +628,6 @@ function Avatar(): JSX.Element {
   );
 }
 
-/**
- * Project marks: the Lukon team logo (shared with the dashboard capture) for
- * the code project, people for cowork.
- */
 const PROJECT_MARKS: Readonly<Record<'code' | 'cowork', JSX.Element>> = {
   code: <LukonLogo className={styles.projectLogo} />,
   cowork: (
@@ -705,7 +637,6 @@ const PROJECT_MARKS: Readonly<Record<'code' | 'cowork', JSX.Element>> = {
   ),
 };
 
-/** macOS window controls, in the shared drawing with Apple's own colors. */
 function TrafficLights(): JSX.Element {
   return (
     <span className={styles.trafficLights}>
@@ -714,12 +645,10 @@ function TrafficLights(): JSX.Element {
   );
 }
 
-/** Per-dot offsets of the product's 3x3 thinking spinner, in seconds. */
 const LIVE_SPINNER_DELAYS: readonly number[] = [
   0.45, 0.3, 0.45, 0.6, 0.15, 0.6, 0.75, 0, 0.75,
 ];
 
-/** Sidebar rows with an agent still working show the live thinking spinner. */
 function WorkingSpinner(): JSX.Element {
   return (
     <span className={styles.dotSlot}>

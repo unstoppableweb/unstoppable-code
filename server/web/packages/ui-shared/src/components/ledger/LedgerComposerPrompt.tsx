@@ -8,21 +8,13 @@ import type { LedgerDensity } from './ledger-entry-slots';
 
 export interface LedgerComposerPromptProps {
   readonly density: LedgerDensity;
-  /** The person, for their avatar. */
   readonly personName: string;
-  /** The prompt; defaults to `Add a task, decision or finding`. The feature layer passes `Continue draft` while one is set aside. */
   readonly label?: string;
   readonly onOpen: () => void;
-  /** Why nothing can be added now; disables the prompt and explains it. */
   readonly disabledReason?: string | null;
-  /**
-   * The pill's `data-testid`, for a host whose automation already names
-   * this action, such as `ledger-add-entry`.
-   */
   readonly testId?: string;
 }
 
-/** A quiet, collapsed prompt for the column's entry composer. */
 export function LedgerComposerPrompt({
   density,
   personName,
@@ -45,11 +37,8 @@ export function LedgerComposerPrompt({
         kind="user"
         name={personName}
         size={page ? 'large' : 'small'}
-        // The person writing is the one on this device.
         localUser
       />
-      {/* Unavailable, the prompt stays focusable (aria-disabled, not
-          disabled) so hover and keyboard focus both show the reason. */}
       <Tooltip
         label={reason}
         disabled={!disabled}

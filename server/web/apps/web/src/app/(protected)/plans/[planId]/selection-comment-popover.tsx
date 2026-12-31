@@ -1,6 +1,6 @@
 'use client';
 
-import { Surface } from '@canopy/ui-shared/components';
+import { ErrorBanner, Surface } from '@canopy/ui-shared/components';
 
 import { PlanExcerpt } from '@canopy/ui-shared/components';
 import { createPortal } from 'react-dom';
@@ -9,7 +9,6 @@ import { MessageSquarePlus } from 'lucide-react';
 import { Button } from '@canopy/ui-shared/components';
 import type { CSSProperties, JSX, KeyboardEvent } from 'react';
 
-/** Submit on Enter (Shift+Enter inserts a newline; ignores IME composition). */
 function submitOnEnter(
   event: KeyboardEvent<HTMLTextAreaElement>,
   submit: () => void,
@@ -29,32 +28,19 @@ export interface SelectionCommentPopoverProps {
   composerOpen: boolean;
   body: string;
   pending: boolean;
+  error: string | null;
   onOpenComposer: () => void;
   onChangeBody: (value: string) => void;
   onSubmit: () => void;
   onCancel: () => void;
 }
 
-/**
- * Floating affordance shown over a live plan-text selection (CAN-393): a
- * "Comment" button that expands into a composer to anchor a new comment thread
- * to the highlighted passage — the web analogue of the desktop highlight flow.
- *
- * PORTALED to `<body>`, like `Sheet` and `DialogModal`. `top`/`left` come from
- * `range.getBoundingClientRect()`, so they are VIEWPORT coordinates, and
- * `position: fixed` only resolves against the viewport while no ancestor
- * establishes a containing block for it. `AppSidebarShell` wraps every
- * protected route — including this one — in a content region carrying
- * `[container-type:size]` for its `100cqh` consumers, which computes to
- * `contain: size layout style`; layout containment does exactly that. Rendered
- * in place, the chip would sit offset right by the rail width and down by the
- * trial banner, nowhere near the text the reader highlighted.
- */
 export function SelectionCommentPopover({
   selection,
   composerOpen,
   body,
   pending,
+  error,
   onOpenComposer,
   onChangeBody,
   onSubmit,
@@ -63,8 +49,8 @@ export function SelectionCommentPopover({
   const style: CSSProperties = {
     position: 'fixed',
     top: selection.top,
-    left: selection.left,
-    transform: 'translate(-50%, calc(-100% - 8px))',
+    left: `clamp(9.5rem, ${selection.left}px, 100vw - 9.5rem)`,
+    transform: `translate(-50%, max(-100% - 8px, ${8 - selection.top}px))`,
     zIndex: 50,
   };
 
@@ -77,7 +63,6 @@ export function SelectionCommentPopover({
       <div style={style}>
         <Button
           size="compact"
-          // Keep the highlight from collapsing before the click registers.
           onMouseDown={(event) => event.preventDefault()}
           onClick={onOpenComposer}
           data-testid="plan-selection-comment"
@@ -108,6 +93,7 @@ export function SelectionCommentPopover({
           data-testid="plan-selection-input"
           placeholder="Comment on the highlighted text…"
         />
+        <ErrorBanner className="" errorSource="shared-plan" error={error} />
         <div className="flex items-center justify-end gap-2">
           <Button size="compact" onClick={onCancel}>
             Cancel

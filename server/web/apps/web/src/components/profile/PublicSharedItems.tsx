@@ -21,7 +21,6 @@ function metaForKind(kind: PublicProfileReusableSharedItem['kind']): {
   Icon: LucideIcon;
   label: string;
 } {
-  // A future shared kind is added here as one new case.
   switch (kind) {
     case 'skill':
       return { Icon: Puzzle, label: 'Skill' };
@@ -74,11 +73,6 @@ function SharedItem({
   );
 }
 
-/**
- * Everything the profile owner shares publicly: skills, pipelines,
- * automations, agents, collections, plugins and project templates. Hidden
- * when the owner shares nothing.
- */
 export function PublicSharedItems({
   items,
 }: {

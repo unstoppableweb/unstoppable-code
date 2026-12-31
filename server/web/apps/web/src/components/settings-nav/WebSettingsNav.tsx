@@ -30,18 +30,11 @@ import { adminNavGroups, selectSettingsNavRow } from './settings-nav-model';
 
 export interface WebSettingsNavProps {
   readonly model: SettingsNavModel;
-  /** Runs before leaving through a row or Back, e.g. to close the drawer. */
   readonly onNavigate?: () => void;
 }
 
 const TEST_ID_PREFIX = 'remote-control-settings-nav-';
 
-/**
- * The rail organization's rows when the server did not render them (an
- * account route): read from the settings bootstrap. `organization` is
- * `undefined` while the read is under way and `null` when it failed or names
- * no membership, with `failure` saying why. `retry` reads again.
- */
 function useRailOrganizationRead(organizationId: string | null): {
   readonly organization: OrganizationSettingsNavModel | null | undefined;
   readonly failure: SettingsRailFailure | undefined;
@@ -68,8 +61,6 @@ function useRailOrganizationRead(organizationId: string | null): {
         });
       })
       .catch((error: unknown) => {
-        // The account's rows stay; the organization section says it couldn't
-        // load.
         reportWebAppError(error, { surface: 'window' });
         if (!cancelled)
           setRead({
@@ -87,21 +78,12 @@ function useRailOrganizationRead(organizationId: string | null): {
     organization: current === null ? undefined : current.organization,
     failure: current?.failure,
     retry: () => {
-      // Back to loading, so the retry shows.
       setRead(null);
       setAttempt((count) => count + 1);
     },
   };
 }
 
-/**
- * The web settings navigation: the shared page-nav shell with the scope
- * picker heading one organization's rows (the route's, else the active one),
- * then your account's rows under You, then the Admin group. Without the workspace
- * context it shows one scope at a time, under the picker. Rows are router
- * links; selection comes from the live path and query, so moving between
- * settings pages updates the current row without republishing the model.
- */
 export function WebSettingsNav({
   model,
   onNavigate,

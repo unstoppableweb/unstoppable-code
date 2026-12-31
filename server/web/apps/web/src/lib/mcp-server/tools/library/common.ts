@@ -17,12 +17,6 @@ export const libraryKindSchema = z.enum([
 export type LibraryKind = z.infer<typeof libraryKindSchema>;
 export const LIBRARY_ITEM_NOT_FOUND_MESSAGE = 'The library item was not found.';
 
-/**
- * Adapts the live MCP principal to the compatibility shape used by the
- * existing library services. The synthetic API-key fields satisfy that
- * in-process service contract only; this function never creates or returns a
- * credential.
- */
 export async function libraryApiUser(
   context: ServerAuthorizedToolContext,
 ): Promise<CurrentCanopyApiUser> {
@@ -73,8 +67,6 @@ export async function libraryApiUser(
   }
 
   return {
-    // These are compatibility-only values for existing in-process services.
-    // MCP never has or fabricates an API key, bearer token, or session token.
     apiKeyId: 0,
     apiKeySource: 'MANUAL',
     id: user.id,

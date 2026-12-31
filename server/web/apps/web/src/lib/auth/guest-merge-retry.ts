@@ -5,7 +5,6 @@ import { safeErrorMeta } from '@canopy/backend-logging';
 
 const log = loggerFor('credential-guest-merge');
 
-/** Only a matching successful 2FA completion can authorize a pending record. */
 export async function retryCredentialGuestMerges(): Promise<void> {
   const rows = await prisma.credentialGuestMerge.findMany({
     where: {

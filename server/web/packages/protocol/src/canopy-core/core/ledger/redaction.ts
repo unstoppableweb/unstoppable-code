@@ -9,15 +9,6 @@ import {
   type LedgerFileRef,
 } from './schemas';
 
-/*
- * Masking an entry's text before any writer stores it (LD02): first the
- * exact values the caller's binding names, such as a pipeline step's
- * configured secrets, whatever their shape, then anything that looks like a
- * secret. Every Ledger writer applies it: the desktop's Ledger service and
- * the web core's cloud writer (CAN-6422).
- */
-
-/** The fields of an entry a writer masks; the others pass through. */
 export interface LedgerRedactableText {
   readonly title?: string;
   readonly content: string;
@@ -25,11 +16,6 @@ export interface LedgerRedactableText {
   readonly referenceFiles?: readonly LedgerFileRef[];
 }
 
-/**
- * The masked entry, or the field masking left invalid. A masked value can be
- * longer than the original; rather than truncate silently, a text field
- * reports its limit.
- */
 export type LedgerRedaction<Value> =
   | { readonly ok: true; readonly value: Value }
   | { readonly ok: false; readonly field: string; readonly limit?: number };
@@ -58,11 +44,6 @@ function maskText(
   return parsed.data;
 }
 
-/**
- * Masks the caller's secret values out of reference files, whose root and
- * path the agent chooses. A reference the masking leaves invalid is refused
- * rather than stored. Paths are not passed through the secret detector.
- */
 function maskFileRefs(
   refs: readonly LedgerFileRef[],
   secretValues: readonly string[],
@@ -80,7 +61,6 @@ function maskFileRefs(
   });
 }
 
-/** Masks an entry's title, content, highlights and reference files. */
 export function redactLedgerEntryText<Entry extends LedgerRedactableText>(
   entry: Entry,
   secretValues: readonly string[] = [],

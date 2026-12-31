@@ -11,20 +11,10 @@ import { writeGitHubCloudDisconnect } from '@/lib/github/cloud-connection-store'
 import { prisma } from '@/lib/prisma';
 import { Prisma } from '../../../generated/client';
 
-/** Better Auth provider id of a GitHub sign-in account. */
 const GITHUB_PROVIDER_ID = 'github';
 
 const SOCIAL_PROVIDERS: ReadonlySet<string> = new Set(SOCIAL_PROVIDER_IDS);
 
-/**
- * Whether `providerId` can still sign the user in on this server. A Google,
- * GitHub or Apple account counts only while that provider is configured:
- * an unconfigured provider has no sign-in route (CAN-7959), so it must not be
- * the method that lets the user remove their last working one. Every other
- * source counts as before. A stored password counts only while email and
- * password sign-in is on for the user (CAN-8123): with it off, the password
- * cannot sign them in either.
- */
 function signInUsableFilter(options: {
   emailPasswordAuthEnabled: boolean;
 }): (account: { providerId: string }) => boolean {
@@ -109,11 +99,6 @@ export async function removeAuthSourceForUser(input: {
   userId: number;
   providerId: string;
   accountId: string | null;
-  /**
-   * Whether email and password sign-in is on for this user. Required so every
-   * caller passes the real flag: with it off, a stored password is not a
-   * usable remaining method.
-   */
   emailPasswordAuthEnabled: boolean;
 }): Promise<RemoveAuthSourceResult> {
   return prisma.$transaction(
@@ -153,12 +138,6 @@ export async function removeAuthSourceForUser(input: {
         where: { id: account.id },
       });
 
-      // REG-3020: unlinking a GitHub sign-in account fences GitHub for cloud
-      // atomically with the removal: generation advanced (in-flight Connect,
-      // sync and callbacks are superseded), consent DISCONNECTED and any
-      // pending install nonce cleared. The removal never commits without it.
-      // Any GitHub account counts, even with another one still linked: the
-      // user reconnects explicitly. Other providers leave Cloud Git untouched.
       if (account.providerId === GITHUB_PROVIDER_ID) {
         await writeGitHubCloudDisconnect(tx, input.userId);
       }

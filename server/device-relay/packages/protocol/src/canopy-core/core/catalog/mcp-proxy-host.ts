@@ -10,18 +10,6 @@ import {
 import { CanopyErrorKindSchema } from '../../errors';
 import { McpProxyStateSchema } from './mcp-proxy-ops';
 
-/*
- * CAN-9911: the MCP proxy host channel. core-daemon owns the proxy port
- * preference and decides every port change; Electron main keeps the
- * 127.0.0.1 listener that agent sessions register routes on. The daemon asks
- * main for listener facts and listener changes over
- * `core.catalog.mcpServer.proxyHost.requests`, and main answers each with
- * `core.catalog.mcpServer.proxyHost.respond`. Only port numbers, the status,
- * the refresh time, the dev port lock and a bounded error message cross:
- * never route ids, route headers, bearer tokens or OAuth codes.
- */
-
-/** Held only by the launching desktop's proven main connection. */
 export const MCP_PROXY_HOST_PEER_GRANT =
   'core.catalog.mcpServer.proxyHost.peer';
 
@@ -30,20 +18,12 @@ const correlation = { parentId: count, requestId: count };
 const port = z.int().min(1).max(65535);
 const portParams = z.strictObject({ port });
 
-/** Main's listener error text, bounded and screened for credentials. */
 export const McpProxyHostMessageSchema = z
   .string()
   .min(1)
   .max(500)
   .refine((value) => findSharedTextCredentialRule(value) === null);
 
-/**
- * - `checkPort`: whether main's listener could take `port` (read).
- * - `setPreferredPort`: main's preferred port, for a stopped listener.
- * - `bindPort`: rebind a running listener to `port`, or prefer it when stopped.
- * - `restorePreferredPort`: after a failed change, prefer `port` again only
- *   while the listener is stopped (a running one already restored itself).
- */
 export const MCP_PROXY_HOST_METHODS = [
   'checkPort',
   'setPreferredPort',
@@ -79,7 +59,6 @@ export const McpProxyHostRequestSchema = z.discriminatedUnion('method', [
 ]);
 export type McpProxyHostRequest = z.infer<typeof McpProxyHostRequestSchema>;
 
-/** `portInUse` and `failed` carry main's message; the others carry none. */
 export const McpProxyHostReplySchema = z.union([
   z.strictObject({
     ...correlation,

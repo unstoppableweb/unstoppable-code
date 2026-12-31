@@ -1,16 +1,3 @@
-// ---------------------------------------------------------------------------
-// SMTP email transport (CAN-7959): the self-host default.
-//
-// Renders each event in-process and submits one message per recipient, in
-// sequence, over one connection to the operator's server. Synchronous:
-// `accepted` means the server accepted every recipient's message after DATA.
-//
-// Privacy: logs carry the event id, template, recipient count and failure
-// reason only. Never an address, a name, a body or the server's response text
-// (nodemailer puts the server's reply in `error.message`, so errors are
-// classified here and never logged).
-// ---------------------------------------------------------------------------
-
 import { createTransport, type Transporter } from 'nodemailer';
 
 import {
@@ -40,7 +27,6 @@ import type {
 
 const log = loggerFor('email/smtp');
 
-/** Envelope and server failures that refuse the message itself. */
 const REFUSAL_CODES: ReadonlySet<string> = new Set(['EENVELOPE', 'EMESSAGE']);
 
 function errorCode(error: unknown): string | undefined {
@@ -57,7 +43,6 @@ function classifySendError(error: unknown): EmailSubmissionFailureReason {
   return 'error';
 }
 
-/** The nodemailer security options for exactly one `CANOPY_SMTP_SECURE` mode. */
 function securityOptions(secure: SmtpSettings['secure']): {
   secure: boolean;
   requireTLS?: true;
@@ -69,8 +54,6 @@ function securityOptions(secure: SmtpSettings['secure']): {
     case 'tls':
       return { secure: true };
     case 'none':
-      // Never upgrade opportunistically, so the connection behaves the same
-      // against every server.
       return { secure: false, ignoreTLS: true };
   }
 }
@@ -91,19 +74,11 @@ function isConfigured(
   );
 }
 
-/**
- * A fresh single-connection pool per submit: every message of one event goes
- * over the same connection, and the pool's forced close ends a delivery in
- * progress when the deadline fires. Certificate verification is always on; a
- * private CA is supplied through `NODE_EXTRA_CA_CERTS`.
- */
 function createTransporter(settings: ConfiguredSmtpSettings): Transporter {
   return createTransport({
     pool: true,
     maxConnections: 1,
     maxMessages: Number.MAX_SAFE_INTEGER,
-    // A message whose connection dropped is never resent behind the caller's
-    // back: the caller decides about retries.
     maxRequeues: 0,
     host: settings.host,
     port: settings.port,
@@ -136,7 +111,6 @@ interface SendContext {
   readonly isCancelled: () => boolean;
 }
 
-/** Sends one personalized message per recipient, stopping at the first failure. */
 async function sendToRecipients(
   recipients: readonly Recipient[],
   context: SendContext,
@@ -149,8 +123,6 @@ async function sendToRecipients(
     try {
       const info: unknown = await context.transporter.sendMail({
         from: context.from,
-        // Objects, never a concatenated string: nodemailer encodes the name
-        // as a quoted or encoded word inside the header.
         to: { name: recipient.name ?? '', address: recipient.email },
         subject: message.subject,
         html: message.html,
@@ -166,11 +138,6 @@ async function sendToRecipients(
   return { status: 'accepted' };
 }
 
-/**
- * Each message has exactly one recipient, so any accepted entry is that
- * recipient. Matching the address text would misread an internationalized
- * domain, which nodemailer sends in its punycode form.
- */
 function acceptedRecipient(info: unknown): boolean {
   if (typeof info !== 'object' || info === null) return false;
   if ('rejected' in info && Array.isArray(info.rejected)) {
@@ -246,16 +213,11 @@ async function submitOverSmtp(
     return { status: 'failed', reason: 'error' };
   } finally {
     if (timer !== undefined) clearTimeout(timer);
-    // Forced: a delivery still in flight when the deadline fired is ended
-    // rather than left running behind a `failed` result.
     transporter?.close({ force: true });
-    // The losing side of the race settles later; it must never surface as an
-    // unhandled rejection. `work` only resolves, but keep the guard.
     work.catch(() => undefined);
   }
 }
 
-/** The SMTP transport. Settings are read per submit; `submit` never throws. */
 export function createSmtpEmailTransport(): EmailTransport {
   const brand = getDefaultBrand();
   const brandDisplayName = brand.displayName;
@@ -263,7 +225,6 @@ export function createSmtpEmailTransport(): EmailTransport {
   const renderer = createEmailRenderer({
     brandDisplayName,
     publicBaseUrl: origin,
-    // The install's own brand icon, so its mail loads nothing from our domain.
     logoUrl: new URL(brand.assets.webIconPngUrl, origin).toString(),
     subjectPrefix: null,
   });

@@ -4,22 +4,10 @@ import {
   type McpConnectionCompletion,
 } from './completion-message';
 
-/** Id of the page's JSON data block, which the inline script reads. */
 export const MCP_COMPLETION_DATA_ID = 'mcp-connection-completion';
 
-/**
- * How long the page waits for its own `window.close()` before treating the
- * window as one it may not close (a tab the user opened, or the same-tab
- * fallback after a blocked popup) and going back instead.
- */
 const RETURN_DELAY_MS = 400;
 
-/**
- * The page's only script. It reads its data from the inert JSON block, so no
- * value is ever spliced into executable code. It posts the outcome to every
- * tab on the channel (unless the page has none to post), closes the window, and goes back to where sign-in
- * started if the window is still open shortly after.
- */
 const COMPLETION_SCRIPT = `(function () {
   var element = document.getElementById(${JSON.stringify(MCP_COMPLETION_DATA_ID)});
   var data;
@@ -51,7 +39,6 @@ function escapeHtml(value: string): string {
     .replace(/'/g, '&#39;');
 }
 
-/** JSON that cannot close the `<script>` element it sits in. */
 function inertJson(value: unknown): string {
   return JSON.stringify(value)
     .replace(/</g, '\\u003c')
@@ -70,37 +57,13 @@ function sentence(
 }
 
 export interface McpConnectionCompletionPageInput {
-  /**
-   * Where sign-in started, with the outcome params (`mcp_connected` or
-   * `mcp_error`), already validated as same-origin. The page goes there when
-   * it cannot close itself.
-   */
   readonly next: string;
   readonly completion: McpConnectionCompletion;
-  /** The connection's name, when the flow was verified. */
   readonly serverName?: string;
-  /**
-   * False for an outcome no attempt can be tied to that must not reach the
-   * tabs waiting on a sign-in of their own: the page still shows it and
-   * closes, but posts nothing.
-   */
   readonly broadcast?: boolean;
-  /**
-   * A sentence under the outcome that only this page shows, such as why this
-   * browser couldn't sign in. A page with one stays open on it, with its
-   * Back link, rather than closing or going back on its own.
-   */
   readonly detail?: string;
 }
 
-/**
- * The OAuth callback's answer (REG-3030): a small page that reports the
- * outcome to the tab that started sign-in over a `BroadcastChannel`, then
- * closes the sign-in popup. A window it may not close goes back to `next`,
- * which keeps the same-tab and signed-out flows working. Without script it
- * reads "Signed in to {server}. Close this tab." with a link back.
- * The only script is inline and reads inert JSON; the app sends no CSP today.
- */
 export function mcpConnectionCompletionResponse({
   next,
   completion,

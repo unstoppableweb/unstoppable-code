@@ -1,22 +1,3 @@
-// ---------------------------------------------------------------------------
-// Repository-backed cloud projects: the error mapping every repository route
-// shares (REG-3021). Server-only (route handlers).
-//
-// - A typed `CloudRepositoryError` / `GitHubCloudConnectionError` is the nested
-//   envelope `{ error: { code, message, details?, retryable? } }` with fixed
-//   copy, allowlisted details, its contract status, the instrumented
-//   error-code header, `no-store` and `Retry-After` where it applies
-//   (`cloudRepositoryErrorResponse`). After the workspace row exists the
-//   failure carries `details.workspaceId`.
-// - A missing, foreign, archived or purged project answers the fixed 404 the
-//   Cloud Git gate answers, so a 404 says nothing about why.
-// - The account-provisioning 503 and the work-owner refusal keep the shapes
-//   the create route already answers.
-// - A Next.js control-flow signal or a database availability failure is
-//   rethrown (the `cloudRoute` wrapper maps the latter to a retryable 503).
-// - Anything else is a fixed 500 whose body and log line carry no message.
-// ---------------------------------------------------------------------------
-
 import { unstable_rethrow } from 'next/navigation';
 import { isGitHubCloudConnectionError } from '@/lib/github/cloud-connection-errors';
 import {
@@ -37,7 +18,6 @@ import { cloudRepositoryErrorResponse } from './cloud-repository-responses';
 import { isCloudRepositoryWorkspaceError } from './cloud-repository-workspace-error';
 import { CloudAccountProvisioningError } from './cloud-service';
 
-/** The body of the sanitized 500 on repository routes. */
 export const CLOUD_REPOSITORY_INTERNAL_ERROR_BODY = {
   error: {
     code: GITHUB_CLOUD_INTERNAL_ERROR_CODE,
@@ -60,7 +40,6 @@ function codedResponse(
   );
 }
 
-/** The response for anything a repository route's work threw. */
 export function cloudRepositoryRouteErrorResponse(
   error: unknown,
   context: GitHubCloudRouteContext,
@@ -76,8 +55,6 @@ export function cloudRepositoryRouteErrorResponse(
   }
   if (error instanceof CloudNotFoundError) return gitHubCloudNotFoundResponse();
   if (error instanceof CloudAccountProvisioningError) {
-    // Another request is still provisioning this user's Core tenancy:
-    // retryable and imminent, as on the Cowork create path.
     return codedResponse(503, error.code, error.message, {
       'Retry-After': String(error.retryAfterSeconds),
     });

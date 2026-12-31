@@ -2,13 +2,6 @@ const DAY_MS = 24 * 60 * 60 * 1_000;
 
 export interface OnDemandDigestRange {
   periodStart: Date;
-  /**
-   * Exclusive UTC end; the submitted endDate itself is included.
-   *
-   * May sit a few hours in the future when the range ends today: the
-   * covered period is then still in progress and the digest reports
-   * everything from midnight UTC through generation time.
-   */
   periodEnd: Date;
 }
 
@@ -18,18 +11,6 @@ function utcStartOfDay(value: Date): Date {
   );
 }
 
-/**
- * Validate a 1-90 day calendar-date range ending no later than today. Takes
- * already-validated `YYYY-MM-DD` dates; returns the error message otherwise.
- *
- * The range may still be in progress: an end of today yields a `periodEnd`
- * in the future. Every downstream SQL window is `lt: periodEnd`, so that
- * simply reads as "everything so far" — but two readers had to be taught the
- * period may be partial rather than merely tolerating it: `buildDigestRollup`
- * derives the previous-period comparison from elapsed rather than nominal
- * length, and the narrative prompt names the real coverage. See `generatedAt`
- * on `BuildDigestRollupInput` and `buildDigestNarrativePrompt`.
- */
 export function onDemandDigestRange(
   startDate: string,
   endDate: string,

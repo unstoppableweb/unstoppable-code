@@ -1,12 +1,3 @@
-/**
- * This browser profile's Remote Control identity, one per account (CAN-5985).
- *
- * The Ed25519 private key is generated non-extractable and stored as a
- * CryptoKey in IndexedDB, so script can sign with it but never read it. There
- * is no plaintext fallback: when storage fails or the key is lost, the browser
- * pairs again. Switching accounts keeps each account's key for later.
- */
-
 const DATABASE = 'canopy-remote-control';
 const STORE = 'identities';
 const VERSION = 1;
@@ -15,7 +6,6 @@ export interface StoredBrowserIdentity {
   accountKey: string;
   privateKey: CryptoKey;
   publicKey: CryptoKey;
-  /** Raw 32-byte Ed25519 public key. */
   publicKeyRaw: Uint8Array;
   createdAt: number;
 }
@@ -67,11 +57,8 @@ function isStoredIdentity(
 }
 
 export interface BrowserIdentityStore {
-  /** The account's identity, or null when this browser never paired it. */
   load(accountKey: string): Promise<StoredBrowserIdentity | null>;
-  /** Loads the account's identity, creating it on first use. */
   loadOrCreate(accountKey: string): Promise<StoredBrowserIdentity>;
-  /** Forgets one account's key; the next connection pairs again. */
   reset(accountKey: string): Promise<void>;
 }
 
@@ -81,7 +68,6 @@ export function createBrowserIdentityStore(
   const factory = options.indexedDB ?? globalThis.indexedDB;
   const subtle = options.subtle ?? globalThis.crypto?.subtle;
   let database: Promise<IDBDatabase> | null = null;
-  // Concurrent first uses in one context must not create two keys.
   const creating = new Map<string, Promise<StoredBrowserIdentity>>();
 
   function db(): Promise<IDBDatabase> {
@@ -121,7 +107,6 @@ export function createBrowserIdentityStore(
       ),
       createdAt: Date.now(),
     };
-    // `add` refuses to overwrite: another tab may have created one first.
     const transaction = handle.transaction(STORE, 'readwrite');
     transaction.objectStore(STORE).add(identity);
     const added = await new Promise<boolean>((resolve) => {

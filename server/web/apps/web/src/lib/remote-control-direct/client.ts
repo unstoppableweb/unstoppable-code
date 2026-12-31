@@ -1,14 +1,3 @@
-/**
- * The tab side of direct Remote Control (CAN-5985). Gives each computer a
- * {@link BrowserRemoteIpcTransport} over the connection owner, so the portable
- * CanopyClient adapter runs unchanged in the browser.
- *
- * Calls are never replayed: when the owner goes away (logout, a leader tab
- * closing, a worker restart) every pending call rejects with
- * {@link RemoteTransportDisconnectedError}. Push subscriptions are kept and
- * sent again to the next owner, one per computer and channel however many
- * listeners share it.
- */
 import {
   CoreCallResultSchema,
   REMOTE_METHODS,
@@ -27,6 +16,7 @@ import {
   DIRECT_SECRET_SETTLE_OTHER_TAB_CODE,
   DIRECT_SECRET_SETTLE_OTHER_TAB_MESSAGE,
   OwnerMessageSchema,
+  type DirectCoreStreamEvent,
   type DirectError,
   type DirectPort,
   type DirectState,
@@ -35,13 +25,7 @@ import {
   type TabMessage,
 } from './protocol';
 
-/** The owner drops a tab it has not heard from in three of these. */
 export const DIRECT_TAB_HEARTBEAT_MS = 10_000;
-/**
- * How long a tab waits for a secret form's answer to settle. An owner from an
- * older deployment ignores the message, so the wait must end on its own; the
- * values are never sent again.
- */
 export const DIRECT_SECRET_SETTLE_TIMEOUT_MS = 45_000;
 export {
   DIRECT_SECRET_SETTLE_OTHER_TAB_CODE,
@@ -50,9 +34,7 @@ export {
 
 export class DirectControlError extends Error {
   readonly code: string | undefined;
-  /** The host's curated advice, read by `readRemoteOperationFailure`. */
   readonly operationFailure: RemoteOperationFailure | undefined;
-  /** `unknown`: the call may have run there (CAN-8921). */
   readonly outcome: DirectError['outcome'];
   constructor(error: DirectError) {
     super(error.message);
@@ -76,21 +58,22 @@ interface Subscription {
   listeners: Set<(...args: unknown[]) => void>;
 }
 
+interface CoreSubscription {
+  readonly deviceId: string;
+  readonly operation: string;
+  readonly version: number;
+  readonly params: unknown;
+  readonly onEvent: (event: DirectCoreStreamEvent) => void;
+  open: boolean;
+}
+
 export interface DirectControlClient {
   getState(): DirectState | null;
   onState(listener: (state: DirectState) => void): () => void;
-  /**
-   * A computer's transport; `surface` names the computer-side surface
-   * (default `main`; `app-advisor` for Orchestrator questions).
-   */
   transport(
     deviceId: string,
     surface?: RemoteSurface,
   ): BrowserRemoteIpcTransport;
-  /**
-   * Core calls on a computer's session (CAN-8398 4b-1): whether its hello
-   * listed an operation, and `core.call` for one it did.
-   */
   core(deviceId: string): {
     lists(operation: string, version: number): Promise<boolean>;
     call(
@@ -99,34 +82,27 @@ export interface DirectControlClient {
       params: unknown,
       options: { deadlineMs: number },
     ): Promise<CoreCallResult>;
+    subscribe(
+      operation: string,
+      version: number,
+      params: unknown,
+      onEvent: (event: DirectCoreStreamEvent) => void,
+    ): () => void;
   };
-  /** Stores a file on the computer (`upload.put`); resolves its path there. */
   upload(
     deviceId: string,
     fileName: string,
     bytes: Uint8Array,
   ): Promise<string>;
-  /**
-   * Whether this tab may send secret values: only when its handoff to the
-   * connection owner stays in this context (a worker, or the leader tab).
-   */
   sendsSecretsPrivately(): boolean;
-  /**
-   * Answers a waiting secret form on the computer
-   * (`secret-request.settle`). Sent once, never queued or retried.
-   */
   settleSecretRequest(
     deviceId: string,
     params: SecretRequestSettleParams,
   ): Promise<SecretRequestSettleResult>;
-  /** Opens a control session; resolves once it is usable. */
-  connect(deviceId: string): Promise<void>;
-  /** Pairs this browser; `onCode` shows the code to compare, if any. */
+  connect(deviceId: string, refresh?: true): Promise<void>;
   pair(target: PairTarget, onCode: (code: string) => void): Promise<void>;
-  /** Forgets this browser's key for the account; it must pair again. */
   resetIdentity(): Promise<void>;
   setVisible(visible: boolean): void;
-  /** Leaves the account: rejects pending calls and drops all state. */
   detach(): void;
 }
 
@@ -137,7 +113,6 @@ export interface DirectControlClientOptions {
   newId?: () => string;
 }
 
-/** The main surface is the default and is left off the message. */
 function surfaceField(surface: RemoteSurface): { surface?: RemoteSurface } {
   return surface === 'main' ? {} : { surface };
 }
@@ -156,16 +131,13 @@ export function createDirectControlClient(
   const pending = new Map<string, Pending>();
   const codeListeners = new Map<string, (code: string) => void>();
   const subscriptions = new Map<string, Subscription>();
+  const coreSubscriptions = new Map<string, CoreSubscription>();
   const stateListeners = new Set<(state: DirectState) => void>();
   let state: DirectState | null = null;
   let detached = false;
-  /** The visibility this tab last reported; an owner learns it anew on attach. */
   let visible: boolean | null = null;
-  /**
-   * Whether the current owner's `attached` advertised core calls; null until
-   * it answers. Every owner answers attach, so a wait on it ends (4b-1).
-   */
   let ownerCoreCalls: boolean | null = null;
+  let ownerCoreStreams: boolean | null = null;
   const attachWaiters = new Set<() => void>();
   function settleAttachWaiters(): void {
     for (const resolve of attachWaiters) resolve();
@@ -205,17 +177,51 @@ export function createDirectControlClient(
       });
   }
 
+  function postCoreSubscribe(id: string, subscription: CoreSubscription): void {
+    const { deviceId, operation, version, params } = subscription;
+    post({
+      v: DIRECT_PROTOCOL_VERSION,
+      type: 'core-subscribe',
+      id,
+      deviceId,
+      operation,
+      version,
+      params,
+    });
+  }
+
+  function tellCore(id: string, event: DirectCoreStreamEvent): void {
+    const subscription = coreSubscriptions.get(id);
+    if (!subscription) return;
+    if (event.kind === 'ended') coreSubscriptions.delete(id);
+    subscription.open = event.kind === 'open' || event.kind === 'frame';
+    subscription.onEvent(event);
+  }
+
+  function resubscribeCore(): void {
+    const held = [...coreSubscriptions];
+    if (ownerCoreStreams === true)
+      for (const [id, subscription] of held)
+        postCoreSubscribe(id, subscription);
+    for (const [id, subscription] of held)
+      if (ownerCoreStreams !== true)
+        tellCore(id, { kind: 'paused', reason: 'owner_unsupported' });
+      else if (subscription.open)
+        tellCore(id, { kind: 'paused', reason: 'disconnected' });
+  }
+
   function handle(message: OwnerMessage): void {
     switch (message.type) {
       case 'attached':
-        // A new owner knows nothing of calls the last one held.
         if (message.accountKey !== options.accountKey) return;
         ownerCoreCalls = message.coreCalls === true;
+        ownerCoreStreams = message.coreStreams === true;
         settleAttachWaiters();
         rejectAll();
         resubscribe();
         if (visible !== null)
           post({ v: DIRECT_PROTOCOL_VERSION, type: 'visibility', visible });
+        resubscribeCore();
         return;
       case 'state':
         state = message.state;
@@ -244,6 +250,9 @@ export function createDirectControlClient(
           listener(...message.args);
         return;
       }
+      case 'core-event':
+        tellCore(message.id, message.event);
+        return;
       case 'pair-code':
         codeListeners.get(message.id)?.(message.code);
         return;
@@ -371,7 +380,6 @@ export function createDirectControlClient(
       lists: async (operation, version) => {
         if (ownerCoreCalls === null && !detached)
           await new Promise<void>((resolve) => attachWaiters.add(resolve));
-        // An owner that didn't advertise core calls keeps the channel.
         if (ownerCoreCalls !== true) return false;
         return (
           (await request(REMOTE_METHODS.coreCall, (id) => ({
@@ -397,10 +405,31 @@ export function createDirectControlClient(
             deadlineMs,
           })),
         ),
+      subscribe: (operation, version, params, onEvent) => {
+        if (detached) return () => undefined;
+        const id = newId();
+        const subscription: CoreSubscription = {
+          deviceId,
+          operation,
+          version,
+          params,
+          onEvent,
+          open: false,
+        };
+        coreSubscriptions.set(id, subscription);
+        if (ownerCoreStreams === true) postCoreSubscribe(id, subscription);
+        else if (ownerCoreStreams === false)
+          queueMicrotask(() => {
+            if (ownerCoreStreams === false)
+              tellCore(id, { kind: 'paused', reason: 'owner_unsupported' });
+          });
+        return () => {
+          if (coreSubscriptions.delete(id) && ownerCoreStreams === true)
+            post({ v: DIRECT_PROTOCOL_VERSION, type: 'core-unsubscribe', id });
+        };
+      },
     }),
     upload: async (deviceId, fileName, bytes) => {
-      // The message carries an ArrayBuffer-backed view: reuse the buffer
-      // when it is one, copy a shared one.
       const owned =
         bytes.buffer instanceof ArrayBuffer
           ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
@@ -421,8 +450,6 @@ export function createDirectControlClient(
     settleSecretRequest: async (deviceId, params) => {
       const channel = REMOTE_METHODS.secretRequestSettle;
       if (detached) throw new RemoteTransportDisconnectedError(channel);
-      // Checked before anything leaves this tab: a follower tab's handoff
-      // is readable by every same-origin tab.
       if (!port.sendsPrivately())
         throw new DirectControlError({
           name: 'DirectControlError',
@@ -458,12 +485,13 @@ export function createDirectControlClient(
       });
       return SecretRequestSettleResultSchema.parse(value);
     },
-    connect: async (deviceId) => {
+    connect: async (deviceId, refresh) => {
       await request('remote-control:connect', (id) => ({
         v: DIRECT_PROTOCOL_VERSION,
         type: 'connect',
         id,
         deviceId,
+        refresh,
       }));
     },
     pair: async (target, onCode) => {
@@ -493,6 +521,7 @@ export function createDirectControlClient(
       rejectAll();
       settleAttachWaiters();
       subscriptions.clear();
+      coreSubscriptions.clear();
       stateListeners.clear();
       transports.clear();
       state = null;

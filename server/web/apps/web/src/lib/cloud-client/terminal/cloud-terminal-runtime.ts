@@ -65,20 +65,8 @@ export type CloudTerminalSandboxState =
   | { readonly kind: 'insufficient-balance'; readonly message: string }
   | { readonly kind: 'rate-limited'; readonly retryAfterSeconds?: number }
   | { readonly kind: 'unreachable' }
-  /**
-   * Nothing to reach yet, and no action can change that: a cloud repository
-   * worktree with every chat closed has no chat to mint a terminal through
-   * (REG-3022). Only the cloud client's worktree facade reports it; the
-   * runtime, which addresses chats, never does.
-   */
   | { readonly kind: 'unavailable'; readonly reason: 'no-chat' };
-/** The client facade accepts worktree ids; the runtime implementation accepts chat ids. */
 export interface CloudTerminalControl {
-  /**
-   * Resolves with the wake's abandon when a later shell carries it (a durable
-   * wake, CAN-6924): run it once the recovery ends. It drops the wake of the
-   * chat it woke unless a new shell took it, offering Retry, not `waking`.
-   */
   wake(id: string, terminalId?: string): Promise<(() => void) | undefined>;
   sandboxState(id: string, terminalId?: string): CloudTerminalSandboxState;
   subscribeSandboxState(
@@ -105,39 +93,30 @@ export class CloudTerminalUnavailableError extends Error {
       state.kind === 'rate-limited' ? state.retryAfterSeconds : undefined;
   }
 }
-/**
- * A terminal socket closed before it opened, after the bounded connection
- * retry policy. Spawn and restore reject with it.
- */
 export class CloudTerminalConnectionError extends Error {
   constructor() {
     super('Unable to connect to the terminal.');
     this.name = 'CloudTerminalConnectionError';
   }
 }
-/**
- * Command activity derived from one connection's shell-integration marks.
- * The runtime contract is documented in `./shell-integration`.
- */
 interface ShellActivity {
   readonly parser: ShellIntegrationParser;
-  /** This connection's shell has drawn its first prompt. */
   armed: boolean;
   running: boolean;
   processName: string | null;
-  /** When `\x03` was written during the running command. */
   interruptedAt: number | null;
 }
-/** One PTY socket. A restore replaces it; callbacks of the old one are stale. */
 interface PtyConnection {
   readonly pty: SandboxPtyClient | DurablePtyClient;
   readonly activity: ShellActivity;
-  /** Settles the caller awaiting this socket's open. Idempotent. */
   settleOpen(error?: Error): void;
-  /** The chat's wake this new shell carries, until it opens (CAN-6924). */
   wake?: { taken: boolean };
-  /** The chat's wake generation when this shell was created or woke it (CAN-6924). */
   wakeGeneration: number;
+}
+interface PendingInput {
+  readonly bytes: Uint8Array<ArrayBuffer>;
+  readonly resolve: () => void;
+  readonly reject: (error: unknown) => void;
 }
 interface OpenTerminal {
   record: Omit<CloudTerminalRecord, 'scrollbackLines'>;
@@ -146,7 +125,7 @@ interface OpenTerminal {
   unregisterKeepalive?: () => void;
   replay: Uint8Array;
   decoder: TextDecoder;
-  pendingInput?: Uint8Array<ArrayBuffer>;
+  readonly pendingInput: PendingInput[];
   timer?: ReturnType<typeof globalThis.setTimeout>;
 }
 type CommandChange = Pick<
@@ -154,13 +133,12 @@ type CommandChange = Pick<
   'running' | 'processName' | 'exitCode' | 'interruptedByUser'
 >;
 const READY = { kind: 'ready' } as const;
-/** Mirrors desktop `TERMINAL_USER_INTERRUPT_SUPPRESS_MS` (`pty-manager.ts`). */
+const PENDING_INPUT_MAX_BYTES = 64 * 1024;
 const USER_INTERRUPT_WINDOW_MS = 5000;
 const CTRL_C = '\x03';
 const unavailable = (): Error =>
   new Error('Terminal session is no longer available');
 const RAW_REPLAY_MAX_BYTES = 256 * 1024;
-/** How many trailing bytes start a UTF-8 character that has not ended. */
 function incompleteUtf8Tail(bytes: Uint8Array): number {
   for (let back = 1; back <= Math.min(3, bytes.length); back += 1) {
     const byte = bytes[bytes.length - back] ?? 0;
@@ -170,32 +148,18 @@ function incompleteUtf8Tail(bytes: Uint8Array): number {
   }
   return 0;
 }
-/** A shell the page left: read-only history, as after an app restart. */
 const RELOADED_SIGNAL = 'app-quit';
 const RESTART_MARKER = '\r\n\x1b[2m[Terminal restarted]\x1b[0m\r\n';
-/**
- * Written between the preserved history and the restart marker, so the fresh
- * xterm a restart replays into is back in the modes a shell prompt expects. A
- * program that died with its shell (exit, dropped socket, sleep) may have left
- * the alternate screen on, which hides the history, or a scroll region, a
- * hidden cursor, bracketed paste, mouse or focus reporting, application
- * cursor keys or keypad, or autowrap off. Leaving the alternate screen (1049)
- * and clearing the scroll margins (DECSTBM) both move the cursor, so each is
- * bracketed by DECSC/DECRC and the marker still lands below the history
- * instead of over it. Only a restart writes this; attaching again replays the
- * history unchanged.
- */
 const RESTART_MODE_RESET = [
-  // Save the cursor: 1049 restores a saved one even on the normal screen.
   '\x1b7\x1b[?1049l',
-  '\x1b7\x1b[r\x1b8', // full-screen scroll region, cursor kept
-  '\x1b[0m', // default attributes
-  '\x1b[?25h', // cursor shown
-  '\x1b[?2004l', // bracketed paste off
-  '\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l', // mouse reporting off
-  '\x1b[?1004l', // focus reporting off, or each click types ESC[I/ESC[O
-  '\x1b[?1l\x1b>', // normal cursor keys and keypad
-  '\x1b[?7h', // autowrap on
+  '\x1b7\x1b[r\x1b8',
+  '\x1b[0m',
+  '\x1b[?25h',
+  '\x1b[?2004l',
+  '\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l',
+  '\x1b[?1004l',
+  '\x1b[?1l\x1b>',
+  '\x1b[?7h',
   '\r\n',
 ].join('');
 const emptyLayout = (): WorktreeTerminalLayoutState => ({
@@ -230,14 +194,6 @@ export function createCloudTerminalRuntime(deps: {
   clearTimeout?: typeof globalThis.clearTimeout;
   webSocket?: typeof WebSocket;
   document?: Document;
-  /**
-   * The browser's web core connection (CAN-6091), read at every call; passed
-   * for a signed-in user with the realtime push stream on. New shells then
-   * run on the web core's durable terminals instead of the sandbox PTY
-   * socket, and a reload reattaches to the ones still running (CAN-6094).
-   * Without it (a guest, or the connection or stream off) they keep the
-   * socket.
-   */
   durableTerminals?: () => DurableTerminalConnection | undefined;
 }) {
   const api = deps.api ?? createCloudTerminalApi();
@@ -258,8 +214,6 @@ export function createCloudTerminalRuntime(deps: {
   const purgedProjects = new Set<string>();
   const restoring = new Map<string, Promise<TerminalSession>>();
   const waking = new Map<string, Promise<void>>();
-  // Each chat's latest durable wake, until the shell that carries it opens or
-  // ends; `taken` once a new shell carries it.
   const wakes = new Map<string, { taken: boolean }>();
   const states = new Map<string, CloudTerminalSandboxState>();
   const stateListeners = new Map<string | undefined, Set<() => void>>();
@@ -300,8 +254,6 @@ export function createCloudTerminalRuntime(deps: {
         : undefined;
     return persistence.putTerminal({
       ...entry.record,
-      // Read with the scrollback: the offset is where its decoded text ends,
-      // so a character split across chunks is delivered again whole.
       durable: resume && {
         terminalId: resume.terminalId,
         offset: resume.offset - incompleteUtf8Tail(entry.replay),
@@ -331,8 +283,6 @@ export function createCloudTerminalRuntime(deps: {
     replay.set(previous.subarray(previous.length - retained));
     replay.set(tail, retained);
     entry.replay = replay;
-    // Decode in bounded chunks so one large PTY frame cannot create an
-    // unbounded partial line or split array. TextDecoder keeps UTF-8 carry.
     for (
       let offset = 0;
       offset < bytes.length;
@@ -379,13 +329,11 @@ export function createCloudTerminalRuntime(deps: {
         now() - interruptedAt <= USER_INTERRUPT_WINDOW_MS,
     });
   };
-  /** The terminal is live on this connection (not a replaced or closed one). */
   const isCurrent = (entry: OpenTerminal, connection: PtyConnection): boolean =>
     !disposed &&
     entry.record.live &&
     entry.connection === connection &&
     records.get(entry.record.terminalId) === entry;
-  /** Applies one mark of the connection, which the caller checked is current. */
   const applyMark = (
     entry: OpenTerminal,
     connection: PtyConnection,
@@ -393,16 +341,12 @@ export function createCloudTerminalRuntime(deps: {
   ): void => {
     const { activity } = connection;
     if (mark.kind === 'prompt-ready') {
-      // A while running is program output, and running implies armed.
       activity.armed = true;
     } else if (mark.kind === 'command-end') {
-      // D while idle only seeds readiness.
       if (activity.running) endCommand(entry, activity, mark.exitCode);
     } else if (activity.armed) {
-      // A new C without a D: the previous command's outcome is unknown.
       if (activity.running) {
         endCommand(entry, activity, null);
-        // A listener may have closed the terminal.
         if (!isCurrent(entry, connection)) return;
       }
       activity.running = true;
@@ -414,11 +358,25 @@ export function createCloudTerminalRuntime(deps: {
       });
     }
   };
-  /**
-   * Ends a live terminal and emits its single `terminal.exit`. A command
-   * running at that moment gets no outcome of its own: the exit clears it.
-   * `reason` rejects a caller still waiting for the socket to open.
-   */
+  const dropPendingInput = (entry: OpenTerminal): void => {
+    for (const { resolve } of entry.pendingInput.splice(0)) resolve();
+  };
+  const send = (
+    entry: OpenTerminal,
+    pty: PtyConnection['pty'],
+    bytes: Uint8Array<ArrayBuffer>,
+  ): Promise<void> => {
+    if (pty.state === 'open') return pty.write(bytes);
+    const waiting = entry.pendingInput.reduce(
+      (total, pending) => total + pending.bytes.length,
+      0,
+    );
+    if (waiting + bytes.length > PENDING_INPUT_MAX_BYTES)
+      throw new Error('Terminal is still connecting. Try again.');
+    return new Promise((resolve, reject) => {
+      entry.pendingInput.push({ bytes, resolve, reject });
+    });
+  };
   const finish = (
     entry: OpenTerminal,
     exitCode: number | null,
@@ -427,7 +385,7 @@ export function createCloudTerminalRuntime(deps: {
   ): void => {
     if (!entry.record.live) return;
     entry.record.live = false;
-    entry.pendingInput = undefined;
+    dropPendingInput(entry);
     entry.record.exitCode = exitCode;
     entry.record.signal = signal;
     entry.unregisterKeepalive?.();
@@ -441,7 +399,6 @@ export function createCloudTerminalRuntime(deps: {
       chats.get(entry.record.chatId)?.credentials.invalidate();
     const connection = entry.connection;
     entry.connection = undefined;
-    // Its shell never opened: the wake it carried ends with it.
     if (connection?.wake) wakeFailed(entry.record.chatId, connection.wake);
     connection?.pty.dispose();
     connection?.settleOpen(reason);
@@ -457,7 +414,6 @@ export function createCloudTerminalRuntime(deps: {
       occurredAt: new Date(now()).toISOString(),
     });
   };
-  // The keepalive goes over the web core while its connection is up (CAN-6924).
   const keepaliveApi: CloudTerminalApi = {
     ...api,
     keepalive(chatId, body, signal) {
@@ -493,9 +449,6 @@ export function createCloudTerminalRuntime(deps: {
             event.kind === 'asleep'
               ? { kind: 'sleeping', wakeAllowed: true }
               : { kind: 'unreachable' };
-          // A create holding the wake settles itself, by opening or by
-          // finish(): an asleep answer read during the wake must not end it.
-          // Lost access ends it too, so its late open publishes nothing.
           const denied = event.kind === 'access-denied';
           for (const entry of records.values())
             if (
@@ -510,9 +463,6 @@ export function createCloudTerminalRuntime(deps: {
                   : TERMINAL_CONNECTION_LOST_SIGNAL,
                 new CloudTerminalUnavailableError(state),
               );
-          // A wake out settles the state itself, by its shell's open or
-          // failure: a poll answered meanwhile, asleep, ready or failed, may
-          // predate it (CAN-6924). Lost access ends the wake too, taken or not.
           if (denied) wakes.delete(chatId);
           if (!wakes.has(chatId)) publish(chatId, state);
         } else if (!wakes.has(chatId))
@@ -522,8 +472,6 @@ export function createCloudTerminalRuntime(deps: {
           );
       },
     });
-    // Bumped by each durable wake, and never cleared when one opens: a shell
-    // created before the latest wake leaves the chat's state to it.
     return { credentials, keepalive, wakeGeneration: 0 };
   };
   const chats = new Map<string, ReturnType<typeof makeChat>>();
@@ -568,7 +516,6 @@ export function createCloudTerminalRuntime(deps: {
       let state: CloudTerminalSandboxState = { kind: 'unreachable' };
       if (error instanceof CloudTerminalRequestError) {
         if (error.status === 409 && isCloudSandboxNotAwakeCode(error.code)) {
-          // A session that ended while idle sleeps, but only a turn wakes it.
           const wakeAllowed = cloudSandboxWakeAllowed(
             error.code,
             error.details,
@@ -595,15 +542,9 @@ export function createCloudTerminalRuntime(deps: {
   const checkCredential = (
     minted: Awaited<ReturnType<typeof acquire>>,
   ): void => {
-    // Revocation can run between acquire resolving and its caller resuming.
     if (minted.chat.credentials.peek() !== minted.credential)
       throw new CloudTerminalUnavailableError({ kind: 'unreachable' });
   };
-  /**
-   * A durable shell needs no mint: the web core starts it, and a sleeping
-   * sandbox, refusal or wake comes back on its create (CAN-6924). Only the
-   * socket mints.
-   */
   const mintUnlessDurable = async (
     chatId: string,
   ): Promise<{
@@ -647,10 +588,9 @@ export function createCloudTerminalRuntime(deps: {
                 .encode(scrollback.snapshot().join('\n'))
                 .slice(-RAW_REPLAY_MAX_BYTES),
               decoder: new TextDecoder(),
+              pendingInput: [],
             };
             records.set(saved.terminalId, entry);
-            // A durable shell the previous page left running: reattach from
-            // where its saved history ends. No mint and no wake.
             if (saved.live && saved.durable && deps.durableTerminals)
               openPty(
                 entry,
@@ -672,19 +612,6 @@ export function createCloudTerminalRuntime(deps: {
         void persist(entry);
       }, 500);
   };
-  /**
-   * Connects a new PTY socket for the entry and returns it with a promise
-   * that settles when the socket opens (after the start frame is sent) or
-   * ends first. Opening establishes the transport, not a shell prompt.
-   * `openedPrefix` is appended to the history only once the socket opens, so
-   * an attempt that never connects leaves the history as it was. `resume`
-   * reattaches to a durable terminal a previous page left running, without
-   * a mint; one that cannot be reached ends as the reload left it.
-   */
-  /**
-   * A durable wake that ended with no shell open: offer Retry, not `waking`.
-   * Only the chat's latest wake settles its state, so a newer one stands.
-   */
   const wakeFailed = (chatId: string, wake: { taken: boolean }): void => {
     if (wakes.get(chatId) !== wake) return;
     wakes.delete(chatId);
@@ -706,7 +633,6 @@ export function createCloudTerminalRuntime(deps: {
     entry.record.exitCode = null;
     entry.record.signal = null;
     const { session } = entry.record;
-    // Assigned synchronously by the executor. A promise settles only once.
     let settle: (error?: Error) => void = () => undefined;
     const opened = new Promise<void>((resolve, reject) => {
       settle = (error) => {
@@ -714,45 +640,31 @@ export function createCloudTerminalRuntime(deps: {
         else resolve();
       };
     });
-    // A caller that is no longer waiting must not surface an unhandled rejection.
     void opened.catch(() => undefined);
     const callbacks = {
       onOpen(): void {
         if (!isCurrent(entry, connection)) return;
-        // No output can arrive before open, so the prefix precedes the
-        // new shell's first byte.
         if (openedPrefix) append(entry, openedPrefix);
-        // Saves a durable shell's id as soon as it has one.
         schedulePersist(entry);
-        // A durable shell has no mint: its opening says the sandbox is up.
         if (!minted.credential) {
           const { wake } = connection;
           connection.wake = undefined;
           if (wake && wakes.get(entry.record.chatId) === wake)
             wakes.delete(entry.record.chatId);
-          // The sandbox is up: a shell created before this open no longer
-          // settles the chat's state if it is refused late.
           if (wake) connection.wakeGeneration = ++minted.chat.wakeGeneration;
-          // Polled only once awake: a poll during the wake reads it asleep.
           if (wake)
             entry.unregisterKeepalive = minted.chat.keepalive.register(
               session.id,
             );
           publish(entry.record.chatId, READY);
-          // Just woken, as a mint wakes: polling restarts even if a stale
-          // asleep answer stopped it meanwhile.
           if (minted.fresh || wake) minted.chat.keepalive.afterMint();
         }
-        if (entry.pendingInput) {
-          pty.write(entry.pendingInput);
-          entry.pendingInput = undefined;
-        }
+        for (const { bytes, resolve, reject } of entry.pendingInput.splice(0))
+          pty.write(bytes).then(resolve, reject);
         connection.settleOpen();
       },
       onData(bytes: Uint8Array): void {
         if (!isCurrent(entry, connection)) return;
-        // Scan before any listener runs, so the scanner sees every live byte
-        // exactly once. It only observes: output and replay stay unchanged.
         const marks = connection.activity.parser.push(bytes);
         append(entry, bytes);
         emit('terminal.output', {
@@ -764,15 +676,12 @@ export function createCloudTerminalRuntime(deps: {
         });
         schedulePersist(entry);
         for (const mark of marks) {
-          // A listener can close or replace the terminal mid-chunk.
           if (!isCurrent(entry, connection)) return;
           applyMark(entry, connection, mark);
         }
       },
       onClose(reason: DurablePtyCloseReason): void {
         if (!isCurrent(entry, connection)) return;
-        // A newer wake of the chat, still out or already open, owns its
-        // state: this shell's refusal ends only this shell (CAN-6924).
         const own = connection.wake;
         const latest = (): boolean => {
           const pending = wakes.get(entry.record.chatId);
@@ -781,11 +690,8 @@ export function createCloudTerminalRuntime(deps: {
             (pending === undefined || pending === own)
           );
         };
-        // The sandbox slept before the shell started: say so, as a probe
-        // finding it asleep does, never as a lost connection (CAN-6690).
         if (reason.kind === 'sandbox-asleep') {
           const { wakeAllowed, cloudCode } = reason;
-          // As the mint reads it: a failed or missing sandbox is not asleep.
           const status = isCloudSandboxNotAwakeCode(cloudCode)
             ? sandboxStatusOf({ code: cloudCode, wakeAllowed }, false)
             : null;
@@ -802,7 +708,6 @@ export function createCloudTerminalRuntime(deps: {
           if (latest()) publish(entry.record.chatId, state);
           return;
         }
-        // Refused for a reason the user can act on, as the mint reports it.
         if (reason.kind === 'refused') {
           const state: CloudTerminalSandboxState =
             reason.reason === 'insufficient_credits'
@@ -823,7 +728,6 @@ export function createCloudTerminalRuntime(deps: {
         finish(
           entry,
           reason.kind === 'exit' ? reason.code : null,
-          // A reattach that never opened leaves the history a reload left.
           unreached && resume
             ? RELOADED_SIGNAL
             : lost
@@ -831,14 +735,10 @@ export function createCloudTerminalRuntime(deps: {
               : null,
           new CloudTerminalConnectionError(),
         );
-        // A live socket dropped, or a reload found its shell unreachable,
-        // possibly because the sandbox slept. Check now rather than at the
-        // next tick; finish() already unregistered it.
         if (lost && (!unreached || resume)) minted.chat.keepalive.probe();
       },
     };
     const durable = deps.durableTerminals;
-    // A wake asked for this chat goes with its next new shell.
     const latest = resume ? undefined : wakes.get(entry.record.chatId);
     const wake = latest?.taken === false ? latest : undefined;
     if (wake) wake.taken = true;
@@ -854,7 +754,6 @@ export function createCloudTerminalRuntime(deps: {
         clearTimeout: cancel,
         ...callbacks,
       });
-    // Only a durable terminal reattaches, so a socket always has both.
     else if (minted.credential && dimensions)
       pty = new SandboxPtyClient({
         credential: minted.credential,
@@ -870,7 +769,6 @@ export function createCloudTerminalRuntime(deps: {
       pty,
       activity: {
         parser: createShellIntegrationParser(),
-        // A reattached shell drew its prompt on the page that saved it.
         armed: resume?.armed === true,
         running: false,
         processName: null,
@@ -881,7 +779,6 @@ export function createCloudTerminalRuntime(deps: {
       wakeGeneration: minted.chat.wakeGeneration,
     };
     entry.connection = connection;
-    // A waking create registers once it opens (onOpen).
     if (!wake)
       entry.unregisterKeepalive = minted.chat.keepalive.register(session.id);
     pty.connect();
@@ -895,7 +792,6 @@ export function createCloudTerminalRuntime(deps: {
     if (!entry) throw unavailable();
     return entry;
   };
-  /** Drops a finished or unknown terminal and durably deletes its history. */
   const forget = async (terminalId: string): Promise<void> => {
     const entry = records.get(terminalId);
     if (entry) {
@@ -909,10 +805,10 @@ export function createCloudTerminalRuntime(deps: {
     await persistence.deleteTerminal(deps.accountKey, worktreeId, terminalId);
     pendingTerminalDeletes.delete(terminalId);
   };
-  /** Tears down a connection without an exit event (disposal and purge). */
   const abandon = (entry: OpenTerminal): void => {
     const connection = entry.connection;
     entry.connection = undefined;
+    dropPendingInput(entry);
     connection?.pty.dispose();
     connection?.settleOpen(unavailable());
   };
@@ -948,7 +844,6 @@ export function createCloudTerminalRuntime(deps: {
       chatFor(args.chatId).keepalive.invalidateProbe();
       const minted = await mintUnlessDurable(args.chatId);
       checkActive(args.worktreeId, epoch, args.projectId, projectEpoch);
-      // A successful explicit spawn authorizes a restored scope to save again.
       purgedWorktrees.delete(args.worktreeId);
       purgedProjects.delete(args.projectId);
       const session: TerminalSession = {
@@ -977,6 +872,7 @@ export function createCloudTerminalRuntime(deps: {
         },
         replay: new Uint8Array(),
         decoder: new TextDecoder(),
+        pendingInput: [],
       };
       records.set(session.id, entry);
       const { connection, opened } = openPty(entry, minted, args);
@@ -985,7 +881,6 @@ export function createCloudTerminalRuntime(deps: {
         checkActive(args.worktreeId, epoch, args.projectId, projectEpoch);
         if (!isCurrent(entry, connection)) throw unavailable();
       } catch (error) {
-        // No caller holds this id, so a terminal that never opened is not history.
         if (records.get(session.id) === entry)
           void forget(session.id).catch(() => undefined);
         throw error;
@@ -1015,21 +910,11 @@ export function createCloudTerminalRuntime(deps: {
       if (!entry.record.live || !connection)
         throw new Error('Terminal is read-only');
       const { activity, pty } = connection;
-      // Ctrl+C during a command: its end may be an interrupt, not an outcome.
       if (activity.running && data.includes(CTRL_C))
         activity.interruptedAt = now();
-      const bytes = new TextEncoder().encode(data);
-      if (pty.state === 'open') pty.write(bytes);
-      else {
-        const previous = entry.pendingInput ?? new Uint8Array();
-        if (previous.length + bytes.length > 64 * 1024)
-          throw new Error('Terminal is still connecting. Try again.');
-        const pending = new Uint8Array(previous.length + bytes.length);
-        pending.set(previous);
-        pending.set(bytes, previous.length);
-        entry.pendingInput = pending;
-      }
+      const sent = send(entry, pty, new TextEncoder().encode(data));
       chatFor(entry.record.chatId).keepalive.noteActivity();
+      await sent;
       return 'written';
     },
     async resize({
@@ -1099,15 +984,12 @@ export function createCloudTerminalRuntime(deps: {
           ...entry.record.session,
           cwd: minted.credential?.cwd ?? '',
         };
-        // The reset and marker are written when the new socket opens, so a
-        // restart that never connects adds no phantom marker to the history.
         const { connection, opened } = openPty(
           entry,
           minted,
           args,
           new TextEncoder().encode(RESTART_MODE_RESET + RESTART_MARKER),
         );
-        // A failed connection leaves the terminal as history.
         await opened;
         checkLifetime();
         if (!isCurrent(entry, connection))
@@ -1127,8 +1009,6 @@ export function createCloudTerminalRuntime(deps: {
         (entry) =>
           entry.record.live && matchesScope(entry.record.session, filter),
       );
-      // Like desktop, re-announce running commands on a microtask, so a feed
-      // that subscribed before listing learns current state as of then.
       void Promise.resolve().then(() => {
         for (const entry of live) {
           const connection = entry.connection;
@@ -1179,10 +1059,8 @@ export function createCloudTerminalRuntime(deps: {
       forgetTerminalIds,
       ...layout
     }: CommandMap['terminal.worktreeState.save']['args']): Promise<void> {
-      // History is forgotten when the terminal closes, not through layout saves.
       void forgetTerminalIds;
       checkActive();
-      // Debounced panel saves can arrive even after the purge has completed.
       if (purgedWorktrees.has(worktreeId) || purgedProjects.has(projectId))
         return;
       await persistence.putWorktreeState({
@@ -1205,12 +1083,8 @@ export function createCloudTerminalRuntime(deps: {
       };
     },
     wake(chatId: string): Promise<(() => void) | undefined> {
-      // Panels of one chat share its credential. A second wake while one is
-      // in flight joins it: starting another would invalidate the credential
-      // the first is minting, failing both panels' restarts.
       const pending = waking.get(chatId);
       if (pending) return pending.then(() => undefined);
-      // No mint: the next durable shell of the chat wakes it (CAN-6924).
       if (deps.durableTerminals) {
         checkActive();
         const chat = chatFor(chatId);
@@ -1219,15 +1093,12 @@ export function createCloudTerminalRuntime(deps: {
         const wake = { taken: false };
         wakes.set(chatId, wake);
         publish(chatId, { kind: 'waking' });
-        // A shell that took the wake settles it when it opens or ends.
         return Promise.resolve(() => {
           if (!wake.taken) wakeFailed(chatId, wake);
         });
       }
       const task = (async (): Promise<void> => {
         checkActive();
-        // An explicit wake cannot reuse a credential for a sandbox that has
-        // stopped, and an older probe must not overwrite `waking`.
         chatFor(chatId).credentials.invalidate();
         chatFor(chatId).keepalive.invalidateProbe();
         publish(chatId, { kind: 'waking' });
@@ -1283,8 +1154,6 @@ export function createCloudTerminalRuntime(deps: {
             .map((key) => key.slice(projectId.length + 1)),
         ]),
       ];
-      // Release live resources before any fallible storage discovery. Both
-      // cleanup paths run even when the other fails.
       const results = await Promise.allSettled([
         this.purgeWorktrees(ids),
         persistence
@@ -1299,8 +1168,6 @@ export function createCloudTerminalRuntime(deps: {
     async purgeWorktrees(worktreeIds: readonly string[]): Promise<void> {
       for (const worktreeId of worktreeIds) {
         purgedWorktrees.add(worktreeId);
-        // A combine discards a moved worktree's history this way: a later
-        // purge of its old project must not reach its fresh one.
         worktreeProjects.delete(worktreeId);
         epochs.set(worktreeId, (epochs.get(worktreeId) ?? 0) + 1);
         for (const [id, entry] of records)
@@ -1323,8 +1190,6 @@ export function createCloudTerminalRuntime(deps: {
           wakes.delete(chatId);
         }
       purgeTerminalWorktrees(worktreeIds);
-      // The terminal store only evicts activity for sessions in its buckets.
-      // Drop the rest, including unseen badges, with the same key match.
       const activity = useTerminalActivityStore.getState();
       const activityKeys = new Set([
         ...Object.keys(activity.entriesByWorktree),
@@ -1356,8 +1221,6 @@ export function createCloudTerminalRuntime(deps: {
       if (disposed) return;
       flush();
       disposed = true;
-      // Ends durable shells as a dropped socket does; a reload never gets
-      // here (no React cleanup on unload), so its next page reattaches.
       stopAll();
       for (const set of Object.values(listeners)) set.clear();
       stateListeners.clear();

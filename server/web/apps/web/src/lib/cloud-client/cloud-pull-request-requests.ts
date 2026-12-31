@@ -1,26 +1,3 @@
-// ---------------------------------------------------------------------------
-// Browser requests to the cloud pull request routes (REG-3025).
-//
-// One POST per call to `/api/cloud/chats/:chatId/pr/:action`. A refusal is a
-// `CloudPullRequestRequestError` carrying the allowlisted `code` and, for a
-// rate limit, its reset; its message is always local copy, never the body's
-// own text.
-//
-// With the web core client on, the panel's refresh is
-// `core.pullRequest.refresh` on the web core connection instead (CAN-6093),
-// its revision 2 result mapped back to the route's body and its refusal to
-// the route's error; Create PR and Merge are `core.pullRequest.create` and
-// `merge` on the ids that refresh listed, answered by the refresh that
-// follows. Push and Pull are `worker.git.push` and `pull`, a step still
-// running followed by `core.operation.get` and cancelled by
-// `core.operation.cancel`. Commit, its Push and Pull variants and the header's
-// Create PR run `pr/action`'s one-step-per-request chain as those operations
-// and `worker.git.commit` (revision 2: the head it left), then
-// `core.pullRequest.create`. Align base is `worker.git.fetch`, then
-// `core.pullRequest.alignBase`. Offline they fail as an unreadable answer;
-// there is no route fallback.
-// ---------------------------------------------------------------------------
-
 import {
   CoreOperationGetResultSchema,
   CorePullRequestAlignBaseResultSchema,
@@ -58,41 +35,29 @@ export interface CloudPullRequestGitStateView {
   readonly ahead: number | null;
   readonly behind: number | null;
   readonly dirty: boolean;
-  /** Commits the tracked base does not have; null when unknown. */
   readonly commitsAheadOfBase?: boolean | null;
 }
 
 export interface CloudPullRequestViewResponse {
   readonly status: RemoteControlPrStatus | null;
   readonly git: CloudPullRequestGitStateView | null;
-  /** The action row's eligibility; absent from servers without actions. */
   readonly actions?: RemoteControlWorktreePrActionsState;
   readonly refreshedAt: string;
 }
 
 export type CloudPullRequestActionRoute = 'pr/action' | 'git/push' | 'git/pull';
 
-/** A step of a git action chain, as a pending answer names it. */
 export type CloudPullRequestActionStep = 'pull' | 'commit' | 'push' | 'create';
 
 export interface CloudPullRequestActionResponse {
-  /**
-   * The action is not finished: resend to carry on. With `operationId` the
-   * step is still running; without, the chain stopped before `step`.
-   */
   readonly pending: boolean;
-  /** Core's operation for the running step; null at a step boundary. */
   readonly operationId?: string | null;
-  /** Which step of a `pr/action` chain is running, or starts next. */
   readonly step?: CloudPullRequestActionStep;
-  /** At a step boundary: the head the next step starts from. */
   readonly headSha?: string;
   readonly view: CloudPullRequestViewResponse | null;
 }
 
-/** What the cloud adapter calls for `pr.refresh` and `pr.create`. */
 export interface CloudPullRequestCreateInput {
-  /** The worktree's tracked base branch as the user sees it. */
   readonly expectedBaseBranch: string;
 }
 
@@ -103,7 +68,6 @@ export interface CloudPullRequestPort {
     worktreeLocalId: string,
     input: CloudPullRequestCreateInput,
   ): Promise<void>;
-  /** One action of the shared row (`pr.action`). */
   action(
     chatExternalId: string,
     worktreeLocalId: string,
@@ -114,7 +78,6 @@ export interface CloudPullRequestPort {
 const GENERIC_FAILURE = "Couldn't update the pull request. Try again.";
 
 export class CloudPullRequestRequestError extends Error {
-  /** Null when the server's answer carried no allowlisted code. */
   readonly code: CloudPullRequestErrorCode | null;
   readonly retryAt: Date | null;
 
@@ -138,15 +101,11 @@ const gitStateSchema = z.object({
   commitsAheadOfBase: z.boolean().nullable().optional(),
 });
 
-// The status is the shared, lenient-read `RemoteControlPrStatus`: its readers already
-// tolerate absent fields, so only its identity is checked here.
 const statusSchema = z
   .object({ worktreeLocalId: z.string() })
   .passthrough()
   .transform((value): RemoteControlPrStatus => value);
 
-// The action state is the shared Portal vocabulary, decided server-side and
-// read by the shared row's own lenient logic; only its shape is checked.
 const actionsSchema = z
   .object({
     busy: z.boolean(),
@@ -235,7 +194,6 @@ export function requestCloudPullRequest(
   return post(chatExternalId, `pr/${route}`, body, viewSchema);
 }
 
-/** One action route; `pending` asks the caller to resend the same body. */
 export function requestCloudPullRequestAction(
   chatExternalId: string,
   route: CloudPullRequestActionRoute,
@@ -244,10 +202,6 @@ export function requestCloudPullRequestAction(
   return post(chatExternalId, route, body, actionResponseSchema);
 }
 
-/**
- * Cancels the worktree's running git operation (the header's ✕), in the
- * repository `repoId` names when the worktree has several (REG-3023).
- */
 export async function requestCloudGitCancel(
   chatExternalId: string,
   operationId: string,
@@ -261,13 +215,11 @@ export async function requestCloudGitCancel(
   );
 }
 
-/** The worktree `core.pullRequest.refresh` reads: its project and itself. */
 export interface CloudPullRequestRefreshScope {
   readonly workspaceId: string;
   readonly worktreeId: string;
 }
 
-// The operations' own pin checks, which the routes answer as moved state.
 const MOVED_STATE_CODES: ReadonlySet<string> = new Set([
   'core.pullRequest.create.baseRejected',
   'core.pullRequest.create.invalidBranch',
@@ -278,9 +230,7 @@ const MOVED_STATE_CODES: ReadonlySet<string> = new Set([
   'worker.git.push.headChanged',
 ]);
 
-/** A web core refusal as the error the route's body would have made. */
 export function cloudPullRequestErrorFromWebCore(
-  // An operation record's error names its code as any string.
   payload: Pick<CanopyErrorPayload, 'details'> & { readonly code?: string },
 ): CloudPullRequestRequestError {
   const { details } = payload;
@@ -308,7 +258,6 @@ const REVIEW_STATUS = {
   none: 'none',
 } as const;
 
-/** The route's status of one repository's pull request. */
 function repoStatus(
   summary: RefreshSummary,
 ): RemoteControlPullRequestRepoStatus {
@@ -342,7 +291,6 @@ function repoStatus(
   };
 }
 
-/** The route's action row of one repository; a refused read offers nothing. */
 function actionRow(
   row: RefreshRow,
   repoId: string,
@@ -379,7 +327,6 @@ function actionRow(
   };
 }
 
-/** A whole-worktree refresh's revision 2 result as the route's body. */
 function routeBody(
   result: CorePullRequestRefreshResult,
   worktreeLocalId: string,
@@ -389,7 +336,6 @@ function routeBody(
   const actions = repositories.flatMap((row) =>
     row.repoId === undefined ? [] : [actionRow(row, row.repoId)],
   );
-  // Without revision 2 output the route's body cannot be rebuilt.
   if (
     root === undefined ||
     checkout === undefined ||
@@ -403,7 +349,6 @@ function routeBody(
     status: action.status,
   }));
   const rootStatus = actions[0]?.status ?? null;
-  // The root's pull request, as the route's status names it.
   const top =
     rootStatus === null
       ? null
@@ -415,7 +360,6 @@ function routeBody(
           ...(rootStatus.baseRefName === undefined
             ? {}
             : { baseBranch: rootStatus.baseRefName }),
-          // The pull request was found by this branch.
           headBranch: root.headBranch,
           title: rootStatus.title,
           checkStatus: rootStatus.checkStatus,
@@ -454,13 +398,8 @@ function routeBody(
   };
 }
 
-/**
- * One repository's web core ids, as a refresh listed them under its panel
- * `repoId`: what create and merge name it by. Never built here (D4a).
- */
 export interface CloudPullRequestWebCoreRow {
   readonly repoId: string;
-  /** What the panel shows for it. */
   readonly repoName: string;
   readonly repositoryId: string;
   readonly pullRequest: {
@@ -472,16 +411,9 @@ export interface CloudPullRequestWebCoreRow {
 
 export interface CloudPullRequestWebCoreRefresh {
   readonly view: CloudPullRequestViewResponse;
-  /** The root first, as the view's action rows. */
   readonly rows: readonly CloudPullRequestWebCoreRow[];
 }
 
-/**
- * The panel's whole-worktree refresh over `core.pullRequest.refresh`,
- * answering the body `pr/refresh` answers for `{}` and the ids it listed; a
- * refusal is the route's `CloudPullRequestRequestError`, and an answer
- * without revision 2 output an unreadable one.
- */
 export async function refreshCloudPullRequestOverWebCore(
   connection: WebCoreConnection,
   scope: CloudPullRequestRefreshScope,
@@ -498,7 +430,6 @@ export async function refreshCloudPullRequestOverWebCore(
     throw new CloudPullRequestRequestError(null, null);
   return {
     view: parsed.data,
-    // routeBody refused any row without a repoId.
     rows: result.data.repositories.flatMap((row) =>
       row.repoId === undefined
         ? []
@@ -521,22 +452,12 @@ export async function refreshCloudPullRequestOverWebCore(
   };
 }
 
-/**
- * The panel's Create PR (`pr/create`'s body) or Merge (`pr/action`'s merge
- * body) over `core.pullRequest.create` / `merge`, with a fresh key, on the
- * repository `row` a refresh over the web core listed. Answers the refresh
- * that follows, as the routes answer their refresh view; null when that
- * read fails, since the change happened. A refusal is the route's error.
- */
 export async function changeCloudPullRequestOverWebCore(
   connection: WebCoreConnection,
   scope: CloudPullRequestRefreshScope,
   row: CloudPullRequestWebCoreRow,
   body: Readonly<Record<string, unknown>>,
 ): Promise<CloudPullRequestWebCoreRefresh | null> {
-  // A merge is fenced by GitHub's last update, which a comment moves; the
-  // route checks only the head SHA and branches the user saw. So read the
-  // current revision just before it, and let those pins decide.
   const pull =
     body.action === 'merge'
       ? ((
@@ -544,7 +465,6 @@ export async function changeCloudPullRequestOverWebCore(
         ).rows.find((current) => current.repoId === row.repoId)?.pullRequest ??
         null)
       : row.pullRequest;
-  // The pull request the user saw is no longer the branch's: moved state.
   if (
     body.action === 'merge' &&
     (pull === null || pull.number !== body.expectedPrNumber)
@@ -564,7 +484,6 @@ export async function changeCloudPullRequestOverWebCore(
         )
       : await connection.invoker.request(
           'core.pullRequest.create',
-          // No title or body: the operation generates both, as the route does.
           keyedParams({
             integrationId: GITHUB_INTEGRATION_ID,
             repositoryId: row.repositoryId,
@@ -574,13 +493,10 @@ export async function changeCloudPullRequestOverWebCore(
             draft: false,
           }),
         );
-  // GitHub took the change but it could not be read back: done, as the
-  // routes answer a merge whose view could not be read.
   if (
     !reply.ok &&
     reply.error.code !== 'core.pullRequest.projectionUnavailable'
   )
-    // A merge's own notFound: the pull request left the checkout's branch.
     throw body.action === 'merge' &&
       reply.error.code === 'core.pullRequest.notFound' &&
       reply.error.details === undefined
@@ -591,13 +507,6 @@ export async function changeCloudPullRequestOverWebCore(
   );
 }
 
-/**
- * The panel's Push or Pull (`git/push` or `git/pull`'s body) over
- * `worker.git.push` or `pull`, answering as the route does: a step still
- * running is `pending` with its operation, which a resend naming it reads
- * with `core.operation.get`; a settled one answers the refresh after it
- * (null when that read fails, since Git ran). A refusal is the route's error.
- */
 export async function gitActionOverWebCore(
   connection: WebCoreConnection,
   scope: CloudPullRequestRefreshScope,
@@ -633,7 +542,6 @@ export async function gitActionOverWebCore(
       branch: body.expectedBranch,
       expectedLocalHeadSha: body.expectedHeadSha,
       setUpstream: true,
-      // The click's key: a resend after a lost answer is the same push.
       _meta: { idempotencyKey: body.idempotencyKey },
     });
     if (!reply.ok) throw cloudPullRequestErrorFromWebCore(reply.error);
@@ -657,16 +565,11 @@ export async function gitActionOverWebCore(
   }
   const pulled = WorkerGitPullResultSchema.safeParse(reply.value);
   if (!pulled.success) throw unreadable;
-  // The route answers a pull Git cannot finish cleanly as moved state.
   if (pulled.data.outcome === 'conflict')
     throw new CloudPullRequestRequestError('stale-state', null);
   return settled();
 }
 
-/**
- * Reads a Git step the web core runs: true once it completed, false while it
- * runs; a cancelled or failed one is the route's error.
- */
 async function operationCompleted(
   connection: WebCoreConnection,
   operationId: string,
@@ -688,7 +591,6 @@ async function operationCompleted(
   return false;
 }
 
-/** Unkeyed, a pull or fetch Core still runs is refused, naming its operation. */
 function stillRunning(error: CanopyErrorPayload): string | undefined {
   const { details } = error;
   const operationId =
@@ -700,15 +602,6 @@ function stillRunning(error: CanopyErrorPayload): string | undefined {
   return typeof operationId === 'string' ? operationId : undefined;
 }
 
-/**
- * The panel's Align base (`pr/action`'s `update_base_branch` body) over
- * `worker.git.fetch`, then `core.pullRequest.alignBase` on the repository
- * `row` a refresh listed, answering as the route does: a fetch still running
- * is `pending` with its operation, which a resend naming it reads with
- * `core.operation.get`; once fetched, the alignment answers the worktree it
- * refreshed (null when that read failed, since the base was recorded). A
- * refusal is the route's error: a pull request that moved is moved state.
- */
 export async function alignBaseOverWebCore(
   connection: WebCoreConnection,
   scope: CloudPullRequestRefreshScope,
@@ -742,7 +635,6 @@ export async function alignBaseOverWebCore(
     repositoryId: row.repositoryId,
     expectedPrNumber: body.expectedPrNumber,
     baseBranch: body.baseBranch,
-    // The click's key: a resend after a lost answer is the same alignment.
     _meta: { idempotencyKey: body.idempotencyKey },
   });
   if (!reply.ok) throw cloudPullRequestErrorFromWebCore(reply.error);
@@ -755,11 +647,6 @@ export async function alignBaseOverWebCore(
   return { pending: false, view: view?.success === true ? view.data : null };
 }
 
-/**
- * Cancels a push or pull the web core runs (the header's ✕), as `git/cancel`
- * does: the step then settles as cancelled, or as its result when it
- * finished first.
- */
 export async function cancelCloudGitOverWebCore(
   connection: WebCoreConnection,
   operationId: string,
@@ -774,27 +661,12 @@ export async function cancelCloudGitOverWebCore(
 type ChainStep = Exclude<CloudPullRequestActionStep, 'create'>;
 type ActionRow = RemoteControlWorktreePrActionsState['repos'][number];
 
-/** A step still running, or the head it left (and whether changes remain). */
 type StepOutcome =
   | { readonly running: string }
   | { readonly left: string; readonly dirty?: boolean };
 
 const NOTHING_TO_COMMIT = 'worker.git.commit.nothingToCommit';
 
-/**
- * The panel's Commit, Commit & Push, Pull, Commit & Push and Create PR
- * (`pr/action`'s `commit` and `create_auto` bodies) over `worker.git.pull`,
- * `commit` and `push`, then `core.pullRequest.create`, answering as the route
- * does: each call runs one step, pinned to the head the step before it left,
- * and answers `pending` at the boundary before the next (with the head it
- * starts from) or with the operation of a step still running, which a resend
- * naming it follows with `core.operation.get`; the browser checks for a
- * cancel between any two. A settled chain answers the refresh after it (null
- * when that read fails, since Git ran). A refusal is the route's error.
- *
- * Unlike the route, the steps Create PR runs are decided from a refresh,
- * never waking the sandbox, and the head a pull left is read by a refresh.
- */
 export async function chainCloudPullRequestOverWebCore(
   connection: WebCoreConnection,
   scope: CloudPullRequestRefreshScope,
@@ -827,11 +699,9 @@ export async function chainCloudPullRequestOverWebCore(
         ? 0
         : repos.findIndex((each) => each.repoId === body.repoId);
     const row = repos[index];
-    // A repository whose read was refused has no head to pin to.
     if (row === undefined || typeof row.headSha !== 'string') throw notReady();
     return { view, row, root: index === 0 };
   };
-  /** Where a finished step left the checkout. */
   const left = async (
     step: ChainStep,
     pinned: string,
@@ -859,7 +729,6 @@ export async function chainCloudPullRequestOverWebCore(
       if (status === 'cancelled')
         throw new CloudPullRequestRequestError('cancelled', null);
       if (status !== 'failed') return { running: operationId };
-      // The route's chain: nothing left to commit is everything committed.
       if (error?.code === NOTHING_TO_COMMIT) return { left: pinned };
       throw error === null
         ? unreadable()
@@ -890,17 +759,13 @@ export async function chainCloudPullRequestOverWebCore(
         throw new CloudPullRequestRequestError('stale-state', null);
       return left(step, pinned, null);
     }
-    // The click's key for each keyed step: a resend after a lost answer is
-    // the same commit or push, and each operation keeps its own keys.
     const reply = await request(
       `worker.git.${step}`,
       step === 'commit'
         ? {
             scope: checkout,
             expectedHeadSha: pinned,
-            // Core refuses a same-head switch to another branch, as the route.
             expected: { branch },
-            // Absent, the web core writes the message (CAN-6115).
             ...(body.message === undefined ? {} : { message: body.message }),
             _meta: { idempotencyKey: body.idempotencyKey },
           }
@@ -918,7 +783,6 @@ export async function chainCloudPullRequestOverWebCore(
         return { left: pinned };
       throw cloudPullRequestErrorFromWebCore(reply.error);
     }
-    // A push's handle is a commit's without the head.
     const handle = WorkerGitCommitResultSchema.safeParse(reply.value);
     if (!handle.success) throw unreadable();
     return handle.data.status === 'completed'
@@ -930,7 +794,6 @@ export async function chainCloudPullRequestOverWebCore(
     typeof body.expectedHeadSha === 'string' ? body.expectedHeadSha : null;
   if (head === null) throw notReady();
   const named = body.operationStep;
-  // As the route: an operation is followed only at the step it ran.
   if (named === undefined && body.operationId !== undefined)
     throw new CloudPullRequestRequestError('invalid-request', null);
   const boundary = (
@@ -944,7 +807,6 @@ export async function chainCloudPullRequestOverWebCore(
     view: null,
   });
   if (create && named === 'create') {
-    // The create names the repository by the ids a refresh lists.
     const { rows } = await refreshCloudPullRequestOverWebCore(
       connection,
       scope,
@@ -976,7 +838,6 @@ export async function chainCloudPullRequestOverWebCore(
   } else if (named === undefined) {
     steps = await createSteps(fresh, body);
   } else {
-    // A resend carries on from the step it names, as the route's does.
     steps =
       named === 'commit'
         ? ['commit', 'push']
@@ -989,7 +850,6 @@ export async function chainCloudPullRequestOverWebCore(
   if (current === undefined) {
     if (named !== undefined)
       throw new CloudPullRequestRequestError('invalid-request', null);
-    // No Git to run: the create is a step of its own, which a cancel stops.
     return boundary('create', head);
   }
   const outcome = await run(current, head, body.operationId);
@@ -998,14 +858,12 @@ export async function chainCloudPullRequestOverWebCore(
       pending: true,
       operationId: outcome.running,
       step: current,
-      // The head the running step is pinned to, for the resend to carry.
       headSha: head,
       view: null,
     };
   const next = steps[steps.indexOf(current) + 1];
   if (next !== undefined) return boundary(next, outcome.left);
   if (create)
-    // After a pull it followed, the worktree as the pull left it decides.
     return named === 'pull'
       ? boundary(outcome.dirty === true ? 'commit' : 'push', outcome.left)
       : boundary('create', outcome.left);
@@ -1018,11 +876,6 @@ export async function chainCloudPullRequestOverWebCore(
   };
 }
 
-/**
- * Create PR's git steps, decided from a refresh with the route's refusals:
- * a moved base, the base branch itself, a detached checkout, or a checkout
- * on another branch, before any Git runs.
- */
 async function createSteps(
   fresh: () => Promise<{
     readonly view: CloudPullRequestViewResponse;
@@ -1038,17 +891,13 @@ async function createSteps(
   const base = row.baseBranch;
   if (body.expectedBaseBranch !== base) refuse('stale-state');
   if (body.expectedHeadBranch === base) refuse('base-branch');
-  // The root's checkout as sampled without waking; a child's as its row says.
   const checkedOut =
     root && view.git !== null ? view.git.branch : row.headBranch;
   if (checkedOut === null) refuse('detached-head');
   if (checkedOut === base) refuse('base-branch');
   if (checkedOut !== body.expectedHeadBranch) refuse('stale-state');
-  // Behind its upstream, it pulls first, as the route does.
   if ((row.behind ?? 0) > 0)
     return row.dirty === true ? ['pull', 'commit', 'push'] : ['pull', 'push'];
   if (row.dirty === true) return ['commit', 'push'];
-  // shortcut: "GitHub has the head" is read as an upstream with nothing
-  // ahead, not GitHub's branch head as the route reads it.
   return row.published === true && row.ahead === 0 ? [] : ['push'];
 }

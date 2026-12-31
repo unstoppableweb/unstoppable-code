@@ -9,7 +9,6 @@ const DEFAULT_MAX_ATTEMPTS = 3;
 const DEFAULT_BASE_DELAY_MS = 50;
 
 export interface SerializationRetryOptions {
-  /** Additional domain conflict that requires retrying the complete transaction. */
   retryableConflict?: (error: unknown) => boolean;
   maxAttempts?: number;
   baseDelayMs?: number;
@@ -45,19 +44,12 @@ function adapterCode(adapterError: unknown): unknown {
   return adapterError.cause.originalCode ?? adapterError.cause.code;
 }
 
-/**
- * Detect Prisma's interactive transaction errors (P2028): the transaction
- * couldn't start in time, waiting for a pooled connection, or expired.
- * Either way it rolled back.
- */
 export function isTransactionTimeout(error: unknown): boolean {
   return errorCode(error) === 'P2028';
 }
 
-/** Detect a NOWAIT row lock that another transaction holds (55P03 only). */
 export function isLockNotAvailable(error: unknown): boolean {
   if (!isRecord(error)) return false;
-  // A raw pg error carries it directly; Prisma wraps it in the adapter error.
   if (errorCode(error) === '55P03' || adapterCode(error) === '55P03')
     return true;
   return (
@@ -66,7 +58,6 @@ export function isLockNotAvailable(error: unknown): boolean {
   );
 }
 
-/** Detect Prisma and driver-adapter serialization/deadlock aborts. */
 export function isWriteConflict(error: unknown): boolean {
   if (errorCode(error) === 'P2034' || isAdapterConflict(error)) return true;
   if (!isRecord(error) || !isRecord(error.meta)) return false;
@@ -79,12 +70,6 @@ function delay(ms: number): Promise<void> {
   });
 }
 
-/**
- * Retry a complete serializable operation from scratch after an SSI abort.
- * Callbacks must be safe to replay. In particular, any future no-idempotency-key
- * `grantOnDemand` caller must re-check its grant predicate under the owner lock
- * and return zero when another attempt has already committed the grant.
- */
 export async function withSerializationRetry<T>(
   operation: () => Promise<T>,
   options: SerializationRetryOptions = {},
@@ -109,7 +94,6 @@ export async function withSerializationRetry<T>(
   throw lastError;
 }
 
-/** Open and retry one complete SERIALIZABLE transaction. */
 export function runSerializableWrite<T>(
   write: (tx: Prisma.TransactionClient) => Promise<T>,
   options?: SerializationRetryOptions,

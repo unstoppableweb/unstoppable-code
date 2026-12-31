@@ -1,4 +1,5 @@
 import { getCurrentCanopyApiUser } from '@/lib/canopy-api-auth';
+import { canopyApiRefusal } from '@/lib/canopy-api-refusal';
 import { requireBrandForRoute } from '@/lib/brand';
 import { v1Route } from '@/lib/observability/api-route';
 import {
@@ -12,17 +13,6 @@ interface RunCommentsRouteContext {
   params: Promise<{ brandNamespace: string; runId: string }>;
 }
 
-function jsonError(status: number, error: string): Response {
-  return Response.json({ error }, { status });
-}
-
-/**
- * Author a new comment thread on a shared run (CAN-397). `[runId]` here is the
- * run's public `externalId` — the same segment GET resolves, NOT the
- * `clientLocalRunId` that DELETE uses. Commenting requires read access only, so
- * any non-member (and any unknown run) gets a uniform 404 from the service.
- * It answers the run detail, or with `?view=comments` only its comment state.
- */
 export const POST = v1Route(
   '[brandNamespace]/runs/[runId]/comments',
   async (
@@ -34,12 +24,11 @@ export const POST = v1Route(
 
     const authResult = await getCurrentCanopyApiUser(request);
     if (!authResult.ok) {
-      return jsonError(authResult.status, authResult.error);
+      return canopyApiRefusal(authResult);
     }
 
     const { runId } = await params;
     try {
-      // `?view=comments` answers only the comment state (CAN-10309).
       const view = parseRunReplyView(request);
       const body = parseRunCommentJsonBody(await request.text());
       const detail = await createRunCommentThread(authResult.user, runId, {

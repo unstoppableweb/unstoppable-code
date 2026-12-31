@@ -7,16 +7,9 @@ import type { ToolServiceOutcome } from '../../define-tool';
 import type { ResolvedRemote } from '../../remotes/types';
 import type { ServerAuthorizedToolContext } from '../../types';
 
-/**
- * The unknown-outcome advice for a computer reached directly. A direct write
- * is recorded before it is sent and never sent again, so retrying the same
- * key only reports the same unknown outcome: the caller should read the
- * task's state and decide from what it finds.
- */
 export const DIRECT_OUTCOME_UNKNOWN_MESSAGE =
   "The computer may have done this, but its answer didn't arrive, so the outcome is unknown. This request isn't sent again. Read the task's current state before you act.";
 
-/** Rewrites an unknown write outcome's advice for a direct remote. */
 export function directOutcomeAdvice<Output>(
   remote: ResolvedRemote,
   outcome: ToolServiceOutcome<Output>,
@@ -34,7 +27,6 @@ export function directOutcomeAdvice<Output>(
   };
 }
 
-/** Registry facts have no desktop payload-observation or command-reply time. */
 export function remoteRegistryReadMetadata(): Pick<
   RemoteGetResult,
   'source' | 'observationKind' | 'observedAt' | 'repliedAt'

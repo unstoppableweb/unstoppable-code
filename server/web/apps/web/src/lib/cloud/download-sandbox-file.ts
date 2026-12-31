@@ -5,11 +5,6 @@ import {
 } from '@canopy/protocol/cloud-session';
 import { fetchBackendUrl } from '@/lib/backend-api/base';
 
-/**
- * Outcome of a browser-initiated download. Cancellation is a first-class,
- * non-error result: an aborted request (tab navigation, a second click
- * superseding the first) must not leave stale failure copy on screen.
- */
 export type CloudSandboxDownloadResult =
   | { readonly status: 'saved' }
   | { readonly status: 'cancelled' }
@@ -29,32 +24,12 @@ export type CloudSandboxFileResponseResult =
       readonly message: string;
     };
 
-/**
- * How a byte fetch treats a dormant sandbox.
- * - `auto`: probe without waking, then wake once if the sandbox is asleep and
- *   wakeable (today's behavior; the click is the deliberate paid act).
- * - `never`: probe only. The caller decides what a sleeping sandbox means.
- * - `force`: skip the probe and wake now. Only correct after a `never` probe
- *   already proved the sandbox is asleep and wakeable, otherwise it would 402
- *   a zero-credit user for a sandbox that is already running.
- */
 export type CloudSandboxWakeMode = 'auto' | 'never' | 'force';
 
 const GENERIC_FAILURE = 'Download failed. Try again.';
 
-/**
- * The no-wake probe failed at the server or transport (5xx, or fetch
- * rejected). A 5xx does not establish whether Core processed the read.
- * Distinct from GENERIC_FAILURE so the user is told the workspace was
- * unreachable rather than that their file is broken.
- */
 export const UNREACHABLE_FAILURE = "Couldn't reach the workspace. Try again.";
 
-/**
- * The subset of `Response` a saved download consumes. Declared structurally so
- * the helper states what it actually needs — a real `fetch` response satisfies
- * it, and a DOM-only test can exercise the save path without a whole Fetch API.
- */
 export interface DownloadableResponse {
   readonly headers: Headers;
   blob(): Promise<Blob>;
@@ -64,12 +39,6 @@ function downloadLimitCopy(): string {
   return `Files larger than ${CLOUD_SESSION_FILE_DOWNLOAD_MAX_BYTES / (1024 * 1024)} MB cannot be downloaded.`;
 }
 
-/**
- * Reads the server's filename from `Content-Disposition`, preferring the
- * RFC 5987 `filename*` form the download routes emit (it is the only one that
- * survives non-ASCII names) and falling back to the quoted `filename` and then
- * to the caller's own name.
- */
 function filenameFromResponse(
   response: DownloadableResponse,
   fallbackName: string,
@@ -81,20 +50,13 @@ function filenameFromResponse(
     try {
       const decoded = decodeURIComponent(extended[1].trim());
       if (decoded.length > 0) return decoded;
-    } catch {
-      // A malformed percent-escape is not worth failing a download over.
-    }
+    } catch {}
   }
   const quoted = /filename="([^"]*)"/i.exec(disposition);
   if (quoted && quoted[1].length > 0) return quoted[1];
   return fallbackName;
 }
 
-/**
- * Saves an already-fetched response to disk through a transient object URL.
- * Shared by every authenticated download surface: the bytes arrive over a
- * `fetch` that could carry headers a plain `<a download>` navigation cannot.
- */
 export async function saveResponseAsDownload(
   response: DownloadableResponse,
   fallbackName: string,
@@ -113,8 +75,6 @@ export async function saveResponseAsDownload(
     anchor.click();
   } finally {
     anchor.remove();
-    // Deferred: revoking synchronously after click() cancels or truncates the
-    // download in some browsers.
     setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
   }
 }
@@ -147,7 +107,6 @@ function messageOf(body: unknown): string | undefined {
     : undefined;
 }
 
-/** Mirrors the Files tab's rule: only an explicit `false` forbids a wake. */
 function wakeAllowed(body: unknown): boolean {
   if (typeof body !== 'object' || body === null || !('error' in body)) {
     return true;
@@ -175,8 +134,6 @@ function failureCopy(failure: DownloadFailure): string {
     case 'SANDBOX_NOT_READY':
       return 'The workspace is still starting up. Try again in a moment.';
     case 'SANDBOX_STOPPING':
-      // Transient like SANDBOX_NOT_READY, but the opposite direction: the
-      // sandbox is on its way down and can be materialized again afterwards.
       return 'The workspace is shutting down. Try again in a moment.';
     case 'SANDBOX_SESSION_EXPIRED':
       return 'This workspace has expired, so its files are no longer available.';
@@ -189,8 +146,6 @@ function failureCopy(failure: DownloadFailure): string {
     case 'PATH_NOT_FILE':
       return 'Only regular files can be downloaded.';
     default:
-      // Billing copy is server-authored (it names the actual shortfall), so
-      // pass it through rather than restating it here.
       if (failure.status === 402) {
         return messageOf(failure.body) ?? GENERIC_FAILURE;
       }
@@ -198,14 +153,6 @@ function failureCopy(failure: DownloadFailure): string {
   }
 }
 
-/**
- * Downloads one file from a cloud chat's session sandbox (REG-2871).
- *
- * A `fetch` + blob rather than a plain `<a download>`: the wake header the
- * route requires cannot be set on a navigation, and a fetch is what makes the
- * coded 402/409/413 failures presentable instead of a blank error tab. Memory
- * stays bounded by the server-side 100 MiB cap.
- */
 export async function downloadCloudSandboxFile(args: {
   readonly chatId: string;
   readonly relativePath: string;
@@ -232,11 +179,6 @@ export async function downloadCloudSandboxFile(args: {
   }
 }
 
-/**
- * Fetch a sandbox file without consuming its body. Preview and Download share
- * the exact no-wake -> explicit-wake transition while choosing independently
- * whether to stream bounded bytes or save the response as a blob.
- */
 export async function fetchCloudSandboxFileResponse(args: {
   readonly chatId: string;
   readonly relativePath: string;
@@ -256,8 +198,6 @@ export async function fetchCloudSandboxFileResponse(args: {
       `/cloud/chats/${encodeURIComponent(args.chatId)}/files/download?${query.toString()}`,
       {
         method: 'GET',
-        // Only the waking request carries the proof header; the route requires
-        // it exactly when `wake=true`.
         headers: wake
           ? { [CLOUD_SESSION_WAKE_HEADER]: CLOUD_SESSION_WAKE_HEADER_VALUE }
           : {},
@@ -276,10 +216,6 @@ export async function fetchCloudSandboxFileResponse(args: {
     return request(false);
   };
   try {
-    // Two-phase, mirroring the Files tab's `attemptAutoWake`: never ask to wake
-    // up front. The server runs its spendability check whenever `wake=true`, so
-    // an unconditional wake would 402 a zero-credit user even for a sandbox that
-    // is already running and would bill nothing.
     if (mode !== 'force') {
       const first = await probe();
       if (first.ok) return { status: 'ready', response: first };
@@ -298,8 +234,6 @@ export async function fetchCloudSandboxFileResponse(args: {
         };
       }
     }
-    // Dormant and wakeable: the click is the deliberate act that justifies the
-    // billable resume. The runtime's idle sweep stops it again afterwards.
     const woken = await request(true);
     if (woken.ok) return { status: 'ready', response: woken };
     const wokenBody: unknown = await woken.json().catch(() => null);

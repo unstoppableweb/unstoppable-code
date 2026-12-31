@@ -1,14 +1,3 @@
-/**
- * Minimal MCP (JSON-RPC 2.0) dispatch for the stateless Google Calendar
- * endpoint.
- *
- * Every method requires the caller's Google access token. Unlike Google's own
- * `calendarmcp.googleapis.com` — which answers `initialize` and `tools/list`
- * unauthenticated and therefore reports a healthy connection for a connector
- * that cannot actually do anything — this server requires auth for all methods
- * so a connection check reflects real capability.
- */
-
 import {
   GOOGLE_CALENDAR_TOOLS,
   GoogleApiError,
@@ -19,21 +8,11 @@ import {
 
 export const MCP_PROTOCOL_VERSION = '2025-06-18';
 
-/** Protocol versions this server can serve, newest first. */
 const SUPPORTED_PROTOCOL_VERSIONS: readonly string[] = [
   '2025-06-18',
   '2025-03-26',
 ];
 
-/**
- * Google rejected the forwarded token.
- *
- * Surfaced as a transport-level 401 rather than a JSON-RPC tool error because
- * Canopy's MCP proxy decides a connector needs re-authentication purely from
- * the upstream HTTP status. Returning 200 with `isError` would leave a revoked
- * or rescoped token looking healthy forever — the exact dishonesty this server
- * refuses `initialize` without a token to avoid.
- */
 export class UpstreamUnauthorizedError extends Error {
   readonly status: number;
 
@@ -45,7 +24,6 @@ export class UpstreamUnauthorizedError extends Error {
 export const MCP_SERVER_NAME = 'google-calendar';
 export const MCP_SERVER_VERSION = '1.0.0';
 
-/** JSON-RPC error codes used by this server. */
 const JSON_RPC_PARSE_ERROR = -32700;
 const JSON_RPC_INVALID_REQUEST = -32600;
 const JSON_RPC_METHOD_NOT_FOUND = -32601;
@@ -85,12 +63,6 @@ export const PARSE_ERROR_RESPONSE: JsonRpcResponse = {
   error: { code: JSON_RPC_PARSE_ERROR, message: 'Invalid JSON payload.' },
 };
 
-/**
- * Handle one JSON-RPC message.
- *
- * Returns `null` for notifications (messages without an id), which take no
- * response per JSON-RPC.
- */
 export async function handleMcpMessage(
   message: unknown,
   accessToken: string,
@@ -108,7 +80,6 @@ export async function handleMcpMessage(
   const method = message.method;
 
   if (isNotification) {
-    // `notifications/initialized` and friends are acknowledged by silence.
     return null;
   }
 
@@ -117,8 +88,6 @@ export async function handleMcpMessage(
       const requested = isRecord(message.params)
         ? message.params.protocolVersion
         : undefined;
-      // Answering a newer version than the client asked for invites it to
-      // disconnect; echo anything we can actually serve.
       const protocolVersion =
         typeof requested === 'string' &&
         SUPPORTED_PROTOCOL_VERSIONS.includes(requested)
@@ -158,16 +127,8 @@ export async function handleMcpMessage(
         }
         if (error instanceof GoogleApiError) {
           if (isGoogleAuthFailure(error)) {
-            // A rejected token is a transport concern: the client needs to
-            // re-authenticate, and Canopy's proxy only notices via the status.
-            // Deliberately narrower than "any 403" — Google also uses 403 for
-            // quota and organizer/ACL failures, and escalating those would
-            // prompt a re-login that cannot fix them while hiding Google's
-            // own message.
             throw new UpstreamUnauthorizedError(error.status, error.message);
           }
-          // Other upstream failures stay tool errors so the agent can read
-          // Google's message and correct the call.
           return ok(id, {
             content: [
               {
@@ -197,11 +158,6 @@ export async function handleMcpMessage(
   }
 }
 
-/**
- * Extract a bearer token from an Authorization header.
- *
- * Never log the return value or the source header.
- */
 export function readBearerToken(
   authorization: string | null,
 ): string | undefined {

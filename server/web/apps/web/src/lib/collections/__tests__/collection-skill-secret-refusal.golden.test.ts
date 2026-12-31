@@ -1,13 +1,5 @@
-/**
- * CAN-7226: the hosted service refuses a collection share whose inline custom
- * skill text looks like it holds a secret, on every entry point, before it
- * writes anything. The answer is a 422 `collection_skill_secret_detected`
- * naming the skill, file and rule; the secret itself never appears in a
- * response, a tool error or a log line.
- */
 const OWNER_ID = 7;
 const COLLECTION_ID = '5f0e2a1c-7a3b-4c6d-9e8f-0a1b2c3d4e5f';
-// Built at runtime so no secret-shaped literal is committed.
 const SENTINEL = `gh${'p'}_${'Q'.repeat(30)}`;
 
 const db = { calls: [] as string[] };
@@ -24,7 +16,6 @@ const collectionRow = {
 
 jest.mock('server-only', () => ({}));
 jest.mock('@/lib/prisma', () => {
-  // Records every model call; only the update path's permission read answers.
   const model = (name: string): unknown =>
     new Proxy(
       {},
@@ -127,7 +118,6 @@ beforeEach(() => {
 });
 afterEach(() => {
   for (const spy of spies) spy.mockRestore();
-  // The sentinel never reaches a log line on any path.
   expect(logged.join('\n')).not.toContain(SENTINEL);
 });
 
@@ -277,8 +267,6 @@ describe('hosted collection share refuses secret-looking skill text (CAN-7226)',
       ],
       shareScope: 'private',
     });
-    // Past the secret check the service goes on to its owner lookup, which
-    // this database refuses: the error is that lookup, not a 422.
     const error: unknown = await createSharedCollection(user, body).catch(
       (caught: unknown) => caught,
     );

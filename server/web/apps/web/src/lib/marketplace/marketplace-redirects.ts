@@ -12,18 +12,10 @@ import {
   LEGACY_PUBLIC_WORKSPACE_TEMPLATE_SHARE_PATH_PREFIX,
 } from '../../../../../packages/protocol/src/marketplace/index';
 
-// Config loads before workspace aliases exist. These shipped aliases are
-// pinned against their protocol constants by the evaluated redirect tests.
 const LEGACY_SKILL_SHARE_PATH_PREFIX = '/s/skills';
 const LEGACY_BLUEPRINT_SHARE_PATH_PREFIX = '/share/blueprints';
 const LEGACY_WORKSPACE_TEMPLATE_SHARE_PATH_PREFIX = '/share/workspaces';
 
-/**
- * Prepared Next redirect table. Enable in next.config only once the public
- * pages/shell and canonical install resume route land together (plan steps 4–5).
- * These replace the three existing legacy alias rules, rather than appending
- * a second rule for the same source.
- */
 export function marketplaceRedirects() {
   const legacy = {
     skill: LEGACY_PUBLIC_SKILL_SHARE_PATH_PREFIX,
@@ -59,9 +51,6 @@ export function marketplaceRedirects() {
   }));
   return [
     ...detailRules,
-    // Shared and curated workflows opened under `/portal/plugins/automations/`
-    // before CAN-7533. One segment only, so the `automations` list tab keeps
-    // its own redirect to Workflows in the tab page.
     {
       source: `${LEGACY_PORTAL_AUTOMATION_DETAIL_PATH_PREFIX}/curated/:key`,
       destination: `${MARKETPLACE_PUBLIC_SHARE_PREFIXES.automation}/curated/:key`,
@@ -72,9 +61,6 @@ export function marketplaceRedirects() {
       destination: `${MARKETPLACE_PUBLIC_SHARE_PREFIXES.automation}/:id`,
       statusCode: 308 as const,
     },
-    // Bot pages moved from `/portal/plugins/bots/` (CAN-10095). One segment
-    // only, so `/portal/plugins/bots` itself is untouched. The destination is
-    // a fixed prefix plus that segment, never a target from input.
     {
       source: `${LEGACY_PORTAL_BOT_SHARE_PATH_PREFIX}/:id`,
       destination: `${MARKETPLACE_PUBLIC_SHARE_PREFIXES.bot}/:id`,

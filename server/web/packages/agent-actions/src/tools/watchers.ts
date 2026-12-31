@@ -20,7 +20,6 @@ import {
   type AgentActionDescriptionCapabilities,
 } from './descriptions';
 
-/** Triggers SearchWatchers can filter on, in advertised order. */
 export const SEARCHABLE_WATCHER_TRIGGERS = [
   'worktree_pipeline_completion',
   'worktree_hook_triggered',
@@ -39,7 +38,6 @@ export const SEARCHABLE_WATCHER_TRIGGERS = [
   'command_watch_resolved',
 ] as const satisfies readonly AgentWatcherTriggerType[];
 
-/** Triggers SetupWatchers creates, in advertised order. */
 export const SETUP_WATCHER_TRIGGERS = [
   'worktree_pipeline_completion',
   'worktree_hook_triggered',
@@ -56,7 +54,6 @@ export const SETUP_WATCHER_TRIGGERS = [
 
 export type SetupWatcherTrigger = (typeof SETUP_WATCHER_TRIGGERS)[number];
 
-/** Setup triggers whose entries carry a target filter, not a canonical address. */
 export type TargetSetupWatcherTrigger = Exclude<
   SetupWatcherTrigger,
   CanonicalChatWatcherTrigger
@@ -77,7 +74,6 @@ export interface SearchWatchersInput {
   includeActive?: boolean;
   limit?: number;
   detailLevel?: 'minimal' | 'standard';
-  /** Active watcher paging, separate from the catalog query and limit. */
   activePageSize?: number;
   activeCursor?: string;
   activeQuery?: string;
@@ -128,13 +124,11 @@ export type SetupWatcherTargetInput<THook extends string = string> =
       executionId?: string;
       pipelineId?: string;
       terminalStatuses?: ('success' | 'failure' | 'cancelled')[];
-      /** Where the watched runs run; this computer when omitted (CAN-6391). */
       runOn?: 'local' | 'cloud';
     }
   | { automationId: string }
   | { projectId: string; worktreeId?: string; chatId?: string };
 
-/** A SetupWatchers entry with a target filter. */
 export interface TargetSetupWatcherEntry<THook extends string = string> {
   trigger?: TargetSetupWatcherTrigger;
   label?: string;
@@ -148,18 +142,12 @@ export interface SetupWatchersInput<THook extends string = string> {
   watchers: (TargetSetupWatcherEntry<THook> | CanonicalChatWatcherEntry)[];
 }
 
-/** Whether a SetupWatchers entry watches a canonical project or bot chat. */
 export function isCanonicalSetupWatcherEntry<THook extends string>(
   entry: SetupWatchersInput<THook>['watchers'][number],
 ): entry is CanonicalChatWatcherEntry {
   return isCanonicalChatWatcherTrigger(entry.trigger);
 }
 
-/**
- * The trigger a SetupWatchers entry arms: its explicit trigger, or the one
- * its target implies (a hook trigger name, an automation id, otherwise a
- * pipeline watcher).
- */
 export function resolveSetupWatcherTrigger<THook extends string>(entry: {
   trigger?: TargetSetupWatcherTrigger;
   target: SetupWatcherTargetInput<THook>;
@@ -200,9 +188,6 @@ export function createSetupWatchersInputSchema<THook extends string>(options: {
       repoId: z.string().optional(),
     })
     .strict();
-  // Chat targets carry the full caller-supplied ids: any chat may watch any
-  // other chat, in any workspace. Which ids are required depends on the
-  // trigger and is enforced by the watcher port.
   const setupChatWatcherTargetSchema = z
     .object({
       projectId: z.string().min(1),
@@ -251,8 +236,6 @@ export function createSetupWatchersInputSchema<THook extends string>(options: {
       }),
   });
   if (!options.triggers.some(isCanonicalChatWatcherTrigger)) return targetOnly;
-  // A batch with a canonical entry parses strictly as a mixed batch; any
-  // other batch keeps the target-filter schema and its errors.
   const mixed = chatWatcherSetupSchema(entry).superRefine((input, context) => {
     input.watchers.forEach((watcher, index) => {
       const trigger = isCanonicalSetupWatcherEntry(watcher)
@@ -293,7 +276,6 @@ export const deleteWatchersInputSchema = z
 
 export type DeleteWatchersInput = z.infer<typeof deleteWatchersInputSchema>;
 
-/** SearchWatchers' active watcher paging and canonical target filters. */
 const ACTIVE_WATCHER_PAGING_JSON_PROPERTIES: AgentJsonSchema = {
   activePageSize: {
     type: 'integer',
@@ -358,7 +340,6 @@ export function buildSearchWatchersJsonSchema(
           ? 'Catalog search terms such as "pipeline finished", "watch execution", or "notify on failure"; separate from activeQuery.'
           : 'Search terms such as "pipeline finished", "watch execution", or "notify on failure".',
       },
-      // Canonical hosts accept the legacy chat triggers without listing them.
       trigger: canonical
         ? {
             type: 'string',
@@ -406,10 +387,6 @@ export function buildSearchWatchersJsonSchema(
   };
 }
 
-/**
- * The workflow runs this chat started that a project-scoped host watches:
- * one run, or the ones it starts later.
- */
 const RUN_WATCHER_TARGET_JSON_SCHEMA: AgentJsonSchema = {
   type: 'object',
   anyOf: [
@@ -473,15 +450,12 @@ export function buildSetupWatchersJsonSchema(
   const canonicalTriggers = triggers.filter(isCanonicalChatWatcherTrigger);
   if (canonicalTriggers.length === 0)
     return targetWatcherSetupJsonSchema(brand, triggers, capabilities);
-  // Canonical entries join as a strict second branch. The target-filter
-  // branch accepts the legacy chat triggers without listing them.
   const advertised = listInProse(
     triggers.filter((trigger) => !isLegacyChatWatcherTrigger(trigger)),
     'or',
   );
   return extendChatWatcherSetupJsonSchema(
     targetWatcherSetupJsonSchema(brand, targetTriggers, capabilities, {
-      // A lookahead, not `not`: schema converters such as Zod's reject `not`.
       trigger: {
         type: 'string',
         pattern: `^(?!(?:${canonicalTriggers.join('|')})$)`,
@@ -506,7 +480,6 @@ export function buildSetupWatchersJsonSchema(
   );
 }
 
-/** Field schemas a canonical host words for the target-filter branch. */
 interface CompatibilityFieldSchemas {
   trigger: AgentJsonSchema;
   projectId: AgentJsonSchema;

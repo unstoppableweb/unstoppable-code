@@ -27,7 +27,6 @@ async function runTaskGet(
       remote,
       remoteAgentReads(remote, { chargeRefreshes: input.noCache }),
       input.taskId,
-      // A direct remote has no server-held copy: every read is live.
       true,
     );
     if (!loaded.ok) return loaded;

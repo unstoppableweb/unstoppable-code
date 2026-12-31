@@ -16,7 +16,6 @@ export type ResolvedHost =
   | { kind: 'managed'; host: 'linux-managed' }
   | { kind: 'connected'; host: string; remote: ResolvedRemote };
 
-/** A `host_list` row. */
 export type ListedHost = ResolvedHost;
 
 type ListedConnectedHost = Exclude<ListedHost, { kind: 'managed' }>;
@@ -48,7 +47,6 @@ function lastSeenAt(host: ListedConnectedHost): Date | null {
   return host.remote.lastSeenAt;
 }
 
-/** One global order, so a cursor bound to host code never skips or repeats. */
 function compareLastSeenAtDescending(
   left: ListedConnectedHost,
   right: ListedConnectedHost,
@@ -87,8 +85,6 @@ export async function resolveHost(
       },
     };
   }
-  // A typed direct refusal (pairing, plan, capacity) names its remedy; an
-  // unknown, foreign or deselected host stays one uniform not-found.
   return result.error.code === 'not_found'
     ? hostNotFound(host)
     : { ok: false, error: result.error };
@@ -98,7 +94,6 @@ export async function listHosts(
   context: ServerAuthorizedToolContext,
 ): Promise<readonly ListedHost[]> {
   const hosts: ListedHost[] = [];
-  // Discovery follows the rollout gate every route of that host kind needs.
   if (
     context.policy.hosts.managed &&
     context.openFeatureGates.has('cloud:agents')

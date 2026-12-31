@@ -27,20 +27,8 @@ import {
 import { withLockedMemoryScope } from './scope-store';
 import { addMemoryUsage, type MemoryUsageDelta } from './usage-store';
 
-/*
- * Leases and usage (CAN-5184, contract sections 11 and 15). A desktop holds
- * a lease through its current device session; the grant answers the pending
- * note count and the usage aggregate the holder prunes from. A renewal reads
- * the scope's write rules again under the scope lock, so a scope suspended or
- * kept on devices after the route's check extends no lease; a release is
- * always allowed, so a holder can let go. Usage pushes add per-device deltas
- * for the scope's documents and pending notes, at least once: a retried delta
- * over-counts, which only makes pruning less likely.
- */
-
 const logger = loggerFor('memory-sync-lease');
 
-/** Usage rows are keyed like the desktop's usage file: the case-folded key. */
 export function memoryUsageKey(fileKey: string): string {
   return isMemoryDocumentPath(fileKey)
     ? memoryDocumentIdentity(fileKey)
@@ -180,11 +168,6 @@ export async function releaseMemoryScopeLease(input: {
   }
 }
 
-/**
- * Adds one push of usage deltas to the device's counters. Keys naming no
- * current document or pending note of the scope are dropped, and the scope
- * keeps at most `usageKeysPerScopeMax` keys.
- */
 export async function pushMemoryUsage(input: {
   readonly scope: MemoryScopeContext;
   readonly session: MemorySyncDeviceSession;

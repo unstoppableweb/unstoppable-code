@@ -1,10 +1,5 @@
 import { validateLoopbackRedirectUri } from '@/lib/desktop-loopback-redirect';
 
-/**
- * Validated desktop OAuth authorization parameters, normalized into the
- * camelCase shape the `desktop-auth/authorize` endpoint expects as its JSON
- * body (Transport plan §1.2).
- */
 export interface DesktopAuthParams {
   state: string;
   codeChallenge: string;
@@ -29,10 +24,6 @@ function readNonEmpty(
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-/**
- * Parse and validate the `/desktop-auth` query string (Transport plan §2).
- * Returns `null` when any required parameter is missing or invalid.
- */
 export function parseDesktopAuthParams(
   params: RawDesktopAuthParams,
 ): DesktopAuthParams | null {

@@ -11,7 +11,6 @@ import { directSkippedMods } from './direct-composer-client';
 
 const NO_MODS: readonly ClaudeModsSkippedMod[] = [];
 
-/** A focus and a visibility change this close together are one tab return. */
 const RETURN_COALESCE_MS = 1000;
 
 interface SkippedModsSnapshot {
@@ -33,7 +32,6 @@ function modsKeyOf(mods: readonly ClaudeModsSkippedMod[]): string {
   return JSON.stringify(mods.map((mod) => [mod.pluginId, mod.reason]));
 }
 
-/** The next message's launch would load this plugin's Mod now. */
 function allowedNow(state: ClaudeModsState): boolean {
   return (
     !state.modsDisabled &&
@@ -42,12 +40,6 @@ function allowedNow(state: ClaudeModsState): boolean {
   );
 }
 
-/**
- * The forecast's Mods that the computer's admission state still leaves out,
- * or none when the admission flag is off or a read failed. The forecast only
- * changes on the computer's next discovery, which the browser can't start,
- * so a Mod allowed since then is dropped here.
- */
 async function stillSkipped(
   client: CanopyClient,
   context: ClaudeModsChatContext,
@@ -66,23 +58,13 @@ async function stillSkipped(
       return state !== undefined && !allowedNow(state);
     });
   } catch {
-    // A computer that can't answer an admission read can't answer an Allow.
     return NO_MODS;
   }
 }
 
-/**
- * The Mods a directly controlled computer forecasts the chat's next launch to
- * skip, for the composer's skipped-Mod notice (CAN-7436). Reads once per
- * chat, again on window focus and when the chat's plugin selections change;
- * never while `client` or `context` is null or the client lacks
- * `claudeModAdmission`. One read is in flight per chat, and a reply for a
- * chat no longer shown is discarded.
- */
 export function useDirectComposerSkippedMods(input: {
   readonly client: CanopyClient | null;
   readonly context: ClaudeModsChatContext | null;
-  /** Changes when the chat's plugin selections do. */
   readonly selectionsKey: string;
 }): readonly ClaudeModsSkippedMod[] {
   const { client, context, selectionsKey } = input;
@@ -93,8 +75,6 @@ export function useDirectComposerSkippedMods(input: {
   const chatKey = context !== null ? chatKeyOf(context) : '';
   const [snapshot, setSnapshot] = useState<SkippedModsSnapshot | null>(null);
 
-  // The effect reads `context` through its key, so an equal context passed
-  // as a new object each render doesn't restart it.
   const projectId = context?.projectId;
   const worktreeId = context?.worktreeId;
   const chatId = context?.chatId;
@@ -150,8 +130,6 @@ export function useDirectComposerSkippedMods(input: {
       }
     };
 
-    // Returning to the tab usually fires both `focus` and `visibilitychange`;
-    // they count as one return, so it costs one read, not two.
     let lastReturnAt = Number.NEGATIVE_INFINITY;
     const onReturn = (): void => {
       const now = Date.now();

@@ -2,22 +2,6 @@ import { createHash } from 'node:crypto';
 import { isCanonicalUuid } from '@/lib/uuid';
 import { GITHUB_INSTALLATION_REPOSITORIES_MAX_PER_PAGE } from '@/lib/github/app-client';
 
-/**
- * The repository browser's service cursor is a one-based decimal page number
- * with at most six digits. The public cursor also carries an offset because
- * the service always fetches a fixed 100-row GitHub page while the MCP limit
- * can be smaller.
- *
- * The fixed `repo` prefix and the version-5 and RFC-variant fields leave 90
- * payload bits: 63 bits bind the token to the actor and organization, 20
- * bits store the service page, and 7 bits store the in-page offset. This is a
- * reversible UUID-shaped cursor that uses version-field value 5 to satisfy
- * the common canonical UUID contract; it is not a genuine name-based UUIDv5.
- * The SHA-256 fingerprint is truncated to 63 bits (a collision chance below
- * 1-in-9e18 for one pair) and is recomputed per request; cursors need no
- * server-side storage. This binding prevents a cursor from one actor/org from
- * being replayed against another.
- */
 const REPOSITORY_CURSOR_PREFIX = '7265706f';
 const BINDING_DOMAIN = 'canopy:org-repositories-list:cursor:v1';
 const MAX_SERVICE_PAGE = 999_999;
@@ -77,7 +61,6 @@ function formatRepositoryCursor(payload: bigint): string {
   return `${REPOSITORY_CURSOR_PREFIX}-${groupTwo}-${groupThree}-${groupFour}-${groupFive}`;
 }
 
-/** Encode a returned service page and within-page offset as a UUID-shaped cursor. */
 export function encodeRepositoryCursor(
   actorId: number,
   organizationId: string,
@@ -103,7 +86,6 @@ export function encodeRepositoryCursor(
   return formatRepositoryCursor(payload);
 }
 
-/** Decode a cursor only when its actor/org binding matches exactly. */
 export function decodeRepositoryCursor(
   actorId: number,
   organizationId: string,

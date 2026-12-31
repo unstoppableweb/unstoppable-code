@@ -1,4 +1,3 @@
-/** Display a whole formal proposal as Markdown; retain quotes, code and raw history. */
 export function stripProposedPlanEnvelope(text: string): string {
   const value = text.trim();
   const opening = '<proposed_plan>';

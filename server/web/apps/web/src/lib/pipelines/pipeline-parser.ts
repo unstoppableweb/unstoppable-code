@@ -161,17 +161,8 @@ function nonEmptyString(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value.trim() : null;
 }
 
-// YAML allows tab, line feed, and carriage return, and no other C0 control
-// character. js-yaml still accepts them inside comments. JSON escapes each as
-// six bytes, which `MAX_PIPELINE_REQUEST_BODY_BYTES` relies on never happening.
 const DISALLOWED_CONTROL_CHARACTER = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/;
 
-/**
- * Rejects content a client may not write: C0 control characters other than
- * tab, line feed, and carriage return. Applied to request content on create
- * and on changed updates only, so content already stored (a legacy pipeline,
- * or a public share's pin) stays readable, savable, and manageable.
- */
 export function assertPipelineContentWritable(rawPipeline: string): void {
   const match = DISALLOWED_CONTROL_CHARACTER.exec(rawPipeline);
   if (!match) return;
@@ -257,16 +248,9 @@ export interface PublicPipelineDefinition {
   truncated: boolean;
 }
 
-/**
- * Projection of a pinned pipeline snapshot into the shared PipelineReadDetail
- * view model. Bounds mirror the public step-list limits so an anonymous page
- * never materializes an unbounded definition from author-controlled YAML;
- * validation failures throw {@link PipelineParseError} for the caller.
- */
 export function parsePipelineDefinitionViewModel(
   rawPipeline: string,
 ): PublicPipelineDefinition {
-  // One YAML load serves both the metadata and the projection.
   const pipeline = loadPipelineDocument(rawPipeline);
   const metadata = pipelineMetadataFromDocument(rawPipeline, pipeline);
   let truncated = false;
@@ -295,8 +279,6 @@ export function parsePipelineDefinitionViewModel(
         MAX_PUBLIC_TOTAL_STEPS - totalSteps,
       );
       if (stepsSource.length > stepLimit) truncated = true;
-      // Bound the job key before it feeds fallback step ids: a raw oversized
-      // key would otherwise be copied into every generated id.
       const boundedJobId = limitText(jobId) ?? 'job';
       const steps: RemoteControlPipelineDefinitionStep[] = [];
       stepsSource.slice(0, stepLimit).forEach((step, index) => {

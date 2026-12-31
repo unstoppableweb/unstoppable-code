@@ -11,12 +11,6 @@ const PROVIDER_BY_HARNESS: Readonly<Record<string, ModelCatalogProvider>> = {
   codex: 'codex',
 };
 
-/**
- * The owner's cloud model catalog as the shared model list. A model
- * advertises only the thinking levels Core runs, so the shared `chat.create`
- * validation rejects any other level before a write. Absent levels stay
- * absent (unknown), and an empty set stays empty.
- */
 export function projectCloudModelList(
   catalog: Pick<
     CloudModelCatalogResponse,
@@ -26,9 +20,6 @@ export function projectCloudModelList(
     | 'defaultModelFallbackId'
   >,
 ): AgentModelList {
-  // The fallback is what the composer pins whenever the catalog sets one
-  // (`policyFallbackModelIdOf`), including a locked persona default replaced by
-  // the owner's AI gateway model (CAN-6444), so agents report the same default.
   const defaultModelId =
     catalog.defaultModelFallbackId ??
     (catalog.defaultModelBlocked ? null : (catalog.defaultModelId ?? null));

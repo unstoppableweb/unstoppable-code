@@ -2,7 +2,6 @@ import { resetDesktopPassword } from '@/lib/desktop-auth/email-service';
 import { v1Route } from '@/lib/observability/api-route';
 import { desktopStepResponse } from '../../_lib';
 
-// In-app desktop email step (CAN-10018). Thin adapter over the service.
 export const POST = v1Route(
   'desktop-auth/email/reset-password',
   async (request: Request): Promise<Response> => {

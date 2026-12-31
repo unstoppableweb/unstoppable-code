@@ -1,41 +1,3 @@
-// ---------------------------------------------------------------------------
-// Web core Git writes (CAN-5714): `worker.git.pull`, `fetch`, `commit` and
-// `push` for the caller's own cloud worktree, over the cloud git actions the
-// chat panel's Pull, Commit, Push and base alignment use (REG-3025).
-//
-// The scope names the worktree, its project and, in a multi-repository one,
-// its repository, resolved for the caller as the pull request operations do
-// (`resolveCloudPullRequestWorktreeTarget`); that owner gate runs first on
-// every call, before any Core or GitHub call and before the idempotency
-// store. Only what the panel does is served:
-// - pull: Core fast-forwards the checked-out branch from its upstream, so
-//   that is the one pull; another branch or `rebase` is capability_unavailable.
-//   It wakes the sandbox, as the panel's Pull does (an explicit user action).
-// - fetch: `origin`, never pruning and never waking, as the panel's base
-//   alignment fetch.
-// - commit: every change (the panel stages all), unsigned, as a new commit,
-//   with the caller's message (at most the panel's 20,000 characters), or
-//   one the panel writes when it is absent or blank; revision 2 also answers
-//   the commit it made once completed, as `core.operation.get` does later.
-// - push: the checked-out branch to `origin`, never forced, setting its
-//   upstream as Core's push does; GitHub's branch is checked only when the
-//   caller pins it.
-// The catalog names no branch for a commit, so commit and push read the
-// branch without waking (else the recorded one), as the pull requests do,
-// and pass it with the caller's head to the panel's action, whose own
-// non-waking sample (or Core's lease) checks both: a branch switch in between
-// races exactly as it does in the panel.
-//
-// Pull and fetch are idempotency `none`: each call is a new Git action under
-// its own Core key, and one still running when this request's wait ends is
-// refused for the caller to refresh, naming Core's operation in `details`
-// (their v1 results stay closed). Commit and push are keyed: they answer
-// Core's operation as a handle, `running` while Core still runs it. Each
-// operation that outlives its request is recorded in the keyed store (a pull
-// or fetch under Core's id), which `core.operation.get` follows and
-// `core.operation.cancel` cancels.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
@@ -82,7 +44,6 @@ import {
   type WebCoreKeyed,
 } from '@/lib/web-core/operations';
 
-/** The writes whose recorded handle `core.operation.get` and `.cancel` follow. */
 export const WEB_CORE_GIT_OPERATION_KINDS = [
   'worker.git.pull',
   'worker.git.fetch',
@@ -96,19 +57,15 @@ export type WebCoreGitOperationKind =
 type Namespace = WebCoreGitOperationKind;
 
 export interface WebCoreGitSyncDeps {
-  /** The owner gate; throws `CloudPullRequestError` for a scope not the caller's. */
   readonly resolveTarget: (
     userId: number,
     scope: WorkerGitCheckoutScope,
   ) => Promise<CloudPullRequestTarget>;
-  /** The checkout's branch and head, waking the sandbox; null when unreadable. */
   readonly sample: (target: CloudPullRequestTarget) => Promise<{
     readonly branch: string | null;
     readonly headSha: string | null;
   } | null>;
-  /** The branch sampled without waking, else the recorded one. */
   readonly headBranch: (target: CloudPullRequestTarget) => Promise<string>;
-  /** GitHub's commit for `branch`, null when it has none; throws `CloudPullRequestError`. */
   readonly remoteHead: (
     target: CloudPullRequestTarget,
     branch: string,
@@ -125,7 +82,6 @@ export interface WebCoreGitSyncDeps {
     target: CloudPullRequestTarget,
     input: CloudGitActionInput,
   ) => Promise<CloudGitOperationResult>;
-  /** The message the panel's commit writes for an absent or blank one. */
   readonly commitMessage: (target: CloudPullRequestTarget) => Promise<string>;
   readonly push: (
     target: CloudPullRequestTarget,
@@ -134,10 +90,8 @@ export interface WebCoreGitSyncDeps {
   readonly withIdempotency: typeof withIdempotency;
 }
 
-/** What `core.operation.get` and `.cancel` need of a recorded commit or push. */
 export interface WebCoreGitOperationDeps {
   readonly resolveTarget: WebCoreGitSyncDeps['resolveTarget'];
-  /** One read of Core's operation; never waking. */
   readonly read: (
     target: CloudPullRequestTarget,
     operationId: string,
@@ -148,7 +102,6 @@ export interface WebCoreGitOperationDeps {
   ) => Promise<void>;
 }
 
-// Loaded lazily: the cloud services bring the persistence layer.
 const actions = () => import('@/lib/cloud/cloud-worktree-git-actions');
 
 const resolveTarget: WebCoreGitSyncDeps['resolveTarget'] = async (
@@ -231,14 +184,6 @@ export const DEFAULT_GIT_OPERATION_DEPS: WebCoreGitOperationDeps = {
     (await actions()).cancelCloudGitOperation(target, operationId),
 };
 
-/**
- * What a commit, push, or outlived pull or fetch stores: its handle (with a
- * commit's new head once completed), the scope it ran on (its repository by
- * the worktree repository's own id, which recovery keeps), so
- * `core.operation.get` re-runs the owner gate for that worktree, and the
- * Core session and mount it ran on, which recovery may replace. Only the
- * handle is answered (a pull's or fetch's id, in its still-running refusal).
- */
 export const WEB_CORE_GIT_RECORD_SCHEMA = WorkerGitCommitResultSchema.extend({
   scope: WorkerGitCheckoutScopeSchema,
   binding: z.strictObject({
@@ -249,11 +194,6 @@ export const WEB_CORE_GIT_RECORD_SCHEMA = WorkerGitCommitResultSchema.extend({
 
 const WRITTEN_MESSAGE_SCHEMA = z.strictObject({ message: z.string() });
 
-/**
- * A cloud refusal as the catalog's typed error, retried after a refresh,
- * carrying the route's code and rate-limit reset in `details` so a browser
- * answers as the route's error body (CAN-6093).
- */
 export function webCoreGitFailure(
   namespace: Namespace,
   error: CloudPullRequestError,
@@ -262,7 +202,6 @@ export function webCoreGitFailure(
   return {
     ...payload,
     details: {
-      // Every `details` the kind sets is `{ reason: error.code }`.
       ...(payload.details === undefined ? {} : { reason: error.code }),
       cloudCode: error.code,
       ...(error.retryAt === null
@@ -321,7 +260,6 @@ function webCoreGitFailureKind(
         retry: refresh,
       };
     case 'cancelled':
-      // Refused before the post: nothing ran, so the same key may retry.
       if (error.cause === CLOUD_PULL_REQUEST_DEADLINE_PASSED)
         return {
           kind: 'deadline_exceeded',
@@ -357,7 +295,6 @@ function webCoreGitFailureKind(
     default:
       break;
   }
-  // Not ready, busy, GitHub connection or access: the cloud's own code.
   return {
     kind: 'failed_precondition',
     message: 'The worktree cannot run this Git action now.',
@@ -393,26 +330,18 @@ function unserved(
 
 const FULL_SHA = /^[0-9a-f]{40}$/;
 
-/** The caller's deadline, which the panel's action re-checks before its post. */
 function deadline(params: WebCoreKeyed<object>): { deadlineAt?: number } {
   const { deadlineAt } = params._meta;
   return deadlineAt === undefined ? {} : { deadlineAt: Date.parse(deadlineAt) };
 }
 
-/** A full commit, lowercased; the panel's actions compare whole commits. */
 function fullSha(sha: string): string {
   const lower = sha.toLowerCase();
-  // shortcut: a prefix is refused, as create does; resolve it if a caller needs one.
   if (!FULL_SHA.test(lower))
     throw refuse('capability_unavailable', 'Name the full commit.');
   return lower;
 }
 
-/**
- * Stores, once per key, the handle of the Core operation `run` answers, with
- * the scope and Core binding `core.operation.get` follows it on, and answers
- * the handle.
- */
 async function recorded(
   session: WebCoreSession,
   namespace: WebCoreGitOperationKind,
@@ -450,11 +379,6 @@ async function recorded(
   };
 }
 
-/**
- * Runs a keyed commit or push once per key and answers its handle. Core's
- * key is derived from the caller's, so a retry Core already took replays
- * there too.
- */
 async function keyed(
   session: WebCoreSession,
   namespace: WebCoreGitOperationKind,
@@ -480,8 +404,6 @@ async function keyed(
       const result = await guarded(namespace, () => run(coreKey));
       if (result.status === 'pending')
         return { operationId: result.operationId, status: 'running' };
-      // A commit's new head, which revision 2 callers are answered; one Core
-      // did not name in full is left out rather than failing the answer.
       const head = WorkerGitObjectIdSchema.safeParse(result.headSha);
       return {
         operationId: result.operationId,
@@ -494,12 +416,6 @@ async function keyed(
   );
 }
 
-/**
- * Records a pull or fetch Core still runs when this request's wait ends,
- * under Core's operation id (the caller sent no key), so `core.operation.get`
- * and `.cancel` follow it, and refuses it as still running with that id: the
- * outcome is unknown until a refresh.
- */
 async function stillRunning(
   session: WebCoreSession,
   namespace: 'worker.git.pull' | 'worker.git.fetch',
@@ -508,7 +424,6 @@ async function stillRunning(
   operationId: string,
   deps: WebCoreGitSyncDeps,
 ): Promise<never> {
-  // Unrecorded, the id could not be followed: refuse as before, without it.
   const followable = await recorded(
     session,
     namespace,
@@ -572,8 +487,6 @@ export async function pullWebCoreGit(
         'capability_unavailable',
         'This core pulls the checked-out branch from its upstream.',
       );
-    // The panel's pull checks the caller's head (its sample, else Core's
-    // lease) and refuses a moved one as stale-state, before any post.
     const result = await deps.pull(target, {
       idempotencyKey: randomUUID(),
       expectedBranch: sampled.branch,
@@ -600,7 +513,6 @@ export async function fetchWebCoreGit(
   const namespace = 'worker.git.fetch';
   const refused = unserved(session, params.scope);
   if (refused) throw refused;
-  // The panel's fetch never prunes.
   if (params.prune)
     throw refuse('capability_unavailable', 'This core does not prune.');
   return guarded(namespace, async () => {
@@ -636,23 +548,17 @@ export async function commitWebCoreGit(
       'capability_unavailable',
       'This core commits every change, unsigned, as a new commit.',
     );
-  // The panel commits a typed message trimmed, and writes one when blank.
   const message = params.message?.trim() ?? '';
-  // Refused rather than cut to the panel's limit.
   if (message.length > CLOUD_GIT_MESSAGE_MAX_CHARS)
     throw refuse(
       'capability_unavailable',
       'This core takes a commit message of at most 20,000 characters.',
     );
   const expectedHeadSha = fullSha(params.expectedHeadSha);
-  // The owner gate runs on every call, a same-key replay included.
   const target = await guarded(namespace, () =>
     deps.resolveTarget(session.user.id, params.scope),
   );
   const digested = { ...params, expectedHeadSha };
-  // A written message is kept under the key before the commit, so a retry
-  // after a lost answer posts the same commit, not one written anew from the
-  // checkout it already committed.
   const written =
     message === ''
       ? (
@@ -679,7 +585,6 @@ export async function commitWebCoreGit(
     async (coreKey) =>
       deps.commit(target, {
         idempotencyKey: coreKey,
-        // The branch the caller saw, else the one checked out now.
         expectedBranch:
           params.expected?.branch ?? (await deps.headBranch(target)),
         expectedHeadSha,
@@ -688,7 +593,6 @@ export async function commitWebCoreGit(
         ...deadline(params),
       }),
   );
-  // Revision 1 callers get the handle alone.
   return params.revision === undefined
     ? {
         operationId: handle.operationId,
@@ -708,8 +612,6 @@ export async function pushWebCoreGit(
   if (refused) throw refused;
   if (params.remote !== 'origin')
     throw refuse('capability_unavailable', 'This core pushes to origin only.');
-  // Core's push sets the branch's upstream, so a push that must not set it
-  // cannot be served.
   if (params.setUpstream !== true)
     throw refuse(
       'capability_unavailable',
@@ -736,13 +638,8 @@ export async function pushWebCoreGit(
         throw refuse(
           'capability_unavailable',
           'This core pushes the checked-out branch only.',
-          // The branch the caller saw moved: the route's stale-state.
           { details: { reason: 'cloud_refused', cloudCode: 'stale-state' } },
         );
-      // Right before the post: GitHub's branch must be where the caller saw
-      // it, or already at the pushed head (a retry of a push Core ran, which
-      // Core replays under the same key). Unpinned, it is not read, as the
-      // panel's push pins only the local branch and head.
       if (expectedRemoteHeadSha !== undefined) {
         const remote = await deps.remoteHead(target, branch);
         if (remote !== expectedRemoteHeadSha && remote !== expectedLocalHeadSha)

@@ -63,7 +63,6 @@ async function prepareOrganizationUpdate(
   }
 }
 
-/** Renames an explicitly selected organization. */
 export const orgUpdate = defineTool({
   name: 'org_update',
   server: 'account',

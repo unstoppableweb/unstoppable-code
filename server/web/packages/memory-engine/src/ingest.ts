@@ -37,16 +37,16 @@ import type {
   CandidateFact,
   CandidateEntity,
   Episode,
-  FactRow,
   IngestResult,
   MemoryConfigSnapshot,
+  RetrievedFact,
 } from './types';
 
 type Relation = {
   candidate: CandidateFact;
   contentHash: string;
   verdict: JudgeVerdict;
-  target: FactRow | null;
+  target: RetrievedFact | null;
 };
 
 export interface IngestDependencies {
@@ -116,14 +116,13 @@ function pendingFact(
   episode: Episode,
   relation: Relation,
   createdAt: Date,
-): FactRow {
+): RetrievedFact {
   return {
     id: `pending:${relation.contentHash}`,
     organizationId: episode.organizationId,
     factText: relation.candidate.factText,
     evidenceType: relation.candidate.evidenceType,
     evidenceQuote: relation.candidate.evidenceQuote,
-    embedding: null,
     embeddingModel: '',
     validAt: relation.candidate.validAt,
     invalidAt: null,
@@ -190,9 +189,6 @@ export async function ingestEpisode(
   const chunks = chunkEpisodeDetailed(episode);
   const deduped = new Map<string, CandidateFact>();
   let nearDuplicateFlagged = 0;
-  // Candidate contentHash -> contentHash of the earlier batch-mate the
-  // candidate was Jaccard-flagged against. Consulted during judge-pool
-  // construction to guarantee the flagged mate is reachable by the judge.
   const nearDuplicateMates = new Map<string, string>();
   for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
     deps.signal?.throwIfAborted();
@@ -215,8 +211,6 @@ export async function ingestEpisode(
     tokens.output += response.outputTokens;
     for (const raw of response.value.facts) {
       const trimmedText = raw.factText.trim();
-      // Enforce the ≤300-char evidence-quote bound from the distill prompt so a
-      // non-compliant model response cannot persist an oversized quote.
       const quote = raw.evidenceQuote
         .trim()
         .slice(0, MEMORY_CONSTANTS.MAX_EVIDENCE_QUOTE_CHARS);
@@ -241,15 +235,6 @@ export async function ingestEpisode(
       };
       const contentHash = normalizedContentHash(candidate.factText, deps.hash);
       if (deduped.has(contentHash)) continue;
-      // Advisory intra-batch near-duplicate flag: a candidate that mostly
-      // restates an already-accepted candidate from this episode is flagged,
-      // NOT dropped. Token overlap cannot distinguish a restatement from an
-      // enum/config substitution ("deploys to staging" vs "deploys to
-      // production"), so a terminal deterministic verdict here would silently
-      // discard corrected values. The flagged batch-mate is recorded so the
-      // judge-pool construction below guarantees the judge sees the pair and
-      // decides DUPLICATE vs UPDATES/CONTRADICTS/NEW itself. Threshold
-      // calibration is documented in test/__tests__/similarity.test.ts.
       const flaggedMate = Array.from(deduped.entries()).find(
         ([, existing]) =>
           tokenJaccard(existing.factText, candidate.factText) >
@@ -262,11 +247,6 @@ export async function ingestEpisode(
       deduped.set(contentHash, candidate);
     }
   }
-  // Transcript-wide fact budget: the distill prompt promises at most
-  // MAX_FACTS_PER_EPISODE facts per transcript, but distillation runs per
-  // chunk, so a multi-chunk episode can accumulate more accepted candidates.
-  // Enforce the budget deterministically after the cross-chunk filters and
-  // dedup by keeping the first candidates in distill emission order.
   const budgetOverflow = Array.from(deduped.keys()).slice(
     MEMORY_CONSTANTS.MAX_FACTS_PER_EPISODE,
   );
@@ -283,9 +263,6 @@ export async function ingestEpisode(
   });
 
   const relations: Relation[] = [];
-  // Cache the query embedding computed for each candidate during judge-candidate
-  // search, keyed by contentHash, so the identical vector can be reused when
-  // building the stored embedding instead of embedding the same text twice.
   const queryEmbeddings = new Map<string, number[]>();
   const candidates = Array.from(deduped.entries());
   for (const [contentHash, candidate] of candidates) {
@@ -321,10 +298,6 @@ export async function ingestEpisode(
       .map((relation) =>
         pendingFact(episode, relation, deps.now?.() ?? new Date()),
       );
-    // Reserve pool capacity for same-episode pending targets first so an
-    // already-full hybrid result set cannot crowd them out during truncation —
-    // otherwise intra-episode duplicate/update/contradiction detection silently
-    // stops working once hybrid search returns JUDGE_CANDIDATES matches.
     const hybridBudget = Math.max(
       0,
       MEMORY_CONSTANTS.JUDGE_CANDIDATES - pending.length,
@@ -336,13 +309,6 @@ export async function ingestEpisode(
       0,
       MEMORY_CONSTANTS.JUDGE_CANDIDATES,
     );
-    // Judge-pool guarantee for the Jaccard-flagged batch-mate: the mate is an
-    // earlier candidate in emission order, so its relation already exists. An
-    // accepted mate is a pending fact and pool construction reserves capacity
-    // for every pending fact, so it is normally present already; if the mate
-    // was itself resolved as a DUPLICATE its canonical target row stands in
-    // for it. Force-include the row if truncation or hybrid saturation ever
-    // left it out, so the judge can always weigh the flagged pair.
     const flaggedMateHash = nearDuplicateMates.get(contentHash);
     if (flaggedMateHash !== undefined) {
       const mateRelation = relations.find(
@@ -360,12 +326,8 @@ export async function ingestEpisode(
         if (pool.length < MEMORY_CONSTANTS.JUDGE_CANDIDATES) {
           pool.push(mateRow);
         } else if (hybrid.length > 0) {
-          // Hybrid rows precede pending rows in the pool, so replacing the
-          // last hybrid entry never evicts a same-episode pending fact.
           pool[hybrid.length - 1] = mateRow;
         } else {
-          // Every entry is a pending fact that must stay reachable, so exceed
-          // the nominal cap by one instead of evicting a pending fact.
           pool.push(mateRow);
         }
       }
@@ -404,9 +366,6 @@ export async function ingestEpisode(
     accepted(relation.verdict),
   );
   const embeddings = new Map<string, number[]>();
-  // Reuse the query embedding computed during judge-candidate search where
-  // available; only batch-embed accepted relations that were never embedded
-  // (defensive — every accepted relation passes through the query-embed path).
   const needsEmbedding: Relation[] = [];
   for (const relation of acceptedRelations) {
     const cached = queryEmbeddings.get(relation.contentHash);
@@ -459,7 +418,7 @@ export async function ingestEpisode(
       realIds.set(`pending:${relation.contentHash}`, id);
     }
 
-    const resolve = (target: FactRow): string =>
+    const resolve = (target: RetrievedFact): string =>
       realIds.get(target.id) ?? target.id;
     for (const relation of relations) {
       if (relation.verdict === 'DUPLICATE' && relation.target) {
@@ -474,8 +433,6 @@ export async function ingestEpisode(
       ) {
         const invalidatedById = realIds.get(`pending:${relation.contentHash}`);
         if (invalidatedById === undefined) {
-          // Every accepted relation is inserted above, so this id must exist.
-          // Fail the transaction rather than persist a dangling reference.
           throw new Error(
             `Missing inserted fact id for content hash ${relation.contentHash}`,
           );

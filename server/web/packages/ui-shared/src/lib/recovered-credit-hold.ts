@@ -8,15 +8,9 @@ import { isRootUserTurnBoundary } from '@canopy/agent-transcript/lib/turn-bounda
 
 type Message = PersistedChatMessage | RemoteControlChatMessage;
 
-/** Refusal ids for a transcript with no interrupted refusal. Shared identity. */
 export const NO_INTERRUPTED_CREDIT_REFUSALS: ReadonlySet<string> =
   new Set<string>();
 
-/**
- * Tool work in the persisted (`blocks`) and projected (`parts`) shapes. Text,
- * thinking, images and `hasAgentActivity` are not evidence that the agent did
- * anything a refusal could interrupt.
- */
 const PERSISTED_TOOL_BLOCKS: ReadonlySet<string> = new Set([
   'tool_use',
   'tool_result',
@@ -32,7 +26,6 @@ function messageKey(message: Message): string {
   return 'messageId' in message ? message.messageId : message.id;
 }
 
-/** A human prompt that starts a root turn, in either shape. */
 function startsRootTurn(message: Message): boolean {
   if (!('messageId' in message))
     return !message.hidden && isRootUserTurnBoundary(message);
@@ -60,7 +53,6 @@ function readsAsCreditRefusal(message: Message, text: string): boolean {
   );
 }
 
-/** Collect refusal outcomes in transcript order, optionally during projection. */
 export function createCreditRefusalScan(): {
   visit: (message: Message, parsedRefusal?: boolean) => boolean | undefined;
   ids: () => ReadonlySet<string>;
@@ -112,10 +104,6 @@ export function createCreditRefusalScan(): {
   };
 }
 
-/**
- * Ids of the refusal rows, live and persisted, whose turn stopped partway.
- * For transcripts that don't run {@link partitionRecoveredCreditHoldArtifacts}.
- */
 export function interruptedCreditRefusalIds(
   messages: readonly Message[],
 ): ReadonlySet<string> {
@@ -124,11 +112,6 @@ export function interruptedCreditRefusalIds(
   return classifier.ids();
 }
 
-/**
- * The composer's question while a refusal is pending: did the LATEST refusal
- * in the trailing root turn stop it partway? Same rule as the transcript, read
- * only over the trailing turn, so it agrees with that refusal's stop line.
- */
 export function latestCreditRefusalInterrupted(
   messages: readonly Message[],
 ): boolean {
@@ -264,31 +247,22 @@ function describe(message: Message): Row {
   };
 }
 
-/**
- * Retry appends another canonical execution for the SAME prompt. Collapse only
- * its recovered credit-only notice and empty attempt footer, once that later
- * execution has a canonically completed answer. A canonically cancelled partial
- * answer only replaces the empty attempt footer; its credit notice stays.
- * Unknown outcomes, including legacy timers, retain their artifacts.
- * Stored history and queue stay intact.
- * Run before either host floats timers to the end of a turn.
- */
 export function omitRecoveredCreditHoldArtifacts<T extends Message>(
   messages: readonly T[],
 ): T[] {
   return partitionRecoveredCreditHoldArtifacts(messages).messages;
 }
 
-/**
- * {@link omitRecoveredCreditHoldArtifacts}, plus the ids of the refusals that
- * stopped a turn partway, collected in the same pass over the unfiltered rows
- * so a refusal's live and persisted ids are both present.
- */
 export function partitionRecoveredCreditHoldArtifacts<T extends Message>(
   messages: readonly T[],
-): { messages: T[]; interruptedRefusalIds: ReadonlySet<string> } {
+): {
+  messages: T[];
+  interruptedRefusalIds: ReadonlySet<string>;
+  retriedPromptIds: ReadonlySet<string>;
+} {
   const classifier = createCreditRefusalScan();
   const omitted = new Set<number>();
+  const retriedPromptIds = new Set<string>();
   const failures = new Map<
     string,
     Array<{ index: number; correlationId: string | null; liveFailure: boolean }>
@@ -325,9 +299,9 @@ export function partitionRecoveredCreditHoldArtifacts<T extends Message>(
         if (timer.outcome === 'completed') {
           for (const notice of notices) omitted.add(notice.index);
         }
-        // A partial answer or tool activity still earns its original metadata.
         if (prior.rows.every(({ row }) => row.creditNotice || !row.content)) {
           omitted.add(prior.index);
+          retriedPromptIds.add(timer.userMessageId);
         }
       }
     }
@@ -340,9 +314,6 @@ export function partitionRecoveredCreditHoldArtifacts<T extends Message>(
       failures.clear();
       execution = row.timer?.turnId;
     }
-    // Live assistant/error frames and the persisted snapshot can publish the
-    // same refusal under different row ids. Fold only within this execution;
-    // a different reference or a later prompt/retry remains a separate failure.
     if (row.proxyFailure) {
       const { code, correlationId } = row.proxyFailure;
       const liveFailure =
@@ -357,8 +328,6 @@ export function partitionRecoveredCreditHoldArtifacts<T extends Message>(
           failure.correlationId === correlationId,
       );
       if (previous) {
-        // Portal's turn groups keep the failed live row over its saved echo.
-        // Retain that same row here or neither id would reach the transcript.
         if (previous.liveFailure && !liveFailure) {
           omitted.add(index);
           return;
@@ -386,5 +355,6 @@ export function partitionRecoveredCreditHoldArtifacts<T extends Message>(
         ? [...messages]
         : messages.filter((_, index) => !omitted.has(index)),
     interruptedRefusalIds: classifier.ids(),
+    retriedPromptIds,
   };
 }

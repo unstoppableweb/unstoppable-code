@@ -1,7 +1,8 @@
-// In-memory stores and accounts for the CAN-6215 goldens: the cloud
-// Environment store, the Linear credential store and the secret-read audit,
-// with Alice owning an organization Bob is a member of.
 import { randomUUID } from 'node:crypto';
+import {
+  encodeJiraConnections,
+  type JiraConnection,
+} from '@canopy/protocol/canopy-core';
 import type {
   CloudEnvironmentCaller,
   CloudEnvironmentDirectory,
@@ -33,11 +34,18 @@ export const CAROL: CloudEnvironmentCaller = {
   userExternalId: 'u-3',
 };
 
-/** Long enough to be masked and looked for (six characters or more). */
 export const ACME_TOKEN = 'acme-hosted-secret-6215';
 export const ORG_TOKEN = 'org-hosted-secret-6215';
 export const PROJECT_TOKEN = 'project-hosted-secret-6215';
 export const LINEAR_KEY = 'lin_api_hosted_key_6215';
+export const JIRA_TOKEN = 'mock-jira/token+6215"x';
+export const JIRA_CONNECTION: JiraConnection = {
+  site: 'acme.atlassian.net',
+  email: 'ada@acme.example',
+  token: JIRA_TOKEN,
+  linkHost: null,
+};
+export const JIRA_KEY = encodeJiraConnections([JIRA_CONNECTION]);
 export const PUBLIC_VALUE = 'public-region-eu-west';
 
 export class MemoryEnvironmentStore implements CloudEnvironmentStore {
@@ -67,7 +75,6 @@ export class MemoryEnvironmentStore implements CloudEnvironmentStore {
   }
 }
 
-/** Alice owns the org; Bob is a member; Carol is not in it. */
 export const directory: CloudEnvironmentDirectory = {
   organizationRole: (userId, organizationExternalId) =>
     Promise.resolve(
@@ -99,23 +106,23 @@ export const directory: CloudEnvironmentDirectory = {
 
 export class MemoryCredentialStore implements CloudIntegrationCredentialStore {
   readonly rows = new Map<string, { secretEnc: string; keyVersion: string }>();
-  /** The transaction each write ran in. */
   readonly transactions: unknown[] = [];
-  read(userExternalId: string) {
-    return Promise.resolve(this.rows.get(userExternalId) ?? null);
+  read(userExternalId: string, kind: string) {
+    return Promise.resolve(this.rows.get(`${userExternalId}:${kind}`) ?? null);
   }
   write(
     userExternalId: string,
-    _kind: string,
+    kind: string,
     sealed: { secretEnc: string; keyVersion: string },
     tx?: unknown,
   ) {
     this.transactions.push(tx);
-    this.rows.set(userExternalId, sealed);
+    this.rows.set(`${userExternalId}:${kind}`, sealed);
     return Promise.resolve();
   }
-  clear(userExternalId: string) {
-    this.rows.delete(userExternalId);
+  clear(userExternalId: string, kind: string, tx?: unknown) {
+    this.transactions.push(tx);
+    this.rows.delete(`${userExternalId}:${kind}`);
     return Promise.resolve();
   }
 }
@@ -150,7 +157,6 @@ export function credential(): IssuedRunnerCredential {
   };
 }
 
-/** A key for the envelope encryption the stores' rows use. */
 export function useTestEncryptionKey(): void {
   process.env.SECRET_ENCRYPTION_KEY_V1 = Buffer.alloc(32, 7).toString('base64');
 }

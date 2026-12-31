@@ -11,58 +11,29 @@ import {
   type SettingsRowsRowProps,
 } from '@canopy/ui-shared/components';
 
-/**
- * What choosing a row does, as its one leading line, in words alone ("Stays
- * on", "Switches to"); the host sets the model apart inside `text`.
- */
 export interface ProviderSourceRowOutcome {
   readonly text: ReactNode;
   readonly testId?: string;
 }
 
-/**
- * One provider as a Settings-style row: its mark, name and status dot, an
- * optional outcome line, a description and a trailing control. Purely
- * presentational, so first run ("Let's get started", Settings › Account)
- * and the provider-choice list render the same row; each host supplies the
- * control and its mechanics.
- *
- * One rule for both tables: with an `outcome` (the provider-choice list)
- * the outcome leads in primary ink and the description drops to tertiary;
- * without one (first run, which has no chat model to stay on) the
- * description stays in secondary ink.
- */
 export interface ProviderSourceRowProps {
-  /** The provider's mark at 16px. */
   readonly icon?: ReactNode;
   readonly name: ReactNode;
-  /** The status dot's tone, or omitted while there is nothing to report. */
   readonly status?: ProviderStatusDotTone;
-  /** Names the dot's state for assistive technology when the text doesn't. */
   readonly statusLabel?: string;
-  /** The status dot's test id, for hosts whose tests read it. */
   readonly statusTestId?: string;
-  /** A neutral badge after the name, such as "Current". */
   readonly badge?: string;
   readonly description?: ReactNode;
-  /** What choosing the row does, before the description. */
   readonly outcome?: ProviderSourceRowOutcome;
-  /**
-   * The source can't take the chat now: the row drops its status dot and
-   * quiets its name and mark, so the rows that can read first.
-   */
   readonly unavailable?: boolean;
-  /** Why the last action on this row failed, under its lines. */
   readonly error?: string;
   readonly errorTestId?: string;
   readonly control?: ReactNode;
-  /** Under the row's line: a carryover note, a modal, attention text. */
   readonly children?: ReactNode;
   readonly contentGap?: SettingsRowsRowProps['contentGap'];
   readonly dataTestId?: string;
 }
 
-/** The name's trailing markers: the status dot, then the badge. */
 function rowMarkers({
   status,
   statusLabel,
@@ -99,7 +70,6 @@ function rowMarkers({
   );
 }
 
-/** The outcome, then the description, then a row error. */
 function rowDescription({
   description,
   outcome,
@@ -114,8 +84,6 @@ function rowDescription({
   return (
     <span className="flex flex-col gap-0.5">
       {outcome !== undefined && (
-        // The state in primary ink, its explanation below in tertiary: the
-        // hierarchy is carried by ink, not size (docs/design/typography.md).
         <span data-testid={outcome.testId} className="fg-primary">
           {outcome.text}
         </span>
@@ -180,8 +148,6 @@ export function ProviderSourceRow({
           })}
         />
       }
-      // Called, not rendered: the row draws its description block only
-      // when there is one.
       description={rowDescription({
         description,
         outcome,

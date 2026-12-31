@@ -1,30 +1,14 @@
-// ---------------------------------------------------------------------------
-// Review approval context shared by the review publisher and the approval
-// readiness read, so the two can't disagree about which installation an
-// organization's reviews post through or whose GitHub identity a requester
-// has. Database reads only: no GitHub calls.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { prisma } from '@/lib/prisma';
 import { requireMembership } from '@/lib/teams/team-service';
 
-/** An organization's active review installation, as its members see it. */
 export interface OrganizationReviewInstallation {
-  /** Internal organization id: where its policy row lives. */
   organizationId: number;
   organizationName: string;
   installationId: number;
-  /** GitHub login the App is installed on; null when the row never stored it. */
   accountLogin: string | null;
 }
 
-/**
- * The organization's ACTIVE GitHub App installation for a member, or `null`
- * when there is none to use: not a member, an unknown or personal
- * organization, or no active connection. Not a member and unknown are the
- * same answer, so a non-member learns nothing.
- */
 export async function resolveOrganizationReviewInstallation(
   userId: number,
   orgExternalId: string,
@@ -49,12 +33,6 @@ export async function resolveOrganizationReviewInstallation(
   };
 }
 
-/**
- * The requester's verified GitHub identity for a write-access check:
- * - `usable`: an ACTIVE connection with both an account id and a login.
- * - `needs_reauth`: NEEDS_REAUTH, or ACTIVE without an account id or login.
- * - `missing`: no row, DISCONNECTED, or any other status.
- */
 export type ReviewRequesterIdentity =
   | { kind: 'usable'; id: string; login: string }
   | { kind: 'needs_reauth' }
@@ -81,7 +59,6 @@ export function reviewRequesterIdentityFromRow(
   return { kind: 'usable', id: row.githubAccountId, login: row.githubLogin };
 }
 
-/** The signed-in person's review identity (one row read). */
 export async function reviewRequesterIdentity(
   userId: number,
 ): Promise<ReviewRequesterIdentity> {

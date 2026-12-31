@@ -30,8 +30,6 @@ const limit = 20_000;
 const owner = SelectionRefOwnerSchema.optional();
 const provider = z.strictObject({ marketplaceName: id.optional() });
 
-// Observations only. No provider paths, connection credentials, selected
-// flags, computed statuses or recovery receipts are accepted from the peer.
 const record = z.strictObject({
   ref: InstalledItemRefSchema,
   enabled: z.boolean(),
@@ -75,7 +73,6 @@ const params = z.strictObject({
       }),
     )
     .max(limit),
-  // The union can exceed the limit of one workspace's selections.
   selections: z.strictObject({
     collectionIds: z.array(id).max(limit),
     pluginRefs: z
@@ -110,11 +107,6 @@ export const CORE_CATALOG_INSTALLED_ITEM_QUERIES = defineCanopyQueryRegistry(
   },
 );
 
-/**
- * The preference intent an installed item's status change writes (CAN-9911):
- * only these three fields, each as the caller read it (`expected`) and as it
- * should be saved (`next`). Other preference fields are never accepted.
- */
 const parkedCodexPlugin = z.strictObject({
   key: z.string().min(1).max(4096),
   pluginId: id,
@@ -126,8 +118,6 @@ const parkedCodexPlugin = z.strictObject({
   sourceDigest: id.optional(),
   marketplaceSourceDigest: id.optional(),
 });
-// Any JSON object within 4 MiB: the core normalizes it as every selection
-// it reads, so a field it does not know is dropped there.
 const selectionsJson = canopyJsonValueSchemaWithin(4 * 1024 * 1024);
 const selections = z.custom<ChatTabPluginSelections>(
   (value) =>
@@ -136,7 +126,6 @@ const selections = z.custom<ChatTabPluginSelections>(
     !Array.isArray(value) &&
     selectionsJson.safeParse(value).success,
 );
-// A JSON value on the wire, as the catalog's JSON Schema spells one.
 Object.defineProperty(selections, CANOPY_JSON_VALUE_SCHEMA_MARKER, {
   value: true,
 });
@@ -152,13 +141,6 @@ export const CORE_CATALOG_INSTALLED_ITEM_SET_STATUS_CODES = [
   'core.catalog.installedItems.scopeChanged',
 ] as const;
 
-/**
- * The commit of one preference write of `installed-items:set-status`. The
- * core checks `scopeFence` against its workspace context and compares
- * `expected` with its own document in one turn: a moved scope refuses
- * (`scopeChanged`) and a changed document answers `conflict` with its
- * current intent; nothing is written in either case.
- */
 export const CatalogInstalledItemSetStatusParamsSchema = z.strictObject({
   target: InstalledItemTargetSchema,
   status: InstalledItemStatusSchema,
@@ -185,7 +167,6 @@ export const CORE_CATALOG_INSTALLED_ITEM_INSTRUCTIONS =
       domain: 'catalog',
       version: 1,
       placement: 'core-only',
-      // A replay of a committed write answers `conflict`: never replayed.
       idempotency: 'none',
       requiredGrants: [CATALOG_GRANTS.write, ORGANIZATION_LAYER_PEER_GRANT],
       params: CatalogInstalledItemSetStatusParamsSchema,

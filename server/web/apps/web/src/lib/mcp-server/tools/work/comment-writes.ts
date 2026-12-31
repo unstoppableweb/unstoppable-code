@@ -206,7 +206,6 @@ function anchorMatchesParent(input: CreateInput): boolean {
     : runCommentAnchorSchema.safeParse(input.anchor).success;
 }
 
-/** A persisted thread identity is public only when it is a canonical UUID. */
 function canonicalThreadId(threadId: string): string | null {
   const parsed = canonicalUuidSchema.safeParse(threadId);
   return parsed.success ? parsed.data : null;
@@ -242,8 +241,6 @@ async function authorizeParentForWrite(
         }
         ownerOrganizationExternalId = membership.externalId;
       } else if (record.ownerType === 'TEAM') {
-        // TEAM runs store their organization on the team relation; the direct
-        // ownerOrganizationId is intentionally null for this owner type.
         if (record.ownerOrganizationExternalId === null) return missingParent();
         ownerOrganizationExternalId = record.ownerOrganizationExternalId;
       } else if (record.ownerType !== 'USER') {

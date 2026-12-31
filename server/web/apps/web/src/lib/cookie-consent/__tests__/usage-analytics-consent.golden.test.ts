@@ -1,12 +1,3 @@
-// ---------------------------------------------------------------------------
-// Golden: web product analytics are opt in.
-//
-// A legacy two-key consent cookie is still a decision, with Usage analytics
-// off; a non-boolean `usageAnalytics` rejects the cookie; and the signed-in "What you share" step route records the step once per
-// account, refusing callers without a browser session. Enforcement in the
-// browser is covered by usage-analytics-enforcement.golden.test.tsx.
-// ---------------------------------------------------------------------------
-
 const mockSql: string[] = [];
 let mockAuth:
   | { ok: true; user: { id: number } }
@@ -79,9 +70,7 @@ describe('Usage analytics consent category', () => {
     expect(legacy).not.toBeNull();
     expect(legacy).not.toHaveProperty('usageAnalytics');
     expect(isCategoryAllowed('usageAnalytics', legacy)).toBe(false);
-    // Recordings stay independent of the new category.
     expect(isCategoryAllowed('sessionRecordings', legacy)).toBe(true);
-    // Never asked differs from a stored "off", so saving "off" records it.
     expect(
       sameConsentChoices(legacy, {
         marketing: false,

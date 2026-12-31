@@ -1,6 +1,4 @@
-/** Latest provider-reported turn, never cumulative usage or account spend. */
 export interface ReportedTurnUsage {
-  /** Input excludes separately reported cache reads and writes. */
   inputTokens: number;
   outputTokens: number;
   reasoningTokens?: number;
@@ -9,7 +7,6 @@ export interface ReportedTurnUsage {
   reasoningIncludedInOutput?: boolean;
 }
 
-/** Reject malformed reports at a remote host boundary. */
 export function parseReportedTurnUsage(
   value: unknown,
 ): ReportedTurnUsage | undefined {

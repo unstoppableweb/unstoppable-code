@@ -1,9 +1,5 @@
 import { isRecord } from './snapshot';
 
-/**
- * Chat state a standalone chat's work-entry summary carries. Desktops that do
- * not publish it on the standalone chat itself only report it there.
- */
 const WORK_ENTRY_STATE_KEYS = [
   'busy',
   'awaitingApproval',
@@ -26,6 +22,7 @@ const WORK_ENTRY_STATE_KEYS = [
   'knowledge',
   'plugins',
   'pluginSelectionsDetail',
+  'pluginSelectionsUnread',
   'pluginSelections',
   'settings',
   'lifecycle',
@@ -54,7 +51,6 @@ const WORK_ENTRY_STATE_KEYS = [
   'turnTimerStatus',
 ] as const;
 
-/** Identifies a work-entry chat summary that mirrors a standalone chat. */
 export function workEntryChatKey(
   projectLocalId: string | null | undefined,
   workEntryId: string | null | undefined,
@@ -65,7 +61,6 @@ export function workEntryChatKey(
     : null;
 }
 
-/** Whether a standalone chat payload carries its own turn state and questions. */
 export function publishesChatState(standalonePayload: unknown): boolean {
   return (
     isRecord(standalonePayload) &&
@@ -74,14 +69,6 @@ export function publishesChatState(standalonePayload: unknown): boolean {
   );
 }
 
-/**
- * Folds the work-entry summary of a standalone chat into the chat's own
- * payload. The desktop publishes a standalone chat both as itself and, once
- * its work entry is loaded, as a worktree chat summary; only the summary may
- * carry the turn state and pending questions. A standalone payload that
- * already carries them wins, and the coarse `hasActiveChat` (true while the
- * chat is open) yields to the summary's turn state.
- */
 export function foldWorkEntryState(
   standalonePayload: unknown,
   summaryPayload: unknown,

@@ -5,7 +5,6 @@ import type {
   LedgerScopeState as DbLedgerScopeState,
 } from '../../../generated/client';
 
-/** Whether a write failed on a unique constraint (Prisma `P2002`). */
 export function isUniqueViolation(error: unknown): boolean {
   return (
     typeof error === 'object' &&
@@ -15,7 +14,6 @@ export function isUniqueViolation(error: unknown): boolean {
   );
 }
 
-/** A scope row held under `FOR UPDATE` for the rest of the transaction. */
 export interface LockedLedgerScope {
   readonly id: number;
   readonly externalId: string;
@@ -29,15 +27,10 @@ export interface LockedLedgerScope {
   readonly writerEpoch: number;
   readonly supersededWriterSessions: string[];
   readonly acknowledgedSequence: bigint;
-  /** A global scope's pinned owner; null on a task scope. */
   readonly globalOwnerKind: DbLedgerGlobalOwnerKind | null;
   readonly globalOwnerOrganizationId: string | null;
 }
 
-/**
- * Locks a scope row by its ledger ID, so registrations and pushes for one
- * scope apply one at a time. Null when the mirror has no such scope.
- */
 export async function lockLedgerScope(
   tx: Prisma.TransactionClient,
   ledgerId: string,

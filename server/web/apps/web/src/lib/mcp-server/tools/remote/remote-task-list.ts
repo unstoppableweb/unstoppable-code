@@ -46,7 +46,6 @@ import { authorizeRemoteProjects, remoteAgentReads } from './target';
 import { reapplyConnectedChatWatchers } from './read-support';
 
 const MAX_CURSOR_ITEMS = 10_000;
-// Rows saved before activeChats existed read as having none.
 const cursorTaskSchema = hostTaskSummarySchema.safeExtend({
   activeChats: z
     .array(taskActiveChatSchema)
@@ -56,7 +55,6 @@ const cursorTaskSchema = hostTaskSummarySchema.safeExtend({
 const taskCursorPayloadSchema = z.strictObject({
   items: z.array(cursorTaskSchema).max(MAX_CURSOR_ITEMS),
   offset: z.number().int().min(1),
-  /** The first page could not read chat activity; later pages repeat it. */
   activityUnavailable: z.literal(true).optional(),
 });
 
@@ -65,7 +63,6 @@ type TaskData = {
   chats: readonly AgentTask[];
   projects: ReadonlyMap<string, AgentProject>;
   metadata: RemoteReadMetadata;
-  /** The host-wide chat-summaries read failed, so rows show no chat activity. */
   activityUnavailable: boolean;
 };
 type TaskListBinding = {
@@ -115,7 +112,6 @@ function taskCursorBinding(
     group,
     setup,
     lifecycle: input.lifecycle ?? null,
-    // Added only when set, so cursors issued without it stay valid.
     ...(input.activity === undefined
       ? {}
       : { activity: [...input.activity].sort() }),
@@ -194,11 +190,6 @@ async function readLiveTasks(
   );
   if (!primary.ok) return primary;
 
-  // A workspace read already carries that project's chat summaries. A
-  // host-wide list reads them batched for every worktree, which the direct
-  // path serves (untargeted `includeChatSummaries`), so rows carry activity.
-  // Without an activity filter a failed read only costs that detail, and the
-  // rows read as idle, as they did before this read existed.
   let chatSummaries: LiveReadHandle | null = null;
   if (projectLocalId === null) {
     const result = await refreshRemote(
@@ -357,7 +348,6 @@ async function pinnedRowsAreVisible(
   | { ok: false; error: ReturnType<typeof toolError> }
 > {
   const hidden: { ok: true; visible: false } = { ok: true, visible: false };
-  // Cheapest checks first; the one live read runs only when all else passed.
   for (const item of items) {
     if (
       item.host !== input.host ||
@@ -394,7 +384,6 @@ async function pinnedRowsAreVisible(
       return hidden;
     }
   }
-  // A failed read is its own retryable error, never a dead cursor.
   const authorized = await authorizeRemoteProjects(
     context,
     remote,
@@ -419,8 +408,6 @@ async function runTaskList(
   if (organizationError !== null) {
     return { ok: false, error: organizationError };
   }
-  // Archived tasks leave the live projection, and archive entries are not read
-  // yet, so an archived filter would always return an empty page.
   if (input.lifecycle === 'archived') {
     return {
       ok: false,
@@ -533,11 +520,8 @@ async function runTaskList(
     const service = remoteAgentReads(remote, {
       chargeRefreshes: input.noCache === true,
     });
-    // One list is one charged live read: the chat summaries that complete a
-    // host-wide list are not charged again.
     const summariesService =
       input.noCache === true ? remoteAgentReads(remote) : service;
-    // A direct remote has no server-held copy: every read is live.
     const data = await readLiveTasks(
       context,
       remote,

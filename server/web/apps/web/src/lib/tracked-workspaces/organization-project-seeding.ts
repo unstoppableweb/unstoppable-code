@@ -25,48 +25,19 @@ import {
   type OrganizationProjectRepositoryMetadata,
 } from './tracked-workspace-mutations';
 
-/**
- * GitHub App seeding of organization projects (CAN-3412, slice of CAN-3387).
- *
- * One reusable pass: list every repository the organization's GitHub App
- * installation can access, skip the ones an administrator hid and the ones
- * that already have an organization project, and create the rest through the
- * same creation path administrators use, marked `SEEDED` and with the
- * organization-wide ("everyone") grant. Linking the app (CAN-3412), the
- * scheduled refresh (CAN-3413), and the admin "Refresh from GitHub" button
- * (CAN-3414) all call {@link seedOrganizationProjects}.
- *
- * It is a system action: it takes the internal organization id, performs no
- * membership check, and records no acting user. It re-checks the
- * organization and its ACTIVE GitHub connection itself.
- *
- * {@link seedOrganizationProjects} only ever adds projects.
- * {@link refreshOrganizationProjects} (the scheduled refresh, CAN-3413) runs
- * the same pass and then reconciles access: it hides (archives, never
- * deletes) a seeded project whose repository the app can no longer access,
- * and restores one it hid itself once access returns. It changes nothing
- * unless the listing is provably complete.
- */
-
 export type OrganizationProjectSeedingTrigger =
   | 'github-connect'
   | 'scheduled-refresh'
   | 'admin-refresh'
-  /** A member opened the desktop Add project dialog (CAN-3489). */
   | 'member-refresh';
 
 export interface SeedOrganizationProjectsResult {
-  /** New seeded projects. */
   added: number;
-  /** Repositories an administrator hid from seeding. */
   skippedHidden: number;
-  /** Repositories that already have an organization project. */
   skippedExisting: number;
-  /** Repositories whose project could not be written; the next run retries them. */
   failed: number;
 }
 
-/** One page of the installation's repositories (GitHub's 1-based `page`). */
 export type InstallationRepositoryPageLoader = (
   installationId: number,
   page: number,
@@ -74,14 +45,9 @@ export type InstallationRepositoryPageLoader = (
 
 export interface SeedOrganizationProjectsOptions {
   trigger: OrganizationProjectSeedingTrigger;
-  /** Test seam; defaults to the GitHub App installation repositories API. */
   loadRepositoryPage?: InstallationRepositoryPageLoader;
 }
 
-/**
- * Safety bound on pages per run (100 repositories each). It only stops a
- * misbehaving `Link` header from looping; no real installation comes close.
- */
 const MAX_REPOSITORY_PAGES = 1000;
 
 const log = loggerFor('organization-project-seeding');
@@ -97,20 +63,9 @@ const loadInstallationRepositoryPage: InstallationRepositoryPageLoader = (
 
 interface AccessibleRepositories {
   repositories: GitHubInstallationRepository[];
-  /**
-   * True only when every page was read and GitHub's `total_count` matches the
-   * distinct repositories listed. A dropped malformed row, a repository that
-   * shifted between pages, a missing count, or the page limit all leave it
-   * false, and then nothing is hidden or restored.
-   */
   complete: boolean;
 }
 
-/**
- * Every repository the installation can access, following pagination and
- * dropping repeats (a repository can move between pages while listing). Any
- * GitHub failure fails the whole listing, so a partial list never seeds.
- */
 async function listAccessibleRepositories(
   installationId: number,
   loadPage: InstallationRepositoryPageLoader,
@@ -133,7 +88,6 @@ async function listAccessibleRepositories(
         repositories.set(repository.id, repository);
       }
     }
-    // Only move forward, so a bad `Link` header cannot loop.
     page =
       result.nextPage !== null && result.nextPage > page
         ? result.nextPage
@@ -150,11 +104,6 @@ async function listAccessibleRepositories(
   };
 }
 
-/**
- * Provider ids that already have a live organization project. A member's
- * private project (CAN-3532) holds copies of organization repositories, not
- * the organization's project for them, so it does not count.
- */
 async function loadExistingRepositoryIds(
   organizationId: number,
   providerRepoIds: string[],
@@ -182,14 +131,8 @@ async function loadExistingRepositoryIds(
   );
 }
 
-/** The stored description column's width; GitHub's own limit is lower. */
 const DESCRIPTION_MAX_LENGTH = 1024;
 
-/**
- * The display metadata a project repository stores for what GitHub listed
- * (CAN-3489). Visibility falls back to GitHub's `private` flag when the
- * listing has no `visibility` field.
- */
 function repositoryMetadata(
   repository: GitHubInstallationRepository,
 ): OrganizationProjectRepositoryMetadata {
@@ -205,14 +148,6 @@ function repositoryMetadata(
   };
 }
 
-/**
- * Copy GitHub's description, visibility, and last update onto every live
- * project repository of the organization that the listing covers, hand-made
- * projects included, writing only rows that changed. A field GitHub did not
- * send is left as stored. Display data only: it is not a definition change,
- * so it bumps no revision and records no audit event. Returns how many rows
- * changed.
- */
 async function syncRepositoryMetadata(
   organizationId: number,
   repositories: GitHubInstallationRepository[],
@@ -269,7 +204,6 @@ async function syncRepositoryMetadata(
   return updated;
 }
 
-/** Thrown inside a write when the run must stop: the connection changed. */
 class SeedingStoppedError extends Error {
   constructor(readonly reason: unknown) {
     super('Organization project seeding stopped');
@@ -279,17 +213,11 @@ class SeedingStoppedError extends Error {
 
 type SeedOutcome = 'created' | 'hidden' | 'exists';
 
-/** What every write re-checks: the run's organization and installation. */
 interface SeedingContext {
   organizationId: number;
   installationId: number;
 }
 
-/**
- * Re-checked inside every write so a disconnect or a reconnect to another
- * installation during a long run stops it. Returns the linking
- * administrator's id.
- */
 async function requireSeedingStillAllowed(
   tx: Prisma.TransactionClient,
   context: SeedingContext,
@@ -320,7 +248,6 @@ async function seedRepository(
 ): Promise<SeedOutcome> {
   const connection = await requireSeedingStillAllowed(tx, input);
   const providerRepoId = String(input.repository.id);
-  // A hide committed after the pre-read still wins.
   if (
     await isOrganizationRepositoryHidden(
       { organizationId: input.organizationId, providerRepoId },
@@ -331,8 +258,6 @@ async function seedRepository(
   }
   const written = await createOrganizationProjectIfAbsent(tx, {
     organizationId: input.organizationId,
-    // `created_by_user_id` is required; the administrator who linked the app
-    // is the closest person to the change. Grants and audit record no actor.
     createdByUserId: connection.connectedByUserId,
     actorUserId: null,
     repository: {
@@ -342,7 +267,6 @@ async function seedRepository(
       defaultBranch: input.repository.defaultBranch,
       metadata: repositoryMetadata(input.repository),
     },
-    // The installation itself listed the repository.
     verified: true,
     grants: NO_EXPLICIT_GRANTS,
     grantEveryone: true,
@@ -360,10 +284,6 @@ const OUTCOME_COUNTS: Record<
   exists: 'skippedExisting',
 };
 
-/**
- * Write each candidate in its own SERIALIZABLE transaction, adding to
- * `result`. Returns why the run stopped early, or `null` when it did not.
- */
 async function writeCandidates(
   context: SeedingContext,
   candidates: GitHubInstallationRepository[],
@@ -396,12 +316,9 @@ async function writeCandidates(
 interface SeedingPass {
   result: SeedOrganizationProjectsResult;
   context: SeedingContext;
-  /** Provider ids of every repository the installation listed. */
   accessible: Set<string>;
-  /** Provider ids an administrator hid from seeding. */
   hidden: Set<string>;
   listingComplete: boolean;
-  /** Why the writes stopped early, or `null` when they did not. */
   stopped: unknown;
 }
 
@@ -441,7 +358,6 @@ async function runSeedingPass(
   for (const repository of repositories) {
     const providerRepoId = String(repository.id);
     if (repository.archived) {
-      // Read-only on GitHub: nobody works in it, so it is not seeded.
       skippedArchived += 1;
     } else if (hidden.has(providerRepoId)) {
       result.skippedHidden += 1;
@@ -462,8 +378,6 @@ async function runSeedingPass(
     result,
     options.trigger,
   );
-  // Descriptions, visibility, and update times refresh on every run, for
-  // projects that already existed too. A failure here never fails the pass.
   let metadataUpdated = 0;
   if (stopped === null) {
     try {
@@ -508,17 +422,6 @@ async function runSeedingPass(
   };
 }
 
-/**
- * Seed one organization's projects from its GitHub App installation. Safe to
- * run again and concurrently: a repository that already has an organization
- * project is skipped, and each project is written in its own SERIALIZABLE
- * transaction, so two racing runs never create a second project for one
- * repository.
- *
- * Throws (writing nothing) when the organization is missing, has no ACTIVE
- * GitHub connection, or GitHub cannot list the installation. A single repository that fails to write is counted in
- * `failed` and left for the next run.
- */
 export async function seedOrganizationProjects(
   organizationId: number,
   options: SeedOrganizationProjectsOptions,
@@ -526,20 +429,9 @@ export async function seedOrganizationProjects(
   return (await runSeedingPass(organizationId, options)).result;
 }
 
-// ---------------------------------------------------------------------------
-// Scheduled refresh: access reconciliation (CAN-3413)
-// ---------------------------------------------------------------------------
-
 export interface RefreshOrganizationProjectsResult extends SeedOrganizationProjectsResult {
-  /** Seeded projects archived because the app lost access to their repository. */
   hiddenLostAccess: number;
-  /** Projects this refresh archived earlier, restored because access returned. */
   restoredRegainedAccess: number;
-  /**
-   * False when the listing was not provably complete or the run stopped
-   * early. An incomplete listing hides and restores nothing; a stop leaves
-   * every change it had not yet made.
-   */
   accessReconciled: boolean;
 }
 
@@ -548,18 +440,9 @@ type AccessChange = 'hide' | 'restore';
 interface AccessCandidate {
   id: number;
   change: AccessChange;
-  /** Its GitHub provider ids, as evaluated against the listing. */
   repoIds: string[];
 }
 
-/**
- * The seeded projects whose visibility should change. Only `SEEDED` projects
- * are considered, never hand-made ones. An ACTIVE project is hidden when any
- * of its GitHub repositories is missing from the listing. A project is
- * restored only when this refresh archived it (`REPOSITORY_ACCESS_LOST`),
- * every repository is listed again, and an administrator has not hidden any
- * of them; an administrator's own archive has no reason and is never touched.
- */
 async function findAccessCandidates(
   organizationId: number,
   accessible: ReadonlySet<string>,
@@ -590,7 +473,6 @@ async function findAccessCandidates(
     const repoIds = project.repositories.flatMap((repository) =>
       repository.providerRepoId === null ? [] : [repository.providerRepoId],
     );
-    // No provider id is no evidence either way.
     if (repoIds.length === 0) {
       continue;
     }
@@ -608,11 +490,6 @@ async function findAccessCandidates(
   return candidates;
 }
 
-/**
- * Apply one change in the caller's SERIALIZABLE transaction. The conditional
- * update re-checks the preconditions, so an administrator's concurrent
- * lifecycle change always wins. Returns whether the project changed.
- */
 async function applyAccessChange(
   tx: Prisma.TransactionClient,
   context: SeedingContext,
@@ -620,7 +497,6 @@ async function applyAccessChange(
 ): Promise<boolean> {
   await requireSeedingStillAllowed(tx, context);
   if (candidate.change === 'restore') {
-    // A hide an administrator committed after the pre-read still wins.
     for (const providerRepoId of candidate.repoIds) {
       if (
         await isOrganizationRepositoryHidden(
@@ -661,7 +537,6 @@ async function applyAccessChange(
   if (count === 0) {
     return false;
   }
-  // Recorded like an administrator's archive or restore, with no actor.
   await writeAudit(tx, {
     organizationId: context.organizationId,
     trackedWorkspaceId: candidate.id,
@@ -677,7 +552,6 @@ interface AccessCounts {
   hiddenLostAccess: number;
   restoredRegainedAccess: number;
   failed: number;
-  /** The connection changed, so the rest was left alone. */
   stopped: boolean;
 }
 
@@ -729,18 +603,6 @@ async function reconcileRepositoryAccess(
   return counts;
 }
 
-/**
- * The scheduled refresh (CAN-3413): {@link seedOrganizationProjects}, then
- * access reconciliation. A seeded project whose repository the installation
- * no longer lists is archived with `archiveReason = REPOSITORY_ACCESS_LOST`
- * (hidden from members, never deleted); a project archived that way is
- * restored once the repository is listed again. Hand-made projects, and
- * projects an administrator archived, are never touched.
- *
- * Reconciliation runs only after a complete listing and an uninterrupted
- * seeding pass: a GitHub failure throws before anything changes, and an
- * incomplete listing seeds but hides and restores nothing.
- */
 export async function refreshOrganizationProjects(
   organizationId: number,
   options: SeedOrganizationProjectsOptions,

@@ -24,17 +24,6 @@ import {
   type MemoryScopeContext,
 } from './scope-service';
 
-/*
- * Commits and restores (CAN-5184, contract sections 12, 13 and 14.1). The
- * service adds the check the data layer leaves to it: every put passes the
- * secret scan (content the shared redaction would change is refused with a
- * 422, never rewritten; content the bounded scan cannot finish within the
- * request's budget is refused as invalid, never stored unscanned). The data
- * layer then answers a replayed commit ID with its stored result, or fences
- * the lease, compares the base revision, checks the consumed notes, the topic
- * limit and the stored-byte quota, and writes the revision.
- */
-
 const logger = loggerFor('memory-sync-commit');
 
 function assertNoSecrets(changes: readonly MemoryDocumentChange[]): void {
@@ -96,11 +85,8 @@ export async function commitMemoryScope(input: {
   readonly scope: MemoryScopeContext;
   readonly request: MemoryCommitRequest;
   readonly holder: MemoryHolder;
-  /** A Cloud run's input notes, consumed or not; see `commitMemoryRevision`. */
   readonly inputNoteIds?: readonly string[];
-  /** Topics the commit prunes as unused; see `commitMemoryRevision`. */
   readonly prunedTopicPaths?: readonly string[];
-  /** A Cloud run's model cost; see `commitMemoryRevision`. */
   readonly cloudCharge?: MemoryCloudChargeInput;
   readonly now?: Date;
   readonly env?: EncryptionEnv;

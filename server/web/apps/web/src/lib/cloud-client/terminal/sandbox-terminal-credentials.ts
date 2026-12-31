@@ -27,7 +27,6 @@ function forCaller<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
     if (signal.aborted) abort();
   });
 }
-/** Caller-owned, memory-only cache. Invalidate on asleep or pre-open connection loss. */
 export function createSandboxTerminalCredentialCache(deps: {
   chatId: string;
   api: CloudTerminalApi;

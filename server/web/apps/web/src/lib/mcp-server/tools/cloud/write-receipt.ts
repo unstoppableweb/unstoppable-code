@@ -14,7 +14,6 @@ export type ManagedWriteOperation =
   | 'task_chat_respond'
   | 'task_chat_archive';
 
-/** One constructor for task/chat receipts, shared by every managed write. */
 export function managedWriteReceipt<Operation extends ManagedWriteOperation>(
   context: ServerAuthorizedToolContext,
   input: {

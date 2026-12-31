@@ -11,13 +11,6 @@ export interface SettingsNavScopes {
   readonly viewer: SettingsNavViewer;
 }
 
-/**
- * The settings rail's scope picker data for the session viewer: who the
- * account is, and the organizations they belong to, in server order. Call
- * after the owning route's own auth guard. Display only: each page keeps
- * its own access checks. Empty without a session viewer, so the picker
- * still offers the account.
- */
 export async function loadSettingsNavScopes(): Promise<
   Partial<SettingsNavScopes>
 > {

@@ -12,12 +12,6 @@ import type {
 } from '@/lib/profile/profile-publishing-contracts';
 import { getCurrentSessionUser } from '@/app/api/account/api-keys/_lib';
 
-/**
- * Three read modes for the Featured work manager:
- * - `?view=published` — the caller's current profile listings (small set)
- * - `?kind=<k>&q=<query>` — per-kind title search for the Add work picker
- * - no params — legacy full listing (newest-50 per kind with publish state)
- */
 export const GET = accountRoute(
   'public-profile/artifacts',
   async (request: Request): Promise<Response> => {

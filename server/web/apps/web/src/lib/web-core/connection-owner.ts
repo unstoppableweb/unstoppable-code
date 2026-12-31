@@ -1,13 +1,7 @@
-// Whether a web core connection's owner still stands (CAN-5989): its browser
-// session unexpired, or its desktop key unrevoked, unexpired, unscoped and its
-// account active. Kept apart from connections.ts so the push stream can ask
-// without loading the session and auth stack.
-
 import 'server-only';
 import { parseApiKeyScopes } from '@/lib/api-keys';
 import { prisma } from '@/lib/prisma';
 
-/** A desktop key still able to hold a connection: unexpired and unscoped. */
 export interface DesktopKeyRow {
   readonly id: number;
   readonly userId: number;
@@ -24,7 +18,6 @@ export function desktopKeyStands(key: DesktopKeyRow, now: Date): boolean {
   );
 }
 
-/** Whether a connection's owner still stands; the push stream asks each flush. */
 export async function webCoreConnectionOwnerStands(
   connectionId: number,
 ): Promise<boolean> {
@@ -56,10 +49,6 @@ export async function webCoreConnectionOwnerStands(
   );
 }
 
-/**
- * The user a desktop key still lets in, read fresh: null once the key is
- * revoked, expired, narrowed or its account stops being active.
- */
 export async function desktopKeyHolder(
   userApiKeyId: number,
 ): Promise<number | null> {

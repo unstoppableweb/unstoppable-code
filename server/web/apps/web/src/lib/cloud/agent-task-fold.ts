@@ -44,20 +44,11 @@ import {
   type CloudWireFrame,
 } from '@/lib/cloud/core-wire';
 
-// Cloud parts never cross the desktop's byte-limited delegation wire. Bound
-// browser memory by entries, characters and depth, using Portal truncation markers.
 const AGENT_TASK_ENTRY_LIMIT = 200;
 const AGENT_TASK_TEXT_MAX_CHARS = 16_000;
 export const AGENT_TASK_FOLD_MAX_TASKS = 256;
 const AGENT_TASK_FOLD_MAX_SETTLED = 2048;
 const AGENT_TASK_EVENT_ID_MEMORY = 256;
-/**
- * Identity keys of entries a task card dropped past its entry limit. A tool
- * call stores two keys, so this remembers about ten times
- * `AGENT_TASK_ENTRY_LIMIT` evicted entries. Past that, the oldest keys are
- * forgotten, and a full replay of history re-adds those oldest entries (and
- * counts them again) once.
- */
 const AGENT_TASK_EVICTED_KEY_MEMORY = 4096;
 
 interface AgentTaskEntryIdentity {
@@ -69,13 +60,7 @@ type AgentTaskTextEntry = AgentTaskEntryIdentity & {
   readonly kind: 'text' | 'reasoning';
   readonly text: string;
   readonly truncated?: true;
-  /**
-   * Live text a `message.finish` frame set to its authoritative final text.
-   * A durable row from the same source replaces it outright, since its
-   * segmentation may differ from the live one.
-   */
   readonly reconciled?: true;
-  /** A durable entry's position within its message row. */
   readonly blockKey?: string;
 };
 type AgentTaskToolEntry = AgentTaskEntryIdentity & {
@@ -84,12 +69,10 @@ type AgentTaskToolEntry = AgentTaskEntryIdentity & {
   readonly call?: CloudCoreToolCall;
   readonly result?: CloudCoreToolResult;
 };
-/** A failure inside the task, as Core's `task_error` event reported it. */
 type AgentTaskErrorEntry = AgentTaskEntryIdentity & {
   readonly kind: 'error';
   readonly text: string;
   readonly errorCode?: string;
-  /** Core's time for a durable error; a live one keeps its stream position. */
   readonly occurredAtMs?: number;
 };
 type AgentTaskEntry =
@@ -98,9 +81,7 @@ type AgentTaskEntry =
   | AgentTaskErrorEntry;
 interface AgentTaskActivity {
   readonly entries: readonly AgentTaskEntry[];
-  /** Distinct entries dropped past the entry limit. */
   readonly omitted: number;
-  /** Identity keys of the dropped entries, so a replay never re-adds them. */
   readonly evictedKeys: ReadonlySet<string>;
   readonly appliedEventIds: ReadonlySet<string>;
   readonly appliedMessageIds: ReadonlySet<string>;
@@ -138,16 +119,13 @@ interface SettledAgentTask {
   readonly sourceKey?: string;
   readonly spawnKeys: readonly string[];
 }
-/** One Codex collaboration call, its call and result evidence merged. */
 interface CodexCollabRecord {
-  /** Evidence order: bumped whenever the call's evidence changes. */
   readonly seq: number;
   readonly scopeTaskId: string | null;
   readonly turnKey?: string;
   readonly callId: string;
   readonly collab: CloudCodexCollab;
 }
-/** The latest live/settled transition of a Codex task, in evidence order. */
 interface CodexLifecycle {
   readonly seq: number;
   readonly status: 'inProgress' | 'completed' | 'failed';
@@ -155,14 +133,10 @@ interface CodexLifecycle {
 interface CodexCollabState {
   readonly seq: number;
   readonly records: ReadonlyMap<string, CodexCollabRecord>;
-  /** Record keys by issuing scope (`''` is the root), oldest first. */
   readonly scopes: ReadonlyMap<string, readonly string[]>;
-  /** Record keys that mention each receiver thread, oldest first. */
   readonly byReceiver: ReadonlyMap<string, readonly string[]>;
   readonly lifecycle: ReadonlyMap<string, CodexLifecycle>;
-  /** Codex subagent task of each native thread. */
   readonly threadTasks: ReadonlyMap<string, string>;
-  /** The evidence order of each task's latest card-affecting change. */
   readonly stamps: ReadonlyMap<string, number>;
 }
 export interface AgentTaskFoldState {
@@ -175,11 +149,6 @@ export interface AgentTaskFoldState {
   readonly settled: ReadonlyMap<string, SettledAgentTask>;
   readonly settledSpawnIndex: ReadonlyMap<string, string>;
   readonly codex: CodexCollabState;
-  /**
-   * Entries a task card keeps; absent keeps `AGENT_TASK_ENTRY_LIMIT`. Only
-   * a fold over paged task transcripts lifts it, to keep every fetched row
-   * (CAN-5206).
-   */
   readonly entryLimit?: number;
 }
 const EMPTY_CODEX_COLLAB: CodexCollabState = {
@@ -242,7 +211,6 @@ function retainTasks(state: AgentTaskFoldState): AgentTaskFoldState {
     excess--;
     return false;
   });
-  // Overflow is limited by the 16 live tasks per session and their ancestry.
   if (evicted.size === 0) return state;
   const tasks = new Map(state.tasks);
   const activity = new Map(state.activity);
@@ -340,10 +308,6 @@ function rememberSettledTask(
   return { ...state, settled, settledSpawnIndex, codex };
 }
 
-// Codex collaboration evidence (CAN-4049). Every collab call and result,
-// root or task-scoped, is kept as one record per issuing scope, turn and
-// call id, so a follow-up refreshes the card its receivers belong to and an
-// exact replay changes nothing.
 const CODEX_COLLAB_SCOPE_LIMIT = AGENT_TASK_FOLD_MAX_TASKS;
 const CODEX_COLLAB_SCOPE_RECORDS = AGENT_TASK_ENTRY_LIMIT;
 const CODEX_FOLLOW_UP_TOOLS: ReadonlySet<string> = new Set([
@@ -366,10 +330,6 @@ function codexTurn(
     : (fold.sourceKeysByTurnId.get(turnKey) ?? turnKey);
 }
 
-/**
- * The record of a call in a scope. A record or a lookup without a turn
- * matches any turn, preferring the latest such record.
- */
 function findCodexRecordKey(
   fold: AgentTaskFoldState,
   scopeTaskId: string | null,
@@ -400,7 +360,6 @@ function mergeCodexReceivers(
   return merged;
 }
 
-/** One call's evidence with its other half (call or result) folded in. */
 function mergeCodexCollab(
   base: CloudCodexCollab | undefined,
   next: CloudCodexCollab,
@@ -465,7 +424,6 @@ function withoutCodexRecords(
   return { ...codex, records, scopes, byReceiver };
 }
 
-/** Keep each scope's newest records and the newest task scopes. */
 function boundCodexRecords(codex: CodexCollabState): CodexCollabState {
   const dropped = new Set<string>();
   for (const keys of codex.scopes.values())
@@ -484,12 +442,6 @@ function boundCodexRecords(codex: CodexCollabState): CodexCollabState {
   return withoutCodexRecords(codex, dropped);
 }
 
-/**
- * Drop an evicted task's collaboration records. Its thread mapping and
- * lifecycle stay while the settled store keeps the task, so its receiver
- * keeps resolving to the settled task and stale spawn or follow-up evidence
- * cannot outrank its terminal state; they go with the settled entry.
- */
 function evictCodexTasks(
   codex: CodexCollabState,
   evicted: ReadonlySet<string>,
@@ -504,7 +456,6 @@ function evictCodexTasks(
   );
 }
 
-/** Forget the thread, lifecycle and stamp of tasks the fold no longer has. */
 function forgetCodexTasks(
   codex: CodexCollabState,
   forgotten: ReadonlySet<string>,
@@ -588,11 +539,6 @@ function isCodexSubagent(
   return task.harness === 'CODEX' && task.kind === 'subagent';
 }
 
-/**
- * Index a Codex task's thread and record an accepted live/settled transition
- * as the equivalent of desktop's child-turn observation. Metadata-only
- * upserts record nothing.
- */
 function withCodexTask(
   codex: CodexCollabState,
   previous: Pick<CloudAgentTask, 'status'> | undefined,
@@ -626,11 +572,6 @@ function withCodexTask(
   return { ...next, seq, lifecycle, stamps };
 }
 
-/**
- * A durable read sees each task once, at its latest version, where its spawn
- * was recorded. A task still live there was (re)started after every earlier
- * observation, so its live transition becomes the newest evidence.
- */
 function restampLiveCodexTasks(fold: AgentTaskFoldState): AgentTaskFoldState {
   const codex = fold.codex;
   const seq = codex.seq + 1;
@@ -683,10 +624,6 @@ function codexReceiverTaskIds(
   return [...ids];
 }
 
-/**
- * The known Codex tasks a collaboration frame's receivers belong to: the
- * cards a follow-up refreshes. Empty for anything else.
- */
 export function codexCollabReceiverTaskIds(
   state: AgentTaskFoldState,
   frame: CloudWireFrame,
@@ -708,11 +645,6 @@ export function codexCollabReceiverTaskIds(
   );
 }
 
-/**
- * The known Codex tasks whose cards absorb this follow-up call. A follow-up
- * folds away only when it reaches a known card; until then, and whenever
- * agent tasks are off, it stays an ordinary tool call.
- */
 function codexFollowUpTaskIds(
   fold: AgentTaskFoldState,
   scopeTaskId: string | null,
@@ -730,7 +662,6 @@ function codexFollowUpTaskIds(
   return codexReceiverTaskIds(fold, record.collab.receiverThreadIds);
 }
 
-/** Whether a collaboration frame is a follow-up that folds into a card. */
 export function isFoldedCodexFollowUp(
   state: AgentTaskFoldState,
   frame: CloudWireFrame,
@@ -749,7 +680,6 @@ export function isFoldedCodexFollowUp(
   );
 }
 
-/** The latest card-affecting evidence of each task, for change detection. */
 export function codexTaskStamp(
   state: AgentTaskFoldState,
   taskId: string,
@@ -918,7 +848,6 @@ function rememberKeys(
   return next;
 }
 
-/** A tool call's key with its source, and its source-independent key. */
 function toolEvictionKeys(
   sourceKey: string | undefined,
   toolCallId: string,
@@ -933,7 +862,6 @@ function durableTextKey(messageId: string, blockKey: string): string {
   return `text\u0000${messageId}\u0000${blockKey}`;
 }
 
-/** Keys that identify an entry across replays; live text has none. */
 function evictionKeys(entry: AgentTaskEntry): readonly string[] {
   if (entry.kind === 'tool')
     return entry.toolCallId === undefined
@@ -945,21 +873,12 @@ function evictionKeys(entry: AgentTaskEntry): readonly string[] {
     : [];
 }
 
-/**
- * A task error's identity across the live stream and a durable replay, whose
- * event ids differ: one failure per stream key, code and message.
- */
 function taskErrorKey(
   error: Pick<AgentTaskErrorEntry, 'sourceKey' | 'errorCode' | 'text'>,
 ): string {
   return `error\u0000${error.sourceKey ?? ''}\u0000${error.errorCode ?? ''}\u0000${error.text}`;
 }
 
-/**
- * Whether a tool call was dropped past the entry limit. A call without a
- * source matches a dropped call of that id from any source, the same way
- * `applyToolEntry` adopts a lone call.
- */
 function isEvictedTool(
   evicted: ReadonlySet<string>,
   sourceKey: string | undefined,
@@ -1072,7 +991,6 @@ function applyToolEntry(
     };
     return setActivity(state, taskId, previous, entries);
   }
-  // A replay of a call the card already dropped stays dropped and uncounted.
   if (id !== undefined && isEvictedTool(previous.evictedKeys, sourceKey, id))
     return null;
   const replayKey = id === undefined ? eventId : undefined;
@@ -1095,11 +1013,6 @@ function applyToolEntry(
   );
 }
 
-/**
- * Fold one stream frame. `taskId` null admits a root frame, which only
- * Codex collaboration evidence uses; `turnKey` names the turn a frame without
- * its own source key belongs to.
- */
 export function applyAgentTaskFrame(
   state: AgentTaskFoldState,
   taskId: string | null,
@@ -1226,19 +1139,12 @@ function applyTaskFrame(
   return null;
 }
 
-/** A task message as the stream delivers it: its stored row's identity. */
 interface AgentTaskMessageRow {
   readonly id: string;
   readonly sourceKey?: string;
   readonly contentBlocks: readonly CloudCoreAssistantContentBlock[];
 }
 
-/**
- * Apply one task message from the stream in place: its blocks replace that
- * message's live text where it began and take its tool calls in block
- * order, exactly as the stored row folds on a reload. Entries of other
- * messages keep their places.
- */
 function applyAgentTaskMessage(
   state: AgentTaskFoldState,
   taskId: string,
@@ -1316,12 +1222,6 @@ function applyAgentTaskMessage(
   );
 }
 
-/**
- * The text that follows `prior` segments in an authoritative final text, as
- * the root turn mapper reads it: `finalText` is either the whole message (its
- * segments joined with or without a blank line) or a replacement, such as a
- * recovered reply after a failed partial one.
- */
 function finalTextTail(prior: readonly string[], finalText: string): string {
   if (prior.length === 0) return finalText;
   const separated = prior.join('\n\n');
@@ -1333,13 +1233,6 @@ function finalTextTail(prior: readonly string[], finalText: string): string {
   return finalText;
 }
 
-/**
- * Apply a task `message.finish` frame's final text. The live text segments of
- * that message keep their place around its tool calls; the segment after the
- * last tool call becomes the text the final text adds after the earlier
- * segments. Null when nothing changes, or when a durable row already holds
- * the message.
- */
 function reconcileFinalText(
   entries: readonly AgentTaskEntry[],
   sourceKey: string | undefined,
@@ -1423,7 +1316,6 @@ function applyAgentTaskMessages(
       text: string,
       blockKey: string,
     ): void => {
-      // Text the card already dropped stays dropped and uncounted.
       if (previous.evictedKeys.has(durableTextKey(row.id, blockKey))) return;
       const durable = {
         ...textEntry(kind, text),
@@ -1493,7 +1385,7 @@ function applyAgentTaskMessages(
       row.sourceKey !== undefined &&
       lastRowBySource.get(row.sourceKey) === row
     ) {
-      for (let index = 0; index < remaining.length; ) {
+      for (let index = 0; index < remaining.length;) {
         const entry = remaining[index];
         if (entry.kind === 'error' && entry.sourceKey === row.sourceKey) {
           entries.push(entry);
@@ -1519,7 +1411,6 @@ export function agentTaskFoldFromHistory(input: {
   readonly taskErrors?: readonly CloudAgentTaskError[];
 }): AgentTaskFoldState {
   let fold = input.base ?? EMPTY_AGENT_TASK_FOLD;
-  // A task message's key is its task stream key, not its turn's.
   for (const message of input.messages)
     if (message.taskId === undefined)
       fold = applyAgentTaskTurnIdentity(
@@ -1725,7 +1616,6 @@ function agentPart(
   return claudeAgentPart(fold, spawn, task, depth);
 }
 
-/** A root or child tool part whose Codex follow-up folds into a card. */
 function isFoldedFollowUpPart(
   fold: AgentTaskFoldState,
   part: RemoteControlChatPart,
@@ -1747,23 +1637,11 @@ function isFoldedFollowUpPart(
     return false;
   return codexFollowUpTaskIds(fold, scopeTaskId, toolUseId, turnKey).length > 0;
 }
-/**
- * A card's child tool id under a task namespace. One Codex card can hold
- * several receivers' activity, and Codex item ids are unique only per thread,
- * so sibling ids are namespaced by task before the shared display fold pairs
- * calls with results by id.
- */
 function namespacedToolId(taskId: string, id: string): string {
   return `task:${taskId}\u0000${id}`;
 }
 
-/**
- * How a Codex task's rows read on desktop: its shell calls are `command`
- * rows, and a failure ends its rows with an `Error:` row. A usage-limit
- * failure shows a banner on desktop instead, so it adds no row.
- */
 interface CodexChildRows {
-  /** The task's settled failure, for a Core that sends no failure event. */
   readonly failure?: { readonly code?: string; readonly message: string };
 }
 
@@ -1781,7 +1659,6 @@ function failureRowText(error: {
     : `Error: ${error.message}`;
 }
 
-/** A failed Codex task's error, read from its row when Core sends no event. */
 function codexFailure(
   task: AgentTaskCardRef,
 ): CodexChildRows['failure'] | undefined {
@@ -2003,8 +1880,6 @@ function codexAgentPart(
     return id === undefined ? undefined : refOf(fold, id);
   };
 
-  // Evidence in order: the spawn itself, the follow-ups that name one of its
-  // receivers, and each receiver task's accepted lifecycle transitions.
   const observations: {
     readonly seq: number;
     readonly status?: string;
@@ -2139,8 +2014,6 @@ function codexAgentPart(
     scope: readonly string[],
   ): RemoteControlChatPart[] =>
     blocks.flatMap((sub) => subBlockParts(sub, fold, scope, depth + 1));
-  // A multi-receiver card also keeps each receiver's own rows, so that
-  // receiver's chat holds only its thread, as desktop's does.
   const receiverSubBlocks: Record<string, RemoteControlChatPart[]> = {};
   if (singleton === undefined)
     for (const member of group) {
@@ -2233,7 +2106,6 @@ function codexAgentPart(
   return { kind: 'agent', data };
 }
 
-/** A multi-receiver card's spawn time: its earliest receiver task's creation. */
 function codexGroupCreatedAt(
   group: readonly AgentTaskCardRef[],
 ): Pick<RemoteControlChatAgentBlockData, 'createdAt'> {
@@ -2243,10 +2115,6 @@ function codexGroupCreatedAt(
   return times.length === 0 ? {} : { createdAt: Math.min(...times) };
 }
 
-/**
- * Every Codex task one scoped spawn created: the indexed task and the known
- * tasks of the spawn's receiver threads that share its spawn and parent.
- */
 function codexSpawnGroup(
   fold: AgentTaskFoldState,
   task: AgentTaskCardRef,
@@ -2274,7 +2142,6 @@ function codexSpawnGroup(
   return [...group.values()].sort((left, right) => order(left) - order(right));
 }
 
-/** The session's root thread the group's tasks agree on, if any. */
 function codexRootThreadId(
   group: readonly AgentTaskCardRef[],
 ): string | undefined {
@@ -2309,7 +2176,6 @@ function codexStateClass(status: string): CodexStateClass | undefined {
   }
 }
 
-/** A task lifecycle as the Codex receiver state it corresponds to. */
 function codexTaskState(status: CloudAgentTask['status']): string | undefined {
   switch (status) {
     case 'pending':
@@ -2329,14 +2195,6 @@ function codexTaskState(status: CloudAgentTask['status']): string | undefined {
   }
 }
 
-/**
- * A receiver's native state with its task's current lifecycle laid over it,
- * so stale collaboration evidence cannot undo a newer task state such as a
- * reopen. Native evidence that agrees with the task's liveness is kept with
- * its message, including a settled detail such as `shutdown` after a close;
- * a failure on either side is never hidden. A waiting or unknown task leaves
- * native evidence as it is.
- */
 function codexReceiverState(
   native: CodexAgentState | undefined,
   task: AgentTaskCardRef | undefined,
@@ -2345,7 +2203,6 @@ function codexReceiverState(
   if (task.status === 'waiting') return native ?? { status: 'running' };
   const mapped = codexTaskState(task.status);
   if (mapped === undefined) return native;
-  // Only a failure's message is filled in: it is the tree node's error.
   const fill =
     codexStateClass(mapped) === 'failed' ? task.error?.message : undefined;
   const nativeClass =
@@ -2365,11 +2222,6 @@ function codexReceiverState(
   return { status: mapped, ...(fill === undefined ? {} : { message: fill }) };
 }
 
-/**
- * A receiver's identity from its task. The runner titles a task with the
- * agent path's last segment until Codex reports a nickname, so a title equal
- * to that segment, or a legacy path-shaped title, is not a nickname.
- */
 function codexTaskIdentity(
   task: AgentTaskCardRef | undefined,
 ): CodexAgentReceiver {
@@ -2446,11 +2298,6 @@ function subBlockParts(
   ];
 }
 
-/**
- * The tool call behind a card's child row. The shared transform folds a
- * nested Claude Agent call into an `agent` block, which keeps no raw call, so
- * its call comes from the child activity entry it was built from.
- */
 function subBlockCall(
   block: DisplayBlock,
   fold: AgentTaskFoldState,
@@ -2489,10 +2336,6 @@ function subBlockCall(
   };
 }
 
-/**
- * The child task and activity entry a card's child tool row came from. Rows
- * of a repeated call id carry their turn identity as a prefix.
- */
 function locateChildTool(
   fold: AgentTaskFoldState,
   scopeTaskIds: readonly string[],
@@ -2501,8 +2344,6 @@ function locateChildTool(
   | { readonly scopeTaskId: string; readonly entry: AgentTaskToolEntry }
   | undefined {
   for (const scopeTaskId of scopeTaskIds) {
-    // A sibling's row carries its own task's namespace; a namespaced id
-    // never resolves in another task.
     const prefix = namespacedToolId(scopeTaskId, '');
     const namespaced = toolUseId.startsWith(prefix);
     if (scopeTaskIds.length > 1 && !namespaced) continue;

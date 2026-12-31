@@ -18,7 +18,6 @@ import { SHARED_ARTIFACT_COPY } from './shared-artifact-copy';
 import { useSharedArtifactShareControl } from './share-control';
 import { SharedArtifactShareButton } from './SharedArtifactShareButton';
 
-/** The file viewer's locator, as the viewer reads the file. */
 export interface ShareAsArtifactFile {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -35,17 +34,11 @@ function pathSegments(relativePath: string): readonly string[] {
   return relativePath.split(/[\\/]/u).filter((segment) => segment !== '');
 }
 
-/** The last segment of a relative path. */
 function lastSegment(relativePath: string): string {
   const segments = pathSegments(relativePath);
   return segments[segments.length - 1] ?? relativePath;
 }
 
-/**
- * The folder an `index.html` sits in, when it can be shared as a site
- * (CAN-8079, R8): the file is named `index.html` and isn't at the worktree
- * root. Null otherwise.
- */
 export function sharedArtifactSiteFolderOf(
   relativePath: string,
 ): string | null {
@@ -75,37 +68,12 @@ function sourceFor(
   };
 }
 
-/**
- * Whether a file can be shared as an artifact: HTML, Markdown, an image or a
- * PDF, by its extension. The file viewer's Share button and the file tree's
- * row both follow it (CAN-8219).
- */
 export function canShareFileAsArtifact(relativePath: string): boolean {
   return sharedArtifactKindForFileName(relativePath) !== undefined;
 }
 
 type ShareChoice = 'file' | 'site';
 
-/**
- * Share in the file viewer header (CAN-8018). Renders only for an HTML,
- * Markdown, image or PDF file, and follows the Share control states
- * (`useSharedArtifactShareControl`): the host's capability decides, never
- * the host's identity. The file is shared as saved on disk.
- *
- * It is the labeled Share button that shows who can open the file's
- * artifact (CAN-8230).
- *
- * The in-app browser's Share mounts it too, for a page from this worktree,
- * under its own `dataTestId`.
- *
- * For an `index.html` below the worktree root (CAN-8079) it opens a menu:
- * share its folder as a site (listed first), or share this file. A page's
- * local stylesheets and scripts are inlined only in a site share, so the
- * folder is what people viewing the page usually mean. The two are separate
- * sources, so each opens its own dialog, which finds its own earlier share.
- * The menu belongs to the file it was opened for: when the mount moves to
- * another file, it closes and stays closed.
- */
 export function ShareAsArtifactButton({
   file,
   onShare,
@@ -113,14 +81,8 @@ export function ShareAsArtifactButton({
   placement = 'detail',
 }: {
   readonly file: ShareAsArtifactFile;
-  /** The Share button's look: see `SharedArtifactShareButton`. */
   readonly placement?: 'detail' | 'toolbar';
-  /** The Share button's test id; the menu rows keep their own on every host. */
   readonly dataTestId?: string;
-  /**
-   * Absent where the host has no share dialog; the control then hides.
-   * `anchor` is the Share button, for a panel anchored to it.
-   */
   readonly onShare?: (
     source: SharedArtifactSource,
     title: string,
@@ -137,7 +99,6 @@ export function ShareAsArtifactButton({
     file.relativePath,
   ].join('\u0000');
   const [menuFor, setMenuFor] = useState<string | null>(null);
-  // Reset during render: a menu opened for another file must not reopen.
   if (menuFor !== null && menuFor !== fileKey) setMenuFor(null);
   const menuOpen = menuFor === fileKey;
   const setMenuOpen = (open: boolean): void => {
@@ -163,7 +124,6 @@ export function ShareAsArtifactButton({
     siteFolder === null
       ? []
       : [
-          // The folder first: people viewing an index.html mean the site.
           {
             key: 'site',
             label: SHARED_ARTIFACT_COPY.shareFolderAsSite,
@@ -193,8 +153,6 @@ export function ShareAsArtifactButton({
         control={control}
         ariaLabel={`${SHARE_ACTION_LABEL} ${lastSegment(file.relativePath)}`}
         buttonRef={anchorRef}
-        // The index.html site menu says it opens a menu, and whether it is
-        // open (CAN-8241).
         {...(siteFolder === null ? {} : { expanded: menuOpen, popup: 'menu' })}
         dataTestId={dataTestId}
         placement={placement}

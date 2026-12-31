@@ -19,13 +19,6 @@ import { TeamServiceError } from '@/lib/teams/team-permissions';
 import { validateGatewayState } from './validation';
 import type { Prisma } from '../../../generated/client';
 
-/**
- * An owner's AI gateway list (CAN-10011). The `ai_gateways` rows are the
- * authority; the owner's `modelGateway*` columns mirror the default, the first
- * gateway, for older clients and every default-only path (cloud chats, the
- * single-gateway operations). This module holds the list rules and the mirror;
- * callers run it inside their own locked, serializable write.
- */
 export type GatewayOwnerKind = 'personal' | 'organization';
 
 export interface OwnerGateway {
@@ -52,7 +45,6 @@ export type AiGatewayRow = Prisma.AiGatewayGetPayload<{
   select: typeof AI_GATEWAY_ROW_SELECT;
 }>;
 
-/** Every owner column the list reads: the legacy mirror and the owner-level switches. */
 export interface OwnerGatewayColumns {
   readonly externalId?: string;
   readonly enforceMemberModelGateway: boolean;
@@ -66,17 +58,6 @@ export interface OwnerGatewayColumns {
   readonly aiGateways?: readonly AiGatewayRow[];
 }
 
-/**
- * Only the default's row, for paths that use the default alone (cloud chat
- * routing and keys): `ownerGateways` then returns the default first.
- *
- * With one row, `ownerGateways` can't promote another gateway when the
- * legacy columns drifted from the rows, as pre-migration code still running
- * during a rollout can leave them. Those paths then see no active default and
- * fail closed (no cloud routing, no key) while the full list shows the
- * promoted default. The next write from current code reconciles the rows and
- * ends it; nothing routes to a gateway the owner didn't choose meanwhile.
- */
 export const DEFAULT_AI_GATEWAY_INCLUDE: {
   select: typeof AI_GATEWAY_ROW_SELECT;
   orderBy: Prisma.AiGatewayOrderByWithRelationInput[];
@@ -87,7 +68,6 @@ export const DEFAULT_AI_GATEWAY_INCLUDE: {
   take: 1,
 };
 
-/** The `aiGateways` include every reader of the list adds to its config select. */
 export const AI_GATEWAYS_INCLUDE: {
   select: typeof AI_GATEWAY_ROW_SELECT;
   orderBy: Prisma.AiGatewayOrderByWithRelationInput[];
@@ -99,7 +79,6 @@ export const AI_GATEWAYS_INCLUDE: {
 const INVALID = (): TeamServiceError =>
   new TeamServiceError(400, 'AI gateway configuration is invalid.');
 
-/** A stored row, or null when it no longer parses. */
 function parseRow(row: AiGatewayRow): OwnerGateway | null {
   const baseUrl = gatewayBaseUrlSchema.safeParse(row.baseUrl);
   const displayName = gatewayDisplayNameSchema.safeParse(row.displayName);
@@ -115,11 +94,6 @@ function parseRow(row: AiGatewayRow): OwnerGateway | null {
   };
 }
 
-/**
- * The default as the legacy columns describe it, or null without a valid URL.
- * A name or kind the caller didn't select is left out, so it never overwrites
- * the stored row's.
- */
 function legacyDefault(
   columns: OwnerGatewayColumns,
 ):
@@ -137,7 +111,6 @@ function legacyDefault(
       : gatewayDisplayNameSchema.safeParse(columns.modelGatewayDisplayName);
   return {
     baseUrl: baseUrl.data,
-    // Models that no longer parse never replace the stored default's.
     ...(models.success ? { models: models.data } : {}),
     ...(displayName === undefined
       ? {}
@@ -148,11 +121,6 @@ function legacyDefault(
   };
 }
 
-/**
- * Keep the default first: when it is switched off, the next switched-on
- * gateway moves to the top and the others keep their order. With none on, the
- * order stays and the owner has no active gateway.
- */
 export function promoteDefault(
   gateways: readonly OwnerGateway[],
 ): OwnerGateway[] {
@@ -167,16 +135,6 @@ export function promoteDefault(
   ];
 }
 
-/**
- * The owner's gateways, the default first. Code that predates the list writes
- * only the legacy columns, so they win for the default here: a URL there with
- * no rows is the default (keyed by the config row's ID until a write stores
- * it), no URL there with rows means the default was removed, and different
- * values there replace the default's. Current code writes both together, so
- * this changes nothing for its own writes.
- *
- * `strict` refuses a row that no longer parses, for writes; reads skip it.
- */
 export function ownerGateways(
   kind: GatewayOwnerKind,
   columns: OwnerGatewayColumns | null | undefined,
@@ -188,8 +146,6 @@ export function ownerGateways(
   if (strict && parsed.includes(null)) throw INVALID();
   const valid = (list: readonly (OwnerGateway | null)[]): OwnerGateway[] =>
     list.filter((gateway): gateway is OwnerGateway => gateway !== null);
-  // Positions come from the stored rows, so a row that no longer parses never
-  // shifts which gateway is the default.
   if (columns.modelGatewayBaseUrl === null)
     return promoteDefault(valid(parsed.slice(1)));
   const legacy = legacyDefault(columns);
@@ -208,7 +164,6 @@ export function ownerGateways(
       },
     ];
   }
-  // A default row that no longer parses is rebuilt from the mirror.
   const current: OwnerGateway = parsed[0] ?? {
     gatewayId: storedDefault.externalId,
     displayName: null,
@@ -230,12 +185,6 @@ export function ownerGateways(
   ]);
 }
 
-/**
- * A single-gateway write from an older client or the flat organization
- * fields: it edits the default only. Clearing the URL removes the default and
- * the next switched-on gateway takes its place; other gateways are untouched.
- * `enabled` undefined keeps the default's switch.
- */
 export function legacyDefaultWrite(
   before: readonly OwnerGateway[],
   next: {
@@ -261,7 +210,6 @@ export function legacyDefaultWrite(
   ]);
 }
 
-/** Whether a gateway reaches anyone: an organization's also needs Offer to members. */
 export function gatewayActive(
   kind: GatewayOwnerKind,
   gateway: OwnerGateway,
@@ -274,7 +222,6 @@ function sha256(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 
-/** One gateway's revision: everything an update or removal could overwrite. */
 export function aiGatewayRevision(gateway: OwnerGateway): string {
   return sha256([
     gateway.gatewayId,
@@ -286,13 +233,10 @@ export function aiGatewayRevision(gateway: OwnerGateway): string {
   ]);
 }
 
-/** The owner-level switches every gateway shares. */
 export interface OwnerGatewaySwitches {
   readonly onlyThisGateway: boolean;
   readonly promptCachePassthrough: boolean;
-  /** Personal only. */
   readonly useInCloudChats?: boolean;
-  /** Organization only. */
   readonly offeredToMembers?: boolean;
 }
 
@@ -307,7 +251,6 @@ export function ownerGatewaySwitches(
     ? {
         onlyThisGateway,
         promptCachePassthrough,
-        // Only-mode applies everywhere, so it keeps cloud chats on.
         useInCloudChats:
           !columns ||
           onlyThisGateway ||
@@ -320,7 +263,6 @@ export function ownerGatewaySwitches(
       };
 }
 
-/** The list's revision: its order, so adding, removing or making default, and the owner-level switches. */
 export function aiGatewayListRevision(
   gateways: readonly OwnerGateway[],
   switches: OwnerGatewaySwitches,
@@ -367,19 +309,12 @@ export function aiGatewayList(
   };
 }
 
-/** The name a gateway is told apart by: its display name, else its host. */
 function gatewayNameKey(gateway: OwnerGateway): string {
   return (gateway.displayName ?? gatewayHostname(gateway.baseUrl))
     .trim()
     .toLowerCase();
 }
 
-/**
- * The list rules every write path checks, legacy single-gateway writes
- * included: at most 10 gateways, unique names, and model IDs unique across
- * the owner, so `<id>@<orgId>` selections and saved chats name one model.
- * Each gateway's own models are already capped at 100 with unique labels.
- */
 export function assertOwnerGatewayRules(
   kind: GatewayOwnerKind,
   gateways: readonly OwnerGateway[],
@@ -422,11 +357,6 @@ export function assertOwnerGatewayRules(
   }
 }
 
-/**
- * Check the mirror with the single-gateway rule: an active default needs a URL
- * and models. An organization's `enforceMemberModelGateway` is Offer to
- * members, so it counts as active only while the default is also switched on.
- */
 export function validateLegacyMirror(
   kind: GatewayOwnerKind,
   gateways: readonly OwnerGateway[],
@@ -441,7 +371,6 @@ export function validateLegacyMirror(
   });
 }
 
-/** The legacy columns as they mirror the default. */
 export function legacyMirrorColumns(
   kind: GatewayOwnerKind,
   gateways: readonly OwnerGateway[],
@@ -456,8 +385,6 @@ export function legacyMirrorColumns(
       ...model,
       supportedThinkingLevels: [...model.supportedThinkingLevels],
     })),
-    // Personal: the default's switch. Organization: Offer to members, which
-    // needs a gateway to offer.
     enforceMemberModelGateway:
       kind === 'personal'
         ? (first?.enabled ?? false)
@@ -465,11 +392,6 @@ export function legacyMirrorColumns(
   } satisfies Prisma.OrganizationConfigUpdateInput;
 }
 
-/**
- * Store `next` as the owner's rows, in order, and return the IDs of removed
- * gateways. The config row must exist. Positions stay dense; a row whose
- * stored values already match is left alone.
- */
 export async function saveOwnerGatewayRows(
   tx: Pick<Prisma.TransactionClient, 'aiGateway'>,
   organizationId: number,

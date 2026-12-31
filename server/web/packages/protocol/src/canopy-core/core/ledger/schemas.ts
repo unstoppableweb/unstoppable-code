@@ -28,7 +28,6 @@ export const LEDGER_ENTRY_TYPES = [
 export const LedgerEntryTypeSchema = z.enum(LEDGER_ENTRY_TYPES);
 export type LedgerEntryType = z.output<typeof LedgerEntryTypeSchema>;
 
-/** The types a person or an agent may add; `SUMMARY` is publication only. */
 export const LEDGER_PUBLIC_ENTRY_TYPES = [
   'TASK',
   'ACTION',
@@ -90,7 +89,6 @@ export function isLedgerTerminalStatus(status: LedgerStatus): boolean {
   );
 }
 
-/** Creation status when the caller does not choose one. */
 export const LEDGER_DEFAULT_STATUS_BY_TYPE: {
   readonly [Type in LedgerEntryType]: LedgerStatus;
 } = {
@@ -154,11 +152,6 @@ export type LedgerSourceAvailability = z.output<
   typeof LedgerSourceAvailabilitySchema
 >;
 
-/**
- * What opening an entry's source shows: the chat that recorded it, a pipeline
- * run, or the Summary snapshot it recorded. A managed delegate's source is
- * its root's: the chat or the run that started it.
- */
 export const LEDGER_SOURCE_KINDS = ['chat', 'pipeline', 'summary'] as const;
 
 export const LedgerSourceKindSchema = z.enum(LEDGER_SOURCE_KINDS);
@@ -320,17 +313,10 @@ export const LedgerFilePathSchema = z
   .refine(isPortableRelativePath, 'Expected a normalized relative POSIX path')
   .meta({ maxLength: LEDGER_LIMITS.pathMaxCodePoints });
 
-/**
- * Organization ids in a global owner are lowercase canonical UUIDs. Mixed-case
- * input is rejected here so one organization never yields two owner keys;
- * {@link parseLedgerGlobalOwner} normalizes a persisted execution context
- * before it reaches this schema.
- */
 export const LedgerOrganizationIdSchema = z
   .string()
   .regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
 
-/** Who owns a global (workflow) Ledger: the account itself or an organization. */
 export const LedgerGlobalOwnerSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('personal') }),
   z.strictObject({
@@ -340,10 +326,6 @@ export const LedgerGlobalOwnerSchema = z.discriminatedUnion('kind', [
 ]);
 export type LedgerGlobalOwner = z.output<typeof LedgerGlobalOwnerSchema>;
 
-/**
- * The container of entries written by pipeline agents that have no task: one
- * per owner, account and local writer. It has no workspace and no lifecycle.
- */
 export const LedgerGlobalContainerSchema = z.strictObject({
   kind: z.literal('global'),
   owner: LedgerGlobalOwnerSchema,
@@ -355,7 +337,6 @@ export type LedgerGlobalContainer = z.output<
 const LEDGER_PERSONAL_OWNER_KEY = 'personal';
 const LEDGER_ORGANIZATION_OWNER_PREFIX = 'org:';
 
-/** `personal` or `org:<lowercase uuid>`, for storage, sync policy and view keys. */
 export function ledgerGlobalOwnerKey(owner: LedgerGlobalOwner): string {
   return owner.kind === 'personal'
     ? LEDGER_PERSONAL_OWNER_KEY
@@ -372,7 +353,6 @@ export function isSameLedgerGlobalOwner(
 const LEDGER_SIGNED_OUT_ACCOUNT_KEY = 'signed_out';
 const LEDGER_ACCOUNT_KEY_PREFIX = 'account:';
 
-/** `signed_out`, or `account:<accountId>` for a signed-in account. */
 export function ledgerGlobalAccountKey(accountId: string | null): string {
   return accountId === null
     ? LEDGER_SIGNED_OUT_ACCOUNT_KEY
@@ -383,11 +363,6 @@ export type LedgerGlobalOwnerParseResult =
   | { readonly ok: true; readonly owner: LedgerGlobalOwner }
   | { readonly ok: false; readonly reason: 'malformed_owner' };
 
-/**
- * The single parser from a run's persisted `execution_context` (`personal` /
- * `org:<uuid>`) to a global owner. Absent means Personal (runs persisted before
- * ownership existed); anything malformed fails closed.
- */
 export function parseLedgerGlobalOwner(
   executionContext: string | null | undefined,
 ): LedgerGlobalOwnerParseResult {
@@ -454,10 +429,6 @@ export const LedgerActorRefSchema = z.strictObject({
 });
 export type LedgerActorRef = z.output<typeof LedgerActorRefSchema>;
 
-/**
- * The display snapshot an actor was registered with, for showing who wrote or
- * owns an entry. The user's own actor is labeled as the host names it.
- */
 export const LedgerActorLabelSchema = z.strictObject({
   actorId: LedgerUuidSchema,
   kind: LedgerActorKindSchema,
@@ -502,7 +473,6 @@ export const LedgerOriginSchema = z.discriminatedUnion('kind', [
     attempt: z.int().min(1),
     iteration: z.int().min(0),
     agentSessionId: LedgerOpaqueIdSchema,
-    /** The agent session of the attempt this retried attempt replaces. */
     predecessorAgentSessionId: LedgerOpaqueIdSchema.optional(),
     checkpointId: LedgerOpaqueIdSchema.optional(),
     transcriptEventId: LedgerOpaqueIdSchema.optional(),
@@ -543,10 +513,6 @@ export const LedgerOriginSchema = z.discriminatedUnion('kind', [
 ]);
 export type LedgerOrigin = z.output<typeof LedgerOriginSchema>;
 
-/**
- * The kind of source an origin opens, or undefined for an entry a person
- * added, which has none.
- */
 export function ledgerSourceKindOfOrigin(
   origin: LedgerOrigin,
 ): LedgerSourceKind | undefined {
@@ -809,28 +775,18 @@ export const LedgerActorFilterSchema = z.union([
 ]);
 export type LedgerActorFilter = z.output<typeof LedgerActorFilterSchema>;
 
-/**
- * Exactly which pause a paused pipeline agent candidate is: its execution,
- * physical job, step, attempt and the recovery checkpoint it resumes from.
- */
 export const LedgerOwnerPipelineAgentSchema = z.strictObject({
   executionId: LedgerOpaqueIdSchema,
   jobId: LedgerOpaqueIdSchema,
   stepId: LedgerOpaqueIdSchema,
   attempt: z.int().min(1),
   checkpointId: LedgerOpaqueIdSchema,
-  /** When the agent paused; null when unknown. */
   pausedAt: LedgerTimestampSchema.nullable(),
 });
 export type LedgerOwnerPipelineAgent = z.output<
   typeof LedgerOwnerPipelineAgentSchema
 >;
 
-/**
- * Whether two locators name the same pause of a pipeline agent. An agent keeps
- * its actor across pauses, so the actor alone does not tell pauses apart.
- * Two absent locators are the same; one absent is not.
- */
 export function isSameLedgerPipelinePause(
   left: LedgerOwnerPipelineAgent | undefined,
   right: LedgerOwnerPipelineAgent | undefined,
@@ -850,7 +806,6 @@ export const LedgerOwnerCandidateSchema = z.strictObject({
   displayName: LedgerDisplayNameSchema,
   eligibilityToken: LedgerEligibilityTokenSchema,
   isSelf: z.boolean(),
-  /** Present for a paused pipeline agent, so pickers can tell pauses apart. */
   pipelineAgent: LedgerOwnerPipelineAgentSchema.optional(),
 });
 export type LedgerOwnerCandidate = z.output<typeof LedgerOwnerCandidateSchema>;
@@ -865,10 +820,6 @@ export type LedgerOwnerCandidatePage = z.output<
   typeof LedgerOwnerCandidatePageSchema
 >;
 
-/**
- * The most open child ids an OPEN_CHILDREN refusal names (CAN-9223). When
- * more are open, the refusal names this many and sets `limit` to it.
- */
 export const LEDGER_MAX_OPEN_CHILD_ENTRY_IDS = 1_000;
 
 export const LedgerErrorDetailsSchema = z.strictObject({
@@ -883,15 +834,9 @@ export const LedgerErrorDetailsSchema = z.strictObject({
 });
 export type LedgerErrorDetails = z.output<typeof LedgerErrorDetailsSchema>;
 
-/**
- * Rejects a request whose UTF-8 JSON exceeds the Ledger request limit before
- * any field is parsed. Each field is bounded, but together they can exceed the
- * limit, and parsing an oversized payload first would waste the work the limit
- * exists to prevent. Every Ledger params and tool-input schema applies it.
- */
 export function limitLedgerRequest<Schema extends z.ZodType>(
   schema: Schema,
-): z.ZodPipe<z.ZodTransform<unknown, unknown>, Schema> {
+): z.ZodPreprocess<Schema> {
   return z.preprocess((value: unknown, context): unknown => {
     if (!isWithinLedgerRequestLimit(value)) {
       context.addIssue({
@@ -922,32 +867,14 @@ export const LedgerV1EntrySearchItemSchema = z.strictObject({
   updatedAt: LedgerTimestampSchema,
   supersedesEntryId: LedgerUuidSchema.optional(),
   sourceAvailability: LedgerSourceAvailabilitySchema,
-  /**
-   * What the entry's source opens as, so a list can name its source action
-   * without reading the entry. The device that owns the entry reports it; a
-   * row read from the mirror, or an entry a person added, carries none.
-   */
   sourceKind: LedgerSourceKindSchema.optional(),
-  /**
-   * Whether the shown revision has reached the mirror. The device that owns
-   * the entry reports it; a row read from the mirror carries none.
-   */
   syncState: LedgerSyncStateSchema.optional(),
-  /**
-   * Present while the device that owns the entry still writes its title. The
-   * title shown is the start of the content until then, and the entry waits
-   * to sync. A row read from the mirror never carries it.
-   */
   titlePending: z.literal(true).optional(),
 });
 export type LedgerV1EntrySearchItem = z.output<
   typeof LedgerV1EntrySearchItemSchema
 >;
 
-/**
- * Why an open entry was last handed back, when its latest change was that
- * hand-back. Any later change to the entry removes it.
- */
 export const LedgerLeftOpenSchema = z.strictObject({
   reason: LedgerLeftOpenReasonSchema,
   at: LedgerTimestampSchema,
@@ -973,31 +900,15 @@ export const LedgerEntrySearchItemSchema = z.strictObject({
   supersedesEntryId: LedgerUuidSchema.optional(),
   parentEntryId: LedgerUuidSchema.optional(),
   sourceAvailability: LedgerSourceAvailabilitySchema,
-  /**
-   * What the entry's source opens as, so a list can name its source action
-   * without reading the entry. The device that owns the entry reports it; a
-   * row read from the mirror, or an entry a person added, carries none.
-   */
   sourceKind: LedgerSourceKindSchema.optional(),
-  /**
-   * Whether the shown revision has reached the mirror. The device that owns
-   * the entry reports it; a row read from the mirror carries none.
-   */
   syncState: LedgerSyncStateSchema.optional(),
-  /**
-   * Present while the device that owns the entry still writes its title. The
-   * title shown is the start of the content until then, and the entry waits
-   * to sync. A row read from the mirror never carries it.
-   */
   titlePending: z.literal(true).optional(),
-  /** Present while the shown revision is a hand-back that left it open. */
   leftOpen: LedgerLeftOpenSchema.optional(),
 });
 export type LedgerEntrySearchItem = z.output<
   typeof LedgerEntrySearchItemSchema
 >;
 
-/** Projects an entry for search results, omitting provenance detail. */
 export function toLedgerEntrySearchItem(
   entry: LedgerV1Entry,
   sourceAvailability: LedgerSourceAvailability,
@@ -1058,46 +969,24 @@ export const LedgerRollupItemSchema = z.strictObject({
   lastActivityAt: LedgerTimestampSchema,
   leafCounts: z.partialRecord(LedgerStatusSchema, z.int().min(0)),
   leafStatuses: z.array(LedgerStatusSchema).max(24),
-  /**
-   * The item's direct child tasks by status: an operation's top-level tasks,
-   * or a task's subtasks. Its progress dots show these.
-   */
   childCounts: z.partialRecord(LedgerStatusSchema, z.int().min(0)),
-  /** Direct child task statuses in tree order, at most 24. */
   childStatuses: z.array(LedgerStatusSchema).max(24),
   currentLeaf: LedgerRollupLeafRefSchema.optional(),
   firstBlockedLeaf: LedgerRollupLeafRefSchema.optional(),
   firstFailedLeaf: LedgerRollupLeafRefSchema.optional(),
   nextOpenLeaf: LedgerRollupLeafRefSchema.optional(),
-  /** The first open `NEEDS_REVIEW` leaf in tree order. */
   firstReviewLeaf: LedgerRollupLeafRefSchema.optional(),
-  /** `IN_PROGRESS` leaves in tree order, so a view can name the one being worked. */
   inProgressLeaves: z
     .array(LedgerRollupLeafRefSchema)
     .max(LEDGER_LIMITS.rollupInProgressLeavesMax),
-  /**
-   * Whether the item has child tasks. A task without subtasks counts itself
-   * as its one leaf, and shows no progress dots.
-   */
   hasChildTasks: z.boolean(),
-  /**
-   * Open entries under the item at any depth, parent tasks included: an open
-   * parent task whose subtasks are all done is no open leaf, but its work is
-   * still open.
-   */
   openDescendantCount: z.int().min(0).default(0),
-  /**
-   * The chat whose line of agents added the item: the chat itself, or a
-   * delegate under it (`viaDelegate`). Absent when a person, a pipeline run
-   * or a summary added it.
-   */
   originChat: z
     .strictObject({
       chatId: LedgerOpaqueIdSchema,
       viaDelegate: z.boolean(),
     })
     .optional(),
-  /** Distinct owners of open leaves; `openLeafOwners` holds at most ten. */
   openLeafOwnerCount: z.int().min(0),
   openLeafOwners: z
     .array(
@@ -1108,7 +997,6 @@ export const LedgerRollupItemSchema = z.strictObject({
     )
     .max(LEDGER_LIMITS.rollupOpenLeafOwnersMax),
   openNeedsReviewOwnedByCaller: z.int().min(0),
-  /** Present while the root's latest change is a hand-back that left it open. */
   leftOpen: LedgerLeftOpenSchema.optional(),
 });
 export type LedgerRollupItem = z.output<typeof LedgerRollupItemSchema>;
@@ -1142,11 +1030,6 @@ const LedgerAddEntryToolParamsObjectSchema = z.strictObject({
 
 export const LedgerAddEntryParamsObjectSchema = z.strictObject({
   type: LedgerPublicEntryTypeSchema,
-  /**
-   * Optional for the person's form: without one, the Ledger records the start
-   * of the content as the title and writes a better one in the background.
-   * The core store params accept this omission; Ledger tools require a title.
-   */
   title: LedgerTitleSchema.optional(),
   content: LedgerContentSchema,
   highlights: z
@@ -1234,12 +1117,6 @@ export type LedgerUpdateEntryToolInput = z.output<
   typeof LedgerUpdateEntryToolInputSchema
 >;
 
-/**
- * Work from one line of agents, for the Feed panel's root chat filter.
- * `rootOnly` keeps what a root chat itself added: any chat's, or `chatId`'s.
- * Without it, `chatId` keeps what that chat or a delegate under it added, and
- * what any of them owns.
- */
 export const LedgerRootChatFilterSchema = z
   .strictObject({
     rootOnly: z.boolean(),
@@ -1283,11 +1160,8 @@ const LedgerSearchEntriesToolParamsObjectSchema = z.strictObject({
   cursor: LedgerCursorSchema.optional(),
   includeAssignableOwners: z.boolean().optional(),
   ownersCursor: LedgerCursorSchema.optional(),
-  /** That entry's direct children; `null` for entries with no parent. */
   parentEntryId: LedgerUuidSchema.nullable().optional(),
-  /** That top-level entry and everything under it. */
   rootEntryId: LedgerUuidSchema.optional(),
-  /** Entries authored by any of these actor IDs. */
   authorIn: z
     .array(LedgerUuidSchema)
     .min(1)
@@ -1304,16 +1178,13 @@ export type LedgerSearchEntriesToolInput = z.output<
 
 export const LedgerSearchEntriesParamsObjectSchema =
   LedgerSearchEntriesToolParamsObjectSchema.extend({
-    /** Dispatcher-only admission read; writes still check current authority. */
     updatableByCaller: z.literal(true).optional(),
-    /** Current owner identity, independent of liveness and owner eligibility. */
     ownerDelegationId: z.string().min(1).max(128).optional(),
     sourceKinds: z
       .array(LedgerSourceKindSchema)
       .min(1)
       .max(LEDGER_SOURCE_KINDS.length)
       .optional(),
-    /** Work from one line of agents; the Feed panel's root chat filter. */
     rootChat: LedgerRootChatFilterSchema.optional(),
   });
 

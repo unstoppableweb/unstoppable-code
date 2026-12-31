@@ -1,23 +1,3 @@
-// ---------------------------------------------------------------------------
-// Thin server-only wrapper over the agentic-core public REST API (Cloud POC).
-//
-// Deliberately a flat bag of typed methods with zero domain logic: one
-// implicit backend, cursor-resumable streaming, errors passed through as
-// CoreApiError. Kept facade-shaped so it can later slide behind the
-// desktop-core-daemon protocol seam (docs/planning/2026-07-31-desktop-core-daemon)
-// without callers changing — but no protocol ceremony now.
-//
-// Public-route auth is Kong key-auth (`Authorization: Bearer <raw>`); Core
-// itself trusts the network layer. The exact cluster-local Service skips that
-// edge credential. Requests reject unknown body fields (400), so bodies here
-// stay exactly on the DTOs. SSE responses are returned raw for byte-proxying.
-//
-// Response bodies are not trusted: everything with a wire contract goes through
-// `@/lib/cloud/core-wire` and reaches callers as an internal model, so a core
-// serialization change surfaces here as a `CoreApiError` instead of as
-// undefined-shaped data three layers down.
-// ---------------------------------------------------------------------------
-
 import { AGENT_CONVERSATION_TASKS_CAPABILITY } from '@canopy/protocol/cloud-session';
 import {
   parseCoreSessionTerminalSession,
@@ -231,14 +211,12 @@ const ANNOUNCED_CONVERSATION_CAPABILITIES: Readonly<Record<string, string>> = {
   [AGENT_CONVERSATION_CAPABILITIES_HEADER]: AGENT_CONVERSATION_TASKS_CAPABILITY,
 };
 
-/** The capability a message post announces when its sender can answer secret requests. */
 export const AGENT_CONVERSATION_SECRET_REQUESTS_CAPABILITY = 'secret_requests';
 const SECRET_REQUESTS_ANNOUNCED: Readonly<Record<string, string>> = {
   [AGENT_CONVERSATION_CAPABILITIES_HEADER]:
     AGENT_CONVERSATION_SECRET_REQUESTS_CAPABILITY,
 };
 
-/** Core sends agent task frames only to a caller that announces them. */
 function conversationCapabilityHeaders(
   agentTasks: boolean | undefined,
 ): Readonly<Record<string, string>> {
@@ -264,65 +242,27 @@ export class CoreApiError extends Error {
   }
 }
 
-/** Sandbox key baked into every cloud session (referenced by defaultSandboxKey). */
 export const CLOUD_SANDBOX_KEY = 'cloud';
 
-/** `CoreApiError.code` for a 2xx body that does not match core's own contract. */
 export const CORE_CONTRACT_VIOLATION = 'CORE_CONTRACT_VIOLATION';
 
-/**
- * Lifetime of a cloud sandbox. 40 min: the default expired between turns in
- * testing, making follow-up file work fail with 410s. A sandbox that has timed
- * out is revived by Core's own `ensure` on the next message, so this is a
- * dormancy window rather than a deadline.
- *
- * Exported because it is also the window the per-user provisioning bound
- * (`cloud-service`) counts over — the two must not drift, or the bound either
- * outlives the capacity it is protecting or frees it while it is still held.
- */
 export const CLOUD_SANDBOX_TIMEOUT_MS = 2_400_000;
 
-/** One latest snapshot, retained for 30 days and deleted when evicted. */
 export const CLOUD_SANDBOX_SNAPSHOT_RETENTION = {
   count: 1,
   expiration: 2_592_000_000,
   deleteEvicted: true,
 } as const;
 
-/** Deadline for a workspace-sandbox provisioning attempt against Core. */
 export const CORE_SANDBOX_PROVISION_TIMEOUT_MS = 15_000;
 
-/** Deadline for capability-blob discovery and one idempotent blob upload. */
 const CORE_CAPABILITY_BLOB_REQUEST_TIMEOUT_MS = 15_000;
 export const CORE_ATTACHMENT_UPLOAD_TIMEOUT_MS = 60_000;
 
-/**
- * Default deadline for every facade call that neither sets its own `timeoutMs`
- * nor hands in a caller-owned `signal`. Before this existed, a Core call with
- * no explicit bound (`startAgentSession`, `postMessage`, the global definition
- * GETs, ...) could hang for as long as the socket did, pinning the request
- * that made it. Generous on purpose — well past any healthy Core response,
- * including a session create — and overridable per call; callers that pass a
- * `signal` keep sole ownership of their lifetime, unchanged.
- */
 export const CORE_FETCH_DEFAULT_TIMEOUT_MS = 60_000;
 
-/**
- * TTL for the two global, account-independent definition GETs
- * (`/global/agent-model-definitions`, `/global/agent-definitions/{id}`).
- * These back every model-policy assertion and the model catalog, change on
- * the order of deploys rather than requests, and were fetched from Core on
- * every call — twice per chat create. Sixty seconds keeps a policy or catalog
- * edit visible quickly while collapsing the per-request fan-out to one
- * upstream read per process per minute.
- */
 export const CORE_GLOBAL_DEFINITION_CACHE_TTL_MS = 60_000;
 
-/**
- * One cached global GET: the promise is stored the moment the load starts, so
- * concurrent callers share a single in-flight request, and a rejection evicts
- * itself so a transient Core failure is never served for a full TTL.
- */
 interface GlobalDefinitionCacheSlot<T> {
   readonly promise: Promise<T>;
   expiresAtMs: number;
@@ -340,16 +280,12 @@ function throughGlobalDefinitionCache<T>(
   const promise = load();
   const slot: GlobalDefinitionCacheSlot<T> = {
     promise,
-    // Keep sharing the request while it is in flight. Network timeout still
-    // bounds the load; the freshness window begins only once data arrives.
     expiresAtMs: Number.POSITIVE_INFINITY,
   };
   write(slot);
   const evictFailure = (): void => {
     if (read() === slot) write(undefined);
   };
-  // Attach both branches so an unconsumed rejection here is never the one
-  // Node reports as unhandled (the caller still gets the original promise).
   void promise.then(() => {
     slot.expiresAtMs = Date.now() + CORE_GLOBAL_DEFINITION_CACHE_TTL_MS;
   }, evictFailure);
@@ -360,18 +296,11 @@ interface CoreRequestOptions {
   readonly signal?: AbortSignal;
 }
 
-/**
- * A message post's options. `secretRequests` announces the
- * `secret_requests` capability: Core offers the agent its secret tools only
- * while the latest message's poster announced it (agent secret requests).
- */
 export interface CoreMessagePostOptions extends CoreRequestOptions {
   readonly secretRequests?: boolean;
 }
 
-/** Context-item `placement` (REG-3115). */
 export const CORE_CONTEXT_ITEM_PLACEMENT_CAPABILITY = 'context-item-placement';
-/** The message `sender` field (REG-3116). */
 export const CORE_MESSAGE_SENDER_CAPABILITY = 'message-sender';
 
 const CORE_CAPABILITIES_TIMEOUT_MS = 5_000;
@@ -380,10 +309,6 @@ const capabilitiesResponseSchema = z.object({
   capabilities: z.array(z.string()),
 });
 
-/**
- * One capability state a session message can be posted under: whether Core
- * receives context-item `placement` and the message `sender`.
- */
 interface MessageFieldVariant {
   readonly placement: boolean;
   readonly sender: boolean;
@@ -393,7 +318,6 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Whether a message body asks for placement on any context item. */
 function asksForPlacement(body: Readonly<Record<string, unknown>>): boolean {
   const items = body.additionalContext;
   return (
@@ -406,13 +330,6 @@ function asksForPlacement(body: Readonly<Record<string, unknown>>): boolean {
   );
 }
 
-/**
- * The body Core receives under one capability state. Without placement,
- * items lose `placement`, an `instructionOnly` item is left out rather than
- * fenced as context, and an `additionalContext` that leaves empty is left
- * out with it. Without sender, `sender` is left out. The facade's own
- * `instructionOnly` flag never reaches Core.
- */
 function messageBodyFor(
   body: Readonly<Record<string, unknown>>,
   variant: MessageFieldVariant,
@@ -442,12 +359,6 @@ function messageBodyFor(
   return sent;
 }
 
-/**
- * Every capability state that changes what a body sends, in a fixed order:
- * placement and sender, placement alone, sender alone, neither. A pure
- * function of the requested body, so a retry from any process walks the same
- * variants. A body with neither field has the one variant.
- */
 function messageFieldVariants(
   body: Readonly<Record<string, unknown>>,
 ): readonly MessageFieldVariant[] {
@@ -458,7 +369,6 @@ function messageFieldVariants(
   );
 }
 
-/** Core's 400 for a field it does not accept: `placement` or `sender`. */
 function rejectsNewerMessageField(error: unknown): boolean {
   return (
     error instanceof CoreApiError &&
@@ -467,7 +377,6 @@ function rejectsNewerMessageField(error: unknown): boolean {
   );
 }
 
-/** Core already holds the request id for a message with another payload. */
 function isMessageRequestConflict(error: unknown): boolean {
   return (
     error instanceof CoreApiError &&
@@ -476,29 +385,12 @@ function isMessageRequestConflict(error: unknown): boolean {
   );
 }
 
-/**
- * How Core launches a freshly reserved sandbox. `DEFERRED` persists the row
- * (and its id) without materializing — or billing — a VM until the first
- * session message ensures it; `IMMEDIATE` also materializes the VM right away.
- * Either way the create stays idempotent on `name`: an adopt-by-name replay
- * hands back the standing sandbox and the mode changes nothing about it.
- */
 export type CoreSandboxLaunchMode = 'DEFERRED' | 'IMMEDIATE';
 
 export interface SandboxTemplateInput {
   readonly name: string;
   readonly contextAccountBillingProfileId: string;
-  /**
-   * Plaintext environment baked into every sandbox cut from the template.
-   * Sent only when stated: Core rejects unknown body fields, and an unstated key
-   * keeps an existing caller's body byte-identical. `{}` is a stated value.
-   */
   readonly envPlaintext?: Readonly<Record<string, string>>;
-  /**
-   * Whether sandboxes cut from the template keep their filesystem across stops.
-   * Sent only when stated; Core defaults an absent value to `true`, so `false`
-   * is a value to send, not to drop.
-   */
   readonly persistent?: boolean;
 }
 
@@ -517,13 +409,6 @@ function sandboxTemplateBody(input: SandboxTemplateInput): object {
   };
 }
 
-/**
- * One command in a template mount's setup or teardown replacement, exactly the
- * shape compiled manifest commands have. Only these fields are ever sent:
- * `cwd` only when set (Core runs an unset `cwd` at the mount root; a
- * multi-repo child's command runs in `repos/<id>` under it), and `sortOrder`
- * stays unset (Core then uses the array index).
- */
 export interface SandboxTemplateCommandInput {
   readonly command: string;
   readonly timeoutMs: number;
@@ -531,7 +416,6 @@ export interface SandboxTemplateCommandInput {
   readonly cwd?: string;
 }
 
-/** One new mount on a template: a Core project checked out at one subdirectory. */
 export interface SandboxTemplateProjectInput {
   readonly contextAccountProjectId: string;
   readonly subdirectoryName: string;
@@ -551,10 +435,6 @@ function sandboxTemplateCommandsBody(
   };
 }
 
-/**
- * The turn-configuration fields the session-start body and the per-message body
- * BOTH carry.
- */
 interface CoreTurnConfig {
   readonly modelDefinitionId?: string;
   readonly thinkingEffort?: CoreThinkingUpdate;
@@ -563,34 +443,6 @@ interface CoreTurnConfig {
   readonly additionalContext?: readonly CoreAdditionalContextItem[];
 }
 
-/**
- * Write the shared turn configuration onto an outgoing request body.
- *
- * ONE builder for both call sites because they had already drifted: the
- * per-message path accepted a thinking level and never serialized it, so
- * changing the level on a live cloud chat moved the chip and left inference
- * exactly where it was (CAN-2339). Two hand-rolled `if` ladders over the same
- * three fields is the shape that lets a field exist on one and not the other.
- *
- * Omission and value are different things on the wire. `undefined` means "not
- * stated": the key is ABSENT, so Core preserves whatever the session already
- * has. Every stated value is sent verbatim — including `'off'`, which Core
- * accepts as a real effort rather than as silence, and `null`, which clears a
- * sticky override.
- *
- * The capability bundle (REG-2782) travels as an opaque `{digest, payload}`
- * blob the runner applies at session start or at this turn's boundary
- * (`selectTurnBundle`, REG-2778's side of the contract). Attached only when the
- * caller resolved or staged one, so a default session start and an ordinary
- * send keep their exact pre-existing bodies — Core rejects unknown body fields,
- * and a selections-bearing request therefore requires the Core DTO that accepts
- * this key.
- *
- * `additionalContext` is message-owned and therefore supplied only by the
- * post-message call site. Keeping it in this one insertion point prevents a
- * future turn field from silently reaching start but not message (or vice
- * versa), while an absent value preserves byte-identical plain-text bodies.
- */
 function applyCoreTurnConfig(
   body: Record<string, unknown>,
   config: CoreTurnConfig,
@@ -615,12 +467,6 @@ function applyCoreTurnConfig(
   }
 }
 
-/**
- * Reads whose undecodable 2xx body is reported as a sanitized
- * `CORE_CONTRACT_VIOLATION` (no decoder text, which can quote response
- * fragments) instead of a raw `SyntaxError`. The label completes the sentence
- * "agentic-core returned unreadable <label> JSON".
- */
 type CoreJsonContractLabel =
   | 'terminal session'
   | 'terminal keepalive'
@@ -668,11 +514,6 @@ type CoreJsonContractLabel =
   | 'run GitHub credentials'
   | 'sandbox process';
 
-/**
- * Take a boundary parse result or fail the call. A 502 (not a 500): core
- * answered, but with something this client cannot read, and the route handlers
- * already pass a `CoreApiError` status straight through.
- */
 function orThrow<T>(result: CloudWireParseResult<T>, subject: string): T {
   if (result.ok) return result.value;
   throw new CoreApiError(
@@ -718,12 +559,6 @@ const coreModelDefinitionSchema = z.object({
   fastGatewayId: z.string().nullable().optional().catch(undefined),
   fastModeSupported: z.boolean().optional().catch(undefined),
   isActive: z.boolean().optional().catch(undefined),
-  /*
-   * The harness core BINDS this model to, which is authoritative over any
-   * local recommendation: it decides which models share a runtime, and so
-   * which switches a chat can survive. Optional because a core that predates
-   * the field simply omits it, and null for a loop-driven row.
-   */
   harness: z
     .union([z.literal('CLAUDE_CODE'), z.literal('CODEX')])
     .nullable()
@@ -742,11 +577,6 @@ const coreModelDefinitionsSchema = z.union([
   z.object({ items: z.array(coreModelDefinitionSchema) }),
 ]);
 
-/**
- * Core's `github_app_installation_adoption` response. Every field Web relies on
- * is checked, never coerced: a malformed `created`/`repositoryCount` must not
- * become `false`/`0`, because a caller reads them as adoption evidence.
- */
 const githubAppAdoptionSchema = z.object({
   '@type': z.literal('github_app_installation_adoption'),
   projectSourceId: z.uuid(),
@@ -774,16 +604,13 @@ const agentTurnInterruptResultSchema = z.discriminatedUnion('outcome', [
   }),
 ]);
 
-/** `GET /context-accounts/:id/agent-task-summaries` filters (REG-3089). */
 export interface CoreAgentTaskSummariesQuery {
-  /** 1 to 100 Core session ids. */
   readonly agentSessionIds: readonly string[];
   readonly kind?: 'subagent' | 'background_shell';
   readonly cursor?: string;
   readonly limit?: number;
 }
 
-/** `GET .../agent-sessions/:id/tasks` filters (REG-3089). */
 export interface CoreAgentTaskListQuery {
   readonly kind?: 'subagent' | 'background_shell';
   readonly status?: 'live' | 'all';
@@ -792,7 +619,6 @@ export interface CoreAgentTaskListQuery {
   readonly limit?: number;
 }
 
-/** `GET .../tasks/:taskId/transcript?direction=backward` bounds (REG-3089). */
 export interface CoreAgentTaskTranscriptBackwardQuery {
   readonly messageBefore?: string;
   readonly eventBefore?: string;
@@ -811,7 +637,6 @@ function queryString(params: URLSearchParams): string {
   return params.size > 0 ? `?${params.toString()}` : '';
 }
 
-/** Total, whole-list-strict parser for Core's global model catalog. */
 function parseCoreModelDefinitions(
   value: unknown,
 ): CloudWireParseResult<readonly CoreModelDefinition[]> {
@@ -859,52 +684,28 @@ export interface CoreFacade {
     sandboxId: string,
     options?: CoreRequestOptions,
   ): Promise<{ complete: boolean }>;
-  /**
-   * Creates and starts the sandbox of one cloud run incarnation (REG-3145,
-   * `POST .../run-sandboxes`, 202). A replay with the same run and
-   * incarnation answers the same sandbox and starts a FAILED one again; 429
-   * `RUN_SANDBOX_LIMIT_REACHED` at the account's limit.
-   */
   createRunSandbox(
     accountId: string,
     request: CoreRunSandboxCreateRequest,
     options?: CoreRequestOptions,
   ): Promise<CoreRunSandbox>;
-  /**
-   * Opens a run's GitHub credential window on its run sandbox (REG-3149,
-   * `POST .../run-sandboxes/:id/github-credentials`). A replay with the same
-   * run, incarnation and repositories answers the open window. The run
-   * sandbox's delete closes it.
-   */
   openRunGitHubCredentials(
     accountId: string,
     sandboxId: string,
     request: CoreRunGitHubCredentialsOpenRequest,
     options?: CoreRequestOptions,
   ): Promise<CoreRunGitHubCredentials>;
-  /**
-   * Closes one incarnation's GitHub credential window on a worktree sandbox
-   * (CAN-6739, `DELETE .../run-sandboxes/:id/github-credentials
-   * ?incarnationId=`): clears its transform and revokes its tokens.
-   * Idempotent; a newer incarnation's window answers 409
-   * `RUN_GITHUB_CREDENTIALS_RUN_MISMATCH` and stays open.
-   */
   closeRunGitHubCredentials(
     accountId: string,
     sandboxId: string,
     incarnationId: string,
     options?: CoreRequestOptions,
   ): Promise<void>;
-  /** Tears a run sandbox down (`DELETE .../run-sandboxes/:id`, idempotent). */
   deleteRunSandbox(
     accountId: string,
     sandboxId: string,
     options?: CoreRequestOptions,
   ): Promise<void>;
-  /**
-   * Starts a supervised process in a READY sandbox (REG-3144), holding the
-   * sandbox's RUN lease. The same idempotency key answers the first process.
-   */
   startSandboxProcess(
     accountId: string,
     sandboxId: string,
@@ -917,22 +718,12 @@ export interface CoreFacade {
     processId: string,
     options?: CoreRequestOptions,
   ): Promise<CoreSandboxProcess>;
-  /**
-   * Asks a supervised process to stop (REG-3144,
-   * `POST .../processes/:id/signal`): a TERM as its owner, a KILL after the
-   * grace. Answers at once; the record shows the stop.
-   */
   stopSandboxProcess(
     accountId: string,
     sandboxId: string,
     processId: string,
     options?: CoreRequestOptions,
   ): Promise<CoreSandboxProcess>;
-  /**
-   * One page (up to 100) of a sandbox's supervised processes, newest first
-   * (`GET .../processes`); `cursor` names the page after the one that
-   * returned it.
-   */
   listSandboxProcesses(
     accountId: string,
     sandboxId: string,
@@ -949,32 +740,16 @@ export interface CoreFacade {
     attachmentId: string,
     options?: CoreRequestOptions,
   ): Promise<void>;
-  /**
-   * The session's attachment inventory (REG-2871 C2).
-   *
-   * Whole-list strict: every row goes through the same
-   * `parseCoreSessionAttachment` boundary the upload response does, so a row
-   * Core serializes differently fails the call as a `CoreApiError` instead of
-   * reaching the sidepanel half-typed. Silently dropping an unreadable row
-   * would read as "the user deleted it" on a surface whose only job is to say
-   * what is attached.
-   */
   listSessionAttachments(
     accountId: string,
     sessionId: string,
     signal?: AbortSignal,
   ): Promise<readonly CoreAttachmentRef[]>;
-  /** The same rows as Core sends them, with `createdAt` (web core artifacts). */
   listSessionAttachmentRows(
     accountId: string,
     sessionId: string,
     signal?: AbortSignal,
   ): Promise<readonly CoreSessionAttachment[]>;
-  /**
-   * Raw, non-windowed byte response for one attachment's content. Mirrors
-   * `downloadSessionFile`: nothing is buffered on this hop, the caller owns the
-   * abort signal, and Core's canonical `content-disposition` survives intact.
-   */
   downloadSessionAttachment(
     accountId: string,
     sessionId: string,
@@ -1039,31 +814,13 @@ export interface CoreFacade {
     accountId: string,
     input: { name: string },
   ): Promise<{ externalId: string }>;
-  /**
-   * The account's billing profiles. Core accepts no idempotency key on
-   * `POST /billing-profiles`, so this list is what lets a retried account
-   * provisioning run re-attach to the profile it already bought.
-   */
   listBillingProfiles(
     accountId: string,
   ): Promise<readonly CloudCoreBillingProfile[]>;
-  /**
-   * The account's sandbox templates. Core rejects a duplicate template name
-   * (`@@unique([contextAccountId, name])`) rather than returning the existing
-   * row, so this list is the adopt half of the same adopt-or-create the billing
-   * profile uses.
-   *
-   * Id and name only. Core's list rows carry no mount command arrays, so an
-   * adopted template is then validated with `getSandboxTemplate`. Soft-deleted
-   * templates are not listed although their names stay reserved, so a create
-   * can still collide with a name this list does not show (Core answers that
-   * collision with an uncoded 500).
-   */
   listSandboxTemplates(
     accountId: string,
     options?: CoreRequestOptions,
   ): Promise<readonly CloudCoreSandboxTemplate[]>;
-  /** The one sandbox template a cloud account owns; see `listSandboxTemplates`. */
   createSandboxTemplate(
     accountId: string,
     input: SandboxTemplateInput,
@@ -1075,37 +832,17 @@ export interface CoreFacade {
     input: SandboxTemplateInput,
     options?: CoreRequestOptions,
   ): Promise<CloudCoreSandboxTemplate>;
-  /**
-   * One sandbox template with its mounts and every mount's setup/teardown
-   * command lists, files included (`GET .../sandbox-templates/{id}`). The only
-   * read an adopted template is validated against: `listSandboxTemplates` rows
-   * carry no command arrays, and a detail row missing them fails with a
-   * contract violation rather than reading as "no commands". Core answers 404
-   * for a template of another account or a soft-deleted one.
-   */
   getSandboxTemplate(
     accountId: string,
     templateId: string,
     options?: CoreRequestOptions,
   ): Promise<CloudCoreSandboxTemplateDetail>;
-  /**
-   * Add one project mount to a template (`POST .../sandbox-templates/{id}/projects`,
-   * 201). NOT idempotent: Core answers an overlapping path or an already
-   * mounted project with `409 MOUNT_PATH_OVERLAP`, so a caller that must adopt
-   * an existing mount reads `getSandboxTemplate` and matches it exactly. A 5xx
-   * or a timeout does not prove the mount was not created.
-   */
   createSandboxTemplateProject(
     accountId: string,
     templateId: string,
     input: SandboxTemplateProjectInput,
     options?: CoreRequestOptions,
   ): Promise<CloudCoreSandboxTemplateMount>;
-  /**
-   * Replace a mount's whole setup command list (`PUT .../projects/{mount}/setup-commands`,
-   * 200). Replacement, not append: re-issuing the same list converges, and `[]`
-   * clears the set. Resolves with the command rows Core stored, in order.
-   */
   replaceSandboxTemplateProjectSetupCommands(
     accountId: string,
     templateId: string,
@@ -1113,7 +850,6 @@ export interface CoreFacade {
     commands: readonly SandboxTemplateCommandInput[],
     options?: CoreRequestOptions,
   ): Promise<readonly CloudCoreSandboxTemplateCommand[]>;
-  /** The teardown counterpart of `replaceSandboxTemplateProjectSetupCommands`. */
   replaceSandboxTemplateProjectTeardownCommands(
     accountId: string,
     templateId: string,
@@ -1125,86 +861,26 @@ export interface CoreFacade {
     accountId: string,
     options?: { finalizedWithinHours?: number },
   ): Promise<readonly CloudCoreSandboxUsage[]>;
-  /**
-   * Reserve the sandbox a workspace's chats share. Answered 202 with the row
-   * already persisted, so the id is usable immediately.
-   *
-   * IDEMPOTENT ON `name`, and the caller depends on it: Core resolves the create
-   * through `findSandboxByName` before it inserts anything (verified in
-   * agentic-core `context-account-sandboxes-db.provider.ts`
-   * `createSandboxFromTemplateReservation`, backed by
-   * `@@unique([contextAccountId, name])`), so a re-issued create under the same
-   * name hands back the SAME sandbox instead of minting a second one. That is
-   * the idempotency key `POST /sandboxes` takes no header for.
-   */
   createSandbox(
     accountId: string,
     input: {
       name: string;
       sandboxTemplateId: string;
-      /**
-       * Defaults to `DEFERRED`, which keeps the reservation free until a
-       * session's first message ensures the VM. `IMMEDIATE` materializes it
-       * at create time instead (REG-2884's workspace-creation eager mint).
-       */
       launchMode?: CoreSandboxLaunchMode;
       workspaceRuntime?: 'SHARED_AGENT';
-      /**
-       * Ports declared at creation (REG-2859 contract §2). For a fresh create
-       * the override wins over the template's ports; a create that ADOPTS a
-       * standing sandbox by name does NOT retroactively apply it, so callers
-       * follow up with `updateSandboxPorts`. Omit rather than send `null`.
-       */
       ports?: readonly number[];
-      /**
-       * Per-mount checkout of a worktree sandbox: a new branch from a pinned
-       * base, or an existing branch. An override makes the mount `USER_OWNED`.
-       * Part of the create's idempotency fingerprint with the env and ports,
-       * so a changed value under the same `name` is a 409. Sent only when
-       * stated (`[]` is a stated value).
-       */
       projectCheckoutOverrides?: readonly CoreProjectCheckoutOverride[];
-      /**
-       * Plaintext environment for this sandbox only (REG-3021 sends exactly
-       * `IS_UNSTOPPABLE_CLOUD_SANDBOX=1`). Sent only when stated.
-       */
       envPlaintext?: Readonly<Record<string, string>>;
     },
     options?: CoreRequestOptions,
   ): Promise<CloudCoreSandbox>;
-  /**
-   * Every sandbox of the account, newest first, DELETED ones included
-   * (`GET .../sandboxes`, a bare JSON array). The list is how an adopt-by-name
-   * decision is made, so the facade returns it whole and untouched: callers
-   * match the deterministic name by equality, never by prefix
-   * (`worktree:x:r1` is a prefix of `worktree:x:r10`).
-   */
   listSandboxes(accountId: string): Promise<readonly CloudCoreSandbox[]>;
-  /**
-   * Declare (or clear, with `null`) the ports on an existing sandbox
-   * (REG-2859 contract §1). Merged into the sandbox row's settings snapshot,
-   * and — since Core's live port updates (REG-2889/REG-2899 era; verified in
-   * agentic-core `context-account-sandboxes.service.ts` `updateSandbox`) —
-   * also PUSHED to the live VM: a READY sandbox gets a best-effort
-   * `UPDATE_PORTS` operation dispatched against its running session. The live
-   * apply is fail-soft on Core's side; the persisted declaration remains the
-   * source of truth and applies at the next materialization/resume either
-   * way. That live push is what lets a Host-mode/ports save reach the
-   * workspace VM the eager mint (REG-2884) already materialized, instead of
-   * waiting out an idle-stop cycle.
-   */
   updateSandboxPorts(
     accountId: string,
     sandboxId: string,
     ports: readonly number[] | null,
     options?: CoreRequestOptions,
   ): Promise<CloudCoreSandbox>;
-  /**
-   * Read one sandbox back, including the live session's forwarded routes
-   * (REG-2860, contract §3). Core reports `routes` only while a sandbox
-   * session is live, so a stopped sandbox answers with an empty list rather
-   * than an error.
-   */
   retrySandboxProjectSetup(
     accountId: string,
     sandboxId: string,
@@ -1226,108 +902,64 @@ export interface CoreFacade {
     sandboxId: string,
     options?: CoreRequestOptions,
   ): Promise<CloudCoreSandboxDetail>;
-  /**
-   * Ask Core to stop the sandbox (`POST .../sandboxes/{id}/stop`, 202). A stop
-   * ends the provider session, so live terminals die; it is idempotent and
-   * answers `{ requested: true }` once Core has accepted it, not once the
-   * sandbox has stopped.
-   */
   stopSandbox(
     accountId: string,
     sandboxId: string,
     options?: CoreRequestOptions,
   ): Promise<CloudCoreSandboxStopRequested>;
-  /**
-   * Run the sandbox's teardown commands (`POST .../sandboxes/{id}/teardown`).
-   * Never wakes a stopped sandbox. The same key replays the attempt; a new key
-   * retries only after a confirmed exit. A teardown during a git operation is
-   * `409 SANDBOX_COMMAND_TERMINATION_PENDING`. `STARTED` is polled with
-   * `getSandboxCommand`. `archiveFenceId` is sent only when given: it is the
-   * archive fence owner's credential.
-   */
   teardownSandbox(
     accountId: string,
     sandboxId: string,
     idempotencyKey: string,
     options?: CoreRequestOptions & { readonly archiveFenceId?: string },
   ): Promise<CloudCoreSandboxTeardown>;
-  /**
-   * Take, or advance, the sandbox's archive fence
-   * (`POST .../sandboxes/{id}/archive-fence`, REG-3022). Core admits no new
-   * writer, stops the sandbox to drain the ones running, and answers `HELD`
-   * once it is stopped. Idempotent per `fenceId`; another fence holding the
-   * sandbox is `409 ARCHIVE_FENCE_HELD`.
-   */
   acquireSandboxArchiveFence(
     accountId: string,
     sandboxId: string,
     fenceId: string,
   ): Promise<CloudCoreSandboxArchiveFence>;
-  /** Reads (and advances) one archive fence (`GET .../archive-fence/{fenceId}`). */
   getSandboxArchiveFence(
     accountId: string,
     sandboxId: string,
     fenceId: string,
   ): Promise<CloudCoreSandboxArchiveFence>;
-  /**
-   * Releases one archive fence (`DELETE .../archive-fence/{fenceId}`, 204).
-   * Idempotent when none is held; another fence holding the sandbox is
-   * `409 ARCHIVE_FENCE_NOT_HELD`.
-   */
   releaseSandboxArchiveFence(
     accountId: string,
     sandboxId: string,
     fenceId: string,
   ): Promise<void>;
-  /**
-   * Claims one fenced membership operation (Add repository, Task 4):
-   * `POST .../sandboxes/{id}/membership-operations`, 202. The same
-   * `idempotencyKey` with the same request replays the operation in its
-   * current state; anything different is `409 IDEMPOTENCY_KEY_REUSED`.
-   * Refusals take no fence and write nothing.
-   */
   claimSandboxMembershipOperation(
     accountId: string,
     sandboxId: string,
     claim: CoreSandboxMembershipClaim,
   ): Promise<CloudCoreSandboxMembershipOperation>;
-  /** Reads, and advances one step, a membership operation. */
   getSandboxMembershipOperation(
     accountId: string,
     sandboxId: string,
     operationId: string,
   ): Promise<CloudCoreSandboxMembershipOperation>;
-  /** Finalizes a VERIFIED operation with the commit preimage. Idempotent. */
   finalizeSandboxMembershipOperation(
     accountId: string,
     sandboxId: string,
     operationId: string,
     commitSecret: string,
   ): Promise<CloudCoreSandboxMembershipOperation>;
-  /** Cancels an undecided operation with the cancel preimage. Idempotent. */
   cancelSandboxMembershipOperation(
     accountId: string,
     sandboxId: string,
     operationId: string,
     input: { readonly cancelSecret: string; readonly thenDelete?: boolean },
   ): Promise<CloudCoreSandboxMembershipOperation>;
-  /** Runs a MATERIALIZATION_FAILED operation's frozen additions again. */
   retrySandboxMembershipOperation(
     accountId: string,
     sandboxId: string,
     operationId: string,
   ): Promise<CloudCoreSandboxMembershipOperation>;
-  /** One sandbox command (`GET .../sandboxes/{id}/commands/{commandId}`). */
   getSandboxCommand(
     accountId: string,
     sandboxId: string,
     commandId: string,
   ): Promise<CloudCoreSandboxCommand>;
-  /**
-   * Cancel one sandbox command, such as a git operation
-   * (`POST .../sandboxes/{id}/commands/{commandId}/cancel`). On a claimed
-   * command it records intent only; the command's outcome settles it.
-   */
   cancelSandboxCommand(
     accountId: string,
     sandboxId: string,
@@ -1341,11 +973,6 @@ export interface CoreFacade {
   getAgentConversationReadiness(
     accountId: string,
   ): Promise<CloudCoreAgentConversationReadiness>;
-  /**
-   * The message-request features this Core advertises
-   * (`GET agent-conversation-capabilities`), cached briefly. Any failure,
-   * including the 404 of a Core that predates the route, reads as none.
-   */
   getAgentConversationCapabilities(): Promise<ReadonlySet<string>>;
   forkAgentSession(
     accountId: string,
@@ -1369,7 +996,6 @@ export interface CoreFacade {
       key?: string;
     },
   ): Promise<CloudSessionFileIndex>;
-  /** One page of Core's live sandbox file search (REG-3122); key and wake ride in the body. */
   searchSessionFiles(
     accountId: string,
     sessionId: string,
@@ -1384,10 +1010,8 @@ export interface CoreFacade {
     options?: {
       readonly limit?: number;
       readonly cursor?: string;
-      /** A snapshot's history window starts this many rows from the oldest (REG-3112). */
       readonly offset?: number;
       readonly signal?: AbortSignal;
-      /** Announce the `agent_tasks` capability so Core includes task frames. */
       readonly agentTasks?: boolean;
     },
   ): Promise<ConversationSnapshot | ConversationHistoryPage>;
@@ -1403,10 +1027,6 @@ export interface CoreFacade {
     turnId: string,
     input: QueuedTurnEditHoldInput,
   ): Promise<QueuedTurnEditHoldReceipt | QueuedTurnEditHoldReleaseReceipt>;
-  /**
-   * Fences a send's client request id on one session (CAN-6856): Core
-   * answers whether it accepted the send first, or now refuses it.
-   */
   fenceConversationCommand(
     accountId: string,
     sessionId: string,
@@ -1444,12 +1064,6 @@ export interface CoreFacade {
       key?: string;
     },
   ): Promise<CloudSessionFileContent>;
-  /**
-   * Raw, non-windowed byte response for one sandbox file; the caller owns the
-   * abort signal and proxies `body` straight through. Unlike `readSessionFile`
-   * this never buffers or re-encodes — Core streams the sandbox read and sets
-   * the canonical `content-disposition`.
-   */
   downloadSessionFile(
     accountId: string,
     sessionId: string,
@@ -1466,14 +1080,12 @@ export interface CoreFacade {
     input: CloudSessionFileWriteRequest,
     options?: { key?: string; wake?: boolean },
   ): Promise<CloudSessionFileWriteResult>;
-  /** Refuses an existing leaf with PATH_EXISTS, recursive or not. */
   mkdirSessionPath(
     accountId: string,
     sessionId: string,
     input: { path: string; recursive?: boolean },
     options?: { key?: string; wake?: boolean },
   ): Promise<CloudSessionPathMutationResult>;
-  /** `expectedMtimeMs` makes it conditional: a changed entry is FILE_CONFLICT. */
   deleteSessionPath(
     accountId: string,
     sessionId: string,
@@ -1485,7 +1097,6 @@ export interface CoreFacade {
     },
     options?: { key?: string; wake?: boolean },
   ): Promise<CloudSessionPathMutationResult>;
-  /** `expectedSourceMtimeMs` makes it conditional, as for delete. */
   renameSessionPath(
     accountId: string,
     sessionId: string,
@@ -1508,10 +1119,6 @@ export interface CoreFacade {
     input: CloudSessionTerminalKeepaliveRequest,
     options?: { key?: string },
   ): Promise<CloudSessionTerminalKeepaliveResult>;
-  /**
-   * Durable sandbox terminals (REG-3104). Only create wakes, and only with
-   * `wake`; the session owns its terminals, so another session's are absent.
-   */
   createSessionTerminal(
     accountId: string,
     sessionId: string,
@@ -1534,14 +1141,12 @@ export interface CoreFacade {
     terminalId: string,
     options?: { key?: string },
   ): Promise<CoreSessionTerminal>;
-  /** A fresh attach credential for one terminal; it carries a secret token. */
   attachSessionTerminal(
     accountId: string,
     sessionId: string,
     terminalId: string,
     options?: { key?: string; wake?: boolean },
   ): Promise<CoreSessionTerminalAttach>;
-  /** Kills the shell; answers the exited terminal. */
   killSessionTerminal(
     accountId: string,
     sessionId: string,
@@ -1554,110 +1159,65 @@ export interface CoreFacade {
     input: PostMessageInput,
     options?: CoreMessagePostOptions,
   ): Promise<PostMessageResult>;
-  /**
-   * Stop the session's in-flight turn. Core answers 409 AGENT_SESSION_BUSY when
-   * it cannot take the session terminal, which rides out as a `CoreApiError`
-   * like every other non-2xx — Stop must fail loudly on a paid surface rather
-   * than report a success the turn did not honour.
-   */
   cancelAgentSession(
     accountId: string,
     sessionId: string,
     options?: CoreRequestOptions,
   ): Promise<CloudCoreSessionCancellation>;
-  /**
-   * Interrupt one turn. Core records `reason` on the turn's interrupt signal:
-   * `user` (the default) for the user's Stop, `agent` for a stop another
-   * chat's agent requested (CAN-6306).
-   */
   interruptAgentSessionTurn(
     accountId: string,
     sessionId: string,
     turnId: string,
     reason?: CoreTurnInterruptReason,
   ): Promise<AgentTurnInterruptResult>;
-  /**
-   * Which task stop routes Core offers for the session (REG-3079), from the
-   * session detail read Core annotates for `agent_tasks` callers.
-   */
   getAgentTaskControls(
     accountId: string,
     sessionId: string,
   ): Promise<CoreAgentTaskControls>;
-  /**
-   * Keeps a session's background work running past its no-user-activity cap
-   * (REG-3081, B1) and answers with the new report. 404 (unknown session or
-   * background tasks off) and 409 `BACKGROUND_WORK_NOT_EXTENDABLE` ride out
-   * as `CoreApiError`.
-   */
   extendBackgroundWork(
     accountId: string,
     sessionId: string,
   ): Promise<CloudBackgroundWork>;
-  /**
-   * Records a user stop of one task. `stopped` means Core will deliver it;
-   * the task itself settles later through `task.upsert`. 404 for an unknown
-   * task and 409 `AGENT_TASK_NOT_STOPPABLE` ride out as `CoreApiError`.
-   */
   stopAgentTask(
     accountId: string,
     sessionId: string,
     taskId: string,
   ): Promise<CoreAgentTaskStopReceipt>;
-  /** Stops every live background task Core's own registry holds. */
   stopAllAgentTasks(
     accountId: string,
     sessionId: string,
   ): Promise<CoreAgentTaskStopAllReceipt>;
-  /**
-   * Managed delegation (CAN-6293, contract 04 section 4). `parentSessionId`
-   * is the caller's own session. Create holds the child until `activate`;
-   * `clientKey` is the Canopy child row's externalId and Core's idempotency
-   * key. Core's error codes ride out as `CoreApiError.code`.
-   */
   createAgentDelegation(
     accountId: string,
     parentSessionId: string,
     input: CoreDelegationCreateRequest & { readonly clientKey: string },
   ): Promise<CoreDelegationSnapshot>;
-  /** Looks a child up by `clientKey` without ever creating one. */
   lookupAgentDelegation(
     accountId: string,
     parentSessionId: string,
     clientKey: string,
   ): Promise<CoreDelegationLookup>;
-  /** One delegation in the caller's subtree. */
   getAgentDelegation(
     accountId: string,
     parentSessionId: string,
     delegationId: string,
   ): Promise<CoreDelegationSnapshot>;
-  /** Releases the held first run; idempotent once active. */
   activateAgentDelegation(
     accountId: string,
     parentSessionId: string,
     delegationId: string,
     clientKey: string,
   ): Promise<CoreDelegationSnapshot>;
-  /**
-   * Tombstones `clientKey` and closes a held child. 409
-   * `DELEGATION_ALREADY_ACTIVE` when Core activated it first.
-   */
   closeAgentDelegation(
     accountId: string,
     parentSessionId: string,
     clientKey: string,
   ): Promise<CoreDelegationClose>;
-  /** The caller's subtree at every depth, newest first (4.6). */
   listAgentDelegations(
     accountId: string,
     parentSessionId: string,
     query: CoreDelegationListQuery,
   ): Promise<CoreDelegationList>;
-  /**
-   * A follow-up (4.7), or a steer that interrupts the running child turn
-   * and runs next (4.8). One run per `clientRequestId`.
-   */
   messageAgentDelegation(
     accountId: string,
     parentSessionId: string,
@@ -1665,93 +1225,55 @@ export interface CoreFacade {
     kind: 'follow_up' | 'steer',
     input: CoreDelegationMessageRequest,
   ): Promise<CoreDelegationMessageReceipt>;
-  /** Interrupts the child's running turn; the child stays retained (4.8). */
   interruptAgentDelegation(
     accountId: string,
     parentSessionId: string,
     delegationId: string,
   ): Promise<CoreDelegationSnapshot>;
-  /** Records a stop and cancels the child session (4.9). */
   stopAgentDelegation(
     accountId: string,
     parentSessionId: string,
     delegationId: string,
     reason: 'parent' | 'user',
   ): Promise<CoreDelegationStop>;
-  /**
-   * One page of a settled result (4.11). 404 `DELEGATION_RESULT_NOT_FOUND`
-   * when it names none, with the current run in the error metadata.
-   */
   readAgentDelegationResult(
     accountId: string,
     parentSessionId: string,
     delegationId: string,
     query: CoreDelegationResultQuery,
   ): Promise<CoreDelegationResultPage>;
-  /** A child's request for steering from its parent (4.12), as the child. */
   requestAgentDelegationSteering(
     accountId: string,
     childSessionId: string,
     input: { readonly clientRequestId: string; readonly message: string },
   ): Promise<CoreDelegationSteeringReceipt>;
-  /**
-   * Lets Core start wake turns again after it paused them (REG-3078 B8).
-   * Idempotent; an unknown session rides out as a 404 `CoreApiError`.
-   */
   resumeAgentSessionWakes(accountId: string, sessionId: string): Promise<void>;
-  /**
-   * The session's questions and tool approvals (REG-3105), newest first;
-   * `status` narrows the list (Core's `?status=`).
-   */
   listAgentSessionInteractions(
     accountId: string,
     sessionId: string,
     status?: CoreAgentSessionInteraction['status'],
   ): Promise<CoreAgentSessionInteraction[]>;
-  /**
-   * Answers one interaction. Core settles only a `PENDING` one; a late or
-   * duplicate answer rides out as a 409 `INTERACTION_ALREADY_RESOLVED`
-   * `CoreApiError`, a malformed one as 400.
-   */
   respondToAgentSessionInteraction(
     accountId: string,
     sessionId: string,
     interactionId: string,
     payload: Record<string, unknown>,
   ): Promise<void>;
-  /**
-   * Answers a `SECRET_REQUEST` interaction with the person's values or a
-   * decline. The body holds values: it is never logged, retried by the
-   * transport or put in an error. Core replays a retry with the same
-   * `submissionId`; any other answer to a settled request is a 409
-   * `INTERACTION_ALREADY_RESOLVED`, and a refused value a 422
-   * `SECRET_REQUEST_INVALID` whose metadata names the field and reason.
-   */
   submitAgentSessionSecrets(
     accountId: string,
     sessionId: string,
     interactionId: string,
     submission: CoreSecretSubmission,
   ): Promise<CoreSecretSubmitResult>;
-  /** The session's usable secrets, metadata only. */
   listAgentSessionSecrets(
     accountId: string,
     sessionId: string,
   ): Promise<CoreSessionSecret[]>;
-  /** Revokes one secret; a name never held is a 404 `SECRET_NOT_FOUND`. */
   revokeAgentSessionSecret(
     accountId: string,
     sessionId: string,
     name: string,
   ): Promise<void>;
-  /**
-   * Sampled git state of the session's worktree sandbox
-   * (`GET .../git/status`); `repoId` omitted samples every mount. A read holds
-   * a READONLY lease, so it never blocks a turn. A sleeping sandbox is
-   * `409 SANDBOX_NOT_READY` unless `wake` is true (billable); a sandbox that is
-   * not a worktree is `409 GIT_SANDBOX_UNSUPPORTED`. `archiveFenceId`, sent
-   * only when given, is the archive fence owner's credential.
-   */
   getSessionGitStatus(
     accountId: string,
     sessionId: string,
@@ -1763,7 +1285,6 @@ export interface CoreFacade {
     },
     options?: CoreRequestOptions,
   ): Promise<CoreGitStatus>;
-  /** Uncommitted changes of one repository (`GET .../git/changes`). */
   getSessionGitChanges(
     accountId: string,
     sessionId: string,
@@ -1774,12 +1295,6 @@ export interface CoreFacade {
       scope: 'uncommitted';
     },
   ): Promise<CoreGitChanges>;
-  /**
-   * Changed files of one repository for any `scope`, with the sample's
-   * generation, base and merge base (`GET .../git/changes`). `base` is the
-   * branch committed and combined ranges resolve against; Core ignores it for
-   * `uncommitted`. Never wakes: the browser read paths have no wake consent.
-   */
   getSessionGitChangeSet(
     accountId: string,
     sessionId: string,
@@ -1792,7 +1307,6 @@ export interface CoreFacade {
     },
     options?: CoreRequestOptions,
   ): Promise<CoreGitChangeSet>;
-  /** One path's patch in one repository (`GET .../git/diff`); never wakes. */
   getSessionGitDiff(
     accountId: string,
     sessionId: string,
@@ -1806,16 +1320,6 @@ export interface CoreFacade {
     },
     options?: CoreRequestOptions,
   ): Promise<CoreGitDiff>;
-  /**
-   * Publish a checkpoint of the worktree (`POST .../git/checkpoint`). Every git
-   * mutation requires `idempotencyKey` (sent as the `idempotency-key` header),
-   * answers 200 with an operation receipt that may still be running, and puts
-   * `repoId` in the body, never the query. The response ending is not evidence
-   * of failure: poll `getSessionGitOperation`. Busy answers are 409s
-   * (`SANDBOX_LEASE_CONFLICT` carries `metadata.retryAfterMs`,
-   * `SANDBOX_COMMAND_TERMINATION_PENDING`, `SANDBOX_GITHUB_AUTH_CONFLICT`); the
-   * network gate is `503 SANDBOX_GIT_NETWORK_OPERATIONS_DISABLED`.
-   */
   postSessionGitCheckpoint(
     accountId: string,
     sessionId: string,
@@ -1823,7 +1327,6 @@ export interface CoreFacade {
     body: CoreGitCheckpointRequest,
     query: CoreGitMutationQuery,
   ): Promise<CoreGitOperation>;
-  /** Restore a source sandbox's checkpoint into a clean destination checkout. */
   postSessionGitRestoreCheckpoint(
     accountId: string,
     sessionId: string,
@@ -1831,7 +1334,6 @@ export interface CoreFacade {
     body: CoreGitRestoreCheckpointRequest,
     query: CoreGitMutationQuery,
   ): Promise<CoreGitOperation>;
-  /** Rename the worktree's branch locally (`POST .../git/branch`). */
   postSessionGitBranchRename(
     accountId: string,
     sessionId: string,
@@ -1839,7 +1341,6 @@ export interface CoreFacade {
     body: CoreGitBranchRenameRequest,
     query: CoreGitMutationQuery,
   ): Promise<CoreGitOperation>;
-  /** Fetch origin refs (`POST .../git/fetch`) without moving HEAD or files. */
   postSessionGitFetch(
     accountId: string,
     sessionId: string,
@@ -1847,7 +1348,6 @@ export interface CoreFacade {
     body: CoreGitFetchRequest,
     query: CoreGitMutationQuery,
   ): Promise<CoreGitOperation>;
-  /** Commit the worktree's changes as `author` (`POST .../git/commit`). */
   postSessionGitCommit(
     accountId: string,
     sessionId: string,
@@ -1855,7 +1355,6 @@ export interface CoreFacade {
     body: CoreGitCommitRequest,
     query: CoreGitMutationQuery,
   ): Promise<CoreGitOperation>;
-  /** Push the pinned head to its branch (`POST .../git/push`), never forced. */
   postSessionGitPush(
     accountId: string,
     sessionId: string,
@@ -1863,7 +1362,6 @@ export interface CoreFacade {
     body: CoreGitPinnedHeadRequest,
     query: CoreGitMutationQuery,
   ): Promise<CoreGitOperation>;
-  /** Fast-forward the branch from its upstream (`POST .../git/pull`). */
   postSessionGitPull(
     accountId: string,
     sessionId: string,
@@ -1871,7 +1369,6 @@ export interface CoreFacade {
     body: CoreGitPinnedHeadRequest,
     query: CoreGitMutationQuery,
   ): Promise<CoreGitOperation>;
-  /** Poll one git operation (`GET .../git/operations/{id}`); never wakes. */
   getSessionGitOperation(
     accountId: string,
     sessionId: string,
@@ -1884,56 +1381,35 @@ export interface CoreFacade {
     opts?: {
       limit?: number;
       direction?: 'forward' | 'backward';
-      /** Forward only: messages with a sequence greater than this. */
       after?: number;
       signal?: AbortSignal;
     },
   ): Promise<readonly CloudCoreMessage[]>;
-  /**
-   * One page of the session's durable CLIENT event log, oldest first.
-   *
-   * The reload evidence for tools: core persists `tool.call`/`tool.result` as
-   * durable rows with their own `occurredAt`, and this is the only endpoint
-   * that hands them back with that timestamp intact. `listMessages` cannot —
-   * core writes no TOOL message rows, and an assistant message's `content` is
-   * plain text.
-   *
-   * Returns the PAGE, not just its rows: a caller walking the log needs core's
-   * own row count and last cursor, which readable rows alone cannot supply.
-   */
   listSessionEvents(
     accountId: string,
     sessionId: string,
     opts?: { after?: string; limit?: number; agentTasks?: boolean },
   ): Promise<CloudCoreSessionEventPage>;
-  /**
-   * Per-session task counts (REG-3089), unparsed. Only a Core that reads the
-   * filters answers with `agentTaskSummariesV2`.
-   */
   listAgentTaskSummaries(
     accountId: string,
     query: CoreAgentTaskSummariesQuery,
   ): Promise<unknown>;
-  /** One page of a session's tasks with REG-3089 cursors, unparsed. */
   listAgentSessionTasks(
     accountId: string,
     sessionId: string,
     query: CoreAgentTaskListQuery,
   ): Promise<unknown>;
-  /** One backward page of a task's transcript (REG-3089), unparsed. */
   getAgentTaskTranscriptBackward(
     accountId: string,
     sessionId: string,
     taskId: string,
     query: CoreAgentTaskTranscriptBackwardQuery,
   ): Promise<unknown>;
-  /** Atomic terminal tail used only to retire effectively archived chats. */
   getTerminalTranscriptTail(
     accountId: string,
     sessionId: string,
     options?: CoreRequestOptions,
   ): Promise<CloudCoreTerminalTranscriptTail>;
-  /** Raw SSE response for byte-proxying; caller owns the abort signal. */
   streamEvents(
     accountId: string,
     sessionId: string,
@@ -1947,11 +1423,9 @@ export interface CoreFacade {
   listModelDefinitions(opts?: {
     signal?: AbortSignal;
   }): Promise<readonly CoreModelDefinition[]>;
-  /** Global definitions plus the account's own, uncached (CAN-5811). */
   listAccountModelDefinitions(
     accountId: string,
   ): Promise<readonly CoreModelDefinition[]>;
-  /** Keep an account-scoped definition in step with its source (CAN-5811). */
   updateAccountModelDefinition(
     accountId: string,
     definitionId: string,
@@ -1963,7 +1437,6 @@ export interface CoreFacade {
       readonly thinkingEffortLevels: readonly string[];
     },
   ): Promise<void>;
-  /** An account-scoped definition; Core refuses a duplicate `gatewayId` with 409. */
   createAccountModelDefinition(
     accountId: string,
     input: {
@@ -1979,25 +1452,6 @@ export interface CoreFacade {
     agentDefinitionId: string,
     opts?: { signal?: AbortSignal },
   ): Promise<CoreAgentDefinition>;
-  /**
-   * Ask Core to adopt a GitHub App installation for a context account.
-   *
-   * `accountId` is the Core context account (`CloudAccount.coreContextAccountId`).
-   * `installationId` is GitHub's decimal installation id and stays a string end
-   * to end. `githubAccountId` is the id of the account that OWNS the
-   * installation (what GitHub reported for it), never the connecting user's id:
-   * Core re-fetches the installation with its own App JWT and rejects a
-   * mismatch. No user OAuth credential is sent; the call carries only the
-   * internal service authorization every facade call has.
-   *
-   * Adoption is idempotent discovery metadata (it records the installation and
-   * links a project source) and grants no repository write access. Failures
-   * surface as `CoreApiError` with Core's own status and code
-   * (`GITHUB_APP_NOT_CONFIGURED`, `GITHUB_INSTALLATION_NOT_FOUND`,
-   * `GITHUB_INSTALLATION_NOT_ACTIVE`, `GITHUB_INSTALLATION_APP_MISMATCH`,
-   * `GITHUB_INSTALLATION_ACCOUNT_MISMATCH`, ...). With no `signal`, the default
-   * Core deadline applies; a caller-owned `signal` owns the lifetime instead.
-   */
   adoptGithubAppInstallation(
     accountId: string,
     installationId: string,
@@ -2008,33 +1462,11 @@ export interface CoreFacade {
     created: boolean;
     repositoryCount: number;
   }>;
-  /**
-   * The repositories a GitHub project source's installation lets Core create
-   * projects from (`GET .../project-sources/{source}/github/repositories`).
-   * A bare, unpaged array of ACTIVE repositories. Without `refresh` Core serves
-   * its cache (re-syncing on its own when older than five minutes);
-   * `refresh: true` forces a GitHub re-fetch and `refresh: false` is sent
-   * verbatim. Match on `githubRepositoryId`; `externalId` is Core's own UUID,
-   * the only id `createProjectFromRepository` accepts. A source without an
-   * ACTIVE installation answers `409 GITHUB_INSTALLATION_NOT_ACTIVE`.
-   */
   listProjectSourceGithubRepositories(
     accountId: string,
     sourceId: string,
     options?: CoreRequestOptions & { readonly refresh?: boolean },
   ): Promise<readonly CloudCoreProjectSourceRepository[]>;
-  /**
-   * Create (or re-read) the Core project for one listed repository
-   * (`POST .../project-sources/{source}/github/repositories/{id}/projects`).
-   * `repositoryExternalId` is `CloudCoreProjectSourceRepository.externalId`,
-   * never GitHub's numeric id (refused locally with a `TypeError`: Core would
-   * answer it with a misleading `409 GITHUB_REPOSITORY_NOT_ACCESSIBLE`).
-   *
-   * Idempotent on source plus the repository's CURRENT `fullName`, not on the
-   * GitHub id: a 201 (created) and a 200 (existing) return the same bare project
-   * and are not told apart, and `name` is ignored by the 200. After a rename the
-   * key can change, so the caller verifies `githubRepositoryId` on the result.
-   */
   createProjectFromRepository(
     accountId: string,
     sourceId: string,
@@ -2044,7 +1476,6 @@ export interface CoreFacade {
   ): Promise<CloudCoreProject>;
 }
 
-/** Canonical Core byte locator for one attachment owned by a session. */
 export function coreSessionAttachmentContentSource(
   baseUrl: string,
   accountId: string,
@@ -2054,13 +1485,6 @@ export function coreSessionAttachmentContentSource(
   return `${baseUrl}${sessionsPath(accountId)}/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentId)}/content`;
 }
 
-/**
- * Core's validated attachment row as the rest of the app consumes it: the wire
- * fields plus the absolute byte locator every attachment ref is checked
- * against (`parseAttachmentRef` in `cloud-chat-attachments`). Shared by the
- * upload and list paths so the two can never mint different `source` values
- * for the same attachment.
- */
 function toCoreAttachmentRef(
   baseUrl: string,
   accountId: string,
@@ -2101,15 +1525,11 @@ async function toApiError(response: Response): Promise<CoreApiError> {
     const detail = shaped.message ?? shaped.error;
     if (typeof detail === 'string') {
       message = `${message}: ${detail}`;
-      // Core often carries the machine code in `message` when `code` is absent
-      // (e.g. "BILLING_PROFILE_REQUIRED").
       if (!code && /^[A-Z0-9_]+$/.test(detail)) code = detail;
     } else if (Array.isArray(detail)) {
       message = `${message}: ${detail.join('; ')}`;
     }
-  } catch {
-    // Non-JSON body (Kong error page etc.) — keep the generic message.
-  }
+  } catch {}
   return new CoreApiError(response.status, message, code, body);
 }
 
@@ -2117,7 +1537,6 @@ function accountPath(accountId: string): string {
   return `/context-accounts/${encodeURIComponent(accountId)}`;
 }
 
-/** `…/sandboxes/{id}/membership-operations[/{operationId}]`. */
 function membershipPath(
   accountId: string,
   sandboxId: string,
@@ -2133,7 +1552,6 @@ function sessionsPath(accountId: string): string {
   return `${accountPath(accountId)}/agent-sessions`;
 }
 
-/** Managed delegations under the caller's own session (CAN-6293). */
 function sessionDelegationsPath(accountId: string, sessionId: string): string {
   return `${sessionsPath(accountId)}/${encodeURIComponent(sessionId)}/delegations`;
 }
@@ -2142,16 +1560,10 @@ function sessionTerminalPath(accountId: string, sessionId: string): string {
   return `${sessionsPath(accountId)}/${encodeURIComponent(sessionId)}/terminal`;
 }
 
-/** The durable terminals (REG-3104), beside the legacy `terminal` mint. */
 function sessionTerminalsPath(accountId: string, sessionId: string): string {
   return `${sessionsPath(accountId)}/${encodeURIComponent(sessionId)}/terminals`;
 }
 
-/**
- * One durable terminal. The id must be Core's own form: any other (`..`
- * survives encodeURIComponent and fetch would resolve it to the session
- * itself) names no terminal, so no request is sent.
- */
 function durableTerminalPath(
   accountId: string,
   sessionId: string,
@@ -2186,11 +1598,6 @@ function sessionGitPath(
   return `${sessionsPath(accountId)}/${encodeURIComponent(sessionId)}/git/${route}`;
 }
 
-/**
- * One override as Core reads it. Rebuilt per variant rather than forwarded:
- * Core rejects unknown body fields, and `existingBranch` beside `baseSha` is a
- * refusal, so nothing but the variant's own keys is ever sent.
- */
 function checkoutOverrideBody(override: CoreProjectCheckoutOverride): object {
   const path =
     override.subdirectoryName === undefined
@@ -2225,17 +1632,10 @@ function withQuery(
 export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
   const resolved = config ?? getAgenticCoreConfig();
   const { baseUrl, authToken } = resolved;
-  // A direct origin (`AGENTIC_CORE_DIRECT_ORIGINS`, CAN-7958: the in-cluster
-  // Service in both hosted environments) bypasses Kong, so the Kong key is
-  // not sent there. Unset means every origin goes through Kong.
   const sendsKongAuthorization = !isAgenticCoreDirectOrigin(
     new URL(baseUrl).origin,
   );
 
-  // Per-facade TTL caches for the global definition GETs. Facade-scoped rather
-  // than module-scoped so every `createCoreFacade` (tests build isolated ones)
-  // starts cold, while the production singleton (`getCoreFacade`) shares one
-  // cache across requests — which is the point.
   let modelDefinitionsCache:
     | GlobalDefinitionCacheSlot<readonly CoreModelDefinition[]>
     | undefined;
@@ -2252,11 +1652,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
     'user-agent': 'canopy-web-cloud-poc',
   });
 
-  /**
-   * Transport failures eligible for retry on explicitly read-only calls.
-   * Socket errors and resets do not prove Core never received the request.
-   * HTTP responses, JSON parse failures, and aborts are not retried.
-   */
   const RETRYABLE_CONNECT_CODES = new Set([
     'UND_ERR_CONNECT_TIMEOUT',
     'UND_ERR_SOCKET',
@@ -2275,7 +1670,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
     );
   }
 
-  /** One transport retry only when the caller opts in a no-wake file read. */
   async function fetchWithConnectRetry(
     url: string,
     init: RequestInit,
@@ -2309,9 +1703,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
     },
   ): Promise<T> {
     const headers = { ...baseHeaders(), ...options?.headers };
-    // Every signal-less call gets a deadline: the explicit per-call timeouts
-    // (sandbox provisioning, blob sync) still win, and a caller-owned signal
-    // still owns the lifetime outright, but nothing can hang forever anymore.
     const timeoutMs = options?.timeoutMs ?? CORE_FETCH_DEFAULT_TIMEOUT_MS;
     const controller =
       options?.signal === undefined ? new AbortController() : null;
@@ -2343,16 +1734,10 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
         options?.retryReadOnly === true,
       );
       if (!response.ok) throw await toApiError(response);
-      // Annotated at the declaration rather than cast: the facade trusts Core's
-      // documented DTOs (shapes verified against live staging responses in
-      // types.ts), and the repo forbids `as` to force a type.
       try {
         const parsed: T = await response.json();
         return parsed;
       } catch (error) {
-        // Decoder errors can quote credential-bearing response fragments and
-        // can originate in a different realm. Sanitize at the decode boundary,
-        // with no raw cause/metadata, only for callers that opt in.
         if (options?.jsonContractLabel !== undefined) {
           if (controller?.signal.aborted) throw controller.signal.reason;
           throw new CoreApiError(
@@ -2424,13 +1809,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
     }
   }
 
-  /**
-   * One session git mutation. The key rides in the header (Core requires it
-   * nonblank), `repoId` stays in the body, and `key=cloud` is fixed: the
-   * session's sandbox is always bound under the cloud key. Core waits up to
-   * `waitMs` and answers 200 with whatever receipt it has, so the result may
-   * still be running.
-   */
   async function postSessionGitMutation(
     accountId: string,
     sessionId: string,
@@ -2488,25 +1866,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
     );
   }
 
-  /**
-   * Post a session message. The caller asks for each context item's
-   * `placement` and for the message `sender`; this post alone decides what
-   * Core receives. `placement` goes only to a Core that advertises
-   * `context-item-placement`, and an `instructionOnly` item is left out
-   * rather than fenced as context anywhere else; `sender` goes only to a
-   * Core that advertises `message-sender`.
-   *
-   * A Core mid-deploy may refuse `placement` or `sender` with a 400 naming
-   * it; that request was never accepted, so it is sent once more without
-   * either. Core fingerprints both fields, so a retry whose request id Core
-   * already holds with another payload (an earlier attempt saw other
-   * capabilities, or fell back) posts the other variants of the same request
-   * in `messageFieldVariants` order, at most three more posts, and returns
-   * the first answer that is neither a conflict nor a refused field; a
-   * resend without either field that conflicts goes on the same way. Only
-   * the variant Core accepted can match, so this replays the accepted turn
-   * and can never add one; when none matches, the first conflict is thrown.
-   */
   async function postSessionMessage(
     accountId: string,
     sessionId: string,
@@ -2520,7 +1879,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
         `${sessionsPath(accountId)}/${encodeURIComponent(sessionId)}/messages`,
         {
           body: messageBodyFor(body, variant),
-          // Core records the poster's capabilities with each accepted message.
           ...(options?.secretRequests === true
             ? { headers: SECRET_REQUESTS_ANNOUNCED }
             : {}),
@@ -2554,8 +1912,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
         !same(bare, first) &&
         rejectsNewerMessageField(error)
       ) {
-        // The refused request was never accepted: the bare one goes next,
-        // and the rest only if Core already holds the request id.
         recovery = [bare, ...variants];
       } else {
         throw error;
@@ -2631,7 +1987,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
 
   return {
     async createContextAccount(input) {
-      // Core's context_account DTO exposes the externalId as `id`.
       const account = await coreFetch<{ id: string }>(
         'POST',
         '/context-accounts',
@@ -2712,9 +2067,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
       attachmentId,
       signal,
     ) {
-      // Deliberately not `coreFetch`: the attachment bytes are proxied through
-      // to the browser as a stream rather than parsed as JSON, exactly like
-      // `downloadSessionFile`.
       const response = await fetch(
         `${baseUrl}${sessionAttachmentsPath(accountId, sessionId)}/${encodeURIComponent(attachmentId)}/content`,
         {
@@ -3079,8 +2431,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
     },
 
     async createBillingProfile(accountId, input) {
-      // NEW mode: Core creates the Vercel project itself and derives the AI
-      // gateway credentials from it — no raw key on our side.
       const profile = await coreFetch<{ id: string }>(
         'POST',
         `/context-accounts/${encodeURIComponent(accountId)}/billing-profiles`,
@@ -3114,9 +2464,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
     },
 
     async createSandboxTemplate(accountId, input, options) {
-      // THE cloud sandbox spec, in one place: every workspace sandbox is cut
-      // from this template, so the runtime/size/lifetime that used to be
-      // repeated in each session's inline definition is stated once here.
       const body = await coreFetch<unknown>(
         'POST',
         `${accountPath(accountId)}/sandbox-templates`,
@@ -3157,8 +2504,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
         'POST',
         `${accountPath(accountId)}/sandbox-templates/${encodeURIComponent(templateId)}/projects`,
         {
-          // Rebuilt rather than forwarded: Core rejects unknown body fields,
-          // and a checkout/enabled override is not this call's to send.
           body: {
             contextAccountProjectId: input.contextAccountProjectId,
             subdirectoryName: input.subdirectoryName,
@@ -3222,12 +2567,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
     },
 
     async createSandbox(accountId, input, options) {
-      // DEFERRED by default: the sandbox row (and its id) exist the moment
-      // this returns, but nothing is materialized — and so nothing is billed —
-      // until the session's first message makes Core `ensure` it. A workspace
-      // whose chats are opened and never used therefore costs nothing. Callers
-      // who WANT the VM standing before that first message (the eager mint at
-      // workspace creation, REG-2884) opt into IMMEDIATE explicitly.
       const body = await coreFetch<unknown>(
         'POST',
         `${accountPath(accountId)}/sandboxes`,
@@ -3239,11 +2578,7 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
             ...(input.workspaceRuntime === undefined
               ? {}
               : { workspaceRuntime: input.workspaceRuntime }),
-            // Core rejects unknown body fields, so the key is only present
-            // when the caller actually declares ports.
             ...(input.ports === undefined ? {} : { ports: [...input.ports] }),
-            // Same rule for the worktree fields, and appended last so a create
-            // that states neither serializes byte-for-byte as it always has.
             ...(input.projectCheckoutOverrides === undefined
               ? {}
               : {
@@ -3401,7 +2736,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
     },
 
     async releaseSandboxArchiveFence(accountId, sandboxId, fenceId) {
-      // 204 has no body for `coreFetch` to decode.
       const response = await fetch(
         `${baseUrl}${accountPath(accountId)}/sandboxes/${encodeURIComponent(sandboxId)}/archive-fence/${encodeURIComponent(fenceId)}`,
         {
@@ -3529,22 +2863,10 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
     },
 
     async startAgentSession(accountId, input, idempotencyKey) {
-      // No approval policy/callback is sent: the runner drops the AI-SDK
-      // `needsApproval` hooks on bash/write, so approval-gated mutations run
-      // unconfirmed. Adjudicated for agentic-core#219 — the Coding Agent ships
-      // the same toolset and the sandbox is the containment boundary — and
-      // tracked as REG-2789; the client-side approval route joins it when
-      // that lands.
       const body: Record<string, unknown> = {
         agentDefinitionId: input.agentDefinitionId,
         contextAccountBillingProfileId: input.contextAccountBillingProfileId,
         mode: 'INTERACTIVE',
-        // Always an ATTACH. The workspace owns its sandbox and binds it before
-        // the first chat's session is created, so there is no longer an inline
-        // branch: a session that provisioned its own sandbox would be a chat on
-        // a filesystem none of its siblings can see. REG-2793 requires every
-        // session sharing a sandbox to opt into shared access, hence
-        // `accessMode`.
         sandboxDefinitions: [
           {
             key: CLOUD_SANDBOX_KEY,
@@ -3566,9 +2888,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
         body.billingAccountExternalId = input.billingAccountExternalId;
       }
       if (input.title !== undefined) body.title = input.title;
-      // Session-only by Core contract. Keep this out of `applyCoreTurnConfig`,
-      // which is shared with `postMessage` and must never put start-only fields
-      // onto message bodies.
       if (input.customInstructions !== undefined) {
         body.customInstructions = input.customInstructions;
       }
@@ -3628,7 +2947,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
       const body = await coreFetch<unknown>(
         'POST',
         `${sessionFilesPath(accountId, sessionId)}/search`,
-        // No transport retry: a continuation claims its cursor on arrival.
         { body: input },
       );
       return orThrow(
@@ -3817,9 +3135,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
     },
 
     async downloadSessionFile(accountId, sessionId, options, signal) {
-      // Deliberately not `coreFetch`: that helper parses JSON and would buffer
-      // a 100 MiB body. The download hop hands the caller the live response so
-      // the bytes stay a stream from the sandbox to the browser.
       const response = await fetchWithConnectRetry(
         `${baseUrl}${withQuery(`${sessionFilesPath(accountId, sessionId)}/download`, options)}`,
         {
@@ -4265,7 +3580,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
       interactionId,
       submission,
     ) {
-      // No transport retry: Core's own replay by submissionId is the retry.
       const body = await coreFetch<unknown>(
         'POST',
         `${sessionsPath(accountId)}/${encodeURIComponent(
@@ -4303,7 +3617,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
     },
 
     async revokeAgentSessionSecret(accountId, sessionId, name) {
-      // Core answers 204: no body for `coreFetch` to decode.
       const response = await fetch(
         `${baseUrl}${sessionsPath(accountId)}/${encodeURIComponent(
           sessionId,
@@ -4589,8 +3902,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
       }
       applyCoreTurnConfig(body, {
         modelDefinitionId: input.modelDefinitionId,
-        // The one place the name changes: the DTO calls the per-message
-        // override `thinkingLevel`, the Core body calls it `thinkingEffort`.
         thinkingEffort: input.thinkingLevel,
         fastMode: input.fastMode,
         capabilityBundle: input.capabilityBundle,
@@ -4648,9 +3959,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
         opts?.signal === undefined ? undefined : { signal: opts.signal },
       );
       const items = 'items' in result ? result.items : result;
-      // A message that cannot be read fails the whole call rather than being
-      // skipped: this list is what the billing sweep walks, and a dropped
-      // message is spend nobody ever bills or hears about again.
       return items.map((item) =>
         orThrow(parseCoreMessage(item), 'transcript message'),
       );
@@ -4666,9 +3974,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
         `${sessionsPath(accountId)}/${encodeURIComponent(sessionId)}/events${query}`,
         { headers: conversationCapabilityHeaders(opts?.agentTasks) },
       );
-      // Opposite call from `listMessages`: a tool event is display evidence,
-      // so one unreadable row is skipped inside the parser rather than blanking
-      // a whole transcript's tools. A malformed PAGE still throws.
       return orThrow(parseCoreSessionEvents(result), 'session events');
     },
 
@@ -4746,8 +4051,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
         ...conversationCapabilityHeaders(opts.agentTasks),
         accept: 'text/event-stream',
       };
-      // Forwarded as a HEADER so Core applies its own documented precedence
-      // (Last-Event-ID wins over `?after=`) and parses composite stream ids.
       if (opts.lastEventId) headers['last-event-id'] = opts.lastEventId;
       const response = await fetch(
         `${baseUrl}${sessionsPath(accountId)}/${encodeURIComponent(sessionId)}/events/stream${query}`,
@@ -4772,10 +4075,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
         );
         return orThrow(parseCoreModelDefinitions(result), 'model definitions');
       };
-      // A cancellation-scoped caller owns the lifetime of its Core request
-      // (the `core-model-definition-snapshot` rule): it must neither cancel a
-      // shared read nor adopt one that cannot honor its signal, so it bypasses
-      // the cache entirely.
       if (opts?.signal !== undefined) return load(opts.signal);
       return throughGlobalDefinitionCache(
         () => modelDefinitionsCache,
@@ -4814,7 +4113,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
       const raw = await coreFetch<unknown>(
         'POST',
         `${accountPath(accountId)}/github-app/installations/${encodeURIComponent(installationId)}/adopt`,
-        // Rebuilt rather than forwarded: only the owner id may reach Core.
         { body: { githubAccountId: body.githubAccountId }, signal },
       );
       const parsed = githubAppAdoptionSchema.safeParse(raw);
@@ -4856,10 +4154,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
       input,
       options,
     ) {
-      // The route key is Core's repository UUID. GitHub's numeric id is the
-      // other identifier a caller holds, and Core would answer it with a
-      // plausible-looking 409 GITHUB_REPOSITORY_NOT_ACCESSIBLE, so a caller bug
-      // is refused here before it can be mistaken for a lost grant.
       if (!z.uuid().safeParse(repositoryExternalId).success) {
         throw new TypeError(
           'createProjectFromRepository needs the Core repository UUID, not a GitHub repository id',
@@ -4869,8 +4163,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
         'POST',
         `${accountPath(accountId)}/project-sources/${encodeURIComponent(sourceId)}/github/repositories/${encodeURIComponent(repositoryExternalId)}/projects`,
         {
-          // Rebuilt rather than forwarded: Core stamps the identity into
-          // nonSensitiveConfig itself, and a caller-supplied config is not sent.
           body: { name: input.name },
           jsonContractLabel: 'project',
           ...(options?.signal === undefined ? {} : { signal: options.signal }),
@@ -4886,7 +4178,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
           `/global/agent-definitions/${encodeURIComponent(agentDefinitionId)}`,
           signal === undefined ? undefined : { signal },
         );
-      // Same rule as `listModelDefinitions`: a caller-owned signal opts out.
       if (opts?.signal !== undefined) return load(opts.signal);
       return throughGlobalDefinitionCache(
         () => agentDefinitionCache.get(agentDefinitionId),
@@ -4903,7 +4194,6 @@ export function createCoreFacade(config?: AgenticCoreConfig): CoreFacade {
 
 let singleton: CoreFacade | null = null;
 
-/** Module singleton reading env config on first use. */
 export function getCoreFacade(): CoreFacade {
   singleton ??= createCoreFacade();
   return singleton;

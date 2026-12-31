@@ -54,7 +54,6 @@ function projectPageOutput<T extends OrgProjectSummary | OrgProjectDetail>(
   };
 }
 
-/** Lists the member-visible or administrator-management project view. */
 export const orgProjectsList = defineTool<
   OrgProjectsListInput,
   OrgProjectsListOutput

@@ -1,29 +1,3 @@
-// ---------------------------------------------------------------------------
-// Moving a cloud run between runner incarnations (CAN-6619 part 4, plan
-// CP-19; the runner side is CAN-6376, CP-74).
-//
-// A runner's data root is lost with its sandbox, so a run that outlives its
-// incarnation (a rollover, a pause that released its sandbox, a host lost
-// after a checkpoint) moves with its handoff: its whole execution directory
-// and the agent sessions its steps recorded, as one archive.
-//
-// - Export: after the run is checkpointed (or paused), the web core reads
-//   the archive from the runner in chunks of at most 3 MiB
-//   (`worker.pipeline.execution.handoff.export`): the first call packs a
-//   snapshot, later calls continue it by its SHA-256 at their offset. A
-//   snapshot the runner dropped is read again from the start, once. The
-//   whole archive must match the digest and size the runner named.
-// - Store: the archive is stored unread as the run's checkpoint
-//   (`storeCloudRunCheckpoint`), through the incarnation's lease fence and
-//   the run's redaction guard.
-// - Import: on the next incarnation the newest checkpoint is read back and
-//   sent in order from offset 0 (`worker.pipeline.execution.handoff.import`);
-//   the runner restores the run once the last chunk's digest matches.
-//
-// Every call is keyed by the step and the offset, so a resend after a lost
-// answer joins the first.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import {
@@ -37,7 +11,6 @@ import {
 import { CloudRunnerCallError } from './cloud-runner-binding';
 import type { CloudRunnerClient } from './cloud-runner-client';
 
-/** What the handoff calls on a runner. */
 export interface CloudRunHandoffRunner {
   exportHandoff(
     params: WorkerPipelineExecutionHandoffExportParams,
@@ -47,7 +20,6 @@ export interface CloudRunHandoffRunner {
   ): Promise<unknown>;
 }
 
-/** The handoff calls over a relay client, keyed by their request ids. */
 export function cloudRunHandoffRunner(
   client: CloudRunnerClient,
 ): CloudRunHandoffRunner {
@@ -82,7 +54,6 @@ function snapshotGone(error: unknown): boolean {
   );
 }
 
-/** Reads one run's handoff archive from its runner. */
 export async function exportCloudRunHandoff(
   runner: CloudRunHandoffRunner,
   input: { readonly executionId: string; readonly requestKey: string },
@@ -140,7 +111,6 @@ async function exportOnce(
   return bytes;
 }
 
-/** Sends one run's stored handoff archive to its runner, in order. */
 export async function importCloudRunHandoff(
   runner: CloudRunHandoffRunner,
   input: {

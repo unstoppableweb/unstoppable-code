@@ -29,7 +29,6 @@ import {
 
 const COPY = BOT_CHECK_IN_SETTINGS_COPY;
 
-/** A Bot's check-in settings as the General tab shows them. */
 export interface BotCheckInSettingsValue {
   readonly checkIns: boolean;
   readonly activeHours: BotActiveHours | null;
@@ -37,17 +36,14 @@ export interface BotCheckInSettingsValue {
 }
 
 export interface BotCheckInSettingsProps {
-  /** The stored values; null while they are read or couldn't be read. */
   readonly value: BotCheckInSettingsValue | null;
   readonly saving: boolean;
-  /** Why the last save failed; the stored values are read again. */
   readonly failure: BotsWriteFailureReason | null;
   readonly loadFailed: boolean;
   readonly onRetry: () => void;
   readonly onCheckInsChange: (enabled: boolean) => void;
   readonly onActiveHoursChange: (hours: BotActiveHours | null) => void;
   readonly onSuggestionsChange: (perDay: BotSuggestionsPerDay) => void;
-  /** The host's locale for day names and times. */
   readonly locale?: string;
 }
 
@@ -67,13 +63,11 @@ const SUGGESTION_OPTIONS: readonly SettingsSelectOption<string>[] =
     testId: `bot-settings-suggestions-${String(choice.value)}`,
   }));
 
-/** Half-hour steps from midnight: `00:00` to `23:30`. */
 const CLOCK_TIMES: readonly string[] = Array.from({ length: 48 }, (_, step) => {
   const hours = Math.floor(step / 2);
   return `${String(hours).padStart(2, '0')}:${step % 2 === 0 ? '00' : '30'}`;
 });
 
-/** Monday first, as the days read. */
 const DAYS: readonly number[] = [1, 2, 3, 4, 5, 6, 0];
 
 function failureCopy(reason: BotsWriteFailureReason): string {
@@ -96,7 +90,6 @@ function ActiveHoursRow({
   readonly locale: string | undefined;
 }): JSX.Element {
   const id = useId();
-  // The trigger reads the hours as a sentence, as the row's summary.
   const modeOptions: readonly SettingsSelectOption<'any' | 'hours'>[] = [
     {
       value: 'any',
@@ -157,7 +150,6 @@ function ActiveHoursRow({
               summary={(): string => formatBotActiveDays(hours.days, locale)}
               onValuesChange={(values): void => {
                 const days = DAYS.filter((day) => values.includes(String(day)));
-                // At least one day; no days at all is Any time's opposite.
                 if (days.length > 0) onChange({ ...hours, days });
               }}
               disabled={disabled}
@@ -197,12 +189,6 @@ function ActiveHoursRow({
   );
 }
 
-/**
- * A Bot's Check-ins, Active hours and Suggestions on its settings General
- * tab, each with its one-line description. Each saves at once. Check-ins are off until the person
- * turns them on, here, on an item in the Work panel or from the chat's
- * card; the Bot can't turn them on.
- */
 export function BotCheckInSettings({
   value,
   saving,

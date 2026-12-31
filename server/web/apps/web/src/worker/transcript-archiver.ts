@@ -1,8 +1,6 @@
 import { safeErrorMeta } from '@canopy/backend-logging';
 import { loggerFor } from '@/lib/logger';
 import { isObjectStoreAvailable } from '@/lib/object-storage/config';
-// These imports must remain type-only: disabled runs must not construct Prisma
-// or load either archive service.
 import type { ObjectDeletionSweepResult } from '@/lib/gcp/object-deletion-sweeper';
 import type {
   ArchiveColdTranscriptBodiesResult,
@@ -49,11 +47,6 @@ interface TranscriptArchiverDependencies {
   gc(): Promise<ObjectDeletionSweepResult>;
 }
 
-/**
- * A message-free summary (`Name` or `Name:code`) for the run result's `error`
- * field, which is logged via `...result`: raw drain/GC error messages can echo
- * storage object paths, and these worker logs ship to Datadog.
- */
 function safeErrorSummary(error: unknown): string {
   const meta = safeErrorMeta(error);
   return meta.errorCode === undefined
@@ -145,9 +138,6 @@ export async function runTranscriptArchiver(
         stoppedForDeadline = true;
         break;
       }
-      // Branch on the archive result itself rather than re-deriving the mode:
-      // only the archive dependency is declared to return the wider result, so
-      // the per-session counters below are type-checked instead of asserted.
       const archiveResult =
         mode === 'rehydrate'
           ? null
@@ -186,9 +176,6 @@ export async function runTranscriptArchiver(
           archiveResult.failedSessions === archiveResult.sessions;
         if (allFailed) {
           consecutiveAllFailedBatches += 1;
-          // One bounded probe skips deterministic poison candidates so a
-          // single oldest failure cannot starve valid sessions behind it. A
-          // second zero-progress batch stops the run instead of livelocking.
           if (consecutiveAllFailedBatches === 1 && newlyExcluded > 0) {
             hasMore = true;
           }

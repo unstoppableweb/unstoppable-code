@@ -36,14 +36,6 @@ import {
 import { CoreAgentSharingPinnedPluginRefSchema } from '../agentSharing/operations';
 import { inherentOperationErrorSchema } from '../shared';
 
-/*
- * CAN-9910: shared automation cloud reads, writes and public links on the
- * core-daemon, the same shape as the shared workflow ops. Each op is one
- * signed cloud request under the daemon's cloud account; the organization
- * guard (resource context) and the lane pages stay in Electron main.
- */
-
-/** Given, like the write grant, only to the launching desktop's proven peer. */
 export const CORE_AUTOMATION_SHARED_READ_GRANT = {
   read: 'core.automation.shared.read',
 } as const;
@@ -59,7 +51,6 @@ const SHARED_AUTOMATION_ERROR_CODES = [
   'core.automation.shared.invalidRequest',
   'core.automation.shared.hostUnattached',
   'core.automation.shared.failed',
-  /** The daemon's cloud account is not `_meta.expectedCloudAccountId`. */
   'core.automation.shared.accountMismatch',
 ] as const;
 
@@ -71,18 +62,13 @@ export const CORE_AUTOMATION_SHARED_OPERATIONS = [
   'core.automation.shared.delete',
   'core.automation.shared.publishToPublic',
   'core.automation.shared.revokePublic',
-  // CAN-9910: the curated catalog, read under the same cloud account lease.
   'core.automation.curated.list',
   'core.automation.curated.get',
-  // CAN-10571: the curated Bot template catalog, read the same way.
   'core.automation.curated.botTemplates.list',
-  // CAN-9910: shared, curated, and public automation capability package readiness.
   'core.automation.shared.packageReadiness.get',
-  // CAN-9910 W623: the schedules a shared workflow save would affect.
   'core.automation.shared.saveImpact',
 ] as const;
 
-// One URL path segment: never a separator, `.` or `..`.
 const RemoteIdSchema = z
   .string()
   .min(1)
@@ -90,7 +76,6 @@ const RemoteIdSchema = z
   .regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/);
 const generation = z.number().int().nonnegative();
 const QueryTextSchema = z.string().max(512);
-// A validator the desktop's lane cache sends back (visible ASCII).
 const EtagSchema = z
   .string()
   .min(1)
@@ -102,7 +87,6 @@ export const AutomationSharedListParamsSchema = z.strictObject({
   cursor: z.string().min(1).max(4_096).optional(),
   q: QueryTextSchema.optional(),
   createdBy: z.enum(['me', 'anyone']).optional(),
-  // One resource lane: personal (`private`) or one organization.
   shareScope: z.enum(['private', 'organization']).optional(),
   organizationId: z.string().min(1).max(512).optional(),
   ifNoneMatch: EtagSchema.optional(),
@@ -123,11 +107,6 @@ export const AutomationSharedGetParamsSchema = z.strictObject({
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
 
-/**
- * CAN-9910 W623: the schedules a save of shared workflow `remoteId` would
- * affect, read from the daemon's committed automations and each linked
- * share under the daemon's cloud account (`pipelines:shared-update-impact`).
- */
 export const AutomationSharedSaveImpactParamsSchema = z.strictObject({
   ...RemoteIdActionFields,
   _meta: CanopyQueryRequestMetadataSchema.optional(),
@@ -135,12 +114,6 @@ export const AutomationSharedSaveImpactParamsSchema = z.strictObject({
 export type AutomationSharedSaveImpactParams = z.output<
   typeof AutomationSharedSaveImpactParamsSchema
 >;
-/**
- * `installed`: a schedule pinned to the shared workflow; `shared`: a schedule
- * shared from this device whose share runs it (or whose share could not be
- * read, which can't prove it unaffected). A schedule the selected workspace
- * context can't see is one `hidden-<kind>` row named `Another workflow`.
- */
 export const AutomationSharedSaveImpactResultSchema = z.strictObject({
   automations: z
     .array(
@@ -156,8 +129,6 @@ export type AutomationSharedSaveImpactResult = z.output<
   typeof AutomationSharedSaveImpactResultSchema
 >;
 
-// The portable document already has a versioned validator and byte budget.
-// Validate the exact JSON main reviewed, including any pinned plugin revisions.
 const AutomationJsonSchema = z
   .string()
   .max(MAX_SHARED_AUTOMATION_BYTES)
@@ -213,7 +184,6 @@ export const AutomationSharedDeleteParamsSchema =
 
 export const AutomationSharedPublishToPublicParamsSchema = z.strictObject({
   ...RemoteIdActionFields,
-  /** The reviewed content hash, sent as `If-Match`. */
   expectedContentHash: ContentHashSchema.optional(),
 });
 export type AutomationSharedPublishToPublicParams = z.output<
@@ -232,11 +202,6 @@ const ACTION_TYPES = [
   'worktree_pipeline',
 ] as const;
 
-/**
- * CAN-9910: the curated workflow catalog (`/api/v1/curated-automations`),
- * one signed read each. Electron main keeps the page cache, the credential
- * check and the content hash check; the daemon keeps no pages.
- */
 export const AutomationCuratedListParamsSchema = z.strictObject({
   limit: z.number().int().min(1).max(100).optional(),
   cursor: z.string().min(1).max(2_048).optional(),
@@ -322,8 +287,6 @@ export type AutomationSharedPackageReadinessGetResult = z.output<
 >;
 const CuratedNullableText = (max: number): z.ZodNullable<z.ZodString> =>
   z.string().max(max).nullable();
-// A catalog row's bounded metadata, as main's `isCuratedAutomationSummary`
-// reads it. Unknown keys are dropped: they never cross to the desktop.
 const curatedSummary = {
   key: CuratedKeySchema,
   name: z.string().min(1).max(200),
@@ -347,26 +310,17 @@ const curatedSummary = {
   createdAt: z.string().max(40),
   updatedAt: z.string().max(40),
 };
-// The checks the shape can't state (trimmed names, parseable dates) stay
-// main's own validator, so the daemon refuses exactly what main refused.
 export const AutomationCuratedSummarySchema = z
   .object(curatedSummary)
   .refine(isCuratedAutomationSummary);
-/** One catalog page; one invalid row refuses the page, as main did. */
 export const AutomationCuratedListResultSchema = z.object({
   version: z.literal(1),
   data: z.array(AutomationCuratedSummarySchema).max(100),
   nextCursor: z.string().max(2_048).nullable(),
 });
-/**
- * One entry with its document. The document crosses unchanged, because main
- * verifies its size and SHA-256 content hash over the exact bytes it reads.
- */
 export const AutomationCuratedDetailSchema = z
   .object({
     ...curatedSummary,
-    // Bounded as sent, not as normalized: main accepts no document larger
-    // than its content size, which is itself within this budget.
     automation: z
       .looseObject({})
       .refine(isSharedAutomationDocument)
@@ -374,20 +328,10 @@ export const AutomationCuratedDetailSchema = z
         (document) =>
           serializedByteLength(document) <= MAX_SHARED_AUTOMATION_BYTES,
       ),
-    // Structurally checked and projected as the shared pipeline detail reads
-    // it; its size is bounded by the daemon's response cap, since the hosted
-    // summary repeats affected steps per resource and has no smaller limit.
     package: PipelinePackageSummarySchema.optional(),
   })
   .refine(isCuratedAutomationDetail);
 
-/**
- * CAN-10571: the curated Bot template catalog
- * (`/api/v1/curated-bot-templates`), one signed read under the same lease
- * as the workflow catalog. Main keeps the page cache and checks each
- * entry's content and hash (CAN-10551 R11), dropping only an entry that
- * fails, so the content crosses as sent, bounded but not validated here.
- */
 export const AutomationCuratedBotTemplatesListParamsSchema = z.strictObject({
   limit: z.number().int().min(1).max(100).optional(),
   credentialGeneration: generation,
@@ -398,7 +342,6 @@ export type AutomationCuratedBotTemplatesListParams = z.output<
 >;
 const BotTemplateRowSchema = z.object({
   key: CuratedKeySchema,
-  // Twice the catalog's 8 KiB content cap: main refuses anything over it.
   content: z
     .looseObject({})
     .refine((content) => serializedByteLength(content) <= 16 * 1024),
@@ -416,9 +359,6 @@ export const AutomationCuratedBotTemplatesListResultSchema = z.object({
   nextCursor: z.string().max(2_048).nullable(),
 });
 
-// Project the hosted wire contract: unknown keys never cross to the desktop.
-// Kinds stay open text: web adds them without a desktop release, and the
-// direct client never validated them.
 const text = z.string();
 const nullableText = text.nullable();
 const PublicShareSchema = z.object({
@@ -457,21 +397,16 @@ const SummarySchema = z.object({
   savedFrom: z.object({ automationId: text, contentHash: text }).optional(),
   publicShare: PublicShareSchema.nullish(),
 });
-// A detail is for installation or publication. Unlike the list, it needs
-// a document and kinds this desktop can use. The normal reader gets no pins
-// beside the document (the opt-in pin reader has its own request).
 export const AutomationSharedDetailSchema = SummarySchema.extend({
   triggerKind: z.enum(['cron', 'one_time']),
   actionType: z.enum(ACTION_TYPES),
   automation: z.looseObject({}).refine(isSharedAutomationDocument),
 });
 
-/** One hosted list page, as the cloud serializes it. */
 export const AutomationSharedListResultSchema = z.object({
   automations: z.array(SummarySchema),
   nextCursor: text.nullish(),
 });
-/** A fresh page with its ETag, or `not-modified` for a matching validator. */
 export const AutomationSharedListReplySchema = z.discriminatedUnion('status', [
   z.object({
     status: z.literal('fresh'),
@@ -485,8 +420,6 @@ export const AutomationSharedPublishToPublicResultSchema = z.object({
   publicShare: PublicShareSchema,
 });
 
-// A call refused before admission says so in the runtime's code: a read
-// retries on a fresh lease, a write is known unsent.
 const QueryErrorSchema = inherentOperationErrorSchema([
   ...SHARED_AUTOMATION_ERROR_CODES,
   CANOPY_NOT_ADMITTED_CODE,
@@ -583,7 +516,6 @@ export const CORE_AUTOMATION_SHARED_INSTRUCTION_DEFINITIONS =
       params: AutomationSharedPublishToPublicParamsSchema,
       result: AutomationSharedPublishToPublicResultSchema,
     }),
-    // The cloud answers 204; the daemon reports null.
     'core.automation.shared.revokePublic': defineCanopyInstruction({
       ...instruction,
       params: AutomationSharedRevokePublicParamsSchema,

@@ -8,12 +8,6 @@ import {
 import { parseDeliverableLocator } from './cloud-deliverables';
 import { chatlessSandboxError } from '@/lib/canopy-client/cloud-file-errors';
 
-/**
- * Resolve a retained file request before a document or download transport reads
- * the chat embedded in its root. Only repository roots can change chat without
- * changing sandbox identity; Cowork, attachments and saved locators stay pinned.
- * Listing roots is local and never probes or wakes a sandbox.
- */
 export async function resolveCloudSandboxFileRequest<
   T extends QueryMap['file.read']['args'],
 >(client: CanopyClient | undefined, request: T): Promise<T> {
@@ -44,9 +38,6 @@ export async function resolveCloudSandboxFileRequest<
     });
   const requestRoot = request.fileRootLocalId ?? '';
   const fileRootId = root.fileRoot?.fileRootId;
-  // A repository root (CAN-6093 A2) keeps its own root while it is listed;
-  // otherwise the request's workspace path lands on the root that holds it
-  // (the one workspace root when the roots fell back).
   const same =
     fileRootId === undefined
       ? undefined
@@ -78,10 +69,6 @@ export async function resolveCloudSandboxFileRequest<
   return { ...request, fileRootLocalId: holder, relativePath };
 }
 
-/**
- * The chat and workspace path the REST download route takes for a resolved
- * sandbox request: a repository root's path sits under its mount (A2).
- */
 export function cloudSandboxDownloadTarget(request: {
   readonly fileRootLocalId?: string;
   readonly relativePath: string;

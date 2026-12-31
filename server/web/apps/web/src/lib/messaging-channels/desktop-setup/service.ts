@@ -1,30 +1,3 @@
-// ---------------------------------------------------------------------------
-// Messaging desktop setup, web side (CAN-7606, generalized for every
-// channel).
-//
-// Desktop main gets the computer it runs on ready for a messaging channel
-// with two calls authenticated by its own `csk_` key. Neither has a
-// browser-session or CSRF path: the key is the only credential.
-//
-// - prepare: the channel is offered to the account, this computer's relay
-//   device belongs to the account, and hosted admission would admit it,
-//   without taking the pairing slot. Returns the account's hosted root relay
-//   device id. A refusal leaves every setting on the computer unchanged.
-// - setup: pairs this computer for agents when it isn't paired (or when the
-//   desktop asks to repair), through the same admission, slot and pairer as
-//   `/api/v1/mcp/remotes/pair`, bounded at 60 seconds. Returns the
-//   computer's agent remote id.
-//
-// Every channel runs these same checks and the same pairing; a channel only
-// supplies its offered rule (`channel-gates.ts`). Slack's desktop-connect
-// routes are this core plus Slack's connect intent.
-//
-// The ownership check reads the install binding written at relay-token mint
-// (`rememberRelayInstall`). It is scoped to the account, so it proves the
-// account owns the relay device, not that this request comes from that
-// install; the desktop's prompt-free approval binds the rest.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   MESSAGING_DESKTOP_SETUP_PAIRING_TIMEOUT_MS,
@@ -64,7 +37,6 @@ export type DesktopSetupOutcome<
   | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly refusal: R };
 
-/** HTTP status for each refusal the two routes answer. */
 export const MESSAGING_DESKTOP_SETUP_REFUSAL_STATUS: Readonly<
   Record<MessagingDesktopSetupRefusal, number>
 > = {
@@ -90,7 +62,6 @@ export const MESSAGING_DESKTOP_SETUP_REFUSAL_STATUS: Readonly<
   unavailable: 503,
 };
 
-/** The computer's hosted-paired identity: its row and its agent remote id. */
 export interface PairedDesktopIdentity {
   readonly id: number;
   readonly remoteId: string;
@@ -100,7 +71,6 @@ export interface DesktopSetupDeps {
   readonly authenticate: (
     request: Request,
   ) => ReturnType<typeof getCurrentCanopyApiUser>;
-  /** Whether the channel is offered to this account. */
   readonly channelOffered: (
     channel: MessagingDesktopSetupTarget,
     user: CurrentCanopyApiUser,
@@ -113,12 +83,10 @@ export interface DesktopSetupDeps {
     user: HostedAdmissionUser,
     targetDeviceId: string,
   ) => ReturnType<typeof admitHostedPairingCore>;
-  /** The account's hosted-paired identity for the relay device, if any. */
   readonly findPairedIdentity: (
     userId: number,
     relayDeviceId: string,
   ) => Promise<PairedDesktopIdentity | null>;
-  /** The identity behind a remote id the pairing just linked. */
   readonly identityForRemote: (
     userId: number,
     remoteId: string,
@@ -172,7 +140,6 @@ function isRefusableAccount(user: CurrentCanopyApiUser): boolean {
   );
 }
 
-/** This computer, as both calls name it. */
 export interface DesktopSetupTarget {
   readonly channel: MessagingDesktopSetupTarget;
   readonly deviceId: string;
@@ -181,11 +148,6 @@ export interface DesktopSetupTarget {
 
 type AuthorizedDesktop = { readonly user: HostedAdmissionUser };
 
-/**
- * The key, the account kind, the channel's gate, a fresh account read and
- * the relay device's ownership, in that order. A gate refusal reads nothing
- * more.
- */
 async function authorizeDesktop(
   request: Request,
   target: DesktopSetupTarget,
@@ -216,7 +178,6 @@ async function authorizeDesktop(
   return { ok: true, value: { user } };
 }
 
-/** Prepare: ownership and admission; nothing is taken or changed. */
 export async function prepareDesktopSetup(
   request: Request,
   target: DesktopSetupTarget,
@@ -242,17 +203,9 @@ export async function prepareDesktopSetup(
 function pairingRefusal(
   result: Extract<HostedPairingResult, { ok: false }>,
 ): MessagingDesktopSetupRefusal {
-  // A cancelled pairing means the desktop dropped the request; nobody reads
-  // the answer, and `failed` is the closest code the contract has.
   return result.reason === 'cancelled' ? 'failed' : result.reason;
 }
 
-/**
- * Pairs the computer for agents when it isn't paired, or when `repair` is
- * set; the wait is bounded and ends when the desktop drops the request, each
- * of which cancels the pairing and frees the slot. An already-paired
- * computer is admitted again, so a lapsed entitlement still refuses.
- */
 async function pairIfNeeded(
   user: HostedAdmissionUser,
   request: MessagingDesktopSetupRequest,
@@ -268,8 +221,6 @@ async function pairIfNeeded(
   if (!admitted.ok) return refuse(admitted.code);
   const result = await admitted.pairing.run({
     signal,
-    // The desktop approves this pairing without a prompt; the code is never
-    // shown, so it isn't sent back.
     onCode: () => undefined,
     timeoutMs: deps.pairingTimeoutMs,
   });
@@ -280,17 +231,11 @@ async function pairIfNeeded(
     : { ok: true, value: identity };
 }
 
-/** This computer, set up for agents, and the account it was set up for. */
 export interface SetUpDesktop {
   readonly user: HostedAdmissionUser;
   readonly identity: PairedDesktopIdentity;
 }
 
-/**
- * Setup: authorizes the desktop for the channel and pairs it when needed.
- * Channel routes that hand off to their own step (Slack's connect intent)
- * call this and continue with the identity.
- */
 export async function setUpDesktopForChannel(
   request: Request,
   body: MessagingDesktopSetupRequest,
@@ -304,7 +249,6 @@ export async function setUpDesktopForChannel(
   return { ok: true, value: { user, identity: identity.value } };
 }
 
-/** `POST /api/v1/messaging/desktop-setup`. */
 export async function runDesktopSetup(
   request: Request,
   body: MessagingDesktopSetupRequest,

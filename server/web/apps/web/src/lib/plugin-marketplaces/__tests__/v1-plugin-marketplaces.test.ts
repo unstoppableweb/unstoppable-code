@@ -117,7 +117,6 @@ describe('the desktop-key marketplace sync reaches only the caller’s own marke
     const response = await v1Sync(syncRequest(), params);
     expect(response.status).toBe(404);
     expect(syncs).toEqual([]);
-    // The session route keeps its creator rule; only the v1 check stops it.
     expect((await cloudSync(syncRequest(), params)).status).toBe(200);
     expect(syncs).toEqual(['9']);
   });

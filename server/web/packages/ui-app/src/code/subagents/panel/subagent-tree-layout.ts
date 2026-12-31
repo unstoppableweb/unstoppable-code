@@ -7,41 +7,26 @@ import {
 } from '@canopy/ui-shared';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 
-/** Canvas node card geometry shared with the subagent viewer visual spec. */
 export const SUBAGENT_TREE_NODE_WIDTH = 224;
-/** Canvas node card geometry shared with the subagent viewer visual spec. */
 export const SUBAGENT_TREE_NODE_HEIGHT = 74;
-/** Workflow phase card width. */
 export const SUBAGENT_TREE_PHASE_WIDTH = 176;
-/** Workflow phase card height. */
 export const SUBAGENT_TREE_PHASE_HEIGHT = 44;
-/** Root-chat card width. */
 export const SUBAGENT_TREE_ROOT_WIDTH = 240;
-/** Root-chat card height. */
 export const SUBAGENT_TREE_ROOT_HEIGHT = 58;
-/** Depth-stub card width. */
 export const SUBAGENT_TREE_STUB_WIDTH = 168;
-/** Depth-stub card height. */
 export const SUBAGENT_TREE_STUB_HEIGHT = 30;
-/** Folded-ancestry card width. */
 export const SUBAGENT_TREE_ANCESTORS_WIDTH = 224;
-/** Folded-ancestry card height. */
 export const SUBAGENT_TREE_ANCESTORS_HEIGHT = 44;
-/** Gap between sibling card subtrees. */
 export const SUBAGENT_TREE_SIBLING_GAP = 12;
-/** Gap between each rank of the left-to-right tree. */
 export const SUBAGENT_TREE_COLUMN_GAP = 48;
-/** Total horizontal canvas padding reserved by the Auto level formula. */
 export const SUBAGENT_TREE_AUTO_PADDING = 56;
 
-/** Semantic target selected by activating a positioned canvas node. */
 export type SubagentCanvasTarget =
   | { readonly kind: 'root' }
   | { readonly kind: 'node'; readonly id: string }
   | { readonly kind: 'stub'; readonly parentId: string }
   | { readonly kind: 'ancestors' };
 
-/** One card's position and semantic activation target, without rendered JSX. */
 export interface SubagentTreeLayoutNode {
   readonly id: string;
   readonly target: SubagentCanvasTarget;
@@ -51,7 +36,6 @@ export interface SubagentTreeLayoutNode {
   readonly height: number;
 }
 
-/** One directed connection from a parent's right edge to a child's left. */
 export interface SubagentTreeLayoutEdge {
   readonly id: string;
   readonly source: string;
@@ -60,15 +44,12 @@ export interface SubagentTreeLayoutEdge {
   readonly label?: string;
 }
 
-/** Positioned data for the caller-rendered React Flow diagram. */
 export interface SubagentTreeLayout {
   readonly nodes: readonly SubagentTreeLayoutNode[];
   readonly edges: readonly SubagentTreeLayoutEdge[];
-  /** Stable canvas id → semantic target lookup used by click handlers. */
   readonly targetByCanvasId: ReadonlyMap<string, SubagentCanvasTarget>;
 }
 
-/** Optional spacing overrides for deterministic layout consumers and tests. */
 export interface SubagentTreeLayoutOptions {
   readonly siblingGap?: number;
   readonly columnGap?: number;
@@ -171,10 +152,6 @@ function liveWindowCardDepth(node: MutableLayoutNode): number {
   return node.skipRanks;
 }
 
-/**
- * Lays out only the already-windowed tree. The iterative post-order sizing
- * and iterative placement passes stay safe for arbitrarily deep trees.
- */
 export function layoutSubagentTree(
   window: SubagentTreeWindow,
   tree: SubagentTree,
@@ -303,7 +280,6 @@ export function layoutSubagentTree(
         source: source.id,
         target: child.id,
         ...(child.edgeDashed ? { dashed: true } : {}),
-        // The label names the skipped run and phase titles (CAN-9507).
         ...(child.edgeLabel
           ? { label: child.edgeLabel, className: REPLAY_MASK_CLASS }
           : {}),
@@ -314,7 +290,6 @@ export function layoutSubagentTree(
   return { nodes: layoutNodes, edges, targetByCanvasId };
 }
 
-/** Applies the shared Auto window formula using this panel's standard sizes. */
 export function autoLevelsForCanvasWidth(
   canvasWidth: number,
   maxDepth: number,

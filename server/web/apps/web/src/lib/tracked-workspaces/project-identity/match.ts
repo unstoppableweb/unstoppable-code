@@ -9,16 +9,6 @@ import { resolveTrackedWorkspaceAccess } from '../tracked-workspace-authorizer';
 import { heldByAnotherCheckout, resolveRedirect } from './duplicates';
 import { repositoryFingerprint } from './repositories';
 
-/*
- * Find the cloud project a local workspace already is (contract section
- * 21.3, D7). Only the caller's own Personal projects are searched;
- * organization projects keep their own linking flows and are reached only
- * through a Personal project that redirects to one, which is why candidates
- * carry an owner type. With the request's checkout, a project another
- * checkout of that device installation holds is left out: one project holds
- * one binding per installation, so this checkout could not claim it.
- */
-
 const CANDIDATES_MAX = 20;
 
 interface ProjectStats {
@@ -134,7 +124,6 @@ interface CandidateProject {
   }>;
 }
 
-/** The caller's Personal projects holding any of the local repositories. */
 async function candidateProjects(
   tx: Prisma.TransactionClient,
   actor: { id: number },
@@ -213,7 +202,6 @@ function overlap(
   };
 }
 
-/** The one Personal project of `pool` to bind without asking, if any. */
 function soleMatch(
   pool: readonly ProjectStats[],
 ): CloudProjectMatchResponse | null {

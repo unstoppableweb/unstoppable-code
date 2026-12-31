@@ -15,7 +15,6 @@ import type { DirectTaskChanges } from './direct-task-wait';
 export type ConnectedWaitRuntime = {
   now: () => number;
   sleep: (milliseconds: number) => Promise<void>;
-  /** Ends a direct wait early with `cancelled`. */
   signal?: AbortSignal;
 };
 
@@ -122,6 +121,8 @@ export function chatAgentIsIdle(chat: ChatSummary): boolean {
 
 export type ConnectedWaitUntil = 'change' | 'idle' | 'agent_idle';
 
+const FIRST_STATUS_READ_MS = 10_000;
+
 export async function waitForConnectedSnapshot<T>(options: {
   timeoutSeconds: number;
   until: ConnectedWaitUntil;
@@ -130,10 +131,6 @@ export async function waitForConnectedSnapshot<T>(options: {
   initiallyChanged?: (initial: T) => boolean;
   idle: (value: T, until: Exclude<ConnectedWaitUntil, 'change'>) => boolean;
   deadlineMessage: string;
-  /**
-   * A direct remote's change signals. Subscribed before the baseline read so
-   * a change during it still wakes the wait, which then never polls.
-   */
   subscribe?: () => Promise<
     | { ok: true; changes: DirectTaskChanges }
     | { ok: false; error: import('../../tool-errors').ToolError }
@@ -147,12 +144,16 @@ export async function waitForConnectedSnapshot<T>(options: {
   const startedAt = runtime.now();
   const timeoutMs = Math.min(25, Math.max(1, options.timeoutSeconds)) * 1_000;
   const deadline = startedAt + timeoutMs;
+  const firstReadDeadline = Math.max(
+    deadline,
+    startedAt + FIRST_STATUS_READ_MS,
+  );
   let changes: DirectTaskChanges | null = null;
   try {
     if (options.subscribe !== undefined) {
       const subscribed = await boundedRead(
         options.subscribe,
-        deadline,
+        firstReadDeadline,
         runtime,
       );
       if (!subscribed.completed) {
@@ -164,7 +165,12 @@ export async function waitForConnectedSnapshot<T>(options: {
       if (!subscribed.value.ok) return subscribed.value;
       changes = subscribed.value.changes;
     }
-    return await waitWithChanges(options, runtime, deadline, changes);
+    return await waitWithChanges(
+      options,
+      runtime,
+      { deadline, firstReadDeadline },
+      changes,
+    );
   } finally {
     changes?.close();
   }
@@ -173,12 +179,15 @@ export async function waitForConnectedSnapshot<T>(options: {
 async function waitWithChanges<T>(
   options: Parameters<typeof waitForConnectedSnapshot<T>>[0],
   runtime: ConnectedWaitRuntime,
-  deadline: number,
+  {
+    deadline,
+    firstReadDeadline,
+  }: { readonly deadline: number; readonly firstReadDeadline: number },
   changes: DirectTaskChanges | null,
 ): ReturnType<typeof waitForConnectedSnapshot<T>> {
   const first = await boundedRead(
-    () => options.read(new Date(deadline)),
-    deadline,
+    () => options.read(new Date(firstReadDeadline)),
+    firstReadDeadline,
     runtime,
   );
   if (!first.completed) {

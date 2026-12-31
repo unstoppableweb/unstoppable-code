@@ -1,12 +1,3 @@
-/**
- * CAN-6751: a cloud chat's bundle is pinned, so the pre-turn reconcile is
- * what brings a carried custom skill up to date. A skill that stays visible
- * but whose content moved since the bundle recorded it rebuilds the bundle
- * before the turn, so the turn runs on the skill's current SKILL.md. The
- * same content does not rebuild, and a skill the owner can no longer see is
- * still refused as content that left (REG-3042). A rebuild that cannot stage
- * leaves the turn on the owner's previous version, logged by id.
- */
 const mockWarn = jest.fn();
 jest.mock('@/lib/logger', () => ({
   loggerFor: () => ({
@@ -86,7 +77,6 @@ const chat = (digest: string): OwnedChat =>
     workspaceOwnerOrganizationId: null,
   }) as unknown as OwnedChat;
 
-/** A bundle that carries the custom skill at the content it was built from. */
 const carrying = (
   contentHash: string,
 ): { provenance: CapabilityBundleProvenance; warnings: string[] } => ({
@@ -112,13 +102,11 @@ const owner = async (): Promise<never> =>
 beforeEach(() => {
   jest.clearAllMocks();
   mockSwap.mockResolvedValue({ kind: 'staged', pruned: [] });
-  // After the swap, the chat runs the bundle the rebuild staged.
   mockGetOwnedChat.mockResolvedValue(chat('sha256:bundle-b'));
 });
 
 describe('a carried custom skill updated since the bundle was built (CAN-6751)', () => {
   it('rebuilds before the turn, so the turn runs on its current content', async () => {
-    // The bundle was built from version A; the skill is now at B.
     mockProvenance.mockResolvedValue(carrying(HASH_A));
     mockFindMany.mockResolvedValue([
       { externalId: SKILL, contentHash: HASH_B },

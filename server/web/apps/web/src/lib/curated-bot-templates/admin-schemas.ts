@@ -23,17 +23,12 @@ const brands = <A extends z.ZodType>(active: A) =>
     );
 
 const fields = {
-  // Validated as template content by the service, after this shape check.
   template: z.unknown(),
   popular: z.boolean(),
   sortOrder: z.number().int().min(-1000000).max(1000000),
   internalNotes: z.string().max(50000).nullable(),
 };
 
-/**
- * A new entry is always inactive: `active` is not accepted, and a brand link
- * may only inherit (`null`) or hide (`false`) until a later PATCH.
- */
 export const createBotTemplateSchema = z
   .strictObject({
     key: catalogKeySchema,
@@ -65,11 +60,6 @@ export function invalidBotTemplateRequest(
   );
 }
 
-/**
- * Parses an admin body. Issue paths name schema fields and list positions
- * only (an unknown field is reported at its parent), and messages are fixed:
- * a refusal never repeats what was sent.
- */
 export async function parseBotTemplateAdminBody<T extends z.ZodType>(
   request: Request,
   schema: T,

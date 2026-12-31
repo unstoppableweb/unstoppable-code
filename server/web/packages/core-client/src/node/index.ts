@@ -1,5 +1,3 @@
-// Node entry point (@canopy/core-client/node): socket and named-pipe
-// connectors, descriptor discovery, and the attach-or-start launcher.
 export {
   connectCanopyClient,
   connectCanopyFramedConnection,
@@ -57,10 +55,10 @@ export {
   type CanopyWindowClientOptions,
   type CanopyWindowConnection,
 } from './window-client';
-/** Hosts may extend the launch budget through their post-connect capability checks. */
 export { Deadline as CanopyDaemonDeadline } from './launch-deadline';
 export {
   attachOrStartCanopyDaemon,
+  canopyServiceDaemonArgs,
   type CanopyDaemonBeforeSpawn,
   type CanopyDaemonLaunchOptions,
   type CanopyDaemonLaunchResult,

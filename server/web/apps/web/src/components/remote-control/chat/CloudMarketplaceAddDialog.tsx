@@ -19,11 +19,6 @@ export { CLOUD_MARKETPLACE_INVALID_REPO_TEXT } from '@/lib/canopy-client/marketp
 export const CLOUD_MARKETPLACE_ADDED_TEXT =
   'Marketplace added. Its plugins are now available in the picker.';
 
-/**
- * A finished add closes the dialog and the picker confirms it inline
- * (CAN-3710), so there is no Done screen. A catalog refresh that failed after
- * the marketplace landed still reaches the user, as the confirmation itself.
- */
 function addedConfirmation(
   refresh: { ok: true } | { ok: false; failure: unknown },
 ): AddMarketplaceConfirmation {
@@ -61,10 +56,6 @@ function accountIdentity(): string | null {
     : null;
 }
 
-/**
- * The account, or `undefined` while the session has no data yet. The atom
- * starts pending, and this dialog's subscription can be what starts its fetch.
- */
 function accountSnapshot(): string | null | undefined {
   const state: unknown = authClient.$store.atoms.session?.get();
   if (
@@ -92,7 +83,6 @@ interface AccountAddClient {
 
 let fallbackBinding: AccountAddClient | null = null;
 
-/** Keep uncertain registrations across dialog reopen within this account/client. */
 function accountAddClient(account: string | null): MarketplaceSourcesClient {
   if (account !== null && fallbackBinding?.account === account)
     return fallbackBinding.client;
@@ -111,7 +101,6 @@ function accountAddClient(account: string | null): MarketplaceSourcesClient {
   return binding.client;
 }
 
-/** The chat picker retains its own refresh and inline confirmation behavior. */
 export function CloudMarketplaceAddDialog({
   onClose,
   onCatalogRefresh,
@@ -122,8 +111,6 @@ export function CloudMarketplaceAddDialog({
     accountSnapshot,
     (): null => null,
   );
-  // The origin is the first settled account, so a session that is still
-  // loading at mount is not mistaken for an account replacement.
   const [origin, setOrigin] = useState(account);
   if (origin === undefined && account !== undefined) setOrigin(account);
   const replaced =
@@ -134,7 +121,6 @@ export function CloudMarketplaceAddDialog({
   useEffect(() => {
     if (abandoned) onClose();
   }, [abandoned, onClose]);
-  // Chat Add remains independent of the Marketplaces list-page rollout.
   const fallbackClient = useMemo(
     () => (origin === undefined ? null : accountAddClient(origin)),
     [origin],
@@ -180,9 +166,7 @@ export function CloudMarketplaceAddDialog({
         const generation = lifecycle.current;
         try {
           await onCatalogRefresh();
-        } catch {
-          /* The next picker open retries. */
-        }
+        } catch {}
         if (lifecycle.current === generation && accountIdentity() === origin)
           onClose();
       }}

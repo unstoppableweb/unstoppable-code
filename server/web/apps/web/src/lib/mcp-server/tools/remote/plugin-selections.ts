@@ -166,13 +166,6 @@ function selectionForIdentity(
   }
 }
 
-/**
- * The host's plugin catalog (`plugin-catalog:list`), read live over the
- * call's direct session to resolve or list a chat's plugin selections. It
- * runs before any write step, so an older computer that refuses the channel
- * ends the call `host_unsupported` with nothing written. A malformed reply or
- * failed read is `unavailable`.
- */
 export async function readConnectedPluginCatalog(
   remote: ResolvedRemote,
   localProjectId: string,
@@ -187,7 +180,6 @@ export async function readConnectedPluginCatalog(
   return read.ok ? { ok: true, catalog: read.value } : read;
 }
 
-/** Resolve host-inventory UUIDs to the exact selection identities used by Portal. */
 export async function resolveConnectedPluginSelections(
   context: ServerAuthorizedToolContext,
   remote: ResolvedRemote,

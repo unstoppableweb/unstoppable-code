@@ -211,7 +211,6 @@ function encodedSuccessBytes(
   );
 }
 
-/** Shared managed repository-listing behavior for the legacy and unified tools. */
 export async function runCloudRepositoryList(
   input: CloudRepositoryListInput,
   context: ServerAuthorizedToolContext,

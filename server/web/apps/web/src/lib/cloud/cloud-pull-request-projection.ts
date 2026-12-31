@@ -1,19 +1,3 @@
-// ---------------------------------------------------------------------------
-// GitHub pull request data → the shared `RemoteControlPrStatus` (REG-3025). Pure.
-//
-// Mirrors the desktop's mapping (`apps/desktop-app/src/main/lib/github-pr.ts`)
-// so the shared PR card reads the same on both hosts. Two rules the cloud
-// adds because it reads checks by SHA: a check run or legacy status whose
-// commit is not the PR's head is never counted, and no checks at all is
-// `none`, never `passing`. A list GitHub had more pages of than were read
-// never reports success either: unread checks stay `pending`, or fail when
-// GitHub reports a combined failure, with a row linking to the PR's checks
-// on GitHub. An approval stays `pending`. Merge readiness comes from the shared
-// `isPrReadyToMerge`; the browser never re-implements it. It also names the
-// repositories of a multi-repository worktree (REG-3023) by their manifest
-// ids, in a status and in a mutation's result.
-// ---------------------------------------------------------------------------
-
 import type {
   RemoteControlPrMutationResult,
   RemoteControlPrStatus,
@@ -41,31 +25,16 @@ import type { CloudPullRequestTarget } from './cloud-pull-request-target';
 export interface PullRequestProjectionInput {
   readonly pull: GitHubPull | null;
   readonly relatedPulls?: readonly GitHubPull[];
-  /** Check runs read for `pull.headSha`; others are dropped defensively. */
   readonly checkRuns: readonly GitHubCheckRun[];
-  /** False when GitHub had more check runs than were read. */
   readonly checkRunsComplete: boolean;
   readonly combinedStatus: GitHubCombinedStatus | null;
   readonly reviews: readonly GitHubReview[];
-  /** False when GitHub had more reviews than were read. */
   readonly reviewsComplete: boolean;
-  /**
-   * Unresolved review threads; absent when unknown (not read, unreadable, or
-   * more than one page), which the header shows as a warning.
-   */
   readonly unresolvedReviewThreadCount?: number;
   readonly worktreeLocalId: string;
-  /**
-   * `repoId` and `name` are the id and name the status shows the repository
-   * by (`repos[].repoId`, `repos[].repoName`).
-   */
   readonly repository: { readonly repoId: string; readonly name: string };
 }
 
-/**
- * The id a pull request status and its action row name a repository by: its
- * manifest id in a multi-repository worktree (REG-3023), else its own id.
- */
 export function cloudPullRequestRepoId(repository: {
   readonly externalId: string;
   readonly manifestId?: string;
@@ -73,10 +42,6 @@ export function cloudPullRequestRepoId(repository: {
   return repository.manifestId ?? repository.externalId;
 }
 
-/**
- * The name a pull request status and its action row show for a repository:
- * desktop's name in a multi-repository worktree (REG-3023), else its own.
- */
 export function cloudPullRequestRepoName(repository: {
   readonly name: string;
   readonly displayName?: string;
@@ -84,11 +49,6 @@ export function cloudPullRequestRepoName(repository: {
   return repository.displayName ?? repository.name;
 }
 
-/**
- * A mutation's answer, naming the one repository it changed in a
- * multi-repository worktree (REG-3023). A single-repository answer is
- * returned as it is.
- */
 export function withCloudPullRequestMutationResult<T extends object>(
   target: CloudPullRequestTarget,
   result: T,
@@ -193,25 +153,11 @@ function checkDetails(
   return details;
 }
 
-/** One of `checkDetails`' entries, as the PR sweep's hooks tell it apart. */
 export interface PullRequestCheckIdentity {
-  /**
-   * The check across its runs: a check run's app and name, or a status's
-   * context, so two apps' checks of one name stay two.
-   */
   readonly key: string;
-  /**
-   * This run: a check run's node id and completion, a status's node id and
-   * creation, so a rerun with the same outcome reads as a new one; null
-   * when GitHub gave none.
-   */
   readonly run: string | null;
 }
 
-/**
- * Each of `checkDetails`' entries' identity, in its order (CAN-6882). An
- * entry past these (the unread checks') has none.
- */
 export function pullRequestCheckRuns(
   input: Pick<PullRequestProjectionInput, 'checkRuns' | 'combinedStatus'>,
   headSha: string,
@@ -246,7 +192,6 @@ const AGGREGATE_BY_DETAIL: Readonly<
   neutral: 'neutral',
 };
 
-/** Each reviewer's latest decision; comments do not count, dismissal clears. */
 function reviewStatus(
   reviews: readonly GitHubReview[],
 ): PullRequestReviewStatus {
@@ -280,11 +225,6 @@ function reviewStatus(
   return 'pending';
 }
 
-/**
- * The aggregate, corrected for what was not read: GitHub's combined status
- * still fails the head when a failing status was beyond the pages read, and
- * an incomplete list never reads as passing, neutral or none.
- */
 function completeCheckStatus(
   input: PullRequestProjectionInput,
   headSha: string,
@@ -303,7 +243,6 @@ function completeCheckStatus(
   return 'pending';
 }
 
-/** Every check run and legacy status of the head was read. */
 function checksReadInFull(
   input: PullRequestProjectionInput,
   headSha: string,
@@ -313,7 +252,6 @@ function checksReadInFull(
   return input.checkRunsComplete && (combined?.complete ?? true);
 }
 
-/** Stands for the checks GitHub has beyond what was read. */
 const UNREAD_CHECKS_NAME = 'More checks on GitHub';
 
 function lifecycleState(pull: GitHubPull): PullRequestLifecycleState {
@@ -383,8 +321,6 @@ export function projectPullRequestStatus(
     checkStatus,
     reviewStatus: review,
     hasConflicts,
-    // Only GitHub-reported signals: an absent field must stay absent, which
-    // `isPrReadyToMerge` reads differently from an explicit `null`.
     ...(pull.mergeable === undefined ? {} : { mergeable: pull.mergeable }),
     ...(pull.mergeableState === undefined
       ? {}

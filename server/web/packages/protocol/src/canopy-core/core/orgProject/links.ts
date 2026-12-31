@@ -11,15 +11,6 @@ import {
   defineCanopyQueryRegistry,
 } from '../../definitions';
 
-/*
- * `core.orgProject.links.*` (CAN-10302): the device-private links between an
- * organization's catalog projects and the member's Personal checkouts of the
- * same repository, served by the core daemon. The daemon matches its catalog
- * against this device's Personal single-repository workspaces and owns
- * `org-project-links.json`, the member's dismissed links. Device-private:
- * never add these results to a cloud, Portal or telemetry contract.
- */
-
 export const CORE_ORG_PROJECT_LINKS_GRANTS = {
   read: 'core.orgProject.links.read',
   write: 'core.orgProject.links.write',
@@ -42,20 +33,11 @@ export const CoreOrgProjectLinksUnknownReasonSchema = z.enum([
   'remote-unavailable',
 ]);
 
-/**
- * Without `organizationId`, the selected context's organization. Dismissed
- * links are left out unless `includeDismissed`: setup keeps a fresh directory
- * for a project the member has a checkout of even after dismissing the notice.
- */
 export const CoreOrgProjectLinksListParamsSchema = z.strictObject({
   organizationId: id.optional(),
   includeDismissed: z.boolean().optional(),
 });
 
-/**
- * `ineligible`: the organization isn't one of the member's, organization
- * projects are off, or the selected context is Personal.
- */
 export const CoreOrgProjectLinksListResultSchema = z.discriminatedUnion(
   'status',
   [
@@ -82,7 +64,6 @@ export const CoreOrgProjectLinksDecideParamsSchema = z.strictObject({
   decision: z.enum(['dismiss', 'view']),
 });
 
-/** `dismiss` answers null; `view` selects the organization and answers its open event. */
 export const CoreOrgProjectLinksDecideResultSchema = z
   .strictObject({
     ok: z.literal(true),
@@ -96,7 +77,6 @@ export type CoreOrgProjectLinksDecideResult = z.output<
 >;
 
 const CoreOrgProjectLinksErrorSchema = CanopyErrorPayloadSchema.extend({
-  /** A link that isn't current is refused without a code. */
   code: z.never().optional(),
   retry: CanopyQueryRetryDirectiveSchema,
 });

@@ -1,29 +1,5 @@
 'use client';
 
-// ---------------------------------------------------------------------------
-// Add project offers GitHub, URL and Create new in its repository step
-// (REG-3021). Organizations use their own GitHub installation (REG-3091).
-//
-// `useAddWorkspaceCloudGit` holds what the user chose and typed, restores it
-// from this account's create draft after the GitHub round-trip, writes it back
-// on every change, and decides what a submit would send. It never creates
-// anything and never retries: the dialog submits `submission` through the
-// host's `onCreate`, which owns the durable claim and the outcome (B2).
-//
-// The view is a pure view of the dialog's ONE GitHub for cloud controller
-// (`GitHubCloudConnectionScope` mounts it for the dialog's lifetime). It shows
-// the accounts the controller knows with their state in Settings' words, the
-// shared Connect step for the chosen account (or, for URL, the owner the URL
-// names), then the shared repository picker or the Create new fields.
-//
-// What makes an account usable differs by source. Picking and URL import need
-// the account ACTIVE (adopted and freshly verified). Create new additionally
-// needs all-repositories coverage, the user's own personal account or an
-// organization, and the action-specific creation grant, which the capability
-// route answers per installation; none of that ever blocks picking or URL.
-// Only a single usable account is selected automatically.
-// ---------------------------------------------------------------------------
-
 import {
   useCallback,
   useEffect,
@@ -88,7 +64,6 @@ import {
   type RepositoryCreateDraftInputs,
 } from './cloud-repository-create-draft';
 
-/** What the cloud destination of Add project can create from. */
 export type AddWorkspaceCloudSource = AddProjectSource;
 export type AddWorkspaceRepositorySource = Exclude<
   AddWorkspaceCloudSource,
@@ -100,10 +75,6 @@ export function isAddWorkspaceRepositorySource(
 ): source is AddWorkspaceRepositorySource {
   return source !== 'cowork';
 }
-
-// ---------------------------------------------------------------------------
-// Copy
-// ---------------------------------------------------------------------------
 
 export const ADD_WORKSPACE_SOURCE_COPY = {
   sourceGroup: 'Repository source',
@@ -127,11 +98,6 @@ export const ADD_WORKSPACE_SOURCE_COPY = {
   creating: 'Creating…',
 } as const;
 
-/**
- * Why an organization's dialog offers no repository source (REG-3091): the
- * organization has no GitHub connection, or the member's connection does not
- * include the organization's installation.
- */
 export const ADD_WORKSPACE_ORG_GITHUB_COPY = {
   notConnected: (organizationName: string): string =>
     `Connect GitHub for ${organizationName} first. An organization admin can do that in Organization settings.`,
@@ -140,21 +106,12 @@ export const ADD_WORKSPACE_ORG_GITHUB_COPY = {
   install: 'Install GitHub app',
 } as const;
 
-/** Makes the GitHub side effect of Create new explicit before it happens. */
 export function createNewSideEffectCopy(accountLogin: string | null): string {
   return accountLogin === null
     ? 'Creates the repository on GitHub, then adds it as a project.'
     : `Creates the repository on GitHub in ${accountLogin}, then adds it as a project.`;
 }
 
-// ---------------------------------------------------------------------------
-// Accounts
-// ---------------------------------------------------------------------------
-
-/**
- * The accounts to choose from. A removed installation stays listed beside a
- * reinstall of the same account; only the reinstall is shown then.
- */
 function choosableAccounts(
   connection: GitHubCloudConnectionDto | null,
 ): readonly GitHubCloudTargetDto[] {
@@ -178,10 +135,6 @@ function choosableAccounts(
   );
 }
 
-/**
- * Why Create new cannot use an account, from what the connection already
- * says (the capability route has the final word, including the grant).
- */
 function knownCreationBlocker(
   target: GitHubCloudTargetDto,
   githubLogin: string | null,
@@ -209,7 +162,6 @@ function usableFor(
   );
 }
 
-/** The one usable account, or null when there are none or several. */
 function automaticAccount(
   source: AddWorkspaceRepositorySource,
   accounts: readonly GitHubCloudTargetDto[],
@@ -221,22 +173,12 @@ function automaticAccount(
   return usable.length === 1 ? usable[0].installationId : null;
 }
 
-/**
- * Changes whenever the connection's evidence (a fresh verification) or its
- * GitHub identity does. The listing and the capability start over with it.
- */
 function connectionGeneration(
   connection: GitHubCloudConnectionDto | null,
 ): string {
   return `${connection?.githubLogin ?? ''}\u0000${connection?.verifiedAt ?? ''}`;
 }
 
-/**
- * Codes that say the connection itself changed under a request. The
- * controller is asked to check again once, so the Connect step can offer
- * Reconnect or Install instead of a dead end; a rate limit or an outage is
- * not one of them (checking again would only hit GitHub again).
- */
 const CONNECTION_CHANGED_CODES: ReadonlySet<CloudRepositoryFailureCode> =
   new Set([
     'github-cloud-disconnected',
@@ -253,13 +195,8 @@ export function isGitHubCloudConnectionChangedCode(
   return code !== null && CONNECTION_CHANGED_CODES.has(code);
 }
 
-// ---------------------------------------------------------------------------
-// State
-// ---------------------------------------------------------------------------
-
 export interface AddWorkspaceRepositoryInputs {
   readonly projectName: string;
-  /** The account explicitly chosen; null lets a single usable one stand. */
   readonly installationId: string | null;
   readonly url: string;
   readonly newRepoName: string;
@@ -272,7 +209,6 @@ const EMPTY_INPUTS: AddWorkspaceRepositoryInputs = {
   installationId: null,
   url: '',
   newRepoName: '',
-  // Private unless the user says otherwise.
   newRepoPrivate: true,
   newRepoDescription: '',
 };
@@ -280,55 +216,35 @@ const EMPTY_INPUTS: AddWorkspaceRepositoryInputs = {
 type ListedRepository = GitHubCloudRepositories['repositories'][number];
 
 interface RepositorySelection {
-  // A confirmed choice survives a different search, but only within this
-  // account, installation and verified connection. Draft IDs must be checked
-  // against the first loaded listing before becoming a selection.
   readonly scope: string;
   readonly row: ListedRepository;
 }
 
-/** What a submit sends: the project name and the repository source. */
 export interface AddWorkspaceRepositorySubmission {
   readonly name: string;
   readonly repository: CloudRepositorySourceInput;
 }
 
 export interface UseAddWorkspaceCloudGitOptions {
-  /** Present only with Cloud Git on (REG-3021 B1). */
   readonly cloudGit: AddProjectCloudGit | undefined;
-  /** The dialog's one controller; null while there is none. */
   readonly controller: GitHubCloudConnectionController | null;
-  /**
-   * The selected organization (REG-3091); undefined is Personal. Only its
-   * GitHub installation is offered, and `null` means it has none.
-   */
   readonly organization:
     | { readonly name: string; readonly githubInstallationId: string | null }
     | undefined;
-  /** The source changed; the GitHub round-trip should return to it. */
   readonly onSourceChange: (source: AddWorkspaceCloudSource) => void;
 }
 
 export interface AddWorkspaceCloudGit {
-  /** The repository sources are offered: rollout on and a controller. */
   readonly offered: boolean;
-  /**
-   * In an organization, why its GitHub installation can't be used (REG-3091):
-   * none is connected, or the member's connection doesn't include it. Null
-   * otherwise; while set, nothing can be submitted.
-   */
   readonly organizationNotice: AddWorkspaceOrgGitHubNotice | null;
   readonly source: AddWorkspaceCloudSource;
-  /** Keep the last GitHub tab across a trip back to the action list. */
   readonly lastRepositorySource: AddWorkspaceRepositorySource;
-  /** The chosen repository source while offered, else null (name only). */
   readonly repositorySource: AddWorkspaceRepositorySource | null;
   readonly selectSource: (
     source: AddWorkspaceCloudSource,
     url?: string,
   ) => void;
   readonly inputs: AddWorkspaceRepositoryInputs;
-  /** The account in effect: the chosen one, else the single usable one. */
   readonly installationId: string | null;
   readonly accounts: readonly GitHubCloudTargetDto[];
   readonly selectAccount: (installationId: string) => void;
@@ -342,16 +258,10 @@ export interface AddWorkspaceCloudGit {
   readonly setNewRepoPrivate: (value: boolean) => void;
   readonly setNewRepoDescription: (value: string) => void;
   readonly parsedUrl: GitHubRepositoryUrlParseResult;
-  /** The connection is ready for the account (or URL owner) in question. */
   readonly accountReady: boolean;
   readonly listing: GitHubCloudRepositories;
   readonly capability: GitHubRepositoryCreationCapabilityCheck;
-  /** What a submit would send now, or null while the source is not ready. */
   readonly submission: AddWorkspaceRepositorySubmission | null;
-  /**
-   * After a Create new whose outcome is unknown: switch to GitHub (searching
-   * for the name) or URL (the address it would have), a new request.
-   */
   readonly recoverCreatedRepository: (source: 'github' | 'url') => void;
 }
 
@@ -369,7 +279,6 @@ function organizationNoticeFor(
   if (organization.githubInstallationId === null) {
     return { kind: 'not-connected', organizationName };
   }
-  // Until the member is connected, the Connect step leads.
   const connected =
     connection !== null &&
     (connection.state === 'ACTIVE' || connection.state === 'NEEDS_INSTALL');
@@ -406,12 +315,6 @@ interface RestoredDraft {
   readonly providerRepoId: string | null;
 }
 
-/**
- * The draft this dialog opens on: the stored one only when it was written for
- * the source the dialog opens on (the GitHub round-trip returns to it);
- * anything else starts clean, so an older draft never leaks into another
- * source.
- */
 function restoreDraft(cloudGit: AddProjectCloudGit | undefined): RestoredDraft {
   const source = cloudGit?.initialSource ?? 'cowork';
   const fresh: RestoredDraft = {
@@ -452,7 +355,6 @@ function readyFor(
   return controller !== null && isGitHubCloudReady(controller, selected);
 }
 
-/** The account in effect: the chosen one, else the single usable one. */
 function accountInEffect(
   repositorySource: AddWorkspaceRepositorySource | null,
   chosenId: string | null,
@@ -466,7 +368,6 @@ function accountInEffect(
   return chosen ?? automaticAccount(repositorySource, accounts, githubLogin);
 }
 
-/** Whether the connection is ready for the account (or URL owner) in question. */
 function accountReadyFor(
   repositorySource: AddWorkspaceRepositorySource | null,
   installationId: string | null,
@@ -486,12 +387,6 @@ function accountReadyFor(
   );
 }
 
-/**
- * A request that met a changed connection asks the controller to check again,
- * once per account until a listing loads, so the Connect step can say what to
- * do. Keyed by the account it was asked for: checking again changes the
- * connection generation and so the listing, which must not loop back here.
- */
 function useConnectionChangeCheck(
   controller: GitHubCloudConnectionController | null,
   failedCode: CloudRepositoryFailureCode | null,
@@ -515,7 +410,6 @@ function useConnectionChangeCheck(
   }, [checkTarget, controller, failedCode]);
 }
 
-/** The first failure code among the listing and capability requests. */
 function failedRequestCode(
   listing: GitHubCloudRepositories,
   capability: GitHubRepositoryCreationCapabilityCheck,
@@ -556,7 +450,6 @@ export function useAddWorkspaceCloudGit({
   const githubLogin = connection?.githubLogin ?? null;
   const generation = connectionGeneration(connection);
   const organizationNotice = organizationNoticeFor(organization, connection);
-  // In an organization only its own installation is offered (REG-3091).
   const accounts = choosableAccounts(connection).filter(
     (target) =>
       organization === undefined ||
@@ -599,7 +492,6 @@ export function useAddWorkspaceCloudGit({
     setRestoreId(null);
   }
   const confirmed = selection?.scope === scope ? selection.row : undefined;
-  // A newer listing can revoke eligibility even while the sheet is open.
   const current =
     confirmed &&
     listing.repositories.find(
@@ -639,8 +531,6 @@ export function useAddWorkspaceCloudGit({
 
   const selectSource = (next: AddWorkspaceCloudSource, url?: string): void => {
     if (next === source) return;
-    // A URL entered on New project and the move to GitHub must survive
-    // the connection round trip as a single draft update.
     const nextInputs = url === undefined ? inputs : { ...inputs, url };
     if (nextInputs !== inputs) setInputs(nextInputs);
     setSource(next);
@@ -712,7 +602,6 @@ export function useAddWorkspaceCloudGit({
     selectedRepository,
     selectRepository,
     setProjectName: (projectName) => {
-      // A name alone belongs to the form. Persist it only for a GitHub round trip.
       if (source === 'cowork') setInputs({ ...inputs, projectName });
       else updateInputs({ projectName });
     },
@@ -795,11 +684,6 @@ function repositorySubmission({
   }
 }
 
-// ---------------------------------------------------------------------------
-// View
-// ---------------------------------------------------------------------------
-
-/** The step's `onReady`: readiness is read from the controller directly. */
 function ignoreReady(): void {}
 
 interface AccountLabel {
@@ -839,11 +723,6 @@ interface AccountChoicesProps {
   readonly githubLogin: string | null;
 }
 
-/**
- * The accounts the app is installed on, each a toggle that states its
- * condition as text. Choosing an unusable one is allowed: the Connect step
- * under it then says why and offers the fix, rather than an empty list.
- */
 function AccountChoices({
   state,
   source,
@@ -926,8 +805,6 @@ function RepositoryChoice({
   const { listing, selectedRepository } = state;
   const [open, setOpen] = useState(false);
   const hasSelection = selectedRepository !== undefined;
-  // A return from GitHub can mount both dialogs together. Let the base
-  // register its portal and focus target before presenting the sheet.
   useEffect(() => {
     if (hasSelection) return;
     const frame = requestAnimationFrame(() => setOpen(true));
@@ -1038,7 +915,6 @@ interface CapabilityStatusProps {
   readonly controller: GitHubCloudConnectionController;
 }
 
-/** Whether Create new can use the chosen account, and the fix when not. */
 function CreationCapabilityStatus({
   capability,
   controller,
@@ -1241,12 +1117,9 @@ function AddWorkspaceOrgGitHubNotice({
 
 export interface AddWorkspaceCloudGitSourceProps {
   readonly state: AddWorkspaceCloudGit;
-  /** The dialog's one controller. */
   readonly controller: GitHubCloudConnectionController;
   readonly source: AddWorkspaceRepositorySource;
-  /** A create is in flight: every control is locked. */
   readonly busy: boolean;
-  /** An input changed: a failure shown for the previous input no longer applies. */
   readonly onEdit: () => void;
 }
 
@@ -1274,7 +1147,6 @@ export function AddWorkspaceCloudGitSource({
       className="m-0 flex min-w-0 flex-col gap-4 border-0 p-0"
     >
       {state.organizationNotice !== null ? (
-        // The organization's installation can't be used: nothing else applies.
         <AddWorkspaceOrgGitHubNotice
           notice={state.organizationNotice}
           controller={controller}

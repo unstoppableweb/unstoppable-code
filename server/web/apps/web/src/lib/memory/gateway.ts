@@ -17,12 +17,7 @@ export interface GatewayRequestPolicy {
   maxRetries: number;
   signal?: AbortSignal;
   budget?: GatewayRequestBudget;
-  /** Opt in to digest-specific error classification; memory keeps legacy errors. */
   typedErrors?: boolean;
-  /**
-   * Awaited before every attempt, retries included; a rejection stops the
-   * call before that attempt is sent.
-   */
   beforeRequest?: () => Promise<void>;
 }
 
@@ -62,12 +57,6 @@ export class GatewayHttpError extends Error {
   }
 }
 
-/**
- * The HTTP status carried by a gateway failure, for allowlisted log metadata
- * only. Reads the typed {@link GatewayHttpError} and the legacy HTTP failure
- * (which also carries a numeric `status`); returns undefined for any other
- * error. Never reads or logs the error message.
- */
 export function gatewayHttpStatus(error: unknown): number | undefined {
   if (error instanceof GatewayHttpError) return error.status;
   if (
@@ -162,13 +151,7 @@ export async function fetchGatewayWithRetry(
           : 'AI Gateway configuration is invalid',
       );
     }
-    // Resolve configuration before charging the request budget. The budget is
-    // a count of gateway requests actually attempted, not local preflight
-    // failures that never reached fetch().
     if (policy.budget !== undefined) policy.budget.usedRequests += 1;
-    // Bound each attempt with an AbortController so a hung upstream connection
-    // fails fast instead of pinning the process-wide LLM concurrency slot for
-    // the lifetime of the process (mirrors GatewayReranker.rank()).
     const controller = new AbortController();
     let abortCause: 'timeout' | 'cancelled' | null = null;
     const cancel = (): void => {
@@ -196,11 +179,6 @@ export async function fetchGatewayWithRetry(
         signal: controller.signal,
       });
       if (response.ok) {
-        // Read the body while the abort timer is still armed. If the upstream
-        // sends headers then stalls the body, the timer aborts this read too
-        // rather than leaving response.json() unbounded (the previous design
-        // cleared the timer the moment headers arrived, so a stalled body could
-        // hang the caller's response.json() indefinitely).
         return await response.json();
       }
     } catch (error) {
@@ -220,8 +198,6 @@ export async function fetchGatewayWithRetry(
         await sleep(random() * (1000 * 4 ** retry), policy.signal);
         continue;
       }
-      // Aborted (timeout) or transport-level failure: retry with backoff so the
-      // slot is released and reclaimed instead of blocking forever.
       if (retry >= policy.maxRetries) {
         if (policy.typedErrors) throw new GatewayTransportError(error);
         throw error instanceof Error ? error : new Error(String(error));
@@ -233,14 +209,9 @@ export async function fetchGatewayWithRetry(
     }
     const retryable = response.status === 429 || response.status >= 500;
     if (!retryable || retry >= policy.maxRetries) {
-      // Credit/quota exhaustion is an operational pause, not a malformed
-      // episode. Preserve its status for the worker even with legacy callers.
       if (policy.typedErrors || response.status === 402) {
         throw new GatewayHttpError(response.status);
       }
-      // Legacy callers keep the plain Error class and message, but carry the
-      // numeric status so a log site can distinguish e.g. 401 from an exhausted
-      // 429 via gatewayHttpStatus() without parsing the message.
       throw Object.assign(
         new Error(`AI Gateway request failed with HTTP ${response.status}`),
         { status: response.status },

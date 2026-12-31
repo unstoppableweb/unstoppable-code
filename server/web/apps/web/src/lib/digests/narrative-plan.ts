@@ -155,7 +155,6 @@ export function planDigestNarrativeForModel(
   return chunkedPlan(normalizedCount, model, env, profile.chunkTargetItems);
 }
 
-/** Plans for the configured primary model, `DIGEST_LLM_MODEL`. */
 export function planDigestNarrative(
   totalCount: number,
   env: Record<string, string | undefined> = process.env,

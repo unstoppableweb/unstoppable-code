@@ -1,19 +1,3 @@
-// ---------------------------------------------------------------------------
-// Pull request action eligibility of a cloud repository worktree (REG-3025).
-// Pure.
-//
-// The server decides what the action row may offer, from the sandbox's git
-// sample and the PR status it just read, in the Portal vocabulary
-// (`RemoteControlWorktreePrActionsState`): the browser never re-implements merge
-// readiness, and every blocked state carries its reason. The git fields ride
-// along so the row can label its action (Commit, Push & Create PR, Push) and
-// send back the head it was offered for.
-//
-// Create (the `create_auto` action) pushes an unpublished branch first, so an
-// unpublished branch may create; uncommitted changes do not block it, the
-// row offers Commit before it.
-// ---------------------------------------------------------------------------
-
 import type {
   RemoteControlPrCreateBlockedReason,
   RemoteControlPrMergeBlockedReason,
@@ -41,11 +25,6 @@ function isOpen(
   return status?.state === 'open' || status?.state === 'draft';
 }
 
-/**
- * The checkout still at its merged pull request's head, with nothing local
- * on top (CAN-6505). GitHub's merge leaves the sandbox's base behind, so the
- * branch keeps reading as ahead of it although nothing is new.
- */
 export function atMergedHead(
   git: CloudPullRequestGitState | null,
   status: RemoteControlPrStatus | null,
@@ -55,7 +34,6 @@ export function atMergedHead(
   return (
     status?.state === 'merged' &&
     pull !== null &&
-    // Merged into another branch, the tracked base may still lack it.
     pull.baseRef === baseBranch &&
     git !== null &&
     git.headSha !== null &&
@@ -76,7 +54,6 @@ function createBlocked(
   if (git.branch === null) return 'detached_head';
   if (git.branch === baseBranch) return 'base_branch';
   if (merged) return 'no_changes';
-  // A branch behind its upstream is not refused: Create PR pulls first.
   return undefined;
 }
 
@@ -87,8 +64,6 @@ function mergeBlocked(
   if (!isOpen(status)) return 'no_pr';
   if (status.state === 'draft') return 'draft';
   if (status.hasConflicts === true) return 'conflicts';
-  // A sleeping worktree cannot report local changes; the merge is held to
-  // the PR head the card showed by GitHub's own sha guard.
   if (git !== null && (git.dirty || (git.ahead ?? 0) > 0)) {
     return 'local_changes';
   }
@@ -107,9 +82,7 @@ function mergeBlocked(
 export function projectPullRequestActions(input: {
   readonly git: CloudPullRequestGitState | null;
   readonly status: RemoteControlPrStatus | null;
-  /** The open PR's head SHA, used while the worktree cannot be sampled. */
   readonly prHeadSha: string | null;
-  /** The checkout is at its merged pull request's head (`atMergedHead`). */
   readonly atMergedHead?: boolean;
   readonly repository: CloudPullRequestRepository;
 }): CloudPullRequestActionState {
@@ -145,7 +118,6 @@ export function projectPullRequestActions(input: {
           ? {}
           : { mergeBlockedReason: mergeReason }),
         headSha: git?.headSha ?? (isOpen(status) ? input.prHeadSha : null),
-        // Merge pins GitHub's PR head, which a sandbox behind it lacks.
         prHeadSha: isOpen(status) ? input.prHeadSha : null,
         dirty: git?.dirty ?? false,
         ahead: git?.ahead ?? null,
@@ -160,10 +132,6 @@ export function projectPullRequestActions(input: {
   };
 }
 
-/**
- * A multi-repository worktree's repository whose refresh was refused
- * (REG-3023): shown, but offering nothing until a refresh reads it.
- */
 export function projectUnavailablePullRequestActions(
   repository: CloudPullRequestRepository,
 ): CloudPullRequestActionRepo {

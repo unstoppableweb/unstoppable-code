@@ -1,21 +1,3 @@
-// ---------------------------------------------------------------------------
-// Delivery admission for Linear trigger events (CAN-10230, CAN-10220 R6),
-// checked on every pass, not only at ingest:
-//
-// - The workspace's install must still be enabled, or the identity's queue
-//   is dropped `uninstalled` (an ingest that raced the revoke lands here).
-// - The account must still hold an active `linear` link for the identity,
-//   or the queue is dropped `unlinked`. Relinking to another computer keeps
-//   the queue: the link read now names the computer to send to.
-// - The link must pass `evaluateChannelLink` (flag, account, connection,
-//   pairing). An inactive account drops the queue `inactive`; anything else
-//   (flag off, paused connection, unpaired computer) keeps it waiting.
-//
-// Also the production composition: the receivers' wakes and the sweep all
-// run `deliverBotTriggers` with these deps, admitting each identity by its
-// source (a Bot's webhook URL, CAN-10218: `admitWebhookTriggerDelivery`).
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   createBotTriggerReconnectWake,
@@ -43,10 +25,6 @@ import {
 export interface LinearDeliveryAdmissionDeps {
   config(): LinearAppConfig | null;
   readonly installs: LinearAppInstallStore;
-  /**
-   * The account's active `linear` link for the identity through
-   * `evaluateChannelLink`, or null when there is none.
-   */
   evaluateLink(
     userId: number,
     organizationId: string,
@@ -54,7 +32,6 @@ export interface LinearDeliveryAdmissionDeps {
   ): Promise<ChannelLinkEvaluation | null>;
 }
 
-/** R6 for one Linear identity's queue; see the file comment. */
 export async function admitLinearTriggerDelivery(
   deps: LinearDeliveryAdmissionDeps,
   userId: number,
@@ -152,7 +129,6 @@ async function productionDeps(): Promise<BotTriggerDeliveryDeps> {
   };
 }
 
-/** A delivery pass for one account, as the receivers' wakes run it. */
 export async function deliverQueuedBotTriggers(userId: number): Promise<void> {
   await deliverBotTriggersOnWake(await productionDeps(), userId);
 }
@@ -160,10 +136,6 @@ export async function deliverQueuedBotTriggers(userId: number): Promise<void> {
 let reconnectWake: ((userIds: readonly number[]) => Promise<void>) | null =
   null;
 
-/**
- * The passes a relay computer-connected notice asks for (CAN-10425), as its
- * route runs them after answering. One queue per process.
- */
 export async function wakeBotTriggersOnReconnect(
   userIds: readonly number[],
 ): Promise<void> {
@@ -188,14 +160,8 @@ export async function wakeBotTriggersOnReconnect(
   await reconnectWake(userIds);
 }
 
-/**
- * How long one sweep keeps starting account passes. A pass started just
- * before it may still take the presence read, a session open and the
- * 20-second call: inside the job's 50 seconds.
- */
 export const BOT_TRIGGER_SWEEP_BUDGET_MS = 20_000;
 
-/** The sweep, as the `bot-trigger-sweep` job and its route run it. */
 export async function runBotTriggerOutboxSweep(): Promise<BotTriggerSweepTotals> {
   return sweepBotTriggerOutbox(
     await productionDeps(),

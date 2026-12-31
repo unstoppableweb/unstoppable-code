@@ -27,7 +27,6 @@ export const POST = internalRoute(
       });
       return Response.json({ terminalized, republished, hasMore });
     } catch (error) {
-      // The route wrapper logs the cause once, on the terminal request line.
       annotateRequestError(error);
       return jsonError(500, 'digest recovery failed');
     }

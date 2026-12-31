@@ -128,7 +128,6 @@ export const managedTaskCreateRefListRoute: ManagedHostRoute<
       source: 'live' as const,
       observedAt: context.now.toISOString(),
     };
-    // A cowork project has no repository to create from.
     if (project.workspace.executionKind !== 'REPOSITORY') {
       return {
         ok: true,
@@ -157,7 +156,6 @@ export const managedTaskCreateRefListRoute: ManagedHostRoute<
       return refused(listingError(error));
     }
 
-    // `consumed` counts source refs, so a trimmed page resumes after its last item.
     const entries = page.items.flatMap((ref, index) => {
       const item = refItem(ref, repository);
       return item === null ? [] : [{ item, consumed: index + 1 }];

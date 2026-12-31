@@ -23,6 +23,7 @@ import {
   ClaudeModLogNotices,
   ClaudeModStatusDrawer,
   ClaudeModsComposerNotice,
+  ClaudeProjectServersNotice,
   ClaudeModsSkippedHostProvider,
   useClaudeModBandKinds,
   useClaudeModSurface,
@@ -137,6 +138,25 @@ import type {
 } from '@canopy/ui-shared';
 import type { SerializedFileReference } from '@canopy/ui-rich/types';
 import { carriedComposerDrafts } from '@/lib/remote-control/composer-draft-cache';
+import { AttachmentSendDiscardedError } from '@/lib/remote-control/attachment-send-identity';
+import {
+  fileReferencesMatch,
+  refusedSend,
+} from '@/lib/remote-control/returned-sends';
+import {
+  bringBackChatDraft,
+  chatDraftFiles,
+  chatDraftText,
+  draftBroughtBackFrom,
+  keepReturnedSend,
+  moveChatDraft,
+  noteDraftBroughtBack,
+  onReturnedFiles,
+  onReturnedSend,
+  saveChatDraft,
+  sendDraftBack,
+  useChatDraftKey,
+} from '@/lib/remote-control/chat-drafts';
 import { RemoteControlUsageLimitBanner } from './remote-control-usage-limit-banner';
 import {
   OnboardingTipSlot,
@@ -240,10 +260,6 @@ const appliedTranscriptEpochsByClient = new WeakMap<
   Map<string, number>
 >();
 
-/**
- * The pipeline runs the background drawer saw live and the ones the user
- * dismissed, by `${chatId}\0${dedupeKey}`.
- */
 interface RunMemory {
   readonly seen: ReadonlySet<string>;
   readonly dismissed: ReadonlySet<string>;
@@ -259,7 +275,6 @@ function isHarnessWarning(message: RemoteControlChatMessage): boolean {
   );
 }
 
-/** Working-indicator label while the harness compacts context (REG-2943). */
 const COMPACTING_STATUS_LABEL = 'Compacting context…';
 
 const WARNING_HISTORY_UNAVAILABLE_MESSAGE_SUFFIX =
@@ -313,13 +328,6 @@ function sameIds(next: readonly string[], current: readonly string[]): boolean {
   );
 }
 
-/**
- * Harness notices (warnings, compactions) are not the agent's answer. Keep
- * them in the always-visible final suffix without letting them move the real
- * answer into the collapsed intermediate section: a trailing notice stays
- * after the answer, and a compaction that landed mid-turn is lifted out of
- * the collapsed tool activity so the banner is seen without expanding it.
- */
 export function keepHarnessWarningsWithFinalAnswer(
   messages: readonly RemoteControlChatMessage[],
   turnGroups: readonly RemoteControlChatTurnGroup[],
@@ -366,22 +374,16 @@ export function keepHarnessWarningsWithFinalAnswer(
       ...liftedCompactions,
       ...messageIds.slice(finalAnswerIndex),
     ];
-    // Already grouped this way: keep the turn itself.
     return sameIds(intermediateMessageIds, group.intermediateMessageIds) &&
       sameIds(finalMessageIds, group.finalMessageIds)
       ? group
       : { ...group, intermediateMessageIds, finalMessageIds };
   });
-  // Unchanged turns keep their array, so the transcript's memo holds.
   return regrouped.every((group, index) => group === turnGroups[index])
     ? turnGroups
     : regrouped;
 }
 
-/**
- * The built-in transcript's view with harness notices kept beside the answer,
- * applied in place so a warning never swaps the transcript out (CAN-10260).
- */
 function withHarnessWarnings(view: ChatTranscriptView): ChatTranscriptView {
   const turnGroups = keepHarnessWarningsWithFinalAnswer(
     view.messages,
@@ -392,7 +394,6 @@ function withHarnessWarnings(view: ChatTranscriptView): ChatTranscriptView {
     : { messages: view.messages, turnGroups };
 }
 
-/** As {@link withHarnessWarnings}, hiding the warning-history fallback notice. */
 function withHarnessWarningsNoFallback(
   view: ChatTranscriptView,
 ): ChatTranscriptView {
@@ -402,7 +403,6 @@ function withHarnessWarningsNoFallback(
   );
 }
 
-/** Preserve canonical model levels, including Low, for the shared effort panel. */
 export function toUiThinkingLevel(
   level: RemoteControlChatThinkingLevel | undefined,
 ): ThinkingLevel {
@@ -410,237 +410,90 @@ export function toUiThinkingLevel(
   return level;
 }
 
-/**
- * Web adapter around the shared `@canopy/ui-app` {@link ChatPanel} (CAN-742).
- *
- * Responsibilities:
- *  - seed the shared `@canopy/app-state` chat store's transcript for the active
- *    `chatId` from the poller-driven session snapshot (mapped from the browser
- *    `RemoteControlChatMessageView` shape to the neutral wire `RemoteControlChatMessage`), then
- *  - let `client.subscribe('chat.message')` (owned by the store) drive live
- *    deltas. It never hand-hydrates live frames — the store's multiplexer
- *    subscription delivers those.
- *  - forward the host send/stop transport to the shared panel.
- *
- * Must be rendered under a `CanopyClientProvider` (the portal page mounts one
- * around `RemoteControlShell`), so `useChatStore` resolves the portal-scoped client.
- *
- * `@`-mention file references serialized by the unified {@link ChatInput}
- * composer flow through the shared panel's send context
- * (`ChatPanelSendContext.fileReferences`) into the host `portal.chat.send`
- * payload. Composer settings persist per-browser via
- * `chat.persistTabSettings` (session-scoped storage in the web adapter) and are
- * restored on chat open through `chat.getTabSettings`; sends carry the live
- * settings inline, so the desktop honors them without any settings relay.
- */
+interface ComposerDraft {
+  text: string;
+  fileReferences: SerializedFileReference[];
+  revision: number;
+}
+
+function isEmptyComposerDraft(draft: Omit<ComposerDraft, 'revision'>): boolean {
+  return draft.text.trim() === '' && draft.fileReferences.length === 0;
+}
+
 export interface RemoteControlSharedChatPanelProps {
   readonly planReview?: RemoteControlChatPlanReview | null;
-  /** The question the agent waits on, asked in the composer. */
   readonly question?: ChatInputQuestion | null;
   readonly chatId: string;
-  /**
-   * False for teammate-granted chats whose settings remain owner-controlled.
-   * CAN-3290 intentionally keeps one owner composer and projects recipient
-   * policy through these gates. Revisit as capability composition when the
-   * shared composer is restructured across hosts, not during this UI polish.
-   */
   readonly ownerControlsEnabled?: boolean;
-  /** False when the viewer retains read access but cannot prompt or interrupt. */
   readonly promptingEnabled?: boolean;
-  /** A v1 chat, read-only on the web: a notice replaces the composer (CAN-7747). */
   readonly olderFormatChat?: boolean;
-  /** Starts a new chat beside this one, from the older-format notice. */
   readonly onCreateChat?: () => void;
-  /** The recipient grant was revoked; replace transcript and composer with one state. */
   readonly lostShareId?: string | null;
-  /** Host action rendered beside the latest transcript turn. */
   readonly renderLatestTurnAction?: (context: {
     readonly disabled: boolean;
   }) => ReactNode;
-  /** Optional host-specific notice placed directly above the composer. */
   readonly composerNotice?: ReactNode;
-  /** A custom Bot's chat: fold its silent background turns (BOTS-09). */
   readonly foldSilentRuns?: boolean;
   readonly forkContext?: ChatTranscriptProps['forkContext'];
-  /**
-   * Set for a worktree chat: the names its onboarding tip mentions
-   * (CAN-4904). The tip attaches to the composer's top edge.
-   */
   readonly worktreeTipContext?: OnboardingTipContext;
-  /**
-   * Text to put back in an empty composer, once per `key`: a first message
-   * the host sent for the user that did not go out.
-   */
   readonly restoreDraft?: { readonly key: string; readonly text: string };
-  /** Keeps the composer editable but sends nothing (see `ChatInput`). */
   readonly sendBlocked?: boolean;
-  /**
-   * Keeps the draft, in memory, for the next panel with the same key: a
-   * worktree's first composer is a new pane once its first chat exists.
-   */
   readonly draftCarryKey?: string;
-  /**
-   * Snapshot transcript for `chatId`, already mapped to the neutral wire shape.
-   * Seeds the store once per `chatId`; subsequent live deltas arrive via the
-   * store's own `chat.message` subscription.
-   */
+  readonly startedAsChatId?: string;
+  readonly firstSendAnswered?: boolean;
   readonly snapshotMessages: readonly RemoteControlChatMessage[];
+  readonly snapshotHasOlderMessages?: boolean;
   readonly watchedGitHubItems?: readonly RemoteControlWatcherEntity[];
   readonly onDeleteWatcher?: import('@canopy/ui-app').DeleteBackgroundTrayWatcher;
   readonly snapshotTurnGroups?: readonly RemoteControlChatTurnGroup[];
   readonly projectName?: string;
-  /** False when the host could not load this chat's latest snapshot. */
   readonly snapshotMessagesAuthoritative?: boolean;
-  /** Changes when this chat's authoritative transcript identity changes. */
   readonly transcriptEpoch?: number;
-  /** Authoritative host lifecycle for the latest relayed turn. */
   readonly turnActive?: boolean;
-  /** See `RemoteControlChatSummaryEntity.settingApplication`. */
   readonly settingApplication?: RemoteControlChatSettingApplication;
-  /** See `RemoteControlChatSummaryEntity.turnSettings`. */
   readonly turnSettings?: RemoteControlChatTurnSettings;
   readonly queuedMessages?: readonly RemoteControlQueuedMessage[];
   readonly waitingDelegationIds?: readonly string[];
-  /**
-   * This chat's background tasks, for the shared background drawer above
-   * the composer (turn-state phase 41e); its live subagents come from the
-   * transcript. The Portal has no task or agent Stop, so the drawer offers
-   * none.
-   */
   readonly backgroundProcesses?: readonly import('@canopy/protocol/remote-control/shell').RemoteControlBackgroundProcessEntity[];
-  /**
-   * Background tasks the host already holds in the portable shape (cloud
-   * chats: Core's task rows, CAN-4050), listed beside `backgroundProcesses`.
-   */
   readonly backgroundTasks?: readonly import('@canopy/protocol/background-tasks').BackgroundTask[];
-  /** What the host can do with `backgroundTasks`: the detail modal, Stop. */
   readonly backgroundTaskActions?: import('@canopy/ui-app').BackgroundTaskHostActions;
-  /** The drawer's Stop all background work (cloud chats, CAN-5205). */
   readonly onStopAllBackgroundWork?: () => Promise<boolean>;
-  /**
-   * A drawer section above the background work: the cloud warning that the
-   * work stops soon because the chat is idle (CAN-5280).
-   */
   readonly backgroundWorkNotice?: ReactNode;
-  /**
-   * The chat's live and queued background delegations, from its summary:
-   * the drawer counts those its transcript window does not reach.
-   */
   readonly backgroundDelegations?: number;
   readonly inputDelivery?: readonly import('@canopy/protocol/remote-control/shell').ChatInputDeliveryView[];
   readonly steeringCapabilities?: import('@canopy/protocol/remote-control/shell').ChatSteeringCapabilities;
-  /** Whether host queue mutations can address this chat's canonical id. */
   readonly queueTargetReady?: boolean;
-  /** Provider hint for the shared composer's thinking-level cycle. */
   readonly providerType?: string;
-  /** Receiving identity for agent-sent titles when the route cannot name it. */
   readonly receivingContext?: AgentSentReceivingContext;
-  /** Optional thinking-only hint; `unknown` suppresses legacy fallback. */
   readonly thinkingProviderHint?: string;
-  /**
-   * Send the drafted text through the host portal transport. Omit (e.g. while
-   * the relay is disconnected) to render the shared composer read-only — the
-   * shared ChatPanel disables its send control when `onSend` is absent.
-   *
-   * Receives the drafted `text` plus the panel-minted {@link ChatPanelSendContext}
-   * (CAN-1429). The portal host reads `context.optimisticLocalId` to roll a
-   * pre-host rejection back and `context.fileReferences` to carry serialized
-   * `@`-mention pills on the send payload; this component just forwards the
-   * callback to {@link ChatPanel} unchanged.
-   */
   readonly onSend?: (
     text: string,
     context: ChatPanelSendContext,
   ) => void | Promise<void>;
-  /** Stop the in-flight turn through the host portal transport. */
   readonly onStop?: () => void;
-  /** Remove a host-buffered queued entry before it has a canonical chat id. */
   readonly onCancelQueuedMessage?: (messageId: string) => boolean;
-  /** Buffered local queued ids not yet admitted by the host. */
   readonly pendingQueuedMessageIds?: ReadonlySet<string>;
-  /** Refreshes the worktree chat projection after a queue reorder commits. */
   readonly onQueueReordered?: () => void;
-  /**
-   * Whether the host is still fetching this chat's snapshot history. While true
-   * and the transcript is still empty, the shared panel shows a loading
-   * indicator instead of its generic "send a message" empty state (which would
-   * misleadingly imply the chat has no history).
-   */
   readonly historyLoading?: boolean;
-  /**
-   * Shown in place of an empty transcript when the chat itself can't be
-   * shown, such as a worktree whose chats couldn't load. `historyLoading`
-   * takes precedence.
-   */
   readonly emptyState?: ReactNode;
-  /**
-   * Copy for the {@link historyLoading} placeholder. Defaults to the
-   * history-fetch wording. A chat whose first send is still in flight uses
-   * {@link firstSendInFlight} instead.
-   */
   readonly historyLoadingLabel?: string;
-  /**
-   * The chat's first send is queued and has not produced a turn yet. Renders
-   * the shared "starting your chat" status under the queued bubble, inside
-   * the transcript column, instead of a full-area placeholder.
-   */
   readonly firstSendInFlight?: boolean;
-  /**
-   * The chat's worktree setup phase and creation time: a first turn that
-   * starts while its Git setup is pending reads as that setup, with a clock.
-   */
   readonly worktreeSetup?: Omit<ChatTranscriptWorktreeSetup, 'projectName'>;
-  /**
-   * The host holds this chat's first message until setup finishes: the
-   * composer shows Stop, which takes the message back.
-   */
   readonly firstMessageHeld?: boolean;
-  /**
-   * Chat-level provider usage-limit banner state from the chat summary
-   * (CAN-2601). When present, the shared composer renders the portal
-   * usage-limit banner directly above the input — the same placement as the
-   * desktop's composer banner. The raw limit frames are never part of the
-   * transcript.
-   */
   readonly usageLimit?: RemoteControlChatUsageLimit;
   readonly claudeConnectorAvailability?: ClaudeConnectorAvailability;
-  /**
-   * Connected session id + worktree scope, threaded into the unified
-   * {@link ChatInput} composer so the `@`-mention and `/`-command typeaheads
-   * (and the Commands popup) can query the portal editor service. Absent while
-   * the relay is disconnected, which keeps the typeaheads dormant.
-   */
   readonly sessionId?: string;
   readonly workspaceLocalId?: string;
   readonly worktreeLocalId?: string;
-  /** Active chat's model display label for the composer's model chip. */
   readonly modelLabel?: string;
-  /**
-   * Active chat's current model id (projected `RemoteControlChatSummaryEntity.model`),
-   * the connected desktop's projected model catalog, and its native-provider
-   * availability — threaded into the {@link ChatInput} model picker (CAN-1218).
-   * When {@link onSelectModel} is wired and the catalog is non-empty, the model
-   * chip becomes a live picker.
-   */
   readonly model?: string;
   readonly availableModels?: ModelCatalog;
   readonly modelLibraryScope?: 'app_advisor';
   readonly providerAvailability?: RemoteControlChatProviderAvailability;
-  /**
-   * Harness captured by the desktop for this started session (projected
-   * `executionHarness`); filters resumable model choices in the picker.
-   */
   readonly capturedHarness?: AgentExecutionHarness;
   readonly modelHarnessLocked?: boolean;
-  /**
-   * Running usage for the composer's context meter (REG-2943), projected on
-   * the cloud chat summary. Absent on hosts that do not report it, which
-   * hides the meter.
-   */
   readonly usage?: RemoteControlChatUsage;
-  /** Transient in-flight phase shown in the working indicator. */
   readonly streamingStatus?: RemoteControlChatStreamingStatus;
-  /** Fire a persistent `portal.chat.set_model` setter for the chosen model id. */
   readonly onSelectModel?: (
     modelId: string,
     harness?: AgentExecutionHarness,
@@ -648,103 +501,41 @@ export interface RemoteControlSharedChatPanelProps {
   readonly modelSelectionMode?: 'auto';
   readonly modelRoutingSupported?: boolean;
   readonly onSelectAuto?: () => void;
-  /**
-   * Full projected plugin selections + the persistent
-   * `portal.chat.set_plugin_selections` setter (CAN-1219). When both are wired,
-   * the Plugins chip becomes a live selector.
-   */
   readonly pluginSelections?: RemoteControlChatTabPluginSelections;
-  /** Project-default part of `pluginSelections`; see `ChatInputProps`. */
   readonly inheritedPluginSelections?: RemoteControlChatTabPluginSelections;
-  /** The stamp of the defaults `pluginSelections` used (CAN-9977). */
   readonly pluginDefaultsRevision?: string;
   readonly deferredPluginPolicy?: RemoteControlPluginsPickerProps['deferredTools'];
   readonly onChangePluginSelections?: (
     selections: RemoteControlChatTabPluginSelections,
     base?: PluginsPickerSaveBase,
   ) => void | Promise<void>;
-  /**
-   * Sign-in on add for the MCP servers a picker save or a Getting started
-   * row attaches (REG-3030); the leftovers show on the Activity rail.
-   */
   readonly mcpSignIn?: McpSignInOnAdd;
-  /** Selected capabilities the bundle could not carry; see `ChatInputProps`. */
   readonly pluginSelectionsUnavailable?: readonly CapabilityUnavailable[];
-  /** Relay connection status, used for the composer's reconnecting hint. */
+  readonly unreadPluginSelections?: RemoteControlPluginsPickerProps['unreadSelections'];
   readonly visibleStatus?: RemoteControlConnectionStatus;
-  /**
-   * Optimistic fast-mode toggle (no projected value yet — CAN-1217). Carried
-   * inline on send via `modelConfig.fastMode`; the composer only renders the
-   * chip when the provider supports it (Codex).
-   */
   readonly fastMode?: boolean;
   readonly fastModeSupported?: boolean;
   readonly onFastModeChange?: (next: boolean) => void;
-  /**
-   * Exact effective Codex speed. `ultrafast` shows the desktop-managed state
-   * on the fast chip instead of a Regular or Fast indicator.
-   */
   readonly speed?: CodexSpeed;
-  /**
-   * Fire a persistent `portal.chat.set_plan_mode` setter when the plan chip is
-   * toggled (CAN-1217), in addition to the shared store's optimistic toggle.
-   * Receives the next plan-mode value.
-   */
   readonly onPlanModeCommand?: (next: boolean) => Promise<boolean>;
-  /** Whether this row's host can enable and submit plan mode. */
   readonly canUsePlanMode?: boolean;
-  /**
-   * Fire a persistent `portal.chat.set_thinking_level` setter when the thinking
-   * chip is cycled (CAN-1217). Receives the next UI thinking level.
-   */
   readonly onThinkingLevelCommand?: (next: ThinkingSetting) => void;
-  /** Host-resolved visual level for an implicit default or pending setter. */
   readonly thinkingLevelOverride?: ThinkingLevel;
-  /** Show the explicit Default/reset state for hosts that support it. */
   readonly allowThinkingDefault?: boolean;
   readonly thinkingDefaultSelected?: boolean;
-  /** Multi-repo directory-picker inputs (worktree multi-repo workspaces only). */
   readonly multiRepo?: boolean;
   readonly childRepos?: DirectoryPickerOption[];
   readonly selectedRepoId?: string;
   readonly onSelectRepo?: (repoId: string | undefined) => void;
-  /** Locks the directory picker once the active chat's session has started. */
   readonly directorySessionLocked?: boolean;
-  /**
-   * Interactive AskUserQuestion surface (projected states + answer/dismiss
-   * callbacks). When provided, the shared transcript renders interactive
-   * question cards / read-only answer bubbles instead of raw tool JSON. Absent
-   * keeps the generic tool-call rendering.
-   */
   readonly askUserInteraction?: AskUserQuestionInteraction | null;
   readonly onOpenCode?: (selection: RemoteControlCodeViewerSelection) => void;
 }
 
-/** Map the snapshot's per-chat view messages into seedable wire messages. */
 export function snapshotChatMessages(
   views: readonly RemoteControlChatMessageView[],
 ): RemoteControlChatMessage[] {
   return views.map(viewToRemoteControlChatMessage);
-}
-
-function fileReferencesMatch(
-  left: readonly SerializedFileReference[],
-  right: readonly SerializedFileReference[],
-): boolean {
-  return (
-    left.length === right.length &&
-    left.every((reference, index) => {
-      const other = right[index];
-      return (
-        other !== undefined &&
-        reference.displayPath === other.displayPath &&
-        reference.absolutePath === other.absolutePath &&
-        reference.repoName === other.repoName &&
-        reference.kind === other.kind &&
-        reference.textStart === other.textStart
-      );
-    })
-  );
 }
 
 export function RemoteControlSharedChatPanel({
@@ -762,9 +553,12 @@ export function RemoteControlSharedChatPanel({
   restoreDraft,
   sendBlocked = false,
   draftCarryKey,
+  startedAsChatId,
+  firstSendAnswered = false,
   usageLimit,
   claudeConnectorAvailability,
   snapshotMessages,
+  snapshotHasOlderMessages,
   watchedGitHubItems,
   onDeleteWatcher,
   snapshotTurnGroups,
@@ -822,6 +616,7 @@ export function RemoteControlSharedChatPanel({
   deferredPluginPolicy,
   mcpSignIn,
   pluginSelectionsUnavailable,
+  unreadPluginSelections,
   visibleStatus = 'active',
   fastMode,
   fastModeSupported,
@@ -865,8 +660,6 @@ export function RemoteControlSharedChatPanel({
     ],
   );
   const client = useCanopyClient();
-  // Chat visuals read from the paired computer (CAN-7432); a cloud chat
-  // serves none.
   const visualsEnabled = capabilities.chatVisuals === true;
   const visualHost = useDirectChatVisualHost(
     client,
@@ -875,8 +668,6 @@ export function RemoteControlSharedChatPanel({
     worktreeLocalId,
     chatId,
   );
-  // The summary is authoritative: no ids means none are waiting. Keyed by
-  // content so an equal array from a new snapshot does not rehydrate.
   const waitingDelegationIdsKey = (waitingDelegationIds ?? []).join('\n');
   const backgroundTasks = useMemo(
     () =>
@@ -890,11 +681,6 @@ export function RemoteControlSharedChatPanel({
           ],
     [backgroundProcesses, hostBackgroundTasks],
   );
-  // A cloud chat's delegates, live (CAN-6303): its cards keep the first
-  // snapshot, so the tray, the cards and Stop read the current one. The
-  // snapshot gets a turn's messages only when the turn ends, so the cards a
-  // running turn has streamed are added after its own (CAN-6788): the tray
-  // lists those delegates, with Stop all, while the parent works.
   const liveDelegationCards = useLiveDelegationCards(chatId);
   const delegationMessages = useMemo(
     () =>
@@ -939,9 +725,6 @@ export function RemoteControlSharedChatPanel({
     backgroundDelegations -
       backgroundAgents.filter((agent) => agent.kind === 'delegate').length,
   );
-  // A worktree chat's pipeline runs, from its run host. Live runs belong
-  // to the drawer. Finished records remain in chat and are also available
-  // from completed-work history until hidden. Memory lasts with the panel.
   const pipelineRunHost = usePipelineRunReceiptHost();
   const knownRuns = useMemo(
     () =>
@@ -981,8 +764,6 @@ export function RemoteControlSharedChatPanel({
     .filter((run) => !isFinishedTrayRun(run.status))
     .map((run) => `${chatId}\0${run.id}`)
     .join('\n');
-  // Marks live runs seen while rendering, so a run that finishes between
-  // renders is still held.
   const unseenLive =
     liveKnownRunsKey === ''
       ? []
@@ -1016,8 +797,6 @@ export function RemoteControlSharedChatPanel({
       liveRunKeysKey ? new Set(liveRunKeysKey.split('\n')) : undefined,
     [liveRunKeysKey],
   );
-  // Stop sits under the run cards' Cancel gate; the Portal has no Respond
-  // or Resume yet.
   const onCancelRun = pipelineRunHost?.actions.onCancel;
   const runExecutionIds = knownRuns.executionIds;
   const stopRun = useMemo(
@@ -1030,8 +809,6 @@ export function RemoteControlSharedChatPanel({
           },
     [onCancelRun, runExecutionIds],
   );
-  // The chat pane's provider (`RemoteControlSubagentChatActionsProvider`) opens a
-  // subagent's chat panel, as the transcript's agent cards do.
   const { onOpenSubagentChat } = useSubagentChatActions();
   const stableWaitingDelegationIds = useMemo(
     (): readonly string[] =>
@@ -1039,8 +816,13 @@ export function RemoteControlSharedChatPanel({
     [waitingDelegationIdsKey],
   );
   const brand = useBrandOptional();
-  // A directly controlled computer (CAN-5985) has no Portal session: its
-  // composer stores attachments on the computer through its own client.
+  const appIcon = useMemo(
+    () =>
+      brand ? (
+        <BrandLogo brand={brand} size={14} aria-hidden={true} />
+      ) : undefined,
+    [brand],
+  );
   const directClient = useDirectComposerClient();
   const directAttachments =
     directClient !== null &&
@@ -1211,16 +993,6 @@ export function RemoteControlSharedChatPanel({
       ],
     );
 
-  // Agent links to files in the working directory open the file viewer
-  // (CAN-3172). Cloud resolves against the sandbox; paired Remote Control
-  // asks the desktop to resolve against its canonical workspace roots.
-  //
-  // A resolve can be slow (cloud sandboxes take seconds), so the result is
-  // dropped when a newer link opens or the link's target changed in flight:
-  // a different chat, worktree, or client, or the panel unmounted. `onOpenCode`
-  // is deliberately not part of that identity. Hosts rebuild it on every
-  // render, and a re-render must not turn a slow link "unavailable"; the
-  // latest callback is read from a ref when the resolve lands instead.
   const currentFileLinkContext = useRef<object | null>(null);
   const latestOnOpenCode = useRef(onOpenCode);
   useLayoutEffect(() => {
@@ -1370,7 +1142,6 @@ export function RemoteControlSharedChatPanel({
           requestContext === null ||
           currentFileLinkContext.current !== requestContext
         ) {
-          // Rejection restores the shared anchor to idle so it can be retried.
           throw new DOMException('File link opening canceled', 'AbortError');
         }
         if (resolution === null || openCode === undefined) return false;
@@ -1405,25 +1176,29 @@ export function RemoteControlSharedChatPanel({
     worktreeLocalId,
     chatId,
   ]);
-  // The unified composer is a controlled input; the panel owns its draft text
-  // so a send can clear it (which also resets the Slate editor).
-  const [composerDraft, setComposerDraft] = useState<{
-    text: string;
-    fileReferences: SerializedFileReference[];
-    revision: number;
-  }>(() => ({
-    text: '',
-    fileReferences: [],
-    ...(draftCarryKey === undefined
-      ? {}
-      : carriedComposerDrafts.get(draftCarryKey)),
-    // Recovery can outlive this panel. Keep the accepted-clear revision in
-    // the same client/target lifetime instead of resetting it on remount.
+  const draftKeyOf = useChatDraftKey();
+  const draftKey = draftKeyOf(chatId);
+  const startedAsDraftKey =
+    startedAsChatId === undefined ? undefined : draftKeyOf(startedAsChatId);
+  const openingDraft = (
+    movedFrom = startedAsDraftKey,
+    shown?: ComposerDraft,
+  ): Omit<ComposerDraft, 'revision'> => {
+    const saved = chatDraftText(draftKey, movedFrom, shown);
+    const carried =
+      draftCarryKey === undefined
+        ? undefined
+        : carriedComposerDrafts.get(draftCarryKey);
+    return carried !== undefined && isEmptyComposerDraft(saved)
+      ? carried
+      : saved;
+  };
+  const [composerDraft, setComposerDraft] = useState<ComposerDraft>(() => ({
+    ...openingDraft(),
     revision:
       composerRecoveries.get(client)?.draftRevisions.get(recoveryTargetKey) ??
       0,
   }));
-  const currentChatIdRef = useRef(chatId);
   const recoveryRegistry = useMemo(() => {
     const existing = composerRecoveries.get(client);
     if (existing) return existing;
@@ -1470,7 +1245,6 @@ export function RemoteControlSharedChatPanel({
   const recoveryMessages = useChatStore((state) =>
     pendingRecovery ? state.threads[chatId]?.messages : undefined,
   );
-  // Cloud sends refused before any turn: their drafts may come back (CAN-6401).
   const sendRefusedUserMessageIds = useSyncExternalStore(
     conversationV2SendRefusals.subscribe,
     useCallback(
@@ -1522,9 +1296,6 @@ export function RemoteControlSharedChatPanel({
       }) ?? [],
     [recoveryMessages],
   );
-  useLayoutEffect(() => {
-    currentChatIdRef.current = chatId;
-  }, [chatId]);
   const setComposerText = useCallback((value: string): void => {
     setComposerDraft((current) =>
       current.text === value
@@ -1546,29 +1317,34 @@ export function RemoteControlSharedChatPanel({
     },
     [],
   );
-  // Clear the draft when the active chat changes so composer text never leaks
-  // across chats. Uses the derived-state-from-previous-render pattern (adjust
-  // state during render, not in an effect) so it stays clear of the
-  // setState-in-effect rule and applies before the composer paints.
-  // A composer that carries its draft (`draftCarryKey`) takes it back instead.
-  const [draftChatId, setDraftChatId] = useState(chatId);
-  if (chatId !== draftChatId) {
-    setDraftChatId(chatId);
-    setComposerDraft((current) => ({
-      text: '',
-      fileReferences: [],
-      ...(draftCarryKey === undefined
-        ? {}
-        : carriedComposerDrafts.get(draftCarryKey)),
-      revision: current.revision + 1,
-    }));
+  const [openDraftKey, setOpenDraftKey] = useState(draftKey);
+  const [composerGeneration, setComposerGeneration] = useState(0);
+  const composerKey = String(composerGeneration);
+  const currentComposerKeyRef = useRef(composerKey);
+  useLayoutEffect(() => {
+    currentComposerKeyRef.current = composerKey;
+  }, [composerKey]);
+  if (draftKey !== openDraftKey) {
+    setOpenDraftKey(draftKey);
+    const continuesComposer =
+      draftBroughtBackFrom(openDraftKey) === draftKey ||
+      (openDraftKey === startedAsDraftKey &&
+        (draftCarryKey === undefined || draftCarryKey === startedAsDraftKey));
+    const opened = continuesComposer
+      ? openingDraft(openDraftKey, composerDraft)
+      : openingDraft();
+    if (
+      !continuesComposer ||
+      opened.text !== composerDraft.text ||
+      chatDraftFiles(draftKey).length > 0
+    ) {
+      setComposerGeneration(composerGeneration + 1);
+      setComposerDraft({ ...opened, revision: composerDraft.revision + 1 });
+    }
   }
   useEffect(() => {
     if (draftCarryKey === undefined) return;
-    if (
-      composerDraft.text.trim() === '' &&
-      composerDraft.fileReferences.length === 0
-    ) {
+    if (isEmptyComposerDraft(composerDraft)) {
       carriedComposerDrafts.delete(draftCarryKey);
     } else {
       carriedComposerDrafts.set(draftCarryKey, {
@@ -1577,12 +1353,39 @@ export function RemoteControlSharedChatPanel({
       });
     }
   }, [composerDraft, draftCarryKey]);
-  // Restore a draft the guest stashed on their way to sign in (see
-  // `guest-draft-store`), but only into the chat it came from. A one-shot mount
-  // effect rather than a lazy initializer: `/chat` is server-rendered, so
-  // seeding rendered composer content from `localStorage` during the first
-  // client render would be a hydration mismatch. Bumping `revision` is what
-  // re-seeds the Slate editor with the text and mention pills.
+  const shownDraftKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    const previous = shownDraftKeyRef.current;
+    shownDraftKeyRef.current = draftKey;
+    if (previous !== null && draftBroughtBackFrom(previous) === draftKey)
+      sendDraftBack(previous);
+    if (startedAsDraftKey === undefined || startedAsDraftKey === draftKey)
+      return undefined;
+    if (previous !== draftKey) {
+      if (
+        !firstSendAnswered &&
+        previous !== null &&
+        previous !== startedAsDraftKey
+      )
+        noteDraftBroughtBack(startedAsDraftKey, draftKey);
+      moveChatDraft(startedAsDraftKey, draftKey);
+    }
+    const bringBack = (): void =>
+      bringBackChatDraft(startedAsDraftKey, draftKey, firstSendAnswered);
+    bringBack();
+    const stopSends = onReturnedSend(bringBack);
+    const stopFiles = onReturnedFiles(bringBack);
+    return (): void => {
+      stopSends();
+      stopFiles();
+    };
+  }, [draftKey, firstSendAnswered, startedAsDraftKey]);
+  useEffect(() => {
+    saveChatDraft(draftKey, {
+      text: composerDraft.text,
+      fileReferences: composerDraft.fileReferences,
+    });
+  }, [composerDraft, draftKey]);
   const stagedChatRef = useRef<string | null>(null);
   const stagedFocusFrameRef = useRef<number | undefined>(undefined);
   useEffect(
@@ -1593,8 +1396,6 @@ export function RemoteControlSharedChatPanel({
     [chatId],
   );
   const tryItToast = useOptionalRemoteControlToastStore();
-  // The chat's Claude Mod surface, pushed by the directly controlled computer
-  // (CAN-7436). Worktree chats only: the desktop's session bridge addresses a chat by worktree.
   const modChat = useMemo(
     () =>
       workspaceLocalId !== undefined &&
@@ -1606,11 +1407,8 @@ export function RemoteControlSharedChatPanel({
   );
   const { logs: modLogs } = useClaudeModSurface(modChat);
   const modBandKinds = useClaudeModBandKinds(modChat);
-  // Attachments live only in the composer; the Mod focus rule counts them.
   const [composerAttachmentsPending, setComposerAttachmentsPending] =
     useState(false);
-  // A Mod's toast shows as the web's own, under the Mod's name; its text
-  // can hold conversation content, as on desktop.
   useClaudeModSurfaceToasts(modChat, (toast) =>
     tryItToast?.add({
       type: 'info',
@@ -1619,8 +1417,6 @@ export function RemoteControlSharedChatPanel({
     }),
   );
   useEffect(() => {
-    // Scoped to this chat: the store leaves a draft addressed elsewhere in
-    // place, so a sibling composer mounting first cannot consume it.
     const draft = takeGuestDraft(CHAT_SHELL_SESSION_ID, {
       kind: 'chat',
       chatId,
@@ -1629,9 +1425,6 @@ export function RemoteControlSharedChatPanel({
     if (draft.tryItLaunch?.intent === 'stage-draft') {
       stagedChatRef.current = chatId;
     }
-    // Reading `localStorage` is exactly the external-system synchronization
-    // effects are for, and the read is one-shot (it clears the entry), so this
-    // cannot cascade.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setComposerDraft((current) => {
       const appended =
@@ -1658,9 +1451,6 @@ export function RemoteControlSharedChatPanel({
         revision: current.revision + 1,
       };
     });
-    // Mount-only by design: the read clears the entry, so re-running on a
-    // `chatId` change would find nothing anyway — and the render-time reset
-    // above is what clears the composer across chats.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -1707,7 +1497,6 @@ export function RemoteControlSharedChatPanel({
         })
       )
         return;
-      // Let route focus restoration finish before focusing the accepted draft.
       stagedFocusFrameRef.current = requestAnimationFrame(() => {
         stagedFocusFrameRef.current = undefined;
         focus();
@@ -1722,8 +1511,6 @@ export function RemoteControlSharedChatPanel({
     [chatId, composerDraft, tryItToast],
   );
 
-  // Like a failed send's own restore: only into a composer the user has not
-  // typed in since, and with a revision bump that re-seeds the editor.
   const restoredDraftKeyRef = useRef<string | null>(null);
   useEffect(() => {
     if (!restoreDraft || restoredDraftKeyRef.current === restoreDraft.key)
@@ -1743,8 +1530,6 @@ export function RemoteControlSharedChatPanel({
   const snapshotHasWarningHistoryFallback = snapshotMessages.some(
     isWarningHistoryUnavailable,
   );
-  // The portal-scoped client changes on a re-pair (new session id), yielding a
-  // fresh provider-scoped store that this component seeds from current history.
   const searchCloudFileMentions = useCloudFileMentionSearch({
     client,
     enabled: workspaceLocalId !== undefined && isCloudLocalId(workspaceLocalId),
@@ -1752,9 +1537,6 @@ export function RemoteControlSharedChatPanel({
     worktreeLocalId,
     chatId,
   });
-  // A failed reload projects an empty snapshot, which is not evidence that the
-  // prior fallback became stale. Retain each chat's last authoritative
-  // visibility across navigation until that chat produces a successful snapshot.
   const [warningFallbackState, setWarningFallbackState] = useState<{
     client: typeof client;
     visibilityByChat: Record<string, boolean>;
@@ -1797,10 +1579,6 @@ export function RemoteControlSharedChatPanel({
       },
     });
   }
-  // Zustand store actions are closure-based (they capture `set`/`get`, never
-  // `this`), so selecting `hydrate` by reference and calling it is safe.
-  // Keep the host's snapshot hydrate protected even when the nested shared
-  // panel is not mounted yet (for example while its transcript chunk loads).
   useRetainChatThread(chatId);
   const hydrate = useChatStore((state) => state.hydrate);
   const getResidencyGeneration = useChatStore(
@@ -1808,17 +1586,11 @@ export function RemoteControlSharedChatPanel({
   );
   const setPlanMode = useChatStore((state) => state.setPlanMode);
   const pendingPlanMutations = useRef(new Map<string, symbol>());
-  // A pane kept mounted behind another tab releases its thread, so showing it
-  // again re-runs both hydrates below.
   const paneVisible = useContext(ChatThreadVisibleContext);
-  // With the web core flag on, the web core writes this cloud chat's
-  // transcript and live reply (CAN-6092); the host keeps its status and queue.
   const cloudThread = useCloudChatLive(chatId, paneVisible, {
     workspaceLocalId,
     worktreeLocalId,
   });
-  // The host's last turnActive for this chat: its turn ending settles a reply
-  // the thread already finished, since the thread leaves status to the host.
   const hostTurnActive = useRef<{ chatId: string; active: boolean } | null>(
     null,
   );
@@ -1843,9 +1615,6 @@ export function RemoteControlSharedChatPanel({
     };
   }, [chatId, transcriptEpoch]);
 
-  // An evicted cloud thread reopens from the page snapshot, which lacks rows
-  // that streamed while no view showed it, so also fetch the newest history.
-  // Declared before the snapshot hydrate, which clears `historyIncomplete`.
   const recoveryRead = useRef<{ chatId: string; token: number } | null>(null);
   useEffect(() => {
     if (!paneVisible || !chatId?.startsWith('cloud:') || cloudThread !== null)
@@ -1853,7 +1622,6 @@ export function RemoteControlSharedChatPanel({
     if (chatStoreApi.getState().threads[chatId]?.historyIncomplete === true) {
       markCloudHistoryRecoveryNeeded(chatStoreApi, chatId);
     }
-    // One read at a time: the cloud client is rebuilt as shell state changes.
     const token = beginCloudHistoryRecovery(chatStoreApi, chatId);
     if (token === undefined) return;
     recoveryRead.current = { chatId, token };
@@ -1872,8 +1640,10 @@ export function RemoteControlSharedChatPanel({
           });
           settleCloudHistoryRecovery(chatStoreApi, chatId, token, landed);
           if (!landed) return;
-          hydrate(chatId, chunk.messages, { residencyGeneration });
-          // Older pages continue from the newest page just read.
+          hydrate(chatId, chunk.messages, {
+            residencyGeneration,
+            hasOlderMessages: chunk.nextCursor != null,
+          });
           page.cursor = chunk.nextCursor;
         },
         (): void => {
@@ -1890,8 +1660,6 @@ export function RemoteControlSharedChatPanel({
     paneVisible,
     transcriptEpoch,
   ]);
-  // A read that outlives its pane must not settle against that pane's
-  // frozen window; leave the recovery needed for the next pane instead.
   useEffect(
     () => (): void => {
       const read = recoveryRead.current;
@@ -1902,9 +1670,6 @@ export function RemoteControlSharedChatPanel({
     [chatStoreApi, chatId],
   );
 
-  // Re-apply each authoritative snapshot growth. `hydrate` is merge-capable:
-  // a later full-history response fills older rows while retaining live and
-  // optimistic frames that arrived after the cached tail.
   useEffect(() => {
     if (!chatId) return;
     let appliedEpochs = appliedTranscriptEpochsByClient.get(client);
@@ -1912,10 +1677,6 @@ export function RemoteControlSharedChatPanel({
       appliedEpochs = new Map();
       appliedTranscriptEpochsByClient.set(client, appliedEpochs);
     }
-    // The host can replace a transcript (bumping its epoch) while no panel
-    // shows the chat, after cached rows already reached the store. Treat an
-    // unseen chat as epoch 0, the initial merge, so a later epoch replaces
-    // those rows on first open instead of merging with them.
     const previousEpoch = appliedEpochs.get(chatId) ?? 0;
     const replaceMessages = previousEpoch !== transcriptEpoch;
     appliedEpochs.set(chatId, transcriptEpoch);
@@ -1926,10 +1687,10 @@ export function RemoteControlSharedChatPanel({
       hostTurnActive.current.active;
     if (turnActive !== undefined)
       hostTurnActive.current = { chatId, active: turnActive };
-    // While the web core serves this chat, the store keeps only the runtime
-    // state below: the thread's claim fences REST messages (CAN-6092).
     hydrate(chatId, snapshotMessages, {
       replaceMessages,
+      hasOlderMessages:
+        cloudThread === null ? snapshotHasOlderMessages : undefined,
       ...(turnEnded ? { status: 'idle' as const } : {}),
       turnActive,
       queuedMessages,
@@ -1951,6 +1712,7 @@ export function RemoteControlSharedChatPanel({
     chatId,
     cloudThread,
     snapshotMessages,
+    snapshotHasOlderMessages,
     transcriptEpoch,
     turnActive,
     queuedMessages,
@@ -1987,7 +1749,10 @@ export function RemoteControlSharedChatPanel({
           : undefined;
       if (!isTranscriptPageForCurrentWindow(requestedIdentity, currentIdentity))
         return;
-      hydrate(chatId, chunk.messages, { residencyGeneration });
+      hydrate(chatId, chunk.messages, {
+        residencyGeneration,
+        hasOlderMessages: chunk.nextCursor != null,
+      });
       page.cursor = chunk.nextCursor;
     } finally {
       page.loading = false;
@@ -1997,16 +1762,6 @@ export function RemoteControlSharedChatPanel({
   useEffect(() => {
     if (chatId) client.activateChat?.(chatId);
   }, [client, chatId]);
-
-  // Restore persisted composer settings (plan mode / thinking level) once per
-  // (client, chat) via `chat.getTabSettings` — the counterpart of the store's
-  // `chat.persistTabSettings`. On web the read is session-scoped browser
-  // storage (no network), so it resolves before a user can realistically
-  // toggle anything; `seedTabSettings` applies without re-persisting.
-
-  // Thread the brand app icon into the shared transcript so tool/agent cards and
-  // the collapsed-turn "app" chip render the product logo (matching desktop and
-  // the sibling standalone view), rather than the shared neutral wrench fallback.
 
   const seedTabSettings = useChatStore((state) => state.seedTabSettings);
   const setThinkingLevel = useChatStore((state) => state.setThinkingLevel);
@@ -2029,18 +1784,12 @@ export function RemoteControlSharedChatPanel({
           seedTabSettings(chatId, settings, { ifAbsent: true });
         }
       })
-      .catch(() => {
-        // No persisted settings (or an inert host stub): keep store defaults.
-      });
+      .catch(() => {});
   }, [client, chatId, seedTabSettings]);
 
-  // `firstSendInFlight` follows the poller snapshot; live turn events can fill
-  // the transcript first, and the status must not outlive an empty chat.
   const transcriptHasMessages = useChatStore(
     (state) => (state.threads[chatId]?.messages.length ?? 0) > 0,
   );
-  // The host holds this chat's first turn for its worktree's setup; the
-  // composer offers Stop for it as for any running turn, whoever sent it.
   const worktreeSetupPhase = worktreeSetup?.phase;
   const firstTurnHeldForSetup = useChatStore((state) => {
     const thread = state.threads[chatId];
@@ -2058,9 +1807,6 @@ export function RemoteControlSharedChatPanel({
       worktreeSetupPhase,
     );
   });
-  // The worktree tip shows only to a first-time worktree user (CAN-5005),
-  // so it needs this chat's own history. No thread yet, a history fetch in
-  // flight, or a snapshot the host could not load is not an empty chat.
   const worktreeTipTranscript = useChatStore(
     (state): 'loading' | 'empty' | 'used' => {
       const thread = state.threads[chatId];
@@ -2085,11 +1831,6 @@ export function RemoteControlSharedChatPanel({
           },
     [worktreeSetup, projectName],
   );
-  // The setup clock runs from the worktree's creation; a row without it
-  // (an older paired desktop) falls back to the first send's queue time.
-  // The panel's mount time stands in for now, except that an origin recorded
-  // since then is already past; the ticker shows a skewed future origin as
-  // 0:00 until it catches up.
   const [mountedAtMs] = useState(() => Date.now());
   const setupCreatedAt = worktreeSetup?.createdAt;
   const setupCreatedAtMs =
@@ -2118,14 +1859,13 @@ export function RemoteControlSharedChatPanel({
     firstSendStartingStatus !== null ? (
       <TurnWorkHeader
         starting
+        startedAt={firstSendQueuedAtMs}
         {...(firstSendStartingStatus.kind === 'setup'
           ? { setup: firstSendStartingStatus }
           : {})}
         dataTestId="remote-control-chat-first-send-pending"
       />
     ) : undefined;
-  // The transcript has not arrived: the measured message rows stand in for
-  // it, so the conversation lands where the bars were.
   const transcriptEmptyState = historyLoading ? (
     <div data-testid="remote-control-chat-history-loading" className="h-full">
       <ChatTranscriptSkeleton slowNote={historyLoadingLabel} />
@@ -2134,8 +1874,6 @@ export function RemoteControlSharedChatPanel({
     hostEmptyState
   );
 
-  // An ended cloud chat's continuation (`continuing`) keeps the ordinary
-  // working label: the resume is silent.
   const workingStatusLabel =
     streamingStatus === 'compacting' ? COMPACTING_STATUS_LABEL : null;
   const composerQuestions = useMemo(
@@ -2143,8 +1881,6 @@ export function RemoteControlSharedChatPanel({
     [question],
   );
 
-  // Skipped-Mod notices act for the directly controlled computer's chat;
-  // cloud chats load no Mods.
   const router = useRouter();
   const modsSkippedHost = useMemo<ClaudeModsSkippedHost | null>(() => {
     if (
@@ -2169,9 +1905,6 @@ export function RemoteControlSharedChatPanel({
       },
     };
   }, [chatId, router, selectedRepoId, workspaceLocalId, worktreeLocalId]);
-  // The composer's skipped-Mod notice reads the directly controlled
-  // computer's forecast for this chat (CAN-7436); the hook reads nothing
-  // without a direct client with Mod admission.
   const pluginSelectionsKey = useMemo(
     () => JSON.stringify(pluginSelections ?? null),
     [pluginSelections],
@@ -2190,8 +1923,6 @@ export function RemoteControlSharedChatPanel({
     <AskUserQuestionInteractionProvider
       value={askUserInteraction ?? null}
       composerQuestions={composerQuestions}
-      // A host that passes `question` routes every pending question to the
-      // composer, one at a time, so the transcript keeps no question card.
       composerAsks={question !== undefined}
     >
       <DeliverableInteractionProvider value={deliverableInteraction}>
@@ -2202,16 +1933,11 @@ export function RemoteControlSharedChatPanel({
                 visualHost={visualHost}
                 managedDelegations={cloudDelegations.live}
               >
-                {/* One composer notice at a time for this chat, across the
-                    panel's queue list and the composer it renders. */}
                 <ComposerNoticeScope scopeKey={chatId}>
                   <ClaudeModsSkippedHostProvider value={modsSkippedHost}>
                     <ChatPanel
                       composerWorkDrawer
-                      // Composite key: a chat/worktree switch REMOUNTS the panel so its
-                      // unmount cleanup releases any in-flight queue edit lock with the
-                      // correctly captured entry/target pair.
-                      key={`${workspaceLocalId ?? ''}:${worktreeLocalId ?? ''}:${chatId}`}
+                      key={`${workspaceLocalId ?? ''}:${worktreeLocalId ?? ''}:${composerGeneration}`}
                       onLoadOlder={
                         chatId.startsWith('cloud:') ? loadOlder : undefined
                       }
@@ -2223,7 +1949,6 @@ export function RemoteControlSharedChatPanel({
                           <ClaudeModLogNotices chat={modChat} />
                         ) : undefined
                       }
-                      // A supplied composer notice owns this scope's recovery copy.
                       queuedCreditNoticeHandled={
                         composerNotice !== undefined && composerNotice !== null
                       }
@@ -2261,15 +1986,7 @@ export function RemoteControlSharedChatPanel({
                       )}
                       providerType={providerType}
                       receivingContext={receivingContext}
-                      appIcon={
-                        brand ? (
-                          <BrandLogo
-                            brand={brand}
-                            size={14}
-                            aria-hidden={true}
-                          />
-                        ) : undefined
-                      }
+                      appIcon={appIcon}
                       transcriptInitialized={!historyLoading}
                       emptyState={transcriptEmptyState}
                       footerStatus={firstSendStatus}
@@ -2290,8 +2007,6 @@ export function RemoteControlSharedChatPanel({
                         controls: ChatComposerHostControls,
                       ): JSX.Element =>
                         olderFormatChat ? (
-                          // The page's notices (a history-load failure and its
-                          // retry among them) stay above the older-format one.
                           <div className="mx-auto w-full max-w-[var(--chat-composer-shell-width)] shrink-0 px-4 pb-4 [&>div>*]:m-0">
                             <ComposerNoticeStack data-testid="remote-control-composer-notices">
                               {composerNotice}
@@ -2305,11 +2020,6 @@ export function RemoteControlSharedChatPanel({
                           </div>
                         ) : (
                           <div data-composer-motion-scope className="shrink-0">
-                            {/* The composer's notices share its shell width and
-                      gutter, take its corners, and stack with one gap. The
-                      stack owns that spacing, so a notice's own margins are
-                      reset here. With none up, the stack collapses and this
-                      gutter has no height. */}
                             <div
                               data-testid="remote-control-composer-notice-gutter"
                               className="mx-auto w-full max-w-[var(--chat-composer-shell-width)] shrink-0 px-4 [&>div>*]:m-0"
@@ -2338,7 +2048,6 @@ export function RemoteControlSharedChatPanel({
                                 </ComposerNoticeRank>
                                 {usageLimit ? (
                                   <ComposerNoticeRank
-                                    // A new limit event resets local dismissal.
                                     key={`${chatId}:${usageLimit.dismissKey}`}
                                     kind="usage-limit"
                                   >
@@ -2376,13 +2085,21 @@ export function RemoteControlSharedChatPanel({
                                     />
                                   </ComposerNoticeRank>
                                 ) : null}
+                                {modsSkippedHost?.context &&
+                                (providerType === undefined ||
+                                  providerType === 'claude') ? (
+                                  <ComposerNoticeRank
+                                    key={`servers:${modsSkippedHost.context.chatId}`}
+                                    kind="mods-skipped"
+                                  >
+                                    <ClaudeProjectServersNotice
+                                      context={modsSkippedHost.context}
+                                      onAnotherComputer
+                                    />
+                                  </ComposerNoticeRank>
+                                ) : null}
                               </ComposerNoticeStack>
                             </div>
-                            {/* The surface's composer gutter, matching the notices above.
-                      `ChatInput` no longer carries a horizontal inset of its
-                      own, so the 16px is stated here; `shrink-0` moves out with
-                      it, because this wrapper is now the flex item the flex-1
-                      transcript would otherwise squeeze. */}
                             <div className="mx-auto w-full max-w-[var(--chat-composer-shell-width)] shrink-0 px-4">
                               <RemoteControlModComposerBusy
                                 chat={modChat}
@@ -2398,10 +2115,6 @@ export function RemoteControlSharedChatPanel({
                               <ChatInput
                                 modChat={modChat}
                                 beforeComposer={(composerTip) => (
-                                  // As on desktop: the chat's work pills (with one
-                                  // per Mod band), then the composer's top drawer
-                                  // with the tip (the draft's plan hint, then an
-                                  // arrival tip).
                                   <>
                                     <BackgroundTray
                                       presentation="grouped"
@@ -2469,7 +2182,10 @@ export function RemoteControlSharedChatPanel({
                                 afterComposer={
                                   <ClaudeModStatusDrawer chat={modChat} />
                                 }
-                                key={chatId}
+                                key={composerKey}
+                                composerKey={composerKey}
+                                draftKey={draftKey}
+                                startedAsDraftKey={startedAsDraftKey}
                                 recovery={{
                                   store: recoveryStore,
                                   targetKey: recoveryTargetKey,
@@ -2566,11 +2282,6 @@ export function RemoteControlSharedChatPanel({
                                     : undefined
                                 }
                                 onSend={async (input): Promise<void> => {
-                                  // `controls.onSend` adds the optimistic echo and forwards to the
-                                  // host `portal.chat.send` transport. Serialized `@`-mention pills
-                                  // ride along so the desktop receives the same file references a
-                                  // local composer send would carry (prompt pills are expanded
-                                  // desktop-side, in main's portal chat adapter).
                                   const raw = input?.text ?? composerDraft.text;
                                   const text = raw.trim();
                                   if (
@@ -2580,15 +2291,12 @@ export function RemoteControlSharedChatPanel({
                                     (input?.fileReferences?.length ?? 0) === 0
                                   )
                                     return;
-                                  // `textStart` offsets are relative to the serialized editor text;
-                                  // trimming removes leading whitespace, so shift each offset by the
-                                  // trimmed amount to keep pill positions exact on the wire.
                                   const leadingTrimmed =
                                     raw.length - raw.trimStart().length;
                                   const submittedFileReferences =
                                     input?.fileReferences ??
                                     composerDraft.fileReferences;
-                                  const submittingChatId = chatId;
+                                  const submittingComposerKey = composerKey;
                                   const submittedPlanMode =
                                     isGenuinePlanModeUse({
                                       planMode: controls.planMode,
@@ -2660,16 +2368,10 @@ export function RemoteControlSharedChatPanel({
                                         ?.getState()
                                         .markTried();
                                     if (controls.onSend) {
-                                      // An accepted turn counts toward the GitHub
-                                      // star prompt, except in App Advisor.
                                       if (modelLibraryScope !== 'app_advisor')
                                         void gitHubStarPromptStore
                                           ?.getState()
                                           .noteTurnSent();
-                                      // The host accepted a new turn. In a chat that
-                                      // carries the worktree tip, the beginner tip
-                                      // has served its purpose; App Advisor, cowork
-                                      // and cloud chats only lift a notice hold.
                                       noteOnboardingTurnSent({
                                         worktreeChat:
                                           worktreeTipContext !== undefined &&
@@ -2680,19 +2382,32 @@ export function RemoteControlSharedChatPanel({
                                       });
                                     }
                                   } catch (error) {
-                                    // Only the send that most recently cleared this chat's
-                                    // composer may restore it. An empty composer is not enough:
-                                    // a newer send can also clear the draft while an older
-                                    // request is still in flight.
-                                    if (
-                                      currentChatIdRef.current ===
-                                      submittingChatId
+                                    const refused = refusedSend(error);
+                                    if (!(
+                                      refused.reason instanceof
+                                        AttachmentSendDiscardedError &&
+                                      refused.reason.reason === 'cancelled'
+                                    )) {
+                                      keepReturnedSend(
+                                        refused.chatId === undefined
+                                          ? draftKey
+                                          : draftKeyOf(refused.chatId),
+                                        {
+                                          text: raw,
+                                          fileReferences:
+                                            submittedFileReferences,
+                                        },
+                                      );
+                                    } else if (
+                                      currentComposerKeyRef.current ===
+                                      submittingComposerKey
                                     ) {
                                       setComposerDraft((current) =>
                                         canRestoreComposerDraft({
-                                          submittedTarget: submittingChatId,
+                                          submittedTarget:
+                                            submittingComposerKey,
                                           currentTarget:
-                                            currentChatIdRef.current,
+                                            currentComposerKeyRef.current,
                                           submittedRevision:
                                             submittedDraftRevision,
                                           currentRevision: current.revision,
@@ -2729,8 +2444,6 @@ export function RemoteControlSharedChatPanel({
                                   ownerControlsEnabled ? modelLabel : undefined
                                 }
                                 model={ownerControlsEnabled ? model : undefined}
-                                // App Advisor neither counts nor shows the GitHub
-                                // star prompt, as on desktop (CAN-5604).
                                 githubStarPromptEnabled={
                                   modelLibraryScope !== 'app_advisor'
                                 }
@@ -2796,6 +2509,9 @@ export function RemoteControlSharedChatPanel({
                                 pluginSelectionsUnavailable={
                                   pluginSelectionsUnavailable
                                 }
+                                {...(unreadPluginSelections === undefined
+                                  ? {}
+                                  : { unreadPluginSelections })}
                                 chatControlsVisible={ownerControlsEnabled}
                                 canUsePlanMode={
                                   ownerControlsEnabled && canUsePlanMode
@@ -2854,10 +2570,6 @@ export function RemoteControlSharedChatPanel({
                                 thinkingDefaultSelected={
                                   thinkingDefaultSelected
                                 }
-                                // Mirrors the model/plugin chips: the control is live only when its
-                                // persistent setter is wired AND the composer can deliver commands.
-                                // A read-only composer (no `controls.onSend`) must always disable
-                                // the chip, even when the host wires the thinking setter.
                                 thinkingDisabled={
                                   controls.onSend === undefined ||
                                   !ownerControlsEnabled ||

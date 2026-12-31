@@ -38,12 +38,6 @@ import { AllowPublicArtifactsSettingRow } from '../../shared-artifacts/AllowPubl
 import { SHARED_ARTIFACT_COPY } from '../../shared-artifacts/shared-artifact-copy';
 import { SharedArtifactListEmpty } from '../../shared-artifacts/shared-artifact-list-empty';
 
-/**
- * Loading states for the Data sharing and Statistics cards, and the parts
- * they share with them. Light on purpose: the organization Settings route
- * skeleton draws these before the page's sections load.
- */
-
 const noop = (): void => undefined;
 
 export const DATA_SHARING_TITLE = 'Data sharing';
@@ -56,10 +50,6 @@ export const STATISTICS_VISIBILITY_TITLE = 'Statistics';
 export const STATISTICS_VISIBILITY_SUBTITLE =
   'The dashboard shows totals and cost, never message content.';
 
-/**
- * The scope rows, as an enforcing card lists them: every scope, here with
- * sample values. The scopes are a fixed list, so the count is exact.
- */
 function DataSharingScopesSample({ orgId }: { orgId: string }): JSX.Element {
   return (
     <Surface variant="outline" className="overflow-hidden">
@@ -81,10 +71,6 @@ function DataSharingScopesSample({ orgId }: { orgId: string }): JSX.Element {
   );
 }
 
-/**
- * The scope list while plan coverage loads: the real rows with sample values
- * inside `Skeleton`, so skullet measures them into bars in place.
- */
 export function DataSharingScopesSkeleton({
   orgId,
 }: {
@@ -129,13 +115,10 @@ function SampleSwitchRow({
 export interface DataSharingCardSkeletonProps {
   readonly orgId: string;
   readonly brandName: string;
-  /** Whether the org enforces its policy, which lists the scopes. */
   readonly enforcing: boolean;
-  /** The host shows public artifacts for this organization. */
   readonly showPublicArtifacts: boolean;
 }
 
-/** The Data sharing card before the page loads, its rows as bars. */
 export function DataSharingCardSkeleton({
   orgId,
   brandName,
@@ -181,7 +164,6 @@ export function DataSharingCardSkeleton({
   );
 }
 
-/** The Statistics visibility card before the page loads. */
 export function StatisticsVisibilityCardSkeleton(): JSX.Element {
   return (
     <section className={SETTINGS_CARD_CLASS}>
@@ -221,70 +203,29 @@ export function StatisticsVisibilityCardSkeleton(): JSX.Element {
 
 interface DataSharingScopeRowProps {
   scope: DataSharingScopeKey;
-  /** Stored three-state value: required / prohibited / unset. */
   value: boolean | null;
-  /**
-   * The org's WHOLE coverage map, not just this scope's bit: whether an
-   * uncovered scope force-enables depends on the org holding some other
-   * enforcement capability, so `isScopeRequired` needs all four.
-   */
   coverage: EnforcementScopeCoverage;
-  /** True while ANY save on the card is in flight, not just this row's. */
   busy: boolean;
   orgId: string;
-  /** Whether the prerequisite scope is explicitly prohibited. */
   metadataProhibited: boolean;
   onChange: (scope: DataSharingScopeKey, next: boolean) => void;
 }
 
 interface LockedScopeCopy {
-  /** Hover explanation carried by the switch's tooltip. */
   tooltip: string;
-  /** Parenthetical folded into the switch's accessible name. */
   switchState: string;
-  /** The tooltip's CTA, linking to the organization's billing page. */
   upgradeText: string;
 }
 
-/**
- * Where an uncovered scope actually sits, in the admin's terms.
- *
- * A scope the plan does not cover is not a scope the admin has an opinion about
- * yet - it is a scope they are not entitled to turn OFF, and `isScopeRequired`
- * (`lib/teams/types.ts`) genuinely projects it as required for every
- * member. So it renders force-enabled: switch on, locked, upgrade path
- * attached. This row and that projection have to keep agreeing; a row that
- * reads "each member chooses" while the server pins the scope on is the exact
- * mismatch this copy was rewritten to close.
- *
- * The one exception is a surviving prohibition, which the same function carves
- * out: a block an org set while entitled still applies after a downgrade,
- * because rolling it back would resume uploading data the org explicitly said
- * not to upload. That row reads blocked, and saying otherwise would be a
- * privacy claim that is simply false.
- *
- * None of this renders in the row - the row is its description and nothing
- * else - so all three strings are derived here together, keeping the tooltip,
- * its CTA, and the switch's accessible name from ever disagreeing about the
- * same row.
- */
 function lockedScopeCopy(
   value: boolean | null,
   label: string,
   forceEnabled: boolean,
 ): LockedScopeCopy {
   const lower = label.toLowerCase();
-  // Subscription tiers are retired and every organization now holds every
-  // enforcement capability, so no current server response leaves a scope
-  // uncovered and this copy does not render. There is no tier left to name.
   const upgradeText = 'Upgrade';
 
   if (value === false) {
-    // Prohibitions survive a downgrade, so this one is still enforced.
-    //
-    // The label is deliberately NOT the sentence subject: three of the four are
-    // plural ("Plans", "Transcripts", "Session summaries"), so `${label} is
-    // blocked` reads "Plans is blocked" for everything except usage metadata.
     return {
       tooltip: `Your plan no longer includes this policy, but ${lower} stays blocked for every member.`,
       switchState: "blocked; your plan can't change it",
@@ -300,10 +241,6 @@ function lockedScopeCopy(
     };
   }
 
-  // The org holds no enforcement capability at all, so nothing here is
-  // enforced in either direction and each member keeps their own setting.
-  // Claiming the sharing is on would be the same over-claim in a plan tier
-  // where it happens not to be true - see `canForceEnableUncoveredScopes`.
   return {
     tooltip: `Your plan doesn't include a data sharing policy, so each member chooses ${lower} for themselves.`,
     switchState: 'not included in your plan; each member chooses',
@@ -311,11 +248,6 @@ function lockedScopeCopy(
   };
 }
 
-/**
- * One scope row: its label and disclosure, the required/blocked switch, the
- * feature pills stating what the current position costs, and the dependency
- * note that keeps the policy honest.
- */
 export function DataSharingScopeRow({
   scope,
   value,
@@ -326,21 +258,13 @@ export function DataSharingScopeRow({
   onChange,
 }: DataSharingScopeRowProps): JSX.Element {
   const covered = coverage[scope];
-  // The SAME predicate the server projects enforcement with, so the switch
-  // position cannot disagree with what members actually get. Covered rows read
-  // the stored value; uncovered rows read force-enabled unless a prohibition
-  // survived a downgrade or the org holds no enforcement capability at all.
   const sharing = isScopeRequired(value, scope, coverage);
   const label = DATA_SHARING_SCOPE_LABELS[scope];
-  // Derived once so the tooltip and the switch's accessible name always describe
-  // the same row the same way.
   const lockedCopy = lockedScopeCopy(
     value,
     label,
     canForceEnableUncoveredScopes(coverage),
   );
-  // Strictly `=== false`: an unset prerequisite is the member's own choice, so
-  // claiming a dependent scope is silently broken would be a guess.
   const showDependencyNote =
     metadataProhibited && scope !== DATA_SHARING_PREREQUISITE_SCOPE && sharing;
 
@@ -377,21 +301,6 @@ export function DataSharingScopeRow({
               external: false,
             }}
           >
-            {/*
-             * The lock glyph lives inside the tooltip trigger so the most
-             * obvious "why is this locked?" affordance shares one hover target
-             * with the switch.
-             *
-             * `aria-disabled` rather than the native `disabled` attribute: a
-             * natively disabled button leaves the tab order and fires no hover
-             * events, so the explanation would be unreachable. Note this only
-             * buys back hover and focus on the trigger - the Upgrade link
-             * *inside* the tooltip is still not keyboard reachable, because
-             * `Tooltip` portals its content to `document.body` and tabbing off
-             * this switch blurs the wrapper and unmounts the tooltip first. The
-             * always-visible `Upgrade` link beneath the row is the accessible
-             * path; this tooltip is supplementary.
-             */}
             <span className="flex shrink-0 items-center gap-2">
               <Lock size={12} aria-hidden="true" className="fg-secondary/70" />
               <ToggleSwitch
@@ -406,13 +315,6 @@ export function DataSharingScopeRow({
         )}
       </div>
 
-      {/*
-       * Every row is title, description, pills - the same three parts in the
-       * same order whether or not the plan covers the scope. Coverage changes
-       * the switch and nothing else, so the four rows stay scannable as one
-       * list. The locked state lives entirely in the lock glyph, the dimmed
-       * switch, the switch's accessible name, and the tooltip.
-       */}
       <DataSharingFeaturePills
         scope={scope}
         sharing={sharing}

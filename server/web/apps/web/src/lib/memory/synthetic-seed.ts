@@ -99,11 +99,6 @@ export async function deleteSyntheticMemoryFacts(
   });
 }
 
-// Named so `word_similarity(normalized_name, 'service N')` clears the graph
-// lane's trigram floor, and embedded as the exact unit vector the latency
-// harness's FixedEmbedder emits — the seeded hub must actually MATCH probe
-// queries, otherwise the graph lane silently never executes and the latency
-// gate covers nothing.
 const SYNTHETIC_HUB_ENTITY = `${SYNTHETIC_PREFIX} service hub/repo`;
 
 function unitEmbedding(): string {
@@ -115,10 +110,6 @@ function unitEmbedding(): string {
   return `[${values.join(',')}]`;
 }
 
-// Seeds the hub-entity worst case for the graph retrieval lane: one CODE
-// entity linked to EVERY synthetic fact (the shape a repository entity takes
-// once distill names the repo on most facts), so latency runs exercise the
-// bounded hop expansion rather than an empty entity table.
 export async function seedSyntheticMemoryEntities(
   organizationId: number,
 ): Promise<void> {
@@ -150,7 +141,6 @@ export async function seedSyntheticMemoryEntities(
 export async function deleteSyntheticMemoryEntities(
   organizationId: number,
 ): Promise<void> {
-  // memory_fact_entities rows cascade with the entity delete.
   await prisma.memoryEntity.deleteMany({
     where: { organizationId, normalizedName: SYNTHETIC_HUB_ENTITY },
   });

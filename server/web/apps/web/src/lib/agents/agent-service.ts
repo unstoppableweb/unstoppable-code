@@ -98,10 +98,6 @@ function recordAgentPublicShareEvent(
   });
 }
 
-/**
- * Tell installers an agent they installed has new content. Runs after the
- * owner's write commits. Scheduling must never fail that save.
- */
 function scheduleAgentUpdateNotification(
   agentId: number,
   contentHash: string,
@@ -116,9 +112,7 @@ function scheduleAgentUpdateNotification(
       actorUserId,
       trigger,
     });
-  } catch {
-    // The notify service already swallows its own failures.
-  }
+  } catch {}
 }
 
 function recordAgentScopedShareEvent(
@@ -525,9 +519,6 @@ export async function listSharedAgents(
   const cursor = searchParams.get('cursor')
     ? decodeCursor(searchParams.get('cursor')!)
     : null;
-  // Shared lists hide private-only rows (USER-owned with no public link):
-  // `private` is a storage value, not an audience. Admin inventory still
-  // sees every row, including those left behind by Remove public link.
   const whereClauses: object[] =
     accessMode === 'admin'
       ? []
@@ -539,7 +530,6 @@ export async function listSharedAgents(
             ],
           },
         ];
-  // Scope is an additional predicate, never a replacement for visibility.
   const shareScope = searchParams.get('shareScope');
   if (shareScope === 'private') {
     whereClauses.push({ ownerType: 'USER', ownerUserId: user.id });
@@ -707,9 +697,6 @@ export async function updateSharedAgent(
     throw new AgentServiceError(409, 'Agent has changed since it was loaded');
   }
   const parsedAgent = parseSharedAgent(updateRequest.agent);
-  // A body that omits `shareScope` reuses the stored owner. A team- or
-  // org-owned row whose backing org is missing is corrupt and fails closed
-  // with the uniform not-found error.
   if (
     updateRequest.shareScope === undefined &&
     existingSharedResourceOwnerOrg(agent).kind === 'unresolvable'
@@ -755,8 +742,6 @@ export async function updateSharedAgent(
 
       const written = await tx.customAgent.updateMany({
         where: { id: agent.id, contentHash: agent.contentHash },
-        // CAN-10044 rule V3: the hash leaves plugin pins out, so the same
-        // hash can still carry new pins; they are written under the lock.
         data: { rawAgent: requirePrismaInputJsonValue(parsedAgent.agent) },
       });
       if (written.count === 0) {
@@ -805,8 +790,7 @@ export async function updateSharedAgent(
               rawAgent: parsedAgent.agent as unknown as Prisma.InputJsonValue,
               contentHash: parsedAgent.contentHash,
             }
-          : // CAN-10044 rule V3: pins alone may have changed.
-            { rawAgent: requirePrismaInputJsonValue(parsedAgent.agent) }),
+          : { rawAgent: requirePrismaInputJsonValue(parsedAgent.agent) }),
         ...(ownerData ?? {}),
         ...sharedByUserIdUpdate(agent, ownerData, user.id),
       },
@@ -861,7 +845,6 @@ export async function updateSharedAgent(
     );
   }
   recordAgentOwnerTransition(agent, updated, user.id);
-  // A revision row is written exactly when the content changed.
   const ownerType = (ownerData ?? agent).ownerType;
   if (
     contentChanged &&
@@ -1098,7 +1081,6 @@ export async function getPublicAgentDetail(
   externalId: string,
   options: {
     clientPackageVersion?: number | null;
-    /** CAN-10044 P3: what the request said it reads; 1 when it didn't. */
     readerVersion?: number;
   } = {},
 ): Promise<{ itemId: string; snapshot: PublicAgentShareSnapshot } | null> {
@@ -1131,8 +1113,6 @@ export async function getPublicAgentDetail(
       select,
     }),
   ]);
-  // UUIDs are unique within each table, not across the item and snapshot tables.
-  // Refuse ambiguity instead of allowing an ID to select another item's content.
   if (
     legacy &&
     canonical &&
@@ -1143,8 +1123,6 @@ export async function getPublicAgentDetail(
   if (!share) return null;
   let parsed;
   try {
-    // CAN-10044 P3: plugin pins only to a reader of them (the desktop's
-    // public import); the hash leaves them out either way.
     parsed = parseSharedAgent(share.pinnedAgent);
   } catch {
     return null;
@@ -1190,12 +1168,10 @@ export function serializeAgentError(error: unknown): Response | null {
   return null;
 }
 
-/** Snapshot API keeps the public-share row ID and package negotiation unchanged. */
 export async function getPublicAgentShare(
   externalId: string,
   options: {
     clientPackageVersion?: number | null;
-    /** CAN-10044 P3: what the request said it reads; 1 when it didn't. */
     readerVersion?: number;
   } = {},
 ): Promise<PublicAgentShareSnapshot | null> {

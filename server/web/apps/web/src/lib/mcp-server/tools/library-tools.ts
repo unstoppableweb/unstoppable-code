@@ -7,7 +7,6 @@ import { libraryItemUpdate } from './library/library-item-update';
 import { libraryShareSet } from './library/library-share-set';
 import { libraryItemRemove } from './library/library-item-remove';
 
-// Library reads, writes and removal over the six existing kinds.
 export const LIBRARY_TOOLS: readonly ToolDefinition[] = [
   libraryList,
   libraryGet,

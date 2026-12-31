@@ -24,7 +24,6 @@ const repositoryToCreateSchema = z.strictObject({
   displayName: z.string().max(256).optional(),
 });
 
-/** The tool accepts one repository, then adapts it to the browser batch API. */
 export const orgProjectCreateInputSchema = z.strictObject({
   organizationId: organizationIdSchema,
   repository: repositoryToCreateSchema,
@@ -44,7 +43,6 @@ export type OrgProjectCreateOutput = z.infer<
   typeof orgProjectCreateOutputSchema
 >;
 
-/** Only the safe, stable fields needed by the caller are returned. */
 export function projectCreateOutput(
   project: Pick<OrgProjectDetail, 'id' | 'name' | 'revision'>,
 ): OrgProjectCreateOutput {
@@ -55,7 +53,6 @@ export function projectCreateOutput(
   };
 }
 
-/** Map service failures to bounded MCP errors without leaking implementation details. */
 export function orgProjectCreateServiceError(error: unknown): ToolError {
   if (error instanceof TrackedWorkspaceServiceError) {
     if (error.status === 400) {

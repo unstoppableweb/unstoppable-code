@@ -1,22 +1,3 @@
-// ---------------------------------------------------------------------------
-// Sign in with Slack (OpenID Connect), CAN-7606.
-//
-// Only `openid` is requested: the verified id_token's team and user are all
-// the link needs. The code is exchanged at `openid.connect.token` with the
-// exact `redirect_uri` the attempt pinned; the access token in the response is
-// discarded (never stored, never logged). The id_token is verified with jose
-// against Slack's fixed JWKS URL, never one taken from a response:
-// - `iss` is `https://slack.com`, `aud` is our client id, `exp` is checked
-//   with a few seconds of clock tolerance at most;
-// - the algorithm is pinned to RS256, the only value Slack's discovery
-//   document (`https://slack.com/.well-known/openid-configuration`) lists in
-//   `id_token_signing_alg_values_supported`. Revisit this constant if Slack
-//   ever advertises another; jose refuses any other `alg` header;
-// - `nonce` must hash to the attempt's stored nonce hash.
-// The team, user, enterprise and team name come only from the verified token,
-// and each id must pass the Slack id pattern.
-// ---------------------------------------------------------------------------
-
 import {
   createRemoteJWKSet,
   jwtVerify,
@@ -34,7 +15,6 @@ export const SLACK_OIDC_AUTHORIZE_URL =
 export const SLACK_OIDC_TOKEN_URL =
   'https://slack.com/api/openid.connect.token';
 export const SLACK_OIDC_JWKS_URL = 'https://slack.com/openid/connect/keys';
-/** Slack's only advertised id_token signing algorithm (see file header). */
 export const SLACK_ID_TOKEN_ALGORITHM = 'RS256';
 
 const TOKEN_EXCHANGE_TIMEOUT_MS = 10_000;
@@ -46,7 +26,6 @@ const CLAIM_USER_ID = 'https://slack.com/user_id';
 const CLAIM_TEAM_NAME = 'https://slack.com/team_name';
 const CLAIM_ENTERPRISE_ID = 'https://slack.com/enterprise_id';
 
-/** The Slack identity a verified id_token proves. */
 export interface SlackOidcIdentity {
   readonly teamId: string;
   readonly userId: string;
@@ -54,7 +33,6 @@ export interface SlackOidcIdentity {
   readonly teamName: string;
 }
 
-/** What the OIDC steps reach out to; replaced only in tests. */
 export interface SlackOidcDeps {
   readonly fetch: typeof fetch;
   readonly jwks: JWTVerifyGetKey;
@@ -62,7 +40,6 @@ export interface SlackOidcDeps {
 
 let processJwks: JWTVerifyGetKey | null = null;
 
-/** The real deps: global fetch and one JWKS cache per process. */
 export function defaultSlackOidcDeps(): SlackOidcDeps {
   processJwks ??= createRemoteJWKSet(new URL(SLACK_OIDC_JWKS_URL), {
     timeoutDuration: JWKS_FETCH_TIMEOUT_MS,
@@ -83,16 +60,11 @@ export type SlackCodeExchangeResult =
   | {
       readonly ok: false;
       readonly reason: SlackOidcFailure;
-      /** Slack's own `error` code or `http_<status>`, safe to log. */
       readonly detail?: string;
     };
 
 const SAFE_DETAIL = /^[a-z0-9_]{1,64}$/;
 
-/**
- * Exchanges the authorization code. Only the id_token is returned; the
- * access token in the same response is dropped here.
- */
 export async function exchangeSlackOidcCode(
   input: {
     readonly code: string;
@@ -146,7 +118,6 @@ function stringClaim(payload: JWTPayload, claim: string): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
-/** Verifies the id_token and reads the Slack identity from it alone. */
 export async function verifySlackIdToken(
   idToken: string,
   expected: {
@@ -204,7 +175,6 @@ export async function verifySlackIdToken(
   };
 }
 
-/** Slack's authorize URL for one attempt: `openid` only. */
 export function buildSlackOidcAuthorizeUrl(input: {
   readonly clientId: string;
   readonly redirectUri: string;

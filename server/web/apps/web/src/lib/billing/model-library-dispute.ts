@@ -1,7 +1,4 @@
 import type Stripe from 'stripe';
-/** A partial reinstatement can accompany a lost dispute after a refund.
- * Only a final win or complete principal reversal restores qualification;
- * fees are deliberately excluded from the proof. */
 export function hasFullDisputeReinstatement(dispute: Stripe.Dispute): boolean {
   if (dispute.status === 'won') return true;
   if (dispute.status !== 'lost' || !Array.isArray(dispute.balance_transactions))

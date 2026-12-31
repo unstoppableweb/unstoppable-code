@@ -5,11 +5,18 @@ import { refuse } from '@/lib/web-core/operations';
 
 const RowId = z.string().regex(/^[1-9][0-9]{0,19}$/);
 const Base = z.object({ expires: z.number().int() });
+export const MAX_SHOWN_PARTIAL_MATCHES = 60;
 export const SearchToken = Base.extend({
   kind: z.literal('search'),
   binding: z.string().length(64),
   step: z.number().int().min(0).max(5),
   after: z.string().regex(/^(0|[1-9][0-9]{0,19})$/),
+  pass: z.enum(['complete', 'partial']).default('complete'),
+  shownPartial: z
+    .array(z.string().regex(/^[dn][1-9][0-9]{0,19}$/))
+    .max(MAX_SHOWN_PARTIAL_MATCHES)
+    .default([]),
+  partialPending: z.boolean().default(false),
 });
 export const ReadToken = Base.extend({
   kind: z.literal('read'),
@@ -27,7 +34,6 @@ export const EntryToken = Base.extend({
   source: z.enum(['document', 'note']),
   id: RowId,
 });
-/** No plaintext query, path, body, or searchable index is persisted. */
 export function sealReadToken(value: object, owner: string): string {
   const sealed = encryptSecret(
     JSON.stringify(value),

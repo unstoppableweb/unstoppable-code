@@ -15,20 +15,12 @@ export const SUPPORT_INDEX_DESCRIPTION =
 
 export interface SupportHomeProps {
   categories: readonly SupportCategoryTile[];
-  /** The brand's support inbox; null omits the contact call to action. */
   contactEmail: string | null;
-  /** Trimmed search query; empty when the visitor is browsing. */
   query: string;
-  /** Matches for `query`; ignored when `query` is empty. */
   results: readonly SupportArticle[];
-  /** Articles a new reader should open first; shown only while browsing. */
   startHere: readonly SupportArticle[];
 }
 
-/**
- * `/support` landing page: search, a short start-here path, category
- * browsing, then contact.
- */
 export function SupportHome({
   categories,
   contactEmail,

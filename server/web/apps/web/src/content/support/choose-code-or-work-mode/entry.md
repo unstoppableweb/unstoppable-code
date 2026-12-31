@@ -2,7 +2,7 @@
 title: 'Choose a Code or Work project'
 description: 'The app has no separate Code or Work mode. Pick a Code project for repositories and branches, or a Work project for writing, research, and reports.'
 date: 2026-10-19
-updated: 2026-12-17
+updated: 2026-12-24
 author: drew-steadman
 category: getting-started
 keywords:
@@ -31,12 +31,12 @@ The **Chats** section above your projects is a built-in Work project for chats t
 
 ## Pick the kind when you add a project
 
-1. In the sidebar, select **Add project**.
-2. Choose how to start:
-   - **Clone repository** or **Existing folder** with a git repository makes a Code project.
-   - **Existing folder** without a git repository makes a **Cowork** project.
-   - **Create new** asks for a **Project type**. Choose **New repository** for a Code project or **Cowork** for a Work project.
-3. Finish the steps in the dialog.
+1. In the sidebar, select **Add project**. The **New project** dialog opens.
+2. Enter a **Name**, and add a source if you have one. What you add decides the kind:
+   - A GitHub repository, or a folder with a git repository, makes a Code project.
+   - A folder without a git repository makes a Work project.
+   - A name with no folder or repository makes a Work project.
+3. Select **Create project**.
 
 Your projects, chats, and worktrees stay as they are. To use the other kind, add another project.
 

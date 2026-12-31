@@ -7,7 +7,6 @@ interface DelegationPart extends Record<string, unknown> {
   data: Record<string, unknown> & { delegation: Record<string, unknown> };
 }
 
-/** Live-only card fields: never durable, only overlaid while a run is live. */
 const LIVE_PROGRESS_FIELDS = ['phase', 'queue', 'approvalPending'] as const;
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -66,7 +65,6 @@ function withStreamRevision(
   return { ...part, data: { ...part.data, delegation } };
 }
 
-/** Mirrors `isStreamBackedDelegation`; this module also runs in the server cache. */
 function isStreamBackedPart(part: DelegationPart): boolean {
   const store = part.data.delegation.transcriptStore;
   return typeof store === 'string' && store !== 'chat-log-v1';
@@ -77,13 +75,6 @@ function isLiveStatus(part: DelegationPart): boolean {
   return status === 'pending' || status === 'running';
 }
 
-/**
- * Committed durable fields with the given live-only fields, applied only while
- * both the committed card and the live source are pending or running. Any
- * other combination (a terminal committed card, a terminal live frame) leaves
- * the card without live-only fields. The merged `sequence` is the newest live
- * sequence applied, so older live frames are ignored later.
- */
 function overlayLiveProgress(
   committed: DelegationPart,
   live: DelegationPart,
@@ -106,17 +97,6 @@ function overlayLiveProgress(
   );
 }
 
-/**
- * Stream-backed parts of one generation. A part carrying `streamRevision` is
- * a committed card (card-state events and committed page reads always carry
- * it); a part without one is a live snapshot, or a creation row read before
- * its stream existed. Committed cards keep their creation `sequence`, and the
- * run's live snapshots all have higher sequences, so live sequences are
- * compared only with each other (through the merged `sequence`), never with a
- * stream revision. Durable fields come from the newest committed card; live
- * snapshots only overlay `phase`, `queue` and `approvalPending`. A terminal
- * committed card therefore always wins, and no live frame resurrects it.
- */
 function mergeStreamBackedParts(
   existing: DelegationPart,
   incoming: DelegationPart,
@@ -129,17 +109,13 @@ function mergeStreamBackedParts(
   if (incomingRevision !== undefined) {
     if (existingRevision !== undefined && incomingRevision <= existingRevision)
       return existing;
-    // A newer committed card keeps the live fields the retained part shows:
-    // live, or already overlaid while both were live.
     return overlayLiveProgress(incoming, existing, sequence, incomingRevision);
   }
   if (incomingVersion.sequence <= existingVersion.sequence) return existing;
-  // No committed card yet: the newest unrevisioned part displays whole.
   if (existingRevision === undefined) return incoming;
   return overlayLiveProgress(existing, incoming, sequence, existingRevision);
 }
 
-/** Display ordering only; null preserves legacy last-writer behavior. */
 export function isIncomingDelegationPartNewer(
   existingPart: unknown,
   incomingPart: unknown,
@@ -160,12 +136,6 @@ export function isIncomingDelegationPartNewer(
   );
 }
 
-/**
- * Merge a same-key delegation collision without rolling back display fields.
- * Stream hints join only inside one validated generation, independently of
- * sequence-owned display. They do not order card-only changes (cardRevision).
- * Stream-backed parts of one generation follow {@link mergeStreamBackedParts}.
- */
 export function mergeDelegationParts(
   existingPart: unknown,
   incomingPart: unknown,

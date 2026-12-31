@@ -19,7 +19,6 @@ import type {
 
 type Environment = Readonly<Record<string, string | undefined>>;
 
-/** Structural subset of core-runtime's `PlatformSupervisionServices`. */
 export interface CanopyDaemonHostSupervision {
   childEnvironment(request: {
     readonly source: Environment;
@@ -33,7 +32,6 @@ export interface CanopyDaemonHostSupervision {
   >;
 }
 
-/** Host-only structural ownership port; native handles stay inside the platform adapter. */
 export interface CanopyOwnedDaemonChild extends CanopySpawnedDaemon {
   commit(signal?: AbortSignal): void;
   terminate(signal?: AbortSignal): Promise<void>;
@@ -53,16 +51,9 @@ export interface CanopyDaemonMigrationLaunch {
     auth: { readonly secret: string; readonly dataRootHash: string },
     signal: AbortSignal,
   ): Promise<CanopyOwnedDaemonChild>;
-  /**
-   * CAN-5865 Unit A (Windows): hardens the launcher process before each
-   * migration spawn, ahead of any per-launch secret. Resolving anything but
-   * `true`, or rejecting, declines: that launch is an ordinary owned spawn
-   * with no migration channel. Absent, migration launches proceed as before.
-   */
   hardenLauncher?(signal: AbortSignal): Promise<boolean>;
 }
 
-/** Only an abort escapes; any other refusal declines the migration. */
 async function launcherHardened(
   migration: CanopyDaemonMigrationLaunch,
   signal: AbortSignal,
@@ -78,80 +69,41 @@ async function launcherHardened(
   return hardened;
 }
 
-/** Trusted host inputs only; never renderer- or operation-supplied. */
-/** Provider folders a launcher resolved for its daemon (CAN-9909). */
 export interface CanopyDaemonProviderHomes {
-  /**
-   * The launcher's HOME, when it has one. Codex and T3 Code fall back to it
-   * before the OS home, and Windows children otherwise get none.
-   */
   readonly home?: string;
-  /**
-   * The launcher's CODEX_HOME, when it sets one; never synthesized from
-   * HOME, so Codex's own home stays where Codex puts it.
-   */
   readonly codexHome?: string;
-  /** The brand's Cursor home variable and its effective value. */
   readonly cursorUserHome: { readonly name: string; readonly value: string };
 }
 
 export interface CanopyDaemonHostLaunchOptions {
-  /** Absolute canonical data root. */
   readonly dataRoot: string;
   readonly runtimeMode: 'prod' | 'rc' | 'dev';
   readonly secureStorageLayout?: string;
-  /** Absolute, already-resolved daemon executable; the only one spawned. */
   readonly executable: string;
   readonly platform: 'darwin' | 'win32' | 'linux';
   readonly supervision: CanopyDaemonHostSupervision;
   readonly ownedChildren?: CanopyOwnedDaemonChildren;
-  /** Electron main's private launcher adapter; absent for CLI and every generic host. */
   readonly migration?: CanopyDaemonMigrationLaunch;
-  /** Electron main only (CAN-5771): every spawn hands the daemon a fresh owner secret on stdin. */
   readonly ownerCredential?: DaemonOwnerCredential;
-  /**
-   * Electron main (CAN-6986): with the owner secret, hand over this process's
-   * identity, so a later same-user desktop can take over once this process is
-   * gone. Windows sends it too; its daemon composes no takeover yet.
-   */
   readonly ownerHandover?: {
     readonly process: { readonly pid: number; readonly startIdentity: string };
   };
-  /** Every spawn from this launch opens the W5 host; see the launcher's `w5Host`. */
   readonly w5Host?: boolean;
-  /** Shared by every attach-or-start on this launch, so each spawn runs it. */
   readonly beforeSpawn?: CanopyDaemonBeforeSpawn;
-  /** Child allowlist plus explicit storage overrides, resolved against the host cwd. */
   readonly environmentSource: Environment;
-  /**
-   * The provider folders the launcher itself resolved (CAN-9909). The
-   * daemon's launch environment is the single authority for the provider
-   * folders it reads, so these reach it exactly, overriding anything
-   * forwarded from `environmentSource`.
-   */
   readonly providerHomes?: CanopyDaemonProviderHomes;
   readonly claim?: CanopyStartupClaimPort;
-  /** Creates and verifies the private runtime directory before each descriptor read. */
   readonly prepareRuntime: (signal: AbortSignal) => Promise<void>;
-  /** The only endpoint a descriptor may name. */
   readonly expectedEndpoint: {
     readonly kind: 'socket' | 'pipe';
     readonly path: string;
   };
-  /** Rejects unless the file is private to this user. */
   readonly verifyPrivateFile: (
     filePath: string,
     signal: AbortSignal,
   ) => Promise<void>;
-  /** Waits between Windows file-lock retries; rejects on abort. Defaults to a timer. */
   readonly lockRetryDelay?: (ms: number, signal: AbortSignal) => Promise<void>;
-  /**
-   * Electron main only (CAN-9855): a child still starting when its launch ran
-   * out of time keeps running for a later launch to adopt. The host must stop
-   * it at quit; a CLI leaves this off, so a failed launch never outlives it.
-   */
   readonly retainStartingDaemon?: boolean;
-  /** How long a kept child may be adopted, from its spawn; defaults to 5 minutes. */
   readonly retainedDaemonMaxAgeMs?: number;
 }
 
@@ -159,32 +111,19 @@ export type CanopyDaemonHostLaunch = Omit<
   CanopyDaemonLaunchOptions<never>,
   'attach' | 'dispose' | 'signal'
 > & {
-  /** The host guards transport setup with the same directory identity as discovery. */
   readonly verifyRuntime: (signal: AbortSignal) => Promise<void>;
 };
 
-/** Value-free marker: the claim handle follows on stdin, never in argv or env. */
 export const CANOPY_DAEMON_CLAIM_HANDOFF_ENV = 'CANOPY_DAEMON_CLAIM_HANDOFF';
-/** The handoff marker whose stdin payload also carries an owner secret (CAN-5771). */
 export const CANOPY_DAEMON_OWNER_HANDOFF = 'stdin-owner-v1';
-/** The owner handoff that also names the launcher process (CAN-6986). */
 export const CANOPY_DAEMON_OWNER_HANDOVER_HANDOFF = 'stdin-owner-v2';
 const MAX_HANDOFF_BYTES = 4096;
 const MAX_FILE_BYTES = 64 * 1024;
 const MAX_FILE_OBSERVATIONS = 3;
-/**
- * Windows sharing violations (antivirus, indexers, a writer's open handle)
- * surface as these codes. Mirrors core-platform's secure-files rename retry
- * without importing it: 5 tries, 50 ms × attempt, about 500 ms in total.
- */
 const LOCK_CODES: ReadonlySet<unknown> = new Set(['EPERM', 'EBUSY', 'EACCES']);
 const LOCK_ATTEMPTS = 5;
 const LOCK_DELAY_MS = 50;
 const FORCED_STOP_MS = 2_000;
-/**
- * CAN-9855: a kept child older than this is stopped and replaced, so a hung
- * one doesn't block every later launch until quit.
- */
 const RETAINED_DAEMON_MAX_AGE_MS = 300_000;
 const TOKEN_NAME =
   /^core-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.token$/;
@@ -192,11 +131,6 @@ const TOKEN_NAME =
 const failure = (message: string): CanopyClientError =>
   canopyConnectError('failed_precondition', message);
 
-/**
- * A launcher's trimmed override for an owned daemon child, or undefined when
- * unset or blank. Windows names are case-insensitive, so case variants are
- * folded and refused when they disagree; POSIX reads the exact name.
- */
 export function launcherStorageOverride(
   source: Readonly<Record<string, string | undefined>>,
   name: string,
@@ -230,20 +164,11 @@ const timerDelay = async (ms: number, signal?: AbortSignal): Promise<void> => {
   }
 };
 
-/**
- * The Windows file-lock backoff shared by every private-file check on a
- * discovery path: waits 50 ms times the 1-based attempt; rejects on abort.
- * Host permission checks reuse it so both layers keep one schedule.
- */
 export const waitForCanopyFileLockRetry = (
   attempt: number,
   signal?: AbortSignal,
 ): Promise<void> => timerDelay(LOCK_DELAY_MS * attempt, signal);
 
-/**
- * A host's private-path refusal names this step, which every port read then
- * keeps; any other typed host error crosses unchanged.
- */
 function withPrepareStep(error: CanopyClientError): CanopyClientError {
   const { details } = error.payload;
   if (
@@ -263,7 +188,6 @@ type PrivateObservation =
   | { readonly kind: 'read'; readonly text: string | null }
   | { readonly kind: 'changed' };
 
-/** Composes launcher inputs; the caller adds attach, dispose, and its signal. */
 export function createCanopyDaemonHostLaunch(
   options: CanopyDaemonHostLaunchOptions,
 ): CanopyDaemonHostLaunch {
@@ -314,10 +238,6 @@ export function createCanopyDaemonHostLaunch(
   const locked = (error: unknown): boolean =>
     platform === 'win32' && LOCK_CODES.has(field(error, 'code'));
 
-  /**
-   * One whole observation: lstat, permission check, open, identity, read.
-   * `changed` means the path was replaced or vanished mid-read.
-   */
   async function observePrivate(
     file: string,
     signal: AbortSignal,
@@ -338,7 +258,6 @@ export function createCanopyDaemonHostLaunch(
           if (absent(error)) return null;
           throw error;
         });
-        // Publication can unlink the verifier's open inode. Revalidate the new path.
         if (
           current === null ||
           current.dev !== before.dev ||
@@ -356,7 +275,6 @@ export function createCanopyDaemonHostLaunch(
       const handle = await open(file, flags);
       try {
         const stat = await handle.stat({ bigint: true });
-        // Never read a replacement that the permission check did not validate.
         if (stat.dev !== before.dev || stat.ino !== before.ino)
           return { kind: 'changed' };
         if (!stat.isFile() || stat.size > MAX_FILE_BYTES)
@@ -366,7 +284,6 @@ export function createCanopyDaemonHostLaunch(
           text: await handle.readFile({ encoding: 'utf8', signal }),
         };
       } finally {
-        // Closed before any lock retry waits: an open handle can hold the lock.
         await handle.close();
       }
     } catch (error) {
@@ -376,14 +293,6 @@ export function createCanopyDaemonHostLaunch(
     }
   }
 
-  /**
-   * A private, non-symlink, bounded regular file, or `null` when absent. Never
-   * unlinks. On Windows a lock error re-runs the whole observation so the
-   * identity and privacy checks hold for the read that succeeds; lock retries
-   * have their own budget and never consume a file observation. A verifier
-   * failure is not retried here: the host's `verifyPrivateFile` retries its
-   * own lock reasons (Electron's `privatePath`).
-   */
   async function readPrivate(
     file: string,
     signal: AbortSignal,
@@ -397,7 +306,6 @@ export function createCanopyDaemonHostLaunch(
         observed = await observePrivate(file, signal);
       } catch (error) {
         signal.throwIfAborted();
-        // Out of attempts: the raw error crosses so its errno reaches the details.
         if (!locked(error) || lockAttempts >= LOCK_ATTEMPTS) throw error;
         await lockRetryDelay(LOCK_DELAY_MS * lockAttempts, signal);
         lockAttempts += 1;
@@ -406,7 +314,6 @@ export function createCanopyDaemonHostLaunch(
       if (observed.kind === 'read') return observed.text;
       observations += 1;
     }
-    // Churn is not absence: neither spawn from it nor call a live token missing.
     signal.throwIfAborted();
     throw failure('Core runtime file changed during read.');
   }
@@ -428,7 +335,6 @@ export function createCanopyDaemonHostLaunch(
       } catch {
         throw failure('Core runtime descriptor is malformed.');
       }
-      // Foreign references fail closed before any token read or connect.
       const endpoint = field(raw, 'endpoint');
       if (
         field(endpoint, 'kind') !== expectedEndpoint.kind ||
@@ -444,7 +350,6 @@ export function createCanopyDaemonHostLaunch(
       await prepare(signal);
       const secret = await readPrivate(tokenRef, signal);
       await verifyRuntime(signal);
-      // Only absence: churn and lock exhaustion already threw in readPrivate.
       if (secret === null) return null;
       if (!/^[0-9a-f]{64}$/.test(secret))
         throw failure('Core token is missing or malformed.');
@@ -467,11 +372,9 @@ export function createCanopyDaemonHostLaunch(
     | {
         readonly daemon: CanopySpawnedDaemon;
         releaseClaim: (() => Promise<void>) | undefined;
-        /** Its root exited: never adopted again, only stopped. */
         exited: boolean;
       }
     | undefined;
-  /** Drops the kept child; `stopped` (exit confirmed) frees its claim. */
   const forget = (daemon: CanopySpawnedDaemon, stopped: boolean): void => {
     if (retained?.daemon !== daemon) return;
     const { releaseClaim } = retained;
@@ -486,9 +389,7 @@ export function createCanopyDaemonHostLaunch(
       const state = owned.get(daemon);
       if (!state) throw failure('Core process is not owned by this host.');
       if (retained?.daemon === daemon) return;
-      // A committed child serves and outlives this host; never keep it again.
       if (state.committed) throw failure('Core process is already committed.');
-      // One kept child at a time; the launcher stops a second one.
       if (retained) throw failure('Another starting core is already kept.');
       state.removeAbort();
       const kept = { daemon, releaseClaim, exited: false };
@@ -496,9 +397,6 @@ export function createCanopyDaemonHostLaunch(
       const onExit = async (): Promise<void> => {
         if (retained !== kept) return;
         kept.exited = true;
-        // Its group outlives the root until stopped (PlatformOwnedChild).
-        // Only a confirmed stop frees the claim; otherwise it stays kept,
-        // expired, so the next launch or quit retries the stop.
         const stopped = await state.child
           .terminate(AbortSignal.timeout(FORCED_STOP_MS))
           .then(
@@ -551,7 +449,6 @@ export function createCanopyDaemonHostLaunch(
           }
         : undefined;
       const { ownerCredential } = options;
-      // CAN-9055 B3-pre: a migration launch is owned too, so it carries the owner.
       const owner = ownerCredential && {
         secret: ownerCredential.rotate(),
         ...(options.ownerHandover && {
@@ -587,7 +484,6 @@ export function createCanopyDaemonHostLaunch(
       for (const name of [
         'CANOPY_DATA_DIR',
         'CANOPY_SECURE_DATA_DIR',
-        // The daemon honours it only in dev and test builds (CAN-7524).
         'CANOPY_BUNDLED_RESOURCES_DIR',
       ]) {
         const value = launcherStorageOverride(
@@ -595,22 +491,15 @@ export function createCanopyDaemonHostLaunch(
           name,
           platform,
         );
-        // Owned children need not inherit the launcher's working directory.
         if (value) env[name] = paths.resolve(value);
       }
-      // CAN-9911 / CAN-9912: forward optional provider config locations so
-      // core-daemon reads the same Codex, Claude, T3 Code and OpenCode stores
-      // as its launcher (the external project presence probe reads all four).
-      // Omit conflicting case variants or control characters rather than
-      // blocking daemon startup.
       for (const providerDirKey of [
         'CODEX_HOME',
         'CLAUDE_CONFIG_DIR',
+        'CANOPY_CLAUDE_DESKTOP_DATA_DIR',
         'T3CODE_HOME',
         'OPENCODE_DB',
-        // Development Claude overrides, as the daemon's discovery resolver
-        // reads them: every <BRAND>_CLAUDE_BINARY_PATH (the daemon applies
-        // its own brand first, then CANOPY_), then CLAUDE_CODE_EXECUTABLE.
+        ...(platform === 'linux' ? [] : ['XDG_DATA_HOME']),
         ...(options.runtimeMode === 'dev'
           ? [
               ...new Set(
@@ -639,21 +528,16 @@ export function createCanopyDaemonHostLaunch(
             dirValue &&
             Array.from(dirValue).every((ch) => ch >= ' ' && ch !== '\x7f')
           ) {
-            // Never turn a bare executable into a path in the launcher's
-            // checkout. The daemon worker validates the absolute override.
             if (
               providerDirKey.endsWith('_BINARY_PATH') ||
-              providerDirKey === 'CLAUDE_CODE_EXECUTABLE'
+              providerDirKey === 'CLAUDE_CODE_EXECUTABLE' ||
+              providerDirKey === 'XDG_DATA_HOME'
             ) {
               if (paths.isAbsolute(dirValue)) env[providerDirKey] = dirValue;
             } else env[providerDirKey] = paths.resolve(dirValue);
           }
         }
       }
-      // CAN-10794: the login name, which Claude Code uses as the Keychain
-      // account of its macOS login. Without USER, `claude auth status` in
-      // the daemon reports signed out. Kept out of
-      // supervision.childEnvironment like the tokens below.
       if (platform !== 'win32') {
         for (const name of ['USER', 'LOGNAME']) {
           const value = options.environmentSource[name];
@@ -664,12 +548,22 @@ export function createCanopyDaemonHostLaunch(
             env[name] = value;
         }
       }
-      // CAN-9911 (M8): forward only GITHUB_TOKEN and GH_TOKEN to core-daemon
-      // so private-repository skill installs keep working without broadening
-      // supervision.childEnvironment (which also serves W5 maintenance and
-      // other supervised children). Core-daemon strips both variables before
-      // launching execution hosts and user-facing child processes. Omit blank,
-      // header-unsafe, or conflicting case variants rather than blocking launch.
+      const extraCaValues = new Set(
+        Object.entries(options.environmentSource)
+          .filter(
+            ([key, value]) =>
+              (platform === 'win32' ? key.toUpperCase() : key) ===
+                'NODE_EXTRA_CA_CERTS' && value !== undefined,
+          )
+          .map(([, value]) => value),
+      );
+      const [extraCa] = extraCaValues;
+      if (
+        extraCaValues.size === 1 &&
+        extraCa?.trim() &&
+        Array.from(extraCa).every((ch) => ch >= ' ' && ch !== '\x7f')
+      )
+        env.NODE_EXTRA_CA_CERTS = paths.resolve(extraCa);
       for (const tokenKey of ['GITHUB_TOKEN', 'GH_TOKEN'] as const) {
         const values = Object.entries(options.environmentSource)
           .filter(
@@ -685,11 +579,6 @@ export function createCanopyDaemonHostLaunch(
           }
         }
       }
-      // CAN-9909: forward standard proxy environment variables and branded
-      // speech-model development override URLs to core-daemon. Control
-      // characters in proxy URLs are replaced with an explicit invalid
-      // sentinel so core-daemon fails closed instead of silently bypassing
-      // the configured proxy.
       const isCleanEnvValue = (value: string): boolean =>
         Array.from(value).every((ch) => ch >= ' ' && ch !== '\x7f');
       const isCleanNoProxyValue = (value: string): boolean =>
@@ -740,15 +629,6 @@ export function createCanopyDaemonHostLaunch(
           }
         }
       }
-      // CAN-9909: forward the brand's Cursor home relocation
-      // (<BRAND>_CURSOR_USER_HOME) so the daemon's provider carry-over count
-      // reads the same Cursor, agents and Grok roots as its launcher. POSIX
-      // reads the exact upper-case name; Windows folds case variants to the
-      // upper-case name the daemon reads. A name whose raw variants disagree
-      // (even only in surrounding whitespace) or whose value carries a
-      // control character anywhere is omitted rather than blocking startup.
-      // A blank value is omitted; any other is resolved verbatim, untrimmed,
-      // as chat discovery reads it (getBrandEnv).
       const cursorHomes = new Map<string, Set<string>>();
       for (const [key, rawValue] of Object.entries(options.environmentSource)) {
         if (rawValue === undefined) continue;
@@ -764,12 +644,6 @@ export function createCanopyDaemonHostLaunch(
           continue;
         if (raw.trim()) env[name] = paths.resolve(raw);
       }
-      // CAN-9909: the folders the launcher resolved win, so the daemon reads
-      // exactly the provider homes its launcher reads. CODEX_HOME and the
-      // Cursor home are forwarded verbatim, control characters included, so
-      // the daemon never falls back to another folder than the launcher's; a
-      // blank one is omitted along with anything forwarded under its name.
-      // HOME must be clean (an unclean one is left as the allowlist had it).
       const homes = options.providerHomes;
       if (homes) {
         const { name } = homes.cursorUserHome;
@@ -796,7 +670,6 @@ export function createCanopyDaemonHostLaunch(
         );
       const spawnRequest = {
         executable,
-        // A declined migration launches without the channel it would name.
         args: migration
           ? command.args
           : command.args.filter((arg) => arg !== '--migration-channel'),
@@ -808,12 +681,10 @@ export function createCanopyDaemonHostLaunch(
           ? migration.spawn(spawnRequest, migrationAuth, command.signal)
           : children.spawn(spawnRequest)
       ).catch((error: unknown) => {
-        // The closed native reason (not the child error's text) tells a missing addon from a blocked one.
         const launchDetails = canopyLaunchDetails({
           nativeStage: field(error, 'reason'),
           errno: field(error, 'spawnErrno'),
           win32Error: field(error, 'spawnWin32'),
-          // Tells the process start's own refusal from another step's errno.
           operation: 'spawn',
         });
         const details = Object.keys(launchDetails).length
@@ -845,7 +716,6 @@ export function createCanopyDaemonHostLaunch(
         ...(migrationAuth && { migrationChannel: true }),
       };
       const abort = (): void => {
-        // The launcher joins this same idempotent cleanup and reports any failure.
         void child
           .terminate(AbortSignal.timeout(FORCED_STOP_MS))
           .catch(() => undefined);
@@ -869,7 +739,6 @@ export function createCanopyDaemonHostLaunch(
       state.child.commit(signal);
       state.committed = true;
       state.removeAbort();
-      // A committed child owns its claim.
       forget(daemon, false);
     },
 

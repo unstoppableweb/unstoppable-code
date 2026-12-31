@@ -11,9 +11,6 @@ export interface ClientLogger {
 }
 
 const REDACTED = '[REDACTED]';
-// Mirrors the key, `code` and email rules of the server logger in
-// packages/backend-logging/src/index.ts, which browser code cannot import.
-// Change both together.
 const SENSITIVE_KEY_PATTERN =
   /password|privatekey|authorization|cookie|(?:token|secret|apikey|session|email)$|^(?:to|recipients?)$/;
 const ERROR_CODE_VALUE_PATTERN =
@@ -30,7 +27,6 @@ function isSensitiveKey(
 ): boolean {
   const normalized = key.toLowerCase().replace(/[^a-z0-9]/g, '');
   if (normalized !== 'code') return SENSITIVE_KEY_PATTERN.test(normalized);
-  // Request/auth contexts redact even codes shaped like error codes.
   if (redactCodes) return true;
   if (value === null || value === undefined) return false;
   if (typeof value === 'number' || typeof value === 'boolean') return false;

@@ -1,11 +1,5 @@
 import { PluginCatalogAdminServiceError } from '@/lib/curated-plugins/admin/errors';
 
-/**
- * Shared `[id]` key validation for every curated plugin catalog admin route
- * (`plugins/[id]`, `skills/[id]`, `reference-files/[id]`). The `[id]` path
- * segment is the catalog's stable slug `key`, not a numeric row id — mirrors
- * `mcp-catalog/servers/[id]/route.ts`'s `readIdentifier`.
- */
 export async function readCatalogKey(
   params: Promise<{ id: string }>,
 ): Promise<{ key: string }> {

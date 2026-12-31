@@ -1,22 +1,3 @@
-// ---------------------------------------------------------------------------
-// Route bodies for Discord linking (CAN-9007):
-// - `/api/v1/settings/discord-links/**`: the read, Connect (start), Change
-//   computer and Resume answer not found unless Discord is offered to the
-//   person (its flag and this deployment's bot). Disconnect and Pause act on
-//   the caller's own active link and stay available with the flag off, so a
-//   person can always stop or end a link.
-// - `/api/v1/discord/link/callback`: Discord's redirect. Registered on the
-//   API gateway path (`<BACKEND_API_URL_PREFIX>/v1/discord/link/callback`,
-//   CAN-9244) when the prefix is configured, else on the web origin. On the
-//   gateway host it only hands Discord's answer to the web origin's copy of
-//   the route, because the web session cookie is host-only there. On the web
-//   origin: signed out, it sends the browser to sign in and back, spending
-//   nothing; otherwise it finishes the link and returns to Connections with
-//   `?discord=<outcome>`.
-// An agent never calls these: an agent never grants its own access
-// (agent-actions allowlist).
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   accountDiscordLinkMoveInputSchema,
@@ -57,19 +38,9 @@ const CONNECTIONS_PATH = settingsRouteToPath({
   page: 'integrations',
 });
 
-/** The callback after the backend API base (`/api` or the gateway prefix). */
 const DISCORD_LINK_CALLBACK_ROUTE_SUFFIX = '/v1/discord/link/callback';
-/** Discord's answer, the only query the gateway hop passes on. */
 const DISCORD_CALLBACK_PARAMS = ['code', 'state', 'error'] as const;
 
-/**
- * The deployment's one registered Discord callback, or null when Discord has
- * no web origin to return to. With a valid `BACKEND_API_URL_PREFIX` it is the
- * gateway path (`https://api.unstoppable.ai/agent/v1/discord/link/callback`),
- * whatever `BACKEND_API_URL_PREFIX_ENABLED` says: that is what the Discord
- * applications register. Without one (local development, self-host) it is
- * the web origin's `/api/v1/discord/link/callback`.
- */
 export function discordLinkRedirectUri(): string | null {
   const copy = resolveDiscordBotCopyContext();
   if (copy === null) return null;
@@ -79,12 +50,6 @@ export function discordLinkRedirectUri(): string | null {
     : `${gateway}${DISCORD_LINK_CALLBACK_ROUTE_SUFFIX}`;
 }
 
-/**
- * The 303 from the gateway host to the web origin's callback, carrying only
- * Discord's `code`, `state` and `error`. The target is configuration, never
- * the request, and nothing is read or spent here: the web origin checks the
- * state against the signed-in account that started the link.
- */
 function webOriginCallbackHop(
   origin: string,
   params: URLSearchParams,
@@ -115,7 +80,6 @@ export async function handleDiscordLinksRead(
   });
 }
 
-/** `account.discord.link.start`: a refusal is a 200 result the row shows. */
 export async function handleDiscordLinkStart(
   request: Request,
 ): Promise<Response> {
@@ -156,7 +120,6 @@ function writeResponse(result: DiscordLinkWriteResult): Response {
   }
 }
 
-/** `account.discord.link.remove`: Disconnect. */
 export async function handleDiscordLinkRemove(
   request: Request,
   linkId: string,
@@ -167,7 +130,6 @@ export async function handleDiscordLinkRemove(
   return writeResponse(await removeAccountDiscordLink(auth.user.id, linkId));
 }
 
-/** `account.discord.link.pause`: Pause always; Resume only while offered. */
 export async function handleDiscordLinkPause(
   request: Request,
   linkId: string,
@@ -177,7 +139,6 @@ export async function handleDiscordLinkPause(
   if (!UUID_PATTERN.test(linkId)) return jsonError(404, 'Not found');
   const body = await parseJsonBody(request, { maxBytes: 1024 });
   if (!body.ok) return body.response;
-  // The path names the link; the body can't.
   const input = accountDiscordLinkPauseInputSchema.safeParse({
     ...(typeof body.body === 'object' && body.body !== null ? body.body : {}),
     linkId,
@@ -194,7 +155,6 @@ export async function handleDiscordLinkPause(
   );
 }
 
-/** `account.discord.link.move`: Change computer. */
 export async function handleDiscordLinkMove(
   request: Request,
   linkId: string,
@@ -220,7 +180,6 @@ export async function handleDiscordLinkMove(
   return Response.json(moved, { headers: NO_STORE });
 }
 
-/** `GET /api/v1/discord/link/callback`. */
 export async function handleDiscordLinkCallback(
   request: Request,
 ): Promise<Response> {
@@ -233,7 +192,6 @@ export async function handleDiscordLinkCallback(
   const origin = copy?.origin ?? '';
   const auth = await getCurrentSessionUser(request);
   if (!auth.ok) {
-    // Sign in, then come back here with Discord's code and state unspent.
     const back = `${DISCORD_LINK_CALLBACK_PATH}${url.search}`;
     return new Response(null, {
       status: 303,

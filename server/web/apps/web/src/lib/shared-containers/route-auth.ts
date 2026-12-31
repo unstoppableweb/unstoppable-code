@@ -26,6 +26,17 @@ export async function authenticateSharedContainerAccount(
   return user;
 }
 
+export async function authenticateSharedContainerList(
+  request: Request,
+): Promise<CurrentCanopyApiUser | Response> {
+  const session = await getCurrentSessionUser(request);
+  if (!session.ok) return session.response;
+  const user = await getCanopyApiUserForWebSession(request, {
+    sessionUser: session.user,
+  });
+  return user ?? jsonError(401, 'Unauthorized');
+}
+
 export function sharedContainerErrorResponse(error: unknown): Response {
   const response = serializeSharedContainerError(error);
   if (response) return response;

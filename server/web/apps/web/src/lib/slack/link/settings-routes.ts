@@ -1,11 +1,3 @@
-// Route bodies for `/api/v1/settings/slack-links/**` (CAN-7606). The read,
-// the connect intent and Change computer are not found unless the Slack
-// section is offered to the person. Disconnect only acts on the caller's own
-// active link and stays available when the gate is off, so a person can
-// always end a link. Pause and Resume are the Slack connection's own, on
-// External agents. An agent never calls these: an agent never grants its own
-// access (agent-actions allowlist).
-
 import 'server-only';
 import {
   accountSlackLinkIntentInputSchema,
@@ -44,7 +36,6 @@ function writeResponse(result: SlackLinkWriteResult): Response {
     : jsonError(409, 'This Slack link changed. Refresh and try again.');
 }
 
-/** `account.slack.link.remove`: Disconnect. */
 export async function handleSlackLinkRemove(
   request: Request,
   linkId: string,
@@ -55,11 +46,6 @@ export async function handleSlackLinkRemove(
   return writeResponse(await removeAccountSlackLink(auth.user.id, linkId));
 }
 
-/**
- * `account.slack.link.intent`: a connect intent for one of the person's
- * computers, for a desktop connecting Slack to a computer other than itself.
- * A refusal is a 200 result the section shows, not an error.
- */
 export async function handleSlackLinkIntent(
   request: Request,
 ): Promise<Response> {
@@ -76,10 +62,6 @@ export async function handleSlackLinkIntent(
   );
 }
 
-/**
- * `account.slack.link.move`: Change computer. Not found unless the link is
- * the caller's active link; a refusal is a 200 result the section shows.
- */
 export async function handleSlackLinkMove(
   request: Request,
   linkId: string,
@@ -90,7 +72,6 @@ export async function handleSlackLinkMove(
   if (!UUID_PATTERN.test(linkId)) return jsonError(404, 'Not found');
   const body = await parseJsonBody(request, { maxBytes: 1024 });
   if (!body.ok) return body.response;
-  // The path names the link; the body can't.
   const input = accountSlackLinkMoveInputSchema.safeParse({
     ...(typeof body.body === 'object' && body.body !== null ? body.body : {}),
     linkId,

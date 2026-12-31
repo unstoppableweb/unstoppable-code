@@ -1,20 +1,3 @@
-/**
- * Agent harness setup on a computer, as its Settings provider rows and a
- * controlling browser read it (gap 1 of CAN-6718): each managed runtime's
- * status and progress, Claude's and Codex's sign-in status, the Codex
- * device-code sign-in and the fixed sign-in text stream.
- *
- * These are the portable shapes the CanopyClient `harnessSetup` member
- * answers with. The readers copy only the fields named here, so a newer
- * host's extra field never reaches shared UI, and each reader answers `null`
- * for a value that is not the shape at all.
- *
- * The host sends a browser controller less than its own window receives (see
- * `docs/remote-control-protocol.md`, "Harness setup from a browser"): no
- * Antigravity executable path and no auth fingerprint. Sign-in output reaches
- * only the controller whose bridge started that sign-in.
- */
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -42,7 +25,6 @@ function nullableString(value: unknown): string | null {
   return typeof value === 'string' ? value : null;
 }
 
-/** Spread helper: `{ key: value }` when `value` is defined, else `{}`. */
 function field<K extends string, V>(
   key: K,
   value: V | undefined,
@@ -52,14 +34,12 @@ function field<K extends string, V>(
   return result;
 }
 
-/** The fields every managed provider runtime status shares. */
 interface ManagedRuntimeFields {
   readonly supported: boolean;
   readonly installed: boolean;
   readonly enabled: boolean;
   readonly version: string;
   readonly percent?: number;
-  /** The pinned archive size in bytes, where this platform has one. */
   readonly archiveBytes?: number;
 }
 
@@ -94,36 +74,19 @@ export const HARNESS_CURSOR_PHASES = [
 ] as const;
 export type HarnessCursorPhase = (typeof HARNESS_CURSOR_PHASES)[number];
 
-/** The Cursor account the managed runtime is signed in as. */
 export interface HarnessCursorAccount {
-  /** Empty when the CLI reports no email, or one that is not a plain address. */
   readonly email: string;
 }
 
-/**
- * What the row showed when the person acted. `change` may sign the shared
- * credential store out; `sign-in` promises it will not.
- */
 export type HarnessCursorAccountIntent = 'change' | 'sign-in';
 
-/**
- * What the adapter sends after Cursor's Connect and Change account
- * arguments: the browser shows the sign-in link (`signInUrl`) itself. The
- * computer refuses a remote Cursor sign-in without it before signing
- * anything out.
- */
 export const HARNESS_CURSOR_SIGN_IN_CLIENT = Object.freeze({
   signInLink: true,
 } as const);
 
 export interface HarnessCursorStatus extends ManagedRuntimeFields {
   readonly phase: HarnessCursorPhase;
-  /** Present only on results that probed the CLI (Connect, Change account). */
   readonly account?: HarnessCursorAccount | null;
-  /**
-   * The cursor.com sign-in link, on `signing-in` progress of a sign-in a
-   * controller started. The controller opens it in its own browser.
-   */
   readonly signInUrl?: string;
 }
 
@@ -171,7 +134,6 @@ export interface HarnessCopilotAccount {
 export interface HarnessCopilotStatus extends ManagedRuntimeFields {
   readonly phase: HarnessCopilotPhase;
   readonly account?: HarnessCopilotAccount | null;
-  /** GitHub device-flow code, only while authorizing. */
   readonly userCode?: string;
   readonly verificationUri?: string;
   readonly expiresAt?: string;
@@ -209,6 +171,32 @@ export function readHarnessCopilotStatus(
   };
 }
 
+export type HarnessCopilotRepair =
+  | 'restart-background-service'
+  | 'take-over-background-service';
+
+export const COPILOT_SIGN_IN_IN_APP_REFUSAL =
+  'Your Copilot sign-in is kept by the desktop app, so nothing was sent. Open or update the desktop app, or connect Copilot in Settings, then send your message again.';
+
+export type HarnessCopilotRepairFailure =
+  | 'service_managed'
+  | 'another_app_owns'
+  | 'claim_unavailable'
+  | 'setup_running'
+  | 'not_allowed_now'
+  | 'did_not_stop'
+  | 'lost_race'
+  | 'did_not_start';
+export type HarnessCopilotRepairOutcome = 'done' | HarnessCopilotRepairFailure;
+
+export type HarnessCopilotRepairCheck =
+  | { readonly kind: 'clear' }
+  | { readonly kind: 'confirm' }
+  | {
+      readonly kind: 'refused';
+      readonly outcome: HarnessCopilotRepairFailure;
+    };
+
 export const HARNESS_OPENCODE_PHASES = [
   'idle',
   'downloading',
@@ -242,25 +230,14 @@ export const HARNESS_ANTIGRAVITY_RUNTIME_PHASES = [
 export type HarnessAntigravityRuntimePhase =
   (typeof HARNESS_ANTIGRAVITY_RUNTIME_PHASES)[number];
 
-/** The managed Antigravity CLI download on the computer. */
 export interface HarnessAntigravityRuntimeStatus {
   readonly supported: boolean;
   readonly installed: boolean;
-  /** Whether the installed copy is the managed one, not the person's own. */
   readonly managed: boolean;
   readonly version: string;
   readonly phase: HarnessAntigravityRuntimePhase;
-  /**
-   * Where the person's own copy is, for the computer's own window and
-   * desktop controllers. A browser never receives it: the host removes it.
-   */
   readonly executable?: string;
   readonly error?: string;
-  /**
-   * Set only on the answer to an install this browser joined and then
-   * cancelled: it stopped waiting, and the install goes on in the window
-   * that started it, still in `phase`.
-   */
   readonly detached?: true;
 }
 
@@ -288,7 +265,6 @@ export function readHarnessAntigravityRuntimeStatus(
   };
 }
 
-/** Claude's or Codex's sign-in status on the computer. */
 export interface HarnessProviderAuthStatus {
   readonly authenticated: boolean;
   readonly accountLabel: string | null;
@@ -296,7 +272,6 @@ export interface HarnessProviderAuthStatus {
   readonly error: string | null;
   readonly planType?: string | null;
   readonly workspaceName?: string | null;
-  /** `authenticated: false` is not a confirmed sign-out. */
   readonly probeFailed?: boolean;
 }
 
@@ -331,16 +306,9 @@ export const HARNESS_CODEX_LOGIN_PHASES = [
 export type HarnessCodexLoginPhase =
   (typeof HARNESS_CODEX_LOGIN_PHASES)[number];
 
-/**
- * A Codex sign-in attempt. A browser only ever starts the device-code
- * method: `userCode` and `verificationUrl` are what it shows and opens. The
- * browser method's URL carries the attempt's PKCE state and a callback on
- * the computer, so it is never part of this state.
- */
 export interface HarnessCodexLoginState {
   readonly attemptId: string | null;
   readonly phase: HarnessCodexLoginPhase;
-  /** Running turns the sign-in pauses; Continue confirms the pause. */
   readonly activeWorkCount: number;
   readonly method?: 'chatgpt' | 'chatgptDeviceCode';
   readonly userCode?: string;
@@ -348,10 +316,6 @@ export interface HarnessCodexLoginState {
   readonly outcome?: 'success' | 'cancelled' | 'failed';
   readonly account?: HarnessProviderAuthStatus;
   readonly error?: string;
-  /**
-   * Set only on a start's answer when nothing started: another window's
-   * attempt is running, or is still being cancelled.
-   */
   readonly refusal?: 'already-running';
 }
 
@@ -381,7 +345,6 @@ export function readHarnessCodexLoginState(
     activeWorkCount: value.activeWorkCount,
     ...field('method', method),
     ...field('userCode', optionalString(value.userCode)),
-    // The device-code page only; a browser-method URL is never shown.
     ...(method === 'chatgptDeviceCode'
       ? field('verificationUrl', optionalString(value.verificationUrl))
       : {}),
@@ -397,12 +360,6 @@ export function readHarnessCodexLoginState(
   };
 }
 
-/**
- * Providers a browser may start a sign-in for. Each runs one fixed sign-in
- * command on the computer (`claude auth login`, the verified OpenCode
- * runtime's `auth login`, Antigravity's `acp --login`); none is a shell.
- * GitHub's `gh auth login` and Codex's terminal path stay off this list.
- */
 export const BROWSER_SIGN_IN_PROVIDERS = [
   'claude',
   'opencode',
@@ -410,34 +367,23 @@ export const BROWSER_SIGN_IN_PROVIDERS = [
 ] as const;
 export type HarnessSignInProvider = (typeof BROWSER_SIGN_IN_PROVIDERS)[number];
 
-/** The fixed size a browser asks for; the text view wraps its own lines. */
 export const BROWSER_SIGN_IN_COLUMNS = 100;
 export const BROWSER_SIGN_IN_ROWS = 30;
-/** Bounds the host accepts on a browser's sign-in start. */
 export const BROWSER_SIGN_IN_MAX_COLUMNS = 500;
 export const BROWSER_SIGN_IN_MAX_ROWS = 200;
 
-/**
- * Longest code line, Enter excluded, a browser may send into a sign-in. The
- * codes the providers print are far shorter; the bound only keeps a browser
- * from streaming into the process.
- */
 export const BROWSER_SIGN_IN_LINE_MAX_LENGTH = 2048;
-/** Longest sign-in session id a browser may name: the host's are UUIDs. */
 export const BROWSER_SIGN_IN_SESSION_ID_MAX_LENGTH = 128;
 
-/** A started sign-in. */
 export interface HarnessSignInSession {
   readonly sessionId: string;
 }
 
-/** Text the sign-in command printed. */
 export interface HarnessSignInOutput {
   readonly sessionId: string;
   readonly data: string;
 }
 
-/** The sign-in command ended. */
 export interface HarnessSignInExit {
   readonly sessionId: string;
   readonly exitCode: number | null;
@@ -477,12 +423,6 @@ export function readHarnessSignInExit(
   };
 }
 
-/**
- * Whether `line` may be sent as one code line: non-empty, at most
- * {@link BROWSER_SIGN_IN_LINE_MAX_LENGTH} characters and free of control
- * characters, so it can't carry a second line, an escape sequence or a
- * terminal signal.
- */
 export function isHarnessSignInCodeLine(line: string): boolean {
   return (
     line.length > 0 &&

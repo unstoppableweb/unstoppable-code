@@ -9,7 +9,6 @@ import type { ServerAuthorizedToolContext } from './types';
 export const CLOUD_WRITE_CLAIM_LEASE_SECONDS = 60;
 
 const OPERATION_KEY_MAX_LENGTH = 128;
-// Any returnable tool result fits; the DB's 128 KiB check leaves headroom for jsonb::text expansion.
 const RESULT_JSON_MAX_BYTES = TOOL_RESULT_MAX_BYTES;
 const RESULT_JSON_MAX_KIB = RESULT_JSON_MAX_BYTES / 1024;
 const CLAIM_RETRY_LIMIT = 3;
@@ -51,18 +50,15 @@ function validateOperationKey(operationKey: string): void {
   }
 }
 
-/** SHA-256 hex of validated arguments in canonical key order. */
 export function cloudWriteArgumentsHash(args: unknown): string {
   return createHash('sha256').update(canonicalJson(args), 'utf8').digest('hex');
 }
 
-/** A stable UUIDv5 for a cloud write resource or request. */
 export function deterministicCloudWriteId(
   context: ServerAuthorizedToolContext,
   input: {
     toolName: string;
     operationKey: string;
-    /** Existing cloud purposes stay byte-for-byte stable; remote tools use scoped step/attempt labels. */
     purpose: string;
   },
 ): string {
@@ -93,12 +89,6 @@ export function deterministicCloudWriteId(
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
-/**
- * Insert a request receipt if absent, then inspect the winning row. The
- * unique key, rather than process-local coordination, arbitrates concurrent
- * claims across web instances. Pending receipts can only be resumed after
- * their database-clock lease expires and the caller atomically takes it over.
- */
 export async function claimCloudWriteReceipt(
   context: ServerAuthorizedToolContext,
   input: { toolName: string; operationKey: string; argumentsHash: string },
@@ -146,8 +136,6 @@ export async function claimCloudWriteReceipt(
       LIMIT 1
     `);
     const [existing] = existingRows;
-    // An abandon may delete a PENDING row after the conflicting insert waits
-    // for its competing transaction. Retry the upsert in that narrow race.
     if (existing === undefined) continue;
     if (existing.argumentsHash !== input.argumentsHash) {
       return { kind: 'conflict' };
@@ -177,8 +165,6 @@ export async function claimCloudWriteReceipt(
         return { kind: 'resume', claimToken: resumedClaim.claimToken };
       }
 
-      // A competing claimant or completion changed this row while we waited.
-      // Read the new winner before reporting any execution permission.
       continue;
     }
     if (existing.status === 'COMPLETED') {
@@ -216,8 +202,6 @@ async function completeWithDatabase(
   const [settled] = updated;
   if (settled !== undefined) return settled.resultJson;
 
-  // This is a second statement in the same READ COMMITTED transaction so a
-  // concurrent winner committed before our UPDATE is visible here.
   const completed = await db.$queryRaw<
     Array<{ resultJson: unknown }>
   >(Prisma.sql`
@@ -235,7 +219,6 @@ async function completeWithDatabase(
   throw new CloudWriteClaimLostError();
 }
 
-/** Settle a pending receipt using the database clock; the first result wins. */
 export async function completeCloudWriteReceipt(
   context: ServerAuthorizedToolContext,
   input: {
@@ -272,7 +255,6 @@ export async function completeCloudWriteReceipt(
   return completeWithDatabase(db, completionInput);
 }
 
-/** Read the pending receipt's progress only while this attempt still owns it. */
 export async function readCloudWriteReceiptProgress(
   context: ServerAuthorizedToolContext,
   input: { toolName: string; operationKey: string; claimToken: string },
@@ -294,7 +276,6 @@ export async function readCloudWriteReceiptProgress(
   return row.progressJson;
 }
 
-/** Persist bounded JSON progress under the current pending claim. */
 export async function writeCloudWriteReceiptProgress(
   context: ServerAuthorizedToolContext,
   input: {
@@ -328,7 +309,6 @@ export async function writeCloudWriteReceiptProgress(
   if (updated === 0) throw new CloudWriteClaimLostError();
 }
 
-/** Delete only an unsettled receipt, scoped to this connection, tool, and key. */
 export async function abandonCloudWriteReceipt(
   context: ServerAuthorizedToolContext,
   input: { toolName: string; operationKey: string; claimToken: string },

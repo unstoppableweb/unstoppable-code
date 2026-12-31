@@ -15,41 +15,25 @@ import {
   useSyncExternalStore,
 } from 'react';
 
-/** How long the in-app confirmation stays before the row retires. */
 export const GITHUB_STAR_PROMPT_DONE_MS = 2000;
 
 export interface UseGitHubStarPromptOptions {
-  /** Null when the host's brand or account never shows the prompt. */
   store: GitHubStarPromptStore | null;
-  /** The brand's source repository. Null hides the prompt. */
   repository: { readonly url: string } | null;
-  /**
-   * The GitHub CLI login that would star in app. Null on hosts without
-   * in-app starring, or when the CLI is not signed in.
-   */
   starLogin: string | null;
-  /** This is the active, visible composer. */
   active: boolean;
-  /** A turn is streaming: the prompt waits until it ends. */
   turnActive: boolean;
-  /** Host telemetry, once per stored impression. */
   onShown?: () => void;
-  /** Host telemetry, after starring in app. */
   onStarred?: () => void;
-  /** Host telemetry, after opening the repository in the browser. */
   onOpened?: (detail: { fallback: boolean }) => void;
   onDismissed?: () => void;
-  /** Return focus to the composer when an action removes the prompt. */
   focusComposer?: () => void;
 }
 
 export interface GitHubStarPromptOffer {
   visible: boolean;
-  /** The star request is running: further activation is disabled. */
   pending: boolean;
-  /** `starred` while the in-app confirmation shows. */
   done: 'starred' | null;
-  /** Whether Star stars in app rather than opening the browser. */
   starsInApp: boolean;
   accept: () => Promise<void>;
   dismiss: () => void;
@@ -57,7 +41,6 @@ export interface GitHubStarPromptOffer {
 
 const NO_STORE_SUBSCRIPTION = (): (() => void) => () => undefined;
 
-/** Whether the host starred the repository; any failure falls back. */
 async function starInApp(host: CanopyClient): Promise<boolean> {
   try {
     return (await host.command('sourceRepository.star', {})).starred;
@@ -71,13 +54,6 @@ function openRepository(host: CanopyClient | null, url: string): void {
   else window.open(url, '_blank', 'noopener,noreferrer');
 }
 
-/**
- * The one-time GitHub star nudge (CAN-5604), offered after the scope's
- * fifth accepted prompt and once no turn is streaming. Star or dismiss
- * retires it for the scope permanently. Starring runs in app through the
- * host's GitHub CLI when the host offers it, and otherwise opens the
- * repository in the browser.
- */
 export function useGitHubStarPrompt({
   store,
   repository,
@@ -107,8 +83,6 @@ export function useGitHubStarPrompt({
 
   const [pending, setPending] = useState(false);
   const [done, setDone] = useState<'starred' | null>(null);
-  // A running request and the confirmation keep the claim, so retiring the
-  // record never blinks the row out or lets a lower tip appear beside it.
   const wantsToShow =
     (available && repository !== null && active && !turnActive) ||
     pending ||
@@ -180,8 +154,6 @@ export function useGitHubStarPrompt({
       setPending(false);
       if (starred) setDone('starred');
     }
-    // Store-level: retirement and its telemetry hold even if this composer
-    // unmounted mid-request.
     void scope.getState().markStarred();
     if (starred) callbacks.current.onStarred?.();
     else callbacks.current.onOpened?.({ fallback: inApp });

@@ -29,16 +29,9 @@ import {
 
 export interface MemoryExplorerPageAccess {
   access: MemoryExplorerAccess;
-  /** The rollout is on for this org; off renders the not-enabled state. */
   enabled: boolean;
 }
 
-/**
- * The explorer pages' gate for one explicit viewer. Every access failure
- * (non-member, personal org, role, lapsed org) is `not_found`, so the explorer
- * never distinguishes them. The rollout flag is reported, not enforced: the
- * pages render a not-enabled state with a 200.
- */
 export async function readMemoryExplorerPageAccess(
   userId: number,
   orgId: string,
@@ -60,7 +53,6 @@ export interface MemoryFactsFirstPage {
   initialNextCursor: string | null;
 }
 
-/** `/organization/[orgId]/memory`: the first page of the fact corpus. */
 export async function readMemoryFactsFirstPage(
   access: MemoryExplorerAccess,
 ): Promise<MemoryFactsFirstPage> {
@@ -78,7 +70,6 @@ export interface MemoryOpsSnapshot {
   config: ExplorerMemoryConfigSnapshot;
 }
 
-/** `/organization/[orgId]/memory/ops`: ingest jobs, search log, and config. */
 export async function readMemoryOpsSnapshot(
   access: MemoryExplorerAccess,
 ): Promise<MemoryOpsSnapshot> {
@@ -100,12 +91,6 @@ export interface MemoryFactWithSource {
   transcript: ExplorerSourceTranscript | null;
 }
 
-/**
- * `/organization/[orgId]/memory/fact/[factId]`: the fact and one source's
- * transcript. With a selected `sourceId` the two reads run in parallel;
- * otherwise the first source's transcript is read, or `null` when the fact
- * has no source. An unknown fact or source is `not_found`.
- */
 export async function readMemoryFactWithSource(
   access: MemoryExplorerAccess,
   factId: string,

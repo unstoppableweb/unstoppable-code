@@ -1,29 +1,17 @@
 import type { ChatWatcherFiredInfo } from '@canopy/protocol/remote-control/shell';
 
-/**
- * One on-screen part of a message that may carry hidden provider context.
- * Host messages to a delegate (watcher notifications, a subordinate's
- * steering request, capability reloads) reach the provider as
- * `<system_instruction>` blocks with no separate display text, and the
- * broker appends one that arrives while a follow-up is queued to that run's
- * prompt. The UI derives what to show from the message itself, part by part.
- */
 export type VisibleMessagePart =
-  /** Visible text: a typed message or a readable notice. */
   | { readonly kind: 'text'; readonly text: string }
-  /** A watcher notification, shown with the watcher-fired title. */
   | {
       readonly kind: 'watcher';
       readonly text: string;
       readonly watcherFired: ChatWatcherFiredInfo;
     }
-  /** A delegate's request for steering from its parent. */
   | {
       readonly kind: 'steering_request';
       readonly text: string;
       readonly requestedBy?: string;
     }
-  /** Instructions only the model sees, with nothing else to show. */
   | { readonly kind: 'hidden' };
 
 const SYSTEM_INSTRUCTION_PATTERN =
@@ -60,11 +48,6 @@ function payloadLabel(
     : undefined;
 }
 
-/**
- * The watcher-fired title. Delegate watches use the main chat's wording
- * (`describeWatcherFiredKind`); other watchers carry no kind in their
- * payload, so they are named by their label.
- */
 function watcherKind(payload: Record<string, unknown> | undefined): string {
   if (payload?.['kind'] === 'delegation_finished') {
     return DELEGATION_FINISHED_WATCHER_KIND;
@@ -78,7 +61,6 @@ function watcherKind(payload: Record<string, unknown> | undefined): string {
   return payloadLabel(payload) ?? 'Watcher';
 }
 
-/** Reverses the escaping the broker applies inside a subordinate request. */
 function unescapeSubordinateText(text: string): string {
   return text
     .replace(/\\u003c/g, '<')
@@ -88,7 +70,6 @@ function unescapeSubordinateText(text: string): string {
     .replace(/\\n/g, '\n');
 }
 
-/** The visible form of one hidden instruction block, if it has one. */
 function hiddenBlockPart(block: string): VisibleMessagePart {
   const watcherEvent = WATCHER_EVENT_PATTERN.exec(block);
   if (watcherEvent) {
@@ -119,12 +100,6 @@ function hiddenBlockPart(block: string): VisibleMessagePart {
   return { kind: 'hidden' };
 }
 
-/**
- * Splits a message into what to show, in order. Visible text and each
- * recognized host message become their own part; other hidden instructions
- * are dropped beside visible content, as the main chat drops them, and show
- * as one `hidden` part when nothing else is visible.
- */
 export function visibleMessageParts(
   text: string,
 ): readonly VisibleMessagePart[] {
@@ -147,7 +122,6 @@ export function visibleMessageParts(
   return parts.length === 0 && hidden ? [{ kind: 'hidden' }] : parts;
 }
 
-/** Whether a visible prompt part is text an authored message already shows. */
 export function isVisiblePartShown(
   part: VisibleMessagePart,
   shownTexts: readonly string[],
@@ -158,11 +132,6 @@ export function isVisiblePartShown(
   );
 }
 
-/**
- * The first part of a run's prompt that an authored message in the run
- * already shows. A host message folded into a queued follow-up belongs after
- * that message.
- */
 export function subagentPromptAuthoredText(
   prompt: string,
   authoredTexts: readonly string[],
@@ -173,11 +142,6 @@ export function subagentPromptAuthoredText(
   return part?.kind === 'text' ? part.text : undefined;
 }
 
-/**
- * A delegate's steering request when that is all the message carries. The
- * broker delivers one to its root chat as a hidden instruction block with no
- * separate display text, so the chat shows it from the message itself.
- */
 export function subordinateSteeringRequest(
   text: string,
 ): { readonly text: string; readonly requestedBy?: string } | undefined {

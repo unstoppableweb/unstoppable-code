@@ -10,14 +10,8 @@ import {
   requestHostedPairingRemoval,
 } from './hosted-linkage';
 
-/** How long one removal waits for the desktop before reporting it pending. */
 export const HOSTED_REVOKE_TIMEOUT_MS = 15_000;
 
-/**
- * Asks a computer to forget the hosted root (`pair.revoke` from the root's own
- * session). `unreachable` covers an offline computer; it is never reported as
- * removed.
- */
 export interface HostedRootRevoker {
   revoke(input: {
     user: HostedAdmissionUser;
@@ -34,7 +28,6 @@ export type HostedRemovalResult =
 
 interface HostedRemovalDeps {
   revoker: HostedRootRevoker;
-  /** Closes this pod's pooled sessions for the computer. */
   closePooled(userId: number, targetDeviceId: string): void;
 }
 
@@ -62,12 +55,6 @@ async function revokeWithTimeout(
   }
 }
 
-/**
- * Removes one computer from hosted agents. New calls stop immediately and this
- * pod's pooled sessions close; other pods refuse at their next checkout, which
- * rechecks linkage. The link is cleared only once the desktop confirms it
- * forgot the root, so an offline computer stays visibly pending.
- */
 export async function removeHostedComputer(
   user: HostedAdmissionUser,
   remoteId: string,
@@ -82,14 +69,8 @@ export async function removeHostedComputer(
   return { status: 'removed' };
 }
 
-/** Accounts on this pod whose pending removals are being retried. */
 const retrying = new Set<number>();
 
-/**
- * Retries pending removals, for example when the computer list loads. One
- * retry runs per account on this pod: list polls during a slow revoke would
- * otherwise stack attempts, each holding one of the account's control slots.
- */
 export async function retryPendingHostedRemovals(
   user: HostedAdmissionUser,
   deps: HostedRemovalDeps,

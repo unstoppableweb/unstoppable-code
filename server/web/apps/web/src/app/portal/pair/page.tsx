@@ -26,24 +26,10 @@ export async function generateMetadata(): Promise<Metadata> {
       index: false,
       follow: false,
     }),
-    // The pairing link rides in the fragment, which browsers never put in a
-    // Referer; this keeps even the page URL out of outbound requests.
     referrer: 'no-referrer',
   };
 }
 
-/**
- * `/portal/pair` — the page a desktop's Remote Control QR code opens
- * (CAN-2938).
- *
- * Deliberately outside the `(protected)` group and anonymously reachable
- * (`PUBLIC_EXACT_PATHS`): a protected route would bounce a signed-out phone
- * to `/login` server-side before any script could move the code out of the
- * fragment, and the fragment does not survive sign-in. The server only picks
- * where to go next; it never sees the link. It accepts the direct
- * `#device=&secret=` link (CAN-5985); Portal's legacy `#code=` is retired
- * (CAN-5986).
- */
 export default async function RemoteControlPairingPage(): Promise<JSX.Element> {
   let viewer: { isAnonymous: boolean; id: string } | null = null;
   try {
@@ -52,8 +38,6 @@ export default async function RemoteControlPairingPage(): Promise<JSX.Element> {
       ? { isAnonymous: session.user.isAnonymous === true, id: session.user.id }
       : null;
   } catch {
-    // Fail toward sign-in: `/login` with a callback is safe for any viewer,
-    // and the protected layout re-checks the session on arrival.
     viewer = null;
   }
   return (

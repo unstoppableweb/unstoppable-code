@@ -66,37 +66,20 @@ export interface ActionSetupProps {
   readonly onInputsChange: (
     next: Record<string, WorkflowStepInputValue>,
   ) => void;
-  /** The host's model picker (a model ID, or `undefined` for the default). */
   readonly renderModelPicker: (props: {
     readonly model: string | undefined;
     readonly select: (model: string | undefined) => void;
     readonly defaultLabel: string;
     readonly disabled: boolean;
   }) => ReactNode;
-  /** Whether a model runs on Claude, as the host knows it. */
   readonly runsOnClaude?: (model: string) => boolean | undefined;
-  /**
-   * Inputs More inputs edits for now: the ones a field couldn't show when
-   * Setup opened. Their fields stay read-only until it opens again.
-   */
   readonly heldInputs?: ReadonlySet<string>;
-  /** The step, as it is now: drafts are kept for it across a card switch. */
   readonly draftKey?: object;
-  /**
-   * The key/value editor for every input this layout doesn't edit. It
-   * writes through `apply`, which refuses inputs the action can't run
-   * together (returning why) and writes drafts that fit once it's applied.
-   */
   readonly moreInputs: (
     apply: (next: Record<string, WorkflowStepInputValue>) => string | null,
   ) => ReactNode;
   readonly moreInputsCount: number;
-  /**
-   * Whether the action takes Ask for input's fields as rows write them, as
-   * the host's own check reads them: a refused write stays a draft.
-   */
   readonly confirmInputRows?: (fields: unknown) => boolean;
-  /** The host's own section after the fields (where a workflow runs). */
   readonly extra?: ReactNode;
   readonly action?: ReactNode;
   readonly readonly?: boolean;
@@ -105,7 +88,6 @@ export interface ActionSetupProps {
 export const ACTION_SETUP_CLAUDE_ONLY =
   'This action runs only Claude models. Pick a Claude model, or the default.';
 
-/** What a field shows for an input it can't show as it is. */
 function HeldValue({ text }: { readonly text: string }): JSX.Element {
   return (
     <span className="text-xs text-pretty fg-tertiary">
@@ -113,9 +95,8 @@ function HeldValue({ text }: { readonly text: string }): JSX.Element {
         'Set to an empty value, which only More inputs can change.'
       ) : (
         <>
-          Set to {/* Authored: never recorded. */}
-          <span className={REPLAY_BLOCK_CLASS}>{text}</span>, which only More
-          inputs can change.
+          Set to <span className={REPLAY_BLOCK_CLASS}>{text}</span>, which only
+          More inputs can change.
         </>
       )}
     </span>
@@ -128,12 +109,6 @@ function errorNode(error: string | null | undefined): ReactNode {
   );
 }
 
-/**
- * Setup for an action whose inputs are plain values (CAN-7836 phase 05):
- * one field per input its spec names, each writing only that input, then
- * More inputs for every other input. Text its action would refuse stays a
- * draft, with the reason, and holds a save until it's fixed or dropped.
- */
 export function ActionSetup({
   spec,
   inputs,
@@ -161,21 +136,15 @@ export function ActionSetup({
   );
   const [errors, setErrors] = useState<Readonly<Record<string, string>>>({});
   const [rowView, setRowView] = useState<Readonly<Record<string, Rows>>>({});
-  // A number typed in another spelling of the value it wrote (`2.50`),
-  // shown as typed while the input still holds that value.
   const [numberText, setNumberText] = useState<
     Readonly<Record<string, string>>
   >({});
-  // Fields typing a workflow reference instead of picking one.
   const [customRef, setCustomRef] = useState<Readonly<Record<string, true>>>(
     {},
   );
   const [inputRowView, setInputRowView] = useState<
     Readonly<Record<string, readonly RequestInputRow[]>>
   >({});
-  // Inputs sent to the JSON box for a carriage return stay there while the
-  // card is open and the same workflow is chosen, so deleting the last one
-  // doesn't swap the box being typed in for fields.
   const [jsonKept, setJsonKept] = useState<Readonly<Record<string, string>>>(
     {},
   );
@@ -188,8 +157,6 @@ export function ActionSetup({
     const raw = inputs[key];
     return typeof raw === 'string' && workflowInputsNeedJson(raw);
   };
-  // A JSON draft keeps its box shown too, after a card switch as well, so
-  // it holds Save where it can be finished.
   const inputsAsJson = (key: string): boolean =>
     needsJson(key) ||
     ownInput(jsonKept, key) === chosenWorkflow ||
@@ -219,11 +186,7 @@ export function ActionSetup({
       return changed ? Object.fromEntries(entries) : current;
     });
   }, [sentToJsonKey, chosenWorkflow]);
-  // Drafts are kept by `<action>/<input>`: one typed for another action
-  // (Uses changed since) has no field here, so it's dropped.
   const draftKeyOf = (key: string): string => `${spec.action}/${key}`;
-  // A field More inputs now edits (an expression, or a value it can't
-  // show) has no draft here either: nothing would show it.
   const heldKeys = new Set(
     spec.fields
       .filter(
@@ -232,9 +195,6 @@ export function ActionSetup({
       )
       .map((field) => draftKeyOf(field.key)),
   );
-  // A workflow input's draft (`<action>/inputs:<name>`) belongs to its
-  // field while the chosen workflow declares that input (or its inputs are
-  // still loading): otherwise nothing shows it, so it holds no save.
   const ownDraft = (key: string): boolean => {
     const colon = key.indexOf(':');
     const fieldKey = colon < 0 ? key : key.slice(0, colon);
@@ -243,8 +203,6 @@ export function ActionSetup({
     const owner = spec.fields.find(
       (candidate) => draftKeyOf(candidate.key) === fieldKey,
     );
-    // The inputs as JSON are shown while no declared inputs are, while
-    // they hold text their fields can't keep, or while the box has a draft.
     const asJson = owner?.kind === 'workflow-inputs' && inputsAsJson(owner.key);
     if (colon < 0)
       return (
@@ -264,10 +222,6 @@ export function ActionSetup({
         declared.inputs.some((input) => input.name === name))
     );
   };
-  // A draft for the chosen workflow's inputs is kept while that workflow
-  // stays chosen, shown or not (its read failed, or it now loads again):
-  // only choosing another workflow drops it (see `write`). Hidden, it holds
-  // no save.
   const keepDraft = (key: string): boolean => {
     if (ownDraft(key)) return true;
     const colon = key.indexOf(':');
@@ -333,17 +287,12 @@ export function ActionSetup({
     else next[draftKeyOf(key)] = rows;
     setInputRowDrafts(Object.keys(next).length > 0 ? next : null);
   };
-  // Inputs the action can't run together: refused when an edit brings that
-  // about, not for a step that already had it.
   const introducedConflict = (next: WorkflowStepInputs): string | null => {
     const conflict = spec.conflict?.(next) ?? null;
     return conflict !== null && spec.conflict?.(inputs) === null
       ? conflict
       : null;
   };
-  // Writes `next`, with every other draft that now fits: one refused only
-  // because of other inputs (a body while the method was GET) is written
-  // once an edit, here or in More inputs, makes it fit.
   const write = (next: WorkflowStepInputs, key?: string): void => {
     let written = next;
     const settled: string[] = [];
@@ -357,9 +306,7 @@ export function ActionSetup({
       written = retried.inputs;
       settled.push(other.key);
     }
-    // The edited field's draft is written now, with any that settled.
     const done = key === undefined ? settled : [key, ...settled];
-    // Another workflow chosen: inputs typed for the last one are dropped.
     const workflowChanged = spec.fields.some(
       (field) =>
         field.kind === 'workflow' && written[field.key] !== inputs[field.key],
@@ -383,7 +330,6 @@ export function ActionSetup({
       for (const draft of dropped) delete remaining[draft];
       setFormDrafts(Object.keys(remaining).length > 0 ? remaining : null);
     }
-    // Their reasons go with them.
     if (workflowChanged)
       setErrors((current) =>
         Object.fromEntries(
@@ -401,7 +347,6 @@ export function ActionSetup({
       });
     if (!sameWorkflowStepInputs(written, inputs)) onInputsChange(written);
   };
-  // An edit that changes nothing writes nothing, so the draft stays clean.
   const commit = (edit: ActionSetupEdit, key: string): boolean => {
     if (!edit.ok) {
       setError(key, edit.reason);
@@ -424,7 +369,6 @@ export function ActionSetup({
     write(next);
     return null;
   };
-  // What a field shows with no draft: typing back to it drops the draft.
   const shownWithoutDraft = (field: ActionSetupField): string => {
     const raw = inputs[field.key];
     if (
@@ -436,9 +380,6 @@ export function ActionSetup({
     const value = readActionSetupValue(field, inputs, heldInputs);
     return value.kind === 'value' ? value.text : '';
   };
-  // Text is written as it's typed while the action takes it; otherwise it
-  // waits here with the reason. Text typed back to what the field showed
-  // is no draft: it's dropped, so clearing a refused body leaves it unset.
   const typeInto = (field: ActionSetupField, text: string): void => {
     if (commit(setActionSetupField(field, inputs, text), field.key)) return;
     if (text === shownWithoutDraft(field)) {
@@ -449,8 +390,6 @@ export function ActionSetup({
     setFormDraft(field.key, text);
   };
 
-  // Why a draft the field itself would take is still refused: the inputs
-  // its action can't run together.
   const draftConflict = (
     field: ActionSetupField,
     text: string,
@@ -463,7 +402,6 @@ export function ActionSetup({
 
   const renderField = (field: ActionSetupField): ReactNode => {
     const value = readActionSetupValue(field, inputs, heldInputs);
-    // A draft brought back after a card switch shows its reason again.
     const draftRows = recordDrafts?.[draftKeyOf(field.key)];
     const draftText = formDrafts?.[draftKeyOf(field.key)];
     const error =
@@ -494,7 +432,6 @@ export function ActionSetup({
       case 'text':
       case 'textarea':
       case 'integer': {
-        // A field that keeps a blank value shows it, unset or not.
         const raw = inputs[field.key];
         const shown =
           draft ??
@@ -504,8 +441,6 @@ export function ActionSetup({
             ? String(raw)
             : stored);
         const unsaved = draft !== undefined ? '' : undefined;
-        // Offered for a draft too, so a refused one (a body under GET) can
-        // always be dropped as its reason says.
         const unset =
           field.kind !== 'integer' &&
           field.unsetLabel !== undefined &&
@@ -600,8 +535,6 @@ export function ActionSetup({
                   ...options,
                 ]}
                 onValueChange={(next): void => {
-                  // A value read as one of the choices (`post`) stays as
-                  // written until another is chosen.
                   if (next === current) return;
                   void commit(
                     setActionSetupField(
@@ -652,9 +585,6 @@ export function ActionSetup({
         );
       }
       case 'record': {
-        // Rows as last shown while they still write the stored record: the
-        // record's own key order puts names like `2fa` first, which would
-        // move a row under the cursor.
         const shownRows = rowView[field.key];
         const rows: Rows =
           draftRows ??
@@ -699,11 +629,7 @@ export function ActionSetup({
                 }
               >
                 {rows.map(([name, text], index) => (
-                  <div
-                    // Rows have no identity but their place.
-                    key={String(index)}
-                    className="flex items-center gap-2"
-                  >
+                  <div key={String(index)} className="flex items-center gap-2">
                     <TextInput
                       mono
                       aria-label={`${field.nameLabel} ${String(index + 1)}`}
@@ -763,8 +689,6 @@ export function ActionSetup({
       }
       case 'input-rows': {
         const draftInputRows = inputRowDrafts?.[draftKeyOf(field.key)];
-        // Rows as last shown while they still write the stored fields, so
-        // a type switched and back keeps its choices.
         const shownRows = inputRowView[field.key];
         const rows =
           draftInputRows ??
@@ -784,7 +708,6 @@ export function ActionSetup({
             return;
           }
           const written = writeRequestInputRows(next);
-          // Written by this layout, so it reads back as JSON.
           const parsed: unknown =
             written === undefined ? undefined : JSON.parse(written);
           if (written !== undefined && confirmInputRows?.(parsed) === false) {
@@ -829,15 +752,9 @@ export function ActionSetup({
         const loaded = workflows !== undefined && workflows !== 'loading';
         const listed: readonly ActionSetupOption[] =
           workflows !== undefined && workflows !== 'loading' ? workflows : [];
-        // The child resolver trims a reference (`pipelineRef?.trim()`), so
-        // spaces around one still name its listed workflow; it's kept as
-        // typed.
         const ref = stored.trim();
         const at = listed.findIndex((option) => option.value === ref);
         const unlisted = ref !== '' && at < 0;
-        // A reference the list doesn't have is typed, like one picked as
-        // Another workflow. So is a pending draft: it holds Save, so its
-        // field stays shown after a card switch.
         const typing =
           customRef[field.key] === true ||
           draftText !== undefined ||
@@ -868,8 +785,6 @@ export function ActionSetup({
                   data-testid={testId}
                   options={[
                     { value: DEFAULT_CHOICE, label: field.defaultLabel },
-                    // Workflow names are authored, and their IDs are never
-                    // recorded: they're chosen by their place.
                     ...listed.map((option, index) => ({
                       value: `${WORKFLOW_CHOICE}${String(index)}`,
                       label: option.label,
@@ -923,8 +838,6 @@ export function ActionSetup({
                           draftText !== undefined ? '' : undefined
                         }
                         onChange={(event): void => {
-                          // Typed into, it stays a reference until another
-                          // choice is picked, even emptied.
                           setCustomRef((current) => ({
                             ...current,
                             [field.key]: true,
@@ -945,7 +858,6 @@ export function ActionSetup({
         const values =
           readWorkflowInputs(stored === '' ? undefined : stored) ?? {};
         const subKey = (name: string): string => `${field.key}:${name}`;
-        // Built from entries, so an input named `__proto__` is kept as one.
         const draftEntries: [string, string][] = [];
         const problemEntries: [string, string][] = [];
         const inputsDeclared = declared.kind === 'ready' ? declared.inputs : [];
@@ -999,7 +911,6 @@ export function ActionSetup({
           declared.kind === 'ready'
             ? undeclaredWorkflowInputs(values, declared.inputs)
             : [];
-        // A carriage return its field can't keep: the JSON box keeps it.
         const crHeld = workflowInputsNeedJson(
           stored === '' ? undefined : stored,
         );
@@ -1015,8 +926,6 @@ export function ActionSetup({
                   : declared.inputs.length === 0
                     ? 'This workflow declares no inputs.'
                     : null;
-        // With no declared inputs to show, the whole object is edited as
-        // JSON, so every input stays editable.
         const asJson =
           inputsAsJson(field.key) ||
           declared.kind === 'none' ||
@@ -1074,8 +983,6 @@ export function ActionSetup({
                         Remove input
                       </span>
                       <span className="text-xs text-pretty fg-tertiary">
-                        {/* `resolvePipelineInputs` refuses a name the
-                            workflow doesn't declare. */}
                         The workflow refuses inputs it doesn’t declare. Remove
                         these:
                       </span>
@@ -1090,8 +997,6 @@ export function ActionSetup({
                           <Button
                             variant="ghost"
                             size="compact"
-                            // Named by the blocked text beside it: an input's
-                            // name is authored, and never recorded.
                             aria-labelledby={`${idBase}-remove ${idBase}-undeclared-${String(index)}`}
                             data-testid={`${testId}-remove-${String(index)}`}
                             disabled={readonly}
@@ -1183,7 +1088,6 @@ const DEFAULT_CHOICE = '__default__';
 const WORKFLOW_CHOICE = 'workflow:';
 const UNLISTED_CHOICE = '__unlisted__';
 
-/** The entries `keep` names. */
 function prune<T>(
   record: Readonly<Record<string, T>>,
   keep: (key: string) => boolean,

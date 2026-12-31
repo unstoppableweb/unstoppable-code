@@ -1,20 +1,3 @@
-// ---------------------------------------------------------------------------
-// The shared handler of `/api/cloud/chats/[chatId]/{pr,git}/*` mutations and
-// refreshes (REG-3025). Server-only.
-//
-// Order, before any GitHub or Core call:
-// 1. A signed-in, non-guest browser session (guests answer 401 here).
-// 2. Cloud Git for this deployment: 404 while it is off, so the route does
-//    not exist (REG-3020's posture), whatever the UI shows.
-// 3. A strict JSON body (unknown fields refused): 400 `invalid-request`.
-// 4. The owner's target: the repository the body's `repoId` names, or the
-//    worktree's only one (400 `repository-required` among several); 404 for
-//    anyone else.
-// Then one service call. A `CloudPullRequestError` is served as exactly
-// `{ error, code, retryAt? }` with its status; anything else is the
-// `cloudRoute` family's to map.
-// ---------------------------------------------------------------------------
-
 import type { z } from 'zod';
 import { isCloudGitEnabled } from '@/lib/cloud/cloud-git-enabled';
 import { cloudRoute } from '@/lib/observability/api-route';
@@ -34,7 +17,6 @@ export interface RouteContext {
 
 type SessionCaller = { readonly id: number; readonly isAnonymous: false };
 
-/** The target a route's body names (see step 4). */
 function namedTarget(
   user: SessionCaller,
   chatId: string,

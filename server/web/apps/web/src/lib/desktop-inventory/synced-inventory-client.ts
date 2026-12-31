@@ -1,15 +1,3 @@
-/**
- * Browser-side reader for the synced desktop inventory (CAN-2830).
- *
- * Fetches `GET /api/account/desktop-inventory` (CAN-6037) and turns the
- * opaque stored documents into the same typed list results the live
- * `portal.*` browse commands produce, using the same structural guards, so
- * the Plugins pages render one shape whichever path fed them. A document
- * that fails its guard is dropped (that kind reads as "not synced"), never
- * trusted.
- *
- * No Prisma, no server imports: this module is shared by client components.
- */
 import {
   isDesktopInventoryPausedReason,
   parseWorktreeInventoryScopeKey,
@@ -51,26 +39,16 @@ export interface SyncedWorktreePipelines {
 }
 
 export interface SyncedDesktopInventory {
-  /** `null` when the account has no synced device at all. */
   device: DesktopInventoryDeviceSummary | null;
-  /** Validated against both the explicit relay request and the device. */
   relayMatch?: DesktopInventoryRelayMatch;
-  /** Each kind is `null` when no valid document was synced for it. */
   marketplaces: RemoteControlPluginsListMarketplacesResult | null;
   skills: RemoteControlSkillsListResult | null;
   mcpServers: RemoteControlMcpListServersResult | null;
   collections: RemoteControlCollectionsListResult | null;
   pipelines: SyncedWorktreePipelines[];
-  /**
-   * The desktop's installed-item status snapshot (CAN-6037); `null` when
-   * none was synced (an older desktop) or it failed its schema.
-   */
   installedItems: InstalledItemSnapshot | null;
-  /** When `installedItems` was synced; `null` alongside it. */
   installedItemsSyncedAt: string | null;
-  /** Latest `syncedAt` across the returned documents; `null` when none. */
   syncedAt: string | null;
-  /** The read route cut the document list to its bounds. */
   truncated: boolean;
 }
 
@@ -89,12 +67,6 @@ function isDeviceSummary(
   );
 }
 
-/**
- * The device summary with `uploadsPaused` kept only when it is well formed
- * and names a known reason (CAN-7262). A malformed or unknown value drops
- * just that field, never the device; a server without the field yields no
- * pause.
- */
 function projectDeviceSummary(
   device: DesktopInventoryDeviceSummary,
 ): DesktopInventoryDeviceSummary {
@@ -129,10 +101,6 @@ function isStoredDocumentEnvelope(
   );
 }
 
-/**
- * Project the raw read response into typed per-kind results. Exported for
- * tests and for the `/chat` pipelines panel (slice 7).
- */
 export function projectSyncedDesktopInventory(
   body: unknown,
   requestedRelayDeviceId?: string,
@@ -216,17 +184,10 @@ export function projectSyncedDesktopInventory(
   return inventory;
 }
 
-/** What the paused notice shows for a synced device (CAN-7262). */
 export interface SyncedInventoryPause {
-  /** The computer's name; `null` when the desktop synced none. */
   deviceName: string | null;
 }
 
-/**
- * The pause the web should surface for the synced inventory: set while the
- * desktop reports that it holds its uploads back, so the lists shown may be
- * out of date. `null` when there is no device or it is not paused.
- */
 export function syncedInventoryPause(
   inventory: Pick<SyncedDesktopInventory, 'device'> | null | undefined,
 ): SyncedInventoryPause | null {
@@ -239,21 +200,11 @@ export function syncedInventoryPause(
 export interface FetchSyncedDesktopInventoryOptions {
   kinds?: readonly DesktopInventoryKind[];
   deviceId?: string;
-  /**
-   * The selected computer's relay device (CAN-7441). Ignored when
-   * `deviceId` is set: the route rejects a request that sends both.
-   */
   relayDeviceId?: string;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 }
 
-/**
- * Read the synced inventory. Returns `null` on a transport or HTTP failure
- * (and on an unreadable body) so callers render a retryable error rather
- * than a misleading empty state; a genuinely empty store comes back with
- * `device: null`.
- */
 export async function fetchSyncedDesktopInventory(
   options: FetchSyncedDesktopInventoryOptions = {},
 ): Promise<SyncedDesktopInventory | null> {
@@ -282,22 +233,6 @@ export async function fetchSyncedDesktopInventory(
   }
 }
 
-/**
- * The pipelines the Plugins page should list: the documents of the selected
- * workspace when one is known, otherwise every synced worktree. The page
- * addresses a pipeline by its id alone (its detail route and run command
- * carry no workspace), so the list is deduplicated by pipeline id in both
- * cases: sibling worktrees of one workspace discover the same files, and
- * without a workspace selection an id that recurs across workspaces can
- * only be shown once — the selected workspace disambiguates it.
- *
- * Shared (cloud) pipelines are dropped (CAN-3021). The Plugins page manages
- * the desktop's local capability inventory, and a shared pipeline has no local
- * file behind it. The id-alone dedupe below is also why this matters: a shared
- * row and a local row that happened to share an id would collide. The plan
- * picker is unaffected — `synced-pipeline-descriptors` reads
- * `inventory.pipelines` directly rather than through this helper.
- */
 export function selectSyncedPipelines(
   inventory: Pick<SyncedDesktopInventory, 'pipelines'>,
   workspaceLocalId: string | null,
@@ -313,9 +248,6 @@ export function selectSyncedPipelines(
   for (const entry of scoped) {
     if (entry.result.truncated === true) truncated = true;
     for (const pipeline of entry.result.pipelines) {
-      // Id as well as origin: the metadata projector drops an unrecognized
-      // origin, so a rolled-back web build would otherwise read a shared row
-      // as a project pipeline. The `shared:` id cannot be dropped.
       if (isSharedPipelineRow(pipeline)) continue;
       if (seen.has(pipeline.pipelineId)) continue;
       seen.add(pipeline.pipelineId);

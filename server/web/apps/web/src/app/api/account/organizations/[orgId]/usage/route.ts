@@ -22,13 +22,11 @@ export const GET = accountRoute(
       return authResult.response;
     }
     const { orgId } = await params;
-    // Overlaps the rollups; used only to decide whether to attach links.
     const linkAccess = startTranscriptLinkAccess(authResult.user.id, orgId);
     try {
       const url = new URL(request.url);
       const usageParams = parseTeamUsageParams(url.searchParams);
       const usage = await getTeamUsage(authResult.user, orgId, usageParams);
-      // Viewer-specific transcript links for the member profile's sessions.
       return Response.json({
         ...usage,
         mostExpensiveRuns: await withExpensiveRunTranscriptLinks(

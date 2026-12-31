@@ -35,7 +35,6 @@ export interface PptxPreviewProps {
   readonly fileName: string;
   readonly createWorker: () => Worker;
   readonly copy?: OfficePreviewCopy;
-  /** `error` accompanies a `worker-defect` only, for the host to record. */
   readonly onRenderFailure: (
     failure: OfficePreviewRenderFailure,
     error?: unknown,
@@ -152,8 +151,6 @@ interface SlideGeometry {
   readonly height: number;
 }
 
-/** Office's solid fills are resolved to hex or rgba by the parser. Match
- * selection to the document's own surface, independent of app appearance. */
 function slideSelectionSurface(background = '#ffffff'): 'paper' | 'dark' {
   const hex = /^#([\da-f]{2})([\da-f]{2})([\da-f]{2})$/i.exec(background);
   const channels = hex ?? /^rgba?\(\s*(\d+),\s*(\d+),\s*(\d+)/.exec(background);
@@ -251,7 +248,6 @@ function percent(value: number, total: number): string {
   return `${ratio(value, total)}%`;
 }
 
-/** Slide-relative length in container-query units, so it scales with width. */
 function slideLength(emu: number, geometry: SlideGeometry): string {
   return `${ratio(emu, geometry.width)}cqw`;
 }

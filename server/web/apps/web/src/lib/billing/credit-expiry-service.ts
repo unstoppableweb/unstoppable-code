@@ -1,70 +1,3 @@
-// ---------------------------------------------------------------------------
-// Explicit-expiry credit sweeper (CAN-1224, refactored to explicit expiry in
-// CAN-1545 / G15).
-//
-// AI credits carry an explicit `expires_at` timestamp: this sweep retires the
-// surviving credits of any owner whose ledger has rows with
-// `expires_at IS NOT NULL AND expires_at <= now`. Native PURCHASE / AUTO_TOP_UP
-// rows default `expires_at` to `created_at + AI_CREDIT_VALIDITY_DAYS` (30 days,
-// preserving the original age-based semantics), while the ECW reconciling
-// importer stamps `now + 30d` on the GRANT rows it seeds — so imported purchased
-// credits expire the same way. Rows with a null `expires_at` (historical drip,
-// monthly allotment, refunds) never age-expire here. Without this sweep,
-// expiring credits never leave the ledger and balances diverge from UD's model.
-//
-// ALLOTMENT CREDITS NEVER EXPIRE. Subscription tiers were removed, and
-// outstanding plan-allotment balances (`GRANT` rows whose metadata `kind` is
-// `monthly_allotment` or `membership_allotment`) are kept forever, even when a
-// historical refund stamped an `expires_at` on them. Both the due predicate and
-// the per-owner aged-row read skip those rows (`isAllotmentGrantRow`), so the
-// sweep never retires them. There is no separate allotment-expiry phase any more.
-//
-// Invoked by a daily Kubernetes CronJob through the internal
-// `/api/internal/billing/run-credit-expiry` route (`CANOPY_BILLING_CRON_SECRET`
-// auth). The API is a bounded, stateless worker returning an explicit
-// `hasMore`; the CronJob sidecar shell loops POST → re-POST while `hasMore` to
-// fully drain the backlog. One sweep:
-//   1. USER wallets, then ORG pools;
-//   2. each phase re-runs a paged owner enumeration until a page is short.
-//
-// Convergence (the crux). A lease-column sweep converges by stamping each
-// candidate row so it leaves the due predicate. This ledger is
-// append-only and — critically — `expireCredits` writes NO row when the aged
-// rows are already fully consumed by USAGE (surviving magnitude 0). So "mark the
-// expiry row" never advances for zero-surviving owners → the paging loop never
-// reaches `hasMore:false`. Instead we keep a PERSISTED per-owner high-water
-// cursor (`ai_credit_expiry_cursor`) advanced UNCONDITIONALLY on every visit —
-// including no-op owners — decoupled from whether an EXPIRATION row was written.
-// Every enumerated owner therefore leaves the predicate after one visit
-// (success/no-op via an advanced `lastSweptOriginId`; errors via a `nextRetryAt`
-// backoff lease), so the loop terminates in bounded iterations.
-//
-// No double-count even if a cursor write lags a committed expiry:
-// `survivingCreditsForEntryIds` recomputes the FIFO consumed prefix live, so
-// once an EXPIRATION debit lowered the balance those aged rows read as consumed
-// → surviving 0 → no row. A crash between expiry-commit and cursor-upsert costs
-// only a harmless re-visit that no-ops.
-//
-// Cursor advances by `id`; aging is by `created_at`. Autoincrement `id` is
-// assigned at INSERT execution while `created_at` defaults to CURRENT_TIMESTAMP
-// (transaction-start time), so two overlapping insert transactions can in
-// principle invert id-order vs created_at-order. The consequence is bounded and
-// user-favorable: only an inversion that straddles the exact 30-day cutoff at
-// sweep time could advance the cursor past a not-yet-aged purchased row, letting
-// that single row escape expiry (an under-expiry — never an over-charge or
-// balance corruption). For the sub-second purchase/top-up inserts this ledger
-// sees, that window is astronomically small.
-//
-// Accepted limitation: in the rare case where
-// an older surviving NON-purchased row sits in front of an aged PURCHASE, the
-// global FIFO debit physically retires that older row while the EXPIRATION row's
-// `aiExpiredOriginalTransactionType` metadata still labels it "purchased." That
-// field is analytics-only — the live bucket split is derived from the FIFO
-// ledger walk, never from this metadata — so balances and splits stay correct.
-//
-// SERVER-ONLY: Prisma access. Moves no Stripe money (silent ledger expiry).
-// ---------------------------------------------------------------------------
-
 import { loggerFor } from '@/lib/logger';
 import { prisma } from '@/lib/prisma';
 
@@ -76,54 +9,31 @@ import { isUserOwner, ownerLock, type LedgerOwner } from './ledger-types';
 
 const log = loggerFor('billing/credit-expiry-service');
 
-// Best-effort billing-email enqueue shared across every billing service; a
-// notification failure never fails the expiry sweep. See
-// `makeSafeEnqueueBillingEmail`.
 const safeEnqueueBillingEmail = makeSafeEnqueueBillingEmail(log);
 
 export interface CreditExpirySweepOptions {
-  /** Injectable clock for the cutoff and lease predicates (defaults to `new Date()`). */
   now?: Date;
-  /** Wall-clock budget for the sweep loop; default 240 000 ms. */
   budgetMs?: number;
-  /** Owner page size per enumeration query; default 25. */
   batchSize?: number;
-  /** Report qualifying-owner counts only — expire nothing, write no cursor. */
   dryRun?: boolean;
 }
 
 export interface CreditExpirySweepSummary {
-  /** Purchased lots inspected by the advance-warning phase. */
   warningLotsProcessed: number;
-  /** Purchased lots still awaiting an advance-warning attempt. */
   warningLotsRemaining: number;
-  /** Owners visited this sweep (expired + noop + skipped). */
   ownersProcessed: number;
-  /** Owners that received an EXPIRATION row (surviving purchased credits > 0). */
   ownersExpired: number;
-  /** Total credits expired across all owners this sweep. */
   creditsExpired: number;
-  /** Owners visited whose aged rows were fully consumed → cursor advanced, no row. */
   noop: number;
-  /** Owners whose visit threw → backoff lease set, cursor not advanced. */
   skipped: number;
-  /** Owners still matching the due predicate when the sweep ended (excludes leased). */
   remaining: number;
-  /** Whether the CronJob shell must POST again to drain the backlog. */
   hasMore: boolean;
-  /** True when the sweep stopped on budget rather than draining the owners. */
   timedOut: boolean;
 }
 
 const DEFAULT_BUDGET_MS = 240_000;
 const DEFAULT_BATCH_SIZE = 25;
 const FAILURE_BACKOFF_MS = 6 * 60 * 60 * 1000;
-/**
- * Consecutive-failure count at which an owner's stuck-visit is escalated to a
- * distinct, alertable log line. Fixed backoff with no dead-letter means a
- * permanently-failing owner is otherwise retried every daily run forever,
- * emitting only `credit_expiry.row_error`; this surfaces it for paging.
- */
 const FAILURE_ALERT_THRESHOLD = 5;
 const EXPIRY_WARNING_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
 const EXPIRY_WARNING_RETRY_BACKOFF_MS = 6 * 60 * 60 * 1000;
@@ -132,17 +42,11 @@ const EXPIRY_WARNING_TYPES = ['PURCHASE', 'AUTO_TOP_UP'] as const;
 const PURCHASED_EXPIRATION_KIND = 'purchased_expiration';
 const PURCHASED_EXPIRATION_REASON = 'purchased_credit_expiration';
 
-/**
- * Metadata `kind` markers on historical plan-allotment `GRANT` rows. Those
- * balances never expire, so the sweep skips them even when an `expires_at` is
- * stored on the row.
- */
 const ALLOTMENT_GRANT_KINDS: readonly string[] = [
   'monthly_allotment',
   'membership_allotment',
 ];
 
-/** Whether a ledger row is a historical plan-allotment grant (never expires). */
 function isAllotmentGrantRow(row: {
   transactionType: string;
   metadata: Prisma.JsonValue | null;
@@ -164,7 +68,6 @@ type OwnerKind = 'user' | 'org';
 
 interface OwnerPhase {
   kind: OwnerKind;
-  /** Owner id column on both `ai_credit_ledger_entries` and `ai_credit_expiry_cursor`. */
   column: Prisma.Sql;
 }
 
@@ -173,7 +76,6 @@ const PHASES: readonly OwnerPhase[] = [
   { kind: 'org', column: Prisma.raw('organization_id') },
 ];
 
-/** `{ userId }` / `{ organizationId }` — the cursor unique key AND ledger owner filter. */
 function ownerKey(
   owner: LedgerOwner,
 ): { userId: number } | { organizationId: number } {
@@ -190,16 +92,6 @@ function ownerFromId(kind: OwnerKind, id: number): LedgerOwner {
   return kind === 'user' ? { userId: id } : { organizationId: id };
 }
 
-/**
- * Claim and publish one warning per native purchased lot in the three-day
- * look-ahead window. The timestamp is claimed inside the same transaction that
- * computes the lot's live FIFO-surviving amount. A competing sweep therefore
- * loses the conditional update and cannot publish a duplicate. The claim is
- * retained when the surviving amount is zero or publication is ambiguous: the
- * current worker has no deduplication, so retrying a possibly published event
- * would violate the producer-side send-once guarantee. A definite no-publish
- * outcome releases the claim so a later daily run can retry safely.
- */
 interface ExpiryWarningSweepResult {
   processed: number;
   remaining: number;
@@ -267,8 +159,6 @@ async function warnExpiringCreditLots(
         throw new Error('Credit expiry warning lot has no owner');
       }
       const claimed = await prisma.$transaction(async (tx) => {
-        // Match every ledger writer's lock order so the FIFO snapshot cannot race
-        // a concurrent debit after we have decided what amount to display.
         const lock = ownerLock(owner);
         const ownerRows =
           lock.table === 'users'
@@ -374,14 +264,6 @@ async function warnExpiringCreditLots(
   };
 }
 
-/**
- * The shared due predicate: rows with an explicit `expires_at` that has lapsed
- * (`<= now`) past the cursor, for an owner whose backoff lease (if any) has
- * lapsed. Used identically by owner enumeration and the remaining-owner count so
- * `hasMore` is exact. A null `expires_at` is excluded by the `<= now` comparison.
- * Plan-allotment grant rows never expire and are excluded (the SQL twin of
- * `isAllotmentGrantRow`; `COALESCE` keeps a row with no `kind` in the set).
- */
 function duePredicate(column: Prisma.Sql, now: Date): Prisma.Sql {
   return Prisma.sql`
     FROM ai_credit_ledger_entries e
@@ -398,7 +280,6 @@ function duePredicate(column: Prisma.Sql, now: Date): Prisma.Sql {
   `;
 }
 
-/** One page of owner ids (of `kind`) that still qualify, ordered ascending. */
 async function enumerateOwners(
   phase: OwnerPhase,
   now: Date,
@@ -414,7 +295,6 @@ async function enumerateOwners(
   return rows.map((row) => row.ownerId);
 }
 
-/** Count of owners (of `kind`) still matching the due predicate. */
 async function countOwners(phase: OwnerPhase, now: Date): Promise<number> {
   const rows = await prisma.$queryRaw<{ count: bigint }[]>(Prisma.sql`
     SELECT COUNT(DISTINCT e.${phase.column})::bigint AS "count"
@@ -423,7 +303,6 @@ async function countOwners(phase: OwnerPhase, now: Date): Promise<number> {
   return Number(rows[0]?.count ?? 0);
 }
 
-/** Total remaining qualifying owners across both phases. */
 async function countRemaining(now: Date): Promise<number> {
   const counts = await Promise.all(
     PHASES.map((phase) => countOwners(phase, now)),
@@ -436,13 +315,6 @@ interface SweepOwnerResult {
   creditsExpired: number;
 }
 
-/**
- * Expire one owner's aged credits (any ledger row carrying an `expires_at` in the
- * past — purchases/auto-top-ups by default, plus any type given an explicit date
- * such as ECW-migrated grants) if any survive, and ALWAYS advance the cursor.
- * Throws on any DB error so the caller records the backoff lease and counts it
- * skipped — the cursor is left un-advanced so the owner is retried after the lease.
- */
 async function sweepOwner(
   owner: LedgerOwner,
   kind: OwnerKind,
@@ -462,14 +334,9 @@ async function sweepOwner(
     },
     select: { id: true, transactionType: true, metadata: true },
   });
-  // Plan-allotment grants never expire. Filtered here, not in the query, so a
-  // row with no metadata `kind` can never be dropped by SQL NULL semantics.
   const agedRows = candidateRows.filter((row) => !isAllotmentGrantRow(row));
 
   if (agedRows.length === 0) {
-    // Raced away (cursor advanced concurrently), or only allotment rows aged.
-    // Stamp the visit and move the cursor past every inspected row; never
-    // regress the high-water cursor.
     const inspectedMax = candidateRows.reduce(
       (max, row) => (row.id > max ? row.id : max),
       lastSwept,
@@ -480,10 +347,6 @@ async function sweepOwner(
 
   const entryIds = new Set(agedRows.map((row) => row.id));
   let maxOriginId = lastSwept;
-  // Record the ACTUAL originating type(s) of the aged rows for the EXPIRATION
-  // row's analytics metadata: the single type when homogeneous, else 'MIXED'.
-  // (Analytics-only — balances/bucket splits derive from the live FIFO walk,
-  // never from this field.)
   let originType: string | null = null;
   for (const row of agedRows) {
     if (row.id > maxOriginId) {
@@ -521,8 +384,6 @@ async function sweepOwner(
       creditsExpired,
       sweptOriginIdMax: maxOriginId,
     });
-    // Per-owner aggregate notice: no per-row amounts/dates are available here, so
-    // the payload carries the total expired plus the sweep cutoff only.
     await safeEnqueueBillingEmail(owner, 'credits-expired', {
       creditsExpired,
       expiryCutoff: now.toISOString(),
@@ -538,7 +399,6 @@ async function sweepOwner(
   return { outcome: 'noop', creditsExpired: 0 };
 }
 
-/** Advance the owner's high-water cursor and clear any backoff lease. */
 async function advanceCursor(
   owner: LedgerOwner,
   lastSweptOriginId: number,
@@ -562,11 +422,6 @@ async function advanceCursor(
   });
 }
 
-/**
- * Record a per-owner failure lease WITHOUT advancing the cursor, so the owner is
- * excluded from the due predicate until `nextRetryAt` lapses and is retried
- * then. Fixed backoff.
- */
 async function markOwnerFailed(owner: LedgerOwner, now: Date): Promise<void> {
   const retryAt = new Date(now.getTime() + FAILURE_BACKOFF_MS);
   const cursor = await prisma.aiCreditExpiryCursor.upsert({
@@ -583,9 +438,6 @@ async function markOwnerFailed(owner: LedgerOwner, now: Date): Promise<void> {
     select: { failureCount: true },
   });
   if (cursor.failureCount >= FAILURE_ALERT_THRESHOLD) {
-    // Owner has failed every visit for many consecutive sweeps. Surface it as a
-    // distinct, alertable line so ops can investigate a persistently stuck owner
-    // instead of letting it accrue `row_error` noise indefinitely.
     log.error('credit_expiry.owner_persistently_failing', {
       ...ownerKey(owner),
       failureCount: cursor.failureCount,
@@ -593,11 +445,6 @@ async function markOwnerFailed(owner: LedgerOwner, now: Date): Promise<void> {
   }
 }
 
-/**
- * Run one credit-expiry sweep. See the module header for the convergence model.
- * `hasMore` is the CronJob shell's drain signal: true while owners remain or the
- * sweep timed out mid-drain.
- */
 export async function runCreditExpirySweep(
   options?: CreditExpirySweepOptions,
 ): Promise<CreditExpirySweepSummary> {
@@ -641,10 +488,6 @@ export async function runCreditExpirySweep(
   summary.timedOut = warningSweep.timedOut;
 
   sweep: for (const phase of PHASES) {
-    // Per-phase progress guard: normal success/failure both remove an owner
-    // from the due predicate, so an owner is never re-enumerated. If a page
-    // returns only already-visited owners, cursor writes are failing — break
-    // rather than spin.
     const visited = new Set<number>();
     for (;;) {
       if (overBudget()) {
@@ -691,8 +534,6 @@ export async function runCreditExpirySweep(
           try {
             await markOwnerFailed(owner, now);
           } catch (leaseError) {
-            // Best-effort lease; the per-phase progress guard still guarantees
-            // termination if this also fails.
             log.error('credit_expiry.lease_error', {
               ownerType: phase.kind,
               ownerId: id,

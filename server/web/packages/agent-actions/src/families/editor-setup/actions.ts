@@ -4,7 +4,6 @@ export const EDITOR_SETUP_ACTION_TYPES = [
   'navigation.open_editor_setup',
 ] as const;
 
-/** Navigation only. Scanning and policy writes require the member's review. */
 export const editorSetupActionSchema = z.strictObject({
   type: z.literal('navigation.open_editor_setup'),
   workspaceId: z

@@ -8,27 +8,6 @@ import { tombstoneMemoryScopes } from './purge-store';
 import { lockMemoryScopeById, type LockedMemoryScope } from './scope-store';
 import { pruneMemoryUsageCounters } from './usage-store';
 
-/*
- * The retention sweep (CAN-5183, contract section 14.2), one scope per
- * transaction under its lock. With F the oldest revision kept and C the
- * cutoff 180 days back:
- *
- * - revisions below F go;
- * - document versions removed at or before F go (no kept revision shows them);
- * - a note closed by a revision goes once that revision goes;
- * - a note closed without one (tombstoned, superseded, withheld) goes once it
- *   closed before C, since no revision lists it;
- * - feed entries go with their record, and any entry older than C goes;
- *   `feedPrunedThroughSeq` rises to the highest sequence removed, so a
- *   lagging cursor before it takes a snapshot;
- * - usage counters go once their document or note is no longer current or
- *   pending;
- * - a project scope whose project row is gone is stamped orphaned, and goes
- *   180 days after the stamp.
- *
- * The memory worker runs it daily (PR 5 or PR 8); this module only applies it.
- */
-
 const RETENTION_TRANSACTION = { maxWait: 10_000, timeout: 120_000 } as const;
 
 export interface MemoryRetentionResult {
@@ -49,7 +28,6 @@ const NOTHING_SWEPT: MemoryRetentionResult = {
   scopePurged: false,
 };
 
-/** Stamps or clears an orphaned project scope; true once it is purged. */
 async function sweepOrphan(
   tx: Prisma.TransactionClient,
   scope: LockedMemoryScope,
@@ -172,7 +150,6 @@ async function sweepLocked(
   };
 }
 
-/** Applies retention to one scope; null when the scope no longer exists. */
 export async function sweepMemoryScopeRetention(input: {
   readonly scopeRowId: number;
   readonly now?: Date;
@@ -184,7 +161,6 @@ export async function sweepMemoryScopeRetention(input: {
   }, RETENTION_TRANSACTION);
 }
 
-/** Scope row IDs after `afterId`, in order, for a sweep to page through. */
 export async function listMemoryScopesForRetention(input: {
   readonly afterId: number;
   readonly limit: number;

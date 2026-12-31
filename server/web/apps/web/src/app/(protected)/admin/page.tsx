@@ -5,12 +5,6 @@ import Link from 'next/link';
 import { ArrowRight, Bot, UserCheck } from 'lucide-react';
 import { isSignUpClosed } from '@/lib/auth/sign-up-policy';
 
-/**
- * Admin overview: a card per Admin section. The admin layout owns the guard
- * and shared chrome; this page stays a simple, extensible index of the
- * sections that exist today without presenting unimplemented controls.
- * Pending accounts appears only under closed sign-up (CAN-8123).
- */
 export default function AdminOverviewPage(): JSX.Element {
   const signUpClosed = isSignUpClosed();
   return (
@@ -31,7 +25,7 @@ export default function AdminOverviewPage(): JSX.Element {
                 <Bot size={18} />
               </StatusIllustration>
               <span>
-                <span className="block text-s font-semibold fg-primary">
+                <span className="block text-s font-medium fg-primary">
                   Service accounts
                 </span>
                 <span className="pt-1 block max-w-md text-s fg-secondary">
@@ -62,7 +56,7 @@ export default function AdminOverviewPage(): JSX.Element {
                   <UserCheck size={18} />
                 </StatusIllustration>
                 <span>
-                  <span className="block text-s font-semibold fg-primary">
+                  <span className="block text-s font-medium fg-primary">
                     Pending accounts
                   </span>
                   <span className="pt-1 block max-w-md text-s fg-secondary">

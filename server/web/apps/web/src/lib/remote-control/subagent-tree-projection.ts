@@ -1,7 +1,3 @@
-/**
- * Pure projection of Portal chat messages into subagent tree data:
- * managed delegations and native Claude and Codex agents.
- */
 import {
   buildSubagentTree,
   isLiveSubagentStatus,
@@ -59,7 +55,6 @@ function nonNegativeInteger(value: unknown): number {
     : 0;
 }
 
-/** Drop the obsolete nested shape; only the compact flat fields are trusted. */
 function sanitizedSubBlock(
   candidate: RemoteControlChatPart,
 ): RemoteControlChatPart {
@@ -88,8 +83,6 @@ function inputFromCard(
   const agentBlockId = rawDelegation['agentBlockId'];
   const createdAt = finiteNumber(rawDelegation['createdAt']);
 
-  // Portal cards omit required persisted-block identity, so mirror the
-  // tree-relevant mapping without pretending the card is a full block.
   return {
     delegationId: card.delegationId,
     runGeneration,
@@ -144,11 +137,6 @@ function parseMessageDelegationParts(
   return found;
 }
 
-/**
- * Every managed delegation `agent` part in the messages, at any nesting inside
- * `data.subBlocks`, in transcript order. Stringified legacy wire data is never
- * parsed or treated as a card.
- */
 export function collectRemoteControlManagedDelegationParts(
   messages: readonly RemoteControlChatMessageView[],
 ): readonly RemoteControlManagedDelegationPart[] {
@@ -167,11 +155,6 @@ export function collectRemoteControlManagedDelegationParts(
   return collected;
 }
 
-/**
- * Agent cards built from a root chat's Core task rows (cloud only). Cards in
- * the loaded messages win over these; `complete` says the rows are every
- * task of the chat.
- */
 export interface RemoteControlSubagentTaskRows {
   readonly parts: readonly {
     readonly parentToolUseId: string | null;
@@ -183,11 +166,9 @@ export interface RemoteControlSubagentTaskRows {
 type NativeInputs = ReturnType<
   typeof collectRemoteControlNativeSubagentInputs
 > & {
-  /** Node ids whose part came from a task row, not the loaded messages. */
   readonly taskRowNodeIds?: ReadonlySet<string>;
 };
 
-/** Loaded native inputs plus the row cards for agents the messages lack. */
 function withTaskRowInputs(
   loaded: NativeInputs,
   rows: RemoteControlSubagentTaskRows | undefined,
@@ -212,8 +193,6 @@ function withTaskRowInputs(
     const claude = read.claudeNative.filter(
       (input) => !claudeIds.has(input.toolUseId),
     );
-    // A loaded card wins per receiver: a row card keeps only the receivers
-    // the loaded messages lack, so none is hidden behind a partial card.
     const codex = read.codexNative.flatMap((input) => {
       const missing = input.receiverThreadIds.filter(
         (thread) => !codexThreads.has(thread),
@@ -255,11 +234,6 @@ function withTaskRowInputs(
   };
 }
 
-/**
- * Builds a root chat's tree, or null when it has no delegations and no
- * native agents. The tree is partial (complete: false) unless every Core
- * task row of the chat was read.
- */
 export function buildRemoteControlSubagentTreeData(
   root: { readonly id: string; readonly title: string },
   messages: readonly RemoteControlChatMessageView[],
@@ -352,15 +326,6 @@ export function buildRemoteControlSubagentTreeData(
   };
 }
 
-/**
- * Whether a native agent part's result is its run's answer. As on desktop,
- * an agent with no child rows answers with its result, and one whose child
- * rows carry its prose answers in them. A Core that sends task prose
- * (REG-3095) gives a cloud agent text rows, so its result is never repeated.
- * An older Core sends only tools and nested agents, so a completed task with
- * no text rows still answers with its result; any other task's result is a
- * launch receipt or a stop message.
- */
 function resultIsAnswer(
   data: Readonly<Record<string, unknown>>,
   subBlocks: readonly RemoteControlChatPart[],
@@ -373,7 +338,6 @@ function resultIsAnswer(
   );
 }
 
-/** A native agent part as the single run the shared transcript builder reads. */
 export function remoteControlNativeRunObservation(
   part: RemoteControlChatPart,
 ): RemoteControlSubagentRunObservation {
@@ -395,7 +359,6 @@ export function remoteControlNativeRunObservation(
   };
 }
 
-/** The root chat's display title, matching the chat tab. */
 export function remoteControlSubagentRootTitle(
   summary: Pick<RemoteControlChatSummaryEntity, 'title' | 'description'>,
 ): string {
@@ -405,27 +368,17 @@ export function remoteControlSubagentRootTitle(
     : summary.title.trim();
 }
 
-/**
- * A root chat's subagent counts from Core's task summaries, for a root whose
- * tree is not loaded. Live counts pending, running and approval-waiting
- * subagents; shells and idle tasks never count.
- */
 export interface RemoteControlSubagentRootCounts {
   readonly total: number;
   readonly live: number;
   readonly lastActivityAt?: number;
 }
 
-/** A root the tab strip does not show: a closed cloud tab with live work. */
 export interface RemoteControlClosedSubagentRoot {
   readonly chatId: string;
   readonly title: string;
 }
 
-/**
- * Root picker rows: open worktree chats with a tree or with Core task
- * counts, then closed tabs whose work is still live.
- */
 export function remoteControlSubagentRootChats(input: {
   readonly summaries: readonly RemoteControlChatSummaryEntity[];
   readonly treeDataByChatId: ReadonlyMap<string, RemoteControlSubagentTreeData>;

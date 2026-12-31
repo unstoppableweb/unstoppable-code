@@ -1,34 +1,12 @@
 import type { RemoteControlSelectionStorage } from './remote-control-selection-persistence';
 
-/**
- * One-shot handoff into the `/chat` shell from another portal route. Routes
- * outside `/chat` render the same sidebar, but its rows have no local surface
- * to open, so they record what the user asked for, navigate to `/chat`, and
- * the shell consumes the intent once after mount. Keyed per shell session like
- * the other portal persistence.
- *
- * `'open-selection'` is the one that means "do NOT open New Task". `/chat`
- * seeds `newTaskOpen` from `defaultToNewTask`, which is on whenever cloud
- * agents are, so every arrival at `/chat` opened the New Task composer — on
- * top of the row the rail had just persisted. Clicking a chat from Account
- * therefore navigated correctly and then covered the chat with a blank
- * composer, which read as "the sidebar just dumps me on the lander".
- *
- * It carries no payload: the selection itself already went through
- * `writePersistedRemoteControlTarget`, and duplicating it here would give two sources
- * of truth for one decision. This says only "a target was chosen deliberately,
- * land on it".
- */
 export type RemoteControlOpenIntent =
   | 'new-task'
   | 'app-advisor'
   | 'open-selection'
-  /** The Bots list, from a Bots section's All Bots on another route. */
   | 'bots-list'
-  /** A custom Bot's page, from its Bots row on another route. */
   | BotOpenIntent;
 
-/** Opens one Bot's page; the id rides in the intent, not in a second key. */
 export type BotOpenIntent = `bot:${string}`;
 
 const BOT_INTENT_PREFIX = 'bot:';
@@ -37,7 +15,6 @@ export function botOpenIntent(botId: string): BotOpenIntent {
   return `${BOT_INTENT_PREFIX}${botId}`;
 }
 
-/** The Bot a `bot:` intent opens, or null for any other intent. */
 export function botIdOfOpenIntent(
   intent: RemoteControlOpenIntent | null,
 ): string | null {
@@ -48,7 +25,6 @@ export function botIdOfOpenIntent(
     : null;
 }
 
-/** Whether `/chat` lands on something chosen, rather than New Task. */
 export function landsOnChosenTarget(
   intent: RemoteControlOpenIntent | null,
 ): boolean {
@@ -94,12 +70,9 @@ export function writeRemoteControlOpenIntent(
   if (!storage) return;
   try {
     storage.setItem(key(sessionId), intent);
-  } catch {
-    // Non-fatal: the user simply lands on /chat without the handoff.
-  }
+  } catch {}
 }
 
-/** Reads the intent without clearing it, for UI painted before `/chat` mounts. */
 export function peekRemoteControlOpenIntent(
   sessionId: string,
   storage: RemoteControlSelectionStorage | null = browserStorage(),
@@ -113,7 +86,6 @@ export function peekRemoteControlOpenIntent(
   }
 }
 
-/** Reads AND clears the intent, so a later plain visit does not replay it. */
 export function consumeRemoteControlOpenIntent(
   sessionId: string,
   storage: RemoteControlSelectionStorage | null = browserStorage(),

@@ -18,7 +18,6 @@ type Audit = (
   signal: AbortSignal,
 ) => Promise<unknown>;
 
-/** Advisory enrichment cannot spend a per-plugin timeout across a large catalog. */
 export async function auditStagedMarketplacePlugins(
   requests: readonly StagedMarketplaceAudit[],
   snapshotSignal: AbortSignal,
@@ -50,8 +49,6 @@ export async function auditStagedMarketplacePlugins(
       const group = pending[nextIndex++];
       const request = group?.[0];
       if (request === undefined) return;
-      // Race even injected audit implementations that ignore cancellation. The
-      // handler consumes late failures, and only this worker can publish results.
       const response = await Promise.race([
         Promise.resolve()
           .then(() => audit(request.source, request.skillNames, signal))

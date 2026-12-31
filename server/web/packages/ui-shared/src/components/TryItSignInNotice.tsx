@@ -5,66 +5,31 @@ import type { TryItSignInGateState } from '@canopy/protocol/try-it/continuation'
 import { Notice, NoticeButton } from '../primitives/Notice';
 import { Button } from '../primitives/Button';
 
-/**
- * An authentication control. `href` renders a link that runs `onActivate`
- * before the browser follows it; without `href` it is a button that runs
- * `onActivate` instead of navigating.
- */
 export interface TryItSignInAction {
   href?: string;
   onActivate?: (activation: { newTab: boolean }) => void;
 }
 
-/**
- * The setup step a signed-in Try it chat offers before its saved prompt runs
- * (CAN-4451). The host resolves the target and owns the attempt; this only
- * names where the primary action opens authorization.
- */
 export interface TryItSetupAction {
-  /** False for a connection that needs no provider sign-in: reads Connect. */
   requiresSignIn: boolean;
-  /** Where the primary action opens: the host's own pane or the default browser. */
   route: 'embedded' | 'external';
   onActivate: () => void;
-  /** An embedded route's default-browser alternative. */
   onActivateExternal?: () => void;
-  /** Cancels the in-flight attempt; omit when the host can't cancel it. */
   onCancel?: () => void;
 }
 
 export interface TryItSignInNoticeProps {
   state: TryItSignInGateState;
-  /** The Try it capability's display name. */
   capabilityName: string;
-  /** Set only after the host durably saved the continuation. */
   promptSaved?: boolean;
-  /**
-   * What a `retry` recovers: a sign-in that didn't finish, or a signed-in
-   * continuation that couldn't run, or a setup step that didn't finish.
-   * Defaults to `authentication`.
-   */
   retry?: 'authentication' | 'continuation' | 'setup';
-  /** Host-approved copy for a continuation or setup failure. */
   errorMessage?: string;
-  /**
-   * What finishing sign-in or setup does: `send` runs the saved prompt;
-   * `select` only selects the capability for the unsent draft already in the
-   * composer (CAN-5218), which the user sends. Defaults to `send`.
-   */
   continuation?: 'send' | 'select';
-  /**
-   * The `sign-in` state's body says the capability needs AI Credits as well
-   * as an account, for a host whose chats only run on credits. Defaults to
-   * `false`, which keeps the account-only copy.
-   */
   needsCredits?: boolean;
   signIn?: TryItSignInAction;
   createAccount?: TryItSignInAction;
-  /** Retries the signed-in continuation, never authentication. */
   onRetryContinuation?: () => void;
-  /** Offers setup for `setup-required`, `authorizing` and setup `retry`. */
   setup?: TryItSetupAction;
-  /** Disables every action without removing it. */
   disabled?: boolean;
   testId?: string;
 }
@@ -95,7 +60,6 @@ function AuthControl({
     );
   }
   if (disabled) {
-    // A `Button` with an `href` drops it when disabled, so nothing can navigate.
     return (
       <Button
         href=""
@@ -110,9 +74,6 @@ function AuthControl({
       </Button>
     );
   }
-  // Enter and every left click (modified or not) dispatch `click`; a middle
-  // click opens a tab through `auxclick`. A right click only opens the
-  // context menu and must not save anything.
   const activate = (event: MouseEvent<HTMLAnchorElement>): void => {
     if (event.button === 0 || event.button === 1)
       action.onActivate?.({
@@ -153,7 +114,6 @@ function SetupActions({
   testId: string;
   primaryTestId: string;
 }): JSX.Element {
-  // A no-auth connection has no provider page, so it has no browser choice.
   const external =
     setup.requiresSignIn &&
     setup.route === 'embedded' &&
@@ -184,11 +144,6 @@ function SetupActions({
   );
 }
 
-/**
- * The composer notice for a guest Try it chat whose capability needs an
- * account (CAN-4396), and for its signed-in setup step (CAN-4451). Pure display: the host resolves `state` with
- * `resolveTryItSignInGate`, owns persistence, and supplies the actions.
- */
 export function TryItSignInNotice({
   state,
   capabilityName,
@@ -234,7 +189,6 @@ export function TryItSignInNotice({
           )}
         </>
       ) : undefined;
-    // Names no price and no provider: the host sells credits after sign-in.
     const creditsBody = `${capabilityName} needs an account and AI Credits.`;
     return promptSaved ? (
       <Notice

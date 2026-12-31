@@ -43,10 +43,6 @@ function unavailableSettings(): ManagedChatSettingsResult {
   };
 }
 
-/**
- * Binds each new chat to its task. A worktree's new chat joins its live root
- * chat as a tab; it claims the root only when no root chat is live.
- */
 export async function managedTaskChatBinding(
   task: ManagedTaskBindingSource,
   db: LiveRootChatReader,
@@ -60,7 +56,6 @@ export async function managedTaskChatBinding(
     : { worktreeId: task.row.externalId, taskChatExternalId: root };
 }
 
-/** Settings supported by the current new-chat service, without silent drops. */
 export function managedTaskChatSettings(
   settings: ChatSettings | undefined,
 ): ManagedChatSettingsResult {

@@ -1,11 +1,3 @@
-/**
- * Setup for actions whose inputs are plain values (CAN-7836 phase 05): a
- * spec per action names each input a field edits and how, and this model
- * reads a step's inputs into the fields and writes one field's input at a
- * time. A field never writes a value its action would refuse, and an input
- * it can't show as it is (an expression, a value outside its choices)
- * stays as written, edited in More inputs. Pure: no host, no React.
- */
 import {
   readRequestInputRows,
   REQUEST_INPUT_REFUSALS,
@@ -31,34 +23,12 @@ export interface ActionSetupOption {
 }
 
 interface FieldBase {
-  /** The `with` input the field edits. */
   readonly key: string;
   readonly label: string;
   readonly description?: string;
-  /**
-   * A blank value is an override, not the same as none (the action skips
-   * the person's setting for it): a stored blank stays as written, in More
-   * inputs, so the default label never claims it.
-   */
   readonly blankOverrides?: boolean;
 }
 
-/**
- * How a field edits its input:
- * - `text` and `textarea`: as typed; `required` refuses a blank value and
- *   `check` any other the action refuses.
- * - `select`: one of `options`, or unset for `defaultLabel`; `normalize`
- *   reads a value as the action does (`post` is `POST`).
- * - `integer`: a whole number in `min`…`max`; blank unsets it.
- * - `slider`: a whole number in `min`…`max`, `defaultValue` when unset.
- * - `record`: a JSON object of strings, edited as rows of names and values.
- * - `model`: the host's model picker.
- * - `thinking`: one of `levels`, or unset for `defaultLabel`.
- * - `input-rows`: Ask for input's JSON array of fields, as rows.
- * - `workflow`: a workflow from the host's list, or one it doesn't list.
- * - `workflow-inputs`: a JSON object of the chosen workflow's inputs, one
- *   typed field per input it declares.
- */
 export type ActionSetupField =
   | (FieldBase & {
       readonly kind: 'text' | 'textarea';
@@ -66,10 +36,6 @@ export type ActionSetupField =
       readonly mono?: boolean;
       readonly required?: boolean;
       readonly check?: (value: string) => string | null;
-      /**
-       * A blank value is written as it is (the action reads it), and
-       * `unsetLabel` removes the input so the default applies.
-       */
       readonly unsetLabel?: string;
     })
   | (FieldBase & {
@@ -81,7 +47,6 @@ export type ActionSetupField =
   | (FieldBase & {
       readonly kind: 'integer';
       readonly min: number;
-      /** No maximum when unset. */
       readonly max?: number;
       readonly placeholder?: string;
     })
@@ -96,12 +61,10 @@ export type ActionSetupField =
       readonly kind: 'record';
       readonly nameLabel: string;
       readonly valueLabel: string;
-      /** Why the action would refuse this row, or null. */
       readonly checkRow?: (name: string, value: string) => string | null;
     })
   | (FieldBase & {
       readonly kind: 'model';
-      /** The action runs only Claude models. */
       readonly claudeOnly?: boolean;
       readonly defaultLabel: string;
     })
@@ -114,34 +77,23 @@ export type ActionSetupField =
   | (FieldBase & {
       readonly kind: 'workflow';
       readonly defaultLabel: string;
-      /** The host's workflows, or `loading` until it has them. */
       readonly workflows?: readonly ActionSetupOption[] | 'loading';
     })
   | (FieldBase & {
       readonly kind: 'workflow-inputs';
-      /** What the host knows of the chosen workflow's inputs. */
       readonly declared?: WorkflowInputsState;
     });
 
 export interface ActionSetupSpec {
-  /** The bundled action (`builtinActionId`). */
   readonly action: string;
   readonly fields: readonly ActionSetupField[];
-  /** Notes about inputs the fields don't edit (a file that wins). */
   readonly notes?: (inputs: WorkflowStepInputs) => readonly string[];
-  /**
-   * Why the action can't run these inputs together, or null: an edit that
-   * brings such a combination about is refused.
-   */
   readonly conflict?: (inputs: WorkflowStepInputs) => string | null;
 }
 
-/** What a field shows for its input. */
 export type ActionSetupValue =
   | { readonly kind: 'unset' }
   | { readonly kind: 'value'; readonly text: string }
-  /** As written, edited in More inputs: an expression, or a value the
-   *  field can't show. */
   | { readonly kind: 'held'; readonly text: string };
 
 export const ACTION_SETUP_REFUSALS = {
@@ -165,17 +117,12 @@ function textOf(value: WorkflowStepInputValue | undefined): string | null {
   return text.trim() === '' ? null : text;
 }
 
-/** Whole number text, as `Number.isSafeInteger(Number(text))` reads it. */
 function wholeNumber(text: string): number | null {
   if (!/^\s*\d+\s*$/.test(text)) return null;
   const parsed = Number(text);
   return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
-/**
- * A JSON object of string values that writes back to exactly this text:
- * only then are rows a faithful view of it.
- */
 export function readActionSetupRecord(
   text: string,
 ): readonly (readonly [string, string])[] | null {
@@ -195,7 +142,6 @@ export function readActionSetupRecord(
   return writeActionSetupRecord(rows) === text ? rows : null;
 }
 
-/** Rows as the record they write: unset when there are none. */
 export function writeActionSetupRecord(
   rows: readonly (readonly [string, string])[],
 ): string | undefined {
@@ -203,7 +149,6 @@ export function writeActionSetupRecord(
   return JSON.stringify(Object.fromEntries(rows));
 }
 
-/** Why rows can't be written, or null. */
 export function actionSetupRecordProblem(
   rows: readonly (readonly [string, string])[],
   checkRow?: (name: string, value: string) => string | null,
@@ -222,10 +167,8 @@ export function actionSetupRecordProblem(
   return null;
 }
 
-/** Whether the field can show this input's text as it is. */
 function shows(field: ActionSetupField, text: string): boolean {
   switch (field.kind) {
-    // A one-line box would drop a stored line break on the next edit.
     case 'text':
       return !/[\r\n]/.test(text);
     case 'textarea':
@@ -250,8 +193,6 @@ function shows(field: ActionSetupField, text: string): boolean {
       return readActionSetupRecord(text) !== null;
     case 'input-rows':
       return readRequestInputRows(text) !== null;
-    // Any workflow it names: one the host doesn't list is typed as a
-    // reference, on one line.
     case 'workflow':
       return !/[\r\n]/.test(text);
     case 'workflow-inputs':
@@ -259,7 +200,6 @@ function shows(field: ActionSetupField, text: string): boolean {
   }
 }
 
-/** What each field shows for this step's inputs. */
 export function readActionSetupValue(
   field: ActionSetupField,
   inputs: WorkflowStepInputs,
@@ -274,9 +214,6 @@ export function readActionSetupValue(
     return { kind: 'held', text: String(raw) };
   const text = textOf(raw);
   if (text === null) return { kind: 'unset' };
-  // Text fields show an expression as the text it is; any other field
-  // can't, so More inputs edits it. Rows can't either: an expression inside
-  // their JSON could break it once filled in.
   const asText = field.kind === 'text' || field.kind === 'textarea';
   if (
     held.has(field.key) ||
@@ -287,10 +224,6 @@ export function readActionSetupValue(
   return { kind: 'value', text };
 }
 
-/**
- * The inputs this layout's fields edit for the step: each field's input,
- * unless it's one the field can't show, which More inputs edits instead.
- */
 export function actionSetupEditedInputs(
   spec: ActionSetupSpec,
   inputs: WorkflowStepInputs,
@@ -302,7 +235,6 @@ export function actionSetupEditedInputs(
   );
 }
 
-/** Why the field can't take this text, or null. */
 export function actionSetupFieldProblem(
   field: ActionSetupField,
   text: string,
@@ -314,7 +246,6 @@ export function actionSetupFieldProblem(
         return field.required === true
           ? ACTION_SETUP_REFUSALS.required(field.label)
           : null;
-      // An expression is checked by the action once it's filled in.
       if (isWorkflowInputExpression(text)) return null;
       return field.check?.(text) ?? null;
     case 'integer': {
@@ -359,11 +290,6 @@ export function actionSetupFieldProblem(
   }
 }
 
-/**
- * Writes one field's input: `undefined` (or blank, for a field that isn't
- * required) unsets it, so the action's default applies. Refused with the
- * reason when the action would refuse the value.
- */
 export function setActionSetupField(
   field: ActionSetupField,
   inputs: WorkflowStepInputs,
@@ -373,10 +299,6 @@ export function setActionSetupField(
     const problem = actionSetupFieldProblem(field, value);
     if (problem !== null) return { ok: false, reason: problem };
   }
-  // Text is written as typed: the actions trim what they read, and trimming
-  // here would drop a space while it's typed. Blank unsets the input.
-  // A workflow reference too: a path may hold spaces, and the child
-  // resolver trims only its ends.
   const typed =
     field.kind === 'text' ||
     field.kind === 'textarea' ||
@@ -395,7 +317,6 @@ export function setActionSetupField(
           : typed
             ? value
             : value.trim();
-  // The same value as stored (`85` read as `'85'`) keeps the input as is.
   const current = inputs[field.key];
   if (
     written !== undefined &&
@@ -409,7 +330,6 @@ export function setActionSetupField(
   };
 }
 
-/** The inputs a layout leaves to More inputs: every one it doesn't edit. */
 export function actionSetupMoreInputs(
   inputs: WorkflowStepInputs,
   edited: ReadonlySet<string>,

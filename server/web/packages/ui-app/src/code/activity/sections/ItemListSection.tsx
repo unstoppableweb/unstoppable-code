@@ -8,24 +8,19 @@ import {
 } from '@canopy/ui-shared/components';
 import { Surface } from '@canopy/ui-shared/components';
 
-/** One read-only row: a label, an optional status chip, and optional detail. */
 export interface ActivityListItem {
   readonly key: string;
   readonly dataTestId?: string;
   readonly label: string;
   readonly labelClassName?: string;
   readonly status?: string;
-  /** Secondary line (e.g. a truncated output tail or trigger name). */
   readonly detail?: string;
   readonly actionLabel?: string;
   readonly actionDisabled?: boolean;
-  /** Visual treatment for the trailing action (Run → primary, Stop →
-   * destructive, Open/other → default). Defaults to `default`. */
   readonly actionVariant?: ExecutionActionButtonVariant;
   readonly onAction?: () => void;
 }
 
-/** Coarse status → chip color. Unknown statuses fall back to muted. */
 function statusTone(status: string): BadgeTone {
   const value = status.toLowerCase();
   if (
@@ -54,14 +49,6 @@ function statusTone(status: string): BadgeTone {
   return 'neutral';
 }
 
-/**
- * Generic read-only list used by the data-bearing activity sections (plans,
- * pipeline runs, scripts, hooks, terminals). Rows mirror the desktop
- * Scripts/Hooks card treatment (`rounded-lg border
- * bg-fg-primary/[0.03] px-2.5 py-2`) so the shared portal rail matches the
- * desktop-native sections. Interactive controls (run / cancel / open) render
- * through the shared {@link ExecutionActionButton}; the host owns the dispatch.
- */
 export interface ItemListSectionProps {
   readonly items: readonly ActivityListItem[];
   readonly emptyLabel: string;

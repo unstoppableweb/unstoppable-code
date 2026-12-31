@@ -46,7 +46,6 @@ export async function runConnectedProjectGet(
       chargeRefreshes: input.noCache,
     });
     let project: ProjectSummary | undefined;
-    // A direct remote has no server-held copy: every read is live.
     const refreshed = await refreshRemote(service, context, remote, {
       scope: 'workspace',
       localWorkspaceId,

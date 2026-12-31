@@ -32,7 +32,6 @@ export const managedTaskWaitRoute: ManagedHostRoute<
           return read.task;
         },
         input,
-        // As on a paired desktop, a change to any of the task's chats counts.
         (task) => taskActivityFingerprint(task, chatsOf.get(task) ?? []),
       );
       return {

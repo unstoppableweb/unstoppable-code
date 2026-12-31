@@ -59,7 +59,6 @@ async function prepare(
   input: OrgRepositoryUpdateInput,
   context: ServerAuthorizedToolContext,
 ): Promise<ToolPrepareResult> {
-  // Resolve the exact organization before checking repository state.
   const target = await resolveTarget(input, context);
   if (!target.ok) return target;
   try {
@@ -84,7 +83,6 @@ async function prepare(
   }
 }
 
-/** Hides or unhides a repository, preserving the browser service side effects. */
 export const orgRepositoryUpdate = defineTool<
   OrgRepositoryUpdateInput,
   OrgRepositoryUpdateOutput

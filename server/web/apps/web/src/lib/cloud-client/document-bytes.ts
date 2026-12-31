@@ -35,7 +35,6 @@ function abortError(): DOMException {
   return new DOMException('Document preview was aborted.', 'AbortError');
 }
 
-/** The attachment routes report failures as `{ error: string }`. */
 function attachmentFailureMessage(body: unknown): string | undefined {
   if (typeof body !== 'object' || body === null || !('error' in body)) {
     return undefined;
@@ -99,15 +98,8 @@ async function boundedResponseBytes(
 }
 
 export interface ResolveCloudDocumentOptions {
-  /**
-   * Chats whose durable deliverables may stand in for a live
-   * `deliverables/<sessionId>/<filename>` path while the sandbox sleeps.
-   * Absent or empty keeps the plain probe-then-wake behavior.
-   */
   readonly savedCopyChats?: readonly DeliverableTreeChat[];
-  /** Called once when the returned bytes are the durable copy, not the working file. */
   readonly onSavedCopy?: () => void;
-  /** With the web core client on, the saved copies are listed over it (CAN-6093). */
   readonly webCore?: WebCoreConnection | null;
 }
 
@@ -137,9 +129,6 @@ export async function resolveCloudDocumentBytes(
   options?: ResolveCloudDocumentOptions,
 ): Promise<FileDocumentBytesResult> {
   if (signal.aborted) throw abortError();
-  // Every root's relative path ends with the file name, so its extension
-  // picks the budget (videos get the larger one); a saved copy's MIME type
-  // also counts, since it alone can make an extensionless file a video.
   const maxBytes = documentPreviewMaxBytes(
     request.relativePath,
     savedFile?.mediaType,
@@ -183,8 +172,6 @@ export async function resolveCloudDocumentBytes(
   }
 
   let response: Response;
-  // A repository root's paths sit under its mount (CAN-6093 A2): only the
-  // workspace's own deliverables folder is the chat's.
   const workspacePath = cloudSandboxWorkspacePath(
     request.fileRootLocalId ?? '',
     request.relativePath,
@@ -248,8 +235,6 @@ export async function resolveCloudDocumentBytes(
       return { status: 'failed' };
     }
     if (!response.ok) {
-      // Reading the body both drains the connection and surfaces the
-      // server-authored reason (billing copy, expiry) like the sandbox leg.
       const body: unknown = await response.json().catch(() => null);
       return { status: 'failed', message: attachmentFailureMessage(body) };
     }
@@ -269,8 +254,6 @@ export async function resolveCloudDocumentBytes(
       if (!isSandboxNotAwakeCode(probe.code))
         return sandboxFailure(probe, maxBytes);
 
-      // The deliverables listing owns its 12 second timeout and cannot accept
-      // the viewer signal. Check cancellation before using its result.
       const saved = await findDurableDeliverable(
         chats,
         workspacePath,

@@ -13,7 +13,6 @@ function loadChat(): Promise<LiveChat> {
   return liveChat;
 }
 
-/** The static preview paints on the server; only visible desktops load its editor. */
 export function HeroChatPreview(): JSX.Element {
   const column = useRef<HTMLDivElement>(null);
   const host = useRef<HTMLElement | null>(null);
@@ -47,9 +46,7 @@ export function HeroChatPreview(): JSX.Element {
             loaded = Component;
             activate();
           })
-          .catch(() => {
-            // A failed illustrative module keeps the complete server-rendered preview.
-          });
+          .catch(() => {});
       }
     };
     const observer =

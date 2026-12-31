@@ -1,3 +1,4 @@
+import type { IssueTrackerConnection } from '@canopy/protocol/canopy-core/core/integration/issue-tracker-provider-id';
 import {
   CAPABILITY_SETUP_DISMISSED_RECOMMENDATION_LIMIT,
   CapabilitySetupShareablePluginRefSchema,
@@ -9,15 +10,6 @@ import {
   type StoredProjectRecommendedConnectorSetup,
 } from '@canopy/protocol/canopy-core';
 
-/**
- * The sections of an organization project's shared setup (CAN-6239) that come
- * from the organization, in the order the panel shows them. Each kind is one
- * section of rows with a source; connections (Release 3) follow in a
- * section of their own (`project-connectors-model.ts`). Scripts and hooks, which come from the project's checkout, are
- * the `PROJECT_LOCAL_SECTION_KINDS` that follow them (phase 08). Agents
- * (phase 10a) and pipelines (phase 10b) are kinds of their own while
- * organization projects are on; off, every write keeps theirs as stored.
- */
 export const PROJECT_SETUP_SECTION_KINDS = [
   'skill',
   'plugin',
@@ -28,13 +20,8 @@ export const PROJECT_SETUP_SECTION_KINDS = [
 export type ProjectSetupSectionKind =
   (typeof PROJECT_SETUP_SECTION_KINDS)[number];
 
-/** Where a row comes from: the organization's defaults, or this project. */
 export type ProjectSetupRowSource = 'organization' | 'project';
 
-/**
- * The quiet provenance line under each row's name, in every section of the
- * panel (connections too).
- */
 export const PROJECT_SETUP_SOURCE_LABEL: Readonly<
   Record<ProjectSetupRowSource, string>
 > = {
@@ -42,25 +29,17 @@ export const PROJECT_SETUP_SOURCE_LABEL: Readonly<
   project: 'Added to this project',
 };
 
-/** One row of a section. */
 export interface ProjectSetupRow {
   readonly key: string;
-  /** Stable and DOM-safe, for test ids. */
   readonly testKey: string;
   readonly ref: CapabilitySetupItemRef;
   readonly name: string;
   readonly description: string | null;
-  /** False when the item was deleted or is no longer the organization's. */
   readonly available: boolean;
   readonly source: ProjectSetupRowSource;
-  /**
-   * For an organization default, whether this project keeps it on; a project
-   * addition is always on.
-   */
   readonly on: boolean;
 }
 
-/** What the panel holds from a read or a save. */
 export type ProjectSetupState = Pick<
   CatalogProjectSetupGetResult,
   | 'projectId'
@@ -73,22 +52,18 @@ export type ProjectSetupState = Pick<
   | 'canEdit'
   | 'connectors'
   | 'recommendedConnectors'
+  | 'issueTracker'
 >;
 
-/** The project's own part of its setup, as a save sends it. */
 export interface ProjectSetupWrite {
   readonly added: CapabilitySetupItemRef[];
   readonly removed: CapabilitySetupItemRef[];
   readonly dismissedRecommendations: string[];
-  /**
-   * The project's connections, sent only by a connector change: left out,
-   * the stored connections stay as they are.
-   */
   readonly connectors?: StoredProjectConnectorSetup;
   readonly recommendedConnectors?: StoredProjectRecommendedConnectorSetup;
+  readonly issueTracker?: IssueTrackerConnection | null;
 }
 
-/** The section a ref belongs to, or null for a kind the panel does not list. */
 export function projectSetupSectionOf(
   ref: CapabilitySetupItemRef,
 ): ProjectSetupSectionKind | null {
@@ -129,11 +104,6 @@ function row(
   };
 }
 
-/**
- * One section's rows: the organization's defaults in their order, each on
- * unless the project switched it off, then the project's own additions. An
- * item the project added is the project's even while it is also a default.
- */
 export function projectSetupRows(
   state: ProjectSetupState,
   kind: ProjectSetupSectionKind,
@@ -161,10 +131,6 @@ export function projectSetupRows(
   return rows;
 }
 
-/**
- * The organization's items an editor can add to this project in one
- * section: available, and neither a default nor already added.
- */
 export function projectSetupCandidates(
   state: ProjectSetupState,
   candidates: readonly CapabilitySetupItem[],
@@ -183,13 +149,6 @@ export function projectSetupCandidates(
   );
 }
 
-/**
- * The project's own part as it stands, ready to save: the additions that
- * are still available (the service refuses one that is gone, so resending it
- * would block every save), every switched-off default, and the dismissed
- * repository recommendations untouched. Connections are left out, so the
- * write keeps them as stored.
- */
 export function projectSetupCurrentWrite(
   state: ProjectSetupState,
 ): ProjectSetupWrite {
@@ -208,7 +167,6 @@ function without(
   return refs.filter((candidate) => capabilitySetupItemKey(candidate) !== key);
 }
 
-/** Keeps an organization default on in this project, or switches it off. */
 export function withDefaultSwitched(
   state: ProjectSetupState,
   ref: CapabilitySetupItemRef,
@@ -219,7 +177,6 @@ export function withDefaultSwitched(
   return { ...write, removed: on ? removed : [...removed, ref] };
 }
 
-/** Adds an organization item to this project. */
 export function withItemAdded(
   state: ProjectSetupState,
   ref: CapabilitySetupItemRef,
@@ -228,7 +185,6 @@ export function withItemAdded(
   return { ...write, added: [...without(write.added, ref), ref] };
 }
 
-/** Takes a project addition out of this project. */
 export function withItemRemoved(
   state: ProjectSetupState,
   ref: CapabilitySetupItemRef,
@@ -237,12 +193,6 @@ export function withItemRemoved(
   return { ...write, added: without(write.added, ref) };
 }
 
-/**
- * The name a capability setup row shows. An item that left the organization
- * (deleted, or no longer shared with it) comes back from the service with no
- * name of its own, only its id, which means nothing to a person, so it reads
- * as a removed skill or plugin instead.
- */
 export function capabilitySetupItemName(item: CapabilitySetupItem): string {
   const id = 'id' in item.ref ? item.ref.id : undefined;
   if (item.available || (item.name !== '' && item.name !== id))
@@ -253,17 +203,11 @@ export function capabilitySetupItemName(item: CapabilitySetupItem): string {
   return item.name === '' ? (id ?? '') : item.name;
 }
 
-// --- Repository recommendations (CAN-6241, phase 09) ------------------------
-
 type MarketplaceRef = Extract<
   CapabilitySetupItemRef,
   { kind: 'marketplacePlugin' }
 >;
 
-/**
- * A repository recommendation (a `canopy.json` `plugins` entry) as a project
- * setup item, or null when the setup can't hold it.
- */
 export function recommendationSetupRef(ref: unknown): MarketplaceRef | null {
   const parsed = CapabilitySetupShareablePluginRefSchema.safeParse(ref);
   return parsed.success
@@ -271,23 +215,12 @@ export function recommendationSetupRef(ref: unknown): MarketplaceRef | null {
     : null;
 }
 
-/**
- * Whether everyone in the project can get a recommendation once it is added:
- * the installer brings plugins in through their marketplace; skills and
- * Codex plugins from a repository have no shared install yet.
- */
 export function recommendationInstallsForEveryone(
   ref: MarketplaceRef,
 ): boolean {
   return ref.ref.type === 'plugin' || ref.ref.type === 'claude_plugin';
 }
 
-/**
- * Whether the project's setup still waits on a decision about a
- * recommendation: it is neither one of the project's additions nor
- * dismissed. Matched by the setup's item key, which is the protocol's
- * shareable plugin key.
- */
 export function recommendationIsOpen(
   state: Pick<ProjectSetupState, 'added' | 'dismissedRecommendations'>,
   ref: MarketplaceRef,
@@ -299,11 +232,6 @@ export function recommendationIsOpen(
   );
 }
 
-/**
- * Records a recommendation as dismissed for everyone, keeping the rest of
- * the project's setup (without additions the service would refuse). The
- * oldest dismissals give way at the protocol's limit.
- */
 export function withRecommendationDismissed(
   state: ProjectSetupState,
   ref: MarketplaceRef,
@@ -325,10 +253,6 @@ export function withRecommendationDismissed(
   };
 }
 
-/**
- * The sections a panel shows: Agents (10a) and pipelines (10b) only while
- * they can be shared.
- */
 export function projectSetupSectionKinds(
   agentsAndPipelinesEnabled: boolean,
 ): readonly ProjectSetupSectionKind[] {

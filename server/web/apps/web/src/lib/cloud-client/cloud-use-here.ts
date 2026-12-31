@@ -8,14 +8,10 @@ import type {
 import { fetchBackendUrl } from '@/lib/backend-api/base';
 import { fetchCloudWorkspaceDefaults } from '@/lib/cloud-client/cloud-workspace-defaults';
 
-/** How many workspace reads or writes run at once. */
 const CONCURRENCY = 4;
-/** Accounts per connector the guarded add takes as the ones it replaces. */
 const REPLACED_ACCOUNTS_LIMIT = 64;
-/** How long one workspace read may take, body included, before it's unknown. */
 const READ_DEADLINE_MS = 15_000;
 
-/** `read`, or a rejection once `ms` pass first. */
 function withinDeadline<T>(read: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
@@ -32,7 +28,6 @@ function withinDeadline<T>(read: Promise<T>, ms: number): Promise<T> {
 export interface OrganizationWorkspace {
   readonly id: string;
   readonly organizationId: string;
-  /** The stored MCP refs; unknown when the defaults couldn't be read. */
   readonly refs:
     | readonly {
         readonly serverId: string;
@@ -46,7 +41,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-/** The member's cloud workspaces an organization owns, from the list route. */
 async function readOrganizationWorkspaceList(): Promise<
   readonly { readonly id: string; readonly organizationId: string }[]
 > {
@@ -99,12 +93,6 @@ function errorPayload(error: unknown): {
   return { kind, reason: isRecord(details) ? details.reason : undefined };
 }
 
-/**
- * Whether a cloud workspace's defaults already choose a usable account of
- * the server: the organization's shared connection, or one of the member's
- * accounts that works. A chosen account that doesn't work, or an older
- * account ref this can't resolve, is unknown: the row opens the account.
- */
 export function workspaceSelects(
   workspace: OrganizationWorkspace,
   serverKey: string,
@@ -112,8 +100,6 @@ export function workspaceSelects(
   usableConnectionIds: ReadonlySet<string>,
 ): ProjectSelection {
   if (workspace.refs === 'unknown') return 'unknown';
-  // Cloud chats drop an organization's connector refs (connectors carry no
-  // organization owner on the web yet), so only the person's own count.
   const refs = workspace.refs.filter((ref) => ref.owner === undefined);
   const personal = refs.filter(
     (ref) => ref.owner === undefined && ref.serverId === serverKey,
@@ -124,8 +110,6 @@ export function workspaceSelects(
     )
       ? 'unknown'
       : false;
-  // Resolved as chats resolve them: a curated `default` ref reaches the
-  // person's default account of the server.
   return personal.some((ref) => {
     const resolved = resolveAccountMcpRef(serverAccounts, ref);
     return (
@@ -136,16 +120,9 @@ export function workspaceSelects(
     : 'unknown';
 }
 
-/**
- * The member's cloud workspaces that an organization owns, each with its
- * stored MCP refs. Unreadable stored defaults may hold their choice: the
- * guarded add leaves them alone, so they read as unknown.
- */
 export async function readOrganizationWorkspaces(): Promise<
   readonly OrganizationWorkspace[]
 > {
-  // Bounded, body included: a read that stalls leaves the rows on Open
-  // instead of holding every organization's eligibility.
   const owned = await withinDeadline(
     readOrganizationWorkspaceList(),
     READ_DEADLINE_MS,
@@ -167,12 +144,6 @@ export async function readOrganizationWorkspaces(): Promise<
   return read;
 }
 
-/**
- * Use here on web (CAN-8460): the guarded account add in each destination
- * workspace, a few at a time, counted for the shared summary. A sign-out,
- * an account that isn't theirs, or one that needs attention stops the run;
- * any other refusal counts that workspace as failed and the run goes on.
- */
 export async function runCloudUseHere(
   port: RecommendedConnectorsClient,
   request: {
@@ -183,7 +154,6 @@ export async function runCloudUseHere(
       McpNeedsYouAccount,
       'serverKey' | 'configId'
     >[];
-    /** Whether the asking action is still the latest; checked per write. */
     readonly isCurrent?: () => boolean;
   },
 ): Promise<McpNeedsYouUseHereResult> {
@@ -198,9 +168,6 @@ export async function runCloudUseHere(
   let accountRemoved = false;
   let notServedYet = false;
   let accountNeedsAttention = false;
-  // The recommendation as it stands now: an organization whose
-  // recommendation was withdrawn or set aside since the row was read is
-  // left out.
   let stillRecommended: ReadonlySet<string>;
   let freshState: string | undefined;
   let listedAll = true;
@@ -234,8 +201,6 @@ export async function runCloudUseHere(
       accountRemoved,
     };
   }
-  // The account as the server sees it now, brand checks included: one it
-  // calls unavailable, turned off or expired since needs the member first.
   if (freshState === undefined && listedAll && stillRecommended.size > 0)
     return {
       added,
@@ -275,7 +240,6 @@ export async function runCloudUseHere(
     current,
     async (workspace) => {
       try {
-        // A newer action superseded this run: write no more.
         if (request.isCurrent?.() === false) {
           stopped = true;
           return;
@@ -300,22 +264,18 @@ export async function runCloudUseHere(
           kind === 'failed_precondition' &&
           reason === 'not_your_account'
         ) {
-          // The web core refuses an account that isn't theirs any more.
           accountRemoved = true;
           stopped = true;
         } else if (
           kind === 'failed_precondition' &&
           reason === 'account_needs_attention'
         ) {
-          // Turned off or signed out since the page read it.
           accountNeedsAttention = true;
           stopped = true;
         } else if (
           kind === 'capability_unavailable' ||
           kind === 'invalid_argument'
         ) {
-          // A replica still on the release before the guarded add (a rolling
-          // deploy): nothing changed there, and a later try reaches a newer one.
           notServedYet = true;
           stopped = true;
         } else failed += 1;

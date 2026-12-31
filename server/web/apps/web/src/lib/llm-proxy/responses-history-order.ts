@@ -1,14 +1,3 @@
-/**
- * Responses-API history canonicalization for gateway-translated models.
- *
- * AI Gateway can finish a streamed assistant message after the function calls
- * that follow it in `response.output`. Codex appends history in completion
- * order, so its next request carries the message between those calls and
- * their outputs. Gemini 4 Argon never answers such a request: the stream stalls
- * after its first reasoning delta. Moving the message back in front of its
- * model-turn group restores the original output order.
- */
-
 type JsonRecord = Record<string, unknown>;
 
 const CALL_ITEM_TYPES: ReadonlySet<unknown> = new Set([
@@ -33,7 +22,6 @@ function isAssistantMessage(item: unknown): boolean {
   );
 }
 
-/** Items a model emits within one turn: messages, reasoning, and tool calls. */
 function isModelTurnItem(item: unknown): boolean {
   return (
     isAssistantMessage(item) ||
@@ -42,10 +30,6 @@ function isModelTurnItem(item: unknown): boolean {
   );
 }
 
-/**
- * Whether a request for this model is translated by AI Gateway to another
- * provider's API. Native OpenAI routes reach OpenAI's Responses API unchanged.
- */
 export function isGatewayTranslatedResponsesModel(
   modelId: string | undefined,
 ): boolean {
@@ -54,15 +38,6 @@ export function isGatewayTranslatedResponsesModel(
   return slash > 0 && modelId.slice(0, slash) !== 'openai';
 }
 
-/**
- * A model-turn group is a maximal run of model-turn items. When an assistant
- * message sits between a group's tool calls and the tool outputs that answer
- * them, every assistant message of that group moves ahead of its reasoning and
- * tool calls; all other relative order is kept. Groups are bounded by any item
- * that is not a model-turn item, so nothing crosses a tool output or a user,
- * developer, or system message. A history whose tool calls are directly
- * followed by their outputs is returned unchanged.
- */
 export function canonicalizeResponsesHistoryOrder(input: readonly unknown[]): {
   input: unknown[];
   moved: number;
@@ -102,10 +77,6 @@ export function canonicalizeResponsesHistoryOrder(input: readonly unknown[]): {
   return { input: ordered, moved };
 }
 
-/**
- * Canonicalize the `input` history of a parsed Responses request in place.
- * Returns how many items moved; zero leaves the payload untouched.
- */
 export function canonicalizeResponsesRequestHistory(
   payload: JsonRecord,
 ): number {

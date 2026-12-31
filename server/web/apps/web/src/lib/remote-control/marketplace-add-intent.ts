@@ -20,10 +20,6 @@ export function marketplacePluginTargetKey(
   );
 }
 
-/**
- * The exact listing a row's Add names (CAN-7442), not an installed copy
- * inferred from its display name or synced inventory.
- */
 function pluginAddTarget(
   entry: UnifiedPluginEntry,
 ): MarketplacePluginTarget | null {
@@ -38,7 +34,6 @@ function pluginAddTarget(
   return null;
 }
 
-/** Match the exact listing in the caller's current, eligible projection. */
 export function resolveMarketplaceAddListing(
   entry: UnifiedPluginEntry,
   listings: readonly UnifiedPluginEntry[],
@@ -64,12 +59,10 @@ export function resolveMarketplaceAddListing(
 
 export type AddIntentResolution = 'none' | 'waiting' | 'ready' | 'stale';
 
-/** The query parameter a row's Add sets to start the install on arrival. */
 export const MARKETPLACE_ADD_INTENT_PARAM = 'intent';
 const MARKETPLACE_ADD_INTENT = 'add';
 const ADD_NAVIGATION_PREFIX = MARKETPLACE_ADD_INTENT + ':';
 
-/** Whether the address bar carries the add intent. */
 export function hasMarketplaceAddIntent(search: string): boolean {
   const marker = new URLSearchParams(search).get(MARKETPLACE_ADD_INTENT_PARAM);
   return (
@@ -78,7 +71,6 @@ export function hasMarketplaceAddIntent(search: string): boolean {
   );
 }
 
-/** An earlier nonce for the same destination can arrive before the new push. */
 function isOtherAddNavigation(
   href: string,
   destination: string,
@@ -119,7 +111,6 @@ interface MarketplaceAddIntent {
   ): AddIntentResolution;
 }
 
-/** One list Add, held in memory by the calling Marketplace provider. */
 export function createMarketplaceAddIntent(): MarketplaceAddIntent {
   let pending: {
     readonly attempt: number;
@@ -188,7 +179,6 @@ export function createMarketplaceAddIntent(): MarketplaceAddIntent {
     if (destination.origin !== location.origin) return null;
     const nonce = globalThis.crypto?.randomUUID?.();
     if (nonce === undefined) return null;
-    // This identifies one navigation; only the in-memory record authorizes Add.
     destination.searchParams.set(
       MARKETPLACE_ADD_INTENT_PARAM,
       ADD_NAVIGATION_PREFIX + nonce,
@@ -222,8 +212,6 @@ export function createMarketplaceAddIntent(): MarketplaceAddIntent {
     )
       return 'none';
     if (href !== intent.href) {
-      // Leave the stale marker inert. Stripping it now would commit a new
-      // (unmarked) URL and tear down the still-pending navigation.
       return !intent.arrived &&
         isOtherAddNavigation(href, intent.href, location.origin)
         ? 'stale'

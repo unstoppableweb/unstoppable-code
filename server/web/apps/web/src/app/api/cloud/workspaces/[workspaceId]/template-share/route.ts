@@ -24,11 +24,6 @@ interface RouteContext {
   params: Promise<{ workspaceId: string }>;
 }
 
-/**
- * Browser-session seam for the workspace settings dialog's Share tab, over
- * the service the web core's `core.workspace.templateShare.*` also calls.
- */
-
 async function shareContext(
   request: Request,
   context: RouteContext,

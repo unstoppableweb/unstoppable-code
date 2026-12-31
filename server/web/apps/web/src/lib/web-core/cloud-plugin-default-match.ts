@@ -1,40 +1,24 @@
-// Matching a portable skill or plugin ref to the cloud selection ref the
-// bundle producer understands (CAN-6439), read-only. A cloud run's
-// collection defaults and a cloud chat's organization defaults (CAN-6237)
-// share it. Pure: no database or service imports, so the cloud service can
-// use it without an import cycle through the cloud run modules.
 import type { PipelinePluginDefault } from '@canopy/pipeline-interop';
 
-/** The curated catalog's skill source and plugin marketplace on the web. */
 const CLOUD_CURATED = 'cloud-curated';
 
-/** The cloud capabilities a run owner may select, as the catalog serves them. */
 export interface CloudRunCapabilityCatalog {
-  /** The `builtin:app` skills the run's runner stages (`builtinAppSkillNames`). */
   readonly builtinSkills: ReadonlySet<string>;
   readonly skills: readonly { sourceId: string; skillName: string }[];
   readonly plugins: readonly {
     marketplaceId: string;
     pluginName: string;
-    /**
-     * `owner/repo` of the GitHub repository its marketplace syncs from; a
-     * GitHub default names the marketplace's repository, not where each
-     * plugin's files live.
-     */
     marketplaceRepo?: string;
-    /** The plugin's member skill names. */
     skills?: readonly string[];
   }[];
 }
 
-/** One default as a cloud selection ref, or how it stays out. */
 export type CloudPluginDefaultMatch =
   | { readonly kind: 'builtin_skill'; readonly skillName: string }
   | {
       readonly kind: 'skill';
       readonly sourceId: string;
       readonly skillName: string;
-      /** The marketplace plugin whose trees carry the skill; none for a curated skill. */
       readonly pluginName?: string;
     }
   | {
@@ -48,7 +32,6 @@ function sameName(a: string, b: string): boolean {
   return a.toLowerCase() === b.toLowerCase();
 }
 
-/** Whether a cloud plugin row's marketplace syncs from `owner/repo` on GitHub. */
 function fromRepository(
   marketplaceRepo: string | undefined,
   repo: string,
@@ -59,11 +42,6 @@ function fromRepository(
   );
 }
 
-/**
- * The cloud selection ref a collection default names, read-only. Nothing is
- * added or synced on the run owner's behalf: a GitHub default matches only a
- * marketplace the owner already has.
- */
 export function matchCloudPluginDefault(
   defaultRef: PipelinePluginDefault,
   catalog: CloudRunCapabilityCatalog,
@@ -72,8 +50,6 @@ export function matchCloudPluginDefault(
   if (defaultRef.type === 'skill') {
     const source = defaultRef.source;
     if (source.type === 'builtin') {
-      // Normalization admits only `app`, which names both the skills every
-      // brand ships and the curated catalog's.
       if (catalog.builtinSkills.has(defaultRef.skill_name))
         return { kind: 'builtin_skill', skillName: defaultRef.skill_name };
       const curated = catalog.skills.find(

@@ -1,15 +1,3 @@
-/**
- * The browser's shared project setup panel route (CAN-6239):
- * GET and PUT /api/v1/settings/projects/[projectId]/setup run the project
- * setup service under the same keyed write as
- * core.catalog.projectSetup.update, the operation desktop main calls. A
- * reader without administer access reads with canEdit false and may not save;
- * an administrator's save keys on the web core operation's name, keeps the
- * dismissed recommendations it sends and replays once; a stale revision
- * answers 409 revision_conflict and an addition that is not the
- * organization's 400 invalid_item, the codes the shared panel reloads on; a
- * reader without access gets 404.
- */
 jest.mock('server-only', () => ({}));
 jest.mock('@/lib/feature-flags/context', () => ({
   buildBrowserUserFeatureFlagContext: async () => ({
@@ -274,8 +262,6 @@ test('an administrator saves under the web core keyed write; a stale revision is
     principal: 'user:ext-10',
     name: 'core.catalog.projectSetup.update',
     key: 'k1',
-    // A save without recommendations keeps the plain params as its digest,
-    // so a key committed before them still replays.
     params: {
       projectId: PROJECT,
       expectedRevision: 0,

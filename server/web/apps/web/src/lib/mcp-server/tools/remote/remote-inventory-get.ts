@@ -47,9 +47,6 @@ const inventoryLanes = [
 }[];
 
 const INVENTORY_READ_PAGE_LIMIT = 16;
-// A worst-case row (255 three-byte name characters and a 128-character
-// version) is about 1.3 KB, so this many rows stay under the 64 KiB result
-// limit; cursors still return every row.
 const MAX_RESULT_PAGE_ITEMS = 48;
 const MAX_LOCAL_ID_CODE_POINTS = 2048;
 
@@ -174,8 +171,6 @@ function collectDocumentCandidates(
           const configId = nonEmptyString(configValue.id);
           if (configId === null) continue;
           const configName = nonEmptyString(configValue.name) ?? serverName;
-          // A server can have multiple independently enabled configurations, so
-          // each selection is identified by its stable (server, config) pair.
           addCandidate(
             candidates,
             'mcp_server',
@@ -336,8 +331,6 @@ export async function runConnectedHostInventoryGet(
   remote: ResolvedRemote,
 ): Promise<ToolServiceOutcome<RemoteInventoryResult>> {
   try {
-    // The inventory is server-held desktop sync, keyed by the computer's
-    // install identity; a direct remote knows it from its pairing.
     const clientDeviceId = remote.direct.stableDeviceIdentity;
     if (clientDeviceId.trim().length === 0) {
       return remoteNotFound();

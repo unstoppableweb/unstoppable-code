@@ -1,6 +1,5 @@
 import type { AgentTask } from './types';
 
-/** Whether a turn record names its turn; desktop turns are named by a user message. */
 export function hasTurnIdentity(
   turn: Readonly<Record<string, unknown>> | null,
 ): boolean {
@@ -12,18 +11,12 @@ export function hasTurnIdentity(
   );
 }
 
-/** Whether a task's turn state lacks the turn's start time. */
 export function lacksTurnStart(
   turn: Readonly<Record<string, unknown>> | null,
 ): boolean {
   return turn === null || typeof turn.startedAt !== 'string';
 }
 
-/**
- * Names a task's latest turn by the user message that opened it when the
- * task's own turn state does not name it. A turn already named by that same
- * message (for example by its end record) still takes the message's time.
- */
 export function withLatestUserTurn(
   task: AgentTask,
   message: { messageId: string; startedAt: string | null } | undefined,
@@ -57,10 +50,6 @@ type TurnMessage = {
   parts?: readonly { kind: string; data?: unknown }[];
 };
 
-/**
- * Whether a user message opens a turn. Folded steering and async answers
- * continue the current one; older desktops mark only steering, with a part.
- */
 export function startsTurn(message: Omit<TurnMessage, 'messageId'>): boolean {
   return (
     message.role === 'user' &&
@@ -76,7 +65,6 @@ export function startsTurn(message: Omit<TurnMessage, 'messageId'>): boolean {
   );
 }
 
-/** Each message belongs to the turn its nearest earlier turn-opening message opened. */
 export function assignMessageTurns(
   messages: readonly TurnMessage[],
   precedingUserMessageId: string | null,

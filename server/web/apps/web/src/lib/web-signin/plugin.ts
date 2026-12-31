@@ -3,7 +3,6 @@ import { resolveWebSignInProviderConfig } from './config';
 import { createGenericOAuthPlugin } from './generic-oauth-plugin';
 import { createOidcClientPlugin } from './oidc-client-plugin';
 
-/** Build the generic OAuth plugin while preserving an inert invalid config. */
 export function createWebSignInOAuthPlugin(): ReturnType<
   typeof createGenericOAuthPlugin
 > {

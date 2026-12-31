@@ -5,11 +5,6 @@ export interface ErrorClass {
   code?: string;
 }
 
-/**
- * The closed part of a failure: its class name and string `code` when they are
- * plain identifiers. The message is never read, because it can quote memory
- * text or SQL parameters.
- */
 export function errorClass(error: unknown): ErrorClass {
   const name = error instanceof Error ? error.name : '';
   const code =

@@ -1,18 +1,3 @@
-/*
- * The `/changelog` page (Daniil, 2026-12-02), ported from the home redesign
- * lab (`changelog-lab.css`). The grid, type and pretty wrapping come from
- * `landing-layout`; this sheet holds the releases. Every vertical space is a
- * whole number of the 4px baseline, and hairlines are pseudo-elements or
- * background layers, never box shadows (`check-theme-token-usage`).
- *
- * One format for every block of notes (Daniil, 2026-12-02: "standardize
- * changelog blocks, same paddings, same text styles, formatting"): a block
- * has a hairline on top and 32 above and below its content; its heading is
- * text-m medium primary, 16 to a bulleted list, 16 between items.
- */
-
-/* 192 between releases, 96 each side of the hairline (Daniil, 2026-12-02:
- * "bigger gaps between versions and dividers"); 96 on a phone. */
 .page {
   --cl-gap: 192px;
   --cl-end: 160px;
@@ -26,8 +11,6 @@
   }
 }
 
-/* Everything wraps pretty here, the title too (Daniil, 2026-12-02: "text
- * wrap pretty everywhere on the page"). */
 .page h1 {
   text-wrap: pretty;
 }
@@ -36,13 +19,9 @@
   padding-top: 80px;
 }
 
-/* ---------- A release ----------
- * A divider stands half the gap, 96, under the release before it and over
- * its own date (Daniil, 2026-12-02); the first one's own rule is below. */
 .release {
   position: relative;
   padding-top: var(--cl-gap);
-  /* A version anchor lands with the release's top 32 under the header. */
   scroll-margin-top: calc(var(--cl-header) + 32px - var(--cl-gap));
 }
 
@@ -61,8 +40,6 @@
   transform: translateX(-50%);
 }
 
-/* The first divider 48 under the title (Daniil, 2026-12-04: "96->64", then
- * "64->48"), its date still 96 under it. Phones set their own below. */
 .release:first-of-type {
   padding-top: calc(48px + var(--cl-gap) / 2);
   scroll-margin-top: calc(var(--cl-header) - 16px - var(--cl-gap) / 2);
@@ -72,9 +49,6 @@
   top: 48px;
 }
 
-/* The date and version on lines 1 to 13 of the 38 columns (the download
- * page's first card slot), the notes on 14 to 39; on the tablet's 19
- * columns, 1 to 7 and 8 to 20. Phones stack. */
 @media (min-width: 720px) and (max-width: 1079px) {
   .release .notesCell {
     grid-column: 8 / 20;
@@ -87,10 +61,6 @@
   }
 }
 
-/* The date and version stay in view, 32 under the header, while their
- * release's notes scroll by, collapsed or open (Daniil, 2026-12-02: "I want
- * stickiness"). The date's 24px line is centred on the title's first 40px
- * line; 4 between the date and the version. */
 .meta {
   position: sticky;
   top: calc(var(--cl-header) + 32px);
@@ -108,7 +78,6 @@
   line-height: var(--text-m--line-height);
 }
 
-/* The version number in Geist Mono at 14/20, grey (Daniil, 2026-12-02). */
 .version {
   margin: 0;
   color: var(--fg-tertiary);
@@ -138,7 +107,6 @@
   outline-offset: 2px;
 }
 
-/* ---------- A release's notes ---------- */
 .notes {
   display: flex;
   min-width: 0;
@@ -146,16 +114,12 @@
   overflow-wrap: anywhere;
 }
 
-/* The design system's display Heading at the landing titles' weight and
- * proportion (Daniil, 2026-12-02: "same font weight, and proportionally
- * correct line height"): 36/44 at 400, 24/28 on phones. */
 .headline {
   padding-bottom: 32px;
 }
 
 .headline h3 {
   margin: 0;
-  /* 32/40 (Daniil, 2026-12-02: was 36/44). */
   font-size: 32px;
   font-weight: 400;
   line-height: 40px;
@@ -168,15 +132,10 @@
   }
 }
 
-/* The highlights follow the title directly: no hairline, and the title's 32
- * below it is the space above them. */
 .highlights {
   padding-bottom: 32px;
 }
 
-/* Bullets hang on the block's left edge, under the heading's first letter:
- * 4px dots in tertiary, the text 20 in, each dot on its item's first 24px
- * line (Daniil, 2026-12-02). */
 .highlights ul,
 .detail ul {
   display: flex;
@@ -205,10 +164,6 @@
   background: var(--fg-tertiary);
 }
 
-/* A highlight's title in primary, regular, so the block heading stays the
- * only medium weight, over its line in secondary, 2 apart (Daniil,
- * 2026-12-02: was 8). The marketing shell points `fg-secondary` at the
- * tertiary grey for its older panels; this page wants the real secondary. */
 .page .highlights li {
   row-gap: 2px;
 }
@@ -265,13 +220,6 @@
   line-height: var(--text-m--line-height);
 }
 
-/* ---------- Expand and collapse ----------
- * Opening the full list (Daniil, 2026-12-02: "expand transition feels
- * bad"): the list takes its height at once, and its groups arrive one after
- * another, each fading in and rising 12px into place, 40ms apart: opacity
- * and transform only, 360ms each on a strong ease-out. The first six groups
- * are staggered; later ones arrive with the sixth, below the fold anyway.
- * Closing is immediate. Reduced motion: just the change. */
 .collapse {
   display: grid;
   grid-template-rows: 0fr;
@@ -323,19 +271,12 @@
   }
 }
 
-/* The toggle's row: a hairline on top and 32 above the link, the blocks'
- * own divider and spacing. */
 .toggleRow {
   position: relative;
   display: flex;
   padding-top: 32px;
 }
 
-/* "Show all changes": primary at rest, a step dimmer on hover (Daniil,
- * 2026-12-02), with the chevron centred on the bullets' column (2 in from
- * the edge, so the 16px glyph hangs 6 out) and the label 20 in, where the
- * items' text starts. The chevron turns to point up while the list is open
- * (200ms, strong ease-out). */
 .toggleRow > [data-control='marketing-changelog-toggle'] {
   position: relative;
   display: inline-flex;
@@ -382,7 +323,6 @@
   }
 }
 
-/* ---------- Release history ---------- */
 .pagination,
 .paginationBottom {
   display: flex;
@@ -403,13 +343,6 @@
   margin-left: auto;
 }
 
-/* ---------- Phones ----------
- * The home page's phone rhythm (Daniil, 2026-12-03: "same way as downloads,
- * update paddings on terms, privacy and changelog pages"): 64 from the
- * header to the title; a release's divider stands 64 under the release
- * before it and 32 over its date, the hairline's own height added so both
- * read whole on every screen; the first one sits 32 under the title; 64
- * from the last release to the footer. */
 @media (max-width: 719px) {
   .page {
     --cl-gap: 96px;
@@ -442,10 +375,6 @@
     row-gap: 24px;
   }
 
-  /* One row: the date at the left, the version at the right edge, in the
-     date's colour and size (Daniil, 2026-12-03: "date and version in the
-     same row ... same color, same text size"). The version keeps Geist
-     Mono. */
   .meta {
     position: static;
     flex-direction: row;
@@ -468,14 +397,11 @@
     padding-top: 64px;
   }
 
-  /* Blocks keep one format on phones too, 24 above and below. */
   .headline,
   .highlights {
     padding-bottom: 24px;
   }
 
-  /* The hairline's own height is added on top, so the 24 under it reads
-     whole on every screen. */
   .detail {
     padding-top: calc(24px + var(--border-hairline));
     padding-bottom: 24px;

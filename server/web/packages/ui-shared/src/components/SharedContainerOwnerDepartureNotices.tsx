@@ -9,20 +9,12 @@ import { TrashIcon } from '../icons/AppIcons';
 
 export interface SharedContainerOwnerDepartureNoticesProps {
   notices: readonly SharedContainerOwnerDepartureNotice[];
-  /** Called with the notice's own id, never its container's. */
   onDismiss: (noticeId: string) => void;
-  /** Notices whose dismissal is in flight. */
   dismissingIds?: ReadonlySet<string>;
   className?: string;
-  /** Sidebar records are unavailable rows; an open chat keeps its notice. */
   presentation?: 'notice' | 'row';
 }
 
-/**
- * The record that a share ended because its owner left the organization. It
- * reports a fact and offers only dismissal: the original is gone, so there is
- * nothing here to open, restore or copy.
- */
 export function SharedContainerOwnerDepartureNotices({
   notices,
   onDismiss,
@@ -104,12 +96,10 @@ function OwnerDepartureRow({
               tooltipLabel="Remove"
               data-testid={`${testId}-dismiss`}
               disabled={dismissing}
-              // Only the record is removed; access to the departed share has ended.
               onClick={(): void => onDismiss(notice.id)}
             />
           }
         >
-          {/* Match the nav label's 32px column without an empty icon slot. */}
           <span className={`pl-6 ${REPLAY_MASK_CLASS}`}>{notice.title}</span>
         </ListRow>
       </Tooltip>
@@ -135,8 +125,6 @@ function OwnerDepartureNotice({
       </span>
       <Notice
         data-testid={testId}
-        // A standing record, read in place: each one would otherwise announce
-        // again on every mount of the surface that lists it.
         role="none"
         titleLayout="stacked"
         title={

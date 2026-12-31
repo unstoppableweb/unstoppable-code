@@ -13,16 +13,8 @@ import {
   type CloudHiddenContextItem,
 } from '@/lib/cloud/cloud-hidden-context';
 
-/** Core's per-turn bound on instruction-placed items. */
 const INSTRUCTION_ITEMS_MAX = 8;
 
-/**
- * The Core items for a turn's hidden context, each with the placement it
- * asks for. The Core post decides what Core receives: instruction placement
- * only for a Core that advertises `context-item-placement` (any other Core
- * does not get an instruction-only item at all), and for a retried request
- * the placement Core already holds.
- */
 export function coreHiddenContextItems(
   items: readonly CloudHiddenContextItem[] | undefined,
 ): CoreModelContextItem[] {
@@ -50,19 +42,6 @@ export function coreHiddenContextItems(
   }));
 }
 
-/**
- * What a turn another agent sent asks Core for: the sender, unless Core
- * would refuse it, and the hidden note naming it, as an instruction-only
- * item (after the user's text it would read as part of the message). The
- * Core post decides what Core receives: the sender only for a Core that
- * advertises `message-sender`, the note only for one that advertises
- * `context-item-placement`, and for a retried request what Core already
- * holds. A Core with neither gets the turn as before; the transcript still
- * reads an external agent from its provenance row. The note names the
- * sender by ids alone, so a retry builds the same note; a calling chat's
- * labels can change between attempts, so a replay re-posts the ones Core
- * accepted (`replayedCoreSender`).
- */
 export function coreTurnSender(
   sender: CloudTurnSender | undefined,
   target: { readonly projectId: string; readonly acceptedInputId: string },

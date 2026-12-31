@@ -3,7 +3,6 @@ import type { OwnedWorkspace } from '@/lib/cloud/cloud-service';
 import { cloudSafeName } from './common';
 import type { SafeCloudFileListingEntry } from './file-helpers';
 
-/** Reuse the project catalog's ownership, paging and historical-file repair. */
 export async function listProjectFiles(
   workspace: OwnedWorkspace,
   userId: number,

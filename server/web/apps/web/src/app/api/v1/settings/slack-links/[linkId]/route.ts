@@ -6,7 +6,6 @@ import {
 
 export const dynamic = 'force-dynamic';
 
-// `account.slack.link.remove` (CAN-7606): unlink and revoke the connection.
 export const DELETE = v1Route(
   'settings/slack-links/[linkId]',
   async (
@@ -15,7 +14,6 @@ export const DELETE = v1Route(
   ): Promise<Response> => handleSlackLinkRemove(request, (await params).linkId),
 );
 
-// `account.slack.link.move`: Change computer, with no new Slack sign-in.
 export const PATCH = v1Route(
   'settings/slack-links/[linkId]',
   async (

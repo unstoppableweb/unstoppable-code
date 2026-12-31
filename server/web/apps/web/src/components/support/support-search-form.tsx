@@ -8,32 +8,15 @@ import { SUPPORT_INDEX_PATH } from '@/lib/support/support-paths';
 import styles from '@/components/support/content-search-form.module.css';
 
 export interface ContentSearchFormProps {
-  /** The page the GET form submits to, which renders the results. */
   action: string;
-  /** Accessible name of the field: `Search posts`. */
   label: string;
   placeholder: string;
-  /** Current query, echoed back into the field on a results page. */
   query?: string;
-  /** Where Clear goes; shown only while there is a query. */
   clearHref?: string;
-  /** Filters kept across a new search, sent as hidden fields. */
   hiddenFields?: Readonly<Record<string, string>>;
-  /** Prefix of the field id and the automation hooks: `blog-search`. */
   idPrefix: string;
 }
 
-/**
- * The search box of a Markdown silo's landing page (support, blog).
- *
- * A plain GET form to `action?q=…`: results are rendered on the server, so
- * search works without client JavaScript and every result page is a
- * shareable URL. The only script is the `/` shortcut that focuses the field.
- *
- * This file stays at this path because the `search-input` exemption in
- * `scripts/lib/legacy-fields.mjs` is keyed to it: a server GET form needs a
- * native field.
- */
 export function ContentSearchForm({
   action,
   clearHref,
@@ -99,11 +82,9 @@ export function ContentSearchForm({
 }
 
 export interface SupportSearchFormProps {
-  /** Current query, echoed back into the field on a results page. */
   query?: string;
 }
 
-/** Help-center search box: `/support?q=…`. */
 export function SupportSearchForm({
   query = '',
 }: SupportSearchFormProps): JSX.Element {

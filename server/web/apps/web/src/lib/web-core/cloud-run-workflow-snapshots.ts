@@ -1,28 +1,3 @@
-// ---------------------------------------------------------------------------
-// Workflow snapshots as cloud run definitions (CAN-6914, plan CP-46).
-//
-// A workflow that exists on one desktop only reaches the cloud as a
-// snapshot its schedule pins (CAN-6183, P7): a converted chat automation's
-// own workflow, for one. Its scheduled run reads it as
-// `workflow-snapshot:<pipeline key>:<sha256>`:
-//
-// - the content hash pins the document the schedule pinned when it fired,
-//   whatever the schedule pins by the time the run starts;
-// - the pipeline key (the SHA-256 of the person and the desktop pipeline the
-//   schedule belongs to) stays the same across the workflow's revisions, so
-//   its pipeline data, kept per run owner and pipeline, carries over as it
-//   does on desktop (`workflowSnapshotPipelineDataId`).
-//
-// - Only the snapshot's person reads it, and only for a run owner one of
-//   their schedules that pins it runs for: their own schedules decide where
-//   the workflow may run, as the schedule's create checked the owner.
-// - A snapshot that runs with a capability package isn't served: the cloud
-//   holds the package's digest, not the package, so it reads as missing.
-// - It reports the `user` source, as desktop names a person's own
-//   workflow, and a replay runs the pinned document as a project workflow's
-//   does: there is no stored definition whose owner could move.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import type { PipelineDefinition } from '@canopy/protocol/canopy-core';
@@ -46,23 +21,15 @@ export {
   workflowSnapshotDefinitionId,
 } from '@/lib/web-core/cloud-run-workflow-snapshot-ids';
 
-/** A pinned snapshot as a run reads it. */
 export interface CloudRunWorkflowSnapshot {
   readonly document: string;
-  /** The name of a schedule that pins it, for the definition's name. */
   readonly name: string;
-  /** The desktop pipelines whose schedules for the run owner pin it. */
   readonly sourcePipelineIds: readonly string[];
   readonly createdAt: Date;
   readonly updatedAt: Date;
 }
 
-/** Where pinned snapshots are read; Prisma in production. */
 export interface CloudRunWorkflowSnapshotSource {
-  /**
-   * The person's snapshot with this content hash and no package, when one
-   * of their schedules for `runOwner` pins it; null otherwise.
-   */
   read(input: {
     readonly contentHash: string;
     readonly runOwner: string;
@@ -70,7 +37,6 @@ export interface CloudRunWorkflowSnapshotSource {
   }): Promise<CloudRunWorkflowSnapshot | null>;
 }
 
-/** The pipelines whose unsettled firings pin a snapshot. */
 const FiredPipelinesSchema = z.array(
   z.object({ sourcePipelineId: z.string().min(1).max(512).nullable() }),
 );
@@ -80,7 +46,6 @@ const NOT_FOUND = (): Error =>
     code: 'core.pipeline.definitionNotFound',
   });
 
-/** The definition a snapshot read answers, as `user` workflows are named. */
 function snapshotDefinition(
   definitionId: string,
   snapshot: CloudRunWorkflowSnapshot,
@@ -106,10 +71,6 @@ function snapshotDefinition(
   };
 }
 
-/**
- * `get`, also reading `workflow-snapshot:` ids from `source` for the person
- * reading; every other id goes to `get` unchanged.
- */
 export function withWorkflowSnapshots(
   get: CloudRunDefinitionGet,
   source: CloudRunWorkflowSnapshotSource,
@@ -136,8 +97,6 @@ export function withWorkflowSnapshots(
         cause: error,
       });
     }
-    // A schedule of the named pipeline must pin it: the key names whose
-    // pipeline data the run keeps.
     const { userExternalId } = reader.account;
     if (
       snapshot === null ||
@@ -149,7 +108,6 @@ export function withWorkflowSnapshots(
     )
       throw NOT_FOUND();
     return {
-      // The person's own workflow, as `definitionOwnerField` names one.
       definition: snapshotDefinition(params.definitionId, snapshot, 'personal'),
       packageDigest: null,
     };
@@ -173,17 +131,11 @@ export const PRISMA_CLOUD_RUN_WORKFLOW_SNAPSHOTS: CloudRunWorkflowSnapshotSource
             where: { runOwner },
             select: { name: true, sourcePipelineId: true },
             orderBy: { id: 'asc' },
-            // A person keeps at most 500 cloud schedules.
             take: 500,
           },
         },
       });
       if (row === null) return null;
-      // A slot that fired before its schedule moved to another workflow
-      // still runs the one it pinned (CAN-6914): its unsettled firing pins
-      // it too, for the owner and pipeline it froze.
-      // Each pipeline once, however many of its slots wait: the set is
-      // bounded by the person's pipelines, never cut short.
       const fired = FiredPipelinesSchema.parse(
         await prisma.$queryRaw(Prisma.sql`
           SELECT DISTINCT f.launch ->> 'sourcePipelineId' AS "sourcePipelineId"

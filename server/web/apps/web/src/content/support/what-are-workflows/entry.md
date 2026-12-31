@@ -2,7 +2,7 @@
 title: 'What are workflows?'
 description: 'Workflows run work for you on a schedule, when you start them, or when something happens, in the desktop app on your computer.'
 date: 2026-12-17
-updated: 2026-12-18
+updated: 2026-12-28
 author: drew-steadman
 category: workflows
 keywords:
@@ -32,11 +32,11 @@ The app names each workflow by how it starts:
 
 Select **Workflows** in the sidebar. The page has three tabs:
 
-- **Runs** lists every run, with its kind, what started it, and its status, such as **Running**, **Waiting for you**, **Succeeded**, or **Failed**.
+- **Runs** shows what's running now in an **Active** table. Below it, a table for each day shows what started each run and how it ended, such as **Succeeded** or **Failed**. Runs of one workflow on the same day share a row, so open the row to see each run.
 - **Schedule** shows upcoming runs on a calendar.
 - **Library** lists your workflows. Open one to edit it, run it, or see its past runs.
 
-To make a new one, select **New workflow**, then **On a schedule** or **When you start it**. You can also ask **Orchestrator** to set one up in plain words.
+To make a new one, open the **Schedule** tab and select **New workflow**, then **On a schedule** or **When you start it**. On **Runs** and **Library**, **New workflow** opens the editor for a workflow you start yourself. You can also ask **Orchestrator** to set one up in plain words.
 
 ## What a workflow can do
 
@@ -62,7 +62,7 @@ When the cap is reached, a workflow you start is refused and the app asks you to
 
 ## What the app must be doing
 
-- **Open.** Schedules start only while the app runs. A run missed while the app was closed or your computer slept is caught up once, not repeated for every missed time. See [Run a workflow on a schedule](/support/workflows/run-a-workflow-on-a-schedule).
+- **Open.** Schedules start only while the app runs. A run missed while the app was closed or your computer slept is usually caught up once, not repeated for every missed time. See [Run a workflow on a schedule](/support/workflows/run-a-workflow-on-a-schedule).
 - **Open until steps that use agents finish.** When you quit the app, a run with agent or chat steps pauses within about 10 seconds. Open the app again and check the run on the **Runs** tab.
 
 By default, the app also checks each new run with an AI agent that reports on its health and time left. That check uses your models, so it has a cost. You can limit it to failed runs or turn it off. See [Monitor workflow runs](/support/workflows/monitor-workflow-runs).

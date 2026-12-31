@@ -50,7 +50,6 @@ export function sortCostRuns(
   });
 }
 
-/** The maximum observed USD total among the shown rows, never below 0. */
 export function costScopeScaleMax(
   chats: readonly CostChatRow[],
   runs: readonly CostPipelineRunRow[],
@@ -76,7 +75,6 @@ export function isSameCostRowTarget(
         a.executionId === b.executionId;
 }
 
-/** Work tied to the entry but to no chat or run, priced or not. */
 export function hasUnattachedCost(
   unattached: CostScopeView['unattached'],
 ): unattached is NonNullable<CostScopeView['unattached']> {
@@ -86,7 +84,6 @@ export function hasUnattachedCost(
   );
 }
 
-/** Whether a scope has any cost row to show, including unpriced work. */
 export function costScopeHasContent(view: CostScopeView): boolean {
   return (
     view.totals.usd > 0 ||

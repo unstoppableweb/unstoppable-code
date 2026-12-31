@@ -79,11 +79,6 @@ async function prepareCloudRunCancel(
   };
 }
 
-/**
- * The outcome of a confirmed stop whose result was not saved: asking again
- * under the same key replays the recorded stop, or requests the stop the
- * person confirmed.
- */
 async function reconcileCloudRunCancel(
   input: HostPipelineRunCancelInput,
   context: ServerAuthorizedToolContext,
@@ -94,7 +89,6 @@ async function reconcileCloudRunCancel(
   return checked.success ? toolSuccessResult(checked.data, outcome.text) : null;
 }
 
-/** Stops a cloud run through `worker.pipeline.execution.cancel`. */
 export const managedPipelineRunCancelRoute: ManagedHostRoute<
   HostPipelineRunCancelInput,
   HostPipelineRunCancelResult

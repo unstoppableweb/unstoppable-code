@@ -31,7 +31,6 @@ function billingServiceError(error: unknown): ToolError | null {
   return null;
 }
 
-/** Read the caller's billing summary or an explicitly selected org summary. */
 export const billingGet = defineTool({
   name: 'billing_get',
   server: 'account',

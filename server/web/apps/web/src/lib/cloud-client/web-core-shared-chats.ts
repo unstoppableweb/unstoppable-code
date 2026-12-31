@@ -1,30 +1,30 @@
-// ---------------------------------------------------------------------------
-// The shared cloud chat lists over the web core (CAN-6046).
-//
-// With the web core client on, /chat reads the chats shared with and by
-// the caller through `core.sharing.chats.*` instead of the shared-container
-// routes and their per-chat session, member and recipient lookups. Like the
-// other cloud-client stores, it calls the connection itself.
-// ---------------------------------------------------------------------------
-
 import {
   SharedByMeChatsListResultSchema,
   SharedWithMeChatsListResultSchema,
   type SharedByMeChat,
+  type SharedByMeChatsListResult,
   type SharedWithMeChat,
+  type SharedWithMeChatsListResult,
 } from '@canopy/protocol/canopy-core';
 import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
 import { webCoreRequest } from '@/components/chat/web-core-requests';
 
 const SHARED_WITH_ME = 'core.sharing.chats.sharedWithMe.list';
 const SHARED_BY_ME = 'core.sharing.chats.sharedByMe.list';
-/** As the Files roots read: bootstrap awaits both lists. */
 const LIST_TIMEOUT_MS = 10_000;
 
-/**
- * Every page of one organization's list, under one deadline: a reply that
- * never comes rejects, and the organization takes the routes.
- */
+export function parseSharedWithMeChats(
+  value: unknown,
+): SharedWithMeChatsListResult | null {
+  return SharedWithMeChatsListResultSchema.safeParse(value).data ?? null;
+}
+
+export function parseSharedByMeChats(
+  value: unknown,
+): SharedByMeChatsListResult | null {
+  return SharedByMeChatsListResultSchema.safeParse(value).data ?? null;
+}
+
 async function allChats<T>(
   connection: WebCoreConnection,
   method: string,
@@ -33,8 +33,6 @@ async function allChats<T>(
 ): Promise<T[]> {
   const chats: T[] = [];
   let cursor: string | null = null;
-  // Timed here, not by the server against this browser's clock, which may be off.
-  // A cleared timer, not AbortSignal.timeout: it stops when the read ends.
   const deadline = new AbortController();
   const timer = setTimeout(() => deadline.abort(), LIST_TIMEOUT_MS);
   try {
@@ -58,11 +56,9 @@ async function allChats<T>(
   }
 }
 
-/** The web core when it serves both lists to this page; null for the routes. */
 export function sharedChatsWebCore(
   connection: WebCoreConnection,
 ): WebCoreConnection | null {
-  // False offline, so a refused or ended connection takes the routes too.
   return connection.serves?.(SHARED_WITH_ME) === true &&
     connection.serves(SHARED_BY_ME)
     ? connection
@@ -76,7 +72,7 @@ export function sharedWithMeOverWebCore(
   return allChats(
     connection,
     SHARED_WITH_ME,
-    (value) => SharedWithMeChatsListResultSchema.safeParse(value).data ?? null,
+    parseSharedWithMeChats,
     organizationId,
   );
 }
@@ -88,7 +84,7 @@ export function sharedByMeOverWebCore(
   return allChats(
     connection,
     SHARED_BY_ME,
-    (value) => SharedByMeChatsListResultSchema.safeParse(value).data ?? null,
+    parseSharedByMeChats,
     organizationId,
   );
 }

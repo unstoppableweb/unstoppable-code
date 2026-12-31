@@ -6,11 +6,6 @@ import {
   type MemoryExplorerPageAccess,
 } from '@/lib/settings/memory-page-data';
 
-/**
- * The memory explorer pages' gate: resolves the request session and maps any
- * access failure to `notFound()`. The authorized read is shared with the
- * hosted settings endpoint through `readMemoryExplorerPageAccess`.
- */
 export async function loadMemoryExplorerPageAccess(
   orgId: string,
 ): Promise<MemoryExplorerPageAccess> {

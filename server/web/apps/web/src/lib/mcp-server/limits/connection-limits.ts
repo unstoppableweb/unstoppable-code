@@ -69,7 +69,6 @@ function validRetryAfterSeconds(value: number | null): value is number {
   );
 }
 
-/** Apply the connection's database-backed per-minute tool-call allowance. */
 export async function enforceCallRate(
   context: ServerAuthorizedToolContext,
 ): Promise<{ ok: true } | { ok: false; error: ToolError }> {
@@ -149,10 +148,6 @@ function validTaskAdmissionInput(input: {
   );
 }
 
-/**
- * Reserve one unit in the connection's rolling cloud-task window. A keyed
- * retry returns its existing admission instead of consuming another unit.
- */
 async function admitTask(
   context: ServerAuthorizedToolContext,
   input: { toolName: string; operationKey: string },
@@ -264,7 +259,6 @@ async function admitTask(
   }
 }
 
-/** Reserve one unit in the shared one-hour task-create window for cloud. */
 export function admitCloudTask(
   context: ServerAuthorizedToolContext,
   input: { toolName: string; operationKey: string },
@@ -274,7 +268,6 @@ export function admitCloudTask(
   return admitTask(context, input, TASK_RATE_LIMIT_MESSAGE);
 }
 
-/** Reserve one unit in the shared one-hour task-create window for a remote. */
 export function admitRemoteTask(
   context: ServerAuthorizedToolContext,
   input: { toolName: string; operationKey: string },
@@ -284,7 +277,6 @@ export function admitRemoteTask(
   return admitTask(context, input, REMOTE_TASK_RATE_LIMIT_MESSAGE);
 }
 
-/** Release a task slot after a definite refusal, scoped to its connection. */
 export async function releaseCloudTaskAdmission(
   context: ServerAuthorizedToolContext,
   admissionId: string,
@@ -295,13 +287,9 @@ export async function releaseCloudTaskAdmission(
       DELETE FROM agent_connection_task_admissions
       WHERE id = ${admissionId}::int
         AND agent_connection_id = ${context.connection.id}`;
-  } catch {
-    // Release is best effort. If storage is unavailable, the slot expires by
-    // its created_at timestamp rather than allowing an unbounded retry.
-  }
+  } catch {}
 }
 
-/** Refuse work when a configured spend ceiling cannot yet be reserved. */
 export function creditCeilingRefusal(
   context: ServerAuthorizedToolContext,
 ): ToolError | null {

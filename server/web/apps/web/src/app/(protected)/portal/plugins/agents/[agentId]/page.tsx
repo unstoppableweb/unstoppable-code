@@ -45,16 +45,6 @@ export async function generateMetadata({
   return portalShareMetadata('agent', (await params).agentId);
 }
 
-/**
- * `/portal/plugins/agents/[agentId]`: a shared agent in the Marketplace.
- *
- * The id names one of two things, tried in this order. A PUBLIC agent is
- * addressed by its public share row and renders for everyone, independently
- * of the shared-agents rollout flag. An agent shared with a team or
- * organization is addressed by the agent itself and is read with the member's
- * own access; that branch sits behind the rollout flag, so with the flag off
- * it does not exist.
- */
 export default async function PortalSharedAgentDetailRoutePage({
   params,
 }: PageProps) {

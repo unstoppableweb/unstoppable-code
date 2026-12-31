@@ -18,29 +18,11 @@ export interface DigestListItem {
   periodEnd: string;
   headline: string | null;
   variant: string;
-  /**
-   * Prisma `DigestStatus`. Always `READY` for scheduled cadences; on-demand
-   * rows also surface while `PENDING`/`GENERATING`/`SKIPPED_EMPTY`/`FAILED` so
-   * a user who just requested one can see it exists.
-   */
   status: string;
   createdAt: string;
-  /**
-   * AI credits this report has been billed so far, or null when nothing has
-   * been debited yet (not generated, deterministic narrative, or a gateway
-   * response that carried no cost). Null renders nothing rather than "0
-   * credits", which would read as a claim that the report was free.
-   *
-   * Cumulative across generation attempts: a report that needed a retry is
-   * billed per attempt that reached the gateway, and this is the total.
-   */
   billedCredits: number | null;
 }
 
-/**
- * Only `READY` rows have a detail page — `getUserDigest`/`getOrgDigest` stay
- * READY-only, so linking a pending row would navigate straight into a 404.
- */
 function isReadable(status: string): boolean {
   return status === 'READY';
 }
@@ -65,17 +47,10 @@ function statusCopy(status: string, createdAt: string): string {
 
 interface DigestListProps {
   digests: readonly DigestListItem[];
-  /** Path each row links into; the digest's external id is appended. */
   basePath: string;
-  /** Copy shown when the subject has no READY digests yet. */
   emptyMessage: string;
 }
 
-/**
- * Display-only list of a subject's generated digests. The pages load the rows
- * through the read service; nothing here is interactive beyond navigation.
- * Links go through the host link so desktop keeps them inside Settings.
- */
 export function DigestList({
   digests,
   basePath,

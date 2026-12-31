@@ -26,7 +26,6 @@ export const OfficialBrandMark: React.FC<{ brand: ProductBrand }> = ({
 }) => {
   if (brand === 'claude') {
     return (
-      // Official Claude rounded icon from Anthropic's press kit.
       <svg aria-hidden="true" viewBox="0 0 128 128">
         <rect width="128" height="128" rx="30" fill="#D97757" />
         <path
@@ -39,7 +38,6 @@ export const OfficialBrandMark: React.FC<{ brand: ProductBrand }> = ({
 
   if (brand === 'anthropic') {
     return (
-      // Official Anthropic symbol from Anthropic's press kit.
       <svg aria-hidden="true" viewBox="0 0 92 64">
         <path
           d="M66.4915 0H52.5029L78.0115 64H92.0001L66.4915 0Z"
@@ -55,7 +53,6 @@ export const OfficialBrandMark: React.FC<{ brand: ProductBrand }> = ({
 
   if (brand === 'chatgpt' || brand === 'openai') {
     return (
-      // Official OpenAI blossom. ChatGPT uses the same blossom app mark.
       <svg aria-hidden="true" viewBox="146 227 268 265">
         <OpenAiBlossom />
       </svg>
@@ -64,7 +61,6 @@ export const OfficialBrandMark: React.FC<{ brand: ProductBrand }> = ({
 
   if (brand === 'linear') {
     return (
-      // Official Linear logomark from Linear's downloadable brand assets.
       <svg aria-hidden="true" viewBox="0 0 100 100">
         <path
           d="M1.22541 61.5228c-.2225-.9485.90748-1.5459 1.59638-.857L39.3342 97.1782c.6889.6889.0915 1.8189-.857 1.5964C20.0515 94.4522 5.54779 79.9485 1.22541 61.5228ZM.00189135 46.8891c-.01764375.2833.08887215.5599.28957165.7606L52.3503 99.7085c.2007.2007.4773.3075.7606.2896 2.3692-.1476 4.6938-.46 6.9624-.9259.7645-.157 1.0301-1.0963.4782-1.6481L2.57595 39.4485c-.55186-.5519-1.49117-.2863-1.648174.4782-.465915 2.2686-.77832 4.5932-.92588465 6.9624ZM4.21093 29.7054c-.16649.3738-.08169.8106.20765 1.1l64.77602 64.776c.2894.2894.7262.3742 1.1.2077 1.7861-.7956 3.5171-1.6927 5.1855-2.684.5521-.328.6373-1.0867.1832-1.5407L8.43566 24.3367c-.45409-.4541-1.21271-.3689-1.54074.1832-.99132 1.6684-1.88843 3.3994-2.68399 5.1855ZM12.6587 18.074c-.3701-.3701-.393-.9637-.0443-1.3541C21.7795 6.45931 35.1114 0 49.9519 0 77.5927 0 100 22.4073 100 50.0481c0 14.8405-6.4593 28.1724-16.7199 37.3375-.3903.3487-.984.3258-1.3542-.0443L12.6587 18.074Z"
@@ -76,7 +72,6 @@ export const OfficialBrandMark: React.FC<{ brand: ProductBrand }> = ({
 
   if (brand === 'github') {
     return (
-      // Official Invertocat from GitHub's downloadable brand toolkit.
       <svg aria-hidden="true" viewBox="0 0 98 96">
         <path
           d="M41.4395 69.3848C28.8066 67.8535 19.9062 58.7617 19.9062 46.9902C19.9062 42.2051 21.6289 37.0371 24.5 33.5918C23.2559 30.4336 23.4473 23.7344 24.8828 20.959C28.7109 20.4805 33.8789 22.4902 36.9414 25.2656C40.5781 24.1172 44.4062 23.543 49.0957 23.543C53.7852 23.543 57.6133 24.1172 61.0586 25.1699C64.0254 22.4902 69.2891 20.4805 73.1172 20.959C74.457 23.543 74.6484 30.2422 73.4043 33.4961C76.4668 37.1328 78.0937 42.0137 78.0937 46.9902C78.0937 58.7617 69.1934 67.6621 56.3691 69.2891C59.623 71.3945 61.8242 75.9883 61.8242 81.252L61.8242 91.2051C61.8242 94.0762 64.2168 95.7031 67.0879 94.5547C84.4102 87.9512 98 70.6289 98 49.1914C98 22.1074 75.9883 6.69539e-7 48.9043 4.309e-7C21.8203 1.92261e-7-1.9479e-7 22.1074-4.3343e-7 49.1914C-6.20631e-7 70.4375 13.4941 88.0469 31.6777 94.6504C34.2617 95.6074 36.75 93.8848 36.75 91.3008V83.6445C35.4102 84.2188 33.6875 84.6016 32.1562 84.6016C25.8398 84.6016 22.1074 81.1563 19.4277 74.7441C18.375 72.1602 17.2266 70.6289 15.0254 70.3418C13.877 70.2461 13.4941 69.7676 13.4941 69.1934C13.4941 68.0449 15.4082 67.1836 17.3223 67.1836C20.0977 67.1836 22.4902 68.9063 24.9785 72.4473C26.8926 75.2227 28.9023 76.4668 31.2949 76.4668C33.6875 76.4668 35.2187 75.6055 37.4199 73.4043C39.0469 71.7773 40.291 70.3418 41.4395 69.3848Z"
@@ -88,7 +83,6 @@ export const OfficialBrandMark: React.FC<{ brand: ProductBrand }> = ({
 
   if (brand === 'cursor') {
     return (
-      // Official Cursor 2D cube from Cursor's current brand guidelines.
       <svg aria-hidden="true" viewBox="670 350 260 300">
         <path
           d="M924.213 422.328L806.122 354.147C802.329 351.956 797.653 351.956 793.861 354.147L675.775 422.328C672.588 424.17 670.617 427.572 670.617 431.257V568.738C670.617 572.423 672.583 575.829 675.775 577.667L793.866 645.847C797.659 648.038 802.335 648.038 806.127 645.847L924.218 577.667C927.405 575.824 929.376 572.423 929.376 568.738V431.257C929.376 427.572 927.41 424.165 924.218 422.328H924.213ZM916.799 436.768L802.801 634.219C802.029 635.547 799.994 635.006 799.994 633.463V504.178C799.994 501.596 798.612 499.207 796.373 497.906L684.41 433.265C683.081 432.494 683.622 430.459 685.165 430.459H913.162C916.398 430.459 918.422 433.967 916.805 436.774H916.799V436.768Z"
@@ -100,7 +94,6 @@ export const OfficialBrandMark: React.FC<{ brand: ProductBrand }> = ({
 
   if (brand === 'google') {
     return (
-      // Official Google G artwork hosted in Google's Firebase UI assets.
       <svg aria-hidden="true" viewBox="0 0 118 120">
         <path
           d="M117.6 61.3636364C117.6 57.1090909 117.218182 53.0181818 116.509091 49.0909091H60V72.3H92.2909091C90.9 79.8 86.6727273 86.1545455 80.3181818 90.4090909V105.463636H99.7090909C111.054545 95.0181818 117.6 79.6363636 117.6 61.3636364Z"
@@ -124,7 +117,6 @@ export const OfficialBrandMark: React.FC<{ brand: ProductBrand }> = ({
 
   if (brand === 'slack') {
     return (
-      // Official Slack mark from Slack's media-kit navigation asset.
       <svg aria-hidden="true" viewBox="0 0 54 54">
         <path
           d="M11.379 33.9993C11.379 37.1358 8.84512 39.6507 5.7276 39.6507C2.61008 39.6507.0572205 37.1168.0572205 33.9993C.0572205 30.8817 2.5911 28.3479 5.70862 28.3479H11.36V33.9993H11.379Z"
@@ -163,7 +155,6 @@ export const OfficialBrandMark: React.FC<{ brand: ProductBrand }> = ({
   }
 
   return (
-    // Official OpenCode square logo from anomalyco/opencode.
     <svg aria-hidden="true" viewBox="0 0 300 300">
       <g transform="translate(30 0)">
         <path d="M180 240H60V120H180V240Z" fill="#8C8989" />

@@ -6,13 +6,11 @@ import type {
   PullRequestState,
 } from '../../../generated/client';
 
-/** Long enough for a summary title, short enough for one subtitle line. */
 const TASK_TITLE_MAX_CHARS = 80;
 const DETAIL_SEPARATOR = ' · ';
 
 export interface PushCopy {
   title: string;
-  /** iOS renders this as its own line; Android folds it into the body. */
   subtitle?: string;
   body: string;
 }
@@ -25,12 +23,6 @@ export interface PullRequestStatusInput {
   hasConflicts: boolean;
 }
 
-/**
- * The synced worktree summary is `title\ndescription\n- highlight…` (see
- * `mapWorktreeSummaryToText`); its first line names the task far better than
- * an auto-generated branch name. Already redacted and gated by the sender's
- * `summaries` sharing scope at ingest.
- */
 export function taskTitleFromSummary(
   summary: string | null | undefined,
 ): string | null {
@@ -49,7 +41,6 @@ export function taskTitleFromSummary(
   return `${(wordEnd > 0 ? clipped.slice(0, wordEnd) : clipped).trimEnd()}…`;
 }
 
-/** One status per PR, most actionable first. Closed PRs carry no signal. */
 export function formatPullRequestStatus(
   pr: PullRequestStatusInput | null,
 ): string | null {
@@ -81,7 +72,6 @@ export function formatPullRequestStatus(
   return pr.state === 'DRAFT' ? `Draft ${label}` : `${label} open`;
 }
 
-/** Status of the worktree's most recently updated open, draft, or merged PR. */
 export async function latestPullRequestStatus(
   worktreeId: number,
 ): Promise<string | null> {
@@ -102,11 +92,6 @@ export async function latestPullRequestStatus(
 const ENTRY_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/**
- * The task, for a push title: the worktree summary title, else the project and
- * branch. A Cowork entry with no title syncs its id as the branch, which names
- * nothing, so it shows the project alone.
- */
 function taskTitle(input: {
   projectName: string;
   worktreeSummary: string | null;
@@ -120,13 +105,6 @@ function taskTitle(input: {
     : `${input.projectName} · ${branch}`;
 }
 
-/**
- * Task / status / what happened. The title is the task (see `taskTitle`), so
- * every push in a stack names its own work. The
- * status line is the heading plus short facts such as the PR status. The body
- * is what happened: the agent's reply or question. With nothing to say there,
- * the status line becomes the body, so neither platform shows an empty line.
- */
 export function runPushCopy(input: {
   heading: string;
   projectName: string;
@@ -149,16 +127,6 @@ function shortHash(value: string): string {
   return createHash('sha256').update(value).digest('hex').slice(0, 32);
 }
 
-/**
- * Opaque, bounded grouping keys. Pushes from one worktree share an iOS thread,
- * and finished work shows one notification per task: a newer completion for
- * the worktree replaces the older one (APNs collapse id, Android tag),
- * whichever chat sent it. Pushes that need a person (`perChat`: failures and
- * attention) collapse per chat instead, so a sibling chat finishing never
- * hides a failure or a question still waiting. APNs caps the collapse id at
- * 64 bytes, and client ids can be up to 128 characters, so both keys are
- * hashed.
- */
 export function pushGrouping(
   clientWorktreeId: string,
   clientChatId: string,

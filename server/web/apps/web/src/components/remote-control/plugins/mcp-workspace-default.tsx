@@ -57,29 +57,22 @@ const EMPTY_SELECTIONS: RemoteControlChatTabPluginSelections = {
   pluginRefs: [],
 };
 
-/** A cloud project a signed-in MCP server can be added to. */
 export interface McpWorkspaceTarget {
   readonly externalId: string;
   readonly name: string;
 }
 
-/** The external id a sidebar workspace id names, or null for a non-cloud row. */
 function cloudWorkspaceExternalId(localId: string): string | null {
   const externalId = cloudExternalIdOf(localId);
   return cloudWorkspaceLocalId(externalId) === localId ? externalId : null;
 }
 
-/**
- * The cloud workspace the user last had open in `/chat`, by external id, or
- * null when that was a desktop workspace, a standalone chat, or nothing.
- */
 function persistedCloudWorkspaceExternalId(): string | null {
   const target = readPersistedRemoteControlTarget(CHAT_SHELL_SESSION_ID);
   if (target?.kind !== 'workspace' && target?.kind !== 'worktree') return null;
   return cloudWorkspaceExternalId(target.workspaceLocalId);
 }
 
-/** A project's defaults over `live`, else REST; once over REST when a drop failed the web core read. */
 async function readProjectDefaults(
   externalId: string,
   live: WebCoreConnection | null,
@@ -98,7 +91,6 @@ function serverSnapshotNull(): null {
   return null;
 }
 
-/** The app rail's shell state, or null outside the signed-in chrome. */
 function useRailSnapshot(): RemoteControlSessionShellState | null {
   const store = useContext(SidebarStoreContext);
   return useSyncExternalStore(
@@ -121,11 +113,6 @@ function railCloudWorkspaces(
   );
 }
 
-/**
- * The cloud projects the Marketplace offers for a signed-in server: the one
- * last open in `/chat` first, then the rest of the rail's cloud projects.
- * Empty while disabled or with no cloud project to name.
- */
 export function useMarketplaceWorkspaces(
   enabled: boolean,
 ): readonly McpWorkspaceTarget[] {
@@ -145,7 +132,6 @@ export function useMarketplaceWorkspaces(
   } | null>(null);
   const webCore = useMcpRouteWebCore();
   useEffect(() => {
-    // The route's connection is opening: read once, over it.
     if (!enabled || persistedId === null || persistedInRail || webCore === null)
       return;
     let cancelled = false;
@@ -178,30 +164,14 @@ export function useMarketplaceWorkspaces(
 interface CloudMcpWorkspaceDefaultsProps {
   readonly workspaces: readonly McpWorkspaceTarget[];
   readonly serverRef: McpServerSelectionRef;
-  /** Signed out, the section shows only while a project already has it. */
   readonly signedIn: boolean;
-  /**
-   * The account connection being placed; "All projects" is offered only for
-   * one, signed in (CAN-8553).
-   */
   readonly connectionId?: string | null;
-  /**
-   * The person's other accounts of this connector, by configuration: adding
-   * this one to a project drops them there (CAN-6229).
-   */
   readonly otherAccountConfigIds?: readonly string[];
 }
 
 type CloudProjectInput =
   McpAccountProjectInput<RemoteControlChatTabPluginSelections>;
 
-/**
- * Where a signed-in account server is on by default across the user's cloud
- * projects, in the shared Projects editor (CAN-8553). Each project's stored
- * defaults and their revision are read when this mounts and after each save,
- * so the panel never shows a stale answer from an earlier visit, and a save
- * is refused for a project changed since its read.
- */
 export function CloudMcpWorkspaceDefaults({
   workspaces,
   serverRef,
@@ -214,8 +184,6 @@ export function CloudMcpWorkspaceDefaults({
     useWorkspaceContextOrganizations();
   const scopeKey = serializeWorkspaceContext(workspaceContext);
   const readsScope = signedIn && connectionId !== null;
-  // Keyed on identities, not the array: the rail republishes its snapshot on
-  // every live update, and each read here is a request per project.
   const requestKey = workspaces
     .map((workspace) => workspace.externalId)
     .join('\n');
@@ -225,9 +193,7 @@ export function CloudMcpWorkspaceDefaults({
     reads: Readonly<Record<string, CloudWorkspaceDefaults | null>>;
     scope: McpAccountProjectsScopeRead | null;
   } | null>(null);
-  // Customize's recommendations connection (CAN-6924); REST elsewhere.
   const webCore = useMcpRouteWebCore();
-  // A sign-in's claim of this connector landed: read again (CAN-8552).
   const placed = useMcpSignInPlacements(webMcpSignInPlacements)
     .filter(
       (record) =>
@@ -239,7 +205,6 @@ export function CloudMcpWorkspaceDefaults({
     .join(',');
   const readKey = `${requestKey}\n${String(generation)}\n${readsScope ? scopeKey : ''}\n${placed}`;
   useEffect(() => {
-    // The route's connection is opening: read once, over it.
     if (webCore === null) return;
     const externalIds = requestKey.split('\n').filter((id) => id !== '');
     let cancelled = false;
@@ -269,7 +234,6 @@ export function CloudMcpWorkspaceDefaults({
     };
   }, [readKey, readsScope, requestKey, scopeKey, serverId, webCore]);
   const loading = result?.key !== readKey;
-  // The last read stays on screen while the next one runs.
   const projects = useMemo(
     (): CloudProjectInput[] =>
       result === null
@@ -324,7 +288,6 @@ export function CloudMcpWorkspaceDefaults({
     }),
     [scopeKey, serverId, webCore],
   );
-  // A save's reread resolves once its read is shown.
   const rereads = useRef<(() => void)[]>([]);
   useEffect(() => {
     if (loading) return;

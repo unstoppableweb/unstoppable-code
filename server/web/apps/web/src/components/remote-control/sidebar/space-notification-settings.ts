@@ -1,12 +1,3 @@
-// ---------------------------------------------------------------------------
-// Client state for per-space notification choices (CAN-3615).
-//
-// The server owns the preference. This store only mirrors what the server has
-// acknowledged: a choice is never shown as selected before its save returns,
-// there is no offline write queue, and an outcome the network left ambiguous
-// is settled by reading the space again rather than by assuming it failed.
-// ---------------------------------------------------------------------------
-
 import { z } from 'zod';
 import {
   spaceNotificationLevelSchema,
@@ -30,7 +21,6 @@ const {
   loadFailed: LOAD_FAILED,
 } = SPACE_NOTIFICATION_MENU_COPY;
 
-/** The fields of the server snapshot this client relies on. */
 const snapshotSchema: z.ZodType<
   Pick<
     SpaceNotificationSnapshot,
@@ -47,12 +37,10 @@ type Snapshot = z.infer<typeof snapshotSchema>;
 const errorBodySchema = z.object({ policy: snapshotSchema.optional() });
 
 interface Entry {
-  /** Absent until the space has been registered or read once. */
   readonly snapshot?: Snapshot;
   readonly status: SpaceNotificationMenuState['status'];
   readonly pendingChoice?: SpaceNotificationMenuChoice;
   readonly failure?: string;
-  /** The server does not know this space: explain why saving is disabled. */
   readonly unavailable?: boolean;
 }
 
@@ -83,7 +71,6 @@ function sameSnapshot(
 }
 
 function sameEntry(a: Entry, b: Entry): boolean {
-  // Keyed by every `Entry` field, so a new field cannot be left out silently.
   const same: Record<keyof Entry, boolean> = {
     snapshot: sameSnapshot(a.snapshot, b.snapshot),
     status: a.status === b.status,
@@ -94,15 +81,10 @@ function sameEntry(a: Entry, b: Entry): boolean {
   return Object.values(same).every(Boolean);
 }
 
-/**
- * One instance per signed-in account. Entries are keyed by the server
- * notification space id the paired desktop projects onto each row.
- */
 export class SpaceNotificationSettingsStore {
   private readonly entries = new Map<string, Entry>();
   private readonly listeners = new Set<() => void>();
   private readonly operations = new Map<string, symbol>();
-  /** The operation of each space's read still on its way. */
   private readonly reads = new Map<string, symbol>();
   private generation = 0;
   private version = 0;
@@ -116,14 +98,8 @@ export class SpaceNotificationSettingsStore {
     };
   };
 
-  /** Changes whenever any entry does; the `useSyncExternalStore` snapshot. */
   readonly getVersion = (): number => this.version;
 
-  /**
-   * Forget everything and reject whatever is still in flight. Called on
-   * sign-out and account switch so one account's choice, or a save it
-   * started, can never land in another's menu.
-   */
   reset(): void {
     this.generation += 1;
     this.operations.clear();
@@ -132,7 +108,6 @@ export class SpaceNotificationSettingsStore {
     this.emit();
   }
 
-  /** Unsupported spaces remain visibly disabled, with no invented selection. */
   stateFor(spaceId: string): SpaceNotificationMenuState | undefined {
     const entry = this.entries.get(spaceId);
     if (!entry?.snapshot) {
@@ -145,7 +120,6 @@ export class SpaceNotificationSettingsStore {
         selectionKnown: false,
         override: null,
         failure: entry?.failure,
-        // Nothing is known yet, so nothing can be chosen.
         disabledReason: entry?.unavailable
           ? WRITES_CLOSED_REASON
           : entry?.status === 'failed'
@@ -164,12 +138,9 @@ export class SpaceNotificationSettingsStore {
     };
   }
 
-  /** Read the space's saved choice. */
   async refresh(spaceId: string): Promise<void> {
     const current = this.entries.get(spaceId);
     if (current?.status === 'saving' || current?.status === 'loading') return;
-    // A read already on its way answers this request too, unless a save or a
-    // reset has superseded it since.
     const pending = this.reads.get(spaceId);
     if (pending !== undefined && this.operations.get(spaceId) === pending)
       return;
@@ -191,7 +162,6 @@ export class SpaceNotificationSettingsStore {
     operation: symbol,
   ): Promise<void> {
     const known = current?.snapshot;
-    // A known choice stays on screen, unchanged, while it is re-read.
     if (!known) this.put(spaceId, { status: 'loading' });
     let response: Response;
     try {
@@ -212,8 +182,6 @@ export class SpaceNotificationSettingsStore {
       this.put(spaceId, this.readFailure(known));
       return;
     }
-    // A failure message describes a save against the revision it was shown
-    // with; a fresh read at a newer revision replaces it.
     const stale =
       known !== undefined && parsed.data.revision === known.revision;
     this.put(spaceId, {
@@ -223,16 +191,13 @@ export class SpaceNotificationSettingsStore {
     });
   }
 
-  /** Save a choice; `null` removes the override. */
   async set(
     spaceId: string,
     requested: SpaceNotificationMenuChoice,
   ): Promise<void> {
-    // All activity is stored as no override; send and compare it that way.
     const choice = requested === 'all' ? null : requested;
     const current = this.entries.get(spaceId);
     const known = current?.snapshot;
-    // One save at a time per space, and never against an unknown revision.
     if (!known || current.status === 'saving' || current.status === 'loading')
       return;
     if (!known.writesEnabled || known.override === choice) return;
@@ -301,7 +266,6 @@ export class SpaceNotificationSettingsStore {
       });
       return;
     }
-    // A 5xx or an unreadable body does not say whether the write committed.
     if (response.status >= 500) {
       await this.reconcile(spaceId, known, choice, generation, operation);
       return;
@@ -313,12 +277,6 @@ export class SpaceNotificationSettingsStore {
     });
   }
 
-  /**
-   * Settle a save whose outcome never arrived. The write committed only if
-   * the space moved past the revision it was sent against AND now holds the
-   * requested choice; anything else is reported as not saved, with whatever
-   * the server holds shown as selected.
-   */
   private async reconcile(
     spaceId: string,
     sentAgainst: Snapshot,
@@ -371,8 +329,6 @@ export class SpaceNotificationSettingsStore {
   }
 
   private readFailure(known: Snapshot | undefined): Entry {
-    // A failed re-read keeps the last acknowledged choice and stays usable;
-    // only a first read with nothing to show reports the failure.
     return known
       ? { snapshot: known, status: 'ready' }
       : { status: 'failed', failure: LOAD_FAILED };
@@ -389,7 +345,6 @@ export class SpaceNotificationSettingsStore {
     );
   }
 
-  /** A late response never rolls a space back to an older revision. */
   private newest(known: Snapshot | undefined, incoming: Snapshot): Snapshot {
     return known && known.revision > incoming.revision ? known : incoming;
   }
@@ -398,11 +353,6 @@ export class SpaceNotificationSettingsStore {
     return `${SPACES_PATH}/${encodeURIComponent(spaceId)}`;
   }
 
-  /**
-   * Store an entry, notifying only when it differs from the current one. Every
-   * notification rebuilds the host's menu handlers, so a re-read that finds
-   * nothing new must stay silent.
-   */
   private put(spaceId: string, entry: Entry): void {
     const current = this.entries.get(spaceId);
     this.entries.set(spaceId, entry);

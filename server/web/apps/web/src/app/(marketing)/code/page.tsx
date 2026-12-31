@@ -15,16 +15,6 @@ import {
   homepageTitleForBrand,
 } from '@/lib/landing-copy';
 
-/**
- * METADATA IS PER-REQUEST, NOT MODULE-SCOPE.
- *
- * This used to be a static `metadata` object whose `<title>` hard-coded one
- * brand's product name while the body resolved the request brand. `apps/web`
- * serves several branded hostnames from one deployment, so a second brand
- * shipping its own corpus would have served its own body copy under
- * Unstoppable's `<title>`. Same cross-brand `<head>` leak already fixed for the
- * 24 flat product routes in `components/unstoppable-product-route.tsx`.
- */
 export async function generateMetadata(): Promise<Metadata> {
   const brand = await requireMarketingBrandForCurrentRequest();
   return buildBrandMetadata({
@@ -41,13 +31,6 @@ export async function generateMetadata(): Promise<Metadata> {
 
 export default async function CodePage(): Promise<JSX.Element> {
   const currentHeaders = await headers();
-  // Every input the public chrome needs is viewer-dependent, so none of it may
-  // fall back to a component default: `autoActivateSignups` decides whether the
-  // primary CTA is "Try it free" or the invite-only "Request access", and
-  // `pendingSession` flips it to "Request status" for a viewer still awaiting
-  // approval — which is what `app/page.tsx` already does for the same viewer.
-  // `resolveMarketingChromeFlags` is the single shared resolver for all of it;
-  // see its note for why these routes read the session at all.
   const brand = await requireMarketingBrandForCurrentRequest();
   const [chrome, heroDownload] = await Promise.all([
     resolveMarketingChromeFlags(),

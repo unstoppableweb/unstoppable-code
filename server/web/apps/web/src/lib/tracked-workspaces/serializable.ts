@@ -6,11 +6,6 @@ import {
 } from '@/lib/prisma-serializable';
 import { TrackedWorkspaceServiceError } from './errors';
 
-/**
- * Run `write` under SERIALIZABLE, absorbing bounded serialization conflicts
- * (mirrors the team service). The callback is re-invoked from scratch on every
- * attempt so every read inside it is fresh on the retry.
- */
 export async function runSerializableWrite<T>(
   write: (tx: Prisma.TransactionClient) => Promise<T>,
   conflictMessage: string,

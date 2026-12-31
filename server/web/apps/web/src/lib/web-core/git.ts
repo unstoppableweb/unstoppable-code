@@ -1,22 +1,3 @@
-// ---------------------------------------------------------------------------
-// Web core Git reads (CAN-4158): `worker.git.status.get` and `.diff.get`.
-//
-// A read names its worktree by `scope.worktreeId` and goes through that
-// worktree's recorded Git control session (`gitCoreSessionId`), the way the
-// pull request sweep does (REG-3026), never through a chat: closing a chat
-// cannot change which worktree or repository a read reaches. Every read is
-// non-waking, so a sleeping sandbox is a typed refusal, never a wake or spend.
-//
-// Ref vocabulary for `diff.get` (the catalog names none for the working
-// tree): `head` is `HEAD` (the last commit) or `WORKTREE` (the checkout with
-// its index); `base` is `HEAD` (only against `WORKTREE`) or a branch. These
-// are the three ranges Cloud Git serves: uncommitted, committed and combined.
-//
-// Sleeping sandbox, shared by every worker read the web core serves:
-// `failed_precondition` with the namespace's `invalidState` code,
-// `details: { reason: 'sandbox_sleeping', wakeAllowed }`, retry after refresh.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { WORKSPACE_ROOT_REPO_ID } from '@canopy/protocol/ui-labels';
 import {
@@ -39,7 +20,6 @@ import {
   type WebCoreError,
 } from '@/lib/web-core/operations';
 
-/** shortcut: patches for at most 20 named paths per call; page if callers need more. */
 const MAX_PATCHES = 20;
 
 type Namespace = 'worker.git.status' | 'worker.git.diff';
@@ -49,28 +29,21 @@ export type WebCoreGitCore = Pick<
   'getSessionGitStatus' | 'getSessionGitChangeSet' | 'getSessionGitDiff'
 >;
 
-/** What a read needs of the caller's worktree. */
 export interface WebCoreGitWorktree {
   readonly workspaceId: string;
-  /** Ready, not archived and not awaiting recovery. */
   readonly readable: boolean;
   readonly coreAccountId: string;
   readonly gitCoreSessionId: string | null;
-  /** The root first. */
   readonly repositories: readonly {
     readonly externalId: string;
-    /** Its id in a multi-repository worktree; null in a single one. */
     readonly manifestId: string | null;
-    /** Core's mount id; null until checked out on the current sandbox. */
     readonly coreRepoId: string | null;
     readonly checkedOut: boolean;
-    /** The editable comparison base an omitted `base` reads against. */
     readonly baseBranch: string;
   }[];
 }
 
 export interface WebCoreGitDeps {
-  /** The caller's worktree, or null when it is not theirs to read. */
   readonly readWorktree: (
     userId: number,
     worktreeId: string,
@@ -88,7 +61,6 @@ async function readWorktreeFromDatabase(
   userId: number,
   worktreeId: string,
 ): Promise<WebCoreGitWorktree | null> {
-  // Loaded lazily: the worktree store brings the persistence layer.
   const [{ readOwnedWorktreeRow }, { assertCloudWorkOwner }, verified] =
     await Promise.all([
       import('@/lib/cloud/cloud-worktree-store'),
@@ -100,7 +72,6 @@ async function readWorktreeFromDatabase(
   const row = await readOwnedWorktreeRow(userId, worktreeId);
   if (row === null) return null;
   try {
-    // An owner who left the project's organization reads nothing (REG-3091).
     await assertCloudWorkOwner(userId, row.cloudWorkspace.ownerOrganization);
   } catch (error) {
     if (error instanceof verified.WorkOwnerRefusedError) return null;
@@ -118,7 +89,6 @@ async function readWorktreeFromDatabase(
     repositories: row.repositories.map((repository) => ({
       externalId: repository.externalId,
       manifestId: cloudRepositoryManifestId(
-        // The worktree's own (retained) layout, as its file roots read it.
         repository.mountPath ??
           repository.cloudWorkspaceRepository.subdirectoryName,
         row.repositories.length,
@@ -146,17 +116,13 @@ function notFound(namespace: Namespace, message: string): WebCoreError {
   return refuse('not_found', message, { code: `${namespace}.notFound` });
 }
 
-/** A Core refusal as the catalog's typed error; anything else propagates. */
 function coreRefusal(namespace: Namespace, error: unknown): WebCoreError {
   if (!(error instanceof CoreApiError)) throw error;
   const code = error.code ?? '';
-  // A session with no sandbox yet is Core's generic 404, as the REST reads map it.
   if (
     code === 'SANDBOX_NOT_READY' ||
     (error.status === 404 && code === 'NOT_FOUND')
   )
-    // A sleeping sandbox can be woken unless Core says otherwise, as the
-    // Files tab reads it; a session with no sandbox cannot.
     return sandboxSleeping(
       namespace,
       code === 'SANDBOX_NOT_READY' &&
@@ -189,7 +155,6 @@ function coreRefusal(namespace: Namespace, error: unknown): WebCoreError {
   });
 }
 
-/** The session and Core mount a read goes through; throws its refusal. */
 async function target(
   namespace: Namespace,
   session: WebCoreSession,
@@ -199,7 +164,6 @@ async function target(
   readonly accountId: string;
   readonly sessionId: string;
   readonly repoId: string;
-  /** The id Cloud Git's reads answer with: the manifest id, else Core's. */
   readonly shownRepoId: string;
   readonly baseBranch: string;
 }> {
@@ -234,7 +198,6 @@ async function target(
     throw invalidState(namespace, 'The worktree is not ready.', {
       reason: 'worktree_unavailable',
     });
-  // No control session yet: nothing has started a sandbox to read.
   if (worktree.gitCoreSessionId === null)
     throw sandboxSleeping(namespace, false);
   if (!repository.checkedOut || repository.coreRepoId === null)
@@ -296,11 +259,9 @@ export async function getWebCoreGitStatus(
       read.sessionId,
       { key: 'cloud', wake: false, repoId: read.repoId, scope: 'uncommitted' },
     );
-    // Two samples: refuse a pair that straddles a commit.
     if (changes.headSha !== entry.headSha) throw changed();
     return {
       repoId: params.repoId,
-      // A detached HEAD reads as Git names it.
       branch: entry.branch ?? 'HEAD',
       headSha: entry.headSha,
       upstream: entry.upstream,
@@ -311,7 +272,6 @@ export async function getWebCoreGitStatus(
         status: FILE_STATUSES[file.status],
         staged: file.staged === true,
       })),
-      // Additive: Core's listing bound cut files off.
       truncated: changes.truncated,
     };
   } catch (error) {
@@ -319,10 +279,6 @@ export async function getWebCoreGitStatus(
   }
 }
 
-/**
- * The Cloud Git range `base`..`head` names, or null when it names none. An
- * omitted base is the repository's recorded one, never the caller's.
- */
 function rangeOf(
   base: string | undefined,
   head: string,
@@ -343,7 +299,6 @@ function rangeOf(
   return { scope: head === 'HEAD' ? 'committed' : 'combined', base };
 }
 
-/** Repository-relative: not absolute (POSIX or a drive) and no `..` segment. */
 function isRepositoryRelative(path: string): boolean {
   return (
     path !== '' &&
@@ -359,7 +314,6 @@ export async function getWebCoreGitDiff(
   deps: WebCoreGitDeps = DEFAULT_DEPS,
 ): Promise<WorkerGitDiffGetResult> {
   const namespace = 'worker.git.diff';
-  // Revision 3 is a desktop worker's (CAN-4729); this core advertises 2.
   if (params.revision === WORKER_GIT_DIFF_READS_REVISION)
     throw refuse(
       'capability_unavailable',
@@ -370,11 +324,9 @@ export async function getWebCoreGitDiff(
       'invalid_argument',
       'Compare HEAD..WORKTREE, <branch>..HEAD or <branch>..WORKTREE.',
     );
-  // Checked before the worktree is read; the recorded base fills in below.
   if (rangeOf(params.base, params.head, 'base') === null) throw invalidRange();
   if (params.contextLines !== undefined)
     throw refuse('capability_unavailable', 'contextLines is not supported.');
-  // Paths reach Core: repository-relative only (trust boundary).
   if (params.paths?.some((path) => !isRepositoryRelative(path)))
     throw refuse('invalid_argument', 'Name repository-relative paths.');
   const read = await target(namespace, session, params, deps);
@@ -397,7 +349,6 @@ export async function getWebCoreGitDiff(
               paths.includes(file.filePath) ||
               (file.previousPath !== null && paths.includes(file.previousPath)),
           );
-    // Patches only for named paths: one Core read each.
     const patched = paths === undefined ? [] : files.slice(0, MAX_PATCHES);
     const diffs = await Promise.all(
       patched.map((file) =>
@@ -425,7 +376,6 @@ export async function getWebCoreGitDiff(
           ...(file.binary || (revised && diff?.binary === true)
             ? { binary: true }
             : {}),
-          // Revision 2: what the Changed files panel shows beside each file.
           ...(revised && file.staged !== null ? { staged: file.staged } : {}),
           ...(revised && (file.insertions === null || file.deletions === null)
             ? { counted: false as const }

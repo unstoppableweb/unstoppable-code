@@ -1,10 +1,3 @@
-/**
- * Shell commands (CAN-5985) on the Portal relay: each operation submits the
- * Portal command it names, with the payload and navigation target exactly as
- * the shell sent them before the operation existed, through the same browser
- * command submission (`submitBrowserPortalCommand`) and its confirmation
- * waits. The receipt is that submission's response, unchanged.
- */
 import {
   SHELL_COMMAND_REMOTE_CONTROL_TYPES,
   SHELL_QUERY_REMOTE_CONTROL_TYPES,
@@ -33,7 +26,6 @@ type ShellCommandHandlers = {
   ) => Promise<CommandMap[K]['result']>;
 };
 
-/** The Portal request a shell operation submits. */
 export function remoteControlShellRequest(
   type: RemoteControlCommandType,
   args: ShellCommandArgs<unknown>,
@@ -64,7 +56,6 @@ export function createRemoteControlShellCommandHandlers(
   );
 }
 
-/** Builds every shell operation's handler from one per-name factory. */
 export function buildShellCommandHandlers(
   command: <K extends ShellCommandName>(
     name: K,

@@ -6,7 +6,6 @@ export type ManagedOrganization =
   | { ok: true; organizationId: string }
   | { ok: false; error: ToolError };
 
-/** The caller's organizationId, or the one that owns the project. */
 export async function managedProjectOrganization(
   context: ServerAuthorizedToolContext,
   input: { organizationId?: string; projectId: string },

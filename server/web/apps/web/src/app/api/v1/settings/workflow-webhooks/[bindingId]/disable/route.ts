@@ -3,7 +3,6 @@ import { handleWorkflowWebhookDisable } from '@/lib/workflow-webhooks/http';
 
 export const dynamic = 'force-dynamic';
 
-// `account.webhook.workflows.disable`: new and queued requests never start.
 export const POST = v1Route(
   'settings/workflow-webhooks/[bindingId]/disable',
   async (

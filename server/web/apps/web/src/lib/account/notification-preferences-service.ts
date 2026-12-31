@@ -2,14 +2,10 @@ import type {
   AccountNotificationPreferences,
   AccountNotificationPreferencesPatch,
   ArtifactShareEmailPreference,
+  DecisionAlertsPreference,
 } from '@canopy/protocol/account-notifications';
 import { prisma } from '@/lib/prisma';
 
-/**
- * Account notification preferences, shared by the session route
- * (`/api/account/notification-preferences`) and the desktop bearer route
- * (`/api/v1/account/notification-preferences`).
- */
 export type NotificationPreferences = AccountNotificationPreferences;
 
 const PREFERENCES_SELECT = {
@@ -24,14 +20,12 @@ export async function getNotificationPreferences(user: {
     where: { id: user.id },
     select: PREFERENCES_SELECT,
   });
-  // Both columns default to on, matching the column defaults.
   return {
     pushEnabled: row?.pushEnabled ?? true,
     installUpdateEmailsEnabled: row?.installUpdateEmailsEnabled ?? true,
   };
 }
 
-/** Apply a partial update. Fields absent from `patch` keep their value. */
 export async function updateNotificationPreferences(
   user: { id: number },
   patch: AccountNotificationPreferencesPatch,
@@ -54,11 +48,6 @@ export async function updateNotificationPreferences(
   };
 }
 
-/**
- * "Artifacts shared with me" emails, a separate resource from the combined
- * preferences above so that response keeps exactly its two fields (shipped
- * desktops parse it strictly).
- */
 export async function getArtifactShareEmailPreference(user: {
   id: number;
 }): Promise<ArtifactShareEmailPreference> {
@@ -66,7 +55,6 @@ export async function getArtifactShareEmailPreference(user: {
     where: { id: user.id },
     select: { artifactShareEmailsEnabled: true },
   });
-  // Defaults to on, matching the column default.
   return { enabled: row?.artifactShareEmailsEnabled ?? true };
 }
 
@@ -80,4 +68,26 @@ export async function setArtifactShareEmailPreference(
     select: { artifactShareEmailsEnabled: true },
   });
   return { enabled: row.artifactShareEmailsEnabled };
+}
+
+export async function getDecisionAlertsPreference(user: {
+  id: number;
+}): Promise<DecisionAlertsPreference> {
+  const row = await prisma.user.findUnique({
+    where: { id: user.id },
+    select: { decisionAlertsEnabled: true },
+  });
+  return { enabled: row?.decisionAlertsEnabled ?? true };
+}
+
+export async function setDecisionAlertsPreference(
+  user: { id: number },
+  enabled: boolean,
+): Promise<DecisionAlertsPreference> {
+  const row = await prisma.user.update({
+    where: { id: user.id },
+    data: { decisionAlertsEnabled: enabled },
+    select: { decisionAlertsEnabled: true },
+  });
+  return { enabled: row.decisionAlertsEnabled };
 }

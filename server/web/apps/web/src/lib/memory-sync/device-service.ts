@@ -14,14 +14,6 @@ import {
   readMemorySyncSettings,
 } from './settings-service';
 
-/*
- * Device registration (CAN-5184, contract section 8.3). A device registers
- * once per launch; the label is the API key's name, as the Ledger's device
- * label is, falling back to the label the device sent. The device store
- * holds an account to `devicesPerAccount` devices under an account lock; a
- * device already registered always re-registers.
- */
-
 export interface MemorySyncDeviceCaller {
   readonly id: number;
   readonly apiKeyId: number;
@@ -65,7 +57,6 @@ export async function registerMemorySyncDeviceForCaller(input: {
     });
   }
   if (!registered.ok) {
-    // A lower installation generation: this copy of the app was replaced.
     throw memorySyncError(registered.code, { retry: 'never' });
   }
   const [settings, policy] = await Promise.all([

@@ -11,28 +11,12 @@ interface RouteContext {
   params: Promise<{ chatId: string; attachmentId: string }>;
 }
 
-/**
- * Headers copied from Core onto the browser response. An allowlist rather than
- * a pass-through: Core's response also carries auth/lease plumbing that has no
- * business reaching a browser, and `content-disposition` is the one header the
- * saved download's filename depends on.
- */
 const FORWARDED_HEADERS = [
   'content-type',
   'content-length',
   'content-disposition',
 ] as const;
 
-/**
- * Byte download for one cloud chat attachment (REG-2871 C2).
- *
- * The bytes are never buffered on this hop: Core streams the blob read and
- * this route pipes `upstream.body` straight to the browser. `request.signal`
- * is threaded through so a cancelled download releases Core's read as well.
- *
- * Attachments are blob-backed, so — unlike the sandbox file download — there
- * is no sandbox wake header and no billing/spendability check here.
- */
 export const GET = cloudRoute(
   'chats/[chatId]/attachments/[attachmentId]/content',
   async (request: Request, context: RouteContext) => {

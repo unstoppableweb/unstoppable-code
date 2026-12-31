@@ -1,13 +1,3 @@
-// ---------------------------------------------------------------------------
-// Compatibility settings routes for organization recommended connectors:
-//   GET  /api/v1/settings/organization/[orgId]/recommended-connectors
-//   POST /api/v1/settings/organization/[orgId]/recommended-connectors/projects
-//
-// Runs over the same service, lock, and keyed idempotency as
-// `core.catalog.recommendedConnectors.organization.list` and
-// `core.catalog.recommendedConnectors.projects.update`.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { z } from 'zod';
 import {
@@ -55,10 +45,6 @@ const ProjectsBodySchema = z.strictObject({
   idempotencyKey: z.string().min(1).max(512),
 });
 
-/**
- * Cookie-authenticated writes require a trusted browser Origin (same public
- * origin or an explicitly allowed split-deployment client origin).
- */
 function originRefusal(request: Request): Response | null {
   const origin = request.headers.get('origin');
   const trusted =

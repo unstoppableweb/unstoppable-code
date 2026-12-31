@@ -11,7 +11,6 @@ export interface BlogPostRowsProps {
   posts: readonly BlogPost[];
 }
 
-/** The dense newest-first list: date, title and summary, kind. */
 export function BlogPostRows({ posts }: BlogPostRowsProps): JSX.Element {
   if (posts.length === 0) {
     return (

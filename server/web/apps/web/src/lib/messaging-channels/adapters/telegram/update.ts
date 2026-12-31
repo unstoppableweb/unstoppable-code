@@ -1,31 +1,3 @@
-// ---------------------------------------------------------------------------
-// Telegram's webhook, verified and normalized (CAN-9005).
-//
-// Telegram sends every update to the bot's webhook with the secret the bot
-// set in `X-Telegram-Bot-Api-Secret-Token`; a request without the exact
-// secret touches nothing. Each update has an `update_id` that Telegram reuses
-// when it redelivers, which is the event key: the core records an update once
-// per bot.
-//
-// What reaches the core, and as what:
-// - a message from a person in a private chat with the bot is a
-//   `direct_message`. `/start <token>` there is the deep-link handshake,
-//   which the link flow handles (`parseTelegramStart`), never the core;
-// - in a group, only a message that mentions the bot or replies to one of the
-//   bot's own messages is a `mention` (decided on CAN-9002: no follow-up
-//   window in v1). Everything else in a group is ignored, so nothing the bot
-//   happens to see is recorded;
-// - edits, channel posts, bots, anonymous admins and service updates are
-//   ignored.
-//
-// The address: the realm is the bot's id, the conversation the chat's id, the
-// thread a topic (a private chat's or a forum's) or `main`, and the sender the
-// person's id. A group gives each sender their own tab, as Slack does.
-//
-// Pure apart from the secret; never throws (the core treats a throw as a
-// malformed body anyway).
-// ---------------------------------------------------------------------------
-
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import type {
@@ -35,17 +7,12 @@ import type {
   InboundMessage,
 } from '@/lib/messaging-channels/core/contract';
 
-/** The header Telegram sends the webhook secret in. */
 export const TELEGRAM_SECRET_HEADER = 'x-telegram-bot-api-secret-token';
 
-/** The thread of a message outside any topic. */
 export const TELEGRAM_MAIN_THREAD = 'main';
 
-/** The bot's own identity, from configuration. */
 export interface TelegramBotIdentity {
-  /** The bot's numeric user id: the token's prefix. */
   readonly botId: string;
-  /** The bot's username, without the `@`. */
   readonly username: string;
 }
 
@@ -107,10 +74,6 @@ function sha256(value: string): Buffer {
   return createHash('sha256').update(value, 'utf8').digest();
 }
 
-/**
- * Whether the request carries exactly the bot's webhook secret, compared in
- * constant time over fixed-length digests.
- */
 export function verifyTelegramSecret(
   headers: Headers,
   secret: string,
@@ -160,12 +123,10 @@ function fileCountOf(message: TelegramMessage): number {
   return media.some((item) => item !== undefined) ? 1 : 0;
 }
 
-/** Entity offsets are UTF-16 code units, as JavaScript strings are. */
 function entityText(text: string, entity: TelegramEntity): string {
   return text.slice(entity.offset, entity.offset + entity.length);
 }
 
-/** Whether a group message addresses the bot: a mention, a command or a reply. */
 function addressesBot(
   message: TelegramMessage,
   bot: TelegramBotIdentity,
@@ -182,8 +143,6 @@ function addressesBot(
     }
   }
   const replied = message.reply_to_message;
-  // In a forum, every message in a topic "replies" to the topic's first
-  // message; only a reply to another message is a real reply.
   const topicRoot =
     message.is_topic_message === true &&
     replied?.message_id === message.message_thread_id;
@@ -197,15 +156,12 @@ function addressesBot(
 function threadOf(message: TelegramMessage): string {
   const topic = message.message_thread_id;
   if (topic === undefined) return TELEGRAM_MAIN_THREAD;
-  // A private chat's topics (Bot API 9.3) and a forum's topics each get
-  // their own tab; a reply thread in an ordinary group does not.
   if (message.chat.type === 'private') return String(topic);
   if (message.chat.is_forum === true && message.is_topic_message === true)
     return String(topic);
   return TELEGRAM_MAIN_THREAD;
 }
 
-/** A person's message, or null for bots, anonymous admins and channels. */
 function personOf(message: TelegramMessage): string | null {
   if (message.sender_chat !== undefined) return null;
   if (message.from === undefined || message.from.is_bot) return null;
@@ -214,19 +170,13 @@ function personOf(message: TelegramMessage): string | null {
 
 const START_COMMAND = /^\/start(?:@[A-Za-z0-9_]+)?(?:\s+(\S+))?\s*$/;
 
-/** The deep-link handshake: `/start <payload>` in a private chat. */
 export interface TelegramStart {
   readonly updateId: string;
   readonly chatId: string;
   readonly senderId: string;
-  /** The deep link's payload; null for a bare `/start`. */
   readonly payload: string | null;
 }
 
-/**
- * The `/start` handshake from a private chat with the bot, or null for any
- * other update. Only the link flow reads this.
- */
 export function parseTelegramStart(rawBody: string): TelegramStart | null {
   const update = parseUpdate(rawBody);
   const message = update?.message;
@@ -244,7 +194,6 @@ export function parseTelegramStart(rawBody: string): TelegramStart | null {
   };
 }
 
-/** One verified update as the core reads it. */
 export function parseTelegramUpdate(
   rawBody: string,
   bot: TelegramBotIdentity,
@@ -262,8 +211,6 @@ export function parseTelegramUpdate(
       return { kind: 'ignored', reason: 'start_command' };
     kind = 'direct_message';
   } else if (type === 'group' || type === 'supergroup') {
-    // A deep link's `/start` belongs in a private chat; in a group its token
-    // would be visible to every member, so it never reaches the core.
     if (START_COMMAND.test(textOf(message).text.trim()))
       return { kind: 'ignored', reason: 'start_command' };
     if (!addressesBot(message, bot))
@@ -293,7 +240,6 @@ export function parseTelegramUpdate(
   };
 }
 
-/** The bot's webhook intake for the core's generic endpoint. */
 export function createTelegramIngress(config: {
   readonly bot: TelegramBotIdentity;
   readonly webhookSecret: string;
@@ -304,10 +250,6 @@ export function createTelegramIngress(config: {
   };
 }
 
-/**
- * The text the Orchestrator reads: the bot's own `@username` removed
- * wherever it appears, then trimmed. Other mentions stay.
- */
 export function prepareTelegramText(raw: string, username: string): string {
   const escaped = username.replace(/[^A-Za-z0-9_]/g, '');
   if (escaped === '') return raw.trim();

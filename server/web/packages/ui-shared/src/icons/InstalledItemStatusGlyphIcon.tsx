@@ -29,7 +29,6 @@ function StatusGlyph({ status }: { readonly status: Status }): JSX.Element {
   );
 }
 
-/** Eight-pixel status dot, centered in its host's icon slot. */
 export function InstalledItemStatusGlyphIcon({
   status,
   className,

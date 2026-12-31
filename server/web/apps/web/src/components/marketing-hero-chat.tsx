@@ -19,12 +19,9 @@ export function ChatColumn(): JSX.Element {
   const canSend = draft.trim().length > 0;
   const messagesRef = useRef<HTMLDivElement>(null);
 
-  // A sent prompt continues the transcript: keep the history and bring the
-  // new exchange into view, as the real chat does.
   useEffect(() => {
     const list = messagesRef.current;
     if (sent === null || list === null) return;
-    // jsdom has no scrollTo; the browser does.
     if (typeof list.scrollTo !== 'function') return;
     list.scrollTo({ top: list.scrollHeight, behavior: 'smooth' });
   }, [sent]);
@@ -41,8 +38,6 @@ export function ChatColumn(): JSX.Element {
   const handleKeyDown = (
     event: ReactKeyboardEvent<HTMLTextAreaElement>,
   ): void => {
-    // Enter confirms an IME composition before it sends; a composing Enter
-    // must not submit and clear the interim draft.
     if (
       event.key === 'Enter' &&
       !event.shiftKey &&

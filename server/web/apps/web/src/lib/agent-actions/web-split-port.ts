@@ -17,15 +17,8 @@ import {
   type WebPostOutcomes,
 } from './web-environment-port';
 
-/** The visible prompt of a fork whose instruction rides hidden, as on desktop. */
 const FORK_VISIBLE_PROMPT = 'Continue';
 
-/**
- * The follow-up turn of a fork: `Continue`, with the instruction in a hidden
- * system instruction identifying the fork, worded as desktop's handoff. An
- * instruction too long for one hidden item is posted as the visible prompt
- * instead.
- */
 export function forkFollowUpTurn(followUpInstruction: string): {
   readonly text: string;
   readonly hiddenContext?: readonly CloudHiddenContextItem[];
@@ -55,27 +48,9 @@ export function forkFollowUpTurn(followUpInstruction: string): {
   };
 }
 
-/**
- * StartForkedAgent on cloud: the branch fork of the calling chat, which
- * Canopy opens as a new task, then the follow-up turn posted to it
- * ({@link forkFollowUpTurn}). Both steps are keyed by the call's idempotency
- * key, so a retried call converges on one fork and one turn. Branched agents
- * need a local worktree and are not offered.
- *
- * Once the fork exists its reservation is committed, so it stays counted
- * against the limits whatever happens to the follow-up. If the fork fails
- * after it exists, or the commit or the post then fails, the call answers
- * an unknown outcome, so the key
- * stays uncertain; the reservation and the fork, found again by its claim
- * id, are the partial state a retry with the same key resumes from,
- * posting the follow-up under the same request id and asking to recover
- * the turn. Only a failed fork releases the reservation.
- */
 export function createWebForkPort(
   backend: WebAgentBackend,
-  /** Commits the reservation the call's idempotency key holds. */
   keepReservation: KeepReservation,
-  /** Posts whose outcome was unknown, so a retry recovers the turn. */
   postOutcomes: WebPostOutcomes = UNRECORDED_POST_OUTCOMES,
 ): AgentForkPort<WebAgentActionHost> {
   return {

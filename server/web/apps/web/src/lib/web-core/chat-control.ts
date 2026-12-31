@@ -1,13 +1,3 @@
-// ---------------------------------------------------------------------------
-// Chat control shared by the web core's chat operations and the cloud agent
-// actions (CAN-6306): archiving a chat as `chat.archive_tab` does, and
-// stopping a chat's turns at another chat's agent's request.
-//
-// `core.chat.turn.cancel` serves only the user's Stop. An agent-originated
-// stop comes from a trusted server caller, never the wire, and Core records
-// it with the `agent` interrupt reason.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import type { Prisma } from '../../../generated/client';
 import { CoreApiError, getCoreFacade } from '@/lib/agentic-core/core-facade';
@@ -27,19 +17,12 @@ import {
   type OwnedChat,
 } from '@/lib/cloud/cloud-service';
 
-/** The lifecycle fields of a chat row that archiving it reads. */
 export interface ArchivableChatRow {
   readonly externalId: string;
   readonly taskChatExternalId: string | null;
   readonly archivedAt: Date | null;
 }
 
-/**
- * `chat.archive_tab`: a tab closes on its own, and a task's root archives
- * the task with its tabs. False when the chat was already archived. The
- * lifecycle services' refusals (a pending first message, a worktree's live
- * task) propagate to the caller.
- */
 export async function archiveChatTab(
   userId: number,
   row: ArchivableChatRow,
@@ -51,7 +34,6 @@ export async function archiveChatTab(
   return true;
 }
 
-/** {@link archiveChatTab} in the caller's transaction. */
 export async function archiveChatTabIn(
   tx: Prisma.TransactionClient,
   userId: number,
@@ -64,14 +46,8 @@ export async function archiveChatTabIn(
   return true;
 }
 
-/** Re-reads of the queue a cancel makes when the conversation moves on. */
 const QUEUE_CANCEL_PASSES = 3;
 
-/**
- * The chat's conversation kept moving while its queue was cancelled, so
- * queued turns may remain. Some may already be cancelled: the caller treats
- * it as an unknown outcome a retry of the same write finishes.
- */
 export class ChatQueueKeptMovingError extends Error {
   constructor(chatId: string) {
     super(`The queue of chat ${chatId} kept changing while it was cancelled.`);
@@ -79,23 +55,15 @@ export class ChatQueueKeptMovingError extends Error {
   }
 }
 
-/**
- * Cancels the turns queued in a conversation v2 chat, as
- * `core.chat.queue.entry.cancel` cancels one, and counts them. A turn that
- * started meanwhile is left to the interrupt; a conversation that moved is
- * read again, and one that keeps moving fails the cancel before anything is
- * interrupted. `commandId` keys each turn's cancel, so a retry of the same
- * write replays Core's receipt instead of failing.
- */
 async function cancelQueuedTurns(
   chat: OwnedChat,
   commandId: (turnId: string) => string,
 ): Promise<number> {
   let cancelled = 0;
   for (let pass = 0; pass < QUEUE_CANCEL_PASSES; pass += 1) {
-    // The read holds every unfinished turn, whatever its limit.
     const { snapshot } = await loadOwnedConversationSnapshot(chat, {
       limit: 1,
+      activity: false,
     });
     const queued = snapshot.turns.filter((turn) => turn.status === 'QUEUED');
     if (queued.length === 0) return cancelled;
@@ -130,12 +98,6 @@ async function cancelQueuedTurns(
   throw new ChatQueueKeptMovingError(chat.chatId);
 }
 
-/**
- * Interrupts the chat's running turn with the `agent` reason. A turn that
- * Core says another has superseded is followed only with `followSuperseded`:
- * an interrupt leaves queued input to run, while a cancel stops whatever
- * runs once the queue is gone.
- */
 async function interruptActiveTurn(
   chat: OwnedChat,
   followSuperseded: boolean,
@@ -155,11 +117,6 @@ async function interruptActiveTurn(
   return false;
 }
 
-/**
- * Stops a chat's work for another chat's agent: with `cancelQueued`, first
- * the turns queued in it (conversation v2; a v1 chat queues none), then its
- * running turn. `interrupted` is false when no turn was running.
- */
 export async function stopChatTurnsForAgent(
   chat: OwnedChat,
   options: {

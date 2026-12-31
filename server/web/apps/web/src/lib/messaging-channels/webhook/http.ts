@@ -1,20 +1,3 @@
-// ---------------------------------------------------------------------------
-// Route bodies for the personal webhook (CAN-9006).
-//
-// - `/api/v1/messaging/webhook/messages` and `/{messageId}`: the public send
-//   and status endpoints, authenticated only by a webhook token in
-//   `Authorization: Bearer`. A session or an API key is never accepted
-//   here, and a webhook token is accepted nowhere else.
-// - `/api/v1/settings/webhook-tokens` and `/{tokenId}`: list, create and
-//   revoke, for the signed-in person in Settings → Connections. Not found
-//   unless the webhook is offered to them; Revoke stays available when it
-//   isn't, so a person can always stop a token. An agent never calls these
-//   (agent-actions allowlist): a token is a secret shown once.
-//
-// No token, idempotency key, callback URL or message text reaches a log line
-// or an error body.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { accountWebhookTokenCreateInputSchema } from '@canopy/protocol/settings/account-webhook-tokens';
 import { getBearerToken } from '@/lib/api-keys';
@@ -38,11 +21,6 @@ import {
 
 const NO_STORE = { 'cache-control': 'private, no-store' } as const;
 
-/**
- * The send body's byte cap: the text cap at 12 bytes a character (JSON's
- * `\uXXXX` escapes for a surrogate pair, as Python sends by default), plus
- * the other fields.
- */
 const SEND_BODY_MAX_BYTES = WEBHOOK_MESSAGE_TEXT_MAX * 12 + 4_096;
 
 function respond(answer: WebhookApiResponse): Response {
@@ -52,10 +30,8 @@ function respond(answer: WebhookApiResponse): Response {
   });
 }
 
-/** `POST /api/v1/messaging/webhook/messages`. */
 export async function handleWebhookSend(request: Request): Promise<Response> {
   const bearer = getBearerToken(request);
-  // Only a value shaped like a webhook token gets its body read.
   if (bearer === null || !isWebhookTokenShape(bearer))
     return respond(INVALID_TOKEN);
   const workers = webhookIngressWorkers();
@@ -65,7 +41,6 @@ export async function handleWebhookSend(request: Request): Promise<Response> {
         bearer,
         idempotencyKey: request.headers.get('idempotency-key'),
         body: undefined,
-        // Read only once the token passed every check.
         readBody: async () => {
           const body = await parseJsonBody(request, {
             maxBytes: SEND_BODY_MAX_BYTES,
@@ -81,7 +56,6 @@ export async function handleWebhookSend(request: Request): Promise<Response> {
   );
 }
 
-/** `GET /api/v1/messaging/webhook/messages/{messageId}`. */
 export async function handleWebhookStatus(
   request: Request,
   messageId: string,
@@ -114,7 +88,6 @@ async function signedInWithWebhook(
   return { ok: true, userId: auth.user.id };
 }
 
-/** `account.webhook.tokens.read`. */
 export async function handleWebhookTokensRead(
   request: Request,
 ): Promise<Response> {
@@ -125,10 +98,6 @@ export async function handleWebhookTokensRead(
   });
 }
 
-/**
- * `account.webhook.tokens.create`. The answer carries the token's value
- * once; a refusal is a 200 result the dialog shows.
- */
 export async function handleWebhookTokenCreate(
   request: Request,
 ): Promise<Response> {
@@ -145,7 +114,6 @@ export async function handleWebhookTokenCreate(
   );
 }
 
-/** `account.webhook.tokens.revoke`: the caller's own active token. */
 export async function handleWebhookTokenRevoke(
   request: Request,
   tokenId: string,

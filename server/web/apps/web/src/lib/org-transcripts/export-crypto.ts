@@ -6,16 +6,6 @@ import {
   type EncryptionEnv,
 } from '@/lib/crypto/envelope-encryption';
 
-/**
- * Segmented AES-256-GCM for export objects. Each export has its own random
- * 256-bit data key, wrapped with the app's envelope encryption and bound to
- * the export's external ID. The stream is a magic-and-version header, then
- * segments of: final flag (1 byte), ciphertext length (4 bytes BE), nonce (12),
- * ciphertext, tag (16). Each segment's AAD binds version, export ID, index and
- * the final flag, which rejects reordered, truncated and cross-export
- * segments.
- */
-
 const MAGIC = Buffer.from('COTX', 'ascii');
 const VERSION = 1;
 const HEADER = Buffer.concat([MAGIC, Buffer.from([VERSION])]);
@@ -42,7 +32,6 @@ export interface WrappedExportKey {
   keyVersion: string;
 }
 
-/** A fresh data key for one export, wrapped for storage on its row. */
 export function createExportDataKey(
   exportId: string,
   env: EncryptionEnv = process.env,
@@ -70,7 +59,6 @@ export function unwrapExportDataKey(
   return key;
 }
 
-/** Encrypts a plaintext stream; `plaintextBytes` is the exact size that entered. */
 export class ExportSegmentEncryptor extends Transform {
   plaintextBytes = 0;
   private pending: Buffer[] = [];
@@ -93,7 +81,6 @@ export class ExportSegmentEncryptor extends Transform {
     this.plaintextBytes += chunk.length;
     this.pending.push(chunk);
     this.pendingBytes += chunk.length;
-    // Keep at least one byte back, so the last segment is always flagged final.
     while (this.pendingBytes > EXPORT_SEGMENT_BYTES) {
       const all = Buffer.concat(this.pending);
       this.emitSegment(all.subarray(0, EXPORT_SEGMENT_BYTES), false);
@@ -132,17 +119,7 @@ export class ExportSegmentEncryptor extends Transform {
   }
 }
 
-/**
- * Decrypts an export stream segment by segment. A failed tag, a reordered or
- * foreign segment, data after the final segment, or a stream that ends before
- * it all fail the stream.
- */
 export class ExportSegmentDecryptor extends Transform {
-  /**
-   * Unread input, oldest first. Storage reads are small (mostly 16 KiB), so
-   * a segment is joined once when all of it has arrived: re-copying the held
-   * bytes on every read was quadratic and hung web pods on a 193 MB export.
-   */
   private readonly pending: Buffer[] = [];
   private pendingBytes = 0;
   private headerRead = false;
@@ -218,7 +195,6 @@ export class ExportSegmentDecryptor extends Transform {
     }
   }
 
-  /** The first `bytes` held, left in place. The caller checks they are held. */
   private peekHeld(bytes: number): Buffer {
     const parts: Buffer[] = [];
     let held = 0;
@@ -231,7 +207,6 @@ export class ExportSegmentDecryptor extends Transform {
     return Buffer.concat(parts, bytes);
   }
 
-  /** Removes the first `bytes` held. The caller checks they are held. */
   private consumeHeld(bytes: number): Buffer {
     const parts: Buffer[] = [];
     let needed = bytes;

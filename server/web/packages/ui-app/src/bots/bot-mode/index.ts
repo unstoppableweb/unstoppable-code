@@ -1,6 +1,8 @@
 export * from './bot-mode-copy';
 export * from './BotModeChoices';
+export type { BotModeSettingLayout } from './BotModeSettingFrame';
 export * from './BotModeDialog';
+export * from './BotModeReadOnlySetting';
 export * from './BotModeDefaultSettings';
 export * from './BotModeIntroCard';
 export * from './BotModeNudgeCard';

@@ -58,11 +58,6 @@ const desktopSourceIdentitySchema = z.tuple([
   notificationSpaceProvenanceSchema.shape.workspaceId,
   notificationSpaceProvenanceSchema.shape.spaceId,
 ]);
-/** One personal space per user and originating producer space. The
- * producer id is a one-way derivation of the desktop's install id, so
- * identical local ids on different installs or accounts never share a key,
- * while every owner-scope telemetry replica of one space resolves to the
- * same key. */
 export function desktopSpaceIdentity(
   userId: number,
   producerId: string,
@@ -84,17 +79,6 @@ export async function lockNotificationSpace(
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(3615, ${spaceId})`;
 }
 
-/** Runs after telemetry's existing source/organization authorization. No
- * provenance is inferred from a replica id, a path, or collection order.
- *
- * Never fails the ingest on a provenance mismatch or identity collision:
- * notification provenance must not block telemetry. A database error still
- * aborts the ingest transaction, as any other write would. The common case (alias already current) is a single read. On a
- * miss, inserts use ON CONFLICT DO NOTHING, so a concurrent registration
- * cannot raise a unique violation. A replica whose producer changed (a
- * reinstalled desktop with a new install id) is re-pointed to its new space;
- * an identity collision is logged and left unregistered, so that replica
- * keeps default delivery. */
 export async function registerTelemetryNotificationSpace(
   tx: Prisma.TransactionClient,
   userId: number,
@@ -223,8 +207,6 @@ function visibleWorktree(
     },
   };
 }
-/** A personal space is readable by its owner when the owner's own producer
- * registered it, or through a telemetry replica the owner can still see. */
 function accessibleSpace(
   user: NotificationPrincipal,
 ): Prisma.NotificationSpaceWhereInput {
@@ -294,7 +276,6 @@ async function snapshot(
     revision: space.revision,
     override,
     effectiveLevel: override ?? 'all',
-    // compat: always true; mobile treats an absent field as false.
     writesEnabled: true,
     transitions: page.map(transitionDto),
     nextRevision: rows.length > 500 ? (page.at(-1)?.revision ?? null) : null,
@@ -305,8 +286,6 @@ export async function getSpaceNotificationPolicy(
   externalId: string,
   afterRevision = 0,
 ): Promise<SpaceNotificationSnapshot> {
-  // One snapshot of the preference and its transitions, without queueing
-  // behind delivery claims or saves on the space lock.
   return prisma.$transaction(
     async (tx) => {
       const id = await requireSpace(tx, user, externalId);
@@ -334,8 +313,6 @@ export async function listNotificationSpaces(
     nextCursor: rows.length > 100 ? (page.at(-1)?.id ?? null) : null,
   };
 }
-/** Registration binds an already-authorized telemetry replica. Web/mobile
- * cannot mint provenance or capability by presenting arbitrary local ids. */
 export async function registerNotificationSpace(
   user: NotificationPrincipal,
   worktreeExternalId: string,
@@ -360,20 +337,13 @@ export async function registerNotificationSpace(
     });
     if (!source)
       throw new SpaceNotificationError(404, 'Notification space not found');
-    // The uploading account is not part of the originating space. Replace
-    // its personal prefix, preserving the entire validated source tuple, so
-    // another uploader's replica and the viewer's own telemetry use one key.
     const stored = desktopSourceIdentitySchema.safeParse(
       parseJsonOrNull(source.notificationSpace.canonicalIdentity),
     );
-    // A stored identity this server can't read is unregistrable, and is
-    // reported like any other unknown space.
     if (!stored.success)
       throw new SpaceNotificationError(404, 'Notification space not found');
     const [, ...sourceIdentity] = stored.data;
     const identity = JSON.stringify([user.id, ...sourceIdentity]);
-    // Insert-if-absent then read, so concurrent registrations of the same
-    // viewer space cannot race into a unique violation.
     if (user.id !== worktree.createdByUserId) {
       await tx.notificationSpace.createMany({
         data: [
@@ -418,9 +388,6 @@ export async function registerNotificationSpace(
       ],
       skipDuplicates: true,
     });
-    // An existing alias may predate a re-pointed source (a reinstalled
-    // uploader). Follow the source, as telemetry registration does, so the
-    // choice shown here is the one delivery enforces for this worktree.
     await tx.notificationSpaceReplicaAlias.updateMany({
       where: {
         userId: user.id,
@@ -441,8 +408,6 @@ export async function setSpaceNotificationPreference(
   externalId: string,
   input: SetSpaceNotificationPreference,
 ): Promise<SpaceNotificationSnapshot> {
-  // All activity is what no override delivers, so it is stored as no
-  // override: every client saves it that way, and one meaning keeps one row.
   const override = input.override === 'all' ? null : input.override;
   return prisma.$transaction(async (tx) => {
     const id = await requireSpace(tx, user, externalId);
@@ -456,12 +421,6 @@ export async function setSpaceNotificationPreference(
         current,
       );
     if (current.override === override) return current;
-    // A live claim means a provider call may be in flight for this space;
-    // acknowledging a change now could let that send outlive the new choice.
-    // An expired claim is an uncertain, never-replayed handoff and no longer
-    // blocks saves.
-    // Only a change that forbids an in-flight class can be violated by it;
-    // loosening the choice never needs to wait.
     const newlyForbidden = spaceNotificationClassSchema.options.filter(
       (eventClass) =>
         allowsSpaceNotification(current.override, eventClass) &&
@@ -510,8 +469,6 @@ export async function setSpaceNotificationPreference(
         update: { level: override },
       });
     }
-    // clock_timestamp is evaluated after lock acquisition, unlike transaction
-    // now(), so waiting writers cannot appear to precede a completed handoff.
     const [clock] = await tx.$queryRaw<
       { effectiveAt: Date }[]
     >`SELECT clock_timestamp() AS "effectiveAt"`;
@@ -543,19 +500,9 @@ export async function setSpaceNotificationPreference(
   });
 }
 
-/** Bounds how many spaces one account's producers can register. */
 const MAX_SPACES_PER_USER = 10_000;
-/** Bounds the recent transitions returned per space. */
 const MAX_SYNC_TRANSITIONS_PER_SPACE = 100;
 
-/**
- * The authenticated desktop registers its own spaces and reads their saved
- * choices in one bounded call. Identity is the caller's account plus the
- * producer id (derived from its install id) and unscoped local ids, so the
- * request cannot reach another account's preference. Each space carries the
- * transitions effective within the sync window for ordering recent and
- * delayed occurrences.
- */
 export async function syncProducerNotificationSpaces(
   user: NotificationPrincipal,
   producerId: string,
@@ -587,7 +534,6 @@ export async function syncProducerNotificationSpaces(
   const result = (spaces: SpaceNotificationProducerSyncResult['spaces']) => ({
     serverTime: clock.now.toISOString(),
     transitionsSince: since.toISOString(),
-    // compat: always true; mobile treats an absent field as false.
     writesEnabled: true,
     spaces,
   });
@@ -599,11 +545,6 @@ export async function syncProducerNotificationSpaces(
   const known = new Set(existing.map((row) => row.canonicalKey));
   const missing = [...sources].filter(([key]) => !known.has(key));
   if (missing.length > 0) {
-    // Past the bound, register only what fits and keep answering for every
-    // space already known, so existing choices keep reaching the producer.
-    // Every space the account owns counts, however it was first created.
-    // The count and insert are not atomic; concurrent syncs can overshoot
-    // slightly, which keeps the bound approximate rather than unsafe.
     const registered = await prisma.notificationSpace.count({
       where: { userId: user.id },
     });
@@ -625,9 +566,6 @@ export async function syncProducerNotificationSpaces(
       skipDuplicates: true,
     });
   }
-  // A space first seen through a telemetry replica becomes readable by its
-  // producer without depending on that replica. The bound above already
-  // counts it, since every space the account owns counts.
   if (existing.some((row) => !row.producerRegistered)) {
     await prisma.notificationSpace.updateMany({
       where: {
@@ -639,9 +577,6 @@ export async function syncProducerNotificationSpaces(
       data: { producerRegistered: true },
     });
   }
-  // One snapshot for each space's preference and transitions: Prisma loads
-  // relations in separate queries, and a save landing between them could
-  // return a new override without the transition that ordered it.
   const rows = await prisma.$transaction(
     (tx) =>
       tx.notificationSpace.findMany({
@@ -667,8 +602,6 @@ export async function syncProducerNotificationSpaces(
       const source = sources.get(key);
       const row = byKey.get(key);
       if (!source || !row) return [];
-      // A collision leaves that one space unanswered (default delivery), as
-      // telemetry registration does; the rest of the sync still answers.
       if (row.canonicalIdentity !== source.identity) {
         logger.warn('Notification space identity collision; not answered', {
           userId: user.id,

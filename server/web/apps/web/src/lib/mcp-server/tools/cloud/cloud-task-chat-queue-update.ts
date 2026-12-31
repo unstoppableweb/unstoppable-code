@@ -746,8 +746,6 @@ async function run(
         ...(holdId === undefined ? {} : { holdId }),
       };
       try {
-        // The canonical argument hash binds edit text; keep receipt progress
-        // to the bounded replay envelope.
         await writeCloudWriteReceiptProgress(context, {
           toolName: TOOL_NAME,
           operationKey: input.idempotencyKey,

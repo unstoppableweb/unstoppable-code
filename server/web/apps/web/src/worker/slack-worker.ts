@@ -1,53 +1,3 @@
-/**
- * Slack bot worker (CAN-7618): one process hosting both Slack consumers.
- *
- * The dispatch consumer (CAN-7607, `lib/slack/dispatch.ts`) pulls the
- * dispatch subscription and sends each recorded mention to the sender's
- * linked computer. The reply consumer (CAN-7608, `lib/slack/reply.ts`) pulls
- * the reply subscription and posts the Orchestrator's answer, or one terminal
- * status, back in the thread. Each starts only when everything it needs is
- * configured (see `missingDispatchSettings` and `missingReplySettings`) and
- * the bot's link origin resolves; otherwise it logs
- * `slack_worker.dispatch_idle` or `slack_worker.reply_idle` and its jobs wait
- * in the subscription instead of being consumed and dropped. Both share one
- * session pool (`lib/slack/worker-composition.ts`).
- *
- * Delivery notes the consumers must honor (from the infrastructure
- * repository's `pubsub-slack.tf`): delivery is at-least-once, so both consumers
- * must be idempotent. The dispatch subscription dead-letters after 5 delivery
- * attempts. The reply consumer polls by nacking: the subscription backs off
- * 10, 20, 40 and 80 s, then 90 s, against a 100-attempt maximum (about 145
- * minutes) that Pub/Sub enforces only best-effort. Its 2-hour clock from the
- * send normally ends a row first; `deliveryAttempt` 95 is the backstop when
- * the counter runs ahead. With no `deliveryAttempt` the clock is the only
- * bound.
- *
- * The probe uses `Subscription#exists()`, which needs
- * `pubsub.subscriptions.get` (infrastructure grants `roles/pubsub.viewer` on
- * both worker subscriptions for it). The consumers must not gate message
- * handling on that probe succeeding, and they don't. A stream error is
- * logged and that role's subscriber restarts on the next probe interval;
- * only one subscriber per role exists at a time.
- *
- * Work tracking (slack work tracking): a tracked reply row parks between
- * updates with its job acked, so the reply consumer also runs the tracking
- * waker (`lib/slack/tracking-waker.ts`), which republishes due rows. It
- * starts only when the reply publisher is configured
- * (`SLACK_REPLY_PUBSUB_TOPIC`); otherwise it logs
- * `slack_worker.tracking_waker_idle` and no row starts tracking.
- *
- * Shutdown: stopping fires the abort signal, so a handler waiting on another
- * copy's claim nacks at once and in-flight work releases its claim and
- * nacks. The drain waits for both subscribers' handlers; cleanup then closes
- * the worker's sessions and waits for their lease releases before
- * disconnecting the database.
- *
- * Never-exit rule: the web release deploys with `helm --atomic`, so a worker
- * that exits at boot rolls back the whole release. No configuration,
- * credential, database or Pub/Sub state makes this worker throw or exit;
- * every failure (a failed secret or database URL preparation included) is
- * logged and the process idles until a shutdown signal.
- */
 import { safeErrorMeta } from '@canopy/backend-logging';
 import {
   Duration,
@@ -92,7 +42,6 @@ import {
 } from './shutdown';
 
 type Env = Record<string, string | undefined>;
-// `channel_*`: the channel-table consumers (CAN-9005, `channel-consumers.ts`).
 type Role = 'dispatch' | 'reply' | 'channel_dispatch' | 'channel_reply';
 type NotReadyOutcome = 'missing' | 'failed';
 
@@ -102,7 +51,6 @@ const REQUIRED_SETTINGS = [
   'SLACK_REPLY_PUBSUB_SUBSCRIPTION',
 ] as const;
 
-/** What the dispatch consumer needs to start (CAN-7607). */
 const DISPATCH_REQUIRED_SETTINGS = [
   'GOOGLE_CLOUD_PROJECT',
   'SLACK_DISPATCH_PUBSUB_SUBSCRIPTION',
@@ -112,14 +60,12 @@ const DISPATCH_REQUIRED_SETTINGS = [
   'DEVICE_RELAY_URL',
 ] as const;
 
-/** Names (never values) of the dispatch consumer's missing settings. */
 export function missingDispatchSettings(env: Env): string[] {
   return DISPATCH_REQUIRED_SETTINGS.filter(
     (name) => (env[name]?.trim() ?? '') === '',
   );
 }
 
-/** What the reply consumer needs to start (CAN-7608). */
 const REPLY_REQUIRED_SETTINGS = [
   'GOOGLE_CLOUD_PROJECT',
   'SLACK_REPLY_PUBSUB_SUBSCRIPTION',
@@ -128,25 +74,16 @@ const REPLY_REQUIRED_SETTINGS = [
   'DEVICE_RELAY_URL',
 ] as const;
 
-/** Names (never values) of the reply consumer's missing settings. */
 export function missingReplySettings(env: Env): string[] {
   return REPLY_REQUIRED_SETTINGS.filter(
     (name) => (env[name]?.trim() ?? '') === '',
   );
 }
 
-/** Dispatch handlers at once; each holds a DB connection and a lease slot. */
 const DISPATCH_MAX_MESSAGES = 4;
-/** A full claim wait plus the work timeout, with margin. */
 const DISPATCH_MAX_EXTENSION_MS = 180_000;
-/**
- * Reply handlers at once. A handler holds no DB connection across its wait,
- * and waits on one computer share one pooled session.
- */
 const REPLY_MAX_MESSAGES = 8;
-/** The reply work timeout (90 s) plus the claim lease, with margin. */
 const REPLY_MAX_EXTENSION_MS = 240_000;
-/** How long the first message waits for the flag client to warm up. */
 const LAUNCH_DARKLY_READY_TIMEOUT_MS = 5_000;
 
 function adaptMessage(
@@ -158,15 +95,10 @@ function adaptMessage(
     id: message.id,
     data: message.data,
     attributes: message.attributes,
-    // The client reports 0 without a dead-letter policy; leave it unset so
-    // the subscriber's default of 1 applies.
     ...(message.deliveryAttempt > 0
       ? { deliveryAttempt: message.deliveryAttempt }
       : {}),
     ack: () => {
-      // A rejected ack must never become an unhandled rejection, which
-      // `installWorkerProcessHandlers` treats as fatal. The message then
-      // redelivers and finds its row completed.
       void message.ackWithResponse().catch(() => {
         logger.error(`slack_worker.${role}_ack_failed`, {
           messageId: message.id,
@@ -197,7 +129,6 @@ function adaptSubscription(
   };
 }
 
-/** The dispatch subscription's consumer over `handleSlackDispatchJob`. */
 class SlackDispatchSubscriber extends AsyncSubscriber<SlackDispatchJob | null> {
   protected readonly subscriptionName: string;
   protected readonly enabled = true;
@@ -233,12 +164,10 @@ class SlackDispatchSubscriber extends AsyncSubscriber<SlackDispatchJob | null> {
     );
   }
 
-  /** Every message reaches `handle`, which acks a malformed one. */
   protected acceptsMessage(): boolean {
     return true;
   }
 
-  /** Never throws: a malformed job decodes to `null`, never a nack. */
   protected decode(message: IncomingMessage): SlackDispatchJob | null {
     return parseSlackDispatchJob(
       message.data.toString('utf8'),
@@ -258,13 +187,11 @@ class SlackDispatchSubscriber extends AsyncSubscriber<SlackDispatchJob | null> {
   }
 }
 
-/** A reply job with Pub/Sub's own counter, unset when it gave none. */
 interface SlackReplyDelivery {
   readonly job: SlackReplyJob | null;
   readonly deliveryAttempt: number | undefined;
 }
 
-/** The reply subscription's consumer over `handleSlackReplyJob`. */
 class SlackReplySubscriber extends AsyncSubscriber<SlackReplyDelivery> {
   protected readonly subscriptionName: string;
   protected readonly enabled = true;
@@ -300,15 +227,10 @@ class SlackReplySubscriber extends AsyncSubscriber<SlackReplyDelivery> {
     );
   }
 
-  /** Every message reaches `handle`, which acks a malformed one. */
   protected acceptsMessage(): boolean {
     return true;
   }
 
-  /**
-   * Never throws: a malformed job decodes to `null`. The subscriber's
-   * context defaults a missing attempt to 1, so the raw value is kept here.
-   */
   protected decode(message: IncomingMessage): SlackReplyDelivery {
     return {
       job: parseSlackReplyJob(message.data.toString('utf8')),
@@ -328,7 +250,6 @@ class SlackReplySubscriber extends AsyncSubscriber<SlackReplyDelivery> {
   }
 }
 
-/** The lifecycle both roles' subscribers share. */
 interface ConsumerSubscriber {
   start(signal: AbortSignal): Promise<void>;
   stop(): Promise<void>;
@@ -357,9 +278,7 @@ export interface SlackWorkerConfig {
   projectId: string;
   dispatchSubscription: string;
   replySubscription: string;
-  /** Names (never values) of the required settings that are empty. */
   missing: string[];
-  /** Informational: the publishers' topics, never required by this worker. */
   topicsPresent: { dispatch: boolean; reply: boolean };
 }
 
@@ -377,7 +296,6 @@ export function readSlackWorkerConfig(env: Env): SlackWorkerConfig {
   };
 }
 
-/** The slice of `PubSub` this bootstrap uses; `PubSub` satisfies it. */
 export interface SlackPubSubClient {
   subscription(name: string): { exists(): Promise<[boolean]> };
   close(): Promise<void>;
@@ -386,7 +304,6 @@ export interface SlackPubSubClient {
 type SlackWorkerLogger = Pick<WebLogger, 'info' | 'warn' | 'error'>;
 
 export interface SlackWorkerDeps {
-  /** The process environment; `prepareEnv` may add secret-file values to it. */
   env?: NodeJS.ProcessEnv;
   createPubSub?: (
     projectId: string,
@@ -405,12 +322,6 @@ class SlackProbeTimeoutError extends Error {
   }
 }
 
-/**
- * Runs `probe` bounded by `timeoutMs`. The installed client exposes no timeout
- * option on `exists()`, so this races a timer. The abandoned call keeps its
- * rejection handler, so a late failure never becomes an unhandled rejection
- * (which `installWorkerProcessHandlers` treats as fatal).
- */
 function existsWithTimeout(
   probe: () => Promise<[boolean]>,
   timeoutMs: number,
@@ -463,24 +374,11 @@ const HEARTBEAT_INTERVAL_MS = 30_000;
 const DEFAULT_PROBE_INTERVAL_MS = 60_000;
 const DEFAULT_PROBE_TIMEOUT_MS = 10_000;
 
-/**
- * Creates the client and resolves its credentials before any RPC.
- *
- * Load-bearing for the never-exit rule: the generated Pub/Sub client calls
- * `this.initialize().catch(err => { throw err; })` on every RPC, so a
- * credential failure inside the first `exists()` surfaces as an unhandled
- * rejection, which `installWorkerProcessHandlers` treats as fatal. Resolving
- * the credentials here, in a promise this worker handles, means the RPC stub
- * is only built once authentication already works. `getClient()` does not
- * cache a failure, so the next probe tick retries with a fresh client.
- */
 async function createAuthenticatedPubSub(projectId: string): Promise<PubSub> {
   const pubsub = new PubSub({ projectId });
   try {
     await pubsub.auth.getClient();
   } catch (error) {
-    // No RPC client exists yet, so this close only releases the instance; its
-    // outcome cannot change the reported credential failure.
     await pubsub.close().catch(() => undefined);
     throw error;
   }
@@ -506,24 +404,18 @@ export async function runSlackWorker(
   let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
   let probeTimer: ReturnType<typeof setInterval> | undefined;
   let stopped = false;
-  // The worker's shared session pool, once either consumer is wired.
   let sessions: SlackWorkerSessions | undefined;
-  // One loop per consumer role: its own Pub/Sub client and at most one
-  // subscriber at a time.
   const loops: ConsumerLoop[] = [];
   let launchDarklyLoaded = false;
   let pubsub: SlackPubSubClient | undefined;
   let pendingPubSub: Promise<SlackPubSubClient> | undefined;
   const states: SubscriptionState[] = [];
   let dispatchConsumer: SlackDispatchConsumer | undefined;
-  // The work-tracking waker, when the reply publisher is configured.
   let trackingWaker:
     | import('@/lib/slack/tracking-waker').SlackTrackingWaker
     | undefined;
   let closeReplyPublisher: (() => Promise<void>) | undefined;
-  // The channel-table sweeper, while the channel consumers run (CAN-9005).
   let channelSweep: ChannelSweep | undefined;
-  // Re-read after `prepareEnv`, which may load settings from secret files.
   let config: SlackWorkerConfig = readSlackWorkerConfig(env);
 
   const shutdown = createWorkerShutdown({
@@ -531,8 +423,6 @@ export async function runSlackWorker(
     eventPrefix: 'slack_worker.shutdown',
     drainMs: readDurationMs(env, 'SLACK_WORKER_SHUTDOWN_DRAIN_MS', 30_000),
     cleanupMs: readDurationMs(env, 'SLACK_WORKER_SHUTDOWN_CLEANUP_MS', 5_000),
-    // Synchronous. The abort signal fires right after, so dispatch waiters
-    // nack at once and in-flight work releases its claim and nacks.
     stopAccepting: () => {
       stopped = true;
       if (heartbeatTimer) clearInterval(heartbeatTimer);
@@ -541,8 +431,6 @@ export async function runSlackWorker(
       trackingWaker?.stop();
       channelSweep?.stop();
     },
-    // In-flight probes are already bounded by `probeTimeoutMs`; the
-    // subscriber's stop waits for its handlers, bounded by the drain budget.
     drain: () => [
       ...states.flatMap((state) => (state.inFlight ? [state.inFlight] : [])),
       ...loops.flatMap((loop) => loop.drain()),
@@ -559,14 +447,11 @@ export async function runSlackWorker(
     }),
     cleanup: {
       pubsub: async () => {
-        // A creation still pending past the drain resolves with no RPC client
-        // attached, so it holds nothing open.
         const clients = [pubsub, ...loops.map((loop) => loop.client())].flatMap(
           (client) => (client ? [client] : []),
         );
         const closing = clients.map((client) => client.close());
         if (dispatchConsumer) closing.push(dispatchConsumer.closePublisher());
-        // Safe to call twice.
         if (closeReplyPublisher) closing.push(closeReplyPublisher());
         for (const result of await Promise.allSettled(closing)) {
           if (result.status === 'rejected') {
@@ -577,7 +462,6 @@ export async function runSlackWorker(
           }
         }
       },
-      // In sequence: releasing a session's lease is a database write.
       database: async () => {
         if (!sessions) return;
         await sessions.closeSessions();
@@ -619,8 +503,6 @@ export async function runSlackWorker(
       }
       return;
     }
-    // Error on the first occurrence and on every change, warn on repeats, so
-    // a long-lived misconfiguration stays visible without paging every minute.
     const level = state.lastOutcome === outcome ? 'warn' : 'error';
     state.lastOutcome = outcome;
     const meta = {
@@ -639,9 +521,6 @@ export async function runSlackWorker(
     }
   };
 
-  // One client shared by both probes, created lazily. A factory failure (for
-  // example bad credentials) is a failed probe for each caller and is retried
-  // on the next tick with a fresh attempt.
   const getPubSub = (): Promise<SlackPubSubClient> => {
     if (pubsub) return Promise.resolve(pubsub);
     pendingPubSub ??= Promise.resolve()
@@ -664,7 +543,6 @@ export async function runSlackWorker(
     let outcome: 'ready' | NotReadyOutcome;
     let failure: unknown;
     try {
-      // The timeout bounds client creation and the RPC together.
       const exists = await existsWithTimeout(
         async () => (await getPubSub()).subscription(state.name).exists(),
         probeTimeoutMs,
@@ -680,7 +558,6 @@ export async function runSlackWorker(
   const tick = (): void => {
     if (stopped) return;
     for (const state of states) {
-      // Probes run independently; skip one that is ready or still in flight.
       if (state.ready || state.inFlight) continue;
       state.inFlight = probe(state)
         .catch((error: unknown) => {
@@ -696,11 +573,6 @@ export async function runSlackWorker(
     }
   };
 
-  /**
-   * One role's subscriber lifecycle: start, restart after a stream error on
-   * the probe interval, and stop. Log event names stay per role
-   * (`dispatch_*`, `reply_*`).
-   */
   const createConsumerLoop = (
     role: Role,
     subscriptionName: string,
@@ -716,7 +588,6 @@ export async function runSlackWorker(
     const startSubscriber = async (): Promise<void> => {
       if (stopped || subscriber || starting) return;
       starting = (async () => {
-        // The previous subscriber finishes stopping first: one at a time.
         if (stopping) await stopping;
         if (stopped) return;
         let active: PubSub;
@@ -774,7 +645,6 @@ export async function runSlackWorker(
       role,
       start: async () => {
         if (stopped) return;
-        // Ref'd like the heartbeat; restarts a subscriber after a stream error.
         timer = setInterval(() => {
           void startSubscriber();
         }, probeIntervalMs);
@@ -793,7 +663,6 @@ export async function runSlackWorker(
     };
   };
 
-  /** Loads the shared wiring once, for whichever consumers can start. */
   const loadSessions = async (): Promise<SlackWorkerSessions | undefined> => {
     if (sessions) return sessions;
     try {
@@ -806,7 +675,6 @@ export async function runSlackWorker(
     return sessions;
   };
 
-  /** The work-tracking waker, or undefined when it can't publish. */
   const loadTrackingWaker = async (): Promise<
     import('@/lib/slack/tracking-waker').SlackTrackingWaker | undefined
   > => {
@@ -846,7 +714,6 @@ export async function runSlackWorker(
   const startConsumers = async (): Promise<void> => {
     const pending: ConsumerLoop[] = [];
 
-    // The dispatch consumer (CAN-7607).
     const dispatchMissing = missingDispatchSettings(env);
     let dispatchComposition:
       | typeof import('@/lib/slack/dispatch-composition')
@@ -899,7 +766,6 @@ export async function runSlackWorker(
       );
     }
 
-    // The reply consumer (CAN-7608).
     const replyMissing = missingReplySettings(env);
     let replyComposition:
       | typeof import('@/lib/slack/reply-composition')
@@ -933,9 +799,6 @@ export async function runSlackWorker(
         });
       }
     } else {
-      // Work tracking needs the waker, and the waker needs the reply
-      // publisher (`SLACK_REPLY_PUBSUB_TOPIC` isn't a reply requirement):
-      // without it, rows keep the one-result path.
       const waker = await loadTrackingWaker();
       const active = replyComposition.createSlackReplyConsumer(
         replyCopy,
@@ -962,8 +825,6 @@ export async function runSlackWorker(
       );
     }
 
-    // The channel-table consumers (CAN-9005): Telegram, on their own
-    // subscriptions. Slack's consumers above don't depend on them.
     const channels = await loadChannelConsumers(
       env,
       logger,
@@ -1016,8 +877,6 @@ export async function runSlackWorker(
     }
 
     if (pending.length === 0) return;
-    // Flags are evaluated on every job; don't judge the first ones against
-    // defaults while the client warms up. Once, before either consumer.
     try {
       const { readyLaunchDarklyServerClient } =
         await import('@/lib/feature-flags/server');
@@ -1036,12 +895,8 @@ export async function runSlackWorker(
   };
 
   try {
-    // Liveness first, before any step that can fail.
     await writeHeartbeat();
     if (shutdown.signal.aborted) return;
-    // Deliberately ref'd (unlike the digest and cloud run supervisor workers,
-    // whose subscribers hold the loop open): while idle this timer is the only
-    // handle keeping the process alive, and signal listeners do not.
     heartbeatTimer = setInterval(() => {
       void writeHeartbeat();
     }, HEARTBEAT_INTERVAL_MS);
@@ -1049,8 +904,6 @@ export async function runSlackWorker(
     try {
       await prepareEnv(env);
     } catch (error) {
-      // Not fatal, by the never-exit rule: a secret or URL failure is logged.
-      // Without a database URL neither consumer starts.
       logger.error('slack_worker.database_url_failed', safeErrorMeta(error));
     }
     if (shutdown.signal.aborted) return;
@@ -1080,8 +933,6 @@ export async function runSlackWorker(
           inFlight: undefined,
         },
       );
-      // Ref'd for the same reason as the heartbeat; cleared once both are
-      // ready or at shutdown.
       probeTimer = setInterval(tick, probeIntervalMs);
       tick();
     }
@@ -1094,7 +945,6 @@ export async function runSlackWorker(
         });
     });
   } catch (error) {
-    // Reachable only through a programming error, given the never-exit rule.
     await shutdown.run(error);
     throw error;
   } finally {

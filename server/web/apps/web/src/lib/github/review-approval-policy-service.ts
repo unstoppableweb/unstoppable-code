@@ -1,23 +1,3 @@
-// ---------------------------------------------------------------------------
-// Code review approval policy service: one implementation for both owners (an
-// organization and a person), behind the `canopy-github-app-reviews` flag.
-// The three policy routes call it. The review publisher reads the effective
-// policy from `review-approval-policy-store.ts`, which this service shares, so
-// it never loads the repository picker or the account graph.
-//
-// Authorization branches only on the owner:
-// - organization: any member reads; owners and admins
-//   (`canEditOrgEnforcedSettings`) update and list repositories. A non-member
-//   gets the same refusal as an unknown organization, and a Personal
-//   organization is refused as unknown too.
-// - personal: the caller is the owner. Repositories come only from the
-//   caller's usable installation target on their own GitHub account.
-//
-// A stored policy is bound to the GitHub account it was set for
-// (`boundGitHubAccount`); a mismatch reads as the default policy, so a
-// reconnect to another installation or account never carries approvals over.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   DEFAULT_REVIEW_APPROVAL_POLICY,
@@ -57,10 +37,8 @@ export {
   loadPersonalReviewConnection,
 } from './review-approval-policy-store';
 
-/** The signed-in caller, as the session resolves them. */
 export type ReviewApprovalPolicyActor = BrowserFeatureFlagUser & { id: number };
 
-/** Client-visible refusals (docs/ux-writing.md). */
 export const REVIEW_APPROVAL_POLICY_ERROR_COPY = {
   unavailable: "Code review approvals aren't available for this account.",
   notConnected: 'Connect GitHub first.',
@@ -94,22 +72,14 @@ function withDeps(
   return { ...PRODUCTION_DEPS, ...deps };
 }
 
-/** Repository lookups in flight at once when validating new ids. */
 const REPOSITORY_LOOKUP_CONCURRENCY = 5;
 
-/** Where a policy row lives, and what the owner's GitHub side looks like now. */
 interface ResolvedPolicyOwner {
   kind: 'organization' | 'personal';
   where: { organizationId: number } | { userId: number };
-  /**
-   * The current GitHub account the policy binds to (org installation id or
-   * the person's GitHub account id), or `null` when not connected.
-   */
   bound: string | null;
   scopeLabel: string | null;
-  /** The installation repositories come from; `null` when there is none. */
   installationId: number | null;
-  /** Personal scope: the GitHub account repositories must belong to. */
   personalAccountId: string | null;
   canUpdate: boolean;
 }
@@ -193,7 +163,6 @@ function invalidRepository(): TeamServiceError {
   );
 }
 
-/** Read the owner's policy. Flag off reads as unavailable with the default. */
 export async function readReviewApprovalPolicy(
   actor: ReviewApprovalPolicyActor,
   owner: ReviewApprovalOwner,
@@ -216,7 +185,6 @@ export async function readReviewApprovalPolicy(
   };
 }
 
-/** Owner resolution for a write: flag, authorization, then a connection. */
 async function resolveWritableOwner(
   actor: ReviewApprovalPolicyActor,
   owner: ReviewApprovalOwner,
@@ -253,8 +221,6 @@ async function resolveNewRepositories(
         try {
           return await deps.getInstallationRepository(installationId, numeric);
         } catch (error) {
-          // A 404 is answered as null by the lookup; other failures (an
-          // outage, a rate limit) are not the caller's repository's fault.
           throw mapGitHubError(error);
         }
       }),
@@ -275,11 +241,6 @@ async function resolveNewRepositories(
   return found;
 }
 
-/**
- * Save the whole policy. Ids already stored (for the same bound account) keep
- * their stored names without a lookup; every other id must resolve through
- * the owner's installation (for a person, on their own GitHub account).
- */
 export async function updateReviewApprovalPolicy(
   actor: ReviewApprovalPolicyActor,
   input: ReviewApprovalPolicyUpdateInput,
@@ -318,8 +279,6 @@ export async function updateReviewApprovalPolicy(
     id,
     fullName,
   }));
-  // An upsert on the owner's unique column, so two first saves cannot
-  // create two rows.
   const saved = await prisma.gitHubReviewApprovalPolicy.upsert({
     where: resolved.where,
     create: { ...resolved.where, ...data, repositories: storedRepositories },
@@ -333,7 +292,6 @@ export async function updateReviewApprovalPolicy(
   };
 }
 
-/** One repository picker page over the owner's installation. */
 export async function listReviewApprovalRepositories(
   actor: ReviewApprovalPolicyActor,
   owner: ReviewApprovalOwner,
@@ -343,11 +301,7 @@ export async function listReviewApprovalRepositories(
   const resolvedDeps = withDeps(deps);
   const resolved = await resolveWritableOwner(actor, owner, resolvedDeps);
   if (resolved.installationId === null) {
-    // Personal scope with an ACTIVE connection but no installation on the
-    // person's own account: nothing to pick, and saving still works.
     return { repositories: [], repositorySelection: null, nextCursor: null };
   }
-  // A person's installation is on their own GitHub account, so it lists
-  // only their repositories.
   return resolvedDeps.listPickerPage(resolved.installationId, page);
 }

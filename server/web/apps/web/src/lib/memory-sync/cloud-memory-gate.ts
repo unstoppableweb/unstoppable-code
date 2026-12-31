@@ -27,7 +27,6 @@ const SWITCHES = {
   delivery: SERVER_ONLY_FEATURE_FLAGS.cloudAgentMemoryDelivery.key,
 };
 
-/** No cached verdict: caller supplies fresh, server-owned admission for every use. */
 export async function resolveCloudMemoryGate(
   operation: CloudMemorySwitch,
   admission: CloudMemoryAdmission,
@@ -41,8 +40,6 @@ export async function resolveCloudMemoryGate(
     });
     if (user === null || user.isAnonymous || user.status !== 'ACTIVE')
       return { kind: 'none', reason: 'identity' };
-    // Existing per-account LD targeting is the allowlist. Rules may qualify
-    // normal and code independently, including both engines in either kind.
     const accountContext = await buildBrowserUserFeatureFlagContext(user);
     if (
       !('kind' in accountContext) ||
@@ -64,7 +61,6 @@ export async function resolveCloudMemoryGate(
   }
 }
 
-/** Availability and execution share the same uncached, fail-closed policy. */
 export async function cloudMemoryOperationAvailable(
   session: WebCoreSession,
   operation: CloudMemorySwitch,
@@ -88,14 +84,6 @@ export async function cloudMemoryOperationAvailable(
   }
 }
 
-/**
- * CAN-5640's required active-session hook: on every flag/consent change,
- * turn, restore, retry and child creation, fence generation before removing
- * provider/bridge context, memory files, snapshots and cached delivery copies.
- * Always replace the old delivery, including when only some scopes changed.
- * Withdrawal must cover all sibling sessions. Failure leaves the fence held;
- * only a newly qualified, clean generation may be resumed by the host.
- */
 export async function reconcileCloudMemoryDelivery(input: {
   admission: CloudMemoryAdmission;
   fenceGeneration: () => Promise<void>;

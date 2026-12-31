@@ -9,18 +9,13 @@ const LEGAL_LINKS = [
   { href: LEGAL_ROUTES.privacy, label: 'Privacy Policy' },
 ] as const;
 
-/**
- * Shared site footer used by the landing and the legal pages. The copyright
- * always credits {@link COPYRIGHT_HOLDER} (the operating company) rather than
- * the per-brand `author`, so whitelabel brands still attribute ownership to the
- * company that runs the service.
- */
 export function SiteFooter(): JSX.Element {
   return (
     <Surface variant="section" boundary="top">
       <footer className="">
         <div className="mx-auto flex w-full max-w-6xl flex-col items-center gap-3 px-4 py-6 text-s fg-secondary sm:flex-row sm:justify-between sm:px-6 lg:px-8">
           <p suppressHydrationWarning>
+            {/* eslint-disable-next-line react-hooks/purity -- suppressHydrationWarning covers a new year */}
             © {new Date().getFullYear()} {COPYRIGHT_HOLDER}. All rights
             reserved.
           </p>

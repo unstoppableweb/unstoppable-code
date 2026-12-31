@@ -1,11 +1,3 @@
-// ---------------------------------------------------------------------------
-// Billing admin REST — account lookup (CAN-1029).
-//
-// GET /api/admin/billing/accounts?query=<email|externalId>
-// Resolves the billing account (plan, subscriptions, overrides, payment method,
-// wallet balance) for the owning user/organization.
-// ---------------------------------------------------------------------------
-
 import { adminRoute } from '@/lib/observability/api-route';
 import { lookupAccount } from '@/lib/billing/admin/account-service';
 import {

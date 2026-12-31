@@ -25,7 +25,6 @@ import {
   type SessionSelectionFilters,
 } from './session-selection';
 
-/** One matched session with its grouping key and estimate bytes. */
 export interface SessionRow {
   key: SessionKey;
   summary: OrgTranscriptSessionSummary;
@@ -85,15 +84,6 @@ interface SessionPagePosition {
   canonicalId: number;
 }
 
-/**
- * Matched sessions newest first, keyset-paged on `(last activity, canonical id)`.
- *
- * With filters, one statement selects the page's keys from narrow index
- * tuples first (`r`, `k`, `page`) and only then hydrates those sessions
- * (`q`, `g`, `m`), so hydration costs one page and page N costs what page 1
- * does (docs/organization-transcripts.md#performance). One statement keeps
- * both halves on one snapshot.
- */
 export async function queryMatchedSessions(
   orgId: number,
   selection: MatchedSessionsSelection,
@@ -116,7 +106,6 @@ export async function queryMatchedSessions(
   return rows.map(toSessionRow);
 }
 
-/** The output columns over CTE `m` (with latest columns), joined to the member. */
 function sessionRowSelectSql(orgId: number): Prisma.Sql {
   return Prisma.sql`
     SELECT m.worktree_id, m.client_chat_id, m.canonical_id, m.session_id::text AS session_id,
@@ -133,14 +122,6 @@ function sessionRowSelectSql(orgId: number): Prisma.Sql {
     LEFT JOIN users u ON u.id = m.member_user_id`;
 }
 
-/**
- * The filtered list: `r` (sessions with a qualifying turn in range), `k`
- * (each one's whole-session sort key up to `asOf`), `page` (filters and
- * cursor applied, `limit` keys), then the shared hydration over `page`.
- * `r` and `k` read one owner arm at a time, so each arm is an index-only
- * scan of its partial index; a turn matches only one arm, so `UNION ALL`
- * aggregates a session that mixes owner types as one.
- */
 async function queryFilteredSessionsPage(
   orgId: number,
   filters: SessionSelectionFilters,
@@ -204,7 +185,6 @@ async function queryFilteredSessionsPage(
   return rows.map(toSessionRow);
 }
 
-/** Summaries for specific sessions, keyed by `worktreeId:clientChatId`. */
 export async function querySessionsByKey(
   orgId: number,
   keys: readonly SessionKey[],
@@ -255,9 +235,7 @@ function decodeCursor(raw: string) {
         },
       };
     }
-  } catch {
-    // Fall through to the typed refusal.
-  }
+  } catch {}
   throw new OrgTranscriptError('invalid', 'Invalid cursor');
 }
 
@@ -268,10 +246,6 @@ export interface ListSessionsInput {
   includeFilterOptions?: boolean;
 }
 
-/**
- * The Sessions list. The first page fixes a snapshot time that the cursor
- * carries, so a session gaining a turn can't move between pages.
- */
 export async function listOrgTranscriptSessions(
   access: OrgTranscriptAccess,
   input: ListSessionsInput,
@@ -284,7 +258,6 @@ export async function listOrgTranscriptSessions(
   const position =
     input.cursor === undefined ? null : decodeCursor(input.cursor);
   const asOf = position?.asOf ?? now;
-  // The options don't depend on the page, so they load alongside it.
   const [rows, filterOptions] = await Promise.all([
     queryMatchedSessions(
       access.orgId,
@@ -313,7 +286,6 @@ export async function listOrgTranscriptSessions(
   };
 }
 
-/** Members, projects and models present in the scope over the last 366 days. */
 export async function loadFilterOptions(
   orgId: number,
   now: Date,
@@ -321,8 +293,6 @@ export async function loadFilterOptions(
   const since = new Date(
     now.getTime() - ORG_TRANSCRIPT_MAX_RANGE_DAYS * 24 * 60 * 60 * 1000,
   );
-  // Each scan reads only columns of the per-owner range indexes, one owner
-  // arm at a time, with the DISTINCT outside the union.
   const inWindow = Prisma.sql`AND t.completed_at >= ${since}`;
   const turnColumn = (column: string, where: Prisma.Sql = Prisma.empty) =>
     Prisma.sql`SELECT DISTINCT s.value FROM (
@@ -343,9 +313,6 @@ export async function loadFilterOptions(
       FROM users u
       WHERE u.id IN (${turnColumn('created_by_user_id')})
       ORDER BY name ASC NULLS LAST`,
-    // One option per project name, not per workspace row: each member keeps
-    // their own row for a shared project. The project filter matches by name,
-    // so any row of the group stands for it; the oldest in-window row is chosen.
     prisma.$queryRaw<{ id: string; name: string }[]>`
       SELECT DISTINCT ON (ws.name) ws.external_id::text AS id, ws.name
       FROM workspaces ws
@@ -377,7 +344,6 @@ export interface SelectionEstimate {
   summaryBytes: number;
 }
 
-/** Counts sessions and bytes (bodies plus the selected extras) by the shared rule. */
 export async function estimateSelection(
   orgId: number,
   filters: SessionSelectionFilters,
@@ -419,11 +385,6 @@ async function sumBytes(query: Prisma.Sql): Promise<number> {
   return Number(row?.bytes ?? 0);
 }
 
-/**
- * Plans an export attaches, given CTE `m` of its sessions: in the owner scope,
- * with a body, created by `asOf`, in a worktree with an exported session, and
- * either chat-less or matching an exported session.
- */
 export function exportedPlanSql(orgId: number, asOf: Date): Prisma.Sql {
   return Prisma.sql`${ownerScopeSql(orgId, 'p')}
     AND p.encrypted_body IS NOT NULL
@@ -435,7 +396,6 @@ export function exportedPlanSql(orgId: number, asOf: Date): Prisma.Sql {
     )`;
 }
 
-/** Worktree summaries an export attaches, given CTE `m` and `w` joined on the summary. */
 export function exportedSummarySql(orgId: number, asOf: Date): Prisma.Sql {
   return Prisma.sql`${ownerScopeSql(orgId, 'w')}
     AND s.generated_at <= ${asOf}

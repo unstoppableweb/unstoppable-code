@@ -1,7 +1,3 @@
-// Image file signatures (CAN-7960). Without Vision moderation, or off GCS,
-// nothing else stops arbitrary bytes reaching a public URL, so an avatar or
-// logo is published only when its magic bytes match the type its key declares.
-
 import type { AllowedAvatarMimeType } from '@/lib/account-api-contracts';
 
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
@@ -16,7 +12,6 @@ function startsWith(bytes: Uint8Array, signature: readonly number[]): boolean {
   );
 }
 
-/** The image type the bytes' signature names, or null for anything else. */
 export function detectImageMimeType(
   bytes: Uint8Array,
 ): AllowedAvatarMimeType | null {
@@ -37,7 +32,6 @@ const EXTENSION_MIME_TYPES: Readonly<Record<string, AllowedAvatarMimeType>> = {
   gif: 'image/gif',
 };
 
-/** The image type an avatar or logo key's extension declares, or null. */
 export function imageMimeTypeForKey(key: string): AllowedAvatarMimeType | null {
   const leaf = key.slice(key.lastIndexOf('/') + 1);
   const dot = leaf.lastIndexOf('.');

@@ -1,8 +1,3 @@
-/**
- * Reads a host's provider quota projection at a trust boundary: the web's
- * shell state and the portable adapter's `providerUsage.*` replies
- * (CAN-7433) both decode through it.
- */
 import { z } from 'zod';
 import {
   antigravityAccountSnapshotSchema,
@@ -76,7 +71,6 @@ const accountSchema = z.object({
 });
 const projectionSchema = z.object({
   openCodeAccounts: openCodeAccountSnapshotSchema.optional(),
-  // Parsed separately below, so an invalid plan snapshot never drops quotas.
   antigravityAccount: z.unknown().optional(),
   updatedAt: timestamp,
   providers: z
@@ -104,7 +98,6 @@ const projectionSchema = z.object({
     .max(3),
 });
 
-/** Project only display fields; invalid replacements revoke stale account data. */
 export function readRemoteControlProviderUsage(
   value: unknown,
 ): RemoteControlProviderUsageProjection | undefined {

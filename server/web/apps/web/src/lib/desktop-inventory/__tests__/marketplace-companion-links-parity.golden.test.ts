@@ -12,18 +12,11 @@ import { customizeEntryHarnessRows } from '@canopy/ui-shared';
 import { remoteControlMarketplaceInput } from '@/components/remote-control/plugins/marketplace-catalog-entries';
 import { parseMarketplacesListResult } from '../inventory-result-parsers';
 
-// CAN-9832: Works with marks the copies an item's saved companion links name,
-// on the desktop (from its saved records) and in Portal Customize (from the
-// synced `portal.plugins.list_marketplaces` projection's record keys). One
-// fixture inventory goes through both paths and must give the same Works
-// with.
-
 interface FixturePlugin {
   readonly marketplaceId: string;
   readonly name: string;
   readonly installed: boolean;
   readonly harnessRows: readonly RemoteControlPluginHarnessRow[];
-  /** Saved in this order, which is not the sorted wire order. */
   readonly companions?: readonly ItemHarnessCompanion[];
 }
 
@@ -44,8 +37,6 @@ const link = (
 });
 
 const FIXTURE: readonly FixturePlugin[] = [
-  // A links two copies, one of them B links too, plus a key that names
-  // nothing listed. Saved in reverse order.
   {
     marketplaceId: 'acme',
     name: 'linear',
@@ -76,7 +67,6 @@ const FIXTURE: readonly FixturePlugin[] = [
     installed: true,
     harnessRows: ownRows('Not supported', 'Installed'),
   },
-  // D links a copy that is listed but not installed.
   {
     marketplaceId: 'acme',
     name: 'notion',
@@ -90,7 +80,6 @@ const FIXTURE: readonly FixturePlugin[] = [
     installed: false,
     harnessRows: ownRows('Not supported', 'Not installed'),
   },
-  // F's link was saved before the catalog renamed its copy by case.
   {
     marketplaceId: 'acme',
     name: 'figma',
@@ -104,7 +93,6 @@ const FIXTURE: readonly FixturePlugin[] = [
     installed: true,
     harnessRows: ownRows('Not supported', 'Installed'),
   },
-  // An uninstalled item's links mark nothing under it.
   {
     marketplaceId: 'acme',
     name: 'slack',
@@ -125,7 +113,6 @@ const MARKETPLACE_IDS = [
 ];
 const PROVIDER_SUPPORT = { claude: 'native', codex: 'native' } as const;
 
-/** The desktop: the marketplaces its renderer reads, records served on them. */
 function desktopMarketplaces(): UnifiedMarketplaceInput[] {
   return MARKETPLACE_IDS.map((id) => ({
     id,
@@ -153,16 +140,10 @@ function desktopMarketplaces(): UnifiedMarketplaceInput[] {
   }));
 }
 
-/**
- * The projection main sends: each plugin row's harness rows and its links as
- * `toPluginRow` serializes them (`companionLinkKeys`, naming only listed
- * plugins), then the wire, then the web's parser and input.
- */
 function projectedDocument(
   options: {
     truncated?: boolean;
     companionKeys?: (plugin: FixturePlugin) => unknown;
-    /** A desktop record on the wire, which the web must never read. */
     records?: boolean;
   } = {},
 ): unknown {
@@ -186,7 +167,6 @@ function projectedDocument(
     pluginCount: 0,
     lastCheckedAt: '2026-12-09T00:00:00.000Z',
   });
-  // Untyped on purpose: the wire carries whatever the desktop sent.
   const marketplaces = MARKETPLACE_IDS.map((id) => ({
     id,
     name: id,
@@ -235,7 +215,6 @@ function webMarketplaces(document: unknown): UnifiedMarketplaceInput[] {
   return parsed.marketplaces.map(remoteControlMarketplaceInput);
 }
 
-/** Each plugin entry's Works with: its linked copies and its table rows. */
 function worksWith(
   marketplaces: UnifiedMarketplaceInput[],
 ): Record<string, unknown> {
@@ -276,9 +255,6 @@ describe('Works with linked companion parity (CAN-9832)', () => {
     const desktop = worksWith(desktopMarketplaces());
     const web = worksWith(webMarketplaces(projectedDocument()));
     expect(web).toEqual(desktop);
-    // Not vacuous: A keeps only the copy no other item links, F matches its
-    // case-renamed copy, D's uninstalled copy is linked but serves nothing,
-    // B shares its only copy with A, and an uninstalled item marks none.
     expect(linkedOf(desktop, 'mkt:acme/linear')).toEqual(['mkt:fourth/linear']);
     expect(linkedOf(desktop, 'mkt:third/linear')).toEqual([]);
     expect(linkedOf(desktop, 'mkt:acme/figma')).toEqual(['mkt:mirror/Figma']);
@@ -304,11 +280,9 @@ describe('Works with linked companion parity (CAN-9832)', () => {
     );
     for (const id of ['mkt:acme/linear', 'mkt:acme/figma', 'mkt:acme/notion'])
       expect(linkedOf(unlinked, id)).toEqual([]);
-    // Over budget: the same keys, flagged truncated, give no links at all.
     expect(
       worksWith(webMarketplaces(projectedDocument({ truncated: true }))),
     ).toEqual(unlinked);
-    // A synced row's desktop record is dropped: links come from keys only.
     expect(
       worksWith(
         webMarketplaces(
@@ -316,7 +290,6 @@ describe('Works with linked companion parity (CAN-9832)', () => {
         ),
       ),
     ).toEqual(unlinked);
-    // A key that is not a listed plugin's record key matches nothing.
     const hostile = worksWith(
       webMarketplaces(
         projectedDocument({

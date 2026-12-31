@@ -1,11 +1,3 @@
-// ---------------------------------------------------------------------------
-// Shared environment readers and the deployment profile (CAN-7958).
-//
-// Every reader reads the environment when called, never at module load, so
-// `next build` bakes nothing in. Dependency-free apart from zod and the
-// schema, so the boot bundle can load it outside Next.
-// ---------------------------------------------------------------------------
-
 import type { z } from 'zod';
 import {
   containsLineBreak,
@@ -41,7 +33,6 @@ export { readSetting, type EnvSource } from './read-setting';
 
 const TRUE_VALUES = new Set(['1', 'true', 'yes', 'on']);
 
-/** `1`, `true`, `yes` or `on` (any case) is true; anything else is false. */
 export function readBooleanSetting(
   name: SettingName,
   env: EnvSource = process.env,
@@ -50,7 +41,6 @@ export function readBooleanSetting(
   return value !== undefined && TRUE_VALUES.has(value.toLowerCase());
 }
 
-/** A comma-separated setting, trimmed, with empty items dropped. */
 export function readCsvSetting(
   name: SettingName,
   env: EnvSource = process.env,
@@ -63,7 +53,6 @@ export function readCsvSetting(
     .filter((item) => item.length > 0);
 }
 
-/** A setting parsed by `schema`; undefined when unset or invalid. */
 export function readParsedSetting<T extends z.ZodType>(
   name: SettingName,
   schema: T,
@@ -74,10 +63,6 @@ export function readParsedSetting<T extends z.ZodType>(
   const parsed = schema.safeParse(value);
   return parsed.success ? parsed.data : undefined;
 }
-
-// ---------------------------------------------------------------------------
-// Profile
-// ---------------------------------------------------------------------------
 
 export class InvalidProfileError extends Error {
   override readonly name = 'InvalidProfileError';
@@ -92,26 +77,22 @@ function isProfile(value: string): value is Profile {
   return PROFILES.some((profile) => profile === value);
 }
 
-/** The profile `env` names; null when it names none. Unset or empty is `hosted`. */
 export function parseProfile(env: EnvSource = process.env): Profile | null {
   const raw = env[PROFILE_SETTING]?.trim() ?? '';
   if (raw === '') return 'hosted';
   return isProfile(raw) ? raw : null;
 }
 
-/** The active profile. Throws on an unknown value; never guesses one. */
 export function activeProfile(env: EnvSource = process.env): Profile {
   const profile = parseProfile(env);
   if (profile === null) throw new InvalidProfileError();
   return profile;
 }
 
-/** Whether `env` runs the self-host profile. Throws on an unknown profile. */
 export function isSelfhostProfile(env: EnvSource = process.env): boolean {
   return activeProfile(env) === 'selfhost';
 }
 
-/** The settings `profile` cannot boot without, by exact name. */
 export function requiredSettings(profile: Profile): SettingName[] {
   const names: SettingName[] = [];
   for (const name of Object.keys(ENV_SETTINGS)) {
@@ -125,17 +106,8 @@ function isDeclared(name: string): name is SettingName {
   return Object.hasOwn(ENV_SETTINGS, name);
 }
 
-// ---------------------------------------------------------------------------
-// Hosts
-// ---------------------------------------------------------------------------
-
 const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 
-/**
- * Whether an unknown host may use the default brand, and be reflected as a
- * request origin: always outside production, and in production only with
- * `CANOPY_WEB_ALLOW_UNKNOWN_HOST_DEFAULT=true`.
- */
 export function allowsUnknownHostDefault(
   env: EnvSource = process.env,
 ): boolean {
@@ -147,7 +119,6 @@ export function allowsUnknownHostDefault(
 
 let publicHostnameCache: { raw: string; hostname: string | null } | null = null;
 
-/** `BETTER_AUTH_URL`'s hostname, lower-cased, without a trailing dot. */
 export function publicOriginHostname(
   env: EnvSource = process.env,
 ): string | null {
@@ -165,21 +136,12 @@ export function publicOriginHostname(
   return hostname;
 }
 
-/**
- * The one unknown host the self-host profile serves the default brand on:
- * `BETTER_AUTH_URL`'s hostname. Null under `hosted`, or with an unknown
- * profile, so brand resolution stays fail-closed there.
- */
 export function selfhostPublicHostname(
   env: EnvSource = process.env,
 ): string | null {
   if (parseProfile(env) !== 'selfhost') return null;
   return publicOriginHostname(env);
 }
-
-// ---------------------------------------------------------------------------
-// Validation
-// ---------------------------------------------------------------------------
 
 export interface EnvFinding {
   readonly setting: string;
@@ -207,7 +169,6 @@ const ENCRYPTION_KEY_PATTERN = ENV_SETTING_PATTERNS.find(
   (entry) => entry.group === 'encryption',
 );
 
-/** Settings whose invalid value stops the boot under every profile. */
 const STRICT_SETTINGS: readonly SettingName[] = [
   MARKETING_SITE_SETTING,
   'CANOPY_SIGN_UP',
@@ -216,19 +177,12 @@ const STRICT_SETTINGS: readonly SettingName[] = [
   'CANOPY_STORAGE_BACKEND',
   'CANOPY_IMAGE_MODERATION',
 ];
-/** Settings whose invalid value stops the boot under `selfhost`. */
 const SELFHOST_STRICT_SETTINGS: readonly SettingName[] = ['BETTER_AUTH_URL'];
-/** Choices the storage readers throw on when invalid (CAN-7960). */
 const STORAGE_CHOICES: readonly SettingName[] = [
   'CANOPY_STORAGE_BACKEND',
   'CANOPY_IMAGE_MODERATION',
 ];
 
-/**
- * Hosted settings that had a production value as a code default before
- * CAN-7958 and now come from Helm. Unset under `hosted`, each turns its
- * feature off without an error, so the boot check warns.
- */
 export const HOSTED_FORMERLY_DEFAULTED: readonly SettingName[] = [
   'AGENTIC_CORE_DIRECT_ORIGINS',
   'APPLE_CLIENT_ID',
@@ -242,7 +196,6 @@ export const HOSTED_FORMERLY_DEFAULTED: readonly SettingName[] = [
   'GCS_USER_IMAGES_QUARANTINE_BUCKET',
   'SLACK_SIGNUP_FEED_CHANNEL_ID',
 ];
-/** Formerly defaulted buckets only the `gcs` storage backend reads. */
 const GCS_ONLY_FORMERLY_DEFAULTED: readonly SettingName[] = [
   'GCS_PUBLIC_ASSETS_BUCKET',
   'GCS_USER_IMAGES_QUARANTINE_BUCKET',
@@ -256,11 +209,6 @@ function isLoopbackHostname(hostname: string): boolean {
   return LOOPBACK_HOSTNAMES.has(hostname);
 }
 
-/**
- * `env` read under `profile` rather than its own `CANOPY_WEB_PROFILE`, with
- * an invalid storage choice dropped: the strict check reports it, and the
- * rest of validation goes on with the profile's default instead of throwing.
- */
 function storageEnv(profile: Profile, env: EnvSource): EnvSource {
   const scoped: EnvSource = { ...env, [PROFILE_SETTING]: profile };
   for (const name of STORAGE_CHOICES) {
@@ -274,15 +222,11 @@ function storageEnv(profile: Profile, env: EnvSource): EnvSource {
   return scoped;
 }
 
-/** Whether an invalid value of `name` stops the boot. */
 function isStrictSetting(
   name: SettingName,
   profile: Profile,
   backend: StorageBackend,
 ): boolean {
-  // A relative CANOPY_STORAGE_LOCAL_DIR stops the boot only while the local
-  // backend would write there; otherwise nothing reads it, and the Docker
-  // image sets the directory on every deployment, so it only warns.
   if (name === 'CANOPY_STORAGE_LOCAL_DIR') return backend === 'local';
   return (
     STRICT_SETTINGS.includes(name) ||
@@ -290,7 +234,6 @@ function isStrictSetting(
   );
 }
 
-/** The storage and image moderation findings (CAN-7960). */
 function storageFindings(
   profile: Profile,
   env: EnvSource,
@@ -299,8 +242,6 @@ function storageFindings(
   warnings: EnvFinding[],
 ): void {
   if (backend === 's3') {
-    // The Docker entrypoint loads the secret key's mounted file into the
-    // environment before the boot check runs, so a file counts as set.
     for (const name of S3_REQUIRED_SETTINGS) {
       if (!isSet(env, name)) {
         missing.push({
@@ -310,8 +251,6 @@ function storageFindings(
       }
     }
   } else {
-    // CANOPY_STORAGE_LOCAL_DIR is never named here: the image sets it on
-    // every deployment, hosted included.
     for (const name of S3_SETTINGS) {
       if (isSet(env, name)) {
         warnings.push({
@@ -349,10 +288,6 @@ function storageFindings(
   }
 }
 
-/**
- * Checks `env` against `profile`. Findings name settings and reasons only;
- * they never carry a value. An empty string counts as missing.
- */
 export function validateEnv(
   profile: Profile,
   env: EnvSource = process.env,
@@ -394,7 +329,6 @@ export function validateEnv(
 
   const keyProblem = activeEncryptionKeyProblem(env);
   if (keyProblem !== null) {
-    // The active key's pattern entry carries the per-profile requirement.
     const keyRequired =
       ENCRYPTION_KEY_PATTERN?.profiles[profile] === 'required';
     const notSet = keyProblem.reason === 'is not set';
@@ -402,8 +336,6 @@ export function validateEnv(
     else if (!notSet) warnings.push(keyProblem);
   }
 
-  // Strict allowlists: a dropped entry never widens the match, but the
-  // operator should know it was ignored. The count only, never the entry.
   const strictLists = [
     ['CANOPY_WEB_SSO_ENTRY_HOSTS', readHostnameListSetting, 'hostname'],
     ['AGENTIC_CORE_DIRECT_ORIGINS', readOriginListSetting, 'http(s) origin'],
@@ -452,8 +384,6 @@ export function validateEnv(
 
   validateEmailDelivery(profile, env, invalid, warnings);
 
-  // Test-only switches are refused in production (CAN-8179): the build strips
-  // every read of them, so a set one is a misconfiguration, never a feature.
   if (env.NODE_ENV === 'production') {
     for (const name of findTestSwitches(env)) {
       invalid.push({ setting: name, reason: TEST_SWITCH_REFUSAL_REASON });
@@ -501,7 +431,6 @@ export function validateEnv(
 const SMTP_MAIL_MISSING_REASON =
   'is not set, so no verification, invite or password reset email is sent; only admins created with selfhost:create-admin can sign in';
 
-/** Email transport rules (CAN-7959). Pure; findings never carry a value. */
 function validateEmailDelivery(
   profile: Profile,
   env: EnvSource,

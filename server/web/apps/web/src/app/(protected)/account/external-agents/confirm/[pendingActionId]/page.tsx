@@ -14,10 +14,6 @@ interface ExternalAgentConfirmationRoutePageProps {
   readonly params: Promise<{ readonly pendingActionId: string }>;
 }
 
-/**
- * One action waiting for this person. The shared page reads the action through
- * the browser client, which answers not found for another account's request.
- */
 export default async function ExternalAgentConfirmationRoutePage({
   params,
 }: ExternalAgentConfirmationRoutePageProps): Promise<JSX.Element> {

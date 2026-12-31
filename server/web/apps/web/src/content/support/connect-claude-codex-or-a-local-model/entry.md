@@ -2,7 +2,7 @@
 title: 'Connect your AI models'
 description: 'Sign in to Claude, Codex, or Cursor in Settings under Providers, run hosted models on AI credits, connect an AI gateway, or set up Ollama.'
 date: 2026-10-05
-updated: 2026-12-22
+updated: 2026-12-28
 author: aaron-quirk
 category: agents-and-models
 keywords:
@@ -81,5 +81,6 @@ In Ollama's settings, the **Models** row lists what you already have. To add one
 
 ## Next steps
 
-- [Choose an approval mode](/support/privacy-and-security/choose-an-approval-mode) to control what agents can do without asking.
+- [Start your first project](/support/getting-started/start-your-first-project), so agents have something to work in.
 - [Start your first task](/support/getting-started/start-your-first-task) with the model you connected.
+- [Choose an approval mode](/support/privacy-and-security/choose-an-approval-mode) to control what agents can do without asking.

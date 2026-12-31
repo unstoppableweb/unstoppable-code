@@ -10,17 +10,6 @@ import {
 } from './results';
 import { withLockedMemoryScope } from './scope-store';
 
-/*
- * Usage counters (CAN-5184, contract section 15). A counter names a current
- * document or a pending note of its scope, by the case-folded key the device
- * counts it under. A push drops any other key: a device may count a note
- * consolidated, or a topic deleted, since it last pulled. A scope keeps at
- * most `usageKeysPerScopeMax` keys, as many as the documents and pending
- * notes it can hold, so live keys always fit: at the cap, counters whose
- * document or note is gone make room first, and a key still beyond the cap
- * is dropped. The retention sweep removes those counters too.
- */
-
 export interface MemoryUsageDelta {
   readonly uses: number;
   readonly lastUsedAt: Date;
@@ -65,7 +54,6 @@ async function storedUsageKeyCount(
   return row?.keys ?? 0;
 }
 
-/** Deletes the scope's counters whose document or note is gone. */
 export async function pruneMemoryUsageCounters(
   tx: Prisma.TransactionClient,
   scopeId: number,
@@ -88,10 +76,6 @@ export async function pruneMemoryUsageCounters(
   `);
 }
 
-/**
- * The document paths among `paths` that some device has counted a use of.
- * Pruning judges a topic unused only while its counters sum to zero.
- */
 export async function usedMemoryDocumentPaths(
   tx: Prisma.TransactionClient,
   scopeId: number,
@@ -110,7 +94,6 @@ export async function usedMemoryDocumentPaths(
   return paths.filter((path) => keys.has(memoryDocumentIdentity(path)));
 }
 
-/** The pushed keys the scope stores counters for, in push order. */
 async function admittedUsageKeys(
   tx: Prisma.TransactionClient,
   scopeId: number,
@@ -136,10 +119,6 @@ async function admittedUsageKeys(
   return new Set([...stored, ...fresh.slice(0, room)]);
 }
 
-/**
- * Adds a device's usage deltas, keyed by usage key, to the scope's counters
- * under the scope lock, so the key check, the cap and the insert agree.
- */
 interface MemoryUsageInput {
   readonly scope: MemoryScopeAddress;
   readonly deviceId: string;
@@ -158,7 +137,6 @@ export async function addMemoryUsage(
   });
 }
 
-/** Writes counters for an ACTIVE scope whose row the caller already holds. */
 export async function addLockedMemoryUsage(
   tx: Prisma.TransactionClient,
   scopeId: number,

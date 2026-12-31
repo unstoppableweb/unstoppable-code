@@ -1,15 +1,3 @@
-/**
- * Golden: Slack on the shared channel tables (CAN-9008).
- *
- * Pins: Slack's keys encode reversibly onto the channel columns and nothing
- * else decodes as Slack's; Slack's event types are stored in the channel
- * vocabulary; and the channel sweeper never sweeps Slack's rows, which
- * Slack's own sweeper owns.
- *
- * What it does not prove: the SQL against Postgres (the generated client is
- * mocked here).
- */
-
 import { inspect } from 'node:util';
 
 interface Recorded {
@@ -50,7 +38,6 @@ import {
 } from '../keys';
 import { PRISMA_CHANNEL_EVENT_STORE } from '@/lib/messaging-channels/stores/prisma-channel-stores';
 
-// Made-up fixtures; never real Slack ids.
 const KEY = {
   teamId: 'T0TESTAAAA',
   appId: 'A0TESTAPP1',

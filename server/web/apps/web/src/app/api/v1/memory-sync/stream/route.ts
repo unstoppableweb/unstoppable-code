@@ -11,10 +11,6 @@ import { RealtimeSubscriberLimitError } from '@/lib/realtime/subscriber-registry
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
 
-/**
- * The `memory.scope` nudge stream for the caller's own account: refetch
- * signals only, never memory content.
- */
 export const GET = v1Route(
   'memory-sync/stream',
   async (request: Request): Promise<Response> =>

@@ -17,11 +17,6 @@ import {
   type WorkflowAgentTranscriptViewProps,
 } from '@canopy/ui-app/workflow-run';
 
-/**
- * A run agent's lines as chat messages, parsed as the desktop card parses
- * them (Claude's transcript, its open turn closed at the end), with each
- * tool's result, which comes in the next message, folded into its call.
- */
 function agentMessages(
   lines: readonly string[],
   chatId: string,
@@ -41,7 +36,6 @@ function agentMessages(
               message,
               relatedMessages: parsed.messages,
             },
-            // Agent lines have no stored row to read full output from.
             { outputLocators: false },
           ),
         ),
@@ -51,13 +45,6 @@ function agentMessages(
   }
 }
 
-/**
- * A run agent's transcript in a chat's workflow card on web (CAN-9286), read
- * from the computer that ran it by the chat's ids, the run id and the
- * agent's id. Without a transcript, as from a computer that doesn't serve
- * the read or a reply that isn't one, the card keeps the agent's result
- * preview.
- */
 export function WebWorkflowAgentTranscript({
   scope,
   runId,
@@ -69,8 +56,6 @@ export function WebWorkflowAgentTranscript({
   const supported =
     agents?.supports({ workspaceId, worktreeId, chatId }) === true;
   const key = [workspaceId, worktreeId, chatId, runId, agentId].join('\n');
-  // The answer is kept with the read it answers, so another agent's ids
-  // show loading until their own read answers.
   const [answer, setAnswer] = useState<{
     readonly key: string;
     readonly lines: readonly string[] | null;
@@ -109,8 +94,6 @@ export function WebWorkflowAgentTranscript({
   if (messages.length === 0)
     return <WorkflowAgentTranscriptFallback resultPreview={resultPreview} />;
   return (
-    // The desktop card's transcript frame: chat line breaks, a capped height,
-    // and the shared message view the chat panels render on both platforms.
     <div
       data-chat-window
       className="max-h-90 overflow-auto"

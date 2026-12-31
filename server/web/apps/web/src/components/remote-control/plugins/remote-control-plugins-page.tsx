@@ -243,16 +243,12 @@ import {
 } from './use-remote-control-curated-pipeline-list';
 import { syncedCustomizeInventoryState } from './customize-inventory-state';
 
-// Templates belong to the Pipelines view; other Marketplace tabs must not
-// load their catalog, preview and import controls on first load.
 const RemoteControlCuratedPipelines = dynamic(
   () =>
     import('./RemoteControlCuratedPipelines').then(
       (module) => module.RemoteControlCuratedPipelines,
     ),
   {
-    // The templates component itself has not loaded yet, so there is nothing
-    // to measure: a spinner, not a skeleton.
     loading: () => (
       <DelayedLoadingPlaceholder slowNote="Still loading workflow templates…">
         <CenteredLoadingSpinner spacing="section" />
@@ -261,22 +257,18 @@ const RemoteControlCuratedPipelines = dynamic(
   },
 );
 
-// A template opened from Browse loads its preview and import on demand, like
-// the Pipelines view's templates.
 const RemoteControlCuratedPipelinePreview = dynamic(() =>
   import('./RemoteControlCuratedPipelines').then(
     (module) => module.RemoteControlCuratedPipelinePreview,
   ),
 );
 
-// Owner-only confirmation code is unnecessary for initial Browse rendering.
 const RemoteControlSharedResourceUnshareRow = lazy(() =>
   import('./remote-control-shared-unshare-action').then((module) => ({
     default: module.RemoteControlSharedResourceUnshareRow,
   })),
 );
 
-/** Keep the interactive row outside the owner-only action's loading boundary. */
 function RemoteControlUnshareRow({
   resource,
   renderRow,
@@ -307,9 +299,6 @@ function RemoteControlUnshareRow({
   );
 }
 
-// Opened by the visitor, never part of the first screen: loaded on demand so
-// the custom-server UI stays off the Marketplace's first-load JavaScript
-// (CAN-3751).
 const RemoteControlAddCustomMcpDialog = dynamic(
   () =>
     import('./remote-control-add-custom-mcp-dialog').then(
@@ -357,15 +346,10 @@ import { useMarketplaceSourcesAccess } from '@canopy/ui-app/marketplace-sources'
 import { installWebCustomizeTelemetry } from '@/lib/customize-telemetry';
 import { useWebMcpSignInPlacementDriver } from './use-mcp-sign-in-placement';
 
-// Customize analytics (CAN-6806); no visible effect.
 installWebCustomizeTelemetry();
 
 export type RemoteControlPluginsFilter = MarketplaceTypeTabId;
 
-/**
- * Cached statuses the desktop projected onto its rows, keyed by row id. Older
- * desktops omit them, and those rows read Not checked.
- */
 export function remoteControlMcpStatuses(
   rows: readonly RemoteControlMcpServerRow[],
 ): UnifiedMcpStatusInput[] {
@@ -374,31 +358,15 @@ export function remoteControlMcpStatuses(
   );
 }
 
-/**
- * Owned pipelines never include catalog templates, which have their own
- * section below the list, so the home's Source filter omits Curated.
- */
 const OWNED_PIPELINE_FILTER_SOURCES = PIPELINE_FILTER_SOURCES.filter(
   (source) => source !== 'curated',
 );
-/**
- * The Pipelines home lists the account's own pipelines: the paired desktop's
- * pipelines and shares, plus public pipelines the account saved. Unsaved
- * public discovery entries stay in Marketplace.
- */
 function isOwnedPipelineEntry(entry: UnifiedPluginEntry): boolean {
   return (
     entry.ref.type === 'pipeline' ||
     (entry.ref.type === 'public-share' && entry.state === 'installed')
   );
 }
-/**
- * Searches entries by the typed query, except rows the server already matched
- * against this exact query: its matching and the local ranking normalize text
- * differently, and a second pass would drop real matches (a hyphenated name,
- * for one). While the box is ahead of the server, everything is narrowed
- * locally until the answer arrives.
- */
 function searchKeepingServerMatches(
   entries: UnifiedPluginEntry[],
   query: string,
@@ -407,7 +375,6 @@ function searchKeepingServerMatches(
   const isServerRow = (entry: UnifiedPluginEntry): boolean =>
     serverRowIds.has(entry.id);
   return mergeRankedResults(
-    // An empty query bands the rows without narrowing them.
     searchUnifiedEntries(entries.filter(isServerRow), '', null),
     searchUnifiedEntries(
       entries.filter((entry) => !isServerRow(entry)),
@@ -434,31 +401,24 @@ export function WebMcpServerLogo(
   );
 }
 
-/** Where a pipeline came from; desktops that predate `origin` only sent project pipelines. */
 function remoteControlPipelineOrigin(
   pipeline: RemoteControlPipelineSummary,
 ): RemoteControlPipelineOrigin {
   return pipeline.origin ?? 'project';
 }
 
-/** Where the paired desktop runs a pipeline row's Run (CAN-4845). */
 interface PipelineRunTarget {
   readonly workspaceLocalId: string;
   readonly worktreeLocalId: string;
   readonly pipelineId: string;
 }
 
-/**
- * Run targets keyed by the row's entry id. A pipeline whose summary names no
- * worktree has none: the desktop needs one to scope the run.
- */
 function pipelineRunTargets(
   pipelines: readonly RemoteControlPipelineSummary[],
 ): Map<string, PipelineRunTarget> {
   const targets = new Map<string, PipelineRunTarget>();
   for (const pipeline of pipelines) {
     const key = `pipeline:${remoteControlPipelineOrigin(pipeline)}:${pipeline.pipelineId}`;
-    // First seen wins, agreeing with the rendered row (see the share targets).
     if (targets.has(key)) continue;
     if (!pipeline.workspaceLocalId || !pipeline.worktreeLocalId) continue;
     targets.set(key, {
@@ -470,7 +430,6 @@ function pipelineRunTargets(
   return targets;
 }
 
-/** Run-unavailable reasons for every pipeline row the Portal renders. */
 export function pipelineRunUnavailableForRenderedEntries(
   pipelines: readonly RemoteControlPipelineSummary[],
   sharedPipelines: readonly PipelineApiItem[],
@@ -511,22 +470,17 @@ export function entryPath(
       return pluginDetailPath(CURATED_PLUGIN_MARKETPLACE_ID, entry.ref.key);
     case 'marketplace-plugin':
       return pluginDetailPath(entry.ref.marketplaceId, entry.ref.pluginName);
-    // A bundled skill has no detail of its own; it opens its plugin (CAN-4844).
     case 'plugin-skill':
       return pluginDetailPath(entry.ref.marketplaceId, entry.ref.pluginName);
     case 'skill':
       return skillDetailPath(entry.ref.sourceId, entry.ref.skillName);
     case 'local-mcp':
-      // Account connections live in the cloud; the desktop relay behind the
-      // detail route cannot serve them.
       return findAccountMcpRow(mcpRows, entry.ref.serverId, entry.ref.configId)
         ? null
         : mcpServerDetailPath(entry.ref.serverId);
     case 'local-collection':
       return collectionDetailPath(entry.ref.collectionId);
     case 'pipeline':
-      // A shared pipeline is a cloud row: its detail is read with the member's
-      // own access, not relayed from the paired desktop.
       return entry.ref.source === 'shared'
         ? sharedPipelineDetailPath(entry.ref.remoteId ?? entry.ref.pipelineId)
         : pipelineDetailPath(entry.ref.pipelineId);
@@ -536,8 +490,6 @@ export function entryPath(
       return sharedCollectionDetailPath(entry.ref.collectionId);
     case 'shared-agent':
       return sharedAgentDetailPath(entry.ref.agentId);
-    // Local agents are desktop-only (CAN-4266): the Portal has no transport
-    // for them, so it never lists one and has no route to open.
     case 'local-agent':
       return null;
     case 'shared-plugin':
@@ -553,16 +505,10 @@ export function entryPath(
   }
 }
 
-/**
- * The connector a provider connector row opens in its panel (CAN-7857). It
- * has no route: the connector lives in the provider account, and only the
- * paired desktop's synced reads describe it.
- */
 function providerConnectorPanelName(entry: UnifiedPluginEntry): string | null {
   return entry.ref.type === 'provider-connector' ? entry.ref.displayName : null;
 }
 
-/** The paired desktop's rows behind the Marketplace, live or synced. */
 interface DesktopRows {
   marketplaces: RemoteControlMarketplaceRow[];
   skills: RemoteControlSkillRow[];
@@ -579,12 +525,9 @@ interface DesktopLoadState {
 }
 
 interface MarketplaceLoadState {
-  /** Desktop rows, or the cloud read while no desktop contributes any. */
   phase: 'loading' | 'ready' | 'error';
-  /** `null` while the account MCP rows are off for this user. */
   cloudPhase: CloudMcpCatalog['phase'] | null;
   entries: UnifiedPluginEntry[];
-  /** Independent entries for action resolution when the cached rows aren't proven. */
   cloudEntries: UnifiedPluginEntry[] | null;
   truncated: boolean;
 }
@@ -597,11 +540,6 @@ export const NO_DESKTOP_ROWS: DesktopRows = {
   collections: [],
   pipelines: [],
 };
-/**
- * One key for every mode the page renders the marketplace in (cloud only or
- * synced inventory). A key per mode remounted it as the page resolved,
- * dropping the search text typed meanwhile.
- */
 const MARKETPLACE_KEY = 'marketplace';
 
 const CLOUD_ONLY: DesktopLoadState = {
@@ -620,7 +558,6 @@ const NO_CURATED_PIPELINE_PAGE: CuratedPipelineListResponse = {
   nextCursor: null,
 };
 
-/** Two banded result sets as one, `first`'s rows leading each band. */
 function mergeRankedResults(
   first: RankedResults,
   second: RankedResults,
@@ -640,25 +577,18 @@ function mergeRankedResults(
   };
 }
 
-/** A public card is a real link, so it opens in a new tab and is crawlable. */
 function publicEntryHref(entry: UnifiedPluginEntry): string | undefined {
   return entry.ref.type === 'public-share'
     ? remoteControlMarketplaceDetailPath(entry.ref.sharePath)
     : undefined;
 }
 
-/** Freshness + refresh affordance the synced-inventory mode renders. */
 export interface MarketplaceSyncControls {
   refresh: () => void;
   refreshing: boolean;
-  /** The last refresh failed; the entries shown are the previous ones. */
   degraded: boolean;
 }
 
-/**
- * A team or organization pipeline from the cloud list, as the row the
- * Marketplace renders: a `shared` pipeline that names who it is shared with.
- */
 function sharedPipelineInfo(pipeline: PipelineApiItem): PipelineInfo {
   return {
     id: pipeline.id,
@@ -679,10 +609,6 @@ function sharedPipelineInfo(pipeline: PipelineApiItem): PipelineInfo {
   };
 }
 
-/**
- * One "Show more pipelines" control for every pipeline catalog with a next
- * page, as the desktop's Workflows tab offers one for shared and curated.
- */
 function withCuratedPipelinePaging(
   shared: RemoteControlSharedPaging | null | undefined,
   curated: RemoteControlCuratedPipelineList,
@@ -712,22 +638,17 @@ export function buildMarketplaceEntries(input: {
   sessionOverlay?: MarketplaceSessionOverlay;
   collections: RemoteControlCollectionRow[];
   pipelines: RemoteControlPipelineSummary[];
-  /** Read from the cloud, so they list with or without a paired desktop. */
   sharedAutomations: SharedAutomationSummary[];
   curatedAutomations: CuratedAutomationSummary[];
-  /** The cloud's curated pipeline templates, listed as on desktop. */
   curatedPipelines: CuratedPipelineSummary[];
-  /** Team and organization shares of the other reusable types, also cloud. */
   sharedSkills: SharedSkillSummary[];
   sharedPipelines: PipelineApiItem[];
   sharedCollections: SharedCollectionSummary[];
   sharedAgents: SharedAgentSummary[];
   sharedPlugins: SharedPluginSummary[];
   sharedProjectTemplates: WorkspaceTemplateShareSummary[];
-  /** The cloud's public catalogs; empty when the server supplied none. */
   cloudMarketplaces: readonly SystemMarketplaceCatalog[];
   cloudCuratedPlugins: readonly CuratedPluginEntry[];
-  /** The listing each installed plugin was added from (`pluginListingNames`). */
   pluginListingNames?: ReadonlyMap<string, string>;
   appName: string;
   pipelineRunUnavailable: ReadonlyMap<string, string>;
@@ -741,8 +662,6 @@ export function buildMarketplaceEntries(input: {
     viewerId: input.viewerId,
     retainProviderListings: true,
     personalOrganizationId: input.personalOrganizationId,
-    // Merged per plugin, not per marketplace: the desktop row owns what it
-    // reports, and the rest of a partially synced marketplace stays listed.
     marketplaces,
     curatedPlugins: mergeCuratedPlugins(
       curatedCatalogFromMarketplaces(marketplaces),
@@ -752,10 +671,6 @@ export function buildMarketplaceEntries(input: {
     mcpServers: marketplaceMcpRows(input.mcpServers, input.accountConnections),
     mcpStatuses: remoteControlMcpStatuses(input.mcpServers),
     curatedMcpServers: input.curatedMcpServers,
-    // The MCP panel this page opens for an integration card cannot install a
-    // plugin, so a single-key curated plugin keeps its own card and detail
-    // route here (REG-3033). The synced marketplace rows carry no plugin
-    // details either, so the fold would have nothing to read.
     foldSingleKeyPlugins: false,
     customizeAllSearch: input.customizeAllSearch,
     curatedPluginSessionInstalls:
@@ -770,8 +685,6 @@ export function buildMarketplaceEntries(input: {
     ownedPipelineIds: automationOwnedPipelineIds(input.pipelines),
     pipelines: [
       ...input.pipelines.map((pipeline): UnifiedPipelineInput => {
-        // The list parser checks no optional fields, so the audience is
-        // narrowed like the plan picker's, dropping an unknown value.
         const { shareScope } = projectRemoteControlPipelineMetadata({
           shareScope: pipeline.shareScope,
         });
@@ -790,7 +703,6 @@ export function buildMarketplaceEntries(input: {
           scopes: pipeline.scopes ?? ['directory'],
           source: remoteControlPipelineOrigin(pipeline),
           readonly: true,
-          // The author-side link folds the viewer's own share into this row.
           ...(pipeline.shareRemoteId
             ? { shareRemoteId: pipeline.shareRemoteId }
             : {}),
@@ -800,8 +712,6 @@ export function buildMarketplaceEntries(input: {
       ...input.sharedPipelines.map(sharedPipelineInfo),
     ],
     localCollections: input.collections,
-    // The desktop's own automations are not synced to the portal, so only the
-    // cloud's team-shared and curated ones list here.
     sharedAutomations: input.sharedAutomations,
     curatedAutomations: input.curatedAutomations,
     curatedPipelines: input.curatedPipelines,
@@ -814,26 +724,16 @@ export function buildMarketplaceEntries(input: {
   });
 }
 
-/**
- * Why no row's installed status can change here: no desktop is paired with
- * this browser since Portal retired (CAN-5986).
- */
 const NO_DESKTOP_STATUS_REASON = 'Connect your desktop to manage status.';
 
-/** No paired desktop serves MCP management here. */
 const NO_DESKTOP_MCP_GATE: RemoteControlMcpManagementGate = {
   commandsDisabled: true,
   mutationsAvailable: false,
   managementAvailable: false,
 };
 
-/** A kind whose rows come, in whole or in part, from a cloud list. */
 type CloudListKind = Exclude<MarketplaceKindFilter, 'app'>;
 
-/**
- * How each cloud list is named in the "couldn't load" notice and on its
- * Show more button, in type-tab order.
- */
 const CLOUD_LIST_LABELS: readonly (readonly [CloudListKind, string])[] = [
   ['plugin', 'plugins'],
   ['skill', 'skills'],
@@ -849,7 +749,6 @@ const CLOUD_LIST_FORMAT = new Intl.ListFormat('en', {
   type: 'conjunction',
 });
 
-/** `skills`, `skills and workflows`, `skills, workflows, and agents`. */
 function cloudListNames(kinds: ReadonlySet<CloudListKind>): string | null {
   const names = CLOUD_LIST_LABELS.filter(([kind]) => kinds.has(kind)).map(
     ([, label]) => label,
@@ -857,14 +756,9 @@ function cloudListNames(kinds: ReadonlySet<CloudListKind>): string | null {
   return names.length > 0 ? CLOUD_LIST_FORMAT.format(names) : null;
 }
 
-/**
- * Rows from the synced inventory (CAN-2830). A kind with no valid synced
- * document simply contributes nothing; the page never blocks on one kind.
- */
 function syncedDesktopState(
   inventory: SyncedDesktopInventory,
 ): DesktopLoadState {
-  // No paired desktop scopes the pipelines to one of its workspaces.
   const pipelines = selectSyncedPipelines(inventory, null);
   return {
     phase: 'ready',
@@ -874,10 +768,6 @@ function syncedDesktopState(
       mcpServers: inventory.mcpServers?.servers ?? [],
       providerConnectors: inventory.mcpServers?.providerConnectors ?? [],
       collections: inventory.collections?.collections ?? [],
-      // The SAME projection the list renders. Flattening every worktree's
-      // rows and keying by pipeline id alone let a duplicate id from another
-      // worktree overwrite the displayed row's share target, so Share could
-      // publish a different branch's YAML (review on #3166).
       pipelines: pipelines.pipelines,
     },
     truncated:
@@ -910,32 +800,16 @@ export function UnifiedMarketplace({
 }: {
   viewerId?: string | null;
   viewerContextKey?: string | null;
-  /**
-   * The server-loaded public catalog (CAN-2989). Its lanes are seeds: a guest
-   * renders from them alone and never refetches one, even an empty one. Its
-   * presence also makes the tabs and search URL-backed, since the server pages
-   * and searches the public directory per kind.
-   */
   catalog?: MarketplaceCatalogView | null;
   initialFilter: RemoteControlPluginsFilter;
   onFilterChange?: (filter: RemoteControlPluginsFilter) => void;
-  /** Synced-inventory mode when set; omitted ⇒ cloud-only mode. */
   inventory?: SyncedDesktopInventory | null;
   inventoryRelayMatch?: CurrentInventoryRelayMatch | null;
   syncControls?: MarketplaceSyncControls;
-  /** Guests cannot share to Cloud. */
   guest?: boolean;
-  /** The curated catalog and account connections; null when not served. */
   cloudMcp?: CloudMcpCatalog | null;
-  /** Shared custom agents, resolved on the server for the principal. */
   sharedAgentsEnabled?: boolean;
-  /** Page state that no longer blocks the list, shown above it. */
   notice?: ReactNode;
-  /**
-   * `outside`: the page renders the title, search and tabs above the data
-   * region this marketplace renders in (CAN-3751), with the state they share
-   * lifted to the page; this renders only what its data fills in.
-   */
   chrome?: 'inline' | 'outside';
   pipelinesHome?: boolean;
   installedInventory?: CustomizeInventoryState;
@@ -984,8 +858,6 @@ export function UnifiedMarketplace({
   const navigationQuery = navigationParams?.toString() ?? '';
   const [navigationHydrated, setNavigationHydrated] = useState(false);
   useEffect(() => {
-    // The organization provider restores the tab's selection after hydration.
-    // Claim the request only after that initial effect pass and membership load.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setNavigationHydrated(true);
   }, []);
@@ -1054,18 +926,12 @@ export function UnifiedMarketplace({
       inventory ? syncedDesktopState(inventory) : CLOUD_ONLY,
     [inventory],
   );
-  // The selected computer's live changes (CAN-7442) and the ones it confirmed
-  // this session, which the synced rows show only after the next sync.
   const computer = useMarketplaceComputer();
   const matchedInstallId = marketplaceActionInstallId(
     computer,
     inventory?.device?.clientDeviceId,
     inventoryRelayMatch,
   );
-  // Display may retain receipts on the exact verified response during a
-  // refresh. Neither a replacement response nor a new leg inherits that
-  // association. A submitted removal can outlast a gap in proof, but not
-  // a tombstone or a replacement naming a different install.
   const [verifiedDisplay, setVerifiedDisplay] = useState<{
     inventory: SyncedDesktopInventory | null;
     installId: string;
@@ -1115,8 +981,6 @@ export function UnifiedMarketplace({
     enabled: !guest,
     query: deferredQuery,
   });
-  // A public card whose share the viewer unshared stays gone when a
-  // retained catalog comes back through history (CAN-4263).
   const removedShares = useRemoteControlUnshareState();
   const publicEntries = useMemo(
     () =>
@@ -1133,8 +997,6 @@ export function UnifiedMarketplace({
         : NO_PUBLIC_ENTRIES,
     [catalog, removedShares],
   );
-  // A guest's curated automations are the server seed; an account keeps its
-  // own paged read, which already includes them.
   const curatedAutomations =
     guest && catalog
       ? catalog.curatedAutomations.data
@@ -1155,7 +1017,6 @@ export function UnifiedMarketplace({
       ),
     [pipelineRows, runTargets, shares.pipelines],
   );
-  // Availability is global and independent of the current kind/search page.
   const tabs = useMemo(
     () =>
       marketplaceTypeTabs({
@@ -1171,11 +1032,7 @@ export function UnifiedMarketplace({
       shares.agentsAvailable,
     ],
   );
-  // New Customize (CAN-6809) shows its own tabs in the header; `tabs` above
-  // stays the lists' availability.
   const discoveryEnabled = useCustomizeDiscoveryEnabled();
-  // A bookmarked tab the account cannot list falls back to All rather than
-  // selecting a tab that is not on screen.
   const activeFilter =
     filter !== 'sources' && tabs.some((tab) => tab.id === filter)
       ? filter
@@ -1188,20 +1045,11 @@ export function UnifiedMarketplace({
     : tabs;
   const customizeAllSearch =
     discoveryEnabled && activeFilter === 'all' && deferredQuery.trim() !== '';
-  // A pager link keeps the link's own state (`installed`, `section`, …).
   const pagerParams = new URLSearchParams(navigationQuery);
-  // New Customize's All leaves workflows to their own view (CAN-7691), so
-  // its list neither pages nor retries the curated workflow catalog.
   const workflowsListed = customizeTabListsWorkflows(
     activeFilter,
     discoveryEnabled,
   );
-  // Browse lists curated pipeline templates where the desktop's does, on the
-  // tab on screen that lists workflows; the Pipelines home keeps its own
-  // templates section. All reads them too, even where it doesn't list them,
-  // so a search carried into Workflows finds its matches at once. Browse's
-  // search reads the catalog on the server. A guest's templates are the
-  // server seed.
   const curatedPipelines = useRemoteControlCuratedPipelineList({
     enabled:
       !pipelinesHome && (activeFilter === 'all' || activeFilter === 'workflow'),
@@ -1213,24 +1061,17 @@ export function UnifiedMarketplace({
   const [curatedPreviewKey, setCuratedPreviewKey] = useState<string | null>(
     null,
   );
-  // The preview owns the lock against adding a template twice, so it stays
-  // mounted once opened: a reopened template that may still be adding stays
-  // locked.
   const [curatedPreviewMounted, setCuratedPreviewMounted] = useState(false);
   const cloudMarketplaces =
     catalog?.systemMarketplaces ?? NO_CLOUD_MARKETPLACES;
   const cloudCuratedPlugins =
     catalog?.curatedPlugins ?? NO_CLOUD_CURATED_PLUGINS;
-  // The page's tabs, rendered above this, hide Agents once the list says the
-  // account cannot read it.
   const agentsUnavailable =
     !guest && sharedAgentsEnabled && !shares.agentsAvailable;
   useEffect(() => {
     setAgentsUnavailable(agentsUnavailable);
   }, [agentsUnavailable, setAgentsUnavailable]);
   const curatedMcpServers = cloudMcp?.curatedServers ?? NO_CURATED_MCP;
-  // The catalog serves an empty list while its read is pending or failed. That
-  // is not "this account has no connections": it must not drop device rows.
   const accountConnections =
     cloudMcp && (cloudMcp.phase === 'ready' || cloudMcp.connections.length > 0)
       ? cloudMcp.connections
@@ -1239,8 +1080,6 @@ export function UnifiedMarketplace({
     connection: AccountMcpConnection;
     scope: string;
   } | null>(null);
-  // A sign-in's "All projects" choice claims once its account connects,
-  // whichever connector is open (CAN-8552).
   useWebMcpSignInPlacementDriver(
     cloudMcp && cloudMcp.phase !== 'loading' ? cloudMcp.connections : null,
   );
@@ -1267,8 +1106,6 @@ export function UnifiedMarketplace({
     : undefined;
   const mcpEditAccount =
     mcpAccountEditor?.scope === mcpScope ? mcpAccountEditor.connection : null;
-  // A provider connector belongs to the desktop whose synced inventory named
-  // it; another viewer, computer or synced desktop closes its panel.
   const [connectorPanelName, setConnectorPanelName] =
     useProviderConnectorSelection(
       JSON.stringify([
@@ -1282,10 +1119,6 @@ export function UnifiedMarketplace({
     () => marketplaceMcpRows(desktopMcpRows, accountConnections),
     [accountConnections, desktopMcpRows],
   );
-  // Installed status from the selected computer, live over direct Remote
-  // Control (CAN-7442). Read-only, with its reason, while no computer is
-  // selected or its connection can't take changes. An uninstall's removed
-  // targets are kept for this computer until the synced rows agree.
   const { replace: replaceOverlay } = overlayStore;
   const selectedDeviceId = computer.deviceId;
   const computerEpoch = useMemo(
@@ -1307,8 +1140,6 @@ export function UnifiedMarketplace({
     unsupportedReason: NO_DESKTOP_STATUS_REASON,
     generation: computer.generation,
     onRemoved: computer.recordRemovalReceipt,
-    // Status follows this tab's scope, not the paired computer's (CAN-7860).
-    // Scoping off sends no scope; a scope still loading defers the read.
     context: contextEnabled
       ? contextLoaded
         ? workspaceContext
@@ -1319,8 +1150,6 @@ export function UnifiedMarketplace({
     computer.connection === 'live' && installedStatus.state.kind === 'ready'
       ? installedStatus.state.snapshot
       : null;
-  // The status that belongs to the rows shown: live once they are proved to
-  // be this computer's, otherwise the one synced with them (CAN-10033).
   const listingNames = useMemo(
     () =>
       pluginListingNames(
@@ -1329,8 +1158,6 @@ export function UnifiedMarketplace({
       ),
     [matchedInstallId, liveSnapshot, inventory?.installedItems],
   );
-  // A request for the computer can still return the account fallback.
-  // Reconcile its live receipts with cached rows only when they're proven.
   const overlayRows = matchedInstallId !== null ? syncedDesktop.rows : null;
   const marketplaceListComplete =
     inventory?.marketplaces != null &&
@@ -1393,7 +1220,6 @@ export function UnifiedMarketplace({
         () => buildMarketplaceEntries({ ...input, ...NO_DESKTOP_ROWS }),
       );
       return {
-        // With no desktop rows to wait for, the cloud read is the page load.
         phase:
           cloudOnly && cloudPhase === 'loading' ? 'loading' : desktop.phase,
         cloudPhase,
@@ -1446,8 +1272,6 @@ export function UnifiedMarketplace({
     retryShares();
   }, [automationsFailed, retryAutomations, retryShares]);
   const toasts = useRemoteControlToastStore();
-  // Running a workflow needed the paired desktop's Portal session (CAN-4845),
-  // which is retired (CAN-5986): Run renders disabled with the shared reason.
   const workflowActions = useMemo(
     (): CustomizeWorkflowActions => ({
       capabilities: WEB_CAPABILITIES,
@@ -1528,7 +1352,6 @@ export function UnifiedMarketplace({
     () => entries.filter((entry) => marketplaceEntryInTab(entry, activeFilter)),
     [entries, activeFilter],
   );
-  // Public directory navigation and account cursor lists remain independent.
   const cloudPaging: readonly {
     kind: CloudListKind;
     paging: RemoteControlSharedPaging | null | undefined;
@@ -1559,7 +1382,6 @@ export function UnifiedMarketplace({
         : activeFilter === 'app'
           ? []
           : [{ kind: activeFilter, paging: shares.paging[activeFilter] }];
-  // Rows the server matched are kept as matched (`searchKeepingServerMatches`).
   const servedQuery = catalog?.paging.query ?? null;
   const serverRowIds = useMemo(() => {
     const ids = new Set<string>();
@@ -1626,8 +1448,6 @@ export function UnifiedMarketplace({
     );
     return () => mcpStartRequests?.setCatalogRefresh(undefined);
   }, [mcpStartRequests, refreshAccountConnections, getConnectionReadStarted]);
-  // OAuth callbacks and focus use the same read as manual recovery while
-  // a saved Add waits for the account list.
   useMcpCatalogRefresh(
     cloudMcp?.canConnect === true,
     mcpStartRequests?.refreshForCatalogEvent ?? refreshAccountConnections,
@@ -1644,33 +1464,23 @@ export function UnifiedMarketplace({
         cloudMcp.connectionRead,
       );
   }, [cloudMcp, mcpStartRequests]);
-  // The synced caller rebuilds `syncControls` every render; depend on its
-  // stable callback so `entryStatus` keeps its identity.
   const refreshSynced = syncControls?.refresh;
   const reloadInventory = useCallback((): void => {
-    // Refresh stored lanes through the desktop's existing sync path.
     if (refreshSynced) {
       refreshSynced();
       return;
     }
     retryInventory?.();
   }, [refreshSynced, retryInventory]);
-  // Row removal acts on the selected computer behind the shared confirmation
-  // (CAN-7442); without a live computer the row menu offers no removal item
-  // (CAN-4840). Dispatch and status outcomes share one identity: withdrawing
-  // inventory proof retires it even if the same install is reverified later.
   const computerScope = JSON.stringify([computer.generation, matchedInstallId]);
   const actionScope = useMemo(
     () => ({ computerScope, computerEpoch, viewerId, viewerContextKey }),
     [computerScope, computerEpoch, viewerId, viewerContextKey],
   );
-  // Account outcomes belong to the viewer and live leg, not desktop proof.
   const accountRemovalScope = useMemo(
     () => ({ computerEpoch, navigationAccountId, viewerId, viewerContextKey }),
     [computerEpoch, navigationAccountId, viewerId, viewerContextKey],
   );
-  // Device outcomes survive a gap in proof for the same install, not an
-  // inventory tombstone or a different install.
   const deviceRemovalScope = useMemo(
     () => ({ accountRemovalScope, removalInstallId }),
     [accountRemovalScope, removalInstallId],
@@ -1690,7 +1500,6 @@ export function UnifiedMarketplace({
       scope: actionScope,
       removalScopeFor,
       ...targets,
-      // Even in cloud-only mode a stale cached row must name a listed item.
       addListings: cloudEntries ?? entries,
       uninstallInstalled,
     };
@@ -1740,8 +1549,6 @@ export function UnifiedMarketplace({
         canConfirm: (target) =>
           authorizedTargets.remove.has(installedItemTargetKey(target)),
       },
-      // Success can leave no removable rows. Refresh from the currently
-      // committed binding, but never from a callback for a retired scope.
       onUninstalled: (): void => {
         const current = currentTargets.current;
         if (
@@ -1767,8 +1574,6 @@ export function UnifiedMarketplace({
           }
         : {}),
       statusScope: actionScope,
-      // The row's confirmation lists the linked copies it removes from this
-      // snapshot, as the desktop does (CAN-9864).
       snapshot: installedStatus.state,
       onWarning: (message: string): void => {
         toasts.add({ type: 'warning', message });
@@ -1819,9 +1624,6 @@ export function UnifiedMarketplace({
         : [],
     [activeBrowseGroup, deferredCategoryQuery],
   );
-  // Only rows the server matched override the shared search: a locally
-  // ranked grouped row would also admit listings its query never matched,
-  // once All search offers each listing as its own row.
   const serverMatchedIds = useMemo(() => [...serverRowIds], [serverRowIds]);
   const guestGate = useGuestGate();
   const hasCloudMcp = cloudMcp !== null;
@@ -1852,7 +1654,6 @@ export function UnifiedMarketplace({
   const [needsYouSignInAccount, setNeedsYouSignInAccount] = useState<{
     scope: string;
     connectionId: string;
-    /** The panel entry Sign in opened, and the start it owns. */
     entryId: string;
     targetKey: string;
   } | null>(null);
@@ -1865,10 +1666,6 @@ export function UnifiedMarketplace({
     detach: detachNeedsYouSignIn,
     reset: resetNeedsYouSignIn,
   } = needsYouSignIn;
-  // Only the panel Sign in opened, still showing that account, shares its
-  // start. Once no panel does (closed, moved to another entry, or a refresh
-  // removed the account), stop waiting on it: a late reply must not take
-  // the person into a sign-in they can no longer see.
   const handsNeedsYouSignIn =
     needsYouSignInAccount !== null &&
     needsYouSignInAccount.scope === mcpScope &&
@@ -1883,8 +1680,6 @@ export function UnifiedMarketplace({
     handedNeedsYouSignIn.current = handsNeedsYouSignIn;
     if (handed && !handsNeedsYouSignIn && needsYouSignInAccount !== null) {
       detachNeedsYouSignIn(needsYouSignInAccount.targetKey);
-      // A token or client secret typed there and never submitted goes with
-      // the panel: the next Sign in must not send it.
       resetNeedsYouSignIn(needsYouSignInAccount.targetKey);
     }
   }, [
@@ -1930,8 +1725,6 @@ export function UnifiedMarketplace({
             server.key === serverKey && curatedMcpDesktopOnly(server),
         );
       }
-      // The list's own id for this connector, so the panel resolves the
-      // catalog entry with its integration and versions.
       const id = unifiedEntryIdForRef({ type: 'curated-mcp', key: serverKey });
       if (!curated || id === null) return false;
       selectMcpPanelEntry({
@@ -1991,9 +1784,6 @@ export function UnifiedMarketplace({
             )
           : undefined;
       if (!target) {
-        // Pending, disconnected, or the server asks for a sign-in this list
-        // doesn't show yet: open the account, whose own controls log in, and
-        // re-read it so they match the server.
         openNeedsYouAccount(connection.serverKey, connectionId);
         void cloudMcp?.refreshConnections();
         return;
@@ -2033,8 +1823,6 @@ export function UnifiedMarketplace({
         return;
       }
       detailSelectionGeneration.current += 1;
-      // A curated template opens in its preview, as on desktop; reading its
-      // content needs an account.
       if (entry.ref.type === 'curated-pipeline') {
         if (guest)
           guestGate.interceptSignIn({
@@ -2088,8 +1876,6 @@ export function UnifiedMarketplace({
     (entry: UnifiedPluginEntry): void => {
       const path = entryPath(entry, mcpRows);
       if (interceptEntryAction(path)) return;
-      // A plugin's Add installs on the selected computer from its detail
-      // page, which starts it once the connection is live (CAN-7442).
       const current = currentTargets.current;
       if (
         path &&
@@ -2122,8 +1908,6 @@ export function UnifiedMarketplace({
     ],
   );
 
-  // A requirement chip names the integration card a multi-key plugin needs;
-  // it opens that card the way the card itself opens (REG-3033).
   const openEntryId = useCallback(
     (entryId: string): void => {
       const entry = entries.find((candidate) => candidate.id === entryId);
@@ -2175,11 +1959,7 @@ export function UnifiedMarketplace({
           reason: reason ?? MCP_MANAGEMENT_REASONS.noTarget,
         };
       },
-      // A device server's details here only point to its desktop, with no
-      // test or configuration picker; its Reconnect stays on the desktop.
       reconnectsInDetails: (entry) => !mcpRowHasDeviceServer(entry),
-      // A row with Cloud account connections opens the account panel, which
-      // only removes those; its device server is deleted from the desktop app.
       removesDeviceServer: (entry) =>
         !(
           hasCloudMcp &&
@@ -2189,8 +1969,6 @@ export function UnifiedMarketplace({
           ) ??
             entry.placement !== 'desktop')
         ),
-      // A device server signs in on its desktop; an account connection signs
-      // in through the same flow its card opens.
       connect: (entry) =>
         entry.placement === 'desktop'
           ? { available: false, reason: MCP_MANAGEMENT_REASONS.desktopOnly }
@@ -2282,7 +2060,6 @@ export function UnifiedMarketplace({
     },
     [shares.skills, shares.collections, shares.agents, shares.plugins],
   );
-  // An item created from the Add menu opens its detail, as its row would.
   const openCreatedCustomItem = useOpenCreatedCustomItem(entries, openEntry);
 
   const inventoryStatus =
@@ -2292,7 +2069,6 @@ export function UnifiedMarketplace({
         syncControls={{ ...syncControls, refresh: reloadInventory }}
       />
     ) : null;
-  // Notices about the data this renders, shown above it.
   const dataNotices =
     failedCloudLists !== null ||
     cloudPhase === 'error' ||
@@ -2332,15 +2108,11 @@ export function UnifiedMarketplace({
         )}
       </>
     ) : null;
-  // The page hides its header while a category page is open; a category that
-  // no longer exists closes it.
   useEffect(() => {
     if (chrome === 'outside' && browseSectionId !== null && !activeBrowseGroup)
       setBrowseSectionId(null);
   }, [activeBrowseGroup, browseSectionId, chrome, setBrowseSectionId]);
 
-  // Saved public pipelines the server matched keep their place, as in
-  // discovery; the typed query narrows the desktop inventory locally.
   const ownedPipelineResults = searchKeepingServerMatches(
     filterMarketplaceEntries(entries.filter(isOwnedPipelineEntry), {
       kindFilter: 'pipeline',
@@ -2354,8 +2126,6 @@ export function UnifiedMarketplace({
     ...ownedPipelineResults.pipelines,
   ];
 
-  // What follows the list. New Customize holds it back with the list while
-  // the first reads are on their way; off, it renders after the list.
   const listFooter = (
     <>
       {cloudPaging.map(({ kind, paging }) =>
@@ -2676,10 +2446,6 @@ export function UnifiedMarketplace({
                   onInstalledExpandedChange={ui.setInstalledExpanded}
                   focusSection={ui.focusInstalled ? 'installed' : null}
                   onFocusSectionSettled={ui.settleInstalledFocus}
-                  // The account's MCP connections join the installed rows
-                  // after their own read; a failed read stops the wait too.
-                  // Only tabs that list them wait, and only on the first read:
-                  // a retry or re-read keeps the list on screen.
                   installedRowsPending={
                     !cloudFirstReadDone &&
                     cloudPhase === 'loading' &&
@@ -2695,8 +2461,6 @@ export function UnifiedMarketplace({
                   onRetryInventory={reloadInventory}
                   installedUnavailable={{
                     title: 'Desktop installed items aren’t available',
-                    // The guest copy names the step its button takes; a
-                    // signed-in account connects from the page banner.
                     body: guest
                       ? 'Log in, then connect a desktop to see its installed items.'
                       : 'Browse and your account’s available items are listed here. Connect a desktop to see its installed items.',
@@ -2714,9 +2478,7 @@ export function UnifiedMarketplace({
                       >
                         Log in
                       </Button>
-                    ) : // A pairable desktop's Connect desktop is the page
-                    // banner's; one button, not two (CAN-4261).
-                    undefined,
+                    ) : undefined,
                   }}
                   browseActions={
                     <PluginsPipelineFilters
@@ -2849,7 +2611,6 @@ export function UnifiedMarketplace({
   );
 }
 
-/** When the synced inventory was read, and the control to read it again. */
 export function MarketplaceInventoryStatus({
   inventory,
   syncControls,
@@ -2892,24 +2653,15 @@ export interface RemoteControlPluginsPageProps {
   viewerId?: string | null;
   viewerContextKey?: string | null;
   pipelinesHome?: boolean;
-  /** The server-loaded public catalog; see {@link UnifiedMarketplace}. */
   catalog?: MarketplaceCatalogView | null;
   initialFilter?: RemoteControlPluginsFilter;
-  /** No account: no session at all, or an anonymous browser session. */
   guest?: boolean;
   remoteControlEntitled?: boolean;
-  /** Account MCP connections, resolved on the server for the principal. */
   accountMcpEnabled?: boolean;
-  /** Shared custom agents, resolved on the server for the principal. */
   sharedAgentsEnabled?: boolean;
-  /** Account principal plus the cloud marketplace flag, resolved on the server. */
   marketplaceSourcesEnabled?: boolean;
 }
 
-/**
- * The account's MCP catalog and connections. Rendered inside the lists'
- * data region, so it starts from the first screen's reads.
- */
 function useMarketplaceCloudMcp(
   accountMcpEnabled: boolean,
 ): CloudMcpCatalog | null {
@@ -2924,7 +2676,6 @@ function useMarketplaceCloudMcp(
   });
 }
 
-/** A failed OAuth callback, shown above the list until the next attempt. */
 function useMcpCallbackNotice(accountMcpEnabled: boolean): ReactNode {
   const failure = useMcpCallbackFailure();
   return accountMcpEnabled && failure ? (
@@ -2940,33 +2691,19 @@ function useMcpCallbackNotice(accountMcpEnabled: boolean): ReactNode {
   ) : null;
 }
 
-/** What every part of the page reads besides the visitor's own state. */
 interface MarketplacePageContext {
   readonly viewerId: string | null;
   readonly viewerContextKey: string | null;
   readonly pipelinesHome: boolean;
   readonly ui: MarketplaceUi;
-  /** The server-loaded public catalog; see {@link UnifiedMarketplace}. */
   readonly catalog: MarketplaceCatalogView | null;
   readonly accountMcpEnabled: boolean;
   readonly sharedAgentsEnabled: boolean;
   readonly marketplaceSourcesEnabled: boolean;
   readonly callbackNotice: ReactNode;
-  /**
-   * The marketplace lists the account's cloud catalog or the public catalog
-   * whatever the desktop's state, so its title, search and tabs render
-   * outside its data regions, from the first paint.
-   */
   readonly listed: boolean;
 }
 
-/**
- * The Marketplace. For an account, its title, search and tabs, and the state
- * a visitor changes in them, render once, outside the data regions
- * (CAN-3751). The lists, the sync status and the desktop notices are data
- * regions: the server streams them in filled as soon as the first screen's
- * reads arrive.
- */
 export function RemoteControlPluginsPage({
   viewerId = null,
   viewerContextKey = null,
@@ -2984,9 +2721,6 @@ export function RemoteControlPluginsPage({
     params?.has('mcpServer') || params?.has('mcpConfig');
   const unavailableTarget =
     hasAccountMcpTarget && (guest || !accountMcpEnabled);
-  // A guest is a different tree, not a flag on the account one: nothing below
-  // `AccountRemoteControlPluginsPage` (session discovery, inventory, account MCP,
-  // share and automation reads) may mount for a visitor with no account.
   const content = guest ? (
     <GuestRemoteControlPluginsPage
       catalog={catalog}
@@ -3021,11 +2755,6 @@ export function RemoteControlPluginsPage({
 const NO_REFRESH = (): Promise<void> => Promise.resolve();
 const NO_RETRY = (): void => undefined;
 
-/**
- * The Marketplace for a visitor with no account, rendered from the server's
- * seeds alone. It issues no client catalog request — not even for a lane the
- * server seeded empty — and never asks for a browser portal session.
- */
 function GuestRemoteControlPluginsPage({
   catalog,
   initialFilter,
@@ -3035,8 +2764,6 @@ function GuestRemoteControlPluginsPage({
   initialFilter: RemoteControlPluginsFilter;
   pipelinesHome: boolean;
 }): JSX.Element {
-  // The curated MCP cards open the same panel an account sees; without an
-  // account it explains that connecting needs one.
   const cloudMcp = useMemo(
     (): CloudMcpCatalog => ({
       phase: 'ready',
@@ -3061,10 +2788,6 @@ function GuestRemoteControlPluginsPage({
   );
 }
 
-/**
- * The Marketplace for an account. Its title, search and tabs, and the state a
- * visitor changes in them, render once, outside the data regions (CAN-3751).
- */
 function AccountRemoteControlPluginsPage({
   viewerId,
   viewerContextKey,
@@ -3087,10 +2810,6 @@ function AccountRemoteControlPluginsPage({
   readonly marketplaceSourcesEnabled: boolean;
 }): JSX.Element {
   const ui = useMarketplaceUiState(initialFilter, catalog, pipelinesHome);
-  // The current rail row clicked on this root route (QA, 2026-10-23): the
-  // route's tab again, in place, with the search typed into it cleared, as on
-  // desktop. An open category is deeper, so the section mounts fresh
-  // instead. A routed search lives in `?q=`, which the row's href drops.
   const { setFilter, setQuery, setInstalledStatusFilter, routed } = ui;
   useSidebarSectionRoot(
     useContext(PluginsSectionRootContext),
@@ -3098,7 +2817,6 @@ function AccountRemoteControlPluginsPage({
     (): void => {
       setFilter(initialFilter);
       if (!routed) setQuery('');
-      // The status filter belongs to the tab being reset (CAN-4838).
       setInstalledStatusFilter(null);
     },
   );
@@ -3127,7 +2845,6 @@ function AccountRemoteControlPluginsPage({
   );
 }
 
-/** The page's title, search and tabs, outside its data regions. */
 function MarketplacePageHeader({
   page,
   status,
@@ -3138,14 +2855,10 @@ function MarketplacePageHeader({
   readonly notices?: ReactNode;
 }): JSX.Element | null {
   const { ui, catalog, sharedAgentsEnabled, accountMcpEnabled } = page;
-  // The same availability the lists compute, from what the page already has.
   const publicAgents = catalog?.publicAgentsAvailable ?? false;
-  // Server flag and account (route props) plus the client capability.
   const sourcesAvailable =
     useMarketplaceSourcesAccess().client !== null &&
     page.marketplaceSourcesEnabled;
-  // New Customize (CAN-6809) shows its own tabs, with Agents only where
-  // agents are listed; Collections stays reachable through Only collections.
   const discoveryEnabled = useCustomizeDiscoveryEnabled();
   const tabs = useMemo(
     () =>
@@ -3173,7 +2886,6 @@ function MarketplacePageHeader({
     return (
       <RemoteControlPipelinesHeader ui={ui} status={status} notices={notices} />
     );
-  // An open category page replaces the header, as it does inline.
   if (ui.browseSectionId !== null) return null;
   return (
     <MarketplaceHeader
@@ -3191,7 +2903,6 @@ function MarketplacePageHeader({
   );
 }
 
-/** Page-level notices, laid out as the marketplace lays out its own. */
 function MarketplaceNotices({
   children,
 }: {
@@ -3207,12 +2918,6 @@ function MarketplaceNotices({
   );
 }
 
-/**
- * The lists' placeholder while the first-screen reads arrive. New Customize
- * shows the spinner its list shows until the first load settles, at the
- * list's offset, so a cold load never flashes the old skeleton first. The
- * Pipelines home, and Customize with the flag off, keep the list skeleton.
- */
 function MarketplaceListsFallback({
   page,
 }: {
@@ -3233,8 +2938,6 @@ function UnentitledRemoteControlPluginsPage({
 }: {
   readonly page: MarketplacePageContext;
 }): JSX.Element {
-  // Without Remote Control there is no desktop to browse, but the account's
-  // own MCP servers still are; the plan prompt moves above that list.
   if (!page.listed)
     return <RemoteControlPluginsConnectPrompt remoteControlEntitled={false} />;
   return (
@@ -3255,7 +2958,6 @@ function UnentitledRemoteControlPluginsPage({
   );
 }
 
-/** The marketplace's lists, with the cloud catalog read inside their region. */
 function MarketplaceLists({
   page,
   chrome,
@@ -3289,19 +2991,13 @@ function MarketplaceLists({
   );
 }
 
-/**
- * Where the desktop's inventory comes from: the synced inventory, since no
- * desktop is paired with this browser (CAN-5986).
- */
 type MarketplaceMode =
   | {
       readonly kind: 'synced';
       readonly inventory: SyncedDesktopInventory;
       readonly degraded: boolean;
     }
-  /** The cloud lists alone, under `banner`. */
   | { readonly kind: 'cloud-only'; readonly banner: ReactNode }
-  /** No marketplace: `screen` in its place. */
   | { readonly kind: 'screen'; readonly screen: ReactNode };
 
 interface MarketplaceDesktop {
@@ -3318,14 +3014,11 @@ function marketplaceMode(
       ? synced.phase.inventory
       : null;
   if (syncedInventory)
-    // Synced mode (CAN-2830): the cloud store answers.
     return {
       kind: 'synced',
       inventory: syncedInventory,
       degraded: synced.phase.kind === 'ready' && synced.phase.degraded,
     };
-  // A listed marketplace keeps its cloud lists under whatever the desktop's
-  // state is; otherwise that state is the page.
   const either = (
     status: ReactNode,
     screen: ReactNode = status,
@@ -3335,8 +3028,6 @@ function marketplaceMode(
       : { kind: 'screen', screen };
   if (synced.phase.kind === 'loading')
     return either(
-      // A listed page renders its lists right away; the banner slot above
-      // the search stays empty instead of a tall lone spinner (CAN-4261).
       null,
       <div
         className="flex justify-center py-16"
@@ -3351,7 +3042,6 @@ function marketplaceMode(
   );
 }
 
-/** The desktop's state as the data regions see it (see the inventory hook). */
 function useRegionDesktop(desktop: MarketplaceDesktop): MarketplaceDesktop {
   const synced = useSyncedDesktopInventoryInRegion(desktop.synced);
   return synced === desktop.synced
@@ -3363,7 +3053,6 @@ function useRegionDesktop(desktop: MarketplaceDesktop): MarketplaceDesktop {
       };
 }
 
-/** The lists, or the screen that replaces them: a data region. */
 function MarketplaceModeBody({
   page,
   desktop: outerDesktop,
@@ -3377,9 +3066,6 @@ function MarketplaceModeBody({
   const mode = marketplaceMode(page, desktop);
   switch (mode.kind) {
     case 'synced': {
-      // The listed layout shows the paused notice above the search
-      // (`MarketplaceModeNotices`); only the inline layout carries it here,
-      // so each layout shows it exactly once (CAN-7262).
       const pause =
         chrome === 'inline' ? syncedInventoryPause(mode.inventory) : null;
       return (
@@ -3426,7 +3112,6 @@ function MarketplaceModeBody({
   }
 }
 
-/** When the synced inventory was read: a data region under the title. */
 function MarketplaceModeStatus({
   page,
   desktop: outerDesktop,
@@ -3444,7 +3129,6 @@ function MarketplaceModeStatus({
   ) : null;
 }
 
-/** Reserve the common Connect notice's intrinsic height only while reads wait. */
 function MarketplacePendingConnection(): JSX.Element {
   return (
     <div
@@ -3458,7 +3142,6 @@ function MarketplacePendingConnection(): JSX.Element {
   );
 }
 
-/** The desktop's state above the search: a data region. */
 function MarketplaceModeNotices({
   page,
   desktop: outerDesktop,
@@ -3500,7 +3183,6 @@ function RemoteControlPluginsMain({
       className="mx-auto w-full max-w-7xl px-4 py-8 sm:px-6 lg:px-8"
       data-testid="remote-control-plugins-page"
     >
-      {/* The lists' first-screen spinner hands over to the list's own. */}
       <CustomizeFirstLoadContinuity>{children}</CustomizeFirstLoadContinuity>
     </main>
   );
@@ -3511,11 +3193,6 @@ function EntitledRemoteControlPluginsPage({
 }: {
   readonly page: MarketplacePageContext;
 }): JSX.Element {
-  // The page itself is gated on Remote Control availability and this branch
-  // on entitlement, the inventory read's own gate (CAN-6037). With no desktop
-  // paired with this browser, Refresh re-reads the store (CAN-2830). With a
-  // computer selected, its rows are the ones live changes act on (CAN-7442),
-  // never another computer's.
   const { deviceId, connection, generation } = useMarketplaceComputer();
   const synced = useSyncedDesktopInventory({
     relayDeviceId: deviceId,
@@ -3534,8 +3211,6 @@ function EntitledRemoteControlPluginsPage({
     },
   };
   if (!page.listed)
-    // Without a listing of its own, the page may be one of the desktop's
-    // screens instead of a marketplace, so all of it waits for the reads.
     return (
       <RemoteControlPluginsMain>
         <FirstScreenRegion

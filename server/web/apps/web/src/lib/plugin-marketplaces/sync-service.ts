@@ -25,7 +25,6 @@ interface StoredMarketplaceForSync {
   syncStatus: 'PENDING' | 'SYNCED' | 'ERROR';
   syncGeneration: number;
   plugins: Array<{ pluginKey: string; contentHash: string | null }>;
-  /** Present so SYSTEM seeds keep their operator-chosen display name. */
   ownerType?: 'USER' | 'TEAM' | 'ORGANIZATION' | 'SYSTEM';
   displayName?: string;
 }
@@ -39,12 +38,6 @@ export interface MarketplaceDiff {
   changed: string[];
 }
 
-/**
- * The staged snapshot's per-plugin preview metadata. Carried on every sync
- * result because a staged (not yet promoted) marketplace has no
- * `marketplacePlugin` rows — this is the only way the confirmation UI can
- * show the user what a confirm would install.
- */
 export interface MarketplaceSyncResultPlugin {
   harnessCompatibility?: HarnessCompatibility;
   pluginKey: string;
@@ -53,11 +46,8 @@ export interface MarketplaceSyncResultPlugin {
   syncError: string | null;
   hooksStripped: boolean;
   mcpOnly: boolean;
-  /** GitHub tree URL of the plugin root at the previewed commit. */
   sourceUrl: string | null;
-  /** Declared plugin manifest license; null when the manifest has none. */
   license: string | null;
-  /** Plugin-level roll-up of the advisory skill audit; null when none was stored. */
   securityAudit: SkillAuditResult | null;
 }
 
@@ -67,9 +57,6 @@ export interface MarketplaceSyncResult {
   revision: string;
   diff: MarketplaceDiff;
   plugins: MarketplaceSyncResultPlugin[];
-  // The generation this sync attempt claimed. Clients pass it back with
-  // staged cleanup DELETEs as an ownership token: any other flow's later
-  // sync claims a newer generation, so a stale cleanup matches nothing.
   syncGeneration: number;
 }
 
@@ -96,15 +83,7 @@ export interface PluginMarketplaceSyncStore {
 export interface MarketplaceSyncDependencies {
   loadSnapshot?: typeof loadMarketplaceSnapshot;
   requireConfirmation?: boolean;
-  // Reports the generation this sync successfully claimed. Registration uses
-  // it to scope failed-sync cleanup to its OWN sync attempt: a concurrent
-  // adopter's later sync claims a newer generation, so a generation-
-  // conditioned delete can never remove a row another flow is working on.
   onClaimed?: (syncGeneration: number) => void;
-  /**
-   * The snapshot a desktop marketplace's upload built (CAN-6176 D13). A
-   * desktop marketplace changes only this way; a sync without it is refused.
-   */
   uploadedSnapshot?: () => Promise<MarketplaceSnapshot>;
 }
 
@@ -205,7 +184,6 @@ function syncResultPlugins(
   }));
 }
 
-/** Stage completely, optionally diff, then promote in one store transaction. */
 export async function syncPluginMarketplace(
   store: PluginMarketplaceSyncStore,
   id: number,
@@ -251,9 +229,6 @@ export async function syncPluginMarketplace(
         );
     const diff = diffMarketplacePlugins(marketplace.plugins, snapshot.plugins);
     const plugins = syncResultPlugins(snapshot);
-    // A SYSTEM seed is named by the operator, not by the upstream manifest;
-    // an allowlisted subset of `openai/plugins` must not promote as
-    // "openai-curated" as if it were the whole catalog.
     const promotable: MarketplaceSnapshot =
       marketplace.ownerType === 'SYSTEM' &&
       marketplace.displayName !== undefined
@@ -345,7 +320,6 @@ export function prismaPluginMarketplaceSyncStore(): PluginMarketplaceSyncStore {
           FOR UPDATE
         `);
         if (locked[0]?.sync_generation !== syncGeneration) return false;
-        // This transaction also collects orphans, so avoid a shared-to-exclusive lock upgrade.
         await lockCapabilityBlobReferences(tx, 'exclusive');
         const previousPlugins = await tx.marketplacePlugin.findMany({
           where: { marketplaceId: id },
@@ -496,12 +470,6 @@ export async function deletePluginMarketplaceInDb(
         codexProjectionManifest: true,
       },
     });
-    // onlyIfStaged makes cleanup deletion state-conditional INSIDE the
-    // transaction: a confirmation that promoted the row (pinning a revision)
-    // concurrently can never lose it to a stale client cleanup DELETE.
-    // expectedSyncGeneration narrows further to one specific sync attempt: a
-    // concurrent adopter's sync claims a newer generation, so the creator's
-    // failed-sync cleanup matches nothing once an adopter is active.
     const deleted = await tx.pluginMarketplace.deleteMany({
       where: {
         id,

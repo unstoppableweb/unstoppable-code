@@ -31,24 +31,13 @@ export const EMPTY_OWNER_DEPARTURES: OwnerDeparturesSnapshot = {
   error: null,
 };
 
-/**
- * The signed-in account's owner departure notices (CAN-5120), one copy shared
- * by the rail and the lost-chat panel so dismissing in either clears both.
- * Reads are unscoped: a recipient keeps notices from an organization they left.
- */
 export class SharedContainerOwnerDeparturesStore {
   private snapshot = EMPTY_OWNER_DEPARTURES;
   private readonly listeners = new Set<() => void>();
   private accountKey: string | null = null;
   private listRetryAt = 0;
-  /** Bumped by each read, so only the newest answer lands. */
   private loadEpoch = 0;
-  /** Bumped on an account change, so an earlier account's answers cannot land. */
   private sessionEpoch = 0;
-  /**
-   * A read that left the server before a delete still carries the notice. Ids
-   * are never reused, so this filter is safe for the rest of the session.
-   */
   private readonly dismissedIds = new Set<string>();
 
   constructor(private readonly fetchImpl: OwnerDeparturesFetch) {}
@@ -68,7 +57,6 @@ export class SharedContainerOwnerDeparturesStore {
   ): OwnerDeparturesSnapshot =>
     accountKey === this.accountKey ? this.snapshot : EMPTY_OWNER_DEPARTURES;
 
-  /** Follows the signed-in account (`null`: none). */
   activate(accountKey: string | null): void {
     if (accountKey !== this.accountKey) {
       this.accountKey = accountKey;
@@ -111,7 +99,6 @@ export class SharedContainerOwnerDeparturesStore {
         throw new Error('Invalid notice listing');
       }
     } catch {
-      // Keep what is listed: a failed read says nothing about the notices.
       if (epoch === this.loadEpoch) {
         this.publish({
           ...this.snapshot,
@@ -151,7 +138,6 @@ export class SharedContainerOwnerDeparturesStore {
     else await this.refresh(accountKey);
   };
 
-  /** The notice stays listed until the server has answered; never rejects. */
   dismiss = async (
     accountKey: string | null,
     noticeId: string,
@@ -216,8 +202,6 @@ export class SharedContainerOwnerDeparturesStore {
       if (response.status === 401 || response.status === 403)
         return 'account-changed';
       if (response.ok) return 'dismissed';
-      // Only the typed answer means "gone": a bare 404 says nothing about
-      // this notice.
       if (response.status !== 404) return 'failed';
       const body: unknown = await response.json();
       return typeof body === 'object' &&

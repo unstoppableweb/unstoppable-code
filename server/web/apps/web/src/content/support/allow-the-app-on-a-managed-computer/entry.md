@@ -28,7 +28,7 @@ Only the people who manage your computer can change a security policy. The first
 ## What you can do first
 
 1. On the notice, select **Restart app**, or **Try again** if the notice shows it. A restart fixes a service that failed to start for a one-time reason.
-2. If the notice comes back, select **Copy diagnostics** on it. The app copies a short summary of the service's state, with codes and counts only. It holds no file contents, paths, or messages.
+2. If the notice comes back, select **Copy diagnostics** on it. If the app doesn't open and shows an error page instead, select **Copy details** there. The app copies a short summary of the service's state, with codes and counts only. It holds no file contents, paths, or messages.
 3. Send the copied text to your IT team with a link to this page.
 
 The notice may name a specific cause instead:
@@ -71,7 +71,7 @@ The app updates itself, and every update changes the hash of each file. A rule t
 
 - [Update the app](/support/troubleshooting/update-the-app) explains how updates arrive.
 - [Fix common error messages](/support/troubleshooting/fix-common-error-messages) covers other background service messages.
-- [Contact support](/support/troubleshooting/contact-support) if the app is still blocked after the rule is in place. Include the text from **Copy diagnostics**.
+- [Contact support](/support/troubleshooting/contact-support) if the app is still blocked after the rule is in place. Include the text from **Copy diagnostics** or **Copy details**.
 
 ## Frequently Asked Questions
 

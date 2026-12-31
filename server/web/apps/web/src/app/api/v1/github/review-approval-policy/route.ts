@@ -10,11 +10,6 @@ import {
 import { parseJsonBody, teamErrorResponse } from '@/lib/teams/route-support';
 import { getCurrentSessionUser, jsonError } from '@/lib/session-user';
 
-/**
- * The code review approval policy of an organization
- * (`owner=organization&organizationId=<id>`) or the signed-in person
- * (`owner=personal`). Thin: the service authorizes and validates.
- */
 export const GET = v1Route(
   'github/review-approval-policy',
   async (request: Request): Promise<Response> => {
@@ -34,7 +29,6 @@ export const GET = v1Route(
   },
 );
 
-/** Save the whole policy; the body carries the owner. */
 export const PATCH = v1Route(
   'github/review-approval-policy',
   async (request: Request): Promise<Response> => {

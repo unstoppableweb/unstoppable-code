@@ -11,25 +11,13 @@ import {
 } from '@/components/share/use-desktop-launch-probe';
 import { DESKTOP_APP_FALLBACK_WEB_PATH } from '@/lib/smart-links/registry';
 
-// Matches the `lg` action row in `page.tsx` (one button family per surface).
 const INVITE_ACTION_SIZE = 'lg';
 
 interface InviteOpenInAppButtonProps {
-  /** Brand deep-link scheme (`brand.internalName`), resolved per request host. */
   scheme: string;
-  /** Navigation seam for tests (jsdom cannot stub `window.location`). */
   navigate?: DesktopLaunchNavigate;
 }
 
-/**
- * "Open in app" on the invite lander (CAN-5111). Opens desktop Settings →
- * Organizations, which lists pending invitations by the account's verified
- * emails, so the link carries no invite code. When the launch probe says the
- * app never opened, the page stays put: Accept on the web still works, so a
- * note offers the download instead of navigating to it. The note is hedged
- * because the probe guesses: a browser's "Open app?" prompt keeps the page
- * visible past the timer even when the app then opens.
- */
 export function InviteOpenInAppButton({
   scheme,
   navigate = defaultDesktopLaunchNavigate,
@@ -62,10 +50,6 @@ export function InviteOpenInAppButton({
       >
         Open in app
       </Button>
-      {/* Mounted before the failure so the status region is announced. Last
-          and full width so the note never splits the action row; the
-          download is its own action because the marketing card restyles
-          every link in it as a pill. */}
       <div role="status" className="order-last basis-full empty:hidden">
         {launchFailed && (
           <div
@@ -92,7 +76,6 @@ export function InviteOpenInAppButton({
   );
 }
 
-/** `null` when the brand scheme cannot form a link; the button is hidden. */
 function organizationsDeepLink(scheme: string): string | null {
   try {
     return buildDesktopOrganizationsSettingsDeepLink(scheme);

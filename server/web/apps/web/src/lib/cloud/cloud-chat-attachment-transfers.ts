@@ -28,7 +28,6 @@ export async function findCloudChatAttachmentTransfer(
   });
 }
 
-/** Both racing copies return the same immutable winner, including after restart. */
 export async function saveCloudChatAttachmentTransfer(
   input: CloudChatAttachmentTransferScope & {
     readonly sourceRef: CoreAttachmentRef;
@@ -57,8 +56,6 @@ export async function saveCloudChatAttachmentTransfer(
       select: { sourceRef: true, targetRef: true },
     });
   } catch (error) {
-    // Prisma may emulate an empty-update upsert with find/create. A concurrent
-    // unique winner is still authoritative; never overwrite its refs.
     if (
       !(error instanceof Prisma.PrismaClientKnownRequestError) ||
       error.code !== 'P2002'

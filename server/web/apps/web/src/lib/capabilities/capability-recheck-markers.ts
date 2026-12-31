@@ -20,19 +20,6 @@ import {
   CLOUD_CUSTOM_SKILL_SOURCE_ID,
 } from './capability-catalog-service';
 
-/**
- * Recovery markers for selected capabilities a bundle kept but could not
- * carry for a reason that can clear (REG-3042): the curated catalog off, a
- * marketplace ingest that failed or is still rebuilding, files not yet
- * stored, a custom skill that did not parse, a curated MCP server that is
- * desktop only, out of the brand's catalog, or skipped for its connection.
- * The producer stamps each such record with what its cause depended on; the
- * pre-turn check recomputes that and rebuilds only when it moved, so a cause
- * that persists never rebuilds a chat per turn. Both sides call
- * {@link currentRecheckMarkers}, so they agree by construction.
- */
-
-/** Reasons a later change to the capability's source can clear. */
 export const RETRYABLE_CONTENT_REASONS: ReadonlySet<string> = new Set([
   'catalog_disabled',
   'marketplace_sync_failed',
@@ -42,7 +29,6 @@ export const RETRYABLE_CONTENT_REASONS: ReadonlySet<string> = new Set([
   'partial',
 ]);
 
-/** A direct skill or plugin record whose cause can clear. */
 function isRetryableContentRecord(record: CapabilityUnavailable): boolean {
   return (
     record.ref.kind !== 'mcpServer' &&
@@ -52,11 +38,6 @@ function isRetryableContentRecord(record: CapabilityUnavailable): boolean {
   );
 }
 
-/**
- * Reasons a curated MCP server is skipped that a catalog change can clear or
- * turn into gone for good. A connection skip is also marked: its server can
- * still be deleted or delisted, which a rebuild then prunes.
- */
 const CURATED_MCP_RECHECK_REASONS: ReadonlySet<string> = new Set([
   'desktop_only',
   'removed_from_catalog',
@@ -68,11 +49,6 @@ const CURATED_MCP_RECHECK_REASONS: ReadonlySet<string> = new Set([
   'connections_unavailable',
 ]);
 
-/**
- * A curated MCP server record, direct or brought by a plugin, whose cause
- * depends on where the server stands in the catalog. Custom servers have no
- * catalog entry: their deletion is read from the owner's connections.
- */
 function isCuratedMcpRecheckRecord(record: CapabilityUnavailable): boolean {
   return (
     record.ref.kind === 'mcpServer' &&
@@ -82,12 +58,10 @@ function isCuratedMcpRecheckRecord(record: CapabilityUnavailable): boolean {
   );
 }
 
-/** A record that carries a recovery marker. */
 export function isRecheckableRecord(record: CapabilityUnavailable): boolean {
   return isRetryableContentRecord(record) || isCuratedMcpRecheckRecord(record);
 }
 
-/** Stable key of a record's ref, to match a marker to its record. */
 export function recheckKey(record: CapabilityUnavailable): string {
   const { ref } = record;
   return ref.kind === 'skill'
@@ -128,7 +102,6 @@ function sourceOf(record: CapabilityUnavailable): Source | null {
   return null;
 }
 
-/** How long one process trusts the curated projection generation it read. */
 export const CURATED_GENERATION_TTL_MS = 30_000;
 
 let curatedGeneration: {
@@ -150,33 +123,17 @@ function cachedCuratedGeneration(now: number): Promise<string> {
   return value;
 }
 
-/** The workspace owner whose custom skills and marketplaces a bundle reads. */
 export interface RecheckOwner {
   readonly user: CurrentCanopyApiUser;
   readonly ownerOrganizationId: number | null;
 }
 
-/** Options for {@link currentRecheckMarkers}. */
 export interface RecheckMarkerOptions {
-  /** The catalog brand the chat's bundle is built against. */
   readonly brandExternalId: string | null;
-  /**
-   * Who custom skills and marketplaces are read as, by the producer's own
-   * visibility, so one no longer shared with the owner reads as missing;
-   * null when there is no caller to read as.
-   */
   readonly owner: RecheckOwner | null;
   readonly now?: number;
 }
 
-/**
- * The current marker of each record in `records` that carries one, keyed by
- * {@link recheckKey}: every read goes out at once. Curated records are
- * answered from per-process caches; a curated MCP server's cached standing is
- * trusted only when it matches the marker the record carries, and otherwise
- * read fresh, so a stale cache never moves a marker. Every such record gets
- * a marker, so a missing one only ever means a bundle from before markers.
- */
 export async function currentRecheckMarkers(
   records: readonly CapabilityUnavailable[],
   { brandExternalId, owner, now = Date.now() }: RecheckMarkerOptions,
@@ -200,11 +157,6 @@ function curatedMcpMarker(standing: CuratedMcpCloudStanding): string {
   return `curated-mcp:${standing}`;
 }
 
-/**
- * Where each skipped curated server stands for the brand. It holds still while
- * that does, `curated-mcp:missing` included, so a deleted server a plugin
- * still brings does not rebuild every turn.
- */
 async function curatedMcpMarkers(
   records: readonly CapabilityUnavailable[],
   brandExternalId: string | null,
@@ -238,12 +190,6 @@ async function curatedMcpMarkers(
   return markers;
 }
 
-/**
- * The markers of skill and plugin records whose content may resolve. Custom
- * skills and marketplaces are read as the workspace owner, by the filters
- * the producer resolves them with; with no owner (or, for a marketplace, no
- * brand) to read as, such a record holds at the marker it carries.
- */
 async function contentMarkers(
   retryable: readonly CapabilityUnavailable[],
   {
@@ -345,7 +291,6 @@ async function contentMarkers(
   return markers;
 }
 
-/** The marker of one source, from what was read. */
 function markerOf(
   source: Source | null,
   read: {
@@ -370,11 +315,6 @@ function markerOf(
     : revision(`${source.kind}:${current}`);
 }
 
-/**
- * Whether a recheckable record's cause may have cleared: its marker moved, or
- * it has none, which only a bundle from before markers lacks: it is rebuilt
- * once and gains them.
- */
 export function recheckMoved(
   records: readonly CapabilityUnavailable[],
   current: ReadonlyMap<string, string>,

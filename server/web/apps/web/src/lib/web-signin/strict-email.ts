@@ -2,11 +2,6 @@ const STRICT_LOCAL_PART =
   /^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*$/;
 const STRICT_DOMAIN_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
-/**
- * Apply the deliberately narrow email syntax accepted for OIDC identity keys.
- * The value must already have passed `normalizeEmailAddress`, so uppercase and
- * surrounding whitespace are invalid here rather than normalized a second time.
- */
 export function assertStrictSignInEmail(normalized: string): string {
   if (normalized.length === 0 || normalized.length > 254) {
     throw new Error('OIDC sign-in email has an invalid total length');

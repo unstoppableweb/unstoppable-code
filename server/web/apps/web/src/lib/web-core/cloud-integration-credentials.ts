@@ -1,43 +1,38 @@
-// ---------------------------------------------------------------------------
-// A person's integration credentials for cloud runs (CAN-6215, plan CP-27).
-//
-// Desktop keeps the Linear API key in its Integrations settings and hands it
-// to every pipeline run as `<BRAND>_LINEAR_API_KEY`. Cloud runs get the same
-// from this store: `core.integration.credential.set` with `linear.apiToken`
-// saves it, envelope-encrypted with its AAD bound to the person and the kind.
-// Personal runs receive it; an organization's runs never receive a member's
-// key. Nothing reads it back to a client.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   AAD_FIELD_SEPARATOR,
   decryptSecret,
   encryptSecret,
 } from '@/lib/crypto/envelope-encryption';
-import type { Prisma } from '../../../generated/client';
+import type {
+  CloudIntegrationCredentialKind as StoredCredentialKind,
+  Prisma,
+} from '../../../generated/client';
 
-export type CloudIntegrationCredentialKind = 'linear.apiToken';
+export type CloudIntegrationCredentialKind =
+  | 'linear.apiToken'
+  | 'jira.apiToken';
 
-/** Where credentials are kept, as ciphertext; Postgres outside tests. */
+export interface SealedCloudIntegrationCredential {
+  readonly secretEnc: string;
+  readonly keyVersion: string;
+}
+
 export interface CloudIntegrationCredentialStore {
   read(
     userExternalId: string,
     kind: CloudIntegrationCredentialKind,
-  ): Promise<{
-    readonly secretEnc: string;
-    readonly keyVersion: string;
-  } | null>;
-  /** Writes in `tx` when given, so the write commits with its receipt. */
+  ): Promise<SealedCloudIntegrationCredential | null>;
   write(
     userExternalId: string,
     kind: CloudIntegrationCredentialKind,
-    sealed: { readonly secretEnc: string; readonly keyVersion: string },
+    sealed: SealedCloudIntegrationCredential,
     tx?: Prisma.TransactionClient,
   ): Promise<void>;
   clear(
     userExternalId: string,
     kind: CloudIntegrationCredentialKind,
+    tx?: Prisma.TransactionClient,
   ): Promise<void>;
 }
 
@@ -73,22 +68,35 @@ export async function saveCloudIntegrationCredential(
   );
 }
 
-/** The credential's value, in memory only, or null when none is saved. */
 export async function readCloudIntegrationCredential(
   store: CloudIntegrationCredentialStore,
   userExternalId: string,
   kind: CloudIntegrationCredentialKind,
 ): Promise<string | null> {
-  const row = await store.read(userExternalId, kind);
-  if (row === null) return null;
+  const sealed = await store.read(userExternalId, kind);
+  return sealed === null
+    ? null
+    : openCloudIntegrationCredential(sealed, userExternalId, kind);
+}
+
+export function openCloudIntegrationCredential(
+  sealed: SealedCloudIntegrationCredential,
+  userExternalId: string,
+  kind: CloudIntegrationCredentialKind,
+): string {
   return decryptSecret(
-    row.secretEnc,
-    row.keyVersion,
+    sealed.secretEnc,
+    sealed.keyVersion,
     aadOf(userExternalId, kind),
   );
 }
 
-const PRISMA_KIND = { 'linear.apiToken': 'LINEAR_API_TOKEN' } as const;
+const PRISMA_KIND: Readonly<
+  Record<CloudIntegrationCredentialKind, StoredCredentialKind>
+> = {
+  'linear.apiToken': 'LINEAR_API_TOKEN',
+  'jira.apiToken': 'JIRA_API_TOKEN',
+};
 
 export const PRISMA_CLOUD_INTEGRATION_CREDENTIAL_STORE: CloudIntegrationCredentialStore =
   {
@@ -114,9 +122,9 @@ export const PRISMA_CLOUD_INTEGRATION_CREDENTIAL_STORE: CloudIntegrationCredenti
         update: sealed,
       });
     },
-    clear: async (userExternalId, kind) => {
-      const { prisma } = await import('@/lib/prisma');
-      await prisma.cloudIntegrationCredential.deleteMany({
+    clear: async (userExternalId, kind, tx) => {
+      const db = tx ?? (await import('@/lib/prisma')).prisma;
+      await db.cloudIntegrationCredential.deleteMany({
         where: {
           user: { externalId: userExternalId },
           kind: PRISMA_KIND[kind],

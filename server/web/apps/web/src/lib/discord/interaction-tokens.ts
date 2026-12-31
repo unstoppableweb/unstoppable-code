@@ -1,19 +1,3 @@
-// ---------------------------------------------------------------------------
-// `/ask` interaction tokens (CAN-9007): `discord_interactions`.
-//
-// The endpoint keeps an interaction's token so the reply worker can fill in
-// the "thinking" response. The token is a credential for that one response,
-// so it is stored as an `encryptSecret` envelope bound to the application
-// and interaction ids, and read only before `expires_at` (Discord's 15
-// minutes, less a margin). After that the reply is an ordinary bot message
-// and the row is deleted the next time a token is saved.
-//
-// The response can be filled in once, and Discord takes no nonce for it, so
-// the post that fills it in first claims it: `filled_by` keeps a hash of that
-// post's key. A retry of the same post finds its own claim and knows an
-// earlier fill-in may have landed; every other post goes to the conversation.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import {
@@ -35,20 +19,17 @@ function claimOf(key: string): string {
 }
 
 export interface DiscordInteractionTokenStore {
-  /** Saves the token; a repeated save for the same interaction is a no-op. */
   save(input: {
     readonly applicationId: string;
     readonly interactionId: string;
     readonly token: string;
     readonly receivedAt: Date;
   }): Promise<void>;
-  /** The token while it is usable, else null. Never rejects. */
   read(
     applicationId: string,
     interactionId: string,
     now: Date,
   ): Promise<string | null>;
-  /** Claims the response for one post key. Never rejects. */
   claim(
     applicationId: string,
     interactionId: string,
@@ -123,12 +104,8 @@ export const PRISMA_DISCORD_INTERACTION_TOKEN_STORE: DiscordInteractionTokenStor
           where: { applicationId_interactionId: where },
           select: { filledBy: true },
         });
-        // A missing row (expired and deleted) reads as `taken`: the post
-        // goes to the conversation.
         return row?.filledBy === filledBy ? 'mine' : 'taken';
       } catch {
-        // The database failed: the egress reports a transient failure, so
-        // the core retries the post.
         return 'error';
       }
     },

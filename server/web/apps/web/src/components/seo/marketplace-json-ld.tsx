@@ -5,7 +5,6 @@ import { buildMarketplaceShareSeo } from '@/lib/marketplace/marketplace-metadata
 import { getRequestOrigin } from '@/lib/request-origin';
 import { RouteJsonLd } from './json-ld';
 
-/** Only the backend's public/indexable projection may enter the page graph. */
 export async function marketplaceShareJsonLd(
   brand: WebBrandRuntime,
   kind: MarketplaceShareKind,

@@ -162,7 +162,6 @@ export async function runConnectedProjectList(
     const service = remoteAgentReads(remote, {
       chargeRefreshes: input.noCache,
     });
-    // A direct remote has no server-held copy: every read is live.
     const refreshed = await refreshRemote(service, context, remote, {
       scope: 'overview',
     });

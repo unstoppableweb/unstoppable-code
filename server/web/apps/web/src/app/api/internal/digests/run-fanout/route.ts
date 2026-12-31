@@ -30,9 +30,7 @@ export const POST = internalRoute(
         const parsed: unknown = JSON.parse(text);
         if (isRecord(parsed)) body = parsed;
       }
-    } catch {
-      /* defaults */
-    }
+    } catch {}
     try {
       return Response.json(
         await runDigestFanout({
@@ -41,10 +39,6 @@ export const POST = internalRoute(
         }),
       );
     } catch (error) {
-      // The CronJob's `curl --fail` only surfaces an exit code, so without this
-      // the precise cause (e.g. `Digest job publish disabled`) never reaches a
-      // log and the operator has nothing to act on. The route wrapper logs it
-      // once, on the terminal request line.
       annotateRequestError(error);
       return jsonError(500, 'digest fan-out failed');
     }

@@ -20,7 +20,6 @@ import type {
 export interface AccessModelSource {
   readonly server: ExternalAgentServer;
   readonly groups: readonly ExternalAgentAccessGroup[];
-  /** Fallback levels when the state has none for a group (consent: vm.initial.levels). */
   readonly initialLevels?: Partial<
     Record<ExternalAgentToolGroup, AgentAccessLevel>
   >;
@@ -39,52 +38,38 @@ export interface AccessFormState {
   readonly hosts: AccessHostsState;
 }
 
-/** The device choice in the Hosts section. */
 export type AccessDeviceChoice = 'all' | 'selected' | 'none';
 
-/**
- * The Hosts section's draft on a Tasks connection. `remoteIds` keeps the
- * checked devices while another choice is made, so choosing Selected again
- * restores them; `buildAccess` sends only what the choice allows.
- */
 export interface AccessHostsState {
-  /** The Cloud agents switch: the managed host. */
   readonly managed: boolean;
   readonly devices: AccessDeviceChoice;
   readonly remoteIds: readonly string[];
-  /** Show device names to this agent. */
   readonly exposeNames: boolean;
 }
 
-/** The host ID agents see for the managed cloud host. */
 export const MANAGED_HOST_ID = 'linux-managed';
 
-/** What an Account connection sends: it reaches no host. */
 export const ACCOUNT_HOSTS: ExternalAgentAccess['hosts'] = {
   managed: false,
   connected: { mode: 'selected', remoteIds: [] },
   exposeNames: false,
 };
 
-/** Where a new Tasks connection starts: Cloud agents on, no devices. */
 export const NEW_TASKS_HOSTS: ExternalAgentAccess['hosts'] = {
   managed: true,
   connected: { mode: 'selected', remoteIds: [] },
   exposeNames: false,
 };
 
-/** The Hosts draft a new Tasks connection starts from (consent). */
 export function initialAccessHostsState(): AccessHostsState {
   return {
     managed: NEW_TASKS_HOSTS.managed,
-    // Selected shows the device list; with nothing checked it grants none.
     devices: 'selected',
     remoteIds: [],
     exposeNames: NEW_TASKS_HOSTS.exposeNames,
   };
 }
 
-/** The Hosts draft for a stored connection's `hosts`. */
 export function accessHostsStateFromAccess(
   hosts: ExternalAgentAccess['hosts'],
 ): AccessHostsState {
@@ -348,7 +333,6 @@ export function setAccessToolEnabled(
   };
 }
 
-/** Every tool the server offers, whether or not the current choice turns it on. */
 export function countAccessTools(source: AccessModelSource): number {
   return source.groups.reduce(
     (count, group) =>
@@ -357,13 +341,6 @@ export function countAccessTools(source: AccessModelSource): number {
   );
 }
 
-/**
- * The chosen hosts allow this tool. Matches the server's expansion: on the
- * Tasks server, a tool that takes a host is allowed when the choice includes at
- * least one host kind it supports (Cloud agents on for the managed host, or all
- * or at least one selected device for connected hosts). A tool with
- * `hosts: null` takes no host and is always allowed.
- */
 function hostsAllowTool(
   source: AccessModelSource,
   state: AccessFormState,
@@ -431,7 +408,6 @@ export function toAccessEditorGroups(
     }
 
     const tools: AgentAccessToolRow[] = group.tools.map((tool) => {
-      // A tool for a host the agent can't reach stays off until it can.
       const hostAllowed = hostsAllowTool(source, state, tool);
       return {
         name: tool.name,
@@ -511,7 +487,6 @@ function tasksGroupLevel(
   return effectiveGroupLevel(group, groupLevel(source, state.levels, group.id));
 }
 
-/** Tasks access is Read or Write, so the agent uses the hosts chosen here. */
 function usesAccessHosts(
   source: AccessModelSource,
   state: AccessFormState,
@@ -519,10 +494,6 @@ function usesAccessHosts(
   return tasksGroupLevel(source, state) !== 'off';
 }
 
-/**
- * The Hosts section shows while Tasks access is Read or Write, and also while
- * the draft has no host, so a blocked save can always be fixed.
- */
 export function showsAccessHosts(
   source: AccessModelSource,
   state: AccessFormState,
@@ -533,10 +504,6 @@ export function showsAccessHosts(
   );
 }
 
-/**
- * Devices can be chosen on a Tasks connection while Remote Control is on;
- * while it is off they stay unavailable, and a stored choice is kept.
- */
 export function showsAccessDevices(
   source: AccessModelSource,
   remoteControlEnabled: boolean,
@@ -544,7 +511,6 @@ export function showsAccessDevices(
   return remoteControlEnabled && source.server === 'tasks';
 }
 
-/** Tasks write access reaches the person's devices. */
 export function devicesWriteAccess(
   source: AccessModelSource,
   state: AccessFormState,
@@ -557,14 +523,12 @@ export function devicesWriteAccess(
   );
 }
 
-/** `hosts.connected.remoteIds` holds at most this many devices (connection policy bound). */
 export const MAX_ACCESS_DESKTOPS = 500;
 
 function uniqueIds(ids: readonly string[]): string[] {
   return [...new Set(ids)];
 }
 
-/** Turns the Cloud agents switch (the managed host) on or off. */
 export function setAccessManagedHost(
   state: AccessFormState,
   managed: boolean,
@@ -572,7 +536,6 @@ export function setAccessManagedHost(
   return { ...state, hosts: { ...state.hosts, managed } };
 }
 
-/** Turns Show device names to this agent on or off. */
 export function setAccessExposeNames(
   state: AccessFormState,
   exposeNames: boolean,
@@ -580,11 +543,6 @@ export function setAccessExposeNames(
   return { ...state, hosts: { ...state.hosts, exposeNames } };
 }
 
-/**
- * Chooses All, Selected or None. The checked devices stay in the draft while
- * another choice is made, so choosing Selected again restores them;
- * `buildAccess` sends an empty list for All and None.
- */
 export function setAccessDeviceChoice(
   state: AccessFormState,
   devices: AccessDeviceChoice,
@@ -592,11 +550,6 @@ export function setAccessDeviceChoice(
   return { ...state, hosts: { ...state.hosts, devices } };
 }
 
-/**
- * Checks or unchecks one device. Checking is a no-op once the selection holds
- * `MAX_ACCESS_DESKTOPS`; unchecking also removes a device that is no longer
- * paired.
- */
 export function setAccessDeviceSelected(
   state: AccessFormState,
   remoteId: string,
@@ -615,11 +568,6 @@ export function setAccessDeviceSelected(
   };
 }
 
-/** The selection is full: no further device can be checked. */
-export function deviceSelectionFull(state: AccessFormState): boolean {
-  return uniqueIds(state.hosts.remoteIds).length >= MAX_ACCESS_DESKTOPS;
-}
-
 function connectedHosts(
   hosts: AccessHostsState,
 ): ExternalAgentAccess['hosts']['connected'] {
@@ -634,7 +582,6 @@ function buildHosts(
   keepUnusedScope: boolean,
 ): ExternalAgentAccess['hosts'] {
   if (source.server !== 'tasks') return ACCOUNT_HOSTS;
-  // Consent starts fresh: with Tasks off, the new-connection default.
   if (!usesAccessHosts(source, state) && !keepUnusedScope) {
     return NEW_TASKS_HOSTS;
   }
@@ -645,10 +592,6 @@ function buildHosts(
   };
 }
 
-/**
- * The Tasks access would reach no host: Cloud agents off and no devices.
- * Saving is blocked with "Choose at least one host." until one is chosen.
- */
 export function accessHostsMissing(
   source: AccessModelSource,
   state: AccessFormState,
@@ -671,13 +614,7 @@ export interface DesktopAccessRow {
 }
 
 export interface DesktopAccessRows {
-  /** Every paired desktop, in list order, with whether it is checked. */
   readonly available: readonly DesktopAccessRow[];
-  /**
-   * Checked `remoteId`s that are not paired anymore, in selection order.
-   * They stay in the policy until the person removes them. Empty while the
-   * list has not loaded (`desktops === null`).
-   */
   readonly unavailableIds: readonly string[];
 }
 
@@ -701,11 +638,6 @@ export function buildAccess(
   source: AccessModelSource,
   state: AccessFormState,
   options: {
-    /**
-     * Editing an existing connection keeps its organization and desktop
-     * selection while no group uses it, so turning groups off and on again
-     * does not reset (or widen) that scope. Consent starts fresh instead.
-     */
     keepUnusedScope?: boolean;
   } = {},
 ): ExternalAgentAccess {
@@ -740,8 +672,6 @@ export function buildAccess(
     groups,
     disabledTools,
     enabledDefaultOff,
-    // An edit keeps the stored organization scope on either server; only a
-    // shown picker (Account and organizations) may change it.
     organizations:
       (organizationAccess && source.server === 'account') || keep
         ? {

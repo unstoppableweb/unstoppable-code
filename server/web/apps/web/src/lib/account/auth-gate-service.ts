@@ -22,13 +22,6 @@ export interface CurrentAccountUser {
   role: string;
   status: string;
   twoFactorEnabled: boolean;
-  /**
-   * `true` for a browser guest minted through the Better Auth `anonymous`
-   * plugin. Exposed on the principal (rather than re-read per call site) so
-   * every session gate can make the same decision: guests are rejected unless
-   * a route opts in — see the `allowAnonymous` option on
-   * `getCurrentSessionUser`.
-   */
   isAnonymous: boolean;
   inviteLimit: number;
   createdAt: Date;
@@ -40,9 +33,7 @@ export interface CurrentAccountUser {
 }
 
 export interface CurrentSessionUser extends CurrentAccountUser {
-  /** Stable browser account partition used by conversation persistence. */
   accountKey: string;
-  /** Better Auth session generation shared by every tab using this session. */
   authGeneration: string;
 }
 
@@ -104,12 +95,6 @@ function buildCurrentAccountUser(user: {
   };
 }
 
-/**
- * Checks the authoritative user row behind a Better Auth session. This is
- * intentionally separate from the cookie-cached session payload: an account
- * that becomes a service account must immediately lose browser-session access,
- * even while an older cookie still says otherwise.
- */
 export async function sessionBelongsToServiceAccount(session: {
   user: { email?: string | null };
 }): Promise<boolean> {
@@ -124,13 +109,6 @@ export async function sessionBelongsToServiceAccount(session: {
   return user?.isServiceAccount === true;
 }
 
-/**
- * Nulls out a Better Auth session that belongs to a service account so pages
- * that read `auth.api.getSession` directly treat it as signed-out. Single
- * shared form of the check for every public page (home, pricing, checkout,
- * download, invite) so new direct `getSession` consumers have one helper to
- * reach for instead of re-implementing the guard.
- */
 export async function excludeServiceAccountSession<
   S extends { user: { email?: string | null } },
 >(session: S | null): Promise<S | null> {
@@ -206,12 +184,6 @@ export async function getFreshSessionUser(
     }
   }
 
-  // Lazily activate pre-existing PENDING accounts on their next authenticated
-  // request when the auto-activate flag is on. The `updateMany` with the
-  // `status: 'PENDING'` guard is idempotent and safe against the double
-  // invocation the protected layout makes (cached then live) — the second call
-  // matches 0 rows. ACTIVE users skip the flag eval and the write entirely, so
-  // steady-state cost is unchanged.
   if (user.status === 'PENDING' && (await isAutoActivateSignupsEnabled())) {
     try {
       await prisma.user.updateMany({
@@ -220,10 +192,6 @@ export async function getFreshSessionUser(
       });
       user.status = 'ACTIVE';
     } catch (error) {
-      // Degrade gracefully: a transient write failure leaves the user PENDING
-      // for this request only. The next authenticated request retries the
-      // idempotent activation, so we log and fall through rather than surfacing
-      // a 500.
       loggerFor('auth-gate-service').error(
         'Failed to auto-activate PENDING user',
         { userId: user.id, error },
@@ -238,12 +206,6 @@ export async function getFreshSessionUser(
   };
 }
 
-/**
- * The account behind a verified credential other than a browser session (a
- * desktop key opening a web core connection, CAN-5989), from the same
- * authoritative row and organization projection `getFreshSessionUser`
- * builds. Null for a missing user or a service account.
- */
 export async function loadCurrentAccountUser(
   userId: number,
 ): Promise<CurrentAccountUser | null> {
@@ -299,10 +261,6 @@ export function hasSatisfiedTwoFactorGate(input: {
 
   const headers = getHeaders(input.requestOrHeaders);
 
-  // Web path: session token and 2FA proof both ride in cookies.
-  // Each proof is signed and bound to the user (and to the session unless
-  // trusted), so accepting any valid copy grants nothing extra and stops a
-  // stale or planted copy from shadowing the real one.
   const cookieSessionToken = getSessionTokenFromRequest(headers);
   if (
     cookieSessionToken &&
@@ -317,11 +275,6 @@ export function hasSatisfiedTwoFactorGate(input: {
     return true;
   }
 
-  // Bearer (mobile) path: no cookies. The proof issued at mobile OAuth token
-  // exchange is presented via header and bound to the bearer session token.
-  // disallowTrusted rejects a trusted (session-unbound) proof here: the mobile
-  // flow only ever mints trusted:false proofs, and a trusted proof would
-  // otherwise validate against any of the user's session tokens.
   const bearerToken = getBearerTokenFromHeaders(headers);
   if (
     bearerToken &&

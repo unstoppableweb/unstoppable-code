@@ -10,10 +10,6 @@ import { catalogForServer } from './catalog';
 
 export type ConsentPreset = 'read' | 'write';
 
-/**
- * Every group of the server at Read, or at Write where the server has a
- * write tool in that group (D19). A preset never grants a destructive tier.
- */
 export function presetGroups(
   server: HostedMcpServer,
   preset: ConsentPreset,
@@ -29,10 +25,6 @@ export function presetGroups(
   return groups;
 }
 
-/**
- * The policy a preset stands for: the server baseline with every group set,
- * every named tool enabled and no default-off tool.
- */
 export function presetPolicy(
   server: HostedMcpServer,
   preset: ConsentPreset,

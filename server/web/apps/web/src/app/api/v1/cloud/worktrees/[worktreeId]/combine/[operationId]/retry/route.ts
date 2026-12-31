@@ -17,13 +17,6 @@ interface RouteContext {
   params: Promise<{ worktreeId: string; operationId: string }>;
 }
 
-/**
- * Add repository: retry a saved operation whose materialization failed
- * (Core retries the same frozen additions), then answer it as a read does.
- * Any other state is only read. No body. Core's retry wakes the sandbox, so
- * it needs the same-origin wake proof. Works with the rollout off: it acts
- * on a saved operation only.
- */
 export const POST = cloudRoute(
   'worktrees/[worktreeId]/combine/[operationId]/retry',
   async (request: Request, context: RouteContext) => {

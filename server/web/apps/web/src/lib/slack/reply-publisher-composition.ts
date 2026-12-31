@@ -43,7 +43,6 @@ export function publishSlackReplyJob(
   return getSlackReplyPublisher().publish(job);
 }
 
-/** Closes the reply publisher's own Pub/Sub client, on worker shutdown. */
 export async function closeSlackReplyPublisher(): Promise<void> {
   const client = pubsub;
   pubsub = undefined;

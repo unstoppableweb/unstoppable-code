@@ -40,7 +40,6 @@ function refused(
 
 const NOT_AUTHORIZED = 'API key is not authorized for this resource';
 
-/** The Core session a scoped, non-guest cowork credential names. */
 function credentialSession(user: CurrentCanopyApiUser): string | null {
   const coreSessionId = user.sessionToken?.coreSessionId ?? null;
   return user.apiKeySource === 'COWORK_SESSION' && !isGuestPrincipal(user)
@@ -62,12 +61,6 @@ interface CallingChat {
   readonly chat: OwnedChat;
 }
 
-/**
- * The settled, untrashed chat the session belongs to, owned by the user. A
- * delegated child resolves to its own row by its own session (CAN-6298); the
- * row is READY only after Core created the child, and Core runs it only after
- * that.
- */
 async function callingChat(
   user: CurrentCanopyApiUser,
   coreSessionId: string,
@@ -96,13 +89,6 @@ async function callingChat(
   return chat === null || chat.ownerIsGuest ? null : { row, chat };
 }
 
-/**
- * What a delegated child was granted, read from its Core delegation under
- * the parent session it was created under: Core shows a delegation only to
- * its ancestors. Anything that doesn't prove the grant, including a record
- * that names another session, gives the narrowest grant, so a failed read
- * never widens the child's surface.
- */
 async function delegatedChildGrant(
   chat: OwnedChat,
   delegationId: string,
@@ -136,7 +122,6 @@ async function delegatedChildGrant(
   }
 }
 
-/** Whether the owner may still act as the workspace's organization. */
 async function isWorkOwner(
   user: CurrentCanopyApiUser,
   chat: OwnedChat,
@@ -150,14 +135,6 @@ async function isWorkOwner(
   }
 }
 
-/**
- * The trusted caller of an agent-actions request. Only a cowork session
- * credential minted with the `agent-actions` scope is accepted; it names the
- * Core session, which must be the live session of a settled, untrashed
- * cloud chat its user owns. Guests are refused, the rollout flag is read for
- * the owner on every request, and the owner must still be a member of the
- * workspace's owning organization.
- */
 export async function resolveAgentActionSessionContext(
   request: Request,
 ): Promise<AgentActionSessionContextResult> {
@@ -183,8 +160,6 @@ export async function resolveAgentActionSessionContext(
       ? null
       : resolveBrandById(chat.catalogBrand);
   if (brand === null) return refused(404, 'not_found');
-  // A child row is marked by its claim. One that can't name its delegation
-  // and parent is refused rather than served the full surface.
   let delegation: WebAgentActionHost['delegation'];
   if (row.delegationClaimedAt !== null) {
     if (row.delegationId === null || row.spawnedByChatExternalId === null) {
@@ -225,13 +200,6 @@ export async function resolveAgentActionSessionContext(
   };
 }
 
-/**
- * Identifies the calling chat's running turn, which the per-turn limit, the
- * idempotency keys, and the ids derived from them count by. Null when Core
- * cannot name it: the lookup failed, or the session reports no running
- * turn. There is no fallback key, because a later lookup of the same turn
- * would name it differently and split its keys and quota bucket.
- */
 export async function resolveAgentActionTurnKey(
   host: WebAgentActionHost,
 ): Promise<string | null> {
@@ -253,26 +221,6 @@ export async function resolveAgentActionTurnKey(
   return null;
 }
 
-/**
- * Who sent the calling chat's running turn, which decides whether agent
- * actions may run in it at all (v1: only in the owner's own turns, and in a
- * delegated child's turns on its restricted surface).
- *
- * - `delegate`: the calling chat is a managed delegation child. Its turns
- *   come from its parent's agent through Core, never from the owner, so it
- *   is never treated as owner-prompted; it gets only the surface its grant
- *   allows. Child rows are never shared on their own.
- * - A chat that is not shared can only be prompted by its owner.
- * - In a shared chat, the running turn is found in Core's conversation and
- *   its request id looked up in the turn attributions, which record the
- *   sender of every turn accepted into a shared chat, owner or recipient.
- *   Only an attribution to the owner admits the turn.
- * - `unknown`: a shared chat whose running turn cannot be named (a v1
- *   session, or not exactly one running turn); actions are refused.
- * - `unavailable`: Core could not be read, or the running turn's sender is
- *   not recorded yet (it is written once Core accepts the turn); the caller
- *   may retry. A sender that is never recorded keeps the turn refused.
- */
 export async function resolveAgentActionPrompter(
   host: WebAgentActionHost,
 ): Promise<'owner' | 'delegate' | 'recipient' | 'unknown' | 'unavailable'> {

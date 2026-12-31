@@ -24,7 +24,6 @@ export const managedProjectGroupListRoute: ManagedHostRoute<
         context.user.id,
         project.workspace.externalId,
       );
-      // Members are the project's live sidebar items, one per task.
       const groups = state.groups.slice(0, MAX_GROUPS).map((group) => ({
         name: truncateReadText(group.name, MAX_GROUP_NAME_CHARACTERS),
         color: group.color,

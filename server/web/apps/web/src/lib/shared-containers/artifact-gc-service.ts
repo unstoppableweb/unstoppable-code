@@ -20,13 +20,8 @@ import {
 const log = loggerFor('shared-containers/artifact-gc');
 const DEFAULT_BATCH_SIZE = 100;
 const MAX_BATCH_SIZE = 500;
-/**
- * One container can cascade to 20 revisions of up to 200 artifact rows, each
- * firing the deletion-queue trigger, so a pass retires few containers.
- */
 const MAX_RETIRED_CONTAINER_BATCH_SIZE = 10;
 
-/** Whole-workspace share types retired by CAN-10121; cloud chats stay. */
 const RETIRED_CONTAINER_TYPES = ['CODE_WORKTREE', 'COWORK_WORK_ENTRY'] as const;
 
 export interface ArtifactGcResult {
@@ -94,16 +89,6 @@ const sweepObjectDeletions = createObjectDeletionSweeper({
   },
 });
 
-/**
- * Deletes a bounded batch of retired worktree and Cowork containers. The FK
- * cascade removes their grants, invites, links, dismissals, staging sessions,
- * revisions and artifact rows (the revision manifest included); the artifact
- * delete triggers queue every object key for the object sweep, which waits
- * out the grace period and rechecks live references before deleting anything.
- * A dry run counts the batch this pass would retire. Each container is
- * deleted on its own, so one row that can't be deleted never fails the
- * others or costs a failed batch statement on every run.
- */
 async function retireLegacyContainers(
   dryRun: boolean,
   batchSize: number,
@@ -133,10 +118,6 @@ async function retireLegacyContainers(
   return retired;
 }
 
-/**
- * Retiring old rows must never stall GC for live cloud chats, so a failure
- * outside the per-container deletes is logged and retried on the next run.
- */
 async function retireLegacyContainersIsolated(
   dryRun: boolean,
   batchSize: number,

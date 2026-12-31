@@ -44,7 +44,6 @@ type OrganizationTeamLookup =
   | { ok: true; team: OrganizationTeamOutput }
   | { ok: false; error: ToolError };
 
-/** Loads only a team owned by the already-authorized organization. */
 async function lookupTeam(
   organization: ResolvedOrganization,
   teamId: string,
@@ -164,7 +163,6 @@ export async function resolveTeamCreateOrganization(
   });
 }
 
-/** Returns the current team projection after a successful service write. */
 export async function readOrganizationTeam(
   organization: ResolvedOrganization,
   teamId: string,
@@ -201,7 +199,6 @@ export const organizationTeamTargetResolvers = [
   TEAM_TARGET_RESOLVER,
 ] as const;
 
-/** Maps service failures to the stable, detail-free MCP error vocabulary. */
 export function mapTeamWriteError(
   error: unknown,
   options: { duplicateName?: boolean } = {},

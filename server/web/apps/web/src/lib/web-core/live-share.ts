@@ -15,24 +15,13 @@ import {
   LiveShareError,
   openLiveShareSharedWithMe,
   removeLiveShareViewer,
+  setLiveShareAudience,
   touchLiveShare,
 } from '@/lib/live-share/live-share-service';
 import { loggerFor } from '@/lib/logger';
 import { classifyDatabaseRequestError } from '@/lib/prisma-resilience';
 import type { WebCoreSession } from './connections';
 import { defineWebCoreOperation, refuse, WebCoreError } from './operations';
-
-/**
- * Live share on the web core (CAN-10166, docs/live-share.md). Desktop-key
- * sessions only: v1 hosts and viewers are desktops (CAN-10118, D23), and
- * agent sessions never hold either grant. Creating a share and adding people
- * are behind `canopy-live-share`, evaluated for the caller as the owner.
- * Listing, removing and ending are not, so an owner can always see and
- * revoke who has access. The viewer's "Shared with you" list never is
- * either, so a viewer with a live grant is never blocked by their own flag
- * (D27). Every call authorizes again in the service: a share someone else
- * owns reads as not_found.
- */
 
 const log = loggerFor('web-core-live-share');
 const ownerAvailability = new WeakMap<WebCoreSession, Promise<boolean>>();
@@ -45,7 +34,6 @@ function ownerAvailable(session: WebCoreSession): Promise<boolean> {
   if (!isDesktopPerson(session)) return Promise.resolve(false);
   let pending = ownerAvailability.get(session);
   if (pending === undefined) {
-    // Fail closed, and don't remember a failure: the next call asks again.
     pending = isLiveShareEnabledForOwner(session.user).catch(
       (error: unknown) => {
         ownerAvailability.delete(session);
@@ -60,7 +48,6 @@ function ownerAvailable(session: WebCoreSession): Promise<boolean> {
   return pending;
 }
 
-/** Desktop people only, whatever the flag says. */
 function desktopAvailable(session: WebCoreSession): boolean {
   return isDesktopPerson(session);
 }
@@ -94,6 +81,10 @@ function mapError(error: unknown): unknown {
       case 'organization_changed':
         return refuse('failed_precondition', error.message, {
           code: LIVE_SHARE_ERROR_CODES.organizationChanged,
+        });
+      case 'audience_unavailable':
+        return refuse('failed_precondition', error.message, {
+          code: LIVE_SHARE_ERROR_CODES.audienceUnavailable,
         });
       case 'unavailable':
         return refuse('unavailable', error.message, {
@@ -157,6 +148,17 @@ export const WEB_CORE_LIVE_SHARE_OPERATIONS = {
     ({ session, params }) =>
       guarded(() =>
         removeLiveShareViewer(session.user, params.shareId, params.viewerId),
+      ),
+    desktopAvailable,
+  ),
+  'core.liveShare.share.audience.set': defineWebCoreOperation(
+    'core.liveShare.share.audience.set',
+    I['core.liveShare.share.audience.set'],
+    ({ session, params }) =>
+      guarded(() =>
+        setLiveShareAudience(session.user, params, {
+          mayWiden: () => ownerAvailable(session),
+        }),
       ),
     desktopAvailable,
   ),

@@ -75,7 +75,6 @@ export interface RemoteControlPipelineRunsSectionProps {
   readonly onSendCommand: SendCommand;
 }
 
-/** Newest first, so an in-flight run is always the first row. */
 export function selectPipelineRunsForWorktree(
   state: Pick<RemoteControlSessionShellState, 'pipelineRuns'>,
   workspaceLocalId: string,
@@ -90,22 +89,6 @@ export function selectPipelineRunsForWorktree(
     .sort((a, b) => (b.startedAt ?? '').localeCompare(a.startedAt ?? ''));
 }
 
-/**
- * Web host body for the shared `pipeline-runs` activity section (CAN-2865).
- *
- * Rendered through `ActivityPanel`'s `sectionOverrides` seam, the same seam
- * the desktop renderer uses, so the browser gets the desktop's run rows
- * (status pill, DAG progress, Cancel / Resume / Retry / Start over) instead of
- * the reduced read-only projection it fell through to before.
- *
- * Only installed when the host's `pipelines` capability is `execute`; a
- * read-only host falls through to ActivityPanel's built-in projection section
- * rather than rendering controls that do nothing.
- *
- * Known gap, stated rather than silent: the portal has no queue projection, so
- * queued and pending runs are not shown here. A run appears once the executor
- * has started it.
- */
 export function RemoteControlPipelineRunsSection({
   state,
   workspaceLocalId,
@@ -217,11 +200,6 @@ export function RemoteControlPipelineRunsSection({
       };
     }, [runs]);
 
-  /**
-   * Every control here is fire-and-forget and reconciles through
-   * `portal.pipeline.event`. Submission failures can still populate `error`;
-   * execution state changes arrive on the event stream.
-   */
   const send = useCallback(
     (request: Parameters<SendCommand>[0]): Promise<void> =>
       onSendCommand(request).then(
@@ -331,13 +309,6 @@ export function RemoteControlPipelineRunsSection({
     [dispatchAction, target],
   );
 
-  /**
-   * The browser has no run-detail route yet, so opening a run refreshes it:
-   * `execution.get` re-reads the desktop's execution state and the desktop
-   * re-upserts the row through `portal.pipeline.event`. Clicking a specific
-   * job additionally pulls that job's newest step log tail so the step status
-   * the row draws is backed by a fresh read rather than a stale cache.
-   */
   const handleOpenDetail = useCallback(
     (
       rootId: string,
@@ -406,10 +377,6 @@ export function RemoteControlPipelineRunsSection({
           onResume: handleResume,
           onRetry: handleRetry,
           onRerun: handleRerun,
-          // Plan, report, lineage and App Advisor follow-ups have no portal
-          // command behind them. The shared rows gate the first three on
-          // summary flags this adapter never sets, and `onDebugFailure` is
-          // omitted entirely so no Debug chip renders.
           onChatFollowUp: noop,
           onReportChatFollowUp: noop,
           onViewReport: noop,
@@ -426,9 +393,6 @@ export function RemoteControlPipelineRunsSection({
         }}
       />
       {detailRun !== undefined && detailSelection !== null && (
-        // Unmount-on-close is the primary reset now that the detail is an
-        // overlay; the key stays as the belt-and-braces path for a
-        // programmatic selection change while it is already open.
         <RemoteControlPipelineRunDetailOverlay
           key={`${detailRun.localId}:${detailSelection.jobId ?? ''}`}
           run={detailRun}
@@ -445,10 +409,6 @@ export function RemoteControlPipelineRunsSection({
           mutationPending={mutatingPendingIds.has(detailSelection.runId)}
           onCancel={handleCancel}
           onResume={handleResume}
-          // Retry and Start over create a NEW execution. The overlay is pinned
-          // to `detailSelection.runId` and would otherwise sit on a run that
-          // just went terminal, so both close it. Cancel and Resume do not —
-          // you want to watch the status change.
           onRetry={(id): void => {
             handleRetry(id);
             setDetailSelection(null);
@@ -490,18 +450,6 @@ interface RemoteControlPipelineRunDetailOverlayProps {
   readonly onClose: () => void;
 }
 
-/**
- * Full-viewport host for the shared `PipelineRunDetail` (CAN-3020).
- *
- * The detail used to render inline inside the Activity rail, where a
- * VIEWPORT-width breakpoint governed a CONTAINER roughly 28% of the viewport
- * wide — so the log pane collapsed to an unreadable ribbon at any normal
- * desktop window. Once the surface is the viewport, the two widths are the
- * same number and the breakpoint is correct by construction.
- *
- * `DialogModal` portals to `<body>`, so this stays local to the section and
- * costs no prop threading through either of its two mount points.
- */
 function RemoteControlPipelineRunDetailOverlay({
   run,
   summary,
@@ -544,9 +492,6 @@ function RemoteControlPipelineRunDetailOverlay({
       entry.step.step_id === selectedStep.step_id,
   );
 
-  // The browser receives only a bounded ~2 KB tail per step, so splitting it
-  // is the whole log transport today. The prop is a line array so a wider
-  // transport drops in without a breaking change.
   const logLines = useMemo(
     () => (selected?.step.output_tail ?? '').split('\n'),
     [selected],
@@ -567,11 +512,6 @@ function RemoteControlPipelineRunDetailOverlay({
     [run.localId, send, target],
   );
 
-  // The row's own summary when the section has one (it always should — both
-  // are keyed by `pipelineRunRowId`). The fallback runs the SAME projection
-  // rather than a hand-rolled subset: the shared action guards read this
-  // whole shape, so a divergent copy would gate the overlay's chips
-  // differently from the row that opened it.
   const effectiveSummary: PipelineRunSummary =
     summary ?? toPipelineRunSummary(run);
 
@@ -579,12 +519,8 @@ function RemoteControlPipelineRunDetailOverlay({
     <DialogModal
       inset="flush"
       onClose={onClose}
-      // The full size fills the phone viewport in both axes and sizes to its
-      // content from `sm` up; `maxHeight` lifts the default cap so it can.
       maxWidth="full"
       maxHeight="100%"
-      // Load-bearing: the default scrolling body wrapper would make the whole
-      // dialog one scroller and defeat the independently scrolling log pane.
       scrollableBody={false}
       showCloseButton={false}
       trapFocus

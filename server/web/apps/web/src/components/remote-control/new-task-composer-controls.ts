@@ -30,13 +30,11 @@ import {
   type ComposerPlaceholderInput,
 } from './chat/composer-controls-view';
 
-/** A model catalog and the provider sign-ins that go with it. */
 export interface NewTaskModelCatalog {
   readonly availableModels?: ModelCatalog;
   readonly providerAvailability?: RemoteControlChatProviderAvailability;
 }
 
-/** What New Task copies from the chat it starts beside. */
 export interface NewTaskReferenceChat extends NewTaskModelCatalog {
   readonly model?: string;
   readonly modelLabel?: string;
@@ -48,50 +46,31 @@ export interface NewTaskReferenceChat extends NewTaskModelCatalog {
   readonly modelRoutingSupported?: true;
 }
 
-/**
- * Everything the New Task composer's model, effort and plugins controls are
- * decided from: the catalogs it can borrow, the chats it starts beside, the
- * project's defaults, and what the visitor has changed.
- */
 export interface NewTaskComposerControlsInput {
   readonly projectDefaultModel?: string;
   readonly isGuest: boolean;
-  /** A flat destination: it creates a standalone chat. */
   readonly isCowork: boolean;
   readonly targetIsCloud: boolean;
-  /** The selected project is a cloud one. */
   readonly cloudWorkspace: boolean;
   readonly hasWorktreeCreationAffordances: boolean;
   readonly referenceChat?: NewTaskReferenceChat;
   readonly coworkReferenceChat?: NewTaskReferenceChat;
-  /** The worktree the controls hydrate from, for a code destination. */
   readonly controlsWorktree?: NewTaskModelCatalog & {
     readonly modelRoutingSupported?: true;
   };
-  /** Another chat's catalog on the destination's backend. */
   readonly carrierCatalog: NewTaskModelCatalog;
-  /** The session's own catalog; offered to cloud destinations only. */
   readonly shellCatalog: NewTaskModelCatalog;
-  /** The model the visitor picked. */
   readonly selectedModel?: string;
   readonly selectedHarness?: AgentExecutionHarness;
   readonly thinkingLevelOverride?: ThinkingLevel;
   readonly planModeOverride?: boolean;
   readonly fastModeOverride?: boolean;
-  /** The plugins the visitor picked. */
   readonly pluginSelections?: RemoteControlChatTabPluginSelections;
-  /** The destination starts from its project's default plugins (cloud). */
   readonly cloudDefaults: boolean;
   readonly catalogPending?: boolean;
   readonly cloudDefaultPluginSelections?: RemoteControlChatTabPluginSelections;
 }
 
-/**
- * Latest cowork chat in the selected workspace. It seeds the composer's model
- * catalog and defaults the same way a code destination seeds from its
- * reference worktree chat — a chatless cowork workspace simply offers no
- * projected catalog, matching the standalone panel before hydration.
- */
 export function coworkReferenceChatFor(
   state: RemoteControlSessionShellState,
   workspaceLocalId: string,
@@ -105,17 +84,6 @@ export function coworkReferenceChatFor(
     .sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? ''))[0];
 }
 
-/**
- * Catalog carried by another chat on the destination's backend.
- *
- * Fresh desktop cowork workspaces can borrow a desktop chat's catalog, and
- * fresh cloud workspaces can borrow a cloud chat's catalog. Native desktop
- * model IDs and Core definition IDs cannot be used interchangeably.
- *
- * Narrowed to the two slices it reads (rather than the whole shell state) so
- * callers can memoize it without the memo being invalidated by every unrelated
- * state update — this runs on the composer's keystroke path.
- */
 export function carrierModelCatalog(
   state: Pick<
     RemoteControlSessionShellState,
@@ -139,19 +107,6 @@ export function carrierModelCatalog(
   };
 }
 
-/**
- * SHELL-LEVEL catalog: the session's own, projected by the CLOUD producer from
- * `/api/cloud/models`, which bootstrap fetches independently of workspaces.
- *
- * It exists because a brand-new account has no chat to carry a catalog and the
- * model picker would render empty on the exact first run — which, with
- * background workspace provisioning, is now the normal first-run state rather
- * than an edge case.
- *
- * Because only the cloud leg produces it, callers must offer it to cloud
- * destinations only; a desktop target reading it would be shown Core model ids
- * for a Remote Control task.
- */
 export function shellModelCatalog(
   state: Pick<
     RemoteControlSessionShellState,
@@ -188,12 +143,6 @@ export function referenceChatForTarget(
     })[0];
 }
 
-/**
- * A project's worktrees as New Task lists them: visible ones, in their
- * order, else by label, else by id. The id keeps the first worktree (the
- * draft composer's editor catalog) the same when a listing reorders rows
- * that tie, so the composer is not remounted (CAN-6504).
- */
 export function newTaskWorktrees(
   state: Pick<RemoteControlSessionShellState, 'worktrees'>,
   workspaceLocalId: string | undefined,
@@ -216,12 +165,6 @@ export function newTaskWorktrees(
     });
 }
 
-/**
- * Where a destination's controls come from in a shell state: the chats it
- * starts beside, the worktree it hydrates from, and the catalogs it can
- * borrow. New Task reads its own state with this; its first-screen data region
- * reads the state the server's reads make.
- */
 export function newTaskControlSources(
   state: RemoteControlSessionShellState,
   {
@@ -268,11 +211,9 @@ export function newTaskControlSources(
   };
 }
 
-/** The New Task composer's controls, as it passes them to `ChatInput`. */
 export interface NewTaskComposerControls extends NewTaskModelCatalog {
   readonly effectiveModel: string | undefined;
   readonly selectedModelOption: ModelCatalogOption | undefined;
-  /** Apply through set_model before sending when the row's default differs. */
   readonly executionHarness: AgentExecutionHarness | undefined;
   readonly modelLabel: string | undefined;
   readonly providerType: RemoteControlChatAgentProviderType | undefined;
@@ -280,7 +221,6 @@ export interface NewTaskComposerControls extends NewTaskModelCatalog {
   readonly modelRoutingSupported: boolean;
   readonly thinkingLevel: ThinkingLevel;
   readonly effectiveThinkingLevels: readonly ThinkingLevel[];
-  /** The level a send transmits; undefined defers to the chat default. */
   readonly submittedThinkingLevel: ThinkingLevel | undefined;
   readonly planMode: boolean;
   readonly cloudFastModeSupported: boolean;
@@ -288,7 +228,6 @@ export interface NewTaskComposerControls extends NewTaskModelCatalog {
   readonly effectivePluginSelections:
     | RemoteControlChatTabPluginSelections
     | undefined;
-  /** Left out of a cloud create when untouched: the server applies defaults. */
   readonly submittedPluginSelections:
     | RemoteControlChatTabPluginSelections
     | undefined;
@@ -334,9 +273,6 @@ export function resolveNewTaskComposerControls(
     controlsWorktree,
     carrierCatalog,
   } = input;
-  // `shellCatalog` is the session's own, produced only by the cloud leg: the
-  // wrong fallback for a Remote Control worktree, whose models it would offer
-  // Core ids for. So it is offered to cloud targets only.
   const shellFallbackModels = targetIsCloud
     ? input.shellCatalog.availableModels
     : undefined;
@@ -362,16 +298,10 @@ export function resolveNewTaskComposerControls(
       controlsWorktree?.providerAvailability ??
       (targetIsCloud ? carrierCatalog.providerAvailability : undefined) ??
       shellFallbackProviders);
-  // Standalone and capability-limited cloud chats cannot enter plan mode.
   const planMode = input.hasWorktreeCreationAffordances
     ? (input.planModeOverride ?? referenceChat?.planMode ?? false)
     : false;
   const { selectedModel } = input;
-  // A guest with no pick of its own runs the catalog default rather than a
-  // neighbouring chat's model. A pick the catalog no longer offers, or one the
-  // owner's library access has since locked, falls back the same way. So does
-  // a neighbouring chat's model the library has locked: the server reads any
-  // named model as an explicit selection and refuses a locked one.
   const projectDefault =
     targetIsCloud && !input.isGuest
       ? availableModels?.find(
@@ -440,12 +370,7 @@ export function resolveNewTaskComposerControls(
     selectedModelOption?.harness ??
     selectedModelOption?.provider ??
     providerType;
-  // Keystone tri-state: absent → provider fallback; [] → chip hidden;
-  // non-empty → the row's declared set, verbatim.
   const effectiveThinkingLevels = metadata.thinkingLevels;
-  // Cowork chips mirror the standalone composer: display starts at 'off' and
-  // an untouched chip submits NO thinking level, deferring to the desktop
-  // chat default. Code destinations keep the reference-chat seeding.
   const thinkingLevel =
     input.thinkingLevelOverride ??
     (isCowork
@@ -454,7 +379,6 @@ export function resolveNewTaskComposerControls(
   const submittedThinkingCandidate = isCowork
     ? input.thinkingLevelOverride
     : (input.thinkingLevelOverride ?? referenceChat?.thinkingLevel ?? 'high');
-  // Use the same model-aware clamp as the displayed effort control.
   const submittedThinkingLevel =
     submittedThinkingCandidate === undefined ||
     effectiveThinkingLevels.length === 0
@@ -467,9 +391,6 @@ export function resolveNewTaskComposerControls(
     input.cloudWorkspace && !cloudFastModeSupported
       ? false
       : (input.fastModeOverride ?? referenceChat?.fastMode ?? false);
-  // Cloud tasks start from the project defaults. A chat continued from an
-  // earlier one keeps that chat's plugins server-side; desktop projects keep
-  // seeding from their latest chat.
   const effectivePluginSelections = isCowork
     ? undefined
     : input.cloudDefaults
@@ -505,11 +426,6 @@ export function resolveNewTaskComposerControls(
   };
 }
 
-/**
- * New Task's controls as it passes them to `ChatInput`: the composer shows
- * fast mode where the model supports it (or a Codex harness runs it), and a
- * cloud project's per-model Fast support decides the chip.
- */
 export function newTaskChatInputControls(
   controls: NewTaskComposerControls,
   cloudWorkspace: boolean,
@@ -534,21 +450,14 @@ export function newTaskChatInputControls(
   };
 }
 
-/** What the composer around New Task's controls holds besides their data. */
 export interface NewTaskComposerContext extends Omit<
   ComposerPlaceholderInput,
   'planMode' | 'runningTurn'
 > {
   readonly commandsDisabled: boolean;
-  /** Auto is offered and the visitor chose it. */
   readonly autoSelected: boolean;
 }
 
-/**
- * What the New Task composer shows in its model, effort and plugins controls
- * and its placeholder (CAN-3751): its controls, rendered as `ChatInput`
- * renders them.
- */
 export function newTaskComposerView(
   input: NewTaskComposerControlsInput,
   context: NewTaskComposerContext,

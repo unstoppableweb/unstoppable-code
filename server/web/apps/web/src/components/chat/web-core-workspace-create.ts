@@ -1,14 +1,3 @@
-// ---------------------------------------------------------------------------
-// Project create over the web core (CAN-6093).
-//
-// With the web core client on and a connection that advertises
-// `core.workspace.create` revision 2, the Cowork, template and repository
-// creates go as `core.workspace.create` under the caller's project id claim
-// (REST's `externalId`), so a retry under any key answers the same project.
-// Without revision 2 the whole create stays on REST: a create without the
-// claim could make a second project on a retry.
-// ---------------------------------------------------------------------------
-
 import {
   CORE_WORKSPACE_CREATE_SCHEMA_REVISION,
   CoreWorkspaceCreateResultSchema,
@@ -18,7 +7,6 @@ import type { CloudRepositoryCreateRequest } from '@/lib/cloud/cloud-repository-
 import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
 import { keyedParams, webCoreRequest } from './web-core-requests';
 
-/** Whether `connection` serves the create with its project id claim. */
 export function servesWorkspaceCreate(
   connection: WebCoreConnection | null,
 ): connection is WebCoreConnection {
@@ -46,10 +34,8 @@ async function create(
   );
 }
 
-/** The REST Cowork create's body, as the hook builds it. */
 export interface CloudCoworkCreateRequest {
   readonly name: string;
-  /** The claim; null only for the first-project create, idempotent per account. */
   readonly externalId: string | null;
   readonly firstWorkspaceOnly: boolean;
   readonly blueprint: {
@@ -60,10 +46,6 @@ export interface CloudCoworkCreateRequest {
   readonly ownerOrganizationId: string | null;
 }
 
-/**
- * The Cowork or template create. Answers the project's id, or null when the
- * first-project create declined (the account has had its first project).
- */
 export async function createCoworkWorkspaceOverWebCore(
   connection: WebCoreConnection,
   request: CloudCoworkCreateRequest,
@@ -81,11 +63,6 @@ export async function createCoworkWorkspaceOverWebCore(
   return { workspaceId: result.workspace?.workspaceId ?? null };
 }
 
-/**
- * The repository create, under the request's persisted claim, answering the
- * project's id; undefined, with nothing sent, for a source the web core does
- * not take (the GitHub picker and Create new stay on REST).
- */
 export async function createRepositoryWorkspaceOverWebCore(
   connection: WebCoreConnection,
   request: CloudRepositoryCreateRequest,

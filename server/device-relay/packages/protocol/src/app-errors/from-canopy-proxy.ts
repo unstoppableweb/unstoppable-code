@@ -15,7 +15,6 @@ export function isExpectedCanopyProxyAppError(error: AppError): boolean {
   );
 }
 
-/** Raw provider messages never become catalog copy or exported detail. */
 export function createCanopyProxyAppError(
   error: CanopyProxyError,
   options: Pick<CreateAppErrorOptions, 'clock' | 'randomBytes'> = {},
@@ -42,9 +41,6 @@ export function createCanopyProxyAppError(
       code = 'external.local_connection_interrupted';
       break;
     case 'invalid_request':
-      // The proxy also uses this for generated requests and missing routes;
-      // its code alone is not evidence of user-correctable input. Only the
-      // size refusal's reason is (CAN-10317).
       code = isGatewayRequestTooLarge(error)
         ? 'external.request_too_large'
         : 'app.unexpected';

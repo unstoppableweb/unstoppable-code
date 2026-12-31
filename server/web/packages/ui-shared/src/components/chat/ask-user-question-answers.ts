@@ -1,27 +1,10 @@
 import type { AnsweredQuestionDisplay } from './AskUserQuestionCard';
 
-// Display parser for the existing Q:/A:/Additional: transcript format. Kept
-// browser-safe so every transcript host uses the same anchored parser.
 const ASK_USER_ANSWER_SEPARATOR = '\n\n';
 const ASK_USER_ANSWER_PREFIX = 'Q: ';
 const ASK_USER_ANSWER_VALUE_PREFIX = '\nA: ';
 const ASK_USER_ANSWER_ADDITIONAL_PREFIX = '\nAdditional: ';
 const FALLBACK_SUFFIX = '\n\n[Sent as message fallback]';
-
-/**
- * Reconstructs the structured answers for an answered `AskUserQuestion` tool
- * call from its persisted tool input and result output.
- *
- * The tool input carries the questions as JSON (`{ questions: [{ question }] }`)
- * and the result output is the `Q:/A:/Additional:` text produced by the shared
- * `formatAskUserAnswers` helper. Because the result echoes each
- * question verbatim, we anchor on the exact question strings from the input so
- * parsing stays correct even when a question or free-form answer contains blank
- * lines.
- *
- * Returns `null` when the pair cannot be confidently parsed so callers can fall
- * back to the generic tool-call rendering rather than show a malformed answer.
- */
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;

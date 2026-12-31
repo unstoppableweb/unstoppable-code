@@ -33,9 +33,7 @@ export interface ParsedMarketplacePlugin {
   marketplaceManifest?: Readonly<Record<string, unknown>>;
   strict?: boolean;
   format?: 'claude' | 'codex';
-  /** Present only for an agent-skills repository synthesized in memory. */
   agentSkillDirectory?: string;
-  /** Set when the synthesized skill root is the whole repository. */
   agentSkillRepositoryRoot?: boolean;
 }
 
@@ -73,9 +71,6 @@ export function isSafeMarketplacePath(path: string): boolean {
 }
 
 function relativeSource(value: string): RelativePluginSource {
-  // `./` names the marketplace repository root. Preserve that root as the
-  // internal `.` sentinel used by the GitHub subtree reader instead of
-  // normalizing it to the unsafe empty path.
   const isRepositoryRoot = value === './';
   const normalized = isRepositoryRoot
     ? '.'

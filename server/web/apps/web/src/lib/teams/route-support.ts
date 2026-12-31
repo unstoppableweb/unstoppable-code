@@ -4,12 +4,6 @@ import { TeamServiceError } from './team-service';
 
 const log = loggerFor('teams/route-support');
 
-/**
- * Prisma foreign-key violation (P2003). Read structurally rather than with
- * `instanceof PrismaClientKnownRequestError` so this stays true for the mocked
- * client used in tests and does not drag the generated client into the
- * transport layer.
- */
 function readForeignKeyViolation(
   error: unknown,
 ): { field: string | null } | null {
@@ -93,27 +87,6 @@ export async function parseJsonBody(
   }
 }
 
-/**
- * Map a thrown error onto an HTTP response. Known `TeamServiceError`s become
- * their `status`/`message`; anything else is rethrown so Next surfaces a 500.
- *
- * A Prisma FK violation (P2003) is mapped deliberately to 409 instead: this
- * domain deletes rows whose FKs are `onDelete: Restrict` on purpose (retained
- * financial history, collection membership), and an unhandled P2003 there used
- * to reach the client as a bare `Request failed (500)` (CAN-2220). The blocking
- * relation and the organization it fired for are logged, never returned — they
- * name internal columns and internal ids.
- *
- * `context.organizationId` is optional so the 100-plus existing call sites keep
- * compiling; the delete routes that can actually trip a `Restrict` FK pass it.
- *
- * That optionality is also what SCOPES the mapping. Only a caller that passes
- * `organizationId` opts into the 409, because only those routes delete rows
- * behind a retained-history `Restrict` FK. Applying it unconditionally would
- * hand the organization-specific copy to any unrelated FK trip elsewhere in
- * this domain, and would quietly downgrade a 500 that should page on-call into
- * a 4xx nobody looks at (CAN-2220).
- */
 export function teamErrorResponse(
   error: unknown,
   context?: { organizationId?: string },

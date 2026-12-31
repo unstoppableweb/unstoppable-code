@@ -12,12 +12,6 @@ import type {
 } from '../../../generated/client';
 import { openMemoryNote, sha256Hex } from './crypto';
 
-/*
- * The note record a feed or snapshot returns, rebuilt from the stored row:
- * the body and metadata are decrypted and the content hash recomputed, so
- * the record matches what the device sent.
- */
-
 const NoteMetaSchema = z.strictObject({
   source: MemoryNoteSourceSchema.nullable(),
   importSource: MemoryImportSourceSchema.nullable(),

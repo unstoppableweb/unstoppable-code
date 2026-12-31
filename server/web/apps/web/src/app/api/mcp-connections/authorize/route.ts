@@ -15,13 +15,6 @@ import {
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-/**
- * The account MCP sign-in page (`ACCOUNT_MCP_SIGN_IN_PATH`): the desktop
- * opens it through its auth link, so the browser is signed in as the
- * desktop's account before the provider's page, and the callback after it,
- * ever see it. Only the flow's owner is sent on to the provider; a signed-out
- * browser signs in first and comes back here.
- */
 export const GET = publicRoute(
   'api/mcp-connections/authorize',
   async (request: Request): Promise<Response> => {
@@ -48,7 +41,6 @@ export const GET = publicRoute(
         await pendingAuthorizationUrl({ user: auth.user, state }),
       );
     } catch (error) {
-      // Another account's browser ends the flow, so its starter stops waiting.
       if (
         error instanceof McpConnectionError &&
         error.code === 'account_mismatch'

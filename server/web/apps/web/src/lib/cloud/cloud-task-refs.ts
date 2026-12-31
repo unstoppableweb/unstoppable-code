@@ -18,7 +18,6 @@ const GITHUB_NOT_CONNECTED_MESSAGE =
   'GitHub is not connected for this repository.';
 const LISTING_FAILED_MESSAGE = 'Task references could not be listed.';
 const PAGE_SIZE = 100;
-// shortcut: cap each raw GitHub listing at 10 pages; past that, the fetched list simply ends.
 const MAX_RAW_PAGES = 10;
 
 export type CloudTaskRefsErrorCode =
@@ -281,7 +280,6 @@ function toPullRequestRefs(
   });
 }
 
-/** Lists a project's remote branches and open same-repository pull requests. */
 export async function listCloudTaskRefs(input: {
   userId: number;
   workspaceExternalId: string;

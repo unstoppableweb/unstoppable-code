@@ -1,24 +1,3 @@
-// ---------------------------------------------------------------------------
-// The Discord channel's production wiring (CAN-9007): the channel core's
-// workers (`createChannelWorkers`) for the Discord adapter, over the
-// channel-neutral Prisma stores.
-//
-// - Realm: a message's realm is its server (`discord_guild_installs`), or
-//   `dm`. The person's link is keyed by the application instead, so one
-//   Discord user reaches one computer from every server and DM.
-// - Ingress and every dispatch read the same rule: the bot is configured,
-//   the Discord flag is on for the realm, and the bot is still in that
-//   server. So removing the bot from a server stops its messages, including
-//   ones already recorded.
-// - The resolver is the core's `resolveLinkTarget` over the person's active
-//   link, with the Discord flag for the link's own account and the
-//   first-party `canopy:discord` client.
-//
-// `createDiscordWorkers` is used by the interactions endpoint (to record an
-// `/ask`), the gateway worker (to record mentions and DMs, and to run the
-// dispatch and reply consumers) and nothing else.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { randomUUID } from 'node:crypto';
 import { resolveBrandById } from '@/lib/brand';
@@ -71,10 +50,8 @@ import {
   publishDiscordReplyJob,
 } from './job-publisher';
 
-/** The brand the Discord bot speaks for; the worker has no request host. */
 export const DISCORD_BOT_BRAND_ID = 'unstoppable-code';
 
-/** The bot's product name and link origin, or null when neither is known. */
 export function resolveDiscordBotCopyContext(
   env: NodeJS.ProcessEnv = process.env,
 ): DiscordCopyContext | null {
@@ -95,7 +72,6 @@ export function resolveDiscordBotCopyContext(
   return { product: brand.displayName, origin: origin.replace(/\/+$/, '') };
 }
 
-/** The ids of the bot's own `DispatchAction` calls in a transcript. */
 function toolNames(): ReadonlySet<string> {
   const brand = resolveBrandById(DISCORD_BOT_BRAND_ID);
   return brand === null
@@ -104,7 +80,6 @@ function toolNames(): ReadonlySet<string> {
 }
 
 export interface DiscordWorkersOptions {
-  /** The worker's own session pool; the web's for the interactions endpoint. */
   readonly pool: () => HostedSessionPool;
   readonly fetch?: DiscordFetch;
   readonly config?: () => DiscordConfig | null;
@@ -113,10 +88,6 @@ export interface DiscordWorkersOptions {
   readonly copy?: DiscordCopyContext;
 }
 
-/**
- * Whether Discord takes messages from `realm` now: configured, and the bot
- * still in that server.
- */
 export async function isDiscordRealmEnabled(
   realm: string,
   config: DiscordConfig | null,
@@ -126,7 +97,6 @@ export async function isDiscordRealmEnabled(
   return installs.isInstalled(config.applicationId, realm);
 }
 
-/** The Discord channel's workers, or null when the bot isn't configured. */
 export function createDiscordWorkers(
   options: DiscordWorkersOptions,
 ): ChannelWorkers | null {
@@ -175,7 +145,6 @@ export function createDiscordWorkers(
     credential: async (realm) => {
       const config = readConfig();
       if (config === null) return null;
-      // A server the bot was removed from gets nothing, not even a notice.
       if (!(await installs.isInstalled(config.applicationId, realm)))
         return null;
       return {

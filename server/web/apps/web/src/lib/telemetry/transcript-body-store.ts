@@ -28,13 +28,11 @@ async function readWithRetry(objectKey: string): Promise<Map<string, string>> {
   );
 }
 
-/** Cache of archive object reads, keyed by object key. */
 export type TranscriptArchiveReadCache = Map<
   string,
   Promise<Map<string, string>>
 >;
 
-/** An archive object was read but does not hold the turn its row points to. */
 export class TranscriptArchiveTurnMissingError extends Error {
   readonly objectKey: string;
   readonly externalId: string;
@@ -47,17 +45,11 @@ export class TranscriptArchiveTurnMissingError extends Error {
   }
 }
 
-/** One row's settled body: loaded, or permanently missing from its archive. */
 export type SettledTurnBody<T> =
   | { row: T; missing?: false }
   | { row: T; missing: true };
 
-/**
- * The archive object a row's body is read from, or `null` when the row
- * carries its body (hot) or has none.
- */
 export function archivedBodyKey(row: StoredTranscriptBodyRow): string | null {
-  // Rows read without the column carry `undefined`.
   return row.encryptedBody === null ? (row.bodyArchiveKey ?? null) : null;
 }
 
@@ -79,7 +71,6 @@ async function loadOne<T extends StoredTranscriptBodyRow>(
   return { ...row, encryptedBody };
 }
 
-/** Resolve archived envelopes without opening another database connection. */
 export async function loadTurnBodies<T extends StoredTranscriptBodyRow>(
   rows: readonly T[],
   _env: TelemetryEnv = process.env,
@@ -89,11 +80,6 @@ export async function loadTurnBodies<T extends StoredTranscriptBodyRow>(
   return Promise.all(rows.map((row) => loadOne(row, cache)));
 }
 
-/**
- * Like `loadTurnBodies`, but a turn missing from its archive object settles as
- * `missing` instead of rejecting the batch. A storage error after retries
- * still rejects.
- */
 export async function loadTurnBodiesSettled<T extends StoredTranscriptBodyRow>(
   rows: readonly T[],
   cache: TranscriptArchiveReadCache = new Map(),

@@ -66,11 +66,6 @@ function logWriteFailure(error: unknown): void {
   logger.warn('Failed to log memory search', { error });
 }
 
-/**
- * Searches organization memory for the authenticated connection user. The
- * membership and memory/Teams gate deliberately precede the paid limiter and
- * retrieval engine, matching the V1 route's non-enumerating empty response.
- */
 export async function searchConnectionMemory(
   input: SearchConnectionMemoryInput,
 ): Promise<SearchConnectionMemoryResult> {
@@ -114,8 +109,6 @@ export async function searchConnectionMemory(
   try {
     rateLimit = await consumeMemorySearchRateLimit(input.userId);
   } catch {
-    // The limiter normally maps database outages into `unavailable` itself;
-    // keep an unexpected rejection fail-closed as well.
     return {
       ok: false,
       error: toolError(
@@ -171,9 +164,6 @@ export async function searchConnectionMemory(
       }
     : { ...EMPTY_RESPONSE };
 
-  // Keep the audit-row/searchId lifecycle in parity with the route: a client
-  // can acknowledge an injected occurrence only after its row commits, while
-  // empty searches never wait on diagnostics-only logging.
   try {
     const { searchId, written } = logSearch({
       userId: input.userId,

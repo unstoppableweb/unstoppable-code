@@ -19,13 +19,6 @@ import {
 } from '@canopy/ui-shared/components';
 import { RemoteControlSharedChatPanel } from '../remote-control-shared-chat-panel';
 
-/**
- * Browser port for a failed turn's Retry (CAN-7435): the computer's
- * `chat.checkFailedTurnRetry` / `chat.retryFailedTurn` client operations,
- * gated by `chatFailureRetry`. The shared notice owns all presentation; the
- * adapter owns idempotency (one `userMessageId` per failure notice) and the
- * host cancels a pending automatic retry when this send is accepted.
- */
 export function RemoteControlFailureRecovery({
   target,
   messages,
@@ -45,11 +38,6 @@ export function RemoteControlFailureRecovery({
 }): JSX.Element {
   const client = useCanopyClient();
   const { projectId, worktreeId, chatId } = target;
-  // The computer's automatic-retry state for this chat, as desktop's notice
-  // reads it. Dropped on a chat switch and whenever `supported` turns off,
-  // which the shell does while the computer's link is down: a missed "retry
-  // finished" event must not hide Retry for good, and the host cancels a
-  // pending automatic retry once a person's send is accepted.
   const [automaticRetry, setAutomaticRetry] = useState<{
     readonly chatId: string;
     readonly blocking: boolean;
@@ -134,8 +122,6 @@ export function RemoteControlFailureRecovery({
       retry: async (messageId): Promise<void> => {
         const failure = failedTurn(messageId);
         if (!failure) throw new Error('Retry is no longer available.');
-        // Rejects unless the computer accepted the re-send; a repeated click
-        // reuses the same message id and gets `already_applied`.
         await client.command('chat.retryFailedTurn', {
           projectId,
           worktreeId,
@@ -163,7 +149,6 @@ export function RemoteControlFailureRecovery({
   );
 }
 
-/** Keep the recovery port at the host mount, outside the shared chat UI. */
 export function RemoteControlFailureRecoveryPanel({
   recovery,
   ...props

@@ -1,15 +1,18 @@
-import type { JSX } from 'react';
+import { useRef, useState, type JSX } from 'react';
 
 import { BranchIcon, WarningIcon } from '../icons/AppIcons';
 import { Button } from '../primitives/Button';
 import { Chip } from '../primitives/Chip';
+import { Picker } from '../primitives/Picker';
+import {
+  PickerOption,
+  PickerOptionCheck,
+  PickerOptionContent,
+  PickerOptionLabel,
+} from '../primitives/PickerParts';
 import { Tooltip } from '../primitives/Tooltip';
 import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 
-/**
- * Where a pasted link would send the draft. Hosts decide the state; this
- * component only displays it.
- */
 export type LinkTargetChipStatus =
   | 'resolving'
   | 'ready'
@@ -17,38 +20,95 @@ export type LinkTargetChipStatus =
   | 'submitting';
 
 export interface LinkTargetChipAction {
-  /** Stable id, used for the action's test id. */
   id: string;
   label: string;
   onSelect: () => void;
 }
 
+export interface LinkTargetChipChoice {
+  label: string;
+  selectedKey: string;
+  options: readonly { key: string; label: string }[];
+  onChange: (key: string) => void;
+}
+
 export interface LinkTargetChipProps {
   status: LinkTargetChipStatus;
-  /** One short sentence naming the destination or the blocker. */
   label: string;
-  /** Optional secondary line, such as a disclosed side effect. */
   detail?: string;
   actions?: readonly LinkTargetChipAction[];
-  /** Omit to hide the dismiss control (for example while submitting). */
+  choice?: LinkTargetChipChoice;
   onDismiss?: () => void;
   dismissLabel?: string;
   'data-testid'?: string;
 }
 
-/**
- * Displays the worktree destination proposed for a link in a draft, as a
- * `Chip` (status icon, label, dismiss) followed by its actions, with the
- * optional detail on its own line below. `Chip` has no busy state: while the
- * link resolves or submits, the label says so and is marked `aria-busy`.
- * Pure display: resolution, project policy, and context changes stay in the
- * host.
- */
+function LinkTargetChoice({
+  label,
+  selectedKey,
+  options,
+  onChange,
+  busy,
+  testId,
+}: LinkTargetChipChoice & { busy: boolean; testId: string }): JSX.Element {
+  const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  if (busy && open) setOpen(false);
+  return (
+    <>
+      <Button
+        ref={triggerRef}
+        variant="secondary"
+        size="compact"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-disabled={busy}
+        data-testid={testId}
+        onClick={() => setOpen(!open && !busy)}
+      >
+        {label}
+      </Button>
+      <Picker
+        open={open}
+        openOnArrowKeys
+        onOpenChange={(next) => setOpen(next && !busy)}
+        anchorRef={triggerRef}
+        placement="bottom-left"
+        interaction="menu"
+        data-testid={`${testId}-menu`}
+      >
+        {options.map((option) => {
+          const selected = option.key === selectedKey;
+          return (
+            <PickerOption
+              key={option.key}
+              role="menuitemradio"
+              aria-checked={selected}
+              selected={selected}
+              onClick={() => {
+                if (!selected) onChange(option.key);
+              }}
+            >
+              <PickerOptionContent>
+                <PickerOptionLabel>
+                  <span className={REPLAY_MASK_CLASS}>{option.label}</span>
+                </PickerOptionLabel>
+              </PickerOptionContent>
+              <PickerOptionCheck selected={selected} />
+            </PickerOption>
+          );
+        })}
+      </Picker>
+    </>
+  );
+}
+
 export function LinkTargetChip({
   status,
   label,
   detail,
   actions = [],
+  choice,
   onDismiss,
   dismissLabel = 'Don’t use this link for a worktree',
   'data-testid': testId = 'link-target-chip',
@@ -62,8 +122,6 @@ export function LinkTargetChip({
       aria-label="Link destination"
       className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5 text-xs pointer-coarse:gap-x-4 pointer-coarse:gap-y-4"
     >
-      {/* The label truncates on one line; the tooltip, on touch too, holds
-          all of it. */}
       <Tooltip
         label={<span className={REPLAY_MASK_CLASS}>{label}</span>}
         className="max-w-full"
@@ -86,16 +144,10 @@ export function LinkTargetChip({
             aria-live="polite"
             aria-busy={busy}
             data-testid={`${testId}-label`}
-            // The label can name the user's project, so replays mask it.
-            // Without a dismiss button nothing in the chip takes focus, so
-            // the label does, to open the tooltip from the keyboard; its ring
-            // sits inside, since the chip clips its text.
             tabIndex={onDismiss ? undefined : 0}
             className={`${REPLAY_MASK_CLASS}${onDismiss ? '' : ' focus-ring focus-ring-inset rounded-sm'}`}
           >
             {label}
-            {/* The detail is drawn on its own line below, so the live region
-                carries it here to announce it with the destination. */}
             {detail && <span className="sr-only">. {detail}</span>}
           </span>
         </Chip>
@@ -111,6 +163,9 @@ export function LinkTargetChip({
           {action.label}
         </Button>
       ))}
+      {choice && (
+        <LinkTargetChoice {...choice} busy={busy} testId={`${testId}-change`} />
+      )}
       {detail && (
         <span
           data-testid={`${testId}-detail`}

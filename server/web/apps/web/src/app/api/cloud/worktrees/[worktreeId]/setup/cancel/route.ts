@@ -17,7 +17,6 @@ interface RouteContext {
   params: Promise<{ worktreeId: string }>;
 }
 
-/** Cancel the current generation's exact setup command, resolved by the service. */
 export const POST = cloudRoute(
   'worktrees/[worktreeId]/setup/cancel',
   async (request: Request, context: RouteContext) => {

@@ -14,9 +14,7 @@ import { useCostCurrency } from './CostCurrencyContext';
 import { Fact, FactList } from '../../primitives/FactList';
 
 export interface SubagentCostDetailsProps {
-  /** The subagent's or delegate's cost row (`core.cost.chat.get` with a `subagentId`). */
   readonly item: CostAttributedItem;
-  /** Opens the root chat's Session breakdown; omit to hide the action. */
   readonly onOpenSessionBreakdown?: () => void;
   readonly testId?: string;
 }
@@ -25,7 +23,6 @@ function paidByLabel(item: CostAttributedItem): string {
   const label = COST_BILLING_LABELS[item.billingBasis];
   if (isCostItemPending(item)) return label;
   if (item.costStatus === 'not_priced') return `${label}, not priced`;
-  // The proxy reports no price, so its amount is always an estimate.
   if (
     item.costStatus === 'estimated' ||
     item.costStatus === 'partial' ||
@@ -36,7 +33,6 @@ function paidByLabel(item: CostAttributedItem): string {
   return label;
 }
 
-/** Pure display details for one subagent or managed delegation cost row. */
 export function SubagentCostDetails({
   item,
   onOpenSessionBreakdown,

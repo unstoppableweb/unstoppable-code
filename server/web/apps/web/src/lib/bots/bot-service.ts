@@ -1,15 +1,3 @@
-/**
- * Shared Bots (CAN-9524): stores a Bot shared as a copy with a Team, an
- * Organization or anyone with the link, and serves its public snapshot.
- * Mirrors the shared Agent service (`agent-service.ts`) without packages,
- * revisions or installer notifications; a copy detects updates itself.
- *
- * Every write accepts the document only through the shared Bot install gate
- * (`checkSharedBotDocumentInstallable`) and refuses one whose content looks
- * like it holds a secret (`screenSharedBotContent`), so neither a Bot a
- * recipient couldn't install nor a secret reaches the database or a public
- * link.
- */
 import { createHash, randomUUID } from 'crypto';
 import { checkSharedBotDocumentInstallable } from '@canopy/pipeline-interop/shared-bot-installable';
 import { prisma } from '@/lib/prisma';
@@ -60,10 +48,6 @@ import {
 } from '@canopy/protocol/bots';
 import type { Prisma } from '../../../generated/client';
 
-/**
- * The most a create or update route reads. JSON escaping at most doubles
- * the document; the extra MiB covers the envelope's other fields.
- */
 export const MAX_SHARED_BOT_REQUEST_BYTES =
   2 * SHARED_BOT_MAX_BYTES + 1024 * 1024;
 
@@ -73,10 +57,6 @@ const NOT_FOUND = 'Bot not found';
 const NO_PERMISSION = 'You do not have permission to modify this Bot';
 const CHANGED = 'Bot has changed since it was loaded';
 
-/**
- * A row without its document: lists read only these columns, so a page of
- * summaries never loads up to 101 whole Bots.
- */
 const CUSTOM_BOT_SUMMARY_SELECT = {
   id: true,
   externalId: true,
@@ -152,26 +132,12 @@ interface ParsedWriteRequest {
   revokePublicShare?: { externalId: string; updatedAt: Date };
 }
 
-/**
- * CAN-9525 rule V: the version of a shared Bot a client reviewed, its
- * content hash, its revision (`updatedAt`, which every change to what a
- * share means moves, rule R1) and its public link (the public-share row's
- * id, or null for none). The link is compared on its own because a revoke
- * by a server before rule R1 deletes the link without moving the revision.
- * An omitted part isn’t compared (earlier clients).
- */
 interface ExpectedVersion {
   contentHash?: string;
   updatedAt?: Date;
   publicShareId?: string | null;
 }
 
-/**
- * CAN-9525 rule R4: the reviewed routes (`…/reviewed`) require the whole
- * reviewed version; the original routes keep it optional for their other
- * callers. A desktop sends its guarded writes only to the reviewed routes,
- * which a server before them doesn't have, so it can't write unchecked.
- */
 export type ReviewedVersionRule = 'optional' | 'required';
 
 function requireReviewedVersion(
@@ -224,14 +190,6 @@ function toJsonInput(value: unknown): Prisma.InputJsonValue {
   return value;
 }
 
-/**
- * The server's accept check, run where a Bot is stored (create, update) and
- * where it goes public (publish), before any write. The install gate comes
- * first: the shape (chat routines only, schedules that can fire; CAN-9523
- * Rule A); its refusal is 400 with the gate's error. Then the content must
- * hold no secret (422). Local paths and email addresses are warnings the
- * desktop shows; they never block here.
- */
 async function acceptSharedBot(value: unknown): Promise<SharedBotDocument> {
   const result = await checkSharedBotDocumentInstallable(value);
   if (!result.ok) throw new BotServiceError(400, result.error);
@@ -246,12 +204,6 @@ async function acceptSharedBot(value: unknown): Promise<SharedBotDocument> {
   });
 }
 
-/**
- * A stored document as its reader may read it, with the hash of exactly what
- * is served (CAN-9947): the stored hash, unless the reader's version
- * replaced an image glyph, when a client's own hash of the served document
- * would no longer match it. Null when the stored document is invalid.
- */
 function servedBot(
   raw: unknown,
   storedHash: string,
@@ -348,14 +300,6 @@ function parseExpectedVersion(
   return { contentHash, updatedAt, publicShareId };
 }
 
-/**
- * Whether `expected` names the current row's content (CAN-9947): its stored
- * hash, or, with the revision pinned too, the hash a reader version's read
- * of this row serves (`servedBot`), which a client sends back as the version
- * it reviewed. Without the revision a served hash could equal an older
- * version's (an image changed to the default mark), so it isn't accepted.
- * `orServed` says whether the served hashes count.
- */
 function isServedContentHash(
   current: { contentHash: string; rawBot: unknown },
   hash: string,
@@ -363,8 +307,6 @@ function isServedContentHash(
 ): boolean {
   if (hash === current.contentHash) return true;
   const raw = current.rawBot;
-  // Only an image glyph or a pinned plugin (CAN-9546) is ever served
-  // differently.
   if (
     !orServed ||
     !isRecord(raw) ||
@@ -382,12 +324,6 @@ function isServedContentHash(
   return false;
 }
 
-/**
- * Rule V, the one compare for an update and a public-link publish: called
- * under the row lock, it refuses a write whose reviewed version (content,
- * revision or public link) is no longer the stored one. An update that only
- * repeats a saved one isn't compared (`isReplayedContentUpdate`).
- */
 function assertExpectedVersion(
   current: {
     contentHash: string;
@@ -414,19 +350,6 @@ function assertExpectedVersion(
   }
 }
 
-/**
- * CAN-9583: whether an update only repeats a content change the locked row
- * already holds, for example a retry after the first reply was lost. It then
- * writes nothing and is answered with the stored Bot instead of a 409.
- *
- * A request that names an audience or revokes a link is never one. Neither
- * is one whose reviewed content is the stored content: it changed no
- * content, so a revision or link that differs is someone else's change. The
- * hash a reader was served only counts as the stored content when no
- * revision came with it, since it is also the hash of an older version that
- * the saved update may have changed (the default mark, then an image). A
- * request without a reviewed hash is judged by its content alone.
- */
 function isReplayedContentUpdate(
   current: { contentHash: string; rawBot: unknown },
   request: ParsedWriteRequest,
@@ -441,20 +364,10 @@ function isReplayedContentUpdate(
   );
 }
 
-/**
- * CAN-9525 rule R1: every committed write that changes what a shared Bot
- * means (its content, its audience, publishing or revoking its public link)
- * is a new revision. Under the caller's row lock the Bot row's `updatedAt`
- * moves strictly past the locked one, even within one millisecond or with a
- * clock behind it, so a request built on an earlier version fails
- * `assertExpectedVersion` with 409. Prisma's `@updatedAt` alone is the
- * clock, which can repeat the locked value.
- */
 function nextRevision(locked: { updatedAt: Date }): Date {
   return new Date(Math.max(Date.now(), locked.updatedAt.getTime() + 1));
 }
 
-/** Rule R1 for a write that doesn't update the Bot row itself. */
 async function advanceRevision(
   tx: Prisma.TransactionClient,
   locked: { id: number; updatedAt: Date },
@@ -467,12 +380,6 @@ async function advanceRevision(
   return updatedAt;
 }
 
-/**
- * The one place every revoke goes through. Under the caller's row lock it
- * deletes the link (only the one `where` names, when given) and, when one
- * was deleted, makes it a new revision (rule R1). Returns how many links
- * were deleted.
- */
 async function revokePublicLink(
   tx: Prisma.TransactionClient,
   bot: { id: number; updatedAt: Date },
@@ -571,9 +478,7 @@ function decodeCursor(cursor: string): { updatedAt: Date; id: string } {
       if (!Number.isNaN(updatedAt.getTime()))
         return { updatedAt, id: parsed.id };
     }
-  } catch {
-    // Reported below.
-  }
+  } catch {}
   throw new BotServiceError(400, 'cursor must be a valid pagination cursor');
 }
 
@@ -583,8 +488,6 @@ function encodeCursor(updatedAt: Date, id: string): string {
     'utf8',
   ).toString('base64url');
 }
-
-// --- Projection -------------------------------------------------------------
 
 function toShareScope(
   bot: Pick<CustomBotSummaryRecord, 'ownerType'>,
@@ -645,7 +548,6 @@ function toPublicShareInfo(
     externalId: bot.publicShare.externalId,
     pinnedContentHash: bot.publicShare.pinnedContentHash,
     upToDate: bot.publicShare.pinnedContentHash === bot.contentHash,
-    // Rule T (CAN-9780): the link is the share row's id, never the Bot's.
     sharePath: botSharePath(bot.publicShare.externalId),
     createdAt: bot.publicShare.createdAt.toISOString(),
     updatedAt: bot.publicShare.updatedAt.toISOString(),
@@ -678,7 +580,6 @@ function toSummary(
   };
 }
 
-/** `readerVersion`: the version the caller reads (CAN-9947). */
 function toDetail(
   bot: CustomBotRecord,
   user: CurrentCanopyApiUser,
@@ -694,12 +595,6 @@ function toDetail(
   };
 }
 
-// --- Share events -----------------------------------------------------------
-
-/**
- * Every Bot share event names the Bot by its own id: the id a Bot link
- * carries and the public counters key on, never the share row's id.
- */
 function recordBotShareEvent(
   eventType: 'PUBLISHED' | 'REVOKED',
   botExternalId: string,
@@ -733,8 +628,6 @@ function ownerChanged(previous: CustomBotRecord, next: CustomBotRecord) {
     previous.ownerOrganizationId !== next.ownerOrganizationId
   );
 }
-
-// --- Loading ----------------------------------------------------------------
 
 async function loadBot(
   botId: string,
@@ -779,8 +672,6 @@ function requireManageable(
   return readable;
 }
 
-// --- Operations -------------------------------------------------------------
-
 export async function listSharedBots(
   user: CurrentCanopyApiUser,
   searchParams: URLSearchParams,
@@ -794,8 +685,6 @@ export async function listSharedBots(
   }
   const cursorParam = searchParams.get('cursor');
   const cursor = cursorParam ? decodeCursor(cursorParam) : null;
-  // Shared lists hide private-only rows (USER-owned with no public link);
-  // admin inventory still sees every row.
   const where: Prisma.CustomBotWhereInput[] =
     accessMode === 'admin'
       ? []
@@ -874,7 +763,6 @@ export async function createSharedBot(
   return toDetail(created, user, 'standard', readerVersion);
 }
 
-/** The create key of a keyed create's body; 400 when absent or not a UUID. */
 function parseCreateKey(bodyText: string): string {
   let parsed: unknown;
   try {
@@ -890,18 +778,12 @@ function parseCreateKey(bodyText: string): string {
   return createKey.toLowerCase();
 }
 
-/** The id a keyed create gives its shared Bot (rule Q). */
 function keyedBotId(user: CurrentCanopyApiUser, createKey: string): string {
   return sharedBotIdForCreateKey(user.externalId, createKey, (data) =>
     createHash('sha1').update(data).digest(),
   );
 }
 
-/**
- * Rule Q′: claims `(user, createKey)` inside `tx`. True when this call made
- * the claim. A claim another transaction holds and hasn't committed yet
- * waits for it (the unique index), so exactly one caller wins a key.
- */
 async function claimCreateKey(
   tx: Prisma.TransactionClient,
   user: CurrentCanopyApiUser,
@@ -914,12 +796,6 @@ async function claimCreateKey(
   return inserted > 0;
 }
 
-/**
- * The shared Bot a keyed create already made, as the caller may read it
- * today; 404 when this account can't read it anymore. A row with this id
- * created by another account is never returned (the id names this account's
- * key, so that would be a hash collision).
- */
 function existingKeyedBot(
   user: CurrentCanopyApiUser,
   bot: CustomBotRecord,
@@ -937,20 +813,6 @@ function existingKeyedBot(
 
 const SHARE_STOPPED_MESSAGE = 'This share was stopped.';
 
-/**
- * CAN-9525 rules Q and Q′: `POST /api/v1/bots/keyed`, a create that is
- * idempotent on the caller and its `createKey`. The new Bot's id is
- * `sharedBotIdForCreateKey(user.externalId, createKey)`, so the client knows
- * it before sending. One transaction claims the key (a durable row that
- * outlives the Bot) and inserts the Bot only when this call won the claim.
- * A key claimed before answers without the body being checked: the Bot it
- * made (`created: false`, reads authorized exactly as for `GET /bots/<id>`,
- * with the caller's memberships read after the claim resolved),
- * or, when that Bot is gone (stopped, or fenced by
- * {@link fenceKeyedSharedBot}), a typed 409 `share_stopped`; nothing is
- * ever created under a key twice. A refusal of the body (400, 403, 422)
- * rolls the claim back with the insert, so no Bot exists under that key.
- */
 export async function createKeyedSharedBot(
   user: CurrentCanopyApiUser,
   bodyText: string,
@@ -958,8 +820,6 @@ export async function createKeyedSharedBot(
 ): Promise<{ readonly bot: SharedBotDetail; readonly created: boolean }> {
   const createKey = parseCreateKey(bodyText);
   const externalId = keyedBotId(user, createKey);
-  // The body is checked outside the transaction; its refusal only counts
-  // when this call wins the claim.
   const request = await parseWriteRequest(bodyText, 'create').then(
     (parsed) => ({ ok: true as const, parsed }),
     (error: unknown) => ({ ok: false as const, error }),
@@ -972,9 +832,6 @@ export async function createKeyedSharedBot(
           error: SHARE_STOPPED_MESSAGE,
           code: SHARED_BOT_CREATE_STOPPED_CODE,
         });
-      // The replay is authorized, and answered, with the caller's
-      // memberships read now, after the claim resolved (a concurrent
-      // repeat may have waited on it), as the fence does.
       const actor = await withCurrentMemberships(user, tx);
       return {
         bot: existingKeyedBot(actor, existing, readerVersion),
@@ -995,16 +852,6 @@ export async function createKeyedSharedBot(
   };
 }
 
-/**
- * CAN-9525 rule Q′: `DELETE /api/v1/bots/keyed/<createKey>`, Stop sharing
- * for a create whose outcome the caller doesn't know. One transaction
- * claims the key as stopped when it is unclaimed, and deletes the Bot it
- * made when there is one (as `DELETE /bots/<id>` would: 404 when the caller
- * can't read it, 403 when it can't manage it). Idempotent; a keyed create
- * with this key after it always answers `share_stopped`. A Bot this
- * account can't manage stays, but its key is claimed all the same, so a
- * 404 or 403 here still means no later create lands.
- */
 export async function fenceKeyedSharedBot(
   user: CurrentCanopyApiUser,
   createKeyParam: string,
@@ -1013,7 +860,6 @@ export async function fenceKeyedSharedBot(
     throw new BotServiceError(400, 'createKey must be a UUID');
   const createKey = createKeyParam.toLowerCase();
   const externalId = keyedBotId(user, createKey);
-  // A refusal is returned, not thrown, so the claim commits with it.
   const outcome = await prisma.$transaction(
     async (
       tx,
@@ -1033,7 +879,6 @@ export async function fenceKeyedSharedBot(
       } catch (error) {
         return { refused: error };
       }
-      // The public share row cascades with the Bot.
       await tx.customBot.delete({ where: { id: current.id } });
       return { deleted: current };
     },
@@ -1060,7 +905,6 @@ async function insertSharedBotIn(
   request: ParsedWriteRequest,
   externalId?: string,
 ): Promise<CustomBotRecord> {
-  // The audience is checked against membership read at the write.
   const actor = await withCurrentMemberships(user, tx);
   const ownerData = await resolveSharedResourceOwnerForCreate(
     actor,
@@ -1087,7 +931,6 @@ async function insertSharedBotIn(
   });
 }
 
-/** `readerVersion`: the version the caller reads (CAN-9947). */
 export async function getSharedBot(
   user: CurrentCanopyApiUser,
   botId: string,
@@ -1098,10 +941,6 @@ export async function getSharedBot(
   return toDetail(bot, user, accessMode, readerVersion);
 }
 
-/**
- * An update's write, inside its transaction: `current` is the locked row and
- * `actor` the caller with membership read after the lock.
- */
 async function writeUpdate(
   tx: Prisma.TransactionClient,
   actor: CurrentCanopyApiUser,
@@ -1112,8 +951,6 @@ async function writeUpdate(
   if (!isReplayedContentUpdate(current, request)) {
     assertExpectedVersion(current, request.expected);
   }
-  // A body without `shareScope` keeps the stored owner; a team- or
-  // org-owned row whose organization is gone fails closed.
   if (
     request.shareScope === undefined &&
     existingSharedResourceOwnerOrg(current).kind === 'unresolvable'
@@ -1134,7 +971,6 @@ async function writeUpdate(
           tx,
         );
   const contentChanged = request.bot.contentHash !== current.contentHash;
-  // A Team or Organization share can't also be public.
   if (
     ownerData !== undefined &&
     ownerData.ownerType !== 'USER' &&
@@ -1166,7 +1002,6 @@ async function writeUpdate(
         : {}),
       ...(ownerData ?? {}),
       ...sharedByUserIdUpdate(current, ownerData, actor.id),
-      // Rule R1: a content or audience change is a new revision.
       updatedAt: nextRevision(current),
     },
   });
@@ -1188,8 +1023,6 @@ async function writeUpdate(
     current.publicShare &&
     (ownerData?.ownerType ?? current.ownerType) === 'USER'
   ) {
-    // An update is the creator's new shared version, public copy included:
-    // the link serves it at once, so installs see "Update available".
     await tx.customBotPublicShare.updateMany({
       where: { botId: current.id },
       data: {
@@ -1215,9 +1048,6 @@ export async function updateSharedBot(
   reviewed: ReviewedVersionRule = 'optional',
 ): Promise<SharedBotDetail> {
   const request = await parseWriteRequest(bodyText, 'update', reviewed);
-  // Every decision reads the locked row and the caller's membership at the
-  // write, so a concurrent change or a membership removed mid-request can't
-  // be written past.
   const { loaded, updated, contentChanged } = await prisma.$transaction(
     async (tx) => {
       const locked = await loadLockedBot(tx, botId);
@@ -1248,7 +1078,6 @@ export async function deleteSharedBot(
     const locked = await loadLockedBot(tx, botId);
     const actor = await withCurrentMemberships(user, tx);
     const current = requireManageable(actor, locked, accessMode);
-    // The public share row cascades with the Bot.
     await tx.customBot.delete({ where: { id: current.id } });
     return current;
   });
@@ -1258,11 +1087,6 @@ export async function deleteSharedBot(
   }
 }
 
-/**
- * The body of a public-link publish (CAN-9525): the version the person
- * reviewed. The original route also takes an empty body (earlier clients);
- * the reviewed route requires the whole version (rule R4).
- */
 export function parsePublishPublicShareBody(
   bodyText: string,
   reviewed: ReviewedVersionRule = 'optional',
@@ -1297,12 +1121,7 @@ export async function publishBotPublicShare(
         'Move this Bot to Private before publishing its public link.',
       );
     }
-    // CAN-9525: pin only the version the person reviewed, compared under
-    // the row lock that pins it.
     assertExpectedVersion(bot, expected);
-    // Stored content was checked when it was saved; run the whole accept
-    // check again so a newer gate also guards what goes public, and its
-    // refusal is the same 400 as on save.
     const document = await acceptSharedBot(bot.rawBot);
     const pinned = {
       pinnedBot: toJsonInput(document),
@@ -1310,16 +1129,11 @@ export async function publishBotPublicShare(
       pinnedName: bot.name,
       publishedByUserId: user.id,
     };
-    // Rule T (CAN-9780), the one place a link id is made: a new link gets a
-    // fresh random id, an update of a live link keeps its id, and a revoke
-    // deletes the row, so a revoked link never serves again.
     const row = await tx.customBotPublicShare.upsert({
       where: { botId: bot.id },
       create: { externalId: randomUUID(), botId: bot.id, ...pinned },
       update: pinned,
     });
-    // Rule R1: a public link is a new revision, so a request reviewed
-    // before it (an audience change that would revoke it) is refused.
     const botUpdatedAt = await advanceRevision(tx, bot);
     return { share: row, itemExternalId: bot.externalId, botUpdatedAt };
   });
@@ -1358,15 +1172,6 @@ export async function revokeBotPublicShare(
   }
 }
 
-/**
- * The pinned public snapshot, found only by its link id (the public share
- * row's id), or null. Rule T (CAN-9780): the Bot's own id never opens it, and
- * a revoked link's id is gone with its row. Owners whose organization is
- * deleted go dark.
- *
- * Its `externalId` is the Bot's id: the page's view count and the share
- * counters key on the Bot's id, the same id Team and Organization links carry.
- */
 export async function getPublicBotShare(
   linkId: string,
   readerVersion: number,
@@ -1407,11 +1212,6 @@ export async function getPublicBotShare(
   };
 }
 
-/**
- * Whether a live Bot with this id is owned by a team or an organization, so
- * its link needs a member's sign-in. A guest's link to anything else (no
- * public share, a revoked one, or a private Bot) is simply not found.
- */
 export async function isBotSharedWithMembers(botId: string): Promise<boolean> {
   if (!isUuid(botId)) return false;
   const bot = await prisma.customBot.findFirst({

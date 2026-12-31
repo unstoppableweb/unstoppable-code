@@ -10,7 +10,6 @@ export interface AdminNavItem {
   readonly icon: typeof LayoutDashboard;
 }
 
-/** Shared by the Admin tab strip and the settings rail. */
 export const ADMIN_NAV_ITEMS: readonly AdminNavItem[] = [
   { key: 'overview', label: 'Overview', href: '/admin', icon: LayoutDashboard },
   {
@@ -21,12 +20,6 @@ export const ADMIN_NAV_ITEMS: readonly AdminNavItem[] = [
   },
 ];
 
-/**
- * The admin item a route belongs to. Service-account details sit below Service
- * accounts. Pending accounts, shown only under closed sign-up and so absent
- * from the tab strip, sits below Overview (CAN-8123). `null` outside `/admin`
- * and for unknown admin sub-routes.
- */
 export function matchAdminNavKey(
   pathname: string | null | undefined,
 ): AdminNavKey | null {

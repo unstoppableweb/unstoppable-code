@@ -7,7 +7,6 @@ import {
 import { requestTerminalFocus } from '@canopy/ui-app/terminal-core';
 import { revealRemoteControlPanelLocation } from './remote-control-panel-activation';
 
-/** Layouts are session-scoped; terminal ownership uses the actual cloud project id. */
 export function cloudTerminalScopeFor(layoutKey: string): {
   projectId: string;
   worktreeId: string;
@@ -49,18 +48,12 @@ export function requestSelectedTerminalPanelFocus(
 ): void {
   const tab = usePanelLayoutStore
     .getState()
-    .layouts[
-      layoutKey
-    ]?.groups[groupId]?.tabs.find((tab) => tab.panelId === panelId && tab.kind === 'terminal');
+    .layouts[layoutKey]?.groups[groupId]?.tabs.find(
+      (tab) => tab.panelId === panelId && tab.kind === 'terminal',
+    );
   if (tab?.instance?.terminalId) requestTerminalFocus(tab.instance.terminalId);
 }
 
-/**
- * Shows the tab that already holds `terminalId` in `worktreeKey`'s layout
- * family (leaving another maximized group, expanding a collapsed one) and
- * records the user's gesture so the pane takes the caret. Never adds a tab,
- * spawns, restores, or wakes: returns false when no tab holds the terminal.
- */
 export function revealCloudTerminalPanel(
   worktreeKey: string,
   terminalId: string,

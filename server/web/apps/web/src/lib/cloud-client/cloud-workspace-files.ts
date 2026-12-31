@@ -19,11 +19,9 @@ import {
   requestArtifactOverWebCore,
   uploadArtifactOverWebCore,
 } from './web-core-artifacts';
-/** What the page shows of a workspace file, from the route or the web core. */
 export interface CloudWorkspaceFile {
   readonly id: string;
   readonly name: string;
-  /** Null for an upload. */
   readonly originAgentSessionId: string | null;
   readonly originChatId: string | null;
   readonly version: Pick<
@@ -82,11 +80,6 @@ export function publishCloudWorkspaceFilesMutation(
   notify(workspaceLocalId);
   ensureChannel()?.postMessage(normalizeWorkspaceId(workspaceLocalId));
 }
-/**
- * Reads a chat's workspace files and deliverables again, and with `client`
- * its file roots and mention index too: at a turn's end, and on a running
- * turn's live `files` items (CAN-6924).
- */
 export function refreshCloudChatFiles(
   chatSummaries:
     | readonly {
@@ -104,32 +97,19 @@ export function refreshCloudChatFiles(
     (summary) => summary.chatId === chatId,
   )?.workspaceLocalId;
   if (workspaceLocalId === undefined) {
-    // The client may still find the chat's workspace from its file roots.
     client?.refreshChatFiles(chatId);
     return;
   }
   const key = normalizeWorkspaceId(workspaceLocalId);
-  // Mid-turn, every tab following the chat hears its own files items, so a
-  // broadcast would refresh the others twice per window; others catch up at
-  // the turn's end, as with the removed stream.
   if (client === undefined) {
-    // A turn's end refreshes the whole workspace: a waiting refresh is moot.
     if (midTurnWindows.has(key)) midTurnWindows.set(key, null);
     publishCloudWorkspaceFilesMutation(workspaceLocalId);
   } else
-    // By the workspace named now: the chat may be archived when this runs.
     coalesceMidTurnRefresh(key, () => {
-      // A client disposed meanwhile (a sign-out) refreshes nothing.
       if (client === null || client.refreshWorkspaceFiles(workspaceLocalId))
         notify(workspaceLocalId);
     });
 }
-/**
- * The web core sends a chat's `files` item at most once per 2 s
- * (`LIVE_FILES_MS`), but per chat: several turns in one workspace would each
- * refresh it. Mid-turn, a workspace refreshes at once, then at most once more
- * per window, with the latest signal (CAN-9502). A turn's end is not held.
- */
 const MID_TURN_FILES_MS = 2_000;
 const midTurnWindows = new Map<string, (() => void) | null>();
 function coalesceMidTurnRefresh(
@@ -141,7 +121,6 @@ function coalesceMidTurnRefresh(
     return;
   }
   midTurnWindows.set(workspaceId, null);
-  // Armed first, so a refresh that throws cannot hold the window open.
   setTimeout(() => {
     const pending = midTurnWindows.get(workspaceId);
     midTurnWindows.delete(workspaceId);
@@ -171,12 +150,6 @@ function workspaceIdOf(workspaceId: string): string {
 function filesUrl(workspaceId: string): string {
   return `/cloud/workspaces/${encodeURIComponent(workspaceIdOf(workspaceId))}/files`;
 }
-/**
- * FULLY-RESOLVED content URL (unlike the backend-relative `filesUrl` above),
- * because callers hand it to `<img src>` / a viewer as well as to `fetch`. Pass
- * it to `safeFetch` with `credentials: 'include'`, never to `fetchBackendUrl` —
- * that would prefix it twice.
- */
 export function cloudWorkspaceFileContentUrl(
   workspaceId: string,
   fileId: string,
@@ -226,7 +199,6 @@ function parseRow(value: unknown): CloudWorkspaceFile {
     );
   return { ...parsed.value, originChatId };
 }
-/** The page's error for a route's (or the web core's) refusal status. */
 function failure(
   status: number,
   code: string | undefined,
@@ -257,10 +229,6 @@ async function checked(response: Response): Promise<Response> {
       : undefined;
   throw failure(response.status, code);
 }
-/**
- * Through `core.artifact.list` revision 3 when `webCore` serves it
- * (CAN-6924); the route otherwise.
- */
 export async function listCloudWorkspaceFiles(args: {
   workspaceId: string;
   signal?: AbortSignal;
@@ -303,7 +271,6 @@ export async function listCloudWorkspaceFiles(args: {
 const invalidFiles = (): CloudWorkspaceFileRequestError =>
   new CloudWorkspaceFileRequestError(502, 'Invalid workspace file response');
 
-/** The workspace's files are its `wsf:<workspaceId>:<fileId>` artifacts. */
 async function listOverWebCore(
   webCore: WebCoreConnection,
   workspaceLocalId: string,
@@ -317,7 +284,6 @@ async function listOverWebCore(
   const items: CloudWorkspaceFile[] = [];
   let cursor: string | null = null;
   let reconcile: CloudWorkspaceFilesReconcile = 'not-needed';
-  // The web core's 2000-file bound is 4 pages of 500.
   for (let page = 0; page < 4; page += 1) {
     const parsed = CoreArtifactListResultSchema.safeParse(
       await requestArtifactOverWebCore(
@@ -337,7 +303,6 @@ async function listOverWebCore(
     );
     if (!parsed.success || parsed.data.reconcile === undefined)
       throw invalidFiles();
-    // Only the first page adopts, so its state is the listing's.
     if (page === 0) reconcile = parsed.data.reconcile;
     for (const artifact of parsed.data.artifacts) {
       const id = artifact.artifactId.slice(prefix.length);
@@ -385,7 +350,6 @@ export async function downloadCloudWorkspaceFile(args: {
     webCore: args.webCore,
   });
 }
-/** Over the web core when `webCore` is given (CAN-6108); the route otherwise. */
 export async function uploadCloudWorkspaceFile(args: {
   workspaceId: string;
   file: File;
@@ -415,7 +379,6 @@ export async function uploadCloudWorkspaceFile(args: {
         artifactId: `workspace-file:${args.replaceFileId ?? ''}`,
         scope: { workspaceId: workspaceIdOf(args.workspaceId) },
         file: args.file,
-        // The page retries a failed upload with its operation id.
         idempotencyKey: args.operationId,
         ...(args.expectedVersionId === undefined
           ? {}
@@ -449,7 +412,6 @@ export async function uploadCloudWorkspaceFile(args: {
   parseRow(await response.json());
   publishCloudWorkspaceFilesMutation(args.workspaceId);
 }
-/** Over the web core when `webCore` is given (CAN-6108); the route otherwise. */
 export async function removeCloudWorkspaceFile(args: {
   workspaceId: string;
   fileId: string;
@@ -476,12 +438,10 @@ export async function removeCloudWorkspaceFile(args: {
   publishCloudWorkspaceFilesMutation(args.workspaceId);
 }
 
-/** Next inlines this public build-time gate; the server gate still owns access. */
 export function workspaceFilesSurfaceEnabled(): boolean {
   return process.env.NEXT_PUBLIC_WORKSPACE_FILES_ENABLED === 'true';
 }
 
-/** The version's content route from the web core when `webCore` is given (CAN-6108). */
 export async function downloadCloudWorkspaceFileVersion(args: {
   workspaceId: string;
   fileId: string;
@@ -490,7 +450,6 @@ export async function downloadCloudWorkspaceFileVersion(args: {
   signal?: AbortSignal;
   webCore?: WebCoreConnection | null;
 }): Promise<void> {
-  // Checks the ids either way, so a bad one is the same 400.
   const url = cloudWorkspaceFileContentUrl(
     args.workspaceId,
     args.fileId,

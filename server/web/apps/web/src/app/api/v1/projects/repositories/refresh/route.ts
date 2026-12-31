@@ -25,13 +25,6 @@ function parseRequest(
   return { organizationId: value.organizationId };
 }
 
-/**
- * The desktop Add project dialog's refresh (CAN-3489): re-read the
- * organization's repositories from GitHub through the seeding pass, so a new
- * repository is listed the next time the catalog is read. The service
- * requires membership and the teams entitlement, throttles per organization,
- * and answers within a time box; the body reports what happened.
- */
 export const POST = v1Route(
   'projects/repositories/refresh',
   async (request: Request): Promise<Response> => {

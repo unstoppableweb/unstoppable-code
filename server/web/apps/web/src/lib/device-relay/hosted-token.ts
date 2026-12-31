@@ -23,10 +23,6 @@ export type HostedAdmissionFailureCode = Exclude<
   { ok: true }
 >['code'];
 
-/**
- * The account facts hosted admission needs. A full API user satisfies it; an
- * MCP tool context, which carries only IDs, loads it from the account row.
- */
 export type HostedAdmissionUser = Parameters<
   typeof buildApiUserFeatureFlagContext
 >[0] &
@@ -35,11 +31,6 @@ export type HostedAdmissionUser = Parameters<
     'id' | 'status' | 'isAnonymous' | 'isServiceAccount'
   > & { apiKeySource?: CurrentCanopyApiUser['apiKeySource'] };
 
-/**
- * Account and entitlement checks for one hosted admission. Runs for
- * every tool call, including one that reuses a pooled session, and for every
- * mint. A downgrade never ends a call already admitted.
- */
 export async function checkHostedRemoteControlAdmission(
   user: HostedAdmissionUser,
 ): Promise<HostedAdmissionFailureCode | null> {
@@ -54,11 +45,6 @@ export async function checkHostedRemoteControlAdmission(
   return null;
 }
 
-/**
- * Account checks for removing a computer from hosted agents. Unlike
- * admission it skips the entitlement: a lapsed plan must not leave the
- * computer trusting the hosted root it can no longer use.
- */
 async function checkHostedRevocationAdmission(
   user: HostedAdmissionUser,
 ): Promise<HostedAdmissionFailureCode | null> {
@@ -72,10 +58,6 @@ async function checkHostedRevocationAdmission(
   return null;
 }
 
-/**
- * Server-only mint; each call rechecks admission, including pooled clients.
- * A `revoke` mint, which only removes the hosted root, skips the entitlement.
- */
 export async function mintHostedDeviceRelayToken(
   user: HostedAdmissionUser,
   deviceId: string,
@@ -95,7 +77,6 @@ export async function mintHostedDeviceRelayToken(
       deviceId,
       kind: 'hosted',
       config,
-      // The clock revocations are stamped with (CAN-7468).
       now: await readDatabaseTimeMs(),
     }),
   };

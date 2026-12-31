@@ -30,15 +30,12 @@ import {
 
 const libraryOwnerSchema = z.strictObject({
   type: z.enum(['user', 'team', 'organization']),
-  /** External UUID only. */
   id: canonicalUuidSchema,
-  /** Resolved external organization UUID; null only for user-owned items. */
   organizationId: canonicalUuidSchema.nullable(),
 });
 
 const librarySummaryFields = {
   kind: libraryKindSchema,
-  /** External UUID only. */
   id: canonicalUuidSchema,
   name: z.string().max(64),
   nameTruncated: z.boolean(),
@@ -48,7 +45,6 @@ const librarySummaryFields = {
   updatedAt: z.string().datetime(),
   shareScope: z.enum(['private', 'team', 'organization']).nullable(),
   owner: libraryOwnerSchema,
-  /** External UUID only. */
   creatorUserId: canonicalUuidSchema,
   canUpdate: z.boolean(),
   canDelete: z.boolean().nullable(),
@@ -57,7 +53,6 @@ const librarySummaryFields = {
 export const libraryItemSummarySchema = z.strictObject(librarySummaryFields);
 export const libraryItemDetailSchema = z.strictObject({
   ...librarySummaryFields,
-  /** Raw definition/document, bounded to 4,000 characters. */
   content: z.string().max(4000).nullable(),
   contentTruncated: z.boolean(),
   omittedFields: z.array(z.string().max(64)).max(8),
@@ -176,9 +171,6 @@ function contentOf(kind: LibraryKind, value: unknown): string | null {
     case 'agent':
       return jsonContent(value.agent);
     case 'pipeline':
-      // This is the bounded raw definition preview only. Package manifests,
-      // package downloads, and distributionMode are deliberately not exposed,
-      // so package-client version negotiation is not applicable here.
       return stringField(value, 'rawPipeline');
     case 'plugin':
       return jsonContent(value.ref);
@@ -258,11 +250,6 @@ async function loadByKind(
   }
 }
 
-/**
- * Reads one item through the existing per-kind service and then applies live
- * connection organization policy. The returned owner and creator identifiers
- * are external UUIDs only, for use by the write adapters.
- */
 export async function readLibraryItem(
   kind: LibraryKind,
   id: string,
@@ -306,8 +293,6 @@ export async function readLibraryItem(
       creatorUserId: item.creatorUserId,
     };
   } catch (error) {
-    // A stale or unavailable connection identity must not fall through to an
-    // unguarded service call. Resource authorization failures are uniform.
     if (
       isRecord(error) &&
       error.message === 'The MCP user is no longer eligible for library access.'
@@ -323,7 +308,6 @@ export type LibraryServicePage = {
   nextCursor: string | null;
 };
 
-/** One existing-service page, projected to safe records and owner-filtered. */
 export async function listLibraryServicePage(
   kind: LibraryKind,
   context: ServerAuthorizedToolContext,

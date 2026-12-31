@@ -1,23 +1,3 @@
-/**
- * The owner of this browser's direct Remote Control connection (CAN-5985).
- * It runs in the SharedWorker, or in the leader tab when SharedWorker is
- * missing, and serves every tab's port.
- *
- * Per attached account it holds the non-extractable identity, one relay
- * connection (kind `browser`), and one encrypted control session per
- * computer. Ports are bound to one account by `attach`; another account's
- * ports never see its state, results or pushes. A browser profile has one
- * signed-in account at a time, so attaching a different account tears the
- * previous one down. When the last port leaves an account, the account is
- * torn down too.
- *
- * Calls are never replayed. A dropped session rejects what was in flight
- * with `RemoteTransportDisconnectedError` (outcome unknown) and reconnects;
- * an authorization or cryptographic refusal stops instead of retrying, and
- * nothing here falls back to Portal. With no visible tab for five minutes the
- * account suspends (relay and sessions closed); a visible tab resumes it with
- * a freshly minted relay token.
- */
 import {
   DEVICE_RELAY_TOKEN_ERROR_CODES,
   DeviceRelayTokenClaimsSchema,
@@ -35,6 +15,7 @@ import {
   RemoteTransportDisconnectedError,
   UnknownRemoteMethodError,
   type AppAdvisorWindowStateParams,
+  type RemoteFilesOnlyFeature,
   type RemoteSurface,
 } from '@canopy/protocol/remote-control';
 import { REMOTE_IPC_CHANNELS } from '@canopy/protocol/remote-control/channels';
@@ -59,6 +40,7 @@ import {
   type SchedulerPort,
   webControllerProfile,
 } from '@canopy/remote-session';
+import { admitHostFilesOnly } from '../canopy-client/host-origin-ids';
 import { describeBrowserDevice, type BrowserDevice } from './browser-device';
 import { probeOwnerKeyStorage } from './capabilities';
 import {
@@ -87,16 +69,12 @@ import {
 } from './protocol';
 import { createTabPresence, type TabPresence } from './tab-presence';
 
-/** Where browsers mint relay tokens (session cookie, same origin). */
 export const DIRECT_RELAY_TOKEN_PATH = '/api/v1/device-relay/token';
-/** How long `connect` and `pair` wait for the relay to come up first. */
 const RELAY_WAIT_MS = 15_000;
 const MAX_COMPUTERS = 64;
 
 export interface DirectOwnerHostOptions {
-  /** This web build's version, shown on the host; at most 64 characters. */
   appVersion: string;
-  /** Origin that mints relay tokens; defaults to this context's origin. */
   origin?: string;
   fetch?: (input: URL, init: RequestInit) => Promise<Response>;
   identityStore?: BrowserIdentityStore;
@@ -104,19 +82,15 @@ export interface DirectOwnerHostOptions {
   createSocket?: RelaySocketFactory;
   device?: BrowserDevice;
   scheduler?: SchedulerPort;
-  /** Test-only: shorter hidden-tab and stale-tab timings. */
   presence?: { hiddenDisconnectMs?: number; staleMs?: number };
-  /** Whether keys can be stored where the owner runs; probed once. */
   probeKeyStorage?: () => Promise<boolean>;
   relayWaitMs?: number;
 }
 
 export interface DirectOwner extends DirectOwnerHost {
-  /** Tears every account down and stops serving ports. */
   dispose(): void;
 }
 
-/** A typed refusal reported to tabs as `{ code }`; never retried here. */
 export class DirectFailure extends Error {
   constructor(
     readonly code: DirectFailureCode,
@@ -147,7 +121,6 @@ const DIRECT_FAILURE_MESSAGES: Record<DirectFailureCode, string> = {
   protocol: 'Remote control failed.',
 };
 
-/** A relay token request failed; `code` is null for transient failures. */
 export class RelayTokenError extends Error {
   constructor(
     readonly code: DirectFailureCode | null,
@@ -165,7 +138,6 @@ const TOKEN_FAILURES: Record<
 > = {
   unauthorized: { code: 'unauthorized', retryable: false },
   personal_account_required: { code: 'unauthorized', retryable: false },
-  // A browser never asks for a live-share token (desktop only, CAN-10166).
   live_share_unavailable: { code: 'unauthorized', retryable: false },
   device_relay_not_configured: { code: 'feature_disabled', retryable: false },
   payload_too_large: { code: 'protocol', retryable: false },
@@ -194,10 +166,6 @@ async function responseCode(response: Response): Promise<unknown> {
   }
 }
 
-/**
- * The subject a relay token was minted for. The owner does not verify the
- * signature (the relay does); it only refuses a token minted for anyone else.
- */
 function tokenClaims(
   token: string,
 ): { userId: string; deviceId: string; kind: string | undefined } | null {
@@ -219,16 +187,6 @@ function tokenClaims(
   }
 }
 
-/**
- * Mints a browser relay token with the page's session cookie. Each call is a
- * new request; the relay client asks for one per connection attempt.
- *
- * The cookie belongs to whoever is signed in now, which may no longer be the
- * account this owner serves (signed out and in as someone else in another
- * tab). A token for another account, device or kind is refused as
- * `unauthorized`, so this account's key never joins another account's relay
- * presence and its tabs never list another account's computers.
- */
 export async function mintBrowserRelayToken(
   fetchImpl: NonNullable<DirectOwnerHostOptions['fetch']>,
   origin: string,
@@ -290,7 +248,6 @@ function truncate(value: string, max: number): string {
   return value.length > max ? value.slice(0, max) : value;
 }
 
-/** A secret answer that came from a tab without a private handoff. */
 class SecretSettleRefusedError extends Error {
   readonly code = DIRECT_SECRET_SETTLE_OTHER_TAB_CODE;
   constructor() {
@@ -299,7 +256,6 @@ class SecretSettleRefusedError extends Error {
   }
 }
 
-/** A structured-clone-safe, schema-sized error for a tab. */
 export function toDirectError(error: unknown): DirectError {
   const shape = (
     name: string,
@@ -343,7 +299,6 @@ export function toDirectError(error: unknown): DirectError {
   return shape('Error', DIRECT_FAILURE_MESSAGES.protocol);
 }
 
-/** Why opening a control session failed, as a tab-facing code. */
 function connectFailure(error: unknown): DirectFailure {
   if (error instanceof DirectFailure) return error;
   if (error instanceof HostUnsupportedError)
@@ -383,13 +338,7 @@ interface PortContext {
   readonly id: string;
   readonly port: DirectPort;
   account: AccountContext | null;
-  /**
-   * The account this port last attached to. Kept when the port goes stale
-   * (a throttled hidden tab), so its next message re-admits it; cleared when
-   * it detaches or another account takes over.
-   */
   attachment: { accountKey: string; authGeneration: string } | null;
-  /** In-flight requests by tab request ID, with how to stop each. */
   readonly calls: Map<string, () => void>;
   stopListening: () => void;
 }
@@ -403,12 +352,16 @@ interface SubscriptionEntry {
   unbind: (() => void) | null;
 }
 
-/**
- * The browser has no App Advisor window: the Orchestrator lives in a tab's
- * panel. Window requests are answered (so the computer prepares the surface
- * and delivers questions to it) without claiming a window was shown,
- * as mobile answers them.
- */
+interface CoreSubscriptionEntry {
+  readonly port: PortContext;
+  readonly id: string;
+  readonly deviceId: string;
+  readonly operation: string;
+  readonly version: number;
+  readonly params: unknown;
+  unbind: (() => void) | null;
+}
+
 const NO_APP_ADVISOR_WINDOW: AppAdvisorWindowStateParams = {
   open: false,
   focused: false,
@@ -428,8 +381,18 @@ interface Computer {
   readonly deviceId: string;
   readonly publicKey: string;
   readonly connection: RemoteControllerConnection;
-  /** A tab asked for this session; reconnect it after drops and resumes. */
   wanted: boolean;
+}
+
+export function connectedFilesOnly(
+  connection:
+    | Pick<RemoteControllerConnection, 'status' | 'hostInfo'>
+    | undefined,
+): RemoteFilesOnlyFeature | undefined {
+  if (connection?.status !== 'connected') return undefined;
+  const filesOnly = connection.hostInfo?.features?.filesOnly;
+  if (filesOnly === undefined) return undefined;
+  return admitHostFilesOnly(filesOnly);
 }
 
 interface AccountContext {
@@ -439,12 +402,8 @@ interface AccountContext {
   failure: DirectFailureCode | null;
   readonly ports: Set<PortContext>;
   readonly subscriptions: Map<string, SubscriptionEntry>;
+  readonly coreSubscriptions: Map<string, CoreSubscriptionEntry>;
   readonly computers: Map<string, Computer>;
-  /**
-   * Pinned hosts that refused this browser's key: pair again. `away` once
-   * the host has left the relay or stopped accepting control while this
-   * browser's relay stayed up; its return then clears the entry.
-   */
   readonly refused: Map<string, 'present' | 'away'>;
   readonly hostSupport: Map<string, 'supported' | 'unsupported'>;
   pins: Map<string, PinnedHost>;
@@ -455,11 +414,9 @@ interface AccountContext {
   readonly presence: TabPresence;
   starting: Promise<void>;
   stateQueued: boolean;
-  /** Releases the account's owner lock; null when not held. */
   releaseLock: (() => void) | null;
 }
 
-/** Read through a call, so narrowing does not survive an `await`. */
 function isClosed(account: AccountContext): boolean {
   return account.phase === 'closed';
 }
@@ -490,15 +447,10 @@ export function createDirectOwnerHost(
   let disposed = false;
   let nextPortId = 0;
 
-  // -------------------------------------------------------------------------
-  // Posting
-  // -------------------------------------------------------------------------
-
   function post(port: PortContext, message: OwnerMessage): void {
     try {
       port.port.postMessage(message);
     } catch {
-      // A value the structured clone cannot carry: answer the call instead.
       if (message.type === 'result')
         post(port, {
           v: DIRECT_PROTOCOL_VERSION,
@@ -532,10 +484,6 @@ export function createDirectOwnerHost(
       },
     );
   }
-
-  // -------------------------------------------------------------------------
-  // State
-  // -------------------------------------------------------------------------
 
   function isOnline(account: AccountContext, deviceId: string): boolean {
     const peer = account.relay?.getPeer(deviceId);
@@ -599,7 +547,6 @@ export function createDirectOwnerHost(
       : 'unsupported';
   }
 
-  /** Whether the open session's host checks an editor's token (CAN-8815). */
   function deliveryEditTokenSupport(
     account: AccountContext,
     deviceId: string,
@@ -613,7 +560,6 @@ export function createDirectOwnerHost(
     );
   }
 
-  /** The connected session's hello, the one its controller strips by. */
   function steerIntentSupport(
     account: AccountContext,
     deviceId: string,
@@ -623,6 +569,16 @@ export function createDirectOwnerHost(
       connection?.status === 'connected' &&
       connection.hostInfo?.features?.chatSendSteerIntent === true
     );
+  }
+
+  function filesOnlyOf(
+    account: AccountContext,
+    deviceId: string,
+  ): Pick<DirectComputer, 'filesOnly'> {
+    const filesOnly = connectedFilesOnly(
+      account.computers.get(deviceId)?.connection,
+    );
+    return filesOnly === undefined ? {} : { filesOnly };
   }
 
   function computersOf(account: AccountContext): DirectComputer[] {
@@ -657,6 +613,12 @@ export function createDirectOwnerHost(
       botWork:
         account.computers.get(deviceId)?.connection?.hostInfo?.features
           ?.botWork === true,
+      botMode:
+        account.computers.get(deviceId)?.connection?.hostInfo?.features
+          ?.botMode === true,
+      botSignIns:
+        account.computers.get(deviceId)?.connection?.hostInfo?.features
+          ?.botSignIns === true,
       archiveScheduleImpact:
         account.computers.get(deviceId)?.connection?.hostInfo?.features
           ?.archiveScheduleImpact === true,
@@ -683,6 +645,7 @@ export function createDirectOwnerHost(
           ?.voiceCall === true,
       deliveryEditTokens: deliveryEditTokenSupport(account, deviceId),
       chatSendSteerIntent: steerIntentSupport(account, deviceId),
+      ...filesOnlyOf(account, deviceId),
     });
     for (const peer of peers) {
       if (peer.deviceId === ownId) continue;
@@ -691,7 +654,6 @@ export function createDirectOwnerHost(
         continue;
       listed.set(peer.deviceId, describe(peer.deviceId, peer.name));
     }
-    // Offline pinned computers keep their name; nothing else is shown live.
     for (const pin of account.pins.values())
       if (!listed.has(pin.deviceId))
         listed.set(pin.deviceId, describe(pin.deviceId, pin.name));
@@ -767,15 +729,10 @@ export function createDirectOwnerHost(
     });
   }
 
-  // -------------------------------------------------------------------------
-  // Relay and identity
-  // -------------------------------------------------------------------------
-
   function wakeRelayWaiters(account: AccountContext): void {
     for (const wake of [...account.relayWaiters]) wake();
   }
 
-  /** Resolves once the relay is up or has settled into not being up. */
   function waitForRelay(account: AccountContext): Promise<void> {
     const relay = account.relay;
     if (!relay || !ACTIVE_RELAY.has(relay.connectionStatus))
@@ -808,12 +765,8 @@ export function createDirectOwnerHost(
     if (account.relay !== relay) return;
     if (status === 'connected') {
       account.failure = null;
-      // Rejoined: RelayClient reports `connected` just before it hands the
-      // fresh peer list to onPeers. Computers this browser lost with its own
-      // connection did not leave, so a refusal they sent still stands.
       for (const deviceId of account.refused.keys())
         account.refused.set(deviceId, 'present');
-      // Reopen the sessions tabs still want, after a drop or a resume.
       for (const computer of account.computers.values()) {
         if (!computer.wanted || !isOnline(account, computer.deviceId)) continue;
         if (computer.connection.status === 'idle')
@@ -835,14 +788,9 @@ export function createDirectOwnerHost(
 
   function onPeers(account: AccountContext, relay: RelayClient): void {
     if (account.relay !== relay) return;
-    // A computer that went away may come back updated: ask it again.
     for (const [deviceId, support] of [...account.hostSupport])
       if (support === 'unsupported' && relay.getPeer(deviceId) === null)
         account.hostSupport.delete(deviceId);
-    // Nor does a refusal outlast the computer leaving or turning incoming
-    // control off and coming back: one that raced Allow incoming being
-    // turned off must not ask to pair again once it is back on. A removed
-    // pairing refuses again.
     for (const [deviceId, seen] of [...account.refused]) {
       if (relay.getPeer(deviceId)?.acceptsRemoteControl !== true)
         account.refused.set(deviceId, 'away');
@@ -869,8 +817,6 @@ export function createDirectOwnerHost(
       );
       pins = await pinStore.list(account.key);
     } catch {
-      // Never a plaintext fallback: without stored keys there is no direct
-      // control from this browser profile.
       if (account.phase === 'closed') return;
       account.phase = 'failed';
       account.failure = 'identity_unavailable';
@@ -941,18 +887,9 @@ export function createDirectOwnerHost(
     publish(account);
   }
 
-  /**
-   * One owner per account across this browser profile. Tabs of one
-   * deployment share one SharedWorker, but Turbopack keys the worker URL by
-   * deployment, so a reloaded tab can start a second worker for the same
-   * account while older tabs keep the first. Both would hold the same device
-   * ID and replace each other on the relay. The newest owner steals the lock
-   * and the older one stops with `superseded`.
-   */
   async function acquireOwnerLock(account: AccountContext): Promise<void> {
     const locks =
       typeof navigator === 'undefined' ? undefined : navigator.locks;
-    // Held already (a restart after reset): stealing would supersede itself.
     if (!locks || account.releaseLock) return;
     await new Promise<void>((granted) => {
       locks
@@ -983,7 +920,7 @@ export function createDirectOwnerHost(
   }
 
   function closeComputer(account: AccountContext, computer: Computer): void {
-    computer.connection.close();
+    computer.connection.close('end-streams');
     for (const entry of account.subscriptions.values())
       if (entry.deviceId === computer.deviceId) {
         entry.unbind?.();
@@ -992,7 +929,6 @@ export function createDirectOwnerHost(
     account.computers.delete(computer.deviceId);
   }
 
-  /** Stops the relay and every session; identity and pins stay loaded. */
   function stopNetwork(account: AccountContext): void {
     for (const computer of account.computers.values())
       computer.connection.close();
@@ -1003,6 +939,8 @@ export function createDirectOwnerHost(
   function releaseNetwork(account: AccountContext): void {
     for (const computer of [...account.computers.values()])
       closeComputer(account, computer);
+    for (const entry of [...account.coreSubscriptions.values()])
+      endCoreSubscription(account, entry);
     const relay = account.relay;
     account.relay = null;
     relay?.stop();
@@ -1021,14 +959,9 @@ export function createDirectOwnerHost(
   function resume(account: AccountContext): void {
     if (account.phase !== 'suspended') return;
     account.phase = 'running';
-    // A new connection mints a new token; nothing from before is reused.
     account.relay?.start();
     publish(account);
   }
-
-  // -------------------------------------------------------------------------
-  // Accounts and ports
-  // -------------------------------------------------------------------------
 
   function createAccount(key: string, authGeneration: string): AccountContext {
     const account: AccountContext = {
@@ -1038,6 +971,7 @@ export function createDirectOwnerHost(
       failure: null,
       ports: new Set(),
       subscriptions: new Map(),
+      coreSubscriptions: new Map(),
       computers: new Map(),
       refused: new Map(),
       hostSupport: new Map(),
@@ -1089,7 +1023,6 @@ export function createDirectOwnerHost(
       port.calls.clear();
       post(port, { v: DIRECT_PROTOCOL_VERSION, type: 'state', state });
       port.account = null;
-      // Another account took over; this port must attach again explicitly.
       port.attachment = null;
     }
     account.ports.clear();
@@ -1104,9 +1037,57 @@ export function createDirectOwnerHost(
         entry.unbind?.();
         account.subscriptions.delete(key);
       }
+    for (const [key, entry] of account.coreSubscriptions)
+      if (entry.port === port) dropCoreSubscription(account, key);
   }
 
-  /** Removes a port from its account; the last port out tears it down. */
+  function coreSubscriptionKey(
+    entry: Pick<CoreSubscriptionEntry, 'port' | 'id'>,
+  ): string {
+    return `${entry.port.id}:${entry.id}`;
+  }
+
+  function endCoreSubscription(
+    account: AccountContext,
+    entry: CoreSubscriptionEntry,
+  ): void {
+    account.coreSubscriptions.delete(coreSubscriptionKey(entry));
+    post(entry.port, {
+      v: DIRECT_PROTOCOL_VERSION,
+      type: 'core-event',
+      id: entry.id,
+      event: { kind: 'ended' },
+    });
+  }
+
+  function bindCore(
+    account: AccountContext,
+    entry: CoreSubscriptionEntry,
+  ): void {
+    const computer = account.computers.get(entry.deviceId);
+    if (!computer || entry.unbind) return;
+    entry.unbind = computer.connection.subscribeCore(
+      entry.operation,
+      entry.version,
+      entry.params,
+      (event) => {
+        if (event.kind === 'ended') endCoreSubscription(account, entry);
+        else
+          post(entry.port, {
+            v: DIRECT_PROTOCOL_VERSION,
+            type: 'core-event',
+            id: entry.id,
+            event,
+          });
+      },
+    );
+  }
+
+  function dropCoreSubscription(account: AccountContext, key: string): void {
+    account.coreSubscriptions.get(key)?.unbind?.();
+    account.coreSubscriptions.delete(key);
+  }
+
   function leaveAccount(port: PortContext, stale: boolean): void {
     const account = port.account;
     if (!account) return;
@@ -1128,7 +1109,6 @@ export function createDirectOwnerHost(
   ): void {
     if (port.account && port.account.key !== accountKey)
       leaveAccount(port, false);
-    // One signed-in account per browser profile: the newest attach wins.
     for (const other of [...accounts.values()])
       if (other.key !== accountKey) teardown(other);
     let account = accounts.get(accountKey);
@@ -1138,14 +1118,11 @@ export function createDirectOwnerHost(
       account.phase === 'failed' &&
       account.failure === 'identity_unavailable'
     ) {
-      // Key storage failed before; a new tab or sign-in tries again.
       account.authGeneration = authGeneration;
       account.phase = 'starting';
       account.failure = null;
       account.starting = startAccount(account);
     } else if (account.authGeneration !== authGeneration) {
-      // Signed in again: replace the relay connection minted for the old
-      // session, or retry one that a refused token stopped.
       account.authGeneration = authGeneration;
       const relay = account.relay;
       if (relay && account.phase === 'running') {
@@ -1168,6 +1145,7 @@ export function createDirectOwnerHost(
       type: 'attached',
       accountKey,
       coreCalls: true,
+      coreStreams: true,
     });
     post(port, {
       v: DIRECT_PROTOCOL_VERSION,
@@ -1183,10 +1161,6 @@ export function createDirectOwnerHost(
     ports.delete(port.id);
     port.port.close();
   }
-
-  // -------------------------------------------------------------------------
-  // Requests
-  // -------------------------------------------------------------------------
 
   function bind(account: AccountContext, entry: SubscriptionEntry): void {
     const computer = account.computers.get(entry.deviceId);
@@ -1229,8 +1203,6 @@ export function createDirectOwnerHost(
               account.hostSupport.set(deviceId, 'unsupported');
               terminal = true;
             } else if (isPeerRefusal(error)) {
-              // Identity lost or removed on the host: pair again, no retry
-              // until the host comes back (see onPeers).
               account.refused.set(
                 deviceId,
                 account.relay?.getPeer(deviceId)?.acceptsRemoteControl === true
@@ -1246,7 +1218,7 @@ export function createDirectOwnerHost(
               if (computer) computer.wanted = false;
               queueMicrotask(() => {
                 if (account.computers.get(deviceId)?.connection === connection)
-                  connection.close();
+                  connection.close('end-streams');
               });
             }
           }
@@ -1262,6 +1234,8 @@ export function createDirectOwnerHost(
     account.computers.set(deviceId, computer);
     for (const entry of account.subscriptions.values())
       if (entry.deviceId === deviceId) bind(account, entry);
+    for (const entry of account.coreSubscriptions.values())
+      if (entry.deviceId === deviceId) bindCore(account, entry);
     return computer;
   }
 
@@ -1281,7 +1255,7 @@ export function createDirectOwnerHost(
 
   async function connectComputer(
     account: AccountContext,
-    deviceId: string,
+    { deviceId, refresh }: { deviceId: string; refresh?: true },
   ): Promise<void> {
     await account.starting;
     const pin = account.pins.get(deviceId);
@@ -1293,7 +1267,9 @@ export function createDirectOwnerHost(
     computer.wanted = true;
     publish(account);
     try {
-      await computer.connection.connect();
+      if (refresh && connectedFilesOnly(computer.connection) !== undefined)
+        await computer.connection.refreshHello();
+      else await computer.connection.connect();
     } catch (error) {
       throw connectFailure(error);
     } finally {
@@ -1322,7 +1298,6 @@ export function createDirectOwnerHost(
           name: truncate(device.name, 120) || 'Browser',
           platform: device.platform,
         },
-        // A link's secret approves on its own: no code to compare.
         proofSecret:
           target.kind === 'link' ? decodeBase64Url(target.secret) : undefined,
         onShortAuthenticationString:
@@ -1421,10 +1396,6 @@ export function createDirectOwnerHost(
       return;
     }
     if (!port.account && port.attachment) {
-      // A port dropped as stale spoke again: attach it anew, which makes the
-      // tab reject what it was waiting for, subscribe again and report its
-      // visibility. Until then it counts as hidden, so a waking background
-      // tab doesn't resume a suspended connection.
       attach(
         port,
         port.attachment.accountKey,
@@ -1495,8 +1466,6 @@ export function createDirectOwnerHost(
       }
       case 'core-lists':
       case 'core-call': {
-        // CAN-8398 4b-1: the tab decides by the hello's listing, then calls;
-        // the connection refuses an operation the hello didn't list.
         const computer = account.computers.get(message.deviceId);
         settle(
           port,
@@ -1523,10 +1492,6 @@ export function createDirectOwnerHost(
         return;
       }
       case 'secret-request-settle': {
-        // Forwarded at once and never kept: a computer that is not
-        // connected refuses it, so values are never queued. Only from a
-        // port that reached this owner privately: a follower tab's crossed
-        // a BroadcastChannel any same-origin context can read or forge.
         const computer = account.computers.get(message.deviceId);
         settle(
           port,
@@ -1565,6 +1530,29 @@ export function createDirectOwnerHost(
         account.subscriptions.delete(key);
         return;
       }
+      case 'core-subscribe': {
+        const entry: CoreSubscriptionEntry = {
+          port,
+          id: message.id,
+          deviceId: message.deviceId,
+          operation: message.operation,
+          version: message.version,
+          params: message.params,
+          unbind: null,
+        };
+        const key = coreSubscriptionKey(entry);
+        const previous = account.coreSubscriptions.get(key);
+        account.coreSubscriptions.set(key, entry);
+        bindCore(account, entry);
+        previous?.unbind?.();
+        return;
+      }
+      case 'core-unsubscribe':
+        dropCoreSubscription(
+          account,
+          coreSubscriptionKey({ port, id: message.id }),
+        );
+        return;
       case 'cancel': {
         const stop = port.calls.get(message.id);
         if (!stop) return;
@@ -1581,7 +1569,7 @@ export function createDirectOwnerHost(
         return;
       }
       case 'connect':
-        settle(port, message.id, connectComputer(account, message.deviceId));
+        settle(port, message.id, connectComputer(account, message));
         return;
       case 'pair': {
         const abort = new AbortController();

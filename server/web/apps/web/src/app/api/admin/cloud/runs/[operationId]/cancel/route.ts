@@ -20,11 +20,6 @@ interface RouteContext {
   params: Promise<{ operationId: string }>;
 }
 
-/**
- * Cancels a cloud run through the web core's cancel, recorded as an admin
- * action (CAN-6377). An `Idempotency-Key` makes a resend answer the same
- * cancel.
- */
 export const POST = adminRoute(
   'cloud/runs/[operationId]/cancel',
   async (request: Request, { params }: RouteContext): Promise<Response> => {

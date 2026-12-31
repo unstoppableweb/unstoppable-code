@@ -17,14 +17,8 @@ import type {
   PublicShareDirectoryKind,
 } from '@/lib/public-share-directory';
 
-/**
- * Every kind the public Marketplace lists. Collections come from their own
- * directory lane (`listPublicCollectionShareDirectory`), so they are a kind
- * of this surface without being a `PublicShareDirectoryKind`.
- */
 export type PublicShareEntryKind = PublicShareDirectoryKind | 'collection';
 
-/** A directory row of any listed kind. */
 export type PublicShareEntryItem = Omit<PublicShareDirectoryItem, 'kind'> & {
   kind: PublicShareEntryKind;
 };

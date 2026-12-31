@@ -23,7 +23,6 @@ function isPreferencesModule(value: unknown): value is PreferencesModule {
 async function importModule(href: string): Promise<unknown> {
   return import(/* webpackIgnore: true */ /* turbopackIgnore: true */ href);
 }
-/** Each failed attempt gets a fresh native module URL; successful loads remain shared. */
 export function createCookiePreferencesModuleLoader(
   importModuleImpl: (href: string) => Promise<unknown> = importModule,
 ): () => Promise<ComponentType> {

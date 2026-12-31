@@ -13,16 +13,6 @@ import { resolveProhibitedTelemetryScopesForOrganization } from '@/lib/teams/tea
 import { resolveTrackedWorkspaceAccess } from '@/lib/tracked-workspaces/tracked-workspace-authorizer';
 import { invalidLedgerRequest, ledgerAudienceForbidden } from './errors';
 
-/*
- * Who besides its owner can read a mirrored scope (LD01, LD02). The owner
- * always can. An organization can only through an unexpired audience row that
- * the server derived itself: for a task scope, an organization project the
- * owner can use; for a global scope (CAN-4545), the organization that owns it,
- * while the owner belongs to it. Every organization read checks the same
- * conditions again, live. A project audience never admits a global scope, and
- * a global audience never admits a task scope.
- */
-
 export type LedgerResolvedAudience =
   | { readonly kind: 'private' }
   | {
@@ -40,12 +30,6 @@ export type LedgerResolvedAudience =
 
 const PRIVATE: LedgerResolvedAudience = { kind: 'private' };
 
-/**
- * Whether any of the user's organizations prohibits sharing summaries. The
- * mirror keeps this account-wide rule although telemetry ingest now applies
- * only the owning organization's rules (CAN-3459): a private scope's
- * registration does not name the organization that owns its work.
- */
 export async function hasSummariesProhibition(
   userId: number,
 ): Promise<boolean> {
@@ -61,12 +45,6 @@ export async function hasSummariesProhibition(
   return prohibitions.some((prohibited) => prohibited.summaries);
 }
 
-/**
- * The audience a registration may apply. A Personal project or an Advisor
- * entry stays private whatever was requested. A project the caller cannot use
- * is refused:
- * the submitted ID alone grants nothing.
- */
 export async function resolveRequestedAudience(
   user: { readonly id: number },
   requested: LedgerRequestedTaskAudience,
@@ -93,13 +71,11 @@ export async function resolveRequestedAudience(
   };
 }
 
-/** An organization's member data policy, as audiences read it. */
 interface OrganizationSharingConfig {
   readonly enforceMemberDataSharing: boolean;
   readonly enforceSyncSummaries: boolean | null;
 }
 
-/** Whether the organization's policy forbids sharing summaries. */
 function prohibitsSummaries(config: OrganizationSharingConfig | null): boolean {
   return (
     config?.enforceMemberDataSharing === true &&
@@ -112,14 +88,6 @@ const SHARING_CONFIG_SELECT = {
   enforceSyncSummaries: true,
 } as const;
 
-/**
- * The audience a global scope's registration may apply. Only the organization
- * the scope claims as its owner can be asked for; asking for another, or for
- * one on a Personal scope, is refused. The organization is granted only from
- * the server's records: it exists, is not deleted or Personal, the writer is
- * a member now, and its policy allows summaries. Otherwise the scope is private, and the registration still
- * succeeds, so its events never stall.
- */
 export async function resolveRequestedGlobalAudience(
   user: { readonly id: number },
   requested: LedgerRequestedGlobalAudience,
@@ -136,7 +104,6 @@ export async function resolveRequestedGlobalAudience(
     );
   }
   const membership = await prisma.organizationUser.findFirst({
-    // `visibleMembershipWhere`, narrowed to the claimed organization.
     where: {
       userId: user.id,
       organization: {
@@ -164,30 +131,18 @@ export async function resolveRequestedGlobalAudience(
   };
 }
 
-/** An organization project whose teammates' scopes the reader may read. */
 export interface LedgerReadableAudience {
   readonly organizationId: number;
   readonly trackedWorkspaceId: number;
 }
 
-/** Tracked workspaces checked for activity access at once. */
 const ACCESS_CHECK_CONCURRENCY = 8;
 
-/**
- * An organization whose current members' global scopes the reader may read:
- * the reader belongs to it now, it is live and not Personal, it allows
- * summaries.
- */
 export interface LedgerReadableGlobalOrganization {
   readonly organizationId: number;
-  /** Lowercase, as global scopes pin their owner. */
   readonly organizationExternalId: string;
 }
 
-/**
- * The organizations whose audiences the reader may read right now, by the
- * conditions every organization read shares. Recomputed for every request.
- */
 async function readableOrganizations(reader: {
   readonly id: number;
 }): Promise<LedgerReadableGlobalOrganization[]> {
@@ -214,24 +169,12 @@ async function readableOrganizations(reader: {
   return readable;
 }
 
-/**
- * The organizations whose global scopes the reader may read right now. A
- * search still requires each scope's live global audience to name one of
- * them as its pinned owner, and its writer to belong to it.
- */
 export async function readableGlobalOrganizations(reader: {
   readonly id: number;
 }): Promise<LedgerReadableGlobalOrganization[]> {
   return readableOrganizations(reader);
 }
 
-/**
- * The organization audiences a reader may read right now: unexpired rows of
- * organizations the reader belongs to that do not prohibit summaries, on
- * projects the reader can read activity of. Recomputed for every
- * request; nothing is cached. A request that already resolved the reader's
- * readable organizations passes them, so one page reads them once.
- */
 export async function readableOrganizationAudiences(
   reader: { readonly id: number },
   now: Date,
@@ -246,7 +189,6 @@ export async function readableOrganizationAudiences(
     where: {
       organizationId: { in: organizationIds },
       expiresAt: { gt: now },
-      // A project audience never admits a global scope.
       scope: { userId: { not: reader.id }, kind: { not: 'GLOBAL' } },
     },
     distinct: ['trackedWorkspaceId'],
@@ -289,11 +231,6 @@ export async function readableOrganizationAudiences(
   return readable;
 }
 
-/**
- * Whether a reader can read one scope's organization audience right now: the
- * same conditions `readableOrganizationAudiences` applies, for one scope, plus
- * the writer's own membership.
- */
 export async function canReadAudience(
   reader: { readonly id: number },
   audience: {
@@ -349,12 +286,6 @@ export async function canReadAudience(
   );
 }
 
-/**
- * Whether a reader can read a teammate's global scope right now (CAN-4545):
- * its audience is unexpired and names the organization the scope is pinned
- * to, the reader and the writer both belong to it now, it is live and not
- * Personal, and its policy allows summaries. A Personal global scope is never read through an audience.
- */
 export async function canReadGlobalAudience(
   reader: { readonly id: number },
   audience: { readonly organizationId: number; readonly expiresAt: Date },

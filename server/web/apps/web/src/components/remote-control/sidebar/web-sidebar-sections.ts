@@ -12,25 +12,12 @@ import {
 import { useSyncExternalStore } from 'react';
 import { CHAT_SHELL_SESSION_ID } from '@/components/chat/chat-session-key';
 
-/**
- * The web host for the shared sidebar sections store (`@canopy/app-state`):
- * the signed-in account's own copy in this browser, so a reload keeps what
- * the user collapsed, hid and sorted on every route, before any
- * snapshot arrives. A failed write (storage full or disabled) rolls the
- * change back in the store.
- */
-
-/** Browser storage as this module uses it. */
 export interface WebSidebarSectionsStorage {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
 }
 
 const KEY_PREFIX = 'canopy:sidebar-sections:v1:';
-/**
- * The `/chat` shell's earlier copy of the Projects section's and each
- * project's collapse, read once when an account has no sections copy yet.
- */
 const LEGACY_COLLAPSE_KEY = `canopy:portal:workspace-collapse:v1:${CHAT_SHELL_SESSION_ID}`;
 
 function browserStorage(): WebSidebarSectionsStorage | null {
@@ -71,7 +58,6 @@ function readLegacyCollapse(
   return { ...DEFAULT_SIDEBAR_SECTIONS_PREFS, collapsed };
 }
 
-/** The account's stored prefs, or the earlier `/chat` collapse copy. */
 export function readWebSidebarSections(
   accountKey: string,
   storage: WebSidebarSectionsStorage | null = browserStorage(),
@@ -87,16 +73,10 @@ export function readWebSidebarSections(
   }
 }
 
-/**
- * A sections store that keeps the account's sidebar state in this browser. It
- * starts at the defaults, as the server renders; `restoreWebSidebarSections`
- * applies the stored copy once the page is in the browser.
- */
 export function createWebSidebarSectionsStore(
   accountKey: string,
   storage: WebSidebarSectionsStorage | null = browserStorage(),
 ): SidebarSectionsStore {
-  // Saved changes when there is no storage: they last for this tab.
   let unstored = DEFAULT_SIDEBAR_SECTIONS_PREFS;
   return createSidebarSectionsStore({
     save: (patch): Promise<void> => {
@@ -104,7 +84,6 @@ export function createWebSidebarSectionsStore(
         unstored = applySidebarSectionsPatch(unstored, patch);
         return Promise.resolve();
       }
-      // Read back first, so another tab's changes are kept.
       const saved = readWebSidebarSections(accountKey, storage);
       const next = applySidebarSectionsPatch(saved, patch);
       if (next === saved) return Promise.resolve();
@@ -120,7 +99,6 @@ export function createWebSidebarSectionsStore(
   });
 }
 
-/** Applies the account's stored sidebar state (call after hydration). */
 export function restoreWebSidebarSections(
   store: SidebarSectionsStore,
   accountKey: string,
@@ -133,10 +111,6 @@ function noSubscription(): () => void {
   return (): void => {};
 }
 
-/**
- * Whether a section is collapsed, for a host that may render without a
- * sections store (a surface with no rail): expanded then.
- */
 export function useOptionalSidebarSectionCollapsed(
   store: SidebarSectionsStore | undefined,
   section: SidebarSectionId,
@@ -149,10 +123,6 @@ export function useOptionalSidebarSectionCollapsed(
 
 const NO_BOT_ORDER: readonly string[] = [];
 
-/**
- * The order the person dragged the Bots into (CAN-10632), for a host that may
- * render without a sections store: the usual order then.
- */
 export function useOptionalSidebarBotOrder(
   store: SidebarSectionsStore | undefined,
 ): readonly string[] {

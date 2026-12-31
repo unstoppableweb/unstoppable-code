@@ -44,17 +44,9 @@ export const GET = publicRoute(
         throw new McpConnectionError('invalid_callback');
       const code = params.get('code');
       if (code === null) {
-        // The provider answered with `error` instead of a code (consent
-        // denied, a misconfigured client). The flow is still verified as the
-        // caller's so the failure returns to where it started, naming the
-        // server; the provider's string is mapped to a safe code, never
-        // echoed. `error_description` is prose for the provider's own UI and
-        // is not read.
         const providerError = params.get('error');
         if (!providerError || providerError.length > 256)
           throw new McpConnectionError('invalid_callback');
-        // A provider that rejects the account chooser another account's
-        // sign-in asked for gets the request once more without it (CAN-7198).
         const retry = await retryWithoutAccountChooser({
           user: auth.user,
           state,
@@ -67,9 +59,6 @@ export const GET = publicRoute(
           error: providerError,
         });
       } else {
-        // An empty code is not a response to exchange: refusing it here
-        // keeps the single-use flow unclaimed instead of spending it on an
-        // exchange that cannot succeed.
         if (!code || code.length > 16384)
           throw new McpConnectionError('invalid_callback');
         const iss = params.get('iss') ?? undefined;
@@ -91,9 +80,6 @@ export const GET = publicRoute(
     const destination = new URL(safeReturnTo(result.returnTo), origin);
     clearMcpConnectionOutcome(destination);
     destination.searchParams.set('mcp_connected', result.serverKey);
-    // The sign-in tab reports back to the tab that started it and closes;
-    // one it may not close (the same-tab fallback, a tab the user opened)
-    // goes to `destination` with the same outcome params as before.
     return mcpConnectionCompletionResponse({
       next: destination.toString(),
       completion: {

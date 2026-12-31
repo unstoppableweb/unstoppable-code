@@ -5,21 +5,11 @@ import { desktopMarketplaceSourceKey } from '@/lib/plugin-marketplaces/desktop-p
 import { prisma } from '@/lib/prisma';
 import type { WebCoreSession } from '@/lib/web-core/connections';
 
-/**
- * The plugins the calling desktop uploaded (CAN-6725), as its own marketplace
- * holds them: each local name with the local marketplace it came from.
- */
 export interface ThisDesktopUploads {
-  /** The catalog's id for that marketplace, as plugin selection refs name it. */
   readonly marketplaceId: string;
   readonly sources: ReadonlyMap<string, string>;
 }
 
-/**
- * Null for any caller but a desktop's own connection. Only the marketplace
- * this desktop key owns is read, so no other desktop's or member's upload is
- * ever marked, and the key itself never leaves the server.
- */
 export async function readThisDesktopUploads(
   session: WebCoreSession,
 ): Promise<ThisDesktopUploads | null> {
@@ -49,7 +39,6 @@ export async function readThisDesktopUploads(
   };
 }
 
-/** The entries with each plugin this desktop uploaded marked as its own. */
 export function markThisDesktopUploads(
   entries: readonly CatalogEntry[],
   uploads: ThisDesktopUploads,

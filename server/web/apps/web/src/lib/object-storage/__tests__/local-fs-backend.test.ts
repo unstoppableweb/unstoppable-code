@@ -1,45 +1,57 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { buffer } from 'node:stream/consumers';
 import { finished } from 'node:stream/promises';
 import { openObjectStore } from '../backends/local-fs';
-import { isNotFound, isPreconditionFailure } from '../errors';
 import type { ObjectStoreName } from '../port';
 
 let root: string;
+let store: ReturnType<typeof open>;
 
-function env(): Record<string, string | undefined> {
-  return {
+const open = (
+  name: ObjectStoreName = 'private',
+  env: Record<string, string> = {},
+) =>
+  openObjectStore(name, {
     CANOPY_STORAGE_LOCAL_DIR: root,
     CANOPY_WEB_PROFILE: 'selfhost',
     BETTER_AUTH_URL: 'https://canopy.example',
     BETTER_AUTH_SECRET: 'x'.repeat(32),
+    ...env,
+  });
+const TEXT = { contentType: 'text/plain' };
+const put = (key: string, body = key, options: object = {}): Promise<void> =>
+  store.put(key, Buffer.from(body), { ...TEXT, ...options });
+const read = async (key: string, from = store): Promise<string> =>
+  (await from.get(key)).toString();
+const keys = async (prefix = ''): Promise<string[]> =>
+  (await store.list(prefix)).map(({ key }) => key);
+const inStore = (name: string): string => path.join(root, 'private', name);
+const age = async (name: string, ms: number): Promise<void> => {
+  const then = new Date(Date.now() - ms);
+  await fs.utimes(inStore(name), then, then);
+};
+
+async function failure(attempt: Promise<unknown>) {
+  const error: unknown = await attempt.then(
+    () => undefined,
+    (caught: unknown) => caught,
+  );
+  if (!(error instanceof Error)) throw new Error('Expected a rejection.');
+  return {
+    status: 'code' in error ? error.code : undefined,
+    message: error.message,
   };
 }
+const statusOf = async (attempt: Promise<unknown>): Promise<unknown> =>
+  (await failure(attempt)).status;
 
-function open(store: ObjectStoreName = 'private') {
-  return openObjectStore(store, env());
-}
-
-async function caught(promise: Promise<unknown>): Promise<unknown> {
-  try {
-    await promise;
-  } catch (error) {
-    return error;
-  }
-  throw new Error('Expected a rejection.');
-}
-
-function statusOf(error: unknown): unknown {
-  return typeof error === 'object' && error !== null && 'code' in error
-    ? error.code
-    : undefined;
-}
-
-async function filesUnder(dir: string): Promise<string[]> {
-  const entries = await fs
-    .readdir(dir, { recursive: true, withFileTypes: true })
-    .catch(() => []);
+async function files(): Promise<string[]> {
+  const entries = await fs.readdir(root, {
+    recursive: true,
+    withFileTypes: true,
+  });
   return entries
     .filter((entry) => entry.isFile())
     .map((entry) =>
@@ -50,6 +62,7 @@ async function filesUnder(dir: string): Promise<string[]> {
 
 beforeEach(async () => {
   root = await fs.mkdtemp(path.join(os.tmpdir(), 'local-fs-backend-'));
+  store = open();
 });
 
 afterEach(async () => {
@@ -57,225 +70,147 @@ afterEach(async () => {
 });
 
 describe('local filesystem object store', () => {
-  it('round-trips put, get and head', async () => {
-    const store = open();
-    await store.put('a/b/doc.txt', Buffer.from('hello'), {
-      contentType: 'text/plain',
+  it('returns an object as it was put, whole or as a stream', async () => {
+    await put('a/b/doc.txt', 'hello', {
       metadata: { Owner: 'u1', 'X-Kind': 'note' },
     });
-    expect((await store.get('a/b/doc.txt')).toString()).toBe('hello');
-    const head = await store.head('a/b/doc.txt');
-    expect(head).toMatchObject({
+    expect(await read('a/b/doc.txt')).toBe('hello');
+    const stream = await store.createReadStream('a/b/doc.txt', {
+      validate: false,
+    });
+    expect((await buffer(stream)).toString()).toBe('hello');
+    expect(await store.head('a/b/doc.txt')).toMatchObject({
       key: 'a/b/doc.txt',
       sizeBytes: 5,
-      contentType: 'text/plain',
+      ...TEXT,
       metadata: { owner: 'u1', 'x-kind': 'note' },
+      version: expect.stringMatching(/./),
+      createdAt: expect.any(Date),
+      updatedAt: expect.any(Date),
     });
-    expect(head.version).not.toBe('');
-    expect(head.createdAt).toBeInstanceOf(Date);
-    expect(head.updatedAt).toBeInstanceOf(Date);
-    expect(store.backend).toBe('local');
   });
 
-  it('reports a missing object as 404 from get, head and createReadStream', async () => {
-    const store = open();
-    // Start each read only when it is awaited: a rejection created early and
-    // awaited later is unhandled in between, and Jest can fail the test on it.
-    for (const read of [
+  it('answers 404 for a missing object, and deletes one without complaint', async () => {
+    for (const attempt of [
       () => store.get('missing'),
       () => store.head('missing'),
       () => store.createReadStream('missing'),
-    ]) {
-      const error = await caught(read());
-      expect(statusOf(error)).toBe(404);
-      expect(isNotFound(error)).toBe(true);
-    }
+      () => store.copyTo('missing', { toKey: 'fresh' }),
+    ])
+      expect(await statusOf(attempt())).toBe(404);
+    await store.delete('missing');
+    await store.delete('missing/deep', { ifVersion: 'v' });
+    await put('present');
+    await store.delete('absent', { ifVersion: 'v' });
   });
 
-  it('streams only the body', async () => {
-    const store = open();
-    await store.put('doc', Buffer.from('body bytes'), {
-      contentType: 'text/plain',
-    });
-    const stream = await store.createReadStream('doc', { validate: false });
-    const chunks: Buffer[] = [];
-    for await (const chunk of stream) {
-      if (Buffer.isBuffer(chunk)) chunks.push(chunk);
-    }
-    expect(Buffer.concat(chunks).toString()).toBe('body bytes');
-  });
-
-  it('enforces ifAbsent and ifVersion with 412', async () => {
-    const store = open();
-    await store.put('doc', Buffer.from('v1'), { contentType: 'text/plain' });
+  it('writes and deletes on a condition only while it holds', async () => {
+    await put('doc', 'v1');
     const { version } = await store.head('doc');
+    for (const attempt of [
+      () => put('doc', 'v2', { ifAbsent: true }),
+      () => put('doc', 'v2', { ifVersion: 'nope' }),
+      () => put('other', 'v2', { ifVersion: version }),
+      () => store.delete('doc', { ifVersion: 'nope' }),
+    ])
+      expect(await statusOf(attempt())).toBe(412);
+    expect(await read('doc')).toBe('v1');
 
-    const absent = await caught(
-      store.put('doc', Buffer.from('v2'), {
-        contentType: 'text/plain',
-        ifAbsent: true,
-      }),
-    );
-    expect(statusOf(absent)).toBe(412);
-
-    const wrongPut = await caught(
-      store.put('doc', Buffer.from('v2'), {
-        contentType: 'text/plain',
-        ifVersion: 'nope',
-      }),
-    );
-    expect(isPreconditionFailure(wrongPut)).toBe(true);
-
-    const missingPut = await caught(
-      store.put('other', Buffer.from('v2'), {
-        contentType: 'text/plain',
-        ifVersion: version,
-      }),
-    );
-    expect(statusOf(missingPut)).toBe(412);
-
-    const wrongDelete = await caught(
-      store.delete('doc', { ifVersion: 'nope' }),
-    );
-    expect(statusOf(wrongDelete)).toBe(412);
-    expect((await store.get('doc')).toString()).toBe('v1');
-
-    await store.put('doc', Buffer.from('v2'), {
-      contentType: 'text/plain',
-      ifVersion: version,
-    });
+    await put('doc', 'v2', { ifVersion: version });
     const next = await store.head('doc');
     expect(next.version).not.toBe(version);
     await store.delete('doc', { ifVersion: next.version });
-    expect(statusOf(await caught(store.get('doc')))).toBe(404);
+    expect(await keys()).toEqual([]);
   });
 
-  it('treats deleting a missing object as success', async () => {
-    const store = open();
-    await expect(store.delete('missing')).resolves.toBeUndefined();
-    await expect(
-      store.delete('missing/deep', { ifVersion: 'v' }),
-    ).resolves.toBeUndefined();
-    await store.put('present', Buffer.from('x'), { contentType: 'text/plain' });
-    await expect(
-      store.delete('absent', { ifVersion: 'v' }),
-    ).resolves.toBeUndefined();
+  it('lets exactly one of two concurrent create-only writes win', async () => {
+    const results = await Promise.allSettled(
+      ['one', 'two'].map((body) => put('race', body, { ifAbsent: true })),
+    );
+    const winner = results.findIndex(({ status }) => status === 'fulfilled');
+    expect(results[1 - winner]).toMatchObject({
+      status: 'rejected',
+      reason: { code: 412 },
+    });
+    expect(await read('race')).toBe(['one', 'two'][winner]);
+    expect(await files()).toEqual(['private/o.race']);
   });
 
-  it('distinguishes a missing copy source (404) from an existing destination (412)', async () => {
-    const store = open();
-    await store.put('src', Buffer.from('data'), { contentType: 'text/plain' });
-    await store.put('dst', Buffer.from('old'), { contentType: 'text/plain' });
-
-    const wrongVersion = await caught(
-      store.copyTo('src', { toKey: 'fresh', sourceVersion: 'nope' }),
-    );
-    expect(statusOf(wrongVersion)).toBe(404);
-    const missingSource = await caught(
-      store.copyTo('nothing', { toKey: 'fresh' }),
-    );
-    expect(statusOf(missingSource)).toBe(404);
-
-    const exists = await caught(
-      store.copyTo('src', { toKey: 'dst', ifAbsent: true }),
-    );
-    expect(statusOf(exists)).toBe(412);
-    expect((await store.get('dst')).toString()).toBe('old');
-    expect((await filesUnder(root)).some((file) => /t\./.test(file))).toBe(
-      false,
-    );
-  });
-
-  it('copies content type and metadata with a new version, across stores', async () => {
-    const privateStore = open('private');
-    await privateStore.put('avatar.png', Buffer.from('png'), {
+  it('copies an object with its type and metadata under a new version, into another store too', async () => {
+    await put('avatar.png', 'png', {
       contentType: 'image/png',
       metadata: { Owner: 'u1' },
     });
-    const source = await privateStore.head('avatar.png');
-    await privateStore.copyTo('avatar.png', {
+    const { version } = await store.head('avatar.png');
+    await store.copyTo('avatar.png', {
       toStore: 'public',
       toKey: 'users/u1.png',
-      sourceVersion: source.version,
+      sourceVersion: version,
       ifAbsent: true,
     });
     const publicStore = open('public');
     const copy = await publicStore.head('users/u1.png');
-    expect(copy.contentType).toBe('image/png');
-    expect(copy.metadata).toEqual({ owner: 'u1' });
-    expect(copy.version).not.toBe(source.version);
-    expect((await publicStore.get('users/u1.png')).toString()).toBe('png');
-    expect(await privateStore.list('users/')).toEqual([]);
-
-    await privateStore.copyTo('avatar.png', { toKey: 'avatar.png' });
-    expect((await privateStore.get('avatar.png')).toString()).toBe('png');
+    expect(copy).toMatchObject({
+      contentType: 'image/png',
+      metadata: { owner: 'u1' },
+    });
+    expect(copy.version).not.toBe(version);
+    expect(await read('users/u1.png', publicStore)).toBe('png');
+    await store.copyTo('avatar.png', { toKey: 'avatar.png' });
+    expect(await read('avatar.png')).toBe('png');
+    expect(await keys()).toEqual(['avatar.png']);
   });
 
-  it('lists completely, sorted, by a prefix that ends inside a segment', async () => {
-    const store = open();
-    const keys = [
-      'logs/2026-11/b.txt',
-      'logs/2026-11/a.txt',
-      'logs/2026-12/c.txt',
+  it('refuses to copy over an object or from an old version, leaving no trace', async () => {
+    await put('src');
+    await put('dst', 'old');
+    expect(
+      await statusOf(store.copyTo('src', { toKey: 'dst', ifAbsent: true })),
+    ).toBe(412);
+    expect(
+      await statusOf(
+        store.copyTo('src', { toKey: 'fresh', sourceVersion: 'nope' }),
+      ),
+    ).toBe(404);
+    expect(await read('dst')).toBe('old');
+    expect(await files()).toEqual(['private/o.dst', 'private/o.src']);
+  });
+
+  it('lists every key under a prefix in order, even one that ends inside a segment', async () => {
+    const logs = [
       'logs/2025-01/old.txt',
+      'logs/2026-11/a.txt',
+      'logs/2026-11/b.txt',
+      'logs/2026-12/c.txt',
       'logsx',
-      'other/file',
     ];
-    for (const key of keys) {
-      await store.put(key, Buffer.from(key), { contentType: 'text/plain' });
-    }
-    expect((await store.list('logs/2026-1')).map(({ key }) => key)).toEqual([
-      'logs/2026-11/a.txt',
-      'logs/2026-11/b.txt',
-      'logs/2026-12/c.txt',
-    ]);
-    expect((await store.list('logs')).map(({ key }) => key)).toEqual([
-      'logs/2025-01/old.txt',
-      'logs/2026-11/a.txt',
-      'logs/2026-11/b.txt',
-      'logs/2026-12/c.txt',
-      'logsx',
-    ]);
+    for (const key of ['other/file', ...logs.toReversed()]) await put(key);
+    expect(await keys('logs/2026-1')).toEqual(logs.slice(1, 4));
+    expect(await keys('logs')).toEqual(logs);
     const all = await store.list('');
-    expect(all).toHaveLength(keys.length);
+    expect(all).toHaveLength(6);
     expect(all[0]).toMatchObject({
       key: 'logs/2025-01/old.txt',
       sizeBytes: 20,
+      createdAt: expect.any(Date),
     });
-    expect(all[0]?.createdAt).toBeInstanceOf(Date);
     expect(await open('public').list('')).toEqual([]);
   });
 
-  it('rejects invalid keys before any I/O', async () => {
-    const store = open();
-    for (const key of ['', 'a//b', 'a/./b', 'a/../b', 'a\0b', '..', '/a']) {
-      const error = await caught(
-        store.put(key, Buffer.from('x'), { contentType: 'text/plain' }),
-      );
-      expect(statusOf(error)).toBe(400);
-      expect(statusOf(await caught(store.get(key)))).toBe(400);
-    }
-    expect(await filesUnder(root)).toEqual([]);
-  });
+  it.each(['', 'a//b', 'a/./b', 'a/../b', 'a\0b', '..', '/a', 'x'.repeat(300)])(
+    'refuses the key %j, storing nothing',
+    async (key) => {
+      expect(await statusOf(put(key, 'x'))).toBe(400);
+      expect(await statusOf(store.get(key))).toBe(400);
+      expect(await files()).toEqual([]);
+    },
+  );
 
-  it('keeps a and a/b, and A and a, as distinct objects', async () => {
-    const store = open();
-    await store.put('a', Buffer.from('leaf'), { contentType: 'text/plain' });
-    await store.put('a/b', Buffer.from('child'), { contentType: 'text/plain' });
-    await store.put('A', Buffer.from('upper'), { contentType: 'text/plain' });
-    expect((await store.get('a')).toString()).toBe('leaf');
-    expect((await store.get('a/b')).toString()).toBe('child');
-    expect((await store.get('A')).toString()).toBe('upper');
-    expect((await store.list('')).map(({ key }) => key)).toEqual([
-      'A',
+  it('keeps unusual and look-alike keys apart, inside its own directory', async () => {
+    const unusual = [
       'a',
       'a/b',
-    ]);
-  });
-
-  it('round-trips keys with %, spaces and non-ASCII through list, inside the root', async () => {
-    const store = open();
-    const keys = [
+      'A',
       '100% done/file name.txt',
       'café/日本.txt',
       '%41',
@@ -284,248 +219,152 @@ describe('local filesystem object store', () => {
       '%2e%2e/%2fetc',
       'emoji/\u{1f600}',
     ];
-    for (const key of keys) {
-      await store.put(key, Buffer.from(key), { contentType: 'text/plain' });
-    }
-    const listed = (await store.list('')).map(({ key }) => key);
-    expect(listed).toEqual(
-      [...keys].sort((left, right) =>
+    for (const key of unusual) await put(key);
+    for (const key of unusual) expect(await read(key)).toBe(key);
+    expect(await keys()).toEqual(
+      unusual.toSorted((left, right) =>
         Buffer.compare(Buffer.from(left), Buffer.from(right)),
       ),
     );
-    for (const key of keys) {
-      expect((await store.get(key)).toString()).toBe(key);
-    }
-    for (const file of await filesUnder(root)) {
-      expect(file.startsWith(`private${path.sep}`)).toBe(true);
-      expect(path.basename(file)).toMatch(/^o\.(?:[a-z0-9._-]|%[0-9A-F]{2})+$/);
-    }
+    for (const file of await files())
+      expect(file).toMatch(
+        /^private\/(?:.+\/)?o\.(?:[a-z0-9._-]|%[0-9A-F]{2})+$/,
+      );
   });
 
-  it('rejects a key segment too long for a file name', async () => {
-    const error = await caught(
-      open().put('x'.repeat(300), Buffer.from('x'), {
-        contentType: 'text/plain',
-      }),
-    );
-    expect(statusOf(error)).toBe(400);
-  });
-
-  it('lets exactly one of two concurrent create-only writes win', async () => {
-    const store = open();
-    const results = await Promise.allSettled(
-      ['one', 'two'].map((body) =>
-        store.put('race', Buffer.from(body), {
-          contentType: 'text/plain',
-          ifAbsent: true,
-        }),
-      ),
-    );
-    const winners = results.filter((result) => result.status === 'fulfilled');
-    const losers = results.filter((result) => result.status === 'rejected');
-    expect(winners).toHaveLength(1);
-    expect(losers).toHaveLength(1);
-    expect(
-      losers.map((result) =>
-        result.status === 'rejected' ? statusOf(result.reason) : undefined,
-      ),
-    ).toEqual([412]);
-    expect(['one', 'two']).toContain((await store.get('race')).toString());
-    expect(await filesUnder(root)).toEqual([path.join('private', 'o.race')]);
-  });
-
-  it('takes over a stale lock', async () => {
-    const store = open();
-    await store.put('doc', Buffer.from('v1'), { contentType: 'text/plain' });
+  it('waits for another writer, but not for one that crashed', async () => {
+    await put('doc', 'v1');
     const { version } = await store.head('doc');
-    const lockPath = path.join(root, 'private', 'l.doc');
-    await fs.writeFile(lockPath, 'crashed-holder');
-    const old = new Date(Date.now() - 60_000);
-    await fs.utimes(lockPath, old, old);
+    await fs.writeFile(inStore('l.doc'), 'crashed holder');
+    await age('l.doc', 60_000);
+    await put('doc', 'v2', { ifVersion: version });
+    expect(await read('doc')).toBe('v2');
+    expect(await files()).toEqual(['private/o.doc']);
 
-    await store.put('doc', Buffer.from('v2'), {
-      contentType: 'text/plain',
-      ifVersion: version,
-    });
-    expect((await store.get('doc')).toString()).toBe('v2');
-    expect(await filesUnder(root)).toEqual([path.join('private', 'o.doc')]);
-  });
-
-  it('waits for a held lock', async () => {
-    const store = open();
-    await store.put('doc', Buffer.from('v1'), { contentType: 'text/plain' });
-    const { version } = await store.head('doc');
-    const lockPath = path.join(root, 'private', 'l.doc');
-    await fs.writeFile(lockPath, 'holder');
+    await fs.writeFile(inStore('l.doc'), 'holder');
     let done = false;
-    const pending = store.delete('doc', { ifVersion: version }).then(() => {
+    const pending = store.delete('doc').then(() => {
       done = true;
     });
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(done).toBe(false);
-    await fs.rm(lockPath);
+    await fs.rm(inStore('l.doc'));
     await pending;
-    expect(statusOf(await caught(store.head('doc')))).toBe(404);
+    expect(await files()).toEqual([]);
   });
 
-  it('reports a corrupt header as an error without a 4xx status', async () => {
-    const store = open();
-    await fs.mkdir(path.join(root, 'private'), { recursive: true });
-    await fs.writeFile(path.join(root, 'private', 'o.bad'), 'not an object');
-    // Start each read only when it is awaited: a rejection created early and
-    // awaited later is unhandled in between, and Jest can fail the test on it.
-    for (const read of [
+  it('fails on a corrupt file rather than calling it missing', async () => {
+    await put('good');
+    await fs.writeFile(inStore('o.bad'), 'not an object');
+    for (const attempt of [
       () => store.head('bad'),
       () => store.get('bad'),
       () => store.list(''),
-    ]) {
-      const error = await caught(read());
-      expect(error).toBeInstanceOf(Error);
-      expect(statusOf(error)).toBeUndefined();
-      expect(isNotFound(error)).toBe(false);
-    }
+    ])
+      expect(await statusOf(attempt())).toBeUndefined();
   });
 
-  it('skips temp and lock files when listing and sweeps old temp files', async () => {
-    const store = open();
-    await store.put('doc', Buffer.from('x'), { contentType: 'text/plain' });
-    const dir = path.join(root, 'private');
-    await fs.writeFile(path.join(dir, 't.fresh'), 'partial');
-    await fs.writeFile(path.join(dir, 't.old'), 'partial');
-    await fs.writeFile(path.join(dir, 'l.doc'), 'lock');
-    const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
-    await fs.utimes(path.join(dir, 't.old'), old, old);
-
-    expect((await store.list('')).map(({ key }) => key)).toEqual(['doc']);
-    expect(await filesUnder(root)).toEqual(
-      ['l.doc', 'o.doc', 't.fresh'].map((name) => path.join('private', name)),
-    );
+  it('never lists unfinished writes, and removes old ones', async () => {
+    await put('doc');
+    for (const name of ['t.fresh', 't.old', 'l.doc'])
+      await fs.writeFile(inStore(name), 'partial');
+    await age('t.old', 2 * 60 * 60 * 1000);
+    expect(await keys()).toEqual(['doc']);
+    expect(await files()).toEqual([
+      'private/l.doc',
+      'private/o.doc',
+      'private/t.fresh',
+    ]);
   });
 
-  it('stores a write stream on finish', async () => {
-    const store = open();
+  it('stores a streamed write once it finishes, on the same conditions', async () => {
     const stream = await store.createWriteStream('streamed/doc', {
-      contentType: 'application/octet-stream',
+      ...TEXT,
       ifAbsent: true,
     });
     stream.write(Buffer.from('part one, '));
+    expect(await keys()).toEqual([]);
     stream.end(Buffer.from('part two'));
     await finished(stream);
-    expect((await store.get('streamed/doc')).toString()).toBe(
-      'part one, part two',
-    );
-    expect(await store.head('streamed/doc')).toMatchObject({
-      sizeBytes: 18,
-      contentType: 'application/octet-stream',
-    });
-
     const second = await store.createWriteStream('streamed/doc', {
-      contentType: 'text/plain',
+      ...TEXT,
       ifAbsent: true,
     });
     second.end(Buffer.from('loser'));
-    const error = await caught(finished(second));
-    expect(statusOf(error)).toBe(412);
-    expect((await store.get('streamed/doc')).toString()).toBe(
-      'part one, part two',
-    );
+    expect(await statusOf(finished(second))).toBe(412);
+    expect(await read('streamed/doc')).toBe('part one, part two');
+    expect(await store.head('streamed/doc')).toMatchObject({
+      sizeBytes: 18,
+      ...TEXT,
+    });
   });
 
-  it('stores nothing from a destroyed write stream', async () => {
-    const store = open();
-    await store.put('doc', Buffer.from('original'), {
-      contentType: 'text/plain',
-    });
-    const stream = await store.createWriteStream('doc', {
-      contentType: 'text/plain',
-    });
+  it('stores nothing from an aborted stream', async () => {
+    await put('doc', 'original');
+    const stream = await store.createWriteStream('doc', TEXT);
     stream.write(Buffer.from('partial'));
     const closed = new Promise((resolve) => stream.once('close', resolve));
     stream.on('error', () => undefined);
     stream.destroy(new Error('aborted'));
     await closed;
-    expect((await store.get('doc')).toString()).toBe('original');
-    expect(await filesUnder(root)).toEqual([path.join('private', 'o.doc')]);
+    expect(await read('doc')).toBe('original');
+    expect(await files()).toEqual(['private/o.doc']);
   });
 
-  it('issues relay transfer targets and public URLs', async () => {
-    const U = '0123abcd-0123-4123-8123-0123456789ab';
+  it('hands out transfer targets and public URLs on its own origin', async () => {
+    const API = 'https://canopy.example/api/v1/storage';
+    const id = '0123abcd-0123-4123-8123-0123456789ab';
+    const expiresAt = new Date(Date.now() + 60_000);
     const containers = open('shared-containers');
-    const upload = await containers.createUploadTarget(
-      `staged/${U}/${U}/${U}/${U}`,
-      {
-        contentLength: 5,
+    const upload = { contentLength: 5, expiresAt };
+    expect(
+      await containers.createUploadTarget(`staged/${id}/${id}/${id}/${id}`, {
+        ...upload,
         contentType: 'image/png',
-        expiresAt: new Date(Date.now() + 60_000),
-      },
-    );
+      }),
+    ).toMatchObject({
+      url: expect.stringMatching(`^${API}/transfers\\?token=.`),
+      method: 'PUT',
+      headers: { 'Content-Length': '5' },
+    });
     expect(
-      upload.url.startsWith(
-        'https://canopy.example/api/v1/storage/transfers?token=',
+      await containers.createDownloadTarget(
+        `revisions/${id}/${id}/${id}/${id}`,
+        { expiresAt, disposition: 'attachment' },
       ),
-    ).toBe(true);
-    expect(upload.method).toBe('PUT');
-    expect(upload.headers['Content-Length']).toBe('5');
+    ).toMatchObject({
+      url: expect.stringMatching(`^${API}/transfers\\?token=.`),
+    });
 
-    const download = await containers.createDownloadTarget(
-      `revisions/${U}/${U}/${U}/${U}`,
-      { expiresAt: new Date(Date.now() + 60_000), disposition: 'attachment' },
-    );
+    const publicStore = open('public');
     expect(
-      download.url.startsWith(
-        'https://canopy.example/api/v1/storage/transfers?token=',
+      await statusOf(
+        (async () => publicStore.createUploadTarget('users/u1.png', upload))(),
       ),
-    ).toBe(true);
-
-    // The relay serves no upload into `public` (CAN-8151). The local method
-    // throws synchronously, so it is called inside an async arrow.
-    const store = open('public');
-    const refused = await caught(
-      (async () =>
-        store.createUploadTarget('users/u1.png', {
-          contentLength: 5,
-          expiresAt: new Date(Date.now() + 60_000),
-        }))(),
-    );
-    expect(statusOf(refused)).toBe(400);
-
-    const key = 'users/a b%/é.png';
-    const url = store.publicUrl(key);
+    ).toBe(400);
+    const url = publicStore.publicUrl('users/a b%/é.png');
+    expect(url).toMatch(`${API}/public/`);
+    expect(publicStore.keyFromPublicUrl(url)).toBe('users/a b%/é.png');
     expect(
-      url.startsWith('https://canopy.example/api/v1/storage/public/'),
-    ).toBe(true);
-    expect(store.keyFromPublicUrl(url)).toBe(key);
-    expect(store.keyFromPublicUrl('https://elsewhere.example/x')).toBeNull();
-    expect(store.nativeUri).toBeUndefined();
+      publicStore.keyFromPublicUrl('https://elsewhere.example/x'),
+    ).toBeNull();
   });
 
-  it('names the storage directory in the first failed write', async () => {
+  it('names a directory it can’t write to once, and refuses a relative one', async () => {
     await fs.chmod(root, 0o500);
     try {
-      const store = open();
-      const first = await caught(
-        store.put('doc', Buffer.from('x'), { contentType: 'text/plain' }),
-      );
-      expect(statusOf(first)).toBeUndefined();
-      expect(first instanceof Error ? first.message : '').toContain(root);
-      const second = await caught(
-        store.put('doc', Buffer.from('x'), { contentType: 'text/plain' }),
-      );
-      expect(second instanceof Error ? second.message : root).not.toContain(
-        root,
-      );
+      const first = await failure(put('doc'));
+      expect(first.status).toBeUndefined();
+      expect(first.message).toContain(root);
+      expect((await failure(put('doc'))).message).not.toContain(root);
     } finally {
       await fs.chmod(root, 0o700);
     }
-  });
-
-  it('refuses a relative storage directory', async () => {
-    const store = openObjectStore('private', {
-      ...env(),
+    const relative = open('private', {
       CANOPY_STORAGE_LOCAL_DIR: 'relative/dir',
     });
-    const error = await caught(store.get('doc'));
-    expect(error).toBeInstanceOf(Error);
-    expect(statusOf(error)).toBeUndefined();
+    expect((await failure(relative.get('doc'))).message).toContain(
+      'must be an absolute path',
+    );
   });
 });

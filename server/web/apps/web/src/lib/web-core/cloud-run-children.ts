@@ -1,38 +1,3 @@
-// ---------------------------------------------------------------------------
-// A cloud run's child workflows (CAN-6868, plan CP-33).
-//
-// A `run-pipeline` step starts a child workflow. On a cloud runner the
-// child of a run's own target runs in the run's executor, on the run's host
-// (part 1); the runner reports each change of it on the run's events stream
-// as a `child` item, which `cloud-runner-events.ts` records in the run's log
-// and hands here.
-//
-// A child run is a run. It gets the records a run started by a person gets,
-// so its reads, its status and its place in its parent read the same way,
-// and a child placed in a sandbox of its own (part 3) differs only in its
-// placement and its lease:
-//
-// - its `core.pipeline.run` operation, whose id is the child's execution id
-//   and whose parent is the operation of the execution that started it (the
-//   run, or for a grandchild the child that started it);
-// - its start operation and its `DelegationRecord` to the cloud runner
-//   target, both keyed by its execution id (`cloudRunStartOperationId`,
-//   `cloudRunDelegationId`), as a run's;
-// - its own event log, which holds each change the runner reported and its
-//   detail once it pauses or ends.
-//
-// The lease. A child of the run's own target runs inside its parent's
-// runner incarnation: it has no sandbox, runner or credential of its own,
-// and a new incarnation carries it over in its parent's handoff (part 1).
-// So its lease is bound to that transport (`signal: 'transport_close'`): it
-// is never renewed, never expires by timer and keeps epoch 1. What the
-// runner reports about the child arrives on the parent's stream, recorded
-// through the parent's lease fence first, so the parent's epoch is what
-// keeps a superseded runner's reports out; the child's own fence then only
-// guards the child's records. The lease is released when the child ends
-// (`child-terminal`), or when its run ends while it hasn't (`executor-lost`).
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import {
@@ -81,10 +46,6 @@ import {
 
 const log = loggerFor('cloud_run_children');
 
-/**
- * The lease of a child that runs in its parent's runner incarnation: bound
- * to that incarnation's transport, never renewed and never expiring.
- */
 export const CLOUD_RUN_CHILD_LEASE_TERMS: DelegationLeaseTerms = {
   binding: 'http',
   signal: 'transport_close',
@@ -92,7 +53,6 @@ export const CLOUD_RUN_CHILD_LEASE_TERMS: DelegationLeaseTerms = {
   ttlMs: null,
 };
 
-/** An execution's status, as its operation's. */
 const OPERATION_STATUS: Readonly<
   Record<WorkerPipelineExecutionStatus, OperationStatus>
 > = {
@@ -104,7 +64,6 @@ const OPERATION_STATUS: Readonly<
   cancelled: 'cancelled',
 };
 
-/** The fence of a child's records: its delegation's one epoch. */
 export function cloudRunChildFence(executionId: string): WebCoreLeaseFence {
   return { delegationId: cloudRunDelegationId(executionId), leaseEpoch: 1 };
 }
@@ -113,45 +72,21 @@ function sha256(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
-/**
- * A child as its runner reads it now: the view, and the event its detail is
- * kept as, already checked against the run's secret values and the event
- * size (`redaction.rejected`, `detail` or `detail.summary`).
- */
 export interface CloudRunChildRead {
   readonly view: WorkerPipelineExecutionView;
-  /**
-   * The child's definition hash, when the read gave one that is a SHA-256
-   * and carries none of the run's secret values; checked apart from the
-   * view, so a detail the guard refused still pins its definition.
-   */
   readonly contentHash: string | null;
   readonly event: { readonly type: string; readonly payload: CanopyJsonValue };
 }
 
 export interface CloudRunChildReport {
-  /** The run whose stream reported the child. */
   readonly runId: string;
-  /** The runner incarnation that reported it: its credential id. */
   readonly sourceRuntime: string;
-  /** The web core instance granting the child's lease, as a run's. */
   readonly runEpoch: string;
-  /** The item's cursor on the run's stream; absent for a read of the child. */
   readonly cursor?: CanopyStreamCursor;
-  /** Its source event id in the child's log, unique to what it reports. */
   readonly sourceEventId: string;
   readonly event: string;
   readonly execution: WorkerPipelineExecution;
-  /**
-   * Reads the child from the runner; null when it can't. Its definition's
-   * hash is pinned from it, and its detail kept once it pauses or ends.
-   */
   readonly read?: (executionId: string) => Promise<CloudRunChildRead | null>;
-  /**
-   * Keeps the transcripts of an ended child's steps as its own artifacts,
-   * through the child's fence, before its lease is released. Throws when
-   * one could not be kept, so the next read tries again.
-   */
   readonly saveTranscripts?: (
     fence: WebCoreLeaseFence,
     executionId: string,
@@ -160,24 +95,11 @@ export interface CloudRunChildReport {
   readonly now: Date;
 }
 
-/** Records what the runner reported about one child, in its stream's order. */
 export interface CloudRunChildRecorder {
   record(report: CloudRunChildReport): Promise<void>;
-  /**
-   * The detail a child that has nothing more to record was kept with: it
-   * ended and its lease was released once its detail was kept. Null for any
-   * other child. Reconciliation reads no such child from its runner again,
-   * and walks its children from this detail. Absent: every child is read.
-   */
   kept?(executionId: string): Promise<WorkerPipelineExecutionView | null>;
 }
 
-/**
- * Whether `run` is a child run the run `rootId` recorded under `parentId`:
- * its kind, its child start, its parent and its root. The runner names the
- * child's id, and is not trusted to name another run's operation, or its
- * own run's, as one of its children.
- */
 function isChildOf(
   run: WebCoreOperationView,
   parentId: string,
@@ -190,27 +112,19 @@ function isChildOf(
     run.record.parentOperationId === parentId &&
     run.record.rootOperationId === rootId &&
     start !== null &&
-    // A child in a sandbox of its own (part 3) is its own supervisor's.
     start.child.placement === 'parent_host' &&
     start.child.parentExecutionId === parentId &&
     start.child.rootExecutionId === rootId
   );
 }
 
-/** Whether a recorded child runs in its parent's host (part 2). */
 function inParentHost(child: WebCoreOperationView): boolean {
   return cloudRunChildStartOf(child)?.child.placement !== 'own_sandbox';
 }
 
-/** How long a child's owner request waits for its child run to be recorded. */
 const CHILD_RECORD_WAIT_MS = 15_000;
 const CHILD_RECORD_POLL_MS = 250;
 
-/**
- * The run a supervisor runs, when it may record children: a run at its own
- * root, or a delegated child run in a sandbox of its own (part 3), which
- * shares its tree's root with the run that started it.
- */
 async function supervisedRun(
   runId: string,
 ): Promise<WebCoreOperationView | null> {
@@ -226,11 +140,6 @@ async function supervisedRun(
     : null;
 }
 
-/**
- * Whether `parentId` is the run `runId`, or a child in its host under it
- * at any depth (CAN-6868). Children of a delegated run and of the run that
- * started it share a root, so each is told apart by its chain of parents.
- */
 async function underRun(
   parentId: string,
   runId: string,
@@ -248,13 +157,6 @@ async function underRun(
   return false;
 }
 
-/**
- * Whether `executionId` names a child run in the host of the run `runId`,
- * at any depth (CAN-6868 part 2b): the web core answers a child's owner
- * requests (its model routes and Ledger attempts) under the child's own id
- * only then. A child's first request can arrive before its report is
- * recorded, so an id with no record yet is read again for a few seconds.
- */
 export async function isCloudRunChild(
   runId: string,
   executionId: string,
@@ -283,29 +185,19 @@ export async function isCloudRunChild(
   }
 }
 
-/**
- * The child's run operation, recorded the first time it is reported; null
- * for a report that names no child of this run.
- */
 async function childRun(
   report: CloudRunChildReport,
 ): Promise<WebCoreOperationView | null> {
   const { execution } = report;
   const parentId = execution.parentExecutionId;
   if (parentId === null || execution.executionId === report.runId) return null;
-  // Only a run at its own root, or a delegated run, reports children.
   const root = await supervisedRun(report.runId);
   if (root === null) return null;
   const rootId = root.record.rootOperationId;
-  // A grandchild is reported after its parent; one whose parent was never
-  // recorded, or that names another run's child, is not this run's.
   if (!(await underRun(parentId, root.record.operationId, rootId))) return null;
   const existing = await getWebCoreOperation(execution.executionId);
   if (existing !== null)
     return isChildOf(existing, parentId, rootId) ? existing : null;
-  // Recorded at once, under a placeholder the first guarded read replaces
-  // (`pinWebCoreChildRunDefinition`): the child's own requests wait on its
-  // record (`isCloudRunChild`), never on a read of the runner.
   const contentHash = childDefinitionPlaceholder(execution.pipelineId);
   const start: CloudRunChildStart = {
     child: {
@@ -335,8 +227,6 @@ async function childRun(
     owner: root.record.owner,
     origin: { kind: 'delegation', sourceId: parentId },
     initiatorId: root.initiatorId,
-    // Keyed by its parent and execution, so a report replayed after a lost
-    // write joins the operation the first recorded.
     receipt: {
       caller: parentId,
       idempotencyKey: execution.executionId,
@@ -349,12 +239,10 @@ async function childRun(
   return operation;
 }
 
-/** The hash a child run is recorded with until a guarded read pins its own. */
 function childDefinitionPlaceholder(pipelineId: string): string {
   return sha256(`child:${pipelineId}`);
 }
 
-/** Pins the child's definition once a guarded read gives its hash. */
 async function pinChildDefinition(
   child: WebCoreOperationView,
   execution: WorkerPipelineExecution,
@@ -375,7 +263,6 @@ async function pinChildDefinition(
   );
 }
 
-/** The child's start operation and delegation, as a run's are dispatched. */
 async function dispatchChild(
   child: WebCoreOperationView,
   report: CloudRunChildReport,
@@ -408,16 +295,10 @@ async function dispatchChild(
       terms: CLOUD_RUN_CHILD_LEASE_TERMS,
     });
   } catch (error) {
-    // A replay finds the delegation the first report recorded.
     if ((await getWebCoreDelegation(delegationId)) === null) throw error;
   }
 }
 
-/**
- * Moves the child's operation to `status`, at the revision read: through
- * its own fence, or with none for a child whose delegation was never
- * recorded.
- */
 async function recordStatus(
   executionId: string,
   status: OperationStatus,
@@ -469,8 +350,6 @@ async function recordChild(report: CloudRunChildReport): Promise<void> {
   if (child === null) return;
   const executionId = child.record.operationId;
   await dispatchChild(child, report);
-  // A run's end marks it ended before it lists the children to end, so a
-  // child recorded once that began is ended here: none is left unseen.
   const root = await getWebCoreOperation(report.runId);
   if (root === null || isTerminalOperationStatus(root.record.status)) {
     await endCloudRunChildren(report.runId, report.now);
@@ -480,8 +359,6 @@ async function recordChild(report: CloudRunChildReport): Promise<void> {
   const { execution } = report;
   const status = OPERATION_STATUS[execution.status];
   const settled = status === 'paused' || isTerminalOperationStatus(status);
-  // Read when it settled, for its detail, or while its definition is still
-  // the placeholder, to pin it.
   const pinned =
     child.definition?.contentHash !==
     childDefinitionPlaceholder(execution.pipelineId);
@@ -498,8 +375,6 @@ async function recordChild(report: CloudRunChildReport): Promise<void> {
         }),
         occurredAt: report.now,
       },
-      // What it was when it paused or ended, for its reads once no runner
-      // holds it, guarded and bounded as the run's own detail is.
       ...(!settled || read === null || read === undefined
         ? []
         : [
@@ -511,12 +386,7 @@ async function recordChild(report: CloudRunChildReport): Promise<void> {
           ]),
     ]);
     await recordStatus(executionId, status, execution.error, report.now);
-    // Its lease, which admits its detail, is held until the detail is kept:
-    // a read that failed is read again from the run's next detail, and the
-    // run's end releases what is left.
     if (isTerminalOperationStatus(status) && read !== null) {
-      // Its steps' transcripts go before its lease, off the run's report
-      // queue, so a slow export never holds back recording another child.
       if (read !== undefined && report.saveTranscripts !== undefined)
         saveThenRelease(
           report.saveTranscripts,
@@ -528,23 +398,16 @@ async function recordChild(report: CloudRunChildReport): Promise<void> {
       else await releaseWebCoreLease(fence, 'child-terminal', report.now);
     }
   } catch (error) {
-    // A child that ended has nothing more to record.
     if (error instanceof WebCoreStaleLeaseEpochError) return;
     throw error;
   }
 }
 
-/** Each ended child's transcript save in flight, by its execution id, with its run. */
 const childSaves = new Map<
   string,
   { readonly runId: string; readonly work: Promise<void> }
 >();
 
-/**
- * Keeps an ended child's transcripts, then releases its lease; a save that
- * fails holds the lease, so the next read of the run's detail (or the
- * run's own keep) tries again. One save per child at a time.
- */
 function saveThenRelease(
   save: NonNullable<CloudRunChildReport['saveTranscripts']>,
   fence: WebCoreLeaseFence,
@@ -570,10 +433,6 @@ function saveThenRelease(
   childSaves.set(executionId, { runId: report.runId.toLowerCase(), work });
 }
 
-/**
- * Settles once every child transcript save in flight for the run `runId`
- * has; every run's, without one (tests).
- */
 export async function cloudRunChildSavesSettled(runId?: string): Promise<void> {
   const run = runId?.toLowerCase();
   await Promise.all(
@@ -583,7 +442,6 @@ export async function cloudRunChildSavesSettled(runId?: string): Promise<void> {
   );
 }
 
-/** The web core's child recorder: what it reports is recorded in order. */
 export const WEB_CORE_CLOUD_RUN_CHILDREN: CloudRunChildRecorder = {
   async kept(executionId) {
     try {
@@ -604,8 +462,6 @@ export const WEB_CORE_CLOUD_RUN_CHILDREN: CloudRunChildRecorder = {
     try {
       await recordChild(report);
     } catch (error) {
-      // The run's own records stand; the child's are recorded again from
-      // its next report.
       log.warn('cloud run child not recorded', {
         operationId: report.runId,
         error: error instanceof Error ? error.name : 'unknown',
@@ -614,11 +470,6 @@ export const WEB_CORE_CLOUD_RUN_CHILDREN: CloudRunChildRecorder = {
   },
 };
 
-/**
- * The child runs of a run, at any depth, whose lease is still held: what
- * the run keeps of them (their steps' transcripts) is kept through each
- * one's fence before the run's runner goes (CAN-6868).
- */
 export async function cloudRunChildrenHeld(
   operationId: string,
 ): Promise<
@@ -638,7 +489,6 @@ export async function cloudRunChildrenHeld(
   return held;
 }
 
-/** A step status as its child's operation status, as the parent recorded it. */
 function endedStatusOf(stepStatus: string | undefined): OperationStatus {
   switch (stepStatus) {
     case 'success':
@@ -650,10 +500,6 @@ function endedStatusOf(stepStatus: string | undefined): OperationStatus {
   }
 }
 
-/**
- * The status each child step of `operationId` last had, by child id, as
- * the run's (or a child's) newest recorded detail holds it.
- */
 async function childStepStatuses(
   operationId: string,
 ): Promise<ReadonlyMap<string, string>> {
@@ -667,7 +513,6 @@ async function childStepStatuses(
   return statuses;
 }
 
-/** Cancels a delegated child (part 3) its parent ended without. */
 export type CloudRunDelegatedChildCancel = (
   executionId: string,
   parentExecutionId: string,
@@ -683,15 +528,6 @@ async function cancelDelegatedChild(
   ).cancelDelegated({ operationId: executionId, parentExecutionId });
 }
 
-/**
- * Ends each child of a run that ended while the child hadn't (CAN-6868):
- * its runner stopped reporting it. A child its parent's recorded detail
- * shows ended ends as that step did; any other is cancelled with its run.
- * Its lease is released `executor-lost`, and a child whose delegation was
- * never recorded is ended without its fence. Grandchildren first. Throws
- * when any child could not be ended, so its caller tries again; a child
- * already ended, or whose lease was already released, counts as ended.
- */
 export async function endCloudRunChildren(
   operationId: string,
   now: Date = new Date(),
@@ -704,9 +540,6 @@ export async function endCloudRunChildren(
       ? new Map<string, string>()
       : await childStepStatuses(operationId);
   for (const child of children) {
-    // A child in a sandbox of its own ends through its own supervisor:
-    // with the request that started it, or, when its parent ended without
-    // withdrawing it (a lost runner, a cancel), by a cancel here.
     if (!inParentHost(child)) {
       if (!isTerminalOperationStatus(child.record.status))
         try {
@@ -724,7 +557,6 @@ export async function endCloudRunChildren(
     }
     try {
       if (isTerminalOperationStatus(child.record.status)) {
-        // Ended, but its detail was never kept: its lease goes with its run.
         const delegation = await getWebCoreDelegation(
           cloudRunDelegationId(executionId),
         );

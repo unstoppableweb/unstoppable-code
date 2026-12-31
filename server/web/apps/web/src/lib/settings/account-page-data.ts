@@ -42,14 +42,12 @@ import {
 
 type AccountBillingData = AccountBillingPageData['data'];
 
-/** The account Billing tab's membership-dependent reads. */
 export interface AccountBillingCoverage {
   orgs: AccountBillingOrg[];
   orgCovered: boolean;
   chrome: BillingChrome | null;
 }
 
-/** `/account` → the session identity the Account panel edits. */
 export function readAccountIdentityPageData(
   user: CurrentAccountUser,
 ): AccountAccountPageData['data'] {
@@ -61,7 +59,6 @@ export function readAccountIdentityPageData(
   };
 }
 
-/** `/account/profile` → the public profile manager's first screen. */
 export async function readAccountProfilePageData(
   user: CurrentAccountUser,
 ): Promise<AccountProfilePageData['data']> {
@@ -72,7 +69,6 @@ export async function readAccountProfilePageData(
   };
 }
 
-/** `/account/security`. The brand is the request's, resolved by the caller. */
 export async function readAccountSecurityPageData(
   viewer: SettingsViewer,
   brandDisplayName: string,
@@ -86,12 +82,6 @@ export async function readAccountSecurityPageData(
   };
 }
 
-/**
- * `/account/integrations`: the messaging apps (CAN-7606) and webhooks, and a
- * link to Git where GitHub for cloud work is offered. Each section is on
- * only where it is offered; the web page redirects to `/account` when none
- * is, and here that is `forbidden`.
- */
 export async function readAccountIntegrationsPageData(
   viewer: SettingsViewer,
 ): Promise<SettingsReadOutcome<AccountIntegrationsPageData['data']>> {
@@ -123,11 +113,6 @@ export async function readAccountIntegrationsPageData(
   });
 }
 
-/**
- * `/account/git`: GitHub for cloud work. Offered only where this deployment
- * offers Cloud Git; the web page redirects to `/account` otherwise, and here
- * that is `forbidden`.
- */
 export function readAccountGitPageData(
   viewer: SettingsViewer,
 ): SettingsReadOutcome<AccountGitPageData['data']> {
@@ -135,12 +120,6 @@ export function readAccountGitPageData(
   return settingsReadOk({ userId: viewer.user.externalId });
 }
 
-/**
- * The account Billing tab's membership-dependent reads: every organization
- * the viewer belongs to (which one the panel emphasizes is decided
- * client-side from the selected navigation context, never here, CAN-3465),
- * and the billing chrome.
- */
 export async function readAccountBillingCoverage(
   user: CurrentAccountUser,
 ): Promise<AccountBillingCoverage> {
@@ -150,10 +129,7 @@ export async function readAccountBillingCoverage(
     name: membership.name,
     canManageBilling: canEditOrg(membership.role),
   }));
-  // The same chrome the sidebar account menu shows.
   const resolved = await resolveBillingChrome(user);
-  // compat: shipped hosts validate the tier-era chrome keys; no plan or trial
-  // exists, so they carry their empty values.
   const chrome: BillingChrome | null =
     resolved === null
       ? null
@@ -168,15 +144,9 @@ export async function readAccountBillingCoverage(
           pendingCancellation: null,
           freeAccess: LEGACY_FREE_ACCESS,
         };
-  // compat: org coverage only chose a subscription plan tile, which no longer
-  // exists; shipped hosts still read the field.
   return { orgs, orgCovered: false, chrome };
 }
 
-/**
- * `/account/billing`. The web page redirects to `/account` while billing is
- * off for this viewer; here that is `forbidden`.
- */
 export async function readAccountBillingPageData(
   viewer: SettingsViewer,
 ): Promise<SettingsReadOutcome<AccountBillingData>> {
@@ -185,15 +155,10 @@ export async function readAccountBillingPageData(
   }
   return settingsReadOk({
     ...(await readAccountBillingCoverage(viewer.user)),
-    // compat: shipped hosts render AI Credits only when this is true.
     freeAccess: LEGACY_FREE_ACCESS,
   });
 }
 
-/**
- * One personal invoice. A malformed or unmatched id is `not_found` (the
- * invoice service validates the `YYYY-MM-DD` shape and returns `null`).
- */
 export async function readAccountInvoice(
   user: { id: number },
   invoiceId: string,
@@ -202,10 +167,6 @@ export async function readAccountInvoice(
   return invoice ? settingsReadOk({ invoice }) : SETTINGS_NOT_FOUND;
 }
 
-/**
- * `/account/billing/invoices/[invoiceId]`. The web page redirects back to
- * Billing while billing is off; here that is `forbidden`.
- */
 export async function readAccountInvoicePageData(
   viewer: SettingsViewer,
   invoiceId: string,

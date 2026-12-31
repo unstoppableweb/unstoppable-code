@@ -34,22 +34,18 @@ import {
   type CloudChatInteraction,
 } from '@/lib/cloud/agent-interaction-wire';
 
-/** How often a running chat re-reads what its agent waits on. */
 export const CLOUD_INTERACTION_POLL_MS = 5_000;
 
-/** Reads at a turn's end, until one succeeds, while a card remains. */
 export const CLOUD_INTERACTION_CLEANUP_ATTEMPTS = 3;
 
 export interface CloudInteractionsDockProps {
   readonly chatId: string;
   readonly store?: CloudInteractionStore;
-  /** Stops the chat's turn, as the composer's Stop does ("Deny and stop"). */
   readonly onStopTurn?: () => Promise<unknown>;
 }
 
 type CloudApproval = Extract<CloudChatInteraction, { kind: 'approval' }>;
 
-/** The composer editor beside the dock: the nearest one up the tree. */
 function composerNear(host: HTMLElement | null): HTMLElement | null {
   for (let node = host; node; node = node.parentElement) {
     const editor = node.querySelector<HTMLElement>('[data-chat-textarea]');
@@ -62,7 +58,6 @@ interface CloudApprovalDockProps {
   readonly chatId: string;
   readonly store: CloudInteractionStore;
   readonly state: CloudChatInteractionState;
-  /** Whether an approval is the oldest interaction, so it shows now. */
   readonly active: boolean;
   readonly onStopTurn?: () => Promise<unknown>;
   readonly onDisplayedChange: (
@@ -70,14 +65,6 @@ interface CloudApprovalDockProps {
   ) => void;
 }
 
-/**
- * The desktop approval dock and card for a cloud chat (CAN-5653): count and
- * navigation, announcements, and focus as on desktop. Rules cannot be
- * remembered yet (REG-3121), so the scoped options stay hidden. "Deny and
- * stop" on a harness approval is one answer: Core denies the call and ends
- * the turn as Stop does (REG-3132). A tool-loop agent would drop that, so it
- * denies first, then stops the turn as Stop does.
- */
 function CloudApprovalDock({
   chatId,
   store,
@@ -142,8 +129,6 @@ function CloudApprovalDock({
       typedRecently: typedRecently(doc),
     });
   }, []);
-  // Times keystrokes from mount, so a card that shows right after a send
-  // knows the person is already typing their follow-up.
   useEffect(() => {
     trackKeystrokes(hostRef.current?.ownerDocument ?? document);
   }, []);
@@ -151,20 +136,15 @@ function CloudApprovalDock({
     composerNear(hostRef.current)?.focus();
   }, []);
 
-  // A send that got no decision may only go again as it was. A failed one
-  // outranks a rejection, and holds the whole dock read-only: the dock does
-  // not say which card is shown, so no other decision is offered meanwhile.
   const problemOf = (kind: 'failed' | 'rejected') =>
     approvals.flatMap((approval) => {
       const send = state.sends[approval.id];
       return send?.state === kind ? [{ id: approval.id, send }] : [];
     })[0];
   const problem = problemOf('failed') ?? problemOf('rejected');
-  // A closed rejection stays hidden; a rejection of another decision shows.
   const [dismissedRejection, setDismissedRejection] = useState<string | null>(
     null,
   );
-  // Only a harness agent takes a reason with its denial.
   const explainable = approvals.every((approval) => approval.explainable);
   return (
     <div ref={hostRef}>
@@ -217,23 +197,13 @@ function CloudApprovalDock({
                 : 'Only people who can send messages in this chat can approve or deny.',
             }
           : problem?.send.state === 'failed'
-            ? // The store resends only the failed decision, so no other may be chosen.
-              { readOnlyHint: 'Try again above to send your decision.' }
+            ? { readOnlyHint: 'Try again above to send your decision.' }
             : {})}
       />
     </div>
   );
 }
 
-/**
- * The tool approval a cloud chat's agent waits on (CAN-4162), above the
- * composer; a question asks in the composer itself (CAN-5652). Oldest first,
- * one at a time. Core's stream reports each one opening and settling
- * (CAN-5654), so a running turn reads once when its stream attaches and polls
- * only while the stream is detached or reconnecting, or until a failed read
- * succeeds. It reads once more when the turn ends, which supersedes any read
- * still in flight.
- */
 export function CloudInteractionsDock({
   chatId,
   store = cloudInteractionStore,
@@ -254,12 +224,9 @@ export function CloudInteractionsDock({
     () => store.stale(chatId),
     () => false,
   );
-  // Only a running turn polls, so an idle chat's failed read is not retried.
   const pollStale = running && stale;
-  // Bumped by a store reset, which drops reads in flight: read again.
   const epoch = useSyncExternalStore(store.subscribe, store.epoch, store.epoch);
 
-  // The approval the dock shows, which the deferred notice speaks for.
   const [displayedId, setDisplayedId] = useState<string | null>(null);
   const onDisplayedChange = useCallback(
     (displayed: ToolApprovalDockDisplayed | null): void =>
@@ -267,15 +234,12 @@ export function CloudInteractionsDock({
     [],
   );
   const wasRunning = useRef(false);
-  // The chat that was stale, so switching chats never counts as recovery.
   const staleChat = useRef<string | null>(null);
   useEffect(() => {
     const recovered = staleChat.current === chatId && !pollStale;
     staleChat.current = pollStale ? chatId : null;
     const read = (): Promise<void> =>
       store.refresh(chatId).catch(() => undefined);
-    // Agents ask only inside a running turn, so an idle chat reads nothing
-    // unless it was never read, a turn just ended or a card is still showing.
     if (!running) {
       if (!attached) return undefined;
       const turnEnded = wasRunning.current;
@@ -285,8 +249,6 @@ export function CloudInteractionsDock({
         return undefined;
       let stopped = false;
       let retry: ReturnType<typeof setTimeout> | undefined;
-      // A failed cleanup read is retried a few times while a card remains, so
-      // a card from the ended turn cannot outlive a transient failure.
       const clean = async (attempt: number): Promise<void> => {
         const succeeded = await store.refresh(chatId).then(
           () => true,
@@ -310,12 +272,9 @@ export function CloudInteractionsDock({
       };
     }
     wasRunning.current = true;
-    // A read just succeeded or the stream reopened: the fallback has ended.
     if (recovered && attached) return undefined;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    // One read at a time: a read slower than the interval is never cut short.
-    // A live stream reports every change, so polling is only its fallback.
     const poll = async (first: boolean): Promise<void> => {
       if (first || document.visibilityState === 'visible') await read();
       if (!stopped && (!attached || pollStale))
@@ -329,21 +288,15 @@ export function CloudInteractionsDock({
   }, [store, chatId, running, attached, pollStale, epoch]);
 
   if (state === null) return null;
-  // Stop hides the chat's cards at once; Core settles them as cancelled.
   const current = state.interactions.find(
     (item) => !state.hidden.includes(item.id),
   );
-  // An approval shows in the dock, which may still show another card than
-  // `current`; a question shows in the composer as `current`.
   const shown =
     current?.kind === 'approval'
       ? state.interactions.find(
           (item) => item.id === displayedId && !state.hidden.includes(item.id),
         )
       : current;
-  // Mounted while empty, as on desktop, so it sees each arrival (focus and
-  // announcement) and the last answer (focus back to the composer). A
-  // question asks in the composer instead (useCloudComposerQuestion).
   return (
     <>
       <CloudApprovalDock
@@ -363,10 +316,6 @@ export function CloudInteractionsDock({
           This was already answered.
         </Notice>
       ) : null}
-      {/* Core deferred the shown card past its turn, so an answer resumes
-        the chat (REG-3134); only someone who can answer it is told. An
-        answer during the turn's wrap-up queues the resume, so the line
-        stays true; Deny and stop resumes nothing, as its label says. */}
       {shown?.deferredAt != null &&
       !running &&
       (shown.kind === 'approval'

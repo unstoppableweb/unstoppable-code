@@ -2,17 +2,6 @@ import {
   readAntigravityVerification,
   readSessionResumeFailure,
 } from '@canopy/protocol/session-recovery';
-/**
- * Live projection of raw desktop provider events (`chat:event` payloads) into
- * canonical whole Portal messages. Browser-safe: Electron main, the desktop
- * renderer, the portable CanopyClient adapter and hosted clients share it.
- *
- * The tool-family bucket stamped on `tool_use` parts is injected through
- * {@link RuntimeChatProjectionInput.toolFamilyFor}: the desktop passes its full
- * `getRemoteControlChatToolFamily` (through the `@canopy/desktop-shared` re-export,
- * so its output is unchanged), and a host without a resolver leaves
- * `toolFamily` unset.
- */
 import type { AgentArtifactReceiptV1 } from '@canopy/protocol/agent-artifacts';
 import {
   extractCanonicalAgentArtifacts,
@@ -43,6 +32,7 @@ import type {
 import {
   CANOPY_ACCOUNT_PROXY_SWITCH_EVENT_TYPE,
   CANOPY_CLAUDE_MODS_SKIPPED_EVENT_TYPE,
+  CANOPY_SESSION_RESTART_EVENT_TYPE,
   type PersistedChatMessage,
 } from '../types';
 import {
@@ -71,7 +61,6 @@ import {
 } from './persisted-chat-projection';
 import { persistedMessageToRemoteControlWireMessage } from './remote-control-wire-message';
 
-/** `toolFamily` for a `tool_use` part, or nothing when no resolver is set. */
 function toolFamilyField(
   toolFamilyFor: ToolFamilyResolver | undefined,
   toolName: string,
@@ -104,15 +93,8 @@ const NON_MESSAGE_RUNTIME_CHAT_EVENT_TYPES = new Set([
   GATEWAY_TURN_FAILED_EVENT_TYPE,
   CLAUDE_CONNECTOR_AVAILABILITY_EVENT,
   'canopy_ai_credits_routing',
-  // Historical one-way archive request retained for persisted transcript
-  // projection; new runtime events use canopy_set_auto_archive_requested.
   'canopy_archive_chat_requested',
-  // Cursor streams incremental patches against one assistant message, never
-  // a self-contained message; a stateless projection of one patch is a blank
-  // row. Hosts fold them through `createCursorAssistantPatchProjector`.
   'canopy_assistant_patch',
-  // Cursor reported usage is composer banner state, mirrored via the chat
-  // summary, not a transcript row.
   'canopy_cursor_usage',
   'canopy_opencode_usage',
   'canopy_turn_usage',
@@ -155,33 +137,12 @@ function toolResultText(content: unknown): string {
     .join('\n');
 }
 
-/**
- * SDK `TerminalReason` values that end a turn by intent rather than by failure.
- * The Claude SDK yields these on a `result` carrying `is_error: true`, so the
- * error flag alone cannot tell a real provider failure from a deliberate stop.
- *
- * `aborted_tools` is the one plan mode rides: `canUseTool` answers
- * `ExitPlanMode` with `behavior: 'deny', interrupt: true`
- * (`claude-session.ts`) so the plan routes into Canopy's own review UI.
- * `aborted_streaming` is the user pressing Stop.
- *
- * NOTE: keep in sync with the duplicates in `main/lib/chat-turn-audit.ts` and
- * the renderer's `stores/chat/turn-events.ts`. Those two already classified
- * both reasons as interrupts, which is why desktop showed the plan while the
- * portal — projecting through this module — claimed "Agent run failed"
- * (CAN-3019). They live in separate process bundles, so a shared import is not
- * appropriate here.
- */
 const USER_ABORT_TERMINAL_REASONS = ['aborted_streaming', 'aborted_tools'];
 
 function runtimeStatus(
   data: Record<string, unknown>,
 ): RemoteControlChatMessage['status'] {
   const type = readString(data, 'type');
-  // Check the abort reason BEFORE the error branch: a gracefully-yielded abort
-  // sets `is_error: true` and would otherwise read as a failure. Abort reasons
-  // only ever arrive on `result` events, so guard on the type — a future frame
-  // that happens to carry a matching string must not launder a real failure.
   const terminalReason = readString(data, 'terminal_reason');
   if (
     type === 'result' &&
@@ -216,11 +177,6 @@ function runtimeText(data: Record<string, unknown>): string {
     readString(data, 'result') ??
     readString(data, 'message');
   const message = data.message;
-  // Truthy fallthrough: an empty-string direct field falls through to the
-  // structured message/data content, matching the pre-strip semantics. The
-  // bare `error` code (an SDK enum member like `billing_error`) is the LAST
-  // resort: an errored frame that carries real text must show that text, not
-  // have it replaced by the code (CAN-2601).
   const raw =
     direct ||
     (isRecord(message)
@@ -228,20 +184,16 @@ function runtimeText(data: Record<string, unknown>): string {
       : textFromContent(data.content)) ||
     readString(data, 'error') ||
     '';
-  // Only sanitize model-authored assistant text; error and cancellation
-  // surfaces pass through so literal citation syntax in them stays visible.
   const visible =
     runtimeStatus(data) === 'complete' ? stripMemoryCitationTags(raw) : raw;
   return truncateText(visible, REMOTE_CONTROL_CHAT_TEXT_MAX_CHARS);
 }
 
-/** Structural admission port: no desktop-main dependency in the projector. */
 export interface RuntimeToolAdmission {
   readonly revision: number;
   readonly tools: readonly {
     readonly sourceToken: string;
     readonly occurrenceId: string;
-    /** Retained mappings keep their own admission frontier. */
     readonly revision?: number;
     readonly result?: {
       readonly rowId: string;
@@ -289,18 +241,10 @@ function stampRuntimeToolPart(
   };
 }
 
-/**
- * The `chat:event` field on which the desktop names the visuals a provider
- * event's tool results committed. Main adds it after the event's commit, when
- * the visual has its stored reference; the provider's own event never has one.
- */
 export const CANOPY_TOOL_VISUALS_FIELD = 'canopy_tool_visuals';
 
-/** One committed visual, keyed like {@link RuntimeToolAdmission} mappings. */
 export interface RuntimeToolVisual {
-  /** The tool result's position in the provider event. */
   readonly sourceToken: string;
-  /** The committed row that owns the visual: the read's `messageId`. */
   readonly messageId: string;
   readonly visual: RemoteControlChatVisualReference;
 }
@@ -323,10 +267,6 @@ function runtimeToolVisual(
   return undefined;
 }
 
-/**
- * Give a live tool result the visual its commit stored, owned by the committed
- * row, as the history read gives it, so the open chat shows it in the turn.
- */
 function withRuntimeToolVisual(
   part: RemoteControlChatPart,
   data: Record<string, unknown>,
@@ -335,6 +275,23 @@ function withRuntimeToolVisual(
   if (part.kind !== 'tool_result' || !isRecord(part.data)) return part;
   const committed = runtimeToolVisual(data, token);
   return committed ? { ...part, data: { ...part.data, ...committed } } : part;
+}
+
+function withPatchedToolVisuals(
+  message: PersistedChatMessage,
+  data: Record<string, unknown>,
+): PersistedChatMessage {
+  if (!Array.isArray(data[CANOPY_TOOL_VISUALS_FIELD])) return message;
+  return {
+    ...message,
+    blocks: message.blocks.map((block, index) => {
+      if (block.type !== 'tool_result') return block;
+      const committed = runtimeToolVisual(data, String(index));
+      return committed?.messageId === message.id
+        ? { ...block, visualRef: committed.visual }
+        : block;
+    }),
+  };
 }
 
 function runtimeParts(
@@ -355,8 +312,6 @@ function runtimeParts(
     const block: unknown = content[index];
     if (!isRecord(block)) continue;
     if (block.type === 'thinking') {
-      // Thinking is model output; tool inputs/results below pass through
-      // unsanitized so literal citation syntax in tool data stays intact.
       parts.push({
         kind: 'thinking',
         data: {
@@ -371,8 +326,6 @@ function runtimeParts(
       continue;
     }
     if (block.type === 'tool_use') {
-      // Provider inputs are parsed JSON objects; serialize them whole so the
-      // bound below can keep short fields (a title or path) valid.
       const input =
         typeof block.input === 'string'
           ? block.input
@@ -391,8 +344,6 @@ function runtimeParts(
             data: {
               toolUseId: readString(block, 'id') ?? '',
               toolName,
-              // Masked before the bound, so a cut never leaves part of a
-              // credential unrecognised (CAN-9834).
               input: truncateToolInput(
                 redactToolCallInput(input),
                 REMOTE_CONTROL_CHAT_PART_TEXT_MAX_CHARS,
@@ -466,8 +417,6 @@ function runtimeCodexMessage(input: {
   if (eventType === 'error' || eventType === 'turn.failed') {
     const text =
       readString(event, 'message') ?? readString(event.error, 'message') ?? '';
-    // Main restores the trusted broker body after Codex strips it. Native
-    // provider failures retain their existing path; never publish raw URLs.
     const refusal = parseCanopyProxyError(text);
     if (!refusal) return null;
     const executionId =
@@ -505,8 +454,6 @@ function runtimeCodexMessage(input: {
 
   const now = Date.now();
   if (itemType === 'dynamic_tool_call' || itemType === 'mcp_tool_call') {
-    // Share identities and result normalization with durable Codex history so
-    // hydration replaces the live row instead of introducing another call.
     const toolUseId = `codex-${itemId}`;
     const status = readString(item, 'status') ?? '';
     const dynamic = itemType === 'dynamic_tool_call';
@@ -573,8 +520,6 @@ function runtimeCodexMessage(input: {
     };
   }
 
-  // Codex sends agent text and reasoning only when complete, or as an update
-  // that places a steer's cut-off text ahead of the steer (CAN-10285).
   if (
     eventType !== 'item.completed' &&
     !(
@@ -632,8 +577,6 @@ function runtimeCodexMessage(input: {
       typeof item.exit_code === 'number' ? item.exit_code : undefined;
     const output = readString(item, 'aggregated_output') ?? '';
     const toolName = 'command';
-    // Durable Codex history names the call the same way, so a live row and
-    // its hydrated copy share one call identity.
     const toolUseId = `codex-${itemId}`;
     return {
       messageId: toolUseId,
@@ -684,11 +627,6 @@ function runtimeCodexMessage(input: {
   return null;
 }
 
-/**
- * Project a raw desktop provider event into the canonical whole-message shape.
- * This browser-safe implementation is shared by Electron main and renderer so
- * the shared chat store never grows a second delta accumulator.
- */
 export interface RuntimeChatProjectionInput {
   scope: 'worktree' | 'standalone' | 'app_advisor';
   workspaceLocalId?: string;
@@ -697,7 +635,6 @@ export interface RuntimeChatProjectionInput {
   data: unknown;
   fallbackMessageId?: string;
   admission?: RuntimeToolAdmission;
-  /** Stamps `toolFamily` on `tool_use` parts; absent leaves it unset. */
   toolFamilyFor?: ToolFamilyResolver;
 }
 
@@ -706,18 +643,9 @@ export function runtimeChatEventToRemoteControlMessage(
 ): RemoteControlChatMessage | null {
   if (!isRecord(input.data)) return null;
   const admission = input.scope === 'worktree' ? input.admission : undefined;
-  // Usage/rate-limit frames are banner state, not transcript messages: the
-  // desktop never renders them as rows (transcript-parser routes them to the
-  // composer usage-limit banner), and the portal mirrors that banner via
-  // `RemoteControlChatSummaryEntity.usageLimit`. Projecting them here produced a
-  // literal `rate_limit` bubble plus a failed 429 bubble (CAN-2601), and a
-  // failed bubble with OpenAI's upsell text for Codex (CAN-4564).
   if (isProviderUsageLimitFrame(input.data)) return null;
   const type = readString(input.data, 'type');
   const displayErrorCode = input.data.canopy_display_error_code;
-  // The canonical reducer attaches the terminal to the assistant's notice,
-  // or authors a notice if the SDK emitted only a result. Do not add a second
-  // live row for the same rejection ahead of that durable projection.
   if (type === 'result' && isClaudeAiCreditsFallbackErrorCode(displayErrorCode))
     return null;
   if (
@@ -738,8 +666,11 @@ export function runtimeChatEventToRemoteControlMessage(
   if (type === CANOPY_ACCOUNT_PROXY_SWITCH_EVENT_TYPE) {
     return runtimeAccountProxySwitchMessage({ ...input, data: input.data });
   }
-  if (type === CANOPY_CLAUDE_MODS_SKIPPED_EVENT_TYPE) {
-    return runtimeClaudeModsSkippedMessage({ ...input, data: input.data });
+  if (
+    type === CANOPY_CLAUDE_MODS_SKIPPED_EVENT_TYPE ||
+    type === CANOPY_SESSION_RESTART_EVENT_TYPE
+  ) {
+    return runtimeKeyedNoticeMessage({ ...input, data: input.data }, type);
   }
   if (type === 'codex') {
     const projected = runtimeCodexMessage({
@@ -767,9 +698,6 @@ export function runtimeChatEventToRemoteControlMessage(
       }),
     };
   }
-  // The desktop chat IPC channel also carries known host control records that
-  // are not transcript messages. Filter those concrete controls without
-  // imposing a policy on future provider message types.
   if (type && NON_MESSAGE_RUNTIME_CHAT_EVENT_TYPES.has(type)) {
     return null;
   }
@@ -794,8 +722,6 @@ export function runtimeChatEventToRemoteControlMessage(
   const messageId =
     runtimeMessageId(input.data, parts, input.fallbackMessageId) ??
     `${input.chatId}:${type ?? 'event'}`;
-  // A Codex turn refused for the account's model carries its recovery
-  // notice on the terminal result (CAN-4716); the raw text rides in the part.
   const modelAccessFailure =
     type === 'result'
       ? readCodexAccountModelAccessFailure(
@@ -886,11 +812,6 @@ export function runtimeChatEventToRemoteControlMessage(
   return projected;
 }
 
-/**
- * The account proxy moved the chat to another account. Every provider's
- * reducer persists the event the same way, so the live row is that persisted
- * row, projected as the owner's Portal shows it after a reload.
- */
 function runtimeAccountProxySwitchMessage(input: {
   scope: 'worktree' | 'standalone' | 'app_advisor';
   workspaceLocalId?: string;
@@ -917,15 +838,17 @@ function runtimeAccountProxySwitchMessage(input: {
   );
 }
 
-/** Project the launch notice through the same reducer used by durable history. */
-function runtimeClaudeModsSkippedMessage(input: {
-  scope: 'worktree' | 'standalone' | 'app_advisor';
-  workspaceLocalId?: string;
-  worktreeLocalId?: string;
-  chatId: string;
-  data: Record<string, unknown>;
-  toolFamilyFor?: ToolFamilyResolver;
-}): RemoteControlChatMessage | null {
+function runtimeKeyedNoticeMessage(
+  input: {
+    scope: 'worktree' | 'standalone' | 'app_advisor';
+    workspaceLocalId?: string;
+    worktreeLocalId?: string;
+    chatId: string;
+    data: Record<string, unknown>;
+    toolFamilyFor?: ToolFamilyResolver;
+  },
+  eventType: string,
+): RemoteControlChatMessage | null {
   const now = Date.now();
   const sourceEventId = readString(input.data, 'sourceEventId');
   const [message] = applyClaudeTranscriptEvent(
@@ -934,7 +857,7 @@ function runtimeClaudeModsSkippedMessage(input: {
     {
       now,
       createMessageId: (): string =>
-        `${input.chatId}:${sourceEventId ?? `claude-mods-skipped:${now}`}`,
+        `${input.chatId}:${sourceEventId ?? `${eventType}:${now}`}`,
       childToolLiveness: { kind: 'unknown' },
     },
   ).messages;
@@ -945,7 +868,6 @@ function runtimeClaudeModsSkippedMessage(input: {
   );
 }
 
-/** True for the incremental assistant patch frames the Cursor harness emits. */
 export function isCursorAssistantPatchEvent(
   data: unknown,
 ): data is Record<string, unknown> {
@@ -960,35 +882,14 @@ export function isCursorAssistantPatchEvent(
 }
 
 export interface CursorAssistantPatchProjector {
-  /**
-   * Fold one live event. Returns the complete projected message after a
-   * Cursor patch applies, or `null` for any other event and for a patch the
-   * folded state cannot accept (which is dropped, never shown blank).
-   */
   apply(data: unknown): RemoteControlChatMessage | null;
 }
 
-/**
- * Stateful live projection for Cursor turns (Remote Control).
- *
- * Claude and Codex emit self-contained frames, so
- * {@link runtimeChatEventToRemoteControlMessage} can project each one on its own.
- * Cursor's `CursorEventProjection` instead streams `canopy_assistant_patch`
- * frames — `{ index, block }` and `{ index, appendText }` edits against one
- * assistant (or host-notice `system`) message — exactly the shape the state
- * service folds into the persisted transcript with `applyAssistantPatches`.
- * One projector per dispatched turn replays that same fold in memory and
- * re-projects the whole message each revision, so the browser sees the text
- * grow under the patch's own `messageId` (the persisted id) instead of a
- * blank fallback-keyed row. `updatedAtMs` is strictly monotonic per message
- * so consumers that key wire updates on it treat every revision as new.
- */
 export function createCursorAssistantPatchProjector(input: {
   scope: 'worktree' | 'standalone' | 'app_advisor';
   workspaceLocalId?: string;
   worktreeLocalId?: string;
   chatId: string;
-  /** Stamps `toolFamily` on `tool_use` parts; absent leaves it unset. */
   toolFamilyFor?: ToolFamilyResolver;
 }): CursorAssistantPatchProjector {
   const folded = new Map<string, PersistedChatMessage>();
@@ -998,8 +899,9 @@ export function createCursorAssistantPatchProjector(input: {
       if (!isCursorAssistantPatchEvent(data)) return null;
       const messageId = readString(data, 'messageId');
       if (!messageId) return null;
-      const message = applyAssistantPatches(folded.get(messageId), data);
-      if (!message) return null;
+      const patched = applyAssistantPatches(folded.get(messageId), data);
+      if (!patched) return null;
+      const message = withPatchedToolVisuals(patched, data);
       folded.set(messageId, message);
       const updatedAtMs = Math.max(
         Date.now(),

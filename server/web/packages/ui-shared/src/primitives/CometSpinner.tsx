@@ -5,26 +5,14 @@ import type { CSSProperties, JSX } from 'react';
 import { spinnerClassName, type SpinnerTone } from './spinner-tone';
 
 interface CometSpinnerProps {
-  /** Placement only: margin, alignment, and flex participation. */
   className?: string;
-  /** Ink of the ring. Defaults to the surrounding text color. */
   tone?: SpinnerTone;
-  /** Reads beneath an adjacent label, such as inside an action button. */
   quiet?: boolean;
-  /** Width and height in px. Defaults to 12, the sidebar status slot. */
   sizePx?: number;
-  /** Accessible name. Omit for a decorative spinner (hidden from AT). */
   ariaLabel?: string;
   dataTestId?: string;
 }
 
-/**
- * Pure display "comet" spinner: a ring whose ink fades in toward a round head,
- * turning once every 1.2s on `--animate-comet-spin`. The ring geometry and
- * its MIT notice (adapted from loading-dev's `Comet`) live with the
- * `.canopy-comet-*` rules in `canopy-tokens.css`. Reduced motion holds the
- * ring still.
- */
 export function CometSpinner({
   className = '',
   tone = 'inherit',

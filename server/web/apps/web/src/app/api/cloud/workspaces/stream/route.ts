@@ -5,17 +5,9 @@ import { parseCursor, streamRealtime } from '@/lib/realtime/sse-core';
 import { RealtimeSubscriberLimitError } from '@/lib/realtime/subscriber-registry';
 import { getCurrentSessionUser, jsonError } from '@/lib/session-user';
 
-// SSE must never be statically optimized or buffered by the framework.
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
 
-/**
- * The session user's `cloud.workspace` signals: a chat now exists in one of
- * their cloud workspaces, whoever created it. It also carries their
- * `cloud.attention` signals: a cloud chat waits on their answer (CAN-5656). Scoped to the user the way
- * `GET /api/cloud/workspaces` lists workspaces, so nobody
- * learns of another user's chats; the gateway reads only that user's bucket.
- */
 export const GET = cloudRoute(
   'workspaces/stream',
   async (request: Request): Promise<Response> => {

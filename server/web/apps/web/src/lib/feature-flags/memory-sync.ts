@@ -16,12 +16,6 @@ import { SERVER_ONLY_FEATURE_FLAGS } from './server-only';
 
 const ROLLOUT_FLAG = SERVER_ONLY_FEATURE_FLAGS.memorySyncEnabled;
 
-/**
- * The cloud memory sync rollout for a desktop caller: whether `/account`
- * mints `memory-sync-v1` and `project-identity-v1`, the memory sync and
- * project identity routes accept the account, and its Personal
- * registrations merge duplicates.
- */
 export async function isMemorySyncEnabledForApiUser(
   user: CurrentCanopyApiUser,
 ): Promise<boolean> {
@@ -31,10 +25,6 @@ export async function isMemorySyncEnabledForApiUser(
   );
 }
 
-/**
- * The same rollout for a signed-in browser user: whether the web Memory page
- * and its `/api/account/memory-sync` routes serve the account (CAN-5193).
- */
 export async function isMemorySyncEnabledForBrowserUser(
   user: BrowserFeatureFlagUser,
 ): Promise<boolean> {
@@ -44,13 +34,6 @@ export async function isMemorySyncEnabledForBrowserUser(
   );
 }
 
-/**
- * The same rollout for a memory scope's owner, read by the memory worker
- * with no request: the context the API builds for the same account, from
- * the owner's stored row and visible memberships (the API context leaves the
- * Personal organization out either way). False for a missing, inactive or
- * guest owner.
- */
 export async function isMemorySyncEnabledForUserId(
   userId: number,
 ): Promise<boolean> {
@@ -95,7 +78,6 @@ export async function isMemorySyncEnabledForUserId(
   );
 }
 
-/** Mints both capabilities the rollout gates, or withholds both. */
 export function applyMemorySyncCapabilities(
   capabilities: readonly string[],
   enabled: boolean,

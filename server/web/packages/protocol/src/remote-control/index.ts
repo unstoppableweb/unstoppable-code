@@ -11,3 +11,4 @@ export * from './chat-bot-identity';
 export { DEVICE_KINDS as CONTROLLER_KINDS } from '../device-relay';
 export type { DeviceKind as ControllerKind } from '../device-relay';
 export * from './live-share-channels';
+export { stableStringify } from '../lib/stable-stringify';

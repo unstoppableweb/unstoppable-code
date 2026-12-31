@@ -15,16 +15,13 @@ type ContainerForAccess = NonNullable<
   Awaited<ReturnType<typeof findContainerForAccess>>
 >;
 
-/** The grant-shaped fields the recipient evaluator reads. */
 interface RecipientGrantShape {
-  audience?: 'ORGANIZATION' | 'DIRECT';
+  audience?: 'ORGANIZATION' | 'DIRECT' | 'TEAM';
   capabilities: readonly ('VIEW' | 'PROMPT')[];
 }
 
 function findContainerForAccess(containerExternalId: string) {
   return prisma.sharedContainer.findFirst({
-    // Live shares (CAN-10166) have their own operations; the shared-container
-    // routes never reach them.
     where: {
       externalId: containerExternalId,
       containerType: { notIn: [...LIVE_SHARE_CONTAINER_TYPES] },
@@ -74,11 +71,6 @@ async function requireOrganizationAccess(
   );
 }
 
-/**
- * Container-level half of access resolution: the id, the row, the
- * organization hint, CLOUD_CHAT eligibility, and the owner branch. A non-owner
- * caller gets `ownerAccess: null` and must still pass `authorizeRecipientGrant`.
- */
 async function loadContainerForAccess(
   user: Pick<CurrentCanopyApiUser, 'id'>,
   containerExternalId: string,
@@ -95,9 +87,6 @@ async function loadContainerForAccess(
   const organizationExternalId =
     container.ownerMembership?.organization?.externalId ??
     (typeof organizationHint === 'string' ? organizationHint : undefined);
-  // A present hint must match the container row. A personal container has no
-  // organization, so any hint is a mismatch; echoing it back would let the
-  // response claim an owning organization the container does not have.
   if (
     organizationHint !== undefined &&
     (container.organizationId === null ||
@@ -160,18 +149,17 @@ async function loadContainerForAccess(
   };
 }
 
-/**
- * Grant-shaped half of access resolution: VIEW capability, an active
- * registered principal, and the membership, external-sharing, and
- * sharing-policy checks the grant's audience requires.
- */
 async function authorizeRecipientGrant(
   user: Pick<CurrentCanopyApiUser, 'id'>,
   container: ContainerForAccess,
   organizationExternalId: string | undefined,
   grant: RecipientGrantShape | null,
 ) {
-  if (!grant || !grant.capabilities.includes('VIEW')) {
+  if (
+    !grant ||
+    grant.audience === 'TEAM' ||
+    !grant.capabilities.includes('VIEW')
+  ) {
     throw new SharedResourceAuthError(404, 'Shared container not found');
   }
   const authorized =
@@ -232,8 +220,7 @@ export async function resolveContainerAccess(
             },
           },
         })
-      : // Worktree authorization keeps its unique-key lookup unchanged.
-        await prisma.sharedContainerGrant.findUnique({
+      : await prisma.sharedContainerGrant.findUnique({
           where: {
             containerId_recipientUserId: {
               containerId: container.id,
@@ -274,7 +261,6 @@ export async function isContainerStillAuthorized(
 
 const AUTH_TTL_MS = 20_000;
 
-/** Per-connection affirmative-only auth memo, shorter than the 25s keepalive. */
 export function createContainerAccessRevalidator(
   userId: number,
   organizationExternalId: string | undefined,
@@ -296,21 +282,6 @@ export function createContainerAccessRevalidator(
   };
 }
 
-/**
- * Per-connection auth memo for the account-wide shared-with-me signal stream.
- *
- * The originating bearer identity is the whole authorization surface here:
- * `ownerPredicate` in `sse-core.ts` restricts every read to rows whose
- * `owner_user_id` is this user, and a shared-container row enters that bucket
- * only because a grant names the user. Do not apply CLOUD_CHAT eligibility or
- * require an existing grant here: a user with zero grants is exactly who must
- * keep this stream open so their first invitation can arrive. The pull
- * triggered by this signal enforces container-specific eligibility,
- * organization membership, and billing.
- *
- * A chat owner's event stream uses it too: only their own session can end it
- * (CAN-7895).
- */
 export function createSharedWithMeAccessRevalidator(
   userId: number,
   reauthenticate: () => Promise<Pick<CurrentCanopyApiUser, 'id'> | null>,

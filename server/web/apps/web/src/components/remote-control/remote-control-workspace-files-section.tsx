@@ -80,8 +80,6 @@ function WorkspaceFilesBody({
   onOpenPreview,
   onCountChange,
 }: RemoteControlWorkspaceFilesSectionProps): JSX.Element {
-  // The list, uploads and removals go over the web core when it is connected
-  // (CAN-6108, CAN-6924).
   const webCore = useContext(WebCoreCloudChatsContext)?.connection ?? null;
   const [rows, setRows] = useState<readonly CloudWorkspaceFile[]>([]);
   const [phase, setPhase] = useState<'loading' | 'ready' | 'error'>('loading');
@@ -253,7 +251,6 @@ function WorkspaceFilesBody({
   );
 }
 
-/** Workspace-only rail also exists before the first chat is created. */
 export function RemoteControlWorkspaceFilesPanel({
   workspaceLocalId,
   chatSummaries,

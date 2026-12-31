@@ -62,9 +62,9 @@ const usageLimitsGetSpec: HostToolSpec<
   },
   idempotency: 'inherent',
   parityTestReference: {
-    status: 'wired',
-    path: 'apps/web/src/lib/mcp-server/__tests__/tasks-tools-golden.test.ts',
-    testCase: 'registers usage_limits_get as a connected read-only Tasks tool',
+    status: 'pending',
+    path: null,
+    testCase: null,
   },
   shippingPreconditions: [],
   shippingSlice: 'S7',

@@ -4,17 +4,6 @@ import { prisma } from '@/lib/prisma';
 
 const log = loggerFor('cloud-former-member-archive');
 
-/**
- * Archive the cloud projects an organization owns in a former member's cloud
- * account (REG-3091), as desktop archives a removed member's private
- * projects. Each goes through the Archive the user would run: every live
- * repository worktree first (a READY one's archive job saves its changes,
- * runs teardown and stops its sandbox; an unfinished setup is cancelled),
- * then the project. A sleeping sandbox is never woken (that is billable), and
- * no choice an archive job stops for is made on the user's behalf; such a
- * worktree, and so its project, stays as it is, unlisted (the listings hide a
- * former member's projects). Every refusal is logged and the rest continue.
- */
 export async function archiveFormerMemberCloudProjects(
   userId: number,
   organizationId: number,
@@ -35,7 +24,6 @@ export async function archiveFormerMemberCloudProjects(
     },
   });
   if (workspaces.length === 0) return;
-  // Loaded here: both reach the team service this is scheduled from.
   const [
     { archiveCloudWorktree, setCloudWorktreeLifecycle },
     { archiveWorkspace },
@@ -50,7 +38,6 @@ export async function archiveFormerMemberCloudProjects(
         try {
           switch (worktree.state) {
             case 'READY':
-              // No one asked for it: it wakes nothing to save (CAN-6981).
               await archiveCloudWorktree(userId, worktree.externalId, {
                 expectedRevision,
                 system: true,
@@ -82,7 +69,7 @@ export async function archiveFormerMemberCloudProjects(
       }),
     );
     try {
-      await archiveWorkspace(userId, workspace.externalId);
+      await archiveWorkspace(userId, workspace.externalId, { system: true });
     } catch (error) {
       log.warn('Could not archive a former member cloud project', {
         workspaceExternalId: workspace.externalId,
@@ -92,11 +79,6 @@ export async function archiveFormerMemberCloudProjects(
   }
 }
 
-/**
- * Run {@link archiveFormerMemberCloudProjects} once the response is sent:
- * call it after the membership removal committed. Never affects the removal:
- * every failure, including failing to schedule, is logged and dropped.
- */
 export function scheduleFormerMemberCloudProjectArchive(
   userId: number,
   organizationId: number,

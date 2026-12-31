@@ -1,7 +1,6 @@
 import type { CurrentAccountUser } from '@/lib/account/auth-gate-service';
 import { fakeStore } from './fake-store';
 
-/** The golden's session user for a seeded account, as the session loader builds it. */
 export function accountUser(id: number): CurrentAccountUser | null {
   const user = fakeStore.t.user.find((u) => u.id === id);
   if (!user) return null;

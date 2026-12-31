@@ -1,25 +1,5 @@
 'use client';
 
-/**
- * 'file-explorer' — the web File Explorer panel: a standalone, worktree-
- * singleton file tree, mirroring the desktop panel that took Files out of the
- * activity rail.
- *
- * Web scope is deliberately narrower than the desktop's recursive
- * `FilesTreeTab`: the shared FLAT {@link FilesTab} (root switcher, breadcrumb,
- * one directory's listing), with filename search and file actions.
- *
- * The transport state machine is {@link useRemoteControlFileTree}, shared with the
- * activity rail's Files tab. This host gates that machine on LIVE visibility.
- * The grid mounts every tab of a group and merely flags which one is shown, so
- * a File Explorer parked in an inactive tab stays mounted: left unconditionally
- * `enabled` it would keep issuing `portal.file.directory` for a pane nobody is
- * looking at, and the hook answers a sleeping sandbox with an automatic
- * `wake: true` retry — waking, and billing, a dormant sandbox the user never
- * opened. Gating on visibility also keeps the single-host rule intact: a grid
- * Activity pane hides its rail tabs, so at most one visible host drives
- * `portal.file.directory` per layout.
- */
 import {
   useCallback,
   useLayoutEffect,
@@ -59,23 +39,10 @@ export interface RemoteControlFileExplorerPanelProps {
     toRelativePath: string,
     moved: ReadonlySet<string>,
   ) => void;
-  /**
-   * Whether this panel is the SHOWN tab of a visible, expanded group — the
-   * grid's `isVisible`, passed straight through as the file-tree host's
-   * `enabled`.
-   *
-   * Deliberately LIVE, not a sticky latch like the registry's `LazyChatPane`:
-   * hiding the panel must STOP its directory requests, not merely defer the
-   * first one. Deliberately `isVisible` and not `isActive`: `isActive` is true
-   * only for the active tab of the layout's ACTIVE group, so a split layout
-   * showing the file tree beside the chat the user is typing in would wrongly
-   * go quiet.
-   */
   readonly isVisible: boolean;
-  /** Snapshot hydration still in flight; the listing shows a placeholder. */
   readonly hydrating?: boolean;
-  /** The worktree's selected chat; narrows `deliverables/` to its folder. */
   readonly selectedChatId?: string;
+  readonly touchTarget?: boolean;
 }
 
 export function RemoteControlFileExplorerPanel({
@@ -88,17 +55,13 @@ export function RemoteControlFileExplorerPanel({
   isVisible: panelVisible,
   hydrating = false,
   selectedChatId,
+  touchTarget = false,
 }: RemoteControlFileExplorerPanelProps): JSX.Element {
-  // Covered by a center overlay counts as hidden, as on desktop: the tree
-  // stops reading and the worktree's Explorer stops counting as shown
-  // (CAN-10273).
   const hostVisible = usePanelHostState().visible !== false;
   const isVisible = panelVisible && hostVisible;
   const client = useCanopyClient();
   const brand = useBrandOptional();
   const fileViewerStore = useFileViewerStoreApi();
-  // A renamed file or folder takes its open files along, unsaved edits and
-  // all; the host then points their views and tabs there (CAN-6507).
   const followRename = (
     from: RemoteControlFileReadPayload,
     toRelativePath: string,
@@ -156,7 +119,6 @@ export function RemoteControlFileExplorerPanel({
   ]);
   const onMentionInChat = useCallback(
     (relativePath: string): void => {
-      // A repository root's path sits under its mount (CAN-6093 A2).
       const workspacePath = cloudSandboxWorkspacePath(
         fileTree.fileRootLocalId ?? '',
         relativePath,
@@ -273,13 +235,11 @@ export function RemoteControlFileExplorerPanel({
             : undefined
         }
         entries={entries ?? []}
-        // Same rule the activity rail applies: recovery content replaces the
-        // loading placeholder, otherwise a listing we have not received yet
-        // is still in flight.
         loading={
           emptyState === undefined &&
           statusBar === undefined &&
           (hydrating ||
+            fileTree.rootsLoading ||
             (fileTree.cacheKey !== undefined && entries === undefined))
         }
         onOpenDirectory={
@@ -308,6 +268,7 @@ export function RemoteControlFileExplorerPanel({
         dataTestId="files-tree-tab"
         rowDataTestId="files-tree-row"
         folderRowDataTestId="files-tree-folder"
+        touchTarget={touchTarget}
       />
     </div>
   );

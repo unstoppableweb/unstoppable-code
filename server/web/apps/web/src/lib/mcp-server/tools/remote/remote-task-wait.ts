@@ -52,7 +52,6 @@ export async function runConnectedTaskWait(
           : taskActivityIsIdle(value.task),
       deadlineMessage: 'Task status could not be loaded before the deadline.',
       ...(runtime === undefined ? {} : { runtime }),
-      // The session's stale signal marks every chat's turn start and end.
       subscribe: () => subscribeDirectTaskChanges(remote, []),
     });
     if (!waited.ok) return waited;

@@ -1,15 +1,3 @@
-// ---------------------------------------------------------------------------
-// Cloud workspace change signals for the `/chat` projection.
-//
-// The owner's `cloud.workspace` realtime stream reports each chat created in
-// one of their cloud workspaces, whoever created it (another tab or device,
-// the API, or an agent action). A page holds one subscription; it reloads
-// its projection, once per burst, only for chats it does not already hold,
-// so the page's own creates, which it has patched in, never cost a rebuild.
-// The same stream carries `cloud.attention`: a question or approval in one of
-// their chats starting or ending (CAN-5656).
-// ---------------------------------------------------------------------------
-
 import {
   CoreCoworkRequestError,
   type CoreCoworkInvoker,
@@ -32,13 +20,8 @@ import {
 } from '@/lib/realtime/resilient-event-stream';
 import { isUuid } from '@/lib/uuid';
 
-/** The subset of `EventSource` the subscription uses; tests inject a stand-in. */
 export type CloudWorkspaceEventSourceLike = StreamEventSourceLike;
 
-/**
- * Asks the stream route for its status without keeping the stream: the HTTP
- * status, or `null` when no answer arrived.
- */
 type CloudWorkspaceStreamProbe = (url: string) => Promise<number | null>;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -115,27 +98,13 @@ function parseAttention(
   };
 }
 
-/**
- * Subscribe to the session user's `cloud.workspace` stream, from `after` (the
- * position the page's projection was listed at) when it is known, so the
- * events since then are replayed first.
- *
- * The stream reopens from the last event it received after any interruption,
- * including an answer the browser gives up on, such as a load balancer's 503
- * during a pod restart (see `openResilientEventStream`). No session, no
- * access, or streams turned off (401, 403, 404) end it. A stream reopened
- * with no position to replay from cannot say what it missed, so it calls
- * `onResync` once it is open. Returns the unsubscribe.
- */
 export function subscribeCloudWorkspaceChanges(options: {
   readonly after?: number;
   readonly onChatCreated: (chatExternalId: string) => void;
-  /** A question or approval in one of the user's chats started or ended. */
   readonly onAttention?: (signal: CloudAttentionRealtimeSignal) => void;
   readonly onResync?: () => void;
   readonly eventSourceFactory?: (url: string) => CloudWorkspaceEventSourceLike;
   readonly probe?: CloudWorkspaceStreamProbe;
-  /** Jitter source in [0, 1]; each pause is between half and all of its step. */
   readonly random?: () => number;
 }): () => void {
   let position = options.after;
@@ -183,24 +152,14 @@ export function subscribeCloudWorkspaceChanges(options: {
   return (): void => stream.close();
 }
 
-/** The slice of the web core connection the subscription reads. */
 export interface CloudWorkspaceWebCore {
   getSnapshot(): { readonly state: string; readonly generation: number };
   subscribe(listener: () => void): () => void;
   readonly invoker: Pick<CoreCoworkInvoker, 'openStream'>;
 }
 
-/** A pause between reopens on the same connection, so an ending stream never spins. */
 const WEB_CORE_REOPEN_MS = 1_000;
 
-/**
- * The same signals over the web core connection (CAN-6113), behind the
- * web-core flag: `core.events.subscribe` for the `core.workspace` and
- * `core.chat.attention` families, account-wide. Its cursor is the realtime
- * row id, so `after` resumes exactly as on the stream route. Each new
- * connection reopens from the last item; one that cannot say what it missed
- * (no position, or `snapshotRequired`) calls `onResync` once it is open.
- */
 export function subscribeCloudWorkspaceChangesOverWebCore(options: {
   readonly connection: CloudWorkspaceWebCore;
   readonly after?: number;
@@ -215,7 +174,6 @@ export function subscribeCloudWorkspaceChangesOverWebCore(options: {
       ? null
       : { daemonEpoch: ACCOUNT_EVENTS_CURSOR_EPOCH, sequence: options.after };
   let opened = false;
-  /** The core could not replay from `cursor`: reopen from now and resync. */
   let lost = false;
   const loseIfSnapshotRequired = (code: unknown): void => {
     if (code !== 'core.events.snapshotRequired') return;
@@ -288,17 +246,13 @@ export function subscribeCloudWorkspaceChangesOverWebCore(options: {
         dispatch(frame.item);
       }
     } catch (error) {
-      // The core refuses a cursor it cannot replay from when opening.
       if (error instanceof CoreCoworkRequestError)
         loseIfSnapshotRequired(error.payload.code);
-      // Otherwise refused or dropped: the next connection (or the pause) reopens.
     } finally {
       if (current === stream) current = null;
     }
     if (closed) return;
     const snapshot = connection.getSnapshot();
-    // Still the same live connection: the stream itself ended, so reopen
-    // after a pause. A new connection reopens through `sync`.
     if (snapshot.state === 'online' && snapshot.generation === generation)
       timer = setTimeout(() => {
         timer = undefined;
@@ -324,12 +278,6 @@ export function subscribeCloudWorkspaceChangesOverWebCore(options: {
   };
 }
 
-/**
- * Coalesces announced chats into at most one projection reload per burst.
- * A chat the projection already holds is dropped; while the page's own
- * create is still settling, the check waits, since its answer may not be
- * adopted yet.
- */
 export function createCloudChatAnnouncementGate(options: {
   readonly isKnown: (chatExternalId: string) => boolean;
   readonly isSettling: () => boolean;

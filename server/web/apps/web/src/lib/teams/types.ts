@@ -1,8 +1,3 @@
-/**
- * Compatibility re-export. The browser-safe org/team management contracts
- * live in `@canopy/protocol/settings` so the shared organization settings UI,
- * desktop, and web read one definition.
- */
 export {
   ORGANIZATION_ROLES,
   isOrganizationRole,

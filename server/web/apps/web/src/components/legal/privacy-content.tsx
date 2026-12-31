@@ -3,17 +3,6 @@ import type { JSX, ReactNode } from 'react';
 import { LegalDocument } from '@/components/landing/legal-document';
 import { LEGAL_ENTITY } from '@/lib/landing-copy';
 
-/**
- * This Privacy Policy mirrors the structure and tone of the Unstoppable Domains
- * privacy materials, adapted for an AI-powered development environment. The
- * product is a developer tool: there is intentionally NOTHING here about
- * blockchain, web3, crypto, NFTs, wallets, or domains.
- */
-
-/**
- * The policy is shared by every brand. A paragraph that names the product is a
- * function of the resolved brand's display name, never a literal product name.
- */
 type LegalParagraph = string | ((brandDisplayName: string) => string);
 
 interface LegalSection {
@@ -120,11 +109,6 @@ const SECTIONS: LegalSection[] = [
   },
 ];
 
-/**
- * The closing Contact section, named by the brand's `web.privacyEmail`
- * (CAN-7958). A brand without one omits the section; it is the last one, so
- * no other heading's number shifts.
- */
 function contactSection(contactEmail: string): LegalSection {
   return {
     heading: '14. Contact',
@@ -134,23 +118,15 @@ function contactSection(contactEmail: string): LegalSection {
   };
 }
 
-/**
- * Readable Privacy Policy body. Rendered inside the legal page layout (shared
- * header/footer). Token-styled typography via plain Tailwind, since the repo
- * has no typography plugin.
- */
 export function PrivacyContent({
   brandDisplayName,
   contactEmail,
   cookiesAction,
   layout = 'plain',
 }: {
-  /** The resolved brand's `displayName`, used wherever the policy names the product. */
   brandDisplayName: string;
-  /** The resolved brand's `web.privacyEmail`; null omits the Contact section. */
   contactEmail: string | null;
   cookiesAction?: ReactNode;
-  /** `landing` is the redesigned marketing page (see `LegalDocument`). */
   layout?: 'plain' | 'landing';
 }): JSX.Element {
   const sections =

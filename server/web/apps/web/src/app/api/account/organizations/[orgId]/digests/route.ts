@@ -90,7 +90,6 @@ export const POST = accountRoute(
       if (error instanceof DigestUnbilledWorkLimitError) {
         return jsonError(429, error.message);
       }
-      // Typed envelope by design; see the account route for the rationale.
       if (error instanceof DigestInsufficientCreditsError) {
         return Response.json(
           {
@@ -99,7 +98,6 @@ export const POST = accountRoute(
           { status: 402 },
         );
       }
-      // The route wrapper logs the cause once, on the terminal request line.
       annotateRequestError(error);
       return jsonError(500, 'Digest request failed');
     }

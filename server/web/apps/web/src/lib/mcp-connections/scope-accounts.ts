@@ -16,7 +16,6 @@ import { prisma } from '@/lib/prisma';
 import { lockPersonalConnection } from './connection-lock';
 import { HOLDS_SHARED_CHAT } from './scope-fill';
 
-/** The claim a scope holds, as a refused caller is told. */
 export interface McpScopeHolder {
   readonly connectionId: string;
   readonly claimId: string;
@@ -30,25 +29,12 @@ export class McpScopeClaimError extends Error {
       | 'scopeUnavailable'
       | 'projectNotInScope'
       | 'scopeChanged',
-    /** With `scopeChanged`: what holds the scope now, or null for nothing. */
     readonly current: McpScopeHolder | null = null,
   ) {
     super(code);
   }
 }
 
-/**
- * Saves the account a person chose for "All projects" of a connector in one
- * scope, and marks the projects they left out, inside the caller's keyed
- * transaction (CAN-7661). The only writer of `mcp_scope_accounts`. It changes
- * a scope only when the claim the caller saw (`expectedClaimId`) is still the
- * stored one: comparing the account instead would let a window that missed
- * the same account's newer claim undo its exclusions. No project's defaults
- * change here.
- *
- * Locks in the order removal and Use here take them: the connection (advisory
- * lock, then its row), the claim, then projects by ascending id.
- */
 export async function claimMcpScopeAccount(
   tx: Prisma.TransactionClient,
   userId: number,
@@ -75,8 +61,6 @@ export async function claimMcpScopeAccount(
     serverKey,
     configId: found.configId,
   });
-  // Read again by id under the row lock: the account may have been removed,
-  // or disconnected (which takes only this lock), since the first read.
   const [account] = await tx.$queryRaw<{ usable: boolean }[]>`
     SELECT enabled AND status = 'CONNECTED' AS usable
     FROM mcp_connections WHERE id = ${found.id} FOR UPDATE`;
@@ -93,8 +77,6 @@ export async function claimMcpScopeAccount(
   if (context?.kind !== 'personal' && organizationId === null)
     throw new McpScopeClaimError('scopeUnavailable');
 
-  // The compare and the write are one statement, so of two claims that saw
-  // the same one, the second waits for the first and then matches nothing.
   const scope = { userId, serverKey, scopeKey };
   const { count } =
     expectedClaimId === null
@@ -128,13 +110,6 @@ async function scopeChanged(
   );
 }
 
-/**
- * Ends the claim a scope holds for a connector, inside the caller's keyed
- * transaction (CAN-7661): new projects stop taking its account, and projects
- * that took it keep it. Only while `claimId` is still the stored claim, so a
- * window that missed a newer claim can't end that one. A fill holds the claim
- * row while it works, so this waits for it, or the fill finds no claim.
- */
 export async function releaseMcpScopeAccount(
   tx: Prisma.TransactionClient,
   userId: number,
@@ -149,10 +124,6 @@ export async function releaseMcpScopeAccount(
   return { serverKey, scopeKey, claimId };
 }
 
-/**
- * Whether a stored claim's account fills projects: turned on and connected.
- * The account list and the Projects editor's read both ask it.
- */
 function usableAccount(connection: {
   readonly enabled: boolean;
   readonly status: string;
@@ -160,14 +131,6 @@ function usableAccount(connection: {
   return connection.enabled && connection.status === 'CONNECTED';
 }
 
-/**
- * The claims the account list shows (CAN-7661 and CAN-8553), each only for a
- * scope the person is a member of now. `claims` are those whose account is
- * usable and in `listed`, the connections the same list sends: a device fills
- * its projects from exactly these. `storedClaims` are every one, with whether
- * its account is usable: a device's Projects editor names the claim a save
- * replaces from them, as the web read does.
- */
 export async function listMcpScopeClaims(
   userId: number,
   listed: readonly { readonly id: string }[],
@@ -221,12 +184,6 @@ export async function listMcpScopeClaims(
   return { claims, storedClaims };
 }
 
-/**
- * Marks the named cloud projects as having answered this claim, so no later
- * fill adds the account to them. Archived and trashed ones count, since they
- * can come back; one that was purged, or isn't the person's or this scope's,
- * refuses the whole claim.
- */
 async function excludeProjects(
   tx: Prisma.TransactionClient,
   userId: number,
@@ -264,14 +221,6 @@ async function excludeProjects(
     WHERE w.id = marked.id`;
 }
 
-/**
- * What the Projects editor shows for "All projects" of one connector in one
- * scope (CAN-8553): the scope's stored claim, whatever its account's state,
- * so a new claim names the one it replaces, and whether its account fills;
- * the person's accounts of the connector, as the fill counts them;
- * and their active, permanent projects of the scope with what each recorded
- * and whether it holds a shared chat, by the fill's own condition.
- */
 export async function readMcpScopeProjects(
   userId: number,
   input: { readonly serverKey: string; readonly scopeKey: string },
@@ -301,7 +250,6 @@ export async function readMcpScopeProjects(
         },
       },
     }),
-    // The accounts the fill counts as still there.
     prisma.mcpConnection.findMany({
       where: { userId, serverKey, ownerType: 'USER' },
       select: { externalId: true },

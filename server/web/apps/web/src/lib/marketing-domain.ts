@@ -20,13 +20,6 @@ const MARKETING_PAGES = new Set([
   '/changelog',
 ]);
 
-/**
- * The brand's marketing apex and the hosts that serve it (CAN-7958): its
- * `web.marketing.canonicalOrigin`, and the brand's `web.hostnames` that are
- * that host or one of its subdomains. Null for a brand without a canonical
- * origin, which includes every brand while `CANOPY_WEB_MARKETING_SITE=off`
- * strips the marketing block.
- */
 function marketingDomain(
   brand: WebBrandRuntime | null,
 ): { origin: string; apex: string; aliases: ReadonlySet<string> } | null {
@@ -39,7 +32,6 @@ function marketingDomain(
   return { origin, apex, aliases };
 }
 
-/** Discovery must nominate the configured marketing host, not its serving alias. */
 export function preferredMarketingOrigin(
   origin: URL,
   configuredOrigin: string,
@@ -53,14 +45,12 @@ export function preferredMarketingOrigin(
     : origin;
 }
 
-/** Closed marketing-only migration. Never widen this to the app/public-route allowlist. */
 export function resolveRootMarketingRedirect(input: {
   requestHost: string | null;
   pathname: string;
   search: string;
   method: string;
   canonicalOrigin: string;
-  /** The brand served on `requestHost`; see `resolveBrandFromHost`. */
   brand: WebBrandRuntime | null;
   signInMode?: string;
 }): URL | null {
@@ -74,8 +64,6 @@ export function resolveRootMarketingRedirect(input: {
   )
     return null;
   const path = input.pathname.replace(/\/+$/, '') || '/';
-  // Blog/support page ownership must not move their static assets. RSS is an
-  // intentional public discovery endpoint, not an app or asset request.
   if (/\.[^/]+$/.test(path) && path !== '/blog/rss.xml') return null;
   if (
     path === '/' &&
@@ -99,7 +87,6 @@ export function resolveRootMarketingRedirect(input: {
   if (canonicalPath === null) return null;
   const destination = new URL(canonicalPath, domain.origin);
   if (destination.pathname !== canonicalPath) return null;
-  // Do not reparse URLSearchParams: preserve encoding, repeated keys, UTMs and gclid.
   destination.search = input.search;
   return destination;
 }

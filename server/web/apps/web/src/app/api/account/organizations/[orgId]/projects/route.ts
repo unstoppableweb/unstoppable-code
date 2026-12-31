@@ -15,7 +15,6 @@ interface RouteContext {
   params: Promise<{ orgId: string }>;
 }
 
-/** Bodies carry at most 32 repositories and 500 grants; 256 KiB is generous. */
 const MAX_CREATE_BODY_BYTES = 256 * 1024;
 
 export const GET = accountRoute(

@@ -22,15 +22,6 @@ import {
   deleteOrgPaymentMethod,
 } from '@/components/billing/team-billing-api';
 
-/**
- * The organization saved card's OWNER affordances: "Add card" when there is
- * none, or Edit / Delete icons beside the card on file. Add/Edit open the
- * shared themed capture modal (a bare card save), and Delete confirms first. The shared subcard places the
- * buttons beside its card summary and the error and dialogs below it.
- *
- * `openRequestId` opens the add/replace modal on arrival (a desktop payment
- * handoff), once per request id. Opening never saves anything.
- */
 export function TeamPaymentMethodActions({
   organizationId: orgId,
   hasCard,
@@ -48,8 +39,6 @@ export function TeamPaymentMethodActions({
   const [deleteError, setDeleteError] = useState<SettingsFailure | null>(null);
   const errorCopy = useBillingErrorCopy('billing:organization-payment-method');
 
-  // Each request id opens the modal at most once ("adjusting state on prop
-  // change", no effect).
   if (openRequestId !== null && openRequestId !== handledRequestId) {
     setHandledRequestId(openRequestId);
     setModalOpen(true);

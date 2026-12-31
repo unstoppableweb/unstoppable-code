@@ -10,19 +10,12 @@ import { CenteredLoadingSpinner } from '../primitives/CenteredLoadingSpinner';
 import { SlowLoadNote } from './SlowLoadNote';
 
 export interface LoadingRegionProps {
-  /** Fill a bounded panel, or reserve the loading body's natural height in a dialog. */
   readonly layout: 'fill' | 'intrinsic';
-  /** One sentence naming what is still loading; its wrapped height is reserved. */
   readonly slowNote?: string;
   readonly delayMs?: number;
   readonly slowAfterMs?: number;
 }
 
-/**
- * A delayed loading body for content whose shape is unknown (a viewer or
- * lazy panel). The body owns centering and the delayed note's reserved line.
- * Measurable content continues to use a skeleton in DelayedLoadingPlaceholder.
- */
 export function LoadingRegion({
   layout,
   slowNote,
@@ -31,9 +24,6 @@ export function LoadingRegion({
 }: LoadingRegionProps): JSX.Element {
   const visible = useDelayedFlag(true, delayMs);
   const slow = useDelayedFlag(slowNote !== undefined, slowAfterMs);
-  // Preserve an unsized dialog's old 14px indicator plus its two 3rem margins.
-  // Bounded panels use their available track instead, without those margins
-  // making a full-height spinner overflow its parent.
   const body =
     layout === 'fill'
       ? 'minmax(0, 1fr)'
@@ -51,7 +41,6 @@ export function LoadingRegion({
       <CenteredLoadingSpinner />
       {slowNote === undefined ? null : (
         <div className="relative">
-          {/* This copy measures the real wrapped line; only SlowLoadNote is announced. */}
           <span
             aria-hidden="true"
             className="invisible block text-pretty text-xs fg-tertiary"

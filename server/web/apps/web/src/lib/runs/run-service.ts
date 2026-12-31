@@ -17,6 +17,7 @@ import {
   type SharedRunUnshareResult,
 } from '@canopy/protocol/runs';
 import {
+  RUN_SHARE_ID_SUFFIX,
   TELEMETRY_TRACKED_SOURCE_ACCESS_DENIED_CODE,
   TELEMETRY_TRACKED_SOURCE_ORGANIZATION_TARGET_CODE,
 } from '@canopy/protocol/telemetry';
@@ -92,10 +93,6 @@ export function serializeRunError(error: unknown): Response | null {
 }
 
 const logger = loggerFor('run-service');
-
-// ===========================================================================
-// Request parsing / validation.
-// ===========================================================================
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -310,10 +307,6 @@ function parseCreateRequestBody(bodyText: string): ParsedCreateRunPayload {
   } satisfies SharedRunCreateRequest;
 }
 
-// ===========================================================================
-// Encryption helpers (mirror telemetry `computeBodyWrite`).
-// ===========================================================================
-
 function aadFor(externalId: string, owner: SharedResourceOwnerData): string {
   return buildTelemetryAad({
     externalId,
@@ -345,10 +338,6 @@ function encryptDiff(
   return { encryptedDiff: envelope, keyVersion, contentHash };
 }
 
-// ===========================================================================
-// Serialization.
-// ===========================================================================
-
 interface SharedRunRefRow {
   externalId: string;
   ownerType: 'USER' | 'TEAM' | 'ORGANIZATION';
@@ -374,12 +363,6 @@ function toSharedRunRef(row: SharedRunRefRow): SharedRunRef {
   };
 }
 
-// ===========================================================================
-// Create.
-// ===========================================================================
-
-// Shared select for the idempotency lookup — carries exactly the owner/id
-// fields `refreshExistingSharedRun` needs to authorize and refresh a re-share.
 const EXISTING_SHARED_RUN_SELECT = {
   id: true,
   externalId: true,
@@ -391,8 +374,6 @@ const EXISTING_SHARED_RUN_SELECT = {
   createdAt: true,
   updatedAt: true,
   createdByUserId: true,
-  // Extra fields beyond the owner ids: the preserve-owner refresh path below
-  // fails closed when a team- or org-owned run's backing org row is missing.
   worktree: {
     select: {
       workspaceId: true,
@@ -400,8 +381,6 @@ const EXISTING_SHARED_RUN_SELECT = {
   },
   ownerOrganization: { select: { externalId: true } },
   ownerOrganizationTeam: {
-    // `organizationId` also keeps this row assignable to the shared
-    // `SharedResourceOwnerRecord` shape the authz helpers below take.
     select: {
       organizationId: true,
       organization: { select: { externalId: true } },
@@ -413,7 +392,6 @@ type ExistingSharedRun = Prisma.SharedRunGetPayload<{
   select: typeof EXISTING_SHARED_RUN_SELECT;
 }>;
 
-/** Structural P2002 detection (matches the repo's other race-recovery paths). */
 function isUniqueConstraintError(error: unknown): boolean {
   return (
     typeof error === 'object' &&
@@ -467,18 +445,12 @@ async function assertTrackedSourceShareOwner(
   }
 }
 
-/**
- * Idempotent re-share of an existing run for the same `clientLocalRunId`.
- * Content and the selected team/organization owner are refreshed in place so
- * choosing a different audience in the share picker cannot leave the Cloud
- * grant and local "Shared to …" indicator disagreeing.
-
- */
 async function refreshExistingSharedRun(
   user: CurrentCanopyApiUser,
   existing: ExistingSharedRun,
   request: SharedRunCreateRequest,
   env: TelemetryEnv,
+  receivedAt: Date,
 ): Promise<SharedRunRef> {
   if (!canMutateSharedResource(user, existing)) {
     throw new RunServiceError(404, 'Run not found');
@@ -501,9 +473,6 @@ async function refreshExistingSharedRun(
       throw new RunServiceError(404, 'Run not found');
     }
 
-    // A `preserveExistingOwner` refresh reuses the owner it reloads on each
-    // attempt. A team- or org-owned run whose backing org row is missing is
-    // corrupt and fails closed with the uniform 404.
     if (
       requestedOwner === null &&
       existingSharedResourceOwnerOrg(current).kind === 'unresolvable'
@@ -542,9 +511,6 @@ async function refreshExistingSharedRun(
             env,
           );
           return tx.sharedRun.update({
-            // `updatedAt` is the optimistic revision. A concurrent content refresh
-            // or audience change wins exactly once; the loser reloads the current
-            // owner before re-encrypting and retrying.
             where: { id: current.id, updatedAt: current.updatedAt },
             data: {
               ...ownerData,
@@ -589,6 +555,7 @@ async function refreshExistingSharedRun(
         select: EXISTING_SHARED_RUN_SELECT,
       });
       if (!latest) {
+        await eraseLateUpload(user, request, receivedAt);
         throw new RunServiceError(404, 'Run not found');
       }
       current = latest;
@@ -601,11 +568,96 @@ async function refreshExistingSharedRun(
   );
 }
 
+const ERASE_UPLOADED_COPY_TIMEOUT_MS = 30_000;
+
+async function eraseUploadedCopy(
+  tx: Prisma.TransactionClient,
+  copy: {
+    createdByUserId: number;
+    worktreeId: number;
+    workspaceLocalId: string;
+    worktreeLocalId: string;
+    clientChatId: string;
+  },
+  uploadedUntil: Date,
+): Promise<void> {
+  const isShareCopy = [copy.workspaceLocalId, copy.worktreeLocalId].some((id) =>
+    id.endsWith(`-${RUN_SHARE_ID_SUFFIX}`),
+  );
+  if (!isShareCopy) return;
+  const { createdByUserId, worktreeId, clientChatId } = copy;
+  const stillShared = await tx.sharedRun.findFirst({
+    where: { worktreeId, clientChatId },
+    select: { id: true },
+  });
+  if (stillShared) return;
+  const ownerType: TelemetryOwnerType = 'USER';
+  const uploadedSince = await tx.worktree.findFirst({
+    where: { id: worktreeId, updatedAt: { gt: uploadedUntil } },
+    select: { id: true },
+  });
+  const uploaded = {
+    worktreeId,
+    clientChatId,
+    createdByUserId,
+    ownerType,
+    ...(uploadedSince ? { updatedAt: { lte: uploadedUntil } } : {}),
+  };
+  await tx.transcriptTurn.deleteMany({ where: uploaded });
+  await tx.plan.deleteMany({ where: uploaded });
+}
+
+type SharedRunCopy = Pick<
+  SharedRunCreateRequest,
+  'workspaceLocalId' | 'worktreeLocalId' | 'clientChatId'
+>;
+
+async function eraseLateUpload(
+  user: CurrentCanopyApiUser,
+  request: SharedRunCopy,
+  receivedAt: Date,
+): Promise<void> {
+  const worktree = await findSharedSessionWorktree(user, request);
+  if (!worktree) return;
+  await prisma.$transaction(
+    async (tx) => {
+      await tx.$queryRaw`SELECT id FROM workspaces WHERE id = ${worktree.workspaceId} FOR UPDATE`;
+      await eraseUploadedCopy(
+        tx,
+        {
+          createdByUserId: user.id,
+          worktreeId: worktree.id,
+          workspaceLocalId: request.workspaceLocalId,
+          worktreeLocalId: request.worktreeLocalId,
+          clientChatId: request.clientChatId,
+        },
+        receivedAt,
+      );
+    },
+    { timeout: ERASE_UPLOADED_COPY_TIMEOUT_MS },
+  );
+}
+
+function findSharedSessionWorktree(
+  user: CurrentCanopyApiUser,
+  request: SharedRunCopy,
+): Promise<{ id: number; workspaceId: number } | null> {
+  return prisma.worktree.findFirst({
+    where: {
+      createdByUserId: user.id,
+      clientLocalId: request.worktreeLocalId,
+      workspace: { clientLocalId: request.workspaceLocalId },
+    },
+    select: { id: true, workspaceId: true },
+  });
+}
+
 export async function createSharedRun(
   user: CurrentCanopyApiUser,
   bodyText: string,
   env: TelemetryEnv = process.env,
 ): Promise<SharedRunRef> {
+  const receivedAt = new Date();
   const request = parseCreateRequestBody(bodyText);
 
   const existing = await prisma.sharedRun.findUnique({
@@ -619,13 +671,11 @@ export async function createSharedRun(
   });
 
   if (existing) {
-    return refreshExistingSharedRun(user, existing, request, env);
+    return refreshExistingSharedRun(user, existing, request, env, receivedAt);
   }
 
-  // A background refresh is allowed to update an existing grant only. If the
-  // user unshared it while a debounced refresh was in flight, do not recreate
-  // the grant from stale local metadata.
   if (request.preserveExistingOwner) {
+    await eraseLateUpload(user, request, receivedAt);
     throw new RunServiceError(404, 'Run not found');
   }
 
@@ -635,17 +685,7 @@ export async function createSharedRun(
     organizationId: request.organizationId,
   });
 
-  const worktree = await prisma.worktree.findFirst({
-    where: {
-      createdByUserId: user.id,
-      clientLocalId: request.worktreeLocalId,
-      workspace: { clientLocalId: request.workspaceLocalId },
-    },
-    select: {
-      id: true,
-      workspaceId: true,
-    },
-  });
+  const worktree = await findSharedSessionWorktree(user, request);
   if (!worktree) {
     throw new RunServiceError(
       404,
@@ -653,8 +693,6 @@ export async function createSharedRun(
     );
   }
 
-  // Generate the externalId up front so the diff AAD can be bound to it before
-  // the row exists (mirrors the frozen-AAD contract used for turn/plan bodies).
   const externalId = randomUUID();
 
   let run: {
@@ -704,9 +742,6 @@ export async function createSharedRun(
       });
     });
   } catch (error) {
-    // Concurrent create for the same `(createdByUserId, clientLocalRunId)`: the
-    // loser of the unique-constraint race resolves to the winner and refreshes
-    // its content, keeping the endpoint idempotent instead of returning a 500.
     if (isUniqueConstraintError(error)) {
       const winner = await prisma.sharedRun.findUnique({
         where: {
@@ -718,67 +753,77 @@ export async function createSharedRun(
         select: EXISTING_SHARED_RUN_SELECT,
       });
       if (winner) {
-        return refreshExistingSharedRun(user, winner, request, env);
+        return refreshExistingSharedRun(user, winner, request, env, receivedAt);
       }
     }
     throw error;
   }
 
-  // Post-commit, best-effort: a brand-new shared run emits `run_shared` to the
-  // org feed. No-op for USER-private scope; never throws.
   await publishFeedItemForSharedRun(feedScopeFromOwner(ownerData), run.id);
 
   return toSharedRunRef(run);
 }
 
-// ===========================================================================
-// Unshare (delete).
-// ===========================================================================
+const DELETABLE_RUN_SELECT = {
+  id: true,
+  externalId: true,
+  ownerType: true,
+  ownerUserId: true,
+  ownerOrganizationTeamId: true,
+  ownerOrganizationId: true,
+  createdByUserId: true,
+  worktreeId: true,
+  workspaceLocalId: true,
+  worktreeLocalId: true,
+  clientChatId: true,
+  worktree: { select: { workspaceId: true } },
+} satisfies Prisma.SharedRunSelect;
 
-/**
- * Unshare a run by the desktop's authoritative `clientLocalRunId` (CAN-395).
- * Resolves the row via the same `(createdByUserId, clientLocalRunId)` unique
- * used by create/re-share, so the client never depends on a locally-stored
- * `externalId` that may be stale. The row is resolved by the
- * `(createdByUserId, clientLocalRunId)` unique — scoped to the caller's own
- * grants — so only the creator can unshare; a uniform 404 covers both a missing
- * row and any `canMutateSharedResource` miss so run existence is never leaked.
- * The desktop client treats that 404 as an idempotent "already unshared"
- * success so local state can converge.
- */
 export async function deleteSharedRun(
   user: CurrentCanopyApiUser,
-  clientLocalRunId: string,
+  runId: string,
 ): Promise<SharedRunUnshareResult> {
-  const existing = await prisma.sharedRun.findUnique({
-    where: {
-      createdByUserId_clientLocalRunId: {
-        createdByUserId: user.id,
-        clientLocalRunId,
+  const receivedAt = new Date();
+  const byExternalId = isUuid(runId);
+  const existing =
+    (await prisma.sharedRun.findUnique({
+      where: {
+        createdByUserId_clientLocalRunId: {
+          createdByUserId: user.id,
+          clientLocalRunId: runId,
+        },
       },
-    },
-    select: {
-      id: true,
-      ownerType: true,
-      ownerUserId: true,
-      ownerOrganizationTeamId: true,
-      ownerOrganizationId: true,
-      createdByUserId: true,
-    },
-  });
+      select: DELETABLE_RUN_SELECT,
+    })) ??
+    (byExternalId
+      ? await prisma.sharedRun.findUnique({
+          where: { externalId: runId, createdByUserId: user.id },
+          select: DELETABLE_RUN_SELECT,
+        })
+      : null);
+  if (!existing && byExternalId) {
+    return { unshared: false, externalId: runId };
+  }
   if (!existing || !canMutateSharedResource(user, existing)) {
     throw new RunServiceError(404, 'Run not found');
   }
 
-  // Hard delete: `SharedRun` has no soft-delete column, and removing the row
-  // frees the `(createdByUserId, clientLocalRunId)` idempotency key so a later
-  // re-share mints a fresh grant. The durable `run_shared` feed card is derived
-  // from the live row (see `feed-query.ts`), so it drops on the next feed query
-  // automatically. Realtime retraction (a tombstone event) is intentionally not
-  // implemented for CAN-395 — live subscribers keep seeing the card until they
-  // re-query. Add retraction only if product requires it (deferred).
-  await prisma.sharedRun.delete({ where: { id: existing.id } });
-  return { unshared: true };
+  const unshared = await prisma.$transaction(
+    async (tx) => {
+      await tx.$queryRaw`SELECT id FROM workspaces WHERE id = ${existing.worktree.workspaceId} FOR UPDATE`;
+      const { count } = await tx.sharedRun.deleteMany({
+        where: { id: existing.id, createdByUserId: user.id },
+      });
+      if (count === 0) {
+        if (byExternalId) return false;
+        throw new RunServiceError(404, 'Run not found');
+      }
+      await eraseUploadedCopy(tx, existing, receivedAt);
+      return true;
+    },
+    { timeout: ERASE_UPLOADED_COPY_TIMEOUT_MS },
+  );
+  return { unshared, externalId: existing.externalId };
 }
 
 function rollupWriteData(rollup: SharedRunRollup): {
@@ -812,22 +857,8 @@ function rollupWriteData(rollup: SharedRunRollup): {
   };
 }
 
-// ===========================================================================
-// Viewer read.
-// ===========================================================================
-
-// Defensive upper bound on turns assembled for a single viewer read. The
-// full-session run-share path (CAN-396) paginates every finished turn past the
-// per-request `MAX_TELEMETRY_TURNS_PER_WORKTREE` (100) batch cap, so a shared
-// session is no longer bounded by 100 turns; this cap is sized to cover
-// realistic full-session shares while still bounding the read/decrypt cost of a
-// pathological chat. If a session ever exceeds it, `computeRollupFromTurns`
-// falls back to the run's stored (full-session) rollup snapshot so the headline
-// totals never undercount from the truncated turn set.
 const MAX_SHARED_RUN_TRANSCRIPT_TURNS = 5000;
 
-// Defensive upper bound on plans assembled for a single viewer read. Well above
-// the per-share ingest plan cap (`MAX_TELEMETRY_PLANS_PER_WORKTREE`).
 const MAX_SHARED_RUN_PLANS = 200;
 
 export async function getSharedRunForViewer(
@@ -875,24 +906,10 @@ export async function getSharedRunForViewer(
       commentThreads: SHARED_RUN_COMMENT_INCLUDE,
     },
   });
-  // Never leak existence: an unauthorized viewer gets the same 404 as a miss.
   if (!run || !canReadSharedResource(user, run, accessMode)) {
     throw new RunServiceError(404, 'Run not found');
   }
 
-  // Snapshot bound: a viewer only ever sees the turns that existed as of the
-  // last explicit share action (`updatedAt` is bumped only by create/re-share).
-  // Without this bound, any turn later appended to the same
-  // `(worktreeId, clientChatId)` chat — or ingested separately for the same
-  // chat after the share — would become visible to every org member who can
-  // read this grant, with no new consent. The click is the consent, and the
-  // consent is for the run as it stood at share time.
-  //
-  // `startedAt` is client-supplied at ingestion, so this is a best-effort bound
-  // rather than a server-assigned one; the trust boundary here is the sharer's
-  // own account (not cross-tenant). `take` is a defensive cap well above the
-  // per-share ingest cap (`MAX_TELEMETRY_TURNS_PER_WORKTREE`) so a pathological
-  // chat cannot force an unbounded read/decrypt.
   const turns = await prisma.transcriptTurn.findMany({
     where: {
       worktreeId: run.worktreeId,
@@ -928,13 +945,6 @@ export async function getSharedRunForViewer(
     },
   });
 
-  // Exclude Canopy-internal helper turns (branch naming, chat summary, etc.)
-  // from the conversation transcript. They share the chat's `clientChatId` for
-  // observability but are not part of the conversation — the desktop chat never
-  // shows them, and each one re-emits the session's opening user prompt as a
-  // synthetic message, which surfaced as duplicate prompt bubbles in the
-  // viewer. Their `clientTurnId` is `helper:<kind>:…`; real turns are `chat:…`.
-  // The rollup still reflects every turn (helper cost is part of the run).
   const conversationTurns = turns.filter(
     (turn) => !turn.clientTurnId.startsWith('helper:'),
   );
@@ -948,10 +958,6 @@ export async function getSharedRunForViewer(
     },
   });
 
-  // Assemble the per-turn plaintext transcript (CAN-395 fallback + per-turn
-  // cost breakdown) and the projected structured `messages` (CAN-396),
-  // concatenated across turns in `startedAt` order. Per-turn parse failures
-  // degrade to no messages for that turn and never throw.
   const transcript: SharedRunTranscriptTurn[] = [];
   const messages: RemoteControlChatMessage[] = [];
   for (const { turn, text, messages: turnMessages } of projectedTurns) {
@@ -978,8 +984,6 @@ export async function getSharedRunForViewer(
 
   const plans = await loadSharedRunPlans(run, env);
 
-  // When the turn read hit the defensive cap, the summed totals would
-  // undercount the true session; prefer the stored full-session snapshot.
   const turnsTruncated = turns.length >= MAX_SHARED_RUN_TRANSCRIPT_TURNS;
   const rollup = computeRollupFromTurns(turns, run, turnsTruncated);
 
@@ -1008,7 +1012,6 @@ export async function getSharedRunForViewer(
     externalId: run.externalId,
     shareScope: shareScopeFromOwnerType(run.ownerType),
     title: run.title,
-    // Only org-scoped runs carry a profile-linkable org context.
     organizationId:
       run.ownerType === 'ORGANIZATION'
         ? (run.ownerOrganization?.externalId ?? null)
@@ -1023,9 +1026,6 @@ export async function getSharedRunForViewer(
     rollup,
     author,
     plans,
-    // Anchor reconciliation is a read-time concern: a `message` anchor whose
-    // id is not in the assembled set surfaces as `orphaned` and renders in the
-    // run-level list rather than disappearing (CAN-397).
     commentThreads: toSharedRunCommentThreads(
       run.commentThreads,
       new Set(messages.map((message) => message.messageId)),
@@ -1035,7 +1035,6 @@ export async function getSharedRunForViewer(
   };
 }
 
-/** Canonical comment identities for a reader already authorized on the parent. */
 export async function listSharedRunCommentIdentities(
   user: CurrentCanopyApiUser,
   runId: string,
@@ -1057,13 +1056,6 @@ export async function listSharedRunCommentIdentities(
   });
 }
 
-/**
- * Load the minimal readable run record for a stream connection (CAN-397).
- * Mirrors the plan route's `loadReadableSharedPlanRecord`: an SSE connect only
- * needs the owner columns to build the realtime scope, so it must NOT assemble
- * and decrypt a whole transcript the way `getSharedRunForViewer` does. Same
- * uniform 404 for a bad id, a missing row, and a non-member.
- */
 export async function loadReadableSharedRunRecord(
   user: CurrentCanopyApiUser,
   runId: string,
@@ -1111,14 +1103,6 @@ export async function loadReadableSharedRunRecord(
   };
 }
 
-/**
- * Load the session plans captured with the run, decrypt their bodies, and map
- * to the wire shape. No new authz branch: after `canReadSharedResource(user,
- * run)`, plans are read by the same grant-on-run / read-children-by-FK shape as
- * turns — sibling `(worktreeId, clientChatId)` rows bounded by the
- * consent-snapshot `createdAt <= run.updatedAt`. AAD is derived from each
- * plan row's own owner columns.
- */
 async function loadSharedRunPlans(
   run: { worktreeId: number; clientChatId: string; updatedAt: Date },
   env: TelemetryEnv,
@@ -1229,10 +1213,6 @@ export function computeRollupFromTurns(
   run: RunRollupRow,
   truncated = false,
 ): SharedRunRollup {
-  // Prefer summing the turn columns server-side; fall back to the stored
-  // snapshot when no referenced turns exist (e.g. corpus not yet ingested) or
-  // when the turn read was truncated at the defensive cap (summing the partial
-  // set would undercount — the stored snapshot reflects the full session).
   if (turns.length === 0 || truncated) {
     return {
       inputTokens: Number(run.inputTokens),
@@ -1287,10 +1267,6 @@ export function computeRollupFromTurns(
   };
 }
 
-// ===========================================================================
-// Visibility filter for listing (copy of the 3-branch OR shape).
-// ===========================================================================
-
 export function buildSharedRunVisibilityWhere(
   user: CurrentCanopyApiUser,
   accessMode: ResourceAccessMode = 'standard',
@@ -1313,16 +1289,9 @@ export function buildSharedRunVisibilityWhere(
   };
 }
 
-// ===========================================================================
-// Member profile listing (CAN-395/396 discovery).
-// ===========================================================================
-
-/** Maximum number of a member's shared runs returned in one page. */
 const MAX_MEMBER_SHARED_RUNS = 50;
-/** Default page size for a member's shared runs. */
 const DEFAULT_MEMBER_SHARED_RUNS = 10;
 
-/** Row shape read for a shared-run summary list item. */
 interface SharedRunSummaryRow {
   externalId: string;
   title: string;
@@ -1356,24 +1325,11 @@ function toSharedRunSummary(row: SharedRunSummaryRow): SharedRunSummary {
   };
 }
 
-/** A single page of a member's shared runs plus the keyset cursor for the next. */
 export interface MemberSharedRunsPage {
   items: SharedRunSummary[];
   nextCursor: string | null;
 }
 
-/**
- * List the ORGANIZATION-shared runs authored by `memberExternalId` and scoped to
- * the org identified by `orgExternalId`. The viewer (`user`) is authorized as an
- * org member first via `requireMembership`; non-members and the subject's
- * non-membership both resolve to a 404 `TeamServiceError`, so neither is leaked.
- * Runs are organization-scope-only (CAN-395), so — unlike shared plans — there
- * is no TEAM branch and USER-owned (private/corpus) runs are never returned.
- *
- * Paged via a keyset cursor on `(updatedAt desc, externalId desc)`. A
- * malformed/absent cursor yields the first page; `nextCursor` is non-null only
- * when more rows remain.
- */
 export async function listSharedRunsByMember(
   user: CurrentCanopyApiUser,
   orgExternalId: string,

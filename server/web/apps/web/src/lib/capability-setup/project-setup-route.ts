@@ -1,14 +1,3 @@
-// ---------------------------------------------------------------------------
-// The shared project setup panel's compatibility route (CAN-6239): GET and
-// PUT `/api/v1/settings/projects/[projectId]/setup`.
-//
-// The browser reads and saves an organization project's shared skills and
-// plugins here, over the same service, store and keyed write as
-// `core.catalog.projectSetup.get` / `.update`, which desktop main calls
-// directly. The service decides who may read (project read access) and save
-// (project administration), and owns the revision compare-and-set.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { requireBrandForRequest } from '@/lib/brand';
 import { z } from 'zod';
@@ -17,6 +6,7 @@ import {
   CAPABILITY_SETUP_ITEM_LIMIT,
   CORE_CATALOG_CAPABILITY_SETUP_INSTRUCTION_DEFINITIONS,
   CapabilitySetupItemRefSchema,
+  IssueTrackerConnectionSchema,
   StoredProjectRecommendedConnectorSetupSchema,
   StoredProjectConnectorSetupSchema,
 } from '@canopy/protocol/canopy-core';
@@ -52,17 +42,13 @@ const updateSchema = z.strictObject({
   dismissedRecommendations: z
     .array(z.string().min(1).max(1024))
     .max(CAPABILITY_SETUP_DISMISSED_RECOMMENDATION_LIMIT),
-  /**
-   * The project's connections and tool limits (CAN-6246, CAN-6248); absent
-   * leaves them unchanged.
-   */
   connectors: StoredProjectConnectorSetupSchema.optional(),
   recommendedConnectors:
     StoredProjectRecommendedConnectorSetupSchema.optional(),
+  issueTracker: IssueTrackerConnectionSchema.nullable().optional(),
   idempotencyKey: z.string().min(1).max(512),
 });
 
-/** GET reads the project's setup; PUT replaces its own part of it. */
 export async function handleProjectSetup(
   request: Request,
   projectId: string,

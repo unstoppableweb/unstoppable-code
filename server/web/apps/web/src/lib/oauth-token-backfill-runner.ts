@@ -10,18 +10,7 @@ import {
 } from './oauth-token-backfill';
 import type { OAuthTokenContext } from './oauth-token-encryption';
 
-/**
- * Operator CLI behind `npm --workspace @canopy/web run
- * backfill:oauth-token-encryption`. Audits, encrypts or decrypts the
- * `accounts.access_token` and `accounts.refresh_token` columns. The operator
- * runbook is `apps/web/scripts/backfill-oauth-token-encryption.md`.
- *
- * Output is aggregate counts only, per provider: never a token, ciphertext,
- * account id or raw error message.
- */
-
 export const OAUTH_TOKEN_BACKFILL_BATCH_SIZE = 200;
-/** Rounds that re-read and retry rows whose compare-and-set lost a race. */
 const RACE_RETRY_ROUNDS = 3;
 
 export const OAUTH_TOKEN_BACKFILL_SECRET_MISSING =
@@ -63,7 +52,6 @@ or still remaining after --apply (or on error), 2 on a usage error.
 export interface OAuthTokenBackfillOptions {
   mode: OAuthTokenBackfillMode;
   apply: boolean;
-  /** Block writes unless stored app-written ciphertext proves the key. */
   requireAppCiphertext: boolean;
 }
 
@@ -109,7 +97,6 @@ export interface OAuthTokenBackfillUpdateManyArgs {
   };
 }
 
-/** The part of the Prisma client the backfill uses. */
 export interface OAuthTokenBackfillDatabase {
   account: {
     findMany(
@@ -151,7 +138,6 @@ export interface OAuthTokenProviderCounts {
 
 export interface OAuthTokenBackfillVerification {
   scannedRows: number;
-  /** Values still not in the target format (including unverifiable ones). */
   remainingValues: number;
   unreadableValues: number;
   plaintextAccessValues: number;
@@ -186,7 +172,6 @@ export interface OAuthTokenBackfillReport {
   verificationFailedValues: number;
   exportedKeyCheck: OAuthTokenBackfillExportedKeyCheck;
   providers: Record<string, OAuthTokenProviderCounts>;
-  /** Post-apply rescan of every row; null when nothing was written. */
   verification: OAuthTokenBackfillVerification | null;
   status: 'ok' | 'incomplete';
   blockingReasons: OAuthTokenBackfillBlockingReason[];
@@ -200,7 +185,6 @@ type ErrorCategory =
   | 'database-disconnect'
   | 'unexpected';
 
-/** Carries only a fixed category; the underlying error is never reported. */
 class OAuthTokenBackfillError extends Error {
   readonly category: ErrorCategory;
 
@@ -249,10 +233,6 @@ function readArgument(argument: string, parsed: ParsedArguments): void {
   );
 }
 
-/**
- * Parses CLI arguments. Returns `'help'` for `--help`. Rejected arguments are
- * never echoed back.
- */
 export function parseOAuthTokenBackfillArgs(
   argv: readonly string[],
 ): OAuthTokenBackfillOptions | 'help' {
@@ -275,8 +255,6 @@ export function parseOAuthTokenBackfillArgs(
     );
   }
   const apply = flags.has(APPLY_FLAG);
-  // An encrypt apply with an unproven key would write ciphertext no reader
-  // of the deployment can decrypt: the key check is not optional there.
   if (mode === 'encrypt' && apply && !requireAppCiphertext) {
     throw usageError(
       '--mode=encrypt --apply requires --require-app-ciphertext',
@@ -285,24 +263,12 @@ export function parseOAuthTokenBackfillArgs(
   return { mode, apply, requireAppCiphertext };
 }
 
-/**
- * A token context built from the same secret configuration as the deployed
- * `auth` instance. `auth.ts` passes neither `secret` nor `secrets`, so Better
- * Auth itself resolves `BETTER_AUTH_SECRETS`, `BETTER_AUTH_SECRET` and
- * `AUTH_SECRET` here exactly as it does in the app. This avoids loading
- * `auth.ts` (Prisma, provider plugins, flags) in a CLI. Token crypto reads only
- * `account.encryptOAuthTokens` and the secret configuration.
- */
 export async function createOAuthTokenBackfillContext(): Promise<OAuthTokenContext> {
   const env = process.env;
-  // Without any secret Better Auth falls back to its built-in default secret,
-  // which would encrypt with a key no deployment uses.
   if (!env.BETTER_AUTH_SECRETS && !env.BETTER_AUTH_SECRET && !env.AUTH_SECRET) {
     throw new Error(OAUTH_TOKEN_BACKFILL_SECRET_MISSING);
   }
   const options: BetterAuthOptions = {
-    // Token crypto never uses the base URL. A fixed value keeps unrelated
-    // BETTER_AUTH_URL / BASE_URL values in an operator shell from breaking it.
     baseURL: 'http://localhost',
     database: memoryAdapter({
       user: [],
@@ -316,7 +282,6 @@ export async function createOAuthTokenBackfillContext(): Promise<OAuthTokenConte
   return betterAuth(options).$context;
 }
 
-/** Proves the context encrypts and decrypts before any row is read. */
 async function assertUsableContext(context: OAuthTokenContext): Promise<void> {
   const probe = 'oauth-token-backfill-probe';
   const encrypted = await planTokenRewrite(probe, 'encrypt', context);
@@ -337,7 +302,6 @@ interface FieldPlan {
 interface RowPlan {
   access: FieldPlan;
   refresh: FieldPlan;
-  /** Writable change: something changes and every rewrite was verified. */
   changed: boolean;
   verificationFailures: number;
 }
@@ -411,7 +375,6 @@ function addField(counts: OAuthTokenFieldCounts, field: FieldPlan): void {
   if (field.verificationFailed) counts.verificationFailed += 1;
 }
 
-/** Per-provider classification of every scanned value. */
 class ScanTally {
   scannedRows = 0;
   private readonly providers = new Map<string, OAuthTokenProviderCounts>();
@@ -467,7 +430,6 @@ async function findAccounts(
   }
 }
 
-/** Visits rows in ascending id order, one batch at a time, until done or stopped. */
 async function forEachBatch(
   database: OAuthTokenBackfillDatabase,
   visit: (rows: OAuthTokenBackfillAccountRow[]) => Promise<'continue' | 'stop'>,
@@ -485,11 +447,6 @@ async function forEachBatch(
   }
 }
 
-/**
- * Writes both token columns only if the row still holds exactly what was
- * read, including `updatedAt`. A storage-only rewrite keeps the timestamp, so
- * a concurrent refresh or metadata update always wins.
- */
 async function compareAndSet(
   database: OAuthTokenBackfillDatabase,
   row: OAuthTokenBackfillAccountRow,
@@ -562,7 +519,6 @@ interface WriteCounters {
   verificationFailedValues: number;
 }
 
-/** Writes one planned row; returns false when the compare-and-set raced. */
 async function writeRow(
   database: OAuthTokenBackfillDatabase,
   row: OAuthTokenBackfillAccountRow,
@@ -577,11 +533,6 @@ async function writeRow(
   return false;
 }
 
-/**
- * A zero-row update means another writer changed the row after it was read.
- * Re-reads raced rows and plans again from their current values, for a bounded
- * number of rounds. Returns the ids still racing.
- */
 async function rerunRacedRows(
   database: OAuthTokenBackfillDatabase,
   options: OAuthTokenBackfillOptions,
@@ -619,14 +570,6 @@ async function rerunRacedRows(
   return raced;
 }
 
-/**
- * Proves the exported key is the deployment's before anything is written.
- * Self-consistency is not enough: a wrong key encrypts and decrypts its own
- * output perfectly. So at least one stored value must decrypt as ciphertext
- * (written by the app after encrypted writes were turned on), and no value may
- * be unreadable, which is what app ciphertext looks like under a wrong key.
- * Read-only; stops at the first unreadable value.
- */
 async function checkExportedKey(
   database: OAuthTokenBackfillDatabase,
   context: OAuthTokenContext,
@@ -676,12 +619,6 @@ function blockingReasonsFor(outcome: {
   return reasons;
 }
 
-/**
- * Scans every account in ascending id order and, with `apply`, rewrites both
- * token columns through a compare-and-set. Raced rows are re-read and retried;
- * an apply ends with a full verification rescan. Prints NDJSON progress and a
- * final summary to `stdout`.
- */
 export async function runOAuthTokenBackfill(
   options: OAuthTokenBackfillOptions,
   database: OAuthTokenBackfillDatabase,
@@ -693,7 +630,6 @@ export async function runOAuthTokenBackfill(
     options.requireAppCiphertext
       ? await checkExportedKey(database, context)
       : 'not-requested';
-  // An unproven key never writes; the scan still reports what it sees.
   const writes = options.apply && exportedKeyCheck !== 'failed';
   writeEvent(stdout, {
     event: 'progress',
@@ -787,11 +723,6 @@ function writeError(
   });
 }
 
-/**
- * CLI entry point. Returns the process exit code: 0 clean, 1 incomplete or
- * failed, 2 usage error. Creates no context or database client for a usage
- * error, and always disconnects the database client it created.
- */
 export async function runOAuthTokenBackfillCli(
   argv: readonly string[],
   runtime: OAuthTokenBackfillRuntime,
@@ -800,7 +731,6 @@ export async function runOAuthTokenBackfillCli(
   try {
     parsed = parseOAuthTokenBackfillArgs(argv);
   } catch (error) {
-    // Usage messages are fixed strings; they never echo an argument.
     const message =
       error instanceof OAuthTokenBackfillError ? error.message : undefined;
     writeError(runtime.stderr, 'usage', message);

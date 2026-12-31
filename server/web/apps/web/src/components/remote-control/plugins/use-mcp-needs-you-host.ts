@@ -30,8 +30,6 @@ export function useMcpNeedsYouHost({
 }): McpNeedsYouHost {
   const accounts = useMemo(
     (): McpNeedsYouHost['accounts'] =>
-      // A failed or incomplete account read is unknown, which keeps the
-      // recommendations it can't rule out; null only while it first loads.
       !catalog?.canConnect
         ? null
         : catalog.phase === 'error' ||
@@ -60,10 +58,6 @@ export function useMcpNeedsYouHost({
                           : connection.status === 'CONNECTED'
                             ? 'connected'
                             : 'unusable',
-                  // Still signing in only while its authorization is pending:
-                  // one refused, denied or disconnected has ended, and a
-                  // Connect waiting on it stops rather than wait for a later
-                  // sign-in.
                   signingIn:
                     connection.status === 'PENDING' &&
                     isAccountMcpAuthorizationPending(connection),

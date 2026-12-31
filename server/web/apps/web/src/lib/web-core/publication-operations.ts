@@ -1,13 +1,3 @@
-// ---------------------------------------------------------------------------
-// Publication operations (CAN-5904), served by the web core only.
-// `core.publication.delete` stops sharing one of the caller's plans: the
-// hosted `SharedPlan` row is hard-deleted (`deleteSharedPlanRecord`), so the
-// answer is a tombstone built from the row as it was. Desktop and the daemon
-// do not register it and answer `capability_unavailable`; the desktop stops
-// sharing through the REST compatibility path, so no production caller uses
-// this operation yet.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   CORE_PUBLICATION_INSTRUCTION_DEFINITIONS,
@@ -58,18 +48,12 @@ function tombstone(plan: DeletedSharedPlan): Publication {
 
 export const WEB_CORE_PUBLICATION_OPERATIONS = {
   [NAME]: defineWebCoreOperation(NAME, definition, ({ session, params }) =>
-    // Keys are scoped to the session's principal, so another user can never
-    // replay this tombstone. The stored outcome replays after the row is
-    // gone; if the delete commits but its outcome is not stored, a same-key
-    // retry answers `not_found`, which callers treat as already revoked.
     withIdempotency(
       session,
       { name: NAME, result: definition.result },
       params._meta.idempotencyKey,
       params,
       async () => {
-        // Loaded on call: the session bridge pulls in the auth stack, which
-        // must stay out of the manifest's import graph.
         const { getCanopyApiUserForWebSession } =
           await import('@/lib/plans/plan-web-session');
         const user = await getCanopyApiUserForWebSession(session.request, {

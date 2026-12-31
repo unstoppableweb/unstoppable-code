@@ -3,11 +3,9 @@ import type { HighlightSegment } from '@/lib/markdown-content/content-search';
 
 export interface HighlightedTextProps {
   segments: readonly HighlightSegment[];
-  /** Class for each matched word's `<mark>`. */
   markClassName?: string;
 }
 
-/** Text with each matched word wrapped in `<mark>`; no HTML is injected. */
 export function HighlightedText({
   markClassName,
   segments,

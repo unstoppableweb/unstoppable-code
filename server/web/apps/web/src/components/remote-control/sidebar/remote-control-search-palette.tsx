@@ -14,11 +14,6 @@ import { useSidebarSearchInventory } from './use-sidebar-search-inventory';
 
 const OPENED: SearchPaletteActivation = { closePalette: true };
 
-/**
- * The shared Cmd+K search palette over the rail's chats and worktrees. A
- * result opens the way its sidebar row does: a chat through the rail's
- * search handoff, a worktree through the rail's selection.
- */
 function RemoteControlSearchPalette({
   onClose,
 }: {
@@ -32,7 +27,6 @@ function RemoteControlSearchPalette({
   const items = useMemo(
     () =>
       buildSnapshotSearchPaletteItems({
-        // Only the active context's projects, as the rail shows them.
         workspaces: contextWorkspaces,
         worktrees: snapshot.worktrees,
         standaloneChats: snapshot.standaloneChats,
@@ -71,12 +65,6 @@ function RemoteControlSearchPalette({
   );
 }
 
-/**
- * Binds the palette's chord (Cmd+K, Ctrl+K off macOS) on every signed-in
- * and guest route. The chord toggles it, as on desktop; Escape and the scrim
- * close it. The palette mounts only while open, so the rail's inventory is
- * read only then.
- */
 export function RemoteControlSearchPaletteHost(): JSX.Element | null {
   const [open, setOpen] = useState(false);
   useEffect(() => {

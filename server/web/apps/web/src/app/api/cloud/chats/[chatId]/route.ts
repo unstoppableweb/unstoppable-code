@@ -26,17 +26,9 @@ interface RouteContext {
   params: Promise<{ chatId: string }>;
 }
 
-/**
- * Return the canonical summary for one owned, live cloud chat. A repository
- * project's chat also carries its worktree's summary (`worktree`, REG-3022),
- * which the client applies without listing the project; a Cowork chat's
- * answer is unchanged.
- */
 export const GET = cloudRoute(
   'chats/[chatId]',
   async (request: Request, context: RouteContext) => {
-    // Past the cookie cache: a chat's recovery read after the server ended
-    // the session is refused (CAN-7895).
     const auth = await getCurrentSessionUser(request, {
       disableCookieCache: true,
     });
@@ -64,14 +56,6 @@ export const GET = cloudRoute(
   },
 );
 
-/**
- * Update local cloud-chat settings without starting a turn.
- *
- * `title: null` (or an empty string) clears the custom title. A
- * `modelDefinitionId` persists the picker selection after ownership, catalog,
- * and policy checks; `null` clears a stale override. Each request changes
- * exactly one field.
- */
 export const PATCH = cloudRoute(
   'chats/[chatId]',
   async (request: Request, context: RouteContext) => {
@@ -153,13 +137,6 @@ export const PATCH = cloudRoute(
   },
 );
 
-/**
- * Archive a cloud chat — the sidebar's Archive action on a task or tab row.
- *
- * A soft archive, never a hard delete: the chat is paid-for history and Core
- * keeps its session and transcript. Archiving a task chat takes its tabs with
- * it (see `archiveChat`).
- */
 export const DELETE = cloudRoute(
   'chats/[chatId]',
   async (request: Request, context: RouteContext) => {

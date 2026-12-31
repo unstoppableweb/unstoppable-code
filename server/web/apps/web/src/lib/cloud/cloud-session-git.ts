@@ -1,24 +1,3 @@
-// ---------------------------------------------------------------------------
-// Cloud worktree git reads for the browser (REG-3024). Server-only.
-//
-// `GET /api/cloud/chats/:chatId/git/changes` and `.../git/diff` read Core's
-// typed git API through the chat's session, for the chat's repository
-// worktree. Every read is non-waking (`wake=false`): opening the Changed files
-// section must never start a sandbox or reach a spend gate, so these reads
-// take no execution claim and have no wake parameter at all.
-//
-// Repositories and bases come from the worktree row, never the browser: the
-// row records Core's `repoId` (`coreRepoId`) for the current sandbox and the
-// user's editable comparison base (`baseBranch`), so a base the user changed
-// is honored the way desktop honors it.
-//
-// Repository ids: a single-repository worktree names its repository by Core's
-// `repoId`. A multi-repository one (REG-3023) names each by its manifest id
-// (`WORKSPACE_ROOT_REPO_ID` for the root, the canopy.json id for a child).
-// A request's `repoId` may also be the repository's Core `repoId` or its own
-// external id.
-// ---------------------------------------------------------------------------
-
 import type {
   CloudSessionGitChangedFile,
   CloudSessionGitChanges,
@@ -49,32 +28,20 @@ export {
   type CloudSessionGitQuery,
 } from './cloud-session-git-query';
 
-/** The Core reads this module issues. */
 export type CloudSessionGitCore = Pick<
   CoreFacade,
   'getSessionGitChangeSet' | 'getSessionGitDiff'
 >;
 
-/** One repository of the chat's worktree, as the worktree row records it. */
 export interface CloudSessionGitRepositoryTarget {
-  /** `CloudWorktreeRepository.externalId`. */
   readonly externalId: string;
-  /** Its id in a multi-repository worktree; absent for a single one. */
   readonly manifestId?: string;
-  /** Core's git `repoId`; `null` until provisioning recorded the mount. */
   readonly repoId: string | null;
-  /** `owner/name`. */
   readonly repository: string;
-  /**
-   * What a multi-repository worktree shows for it: the project root's name
-   * or its canopy.json `name`. Absent for a single one.
-   */
   readonly displayName?: string;
-  /** The editable comparison base for `committed` and `combined`. */
   readonly baseBranch: string;
 }
 
-/** The worktree's repositories for its owner, or null when not theirs. */
 export type CloudSessionGitRepositoryReader = (
   userId: number,
   worktreeExternalId: string,
@@ -113,18 +80,15 @@ async function defaultReadRepositories(
   userId: number,
   worktreeExternalId: string,
 ): Promise<readonly CloudSessionGitRepositoryTarget[] | null> {
-  // Loaded lazily: the worktree store brings the persistence layer.
   const { readOwnedWorktreeRow } = await import('./cloud-worktree-store');
   const row = await readOwnedWorktreeRow(userId, worktreeExternalId);
   if (row === null) return null;
-  // Only a multi-repo worktree reads its manifest's child names (REG-3023).
   const names =
     row.repositories.length > 1
       ? await readCloudWorktreeChildNames(worktreeExternalId)
       : new Map<string, string>();
   return row.repositories.map((repository) => {
     const { ownerLogin, repoName } = repository.cloudWorkspaceRepository;
-    // The worktree's own (retained) layout; a legacy row reads its project's.
     const subdirectoryName =
       repository.mountPath ??
       repository.cloudWorkspaceRepository.subdirectoryName;
@@ -147,12 +111,10 @@ async function defaultReadRepositories(
   });
 }
 
-/** The id the routes answer with for `repository`. */
 function shownId(repository: CloudSessionGitRepositoryTarget): string {
   return repository.manifestId ?? repository.repoId ?? '';
 }
 
-/** The name the routes show for `repository`; none for a single one. */
 function shownName(repository: CloudSessionGitRepositoryTarget): {
   readonly repoName?: string;
 } {
@@ -161,7 +123,6 @@ function shownName(repository: CloudSessionGitRepositoryTarget): {
     : { repoName: repository.displayName };
 }
 
-/** Whether a request's `repoId` names `repository`. */
 function isNamed(
   repository: CloudSessionGitRepositoryTarget,
   repoId: string,
@@ -178,11 +139,6 @@ interface ResolvedTarget {
   readonly repositories: readonly CloudSessionGitRepositoryTarget[];
 }
 
-/**
- * The chat's session and its worktree's repositories, for a non-waking read.
- * A Cowork chat has no checkout to read; a chat or worktree that is not the
- * caller's is 404.
- */
 async function resolveTarget(
   args: Pick<ReadArgs, 'userId' | 'chatId' | 'readRepositories'>,
 ): Promise<CloudSessionResult<ResolvedTarget>> {
@@ -201,7 +157,6 @@ async function resolveTarget(
   return { ok: true, value: { session, repositories } };
 }
 
-/** The base Core resolves committed and combined ranges against. */
 function baseFor(
   scope: CloudSessionGitScope,
   repository: CloudSessionGitRepositoryTarget,
@@ -223,12 +178,6 @@ function fileOf(
   };
 }
 
-/**
- * Whether a Core refusal belongs to one repository rather than the sandbox.
- * Git refusals (`GIT_*`: no base, no merge base, unborn HEAD, not ready) are
- * reported on that repository's entry; anything about the sandbox itself
- * (asleep, stopping, a generation change) fails the whole read.
- */
 function isRepositoryRefusal(error: unknown): error is CoreApiError & {
   readonly code: string;
 } {
@@ -239,12 +188,10 @@ function isRepositoryRefusal(error: unknown): error is CoreApiError & {
   );
 }
 
-/** One repository's entry (with its sample generation when read), or a refusal for the whole read. */
 type RepositoryRead =
   | {
       readonly kind: 'entry';
       readonly entry: CloudSessionGitChangesEntry;
-      /** Absent for an entry that was not sampled. */
       readonly generation?: string | null;
     }
   | { readonly kind: 'failure'; readonly failure: CloudSessionFailure };
@@ -315,7 +262,6 @@ async function readRepository(
   }
 }
 
-/** The one generation every OK entry agreed on, else null. */
 function agreedGeneration(reads: readonly RepositoryRead[]): string | null {
   const generations = new Set<string | null>();
   for (const read of reads) {
@@ -328,12 +274,6 @@ function agreedGeneration(reads: readonly RepositoryRead[]): string | null {
   return generation ?? null;
 }
 
-/**
- * The changes of the chat's worktree for one scope: every recorded
- * repository, or the one named by `repoId` (404 when the worktree has no
- * such repository). A repository-level git refusal is that repository's
- * entry; a sandbox-level one fails the read.
- */
 export async function readCloudSessionGitChanges(
   args: ReadArgs,
 ): Promise<CloudSessionResult<CloudSessionGitChanges>> {
@@ -367,10 +307,6 @@ export async function readCloudSessionGitChanges(
   };
 }
 
-/**
- * One path's patch in one repository of the chat's worktree. `repoId` may be
- * omitted only when the worktree has exactly one repository.
- */
 export async function readCloudSessionGitDiff(
   args: ReadArgs & { readonly path: string },
 ): Promise<CloudSessionResult<CloudSessionGitDiff>> {

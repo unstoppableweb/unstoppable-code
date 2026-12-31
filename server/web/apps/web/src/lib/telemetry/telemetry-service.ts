@@ -1,27 +1,18 @@
 import { requireNonPersonalOrganization } from '@/lib/teams/personal-organization';
-// ---------------------------------------------------------------------------
-// Telemetry ingest service (CAN-401).
-//
-// One combined nested upsert (workspace -> worktrees -> {turns, plans, PRs})
-// in a single transaction. Idempotent and amend-in-place at every level,
-// keyed by the client-stable id within its parent scope. Sensitive `body`
-// free-text is encrypted at rest here (after the stable externalId is known);
-// the plaintext rollup tier stays queryable without decryption.
-//
-// Mirrors `plan-service.ts` for error/parse shape; uses manual parsing (no
-// zod) and explicit enum maps (no `as` casting).
-// ---------------------------------------------------------------------------
 
 import {
   AGENT_TURN_SOURCES,
   type AgentTurnSource,
 } from '@canopy/protocol/observability';
+import { BotDecisionIdSchema } from '@canopy/protocol/canopy-core';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   RUN_SHARE_ID_SUFFIX,
   ATTENTION_DETAIL_MAX_CHARS,
+  DECISION_ALERT_BOT_NAME_MAX_CHARS,
   MAX_TELEMETRY_BODY_BYTES,
   MAX_TELEMETRY_ATTENTION_PER_REQUEST,
+  MAX_TELEMETRY_DECISION_ALERTS_PER_REQUEST,
   MAX_TELEMETRY_SHARE_BODY_BYTES,
   MAX_TELEMETRY_CLIENT_ID_LENGTH,
   MAX_TELEMETRY_CONTENT_HASH_LENGTH,
@@ -46,6 +37,8 @@ import {
   TELEMETRY_CHAT_MODES,
   TELEMETRY_ATTENTION_REASONS_BY_STATE,
   TELEMETRY_ATTENTION_STATES,
+  TELEMETRY_DECISION_ALERT_STATES,
+  type TelemetryDecisionAlert,
   TELEMETRY_EVENT_TYPES,
   TELEMETRY_OWNER_SCOPE_CONFLICT_CODE,
   type TelemetryOwnerScopeConflictErrorBody,
@@ -155,6 +148,10 @@ import {
   persistAttentionUpdates,
   type AttentionTransition,
 } from '@/lib/push/attention-notifier';
+import {
+  deliverDecisionAlerts,
+  type DecisionAlertDelivery,
+} from '@/lib/push/decision-notifier';
 import { resolveOrganizationGitHubConnection } from '@/lib/github/org-connection';
 import { writePrProvenance } from '@/lib/github/provenance-writer';
 import {
@@ -175,10 +172,6 @@ import {
 
 const logger = loggerFor('telemetry-service');
 
-// ===========================================================================
-// Errors.
-// ===========================================================================
-
 export class TelemetryServiceError extends Error {
   constructor(
     public readonly status: number,
@@ -197,7 +190,6 @@ class TelemetryParseError extends Error {
   }
 }
 
-/** Structured code for a source-organization consistency refusal (CAN-2948). */
 export const TELEMETRY_CROSS_ORGANIZATION_TARGET_CODE =
   'cross-organization-target';
 
@@ -274,9 +266,6 @@ export function serializeTelemetryError(error: unknown): Response | null {
       error,
       ...(field ? { field } : {}),
     });
-    // Typed against the shared contract so the wire body cannot drift from what
-    // the desktop outbox is documented to receive. The Prisma code and the
-    // offending column stay in the log line above, never on the wire.
     const body: TelemetryPermanentWriteErrorBody = {
       code: TELEMETRY_PERMANENT_WRITE_ERROR_CODE,
     };
@@ -291,10 +280,6 @@ export function serializeTelemetryError(error: unknown): Response | null {
     return Response.json({ error: error.message }, { status: 400 });
   }
   if (error instanceof SharedResourceAuthError) {
-    // Forward the structured code when there is one. The desktop flush loop
-    // branches on `code`, never on the prose message, so an org-lapse 403 that
-    // arrived without it was classified as transient and re-queued every 60s
-    // forever (CAN-2311).
     return Response.json(
       error.code === undefined
         ? { error: error.message }
@@ -302,8 +287,6 @@ export function serializeTelemetryError(error: unknown): Response | null {
       { status: error.status },
     );
   }
-  // Anything else (including crypto failures) is returned as a generic 500 by
-  // the route's rethrow path; the message is never leaked here.
   return null;
 }
 
@@ -375,10 +358,6 @@ function rememberPermanentWriteField(error: unknown, request: unknown): void {
   const field = findOutOfRangePrismaInt(request);
   if (field) permanentWriteFieldContexts.set(error, field);
 }
-
-// ===========================================================================
-// Enum maps (protocol union -> Prisma enum). Explicit, no `as` casting.
-// ===========================================================================
 
 const PROVIDER_MAP: Record<TelemetryProvider, TelemetryAgentProvider> = {
   claude: TelemetryAgentProvider.CLAUDE,
@@ -507,10 +486,6 @@ const PIPELINE_RUN_STATUS_MAP: Record<
   cancelled: PipelineRunStatus.CANCELLED,
 };
 
-// ===========================================================================
-// Parsing (manual, no zod).
-// ===========================================================================
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -528,22 +503,6 @@ function parseJsonObject(bodyText: string): Record<string, unknown> {
   return parsed;
 }
 
-// ---------------------------------------------------------------------------
-// Tolerant length clamping (Postel's law for rollup string fields).
-//
-// Over-length string fields are clamped to the storage bound rather than
-// rejected with a 400, so a single oversized id/label can never poison a whole
-// batch. Structural validations (enums, timestamps, required presence, byte
-// caps, count caps) stay hard 400s. Bounds come from the shared protocol
-// constants so the client and server can never drift.
-// ---------------------------------------------------------------------------
-
-/**
- * Tiny non-cryptographic FNV-1a 32-bit hash rendered as 8 lowercase hex chars.
- * Identical to the desktop client's `clampId` hash (`telemetry-mapping.ts`) so
- * a long id clamps to the same stored key whether the client or the server
- * performs the truncation.
- */
 function fnv1aHex(value: string): string {
   let hash = 0x811c9dc5;
   for (let i = 0; i < value.length; i += 1) {
@@ -553,25 +512,10 @@ function fnv1aHex(value: string): string {
   return (hash >>> 0).toString(16).padStart(8, '0');
 }
 
-/** Plain truncate a free-text/display string to at most `maxLength` chars. */
 function clampString(value: string, maxLength: number): string {
   return value.length <= maxLength ? value : value.slice(0, maxLength);
 }
 
-/**
- * Collision-safe clamp for correlation-key ids: short ids pass through; an
- * over-length id becomes `value.slice(0, maxLength - 9) + '~' + <8-hex hash>`
- * (exactly `maxLength` chars). Deterministic, so the same long id always clamps
- * to the same key on both client and server. The 32-bit FNV-1a suffix makes a
- * collision between two distinct long ids very low probability, not impossible
- * (hash collisions exist by definition) — it is a strong mitigation for the
- * `@@unique([worktreeId, clientTurnId])` / `clientPlanId` keys, not a guarantee.
- *
- * `maxLength` is expected to be >= 9 (callers pass 128). For a smaller bound the
- * `~` + 8-hex suffix cannot fit, so degrade to a plain truncation rather than
- * build a malformed/negative slice. Kept byte-identical to the client `clampId`
- * in `telemetry-mapping.ts` so the two sides never drift.
- */
 function clampId(value: string, maxLength: number): string {
   if (value.length <= maxLength) {
     return value;
@@ -582,10 +526,6 @@ function clampId(value: string, maxLength: number): string {
   return `${value.slice(0, maxLength - 9)}~${fnv1aHex(value)}`;
 }
 
-/**
- * Validate a required string field (type + optional non-emptiness) and clamp an
- * over-length value to `maxLength` instead of throwing.
- */
 function reqClampedString(
   obj: Record<string, unknown>,
   field: string,
@@ -602,7 +542,6 @@ function reqClampedString(
   return clampString(value, maxLength);
 }
 
-/** Like {@link reqClampedString} but for required, collision-safe id fields. */
 function reqClampedId(
   obj: Record<string, unknown>,
   field: string,
@@ -618,7 +557,6 @@ function reqClampedId(
   return clampId(value, maxLength);
 }
 
-/** Optional variant of {@link reqClampedString}. */
 function optClampedString(
   obj: Record<string, unknown>,
   field: string,
@@ -630,7 +568,6 @@ function optClampedString(
   return reqClampedString(obj, field, maxLength, { allowEmpty: true });
 }
 
-/** Optional variant of {@link reqClampedId}. */
 function optClampedId(
   obj: Record<string, unknown>,
   field: string,
@@ -777,10 +714,6 @@ function reqIso(obj: Record<string, unknown>, field: string): string {
   return value;
 }
 
-/**
- * Organization-project provenance (CAN-2948). The organization id is only an
- * optional consistency check; the catalog supplies the authoritative owner.
- */
 function optionalSourceProject(value: Record<string, unknown>): {
   sourceProjectId?: string;
   sourceOrganizationId?: string;
@@ -1118,9 +1051,6 @@ function parseTurn(value: unknown, bodyMaxBytes: number): TelemetryTurnPayload {
       'clientChatId',
       MAX_TELEMETRY_CLIENT_ID_LENGTH,
     ),
-    // Correlation key for turn-level feedback (CAN-1521). `clientTurnId` is
-    // clamp-rewritten client-side and cannot be reproduced here, so the
-    // renderer's per-turn message id is threaded through instead.
     clientUserMessageId: optClampedId(
       value,
       'clientUserMessageId',
@@ -1328,19 +1258,10 @@ function parseWorktree(
     value.notificationSpace === undefined
       ? undefined
       : notificationSpaceProvenanceSchema.safeParse(value.notificationSpace);
-  // Provenance only maps the upload to a notification space. A shape this
-  // server cannot read (a newer desktop) keeps default delivery for the space
-  // rather than rejecting the whole upload.
   if (provenance && !provenance.success)
     logger.warn('Ignoring unreadable notification space provenance', {
       issues: provenance.error.issues.length,
     });
-  // The space may differ from the uploaded worktree: a plan or review chat
-  // syncs under a placeholder workspace but belongs to the real worktree it
-  // serves. Identity always includes the authenticated user, so a declaration
-  // can only ever address the uploader's own preferences. A replica id that
-  // must be clamped could map to the wrong space, so its provenance is
-  // dropped (default delivery) rather than failing the upload.
   const replicaIdIsExact =
     workspaceIdIsExact &&
     typeof value.clientLocalId === 'string' &&
@@ -1349,8 +1270,6 @@ function parseWorktree(
     logger.warn('Ignoring notification space provenance for a clamped id');
   const notificationSpace =
     provenance?.success && replicaIdIsExact ? provenance.data : undefined;
-  // The relay id only routes a push tap to the uploader's computer, so an
-  // unreadable value is dropped rather than rejecting the upload.
   const sourceRelayDeviceId = isDeviceId(value.sourceRelayDeviceId)
     ? value.sourceRelayDeviceId
     : undefined;
@@ -1399,9 +1318,6 @@ function parseAttention(value: unknown): TelemetryAttention {
     throw new TelemetryParseError('attention entries must be objects');
   }
   const state = reqEnum(value, 'state', TELEMETRY_ATTENTION_STATES);
-  // Pairing comes from the shared contract, not a local copy: the enums and the
-  // table that partitions them have to move together or a newly wired desktop
-  // reason fails the entire ingest request instead of just its own entry.
   const reason = reqEnum(
     value,
     'reason',
@@ -1422,6 +1338,43 @@ function parseAttention(value: unknown): TelemetryAttention {
     reason,
     since: reqIso(value, 'since'),
     detail: optClampedString(value, 'detail', ATTENTION_DETAIL_MAX_CHARS),
+  };
+}
+
+function parseDecisionAlert(value: unknown): TelemetryDecisionAlert {
+  if (!isRecord(value)) {
+    throw new TelemetryParseError('decisionAlerts entries must be objects');
+  }
+  const decisionId = BotDecisionIdSchema.safeParse(value.decisionId);
+  if (!decisionId.success) {
+    throw new TelemetryParseError('decisionId must be a decision ID');
+  }
+  const state = reqEnum(value, 'state', TELEMETRY_DECISION_ALERT_STATES);
+  const title =
+    state === 'waiting'
+      ? optClampedString(value, 'title', ATTENTION_DETAIL_MAX_CHARS)
+      : undefined;
+  return {
+    decisionId: decisionId.data,
+    clientChatId: reqClampedId(
+      value,
+      'clientChatId',
+      MAX_TELEMETRY_CLIENT_ID_LENGTH,
+    ),
+    clientWorktreeId: reqClampedId(
+      value,
+      'clientWorktreeId',
+      MAX_TELEMETRY_CLIENT_ID_LENGTH,
+    ),
+    state,
+    since: new Date(reqIso(value, 'since')).toISOString(),
+    botName: reqClampedString(
+      value,
+      'botName',
+      DECISION_ALERT_BOT_NAME_MAX_CHARS,
+      { allowEmpty: true },
+    ),
+    ...(title ? { title } : {}),
   };
 }
 
@@ -1471,19 +1424,11 @@ export function parseIngestRequest(bodyText: string): TelemetryIngestRequest {
   if (attentionRaw.length > MAX_TELEMETRY_ATTENTION_PER_REQUEST) {
     throw new TelemetryParseError('too many attention entries in a request');
   }
+  const decisionAlertsRaw = parseArray(body.decisionAlerts, 'decisionAlerts');
+  if (decisionAlertsRaw.length > MAX_TELEMETRY_DECISION_ALERTS_PER_REQUEST) {
+    throw new TelemetryParseError('too many decisionAlerts in a request');
+  }
   const shareScope = optEnum(body, 'shareScope', TELEMETRY_SHARE_SCOPES);
-  // Only the explicit full-session run share (CAN-396) sets `fullSession`;
-  // normal ambient sync never sets it, so in practice ambient stays at the
-  // 1 MiB `MAX_TELEMETRY_BODY_BYTES` default. The relaxed 3 MiB cap is
-  // additionally gated to `private` scope (the only scope
-  // `ingestSessionForShare` ingests at), so it can never be unlocked on
-  // team/org sync. NOTE: `private` is also the scope ordinary personal ambient
-  // sync uses, so this gate is a guardrail for the normal client paths, not a
-  // hard boundary against a modified client — a caller asserting
-  // `fullSession: true` on a private payload still only writes its own
-  // USER-owned data, bounded by `MAX_TELEMETRY_SHARE_BODY_BYTES` (3 MiB, lowered
-  // so a single share turn still fits the client's 8 MiB ingest chunk target
-  // after JSON escaping).
   const fullSession = optBool(body, 'fullSession') === true;
   const fullSessionHonored = fullSession && shareScope === 'private';
   const bodyMaxBytes = fullSessionHonored
@@ -1514,6 +1459,7 @@ export function parseIngestRequest(bodyText: string): TelemetryIngestRequest {
   }
   const workspace = parseWorkspace(body.workspace, bodyMaxBytes);
   const attention = attentionRaw.map(parseAttention);
+  const decisionAlerts = decisionAlertsRaw.map(parseDecisionAlert);
   const worktreeIds = new Set(
     (workspace.worktrees ?? []).map((worktree) => worktree.clientLocalId),
   );
@@ -1522,19 +1468,23 @@ export function parseIngestRequest(bodyText: string): TelemetryIngestRequest {
       'attention entry references a worktree outside the request',
     );
   }
+  if (
+    decisionAlerts.some((entry) => !worktreeIds.has(entry.clientWorktreeId))
+  ) {
+    throw new TelemetryParseError(
+      'decision alert references a worktree outside the request',
+    );
+  }
   return {
     shareScope,
     teamId: shareScope === 'team' ? teamId : undefined,
     organizationId: shareScope === 'organization' ? organizationId : undefined,
     ...(fullSessionHonored ? { fullSession: true } : {}),
     ...(attention.length > 0 ? { attention } : {}),
+    ...(decisionAlerts.length > 0 ? { decisionAlerts } : {}),
     workspace,
   };
 }
-
-// ===========================================================================
-// Owner-scope freeze.
-// ===========================================================================
 
 interface StoredOwnerScope {
   ownerType: SharedResourceOwnerData['ownerType'];
@@ -1575,10 +1525,6 @@ function aadFor(
   });
 }
 
-// ===========================================================================
-// Encrypted-body write decision (shared by turns and plans).
-// ===========================================================================
-
 interface BodyWrite {
   encryptedBody?: string;
   keyVersion?: string;
@@ -1586,7 +1532,7 @@ interface BodyWrite {
 }
 
 interface ExistingBodyRow {
-  encryptedBody: string | null;
+  hasEncryptedBody: boolean;
   bodyArchiveKey?: string | null;
   contentHash: string | null;
 }
@@ -1598,19 +1544,15 @@ function computeBodyWrite(
   ownerData: SharedResourceOwnerData,
   env: TelemetryEnv,
 ): BodyWrite {
-  // Metadata-only amend: do not touch the stored body/keyVersion/contentHash.
   if (body === undefined) {
     return {};
   }
   const bodyContentHash = createHash('sha256').update(body).digest('hex');
-  // No-op short-circuit: body unchanged. The client may send `contentHash` as a
-  // cache hint, but write suppression uses the server-derived hash only.
   if (
     existing !== null &&
     existing.contentHash !== null &&
     existing.contentHash === bodyContentHash &&
-    (existing.encryptedBody !== null ||
-      (existing.bodyArchiveKey ?? null) !== null)
+    (existing.hasEncryptedBody || (existing.bodyArchiveKey ?? null) !== null)
   ) {
     return {};
   }
@@ -1625,10 +1567,6 @@ function computeBodyWrite(
     contentHash: bodyContentHash,
   };
 }
-
-// ===========================================================================
-// Per-entity upserts.
-// ===========================================================================
 
 const OWNER_SELECT = {
   ownerType: true,
@@ -1736,11 +1674,6 @@ async function upsertWorktree(
 
   if (existing) {
     assertOwnerScopeUnchanged(existing, ownerData);
-    // Worktree identity is workspace-scoped (CAN-1482).
-    // Only stamp `summaryUpdatedAt` when the incoming summary actually differs
-    // from the stored one. A re-sync that re-sends an unchanged summary must
-    // not bump the timestamp (which would resurface a stale worktree_updated
-    // feed item).
     const summaryChanged =
       worktree.summary !== undefined &&
       worktree.summary !== (existing.summary ?? undefined);
@@ -1756,8 +1689,6 @@ async function upsertWorktree(
         ...(worktree.sourceClientLocalId !== undefined
           ? { sourceClientLocalId: worktree.sourceClientLocalId }
           : {}),
-        // An upload without a relay id (an older desktop, or one whose relay
-        // has not started) keeps the stored id instead of clearing it.
         ...(worktree.sourceRelayDeviceId !== undefined
           ? { sourceRelayDeviceId: worktree.sourceRelayDeviceId }
           : {}),
@@ -1772,8 +1703,6 @@ async function upsertWorktree(
     return updated;
   }
 
-  // First insert: stamp `summaryUpdatedAt` only when a summary is present so a
-  // brand-new worktree with a summary surfaces a worktree_updated item.
   const hasSummary =
     worktree.summary !== undefined && worktree.summary.length > 0;
   const created = await tx.worktree.create({
@@ -2027,9 +1956,6 @@ async function replaceToolCounts(
       });
     }
   }
-  // An all-zero (or empty) count map resolves to no rows. Skip the
-  // delete-then-recreate entirely so an amend that omits real counts neither
-  // wipes existing rows nor incurs two no-op round-trips.
   if (rows.length === 0) {
     return;
   }
@@ -2037,23 +1963,6 @@ async function replaceToolCounts(
   await tx.transcriptTurnToolCount.createMany({ data: rows });
 }
 
-/**
- * Record the provider subscription account that drove an attributed turn so
- * org admins can see and price the finite set of accounts their team uses.
- * No-op for AI-Credits-routed turns (billed to UD credits, not a native
- * subscription) and turns with no attributed account. Advances the identity
- * metadata only when the turn is newer than the last one recorded, so
- * out-of-order deliveries don't rewind `lastSeenAt`/`planType`.
- *
- * Intentionally scoped to ORGANIZATION-shared turns: callers gate on
- * `ownerData.ownerOrganizationId !== null`. TEAM-shared turns still write the
- * denormalized `provider_account_*` columns onto `transcript_turns` (so the
- * team-scoped billed-cost rollup can estimate spend), but they do NOT surface a
- * row here, because that would expose team-private account identities on the
- * org-level Subscription Pricing settings page. The org pricing/override table
- * (fed by this row) and the team-stats billed-cost estimate are therefore
- * deliberately different scopes and can report different account sets.
- */
 async function upsertProviderSubscriptionAccount(
   tx: Prisma.TransactionClient,
   organizationId: number,
@@ -2067,12 +1976,6 @@ async function upsertProviderSubscriptionAccount(
     return;
   }
   const startedAt = new Date(turn.startedAt);
-  // Atomic create-or-touch. Using upsert (native INSERT ... ON CONFLICT on the
-  // organizationId_accountKey unique constraint) avoids the check-then-create
-  // race where two concurrent first-ever deliveries both observe no row and the
-  // second create violates @@unique([organizationId, accountKey]). Inside the
-  // ingest tx that P2002 would poison the transaction and roll back the whole
-  // turn delivery, not just this account row.
   await tx.providerSubscriptionAccount.upsert({
     where: {
       organizationId_accountKey: {
@@ -2091,10 +1994,6 @@ async function upsertProviderSubscriptionAccount(
     },
     update: {},
   });
-  // Advance the identity metadata only when this turn is newer than what is
-  // recorded, so out-of-order deliveries don't rewind lastSeenAt/planType. The
-  // lastSeenAt guard also makes the freshly-created row (lastSeenAt === startedAt)
-  // a no-op here.
   await tx.providerSubscriptionAccount.updateMany({
     where: {
       organizationId,
@@ -2119,10 +2018,6 @@ async function upsertTurn(
   memoryExcluded: boolean,
 ): Promise<TelemetryTurnRef> {
   if (turn.clientUserMessageId !== undefined) {
-    // Debit reconciliation locks the durable decision before touching any
-    // matching transcript turns. Take the same stable lock first so a first
-    // telemetry insert cannot read unsettled routing evidence while the
-    // reconciler observes no row and permanently loses its backfill target.
     await tx.$queryRaw`
       SELECT id
       FROM model_routing_decisions
@@ -2131,8 +2026,8 @@ async function upsertTurn(
       FOR UPDATE
     `;
   }
-  await tx.$queryRaw`
-    SELECT id
+  const lockedTurns = await tx.$queryRaw<{ hasEncryptedBody: boolean }[]>`
+    SELECT id, encrypted_body IS NOT NULL AS "hasEncryptedBody"
     FROM transcript_turns
     WHERE worktree_id = ${worktreeId}
       AND client_turn_id = ${turn.clientTurnId}
@@ -2145,7 +2040,6 @@ async function upsertTurn(
     select: {
       id: true,
       externalId: true,
-      encryptedBody: true,
       bodyArchiveKey: true,
       contentHash: true,
       modelRoutingJson: true,
@@ -2161,7 +2055,10 @@ async function upsertTurn(
   const externalId = existing?.externalId ?? randomUUID();
   const bodyWrite = computeBodyWrite(
     turn.body,
-    existing,
+    existing && {
+      ...existing,
+      hasEncryptedBody: lockedTurns.some((row) => row.hasEncryptedBody),
+    },
     externalId,
     ownerData,
     env,
@@ -2184,17 +2081,9 @@ async function upsertTurn(
       data: {
         memoryExcluded: existing.memoryExcluded || memoryExcluded,
         ...metadata,
-        // Sticky: a re-upload after the armed watcher fired must not make the
-        // turn look finished while its continuation is still running.
         awaitingWake: existing.awaitingWake || metadata.awaitingWake,
         ...(turn.summary !== undefined ? { summary: turn.summary } : {}),
         ...bodyWrite,
-        // CAN-2622: a body lives in exactly one place. When an amend writes a
-        // fresh envelope onto a previously archived turn, the old pointer must
-        // go with it — otherwise the row reads hot while GC still counts the
-        // stale object as live, and `bodyPlaintextBytes`/`bodyArchivedAt`
-        // describe a body that is no longer the row's. Nulling the pointer also
-        // fires the delete-enqueue trigger, so the orphan is swept.
         ...(bodyWrite.encryptedBody !== undefined &&
         (existing.bodyArchiveKey ?? null) !== null
           ? {
@@ -2204,6 +2093,7 @@ async function upsertTurn(
             }
           : {}),
       },
+      select: { id: true },
     });
     await replaceToolCounts(tx, existing.id, turn.toolCounts);
     if (ownerData.ownerOrganizationId !== null) {
@@ -2270,7 +2160,10 @@ async function upsertPlan(
   const externalId = existing?.externalId ?? randomUUID();
   const bodyWrite = computeBodyWrite(
     plan.body,
-    existing,
+    existing && {
+      ...existing,
+      hasEncryptedBody: existing.encryptedBody !== null,
+    },
     externalId,
     ownerData,
     env,
@@ -2296,6 +2189,7 @@ async function upsertPlan(
         ...(plan.summary !== undefined ? { summary: plan.summary } : {}),
         ...bodyWrite,
       },
+      select: { id: true },
     });
     return { clientPlanId: plan.clientPlanId, externalId };
   }
@@ -2318,26 +2212,10 @@ async function upsertPlan(
   return { clientPlanId: plan.clientPlanId, externalId };
 }
 
-// ===========================================================================
-// Authoritative pull-request enrichment (CAN-405).
-//
-// When the owning org has connected the GitHub App, fetch authoritative PR data
-// from GitHub before the ingest transaction and override the client-supplied
-// fields in place. Best-effort throughout: any failure falls back to client
-// data and never fails or stalls ingest. USER-scoped records are never touched.
-// ===========================================================================
-
-/** Freshness throttle window for re-fetching authoritative PR data. */
 const AUTHORITATIVE_PR_TTL_MS = 5 * 60 * 1000;
 
-/**
- * Max concurrent GitHub PR fetches during enrichment. Bounds worst-case
- * wall-clock latency (this runs outside the ingest transaction) while staying
- * well under GitHub's installation-token rate limits.
- */
 const AUTHORITATIVE_PR_FETCH_CONCURRENCY = 5;
 
-/** Verified GitHub fields that override the client-supplied PR row in place. */
 interface PrAuthoritativeOverride {
   state: PullRequestState;
   mergedAt: Date | null;
@@ -2353,8 +2231,6 @@ function prOverrideKey(
   repoId: string,
   prNumber: number,
 ): string {
-  // JSON-encode the tuple so the key is unambiguous (no separator can appear
-  // inside an encoded element) and stays human-readable in logs/debugging.
   return JSON.stringify([worktreeClientLocalId, repoId, prNumber]);
 }
 
@@ -2396,11 +2272,6 @@ async function enrichPullRequestsFromGitHub(
       return overrides;
     }
 
-    // Freshness pre-read (outside the ingest transaction): existing
-    // authoritative timestamp/state plus the previously-verified fields per
-    // (worktree, repoId, prNumber). The non-state fields are needed so the
-    // TTL-skip path can preserve authoritative data instead of letting
-    // client-supplied values clobber it.
     const existingRows = await prisma.worktreePullRequest.findMany({
       where: {
         createdByUserId: user.id,
@@ -2459,11 +2330,6 @@ async function enrichPullRequestsFromGitHub(
       const key = prOverrideKey(worktreeClientLocalId, pr.repoId, pr.prNumber);
       const clientState = PR_STATE_MAP[pr.state];
       const existing = existingByKey.get(key);
-      // Throttle: skip the refetch when recently verified AND the client still
-      // reports the same state. Seed an override from the previously-verified
-      // row so the upsert re-writes the authoritative fields in place rather
-      // than overwriting them with (possibly null/stale) client values, while
-      // leaving the existing `authoritativeFetchedAt` marker untouched.
       if (
         existing?.authoritativeFetchedAt &&
         now.getTime() - existing.authoritativeFetchedAt.getTime() <
@@ -2489,8 +2355,6 @@ async function enrichPullRequestsFromGitHub(
       toFetch.push({ key, parsed });
     }
 
-    // Bounded-concurrency fetch: cap simultaneous GitHub round-trips so a large
-    // PR set cannot serialize into a long wall-clock stall before ingest.
     for (
       let i = 0;
       i < toFetch.length;
@@ -2509,7 +2373,6 @@ async function enrichPullRequestsFromGitHub(
       );
       results.forEach((result, idx) => {
         if (result.status !== 'fulfilled') {
-          // Best-effort: GitHub error/timeout keeps the client-supplied values.
           return;
         }
         const gh = result.value;
@@ -2525,17 +2388,11 @@ async function enrichPullRequestsFromGitHub(
       });
     }
   } catch {
-    // Never let enrichment fail or stall ingest.
     return overrides;
   }
   return overrides;
 }
 
-/**
- * `upsertPullRequest` result: the wire ref plus the worktree the persisted row
- * actually lives on. A cross-worktree URL adoption (CAN-2755) keeps the row on
- * its original worktree, which post-commit consumers must be told about.
- */
 interface PersistedPullRequest {
   ref: TelemetryPullRequestRef;
   worktreeId: number;
@@ -2550,10 +2407,6 @@ async function upsertPullRequest(
   override?: PrAuthoritativeOverride,
 ): Promise<PersistedPullRequest> {
   const ownerScopeKey = pullRequestOwnerScopeKey(ownerData);
-  // `(worktreeId, repoId, prNumber)` is the storage key, not the PR identity
-  // (CAN-2755). The row holding it is only "this PR" when its URL agrees; a
-  // different URL means another PR (a fork twin) or a legacy mislabel occupies
-  // the slot, and adopting it would rewrite that row's URL onto this PR.
   const occupant = await tx.worktreePullRequest.findUnique({
     where: {
       worktreeId_repoId_prNumber: {
@@ -2569,11 +2422,6 @@ async function upsertPullRequest(
     assertOwnerScopeUnchanged(existing, ownerData);
   }
 
-  // When an org GitHub connection produced authoritative data, the verified
-  // GitHub fields override the client-supplied ones in place (state / merge /
-  // open instant / diff stats). `checkStatus`/`reviewStatus` stay client-sourced.
-  // `authoritativeFetchedAt` is stamped only when overriding, so freshness-skip
-  // re-syncs leave the existing marker untouched.
   const mutable = {
     repoName: pr.repoName,
     prUrl: pr.prUrl,
@@ -2618,13 +2466,6 @@ async function upsertPullRequest(
     };
   }
 
-  // No same-URL row on this worktree. Look for the same PR under this creator
-  // + owner scope on ANY worktree: the reconciliation sweep re-ingests merged
-  // PRs under a synthetic worktree and a canonical repo id, while legacy rows
-  // carry the worktree name as repo id. Adopt the existing row — keeping its
-  // original worktree — and repair its identity fields. `ownerScopeKey` is a
-  // STORED generated column mirrored by `pullRequestOwnerScopeKey`; the scope
-  // is part of the lookup, so `assertOwnerScopeUnchanged` holds by construction.
   const urlMatch = await tx.worktreePullRequest.findFirst({
     where: {
       createdByUserId: user.id,
@@ -2641,11 +2482,6 @@ async function upsertPullRequest(
     },
   });
   if (urlMatch) {
-    // Repair `repoId`/`prNumber` in place ONLY when the row's target storage
-    // key is free (or its own). A survivor whose repair the migration guard
-    // skipped can still be occupied by an unrelated row, and a storage-key
-    // P2002 is deliberately not an identity race, so it would fail the whole
-    // ingest for good. Left unrepaired, the row stays findable by URL.
     const identityChanged =
       urlMatch.repoId !== pr.repoId || urlMatch.prNumber !== pr.prNumber;
     let repairIdentity = false;
@@ -2673,8 +2509,6 @@ async function upsertPullRequest(
           }
         : mutable,
     });
-    // The adopted row keeps its ORIGINAL worktree; report it so post-commit
-    // consumers (feed publish, provenance) include that worktree.
     return {
       ref: {
         repoId: pr.repoId,
@@ -2686,11 +2520,6 @@ async function upsertPullRequest(
   }
 
   if (occupant) {
-    // The slot is held by a row with a different URL and no row exists for
-    // this URL. This worktree's (repo, number) slot now reports a different
-    // PR, so re-point the row — the behavior that predates the identity key.
-    // The URL rewrite cannot collide with the identity index: the lookup
-    // above just proved no row for this URL exists in this scope.
     assertOwnerScopeUnchanged(occupant, ownerData);
     await tx.worktreePullRequest.update({
       where: { id: occupant.id },
@@ -2706,11 +2535,6 @@ async function upsertPullRequest(
     };
   }
 
-  // A concurrent ingest can still win the identity insert between the url
-  // lookup above and this create. Postgres aborts the surrounding transaction
-  // on the unique violation, so there is no in-transaction recovery:
-  // `ingestTelemetry` retries the whole transaction once on
-  // `isPullRequestIdentityConflict`.
   const created = await tx.worktreePullRequest.create({
     data: {
       ...mutable,
@@ -2752,12 +2576,6 @@ async function upsertPipelineRun(
     assertOwnerScopeUnchanged(existing, ownerData);
   }
 
-  // Always-safe metadata that any (re)sync may refresh.
-  //
-  // `agentStepCount` is deliberately absent-preserving rather than
-  // `?? null`: the client only counts agent steps that actually started, so it
-  // omits the field on `RUNNING` payloads. Coercing that absence to `null`
-  // would let a replayed RUNNING payload erase a terminal record's real count.
   const metadata = {
     pipelineId: run.pipelineId,
     pipelineName: run.pipelineName,
@@ -2769,8 +2587,6 @@ async function upsertPipelineRun(
       : { agentStepCount: run.agentStepCount }),
     retryCount: run.retryCount ?? null,
   };
-  // Status/completion fields move a record forward to a terminal state but must
-  // never roll one backward (see the downgrade guard below).
   const statusFields = {
     status: PIPELINE_RUN_STATUS_MAP[run.status],
     completedAt: run.completedAt ? new Date(run.completedAt) : null,
@@ -2779,9 +2595,6 @@ async function upsertPipelineRun(
   const mutable = { ...metadata, ...statusFields };
 
   if (existing) {
-    // A replayed `RUNNING` payload (e.g. resent from the desktop queue after a
-    // crash, before the terminal event was recorded) must not overwrite a
-    // terminal record back to `RUNNING`. Refresh metadata only in that case.
     const wouldDowngrade =
       statusFields.status === PipelineRunStatus.RUNNING &&
       existing.status !== PipelineRunStatus.RUNNING;
@@ -2811,14 +2624,6 @@ async function upsertPipelineRun(
   };
 }
 
-/**
- * Idempotently append summary-history snapshots for a worktree. Keyed by
- * `(worktreeId, clientSnapshotId)` with `skipDuplicates`, so re-syncs and
- * debounce coalescing never duplicate a snapshot. No owner columns are stored:
- * ACL for the history endpoint is enforced at the parent worktree. Returns the
- * `(clientSnapshotId → externalId)` refs for every snapshot seen this request
- * (both freshly inserted and already present).
- */
 async function appendWorktreeSummaries(
   tx: Prisma.TransactionClient,
   worktreeId: number,
@@ -2838,8 +2643,6 @@ async function appendWorktreeSummaries(
     })),
     skipDuplicates: true,
   });
-  // createMany does not return rows; look up external ids for every snapshot id
-  // in this request so the client can record the mapping.
   const rows = await tx.worktreeSummary.findMany({
     where: {
       worktreeId,
@@ -2855,34 +2658,12 @@ async function appendWorktreeSummaries(
   }));
 }
 
-// ===========================================================================
-// Public entry point.
-// ===========================================================================
-
-/**
- * Re-exported so route handlers, tests, and the desktop error branch reference
- * one constant instead of a duplicated string literal.
- */
 export { TELEMETRY_SCOPE_PROHIBITED_CODE } from '@canopy/protocol/telemetry';
 
-/**
- * How long a user's org prohibition set is memoized in-process. Ingest is the
- * hottest authenticated endpoint here, so the policy lookup must not become a
- * per-request query. A stale ALLOW for a few seconds is acceptable: the client
- * filters too, and this is the narrow window between an admin's change and the
- * client's next enforced-settings re-probe.
- */
 const PROHIBITED_SCOPES_TTL_MS = 30_000;
 
-/** Hard cap on memo entries, so a busy instance cannot grow it without bound. */
 const PROHIBITED_SCOPES_CACHE_MAX = 5_000;
 
-/**
- * How many entries one cap-hit eviction drops. Evicting a batch rather than a
- * single entry keeps a saturated instance from re-hitting the cap on every
- * subsequent ingest; evicting rather than `clear()`ing keeps it from dumping
- * every warm user at once and stampeding the policy query.
- */
 const PROHIBITED_SCOPES_EVICT_BATCH = 100;
 
 interface ProhibitedScopesCacheEntry {
@@ -2892,27 +2673,16 @@ interface ProhibitedScopesCacheEntry {
 
 const prohibitedScopesCache = new Map<number, ProhibitedScopesCacheEntry>();
 
-/** Test seam: drop every memoized prohibition set. */
 export function clearProhibitedTelemetryScopesCache(): void {
   prohibitedScopesCache.clear();
 }
 
-/**
- * Drop the memoized prohibition set for specific users.
- *
- * Called by the org config write path (`updateOrganizationConfig`) so an admin's
- * policy change takes effect on the next ingest instead of waiting out
- * {@link PROHIBITED_SCOPES_TTL_MS}. The memo's stale-ALLOW window is acceptable
- * for propagation delay; it is not acceptable as the ONLY thing standing between
- * a just-saved prohibition and an upload.
- */
 export function invalidateProhibitedTelemetryScopesForOrganization(
   organizationId: number,
 ): void {
   prohibitedScopesCache.delete(organizationId);
 }
 
-/** Drop the oldest-written entries once the memo hits its cap. */
 function evictOldestProhibitedScopes(): void {
   let remaining = PROHIBITED_SCOPES_EVICT_BATCH;
   for (const organizationId of prohibitedScopesCache.keys()) {
@@ -2934,9 +2704,6 @@ async function loadProhibitedScopesForOrganization(
   }
   const scopes =
     await resolveProhibitedTelemetryScopesForOrganization(organizationId);
-  // A `Map` iterates in insertion order and re-`set`ting an existing key does
-  // NOT move it, so the delete-then-set keeps eviction order meaningful
-  // (oldest write first) rather than pinning whoever happened to arrive first.
   prohibitedScopesCache.delete(organizationId);
   if (prohibitedScopesCache.size >= PROHIBITED_SCOPES_CACHE_MAX) {
     evictOldestProhibitedScopes();
@@ -2948,14 +2715,6 @@ async function loadProhibitedScopesForOrganization(
   return scopes;
 }
 
-/**
- * Constrain the parameter to the closed scope union rather than a bare
- * `string`. The consumer side (`TelemetryScopeProhibitedErrorBody.scope`) is
- * already narrowed; narrowing the producer is the half that actually keeps an
- * invalid or newly-added scope key from reaching the wire, because a new scope
- * added to `TelemetryEnforcedScopeMap` now fails to compile here until it is
- * handled explicitly.
- */
 function rejectProhibitedScope(scope: TelemetryProhibitedScopeKey): never {
   const message = `Your organization prohibits sharing ${scope}`;
   throw new TelemetryServiceError(403, message, {
@@ -2965,15 +2724,6 @@ function rejectProhibitedScope(scope: TelemetryProhibitedScopeKey): never {
   });
 }
 
-/**
- * Server-side half of the two-way data-sharing enforcement: reject an ingest
- * carrying a scope one of the uploader's orgs PROHIBITS.
- *
- * Applies at EVERY share scope, `private` included — a prohibition means the
- * data never leaves the member's machine, not merely that the org does not
- * receive it. That is also what covers the run-share upload, which writes
- * USER-owned rows through this same endpoint.
- */
 export function assertIngestAllowedByOrgPolicy(
   request: TelemetryIngestRequest,
   prohibited: ProhibitedTelemetryScopes,
@@ -2986,8 +2736,6 @@ export function assertIngestAllowedByOrgPolicy(
   ) {
     return;
   }
-  // The workspace/worktree/turn envelope IS metadata, so nothing in a request
-  // can survive a metadata prohibition.
   if (prohibited.metadata) {
     rejectProhibitedScope('metadata');
   }
@@ -3007,9 +2755,6 @@ export function assertIngestAllowedByOrgPolicy(
       prohibited.summaries &&
       ((typeof worktree.summary === 'string' && worktree.summary.length > 0) ||
         (worktree.summaries ?? []).length > 0 ||
-        // `TelemetryTurnPayload.summary` is the per-turn plaintext search
-        // abstract. The shipping client never populates it, but this gate exists
-        // precisely so enforcement does not depend on client behavior.
         (worktree.turns ?? []).some(
           (turn) => typeof turn.summary === 'string' && turn.summary.length > 0,
         ))
@@ -3019,10 +2764,11 @@ export function assertIngestAllowedByOrgPolicy(
   }
   if (
     prohibited.transcripts &&
-    (request.attention ?? []).some(
+    ((request.attention ?? []).some(
       (attention) =>
         typeof attention.detail === 'string' && attention.detail.length > 0,
-    )
+    ) ||
+      (request.decisionAlerts ?? []).some((alert) => alert.title !== undefined))
   ) {
     rejectProhibitedScope('transcripts');
   }
@@ -3037,12 +2783,9 @@ function sourceProjectConflict(): never {
   });
 }
 
-/**
- * Whether an upload carries activity rather than only its worktree envelope:
- * turns, plans, pull requests, pipeline runs, AI recaps, or attention.
- */
 function carriesWorktreeActivity(request: TelemetryIngestRequest): boolean {
   if ((request.attention ?? []).length > 0) return true;
+  if ((request.decisionAlerts ?? []).length > 0) return true;
   return (request.workspace.worktrees ?? []).some(
     (worktree) =>
       (worktree.turns ?? []).length > 0 ||
@@ -3054,13 +2797,6 @@ function carriesWorktreeActivity(request: TelemetryIngestRequest): boolean {
   );
 }
 
-/**
- * Personal work counts only as Personal (CAN-3515). An upload with no tracked
- * source is Personal work: an organization or team may hold its worktree
- * envelope, which a shared container uses as its anchor, but never its
- * activity. The refusal reuses the tracked-source code, which shipped desktops
- * already treat as terminal for that target, so older builds stop retrying.
- */
 function assertPersonalWorkEnvelopeOnly(request: TelemetryIngestRequest): void {
   if (!carriesWorktreeActivity(request)) return;
   const message = 'Personal activity can only be uploaded to private scope';
@@ -3070,17 +2806,6 @@ function assertPersonalWorkEnvelopeOnly(request: TelemetryIngestRequest): void {
   });
 }
 
-/**
- * Activity counts only for the scope that owns the work (CAN-3296, CAN-3515).
- * Tracked-source telemetry may reach private or owner-organization targets; a
- * stored binding enforces provenance even when omitted. Work with no tracked
- * source is Personal, so an organization or team target may receive only its
- * envelope. Returns whether the workspace is tracked.
- *
- * The server cannot tell a Personal member's own private upload of org-owned
- * work (their "Just me" preference) from a misfiled one, so private uploads are
- * not refused here; desktop owner resolution is the authority for that.
- */
 export async function assertTargetMatchesSourceOrganization(
   user: CurrentCanopyApiUser,
   request: TelemetryIngestRequest,
@@ -3100,8 +2825,6 @@ export async function assertTargetMatchesSourceOrganization(
   const sourceProjectId = request.workspace.sourceProjectId;
   const boundSourceId = binding?.trackedWorkspace.externalId;
   const sourceId = boundSourceId ?? sourceProjectId;
-  // Unbound Personal and legacy payloads make no organization-project claim.
-  // A stored binding supplies the source even when provenance is omitted.
   if (sourceId === undefined) {
     if (ownerData.ownerType !== 'USER') assertPersonalWorkEnvelopeOnly(request);
     return false;
@@ -3166,7 +2889,6 @@ export async function assertTargetMatchesSourceOrganization(
     });
   }
   if (binding === null) {
-    // An empty update preserves the winner of concurrent first-bind requests.
     const stored = await tx.telemetryWorkspaceTrackedBinding.upsert({
       where: { workspaceId },
       create: {
@@ -3179,8 +2901,6 @@ export async function assertTargetMatchesSourceOrganization(
     if (stored.trackedWorkspaceId !== source.id) {
       sourceProjectConflict();
     }
-    // Match deleteSharedRun's hard delete; dependent rows cascade and feed
-    // cards disappear on the next query. It performs no realtime retraction.
     await tx.sharedRun.deleteMany({
       where: { ownerType: { not: 'USER' }, worktree: { workspaceId } },
     });
@@ -3188,10 +2908,8 @@ export async function assertTargetMatchesSourceOrganization(
   return true;
 }
 
-/** Ingest transaction attempts, counting the first. */
 const INGEST_MAX_ATTEMPTS = 3;
 
-/** 50–100 ms after the first abort, 100–150 ms after the second. */
 function delayBeforeIngestRetry(attempt: number): Promise<void> {
   const ms = 50 * attempt + Math.floor(Math.random() * 50);
   return new Promise((resolve) => {
@@ -3235,9 +2953,6 @@ export async function ingestTelemetry(
     );
   }
 
-  // Authoritative PR enrichment runs strictly outside the transaction: it may
-  // call GitHub over the network, and a slow/failed call must never hold the
-  // ingest transaction open. Failures fall back to client-supplied data.
   const prOverrides = await enrichPullRequestsFromGitHub(
     user,
     request.workspace.clientLocalId,
@@ -3245,24 +2960,6 @@ export async function ingestTelemetry(
     ownerData,
   );
 
-  // Internal ids of every worktree upserted in this ingest, collected so the
-  // post-commit realtime publish can re-derive their feed items. Populated
-  // inside the transaction but only read after it commits.
-  // The whole ingest runs in one interactive transaction. A concurrent ingest
-  // can win a `worktree_pull_requests` unique between `upsertPullRequest`'s
-  // lookups and its write (CAN-2755): the identity index on create, or the
-  // storage key between the holder probe and the identity repair. Postgres
-  // then aborts THIS transaction, so the only recovery is to run it again
-  // from a fresh boundary, where the lookups observe the winner. One retry:
-  // the second attempt cannot lose the same race to a row that now exists,
-  // and any other failure surfaces unchanged.
-  //
-  // A deadlock or serialization abort is replayed too, up to
-  // INGEST_MAX_ATTEMPTS in all with a short jittered wait. The Statistics
-  // rollup triggers (docs/telemetry-rollups.md) make concurrent ingests by one
-  // author share rollup rows, and each turn is its own statement, so two
-  // ingests can lock them in opposite orders. Postgres aborts one and rolls it
-  // back whole, so it replays like the conflict retry above.
   const runIngestTransaction = async (): Promise<{
     result: TelemetryIngestResponse;
     touchedWorktreeIds: number[];
@@ -3270,12 +2967,14 @@ export async function ingestTelemetry(
     productActivityCandidates: ProductActivityEventRow[];
     hasTrackedBinding: boolean;
     attentionTransitions: AttentionTransition[];
+    decisionDeliveries: DecisionAlertDelivery[];
   }> => {
     const touchedWorktreeIds: number[] = [];
     const memoryEpisodeCandidates: MemoryEpisodeCandidate[] = [];
     const productActivityCandidates: ProductActivityEventRow[] = [];
     let hasTrackedBinding = false;
     const attentionTransitions: AttentionTransition[] = [];
+    const decisionDeliveries: DecisionAlertDelivery[] = [];
 
     const result = await prisma.$transaction(
       async (tx) => {
@@ -3286,8 +2985,6 @@ export async function ingestTelemetry(
           ownerData,
         );
 
-        // The workspace write holds its row lock through this transaction,
-        // serializing first binds with amendments that omit source fields.
         hasTrackedBinding = await assertTargetMatchesSourceOrganization(
           user,
           request,
@@ -3306,8 +3003,6 @@ export async function ingestTelemetry(
           request.workspace.memoryExcluded === true ||
           trackedSource?.trackedWorkspace.privateMemory === true;
 
-        // Presence of Personal work never counts for an organization or team
-        // (CAN-3515); its envelope is stored without it.
         const personalEnvelope =
           !hasTrackedBinding && ownerData.ownerType !== 'USER';
         const worktreeRefs: TelemetryWorktreeRef[] = [];
@@ -3355,6 +3050,21 @@ export async function ingestTelemetry(
                 (entry) => entry.clientWorktreeId === worktree.clientLocalId,
               ),
             )),
+          );
+
+          decisionDeliveries.push(
+            ...(request.decisionAlerts ?? [])
+              .filter(
+                (entry) => entry.clientWorktreeId === worktree.clientLocalId,
+              )
+              .map((alert) => ({
+                userId: user.id,
+                worktreeExternalId: worktreeRow.externalId,
+                sourceClientWorktreeId:
+                  worktree.sourceClientLocalId ?? worktree.clientLocalId,
+                sourceRelayDeviceId: worktreeRow.sourceRelayDeviceId,
+                alert,
+              })),
           );
 
           const turns: TelemetryTurnRef[] = [];
@@ -3428,9 +3138,6 @@ export async function ingestTelemetry(
               ),
             );
             pullRequests.push(persisted.ref);
-            // A URL match may live on another worktree (CAN-2755); the post-commit
-            // feed publish and provenance writer filter by these ids, so include
-            // the worktree the row actually sits on.
             if (!touchedWorktreeIds.includes(persisted.worktreeId)) {
               touchedWorktreeIds.push(persisted.worktreeId);
             }
@@ -3478,6 +3185,7 @@ export async function ingestTelemetry(
       productActivityCandidates,
       hasTrackedBinding,
       attentionTransitions,
+      decisionDeliveries,
     };
   };
 
@@ -3510,19 +3218,12 @@ export async function ingestTelemetry(
     productActivityCandidates,
     hasTrackedBinding,
     attentionTransitions,
+    decisionDeliveries,
   } = ingest;
 
-  // Attention is the urgent part of this ingest. Its state has committed, but
-  // the desktop keeps the request queued until it receives a successful
-  // response. Propagate transient delivery failures so the same idempotent
-  // ingest retries rows whose notifiedAt is still null.
   await notifyAttentionTransitions(attentionTransitions);
+  await deliverDecisionAlerts(decisionDeliveries);
 
-  // Post-commit, best-effort realtime publish: re-derive and emit `feed.item`
-  // events for the touched worktrees so team/org feed clients update live.
-  // Runs only after the transaction commits (rollbacks emit nothing) and never
-  // throws — `publishFeedItemsForWorktrees` swallows its own errors and skips
-  // USER-private scope, so it can never affect the ingest result.
   await publishFeedItemsForWorktrees(
     feedScopeFromOwner(ownerData),
     touchedWorktreeIds,
@@ -3537,25 +3238,13 @@ export async function ingestTelemetry(
     });
   }
 
-  // D25: tracked activity cannot enter organization-wide memory or content-bearing
-  // PR provenance until both source authorization and object audiences are enforced.
   if (hasTrackedBinding === false) {
-    // Post-commit, best-effort on-PR provenance write (CAN-383). Observes the
-    // committed authoritative PR state, annotates each org-connected PR with a
-    // single idempotent provenance comment, and can never throw into ingest
-    // (`writePrProvenance` swallows its own errors and no-ops without a
-    // connection). The ingest `result` is returned unchanged regardless.
     await writePrProvenance({
       user,
       ownerData,
       worktreeIds: touchedWorktreeIds,
     });
 
-    // Post-commit and best-effort by design: queue *failures* are isolated —
-    // errors are swallowed below so they can never affect telemetry durability or
-    // the ingest result. It runs one atomic upsert per distinct eligible episode
-    // and is awaited, so it adds bounded bookkeeping latency to the response but
-    // cannot corrupt or block it.
     try {
       await enqueueMemoryEpisodes(memoryEpisodeCandidates, prisma);
     } catch (error) {

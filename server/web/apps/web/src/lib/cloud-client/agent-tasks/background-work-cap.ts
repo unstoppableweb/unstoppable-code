@@ -1,16 +1,9 @@
-/**
- * When the composer warns that a cloud chat's background work is about to
- * stop for lack of user activity (CAN-5280, security B1). Core says when to
- * start (`warnAt`) and when it stops the work (`capExpiresAt`); both are null
- * while a turn holds the work, so no warning shows then.
- */
 import type { CloudChatBackgroundWork } from './cloud-background-work-store';
 
 const MINUTE_MS = 60_000;
 
 export interface BackgroundWorkCapWarning {
   readonly capExpiresAtMs: number;
-  /** Keep running is offered: Core can move the cap and the viewer may. */
   readonly extendable: boolean;
 }
 
@@ -31,7 +24,6 @@ function capTimes(chat: CloudChatBackgroundWork | null): CapTimes | null {
   return { warnAtMs, capExpiresAtMs };
 }
 
-/** The warning to show at `nowMs`, or null before `warnAt` or without work. */
 export function backgroundWorkCapWarning(
   chat: CloudChatBackgroundWork | null,
   nowMs: number,
@@ -44,10 +36,6 @@ export function backgroundWorkCapWarning(
   };
 }
 
-/**
- * Milliseconds until the warning next changes: its start at `warnAt`, then
- * each minute its countdown drops. Null when nothing is counting down.
- */
 export function backgroundWorkCapNextChangeMs(
   chat: CloudChatBackgroundWork | null,
   nowMs: number,

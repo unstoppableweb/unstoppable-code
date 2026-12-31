@@ -1,26 +1,3 @@
-// ---------------------------------------------------------------------------
-// The projects family's writes for cloud chat agents (CAN-6308):
-// `projects.send_message`, `projects.create_task` and
-// `projects.create_task_chat`, into the calling chat's owner's other cloud
-// projects.
-//
-// Targets resolve as the reads resolve them (`web-project-read-port.ts`):
-// only projects whose saved owner is the calling chat's project's owner,
-// and only their live tasks and chats; anything else is `not_found`. Every
-// write runs as the owner through the same cloud services the environment
-// writes use, and every message (a send, or a created chat's first message)
-// is sent as the calling chat, so the target records an agent-sent turn
-// with the calling chat as its sender, never a turn the user typed.
-//
-// The family runs each write behind the session's receipts and limits
-// (`AgentProjectWrites`): a retried tool call replays its receipt, and the
-// ids a write creates come from its idempotency key, so a retry after an
-// unknown outcome reaches the same chat and turn. A send's inline watchers
-// (CAN-6310) are project chat-completion watchers bound to the send's turn,
-// armed before it is posted. Steering and scheduling are not available here
-// yet.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   AgentPortError,
@@ -63,33 +40,18 @@ import {
 } from './web-project-read-port';
 
 export interface WebProjectWritesOptions {
-  /** The cloud writes, as the environment port makes them. */
   readonly backend: WebAgentBackend;
   readonly receipts: AgentActionReceiptStore<WebAgentActionHost>;
   readonly limits: AgentActionLimitsPort | null;
-  /** Arms a send's inline watchers, before the send is posted. */
   readonly watchers: Pick<
     AgentChatWatcherPort<WebAgentActionHost>,
     'armProjectChatCompletion' | 'delete'
   >;
-  /**
-   * Commits the limits reservation of a write's key once its chat exists,
-   * so a created chat stays counted when its first message then fails.
-   */
   readonly keepReservation: KeepReservation;
-  /** Where targets are looked up; the owner's live projects by default. */
   readonly source?: Pick<WebProjectReadSource, 'listProjects'>;
   readonly now?: () => Date;
 }
 
-/**
- * Arm a send's inline watchers on its target, each bound to the send's turn
- * and private to it, in order. A watcher that cannot be armed refuses the
- * send before anything is posted: the watchers this call armed are removed,
- * unless an earlier attempt of the key may have posted (`uncertain`), since
- * those may already be the ones its accepted turn fires. Arming under the
- * send's key again (a retry) returns the same watchers.
- */
 async function armInlineWatchers(
   watchers: WebProjectWritesOptions['watchers'],
   requested: NonNullable<ProjectsSendMessageAction['watchers']>,
@@ -137,16 +99,10 @@ async function armInlineWatchers(
   return { receipts, createdIds };
 }
 
-/** The record of this attempt: whether an earlier one may have posted. */
 function attemptOutcomes(attempt: AgentProjectWriteAttempt): WebPostOutcomes {
   return { wasUnknown: () => Promise.resolve(attempt.uncertain) };
 }
 
-/**
- * The receipt of a turn Core accepted: queued behind a running turn, named
- * by the turn a later steer would name, or started, named by its message.
- * Ids are Core's own, never synthesized.
- */
 function acceptedInput(
   address: ProjectReceiptAddress,
   posted: WebPostedTurn,
@@ -169,7 +125,6 @@ function acceptedInput(
         : { messageId: posted.messageId }),
     };
   if (posted.messageId === undefined)
-    // Core accepted the turn, so this is an unknown outcome a retry confirms.
     throw new AgentPortError(
       'surface_unavailable',
       'The message was sent, but its receipt was incomplete. Retry the same call to confirm it.',
@@ -178,10 +133,6 @@ function acceptedInput(
   return { ...base, disposition: 'started', messageId: posted.messageId };
 }
 
-/**
- * The projects family's writes for a cloud chat agent, as the calling
- * chat's owner and behind the session's receipts and limits.
- */
 export function createWebProjectWrites(
   options: WebProjectWritesOptions,
 ): AgentProjectWrites<WebAgentActionHost> {
@@ -199,8 +150,6 @@ export function createWebProjectWrites(
     const task = projectTask(project, action.taskId);
     const chat = taskChat(task, action.chatId);
     if (action.queueForSetup !== undefined) {
-      // Desktop's refusal for a Cowork target; a cloud code task's chat
-      // runs only once its worktree is ready, so it has no setup to wait on.
       if (projectType(project) === 'cowork')
         throw new AgentPortError(
           'unsupported_action',
@@ -222,7 +171,6 @@ export function createWebProjectWrites(
       taskId: task.root.externalId,
       chatId: chat.externalId,
     };
-    // Reserved before the send, so its watchers cannot miss a fast turn.
     const armed = await armInlineWatchers(
       options.watchers,
       action.watchers ?? [],
@@ -240,7 +188,6 @@ export function createWebProjectWrites(
         { chatId: address.chatId, text: action.text, fromCallingChat: true },
       );
     } catch (error) {
-      // A send that was certainly refused leaves no watcher waiting on it.
       if (
         armed.createdIds.length > 0 &&
         !attempt.uncertain &&
@@ -252,11 +199,6 @@ export function createWebProjectWrites(
     return acceptedInput(address, posted, now(), armed.receipts);
   }
 
-  /**
-   * The model a creation names, with its thinking level checked against
-   * models.list as desktop checks it: a level needs a model (the default
-   * when none is named) that lists it.
-   */
   async function creationModel(
     host: WebAgentActionHost,
     action: ProjectsCreateTaskAction | ProjectsCreateTaskChatAction,
@@ -298,8 +240,6 @@ export function createWebProjectWrites(
   ): Promise<CreatedTaskChatReceipt> {
     const { host } = call;
     const project = await callerOwnerProject(source, host, action.projectId);
-    // Cloud chats run on their model's own harness; the cloud catalog offers
-    // no harnessChoices, so a named harness is refused before any effect.
     if (action.executionHarness !== undefined)
       throw new AgentPortError(
         'validation_failed',
@@ -307,7 +247,6 @@ export function createWebProjectWrites(
       );
     let taskChatExternalId: string | null = null;
     if (action.type === 'projects.create_task') {
-      // The shared contract: code tasks come from the worktree workflow.
       if (projectType(project) !== 'cowork')
         throw new AgentPortError(
           'unsupported_action',
@@ -323,12 +262,10 @@ export function createWebProjectWrites(
           'branchName, baseBranch and baseTaskId apply only to code tasks.',
         );
     } else {
-      // A tab of a live task; in a code project it runs in its worktree.
       taskChatExternalId = projectTask(project, action.taskId).root.externalId;
     }
     const title = action.title?.trim() || undefined;
     const model = await creationModel(host, action);
-    // Named by the write's key, so a retry reaches the same chat.
     const externalId = agentActionUuid(
       `project-chat:${String(host.user.id)}:${attempt.idempotencyKey}`,
     );
@@ -344,12 +281,9 @@ export function createWebProjectWrites(
             workspaceId: project.externalId,
             taskChatExternalId,
             externalId,
-            // Names an untitled chat; the port sends it once the chat exists.
             openingPrompt: action.initialMessage ?? '',
             ...(title === undefined ? {} : { title }),
             ...(model === undefined ? {} : { model }),
-            // A chat an agent starts in another project still counts toward
-            // its depth, as one it starts in its own project does.
             lineage: {
               parentChatId: host.scope.chatId,
               depth: attempt.callerDepth + 1,
@@ -373,8 +307,6 @@ export function createWebProjectWrites(
             : { model: created.modelId ?? action.model }),
         };
         if (action.initialMessage === undefined) return receipt;
-        // Armed before the first message, so a fast first turn cannot finish
-        // before its watchers exist.
         const armed = await armInlineWatchers(
           options.watchers,
           action.watchers ?? [],

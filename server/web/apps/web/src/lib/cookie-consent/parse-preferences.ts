@@ -1,12 +1,7 @@
-/** Portable parser also embedded in standalone HTML: keep runtime dependencies local. */
 export interface CookiePreferences {
   version: 1;
   updatedAt: number;
   marketing: boolean;
-  /**
-   * Absent when the cookie predates the Usage analytics category: never asked,
-   * which differs from a stored `false`. Enforcement treats absent as off.
-   */
   usageAnalytics?: boolean;
   sessionRecordings: boolean;
 }
@@ -53,8 +48,6 @@ export function parseCookiePreferencesWithPolicy(
     typeof parsed.sessionRecordings !== 'boolean'
   )
     return null;
-  // Optional: a legacy two-key cookie is still a decision. Present but not a
-  // boolean rejects the whole cookie.
   let usageAnalytics: boolean | undefined;
   if ('usageAnalytics' in parsed) {
     if (typeof parsed.usageAnalytics !== 'boolean') return null;

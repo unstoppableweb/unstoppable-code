@@ -20,7 +20,6 @@ interface ShareDestination {
   label: string;
 }
 
-/** Direct sharing controls for a canonical public blog URL. */
 export function ArticleShare({ title, url }: ArticleShareProps): JSX.Element {
   const destinations: readonly ShareDestination[] = [
     {
@@ -75,11 +74,6 @@ export function ArticleShare({ title, url }: ArticleShareProps): JSX.Element {
   );
 }
 
-/**
- * The copy action in the share row. It shares the copy behavior with the
- * app's `CopyButton` but keeps the row's own chrome, the same as the share
- * links beside it.
- */
 function CopyArticleLink({ url }: { url: string }): JSX.Element {
   const { copied, copy } = useCopyToClipboard();
   const handleClick = useCallback((): void => {

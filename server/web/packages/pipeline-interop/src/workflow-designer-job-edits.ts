@@ -1,11 +1,3 @@
-/**
- * What the designer's job panel may change on a job's dependencies (CAN-4224
- * phase 08). Its list editor rewrites `needs` lists but not the expressions
- * that read a need, so a need the job reads stays, a need that would form a
- * cycle can't be added, and a split's path changes only through the split.
- * A job's ID, outputs and removal aren't edited in the designer at all:
- * workflows that run this one read them by name, out of its sight.
- */
 import { normalizeNeeds, type Pipeline } from './document';
 import { parseRouterRoutes } from './router-step';
 import {
@@ -15,43 +7,18 @@ import {
 import { reads } from './workflow-designer-split-edits';
 
 export interface WorkflowJobStructure {
-  /** Needs the job reads in an expression, so they stay. */
   readonly readNeeds: ReadonlySet<string>;
-  /** Jobs that wait on this one, directly or not: needing one is a cycle. */
   readonly dependents: ReadonlySet<string>;
-  /**
-   * It's a path of a split, whose dependencies and condition change only
-   * through the split's own edits, with its route.
-   */
   readonly splitPath: boolean;
-  /**
-   * The workflow's split paths. None can become another job's need: nothing
-   * runs after a path, and a job that did would hide its split.
-   */
   readonly pathJobs: ReadonlySet<string>;
 }
 
-/**
- * Each need read as `needs.<jobId>` or `needs['<jobId>']`, as the executor
- * reads either, with its ID in the first or third group.
- */
 const NEEDS_READ =
   /(?<![A-Za-z0-9_])(?<!\.\s*)needs\s*(?:\.\s*([A-Za-z0-9_-]+)|\[\s*(['"])([^'"\\]*)\2\s*\])/g;
 
-/**
- * `needs` read whole (`toJson(needs)`), by a key computed at run time, or by
- * a quoted key with an escape the executor decodes: any can reach every
- * need, so none can go.
- */
 const WHOLE_NEEDS =
   /(?<![A-Za-z0-9_])(?<!\.\s*)needs(?!\s*\.\s*[A-Za-z_][A-Za-z0-9_-]*|\s*\[\s*(['"])[^'"\\]*\1\s*\])(?![A-Za-z0-9_])/;
 
-/**
- * `expression` with each quoted literal emptied, as the executor's tokenizer
- * reads them (a backslash takes the next character), except, with
- * `keepNeedsKeys`, a key quoted right after `needs[`, which names a need.
- * Text inside a string is never a read, nor part of the expression's shape.
- */
 function withoutLiterals(expression: string, keepNeedsKeys = true): string {
   let out = '';
   let index = 0;
@@ -75,10 +42,6 @@ function withoutLiterals(expression: string, keepNeedsKeys = true): string {
   return out;
 }
 
-/**
- * Whether `text` ends with `needs[`, spaces allowed, read back from its end
- * so the check costs only what it reads.
- */
 function followsNeedsBracket(text: string): boolean {
   let at = text.length - 1;
   while (at >= 0 && /\s/.test(text[at] ?? '')) at -= 1;
@@ -88,12 +51,6 @@ function followsNeedsBracket(text: string): boolean {
   return text.slice(at - 4, at + 1) === 'needs';
 }
 
-/**
- * The needs a job reads, in one pass over it, and whether it reads them all.
- * A condition is read outside its string literals; a template piece
- * anywhere, since it can start inside a literal, so its quotes can't be told
- * apart, and reading too much there only holds a need back.
- */
 function needsReadBy(job: unknown): {
   readonly ids: ReadonlySet<string>;
   readonly whole: boolean;
@@ -107,28 +64,16 @@ function needsReadBy(job: unknown): {
       const id = match[1] ?? match[3];
       if (id !== undefined) ids.add(id);
     }
-    // Once every need is read, the rest can't add one.
     return whole;
   });
   return { ids, whole };
 }
 
-/**
- * A route guard exactly as the designer writes it, and nothing else: the
- * router's job, the output and the route label.
- */
 const ROUTE_GUARD =
   /^\s*success\(\)\s*&&\s*needs\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*outputs\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*==\s*'([^'\\]*)'\s*$/;
-/** A job output that carries a router step's chosen route. */
 const ROUTE_OUTPUT =
   /^\$\{\{\s*steps\.([A-Za-z_][A-Za-z0-9_]*)\.outputs\.route\s*\}\}$/;
 
-/**
- * Whether `jobId` is a path of a split: the split reads as one, or the job's
- * own guard compares the route output of a router job it needs. The guard
- * keeps a path recognized when an edit elsewhere stops the split reading
- * as one.
- */
 function isPathJob(
   pipeline: Pipeline,
   jobId: string,
@@ -178,7 +123,6 @@ function isPathJob(
   return routeLabels(routerStep).includes(label);
 }
 
-/** A router step's route labels, or none when it has none it can read. */
 function routeLabels(step: unknown): readonly string[] {
   if (typeof step !== 'object' || step === null || !('with' in step)) return [];
   const inputs: unknown = step.with;
@@ -190,40 +134,21 @@ function routeLabels(step: unknown): readonly string[] {
   try {
     return parseRouterRoutes(routes);
   } catch {
-    // Routes the router itself would refuse name no path.
     return [];
   }
 }
 
-/**
- * A status call, which reads how the job's needs ended, with or without
- * arguments (`failure('build')`).
- */
 const NEEDS_STATUS = /(?<![A-Za-z0-9_.])(?:success|failure|cancelled)\s*\(/;
-/**
- * A leading `success()` on its own, or ANDed with the rest: what a job with
- * no condition does, so dropping a need there is the edit asked for. Only
- * when it gates the whole condition: an `||` after it leaves part ungated.
- */
 const DEFAULT_SUCCESS = /^\s*success\s*\(\s*\)\s*(?:&&|$)/;
 
-/**
- * Whether a job's own condition runs on how its needs ended, beyond the
- * default of all of them succeeding: `failure()`, `cancelled()`, or a
- * `success()` other than a leading one (negated, compared, ORed). Each need
- * then decides it, so none can go.
- */
 function readsNeedsStatus(condition: unknown): boolean {
   if (typeof condition !== 'string') return false;
-  // Every literal emptied, keys included: its text is no status call, nor
-  // a parenthesis or bracket.
   const bare = withoutLiterals(condition, false);
   const rest = bare.replace(DEFAULT_SUCCESS, '');
   if (rest === bare) return NEEDS_STATUS.test(bare);
   return NEEDS_STATUS.test(rest) || hasTopLevelOr(rest);
 }
 
-/** Whether `expression` has an `||` outside every parenthesis and bracket. */
 function hasTopLevelOr(expression: string): boolean {
   let depth = 0;
   for (let index = 0; index < expression.length; index += 1) {
@@ -236,7 +161,6 @@ function hasTopLevelOr(expression: string): boolean {
   return false;
 }
 
-/** A job's needs that are job IDs, each once. */
 function needsOf(pipeline: Pipeline, jobId: string): readonly string[] {
   return [
     ...new Set(
@@ -269,7 +193,6 @@ export function workflowJobStructure(
     dependents.add(next);
     pending.push(...(waiting.get(next) ?? []));
   }
-  // One split read per router job, however many paths need it.
   const splits = new Map<string, ReturnType<typeof readWorkflowSplit>>();
   const splitOf = (
     routerJobId: string,

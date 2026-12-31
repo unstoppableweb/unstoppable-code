@@ -2,17 +2,10 @@ import type { ShareOrganizationAccess } from '@canopy/protocol/sharing';
 import type { ShareTargetSummary } from '@canopy/ui-app/sharing';
 import { fetchBackendUrl } from '@/lib/backend-api/base';
 
-/**
- * The signed-in account's share targets and organization access, read from
- * the account routes every web share dialog uses (workspace templates and
- * shared artifacts).
- */
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-/** The member count both account routes send, for People with access. */
 function memberCountOf(item: Record<string, unknown>): {
   memberCount?: number;
 } {
@@ -23,11 +16,6 @@ function memberCountOf(item: Record<string, unknown>): {
     : {};
 }
 
-/**
- * Advisory per-organization share access for the signed-in account, or
- * `undefined` when it can't be read. Absence never blocks a share; only an
- * owner can choose a plan.
- */
 export async function loadOrganizationAccess(): Promise<
   readonly ShareOrganizationAccess[] | undefined
 > {
@@ -74,9 +62,6 @@ export async function listShareTargets(
     '/account/organizations',
     { cache: 'no-store' },
   );
-  // Team sharing can be disabled for an otherwise valid signed-in account.
-  // Public must stay available in that state, so absence of the management
-  // surface means an empty target list rather than a disconnected account.
   if (
     organizationsResponse.status === 403 ||
     organizationsResponse.status === 404

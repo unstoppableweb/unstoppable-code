@@ -11,11 +11,6 @@ import {
 } from '../errors';
 import { WORKER_GIT_GRANTS } from './git';
 
-/**
- * One checkout of one worktree on the serving authority and target: the
- * worktree root, or the child repository `repoId` names. `__workspace_root__`
- * and an absent `repoId` both select the root.
- */
 export const WorkerGitCheckoutScopeSchema = CanopyWorkspaceScopeSchema.pick({
   workspaceId: true,
   worktreeId: true,
@@ -28,16 +23,10 @@ export type WorkerGitCheckoutScope = z.output<
   typeof WorkerGitCheckoutScopeSchema
 >;
 
-/**
- * Rename checks this branch before changing its name. Checkout and create
- * accept the legacy field but rely on Git’s switch safety checks instead.
- */
 export const WorkerGitExpectedHeadSchema = z.strictObject({
   branch: z.string().min(1),
 });
 
-// Mutations are idempotency `none`: a failed or unknown outcome is retried
-// only after the caller refreshes the checkout.
 const WorkerGitWriteRetryDirectiveSchema = z.discriminatedUnion('kind', [
   CanopyRetryDirectiveSchema.options[0],
   CanopyRetryDirectiveSchema.options[3],
@@ -58,13 +47,7 @@ export type WorkerGitCheckoutErrorCode =
 
 export const WorkerGitCheckoutParamsSchema = z.strictObject({
   scope: WorkerGitCheckoutScopeSchema,
-  /**
-   * A local branch, or an `origin` branch to track under the same name.
-   * Unvalidated, as the desktop switch was: a name no ref matches is
-   * `branchNotFound`.
-   */
   branch: z.string(),
-  /** Explicit catalogue provenance. Omitted callers keep local-first lookup. */
   remote: z.boolean().optional(),
   expected: WorkerGitExpectedHeadSchema.optional(),
 });
@@ -74,7 +57,6 @@ export type WorkerGitCheckoutParams = z.output<
 >;
 
 export const WorkerGitCheckoutResultSchema = z.strictObject({
-  /** The branch now checked out. */
   branch: z.string(),
 });
 
@@ -87,10 +69,6 @@ export const WorkerGitCheckoutErrorSchema = CanopyErrorPayloadSchema.extend({
   retry: WorkerGitWriteRetryDirectiveSchema,
 });
 
-/**
- * `worker.git.branch.create` shares the `worker.git.branch` scope codes with
- * `worker.git.branch.list`.
- */
 export const WORKER_GIT_BRANCH_CREATE_ERROR_CODES = [
   'worker.git.branch.invalidScope',
   'worker.git.branch.scopeUnsupported',
@@ -106,17 +84,13 @@ export type WorkerGitBranchCreateErrorCode =
   (typeof WORKER_GIT_BRANCH_CREATE_ERROR_CODES)[number];
 
 export const WorkerGitBranchStartPointSchema = z.strictObject({
-  /** A Git start point, or a canonical branch name when source is catalog. */
   branch: z.string(),
-  /** Start at `origin/<branch>` instead of the local branch. */
   remote: z.boolean(),
-  /** An explicit catalogue selection must resolve only its local/origin ref. */
   source: z.literal('catalog').optional(),
 });
 
 export const WorkerGitBranchCreateParamsSchema = z.strictObject({
   scope: WorkerGitCheckoutScopeSchema,
-  /** The typed name; a name already taken gets the first free `-<n>` suffix. */
   name: z.string(),
   startPoint: WorkerGitBranchStartPointSchema,
   expected: WorkerGitExpectedHeadSchema.optional(),
@@ -127,9 +101,7 @@ export type WorkerGitBranchCreateParams = z.output<
 >;
 
 export const WorkerGitBranchCreateResultSchema = z.strictObject({
-  /** The branch created and checked out, after any suffix. */
   branch: z.string(),
-  /** Git returned an error after switching HEAD to the created branch. */
   warning: z
     .strictObject({
       code: z.literal('checkout-command-failed'),
@@ -149,10 +121,6 @@ export const WorkerGitBranchCreateErrorSchema = CanopyErrorPayloadSchema.extend(
   },
 );
 
-/**
- * `worker.git.branch.rename` shares the `worker.git.branch` scope codes with
- * `worker.git.branch.list` and `worker.git.branch.create`.
- */
 export const WORKER_GIT_BRANCH_RENAME_ERROR_CODES = [
   'worker.git.branch.invalidScope',
   'worker.git.branch.scopeUnsupported',
@@ -167,7 +135,6 @@ export type WorkerGitBranchRenameErrorCode =
 
 export const WorkerGitBranchRenameParamsSchema = z.strictObject({
   scope: WorkerGitCheckoutScopeSchema,
-  /** The checkout's current branch's new name, used as given (untrimmed). */
   name: z.string(),
   expected: WorkerGitExpectedHeadSchema.optional(),
 });
@@ -177,7 +144,6 @@ export type WorkerGitBranchRenameParams = z.output<
 >;
 
 export const WorkerGitBranchRenameResultSchema = z.strictObject({
-  /** The checkout's branch, under its new name. */
   branch: z.string(),
 });
 
@@ -192,12 +158,6 @@ export const WorkerGitBranchRenameErrorSchema = CanopyErrorPayloadSchema.extend(
   },
 );
 
-/**
- * One repository a workspace records, not a checkout: the workspace's own
- * repository (a single-repo repository or a multi-repo source repository)
- * for `__workspace_root__` or an absent `repoId`, else the multi-repo member
- * `repoId` names. Branches outlive the worktrees that checked them out.
- */
 export const WorkerGitRecordedRepositoryScopeSchema =
   CanopyWorkspaceScopeSchema.pick({
     workspaceId: true,
@@ -223,19 +183,10 @@ export const WORKER_GIT_BRANCH_DELETE_ERROR_CODES = [
 export type WorkerGitBranchDeleteErrorCode =
   (typeof WORKER_GIT_BRANCH_DELETE_ERROR_CODES)[number];
 
-/** A full object ID: SHA-1 or SHA-256, lowercase hex. */
 export const WorkerGitObjectIdSchema = z
   .string()
   .regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
 
-/**
- * How the branch is deleted: `merged` lets Git refuse a branch not merged
- * into its upstream or `HEAD` (`branch -d`), `force` does not (`branch -D`),
- * `tip` deletes only while the branch still points at `tip` and no
- * worktree has it checked out (`update-ref -d`), and `forceAtTip` reads the
- * branch's tip and, only when it is `tip`, runs `branch -D`, so Git's own
- * refusal keeps a branch any worktree uses (CAN-10710).
- */
 export const WorkerGitBranchDeletionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('merged') }),
   z.strictObject({ kind: z.literal('force') }),
@@ -252,7 +203,6 @@ export type WorkerGitBranchDeletion = z.output<
 
 export const WorkerGitBranchDeleteParamsSchema = z.strictObject({
   scope: WorkerGitRecordedRepositoryScopeSchema,
-  /** A local branch name; never empty or option-like. */
   branch: z.string(),
   deletion: WorkerGitBranchDeletionSchema,
 });
@@ -262,7 +212,6 @@ export type WorkerGitBranchDeleteParams = z.output<
 >;
 
 export const WorkerGitBranchDeleteResultSchema = z.strictObject({
-  /** The branch deleted. */
   branch: z.string(),
 });
 
@@ -277,11 +226,6 @@ export const WorkerGitBranchDeleteErrorSchema = CanopyErrorPayloadSchema.extend(
   },
 );
 
-/**
- * Branch checkout and creation in one checkout. Idempotency `none`, with no
- * `_meta` in params: a repeated call re-runs Git against the checkout as it
- * then is (CAN-4108 Q7).
- */
 export const WORKER_GIT_BRANCH_WRITE_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('worker', {
     'worker.git.checkout': defineCanopyInstruction({
@@ -308,11 +252,6 @@ export const WORKER_GIT_BRANCH_WRITE_INSTRUCTION_DEFINITIONS =
     }),
   });
 
-/**
- * Branch rename in one checkout and branch delete in one recorded
- * repository, changing refs only. Idempotency `none`, with no `_meta` in
- * params (CAN-4108 Q7, CAN-5516).
- */
 export const WORKER_GIT_BRANCH_REF_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('worker', {
     'worker.git.branch.rename': defineCanopyInstruction({

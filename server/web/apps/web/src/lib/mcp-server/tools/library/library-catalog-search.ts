@@ -168,11 +168,6 @@ function makeSearchParams(query: string): URLSearchParams {
   return new URLSearchParams({ limit: String(SERVICE_LIMIT), q: query });
 }
 
-/**
- * Searches only public, reviewed, brand-visible catalog lanes. This deliberately
- * does not reuse the Portal Marketplace aggregator, which requires a browser
- * session, and never searches private Library, template, blueprint, or MCP data.
- */
 export const libraryCatalogSearch = defineTool({
   name: 'library_catalog_search',
   server: 'account',

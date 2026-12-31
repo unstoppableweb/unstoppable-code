@@ -14,11 +14,6 @@ interface ExternalAgentRoutePageProps {
   readonly params: Promise<{ readonly connectionId: string }>;
 }
 
-/**
- * One connected agent. Runs the same gate as the list page. The id is
- * not looked up here: the shared page reads it through the API, which answers
- * not found for anything that is not this person's connection.
- */
 export default async function ExternalAgentRoutePage({
   params,
 }: ExternalAgentRoutePageProps): Promise<JSX.Element> {

@@ -21,7 +21,6 @@ import { useClaudeMods } from './useClaudeMods';
 
 export interface ClaudeModAdmissionControlProps {
   readonly pluginId: string;
-  /** The chat the control acts for, when it sits in one. */
   readonly context?: ClaudeModsChatContext;
 }
 
@@ -34,7 +33,6 @@ export function ClaudeModAdmissionControl({
   const generatedId = useId();
   if (!hasCapability || state?.enabled !== true || !state.plugin) return null;
 
-  // The desktop may name the plugin by its Claude id rather than `pluginId`.
   const plugin = state.plugin;
   const descriptionId = `claude-mod-admission-description-${generatedId}`;
   const statusId = `claude-mod-admission-status-${generatedId}`;

@@ -27,17 +27,10 @@ export interface SidebarMoreControlProps {
   readonly compact?: boolean;
   readonly touchTarget?: 'coarse' | 'always' | 'none';
   readonly menuSize?: 'sidebar' | 'content';
-  /** A landmark only where the control is a distinct navigation region. */
   readonly landmarkLabel?: string;
-  /**
-   * Something new behind the menu that the sidebar no longer shows
-   * (CAN-10740: a hidden "Shared with you" section): the unread dot, named
-   * by this label.
-   */
   readonly attentionLabel?: string;
 }
 
-/** Shared trigger and focus lifecycle; destinations remain owned by the caller. */
 export function SidebarMoreControl({
   open,
   onOpenChange,
@@ -86,7 +79,6 @@ export function SidebarMoreControl({
           <ControlButton
             {...triggerProps}
             type="button"
-            // The dot's own label sits inside a control whose name replaces it.
             aria-label={
               attentionLabel === undefined ? 'More' : `More, ${attentionLabel}`
             }
@@ -121,8 +113,6 @@ export function SidebarMoreControl({
         data-testid={menuTestId}
         className={menuSize === 'sidebar' ? 'w-56' : 'min-w-48'}
       >
-        {/* The destinations take the action-menu rows (small text, tertiary
-            icons), like every other row menu. */}
         <ActionMenuRowStyle>{children}</ActionMenuRowStyle>
       </Menu>
     </>

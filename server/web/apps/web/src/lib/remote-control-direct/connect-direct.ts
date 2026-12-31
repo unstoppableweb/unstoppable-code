@@ -1,19 +1,3 @@
-/**
- * The page's entry point to direct Remote Control (CAN-5985). It probes the
- * browser, reaches the connection owner and returns the tab's
- * {@link DirectControlClient}. One client exists per page at a time.
- *
- * The owner always runs in a worker: the SharedWorker when it can store the
- * account key there, otherwise a dedicated worker started by the account's
- * leader tab (Web Locks + BroadcastChannel). WebKit takes the second path
- * because its SharedWorker cannot keep a CryptoKey in IndexedDB. A page never
- * hosts the owner itself: the page CSP does not allow the relay origin.
- *
- * The page calls {@link detachDirectRemoteControl} on sign-out and before
- * attaching another account. The client also detaches on `pagehide`; when
- * the page comes back from the back/forward cache it attaches again with
- * the same account, and subscribers see the new client.
- */
 import { createDirectControlClient, type DirectControlClient } from './client';
 import {
   leaderTabAvailable,
@@ -29,21 +13,12 @@ import {
 } from './protocol';
 import { createWorkerOwnerHost } from './worker-owner-host';
 
-/** The SharedWorker's name; tabs of one origin share the worker by it. */
 export const DIRECT_SHARED_WORKER_NAME = 'canopy-remote-control';
-/** The leader tab's dedicated owner worker. */
 const DIRECT_OWNER_WORKER_NAME = 'canopy-remote-control-owner';
-/** How long to wait for the owner's first answer before handing out the client. */
 const ATTACH_WAIT_MS = 10_000;
 
 export interface DirectConnectOptions {
-  /**
-   * The signed-in account's external ID. It must equal the subject the
-   * relay token route mints for: the owner refuses a token minted for anyone
-   * else (`unauthorized`), so a stale tab cannot reach another account.
-   */
   accountKey: string;
-  /** Changes on every sign-in, so a new session never reuses old auth. */
   authGeneration: string;
 }
 
@@ -55,13 +30,11 @@ export type DirectConnectResult =
     }
   | {
       ok: false;
-      /** D3: this browser cannot hold the encrypted connection. */
       failure: 'browser_unsupported';
       missing: readonly DirectSupportGap[];
     }
   | {
       ok: false;
-      /** Detached, or another account connected, before this finished. */
       failure: 'detached';
     };
 
@@ -77,9 +50,7 @@ let pending: {
   options: DirectConnectOptions;
   result: Promise<DirectConnectResult>;
 } | null = null;
-/** Bumped by every detach, so a connect that finishes late is discarded. */
 let epoch = 0;
-/** The account to attach again after a back/forward-cache restore. */
 let restorable: DirectConnectOptions | null = null;
 let lifecycleInstalled = false;
 const listeners = new Set<() => void>();
@@ -108,7 +79,6 @@ function broadcastChannel(name: string): BroadcastChannelLike {
   };
 }
 
-/** Resolves true on the owner's first `attached`, false on a load failure. */
 function awaitAttached(
   port: DirectPort,
   loadFailed: Promise<void> | null,
@@ -119,8 +89,6 @@ function awaitAttached(
       stop();
       resolve(value);
     };
-    // A slow owner (a frozen leader tab) is not a failure: the client works
-    // once it answers.
     const timer = setTimeout(() => finish(true), ATTACH_WAIT_MS);
     const stop = port.onMessage((data) => {
       const parsed = OwnerMessageSchema.safeParse(data);
@@ -139,10 +107,6 @@ type OwnerPort =
     }
   | { kind: 'unsupported'; missing: readonly DirectSupportGap[] };
 
-/**
- * Asks a freshly reached owner whether it can keep keys where it runs.
- * Resolves false on a load failure or no answer.
- */
 function probeOwner(
   port: DirectPort,
   loadFailed: Promise<void>,
@@ -178,7 +142,6 @@ function leaderTabPort(options: DirectConnectOptions): DirectPort {
         navigator.locks.request(name, lockOptions, callback),
     },
     openChannel: broadcastChannel,
-    // The owner runs in a dedicated worker that lives as long as this tab.
     startOwner: () =>
       createWorkerOwnerHost(
         new Worker(new URL('./shared-worker.ts', import.meta.url), {
@@ -211,8 +174,6 @@ async function openOwnerPort(
   if (await probeOwner(port, loadFailed))
     return { kind: 'ready', owner, port, loadFailed };
   port.close();
-  // WebKit's SharedWorker cannot store the key; a dedicated worker can.
-  // Every tab of this browser takes the same branch, so owners never mix.
   if (leaderTabAvailable())
     return {
       kind: 'ready',
@@ -248,11 +209,6 @@ function trackVisibility(client: DirectControlClient): () => void {
   return () => document.removeEventListener('visibilitychange', update);
 }
 
-/**
- * Connects this page to the owner for `options.accountKey`. Calling it again
- * for the same account and sign-in returns the same client; another account
- * detaches the previous one first.
- */
 export function connectDirectRemoteControl(
   options: DirectConnectOptions,
 ): Promise<DirectConnectResult> {
@@ -297,7 +253,6 @@ export function connectDirectRemoteControl(
     if (!loaded || started !== epoch) {
       client.detach();
       if (loaded) return { ok: false, failure: 'detached' };
-      // Never mix owners: a tab whose worker failed does not lead instead.
       return {
         ok: false,
         failure: 'browser_unsupported',
@@ -319,11 +274,6 @@ export function connectDirectRemoteControl(
   return result;
 }
 
-/**
- * Leaves the account: pending calls reject, remote state clears, and the
- * owner drops the account once no tab holds it. Call on sign-out and before
- * attaching another account. The account's key stays stored for later.
- */
 export function detachDirectRemoteControl(): void {
   epoch += 1;
   pending = null;
@@ -336,12 +286,10 @@ export function detachDirectRemoteControl(): void {
   notify();
 }
 
-/** The page's current client, or null while none is attached. */
 export function getDirectRemoteControlClient(): DirectControlClient | null {
   return current?.client ?? null;
 }
 
-/** Called whenever the current client changes (attach, detach, restore). */
 export function subscribeDirectRemoteControlClient(
   listener: () => void,
 ): () => void {

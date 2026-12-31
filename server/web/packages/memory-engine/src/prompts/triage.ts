@@ -24,10 +24,6 @@ discovered or discussed, even if the proof would live in tool output.
 Be strict. Most sessions contain nothing durable. When unsure, answer false.
 Respond with JSON matching the schema.`;
 
-// Per-turn `summaryText` was designed as triage's screening input, but no
-// producer populates it yet (the desktop never sends
-// `TelemetryTurnPayload.summary`), so the screen reads bounded user/assistant
-// excerpts of the real conversation instead.
 export function buildTriageUserPrompt(episode: Episode): string {
   const excerptLines = episode.turns
     .slice(-200)

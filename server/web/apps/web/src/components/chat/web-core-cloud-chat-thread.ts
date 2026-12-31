@@ -40,21 +40,13 @@ import {
 
 interface WebCoreChatScope {
   readonly workspaceId: string;
-  /** The chat's task: its root chat, as the web core scopes chats. */
   readonly worktreeId: string;
-  /** A chat shared with this viewer: its reads name it (CAN-6924). */
   readonly recipient?: true;
 }
 
-/** Cloud chats whose transcript the web core serves (CAN-6092). */
 export interface WebCoreCloudChats {
   readonly connection: WebCoreConnection;
-  /** The chat's ids on the web core, or null while it stays on REST. */
   scopeFor(chatId: string): WebCoreChatScope | null;
-  /**
-   * True until it is known whether shared chats' recipients read over this
-   * connection; their bindings wait, so none opens on REST first (CAN-6924).
-   */
   readonly recipientsPending?: boolean;
 }
 
@@ -62,11 +54,6 @@ export const WebCoreCloudChatsContext = createContext<WebCoreCloudChats | null>(
   null,
 );
 
-/**
- * When a read over the connection runs again (CAN-6924): its generation,
- * which bumps on each new connection, or `'refused'` once it is refused for
- * good, when the read moves to its route.
- */
 export function useWebCoreReadKey(
   connection: WebCoreConnection | null,
 ): number | 'refused' | null {
@@ -84,12 +71,6 @@ export function useWebCoreReadKey(
   );
 }
 
-/**
- * A chat's ids for its sends and answers on the web core: an owned chat's
- * (webCoreChatScope), or a recipient's from the shared listing once the
- * connection names chats in task scopes (CAN-6924). Marked `recipient`, so
- * queue commands, the owner's alone, keep REST.
- */
 export function webCoreCommandScope(
   state: RemoteControlSessionShellState,
   sharedChatScopes: Readonly<
@@ -111,11 +92,6 @@ export function webCoreCommandScope(
 
 const recipientDecisions = new WeakMap<WebCoreConnection, boolean>();
 
-/**
- * Whether this connection names a recipient's chat in its owner's task scope
- * (CAN-6924): decided on each online generation and kept while it reconnects,
- * so a recipient's reads and commands agree; undefined until first online.
- */
 function webCoreNamesRecipientChats(
   connection: WebCoreConnection,
 ): boolean | undefined {
@@ -128,7 +104,6 @@ function webCoreNamesRecipientChats(
   return recipientDecisions.get(connection);
 }
 
-/** A projected cloud chat's ids on the web core, from the page's shell state. */
 export function webCoreChatScope(
   state: RemoteControlSessionShellState,
   chatId: string,
@@ -139,15 +114,12 @@ export function webCoreChatScope(
     summary.worktreeLocalId === undefined
   )
     return null;
-  // A chat shared with this viewer lists under a synthetic project: its
-  // scope is the listing's (useWebCoreCloudChats), never the shell's.
   const workspace = state.workspaces.find(
     (each) => each.localId === summary.workspaceLocalId,
   );
   if (workspace?.sharedFrom === true) return null;
   return {
     workspaceId: cloudExternalIdOf(summary.workspaceLocalId),
-    // A repository worktree's chats share its root chat's task.
     worktreeId:
       cloudWorktreeOwnerChatId(state, summary.worktreeLocalId) ??
       cloudExternalIdOf(chatId),
@@ -173,16 +145,9 @@ function useConnectionSnapshot(connection: WebCoreConnection | null): {
   );
 }
 
-/** Scopes as one string, so the context changes only when a scope does. */
 const FIELD = '\u0001';
 const ENTRY = '\u0000';
 
-/**
- * The context value for the page's cloud chats over `connection`, or null
- * when the flag is off. Every thread ends when the connection leaves online
- * (the registry listens for that) or the page goes, so a later read starts
- * from an authoritative view.
- */
 export function useWebCoreCloudChats(
   connection: WebCoreConnection | null,
   shellState: RemoteControlSessionShellState | null,
@@ -195,9 +160,6 @@ export function useWebCoreCloudChats(
   >,
 ): WebCoreCloudChats | null {
   useEffect(() => closeAllWebCoreCloudChatThreads, [connection]);
-  // A shared chat's recipient reads it once the web core takes a task scope
-  // that names it (CAN-6924); decided again on each online generation, as a
-  // reconnect may reach an older server, and kept while a later one connects.
   const { state, generation } = useConnectionSnapshot(connection);
   const [decision, setDecision] = useState<{
     readonly connection: WebCoreConnection;
@@ -216,15 +178,10 @@ export function useWebCoreCloudChats(
     });
   const decided = decision?.connection === connection ? decision : null;
   const narrows = decided?.narrows === true;
-  // Undecided until the connection's first online generation, or until it
-  // settles otherwise (closed, failed for good). While it retries, recipients
-  // wait as owners' v2 chats do.
   const recipientsPending =
     connection !== null &&
     decided === null &&
     !webCoreSettled(connection.getSnapshot());
-  // Conversation v1 chats have no web core transcript (CAN-6096); a shared
-  // chat is listed only as v2.
   const signature =
     connection === null || shellState === null
       ? ''
@@ -261,14 +218,12 @@ export function useWebCoreCloudChats(
       recipientsPending,
     };
   }, [connection, recipientsPending, signature]);
-  // Before the bindings' effects, so REST's hydrate finds no claim held.
   useLayoutEffect(() => {
     if (chats !== null)
       releaseUnscopedWebCoreCloudChatThreads(
         (chatId) => chats.scopeFor(chatId)?.recipient === true,
       );
   }, [chats]);
-  // A chat opened before its thread binds reads its page by these scopes.
   useLayoutEffect(() => {
     setWebCoreCloudChatScopes(chats);
     return () => setWebCoreCloudChatScopes(null);
@@ -276,11 +231,6 @@ export function useWebCoreCloudChats(
   return chats;
 }
 
-/**
- * The cloud chat's web core thread, writing its transcript and live reply
- * into the chat store; null while the chat stays on REST. A shown pane pins
- * its thread, so the LRU only evicts hidden panes' threads.
- */
 export function useWebCoreCloudChatThread(
   chatId: string | null | undefined,
   visible: boolean,
@@ -298,7 +248,6 @@ export function useWebCoreCloudChatThread(
   const workspaceId = scope?.workspaceId;
   const worktreeId = scope?.worktreeId;
   const recipient = scope?.recipient === true;
-  // An evicted transcript (a long-hidden pane) rebinds, which re-reads it.
   const evicted = useChatStore((state) =>
     chatId ? state.threads[chatId]?.historyIncomplete === true : false,
   );
@@ -316,8 +265,6 @@ export function useWebCoreCloudChatThread(
     [chatId, workspaceId, worktreeId, recipient],
   );
   const online = connection !== null && snapshot.state === 'online';
-  // A shown pane pins and binds its thread, so only hidden panes' threads are
-  // ever evicted. The registry says which thread, if any, writes this chat.
   useEffect(() => {
     if (connection === null || target === null || !visible || !online) return;
     const unpin = pinWebCoreCloudChatThread(target.key);
@@ -343,10 +290,6 @@ export function useWebCoreCloudChatThread(
     : peekWebCoreCloudChatThread(target, chatStore);
 }
 
-/**
- * Keeps the web core thread of a chat bound with no pane showing it, while
- * mounted (CAN-7248): that thread is the binding's only live source.
- */
 export function KeptWebCoreCloudChatThread({
   chatId,
 }: {

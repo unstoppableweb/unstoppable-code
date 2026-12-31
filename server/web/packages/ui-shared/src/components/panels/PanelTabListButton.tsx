@@ -40,7 +40,6 @@ import {
   REPLAY_MASK_CLASS,
 } from '../../lib/replay-privacy';
 
-/** A list longer than this gets a search field. */
 const TAB_LIST_SEARCH_THRESHOLD = 8;
 
 export interface PanelTabListButtonProps {
@@ -49,43 +48,19 @@ export interface PanelTabListButtonProps {
   readonly activePanelId: string | null;
   readonly onSelectTab: (groupId: string, panelId: string) => void;
   readonly onCloseTab: (groupId: string, panelId: string) => void;
-  /**
-   * Closes several tabs as one action (the footer's Close N). Without it the
-   * footer closes them one by one through `onCloseTab`.
-   */
   readonly onCloseTabs?: (groupId: string, panelIds: readonly string[]) => void;
-  /**
-   * Whether that batch takes the tab, beyond `canCloseTab` (a host may leave
-   * a file with unsaved edits open). The footer counts only these.
-   */
   readonly canBatchCloseTab?: (tab: PanelTabModel) => boolean;
   readonly canCloseTab?: (tab: PanelTabModel) => boolean;
-  /** The tab's status glyph, drawn as the strip draws it at `position`. */
   readonly renderIcon: (tab: PanelTabModel, position: number) => ReactNode;
   readonly renderLabel: (tab: PanelTabModel) => ReactNode;
   readonly renderTrailing?: (tab: PanelTabModel) => ReactNode;
   readonly getTitle: (tab: PanelTabModel) => string;
-  /** Replay-masks the close button's label, which names the tab. */
   readonly isTitlePrivate?: (tab: PanelTabModel) => boolean;
-  /** The button's root, which the bar measures as room the tabs could use. */
   readonly rootRef?: RefObject<HTMLDivElement | null>;
-  /** Hidden while every tab fits (fill rows); it stays mounted and measured. */
   readonly hidden?: boolean;
-  /** An unread tab is out of view: the button carries a dot. */
   readonly unreadOutOfView?: boolean;
 }
 
-/**
- * The ⌄ button after a panel's tab strip and the list of every tab it opens:
- * each row shows the tab's status glyph (running, unread, waiting on the user)
- * in its leading slot, as the strip does, then its title, and at its right end
- * any trailing mark, which the close button replaces while the row is under
- * the pointer or keyboard (never for a tab still working). The current tab
- * carries the pickers' checkmark, and a long list gets a search field. While a
- * search matches tabs it can close, a footer counts the matches and closes
- * them in one batch. Pure display: selecting and closing go through the bar's
- * own intents, so the list never disagrees with the strip.
- */
 export function PanelTabListButton({
   groupId,
   tabs,
@@ -105,9 +80,6 @@ export function PanelTabListButton({
   unreadOutOfView = false,
 }: PanelTabListButtonProps): JSX.Element {
   const [open, setOpen] = useState(false);
-  // The highlighted row swaps its status for × only once the user has moved
-  // it with the keyboard; on opening it rests on the selected tab, which
-  // keeps its ✓. Pointer hover always swaps (CSS).
   const [keyboardMoved, setKeyboardMoved] = useState(false);
   const [query, setQuery] = useState('');
   const [highlight, setHighlight] = useState(0);
@@ -116,28 +88,17 @@ export function PanelTabListButton({
   const listRef = useRef<HTMLDivElement>(null);
   const footerRef = useRef<HTMLDivElement>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
-  // Select mode: rows toggle a check instead of switching tabs, and the
-  // footer closes the checked tabs together. Cleared when it ends or the
-  // list closes.
   const [selectMode, setSelectMode] = useState(false);
   const [picked, setPicked] = useState<readonly string[]>([]);
-  // Set by Close N until its tabs go or the person moves on: the host may
-  // first ask about affected schedules in a modal, whose clicks must reach
-  // the modal rather than read as a press outside this list.
   const [pendingBatch, setPendingBatch] = useState<readonly string[] | null>(
     null,
   );
   const batchPending = pendingBatch !== null;
-  // Row ids, so the focused field or list can name the highlighted row
-  // (`aria-activedescendant`) for screen readers.
   const idBase = useId();
   const listId = `${idBase}-list`;
   const rowId = (panelId: string): string => `${idBase}-row-${panelId}`;
-  // Decided when the list opens, so closing tabs from it never takes the
-  // field (and its query) away mid-search.
   const [searchable, setSearchable] = useState(false);
 
-  // A query only filters while its field is there to show it.
   const needle = searchable ? query.trim().toLowerCase() : '';
   const rows = useMemo(() => {
     return tabs
@@ -148,22 +109,17 @@ export function PanelTabListButton({
       );
   }, [tabs, needle, getTitle]);
 
-  // What a batch from this list closes, as Close others counts it: never a
-  // pinned tab, one the host refuses, or one its batch close leaves open.
   const batchClosable = (tab: PanelTabModel): boolean =>
     tab.pinned !== true &&
     (canCloseTab ? canCloseTab(tab) : true) &&
     (canBatchCloseTab ? canBatchCloseTab(tab) : true);
-  // The search footer's Close N: the closable matches.
   const closableMatchIds =
     needle === '' || selectMode
       ? []
       : rows
           .filter(({ tab }) => batchClosable(tab))
           .map(({ tab }) => tab.panelId);
-  // Select mode is offered while two or more tabs could be closed together.
   const selectAvailable = tabs.filter(batchClosable).length >= 2;
-  // Checked tabs that close or disappear drop out.
   if (picked.some((id) => !tabs.some((tab) => tab.panelId === id))) {
     setPicked(picked.filter((id) => tabs.some((tab) => tab.panelId === id)));
   }
@@ -186,7 +142,6 @@ export function PanelTabListButton({
   const closePicked = (): void => {
     if (pickedIds.length === 0) return;
     setPendingBatch(pickedIds);
-    // The list stays open in select mode on what remains.
     (searchable ? searchRef : listRef).current?.focus({ preventScroll: true });
     if (onCloseTabs) {
       onCloseTabs(groupId, pickedIds);
@@ -196,8 +151,6 @@ export function PanelTabListButton({
   };
   const closeMatches = (): void => {
     setPendingBatch(closableMatchIds);
-    // The list stays open on what remains, with the query kept. Focus goes
-    // back to the field, since the button may go with the matches.
     searchRef.current?.focus({ preventScroll: true });
     if (onCloseTabs) {
       onCloseTabs(groupId, closableMatchIds);
@@ -206,8 +159,6 @@ export function PanelTabListButton({
     for (const panelId of closableMatchIds) onCloseTab(groupId, panelId);
   };
 
-  // The batch landed: none of its tabs is left. Another tab arriving or
-  // going (a hook's chat, say) does not end the wait.
   if (
     pendingBatch !== null &&
     !tabs.some((tab) => pendingBatch.includes(tab.panelId))
@@ -215,8 +166,6 @@ export function PanelTabListButton({
     setPendingBatch(null);
   }
 
-  // No batch landed (a schedule warning was canceled): the next press outside
-  // any modal ends the wait, and closes the list when it is outside it too.
   useEffect(() => {
     if (!open || !batchPending) return undefined;
     const doc = anchorRef.current?.ownerDocument;
@@ -227,8 +176,6 @@ export function PanelTabListButton({
       if (!ElementConstructor || !(target instanceof ElementConstructor))
         return;
       if (target.closest('[data-canopy-overlay-root="modal"]')) return;
-      // A press inside the list (its search field, a row) keeps waiting: the
-      // warning may still be on its way.
       const inside =
         anchorRef.current?.contains(target) ||
         target.closest('[data-panel-tab-list-menu]') !== null;
@@ -242,8 +189,6 @@ export function PanelTabListButton({
     };
   }, [open, batchPending]);
 
-  // A closed or filtered-out row never leaves the highlight past the end:
-  // it moves to the row that took its place, or to the new last row.
   const current = Math.min(highlight, Math.max(rows.length - 1, 0));
   const currentRow = rows[current];
   const activeDescendant =
@@ -257,9 +202,6 @@ export function PanelTabListButton({
         ?.scrollIntoView({ block: 'nearest' });
     };
     reveal();
-    // Once more after the menu has been placed and given its final height
-    // (Menu settles both after this effect), so a row near the end
-    // of a long list is not left below the fold.
     const view = listRef.current?.ownerDocument.defaultView;
     let frame = view?.requestAnimationFrame(() => {
       frame = view.requestAnimationFrame(reveal);
@@ -269,8 +211,6 @@ export function PanelTabListButton({
     };
   }, [open, current]);
 
-  // Every opening (click or arrow key) starts on the selected tab, with an
-  // empty search; later tab changes while it is open keep the user's place.
   const changeOpen = (next: boolean): void => {
     if (next && !open) {
       setQuery('');
@@ -291,8 +231,6 @@ export function PanelTabListButton({
     }
     onSelectTab(groupId, panelId);
     setOpen(false);
-    // The list's focus goes with it; it returns to the ⌄ button, unless ⌄
-    // hides as the list closes (the bar then focuses the picked tab).
     if (!hidden) anchorRef.current?.focus({ preventScroll: true });
   };
 
@@ -308,13 +246,9 @@ export function PanelTabListButton({
   const onKeyDown = usePickerSearchKeys(keyboard);
 
   return (
-    // Its own root, like the `+` root, so the row spaces both controls the
-    // same way whatever wraps the button (the tooltip adds a span).
     <div
       ref={rootRef}
       className="canopy-panel-tab-list-root"
-      // Never while its list is open: the list stays anchored to ⌄ even if
-      // closing tabs from it lets the rest fit.
       data-hidden={(hidden && !open) || undefined}
       data-unread={unreadOutOfView || undefined}
       data-testid={`panel-tab-list-root-${groupId}`}
@@ -341,19 +275,11 @@ export function PanelTabListButton({
         heightLimit={420}
         className="flex w-72 flex-col"
         data-testid={`panel-tab-list-menu-${groupId}`}
-        // Focus always moves into the list, so its keys work: the search
-        // field, or the list itself when there is none.
         initialFocusRef={searchable ? searchRef : listRef}
-        // While Close N shows, Tab moves between the field and the button
-        // instead of leaving the list; Escape still closes it.
-        // So do the select toggle and the select footer.
         trapFocus={closableMatchIds.length > 0 || selectAvailable || selectMode}
         closeOnOutsidePress={!batchPending}
         data-panel-tab-list-menu=""
-        // The row keys belong to the field and the list: a focused footer
-        // button handles its own Enter and Space.
         onKeyDown={(event): void => {
-          // The window's own Node: the list may open in a popped-out window.
           const footer = footerRef.current;
           const toggle = toggleRef.current;
           const NodeConstructor = (footer ?? toggle)?.ownerDocument.defaultView
@@ -369,7 +295,6 @@ export function PanelTabListButton({
           onKeyDown(event);
         }}
       >
-        {/* The list's own styles hang off this wrapper (panels.css). */}
         <div
           className="canopy-panel-tab-list flex min-h-0 flex-1 flex-col"
           data-keyboard-moved={keyboardMoved || undefined}
@@ -408,12 +333,9 @@ export function PanelTabListButton({
                     title="Select tabs"
                     aria-pressed={selectMode}
                     data-testid={`panel-tab-list-select-${groupId}`}
-                    // Keeps focus in the search field or the list.
                     onPointerDown={(event): void => event.preventDefault()}
                     onClick={(): void => {
                       setSelecting(!selectMode);
-                      // The footer the switch removes may hold focus: keep it in
-                      // the list.
                       (searchable ? searchRef : listRef).current?.focus({
                         preventScroll: true,
                       });
@@ -432,12 +354,9 @@ export function PanelTabListButton({
                   title="Select tabs"
                   aria-pressed={selectMode}
                   data-testid={`panel-tab-list-select-${groupId}`}
-                  // Keeps focus in the search field or the list.
                   onPointerDown={(event): void => event.preventDefault()}
                   onClick={(): void => {
                     setSelecting(!selectMode);
-                    // The footer the switch removes may hold focus: keep it in
-                    // the list.
                     (searchable ? searchRef : listRef).current?.focus({
                       preventScroll: true,
                     });
@@ -450,7 +369,6 @@ export function PanelTabListButton({
             presentation="scrolling-tabs"
             ref={listRef}
             id={listId}
-            // Without a search field the list is the keyboard's stop for the rows.
             tabIndex={searchable ? -1 : 0}
             aria-multiselectable={selectMode || undefined}
             aria-activedescendant={activeDescendant}
@@ -470,15 +388,10 @@ export function PanelTabListButton({
               const checkable = selectMode && batchClosable(tab);
               const checked = checkable && pickedIds.includes(tab.panelId);
               return (
-                // The shared menu row (PickerOption, nested 8px corners)
-                // in a row group, so the end slot's close button can sit
-                // beside it rather than inside its button.
                 <div
                   key={tab.panelId}
                   data-index={index}
                   data-highlighted={index === current}
-                  // Click autocapture reads a row's text past the title's
-                  // mask, so a private row opts out, as the tab strip does.
                   className={
                     privateTitle
                       ? `canopy-panel-tab-list-row group/model-row relative w-full rounded-md ${AUTOCAPTURE_IGNORE_CLASS}`
@@ -497,7 +410,6 @@ export function PanelTabListButton({
                     trailingSlots="one"
                     rowHoverSurface
                     data-testid={`panel-tab-list-row-${tab.panelId}`}
-                    // Keeps focus in the search field.
                     onMouseDown={(event): void => event.preventDefault()}
                     onClick={(): void => select(tab.panelId)}
                   >
@@ -516,11 +428,6 @@ export function PanelTabListButton({
                       </PickerOptionLabel>
                     </PickerOptionContent>
                   </PickerOption>
-                  {/* One slot at the row's end: the current tab's ✓ or a
-                      trailing mark (unsaved, read-only). Hover, or a
-                      keyboard move, swaps it for the close button. States
-                      stay in the leading glyph. */}
-                  {/* Select mode leaves the row to its check. */}
                   <span
                     className="canopy-panel-tab-list-end"
                     hidden={selectMode || undefined}
@@ -539,9 +446,6 @@ export function PanelTabListButton({
                       </span>
                     ) : null}
                     {closable ? (
-                      // The mask covers the close label, which names the tab.
-                      // A private one is a masked label, not `aria-label`,
-                      // which click events copy past the mask.
                       <span
                         className={
                           privateTitle
@@ -557,12 +461,10 @@ export function PanelTabListButton({
                             : { 'aria-label': `Close ${title}` })}
                           data-testid={`panel-tab-list-close-${tab.panelId}`}
                           tabIndex={-1}
-                          // Keeps focus in the search field, so typing carries on.
                           onPointerDown={(event): void =>
                             event.preventDefault()
                           }
                           onClick={(event): void => {
-                            // Closing keeps the list open on the next tab.
                             event.stopPropagation();
                             onCloseTab(groupId, tab.panelId);
                           }}
@@ -638,7 +540,6 @@ export function PanelTabListButton({
                   size="compact"
                   aria-label={`Close ${closableMatchIds.length} matching tabs`}
                   data-testid={`panel-tab-list-close-matching-${groupId}`}
-                  // Keeps focus in the search field, so the query stays live.
                   onPointerDown={(event): void => event.preventDefault()}
                   onClick={closeMatches}
                 >

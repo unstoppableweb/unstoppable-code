@@ -1,12 +1,3 @@
-/**
- * An in-memory stand-in for the Prisma surface the shared artifact service
- * uses (CAN-8016 golden). No web-jest suite runs against Postgres, so the
- * golden drives the real authorization, quota and state logic through this
- * store. It mirrors the schema's cascades and the migration's delete
- * triggers, and rolls a transaction back on throw. Row locks, CHECK
- * constraints and the SQL triggers themselves are proven against a local
- * database, not here.
- */
 /* eslint-disable @typescript-eslint/no-explicit-any -- a schemaless fake of Prisma's dynamic delegate API */
 import { randomUUID } from 'node:crypto';
 
@@ -27,6 +18,12 @@ interface Tables {
   sharedArtifactViewer: Row[];
   shareEvent: Row[];
   sharedArtifactObjectDeletion: Row[];
+  sharedArtifactLiveSource: Row[];
+  sharedArtifactLiveViewerSession: Row[];
+  sharedArtifactGrant: Row[];
+  sharedArtifactPendingInvite: Row[];
+  liveShareInviteAttempt: Row[];
+  userVerifiedEmail: Row[];
 }
 
 function emptyTables(): Tables {
@@ -45,13 +42,18 @@ function emptyTables(): Tables {
     sharedArtifactViewer: [],
     shareEvent: [],
     sharedArtifactObjectDeletion: [],
+    sharedArtifactLiveSource: [],
+    sharedArtifactLiveViewerSession: [],
+    sharedArtifactGrant: [],
+    sharedArtifactPendingInvite: [],
+    liveShareInviteAttempt: [],
+    userVerifiedEmail: [],
   };
 }
 
 export class FakeStore {
   t: Tables = emptyTables();
   private nextId = 1000;
-  /** Raw statements seen, for assertions on bounded writes. */
   raw: string[] = [];
   failViewWrites = false;
 
@@ -65,8 +67,6 @@ export class FakeStore {
     return this.nextId++;
   }
 
-  // ---- seeding -----------------------------------------------------------
-
   addUser(input: {
     id: number;
     role?: string;
@@ -76,9 +76,8 @@ export class FakeStore {
     email?: string;
     isServiceAccount?: boolean;
     artifactShareEmailsEnabled?: boolean;
+    emailVerified?: boolean;
   }): Row {
-    // `false` never matches a missing field here, so the boolean columns a
-    // query filters on always carry their database default.
     const row = {
       id: input.id,
       externalId: uuidFor('u', input.id),
@@ -89,6 +88,8 @@ export class FakeStore {
       isAnonymous: input.isAnonymous ?? false,
       isServiceAccount: input.isServiceAccount ?? false,
       artifactShareEmailsEnabled: input.artifactShareEmailsEnabled ?? true,
+      emailVerified: input.emailVerified ?? true,
+      image: null,
     };
     this.t.user.push(row);
     return row;
@@ -104,6 +105,9 @@ export class FakeStore {
       id: input.id,
       externalId: uuidFor('o', input.id),
       name: `Org ${input.id}`,
+      createdAt: new Date(0),
+      updatedAt: new Date(1000),
+      automaticPersonalProjectConversionExcluded: false,
       deletedAt: input.deletedAt ?? null,
       personalOwnerUserId: input.personalOwnerUserId ?? null,
     };
@@ -113,6 +117,10 @@ export class FakeStore {
       allowPublicArtifactSharing: input.allowPublic ?? false,
     });
     return row;
+  }
+
+  addVerifiedEmail(userId: number, email: string): void {
+    this.t.userVerifiedEmail.push({ id: this.id(), userId, email });
   }
 
   addMember(organizationId: number, userId: number, role = 'MEMBER'): void {
@@ -138,8 +146,6 @@ export class FakeStore {
       });
     return row;
   }
-
-  // ---- relations ---------------------------------------------------------
 
   private user(id: number | null): Row | null {
     return id === null ? null : (this.t.user.find((u) => u.id === id) ?? null);
@@ -176,10 +182,19 @@ export class FakeStore {
               ...m,
               organizationTeam: this.team(m.organizationTeamId),
             })),
+          verifiedEmails: this.t.userVerifiedEmail
+            .filter((v) => v.userId === row.id)
+            .map((v) => ({ ...v })),
         };
       case 'organization':
-        return this.org(row.id) ?? row;
-      // The team service resolves a membership through its organization.
+        return {
+          ...(this.org(row.id) ?? row),
+          _count: {
+            users: this.t.organizationUser.filter(
+              (m) => m.organizationId === row.id,
+            ).length,
+          },
+        };
       case 'organizationUser':
         return { ...row, organization: this.org(row.organizationId) };
       case 'organizationTeam':
@@ -199,8 +214,33 @@ export class FakeStore {
             .slice(0, 1)
             .map((r) => this.hydrate('sharedArtifactRevision', r)),
           _count: { revisions: revisions.length },
+          liveSource:
+            this.t.sharedArtifactLiveSource.find(
+              (l) => l.artifactId === row.id,
+            ) ?? null,
+          peopleGrants: this.t.sharedArtifactGrant
+            .filter((g) => g.artifactId === row.id)
+            .map((g) => ({ ...g })),
+          peopleInvites: this.t.sharedArtifactPendingInvite
+            .filter((i) => i.artifactId === row.id)
+            .map((i) => ({ ...i })),
         };
       }
+      case 'sharedArtifactGrant':
+      case 'sharedArtifactPendingInvite':
+        return {
+          ...row,
+          invitedByUser: this.user(row.invitedByUserId),
+          artifact:
+            this.t.sharedArtifact.find((a) => a.id === row.artifactId) ?? null,
+        };
+      case 'sharedArtifactLiveSource':
+      case 'sharedArtifactLiveViewerSession':
+        return {
+          ...row,
+          artifact:
+            this.t.sharedArtifact.find((a) => a.id === row.artifactId) ?? null,
+        };
       case 'sharedArtifactRevision':
         return {
           ...row,
@@ -227,8 +267,6 @@ export class FakeStore {
     }
   }
 
-  // ---- where / order -----------------------------------------------------
-
   private matches(
     model: keyof Tables,
     row: Row,
@@ -238,8 +276,6 @@ export class FakeStore {
     const hydrated = this.hydrate(model, row);
     return matchObject(hydrated, where);
   }
-
-  // ---- triggers and cascades ---------------------------------------------
 
   private enqueue(key: string | null): void {
     if (key === null) return;
@@ -261,7 +297,6 @@ export class FakeStore {
       }
       if (model === 'sharedArtifactUpload' && row.status !== 'COMMITTED')
         this.enqueue(row.objectKey);
-      // A poster's upload cascades with its content upload (CAN-8231).
       if (model === 'sharedArtifactUpload')
         this.deleteRows(
           'sharedArtifactUpload',
@@ -276,6 +311,10 @@ export class FakeStore {
           'sharedArtifactRepublishGrant',
           'sharedArtifactReport',
           'sharedArtifactViewer',
+          'sharedArtifactLiveSource',
+          'sharedArtifactLiveViewerSession',
+          'sharedArtifactGrant',
+          'sharedArtifactPendingInvite',
         ] as const)
           this.deleteRows(
             child,
@@ -290,8 +329,6 @@ export class FakeStore {
       }
     }
   }
-
-  // ---- delegates ---------------------------------------------------------
 
   delegate(model: keyof Tables): Row {
     return {
@@ -349,6 +386,9 @@ export class FakeStore {
   }
 
   private findRaw(model: keyof Tables, where: Row): Row | undefined {
+    const liveKey =
+      where.hostUserId_deviceId_workspaceKind_workspaceId_taskId_port;
+    if (liveKey) return this.t[model].find((r) => matchObject(r, liveKey));
     if (where.artifactId_revisionNumber) {
       const key = where.artifactId_revisionNumber;
       return this.t[model].find(
@@ -455,6 +495,29 @@ export class FakeStore {
         detail: null,
         status: 'OPEN',
       },
+      sharedArtifactLiveSource: {
+        connectionId: null,
+        connectedAt: null,
+        presenceSeenAt: null,
+        lastConnectedAt: null,
+        publicLinkOffForInactivityAt: null,
+      },
+      sharedArtifactLiveViewerSession: {
+        viewerUserId: null,
+        redeemedAt: null,
+        lastCheckedAt: null,
+        endedAt: null,
+      },
+      sharedArtifactGrant: {
+        invitedByUserId: null,
+        acceptedAt: null,
+        lastNotifiedAt: null,
+      },
+      sharedArtifactPendingInvite: {
+        invitedByUserId: null,
+        lastNotifiedAt: null,
+      },
+      liveShareInviteAttempt: { surface: 'LIVE_SHARE', subjectId: null },
     };
     const defaults = defaultsByModel[model] ?? {};
     const row: Row = {
@@ -473,8 +536,6 @@ export class FakeStore {
       });
     return row;
   }
-
-  // ---- raw SQL -----------------------------------------------------------
 
   async queryRaw(text: string, values: unknown[]): Promise<Row[]> {
     this.raw.push(text);
@@ -524,6 +585,17 @@ export class FakeStore {
         row.uniqueViewCount += Number(increment);
       }
       return row ? 1 : 0;
+    }
+    if (text.includes('UPDATE "shared_artifact_grants"')) {
+      const [artifactId, recipientUserId] = values;
+      const rows = this.t.sharedArtifactGrant.filter(
+        (g) =>
+          g.artifactId === artifactId &&
+          g.recipientUserId === recipientUserId &&
+          g.acceptedAt === null,
+      );
+      for (const row of rows) row.acceptedAt = new Date();
+      return rows.length;
     }
     if (text.includes('INSERT INTO shared_artifact_object_deletions')) {
       this.enqueue(String(values[0]));
@@ -644,7 +716,6 @@ function matchValue(actual: any, expected: any): boolean {
       return false;
     return true;
   }
-  // A relation filter on a missing relation never matches.
   if (actual === null || actual === undefined) return false;
   return matchObject(actual, expected);
 }
@@ -675,7 +746,6 @@ function applyData(row: Row, data: Row): void {
   row.updatedAt = new Date();
 }
 
-/** An in-memory bucket for the storage client. */
 export class FakeBucket {
   objects = new Map<string, Buffer>();
   saves = 0;
@@ -714,7 +784,6 @@ export class FakeBucket {
   }
 }
 
-/** The singletons the golden's module mocks bind to. */
 export const fakeStore = new FakeStore();
 export const fakeBucket = new FakeBucket();
 export const fakePrisma = fakeStore.client();

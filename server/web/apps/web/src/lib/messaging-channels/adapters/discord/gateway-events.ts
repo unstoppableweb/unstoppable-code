@@ -1,25 +1,11 @@
-// ---------------------------------------------------------------------------
-// Discord gateway events as the channel core reads them (CAN-9007). Pure:
-// the gateway worker connects, and these turn what it receives into the
-// core's normalized message or a server install change.
-//
-// Only what reaches the bot without Discord's privileged message-content
-// access counts: a DM to the bot, and a server message that mentions the
-// bot (Discord fills in the text of exactly those). Messages from bots and
-// webhooks, edits and system messages are ignored.
-// ---------------------------------------------------------------------------
-
 import type { InboundMessage } from '@/lib/messaging-channels/core/contract';
 import { isDiscordSnowflake, snowflakeField } from './rest';
 import { DISCORD_DM_REALM } from './text';
 
-/** Gateway intents: guilds, guild messages and direct messages. */
 export const DISCORD_GATEWAY_INTENTS = (1 << 0) | (1 << 9) | (1 << 12);
 
-/** Message types that carry a person's text: default and reply. */
 const PERSON_MESSAGE_TYPES: ReadonlySet<number> = new Set([0, 19]);
 
-/** A thread's parent channel, as the worker knows it. */
 export type DiscordThreadLookup = (
   channelId: string,
 ) => Promise<{ readonly parentId: string } | null>;
@@ -42,11 +28,6 @@ function mentionsBot(data: unknown, botUserId: string): boolean {
   );
 }
 
-/**
- * A `MESSAGE_CREATE` payload as a normalized message, or why it isn't one.
- * `threadOf` says whether a server channel is a thread, and of which
- * channel; it is called only for a message that mentions the bot.
- */
 export async function normalizeDiscordMessage(
   data: unknown,
   botUserId: string,
@@ -96,7 +77,6 @@ export async function normalizeDiscordMessage(
   }
   if (!isDiscordSnowflake(guildId))
     return { kind: 'ignored', reason: 'malformed' };
-  // Without message-content access, only a mention carries text.
   if (!mentionsBot(data, botUserId))
     return { kind: 'ignored', reason: 'not_mentioned' };
   const thread = await threadOf(channelId);
@@ -120,7 +100,6 @@ export async function normalizeDiscordMessage(
   };
 }
 
-/** A change to which servers the bot is in. */
 export type DiscordGuildChange =
   | {
       readonly kind: 'installed';
@@ -128,10 +107,8 @@ export type DiscordGuildChange =
       readonly name: string | null;
     }
   | { readonly kind: 'removed'; readonly guildId: string }
-  /** An outage, not a removal: Discord will send the server again. */
   | { readonly kind: 'unavailable'; readonly guildId: string };
 
-/** `GUILD_CREATE` and `GUILD_DELETE` as install changes; null otherwise. */
 export function discordGuildChange(
   eventName: string,
   data: unknown,
@@ -156,10 +133,6 @@ export function discordGuildChange(
   return null;
 }
 
-/**
- * The threads a `GUILD_CREATE` or `THREAD_CREATE`/`THREAD_UPDATE` names,
- * with their parents, for the worker's thread cache.
- */
 export function discordThreadsOf(
   eventName: string,
   data: unknown,

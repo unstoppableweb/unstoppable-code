@@ -1,25 +1,3 @@
-// The local filesystem backend (CAN-7960): a self-hosted server's storage
-// with no cloud dependency. Each logical store is one subtree of the storage
-// directory (`<dir>/<store>`).
-//
-// Layout and invariants:
-// - One file per object: a 4-byte big-endian header length, a JSON header
-//   (random version, content type, metadata, timestamps), then the body. Data
-//   and metadata live in one file, so they cannot tear. The header carries no
-//   size: the body is whatever follows it.
-// - Object files are never modified in place. Every write goes to a temp file
-//   in the target directory, is fsynced, and is then committed with `link()`
-//   (create-only, EEXIST is a 412) or `rename()` (replace). Readers that
-//   opened the old file keep reading it, so a read never sees a mix.
-// - `ifVersion` writes and deletes hold a per-object lock file (O_EXCL) for
-//   the version check and the commit only.
-// - Key segments map to file names injectively, even on a case-insensitive
-//   filesystem: every byte outside `[a-z0-9._-]` (uppercase letters and `%`
-//   included) becomes `%XX`. Directories are `d.<segment>`, objects
-//   `o.<segment>`, locks `l.<segment>` and temp files `t.<random>`, so keys
-//   `a` and `a/b` coexist and a listing never mistakes one kind for another.
-// - Empty directories are never removed, so a delete cannot race a create.
-
 import { randomUUID } from 'node:crypto';
 import { promises as fs, type Dirent, type Stats } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
@@ -57,9 +35,7 @@ const log = loggerFor('object-storage');
 
 const HEADER_FORMAT = 1;
 const HEADER_LENGTH_BYTES = 4;
-/** A larger declared header means the file is not an object file. */
 const MAX_HEADER_BYTES = 1024 * 1024;
-/** Most filesystems cap a file name at 255 bytes. */
 const MAX_FILE_NAME_BYTES = 255;
 const COPY_CHUNK_BYTES = 1024 * 1024;
 const LIST_CONCURRENCY = 32;
@@ -69,21 +45,15 @@ const OBJECT_PREFIX = 'o.';
 const LOCK_PREFIX = 'l.';
 const TEMP_PREFIX = 't.';
 
-/** A temp file this old belongs to a crashed or abandoned write. */
 const TEMP_MAX_AGE_MS = 60 * 60 * 1000;
-/** A write sweeps its directory for old temp files at most this often. */
 const WRITE_SWEEP_INTERVAL_MS = 60 * 1000;
 const MAX_TRACKED_SWEEPS = 10_000;
-/** Locks are held for a version check and one rename, never this long. */
 const LOCK_STALE_MS = 30 * 1000;
-/** Longer than the stale age, so a crashed holder's lock is always taken over. */
 const LOCK_WAIT_MS = 45 * 1000;
 
 let defaultDirectoryLogged = false;
 let writeFailureReported = false;
 const lastWriteSweep = new Map<string, number>();
-
-// --- Errors ----------------------------------------------------------------
 
 function errnoCode(error: unknown): string | undefined {
   if (typeof error !== 'object' || error === null || !('code' in error)) {
@@ -101,7 +71,6 @@ function corruptObject(): ObjectStoreError {
   return new ObjectStoreError('Local object file is corrupt.');
 }
 
-/** A read failure: a missing file is a 404, anything else has no status. */
 function readFailure(error: unknown): ObjectStoreError {
   if (error instanceof ObjectStoreError) return error;
   if (isMissing(error)) return objectNotFound(error);
@@ -112,11 +81,6 @@ function readFailure(error: unknown): ObjectStoreError {
   );
 }
 
-/**
- * A write failure, with no status. The first one in the process names the
- * storage directory: a bind mount owned by another user is the likely
- * first-run failure.
- */
 function writeFailure(error: unknown, root: string): ObjectStoreError {
   if (error instanceof ObjectStoreError) return error;
   const code = errnoCode(error);
@@ -131,8 +95,6 @@ function writeFailure(error: unknown, root: string): ObjectStoreError {
 async function removeQuietly(filePath: string): Promise<void> {
   await fs.rm(filePath, { force: true }).catch(() => undefined);
 }
-
-// --- Paths -----------------------------------------------------------------
 
 function resolveRoot(env: EnvSource): string {
   const configured = readLocalStorageDir(env);
@@ -156,11 +118,11 @@ function resolveRoot(env: EnvSource): string {
 
 function isLiteralByte(byte: number): boolean {
   return (
-    (byte >= 0x61 && byte <= 0x7a) || // a-z
-    (byte >= 0x30 && byte <= 0x39) || // 0-9
-    byte === 0x2e || // .
-    byte === 0x5f || // _
-    byte === 0x2d // -
+    (byte >= 0x61 && byte <= 0x7a) ||
+    (byte >= 0x30 && byte <= 0x39) ||
+    byte === 0x2e ||
+    byte === 0x5f ||
+    byte === 0x2d
   );
 }
 
@@ -168,7 +130,6 @@ function encodeSegment(segment: string): string {
   const bytes = Buffer.from(segment, 'utf8');
   let encoded = '';
   bytes.forEach((byte, index) => {
-    // A trailing dot is escaped too: Windows drops it from file names.
     const literal =
       isLiteralByte(byte) && !(byte === 0x2e && index === bytes.length - 1);
     encoded += literal
@@ -187,7 +148,6 @@ function encodeSegment(segment: string): string {
 const ENCODED_SEGMENT = /^(?:[a-z0-9._-]|%[0-9A-F]{2})+$/;
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 
-/** The segment behind a file name, or null for a name this backend never writes. */
 function decodeSegment(encoded: string): string | null {
   if (!ENCODED_SEGMENT.test(encoded)) return null;
   const bytes: number[] = [];
@@ -205,7 +165,6 @@ function decodeSegment(encoded: string): string | null {
   } catch {
     return null;
   }
-  // Only the canonical encoding names an object.
   return encodeSegment(segment) === encoded ? segment : null;
 }
 
@@ -231,7 +190,6 @@ function assertInside(base: string, target: string): void {
 
 function locate(storeDir: string, key: string): ObjectLocation {
   assertValidObjectKey(key);
-  // A lone surrogate would encode as U+FFFD and collide with a real one.
   if (!key.isWellFormed()) {
     throw new ObjectStoreError('Invalid object key.', { status: 400 });
   }
@@ -251,8 +209,6 @@ function locate(storeDir: string, key: string): ObjectLocation {
 function tempPathIn(dir: string): string {
   return path.join(dir, `${TEMP_PREFIX}${randomUUID()}`);
 }
-
-// --- Object file format ----------------------------------------------------
 
 interface ObjectFileHeader {
   readonly format: typeof HEADER_FORMAT;
@@ -357,7 +313,6 @@ interface OpenObject {
   readonly sizeBytes: number;
 }
 
-/** Opens an object file and parses its header; null when it is missing. */
 async function openObject(objectPath: string): Promise<OpenObject | null> {
   let handle: FileHandle;
   try {
@@ -404,8 +359,6 @@ async function readVersion(objectPath: string): Promise<string | null> {
   return opened.header.version;
 }
 
-// --- Temp files ------------------------------------------------------------
-
 async function sweepTempFiles(
   dir: string,
   entries: readonly Dirent[],
@@ -424,10 +377,6 @@ async function sweepTempFiles(
   );
 }
 
-/**
- * Sweeps old temp files from a directory a write is about to use. Throttled
- * per directory, so a busy directory is not re-read on every write.
- */
 async function sweepBeforeWrite(dir: string): Promise<void> {
   const now = Date.now();
   const last = lastWriteSweep.get(dir);
@@ -445,10 +394,6 @@ async function prepareDirectory(dir: string): Promise<void> {
   await sweepBeforeWrite(dir);
 }
 
-/**
- * Writes a complete, fsynced object file to a new temp file in `dir` and
- * returns its path. A failed write removes the temp file.
- */
 async function writeTempObject(
   dir: string,
   header: ObjectFileHeader,
@@ -471,18 +416,10 @@ async function writeTempObject(
   }
 }
 
-// --- Locks -----------------------------------------------------------------
-
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/**
- * Removes a stale lock. Several processes may see the same stale lock, so
- * each renames it to a unique name first and only the one whose rename
- * succeeds removes it. If the renamed file turns out to be a fresh lock
- * (taken between the stat and the rename), it is put back.
- */
 async function takeOverStaleLock(lockPath: string): Promise<void> {
   let observed: Stats;
   try {
@@ -507,7 +444,6 @@ async function takeOverStaleLock(lockPath: string): Promise<void> {
   await removeQuietly(aside);
 }
 
-/** Holds the object's lock while `action` runs. */
 async function withObjectLock<T>(
   lockPath: string,
   action: () => Promise<T>,
@@ -530,14 +466,10 @@ async function withObjectLock<T>(
   try {
     return await action();
   } finally {
-    // Release only our own lock: a holder that overran the stale age may have
-    // been taken over. A lock that cannot be removed goes stale instead.
     const content = await fs.readFile(lockPath, 'utf8').catch(() => null);
     if (content === token) await removeQuietly(lockPath);
   }
 }
-
-// --- Commit ----------------------------------------------------------------
 
 type CommitMode =
   | { readonly kind: 'create' }
@@ -555,7 +487,6 @@ function commitMode(options: {
   return { kind: 'replace' };
 }
 
-/** Moves a complete temp file into place. The temp file is always consumed. */
 async function commitTempObject(
   tempPath: string,
   target: ObjectLocation,
@@ -572,8 +503,6 @@ async function commitTempObject(
         }
         return;
       case 'replace':
-        // Under the lock too, so it cannot land between an `ifVersion`
-        // writer's version check and its rename and be silently lost.
         await withObjectLock(target.lockPath, () =>
           fs.rename(tempPath, target.objectPath),
         );
@@ -587,19 +516,16 @@ async function commitTempObject(
         return;
     }
   } finally {
-    // After a link or a failed commit; a no-op after a rename.
     await removeQuietly(tempPath);
   }
 }
-
-// --- Listing ---------------------------------------------------------------
 
 async function listingFor(
   key: string,
   objectPath: string,
 ): Promise<ObjectListing | null> {
   const opened = await openObject(objectPath);
-  if (opened === null) return null; // Deleted since the directory was read.
+  if (opened === null) return null;
   await opened.handle.close();
   return {
     key,
@@ -610,7 +536,6 @@ async function listingFor(
   };
 }
 
-/** Collects every object under `dir` whose key starts with `prefix`. */
 async function collectObjects(
   dir: string,
   keyPrefix: string,
@@ -637,7 +562,6 @@ async function collectObjects(
       const segment = decodeSegment(entry.name.slice(DIRECTORY_PREFIX.length));
       if (segment === null) continue;
       const childPrefix = `${keyPrefix}${segment}/`;
-      // Descend only where a key could match: the prefix may end anywhere.
       if (childPrefix.startsWith(prefix) || prefix.startsWith(childPrefix)) {
         await collectObjects(
           path.join(dir, entry.name),
@@ -647,16 +571,12 @@ async function collectObjects(
         );
       }
     }
-    // Lock files, temp files and anything foreign are skipped.
   }
 }
 
 function compareKeys(left: ObjectListing, right: ObjectListing): number {
-  // Byte order of the UTF-8 keys, as GCS and S3 list.
   return Buffer.compare(Buffer.from(left.key), Buffer.from(right.key));
 }
-
-// --- The store ---------------------------------------------------------------
 
 export function openObjectStore(
   store: ObjectStoreName,
@@ -713,7 +633,6 @@ export function openObjectStore(
     },
 
     async createReadStream(key): Promise<Readable> {
-      // `validate` is a GCS download check; there is nothing to validate here.
       const target = at(key);
       let opened: OpenObject;
       try {
@@ -721,7 +640,6 @@ export function openObjectStore(
       } catch (error) {
         throw readFailure(error);
       }
-      // The stream reads the opened file, which a later replace never touches.
       return opened.handle.createReadStream({
         start: opened.bodyOffset,
         autoClose: true,
@@ -745,7 +663,6 @@ export function openObjectStore(
         throw writeFailure(error, rootDir);
       }
       let position = 0;
-      // `committing` cannot be aborted: the link or rename may already be done.
       let state: 'open' | 'committing' | 'done' = 'open';
       const discard = async (): Promise<void> => {
         await handle.close().catch(() => undefined);
@@ -859,12 +776,8 @@ export function openObjectStore(
     async delete(key, options) {
       const target = at(key);
       try {
-        // Every delete takes the lock, so an unconditional one cannot land
-        // between an `ifVersion` writer's check and its rename.
         const expected = options?.ifVersion;
         await withObjectLock(target.lockPath, async () => {
-          // An unconditional delete reads no header, so a corrupt object can
-          // still be removed.
           if (expected !== undefined) {
             const current = await readVersion(target.objectPath);
             if (current === null) return;
@@ -873,7 +786,6 @@ export function openObjectStore(
           await fs.rm(target.objectPath, { force: true });
         });
       } catch (error) {
-        // No directory means no object (the lock file cannot be created).
         if (isMissing(error)) return;
         throw writeFailure(error, root());
       }
@@ -882,8 +794,6 @@ export function openObjectStore(
     async copyTo(key, options) {
       const source = at(key);
       const destination = at(options.toKey, options.toStore ?? store);
-      // One handle serves the version check and the copy, and object files are
-      // immutable, so no lock is needed.
       let opened: OpenObject;
       try {
         opened = await openExistingObject(source.objectPath);
@@ -905,7 +815,7 @@ export function openObjectStore(
           destination.dir,
           header,
           async (handle, position) => {
-            for (let copied = 0; copied < opened.sizeBytes; ) {
+            for (let copied = 0; copied < opened.sizeBytes;) {
               const length = Math.min(
                 COPY_CHUNK_BYTES,
                 opened.sizeBytes - copied,

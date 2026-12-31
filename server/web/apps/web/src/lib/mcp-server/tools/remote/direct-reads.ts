@@ -48,35 +48,23 @@ import {
   chatScope,
 } from './projection';
 
-/**
- * Reads for a remote reached directly (CAN-5985). The same projections the
- * Portal reads use run over what the computer returns from a pooled hosted
- * session, so tool outputs, entity identities and pagination are unchanged.
- * Every direct read is live: there is no server-held copy.
- */
-
 const MAX_WAIT_MS = 25_000;
-/** At most this many chat messages back a live chat read. */
 const MAX_CHAT_MESSAGES = 1_000;
 const MAX_HISTORY_PAGES = 10;
 
 type ReadFailure = { readonly ok: false; readonly error: ToolError };
 
 export interface ReadDirectHostOptions {
-  /** Total bound across opening the direct session and completing one read. */
   readonly timeoutMs?: number;
-  /** Customizes a failed read only; typed open/admission failures stay intact. */
   readonly mapReadFailure?: (error: ToolError) => ToolError;
 }
 
-/** Portal-shaped failure for the host read services' callers. */
 type HostReadFailure = {
   readonly ok: false;
   readonly status: number;
   readonly error: string;
 };
 
-/** Status codes `remoteControlReadFailure` maps for a direct remote. */
 export const DIRECT_STATUS = {
   disconnected: 409,
   notFound: 404,
@@ -98,7 +86,6 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : '';
 }
 
-/** Maps a failed direct call without echoing the computer's text. */
 export function directReadStatus(error: unknown): number {
   if (error instanceof RemoteTransportDisconnectedError) {
     return DIRECT_STATUS.disconnected;
@@ -110,7 +97,6 @@ export function directReadStatus(error: unknown): number {
   ) {
     return DIRECT_STATUS.unsupported;
   }
-  // An older computer whose hosted allowlist lacks the channel.
   if (hasCode(error, 'remote_channel_unavailable')) {
     return DIRECT_STATUS.hostOutdated;
   }
@@ -120,7 +106,6 @@ export function directReadStatus(error: unknown): number {
   return DIRECT_STATUS.failed;
 }
 
-/** The typed tool error for a direct read status. */
 export function directReadError(status: number): ToolError {
   switch (status) {
     case DIRECT_STATUS.disconnected:
@@ -142,10 +127,6 @@ export function directReadError(status: number): ToolError {
   }
 }
 
-/**
- * Runs one read on the call's direct session, mapping a refused open or a
- * failed read to its typed tool error without echoing the computer's text.
- */
 export async function readDirectHost<T>(
   open: () => Promise<DirectSessionOpenResult>,
   read: (session: HostedToolSession) => Promise<T>,
@@ -189,8 +170,6 @@ export async function readDirectHost<T>(
     if (!opened.value.ok) return fail(opened.value.error);
     const session = opened.value.session;
 
-    // A late open can win after the deadline callback is queued. Do not start
-    // the read once the shared opening+read budget has elapsed.
     if (deadline !== null && Date.now() >= deadline) {
       return fail(
         toolError('deadline_exceeded', 'The live read deadline elapsed.'),
@@ -223,12 +202,7 @@ function hostReadFailure(error: unknown): HostReadFailure {
   };
 }
 
-/**
- * File and plan reads with the Portal read services' result shapes. The
- * combined worktree diff has no direct mapping, so it is not here.
- */
 export interface RemoteHostReads {
-  /** `timeoutMs` bounds a Portal read; a direct read keeps its own bound. */
   fileRoots(
     request: RemoteControlFileRootsPayload,
     options?: { timeoutMs?: number },
@@ -289,10 +263,6 @@ export function createDirectHostReads(
   };
 }
 
-/**
- * The session snapshot as the Portal state envelope the live projections
- * read: workspaces, worktrees, worktree chat summaries and standalone chats.
- */
 export function directSnapshot(
   state: SessionViewModel,
   scope: LiveReadInput['scope'],
@@ -367,7 +337,6 @@ function liveHandle(
     snapshot,
     generatedAt: snapshot.generatedAt,
     repliedAt: new Date().toISOString(),
-    // Correlates a frozen page with this read; never a Portal command.
     commandId: `direct-read:${randomUUID()}`,
   };
 }
@@ -384,7 +353,7 @@ function liveSource(handle: LiveReadHandle): ReadSource {
   };
 }
 
-async function withinDeadline<T>(
+export async function withinDeadline<T>(
   operation: Promise<AgentReadResult<T>>,
   deadline: number,
 ): Promise<AgentReadResult<T>> {
@@ -408,21 +377,9 @@ async function withinDeadline<T>(
 }
 
 export interface DirectAgentReadOptions {
-  /**
-   * Charge explicit `noCache` refreshes to the connection's live-read limit,
-   * as Portal does. Direct reads an agent did not force are not charged:
-   * there is no cached copy to serve instead.
-   */
   readonly chargeRefreshes?: boolean;
 }
 
-/**
- * The Portal agent-read service over one direct session. `listProjects`,
- * `getProject`, `listTasks` and `getTask` read the live session snapshot;
- * `refresh` returns the same live state as a correlated handle. Paging older
- * chat history goes through `refresh` (a bounded live transcript), so
- * `getHistory` is not served.
- */
 export function createDirectAgentReads(
   open: () => Promise<DirectSessionOpenResult>,
   options: DirectAgentReadOptions = {},
@@ -470,8 +427,6 @@ export function createDirectAgentReads(
             }),
             client.query('session.snapshot', {}),
           ]);
-          // A scoped snapshot names no standalone chats; a cowork project's
-          // come from the overview.
           const state: SessionViewModel = {
             ...scoped,
             standaloneChats: overview.standaloneChats.filter(
@@ -534,10 +489,6 @@ export function createDirectAgentReads(
           const projectLocalId = input.localWorkspaceId;
           const chatId = input.localChatId;
           if (!projectLocalId || !chatId) return unsupportedScope();
-          // Targeted, the computer adds the chat's latest turn end from its
-          // tabs file, as Portal's `standalone_chat` snapshot does: listings
-          // lack it, and without it a failed turn whose session is gone
-          // would read as complete. An older computer lists every chat.
           const overview = await client.query('session.snapshot', {
             standaloneChatLocalId: chatId,
           });
@@ -579,7 +530,6 @@ export function createDirectAgentReads(
           };
         }
         case 'pr':
-        // Hook reads have no reviewed direct channel yet.
         case 'hooks':
           return unsupportedScope();
       }
@@ -588,7 +538,6 @@ export function createDirectAgentReads(
     }
   }
 
-  /** One worktree's chat summaries: the cheap read a task wait repeats. */
   async function worktreeSummaries(
     workspaceLocalId: string,
     worktreeLocalId: string,
@@ -618,10 +567,6 @@ export function createDirectAgentReads(
     }
   }
 
-  /**
-   * One workspace row, the only part a project read uses: a scoped snapshot
-   * without chat summaries or the overview's standalone chats.
-   */
   async function workspaceRow(
     workspaceLocalId: string,
   ): Promise<AgentReadResult<LiveReadHandle>> {
@@ -648,11 +593,6 @@ export function createDirectAgentReads(
     }
   }
 
-  /**
-   * One standalone chat read as `task_get` reads it (`standalone_chat`): its
-   * recorded turn end and newest transcript, so a wait reports the same turn,
-   * its start and summary, and never an ended turn as complete by default.
-   */
   async function standaloneTask(
     localWorkspaceId: string,
     localChatId: string,
@@ -719,7 +659,6 @@ export function createDirectAgentReads(
     async listTasks(input) {
       const read = await listTasksFrom(input.localWorkspaceId);
       if (!read.ok) return read;
-      // Tasks are worktrees and Work Entries; their chats are `tasks`.
       const taskEntities = snapshotTaskEntities(read.value.handle).filter(
         (task) =>
           input.localWorkspaceId === undefined ||
@@ -810,10 +749,6 @@ function unsupportedScope(): ReadFailure {
   );
 }
 
-/**
- * A chat's newest persisted messages, oldest first, up to a bound. Truncated
- * when older history remains.
- */
 async function readChatMessages(
   session: HostedToolSession,
   request: {

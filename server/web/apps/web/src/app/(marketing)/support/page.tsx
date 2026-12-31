@@ -42,8 +42,6 @@ export async function generateMetadata({
   return buildSupportMetadata({
     brand,
     description: SUPPORT_INDEX_DESCRIPTION,
-    // Search result pages are unbounded query permutations of the landing
-    // page; keep them out of the index but let crawlers follow the results.
     index: hasArticles && !isSearch,
     origin,
     path: SUPPORT_INDEX_PATH,
@@ -51,12 +49,6 @@ export async function generateMetadata({
   });
 }
 
-/**
- * `/support` — help-center landing page with search and category browsing.
- *
- * 404s until at least one support article is published, matching the sitemap,
- * which omits `/support` for an empty silo.
- */
 export default async function SupportIndexPage({
   searchParams,
 }: SupportIndexProps): Promise<JSX.Element> {

@@ -1,7 +1,5 @@
-// CAN-7196: the one check every caller of a keyed write uses to tell an
-// outcome that may have landed from a refusal, read shape by shape from the
-// shared table, as each caller's own goldens also read it.
 import {
+  CORE_CATALOG_CLAUDE_MODS_INSTRUCTION_DEFINITIONS,
   isRebuildAdmissionRefusal,
   isUnknownKeyedWriteOutcome,
   KEYED_WRITE_OUTCOME_SHAPES,
@@ -9,6 +7,9 @@ import {
   NOT_APPLIED_MARKS,
   type CanopyErrorPayload,
 } from '..';
+import { registerPreferenceSaveRuleTableSuite } from './preference-save-rules-suite';
+
+registerPreferenceSaveRuleTableSuite();
 
 const sameKey = (
   extra: Partial<CanopyErrorPayload> = {},
@@ -81,8 +82,6 @@ describe('keyed write outcomes (CAN-7196)', () => {
     expect(
       isUnknownKeyedWriteOutcome(never('core.chat.scope.storageUnresolved')),
     ).toBe(false);
-    // A lost reply, an unmarked code and another kind with the code stay as
-    // they were.
     expect(isUnknownKeyedWriteOutcome(never())).toBe(true);
     expect(isUnknownKeyedWriteOutcome(never('core.chat.hostQuitting'))).toBe(
       true,
@@ -92,5 +91,64 @@ describe('keyed write outcomes (CAN-7196)', () => {
         sameKey({ code: 'core.chat.scope.storageUnresolved' }),
       ),
     ).toBe(true);
+  });
+});
+
+describe('core.catalog.claudeMods.surfaceCommand (CAN-9911)', () => {
+  const definition =
+    CORE_CATALOG_CLAUDE_MODS_INSTRUCTION_DEFINITIONS[
+      'core.catalog.claudeMods.surfaceCommand'
+    ];
+
+  it('accepts a bounded command for one chat and refuses a path, extra fields, a cursor past the text and an empty pane', () => {
+    const args = {
+      projectId: 'ws',
+      worktreeId: 'wt',
+      chatId: 'chat',
+      command: {
+        kind: 'composer-answer',
+        requestId: 'request',
+        answer: { kind: 'read', text: 'a', cursor: 1 },
+      },
+    };
+    const resize = {
+      kind: 'pane-resize',
+      paneId: 'one',
+      columns: 80,
+      rows: 20,
+    };
+    expect(definition.params.parse(args)).toEqual(args);
+    expect(
+      definition.params.safeParse({ ...args, command: resize }).success,
+    ).toBe(true);
+    for (const [refused, params] of Object.entries({
+      'a chatId that is a path': { ...args, chatId: '../other' },
+      'an unknown field': { ...args, client: 'desktop' },
+      'an unknown command field': {
+        ...args,
+        command: { kind: 'resend', requestId: 'extra' },
+      },
+      'a cursor past the text': {
+        ...args,
+        command: {
+          ...args.command,
+          answer: { ...args.command.answer, cursor: 2 },
+        },
+      },
+      'a pane with 0 columns': { ...args, command: { ...resize, columns: 0 } },
+    }))
+      expect([refused, definition.params.safeParse(params).success]).toEqual([
+        refused,
+        false,
+      ]);
+  });
+
+  it('never lets an error ask for the command to be sent again', () => {
+    const answered = (retry: CanopyErrorPayload['retry']): boolean =>
+      definition.error.safeParse(sameKey({ retry })).success;
+    expect(definition.idempotency).toBe('none');
+    expect(answered({ kind: 'never' })).toBe(true);
+    expect(answered({ kind: 'same_request' })).toBe(false);
+    expect(answered({ kind: 'same_idempotency_key' })).toBe(false);
   });
 });

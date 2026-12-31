@@ -2,7 +2,7 @@
 title: 'Connect your tools to Work'
 description: 'Install plugins and MCP servers from Customize, set them as defaults for a Work project, and turn them on or off for a single chat.'
 date: 2026-10-22
-updated: 2026-12-22
+updated: 2026-12-28
 author: drew-steadman
 category: work-without-code
 keywords:
@@ -22,7 +22,7 @@ Connect the apps you use to Work in Unstoppable Code, and the agent can use thei
 
 - **Desktop app only.** Project defaults and the steps below use the desktop app.
 - Create a Work project. See [Create a Work project](/support/work-without-code/create-a-work-project).
-- [Log in to your account](/support/accounts-and-billing/sign-in-to-your-account). When you're signed in, most MCP servers you install are saved to your account, so your chats can use them on every desktop where you're signed in.
+- [Log in to your account](/support/accounts-and-billing/sign-in-to-your-account). When you're signed in, most MCP servers you install are saved to your account. You can then add them to projects and chats on every desktop where you're signed in.
 
 ## Add a tool from Customize
 
@@ -33,7 +33,7 @@ Connect the apps you use to Work in Unstoppable Code, and the agent can use thei
 
 When the tool is ready, the button changes to **Try it**, which puts an example prompt that uses the tool in a chat's message box. If the tool still needs you to sign in, the chat asks you to authorize it first. Select **Authorize** to sign in beside the chat, then send your prompt.
 
-Installing a plugin does not turn it on for your Work chats yet. Make it a project default, or turn it on in a chat. An MCP server you install while signed in is usually saved to your account, and your chats can use account connections without that step, except in an organization's projects (see below).
+Installing a plugin or an MCP server doesn't turn it on for your Work chats yet. That includes a server saved to your account. Make it a project default, or turn it on in a chat. If the app asks **Use this account in** when you connect a server, all projects may already be selected. Keep that choice to add the server to all of them.
 
 ## Make it a default for a project
 
@@ -44,7 +44,7 @@ Project defaults are the tools every chat in a Work project uses.
 3. Choose the plugins, skills, and MCP servers this project should use. Choosing a plugin here does not install it, so install it from **Customize** first.
 4. Select **Save**.
 
-Your choices apply to every chat in the project, including existing chats, starting with their next message. Chats also get your global defaults and the connections saved to your account. In an organization's project, your own connections load only if you add them to that project. See [Use your servers in an organization project](/support/agents-and-models/connect-an-mcp-server#use-your-servers-in-an-organization-project).
+Your choices apply to every chat in the project, including existing chats, starting with their next message. Chats also get your global defaults, unless you turn them off for the project. In a Personal project, a connection saved to your account needs one more step before it loads. Add it to the project, turn it on in a chat, or set it to **Always on** in **Customize**. An organization's project also gets the connections the organization shares, and your own load only if you add them to that project. See [Use your servers in an organization project](/support/agents-and-models/connect-an-mcp-server#use-your-servers-in-an-organization-project).
 
 ## Turn a tool on or off for one chat
 
@@ -71,7 +71,7 @@ Some connections in an organization's projects are shared by the organization an
 
 ## Use your tools on every desktop
 
-When you're signed in to Unstoppable Code, an MCP server can live in your account instead of on one computer. Open the server's details in **Customize**. **Placement** shows **Cloud account** for a server saved to your account, which your Work chats can use on every desktop where you're signed in, and **This device** for one that stays on this computer. For a server you added yourself, select **Move to cloud** to save it to your account. In the **MCP servers** card, these servers show as **Account connection**.
+When you're signed in to Unstoppable Code, an MCP server can live in your account instead of on one computer. Open the server's details in **Customize**. For a server you added yourself, **Placement** shows **Cloud account** or **This device**. You can add a **Cloud account** server to projects and chats on every desktop where you're signed in. An HTTP server on **This device** stays on this computer until you select **Move to cloud**. A connector from **Available** lists its connections under **Accounts** instead. In a chat's **MCP servers** card, servers saved to your account show as **Account connection**.
 
 ## Ask for what you need
 

@@ -6,7 +6,6 @@ import {
 } from '@/lib/cloud/cloud-item-group-contract';
 import { projectWorkspaceItemGroups } from '@/lib/cloud-client/cloud-snapshot';
 
-/** Preserve the explicit server capability on incremental workspace responses. */
 export function readCloudItemGroupProjection(value: {
   readonly itemGroupingAvailable?: unknown;
   readonly itemGroups?: unknown;
@@ -38,11 +37,6 @@ export interface ConfirmedCloudItemGroupMutation {
   readonly state: CloudItemGroupState;
 }
 
-/**
- * Keep confirmed group state above older authenticated bootstrap projections.
- * Acknowledgements can arrive out of order, so the cache only moves forward by
- * server group revision; a late older reply never replaces a newer one.
- */
 export function recordConfirmedCloudItemGroups(
   cache: {
     get(
@@ -106,8 +100,6 @@ export function patchCloudItemGroupState(
         : {
             ...workspace,
             itemGroupsRevision: groups.revision,
-            // Resolved against the rows on screen: a repository project's
-            // members are chats on worktree rows (REG-3022).
             itemGroups: projectWorkspaceItemGroups(
               state,
               workspaceLocalId,

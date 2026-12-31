@@ -2,7 +2,7 @@
 title: 'Start work from Discord'
 description: 'Mention the Unstoppable Code bot, message it, or use /ask in Discord, and Orchestrator on your computer starts the work and answers there.'
 date: 2026-12-08
-updated: 2026-12-17
+updated: 2026-12-28
 author: drew-steadman
 category: messaging-and-webhooks
 keywords:
@@ -51,12 +51,16 @@ Small requests get an answer right away. Bigger ones start a task on your comput
 
 Orchestrator can read the earlier messages in its thread, but it can't open attachments, so paste the text it needs. Only your own messages start work on your computer. Others in the server connect their own Discord accounts to ask their own computers.
 
-When a step needs your approval, the bot says "Waiting for your approval in Unstoppable Code on your computer." Answer it in the app. In a server, status notes go to your direct messages with the bot, and for `/ask` only you see them.
+When a step needs your approval, the bot says "Waiting for your approval in Unstoppable Code on your computer." Answer it in the app.
+
+In a server, everyone in the channel or thread can see the answers, including answers to `/ask`. They also see the approval note and notes that work is still running or stopped. Only you see notes about setup, or about a computer that is offline or can't be reached. They usually arrive in your direct messages with the bot, or for `/ask`, as a reply only you can see.
+
+The bot waits up to 2 hours for an answer or a task's result. After that, it says the work is still running and sends nothing more for that request, so check the app.
 
 ## Ideas for Discord
 
 - **Answer questions in your project's community.** When someone in your open source project's server reports a bug, mention the bot in their message: "Find where this error comes from and draft a fix." The thread keeps the channel tidy.
-- **Keep a private command line in a busy server.** Use `/ask` to check on your agents without posting in the channel: "/ask question: What did my agents finish today?"
+- **Check on your agents privately.** Message the bot directly, or use `/ask` in that direct message: "/ask question: What did my agents finish today?" In a server, everyone in the channel sees the answer.
 - **Run a hackathon team.** Add the bot to the team's server. Each teammate mentions it to start work on their own computer, and every request gets its own thread.
 
 ## Discord, Slack, or Telegram?

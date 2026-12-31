@@ -111,7 +111,6 @@ const runOutput = z.strictObject({
 type AuthorizedOwner = { userOwned: boolean; organizationId: string | null };
 type ApiUser = NonNullable<Awaited<ReturnType<typeof getCanopyApiUserById>>>;
 
-/** Authorize the resource, then constrain its authoritative owner organization. */
 async function readableParent(
   input: z.infer<typeof parentInput>,
   context: ServerAuthorizedToolContext,
@@ -145,11 +144,6 @@ async function readableParent(
   };
 }
 
-/**
- * The detail is a second read, so promotion can change its owner after the
- * first read was authorized. Return it only when its owner is the one the
- * first read authorized.
- */
 function planOwnerMatches(owner: AuthorizedOwner, detail: SharedPlanDetail) {
   const returned = detail.owner;
   if (returned.type === 'user') return owner.userOwned;
@@ -163,7 +157,6 @@ function planOwnerMatches(owner: AuthorizedOwner, detail: SharedPlanDetail) {
   return organizationId !== null && organizationId === owner.organizationId;
 }
 
-/** As planOwnerMatches; a team run's detail names no organization. */
 function runOwnerMatches(owner: AuthorizedOwner, detail: SharedRunDetail) {
   if (detail.shareScope === 'private') return owner.userOwned;
   if (owner.userOwned) return false;

@@ -22,11 +22,6 @@ function notFound(): ConnectionMemoryExplorerResult {
   };
 }
 
-/**
- * Re-applies the browser Memory Explorer gates to the authenticated MCP user.
- * The internal organization ID is returned only after membership, role,
- * Personal-org, organization-memory, and Teams checks have all passed.
- */
 export async function requireConnectionMemoryExplorerAccess(
   context: ServerAuthorizedToolContext,
   organizationExternalId: string,

@@ -12,7 +12,6 @@ interface NewTaskAttachmentDelivery {
   sendStarted: boolean;
   sendSignature?: string;
   abort: AbortController;
-  /** The connection a cloud task's files go over (CAN-6108). */
   webCore: WebCoreConnection | null;
 }
 
@@ -30,8 +29,6 @@ export class NewTaskAttachmentStager {
     webCore?: WebCoreConnection | null;
   }): Promise<NewTaskAttachmentDelivery> {
     const { chatId, files, remote } = args;
-    // A remote task's files went through the Portal session, which is
-    // retired (CAN-5986): there is none to stage them on.
     if (remote)
       throw new RetryableNewTaskDeliveryError(
         'Remote control is disconnected. Reconnect before attaching files.',
@@ -43,9 +40,6 @@ export class NewTaskAttachmentStager {
       previous.files.every((file, index) => file === files[index])
     )
       return previous;
-    // A started send may already be committed with its lost response pending.
-    // Keep its delivery and message id until the caller settles the outcome
-    // (`forget`); a new identity here could deliver the prompt twice.
     if (previous?.sendStarted)
       throw new RetryableNewTaskDeliveryError(
         'Check the previous send in that chat before changing its files. Retry with the original files to check its result.',
@@ -83,7 +77,6 @@ export class NewTaskAttachmentStager {
     }
   }
 
-  /** Discard every delivery whose send has not started. */
   discardUnsent(): void {
     for (const [chatId, delivery] of this.deliveries) {
       if (delivery.sendStarted) continue;

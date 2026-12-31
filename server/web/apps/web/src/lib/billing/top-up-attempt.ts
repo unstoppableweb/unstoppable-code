@@ -3,7 +3,6 @@ import { prisma } from '@/lib/prisma';
 import { BillingServiceError } from './billing-errors';
 import { isUserOwner, type LedgerOwner } from './ledger-types';
 
-/** Settlement alone does not prove that the webhook's credit write landed. */
 export async function hasTopUpCredits(
   owner: LedgerOwner,
   paymentIntentId: string,
@@ -90,7 +89,6 @@ export async function bindTopUpAttempt(
       409,
       'Payment confirmation is delayed. Check billing history before starting another purchase.',
     );
-  // Retry the captured quote/card, even after account configuration changes.
   return {
     paymentIntentId: existing.stripePaymentIntentId,
     parameters: {

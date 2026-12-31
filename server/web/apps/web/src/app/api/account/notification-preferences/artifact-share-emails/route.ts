@@ -9,10 +9,6 @@ import {
   setArtifactShareEmailPreference,
 } from '@/lib/account/notification-preferences-service';
 
-// The "Artifacts shared with me" email preference, its own resource so the
-// combined `/api/account/notification-preferences` response keeps exactly two
-// fields. Authentication comes first, so a signed-out caller gets 401.
-
 export const GET = accountRoute(
   'notification-preferences/artifact-share-emails',
   async (request: Request): Promise<Response> => {
@@ -36,8 +32,6 @@ export const PATCH = accountRoute(
 
     let body: unknown;
     try {
-      // Parsed here rather than with `request.json()` so the body is a plain
-      // object of this realm, which the strict protocol parser requires.
       body = JSON.parse(await request.text());
     } catch {
       return jsonError(400, 'Request body must be valid JSON');

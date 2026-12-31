@@ -136,6 +136,47 @@ pipeline:
       - Every candidate and validated issue must include `instructionPath` and `instructionRule`.
       - For bug or plan-conflict findings, set both fields to empty strings.
       - For instruction-compliance findings, set `instructionPath` to the relevant `CLAUDE.md` or `AGENTS.md` path and `instructionRule` to the exact violated rule text.
+    CANDIDATE_REVIEW_RULES: |
+      Candidate bar:
+      - You are the search pass. A separate validation pass checks every candidate against the code and drops the wrong ones, so a defect you leave out is lost and a wrong candidate costs one check.
+      - Report every defect in the changed behavior for which you can name the trigger (an input, state, timing, or caller) and the wrong result, even when you are not certain. In `evidence`, say what you confirmed in the source and what you could not confirm.
+      - Report separate root causes as separate candidates, including less severe ones.
+      - Do not report style, naming, missing documentation, generic requests for more tests, anything a linter or type checker catches, or a defect that would exist without this diff.
+      - Return an empty list only after you tried to break each changed behavior and every attempt held.
+
+      Structured output:
+      - Every candidate must include `instructionPath` and `instructionRule`. Set both to empty strings.
+    DEFECT_SEARCH_RULES: |
+      Search method:
+      1. List each behavior the diff adds, changes, or removes. Count deleted guards, limits, defaults, cleanup, and props as changes.
+      2. For each one, open the current source of the changed function, its callers, and the consumers of its result. Reading the diff alone is not enough. When the change relies on a library, read the installed source for the behavior it assumes.
+      3. Try to break each one with a concrete sequence:
+         - Removal: what did the deleted code protect, and what handles that case now?
+         - Overlap: a newer request, a close, a cancel, an unmount, or a switch of owner or selection arrives before the work finishes. Does every exit path clear every queued or pending effect?
+         - Timing: the target mounts later than the effect that needs it, an event arrives between the first read and the subscription, or the component remounts.
+         - Context: a second window or document, another platform or host that shares the code, a cold or unopened record, an empty or very large input.
+         - Agreement: the same value is computed in more than one place, such as live and finished, client and server, or list and detail. Do the results match for every input?
+         - Contract: every producer and consumer of a changed value accepts each shape it can have, including missing and older ones.
+      4. Report each sequence that ends in a wrong result.
+    VALIDATION_BAR_RULES: |
+      Validation bar:
+      - Try to disprove each candidate by reading the code. Set `validated` to `false` when the code shows that the trigger cannot happen, that the result is correct, or that the same defect exists without this diff.
+      - Set `validated` to `true` when you traced the trigger to a wrong result. Proof by running the code is not required, and a candidate that admits an open question is not wrong for that reason.
+      - A comment or description that calls a behavior intended does not settle it. Follow what the behavior leads to, including code that acts without the user.
+      - Judge whether the defect is real, not how important it is.
+      - Reject style, naming, missing documentation, generic requests for more tests, and anything a linter or type checker catches.
+
+      Premise checks:
+      - Before keeping a finding, verify each technical premise it relies on, such as language or runtime semantics, library or framework behavior, types, and configuration defaults, against the repository's code, type definitions, installed dependency sources, or pinned versions. Reject a finding whose premise is wrong.
+      - A premise can be impossible to check here, for example because a dependency's source is not installed. That alone is not a reason to reject. Judge it by the documented behavior and by what the changed or deleted code was written to handle. Keep the finding when the failure is more likely than not, and name the unchecked premise in `validationNotes`.
+      - Confirm the failing path is reachable from a real caller, input, or event. Reject a finding that only fails in a state the code cannot reach. A narrow timing window, an uncommon setting, or a less used platform is still reachable.
+
+      Structured output:
+      - Every issue must include `instructionPath` and `instructionRule`. Set both to empty strings.
+    FINALIZE_RULES: |
+      Carry-over rule:
+      - Turn every issue whose `validated` is `true` into a final finding. The validation pass already decided that it is real, so do not drop it for being uncertain, uncommon, or minor.
+      - When `validationNotes` names an unchecked premise, state it in the finding's `problem`.
     SCORING_RUBRIC: |
       Scoring rubric:
       - The `riskScore` field is a passing confidence/safety score, not a risk-severity score.
@@ -933,19 +974,19 @@ pipeline:
           env:
             WORKSPACE_DETAILS_FILE: ${{ steps.resolve.outputs.workspace_details_file }}
 
-    linear_context:
-      name: Gather Linear Context
+    ticket_context:
+      name: Find Tickets
       needs:
         - pr_context
         - review_workspace_details
       outputs:
-        linear_context_file: ${{ steps.gather.outputs.linear_context_file }}
-        linear_summary_file: ${{ steps.gather.outputs.linear_summary_file }}
+        ticket_context_file: ${{ steps.gather.outputs.ticket_context_file }}
+        ticket_summary_file: ${{ steps.gather.outputs.ticket_summary_file }}
         detected_ticket_ids_json: ${{ steps.gather.outputs.detected_ticket_ids_json }}
         ticket_count: ${{ steps.gather.outputs.ticket_count }}
       steps:
         - id: gather
-          uses: builtin/gather-linear-context
+          uses: builtin/find-tickets
           with:
             current_branch: ${{ needs.review_workspace_details.outputs.current_branch }}
             pr_json_file: ${{ needs.pr_context.outputs.pr_json_file }}
@@ -1295,7 +1336,7 @@ pipeline:
         - review_workspace_details
         - instruction_scope
         - pr_context
-        - linear_context
+        - ticket_context
         - github_review_context
         - change_summary
       if: inputs.enable_repo_compliance_review_claude == true
@@ -1316,7 +1357,7 @@ pipeline:
               Read:
               - `${{ needs.review_workspace_details.outputs.workspace_summary_file }}`
               - `${{ needs.pr_context.outputs.pr_summary_file }}`
-              - `${{ needs.linear_context.outputs.linear_summary_file }}`
+              - `${{ needs.ticket_context.outputs.ticket_summary_file }}`
               - `${{ needs.github_review_context.outputs.review_context_summary_file }}`
               - `${{ needs.change_summary.outputs.summary_file }}`
               - `${{ needs.instruction_scope.outputs.instruction_files_file }}`
@@ -1511,7 +1552,7 @@ pipeline:
         - review_workspace_details
         - instruction_scope
         - pr_context
-        - linear_context
+        - ticket_context
         - github_review_context
         - change_summary
         - review_intent_context
@@ -1528,71 +1569,20 @@ pipeline:
             setting_sources: '[]'
             structured_output_schema: ${{ env.REVIEW_CANDIDATES_SCHEMA }}
             prompt: |
-              Review the changes in the diff at `${{ needs.review_workspace_details.outputs.review_diff_file }}` and surface real, high-confidence defects.
+              Review the changes in the diff at `${{ needs.review_workspace_details.outputs.review_diff_file }}` and find the defects it introduces.
 
               Read:
               - `${{ needs.review_workspace_details.outputs.workspace_summary_file }}`
               - `${{ needs.pr_context.outputs.pr_summary_file }}`
-              - `${{ needs.linear_context.outputs.linear_summary_file }}`
+              - `${{ needs.ticket_context.outputs.ticket_summary_file }}`
               - `${{ needs.github_review_context.outputs.review_context_summary_file }}`
               - `${{ needs.change_summary.outputs.summary_file }}`
 
               ${{ needs.review_intent_context.outputs.review_intent_prompt }}
 
-              Apply this review methodology to analyze the changes thoroughly.
+              ${{ env.DEFECT_SEARCH_RULES }}
+              If a plan or spec exists, also check that the implementation does what it asks.
 
-              Review process — work through these steps:
-              1. Plan alignment analysis (if a plan or spec exists): Compare the implementation against the original planning document. Identify deviations and assess whether they are justified improvements or problems. Verify that all planned functionality is implemented.
-              2. Lifecycle and contract tracing: Apply the lifecycle and contract tracing rules below to every changed value, operation, message, or state transition.
-              3. Test and evidence review: Apply the test and evidence rules below to added or changed tests and fixtures.
-              4. Code quality assessment: Review for established patterns and conventions. Check error handling, type safety, and defensive programming. Evaluate organization, naming, and maintainability. Assess test coverage and quality. Look for security vulnerabilities and performance issues.
-              5. Architecture and design review: Ensure sound design principles (such as SOLID) and architectural patterns. Check separation of concerns and loose coupling. Verify integration with existing systems. Assess scalability and extensibility.
-              6. Issue categorization: Classify each issue as Critical (must fix — security vulnerabilities, data loss, breaking changes), Important (should fix — missing tests, poor patterns, performance issues), or a Suggestion (nice to have — style improvements, minor optimizations).
-              7. Communication: Acknowledge what was done well before highlighting issues. Provide specific examples and actionable recommendations, including code examples for suggested fixes.
-
-              Review categories — for each changed file, analyze against these categories:
-              - Code quality:
-                - Readability: Is the code clear and self-documenting?
-                - Naming: Are variables, functions, and classes well-named?
-                - Duplication: Is there repeated code that should be abstracted?
-                - Complexity: Are functions doing too much? Should they be split?
-                - Error handling: Are errors caught and handled appropriately?
-                - Types: Are data types and contracts well-defined, avoiding unsafe or overly permissive types?
-                - Comments: Are complex sections documented? Are comments accurate?
-              - Security:
-                - Secrets: Are API keys, passwords, or credentials exposed?
-                - Input validation: Is user input validated and sanitized?
-                - Injection: Are database queries parameterized?
-                - Output escaping: Is output properly escaped to prevent cross-site scripting?
-                - Authentication: Are auth checks in place where needed?
-                - Authorization: Are permission checks correct?
-                - Sensitive data: Is PII handled appropriately?
-              - Performance:
-                - Bundle size: Are imports optimized (tree-shakeable, dynamic imports)?
-                - Lazy loading: Are heavy components or libraries loaded on demand?
-                - Memoization: Are expensive computations cached appropriately?
-                - Database queries: Are queries efficient? Any N+1 issues?
-                - Re-renders: Are UI components avoiding unnecessary re-renders?
-                - Memory leaks: Are event listeners and subscriptions cleaned up?
-              - Best practices:
-                - Testing: Are new features tested? Are edge cases covered?
-                - Consistency: Does the code follow project conventions?
-                - Dependencies: Are new dependencies necessary and vetted?
-                - Backwards compatibility: Will changes break existing functionality?
-                - Internationalization: Are user-facing strings internationalized?
-              - Correctness:
-                - Intent alignment: Does the implementation match the PR/ticket requirements and approved intent?
-                - Business logic: Are the business rules implemented correctly?
-                - Edge cases: Are boundary conditions and error cases handled properly?
-                - Data flow: Is data transformed and passed correctly through the system?
-                - State management: Are state transitions logical and complete?
-                - API contracts: Do changes maintain expected input/output contracts?
-
-              For each issue, identify its location, the concrete problem, why it matters (its impact), and a specific fix.
-
-              Use the methodology above to analyze the changes comprehensively, but only surface findings that meet the high-signal bar below; do not report subjective style preferences or low-value nitpicks as findings.
-
-              Focus only on the diff itself. Flag only significant, high-confidence defects; ignore nitpicks and likely false positives.
               Use unchanged callers, consumers, schemas, and tests as evidence when they prove that a changed behavior is wrong.
               You may consult other repository files for context, but only report issues in changed code or directly related changed behavior.
               Use source-file line numbers from the changed file, not line numbers from the diff artifact.
@@ -1606,7 +1596,7 @@ pipeline:
               ${{ env.REVIEW_COVERAGE_RULES }}
               ${{ env.REVIEW_ARTIFACT_SCOPE_RULES }}
               ${{ env.DIFF_ONLY_SCOPE_RULES }}
-              ${{ env.HIGH_SIGNAL_REVIEW_RULES }}
+              ${{ env.CANDIDATE_REVIEW_RULES }}
               ${{ env.QA_INTENT_REVIEW_RULES }}
         - id: validate
           if: parseJson(steps.review.outputs.json_response).issues[0]
@@ -1624,7 +1614,7 @@ pipeline:
               ${{ needs.review_intent_context.outputs.review_intent_prompt }}
               Confirm each issue is a real, high-confidence problem tied to the introduced code or the approved implementation intent.
               Preserve an issue only if it is either a real high-confidence bug in the introduced code or a real high-confidence `plan_conflict` against the approved intent.
-              Reject anything speculative, pre-existing, only a pre-existing issue outside the diff, or merely a disagreement with the approved intent. Do not reject an issue only because its supporting evidence is in unmodified code.
+              Reject anything disproved, pre-existing, only a pre-existing issue outside the diff, or merely a disagreement with the approved intent. Do not reject an issue only because its supporting evidence is in unmodified code.
 
               You may consult other repository files for context, but keep each validation decision tied to the diff.
 
@@ -1634,10 +1624,9 @@ pipeline:
 
               Do not create new issues.
 
-              ${{ env.FINDING_VALIDATION_RULES }}
               ${{ env.REVIEW_ARTIFACT_SCOPE_RULES }}
               ${{ env.DIFF_ONLY_SCOPE_RULES }}
-              ${{ env.HIGH_SIGNAL_REVIEW_RULES }}
+              ${{ env.VALIDATION_BAR_RULES }}
               ${{ env.QA_INTENT_REVIEW_RULES }}
         - id: finalize
           if: parseJson(steps.review.outputs.json_response).issues[0]
@@ -1672,7 +1661,7 @@ pipeline:
               Do not post comments yourself.
 
               ${{ env.REVIEW_ARTIFACT_SCOPE_RULES }}
-              ${{ env.HIGH_SIGNAL_REVIEW_RULES }}
+              ${{ env.FINALIZE_RULES }}
               ${{ env.QA_INTENT_REVIEW_RULES }}
         - id: select_review_output
           name: Select Review Output
@@ -1778,7 +1767,7 @@ pipeline:
         - review_workspace_details
         - instruction_scope
         - pr_context
-        - linear_context
+        - ticket_context
         - github_review_context
         - change_summary
         - review_intent_context
@@ -1795,14 +1784,14 @@ pipeline:
             setting_sources: '[]'
             structured_output_schema: ${{ env.REVIEW_CANDIDATES_SCHEMA }}
             prompt: |
-              Use the `/security-review` command to review the changes.
+              Review the diff at `${{ needs.review_workspace_details.outputs.review_diff_file }}` for security and privacy defects that the change introduces or exposes.
 
-              Review the review diff at `${{ needs.review_workspace_details.outputs.review_diff_file }}` for high-confidence security issues in the changed code.
+              Trace untrusted input, secrets, personal data, and permission decisions through the changed code to every place they are used, stored, logged, or sent. Check authorization on each changed entry point, what each changed value reveals outside the app, and whether turning a permission or setting off takes effect at once on every path.
 
               Read:
               - `${{ needs.review_workspace_details.outputs.workspace_summary_file }}`
               - `${{ needs.pr_context.outputs.pr_summary_file }}`
-              - `${{ needs.linear_context.outputs.linear_summary_file }}`
+              - `${{ needs.ticket_context.outputs.ticket_summary_file }}`
               - `${{ needs.github_review_context.outputs.review_context_summary_file }}`
               - `${{ needs.change_summary.outputs.summary_file }}`
 
@@ -1815,10 +1804,11 @@ pipeline:
 
               Do not post comments yourself. Do not ask for user input.
 
+              ${{ env.DEFECT_SEARCH_RULES }}
               ${{ env.REVIEW_COVERAGE_RULES }}
               ${{ env.REVIEW_ARTIFACT_SCOPE_RULES }}
               ${{ env.DIFF_ONLY_SCOPE_RULES }}
-              ${{ env.HIGH_SIGNAL_REVIEW_RULES }}
+              ${{ env.CANDIDATE_REVIEW_RULES }}
               ${{ env.QA_INTENT_REVIEW_RULES }}
         - id: validate
           if: parseJson(steps.review.outputs.json_response).issues[0]
@@ -1836,7 +1826,7 @@ pipeline:
               ${{ needs.review_intent_context.outputs.review_intent_prompt }}
               Confirm each issue is a real, high-confidence security problem tied to the introduced code or the approved implementation intent.
               Preserve an issue only if it is either a real high-confidence security bug in the introduced code or a real high-confidence `plan_conflict` against the approved intent.
-              Reject anything speculative, pre-existing, only a pre-existing issue outside the diff, or merely a disagreement with the approved intent. Do not reject an issue only because its supporting evidence is in unmodified code.
+              Reject anything disproved, pre-existing, only a pre-existing issue outside the diff, or merely a disagreement with the approved intent. Do not reject an issue only because its supporting evidence is in unmodified code.
 
               You may consult other repository files for context, but keep each validation decision tied to the diff.
 
@@ -1846,10 +1836,9 @@ pipeline:
 
               Do not create new issues.
 
-              ${{ env.FINDING_VALIDATION_RULES }}
               ${{ env.REVIEW_ARTIFACT_SCOPE_RULES }}
               ${{ env.DIFF_ONLY_SCOPE_RULES }}
-              ${{ env.HIGH_SIGNAL_REVIEW_RULES }}
+              ${{ env.VALIDATION_BAR_RULES }}
               ${{ env.QA_INTENT_REVIEW_RULES }}
         - id: finalize
           if: parseJson(steps.review.outputs.json_response).issues[0]
@@ -1883,7 +1872,7 @@ pipeline:
               Do not post comments yourself.
 
               ${{ env.REVIEW_ARTIFACT_SCOPE_RULES }}
-              ${{ env.HIGH_SIGNAL_REVIEW_RULES }}
+              ${{ env.FINALIZE_RULES }}
               ${{ env.QA_INTENT_REVIEW_RULES }}
         - id: select_review_output
           name: Select Review Output
@@ -2009,7 +1998,7 @@ pipeline:
         - review_workspace_details
         - instruction_scope
         - pr_context
-        - linear_context
+        - ticket_context
         - github_review_context
         - change_summary
         - review_intent_context
@@ -2037,7 +2026,7 @@ pipeline:
               ${{ toJson(needs.pr_context.outputs.pr_summary_file) }},
               `\`
             - \``,
-              ${{ toJson(needs.linear_context.outputs.linear_summary_file) }},
+              ${{ toJson(needs.ticket_context.outputs.ticket_summary_file) }},
               `\`
             - \``,
               ${{ toJson(needs.github_review_context.outputs.review_context_summary_file) }},
@@ -2577,7 +2566,7 @@ pipeline:
         - repo_compliance_review_claude
         - methodical_reviewer
         - claude_security_review
-        - linear_context
+        - ticket_context
         - github_review_context
         - pr_context
         - review_workspace_details
@@ -2671,8 +2660,8 @@ pipeline:
 
             const contextArtifacts = [
               {
-                label: 'Linear context',
-                path: String(needsContext.linear_context?.outputs?.linear_context_file ?? '').trim(),
+                label: 'Ticket context',
+                path: String(needsContext.ticket_context?.outputs?.ticket_context_file ?? '').trim(),
               },
               {
                 label: 'GitHub review context',
@@ -2944,7 +2933,7 @@ pipeline:
 
             const contextSections =
               contextArtifacts.length === 0
-                ? 'No supplemental PR, Linear, or review-thread context artifacts were available.'
+                ? 'No supplemental PR, ticket, or review-thread context artifacts were available.'
                 : contextArtifacts
                     .map((artifact, index) =>
                       [
@@ -2974,7 +2963,7 @@ pipeline:
             const prompt = [
               'Given provided structured code review responses from different reviewer tracks, combine and aggregate them into one unified code review report.',
               'Do not review the diff again. Do not inspect repository files. Do not submit a PR review. Do not mention that multiple responses were provided except through sourceModels and reportedBy fields.',
-              'Use the supplied Linear, last-AI-review, existing-review-thread, and prior-finding verification context only to validate intent alignment, progress, duplicate findings, and thread actions.',
+              'Use the supplied ticket, last-AI-review, existing-review-thread, and prior-finding verification context only to validate intent alignment, progress, duplicate findings, and thread actions.',
               'Produce exactly one structured result whose only top-level property is review.',
               'Set review to the complete unified report object. The review object fields are exactly summary, sourceModels, riskScore, riskLevel, verdict, consensusNotes, positiveFindings, findings, and threadActions.',
               'Every required review property must be emitted as a real property of review. Never serialize sourceModels, riskScore, or any other review property into summary or another string.',
@@ -2994,7 +2983,7 @@ pipeline:
               '- Include only findings supported by changed code in the reviewed diff.',
               '- Preserve only locations whose full lineStart-lineEnd range is present in diff hunks. If a merged finding references code outside the diff hunks, set filePath to an empty string and both line fields to 0.',
               '- Include contributing reviewer labels in each finding reportedBy array.',
-              '- Use Linear ticket context to validate whether the implementation appears aligned with detected requirements; do not invent ticket requirements not present in the supplied context.',
+              '- Use ticket context to validate whether the implementation appears aligned with detected requirements; do not invent ticket requirements not present in the supplied context.',
               '- Prior finding verification results are reported separately from findings. Copy a prior finding into findings only when a current reviewer independently reported the same issue. Do not re-raise prior findings verified as fixed or rejected, or findings dismissed by human replies.',
               '- If any prior finding is verified as confirmed, do not return verdict pass.',
               '- If review completeness problems are listed, do not return verdict pass or a riskScore above 7, and name each problem in consensusNotes.',

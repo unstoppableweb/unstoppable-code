@@ -3,10 +3,6 @@ import type { MemorySyncDeviceSession } from './device-store';
 
 const WEB_MEMORY_DEVICE_LABEL = 'Web';
 
-/**
- * The account's web device: a stable UUID derived from the account, so every
- * note the web saves carries the same device. It never registers a session.
- */
 export function webMemoryDevice(
   accountExternalId: string,
 ): MemorySyncDeviceSession {

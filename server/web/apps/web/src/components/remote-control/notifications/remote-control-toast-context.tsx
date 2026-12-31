@@ -14,12 +14,6 @@ import {
 } from '@canopy/ui-shared/components';
 import type { ToastInput, ToastStore } from './toast-store';
 
-/**
- * Hands a route's notification stack to the components below it, so a
- * shared dialog can raise a toast without threading the store through every
- * page. The frame that owns the store also renders its `ToastHost`. Diagram
- * exports below it report their results here too.
- */
 const RemoteControlToastContext = createContext<ToastStore | null>(null);
 
 export interface RemoteControlToastProviderProps {
@@ -46,7 +40,6 @@ export function RemoteControlToastProvider({
   );
 }
 
-/** A diagram export result in the portal's vocabulary, with its Open action. */
 export function diagramExportToastInput(toast: MermaidExportToast): ToastInput {
   return {
     type: toast.tone,
@@ -57,10 +50,6 @@ export function diagramExportToastInput(toast: MermaidExportToast): ToastInput {
   };
 }
 
-/**
- * The nearest notification stack. Throws without a provider: a share that
- * closes its dialog on success would otherwise give no feedback at all.
- */
 export function useRemoteControlToastStore(): ToastStore {
   const store = useContext(RemoteControlToastContext);
   if (store === null) {
@@ -71,16 +60,10 @@ export function useRemoteControlToastStore(): ToastStore {
   return store;
 }
 
-/** The nearest notification stack, or null outside one (tests, embeds). */
 export function useOptionalRemoteControlToastStore(): ToastStore | null {
   return useContext(RemoteControlToastContext);
 }
 
-/**
- * A share toast in the portal's vocabulary. The wording is built by the
- * shared dialog; the portal only maps its tone and carries the link, which
- * the store keeps up for the longer link lifetime.
- */
 export function shareToastInput(toast: ShareToast): ToastInput {
   return {
     type: toast.tone,
@@ -92,7 +75,6 @@ export function shareToastInput(toast: ShareToast): ToastInput {
   };
 }
 
-/** Binds a share dialog's `notify` port to the nearest notification stack. */
 export function useShareNotify(): ShareNotify {
   const store = useRemoteControlToastStore();
   return useCallback(

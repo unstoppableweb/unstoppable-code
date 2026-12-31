@@ -20,31 +20,19 @@ type PublicAutomationShare = NonNullable<
 >;
 
 export interface PublicAutomationDetailBodyProps {
-  /** The id the page was opened with: a public share row or a scoped entity. */
   shareId: string;
   automation: SharedAutomationDocument;
-  /** Pins the handoff to the document rendered on this page. */
   contentHash: string;
   distributionMode: PublicAutomationShare['distributionMode'] | undefined;
   capabilityPackage: PublicAutomationShare['package'] | undefined;
   authorUsername: string | null;
-  /**
-   * Set when the page serves a member-scoped read instead of a public
-   * snapshot: the owner's name, or `null` when the share reports none.
-   */
   scopedOwnerName?: string | null;
   audience: 'PUBLIC' | 'TEAM' | 'ORGANIZATION';
-  /** False on mobile browsers, which have no share handler. */
   showDesktopCta: boolean;
-  /** The page's own heading level for the automation name. */
   titleAs?: 'h1' | 'h2';
   brand: Pick<WebBrandRuntime, 'internalName' | 'displayName' | 'web'>;
 }
 
-/**
- * A shared automation's detail: what it does, what it needs, and the install
- * handoff pinned to the document on the page.
- */
 export function PublicAutomationDetailBody({
   shareId,
   automation,
@@ -58,9 +46,6 @@ export function PublicAutomationDetailBody({
   titleAs: Title = 'h1',
   brand,
 }: PublicAutomationDetailBodyProps): JSX.Element {
-  // A definition-only share installs without its dependencies, so its warning
-  // sits immediately next to the install action; the packaged disclosure
-  // follows the definition summary.
   const definitionOnly = distributionMode === 'definition_only';
   return (
     <article className="flex flex-col gap-8">
@@ -117,12 +102,7 @@ export function PublicAutomationDetailBody({
                 apiNamespace={brand.web.apiNamespace}
                 audience={audience}
                 intent="install"
-                // Plain `Install`, matching the skill, pipeline, plugin, and
-                // blueprint landers. Stated explicitly rather than leaning on
-                // the component default, the way the sibling landers do.
                 label="Install"
-                // Pin exactly the snapshot rendered on this page. A republish
-                // between review and install is rejected rather than followed.
                 expectedAutomationContentHash={contentHash}
               />
             </div>

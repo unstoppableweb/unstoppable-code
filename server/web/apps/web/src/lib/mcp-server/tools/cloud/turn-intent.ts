@@ -12,13 +12,6 @@ export type CloudTurnIntentStanding =
   | { readonly kind: 'accepted'; readonly receipt: ConversationAcceptedTurn }
   | { readonly kind: 'unknown' };
 
-/**
- * Where a keyed request stands against the chat's current session. An intent
- * recorded on an earlier session of the chat (the chat was continued since)
- * is answered by that session: the turn it accepted, or, once it ended
- * without accepting the request, the intent moves to the current session and
- * the request is sent there. Anything else stays unknown, never resent.
- */
 export async function reconcileCloudTurnIntent(
   context: ServerAuthorizedToolContext,
   input: {
@@ -29,8 +22,6 @@ export async function reconcileCloudTurnIntent(
 ): Promise<CloudTurnIntentStanding> {
   const { chat, clientRequestId, recordedSessionId } = input;
   if (recordedSessionId === chat.coreAgentSessionId) return { kind: 'send' };
-  // The lineage keeps the session a Core continue left, which the transcript
-  // chain does not, so an intent recorded there before the move still resolves.
   const sessions = await chatLineageSessionIds(chat);
   if (!sessions.includes(recordedSessionId)) return { kind: 'unknown' };
   const prior = await priorSessionTurn(

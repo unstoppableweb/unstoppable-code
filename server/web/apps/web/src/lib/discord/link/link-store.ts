@@ -1,10 +1,3 @@
-// ---------------------------------------------------------------------------
-// Where Discord linking keeps its state (CAN-9007): the channel-neutral
-// `channel_link_attempts` and `channel_account_links`, and the first-party
-// "Discord" agent connection. The link service only sees this port, so its
-// golden runs over an in-memory store.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { Prisma } from '../../../../generated/client';
 import { listHostedPairingLinks } from '@/lib/mcp-server/remotes/direct/hosted-linkage';
@@ -28,12 +21,9 @@ import {
   ensureDiscordFirstPartyClient,
 } from '../first-party-client';
 
-/** One of the account's computers, as linking needs it. */
 export interface DiscordLinkComputer {
   readonly agentRemoteIdentityId: number;
-  /** `AgentRemoteIdentity.externalId`, as connection policies store it. */
   readonly remoteId: string;
-  /** Paired for agents, not pending removal, with a pinned host key. */
   readonly paired: boolean;
 }
 
@@ -41,7 +31,6 @@ export type DiscordLinkComputerLookup =
   | { readonly remoteId: string }
   | { readonly agentRemoteIdentityId: number };
 
-/** What one link commit writes. */
 export interface DiscordLinkCommit {
   readonly userId: number;
   readonly userExternalId: string;
@@ -69,7 +58,6 @@ export type DiscordLinkCommitResult =
 export interface DiscordLinkStore {
   countPendingAttempts(userId: number, now: Date): Promise<number>;
   createAttempt(attempt: NewChannelLinkAttempt, now: Date): Promise<void>;
-  /** Consumes the attempt once; null when unknown, spent or expired. */
   consumeAttempt(
     stateHash: string,
     now: Date,
@@ -79,15 +67,9 @@ export interface DiscordLinkStore {
     lookup: DiscordLinkComputerLookup,
   ): Promise<DiscordLinkComputer | null>;
   ensureFirstPartyClient(): Promise<void>;
-  /**
-   * In one transaction: ends every active link on the Discord user or on the
-   * account (revoking their connections), then creates the connection and
-   * the link. Anything else rolls back.
-   */
   commitLink(commit: DiscordLinkCommit): Promise<DiscordLinkCommitResult>;
 }
 
-/** Two-key advisory lock classes, apart from Slack's. */
 const LOCK_CLASS_DISCORD_USER = 900_701;
 const LOCK_CLASS_ACCOUNT = 900_702;
 export const DISCORD_LINK_TRANSACTION = {
@@ -100,11 +82,6 @@ export type DiscordLinkUnlinkReason =
   | 'superseded'
   | 'connection_removed';
 
-/**
- * Ends one active Discord link and revokes its connection, in the caller's
- * transaction, connection row first (the order External agents' Remove
- * takes). Answers whether an active link ended.
- */
 export async function unlinkDiscordLinkInTx(
   tx: OAuthDb,
   input: {
@@ -244,7 +221,6 @@ export const PRISMA_DISCORD_LINK_STORE: DiscordLinkStore = {
           },
           now: commit.now,
         });
-        // Throwing rolls back the supersede as well.
         if (!created.ok) throw new CommitRefusal(created.error);
         await tx.channelAccountLink.create({
           data: {

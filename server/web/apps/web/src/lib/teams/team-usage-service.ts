@@ -1,13 +1,4 @@
 import { resolveOrgTelemetryScope } from './org-telemetry-scope';
-// ---------------------------------------------------------------------------
-// Team usage & cost dashboard service (CAN-377).
-//
-// Resolves the viewer's membership, enforces the org-configurable
-// `usageStatsMinRole` threshold, builds an owner-scoped (org-wide or sub-team)
-// rollup scope plus an optional attribution-user filter, then assembles the
-// serializable `TeamUsageResponse` from the plaintext telemetry rollups. No
-// encrypted body or summary is ever read.
-// ---------------------------------------------------------------------------
 
 import { prisma } from '@/lib/prisma';
 import {
@@ -67,10 +58,8 @@ import {
   type TelemetryUsageScope,
 } from '@canopy/protocol/telemetry';
 
-/** Number of top-cost runs surfaced in the most-expensive panel. */
 const MOST_EXPENSIVE_RUN_LIMIT = 10;
 
-/** Default reporting window (days) when the request omits an explicit range. */
 const DEFAULT_RANGE_DAYS = 30;
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -93,11 +82,6 @@ function isGroupBy(value: string): value is TelemetryUsageGroupBy {
   );
 }
 
-/**
- * Parse the usage dashboard query string into validated params. Defaults to an
- * org-wide, day-granularity, trailing-30-day window. `now` is injectable so the
- * default window is deterministic in tests.
- */
 export function parseTeamUsageParams(
   searchParams: URLSearchParams,
   now: Date = new Date(),
@@ -164,24 +148,10 @@ function costBucketToDto(bucket: CostKeyBucket): TelemetryCostBucket {
   };
 }
 
-/** Headline cards render three per row on the dashboard and profile grids. */
 const HEADLINE_GRID_COLUMNS = 3;
 
-/**
- * Cards that give up their slot, first to last, when the candidate list would
- * leave a partial last row. Tokens go first: Observed usage already reports
- * volume in dollars, and the Tokens tab carries the full breakdown.
- */
 const HEADLINE_TRIM_ORDER: readonly string[] = ['totalTokens', 'worktrees'];
 
-/**
- * Choose which candidate headline cards to show, preserving their order.
- *
- * Auto savings replaces subscription savings: both read "Savings (est.)"
- * against different baselines and don't add up, and Auto savings is the one
- * an admin can act on. Subscription savings stays in the breakdown table.
- * The rest are then trimmed to whole rows of {@link HEADLINE_GRID_COLUMNS}.
- */
 function selectHeadlineCards(
   candidates: readonly TelemetryHeadlineCard[],
 ): TelemetryHeadlineCard[] {
@@ -199,10 +169,6 @@ function selectHeadlineCards(
   return cards.filter((card) => !dropped.has(card.key));
 }
 
-/**
- * Resolve the viewer's membership, enforce the usage-stats threshold, build the
- * scope/filter and assemble the dashboard payload. Throws `TeamServiceError`.
- */
 export async function getTeamUsage(
   user: { id: number } & Partial<BrowserFeatureFlagUser>,
   orgId: string,
@@ -226,9 +192,6 @@ export async function getTeamUsage(
     );
   }
 
-  // Production browser callers always carry an email. A missing identity is
-  // treated as disabled so an internal caller can never bypass rollout
-  // targeting by passing only a database id.
   const autoRoutingEnabled =
     typeof user.email === 'string' && user.email.length > 0
       ? await isModelRoutingEnabledForBrowserUser({
@@ -246,11 +209,8 @@ export async function getTeamUsage(
   ) {
     throw new TeamServiceError(400, 'Invalid time range');
   }
-  // Whole hours let the hourly rollups answer instead of every turn in the
-  // range. The response's `range` reports the widened window.
   const { start, end } = widenToWholeHours(requestedStart, requestedEnd);
 
-  // Build the owner-scoped rollup scope.
   let scope: TelemetryRollupScope;
   let teamExternalId: string | null = null;
   if (params.scope === 'team') {
@@ -258,9 +218,6 @@ export async function getTeamUsage(
       throw new TeamServiceError(400, 'teamId is required for team scope');
     }
     const team = await resolveSubTeam(membership.orgId, params.teamId);
-    // Team scope = the activity of that team's members (union of ORGANIZATION-
-    // and TEAM-shared records they authored). An empty team resolves to empty
-    // rollups rather than throwing.
     const memberUserIds = await resolveTeamMemberUserIds(team.id);
     scope = {
       kind: 'team-members',
@@ -273,7 +230,6 @@ export async function getTeamUsage(
     scope = resolveOrgTelemetryScope(membership);
   }
 
-  // Optional attribution-user filter (must be a member of this org).
   let filter: TelemetryRollupFilter | undefined;
   let filterUserExternalId: string | null = null;
   if (params.userId) {
@@ -282,7 +238,6 @@ export async function getTeamUsage(
     filterUserExternalId = params.userId;
   }
 
-  // Prior comparison window of equal length, immediately preceding the range.
   const windowMs = end.getTime() - start.getTime();
   const priorStart = new Date(start.getTime() - windowMs);
   const gate = createConcurrencyGate(defaultQueryConcurrency());
@@ -366,10 +321,6 @@ export async function getTeamUsage(
       : Promise.resolve(null),
   ]);
 
-  // Estimated subscription billing. Org-level price overrides apply even to
-  // team-scoped views. When no subscription accounts were attributed in the
-  // range there is nothing to bill — omit the block and the two headline cards
-  // entirely so the UI shows an honest observed-only state.
   const planPriceOverrides = new Map<string, number>(
     (membership.isPersonal ? [] : planPriceOverrideRows).map((row) => [
       row.planKey,
@@ -410,20 +361,6 @@ export async function getTeamUsage(
 
   const byUser = computeUserLeaderboard(leaderboardInput);
 
-  // Aggregated Team Impact over time: per-person impact bucketed at two
-  // anchors — merged PRs at merge time and Cowork Work Entries at their last
-  // in-range activity. For anyone with at least one placeable anchor, their
-  // buckets sum to their leaderboard `impactScore` (that scaling keeps the
-  // execution / agent-work / shared-run bonus ride-along intact).
-  //
-  // The chart and the leaderboard are NOT guaranteed to agree in total. A user
-  // with neither a placeable in-window merge nor a scoring Work Entry has
-  // nowhere to place their points and contributes nothing here — see
-  // `computeUserImpactBuckets`. Since agent work is scored for the whole chat
-  // cohort (not just pipeline users), that is no longer a rare edge case: any
-  // chat-only user earns a leaderboard score while charting zero. Treat the
-  // leaderboard as authoritative for totals and the chart as a
-  // placeable-over-time view.
   const impactByUser = computeUserImpactBuckets({
     prRows: leaderboardInput.mergedPrRows,
     deliveryRows: leaderboardInput.deliveryEntries,
@@ -431,8 +368,6 @@ export async function getTeamUsage(
     granularity: params.granularity,
   });
 
-  // Money metrics lead the grid: observed usage, then the billing-scoped
-  // cards, so "observed / subscription cost / savings" own the top row.
   const billedHeadlineCards: TelemetryHeadlineCard[] = billedCost
     ? [
         {
@@ -452,9 +387,6 @@ export async function getTeamUsage(
       ]
     : [];
 
-  // Third billing-scoped card, placed on the second row. It exists only when
-  // billing applies, which is exactly what keeps the grid clean: six cards
-  // (2x3) with no billing, nine cards (3x3) with billing.
   const priorSubscriptionCount = new Set(
     priorAccountMonths.map((account) => account.accountKey),
   ).size;
@@ -473,9 +405,6 @@ export async function getTeamUsage(
       ]
     : [];
 
-  // When Auto cost more than the usual model, the period saved nothing: show
-  // $0.00 rather than negative savings. Clamp the period total, never per turn,
-  // so a costly turn still offsets a cheap one. The cost rows keep both sides.
   const clampSavings = (value: number | null | undefined): number | null =>
     value == null ? null : Math.max(0, value);
   const autoRoutingSavings: TeamUsageResponse['autoRoutingSavings'] =

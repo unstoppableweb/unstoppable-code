@@ -1,10 +1,3 @@
-// ---------------------------------------------------------------------------
-// The production run supervisor (CAN-6619 part 3, plan CP-19): the claim
-// loop over the supervision store, with the Core, lease, run record and
-// runner ports, and the retention sweep (CAN-6870). The supervisor worker (`src/worker/cloud-run-supervisor-
-// worker.ts`) is its one caller.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   WEB_CORE_CLOUD_RUN_CHILDREN,
@@ -12,6 +5,7 @@ import {
 } from './cloud-run-children';
 import { getCoreFacade } from '@/lib/agentic-core/core-facade';
 import { getDefaultBrand } from '@/lib/brand';
+import { isIssueTrackerChoiceEnabledForUser } from '@/lib/feature-flags/issue-tracker-choice';
 import { loggerFor } from '@/lib/logger';
 import {
   CLOUD_RUN_TELEMETRY_EVENTS,
@@ -80,34 +74,17 @@ const telemetryLog: CloudRunTelemetryLog = (level, event, data) =>
 export interface ComposedCloudRunSupervisor {
   readonly claimTtlMs: number;
   tick(workerId: string): Promise<number>;
-  /** Waits for the steps still running. */
   drain(): Promise<void>;
   extendHeld(workerId: string): Promise<number>;
-  /** Closes every relay client this process holds. */
   closeRunners(): void;
-  /** Lets every claim this worker holds lapse now, for another to take. */
   lapseHeld(): Promise<void>;
-  /** How often the retention sweep runs. */
   readonly retentionIntervalMs: number;
-  /** One retention sweep (CAN-6870); answers what it did, by kind. */
   sweep(): Promise<Record<string, number>>;
-  /** How often the cloud hooks' waits are drained (CAN-6882). */
   readonly hooksIntervalMs: number;
-  /**
-   * Starts the cloud hook firings whose turn came and deletes ended hook
-   * runs past their retention (CAN-6882); answers what it did, by kind.
-   */
   drainHooks(): Promise<Record<string, number>>;
-  /** How often the schedules tick (CAN-6914). */
   schedulesIntervalMs: number;
-  /** Fires the due schedules, starts their firings and sweeps. */
   tickSchedules(): Promise<Record<string, number>>;
-  /** How often the telemetry is written (CAN-6918). */
   readonly telemetryIntervalMs: number;
-  /**
-   * Writes one round of telemetry (CAN-6918): this worker's runner
-   * heartbeats and loop metrics, and the supervision census.
-   */
   report(): Promise<void>;
 }
 
@@ -137,16 +114,14 @@ export function composeCloudRunSupervisor(
         directory: PRISMA_CLOUD_ENVIRONMENT_DIRECTORY,
       },
       integrations: PRISMA_CLOUD_INTEGRATION_CREDENTIAL_STORE,
+      jiraOffered: isIssueTrackerChoiceEnabledForUser,
       audit: WEB_CORE_CLOUD_RUN_SECRET_AUDIT,
     },
     resumes: {
       pending: pendingCloudRunResume,
-      // Answers a host-loss resume sends again (CAN-6673).
       carried: carriedCloudRunResumeAnswers,
     },
-    // A worktree run's pre-commit failures fire its hooks (CAN-6882).
     hooks,
-    // A run's child workflows are recorded as its child runs (CAN-6868).
     children: { recorder: WEB_CORE_CLOUD_RUN_CHILDREN, runEpoch: workerId },
   });
   const metrics = createCloudRunSupervisorMetrics({
@@ -155,7 +130,6 @@ export function composeCloudRunSupervisor(
     now,
   });
   const heartbeats = createCloudRunHeartbeatLog(telemetryLog);
-  /** A loop's pass, with a throw counted in the metrics (CAN-6918). */
   const counted =
     <Args extends unknown[], Result>(
       loop: string,
@@ -171,29 +145,23 @@ export function composeCloudRunSupervisor(
     };
   const supervisor = createCloudRunSupervisor({
     store,
-    // A run parked on its waits resumes once one is due (CAN-6857).
     waits: cloudRunParkedWaits(PRISMA_CLOUD_RUN_CHAT_HOST_PORTS),
-    // A run reaching its spend or sandbox-hours cap pauses (CAN-6881).
     budget: cloudRunBudgetReads(),
     runs: createCloudRunSupervisorRuns({
       now,
-      // A person's resume of a run with no sandbox, kept by the controls.
       resumes: {
         pending: async (operationId) =>
           (await pendingCloudRunResume(operationId)) !== null,
       },
       release: (operationId) => webCoreCloudRunService.release(operationId),
-      // Its children end with it (CAN-6868).
       endChildren: (operationId) => endCloudRunChildren(operationId, now()),
     }),
-    // Each grant, renewal and release is logged (CAN-6918).
     leases: withCloudRunLeaseEvents(
       createCloudRunSupervisorLeases({
         runEpoch: workerId,
         now,
         onRenewed: (ref, lease) => runner.reportLease(ref, lease),
       }),
-      // A takeover's epoch reads its end from the lease (CAN-6918).
       { log: telemetryLog, now, expiryOf: persistedLeaseExpiry },
     ),
     core: createCloudRunSupervisorCore({
@@ -201,14 +169,12 @@ export function composeCloudRunSupervisor(
       placement: cloudRunPlacements(),
       runnerLayer: () => readCloudRunRunnerLayer(),
       activation: (ref) => runner.activation(ref),
-      // Each run sandbox's compute is billed to its run (CAN-6881).
       recordSandbox: (ref, sandboxId) =>
         recordCloudRunSandbox({
           operationId: ref.operationId,
           incarnation: ref.incarnation,
           coreSandboxId: sandboxId,
         }),
-      // Worktree and Cowork runs work in that place's sandbox (CAN-6672).
       hosts: createCloudRunHostSandboxes({
         core: getCoreFacade(),
         source: PRISMA_CLOUD_RUN_HOST_SANDBOX_SOURCE,
@@ -249,7 +215,6 @@ export function composeCloudRunSupervisor(
     sweep: counted('retention', async () => ({ ...(await retention.sweep()) })),
     hooksIntervalMs: CLOUD_HOOK_DRAIN_INTERVAL_MS,
     drainHooks: counted('hooks', async () => ({
-      // Recorded pre-commit failures whose hook event wasn't accepted.
       reconciled: await reconcileCloudRunPrecommitHooks({
         read: readUnacceptedCloudRunPrecommitFailures,
         enqueue: (event) => hooks.enqueue(event),
@@ -267,8 +232,6 @@ export function composeCloudRunSupervisor(
     })),
     telemetryIntervalMs: CLOUD_RUN_TELEMETRY_INTERVAL_MS,
     report: async () => {
-      // Each part on its own: a census read that fails still leaves this
-      // worker's heartbeats and metrics written.
       const beats = await runner.heartbeats().catch((error: unknown) => {
         metrics.loopError('heartbeats');
         log.warn(CLOUD_RUN_TELEMETRY_EVENTS.telemetryLoopError, {

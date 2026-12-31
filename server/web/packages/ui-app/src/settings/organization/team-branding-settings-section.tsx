@@ -25,12 +25,6 @@ interface TeamBrandingSettingsSectionProps {
   onDetailChange: (detail: OrganizationDetail) => void;
 }
 
-/**
- * Owner/admin rows for the organization's identity on General: its logo
- * (moderated upload, or remove) and its name. Each change saves at once and
- * returns a fresh {@link OrganizationDetail}, which replaces the in-memory
- * detail so the settings rail's scope picker catches up.
- */
 export function TeamBrandingSettingsSection({
   detail,
   onDetailChange,
@@ -43,7 +37,6 @@ export function TeamBrandingSettingsSection({
   const [savedName, setSavedName] = useState(detail.name);
   const [savingName, setSavingName] = useState(false);
   const [nameError, setNameError] = useState<SettingsFailure | null>(null);
-  // A rename elsewhere (another tab, a refresh) replaces the field's value.
   if (detail.name !== savedName) {
     setSavedName(detail.name);
     setName(detail.name);
@@ -55,7 +48,6 @@ export function TeamBrandingSettingsSection({
 
   const handlePick = (event: ChangeEvent<HTMLInputElement>): void => {
     const file = event.target.files?.[0];
-    // Reset so re-picking the same file re-triggers `onChange`.
     event.target.value = '';
     if (!file) return;
     void logoEditor.uploadLogo(file).then((updated) => {

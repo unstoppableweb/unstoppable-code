@@ -11,7 +11,6 @@ jest.mock('@/lib/session-user', () => ({
       : { ok: true, user: SURFACE_USER },
 }));
 
-// The marketing routes resolve the brand and origin from the request headers.
 const mockRequest: { headers: Headers } = { headers: new Headers() };
 jest.mock('next/headers', () => ({
   headers: async () => mockRequest.headers,
@@ -21,8 +20,6 @@ jest.mock('@/lib/marketing-chrome-flags', () => ({
   ...jest.requireActual<object>('@/lib/marketing-chrome-flags'),
   resolveMarketingViewerSession: async () => mockViewer.session,
 }));
-// The smart-link route's module graph loads the auth server and the database
-// client; the cases here stop before either is used.
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
 jest.mock('@/lib/auth', () => ({}));
 
@@ -186,7 +183,6 @@ describe('marketing switch', () => {
     ).toBeUndefined();
     expect(brand.getDefaultBrand().web.marketing).toBeUndefined();
     expect(brand.isMarketingSwitchedOffFor('unstoppable-code')).toBe(true);
-    // A brand without a block is the same either way.
     expect(brand.isMarketingSwitchedOffFor('canopy')).toBe(false);
     expect(brand.resolveBrandById('canopy')).toEqual(
       brandModule({}).resolveBrandById('canopy'),
@@ -210,7 +206,6 @@ describe('marketing switch', () => {
 });
 
 describe('marketing routes when the switch is off', () => {
-  /** A production request to `host`, the switch and indexing as given. */
   function request(host: string, env: Record<string, string> = {}): void {
     setEnv({
       NODE_ENV: 'production',
@@ -223,7 +218,6 @@ describe('marketing routes when the switch is off', () => {
     });
   }
 
-  /** The redirect `run` throws, as `next/navigation` encodes it. */
   async function redirectOf(run: () => Promise<unknown>): Promise<string> {
     try {
       await run();
@@ -252,7 +246,6 @@ describe('marketing routes when the switch is off', () => {
     await expect(redirectOf(() => HomePage())).resolves.toBe(
       'NEXT_REDIRECT;replace;/login;307;',
     );
-    // A brand without a marketing block redirects too, whatever the brand.
     mockViewer.session = null;
     request(PLAIN_HOST, OFF);
     await expect(redirectOf(() => HomePage())).resolves.toBe(
@@ -288,12 +281,10 @@ describe('marketing routes when the switch is off', () => {
       expect.objectContaining({ url: `https://${MARKETING_HOST}/terms` }),
       expect.objectContaining({ url: `https://${MARKETING_HOST}/privacy` }),
     ]);
-    // A brand without a marketing block keeps its empty sitemap either way.
     request(PLAIN_HOST, OFF);
     await expect(sitemap()).resolves.toEqual([]);
     request(PLAIN_HOST);
     await expect(sitemap()).resolves.toEqual([]);
-    // Indexing off keeps the sitemap empty under off too.
     request(MARKETING_HOST, { ...OFF, CANOPY_WEB_SEARCH_INDEXING: 'false' });
     await expect(sitemap()).resolves.toEqual([]);
   });

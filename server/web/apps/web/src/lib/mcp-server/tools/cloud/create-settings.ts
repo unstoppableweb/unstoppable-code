@@ -90,10 +90,6 @@ function unsupported() {
   );
 }
 
-/**
- * A ready chat of the task to read account and catalog facts through. A
- * worktree's root chat can be archived while the task stays active.
- */
 async function liveChatExternalId(
   context: ServerAuthorizedToolContext,
   target: ResolvedCloudTaskData,
@@ -114,7 +110,6 @@ async function liveChatExternalId(
   return chat?.externalId ?? null;
 }
 
-/** Validate catalog-dependent settings before claiming a new creation request. */
 export async function preflightCreateSettings(
   input: HostTaskChatCreateInput,
   context: ServerAuthorizedToolContext,
@@ -186,7 +181,6 @@ export async function preflightCreateSettings(
   return { ok: true as const, state };
 }
 
-/** Creation owns the claim; settings share its progress and precede the opening turn. */
 export async function applyCreateSettings(
   input: HostTaskChatCreateInput,
   context: ServerAuthorizedToolContext,

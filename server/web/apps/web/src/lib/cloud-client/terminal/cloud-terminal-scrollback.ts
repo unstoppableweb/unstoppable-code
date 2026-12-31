@@ -3,8 +3,6 @@ import { TERMINAL_PERSISTED_SCROLLBACK_MAX_LINES } from '@canopy/protocol/termin
 const SCROLLBACK_MAX_BYTES = 1024 * 1024;
 export const SCROLLBACK_LINE_MAX_BYTES = 64 * 1024;
 
-/** Keep the newest UTF-8 suffix. Encode only a bounded candidate, even when
- * a legacy record contains huge lines, and skip any leading partial code point. */
 export function boundCloudTerminalScrollback(
   lines: readonly string[],
 ): string[] {
@@ -18,14 +16,12 @@ export function boundCloudTerminalScrollback(
     i--
   ) {
     const budget = Math.min(remaining, SCROLLBACK_LINE_MAX_BYTES);
-    // A UTF-8 suffix cannot contain more UTF-16 code units than its byte budget.
     const bytes = encoder.encode(lines[i].slice(-budget));
     let start = Math.max(0, bytes.length - budget);
     while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start++;
     const suffix = bytes.subarray(start);
-    // Decoding copies the suffix so no oversized backing string stays retained.
     retained.push(decoder.decode(suffix));
-    remaining -= suffix.length + 1; // Reserve the next newline separator.
+    remaining -= suffix.length + 1;
     if (remaining <= 0) break;
   }
   return retained.reverse();
@@ -36,8 +32,6 @@ interface ScrollbackLine {
   bytes: number;
 }
 
-/** A bounded line ring: output only touches the partial line and evicted heads.
- * Materialize the full history only for persistence or a layout snapshot. */
 export class CloudTerminalScrollback {
   private readonly lines: ScrollbackLine[] = [];
   private readonly encoder = new TextEncoder();
@@ -68,7 +62,6 @@ export class CloudTerminalScrollback {
   }
 
   private trim(): void {
-    // Each line accounts for a separator; the final line needs none.
     while (this.bytes > SCROLLBACK_MAX_BYTES + 1) this.dropHead();
   }
 

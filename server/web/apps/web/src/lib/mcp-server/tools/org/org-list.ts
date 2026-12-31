@@ -10,7 +10,6 @@ import { organizationRoleWire, resolveOrgRead } from './common';
 
 const DEFAULT_LIMIT = 50;
 
-/** Lists the caller's current connection-visible organizations, including Personal. */
 export const orgList = defineTool({
   name: 'org_list',
   server: 'account',
@@ -80,9 +79,6 @@ export const orgList = defineTool({
           minRole: null,
           allowPersonal: true,
         });
-        // A membership, selection, owner exclusion, or owner policy can change
-        // between discovery and resolution. Hide that row rather than making
-        // one denied organization fail the whole discovery page.
         if (!resolved.ok) continue;
 
         items.push({
@@ -90,7 +86,6 @@ export const orgList = defineTool({
           name: resolved.organization.name,
           role: organizationRoleWire(resolved.organization.role),
           personal: resolved.organization.personal,
-          // compat: the published output schema requires `lapsed`.
           lapsed: false,
         });
       }

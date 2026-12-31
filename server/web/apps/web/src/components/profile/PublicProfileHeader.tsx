@@ -8,11 +8,6 @@ interface PublicProfileHeaderProps {
   identity: PublicProfileIdentity;
 }
 
-/**
- * Public identity block: large avatar, display name, `@username`, one-line bio,
- * and a row of aria-labelled social-link buttons. Deliberately NOT reusing the
- * team `ProfileHeader` — this surface must never show email or role.
- */
 export function PublicProfileHeader({
   identity,
 }: PublicProfileHeaderProps): JSX.Element {

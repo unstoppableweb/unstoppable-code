@@ -1,9 +1,3 @@
-/**
- * The browser's cloud interaction store answers an agent's secret request
- * (agent-secret-requests, unit U5) through its own submit route, never the
- * question respond route, and keeps no value in its state: a failed send is
- * never resent, so the form asks for the values again.
- */
 import { createCloudInteractionStore } from '@/lib/cloud-client/cloud-interaction-store';
 import type { CloudChatInteractionList } from '@/lib/cloud/agent-interaction-wire';
 

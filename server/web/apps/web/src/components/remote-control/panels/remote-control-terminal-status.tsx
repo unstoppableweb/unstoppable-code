@@ -10,24 +10,14 @@ import { useGuestGate } from '@/components/guest-gate';
 import { BUY_CREDITS_SIGN_IN_PROMPT } from '@/components/chat/CloudCreditRecoveryNotice';
 import type { TerminalRecoveryView } from './use-terminal-recovery';
 
-/**
- * The terminal panel's one recovery notice, above the terminal output. It has
- * at most one primary action, kept mounted and disabled while its operation
- * runs; a spinner marks progress. Out of credits is the shared AI Credits
- * notice: buying credits is the primary action and Wake the secondary retry.
- */
 export function RemoteControlTerminalStatus({
   view,
   creditsOwner,
 }: {
   view: TerminalRecoveryView;
-  /** Who pays for this project's sandbox, for the out-of-credits notice. */
   creditsOwner: CreditsNoticeOwner;
 }): JSX.Element {
   const guestGate = useGuestGate();
-  // Out of credits, Wake is only a retry: it fails until the wallet is
-  // funded, so it never leads, even when no purchase is offered (an org
-  // member whose admin funds the pool).
   const tier =
     view.buyCredits || view.kind === 'insufficient-balance'
       ? 'secondary'
@@ -48,15 +38,11 @@ export function RemoteControlTerminalStatus({
   ) : undefined;
   if (view.kind === 'insufficient-balance') {
     return (
-      // Recorded exception (CAN-6860): the cloud terminal keeps its own
-      // "Buy credits" and passes no `providerChoice`; a terminal session
-      // can't move to another provider.
       <CreditsNotice
         condition="out_of_credits"
         owner={creditsOwner}
         placement="terminal"
         viewer={guestGate.isGuest ? 'guest' : 'signed-in'}
-        // `buyCredits` is the billing flag for this owner, read with it.
         billingEnabled={view.buyCredits}
         purchase={{
           kind: 'shared',

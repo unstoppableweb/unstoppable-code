@@ -1,36 +1,3 @@
-// ---------------------------------------------------------------------------
-// Linking a member's Linear account to an account and one computer
-// (CAN-10227, Bot triggers). Discord's link flow is the template.
-//
-// Start (`account.linear.link.start`, a signed-in settings write, from
-// desktop or web): the computer must be the account's and paired for agents;
-// a single-use state (32 random bytes, stored hashed, 10 minutes) pins the
-// account, the computer, the app's client id and the exact `redirect_uri`
-// sent; the answer is Linear's authorize URL as the user (`actor=user`), with
-// the `read` scope and a PKCE S256 challenge. The verifier is an HMAC of the
-// state under the app's client secret, so nothing more is stored and the
-// state alone (it travels in URLs) can't rebuild it.
-//
-// Callback (Linear's redirect, in a browser):
-//  1. signed out → the route sends the browser to sign in and back, and
-//     nothing is read or spent;
-//  2. consume the state once (unknown, spent or expired → `expired`);
-//  3. the signed-in account must be the one that started it
-//     (`wrong_account`), so a link someone else started can never attach
-//     the person's Linear user to that someone's computer;
-//  4. Linear's `access_denied` → `cancelled`; no code → `failed`;
-//  5. exchange the code with the pinned `redirect_uri` and the verifier,
-//     read `viewer { id app admin organization { id name } }`, and revoke the token at
-//     once: we keep no member token, only the two ids and the name;
-//  6. the computer is still paired, Bot triggers are on, and the brand has
-//     an OAuth identity for the connection;
-//  7. one transaction (`commitChannelLinkInTx`) refuses a Linear user
-//     another account holds (`linked_elsewhere`), supersedes this account's
-//     own link for that workspace, and creates the "Linear" connection and
-//     the link.
-// Logs carry reason codes only: never a code, token, state, name or id.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash, createHmac } from 'node:crypto';
 import type {
@@ -59,9 +26,7 @@ import { isLinearId, type LinearAppConfig } from '../config';
 
 const log = loggerFor('linear-app/link');
 
-/** How long a started link waits for Linear's redirect. */
 export const LINEAR_LINK_ATTEMPT_TTL_MS = 10 * 60_000;
-/** At most this many unfinished links per account. */
 export const LINEAR_LINK_PENDING_CAP = 5;
 
 const LINEAR_AUTHORIZE_URL = 'https://linear.app/oauth/authorize';
@@ -78,11 +43,9 @@ export type LinearFetch = (
   init: RequestInit,
 ) => Promise<Response>;
 
-/** Where linking keeps its state; the golden runs over an in-memory one. */
 export interface LinearLinkStore {
   countPendingAttempts(userId: number, now: Date): Promise<number>;
   createAttempt(attempt: NewChannelLinkAttempt, now: Date): Promise<void>;
-  /** Consumes the attempt once; null when unknown, spent or expired. */
   consumeAttempt(
     stateHash: string,
     now: Date,
@@ -93,26 +56,22 @@ export interface LinearLinkStore {
       | { readonly remoteId: string }
       | { readonly agentRemoteIdentityId: number },
   ): Promise<ChannelLinkComputer | null>;
-  /** Makes sure `canopy:linear` exists, then commits in one transaction. */
   commitLink(commit: ChannelLinkCommit): Promise<ChannelLinkCommitResult>;
 }
 
 export interface LinearLinkStartDeps {
   readonly store: LinearLinkStore;
   readonly config: () => LinearAppConfig | null;
-  /** The deployment's one registered link callback URL. */
   readonly redirectUri: () => string | null;
   readonly now?: () => Date;
 }
 
-/** The PKCE verifier for one state: never stored, rebuilt at the callback. */
 function pkceVerifier(config: LinearAppConfig, state: string): string {
   return createHmac('sha256', config.clientSecret)
     .update(`${PKCE_LABEL}\0${state}`, 'utf8')
     .digest('base64url');
 }
 
-/** `account.linear.link.start`, for an account Linear linking is offered to. */
 export async function startLinearLink(
   input: { readonly userId: number; readonly remoteId: string },
   deps: LinearLinkStartDeps,
@@ -164,7 +123,6 @@ export async function startLinearLink(
   return { ok: true, authorizeUrl: url.toString() };
 }
 
-/** The signed-in account the callback arrived with. */
 export interface LinearLinkSession {
   readonly userId: number;
   readonly userExternalId: string;
@@ -172,15 +130,9 @@ export interface LinearLinkSession {
 
 export interface LinearLinkCallbackDeps extends LinearLinkStartDeps {
   readonly fetch: LinearFetch;
-  /** Bot triggers for the session's own account. */
   readonly gateEnabled: () => Promise<boolean>;
   readonly identity: () => OAuthServerIdentity | null;
   readonly catalog: PolicyToolCatalog;
-  /**
-   * Told once a link commits (CAN-10221): the workspace and whether Linear
-   * reported the person as its admin, so the callback can continue to the
-   * app install (a hint only; Linear's consent screen decides).
-   */
   readonly onLinked?: (linked: {
     readonly organizationId: string;
     readonly viewerAdmin: boolean;
@@ -192,7 +144,6 @@ function refuse(outcome: LinearLinkOutcome, reason: string): LinearLinkOutcome {
   return outcome;
 }
 
-/** Only `read`: a token granting more is refused (and still revoked). */
 function scopeIsRead(scope: unknown): boolean {
   if (scope === undefined) return true;
   const scopes = Array.isArray(scope)
@@ -278,7 +229,6 @@ interface LinearViewer {
 const VIEWER_QUERY =
   'query { viewer { id app admin organization { id name } } }';
 
-/** Who signed in, read with their own token. */
 async function readViewer(
   deps: LinearLinkCallbackDeps,
   token: string,
@@ -323,7 +273,6 @@ async function readViewer(
   }
 }
 
-/** Linear's redirect: links the Linear user, or why not. */
 export async function completeLinearLink(
   input: {
     readonly params: URLSearchParams;
@@ -357,8 +306,6 @@ export async function completeLinearLink(
   if (code === null || code === '' || code.length > 512)
     return refuse('failed', 'code_missing');
 
-  // Linear requires the exchange to repeat the authorize request's exact
-  // `redirect_uri`, so a configuration change mid-flow can't break it.
   const exchange = await exchangeCode(deps, config, {
     code,
     redirectUri: attempt.redirectUri ?? configuredRedirectUri,
@@ -381,8 +328,6 @@ export async function completeLinearLink(
   if (!(await deps.gateEnabled())) return refuse('unavailable', 'gate_off');
   const identity = deps.identity();
   if (identity === null) return refuse('unavailable', 'identity_missing');
-  // The same no-access placeholder policy as the messaging links: the
-  // connection holds no token, and `linear` makes no hosted call.
   const policy = buildSlackConnectionPolicy(computer.remoteId, deps.catalog);
   if (policy === null) return refuse('failed', 'policy_over_bound');
   try {

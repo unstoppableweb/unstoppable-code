@@ -64,12 +64,6 @@ export type TaskUpdateFieldOutcomes = NonNullable<
 export type TaskUpdateFieldApplyResult<TFailure = ToolError> = {
   fields: TaskUpdateFieldOutcomes;
   failure?: TFailure;
-  /**
-   * A step was refused with no reply: an older computer refuses a channel or
-   * command field it doesn't know with `remote_channel_unavailable`. The
-   * computer refuses a disallowed argument the same way, so this holds only
-   * while the web checks the same `hostedInvocationAllowed` before sending.
-   */
   hostOutdated?: true;
 };
 
@@ -99,7 +93,6 @@ type GroupCreatePayload = {
   name: string;
   color?: SidebarItemGroupColor;
 };
-/** A group field's command, or a definite field failure with nothing sent. */
 type GroupCommandResolution =
   | { kind: 'command'; command: ConnectedFieldCommand }
   | { kind: 'failed' }
@@ -118,7 +111,6 @@ export type ApplyConnectedTaskUpdateFieldsInput = {
   claimToken: string;
   stepKeyPrefix: string;
   input: TaskUpdateInputFields;
-  /** One deadline shared across all task-create field writes. */
   deadline?: Date;
 };
 
@@ -177,10 +169,6 @@ function commandFor(
             },
           };
     case 'group':
-      // Named groups resolve against a live snapshot first; see
-      // `resolveGroupCommand`. Only leaving a group maps directly.
-      // `ungroup` removes an entire group. `move_item` with a null group
-      // preserves other members and removes only this task's membership.
       return operation.value === null
         ? {
             type: 'portal.sidebar.item_groups.move_item',
@@ -223,7 +211,6 @@ const GROUP_MOVE_TYPE: RemoteControlCommandType =
   'portal.sidebar.item_groups.move_item';
 const GROUP_CREATE_TYPE: RemoteControlCommandType =
   'portal.sidebar.item_groups.create';
-/** Portal's single-call assignment; saved receipts may still name it. */
 const LEGACY_ASSIGN_NAMED_TYPE: RemoteControlCommandType =
   'portal.sidebar.item_groups.assign_named';
 
@@ -261,7 +248,6 @@ function groupCreateCommand(
   };
 }
 
-/** The saved envelope of one step, if this receipt already recorded it. */
 async function savedStepEnvelope(
   input: ApplyConnectedTaskUpdateFieldsInput,
   stepKey: string,
@@ -290,10 +276,6 @@ async function savedStepEnvelope(
   };
 }
 
-/**
- * The workspace's sidebar groups from a fresh `session.snapshot`, in snapshot
- * order; `null` when the read fails or carries no readable `itemGroups`.
- */
 async function readWorkspaceGroups(
   remote: ResolvedRemote,
   localWorkspaceId: string,
@@ -314,15 +296,6 @@ async function readWorkspaceGroups(
   return readProjectedSidebarItemGroups(workspace.itemGroups);
 }
 
-/**
- * Decision 3 (CAN-7445): assign a named group with `move_item` when a group
- * of that name exists (case- and whitespace-insensitive, first in snapshot
- * order), or `create`, which takes the task, when none does. Not atomic: two
- * different calls at the same moment can create two groups of the same name.
- *
- * A retry replays the step this receipt already saved, so a retry after
- * `create` never switches to `move_item` because the new group now exists.
- */
 async function resolveGroupCommand(
   input: ApplyConnectedTaskUpdateFieldsInput,
   value: { name: string; color?: string },
@@ -340,8 +313,6 @@ async function resolveGroupCommand(
   );
   const saved = await savedStepEnvelope(input, stepKey);
   if (saved?.type === LEGACY_ASSIGN_NAMED_TYPE) {
-    // A Portal-era receipt: replay its exact envelope, which the direct path
-    // refuses before anything is sent.
     return {
       kind: 'command',
       command: {
@@ -357,7 +328,6 @@ async function resolveGroupCommand(
     };
   }
   if (saved !== null && saved.type !== GROUP_MOVE_TYPE) {
-    // A saved `create` replays as recorded; the step verifies the envelope.
     return { kind: 'command', command: create };
   }
   const groups = await readWorkspaceGroups(
@@ -406,12 +376,6 @@ function commandSucceeded(response: unknown): boolean {
   );
 }
 
-/**
- * Applies requested task fields in contract order with direct write steps.
- * Each command's exact envelope is saved before dispatch by
- * `runConnectedWriteCommandStep`; definite field failures do not stop later
- * fields, while an uncertain pending command pauses the sequence.
- */
 export async function applyConnectedTaskUpdateFields(
   input: ApplyConnectedTaskUpdateFieldsInput,
 ): Promise<TaskUpdateFieldApplyResult> {

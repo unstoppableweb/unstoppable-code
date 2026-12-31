@@ -31,10 +31,6 @@ async function findCloudChatId(
   return chat.id;
 }
 
-/**
- * Records an external agent's intent before dispatch and returns the row as
- * stored. A retry keeps the first session and sender recorded for this key.
- */
 export async function upsertCloudTurnProvenance(
   database: CloudTurnProvenanceDatabase,
   input: CloudTurnProvenanceInput,
@@ -86,10 +82,6 @@ export async function upsertCloudTurnProvenance(
   };
 }
 
-/**
- * Moves a durable turn intent only from its currently pinned session (or
- * idempotently when it already names the requested destination).
- */
 export async function moveCloudTurnProvenanceSession(
   database: CloudTurnProvenanceDatabase,
   input: {
@@ -113,7 +105,6 @@ export async function moveCloudTurnProvenanceSession(
   }
 }
 
-/** Records Core's accepted turn id after a successful V2 post or replay. */
 export async function markCloudTurnProvenanceAccepted(
   database: CloudTurnProvenanceDatabase,
   input: {

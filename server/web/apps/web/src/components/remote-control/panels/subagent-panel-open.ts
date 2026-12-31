@@ -1,4 +1,3 @@
-/** Store-level opening and reveal helpers for Portal's subagent panel kinds. */
 import {
   clampPanelTitle,
   isSubagentChatPanelInstance,
@@ -27,7 +26,6 @@ export interface RemoteControlSubagentChatPanelTarget extends RemoteControlSubag
   readonly title: string;
 }
 
-/** Deterministic panel id for a bound subagent chat tab. */
 export function remoteControlSubagentChatPanelIdFor(
   rootChatId: string,
   subagentId: string,
@@ -35,7 +33,6 @@ export function remoteControlSubagentChatPanelIdFor(
   return `panel-subagent-chat-${encodeURIComponent(rootChatId)}:${encodeURIComponent(subagentId)}`;
 }
 
-/** Find a subagent chat by its root-chat/subagent pair across the layout family. */
 export function findRemoteControlSubagentChatPanel(
   worktreeKey: string,
   target: RemoteControlSubagentChatPanelIdentity,
@@ -52,7 +49,6 @@ export function findRemoteControlSubagentChatPanel(
   );
 }
 
-/** Reveal the worktree's Subagents singleton, or add it to a requested group. */
 export function openRemoteControlSubagentsPanel(
   worktreeKey: string,
   options?: { readonly groupId?: string },
@@ -82,7 +78,6 @@ export function openRemoteControlSubagentsPanel(
   });
 }
 
-/** Reveal Subagents with the root chat and workflow tree node selected. */
 export function openRemoteControlSubagentsPanelFocusedOnNode(
   worktreeKey: string,
   rootChatId: string,
@@ -97,7 +92,6 @@ export function openRemoteControlSubagentsPanelFocusedOnNode(
   return location;
 }
 
-/** Open a bound subagent chat beside its root chat, or in the active group. */
 export function openRemoteControlSubagentChatPanel(
   worktreeKey: string,
   target: RemoteControlSubagentChatPanelTarget,

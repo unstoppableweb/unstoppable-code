@@ -53,9 +53,7 @@ interface ResizableSidebarDividerProps {
 function persistSidebarWidth(widthPx: number): void {
   try {
     window.localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(widthPx));
-  } catch {
-    // Width persistence is optional in hardened/private browser contexts.
-  }
+  } catch {}
 }
 
 function ResizableSidebarDivider({
@@ -83,18 +81,13 @@ function ResizableSidebarDivider({
   );
 }
 
-// The persisted width is restored before first paint by the root layout's
-// inline script (`buildSidebarWidthRestoreScript`), so the server-rendered
-// frame already opens at it.
 const frameStyle: CSSProperties & Record<'--worktree-panel-width', string> = {
   '--worktree-panel-width': SIDEBAR_RAIL_INITIAL_WIDTH,
 };
 
-/** Keep Chat's notice polling mounted when the mobile drawer closes. */
 function ChatOwnerDeparturePolling(): null {
   const { sharedWorkspaceIds, hiddenWorktreeIds } =
     useSidebarValue().surfaceProps;
-  // A change in the shared rows can signal a revocation before the next poll.
   const sharedRowsKey = [sharedWorkspaceIds, hiddenWorktreeIds]
     .map((ids) => [...(ids ?? [])].sort().join('\0'))
     .join('\0\0');
@@ -102,14 +95,6 @@ function ChatOwnerDeparturePolling(): null {
   return null;
 }
 
-/**
- * One frame for every authenticated protected route.
- *
- * `children` stays an explicit prop rather than being read through another
- * context. Drawer and resize state re-render this frame; preserving the same
- * child element lets React keep the route subtree out of those chrome-only
- * updates.
- */
 export function SidebarFrame({
   children,
 }: {
@@ -143,10 +128,6 @@ export function SidebarFrame({
     if (chrome.railHidden) store.closeDrawer();
   }, [chrome.railHidden, store]);
 
-  // Route treatment wins over published chrome. A hidden route drops every
-  // piece of navigation even while an outgoing route's override is still
-  // published; a settings route shows only the settings navigation, reserving
-  // the rail's geometry (never the main rail) until its publisher arrives.
   const treatment = resolveRailTreatment(pathname);
   const railHidden =
     treatment === 'hidden' || (treatment === 'main' && chrome.railHidden);
@@ -156,9 +137,6 @@ export function SidebarFrame({
       : (chrome.railOverride ?? (
           <AppSidebar variant={isMobile ? 'drawer' : 'rail'} />
         ));
-  // The drawer's sidebar unmounts when it closes (on every navigation),
-  // which reset its project lists to their first page and its Chats list to
-  // its cap. How far each list was opened is kept here, above the drawer.
   const sidebar: ReactNode =
     sidebarContent === null || sidebarContent === undefined ? (
       sidebarContent
@@ -168,8 +146,6 @@ export function SidebarFrame({
       </SidebarListMemoryContext.Provider>
     );
   const showRail = !isMobile && !railHidden;
-  // The drawer, and the menu button that opens it, exist only once there is
-  // usable navigation to put in them.
   const drawerAvailable = isMobile && !railHidden && sidebar !== null;
   const settingsDrawerOpen =
     treatment === 'settings' && drawerAvailable && drawerOpen;
@@ -187,8 +163,6 @@ export function SidebarFrame({
     if (!settingsDrawerOpen || !drawer) return;
 
     const previousFocus = document.activeElement;
-    // Settings navigation contains a Back button and enabled destination
-    // links. Disabled destinations are inert spans and are never focus stops.
     const controls = 'button:not(:disabled), a[href]';
     (drawer.querySelector<HTMLElement>(controls) ?? drawer).focus();
 
@@ -217,9 +191,6 @@ export function SidebarFrame({
     };
   }, [settingsDrawerOpen]);
 
-  // `scrollbar-gutter: stable` reserves the scrollbar's width whether or not
-  // the page scrolls, as desktop's `.page-scroll-gutter` does, so centered
-  // pages never shift when content starts to overflow.
   const contentClassName = [
     'min-h-0 min-w-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]',
     chrome.contentContainment === 'size' ? '[container-type:size]' : '',
@@ -303,7 +274,6 @@ export function SidebarFrame({
           {sidebar}
         </div>
       </Sheet>
-      {/* Cmd+K on every route the frame owns, signed in or not. */}
       <RemoteControlSearchPaletteHost />
     </div>
   );

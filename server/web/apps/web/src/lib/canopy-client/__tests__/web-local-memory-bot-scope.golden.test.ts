@@ -27,7 +27,6 @@ describe('The web memory client refuses a Bot scope (CAN-8669)', () => {
     const stop = client.watch(BOT_SCOPE, () => undefined);
     stop();
 
-    // Never the user scope in its place, and no request at all.
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 });

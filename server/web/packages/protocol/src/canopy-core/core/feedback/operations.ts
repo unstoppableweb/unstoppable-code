@@ -27,7 +27,6 @@ export const FEEDBACK_GRANTS = {
   write: 'core.feedback.write',
 } as const;
 
-// Standard error kinds only: no typed code crosses this contract.
 const InherentErrorSchema = CanopyErrorPayloadSchema.omit({
   code: true,
 }).extend({ retry: CanopyQueryRetryDirectiveSchema });
@@ -42,8 +41,6 @@ const feedback = {
   placement: 'core-only',
 } as const;
 
-// The shared registries leave these out: the desktop dispatcher (CAN-4171 B3a)
-// and the web core (B3c) compose them from these registries.
 export const CORE_FEEDBACK_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.feedback.turn.rate': defineCanopyInstruction({

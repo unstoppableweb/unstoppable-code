@@ -2,7 +2,7 @@
 title: 'Change a custom MCP server URL'
 description: 'Update the URL of a custom MCP server saved on your device, then test the saved address in Unstoppable Code.'
 date: 2026-12-02
-updated: 2026-12-22
+updated: 2026-12-28
 author: tommy-irish
 category: agents-and-models
 keywords:
@@ -30,6 +30,10 @@ When a custom MCP server changes address, update its URL in Unstoppable Code. Yo
 4. From the server details, select **Edit**. The **Edit MCP server** dialog opens with the saved settings.
 5. Replace the address in **URL**. Copy the whole address, including any path after the host name.
 6. Select **Save**. The dialog closes once the app saves the change.
+
+If the server has saved secrets, such as headers or access tokens, a new scheme, host, or port means you enter them again. The app says "Re-enter saved secrets after changing where this server connects or what it runs." The app sends them to the new address, so first check that you trust it and that it starts with `https`. Then enter them and save.
+
+Any change to the URL also clears the sign-in the app holds for the server, so sign in again if it needs one.
 
 ## Test the new address
 

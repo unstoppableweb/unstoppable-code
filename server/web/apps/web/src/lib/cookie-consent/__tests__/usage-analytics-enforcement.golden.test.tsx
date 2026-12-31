@@ -1,14 +1,4 @@
 /** @jest-environment jsdom */
-// ---------------------------------------------------------------------------
-// Golden: web product analytics send only after an explicit opt in.
-//
-// The signed-in "What you share" sheet pre-checks Usage analytics, holds the
-// cookie banner while it is up, records the step once saved, and never saves a
-// category it did not show as on. The browser monitoring half of this golden
-// (product actions and automatic actions dropped until allowed) lives with the
-// hosted monitoring in
-// `src/hosted/observability/__tests__/rum-consent-enforcement.golden.test.tsx`.
-// ---------------------------------------------------------------------------
 
 const mockStepWrites: Array<{ path: string; init: RequestInit | undefined }> =
   [];
@@ -141,7 +131,6 @@ describe('signed-in "What you share" sheet', () => {
 
       await sheet.click('data-choices-sheet-save');
 
-      // Hidden rows (no replay, no marketing) are never saved as on.
       expect(readConsentCookie()).toMatchObject({
         usageAnalytics: true,
         sessionRecordings: false,
@@ -189,7 +178,6 @@ describe('signed-in "What you share" sheet', () => {
     const sheet = await mountSheet({
       replay: false,
       marketing: false,
-      // A legacy cookie: never asked about Usage analytics.
       legacyCookie: { marketing: true, sessionRecordings: true },
     });
     try {

@@ -1,7 +1,5 @@
 import { MEMORY_CONSTANTS } from '@canopy/memory-engine';
 
-// Feedback keeps a cheap bounded local throttle. Paid searches use the shared
-// PostgreSQL counter below so adding a web replica cannot multiply the limit.
 const WINDOW_MS = 60_000;
 const DEFAULT_MAX_TRACKED_USERS = 10_000;
 
@@ -13,7 +11,6 @@ interface Bucket {
 export interface MemorySearchRateLimitResult {
   limited: boolean;
   unavailable?: boolean;
-  /** Seconds until the current window resets; 0 when not limited. */
   retryAfterSeconds: number;
 }
 
@@ -56,7 +53,6 @@ function createLimiter(limitPerMinute: number): Limiter {
     consume(userId: number, now = Date.now()): MemorySearchRateLimitResult {
       const bucket = buckets.get(userId);
       if (bucket === undefined || now - bucket.startedAt >= WINDOW_MS) {
-        // A window rolled over for this user; sweep other stale buckets too.
         evictExpired(now);
         storeRecentlyUsedBucket(userId, { count: 1, startedAt: now });
         return { limited: false, retryAfterSeconds: 0 };
@@ -84,9 +80,6 @@ function createLimiter(limitPerMinute: number): Limiter {
   };
 }
 
-// Feedback writes are cheap (no embed/rerank fan-out) but stay bounded by the
-// same per-minute budget on an independent bucket pool, so a feedback burst
-// can never starve a user's searches and vice versa.
 const feedbackLimiter = createLimiter(
   MEMORY_CONSTANTS.SEARCH_RATE_LIMIT_PER_MIN,
 );
@@ -96,8 +89,6 @@ export async function consumeMemorySearchRateLimit(
 ): Promise<MemorySearchRateLimitResult> {
   try {
     const { prisma } = await import('@/lib/prisma');
-    // A single atomic UPSERT serializes concurrent requests for this user across
-    // every replica. Server time owns the window; clients cannot reset it.
     const [row] = await prisma.$queryRaw<
       Array<{ request_count: number; retry_after_seconds: number }>
     >`
@@ -127,7 +118,6 @@ export async function consumeMemorySearchRateLimit(
       retryAfterSeconds: limited ? row.retry_after_seconds : 0,
     };
   } catch {
-    // Fail closed before inference, but distinguish an outage from a used quota.
     return { limited: true, retryAfterSeconds: 30, unavailable: true };
   }
 }

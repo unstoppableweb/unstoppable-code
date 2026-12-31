@@ -13,7 +13,6 @@ interface RouteContext {
   params: Promise<{ projectId: string }>;
 }
 
-/** Shape only; the service validates values and authorizes every project. */
 function parseRequest(
   value: unknown,
 ): UpdateMemberMultiRepoOrgProjectRequest | null {
@@ -33,11 +32,6 @@ function parseRequest(
   return { repositoryProjectIds };
 }
 
-/**
- * CAN-3546: replace the repositories of the caller's own member multi-repo
- * project after its local project's repositories changed in settings. Every
- * repository must be one the organization already holds.
- */
 export const PATCH = v1Route(
   'projects/member/multi-repo/[projectId]',
   async (request: Request, context: RouteContext): Promise<Response> => {

@@ -1,8 +1,3 @@
-/**
- * Persisted keys are intentionally broader than the current catalog so stale
- * assignments survive temporary catalog removal. Whitespace/control bytes are
- * rejected because model ids are serialized as object keys and command data.
- */
 export function isSyntacticallyValidModelId(value: unknown): value is string {
   return (
     typeof value === 'string' &&

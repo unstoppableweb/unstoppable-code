@@ -1,6 +1,3 @@
-// Applies the database migrations, then the curated Blueprint seed. Runs as
-// the Compose `migrate` service and as `pnpm run migrate:public`, from the
-// image's /app or the source root. Node built-ins only.
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { constants } from 'node:os';
@@ -55,10 +52,6 @@ function removeSignalHandlers() {
   }
 }
 
-/**
- * Resolves with the step's exit code, or re-raises the signal that stopped
- * it so the container reports the same reason.
- */
 function runStep(step) {
   return new Promise((resolve, reject) => {
     const command = step.command();
@@ -75,8 +68,6 @@ function runStep(step) {
 
       if (signal) {
         removeSignalHandlers();
-        // As PID 1 in a container the re-raised signal is ignored; the
-        // process then ends with this code instead of 0.
         process.exitCode = 128 + (signals[signal] ?? 0);
         process.kill(process.pid, signal);
         return;
@@ -88,7 +79,6 @@ function runStep(step) {
 }
 
 for (const step of MIGRATE_STEPS) {
-  // A stop between steps must not start the next one.
   if (stopSignal) {
     removeSignalHandlers();
     process.exit(stopSignal === 'SIGINT' ? 130 : 143);

@@ -34,12 +34,6 @@ interface TabPageProps {
   searchParams: Promise<MarketplaceSearchParams>;
 }
 
-/**
- * Public list metadata (CAN-2989). The protected layout is noindex by
- * default; this page opts itself in, and only for the public catalog: a search
- * is noindex, and the canonical omits tracking, empty query and page 1. No
- * session is resolved here.
- */
 export async function generateMetadata({
   params,
   searchParams,
@@ -53,22 +47,11 @@ export async function generateMetadata({
   return buildMarketplaceListMetadata({ brand, origin }, tab, search);
 }
 
-/**
- * The one web Marketplace: `/portal/plugins/marketplace` and its kind tabs,
- * for accounts and guests alike.
- *
- * A guest (no session, or an anonymous browser session) gets the public
- * catalog the server loaded here and nothing account-scoped; an account keeps
- * its flags, desktop inventory and shares on top of the same catalog. Kind
- * tabs are searched and paged by the server, so the tab, `q` and `page` all
- * live in the URL.
- */
 export default async function PortalPluginsTabPage({
   params,
   searchParams,
 }: TabPageProps) {
   const [{ tab }, search] = await Promise.all([params, searchParams]);
-  // Unknown tabs 404 before any session or catalog read.
   const normalized = normalizeMarketplaceParams(tab, search);
   if (normalized === null) notFound();
   const canonicalDirectory = marketplaceDirectoryRedirect(tab, search);
@@ -78,35 +61,22 @@ export default async function PortalPluginsTabPage({
     resolvePortalPluginsPrincipal(),
     getBrandForCurrentRequest(),
   ]);
-  // Customize (CAN-6809) has no Collections or Project templates tab, but an
-  // old link to either keeps its own paged list, page and params (CAN-9812);
-  // its header names that kind and its All tab leads back.
   if (tab === 'pipelines' && principal.kind === 'guest') {
     redirect(
       marketplaceListPath('workflows', normalized.query, normalized.page),
     );
   }
-  // An account's first-screen reads (CAN-3751), started before the page's own
-  // reads and not awaited here: the page renders without them and takes them
-  // as they stream in. A guest reads nothing account-scoped.
   const firstScreen =
     principal.kind === 'account' && (await firstScreenWanted())
       ? loadPluginsFirstScreen()
       : null;
-  // REG-3007: an account lists the curated MCP catalog and its account
-  // connections whether or not a desktop is paired; CAN-3009: an account
-  // lists its shared agents. A guest has neither; public agents come from
-  // the catalog itself.
   const accountMcpEnabled = principal.kind === 'account';
   const sharedAgentsEnabled = principal.kind === 'account';
   const [catalog, marketplaceSourcesEnabled, viewer] = await Promise.all([
     loadMarketplaceCatalog(principal, brand.id, normalized.tab, search),
-    // CAN-4262: the Marketplaces tab lists the account's cloud sources only.
     principal.kind === 'account' ? isCloudPluginMarketplacesEnabled() : false,
     principal.kind === 'account' ? firstScreenUser() : null,
   ]);
-  // Only an authoritative listing can say a page is out of range; a failed
-  // one reports no redirect, so an outage never bounces the visitor.
   if (catalog.paging.redirectPage !== null) {
     redirect(
       marketplacePagerPath(
@@ -120,7 +90,6 @@ export default async function PortalPluginsTabPage({
   }
 
   const props = {
-    // A guest owns no pipelines, so the route always lists discovery for one.
     pipelinesHome:
       normalized.tab === 'pipelines' &&
       !normalized.discover &&
@@ -140,7 +109,6 @@ export default async function PortalPluginsTabPage({
   if (principal.kind === 'guest')
     return (
       <>
-        {/* Account inventory and search results are never published as entities. */}
         {normalized.query === '' &&
           normalized.page === 1 &&
           catalog.paging.status === 'available' && (

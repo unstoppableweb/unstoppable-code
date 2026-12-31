@@ -1,19 +1,3 @@
-// ---------------------------------------------------------------------------
-// Slack's egress for the channel core (CAN-9003): the contract's calls mapped
-// onto the Slack Web API seams the workers already inject
-// (`SlackDispatchSlackApi`, `SlackReplySlackApi`). Each call is made exactly
-// as the Slack workers made it before the core existed, so the Slack goldens
-// pin this mapping too.
-//
-// No Prisma, Pub/Sub or Remote Control here: the credential (the bot token)
-// arrives already read, and every answer is a typed result.
-//
-// Every visible post and card edit starts with its author's attribution line
-// (CAN-9800, `slack/attribution.ts`), and a keyed read-back returns the body
-// without it, read from the blocks rather than Slack's flattened text
-// (CAN-10211), so an edit never doubles it.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import type {
   ChannelCallResult,
@@ -46,9 +30,7 @@ import {
   type SlackKeyedMessageResult,
 } from '@/lib/slack/web-api';
 
-/** The reaction a dispatched message gets while it waits for an answer. */
 export const SLACK_PENDING_REACTION = 'eyes';
-/** The reaction a stop command gets (CAN-7832). */
 export const SLACK_STOP_REACTION = 'thumbsup';
 
 function callResult(result: SlackApiResult): ChannelCallResult {
@@ -77,7 +59,6 @@ function findResult(result: SlackKeyedMessageResult): ChannelFindResult {
   return result;
 }
 
-/** The owner a post speaks for, as the attribution resolver reads them. */
 export function slackAttributionOwner(
   credential: SlackBotToken,
   target: Pick<ChannelReplyTarget, 'senderId'>,
@@ -92,27 +73,14 @@ export function slackAttributionOwner(
   };
 }
 
-/** How a send finds the owner's line. */
 type LineLookup = (
   owner: SlackAttributionOwner,
 ) => Promise<SlackAttribution | null>;
 
-/** Slack's answers for blocks it won't take. */
 function isBlocksRefusal(error: string): boolean {
   return error === 'invalid_blocks' || error === 'invalid_blocks_format';
 }
 
-/**
- * Sends one attributed post or edit, once. When Slack refuses its blocks,
- * the call fails (a transient failure the core retries) and the resolver
- * remembers why, so the next attempt sends what Slack can take:
- * - blocks with a picture: the picture is the likeliest cause (Slack can't
- *   fetch it), so later posts show the line without it;
- * - blocks without a picture: later posts go out as the plain body, as posts
- *   were before the line existed, for a while.
- * Never resending inside the call keeps a send within the core's read-back
- * timing.
- */
 async function sendAttributed(
   attribution: SlackAttributionResolver,
   lookUp: LineLookup,
@@ -139,16 +107,10 @@ async function sendAttributed(
   return callResult(result);
 }
 
-/** A Slack `ts` for an epoch-milliseconds bound. */
 export function slackTsOf(ms: number): string {
   return (Math.max(0, ms) / 1000).toFixed(6);
 }
 
-/**
- * A post whose delivery is unknown: no answer, a refusal without an error
- * code (`unknown_error`), or one of the errors Slack documents as "it's
- * possible some aspect of the operation succeeded".
- */
 export function isUnknownSlackReplyDelivery(error: string): boolean {
   return (
     isUnknownSlackDelivery(error) ||
@@ -158,16 +120,13 @@ export function isUnknownSlackReplyDelivery(error: string): boolean {
   );
 }
 
-/** The dispatch worker's Slack calls. */
 export function slackDispatchEgress(
   slack: SlackDispatchSlackApi,
   attribution: SlackAttributionResolver,
 ): ChannelDispatchEgress<SlackBotToken> {
-  // The greeting has no send window to protect, so it may look the owner up.
   const resolveLine: LineLookup = (owner) => attribution.resolve(owner);
   return {
     postPrivate: async (credential, target, text, surface) => {
-      // Only the sender is in a DM, so a status there is an in-thread post.
       if (surface === 'dm') {
         return callResult(
           await slack.postMessage(credential.botToken, {
@@ -177,7 +136,6 @@ export function slackDispatchEgress(
           }),
         );
       }
-      // An ephemeral goes in the thread only when the mention was in one.
       const threadTs =
         target.threadId !== target.messageId ? target.threadId : undefined;
       return callResult(
@@ -218,7 +176,6 @@ export function slackDispatchEgress(
         timestamp: target.messageId,
         name: mark === 'pending' ? SLACK_PENDING_REACTION : SLACK_STOP_REACTION,
       });
-      // A redelivered stop finds its 👍 already there.
       if (
         mark === 'stopped' &&
         !result.ok &&
@@ -246,16 +203,11 @@ export function slackDispatchEgress(
   };
 }
 
-/** The reply worker's Slack calls. */
 export function slackReplyEgress(
   slack: SlackReplySlackApi,
   attribution: SlackAttributionResolver,
 ): ChannelReplyEgress<SlackBotToken> {
-  // The binding resolves the owner before any post is reserved; a send only
-  // reads the cache, so it never waits on Slack or the database.
   const peekLine: LineLookup = async (owner) => attribution.peek(owner);
-  // A card edit is outside any post's send window, so it may look the owner
-  // up and keeps the line even after the cache entry lapsed.
   const resolveLine: LineLookup = (owner) => attribution.resolve(owner);
   return {
     postKeyed: (credential, target, text, key, author) =>
@@ -284,8 +236,6 @@ export function slackReplyEgress(
           latest: slackTsOf(window.toMs),
         }),
       ),
-    // The edit sends the whole message again, line included: Slack keeps
-    // old blocks only when an edit sends none.
     editPosted: (credential, target, ref, text, author) =>
       sendAttributed(
         attribution,
@@ -297,7 +247,6 @@ export function slackReplyEgress(
             channel: target.conversationId,
             ts: ref,
             text: message.text,
-            // An edit without blocks would keep the old ones.
             blocks: message.blocks ?? [],
           }),
       ),
@@ -307,7 +256,6 @@ export function slackReplyEgress(
         timestamp: target.messageId,
         name: SLACK_PENDING_REACTION,
       });
-      // A follow-up handed off before CAN-9846 has its 👀 already.
       if (!result.ok && result.error === 'already_reacted') {
         return { ok: true, ref: null };
       }

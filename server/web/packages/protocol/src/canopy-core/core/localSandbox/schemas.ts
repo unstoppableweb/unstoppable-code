@@ -126,7 +126,6 @@ export type CoreLocalSandboxFingerprint =
     }
   | { kind: 'other' };
 
-/** The most entries one directory fingerprint in a request may list (CAN-9223). */
 export const CORE_LOCAL_SANDBOX_FINGERPRINT_MAX_ENTRIES = 10_000;
 
 function fingerprintSchema(
@@ -156,10 +155,6 @@ function fingerprintSchema(
 
 export const CoreLocalSandboxFingerprintSchema = fingerprintSchema(undefined);
 
-/**
- * A fingerprint as a request carries it. Review lists keep the uncapped
- * fingerprint, so a large protected directory still lists.
- */
 const CoreLocalSandboxFingerprintInputSchema = fingerprintSchema(
   CORE_LOCAL_SANDBOX_FINGERPRINT_MAX_ENTRIES,
 );

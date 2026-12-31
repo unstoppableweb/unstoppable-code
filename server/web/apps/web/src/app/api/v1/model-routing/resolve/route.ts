@@ -88,8 +88,6 @@ export async function handleModelRoutingPost(
     throw error;
   }
 
-  // Verify the claimed work owner before any replay or fallback write
-  // (CAN-3462). A missing claim keeps the legacy path and is logged.
   const workOwner = await resolveRequestWorkOwner(
     request,
     auth.user,

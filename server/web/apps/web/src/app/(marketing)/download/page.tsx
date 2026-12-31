@@ -51,29 +51,11 @@ export async function generateMetadata(): Promise<Metadata> {
   });
 }
 
-/**
- * Hero subhead, in two forms.
- *
- * The mobile apps section on this page is brand-gated, so the subhead has to
- * be too. A brand that declares no store listings renders no badges, and a
- * static line naming the phone would promise a download the page does not
- * offer — worse than saying nothing, because the visitor would go looking for
- * it. The default `canopy` brand is exactly that case.
- *
- * Phone is named before browser in the declaring form: on this page the store
- * badges are ordered first for a mobile visitor, so the copy matches what they
- * actually see beneath it.
- */
 const DOWNLOAD_SUBHEAD_WITH_MOBILE =
   'Install the desktop app and run your agents locally, with remote control from your phone or any browser.';
 const DOWNLOAD_SUBHEAD_DESKTOP_ONLY =
   'Install the desktop app and run your agents locally, with remote control from any browser.';
 
-/**
- * Shared download hero + panels for the public landing surface. The mobile
- * apps section is brand-gated: it renders only when the brand pack declares
- * store listings.
- */
 function DownloadHero({
   brand,
   visitorPlatform,
@@ -81,31 +63,18 @@ function DownloadHero({
   download,
 }: {
   brand: WebBrandRuntime;
-  /** Server-resolved release for the marketing list's initial HTML links. */
   download?: MarketingDownloadConfig;
-  /** Detected from the `user-agent` header; orders the platform rows. */
   visitorPlatform: VisitorPlatform;
-  /** Render the app.unstoppable.ai homepage-derived marketing treatment. */
   marketing?: boolean;
 }): JSX.Element {
   const productName = brand.web.title || brand.displayName;
-  // Store badges above the desktop panel for phone visitors. Resolved from
-  // the user agent rather than a CSS `order-*` utility: `order-*` keys off
-  // viewport width, so a narrow desktop window would wrongly get mobile-first
-  // ordering.
   const mobileFirst = isMobileVisitorPlatform(visitorPlatform);
   if (marketing) {
     const repository = sourceRepositoryFor(brand);
     const releasesUrl =
       repository === null ? null : `${repository.url}/releases`;
-    // Brand-runtime name, never a literal. `hasMarketingSurface()` is the
-    // CHROME capability and explicitly does NOT imply corpus ownership (see
-    // `lib/marketing-surface.ts`), and unlike `/code`, `/work`, and
-    // `/products/*` this route does not fail closed on it -- so any brand
-    // declaring `web.marketing` reaches this page.
     return (
       <UnstoppableDownloadPage
-        // Store rows and their QR codes, encoded here on the server.
         storeCodes={resolveDownloadStoreCodes(brand)}
         productName={productName}
         visitorPlatform={visitorPlatform}
@@ -142,28 +111,13 @@ function DownloadHero({
   );
 }
 
-/**
- * Public desktop download page. The installer artifacts are already public and
- * the resolver route (`/api/download`) is unauthenticated, so this SEO-friendly
- * surface is always reachable. The proxy intentionally keeps `/download`
- * public. Every viewer receives the public marketing shell; session state only
- * changes pending-account chrome and viewer-targeted billing links. No
- * redirects are added.
- */
 export default async function DownloadPage(): Promise<JSX.Element> {
   const currentHeaders = await headers();
-  // This route already awaits `headers()` and `getSession`, so it is fully
-  // dynamic with no CDN cache in front of it: reading the UA adds no boundary
-  // and no I/O.
   const visitorPlatform = detectVisitorPlatform(
     currentHeaders.get('user-agent') ?? '',
   );
-  // Match the (protected) layout / root-route freshness guarantee: act on
-  // non-ACTIVE cached sessions only after a live re-read without the cookie
-  // cache.
   const session = await resolveMarketingViewerSession(currentHeaders);
 
-  // All viewers use the existing public surface.
   const [brand, autoActivateSignups] = await Promise.all([
     getBrandForCurrentRequest(),
     isAutoActivateSignupsEnabled(),
@@ -174,8 +128,6 @@ export default async function DownloadPage(): Promise<JSX.Element> {
     session.user.isAnonymous !== true &&
     session.user.status === 'ACTIVE';
   if (hasMarketingSurface(brand)) {
-    // Shared five-minute release cache; visitor ordering stays per request.
-    // An unexpected failure keeps the page up with the client-side lookup.
     const download = await resolveMarketingDownloadConfig(
       brand.web.title || brand.displayName,
       brand,
@@ -191,7 +143,6 @@ export default async function DownloadPage(): Promise<JSX.Element> {
         signedIn={signedIn}
         surface="depth"
       >
-        {/* Operating systems only from the public release this page links. */}
         <RouteJsonLd
           entities={[
             buildSoftwareApplicationJsonLd({
@@ -220,9 +171,6 @@ export default async function DownloadPage(): Promise<JSX.Element> {
         pendingSession={pendingSession}
         signedIn={signedIn}
       />
-      {/* Match the landing's public-surface treatment so the glyph theme is
-          shared here too: the backdrop is `absolute inset-0`, so `main` is the
-          positioned parent and the content column sits above it via `relative`. */}
       <main className="relative flex-1">
         <GlyphBackdrop glow />
         <DownloadHero brand={brand} visitorPlatform={visitorPlatform} />

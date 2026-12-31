@@ -1,15 +1,3 @@
-// ---------------------------------------------------------------------------
-// The workflow webhook's hosted persistence, as a port. The Prisma store
-// (`prisma-store.ts`) implements it over Postgres; the golden runs the same
-// admission, dispatch, callback and retention logic over an in-memory one.
-//
-// Every change to one binding's queue goes through `withBinding`, which runs
-// its body in one transaction under the binding's advisory lock: the slot,
-// the FIFO order, the idempotency read and insert, and a transition with its
-// event are all decided by one holder at a time, across web pods and
-// workers. A unique partial index on the requests table backs the slot.
-// ---------------------------------------------------------------------------
-
 import type {
   WorkflowWebhookDestination,
   WorkflowWebhookManifest,
@@ -25,13 +13,11 @@ import type {
 import type { WorkflowWebhookBindingState } from '@canopy/protocol/settings/account-workflow-webhooks';
 import type { WebhookTokenForEvaluation } from '@/lib/messaging-channels/webhook/tokens';
 
-/** An encrypted value and the key version it was sealed with. */
 export interface Envelope {
   readonly enc: string;
   readonly keyVersion: string;
 }
 
-/** A token as the workflow endpoints and callbacks read it. */
 export type WorkflowTokenRow = WebhookTokenForEvaluation & {
   readonly name: string;
   readonly purpose: WebhookTokenPurpose;
@@ -143,16 +129,13 @@ export type NewEvent = Omit<
   'id' | 'callbackAttempts' | 'callbackClaimedTill' | 'callbackLastError'
 >;
 
-/** The computer a binding runs on, as the dispatcher needs it. */
 export interface BindingComputer {
   readonly remoteId: string;
   readonly relayDeviceId: string | null;
-  /** Paired for agents, not being removed, with a pinned host key. */
   readonly paired: boolean;
   readonly name: string | null;
 }
 
-/** One binding's queue, inside its locked transaction. */
 export interface BindingTx {
   binding(): Promise<BindingRecord>;
   updateBinding(patch: BindingPatch): Promise<BindingRecord>;
@@ -160,12 +143,9 @@ export interface BindingTx {
     tokenId: number,
     keyHash: string,
   ): Promise<RequestRecord | null>;
-  /** Requests a token was accepted for since `since` (its start limits). */
   countTokenRequestsSince(tokenId: number, since: Date): Promise<number>;
   countQueued(): Promise<number>;
-  /** Revokes the binding's active workflow tokens; answers how many. */
   revokeTokens(at: Date): Promise<number>;
-  /** Queued requests, oldest first. */
   queued(limit: number): Promise<readonly RequestRecord[]>;
   request(id: bigint): Promise<RequestRecord | null>;
   insertRequest(data: NewRequest): Promise<RequestRecord>;
@@ -179,7 +159,6 @@ export interface ClaimedEvent {
   readonly lease: Date;
 }
 
-/** An event with what delivering it needs. */
 export interface EventForDelivery {
   readonly event: EventRecord;
   readonly request: {
@@ -237,24 +216,12 @@ export interface WorkflowWebhookStore {
     userId: number,
     creationKey: string,
   ): Promise<BindingRecord | null>;
-  /**
-   * Creates a binding unless the account already holds `max` that aren't
-   * disabled (or four times that in all), counted and inserted under one
-   * per-account lock; a retry of the same setup reads back the binding it
-   * made. Null when the account is at the limit.
-   */
   createBinding(data: NewBinding, max: number): Promise<BindingRecord | null>;
-  /** Outside a binding's queue lock: publication bookkeeping only. */
   updateBinding(id: number, patch: BindingPatch): Promise<BindingRecord>;
 
   listActiveTokensForBinding(
     bindingId: number,
   ): Promise<readonly WorkflowTokenView[]>;
-  /**
-   * Creates a token unless the binding already holds `max` active ones or
-   * isn't enabled, checked under the binding's lock so a Disable can't land
-   * between the check and the insert.
-   */
   createWorkflowToken(
     data: NewWorkflowToken,
     max: number,
@@ -265,32 +232,20 @@ export interface WorkflowWebhookStore {
   ): Promise<readonly RequestRecord[]>;
 
   loadRequestByExternalId(externalId: string): Promise<RequestRecord | null>;
-  /**
-   * A token's request for a binding by its idempotency key hash, without
-   * the binding's lock (the locked re-check stays the authority).
-   */
   loadRequestByKey(
     tokenId: number,
     bindingId: number,
     keyHash: string,
   ): Promise<RequestRecord | null>;
-  /** A request's events, oldest first, without their bodies. */
   listEventsForRequest(
     requestId: bigint,
   ): Promise<readonly Omit<EventRecord, 'body'>[]>;
-  /** Runs `fn` in one transaction under the binding's lock. */
   withBinding<T>(
     bindingId: number,
     fn: (tx: BindingTx) => Promise<T>,
   ): Promise<T>;
-  /**
-   * Bindings with due work: a held slot whose status read is due, or a
-   * queue whose slot is free (ranked by its head). Least recently served
-   * first.
-   */
   bindingsWithWork(now: Date, limit: number): Promise<readonly number[]>;
 
-  /** Claims due callback deliveries under a lease, counting the attempt. */
   claimDueEvents(
     now: Date,
     leaseTill: Date,
@@ -298,7 +253,6 @@ export interface WorkflowWebhookStore {
     limit: number,
   ): Promise<readonly ClaimedEvent[]>;
   loadEventForDelivery(id: bigint): Promise<EventForDelivery | null>;
-  /** Settles one claim while the row is still that claim. */
   settleEvent(
     claim: ClaimedEvent,
     patch: {
@@ -307,34 +261,17 @@ export interface WorkflowWebhookStore {
       readonly callbackLastError: string | null;
     },
   ): Promise<boolean>;
-  /** Fails deliveries whose last attempt's lease lapsed. */
   failAbandonedEvents(now: Date, maxAttempts: number): Promise<number>;
 
-  /**
-   * Deletes results and event bodies of runs that settled before `cutoff`,
-   * keeping their tombstones and queued callbacks' bodies.
-   */
   expireResults(cutoff: Date, now: Date, limit: number): Promise<number>;
-  /** Deletes settled requests accepted before `cutoff`. */
-  /**
-   * Deletes settled requests accepted before `acceptedBefore` whose results
-   * already expired (settled before `settledBefore`) and whose callbacks
-   * are done.
-   */
   deleteTombstones(
     acceptedBefore: Date,
     settledBefore: Date,
     limit: number,
   ): Promise<number>;
-  /**
-   * Setups never finished here (pending, with no approved revision) last
-   * changed before `cutoff`, oldest first. They hold no tokens or requests:
-   * both need an enabled binding.
-   */
   listAbandonedSetups(
     cutoff: Date,
     limit: number,
   ): Promise<readonly BindingRecord[]>;
-  /** Deletes those of `ids` that are still unfinished setups. */
   deleteAbandonedSetups(ids: readonly number[]): Promise<number>;
 }

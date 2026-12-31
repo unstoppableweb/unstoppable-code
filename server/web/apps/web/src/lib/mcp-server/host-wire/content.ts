@@ -58,9 +58,6 @@ export const planGetResultSchema = z.strictObject({
   plan: planDetailSchema,
   ...contentReadMetadataShape,
 });
-// A cloud pipeline (CAN-6340) is named by its definition ID, such as
-// `shared:canopy-cloud:<id>` or `curated:<key>`, and its runs belong to no
-// project or task yet, so the managed host widens the portable IDs.
 const pipelineIdSchema = z.string().min(1).max(512);
 const cloudPipelineShape = {
   pipelineId: pipelineIdSchema,
@@ -145,7 +142,6 @@ type ReadMetadata = z.infer<z.ZodObject<typeof readMetadataShape>>;
 type ContentReadMetadata = z.infer<
   z.ZodObject<typeof contentReadMetadataShape>
 >;
-/** Projects read provenance without exposing transport-specific vocabulary. */
 export function projectContentMetadata(
   metadata: ReadMetadata,
 ): ContentReadMetadata {

@@ -15,11 +15,6 @@ interface RouteContext {
   params: Promise<{ worktreeId: string; operationId: string }>;
 }
 
-/**
- * Add repository (Task 5): the operation's status, which also advances it
- * one step. Scoped by the worktree and its owner, never by project, so it
- * keeps answering after the worktree moved.
- */
 export const GET = cloudRoute(
   'worktrees/[worktreeId]/combine/[operationId]',
   async (request: Request, context: RouteContext) => {

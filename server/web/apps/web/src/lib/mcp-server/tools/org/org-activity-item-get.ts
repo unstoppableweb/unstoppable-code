@@ -60,7 +60,6 @@ function projectPermalink(
   };
 }
 
-/** Resolves one native Feed item id only inside the current organization/team scope. */
 export const orgActivityItemGet = defineTool({
   name: 'org_activity_item_get',
   server: 'account',

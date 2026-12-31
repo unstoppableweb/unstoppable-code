@@ -6,10 +6,6 @@ import { requireBrandForRequest } from '@/lib/brand';
 import { listActiveCuratedServers } from '@/lib/curated-mcp/catalog-service';
 import { getCurrentSessionUser } from '@/lib/session-user';
 
-/**
- * `GET /api/cloud/mcp-servers/curated[?popular=true]`; shared with the first
- * screen (see `workspaces.ts`).
- */
 export async function respondCloudCuratedMcpServers(
   request: Request,
 ): Promise<Response> {

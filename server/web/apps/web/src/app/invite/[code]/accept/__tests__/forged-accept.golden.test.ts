@@ -1,13 +1,3 @@
-/**
- * The invite accept route redeems for the signed-in user, which for an
- * ACTIVE user joins the inviting organization. Only a top-level document
- * navigation, the app's own same-origin `cors`/`empty` client-side
- * navigation, or a client without fetch metadata may redeem. An image, a
- * frame's navigation or another fetch may not, whatever site it comes from:
- * Chromium sends the session cookie on an image redirected back here, WebKit
- * sends it from a shared artifact's frame (CAN-8411), and every browser
- * sends it on a same-origin image.
- */
 const mockRedeem = jest.fn();
 jest.mock('server-only', () => ({}));
 jest.mock('@/lib/observability/api-route', () => ({

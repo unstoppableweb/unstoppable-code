@@ -1,14 +1,9 @@
-/**
- * Revokes one of the account's devices' relay tokens (CAN-7468). The desktop
- * calls it when it signs out (its own device) and when it forgets a
- * controller (that controller's device); the relay then closes the device's
- * open connections and refuses its earlier tokens.
- */
 import { DeviceRelayRevokeRequestSchema } from '@canopy/protocol/device-relay';
 import {
   getCurrentCanopyApiUser,
   isGuestPrincipal,
 } from '@/lib/canopy-api-auth';
+import { canopyApiRefusal } from '@/lib/canopy-api-refusal';
 import { revokeDeviceRelayAccess } from '@/lib/device-relay/revocations';
 import { v1Route } from '@/lib/observability/api-route';
 import {
@@ -30,7 +25,8 @@ export const POST = v1Route(
   'device-relay/revocations',
   async (request: Request): Promise<Response> => {
     const auth = await getCurrentCanopyApiUser(request);
-    if (!auth.ok) return errorResponse(auth.status, auth.error);
+    if (!auth.ok)
+      return canopyApiRefusal(auth, { 'cache-control': 'no-store' });
     if (isGuestPrincipal(auth.user) || auth.user.isServiceAccount)
       return errorResponse(403, 'A personal account is required.');
     let body: unknown;

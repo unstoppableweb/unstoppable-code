@@ -33,7 +33,6 @@ export async function mapSharedContainerStorageOperations<T, R>(
   try {
     await Promise.all(workers);
   } catch (error) {
-    // Drain every in-flight request before a caller starts compensation.
     await Promise.allSettled(workers);
     throw error;
   }

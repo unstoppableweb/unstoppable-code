@@ -12,7 +12,6 @@ import {
   type ComputerProjectSource,
 } from './browser-upgrade-port';
 
-/** The share dialog with the signed-in account's inline team flow wired in. */
 export function ConnectedWebShareResourceDialog({
   accountKey,
   personalOrganizationId,
@@ -33,7 +32,6 @@ export function ConnectedWebShareResourceDialog({
   const sharePort = useMemo(
     () => ({
       ...port,
-      // The port binds a restored run later (CAN-6590); read it when used.
       get canBringProjects(): boolean {
         return port.canBringProjects;
       },

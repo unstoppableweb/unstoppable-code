@@ -40,7 +40,6 @@ function failureFor(error: unknown): ToolError {
   return toolError('internal_error', 'The credits ledger could not be read.');
 }
 
-/** Lists safe credit activity for the caller or one explicit org. */
 export const usageCreditsLedgerList = defineTool({
   name: 'usage_credits_ledger_list',
   server: 'account',

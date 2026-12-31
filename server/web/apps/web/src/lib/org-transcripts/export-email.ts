@@ -22,12 +22,6 @@ function displayDate(value: Date): string {
   });
 }
 
-/**
- * Emails the requester that an export is ready or failed. Skipped when the
- * requester no longer exists or is no longer an owner. Links to the org's
- * Transcripts page, never to the file. Best effort: a failed send is logged
- * by the sender and never fails the export.
- */
 export async function sendOrgTranscriptExportEmail(input: {
   kind: ExportEmailKind;
   exportExternalId: string;
@@ -52,7 +46,6 @@ export async function sendOrgTranscriptExportEmail(input: {
   if (membership === null || !canViewOrgTranscripts(membership.role)) {
     return 'skipped';
   }
-  // A blank name falls back to the neutral greeting, like a missing one.
   const firstName = membership.user.name?.trim().split(/\s+/)[0] || undefined;
   await send(
     'generic-template',

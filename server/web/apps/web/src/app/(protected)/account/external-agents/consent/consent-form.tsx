@@ -1,6 +1,11 @@
 'use client';
 
-import { useActionState, useState, type JSX } from 'react';
+import {
+  useActionState,
+  useState,
+  useSyncExternalStore,
+  type JSX,
+} from 'react';
 import {
   Stack,
   AgentAccessEditor,
@@ -60,6 +65,16 @@ import {
 import { Heading } from '@canopy/ui-shared/primitives/Heading';
 
 const IDLE_ACTION_STATE: ConsentActionState = { status: 'idle' };
+
+const subscribeToNothing = (): (() => void) => () => {};
+
+function usePageReady(): boolean {
+  return useSyncExternalStore(
+    subscribeToNothing,
+    () => true,
+    () => false,
+  );
+}
 
 const ACCESS_ENDS_OPTIONS: readonly SettingsSelectOption[] = [
   { value: 'never', label: 'When I remove it' },
@@ -157,10 +172,19 @@ function AccessFacts({ vm }: { vm: ConsentViewModel }): JSX.Element {
 }
 
 export function ConsentForm({ vm }: { vm: ConsentViewModel }): JSX.Element {
+  const ready = usePageReady();
+
+  return (
+    <fieldset disabled={!ready} aria-busy={!ready} className="contents">
+      <ConsentFormFields vm={vm} />
+    </fieldset>
+  );
+}
+
+function ConsentFormFields({ vm }: { vm: ConsentViewModel }): JSX.Element {
   const [formState, setFormState] = useState<ConsentFormState>(() =>
     initialConsentFormState(vm),
   );
-  // Controlled so a refused approval, which resets the form, keeps it.
   const [label, setLabel] = useState('');
   const [initialOrganizationIds] = useState(
     () => initialConsentFormState(vm).organizations.organizationIds,

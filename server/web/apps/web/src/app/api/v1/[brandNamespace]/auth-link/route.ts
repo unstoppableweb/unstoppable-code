@@ -6,9 +6,6 @@ import { sanitizeCallbackURL } from '@/lib/callback-url';
 import { v1Route } from '@/lib/observability/api-route';
 import { getRequestOrigin } from '@/lib/request-origin';
 
-// Matches the `redirect_path` column width. `sanitizeCallbackURL` preserves the
-// path's own query string (e.g. `/account/billing?plan=pro`), so the ceiling is
-// generous; anything longer is rejected rather than silently truncated.
 const MAX_REDIRECT_PATH_LENGTH = 2048;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -22,14 +19,6 @@ function jsonError(status: 400 | 401 | 403 | 429, error: string): Response {
   );
 }
 
-/**
- * Mint a single-use "magic link" the caller can open in a browser to land
- * already signed in. Authenticated by the caller's own credential — a desktop
- * `csk_` API key or a mobile/web Better Auth session bearer (see
- * `resolveAuthLinkUser`) — so a caller can only ever mint a session for its own
- * account. The long-lived credential never rides in the returned URL: only a
- * short-TTL, single-use, hashed code does.
- */
 export const POST = v1Route(
   '[brandNamespace]/auth-link',
   async (
@@ -71,15 +60,10 @@ export const POST = v1Route(
       return jsonError(400, 'redirectPath is too long');
     }
 
-    // Same-origin relative path only. `sanitizeCallbackURL` preserves the path's
-    // own query string and collapses anything else (absolute/protocol-relative)
-    // to `/`, so the persisted value is always a safe internal destination.
     const redirectPath = sanitizeCallbackURL(body.redirectPath);
 
     const code = await createAuthLinkCode(resolved.userId, redirectPath);
 
-    // Build the consume URL against the trusted request origin (NOT
-    // `request.url`, which can carry a spoofed forwarded host).
     const origin = await getRequestOrigin();
     const url = new URL(
       `/api/v1/${brand.web.apiNamespace}/auth-link/consume`,

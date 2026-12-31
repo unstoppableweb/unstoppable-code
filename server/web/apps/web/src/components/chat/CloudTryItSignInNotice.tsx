@@ -11,18 +11,9 @@ import {
 interface CloudTryItSignInNoticeProps {
   gate: CloudTryItGate;
   onRetryContinuation: () => void;
-  /**
-   * The existing chat's setup step (CAN-4451). The New Task handoff never
-   * passes it, so a staged replacement draft is never offered Authorize.
-   */
   setup?: CloudTryItSetupPort;
 }
 
-/**
- * The signed-in Try it continuation notice on a cloud chat's composer and on
- * New Task, loaded on demand: the chat page resolves the gate and mounts this
- * only when it shows. Web has no guest sign-in mode (CAN-10280).
- */
 export function CloudTryItSignInNotice(
   props: CloudTryItSignInNoticeProps,
 ): JSX.Element | null {

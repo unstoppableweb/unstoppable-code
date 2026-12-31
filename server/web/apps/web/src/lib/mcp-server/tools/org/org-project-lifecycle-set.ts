@@ -105,8 +105,6 @@ async function executeLifecycleSet(
             authorized.organization.externalId,
             { onCommit },
           );
-    // The settings page's offer to disconnect unused connections (CAN-6253)
-    // isn't part of the tool's project detail.
     const { sharedConnectionsToDisconnect, ...detail } = applied;
     void sharedConnectionsToDisconnect;
     return {
@@ -163,7 +161,6 @@ async function reconcileLifecycleSet(
   }
 }
 
-/** Archives or restores a project through the route's revisioned lifecycle service. */
 export const orgProjectLifecycleSet = defineTool<
   OrgProjectLifecycleSetInput,
   OrgProjectWriteOutput

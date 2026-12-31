@@ -120,7 +120,6 @@ function countLiveBackgroundTasks(tasks: readonly CloudAgentTask[]): {
   return { agents, tasks: backgroundTasks };
 }
 
-/** Project only activity aspects whose source was actually read. */
 export function projectCloudChatActivity(input: {
   coreSession?: CloudCoreSessionDetail | null;
   conversationSnapshot?: ConversationSnapshot | null;
@@ -165,7 +164,6 @@ export function projectCloudChatActivity(input: {
     aspects.watchers = { state: count > 0 ? 'active' : 'idle', count };
   }
 
-  // Scheduled work is not exposed for this chat source; its absence is known.
   aspects.scheduled = { state: 'idle', count: 0 };
 
   return computeChatActivity(aspects);

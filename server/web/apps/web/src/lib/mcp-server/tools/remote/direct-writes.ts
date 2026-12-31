@@ -26,70 +26,6 @@ import type {
 } from './remote-write';
 import { openDirectSession } from './target';
 
-/**
- * Write steps for a remote reached directly (CAN-5985). Each step is one call
- * on the computer, recorded in the tool's write receipt before it is sent:
- *
- * - A completed step returns its saved reply and is never sent again.
- * - A step sent without a definite answer (the connection dropped, or the
- *   computer failed mid-call) stays unknown for good: it is never replayed,
- *   here or through Portal.
- * - A step the computer definitely refused may be retried under a new attempt
- *   when the caller allows it, as Portal steps are.
- * - Progress a Portal session started is never continued directly.
- *
- * Step payloads keep their Portal command types and field names, so saved
- * receipts still verify; this file maps them to channel arguments once
- * (`workspaceId` or `projectLocalId` becomes the channel's `projectId`,
- * `chatId` becomes the command's `tabId`).
- *
- * Void channels report no outcome. A void step other than the queue steps
- * settles applied with `{ok: true}` once the call resolves; a handler that
- * throws reads as unknown (see `settleError`), so routes pre-check every known
- * refusal from a live read before sending.
- *
- * Queue steps (`portal.chat.queue.cancel`, `.edit`, `.force`): the computer
- * resolves these, or refuses one it didn't apply (CAN-8532), so the step confirms the change
- * with a live `session.snapshot` re-read of the chat on the same session, and
- * the receipt saves the confirmed outcome; a retry replays it and never reads
- * a queue that has moved on. The saved response is a
- * {@link DirectQueueStepResponse}:
- *
- * - cancel or force, entry gone: applied, `{ok: true, entry: 'gone'}`;
- * - edit, entry queued with the requested text: applied,
- *   `{ok: true, entry: 'edited'}`;
- * - otherwise, or when the computer refused, a delivered refusal,
- *   `{ok: false, entry: 'queued' | 'gone'}`;
- * - a failed re-read: unknown, the step stays submitted for good; after a
- *   refusal, a delivered refusal `{ok: false, entry: 'unknown'}`.
- *
- * An edit the computer refuses because it would run with that computer's own
- * trust (`input.remote_edit_refused`, CAN-8585) also saves
- * `refusal: 'remote_edit_refused'`, which routes report as final (CAN-8717).
- *
- * An entry the computer sent on its own between the route's pre-read and the
- * step also reads as gone; the re-read cannot tell the two apart.
- *
- * Archive steps (CAN-7446): `portal.chat.close_tab` sends `chat.archive_tab`
- * and settles through the chat reply. `portal.worktree.archive` and
- * `portal.work_entry.delete` archive a task as locked, keeping its branch.
- * Their handlers throw on a refusal, so they settle with
- * {@link settleArchiveStep}:
- *
- * - `success: true` (worktree) or a resolved reply (Work Entry): applied,
- *   `{ok: true}`;
- * - `remote_channel_unavailable`: a delivered refusal with a `null` response,
- *   which routes read as an older computer;
- * - a local refusal: undelivered;
- * - any other error, or `success: false`: a live `session.snapshot` re-read on
- *   the same session. Task gone: applied. Task listed: a delivered refusal,
- *   {@link DirectArchiveStepResponse} `{ok: false, task: 'present'}`. A failed
- *   re-read, or one that doesn't list the task's project: unknown.
- *
- * Nothing from the computer's error or reply text is saved: it can carry host
- * paths.
- */
-
 const DIRECT_STEPS_KEY = 'directSteps';
 
 const stepSchema = z.strictObject({
@@ -97,13 +33,10 @@ const stepSchema = z.strictObject({
   attempt: z.number().int().min(0),
   commandId: z.string().min(1).max(256),
   response: z.unknown().optional(),
-  /** Saved only as `false`, for a refusal that never reached the computer. */
   delivered: z.literal(false).optional(),
 });
 type DirectStep = z.infer<typeof stepSchema>;
 
-// Strict: a field the direct call cannot carry refuses the step rather than
-// being dropped on the way to the computer.
 const createTabPayload = z.strictObject({
   projectId: z.string().min(1),
   worktreeId: z.string().min(1),
@@ -168,7 +101,6 @@ const createTabWithPluginsPayload = createTabPayload.extend({
   pluginSelections: pluginSelections.optional(),
 });
 const worktreeAddress = { workspaceId: id, worktreeId: id };
-// Exactly one field per step; a payload with two matches no branch.
 const worktreeUpdatePayload = z.union([
   z.strictObject({ ...worktreeAddress, label: z.string().min(1).nullable() }),
   z.strictObject({ ...worktreeAddress, hidden: z.boolean() }),
@@ -227,6 +159,7 @@ const setPlanModePayload = z.strictObject({
 const setPluginSelectionsPayload = z.strictObject({
   ...chatAddress,
   selections: pluginSelections,
+  basedOnChatPlugins: z.strictObject({ pluginSelections }).optional(),
 });
 
 const worktreeArchivePayload = z.strictObject({
@@ -242,20 +175,16 @@ const workEntryArchivePayload = z.strictObject({
 });
 const closeTabPayload = z.strictObject(chatAddress);
 
-/** What a task archive step saved when it was refused; see the module comment. */
 export type DirectArchiveStepResponse =
   | { ok: true }
   | { ok: false; task: 'present' };
 
-/** What a queue step saved; see the module comment. */
 export type DirectQueueStepResponse =
   | { ok: true; entry: 'gone' | 'edited' }
   | (QueueRefusal & { ok: false; entry: 'queued' | 'gone' | 'unknown' });
 
-/** The refusal code a queue step keeps; `{}` for a changed entry. */
 type QueueRefusal = { refusal?: 'remote_edit_refused' };
 
-/** What one direct call settled to. */
 export type Dispatched =
   | { kind: 'applied'; response: unknown }
   | { kind: 'refused'; delivered: boolean; response: unknown }
@@ -274,10 +203,6 @@ function hasCode(error: unknown, code: string): boolean {
   );
 }
 
-/**
- * Only failures known to have stopped before the computer acted are refusals;
- * a dropped connection or a failure inside the computer is unknown.
- */
 function settleError(error: unknown): Dispatched {
   if (
     error instanceof HostedChannelRefusedError ||
@@ -302,11 +227,6 @@ const VOID_APPLIED: Dispatched = { kind: 'applied', response: { ok: true } };
 
 type QueueEntryPayload = z.infer<typeof queueEntryPayload>;
 
-/**
- * The queued entry's text after a queue step, from a live re-read of the
- * chat: `null` when the entry is gone. Throws when the chat cannot be read,
- * which settles the step unknown.
- */
 async function rereadQueuedText(
   session: HostedToolSession,
   payload: QueueEntryPayload,
@@ -321,8 +241,6 @@ async function rereadQueuedText(
   );
   let rows = chat?.queuedMessages;
   if (chat === undefined) {
-    // A Work Entry's chat is standalone, and a workspace-targeted snapshot
-    // leaves standalone chats out; read it the way the pre-read does.
     const overview = await session.client.query('session.snapshot', {
       standaloneChatLocalId: payload.chatId,
     });
@@ -340,13 +258,6 @@ async function rereadQueuedText(
   return entry === undefined ? null : entry.text;
 }
 
-/**
- * A queue call that resolves is settled by the re-read. One the computer
- * refused (CAN-8532) didn't apply: it settles refused, with the re-read
- * only saying where the entry is. Any other failure may come after the
- * entry left the queue, where the re-read can't tell a failed step from an
- * applied one, so it settles as it would without one.
- */
 async function queueCall(
   session: HostedToolSession,
   payload: QueueEntryPayload,
@@ -363,14 +274,12 @@ async function queueCall(
   return confirmQueueStep(session, payload, editedText, null);
 }
 
-/** A refusal from the computer, with its code; null for any other failure. */
 function queueRefusal(error: unknown): QueueRefusal | null {
   if (hasCode(error, 'input.remote_edit_refused'))
     return { refusal: 'remote_edit_refused' };
   return hasCode(error, 'external.state_changed') ? {} : null;
 }
 
-/** Settles a queue step from its re-read; see the module comment. */
 async function confirmQueueStep(
   session: HostedToolSession,
   payload: QueueEntryPayload,
@@ -381,7 +290,6 @@ async function confirmQueueStep(
   try {
     text = await rereadQueuedText(session, payload);
   } catch {
-    // A refusal stands without knowing where the entry is.
     const unread: DirectQueueStepResponse = {
       ok: false,
       entry: 'unknown',
@@ -413,11 +321,6 @@ type ArchivedTask =
   | { kind: 'worktree'; projectId: string; worktreeId: string }
   | { kind: 'work_entry'; projectId: string; entryId: string };
 
-/**
- * Whether the task is still listed, from a live re-read on the same session:
- * `null` when the re-read fails or doesn't list the task's project, so it
- * can't vouch for the task's absence.
- */
 async function taskStillListed(
   session: HostedToolSession,
   task: ArchivedTask,
@@ -435,11 +338,6 @@ async function taskStillListed(
           row.workspaceLocalId === task.projectId,
       );
     }
-    // A workspace-targeted snapshot leaves standalone chats out, so read the
-    // overview, which lists every Work Entry's chats. A Work Entry is listed
-    // only through its chats, so one without chats reads as gone. The
-    // connected task reads find Work Entries the same way, so no route can
-    // target a Work Entry that has none.
     const state = await session.client.query('session.snapshot', {});
     if (
       !state.workspaces.some((row) => row.localId === task.projectId) &&
@@ -456,7 +354,6 @@ async function taskStillListed(
   }
 }
 
-/** Settles a task archive step; see the module comment. */
 async function settleArchiveStep(
   session: HostedToolSession,
   task: ArchivedTask,
@@ -487,7 +384,6 @@ function chatTarget(
   };
 }
 
-/** Sends one step's command; the Portal command type names the effect. */
 export async function sendDirectWriteCommand(
   session: HostedToolSession,
   input: RemoteWriteCommandStepInput,
@@ -539,7 +435,6 @@ export async function sendDirectWriteCommand(
         );
       }
       case 'portal.chat.cancel_turn': {
-        // Stops only the named turn; `turn_not_active` when it already ended.
         const payload = cancelTurnPayload.parse(input.payload);
         const outcome = await session.host.stopTurn(
           { projectId: payload.projectId, worktreeId: payload.worktreeId },
@@ -565,10 +460,6 @@ export async function sendDirectWriteCommand(
         );
       }
       case 'portal.standalone_chat.create': {
-        // Entry only: unlike the Portal command, this creates no chat and
-        // returns no chatId. The caller records the entry, then runs a
-        // separate chat-create step, so a refusal or disconnect there cannot
-        // lose this ID.
         const payload = standaloneCreatePayload.parse(input.payload);
         const entryId = await session.host.createWorkEntry(
           payload.projectLocalId,
@@ -630,9 +521,6 @@ export async function sendDirectWriteCommand(
         return VOID_APPLIED;
       }
       case 'portal.sidebar.item_groups.create': {
-        // A reply that fails validation arrives after the group exists, so
-        // it rejects with a malformed-reply error and settles unknown: a
-        // retry never creates a second group.
         const payload = createGroupPayload.parse(input.payload);
         const group = await session.host.createGroup({
           workspaceLocalId: payload.scope.workspaceLocalId,
@@ -749,6 +637,12 @@ export async function sendDirectWriteCommand(
           await session.chat.patchTabSettings(chatTarget(commandId, payload), {
             chatId: payload.chatId,
             patch: { pluginSelections: payload.selections },
+            ...(payload.basedOnChatPlugins === undefined
+              ? {}
+              : {
+                  shownPluginSelections:
+                    payload.basedOnChatPlugins.pluginSelections,
+                }),
           }),
         );
       }
@@ -796,13 +690,9 @@ export async function sendDirectWriteCommand(
         );
       }
       default:
-        // No direct mapping, including a saved Portal-era
-        // `portal.sidebar.item_groups.assign_named`: refused before anything
-        // reached the computer.
         return { kind: 'refused', delivered: false, response: null };
     }
   } catch (error) {
-    // A payload the direct call cannot carry never left the server.
     if (error instanceof z.ZodError) {
       return { kind: 'refused', delivered: false, response: null };
     }
@@ -827,7 +717,6 @@ export async function runDirectWriteStep(
     isRecord(remoteControlSteps) &&
     Object.keys(remoteControlSteps).length > 0
   ) {
-    // Started through Portal: its outcome is Portal's to reconcile.
     return {
       kind: 'pending',
       commandId: '',
@@ -899,8 +788,6 @@ export async function runDirectWriteStep(
       response: null,
     };
   }
-  // Claim the step durably before the computer can act on it, so a crash
-  // after sending reads as unknown, never as unsent.
   await save({ status: 'submitted', attempt, commandId });
   const settled = await sendDirectWriteCommand(
     opened.session,
@@ -947,7 +834,6 @@ export async function runDirectWriteStep(
   }
 }
 
-/** Whether a receipt's progress has direct steps a Portal path must not replay. */
 export function hasDirectWriteProgress(progress: unknown): boolean {
   if (!isRecord(progress)) return false;
   const steps = progress[DIRECT_STEPS_KEY];

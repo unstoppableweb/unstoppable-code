@@ -123,22 +123,17 @@ function sameMutableContent(
   );
 }
 
-/** In-memory deterministic projection of stream items into persisted rows. */
 export class DelegationChildRowBuilder {
-  // Kept separate so the deprecated full-snapshot API retains its exact semantics.
   private readonly rows = new Map<string, StoredLogicalItem>();
   private nextSequence = 0;
   private readonly observed = new Map<string, ObservedRow | FinalTombstone>();
   private readonly dirty = new Map<string, ObservedRow>();
   private readonly dirtyFinals = new Map<string, ObservedRow>();
-  // Insertion order is observation order. Entries leave this queue once published.
   private readonly unpublished = new Map<string, ObservedRow>();
   private nextObservedSequence = 0;
 
   constructor(private readonly agentBlockId: string) {}
 
-  /** Keep the latest immutable item by reference, without inspecting or cloning its blocks.
-   * Returns false once a final state was observed, published, or evicted. */
   observe(item: DelegationLogicalItem): boolean {
     const rowId = `${this.agentBlockId}:${item.id}`;
     const current = this.observed.get(rowId);
@@ -157,7 +152,6 @@ export class DelegationChildRowBuilder {
     return true;
   }
 
-  /** Publish dirty rows, or just finals and their never-published predecessors. */
   take(mode: 'final' | 'all'): DelegationChildRow[] {
     const candidates = new Map(mode === 'all' ? this.dirty : this.dirtyFinals);
     if (mode === 'final' && candidates.size > 0) {
@@ -186,7 +180,6 @@ export class DelegationChildRowBuilder {
     return result;
   }
 
-  /** Drop acknowledged final content only when the published revision matches exactly. */
   evict(rowId: string, itemRevision: number): void {
     const row = this.observed.get(rowId);
     if (
@@ -226,12 +219,10 @@ export class DelegationChildRowBuilder {
     };
     if (row.published && samePublication(row.published, candidate))
       return undefined;
-    // Retain a private snapshot: neither input nor returned-row mutation can rewrite history.
     row.published = structuredClone(candidate);
     return structuredClone(row.published);
   }
 
-  /** @deprecated Full-history snapshot API; use observe/take/evict for stream publication. */
   update(items: readonly DelegationLogicalItem[]): DelegationChildRow[] {
     for (const item of items) {
       const next = snapshotItem(item);
@@ -272,7 +263,6 @@ export class DelegationChildRowBuilder {
   }
 }
 
-/** Project a validated provider-neutral assistant patch into logical items. */
 export function projectDelegationAssistantPatch(
   previous: PersistedChatMessage | undefined,
   value: Record<string, unknown>,
@@ -325,7 +315,6 @@ export function projectDelegationAssistantPatch(
       timestamp: message.timestamp,
     });
   });
-  // A result whose start was never observed still carries the tool's output.
   message.blocks.forEach((block, index) => {
     if (block.type !== 'tool_result' || matchedResults.has(index)) return;
     items.push({

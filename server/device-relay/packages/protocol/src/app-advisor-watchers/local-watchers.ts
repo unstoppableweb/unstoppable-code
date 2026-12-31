@@ -1,4 +1,3 @@
-/** Local watcher state. Commands and output are private to the owning scope. */
 export type LocalWatcherTarget =
   | { kind: 'scheduled_wakeup'; delaySeconds: number; scheduledFor: string }
   | {
@@ -33,22 +32,23 @@ export interface LocalWatcherRuntimeState {
   kind: 'local_watcher';
   attempts: number;
   nextAttemptAt: string;
-  /**
-   * Durable transaction marker. Scope deletion keeps the watcher row inert
-   * until commit; startup clears an interrupted marker before scheduling.
-   */
   cancellationPending?: {
     previousStatus: 'active' | 'firing';
     scope?: { projectId: string; worktreeId: string; createdAt?: string };
   };
-  /** Persisted before spawning; a restart never refunds this attempt. */
   running?: boolean;
   pendingDelivery?: {
     eventId: string;
     attempts: number;
     event: LocalWatcherEvent;
+    heldSince?: string;
   };
 }
+
+export const WATCHER_DELETED_CHAT_NOT_TOLD =
+  "The watcher was deleted, but its chat couldn't be told.";
+export const WATCHER_STOPPED_REMOVAL_QUEUED =
+  'The watcher was stopped and will be removed.';
 
 export const LOCAL_WATCHER_LIMITS = {
   minWakeupSeconds: 60,

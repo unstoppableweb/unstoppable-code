@@ -1,17 +1,3 @@
-// ---------------------------------------------------------------------------
-// Web core catalog and config reads (CAN-4161).
-//
-// Each read calls the same loader its `/api/cloud` route serves, with the
-// connection's own request headers, so both bindings see one policy: org
-// model policy, the guest allowlist, workspace owner lanes and connection
-// state. No result carries a credential, token or proxy route; per-chat
-// selection writes belong to `core.chat.update`, and `core.config.update` is
-// not served. Neither are the whole preferences document operations and events
-// (`core.config.document.*`, `.legacyClientLocal.get`, `.loadError.acknowledge`,
-// CAN-7926): the document is the desktop's own `preferences.json`, so they are
-// desktop-only by decision.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   CORE_CATALOG_INVOCABLE_QUERY_DEFINITIONS,
@@ -41,11 +27,6 @@ import {
   type WebCoreDomainOperation,
 } from '@/lib/web-core/operations';
 
-/**
- * The cloud stack, loaded on first call: every web core route reaches this
- * module through `manifest.ts`, and would otherwise load Prisma, auth and the
- * catalog services just to list the operations (as `cloudRoute` does).
- */
 async function cloud() {
   const [
     entries,
@@ -94,10 +75,8 @@ const CAPABILITY_KINDS = new Set<CatalogEntry['kind']>([
   'collection',
 ]);
 
-/** Signed-in users only; a guest never holds a web core connection anyway. */
 export const signedIn = (session: WebCoreSession) => !session.user.isAnonymous;
 
-/** The connection's own request, re-aimed at a loader's `/api/cloud` path. */
 export function loaderRequest(
   session: WebCoreSession,
   path: string,
@@ -107,7 +86,6 @@ export function loaderRequest(
   for (const [key, value] of Object.entries(query))
     if (value !== undefined) url.searchParams.set(key, value);
   const request = new Request(url, { headers: session.request.headers });
-  // The same caller: a desktop-key connection's verified user carries over.
   shareSessionScope(session.request, request);
   return request;
 }
@@ -119,7 +97,6 @@ const REFUSAL_KINDS = new Map<number, CanopyErrorPayload['kind']>([
   [404, 'not_found'],
 ]);
 
-/** A loader's refusal as the typed error its call answers with. */
 function refusal(
   status: number,
   code?: CanopyErrorPayload['code'],
@@ -136,11 +113,6 @@ function refusal(
   });
 }
 
-/**
- * A loader's result, its refusals as typed errors: those it returns, and those
- * it throws that `cloudRoute` would answer with a status. Escaping, they would
- * fail the whole connection rather than this call.
- */
 export async function loaded<T>(
   read: Promise<T | Response>,
   code?: CanopyErrorPayload['code'],
@@ -151,7 +123,6 @@ export async function loaded<T>(
   try {
     result = await read;
   } catch (error) {
-    // A Core outage or rate limit answers `unavailable`, to retry as sent.
     if (error instanceof WorkOwnerRefusedError || error instanceof CoreApiError)
       throw refusal(error.status, code);
     if (error instanceof CloudNotFoundError) throw refusal(404, code);
@@ -169,7 +140,6 @@ function invalid(message: string): WebCoreError {
   });
 }
 
-/** Only a workspace or an organization scopes a hosted catalog read. */
 function hostedScope(scope: CanopyWorkspaceScope | undefined): {
   workspaceId?: string;
   organizationId?: string;
@@ -205,7 +175,6 @@ const snapshotGet = defineWebCoreOperation(
   CORE_CATALOG_QUERY_DEFINITIONS['core.catalog.snapshot.get'],
   async ({ session, params }) => {
     const scope = hostedScope(params.scope);
-    // An empty `kinds` asks for every kind.
     const wants = (kind: CatalogEntry['kind']) =>
       params.kinds.length === 0 || params.kinds.includes(kind);
     const at = new Date().toISOString();
@@ -213,8 +182,6 @@ const snapshotGet = defineWebCoreOperation(
     const { loadCloudModels, modelEntries, contentRevision } = await cloud();
     let cloudModels: CatalogCloudModels | undefined;
     if (wants('model')) {
-      // Revision 6: the caller's own-key `byok/` rows; an older reader would
-      // show one as an ordinary credits model.
       const providerKeyModels =
         (params.revision ?? 0) >=
         CORE_CATALOG_SNAPSHOT_GET_PROVIDER_KEY_REVISION;
@@ -229,13 +196,11 @@ const snapshotGet = defineWebCoreOperation(
         ),
       );
       entries.push(...modelEntries(models, at));
-      // Revision 2 (CAN-6093): the route's body, as it serializes it.
       if (params.revision !== undefined)
         cloudModels = CatalogCloudModelsSchema.parse(
           JSON.parse(JSON.stringify(models)),
         );
     }
-    // Revision 4 (CAN-6725): the plugins the calling desktop uploaded.
     const uploads =
       (params.revision ?? 0) >=
       CORE_CATALOG_SNAPSHOT_GET_DESKTOP_UPLOADS_REVISION
@@ -253,13 +218,11 @@ const snapshotGet = defineWebCoreOperation(
           servedBy:
             (params.revision ?? 0) >=
             CORE_CATALOG_SNAPSHOT_GET_SERVED_BY_REVISION,
-          // Revision 5 (CAN-6807): derived harness compatibility.
           compatibility:
             (params.revision ?? 0) >=
             CORE_CATALOG_SNAPSHOT_GET_COMPATIBILITY_REVISION,
         },
       );
-      // Revision 7 (CAN-6924): the route's body, as it serializes it.
       if (
         (params.revision ?? 0) >=
         CORE_CATALOG_SNAPSHOT_GET_CAPABILITY_CATALOG_REVISION
@@ -277,14 +240,12 @@ const snapshotGet = defineWebCoreOperation(
     const served = params.includeUnavailable
       ? entries
       : entries.filter((entry) => entry.availability === 'available');
-    // Without the read's time, so an unchanged catalog keeps its revision.
     const untimed = served.map((entry) => ({
       ...entry,
       createdAt: '',
       updatedAt: '',
     }));
     return {
-      // Revision 7's catalog changes the revision too; earlier ones hash as before.
       revision: contentRevision(
         capabilityCatalog === undefined
           ? untimed
@@ -300,7 +261,6 @@ const snapshotGet = defineWebCoreOperation(
   signedIn,
 );
 
-// The invocables routes' own readers, so both bindings read one inventory.
 const invocablesList = defineWebCoreOperation(
   'core.catalog.invocables.list',
   CORE_CATALOG_INVOCABLE_QUERY_DEFINITIONS['core.catalog.invocables.list'],
@@ -333,7 +293,6 @@ const invocablesList = defineWebCoreOperation(
     );
     return {
       rows,
-      // As the route serializes it.
       defaultPluginSelections:
         defaultPluginSelections === null
           ? null
@@ -356,9 +315,7 @@ const selectionNotFound = () =>
 interface SelectionRead {
   readonly selected: string[];
   readonly revision: number;
-  /** Whose catalog decides what the selection can offer. */
   readonly catalogWorkspaceId: string;
-  /** A chat's: the stamp of the defaults `selected` used (CAN-9977). */
   readonly defaultsRevision?: string;
 }
 
@@ -375,12 +332,7 @@ async function chatSelection(
   } = await cloud();
   const chat = await getOwnedChat(session.user.id, chatId);
   if (chat === null) throw selectionNotFound();
-  // What the chat inherits: its organization's defaults and its workspace's
-  // own, as `getOwnedChat` composes them (CAN-6237).
   const defaults = chat.workspaceDefaultPluginSelections;
-  // shortcut: a chat that predates overrides reads as its workspace's
-  // defaults until its next bundle normalizes them; read the bundle's
-  // provenance if that gap matters to a client.
   const selected = selectionEntryIds(
     chat.pluginSelectionOverrides
       ? effectivePluginSelections(defaults, chat.pluginSelectionOverrides)
@@ -388,13 +340,9 @@ async function chatSelection(
   );
   return {
     selected,
-    // The selection too: a guarded override write during an unresolved
-    // handoff changes it without moving either counter.
     revision: contentRevision({
       chat: chat.capabilityBundleStateVersion,
       defaults: chat.workspaceDefaultPluginSelectionsRevision ?? 0,
-      // The owner organization's defaults are part of the set (CAN-6237);
-      // a chat without them keeps the revision it had.
       ...(chat.organizationDefaults == null
         ? {}
         : { organizationDefaults: chat.organizationDefaults.revision }),
@@ -451,7 +399,6 @@ const selectionGet = defineWebCoreOperation(
       chatId === undefined
         ? await workspaceSelection(session, workspaceId)
         : await chatSelection(session, chatId);
-    // What the workspace's catalog cannot offer, its bundle drops.
     const offered = new Set(
       (
         await capabilityCatalogEntries(
@@ -474,7 +421,6 @@ const selectionGet = defineWebCoreOperation(
   signedIn,
 );
 
-/** The one config namespace served: what a new chat starts from. */
 export const CHAT_DEFAULTS_NAMESPACE = 'chat.defaults';
 
 const configGet = defineWebCoreOperation(
@@ -524,7 +470,6 @@ const configGet = defineWebCoreOperation(
       scope: params.scope ?? {},
       revision: contentRevision(value),
       value,
-      // An enforcing organization's policy decides the default model.
       enforcedPaths:
         models.defaultModelBlocked ||
         models.defaultModelFallbackId !== undefined

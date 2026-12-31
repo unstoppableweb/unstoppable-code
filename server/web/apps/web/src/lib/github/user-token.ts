@@ -1,31 +1,3 @@
-// ---------------------------------------------------------------------------
-// GitHub user-token accessor (REG-3020).
-//
-// Better Auth `accounts` is the only credential store and
-// `auth.api.getAccessToken` the canonical resolver and writer: this module
-// never decrypts, writes or caches tokens. It returns evidence for callers
-// (the cloud connection service and the org GitHub connect flow); durable
-// connection state is the caller's decision.
-//
-// GitHub App user tokens expire and their refresh tokens are single use, so a
-// refresh can fail because another process (or another pod) refreshed first.
-// After a failed refresh the same Better Auth account is reread on a bounded
-// schedule; a credential another writer replaced is resolved through Better
-// Auth again instead of presenting the old refresh token twice. Only
-// deterministic facts about a fresh read (an expired refresh deadline, no
-// refresh credential) produce `reauth-required`: a rejected refresh stays
-// `unavailable`, because time passing does not prove that no other process is
-// mid-refresh. When GitHub explicitly rejected the refresh token and the
-// stored credential is still unchanged after the rereads, the result names
-// that credential (`refreshRejected.credentialVersion`, no token material) so
-// the caller can confirm it with a second, later observation before any
-// durable decision.
-//
-// Same-process callers for one user share one in-flight resolution. That map
-// is per process only: it does not coordinate Better Auth's own HTTP
-// endpoints or other pods.
-// ---------------------------------------------------------------------------
-
 import { auth } from '@/lib/auth';
 import { loggerFor } from '@/lib/logger';
 import { parseGitHubId } from './app-client';
@@ -34,9 +6,7 @@ import {
   type GitHubRefreshFailureKind,
 } from './user-token-refresh';
 
-/** Non-secret identity of the exact stored credential GitHub rejected. */
 export interface GitHubRefreshRejection {
-  /** `<account row id>:<account updatedAt ISO>`; never token material. */
   credentialVersion: string;
 }
 
@@ -46,28 +16,14 @@ export type GitHubUserTokenResult =
   | {
       ok: false;
       reason: 'unavailable';
-      /**
-       * Present only when GitHub explicitly rejected the presented refresh
-       * token and, after the bounded rereads, the stored credential is
-       * unchanged (same row id, provider, account id and update time). One
-       * observation is not a durable decision: another process may still be
-       * persisting a rotation.
-       */
       refreshRejected?: GitHubRefreshRejection;
     };
 
-/**
- * The Better Auth `account` fields this accessor compares. Stored token
- * values are opaque (plaintext or ciphertext): they are only checked for
- * presence and compared for change, never decrypted or logged here.
- */
 export interface GitHubStoredAccount {
   id: string | number;
   providerId: string;
-  /** The provider identity: the GitHub user id as a decimal string. */
   accountId: string;
   createdAt: Date | string;
-  /** Changes on every Better Auth write of the row. */
   updatedAt: Date | string;
   accessToken?: string | null;
   refreshToken?: string | null;
@@ -75,19 +31,13 @@ export interface GitHubStoredAccount {
   refreshTokenExpiresAt?: Date | string | null;
 }
 
-/** The fields of Better Auth's `getAccessToken` response used here. */
 export interface GitHubResolvedAccessToken {
   accessToken?: string | null;
   accessTokenExpiresAt?: Date | string | null;
 }
 
 export interface GitHubUserTokenDependencies {
-  /** All Better Auth accounts of a user, read through Better Auth. */
   readAccounts(userId: string): Promise<readonly GitHubStoredAccount[]>;
-  /**
-   * Better Auth's `getAccessToken` for one pinned GitHub account, selected by
-   * its Better Auth row id (`Account.id`), not the GitHub account id.
-   */
   getAccessToken(
     userId: string,
     accountId: string,
@@ -96,10 +46,8 @@ export interface GitHubUserTokenDependencies {
   now(): number;
 }
 
-/** Reread offsets, in ms after a failed refresh. */
 export const GITHUB_TOKEN_REREAD_SCHEDULE_MS = [100, 300, 700, 1_500] as const;
 
-/** Better Auth 1.7.16 refreshes an access token this close to its expiry. */
 const ACCESS_TOKEN_EXPIRY_MARGIN_MS = 5_000;
 const GITHUB_PROVIDER_ID = 'github';
 
@@ -152,11 +100,6 @@ function hasValue(value: string | null | undefined): boolean {
   return typeof value === 'string' && value !== '';
 }
 
-/**
- * The GitHub account Better Auth resolves for this user. With several linked
- * GitHub identities the most recently linked one wins (`createdAt` is stable
- * across refreshes); ties keep Better Auth's order.
- */
 function selectGitHubAccount(
   accounts: readonly GitHubStoredAccount[],
 ): GitHubStoredAccount | null {
@@ -174,7 +117,6 @@ function selectGitHubAccount(
   return selected;
 }
 
-/** Mirrors when Better Auth's `getAccessToken` refreshes, plus deadlines. */
 function credentialState(
   account: GitHubStoredAccount,
   now: number,
@@ -208,7 +150,6 @@ function sameAccount(a: GitHubStoredAccount, b: GitHubStoredAccount): boolean {
   );
 }
 
-/** `<row id>:<updatedAt ISO>`, or null when the update time is unreadable. */
 function credentialVersion(account: GitHubStoredAccount): string | null {
   const updatedAt = timeOf(account.updatedAt);
   return updatedAt === null
@@ -228,7 +169,6 @@ function sameCredential(
   );
 }
 
-/** A non-empty access token that is not already expired, or null. */
 function usableAccessToken(
   resolved: GitHubResolvedAccessToken,
   now: number,
@@ -258,10 +198,6 @@ function betterAuthDependencies(): GitHubUserTokenDependencies {
   };
 }
 
-/**
- * Builds a resolver with its own in-flight map. Production code uses
- * {@link getGitHubUserToken}; tests inject dependencies.
- */
 export function createGitHubUserTokenResolver(
   overrides: Partial<GitHubUserTokenDependencies> = {},
 ): (userId: number) => Promise<GitHubUserTokenResult> {
@@ -310,10 +246,6 @@ export function createGitHubUserTokenResolver(
     };
   }
 
-  /**
-   * After a failed refresh: reread the same account at the bounded offsets.
-   * Never presents the failed refresh token again.
-   */
   async function reconcile(
     userId: string,
     original: GitHubStoredAccount,
@@ -321,7 +253,6 @@ export function createGitHubUserTokenResolver(
     failure: { cause: string; kind: GitHubRefreshFailureKind | null },
   ): Promise<GitHubUserTokenResult> {
     const originalVersion = credentialVersion(original);
-    // Whether the most recent reread saw the presented credential unchanged.
     let unchangedAtLastRead = false;
     let elapsed = 0;
     for (const offset of GITHUB_TOKEN_REREAD_SCHEDULE_MS) {
@@ -333,18 +264,14 @@ export function createGitHubUserTokenResolver(
       if (reread.kind === 'none') return notLinked();
       const current = reread.account;
       if (!sameAccount(current, original)) {
-        // A different account generation: the old failure does not apply.
         return unavailable(userId, 'account-superseded');
       }
       if (sameCredential(current, original)) {
-        // The token was presented before its deadline; a deadline passing
-        // while waiting is left to the next fresh read, not decided here.
         unchangedAtLastRead =
           originalVersion !== null &&
           credentialVersion(current) === originalVersion;
         continue;
       }
-      // Another writer replaced the credential.
       const state = credentialState(current, deps.now());
       if (state === 'reauth') {
         return reauthRequired(userId, 'credential-not-refreshable');
@@ -413,17 +340,6 @@ export function createGitHubUserTokenResolver(
 
 const resolveGitHubUserToken = createGitHubUserTokenResolver();
 
-/**
- * Current GitHub user access token for a Canopy user, resolved through Better
- * Auth, with evidence when none is available:
- * - `not-linked`: no GitHub account is linked.
- * - `reauth-required`: deterministic: a new access token is needed and the
- *   refresh credential is missing or past its deadline.
- * - `unavailable`: anything uncertain (GitHub/transport failures, crypto or
- *   configuration errors, a rejected refresh that may be a concurrent
- *   single-use race). Never evidence of revoked consent.
- * Not gated by the Cloud Git gate or connection consent.
- */
 export async function getGitHubUserToken(
   userId: number,
 ): Promise<GitHubUserTokenResult> {

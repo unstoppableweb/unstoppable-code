@@ -26,8 +26,6 @@ export const CORE_EVENTS_INSTRUCTIONS = {
     result: CoreEventsAckResultSchema,
     error: CoreEventsAckErrorSchema,
   }),
-  // Drops one of the connection's stream subscriptions with its undelivered
-  // items, sending no end frame (CAN-5970).
   'core.events.unsubscribe': defineCanopyInstruction({
     plane: 'core',
     domain: 'events',

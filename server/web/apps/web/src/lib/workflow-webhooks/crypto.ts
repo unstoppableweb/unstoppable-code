@@ -1,12 +1,3 @@
-// ---------------------------------------------------------------------------
-// Workflow webhook envelopes. Every secret-bearing value is sealed with the
-// web's envelope encryption and associated data naming its purpose and the
-// row it belongs to, so an envelope copied to another row or field fails to
-// open: a request's inputs, callback URL and results (bound to the run ID),
-// an event's body (bound to the event ID) and a pending publication's full
-// configuration, fixed input values included (bound to the binding ID).
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   AAD_FIELD_SEPARATOR,
@@ -40,7 +31,6 @@ export interface EnvelopeCodec {
   open(purpose: EnvelopePurpose, owner: string, envelope: Envelope): string;
 }
 
-/** The production codec over the web's envelope encryption. */
 export const ENVELOPE_CODEC: EnvelopeCodec = {
   seal(purpose, owner, plaintext) {
     const sealed = encryptSecret(plaintext, aad(purpose, owner));
@@ -55,7 +45,6 @@ export const ENVELOPE_CODEC: EnvelopeCodec = {
   },
 };
 
-/** Seals a JSON value. */
 export function sealJson(
   codec: EnvelopeCodec,
   purpose: EnvelopePurpose,
@@ -65,7 +54,6 @@ export function sealJson(
   return codec.seal(purpose, owner, JSON.stringify(value));
 }
 
-/** Opens a JSON envelope; throws when it won't open or parse. */
 export function openJson(
   codec: EnvelopeCodec,
   purpose: EnvelopePurpose,
@@ -75,7 +63,6 @@ export function openJson(
   return JSON.parse(codec.open(purpose, owner, envelope));
 }
 
-/** Opens an envelope of named JSON values (inputs or results). */
 export function openNamedValues(
   codec: EnvelopeCodec,
   purpose: 'inputs' | 'outputs',

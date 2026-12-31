@@ -22,16 +22,12 @@ import { lockPersonalConnection } from './connection-lock';
 const log = loggerFor('mcp-connections/scope-fill');
 
 export interface McpScopeFillCounts {
-  /** Projects that took the account. */
   readonly filled: number;
-  /** Projects that keep what they have, and won't be asked again. */
   readonly kept: number;
-  /** Left as they were, for a later run. */
   readonly skipped: number;
   readonly failed: number;
 }
 
-/** One project, and the claim its scope holds for one connector. */
 interface FillTarget {
   readonly claimRowId: number;
   readonly claimId: string;
@@ -56,16 +52,6 @@ const EMPTY_SELECTIONS: RemoteControlChatTabPluginSelections = {
   pluginRefs: [],
 };
 
-/**
- * A chat someone else can open, or could without the owner doing anything
- * more: a grant, a link, an invitation, or a share its recipient removed and
- * may restore. Archived chats count, since they can come back.
- *
- * Projects holding one are left out, with no fill recorded: "All projects"
- * doesn't reach people a chat is shared with (Sergii, CAN-7661 8a). The
- * Projects editor shows them unticked by the same condition (CAN-8553).
- * Reads the project as `w`.
- */
 export const HOLDS_SHARED_CHAT = Prisma.sql`EXISTS (
   SELECT 1 FROM cloud_chats chat
   JOIN shared_containers share ON share.cloud_chat_id = chat.id
@@ -75,12 +61,6 @@ export const HOLDS_SHARED_CHAT = Prisma.sql`EXISTS (
     OR EXISTS (SELECT 1 FROM shared_container_pending_invites WHERE container_id = share.id)
     OR EXISTS (SELECT 1 FROM shared_container_dismissals WHERE container_id = share.id)))`;
 
-/**
- * Projects a claim may fill now: the person's own, in the claim's scope,
- * active and permanent, with a usable account and no shared chat. A project
- * that fails a condition records nothing, so it is found once it passes. (A
- * half-installed template project is archived.)
- */
 function readTargets(
   db: Prisma.TransactionClient,
   where: Prisma.Sql,
@@ -108,21 +88,11 @@ function readTargets(
       AND ${where}`;
 }
 
-/**
- * One project takes its scope's claim, in its own short transaction. Locks in
- * the order a claim, removal and Use here take them: the connection (advisory
- * lock, then its row), the claim, the project, its chats. Everything is read
- * again under them, so a claim that was replaced, or a project that changed,
- * since the target was found writes nothing; the claim's shared lock makes a
- * newer claim wait for this project and then replace what it took.
- */
 async function fillProject(
   target: FillTarget,
 ): Promise<'filled' | 'kept' | 'skipped'> {
   const { userId, serverKey, configId } = target;
   return prisma.$transaction(async (tx) => {
-    // A project someone holds is retried by the job: waiting longer would
-    // keep the account's row, which its token refresh needs.
     await tx.$executeRaw`SET LOCAL lock_timeout = '10s'`;
     await lockPersonalConnection(tx, { userId, serverKey, configId });
     await tx.$queryRaw`SELECT id FROM mcp_connections WHERE id = ${target.connectionRowId} FOR UPDATE`;
@@ -140,8 +110,6 @@ async function fillProject(
         })) === null)
     )
       return 'skipped';
-    // Read after the project lock: a removal that already took its account
-    // out of this project has committed by now.
     const accounts = await tx.mcpConnection.findMany({
       where: { userId, serverKey, ownerType: 'USER' },
       select: { externalId: true },
@@ -169,7 +137,6 @@ async function fillProject(
             ...(previous ?? EMPTY_SELECTIONS),
             mcpServerRefs: [...decision.refs],
           };
-    // Past the parser's limits the stored set would no longer read back.
     if (
       next !== null &&
       !parsePluginSelectionsInput(toStorablePluginSelections(next)).ok
@@ -194,7 +161,6 @@ async function fillProject(
   }, CLOUD_SELECTIONS_TRANSACTION_OPTIONS);
 }
 
-/** A combine or a moving chat holds the project's defaults for now. */
 function isBusy(error: unknown): boolean {
   return (
     error instanceof CloudWorkspaceDefaultsConflictError ||
@@ -203,14 +169,6 @@ function isBusy(error: unknown): boolean {
   );
 }
 
-/**
- * Gives projects the account their scope's claim names (CAN-7661), each once
- * per claim: right after a claim, for that claim's projects, and from the
- * connections cron for every claim, which is what reaches projects created or
- * restored since and finishes a claim cut off half way. Bounded by count and
- * time, in random order, so projects that stay skipped can't hold back the
- * rest. Never throws: the claim is saved and the next run goes on.
- */
 export async function fillMcpScopeProjects(claim?: {
   readonly userId: number;
   readonly claimId: string;
@@ -237,8 +195,6 @@ export async function fillMcpScopeProjects(claim?: {
       try {
         let brandUsable = usable.get(target.connectionRowId);
         if (brandUsable === undefined) {
-          // A project has no brand, so the account's own must still list the
-          // server. Outside the transaction: a catalog miss reads the database.
           brandUsable =
             !target.curated ||
             (target.brandKey !== null &&

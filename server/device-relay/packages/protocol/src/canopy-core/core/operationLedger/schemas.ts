@@ -24,14 +24,6 @@ import {
   OperationStatusSchema,
 } from '../operation/schemas';
 
-/*
- * The operation ledger's internal writes and reads (CAN-6986 L3), for the
- * one owner whose domains run outside the process that holds the ledger.
- * Each operation is one `OperationService` method, with the same inputs and
- * results, so a remote service behaves as the in-process one does. Clients
- * keep using `core.operation.*`; nothing here is offered to an interface.
- */
-
 const id = z.string().min(1).max(512);
 const timestamp = z.iso.datetime({ offset: true });
 
@@ -43,17 +35,10 @@ export const OPERATION_LEDGER_LIMITS = {
   headValueMax: 4_096,
 } as const;
 
-/** A keyed request's identity; the kind completes the key. */
 export const OperationLedgerReceiptInputSchema = z.strictObject({
   caller: id,
   idempotencyKey: id,
-  /** A digest of the request parameters the key is bound to. */
   fingerprint: id,
-  /**
-   * One admission attempt's own token. The ledger keeps it with the row the
-   * attempt made, so after a lost reply a receipt lookup with the same token
-   * can tell that attempt's row from another sender's with the same key.
-   */
   attemptToken: id.optional(),
 });
 
@@ -70,7 +55,6 @@ export const OperationLedgerAcceptRequestSchema = z.strictObject({
   runtimeDelegationId: id.nullable().optional(),
 });
 
-/** A durable change, with its ledger sequence and the record it left. */
 export const OperationLedgerEventSchema = z.strictObject({
   sequence: z.number().int().min(1),
   event: OperationEventTypeSchema,
@@ -112,11 +96,6 @@ const DelegationChangeSchema = z.strictObject({
   change: OperationChangeSchema,
 });
 
-/*
- * The lease shape without the record schema's renewal refinement, which
- * the core enforces when it writes a lease. Kept field for field with
- * `DelegationLeaseRecordSchema`.
- */
 const DelegationLeaseSchema = z.strictObject({
   leaseId: id,
   targetId: id,
@@ -164,8 +143,6 @@ const OperationOrNullResultSchema = z.strictObject({
 });
 const DelegationIdParamsSchema = z.strictObject({ delegationId: id });
 
-// Queries.
-
 export const CoreOperationLedgerGetParamsSchema = OperationIdParamsSchema;
 export const CoreOperationLedgerGetResultSchema = OperationOrNullResultSchema;
 
@@ -179,13 +156,11 @@ export const CoreOperationLedgerListParamsSchema = z.strictObject({
     .optional(),
   parentOperationId: id.optional(),
   limit: z.number().int().min(1).max(OPERATION_LIMITS.listPageMax),
-  /** The last item of the previous page; pages run newest first. */
   after: z.strictObject({ createdAt: timestamp, operationId: id }).optional(),
 });
 export const CoreOperationLedgerListResultSchema = z.strictObject({
   items: z.array(OperationRecordSchema).max(OPERATION_LIMITS.listPageMax),
   next: z.strictObject({ createdAt: timestamp, operationId: id }).nullable(),
-  /** The event sequence read before the page. */
   eventsHead: z.number().int().min(0),
 });
 
@@ -199,12 +174,7 @@ export const CoreOperationLedgerLookupReceiptResultSchema = z.strictObject({
     z.strictObject({
       status: z.enum(['in-progress', 'replay', 'replay-expired']),
       operation: OperationRecordSchema,
-      /**
-       * Sent only to a lookup that carried an `attemptToken`, for work in
-       * progress: whether that attempt made the row.
-       */
       ownAttempt: z.boolean().optional(),
-      /** With `ownAttempt`, the event that admitted the row, while kept. */
       event: OperationLedgerEventSchema.optional(),
     }),
   ]),
@@ -229,7 +199,6 @@ export const CoreOperationLedgerGetDelegationResultSchema = z.strictObject({
   delegation: DelegationRecordSchema.nullable(),
 });
 
-/** One page of a parent's dispatches, oldest first, after `after`. */
 export const CoreOperationLedgerListDelegationsParamsSchema = z.strictObject({
   parentOperationId: id,
   after: id.optional(),
@@ -243,20 +212,13 @@ export const CoreOperationLedgerListDelegationsResultSchema = z.strictObject({
   delegations: z
     .array(DelegationRecordSchema)
     .max(OPERATION_LEDGER_LIMITS.delegationsPageMax),
-  /** The last dispatch of this page when more follow; null on the last. */
   next: id.nullable(),
 });
 
 const AcceptPositionSchema = z.number().int().min(1);
 
-/**
- * One page of unfinished work, of some kinds or under one parent, in the
- * order the ledger accepted it: the order the in-process service recovers
- * and cancels in.
- */
 export const CoreOperationLedgerListUnfinishedParamsSchema = z
   .strictObject({
-    /** At most every kind one registration can claim. */
     kinds: z
       .array(OperationKindSchema)
       .min(1)
@@ -266,7 +228,6 @@ export const CoreOperationLedgerListUnfinishedParamsSchema = z
       )
       .optional(),
     parentOperationId: id.optional(),
-    /** `next` of the previous page. */
     after: AcceptPositionSchema.optional(),
     limit: z.number().int().min(1).max(OPERATION_LIMITS.listPageMax),
   })
@@ -277,13 +238,9 @@ export const CoreOperationLedgerListUnfinishedParamsSchema = z
   );
 export const CoreOperationLedgerListUnfinishedResultSchema = z.strictObject({
   items: z.array(OperationRecordSchema).max(OPERATION_LIMITS.listPageMax),
-  /** Where the next page starts when more follow; null on the last. */
   next: AcceptPositionSchema.nullable(),
-  /** The event sequence read before the page. */
   eventsHead: z.number().int().min(0),
 });
-
-// Instructions.
 
 export const OperationLedgerDomainSchema = z.strictObject({
   domain: id,
@@ -294,44 +251,17 @@ export const OperationLedgerDomainSchema = z.strictObject({
   restartClass: OperationRestartClassSchema,
 });
 
-/**
- * The ledger runs as the owner process's `ownerRun`. A new owner process
- * replaces the earlier one's domains and starts a new run, and work earlier
- * runs left unfinished is reconciled as at an open; the same process, after
- * a reconnect or the ledger's restart, resumes its run and claims its
- * domains again. The work left paused for the owner to recover in its own
- * process is read page by page, in accept order, through
- * `core.operationLedger.listUnfinished`.
- */
 export const CoreOperationLedgerRegisterDomainsParamsSchema = z.strictObject({
-  /**
-   * The owner process's run, the same for each of its owner sessions. A
-   * different run than the ledger's last starts a new run, so work the
-   * earlier process left unfinished is reconciled as at an open.
-   */
   ownerRun: id,
   domains: z
     .array(OperationLedgerDomainSchema)
     .max(OPERATION_LEDGER_LIMITS.domainsMax),
 });
 export const CoreOperationLedgerRegisterDomainsResultSchema = z.strictObject({
-  /** The ledger's identity, as its event cursors name it. */
   ledgerId: id,
-  /**
-   * The event sequence read before the registration changed anything, so
-   * the owner's events can resume from it and miss no change it made.
-   */
   eventsHead: z.number().int().min(0),
   runEpoch: id,
-  /**
-   * The ledger's run of this owner process, new each time its owner
-   * process changes, so the owner tells its runs here apart.
-   */
   claimId: id,
-  /**
-   * The ledger resumed this owner process's run: nothing was reconciled,
-   * so nothing new awaits the owner's recovery.
-   */
   resumed: z.boolean(),
 });
 
@@ -465,39 +395,23 @@ export const CoreOperationLedgerTransitionOrRecordParamsSchema =
 export const CoreOperationLedgerTransitionOrRecordResultSchema =
   OperationOrNullResultSchema;
 
-/**
- * Record a cancellation intent before the owner's domain is told, so a
- * restart cancels the work instead of resuming it. `already-terminal`
- * changes nothing.
- */
 export const CoreOperationLedgerCancelIntentParamsSchema = z.strictObject({
   operationId: id,
   reason: z.string().min(1).max(OPERATION_LIMITS.reasonMax),
-  /** The principal that asked, as the owner received the request. */
   requestedBy: id,
   expectedRevision: z.number().int().min(1).optional(),
 });
 export const CoreOperationLedgerCancelIntentResultSchema = z.strictObject({
   operation: OperationRecordSchema,
   outcome: z.enum(['recorded', 'already-terminal']),
-  /**
-   * Whether this call wrote the intent (CAN-9907); false when an earlier
-   * one is kept. Absent from an older ledger, which reads as false.
-   */
   created: z.boolean().optional(),
 });
 
-/** Withdraw the intent a refused cancellation recorded. */
 export const CoreOperationLedgerWithdrawCancelIntentParamsSchema =
   OperationIdParamsSchema;
 export const CoreOperationLedgerWithdrawCancelIntentResultSchema =
   OperationChangeSchema;
 
-/**
- * What the owner's domain found for work `registerDomains` left awaiting:
- * the second phase of restart reconciliation, written as the in-process
- * service writes it.
- */
 export const CoreOperationLedgerRecordRecoveryParamsSchema = z.strictObject({
   operationId: id,
   restartClass: z.enum(['resumable', 'reattachable']),
@@ -513,24 +427,12 @@ export const CoreOperationLedgerRecordRecoveryParamsSchema = z.strictObject({
     }),
     z.strictObject({ status: z.enum(['cancelled', 'lost']) }),
   ]),
-  /** The run of the owner session recording it; another run's is refused. */
   runEpoch: id,
 });
 export const CoreOperationLedgerRecordRecoveryResultSchema = z.strictObject({
-  /**
-   * Null when the work was missing or had already finished, or the run is
-   * no longer the ledger's.
-   */
   operation: OperationRecordSchema.nullable(),
 });
 
-// Streams.
-
-/**
- * Every durable change from `cursor`, or from now. A cursor from another
- * ledger, ahead of it, or older than its retained events ends the stream
- * with `core.operationLedger.snapshotRequired`.
- */
 export const CoreOperationLedgerEventsParamsSchema = z.strictObject({
   cursor: CanopyStreamCursorSchema.nullable().optional(),
 });

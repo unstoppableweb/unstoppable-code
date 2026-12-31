@@ -1,4 +1,3 @@
-/** Idle work with a hard deadline, cancellable even before document load. */
 export function scheduleIdleTask(
   callback: () => void,
   maximumDelayMs = 4_000,
@@ -28,11 +27,6 @@ export function scheduleIdleTask(
   };
 }
 
-/**
- * Marketing waits for load before the bounded idle window begins. A document
- * that starts a download navigation, like `/download/started`, reaches
- * `complete` without Chromium dispatching `load`, so completion counts too.
- */
 export function scheduleAfterLoadIdleTask(callback: () => void): () => void {
   let cancel: (() => void) | undefined;
   const stopWaiting = (): void => {

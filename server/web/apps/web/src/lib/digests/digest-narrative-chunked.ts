@@ -43,7 +43,6 @@ export interface ChunkedNarrativeResult {
   degradedReason: string | null;
 }
 
-/** A caller-enforced stop condition that must never become partial content. */
 export class DigestNarrativePipelineAbortError extends Error {
   override name = 'DigestNarrativePipelineAbortError';
 }
@@ -161,12 +160,6 @@ const REDUCE_RESPONSE_SCHEMA = {
   },
 };
 
-/**
- * Stage markers the prompts below are built from. The dry-run reporter
- * (`worker/digest-narrative-dryrun.ts`) attributes each observed gateway call
- * to a pipeline stage by matching these, so they are shared rather than
- * duplicated as literals on the reading side.
- */
 export const CHUNK_MAP_PROMPT_MARKER = 'grouping PART';
 export const CHUNK_MERGE_PROMPT_MARKER = 'Merge all supplied topics';
 export const CHUNK_REDUCE_PROMPT_MARKER = 'grouped completed-work topics';
@@ -244,8 +237,6 @@ function recordFailure(usage: PipelineUsage, error: unknown): void {
   }
   usage.inputTokens += error.usage.inputTokens;
   usage.outputTokens += error.usage.outputTokens;
-  // Do not use error.usage.gatewayRequests here: concurrent calls share the
-  // session counter, so that delta can include another chunk's requests.
   if (error.usage.costUsd === undefined) usage.completeCost = false;
   else {
     usage.costUsd += error.usage.costUsd;
@@ -292,7 +283,6 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
-/** Deliberately accepts no rollup so facts cannot enter the per-chunk prompt. */
 function buildChunkPrompt(input: {
   subjectType: 'USER' | 'ORGANIZATION';
   cadence: DigestCadence;
@@ -380,7 +370,6 @@ function modelOptions(
   };
 }
 
-/** The model that grouped the most map chunks; ties keep the earlier model. */
 function predominantModel(
   models: readonly string[],
   chunkModels: readonly (string | null)[],
@@ -436,9 +425,7 @@ export async function generateChunkedDigestNarrative(
     model: string;
     plan: DigestNarrativePlan;
     inventory: CompletedWorkInventory;
-    /** Policy-allowed models after `model`, in configured order. */
     fallbackModels?: readonly string[];
-    /** Gates and records retries on fallback models. */
     breaker?: DigestModelCircuitBreaker;
   },
 ): Promise<ChunkedNarrativeResult> {
@@ -456,9 +443,6 @@ export async function generateChunkedDigestNarrative(
     neutral: 0,
   };
 
-  // Each map chunk and reduce call gets one retry. It goes to the first
-  // fallback whose circuit admits it at retry time, or to `model` itself when
-  // policy allows no other model. `null` means every fallback is unavailable.
   function acquireRetryModel(): string | null {
     if (fallbackModels.length === 0) return model;
     return (
@@ -468,10 +452,6 @@ export async function generateChunkedDigestNarrative(
     );
   }
 
-  // The orchestrator owns the circuit for `model` because it holds that probe,
-  // so `model`'s outcomes are only counted here and reported back through the
-  // diagnostics. Retries on a fallback record their own outcome, which also
-  // releases any half-open probe.
   function settleAttempt(
     attemptModel: string,
     outcome: { usable: boolean } | { error: unknown },

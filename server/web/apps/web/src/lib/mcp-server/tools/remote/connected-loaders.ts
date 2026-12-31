@@ -17,6 +17,7 @@ import type {
 import type { ResolvedRemote } from '../../remotes/types';
 import type { ServerAuthorizedToolContext } from '../../types';
 import { mintRemoteEntityIds } from '../../remotes/entity-identities';
+import { withinDeadline } from './direct-reads';
 import {
   connectedChatBelongsToTask,
   projectConnectedChatSummary,
@@ -95,7 +96,6 @@ async function selected(
   return projectId !== undefined && projects.has(projectId);
 }
 
-/** Resolve the container before listing its chats; a stale chat never creates a task. */
 export async function loadConnectedTask(
   context: ServerAuthorizedToolContext,
   remote: ResolvedRemote,
@@ -221,7 +221,6 @@ export async function loadConnectedTask(
   };
 }
 
-/** The named task and chat are separately authorized, then membership is checked. */
 export async function loadConnectedChat(
   context: ServerAuthorizedToolContext,
   remote: ResolvedRemote,
@@ -274,7 +273,6 @@ export async function loadConnectedChat(
       deadline,
     );
   }
-  // Directly, only a chat-scoped read carries a Work Entry chat's turn end.
   let local =
     identity.kind === 'standalone'
       ? undefined
@@ -291,6 +289,19 @@ export async function loadConnectedChat(
     if (!read.ok) return read;
     local = read.value.task ?? undefined;
     metadata = remoteReadMetadata(read.value);
+  } else if (local.statusInputs.pluginSelectionsUnread === true) {
+    const read = await withinDeadline(
+      service.getTask({
+        sessionId: remote.sessionId,
+        localChatId: identity.localChatId,
+        scope: chatScope(identity),
+      }),
+      deadline.getTime(),
+    );
+    if (read.ok) {
+      local = read.value.task ?? local;
+      metadata = remoteReadMetadata(read.value);
+    }
   }
   return finishConnectedChat(
     context,
@@ -318,10 +329,6 @@ function isIdentifiedChat(
   );
 }
 
-/**
- * The chat's own live snapshot, one live read; the task and project stay the
- * caller's. Chat writes refresh this way to see the current queue and turn.
- */
 export async function refreshConnectedChat(
   context: ServerAuthorizedToolContext,
   remote: ResolvedRemote,

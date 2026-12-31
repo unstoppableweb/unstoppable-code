@@ -60,18 +60,11 @@ const inter = localFont({
   ],
   variable: '--font-inter',
 });
-// Preload the primary normal face and preserve Next's original fallback metrics.
-// The original normal file stays available through a complementary unicode range.
-// The exact canonical italic
-// face must share this first family; a second localFont family would synthesize
-// italics from the normal face instead of selecting the real italic glyphs.
 const interFamily =
   inter.style.fontFamily.split(',')[0] ?? inter.style.fontFamily;
 const interNormalCss = `@font-face{font-family:${interFamily};src:url("${INTER_NORMAL_LATIN_ASSET}") format("woff2");font-style:normal;font-weight:400 500;font-display:swap;unicode-range:${INTER_NORMAL_LATIN_RANGE}}`;
 const interItalicCss = `@font-face{font-family:${interFamily};src:url("${INTER_ITALIC_ASSET}") format("woff2");font-style:italic;font-weight:400 500;font-display:swap}`;
 
-// Same bytes the desktop renderer declares in its globals.css: one rendering
-// of the code face on both hosts, and no build-time fetch from Google Fonts.
 const jetbrainsMono = localFont({
   src: [
     {
@@ -86,9 +79,6 @@ const jetbrainsMono = localFont({
     },
   ],
   display: 'swap',
-  // Code text is rarely on a first screen, and preloading both faces queued
-  // ~240 KB ahead of the app's own JavaScript. The faces still load as soon as
-  // a code span renders.
   preload: false,
   variable: '--font-jetbrains-mono',
 });
@@ -98,7 +88,6 @@ export async function generateMetadata(): Promise<Metadata> {
     getBrandForCurrentRequest(),
     getRequestOrigin(),
   ]);
-  // buildBrandMetadata supplies the root share card.
   return buildBrandMetadata({ brand, origin });
 }
 
@@ -107,11 +96,6 @@ export default async function RootLayout({
 }: Readonly<{
   children: React.ReactNode;
 }>) {
-  // The backend base is a per-request runtime decision (bounded LaunchDarkly
-  // read, gated on the proxy's session-scope header), resolved alongside the
-  // other request inputs so it adds no serial wait.
-  // The deployment's document slots (browser monitoring, marketing tags) load
-  // alongside them too, as soon as their own inputs are ready.
   const requestHeadersPromise = headers();
   const brandPromise = getBrandForCurrentRequest();
   const cookieStorePromise = cookies();
@@ -138,24 +122,10 @@ export default async function RootLayout({
     ]);
   const nonce = requestHeaders.get('x-nonce') ?? undefined;
   const downloadStart = resolveDownloadStartDocument(requestHeaders);
-  // Validated on the server with the SAME parser the browser store uses, so
-  // the hydrating render and the reconciled client store agree and there is no
-  // window in which an optional integration is granted by a disagreement.
   const cookieConsentPreferences = readRequestCookiePreferences(
     brand.id,
     cookieStore,
   );
-  // Whether either gated integration could actually DO anything here. Asking a
-  // visitor to consent to tracking that cannot run is the thing this prevents,
-  // so the test is capability, not mere configuration: the deployment reports
-  // whether a session recording could ever start, not merely whether
-  // monitoring is configured.
-  //
-  // Product actions (the Usage analytics category) deliberately do not raise
-  // the banner on their own. Where neither marketing tags nor replay can run,
-  // guests and anonymous visitors are never asked, so their product actions
-  // stay off (fails closed). Signed-in accounts choose Usage analytics in the
-  // data choices sheet.
   const { sessionReplayPossible, marketingConfigured } = hostedDocument;
   const hasGatedIntegrations = marketingConfigured || sessionReplayPossible;
   const stripePublishableKey = getStripeConfig()?.publishableKey ?? null;
@@ -174,8 +144,6 @@ export default async function RootLayout({
   return (
     <html lang="en" suppressHydrationWarning>
       <head>
-        {/* A refresh pragma is valid only in head. Keep it inside noscript so
-            JS-enabled documents use only the nonce-bearing page bootstrap. */}
         {downloadStart?.refreshContent && (
           <noscript>
             <meta httpEquiv="refresh" content={downloadStart.refreshContent} />
@@ -185,15 +153,6 @@ export default async function RootLayout({
       <body
         className={`${inter.variable} ${jetbrainsMono.variable} antialiased`}
       >
-        {/*
-          Publishes the resolved backend API base before ANY client bundle runs.
-          This transport is required, not belt-and-braces: `lib/auth-client.ts`
-          calls `createAuthClient(...)` at module scope, so a React-context-only
-          delivery would resolve after the auth client is already constructed.
-          <BackendApiBaseProvider> below reads the same value for components.
-          Chromium hides nonce attribute values after parsing, so suppress the
-          otherwise-spurious server-nonce/client-empty hydration warning.
-        */}
         <script
           id="backend-api-base"
           nonce={nonce}
@@ -224,21 +183,6 @@ export default async function RootLayout({
             }}
           />
         )}
-        {/*
-          Must precede <ThemeProvider> so it runs before the next-themes inline
-          script reads storage -- next-themes renders that script as the first
-          child of its own provider. Carries a pre-brand-scoped color mode
-          forward instead of silently resetting the user. The ordering is
-          asserted by `app/__tests__/layout-theme-migration.test.tsx`; see
-          `lib/theme-storage.ts` for why the legacy key survives and when this
-          can be retired. It needs the same nonce hydration suppression as the
-          transport bootstrap above.
-        */}
-        {/*
-          Restores the rail width the user last dragged to before first paint,
-          so the server-rendered frame opens at it rather than at the default
-          and snapping once the frame hydrates. A no-op on pages with no rail.
-        */}
         <script
           id="sidebar-width-restore"
           nonce={nonce}
@@ -247,24 +191,12 @@ export default async function RootLayout({
             __html: buildSidebarWidthRestoreScript(PANEL_RESIZE_MIN_PX),
           }}
         />
-        {/*
-          Publishes the scrollbar mode (`data-scrollbars`) the shared
-          scrollbar hook would set after hydration, before first paint, so
-          scrollbar widths and the overlay rails do not change once the app
-          hydrates. The same probe as the hook; nonce-bearing like the scripts
-          around it.
-        */}
         <script
           id="scrollbar-mode"
           nonce={nonce}
           suppressHydrationWarning
           dangerouslySetInnerHTML={{ __html: buildScrollbarModeScript() }}
         />
-        {/*
-          Records what is typed into the composer's server-rendered stand-in
-          before hydration, which resets that field; the stand-in restores it
-          on mount. See `composer-island-capture.ts`.
-        */}
         <script
           id="composer-island-capture"
           nonce={nonce}
@@ -279,11 +211,6 @@ export default async function RootLayout({
             __html: buildThemeStorageMigrationScript(brand.id),
           }}
         />
-        {/*
-          Both analytics initializers live INSIDE the consent provider, and the
-          banner lives inside the brand/theme providers so it renders with the
-          same tokens as the rest of the app.
-        */}
         <CookieConsentProvider
           brandId={brand.id}
           initialPreferences={cookieConsentPreferences}
@@ -292,22 +219,12 @@ export default async function RootLayout({
           marketingConfigured={marketingConfigured}
         >
           {hostedDocument.telemetryInit}
-          {/*
-            Registers before this route subtree's passive effects. Earlier
-            layout/render calls and independently hydrated trees are outside
-            this ordering guarantee; delivery uses the existing RUM queue.
-          */}
           <WebSurfacedErrorRecording />
           {hostedDocument.marketingTagsInit}
           <style
             id="brand-default-theme"
             dangerouslySetInnerHTML={{ __html: brandDefaultThemeCss }}
           />
-          {/*
-            A Client Component on purpose: a <link rel="preload"> rendered
-            here would also become a server-component preload hint and be
-            emitted twice. See `inter-normal-preload.tsx`.
-          */}
           <InterNormalPreload nonce={nonce} />
           <style
             id="inter-normal-primary-face"

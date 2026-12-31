@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import type { CanopyClient } from '@canopy/app-core';
 import {
   GITHUB_TITLE_MAX_CODE_POINTS,
+  ISSUE_TRACKER_ID_PATTERN,
   LINEAR_ISSUE_TITLE_MAX_CODE_POINTS,
   LINEAR_TEAM_KEY_PATTERN,
   gitHubPreviewTargetKey,
@@ -11,13 +12,18 @@ import {
   isLinearAvatarUrl,
   isLinearStatusType,
   parseGitHubPullPreviewFacts,
+  referenceEnrichmentModeOf,
   type GitHubPreview,
   type GitHubPreviewTarget,
   type GitHubReferenceOrigin,
+  type IssueKeyPrefixesResult,
+  type IssuePreviewData,
+  type IssuePreviewResult,
+  type IssueReferenceRequest,
   type LinearIssuePreview,
   type LinearIssuePreviewRequest,
-  type LinearTeamKeysResult,
   type ReferenceEnrichmentMode,
+  type ReferenceEnrichmentModes,
 } from '@canopy/protocol/reference-previews';
 import {
   CLIENT_STORE_DISPOSE,
@@ -25,8 +31,11 @@ import {
   type ClientStore,
 } from '../create-client-store';
 
-/** Each provider owns one cache partition: scope, reads, pause and resets. */
-export type ReferencePreviewProvider = 'linear' | 'github';
+export type ReferencePreviewProvider = string;
+
+const LINEAR = 'linear';
+const GITHUB = 'github';
+const JIRA = 'jira';
 
 export type ReferencePreviewView<P> =
   | { readonly status: 'loading' }
@@ -44,82 +53,78 @@ export type ReferencePreviewView<P> =
 export type LinearPreviewView = ReferencePreviewView<LinearIssuePreview>;
 export type GitHubPreviewView = ReferencePreviewView<GitHubPreview>;
 
-/** One GitHub.com repository, lowercase, as resolved for a transcript origin. */
 export interface GitHubRepositoryName {
   readonly owner: string;
   readonly repository: string;
 }
 
-/** The connection's accessible team keys, the allowlist for bare identifiers. */
 export interface LinearTeamCatalog {
-  /**
-   * `idle` once the published catalog is due for a refresh (or before the
-   * first load), `loading` while one runs, `unavailable` after it failed.
-   */
-  readonly status: 'idle' | 'loading' | 'ready' | 'unavailable';
-  /**
-   * The last complete catalog for this scope, kept through refreshes and
-   * failed refreshes until retention ends; `null` before the first catalog
-   * and after a disconnect or scope change. A successful refresh replaces it.
-   */
+  readonly status: 'idle' | 'loading' | 'ready' | 'unavailable' | 'excluded';
   readonly keys: ReadonlySet<string> | null;
-  /** The host holds a Linear credential for the current scope. */
   readonly connected: boolean;
+  readonly settled: boolean;
 }
 
-/**
- * Reference previews for every provider. Linear and GitHub share one cache
- * budget and one visibility queue; each keeps its own scope, so a reset of
- * one never clears the other.
- */
+export type IssueKeyCatalogState = LinearTeamCatalog;
+
+export type IssuePreviewStoreView = ReferencePreviewView<IssuePreviewData>;
+
+export interface IssuePreviewSource {
+  readonly id: string;
+  readonly freshMs: number;
+  readonly perProject: boolean;
+  readonly isPreviewUrl: (url: string) => boolean;
+  readonly isKeyPrefix: (value: string) => boolean;
+  readonly readScope: () => Promise<{
+    readonly scope: string | null;
+    readonly retryAfterMs?: number;
+  }>;
+  readonly read: (
+    request: IssueReferenceRequest,
+  ) => Promise<IssuePreviewResult>;
+  readonly listKeyPrefixes: (
+    projectId: string | null,
+  ) => Promise<IssueKeyPrefixesResult>;
+}
+
 export interface LinearPreviewStoreState {
   readonly views: Readonly<Record<string, LinearPreviewView>>;
   readonly teamCatalog: LinearTeamCatalog;
-  /** Bumped by every Linear identity reset, so visible references re-register. */
   readonly epoch: number;
-  /** Serve from cache or read once; concurrent calls share one read. */
   readonly load: (
     request: LinearIssuePreviewRequest,
   ) => Promise<LinearIssuePreview | null>;
-  /**
-   * Load the team catalog unless a fresh one, a load, or a retry cooldown
-   * already covers it. Known keys stay published while it loads. The first
-   * call also confirms a scope hydrated from storage.
-   */
   readonly ensureTeamCatalog: () => void;
-  /**
-   * Register one visible reference for automatic title resolution; returns its
-   * release. Reads go through the bounded visibility queue.
-   */
   readonly watch: (request: LinearIssuePreviewRequest) => () => void;
-  /** Keyed by {@link githubPreviewKey}. */
   readonly githubViews: Readonly<Record<string, GitHubPreviewView>>;
-  /**
-   * The host holds a GitHub credential, per the local scope query or a scope
-   * saved by the last session until the host confirms it.
-   */
   readonly githubConnected: boolean;
-  /** Bumped by every GitHub identity reset, so visible references re-register. */
   readonly githubEpoch: number;
-  /** Check the local GitHub scope once; also confirms a hydrated scope. */
   readonly ensureGitHubConnection: () => void;
   readonly loadGitHub: (
     target: GitHubPreviewTarget,
   ) => Promise<GitHubPreview | null>;
   readonly watchGitHub: (target: GitHubPreviewTarget) => () => void;
-  /**
-   * Keyed by {@link githubOriginKey}: the origin's single repository, or
-   * `null` when it has none. Absent while unresolved.
-   */
   readonly githubOrigins: Readonly<Record<string, GitHubRepositoryName | null>>;
-  /** Resolve once per retained result; cowork never resolves. */
   readonly ensureGitHubOrigin: (origin: GitHubReferenceOrigin) => void;
+  readonly issueViews: Readonly<
+    Record<string, Readonly<Record<string, IssuePreviewStoreView>>>
+  >;
+  readonly issueCatalogs: Readonly<Record<string, IssueKeyCatalogState>>;
+  readonly issueEpochs: Readonly<Record<string, number>>;
+  readonly loadIssue: (
+    providerId: string,
+    request: IssueReferenceRequest,
+  ) => Promise<IssuePreviewData | null>;
+  readonly watchIssue: (
+    providerId: string,
+    request: IssueReferenceRequest,
+  ) => () => void;
+  readonly ensureIssueCatalog: (
+    providerId: string,
+    projectId: string | null,
+  ) => () => void;
 }
 
-/**
- * What a decorated reference shows after its identifier: the title, a
- * reserved placeholder while one is expected, or nothing when none will come.
- */
 export type ReferenceTitleSlot =
   | { readonly kind: 'title'; readonly title: string }
   | { readonly kind: 'pending'; readonly reading: boolean }
@@ -148,21 +153,14 @@ function titleSlot<P>(
   }
 }
 
-/**
- * A reference with no view yet expects a title (its read waits on
- * visibility); `reading` marks one with a read in flight. Unavailable,
- * not-found, disconnected and negative-cached references expect none.
- */
-export function linearTitleSlot(
-  view: LinearPreviewView | undefined,
+export function issueTitleSlot(
+  view: IssuePreviewStoreView | undefined,
 ): ReferenceTitleSlot {
   return titleSlot(view, (preview) => preview.title);
 }
 
-/**
- * {@link linearTitleSlot} for GitHub: an item shows its title, a repository
- * its bounded description, and a repository without one shows none.
- */
+export const linearTitleSlot = issueTitleSlot;
+
 export function githubTitleSlot(
   view: GitHubPreviewView | undefined,
 ): ReferenceTitleSlot {
@@ -171,19 +169,17 @@ export function githubTitleSlot(
   );
 }
 
-/** Bounds Linear and GitHub entries together, evicting the least recently shown. */
 export const LINEAR_PREVIEW_CACHE_LIMITS = {
   maxEntries: 1000,
-  /** 2 MiB of UTF-16 storage. */
   maxSerializedChars: 1024 * 1024,
-  /** Bounds parsing of a saved team catalog; main publishes at most 5,000. */
   maxTeamKeys: 5000,
+  maxCatalogChars: 256 * 1024,
+  catalogReadMs: 15 * 1000,
   retentionMs: 7 * 24 * 60 * 60 * 1000,
   freshMs: 5 * 60 * 1000,
   negativeMs: 60 * 1000,
 } as const;
 
-/** Passive (visibility-driven) title reads; hover and focus bypass the queue. */
 export const LINEAR_VISIBILITY_QUEUE_LIMITS = {
   debounceMs: 150,
   concurrent: 2,
@@ -194,46 +190,64 @@ const IDLE_CATALOG: LinearTeamCatalog = {
   status: 'idle',
   keys: null,
   connected: false,
+  settled: false,
 };
 
-/**
- * `{ scope, githubScope, entries, catalog, origins }`: each provider's last adopted
- * scope, title entries of both providers (each tagged with its provider and
- * scope; an untagged entry is Linear) and `{ scope, keys, checkedAt }` for the
- * Linear team catalog. A new store hydrates each provider synchronously under
- * its saved scope, then confirms that scope in the background. Origin metadata
- * retains the last resolved local repository until its host revalidation.
- */
 export const REFERENCE_PREVIEW_STORAGE_KEY = 'canopy.referencePreviews.v1';
-/**
- * Written on every invalidation so other windows reset even with no cache.
- * `<provider>:…` resets one provider; any other value resets every provider.
- */
 export const REFERENCE_PREVIEW_RESET_KEY = 'canopy.referencePreviews.reset.v1';
 
 interface EntryFields {
   readonly scope: string;
   readonly key: string;
   readonly checkedAt: number;
-  /** When the reference was last shown; eviction drops the oldest first. */
   usedAt: number;
 }
 
-type CachedEntry =
-  | (EntryFields & {
-      readonly provider: 'linear';
-      readonly preview: LinearIssuePreview;
-    })
-  | (EntryFields & {
-      readonly provider: 'github';
-      readonly preview: GitHubPreview;
-    });
+type GitHubCachedEntry = EntryFields & {
+  readonly provider: typeof GITHUB;
+  readonly preview: GitHubPreview;
+};
+
+type IssueCachedEntry = EntryFields & {
+  readonly provider: string;
+  readonly preview: IssuePreviewData;
+};
+
+type CachedEntry = GitHubCachedEntry | IssueCachedEntry;
+
+function isGitHubEntry(entry: CachedEntry): entry is GitHubCachedEntry {
+  return entry.provider === GITHUB;
+}
 
 interface SavedCatalog {
   readonly scope: string;
   readonly keys: readonly string[];
   readonly checkedAt: number;
 }
+
+interface ForeignEntry {
+  readonly provider: string;
+  readonly checkedAt: number;
+  readonly usedAt: number;
+  readonly json: string;
+}
+
+interface ForeignIssueCache {
+  readonly entries: readonly ForeignEntry[];
+  readonly scopes: ReadonlyMap<string, string>;
+  readonly catalogs: ReadonlyMap<string, SavedCatalog>;
+}
+
+const NO_FOREIGN_CACHE: ForeignIssueCache = {
+  entries: [],
+  scopes: new Map(),
+  catalogs: new Map(),
+};
+
+const FOREIGN_KEY_PREFIX_MAX = 64;
+
+const isForeignKeyPrefix = (value: string): boolean =>
+  value.length > 0 && value.length <= FOREIGN_KEY_PREFIX_MAX;
 
 interface SavedGitHubOrigin {
   readonly key: string;
@@ -252,17 +266,20 @@ function isGitHubOriginKey(key: string): boolean {
 interface SavedState {
   readonly scope: string | null;
   readonly githubScope: string | null;
+  readonly issueScopes: ReadonlyMap<string, string>;
   readonly entries: Map<string, CachedEntry>;
   readonly catalog: SavedCatalog | null;
+  readonly issueCatalogs: ReadonlyMap<string, SavedCatalog>;
   readonly origins: readonly SavedGitHubOrigin[];
 }
 
-/** The record field that holds each provider's scope. */
 const SCOPE_FIELD = { linear: 'scope', github: 'githubScope' } as const;
+const ISSUE_SCOPES_FIELD = 'issueScopes';
+const ISSUE_CATALOGS_FIELD = 'issueCatalogs';
+const ISSUE_CATALOGS_MAX = 64;
+const PROJECT_CATALOGS_MAX = 32;
 
 const WRITE_DELAY_MS = 250;
-// Showing a reference re-stamps it at most once a minute, and those stamps
-// are written lazily, so scrolling never writes storage per reference.
 const TOUCH_INTERVAL_MS = 60 * 1000;
 const TOUCH_WRITE_DELAY_MS = 2 * 1000;
 
@@ -271,30 +288,101 @@ export interface LinearPreviewStoreDeps {
   readonly storage: () => Storage | null;
 }
 
+export interface LinearPreviewStoreOptions {
+  readonly issueSources?: readonly IssuePreviewSource[];
+}
+
 const liveStoreResets = new Set<
   (provider: ReferencePreviewProvider | undefined) => void
 >();
-const liveModeChanges = new Set<
-  (provider: ReferencePreviewProvider, mode: ReferenceEnrichmentMode) => void
->();
-let enrichmentModes: Readonly<
-  Record<ReferencePreviewProvider, ReferenceEnrichmentMode>
-> = {
+const liveModeChanges = new Set<() => void>();
+let enrichmentModes: ReferenceEnrichmentModes = {
   linear: 'replace',
   github: 'replace',
 };
 
-/** Set startup modes before store creation, then update every live client store. */
 export function setReferenceEnrichmentModes(
-  modes: Readonly<Record<ReferencePreviewProvider, ReferenceEnrichmentMode>>,
+  modes: ReferenceEnrichmentModes,
 ): void {
-  const previous = enrichmentModes;
-  enrichmentModes = { linear: modes.linear, github: modes.github };
-  for (const provider of ['linear', 'github'] as const) {
-    if (previous[provider] !== modes[provider]) {
-      liveModeChanges.forEach((change) => change(provider, modes[provider]));
-    }
-  }
+  enrichmentModes = {
+    linear: modes.linear,
+    github: modes.github,
+    ...(modes.issueTrackers === undefined
+      ? {}
+      : { issueTrackers: { ...modes.issueTrackers } }),
+    ...(modes.otherIssueTrackers === undefined
+      ? {}
+      : { otherIssueTrackers: modes.otherIssueTrackers }),
+  };
+  liveModeChanges.forEach((change) => change());
+}
+
+export function issuePreviewKey(
+  providerId: string,
+  request: IssueReferenceRequest,
+): string {
+  const key = `${request.site ?? '*'}/${request.identifier}`;
+  return providerId === LINEAR ? key : `${providerId}:${key}`;
+}
+
+export function issueCatalogKey(
+  providerId: string,
+  projectId: string | null,
+): string {
+  return projectId === null ? providerId : `${providerId}\0${projectId}`;
+}
+
+function catalogProviderOf(key: string): string {
+  const end = key.indexOf('\0');
+  return end < 0 ? key : key.slice(0, end);
+}
+
+export function linearPreviewSource(client: CanopyClient): IssuePreviewSource {
+  return {
+    id: LINEAR,
+    freshMs: LINEAR_PREVIEW_CACHE_LIMITS.freshMs,
+    perProject: false,
+    isPreviewUrl: (url) => url.startsWith('https://linear.app/'),
+    isKeyPrefix: (value) => LINEAR_TEAM_KEY_PATTERN.test(value),
+    readScope: () => client.query('referencePreview.linearScope', {}),
+    read: (request) =>
+      client.query(
+        'referencePreview.linearIssue',
+        request.site === undefined
+          ? { identifier: request.identifier }
+          : { identifier: request.identifier, workspaceSlug: request.site },
+      ),
+    listKeyPrefixes: () => client.query('referencePreview.linearTeams', {}),
+  };
+}
+
+const JIRA_PREVIEW_URL = /^https:\/\/[a-z0-9-]+\.atlassian\.net\//;
+const JIRA_KEY_PREFIX = /^[A-Z][A-Z0-9_]{0,31}$/;
+
+export function jiraPreviewSource(client: CanopyClient): IssuePreviewSource {
+  return {
+    id: JIRA,
+    freshMs: LINEAR_PREVIEW_CACHE_LIMITS.freshMs,
+    perProject: true,
+    isPreviewUrl: (url) => JIRA_PREVIEW_URL.test(url),
+    isKeyPrefix: (value) => JIRA_KEY_PREFIX.test(value),
+    readScope: async () => {
+      const keys = await client.query('referencePreview.issueKeys', {
+        providerId: JIRA,
+      });
+      if (!('scope' in keys)) return { scope: null };
+      return keys.status === 'rate-limited' && keys.retryAfterMs !== null
+        ? { scope: keys.scope, retryAfterMs: keys.retryAfterMs }
+        : { scope: keys.scope };
+    },
+    read: (request) =>
+      client.query('referencePreview.issue', { ...request, providerId: JIRA }),
+    listKeyPrefixes: (projectId) =>
+      client.query('referencePreview.issueKeys', {
+        providerId: JIRA,
+        ...(projectId === null ? {} : { projectId }),
+      }),
+  };
 }
 
 function readyView<P>(
@@ -322,15 +410,18 @@ export function linearPreviewKey(request: LinearIssuePreviewRequest): string {
   return `${request.workspaceSlug ?? '*'}/${request.identifier}`;
 }
 
-/**
- * GitHub cache identity. The `github:` namespace can't match a Linear key,
- * and the repository is part of every item key.
- */
+function issueRequestOf(
+  request: LinearIssuePreviewRequest,
+): IssueReferenceRequest {
+  return request.workspaceSlug === undefined
+    ? { identifier: request.identifier }
+    : { identifier: request.identifier, site: request.workspaceSlug };
+}
+
 export function githubPreviewKey(target: GitHubPreviewTarget): string {
   return `github:${gitHubPreviewTargetKey(target)}`;
 }
 
-/** {@link LinearPreviewStoreState.githubOrigins} key; `null` for cowork. */
 export function githubOriginKey(origin: GitHubReferenceOrigin): string | null {
   return origin.kind === 'worktree'
     ? `${origin.projectId}\0${origin.worktreeId}`
@@ -338,17 +429,25 @@ export function githubOriginKey(origin: GitHubReferenceOrigin): string | null {
 }
 
 function providerOf(entry: unknown): ReferencePreviewProvider {
-  return typeof entry === 'object' &&
-    entry !== null &&
-    Reflect.get(entry, 'provider') === 'github'
-    ? 'github'
-    : 'linear';
+  if (typeof entry !== 'object' || entry === null) return LINEAR;
+  const provider: unknown = Reflect.get(entry, 'provider');
+  return typeof provider === 'string' ? provider : LINEAR;
 }
 
-/**
- * The saved record without one provider's scope and entries; `null` when it
- * is unreadable or nothing else remains.
- */
+function withoutRecordKeys(
+  value: unknown,
+  drop: (key: string) => boolean,
+): Record<string, unknown> | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return null;
+  }
+  const kept: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (!drop(key)) kept[key] = item;
+  }
+  return Object.keys(kept).length > 0 ? kept : null;
+}
+
 function withoutProvider(
   raw: string,
   provider: ReferencePreviewProvider,
@@ -357,14 +456,22 @@ function withoutProvider(
   if (typeof parsed !== 'object' || parsed === null) return null;
   const record: Record<string, unknown> = {};
   for (const [field, value] of Object.entries(parsed)) {
-    if (field === SCOPE_FIELD[provider]) continue;
-    if (provider === 'linear' && field === 'catalog') continue;
+    if (provider === LINEAR && field === SCOPE_FIELD.linear) continue;
+    if (provider === GITHUB && field === SCOPE_FIELD.github) continue;
+    if (provider === LINEAR && field === 'catalog') continue;
+    if (field === ISSUE_SCOPES_FIELD || field === ISSUE_CATALOGS_FIELD) {
+      const kept = withoutRecordKeys(
+        value,
+        (key) => catalogProviderOf(key) === provider,
+      );
+      if (kept !== null) record[field] = kept;
+      continue;
+    }
     record[field] =
       field === 'entries' && Array.isArray(value)
         ? value.filter((entry: unknown) => providerOf(entry) !== provider)
         : value;
   }
-  // Nothing of the other provider left: remove the record, as a full reset does.
   const entries = record.entries;
   const empty =
     Object.keys(record).every((field) => field === 'entries') &&
@@ -372,51 +479,37 @@ function withoutProvider(
   return empty ? null : JSON.stringify(record);
 }
 
-/**
- * Forget cached previews in this window and, through the `storage` event,
- * every other window. Without `provider` (sign-out or Canopy account change)
- * every provider resets; with one, only that provider's scope and entries.
- */
 export function invalidateReferencePreviews(
   storage: Storage | null = browserStorage(),
   provider?: ReferencePreviewProvider,
 ): void {
-  // The reset key goes first: another window that sees a provider reset
-  // ignores the record removal that may follow it (see `onStorage`).
   try {
     const stamp = `${Date.now()}:${Math.random()}`;
     storage?.setItem(
       REFERENCE_PREVIEW_RESET_KEY,
       provider === undefined ? stamp : `${provider}:${stamp}`,
     );
-  } catch {
-    // Memory is still cleared below.
-  }
+  } catch {}
   try {
     let rest: string | null = null;
     if (provider !== undefined) {
       try {
         const raw = storage?.getItem(REFERENCE_PREVIEW_STORAGE_KEY);
         rest = raw ? withoutProvider(raw, provider) : null;
-      } catch {
-        // Unreadable record: remove it, as a full reset does.
-      }
+      } catch {}
     }
     if (rest !== null) storage?.setItem(REFERENCE_PREVIEW_STORAGE_KEY, rest);
     else storage?.removeItem(REFERENCE_PREVIEW_STORAGE_KEY);
-  } catch {
-    // Quota or access failure: memory is still cleared below.
-  }
+  } catch {}
   liveStoreResets.forEach((reset) => reset(provider));
 }
 
-/** An older or unknown reset value resets every provider. */
+const RESET_PROVIDER_RE = /^([a-z][a-z0-9-]{0,31}):/;
+
 function resetProviderOf(
   value: string | null,
 ): ReferencePreviewProvider | undefined {
-  if (value?.startsWith('linear:')) return 'linear';
-  if (value?.startsWith('github:')) return 'github';
-  return undefined;
+  return value === null ? undefined : RESET_PROVIDER_RE.exec(value)?.[1];
 }
 
 const isNullableString = (value: unknown): boolean =>
@@ -425,7 +518,10 @@ const isNullableString = (value: unknown): boolean =>
 const isBoundedText = (value: unknown, max: number): value is string =>
   typeof value === 'string' && Array.from(value).length <= max;
 
-function isLinearIssuePreview(value: unknown): value is LinearIssuePreview {
+function isIssuePreview(
+  value: unknown,
+  isPreviewUrl: (url: string) => boolean,
+): value is LinearIssuePreview {
   if (typeof value !== 'object' || value === null) return false;
   const url: unknown = Reflect.get(value, 'url');
   return (
@@ -435,7 +531,7 @@ function isLinearIssuePreview(value: unknown): value is LinearIssuePreview {
       LINEAR_ISSUE_TITLE_MAX_CODE_POINTS,
     ) &&
     typeof url === 'string' &&
-    url.startsWith('https://linear.app/') &&
+    isPreviewUrl(url) &&
     typeof Reflect.get(value, 'updatedAt') === 'string' &&
     isNullableString(Reflect.get(value, 'description')) &&
     isNullableString(Reflect.get(value, 'status')) &&
@@ -446,7 +542,6 @@ function isLinearIssuePreview(value: unknown): value is LinearIssuePreview {
   );
 }
 
-/** An optional field that, when set, passes `check`. */
 function isAbsentOr(
   value: unknown,
   check: (value: unknown) => boolean,
@@ -508,11 +603,10 @@ function targetOf(preview: GitHubPreview): GitHubPreviewTarget {
       };
 }
 
-/**
- * A persisted record is trusted only when every displayed field is valid. A
- * GitHub entry must also sit under its own complete target's key.
- */
-function parseCachedEntry(value: unknown): CachedEntry | null {
+function parseCachedEntry(
+  value: unknown,
+  sourceOf: (provider: string) => IssuePreviewSource | undefined,
+): CachedEntry | null {
   if (typeof value !== 'object' || value === null) return null;
   const scope: unknown = Reflect.get(value, 'scope');
   const key: unknown = Reflect.get(value, 'key');
@@ -529,23 +623,58 @@ function parseCachedEntry(value: unknown): CachedEntry | null {
     return null;
   }
   const fields: EntryFields = { scope, key, checkedAt, usedAt };
-  if (provider === 'github') {
+  if (provider === GITHUB) {
     return isGitHubPreview(preview) &&
       githubPreviewKey(targetOf(preview)) === key
-      ? { ...fields, provider: 'github', preview }
+      ? { ...fields, provider: GITHUB, preview }
       : null;
   }
-  return (provider === undefined || provider === 'linear') &&
-    isLinearIssuePreview(preview)
-    ? { ...fields, provider: 'linear', preview }
-    : null;
+  if (provider !== undefined && typeof provider !== 'string') return null;
+  const id = provider ?? LINEAR;
+  const source = sourceOf(id);
+  if (
+    source === undefined ||
+    (id !== LINEAR && !key.startsWith(`${id}:`)) ||
+    !isIssuePreview(preview, source.isPreviewUrl)
+  ) {
+    return null;
+  }
+  return { ...fields, provider: source.id, preview };
 }
 
-const isTeamKey = (value: unknown): value is string =>
-  typeof value === 'string' && LINEAR_TEAM_KEY_PATTERN.test(value);
+function parseForeignEntry(
+  value: unknown,
+  isForeign: (provider: string) => boolean,
+): ForeignEntry | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const provider: unknown = Reflect.get(value, 'provider');
+  const scope: unknown = Reflect.get(value, 'scope');
+  const key: unknown = Reflect.get(value, 'key');
+  const checkedAt: unknown = Reflect.get(value, 'checkedAt');
+  const usedAt: unknown = Reflect.get(value, 'usedAt');
+  const preview: unknown = Reflect.get(value, 'preview');
+  if (
+    typeof provider !== 'string' ||
+    !isForeign(provider) ||
+    typeof scope !== 'string' ||
+    typeof key !== 'string' ||
+    !key.startsWith(`${provider}:`) ||
+    typeof checkedAt !== 'number' ||
+    !Number.isFinite(checkedAt) ||
+    typeof usedAt !== 'number' ||
+    !Number.isFinite(usedAt) ||
+    typeof preview !== 'object' ||
+    preview === null
+  ) {
+    return null;
+  }
+  return { provider, checkedAt, usedAt, json: JSON.stringify(value) };
+}
 
-/** Any invalid field discards the whole catalog, never the entries. */
-function parseSavedCatalog(value: unknown): SavedCatalog | null {
+function parseSavedCatalog(
+  value: unknown,
+  isKeyPrefix: (value: string) => boolean,
+): SavedCatalog | null {
   if (typeof value !== 'object' || value === null) return null;
   const scope: unknown = Reflect.get(value, 'scope');
   const keys: unknown = Reflect.get(value, 'keys');
@@ -556,11 +685,18 @@ function parseSavedCatalog(value: unknown): SavedCatalog | null {
     !Number.isFinite(checkedAt) ||
     !Array.isArray(keys) ||
     keys.length > LINEAR_PREVIEW_CACHE_LIMITS.maxTeamKeys ||
-    !keys.every(isTeamKey)
+    !keys.every((key) => typeof key === 'string' && isKeyPrefix(key))
   ) {
     return null;
   }
   return { scope, keys, checkedAt };
+}
+
+function savedRecordOf(record: object, field: string): [string, unknown][] {
+  const saved: unknown = Reflect.get(record, field);
+  return typeof saved === 'object' && saved !== null && !Array.isArray(saved)
+    ? Object.entries(saved)
+    : [];
 }
 
 const savedScopeOf = (record: object, field: string): string | null => {
@@ -580,30 +716,22 @@ type ProviderResult<P> =
   | { readonly status: 'rate-limited'; readonly retryAfterMs: number | null }
   | { readonly status: 'failed' };
 
-/** One provider's lifecycle state; reset without touching the other's. */
 interface PartitionState {
   readonly provider: ReferencePreviewProvider;
-  // `undefined` until this window first learns the host's provider identity.
+  readonly freshMs: number;
   scope: string | null | undefined;
-  // Bumped by every reset; a read that started earlier is discarded.
   generation: number;
-  // Off fences pending hydration without invalidating this credential's cache.
   modeGeneration: number;
-  // A scope hydrated from storage, until the host confirms or replaces it.
   presumed: boolean;
   readonly negative: Map<
     string,
     { retryAt: number; reason: 'unavailable' | 'failed' }
   >;
   pausedUntil: number;
-  // Credential presence from the local scope query.
   connectionPending: boolean;
   connectionKnown: boolean;
-  // Retries a failed check while saved data is still unconfirmed.
   confirmTimer: ReturnType<typeof setTimeout> | null;
   confirmRetryAt: number;
-  // The saved record's scope for this provider, written back unchanged while
-  // `scope` is unknown so this window never drops another window's data.
   savedScope: string | null;
 }
 
@@ -613,7 +741,6 @@ interface Partition<T, P> {
   readonly keyOf: (target: T) => string;
   readonly readScope: () => Promise<{
     readonly scope: string | null;
-    /** The host will try a rejected credential again after this long. */
     readonly retryAfterMs?: number;
   }>;
   readonly read: (target: T) => Promise<ProviderResult<P>>;
@@ -624,13 +751,78 @@ interface Partition<T, P> {
   ) => Readonly<Record<string, ReferencePreviewView<P>>>;
   readonly withViews: (
     views: Record<string, ReferencePreviewView<P>>,
+    state: LinearPreviewStoreState,
   ) => Partial<LinearPreviewStoreState>;
 }
 
+interface OpenCatalogRead {
+  readonly startedAt: number;
+  readonly result: Promise<IssueKeyPrefixesResult | null>;
+}
+
+interface CatalogMachine {
+  readonly key: string;
+  readonly projectId: string | null;
+  saved: SavedCatalog | null;
+  carried: SavedCatalog | null;
+  checkedAt: number;
+  expiresAt: number;
+  retryAt: number;
+  pending: boolean;
+  read: number;
+  open: OpenCatalogRead | null;
+  viewers: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  retentionTimer: ReturnType<typeof setTimeout> | null;
+  deadline: ReturnType<typeof setTimeout> | null;
+}
+
+interface IssuePartition extends Partition<
+  IssueReferenceRequest,
+  IssuePreviewData
+> {
+  readonly source: IssuePreviewSource;
+  readonly machines: Map<string, CatalogMachine>;
+  readonly catalogOf: (
+    state: LinearPreviewStoreState,
+    key: string,
+  ) => IssueKeyCatalogState | undefined;
+  readonly withCatalog: (
+    state: LinearPreviewStoreState,
+    key: string,
+    catalog: IssueKeyCatalogState | undefined,
+  ) => Partial<LinearPreviewStoreState>;
+  readonly cleared: (
+    state: LinearPreviewStoreState,
+  ) => Partial<LinearPreviewStoreState>;
+}
+
+const newCatalogMachine = (
+  key: string,
+  projectId: string | null,
+): CatalogMachine => ({
+  key,
+  projectId,
+  saved: null,
+  carried: null,
+  checkedAt: 0,
+  expiresAt: 0,
+  retryAt: 0,
+  pending: false,
+  read: 0,
+  open: null,
+  viewers: 0,
+  timer: null,
+  retentionTimer: null,
+  deadline: null,
+});
+
 const newPartitionState = (
   provider: ReferencePreviewProvider,
+  freshMs: number,
 ): PartitionState => ({
   provider,
+  freshMs,
   scope: undefined,
   generation: 0,
   modeGeneration: 0,
@@ -644,31 +836,22 @@ const newPartitionState = (
   savedScope: null,
 });
 
+const NO_ISSUE_VIEWS: Readonly<Record<string, IssuePreviewStoreView>> = {};
+const ISSUE_PROVIDER_ID_RE = ISSUE_TRACKER_ID_PATTERN;
+
 export function createLinearPreviewStore(
   client: CanopyClient,
   deps: LinearPreviewStoreDeps = DEFAULT_DEPS,
+  options: LinearPreviewStoreOptions = {},
 ): ClientStore<LinearPreviewStoreState> {
   const limits = LINEAR_PREVIEW_CACHE_LIMITS;
-  // Both providers' entries share this map, its bounds and its LRU order.
   let entries: Map<string, CachedEntry> | null = null;
-  let savedCatalog: SavedCatalog | null = null;
-  // The saved record's catalog, carried like `PartitionState.savedScope`.
-  let carriedCatalog: SavedCatalog | null = null;
+  let carriedIssueCatalogs = new Map<string, SavedCatalog>();
+  let foreign: ForeignIssueCache = NO_FOREIGN_CACHE;
   let writeTimer: ReturnType<typeof setTimeout> | null = null;
   let touchTimer: ReturnType<typeof setTimeout> | null = null;
   let dispose = (): void => undefined;
-  // Team catalog: published keys go stale but stay published until a
-  // successful refresh replaces them or retention ends; failures wait out a
-  // cooldown.
-  let catalogCheckedAt = 0;
-  let catalogExpiresAt = 0;
-  let catalogRetryAt = 0;
-  let catalogPending = false;
-  let catalogTimer: ReturnType<typeof setTimeout> | null = null;
-  // Kept team keys end at retention even while a refresh never settles.
-  let retentionTimer: ReturnType<typeof setTimeout> | null = null;
   let originRetentionTimer: ReturnType<typeof setTimeout> | null = null;
-  // Local git remotes don't depend on a credential.
   const originsRequested = new Set<string>();
   const originsPending = new Map<string, number>();
   const originCache = new Map<string, SavedGitHubOrigin>();
@@ -684,23 +867,18 @@ export function createLinearPreviewStore(
     }
     return evicted;
   };
-  // Visibility queue, shared by both providers. `visible` counts mounted,
-  // on-screen consumers per key.
   interface VisibleEntry {
     readonly partition: PartitionState;
     readonly load: () => Promise<unknown>;
     readonly view: () => ReferencePreviewView<unknown> | undefined;
     count: number;
     timer: ReturnType<typeof setTimeout> | null;
-    /** Re-admits the reference when its title goes stale or a retry is due. */
     recheck: ReturnType<typeof setTimeout> | null;
-    /** After the first read, only `recheck` admits it again. */
     attempted: boolean;
   }
   const visible = new Map<string, VisibleEntry>();
   const pending: string[] = [];
   const demanded = new Set<string>();
-  // Keys with a passive read in flight, and the partition that owns each.
   const passive = new Map<string, PartitionState>();
   let resumeTimer: ReturnType<typeof setTimeout> | null = null;
   let resumeAt = 0;
@@ -711,24 +889,140 @@ export function createLinearPreviewStore(
     entry.recheck = null;
   };
 
-  const linearState = newPartitionState('linear');
-  const githubState = newPartitionState('github');
+  const newIssuePartition = (source: IssuePreviewSource): IssuePartition => {
+    const id = source.id;
+    const legacy = id === LINEAR;
+    const machines = new Map<string, CatalogMachine>();
+    if (!source.perProject) machines.set(id, newCatalogMachine(id, null));
+    return {
+      state: newPartitionState(id, source.freshMs),
+      inflight: new Map(),
+      keyOf: (request) => issuePreviewKey(id, request),
+      readScope: source.readScope,
+      read: source.read,
+      entryOf: (fields, preview) => ({ ...fields, provider: id, preview }),
+      previewOf: (entry) =>
+        !isGitHubEntry(entry) && entry.provider === id ? entry.preview : null,
+      viewsOf: legacy
+        ? (state) => state.views
+        : (state) => state.issueViews[id] ?? NO_ISSUE_VIEWS,
+      withViews: legacy
+        ? (views) => ({ views })
+        : (views, state) => ({
+            issueViews: { ...state.issueViews, [id]: views },
+          }),
+      source,
+      machines,
+      catalogOf: legacy
+        ? (state) => state.teamCatalog
+        : (state, key) => state.issueCatalogs[key],
+      withCatalog: legacy
+        ? (_state, _key, catalog) => ({ teamCatalog: catalog ?? IDLE_CATALOG })
+        : (state, key, catalog) => {
+            const issueCatalogs = { ...state.issueCatalogs };
+            if (catalog === undefined) delete issueCatalogs[key];
+            else issueCatalogs[key] = catalog;
+            return { issueCatalogs };
+          },
+      cleared: legacy
+        ? (state) => ({
+            views: {},
+            teamCatalog: IDLE_CATALOG,
+            epoch: state.epoch + 1,
+          })
+        : (state) => {
+            const issueCatalogs = { ...state.issueCatalogs };
+            for (const key of Object.keys(issueCatalogs)) {
+              if (catalogProviderOf(key) === id) delete issueCatalogs[key];
+            }
+            return {
+              issueViews: { ...state.issueViews, [id]: {} },
+              issueCatalogs,
+              issueEpochs: {
+                ...state.issueEpochs,
+                [id]: (state.issueEpochs[id] ?? 0) + 1,
+              },
+            };
+          },
+    };
+  };
+
+  const linearSource = linearPreviewSource(client);
+  const linear = newIssuePartition(linearSource);
+  const linearState = linear.state;
+  const issuePartitions = new Map<string, IssuePartition>([[LINEAR, linear]]);
+  for (const source of options.issueSources ?? []) {
+    if (
+      !ISSUE_PROVIDER_ID_RE.test(source.id) ||
+      source.id === GITHUB ||
+      issuePartitions.has(source.id)
+    ) {
+      throw new Error(`Invalid issue preview source: ${source.id}`);
+    }
+    issuePartitions.set(source.id, newIssuePartition(source));
+  }
+  const sourceOf = (provider: string): IssuePreviewSource | undefined =>
+    issuePartitions.get(provider)?.source;
+  const isForeign = (provider: string): boolean =>
+    ISSUE_PROVIDER_ID_RE.test(provider) &&
+    provider !== GITHUB &&
+    !issuePartitions.has(provider);
+  const linearMachine =
+    linear.machines.get(LINEAR) ?? newCatalogMachine(LINEAR, null);
+  const githubState = newPartitionState(GITHUB, limits.freshMs);
+  const issueOf = (partition: PartitionState): IssuePartition | undefined =>
+    partition === githubState
+      ? undefined
+      : issuePartitions.get(partition.provider);
   const modeOf = (partition: PartitionState): ReferenceEnrichmentMode =>
-    enrichmentModes[partition.provider];
+    referenceEnrichmentModeOf(enrichmentModes, partition.provider);
+
+  const isRetained = (catalog: SavedCatalog): boolean =>
+    deps.now() - catalog.checkedAt <= limits.retentionMs;
 
   const readSaved = (): SavedState => {
     const map = new Map<string, CachedEntry>();
     let scope: string | null = null;
     let githubScope: string | null = null;
     let catalog: SavedCatalog | null = null;
+    const issueScopes = new Map<string, string>();
+    const issueCatalogs = new Map<string, SavedCatalog>();
     const origins: SavedGitHubOrigin[] = [];
+    const foreignEntries: ForeignEntry[] = [];
+    const foreignScopes = new Map<string, string>();
+    const foreignCatalogs = new Map<string, SavedCatalog>();
     try {
       const raw = deps.storage()?.getItem(REFERENCE_PREVIEW_STORAGE_KEY);
       const parsed: unknown = raw ? JSON.parse(raw) : null;
       if (typeof parsed === 'object' && parsed !== null) {
         scope = savedScopeOf(parsed, SCOPE_FIELD.linear);
         githubScope = savedScopeOf(parsed, SCOPE_FIELD.github);
-        catalog = parseSavedCatalog(Reflect.get(parsed, 'catalog'));
+        catalog = parseSavedCatalog(
+          Reflect.get(parsed, 'catalog'),
+          linearSource.isKeyPrefix,
+        );
+        for (const [id, value] of savedRecordOf(parsed, ISSUE_SCOPES_FIELD)) {
+          if (typeof value !== 'string') continue;
+          if (id !== LINEAR && sourceOf(id)) issueScopes.set(id, value);
+          else if (isForeign(id)) foreignScopes.set(id, value);
+        }
+        for (const [key, value] of savedRecordOf(
+          parsed,
+          ISSUE_CATALOGS_FIELD,
+        ).slice(0, ISSUE_CATALOGS_MAX)) {
+          const provider = catalogProviderOf(key);
+          const source = sourceOf(provider);
+          if (!source && isForeign(provider)) {
+            const savedCatalog = parseSavedCatalog(value, isForeignKeyPrefix);
+            if (savedCatalog && isRetained(savedCatalog)) {
+              foreignCatalogs.set(key, savedCatalog);
+            }
+            continue;
+          }
+          if (!source || source.id === LINEAR) continue;
+          const savedCatalog = parseSavedCatalog(value, source.isKeyPrefix);
+          if (savedCatalog) issueCatalogs.set(key, savedCatalog);
+        }
         const savedOrigins: unknown = Reflect.get(parsed, 'origins');
         if (Array.isArray(savedOrigins)) {
           for (const value of savedOrigins.slice(0, limits.maxEntries)) {
@@ -766,9 +1060,21 @@ export function createLinearPreviewStore(
         if (Array.isArray(list)) {
           let dropped = false;
           for (const value of list) {
-            const entry = parseCachedEntry(value);
+            const other = parseForeignEntry(value, isForeign);
+            if (other) {
+              if (
+                map.size + foreignEntries.length < limits.maxEntries &&
+                deps.now() - other.checkedAt <= limits.retentionMs
+              ) {
+                foreignEntries.push(other);
+              } else {
+                dropped = true;
+              }
+              continue;
+            }
+            const entry = parseCachedEntry(value, sourceOf);
             if (
-              map.size < limits.maxEntries &&
+              map.size + foreignEntries.length < limits.maxEntries &&
               entry &&
               deps.now() - entry.checkedAt <= limits.retentionMs
             ) {
@@ -777,18 +1083,36 @@ export function createLinearPreviewStore(
               dropped = true;
             }
           }
-          // Rewrite the mirror so expired details do not outlive retention.
           if (dropped) schedulePersist();
         }
       }
-    } catch {
-      // Corrupt or unreadable storage: continue from memory.
-    }
+    } catch {}
     linearState.savedScope = scope;
     githubState.savedScope = githubScope;
-    carriedCatalog = catalog;
+    linearMachine.carried = catalog;
+    carriedIssueCatalogs = issueCatalogs;
+    foreign = {
+      entries: foreignEntries,
+      scopes: foreignScopes,
+      catalogs: foreignCatalogs,
+    };
+    for (const issue of issuePartitions.values()) {
+      if (issue === linear) continue;
+      issue.state.savedScope = issueScopes.get(issue.source.id) ?? null;
+      for (const machine of issue.machines.values()) {
+        machine.carried = issueCatalogs.get(machine.key) ?? null;
+      }
+    }
     origins.forEach(rememberOrigin);
-    return { scope, githubScope, entries: map, catalog, origins };
+    return {
+      scope,
+      githubScope,
+      issueScopes,
+      entries: map,
+      catalog,
+      issueCatalogs,
+      origins,
+    };
   };
 
   const cacheEntries = (): Map<string, CachedEntry> => {
@@ -796,44 +1120,117 @@ export function createLinearPreviewStore(
     return entries;
   };
 
+  const scopeOf = (partition: PartitionState): string | null =>
+    partition.scope === undefined ? partition.savedScope : partition.scope;
+
+  const savedIssueCatalogs = (
+    fits: (json: string) => boolean,
+  ): string | null => {
+    const kept = new Map(
+      Array.from(foreign.catalogs).filter(([, catalog]) => isRetained(catalog)),
+    );
+    for (const issue of issuePartitions.values()) {
+      if (issue === linear) continue;
+      const scope = scopeOf(issue.state);
+      if (scope === null) continue;
+      const own = new Map<string, SavedCatalog>();
+      for (const [key, catalog] of carriedIssueCatalogs) {
+        if (
+          catalogProviderOf(key) === issue.source.id &&
+          !issue.machines.has(key)
+        ) {
+          own.set(key, catalog);
+        }
+      }
+      for (const machine of issue.machines.values()) {
+        const catalog =
+          issue.state.scope === undefined ? machine.carried : machine.saved;
+        if (catalog) own.set(machine.key, catalog);
+      }
+      own.forEach((catalog, key) => {
+        if (catalog.scope === scope) kept.set(key, catalog);
+      });
+    }
+    const parts: string[] = [];
+    for (const [key, catalog] of Array.from(kept)
+      .sort((left, right) => right[1].checkedAt - left[1].checkedAt)
+      .slice(0, ISSUE_CATALOGS_MAX)) {
+      const part = `${JSON.stringify(key)}:${JSON.stringify(catalog)}`;
+      if (fits(part)) parts.push(part);
+    }
+    return parts.length > 0 ? `{${parts.join(',')}}` : null;
+  };
+
   const flush = (): void => {
     writeTimer = null;
     if (touchTimer !== null) clearTimeout(touchTimer);
     touchTimer = null;
-    const scopeOf = (partition: PartitionState): string | null =>
-      partition.scope === undefined ? partition.savedScope : partition.scope;
+    const cached = cacheEntries();
     let head = '';
-    for (const partition of [linearState, githubState]) {
-      const scope = scopeOf(partition);
-      if (scope !== null) {
-        head += `"${SCOPE_FIELD[partition.provider]}":${JSON.stringify(scope)},`;
-      }
+    const linearScope = scopeOf(linearState);
+    if (linearScope !== null) {
+      head += `"${SCOPE_FIELD.linear}":${JSON.stringify(linearScope)},`;
+    }
+    const githubScope = scopeOf(githubState);
+    if (githubScope !== null) {
+      head += `"${SCOPE_FIELD.github}":${JSON.stringify(githubScope)},`;
+    }
+    const issueScopes: Record<string, string> = Object.fromEntries(
+      foreign.scopes,
+    );
+    for (const issue of issuePartitions.values()) {
+      const scope = issue === linear ? null : scopeOf(issue.state);
+      if (scope !== null) issueScopes[issue.source.id] = scope;
+    }
+    if (Object.keys(issueScopes).length > 0) {
+      head += `"${ISSUE_SCOPES_FIELD}":${JSON.stringify(issueScopes)},`;
     }
     const catalog =
-      linearState.scope === undefined ? carriedCatalog : savedCatalog;
+      linearState.scope === undefined
+        ? linearMachine.carried
+        : linearMachine.saved;
+    let catalogChars = 0;
+    const fitsCatalog = (json: string): boolean => {
+      if (catalogChars + json.length > limits.maxCatalogChars) return false;
+      catalogChars += json.length;
+      return true;
+    };
+    const linearCatalog =
+      catalog && catalog.scope === linearScope ? JSON.stringify(catalog) : null;
     let tail =
-      catalog && catalog.scope === scopeOf(linearState)
-        ? `,"catalog":${JSON.stringify(catalog)}`
+      linearCatalog !== null && fitsCatalog(linearCatalog)
+        ? `,"catalog":${linearCatalog}`
         : '';
     const origins = Array.from(originCache.values()).filter(
       (entry) => deps.now() - entry.checkedAt <= limits.retentionMs,
     );
     if (origins.length > 0) tail += `,"origins":${JSON.stringify(origins)}`;
-    // Most recently shown first, so the least recently shown fall off.
-    const ordered = Array.from(cacheEntries().values()).sort(
-      (left, right) => right.usedAt - left.usedAt,
-    );
+    const issueCatalogs = savedIssueCatalogs(fitsCatalog);
+    if (issueCatalogs !== null) {
+      tail += `,"${ISSUE_CATALOGS_FIELD}":${issueCatalogs}`;
+    }
+    const ordered = [
+      ...Array.from(cached.values(), (entry) => ({
+        usedAt: entry.usedAt,
+        json: (): string => JSON.stringify(entry),
+      })),
+      ...foreign.entries
+        .filter((entry) => deps.now() - entry.checkedAt <= limits.retentionMs)
+        .map((entry) => ({
+          usedAt: entry.usedAt,
+          json: (): string => entry.json,
+        })),
+    ].sort((left, right) => right.usedAt - left.usedAt);
     const parts: string[] = [];
     let size = head.length + tail.length + '{"entries":[]}'.length;
     for (const entry of ordered.slice(0, limits.maxEntries)) {
-      const part = JSON.stringify(entry);
+      const part = entry.json();
       if (size + part.length + 1 > limits.maxSerializedChars) break;
       parts.push(part);
       size += part.length + 1;
     }
     try {
       const storage = deps.storage();
-      // Nothing to save: don't recreate a record a reset just removed.
       if (
         head === '' &&
         tail === '' &&
@@ -846,9 +1243,7 @@ export function createLinearPreviewStore(
         REFERENCE_PREVIEW_STORAGE_KEY,
         `{${head}"entries":[${parts.join(',')}]${tail}}`,
       );
-    } catch {
-      // Quota or access failure: memory remains the source of truth.
-    }
+    } catch {}
   };
 
   const schedulePersist = (): void => {
@@ -867,23 +1262,6 @@ export function createLinearPreviewStore(
 
   const store: ClientStore<LinearPreviewStoreState> =
     create<LinearPreviewStoreState>((set, get) => {
-      const linear: Partition<LinearIssuePreviewRequest, LinearIssuePreview> = {
-        state: linearState,
-        inflight: new Map(),
-        keyOf: linearPreviewKey,
-        readScope: () => client.query('referencePreview.linearScope', {}),
-        read: (request) =>
-          client.query('referencePreview.linearIssue', request),
-        entryOf: (fields, preview) => ({
-          ...fields,
-          provider: 'linear',
-          preview,
-        }),
-        previewOf: (entry) =>
-          entry.provider === 'linear' ? entry.preview : null,
-        viewsOf: (state) => state.views,
-        withViews: (views) => ({ views }),
-      };
       const github: Partition<GitHubPreviewTarget, GitHubPreview> = {
         state: githubState,
         inflight: new Map(),
@@ -892,18 +1270,14 @@ export function createLinearPreviewStore(
         read: (target) => client.query('referencePreview.github', target),
         entryOf: (fields, preview) => ({
           ...fields,
-          provider: 'github',
+          provider: GITHUB,
           preview,
         }),
-        previewOf: (entry) =>
-          entry.provider === 'github' ? entry.preview : null,
+        previewOf: (entry) => (isGitHubEntry(entry) ? entry.preview : null),
         viewsOf: (state) => state.githubViews,
         withViews: (views) => ({ githubViews: views }),
       };
 
-      // Ready views mirror cache entries and leave when their entry is
-      // evicted. Views without a title are bounded on their own, dropping
-      // the oldest off-screen ones first; re-inserting moves a key last.
       const setView = <T, P>(
         partition: Partition<T, P>,
         key: string,
@@ -916,7 +1290,6 @@ export function createLinearPreviewStore(
           delete views[key];
           views[key] = view;
           if (view.status === 'ready') {
-            // Only a cache reloaded by another window can strand ready views.
             if (Object.keys(views).length > 2 * limits.maxEntries) {
               const map = cacheEntries();
               trim(
@@ -928,7 +1301,7 @@ export function createLinearPreviewStore(
           } else {
             trim(views, (_, current) => current.status !== 'ready');
           }
-          return partition.withViews(views);
+          return partition.withViews(views, state);
         });
 
       const trim = <P>(
@@ -947,37 +1320,77 @@ export function createLinearPreviewStore(
         }
       };
 
-      // One budget for both providers: the least recently shown entry of
-      // either leaves first.
+      const withoutShown = <T, P>(
+        partition: Partition<T, P>,
+        keys: readonly string[],
+        state: LinearPreviewStoreState,
+      ): Partial<LinearPreviewStoreState> | null => {
+        const current = partition.viewsOf(state);
+        const shown = keys.filter((key) => current[key]?.status === 'ready');
+        if (shown.length === 0) return null;
+        const views: Record<string, ReferencePreviewView<P>> = { ...current };
+        for (const key of shown) delete views[key];
+        return partition.withViews(views, state);
+      };
+
       const remember = (entry: CachedEntry): void => {
         const map = cacheEntries();
         map.set(entry.key, entry);
         if (map.size <= limits.maxEntries) return;
         const evicted = Array.from(map.values())
           .sort((left, right) => left.usedAt - right.usedAt)
-          .slice(0, map.size - limits.maxEntries)
-          .map((stale) => stale.key);
-        for (const key of evicted) map.delete(key);
-        const { views, githubViews } = get();
-        const shown = evicted.filter(
-          (key) =>
-            views[key]?.status === 'ready' ||
-            githubViews[key]?.status === 'ready',
-        );
-        if (shown.length === 0) return;
+          .slice(0, map.size - limits.maxEntries);
+        for (const stale of evicted) map.delete(stale.key);
+        const keysOf = (provider: string): string[] =>
+          evicted
+            .filter((stale) => stale.provider === provider)
+            .map((stale) => stale.key);
+        const before = get();
+        const affected =
+          withoutShown(github, keysOf(GITHUB), before) !== null ||
+          Array.from(issuePartitions.values()).some(
+            (issue) =>
+              withoutShown(issue, keysOf(issue.source.id), before) !== null,
+          );
+        if (!affected) return;
         set((state) => {
-          const nextViews: Record<string, LinearPreviewView> = {
-            ...state.views,
+          let next = state;
+          let patch: Partial<LinearPreviewStoreState> = {};
+          const apply = (
+            change: Partial<LinearPreviewStoreState> | null,
+          ): void => {
+            if (change === null) return;
+            patch = { ...patch, ...change };
+            next = { ...next, ...change };
           };
-          const nextGitHub: Record<string, GitHubPreviewView> = {
-            ...state.githubViews,
-          };
-          for (const key of shown) {
-            delete nextViews[key];
-            delete nextGitHub[key];
-          }
-          return { views: nextViews, githubViews: nextGitHub };
+          apply(withoutShown(github, keysOf(GITHUB), next));
+          issuePartitions.forEach((issue) =>
+            apply(withoutShown(issue, keysOf(issue.source.id), next)),
+          );
+          return patch;
         });
+      };
+
+      const clearMachineTimers = (machine: CatalogMachine): void => {
+        if (machine.timer !== null) clearTimeout(machine.timer);
+        machine.timer = null;
+        if (machine.retentionTimer !== null) {
+          clearTimeout(machine.retentionTimer);
+        }
+        machine.retentionTimer = null;
+        if (machine.deadline !== null) clearTimeout(machine.deadline);
+        machine.deadline = null;
+      };
+
+      const resetMachine = (machine: CatalogMachine): void => {
+        machine.saved = null;
+        machine.carried = null;
+        machine.checkedAt = 0;
+        machine.expiresAt = 0;
+        machine.retryAt = 0;
+        machine.pending = false;
+        machine.open = null;
+        clearMachineTimers(machine);
       };
 
       const resetPartition = (partition: PartitionState): void => {
@@ -1001,8 +1414,6 @@ export function createLinearPreviewStore(
           const index = pending.indexOf(key);
           if (index >= 0) pending.splice(index, 1);
         }
-        // Includes reads whose reference was released mid-read: their own
-        // settle is fenced off by the new generation and never frees them.
         for (const [key, owner] of Array.from(passive)) {
           if (owner === partition) passive.delete(key);
         }
@@ -1014,28 +1425,20 @@ export function createLinearPreviewStore(
               dropped = true;
             }
           }
-          // A merge from another window may have re-added them to storage.
           if (dropped) schedulePersist();
         }
-        if (partition === linearState) {
-          for (const key of Array.from(linear.inflight.keys()))
+        const issue = issueOf(partition);
+        if (issue) {
+          for (const key of Array.from(issue.inflight.keys()))
             demanded.delete(key);
-          linear.inflight.clear();
-          savedCatalog = null;
-          carriedCatalog = null;
-          catalogCheckedAt = 0;
-          catalogExpiresAt = 0;
-          catalogRetryAt = 0;
-          catalogPending = false;
-          if (catalogTimer !== null) clearTimeout(catalogTimer);
-          catalogTimer = null;
-          if (retentionTimer !== null) clearTimeout(retentionTimer);
-          retentionTimer = null;
-          set((state) => ({
-            views: {},
-            teamCatalog: IDLE_CATALOG,
-            epoch: state.epoch + 1,
-          }));
+          issue.inflight.clear();
+          issue.machines.forEach(resetMachine);
+          for (const key of Array.from(carriedIssueCatalogs.keys())) {
+            if (catalogProviderOf(key) === partition.provider) {
+              carriedIssueCatalogs.delete(key);
+            }
+          }
+          set((state) => issue.cleared(state));
         } else {
           for (const key of Array.from(github.inflight.keys()))
             demanded.delete(key);
@@ -1046,24 +1449,44 @@ export function createLinearPreviewStore(
             githubEpoch: state.githubEpoch + 1,
           }));
         }
-        // Slots the reset provider held may now admit the other's references.
         pump();
       };
 
+      const forgetForeign = (drop: (provider: string) => boolean): void => {
+        foreign = {
+          entries: foreign.entries.filter((entry) => !drop(entry.provider)),
+          scopes: new Map(
+            Array.from(foreign.scopes).filter(([id]) => !drop(id)),
+          ),
+          catalogs: new Map(
+            Array.from(foreign.catalogs).filter(
+              ([key]) => !drop(catalogProviderOf(key)),
+            ),
+          ),
+        };
+      };
+
       const reset = (provider: ReferencePreviewProvider | undefined): void => {
-        // A full reset reloads whatever another window saved since, and
-        // writes nothing itself.
-        if (provider === undefined) entries = null;
-        if (provider !== 'github') resetPartition(linearState);
-        if (provider !== 'linear') resetPartition(githubState);
+        if (provider === undefined) {
+          entries = null;
+          foreign = NO_FOREIGN_CACHE;
+          issuePartitions.forEach((issue) => resetPartition(issue.state));
+          resetPartition(githubState);
+          return;
+        }
+        if (provider === GITHUB) {
+          resetPartition(githubState);
+          return;
+        }
+        const issue = issuePartitions.get(provider);
+        if (issue) resetPartition(issue.state);
+        else forgetForeign((id) => id === provider);
       };
 
       const adoptScope = (
         partition: PartitionState,
         next: string | null,
       ): void => {
-        // Saved data under a disowned scope is shared by every window, and
-        // other windows may have hydrated it: purge this provider in all.
         const disowned =
           (partition.presumed ||
             (partition.scope !== undefined && partition.scope !== null)) &&
@@ -1083,7 +1506,6 @@ export function createLinearPreviewStore(
             dropped = true;
           }
         }
-        // The purge removed this provider's saved scope; save the new one.
         if (dropped || (disowned && next !== null)) schedulePersist();
       };
 
@@ -1149,7 +1571,7 @@ export function createLinearPreviewStore(
         const blocked = own.negative.get(key);
         if (
           entry &&
-          (deps.now() - entry.checkedAt <= limits.freshMs ||
+          (deps.now() - entry.checkedAt <= own.freshMs ||
             (blocked && blocked.retryAt > deps.now()))
         ) {
           setView(
@@ -1170,7 +1592,6 @@ export function createLinearPreviewStore(
           entry
             ? readyView(entry.preview, entry.checkedAt, refreshing)
             : { status: 'unavailable', reason: 'failed' };
-        // The provider asked us to wait: hover and focus honor that too.
         if (deps.now() < own.pausedUntil) {
           setView(partition, key, stale(false));
           return entry?.preview ?? null;
@@ -1195,8 +1616,7 @@ export function createLinearPreviewStore(
           case 'ok': {
             const now = deps.now();
             const acquiredAt =
-              partition.state.provider === 'github' &&
-              result.fetchedAt !== undefined
+              own.provider === GITHUB && result.fetchedAt !== undefined
                 ? result.fetchedAt
                 : now;
             if (
@@ -1256,13 +1676,11 @@ export function createLinearPreviewStore(
               (result.status === 'rate-limited' ? result.retryAfterMs : null) ??
               limits.negativeMs;
             if (result.status === 'rate-limited') {
-              // A shorter Retry-After that lands later never shortens the pause.
               own.pausedUntil = Math.max(
                 own.pausedUntil,
                 deps.now() + retryAfterMs,
               );
             }
-            // Transient: keep a labeled stale value until retention expires.
             own.negative.set(key, {
               retryAt: deps.now() + retryAfterMs,
               reason: 'failed',
@@ -1283,8 +1701,6 @@ export function createLinearPreviewStore(
           reset(provider);
         } else if (event.key === REFERENCE_PREVIEW_STORAGE_KEY) {
           if (event.newValue === null) {
-            // A provider reset that emptied the record removes it right after
-            // naming the provider; the other provider keeps its data.
             if (providerResetPending) {
               providerResetPending = false;
               return;
@@ -1295,17 +1711,21 @@ export function createLinearPreviewStore(
           const local = entries;
           const saved = readSaved();
           entries = saved.entries;
-          // Never write back an older catalog than another window saved. The
-          // newer one applies on this window's next refresh, not live.
-          if (
-            saved.catalog &&
-            saved.catalog.scope === linearState.scope &&
-            saved.catalog.checkedAt > (savedCatalog?.checkedAt ?? -Infinity)
-          ) {
-            savedCatalog = saved.catalog;
-          }
-          // Keep entries and last-shown stamps this window has not written
-          // yet; the pending flush then persists both windows' results.
+          issuePartitions.forEach((issue) => {
+            issue.machines.forEach((machine) => {
+              const incoming =
+                issue === linear
+                  ? saved.catalog
+                  : (saved.issueCatalogs.get(machine.key) ?? null);
+              if (
+                incoming &&
+                incoming.scope === issue.state.scope &&
+                incoming.checkedAt > (machine.saved?.checkedAt ?? -Infinity)
+              ) {
+                machine.saved = incoming;
+              }
+            });
+          });
           if (local && (writeTimer !== null || touchTimer !== null)) {
             const merged = saved.entries;
             local.forEach((entry, key) => {
@@ -1320,126 +1740,156 @@ export function createLinearPreviewStore(
         }
       };
 
-      // Known keys stay published through refreshes and failures until
-      // retention, measured from the catalog's own read.
-      const retainedKeys = (): ReadonlySet<string> | null =>
-        deps.now() - catalogCheckedAt <= limits.retentionMs
-          ? get().teamCatalog.keys
+      const catalogNow = (
+        issue: IssuePartition,
+        machine: CatalogMachine,
+      ): IssueKeyCatalogState =>
+        issue.catalogOf(get(), machine.key) ?? IDLE_CATALOG;
+
+      const setCatalog = (
+        issue: IssuePartition,
+        machine: CatalogMachine,
+        next: (current: IssueKeyCatalogState) => IssueKeyCatalogState,
+      ): void =>
+        set((state) =>
+          issue.withCatalog(
+            state,
+            machine.key,
+            next(issue.catalogOf(state, machine.key) ?? IDLE_CATALOG),
+          ),
+        );
+
+      const retainedKeys = (
+        issue: IssuePartition,
+        machine: CatalogMachine,
+      ): ReadonlySet<string> | null =>
+        deps.now() - machine.checkedAt <= limits.retentionMs
+          ? catalogNow(issue, machine).keys
           : null;
 
-      // Kept keys end at retention even while a refresh never settles or a
-      // retry waits longer.
-      const dropKeysAt = (deadline: number): void => {
-        if (retentionTimer !== null) clearTimeout(retentionTimer);
-        const timerGeneration = linearState.generation;
-        retentionTimer = setTimeout(
+      const dropKeysAt = (
+        issue: IssuePartition,
+        machine: CatalogMachine,
+        deadline: number,
+      ): void => {
+        if (machine.retentionTimer !== null) {
+          clearTimeout(machine.retentionTimer);
+        }
+        const timerGeneration = issue.state.generation;
+        machine.retentionTimer = setTimeout(
           () => {
-            retentionTimer = null;
-            if (timerGeneration !== linearState.generation) return;
-            set((state) => ({
-              teamCatalog: { ...state.teamCatalog, keys: null },
+            machine.retentionTimer = null;
+            if (timerGeneration !== issue.state.generation) return;
+            setCatalog(issue, machine, (catalog) => ({
+              ...catalog,
+              keys: null,
             }));
           },
           Math.max(0, deadline - deps.now()),
         );
       };
 
-      // One timer per deadline, not polling: when a published catalog
-      // expires or a failure cooldown ends, mounted transcripts see `idle`
-      // and reload on that use.
-      const idleCatalogAt = (deadline: number): void => {
-        if (catalogTimer !== null) clearTimeout(catalogTimer);
-        const timerGeneration = linearState.generation;
-        catalogTimer = setTimeout(
+      const idleCatalogAt = (
+        issue: IssuePartition,
+        machine: CatalogMachine,
+        deadline: number,
+      ): void => {
+        if (machine.timer !== null) clearTimeout(machine.timer);
+        const timerGeneration = issue.state.generation;
+        machine.timer = setTimeout(
           () => {
-            catalogTimer = null;
-            if (timerGeneration !== linearState.generation) return;
-            set((state) => ({
-              teamCatalog: {
-                status: 'idle',
-                keys: retainedKeys(),
-                connected: state.teamCatalog.connected,
-              },
+            machine.timer = null;
+            if (timerGeneration !== issue.state.generation) return;
+            setCatalog(issue, machine, (catalog) => ({
+              status: 'idle',
+              keys: retainedKeys(issue, machine),
+              connected: catalog.connected,
+              settled: catalog.settled,
             }));
           },
           Math.max(0, deadline - deps.now()),
         );
       };
 
-      const applyCatalog = (result: LinearTeamKeysResult | null): void => {
+      const applyCatalog = (
+        issue: IssuePartition,
+        machine: CatalogMachine,
+        result: IssueKeyPrefixesResult | null,
+      ): void => {
+        const own = issue.state;
         const now = deps.now();
         if (result === null) {
-          catalogRetryAt = now + limits.negativeMs;
-          set((state) => ({
-            teamCatalog: {
-              status: 'unavailable',
-              keys: retainedKeys(),
-              connected: state.teamCatalog.connected,
-            },
+          machine.retryAt = now + limits.negativeMs;
+          setCatalog(issue, machine, (catalog) => ({
+            status: 'unavailable',
+            keys: retainedKeys(issue, machine),
+            connected: catalog.connected,
+            settled: true,
           }));
-          idleCatalogAt(catalogRetryAt);
+          idleCatalogAt(issue, machine, machine.retryAt);
+          return;
+        }
+        if (result.status === 'excluded') {
+          machine.retryAt = now + own.freshMs;
+          setCatalog(issue, machine, (catalog) => ({
+            status: 'excluded',
+            keys: null,
+            connected: catalog.connected,
+            settled: true,
+          }));
+          idleCatalogAt(issue, machine, machine.retryAt);
           return;
         }
         if (result.status === 'disconnected') {
-          // Tell other windows, but only on a transition: a window that has
-          // already reset (or never connected) stays quiet, so windows cannot
-          // keep resetting each other.
           if (
-            get().teamCatalog.connected ||
-            (linearState.scope !== undefined && linearState.scope !== null)
+            catalogNow(issue, machine).connected ||
+            (own.scope !== undefined && own.scope !== null)
           ) {
-            invalidateReferencePreviews(deps.storage(), 'linear');
+            invalidateReferencePreviews(deps.storage(), own.provider);
           }
-          adoptScope(linearState, null);
-          // Recheck on the next eligible use after the freshness window, or
-          // sooner when a connection change resets the store.
-          catalogRetryAt = now + limits.freshMs;
-          set({
-            teamCatalog: {
-              status: 'unavailable',
-              keys: null,
-              connected: false,
-            },
-          });
+          adoptScope(own, null);
+          machine.retryAt = now + own.freshMs;
+          setCatalog(issue, machine, () => ({
+            status: 'unavailable',
+            keys: null,
+            connected: false,
+            settled: true,
+          }));
           return;
         }
-        adoptScope(linearState, result.scope);
+        adoptScope(own, result.scope);
         if (result.status === 'ok') {
-          catalogCheckedAt = Math.min(result.fetchedAt, now);
-          catalogExpiresAt = catalogCheckedAt + limits.freshMs;
-          dropKeysAt(catalogCheckedAt + limits.retentionMs);
-          savedCatalog = {
+          machine.checkedAt = Math.min(result.fetchedAt, now);
+          machine.expiresAt = machine.checkedAt + own.freshMs;
+          dropKeysAt(issue, machine, machine.checkedAt + limits.retentionMs);
+          machine.saved = {
             scope: result.scope,
             keys: result.keys,
-            checkedAt: catalogCheckedAt,
+            checkedAt: machine.checkedAt,
           };
           schedulePersist();
-          set({
-            teamCatalog: {
-              status: 'ready',
-              keys: new Set(result.keys),
-              connected: true,
-            },
-          });
-          idleCatalogAt(catalogExpiresAt);
+          setCatalog(issue, machine, () => ({
+            status: 'ready',
+            keys: new Set(result.keys),
+            connected: true,
+            settled: true,
+          }));
+          idleCatalogAt(issue, machine, machine.expiresAt);
           return;
         }
-        catalogRetryAt =
+        machine.retryAt =
           now +
           ((result.status === 'rate-limited' ? result.retryAfterMs : null) ??
             limits.negativeMs);
-        set({
-          teamCatalog: {
-            status: 'unavailable',
-            keys: retainedKeys(),
-            connected: true,
-          },
-        });
-        idleCatalogAt(catalogRetryAt);
+        setCatalog(issue, machine, () => ({
+          status: 'unavailable',
+          keys: retainedKeys(issue, machine),
+          connected: true,
+          settled: true,
+        }));
+        idleCatalogAt(issue, machine, machine.retryAt);
       };
 
-      // The local scope query (no provider call) tells references whether a
-      // credential exists, without waiting for a provider read.
       const ensureConnection = <T, P>(
         partition: Partition<T, P>,
         publish: (connected: boolean) => void,
@@ -1487,17 +1937,11 @@ export function createLinearPreviewStore(
               return;
             own.connectionPending = false;
             if (!identity) {
-              // Saved data stays unconfirmed; check again rather than wait
-              // for the next use.
               if (own.presumed) {
                 retryConnectionAt(deps.now() + limits.negativeMs);
               }
               return;
             }
-            // Presence, plus the check that disowns a scope already shown: a
-            // hydrated scope, or one a read path adopted first. An unknown
-            // scope is left to the read paths, so this cannot reset a read
-            // started in the same tick.
             if (
               own.presumed ||
               (own.scope !== undefined && identity.scope !== own.scope)
@@ -1507,8 +1951,6 @@ export function createLinearPreviewStore(
             own.connectionKnown = true;
             const connected = identity.scope !== null;
             publish(connected);
-            // The host is waiting out a credential the provider rejected:
-            // check again when it says it will retry, in every window.
             const retryAfterMs = connected ? undefined : identity.retryAfterMs;
             if (
               typeof retryAfterMs === 'number' &&
@@ -1516,63 +1958,175 @@ export function createLinearPreviewStore(
               retryAfterMs > 0
             ) {
               retryConnectionAt(
-                deps.now() + Math.min(retryAfterMs, limits.freshMs),
+                deps.now() + Math.min(retryAfterMs, own.freshMs),
               );
             }
-            // A disowned scope reset the partition and fenced off the load
-            // this check started with; start it again for the new scope.
             if (connected && connectionGeneration !== own.generation) {
               onDisowned?.();
             }
           });
       };
 
-      const ensureTeamCatalog = (): void => {
-        if (modeOf(linearState) === 'off') return;
-        ensureConnection(
-          linear,
-          (connected) =>
-            set((state) => ({
-              teamCatalog: { ...state.teamCatalog, connected },
-            })),
-          ensureTeamCatalog,
-        );
-        if (catalogPending) return;
-        const now = deps.now();
-        const { teamCatalog } = get();
-        if (teamCatalog.status === 'ready' && now < catalogExpiresAt) {
-          if (catalogTimer === null) idleCatalogAt(catalogExpiresAt);
-          return;
-        }
-        if (teamCatalog.status === 'unavailable' && now < catalogRetryAt) {
-          if (catalogTimer === null) idleCatalogAt(catalogRetryAt);
-          return;
-        }
-        catalogPending = true;
-        if (catalogTimer !== null) clearTimeout(catalogTimer);
-        catalogTimer = null;
-        const catalogGeneration = linearState.generation;
-        const catalogModeGeneration = linearState.modeGeneration;
-        set({
-          teamCatalog: {
-            status: 'loading',
-            keys: retainedKeys(),
-            connected: teamCatalog.connected,
-          },
-        });
-        void client
-          .query('referencePreview.linearTeams', {})
-          .catch(() => null)
-          .then((result) => {
-            if (
-              catalogGeneration !== linearState.generation ||
-              catalogModeGeneration !== linearState.modeGeneration ||
-              modeOf(linearState) === 'off'
-            )
-              return;
-            catalogPending = false;
-            applyCatalog(result);
+      const publishConnected = (
+        issue: IssuePartition,
+        connected: boolean,
+      ): void =>
+        set((state) => {
+          let next = state;
+          let patch: Partial<LinearPreviewStoreState> = {};
+          issue.machines.forEach((machine) => {
+            const change = issue.withCatalog(next, machine.key, {
+              ...(issue.catalogOf(next, machine.key) ?? IDLE_CATALOG),
+              connected,
+            });
+            patch = { ...patch, ...change };
+            next = { ...next, ...change };
           });
+          return patch;
+        });
+
+      const ensureCatalog = (
+        issue: IssuePartition,
+        machine: CatalogMachine,
+      ): void => {
+        const own = issue.state;
+        if (modeOf(own) === 'off') return;
+        ensureConnection(
+          issue,
+          (connected) => publishConnected(issue, connected),
+          () =>
+            issue.machines.forEach((other) => {
+              if (other.viewers > 0 || !issue.source.perProject) {
+                ensureCatalog(issue, other);
+              }
+            }),
+        );
+        if (machine.pending) return;
+        const now = deps.now();
+        const catalog = catalogNow(issue, machine);
+        if (catalog.status === 'ready' && now < machine.expiresAt) {
+          if (machine.timer === null) {
+            idleCatalogAt(issue, machine, machine.expiresAt);
+          }
+          return;
+        }
+        if (
+          (catalog.status === 'unavailable' || catalog.status === 'excluded') &&
+          now < machine.retryAt
+        ) {
+          if (machine.timer === null) {
+            idleCatalogAt(issue, machine, machine.retryAt);
+          }
+          return;
+        }
+        machine.pending = true;
+        machine.read += 1;
+        const read = machine.read;
+        if (machine.timer !== null) clearTimeout(machine.timer);
+        machine.timer = null;
+        const catalogGeneration = own.generation;
+        const catalogModeGeneration = own.modeGeneration;
+        const current = (): boolean =>
+          catalogGeneration === own.generation &&
+          catalogModeGeneration === own.modeGeneration &&
+          modeOf(own) !== 'off' &&
+          issue.machines.get(machine.key) === machine &&
+          machine.read === read;
+        setCatalog(issue, machine, () => ({
+          status: 'loading',
+          keys: retainedKeys(issue, machine),
+          connected: catalog.connected,
+          settled: catalog.settled,
+        }));
+        if (machine.deadline !== null) clearTimeout(machine.deadline);
+        machine.deadline = setTimeout(() => {
+          machine.deadline = null;
+          if (!current() || !machine.pending) return;
+          machine.pending = false;
+          applyCatalog(issue, machine, null);
+        }, limits.catalogReadMs);
+        void openCatalogRead(issue, machine).then((result) => {
+          if (!current()) return;
+          if (machine.deadline !== null) clearTimeout(machine.deadline);
+          machine.deadline = null;
+          machine.pending = false;
+          applyCatalog(issue, machine, result);
+        });
+      };
+
+      const openCatalogRead = (
+        issue: IssuePartition,
+        machine: CatalogMachine,
+      ): OpenCatalogRead['result'] => {
+        const known = machine.open;
+        if (known && deps.now() - known.startedAt < issue.state.freshMs) {
+          return known.result;
+        }
+        const open: OpenCatalogRead = {
+          startedAt: deps.now(),
+          result: issue.source
+            .listKeyPrefixes(machine.projectId)
+            .catch(() => null)
+            .finally(() => {
+              if (machine.open === open) machine.open = null;
+            }),
+        };
+        machine.open = open;
+        return open.result;
+      };
+
+      const restoredCatalog = (
+        issue: IssuePartition,
+        machine: CatalogMachine,
+      ): IssueKeyCatalogState => {
+        const scope = issue.state.scope;
+        if (scope === undefined || scope === null) return IDLE_CATALOG;
+        const catalog = machine.carried;
+        const now = deps.now();
+        if (!catalog || catalog.scope !== scope || !isRetained(catalog)) {
+          return { ...IDLE_CATALOG, connected: true };
+        }
+        machine.saved = catalog;
+        machine.checkedAt = Math.min(catalog.checkedAt, now);
+        machine.expiresAt = machine.checkedAt + issue.state.freshMs;
+        const fresh = now < machine.expiresAt;
+        dropKeysAt(issue, machine, machine.checkedAt + limits.retentionMs);
+        if (fresh) idleCatalogAt(issue, machine, machine.expiresAt);
+        return {
+          status: fresh ? 'ready' : 'idle',
+          keys: new Set(catalog.keys),
+          connected: true,
+          settled: true,
+        };
+      };
+
+      const machineFor = (
+        issue: IssuePartition,
+        projectId: string | null,
+      ): CatalogMachine => {
+        const project = issue.source.perProject ? projectId : null;
+        const key = issueCatalogKey(issue.source.id, project);
+        const known = issue.machines.get(key);
+        if (known) {
+          if (issue.source.perProject) {
+            issue.machines.delete(key);
+            issue.machines.set(key, known);
+          }
+          return known;
+        }
+        const machine = newCatalogMachine(key, project);
+        machine.carried = carriedIssueCatalogs.get(key) ?? null;
+        issue.machines.set(key, machine);
+        while (issue.machines.size > PROJECT_CATALOGS_MAX) {
+          const oldest = issue.machines.values().next().value;
+          if (oldest === undefined) break;
+          resetMachine(oldest);
+          issue.machines.delete(oldest.key);
+          set((state) => issue.withCatalog(state, oldest.key, undefined));
+        }
+        const restored = restoredCatalog(issue, machine);
+        set((state) => issue.withCatalog(state, key, restored));
+        return machine;
       };
 
       const ensureGitHubConnection = (): void =>
@@ -1683,13 +2237,11 @@ export function createLinearPreviewStore(
           });
       };
 
-      // When a reference next needs a read: after its fresh window (as
-      // `run` serves it) or its negative-cache wait, whichever ends later.
       const readDueAt = (key: string, entry: VisibleEntry): number => {
         const view = entry.view();
         const freshUntil =
           view?.status === 'ready' && !view.refreshing
-            ? view.checkedAt + limits.freshMs + 1
+            ? view.checkedAt + entry.partition.freshMs + 1
             : 0;
         return Math.max(
           freshUntil,
@@ -1700,9 +2252,6 @@ export function createLinearPreviewStore(
       const isSettled = (key: string, entry: VisibleEntry): boolean =>
         readDueAt(key, entry) > deps.now();
 
-      // One timer per visible reference, not polling: re-admit it once its
-      // title goes stale, its failure cooldown ends, or a provider pause
-      // lifts. A disconnected reference waits for the reset on reconnect.
       const scheduleRecheck = (key: string): void => {
         const entry = visible.get(key);
         if (!entry || modeOf(entry.partition) !== 'replace') return;
@@ -1716,7 +2265,6 @@ export function createLinearPreviewStore(
         entry.recheck = setTimeout(() => {
           entry.recheck = null;
           if (modeOf(entry.partition) !== 'replace') return;
-          // Due again: refill may admit it if the pending set is full now.
           entry.attempted = false;
           if (admit(key)) pump();
         }, delay);
@@ -1732,8 +2280,6 @@ export function createLinearPreviewStore(
         }, at - deps.now());
       };
 
-      // A paused provider's references wait in place; the other provider's
-      // references still run.
       const pump = (): void => {
         const now = deps.now();
         let pausedUntil = Infinity;
@@ -1771,8 +2317,6 @@ export function createLinearPreviewStore(
         if (pausedUntil !== Infinity) resumeQueueAt(pausedUntil);
       };
 
-      // Admit a visible reference whose debounce elapsed, if it still needs
-      // a read and the pending set has room.
       const admit = (key: string): boolean => {
         const entry = visible.get(key);
         if (
@@ -1798,13 +2342,10 @@ export function createLinearPreviewStore(
         return true;
       };
 
-      // Each provider has its own pending limit, so references a paused
-      // provider keeps waiting never block the other provider's.
       const pendingFor = (partition: PartitionState): number =>
         pending.filter((key) => visible.get(key)?.partition === partition)
           .length;
 
-      // As slots clear, admit references that are still on screen.
       const refill = (): void => {
         for (const key of Array.from(visible.keys())) admit(key);
         pump();
@@ -1887,11 +2428,10 @@ export function createLinearPreviewStore(
         return promise;
       };
 
-      const onModeChange = (
-        provider: ReferencePreviewProvider,
+      const applyModeChange = (
+        partition: PartitionState,
         mode: ReferenceEnrichmentMode,
       ): void => {
-        const partition = provider === 'linear' ? linearState : githubState;
         if (mode !== 'replace') {
           for (const [key, entry] of Array.from(visible)) {
             if (entry.partition !== partition) continue;
@@ -1900,8 +2440,6 @@ export function createLinearPreviewStore(
             const index = pending.indexOf(key);
             if (index >= 0) pending.splice(index, 1);
           }
-          // In-flight requests still occupy the shared budget until their
-          // own finalizer settles, even if this provider is now Off.
           if (resumeTimer !== null) clearTimeout(resumeTimer);
           resumeTimer = null;
           resumeAt = 0;
@@ -1913,13 +2451,19 @@ export function createLinearPreviewStore(
         if (partition.confirmTimer !== null)
           clearTimeout(partition.confirmTimer);
         partition.confirmTimer = null;
-        if (provider === 'linear') {
-          for (const key of Array.from(linear.inflight.keys()))
+        const issue = issueOf(partition);
+        if (issue) {
+          for (const key of Array.from(issue.inflight.keys()))
             demanded.delete(key);
-          linear.inflight.clear();
-          catalogPending = false;
-          if (catalogTimer !== null) clearTimeout(catalogTimer);
-          catalogTimer = null;
+          issue.inflight.clear();
+          issue.machines.forEach((machine) => {
+            machine.pending = false;
+            machine.open = null;
+            if (machine.timer !== null) clearTimeout(machine.timer);
+            machine.timer = null;
+            if (machine.deadline !== null) clearTimeout(machine.deadline);
+            machine.deadline = null;
+          });
         } else {
           for (const key of Array.from(github.inflight.keys()))
             demanded.delete(key);
@@ -1930,58 +2474,64 @@ export function createLinearPreviewStore(
         }
       };
 
-      // First paint: show what the last session saw under each provider's
-      // scope, from storage only. Each provider's first use confirms its
-      // scope with the host. Deliberate (CAN-3978): saved data paints before
-      // that check, which purges every window if the scope changed while no
-      // window was running. Credential changes made while one runs already
-      // purge storage.
+      const partitionStates = (): PartitionState[] => [
+        ...Array.from(issuePartitions.values(), (issue) => issue.state),
+        githubState,
+      ];
+      const appliedModes = new Map<PartitionState, ReferenceEnrichmentMode>(
+        partitionStates().map((partition) => [partition, modeOf(partition)]),
+      );
+      const onModeChange = (): void => {
+        for (const partition of partitionStates()) {
+          const mode = modeOf(partition);
+          if (appliedModes.get(partition) === mode) continue;
+          appliedModes.set(partition, mode);
+          applyModeChange(partition, mode);
+        }
+      };
+
       const saved = readSaved();
       entries = saved.entries;
       scheduleOriginRetention();
       const initialViews: Record<string, LinearPreviewView> = {};
       const initialGitHubViews: Record<string, GitHubPreviewView> = {};
+      const initialIssueViews: Record<
+        string,
+        Record<string, IssuePreviewStoreView>
+      > = {};
+      const initialIssueCatalogs: Record<string, IssueKeyCatalogState> = {};
       let initialCatalog = IDLE_CATALOG;
-      if (saved.scope !== null) {
-        const savedScope = saved.scope;
-        linearState.scope = savedScope;
-        linearState.presumed = true;
+      issuePartitions.forEach((issue) => {
+        const id = issue.source.id;
+        const savedScope =
+          issue === linear ? saved.scope : (saved.issueScopes.get(id) ?? null);
+        if (savedScope === null) return;
+        issue.state.scope = savedScope;
+        issue.state.presumed = true;
+        const views: Record<string, IssuePreviewStoreView> =
+          issue === linear ? initialViews : {};
         saved.entries.forEach((entry, key) => {
-          if (entry.provider === 'linear' && entry.scope === savedScope) {
-            initialViews[key] = readyView(
-              entry.preview,
-              entry.checkedAt,
-              false,
-            );
+          if (
+            !isGitHubEntry(entry) &&
+            entry.provider === id &&
+            entry.scope === savedScope
+          ) {
+            views[key] = readyView(entry.preview, entry.checkedAt, false);
           }
         });
-        initialCatalog = { ...IDLE_CATALOG, connected: true };
-        const catalog = saved.catalog;
-        const now = deps.now();
-        if (
-          catalog &&
-          catalog.scope === savedScope &&
-          now - catalog.checkedAt <= limits.retentionMs
-        ) {
-          savedCatalog = catalog;
-          catalogCheckedAt = Math.min(catalog.checkedAt, now);
-          catalogExpiresAt = catalogCheckedAt + limits.freshMs;
-          const fresh = now < catalogExpiresAt;
-          dropKeysAt(catalogCheckedAt + limits.retentionMs);
-          initialCatalog = {
-            status: fresh ? 'ready' : 'idle',
-            keys: new Set(catalog.keys),
-            connected: true,
-          };
-          if (fresh) idleCatalogAt(catalogExpiresAt);
-        }
-      }
+        if (issue !== linear) initialIssueViews[id] = views;
+        issue.machines.forEach((machine) => {
+          const restored = restoredCatalog(issue, machine);
+          if (issue === linear) initialCatalog = restored;
+          else initialIssueCatalogs[machine.key] = restored;
+        });
+      });
       if (saved.githubScope !== null) {
         const savedScope = saved.githubScope;
         githubState.scope = savedScope;
         githubState.presumed = true;
         saved.entries.forEach((entry, key) => {
-          if (entry.provider === 'github' && entry.scope === savedScope) {
+          if (isGitHubEntry(entry) && entry.scope === savedScope) {
             initialGitHubViews[key] = readyView(
               entry.preview,
               entry.checkedAt,
@@ -2005,10 +2555,11 @@ export function createLinearPreviewStore(
         if (writeTimer !== null) clearTimeout(writeTimer);
         if (touchTimer !== null) clearTimeout(touchTimer);
         if (resumeTimer !== null) clearTimeout(resumeTimer);
-        if (catalogTimer !== null) clearTimeout(catalogTimer);
-        if (retentionTimer !== null) clearTimeout(retentionTimer);
         if (originRetentionTimer !== null) clearTimeout(originRetentionTimer);
-        for (const partition of [linearState, githubState]) {
+        issuePartitions.forEach((issue) =>
+          issue.machines.forEach(clearMachineTimers),
+        );
+        for (const partition of partitionStates()) {
           if (partition.confirmTimer !== null) {
             clearTimeout(partition.confirmTimer);
           }
@@ -2016,18 +2567,20 @@ export function createLinearPreviewStore(
         visible.forEach(clearVisibleTimers);
         visible.clear();
         pending.length = 0;
-        linearState.generation += 1;
-        githubState.generation += 1;
+        for (const partition of partitionStates()) partition.generation += 1;
         githubState.modeGeneration += 1;
       };
+
+      const issueFor = (providerId: string): IssuePartition | undefined =>
+        issuePartitions.get(providerId);
 
       return {
         views: initialViews,
         teamCatalog: initialCatalog,
         epoch: 0,
-        load: (request) => loadIn(linear, request),
-        ensureTeamCatalog,
-        watch: (request) => watchIn(linear, request),
+        load: (request) => loadIn(linear, issueRequestOf(request)),
+        ensureTeamCatalog: () => ensureCatalog(linear, linearMachine),
+        watch: (request) => watchIn(linear, issueRequestOf(request)),
         githubViews: initialGitHubViews,
         githubConnected: saved.githubScope !== null,
         githubEpoch: 0,
@@ -2038,13 +2591,68 @@ export function createLinearPreviewStore(
           saved.origins.map((entry) => [entry.key, entry.repository]),
         ),
         ensureGitHubOrigin,
+        issueViews: initialIssueViews,
+        issueCatalogs: initialIssueCatalogs,
+        issueEpochs: {},
+        loadIssue: (providerId, request) => {
+          const issue = issueFor(providerId);
+          return issue ? loadIn(issue, request) : Promise.resolve(null);
+        },
+        watchIssue: (providerId, request) => {
+          const issue = issueFor(providerId);
+          return issue ? watchIn(issue, request) : () => undefined;
+        },
+        ensureIssueCatalog: (providerId, projectId) => {
+          const issue = issueFor(providerId);
+          if (!issue) return () => undefined;
+          const machine = machineFor(issue, projectId);
+          machine.viewers += 1;
+          ensureCatalog(issue, machine);
+          let released = false;
+          return (): void => {
+            if (released) return;
+            released = true;
+            machine.viewers -= 1;
+          };
+        },
       };
     });
   store[CLIENT_STORE_DISPOSE] = (): void => dispose();
   return store;
 }
 
-/** Provider-scoped reference preview cache (Linear and GitHub); one per injected client. */
+export function issuePreviewViewOf(
+  state: LinearPreviewStoreState,
+  providerId: string,
+  request: IssueReferenceRequest,
+): IssuePreviewStoreView | undefined {
+  const key = issuePreviewKey(providerId, request);
+  return providerId === LINEAR
+    ? state.views[key]
+    : state.issueViews[providerId]?.[key];
+}
+
+export function issueKeyCatalogOf(
+  state: LinearPreviewStoreState,
+  providerId: string,
+  catalogKey: string,
+): IssueKeyCatalogState | undefined {
+  return providerId === LINEAR
+    ? state.teamCatalog
+    : state.issueCatalogs[catalogKey];
+}
+
+export function issueEpochOf(
+  state: LinearPreviewStoreState,
+  providerId: string,
+): number {
+  return providerId === LINEAR
+    ? state.epoch
+    : (state.issueEpochs[providerId] ?? 0);
+}
+
 export const useLinearPreviewStore = createClientStore((client) =>
-  createLinearPreviewStore(client),
+  createLinearPreviewStore(client, DEFAULT_DEPS, {
+    issueSources: [jiraPreviewSource(client)],
+  }),
 );

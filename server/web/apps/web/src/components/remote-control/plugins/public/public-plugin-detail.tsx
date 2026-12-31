@@ -27,20 +27,10 @@ export interface PublicPluginDetailBodyProps {
   unshare?: RemoteControlSharedResourceUnshare;
   origin?: string;
   itemId?: string;
-  /**
-   * The signed-in owner's audiences, shown in the catalog detail's Shared
-   * by you slot (CAN-4842). Without a catalog entry the frame lists them.
-   */
   sharedByYou?: RemoteControlSharedByYouResource;
   share: PublicPluginShareSnapshot;
-  /** False on mobile browsers, which have no share handler. */
   showDesktopCta: boolean;
   brand: Pick<WebBrandRuntime, 'internalName' | 'displayName' | 'web'>;
-  /**
-   * The eligible public catalog's current entry for the plugin this share
-   * names, when it maps to one. It only enriches what is displayed: the
-   * Install action below always targets the original share.
-   */
   catalogDetail?: CatalogPluginDetailModel | null;
 }
 
@@ -71,14 +61,6 @@ function ShareAttribution({ username }: { username: string }): JSX.Element {
   );
 }
 
-/**
- * A public plugin reference: what it points at and the way to install it. A
- * plugin share copies nothing.
- *
- * With a catalog entry the main column is the shared plugin detail host
- * (CAN-2989); without one it is the thin reference header. The attribution
- * and the install aside are the same in both.
- */
 export function PublicPluginDetailBody({
   share,
   origin,

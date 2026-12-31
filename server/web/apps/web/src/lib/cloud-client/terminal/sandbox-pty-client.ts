@@ -38,11 +38,10 @@ export interface SandboxPtyClientOptions {
   readonly setTimeout?: typeof globalThis.setTimeout;
   readonly clearTimeout?: typeof globalThis.clearTimeout;
 }
-/** One shell only: retry before open, never reconnect a running shell. */
 export class SandboxPtyClient {
   private readonly readState: () => SandboxPtyClientState;
   readonly connect: () => void;
-  readonly write: (bytes: Uint8Array<ArrayBuffer>) => void;
+  readonly write: (bytes: Uint8Array<ArrayBuffer>) => Promise<void>;
   readonly resize: (dimensions: SandboxPtyDimensions) => void;
   readonly dispose: () => void;
   get state(): SandboxPtyClientState {
@@ -57,8 +56,6 @@ export class SandboxPtyClient {
     const retry = { ...SANDBOX_PTY_DEFAULT_RETRY, ...options.retry };
     let dimensions = options.dimensions;
     let state: SandboxPtyClientState = 'idle';
-    // The socket itself carries the secret URL. Keep it, as well as the
-    // credential, in closures so even serializing this instance stays safe.
     let socket: WebSocket | undefined;
     let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
     let detach = (): void => {};
@@ -73,9 +70,7 @@ export class SandboxPtyClient {
     const closeSocket = (ws: WebSocket | undefined, code?: number): void => {
       try {
         if (ws && ws.readyState < 2) ws.close(code);
-      } catch {
-        /* A socket can already be closing. */
-      }
+      } catch {}
     };
     const finish = (reason: SandboxPtyCloseReason, close = false): void => {
       if (state === 'closed') return;
@@ -161,7 +156,7 @@ export class SandboxPtyClient {
           retry.exitCloseGraceMs,
         );
       };
-      const error = (): void => {}; // The following close event owns retry/finish.
+      const error = (): void => {};
       ws.addEventListener('open', open);
       ws.addEventListener('message', message);
       ws.addEventListener('close', failed);
@@ -183,8 +178,9 @@ export class SandboxPtyClient {
       state = 'connecting';
       begin();
     };
-    this.write = (bytes): void => {
+    this.write = (bytes): Promise<void> => {
       if (state === 'open' && socket?.readyState === 1) socket.send(bytes);
+      return Promise.resolve();
     };
     this.resize = (next): void => {
       dimensions = next;

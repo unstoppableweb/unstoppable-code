@@ -5,19 +5,10 @@ import {
 import { useSyncExternalStore } from 'react';
 import type { WebSidebarSectionsStorage } from './web-sidebar-sections';
 
-/**
- * The signed-in account's nav row order and More split in this browser, as
- * Customize sidebar saves it (desktop keeps the same model in its
- * `sidebarNavLayout` preference). `null` until the account customizes it,
- * which the rail reads as the default layout. Starts at `null`, as the server
- * renders; `restore` applies the stored copy once the page is in the browser.
- */
 export interface WebSidebarNavLayoutStore {
   readonly getLayout: () => SidebarNavLayout | null;
   readonly subscribe: (listener: () => void) => () => void;
-  /** Applies the stored copy (call after hydration). */
   readonly restore: () => void;
-  /** Saves and applies a layout; false when the browser refused the write. */
   readonly save: (layout: SidebarNavLayout) => boolean;
 }
 
@@ -95,7 +86,6 @@ export function createWebSidebarNavLayoutStore(
 const noLayout = (): null => null;
 const noSubscription = (): (() => void) => (): void => {};
 
-/** The account's nav layout; `undefined` for the default. */
 export function useWebSidebarNavLayout(
   store: WebSidebarNavLayoutStore | undefined,
 ): SidebarNavLayout | undefined {

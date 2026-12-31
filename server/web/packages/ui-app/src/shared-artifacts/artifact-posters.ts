@@ -4,35 +4,21 @@ import type {
   SharedArtifactsClient,
 } from '@canopy/app-core';
 
-/**
- * Gallery posters (CAN-8231). Tiles read their artifact's poster through the
- * host client's `readPoster`, at most a few at a time: the poster route
- * shares the content route's per-viewer read slots (4 at once), and a page
- * holds up to 50 tiles. Each image becomes a blob URL kept for the gallery's
- * life, so switching tabs or layouts doesn't read it again; unused URLs past
- * a bound, and every URL when the gallery unmounts, are revoked.
- */
-
 export type ReadArtifactPoster = NonNullable<
   SharedArtifactsClient['readPoster']
 >;
 
-/** Reads in flight at once, under the poster route's 4 per viewer. */
 export const MAX_CONCURRENT_POSTER_READS = 3;
-/** Unused blob URLs kept before the oldest is revoked. */
 export const MAX_UNUSED_POSTER_URLS = 48;
 
 interface PosterEntry {
-  /** Null until loaded, and for good when the read failed. */
   url: string | null;
   readonly loaded: Promise<string | null>;
   refs: number;
 }
 
 export interface ArtifactPosterLease {
-  /** The poster's blob URL, or null when it could not be read. */
   readonly url: Promise<string | null>;
-  /** Ends this tile's use; the URL may be revoked after it. */
   release(): void;
 }
 
@@ -52,10 +38,6 @@ export class ArtifactPosterCache {
       URL.revokeObjectURL(url),
   ) {}
 
-  /**
-   * The poster of `artifactId` whose revision describes it with `sha256`.
-   * The hash keys the cache, so a new revision's poster is read afresh.
-   */
   public acquire(artifactId: string, sha256: string): ArtifactPosterLease {
     this.disposed = false;
     const key = `${artifactId}:${sha256}`;
@@ -63,7 +45,6 @@ export class ArtifactPosterCache {
     if (entry === undefined) {
       entry = this.load(key, artifactId);
     } else {
-      // Most recently used last, so eviction takes the oldest unused.
       this.entries.delete(key);
       this.entries.set(key, entry);
     }
@@ -81,7 +62,6 @@ export class ArtifactPosterCache {
     };
   }
 
-  /** Revokes every URL and abandons reads in flight. */
   public dispose(): void {
     this.disposed = true;
     this.controller.abort();
@@ -99,14 +79,11 @@ export class ArtifactPosterCache {
       loaded: this.slot()
         .then(async (done) => {
           try {
-            // A tile that scrolled away or unmounted while this read waited
-            // released it: give the slot to a tile still showing.
             if (entry.refs === 0) {
               if (this.entries.get(key) === entry) this.entries.delete(key);
               return null;
             }
             const image = await this.read(artifactId, signal);
-            // A gallery that unmounted meanwhile keeps no URL.
             if (this.disposed || this.entries.get(key) !== entry) return null;
             entry.url = this.createUrl(image);
             return entry.url;
@@ -115,7 +92,6 @@ export class ArtifactPosterCache {
           }
         })
         .catch(() => {
-          // A failed read keeps the placeholder; a later mount reads again.
           if (this.entries.get(key) === entry) this.entries.delete(key);
           return null;
         }),
@@ -124,7 +100,6 @@ export class ArtifactPosterCache {
     return entry;
   }
 
-  /** Waits for a free read slot; the returned function frees it. */
   private slot(): Promise<() => void> {
     const take = (): (() => void) => {
       this.active += 1;
@@ -162,10 +137,6 @@ function posterBlobUrl(image: SharedArtifactPosterImage): string {
   );
 }
 
-/**
- * One poster cache for a gallery's client, disposed with the gallery, or
- * null when the host reads no posters (every tile keeps its placeholder).
- */
 export function useArtifactPosters(
   client: SharedArtifactsClient,
 ): ArtifactPosterCache | null {

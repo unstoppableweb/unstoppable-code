@@ -1,27 +1,3 @@
-// ---------------------------------------------------------------------------
-// Web core pull requests (CAN-5707): `core.pullRequest.get`, `list` and
-// `create`, `merge` (CAN-5714), `refresh` (CAN-6115) and `alignBase`
-// (CAN-6093), over the cloud pull
-// request service the chat panel's `/api/cloud/chats/[chatId]/pr/*` routes
-// use (REG-3025). Only what the panel does is served: it never edits a pull
-// request, so `update` is not.
-//
-// Identifiers are minted here and name the caller's own worktree: a
-// `repositoryId` is one repository of a cloud worktree, a `pullRequestId`
-// adds the number. They are structural, not signed: every call re-reads the
-// worktree for its caller (`resolveCloudPullRequestWorktreeTarget`), so an
-// identifier reaches only a worktree its caller owns. A pull request belongs
-// to the worktree when its head is the recorded GitHub repository and the
-// worktree's branch (sampled without waking, else recorded), as the chat
-// panel finds it; any other is `notFound`.
-//
-// GitHub is called with the caller's own user token. Create runs the
-// panel's create (head and base checks, adoption of an open PR, one post at
-// most) with the caller's title and body; it never opens a draft. Merge
-// runs the panel's merge (readiness, GitHub's head guard) with the
-// repository's preferred method, the only one the panel merges with.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import {
@@ -94,53 +70,41 @@ import {
 } from '@/lib/web-core/operations';
 
 export interface WebCorePullRequestDeps {
-  /** Throws `CloudPullRequestError` for a worktree that is not the caller's. */
   readonly resolveTarget: (
     userId: number,
     worktreeId: string,
     repository: string | CloudPullRequestCheckoutSelector,
   ) => Promise<CloudPullRequestTarget>;
-  /** The branch the worktree's pull requests are found by. */
   readonly headBranch: (target: CloudPullRequestTarget) => Promise<string>;
   readonly openGitHub: (userId: number) => Promise<GitHubUserClient>;
   readonly create: (
     target: CloudPullRequestTarget,
     expected: CloudPullRequestCreateExpectation,
   ) => Promise<CloudPullRequestView>;
-  /** The panel's merge; throws `CloudPullRequestError`. */
   readonly merge: (
     target: CloudPullRequestTarget,
     expected: CloudPullRequestMergeExpectation,
   ) => Promise<unknown>;
-  /** The method the panel merges with: the repository's preferred one. */
   readonly mergeMethod: (
     client: GitHubUserClient,
     target: CloudPullRequestTarget,
   ) => Promise<GitHubMergeMethod>;
-  /** The panel's whole-worktree refresh; throws `CloudPullRequestError`. */
   readonly refresh: (
     target: CloudPullRequestTarget,
   ) => Promise<CloudPullRequestView>;
-  /** The panel's one-repository refresh; throws `CloudPullRequestError`. */
   readonly refreshRepository: (
     target: CloudPullRequestTarget,
   ) => Promise<CloudPullRequestView>;
-  /**
-   * The panel's Align base after its fetch (`adoptCloudWorktreeBase`):
-   * throws `CloudPullRequestError`; null when the refresh after it failed.
-   */
   readonly alignBase: (
     target: CloudPullRequestTarget,
     adoption: CloudBaseAdoption,
   ) => Promise<CloudPullRequestView | null>;
-  /** A GitHub or connection failure as the cloud's typed error. */
   readonly gitHubError: (error: unknown) => Promise<CloudPullRequestError>;
   readonly withIdempotency: typeof withIdempotency;
 }
 
 const log = loggerFor('web-core');
 
-// Loaded lazily: the cloud services bring the persistence layer.
 const cloud = () => import('@/lib/cloud/cloud-pull-requests');
 
 const DEFAULT_DEPS: WebCorePullRequestDeps = {
@@ -197,10 +161,6 @@ const ALIGN_BASE =
     'core.pullRequest.alignBase'
   ];
 
-// ---------------------------------------------------------------------------
-// Identifiers
-// ---------------------------------------------------------------------------
-
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const REPOSITORY_ID = new RegExp(`^cloudrepo1\\.(${UUID})\\.(${UUID})$`);
 const PULL_REQUEST_ID = new RegExp(
@@ -240,10 +200,6 @@ function parsePullRequestId(id: string): RepositoryRef & { number: number } {
     throw invalidId();
   return { worktreeId: match[1], repositoryId: match[2], number };
 }
-
-// ---------------------------------------------------------------------------
-// Errors
-// ---------------------------------------------------------------------------
 
 function invalidId(): WebCoreError {
   return refuse('invalid_argument', 'The identifier was not minted here.', {
@@ -286,17 +242,12 @@ function projectionUnavailable(): WebCoreError {
 
 type Family = 'get' | 'list' | 'create' | 'merge' | 'refresh' | 'alignBase';
 
-/**
- * A cloud refusal as the catalog's typed error, carrying the route's code and
- * rate-limit reset so a browser answers as the route's error body (CAN-6093).
- */
 function fromCloud(
   error: CloudPullRequestError,
   family: Family,
   viaConnection = false,
 ): CanopyErrorPayload {
   const payload = fromCloudKind(error, family, viaConnection);
-  // `internal` details stay redacted, as the catalog says.
   if (payload.kind === 'internal') return payload;
   return {
     ...payload,
@@ -340,9 +291,6 @@ function fromCloudKind(
         retry: { kind: 'after_refresh', resource: 'github-credential' },
       };
     case 'github-forbidden':
-      // No push access or no app installation: the catalog's read-only
-      // repository; notFound is not a list or create code, and an app to
-      // install is not a missing pull request.
       return family !== 'get' || viaConnection
         ? {
             kind: 'failed_precondition',
@@ -370,7 +318,6 @@ function fromCloudKind(
         retry: sameRequest,
       };
     case 'cancelled':
-      // Refused before the GitHub write: nothing ran, so the same key retries.
       if (error.cause !== CLOUD_PULL_REQUEST_DEADLINE_PASSED) break;
       return {
         kind: 'deadline_exceeded',
@@ -378,8 +325,6 @@ function fromCloudKind(
         retry: { kind: 'same_idempotency_key' },
       };
     case 'stale-state':
-      // The repository's merge method changed after it was read: as a method
-      // this core does not merge with.
       if (
         family === 'merge' &&
         error.cause === CLOUD_PULL_REQUEST_MERGE_METHOD_CHANGED
@@ -389,9 +334,6 @@ function fromCloudKind(
           message: "The repository's merge method changed; read it again.",
           retry: { kind: 'after_refresh', resource: 'core.pullRequest.get' },
         };
-      // GitHub's head guard refused it, or the pull request moved since it
-      // was read: a moved head, as the panel's merge reads both.
-      // The pull request closed, or its base is no longer the one named.
       if (family === 'alignBase')
         return {
           kind: 'conflict',
@@ -407,8 +349,6 @@ function fromCloudKind(
           retry: { kind: 'after_refresh', resource: 'github-branch' },
         };
       if (family !== 'create') break;
-      // The recorded name now resolves to another repository: no refresh of
-      // the branch clears that, as `get` refuses it.
       if (error.cause === CLOUD_PULL_REQUEST_REPOSITORY_REPLACED)
         return {
           kind: 'failed_precondition',
@@ -464,7 +404,6 @@ function fromCloudKind(
   };
 }
 
-/** Any failure as a typed error; a keyed call retries with its key. */
 async function refusal(
   deps: WebCorePullRequestDeps,
   error: unknown,
@@ -473,8 +412,6 @@ async function refusal(
   if (error instanceof WebCoreError) return error;
   if (error instanceof GitHubApiError && error.kind === 'invalid-response')
     return refuse('internal', 'GitHub returned an unreadable response.');
-  // Only GitHub and connection failures are the cloud's to map; anything
-  // else is a defect the dispatcher answers as internal.
   if (
     !(error instanceof CloudPullRequestError) &&
     !(error instanceof GitHubApiError) &&
@@ -516,10 +453,6 @@ async function guarded<T>(
   }
 }
 
-// ---------------------------------------------------------------------------
-// Projection
-// ---------------------------------------------------------------------------
-
 const RUN_CONCLUSIONS: ReadonlyMap<
   string,
   NonNullable<CorePullRequestCheck['conclusion']>
@@ -551,7 +484,6 @@ function checkRun(run: GitHubCheckRun): CorePullRequestCheck {
     checkId: run.nodeId,
     name: run.name,
     status,
-    // A conclusion GitHub adds later reads as neutral.
     conclusion:
       status === 'completed'
         ? (RUN_CONCLUSIONS.get(run.conclusion ?? '') ?? 'neutral')
@@ -577,7 +509,6 @@ function commitStatus(status: GitHubCommitStatus): CorePullRequestCheck {
         ? 'success'
         : 'failure',
     url: status.targetUrl,
-    // A status is posted in its final state, so its creation is its end.
     completedAt: pending ? null : status.createdAt,
   };
 }
@@ -586,7 +517,6 @@ function unreadable(): WebCoreError {
   return refuse('internal', 'GitHub left out a field the result needs.');
 }
 
-/** Checks GitHub withholds from the credential read as none (catalog). */
 async function unlessWithheld<T>(
   read: Promise<T>,
   none: T,
@@ -596,7 +526,6 @@ async function unlessWithheld<T>(
     return await read;
   } catch (error) {
     if (error instanceof GitHubApiError && error.kind === 'forbidden') {
-      // Catalog-compliant, but it reads as no checks, so leave a trace.
       log.warn('web core pull request checks withheld from the credential', {
         ...context,
       });
@@ -606,7 +535,6 @@ async function unlessWithheld<T>(
   }
 }
 
-/** The full projection of `pull`, a single-pull-request read. */
 async function project(
   client: GitHubUserClient,
   target: CloudPullRequestTarget,
@@ -634,8 +562,6 @@ async function project(
       { maxPages: REVIEW_THREAD_PAGES },
     ),
   ]);
-  // shortcut: past 1,000 checks or 1,000 review threads the read fails rather
-  // than answer partial counts; page further if a real pull request hits it.
   if (
     !runs.complete ||
     !statuses.complete ||
@@ -674,12 +600,10 @@ async function project(
     unresolvedReviewThreadCount: reviews.unresolvedThreadCount,
     commentCount: pull.conversationCommentCount,
     updatedAt: pull.updatedAt,
-    // Second precision, as GitHub reports it.
     revision,
   };
 }
 
-/** Whether `pull` is the worktree's: its head is the worktree's branch. */
 function isWorktreePull(
   pull: GitHubPull,
   target: CloudPullRequestTarget,
@@ -691,7 +615,6 @@ function isWorktreePull(
   );
 }
 
-/** The worktree's pull request `number`, read fresh; `notFound` for another. */
 async function worktreePull(
   deps: WebCorePullRequestDeps,
   client: GitHubUserClient,
@@ -714,17 +637,12 @@ function stateOf(pull: GitHubPull): CorePullRequest['state'] {
   return pull.merged ? 'merged' : pull.state;
 }
 
-// ---------------------------------------------------------------------------
-// Operations
-// ---------------------------------------------------------------------------
-
 export async function getWebCorePullRequest(
   session: WebCoreSession,
   params: CorePullRequestGetParams,
   deps: WebCorePullRequestDeps = DEFAULT_DEPS,
 ): Promise<CorePullRequest> {
   const id = parsePullRequestId(params.pullRequestId);
-  // `refresh` false may answer from a cache; this core keeps none.
   return guarded(deps, 'get', async () => {
     const target = await deps.resolveTarget(
       session.user.id,
@@ -785,10 +703,6 @@ export async function listWebCorePullRequests(
       owner: target.repository.owner,
       repo: target.repository.name,
     };
-    // Open and closed ones (merged included) are read apart, so neither
-    // crowds out the other. shortcut: closed and merged come from the
-    // branch's ten most recently created closed pull requests; page GitHub if
-    // a branch has more.
     const reads = await Promise.all(
       (['open', 'closed'] as const)
         .filter((state) =>
@@ -808,7 +722,6 @@ export async function listWebCorePullRequests(
         (pull) =>
           isWorktreePull(pull, target, branch) &&
           states.includes(stateOf(pull)) &&
-          // An unparsable time could neither sort nor mint a cursor.
           !Number.isNaN(Date.parse(pull.updatedAt)),
       )
       .sort(
@@ -816,27 +729,20 @@ export async function listWebCorePullRequests(
           Date.parse(b.updatedAt) - Date.parse(a.updatedAt) ||
           b.number - a.number,
       );
-    // At most a page (10) is projected; the cursor says what is left.
     const remaining =
       after === null
         ? matched
         : matched.filter((pull) => isPast(listPosition(pull), after));
     const selected = remaining.slice(0, Math.min(limit, LIST_PAGE_MAX));
     const last = selected.at(-1);
-    // A few at a time: each projection is itself several GitHub reads.
-    // shortcut: a page costs about five reads per pull request, up to 10,
-    // and one unreadable pull request fails the page; project
-    // lazily if a branch ever carries many open ones.
     const pullRequests: CorePullRequest[] = [];
     for (let at = 0; at < selected.length; at += LIST_CONCURRENCY) {
       const batch = await Promise.all(
         selected.slice(at, at + LIST_CONCURRENCY).map(async (pull) => {
-          // A listed pull request carries no mergeability.
           const fresh = await getPullRequest(client, {
             ...repo,
             number: pull.number,
           });
-          // It may have closed or merged since it was listed.
           return states.includes(stateOf(fresh))
             ? project(client, target, fresh)
             : null;
@@ -854,11 +760,6 @@ export async function listWebCorePullRequests(
   });
 }
 
-// A cursor is the last pull request a page answered (its update time and
-// number), bound to the repository and states. Each page reads GitHub afresh,
-// as the catalog allows: one updated between pages moves ahead of the cursor,
-// so it is not repeated, and if no page had answered it yet it is skipped
-// until the list is read again from the start.
 const LIST_CURSOR = /^cloudprc1\.(\d{1,15})\.(\d{1,10})\.([\w-]{22})$/;
 
 interface ListPosition {
@@ -870,7 +771,6 @@ function listPosition(pull: GitHubPull): ListPosition {
   return { updatedAt: Date.parse(pull.updatedAt), number: pull.number };
 }
 
-/** Whether `position` sorts after `cursor`: older, or as old and lower. */
 function isPast(position: ListPosition, cursor: ListPosition): boolean {
   return (
     position.updatedAt < cursor.updatedAt ||
@@ -878,7 +778,6 @@ function isPast(position: ListPosition, cursor: ListPosition): boolean {
   );
 }
 
-/** Binds a cursor to its params; not a signature, as it grants nothing. */
 function listCursorDigest(
   repositoryId: string,
   states: readonly string[],
@@ -913,9 +812,7 @@ function parseListCursor(
 }
 
 const LIST_CONCURRENCY = 4;
-// Ten pages of 100 review threads, as many as the check runs read.
 const REVIEW_THREAD_PAGES = 10;
-// Smaller than the desktop host's 25: each item is about five GitHub reads.
 const LIST_PAGE_MAX = 10;
 const FULL_SHA = /^[0-9a-f]{40}$/;
 const GITHUB_TITLE_MAX = 256;
@@ -930,19 +827,13 @@ export async function createWebCorePullRequest(
     throw integrationUnavailable();
   const ref = parseRepositoryId(params.repositoryId);
   const { title, body = '' } = params;
-  // The panel's create_auto generates the title and body together, so a body
-  // alone has nothing to be generated around.
   if (title === undefined && params.body !== undefined)
     throw refuse(
       'capability_unavailable',
       'This core generates the title and body together: give a title, or neither.',
     );
-  // GitHub refuses a blank title with a 422 the panel's create reads as no changes.
   if (title?.trim() === '')
     throw refuse('invalid_argument', 'Name the pull request.');
-  // GitHub's own limits, below the catalog's; past them its 422 would read
-  // as a refused base. UTF-16 units over-count astral characters, which errs
-  // on refusing early rather than reaching that 422.
   if ((title?.length ?? 0) > GITHUB_TITLE_MAX || body.length > GITHUB_BODY_MAX)
     throw refuse(
       'invalid_argument',
@@ -953,21 +844,16 @@ export async function createWebCorePullRequest(
       code: 'core.pullRequest.create.invalidBranch',
     });
   const expectedHeadSha = params.expectedHeadSha.toLowerCase();
-  // shortcut: the panel's create compares whole commits, so a prefix is
-  // refused; resolve it against GitHub's head if a caller needs one.
   if (!FULL_SHA.test(expectedHeadSha))
     throw refuse('capability_unavailable', 'Name the full head commit.');
-  // The panel never opens a draft; this core adds no capability it lacks.
   if (params.draft)
     throw refuse('capability_unavailable', 'This core opens no drafts.');
-  // The owner gate runs on every call, a same-key replay included.
   const target = await guarded(deps, 'create', async () => {
     const resolved = await deps.resolveTarget(
       session.user.id,
       ref.worktreeId,
       ref.repositoryId,
     );
-    // The panel opens pull requests into the worktree's tracked base only.
     if (params.baseBranch !== resolved.repository.baseBranch)
       throw refuse(
         'failed_precondition',
@@ -983,19 +869,13 @@ export async function createWebCorePullRequest(
     session,
     { name: 'core.pullRequest.create', result: CREATE.result },
     params._meta.idempotencyKey,
-    // Digested as used, so a retry differing only in the SHA's case replays.
     { ...params, expectedHeadSha },
     async () => {
       const view = await guarded(deps, 'create', async () => {
-        // Checked here and again by the panel's create just before its post:
-        // the resolve and its reads ahead of it can outlast the deadline.
         const { deadlineAt } = params._meta;
         if (deadlineAt !== undefined && Date.parse(deadlineAt) <= Date.now())
           throw deadlinePassed();
         try {
-          // An open pull request for the head is adopted as it is: the
-          // caller's title and body are posted only for a new one. Without
-          // a title the panel's create generates both, as its create_auto.
           return await deps.create(target, {
             expectedBaseBranch: params.baseBranch,
             expectedHeadBranch: params.headBranch,
@@ -1011,9 +891,6 @@ export async function createWebCorePullRequest(
             error.code === 'cancelled'
           )
             throw deadlinePassed();
-          // The panel's create answers a foreign head branch as a moved
-          // head. It reads the same non-waking sample (else the recorded
-          // branch), so this re-sample agrees with what it compared.
           if (
             error instanceof CloudPullRequestError &&
             error.code === 'stale-state' &&
@@ -1037,9 +914,6 @@ export async function createWebCorePullRequest(
           repo: target.repository.name,
           number,
         });
-        // The refresh re-samples the branch, and a list GitHub had not yet
-        // updated can name an older, closed one: answer only the open pull
-        // request from the caller's head.
         if (
           stateOf(pull) !== 'open' ||
           !isWorktreePull(pull, target, params.headBranch)
@@ -1047,7 +921,6 @@ export async function createWebCorePullRequest(
           throw projectionUnavailable();
         return await project(client, target, pull);
       } catch (error) {
-        // A typed refusal (a partial read) would answer the same on retry.
         if (error instanceof WebCoreError) throw error;
         log.warn('web core pull request projection failed after create', {
           error: error instanceof Error ? error.message : String(error),
@@ -1065,10 +938,8 @@ export async function mergeWebCorePullRequest(
 ): Promise<CorePullRequest> {
   const id = parsePullRequestId(params.pullRequestId);
   const expectedHeadSha = params.expectedHeadSha.toLowerCase();
-  // shortcut: as create, a prefix is refused; resolve it if a caller needs one.
   if (!FULL_SHA.test(expectedHeadSha))
     throw refuse('capability_unavailable', 'Name the full head commit.');
-  // The owner gate runs on every call, a same-key replay included.
   const target = await guarded(deps, 'merge', () =>
     deps.resolveTarget(session.user.id, id.worktreeId, id.repositoryId),
   );
@@ -1093,8 +964,6 @@ export async function mergeWebCorePullRequest(
               retry: { kind: 'after_refresh', resource: 'github-branch' },
             },
           );
-        // Merged at that head, as after a lost answer: the panel's merge
-        // counts it as done, though merging moved the revision.
         if (!pull.merged) {
           if (Date.parse(pull.updatedAt) !== params.expectedRevision)
             throw refuse(
@@ -1108,8 +977,6 @@ export async function mergeWebCorePullRequest(
                 },
               },
             );
-          // The panel merges with the repository's preferred method only,
-          // which is also what an omitted strategy means.
           if (params.strategy !== undefined && params.strategy !== method)
             throw refuse(
               'capability_unavailable',
@@ -1124,18 +991,14 @@ export async function mergeWebCorePullRequest(
               },
             });
         }
-        // Checked here and again by the panel's merge right before its write:
-        // the store and these reads can outlast the deadline.
         const { deadlineAt } = params._meta;
         if (deadlineAt !== undefined && Date.parse(deadlineAt) <= Date.now())
           throw deadlinePassed();
         await deps.merge(target, {
           expectedPrNumber: pull.number,
-          // The panel's merge refuses pins the pull request no longer has.
           expectedBaseBranch: params.expectedBaseBranch ?? pull.baseRef,
           expectedHeadBranch: params.expectedHeadBranch ?? pull.headRef,
           expectedHeadSha,
-          // Exactly the method checked above, never another one GitHub prefers by then.
           method: params.strategy ?? method,
           ...(deadlineAt === undefined
             ? {}
@@ -1149,8 +1012,6 @@ export async function mergeWebCorePullRequest(
           repo: target.repository.name,
           number: id.number,
         });
-        // A read that started before the merge can still show it open: never
-        // answer (and store under the key) anything but the merged head.
         if (!merged.merged || merged.headSha !== expectedHeadSha)
           throw projectionUnavailable();
         return await project(client, target, merged);
@@ -1165,13 +1026,6 @@ export async function mergeWebCorePullRequest(
   );
 }
 
-/**
- * The panel's refresh (`pr/refresh`): every repository of the worktree, or
- * the one `repoId` names, read with the caller's token and recorded as each
- * repository's last pull request; never waking the sandbox. Each repository
- * answers the pull request found by reference, which `get` reads in full,
- * and the eligibility the panel decided.
- */
 export async function refreshWebCorePullRequests(
   session: WebCoreSession,
   params: CorePullRequestRefreshParams,
@@ -1201,7 +1055,6 @@ export async function refreshWebCorePullRequests(
   });
 }
 
-/** A panel refresh in protocol types, as `core.pullRequest.refresh` answers. */
 function refreshResult(
   target: CloudPullRequestTarget,
   view: CloudPullRequestView,
@@ -1230,7 +1083,6 @@ function refreshResult(
         headBranch: row.headBranch,
         headSha: row.headSha ?? null,
         prHeadSha: row.prHeadSha ?? null,
-        // Absent for a repository whose read was refused.
         dirty: row.dirty === true,
         ahead: row.ahead ?? null,
         behind: row.behind ?? null,
@@ -1259,24 +1111,12 @@ function refreshResult(
   };
 }
 
-/**
- * The panel's Align base (`pr/action` `update_base_branch`) after the
- * caller's `worker.git.fetch`: the open pull request is read again and must
- * still target `baseBranch`, the fetched base must support the committed
- * comparison, then the repository records it and the worktree is refreshed
- * as the route's answer is. The route's check before its own fetch is not
- * repeated here: the fetch is the caller's read, and this check after it
- * decides. Keyed, so a retried click replays the answer.
- */
 export async function alignWebCorePullRequestBase(
   session: WebCoreSession,
   params: WebCoreKeyed<CorePullRequestAlignBaseParams>,
   deps: WebCorePullRequestDeps = DEFAULT_DEPS,
 ): Promise<CorePullRequestAlignBaseResult> {
   const id = parseRepositoryId(params.repositoryId);
-  // The owner gate runs on every call, a same-key replay included. Every
-  // repository is listed so the refresh answers the whole worktree, as the
-  // route's does.
   const target = await guarded(deps, 'alignBase', () =>
     deps.resolveTarget(session.user.id, id.worktreeId, {
       repoId: id.repositoryId,
@@ -1299,14 +1139,7 @@ export async function alignWebCorePullRequestBase(
         }),
       );
       return {
-        refresh:
-          view === null
-            ? null
-            : refreshResult(
-                target,
-                view,
-                2, // The align-base response still promises the revision 2 shape.
-              ),
+        refresh: view === null ? null : refreshResult(target, view, 2),
       };
     },
   );
@@ -1319,7 +1152,6 @@ const REFRESH_REVIEW_DECISIONS = {
   none: 'none',
 } as const;
 
-/** The panel's status of a repository's pull request in the family's terms. */
 function refreshSummary(
   status: RemoteControlPullRequestRepoStatus | null,
   revision: CorePullRequestRefreshParams['revision'],
@@ -1328,9 +1160,7 @@ function refreshSummary(
 > | null {
   if (typeof status?.number !== 'number') return null;
   const { number, url, title, state } = status;
-  // Second precision, as `get` projects it.
   const updated = Date.parse(status.updatedAt ?? '');
-  // The panel's status always carries these with a number.
   if (
     url === undefined ||
     url === null ||
@@ -1351,7 +1181,6 @@ function refreshSummary(
     state: state === 'draft' ? 'open' : state,
     draft: state === 'draft',
     title,
-    // Absent reads as none, as the panel reads it.
     checkStatus: status.checkStatus ?? 'none',
     checks: (status.checkDetails ?? []).map((check) => ({
       name: check.name,
@@ -1373,7 +1202,6 @@ function refreshSummary(
           relatedPullRequests: status.relatedPullRequests,
         }
       : {}),
-    // Revision 2: what the panel shows that the summary leaves out.
     ...(revision === undefined
       ? {}
       : {

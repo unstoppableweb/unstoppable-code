@@ -50,13 +50,6 @@ import {
   requireOrganizationMembership,
 } from './tracked-workspace-service';
 
-/**
- * Catalog mutations for organization projects (CAN-2942, part 2). Every
- * write re-checks live membership and role, runs under SERIALIZABLE, uses
- * compare-and-set on `revision` / `authorizationVersion`, and records a typed
- * `WorkspaceAuditEvent` naming the changed fields only.
- */
-
 function invalid(message: string): TrackedWorkspaceServiceError {
   return new TrackedWorkspaceServiceError(400, message, 'invalid_request');
 }
@@ -74,7 +67,6 @@ function rejectDefaultChatsMutation(purpose: 'PROJECT' | 'DEFAULT_CHATS') {
 export interface ResolvedGrants {
   users: Array<{ userId: number; defaultListed: boolean }>;
   teams: Array<{ teamId: number; defaultListed: boolean }>;
-  /** The organization-wide ("everyone") grant, CAN-3411. */
   organization: boolean;
 }
 
@@ -157,7 +149,6 @@ async function resolveGrantPrincipals(
       if (organization) {
         throw invalid('Duplicate organization principal');
       }
-      // Everyone can add it from the catalog; it never lists by default.
       if (grant.defaultListed) {
         throw invalid('The organization grant cannot be listed by default');
       }
@@ -173,10 +164,6 @@ type WorkspaceAuditEventType = NonNullable<
   Prisma.WorkspaceAuditEventUncheckedCreateInput['eventType']
 >;
 
-/**
- * Closed field vocabulary mirrored by the `workspace_audit_events_changed_fields_check`
- * constraint: audit rows name what changed, never the values.
- */
 type WorkspaceAuditChangedField =
   | 'privateMemory'
   | 'name'
@@ -188,7 +175,6 @@ type WorkspaceAuditChangedField =
   | 'preference'
   | 'instance';
 
-/** Cloud project lifecycle events (CAN-5189) for administrator actions. */
 const LIFECYCLE_EVENT: Record<
   OrgProjectLifecycleAction,
   'archived' | 'restored' | 'deleted'
@@ -208,7 +194,6 @@ export async function writeAudit(
   input: {
     organizationId: number | null;
     trackedWorkspaceId: number;
-    /** Null for a system action (GitHub App seeding). */
     actorUserId: number | null;
     eventType: WorkspaceAuditEventType;
     changedFields: WorkspaceAuditChangedField[];
@@ -219,14 +204,6 @@ export async function writeAudit(
   });
 }
 
-/**
- * Grant writers take the owning organization row before any grant or project
- * row, in the same FOR UPDATE mode as the organization authority writers and
- * the cloud memory disclosure fence. Their later project update and audit
- * insert take it anyway through the personal-organization triggers; taking it
- * first means they never hold a grant row while waiting for it. The global
- * order is documented beside `claimCloudMemoryExposure`.
- */
 async function lockGrantOrganization(
   tx: Prisma.TransactionClient,
   organizationId: number,
@@ -257,17 +234,11 @@ function validateDescription(description: string | null): string | null {
   return trimmed.length === 0 ? null : trimmed;
 }
 
-/**
- * Optional repository verifier (CAN-2945 wires the GitHub installation
- * lookup). Without one, repositories are stored `UNVERIFIED` and the desktop
- * treats them as needing GitHub access before setup.
- */
 export interface RepositoryVerifier {
   (
     organizationId: number,
     providerRepoId: string,
   ): Promise<{
-    /** The provider's canonical id, which replaces the client-supplied one. */
     providerRepoId: string;
     owner: string;
     name: string;
@@ -283,16 +254,8 @@ export interface TrackedWorkspaceMutationOptions {
 
 export interface CreateOrganizationProjectsOptions {
   verifyRepository?: RepositoryVerifier;
-  /**
-   * Give every created definition the organization-wide ("everyone") grant,
-   * in addition to `request.grants` (CAN-3411). A repository that already
-   * has a project keeps its grants. GitHub App seeding (CAN-3412) adds the
-   * same grant through {@link createOrganizationProjectIfAbsent}.
-   */
   grantEveryone?: boolean;
-  /** Explicit identity for a single created project. */
   externalId?: string;
-  /** Settle a tool receipt inside the project transaction. */
   onCommit?: ToolReceiptHook;
 }
 
@@ -306,7 +269,6 @@ async function settleProjectReceipt(
   }
 }
 
-/** Users who currently hold an effective grant on a definition. */
 async function effectiveGrantHolders(
   tx: Prisma.TransactionClient,
   trackedWorkspaceId: number,
@@ -320,8 +282,6 @@ async function effectiveGrantHolders(
       where: { trackedWorkspaceId },
       select: { team: { select: { users: { select: { userId: true } } } } },
     }),
-    // Every current member of the live owning organization, when the
-    // organization-wide grant exists.
     tx.organizationUser.findMany({
       where: {
         organization: {
@@ -359,10 +319,6 @@ async function effectiveGrantHolders(
   return holders;
 }
 
-/**
- * A member who lost their last grant starts from FOLLOW_DEFAULTS on a later
- * re-grant; an old Add or Dismiss must not silently apply.
- */
 async function resetLostPreferences(
   tx: Prisma.TransactionClient,
   trackedWorkspaceId: number,
@@ -380,31 +336,11 @@ async function resetLostPreferences(
 export type EveryoneGrantChange = 'added' | 'removed' | 'unchanged';
 
 export interface SetEveryoneGrantInput {
-  /** Internal id of an organization-owned definition that is not deleted. */
   trackedWorkspaceId: number;
-  /** `true` gives every current member access; `false` returns the project to explicit grants. */
   enabled: boolean;
-  /** Who made the change, for the audit trail; `null` for a system action such as GitHub App seeding. */
   actorUserId: number | null;
 }
 
-/**
- * Add or remove the organization-wide ("everyone") grant on one organization
- * project (CAN-3411). This is the typed entry point for trusted server code,
- * such as the GitHub App seeder (CAN-3412). It takes the internal id and
- * performs no membership or role check, so callers authorize first.
- * Administrators change grants through {@link replaceGrants} (the grants
- * route), which applies the owner/admin check.
- *
- * A change advances `authorizationVersion`, so an administrator's open grant
- * editor gets a conflict instead of overwriting it. It also writes a
- * `GRANTS_REPLACED` audit event. On removal, it resets the listing preference
- * of every member who lost their last grant, as `replaceGrants` does. Setting
- * the current value changes nothing. Personal, missing, and deleted
- * definitions are a 404: a Personal project never gets the grant.
- *
- * Runs in its own SERIALIZABLE write unless the caller passes a transaction.
- */
 export async function setOrganizationProjectEveryoneGrant(
   input: SetEveryoneGrantInput,
   client?: Prisma.TransactionClient,
@@ -467,20 +403,15 @@ export async function setOrganizationProjectEveryoneGrant(
       );
 }
 
-/** A repository to turn into an organization project, already validated. */
 export interface OrganizationProjectRepository {
-  /** GitHub's immutable id, the identity a project is deduplicated on. */
   providerRepoId: string;
   owner: string;
   name: string;
   defaultBranch: string | null;
-  /** Defaults to the repository name. */
   displayName?: string;
-  /** GitHub display metadata (CAN-3489); seeding supplies it, admins do not. */
   metadata?: OrganizationProjectRepositoryMetadata;
 }
 
-/** The columns seeding copies from GitHub onto a project repository (CAN-3489). */
 export interface OrganizationProjectRepositoryMetadata {
   description: string | null;
   visibility: TrackedWorkspaceRepositoryVisibility;
@@ -488,34 +419,24 @@ export interface OrganizationProjectRepositoryMetadata {
 }
 
 export interface CreateOrganizationProjectInput {
-  /** Explicit external identity used by receipt-backed creation. */
   externalId?: string;
   privateMemory?: boolean;
   organizationId: number;
-  /** Stored as the definition's creator; the column is required. */
   createdByUserId: number;
-  /**
-   * Grant and audit attribution; `null` for a system action (GitHub App
-   * seeding), which may only add the everyone grant.
-   */
   actorUserId: number | null;
   repository: OrganizationProjectRepository;
-  /** Whether the organization's GitHub App installation confirmed the repository. */
   verified: boolean;
   grants: ResolvedGrants;
-  /** Add the organization-wide ("everyone") grant (CAN-3411). */
   grantEveryone: boolean;
   source: TrackedWorkspaceSource;
 }
 
-/** No explicit grants: seeded projects start with only the everyone grant. */
 export const NO_EXPLICIT_GRANTS: ResolvedGrants = {
   users: [],
   teams: [],
   organization: false,
 };
 
-/** Member and team grants always name the administrator who gave them. */
 function requireGrantingUser(actorUserId: number | null): number {
   if (actorUserId === null) {
     throw invalid('Member and team grants need an acting administrator');
@@ -523,13 +444,6 @@ function requireGrantingUser(actorUserId: number | null): number {
   return actorUserId;
 }
 
-/**
- * The live (not deleted) organization project for a GitHub repository, if
- * any. This is the uniqueness rule every creation path shares: an archived
- * project still counts, so a repository never gets a second project. A
- * member's private project (CAN-3532) only copies organization repositories
- * and is not the organization's project for them.
- */
 export async function findOrganizationProjectForRepository(
   tx: Prisma.TransactionClient,
   organizationId: number,
@@ -547,11 +461,6 @@ export async function findOrganizationProjectForRepository(
   });
 }
 
-/**
- * Another organization's non-deleted, organization-visible holder of the
- * canonical GitHub repository. Archived definitions still establish ownership;
- * membership in that organization is deliberately irrelevant to history transfer.
- */
 export async function findOtherOrganizationProjectForRepository(
   tx: Prisma.TransactionClient,
   organizationId: number,
@@ -575,18 +484,6 @@ export async function findOtherOrganizationProjectForRepository(
   });
 }
 
-/**
- * Create one single-repository organization project with the organization's
- * default settings, unless the repository already has one. This is the one
- * creation path shared by administrators ({@link createOrganizationProjects})
- * and GitHub App seeding (CAN-3412).
- *
- * It performs no membership, role, or entitlement check: callers authorize
- * first. It must run inside a SERIALIZABLE transaction. There is no unique
- * index on (organization, repository), so SERIALIZABLE is what keeps two
- * concurrent creations of the same repository from both inserting: one of
- * them aborts, and its retry sees the other's project.
- */
 export async function createOrganizationProjectIfAbsent(
   tx: Prisma.TransactionClient,
   input: CreateOrganizationProjectInput,
@@ -740,11 +637,6 @@ export async function createOrganizationProjects(
   ) {
     throw invalid('privateMemory must be a boolean');
   }
-  // Verification talks to GitHub, so it runs BEFORE any serializable write:
-  // a network round trip inside the transaction would race the interactive
-  // transaction timeout, and a verification failure on a later repository
-  // must not leave earlier rows committed. A verifier error therefore fails
-  // the whole request with nothing written.
   const verifications = new Map<string, VerifiedRepository | null>();
   if (options.verifyRepository) {
     for (const repository of request.repositories) {
@@ -775,7 +667,6 @@ export async function createOrganizationProjects(
       });
       continue;
     }
-    // Deduplicate and persist the canonical id the installation reported.
     const providerRepoId = verified?.providerRepoId ?? requestedRepoId;
     try {
       const outcome = await runSerializableWrite(async (tx) => {
@@ -787,8 +678,6 @@ export async function createOrganizationProjects(
         if (isAdministratorRole(membership.role) === false) {
           throw trackedWorkspaceNotFound();
         }
-        // Resolved inside each repository transaction so a member removed
-        // between rows cannot still receive a grant; set-based, two queries.
         const grants = await resolveGrantPrincipals(
           tx,
           membership.organizationId,
@@ -807,8 +696,6 @@ export async function createOrganizationProjects(
             name: verified?.name ?? repository.name,
             defaultBranch:
               verified?.defaultBranch ?? repository.defaultBranch ?? null,
-            // The definition keeps the requested name; only the repository
-            // coordinates take the installation's canonical values.
             displayName: repository.displayName ?? repository.name,
           },
           verified: verified !== null,
@@ -849,8 +736,6 @@ export async function createOrganizationProjects(
       results.push(outcome);
     } catch (error) {
       if (error instanceof ToolReceiptSettledError) throw error;
-      // A receipt-backed call has one result; preserve its typed refusal for
-      // the adapter rather than erasing status in the browser batch envelope.
       if (options.onCommit !== undefined) throw error;
       if (
         error instanceof TrackedWorkspaceServiceError &&
@@ -1155,7 +1040,6 @@ export async function replaceGrants(
         })),
       });
     }
-    // Kept rather than recreated when it stays, so it keeps its origin.
     if (grants.organization && !hadOrganizationGrant) {
       await tx.trackedWorkspaceOrganizationGrant.create({
         data: {
@@ -1233,10 +1117,6 @@ export async function setPreference(
       throw trackedWorkspaceNotFound();
     }
     rejectDefaultChatsMutation(access.workspace.purpose);
-    // A member's preference (ADDED / DISMISSED / FOLLOW_DEFAULTS) is a personal
-    // use decision, not an organization mutation. Use decisions intentionally
-    // create no admin-visible audit events, per:
-    // docs/planning/2026-09-07-organization-workspaces/2026-09-04-organization-workspaces/10-resource-context-and-access.md
     await tx.trackedWorkspacePreference.upsert({
       where: {
         trackedWorkspaceId_userId: {
@@ -1276,9 +1156,6 @@ export async function applyLifecycle(
   let data: Prisma.TrackedWorkspaceUpdateManyMutationInput;
   let expectedState: 'ACTIVE' | 'ARCHIVED' | undefined;
   switch (request.action) {
-    // Every administrator lifecycle action clears the system archive reason
-    // (CAN-3413), so the scheduled refresh never restores a project an
-    // administrator archived or restored themselves.
     case 'archive':
       data = { state: 'ARCHIVED', archivedAt: now, archiveReason: null };
       expectedState = 'ACTIVE';
@@ -1350,10 +1227,6 @@ export async function applyLifecycle(
     });
     if (request.action === 'delete')
       await orphanProjectMemory(tx, access.workspace.id);
-    // Archiving ends the project's shared connections (the proxy refuses an
-    // archived project); one no active project uses any more is offered to
-    // an owner or admin to disconnect (CAN-6253). Only an offer: nothing
-    // else changes here.
     const sharedConnectionsToDisconnect =
       request.action === 'archive' &&
       access.workspace.ownerOrganizationId !== null

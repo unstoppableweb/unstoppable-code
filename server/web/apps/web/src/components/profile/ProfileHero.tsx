@@ -10,23 +10,14 @@ import type { ProfileSubscriptionLineup } from '@canopy/protocol/profile';
 import { Badge } from '@canopy/ui-shared/primitives/Badge';
 
 interface ProfileHeroProps {
-  /** Lifetime tokens processed — the oversized headline figure. */
   tokens: number;
-  /** Lifetime list-price cost; null when cost is hidden. */
   orchestratedUsd: number | null;
-  /** Lifetime estimated savings; null when hidden or no attribution. */
   savingsUsd: number | null;
   impactScore: number;
-  /** Null when cost is hidden. */
   subscriptionLineup: ProfileSubscriptionLineup | null;
   brandDisplayName: string;
 }
 
-/**
- * Hero stat: tokens processed as the big number, dollars of AI work orchestrated
- * + savings as the subtitle (every profile doubles as an ad), the Impact Score
- * as a prominent badge, and the subscription lineup as a pill row.
- */
 export function ProfileHero({
   tokens,
   orchestratedUsd,

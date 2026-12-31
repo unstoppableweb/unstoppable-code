@@ -111,23 +111,16 @@ const KEEPALIVE_STATUS: Readonly<Record<string, number>> = {
   unauthenticated: 401,
 };
 
-/**
- * `worker.terminal.keepalive` on the web core (CAN-6924), answered and
- * refused as the REST keepalive is, so the keepalive driver reads both alike.
- */
 export async function keepaliveOverWebCore(
   connection: DurableTerminalConnection,
   chatId: string,
   body: CloudSessionTerminalKeepaliveRequest,
 ): Promise<CloudSessionTerminalKeepaliveResult> {
-  // Captured first: a reply after the connection ended says nothing.
   const { signal } = connection;
   const reply = await connection.invoker.request('worker.terminal.keepalive', {
     scope: { chatId },
     idleMs: body.idleMs,
   });
-  // Any reply after the connection ended is retried, never read as the
-  // sandbox's or the chat's state.
   if (signal.aborted)
     throw new Error('The web core connection ended before the keepalive.');
   if (reply.ok) {
@@ -156,8 +149,6 @@ export async function keepaliveOverWebCore(
       details,
     );
   }
-  // A lost connection's POST is an uncoded not_found: only the handler's own
-  // refusal means the chat or terminal is gone.
   const status =
     kind === 'not_found' && reply.error.code !== 'worker.terminal.notFound'
       ? undefined

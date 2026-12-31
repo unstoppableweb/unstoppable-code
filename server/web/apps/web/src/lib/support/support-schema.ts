@@ -44,11 +44,6 @@ export const supportFrontmatterSchema = z
         'must not contain duplicates',
       )
       .optional(),
-    /**
-     * Optional article artwork under the article's own
-     * `/support/<category>/<slug>/` directory. Rendered above the body and used
-     * as the share image, so it follows the blog's 1200x630 hero budget.
-     */
     heroImage: z.string().startsWith('/support/').optional(),
     draft: z.boolean().optional(),
   })

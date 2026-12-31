@@ -8,13 +8,6 @@ import {
 import { keyedOperationErrorSchema } from '../shared';
 import { CATALOG_SKILL_SOURCE_MAX_SKILLS } from './skills';
 
-/*
- * CAN-9911: `<data>/skills` writes core-daemon serves to the launching
- * desktop's proven peer outside the five catalog skill instructions (raw
- * SKILL.md write, reporting install, share links, cloud copy consents,
- * organization skill copies, and packaged skill materialization/rollback).
- */
-
 const IdSchema = z.string().min(1).max(512);
 const Keyed = CanopyRequestMetadataSchema.extend({ idempotencyKey: IdSchema });
 const ContentHashSchema = z.string().regex(/^[a-f0-9]{64}$/);
@@ -36,19 +29,16 @@ const PublicShareOriginSchema = z.strictObject({
 
 export const CatalogSkillRawWriteParamsSchema = z.strictObject({
   skillName: z.string().min(1).max(255),
-  rawSkill: z.string().max(2_000_000), // as a custom save admits
+  rawSkill: z.string().max(2_000_000),
   sourceRemoteId: IdSchema.nullable(),
-  /** The public share the bytes came from; ignored with a sourceRemoteId. */
   publicShare: PublicShareOriginSchema.nullable(),
   inCollection: z.boolean(),
-  /** Trusted main-only local template import without a shared skill origin. */
   directLocal: z.boolean().optional(),
   replaceInstalled: z
     .strictObject({
       skillName: z.string().min(1).max(255),
       expectedLocalContentHash: ContentHashSchema,
       expectedSourceContentHash: ContentHashSchema,
-      /** The reviewed package digest; null means the source has none. */
       expectedSourcePackageDigest: z
         .string()
         .regex(/^pp:v1:[A-Za-z0-9_-]{43}$/)
@@ -63,24 +53,20 @@ export const CatalogSkillRawWriteResultSchema = z.strictObject({
   subscriptionWarning: z.literal('subscription-update-failed').nullable(),
 });
 
-/** A skill's author-side link to its cloud share, as the store keeps it. */
 export const CatalogSkillShareLinkSchema = z.strictObject({
   accountId: IdSchema.nullable(),
   remoteId: IdSchema,
   contentHash: ContentHashSchema,
   shareScope: z.enum(['private', 'team', 'organization']),
-  sharedAt: z.iso.datetime(), // UTC, so the store's link reader accepts it
+  sharedAt: z.iso.datetime(),
   publicLink: z.string().max(4096).nullable(),
   ownerName: z.string().max(512).nullable(),
 });
 
 export const CatalogSkillRemoteMetadataWriteParamsSchema = z.strictObject({
-  /** `<sourceId>/<skillName>`; a renamed skill's link follows the rename. */
   localId: IdSchema,
   remote: CatalogSkillShareLinkSchema,
-  /** The link generation the caller read before it read the skill. */
   linkSince: z.number().int().min(0),
-  /** Only refresh this copy's own link; a link cleared or replaced meanwhile stands. */
   replaceOnly: z.boolean(),
   _meta: Keyed,
 });
@@ -96,7 +82,6 @@ const ConsentListSchema = z
   .array(z.string().max(4096))
   .max(CATALOG_SKILL_CONSENT_MAX_ITEMS);
 
-/** What a person agreed to when a custom skill was added to the cloud (CAN-6176). */
 export const CatalogSkillCloudConsentSchema = z.strictObject({
   accountId: IdSchema,
   remoteId: IdSchema,
@@ -117,12 +102,6 @@ export const CatalogSkillCloudConsentSetParamsSchema = z.strictObject({
   _meta: Keyed,
 });
 
-/**
- * An organization skill copy (CAN-6236): the daemon derives the
- * `org:<organizationId>` source, so neither field names another source or a
- * path. Names are main's `organizationSkillName` slugs; the prototype names
- * stay refused (`__proto__` fails the charset).
- */
 const OrgCopyTargetShape = {
   organizationId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
   skillName: z
@@ -195,10 +174,6 @@ export const CatalogSkillPackageMaterializeParamsSchema = z.strictObject({
     .nullable(),
   requireNoPendingUninstall: z.boolean(),
   verifyStoredContext: z.boolean(),
-  /**
-   * Main's install gate: before any file is copied, the daemon calls
-   * `approvePackagePublish` with it and publishes only on approval.
-   */
   publishGateId: z.uuid().nullable(),
   _meta: Keyed,
 });
@@ -232,7 +207,6 @@ export const CatalogSkillPackageMaterializeResultSchema = z.strictObject({
   keptLocalFiles: z
     .array(z.string().max(4096))
     .max(CATALOG_SKILL_PACKAGE_MAX_KEPT_FILES),
-  /** Kept files were left out of `keptLocalFiles` to bound the result. */
   keptLocalFilesTruncated: z.boolean(),
   reservedFolders: z
     .array(CatalogSkillPackageReservedFolderSchema)
@@ -289,7 +263,6 @@ const storeWriteBase = {
   requiredGrants: ['core.catalog.write'],
 } as const;
 
-/** Core-daemon only, to the launching desktop's proven peer. */
 export const CORE_CATALOG_SKILL_STORE_WRITE_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.catalog.skill.raw.write': defineCanopyInstruction({

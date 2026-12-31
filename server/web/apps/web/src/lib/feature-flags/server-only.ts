@@ -1,18 +1,3 @@
-/**
- * Server-only LaunchDarkly flags belong here.
- * This file must never be imported by packages/*, apps/desktop-app,
- * or apps/desktop-cli. Shared/client-visible flags belong in
- * @canopy/protocol/feature-flags.
- *
- * The registry mirrors the CLIENT_FEATURE_FLAGS shape so the server
- * evaluator can distinguish the two LaunchDarkly default modes:
- *
- * - `launchDarklyDisabledDefaultValue` applies when LaunchDarkly is not
- *   configured for the current runtime.
- * - `launchDarklyEnabledUnavailableValue` applies when LaunchDarkly is
- *   configured but cannot return data for a request. Web server evaluation
- *   never caches live values; each communication failure uses this fallback.
- */
 export const SERVER_ONLY_FEATURE_FLAGS = {
   cloudMemoryUseEnabled: {
     key: 'canopy-cloud-memory-use-enabled',
@@ -29,9 +14,6 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
   },
   windowsDownloadEnabled: {
     key: 'canopy-windows-download-enabled',
-    // Windows installers are released. Local and unconfigured runtimes offer
-    // them too; configured environments retain the live rollout/kill switch
-    // and keep the existing fail-closed fallback during LaunchDarkly outages.
     launchDarklyDisabledDefaultValue: true,
     launchDarklyEnabledUnavailableValue: false,
     description:
@@ -39,8 +21,6 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
   },
   emailPasswordAuthEnabled: {
     key: 'canopy-web-email-password-auth',
-    // On when LaunchDarkly is not configured (local dev, self-hosted); a
-    // configured deployment whose LaunchDarkly is unreachable stays off.
     launchDarklyDisabledDefaultValue: true,
     launchDarklyEnabledUnavailableValue: false,
     description:
@@ -48,11 +28,6 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
   },
   autoActivateSignupsEnabled: {
     key: 'canopy-web-auto-activate-signups',
-    // Fail open when LaunchDarkly is not configured (local dev / self-hosted
-    // runtimes with no SDK key): auto-activate signups so contributors can sign
-    // in and reach the dashboard/download without an approval queue. Staging and
-    // prod DO configure LaunchDarkly, so the enabled-unavailable fallback stays
-    // closed and the flag only opens there when LaunchDarkly serves `true`.
     launchDarklyDisabledDefaultValue: true,
     launchDarklyEnabledUnavailableValue: false,
     description:
@@ -67,8 +42,6 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
   },
   organizationTranscriptBrowserEnabled: {
     key: 'canopy-web-organization-transcript-browser-enabled',
-    // Release and kill switch only (no plan gate): closed without LaunchDarkly
-    // and closed on an outage, so a disabled feature is never revealed.
     launchDarklyDisabledDefaultValue: false,
     launchDarklyEnabledUnavailableValue: false,
     description:
@@ -76,10 +49,6 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
   },
   browserGuestsEnabled: {
     key: 'canopy-web-browser-guests',
-    // Off in BOTH modes. This is the only gate between an unauthenticated
-    // visitor and a real `User` row, so an unconfigured runtime (local dev,
-    // self-hosted) and a LaunchDarkly outage must both refuse to mint rather
-    // than open an anonymous write path by omission.
     launchDarklyDisabledDefaultValue: false,
     launchDarklyEnabledUnavailableValue: false,
     description:
@@ -87,22 +56,20 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
   },
   mobileGuestsEnabled: {
     key: 'canopy-web-mobile-guests',
-    // Off in BOTH modes, for the same reason as `canopy-web-browser-guests`:
-    // it is the only gate between an unauthenticated mobile app and a real
-    // `User` row, so neither an unconfigured runtime nor a LaunchDarkly outage
-    // may open an anonymous write path by omission.
     launchDarklyDisabledDefaultValue: false,
     launchDarklyEnabledUnavailableValue: false,
     description:
       'Controls mobile guest sessions: POST /api/mobile/guest-session and the availability the mobile login screen reads before offering "Continue as guest". Off = 404 on the mint and no guest entry.',
   },
+  mobileArtifactsEnabled: {
+    key: 'canopy-web-mobile-artifacts',
+    launchDarklyDisabledDefaultValue: false,
+    launchDarklyEnabledUnavailableValue: false,
+    description:
+      'Rollout gate for artifacts in the mobile app, per signed-in user: chat visuals, the Artifacts screen and artifact links. The app reads it from GET /api/v1/mobile-artifacts/availability. Off = the other /api/v1/mobile-artifacts routes answer 404.',
+  },
   homeComposerEnabled: {
     key: 'canopy-web-home-composer',
-    // Off in both modes. Since CAN-4769 this is the whole gate for the
-    // signed-out composers (it no longer pairs with `canopy-web-browser-guests`),
-    // so an unconfigured deployed runtime keeps them hidden as that pairing did.
-    // `isSignedOutComposerEnabledForAnonymous` opens them in ordinary local
-    // development and in the browser harness.
     launchDarklyDisabledDefaultValue: false,
     launchDarklyEnabledUnavailableValue: false,
     description:
@@ -110,10 +77,6 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
   },
   ssoRedirectEnabled: {
     key: 'canopy-web-sso-redirect',
-    // Keep the automatic SSO entry flow testable in local development without
-    // requiring a LaunchDarkly SDK key. Deployed runtimes configure
-    // LaunchDarkly, so an outage fails closed and leaves explicit sign-in
-    // available instead of forcing an unevaluated redirect rollout.
     launchDarklyDisabledDefaultValue: true,
     launchDarklyEnabledUnavailableValue: false,
     description:
@@ -121,8 +84,6 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
   },
   backendApiAgentPrefixEnabled: {
     key: 'canopy-web-backend-api-agent-prefix',
-    // Off in both modes: moving the browser to the gateway prefix is an
-    // explicit per-environment rollout, never an outage or local default.
     launchDarklyDisabledDefaultValue: false,
     launchDarklyEnabledUnavailableValue: false,
     description:
@@ -144,12 +105,6 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
   },
   ledgerIngestEnabled: {
     key: 'canopy-ledger-ingest-enabled',
-    // The Agent Ledger's ingest kill switch (LD09), mirroring the client
-    // `canopy-ledger-enabled` defaults: on without LaunchDarkly, so local dev
-    // and self-hosted runtimes mirror with no SDK key, and off during a
-    // LaunchDarkly outage, so ingest cannot open by accident. Off answers 503
-    // with a retry directive and acknowledges nothing; desktops keep their
-    // outboxes. It never gates mirror reads.
     launchDarklyDisabledDefaultValue: true,
     launchDarklyEnabledUnavailableValue: false,
     description:
@@ -157,8 +112,6 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
   },
   cloudAiGatewayEnabled: {
     key: 'canopy-web-cloud-ai-gateway',
-    // Off in both modes: cloud chats must never route a member's own gateway
-    // key until the rollout explicitly turns it on.
     launchDarklyDisabledDefaultValue: false,
     launchDarklyEnabledUnavailableValue: false,
     description:
@@ -166,9 +119,6 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
   },
   cloudProviderKeysEnabled: {
     key: 'canopy-web-cloud-provider-keys',
-    // Off in both modes: a person's own Anthropic or OpenAI key must never be
-    // saved or used for cloud chats until the rollout turns it on. Turning it
-    // off deletes nothing; stored keys are treated as absent.
     launchDarklyDisabledDefaultValue: false,
     launchDarklyEnabledUnavailableValue: false,
     description:
@@ -176,9 +126,6 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
   },
   cloudAgentActions: {
     key: 'canopy-cloud-agent-actions',
-    // Open without LaunchDarkly so local development and the hermetic cloud
-    // E2E stack exercise agent actions; a configured environment fails closed
-    // during an outage so agents cannot spawn or message chats unevaluated.
     launchDarklyDisabledDefaultValue: true,
     launchDarklyEnabledUnavailableValue: false,
     description:
@@ -186,9 +133,6 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
   },
   cloudAgentTasks: {
     key: 'canopy-web-cloud-agent-tasks',
-    // Off in both modes: the kill switch for cloud subagent and background
-    // task cards. Off, the web never announces the `agent_tasks` capability,
-    // so Core keeps task frames out of its conversation, events and stream.
     launchDarklyDisabledDefaultValue: false,
     launchDarklyEnabledUnavailableValue: false,
     description:
@@ -196,16 +140,11 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
   },
   udOAuthInternalRoutingEnabled: {
     key: 'canopy-web-ud-oauth-internal-routing',
-    // Off in both modes: the public UD OAuth path is the proven default.
     launchDarklyDisabledDefaultValue: false,
     launchDarklyEnabledUnavailableValue: false,
     description:
       'Routes server-side UD OAuth token, userinfo, refresh, and revoke calls through UD_OAUTH_INTERNAL_BASE_URL. Browser authorize redirects stay public.',
   },
-  // Cloud memory sync (CAN-5179) and its project identity (CAN-5189), one
-  // per-user rollout flag, off in both modes as the lead decided
-  // (docs/planning/2026-10-27-cloud-memory-sync/README.md section 28), so
-  // nothing syncs until LaunchDarkly turns it on.
   memorySyncEnabled: {
     key: 'canopy-memory-sync-enabled',
     launchDarklyDisabledDefaultValue: false,
@@ -213,8 +152,6 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
     description:
       'Rollout gate for cloud memory sync and project identity, per user: mints memory-sync-v1 and project-identity-v1 on /account, the memory sync and project identity routes answer 404 while it is off, Personal registrations merge duplicates, and the memory worker consolidates only the scopes of owners it is on for.',
   },
-  // Cloud pipeline runs (CAN-6085, plan CP-22): off in both modes, so no
-  // workflow runs in the cloud until LaunchDarkly turns it on for an owner.
   cloudPipelines: {
     key: 'canopy-cloud-pipelines',
     launchDarklyDisabledDefaultValue: false,
@@ -222,9 +159,6 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
     description:
       'Rollout gate for cloud pipeline runs, per owner: the web core serves its cloud pipeline run operations only while it is on.',
   },
-  // Cloud managed delegation (CAN-6291, plan phase A0): off in both modes,
-  // so no cloud chat reaches the delegation operations until LaunchDarkly
-  // turns it on for a user. Core keeps its own gate underneath.
   cloudManagedDelegation: {
     key: 'canopy-cloud-managed-delegation',
     launchDarklyDisabledDefaultValue: false,
@@ -232,9 +166,6 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
     description:
       'Rollout gate for cloud managed delegation, per user: the web core reports its core.managedDelegation operations available only while it is on.',
   },
-  // Cloud memory reads (CAN-6464): off in both modes. Sync, separate cloud-use
-  // consent and qualified admission remain mandatory; a flag evaluation
-  // failure withholds the tools. Writes have an independent gate.
   cloudAgentMemory: {
     key: 'canopy-cloud-agent-memory',
     launchDarklyDisabledDefaultValue: false,
@@ -256,9 +187,6 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
     description:
       'Independent cloud session SaveMemory gate; requires memory sync, cloud-use consent and qualified owner-only admission.',
   },
-  // Cloud agent Feed tools (CAN-6313): off in both modes, so no cloud chat
-  // writes to its owner's cloud Ledger until LaunchDarkly turns it on for an
-  // owner; an outage fails closed.
   cloudAgentFeed: {
     key: 'canopy-cloud-agent-feed',
     launchDarklyDisabledDefaultValue: false,
@@ -266,9 +194,6 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
     description:
       'Rollout gate for the Feed tools of cloud chat agents, per chat owner: AddFeedEntry, SearchFeedEntries and UpdateFeedEntry are offered on the agent-actions surface only while it is on.',
   },
-  // Shared automation chat-form guard (CAN-6455): off in both modes, so the
-  // server keeps accepting chat-form shares until LaunchDarkly turns it on,
-  // once desktops share workflows; an outage leaves shares accepted.
   sharedAutomationsChatFormGuard: {
     key: 'canopy-web-shared-automations-chat-form-guard',
     launchDarklyDisabledDefaultValue: false,
@@ -276,9 +201,6 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
     description:
       'Rejects new or changed shared and curated automations in the chat form when a desktop that shares workflows would share them as a workflow.',
   },
-  // Cloud agent account settings actions (CAN-6315): off in both modes, so
-  // no cloud chat reads its owner's settings until LaunchDarkly turns it on
-  // for an owner; an outage fails closed.
   cloudAgentSettings: {
     key: 'canopy-cloud-agent-settings',
     launchDarklyDisabledDefaultValue: false,
@@ -286,9 +208,6 @@ export const SERVER_ONLY_FEATURE_FLAGS = {
     description:
       'Rollout gate for the account settings actions of cloud chat agents, per chat owner: settings.open (a web settings link) and, with AI gateway settings on, the settings.ai_gateway.* actions are offered on the agent-actions surface only while it is on.',
   },
-  // GitHub App code reviews: off in both modes, so packaged
-  // reviews keep posting through the person's `gh` and the App never
-  // approves until LaunchDarkly turns it on for the acting user.
   githubAppReviews: {
     key: 'canopy-github-app-reviews',
     launchDarklyDisabledDefaultValue: false,
@@ -313,6 +232,7 @@ export type ServerOnlyFeatureFlagValues = {
   [SERVER_ONLY_FEATURE_FLAGS.organizationTranscriptBrowserEnabled.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.browserGuestsEnabled.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.mobileGuestsEnabled.key]: boolean;
+  [SERVER_ONLY_FEATURE_FLAGS.mobileArtifactsEnabled.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.homeComposerEnabled.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.ssoRedirectEnabled.key]: boolean;
   [SERVER_ONLY_FEATURE_FLAGS.backendApiAgentPrefixEnabled.key]: boolean;
@@ -360,6 +280,9 @@ export const SERVER_ONLY_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ServerOnly
         .launchDarklyDisabledDefaultValue,
     [SERVER_ONLY_FEATURE_FLAGS.mobileGuestsEnabled.key]:
       SERVER_ONLY_FEATURE_FLAGS.mobileGuestsEnabled
+        .launchDarklyDisabledDefaultValue,
+    [SERVER_ONLY_FEATURE_FLAGS.mobileArtifactsEnabled.key]:
+      SERVER_ONLY_FEATURE_FLAGS.mobileArtifactsEnabled
         .launchDarklyDisabledDefaultValue,
     [SERVER_ONLY_FEATURE_FLAGS.homeComposerEnabled.key]:
       SERVER_ONLY_FEATURE_FLAGS.homeComposerEnabled
@@ -446,6 +369,9 @@ export const SERVER_ONLY_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS:
         .launchDarklyEnabledUnavailableValue,
     [SERVER_ONLY_FEATURE_FLAGS.mobileGuestsEnabled.key]:
       SERVER_ONLY_FEATURE_FLAGS.mobileGuestsEnabled
+        .launchDarklyEnabledUnavailableValue,
+    [SERVER_ONLY_FEATURE_FLAGS.mobileArtifactsEnabled.key]:
+      SERVER_ONLY_FEATURE_FLAGS.mobileArtifactsEnabled
         .launchDarklyEnabledUnavailableValue,
     [SERVER_ONLY_FEATURE_FLAGS.homeComposerEnabled.key]:
       SERVER_ONLY_FEATURE_FLAGS.homeComposerEnabled

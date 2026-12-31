@@ -1,20 +1,3 @@
-/*
- * The `/download` page (Daniil, 2026-12-02), ported from the home redesign
- * lab (`download-lab.css`). The grid, type and section spacing come from
- * `landing-layout`; this sheet holds the page's own pieces. Every vertical
- * space is a whole number of the 4px baseline.
- *
- * Hairlines are drawn as pseudo-elements or background layers, never box
- * shadows (`check-theme-token-usage`), so they take no room. Where the lab
- * paints pure black (the outer rings), the darkest role, bg-depth, stands in:
- * no theme role is pure black.
- */
-
-/* A download page is read in short hops, so a section's divider stands 96
- * under the cards before it and 96 over its title (Daniil, 2026-12-04:
- * "80->96", both), not the landing's 240; phones set their own below. The
- * last cards stand 164 over the footer's line ("160->164"), as the home
- * page's sections do over theirs. */
 .page {
   --dl-section: 192px;
   --dl-header: var(--uc-header-height, 65px);
@@ -27,10 +10,6 @@
   }
 }
 
-/* ---------- Hero ----------
- * The badge, then the title in five of twelve columns, with no line of text
- * beside it (Daniil, 2026-12-03: removed). No download button either
- * (Daniil, 2026-12-02: this page is the downloads): the cards below are. */
 .hero {
   padding-top: 80px;
 }
@@ -39,12 +18,6 @@
   margin-top: 32px;
 }
 
-/* ---------- Version badge ----------
- * "Version N | All versions" in Geist Mono capitals at text-xs's 13px, on the
- * caption's 16px line so it stays 24 tall, with no added tracking (Daniil,
- * 2026-12-02). A fixed 24 tall with every part filling it, as the home
- * page's eyebrow, and 32 above the title (Daniil, 2026-12-04: the parts
- * were the text's 16, so the gap measured 36). */
 .badge {
   display: flex;
   width: fit-content;
@@ -64,7 +37,6 @@
   align-items: center;
 }
 
-/* 1px wide and 14 tall, centred, 12 either side (Daniil, 2026-12-02). */
 .badgeDivider {
   flex: none;
   align-self: center;
@@ -74,8 +46,6 @@
   background: var(--line-primary);
 }
 
-/* "All versions" in the tertiary grey, primary on hover, with a 12px
- * up-right arrow 4 after it that moves 1 up and out. */
 .badgeLink a {
   display: inline-flex;
   align-items: center;
@@ -106,10 +76,6 @@
   outline-offset: 2px;
 }
 
-/* ---------- Sections ----------
- * Each section after the first sits a section below, with a hairline across
- * the grid's content width centred in the space above it. The cards 64
- * under the title (Daniil, 2026-12-04: was 96; tried 48). */
 .downloads {
   margin-top: 64px;
 }
@@ -134,21 +100,15 @@
   transform: translateX(-50%);
 }
 
-/* #macos, #windows, #linux, #mobile and #terminal land 32 under the sticky
- * header. */
 .cardRow,
 .card {
   scroll-margin-top: calc(var(--dl-header) + 32px);
 }
 
-/* ---------- Card rows ----------
- * Three slots of the 38 columns, 12 + 1 + 12 + 1 + 12: the column between
- * cards is the gap across, and the same 32 between rows. */
 .cards {
   row-gap: 32px;
 }
 
-/* Cards in a row stretch to the tallest, so their heights match. */
 .slot {
   display: flex;
 }
@@ -158,8 +118,6 @@
   min-width: 0;
 }
 
-/* Below 1080 the slots take the whole width, one card per line, the
- * visitor's first; the intro sits over its cards. */
 @media (max-width: 1079px) {
   .cardRow .cards > .slot {
     grid-column: 1 / -1;
@@ -170,9 +128,6 @@
   }
 }
 
-/* A two-card row's first slot: its title and one line. 22 down, so the
- * title's 28px line is centred on the cards' 24px header line, 24 down: a
- * centre match, the one place off the 4px steps. */
 .intro {
   display: flex;
   flex-direction: column;
@@ -185,7 +140,6 @@
   color: var(--fg-primary);
 }
 
-/* Balanced (Daniil, 2026-12-02): pretty left short last lines. */
 .intro p {
   margin: 0;
   color: var(--fg-tertiary);
@@ -200,9 +154,6 @@
   }
 }
 
-/* ---------- Card ----------
- * A square card on bg-secondary, 24 inside on every side at every width
- * (Daniil, 2026-12-02: "smaller paddings inside cards"). */
 .card {
   --dl-pad: 24px;
   position: relative;
@@ -213,9 +164,6 @@
   background: var(--bg-secondary);
 }
 
-/* Header: the 20px mark, 12 to the name, "Your device" at the far end; 24
- * tall, and as far above the first row as the card's padding (Daniil,
- * 2026-12-02: "same gap to divider = top = left = right"). */
 .cardHead {
   display: flex;
   height: 24px;
@@ -238,8 +186,6 @@
   line-height: var(--text-m--line-height);
 }
 
-/* A subtitle 4 under the title, on its left edge (past the mark and its 12
- * gap); the card's padding to the command then runs from the subtitle. */
 .cardHead:has(+ .cardSubtitle) {
   margin-bottom: 4px;
 }
@@ -257,9 +203,6 @@
   display: block;
 }
 
-/* A card's note: small print pinned to the bottom, at least 48 under the
- * last row (Daniil, 2026-12-02), so the notes of a row's cards line up.
- * Balanced (Daniil, 2026-12-02). */
 .cardFoot {
   margin-top: auto;
   padding-top: 48px;
@@ -273,12 +216,6 @@
   text-wrap: balance;
 }
 
-/* ---------- Your device ----------
- * The landing's earlier badge in the card header: the blue 30° stripe and
- * "Your device" in mono capitals, 24 tall, on bg-quaternary, a step above
- * the card (Daniil, 2026-12-02). Its top hairline is a background layer; a
- * hairline ring just outside it ("0.5px outer border/shadow") is an
- * outline in the darkest role. */
 .deviceBadge {
   position: relative;
   display: flex;
@@ -306,14 +243,6 @@
   fill: var(--bg-accent);
 }
 
-/* When the badge appears a soft band of light crosses it, once, and it is
- * still after (Daniil, 2026-12-03: "glowing/shimmering effect on your device
- * badge on load/appear", in place of the stripes that crossed the whole
- * card; "only 1 time"; "bigger, but subtler"; a dithered take was tried and
- * dropped the same day). The band is the primary ink at 16% at its middle,
- * clearing to nothing over most of the badge's width either side, slanted
- * like the stripe mark and added to the badge's own colours. It moves only
- * by transform. None under reduced motion. */
 .deviceBadge::after {
   content: '';
   position: absolute;
@@ -346,12 +275,6 @@
   }
 }
 
-/* ---------- Rows ----------
- * Hairlines between rows only, in line-quaternary, the faintest line
- * (Daniil, 2026-12-02: "subtler divider", "no need to have the last
- * divider"). One-line rows are 72 tall: 24 between each divider and the
- * name. The last row drops the 24 under its name, so the card's own padding
- * is the space below. */
 .rows {
   margin: 0;
   padding: 0;
@@ -382,9 +305,6 @@
   padding-top: 24px;
 }
 
-/* The whole row is the link (Daniil, 2026-12-02), filling the row's height:
- * the name, and a small 16px glyph at the far end. Both are primary at rest
- * and dim together a step, to secondary, on hover (Daniil, 2026-12-02). */
 .row > a,
 .row > [data-control='marketing-download-qr'],
 .pending {
@@ -428,16 +348,10 @@
     color: var(--fg-secondary);
   }
 
-  /* The page arrow goes 1 up and out (Daniil, 2026-12-02: "less animate
-   * angled arrow"). */
   .row > a[data-kind='open']:hover svg {
     transform: translate(1px, -1px);
   }
 
-  /* In the download glyph only the arrow moves; the tray stays put. At rest
-   * the arrow sits 3 units higher, and on hover it drops back into its tray
-   * (Daniil, 2026-12-02). Its shaft and head are the glyph's first and third
-   * paths. */
   .row > a[data-kind='download']:hover svg path:nth-child(1),
   .row > a[data-kind='download']:hover svg path:nth-child(3) {
     transform: none;
@@ -457,8 +371,6 @@
   transform: translateY(-3px);
 }
 
-/* A build that can't be downloaded right now: dimmed, with its state where
- * the glyph would be. */
 .pending {
   color: var(--fg-tertiary);
   cursor: default;
@@ -480,14 +392,6 @@
   }
 }
 
-/* ---------- Quiet links ----------
- * The links in the cards' notes and subtitles (Daniil, 2026-12-02): the
- * secondary ink with a calm underline, 1px at 30% of the link's ink, about 4
- * under the text. On hover the ink goes primary and a primary line fills the
- * underline out from its centre. Both underlines are background layers, so
- * the primary one can grow from the middle and a wrapped link underlines
- * each line. A strong ease-out, 250 in and a faster 150 out, only for a real
- * pointer; under reduced motion the line just appears. */
 .noteLink a {
   color: var(--fg-secondary);
   text-decoration: none;
@@ -544,13 +448,6 @@
   }
 }
 
-/* ---------- Scan QR code ----------
- * The phone cards' last row; a button, so it takes keyboard focus. The code
- * follows the cursor inside the row (Daniil, 2026-12-02: "show qr code just
- * above my cursor"): a positioner tracks the pointer with a short ease-out
- * glide, and the tile sits 12 above that point, centred on it. Keyboard
- * focus puts it above the glyph. Hidden on touch screens only: a narrow
- * window on a computer keeps the row (Daniil, 2026-12-03). */
 .qrRow > [data-control='marketing-download-qr'] {
   width: 100%;
   padding: 0;
@@ -568,8 +465,6 @@
   left: 0;
   pointer-events: none;
   transform: translate3d(var(--qr-x, 0px), var(--qr-y, 0px), 0);
-  /* A real shadow under the code, as a drop-shadow so it follows the cut
-   * corners (Daniil, 2026-12-02). */
   filter: drop-shadow(0 12px 24px var(--overlay-scrim));
 }
 
@@ -577,11 +472,6 @@
   transition: transform 120ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 
-/* Corners cut like the code blocks', top-left and bottom-right, 12 deep at
- * 40° (Daniil, 2026-12-02). Three layers clipped one hairline in from each
- * other: this one the outer ring, the tile the inner hairline, its ::before
- * the fill. It grows in from 97% and 4 lower over 150ms on a strong
- * ease-out, and leaves faster (100ms). Reduced motion keeps the fade. */
 .qrPop {
   --dl-cut: 12px;
   --dl-tan: 0.8391;
@@ -604,9 +494,6 @@
     0 100%
   );
   opacity: 0;
-  /* Centred on the positioner in the transform itself, in every state: a
-     separate `translate` was folded into this transform by the build, and
-     the shown state's transform then dropped the centring. */
   transform: translate(-50%, 4px) scale(0.97);
   transform-origin: bottom center;
   transition:
@@ -614,8 +501,6 @@
     transform 100ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 
-/* The tile: bg-quaternary with a faint inner hairline, 20 of quiet zone
- * (about four of the codes' 5px modules, the QR standard's margin). */
 .qrTile {
   --dl-cut-1: calc(var(--dl-cut) - var(--dl-cut-step));
   --dl-cut-2: calc(var(--dl-cut-1) - var(--dl-cut-step));
@@ -685,24 +570,12 @@
     display: none;
   }
 
-  /* The store row is then the last one shown: drop the space under its
-   * name, as for any last row. */
   .rows:has(.qrRow) > .row:nth-last-child(2) {
     min-height: 48px;
     padding-top: 24px;
   }
 }
 
-/* ---------- Command block ----------
- * A terminal command as a block (Daniil, 2026-12-02): square, filled with
- * bg-tertiary, "$" in tertiary, the command in mono primary wrapping between
- * words, a 16px copy glyph at the end. The whole block is the button: on
- * hover the glyph turns primary; while copied it is a check.
- *
- * Around the block the card's padding shrinks to 8 (Daniil, 2026-12-02:
- * "smaller paddings for code blocks only"): the block reaches 8 from the
- * card's left, right and bottom edges, while the header keeps the card's 24,
- * and the block's own 16 inside puts "$" on the card's 24 line. */
 .card[data-command] {
   --dl-inset: 8px;
   padding: var(--dl-pad) var(--dl-inset) var(--dl-inset);
@@ -713,8 +586,6 @@
   margin-inline: calc(var(--dl-pad) - var(--dl-inset));
 }
 
-/* The block fills down to the inset, so two cards side by side stay even
- * when their commands wrap to different heights. */
 .card[data-command] .rows {
   display: flex;
   flex: 1;
@@ -727,11 +598,6 @@
   list-style: none;
 }
 
-/* A plain rectangle (Daniil, 2026-12-03: "remove these cutted corners from
- * here"; they were cut at 40°, top-left and bottom-right). Its two
- * hairlines are layers, each one hairline in from the last: this item the
- * outer ring, the button the inner line over bg-tertiary, and the button's
- * ::before the fill. */
 .commandItem {
   position: relative;
   display: flex;
@@ -770,7 +636,6 @@
   background: var(--bg-tertiary);
 }
 
-/* The focus ring sits inside the block, clear of its hairlines. */
 .commandItem > [data-control='marketing-download-command']:focus-visible {
   outline: 2px solid var(--fg-secondary);
   outline-offset: -6px;
@@ -793,7 +658,6 @@
   overflow-wrap: anywhere;
 }
 
-/* A piece of a command that never breaks inside. */
 .noWrap {
   white-space: nowrap;
 }
@@ -818,11 +682,6 @@
   }
 }
 
-/* Copy turns into the check and back as one morph (Daniil, 2026-12-02:
- * "nice morph transition using scale and blur between copy and check
- * icons"): the glyph leaving shrinks to 50%, blurs 4px and fades, the one
- * arriving grows out of the same blur, 200ms on a strong ease-out. Reduced
- * motion keeps a plain crossfade. */
 .glyph {
   display: flex;
   grid-area: 1 / 1;
@@ -858,22 +717,12 @@
   }
 }
 
-/* ---------- Phones ----------
- * The home page's phone spacing (Daniil, 2026-12-03: "update downloads page
- * paddings, gaps based on the homepage updates on mobile"): 64 from the
- * header to the badge, 24 to the title, 32 from the title to the cards, 24
- * between cards. A section's divider stands 64 under the last
- * card and 32 over the next title, the hairline's own height added so both
- * read whole on every screen. 16 from a section's title to its line, and 64
- * from the last card to the footer. */
 @media (max-width: 719px) {
   .page {
     --dl-section: 96px;
     padding-bottom: 64px;
   }
 
-  /* The badge's text sits 4 inside its 24px box, so both spaces are taken
-     from the text, as the home page's eyebrow reads. */
   .hero {
     row-gap: 24px;
     padding-top: 60px;

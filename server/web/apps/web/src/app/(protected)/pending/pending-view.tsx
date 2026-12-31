@@ -22,12 +22,7 @@ import { signOutLocally } from '@/lib/web-signin/sign-out';
 import { Heading } from '@canopy/ui-shared/primitives/Heading';
 
 export interface PendingViewProps {
-  /**
-   * `CANOPY_SIGN_UP=closed`: an admin, not capacity, lets the account in, so
-   * the waitlist copy would mislead (CAN-8123).
-   */
   readonly signUpClosed: boolean;
-  /** Whether `/` shows anything other than this page again. */
   readonly showHomeLink: boolean;
 }
 

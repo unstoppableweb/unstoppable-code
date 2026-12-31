@@ -1,29 +1,15 @@
-/**
- * Which tabs are alive and visible, for the connection owner (CAN-5985).
- * With no visible tab for five minutes the owner suspends the connection;
- * the next visible tab resumes it with fresh credentials. A tab that stops
- * sending heartbeats (crashed, frozen, closed without a goodbye) counts as gone.
- */
 import { DIRECT_TAB_HEARTBEAT_MS } from './client';
 
 export const DIRECT_HIDDEN_DISCONNECT_MS = 5 * 60_000;
 export const DIRECT_TAB_STALE_MS = 3 * DIRECT_TAB_HEARTBEAT_MS;
-/**
- * Chrome's intensive throttling runs a hidden tab's timers once a minute, so
- * a hidden tab keeps beating, only slower. Dropping it at the visible cutoff
- * would tear its account down and rebuild it every minute.
- */
 export const DIRECT_HIDDEN_TAB_STALE_MS = 3 * 60_000;
 
 export interface TabPresenceOptions {
   onSuspend(): void;
   onResume(): void;
-  /** A tab went silent and was dropped; release what it held. */
   onStale(tabId: string): void;
   now?: () => number;
-  /** Test-only: a shorter hidden-tab timeout. */
   hiddenDisconnectMs?: number;
-  /** Test-only: a shorter stale-tab cutoff and sweep, hidden or not. */
   staleMs?: number;
 }
 

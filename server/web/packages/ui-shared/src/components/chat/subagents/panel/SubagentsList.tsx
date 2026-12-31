@@ -59,26 +59,16 @@ import {
 import type { SubagentChangeTotals } from '../types';
 import { REPLAY_MASK_CLASS } from '../../../../lib/replay-privacy';
 
-/**
- * Supported list layouts, chosen from the list's own available width.
- * `minimal` drops the status column for very narrow panels; each row still
- * shows its status glyph and announces the status to assistive technology.
- */
 export type SubagentsListColumns =
   | 'full'
   | 'no-workspace'
   | 'compact'
   | 'minimal';
 
-/** Whether a column set has the Model column. */
 function hasModelColumn(columns: SubagentsListColumns): boolean {
   return columns === 'full' || columns === 'no-workspace';
 }
 
-/**
- * Column widths for `layout="fixed"`, including each cell's 24px side
- * inset. Task takes the remaining width.
- */
 const COLUMN_WIDTH = {
   status: '9rem',
   compactStatus: '8rem',
@@ -89,15 +79,11 @@ const COLUMN_WIDTH = {
   open: '3.25rem',
 } as const;
 
-/** Props for the header row that names the visible list columns. */
 export interface SubagentsListHeaderProps {
-  /** The column set that applies to the rows below. */
   readonly columns: SubagentsListColumns;
-  /** Whether a listed task has changes, which adds the Changes column. */
   readonly showChanges: boolean;
 }
 
-/** Pure, column-set-aware heading row. */
 export function SubagentsListHeader({
   columns,
   showChanges,
@@ -141,53 +127,31 @@ export function SubagentsListHeader({
   );
 }
 
-/** One pre-order item for the subagent list. */
 export interface SubagentsListEntry {
-  /** The task shown by this row. */
   readonly node: SubagentNode;
-  /** Indentation relative to the visible list root. */
   readonly depth: number;
-  /** Hidden ancestors skipped by an Active or Attention projection. */
   readonly via?: readonly SubagentNode[];
-  /** Whether this visible row has visible child rows. */
   readonly hasChildren: boolean;
 }
 
-/** Props for a selectable row and its separate Open chat action. */
 export interface SubagentsListRowProps {
-  /** The subagent represented by this row. */
   readonly node: SubagentNode;
-  /** Visual indentation from the list top. */
   readonly depth: number;
-  /** Absolute tree depth reported after indentation is capped. */
   readonly absoluteDepth: number;
-  /** Whether this row has children in the current list projection. */
   readonly hasChildren: boolean;
-  /** Whether the inspector or drawer is showing this task. */
   readonly selected: boolean;
-  /** Optional hidden ancestors to announce after the title. */
   readonly via?: readonly SubagentNode[];
-  /** Visible list column set. */
   readonly columns: SubagentsListColumns;
-  /** Whether the list shows the Changes column. */
   readonly showChanges: boolean;
-  /** Whether this row's children are hidden. */
   readonly collapsed?: boolean;
-  /** Shows or hides this row's children. */
   readonly onToggleCollapsed?: (node: SubagentNode) => void;
-  /** Whether worktree and change details are available. */
   readonly showWorkspaceDetails: boolean;
-  /** Optional authorized totals for this node. */
   readonly changeTotals?: SubagentChangeTotals;
-  /** Clock value used to keep elapsed labels deterministic. */
   readonly now: number;
-  /** Selects the inspector/drawer subject. */
   readonly onSelect: (node: SubagentNode) => void;
-  /** Opens this subagent's chat directly. */
   readonly onOpenChat: (node: SubagentNode) => void;
 }
 
-/** Memoized list row, with capped indentation and a direct-open action. */
 export const SubagentsListRow = memo(function SubagentsListRow({
   node,
   depth,
@@ -308,11 +272,7 @@ export const SubagentsListRow = memo(function SubagentsListRow({
             size="sm"
             iconOnly
             touchArea="contained"
-            // The 28px button overhangs the cell's 4px block inset so the
-            // row keeps its 36px height.
             className="-my-1"
-            // The labelled-by pair names the row ("Open chat, <title>"); the
-            // plain label is the fallback the icon-only type asks for.
             aria-label={SUBAGENTS_OPEN_ROW_LABEL}
             aria-labelledby={`${openLabelId} ${titleId}`}
             data-testid={`subagents-list-open-${node.id}`}
@@ -349,7 +309,6 @@ function WorkflowGroupToggle({
   onToggleCollapsed,
 }: {
   readonly node: SubagentNode;
-  /** Id of the row's masked title, which names the toggle with its verb. */
   readonly titleId: string;
   readonly collapsed: boolean;
   readonly onToggleCollapsed?: (node: SubagentNode) => void;
@@ -479,11 +438,7 @@ function SubagentWorkflowRunListRow({
             size="sm"
             iconOnly
             touchArea="contained"
-            // The 28px button overhangs the cell's 4px block inset so the
-            // row keeps its 36px height.
             className="-my-1"
-            // The labelled-by pair names the row ("Open chat, <title>"); the
-            // plain label is the fallback the icon-only type asks for.
             aria-label={SUBAGENT_OPEN_WORKFLOW_LABEL}
             aria-labelledby={`${openLabelId} ${titleId}`}
             data-testid={`subagents-list-open-${node.id}`}
@@ -559,35 +514,21 @@ function SubagentWorkflowPhaseListRow({
   );
 }
 
-/** Props for the pure pre-order list body. */
 export interface SubagentsListProps {
-  /** Complete tree whose nodes are rendered. */
   readonly tree: SubagentTree;
-  /** Skip-edge projection for a non-All filter, if any. */
   readonly projection?: SubagentSkipEdgeProjection;
-  /** Currently selected task id. */
   readonly selectedId: string | null;
-  /** Which columns are available at this width. */
   readonly columns: SubagentsListColumns;
-  /** Measured list width, including the wrapper inset, when available. */
   readonly availableWidth?: number;
-  /** Tasks whose children are hidden. */
   readonly collapsedIds?: ReadonlySet<string>;
-  /** Shows or hides a task's children; parents get a toggle when set. */
   readonly onToggleCollapsed?: (node: SubagentNode) => void;
-  /** Whether workspace and change metadata is available on this surface. */
   readonly showWorkspaceDetails: boolean;
-  /** Optional host-authorized change lookup. */
   readonly changeTotals?: (
     node: SubagentNode,
   ) => SubagentChangeTotals | undefined;
-  /** Current clock for elapsed time. */
   readonly now: number;
-  /** Selects a task row. */
   readonly onSelectNode: (node: SubagentNode) => void;
-  /** Opens a subagent chat directly. */
   readonly onOpenChat: (node: SubagentNode) => void;
-  /** Opens the workflow inspector for a workflow run. */
   readonly onOpenWorkflow?: (run: SubagentNode) => void;
 }
 
@@ -661,7 +602,6 @@ function flattenEntries(
 
 const NO_COLLAPSED_IDS: ReadonlySet<string> = new Set();
 
-/** Memoized task rows in pre-order, for Tree/List parity. */
 export function SubagentsList({
   tree,
   projection,
@@ -695,9 +635,6 @@ export function SubagentsList({
     Array.from(changeTotalsById.values()).some(
       (totals) => totals !== undefined,
     );
-  // Changes adds 112px of fixed cells. Delay the full layout by that much
-  // beyond the 760px no-Changes breakpoint so nested titles and workflow
-  // progress retain the same room. Keep Workspace when Changes is absent.
   const columns =
     requestedColumns === 'full' &&
     showChanges &&

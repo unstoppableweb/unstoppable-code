@@ -1,23 +1,3 @@
-// ---------------------------------------------------------------------------
-// Web core Add repository (CAN-5710 part C).
-//
-// `core.workspace.composition.combine` (its worktree form) and
-// `core.workspace.composition.retry` over the cloud combine journal the REST
-// routes use (`cloudWorktreeCombineService`, REG-3113), plus the combine's
-// operation record that `core.operation.get` and `.cancel` read. The service
-// stays the only writer and keeps its own checks: the owner (live
-// organization membership included), funding, the rollout switch
-// (`CLOUD_WORKTREE_COMBINE_ENABLED`, consulted only for a new operation) and
-// the worktree's lifecycle revision under its lock.
-//
-// The cloud operation id is derived from the principal and the idempotency
-// key, so a same-key retry resumes the same journal row: the cloud replays a
-// matching request and refuses another one, which is the catalog's key reuse.
-// A replay sends the lifecycle revision the journal froze, never a fresh one.
-// Starting, cancelling and retrying wake or stop a billable sandbox, so they
-// require the same-origin wake proof the REST routes require.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS,
@@ -66,26 +46,21 @@ import {
 const definitions = CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS;
 export const WEB_CORE_COMBINE_KIND = 'core.workspace.composition.combine';
 
-/** A combine journal row the caller owns, as the operation reads need it. */
 export interface WebCoreCombineJournal {
   readonly operationId: string;
   readonly worktreeId: string;
   readonly sourceWorkspaceId: string;
-  /** The lifecycle revision the first request was admitted at. */
   readonly expectedRevision: number;
   readonly status: CloudWorktreeCombineStatus;
-  /** The journal's own revision, which moves with every visible change. */
   readonly revision: number;
   readonly createdAt: Date;
   readonly updatedAt: Date;
 }
 
-/** The cloud reads and writes these operations use; injectable for tests. */
 export interface WebCoreCombineDeps extends Pick<
   WebCoreWorkspaceCommandDeps,
   'readWorktree'
 > {
-  /** The caller's journal for `operationId`; null when absent or not theirs. */
   readonly findCombine: (
     userId: number,
     operationId: string,
@@ -98,7 +73,6 @@ export interface WebCoreCombineDeps extends Pick<
 
 export const DEFAULT_COMBINE_DEPS: WebCoreCombineDeps = {
   readWorktree: COMMAND_DEPS.readWorktree,
-  // Loaded lazily: the store and the cloud services bring the persistence layer.
   findCombine: async (userId, operationId) => {
     if (!isUuid(operationId)) return null;
     const { prisma } = await import('@/lib/prisma');
@@ -140,10 +114,6 @@ export const DEFAULT_COMBINE_DEPS: WebCoreCombineDeps = {
   withIdempotency: COMMAND_DEPS.withIdempotency,
 };
 
-// ---------------------------------------------------------------------------
-// Refusals
-// ---------------------------------------------------------------------------
-
 function unsupported(field: string, message: string): WebCoreError {
   return refuse('capability_unavailable', message, {
     details: { unsupported: [field] },
@@ -156,14 +126,11 @@ function combineNotFound(
   return refuse('not_found', message, { code: 'core.workspace.notFound' });
 }
 
-/** A combine service refusal as the catalog's typed error; anything else propagates. */
 async function combineRefusal(error: unknown): Promise<WebCoreError> {
   if (error instanceof WebCoreError) return error;
   if (error instanceof CloudNotFoundError) return combineNotFound();
   if (error instanceof WorkOwnerRefusedError)
     return refuse('permission_denied', error.message);
-  // Each keeps the REST route's code as details.cloudCode, which the
-  // browser's Add repository reads as the route's (CAN-6093).
   if (error instanceof CloudWorktreeError)
     switch (error.code) {
       case 'cloud-worktree-changed':
@@ -196,7 +163,6 @@ async function combineRefusal(error: unknown): Promise<WebCoreError> {
           retry: { kind: 'after_refresh', resource: 'core.worktree.get' },
         });
     }
-  // Only an unmapped error gets here, once the cloud services are loaded.
   const { CloudAccountProvisioningError } =
     await import('@/lib/cloud/cloud-service');
   if (error instanceof CloudAccountProvisioningError)
@@ -209,7 +175,6 @@ async function combineRefusal(error: unknown): Promise<WebCoreError> {
     });
   const { CloudBillingError, CloudOwnKeyLimitError } =
     await import('@/lib/cloud/cloud-billing');
-  // The REST 402: nothing changes until the user adds funds.
   if (error instanceof CloudBillingError)
     return refuse('failed_precondition', error.message, {
       code: 'core.workspace.invalidState',
@@ -233,11 +198,6 @@ async function call<Result>(run: () => Promise<Result>): Promise<Result> {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Projections
-// ---------------------------------------------------------------------------
-
-/** The combine result's coarse state. */
 const COMBINE_STATES = {
   pending: 'running',
   committed: 'running',
@@ -250,7 +210,6 @@ const COMBINE_STATES = {
   CoreWorkspaceCompositionCombineResult['operation']['state']
 >;
 
-/** The operation record's status: a combine waiting for the user is paused. */
 const OPERATION_STATUSES = {
   pending: 'running',
   committed: 'running',
@@ -260,7 +219,6 @@ const OPERATION_STATUSES = {
   cancelled: 'cancelled',
 } as const satisfies Record<CloudWorktreeCombineStatus, OperationStatus>;
 
-/** Where the worktree is now: the destination once the move committed. */
 export function combineResult(
   answer: CloudWorktreeCombineAnswer,
   journal: Pick<WebCoreCombineJournal, 'worktreeId' | 'sourceWorkspaceId'>,
@@ -302,7 +260,6 @@ function combineFailure(
   };
 }
 
-/** The combine as `core.operation.get` and `.cancel` answer it. */
 export function combineOperationRecord(
   session: WebCoreSession,
   journal: WebCoreCombineJournal,
@@ -316,7 +273,6 @@ export function combineOperationRecord(
     operationId: journal.operationId,
     kind: WEB_CORE_COMBINE_KIND,
     status,
-    // The record revision starts at 1; the journal's starts at 0.
     revision: answer.operation.revision + 1,
     parentOperationId: null,
     rootOperationId: journal.operationId,
@@ -326,7 +282,6 @@ export function combineOperationRecord(
     scope: { workspaceId: result.workspaceId, worktreeId: result.worktreeId },
     origin: { kind: 'client', sourceId: session.principalId },
     owner: { kind: 'principal', id: session.principalId },
-    // The cloud journal is keyed by the derived id, not the client's key.
     receipt: {
       idempotencyKey: null,
       acceptedAt: journal.createdAt.toISOString(),
@@ -343,10 +298,6 @@ export function combineOperationRecord(
   };
 }
 
-/**
- * The caller's combine for `core.operation.get`, advanced as the REST read
- * advances it; null when the id names no combine of theirs.
- */
 export async function readWebCoreCombineOperation(
   session: WebCoreSession,
   operationId: string,
@@ -362,7 +313,6 @@ export async function readWebCoreCombineOperation(
   return combineOperationRecord(session, read ?? journal, answer);
 }
 
-/** `core.operation.cancel` of the caller's combine `journal`. */
 export async function cancelWebCoreCombine(
   session: WebCoreSession,
   journal: WebCoreCombineJournal,
@@ -384,7 +334,6 @@ export async function cancelWebCoreCombine(
     });
   const service = await deps.service();
   const userId = session.user.id;
-  // A finished combine is only read, so it needs no wake proof.
   if (journal.status === 'completed' || journal.status === 'cancelled') {
     const answer = await operationCall(() =>
       service.read(userId, journal.worktreeId, journal.operationId),
@@ -394,12 +343,9 @@ export async function cancelWebCoreCombine(
       outcome: 'already-terminal',
     };
   }
-  // The operation catalog's strict details carry no wake reason.
   if (!hasWakeProof(session))
     throw refuse('permission_denied', WAKE_PROOF_MESSAGE);
   const requestedAt = new Date().toISOString();
-  // The record revision is the journal's plus one; the CANCEL's own
-  // compare-and-set checks it, so a journal that moved since is a conflict.
   const answer = await operationCall(() =>
     service.cancel(
       userId,
@@ -444,11 +390,6 @@ export async function cancelWebCoreCombine(
   };
 }
 
-/**
- * A combine call answered in the operation catalog's terms: its codes are
- * `core.operation.*`, so a vanished journal is `core.operation.notFound` and
- * a combine code is dropped, keeping the kind and the reason.
- */
 async function operationCall<Result>(
   run: () => Promise<Result>,
 ): Promise<Result> {
@@ -484,10 +425,6 @@ async function operationCall<Result>(
   }
 }
 
-// ---------------------------------------------------------------------------
-// The commands
-// ---------------------------------------------------------------------------
-
 export async function combineWebCoreWorktree(
   session: WebCoreSession,
   params: CoreWorkspaceCompositionCombineParams,
@@ -507,7 +444,6 @@ export async function combineWebCoreWorktree(
   if (new Set(added).size !== added.length)
     throw refuse('invalid_argument', 'addWorkspaceIds must be distinct.');
   requireWakeProof(session);
-  // Cloud ids are UUIDs: any other id names nothing the caller owns.
   if (!isUuid(params.worktreeId) || !added.every((id) => isUuid(id)))
     throw combineNotFound();
   const worktreeId = canonicalizeUuid(params.worktreeId);
@@ -522,7 +458,6 @@ export async function combineWebCoreWorktree(
   let expectedWorktreeRevision: number | undefined;
   let sourceWorkspaceId: string;
   if (saved !== null) {
-    // A same-key retry: the journal's own request decides, before any read.
     if (saved.worktreeId !== worktreeId)
       throw await combineRefusal(
         new CloudWorktreeError('cloud-worktree-idempotency-conflict'),
@@ -536,7 +471,6 @@ export async function combineWebCoreWorktree(
       throw await combineRefusal(
         new CloudWorktreeError('cloud-worktree-changed'),
       );
-    // The claim checks both revisions again under the worktree lock.
     expectedRevision = read.summary.lifecycleRevision;
     expectedWorktreeRevision = params.expectedRevision;
     sourceWorkspaceId = read.summary.workspaceId;
@@ -564,7 +498,6 @@ export async function retryWebCoreCombine(
   try {
     return await keyedRetry(session, params, deps);
   } catch (error) {
-    // The catalog's code for a reused key, not the store's generic refusal.
     if (
       error instanceof WebCoreError &&
       error.payload.message === WEB_CORE_KEY_REUSED_MESSAGE
@@ -609,14 +542,12 @@ export const WEB_CORE_WORKSPACE_COMBINE_OPERATIONS = {
     'core.workspace.composition.combine',
     definitions['core.workspace.composition.combine'],
     ({ session, params }) => combineWebCoreWorktree(session, params),
-    // Hidden while Cloud Git is off, as the REST combine is.
     isCloudGitEnabled,
   ),
   'core.workspace.composition.retry': defineWebCoreOperation(
     'core.workspace.composition.retry',
     definitions['core.workspace.composition.retry'],
     ({ session, params }) => retryWebCoreCombine(session, params),
-    // Hidden while Cloud Git is off, as the REST combine is.
     isCloudGitEnabled,
   ),
 };

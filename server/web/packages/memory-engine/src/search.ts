@@ -15,10 +15,6 @@ import type {
   SearchDiagnostics,
 } from './types';
 
-/**
- * The deterministic order lane failures are reported in
- * `diagnostics.laneErrors`, regardless of which lane settled first.
- */
 const LANE_ERROR_ORDER = [
   'lexical',
   'graph-seeds',
@@ -46,8 +42,6 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
       timeoutMs,
     );
   });
-  // Race rather than re-wrap so the reranker's own rejection reaches the caller
-  // untouched: cancellation is recognised by identity with `signal.reason`.
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
@@ -69,25 +63,7 @@ export async function retrieveMemory(
       stageTimingsMs[stage] = now() - start;
     }
   };
-  // Lexical lanes only ever score SHORT text: per-row trigram/word_similarity
-  // scoring is O(corpus × query length), so the enriched multi-line query
-  // (context lines for the embedder/reranker) must never reach them. The
-  // embedder and reranker keep receiving the full `query.text`.
   const lexicalText = lexicalQueryText(query);
-  // Everything that does not need the embedding starts before the embed round
-  // trip rather than after it. The lexical fact lanes and the graph lane's
-  // entity match are sequential scans over the org's corpus, so leaving them
-  // behind the embed put a growing, corpus-proportional cost on the critical
-  // path; run concurrently they hide inside the embed round trip entirely and
-  // only the embedding-dependent remainder is left to wait for.
-  // Per-lane fault isolation: ordinary retrieval-lane failures degrade to an
-  // empty result for that lane (recorded in `diagnostics.laneErrors`) instead
-  // of failing the whole retrieval. Suppression is the deliberate exception:
-  // an unknown suppression state fails the final candidate set closed. The
-  // `.catch` handlers are attached synchronously at creation, so these
-  // early-started promises can never surface an unhandled rejection no matter
-  // which lane or the embed settles (or fails) first — this subsumes the
-  // previous void-catch guards.
   const failedLanes = new Set<RetrievalLane>();
   const laneErrorDetails = new Map<RetrievalLane, ErrorClass>();
   const failLane = (lane: RetrievalLane, error: unknown): void => {
@@ -108,23 +84,15 @@ export async function retrieveMemory(
     deps.store.matchGraphEntitiesByText({
       organizationId: query.organizationId,
       text: lexicalText,
-      // Over-fetch relative to the final seed budget so an entity that only
-      // reaches the top seeds once its vector score is taken into account is
-      // still a candidate when the two branches are merged in `graphSearch`.
       limit: MEMORY_CONSTANTS.GRAPH_ENTITY_MATCH_LIMIT * 4,
     }),
   ).catch((error: unknown): GraphEntitySeed[] => {
-    // The graph lane still runs with empty seeds (its vector branch still
-    // contributes) whenever the embedding is available.
     failLane('graph-seeds', error);
     return [];
   });
   const suppressedPromise = timed('suppression', () =>
     deps.store.listSuppressedFactIds(query.organizationId),
   ).catch((error: unknown): null => {
-    // Suppression is a mandatory content-control filter. Preserve the lane
-    // diagnostic, but use null to distinguish "unknown" from a successful
-    // lookup that found no suppressed facts.
     failLane('suppression', error);
     return null;
   });
@@ -137,14 +105,7 @@ export async function retrieveMemory(
     );
     embedding = first;
   } catch (error) {
-    // Cancellation is not an outage: propagate it so a shutting-down caller
-    // does not pay for a lexical-only retrieval and rerank nobody will read.
     if (isCancellation(error, deps.signal)) throw error;
-    // Without an embedding the vector and graph lanes cannot run at all
-    // (their SQL cannot take an empty vector), so they stay empty; the
-    // lexical lanes and suppression still serve, and the reranker still runs
-    // over the lexical candidates so tauRerank quality gating is preserved.
-    // 'embed' alone describes this — 'vector'/'graph' are not also recorded.
     failLane('embed', error);
   }
   const embedFailed = failedLanes.has('embed');
@@ -161,10 +122,6 @@ export async function retrieveMemory(
         failLane('vector', error);
         return [];
       });
-  // `graphSeedsPromise` never rejects (its catch is attached above), so the
-  // trailing catch here records only `graphSearch` failures. The embed-failed
-  // branch still awaits the seeds so a late seed failure is recorded
-  // deterministically before diagnostics are built.
   const graphPromise: Promise<RankedFact[]> = embedFailed
     ? graphSeedsPromise.then((): RankedFact[] => [])
     : graphSeedsPromise
@@ -173,8 +130,6 @@ export async function retrieveMemory(
             deps.store.graphSearch({
               organizationId: query.organizationId,
               embedding: embedding ?? [],
-              // `text` only backs the store's lexical fallback branch (unused
-              // here because seeds are precomputed), so it too must stay short.
               text: lexicalText,
               laneLimit: MEMORY_CONSTANTS.LANE_LIMIT,
               lexicalSeeds,
@@ -197,9 +152,6 @@ export async function retrieveMemory(
     return detail === undefined ? [] : [{ lane, ...detail }];
   });
   const lanes = { vector, fts: lexical.fts, trigram: lexical.trigram, graph };
-  // Suppression happens after the RRF merge but before the rerank slice, so a
-  // suppressed fact neither consumes a reranker slot nor pushes an eligible
-  // fact out of the candidate window.
   const suppressed = new Set(suppressedIds ?? []);
   const merged =
     suppressedIds === null
@@ -207,10 +159,6 @@ export async function retrieveMemory(
       : rrfMerge(lanes)
           .filter((item) => !suppressed.has(item.fact.id))
           .slice(0, MEMORY_CONSTANTS.RERANK_CANDIDATES);
-  // vectorCosine is only populated for facts surfaced by the vector lane. Gate on
-  // the strongest vector match in the candidate set rather than strictly the
-  // RRF-top item, so a strong vector hit is not discarded just because a
-  // lexical-only match happens to rank first under RRF.
   const topCosineScore = merged.reduce<number | null>((max, item) => {
     if (item.vectorCosine === null) return max;
     return max === null ? item.vectorCosine : Math.max(max, item.vectorCosine);
@@ -232,12 +180,6 @@ export async function retrieveMemory(
   let rerankUsed = false;
   let rerankError: ErrorClass | undefined;
   let topRerankScore: number | null = null;
-  // Skip the reranker's ~350ms network round trip entirely when the strongest
-  // cosine candidate already clears the cosine gate with margin to spare — the
-  // decision lives here, where the merged candidates and their cosines exist,
-  // so the reranker call is never made. Gating then takes the existing
-  // cosine path (`rerankUsed` stays false). Config default (absent/null
-  // margin) keeps current behavior.
   const skipMargin = deps.config.rerankSkipCosineMargin;
   const rerankSkipped =
     typeof skipMargin === 'number' &&
@@ -275,7 +217,6 @@ export async function retrieveMemory(
     } catch (error) {
       if (isCancellation(error, deps.signal)) throw error;
       rerankError = errorClass(error);
-      // The specified read-path degradation is RRF order plus cosine gating.
     }
   }
 
@@ -304,7 +245,6 @@ export async function retrieveMemory(
       stageTimingsMs,
       injectedFactIds: [],
       topScores,
-      // Omit the field entirely when every lane succeeded.
       ...(laneErrors.length > 0 ? { laneErrors, laneErrorClasses } : {}),
       ...(rerankError === undefined ? {} : { rerankError }),
     },
@@ -325,11 +265,6 @@ export async function searchMemory(
   const gateScore = rerankUsed
     ? (retrieval.diagnostics.topRerankScore ?? 0)
     : (retrieval.diagnostics.topCosineScore ?? 0);
-  // Cosine operating point: a deliberate skip already proved the strongest
-  // cosine cleared tauCosine plus a margin, so it keeps tauCosine. A reranker
-  // FAILURE is different — during an outage the weaker scorer should demand
-  // MORE confidence, not equal: a wrong injection is worse than none, so the
-  // outage path gates on tauCosineOutage when configured.
   const cosineTau = rerankSkipped
     ? deps.config.tauCosine
     : (deps.config.tauCosineOutage ?? deps.config.tauCosine);
@@ -338,8 +273,6 @@ export async function searchMemory(
     tau === null
       ? []
       : retrieval.postRerank.filter((candidate) => {
-          // Graph-only facts deliberately remain ineligible when reranking
-          // degrades and cosine gating is the only available confidence signal.
           const score = rerankUsed
             ? candidate.rerankScore
             : candidate.vectorCosine;
@@ -360,13 +293,6 @@ export async function searchMemory(
     block === null
       ? []
       : selected.slice(0, block.facts.length).map((item) => item.fact.id);
-  // Shadow the cosine fallback path when the reranker actually ran and
-  // a cosine outage operating point is available, so operators can measure
-  // how often the real outage fallback would agree with the reranker without
-  // any extra network or DB calls. Per-fact vectorCosine must clear the outage
-  // override (or normal tauCosine fallback), lexical-only candidates remain
-  // ineligible, and the gate uses the strongest cosine with the same maxFacts
-  // cap and RRF/preRerank order.
   let cosineShadow: NonNullable<SearchDiagnostics['cosineShadow']> | undefined;
   const tauCosine = deps.config.tauCosineOutage ?? deps.config.tauCosine;
   if (rerankUsed && tauCosine !== null) {
@@ -395,8 +321,6 @@ export async function searchMemory(
     injectedFactIds,
     ...(cosineShadow === undefined ? {} : { cosineShadow }),
   };
-  // Candidates ride on the return value, not diagnostics, so the engine's
-  // search log and the v1 route's diagnostics projection stay unchanged.
   const postRerank = retrieval.postRerank;
   return {
     block,

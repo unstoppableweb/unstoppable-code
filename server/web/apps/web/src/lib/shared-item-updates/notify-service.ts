@@ -33,18 +33,6 @@ import {
 } from './subscription-service';
 import { createSharedItemUnsubscribeToken } from './unsubscribe-token';
 
-/**
- * Emails the people who installed a shared item when its owner ships a new
- * version.
- *
- * Delivery is at most once per (user, item, hash) in a row: each recipient is
- * claimed with a compare-and-set on `lastNotifiedContentHash` before the send,
- * and a send that fails after the claim is logged and not retried. Only the
- * last notified hash is kept, so a hash that returns after a different one
- * (A to B to C to B) emails again. A revert to a hash the recipient already
- * has is suppressed. Every update emails, with no throttling.
- */
-
 export type SharedItemUpdateTrigger =
   | 'revision'
   | 'public-pin'
@@ -52,21 +40,15 @@ export type SharedItemUpdateTrigger =
 
 export interface SharedItemUpdatedInput {
   kind: SharedItemKind;
-  /** Internal id of the item (the WorkspaceTemplateShare id for templates). */
   itemId: number;
-  /** The hash the update produced. */
   contentHash: string;
-  /** Who saved the update. Never emailed about their own change. */
   actorUserId: number;
   trigger: SharedItemUpdateTrigger;
 }
 
-/** Recipients are read in pages so a popular public item never loads at once. */
 export const RECIPIENT_PAGE_SIZE = 200;
 
-/** Matches the worker schema's name limits. */
 const MAX_DISPLAY_LENGTH = 256;
-/** A public owner without an enabled public profile is never named. */
 const PUBLIC_OWNER_FALLBACK = 'The creator';
 const TEAM_OWNER_FALLBACK = 'A teammate';
 const ITEM_NAME_FALLBACK = 'Untitled';
@@ -75,11 +57,6 @@ const log = loggerFor('shared-item-updates/notify');
 
 type SharedItemUpdateScheduler = (task: () => Promise<void>) => void;
 
-/**
- * Runs the work after the response, like `lib/portal/event-service.ts`. Outside
- * a request (a script or background job) Next's `after()` throws, so the work
- * runs detached instead. The task never rejects.
- */
 const defaultScheduler: SharedItemUpdateScheduler = (task) => {
   try {
     after(task);
@@ -92,15 +69,9 @@ const scheduler = defaultScheduler;
 function warn(event: string, meta: Record<string, unknown>): void {
   try {
     log.warn(event, meta);
-  } catch {
-    // Observability must never reach the owner's save.
-  }
+  } catch {}
 }
 
-/**
- * Schedule update emails for an item after the caller's transaction commits.
- * Never throws, synchronously or asynchronously, into the caller.
- */
 export function notifySharedItemUpdated(input: SharedItemUpdatedInput): void {
   const meta = { kind: input.kind, trigger: input.trigger };
   try {
@@ -124,10 +95,8 @@ type OwnerLabel =
     };
 
 interface NotifiableItem {
-  /** The item's own external id, for the delivery business key. */
   readonly externalId: string;
   readonly name: string;
-  /** The hash recipients would move to now. */
   readonly contentHash: string;
   readonly path: string;
   readonly owner: OwnerLabel;
@@ -187,10 +156,6 @@ function publicPinItem(
   };
 }
 
-/**
- * Revisions notify only for TEAM and ORGANIZATION owners. A USER-owned item's
- * installers came through its public share, which notifies on re-pin instead.
- */
 function isSharedOwner(row: { ownerType: string }): boolean {
   return row.ownerType !== 'USER';
 }
@@ -309,11 +274,6 @@ async function loadRevisionItem(
   }
 }
 
-/**
- * The public share's current pin. Paths use the id the public page and the
- * desktop hold: the share id for automations and agents, the item id
- * otherwise.
- */
 async function loadPublicPinItem(
   kind: SharedItemKind,
   itemId: number,
@@ -349,11 +309,6 @@ async function loadPublicPinItem(
   }
 }
 
-/**
- * The template read check, loaded lazily. The template service imports this
- * module, so a static import would be a cycle, and it would pull the cloud
- * service into every item service that imports this one.
- */
 async function loadTemplateReadCheck(): Promise<
   typeof WorkspaceTemplateService.canReadWorkspaceTemplateShare
 > {
@@ -412,7 +367,6 @@ function loadNotifiableItem(
   }
 }
 
-/** Trimmed, single-line and within the worker's length limit, or `null`. */
 function displayText(value: string | null | undefined): string | null {
   const text = (value ?? '').replace(/\s+/g, ' ').trim();
   return text === '' ? null : text.slice(0, MAX_DISPLAY_LENGTH).trim();
@@ -436,10 +390,6 @@ async function resolveOwnerName(
   return displayText(actor?.name) ?? TEAM_OWNER_FALLBACK;
 }
 
-/**
- * Not yet notified about `hash` and not already on it. The NULL case is
- * written out because Prisma's `not` would drop never-notified rows.
- */
 function pendingForHash(
   hash: string,
 ): Prisma.SharedItemUpdateSubscriptionWhereInput {
@@ -460,10 +410,6 @@ interface RecipientRow {
   user: { externalId: string; email: string };
 }
 
-/**
- * Deliver one update. Exported for tests and for callers that already run in
- * the background; product code calls {@link notifySharedItemUpdated}.
- */
 export async function deliverSharedItemUpdate(
   input: SharedItemUpdatedInput,
 ): Promise<void> {
@@ -474,8 +420,6 @@ export async function deliverSharedItemUpdate(
     return;
   }
   const item = await loadNotifiableItem(input);
-  // Gone, or a newer update already replaced this hash. The newer trigger
-  // handles its own hash.
   if (!item || item.contentHash !== input.contentHash) return;
 
   const hash = input.contentHash;
@@ -489,8 +433,6 @@ export async function deliverSharedItemUpdate(
           ...subscriptionsForItemWhere(input.kind, input.itemId),
           id: { gt: cursor },
           userId: { not: input.actorUserId },
-          // Cloud workspaces are tombstoned, never deleted, so an archived,
-          // trashed or purged workspace no longer counts as an install.
           installs: {
             some: {
               OR: [
@@ -525,8 +467,6 @@ export async function deliverSharedItemUpdate(
           baseUrl,
         });
       } catch {
-        // One recipient's failed check or claim must not cost the rest
-        // their email. An unclaimed row stays eligible for the next update.
         warn('shared_item_update.recipient_failed', {
           kind: input.kind,
           trigger: input.trigger,
@@ -539,11 +479,6 @@ export async function deliverSharedItemUpdate(
   }
 }
 
-/**
- * The recipient as an API principal, or `null` unless ACTIVE. Loaded lazily:
- * the item services import this module, and the session bridge pulls in the
- * auth stack, which those services must not load at import time.
- */
 async function loadRecipientPrincipal(
   userId: number,
 ): Promise<CurrentCanopyApiUser | null> {
@@ -565,12 +500,9 @@ async function notifyRecipient(
   const email = recipient.user.email.trim();
   if (email === '') return;
 
-  // Access at send time, not install time. A lost membership skips silently
-  // and leaves the row unclaimed.
   const user = await loadRecipientPrincipal(recipient.userId);
   if (!user || isGuestPrincipal(user) || !item.canRead(user)) return;
 
-  // Built before the claim, so a configuration error never consumes it.
   const data: SharedItemUpdateEmailData = {
     itemName: context.itemName,
     itemKind: input.kind,
@@ -586,8 +518,6 @@ async function notifyRecipient(
     ),
     unsubscribeAllUrl: sharedItemUnsubscribeUrl(
       context.baseUrl,
-      // Names the subscription too, so this link's page can still mute
-      // just this item when the recipient chooses that button.
       createSharedItemUnsubscribeToken({
         userExternalId: recipient.user.externalId,
         scope: 'all',
@@ -602,8 +532,6 @@ async function notifyRecipient(
   });
   if (claimed.count !== 1) return;
 
-  // Claimed and not retried, so this hash is not sent again in a row. The
-  // sender logs and swallows publish failures itself.
   await sendSharedItemUpdateEmail({
     email,
     businessKey: sharedItemUpdateBusinessKey({

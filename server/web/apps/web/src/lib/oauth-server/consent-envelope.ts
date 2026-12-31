@@ -7,8 +7,6 @@ import {
 } from './authorization-contract';
 
 const CONSENT_DOMAIN = 'canopy-mcp-consent\0';
-// Covers the largest request the HTTP layer accepts (a 16 KiB request line
-// plus the snapshot's decoded copies of its fields); seal and open share it.
 const MAX_TOKEN_LENGTH = 64 * 1024;
 const FUTURE_CLOCK_SKEW_MS = 60 * 1000;
 const SNAPSHOT_KEYS = [

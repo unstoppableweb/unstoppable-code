@@ -21,12 +21,6 @@ export interface SidebarActivityModeToggleProps {
   readonly className?: string;
 }
 
-/**
- * The bell that turns Activity on and off. Renders nothing unless the
- * capability and a host are both present. Each host places exactly one:
- * beside the context switcher when present, otherwise in the desktop
- * titlebar or Portal sidebar header.
- */
 export function SidebarActivityModeToggle({
   host,
   capabilities,
@@ -46,10 +40,7 @@ export function SidebarActivityModeToggle({
         foreground={foreground}
         data-testid="sidebar-activity-toggle"
         onClick={(): void =>
-          toggle(
-            prepareSidebarActivityLoader(host, capabilities),
-            host.sessionKey,
-          )
+          toggle(prepareSidebarActivityLoader(host), host.sessionKey)
         }
       />
     </span>

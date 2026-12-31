@@ -10,12 +10,6 @@ interface TeamSettingsPageProps {
   params: Promise<{ orgId: string }>;
 }
 
-/**
- * `/organization/[orgId]/settings` — organization configuration (usage settings, danger
- * zone). Members and teams are now their own first-class tabs. Thin
- * server component: loads/validates via {@link loadTeamPageData}, then renders
- * the shared settings page.
- */
 export default async function TeamSettingsPage({
   params,
 }: TeamSettingsPageProps): Promise<JSX.Element> {
@@ -24,7 +18,6 @@ export default async function TeamSettingsPage({
     loadTeamPageData(orgId, { allowPersonal: true }),
     loadAiGatewayEnabled(),
   ]);
-  // Personal's only Settings page is AI gateway.
   if (
     data.isPersonal === true &&
     !canAccessAiGatewaySettings({

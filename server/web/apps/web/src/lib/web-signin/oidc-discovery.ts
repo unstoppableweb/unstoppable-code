@@ -180,7 +180,6 @@ async function fetchAndValidate(
   }
 }
 
-/** Strictly validate and briefly cache the configured OIDC discovery document. */
 export function loadOidcMetadata(
   options: LoadOidcMetadataOptions = {},
 ): Promise<ResolvedOidcMetadata> {

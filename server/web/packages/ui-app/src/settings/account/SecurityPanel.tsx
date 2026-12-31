@@ -50,7 +50,6 @@ import { SignInMethodRow, passwordSubtitle } from './sign-in-rows';
 
 const SECURITY_ERROR_SCOPE = 'settings.account.security';
 const PASSWORD_SAVED = 'Password saved.';
-/** Password failures with their own copy on both set and change. */
 const PASSWORD_KNOWN_ERRORS = [
   { serverCode: PASSWORD_COMPROMISED_CODE, copy: PASSWORD_COMPROMISED_ERROR },
   {
@@ -63,31 +62,23 @@ const PASSWORD_KNOWN_ERRORS = [
   },
 ] as const;
 
-/** Failures of removing a sign-in method that have their own copy. */
 const REMOVE_AUTH_SOURCE_KNOWN_ERRORS: readonly KnownSettingsError[] = [
   {
-    // The route refuses to remove the account's last sign-in method.
     status: 400,
     copy: LAST_AUTH_SOURCE_ERROR,
   },
 ];
 
-/** Content under a row that names a thing, aligned with its title. */
 export const SIGN_IN_ROW_DETAIL_CLASS = 'flex flex-col gap-3 pl-8';
 
 type Status = 'loading' | 'ready' | 'error';
 
-/** Human-friendly linked-on date; falls back to the raw value when unparseable. */
 export function formatLinkedDate(value: string): string {
   const ms = Date.parse(value);
   if (Number.isNaN(ms)) return value;
   return new Date(ms).toLocaleDateString();
 }
 
-/**
- * A linked method's list key: its provider and account, since one provider
- * can have several accounts linked. A React key only, never rendered.
- */
 function authSourceKey(source: AuthSource): string {
   return `${source.providerId}:${source.accountId}`;
 }
@@ -95,38 +86,13 @@ function authSourceKey(source: AuthSource): string {
 export interface SecurityPanelProps {
   brandDisplayName: string;
   emailPasswordAuthEnabled: boolean;
-  /**
-   * The social providers this host can link (CAN-7959). Absent means all of
-   * them. It limits the link action only: a linked provider that isn't
-   * listed stays shown and can still be unlinked. The rows keep the
-   * providers' own order whatever order this lists them in.
-   */
   linkableProviders?: readonly SocialProviderId[];
 }
 
-/**
- * The Account page's Sign-in section: one row for each way to sign in
- * (Password, Google, GitHub, then any other linked method), Two-factor
- * authentication and API keys. Google and GitHub show Link while no such
- * account is linked and the host can link one; once linked, every linked
- * account has its own row with Remove, since one provider can have several.
- * The Password row shows only where email and password sign-in is on. Every
- * flow (the password form, two-factor setup, a new key) opens under its own
- * row.
- *
- * It owns the auth-sources read behind the method rows and the credential
- * and two-factor state. A failed read leaves API keys, which load on their
- * own, in place.
- */
 export function SecurityPanel(props: SecurityPanelProps): JSX.Element {
   return <SignInPanel settings={props} />;
 }
 
-/**
- * {@link SecurityPanel}, also while the route's sign-in settings are still
- * being read (`settings` is `null`): the auth-sources read starts at once,
- * and one skeleton stays until both have answered.
- */
 function SignInPanel({
   settings,
 }: {
@@ -140,9 +106,6 @@ function SignInPanel({
   const [data, setData] = useState<AuthSourcesResponse | null>(null);
   const [error, setError] = useState<SettingsFailure | null>(null);
 
-  // Counts the reads: only the newest one's answer is used. Every change
-  // here reads again once it is saved, so a read that started before the
-  // change cannot put a removed method back.
   const readRef = useRef(0);
 
   const refresh = useCallback(async (): Promise<void> => {
@@ -167,15 +130,12 @@ function SignInPanel({
   }, [client, errorCopy]);
 
   const retry = (): void => {
-    // Back to the loading placeholder while the read runs again.
     setStatus('loading');
     setError(null);
     void refresh();
   };
 
   useEffect(() => {
-    // Defer the initial load out of the synchronous effect body so the fetch's
-    // setState does not trigger a cascading render (mirrors ApiKeysPanel).
     const timeoutId = window.setTimeout(() => {
       void refresh();
     }, 0);
@@ -199,8 +159,6 @@ function SignInPanel({
   );
   const onChanged = (): void => void refresh();
   const socialRows = SOCIAL_PROVIDER_IDS.flatMap((provider) => {
-    // One provider can have several accounts linked: each has its own row,
-    // so each can be removed, whether or not the host can still link it.
     const linked = sources.filter((source) => source.providerId === provider);
     if (linked.length > 0) {
       return linked.map((source) => (
@@ -215,8 +173,6 @@ function SignInPanel({
       ? [<SocialProviderRow key={provider} provider={provider} />]
       : [];
   });
-  // Nothing linked and nothing this host can add: a self-hosted install with
-  // email and password off and no provider set up.
   const noSignInMethods =
     !emailPasswordAuthEnabled &&
     socialRows.length === 0 &&
@@ -272,11 +228,6 @@ function SignInPanel({
   );
 }
 
-/**
- * The Sign-in section for a route that reads its data itself (`/account`):
- * one skeleton while that read and the section's own read of the login
- * methods run, the load failure with Try again, then the section.
- */
 export function AccountSignInSection({
   signIn,
 }: {
@@ -310,7 +261,6 @@ export function AccountSignInSection({
   );
 }
 
-/** Removing one linked method: the inline confirmation and its failure. */
 interface UnlinkState {
   readonly confirming: boolean;
   readonly removing: boolean;
@@ -370,7 +320,6 @@ function useUnlink(
   };
 }
 
-/** The confirm pair that replaces Remove while a removal is being asked. */
 function UnlinkConfirm({
   unlink,
 }: {
@@ -418,7 +367,6 @@ function UnlinkError({
   );
 }
 
-/** A linked method's state line. */
 function linkedSubtitle(source: AuthSource, unlink: UnlinkState): string {
   if (unlink.confirming) return 'Remove this login method?';
   const linked = `Linked ${formatLinkedDate(source.linkedAt)}.`;
@@ -432,10 +380,6 @@ interface AuthSourceRowProps {
   onRemoved: () => void;
 }
 
-/**
- * A linked sign-in method other than a password: its mark, name and when it
- * was linked, with Remove (asked inline) while another method remains.
- */
 export function AuthSourceRow({
   source,
   onRemoved,
@@ -467,10 +411,6 @@ export function AuthSourceRow({
   );
 }
 
-/**
- * Google or GitHub while the account has no such sign-in: the row that links
- * one. Once linked, each account has its own {@link AuthSourceRow}.
- */
 function SocialProviderRow({
   provider,
 }: {
@@ -487,10 +427,6 @@ function SocialProviderRow({
         <Button
           size="compact"
           variant="ghost"
-          // The host owns the provider round trip. On web the OAuth callback
-          // returns to `/account`; the unchanged session token + valid
-          // completion cookie let the protected gate pass without
-          // re-prompting.
           onClick={() => navigation.openOAuth(provider)}
           data-testid={`account-sign-in-link-${provider}`}
         >
@@ -502,23 +438,12 @@ function SocialProviderRow({
 }
 
 interface PasswordSectionProps {
-  /** The linked email-and-password method, or `null` when none is set. */
   source: AuthSource | null;
   onChanged: () => void;
 }
 
-/** The password dialog's form, so its footer's Save submits it. */
 const PASSWORD_FORM_ID = 'account-password-form';
 
-/**
- * The Password row: Change password (or Set password for an account that
- * signs in only with a provider), with the form under the row. While the form
- * is open, a password another method can stand in for can also be removed.
- *
- * `setPassword` is server-only, so the set flow goes through Canopy's
- * `/api/account/password` route (`account.security.setPassword`); the change
- * flow is Better Auth's `changePassword` (`account.security.changePassword`).
- */
 export function PasswordSection({
   source,
   onChanged,

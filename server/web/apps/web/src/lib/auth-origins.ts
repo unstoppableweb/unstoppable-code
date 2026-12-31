@@ -10,19 +10,14 @@ function addUrlHost(target: Set<string>, value: string | undefined): void {
   if (!value) return;
   try {
     target.add(new URL(value).host);
-  } catch {
-    // Ignore malformed optional setup values; Better Auth will still validate
-    // the fallback host and surface invalid callback origins at runtime.
-  }
+  } catch {}
 }
 
 function addUrlOrigin(target: Set<string>, value: string | undefined): void {
   if (!value) return;
   try {
     target.add(new URL(value).origin);
-  } catch {
-    // See addUrlHost.
-  }
+  } catch {}
 }
 
 export function authBaseURLConfig(): {
@@ -54,7 +49,6 @@ export function authBaseURLConfig(): {
   };
 }
 
-/** Defaults to the env-selected backend; the gateway instance passes its own. */
 export function authTrustedOrigins(
   backendBase: string = resolveBackendApiBase(),
 ): string[] {

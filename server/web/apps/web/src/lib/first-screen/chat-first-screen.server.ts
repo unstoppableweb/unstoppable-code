@@ -8,9 +8,9 @@ import { respondCloudModels } from '@/lib/cloud/read-responses/models';
 import { respondCloudRetained } from '@/lib/cloud/read-responses/retained';
 import { respondCloudWorkspaceSettings } from '@/lib/cloud/read-responses/workspace-settings';
 import {
-  respondSharedWithMe,
-  respondSharedByMe,
-} from '@/lib/shared-containers/read-responses';
+  respondSharedByMeChats,
+  respondSharedWithMeChats,
+} from '@/lib/web-core/first-screen-shared-chats';
 import { loadWorkspaceContextOrganizations } from '@/lib/teams/workspace-context-organizations';
 import {
   settingsWorkspaceOf,
@@ -26,7 +26,7 @@ import {
   cloudCapabilityCatalogPath,
   cloudWorkspaceSettingsPath,
   modelCatalogPath,
-  sharedContainerListPath,
+  sharedChatListPath,
 } from './first-screen-paths';
 import {
   firstScreenBody,
@@ -47,10 +47,6 @@ import {
   trackFirstScreenLoad,
 } from './first-screen-read.server';
 
-/**
- * The opened project's stored starter prompts, picked here for the same
- * reason the generic pool is picked on the server (`suggestedPrompts.ts`).
- */
 function starterPromptsOf(
   workspaceExternalId: string,
   settings: FirstScreenRead | undefined,
@@ -62,14 +58,6 @@ function starterPromptsOf(
     : { workspaceExternalId, prompts: pickSuggestedPrompts(stored) };
 }
 
-/**
- * The chat surface's first-screen data: what its stage-one bootstrap reads
- * (retained items, the model catalog, shared listings) and, for the project
- * the surface opens on, its settings and capability catalog and the account's
- * MCP rows. The project is the one the browser opens on: the route chat's,
- * the selection cookie's, or the default the browser picks from the same
- * listing (`chat-first-screen-target.ts`).
- */
 const readChatFirstScreen = cache(
   async (routeChatId: string | null): Promise<FirstScreenPayload | null> => {
     try {
@@ -77,8 +65,6 @@ const readChatFirstScreen = cache(
       if (user === null) return null;
       const [app, organizations] = await Promise.all([
         loadAppFirstScreen().promise,
-        // The organizations the chat surface lists shared chats for, read as
-        // the protected layout reads them.
         loadWorkspaceContextOrganizations(user).catch(() => []),
       ]);
       if (app === null) return null;
@@ -141,15 +127,15 @@ const readChatFirstScreen = cache(
         specs.push(
           {
             name: 'shared-with-me',
-            path: sharedContainerListPath('shared-with-me', organizationId),
+            path: sharedChatListPath('shared-with-me', organizationId),
             family: 'account',
-            respond: respondSharedWithMe,
+            respond: respondSharedWithMeChats(organizationId),
           },
           {
             name: 'shared-by-me',
-            path: sharedContainerListPath('shared-by-me', organizationId),
+            path: sharedChatListPath('shared-by-me', organizationId),
             family: 'account',
-            respond: respondSharedByMe,
+            respond: respondSharedByMeChats(organizationId),
           },
         );
       }

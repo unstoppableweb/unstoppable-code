@@ -33,8 +33,6 @@ import {
   type RemoteReadTarget,
 } from './target';
 
-// Full schema-sized display text stays below the 64 KiB MCP result ceiling
-// when each page is limited to this many summaries.
 const MAX_RESULT_PAGE_ITEMS = 14;
 
 type PipelineListInput = HostPipelineListInput;
@@ -90,8 +88,6 @@ function newestRuns(
     const observedAt = runObservedAt(run);
     const previous = latest.get(run.pipelineId);
     if (observedAt === null) {
-      // The desktop list is newest-first. Retain its first timestamp-less run
-      // unless a later row supplies a trustworthy timestamp.
       if (previous === undefined) latest.set(run.pipelineId, run);
       continue;
     }
@@ -151,9 +147,6 @@ async function projectPipelines(
 ): Promise<PipelineSummary[]> {
   const eligible = pipelines.filter(
     (pipeline) =>
-      // Shared rows come from the desktop's selected organization and are
-      // stamped with the requested project's IDs without owner facts, so the
-      // connection's organization policy cannot be applied to them.
       pipeline.origin !== 'shared' &&
       pipeline.workspaceLocalId === target.localWorkspaceId &&
       (target.localWorktreeId === null ||
@@ -235,12 +228,6 @@ async function projectPipelines(
   return output;
 }
 
-/**
- * A direct remote's pipelines: the same worktree reads the desktop's Portal
- * pipeline commands run (`pipelines:list-for-worktree`, then its runs when a
- * worktree was named), projected by {@link projectPipelines}. Without a
- * worktree the computer lists its project default worktree, as on Portal.
- */
 async function loadDirectPipelines(
   context: ServerAuthorizedToolContext,
   target: RemoteReadTarget,
@@ -288,7 +275,6 @@ async function loadDirectPipelines(
   };
 }
 
-/** Shared pipeline listing core for the legacy and host-selected tools. */
 async function pipelineList(
   input: PipelineListInput,
   context: ServerAuthorizedToolContext,

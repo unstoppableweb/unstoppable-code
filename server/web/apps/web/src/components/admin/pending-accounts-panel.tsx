@@ -25,7 +25,6 @@ const LOAD_ERROR = "Couldn't load pending accounts.";
 const LOAD_MORE_ERROR = "Couldn't load more pending accounts.";
 const ACTIVATE_ERROR = "Couldn't activate this account.";
 
-/** `GET /api/admin/users/pending` (CAN-8123). */
 const pendingAccountSchema = z.object({
   externalId: z.string(),
   email: z.string(),
@@ -40,7 +39,6 @@ const pendingAccountsPageSchema = z.object({
   nextCursor: z.string().nullable(),
 });
 
-/** `POST /api/admin/users/activate` answers this with 200, 404 and 409. */
 const activateResultSchema = z.object({
   outcome: z.enum([
     'activated',
@@ -55,10 +53,6 @@ const activateResultSchema = z.object({
 export type PendingAccount = z.infer<typeof pendingAccountSchema>;
 type ActivateOutcome = z.infer<typeof activateResultSchema>['outcome'];
 
-/**
- * Why a row left the list without being activated here. The list was stale,
- * so the row goes and the banner says what happened.
- */
 const STALE_OUTCOME_MESSAGE: Readonly<
   Record<Exclude<ActivateOutcome, 'activated' | 'already_active'>, string>
 > = {
@@ -70,7 +64,6 @@ const STALE_OUTCOME_MESSAGE: Readonly<
 
 type PanelStatus = 'loading' | 'ready' | 'error';
 
-/** Sample rows the loading skeleton measures, in the real row's shape. */
 const SAMPLE_ACCOUNTS: readonly PendingAccount[] = [1, 2, 3].map((n) => ({
   externalId: `sample-${n}`,
   email: 'person@example.com',
@@ -80,10 +73,6 @@ const SAMPLE_ACCOUNTS: readonly PendingAccount[] = [1, 2, 3].map((n) => ({
   createdAt: '2026-01-01T00:00:00.000Z',
 }));
 
-/**
- * Who the confirmation names: the address, or the name when the account has
- * no address.
- */
 function confirmationSubject(account: PendingAccount): string {
   const email = account.email.trim();
   return email.length > 0 ? email : account.name.trim();
@@ -101,13 +90,6 @@ async function fetchPendingPage(
   return pendingAccountsPageSchema.parse(await res.json());
 }
 
-/**
- * Admin list of pending accounts under closed sign-up, each with an
- * `Activate` action (CAN-8123). Activation changes the status only; the
- * route refuses it when sign-up is open, and the page is not served then.
- * A failed load retries from its `ErrorBanner`; the confirmation is a
- * `ConfirmDialog`.
- */
 export function PendingAccountsPanel(): JSX.Element {
   const [status, setStatus] = useState<PanelStatus>('loading');
   const [accounts, setAccounts] = useState<PendingAccount[]>([]);
@@ -284,11 +266,6 @@ export function PendingAccountsPanel(): JSX.Element {
   );
 }
 
-/**
- * One pending account: name (or address), address, created date, an
- * unverified-email badge, an admin-role badge, and `Activate`. Exported for
- * scratch tests.
- */
 export function PendingAccountRow({
   account,
   onActivate,
@@ -311,7 +288,6 @@ export function PendingAccountRow({
           {!account.emailVerified && (
             <Badge tone="neutral">Email not verified</Badge>
           )}
-          {/* Activation keeps the role, so an admin role is called out. */}
           {account.role === 'ADMIN' && <Badge tone="warning">Admin</Badge>}
         </span>
         {name.length > 0 && hasEmail && (
@@ -341,11 +317,6 @@ interface ActivateAccountDialogProps {
   onClose: () => void;
 }
 
-/**
- * Confirmation for one activation. The dialog can't be dismissed while the
- * request runs. An answer the server understood settles the row; anything
- * else keeps the dialog open with an inline error so `Activate` can retry.
- */
 export function ActivateAccountDialog({
   account,
   onSettled,

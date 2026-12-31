@@ -1,14 +1,3 @@
-// ---------------------------------------------------------------------------
-// Linear OAuth calls for the "Unstoppable" app (CAN-10220): the authorize
-// URL, the code exchange, token refresh and revoke, and who a token is.
-// https://linear.app/developers/oauth-2-0-authentication
-//
-// PKCE (S256): the verifier is an HMAC of the attempt's state under the
-// client secret, so it needs no stored column and stays bound to that one
-// attempt: a code minted for another attempt fails the exchange.
-// Cleanup failures log reason codes only; no error or result carries a token.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash, createHmac } from 'node:crypto';
 import { loggerFor } from '@/lib/logger';
@@ -26,7 +15,6 @@ const AUTHORIZE_URL = 'https://linear.app/oauth/authorize';
 const TOKEN_URL = 'https://api.linear.app/oauth/token';
 const REVOKE_URL = 'https://api.linear.app/oauth/revoke';
 export const LINEAR_GRAPHQL_URL = 'https://api.linear.app/graphql';
-/** Inside the install store's refresh transaction timeout. */
 const REQUEST_TIMEOUT_MS = 10_000;
 
 export function linearPkce(
@@ -67,7 +55,6 @@ export interface LinearTokenGrant {
   readonly accessToken: string;
   readonly refreshToken: string;
   readonly expiresInSeconds: number;
-  /** As granted; `null` when Linear's answer names none. */
   readonly scopes: readonly string[] | null;
 }
 
@@ -142,7 +129,6 @@ async function postToken(
   }
 }
 
-/** Exchanges an authorization code; `null` on any failure. */
 export async function exchangeLinearCode(
   fetchImpl: LinearFetch,
   config: LinearAppConfig,
@@ -165,16 +151,9 @@ export async function exchangeLinearCode(
 
 export type LinearTokenRefreshResult =
   | { readonly kind: 'rotated'; readonly grant: LinearTokenGrant }
-  /** Linear refused the refresh token for good: the app must be reinstalled. */
   | { readonly kind: 'dead' }
-  /** Anything else; the stored pair is kept. */
   | { readonly kind: 'failed' };
 
-/**
- * Exchanges a refresh token for the next pair. Linear rotates refresh tokens
- * and accepts the old one again for 30 minutes, so a lost answer is retried
- * with the stored token.
- */
 export async function refreshLinearToken(
   fetchImpl: LinearFetch,
   config: LinearAppConfig,
@@ -195,7 +174,6 @@ export async function refreshLinearToken(
   return grant === null ? { kind: 'failed' } : { kind: 'rotated', grant };
 }
 
-/** Revokes an access token; logs cleanup failures without credentials. */
 export async function revokeLinearToken(
   fetchImpl: LinearFetch,
   token: string,
@@ -223,15 +201,10 @@ export async function revokeLinearToken(
 export interface LinearViewer {
   readonly id: string;
   readonly organizationId: string;
-  /** A hint for which button to show; Linear's consent screen decides. */
   readonly admin: boolean;
   readonly app: boolean;
 }
 
-/**
- * Who `token` is: for an app token the app's user in that workspace. `null`
- * on any failure or an answer that is not the expected shape.
- */
 export async function readLinearViewer(
   fetchImpl: LinearFetch,
   token: string,

@@ -64,9 +64,7 @@ export const MARKETPLACE_SNAPSHOT_TIMEOUT_MS = 30_000;
 
 export interface StagedMarketplacePlugin extends MarketplaceListingMetadata {
   harnessCompatibility?: HarnessCompatibility;
-  /** Refresh diagnostics, never persisted or serialized as plugin metadata. */
   harnessCompatibilityError?: 'classification_failed';
-  /** Database-only carry-through for unchanged upload/removal rows. Never served. */
   retainedHarnessCompatibility?: unknown;
   pluginKey: string;
   name: string;
@@ -86,14 +84,8 @@ export interface StagedMarketplacePlugin extends MarketplaceListingMetadata {
   mcpOnly: boolean;
   hooksStripped: boolean;
   syncError: string | null;
-  /** GitHub tree URL of the plugin root at the exact ingested commit. */
   sourceUrl: string | null;
-  /** Plugin manifest `license` string, verbatim and bounded; null when absent. */
   license: string | null;
-  /**
-   * The desktop's local marketplace an uploaded plugin came from (CAN-6176
-   * D13); absent or null for a synced plugin.
-   */
   desktopSource?: { id: string; label: string } | null;
 }
 
@@ -193,15 +185,8 @@ function errorPlugin(
 }
 
 const MARKETPLACE_LICENSE_MAX_CHARS = 128;
-/** Matches `marketplace_plugins.source_url VARCHAR(2048)`. */
 const MARKETPLACE_SOURCE_URL_MAX_CHARS = 2048;
 
-/**
- * Browse URL for a plugin root pinned to the commit the ingest actually read.
- * Null when the encoded URL would not fit its column: a plugin root may be up
- * to 512 characters of non-ASCII, and display-only provenance must never fail
- * a sync.
- */
 export function githubTreeUrl(
   source: GitHubMarketplaceSourceSpec,
   revision: string,
@@ -224,12 +209,6 @@ function manifestLicense(
     : null;
 }
 
-/**
- * Keep only the allowlisted plugins, in manifest order, before any plugin
- * source is resolved so skipped plugins cost no GitHub requests or budget. A
- * listed key the manifest no longer carries is an error: a seeded set must
- * shrink deliberately, never because upstream renamed something.
- */
 function selectAllowlistedPlugins(
   manifest: ParsedMarketplaceManifest,
   allowlist: readonly string[],
@@ -281,13 +260,7 @@ function sourceWithRevision(
 interface ResolvedPluginSource {
   snapshot: GitHubRepositorySnapshot;
   root: string;
-  /**
-   * Bare `owner/repo` for the advisory skill audit. The audit service indexes
-   * repositories, not commits: a pinned `owner/repo@<sha>` gets empty
-   * per-skill objects back, which reads as "unknown" for every skill.
-   */
   auditSource: string;
-  /** External plugin commit; relative plugins are already bound by the root. */
   resolvedRevision: string | null;
   sourceUrl: string | null;
 }
@@ -428,8 +401,6 @@ async function buildStagedPlugin(
           entry.path === repositoryManifestPath,
       );
       if (manifestEntry !== undefined) {
-        // The manifest itself is an unavoidable lower bound. Do not download
-        // another repository once the running marketplace budget is exhausted.
         if (
           budget.remainingFiles < 1 ||
           (manifestEntry.size ?? 0) > budget.remainingBytes
@@ -468,8 +439,6 @@ async function buildStagedPlugin(
     ) {
       throw new MarketplaceAggregateCapError();
     }
-    // The subtree filter matches the projection, so preflight counts, the
-    // download below, and every budget already see only projected content.
     const sourceTree = await readGitHubSubtree(
       resolved.snapshot,
       resolved.root,
@@ -487,12 +456,7 @@ async function buildStagedPlugin(
     ) {
       throw new MarketplaceAggregateCapError();
     }
-    // GitHub tree sizes are authoritative and let the running marketplace
-    // budget reserve bytes before blob bodies are fetched. If sizes were
-    // omitted, the downloaded count above becomes the reservation.
     sourceBytes = preflight.declaredBytes ?? downloadedBytes;
-    // Optional root listing input is separate from the runtime subtree and its
-    // preflight: an oversized README must not make a valid plugin unimportable.
     const readmePath =
       resolved.root === '.' ? 'README.md' : `${resolved.root}/README.md`;
     const readmeEntry = resolved.snapshot.entries.find(
@@ -628,7 +592,6 @@ async function buildStagedPlugin(
   }
 }
 
-/** Fetch and fully stage a source without mutating database state. */
 export async function loadMarketplaceSnapshot(
   source: MarketplaceSourceSpec,
   dependencies: MarketplaceSnapshotDependencies = {},
@@ -665,8 +628,6 @@ export async function loadMarketplaceSnapshot(
         githubFetch,
       );
       marketplaceRevision = marketplaceRepository.revision;
-      // Prefer Claude when both exist, preserving existing registrations. A
-      // present but invalid manifest must fail rather than silently fallback.
       const marketplaceEntries = marketplaceRepository.entries;
       const manifestPath = [
         '.claude-plugin/marketplace.json',
@@ -834,9 +795,7 @@ export async function loadMarketplaceSnapshot(
       partiallyKnown: 0,
       unknown: 0,
       failed: 0,
-      // Rows that failed validation or fetch carry no source evidence.
       syncFailed: 0,
-      // Every source row was recomputed; no old success is carried into sync.
       stale: 0,
     };
     for (const row of rows) {
@@ -860,10 +819,6 @@ export async function loadMarketplaceSnapshot(
       },
     });
     assertSnapshotActive(signal);
-    // The allowlist decides which plugins a confirm promotes, so it is part
-    // of the revision an operator previews: changing the seed between
-    // preview and confirm surfaces as a revision mismatch, never as a
-    // silently different plugin set.
     const allowlist =
       source.type === 'github' && source.plugins !== undefined
         ? [...new Set(source.plugins.map((key) => key.toLowerCase()))].sort()

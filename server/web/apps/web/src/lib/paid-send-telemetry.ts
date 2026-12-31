@@ -1,44 +1,25 @@
 import { browserTelemetry } from '@/lib/browser-telemetry';
 
-/**
- * Funnel actions for a send that waits on sign-in and a purchase (CAN-4769).
- *
- * `apps/web` has no PostHog client, so these go through Datadog RUM. The names
- * follow the PostHog `category:object_action` convention so a later PostHog
- * transport can reuse them unchanged. Payloads are fixed strings and booleans:
- * never prompt text or amounts.
- */
 export type PaidSendSource = 'work_hero' | 'chat_entry' | 'try_it';
 
-/** Which send the pre-send funding gate held (CAN-7493). */
 export type PaidSendSurface = 'new_task' | 'follow_up' | 'try_it' | 'handoff';
 
-/** How a held send was released. */
 export type PaidSendTrigger = 'checkout' | 'delayed_grant';
 
-/**
- * What the gate knew when a 402 still reached the fallback: `funded` and
- * `unknown` mean the gate leaked, `skipped` is a send the gate never covers.
- */
 export type PaidSendRefusedGate = 'funded' | 'unknown' | 'skipped';
 
 export type PaidSendCancelReason =
   | 'checkout_closed'
   | 'cannot_purchase'
   | 'fetch_failed'
-  // Another tab, or an earlier mount of the view, already claimed the send.
   | 'claimed_elsewhere'
-  // The send waited past the 24h draft lifetime and was discarded unsent.
   | 'expired';
 
-/** The own sources the first-visit card and the provider list connect. */
 export type PaidSendOwnSource = 'anthropic' | 'openai' | 'gateway';
 
-/** Where an own source was connected from. */
 export type PaidSendConnectSurface =
   | 'first_visit_card'
   | 'choose_provider'
-  // The first-run chooser under the New Task composer.
   | 'first_run_choice';
 
 type PaidSendAction =
@@ -85,7 +66,6 @@ type PaidSendAction =
       readonly name: 'paid_send:prompt_send';
       readonly payload: {
         readonly surface: PaidSendSurface;
-        /** Absent for a saved send that was funded at its first read. */
         readonly trigger?: PaidSendTrigger;
       };
     }
@@ -129,11 +109,8 @@ type PaidSendAction =
       readonly payload: { readonly mode: 'signup' };
     };
 
-/** Best-effort RUM. A collector failure must never reach the composer. */
 export function recordPaidSendAction(action: PaidSendAction): void {
   try {
     browserTelemetry.addProductAction(action.name, action.payload);
-  } catch {
-    // Instrumentation is observation, not behavior.
-  }
+  } catch {}
 }

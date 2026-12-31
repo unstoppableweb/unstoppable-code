@@ -8,20 +8,6 @@ import { CloudWorktreeError } from './cloud-worktree-errors';
 
 const log = loggerFor('cloud-worktree-sandbox-state');
 
-/**
- * The worktree's current sandbox as Core reports it, read without waking it:
- * `lost` for Core's sticky loss (DELETED, FAILED with
- * `SANDBOX_RECOVERY_NEEDED`, or a confirmed 404), else whether it is awake. A
- * read that fails is neither "asleep" nor "lost": answering the sleeping
- * contract would offer a wake for a sandbox whose state is unknown. Core's
- * own error is rethrown (a timeout, rate limit or 5xx keeps its retryable
- * status), and a transport failure becomes a retryable 503.
- *
- * The answer can go stale before the session attaches: a sandbox that falls
- * asleep between this read and the replacement session's start is woken by
- * that attach. The window is inherent (Core has no conditional attach) and
- * accepted.
- */
 export async function readWorktreeSandbox(
   accountId: string,
   sandboxId: string,
@@ -57,7 +43,6 @@ export async function readWorktreeSandbox(
   }
 }
 
-/** Checks Core's sticky loss before a worktree attach or paid wake. */
 export async function assertWorktreeSandboxWakeable(
   accountId: string,
   sandboxId: string,

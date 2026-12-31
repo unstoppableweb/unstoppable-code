@@ -1,13 +1,5 @@
 'use client';
 
-/**
- * The spacing guide of the landing pages' development panel (Daniil,
- * 2026-12-02: "show me with colored boxes the paddings presets we have on
- * the page in a dev mode"). The space between stacked blocks draws as a
- * tinted box with its value, one colour per spacing preset, so the
- * 240 / 120 / 96 / 64 rhythm can be read at a glance. Development only:
- * `LandingGridDevTools` mounts it, and production bundles never carry it.
- */
 import { useEffect, useState, type JSX } from 'react';
 import { createPortal } from 'react-dom';
 import styles from './landing-spacing-guide.module.css';
@@ -19,11 +11,9 @@ interface SpacingBox {
   readonly height: number;
   readonly value: number;
   readonly kind: 'gap' | 'between' | 'inset';
-  /** Placed against the window, not the page: a pinned panel's spaces. */
   readonly pinned?: boolean;
 }
 
-/** The presets, largest first: each value takes the first bucket it reaches. */
 const BUCKETS: readonly {
   readonly min: number;
   readonly className: string;
@@ -43,31 +33,16 @@ function bucketFor(value: number): (typeof BUCKETS)[number] {
   return BUCKETS.find((bucket) => value >= bucket.min) ?? SMALLEST;
 }
 
-/** Spaces under this are text-level detail, not layout. */
 const MIN_SPACE = 8;
 const OWN_ATTRIBUTE = 'data-landing-dev';
-/** On an element the guide reads as one block; see `collect`. */
 const ONE_BLOCK_ATTRIBUTE = 'data-landing-guide-block';
-/** A row whose divider is its own bottom edge, drawn as a background (an
- * FAQ question): its text and that edge are measured, so the padding
- * between two dividers shows (Daniil, 2026-12-03: "show me paddings between
- * dividers"). */
 const LINED_ROW_ATTRIBUTE = 'data-landing-guide-row';
 
-/** A screen over the page (the phone menu): while one is open the guide
- * measures it, not the page under it (Daniil, 2026-12-03: "properly show
- * paddings and gaps when screen opened"). */
 const OVERLAY_ATTRIBUTE = 'data-landing-guide-overlay';
 
-/** A panel pinned over the page (the cookie banner's card): the guide shows
- * the true paddings inside it, from its edges to its text and buttons, and
- * the gaps between those (Daniil, 2026-12-04: "give me on spacing mode true
- * paddings in the dialog"). */
 const PANEL_SELECTOR =
   '[data-landing-guide-panel], [data-testid="cookie-consent-banner"] > *';
-/** Paddings are small: anything from 2px shows. */
 const MIN_INSET = 2;
-/** The widest space between two pieces side by side that is a set gap. */
 const MAX_PIECE_GAP = 48;
 
 function px(value: string): number {
@@ -103,11 +78,7 @@ function transparent(color: string): boolean {
   );
 }
 
-/** Something the eye sees as a block: text, media, a fill, an edge. */
 function isDrawn(element: Element, style: CSSStyleDeclaration): boolean {
-  // A full-width band's fill, or a full-width canvas of background lines, is
-  // the page's ground, not a block: its sections' spacing shows inside it.
-  // Cards, tiles and windows are narrower.
   const fullBleed =
     element.getBoundingClientRect().width >=
     document.documentElement.clientWidth - 2;
@@ -135,19 +106,16 @@ function isDrawn(element: Element, style: CSSStyleDeclaration): boolean {
   return false;
 }
 
-/** Shown in the page's flow; an absolutely placed window still counts. */
 function inFlow(style: CSSStyleDeclaration): boolean {
   return (
     style.display !== 'none' &&
     style.display !== 'contents' &&
     style.position !== 'fixed' &&
     style.visibility !== 'hidden' &&
-    // Hidden until wanted, like a demo's Replay: not on the page yet.
     style.opacity !== '0'
   );
 }
 
-/** The page's header when it stays on screen: fixed, or sticky. */
 function pinnedHeader(element: Element, style: CSSStyleDeclaration): boolean {
   return (
     element.tagName === 'HEADER' &&
@@ -155,12 +123,6 @@ function pinnedHeader(element: Element, style: CSSStyleDeclaration): boolean {
   );
 }
 
-/**
- * The hairline dividers the landing pages draw as ::before/::after (a
- * section's top rule, the rule between feature rows). They are where a
- * section ends, so gaps run to them (Daniil, 2026-12-02: "I'd like to see
- * real gap/padding to the end of the section").
- */
 function dividersOf(element: Element): Bounds[] {
   const out: Bounds[] = [];
   const rect = element.getBoundingClientRect();
@@ -181,20 +143,9 @@ function dividersOf(element: Element): Bounds[] {
   return out;
 }
 
-/**
- * Only the space between things (Daniil, 2026-12-02: "mainly show gaps, not
- * paddings inside elements"). The page is reduced to the blocks the eye sees
- * (text, media, fills, edges, dividers; a drawn block's inside is not
- * searched, so a card's or button's inner padding never shows). Then, per
- * column: for every block, each block above it that shares part of its width
- * with nothing in between marks the gap over that shared width. So a left
- * column's title shows its distance to the section's divider even when the
- * right column's art runs up to that divider.
- */
 function measure(root: Element): SpacingBox[] {
   const blocks: Bounds[] = [];
 
-  /** The part of a box its clipping ancestors leave on screen. */
   const clipTo = (box: Bounds, clip: Bounds | null): Bounds | null => {
     if (!clip) return box;
     const top = Math.max(box.top, clip.top);
@@ -209,18 +160,12 @@ function measure(root: Element): SpacingBox[] {
     const style = getComputedStyle(element);
     const rect = element.getBoundingClientRect();
     if (!inFlow(style) || rect.width < 1 || rect.height <= 0) return;
-    // A sticky header rides over the page; it is measured once, at the
-    // page's top, after the walk (see below).
     if (pinnedHeader(element, style)) return;
-    // Decorative art (hidden from assistive tech and not interactive, like
-    // the logo grid's moving tiles) is not part of the layout's spacing.
     if (
       element.getAttribute('aria-hidden') === 'true' &&
       style.pointerEvents === 'none'
     )
       return;
-    // A positioned piece reaching out of its parent (a demo's Replay on the
-    // window's edge) takes no room, so it splits no gap.
     const parentRect = element.parentElement?.getBoundingClientRect();
     if (
       style.position === 'absolute' &&
@@ -232,15 +177,8 @@ function measure(root: Element): SpacingBox[] {
       const shown = clipTo(divider, clip);
       if (shown) blocks.push(shown);
     }
-    // A picture made of many small pieces (the schedule's calendar) is one
-    // block, ending where its drawing ends: its content box, without the
-    // padding its lines fade out into. So the space from its last line to
-    // the next block shows, and nothing between its pieces does (Daniil,
-    // 2026-12-03: "I need to see this gap, not the ones you show").
     if (element.hasAttribute(LINED_ROW_ATTRIBUTE)) {
       for (const text of element.querySelectorAll('summary, p')) {
-        // A closed answer still has a box, under its question; it is not
-        // on the page.
         const details = text.closest('details');
         if (text.tagName === 'P' && details && !details.open) continue;
         const box = text.getBoundingClientRect();
@@ -286,8 +224,6 @@ function measure(root: Element): SpacingBox[] {
       return;
     }
     if (isDrawn(element, style)) {
-      // Inline text (a link in a list) is measured by its line, as block
-      // text is, not by its glyphs' box a few pixels shorter.
       const parent = element.parentElement?.getBoundingClientRect();
       const box =
         style.display === 'inline' && parent
@@ -302,8 +238,6 @@ function measure(root: Element): SpacingBox[] {
       if (shown) blocks.push(shown);
       return;
     }
-    // A box that clips its content (the logo grid's moving tiles) cuts what
-    // its children show.
     const clips =
       style.overflowX !== 'visible' || style.overflowY !== 'visible';
     const inner = clips ? clipTo(rect, clip) : clip;
@@ -312,8 +246,6 @@ function measure(root: Element): SpacingBox[] {
   };
   const overlay = root.querySelector(`[${OVERLAY_ATTRIBUTE}]`);
   if (overlay) {
-    // The screen's own blocks, between its top edge (the header's foot) and
-    // its bottom edge.
     const frame = overlay.getBoundingClientRect();
     const clip = {
       top: frame.top,
@@ -325,11 +257,6 @@ function measure(root: Element): SpacingBox[] {
     blocks.push({ ...clip, bottom: clip.top }, { ...clip, top: clip.bottom });
   } else {
     collect(root, null);
-    // A fixed header (the home page's) stands at the page's top with room
-    // left for it in the flow, and a sticky one (the download page's)
-    // starts there: the first block's space is measured from the header's
-    // bottom edge at the page's top, not from the top of the page or from
-    // the header's logo (Daniil, 2026-12-03).
     const header = root.querySelector('header');
     if (header && pinnedHeader(header, getComputedStyle(header))) {
       const rect = header.getBoundingClientRect();
@@ -341,8 +268,6 @@ function measure(root: Element): SpacingBox[] {
         right: rect.right,
       });
     }
-    // The page's top and end are edges too, so the space above the first
-    // block (the header's top) and under the last one show.
     const pageWidth = document.documentElement.clientWidth;
     const start = -window.scrollY;
     const end = document.documentElement.scrollHeight - window.scrollY;
@@ -358,8 +283,6 @@ function measure(root: Element): SpacingBox[] {
   const seen = new Set<string>();
   const byBottom = [...blocks].sort((a, b) => b.bottom - a.bottom);
   for (const below of blocks) {
-    // Each block above, nearest first; a span stays open until a nearer
-    // block above has covered it.
     let open: { left: number; right: number }[] = [
       { left: below.left, right: below.right },
     ];
@@ -375,8 +298,6 @@ function measure(root: Element): SpacingBox[] {
           continue;
         }
         const space = below.top - above.bottom;
-        // A real gap is shared by most of the narrower block's width, not a
-        // sliver beside a short line.
         const narrower = Math.min(
           below.right - below.left,
           above.right - above.left,
@@ -406,10 +327,6 @@ function measure(root: Element): SpacingBox[] {
       open = next;
     }
   }
-  // Where two sections are staggered, their one gap stands for the column
-  // gaps that run past it from the same edges (a text column's foot down to
-  // the next card, a card's foot down to the next text): those are larger
-  // and say less (Daniil, 2026-12-03: "remove these 608 and 260, just 240").
   const between = staggered(blocks, sx, sy);
   const columns = smallestPerEdge(mergeRows(boxes)).filter(
     (box) =>
@@ -425,13 +342,11 @@ function measure(root: Element): SpacingBox[] {
   return [...columns, ...between];
 }
 
-/** A panel's pieces: its lines of text and its controls. */
 function panelPieces(panel: Element): Bounds[] {
   const pieces: Bounds[] = [];
   const walk = (element: Element): void => {
     const style = getComputedStyle(element);
     const rect = element.getBoundingClientRect();
-    // Screen-reader-only text keeps a 1px box.
     if (
       style.display === 'none' ||
       style.visibility === 'hidden' ||
@@ -457,17 +372,10 @@ function panelPieces(panel: Element): Bounds[] {
   return pieces;
 }
 
-/**
- * The spaces inside a pinned panel. For each piece: the space above it and
- * to its left, up to the nearest piece or the panel's edge, and the space
- * to the panel's bottom and right edges where nothing stands between.
- * Spaces above or below that share an edge join into one band.
- */
 function measurePanel(panel: Element): SpacingBox[] {
   const frame = panel.getBoundingClientRect();
   const pieces = panelPieces(panel);
   const out: SpacingBox[] = [];
-  /** The spaces above and below a piece; the rest are beside one. */
   const upright = new Set<SpacingBox>();
   const add = (
     left: number,
@@ -520,8 +428,6 @@ function measurePanel(panel: Element): SpacingBox[] {
         true,
       );
     const wall = Math.max(frame.left, ...before.map((other) => other.right));
-    // The stretch that pushes two groups of buttons apart is leftover room,
-    // not a spacing value.
     if (before.length === 0 || piece.left - wall <= MAX_PIECE_GAP)
       add(wall, piece.top, piece.left, piece.bottom, piece.left - wall, false);
     if (after.length === 0)
@@ -534,8 +440,6 @@ function measurePanel(panel: Element): SpacingBox[] {
         false,
       );
   }
-  // One band for the spaces that stand on the same two edges (the three
-  // buttons' space under the text; their space over the panel's foot).
   const bands: SpacingBox[] = [];
   for (const box of out) {
     const twin = upright.has(box)
@@ -560,22 +464,10 @@ function measurePanel(panel: Element): SpacingBox[] {
   return bands;
 }
 
-/** How far apart sideways two staggered blocks may be: a column gutter. */
 const STAGGER_GUTTER = 200;
-/** Staggered blocks are layout pieces (a card, a text column), not details. */
 const STAGGER_MIN_WIDTH = 200;
 const STAGGER_MIN_HEIGHT = 160;
 
-/**
- * The least space between two sections whose blocks do not share a column
- * (Daniil, 2026-12-03: "show the min spacing between section"): a card on
- * the right ends, and the next row's card on the left starts lower down.
- * Nothing is above the lower one in its own column, so the column pass
- * misses the pair. It shows when the two sit side by side across a gutter
- * and nothing else stands in the band between them: then the upper one's
- * foot is the end of its row and the lower one's head the start of the
- * next. Drawn across the width of both.
- */
 function staggered(
   blocks: readonly Bounds[],
   sx: number,
@@ -593,7 +485,6 @@ function staggered(
       if (above === below) continue;
       const space = below.top - above.bottom;
       if (space < MIN_SPACE) continue;
-      // Side by side: no shared width, and no more than a gutter apart.
       const apart =
         above.left >= below.right
           ? above.left - below.right
@@ -610,8 +501,6 @@ function staggered(
           other.right <= left + 1 ||
           other.left >= right - 1 ||
           other.bottom <= above.bottom + 0.5 ||
-          // A hairline standing on the lower block's head (a row's rule,
-          // a pixel over its card) is that block's edge, not a third thing.
           other.top >= below.top - 2,
       );
       if (!clear) continue;
@@ -631,12 +520,6 @@ function staggered(
   return out;
 }
 
-/**
- * Gaps from one edge to several blocks below it (a divider over a title and
- * a subtitle) read as that edge's spacing: only the smallest shows, over
- * their whole span (Daniil, 2026-12-02: "in such cases, show smaller
- * padding/gap from two").
- */
 function smallestPerEdge(boxes: SpacingBox[]): SpacingBox[] {
   const groups: SpacingBox[][] = [];
   for (const box of boxes) {
@@ -654,10 +537,6 @@ function smallestPerEdge(boxes: SpacingBox[]): SpacingBox[] {
   });
 }
 
-/**
- * Gaps that end on the same edge and start within a few pixels (a row of
- * logos above one divider) read as one gap: the smaller, over their union.
- */
 function mergeRows(boxes: SpacingBox[]): SpacingBox[] {
   const merged: SpacingBox[] = [];
   const sorted = [...boxes].sort(
@@ -675,7 +554,6 @@ function mergeRows(boxes: SpacingBox[]): SpacingBox[] {
       merged.push(box);
       continue;
     }
-    // The smaller of the two, as everywhere in the guide.
     const top = Math.max(other.top, box.top);
     const left = Math.min(other.left, box.left);
     const right = Math.max(other.left + other.width, box.left + box.width);
@@ -709,8 +587,6 @@ export function LandingSpacingGuide(): JSX.Element | null {
       );
     };
     update();
-    // A pinned panel comes, goes and changes size without the page's size
-    // changing: its box is checked twice a second.
     let panels = '';
     const watch = window.setInterval(() => {
       const next = [...document.querySelectorAll(PANEL_SELECTOR)]
@@ -726,9 +602,6 @@ export function LandingSpacingGuide(): JSX.Element | null {
     window.addEventListener('resize', update);
     const observer = new ResizeObserver(update);
     observer.observe(document.body);
-    // A screen opening or closing over the page changes no size: the header
-    // says so on its attributes, and the screen's pieces are measured again
-    // once each has finished moving into place.
     const screens = new MutationObserver(update);
     screens.observe(document.body, {
       attributeFilter: ['data-menu-open', 'data-menu-closing'],
@@ -788,7 +661,6 @@ export function LandingSpacingGuide(): JSX.Element | null {
       ))}
       <div
         className={styles.legend}
-        // Over a pinned panel at the window's foot, not on it.
         style={
           panelTop === null
             ? undefined

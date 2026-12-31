@@ -2,6 +2,7 @@
 title: 'Turn off schedules, cancel runs, and delete workflows'
 description: 'Turn a schedule off, resume or cancel a run, and delete a workflow. Deleting keeps its past runs and their files, and paused runs can still resume.'
 date: 2026-12-17
+updated: 2026-12-28
 author: drew-steadman
 category: workflows
 keywords:
@@ -45,6 +46,8 @@ You don't pause a run yourself. A run pauses on its own when:
 
 A paused run keeps its place. Nothing is lost while it waits.
 
+A run that **Orchestrator**, a Bot, or one of their schedules started can resume without you. If only your own Claude or ChatGPT subscription's usage limit paused it, it resumes when the limit clears. If the limit came from the **Multi-account proxy**, resume the run yourself. If only quitting the app paused it, it usually resumes when you open the app again. A run you started with **Run now** doesn't resume by itself after you quit.
+
 ## Resume a paused run
 
 1. Select **Workflows**, then **Runs**.
@@ -55,7 +58,7 @@ A paused run keeps its place. Nothing is lost while it waits.
 
 On the **Runs** tab, select **Cancel** on the run. When the run shows **Respond** instead, **Cancel** is in the run's menu. In a run's details, the same button reads **Stop**. The run then shows **Canceled**.
 
-After a run fails or is canceled, its details may offer **Try again** or **Start over** to run it again. **Dismiss** in a finished run's menu removes it from the list.
+After a run fails or is canceled, its details may offer **Try again** or **Start over** to run it again. **Dismiss** in a finished run's menu removes it from the list. A run from a schedule, including one you start with **Run now**, has no **Dismiss**. When several runs of one workflow share a row, open the row first.
 
 ## Delete a workflow
 

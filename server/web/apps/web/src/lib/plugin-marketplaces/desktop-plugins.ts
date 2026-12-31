@@ -37,21 +37,11 @@ import { sharedTextLabelCheck } from '@canopy/protocol/shared-containers';
 import { labelSecretRule } from '@canopy/protocol/capability-files';
 import { loggerFor } from '@/lib/logger';
 
-/**
- * A desktop's private marketplace of uploaded plugins (CAN-6176 D13, PR 9a):
- * one per desktop key, owned by its user and removed with the key. Its
- * plugins arrive by upload from that desktop, never by fetch, and go through
- * the same artifact build as a synced marketplace's, which drops hooks, MCP
- * and LSP configs and anything outside the plugin's declared runtime paths,
- * whatever the desktop sent.
- */
-
 export class DesktopPluginError extends Error {
   constructor(
     readonly status: 400 | 403 | 404 | 409 | 413 | 422,
     message: string,
     readonly missing?: readonly string[],
-    /** Machine-readable reason, for a refusal the desktop tells apart. */
     readonly code?:
       | 'plugin_name_taken'
       | typeof SHARED_SKILL_SECRET_DETECTED_CODE,
@@ -64,18 +54,13 @@ export class DesktopPluginError extends Error {
 const SHA256 = /^[a-f0-9]{64}$/;
 
 export interface DesktopPluginFile {
-  /** Relative to the plugin root. */
   readonly path: string;
   readonly sha256: string;
-  /** Base64; omitted for content the cloud already holds. */
   readonly content?: string;
 }
 
-/** The desktop's local marketplace the plugin is uploaded from. */
 export interface DesktopPluginSource {
-  /** The local marketplace's id, stable on that desktop. */
   readonly id: string;
-  /** Its name, shown when a same-named plugin from it is refused. */
   readonly label: string;
 }
 
@@ -100,7 +85,6 @@ function isPortablePath(path: string): boolean {
   );
 }
 
-/** Validates an upload's shape before anything is read or stored. */
 export function parseDesktopPluginUpload(body: unknown): DesktopPluginUpload {
   if (!isRecord(body))
     throw new DesktopPluginError(400, 'Send the plugin and its files.');
@@ -145,21 +129,11 @@ export function parseDesktopPluginUpload(body: unknown): DesktopPluginUpload {
 const sha256Of = (content: Buffer): string =>
   createHash('sha256').update(content).digest('hex');
 
-/**
- * Content this desktop already uploaded, which a file may then name by hash
- * alone. Sizes come first, so a plugin over the limit is refused before any
- * stored content is loaded.
- */
 export interface HeldDesktopBlobs {
   sizes(hashes: readonly string[]): Promise<Map<string, number>>;
   read(hashes: readonly string[]): Promise<Map<string, Buffer>>;
 }
 
-/**
- * The blobs this desktop's own marketplace references. A hash held only for
- * someone else's plugin, package or bundle is not this desktop's to reuse:
- * knowing a hash must never copy another account's content.
- */
 function heldDesktopBlobs(marketplaceId: number | null): HeldDesktopBlobs {
   let referenced: Promise<Set<string>> | undefined;
   const usable = async (hashes: readonly string[]): Promise<string[]> => {
@@ -206,14 +180,12 @@ function heldDesktopBlobs(marketplaceId: number | null): HeldDesktopBlobs {
   };
 }
 
-/** The source key of a desktop key's own marketplace. */
 export const desktopMarketplaceSourceKey = (apiKeyId: number): string =>
   `desktop:${String(apiKeyId)}`;
 
 const desktopSourceKey = (user: CurrentCanopyApiUser): string =>
   desktopMarketplaceSourceKey(user.apiKeyId);
 
-/** Of these hashes, the ones this desktop must send content for. */
 export async function missingDesktopPluginBlobs(
   user: CurrentCanopyApiUser,
   hashes: readonly string[],
@@ -298,11 +270,6 @@ function assertDesktopPluginHoldsNoSecret(
   }
 }
 
-/**
- * Builds the uploaded plugin as a marketplace plugin row and its blobs. Every
- * sent content must match its hash; content the request leaves out is read
- * from the blobs the cloud already holds. Nothing is stored here.
- */
 export async function stageDesktopPlugin(
   upload: DesktopPluginUpload,
   held: HeldDesktopBlobs,
@@ -400,8 +367,6 @@ export async function stageDesktopPlugin(
         : null,
       categories: [],
       contentHash: built.contentHash,
-      // Uploads carry no publisher provenance or complete source listing, so
-      // they are not classified (docs/harness-compatibility.md).
       harnessCompatibility: undefined,
       capabilityMaterializerVersion: CANOPY_COMPATIBILITY_VERSION,
       memberInventory: built.artifacts.memberInventory,
@@ -419,7 +384,6 @@ export async function stageDesktopPlugin(
   };
 }
 
-/** The desktop key's marketplace, created on its first upload. */
 async function desktopMarketplace(
   user: CurrentCanopyApiUser,
 ): Promise<{ id: number; externalId: string }> {
@@ -456,7 +420,6 @@ async function desktopMarketplace(
   });
 }
 
-/** The marketplace's plugins, as the snapshot keeps them. */
 async function currentPlugins(
   marketplaceId: number,
 ): Promise<StagedMarketplacePlugin[]> {
@@ -480,8 +443,6 @@ async function currentPlugins(
     readmeTruncated: row.readmeTruncated,
     contentHash: row.contentHash,
     harnessCompatibility: parseHarnessCompatibility(row.harnessCompatibility),
-    // Readers may not understand a newer rules version. Re-promoting an
-    // unrelated upload must preserve that stored evidence verbatim.
     retainedHarnessCompatibility: row.harnessCompatibility,
     capabilityMaterializerVersion: row.capabilityMaterializerVersion,
     memberInventory: row.memberInventory,
@@ -508,7 +469,6 @@ const pluginListing = (plugins: readonly StagedMarketplacePlugin[]): string =>
     .map((plugin) => `${plugin.pluginKey}:${plugin.contentHash ?? ''}`)
     .join('\n');
 
-/** The plugin set as read, sources included, to notice any change since. */
 const setListing = (plugins: readonly StagedMarketplacePlugin[]): string =>
   plugins
     .map(
@@ -520,12 +480,6 @@ const setListing = (plugins: readonly StagedMarketplacePlugin[]): string =>
 const superseded = (): DesktopPluginError =>
   new DesktopPluginError(409, 'Another change landed first. Try again.');
 
-/**
- * Replaces the marketplace's plugin set through the synced-marketplace store:
- * the plugins as read (`current`) without `pluginKey`, plus `added`, if any.
- * Another upload or removal from this desktop that lands first answers 409,
- * never a lost plugin.
- */
 async function promoteDesktopSnapshot(
   marketplaceId: number,
   displayName: string,
@@ -545,13 +499,8 @@ async function promoteDesktopSnapshot(
     const result = await syncPluginMarketplace(
       prismaPluginMarketplaceSyncStore(),
       marketplaceId,
-      // The revision is computed here, so the pinned-revision check confirms it.
       { confirm: true, expectedRevision: revision },
       {
-        // Runs once the sync has claimed the marketplace. A change that
-        // landed since `current` was read, this plugin's own source
-        // included, fails this check; one that lands after the claim fails
-        // the store's generation-checked promote.
         uploadedSnapshot: async () => {
           if (
             setListing(await currentPlugins(marketplaceId)) !==
@@ -575,16 +524,6 @@ async function promoteDesktopSnapshot(
   }
 }
 
-/**
- * Refuses an upload that would take this desktop's marketplace past its stored
- * blob limits. The sync counts only the snapshot's new blobs, while the kept
- * plugins' blobs stay stored, so the whole resulting set is counted here, by
- * size alone, before the sync claims the marketplace. The sync's own check
- * that the plugins have not changed since they were read keeps the count
- * true for what it promotes. Sizes are read fresh for exactly these plugins,
- * never from what staging cached, and a blob with no known size refuses the
- * upload rather than counting as nothing.
- */
 async function assertDesktopBlobQuota(
   plugins: readonly StagedMarketplacePlugin[],
   blobs: MarketplaceSnapshot['blobs'],
@@ -612,14 +551,12 @@ async function assertDesktopBlobQuota(
       select: { sha256: true, size: true },
     }))
       sizes.set(row.sha256, row.size);
-  // A kept plugin whose blob is gone changed under this upload.
   if (unsized.some((hash) => !sizes.has(hash))) throw superseded();
   let bytes = 0;
   for (const hash of hashes) bytes += sizes.get(hash) ?? 0;
   if (bytes > MARKETPLACE_MAX_STORED_BLOB_BYTES) throw tooLarge();
 }
 
-/** Adds or replaces one uploaded plugin in this desktop's marketplace. */
 export async function publishDesktopPlugin(
   user: CurrentCanopyApiUser,
   upload: DesktopPluginUpload,
@@ -635,8 +572,6 @@ export async function publishDesktopPlugin(
     heldDesktopBlobs(marketplace.id),
   );
   const current = await currentPlugins(marketplace.id);
-  // Replacing a plugin from the same local marketplace is an update; one of
-  // the same name from another is a different plugin, never overwritten.
   const existing = current.find(
     (plugin) => plugin.pluginKey === upload.pluginKey,
   );
@@ -679,10 +614,6 @@ export async function publishDesktopPlugin(
   };
 }
 
-/**
- * Removes one uploaded plugin. The store collects the blobs no other plugin
- * references in the same transaction, so its files go with it.
- */
 export async function removeDesktopPlugin(
   user: CurrentCanopyApiUser,
   pluginKey: string,

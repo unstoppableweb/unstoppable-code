@@ -122,8 +122,6 @@ export const libraryList = defineTool({
       };
     }
 
-    // Keep one live connection-policy resolver for the complete MCP request,
-    // including any additional backing pages consumed to fill the visible page.
     const canReadOwner = organizationOwnerFilter(context, 'read');
 
     const binding = cursorBinding(input.kind, input.limit);
@@ -173,10 +171,6 @@ export const libraryList = defineTool({
         items = page.items.slice(pluginOffset, pluginOffset + input.limit);
         hasMore = pluginOffset + items.length < page.items.length;
       } else {
-        // Several library services page before the connection's owner filter
-        // can run. Consume additional backing pages until we fill the MCP
-        // page or exhaust the source, keeping the cursor after every scanned
-        // row (including rows hidden by organization policy).
         items = [];
         let nextServiceCursor = serviceCursor ?? null;
         const seenServiceCursors = new Set<string>();

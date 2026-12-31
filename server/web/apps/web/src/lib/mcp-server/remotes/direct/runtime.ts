@@ -46,15 +46,9 @@ import {
   releaseHostedSessionLease,
 } from './session-leases';
 
-/** Shown to the user only; compatibility follows the protocol version. */
 const HOSTED_APP_VERSION = 'hosted';
-/**
- * Delegations stay well inside the host's ten-minute limit, so modest clock
- * skew between this server and the computer never refuses a session.
- */
 const DELEGATION_LIFETIME_MS = HOSTED_DELEGATION_MAX_MS - 2 * 60_000;
 const RELAY_READY_TIMEOUT_MS = 15_000;
-/** A computer list read within this window reuses one presence snapshot. */
 const PRESENCE_CACHE_MS = 15_000;
 
 const CONTROLLER = webControllerProfile('hosted', HOSTED_APP_VERSION);
@@ -63,7 +57,6 @@ const InstallIdResultSchema = z.object({
   installId: z.string().min(1).max(128),
 });
 
-/** The relay token was refused for this account; never retried. */
 class HostedRelayRefusedError extends Error {
   constructor(readonly code: HostedAdmissionFailureCode) {
     super(`Hosted admission refused: ${code}.`);
@@ -81,11 +74,6 @@ interface RelayHandle {
   stop(): void;
 }
 
-/**
- * Connects one hosted identity to the relay and waits for `ready`. Every
- * connection mints its own token, which rechecks admission (for `revoke`,
- * everything but the entitlement).
- */
 async function openRelay(
   user: HostedAdmissionUser,
   identity: DeviceIdentity,
@@ -158,7 +146,6 @@ function isControllableDesktop(peer: DeviceRelayDeviceInfo): boolean {
   return deviceKindOrDefault(peer) === 'desktop' && peer.acceptsRemoteControl;
 }
 
-/** Opens a delegated session for one tool call batch, signed by the root. */
 async function openDelegatedSession(
   user: HostedAdmissionUser,
   identity: DeviceIdentity,
@@ -172,8 +159,6 @@ async function openDelegatedSession(
   if (!link?.hostPublicKey) throw new Error('This computer is not paired.');
   const root = await loadHostedRootSessionIdentity(user.id);
   const expiresAt = Date.now() + DELEGATION_LIFETIME_MS;
-  // Only a first-party caller's session names itself (CAN-7604); a computer
-  // that predates the v2 delegation refuses that session outright.
   const delegation = await signHostedDelegation(
     root,
     identity.publicKey,
@@ -229,11 +214,6 @@ const opener: HostedSessionOpener = {
   },
 };
 
-/**
- * Pairs the account's root with a computer. The root is the identity the
- * computer pins; it is used only here, under the account's single pairing
- * slot, so two pods never connect it at once.
- */
 const pairer: HostedRootPairer = {
   async pair({ user, targetDeviceId, signal, onCode }) {
     let handle: RelayHandle;
@@ -269,7 +249,6 @@ const pairer: HostedRootPairer = {
         return { ok: false, reason: 'failed' };
       }
       if (!pairing.approved) return { ok: false, reason: 'denied' };
-      // The root, now pinned, reads the computer's stable install identity.
       const connection = new RemoteControllerConnection({
         sessions: handle.sessions,
         host: { deviceId: targetDeviceId, publicKey: pairing.hostPublicKey },
@@ -299,10 +278,6 @@ const pairer: HostedRootPairer = {
   },
 };
 
-/**
- * Revokes through a delegated session: the computer removes the root that
- * session acts for. Holds a control slot only while it runs.
- */
 const revoker: HostedRootRevoker = {
   async revoke({ user, targetDeviceId, signal }) {
     const link = (await listHostedPairingLinks(user.id)).find(
@@ -355,11 +330,6 @@ const presenceCache = new Map<
   { at: number; peers: Promise<readonly DeviceRelayDeviceInfo[]> }
 >();
 
-/**
- * The account's controllable computers from fresh relay presence. A short
- * ephemeral connection, shared by reads within a few seconds, so listing
- * never holds a device slot.
- */
 async function observeComputers(
   user: HostedAdmissionUser,
 ): Promise<readonly DeviceRelayDeviceInfo[]> {
@@ -381,11 +351,6 @@ async function observeComputers(
   return peers;
 }
 
-/**
- * Drops this process's cached presence for the account, so the next read
- * opens the relay again. A reconnect notice (CAN-10425) calls it: the
- * cached read may predate the computer's registration.
- */
 export function forgetObservedComputers(userId: number): void {
   presenceCache.delete(userId);
 }
@@ -401,7 +366,6 @@ export interface HostedRemoteRuntime {
 
 let runtime: HostedRemoteRuntime | null = null;
 
-/** One per server process; pooled sessions are this pod's own. */
 export function getHostedRemoteRuntime(): HostedRemoteRuntime {
   runtime ??= {
     pool: createHostedSessionPool({
@@ -415,11 +379,6 @@ export function getHostedRemoteRuntime(): HostedRemoteRuntime {
   return runtime;
 }
 
-/**
- * The Slack worker's own pool (CAN-7607). Web pods can't evict the worker's
- * sessions, so a released one closes at once (`idleMs: 0`) and frees the
- * account's slot; the worker drains its lease releases on shutdown.
- */
 export function createSlackWorkerSessionPool(): HostedSessionPool {
   return createHostedSessionPool({
     opener,

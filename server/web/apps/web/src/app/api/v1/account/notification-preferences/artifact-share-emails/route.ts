@@ -12,12 +12,6 @@ import { requireAccount } from '../_lib';
 
 export const dynamic = 'force-dynamic';
 
-// Desktop bearer-key surface for the "Artifacts shared with me" email
-// preference. Shares the service with the session route
-// `/api/account/notification-preferences/artifact-share-emails`. An older
-// web deployment without this route answers 404, so the desktop hides the
-// setting there.
-
 export const GET = v1Route(
   'account/notification-preferences/artifact-share-emails',
   async (request: Request): Promise<Response> => {

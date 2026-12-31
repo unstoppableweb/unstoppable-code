@@ -1,21 +1,3 @@
-// ---------------------------------------------------------------------------
-// What the gateway worker does with each Discord event (CAN-9007).
-//
-// - `MESSAGE_CREATE`: a DM to the bot, or a server message that mentions it,
-//   enters the channel core through the workers' trusted entry point
-//   (`receiveTrustedEvent`), the same record-once path an `/ask` takes. The
-//   core applies the realm rule (configured, flag on, bot still in the
-//   server). Only a failed write asks for a replay; everything else, a
-//   duplicate or a refused realm included, is handled.
-// - `READY`: the servers the bot is in now; any other recorded server is
-//   closed, so a removal while no session existed still stops its messages.
-// - `GUILD_CREATE` / `GUILD_DELETE`: the bot joined or was removed from a
-//   server (an outage is neither).
-// - Thread events keep the worker's map of threads to their channels, so a
-//   mention inside a thread lands in that thread's tab.
-// No log line carries text or a Discord id.
-// ---------------------------------------------------------------------------
-
 import type { InboundMessage } from '@/lib/messaging-channels/core/contract';
 import type { ChannelRecordOutcome } from '@/lib/messaging-channels/core/ingress';
 import {
@@ -35,12 +17,9 @@ import type {
   DiscordGatewayLogger,
 } from './gateway-client';
 
-/** How many threads the worker remembers. */
 const THREAD_CACHE_MAX = 10_000;
 const THREAD_TYPES: ReadonlySet<number> = new Set([10, 11, 12]);
-/** Thread lookups per event before the event is replayed instead. */
 const THREAD_LOOKUP_ATTEMPTS = 3;
-/** The longest wait between lookups; a longer `retry_after` replays. */
 const THREAD_LOOKUP_WAIT_MAX_MS = 5_000;
 const THREAD_LOOKUP_WAIT_MS = 500;
 
@@ -61,7 +40,6 @@ export interface DiscordIngestDeps {
   readonly fetch: DiscordFetch;
   readonly now: () => Date;
   readonly logger: DiscordGatewayLogger;
-  /** Waits between thread lookups; a timer when absent. */
   readonly sleep?: (ms: number) => Promise<void>;
 }
 
@@ -71,7 +49,6 @@ function field(value: unknown, name: string): unknown {
     : undefined;
 }
 
-/** The gateway worker's event handler. */
 export function createDiscordGatewayHandler(
   deps: DiscordIngestDeps,
 ): DiscordGatewayHandler {
@@ -81,7 +58,6 @@ export function createDiscordGatewayHandler(
       new Promise<void>((resolve) => {
         setTimeout(resolve, ms);
       }));
-  // Thread id → its parent channel; null records "not a thread".
   const threads = new Map<string, string | null>();
   const remember = (id: string, parentId: string | null): void => {
     if (threads.size >= THREAD_CACHE_MAX) {
@@ -105,10 +81,6 @@ export function createDiscordGatewayHandler(
         auth: { kind: 'bot', token: deps.botToken },
       });
     let result = await lookup();
-    // A short failure is looked up again here, honoring Discord's
-    // `retry_after`; past that the event is replayed (the client's backoff)
-    // and looked up again, so a mention inside a thread never lands in the
-    // wrong tab.
     for (
       let attempt = 1;
       isTransientLookup(result) && attempt < THREAD_LOOKUP_ATTEMPTS;
@@ -124,7 +96,6 @@ export function createDiscordGatewayHandler(
     if (!result.ok) {
       if (isTransientLookup(result))
         throw new Error('discord_thread_lookup_unavailable');
-      // The bot can't see the channel: the message keeps its own address.
       return null;
     }
     const type = field(result.body, 'type');
@@ -175,8 +146,6 @@ export function createDiscordGatewayHandler(
       }
       if (event.name !== 'MESSAGE_CREATE')
         return { outcome: 'done', important: false };
-      // Without the bot's id no mention can be recognized: never move past
-      // a message for that reason.
       if (event.botUserId === '') return { outcome: 'retry', important: true };
       const normalized = await normalizeDiscordMessage(
         event.data,

@@ -179,7 +179,6 @@ async function reconcile(
   }
 }
 
-/** Sends one organization invitation using the account route's service path. */
 export const orgInvitationCreate = defineTool<
   OrgInvitationCreateInput,
   OrganizationInvitationCreateOutput

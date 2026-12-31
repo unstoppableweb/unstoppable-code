@@ -11,7 +11,8 @@ allowBuilds:
   fsevents: false
   protobufjs: false
   unrs-resolver: false
-patchedDependencies: {}
+patchedDependencies:
+  zod@4.6.7: patches/zod@4.6.7.patch
 permissions:
   dotenv:
     skills: false

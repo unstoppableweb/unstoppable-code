@@ -166,7 +166,6 @@ async function turn(
   };
 }
 
-/** Use exactly the inventory identity lanes used by host_inventory_get. */
 async function selectedItems(
   context: ServerAuthorizedToolContext,
   remote: ResolvedRemote,
@@ -346,7 +345,8 @@ export async function projectConnectedQueue(
       row.waitingReason === 'setup' ||
       row.waitingReason === 'steer_unavailable' ||
       row.waitingReason === 'background_work' ||
-      row.waitingReason === 'settings_change'
+      row.waitingReason === 'settings_change' ||
+      row.waitingReason === 'memory'
         ? row.waitingReason
         : undefined;
     const delivery = Array.isArray(chat.statusInputs.inputDelivery)
@@ -409,7 +409,6 @@ export async function projectConnectedTaskSummary(
   return projected?.task ?? null;
 }
 
-/** A connected task summary and the chat summaries it rolls up. */
 export async function projectConnectedTaskWithChats(
   context: ServerAuthorizedToolContext,
   remote: ResolvedRemote,

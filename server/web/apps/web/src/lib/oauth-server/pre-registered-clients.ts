@@ -6,23 +6,15 @@ import {
   type ResolvedOAuthClient,
 } from './client-resolution-contract';
 
-/**
- * Clients Canopy recognizes by configuration. Recognition is not
- * verification: only a flow that ends on one of a client's own HTTPS callbacks
- * is verified (see `authorizationTrust`).
- */
 export type PreRegisteredClient = {
   clientId: string;
   displayName: string;
   domain: string;
   redirectUris: readonly string[];
-  /** The subset of `redirectUris` Canopy trusts as the client's own HTTPS callbacks. */
   ownedHttpsRedirectUris: readonly string[];
-  /** The client reads only text content, so text compatibility starts on. */
   textContentCompatibility?: true;
 };
 
-/** Throws when a registry entry could be confused with a CIMD client or is unsafe. */
 export function assertValidPreRegisteredClients(
   clients: readonly PreRegisteredClient[],
 ): void {
@@ -35,7 +27,6 @@ export function assertValidPreRegisteredClients(
     if (/^https?:/i.test(client.clientId)) {
       throw new Error('A pre-registered client ID must not be a URL');
     }
-    // `canopy:` ids are reserved for first-party clients (CAN-7606).
     if (client.clientId.toLowerCase().startsWith('canopy:')) {
       throw new Error('A pre-registered client ID must not use canopy:');
     }
@@ -78,8 +69,6 @@ export const PRE_REGISTERED_CLIENTS: readonly PreRegisteredClient[] = [
     ],
     textContentCompatibility: true,
   },
-  // Muse publishes no metadata document and we offer no dynamic
-  // registration, so people enter this public client ID in Muse.
   {
     clientId: 'meta-muse',
     displayName: 'Meta Muse',
@@ -100,7 +89,6 @@ export function findPreRegisteredClient(
   );
 }
 
-/** A connection's text compatibility choice, else its client's default. */
 export function textContentCompatibilityEnabled(
   choice: boolean | undefined,
   clientId: string,
@@ -111,11 +99,6 @@ export function textContentCompatibilityEnabled(
   );
 }
 
-/**
- * Upsert the client's `OAuthClient` row from configuration. The update never
- * touches `isEnabled`, so an operator-disabled client stays disabled; a
- * disabled row resolves to null.
- */
 export async function ensurePreRegisteredClient(
   entry: PreRegisteredClient,
 ): Promise<ResolvedOAuthClient | null> {

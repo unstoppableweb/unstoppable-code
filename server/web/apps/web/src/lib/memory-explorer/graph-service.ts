@@ -9,18 +9,11 @@ import type {
 } from './types';
 
 const DEFAULT_ENTITY_LIMIT = 400;
-// The client renders a canvas force graph (react-force-graph-2d) that stays
-// interactive at a few hundred nodes; cap entities to keep the payload and
-// server-side edge accumulation bounded.
 const MAX_ENTITY_LIMIT = 400;
-// Bound server-side graph construction while reserving one row to detect truncation.
 const MAX_LINK_ROWS = 20000;
-// Dense co-occurrence produces O(n²) pairs per fact; cap the payload to the
-// heaviest edges, which are the ones the force layout can legibly render.
 const MAX_EDGES = 2000;
 const MAX_FACT_IDS_PER_EDGE = 25;
 const MAX_FACT_IDS_PER_NODE = 100;
-// Bound the name-match id list handed to the link scan's IN clause.
 const MAX_NAME_MATCHES = 2000;
 
 export interface EntityGraphOptions {
@@ -38,15 +31,11 @@ interface EdgeAccumulator {
   seenFactIds: Set<string>;
 }
 
-// Escape LIKE/ILIKE wildcards in user-supplied text so a query containing `%`
-// or `_` matches those characters literally.
 function likePattern(q: string): string {
   const escaped = q.replace(/[\\%_]/g, (ch) => `\\${ch}`);
   return `%${escaped}%`;
 }
 
-// Aliases are a text[] column, so per-element case-insensitive contains needs
-// raw SQL — Prisma's array filters only support exact element matches.
 async function matchEntityIds(
   organizationId: number,
   q: string,
@@ -71,8 +60,6 @@ async function matchEntityIds(
   };
 }
 
-// Pairwise co-occurrence: every fact contributes one weight unit to each
-// unordered entity pair it links.
 function accumulateEdges(
   factEntities: Map<string, Set<string>>,
 ): Map<string, EdgeAccumulator> {
@@ -151,8 +138,6 @@ export async function getEntityGraph(
   truncated = truncated || links.length > MAX_LINK_ROWS;
   const scanned = links.slice(0, MAX_LINK_ROWS);
 
-  // Distinct filtered facts per entity, kept in scan (createdAt desc) order so
-  // node factIds surface the most recent facts first.
   const entityFactIds = new Map<string, Set<string>>();
   for (const link of scanned) {
     const ids = entityFactIds.get(link.entityId) ?? new Set<string>();
@@ -163,8 +148,6 @@ export async function getEntityGraph(
     return { nodes: [], edges: [], truncated };
   }
 
-  // The node set follows the filters: top entities by filtered fact count
-  // (from the link scan), not by global relation count.
   const selectedIds = [...entityFactIds.entries()]
     .sort(
       (left, right) =>

@@ -40,7 +40,6 @@ function loadContent(): Promise<FeedbackReportDialogComponent> {
   return contentPromise;
 }
 
-/** The shared public entry stays light until a host opens the dialog. */
 export function FeedbackReportDialog(
   props: FeedbackReportDialogProps,
 ): JSX.Element {
@@ -55,8 +54,6 @@ export function FeedbackReportDialog(
 
   useEffect(() => {
     let active = true;
-    // Capture context at opening, before the chunk arrives. Retrying a chunk
-    // keeps this same draft; changing accounts/clients starts a new opening.
     if (opening.current?.client !== client) {
       opening.current = {
         client,
@@ -123,7 +120,6 @@ export function FeedbackReportDialog(
             Could not open the feedback form.
           </Notice>
         ) : (
-          // The form component itself has not loaded, so it cannot be measured.
           <DelayedLoadingPlaceholder>
             <CenteredLoadingSpinner />
           </DelayedLoadingPlaceholder>

@@ -14,18 +14,6 @@ import {
 
 export type { TeamPageData };
 
-/**
- * Shared loader for the `/organization/[orgId]` feed and `/organization/[orgId]/settings`
- * routes. Validates the org UUID and membership
- * (`notFound()` for non-members), and returns the org detail, the viewer's org
- * list (for the switcher), the session email used to mark the viewer's own
- * member row, and whether the billing surfaces are enabled for this viewer
- * (resolved server-side from the `canopy-billing-enabled` flag).
- *
- * The authorized reads live in `readOrganizationTeamPageData`, which the
- * hosted settings endpoint shares; this loader keeps the request session,
- * the per-request navigation cache, and the `notFound()` mapping.
- */
 export const loadTeamPageData = cache(
   async (
     orgId: string,

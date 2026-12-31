@@ -4,7 +4,6 @@ import type { JSX } from 'react';
 import { SharedContainerOwnerDepartureFeedback } from '@canopy/ui-shared/components';
 import type { SharedContainerOwnerDepartures } from './use-shared-container-owner-departures';
 
-/** Both account views offer the same recovery for their shared request state. */
 export function SharedContainerOwnerDeparturesFeedback({
   error,
   retry,

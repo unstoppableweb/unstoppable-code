@@ -11,30 +11,16 @@ import { takeBillingTopUpIntent } from '@/components/billing/use-billing-top-up-
 
 const TOP_UP_PARAM = 'topUp';
 
-/** Which modal a billing page opens on arrival. */
 export type BillingIntentTarget =
   | { readonly kind: 'top-up'; readonly intent: BillingTopUpIntent }
   | { readonly kind: 'payment-method'; readonly requestId: string }
   | { readonly kind: 'auto-top-up'; readonly requestId: string };
 
 export interface TakenBillingIntents {
-  /** The modal to open, or `null` for none, a malformed, or a conflicting intent. */
   readonly target: BillingIntentTarget | null;
-  /** The URL without any intent the link claimed, or `null` when it claimed none. */
   readonly strippedUrl: string | null;
 }
 
-/**
- * Read both billing intents out of a URL and decide which modal, if any, the
- * page opens. Each intent strips only its own parameters, and both are
- * stripped whenever the link claims them, valid or not:
- *
- * - `topUp` alone opens the top-up form exactly as `takeBillingTopUpIntent`
- *   reads it.
- * - `paymentModal` alone opens that modal.
- * - Both present conflict: nothing opens.
- * - A viewer who may not manage this wallet's billing opens nothing.
- */
 export function takeBillingIntents(
   href: string,
   { canManageBilling }: { readonly canManageBilling: boolean },
@@ -49,8 +35,6 @@ export function takeBillingIntents(
     topUp.strippedUrl === null
       ? url.href
       : new URL(topUp.strippedUrl, url.href).href;
-  // Read the modal intent from the original URL so a conflicting `topUp`
-  // still rejects it; strip its parameters from what the top-up left.
   const modal = takeBillingPaymentModalIntent(url.href);
   const strippedUrl =
     takeBillingPaymentModalIntent(afterTopUp).strippedUrl ?? topUp.strippedUrl;
@@ -62,8 +46,6 @@ export function takeBillingIntents(
     return { target: { kind: 'top-up', intent: topUp.intent }, strippedUrl };
   }
   const intent = modal.intent;
-  // A retired `subscription` intent (sent by shipped builds) parses as no
-  // intent: its parameters are stripped and the billing page loads as usual.
   if (intent === null) return { target: null, strippedUrl };
   return {
     target: { kind: intent.modal, requestId: intent.requestId },
@@ -72,7 +54,6 @@ export function takeBillingIntents(
 }
 
 const CONSUMED_REQUEST_KEY_PREFIX = 'canopy:billing-payment-intent:consumed:';
-/** Fallback when session storage is unavailable (private mode, sandboxed frames). */
 const consumedRequestIds = new Set<string>();
 
 function wasRequestConsumed(requestId: string): boolean {
@@ -95,48 +76,22 @@ function markRequestConsumed(requestId: string): void {
       `${CONSUMED_REQUEST_KEY_PREFIX}${requestId}`,
       '1',
     );
-  } catch {
-    // The in-memory set still guards this page lifetime.
-  }
+  } catch {}
 }
 
 export interface UseBillingIntentControllerOptions {
-  /** Whether this page consumes billing intents at all. */
   readonly enabled: boolean;
-  /** The signed-in viewer, or `null` while the session loads. */
   readonly viewerId: string | null;
-  /**
-   * The wallet this page renders, or `null` until it is resolved. Always
-   * explicit: an intent never picks an organization by itself.
-   */
   readonly owner: SettingsPaymentOwner | null;
-  /** Whether the viewer may manage this wallet's billing; `null` while unknown. */
   readonly canManageBilling: boolean | null;
-  /** Whether the data the target modals need (wallet, card, plans) has loaded. */
   readonly dataReady: boolean;
 }
 
 export interface BillingIntentController {
-  /** The modal to open, or `null`. Stable until {@link dismiss}. */
   readonly target: BillingIntentTarget | null;
-  /** Close the intent's modal; it never reopens on this page. */
   readonly dismiss: () => void;
 }
 
-/**
- * The single arbiter of the top-up and payment modal intents a billing page
- * was opened with.
- *
- * It waits until the viewer, the explicit wallet owner, the viewer's billing
- * authority, and the required data are all known, then reads the address bar
- * once, strips only the intent parameters with a history replacement, and
- * selects at most one modal. A reload, a re-render, or back navigation never
- * reopens it: the parameters are gone, and a modal intent's request id is
- * remembered for the tab session.
- *
- * Selecting a modal never submits a financial mutation; each modal keeps its
- * own explicit confirmation.
- */
 export function useBillingIntentController({
   enabled,
   viewerId,
@@ -168,8 +123,6 @@ export function useBillingIntentController({
       if (wasRequestConsumed(next.requestId)) return;
       markRequestConsumed(next.requestId);
     }
-    // Reading the address bar is the external-system read effects are for,
-    // and it is one-shot: the parameters are gone once it has run.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setTarget(next);
   }, [ready, canManageBilling]);

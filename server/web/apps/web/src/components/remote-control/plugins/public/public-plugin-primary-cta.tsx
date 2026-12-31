@@ -8,7 +8,6 @@ import { OpenInAppCta } from '@/components/share/open-in-app-cta';
 import type { CatalogPluginDetailModel } from '@/lib/marketplace/catalog-plugin-detail-model';
 import { WebTryItPrimaryCta } from '../web-try-it-primary-cta';
 
-/** Public shares keep the original share's explicit Install handoff. */
 export function PublicPluginPrimaryCta({
   share,
   brand,
@@ -18,7 +17,6 @@ export function PublicPluginPrimaryCta({
   brand: Pick<WebBrandRuntime, 'internalName' | 'displayName' | 'web'>;
   catalogDetail: CatalogPluginDetailModel | null;
 }): JSX.Element | null {
-  // Web skill detail pages are outside this slice.
   if (share.ref.type === 'skill') return null;
   return (
     <OpenInAppCta

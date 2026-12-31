@@ -1,7 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { getRequestLog } from '@/lib/observability/request-context';
 
-/** Metadata only: never a source of authorization or idempotency. */
 const journey = new AsyncLocalStorage<string | undefined>();
 type Fields = Readonly<Record<string, string | number | boolean | undefined>>;
 
@@ -26,12 +25,9 @@ export function recordCloudLatency(phase: string, fields: Fields): void {
       ...fields,
       phase,
     });
-  } catch {
-    // Observability must not change acceptance or error handling.
-  }
+  } catch {}
 }
 
-/** Each duration owns one interval. Nested phase durations must not be summed. */
 export async function measureCloudLatency<T>(
   phase: string,
   fields: Fields,

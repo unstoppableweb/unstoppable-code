@@ -9,7 +9,6 @@ import { Prisma } from '../../../generated/client';
 import { withLockedMemoryScope } from './scope-store';
 import type { MemoryScopeAddress } from './results';
 
-/** Called under the existing scope lock, in the document commit transaction. */
 export function appendConsolidationState(
   previous: unknown,
   at: Date,
@@ -43,7 +42,6 @@ export function appendConsolidationState(
   };
 }
 
-/** A run with no document commit still records its unchanged-tree sample. */
 export async function recordUncommittedConsolidation(
   scope: MemoryScopeAddress,
   revision: number,
@@ -65,12 +63,6 @@ export async function recordUncommittedConsolidation(
   });
 }
 
-/**
- * Read only recorded history: no topic rows, decrypted bodies or Markdown.
- * The database aggregates one latest numeric snapshot per scope, returning
- * a fixed-size result regardless of the number or size of topic documents.
- * Until every nonempty scope has a measurement, account health is unknown.
- */
 export async function readRecordedMemoryMetrics(
   userId: number,
 ): Promise<MemoryConsolidationMetrics | null> {

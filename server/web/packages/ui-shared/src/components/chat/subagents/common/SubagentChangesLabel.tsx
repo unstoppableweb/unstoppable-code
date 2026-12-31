@@ -6,7 +6,6 @@ export interface SubagentChangesLabelProps {
   readonly deletions: number;
 }
 
-/** `+12 -3` in the diff colors, with a spoken equivalent. */
 export function SubagentChangesLabel({
   additions,
   deletions,

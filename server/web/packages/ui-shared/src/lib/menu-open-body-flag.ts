@@ -1,17 +1,8 @@
-/**
- * Body-level "a menu is open" flag, reference-counted across every open menu
- * surface (Menu, bespoke dropdown portals). While set,
- * the app suppresses hover feedback on inert background surfaces (see the
- * `data-sidebar-menu-open` rules in the desktop globals.css). One shared
- * counter per document keeps overlapping menus from clearing each other's
- * flag.
- */
 const countsByDocument = new WeakMap<Document, number>();
 
 type DismissalClickGuard = (target: EventTarget | null) => boolean;
 const clickGuardsByDocument = new WeakMap<Document, Set<DismissalClickGuard>>();
 
-/** Open a replacement menu on pointerdown when its click will be consumed. */
 export function menuDismissalSwallowsClick(
   doc: Document,
   target: EventTarget | null,
@@ -36,13 +27,6 @@ export function registerMenuDismissalClickGuard(
   };
 }
 
-/**
- * The surfaces whose hover feedback is suppressed while a menu is open, and
- * the attribute that says so on each of them. The style rule keys on this
- * attribute, not on the body flag: a rule under a body attribute that
- * reaches every descendant of a surface made the browser restyle the whole
- * document on each menu open and close.
- */
 const HOVER_SUPPRESSED_SURFACE_SELECTOR = '.sidebar-resizable-surface';
 const SURFACE_MENU_OPEN_ATTRIBUTE = 'data-menu-open';
 
@@ -59,10 +43,13 @@ function markHoverSuppressedSurfaces(doc: Document, open: boolean): void {
   }
 }
 
+export function isMenuOpen(doc: Document): boolean {
+  return (countsByDocument.get(doc) ?? 0) > 0;
+}
+
 export function pushMenuOpenBodyFlag(doc: Document): () => void {
   countsByDocument.set(doc, (countsByDocument.get(doc) ?? 0) + 1);
   doc.body.dataset.sidebarMenuOpen = 'true';
-  // Each push marks again, so a surface mounted since the last one joins.
   markHoverSuppressedSurfaces(doc, true);
   let released = false;
   return (): void => {

@@ -25,24 +25,10 @@ import {
   landingTextClass,
   landingTitleClass,
 } from '@/components/landing/landing-layout';
-// The sheets in this order: the page's second sheet
-// (`unstoppable-home-alt.module.css`) overrides the first with rules of the
-// same weight, so it has to load after it. This module is the page's first
-// to import them.
 import styles from '../home/unstoppable-home.module.css';
 import sectionStyles from '@/components/landing/home-sections/home-sections.module.css';
 import altStyles from './unstoppable-home-alt.module.css';
 import { ProviderBlocks } from './provider-blocks-alt';
-
-/**
- * "Bring your own subscriptions" (Daniil, 2026-12-01 and 2026-12-03),
- * between the hero and the feature rows: the head as the calendar
- * section's, the title on the left in two set lines and the sentence
- * naming the providers beside it, over a strip of the providers' marks on
- * blocks as wide as the layout, sliding down one column at a time
- * (`./provider-blocks-alt.tsx`). It opens the dark band the feature rows
- * sit on.
- */
 
 const TITLE_CLASS = landingTitleClass({
   wide: 'display-m',
@@ -50,11 +36,6 @@ const TITLE_CLASS = landingTitleClass({
   compact: 'display-s',
 });
 
-/**
- * Every provider the app runs (Daniil, 2026-12-01): the agent harnesses,
- * then local models and the model gateways. All of them, with the model
- * makers below, are the blocks.
- */
 const PROVIDERS = [
   ['Claude Code', 'claude'],
   ['Codex', 'codex'],
@@ -69,11 +50,6 @@ const PROVIDERS = [
   ['LiteLLM', 'litellm'],
 ] as const;
 
-/**
- * Model makers reached through the gateways, for the blocks only, so a
- * screenful of blocks never repeats a mark (Daniil, 2026-12-01). Google is
- * left out: its mono mark is a bare "G" that doesn't read as a provider.
- */
 const MODEL_MAKERS = [
   ['DeepSeek', 'deepseek'],
   ['Kimi', 'kimi'],
@@ -85,11 +61,6 @@ type ProviderId =
   | (typeof PROVIDERS)[number][1]
   | (typeof MODEL_MAKERS)[number][1];
 
-/**
- * OpenCode's mark (Daniil: not the app's generic terminal glyph), from its
- * app icon (`OpenCodeLogo`): the square "O" frame in the current colour, its
- * inner block at the icon's grey, without the dark tile behind it.
- */
 function OpenCodeMark(): JSX.Element {
   return (
     <svg
@@ -109,7 +80,6 @@ function OpenCodeMark(): JSX.Element {
   );
 }
 
-/** The mark each provider has in the app (`ModelProviderIcon`'s full marks), 28px. */
 function providerMark(provider: ProviderId): ReactNode {
   const full = { width: 28, height: 28 } as const;
   const glyph = { size: 28, exactSize: true } as const;
@@ -152,7 +122,6 @@ const HEADING_ID = 'home-statement-heading-head';
 const MARKS_ID = 'home-statement-marks-head';
 const TEXT_L_CLASS = landingTextClass('text-l');
 
-/** The hidden marks the blocks copy from, one per provider. */
 function Marks({ id }: { id: string }): JSX.Element {
   return (
     <div id={id} hidden>
@@ -165,15 +134,9 @@ function Marks({ id }: { id: string }): JSX.Element {
   );
 }
 
-/** The sentence beside the title names the providers (Daniil, 2026-12-03). */
 const STATEMENT_BODY =
   'Use the plans you already pay for: Claude Code, Codex, Cursor, GitHub Copilot, Antigravity and OpenCode. Plus local models and gateways for DeepSeek, Kimi and GLM.';
 
-/**
- * The section: its head, left-aligned as the calendar section's (Daniil,
- * 2026-12-03: "make subscriptions head option a default one"), over the
- * strip of the providers' blocks.
- */
 export function HomeStatement(): JSX.Element {
   return (
     <LandingSection

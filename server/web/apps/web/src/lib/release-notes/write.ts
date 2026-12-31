@@ -7,7 +7,6 @@ import {
 } from './service';
 import { readRequestBodyWithLimit } from '@/lib/uploads/request-body-limit';
 
-/** CI-only transport; browser/session authentication grants no write authority. */
 export async function releaseNotesWriteResponse(
   request: Request,
 ): Promise<Response> {

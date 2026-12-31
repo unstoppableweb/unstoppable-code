@@ -19,9 +19,6 @@ interface DigestSharePageProps {
 }
 
 const loadVisibleSharedDigest = cache(async (shareSlug: string) => {
-  // Constant context key: `shareSlug` is the bearer capability for this whole
-  // report, and LaunchDarkly transmits and retains evaluation-event context
-  // keys. Passing the slug here would export the capability to a third party.
   if (!(await isDigestsEnabled('digest-share-page'))) return null;
   try {
     return await loadSharedDigest(shareSlug);
@@ -54,7 +51,6 @@ export async function generateMetadata({
   });
 }
 
-/** Anonymous capability page containing the complete shared report. */
 export default async function DigestSharePage({
   params,
 }: DigestSharePageProps): Promise<JSX.Element> {
@@ -64,21 +60,10 @@ export default async function DigestSharePage({
 
   return (
     <PublicPageShell>
-      {/*
-        `article`, not `main`: `PublicPageShell` already renders the page's
-        `<main>`, and a nested landmark is a spec violation that leaves screen
-        readers with two "main" regions — on a page whose entire audience is
-        anonymous link visitors. Matches the sibling skill share lander.
-      */}
       <article
         className="mx-auto w-full max-w-3xl px-4 py-12 sm:px-6 lg:px-8"
         data-testid="digest-share-page"
       >
-        {/*
-          Explicit even though `'inert'` is the default: an anonymous viewer
-          must never get a live link into a private repo or a member profile
-          URL, so the guarantee is stated at the surface that needs it.
-        */}
         <DigestReport digest={digest} linkPolicy="inert" />
       </article>
     </PublicPageShell>

@@ -44,22 +44,10 @@ function validRetryAfterSeconds(value: number): boolean {
   return Number.isSafeInteger(value) && value >= 1 && value <= 60;
 }
 
-/**
- * Admit one actual live read into the external connection's current database
- * minute bucket. `agentConnectionId` is `AgentConnection.externalId` (a UUID),
- * not the database's internal integer ID. The default allowance is six reads
- * per minute; supplied limits must be between one and six.
- *
- * Pass a Prisma transaction client to make admission atomic with enqueueing.
- * A failed database statement on that transaction is rethrown so its caller
- * can roll back the whole operation. Failures using a root/default client are
- * returned as `host_unreachable`.
- */
 export async function enforceLiveReadRate(
   input: { agentConnectionId: string; liveReadsPerMinute?: number },
   context?: {
     db?: RootPrismaClient;
-    /** The caller's open transaction; its statement failures are rethrown. */
     transaction?: Prisma.TransactionClient;
   },
 ): Promise<{ ok: true } | { ok: false; error: ToolError }> {
@@ -70,7 +58,6 @@ export async function enforceLiveReadRate(
     return unavailableResult();
   }
 
-  // Explicit: Prisma's interactive transaction client still exposes $transaction at runtime.
   const callerTransaction = context?.transaction;
   const root = context?.db ?? prisma;
 
@@ -162,10 +149,6 @@ export async function enforceLiveReadRate(
   }
 }
 
-/**
- * Delete live-read minute buckets whose window started more than ten minutes
- * ago.
- */
 export async function purgeExpiredLiveReadWindows(context?: {
   db?: LiveReadDatabase;
 }): Promise<number> {

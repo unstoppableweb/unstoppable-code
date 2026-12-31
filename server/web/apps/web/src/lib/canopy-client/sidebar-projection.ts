@@ -16,10 +16,8 @@ import type {
 } from '@/components/remote-control/remote-control-types';
 import { webTerminalWorktreeKey } from '@/components/remote-control/terminal/use-web-terminal-selection-host';
 
-/** Where a terminal stands, in the operational palette its status text takes. */
 type TerminalRowState = 'active' | 'failed' | 'success' | 'paused';
 
-/** Running is working, an unseen finish unread, idle the grey dot. */
 const TERMINAL_ROW_DOT_TONE: Readonly<Record<TerminalRowState, DotTone>> = {
   active: 'working',
   failed: 'danger',
@@ -44,12 +42,6 @@ export function buildPipelinePopoverEntries(
   worktreeLocalId: string,
   workspaceLocalId: string,
 ): PipelineStatusPopoverEntry[] {
-  // Worktree local ids are not globally unique across workspaces (desktop
-  // mints short animal-name slugs per worktree), so filtering on
-  // `worktreeLocalId` alone can fold another workspace's pipeline runs into
-  // this row's popover. `SidebarSurface` always calls this with both ids
-  // (see `getPipelinePopoverEntries` on `SidebarSurfaceProps`); scope on
-  // both, the same way the desktop host's own implementation does.
   return state.pipelineRuns
     .filter(
       (run) =>
@@ -115,15 +107,6 @@ export function buildTerminalPopoverRows(
     .sort((first, second) => first.label.localeCompare(second.label));
 }
 
-// ---------------------------------------------------------------------------
-// Cloud task terminal status (REG-2987)
-//
-// Remote Control rows arrive with the desktop's own `terminalStatus` and
-// `terminalSessions`. Cloud tasks get theirs in the browser, from the shared
-// terminal stores the cloud terminal runtime feeds.
-// ---------------------------------------------------------------------------
-
-/** The terminal activity store's three worktree sets. */
 export interface CloudTerminalStatusSets {
   readonly running: ReadonlySet<string>;
   readonly unseenFailure: ReadonlySet<string>;
@@ -150,13 +133,6 @@ function withTerminalStatus(
   return next;
 }
 
-/**
- * Give each cloud row the terminal badge the activity store reports for its
- * task (running over an unseen failure over an unseen completion), keyed
- * `${workspaceLocalId}/${worktreeLocalId}` like the cloud runtime's events.
- * Rows of any other backend are left exactly as they came. A row whose badge
- * does not change keeps its identity, and so does the state when none does.
- */
 export function applyCloudTerminalStatus(
   state: RemoteControlSessionShellState,
   sets: CloudTerminalStatusSets,
@@ -175,14 +151,8 @@ export function applyCloudTerminalStatus(
   return changed ? { ...state, worktrees } : state;
 }
 
-/** What one cloud task's terminal popover is built from. */
 export interface CloudTerminalPopoverInput {
-  /** The task's activity entries (`entriesByWorktree[key]`), if any. */
   readonly entries: Readonly<Record<string, TerminalActivityEntry>> | undefined;
-  /**
-   * The terminals the task has (its terminal-store sessions). Every one gets
-   * a row, even after its activity entry was pruned or dropped.
-   */
   readonly terminalIds: readonly string[];
   readonly labels: TerminalRowLabelSources;
 }
@@ -211,11 +181,6 @@ function cloudTerminalRowStatus(entry: TerminalActivityEntry | undefined): {
   return { text: 'idle', state: 'paused' };
 }
 
-/**
- * Popover rows for a cloud task: one per terminal, labelled with the shared
- * label chain. The status is the running command's name (or `running`),
- * `exit N` for a failed command or shell (never for Ctrl+C), else `idle`.
- */
 export function buildCloudTerminalPopoverRows(
   input: CloudTerminalPopoverInput,
 ): TerminalPopoverRow[] {

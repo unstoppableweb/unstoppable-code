@@ -1,20 +1,5 @@
 'use client';
 
-// ---------------------------------------------------------------------------
-// A custom Bot's page on a directly controlled computer (BOTS-09, CAN-8412).
-//
-// The Bot's own chats come from the computer's client the way the
-// Orchestrator's do (`useDirectOrchestrator` with the Bot's ID): its chat
-// list from `appAdvisor.chats` and its Primary chat's transcript from
-// `chat.history`, re-read whenever the list says the Primary changed. The
-// transcript reads silent replies from that history, so runs of silent
-// background turns fold into one line as on desktop. Sends go to the Bot's
-// Primary chat, with the project chip's project for that message only.
-//
-// A computer that can't serve the Bot's chats (Bots off there, no Primary
-// yet, or a read that failed) shows the shared "not available here" note.
-// ---------------------------------------------------------------------------
-
 import {
   useEffect,
   useId,
@@ -29,6 +14,7 @@ import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 import type { RemoteControlConnectionStatus } from '@canopy/protocol/remote-control/shell';
 import type { ChatPanelSendContext } from '@canopy/ui-app';
 import {
+  BotSignInNotices,
   BotWorkspaceFrame,
   BotWorkspaceUnavailable,
 } from '@canopy/ui-app/bots';
@@ -44,7 +30,6 @@ import {
 } from './remote-control-shared-chat-panel';
 import type { RemoteControlSessionShellState } from './remote-control-types';
 
-/** The project a custom Bot's composer chip names (BOTS-09). */
 export interface BotContextProject {
   readonly id: string;
   readonly name: string;
@@ -52,20 +37,18 @@ export interface BotContextProject {
 
 export interface RemoteControlBotChatProps {
   readonly bot: BotRecord;
-  /** The directly controlled computer's client. */
   readonly client: CanopyClient;
   readonly state: RemoteControlSessionShellState;
   readonly sessionId: string;
   readonly visibleStatus: RemoteControlConnectionStatus;
   readonly commandsDisabled: boolean;
   readonly onSendCommand: NonNullable<RemoteControlPanelProps['onSendCommand']>;
-  /** The chip shown when the page opens, from a pinned project row. */
   readonly initialContextProject?: BotContextProject;
   readonly mobile?: boolean;
   readonly onClose: () => void;
   readonly onOpenSettings?: () => void;
   readonly onOpenBotsList: () => void;
-  /** The Bot's setup, shown while its Primary chat is empty (CAN-10615). */
+  readonly onWorkingBotChange?: (botId: string | null) => void;
   readonly emptyState?: ReactNode;
 }
 
@@ -83,16 +66,11 @@ export function RemoteControlBotChat({
   mobile = false,
   onClose,
   onOpenBotsList,
+  onWorkingBotChange,
   onOpenSettings,
   emptyState,
 }: RemoteControlBotChatProps): JSX.Element {
   const botId = bot.botId;
-  // The Bot's Work panel, read only, from its glyph and name.
-  const work = useWebBotWork(
-    client.capabilities.bots === true ? client.bots : undefined,
-    botId,
-    useId(),
-  );
   const reader = useDirectOrchestrator({
     child: client,
     open: true,
@@ -100,13 +78,19 @@ export function RemoteControlBotChat({
     botId,
   });
   const projected = reader.project(state) ?? state;
+  const work = useWebBotWork(
+    client,
+    bot,
+    useId(),
+    projected.appAdvisorChats,
+    commandsDisabled,
+    onOpenSettings,
+    onOpenBotsList,
+  );
   const { request } = reader;
-  // `undefined` until asked; `null` when the computer can't serve the read.
   const [listCommandId, setListCommandId] = useState<string | null | undefined>(
     undefined,
   );
-  // Each read's command ID is stored after the effect, as the shell does,
-  // so the render that asked never sets state.
   useEffect(() => {
     let live = true;
     queueMicrotask(() => {
@@ -120,9 +104,6 @@ export function RemoteControlBotChat({
     listCommandId === null ||
     (listCommandId !== undefined &&
       projected.failedCommandErrors[listCommandId] !== undefined);
-  // completedCommandIds keeps only recent IDs, and every history read below
-  // adds one, so the list's settlement is kept the first time it shows, as
-  // the App Advisor chat keeps its own. A new list command starts unsettled.
   const [settledListCommandId, setSettledListCommandId] = useState<
     string | null
   >(null);
@@ -137,9 +118,13 @@ export function RemoteControlBotChat({
     ? projected.appAdvisorChats?.find((chat) => chat.role === 'primary')
     : undefined;
   const primaryChatId = primary?.chatId;
+  const working = primary?.turnActive === true && !listFailed;
+  useEffect(() => {
+    if (!working || !onWorkingBotChange) return;
+    onWorkingBotChange(botId);
+    return () => onWorkingBotChange(null);
+  }, [botId, onWorkingBotChange, working]);
 
-  // The list re-reads as the Bot's chats stream; the Primary's transcript
-  // follows each change it reports.
   const [historyCommandId, setHistoryCommandId] = useState<string | null>(null);
   useEffect(() => {
     if (primaryChatId === undefined) return undefined;
@@ -181,7 +166,10 @@ export function RemoteControlBotChat({
     [botId],
   );
 
-  if (listFailed || (listLoaded && primary === undefined)) {
+  if (
+    !(commandsDisabled && work.aside) &&
+    (listFailed || (listLoaded && primary === undefined))
+  ) {
     return (
       <BotWorkspaceUnavailable
         bot={bot}
@@ -194,11 +182,13 @@ export function RemoteControlBotChat({
     );
   }
 
-  const handleSend = (text: string, context: ChatPanelSendContext): void => {
+  const handleSend = async (
+    text: string,
+    context: ChatPanelSendContext,
+  ): Promise<void> => {
     const trimmed = text.trim();
     if (!trimmed || primary === undefined) return;
     const chatId = primary.chatId;
-    // The chip goes with this message only, as on desktop.
     const sentProject = contextProject;
     setContextProject(undefined);
     const userMessageId = crypto.randomUUID();
@@ -221,21 +211,23 @@ export function RemoteControlBotChat({
         ? {}
         : { contextProjectId: sentProject.id }),
     };
-    void onSendCommand({ type: 'portal.app_advisor.send', payload })
-      .then((result) => {
-        if (result.ok === false || result.error !== undefined) {
-          throw new Error(result.error ?? 'Bot send failed.');
-        }
-      })
-      .catch(() => {
-        if (optimisticLocalId !== undefined) {
-          rollbackOptimisticSend(chatId, { localId: optimisticLocalId });
-        }
-        // A refused send gives its chip back, unless a newer one replaced it.
-        if (sentProject !== undefined) {
-          setContextProject((current) => current ?? sentProject);
-        }
+    try {
+      const result = await onSendCommand({
+        type: 'portal.app_advisor.send',
+        payload,
       });
+      if (result.ok === false || result.error !== undefined) {
+        throw new Error(result.error ?? 'Bot send failed.');
+      }
+    } catch (error) {
+      if (optimisticLocalId !== undefined) {
+        rollbackOptimisticSend(chatId, { localId: optimisticLocalId });
+      }
+      if (sentProject !== undefined) {
+        setContextProject((current) => current ?? sentProject);
+      }
+      throw error;
+    }
   };
   const handleStop = (): void => {
     if (primaryChatId === undefined) return;
@@ -252,17 +244,23 @@ export function RemoteControlBotChat({
       onClose={onClose}
       onOpenSettings={onOpenSettings}
       testIdPrefix={TEST_ID_PREFIX}
-      {...(work.wrapIdentity === undefined
-        ? {}
-        : { wrapIdentity: work.wrapIdentity })}
+      activityAction={work.activityAction}
       aside={work.aside}
     >
       <div
         className="flex min-h-0 min-w-0 flex-1 flex-col"
         data-testid={`${TEST_ID_PREFIX}-chat`}
       >
+        <div className="mx-auto w-full max-w-[var(--chat-reading-width)] shrink-0 px-4 pt-3 empty:hidden">
+          <BotSignInNotices
+            bots={client.capabilities.bots === true ? client.bots : undefined}
+            botId={botId}
+            botName={bot.name}
+          />
+        </div>
         <RemoteControlSharedChatPanel
           chatId={primaryChatId ?? `bot:${botId}`}
+          startedAsChatId={`bot:${botId}`}
           snapshotMessages={snapshotMessages}
           turnActive={primary?.turnActive}
           queueTargetReady={primary !== undefined}

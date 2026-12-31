@@ -14,38 +14,17 @@ import {
 } from '../../definitions';
 import { CoworkFolderMissingSchema } from './cowork-folder';
 
-/*
- * `core.workspace.item.*`: notes, prompts and attachments owned by a
- * workspace or worktree. CAN-4105 serves kind `attachment` and the import;
- * CAN-4152 adds `note` and `prompt` (and `upsert`/`delete`) to the same get
- * and list definitions, so these schemas are shared by every kind.
- */
-
 const id = z.string().min(1).max(512);
 const timestamp = z.iso.datetime({ offset: true });
-/** The item, workspace, worktree and cursor ID schema every item operation uses. */
 export const CoreWorkspaceItemIdSchema = id;
-/** RFC 3339 with an offset, as item `createdAt` and `updatedAt` require. */
 export const CoreWorkspaceItemTimestampSchema = timestamp;
 
 export const CORE_WORKSPACE_ITEM_GRANTS = {
   read: 'core.workspace.read',
   write: 'core.workspace.write',
-  /**
-   * Marker grant held only by the launching desktop's proven peer
-   * (`CAN-9912`). Required alongside `core.workspace.write` for daemon-only
-   * desktop peer instructions such as `core.workspace.item.rollbackPromoted`.
-   */
   peerWrite: 'core.workspace.items.write',
 } as const;
 
-/**
- * Minor schema revision advertised by `core-daemon` on
- * `core.workspace.item.{get,list,import,delete}` once Cowork attachment I/O is
- * served by `core-daemon` (`CAN-4735` / `CAN-9912`). Desktop keys its Cowork
- * attachment I/O capability gate off this revision plus the S1 rollback op so
- * pre-cutover daemons fail closed instead of silently returning empty results.
- */
 export const CORE_WORKSPACE_ITEM_COWORK_ATTACHMENTS_SCHEMA_REVISION = 2;
 
 export const CORE_WORKSPACE_ITEM_KINDS = [
@@ -61,30 +40,15 @@ export type CoreWorkspaceItemKind = z.output<
 export const CORE_WORKSPACE_ITEM_LIST_MAX_LIMIT = 500;
 export const CORE_WORKSPACE_ITEM_IMPORT_MAX_SOURCES = 100;
 export const CORE_WORKSPACE_ITEM_ROLLBACK_MAX_RECEIPTS = 500;
-/**
- * Connection-local notification (`{ requestId }`) that aborts one in-flight
- * `core.workspace.item.rollbackPromoted` on that connection (`CAN-9912`).
- * The core answers the request once its handler has stopped, so a client
- * that waits for that answer knows no file is removed after it.
- */
 export const CORE_WORKSPACE_ITEM_ROLLBACK_PROMOTED_CANCEL =
   'core.workspace.item.rollbackPromoted.cancel';
-/**
- * Connection-local notification (`{ requestId }`) that aborts one in-flight
- * `core.workspace.item.import` on that connection (`CAN-9912`). The import
- * starts no further copy: a copy in progress completes and later sources are
- * `notAttempted`, and repeating the key returns that result.
- */
 export const CORE_WORKSPACE_ITEM_IMPORT_CANCEL =
   'core.workspace.item.import.cancel';
-/** Largest raw inline attachment payload carried over the protocol (4 MiB). */
 export const CORE_WORKSPACE_ITEM_IMPORT_INLINE_MAX_BYTES = 4 * 1024 * 1024;
-/** Base64 length bound matching {@link CORE_WORKSPACE_ITEM_IMPORT_INLINE_MAX_BYTES}. */
 export const CORE_WORKSPACE_ITEM_IMPORT_INLINE_MAX_BASE64_LENGTH =
   Math.ceil(CORE_WORKSPACE_ITEM_IMPORT_INLINE_MAX_BYTES / 3) * 4;
 export const CORE_WORKSPACE_ITEM_SOURCE_HANDLE_PATTERN = /^h-[0-9a-f]{32}$/;
 
-/** Codes shared by every kind's get and list. */
 export const CORE_WORKSPACE_ITEM_READ_ERROR_CODES = [
   'core.workspace.item.invalidScope',
   'core.workspace.item.invalidItemId',
@@ -96,7 +60,6 @@ export const CORE_WORKSPACE_ITEM_READ_ERROR_CODES = [
   'core.workspace.item.coworkFolderMissing',
 ] as const;
 
-/** Codes of one import source that failed; the call itself succeeds. */
 export const CORE_WORKSPACE_ITEM_SOURCE_ERROR_CODES = [
   'core.workspace.item.invalidItemId',
   'core.workspace.item.kindUnavailable',
@@ -115,7 +78,6 @@ export const CORE_WORKSPACE_ITEM_IMPORT_ERROR_CODES = [
   'core.workspace.item.coworkFolderMissing',
 ] as const;
 
-/** Codes of a note, prompt or attachment `delete`. */
 export const CORE_WORKSPACE_ITEM_DELETE_ERROR_CODES = [
   'core.workspace.item.invalidScope',
   'core.workspace.item.invalidItemId',
@@ -128,7 +90,6 @@ export const CORE_WORKSPACE_ITEM_DELETE_ERROR_CODES = [
   'core.workspace.item.coworkFolderMissing',
 ] as const;
 
-/** Codes of a promoted Cowork attachment rollback or reconciliation. */
 export const CORE_WORKSPACE_ITEM_ROLLBACK_ERROR_CODES = [
   'core.workspace.item.invalidScope',
   'core.workspace.item.readOnlyScope',
@@ -136,7 +97,6 @@ export const CORE_WORKSPACE_ITEM_ROLLBACK_ERROR_CODES = [
   'core.workspace.item.coworkFolderMissing',
 ] as const;
 
-/** Codes of a note or prompt `upsert`. */
 export const CORE_WORKSPACE_ITEM_UPSERT_ERROR_CODES = [
   'core.workspace.item.invalidScope',
   'core.workspace.item.invalidItemId',
@@ -148,7 +108,6 @@ export const CORE_WORKSPACE_ITEM_UPSERT_ERROR_CODES = [
   'core.workspace.item.idempotencyKeyReused',
 ] as const;
 
-/** `after_refresh` resource of a `core.workspace.item.revisionConflict`. */
 export const CORE_WORKSPACE_ITEM_RESOURCE = 'core.workspace.item';
 
 export type CoreWorkspaceItemReadErrorCode =
@@ -204,11 +163,6 @@ export const CoreWorkspaceItemListResultSchema = z.strictObject({
   nextCursor: id.nullable(),
 });
 
-/**
- * An opaque host handle that only the issuing host resolves during the call
- * it was issued for, an existing item to copy, or an inline attachment payload
- * (filename plus base64 bytes) for remote or daemon-hosted imports.
- */
 export const CoreWorkspaceItemImportSourceSchema = z.discriminatedUnion(
   'kind',
   [
@@ -244,11 +198,6 @@ export const CoreWorkspaceItemSourceErrorSchema = z.strictObject({
   kind: CanopyErrorKindSchema,
   code: z.enum(CORE_WORKSPACE_ITEM_SOURCE_ERROR_CODES),
   message: z.string().min(1).max(2_048),
-  /**
-   * Validated folder recovery details when an external Cowork folder
-   * disappeared mid-batch (`failed_precondition` / `writeFailed`). Sent only
-   * for Cowork imports, which only `schemaRevision >= 2` clients route here.
-   */
   details: CoworkFolderMissingSchema.optional(),
 });
 export type CoreWorkspaceItemSourceError = z.output<
@@ -457,13 +406,6 @@ export const CORE_WORKSPACE_ITEM_INSTRUCTIONS = defineCanopyInstructionRegistry(
   },
 );
 
-/**
- * Daemon-only promoted Cowork attachment rollback and reconciliation
- * (`CAN-4735` / `CAN-9912`). Kept separate from `CORE_WORKSPACE_ITEM_INSTRUCTIONS`
- * so Electron main's in-process desktop dispatcher never registers a handler for
- * it, and requires both `core.workspace.write` and `core.workspace.items.write`
- * so only the launching desktop's proven peer sees or invokes it.
- */
 export const CORE_WORKSPACE_ITEM_ROLLBACK_INSTRUCTIONS =
   defineCanopyInstructionRegistry('core', {
     'core.workspace.item.rollbackPromoted': defineCanopyInstruction({

@@ -1,20 +1,3 @@
-// ---------------------------------------------------------------------------
-// Web core workspace and worktree create and delete (CAN-4158 PR 2b).
-//
-// `core.workspace.create/delete` and `core.worktree.create/delete` over the
-// cloud services the REST routes use. Every cloud id these commands claim
-// (the project, worktree and first chat ids) and every operation id they
-// answer is derived from the principal, the operation and its idempotency
-// key, so a retry after a failure that was never stored replays the same
-// cloud row instead of creating a second one. An id never authorizes
-// anything: the cloud re-checks owner and project on every use.
-//
-// Delete is the REST `?mode=delete`: the item moves to the trash with its
-// retention and stays restorable until it expires. Nothing here wakes a
-// sandbox; the one exception is worktree creation itself, whose setup may
-// wake the new worktree's own sandbox once, as the REST create does.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { isExplicitWorktreeBaseBranch } from '@canopy/protocol/remote-control/shell';
 import { createHash } from 'node:crypto';
@@ -96,7 +79,6 @@ import { WorkOwnerRefusedError } from '@/lib/work-owner/verified-work-owner';
 
 const definitions = CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS;
 
-/** The cloud writes and reads these commands use; injectable for tests. */
 export interface WebCoreWorkspaceLifecycleDeps extends Pick<
   WebCoreWorkspaceCommandDeps,
   'readWorktree' | 'setWorktreeLifecycle' | 'withIdempotency'
@@ -109,18 +91,15 @@ export interface WebCoreWorkspaceLifecycleDeps extends Pick<
       readonly ownerOrganizationId: number | null;
     },
   ) => Promise<CloudWorkspaceSummary>;
-  /** The REST create's membership check: an organization's internal id. */
   readonly resolveOwnerOrganization: (
     userId: number,
     organizationExternalId: string,
   ) => Promise<number>;
-  /** The REST first-project create; `workspace: null` once it has had one. */
   readonly provisionFirstWorkspace: (
     userId: number,
     name: string,
     ownerOrganizationId: number | null,
   ) => Promise<{ readonly workspace: CloudWorkspaceSummary | null }>;
-  /** REST's project template seeds, called as its create route calls them. */
   readonly seedCuratedBlueprintWorkspace: typeof seedCuratedBlueprintWorkspace;
   readonly seedSharedWorkspaceTemplateWorkspace: typeof seedSharedWorkspaceTemplateWorkspace;
   readonly createRepositoryWorkspace: (
@@ -131,28 +110,21 @@ export interface WebCoreWorkspaceLifecycleDeps extends Pick<
     userId: number,
     workspaceId: string,
   ) => Promise<OwnedRepositoryWorkspace>;
-  /** The project row's name, aggregate revision and write time, read together. */
   readonly readWorkspaceStamp: (workspaceId: string) => Promise<{
     readonly name: string;
     readonly revision: number;
     readonly updatedAt: Date;
   }>;
-  /**
-   * Moves the caller's project, at `expectedRevision`, to the Trash
-   * (`deleted`) or keeps it Archived (`archived`), in one transition.
-   */
   readonly retainWorkspace: (
     userId: number,
     workspaceId: string,
     state: 'deleted' | 'archived',
     expectedRevision: number,
   ) => Promise<unknown>;
-  /** The caller's project's kind; throws `CloudNotFoundError` when not theirs. */
   readonly readWorkspaceKind: (
     userId: number,
     workspaceId: string,
   ) => Promise<CloudWorkspaceExecutionKind>;
-  /** The first chat it also creates stays out of every answer. */
   readonly createWorktree: (
     user: CloudRepositoryUser,
     workspaceId: string,
@@ -164,7 +136,6 @@ export interface WebCoreWorkspaceLifecycleDeps extends Pick<
 
 const DEFAULT_LIFECYCLE_DEPS: WebCoreWorkspaceLifecycleDeps = {
   ...DEFAULT_DEPS,
-  // Loaded lazily: the cloud services bring the persistence layer.
   createCoworkWorkspace: async (userId, input) =>
     (
       await (
@@ -232,10 +203,6 @@ const DEFAULT_LIFECYCLE_DEPS: WebCoreWorkspaceLifecycleDeps = {
     ),
 };
 
-/**
- * The cloud or operation id `purpose` names for this principal's keyed call,
- * shaped as a version-5 UUID so the cloud's id checks accept it.
- */
 export function webCoreDerivedId(
   principalId: string,
   operation: string,
@@ -258,7 +225,6 @@ function sameKey(retryAfterSeconds: number | null): {
     : { kind: 'same_idempotency_key', delayMs: retryAfterSeconds * 1000 };
 }
 
-/** The repository create refusals that are not failed_precondition. */
 const REPOSITORY_REFUSALS: Partial<
   Record<CloudRepositoryErrorCode, WebCoreError['payload']['kind']>
 > = {
@@ -276,12 +242,6 @@ const REPOSITORY_REFUSALS: Partial<
   'cloud-repository-creation-uncertain': 'unavailable',
 };
 
-/**
- * A repository create's refusal as the catalog's typed error. Each keeps the
- * REST route's code as details.cloudCode and its allowlisted details (the
- * project a failed setup left, the member's existing copy, the repository a
- * refusal is about), which the browser's create branches on (CAN-6093).
- */
 function repositoryRefusal(
   namespace: Namespace,
   error: CloudRepositoryError | GitHubCloudConnectionError,
@@ -292,7 +252,6 @@ function repositoryRefusal(
     workspaceId === undefined ? undefined : { workspaceId },
   ).error;
   const details = { ...body.details, cloudCode: error.code };
-  // A GitHub connection refusal is transient or needs the user to act.
   const kind =
     error instanceof CloudRepositoryError
       ? REPOSITORY_REFUSALS[error.code]
@@ -325,17 +284,11 @@ function repositoryRefusal(
   }
 }
 
-/** A create body the route's parser refuses, under the route's code (CAN-6924). */
 const worktreeParseRefusal = (error: CloudWorktreeError): WebCoreError =>
   refuse('invalid_argument', error.message, {
     details: { cloudCode: error.code },
   });
 
-/**
- * The worktree create refusals the shared mapping does not answer. Each keeps
- * the REST route's code as details.cloudCode, which the browser's create
- * branches on as it does on the route's (CAN-6093).
- */
 function worktreeCreateRefusal(error: CloudWorktreeError): WebCoreError | null {
   const details = { cloudCode: error.code };
   switch (error.code) {
@@ -370,24 +323,19 @@ function worktreeCreateRefusal(error: CloudWorktreeError): WebCoreError | null {
   }
 }
 
-/** A project template seed's refusal, as REST's create route answers it. */
 function blueprintRefusal(
   namespace: Namespace,
   error: WorkspaceTemplateServiceError,
 ): WebCoreError {
-  // REST shows these messages; a code keeps them past the page's generic
-  // copy for an uncoded refusal (CAN-6924).
   if (error.status === 404)
     return refuse('not_found', error.message, {
       details: { cloudCode: 'workspace_template_not_found' },
     });
-  // REST's "Refresh and try again": the template changed since it was read.
   if (error.status === 409)
     return refuse('conflict', error.message, {
       details: { cloudCode: 'workspace_template_share_changed' },
       retry: { kind: 'after_refresh', resource: `${namespace}.blueprint` },
     });
-  // The stored template no longer validates; no retry can fix it.
   return refuse('failed_precondition', error.message, {
     code: `${namespace}.invalidState`,
     details: {
@@ -398,7 +346,6 @@ function blueprintRefusal(
   });
 }
 
-/** Prisma's unique constraint failure, read structurally as the services do. */
 function isUniqueConstraintFailure(error: unknown): boolean {
   return (
     typeof error === 'object' &&
@@ -407,21 +354,17 @@ function isUniqueConstraintFailure(error: unknown): boolean {
   );
 }
 
-/** A create's refusal as the catalog's typed error; anything else propagates. */
 async function createRefusal(
   namespace: Namespace,
   error: unknown,
 ): Promise<WebCoreError> {
   if (error instanceof WebCoreError) return error;
-  // REST answers these coded, so the page shows their copy (CAN-6924).
   if (error instanceof WorkOwnerRefusedError)
     return refuse('permission_denied', error.message, {
       details: { cloudCode: error.code },
     });
   if (error instanceof CloudRepositoryWorkspaceError)
     return repositoryRefusal(namespace, error.error, error.workspaceId);
-  // A project id claim another request holds (CAN-6093): the service keeps
-  // the unique failure rather than answering that row; never a second one.
   if (namespace === 'core.workspace' && isUniqueConstraintFailure(error))
     return refuse(
       'conflict',
@@ -443,10 +386,8 @@ async function createRefusal(
         ? worktreeCreateRefusal(error)
         : null) ?? cloudRefusal(namespace, error)
     );
-  // Only an unmapped error gets here, once the cloud services are loaded.
   const { CloudAccountProvisioningError, CloudOwnerOrganizationNotFoundError } =
     await import('@/lib/cloud/cloud-service');
-  // REST's one 404 for an unknown, deleted or not-a-member organization.
   if (error instanceof CloudOwnerOrganizationNotFoundError)
     return refuse('not_found', error.message, {
       details: { cloudCode: error.code },
@@ -462,7 +403,6 @@ async function createRefusal(
     return blueprintRefusal(namespace, error);
   const { CloudBillingError, CloudOwnKeyLimitError } =
     await import('@/lib/cloud/cloud-billing');
-  // The REST 402: nothing changes until the user adds funds.
   if (error instanceof CloudBillingError)
     return refuse('failed_precondition', error.message, {
       code: `${namespace}.invalidState`,
@@ -476,8 +416,6 @@ async function createRefusal(
       retry: { kind: 'after_refresh', resource: namespace },
     });
   if (namespace === 'core.worktree') {
-    // The REST worktree create answers its first chat's refusals (the model,
-    // its policy, routing) as the chats POST does; so does core.chat.create.
     const [{ translated }, { cloudChatCreateErrorResponse }] =
       await Promise.all([
         import('@/lib/web-core/chat'),
@@ -492,10 +430,6 @@ async function createRefusal(
   throw error;
 }
 
-/**
- * `refusal` with the REST response's code as details.cloudCode, which the
- * translation from that response drops (CAN-6093); anything else unchanged.
- */
 async function withRouteCode(
   refusal: unknown,
   response: Response | null,
@@ -525,11 +459,6 @@ async function withRouteCode(
   });
 }
 
-/** A finished command's receipt, under this call's derived operation id. */
-/**
- * Who a worktree create acts for: a connection's session, or the person a
- * cloud run acts as (CAN-6780), which has no connection or request.
- */
 export type WebCoreWorktreeActor = Pick<
   WebCoreSession,
   'principalId' | 'brandId' | 'user'
@@ -553,7 +482,6 @@ function receipt<Kind extends string>(
   };
 }
 
-/** Repository setup states as the create answer's operation reads them. */
 const SETUP_STATES = {
   PENDING: 'running',
   READY: 'succeeded',
@@ -565,7 +493,6 @@ async function createdWorkspace(
   summary: CloudWorkspaceSummary,
   repository: CloudWorkspaceRepositoryDto | null,
 ): Promise<CoreWorkspaceCreateResult['workspace']> {
-  // One read after setup, so a rename meanwhile comes with its own revision.
   const { name, revision, updatedAt } = await deps.readWorkspaceStamp(
     summary.externalId,
   );
@@ -588,14 +515,12 @@ async function createdWorkspace(
               name: repository.repoName,
               remoteUrl: repository.htmlUrl,
               branch: repository.defaultBranch,
-              // The default-branch commit setup read; none before it is READY.
               headSha:
                 repository.provisioning.state === 'READY'
                   ? repository.manifest.commitSha
                   : null,
             },
           ],
-    // The project's settings are checked against its aggregate revision.
     settingsRevision: revision,
     revision,
     createdAt: new Date(summary.createdAtMs).toISOString(),
@@ -603,7 +528,6 @@ async function createdWorkspace(
   };
 }
 
-/** The one source served: a single GitHub repository by its URL. */
 function repositoryRequest(
   params: CoreWorkspaceCreateParams,
   name: string,
@@ -624,7 +548,6 @@ function repositoryRequest(
       'capability_unavailable',
       'This core creates only empty Cowork projects and single GitHub repository projects on their default branch.',
     );
-  // The REST route's own validation, so both surfaces accept the same URLs.
   const parsed = parseCloudRepositoryCreateRequest({
     externalId,
     name,
@@ -640,11 +563,6 @@ function repositoryRequest(
   return parsed.request;
 }
 
-/**
- * The create's owner organization as REST reads it (CAN-3458): absent is
- * personal; anything else must be a UUID, compared lowercased. Guests, whom
- * REST refuses an owner, never reach the web core.
- */
 function webCoreOwnerExternalId(
   params: CoreWorkspaceCreateParams,
 ): string | null {
@@ -655,11 +573,6 @@ function webCoreOwnerExternalId(
   return value.toLowerCase();
 }
 
-/**
- * The create's project id claim (revision 2, CAN-6093) as REST reads
- * `externalId`: a UUID, lowercased. Absent, the id is derived from the key.
- * The first-project create is idempotent per account and takes none.
- */
 function webCoreWorkspaceClaim(
   params: CoreWorkspaceCreateParams,
 ): string | null {
@@ -680,12 +593,6 @@ function webCoreWorkspaceClaim(
   return workspaceId.toLowerCase();
 }
 
-/**
- * The create's project template seed as REST reads it (CAN-6111): the id and
- * its pinned hash together, absent kind curated. REST ignores the fields on a
- * repository create and a kind without a template; no client sends either,
- * so both are refused here rather than dropped.
- */
 function webCoreBlueprint(
   params: CoreWorkspaceCreateParams,
   cowork: boolean,
@@ -720,7 +627,6 @@ function webCoreBlueprint(
   return { seed: seed ?? 'curated', externalId, contentHash };
 }
 
-/** The owner's internal id after REST's membership check; null is personal. */
 export async function resolveWebCoreOwner(
   deps: Pick<WebCoreWorkspaceLifecycleDeps, 'resolveOwnerOrganization'>,
   session: WebCoreSession,
@@ -737,8 +643,6 @@ export async function createWebCoreWorkspace(
   deps: WebCoreWorkspaceLifecycleDeps = DEFAULT_LIFECYCLE_DEPS,
 ): Promise<CoreWorkspaceCreateResult> {
   if (params.temporary) throw notServed(['temporary workspaces']);
-  // This core advertises revision 2: revision 3's creation token (CAN-9912)
-  // is the desktop's, refused here before any key or effect.
   const tokenFields = [
     ...(params.revision === CORE_WORKSPACE_CREATE_CREATION_TOKEN_REVISION
       ? ['revision 3']
@@ -761,7 +665,6 @@ export async function createWebCoreWorkspace(
     );
   const cowork =
     params.source.kind === 'empty' && params.source.workspaceKind === 'cowork';
-  // REST takes the first-project flag only on its Cowork create.
   const firstOnly = params.firstWorkspaceOnly === true;
   if (firstOnly && !cowork)
     throw refuse(
@@ -790,13 +693,11 @@ export async function createWebCoreWorkspace(
     params,
     async () => {
       try {
-        // Once, before the branches, as REST resolves it.
         const ownerOrganizationId = await resolveWebCoreOwner(
           deps,
           session,
           ownerExternalId,
         );
-        // A template wins over the first-project flag, as on REST.
         if (blueprint !== null) {
           const seed =
             blueprint.seed === 'shared'
@@ -857,14 +758,10 @@ export async function createWebCoreWorkspace(
           };
         } catch (error) {
           if (!(error instanceof CloudRepositoryWorkspaceError)) throw error;
-          // Accepted work whose setup failed after the project row exists:
-          // a stored answer, its setup state readable by core.operation.get.
           const read = await deps.readRepositoryWorkspace(
             session.user.id,
             error.workspaceId,
           );
-          // Setup that did not reach FAILED can still finish: answer the
-          // refusal unstored, so a retry with the key resumes it.
           if (read.repository?.provisioning.state !== 'FAILED') throw error;
           return {
             workspace: await createdWorkspace(
@@ -888,10 +785,7 @@ export async function deleteWebCoreWorkspace(
   deps: WebCoreWorkspaceLifecycleDeps = DEFAULT_LIFECYCLE_DEPS,
 ): Promise<CoreWorkspaceDeleteResult> {
   if (params.deleteRemoteBranches) throw notServed(['deleteRemoteBranches']);
-  // Archive keeps the project Archived (no expiry) in the same one transition
-  // a delete makes to the Trash (CAN-6109).
   const state = params.mode === 'archive' ? 'archived' : 'deleted';
-  // REST's trash gate on the same mode.
   if (state === 'deleted' && session.user.isAnonymous)
     throw refuse('unauthenticated', 'Log in to move a project to the Trash.');
   return keyed(
@@ -960,11 +854,6 @@ export async function createWebCoreWorktree(
     firstMessage,
     ...selectors
   } = params;
-  // What the web's REST create sends is served (CAN-6114): a new branch from
-  // an optional base, no exact head (the catalog leaves baseHeadSha
-  // unconstrained) or worker. A cloud run's create-worktree step (CAN-6780)
-  // also checks out an existing branch, or branches from another worktree's
-  // branch.
   const unserved = [
     ...Object.keys(selectors),
     ...(baseBranch !== undefined && isExplicitWorktreeBaseBranch(baseBranch)
@@ -979,9 +868,6 @@ export async function createWebCoreWorktree(
   const key = _meta.idempotencyKey;
   const id = (purpose: string): string =>
     webCoreDerivedId(session.principalId, 'core.worktree.create', key, purpose);
-  // The REST route's own parser, so both surfaces accept the same create.
-  // The session's brand is the request's, as the REST route reads it.
-  // Loaded lazily: the route module brings the cloud services.
   const { parseCloudWorktreeCreateBody } =
     await import('@/lib/cloud/cloud-worktree-route');
   const createBody = (base: string | undefined) => ({
@@ -1013,20 +899,12 @@ export async function createWebCoreWorktree(
       : { pluginSelections: firstChat.pluginSelections }),
     ...(firstMessage === undefined ? {} : { firstMessage }),
   });
-  // Checked before the key is used; a base worktree's branch is read once
-  // the key has had its chance to replay (below).
   const parsed = parseCloudWorktreeCreateBody(
     createBody(baseBranch),
     session.brandId,
   );
   if (!parsed.ok) throw worktreeParseRefusal(parsed.error);
   const { request: plainRequest, chatDefaults } = parsed;
-  /**
-   * The create with another worktree's branch as its base, as its root
-   * repository has it: the new branch starts from it on the project's
-   * origin. Read inside the keyed effect, so a retry of a create that
-   * succeeded replays even once the base worktree is gone.
-   */
   async function requestWithBase(): Promise<typeof plainRequest> {
     if (baseWorktreeId === undefined) return plainRequest;
     const read = await deps.readWorktree(session.user.id, baseWorktreeId);
@@ -1055,8 +933,6 @@ export async function createWebCoreWorktree(
     params,
     async () => {
       try {
-        // The cloud refuses a Cowork project with the code an unfinished
-        // repository setup gets; name it on its own.
         if (
           (await deps.readWorkspaceKind(session.user.id, project)) === 'COWORK'
         )
@@ -1085,8 +961,6 @@ export async function createWebCoreWorktree(
             error.code !== 'cloud-worktree-provisioning-failed'
           )
             throw error;
-          // Accepted work whose setup failed after its row exists: stored,
-          // and core.operation.get reads the failure from the row.
           const read = await deps.readWorktree(session.user.id, worktreeId);
           if (read === null) throw error;
           return worktreeReceipt(session, key, read.summary, 'failed');
@@ -1114,7 +988,6 @@ export async function deleteWebCoreWorktree(
   params: CoreWorktreeDeleteParams,
   deps: WebCoreWorkspaceLifecycleDeps = DEFAULT_LIFECYCLE_DEPS,
 ): Promise<CoreWorktreeDeleteResult> {
-  // Cancelling an unfinished setup stays the user's own choice in the cloud.
   if (params.force) throw notServed(['force']);
   refuseUnservedWorktreeParams(session, params);
   return keyed(
@@ -1131,7 +1004,6 @@ export async function deleteWebCoreWorktree(
         session,
         params.worktreeId,
       );
-      // An active worktree is refused archive-first: core.worktree.archive.
       await write('core.worktree', () =>
         deps.setWorktreeLifecycle(session.user.id, params.worktreeId, {
           state: 'deleted',
@@ -1167,7 +1039,6 @@ export const WEB_CORE_WORKSPACE_LIFECYCLE_OPERATIONS = {
     'core.worktree.create',
     definitions['core.worktree.create'],
     ({ session, params }) => createWebCoreWorktree(session, params),
-    // Hidden while Cloud Git is off, as REST hides it.
     isCloudGitEnabled,
   ),
   'core.worktree.delete': defineWebCoreOperation(

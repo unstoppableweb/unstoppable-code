@@ -2,67 +2,8 @@ import { createHmac, randomBytes } from 'node:crypto';
 import { normalizeIpLiteral, resolveTrustedClientIp } from '@/lib/client-ip';
 import { loggerFor } from '@/lib/logger';
 
-// ---------------------------------------------------------------------------
-// Pre-auth limit on failed bearer authentication (CAN-8014).
-//
-// A request with an unknown or expired bearer token costs a key hash and a
-// database lookup before it is refused. This limiter counts those failures and,
-// past a threshold, refuses the next attempt with 429 before any of that work.
-// A resolver whose refused token still proves it was real (a revoked or
-// expired MCP token, an expired web core connection) records a refusal: it
-// counts against that token only, never its client (CAN-8220).
-//
-// Three fixed-window counters, all per process (like every web limiter):
-//
-// - per token fingerprint: a keyed hash of the token under a random
-//   per-process key, so the map never holds the token or the database lookup
-//   hash. It stops one bad key, such as a revoked desktop key on retry,
-//   without touching anyone else behind the same address. A key prefix is
-//   never a bucket: every desktop key starts `csk_`.
-// - per trusted client (CAN-7951 resolver): one IPv4 address or one IPv6 /64,
-//   since a host with a routed prefix can rotate through every address in it.
-//   It stops one caller rotating junk tokens.
-// - one global bucket, used instead of the client bucket when no trusted
-//   client IP resolves, with a higher threshold.
-//
-// An attempt reserves its slots in the token and client buckets when it passes
-// the gate, before the lookup runs, so concurrent requests can't all slip past
-// the threshold while their lookups are in flight. Concurrent requests with the
-// same token join one attempt (the resolver shares its lookup too, through
-// `createSharedBearerLookup`), so a burst on one token, valid or not, holds one
-// slot and costs one lookup. A request joins before the per-token check, so a
-// burst is never throttled by its own reservation (CAN-8220). An attempt older
-// than `INFLIGHT_JOIN_MAX_AGE_MS` is not joined: it is released and a new one
-// starts, so a stuck lookup can't hold every later request with its token. A
-// success or a lookup error refunds the reservation; a failure keeps it as the
-// count.
-//
-// Three bearer kinds share these buckets (CAN-8220): `csk_` API keys
-// (`canopy-api-auth.ts`), hosted MCP access tokens (`oauth-server/bearer.ts`)
-// and web core connection tokens (`web-core/connections.ts`).
-//
-// A success also marks the fingerprint known-good for a while. A known-good
-// token skips the client and global buckets and reserves no client slot, so a
-// busy healthy client never fills its client's bucket, and a flood of junk from
-// a shared or unresolved address does not stop a client that authenticated
-// recently. If a known-good token fails, the failure is charged to its client
-// then.
-// Known-good state is per process: a valid token this process has not yet seen
-// (first request after a deploy, another replica, a new key) is still held to
-// the client or global bucket, for at most one window.
-//
-// The maps are bounded and evict oldest-first, so an attacker with very many
-// source prefixes can push older counters out. That only makes the limiter
-// best-effort against such an attacker; it never blocks anyone extra. Nothing
-// here logs the token, its fingerprint or the client address.
-// ---------------------------------------------------------------------------
-
 const logger = loggerFor('bearer-auth-failure-limit');
 
-/**
- * Defaults and accepted ranges. env-schema.ts declares the same bounds for
- * `web:env:check`; a value outside them falls back to the default here.
- */
 export const BEARER_AUTH_FAILURE_SETTINGS = Object.freeze({
   windowSeconds: { default: 60, min: 1, max: 3_600 },
   maxPerToken: { default: 20, min: 1, max: 100_000 },
@@ -70,16 +11,10 @@ export const BEARER_AUTH_FAILURE_SETTINGS = Object.freeze({
   maxGlobal: { default: 600, min: 1, max: 1_000_000 },
 });
 
-/** Refusal copy for a throttled attempt. Names no token or bucket. */
 export const BEARER_AUTH_THROTTLED_ERROR =
   'Too many failed authentication attempts. Try again later.';
 
 const MAX_TRACKED_KEYS = 10_000;
-/**
- * How long a request may join an attempt still in flight (CAN-8220). A key
- * lookup is one indexed read, so an attempt this old is stuck; the requests
- * after it start their own instead of waiting on it.
- */
 export const INFLIGHT_JOIN_MAX_AGE_MS = 10_000;
 const KNOWN_GOOD_TTL_MS = 15 * 60_000;
 const LOG_INTERVAL_MS = 60_000;
@@ -103,16 +38,9 @@ interface FailureWindow {
 
 type AttemptState = 'pending' | 'failed' | 'succeeded' | 'released';
 
-/**
- * One bearer attempt that passed the gate, shared by every concurrent request
- * with the same token. Its slots are reserved until it is settled by a failure
- * (kept), a success or an error (refunded). A known-good token reserves no
- * client slot (`sourceWindowStartedAt` is null).
- */
 export interface BearerAuthAttempt {
   readonly fingerprint: string;
   readonly sourceKey: string;
-  /** When the attempt passed the gate; joins stop at the age cap. */
   readonly startedAt: number;
   readonly tokenWindowStartedAt: number;
   sourceWindowStartedAt: number | null;
@@ -131,9 +59,7 @@ interface RateLimitedLog {
 const tokenFailures = new Map<string, FailureWindow>();
 const sourceFailures = new Map<string, FailureWindow>();
 const knownGood = new Map<string, number>();
-/** Unsettled attempts by fingerprint, joined by concurrent requests. */
 const inflight = new Map<string, BearerAuthAttempt>();
-/** One gate per request and token, so re-resolving a request counts once. */
 const gatesByRequest = new WeakMap<Request, Map<string, BearerAuthGate>>();
 const throttledRetryAfter = new WeakMap<Request, number>();
 let lastSweepAt = 0;
@@ -155,7 +81,6 @@ function boundedInteger(
   return parsed >= bounds.min && parsed <= bounds.max ? parsed : bounds.default;
 }
 
-/** Read on every call, like the trusted-hops setting, so tests and ops agree. */
 function settings(): Settings {
   const bounds = BEARER_AUTH_FAILURE_SETTINGS;
   return {
@@ -203,7 +128,6 @@ function noteRateLimited(
   state.suppressed = 0;
 }
 
-/** `ip:<IPv4>` or `ip:<first four IPv6 groups>::/64`, else the global bucket. */
 function resolveSourceKey(request: Request, now: number): string {
   const resolved = resolveTrustedClientIp(request);
   const ip = resolved === null ? null : normalizeIpLiteral(resolved);
@@ -233,7 +157,6 @@ function sweep(now: number, windowMs: number): void {
   }
 }
 
-/** Seconds until a full window reopens, or null when under the limit. */
 function blockedFor(
   map: Map<string, FailureWindow>,
   key: string,
@@ -248,7 +171,6 @@ function blockedFor(
 }
 
 function setBounded<V>(map: Map<string, V>, key: string, value: V): void {
-  // Re-insert so iteration order is oldest-first, then evict from the front.
   map.delete(key);
   while (map.size >= MAX_TRACKED_KEYS) {
     const oldest = map.keys().next().value;
@@ -258,7 +180,6 @@ function setBounded<V>(map: Map<string, V>, key: string, value: V): void {
   map.set(key, value);
 }
 
-/** Add one to the key's window and return that window's start. */
 function reserve(
   map: Map<string, FailureWindow>,
   key: string,
@@ -274,7 +195,6 @@ function reserve(
   return next.startedAt;
 }
 
-/** Take back one reservation, only from the window it was made in. */
 function refund(
   map: Map<string, FailureWindow>,
   key: string,
@@ -299,9 +219,6 @@ function evaluate(request: Request, fingerprint: string): BearerAuthGate {
   const config = settings();
   sweep(now, config.windowMs);
 
-  // Join an attempt in flight before any bucket check: its reservation is
-  // this burst's, so the burst is never throttled by itself. A stuck one is
-  // released instead, and this request starts its own.
   const joined = inflight.get(fingerprint);
   if (joined) {
     if (now - joined.startedAt <= INFLIGHT_JOIN_MAX_AGE_MS)
@@ -367,12 +284,6 @@ function evaluate(request: Request, fingerprint: string): BearerAuthGate {
   return { limited: true, retryAfterSeconds: seconds };
 }
 
-/**
- * Decide before the key hash and lookup whether this bearer attempt may run,
- * and reserve its slots when it may. The same request and token always get the
- * same answer. A refusal is remembered on the request so the route wrapper can
- * answer 429 with `Retry-After`.
- */
 export function checkBearerAuthFailureLimit(
   request: Request,
   token: string,
@@ -380,8 +291,6 @@ export function checkBearerAuthFailureLimit(
   const fingerprint = fingerprintOf(token);
   let gates = gatesByRequest.get(request);
   const existing = gates?.get(fingerprint);
-  // A released attempt (lookup error, or a stuck one replaced) proved
-  // nothing, so decide again.
   if (existing && (existing.limited || existing.attempt.state !== 'released'))
     return existing;
   const gate = evaluate(request, fingerprint);
@@ -402,11 +311,9 @@ function settle(attempt: BearerAuthAttempt, state: AttemptState): boolean {
   return true;
 }
 
-/** An unknown or expired token: its reservation stays as the failure count. */
 export function recordBearerAuthFailure(attempt: BearerAuthAttempt): void {
   knownGood.delete(attempt.fingerprint);
   if (!settle(attempt, 'failed')) return;
-  // A token that was known-good reserved no client slot; charge it now.
   if (attempt.sourceWindowStartedAt === null) {
     attempt.sourceWindowStartedAt = reserve(
       sourceFailures,
@@ -417,11 +324,6 @@ export function recordBearerAuthFailure(attempt: BearerAuthAttempt): void {
   }
 }
 
-/**
- * A token that authenticated is never penalized: its client slot is refunded,
- * its own failures are cleared, and it skips the client and global buckets
- * while known-good.
- */
 export function recordBearerAuthSuccess(attempt: BearerAuthAttempt): void {
   if (settle(attempt, 'succeeded') && attempt.sourceWindowStartedAt !== null)
     refund(sourceFailures, attempt.sourceKey, attempt.sourceWindowStartedAt);
@@ -429,23 +331,12 @@ export function recordBearerAuthSuccess(attempt: BearerAuthAttempt): void {
   setBounded(knownGood, attempt.fingerprint, Date.now() + KNOWN_GOOD_TTL_MS);
 }
 
-/**
- * The token proved real but was refused (revoked, expired, or its
- * connection's key no longer stands, CAN-8220). Its client refreshes or
- * reconnects on the 401, and hosted clients share egress addresses, so its
- * client slot is refunded; the token keeps its reservation, so a client
- * looping on it is still held to the per-token bucket.
- */
 export function recordBearerAuthRefusal(attempt: BearerAuthAttempt): void {
   knownGood.delete(attempt.fingerprint);
   if (settle(attempt, 'failed') && attempt.sourceWindowStartedAt !== null)
     refund(sourceFailures, attempt.sourceKey, attempt.sourceWindowStartedAt);
 }
 
-/**
- * The lookup failed for another reason (a database error), or the attempt
- * was stuck past its join cap: refund both slots.
- */
 export function releaseBearerAuthAttempt(attempt: BearerAuthAttempt): void {
   if (!settle(attempt, 'released')) return;
   refund(tokenFailures, attempt.fingerprint, attempt.tokenWindowStartedAt);
@@ -453,14 +344,6 @@ export function releaseBearerAuthAttempt(attempt: BearerAuthAttempt): void {
     refund(sourceFailures, attempt.sourceKey, attempt.sourceWindowStartedAt);
 }
 
-/**
- * One key lookup per attempt and `key` (CAN-8014). Concurrent requests with
- * the same token join one attempt, so they share its lookup instead of each
- * hashing and querying; `key` separates lookups whose inputs other than the
- * token differ (a connection id, a loader). A lookup that throws (a database
- * error), synchronously or not, proves nothing about the token, so its
- * reservation is refunded before the error propagates.
- */
 export function createSharedBearerLookup<T>(): (
   attempt: BearerAuthAttempt,
   key: string,
@@ -484,12 +367,10 @@ export function createSharedBearerLookup<T>(): (
   };
 }
 
-/** `Retry-After` seconds when this request's bearer attempt was throttled. */
 export function bearerAuthThrottleRetryAfter(request: Request): number | null {
   return throttledRetryAfter.get(request) ?? null;
 }
 
-/** The 429 every throttled bearer attempt answers. */
 export function bearerAuthThrottledResponse(
   retryAfterSeconds: number,
 ): Response {

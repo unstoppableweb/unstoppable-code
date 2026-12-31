@@ -18,7 +18,6 @@ export type RequireCatalogAdminResult =
 
 const ADMIN_REQUIRED = 'Admin role required';
 
-/** Authenticate a catalog administrator through csk first, then session+2FA. */
 export async function requireCatalogAdmin(
   request: Request,
 ): Promise<RequireCatalogAdminResult> {

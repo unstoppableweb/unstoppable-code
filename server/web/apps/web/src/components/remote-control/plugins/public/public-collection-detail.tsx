@@ -25,22 +25,12 @@ import { shareLanderDescription } from '@/components/share/share-lander-descript
 
 export interface PublicCollectionDetailBodyProps {
   share: PublicCollectionShareSnapshot;
-  /** False on mobile browsers, which have no share handler. */
   showDesktopCta: boolean;
-  /**
-   * Whether the viewer has an account to save a copy into. The save action
-   * checks the session again; this only chooses the affordance.
-   */
   canSave: boolean;
-  /** Where a visitor without an account signs in, returning to this page. */
   signInHref: string;
   brand: Pick<WebBrandRuntime, 'internalName' | 'displayName' | 'web'>;
 }
 
-/**
- * A public collection's detail: its pinned contents, the install handoff and
- * Save a copy.
- */
 export function PublicCollectionDetailBody({
   share,
   showDesktopCta,
@@ -133,9 +123,6 @@ export function PublicCollectionDetailBody({
           collection={share.collection}
           requirements={share.package?.environmentRequirements}
         />
-        {/* What installing brings besides the references above. The
-            setup requirements are listed with the contents, so this
-            section lists only packaged files. */}
         {share.distributionMode === 'package' && share.package && (
           <CapabilityPackageSummarySection
             entity="collection"

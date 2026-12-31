@@ -1,12 +1,3 @@
-// ---------------------------------------------------------------------------
-// Generic keyset (timestamp + id) cursor encode/decode.
-//
-// Cursors are opaque base64url strings carrying the last row's sort timestamp
-// (`ts`, ISO) and public id (`id`). Malformed or wrong-version cursors decode
-// to `null` so the caller transparently falls back to the first page rather
-// than erroring (same contract as `decodeFeedCursor`).
-// ---------------------------------------------------------------------------
-
 import { isUuid } from '@/lib/uuid';
 
 export interface KeysetCursor {
@@ -24,8 +15,6 @@ export function encodeKeysetCursor(cursor: KeysetCursor): string {
   return Buffer.from(json, 'utf8').toString('base64url');
 }
 
-// Require an ISO-8601 date-time prefix so numeric strings like "0" (which
-// `new Date()` happily coerces to the epoch) are rejected as malformed.
 const ISO_DATE_TIME_PREFIX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/;
 
 function isValidIso(value: unknown): value is string {
@@ -36,9 +25,6 @@ function isValidIso(value: unknown): value is string {
   );
 }
 
-// `id` is compared against a `@db.Uuid` column (`externalId`). A non-UUID value
-// makes Prisma throw a validation error instead of returning rows, so a tampered
-// cursor must decode to `null` and fall back to the first page (cursor contract).
 function isUuidId(value: unknown): value is string {
   return typeof value === 'string' && isUuid(value);
 }

@@ -1,12 +1,3 @@
-// ---------------------------------------------------------------------------
-// The IDs-only Pub/Sub jobs for channels on the channel-neutral tables
-// (CAN-9005, the first such channel): one dispatch topic and one reply topic
-// shared by every channel, each job naming its row by `(channel, realm,
-// eventKey)`. No message text travels through Pub/Sub, so none sits in its
-// retention or dead-letter topics. Publishing is on only where the project
-// and the topic are set; `publish` never throws (`AsyncPublisher`).
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { PubSub, type PublishOptions } from '@google-cloud/pubsub';
 import {
@@ -29,7 +20,6 @@ import {
 
 type Env = Record<string, string | undefined>;
 
-/** The channels whose jobs these topics carry. */
 const TABLE_CHANNELS: readonly ChannelId[] = ['telegram', 'webhook'];
 
 function channelOf(value: string): ChannelId | null {
@@ -57,7 +47,6 @@ function parseKey(data: string): ChannelEventKey | null {
   return { channel, realm: parsed.data.realm, eventKey: parsed.data.eventKey };
 }
 
-/** A dispatch job's body, or null when it is malformed. */
 export function parseChannelDispatchJob(
   data: string,
   attributes: Readonly<Record<string, string>> = {},
@@ -67,12 +56,10 @@ export function parseChannelDispatchJob(
   return {
     schemaVersion: CHANNEL_DISPATCH_JOB_SCHEMA_VERSION,
     ...key,
-    // Informational: the worker trusts the row's own type.
     eventType: attributes.eventType ?? 'mention',
   };
 }
 
-/** A reply job's body, or null when it is malformed. */
 export function parseChannelReplyJob(data: string): ChannelReplyJobBody | null {
   const key = parseKey(data);
   if (key === null) return null;
@@ -177,15 +164,6 @@ export function publishChannelReplyJob(
   return reply(process.env).publish(job);
 }
 
-// ---------------------------------------------------------------------------
-// The workflow webhook's wake job: an IDs-only signal on the same dispatch
-// topic that a binding's queue has work. Queue state lives in the database;
-// a lost or duplicate wake only delays or repeats a pass, which the
-// worker's every-few-seconds sweep recovers. It carries its own
-// `jobKind` attribute, so the channel dispatch parser never mistakes it for
-// a channel event.
-// ---------------------------------------------------------------------------
-
 export const WORKFLOW_WEBHOOK_WAKE_JOB_KIND = 'workflow_webhook_wake';
 
 export interface WorkflowWebhookWakeJob {
@@ -200,7 +178,6 @@ const WakeSchema = z.object({
   bindingId: z.string().uuid(),
 });
 
-/** A wake job, or null when the message is not one. */
 export function parseWorkflowWebhookWakeJob(
   data: string,
   attributes: Readonly<Record<string, string>>,
@@ -256,7 +233,6 @@ class WorkflowWakePublisher extends AsyncPublisher<WorkflowWebhookWakeJob> {
 
 let wakePublisher: WorkflowWakePublisher | undefined;
 
-/** Signals the workflow webhook worker that a binding has work. */
 export function publishWorkflowWebhookWake(
   bindingId: string,
 ): Promise<PublishResult> {
@@ -272,7 +248,6 @@ export function publishWorkflowWebhookWake(
   });
 }
 
-/** Whether a dispatch publish would reach Pub/Sub; the sweeper skips otherwise. */
 export function isChannelDispatchPublishingEnabled(): boolean {
   return dispatch(process.env).isEnabled;
 }

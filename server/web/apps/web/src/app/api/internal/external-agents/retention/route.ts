@@ -14,11 +14,6 @@ function jsonResponse(body: unknown, status = 200): Response {
   return Response.json(body, { status, headers: NO_STORE_HEADERS });
 }
 
-/**
- * Enforces MCP and OAuth retention through `runExternalAgentRetention`, which
- * the scheduler also calls. It runs whether or not the MCP flag is on, because
- * removing expired data is always safe.
- */
 export const POST = internalRoute(
   'external-agents/retention',
   async (request: Request): Promise<Response> => {

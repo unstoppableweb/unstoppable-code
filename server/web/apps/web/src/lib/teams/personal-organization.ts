@@ -13,7 +13,6 @@ export function visibleMembershipWhere(
   return { userId, organization: VISIBLE_ORGANIZATION_WHERE };
 }
 
-/** The alias is mandatory and validated before it becomes an SQL identifier. */
 export function visibleOrganizationSql(alias: string): Prisma.Sql {
   if (!/^[a-z][a-z0-9_]*$/i.test(alias)) throw new Error('Invalid SQL alias');
   return Prisma.sql`${Prisma.raw(alias)}.personal_owner_user_id IS NULL AND ${Prisma.raw(alias)}.deleted_at IS NULL`;
@@ -48,7 +47,6 @@ export async function requireNonPersonalOrganization(
   assertNotPersonalOrganization(org);
 }
 
-/** Database-controlled failsafe: enabled by default; disabling it pauses creation. */
 export async function personalOrganizationCreationEnabled(
   suppliedClient?: Pick<Prisma.TransactionClient, '$queryRaw'>,
 ): Promise<boolean> {
@@ -66,11 +64,6 @@ type EligibleUser = {
 };
 type PersonalIdentity = { id: number; externalId: string };
 
-/**
- * A caller-owned transaction is never restarted or recovered after an error.
- * Locking the user serializes lifecycle and backfill; ON CONFLICT handles other
- * creators without aborting the transaction. Invalid tombstones fail explicitly.
- */
 export async function ensurePersonalOrganization(
   user: EligibleUser,
   tx?: Prisma.TransactionClient,

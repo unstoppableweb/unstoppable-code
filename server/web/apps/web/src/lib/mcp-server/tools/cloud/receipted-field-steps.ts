@@ -37,12 +37,6 @@ export type ReceiptedFieldStepInput<Progress> = {
   ) => Progress;
 };
 
-/**
- * Run one already-claimed managed field step. Optional preparation happens
- * outside the transaction and is saved as receipt progress before the commit.
- * The field commit and its outcome progress are atomic; a lost claim thrown by
- * the progress writer rolls the field commit back with the transaction.
- */
 export async function runReceiptedFieldStep<Progress>(
   context: ServerAuthorizedToolContext,
   input: ReceiptedFieldStepInput<Progress>,

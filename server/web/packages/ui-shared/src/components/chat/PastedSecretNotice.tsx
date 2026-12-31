@@ -2,7 +2,10 @@
 
 import { useEffect, useId, useRef, useState, type JSX } from 'react';
 import { AGENT_SECRET_NAME_PATTERN } from '@canopy/protocol/agent-secrets';
-import type { SecretSpan } from '@canopy/protocol/secret-redaction';
+import {
+  looksLikeSecret,
+  type SecretSpan,
+} from '@canopy/protocol/secret-redaction';
 import { CloseLargeIcon, KeyIcon } from '../../icons/AppIcons';
 import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
 import { Button } from '../../primitives/Button';
@@ -11,44 +14,44 @@ import { TextInput } from '../../primitives/Field';
 import { Notice } from '../../primitives/Notice';
 import { ComposerIconButton } from './ComposerIconButton';
 
-/*
- * The composer's paste guard (agent secret requests, mockups §3): pasted
- * text that looks like a secret is held here, never in the draft, until the
- * person chooses. "Send anyway" puts it in the message as typed text; "Send
- * as secret" keeps the value as a chat secret and puts a mention of its name
- * in the message instead.
- */
-
-/** What a pasted secret becomes once it is kept as a chat secret. */
 export interface PastedSecretSplit {
-  /** The value to keep as a secret. */
   readonly value: string;
-  /** What the message gets in the paste's place: a mention of the name. */
   readonly message: string;
 }
 
-/** How a message mentions a secret it no longer holds: the redactor's mark. */
 export function secretMention(name: string): string {
   return `[secret:${name}]`;
 }
 
-/** One `KEY=value` line, as a `.env` file or a shell export writes it. */
 const SINGLE_ASSIGNMENT =
   /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s"'][^\r\n]*))$/;
 
-/**
- * Splits a pasted secret into the value to keep and the text the message
- * gets. The message gets only a mention of `name`, never any of the paste:
- * detection finds where a secret is, not always all of it, so no part of
- * the paste is left behind. The value is the whole paste, or, when the
- * paste is one `KEY=value` line, the value alone.
- */
+const SPACED_OR_COMMENTED_ASSIGNMENT =
+  /^(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*(?:"([^"\\\r\n]*)"|'([^'\\\r\n]*)')(?:[ \t]+#[^\r\n]*)?$/;
+
+function singleAssignment(text: string): RegExpExecArray | null {
+  const plain = SINGLE_ASSIGNMENT.exec(text);
+  if (plain) return plain;
+  const quoted = SPACED_OR_COMMENTED_ASSIGNMENT.exec(text);
+  return quoted && looksLikeSecret(quoted[2] ?? quoted[3] ?? '')
+    ? quoted
+    : null;
+}
+
+function nameBefore(text: string, end: number): string | undefined {
+  const start = Math.max(0, end - 1000);
+  const before = text.slice(start, end);
+  return /([A-Za-z_][A-Za-z0-9_]*)["']?\s*[:=]\s*["']?$/.exec(
+    start > 0 ? before.replace(/^\w+/, '') : before,
+  )?.[1];
+}
+
 export function splitPastedSecret(
   text: string,
   name: string,
 ): PastedSecretSplit {
   const trimmed = text.trim();
-  const assignment = SINGLE_ASSIGNMENT.exec(trimmed);
+  const assignment = singleAssignment(trimmed);
   const value = assignment
     ? (assignment[2] ?? assignment[3] ?? assignment[4] ?? '')
     : trimmed;
@@ -58,43 +61,33 @@ export function splitPastedSecret(
   };
 }
 
-/** The paste masked but for its first few characters. */
 export function maskPastedSecret(text: string): string {
   const trimmed = text.trim();
   const keep = Math.min(6, Math.floor(trimmed.length / 4));
   return `${trimmed.slice(0, keep)}••••••••`;
 }
 
-/** A guess at a secret's name from a `KEY=value` or `KEY: value` paste. */
 export function suggestedSecretName(
   text: string,
   spans: readonly SecretSpan[],
 ): string {
-  const assignment = SINGLE_ASSIGNMENT.exec(text.trim())?.[1];
+  const assignment = singleAssignment(text.trim())?.[1];
   const first = spans[0];
   const key =
     assignment ??
-    (first === undefined
-      ? undefined
-      : /([A-Za-z_][A-Za-z0-9_]*)["']?\s*[:=]\s*["']?$/.exec(
-          text.slice(0, first.start),
-        )?.[1]);
-  const upper = key?.toUpperCase() ?? '';
+    (first === undefined ? undefined : nameBefore(text, first.start));
+  if (key === undefined || looksLikeSecret(key)) return '';
+  const upper = key.toUpperCase();
   return AGENT_SECRET_NAME_PATTERN.test(upper) ? upper : '';
 }
 
 export interface PastedSecretNoticeProps {
   readonly text: string;
   readonly spans: readonly SecretSpan[];
-  /** Keeping the value is in flight. */
   readonly busy?: boolean;
-  /** Why keeping it failed, safe to show. */
   readonly errorMessage?: string;
-  /** Puts the paste into the message as it is. */
   readonly onSendAnyway: () => void;
-  /** Keeps the value as a chat secret named `name`. */
   readonly onSendAsSecret: (name: string) => void;
-  /** Drops the paste. */
   readonly onDismiss: () => void;
 }
 

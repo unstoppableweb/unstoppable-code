@@ -1,20 +1,21 @@
 ---
 title: 'Create and run a Bot'
-description: 'Create a Bot for a standing job, pin it to projects, and start it on a schedule or from GitHub, Gmail, a webhook, or Telegram.'
+description: 'Set up a Bot for a standing job in a guided chat, pin it to projects, see your Bots, and hide, pause, or archive one.'
 date: 2026-12-23
+updated: 2026-12-24
 author: drew-steadman
 category: agents-and-models
 keywords:
   - bots
   - new bot template
-  - bot schedule routine
-  - bot triggers github gmail webhook
+  - new bot setup
   - custom orchestrator
+  - pause or hide a bot
 heroImage: /support/agents-and-models/create-and-run-a-bot/hero.png
 draft: false
 ---
 
-A Bot is an assistant you name and give a standing job, such as reviewing pull requests or writing a daily standup summary. It works across your projects by starting and watching tasks in them, and it can start on a schedule or when something happens. This article covers version 1.35.0 of the desktop app.
+A Bot is an assistant you name and give a standing job, such as reviewing pull requests or writing a daily standup summary. It works across your projects by starting and watching tasks in them, and it can start on a schedule or when something happens. This article covers version 1.36.1 of the desktop app.
 
 A Bot is not a project chat. A project chat works in one project, and in a Code project in one worktree (a separate copy of the repository on its own branch). A Bot lives in the **Bots** section of the sidebar and hands work to your projects. **Orchestrator** is the default Bot, and every Bot you create works the same way, with its own name, instructions, and job.
 
@@ -23,44 +24,37 @@ A Bot is not a project chat. A project chat works in one project, and in a Code 
 - **Desktop app only.** Bots run on your computer.
 - Bots must be available on your account. When they are, the sidebar has a **Bots** section. If you hid it, select **More**, then **Customize sidebar**, turn on **Bots** under **Sections**, then select **Save**.
 
-In a browser or on another computer with Remote control, a Bot's settings, triggers, and schedules are read-only.
+In a browser or on another computer with Remote control, you can't create a Bot, and a Bot's settings and triggers are read-only.
 
 ## Create a Bot
 
-1. Beside **Bots** in the sidebar, select **+** (**New Bot**).
-2. Pick a template, such as **PR reviewer**, **CI fixer**, **Daily standup**, or **Release notes**, or select **Start from scratch**. A template fills in the Bot's job and can suggest triggers and schedules under **Comes with**. Each one stays off until you turn it on.
-3. Enter a **Name** and a one-line **Description**. Other agents read the description to know when to message this Bot.
-4. Under **Pinned projects**, choose the projects to pin it to. The Bot shows under them in the sidebar, and its GitHub trigger watches them.
-5. Check the **Instructions**, then select **Create Bot**.
+1. Beside **Bots** in the sidebar, select **+** (**New Bot**). On the Bots page, you can also select **New Bot**.
+2. The setup opens as a short conversation with your new Bot. Enter a name in the **Name your Bot** box, pick a face with **Choose avatar**, then select **Continue**.
+3. Pick a template, such as **PR reviewer**, **CI fixer**, **Daily standup**, or **Release notes**, or type the Bot's job in the message box, such as "Fix failing CI on my pull requests". **All templates** lists every template, with a search box. The Bot is created at this step and shows "Setting myself up…" while it saves.
+4. If you picked a template that starts from GitHub, the Bot asks **Which project should I work in?** Pick the project whose pull requests it should watch.
+5. Under **How should I start working?**, choose what starts the Bot. **When you message me** is always on. You can add **On a schedule** or **When something happens**, then select **Turn on**. A template ticks the choices its job usually needs.
 
-The new Bot opens. Ask it for work in its **Primary chat**.
+The Bot answers "All set. Tell me what to change anytime." Type its first job in the message box and send it. It goes to the Bot's **Primary chat**, where you keep asking it for work. To change the name or job before you finish, select **Edit name and avatar** or **Edit job**. To leave the setup, select the back button. If you entered anything, the app asks **Discard this new Bot?** first.
 
-To change the Bot later, select the gear in its page header, or **Settings** in the Bot's menu in the sidebar. The **General** tab holds the avatar, name, description, and pins. A Bot's instructions are saved as the `CLAUDE.md` and `AGENTS.md` files in its own home folder, and you edit them on the **Instructions** tab. When local memory is on, each Bot also keeps its own memory, separate from yours and your projects'.
+You can also ask Orchestrator or another Bot to make one. Its suggestion is a card that opens the same setup with what it proposed filled in, and nothing runs until you select **Turn on**.
+
+To change the Bot later, select the gear in its page header, or **Settings** in the Bot's menu in the sidebar. The **General** tab holds the avatar, name, description, and **Pinned projects**. Pinned projects list the Bot under them in the sidebar, and its GitHub trigger watches them. A Bot's instructions are saved as the `CLAUDE.md` and `AGENTS.md` files in its own home folder, and you edit them on the **Instructions** tab. When local memory is on, each Bot also keeps its own memory, separate from yours and your projects'.
+
+If you're in an organization, each Bot belongs to **Personal** or to one organization, and the sidebar and Bots page list it only there. **Lives in** on the **General** tab shows where, and **Move to…** moves it. A Bot only counts pinned projects from the same place.
 
 A Bot's mode decides what it may do without asking you. Unless you set a default, Bots work in **Decides small things**. Below **Autopilot**, a Bot needs a model the app can check call by call, such as a Claude model. On Codex it can't run, so choose a Claude model for it, or **Autopilot**. See [Choose a Bot mode](/support/privacy-and-security/choose-a-bot-mode).
 
-## Start a Bot on a schedule
+## See your Bots
 
-1. Open the Bot's settings and go to **Schedules**.
-2. Select **New schedule**. The **Workflows** editor opens with the Bot as the target.
-3. Under **Repeats**, choose when it runs, such as **Every weekday**, and set the **Time**.
-4. Write the **Prompt** the Bot gets, then select **Create workflow**.
+The Bots page lists every Bot in a table with what starts it (**Starts when**) and where it works (**Works in**). The menu beside **New Bot** has **New from template** and **Archived Bots**.
 
-Each run starts a new task with the Bot. Schedules also appear in **Workflows**, and times use your computer's time zone. A scheduled run can't ask you anything, so a step that the Bot's mode would ask about stops the run there. Schedules that came with a template show **Review and turn on** until you turn them on.
+In the sidebar, hold the pointer over a Bot to see what it's working on, whether it needs you, and when it runs next. Drag Bots to change their order. The order is saved on this computer.
 
-## Start a Bot when something happens
+An empty Bot chat shows the Bot's **Job**, what it **Starts when**, where it **Works in**, and its **Mode**. Select the pencil beside one to change it in settings.
 
-Open the Bot's settings and go to **Triggers**, then choose a source and select **Turn on** or **Create URL**:
+## Start a Bot on a schedule or when something happens
 
-- **GitHub** reacts to pull requests from worktrees in the Bot's pinned projects that you opened or were asked to review: **CI failed**, **PR merged**, and **Review requested**. Connect GitHub and pin a project first.
-- **Gmail** starts the Bot on **New email** that matches every filter you set (**From**, **Subject has**, **Label**). With no filter, any new email in your inbox counts, but email that was already there doesn't. It's checked every 10 minutes while the app is open. Because anyone can send email, these runs are read-only. Gmail triggers need Gmail connected in Claude and your own Claude sign-in, and don't work with AI credits, an AI gateway, or a Claude API key.
-- **Webhook** gives the Bot a URL that any service can call with a POST request of up to 64 KB. The request body becomes the event. Anyone with the URL can start the Bot, and unlike Gmail runs, these follow the Bot's mode, so keep the URL private. If it leaks, select **Regenerate URL**: anything using the old URL stops working.
-
-  The first time, the app asks you to select **Set up this computer**. That lets your other devices and agents reach and control this computer, including running commands, and you can turn it off in **Settings** under **Remote control**.
-
-- **Telegram** answers Telegram messages that start with the Bot's name, once you turn on **Answer Telegram messages**. Connect Telegram first, as in [Start work from Telegram](/support/messaging-and-webhooks/start-work-from-telegram).
-
-The tab can list other sources, which this article doesn't cover. Trigger events arrive in a chat named **Events** beside the Bot's **Primary chat**.
+A Bot starts when you message it. It can also start on a schedule, or when a pull request changes, an email arrives, a webhook is called, or someone messages it on Telegram. Add these on the **Triggers** tab of its settings. See [Start a Bot on a schedule or trigger](/support/agents-and-models/start-a-bot-on-a-schedule-or-trigger).
 
 ## Other Bot settings
 
@@ -71,6 +65,8 @@ The tab can list other sources, which this article doesn't cover. Trigger events
 - **Always allow Bot changes**, in **Settings** under **Permissions**, lets agents create Bots and change their name, description, avatar, and instructions without asking you. It's off by default. Some changes still ask, such as pinning a project or creating a Bot with pins or a first message. Only you can delete or share a Bot.
 
 Bot chats use your Claude or ChatGPT subscription, or AI credits, like any other chat. See [AI credits and usage limits](/support/accounts-and-billing/ai-credits-and-usage-limits).
+
+To take a Bot out of the sidebar, select **Hide from sidebar** in its menu. For a Bot you created, choose **Hide and pause its routines and triggers** to stop its schedules and triggers too, or **Hide only** to keep them running. A paused Bot shows **Paused** in its settings, and nothing runs until you select **Resume** there. Showing the Bot again doesn't resume it.
 
 To stop a Bot, select **Archive** in its menu. Archiving first stops its schedules, workflow runs, queued messages, running chats, and watchers.
 

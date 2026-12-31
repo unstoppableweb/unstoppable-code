@@ -50,45 +50,21 @@ const SWEEP_INITIAL_DELAY_MS = 5 * 60_000;
 const SWEEP_INTERVAL_MS = 24 * 60 * 60_000;
 const MINING_INITIAL_DELAY_MS = 10 * 60_000;
 export const MINING_INTERVAL_MS = 6 * 60 * 60_000;
-// An org only earns a mining pass while it has fresh signal to mine from.
 const MINING_RECENT_SIGNAL_DAYS = 7;
 const AUTO_CALIBRATION_INITIAL_DELAY_MS = 15 * 60_000;
-// The pass may run more often than any org is judged: the per-org 24h cadence
-// lives in runInjectionJudgingAndCalibration (keyed on the latest
-// MemoryCalibrationRun), so a mid-day worker restart never doubles a day's
-// judge spend while a fresh org is still picked up within hours.
 export const AUTO_CALIBRATION_INTERVAL_MS = 6 * 60 * 60_000;
-// An org only earns an auto-calibration pass while it has search logs inside
-// the judging sample window.
 const AUTO_CALIBRATION_RECENT_SIGNAL_DAYS = 1;
-// +20 min staggers the sweep/mining/calibration passes' 5/10/15-min delays.
 const USEFULNESS_INITIAL_DELAY_MS = 20 * 60_000;
-// Like calibration, the pass may run more often than any org accrues fresh
-// delivered logs: sampling skips already-judged (searchLog, fact, rubric)
-// tuples AND enforces USEFULNESS_SAMPLE_MAX_LOGS per org per rolling 24h
-// across runs, so neither the 6h cadence nor a mid-day worker restart can
-// multiply the approved daily judge budget.
 export const USEFULNESS_INTERVAL_MS = 6 * 60 * 60_000;
-// An org only earns a usefulness pass while it has delivered search logs
-// inside the judging sample window.
 const USEFULNESS_RECENT_SIGNAL_DAYS = 1;
-// Cloud memory sync maintenance (CAN-5184): D19 retention daily, the D17
-// origin policy sweep hourly. Delays stagger them after the other passes.
 const MEMORY_SYNC_RETENTION_INITIAL_DELAY_MS = 25 * 60_000;
 export const MEMORY_SYNC_RETENTION_INTERVAL_MS = 24 * 60 * 60_000;
 const MEMORY_SYNC_ORIGIN_POLICY_INITIAL_DELAY_MS = 30 * 60_000;
 export const MEMORY_SYNC_ORIGIN_POLICY_INTERVAL_MS = 60 * 60_000;
-// The Cloud consolidation backstop (CAN-5187) looks for scopes whose notes
-// waited an hour; a 10-minute pass keeps the wait close to that hour.
 const MEMORY_SYNC_CONSOLIDATION_INITIAL_DELAY_MS = 35 * 60_000;
 export const MEMORY_SYNC_CONSOLIDATION_INTERVAL_MS = 10 * 60_000;
 const LOCK_RETRY_MS = 60_000;
-// A job may be claimed for an org whose rollout flag was disabled after it
-// was enqueued. Park it this long before re-surfacing so it resumes if the org
-// is re-enabled without busy-looping while it stays disabled.
 const DISABLED_ORG_RETRY_MS = 5 * 60_000;
-// Must match assembleEpisode's LIMIT: the requeue check treats an assembly
-// smaller than this as having captured every eligible turn.
 const EPISODE_TURN_LIMIT = 200;
 const BACKFILL_DRAIN_POLL_MS = 1_000;
 
@@ -173,7 +149,6 @@ export interface BackfillProgress {
   triagedIn: number;
   triagePassRate: number;
   tokens: IngestResult['tokens'];
-  // Unknown: token totals combine models and omit embeddings/reranking.
   estimatedCostUsd: null;
   wallClockMs: number;
 }
@@ -239,10 +214,6 @@ export async function reclaimStaleJobs(
 export async function claimOne(
   control: Client,
   workerId: string,
-  // When provided, only claims jobs belonging to these orgs. The backfill drain
-  // loop passes its enumerated org set so it never picks up unrelated live or
-  // other-org jobs and folds them into the run's cost/progress totals; the
-  // persistent worker loop omits it to claim any globally claimable job.
   organizationIds?: number[],
 ): Promise<MemoryJob | null> {
   const params: (string | number[])[] = [workerId];
@@ -251,11 +222,6 @@ export async function claimOne(
     params.push(organizationIds);
     orgFilter = ` AND organization_id = ANY($${params.length}::int[])`;
   }
-  // not_before is the temporal ordering key: backfill staggers it per episode
-  // within a window (oldest gets the earliest not_before, see
-  // enqueueBackfillWindow) so oldest-first draining is deterministic rather than
-  // engine-dependent. id ASC is a stable final tiebreak in the unlikely event two
-  // jobs share an identical not_before.
   const result = await control.query<MemoryJob>(
     `UPDATE memory_ingest_jobs SET status='RUNNING', locked_by=$1, locked_at=now(), last_heartbeat_at=now()
      WHERE id = (
@@ -366,9 +332,6 @@ export async function assembleEpisode(
 }
 
 function jobMeta(job: MemoryJob): Record<string, unknown> {
-  // episode_discriminator is the raw client chat id or transcript-turn external
-  // id, so it never ships to Datadog; the job id correlates a job's whole
-  // lifecycle (its row is stable across requeues) without exposing it.
   return {
     orgId: job.organization_id,
     jobId: job.id,
@@ -413,10 +376,6 @@ export async function processJob(
   const owner = dependencies.workerId ?? job.locked_by;
   try {
     signal?.throwIfAborted();
-    // Re-evaluate the organization rollout flag at process time, not just at
-    // enqueue time. Never decrypt transcripts or write facts for a disabled org:
-    // park the job (deferred, not DEAD) so it resumes automatically if the org is
-    // re-enabled, and drop the claim without taking the per-org advisory lock.
     const organization = await control.query<{ external_id: string }>(
       'SELECT external_id FROM organizations WHERE id=$1',
       [job.organization_id],
@@ -470,9 +429,6 @@ export async function processJob(
     }, MEMORY_CONSTANTS.HEARTBEAT_MS);
     heartbeat.unref();
 
-    // Boundary for detecting turns that land after the assembly snapshot: any
-    // turn inserted after this instant is not guaranteed to be in the episode
-    // we distill below, so we must schedule one more pass to capture it.
     const snapshot = await control.query<{ now: Date }>('SELECT now() AS now');
     const snapshotAt = snapshot.rows[0]?.now ?? now();
     signal?.throwIfAborted();
@@ -483,17 +439,7 @@ export async function processJob(
       signal ? { signal } : undefined,
     );
     committed = true;
-    // A member can be excluded between assembly and commit; re-run the
-    // exclusion expiry for this org so the race window is seconds, not the
-    // next daily sweep.
     await expireFullyExcludedFacts(control, job.organization_id);
-    // Detect turns the assembly missed and schedule one more pass. Two cases:
-    //  - has_new_time: a turn created after the snapshot boundary.
-    //  - has_unassembled: a turn not in the set we just assembled. This catches
-    //    the race where a turn with an earlier created_at commits after the
-    //    assembly SELECT, which the created_at > snapshot predicate alone would
-    //    miss. We only trust it when the assembly was not saturated (fewer than
-    //    the LIMIT), since a full window legitimately excludes older turns.
     const assembledIds = episode.turns.map((turn) =>
       Number(turn.transcriptTurnId),
     );
@@ -628,9 +574,6 @@ export async function processJob(
         ...jobMeta(job),
         attempts,
         durationMs: Date.now() - startedAt,
-        // Ingest failures can be a JSON.parse SyntaxError or schema-validation
-        // error whose message quotes model output built from decrypted
-        // transcripts; log only message-free error metadata.
         ...safeErrorMeta(error),
       },
     );
@@ -716,16 +659,6 @@ export async function enqueueBackfillWindow(
   episodes: BackfillEpisode[],
 ): Promise<number> {
   if (episodes.length === 0) return 0;
-  // Episodes arrive oldest-first (enumerateBackfillEpisodes orders by first_at
-  // ASC and runBackfill slices in order). Stagger not_before by the 1-based
-  // window position so claimOne (ORDER BY not_before ASC) drains strictly
-  // oldest-first within a window instead of in an arbitrary engine-dependent
-  // order. not_before is TIMESTAMP(3) (millisecond precision), so the offset
-  // must be whole milliseconds — a sub-millisecond stagger truncates to a tie. A
-  // fixed 1s base keeps every value in the past (window size ≤ 50, so the
-  // per-episode millisecond offsets never reach the base), so all jobs stay
-  // immediately claimable, and the constant base preserves cross-window ordering
-  // by wall-clock enqueue time.
   const result = await control.query(
     `INSERT INTO memory_ingest_jobs
        (id, organization_id, worktree_id, episode_discriminator, status,
@@ -749,15 +682,6 @@ export async function enqueueBackfillWindow(
   return result.rowCount ?? 0;
 }
 
-// Counts backlog the drain loop can actually make progress on: freshly-beating
-// RUNNING jobs plus PENDING jobs whose not_before has elapsed. Two exclusions,
-// both to avoid wedging the loop in a busy-wait claimOne can never clear:
-//   - PENDING jobs parked with a future not_before (de-allowlisted org,
-//     advisory-lock contention) — claimOne cannot claim them yet.
-//   - RUNNING jobs with a stale heartbeat (orphaned by a crashed prior run) —
-//     claimOne only claims PENDING, so these must first be requeued by the
-//     reaper sweep (reclaimStaleJobs, which runBackfill runs). Until then they
-//     do not count as drainable, so ≥10 orphans can no longer hang the loop.
 async function drainableBackfillJobs(
   control: Client,
   organizationIds: number[],
@@ -797,12 +721,6 @@ async function readBackfillProgress(
       episodes.map((episode) => episode.episode_discriminator),
     ],
   );
-  // Count only facts this run committed for the episodes it enqueued: join
-  // through memory_fact_sources → transcript_turns and restrict to the same
-  // (organization_id, worktree_id, episode_discriminator) tuple set as the
-  // jobs-status query above, rather than a broad org+time-window scan that
-  // would fold in unrelated live-ingestion facts and inflate the estimate the
-  // --backfill CLI reports for the corpus run.
   const facts = await control.query<{
     evidence_type: string;
     count: string;
@@ -860,8 +778,6 @@ async function readBackfillProgress(
         ? 0
         : results.filter((result) => result.triagedIn).length / results.length,
     tokens,
-    // The old Gemini-only estimate was wrong after configurable models
-    // shipped. Gateway billing remains the authoritative spend measurement.
     estimatedCostUsd: null,
     wallClockMs: Date.now() - startedAt,
   };
@@ -885,14 +801,7 @@ export async function runBackfill(
   const episodes = await enumerateBackfillEpisodes(control, organizationIds);
   const results: IngestResult[] = [];
   let episodesEnqueued = 0;
-  // A standalone backfill runs no persistent worker loop, so nothing else runs
-  // the reaper. Requeue orphaned stale-RUNNING rows (from a crashed prior run)
-  // up front and again whenever a claim comes back empty, so they become
-  // claimable PENDING jobs instead of wedging the drain loop.
   await reclaimStaleJobs(control);
-  // Claims are scoped to the enumerated orgs so the drain loop only ever
-  // processes jobs it enqueued — never concurrent live-ingestion or other-org
-  // jobs that would pollute this run's cost/progress totals.
   const claimBackfillJob = async (): Promise<MemoryJob | null> => {
     options.signal?.throwIfAborted();
     const job = await claimOne(control, workerId, organizationIds);
@@ -924,11 +833,6 @@ export async function runBackfill(
       });
       if (result !== null) results.push(result);
     }
-    // Scope the progress scan to the episodes enqueued so far, not the full
-    // enumerated set. readBackfillProgress joins its (org, worktree, episode)
-    // tuple set through memory_facts on every call, so passing the whole array
-    // each window is O(episodes × windows) DB work; slicing keeps early windows
-    // cheap and only the final full scan touches every discriminator.
     options.onProgress?.(
       await readBackfillProgress(
         control,
@@ -1003,12 +907,6 @@ export async function runEntityBackfill(
   return progress;
 }
 
-// Expire facts with no remaining participating source: every attributed source
-// actor is memory-excluded (NULL-actor sources count as participating — we
-// cannot attribute them). Mirrors the toggle-time expiry in
-// src/lib/memory/participation-service.ts; also runs after each ingest commit
-// so a toggle that lands mid-ingest cannot leave excluded-sourced facts live
-// until the next sweep.
 export async function expireFullyExcludedFacts(
   control: Client,
   organizationId?: number,
@@ -1063,17 +961,6 @@ export async function runSweeps(
     `DELETE FROM memory_search_logs
      WHERE created_at < now() - interval '${MEMORY_CONSTANTS.SEARCH_LOG_TTL_DAYS} days'`,
   );
-  // Feedback-derived eval pairs copy query text out of memory_search_logs, so
-  // they inherit the same compliance TTL — anchored on the SOURCE log's
-  // created_at, not the derived row's. Miners can mint a pair from a log
-  // already near the end of its 90-day window (the near-miss miner walks the
-  // full backlog; the negative miner waits for accumulated feedback), so
-  // sweeping on the derived row's own age would let the copied query survive
-  // up to ~180 days. COALESCE falls back to the row's created_at for
-  // pre-provenance rows. Swept rows: encrypted derived pairs
-  // (query_key_version marks the envelope format) plus the negative miner's
-  // text-free judge-rejected markers ($1). Curated global rows are never
-  // swept.
   if (signal?.aborted) return;
   const deletedEvalPairs = await control.query(
     `DELETE FROM memory_eval_pairs
@@ -1083,12 +970,6 @@ export async function runSweeps(
          < now() - interval '${MEMORY_CONSTANTS.SEARCH_LOG_TTL_DAYS} days'`,
     [FEEDBACK_NEGATIVE_REJECTED_SLICE],
   );
-  // Usefulness evidence quotes are decrypted-transcript content anchored to
-  // the source search log's TTL; the judgment FK is ON DELETE SET NULL so the
-  // label/confidence/judge metadata survive for metrics. Crypto-shred the
-  // encrypted evidence on every row whose search log is gone — after the
-  // search-log delete above, so rows nulled by THIS sweep are shredded in the
-  // same pass, not a day later.
   if (signal?.aborted) return;
   const clearedEvidence = await control.query(
     `UPDATE memory_usefulness_judgments
@@ -1129,21 +1010,9 @@ export interface MiningPassDependencies {
   signal?: AbortSignal;
   control: Client;
   logger?: WebLogger;
-  /** Injected for tests; defaults to the prisma-backed mining modules. */
   runners?: MiningRunners;
 }
 
-/**
- * Periodic tau-calibration observation mining: per org with recent feedback
- * or search logs, sync like-feedback pairs, mine judge-confirmed negatives,
- * and mine near-miss judge pairs into memory_eval_pairs. Orgs are enumerated
- * by data existence, but each one is re-gated on the LaunchDarkly rollout
- * flag before any miner runs, mirroring processJob: mining decrypts user
- * search queries and sends them to the external judge, so a disabled org must
- * never be processed (the flag fails closed when LaunchDarkly is down). The
- * shared MEMORY_INGEST_PAUSED kill switch skips the whole pass. Each miner is
- * idempotent, and one org's failure never aborts the pass or the worker loop.
- */
 export async function runMiningPass(
   dependencies: MiningPassDependencies,
 ): Promise<void> {
@@ -1231,8 +1100,6 @@ export async function runMiningPass(
         });
         return;
       }
-      // A miner failure can carry a judge JSON.parse error quoting model
-      // output; keep the log message-free.
       log.warn('memory.mining.org_failed', {
         orgId: organizationId,
         ...safeErrorMeta(error),
@@ -1256,38 +1123,15 @@ export interface AutoCalibrationPassDependencies {
   signal?: AbortSignal;
   control: Pick<Client, 'query'>;
   logger?: Pick<WebLogger, 'info' | 'warn'>;
-  /** Injected for tests; defaults to the prisma-backed calibration module. */
   runners?: AutoCalibrationRunners;
 }
 
-/**
- * Periodic judged auto-calibration (CAN-1968): per org with
- * search logs inside the judging sample window, sample recent searches, judge
- * their injection candidates with the LLM judge, and record a
- * MemoryCalibrationRun carrying the tau recommendation and drift alert.
- * MEMORY_AUTO_CALIBRATION_ENABLED is the hard gate (default OFF — judging
- * spends judge-model tokens) and is re-read on every pass; the shared
- * MEMORY_INGEST_PAUSED kill switch also skips the pass. Orgs are enumerated
- * by data existence, then each is re-gated on the LaunchDarkly rollout flag
- * before any judging runs, mirroring runMiningPass: judging decrypts user
- * search queries and sends them to the external judge, so a disabled org must
- * never be processed (the flag fails closed when LaunchDarkly is down). The
- * per-org 24h cadence and recommendation generation live in
- * runInjectionJudgingAndCalibration. After every eligible org has run, one
- * pass-scoped apply step may update the global config from the aggregate of
- * non-overridden recommendations. One org's failure never aborts the pass or
- * the worker loop.
- */
 export async function runAutoCalibrationPass(
   dependencies: AutoCalibrationPassDependencies,
 ): Promise<void> {
   const { control, logger: log = logger, signal } = dependencies;
   let completed = 0;
   const recommendations: OrganizationCalibrationRecommendation[] = [];
-  // An aborted pass never reaches the pass-level apply. Orgs whose run row
-  // already committed keep their 24h cadence (the row is the durable record of
-  // the judging spend), so their recommendations feed no global step until
-  // they next come due; report that count so the deferral is visible.
   const aborted = (): boolean => {
     if (!signal?.aborted) return false;
     log.info('memory.calibration.aborted', {
@@ -1359,8 +1203,6 @@ export async function runAutoCalibrationPass(
         });
         return;
       }
-      // Judging failures can carry a judge JSON.parse error quoting model
-      // output; keep the log message-free.
       log.warn('memory.calibration.org_failed', {
         orgId: organizationId,
         ...safeErrorMeta(error),
@@ -1383,7 +1225,6 @@ export interface AutoCalibrationTask {
   current: Promise<void> | null;
 }
 
-/** Starts at most one handled calibration pass without waiting for it. */
 export function scheduleAutoCalibrationPass(
   task: AutoCalibrationTask,
   dependencies: AutoCalibrationPassDependencies,
@@ -1417,25 +1258,9 @@ export interface UsefulnessPassDependencies {
   signal?: AbortSignal;
   control: Pick<Client, 'query'>;
   logger?: Pick<WebLogger, 'info' | 'warn'>;
-  /** Injected for tests; defaults to the prisma-backed usefulness module. */
   runners?: UsefulnessRunners;
 }
 
-/**
- * Periodic usefulness judging (CAN-2253): per org with DELIVERED search logs
- * inside the sample window, join each delivered injection to the turn
- * transcript it landed in, prefilter facts with no behavioral trace, and
- * judge the rest with the usefulness LLM judge (see
- * `@/lib/memory/usefulness-judge`). MEMORY_USEFULNESS_JUDGE_ENABLED is the
- * hard gate (default OFF — judging spends judge-model tokens) and is re-read
- * on every pass; the shared MEMORY_INGEST_PAUSED kill switch also skips the
- * pass. Orgs are enumerated by delivered-log existence, then each is re-gated
- * on the LaunchDarkly rollout flag before any judging runs, mirroring
- * runAutoCalibrationPass: judging decrypts turn transcripts and sends them to
- * the external judge, so a disabled org must never be processed (the flag
- * fails closed when LaunchDarkly is down). One org's failure never aborts the
- * pass or the worker loop.
- */
 export async function runUsefulnessPass(
   dependencies: UsefulnessPassDependencies,
 ): Promise<void> {
@@ -1465,9 +1290,6 @@ export async function runUsefulnessPass(
         runUsefulnessJudging: usefulnessJudge.runUsefulnessJudging,
       };
     })());
-  // Delivered population only, matching the sampler: outcome-attributed
-  // 'delivered' rows plus the pre-CAN-2252 legacy shape (delivered_at set,
-  // no outcome); holdout rows never earn a pass.
   if (aborted()) return;
   const organizations = await control.query<{
     organization_id: number;
@@ -1501,7 +1323,6 @@ export async function runUsefulnessPass(
         ...(signal ? [{ signal }] : []),
       );
       organizationsCompleted += 1;
-      // Label counts and token totals only — never fact or transcript text.
       if (aborted()) return;
       completed += 1;
       log.info('memory.usefulness.org_done', {
@@ -1515,8 +1336,6 @@ export async function runUsefulnessPass(
         });
         return;
       }
-      // Judging failures can carry a judge JSON.parse error quoting model
-      // output; keep the log message-free.
       log.warn('memory.usefulness.org_failed', {
         orgId: organizationId,
         ...safeErrorMeta(error),
@@ -1531,7 +1350,6 @@ export interface UsefulnessTask {
   current: Promise<void> | null;
 }
 
-/** Starts at most one handled usefulness pass without waiting for it. */
 export function scheduleUsefulnessPass(
   task: UsefulnessTask,
   dependencies: UsefulnessPassDependencies,
@@ -1554,10 +1372,6 @@ export function scheduleUsefulnessPass(
   return true;
 }
 
-/**
- * Runs one cloud memory sync maintenance pass. A failure is logged and the
- * worker loop continues; the pass runs again at its next interval.
- */
 export async function runMemorySyncMaintenancePass(
   pass: 'retention' | 'origin-policy',
   signal?: AbortSignal,
@@ -1584,22 +1398,9 @@ export interface MemorySyncConsolidationTask {
   current: Promise<void> | null;
 }
 
-/**
- * Names this worker process in its Cloud consolidation lease holder ID, so a
- * process restarted on the same host is a different holder from the one it
- * replaced: it takes the scopes that one held only once their grants lapse,
- * under a new lease epoch.
- */
 const MEMORY_SYNC_WORKER_PROCESS_ID = randomUUID();
-/** Keeps the holder ID within its 128-character column. */
 const MEMORY_SYNC_HOLDER_HOST_MAX_CHARS = 64;
 
-/**
- * Starts at most one handled Cloud consolidation pass without waiting for
- * it, so model calls never hold up the ingest loop. The pass checks
- * `canopy-memory-sync-enabled` for each scope's owner itself and holds
- * leases as `cloud-consolidation:<host>:<process UUID>`.
- */
 export function scheduleMemorySyncConsolidationPass(
   task: MemorySyncConsolidationTask,
   input: {
@@ -1641,8 +1442,6 @@ export function scheduleMemorySyncConsolidationPass(
 }
 
 async function loadMountedSecrets(): Promise<void> {
-  // The web image mounts secrets as files; this shared bootstrap maps them to
-  // environment variables before Prisma or the engine is imported.
   const { ensureDatabaseUrl } = await import('../../docker/database-url.mjs');
   ensureDatabaseUrl(process.env, process.env.CANOPY_SECRET_FILES_DIR);
 }
@@ -1693,8 +1492,6 @@ export async function main(): Promise<void> {
       wake?.();
       notifyShutdown();
     },
-    // The loop includes startup, inline sweeps/mining and the active job. It
-    // never awaits this supervisor, so signals can bound any of those awaits.
     drain: () => [
       loop,
       ...(autoCalibrationTask.current ? [autoCalibrationTask.current] : []),
@@ -1727,7 +1524,6 @@ export async function main(): Promise<void> {
   process.on('SIGTERM', onTerm);
   process.on('SIGINT', onInt);
   const signal = shutdown.signal;
-  // Schedule only after assigning the tracked promise and installing handlers.
   loop = Promise.resolve()
     .then(async () => {
       await loadMountedSecrets();
@@ -1895,7 +1691,6 @@ export async function main(): Promise<void> {
           if (stopping) break;
           const job = await claimOne(control, workerId);
           if (job !== null) {
-            // A claim can land after the signal; release before assembly/ingest.
             if (stopping) {
               await releaseJob(job, control, workerId);
               break;
@@ -1938,8 +1733,6 @@ export async function main(): Promise<void> {
   });
   await Promise.race([handledLoop, shutdownStarted]);
   await shutdown.run();
-  // Keep handlers through the final watchdog: repeated signals are observed
-  // rather than reverting to the platform's immediate-exit behavior.
 }
 
 if (process.env.JEST_WORKER_ID === undefined) {

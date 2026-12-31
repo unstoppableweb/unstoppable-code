@@ -1,10 +1,12 @@
 import { prisma } from '@/lib/prisma';
 
 type CloudWriteRetentionDb = {
-  [Model in
-    | 'agentConnectionTaskAdmission'
-    | 'agentConnectionCallWindow'
-    | 'agentCloudWriteReceipt']: Pick<(typeof prisma)[Model], 'deleteMany'>;
+  [
+    Model in
+      | 'agentConnectionTaskAdmission'
+      | 'agentConnectionCallWindow'
+      | 'agentCloudWriteReceipt'
+  ]: Pick<(typeof prisma)[Model], 'deleteMany'>;
 };
 
 const TASK_ADMISSION_RETENTION_MS = 2 * 60 * 60 * 1000;

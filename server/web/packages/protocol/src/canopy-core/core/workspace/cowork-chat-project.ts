@@ -13,20 +13,6 @@ import {
 } from '../../errors';
 import { inherentOperationErrorSchema } from '../shared';
 
-/*
- * `core.workspace.cowork.instructions.*`,
- * `core.workspace.templateShare.{snapshot.get,pins.resolve,desktop.*}`,
- * `core.workspace.cowork.templateShare.record`,
- * `core.workspace.cowork.provision`, and
- * `core.workspace.cowork.orgDefault.ensure` (CAN-9912):
- *
- * Daemon-served operations for desktop Cowork (chat project) instructions,
- * template sharing (Cloud + reviewed plugin pins + W5 manifest metadata),
- * default Cowork workspace provisioning, and organization default Chats
- * binding. Every operation requires a launching-desktop proven peer grant
- * on macOS, Linux, and Windows.
- */
-
 const WorkspaceIdSchema = z.string().min(1).max(512);
 const JsonObjectSchema = z.record(z.string(), CanopyJsonValueSchema);
 const SnapshotJsonObjectSchema = z.record(
@@ -442,21 +428,7 @@ export type CoreCoworkProvisionResult = z.output<
   typeof CoreCoworkProvisionResultSchema
 >;
 
-/**
- * CAN-9908 (`chat-project:create-from-template`): seeds a Cowork workspace
- * that `core.workspace.create` just made from a shared template or a curated
- * Blueprint, or completes a template install once its packaged capabilities
- * are in. One W5 commit (index color + manifest), then, for a seed, the
- * project's CLAUDE.md / AGENTS.md pair through the instructions store.
- */
 const TemplateInstallIdSchema = z.string().min(1).max(256);
-/**
- * One template-install JSON value's bound, as the snapshot's: a seeded
- * `cowork` settings value holds what the seed admits (64 starter prompts of
- * 8,192 characters, a 16,384-character description, a start page), past
- * {@link JsonObjectSchema}'s per-value cap even before JSON escaping; a
- * default plugin selections list can be as long.
- */
 const TEMPLATE_INSTALL_JSON_MAX_BYTES = 4 * 1024 * 1024;
 const TemplateInstallJsonObjectSchema = z.record(
   z.string(),
@@ -477,7 +449,6 @@ export type CoreCoworkTemplateInstallSeed = z.output<
 
 export const CoreCoworkTemplateInstallApplyParamsSchema = z.strictObject({
   workspaceId: WorkspaceIdSchema,
-  /** The project's default plugin selections, written as given. */
   defaultPluginSelections: canopyJsonObjectSchemaWithin<
     Record<string, CanopyJsonValue>
   >(TEMPLATE_INSTALL_JSON_MAX_BYTES),
@@ -489,7 +460,6 @@ export const CoreCoworkTemplateInstallApplyParamsSchema = z.strictObject({
           kind: z.literal('template'),
           externalId: TemplateInstallIdSchema,
           contentHash: TemplateInstallHashSchema,
-          /** False while packaged capabilities still have to install. */
           complete: z.boolean(),
         }),
         z.strictObject({
@@ -512,7 +482,6 @@ export type CoreCoworkTemplateInstallApplyParams = z.output<
 
 export const CoreCoworkTemplateInstallApplyResultSchema = z.strictObject({
   workspaceId: WorkspaceIdSchema,
-  /** The Cowork sidebar item as committed. */
   item: TemplateInstallJsonObjectSchema,
 });
 export type CoreCoworkTemplateInstallApplyResult = z.output<

@@ -1,28 +1,3 @@
-// A cloud run's plugin collections and model aliases, resolved on the web
-// core before the run starts (CAN-6439, cloud pipelines CP-25).
-//
-// - Each collection's defaults are matched against the run owner's cloud
-//   capability catalog, read-only: a built-in `app` skill stays
-//   `builtin:app`, which the runner stages with its bundle; a built-in
-//   marketplace plugin is the curated catalog's; a GitHub-hosted skill or
-//   plugin is the one a cloud marketplace synced from that repository serves.
-//   A Codex-native plugin has no cloud catalog. A required default that
-//   doesn't match refuses the start (parity R10); an optional one is left
-//   out, as desktop leaves out one that isn't installed.
-// - Each collection's matched selections become one capability bundle,
-//   built with the producer cloud chats use and stored by digest. A required
-//   default the bundle could not carry refuses the start too: R6 for an MCP
-//   server only a computer can reach, R10 otherwise.
-// - The run's start records, per collection, the bundle digest and the
-//   snapshot its steps resolve: the bundle's refs (`cloudRunCapabilityPlan`)
-//   and the `builtin:app` skills. An inline model alias records its base
-//   model and whether it adds a collection; preflight already refused the
-//   rest.
-// - Before the run's start on each runner incarnation, the run supervisor
-//   (CP-19) delivers the bundles with their plugin trees' blobs
-//   (`deliverCloudRunCapabilities`, `worker.pipeline.capabilities.import`)
-//   and sends the recorded snapshots in the portable start
-//   (`cloudRunCapabilityLaunch`).
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { Pipeline, PipelinePluginDefault } from '@canopy/pipeline-interop';
@@ -53,7 +28,6 @@ import {
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import { CapabilityBundleTooLargeError } from '@/lib/capabilities/cloud-chat-capabilities';
 
-/** The skill source the runner stages with its bundle (`resources/skills`). */
 const BUILTIN_APP_SKILL_SOURCE = 'builtin:app';
 import {
   matchCloudPluginDefault,
@@ -67,14 +41,12 @@ export {
   type CloudRunCapabilityCatalog,
 };
 
-/** A collection default's display name, for its refusal or warning. */
 function defaultName(defaultRef: PipelinePluginDefault): string {
   return defaultRef.type === 'skill'
     ? defaultRef.skill_name
     : defaultRef.plugin_name;
 }
 
-/** The selections a producer resolves: cloud refs only. */
 interface CloudSelections {
   collectionIds: string[];
   skillRefs: { sourceId: string; skillName: string }[];
@@ -82,37 +54,20 @@ interface CloudSelections {
   mcpServerRefs: { serverId: string; configId: string }[];
 }
 
-/** A bundle the producer built and stored, by digest. */
 export interface ProducedCloudRunBundle {
   readonly digest: string;
   readonly bundle: CapabilityBundleV1;
 }
 
-/** What the resolution reads and writes, injected so it runs without a database. */
 export interface CloudRunCapabilityDeps {
-  /** The run owner's capability catalog. */
   readonly catalog: () => Promise<CloudRunCapabilityCatalog>;
-  /**
-   * Builds the bundle for one collection's selections with the producer
-   * cloud chats use, its MCP servers signed for the run's proxy origin, and
-   * stores it by digest.
-   */
   readonly produce: (
     selections: CloudSelections,
   ) => Promise<ProducedCloudRunBundle>;
-  /**
-   * The run's AI Credits proxy origin, the only origin the runner lets an
-   * MCP server name; null when the run can't have a session.
-   */
   readonly proxyOrigin: string | null;
 }
 
-/**
- * One collection as the start records it. `snapshot` is what the portable
- * start's `pluginCollectionSnapshots` carries for it.
- */
 export const CloudRunCollectionCapabilitiesSchema = z.strictObject({
-  /** The bundle the runner installs, or null when the collection has none. */
   digest: z
     .string()
     .regex(/^cb:v1:[A-Za-z0-9_-]{43}$/)
@@ -137,7 +92,6 @@ export const CloudRunCollectionCapabilitiesSchema = z.strictObject({
   }),
 });
 
-/** What a cloud run's start records of its collections and aliases. */
 export const CloudRunCapabilitiesSchema = z.strictObject({
   collections: z
     .record(z.string().min(1).max(256), CloudRunCollectionCapabilitiesSchema)
@@ -154,7 +108,6 @@ export const CloudRunCapabilitiesSchema = z.strictObject({
 });
 export type CloudRunCapabilities = z.output<typeof CloudRunCapabilitiesSchema>;
 
-/** The resolution: what to record, or why the start is refused. */
 export type CloudRunCapabilityResolution =
   | { readonly ok: true; readonly capabilities: CloudRunCapabilities | null }
   | { readonly ok: false; readonly refusals: readonly CloudRunRefusal[] };
@@ -180,7 +133,6 @@ function r6(name: string): CloudRunRefusal {
   };
 }
 
-/** Where the producer roots a matched plugin's Claude and Codex trees. */
 function pluginTreeRoots(match: {
   readonly marketplaceId: string;
   readonly pluginName: string;
@@ -191,15 +143,6 @@ function pluginTreeRoots(match: {
   return [`plugins/claude/${key}`, `plugins/codex/${key}`];
 }
 
-/**
- * Whether a matched plugin, or a skill a marketplace plugin's trees carry,
- * reaches a Claude step: its Claude tree is in the bundle, or it has no tree
- * at all and nothing of it is degraded (a plugin that ships none). One left
- * with only its Codex tree does not, since the host loads plugins in Claude
- * steps only, and neither does a degraded one with no tree: the curated
- * catalog's skills-only fallback may carry none of its content, and the
- * bundle can't tell which inlined skills or servers are the plugin's.
- */
 function claudeUsable(
   bundle: CapabilityBundleV1,
   match: Exclude<CloudPluginDefaultMatch, { kind: 'builtin_skill' } | null>,
@@ -223,7 +166,6 @@ function sameOrigin(url: string, origin: string | null): boolean {
   }
 }
 
-/** The producer selections for a collection's matched defaults. */
 function selectionsOf(matched: readonly MatchedDefault[]): CloudSelections {
   const selections: CloudSelections = {
     collectionIds: [],
@@ -259,7 +201,6 @@ function selectionsOf(matched: readonly MatchedDefault[]): CloudSelections {
   return selections;
 }
 
-/** What the produced bundle means for one matched default. */
 type DefaultVerdict =
   | { readonly kind: 'kept'; readonly entry: MatchedDefault }
   | {
@@ -273,11 +214,6 @@ type DefaultVerdict =
       readonly missing: { defaultKey: string; warning: string };
     };
 
-/**
- * Judges each matched default against the bundle the producer built: a
- * required one the cloud can't provide is refused (R6 for a server only a
- * computer reaches, R10 otherwise), an optional one is missing.
- */
 function judgeDefaults(
   bundle: CapabilityBundleV1,
   matched: readonly MatchedDefault[],
@@ -288,8 +224,6 @@ function judgeDefaults(
     const records = (bundle.provenance.unavailable ?? []).filter((record) =>
       concerns(record, match),
     );
-    // desktop_only marks a server the plugin brings that only a computer
-    // reaches; the producer leaves that server out and keeps the plugin.
     const desktopOnly = records.find(
       (record) => record.reason === 'desktop_only',
     );
@@ -331,7 +265,6 @@ function judgeDefaults(
   });
 }
 
-/** A collection default and the cloud selection it made. */
 interface MatchedDefault {
   readonly defaultRef: PipelinePluginDefault;
   readonly match: Exclude<
@@ -340,13 +273,6 @@ interface MatchedDefault {
   >;
 }
 
-/**
- * The bundle carries one tree per marketplace plugin, rooted at the plugin,
- * whichever skills select it, and two selections rooted at one plugin would
- * collide there. So a skill whose plugin the collection also selects, or one
- * of several skills it names from one plugin, selects that plugin instead:
- * the step gets the whole plugin, as on a computer that installs it.
- */
 function withSharedPluginTrees(
   matched: readonly MatchedDefault[],
 ): MatchedDefault[] {
@@ -378,7 +304,6 @@ function withSharedPluginTrees(
   });
 }
 
-/** Whether a bundle's unavailability record is about `match`, the selection a default made. */
 function concerns(
   record: CapabilityUnavailable,
   match: Exclude<CloudPluginDefaultMatch, { kind: 'builtin_skill' } | null>,
@@ -396,8 +321,6 @@ function concerns(
       ref.marketplaceId === match.marketplaceId &&
       ref.pluginName === match.pluginName
     );
-  // A server the plugin brings: the plugin degrades, unless only a computer
-  // can reach it, which the run must not pretend to have.
   return (
     ref.via.kind === 'plugin' &&
     ref.via.marketplaceId === match.marketplaceId &&
@@ -405,12 +328,6 @@ function concerns(
   );
 }
 
-/**
- * Resolves a cloud run's plugin collections and model aliases before its
- * start. Every declared collection resolves, used or not, as the pipeline
- * host requires of a launch (`classifyDaemonPipeline`). Nothing is recorded
- * when a refusal comes back.
- */
 export async function resolveCloudRunCapabilities(
   pipeline: Pick<Pipeline, 'plugin_collections' | 'model_aliases'>,
   deps: CloudRunCapabilityDeps,
@@ -436,7 +353,6 @@ export async function resolveCloudRunCapabilities(
   const catalog = await deps.catalog();
   const refusals: CloudRunRefusal[] = [];
   const recorded: CloudRunCapabilities['collections'] = {};
-  // What the run's one delivery carries, which the runner bounds.
   const delivered = { blobs: new Map<string, number>(), bundleBytes: 0 };
   for (const collection of collections) {
     const id = collection.id.trim();
@@ -468,15 +384,11 @@ export async function resolveCloudRunCapabilities(
     }
     matched = withSharedPluginTrees(matched);
     let produced: ProducedCloudRunBundle | null = null;
-    // An optional default the cloud leaves out is left out of the bundle
-    // too, so the snapshot steps resolve matches what the record says: the
-    // collection is produced again without it, once.
     let kept = matched;
     for (let pass = 0; kept.length > 0; pass += 1) {
       try {
         produced = await deps.produce(selectionsOf(kept));
       } catch (error) {
-        // Too much content is the workflow's to change, not a failed read.
         if (!(error instanceof CapabilityBundleTooLargeError)) throw error;
         refusals.push({
           reason: 'plugin_collections',
@@ -501,9 +413,6 @@ export async function resolveCloudRunCapabilities(
         if (verdict.kind === 'refused') refusals.push(verdict.refusal);
         else if (verdict.kind === 'missing')
           missingOptionalDefaults.push(verdict.missing);
-      // The runner installs a bundle only when every MCP server sits behind
-      // the run's proxy (P9); one elsewhere, such as a curated server
-      // resolved without account connections, can't reach a cloud run.
       for (const server of produced.bundle.mcpServers)
         if (!sameOrigin(server.url, deps.proxyOrigin))
           refusals.push(r6(server.displayName ?? server.name));
@@ -535,8 +444,6 @@ export async function resolveCloudRunCapabilities(
       },
     };
   }
-  // Collections that each fit can still add up to a delivery the runner
-  // refuses; base64 makes each blob a third larger.
   let deliveryBytes = delivered.bundleBytes;
   for (const size of delivered.blobs.values())
     deliveryBytes += Math.ceil(size / 3) * 4 + 128;
@@ -554,7 +461,6 @@ export async function resolveCloudRunCapabilities(
   return { ok: true, capabilities: { collections: recorded, modelAliases } };
 }
 
-/** What the portable start carries of a run's recorded capabilities. */
 export function cloudRunCapabilityLaunch(
   capabilities: CloudRunCapabilities | undefined,
 ): Pick<
@@ -578,7 +484,6 @@ export function cloudRunCapabilityLaunch(
   };
 }
 
-/** The bundles a run's start recorded, each once. */
 export function cloudRunCapabilityDigests(
   capabilities: CloudRunCapabilities | undefined,
 ): string[] {
@@ -591,17 +496,13 @@ export function cloudRunCapabilityDigests(
   ];
 }
 
-/** Where a delivery reads stored bundles and blobs. */
 export interface CloudRunCapabilityStore {
-  /** The stored bundle for each digest; a missing one is absent. */
   bundles(
     digests: readonly string[],
   ): Promise<ReadonlyMap<string, CapabilityBundleV1>>;
-  /** Each blob's content by SHA-256; a missing one is absent. */
   blobs(sha256s: readonly string[]): Promise<ReadonlyMap<string, Uint8Array>>;
 }
 
-/** The calls a delivery makes on the run's runner. */
 export interface CloudRunCapabilityRunner {
   importCapabilities(
     params: WorkerPipelineCapabilitiesImportParams,
@@ -609,7 +510,6 @@ export interface CloudRunCapabilityRunner {
   ): Promise<WorkerPipelineCapabilitiesImportResult>;
 }
 
-/** A recorded bundle or blob is gone from storage: the run can't start as recorded. */
 export class CloudRunCapabilitiesMissingError extends Error {
   public constructor() {
     super("This run's plugin collections are no longer stored.");
@@ -617,7 +517,6 @@ export class CloudRunCapabilitiesMissingError extends Error {
   }
 }
 
-/** The blobs a bundle's delivery carries, by SHA-256 with their sizes: those its planned plugin trees name. */
 function deliveredBlobsOf(
   digest: string,
   bundle: CapabilityBundleV1,
@@ -637,7 +536,6 @@ function deliveredBlobsOf(
   return blobs;
 }
 
-/** The delivery document's bytes for `digests`: every bundle and the blobs its plugin trees name. */
 export async function cloudRunCapabilityDelivery(
   digests: readonly string[],
   store: CloudRunCapabilityStore,
@@ -673,11 +571,6 @@ export async function cloudRunCapabilityDelivery(
   return bytes;
 }
 
-/**
- * Delivers a run's recorded bundles to its runner before the run's start on
- * this incarnation (CP-19 calls it on each one). Answers once the runner
- * installed them; a run with none sends nothing.
- */
 export async function deliverCloudRunCapabilities(
   runner: CloudRunCapabilityRunner,
   capabilities: CloudRunCapabilities | undefined,
@@ -692,7 +585,6 @@ export async function deliverCloudRunCapabilities(
   };
   const requestId = randomUUID();
   let offset = 0;
-  // A document is never empty, so at least one chunk is sent.
   for (;;) {
     const end = Math.min(
       offset + WORKER_PIPELINE_DATA_CHUNK_MAX_BYTES,
@@ -716,15 +608,7 @@ export async function deliverCloudRunCapabilities(
   }
 }
 
-// ---------------------------------------------------------------------------
-// The database-backed sources, loaded on first use: the catalog and the
-// producer load the capability stack, which the run service's other callers
-// never need.
-// ---------------------------------------------------------------------------
-
-/** Who a run's capabilities are resolved as: the starter, for the run owner. */
 export interface CloudRunCapabilityCaller {
-  /** `user:<externalId>`. */
   readonly principalId: string;
   readonly brandId: string;
   readonly runOwner: WorkspaceContext;
@@ -732,7 +616,6 @@ export interface CloudRunCapabilityCaller {
 
 const USER_PRINCIPAL_PREFIX = 'user:';
 
-/** A caller the producer can't build as: the start can't resolve its collections. */
 export class CloudRunCapabilityCallerError extends Error {
   public constructor() {
     super('The run owner could not be resolved.');
@@ -753,7 +636,6 @@ async function capabilityStack() {
   return { producer, store, catalog, session, routes, prisma };
 }
 
-/** `owner/repo` of a marketplace's stored GitHub source, or undefined. */
 function githubRepoOf(sourceSpec: unknown): string | undefined {
   if (typeof sourceSpec !== 'object' || sourceSpec === null) return undefined;
   const type: unknown = Reflect.get(sourceSpec, 'type');
@@ -768,7 +650,6 @@ function githubRepoOf(sourceSpec: unknown): string | undefined {
 
 const MARKETPLACE_SOURCE_PREFIX = 'marketplace:';
 
-/** The run owner's catalog, as the matching reads it. */
 async function catalogOf(
   stack: Awaited<ReturnType<typeof capabilityStack>>,
   brandId: string,
@@ -828,11 +709,6 @@ async function catalogOf(
   };
 }
 
-/**
- * Resolves a cloud run's collections and aliases as `caller` for its run
- * owner: the owner's catalog, bundles built against the owner's lanes and
- * signed for the run's proxy origin, each stored by digest.
- */
 export async function resolveCloudRunCapabilitiesFor(
   caller: CloudRunCapabilityCaller,
   pipeline: Pick<Pipeline, 'plugin_collections' | 'model_aliases'>,
@@ -866,8 +742,6 @@ export async function resolveCloudRunCapabilitiesFor(
   }
   const proxyOrigin = stack.routes.cloudRunProxyOrigin();
   return resolveCloudRunCapabilities(pipeline, {
-    // The owner's lanes only, as the producer reads them: a catalog row of
-    // another organization the starter belongs to never matches.
     catalog: async () =>
       catalogOf(
         stack,
@@ -899,13 +773,11 @@ export async function resolveCloudRunCapabilitiesFor(
   });
 }
 
-/** Stored bundles and blobs, as a delivery reads them. */
 export const PRISMA_CLOUD_RUN_CAPABILITY_STORE: CloudRunCapabilityStore = {
   async bundles(digests) {
     const { getCapabilityBundleByDigest } =
       await import('@/lib/capabilities/capability-bundle-service');
     const found = new Map<string, CapabilityBundleV1>();
-    // Pipelines have no admitted memory chat identity; sealed reads refuse.
     for (const digest of new Set(digests)) {
       const stored = await getCapabilityBundleByDigest(digest);
       if (stored !== null) found.set(digest, stored.bundle);

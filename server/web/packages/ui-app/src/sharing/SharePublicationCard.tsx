@@ -12,11 +12,6 @@ import {
   WarningIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 
-/**
- * Where a shared copy stands against the resource as it is now
- * (CAN-10655). `unknown`: the host can't tell whether there are edits to
- * publish (its cloud copy couldn't be read).
- */
 export type SharePublicationStatus =
   | 'up-to-date'
   | 'unpublished'
@@ -52,7 +47,6 @@ const DATE_TIME = new Intl.DateTimeFormat(undefined, {
   minute: '2-digit',
 });
 
-/** "Dec 18, 3:40 PM"; unparseable input reads as no date. */
 export function formatPublicationTime(iso: string): string | null {
   const time = Date.parse(iso);
   return Number.isNaN(time) ? null : DATE_TIME.format(time);
@@ -62,33 +56,16 @@ export interface SharePublicationCardProps {
   readonly testIdPrefix: string;
   readonly resourceNoun: string;
   readonly status: SharePublicationStatus;
-  /**
-   * The line under the status when it has no sentence of its own (up to
-   * date, unknown): the version date as the dialog already words it.
-   */
   readonly versionLine: string;
-  /** Why the last Publish update was refused, for `failed`. */
   readonly error?: string;
-  /**
-   * For `failed`: whether there still is something to publish (the host's
-   * answer). A refusal read back as up to date shows no Publish update.
-   */
   readonly publishable: boolean;
   readonly publishing: boolean;
-  /** Rule U′: Publish update only after a successful check of the share. */
   readonly publishDisabled: boolean;
   readonly onPublish: () => void;
-  /** What changed since the published version, shown only in the review. */
   readonly changes?: ReactNode;
-  /**
-   * The review the dialog shows (its review and content revisions). An open
-   * review counts only while this is unchanged and defined, so Publish
-   * update never confirms a diff that is no longer the one shown.
-   */
   readonly reviewKey: string | undefined;
 }
 
-/** The status row's glyph: done, attention, refused or unknown. */
 function statusGlyph(status: SharePublicationStatus): JSX.Element {
   if (status === 'up-to-date' || status === 'published')
     return <CircleCheckIcon size="sm" aria-hidden className="fg-success" />;
@@ -99,13 +76,6 @@ function statusGlyph(status: SharePublicationStatus): JSX.Element {
   return <CircleDashedIcon size="sm" aria-hidden className="fg-tertiary" />;
 }
 
-/**
- * The shared copy's version, in one row: up to date, unpublished changes
- * with Publish update, publishing, published or a refused publish. Publish
- * update first opens a review of what changed and how people get it; the
- * review's own Publish update sends it. Nothing here decides whether there
- * is something to publish: that is the host's answer, passed as `status`.
- */
 export function SharePublicationCard({
   testIdPrefix: p,
   resourceNoun,
@@ -124,8 +94,6 @@ export function SharePublicationCard({
     status === 'unpublished' ||
     status === 'unknown' ||
     (status === 'failed' && publishable);
-  // Read-time check: a newer review (edits, another account, a refreshed
-  // cloud copy) or a finished publish closes it.
   const reviewing =
     offersPublish &&
     !publishing &&

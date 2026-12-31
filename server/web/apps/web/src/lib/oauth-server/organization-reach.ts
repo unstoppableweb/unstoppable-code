@@ -10,11 +10,6 @@ import {
 import { expandPolicyTools } from './connection-policy';
 import type { OrganizationExternalAgentAccess } from '../../../generated/client';
 
-/**
- * Served tools with an organization lane. The account group never reaches an
- * organization, and `usage_entitlements_get` reads only the person's own plan.
- * A registry test keeps this list in step with the served tools.
- */
 const ORGANIZATION_LANE_TOOLS: ReadonlySet<string> = new Set([
   'digests_list',
   'digests_get',
@@ -29,11 +24,6 @@ const ORGANIZATION_LANE_TOOLS: ReadonlySet<string> = new Set([
   'billing_invoices_list',
 ]);
 
-/**
- * shortcut: groups whose catalog tools are not served yet count as reaching
- * organizations, except the account-scoped tools below; refine the list
- * when each group's phase serves its tools.
- */
 const ORGANIZATION_GROUPS: ReadonlySet<ToolGroup> = new Set([
   'org',
   'library',
@@ -43,15 +33,12 @@ const ORGANIZATION_GROUPS: ReadonlySet<ToolGroup> = new Set([
 ]);
 const ACCOUNT_SCOPED_TOOLS: ReadonlySet<string> = new Set([
   'org_list',
-  // Searches public curated and Marketplace catalogs only.
   'library_catalog_search',
-  // Host and repository discovery are scoped to the connection's account.
   'repository_list',
   'host_list',
   'host_get',
 ]);
 
-/** Whether a catalog tool can address organization-owned resources. */
 export function isOrganizationAddressableTool(
   entry: Pick<PolicyCatalogEntry, 'name' | 'group'>,
 ): boolean {
@@ -99,7 +86,6 @@ export function externalAgentAccessFromWire(
   return EXTERNAL_AGENT_ACCESS_FROM_WIRE[value];
 }
 
-/** How the policy covers one organization, or null when it does not. */
 export function policyCoversOrganization(
   policy: ConnectionPolicy,
   organizationExternalId: string,
@@ -110,11 +96,6 @@ export function policyCoversOrganization(
     : null;
 }
 
-/**
- * The configured tools that can address this organization, by name, before
- * live D8, exclusion and entitlement checks. A per-organization override caps
- * the tier; an uncovered organization has none.
- */
 export function organizationToolAccess(
   policy: ConnectionPolicy,
   server: HostedMcpServer,
@@ -144,7 +125,6 @@ export function organizationToolAccess(
     .sort((left, right) => left.name.localeCompare(right.name));
 }
 
-/** Whether any enabled tool on this server can address organizations. */
 export function policyReachesOrganizations(
   policy: ConnectionPolicy,
   server: HostedMcpServer,

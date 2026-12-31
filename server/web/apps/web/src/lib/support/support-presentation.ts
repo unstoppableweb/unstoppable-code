@@ -17,13 +17,6 @@ export interface SupportCategoryTile {
   articleCount: number;
 }
 
-/**
- * Landing-page category tiles for every category with a published article,
- * in the registry's `order`.
- *
- * The generator rejects articles in unregistered categories, so the
- * unresolved branch only guards a registry typo from taking the page down.
- */
 export function supportCategoryTiles(
   articles?: readonly SupportArticle[],
   categories: Readonly<Record<string, SupportCategory>> = SUPPORT_CATEGORIES,
@@ -50,10 +43,6 @@ export function supportCategoryTiles(
     );
 }
 
-/**
- * The "Start here" articles, in the registry's reading order. A slug that is
- * not published is skipped here; the generator fails the build on one.
- */
 export function supportStartHereArticles(
   articles?: readonly SupportArticle[],
   slugs: readonly string[] = SUPPORT_START_HERE,

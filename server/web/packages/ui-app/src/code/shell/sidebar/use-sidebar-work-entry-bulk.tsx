@@ -30,18 +30,10 @@ import type {
   SidebarSelectionRows,
 } from './sidebar-row-selection';
 
-/** Why the runner skips an entry that is no longer there. */
 const CHAT_NOT_FOUND = `${CHAT_UNIT_LABEL} was not found`;
-
-/**
- * Bulk selection of Work Entry rows (chats and App Advisor entries): the
- * binding the rail's bulk core runs them through. Hosts supply one awaitable
- * per-entry removal; where a host has none, no Work Entry row selects.
- */
 
 const WORK_ENTRY_KEY_PREFIX = 'work-entry:';
 
-/** A Work Entry row's selection key: `work-entry:<workspace>/<entry>`. */
 export function workEntryRowKey(
   workspaceLocalId: string,
   workEntryId: string,
@@ -67,72 +59,48 @@ export interface WorkEntryBatchTarget extends SidebarBulkTarget {
   readonly workEntryId: string;
 }
 
-/** The host's awaitable removal of one Work Entry; rejects on failure. */
 export type RemoveWorkEntryInBatch = (
   workspaceLocalId: string,
   workEntryId: string,
   options: { readonly mode: SidebarBatchRemovalMode },
 ) => Promise<void>;
 
-/** Host facts for one Work Entry of a batch. */
 export interface WorkEntryBatchRemovalFacts {
-  /** Why the host can't remove this entry right now, if it can't. */
   readonly blockedReason?: string;
 }
 
-/**
- * `undefined` means the entry no longer exists; `{}` means it exists and
- * nothing blocks its removal.
- */
 export type GetWorkEntryBatchRemovalFacts = (
   workspaceLocalId: string,
   workEntryId: string,
 ) => WorkEntryBatchRemovalFacts | undefined;
 
-/** A Work Entry's pin and done state; `undefined` when it no longer exists. */
 export type GetWorkEntryBulkState = (
   workspaceLocalId: string,
   workEntryId: string,
 ) => { readonly pinned?: boolean; readonly done?: boolean } | undefined;
 
 export interface UseSidebarWorkEntryBulkInput {
-  /** Bulk is offered: the host wired a removal. */
   readonly enabled: boolean;
   readonly remove: RemoveWorkEntryInBatch | undefined;
-  /**
-   * Hosts that wire `remove` wire this too, so an entry removed by another
-   * path mid-batch is skipped rather than removed twice.
-   */
   readonly getFacts?: GetWorkEntryBatchRemovalFacts;
-  /** The rail's reported rows: a confirm reads each entry's names from them. */
   readonly rows: SidebarSelectionRows;
-  /** The open Work Entry's key: a batch removes it last. */
   readonly activeKey?: string;
-  /**
-   * Reads the open Work Entry's key when a batch starts, for hosts that know
-   * it only from their rows' latest report. Wins over `activeKey`.
-   */
   readonly readActiveKey?: () => string | undefined;
   readonly isWorkspaceCommandDisabled?: (workspaceLocalId: string) => boolean;
   readonly retentionDaysFor?: (workspaceLocalId: string) => number | undefined;
-  /** Defaults to `work-entry-batch-removal-dialog`. */
   readonly dialogTestId?: string;
   readonly onStateChange?: (state: SidebarBatchRemovalUiState | null) => void;
-  /** Read on render for the selection's Pin and Mark items. */
   readonly getEntryState?: GetWorkEntryBulkState;
-  /** The row's own Pin to top; absent: entries offer no Pin. */
   readonly setPinned?: (
     workspaceLocalId: string,
     workEntryId: string,
     pinned: boolean,
   ) => Promise<void>;
-  /** The row's own Mark done / Mark active; absent: entries offer neither. */
   readonly setStatus?: (
     workspaceLocalId: string,
     workEntryId: string,
     status: 'active' | 'done',
   ) => Promise<void>;
-  /** A Work Entry's saved notification choice, keyed like a worktree's. */
   readonly getNotificationState?: (
     workspaceLocalId: string,
     workEntryId: string,
@@ -142,7 +110,6 @@ export interface UseSidebarWorkEntryBulkInput {
     workEntryId: string,
     choice: SpaceNotificationMenuChoice,
   ) => void;
-  /** Loads an entry's saved choice; the single row does this when its menu opens. */
   readonly requestNotificationState?: (
     workspaceLocalId: string,
     workEntryId: string,
@@ -151,11 +118,9 @@ export interface UseSidebarWorkEntryBulkInput {
 
 export interface SidebarWorkEntryBulk {
   readonly binding: SidebarBulkBinding<WorkEntryBatchTarget>;
-  /** Whether a workspace's Work Entry rows can join the selection. */
   readonly isSelectable: (workspaceLocalId: string) => boolean;
 }
 
-/** What a Work Entry list binds to its rows. */
 export interface WorkEntryMultiSelectBinding extends SidebarRowMultiSelect {
   readonly isSelectable: (workspaceLocalId: string) => boolean;
 }
@@ -178,7 +143,6 @@ export function useSidebarWorkEntryBulk(
   const binding: SidebarBulkBinding<WorkEntryBatchTarget> = {
     kinds: ['work-entry'],
     enabled,
-    // A Work Entry keys its chats as (project, entry), like a worktree.
     archiveScheduleTargetFor: (target) => ({
       projectId: target.workspaceLocalId,
       worktreeId: target.workEntryId,
@@ -194,7 +158,6 @@ export function useSidebarWorkEntryBulk(
             }),
         }
       : {}),
-    // Consulted at confirm only: the names come from the rows on screen.
     targetFor: (key) => {
       const parsed = parseWorkEntryRowKey(key);
       if (parsed === undefined) return undefined;
@@ -211,9 +174,6 @@ export function useSidebarWorkEntryBulk(
       }
       return undefined;
     },
-    // Re-checked per item while a batch runs, so it reads host facts only:
-    // a list that collapses mid-batch reports no rows, and its entries must
-    // still be removed.
     blockedReasonFor: (key) => {
       const parsed = parseWorkEntryRowKey(key);
       if (parsed === undefined) return CHAT_NOT_FOUND;
@@ -258,8 +218,6 @@ export function useSidebarWorkEntryBulk(
       if (input.getEntryState !== undefined && entry === undefined) {
         return undefined;
       }
-      // Pin and Mark are host commands: a workspace that can't take
-      // commands offers neither, as on the single row.
       const commands = isWorkspaceCommandDisabled?.(workspaceLocalId) !== true;
       const notifications =
         input.setNotificationChoice === undefined
@@ -305,7 +263,6 @@ export function useSidebarWorkEntryBulk(
           return undefined;
         case 'hide':
         case 'stop-scripts':
-          // Work Entries have no Hide and run no scripts.
           return undefined;
       }
     },
@@ -316,9 +273,6 @@ export function useSidebarWorkEntryBulk(
         parsed.workspaceLocalId,
         parsed.workEntryId,
       );
-      // Only a choice not known yet: never read, or read with none to show (a
-      // space the server doesn't know). The host's refresh skips a read
-      // already in flight.
       if (state?.selectionKnown === false) {
         input.requestNotificationState?.(
           parsed.workspaceLocalId,
@@ -339,7 +293,6 @@ export function useSidebarWorkEntryBulk(
   return { binding, isSelectable };
 }
 
-/** The shared row's selection props for one Work Entry row. */
 export function workEntryRowMultiSelectProps(
   binding: WorkEntryMultiSelectBinding,
   listId: string,
@@ -366,12 +319,6 @@ export function workEntryRowMultiSelectProps(
   };
 }
 
-/**
- * Reports the rows a list renders to the rail's bulk selection, and no rows
- * once it unmounts. Keyed on the rows' content, so a re-render with the same
- * rows reports nothing new. A component rather than a hook so a list can
- * mount it below its early returns.
- */
 export function SidebarSelectionRowsReporter({
   listId,
   rows,

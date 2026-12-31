@@ -1,17 +1,3 @@
-/**
- * The shell command bus on a paired computer (CAN-5985).
- *
- * Shell code still speaks Portal command requests (`onSendCommand`), the same
- * vocabulary cloud chats serve. For a paired computer, every request with a
- * shell operation is sent as that operation on the computer's `CanopyClient`,
- * whichever transport serves it: the Portal client relays the same Portal
- * command, the direct client maps it onto the computer's IPC channels. No code
- * here knows which transport it is talking to.
- *
- * Requests without a shell operation (session lifecycle such as
- * `portal.state.request`, and commands whose `CanopyClient` operation predates
- * receipts) stay on the session's own command path.
- */
 import {
   SHELL_COMMAND_REMOTE_CONTROL_TYPES,
   SHELL_QUERY_REMOTE_CONTROL_TYPES,
@@ -25,14 +11,12 @@ import {
   type ShellQueryName,
 } from '@canopy/app-core';
 
-/** A shell command request in the Portal command vocabulary. */
 export interface RemoteControlCommandRequest {
   readonly type: string;
   readonly target?: Record<string, string | undefined>;
   readonly payload: unknown;
 }
 
-/** Fields a payload must carry before it is sent as an operation. */
 interface PayloadShape {
   readonly strings?: readonly string[];
   readonly booleans?: readonly string[];
@@ -44,13 +28,10 @@ interface ShellArgs {
 }
 
 const SETTER: PayloadShape = { strings: ['projectId', 'worktreeId', 'chatId'] };
-/** Forwarded as sent; a client without a mapping refuses it. */
 const ANY: PayloadShape = {};
 
 const COMMAND_SHAPES: { readonly [K in ShellCommandName]: PayloadShape } = {
   'chat.send': { strings: ['projectId', 'worktreeId', 'text'] },
-  // A first-message withdrawal names only its chat; the target carries the
-  // worktree.
   'chat.cancel': { strings: ['chatId'] },
   'chat.cancelTurn': { strings: [...(SETTER.strings ?? []), 'turnId'] },
   'chat.createTab': SETTER,
@@ -140,8 +121,8 @@ function argsOf(request: RemoteControlCommandRequest): ShellArgs {
 
 const COMMAND_BY_REMOTE_CONTROL_TYPE: ReadonlyMap<string, ShellCommandName> =
   new Map(
-    Object.entries(SHELL_COMMAND_REMOTE_CONTROL_TYPES).flatMap(
-      ([name, type]) => (isShellCommandName(name) ? [[type, name]] : []),
+    Object.entries(SHELL_COMMAND_REMOTE_CONTROL_TYPES).flatMap(([name, type]) =>
+      isShellCommandName(name) ? [[type, name]] : [],
     ),
   );
 const QUERY_BY_REMOTE_CONTROL_TYPE: ReadonlyMap<string, ShellQueryName> =
@@ -184,7 +165,6 @@ function isOperationArgs<K extends CommandName>(
   return hasShape(payload, shape);
 }
 
-/** A receipt for an operation that answers without one. */
 function operationReceipt(
   result: Record<string, unknown> = {},
 ): ShellCommandReceipt {
@@ -219,13 +199,6 @@ const QUEUE_ENTRY: PayloadShape = {
   strings: ['projectId', 'worktreeId', 'chatId', 'entryId'],
 };
 
-/**
- * Shell requests whose `CanopyClient` operation existed before shell
- * receipts (queue and activity actions), for a session whose transport has
- * no Portal command path of its own. The operation runs on the computer and
- * its outcome becomes a receipt; a request this cannot map returns `null`.
- * The Portal session keeps these on its own command path, unchanged.
- */
 export function dispatchReceiptlessRemoteCommand(
   client: CanopyClient,
   request: RemoteControlCommandRequest,
@@ -252,8 +225,6 @@ export function dispatchReceiptlessRemoteCommand(
         strings: ['projectId', 'worktreeId', 'chatId', 'rowId', 'action'],
       });
     case 'portal.worktree.archive': {
-      // The computer's answer rides on the receipt (CAN-7438), so the
-      // refusal readers read it as they read Portal's streamed result.
       if (
         !isOperationArgs<'worktree.archive'>(payload, {
           strings: ['workspaceId', 'worktreeId'],
@@ -335,11 +306,6 @@ export function dispatchReceiptlessRemoteCommand(
   }
 }
 
-/**
- * Send a shell request as the computer's `CanopyClient` operation, or `null`
- * when it has none (or its payload lacks the operation's routing fields), so
- * the caller keeps it on the session's own command path.
- */
 export function dispatchRemoteShellCommand(
   client: CanopyClient,
   request: RemoteControlCommandRequest,

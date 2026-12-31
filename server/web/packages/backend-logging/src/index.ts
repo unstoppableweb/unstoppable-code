@@ -38,30 +38,14 @@ interface LoggerConfig {
 
 const REDACTED = '[REDACTED]';
 const MAX_DEPTH = 8;
-// Keys compare lowercased with non-alphanumerics removed (`x-api-key` reads
-// `xapikey`). Credential words that never name a safe field match anywhere;
-// the rest match at the end, which keeps ids and counters such as `sessionId`,
-// `apiKeyId`, `inputTokens` and `tokenHash`. Recipients and email keys hold
-// personal data. apps/web/src/lib/client-logger.ts mirrors these rules.
 const SENSITIVE_KEY_PATTERN =
   /password|privatekey|authorization|cookie|(?:token|secret|apikey|session|email)$|^(?:to|recipients?)$/;
-// A bare `code` is kept when it reads as an error code (`CORE_NOT_FOUND`,
-// `P2002`, `core.chat.notFound`, `worktree_not_found`, a number) and redacted
-// otherwise: OAuth authorization codes are random (`e72e16c7e42f292c6912`,
-// `4/0AX4...`), so digits among lowercase letters or slashes rule them out.
 const ERROR_CODE_VALUE_PATTERN =
   /^(?:[A-Z][A-Z0-9]*(?:[_.:-][A-Z0-9]+)*|[a-z]+(?:[A-Z][a-z]+)*(?:[_.:-][a-z]+(?:[A-Z][a-z]+)*)*)$/;
-// Authorization codes can have the same shape as error codes. Request/auth
-// containers always redact them, including in nested objects and arrays.
 const CODE_CONTEXT_PATTERN =
   /^(?:url|query|queryparams|searchparams|auth|oauth|authentication)$/i;
-// The lookbehind starts a match only at the start of a local part, so a long
-// local part is masked whole and the scan stays linear.
 const EMAIL_PATTERN =
   /(?<![\w.%+-])([\w.%+-])[\w.%+-]*@((?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})/g;
-// A V8 frame line (`    at fn (file:1:2)`, `    at new Promise (<anonymous>)`).
-// The location suffix keeps message lines such as `  at least 8 characters`
-// out.
 const STACK_FRAME_LINE_PATTERN =
   /^\s+at .*(?::\d+:\d+\)?|\((?:native|<anonymous>|index \d+)\))$/;
 const PRISMA_ERROR_NAME_PATTERN = /^PrismaClient[A-Za-z]*Error$/;
@@ -159,7 +143,6 @@ function isSensitiveKey(
   return SENSITIVE_KEY_PATTERN.test(normalized);
 }
 
-/** Mask email-like substrings: `ada@example.com` → `a***@example.com`. */
 function maskEmails(value: string): string {
   return value.replace(
     EMAIL_PATTERN,
@@ -167,13 +150,6 @@ function maskEmails(value: string): string {
   );
 }
 
-/**
- * Keep only the V8 frame lines of a stack. `Error.stack` starts with
- * `Name: message` (just `Name` for an empty message), and a multi-line message
- * can hold frame-shaped lines, so frames are read only after that header.
- * When the message is no longer in the stack (it changed after the stack was
- * formatted), the header's end is unknown and no stack is kept.
- */
 function stackFramesOnly(error: object): string | undefined {
   const stack: unknown = Reflect.get(error, 'stack');
   if (typeof stack !== 'string') return undefined;
@@ -193,7 +169,6 @@ function stackFramesOnly(error: object): string | undefined {
   return frames.length > 0 ? maskEmails(frames.join('\n')) : undefined;
 }
 
-/** Prisma errors by name or by any class in the prototype chain. */
 function isPrismaError(error: object): boolean {
   const name: unknown = Reflect.get(error, 'name');
   if (typeof name === 'string' && PRISMA_ERROR_NAME_PATTERN.test(name)) {
@@ -215,7 +190,6 @@ function isPrismaError(error: object): boolean {
   return false;
 }
 
-/** `P2002`, or `P1001` from an initialization error's `errorCode`. */
 function prismaCodeOf(error: object): string | undefined {
   for (const key of ['code', 'errorCode']) {
     const value: unknown = Reflect.get(error, key);
@@ -226,18 +200,10 @@ function prismaCodeOf(error: object): string | undefined {
   return undefined;
 }
 
-/**
- * A message-free summary of a Prisma error: class, Prisma code, model,
- * operation and client version. Prisma messages print the failing call with
- * its argument values, so the message itself is never kept. The operation is
- * read from the "Invalid `prisma.user.create()` invocation" header only.
- */
 function prismaErrorSummary(error: Error): string {
   const parts = [error.name];
   const code = prismaCodeOf(error);
   if (code !== undefined) parts.push(`code=${code}`);
-  // `prisma.user.create()`, or the quoted source call (`tx.user.create()`);
-  // `$` operations such as `prisma.$queryRaw()` have no model.
   const header = /`([^`\n]{1,200})` invocation/.exec(error.message)?.[1];
   const call = /([\w$.]+)\(\)?$/.exec(header?.trim() ?? '')?.[1]?.split('.');
   const operation = call?.[call.length - 1];
@@ -268,33 +234,13 @@ function prismaErrorSummary(error: Error): string {
   return parts.join(' ');
 }
 
-/**
- * Log-safe error fields; see `safeErrorMeta`. A type alias rather than an
- * interface so it is assignable to log metadata as is.
- */
 export type SafeErrorMeta = {
-  /** The error's name, or `NonError` when a non-object was thrown. */
   errorName: string;
-  /** The error's own `code` when it is a number or reads as an error code. */
   errorCode?: string | number;
-  /** The Prisma error code (`P2002`) of a Prisma error. */
   prismaCode?: string;
-  /** V8 frame lines only, never the `Name: message` header. */
   stack?: string;
 };
 
-/**
- * Message-free metadata for a caught value: name, error code, Prisma code and
- * stack frames. It never includes the message, which can carry user content,
- * emails, tokens or query arguments. Absent fields are omitted, so the result
- * spreads into log metadata: `log.error('save failed', safeErrorMeta(error))`.
- *
- * `stack` stays a top-level field on purpose: LoggingWinston appends a
- * top-level `stack` to the log message, which lets Cloud Error Reporting group
- * the failure. The appended text is frames only (the message header is
- * stripped), so it carries no user content. Match event names by prefix or
- * substring, or on the jsonPayload field, for entries that carry a stack.
- */
 export function safeErrorMeta(error: unknown): SafeErrorMeta {
   if (typeof error !== 'object' || error === null) {
     return { errorName: 'NonError' };
@@ -320,12 +266,6 @@ export function safeErrorMeta(error: unknown): SafeErrorMeta {
   return meta;
 }
 
-/**
- * Preserve schema-level error metadata without turning arbitrary `Error.meta`
- * values into a backend logging side channel. Prisma metadata can contain
- * nested driver messages and rejected row values as well as safe model,
- * column, constraint, and type names, so only the latter may retain scalars.
- */
 function sanitizeErrorMeta(
   value: unknown,
   depth = 0,
@@ -353,11 +293,6 @@ function sanitizeErrorMeta(
   return preserveScalar ? sanitizeValue(value, depth) : REDACTED;
 }
 
-/**
- * Prisma errors get a summary message, frame-only stack and redacted cause
- * (both messages and driver causes can print argument values). Other errors
- * keep their message and stack, emails masked.
- */
 function sanitizeError(error: Error, redactCodes = false): LogMeta {
   const prisma = isPrismaError(error);
   const serialized: LogMeta = {
@@ -380,8 +315,6 @@ function sanitizeError(error: Error, redactCodes = false): LogMeta {
     }
   }
   if ('cause' in error && error.cause !== undefined) {
-    // Driver causes can include rejected row values in arbitrary fields and
-    // nested Error messages. They are not a safe diagnostic projection.
     serialized.cause = prisma
       ? REDACTED
       : sanitizeValue(error.cause, 1, redactCodes);

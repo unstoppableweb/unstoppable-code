@@ -1,29 +1,3 @@
-// ---------------------------------------------------------------------------
-// Internal credit-expiry-sweep trigger (CAN-1224).
-//
-// POST /api/internal/billing/run-credit-expiry
-//   Authorization: Bearer <CANOPY_BILLING_CRON_SECRET | admin csk_ API key>
-//   Body (optional JSON): { batchSize?, budgetMs?, dryRun? }
-//
-// Invoked by the daily credit-expiry scheduled job (paging shell: POST →
-// re-POST while `hasMore` to drain the backlog), and callable manually by
-// an ADMIN user with their own `csk_` API key (staging verification / one-off
-// runs). Thin transport adapter over `runCreditExpirySweep`
-// (`lib/billing/credit-expiry-service.ts`) per the service-layer standard.
-//
-// Gate order:
-//   1. auth (shared cron secret OR admin CSK) → 401/403 on failure
-//   2. kill-switch (`CANOPY_BILLING_CREDIT_EXPIRY_DISABLED=true`) → 503
-//
-// Reuses the renewal cron's `CANOPY_BILLING_CRON_SECRET` (no new secret). Unlike
-// the renewal route this does NOT gate on `getStripeClient()`: expiry moves no
-// Stripe money — it only writes negative EXPIRATION ledger rows. Deliberately
-// NOT gated on the `canopy-billing-enabled` LaunchDarkly flag: like the renewal
-// sweep, this is ledger state movement, not a UI surface, and must not silently
-// stop (or start) with LD availability. The env kill-switch is the operational
-// off-switch.
-// ---------------------------------------------------------------------------
-
 import { isCreditExpiryDisabled } from '@/lib/billing/config';
 import {
   runCreditExpirySweep,
@@ -36,10 +10,6 @@ import { jsonError } from '@/lib/session-user';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
-// Advisory only in this app's self-hosted standalone runtime (`maxDuration` is
-// enforced by Vercel, not `next start`). The real ceilings are layered in the
-// Helm chart: sweep budgetMs (240s) < curl --max-time (300s) < CronJob
-// activeDeadlineSeconds (600s). Kept for documentation and portability.
 export const maxDuration = 300;
 
 const log = loggerFor('billing/run-credit-expiry');
@@ -47,7 +17,6 @@ const log = loggerFor('billing/run-credit-expiry');
 const MAX_BATCH_SIZE = 100;
 const MAX_BUDGET_MS = 270_000;
 
-/** Clamp an optional positive-integer body field into [1, max]. */
 function clampedInteger(value: unknown, max: number): number | undefined {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
     return undefined;
@@ -59,7 +28,6 @@ function clampedInteger(value: unknown, max: number): number | undefined {
   return Math.min(truncated, max);
 }
 
-/** Parse the optional JSON body; absent/malformed bodies mean defaults. */
 async function parseSweepOptions(
   request: Request,
 ): Promise<CreditExpirySweepOptions> {

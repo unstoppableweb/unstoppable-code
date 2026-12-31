@@ -1,9 +1,8 @@
+import { urlPreservingText } from '@canopy/protocol/zod-compat';
 import { z } from 'zod';
 
 const nonEmptyTrimmed = z.string().trim().min(1);
-const nullableHttpsUrl = z
-  .string()
-  .url()
+const nullableHttpsUrl = urlPreservingText()
   .refine(
     (value) => {
       const parsed = new URL(value);
@@ -59,20 +58,8 @@ const urlOptionSchema = z
   })
   .strict();
 
-/**
- * Which agent providers can supply this capability through their own account
- * connector.
- *
- * Mirrors `isCuratedMcpProviderConnector` in the protocol package, which the
- * desktop applies to the served catalog. A shape that passes here and fails
- * there is worse than a rejection: the desktop guard failing discards the
- * entire catalog, not just the offending row.
- */
 export const curatedMcpProviderConnectorSchema = z
   .object({
-    // At least one, because an empty list is a dead end that still suppresses
-    // the curated entry it stands in for: the row renders "No provider offers
-    // this connector yet" while the working server it replaced is hidden.
     providers: z
       .array(z.enum(['claude', 'codex']))
       .min(1)
@@ -122,12 +109,6 @@ const commonFields = {
   transport: z.literal('HTTP').optional(),
   oauthHints: curatedMcpOAuthHintsSchema.nullable().optional(),
   providerConnector: curatedMcpProviderConnectorSchema.nullable().optional(),
-  /**
-   * Where the server can be connected. `DESKTOP` marks a server only the
-   * desktop app can connect: the web shows it as desktop only and cloud
-   * sessions never bundle it. Omitted keeps the stored value (`ALL` on
-   * create); there is no null, since `ALL` is the explicit "everywhere".
-   */
   availability: z.enum(['ALL', 'DESKTOP']).optional(),
   requiredConfigFields: z
     .array(requiredConfigFieldSchema)
@@ -153,10 +134,6 @@ const commonFields = {
     .nullable()
     .optional(),
   sourceId: nonEmptyTrimmed.max(160).nullable().optional(),
-  /**
-   * INTERNAL USE ONLY. Admin services/routes may expose this field to
-   * authenticated admins; public catalog projections must never select it.
-   */
   internalNotes: z.string().trim().max(50_000).nullable().optional(),
 };
 
@@ -236,8 +213,6 @@ const platformOAuthClientServerKeysSchema = z
     'Each server key may appear only once',
   );
 
-// Never trimmed or echoed: the secret is stored exactly as the provider
-// issued it.
 const platformOAuthClientSecretSchema = z.string().min(1).max(16_384);
 
 const platformOAuthClientNotesSchema = z
@@ -247,14 +222,9 @@ const platformOAuthClientNotesSchema = z
   .nullable()
   .optional();
 
-/**
- * A platform-held OAuth client (REG-3047). Its issuer, client ID and pinned
- * endpoints are fixed once created; changing any of them means deleting the
- * client and creating another.
- */
 export const createPlatformOAuthClientBodySchema = z
   .object({
-    issuer: z.string().max(2048).url().refine(isHttpsUrl, {
+    issuer: urlPreservingText(z.string().max(2048)).refine(isHttpsUrl, {
       message: 'Must use https://',
     }),
     clientId: z.string().trim().min(1).max(4096),
@@ -267,7 +237,6 @@ export const createPlatformOAuthClientBodySchema = z
 
 export const updatePlatformOAuthClientBodySchema = z
   .object({
-    // Null clears the secret, making the client a public one.
     clientSecret: platformOAuthClientSecretSchema.nullable().optional(),
     serverKeys: platformOAuthClientServerKeysSchema.optional(),
     active: z.boolean().optional(),

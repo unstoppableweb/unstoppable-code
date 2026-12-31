@@ -57,45 +57,25 @@ import {
 import { LOGIN_NOTICE_PARAM, parseLoginNotice } from '@/lib/login-notice';
 import { LoginNoticeLine, type OwnSourcesOffered } from './login-notice';
 
-// The `callbackURL` sanitization rule lives in the shared transport module so
-// the backend `/auth-complete` route and every auth page apply the identical
-// rule (Transport plan — Contract C). Re-exported here to preserve the existing
-// public import surface (and tests) of this page.
 export { sanitizeCallbackURL };
 
 interface LoginContentProps {
   emailPasswordAuthEnabled: boolean;
-  /**
-   * What a new account may connect instead of buying credits (CAN-7502):
-   * its own Claude or ChatGPT key, and its AI gateway.
-   */
   ownSourcesOffered: OwnSourcesOffered;
-  /** Secret-free configuration for at most one generic-OAuth provider. */
   signInUiConfig: SafeWebSignInUiConfig;
-  /**
-   * The configured social providers, in display order (CAN-7959). An
-   * unconfigured provider has no button and no route.
-   */
   socialProviders: readonly SocialProviderId[];
-  /** Sign-up needs an invite (`CANOPY_SIGN_UP=closed`, CAN-7959). */
   signUpClosed: boolean;
 }
 
 interface LoginFormProps extends LoginContentProps {
   initialMode: EmailAuthMode;
-  /** `?mode=signup` was asked for, but sign-up is closed and no invite came. */
   signUpRefused: boolean;
 }
 
-/** Code and reset steps hide the provider buttons to keep one task in view. */
 function showsProviderButtons(step: EmailAuthStep): boolean {
   return step === 'signin' || step === 'signup' || step === 'verified';
 }
 
-/**
- * Each step's title, alone: every step opens like Log in, with no eyebrow or
- * tagline (Daniil, 2026-12-02; sign-up had "Get started" and a line).
- */
 function marketingTitle(step: EmailAuthStep): string {
   switch (step) {
     case 'signup':
@@ -159,8 +139,6 @@ function LoginForm({
   const searchParams = useSearchParams();
   const callbackURL = sanitizeCallbackURL(searchParams.get(CALLBACK_URL_PARAM));
   const providerCallbackURL = compactDesktopAuthCallbackForSignIn(callbackURL);
-  // The invite lander sends visitors here with its accept path as the
-  // callback; that is the only invite carrier (CAN-7959).
   const inviteCode = inviteCodeFromCallback(callbackURL);
   const signUpOffered = !signUpClosed || inviteCode !== undefined;
   const inviteData = inviteCode !== undefined ? { inviteCode } : undefined;
@@ -169,11 +147,6 @@ function LoginForm({
   );
   const notice = parseLoginNotice(searchParams.get(LOGIN_NOTICE_PARAM));
 
-  // Desktop connect flows carry their OAuth params inside the callbackURL, and
-  // the sign-in round trip (provider redirects, /auth-complete, /two-factor)
-  // has repeatedly mangled that nested query in the wild. Stash the callback in
-  // sessionStorage so /desktop-auth can restore the params if the query
-  // arrives broken after sign-in.
   useEffect(() => {
     if (isDesktopAuthCallback(callbackURL)) {
       stashDesktopAuthCallback(callbackURL);
@@ -184,9 +157,6 @@ function LoginForm({
   const [submitting, setSubmitting] = useState(false);
   const [socialLoading, setSocialLoading] =
     useState<LoginButtonProviderId | null>(null);
-  // The provider-supplied error value is untrusted; only its presence selects
-  // the mode-specific internal copy. The one value matched is closed
-  // sign-up's own code, and only while sign-up is closed.
   const [error, setError] = useState<string | null>(() => {
     const errors = searchParams.getAll('error');
     if (errors.length === 0) return null;
@@ -198,8 +168,6 @@ function LoginForm({
   const busy = submitting || socialLoading !== null;
   const providersVisible =
     !emailPasswordAuthEnabled || showsProviderButtons(step);
-  // Only the OIDC single sign-on provider has a chooser button; legacy UD
-  // stays backend-only.
   const showProviderButton =
     signInUiConfig.signInEnabled &&
     signInUiConfig.providerId === SSO_SERVER_PROVIDER_ID;
@@ -222,9 +190,6 @@ function LoginForm({
     setError(null);
     setSocialLoading(provider);
     clearPendingSignOut();
-    // OAuth sign-in always returns through the backend `/auth-complete` route so
-    // the 2FA gate can interpose `/two-factor` before reaching the final target
-    // (Transport Contract C).
     const authCompleteUrl = buildAuthCompleteUrl(providerCallbackURL);
     try {
       const result = await authClient.signIn.social({
@@ -246,8 +211,6 @@ function LoginForm({
     }
   };
 
-  // The optional SSO control uses the generic-OAuth path and the `/auth-complete`
-  // chokepoint that enforces the 2FA gate. Legacy UD remains backend-only.
   const handleProviderSignIn = async (): Promise<void> => {
     if (busy) return;
     const providerId = signInUiConfig.providerId;
@@ -263,8 +226,6 @@ function LoginForm({
           buildAuthCompleteUrl(providerCallbackURL),
           window.location.origin,
         ),
-        // Never expose provider-controlled error details in the callback URL;
-        // only the sanitized destination survives the failure.
         errorCallbackURL: absoluteFrontendAuthCallback(
           buildSsoFailureUrl(providerCallbackURL),
           window.location.origin,
@@ -277,7 +238,6 @@ function LoginForm({
     }
   };
 
-  // The step's notices, providers and form, shared by both layouts.
   const body = (
     <>
       <FinishSignOutNotice state={finishSignOut} />
@@ -298,8 +258,6 @@ function LoginForm({
       )}
 
       {noSignInMethod && (
-        // Fixed operator-facing state: nothing to sign in with
-        // (CAN-7959). Not an error report, so it records nothing.
         <Notice
           intent="attention"
           role="status"
@@ -363,9 +321,6 @@ function LoginForm({
               <Divider aria-hidden className="flex-1" />
             </div>
           )}
-          {/* Full width: the card centres its children, which would
-              otherwise shrink the banner to its narrowest word. The
-              card's gap spaces it. */}
           <ErrorBanner
             errorSource="login-form"
             className="w-full"
@@ -398,8 +353,6 @@ function LoginForm({
   );
 
   if (marketing) {
-    // The marketing login screen (Daniil, 2026-12-02): the title alone and
-    // the form in one column centred on the viewport.
     return (
       <AuthFocusStage>
         <AuthFocusTitle>{marketingTitle(step)}</AuthFocusTitle>
@@ -410,8 +363,6 @@ function LoginForm({
 
   return (
     <AuthRouteSurface marketing={false}>
-      {/* Shared glyph theme; mask clears the center so the card floats on
-          clean background with the texture at the edges. */}
       <GlyphBackdrop
         rows={44}
         glyphClassName="fg-primary/7"
@@ -424,7 +375,7 @@ function LoginForm({
         <div className="flex flex-col items-center gap-6">
           <div className="flex items-center gap-2.5">
             <BrandLogo size={36} className="fg-accent" />
-            <span className="font-mono text-xl font-semibold fg-accent">
+            <span className="font-mono text-xl font-medium fg-accent">
               {brand.web.title || brand.displayName}
             </span>
           </div>
@@ -439,7 +390,6 @@ function LoginForm({
 function LoginFormForUrl(props: LoginContentProps): JSX.Element {
   const searchParams = useSearchParams();
   const requestedMode = parseEmailAuthMode(searchParams.get('mode'));
-  // Closed sign-up without an invite renders sign-in with a notice instead.
   const signUpRefused =
     requestedMode === 'signup' &&
     props.signUpClosed &&
@@ -447,9 +397,6 @@ function LoginFormForUrl(props: LoginContentProps): JSX.Element {
       sanitizeCallbackURL(searchParams.get(CALLBACK_URL_PARAM)),
     ) === undefined;
   const mode = signUpRefused ? 'signin' : requestedMode;
-  // A top-nav click while already on /login changes only the query string.
-  // Remount the form for that explicit intent so its local mode does not keep
-  // the previous view, while the in-form mode switch still works normally.
   return (
     <LoginForm
       {...props}
@@ -461,8 +408,6 @@ function LoginFormForUrl(props: LoginContentProps): JSX.Element {
 }
 
 export function LoginContent(props: LoginContentProps): JSX.Element {
-  // `useSearchParams` requires a Suspense boundary so static prerendering does
-  // not de-opt the whole route to client-side rendering.
   return (
     <Suspense fallback={null}>
       <LoginFormForUrl {...props} />

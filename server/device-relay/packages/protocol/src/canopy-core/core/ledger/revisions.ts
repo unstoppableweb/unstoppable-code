@@ -7,16 +7,6 @@ import type {
 } from './schemas';
 import type { LedgerOwnerChange, LedgerStatusChange } from './policy';
 
-/*
- * The shape of an entry revision and the mutation that records it: what a
- * creation starts an entry with, and what a change carries forward. Every
- * Ledger writer builds its revisions with these, so a revision means the
- * same whoever wrote it: the desktop store (`LedgerRepository`) and the web
- * core's cloud writer (CAN-6422). Each writer validates the result with the
- * protocol schemas and stores it its own way.
- */
-
-/** What a new entry is made of, before the writer places it. */
 export type LedgerNewEntryFields = Omit<
   LedgerEntry,
   | 'schemaVersion'
@@ -28,7 +18,6 @@ export type LedgerNewEntryFields = Omit<
   | 'parentEntryId'
 >;
 
-/** A revision's change: each part null when it stays as it was. */
 export interface LedgerEntryChange {
   readonly status: LedgerStatusChange | null;
   readonly owner: LedgerOwnerChange | null;
@@ -38,7 +27,6 @@ export interface LedgerEntryChange {
   } | null;
 }
 
-/** The later of two timestamps, so `updatedAt` never moves backwards. */
 export function laterLedgerTimestamp(
   candidate: string,
   previous: string,
@@ -46,7 +34,6 @@ export function laterLedgerTimestamp(
   return Date.parse(candidate) >= Date.parse(previous) ? candidate : previous;
 }
 
-/** An entry's first revision and the creation that records it. */
 export function buildLedgerCreation(input: {
   readonly scope: LedgerScopeRef;
   readonly fields: LedgerNewEntryFields;
@@ -98,11 +85,6 @@ export function buildLedgerCreation(input: {
   };
 }
 
-/**
- * The next revision of `previous` under `change`, and the update that
- * records it. `now` is the writer's clock; the revision's time never moves
- * before the previous one's.
- */
 export function buildLedgerRevision(input: {
   readonly previous: LedgerEntry;
   readonly change: LedgerEntryChange;

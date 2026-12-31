@@ -10,8 +10,6 @@ type FeatureGatePredicate = (
 ) => Promise<boolean>;
 
 export const MCP_FEATURE_GATES = Object.freeze({
-  // The deployment kill switch and a configured Agentic Core, the same gate
-  // the cloud routes apply.
   'cloud:agents': () => isCloudAgentsEnabledForBrowserUser(),
   'cloud:git': async () => isCloudGitEnabled(),
   billing: (flagUser) => isCanopyBillingEnabledForBrowserUser(flagUser),
@@ -32,9 +30,6 @@ export const MCP_FEATURE_GATES = Object.freeze({
     (await isDigestsEnabled('digest-detail-share')) ||
     (await isDigestsEnabled('org-digest-detail-share')) ||
     (await isDigestsEnabled('digest-list')),
-  // Always open: organization projects and the Remote Control tools no longer
-  // have a rollout flag. The gate IDs stay so the tool registrations keep
-  // their declarations; each tool's own account checks still apply.
   'org:projects': async () => true,
   'remote:control': async () => true,
 } satisfies Record<string, FeatureGatePredicate>);
@@ -45,7 +40,6 @@ function isFeatureGateId(
   return Object.hasOwn(MCP_FEATURE_GATES, value);
 }
 
-/** Evaluates only requested gates and fails closed independently for each one. */
 export async function evaluateOpenFeatureGates(
   flagUser: BrowserFeatureFlagUser,
   gateIds: Iterable<string>,
@@ -55,14 +49,11 @@ export async function evaluateOpenFeatureGates(
     if (!isFeatureGateId(gateId)) continue;
     try {
       if (await MCP_FEATURE_GATES[gateId](flagUser)) open.add(gateId);
-    } catch {
-      // A failed flag evaluation closes only this gate.
-    }
+    } catch {}
   }
   return open;
 }
 
-/** Returns each feature gate referenced by the registry once, in registry order. */
 export function registryFeatureGates(
   registry: readonly ToolDefinition[],
 ): string[] {

@@ -76,16 +76,11 @@ type ExportFeedback =
 interface ExportState {
   readonly identity: string;
   readonly pending: ExportAction | null;
-  /**
-   * The last result and the action it answers. Each result gets a new id, so
-   * a repeated message is announced again and restarts the checkmark.
-   */
   readonly feedback:
     | (ExportFeedback & { readonly id: number; readonly action: ExportAction })
     | null;
 }
 
-/** How long a control shows its checkmark after its action succeeds. */
 const MERMAID_EXPORT_CONFIRMATION_MS = 2000;
 
 const COPY_IMAGE_FAILED =
@@ -134,12 +129,10 @@ function notifyFeedback(
   });
 }
 
-/** The visible control that owns an action's checkmark. */
 type ConfirmationTarget = 'copy' | 'png' | 'more';
 
 function confirmationTarget(action: ExportAction): ConfirmationTarget {
   if (action === 'copy' || action === 'png') return action;
-  // Text copies and SVG saves live in the More menu.
   return 'more';
 }
 
@@ -160,7 +153,6 @@ function getAccessibilityMetadata(svg: string | undefined): {
   return { title: directText('title'), description: directText('desc') };
 }
 
-/** Snapshot every backdrop; translucent surfaces composite onto their ancestors. */
 function surfaceBackground(element: Element): string[] {
   const view = element.ownerDocument.defaultView;
   const colors: string[] = [];
@@ -197,7 +189,6 @@ function MarkdownMermaidComponent({
     svg: string;
   } | null>(null);
   const [result, setResult] = useState<DiagramResult | null>(null);
-  // Keyed by source so a new diagram always starts with its code collapsed.
   const [codeView, setCodeView] = useState({ source, open: false });
   if (codeView.source !== source) setCodeView({ source, open: false });
   const { clipboard, destination, notify } = useMermaidExport();
@@ -231,8 +222,6 @@ function MarkdownMermaidComponent({
   );
   const issue = plan?.issue ?? null;
   const family = useMemo(() => mermaidFamilyLabel(source), [source]);
-  // Bumped on every source change and unmount so a late export result from
-  // an earlier diagram never reaches this one.
   const operation = useRef(0);
   const feedbackId = useRef(0);
   useEffect(() => {
@@ -264,8 +253,6 @@ function MarkdownMermaidComponent({
     const observer = new MutationObserver(() =>
       setThemeRevision((value) => value + 1),
     );
-    // Root inline styles can carry semantic token overrides. Body inline styles
-    // are interaction state (cursor/user-select), not theme state.
     observer.observe(document.documentElement, {
       attributes: true,
       attributeFilter: ['class', 'style', 'data-theme', 'data-brand'],
@@ -328,8 +315,6 @@ function MarkdownMermaidComponent({
     heading,
   );
 
-  // The nearest heading can change while a document is edited or a reply
-  // finishes, so follow the enclosing Markdown root rather than the SVG.
   const hasDiagram = Boolean(svg);
   useEffect(() => {
     const element = container.current;
@@ -372,7 +357,6 @@ function MarkdownMermaidComponent({
     [],
   );
 
-  // A success shows a checkmark briefly; the toast carries the words.
   const confirmationId =
     exportState.feedback && exportState.feedback.kind !== 'error'
       ? exportState.feedback.id
@@ -428,11 +412,8 @@ function MarkdownMermaidComponent({
           type: 'text/html',
         }),
     );
-    // The clipboard write owns these failures; keep them from also being
-    // reported as unhandled when the write rejects first.
     png.catch(() => undefined);
     html.catch(() => undefined);
-    // Started synchronously inside the gesture; the item resolves later.
     let write: Promise<void>;
     try {
       write = clipboard.write({ png, html }, ownerDocument);
@@ -458,8 +439,6 @@ function MarkdownMermaidComponent({
     const ownerDocument = element.ownerDocument;
     const background = surfaceBackground(element);
     const context = mermaidDiagramContext(element);
-    // Decided before anything is written: a failed save never becomes a
-    // download.
     const target = destination;
     const sibling = target.kind === 'sibling' && target.formats[format];
     const stem = mermaidExportStem({
@@ -478,7 +457,6 @@ function MarkdownMermaidComponent({
         format === 'png'
           ? await module.rasterizeMermaidSvg(diagram, ownerDocument)
           : module.svgBlob(diagram);
-      // The diagram changed or unmounted while the picture was prepared.
       if (ticket !== operation.current) return null;
       if (sibling && target.kind === 'sibling') {
         for (const filename of mermaidExportFilenames(stem, format)) {
@@ -590,7 +568,6 @@ function MarkdownMermaidComponent({
   ];
 
   const openContextMenu = (event: ReactMouseEvent<HTMLDivElement>): void => {
-    // This surface owns its menu; the message's selection menu yields here.
     event.preventDefault();
     event.stopPropagation();
     setContextMenu({ x: event.clientX, y: event.clientY, keyboard: false });
@@ -611,7 +588,6 @@ function MarkdownMermaidComponent({
   const contextMenuFromKeyboard = contextMenu?.keyboard === true;
   const closeContextMenu = useCallback((): void => {
     setContextMenu(null);
-    // A keyboard-opened menu returns focus to the diagram it came from.
     if (contextMenuFromKeyboard) {
       diagramArea.current?.focus({ preventScroll: true });
     }
@@ -669,7 +645,6 @@ function MarkdownMermaidComponent({
               <Button
                 variant="ghost"
                 size="sm"
-                // A running export keeps the focused button focusable.
                 aria-disabled={
                   clipboardUnavailable !== undefined ||
                   pending !== null ||
@@ -777,8 +752,6 @@ function MarkdownMermaidComponent({
           {status}
         </p>
       )}
-      {/* The host's toast speaks for itself; without one, results are
-          announced here without taking up space. */}
       {!notify && (
         <div
           aria-live="polite"

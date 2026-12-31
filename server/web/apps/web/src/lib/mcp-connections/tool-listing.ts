@@ -34,7 +34,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** The upstream refused the stored credential; the caller must reconnect. */
 class UpstreamUnauthorized extends Error {}
 
 function unavailable(): McpConnectionError {
@@ -105,7 +104,6 @@ async function post(
   return response;
 }
 
-/** A malformed or oversized body still releases the upstream stream. */
 async function readMessage(
   response: Response,
 ): Promise<{ message: Record<string, unknown>; bytesRead: number }> {
@@ -214,11 +212,6 @@ async function listWithToken(
   }
 }
 
-/**
- * Lists every tool the connection's upstream advertises, ignoring the
- * connection's own tool policy, so its owner can choose which to enable. The
- * proxy route cannot serve this: it filters `tools/list` by that policy.
- */
 export async function listUpstreamTools(
   user: { id: number },
   id: string,
@@ -226,12 +219,6 @@ export async function listUpstreamTools(
   return listConnectionTools(user, await getProxyConnectionById(user, id));
 }
 
-/**
- * {@link listUpstreamTools} for an organization's connection (CAN-6248), so
- * an admin can limit a project to some of its tools. The caller has checked
- * that `user` administers `organizationId`; the listing counts against that
- * admin's rate.
- */
 export async function listOrganizationUpstreamTools(
   user: { id: number },
   organizationId: number,
@@ -243,8 +230,6 @@ export async function listOrganizationUpstreamTools(
   );
   const tools = await listConnectionTools(user, connection);
   if (connection)
-    // Which tools a scheduled run may always call (CAN-6252): the ones the
-    // server marks read-only. Only a listing that succeeded replaces them.
     await prisma.mcpConnection.update({
       where: { id: connection.id },
       data: {
@@ -288,7 +273,6 @@ async function listConnectionTools(
       if (error instanceof McpConnectionError) throw error;
       if (!(error instanceof UpstreamUnauthorized)) throw unavailable();
       if (!token) throw unavailable();
-      // Listing is read-only, so one retry with a refreshed token is safe.
       await invalidateAccessToken(
         connection.id,
         upstreamTokenFingerprint(token),

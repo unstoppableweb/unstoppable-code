@@ -5,12 +5,6 @@ import { LIVE_SHARE_CONTAINER_TYPES } from './container-types';
 
 const log = loggerFor('live-share/organization');
 
-/**
- * "Allow sharing outside the organization" turned off (CAN-10118, D21):
- * removes every pending invite on the organization's live shares and every
- * grant held by someone who isn't a member. Each removed grant is revoked on
- * the relay by the grant delete trigger. Runs in the settings transaction.
- */
 export async function revokeOutsideLiveShares(
   organizationId: number,
   db: Pick<
@@ -46,13 +40,6 @@ export async function revokeOutsideLiveShares(
   return { grants: grants.count, invites: invites.count };
 }
 
-/**
- * The sweep after the settings save commits: catches an add or claim that
- * committed while the save ran. It rereads the setting under the same lock
- * adds and claims take on the organization row, so a setting turned back on
- * meanwhile revokes nothing. It never throws: the save already committed,
- * and mints and lists recheck the setting anyway.
- */
 export async function sweepOutsideLiveShares(
   organizationId: number,
 ): Promise<void> {
@@ -63,7 +50,6 @@ export async function sweepOutsideLiveShares(
         where: { organizationId },
         select: { allowExternalLiveSharing: true },
       });
-      // No config row means the defaults, and the default is on (D21).
       if (config?.allowExternalLiveSharing !== false) return;
       await revokeOutsideLiveShares(organizationId, tx);
     });

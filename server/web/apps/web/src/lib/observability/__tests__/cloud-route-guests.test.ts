@@ -1,10 +1,3 @@
-// Golden (CAN-6924): guests have no cloud surface. An anonymous session gets
-// the signed-out answer on every /api/cloud route, reads and writes alike,
-// before any handler runs, and the protected pages send it to sign in, /chat
-// included, as do the chat pages themselves (a client-side navigation reuses
-// the protected layout without running its gate). The credit balance and its
-// stream answer a guest the same way. A signed-in user is unchanged, with one
-// session read per request.
 jest.mock('server-only', () => ({}));
 jest.mock('@/lib/auth', () => ({}));
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
@@ -18,7 +11,6 @@ jest.mock('@/lib/feature-flags/cloud', () => ({
   resolveCloudSurface: async () => 'available',
   isCloudAgentsEnabledForBrowserUser: async () => true,
 }));
-// The chat pages: the request's session, and what they render past the gate.
 const mockRequestSession = jest.fn();
 jest.mock('next/headers', () => ({
   ...jest.requireActual<object>('next/headers'),
@@ -66,7 +58,6 @@ jest.mock('@/lib/github/cloud-connection-route', () => ({}));
 jest.mock('@/lib/feature-flags/signed-out-composer', () => ({
   isSignedOutComposerEnabledForAnonymous: async () => false,
 }));
-// The credit balance routes' billing boundary.
 const mockCreditsSummary = jest.fn();
 const mockStreamRealtime = jest.fn();
 jest.mock('@/lib/billing/route-support', () => ({
@@ -206,7 +197,6 @@ describe('guests on the cloud routes (CAN-6924)', () => {
     mockFreshSessionUser.mockResolvedValue(sessionUser(false));
     const created = await create();
     expect([200, 201]).toContain(created.status);
-    // The gate and the handler share one session read.
     expect(mockFreshSessionUser).toHaveBeenCalledTimes(1);
     expect(
       mockCreateWorkspace.mock.calls.length +

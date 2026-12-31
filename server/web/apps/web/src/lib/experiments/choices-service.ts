@@ -15,11 +15,6 @@ export class ExperimentChoiceLimitError extends Error {
   }
 }
 
-/**
- * Freeze extracted preferences before any read or mutation, under the same
- * owner lock as explicit saves. A concurrent device's explicit choice wins
- * because it either commits first or updates the seeded row afterward.
- */
 async function withOwnedChoices<T>(
   userId: number,
   extractEarlyAccess: boolean,
@@ -72,11 +67,6 @@ async function withOwnedChoices<T>(
   }
 }
 
-/**
- * One stored choice, read without the owner lock or extraction seeding, for
- * page renders. Extracted Early access ids inherit a seeded choice, so they
- * must go through {@link listExperimentChoices} instead.
- */
 export async function readExperimentChoice(
   userId: number,
   experimentId: string,
@@ -110,8 +100,6 @@ export async function setExperimentChoice(
     enabled,
   });
   return withOwnedChoices(userId, extractEarlyAccess, async (tx, choices) => {
-    // Automatically seeded entries have their own bounded slots, preserving
-    // the complete pre-extraction budget, including retired registry ids.
     if (
       !Object.prototype.hasOwnProperty.call(choices, input.experimentId) &&
       Object.keys(choices).filter(

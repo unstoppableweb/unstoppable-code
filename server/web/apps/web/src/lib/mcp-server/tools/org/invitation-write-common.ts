@@ -63,7 +63,6 @@ export type OrganizationInvitationActorResult =
   | { ok: true; actor: OrganizationInvitationActor }
   | { ok: false; error: ToolError };
 
-/** Loads only server identity and trusted origin. */
 export async function loadOrganizationInvitationActor(
   context: ServerAuthorizedToolContext,
 ): Promise<OrganizationInvitationActorResult> {
@@ -109,7 +108,6 @@ export async function loadOrganizationInvitationActor(
   }
 }
 
-/** Allowlist safe invite fields; invite codes and links never leave the service. */
 export function organizationInvitationCreateOutput(
   invite: Pick<
     InviteListItem,
@@ -135,7 +133,6 @@ export function organizationInviteRoleWire(
   return null;
 }
 
-/** Reads a settled receipt only inside the explicitly authorized organization. */
 export async function readOrganizationInvitation(
   organizationExternalId: string,
   invitationExternalId: string,

@@ -30,7 +30,6 @@ export const OPERATION_GRANTS = {
   cancel: 'core.operation.cancel',
 } as const;
 
-/** The snapshot a client refreshes before it reopens events or retries. */
 export const OPERATION_SNAPSHOT_RESOURCE = 'core.operation.list';
 
 export const OPERATION_ERROR_REASONS = [

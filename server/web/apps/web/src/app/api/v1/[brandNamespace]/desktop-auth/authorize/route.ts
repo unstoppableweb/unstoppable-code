@@ -100,10 +100,6 @@ export const POST = v1Route(
       return jsonError(400, 'Invalid desktop authorization request');
     }
 
-    // A presented guest-link ticket makes this sign-in a guest→real merge. Pass
-    // the raw ticket to the service, which consumes it AFTER validation and
-    // atomically with the OAuth code row, so a validation failure never burns the
-    // single-use ticket. An expired/invalid/missing ticket fails open (no merge).
     const guestLinkTicket = readOptionalString(body, 'guestLinkTicket');
     const correlationId = authorizeCorrelationId(body);
 

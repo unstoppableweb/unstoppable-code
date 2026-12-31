@@ -46,49 +46,11 @@ import { pinnedGlobalOwner, visibleOrganizationNames } from './global-owner';
 import { DB_ATTRIBUTION_KIND, WIRE_ACTOR_KIND, WIRE_SCOPE_KIND } from './kinds';
 import { ownDeviceSource, teammateSource } from './source';
 
-/*
- * Mirror search (phase 12, LD03, P12). Searches the reader's own scopes on
- * every device ("mine", the default), or teammates' scopes an organization of
- * the reader can read right now ("teammates"). The first page captures a
- * snapshot watermark over every entry version; later pages read each entry's
- * latest version at or below it, so a status or owner change cannot move an
- * entry between pages. The watermark counts every account's rows, so it
- * travels only inside the sealed cursor and is never returned.
- *
- * Version IDs are taken before their push commits, so a push in flight at the
- * first page can commit below the watermark afterwards and reorder what later
- * pages read. Each page therefore fingerprints the versions its snapshot
- * holds for the reader, in the statement that reads the page; a later page
- * with another fingerprint is refused, and the reader searches again.
- *
- * Access is rechecked on every page and overrides the snapshot; a cursor
- * taken before the reader's access changed is refused. Query words are bound
- * parameters, never query syntax.
- *
- * Reads negotiate a version (CAN-4545). Version 1, the default, never sees a
- * global scope. Version 2 also reads the reader's own global scopes and,
- * among teammates, global scopes of organizations the reader can read now,
- * through a live global audience naming the scope's pinned owner. The version
- * is part of a cursor's identity. A browser account search may also ask for
- * the reader's own scopes beside their teammates', in the same statement.
- */
-
-/** Internal options; the bearer route passes only the read version. */
 export interface LedgerMirrorSearchOptions {
-  /** Teammate audiences of these organizations only (an agent's grant). */
   readonly organizationIds?: readonly number[];
-  /** 1 (the default) never reads a global scope. */
   readonly readVersion?: LedgerMirrorReadVersion;
-  /** With `teammates`: the reader's own scopes as well, in one search. */
   readonly includeOwnScopes?: boolean;
-  /** Operations, parents and the V2 search fields, for a client that asked. */
   readonly operations?: boolean;
-  /**
-   * Server callers only (CAN-6422): one of the reader's own Ledgers, `self`
-   * as one actor of it rather than the person, and entries by any of these
-   * authors. The web core's cloud Ledger reads set them for an agent; no
-   * route takes them from a request.
-   */
   readonly ledgerId?: string;
   readonly selfActorId?: string;
   readonly authorIn?: readonly string[];
@@ -111,21 +73,15 @@ interface SearchRow {
   readonly sortAt: Date;
 }
 
-/**
- * A row of the page statement. The fingerprint is always there; the entry is
- * null in the one row an empty page returns.
- */
 type RawSearchRow = { readonly snapshot: string } & {
   readonly [Key in keyof SearchRow]: SearchRow[Key] | null;
 };
 
 interface SearchPage {
   readonly rows: SearchRow[];
-  /** How many versions the snapshot holds for the reader, and their ID sum. */
   readonly snapshot: string;
 }
 
-/** The fingerprint of a snapshot that holds no version for the reader. */
 const EMPTY_SNAPSHOT = '0:0';
 
 function toSearchRow(raw: RawSearchRow): SearchRow | null {
@@ -167,7 +123,6 @@ function toSearchRow(raw: RawSearchRow): SearchRow | null {
   };
 }
 
-/** Literal words the way local search keeps them: letters or digits only. */
 function queryWords(query: string | undefined): string[] | null {
   if (query === undefined) return null;
   return [
@@ -191,7 +146,6 @@ interface NormalizedSearch {
   readonly audience: 'mine' | 'teammates';
   readonly operations: boolean;
   readonly readVersion: LedgerMirrorReadVersion;
-  /** Own scopes beside teammates'; only ever true for `teammates`. */
   readonly includeOwnScopes: boolean;
   readonly deviceId: string | null;
   readonly ledgerId: string | null;
@@ -203,7 +157,6 @@ interface NormalizedSearch {
   readonly owner: LedgerMirrorSearchRequest['owner'] | null;
   readonly author: LedgerMirrorSearchRequest['author'] | null;
   readonly types: string[] | null;
-  /** undefined means unfiltered; null selects entries with no parent. */
   readonly parentEntryId: string | null | undefined;
   readonly rootEntryId: string | null;
   readonly statuses: string[] | null;
@@ -285,11 +238,6 @@ function normalize(
   return search;
 }
 
-/**
- * SHA-256 of every filter, the sort, the read version and whether own scopes
- * join teammates'; the page size is not a filter. A version-1 search without
- * own scopes hashes exactly as it did before either existed.
- */
 function filterHash(search: NormalizedSearch): string {
   return createHash('sha256')
     .update(
@@ -321,7 +269,6 @@ function filterHash(search: NormalizedSearch): string {
         createdBefore: search.createdBefore?.toISOString() ?? null,
         updatedAfter: search.updatedAfter?.toISOString() ?? null,
         updatedBefore: search.updatedBefore?.toISOString() ?? null,
-        // Left out when unset, so a search without it hashes as before.
         ...(search.pipelineExecutionId === null
           ? {}
           : { pipelineExecutionId: search.pipelineExecutionId }),
@@ -358,15 +305,6 @@ function filterClauses(
     clauses.push(Prisma.sql`e."type"::text <> 'OPERATION'`);
   }
   if (search.words !== null && search.words.length > 0) {
-    // Each word matches the start of a word, as local search does: "say h"
-    // finds "Say hello". The word stays a bound parameter: Postgres splits it
-    // into lexemes, which become a phrase whose last lexeme is a prefix. A
-    // hyphenated word or a URL is kept whole beside its parts, and a whole
-    // token would have to match exactly, so it is dropped: "parser-rec"
-    // matches "parser-recovery", and "example.com/gu" a URL, by their parts.
-    // Each lexeme is quoted for tsquery, its quotes (chr(39)) and backslashes
-    // (chr(92)) doubled. A word with no lexeme ("½") is an empty query, which
-    // `&&` leaves out.
     const queries = search.words.map(
       (word) =>
         Prisma.sql`(SELECT CASE WHEN count(*) = 0 THEN ''::tsquery ELSE (string_agg(chr(39) || replace(replace(l.lexeme, chr(92), chr(92) || chr(92)), chr(39), chr(39) || chr(39)) || chr(39), ' <-> ' ORDER BY d.ordinality, l.n) || ':*')::tsquery END FROM ts_debug('simple', ${word}) WITH ORDINALITY AS d CROSS JOIN LATERAL unnest(d.lexemes) WITH ORDINALITY AS l(lexeme, n) WHERE d.alias NOT IN ('asciihword', 'hword', 'numhword', 'url'))`,
@@ -449,16 +387,12 @@ function filterClauses(
 }
 
 interface SearchAccess {
-  /** Which scopes the reader may search; null when none can match. */
   readonly clause: Prisma.Sql | null;
-  /** A digest of what the reader may read; a cursor is bound to it. */
   readonly hash: string;
 }
 
-/** A reader's own scopes: the cursor already names the reader. */
 const OWN_ACCESS_HASH = 'own';
 
-/** SHA-256 of the projects whose teammates' scopes the reader may read. */
 function audienceHash(readable: readonly LedgerReadableAudience[]): string {
   return createHash('sha256')
     .update(
@@ -475,11 +409,6 @@ function audienceHash(readable: readonly LedgerReadableAudience[]): string {
     .digest('hex');
 }
 
-/**
- * SHA-256 of everything a version-2 or own-and-teammates search may read: the
- * projects and the organizations whose global scopes it reads, and the read
- * version, so neither a new grant nor another version continues a cursor.
- */
 function combinedAccessHash(
   search: NormalizedSearch,
   readable: readonly LedgerReadableAudience[],
@@ -526,7 +455,6 @@ async function searchAccess(
   const archived = search.includeArchived
     ? Prisma.empty
     : Prisma.sql` AND s."state" = 'ACTIVE'`;
-  // A version-1 reader parses scope kinds strictly: no global scope at all.
   const taskScopesOnly =
     search.readVersion === 1
       ? Prisma.sql` AND s."kind" <> 'GLOBAL'`
@@ -548,7 +476,6 @@ async function searchAccess(
           : `${OWN_ACCESS_HASH}:v${search.readVersion}`,
     };
   }
-  // A version-2 page reads the reader's organizations once, for both grants.
   const organizations =
     search.readVersion === 2
       ? await readableGlobalOrganizations(reader)
@@ -576,8 +503,6 @@ async function searchAccess(
       (audience) =>
         Prisma.sql`(${audience.organizationId}, ${audience.trackedWorkspaceId})`,
     );
-    // The writer must still belong to the organization, too. A project
-    // audience never admits a global scope.
     branches.push(Prisma.sql`(s."user_id" <> ${reader.id}
     AND s."kind" <> 'GLOBAL'
     AND a."expires_at" > ${now}
@@ -593,8 +518,6 @@ async function searchAccess(
       (organization) =>
         Prisma.sql`(${organization.organizationId}, ${organization.organizationExternalId}::uuid)`,
     );
-    // A global audience names the organization the scope is pinned to, which
-    // the reader can read now, and whose member the writer still is.
     branches.push(Prisma.sql`(s."kind" = 'GLOBAL'
     AND s."user_id" <> ${reader.id}
     AND s."global_owner_kind" = 'ORGANIZATION'
@@ -683,7 +606,6 @@ async function sourcesFor(
   return sources;
 }
 
-/** Labels of every author and owner on the page, per scope. */
 async function actorLabels(
   entries: readonly (LedgerMirrorEntry | LedgerMirrorEntryV2)[],
 ): Promise<LedgerMirrorActorLabel[]> {
@@ -717,11 +639,6 @@ async function actorLabels(
   }));
 }
 
-/**
- * One page of rows, one more than the limit, from the snapshot, with the
- * snapshot's fingerprint. One statement reads both, so they describe one
- * state of the mirror.
- */
 async function readPage(
   search: NormalizedSearch,
   reader: Reader,
@@ -812,12 +729,6 @@ interface ReadableRow {
   >;
 }
 
-/**
- * The rows a reader may receive, each with where it was written. A global
- * row carries its owner, and its organization's name only for a reader who
- * belongs to it now. A version-1 reader never receives a global row; a global
- * row whose owner cannot be read is dropped rather than shown without one.
- */
 async function readableRows(
   rows: readonly SearchRow[],
   reader: Reader,
@@ -861,7 +772,6 @@ async function readableRows(
   });
 }
 
-/** V1 search items omit parents and never return operations. */
 async function mirrorEntriesV1(
   rows: readonly SearchRow[],
   reader: Reader,
@@ -874,8 +784,6 @@ async function mirrorEntriesV1(
     readVersion,
   )) {
     const entryV2: LedgerEntry = LedgerEntrySchema.parse(row.entryJson);
-    // SQL excludes OPERATION rows. Keep this second check as a response-level
-    // guard in case a query change or stale projection lets one through.
     if (entryV2.type === 'OPERATION') continue;
     const { parentEntryId: omittedParent, ...entryWithoutParent } = entryV2;
     void omittedParent;
@@ -895,7 +803,6 @@ async function mirrorEntriesV1(
   return entries;
 }
 
-/** V2 search items retain operation and parent fields. */
 async function mirrorEntriesV2(
   rows: readonly SearchRow[],
   reader: Reader,
@@ -990,12 +897,9 @@ export async function searchLedgerMirror(
           search.readVersion,
         );
   const access = await searchAccess(search, reader, now, options);
-  // What the reader may read changed after the first page: no later page
-  // continues it, and the reader searches again.
   if (cursor !== null && cursor.accessHash !== access.hash) {
     throw ledgerCursorExpired();
   }
-  // No scope to read, or a query with no word: nothing can match.
   if (access.clause === null || search.words?.length === 0) {
     return { entries: [], actors: [], nextCursor: null, hasMore: false };
   }
@@ -1007,8 +911,6 @@ export async function searchLedgerMirror(
     watermark,
     cursor,
   );
-  // A push that was in flight at the first page committed below the
-  // watermark: what later pages read is no longer what the first one read.
   if (cursor !== null && cursor.snapshot !== snapshot) {
     throw ledgerCursorExpired();
   }
@@ -1027,7 +929,6 @@ export async function searchLedgerMirror(
             accessHash: access.hash,
             snapshot,
             readVersion: search.readVersion,
-            // The snapshot ages from its first page, not from each page.
             issuedAtMs: cursor?.issuedAtMs ?? now.getTime(),
           },
           reader.id,

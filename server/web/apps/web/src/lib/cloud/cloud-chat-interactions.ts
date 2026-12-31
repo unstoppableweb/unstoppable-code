@@ -1,12 +1,3 @@
-/**
- * Questions and tool approvals a cloud chat's agent waits on (CAN-4162).
- * Core holds each as an agent session interaction (REG-3105) and owns its
- * lifecycle: the first answer wins, later ones get 409, and a timeout or a
- * cancellation settles it without running the tool. Core trusts its caller,
- * so the route authorizes the user and this module only ever answers an
- * interaction of the chat's own session, building Core's payload itself from
- * the stored request.
- */
 import { z } from 'zod';
 import {
   approvalFileChangeForClaudeTool,
@@ -34,7 +25,6 @@ type ChatSession = Pick<
 > &
   Partial<Pick<OwnedChat, 'userId'>>;
 
-/** Harness `askUserQuestions` input (REG-3105). */
 const harnessQuestionsSchema = z.object({
   allowPartialAnswers: z.boolean().optional(),
   questions: z
@@ -52,7 +42,6 @@ const harnessQuestionsSchema = z.object({
         ),
         allowMultiple: z.boolean().optional(),
         allowFreeForm: z.boolean().optional(),
-        // REG-3133: desktop's typed controls; absent on built-in questions.
         control: z
           .enum(['buttons', 'select', 'text', 'textarea', 'number', 'date'])
           .optional(),
@@ -63,7 +52,6 @@ const harnessQuestionsSchema = z.object({
     .min(1),
 });
 
-/** Tool-loop `ask_user_question` input, wrapped as `{ args }`. */
 const toolLoopQuestionsSchema = z.object({
   args: z.object({
     questions: z
@@ -140,7 +128,6 @@ function presentQuestions(
         : {}),
     }));
   }
-  // Tool-loop questions carry no ids; their answers are keyed by text.
   return parsed.questions.map((question, index) => ({
     id: String(index),
     ...(question.header ? { header: question.header } : {}),
@@ -154,7 +141,6 @@ function presentQuestions(
   }));
 }
 
-/** The approved tool call's input: harness `{ input }`, tool-loop `{ args }`. */
 function approvalInput(payload: unknown): unknown {
   if (typeof payload !== 'object' || payload === null) return payload;
   if ('input' in payload) return payload.input;
@@ -168,11 +154,6 @@ function approvalText(interaction: CoreAgentSessionInteraction): string {
   );
 }
 
-/**
- * What the approval card shows for a Claude Code tool call: the command, the
- * file and its proposed change, the MCP tool, or the site, as the desktop
- * adapter presents them, and the input as text otherwise.
- */
 function approvalDetails(
   toolName: string,
   interaction: CoreAgentSessionInteraction,
@@ -203,8 +184,6 @@ function approvalDetails(
     URL.canParse(record.url)
   )
     return { kind: 'network', host: new URL(record.url).hostname };
-  // Read targets show as the agent named them: the cloud has no worktree
-  // root to project a relative path against, nor a cwd for a missing `path`.
   const readPath =
     toolName === 'Read'
       ? record.file_path
@@ -231,7 +210,6 @@ function approvalDetails(
     };
   }
   const text = approvalText(interaction);
-  // `mcp__<server>__<tool>`; a second separator is ambiguous, so it stays a tool.
   const mcp = /^mcp__(.+?)__(.+)$/.exec(toolName);
   if (mcp?.[1] && mcp[2] && !mcp[2].includes('__'))
     return {
@@ -243,13 +221,6 @@ function approvalDetails(
   return { kind: 'tool', toolName, ...(text ? { inputSummary: text } : {}) };
 }
 
-/**
- * Names the account each MCP approval acts as when the chat's owner holds
- * several accounts of its connector (CAN-6228), by the config digest its
- * server name ends with, under the account's current name. Display only;
- * read only when an MCP approval is pending, and an unreadable list leaves
- * the server name.
- */
 async function withMcpServerAccounts(
   chat: ChatSession,
   details: readonly ApprovalRequestDetails[],
@@ -284,7 +255,6 @@ function present(
   interaction: CoreAgentSessionInteraction,
 ): CloudChatInteraction | undefined {
   if (interaction.type === 'SECRET_REQUEST') {
-    // Names, labels and the reason only: Core's request never holds a value.
     const request = parseSecretRequestPayload(interaction.requestPayload);
     return request === undefined
       ? undefined
@@ -303,7 +273,6 @@ function present(
       id: interaction.id,
       toolCallId: interaction.toolCallId,
       toolName,
-      // The session names no provider, so the title names none either.
       title: `Agent wants to use ${toolName}`,
       details: approvalDetails(toolName, interaction),
       explainable: isHarness(interaction),
@@ -319,7 +288,6 @@ function present(
   };
 }
 
-/** The chat session's pending questions, approvals and secret requests, oldest first. */
 export async function listCloudChatInteractions(
   chat: ChatSession,
 ): Promise<CloudChatInteraction[]> {
@@ -330,10 +298,8 @@ export async function listCloudChatInteractions(
     'PENDING',
   );
   const presented: CloudChatInteraction[] = [];
-  // Core lists newest first.
   for (const interaction of [...pending].reverse()) {
     const shown = present(interaction);
-    // Core never defers a secret request, so its card keeps its shape.
     if (shown)
       presented.push(
         shown.kind === 'secret_request'
@@ -359,23 +325,18 @@ export async function listCloudChatInteractions(
   );
 }
 
-/** A tool approval of the chat session in any state. */
 export interface CloudChatApproval {
   readonly id: string;
   readonly status: CoreAgentSessionInteraction['status'];
   readonly createdAt: string;
   readonly toolName: string;
-  /** The tool call's input as JSON text. */
   readonly input: string;
-  /** As the interactions route presents it (CAN-6092). */
   readonly toolCallId: string | null;
   readonly details: ApprovalRequestDetails;
   readonly explainable: boolean;
-  /** When Core deferred it past its turn (REG-3134). */
   readonly deferredAt: string | null;
 }
 
-/** The chat session's tool approvals in every state, oldest first. */
 export async function listCloudChatApprovals(
   chat: ChatSession,
 ): Promise<CloudChatApproval[]> {
@@ -384,7 +345,6 @@ export async function listCloudChatApprovals(
     chat.accountId,
     chat.coreAgentSessionId,
   );
-  // Core lists newest first.
   const approvals = interactions
     .filter((interaction) => interaction.type === 'APPROVAL_REQUEST')
     .reverse()
@@ -425,8 +385,6 @@ function harnessAnswerPayload(
   answers: Extract<CloudInteractionAnswer, { kind: 'answer' }>['answers'],
 ): Record<string, unknown> {
   const byId = new Map(parsed.questions.map((q) => [q.id, q]));
-  // Only desktop's question tool sends these fields (REG-3133); its runner
-  // reads the chosen options from their ids, so free text is the value alone.
   const typed = parsed.questions.some(
     (q) =>
       q.control !== undefined ||
@@ -448,10 +406,7 @@ function harnessAnswerPayload(
     const freeform = answer.freeformText?.trim();
     if (freeform && !question.allowFreeForm)
       throw new InvalidAnswer('free text is not allowed');
-    // A skipped question is no answer, so it cannot complete the set.
     if (optionIds.length === 0 && !freeform) continue;
-    // The built-in question's Claude Code bridge takes free text as the whole
-    // answer, so it carries the chosen labels too.
     out[answer.questionId] = {
       optionIds,
       ...(freeform
@@ -495,7 +450,6 @@ function toolLoopAnswerPayload(
     const values = [...answer.selectedOptions, ...(freeform ? [freeform] : [])];
     if (values.length === 0) continue;
     if (question.multiSelect) out[question.question] = values;
-    // One value per question: a picked option keeps its typed note beside it.
     else if (answer.selectedOptions.length <= 1)
       out[question.question] = values.join(', ');
     else throw new InvalidAnswer('one option only');
@@ -505,11 +459,6 @@ function toolLoopAnswerPayload(
   return { answers: out };
 }
 
-/**
- * Why a secret request takes no question answer: its values go only over
- * `core.chat.secretRequest.submit`, never in an interaction's response, which
- * Core also refuses for it. A client that predates secret requests sends one.
- */
 export const SECRET_REQUEST_ANSWER_REFUSAL =
   'Update to respond to this secret request.';
 
@@ -522,12 +471,9 @@ function corePayload(
   if (interaction.type === 'APPROVAL_REQUEST') {
     if (answer.kind !== 'approval')
       throw new InvalidAnswer('this is a tool approval');
-    // Core ends a harness turn as interrupted, as Stop does (REG-3132).
     const stop = answer.interrupt ? { interrupt: true } : {};
     if (answer.interrupt && answer.approved)
       throw new InvalidAnswer('only a denial can stop the turn');
-    // A tool-loop agent drops the reason and the stop, so both are refused
-    // rather than lost.
     if (answer.interrupt && !isHarness(interaction))
       throw new InvalidAnswer('this approval cannot stop the turn');
     const reason = answer.reason?.trim();
@@ -554,12 +500,6 @@ function decisionOf(answer: CloudInteractionAnswer): string {
   return answer.kind === 'answer' ? 'answered' : 'dismissed';
 }
 
-/**
- * Answers one interaction of the chat's own session. An id from any other
- * session is `not-found`; one that is no longer pending (answered elsewhere,
- * expired or cancelled) is `already-resolved`, which is also what a retry
- * after a lost response gets.
- */
 export async function respondToCloudChatInteraction(
   chat: ChatSession,
   interactionId: string,
@@ -598,7 +538,6 @@ export async function respondToCloudChatInteraction(
       error.code === INTERACTION_ALREADY_RESOLVED
     )
       return { kind: 'already-resolved' };
-    // Core refused the answer, e.g. a required question left empty (REG-3133).
     if (
       error instanceof CoreApiError &&
       error.status === 400 &&
@@ -618,7 +557,6 @@ export async function respondToCloudChatInteraction(
     }
     throw error;
   }
-  // Audit identifiers and the decision only: answers and tool input can hold secrets.
   logger.info('cloud chat interaction answered', {
     userId,
     chatId: chat.chatId,

@@ -16,11 +16,6 @@ import {
   toDisposable,
 } from './disposable';
 
-/**
- * An event with zero or one parameters that can be subscribed to. The event is
- * a function itself: calling it subscribes the given listener and returns an
- * {@link IDisposable} that unsubscribes it.
- */
 export type Event<T> = (
   listener: (e: T) => unknown,
   thisArgs?: unknown,
@@ -32,27 +27,6 @@ interface ListenerEntry<T> {
   readonly thisArgs: unknown;
 }
 
-/**
- * The Emitter can be used to expose an {@link Event} to the public to fire it
- * from the insides. Sample:
- *
- * ```ts
- * class Document {
- *   private readonly _onDidChange = new Emitter<(value: string) => unknown>();
- *   public onDidChange = this._onDidChange.event;
- *
- *   // getter-style
- *   // get onDidChange(): Event<(value: string) => unknown> {
- *   //   return this._onDidChange.event;
- *   // }
- *
- *   private _doIt() {
- *     // ...
- *     this._onDidChange.fire(value);
- *   }
- * }
- * ```
- */
 export class Emitter<T> {
   private listeners: ListenerEntry<T>[] = [];
   private disposed = false;
@@ -91,9 +65,6 @@ export class Emitter<T> {
     return this._event;
   }
 
-  /**
-   * To be kept private to fire an event to subscribers.
-   */
   fire(event: T): void {
     for (const entry of [...this.listeners]) {
       entry.fn.call(entry.thisArgs, event);
@@ -167,53 +138,24 @@ function eventSplit<T, U>(
 }
 
 interface EventUtils {
-  /**
-   * An event which never fires.
-   */
   readonly None: Event<never>;
 
-  /**
-   * Maps an event of one type into an event of another type using a mapping
-   * function.
-   */
   readonly map: <I, O>(event: Event<I>, map: (i: I) => O) => Event<O>;
 
-  /**
-   * Given a collection of events, returns a single event which emits whenever
-   * any of the provided events emit.
-   */
   readonly any: <T>(...events: Event<T>[]) => Event<T>;
 
-  /**
-   * Wraps an event in another event that ignores the emitted value.
-   */
   readonly signal: <T>(event: Event<T>) => Event<void>;
 
-  /**
-   * Filters an event using a given filter function.
-   */
   readonly filter: typeof eventFilter;
 
-  /**
-   * Wraps an event in another event that only fires when the emitted value
-   * changed (per the given equality function).
-   */
   readonly latch: <T>(
     event: Event<T>,
     equals?: (a: T, b: T) => boolean,
   ) => Event<T>;
 
-  /**
-   * Splits an event whose parameter is a union type into two separate events
-   * for each type in the union.
-   */
   readonly split: typeof eventSplit;
 }
 
-/**
- * Helper functions over {@link Event} values, mirroring the subset of the
- * upstream `Event` namespace used by the panels primitives.
- */
 export const Event: EventUtils = {
   None: () => Disposable.None,
   map: eventMap,
@@ -224,15 +166,6 @@ export const Event: EventUtils = {
   split: eventSplit,
 };
 
-/**
- * A Relay is an event forwarder which functions as a replugabble event pipe.
- * Once created, you can connect an input event to it and it will simply
- * forward events from that input event through its own `event` property. The
- * `input` can be changed at any point in time.
- *
- * Deviation from upstream: the relay subscribes to its input eagerly rather
- * than only while it has listeners.
- */
 export class Relay<T> implements IDisposable {
   private inputEventListener: IDisposable = Disposable.None;
   private readonly emitter = new Emitter<T>();

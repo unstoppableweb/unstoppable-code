@@ -6,18 +6,8 @@ export interface AttachmentItemRowContentProps {
   readonly filename: string;
   readonly icon: ReactNode;
   readonly metadata?: ReactNode;
-  /**
-   * The row's controls. Session replay records attributes, so a control names
-   * the file through `aria-describedby` on the id passed here, never by
-   * putting the filename in its label.
-   */
   readonly actions?: ReactNode | ((nameId: string) => ReactNode);
   readonly contentTestId?: string;
-  /**
-   * Opens the file: the whole row becomes one button. Its label
-   * is generic (`openLabel`) and it names the file through the row's blocked
-   * name, as the actions do.
-   */
   readonly onOpen?: () => void;
   readonly openLabel?: string;
 }
@@ -27,13 +17,11 @@ export interface AttachmentItemRowProps extends AttachmentItemRowContentProps {
   readonly testId: string;
   readonly attachmentId?: string;
   readonly state?: 'ready';
-  /** Keep the actions up: the delete confirmation that replaced them. */
   readonly actionsPinned?: boolean;
   readonly onMouseEnter?: MouseEventHandler<HTMLElement>;
   readonly onMouseLeave?: MouseEventHandler<HTMLElement>;
 }
 
-/** One attachment on both hosts: the whole row opens it; actions stay the host's. */
 export function AttachmentItemRow({
   as: Root = 'div',
   testId,
@@ -64,10 +52,7 @@ export function AttachmentItemRow({
   const name = (
     <span
       id={nameId}
-      // `relative` keeps it above the row's press area, so hovering a cut
-      // name still shows all of it.
       className={`${REPLAY_BLOCK_CLASS} relative text-xs font-medium`}
-      // Safe in replay: the block class drops the element's attributes.
       title={filename}
     >
       {filename}

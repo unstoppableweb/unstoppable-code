@@ -1,20 +1,3 @@
-// ---------------------------------------------------------------------------
-// Cloud worktrees: typed errors (REG-3022).
-//
-// Browser-safe: no server imports. Services throw `CloudWorktreeError` for
-// expected worktree outcomes. Routes serialize it as the cloud envelope
-// `{ error: { code, message, details?, retryable? } }` through
-// `toCloudWorktreeErrorBody`; the client reads it back with
-// `readCloudWorktreeErrorBody`, which trusts only an allowlisted code and
-// allowlisted details. Messages are fixed copy: never a provider message, a
-// token, a path or file contents.
-//
-// `retryable` is attached only for known transient states: work that is still
-// running or a failed provisioning or recovery that a retry can resume. A
-// capacity refusal carries a `Retry-After` instead, and everything else needs
-// a different request or an action by the user.
-// ---------------------------------------------------------------------------
-
 import {
   CLOUD_WORKTREE_REQUEST_REJECTION_COPY,
   isCloudWorktreeErrorCode,
@@ -114,7 +97,6 @@ export const CLOUD_WORKTREE_ERROR_COPY: Readonly<
     "Saving worktree changes isn't available right now. Try again later.",
   'cloud-worktree-checkpoint-missing':
     'No saved changes were found for this worktree. Choose another way to recover it.',
-  // Not transient: the archive block offers the choices (discard or cancel).
   'cloud-worktree-archive-isolation-unavailable':
     "Couldn't safely pause this worktree to save its changes. Choose how to continue.",
   'cloud-worktree-checkpoint-lfs-unsupported':
@@ -178,7 +160,6 @@ export const CLOUD_WORKTREE_ERROR_RETRYABLE: Readonly<
   'cloud-worktree-moved': false,
 };
 
-/** `Retry-After` for work that is still running, matching the 202 polling cadence. */
 export const CLOUD_WORKTREE_PENDING_RETRY_AFTER_SECONDS = 2;
 
 const DEFAULT_RETRY_AFTER_SECONDS: Readonly<
@@ -194,17 +175,10 @@ const DEFAULT_RETRY_AFTER_SECONDS: Readonly<
 };
 
 export interface CloudWorktreeErrorOptions {
-  /** Sanitized through the allowlist; anything else is dropped. */
   readonly details?: CloudWorktreeErrorDetails;
-  /**
-   * Seconds for a `Retry-After` header; kept only as a positive integer. The
-   * in-progress codes default to two seconds, a capacity refusal has no
-   * default and takes the admission window's value.
-   */
   readonly retryAfterSeconds?: number;
 }
 
-/** An expected, typed outcome of a worktree operation. */
 export class CloudWorktreeError extends Error {
   readonly code: CloudWorktreeErrorCode;
   readonly status: CloudWorktreeErrorStatus;
@@ -232,22 +206,10 @@ export class CloudWorktreeError extends Error {
   }
 }
 
-/**
- * The one refusal of a worktree request that no longer fits the worktree: a
- * stale `lifecycleRevision` or archive attempt, a choice its block no longer
- * offers, or a job another actor cancelled or finished meanwhile. The client
- * reloads the worktree and asks again.
- */
 export function cloudWorktreeChanged(): CloudWorktreeError {
   return new CloudWorktreeError('cloud-worktree-changed');
 }
 
-/**
- * The Add repository barrier: an unfinished combine owns the worktree (or
- * names the project as its source or destination) until Core acknowledged
- * its finalize or confirmed its cancel. Retryable; names the combine so the
- * client can poll or cancel it.
- */
 export function cloudWorktreeCombining(
   operationId?: string | null,
 ): CloudWorktreeError {
@@ -257,12 +219,6 @@ export function cloudWorktreeCombining(
   );
 }
 
-/**
- * The worktree moved to another project between the unlocked read that
- * picked a caller's project lock and the worktree's row lock
- * (`lockCloudWorktree`). Retryable from a fresh read: its own retryable
- * `cloud-worktree-parent-moved` code.
- */
 export class CloudWorktreeParentMovedError extends CloudWorktreeError {
   constructor() {
     super('cloud-worktree-parent-moved');
@@ -285,10 +241,6 @@ export interface CloudWorktreeErrorBody {
   };
 }
 
-/**
- * The route response body for a worktree error. Route `details` are merged
- * over the error's own; the result is re-allowlisted.
- */
 export function toCloudWorktreeErrorBody(
   error: CloudWorktreeError,
   details?: CloudWorktreeErrorDetails,
@@ -312,15 +264,9 @@ export function toCloudWorktreeErrorBody(
 export interface CloudWorktreeErrorReading {
   readonly code: CloudWorktreeErrorCode;
   readonly details: CloudWorktreeErrorDetails | null;
-  /** From the fixed table, not from the body. */
   readonly retryable: boolean;
 }
 
-/**
- * The allowlisted code and details of an untrusted error body, or null. With
- * `status`, the code must also carry its contract status. Display the local
- * copy for the code (`CLOUD_WORKTREE_ERROR_COPY`), never the body's message.
- */
 export function readCloudWorktreeErrorBody(
   body: unknown,
   status?: number,

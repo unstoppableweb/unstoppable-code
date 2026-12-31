@@ -1,19 +1,3 @@
-// ---------------------------------------------------------------------------
-// Chat continuation after a worktree rebuild (REG-3022 C3). Server-only.
-// ---------------------------------------------------------------------------
-//
-// A rebuild's cutover swaps the worktree onto a new sandbox without touching
-// any chat (D6: Core cannot rebind a session, and a fork inherits the old
-// binding). Each chat creates its replacement session lazily, before its next
-// Core-addressing operation: a fresh session on the worktree's current
-// sandbox, keyed `worktree-recovery:<worktree>:r<revision>:<chat>` so every
-// concurrent request of the chat (a turn, a file, a terminal, a fork) shares
-// one Core session, under a `chat` execution claim on that key so the
-// worktree's fences wait for it. The swap records the old session in
-// `cloud_chat_core_sessions` and `continuedFromCoreSessionId`, as a continue
-// does; the old session is never deleted here and stays readable until its
-// retention purge. Runtime context does not carry over.
-
 import { getAgenticCoreConfig } from '@/lib/agentic-core/config';
 import {
   CORE_CONTRACT_VIOLATION,
@@ -66,28 +50,19 @@ import {
 
 const logger = loggerFor('cloud-worktree-chat-continuation');
 
-/** What a session request is about to do to the sandbox. */
 export type WorktreeChatSessionIntent = 'read' | 'mutate' | 'wake';
 
 export type CurrentWorktreeChatSession =
   | {
-      /** The chat's session addresses the worktree's current sandbox (or Cowork). */
       readonly kind: 'current';
       readonly chat: OwnedChat;
     }
   | {
-      /**
-       * No session addresses the current sandbox yet and this intent may not
-       * create one: the sandbox is asleep (a replacement session's immediate
-       * attach would wake it), or, for a read, the worktree cannot execute.
-       * Nothing reaches the retired sandbox meanwhile.
-       */
       readonly kind: 'binding-pending';
       readonly chat: OwnedChat;
       readonly reason: 'sandbox-asleep' | CloudWorktreeErrorCode;
     };
 
-/** A worktree chat whose session is bound to a sandbox the worktree retired. */
 function chatSessionIsStale(chat: OwnedChat): boolean {
   const worktree = chat.worktree ?? null;
   return (
@@ -97,13 +72,6 @@ function chatSessionIsStale(chat: OwnedChat): boolean {
   );
 }
 
-/**
- * The gates a waking continuation passes before its session start (R61). The
- * replacement session's attach wakes the sandbox, which is the turn's paid
- * boundary, so the chat owner's work owner and spend gate refuse it before
- * any Core call, as they refuse the turn itself (`postTurnToCore`). The
- * owner pays for a shared chat's turn, so the owner is checked whoever asks.
- */
 async function assertWakingContinuationAllowed(chat: OwnedChat): Promise<void> {
   const ownerOrganization = chat.workspaceOwnerOrganization ?? null;
   await assertCloudWorkOwner(chat.userId, ownerOrganization);
@@ -114,41 +82,11 @@ async function assertWakingContinuationAllowed(chat: OwnedChat): Promise<void> {
   });
 }
 
-/**
- * The chat a session request of `intent` addresses, its session rehomed onto
- * the worktree's current sandbox first when a rebuild retired the sandbox it
- * was bound to. Serialized per chat: concurrent requests derive one Core key
- * and ride one execution claim, so they create one continuation.
- *
- * - A Cowork chat is unchanged. A current worktree binding is checked for
- *   Core's sticky loss before a paid wake, without rehoming its session.
- * - The worktree cannot execute (recovering, archived, …): a read is
- *   `binding-pending`; a mutation or wake is refused with the typed code.
- * - `read` and `mutate` never wake: with the current sandbox asleep they are
- *   `binding-pending`. `wake` (a turn, an explicit wake) creates the session,
- *   once the chat owner's work owner and spend gate pass: a refusal
- *   (`WorkOwnerRefusedError`, `CloudBillingError`) starts nothing.
- * - Every intent reads the sandbox without waking it before the rehome (a
- *   `wake` after its gates, FF-1): one Core reports lost is never woken by a
- *   session start (a read is `binding-pending`, anything else is refused with
- *   `cloud-worktree-recovery-needed`; the next verification records the
- *   marker, which needs the job lease this request does not hold).
- * - The sandbox state cannot be read: Core's error, never `binding-pending`
- *   and never a blind wake.
- *
- * Null when the chat is not the caller's (or gone). Transcript reads do not
- * come through here: they read the stored session chain.
- */
 export async function ensureCurrentWorktreeChatSession(
   chatId: string,
   intent: WorktreeChatSessionIntent,
   context: {
     readonly userId: number;
-    /**
-     * Refuses the request (by throwing) from the chat as read, before any
-     * rehome or Core call: what a request asks for that no rehome changes,
-     * such as its explicit sandbox key's binding kind.
-     */
     readonly precheck?: (chat: OwnedChat) => void;
   },
 ): Promise<CurrentWorktreeChatSession | null> {
@@ -215,13 +153,6 @@ export async function ensureCurrentWorktreeChatSession(
     : { kind: 'current', chat: current };
 }
 
-/**
- * `getOwnedChat` for a request that addresses Core with `intent`: the chat
- * with its session on the worktree's current sandbox (rehomed first if a
- * rebuild retired its sandbox), or null when it is not the caller's. A
- * binding that this intent may not create is the typed refusal: the reason's
- * code, or `cloud-worktree-wake-required` for a sleeping sandbox.
- */
 export async function getOwnedChatForExecution(
   userId: number,
   chatId: string,
@@ -240,13 +171,6 @@ export async function getOwnedChatForExecution(
   );
 }
 
-/**
- * The chat a turn posts to (REG-3022 C3): unchanged unless a rebuild retired
- * the sandbox its session is bound to, in which case its replacement session
- * is created first (a turn wakes the sandbox, so it may). Read by the chat's
- * owner identity, whoever is prompting a shared chat. Null when the chat is
- * gone; the typed worktree refusal when the worktree cannot execute.
- */
 export async function currentChatForTurn(
   chat: OwnedChat,
 ): Promise<OwnedChat | null> {
@@ -254,24 +178,11 @@ export async function currentChatForTurn(
   return getOwnedChatForExecution(chat.userId, chat.chatId, 'wake');
 }
 
-/** The session a chat moved from and to, as a turn's answer declares it. */
 export interface TurnSessionRebound {
   readonly fromSessionId: string;
   readonly toSessionId: string;
 }
 
-/**
- * Whether a turn's answer tells the page that the chat moved to a
- * replacement session (REG-3022 C3), and from which session.
- *
- * - The page named the session it is bound to (`boundSessionId`): a rebind
- *   whenever that differs from the chat's current session and is one of the
- *   chat's earlier sessions on the chain the server builds from the chat's
- *   own rows, whichever request rehomed it (this turn, a file read, a
- *   terminal, another tab). An id that is not on the chain is ignored.
- * - Otherwise (no id, or an ignored one): a rebind only when this request's
- *   own continuation moved the chat (`asRead` → `current`).
- */
 export async function turnSessionRebound(
   asRead: OwnedChat,
   current: OwnedChat,
@@ -290,15 +201,6 @@ export async function turnSessionRebound(
     : { fromSessionId: asRead.coreAgentSessionId, toSessionId };
 }
 
-/**
- * Before a fork or continue: when a rebuild retired the sandbox the source
- * chat's session is bound to, the session is rehomed onto the worktree's
- * current sandbox and the row is read again. A fork or continue does not
- * wake: on a sleeping sandbox it is refused with
- * `cloud-worktree-wake-required` and starts nothing, and the user's explicit
- * wake (or the next turn) creates the session first. A current or Cowork
- * chat is returned as read, with no further read.
- */
 export async function continueStaleWorktreeChat(
   userId: number,
   chatExternalId: string,
@@ -320,7 +222,6 @@ export async function continueStaleWorktreeChat(
   return getOwnedChatRow(userId, chatExternalId);
 }
 
-/** The chat columns a continuation reads, re-read outside the projection. */
 const CONTINUATION_CHAT_SELECT = {
   id: true,
   externalId: true,
@@ -343,12 +244,6 @@ type ContinuationChat = Prisma.CloudChatGetPayload<{
   select: typeof CONTINUATION_CHAT_SELECT;
 }>;
 
-/**
- * What the replacement session starts with (`startCoreSession`, attached to
- * the worktree's sandbox): the chat as it is configured, its model, thinking,
- * fast mode and protocol, its active capability bundle (and the instructions
- * it carries), billed like every chat session, under the continuation key.
- */
 async function replacementSessionStart(
   userId: number,
   chat: ContinuationChat,
@@ -387,7 +282,6 @@ async function replacementSessionStart(
   };
 }
 
-/** Only a confirmed missing key permits a start with the current settings. */
 async function acceptedContinuationSession(
   accountId: string,
   key: string,
@@ -415,16 +309,6 @@ async function acceptedContinuationSession(
   return receipt.id;
 }
 
-/**
- * Creates (or adopts, by its key) the chat's replacement session on the
- * worktree's current sandbox and swaps the chat onto it. Under a `chat`
- * execution claim keyed by the continuation key, so concurrent requests ride
- * one claim and Core answers one session for the key. The swap runs under
- * the project, worktree and chat order, re-checks that the worktree still
- * executes on that sandbox, and is a compare-and-set on the old session: a
- * concurrent request that won it already is the answer. A session that can
- * no longer be swapped in stays on the chat's history for its purge.
- */
 async function rehomeWorktreeChatSession(
   userId: number,
   owned: OwnedChat,
@@ -467,11 +351,8 @@ async function rehomeWorktreeChatSession(
     ) {
       throw new CloudNotFoundError('chat not found');
     }
-    // A concurrent request of this chat swapped it already.
     if (chat.boundCoreSandboxId === sandboxId) return;
     const workspace = await getOwnedWorkspace(userId, owned.workspaceId);
-    // The replacement session runs only on a worktree that can execute (the
-    // census pins this guard before the start).
     assertCloudExecutionTarget({ workspace, worktree });
     const token = await beginCloudProvisioning(
       chat.workspaceId,
@@ -479,9 +360,6 @@ async function rehomeWorktreeChatSession(
       chat.id,
       key,
     );
-    // A lost response may already have accepted the original settings. Do not
-    // build or replay a mutable request until Core proves the key is absent.
-    // Failed lookups and tombstones keep the provisioning claim for cleanup.
     let sessionId = await acceptedContinuationSession(owned.accountId, key);
     if (sessionId === null) {
       let dispatched = false;
@@ -507,17 +385,10 @@ async function rehomeWorktreeChatSession(
         );
         sessionId = session.agentSessionId;
       } catch (error) {
-        // A definite refusal created nothing, so release its claim.
         if (!dispatched || definitivelyRejectedProvisioning(error)) {
           await releaseUnmintedProvisioning(chat.workspaceId, token);
           throw error;
         }
-        // Another start can win between our absence read and dispatch. Core
-        // can answer the loser with a key conflict or, when both inserts race
-        // on the key, a 500. Either way, adopt the session the key holds.
-        // Otherwise keep the claim: the next request resolves the same key
-        // before replay. A failed re-read reports the start's own failure,
-        // except a deleted session, which needs a rebuild.
         sessionId = await acceptedContinuationSession(
           owned.accountId,
           key,
@@ -549,8 +420,6 @@ async function swapWorktreeChatSession(
     readonly token: string;
   },
 ): Promise<void> {
-  // A session that never became the chat's: kept only for its purge, and
-  // never part of the chat's transcript (`ABANDONED` has no successor).
   const keepAsHistory = async (tx: Prisma.TransactionClient): Promise<void> => {
     await tx.cloudChatCoreSession.upsert({
       where: {
@@ -607,9 +476,6 @@ async function swapWorktreeChatSession(
       current.coreAgentSessionId === input.sessionId ||
       current.boundCoreSandboxId === input.sandboxId
     ) {
-      // Swapped already: by a concurrent request of this chat (the same
-      // session), or onto the current sandbox some other way (this session
-      // then stays on the chat's history for its purge).
       if (current.coreAgentSessionId !== input.sessionId) {
         await keepAsHistory(tx);
       }
@@ -621,8 +487,6 @@ async function swapWorktreeChatSession(
       );
       return 'swapped' as const;
     }
-    // A compare-and-set on the session this request continued from: a chat
-    // that moved on meanwhile is never overwritten.
     const changed = await tx.cloudChat.updateMany({
       where: {
         id: chat.id,
@@ -642,9 +506,6 @@ async function swapWorktreeChatSession(
       await tx.cloudChatCoreSession.deleteMany({
         where: { chatId: chat.id, coreAgentSessionId: input.sessionId },
       });
-      // The old session stays readable and billable until its purge. The
-      // replacement starts fresh, so the link says the old session's history
-      // is read from it (`RECOVERY_REBIND`), in this same transaction.
       const link = {
         successorKind: 'RECOVERY_REBIND',
         successorCoreAgentSessionId: input.sessionId,

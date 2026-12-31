@@ -17,10 +17,6 @@ import {
   type TranscriptArchiveReadCache,
 } from '@/lib/telemetry/transcript-body-store';
 
-/**
- * The columns a transcript turn needs for decrypt, parse and projection. The
- * owner columns stay in the select because the legacy AAD fallback reads them.
- */
 export interface ProjectableTranscriptTurn extends StoredTranscriptBodyRow {
   keyVersion: string | null;
   provider: string;
@@ -47,21 +43,14 @@ interface ProjectionLogger {
 export interface ProjectTranscriptTurnsOptions<
   T extends ProjectableTranscriptTurn,
 > {
-  /** The chat ID projected messages carry: fixed, or derived per turn. */
   chatId: string | ((turn: T) => string);
   env?: TelemetryEnv;
   archiveCache?: TranscriptArchiveReadCache;
-  /** Each caller keeps its own log messages. */
   log: {
     logger: ProjectionLogger;
     decryptFailed: string;
     projectFailed: string;
   };
-  /**
-   * `throw` (default): a turn missing from its archive rejects the batch, and
-   * a decrypt failure yields empty text. `report`: both settle per turn as
-   * `unavailable`. A storage error after retries rejects in both modes.
-   */
   onUnavailable?: 'throw' | 'report';
 }
 
@@ -105,8 +94,6 @@ function projectMessages<T extends ProjectableTranscriptTurn>(
   if (text.length === 0) return [];
   const messages: RemoteControlChatMessage[] = [];
   try {
-    // Nothing settles a background child here after its parent terminal,
-    // so a finished turn closes what it left open.
     const parsed = parseAgentTranscriptLines(
       text.split('\n'),
       preferredProvider(turn.provider),
@@ -119,11 +106,8 @@ function projectMessages<T extends ProjectableTranscriptTurn>(
             scope: 'worktree',
             relatedMessages: parsed.messages,
             chatId,
-            // Parser message ids restart per turn (`transcript-N`); prefix
-            // with the turn's unique externalId so ids stay unique.
             message: { ...message, id: `${turn.externalId}:${message.id}` },
           },
-          // Parsed telemetry rows have no stored row to read full output from.
           {
             outputLocators: false,
             extractAgentArtifacts: extractCanonicalAgentArtifacts,
@@ -138,10 +122,6 @@ function projectMessages<T extends ProjectableTranscriptTurn>(
   return messages;
 }
 
-/**
- * Load, decrypt, parse and project transcript turns in order. Callers filter
- * `helper:` turns before calling; this function doesn't know about them.
- */
 export async function projectTranscriptTurns<
   T extends ProjectableTranscriptTurn,
 >(

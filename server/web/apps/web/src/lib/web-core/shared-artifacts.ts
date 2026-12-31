@@ -1,8 +1,12 @@
 import 'server-only';
+import { after } from 'next/server';
 import { z } from 'zod';
 import {
+  CORE_LIVE_ARTIFACT_INSTRUCTIONS as L,
   CORE_SHARED_ARTIFACT_INSTRUCTIONS as I,
   CORE_SHARED_ARTIFACT_QUERIES as Q,
+  LIVE_ARTIFACT_ERROR_CODE_KINDS,
+  LIVE_ARTIFACT_ERROR_CODES,
   SHARED_ARTIFACT_ERROR_CODE_KINDS,
   SHARED_ARTIFACT_ERROR_CODES,
 } from '@canopy/protocol/canopy-core';
@@ -12,12 +16,40 @@ import {
   loadSharedArtifactViewer,
   type SharedArtifactViewer,
 } from '@/lib/shared-resources/shared-artifact-auth';
-import { sharedArtifactReportUserLimiter } from '@/lib/shared-artifacts/rate-limit';
+import {
+  liveArtifactViewerCodeArtifactLimiter,
+  liveArtifactViewerCodeUserLimiter,
+  sharedArtifactReportUserLimiter,
+} from '@/lib/shared-artifacts/rate-limit';
+import {
+  isLiveArtifactsEnabledFor,
+  isLiveArtifactsEnabledForUserId,
+} from '@/lib/feature-flags/live-artifacts';
+import { isSharedArtifactRenameEnabledFor } from '@/lib/feature-flags/shared-artifact-rename';
+import {
+  authorizeLiveArtifactViewerCode,
+  countLiveArtifactView,
+  createLiveArtifact,
+  issueLiveArtifactConnectorToken,
+  mintLiveArtifactViewerCode,
+  repointLiveArtifact,
+} from '@/lib/shared-artifacts/live';
+import {
+  liveArtifactServingConfig,
+  type LiveArtifactServingConfig,
+} from '@/lib/shared-artifacts/live-config';
+import { revokeLiveArtifactsOnGateway } from '@/lib/shared-artifacts/live-gateway';
 import {
   getSharedArtifact,
   listSharedArtifacts,
   readSharedArtifactDto,
+  type SharedArtifactReadOptions,
 } from '@/lib/shared-artifacts/reads';
+import {
+  addSharedArtifactPeople,
+  listSharedArtifactPeople,
+  removeSharedArtifactPerson,
+} from '@/lib/shared-artifacts/people';
 import {
   SharedArtifactError,
   type SharedArtifactActor,
@@ -32,6 +64,7 @@ import {
   reportSharedArtifact,
   republishSharedArtifact,
   revokeSharedArtifactGrant,
+  renameSharedArtifact,
   setSharedArtifactPublic,
   stageSharedArtifact,
   stageSharedArtifactPoster,
@@ -48,14 +81,6 @@ import {
   WEB_CORE_KEYED_META,
   WebCoreError,
 } from './operations';
-
-/**
- * `core.sharedArtifact.*` (CAN-8016, docs/shared-artifacts.md), thin over
- * the shared artifact service. Active, signed-in browser and desktop-key
- * sessions only; `stage`, `commit`, `republish` and `grant.*`
- * need a desktop key (D4). Every call reloads the caller's memberships and
- * reauthorizes; no access is `not_found`.
- */
 
 const C = SHARED_ARTIFACT_ERROR_CODES;
 
@@ -76,7 +101,6 @@ function unavailable(): WebCoreError {
   return refuse('capability_unavailable', 'Shared artifacts are unavailable.');
 }
 
-/** The acting caller, loaded fresh; the availability gate is rechecked here. */
 async function actorFor(
   session: WebCoreSession,
   writer: boolean,
@@ -99,7 +123,10 @@ function isSerializationFailure(error: unknown): boolean {
   return meta.includes('40001') || meta.includes('40P01');
 }
 
-function mapError(error: unknown, keyed: boolean): unknown {
+export function mapSharedArtifactError(
+  error: unknown,
+  keyed: boolean,
+): unknown {
   if (error instanceof WebCoreError) return error;
   const retry = keyed
     ? ({ kind: 'same_idempotency_key' } as const)
@@ -119,9 +146,21 @@ function mapError(error: unknown, keyed: boolean): unknown {
           retry,
           cause: error,
         });
+      case 'unavailable':
+        return refuse('unavailable', failure.message, {
+          code: C.storageUnavailable,
+          retry,
+          cause: error,
+        });
       case 'code': {
         const code = C[failure.code];
         return refuse(SHARED_ARTIFACT_ERROR_CODE_KINDS[code], error.message, {
+          code,
+        });
+      }
+      case 'live': {
+        const code = LIVE_ARTIFACT_ERROR_CODES[failure.code];
+        return refuse(LIVE_ARTIFACT_ERROR_CODE_KINDS[code], error.message, {
           code,
         });
       }
@@ -148,26 +187,78 @@ async function guarded<T>(keyed: boolean, run: () => Promise<T>): Promise<T> {
   try {
     return await run();
   } catch (error) {
-    throw mapError(error, keyed);
+    throw mapSharedArtifactError(error, keyed);
   }
 }
 
-/**
- * An artifact write stores only the artifact id as its keyed outcome and
- * rebuilds the DTO for the caller on every answer, a replay included, so a
- * caller who has since lost access gets `not_found`, not a stale DTO.
- */
 const ARTIFACT_REF = z.strictObject({ artifactId: z.uuid() });
 
+function readOptions(
+  session: WebCoreSession,
+  includeLive: boolean | undefined,
+) {
+  return {
+    includeLive: includeLive === true,
+    desktop: session.auth.kind === 'desktop-key',
+  };
+}
+
 async function answerArtifact(
+  session: WebCoreSession,
   actor: SharedArtifactActor,
   ref: ArtifactRef,
+  includeLive?: boolean,
+  options: Pick<SharedArtifactReadOptions, 'keepInvitePending'> = {},
 ): Promise<{ artifact: Awaited<ReturnType<typeof readSharedArtifactDto>> }> {
   return {
     artifact: await guarded(true, () =>
-      readSharedArtifactDto(actor.viewer, ref.artifactId),
+      readSharedArtifactDto(actor.viewer, ref.artifactId, {
+        ...readOptions(session, includeLive),
+        ...options,
+      }),
     ),
   };
+}
+
+async function answerStaticArtifact(
+  session: WebCoreSession,
+  actor: SharedArtifactActor,
+  ref: ArtifactRef,
+) {
+  const { artifact } = await answerArtifact(session, actor, ref);
+  if (artifact.kind === 'live') throw unavailable();
+  return { artifact };
+}
+
+async function liveServingFor(
+  session: WebCoreSession,
+): Promise<LiveArtifactServingConfig> {
+  const config = liveArtifactServingConfig();
+  if (config === null || !(await isLiveArtifactsEnabledFor(session.user)))
+    throw liveDisabled();
+  return config;
+}
+
+function liveDisabled(): WebCoreError {
+  return refuse('failed_precondition', 'Live artifacts are unavailable.', {
+    code: LIVE_ARTIFACT_ERROR_CODES.disabled,
+  });
+}
+
+function revokeAfterCommit(
+  revoked: { artifactId: string | null },
+  reason: 'unshared' | 'takenDown',
+): void {
+  const artifactId = revoked.artifactId;
+  if (artifactId === null) return;
+  const revokedAt = new Date();
+  const task = () =>
+    revokeLiveArtifactsOnGateway([artifactId], reason, revokedAt);
+  try {
+    after(task);
+  } catch {
+    void task();
+  }
 }
 
 type Keyed = { readonly _meta: { readonly idempotencyKey: string } };
@@ -198,11 +289,27 @@ const COMMIT = I['core.sharedArtifact.commit'];
 const REPUBLISH = I['core.sharedArtifact.republish'];
 const UPDATE_AUDIENCE = I['core.sharedArtifact.updateAudience'];
 const SET_PUBLIC = I['core.sharedArtifact.setPublic'];
+const RENAME = I['core.sharedArtifact.rename'];
 const UNSHARE = I['core.sharedArtifact.unshare'];
 const REPORT = I['core.sharedArtifact.report'];
 const TAKEDOWN = I['core.sharedArtifact.takedown'];
 const GRANT_CREATE = I['core.sharedArtifact.grant.create'];
 const GRANT_REVOKE = I['core.sharedArtifact.grant.revoke'];
+const LIVE_CREATE = L['core.sharedArtifact.live.create'];
+const LIVE_REPOINT = L['core.sharedArtifact.live.repoint'];
+const LIVE_CONNECTOR_TOKEN = L['core.sharedArtifact.live.connectorToken'];
+const LIVE_VIEWER_CODE = L['core.sharedArtifact.live.viewerCode'];
+const VIEWER_LIST = Q['core.sharedArtifact.viewer.list'];
+const VIEWER_ADD = I['core.sharedArtifact.viewer.add'];
+const VIEWER_REMOVE = I['core.sharedArtifact.viewer.remove'];
+
+const LIVE_CREATE_REF = z.strictObject({
+  artifactId: z.uuid(),
+  created: z.boolean(),
+});
+
+const availableBrowserReader = (session: WebCoreSession) =>
+  session.auth.kind === 'browser' && availableReader(session);
 
 export const WEB_CORE_SHARED_ARTIFACT_OPERATIONS = {
   'core.sharedArtifact.get': defineWebCoreOperation(
@@ -211,7 +318,11 @@ export const WEB_CORE_SHARED_ARTIFACT_OPERATIONS = {
     async ({ session, params }) => {
       const actor = await actorFor(session, false);
       return guarded(false, () =>
-        getSharedArtifact(actor.viewer, params.artifactId),
+        getSharedArtifact(
+          actor.viewer,
+          params.artifactId,
+          readOptions(session, params.includeLive),
+        ),
       );
     },
     availableReader,
@@ -221,7 +332,11 @@ export const WEB_CORE_SHARED_ARTIFACT_OPERATIONS = {
     LIST,
     async ({ session, params }) => {
       const actor = await actorFor(session, false);
-      return guarded(false, () => listSharedArtifacts(actor.viewer, params));
+      return guarded(false, () =>
+        listSharedArtifacts(actor.viewer, params, {
+          desktop: session.auth.kind === 'desktop-key',
+        }),
+      );
     },
     availableReader,
   ),
@@ -263,9 +378,6 @@ export const WEB_CORE_SHARED_ARTIFACT_OPERATIONS = {
     { ...COMMIT, params: COMMIT.params.extend(WEB_CORE_KEYED_META) },
     async ({ session, params }) => {
       const actor = await actorFor(session, true);
-      // A holder, not a `let`: the notice is set inside the callback. It is
-      // reset on every run, so a retried transaction never keeps a notice
-      // from a failed attempt, and a replay never runs the callback at all.
       const shared: { notice: SharedArtifactShareNotice | null } = {
         notice: null,
       };
@@ -283,10 +395,8 @@ export const WEB_CORE_SHARED_ARTIFACT_OPERATIONS = {
           });
         },
       );
-      // After the commit, before the DTO rebuild, so a `not_found` on the
-      // answer cannot swallow the email.
       if (shared.notice !== null) notifySharedArtifactShared(shared.notice);
-      return answerArtifact(actor, ref);
+      return answerStaticArtifact(session, actor, ref);
     },
     availableWriter,
   ),
@@ -302,7 +412,7 @@ export const WEB_CORE_SHARED_ARTIFACT_OPERATIONS = {
         params,
         (tx) => republishSharedArtifact(tx, actor, params),
       );
-      return answerArtifact(actor, ref);
+      return answerStaticArtifact(session, actor, ref);
     },
     availableWriter,
   ),
@@ -314,9 +424,6 @@ export const WEB_CORE_SHARED_ARTIFACT_OPERATIONS = {
     },
     async ({ session, params }) => {
       const actor = await actorFor(session, false);
-      // A holder, not a `let`: the notice is set inside the callback. It is
-      // reset on every run, so a retried transaction never keeps a notice
-      // from a failed attempt, and a replay never runs the callback at all.
       const shared: { notice: SharedArtifactShareNotice | null } = {
         notice: null,
       };
@@ -334,10 +441,8 @@ export const WEB_CORE_SHARED_ARTIFACT_OPERATIONS = {
           });
         },
       );
-      // After the commit, before the DTO rebuild, so a `not_found` on the
-      // answer cannot swallow the email.
       if (shared.notice !== null) notifySharedArtifactShared(shared.notice);
-      return answerArtifact(actor, ref);
+      return answerArtifact(session, actor, ref, params.includeLive);
     },
     availableReader,
   ),
@@ -353,7 +458,30 @@ export const WEB_CORE_SHARED_ARTIFACT_OPERATIONS = {
         params,
         (tx) => setSharedArtifactPublic(tx, actor, params),
       );
-      return answerArtifact(actor, ref);
+      return answerArtifact(session, actor, ref, params.includeLive);
+    },
+    availableReader,
+  ),
+  'core.sharedArtifact.rename': defineWebCoreOperation(
+    'core.sharedArtifact.rename',
+    { ...RENAME, params: RENAME.params.extend(WEB_CORE_KEYED_META) },
+    async ({ session, params }) => {
+      const actor = await actorFor(session, false);
+      if (!(await isSharedArtifactRenameEnabledFor(session.user)))
+        throw refuse(
+          'capability_unavailable',
+          'Renaming artifacts is unavailable.',
+        );
+      const ref = await keyed(
+        session,
+        'core.sharedArtifact.rename',
+        ARTIFACT_REF,
+        params,
+        (tx) => renameSharedArtifact(tx, actor, params),
+      );
+      return answerArtifact(session, actor, ref, true, {
+        keepInvitePending: true,
+      });
     },
     availableReader,
   ),
@@ -362,13 +490,23 @@ export const WEB_CORE_SHARED_ARTIFACT_OPERATIONS = {
     { ...UNSHARE, params: UNSHARE.params.extend(WEB_CORE_KEYED_META) },
     async ({ session, params }) => {
       const actor = await actorFor(session, false);
-      return keyed(
+      const revoked: { artifactId: string | null } = { artifactId: null };
+      const result = await keyed(
         session,
         'core.sharedArtifact.unshare',
         UNSHARE.result,
         params,
-        (tx) => unshareSharedArtifact(tx, actor, params),
+        (tx) => {
+          revoked.artifactId = null;
+          return unshareSharedArtifact(tx, actor, params, {
+            onLiveRevoked: (artifactId) => {
+              revoked.artifactId = artifactId;
+            },
+          });
+        },
       );
+      revokeAfterCommit(revoked, 'unshared');
+      return result;
     },
     availableReader,
   ),
@@ -383,8 +521,6 @@ export const WEB_CORE_SHARED_ARTIFACT_OPERATIONS = {
         REPORT.result,
         params,
         async (tx) => {
-          // Inside the keyed run, so a replay returns its stored outcome
-          // without spending the limit.
           if (
             !sharedArtifactReportUserLimiter.consume(
               `user:${actor.viewer.userId}`,
@@ -406,21 +542,28 @@ export const WEB_CORE_SHARED_ARTIFACT_OPERATIONS = {
     },
     availableReader,
   ),
-  // The moderate grant protects nothing alone (P1): the service authorizes
-  // every call against the platform role and the governing organization.
   'core.sharedArtifact.takedown': defineWebCoreOperation(
     'core.sharedArtifact.takedown',
     { ...TAKEDOWN, params: TAKEDOWN.params.extend(WEB_CORE_KEYED_META) },
     async ({ session, params }) => {
       const actor = await actorFor(session, false);
+      const revoked: { artifactId: string | null } = { artifactId: null };
       const ref = await keyed(
         session,
         'core.sharedArtifact.takedown',
         ARTIFACT_REF,
         params,
-        (tx) => takedownSharedArtifact(tx, actor, params),
+        (tx) => {
+          revoked.artifactId = null;
+          return takedownSharedArtifact(tx, actor, params, {
+            onLiveRevoked: (artifactId) => {
+              revoked.artifactId = artifactId;
+            },
+          });
+        },
       );
-      return answerArtifact(actor, ref);
+      revokeAfterCommit(revoked, 'takenDown');
+      return answerArtifact(session, actor, ref, params.includeLive);
     },
     availableReader,
   ),
@@ -463,5 +606,148 @@ export const WEB_CORE_SHARED_ARTIFACT_OPERATIONS = {
       );
     },
     availableWriter,
+  ),
+  'core.sharedArtifact.live.create': defineWebCoreOperation(
+    'core.sharedArtifact.live.create',
+    { ...LIVE_CREATE, params: LIVE_CREATE.params.extend(WEB_CORE_KEYED_META) },
+    async ({ session, params }) => {
+      const actor = await actorFor(session, true);
+      await guarded(true, () => liveServingFor(session));
+      const shared: { notice: SharedArtifactShareNotice | null } = {
+        notice: null,
+      };
+      const ref = await keyed(
+        session,
+        'core.sharedArtifact.live.create',
+        LIVE_CREATE_REF,
+        params,
+        (tx) => {
+          shared.notice = null;
+          return createLiveArtifact(tx, actor, params, {
+            onShared: (notice) => {
+              shared.notice = notice;
+            },
+          });
+        },
+      );
+      if (shared.notice !== null) notifySharedArtifactShared(shared.notice);
+      const { artifact } = await answerArtifact(session, actor, ref, true);
+      if (artifact.kind !== 'live') throw unavailable();
+      return { artifact, created: ref.created };
+    },
+    availableWriter,
+  ),
+  'core.sharedArtifact.live.repoint': defineWebCoreOperation(
+    'core.sharedArtifact.live.repoint',
+    {
+      ...LIVE_REPOINT,
+      params: LIVE_REPOINT.params.extend(WEB_CORE_KEYED_META),
+    },
+    async ({ session, params }) => {
+      const actor = await actorFor(session, true);
+      await guarded(true, () => liveServingFor(session));
+      const ref = await keyed(
+        session,
+        'core.sharedArtifact.live.repoint',
+        ARTIFACT_REF,
+        params,
+        (tx) => repointLiveArtifact(tx, actor, params),
+      );
+      const { artifact } = await answerArtifact(session, actor, ref, true);
+      if (artifact.kind !== 'live') throw unavailable();
+      return { artifact };
+    },
+    availableWriter,
+  ),
+  'core.sharedArtifact.live.connectorToken': defineWebCoreOperation(
+    'core.sharedArtifact.live.connectorToken',
+    LIVE_CONNECTOR_TOKEN,
+    async ({ session, params }) => {
+      const actor = await actorFor(session, true);
+      return guarded(false, async () => {
+        const config = await liveServingFor(session);
+        return {
+          connector: await issueLiveArtifactConnectorToken(
+            actor.viewer,
+            params,
+            config,
+          ),
+        };
+      });
+    },
+    availableWriter,
+  ),
+  'core.sharedArtifact.live.viewerCode': defineWebCoreOperation(
+    'core.sharedArtifact.live.viewerCode',
+    LIVE_VIEWER_CODE,
+    async ({ session, params }) => {
+      if (!availableBrowserReader(session)) throw unavailable();
+      const actor = await actorFor(session, false);
+      return guarded(false, async () => {
+        if (
+          !liveArtifactViewerCodeUserLimiter.consume(
+            `user:${actor.viewer.userId}`,
+          ).ok
+        )
+          throw refuse(
+            'resource_exhausted',
+            'Too many requests. Try again later.',
+          );
+        const config = liveArtifactServingConfig();
+        if (config === null) throw liveDisabled();
+        const grant = await authorizeLiveArtifactViewerCode(
+          actor.viewer,
+          params.artifactId.toLowerCase(),
+        );
+        if (!(await isLiveArtifactsEnabledForUserId(grant.hostUserId)))
+          throw liveDisabled();
+        if (
+          !liveArtifactViewerCodeArtifactLimiter.consume(
+            `artifact:${grant.artifactId}`,
+          ).ok
+        )
+          throw refuse(
+            'resource_exhausted',
+            'Too many requests. Try again later.',
+          );
+        const result = await mintLiveArtifactViewerCode(
+          grant,
+          actor.viewer,
+          config,
+        );
+        countLiveArtifactView(grant, actor.viewer, null);
+        return result;
+      });
+    },
+    availableBrowserReader,
+  ),
+  'core.sharedArtifact.viewer.list': defineWebCoreOperation(
+    'core.sharedArtifact.viewer.list',
+    VIEWER_LIST,
+    async ({ session, params }) => {
+      const actor = await actorFor(session, false);
+      return guarded(false, () =>
+        listSharedArtifactPeople(actor.viewer, params.artifactId),
+      );
+    },
+    availableReader,
+  ),
+  'core.sharedArtifact.viewer.add': defineWebCoreOperation(
+    'core.sharedArtifact.viewer.add',
+    VIEWER_ADD,
+    async ({ session, params }) => {
+      const actor = await actorFor(session, false);
+      return guarded(false, () => addSharedArtifactPeople(actor, params));
+    },
+    availableReader,
+  ),
+  'core.sharedArtifact.viewer.remove': defineWebCoreOperation(
+    'core.sharedArtifact.viewer.remove',
+    VIEWER_REMOVE,
+    async ({ session, params }) => {
+      const actor = await actorFor(session, false);
+      return guarded(false, () => removeSharedArtifactPerson(actor, params));
+    },
+    availableReader,
   ),
 };

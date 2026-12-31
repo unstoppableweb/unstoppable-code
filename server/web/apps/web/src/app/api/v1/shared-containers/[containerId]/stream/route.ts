@@ -1,7 +1,3 @@
-/**
- * Whole-workspace sharing is retired (CAN-10121). Every method here answers
- * 410 `shared_container_retired`, with no auth and no database read.
- */
 import { v1Route } from '@/lib/observability/api-route';
 import { sharedContainerRetiredResponse } from '@/lib/shared-containers/retired';
 

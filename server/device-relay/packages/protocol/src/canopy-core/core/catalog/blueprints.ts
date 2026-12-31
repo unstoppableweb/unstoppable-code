@@ -17,15 +17,6 @@ import {
 import { inherentOperationErrorSchema } from '../shared';
 import { CATALOG_GRANTS } from './operations';
 
-// ---------------------------------------------------------------------------
-// Curated Cowork blueprint catalog (CAN-9199 S38).
-//
-// Public, credential-free cloud fetch + local cache served from core-daemon.
-// Keep tuple literals local (type-checked against the shared protocol types)
-// so loading `@canopy/protocol/canopy-core` never pulls CJS runtime requires
-// into ESM test loaders (CAN-6351).
-// ---------------------------------------------------------------------------
-
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const CONTENT_HASH_PATTERN = /^[0-9a-f]{64}$/;
@@ -142,7 +133,6 @@ export type CatalogBlueprintEntry = z.output<
   typeof CatalogBlueprintEntrySchema
 >;
 
-// Compile-time equivalence checks against the shared protocol types.
 type AssertAssignable<To, From extends To> = [To, From];
 type _CheckPluginRef = AssertAssignable<
   ShareablePluginRef,
@@ -178,11 +168,6 @@ export type _CatalogBlueprintSchemaAssertions = [
 ];
 
 export const CatalogBlueprintListParamsSchema = z.strictObject({
-  /**
-   * When true, return any valid cached snapshot (including a stale one) without
-   * triggering a cloud refresh. Used by curated blueprint seed verification so
-   * creation stays aligned with what the picker displayed.
-   */
   allowStaleCache: z.boolean().optional(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
@@ -193,23 +178,10 @@ export type CatalogBlueprintListParams = z.output<
 export const CatalogBlueprintRefreshParamsSchema = z.strictObject({
   _meta: CanopyRequestMetadataSchema.optional(),
 });
-export type CatalogBlueprintRefreshParams = z.output<
-  typeof CatalogBlueprintRefreshParamsSchema
->;
 
 export const CatalogBlueprintListResultSchema = z.strictObject({
   blueprints: z.array(CatalogBlueprintEntrySchema),
-  /**
-   * False only when nothing usable was cached AND the refresh could not reach
-   * the cloud, so the empty list is "could not answer" rather than "verified
-   * empty".
-   */
   available: z.boolean(),
-  /**
-   * True when a list read fell back to a stale cached snapshot because the
-   * cloud refresh failed. Callers such as startup prefetch use this to record
-   * that refresh did not succeed while the picker still renders the stale cache.
-   */
   staleFallback: z.boolean().optional(),
 });
 export type CatalogBlueprintListResult = z.output<
@@ -220,12 +192,10 @@ const BLUEPRINT_ERROR_SCHEMA = inherentOperationErrorSchema([
   'core.catalog.blueprint.unavailable',
 ]);
 
-// Private summaries never enter the curated catalog or its public cache.
 export const SHARED_BLUEPRINT_READ_GRANT =
   'core.catalog.blueprint.shared.read' as const;
 const identity = { id: z.string().min(1), name: z.string().nullable() };
 const ownerFields = { ...identity, slug: z.string().nullable().optional() };
-// Project the independently deployed Cloud response onto the desktop DTO.
 const sharedBlueprint = z.object({
   externalId: z.string().min(1),
   sharePath: z.string().min(1),
@@ -260,8 +230,6 @@ export const CORE_CATALOG_BLUEPRINT_QUERY_DEFINITIONS =
       params: z.strictObject({
         createdBy: z.enum(['me', 'anyone']).optional(),
         query: z.string().optional(),
-        // Answer from account custody only, never calling Cloud: fails
-        // unauthenticated on a confirmed expiry or sign-out, else unavailable.
         custodyOnly: z.literal(true).optional(),
         _meta: CanopyQueryRequestMetadataSchema.optional(),
       }),

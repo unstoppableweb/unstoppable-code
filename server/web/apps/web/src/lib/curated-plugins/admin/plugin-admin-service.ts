@@ -26,11 +26,6 @@ import { toProfileRoleEnum, toProfileRoleId } from '@/lib/account/profile-role';
 
 const logger = loggerFor('curated-plugin-catalog-admin');
 
-/**
- * The body schema already constrains `roles` to known onboarding ids, so an
- * unmappable value here means the schema and the enum have drifted apart —
- * a bug, not bad input. Fail loudly rather than silently dropping targeting.
- */
 function toProfileRoleEnumOrThrow(roleId: string): ProfileRole {
   const mapped = toProfileRoleEnum(roleId);
   if (mapped === null) {
@@ -62,8 +57,6 @@ const ADMIN_PLUGIN_SELECT = {
   roles: true,
   source: true,
   sourceId: true,
-  // INTERNAL USE ONLY: this select belongs exclusively to authenticated
-  // admin services/routes. Never add internalNotes to a public select.
   internalNotes: true,
   brands: {
     select: {
@@ -110,22 +103,14 @@ export interface AdminCuratedPluginView {
   active: boolean;
   sortOrder: number;
   contentHash: string;
-  /** Role targeting for the desktop's "Recommended for you" section. */
   recommendationScope: RecommendationScope;
-  /** Onboarding role ids (kebab-case), matching what the write bodies accept. */
   roles: string[];
   source: string | null;
   sourceId: string | null;
-  /** INTERNAL USE ONLY. Returned only from authenticated admin routes. */
   internalNotes: string | null;
   skills: Array<{
     key: string;
     contentHash: string;
-    /**
-     * Inactive skills may stay linked while they are being authored, but they
-     * are excluded from the plugin's `contentHash` and from the public
-     * catalog. Surfaced here so admins can see why.
-     */
     active: boolean;
     sortOrder: number;
   }>;
@@ -133,7 +118,6 @@ export interface AdminCuratedPluginView {
   brands: Array<{
     externalId: string;
     name: string;
-    /** Null inherits the plugin's base active value. */
     active: boolean | null;
   }>;
   createdAt: string;
@@ -144,8 +128,6 @@ function toAdminView(row: AdminPluginRow): AdminCuratedPluginView {
   const { brands, skills, mcpServers, roles, ...fields } = row;
   return {
     ...fields,
-    // Translated back to onboarding ids so the view is resubmittable: the
-    // write schema accepts `designer`, not the `DESIGNER` enum member.
     roles: roles.map(toProfileRoleId),
     skills: skills.map((link) => ({
       key: link.curatedSkill.key,
@@ -176,7 +158,6 @@ interface BrandLinkInput {
   active?: boolean | null;
 }
 
-/** Accepts both the root client and an interactive-transaction client. */
 type CatalogDb = Prisma.TransactionClient;
 
 interface ResolvedSkillLink {
@@ -186,13 +167,6 @@ interface ResolvedSkillLink {
   active: boolean;
 }
 
-/**
- * Serialize plugin-link changes with skill edits. A skill mutation locks its
- * row when it updates the digest/active state; taking the same row locks here
- * before inserting or replacing links prevents either transaction from
- * missing the other's not-yet-committed graph change. Sorted ids keep lock
- * ordering deterministic when a plugin bundles multiple skills.
- */
 async function lockCuratedSkills(
   db: CatalogDb,
   skillIds: ReadonlyArray<number>,
@@ -216,7 +190,6 @@ function reportMissing(label: string, missing: string[]): never {
   );
 }
 
-/** Resolves skill keys to rows, preserving caller order for `sortOrder`. */
 async function resolveSkillLinks(
   db: CatalogDb,
   keys: string[] | undefined,
@@ -241,7 +214,6 @@ async function resolveSkillLinks(
   });
 }
 
-/** Resolves curated MCP server keys, preserving caller order. */
 async function resolveMcpServerLinks(
   db: CatalogDb,
   keys: string[] | undefined,
@@ -266,7 +238,6 @@ async function resolveMcpServerLinks(
   });
 }
 
-/** Resolves brand external ids to brand row ids. */
 async function resolveBrandLinks(
   db: CatalogDb,
   links: BrandLinkInput[] | undefined,
@@ -350,7 +321,6 @@ async function resolvePluginLinks(
   };
 }
 
-/** Nested-create payload for whichever link sets the caller supplied. */
 function linkCreateData(
   links: ResolvedPluginLinks,
 ): Pick<Prisma.CuratedPluginCreateInput, 'skills' | 'mcpServers' | 'brands'> {
@@ -367,11 +337,6 @@ function linkCreateData(
   };
 }
 
-/**
- * Content hash for a plugin that is not persisted yet, derived from the same
- * shape the post-write recompute reads out of the database so the two paths
- * cannot disagree.
- */
 function hashFromResolvedLinks(
   identity: {
     key: string;
@@ -409,11 +374,6 @@ function hashFromResolvedLinks(
   });
 }
 
-/**
- * Brand tri-state visibility filter, byte-for-byte the curated MCP catalog's
- * `adminWhere`: a brand link's `active` overrides the plugin's base `active`,
- * and a null link inherits it.
- */
 function adminWhere(options: {
   brand?: string;
   includeInactive?: boolean;
@@ -517,10 +477,6 @@ export async function createCuratedPlugin(
         },
         select: { id: true },
       });
-      // Resolve the revision from the persisted links after they exist. A
-      // linked skill can change after the preflight lookup but before this
-      // transaction; the shared recompute path reads the transaction-visible
-      // rows, updates the hash, and materializes that same revision once.
       await recomputeCuratedPluginHashes(tx, [created.id], {
         refreshDependentProjections: isRuntimeVisibleThroughAnyBrand(
           input.active ?? true,
@@ -560,13 +516,6 @@ export async function createCuratedPlugin(
   return toAdminView(row);
 }
 
-/**
- * Patches a plugin. `skills`, `mcpServers`, and `brands` each replace their
- * whole link set when present. The content hash is unconditionally recomputed
- * from the post-update rows inside the same transaction: metadata (key/name/
- * shortDescription/version/authorName/docsUrl) and skill/MCP links are all
- * hash inputs, so "always recompute" is the only rule that cannot miss one.
- */
 export async function updateCuratedPlugin(
   identifier: PluginIdentifier,
   patch: UpdateCuratedPluginBody,
@@ -585,8 +534,6 @@ export async function updateCuratedPlugin(
       throw new PluginCatalogAdminServiceError(404, 'Curated plugin not found');
     }
 
-    // `roles` is pulled out of the spread deliberately: the body carries
-    // kebab-case onboarding ids, the column holds enum members.
     const { skills, mcpServers, brands, roles, ...fields } = patch;
     const links = await resolvePluginLinks(tx, {
       skills,
@@ -597,10 +544,6 @@ export async function updateCuratedPlugin(
       patch.active !== undefined ||
       patch.skills !== undefined ||
       patch.brands !== undefined;
-    // Every plugin mutation eventually takes the plugin row while source-only
-    // changes may also lock linked skills. Take the catalog lock first even
-    // when the qualified-reference universe is unchanged, matching skill and
-    // reference writers and preventing plugin-row/skill-row ABBA deadlocks.
     await lockCuratedPluginProjectionCatalog(tx, [existing.id], {
       deadline: catalogDeadline,
     });
@@ -610,15 +553,12 @@ export async function updateCuratedPlugin(
     ]);
 
     const data: Prisma.CuratedPluginUpdateInput = { ...fields };
-    // Omitted means "leave targeting alone", so only write when supplied.
     if (roles !== undefined) {
       data.roles = roles.map(toProfileRoleEnumOrThrow);
     } else if (
       fields.recommendationScope !== undefined &&
       fields.recommendationScope !== 'ROLES'
     ) {
-      // A scope change away from role targeting must not leave an ignored,
-      // misleading role set behind in the database.
       data.roles = [];
     }
     if (links.skills !== undefined) {
@@ -676,11 +616,6 @@ export async function updateCuratedPlugin(
   return toAdminView(row);
 }
 
-/**
- * Deactivates a plugin and every brand link. The plugin's own `active` flag is
- * not a content-hash input, but it is part of the cross-plugin invocation map,
- * so dependent Codex projections must be refreshed in the same transaction.
- */
 export async function softDeleteCuratedPlugin(
   identifier: PluginIdentifier,
   adminId: number,

@@ -7,14 +7,6 @@ import {
   MemorySha256Schema,
 } from '@canopy/protocol/memory-sync';
 
-/*
- * The browser routes of the web Memory explorer (CAN-5193), under
- * `/api/account/memory-sync`: what the web Memory client sends and reads.
- * Browser-safe, so the client adapter and the route handlers share it. File,
- * document and status shapes match the shared Memory panel's host port.
- */
-
-/** After the backend base: `/api/account/memory-sync/...`. */
 export const WEB_MEMORY_API_PATH = '/account/memory-sync';
 
 const FILE_KEY_MAX_CHARS = 256;
@@ -24,9 +16,7 @@ export const WebMemoryScopeSchema = z.strictObject({
   scopeId: MemoryScopeIdSchema,
   kind: z.enum(['user', 'project']),
   projectId: MemoryProjectIdSchema.nullable(),
-  /** The project's name; null for the user scope. */
   label: z.string().min(1).nullable(),
-  /** Changes whenever the scope's documents or notes change. */
   head: z.string().min(1).max(64),
 });
 export type WebMemoryScope = z.output<typeof WebMemoryScopeSchema>;
@@ -88,6 +78,5 @@ export const WebMemoryDeleteRequestSchema = z.strictObject({
   revision: MemorySha256Schema,
 });
 
-/** The update body limit: a whole document, escaped, and its fields. */
 export const WEB_MEMORY_UPDATE_REQUEST_MAX_BYTES =
   MEMORY_SYNC_LIMITS.documentMaxBytes * 2 + 4 * 1024;

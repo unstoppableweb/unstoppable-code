@@ -15,6 +15,7 @@ import {
   getCurrentCanopyApiUser,
   type CurrentCanopyApiUser,
 } from '@/lib/canopy-api-auth';
+import { canopyApiRefusal } from '@/lib/canopy-api-refusal';
 import { parseJsonBody } from '@/lib/teams/route-support';
 import { ORG_PROJECT_SMALL_BODY_MAX_BYTES } from './route-support';
 import { isUuid } from '@/lib/uuid';
@@ -22,16 +23,10 @@ import { ProjectRedirectedError, TrackedWorkspaceServiceError } from './errors';
 import type { ParseResult } from './request-parsers';
 import type { CatalogContext } from './tracked-workspace-service';
 
-/**
- * Shared transport helpers for the desktop bearer routes under
- * `/api/v1/projects/*` (CAN-2944). Every route resolves the API user first.
- */
-
 export function jsonError(status: number, error: string): Response {
   return Response.json({ error }, { status });
 }
 
-/** Resolve the API user, or the response that refuses the request. */
 export async function requireOrgProjectsApiUser(
   request: Request,
 ): Promise<
@@ -41,7 +36,7 @@ export async function requireOrgProjectsApiUser(
   if (!authResult.ok) {
     return {
       ok: false,
-      response: jsonError(authResult.status, authResult.error),
+      response: canopyApiRefusal(authResult),
     };
   }
   return { ok: true, user: authResult.user };
@@ -71,7 +66,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** `?context=personal|org:<uuid>`; absent means Personal. */
 export function parseContextParam(
   value: string | null,
 ): ParseResult<CatalogContext> {
@@ -152,8 +146,6 @@ export function parseClaimRequest(
     value.expectedDefinitionRevision = body.expectedDefinitionRevision;
   }
   if (body.reclaim !== undefined) {
-    // CAN-3129: the lapsed claim this request replaces, exactly as it was
-    // returned. The service decides whether it may be replaced.
     const reclaim: unknown = body.reclaim;
     if (
       !isRecord(reclaim) ||
@@ -193,7 +185,6 @@ export function parseActivityTransferRequest(
   if (body.withheldKinds === undefined) {
     return { ok: true, value: { localWorkspaceId: body.localWorkspaceId } };
   }
-  // A repair move (CAN-3517) names the kinds the member does not share.
   const withheld: unknown = body.withheldKinds;
   if (
     !Array.isArray(withheld) ||
@@ -274,7 +265,6 @@ export interface ListQuery {
   limit?: number;
 }
 
-/** Parse `?cursor=&limit=`; an invalid limit is a 400. */
 export function parseListQuery(
   searchParams: URLSearchParams,
 ): ParseResult<ListQuery> {
@@ -296,7 +286,6 @@ export function parseListQuery(
 export async function readJsonBody(
   request: Request,
 ): Promise<{ ok: true; value: unknown } | { ok: false; response: Response }> {
-  // Claim, completion, and preference DTOs all fit the small mutation limit.
   const parsed = await parseJsonBody(request, {
     maxBytes: ORG_PROJECT_SMALL_BODY_MAX_BYTES,
   });

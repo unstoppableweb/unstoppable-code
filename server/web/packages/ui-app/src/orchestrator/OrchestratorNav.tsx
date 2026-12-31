@@ -28,9 +28,7 @@ export interface OrchestratorWorkEntrySummary {
   order?: number;
   providerType?: string;
   turnActive: boolean;
-  /** Any chat in the entry has output the user hasn't read (turn-state 41c). */
   hasUnread: boolean;
-  /** Any chat in the entry waits on a question for the user (turn-state 41c). */
   hasQuestion: boolean;
   chatCount: number;
 }
@@ -48,11 +46,6 @@ export interface OrchestratorNavProps {
   onCreateWorkEntry: (groupId?: string) => void;
 }
 
-/**
- * Portal counterpart to desktop `AppAdvisorNav`: Work Entries are the
- * persistent vertical navigation, while their chat tabs stay in the content
- * pane. The input is already in desktop registry order.
- */
 export function OrchestratorNav({
   entries,
   selectedWorkEntryId,
@@ -160,11 +153,6 @@ export function OrchestratorNav({
   );
 }
 
-/**
- * One App Advisor entry: the shared Work Entry row the Chats section uses.
- * The provider icon and sub-chat count of the earlier Portal row have no
- * slot on the shared row and are not shown.
- */
 function AdvisorNavRow({
   entry,
   selected,
@@ -176,11 +164,7 @@ function AdvisorNavRow({
   onSelect: (id: string) => void;
   menu: readonly WorktreeMenuItem[];
 }): JSX.Element {
-  // The group list's drag wrapper owns the pointer sensor; the row only
-  // carries the sortable attributes.
   const sortable = useContext(WorktreeSortableStateContext);
-  // The mobile layout shows this nav in the drawer, where the Chats rows it
-  // replaces take the touch height.
   const touchTarget = useIsMobile();
   const renderMenuItems = useCallback(
     (rowMenu: WorkEntryRowMenuContext): ReactNode => (

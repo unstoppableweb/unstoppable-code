@@ -5,7 +5,6 @@ import { SharedContainerOwnerDepartureNotices } from '@canopy/ui-shared/componen
 import { useSharedContainerOwnerDepartures } from './use-shared-container-owner-departures';
 import { SharedContainerOwnerDeparturesFeedback } from './shared-container-owner-departures-feedback';
 
-/** Match the revoked share even if the chat has been shared again since. */
 export function SharedChatAccessLost({
   containerId,
 }: {

@@ -35,7 +35,6 @@ const SYNC_ERROR_FALLBACK_TEXT = 'The last sync failed.';
 const MARKETPLACE_SOURCE_ACCOUNT_CHANGED_TEXT =
   'You switched accounts. Nothing more was changed.';
 
-/** A previewed update the user must accept before it is confirmed. */
 export interface MarketplaceSourceUpdateReview {
   readonly sourceId: string;
   readonly sourceName: string;
@@ -51,10 +50,6 @@ export type MarketplaceSourceUpdateReviewer = (
 
 let registeredReviewer: MarketplaceSourceUpdateReviewer | null = null;
 
-/**
- * The mounted Marketplaces surface registers the dialog that decides on a
- * previewed update. Without one, a preview with changes is never confirmed.
- */
 export function registerMarketplaceSourceUpdateReviewer(
   reviewer: MarketplaceSourceUpdateReviewer,
 ): () => void {
@@ -64,7 +59,6 @@ export function registerMarketplaceSourceUpdateReviewer(
   };
 }
 
-/** The part of a fetch `Response` this adapter reads. */
 export type MarketplaceSourcesHttpResponse = Pick<
   Response,
   'ok' | 'status' | 'json'
@@ -79,16 +73,10 @@ export interface HttpMarketplaceSourcesClientOptions {
   readonly now?: () => Date;
   readonly isCurrent?: () => boolean;
   readonly canCleanup?: () => boolean;
-  /**
-   * The page's web core connection (CAN-6924): list, Update and Remove go
-   * over `core.catalog.marketplace.*` while it serves them, else the routes.
-   * A page whose connection is still opening hands back a promise of it.
-   */
   readonly webCore?: () =>
     | WebCoreConnection
     | null
     | Promise<WebCoreConnection | null>;
-  /** Keeps that connection open for an Add session's steps. */
   readonly hold?: <T>(write: () => Promise<T>) => Promise<T>;
 }
 
@@ -138,7 +126,6 @@ function failure(
   return new Error(errorText(body, fallback));
 }
 
-/** A web core refusal as the route's status would read (404, 403, other). */
 function webCoreFailure(
   error: { readonly kind: string; readonly message: string },
   fallback: string,
@@ -155,7 +142,6 @@ function sourceRoute(sourceId: string, suffix = ''): string {
 }
 
 function toActions(value: unknown): MarketplaceSourceActions {
-  // Default-deny: a response without actions offers no mutation controls.
   if (!isRecord(value)) return { update: false, remove: false };
   return { update: value.update === true, remove: value.remove === true };
 }
@@ -185,13 +171,9 @@ function toSourceLocation(spec: unknown): {
       if (parsed && parsed.protocol === 'https:') {
         return { kind: 'url', label: parsed.host, url: parsed.toString() };
       }
-    } catch {
-      // Fall through to the opaque label.
-    }
+    } catch {}
     return { kind: 'url', label: 'URL' };
   }
-  // A desktop's private marketplace of uploaded plugins (CAN-6176 D13),
-  // named by the machine, so the same plugin on two machines tells apart.
   if (isRecord(spec) && spec.type === 'desktop') {
     return {
       kind: 'desktop',
@@ -208,7 +190,6 @@ function toStatus(record: JsonRecord): MarketplaceSourceStatus {
     case 'PENDING':
       return { state: 'syncing', errors: [] };
     default:
-      // ERROR, and any status this client does not know, is never valid.
       return {
         state: 'invalid',
         errors: [
@@ -235,7 +216,6 @@ function toPlugin(value: unknown): MarketplaceSourcePlugin | null {
   const version = stringField(value, 'version');
   const author = toAuthor(value.author);
   const categories = stringList(value.categories);
-  // Cloud sources carry no install state: installation is unsupported here.
   return {
     key,
     name: stringField(value, 'name') ?? key,
@@ -246,7 +226,6 @@ function toPlugin(value: unknown): MarketplaceSourcePlugin | null {
   };
 }
 
-/** Projects one `GET /api/cloud/plugin-marketplaces` row; null if malformed. */
 export function toCloudMarketplaceSource(
   value: unknown,
 ): MarketplaceSource | null {
@@ -310,11 +289,9 @@ function toSyncEnvelope(body: unknown): SyncEnvelope | null {
   };
 }
 
-/** A sync's envelope, or the error its caller shows. */
 function envelopeOf(body: unknown): SyncEnvelope {
   const envelope = toSyncEnvelope(body);
   if (envelope?.status === 'revision-mismatch') {
-    // One attempt only: a retry starts again from a fresh preview.
     throw new Error(MARKETPLACE_SOURCE_REVISION_CHANGED_TEXT);
   }
   if (envelope === null) {
@@ -323,11 +300,6 @@ function envelopeOf(body: unknown): SyncEnvelope {
   return envelope;
 }
 
-/**
- * Cloud source management over the existing same-origin marketplace routes.
- * Refresh re-reads inventory and never syncs GitHub; Update is an explicit
- * preview followed by a confirmation pinned to that preview's revision.
- */
 export function createHttpMarketplaceSourcesClient(
   options: HttpMarketplaceSourcesClientOptions = {},
 ): MarketplaceSourcesClient {
@@ -335,17 +307,13 @@ export function createHttpMarketplaceSourcesClient(
   const operations = createMarketplaceSourceOperations();
   const now = options.now ?? ((): Date => new Date());
 
-  // Once the account changes, nothing more is sent for the old one and its
-  // replies are dropped: an Update's apply would go out as the new account.
   const stillCurrent = (): void => {
     if (options.isCurrent?.() === false)
       throw new Error(MARKETPLACE_SOURCE_ACCOUNT_CHANGED_TEXT);
   };
 
-  // Refused for good, the routes stand in (CAN-6859).
   const webCore = async (): Promise<WebCoreConnection | null> => {
     const connection = (await options.webCore?.()) ?? null;
-    // A page waiting for its connection may get the next account's.
     stillCurrent();
     return webCoreUnlessRefused(connection);
   };
@@ -375,7 +343,6 @@ export function createHttpMarketplaceSourcesClient(
         return reply.value.marketplaces.map(routeRowOf);
       }
     }
-    // A switch while the web core held the call answers it unserved.
     stillCurrent();
     const response = await request(LIST_PATH, { cache: 'no-store' });
     const body = await readJson(response);
@@ -435,7 +402,6 @@ export function createHttpMarketplaceSourcesClient(
           return envelopeOf({ sync: reply.value });
         }
       }
-      // A switch while the web core held the call answers it unserved.
       stillCurrent();
       const response = await request(sourceRoute(sourceId, '/sync'), {
         method: 'POST',
@@ -454,7 +420,6 @@ export function createHttpMarketplaceSourcesClient(
     },
   );
 
-  /** True once it is gone (the route's 404 included), false if it stayed. */
   const deleteSource = forCurrentAccount(
     async (sourceId: string): Promise<boolean> => {
       const connection = await webCore();
@@ -469,8 +434,6 @@ export function createHttpMarketplaceSourcesClient(
         );
         if (reply.ok)
           return isRecord(reply.value) && reply.value.deleted === true;
-        // The route's 404: already gone. Another not_found, such as the
-        // connection's own, says nothing about the marketplace.
         if (reply.error.code === 'core.catalog.marketplaceNotFound')
           return true;
         if (!unserved(reply))
@@ -479,7 +442,6 @@ export function createHttpMarketplaceSourcesClient(
             'The marketplace could not be removed.',
           );
       }
-      // A switch while the web core held the call answers it unserved.
       stillCurrent();
       const response = await request(sourceRoute(sourceId), {
         method: 'DELETE',
@@ -499,8 +461,6 @@ export function createHttpMarketplaceSourcesClient(
     createAddSession: (context) =>
       createHttpMarketplaceSourceAddSession({
         request,
-        // Never throws on an account switch: the session checks its own
-        // isCurrent and canCleanup once the connection settles.
         webCore: async () =>
           webCoreUnlessRefused((await options.webCore?.()) ?? null),
         ...(options.hold === undefined ? {} : { hold: options.hold }),
@@ -556,7 +516,6 @@ export function createHttpMarketplaceSourcesClient(
 
     async remove(sourceId): Promise<MarketplaceSourceRemoveResult> {
       if ((await deleteSource(sourceId)) === true) return { removed: true };
-      // Nothing was deleted: report the authoritative state, not a guess.
       const survivor = (await list()).sources.find(
         (entry) => entry.id === sourceId,
       );

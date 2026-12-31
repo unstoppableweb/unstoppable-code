@@ -42,17 +42,10 @@ export interface RemoteControlSharedAgentDetailPageProps extends Omit<
   RemoteControlSharedResourceDetailPageProps,
   'kind'
 > {
-  /** The share this page reads, which its tile is built from. */
   agent: SharedAgentDetail;
-  /** The package summary, kept in New Customize's Settings. */
   packageSummary?: ReactNode;
 }
 
-/**
- * A team-shared agent on the Portal. New Customize draws it on the shared
- * agent layout with the tile's identity and Add, as desktop does; otherwise
- * it is the shared resource page every other share uses.
- */
 export function RemoteControlSharedAgentDetailPage({
   agent,
   packageSummary,
@@ -66,9 +59,6 @@ export function RemoteControlSharedAgentDetailPage({
     return <RemoteControlSharedResourceDetailPage kind="agent" {...page} />;
   const tile = customizeDiscoveryIdentity(listed);
   const { install, origin, sharedByYou, showDesktopCta } = page;
-  // The tile's Add, opened in the desktop app, where agents run. Without a
-  // handoff from this browser, Add keeps the tile's place with its reason,
-  // and Get the desktop app sits beside it.
   const actions =
     install !== null && showDesktopCta ? (
       <DetailActionBar
@@ -109,7 +99,6 @@ export function RemoteControlSharedAgentDetailPage({
       <RemoteControlMarketplaceDetailBreadcrumbs
         kind="agent"
         title={tile.name}
-        // An agent's name is its author's own.
         privateTitle
       />
       <MarketplaceDetailPageShell

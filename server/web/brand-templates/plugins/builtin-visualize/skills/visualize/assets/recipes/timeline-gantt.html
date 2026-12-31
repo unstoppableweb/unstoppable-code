@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      .plan {
+        display: grid;
+        grid-template-columns: max-content repeat(var(--weeks), minmax(0, 1fr));
+        gap: 8px 0;
+        align-items: center;
+        font-size: 12px;
+      }
+      .head {
+        grid-row: 1;
+        color: var(--fg-secondary);
+        padding: 0 0 4px 4px;
+        border-left: 1px solid var(--line-primary);
+        white-space: nowrap;
+      }
+      @media (max-width: 520px) {
+        .head:nth-child(odd) {
+          font-size: 0;
+          align-self: stretch;
+        }
+      }
+      .lane {
+        padding-right: 12px;
+        font-size: 13px;
+        white-space: nowrap;
+      }
+      .bar {
+        grid-row: var(--row);
+        min-height: 16px;
+        padding: 4px;
+        display: flex;
+        align-items: center;
+        border-radius: var(--radius-sm);
+        overflow-wrap: anywhere;
+        background: color-mix(in srgb, var(--bg-accent) 16%, var(--bg-primary));
+        color: var(--fg-primary);
+      }
+      .bar.done {
+        background: color-mix(in srgb, var(--fg-primary) 8%, var(--bg-primary));
+        color: var(--fg-secondary);
+      }
+      .bar.risk {
+        background: color-mix(
+          in srgb,
+          var(--bg-attention) 16%,
+          var(--bg-primary)
+        );
+      }
+      .today {
+        align-self: stretch;
+        width: 0;
+        border-left: 2px solid var(--fg-primary);
+        justify-self: start;
+      }
+      .bar {
+        position: relative;
+      }
+      .note {
+        margin: 12px 0 0;
+        color: var(--fg-secondary);
+        font-size: 12px;
+      }
+    </style>
+  </head>
+  <body>
+    <div
+      class="plan"
+      id="plan"
+      role="img"
+      aria-label="Release plan, weeks of 6 January to 24 February"
+    ></div>
+    <p class="note">The vertical line is today. Each column is one week.</p>
+    <script>
+      const weeks = [
+        'Jan 6',
+        'Jan 13',
+        'Jan 20',
+        'Jan 27',
+        'Feb 3',
+        'Feb 10',
+        'Feb 17',
+        'Feb 24',
+      ];
+      const lanes = [
+        {
+          name: 'Design',
+          bars: [{ label: 'Spec, done', start: 0, end: 2, state: 'done' }],
+        },
+        {
+          name: 'API',
+          bars: [{ label: 'Endpoints, in progress', start: 1, end: 5 }],
+        },
+        {
+          name: 'Web',
+          bars: [{ label: 'UI, at risk', start: 3, end: 6, state: 'risk' }],
+        },
+        { name: 'Launch', bars: [{ label: 'Rollout', start: 6, end: 8 }] },
+      ];
+      const todayWeek = 3;
+
+      const plan = document.getElementById('plan');
+      plan.style.setProperty('--weeks', weeks.length);
+      plan.innerHTML =
+        '<div style="grid-row:1;grid-column:1"></div>' +
+        weeks
+          .map(
+            (week, index) =>
+              `<div class="head" style="grid-column:${index + 2}">${week}</div>`,
+          )
+          .join('') +
+        lanes
+          .map(
+            (lane, index) =>
+              `<div class="lane" style="grid-row:${index + 2}">${lane.name}</div>` +
+              lane.bars
+                .map(
+                  (bar) =>
+                    `<div class="bar ${bar.state ?? ''}" title="${bar.label}" style="--row:${index + 2};grid-column:${bar.start + 2} / ${bar.end + 2}">${bar.label}</div>`,
+                )
+                .join(''),
+          )
+          .join('') +
+        `<div class="today" style="grid-column:${todayWeek + 2};grid-row:2 / span ${lanes.length}"></div>`;
+    </script>
+  </body>
+</html>

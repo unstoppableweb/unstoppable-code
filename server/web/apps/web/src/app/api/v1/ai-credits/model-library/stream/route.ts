@@ -11,7 +11,6 @@ import type { TelemetryRollupScope } from '@/lib/telemetry/telemetry-rollup';
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
 
-/** Refetch-only access signals for the same authorized owner as entitlements. */
 export const GET = v1Route(
   'ai-credits/model-library/stream',
   async (request: Request): Promise<Response> => {

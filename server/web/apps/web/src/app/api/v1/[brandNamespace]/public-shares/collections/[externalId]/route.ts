@@ -8,7 +8,6 @@ interface Context {
   params: Promise<{ brandNamespace: string; externalId: string }>;
 }
 
-/** Anonymous by design: possession of the public capability URL is sufficient. */
 export const GET = v1Route(
   '[brandNamespace]/public-shares/collections/[externalId]',
   async (request: Request, { params }: Context): Promise<Response> => {

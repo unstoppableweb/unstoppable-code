@@ -2,7 +2,6 @@ import type { CloudSandboxStatus } from '@canopy/protocol/cloud-session';
 
 export type CloudSandboxStatusAction = 'Wake' | 'Try again';
 
-/** Which recovery actions the host offers; a sent turn wakes the sandbox anyway. */
 export interface CloudSandboxStatusActions {
   readonly wake: boolean;
   readonly tryAgain: boolean;
@@ -10,7 +9,6 @@ export interface CloudSandboxStatusActions {
 
 const ALL_ACTIONS: CloudSandboxStatusActions = { wake: true, tryAgain: true };
 
-/** Each state's copy beside its action, and without it. */
 const COPY: Record<
   CloudSandboxStatus['kind'],
   { readonly withAction: string; readonly withoutAction: string }
@@ -48,11 +46,6 @@ function actionFor(
   return null;
 }
 
-/**
- * Shared project state copy; files and terminals keep their own rendering.
- * Without the action a state needs, the copy names the way out instead: a
- * message starts a turn, which wakes or restarts the sandbox (CAN-6543).
- */
 export function cloudSandboxStatusCopy(
   kind: CloudSandboxStatus['kind'],
   pendingAction: CloudSandboxStatusAction | null = null,

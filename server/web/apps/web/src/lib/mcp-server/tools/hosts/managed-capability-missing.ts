@@ -11,7 +11,6 @@ function unavailable(): ToolError {
   );
 }
 
-/** A supported route that fails closed with a typed capability refusal. */
 export function managedCapabilityMissingRoute<
   I extends HostInput,
   O extends HostOutput,

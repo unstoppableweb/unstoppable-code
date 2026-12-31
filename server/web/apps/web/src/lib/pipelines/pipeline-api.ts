@@ -35,17 +35,11 @@ export type {
   PipelineShareScope,
 } from '@canopy/protocol/pipelines';
 
-/**
- * A pipeline row as list reads load it: without `rawPipeline` when the row has
- * stored derived fields, which keeps a page from loading every row's YAML.
- */
 export interface PipelineSummaryRecord {
   id: number;
   externalId: string;
   rawPipeline?: string;
-  /** Parsed from `rawPipeline` at save time; empty on older rows. */
   scopes?: string[];
-  /** SHA-256 of `rawPipeline`, set at save time; null on older rows. */
   contentHash?: string | null;
   name: string;
   description: string;
@@ -70,8 +64,6 @@ export interface PipelineSummaryRecord {
   ownerOrganizationTeam?: {
     externalId: string;
     name: string;
-    // Internal owning-org id, used to key org-scoped member profile overrides
-    // for a team-owned pipeline. Loaded via the `organization` include.
     organizationId: number;
     createdAt: Date;
     updatedAt: Date;
@@ -83,7 +75,6 @@ export interface PipelineSummaryRecord {
     };
   } | null;
   ownerOrganization?: {
-    // Internal org id, used to key org-scoped member profile overrides.
     id: number;
     externalId: string;
     name: string;
@@ -121,9 +112,6 @@ function isPipelineExecutionScope(
 function storedPipelineDerivedFields(
   pipeline: PipelineSummaryRecord,
 ): PipelineDerivedFields | null {
-  // Empty means "not stored": `parseExecutionScopes` never returns an empty
-  // list (no `scope` key defaults to `directory`), so a saved row always has
-  // at least one.
   const storedScopes = pipeline.scopes ?? [];
   if (!pipeline.contentHash || storedScopes.length === 0) return null;
   const scopes = storedScopes.filter(isPipelineExecutionScope);
@@ -131,18 +119,12 @@ function storedPipelineDerivedFields(
   return { scopes, contentHash: pipeline.contentHash };
 }
 
-/**
- * Whether a row can be projected without its YAML. Rows last saved before
- * the derived columns existed need `rawPipeline` loaded; they predate the
- * 10 MiB limit, so each is at most 1 MiB.
- */
 export function hasStoredPipelineDerivedFields(
   pipeline: PipelineSummaryRecord,
 ): boolean {
   return storedPipelineDerivedFields(pipeline) !== null;
 }
 
-/** Derived values to store alongside `rawPipeline` on every save. */
 export function pipelineDerivedFieldsForSave(parsed: {
   rawPipeline: string;
   scopes: PipelineExecutionScope[];
@@ -198,10 +180,6 @@ function toPipelinePublicShareInfo(
   };
 }
 
-/**
- * A stored trigger as the API names it, or `undefined` for a value this
- * build doesn't know, which readers skip rather than failing the row.
- */
 function toApiTriggerType(value: string): ApiPipelineTriggerType | undefined {
   switch (value) {
     case 'DISPATCH':

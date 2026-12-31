@@ -1,18 +1,3 @@
-// ---------------------------------------------------------------------------
-// What this browser changed on the selected computer before the next sync
-// (CAN-7442).
-//
-// The synced inventory lags the computer by up to its sync interval, so a
-// plugin installed or an item uninstalled from here would otherwise keep its
-// old row until then. The overlay records only changes the computer
-// confirmed: a plugin it installed and the targets an uninstall's result
-// names as removed. Never an unknown outcome. An entry is dropped once a
-// synced read agrees with it, or once the live snapshot contradicts it (the
-// item was changed again elsewhere). A snapshot read before the change can't
-// contradict it, so an entry is only dropped that way after a snapshot has
-// confirmed it.
-// ---------------------------------------------------------------------------
-
 import type {
   InstalledItemSnapshot,
   InstalledItemTarget,
@@ -26,13 +11,11 @@ import type {
 import { CURATED_PLUGIN_MARKETPLACE_ID } from '@canopy/protocol/plugins';
 import { hasCuratedPluginInstallEvidence } from '@canopy/ui-app/capability';
 
-/** A plugin by its marketplace and its name, compared case-insensitively. */
 export interface MarketplaceOverlayPlugin {
   readonly marketplaceId: string;
   readonly pluginName: string;
 }
 
-/** The targets the synced inventory lists as rows. */
 type OverlayTarget = Extract<
   InstalledItemTarget,
   { kind: 'plugin' | 'skill' | 'collection' | 'mcp-server' }
@@ -40,14 +23,11 @@ type OverlayTarget = Extract<
 
 interface OverlayEntry {
   readonly target: OverlayTarget;
-  /** Whether the live snapshot has agreed with this change since it was made. */
   readonly confirmed: boolean;
 }
 
 export interface MarketplaceSessionOverlay {
-  /** Plugins the computer installed for this browser this session. */
   readonly installed: readonly OverlayEntry[];
-  /** Targets the computer reported removed. */
   readonly removed: readonly OverlayEntry[];
 }
 
@@ -56,7 +36,6 @@ export const EMPTY_MARKETPLACE_OVERLAY: MarketplaceSessionOverlay = {
   removed: [],
 };
 
-/** The synced rows the overlay corrects. */
 export interface MarketplaceOverlayRows {
   readonly marketplaces: RemoteControlMarketplaceRow[];
   readonly skills: RemoteControlSkillRow[];
@@ -111,7 +90,6 @@ function without(
   );
 }
 
-/** The overlay with `plugin` installed: it is no longer a removal. */
 export function withInstalledPlugin(
   overlay: MarketplaceSessionOverlay,
   plugin: MarketplaceOverlayPlugin,
@@ -126,12 +104,6 @@ export function withInstalledPlugin(
   };
 }
 
-/**
- * The overlay with `removed` gone: none of them is an install now. Account
- * connections come from the account's own read, which the page refreshes
- * after a change, and one device configuration's removal leaves its server
- * row, so neither is recorded.
- */
 export function withRemovedTargets(
   overlay: MarketplaceSessionOverlay,
   removed: readonly InstalledItemTarget[],
@@ -147,7 +119,6 @@ export function withRemovedTargets(
   };
 }
 
-/** Confirmed changes by plugin name, independent of the last synced rows. */
 export function marketplacePluginSessionInstalls(
   overlay: MarketplaceSessionOverlay,
   marketplaceId: string,
@@ -164,7 +135,6 @@ export function marketplacePluginSessionInstalls(
   return changes;
 }
 
-/** Whether the synced inventory establishes the target's install state. */
 function syncedHas(
   rows: MarketplaceOverlayRows,
   target: OverlayTarget,
@@ -191,8 +161,6 @@ function syncedHas(
         target.marketplaceId !== CURATED_PLUGIN_MARKETPLACE_ID
       )
         return plugin.installed;
-      // Browse reads the aggregate bit, which includes parked plugins.
-      // All search reads harness evidence. Keep the overlay until both agree.
       if (plugin.harnessRows === undefined) return undefined;
       const searchInstalled = hasCuratedPluginInstallEvidence(plugin);
       return searchInstalled === plugin.installed ? searchInstalled : undefined;
@@ -218,11 +186,6 @@ function snapshotHas(
   return snapshot.items.some((item) => sameTarget(item.target, target));
 }
 
-/**
- * One side of the overlay reconciled: dropped where the synced rows agree,
- * confirmed where the snapshot agrees, and dropped where a snapshot
- * contradicts a confirmed entry.
- */
 function reconcileEntries(
   entries: readonly OverlayEntry[],
   installed: boolean,
@@ -263,11 +226,6 @@ function reconcileEntries(
   return { entries: changed ? next : entries, changed };
 }
 
-/**
- * The overlay reconciled with the computer's synced rows (null while they
- * are not this computer's) and its live snapshot (null while unread).
- * Returns `overlay` itself when nothing changed.
- */
 export function reconcileMarketplaceOverlay(
   overlay: MarketplaceSessionOverlay,
   rows: MarketplaceOverlayRows | null,
@@ -296,11 +254,6 @@ export function reconcileMarketplaceOverlay(
     : overlay;
 }
 
-/**
- * The synced rows as the computer has them now: installed plugins marked
- * installed and removed items dropped. Returns `rows` itself when the overlay
- * is empty.
- */
 export function applyMarketplaceOverlay<Rows extends MarketplaceOverlayRows>(
   rows: Rows,
   overlay: MarketplaceSessionOverlay,

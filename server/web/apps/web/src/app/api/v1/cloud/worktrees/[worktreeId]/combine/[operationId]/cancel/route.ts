@@ -20,15 +20,6 @@ interface RouteContext {
   params: Promise<{ worktreeId: string; operationId: string }>;
 }
 
-/**
- * Add repository (Task 5): cancel an undecided operation. The body keeps its
- * strict `{ expectedRevision }` shape (the operation revision the client
- * read), but any undecided revision cancels: the decision CAS already
- * settles a race with a COMMIT. Core's cleanup wakes the sandbox, so it
- * needs the same-origin wake proof. A committed operation is never undone:
- * the answer is its destination with `cloud-worktree-combine-committed`.
- * Works with the rollout off.
- */
 export const POST = cloudRoute(
   'worktrees/[worktreeId]/combine/[operationId]/cancel',
   async (request: Request, context: RouteContext) => {

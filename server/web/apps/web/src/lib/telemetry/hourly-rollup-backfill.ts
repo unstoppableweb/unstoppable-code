@@ -1,17 +1,3 @@
-// Backfill of the Statistics rollups (docs/telemetry-rollups.md).
-//
-// The migration's triggers keep the rollups exact for every turn write after
-// it ran. This fills in the turns written before: each batch rebuilds one
-// author's hours, or one range of worktrees' sessions, from transcript_turns
-// while holding a lock that blocks turn and tool-count writes, so a rebuilt
-// batch is exact and the triggers keep it exact afterwards.
-//
-// Before the backfill, removing a turn that predates the migration makes the
-// triggers subtract from a rollup row that was never filled in, leaving a
-// negative row. Batches therefore cover every author-hour and worktree that
-// has turns or rollup rows, and the run marks the rollups ready only after
-// checking that no row is left at or below zero.
-
 import type { QueryResultRow } from 'pg';
 
 export const HOURLY_ROLLUP_BACKFILL_USAGE = `Statistics rollup backfill.
@@ -27,16 +13,10 @@ Environment:
   DATABASE_URL  Required and read only from the exported environment.
 `;
 
-/** Turns per batch. One batch holds the write lock for well under a second. */
 const TURNS_PER_BATCH = 20_000;
-/**
- * A waiting LOCK TABLE queues every later turn write behind it, so give up
- * quickly and retry rather than stall ingest.
- */
 const LOCK_TIMEOUT = '1s';
 const LOCK_ATTEMPTS = 60;
 const MAX_RETRY_DELAY_MS = 5_000;
-/** Lock timeout, deadlock and serialization aborts; each batch can rerun. */
 const RETRYABLE_CODES = new Set(['55P03', '40P01', '40001']);
 
 export interface RollupBackfillSqlClient {
@@ -58,11 +38,6 @@ export interface RollupBackfillSummary {
   completed: boolean;
 }
 
-/**
- * Bounds stay PostgreSQL timestamp text: node-pg reads `timestamp without
- * time zone` as local time, and date arithmetic in JS would shift an hour
- * across a daylight-saving change.
- */
 interface AuthorBatch {
   authorId: number;
   start: string;
@@ -70,10 +45,6 @@ interface AuthorBatch {
   turns: number;
 }
 
-/**
- * Worktrees [first, last]. A worktree too large for one batch is split into
- * `buckets` batches of whole sessions by session-key hash.
- */
 interface SessionBatch {
   firstWorktreeId: number;
   lastWorktreeId: number;
@@ -82,7 +53,6 @@ interface SessionBatch {
   turns: number;
 }
 
-/** Parse argv; `null` means print usage. */
 export function parseHourlyRollupBackfillArgs(
   argv: readonly string[],
 ): { dryRun: boolean } | null {
@@ -96,9 +66,6 @@ export function parseHourlyRollupBackfillArgs(
 async function planAuthorBatches(
   client: RollupBackfillSqlClient,
 ): Promise<{ batches: AuthorBatch[]; turns: number }> {
-  // Author-hours with turns, plus author-hours with only rollup rows: those
-  // are rows a trigger left for turns that are gone, and rebuilding the
-  // hour deletes them. Consecutive hours merge up to TURNS_PER_BATCH.
   const { rows } = await client.query<{
     author_id: number;
     hour_start: string;
@@ -132,8 +99,6 @@ async function planAuthorBatches(
       open.authorId === row.author_id &&
       open.turns + turns <= TURNS_PER_BATCH
     ) {
-      // Extending to this hour also covers any empty hours between, which
-      // hold no turns or rows to rebuild.
       open.end = row.hour_end;
       open.turns += turns;
       continue;
@@ -162,9 +127,6 @@ async function planSessionBatches(
     ) AS worktrees
     GROUP BY 1
     ORDER BY 1`);
-  // Contiguous ranges, so a worktree that gains its first turn during the run
-  // is rebuilt too. Worktrees created later have higher ids and only ever had
-  // trigger-maintained rows.
   const batches: SessionBatch[] = [];
   let first = 0;
   let turns = 0;
@@ -186,9 +148,6 @@ async function planSessionBatches(
     if (worktreeTurns > TURNS_PER_BATCH) {
       closeRange(row.worktree_id - 1);
       const buckets = Math.ceil(worktreeTurns / TURNS_PER_BATCH);
-      // Exact sizes: hash skew, or one session larger than the cap, makes a
-      // bucket bigger than the average. Each bucket's rebuild also scans the
-      // whole worktree to pick out its sessions.
       const sizes = await client.query<{ bucket: number; turns: string }>(
         `SELECT (hashtext(COALESCE(client_chat_id, external_id::text)) & 2147483647) % $2 AS bucket,
            COUNT(*) AS turns
@@ -218,7 +177,6 @@ async function planSessionBatches(
   return batches;
 }
 
-/** Rows at or below zero, which only a removed pre-migration turn leaves. */
 async function countEmptyRows(
   client: RollupBackfillSqlClient,
 ): Promise<number> {
@@ -241,7 +199,6 @@ function isRetryable(error: unknown): boolean {
   );
 }
 
-/** Run `sql` in one transaction that first blocks turn and tool writes. */
 async function underWriteLock(
   client: RollupBackfillSqlClient,
   sql: string,
@@ -258,8 +215,6 @@ async function underWriteLock(
       await client.query('COMMIT');
       return;
     } catch (error) {
-      // A failed ROLLBACK (a dropped connection) must not hide why the batch
-      // failed; the connection is unusable either way.
       await client.query('ROLLBACK').catch(() => {
         throw error;
       });

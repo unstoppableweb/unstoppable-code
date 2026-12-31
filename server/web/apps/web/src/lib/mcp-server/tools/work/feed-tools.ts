@@ -306,7 +306,6 @@ function searchFailure(error: unknown) {
   return toolError('internal_error', 'The Feed could not be loaded.');
 }
 
-/** Searches the hosted Ledger mirror using the live connection user and policy. */
 export const workFeedSearch = defineTool<
   WorkFeedSearchInput,
   WorkFeedSearchOutput
@@ -634,7 +633,6 @@ function entryGetFailure(error: unknown) {
   return toolError('internal_error', 'The Feed entry could not be loaded.');
 }
 
-/** Reads one current Feed entry; audience denial is indistinguishable from absence. */
 export const workFeedEntryGet = defineTool({
   name: 'work_feed_entry_get',
   server: 'account',

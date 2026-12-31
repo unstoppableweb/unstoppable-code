@@ -13,7 +13,6 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-// A Record over the union, so a new protocol part kind must be listed here.
 const PART_KINDS: Readonly<Record<RemoteControlChatPart['kind'], true>> = {
   text: true,
   tool_use: true,
@@ -32,6 +31,7 @@ const PART_KINDS: Readonly<Record<RemoteControlChatPart['kind'], true>> = {
   hook_start: true,
   automation_start: true,
   terminal_sync_warning: true,
+  session_restart: true,
   revert: true,
   rebase_resolution: true,
   pull_request_workflow: true,
@@ -43,10 +43,6 @@ function isPartKind(kind: string): kind is RemoteControlChatPart['kind'] {
   return Object.prototype.hasOwnProperty.call(PART_KINDS, kind);
 }
 
-/**
- * A part of a kind this server does not know is skipped, so a newer desktop
- * never fails a live read; `undefined` marks a value that is not a part.
- */
 function readPart(value: unknown): RemoteControlChatPart | null | undefined {
   if (!isRecord(value) || typeof value.kind !== 'string') return undefined;
   if (!isPartKind(value.kind)) return null;
@@ -101,7 +97,6 @@ function readMessage(value: unknown): RemoteControlChatMessage | null {
   };
 }
 
-/** Project only the correlated entities/head needed by agent reads. */
 export function readCorrelatedSnapshot(
   value: unknown,
   scope: LiveReadScope,
@@ -130,7 +125,6 @@ export function readCorrelatedSnapshot(
     const entityType = REMOTE_CONTROL_ENTITY_TYPES.find(
       (type) => type === entity.entityType,
     );
-    // An entity type this server does not know is skipped, not fatal.
     if (!entityType) continue;
     entities.push({
       entityType,

@@ -5,7 +5,6 @@ import {
 } from '@canopy/protocol/bots/bot-templates';
 import { deriveBotTemplateFields } from './admin-service';
 
-/** CAN-10551: the gallery's first four, in this order. */
 const FEATURED: readonly string[] = [
   'ci-failures',
   'pr-reviewer',
@@ -13,7 +12,6 @@ const FEATURED: readonly string[] = [
   'project-triage',
 ];
 
-/** A bundled template without its id and version: catalog content. */
 export function bundledBotTemplateContent(template: BotTemplate) {
   return {
     name: template.name,
@@ -34,13 +32,6 @@ function isUniqueViolation(error: unknown): boolean {
   );
 }
 
-/**
- * Creates the bundled templates as catalog entries under their bundled ids,
- * so Bots made from them keep a readable provenance (content version 1).
- * Without `brands` an entry is inactive and linked to no brand; with them it
- * is active and every listed brand follows it. A key that already exists is
- * kept as it is: after the first run the admin API owns every edit.
- */
 export async function seedCuratedBotTemplates(
   brandKeys: readonly string[] = [],
 ): Promise<{ created: string[]; kept: string[] }> {

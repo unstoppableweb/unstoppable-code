@@ -2,30 +2,13 @@ import type { ResolvedRemote } from '../../remotes/types';
 import type { ToolError } from '../../tool-errors';
 import { openDirectSession } from './target';
 
-/** Why a direct wait woke. */
 export type DirectTaskChange = 'changed' | 'timeout' | 'closed' | 'aborted';
 
-/**
- * Change signals for one task on a directly reached computer: its chat events
- * and the session snapshot going stale (turn start and end, queue changes).
- * Signals that arrive between waits are kept, so a change during a read is
- * never missed.
- */
 export interface DirectTaskChanges {
-  /**
-   * Resolves `changed` at once when a signal arrived since the last call,
-   * else on the next signal, `timeout` after `ms`, `closed` when the session
-   * ends and `aborted` when `signal` aborts. Never polls.
-   */
   next(ms: number, signal?: AbortSignal): Promise<DirectTaskChange>;
-  /** Removes every listener; safe to call more than once. */
   close(): void;
 }
 
-/**
- * Subscribes before the caller reads its baseline. `localChatIds` adds those
- * chats' events; the session's stale signal covers every chat's turns.
- */
 export async function subscribeDirectTaskChanges(
   remote: ResolvedRemote,
   localChatIds: readonly string[],

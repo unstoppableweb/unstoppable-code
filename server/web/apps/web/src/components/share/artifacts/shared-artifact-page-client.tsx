@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState, type JSX } from 'react';
 import type { SharedArtifactInitialState } from '@canopy/app-state/shared-artifacts';
+import type { LiveArtifact } from '@canopy/protocol/canopy-core';
 import {
   SHARED_ARTIFACT_SITE_ENTRY_PATH,
   normalizeSharedArtifactSitePagePath,
@@ -65,8 +66,6 @@ function listOrganizations(
 }
 
 async function loadAccount(): Promise<ShareResourceAccount> {
-  // The access read lists the same organizations; only when it fails does
-  // membership come from the plain list.
   const [teams, organizationAccess] = await Promise.all([
     listTeams(''),
     loadOrganizationAccess(),
@@ -75,8 +74,6 @@ async function loadAccount(): Promise<ShareResourceAccount> {
     organizationAccess?.length ?? (await listOrganizations('')).length;
   return {
     connected: true,
-    // No artifact account capability: the page already gated on the
-    // `sharedArtifacts` host capability.
     capabilities: ['teams-v1', 'organizations-v1'],
     hasTeam: teams.length > 0,
     hasOrganization: organizationCount > 0,
@@ -88,12 +85,9 @@ const SHARE_HOST: SharedArtifactShareHost = {
   loadAccount,
   listTeams,
   listOrganizations,
-  // The public page has no toast stack. Every artifact outcome that would
-  // toast also changes the page (the Unshared state), so nothing is lost.
   notify: (): void => undefined,
 };
 
-/** The decoded fragment of a `location.hash`, or null for none. */
 function fragmentFromHash(hash: string): string | null {
   if (hash.length <= 1) return null;
   const raw = hash.slice(1);
@@ -104,11 +98,6 @@ function fragmentFromHash(hash: string): string | null {
   }
 }
 
-/**
- * The site page in a pathname this page pushed (CAN-8079): null for the base
- * link or `index.html`. Anything else under the artifact reads as the entry
- * page; the server already refused malformed deep links with a 404.
- */
 function sitePageFromPathname(
   artifactId: string,
   pathname: string,
@@ -147,12 +136,6 @@ function siteLocationHref(
     : `${path}#${encodeURIComponent(target.fragment)}`;
 }
 
-/**
- * A site artifact's current page in the browser's history (CAN-8079): each
- * move pushes the page's own address, and back and forward read it again.
- * Next's App Router takes native `pushState` entries without a navigation, so
- * the viewer stays mounted and the bundle is read once.
- */
 function useSiteLocation(
   artifactId: string,
   initialPage: string | null,
@@ -160,8 +143,6 @@ function useSiteLocation(
   readonly location: SharedArtifactSiteLocation;
   readonly navigate: (target: SharedArtifactSiteLocation) => void;
 } {
-  // The fragment never reaches the server. It only steers scrolling once the
-  // content is shown, never the server-rendered markup, so it is read here.
   const [location, setLocation] = useState<SharedArtifactSiteLocation>(() => ({
     path: initialPage,
     fragment:
@@ -170,9 +151,6 @@ function useSiteLocation(
         : fragmentFromHash(window.location.hash),
   }));
   useEffect(() => {
-    // The address the route resolved (lower-case id, NFC page path), so a
-    // later `popstate` back to this entry reads the same page. `<id>/index.html`
-    // is the entry page, whose address is the base link.
     const canonical = sharedArtifactSitePagePath(
       artifactId,
       initialPage ?? SHARED_ARTIFACT_SITE_ENTRY_PATH,
@@ -202,13 +180,6 @@ function useSiteLocation(
   return { location, navigate };
 }
 
-/**
- * The page's own chrome for the viewer's bar (CAN-8229): the active brand's
- * name and mark, home, and the tab title. The title takes the server
- * metadata's form (`composeBrandTitle`), so the two agree whichever lands
- * last, and goes back to the generic title when the viewer lets it go (the
- * artifact was unshared or became unreadable).
- */
 function useViewerChrome(): SharedArtifactChromeHost {
   const brand = useBrand();
   const setDocumentTitle = useCallback(
@@ -231,39 +202,33 @@ function useViewerChrome(): SharedArtifactChromeHost {
   );
 }
 
-/**
- * The web host adapter for `/share/artifacts/<id>` (CAN-8017). It builds the
- * client and host port and mounts the shared viewer; it holds no UI of its
- * own. Creation is desktop-only in the MVP, so `create` is false here.
- */
 export function SharedArtifactPageClient({
   artifactId,
   initialPage,
   viewer,
+  canRename,
   initial,
+  initialLive,
 }: {
   readonly artifactId: string;
-  /** The site page the address names (CAN-8079); null for the base link. */
   readonly initialPage: string | null;
   readonly viewer: SharedArtifactViewerFacts;
+  readonly canRename: boolean;
   readonly initial?: SharedArtifactInitialState;
+  readonly initialLive?: LiveArtifact;
 }): JSX.Element {
   const { location, navigate } = useSiteLocation(artifactId, initialPage);
   const chrome = useViewerChrome();
   const baseHost = useMemo((): SharedArtifactsHost => {
-    // The operations route (CAN-8018) serves signed-in and signed-out
-    // viewers alike; a signed-out viewer's report goes to the report route.
     const client = createBoundWebSharedArtifactsClient({
       signedIn: viewer.signedIn,
     });
     return {
       client,
-      capabilities: { view: true, create: false },
+      capabilities: { view: true, create: false, rename: canRename },
       viewer,
       frame: {
         frameUrl: SHARED_ARTIFACT_FRAME_PATH,
-        // A published page loads its own https images, fonts, scripts and
-        // requests, inside the same sandbox as a chat visual.
         network: 'web',
         openLink: openArtifactLink,
         allowImage: allowArtifactImage,
@@ -276,8 +241,7 @@ export function SharedArtifactPageClient({
       chrome,
       ...(viewer.signedIn ? { share: SHARE_HOST } : {}),
     };
-  }, [chrome, viewer]);
-  // A page move rebuilds only the port, never the client.
+  }, [canRename, chrome, viewer]);
   const host = useMemo(
     (): SharedArtifactsHost => ({
       ...baseHost,
@@ -294,6 +258,7 @@ export function SharedArtifactPageClient({
       <SharedArtifactViewer
         artifactId={artifactId}
         {...(initial === undefined ? {} : { initial })}
+        {...(initialLive === undefined ? {} : { initialLive })}
       />
     </SharedArtifactsHostProvider>
   );

@@ -1,8 +1,3 @@
-// Token-level text similarity helpers shared by the ingestion advisory
-// near-duplicate flag and the web eval leakage guard
-// (apps/web/src/lib/memory/eval.ts re-exports these so there is a single
-// implementation).
-
 export function normalizedTokens(text: string): Set<string> {
   return new Set(
     text

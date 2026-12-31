@@ -4,7 +4,6 @@
   border-radius: 24px;
   background: var(--bg-secondary);
   box-shadow: var(--shadow-lg);
-  /* Static product artwork uses a light capture in either surrounding theme. */
   --uh-terminal-surface: color-mix(
     in oklab,
     var(--bg-inverse) 80%,
@@ -42,9 +41,6 @@
   height: clamp(36px, 18cqw, 144px);
 }
 
-/* The 795 x 496 shared visual's 8% frame inset and 4% padding leave this
- * design-sized stage. Scale it once, like the homepage captures: WebKit can
- * retain stale descendant em sizes when a container-derived font is resized. */
 .illustration {
   position: absolute;
   top: 50%;
@@ -596,7 +592,6 @@
 }
 .phone {
   position: absolute;
-  /* The phone meets the outer white frame, as in the homepage crop. */
   inset: -31.8px;
   display: flex;
   align-items: flex-end;

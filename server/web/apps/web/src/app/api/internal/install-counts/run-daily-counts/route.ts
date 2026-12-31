@@ -1,6 +1,3 @@
-// Daily totals of new desktop installs (CAN-8393), called by the
-// desktop-install-daily-counts CronJob shortly after 00:00 UTC.
-
 import { authorizeBillingCronRequest } from '@/lib/billing/cron-auth';
 import { runDesktopInstallDailyCounts } from '@/lib/install-counts/daily-counts';
 import { loggerFor } from '@/lib/logger';

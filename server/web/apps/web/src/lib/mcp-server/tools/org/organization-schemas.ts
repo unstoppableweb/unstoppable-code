@@ -1,7 +1,6 @@
 import { z } from 'zod';
 import { canonicalUuidSchema, organizationRoleWireSchema } from './common';
 
-/** Count caps for org_get's lists; a byte budget in the tool can cut them sooner. */
 export const ORGANIZATION_DETAIL_MEMBER_CAP = 200;
 export const ORGANIZATION_DETAIL_SUBTEAM_CAP = 100;
 

@@ -1,13 +1,3 @@
-// ---------------------------------------------------------------------------
-// Repository access and identity with a user token (REG-3025). Server-only.
-//
-// Before Core pushes or pulls with its installation token, Web checks that
-// the USER may do the same on GitHub: Core's token could push for a user who
-// only reads. The commit author is the user's GitHub identity, with GitHub's
-// noreply address, so the commit is linked to the account without exposing a
-// private email.
-// ---------------------------------------------------------------------------
-
 import { z } from 'zod';
 import { GitHubApiError } from './app-client';
 import { isGitHubOwnerLogin, isGitHubRepositoryName } from './repository-url';
@@ -15,9 +5,7 @@ import type { GitHubUserClient } from './user-client';
 
 export type GitHubRepositoryAccess = 'none' | 'read' | 'write';
 
-/** The repository GitHub answers at a name, and the user's access to it. */
 export interface GitHubRepositoryGrant {
-  /** GitHub's repository id; null when nothing answers there. */
   readonly id: string | null;
   readonly access: GitHubRepositoryAccess;
 }
@@ -56,11 +44,6 @@ function parseWith<T>(schema: z.ZodType<T>, what: string) {
   };
 }
 
-/**
- * The repository at `owner/repo` and the user's own access to it. A 404 (no
- * access) or a redirect (renamed away; never followed) is no grant: the name
- * may now belong to another repository, so callers compare `id`.
- */
 export async function getUserRepositoryAccess(
   client: GitHubUserClient,
   ref: { readonly owner: string; readonly repo: string },
@@ -101,7 +84,6 @@ export interface GitHubCommitIdentity {
   readonly email: string;
 }
 
-/** The authenticated user as a commit author, with GitHub's noreply email. */
 export async function getUserCommitIdentity(
   client: GitHubUserClient,
 ): Promise<GitHubCommitIdentity> {

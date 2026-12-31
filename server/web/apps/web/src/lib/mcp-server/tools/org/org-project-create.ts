@@ -165,8 +165,6 @@ async function prepare(
   input: OrgProjectCreateInput,
   context: ServerAuthorizedToolContext,
 ): Promise<ToolPrepareResult> {
-  // Keep this order aligned with the browser API: resolve the explicit write
-  // target before consulting the project service.
   const target = await resolveOrganization(input, context);
   if (!target.ok) return target;
   return {
@@ -198,13 +196,10 @@ async function reconcile(
       ? toolSuccessResult(rebuilt.output, rebuilt.text)
       : toolErrorResult(rebuilt.error);
   } catch {
-    // An unavailable receipt read is unknown completion, never permission to
-    // replay the write from confirmation reconciliation.
     return null;
   }
 }
 
-/** Creates exactly one verified GitHub-backed organization project. */
 export const orgProjectCreate = defineTool<
   OrgProjectCreateInput,
   OrgProjectCreateOutput
@@ -262,8 +257,6 @@ export const orgProjectCreate = defineTool<
   prepare,
   reconcile,
   run: async (input, context) => {
-    // Authorization is intentionally before the browser rollout lookup and
-    // before the receipt claim, so refused callers do not claim idempotency keys.
     const target = await resolveOrganization(input, context);
     if (!target.ok) return target;
     return runWithToolReceipt<OrgProjectCreateOutput>(
@@ -293,8 +286,6 @@ export const orgProjectCreate = defineTool<
           );
           return projectCreateOutcome(result);
         } catch (error) {
-          // The service transaction must roll back when another same-key call
-          // settled first; only runWithToolReceipt may rebuild that receipt.
           if (error instanceof ToolReceiptSettledError) throw error;
           return { ok: false, error: orgProjectCreateServiceError(error) };
         }

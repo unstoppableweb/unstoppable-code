@@ -1,10 +1,3 @@
-// ---------------------------------------------------------------------------
-// A commit message for a cloud worktree's changes (REG-3025). Server-only.
-//
-// One bounded request through the web model gateway over the changed file
-// list; never throws. Any failure answers `Update <n> files`.
-// ---------------------------------------------------------------------------
-
 import { loggerFor } from '@/lib/logger';
 import { GatewayLlmJson } from '@/lib/memory/llm';
 

@@ -121,10 +121,6 @@ async function withOrganizationStore<T>(
   }
 }
 
-/**
- * Recommendations ask members to connect their own accounts, and the read
- * reports those accounts, so both operations need a signed-in person.
- */
 export async function accountConnectionsAvailable(
   session: WebCoreSession,
 ): Promise<boolean> {

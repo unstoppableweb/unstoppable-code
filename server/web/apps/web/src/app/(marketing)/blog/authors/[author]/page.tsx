@@ -49,13 +49,6 @@ export async function generateMetadata({
   });
 }
 
-/**
- * `/blog/authors/<id>` — author archive.
- *
- * Requires BOTH a registry entry and at least one published post. A registry
- * entry alone would publish an empty, indexable page for someone who has not
- * shipped a post yet.
- */
 export default async function BlogAuthorArchivePage({
   params,
 }: BlogAuthorParams): Promise<JSX.Element> {

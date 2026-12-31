@@ -9,11 +9,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * Recover the validated web failure destination stored in Better Auth's OAuth
- * verification row. Generic OAuth checks provider errors before parsing this
- * state itself, so the catch-all route needs this narrow read-only recovery.
- */
 export async function resolveWebProviderErrorCallback(
   requestUrl: URL,
 ): Promise<string | null> {

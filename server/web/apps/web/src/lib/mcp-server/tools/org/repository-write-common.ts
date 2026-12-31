@@ -105,12 +105,6 @@ function identityFromStoredName(
   };
 }
 
-/**
- * Resolve a confirmation label from organization-owned persisted state. A
- * repository with no persisted project or hidden row still has a safe selector
- * label; updating visibility is addressed by the canonical provider id and
- * does not require a Teams-gated installation listing.
- */
 export async function resolveOrganizationRepository(
   context: ServerAuthorizedToolContext,
   organization: ResolvedOrganization,

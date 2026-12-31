@@ -127,9 +127,7 @@ export interface SidebarDataProviderProps {
   readonly canopyOrgProjectsEnabled?: boolean;
   readonly organizations?: readonly WorkspaceContextOrganization[];
   readonly cloudEnabled?: boolean;
-  /** Direct Remote Control over the device relay is on (CAN-5985). */
   readonly directRemoteControlAvailable?: boolean;
-  /** The account key the direct Remote Control selection is stored under. */
   readonly directRemoteControlAccountKey?: string;
 }
 
@@ -148,12 +146,6 @@ const INITIAL_VALUE: SidebarValueInput = {
   surfaceProps: { onSelect: (): void => {} },
 };
 
-/**
- * Supplies the store contract to a surface that publishes sidebar state but
- * intentionally renders no sidebar frame. Full guest shells use
- * `GuestSidebarProvider`; this context-only boundary supplies the store to
- * callers that do not own app chrome.
- */
 export function SidebarContextOnlyProvider({
   children,
 }: {
@@ -169,10 +161,6 @@ export function SidebarContextOnlyProvider({
   );
 }
 
-/**
- * The guest's context switcher. Create an organization stays in its menu and
- * logs in first, through the footer's own full-navigation link (CAN-9597).
- */
 function GuestContextSwitcher(): JSX.Element {
   const pathname = usePathname();
   const search = useSearchParams().toString();
@@ -193,11 +181,6 @@ function GuestContextSwitcher(): JSX.Element {
   );
 }
 
-/**
- * The rail's footer for a visitor with no account. A real anchor, not a router
- * push: an anonymous session only merges into the account the visitor signs
- * into while its cookie survives a full navigation.
- */
 function GuestSidebarFooter(): JSX.Element {
   const pathname = usePathname();
   const search = useSearchParams().toString();
@@ -220,12 +203,6 @@ function GuestSidebarFooter(): JSX.Element {
   );
 }
 
-/**
- * The guest's empty Projects area: what an account adds, and the way to get
- * one. The host half of the shared card, which knows nothing of sign-in: the
- * return path comes from the page the guest is on, and any unsent draft is
- * kept before the browser leaves (a missing draft source is a no-op).
- */
 function GuestProjectsCard(): JSX.Element {
   const pathname = usePathname();
   const search = useSearchParams().toString();
@@ -246,7 +223,6 @@ const GUEST_POLICY: SidebarValueInput['policy'] = {
 
 const NO_ACTIVITY_SOURCES: readonly ContextActivitySource[] = [];
 
-/** A guest's rail lists no chats: only the synthetic Chats catch-all. */
 const GUEST_SNAPSHOT: RemoteControlSessionShellState = {
   ...emptyRemoteControlShellState('active'),
   workspaces: [
@@ -261,34 +237,9 @@ const GUEST_SNAPSHOT: RemoteControlSessionShellState = {
   ],
 };
 
-/** No chat row or search result exists for a guest to open. */
 function ignore(): void {}
 
-/**
- * The one line under a guest's empty Chats header (CAN-2989). The header and
- * its "+" are always listed for a guest, so a visitor with no chats learns
- * that chats exist and where to start one; the line says what the section
- * is for. Dropped by the shared section the moment a chat lists. The guest
- * rail e2e repeats this literal (an .mjs spec cannot import it).
- */
-export const GUEST_CHATS_EMPTY_LABEL = 'Your chats show up here';
-
-/**
- * The rail for a visitor with no account (CAN-2989): the brand row, New task,
- * the Marketplace nav rows, a Chats section that is always listed (its "+"
- * starts a chat; one line while it is empty), an account card where Projects
- * would list, and a Sign in footer, through the same single `AppSidebar`
- * mount.
- *
- * It reads no data: the cloud routes answer a guest as no session
- * (CAN-6924), so the Chats section lists no chats.
- * Nothing here polls a browser session or starts onboarding:
- * `NO_REMOTE_CONTROL_SESSION` stands in for the session so no descendant falls back to
- * discovering one.
- */
-/** A guest belongs to no organization; the switcher shows Personal alone. */
 const GUEST_ORGANIZATIONS: readonly WorkspaceContextOrganization[] = [];
-/** A guest has no account; no AI Credits read is keyed to it. */
 const GUEST_ACCOUNT_KEY = 'guest';
 
 export function GuestSidebarProvider({
@@ -315,9 +266,6 @@ export function GuestSidebarProvider({
     navigateToChatRoute(router, CHAT_PAGE);
   }, [closeDrawer, router]);
 
-  // The rail's context switcher shows for a guest too while the org-projects
-  // flag is on: Personal alone, with no account actions (decision
-  // 2026-11-25, as on desktop signed out).
   const { switcherEnabled } = useWorkspaceContextOrganizations();
   const value = useMemo(
     (): SidebarValueInput => ({
@@ -332,13 +280,7 @@ export function GuestSidebarProvider({
       surfaceProps: {
         onSelect: ignore,
         onCreateTask: handleCreateTask,
-        // The Chats header's "+" starts a chat exactly as New task does (same
-        // function: drawer close, history entry in the shell, router off it,
-        // no-op on /chat itself), and its presence is what keeps the header
-        // on screen while the guest has no chats yet: `SidebarSurface` keeps
-        // an empty Chats header whenever its "+" can start a chat.
         onCreateChatsSectionChat: handleCreateTask,
-        chatsSectionEmptyLabel: GUEST_CHATS_EMPTY_LABEL,
         navItemActions: sidebarNavItemActions({ closeDrawer }),
         headerSlot: brand ? <SidebarBrandRow brand={brand} /> : undefined,
         contextRowSlot: sidebarContextSwitcherAvailable({
@@ -368,7 +310,6 @@ export function GuestSidebarProvider({
       railOverride: null,
       ownsMobileTopBar: false,
       contentContainment: isChatRoutePathname(pathname) ? 'none' : 'size',
-      // Guest routes (`/chat`, the Marketplace) are all main-rail routes.
       settingsNav: null,
       activeNavKey: pluginsActiveNavKey(pathname),
     }),
@@ -399,7 +340,6 @@ function isPluginsPath(pathname: string | null): boolean {
   );
 }
 
-/** The web Workflows page and its run details (CAN-6341). */
 function isWorkflowsPagePath(pathname: string | null): boolean {
   return Boolean(
     pathname &&
@@ -419,17 +359,7 @@ function pluginsActiveNavKey(
     : 'plugins';
 }
 
-/**
- * The frame's chrome for a route before the route publishes its own. A chat
- * route always renders its own mobile top bar and declines size containment
- * (see `SidebarChrome`); saying so here, and not only from the route's layout
- * effect, keeps the server HTML from painting the frame's top bar beside the
- * route's on a phone.
- */
 function defaultChromeFor(pathname: string | null): SidebarChrome {
-  // Route defaults come from the rail treatment. A hidden route also hides
-  // the rail by default; the frame enforces hidden/settings treatment itself,
-  // so a route-published override can never resurrect the main rail there.
   const treatment = resolveRailTreatment(pathname);
   const chatRoute = isChatRoutePathname(pathname);
   return {
@@ -443,12 +373,6 @@ function defaultChromeFor(pathname: string | null): SidebarChrome {
   };
 }
 
-/**
- * The selection a chat route will publish once it claims the rail, so the
- * rows painted before that (the server HTML among them) already show it: the
- * route's own chat, or the chat surface's restored target, which the server
- * read from the selection cookie.
- */
 function chatRouteSelection(
   pathname: string | null,
   snapshot: RemoteControlSessionShellState,
@@ -490,11 +414,6 @@ function baselineSelection(
     : { kind: 'workspace', workspaceLocalId: projectId };
 }
 
-/**
- * Whether `/chat` will open on New Task, as `RemoteControlShell` decides at mount, so
- * the rail paints that row selected before the route claims it. The server
- * cannot see a pending open intent, so hydration assumes there is none.
- */
 function chatRouteOpensNewTask(
   pathname: string | null,
   cloudEnabled: boolean,
@@ -514,9 +433,6 @@ function contentState(
   anyLegPending: boolean,
   cloudOffline: boolean,
 ): SidebarSurfaceProps['contentState'] {
-  // A cloud read that failed is "contents unavailable", not "no projects":
-  // the rail lists its offline row (with Reconnect) instead of the empty one,
-  // whatever the other leg lists.
   if (cloudOffline) return 'ready';
   if (snapshot === null) return anyLegPending ? 'loading' : 'empty';
   return snapshot.workspaces.length > 0 ||
@@ -525,7 +441,6 @@ function contentState(
     : 'empty';
 }
 
-/** How long a chat route may take to claim the rail before the baseline polls. */
 const CHAT_CLAIM_GRACE_MS = 4_000;
 
 function useAwaitingChatClaim(expectingClaim: boolean): boolean {
@@ -563,19 +478,15 @@ export function SidebarDataProvider({
   const [store] = useState<SidebarStore>(() =>
     createSidebarStore(INITIAL_VALUE, defaultChromeFor(pathname)),
   );
-  // The account's own sidebar layout in this browser; a different account
-  // gets its own.
   const sectionsAccountKey =
     account?.accountKey ?? account?.email ?? GUEST_ACCOUNT_KEY;
   const sections = useMemo(
     () => createWebSidebarSectionsStore(sectionsAccountKey),
     [sectionsAccountKey],
   );
-  // After hydration, before paint: the server rendered the defaults.
   useLayoutEffect(() => {
     restoreWebSidebarSections(sections, sectionsAccountKey);
   }, [sections, sectionsAccountKey]);
-  // The account's nav row layout (Customize sidebar), restored the same way.
   const navLayout = useMemo(
     () => createWebSidebarNavLayoutStore(sectionsAccountKey),
     [sectionsAccountKey],
@@ -596,13 +507,6 @@ export function SidebarDataProvider({
   );
 
   const session = useRemoteControlBrowserSession();
-  // A signed-in `/chat` with cloud agents always claims the rail with its own
-  // session, so the baseline polls would be aborted mid-flight and only cost
-  // requests. Wait in standby for that claim; if it never comes (a chat URL
-  // that renders not-found, say), go active after a grace period. With direct
-  // Remote Control on, `/chat` claims too, and the computer it serves may be
-  // one this browser reaches directly: polling the Portal session first would
-  // give that computer a second transport (CAN-5985).
   const awaitingChatClaim = useAwaitingChatClaim(
     (cloudEnabled || directRemoteControlAvailable) &&
       tier === 'baseline' &&
@@ -611,12 +515,15 @@ export function SidebarDataProvider({
   const baselineMode =
     tier === 'live' || awaitingChatClaim ? 'standby' : 'active';
   const hydrating = useHydrating();
+  const contextOrganizations =
+    organizations ?? workspaceContextOrganizations.organizations;
   const cloud = useCloudSidebarState(cloudEnabled ? baselineMode : 'off', {
+    refreshKey: contextOrganizations
+      .map((organization) => organization.id)
+      .sort()
+      .join(),
     seed: releaseSeed,
   });
-  // Off `/chat` the rail reads no computer's rows: they were a paired
-  // desktop's Portal overview, retired with Portal (CAN-5986). `/chat` serves
-  // a directly controlled computer over its own transport (CAN-5985).
   const remoteLeg = useMemo(
     (): RemoteControlLeg => ({
       linkStatus: session.connectionStatus,
@@ -631,9 +538,6 @@ export function SidebarDataProvider({
         : mergeChatShellStates(cloud.state, remoteLeg),
     [cloud.state, remoteLeg],
   );
-  // Legs whose rows the merged snapshot fully represents, for the footer's
-  // other-context updates (CAN-3522): a degraded leg holds last-known rows and
-  // a withheld Remote Control leg has none, so neither can say work vanished.
   const activitySources = useMemo((): readonly ContextActivitySource[] => {
     const sources: ContextActivitySource[] = [];
     if (cloud.state !== null && !cloud.degraded) sources.push('cloud');
@@ -641,11 +545,6 @@ export function SidebarDataProvider({
       sources.push('remote-control');
     return sources;
   }, [cloud.state, cloud.degraded, remoteLeg]);
-  // Hydration paints the target the server read from the selection cookie;
-  // later renders restore the browser's own. The server's selection is read
-  // from the first-screen scope while hydrating only, never held in this
-  // provider's state: the app-wide payload is inline, so the scope answers
-  // the hydrating render with what the server rendered.
   const firstScreen = useFirstScreen();
   const selection = useMemo((): SidebarSelection => {
     const served = hydrating ? firstScreen?.selection : undefined;
@@ -657,8 +556,6 @@ export function SidebarDataProvider({
         : readPersistedRemoteControlTarget(CHAT_SHELL_SESSION_ID),
     );
   }, [pathname, snapshot, hydrating, firstScreen]);
-  // On a chat route the row is the route's own New Task, which needs a project
-  // of the account's to start in; elsewhere it hands off to `/chat`.
   const createTaskOffered =
     !isChatRoutePathname(pathname) ||
     (snapshot?.workspaces.some((workspace) => workspace.sharedFrom !== true) ??
@@ -705,8 +602,6 @@ export function SidebarDataProvider({
     }),
     [handOff],
   );
-  // A cloud chat has its own URL (REG-3030); other rows hand off through the
-  // persisted selection and `/chat`. See `sidebar-search-handoff.ts`.
   const handleSelect = useCallback(
     (next: SidebarSelection): void => {
       if (!next) return;
@@ -734,19 +629,10 @@ export function SidebarDataProvider({
       writeRemoteControlOpenIntent(CHAT_SHELL_SESSION_ID, 'new-task');
       preloadRemoteControlSlateEditor();
       router.push(CHAT_PAGE);
-      // Starts no create: the chat page creates on the far side.
       return undefined;
     },
     [router, store],
   );
-  // The rail's Remote Control row off `/chat`. The pairing dialog lives on
-  // `/chat`, so this hands off through the same `?pair=1` deep link the
-  // desktop's pairing modal uses (CAN-2357); the arriving page opens the
-  // code-entry dialog itself. Offered only while the polled session says
-  // pairing would help, so neither a connected user nor an account without
-  // Remote Control access sees the row.
-  // With direct Remote Control on, no session is polled here; the row still
-  // leads to `/chat`, whose dialog lists the account's computers (CAN-5985).
   const pairingOffered =
     remoteControlPairingOffered(session) || directRemoteControlAvailable;
   const ledgerFeedEnabled = useLedgerFeedNavEnabled();
@@ -756,9 +642,6 @@ export function SidebarDataProvider({
     router.push(`${CHAT_PAGE}?pair=1`);
   }, [router]);
 
-  const contextOrganizations =
-    organizations ?? workspaceContextOrganizations.organizations;
-  // Decided before mounting, so an unavailable switcher leaves no wrapper.
   const contextSwitcherAvailable = sidebarContextSwitcherAvailable({
     orgProjectsEnabled:
       canopyOrgProjectsEnabled ?? workspaceContextOrganizations.enabled,
@@ -799,8 +682,6 @@ export function SidebarDataProvider({
           closeDrawer: store.closeDrawer,
         }),
         headerSlot: brand ? <SidebarBrandRow brand={brand} /> : undefined,
-        // Every route, as `/chat` and desktop do: the last-listed rows stay,
-        // and the row says why nothing new arrives.
         additionalRows: cloudOffline ? (
           <SidebarOfflineRow
             label={CLOUD_PROJECTS_OFFLINE_LABEL}
@@ -809,7 +690,6 @@ export function SidebarDataProvider({
             reconnectTestId="sidebar-cloud-projects-reconnect"
           />
         ) : undefined,
-        // Offline, an empty list is unknown rather than empty.
         projectsUnavailable: cloudOffline,
         contextRowSlot:
           account && contextSwitcherAvailable ? (
@@ -865,9 +745,6 @@ export function SidebarDataProvider({
     [router, store],
   );
 
-  // The first render's value is the server HTML's: seed it before the frame
-  // below reads the store, so the rail's brand row and account menu are in
-  // the first paint instead of shifting the rail when the effect publishes.
   store.seedBaseline(baselineValue);
   useLayoutEffect(() => {
     store.publishBaseline(baselineValue);
@@ -892,15 +769,11 @@ export function SidebarDataProvider({
                       ])
                 }
               >
-                {/* The tab's one direct Remote Control attach, for every
-                signed-in page (CAN-5986); `/chat` reads it. */}
                 <DirectRemoteControlProvider
                   enabled={directRemoteControlAvailable}
                   accountKey={directRemoteControlAccountKey}
                   authGeneration={account?.authGeneration}
                 >
-                  {/* The selected computer's child, for the rail's Bots on
-                  every route; `/chat` and the Marketplace reuse it. */}
                   <AppDirectComputerProvider billingOn={billing !== null}>
                     <SidebarFrame>{children}</SidebarFrame>
                   </AppDirectComputerProvider>

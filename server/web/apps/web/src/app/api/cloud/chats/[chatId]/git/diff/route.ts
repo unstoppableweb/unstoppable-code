@@ -11,11 +11,6 @@ interface RouteContext {
   params: Promise<{ chatId: string }>;
 }
 
-/**
- * One path's patch in a chat's repository worktree for one scope
- * (REG-3024). Read-only and never waking; absent while this deployment does
- * not offer Cloud Git.
- */
 export const GET = cloudRoute(
   'chats/[chatId]/git/diff',
   async (request: Request, context: RouteContext) => {

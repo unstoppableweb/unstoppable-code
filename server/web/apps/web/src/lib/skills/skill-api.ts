@@ -85,8 +85,6 @@ export const CUSTOM_SKILL_INCLUDE = {
   },
   packageLink: {
     select: {
-      // `packageId` is what the public-share pin copies; the nested package
-      // is what the detail DTO summarizes.
       packageId: true,
       package: {
         select: {
@@ -209,16 +207,6 @@ export function toSharedSkillSummary(
 }
 
 export interface SharedSkillDetailOptions {
-  /**
-   * Package client version the caller declared, when this response crosses the
-   * wire. A caller that cannot read every field of the manifest is served the
-   * definition-only projection instead: a new share degrades on an old client,
-   * it never errors.
-   *
-   * `undefined` means no wire negotiation applies (server-rendered pages and
-   * other in-process callers), so the package is included as-is. A route that
-   * serves a desktop client must pass this — see the v1 skill routes.
-   */
   clientPackageVersion?: number | null;
 }
 

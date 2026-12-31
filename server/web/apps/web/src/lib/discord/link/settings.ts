@@ -1,14 +1,3 @@
-// ---------------------------------------------------------------------------
-// Settings → Connections → Discord (CAN-9007): `account.discord.link.read`,
-// `.remove`, `.pause` and `.move`.
-//
-// The read reports the person's active link with the status the channel
-// core's `evaluateChannelLink` gives it, the same evaluation the message
-// resolver runs, so the panel can't show a link as working that the
-// resolver would refuse. Only the caller's own active link ever changes; a
-// path names it and a body can't.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import type {
   AccountDiscordLinkMoveResult,
@@ -105,10 +94,6 @@ async function pairedComputers(
   );
 }
 
-/**
- * The Discord account's name, as the bot can read it now; '' when it
- * can't. Read live rather than stored: a person renames themselves.
- */
 async function discordUsername(
   config: DiscordConfig,
   discordUserId: string,
@@ -170,7 +155,6 @@ function isAttentionReason(value: string): value is DiscordLinkAttentionReason {
   return ATTENTION.has(value);
 }
 
-/** `account.discord.link.read` for an account Discord is offered to. */
 export async function readAccountDiscordLinks(
   userId: number,
 ): Promise<AccountDiscordLinks> {
@@ -200,7 +184,6 @@ export async function readAccountDiscordLinks(
       let status: DiscordAccountLink['status'] = 'active';
       let attentionReason: DiscordLinkAttentionReason | null = null;
       if (!evaluation.ok) {
-        // A revoked or expired connection is a link that ended.
         if (
           evaluation.reason === 'connection_revoked' ||
           evaluation.reason === 'connection_expired'
@@ -279,7 +262,6 @@ export type DiscordLinkWriteResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly error: 'not_found' | 'conflict' | 'ended' };
 
-/** `account.discord.link.remove`: unlink and revoke the connection together. */
 export async function removeAccountDiscordLink(
   userId: number,
   linkExternalId: string,
@@ -295,11 +277,6 @@ export async function removeAccountDiscordLink(
   return ended ? { ok: true } : { ok: false, error: 'not_found' };
 }
 
-/**
- * `account.discord.link.pause`: pauses or resumes the link's own "Discord"
- * connection, the transition External agents runs. Asking for the state it
- * is already in succeeds with no write.
- */
 export async function setAccountDiscordLinkPaused(
   userId: number,
   linkExternalId: string,
@@ -341,12 +318,6 @@ class MoveRefused extends Error {
   }
 }
 
-/**
- * `account.discord.link.move`: Change computer, with no new Discord sign-in
- * (the Discord user stays proven, and both computers are the person's own).
- * In one transaction: the connection's policy now names the new computer,
- * then the link points at it. A paused link stays where it is.
- */
 export async function moveAccountDiscordLink(
   userId: number,
   linkExternalId: string,

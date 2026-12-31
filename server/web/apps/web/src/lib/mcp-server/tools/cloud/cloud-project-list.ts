@@ -144,8 +144,6 @@ export async function runCloudProjectList(
           createdAt: row.createdAt.toISOString(),
           id: row.id,
         };
-        // As the web listing (REG-3091), a deleted organization's projects
-        // are not listed, not filed under Personal.
         if (
           row.ownerOrganization !== null &&
           row.ownerOrganization.deletedAt !== null

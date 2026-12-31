@@ -27,11 +27,6 @@ function unavailable(): { ok: false; error: ToolError } {
   };
 }
 
-/**
- * One worktree's hooks, read live from `worktree:activity-entities`. The
- * caller authorizes the task first; this read never widens that scope. A
- * failed or malformed read is `unavailable`, never an empty list.
- */
 export async function readConnectedTaskHooks(
   remote: ResolvedRemote,
   identity: { localWorkspaceId: string; localTaskId: string },
@@ -95,7 +90,6 @@ export const connectedTaskHookListRoute: ConnectedHostRoute<
       );
       if (!loaded.ok) return loaded;
       if (loaded.value.task.taskId !== input.taskId) return remoteNotFound();
-      // A no-repository task has no worktree, so it has no hooks to read.
       const read =
         loaded.value.identity.kind === 'work_entry'
           ? { ok: true as const, hooks: [] }

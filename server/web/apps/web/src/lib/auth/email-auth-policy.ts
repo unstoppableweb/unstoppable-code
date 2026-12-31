@@ -29,7 +29,6 @@ export function deniedEmailAuthPath(path: string): boolean {
   );
 }
 
-/** Shared by HTTP hooks and direct auth.api callers; no request-presence bypass. */
 export async function requireEmailAuthEnabled(): Promise<void> {
   if (!(await isEmailPasswordAuthEnabledForAnonymous())) {
     throw new APIError('NOT_FOUND', {

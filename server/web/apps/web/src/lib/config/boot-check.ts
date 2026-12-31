@@ -1,16 +1,3 @@
-// ---------------------------------------------------------------------------
-// The boot check (CAN-7958).
-//
-// `docker/start.mjs` runs it before starting the Next server, from the
-// esbuild bundle `dist/env-check.mjs` (`pnpm run build:env-check`): the
-// runner image has no TypeScript sources. It names every missing or invalid
-// setting in one error, logs the active profile and the warnings, and never
-// prints a setting's value.
-//
-// Its import closure is guarded by `docker/env-check-bundle.test.mjs`: this
-// directory, zod, the flag override module and the flag registries.
-// ---------------------------------------------------------------------------
-
 import { flagsFileFindings } from '../feature-flags/overrides';
 import {
   parseProfile,
@@ -33,7 +20,6 @@ export interface BootCheckResult {
   readonly warnings: readonly EnvFinding[];
 }
 
-/** Runs every boot rule for `env` without throwing or logging. */
 export function checkBootEnv(env: EnvSource = process.env): BootCheckResult {
   const profile = parseProfile(env);
   if (profile === null) {
@@ -88,10 +74,6 @@ export class BootEnvError extends Error {
   }
 }
 
-/**
- * Throws a {@link BootEnvError} naming every problem, after writing the
- * active profile and each warning to `log`.
- */
 export function assertBootEnv(
   env: EnvSource = process.env,
   log: (line: string) => void = (line) => {

@@ -24,11 +24,6 @@ export type ComputersAuthorization =
   | { ok: true; user: HostedAdmissionUser }
   | { ok: false; response: Response };
 
-/**
- * Hosted agents and computers (CAN-5985): the session, the External agents
- * gate, the computers gate and, for writes, the exact-origin check, then the
- * account facts hosted admission reads.
- */
 export async function authorizeComputersRequest(
   request: Request,
   options: { write: boolean },
@@ -50,14 +45,6 @@ export async function authorizeComputersRequest(
   return user ? { ok: true, user } : notFound;
 }
 
-/**
- * Computers as hosted agents see them: fresh relay presence merged with
- * persisted links. A link alone never shows a computer online, and when
- * presence cannot be read every row is shown offline. Pending removals are
- * retried in the background.
- *
- * Portal is retired (CAN-5986): every row is a relay peer or a hosted link.
- */
 export async function listHostedComputers(
   user: HostedAdmissionUser,
   runtime: Pick<HostedRemoteRuntime, 'observeComputers' | 'revoker' | 'pool'>,

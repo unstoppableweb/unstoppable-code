@@ -17,10 +17,6 @@ function isEditable(target: EventTarget | null): boolean {
   );
 }
 
-/**
- * Focuses a page's search field when `/` is pressed outside another field,
- * as on most documentation and blog sites. Renders nothing.
- */
 export function ContentSearchShortcut({
   inputId,
 }: ContentSearchShortcutProps): null {

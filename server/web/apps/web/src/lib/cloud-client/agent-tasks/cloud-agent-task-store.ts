@@ -1,19 +1,3 @@
-/**
- * The browser's background tasks of every cloud chat (CAN-4050 part A),
- * outside the transcript: an output tail that changes every second must not
- * re-project a transcript or the shell state.
- *
- * Sources publish the Core task rows they hold and the newest
- * `stateVersion` of each task wins, so the bootstrap's history, a legacy
- * stream's fold and a v2 conversation's fold agree whatever order they land
- * in. Only background rows are kept (see `cloud-background-tasks.ts`), but
- * every task's newest version is recorded before that filter, so a task that
- * was never listed, stopped being background work or was evicted cannot come
- * back from an older row.
- * CAN-5206 extends this store with task reads for chats the browser is not
- * bound to; `cloud-agent-task-reconciler.ts` (CAN-5279) re-reads Core's task
- * list for chats it shows live work for.
- */
 import type { BackgroundTask } from '@canopy/protocol/background-tasks';
 import { isAgentTaskTerminalStatus } from '@canopy/protocol/cloud-session';
 import {
@@ -32,72 +16,44 @@ import {
   type CloudAgentTaskControls,
 } from './cloud-agent-task-stop-requests';
 
-/** Finished background tasks a chat keeps for its Activity section. */
 const SETTLED_TASKS_PER_CHAT = 100;
-/**
- * Versions a chat remembers for tasks it holds no row for (never background
- * work, no longer background work, or evicted). The least recently updated
- * go first past the cap.
- */
 const UNLISTED_VERSIONS_PER_CHAT = 1_000;
 
 const EMPTY_TASKS: readonly BackgroundTask[] = [];
 const EMPTY_COUNTS: ReadonlyMap<string, number> = new Map();
 const EMPTY_ROWS: ReadonlyMap<string, CloudAgentTask> = new Map();
 const NO_CONTROLS: CloudAgentTaskControls = { stop: false, stopAll: false };
-/** How long a failed controls read waits before a new stoppable task retries it. */
 const CONTROLS_RETRY_MS = 30_000;
 
 interface ChatEntry {
   readonly rows: ReadonlyMap<string, CloudAgentTask>;
   readonly tasks: readonly BackgroundTask[];
-  /** The newest `stateVersion` of every task seen, least recently updated first. */
   readonly versions: ReadonlyMap<string, bigint>;
 }
 
 export interface CloudAgentTaskStore {
-  /** Merges `tasks` into `chatId`'s rows; returns true when anything changed. */
   readonly publish: (
     chatId: string,
     tasks: Iterable<CloudAgentTask>,
   ) => boolean;
-  /**
-   * Merges a task fold's rows. A fold's map is immutable, so the same map
-   * published again is skipped without reading it.
-   */
   readonly publishRows: (
     chatId: string,
     rows: ReadonlyMap<string, CloudAgentTask>,
   ) => void;
-  /** The chat's background tasks, newest change first; stable until it changes. */
   readonly chatTasks: (chatId: string) => readonly BackgroundTask[];
-  /** The Core row behind a listed background task. */
   readonly row: (taskId: string) => CloudAgentTask | undefined;
-  /** The chat a listed background task belongs to. */
   readonly chatOf: (taskId: string) => string | undefined;
-  /**
-   * The stops the chat's Core offers this viewer (CAN-5205), read once a
-   * stoppable task appears; none until then.
-   */
   readonly controls: (chatId: string) => CloudAgentTaskControls;
-  /** Records the chat's controls and re-derives which of its tasks can stop. */
   readonly setControls: (
     chatId: string,
     controls: CloudAgentTaskControls,
   ) => void;
-  /** Live background tasks per chat, only chats with at least one. */
   readonly liveCounts: () => ReadonlyMap<string, number>;
-  /** The ids of the chat's background tasks this browser shows as live. */
   readonly liveTaskIds: (chatId: string) => readonly string[];
   readonly subscribe: (listener: () => void) => () => void;
-  /**
-   * Reads controls over the web core while `webCore` answers a connection
-   * (CAN-6107); returns the removal, after which they read the route again.
-   */
   readonly connectWebCore: (
     webCore: () => WebCoreConnection | null,
   ) => () => void;
-  /** Forgets every chat (sign-out or account switch). */
   readonly reset: () => void;
 }
 
@@ -141,10 +97,6 @@ function sameCounts(
   return true;
 }
 
-/**
- * Whether the user may stop `task` from the chat: Core says it can, the chat
- * offers Stop, and it is not a Codex child agent (desktop offers none, D2).
- */
 export function cloudTaskStoppable(
   task: CloudAgentTask,
   controls: CloudAgentTaskControls,
@@ -165,7 +117,6 @@ function stoppableLive(task: CloudAgentTask): boolean {
 }
 
 export interface CloudAgentTaskStoreOptions {
-  /** Reads a chat's stop controls; absent, no chat ever offers Stop. */
   readonly loadControls?: (
     chatId: string,
     webCore: WebCoreConnection | null,
@@ -179,7 +130,6 @@ export function createCloudAgentTaskStore(
   const { loadControls, now = Date.now } = options;
   let chats = new Map<string, ChatEntry>();
   let controlsByChat = new Map<string, CloudAgentTaskControls>();
-  // A pending read, or when the last one failed.
   let controlReads = new Map<string, 'pending' | number>();
   let generation = 0;
   let webCore: () => WebCoreConnection | null = () => null;
@@ -298,7 +248,6 @@ export function createCloudAgentTaskStore(
       controlsByChat = new Map(controlsByChat).set(chatId, controls);
       const entry = chats.get(chatId);
       if (entry !== undefined) {
-        // Rows, task versions and the eviction floor stay as they are.
         chats = new Map(chats).set(chatId, {
           ...entry,
           tasks: cloudBackgroundTasks(entry.rows.values(), optionsFor(chatId)),
@@ -337,7 +286,6 @@ export function createCloudAgentTaskStore(
   return store;
 }
 
-/** The task rows a history read attached to their spawn calls. */
 export function toolActivityAgentTasks(
   activity: readonly CloudCoreToolActivity[],
 ): CloudAgentTask[] {
@@ -351,6 +299,5 @@ export function toolActivityAgentTasks(
   );
 }
 
-/** The page's one store; `useCloudWorkspaces` resets it when the account changes. */
 export const cloudAgentTaskStore: CloudAgentTaskStore =
   createCloudAgentTaskStore({ loadControls: readCloudAgentTaskControls });

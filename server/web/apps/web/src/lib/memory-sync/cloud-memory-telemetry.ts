@@ -9,7 +9,6 @@ import type { CloudMemoryAdmission } from './cloud-memory-policy';
 const logger = loggerFor('cloud-memory-counts');
 export type CloudMemoryOperation = 'search' | 'read' | 'save';
 
-/** Fixed enums and numeric aggregates only. Never accept metadata or errors. */
 function record(input: {
   operation: CloudMemoryOperation;
   engine: CloudMemoryAdmission['engine'];
@@ -35,13 +34,9 @@ function record(input: {
               : 'gte_5s',
       inputBytes: input.inputBytes,
       outputBytes: input.outputBytes,
-      // These operations invoke no model. Consolidation/provider spend is a
-      // separate aggregate source; do not attribute it to a chat/tool call.
       modelCostMicrounits: 0,
     });
-  } catch {
-    // Observability availability must not change an operation's result.
-  }
+  } catch {}
 }
 
 export async function observeCloudMemoryOperation<T>(input: {
@@ -55,9 +50,7 @@ export async function observeCloudMemoryOperation<T>(input: {
   let engine: CloudMemoryAdmission['engine'] = 'unknown';
   try {
     engine = (await cloudReadAdmission(input.session, input.scope)).engine;
-  } catch {
-    // The actual operation still performs and reports its authorization.
-  }
+  } catch {}
   try {
     const result = await input.run();
     record({
@@ -83,7 +76,6 @@ export async function observeCloudMemoryOperation<T>(input: {
   }
 }
 
-/** A known memory call filtered out before dispatch; discovery is excluded. */
 export async function recordCloudMemoryRefusal(input: {
   operation: CloudMemoryOperation;
   session: WebCoreSession;
@@ -95,8 +87,6 @@ export async function recordCloudMemoryRefusal(input: {
   let engine: CloudMemoryAdmission['engine'] = 'unknown';
   try {
     engine = (await cloudReadAdmission(input.session, input.scope)).engine;
-  } catch {
-    /* unavailable engine evidence stays unknown */
-  }
+  } catch {}
   record({ ...input, engine, started, outcome: 'refusal', outputBytes: 0 });
 }

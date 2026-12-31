@@ -2,7 +2,7 @@
 title: 'Settings worth reviewing once'
 description: 'The desktop settings to check once: providers, default models, permissions, branch names, notifications, privacy, appearance, and start page.'
 date: 2026-11-03
-updated: 2026-12-17
+updated: 2026-12-28
 author: drew-steadman
 category: getting-started
 keywords:
@@ -30,7 +30,7 @@ Open **Settings** with the gear beside your name at the bottom of the sidebar, o
 
 When a task gets a worktree, the app names its branch for you. Under **Git**, in the **Tools** group, set a **Branch name prefix**: your **GitHub username**, a **Custom** prefix such as your initials, or **None**.
 
-Under **Writing instructions** on the same page, tell agents how to write **Branch names**, **Commit messages**, and **Pull requests**. Under **Commits and pull requests**, turn on **Split PR** to have the app offer to split a large pull request into smaller, stacked ones. **Split PR threshold** sets how many changed lines it takes before the offer appears.
+Under **Writing instructions** on the same page, tell agents how to write **Branch names**, **Commit messages**, and **Pull requests**. Under **Commits and pull requests**, **Split PR** is on by default, so the app offers to split a large pull request into smaller, stacked ones. **Split PR threshold** sets how many changed lines it takes before the offer appears. Turn off **Split PR** if you don't want the offer.
 
 ## Notifications
 
@@ -46,7 +46,7 @@ Some features send content to Unstoppable servers whatever you choose under **Pr
 
 ## Appearance
 
-**Appearance**, under **App**, sets how the app looks: **Color mode**, **Theme**, and **Interface scale**. **Chat detail** sets how much of an agent's work a chat shows: **Detailed** gives each step its own row, **Standard** folds steps into one row and shows the latest few while an agent works, and **Compact** shows one line of what the agent is doing. **Sidebar** switches between **Default** rows and **Advanced** rows with branch and pull request details.
+**Appearance**, under **App**, sets how the app looks: **Color mode**, **Theme**, and **Interface scale**. **Chat detail** sets how much of an agent's work a chat shows: **Default** groups steps in one row you can expand, and **Detailed** shows each step in its own row. **Sidebar** switches between **Default** rows and **Advanced** rows with branch and pull request details.
 
 ## A project's start page
 

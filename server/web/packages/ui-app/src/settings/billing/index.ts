@@ -1,8 +1,3 @@
-// Billing (AI Credits) settings: the page modules the hosted page registry
-// loads, the shared sections web routes render, the payment area, and the
-// slots a web host fills with its inline financial UI. Deliberately narrow:
-// nothing here imports Stripe, `@canopy/ui-app/billing` payment forms, charts
-// or the financial editors, which stay in the web app.
 export { AccountBillingPage } from './AccountBillingPage';
 export { AccountInvoicePage } from './AccountInvoicePage';
 export { OrganizationInvoicePage } from './OrganizationInvoicePage';

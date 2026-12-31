@@ -12,29 +12,17 @@ import {
 } from '../../definitions';
 import { inherentOperationErrorSchema } from '../shared';
 
-/*
- * The pull request watcher's refresh ledger (`github_refresh_ledger`,
- * CAN-9912): per worktree, when Electron main's poller last tried, last
- * succeeded and should next look at GitHub. core-daemon is the file's only
- * reader and writer; main reads and records an entry through these
- * operations as the launching desktop's proven peer. Entries are advisory
- * schedule hints, never pull request data, paths or credentials.
- */
-
-/** Only the launching desktop's proven peer holds it. */
 export const CORE_PULL_REQUEST_WATCH_LEDGER_GRANTS = {
   host: 'core.pullRequest.watchLedger.host',
 } as const;
 
 const ID = z.string().min(1).max(512);
-/** An ISO time the store wrote; it reads back only ones `Date.parse` accepts. */
 const TIMESTAMP = z.string().min(1).max(64);
 const EPOCH_MS = z.number().int().nonnegative().max(8.64e15);
 
 const TargetFields = {
   projectId: ID,
   worktreeId: ID,
-  /** The worktree's creation time; a different one names a new worktree. */
   createdAt: z.string().min(1).max(128).optional(),
 };
 
@@ -57,7 +45,6 @@ export const CorePullRequestWatchLedgerReadParamsSchema = z.strictObject({
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
 
-/** `entry` is null when the worktree has none, or one for another creation. */
 export const CorePullRequestWatchLedgerReadResultSchema = z.strictObject({
   entry: CorePullRequestWatchLedgerEntrySchema.nullable(),
 });
@@ -85,7 +72,6 @@ export const CorePullRequestWatchLedgerRecordParamsSchema = z.strictObject({
   _meta: CanopyUnkeyedInstructionRequestMetadataSchema.optional(),
 });
 
-/** The entry as stored, with a failure's `retryAfterAt`. */
 export const CorePullRequestWatchLedgerRecordResultSchema = z.strictObject({
   entry: CorePullRequestWatchLedgerEntrySchema,
 });
@@ -121,7 +107,6 @@ export const CORE_PULL_REQUEST_WATCH_LEDGER_QUERY_DEFINITIONS =
 
 export const CORE_PULL_REQUEST_WATCH_LEDGER_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
-    // A failure counts once per call, so a retried record is not idempotent.
     'core.pullRequest.watchLedger.record': defineCanopyInstruction({
       plane: 'core',
       domain: 'pullRequest',

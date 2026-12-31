@@ -1,9 +1,3 @@
-// ---------------------------------------------------------------------------
-// Add repository on the client (Task 6): the combine routes' paths, a strict
-// reader for their `{ operation, worktree }` answer, the combine's standing,
-// and the picker's candidate projects. Browser-safe and pure.
-// ---------------------------------------------------------------------------
-
 import {
   CLOUD_WORKTREE_COMBINE_FAILURE_COPY,
   CLOUD_WORKTREE_COMBINE_STATUSES,
@@ -27,10 +21,6 @@ function isRevision(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
-/**
- * `POST` starts or resumes; `…/<operationId>` reads; `…/cancel` cancels.
- * Backend-relative: the combine routes are versioned (`/api/v1/cloud/…`).
- */
 export function cloudWorktreeCombinePath(
   worktreeExternalId: string,
   operationId?: string,
@@ -109,11 +99,9 @@ function readOperation(
 
 export interface CloudWorktreeCombineAnswer {
   readonly operation: CloudWorktreeCombineOperationDto;
-  /** The worktree as the answer saw it; null when it could not be read. */
   readonly worktree: CloudWorktreeSummaryDto | null;
 }
 
-/** A combine route's answer, or null when its operation is unreadable. */
 export function readCloudWorktreeCombineAnswer(
   body: unknown,
 ): CloudWorktreeCombineAnswer | null {
@@ -123,14 +111,11 @@ export function readCloudWorktreeCombineAnswer(
   return { operation, worktree: readWorktreeSummary(body.worktree) };
 }
 
-/** What a saved attempt's status means for the dialog. */
 export interface CloudWorktreeCombineStanding {
   readonly intent: 'neutral' | 'attention' | 'destructive' | 'positive';
   readonly title: string;
   readonly message: string;
-  /** Polling or a resume can still move it forward. */
   readonly canResume: boolean;
-  /** A cancel is still possible: nothing is decided yet. */
   readonly canCancel: boolean;
 }
 
@@ -196,9 +181,7 @@ export function cloudWorktreeCombineStanding(
   }
 }
 
-/** A project the picker may offer, as the cloud listing describes it. */
 export interface CloudWorktreeCombineProject {
-  /** `cloud:ws:<externalId>`. */
   readonly localId: string;
   readonly externalId: string;
   readonly name: string;
@@ -206,14 +189,11 @@ export interface CloudWorktreeCombineProject {
   readonly ownerOrganizationId: string | null;
   readonly ready: boolean;
   readonly providerRepoId: string | null;
-  /** Repositories it holds: 1 for one repository. */
   readonly repoCount: number;
   readonly temporary: boolean;
-  /** A synthetic shared-with-me row: never a destination. */
   readonly sharedFrom: boolean;
 }
 
-/** The picker's option: the shared shape keyed by the project's external id. */
 export interface CloudWorktreeCombineOption {
   readonly id: string;
   readonly name: string;
@@ -223,12 +203,6 @@ export interface CloudWorktreeCombineOption {
   readonly temporary: boolean;
 }
 
-/**
- * Candidates: other READY repository projects with the same owner. The
- * server revalidates access, deduplicates repositories and refuses a project
- * that adds nothing; here a one-repository project of the source's own
- * repository is left out because it can never add one.
- */
 export function cloudWorktreeCombineOptions(
   source: CloudWorktreeCombineProject,
   projects: readonly CloudWorktreeCombineProject[],

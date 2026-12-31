@@ -15,7 +15,6 @@ import {
 
 const logger = loggerFor('tracked-workspaces/project-lifecycle-events');
 
-/** Users nudged for one project-wide event, at most. */
 const PROJECT_AUDIENCE_MAX = 500;
 
 const EVENT_TYPE: Record<
@@ -33,7 +32,6 @@ const EVENT_TYPE: Record<
   deleted: 'DELETED',
 };
 
-/** The users a project-wide event reaches: its owner and every live device. */
 async function projectAudience(
   tx: Prisma.TransactionClient,
   trackedWorkspaceId: number,
@@ -56,12 +54,6 @@ async function projectAudience(
   return [...users];
 }
 
-/**
- * The next position in a project's feed. The UPDATE holds the project row's
- * lock until the caller commits, so a concurrent event for the same project
- * waits and takes the following position: positions commit in order. Raw
- * SQL leaves `updated_at` alone, which project summaries report.
- */
 async function nextEventPosition(
   tx: Prisma.TransactionClient,
   trackedWorkspaceId: number,
@@ -78,12 +70,6 @@ async function nextEventPosition(
   return row;
 }
 
-/**
- * Append one event to a project's lifecycle feed and nudge its readers with
- * a `project.lifecycle` realtime signal. Both writes join the caller's
- * transaction, so the nudge (a NOTIFY) is delivered only if it commits.
- * `audienceUserId` keeps an event about one user's checkout to that user.
- */
 export async function recordProjectLifecycleEvent(
   tx: Prisma.TransactionClient,
   input: {
@@ -128,7 +114,6 @@ export async function recordProjectLifecycleEvent(
   }
 }
 
-/** Where a project's feed stands: the cursor of its latest event. */
 export async function currentProjectEventCursor(
   tx: Prisma.TransactionClient,
   trackedWorkspaceId: number,
@@ -143,7 +128,6 @@ export async function currentProjectEventCursor(
   });
 }
 
-/** One page of a project's events the viewer may read, oldest first. */
 export async function readProjectLifecycleEvents(
   client: Prisma.TransactionClient,
   input: {

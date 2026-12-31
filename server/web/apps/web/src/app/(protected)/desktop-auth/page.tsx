@@ -48,10 +48,6 @@ export default async function DesktopAuthPage({
         ? parsedRecoveryParams?.state
         : (params.state ?? recoveryParams?.state);
   if (!session) {
-    // Fallback for the protected-layout redirect (layouts and pages render in
-    // parallel, so this can win the race): preserve the desktop OAuth params in
-    // the callbackURL exactly like the layout does, or the round trip strands
-    // the user on /desktop-auth with no params after sign-in.
     const query = new URLSearchParams();
     for (const [key, value] of Object.entries(params)) {
       if (typeof value === 'string') query.set(key, value);
@@ -72,9 +68,7 @@ export default async function DesktopAuthPage({
             .digest('hex')
             .slice(0, 16)
         : null;
-  } catch {
-    // Correlation is diagnostic-only and must not prevent consent rendering.
-  }
+  } catch {}
 
   recordDesktopOAuthDiagnostic(logger, 'info', 'desktop_oauth_param_source', {
     correlationId,
@@ -84,10 +78,6 @@ export default async function DesktopAuthPage({
   const brand = await getBrandForCurrentRequest();
 
   return (
-    // `min-h-full`, not `min-h-[60vh]`: inside the app chrome's fixed-height
-    // scrolling region the panel centres against its own region rather than a
-    // fraction of the viewport, which otherwise left it sitting high with dead
-    // space beneath.
     <main className="flex min-h-full items-center justify-center px-4 py-12">
       <DesktopAuthPanel
         userName={session.user.name}

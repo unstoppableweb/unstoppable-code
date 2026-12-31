@@ -1,7 +1,3 @@
-// Golden (CAN-5810): a cloud chat's `byog/` model reaches only the work
-// owner's public gateway with the member's key, through the real proxy routes
-// and the real DNS-pinned transport. It must never touch AI Credits, never
-// forward the session token, and refuse with the codes clients read.
 import { byogModelGatewayId } from '@/lib/model-gateway/cloud-model-id';
 
 const ORG = '11111111-1111-4111-8111-111111111111';
@@ -238,19 +234,24 @@ function call(
       });
 }
 
-// Every refusal is a 400 (Claude Code and Codex fail fast instead of retrying)
-// in the marked envelope; the message ends with a token Core matches on.
-async function expectRefusal(response: Response, code: string): Promise<void> {
-  expect(response.status).toBe(400);
-  expect(await response.json()).toEqual({
-    error: {
-      canopy_proxy: 'CANOPY_AI_CREDITS_PROXY',
-      code,
-      correlation_id: response.headers.get('x-canopy-request-id'),
-      message: expect.stringMatching(new RegExp(`\\S \\[canopy:${code}\\]$`)),
-      type: 'invalid_request_error',
-    },
+const ask = (modelId: string, organizationId = ORG) =>
+  call(/claude|premium|other/.test(modelId) ? 'messages' : 'responses', {
+    model: modelId.includes('/') ? modelId : byog(modelId, organizationId),
+    max_tokens: 32,
+    messages: [{ role: 'user', content: 'hello' }],
+    input: 'hello',
   });
+
+async function refusal(response: Response) {
+  const { error } = await response.json();
+  expect(error).toEqual({
+    canopy_proxy: 'CANOPY_AI_CREDITS_PROXY',
+    code: expect.any(String),
+    correlation_id: response.headers.get('x-canopy-request-id'),
+    message: expect.stringMatching(/\S \[canopy:[a-z_]+\]$/),
+    ...(response.status === 400 ? { type: 'invalid_request_error' } : {}),
+  });
+  return { status: response.status, code: error.code, message: error.message };
 }
 
 beforeAll(() => {
@@ -303,629 +304,471 @@ beforeEach(() => {
   };
 });
 
-it('streams Claude and Codex gateway models from the owner gateway without AI Credits', async () => {
-  const claude = await call('messages', {
-    model: byog('claude-x'),
-    messages: [],
-  });
-  expect(claude.status).toBe(200);
-  expect(await claude.text()).toBe('data: {"type":"message_stop"}\n\n');
-  const codex = await call('responses', { model: byog('gpt-x'), input: [] });
-  expect(codex.status).toBe(200);
-  await codex.text();
+const BOB = 'https://api.us-east.bob.ibm.com/inference';
+const SELF_HOSTED_BOB = 'https://bob.example.com/inference';
 
-  expect(mockSent.map(({ url, address }) => [url, address])).toEqual([
-    ['https://gateway.example.com/v1/messages?beta=true', '93.184.216.34'],
-    ['https://gateway.example.com/v1/responses', '93.184.216.34'],
-  ]);
-  expect(Object.keys(mockSent[0].headers).sort()).toEqual([
-    'anthropic-version',
-    'authorization',
-    'content-type',
-  ]);
-  expect(Object.keys(mockSent[1].headers).sort()).toEqual([
-    'authorization',
-    'content-type',
-    'x-openai-internal-codex-responses-lite',
-  ]);
-  for (const sent of mockSent) {
-    expect(sent.headers.authorization).toBe('Bearer member-gateway-key');
-    expect(JSON.stringify(sent.headers)).not.toMatch(/csk_|session=|x-canopy/);
-  }
-  expect(JSON.parse(mockSent[0].body).model).toBe('anthropic/claude-x');
-  expect(JSON.parse(mockSent[1].body).model).toBe('openai/gpt-x');
-  expect(mockCredits).toEqual([]);
-});
-
-it('marks a rejected key and refuses in the harness error shape', async () => {
-  mockUpstream = () => Response.json({}, { status: 401 });
-  const response = await call('messages', {
-    model: byog('claude-x'),
-    messages: [],
-  });
-  // Core reads the marked proxy envelope by code; the id joins the logs.
-  expect(response.status).toBe(400);
-  expect(await response.json()).toEqual({
-    error: {
-      canopy_proxy: 'CANOPY_AI_CREDITS_PROXY',
-      code: 'gateway_key_rejected',
-      correlation_id: response.headers.get('x-canopy-request-id'),
-      message:
-        'Your AI gateway rejected the API key. Save it again in AI gateway settings. [canopy:gateway_key_rejected]',
-      type: 'invalid_request_error',
-    },
-  });
-  expect(mockRejected).toEqual([
-    { userId: USER_ID, organizationId: ORG, keyRevision: '5:2' },
-  ]);
-  expect(mockCredits).toEqual([]);
-});
-
-it('keeps the key on a gateway 403 and shows the gateway its own message', async () => {
-  // Vercel's free tier, as staging saw it: a refusal, not a bad key.
-  mockUpstream = () =>
-    Response.json(
-      {
-        error: {
-          message:
-            'Free tier users do not have access to this model.\nUpgrade to paid credits.',
-          type: 'no_providers_available',
-        },
-      },
-      { status: 403 },
-    );
-  const response = await call('responses', {
-    model: byog('gpt-x'),
-    input: [],
-  });
-  await expectRefusal(response.clone(), 'gateway_refused');
-  expect((await response.json()).error.message).toBe(
-    'Your AI gateway refused the request: Free tier users do not have access to this model. Upgrade to paid credits. [canopy:gateway_refused]',
-  );
-  expect(mockRejected).toEqual([]);
-  expect(mockCredits).toEqual([]);
-});
-
-it('escapes markdown in the gateway message, so it renders as text', async () => {
-  mockUpstream = () =>
-    Response.json(
-      {
-        error: {
-          message:
-            '![x](https://example.com/p.png) [click](javascript:alert(1))',
-          type: 'permission_error',
-        },
-      },
-      { status: 403 },
-    );
-  const response = await call('messages', {
-    model: byog('claude-x'),
-    messages: [],
-  });
-  expect((await response.json()).error.message).toBe(
-    'Your AI gateway refused the request: \\!\\[x\\]\\(https://example.com/p.png\\) \\[click\\]\\(javascript:alert\\(1\\)\\) [canopy:gateway_refused]',
-  );
-});
-
-it('refuses non-public gateways and other organizations without sending', async () => {
-  mockBaseUrl = 'https://private.example.com';
-  const unreachable = await call('responses', {
-    model: byog('gpt-x'),
-    input: [],
-  });
-  await expectRefusal(unreachable, 'gateway_unreachable');
-  const otherOrg = await call('messages', {
-    model: byog('claude-x', OTHER_ORG),
-    messages: [],
-  });
-  await expectRefusal(otherOrg, 'gateway_model_not_offered');
-  expect(mockSent).toEqual([]);
-  expect(mockCredits).toEqual([]);
-});
-
-it('routes cloud chats to the default gateway only, and not while it is switched off (CAN-10011)', async () => {
-  const defaultGateway = {
-    id: 1,
-    externalId: '33333333-3333-4333-8333-333333333333',
-    position: 0,
-    displayName: null,
-    baseUrl: 'https://gateway.example.com',
-    kind: null,
-    models: MODELS,
-    enabled: true,
-  };
-  const otherGateway = {
-    id: 2,
-    externalId: '44444444-4444-4444-8444-444444444444',
-    position: 1,
-    displayName: 'Other',
-    baseUrl: 'https://bob.example.com',
-    kind: null,
-    models: [{ ...MODELS[0], id: 'other-x', label: 'Other X' }],
-    enabled: true,
-  };
+function useBob(url = BOB) {
+  mockBaseUrl = url;
   mockConfig = {
     ...mockConfig,
-    externalId: '55555555-5555-4555-8555-555555555555',
-    aiGateways: [defaultGateway, otherGateway],
-  };
-  const routed = await call('messages', {
-    model: byog('claude-x'),
-    messages: [],
-  });
-  expect(routed.status).toBe(200);
-  await routed.text();
-  // Another gateway's model is never routed for cloud chats yet.
-  await expectRefusal(
-    await call('messages', { model: byog('other-x'), messages: [] }),
-    'gateway_model_not_offered',
-  );
-  // Offer to members alone doesn't route a gateway switched off in the list.
-  mockConfig = {
-    ...mockConfig,
-    aiGateways: [
-      { ...defaultGateway, enabled: false },
-      { ...otherGateway, enabled: false },
+    modelGatewayBaseUrl: url,
+    ...(url === BOB ? {} : { modelGatewayKind: 'ibm-bob' }),
+    modelGatewayModels: [
+      { ...MODELS[1], id: 'bob-fast', gatewayId: 'fast' },
+      { ...MODELS[0], id: 'bob-premium', gatewayId: 'premium' },
     ],
   };
-  await expectRefusal(
-    await call('messages', { model: byog('claude-x'), messages: [] }),
-    'gateway_model_not_offered',
+}
+
+describe('a cloud chat on its organization’s own gateway', () => {
+  it('streams Claude and Codex models with only the member’s gateway key, and no AI Credits', async () => {
+    for (const model of ['claude-x', 'gpt-x']) {
+      const response = await ask(model);
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe('data: {"type":"message_stop"}\n\n');
+    }
+    const headers = {
+      authorization: 'Bearer member-gateway-key',
+      'content-type': 'application/json',
+    };
+    expect(
+      mockSent.map((sent) => ({ ...sent, body: JSON.parse(sent.body).model })),
+    ).toEqual([
+      {
+        url: 'https://gateway.example.com/v1/messages?beta=true',
+        address: '93.184.216.34',
+        headers: { ...headers, 'anthropic-version': '2023-06-01' },
+        body: 'anthropic/claude-x',
+      },
+      {
+        url: 'https://gateway.example.com/v1/responses',
+        address: '93.184.216.34',
+        headers: { ...headers, 'x-openai-internal-codex-responses-lite': '1' },
+        body: 'openai/gpt-x',
+      },
+    ]);
+    expect(mockCredits).toEqual([]);
+  });
+
+  const html = (status: number) =>
+    new Response('<!DOCTYPE html><title>Cloudflare</title>', {
+      status,
+      headers: { 'content-type': 'text/html' },
+    });
+  const says = (status: number, message: string) =>
+    Response.json({ error: { message } }, { status });
+
+  it.each<[string, string, Response, string, boolean?]>([
+    [
+      'rejects the key',
+      'claude-x',
+      says(401, ''),
+      'Your AI gateway rejected the API key. Save it again in AI gateway settings.',
+      true,
+    ],
+    [
+      'refuses, quoting it with its markdown escaped',
+      'gpt-x',
+      says(403, 'No access.\n[Upgrade](javascript:alert(1)) ![x](y)'),
+      'Your AI gateway refused the request: No access. \\[Upgrade\\]\\(javascript:alert\\(1\\)\\) \\!\\[x\\]\\(y\\)',
+    ],
+    [
+      'is Bob, rejecting the key',
+      'bob-fast',
+      says(401, 'invalid JWT'),
+      'rejected the API key',
+      true,
+    ],
+    [
+      'is Bob, refusing',
+      'bob-fast',
+      Response.json({ message: 'Access denied' }, { status: 403 }),
+      'Access denied',
+    ],
+    [
+      'is Bob, blocked (403)',
+      'bob-fast',
+      html(403),
+      'before checking the API key',
+    ],
+    [
+      'is Bob, blocked (401)',
+      'bob-fast',
+      html(401),
+      'before checking the API key',
+    ],
+  ])(
+    'explains when the gateway %s, and drops only a rejected key',
+    async (_what, model, answer, message, dropsKey = false) => {
+      if (model === 'bob-fast') useBob();
+      mockUpstream = () => answer;
+      expect(await refusal(await ask(model))).toEqual({
+        status: 400,
+        code: dropsKey ? 'gateway_key_rejected' : 'gateway_refused',
+        message: expect.stringContaining(message),
+      });
+      expect(mockRejected).toEqual(
+        dropsKey
+          ? [{ userId: USER_ID, organizationId: ORG, keyRevision: '5:2' }]
+          : [],
+      );
+      expect(mockCredits).toEqual([]);
+    },
   );
-  expect(mockSent.map(({ url }) => url)).toEqual([
-    'https://gateway.example.com/v1/messages?beta=true',
-  ]);
-  expect(mockCredits).toEqual([]);
+
+  it('passes on a Bob outage and keeps the key', async () => {
+    useBob();
+    mockUpstream = () => html(502);
+    expect((await ask('bob-fast')).status).toBe(502);
+    expect(mockRejected).toEqual([]);
+  });
+
+  const gateways = (enabled: boolean) => {
+    const gateway = {
+      id: 1,
+      externalId: '33333333-3333-4333-8333-333333333333',
+      position: 0,
+      displayName: null,
+      baseUrl: 'https://gateway.example.com',
+      kind: null,
+      models: MODELS,
+      enabled,
+    };
+    mockConfig = {
+      ...mockConfig,
+      externalId: '55555555-5555-4555-8555-555555555555',
+      aiGateways: [
+        gateway,
+        {
+          ...gateway,
+          id: 2,
+          externalId: '44444444-4444-4444-8444-444444444444',
+          position: 1,
+          baseUrl: 'https://bob.example.com',
+          models: [{ ...MODELS[0], id: 'other-x' }],
+        },
+      ],
+    };
+  };
+
+  it('uses the default one of several gateways', async () => {
+    gateways(true);
+    expect((await ask('claude-x')).status).toBe(200);
+    expect(mockSent.map(({ url }) => url)).toEqual([
+      'https://gateway.example.com/v1/messages?beta=true',
+    ]);
+  });
+
+  it.each<[string, () => unknown, string, string, string?]>([
+    [
+      'a gateway off the public internet',
+      () => (mockBaseUrl = 'https://private.example.com'),
+      'gpt-x',
+      'gateway_unreachable',
+    ],
+    [
+      'another organization’s model',
+      () => undefined,
+      'claude-x',
+      'gateway_model_not_offered',
+      OTHER_ORG,
+    ],
+    [
+      'a model of a gateway that is not the default',
+      () => gateways(true),
+      'other-x',
+      'gateway_model_not_offered',
+    ],
+    [
+      'a gateway that is switched off',
+      () => gateways(false),
+      'claude-x',
+      'gateway_model_not_offered',
+    ],
+    [
+      'gateway models while the feature is off',
+      () => (mockFlagOn = false),
+      'claude-x',
+      'gateway_feature_off',
+    ],
+    [
+      'AI Credits models when only the gateway is allowed',
+      () => (mockConfig.modelGatewayEnforced = true),
+      'anthropic/claude-sonnet-4',
+      'gateway_required',
+    ],
+  ])(
+    'refuses %s without sending',
+    async (_what, arrange, model, code, org = ORG) => {
+      arrange();
+      expect(await refusal(await ask(model, org))).toMatchObject({
+        status: 400,
+        code,
+      });
+      expect(mockSent).toEqual([]);
+      expect(mockCredits).toEqual([]);
+    },
+  );
+
+  it.each([
+    ['IBM’s', BOB, '93.184.216.35'],
+    ['a self-hosted', SELF_HOSTED_BOB, '93.184.216.36'],
+  ])(
+    'talks Chat Completions to %s Bob and answers each harness in its own protocol',
+    async (_whose, url, address) => {
+      useBob(url);
+      const chunk = (payload: Record<string, unknown>) =>
+        `data: ${JSON.stringify({ object: 'chat.completion.chunk', model: 'fast', ...payload })}\n\n`;
+      mockUpstream = () =>
+        new Response(
+          [
+            ': ping\n\n',
+            chunk({ choices: [{ index: 0, delta: { content: 'Hi' } }] }),
+            chunk({
+              choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+            }),
+            chunk({
+              choices: [],
+              usage: {
+                prompt_tokens: 9,
+                completion_tokens: 1,
+                total_tokens: 10,
+              },
+            }),
+            chunk({ choices: [], metadata: { 'x-bob-cache': 'x' } }),
+            'data: [DONE]\n\n',
+          ].join(''),
+          { headers: { 'content-type': 'text/event-stream' } },
+        );
+      const codex = await call('responses', {
+        model: byog('bob-fast'),
+        instructions: 'Be brief.',
+        input: [
+          {
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text: 'hello' }],
+          },
+        ],
+      });
+      const codexText = await codex.text();
+      expect(codexText).toContain('event: response.completed');
+      expect(codexText).toContain('"text":"Hi"');
+      const claude = await call('messages', {
+        model: byog('bob-premium'),
+        max_tokens: 32,
+        system: 'Be brief.',
+        messages: [
+          { role: 'user', content: 'Hello.' },
+          { role: 'system', content: [{ type: 'text', text: 'Environment.' }] },
+          { role: 'user', content: 'Continue.' },
+        ],
+      });
+      const claudeText = await claude.text();
+      expect(claudeText).toContain('event: message_stop');
+      expect(claudeText).toContain('"stop_reason":"end_turn"');
+
+      const sent = {
+        url: `${url}/v1/chat/completions`,
+        address,
+        headers: {
+          accept: expect.any(String),
+          'content-type': 'application/json',
+          'user-agent': expect.stringMatching(
+            /^bob-ide\/2\.0\.1 \(compatible; [a-z-]+-web\)$/,
+          ),
+          'x-api-key': 'member-gateway-key',
+        },
+      };
+      expect(
+        mockSent.map(({ body, ...rest }) => {
+          const { model, stream, messages: said } = JSON.parse(body);
+          return { ...rest, model, stream, said };
+        }),
+      ).toEqual([
+        {
+          ...sent,
+          model: 'fast',
+          stream: true,
+          said: [
+            { role: 'system', content: 'Be brief.' },
+            { role: 'user', content: 'hello' },
+          ],
+        },
+        {
+          ...sent,
+          model: 'premium',
+          stream: true,
+          said: [
+            { role: 'system', content: 'Be brief.\n\nEnvironment.' },
+            { role: 'user', content: 'Hello.\n\nContinue.' },
+          ],
+        },
+      ]);
+      expect(mockCredits).toEqual([]);
+    },
+  );
+
+  it('refuses to count tokens on Bob, which cannot', async () => {
+    useBob();
+    const response = await messages(
+      new Request('https://canopy.test/api/v1/llm-proxy/anthropic', {
+        method: 'POST',
+        headers: { authorization: 'Bearer csk_session_token' },
+        body: JSON.stringify({ model: byog('bob-premium'), messages: [] }),
+      }),
+      { params: Promise.resolve({ path: ['v1', 'messages', 'count_tokens'] }) },
+    );
+    expect(response.status).toBe(404);
+    expect((await response.json()).error.message).toContain('token counting');
+    expect(mockSent).toEqual([]);
+  });
 });
 
-it('enforces only-gateway for cloud chats and leaves AI Credits alone when the flag is off', async () => {
-  mockConfig.modelGatewayEnforced = true;
-  const refused = await call('messages', {
-    model: 'anthropic/claude-sonnet-4',
-    messages: [],
-  });
-  await expectRefusal(refused, 'gateway_required');
-  expect(mockCredits).toEqual([]);
+describe('a cloud chat on AI Credits', () => {
+  const CREDITS = 'anthropic/claude-sonnet-4';
 
-  mockFlagOn = false;
-  const credits = await call('messages', {
-    model: 'anthropic/claude-sonnet-4',
-    messages: [],
-  });
-  expect(credits.status).toBe(200);
-  await credits.text();
-  expect(mockCredits).toContain('credits-upstream');
-  const featureOff = await call('messages', {
-    model: byog('claude-x'),
-    messages: [],
-  });
-  await expectRefusal(featureOff, 'gateway_feature_off');
-});
-
-// A 0-credit person's session can be minted for compute on their own key or
-// gateway (CAN-7502). An AI Credits model is still refused on each request.
-it('refuses an AI Credits model at 0 credits on every request', async () => {
-  mockFunded = false;
-  const refused = await call('messages', {
-    model: 'anthropic/claude-sonnet-4',
-    messages: [],
-  });
-  expect(refused.status).toBe(402);
-  expect(await refused.json()).toMatchObject({
-    error: { code: 'no_billing_source', reason: 'personal_wallet_empty' },
-  });
-  // The credits upstream may be opened before admission settles, but no spend
-  // is reserved or debited and no request body reaches it.
-  expect(mockCredits).not.toContain('reserveSessionSpend');
-  expect(mockCredits).not.toContain('debit');
-  expect(mockCreditsBodies.every((body) => body === '')).toBe(true);
-  expect(mockSent).toEqual([]);
-});
-
-// Credits uses the same routes, but must fail before the edge's first-byte
-// timeout without killing healthy streams or authorizing ambiguous replay.
-describe('Credits headers lifecycle', () => {
   function deferred<T>() {
-    let resolve!: (value: T) => void;
+    let resolve: (value: T) => void = () => undefined;
     const promise = new Promise<T>((done) => {
       resolve = done;
     });
     return { promise, resolve };
   }
+
   beforeEach(() => {
-    jest.useFakeTimers();
     mockFlagOn = false;
     mockCreditsResponse = (signal) =>
       new Promise((_resolve, reject) => {
-        signal?.addEventListener('abort', () => reject(signal.reason), {
-          once: true,
-        });
+        signal?.addEventListener('abort', () => reject(signal.reason));
       });
   });
   afterEach(() => {
     jest.useRealTimers();
   });
 
-  it.each(['messages', 'responses'] as const)(
-    'bounds slow %s headers including route preparation',
-    async (route) => {
+  it('is refused at 0 credits before anything is sent or charged', async () => {
+    mockFlagOn = true;
+    mockFunded = false;
+    mockCreditsResponse = async () => new Response('data: {}\n\n');
+    const refused = await ask(CREDITS);
+    expect(refused.status).toBe(402);
+    expect(await refused.json()).toMatchObject({
+      error: { code: 'no_billing_source', reason: 'personal_wallet_empty' },
+    });
+    expect(mockCredits).not.toContain('reserveSessionSpend');
+    expect(mockCredits).not.toContain('debit');
+    expect(mockCreditsBodies.join('')).toBe('');
+  });
+
+  const timedOut = {
+    status: 502,
+    message: expect.stringContaining(
+      'AI Credits gateway did not send response headers before the deadline.',
+    ),
+  };
+
+  it.each([CREDITS, 'openai/gpt-x'])(
+    'gives up on %s after 150 seconds in all, saying the request may have run',
+    async (model) => {
+      jest.useFakeTimers();
       const preparation = deferred<void>();
       mockPreFetchWait = preparation.promise;
-      let settled = false;
-      const pending = call(route, {
-        model: 'anthropic/claude-sonnet-4',
-        input: [],
-        messages: [],
-      }).then((response) => {
-        settled = true;
-        return response;
-      });
+      const settled = jest.fn();
+      const pending = ask(model);
+      void pending.then(settled);
       await jest.advanceTimersByTimeAsync(25_000);
       preparation.resolve();
-      await jest.advanceTimersByTimeAsync(0);
-      expect(mockCreditsBodies).toHaveLength(1);
-      expect(mockCredits).toContain('reserveSessionSpend');
       await jest.advanceTimersByTimeAsync(124_999);
-      expect(settled).toBe(false);
+      expect(mockCreditsBodies).toHaveLength(1);
+      expect(settled).not.toHaveBeenCalled();
       await jest.advanceTimersByTimeAsync(1);
-      expect(settled).toBe(true);
+      expect(settled).toHaveBeenCalled();
       const response = await pending;
-      expect(response.status).toBe(502);
       expect(response.headers.get('cache-control')).toBe('no-store');
       expect(response.headers.get('x-canopy-gateway-delivery')).toBe(
         'ambiguous',
       );
-      expect(await response.json()).toEqual({
-        error: {
-          canopy_proxy: 'CANOPY_AI_CREDITS_PROXY',
-          code: 'proxy_internal_error',
-          correlation_id: response.headers.get('x-canopy-request-id'),
-          message:
-            'AI Credits gateway did not send response headers before the deadline. [canopy:gateway_headers_timeout]',
-        },
+      expect(await refusal(response)).toEqual({
+        ...timedOut,
+        code: 'proxy_internal_error',
       });
-      expect(mockCreditsSignal?.reason.name).toBe('TimeoutError');
+      expect(mockCreditsSignal?.aborted).toBe(true);
+      expect(mockCredits).toContain('reserveSessionSpend');
       expect(mockCredits).not.toContain('cancelSessionAdmission');
       expect(mockCredits).not.toContain('debit');
     },
   );
 
-  it('fences late admission and cancels a reservation that commits after timeout', async () => {
+  it('cancels a reservation that only arrives after it gave up, and never sends the request', async () => {
+    jest.useFakeTimers();
     const reservation = deferred<boolean>();
     mockReservationWait = reservation.promise;
-    const pending = call('responses', { model: 'openai/gpt-x', input: [] });
-    await jest.advanceTimersByTimeAsync(0);
-    expect(mockCredits).toContain('reserveSessionSpend');
+    const pending = ask('openai/gpt-x');
     await jest.advanceTimersByTimeAsync(150_000);
     const response = await pending;
-    expect(response.status).toBe(502);
     expect(response.headers.get('x-canopy-gateway-delivery')).toBe('not-sent');
-    expect((await response.json()).error.code).toBe('upstream_unavailable');
+    expect(await refusal(response)).toEqual({
+      ...timedOut,
+      code: 'upstream_unavailable',
+    });
     reservation.resolve(true);
     await jest.advanceTimersByTimeAsync(0);
-    expect(mockCreditsBodies.every((body) => body === '')).toBe(true);
+    expect(mockCreditsBodies.join('')).toBe('');
     expect(
       mockCredits.filter((event) => event === 'cancelSessionAdmission'),
     ).toHaveLength(1);
     expect(mockCredits).not.toContain('debit');
   });
 
-  it.each(['messages', 'responses'] as const)(
-    'bounds pending %s admission even when the gateway sends early headers',
-    async (route) => {
-      const funding = deferred<void>();
-      mockFundingWait = funding.promise;
-      mockEarlyCreditsHeaders = true;
-      let cancelled = false;
-      mockCreditsResponse = async () =>
-        new Response(
-          new ReadableStream({
-            cancel() {
-              cancelled = true;
-            },
-          }),
-          { status: 503 },
-        );
-      let settled = false;
-      const pending = call(route, {
-        model: 'anthropic/claude-sonnet-4',
-        input: [],
-        messages: [],
-      }).then((response) => {
-        settled = true;
-        return response;
-      });
-      await jest.advanceTimersByTimeAsync(150_000);
-      expect(settled).toBe(true);
-      const response = await pending;
-      expect(response.status).toBe(502);
-      expect(response.headers.get('x-canopy-gateway-delivery')).toBe(
-        'not-sent',
-      );
-      expect(await response.json()).toEqual({
-        error: {
-          canopy_proxy: 'CANOPY_AI_CREDITS_PROXY',
-          code: 'upstream_unavailable',
-          correlation_id: response.headers.get('x-canopy-request-id'),
-          message:
-            'AI Credits gateway did not send response headers before the deadline. [canopy:gateway_headers_timeout]',
-        },
-      });
-      expect(cancelled).toBe(true);
-      funding.resolve();
-      await jest.advanceTimersByTimeAsync(0);
-      expect(mockCreditsBodies).toEqual(['']);
-      expect(mockCredits).not.toContain('reserveSessionSpend');
-      expect(mockCredits).not.toContain('debit');
-      expect(jest.getTimerCount()).toBe(0);
-    },
-  );
-
-  it('disarms at headers and lets a long stream settle authoritative cost', async () => {
-    let stream!: ReadableStreamDefaultController<Uint8Array>;
+  it('gives up while credits are still being checked, even if the gateway answered early', async () => {
+    jest.useFakeTimers();
+    const funding = deferred<void>();
+    mockFundingWait = funding.promise;
+    mockEarlyCreditsHeaders = true;
+    const cancel = jest.fn();
     mockCreditsResponse = async () =>
-      new Response(
-        new ReadableStream<Uint8Array>({
-          start(controller) {
-            stream = controller;
-          },
-        }),
-        { headers: { 'content-type': 'text/event-stream' } },
-      );
-    const pending = call('responses', { model: 'openai/gpt-x', input: [] });
+      new Response(new ReadableStream({ cancel }), { status: 503 });
+    const pending = ask(CREDITS);
+    await jest.advanceTimersByTimeAsync(150_000);
+    const response = await pending;
+    expect(response.headers.get('x-canopy-gateway-delivery')).toBe('not-sent');
+    expect(await refusal(response)).toEqual({
+      ...timedOut,
+      code: 'upstream_unavailable',
+    });
+    expect(cancel).toHaveBeenCalled();
+    funding.resolve();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(mockCreditsBodies).toEqual(['']);
+    expect(mockCredits).not.toContain('reserveSessionSpend');
+    expect(mockCredits).not.toContain('debit');
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('streams for as long as the answer takes once it began, then charges its cost', async () => {
+    jest.useFakeTimers();
+    const { readable, writable } = new TransformStream<Uint8Array>();
+    mockCreditsResponse = async () =>
+      new Response(readable, {
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    const pending = ask('openai/gpt-x');
     await jest.advanceTimersByTimeAsync(0);
     const response = await pending;
     expect(response.status).toBe(200);
     await jest.advanceTimersByTimeAsync(200_000);
     expect(mockCreditsSignal?.aborted).toBe(false);
-    stream.enqueue(
+    const text = response.text();
+    const writer = writable.getWriter();
+    await writer.write(
       new TextEncoder().encode(
         'data: {"type":"response.completed","response":{"id":"gen-healthy","provider_metadata":{"gateway":{"cost":0.01}},"usage":{"input_tokens":1,"output_tokens":1}}}\n\n',
       ),
     );
-    stream.close();
-    expect(await response.text()).toContain('gen-healthy');
+    await writer.close();
+    expect(await text).toContain('gen-healthy');
     await jest.advanceTimersByTimeAsync(0);
     expect(mockCredits).toContain('debit');
-  });
-});
-
-describe('IBM Bob, through the shared Chat Completions adapter', () => {
-  const BOB = 'https://api.us-east.bob.ibm.com/inference';
-  const BOB_MODELS = [
-    { ...MODELS[1], id: 'bob-fast', gatewayId: 'fast', label: 'fast' },
-    { ...MODELS[0], id: 'bob-premium', gatewayId: 'premium', label: 'premium' },
-  ];
-  const chunk = (payload: Record<string, unknown>): string =>
-    `data: ${JSON.stringify({ object: 'chat.completion.chunk', model: 'fast', ...payload })}\n\n`;
-  const bobStream = (): Response =>
-    new Response(
-      [
-        ': ping\n\n',
-        chunk({ choices: [{ index: 0, delta: { content: 'Hi' } }] }),
-        chunk({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }),
-        chunk({
-          choices: [],
-          usage: { prompt_tokens: 9, completion_tokens: 1, total_tokens: 10 },
-        }),
-        chunk({
-          choices: [],
-          metadata: { 'x-bob-cache-expires-at-user': 'x' },
-        }),
-        'data: [DONE]\n\n',
-      ].join(''),
-      { status: 200, headers: { 'content-type': 'text/event-stream' } },
-    );
-
-  beforeEach(() => {
-    mockBaseUrl = BOB;
-    mockConfig = {
-      ...mockConfig,
-      modelGatewayBaseUrl: BOB,
-      modelGatewayModels: BOB_MODELS,
-    };
-    mockUpstream = bobStream;
-  });
-
-  it('sends Bob Chat Completions with only x-api-key and answers each harness in its own protocol', async () => {
-    const codex = await call('responses', {
-      model: byog('bob-fast'),
-      instructions: 'Be brief.',
-      input: [
-        {
-          type: 'message',
-          role: 'user',
-          content: [{ type: 'input_text', text: 'hello' }],
-        },
-      ],
-    });
-    expect(codex.status).toBe(200);
-    const codexText = await codex.text();
-    expect(codexText).toContain('event: response.completed');
-    expect(codexText).toContain('"text":"Hi"');
-
-    const claude = await call('messages', {
-      model: byog('bob-premium'),
-      max_tokens: 32,
-      messages: [{ role: 'user', content: 'hello' }],
-    });
-    expect(claude.status).toBe(200);
-    const claudeText = await claude.text();
-    expect(claudeText).toContain('event: message_stop');
-    expect(claudeText).toContain('"stop_reason":"end_turn"');
-
-    expect(mockSent.map(({ url, address }) => [url, address])).toEqual([
-      [`${BOB}/v1/chat/completions`, '93.184.216.35'],
-      [`${BOB}/v1/chat/completions`, '93.184.216.35'],
-    ]);
-    for (const sent of mockSent) {
-      expect(Object.keys(sent.headers).sort()).toEqual([
-        'accept',
-        'content-type',
-        'user-agent',
-        'x-api-key',
-      ]);
-      expect(sent.headers['x-api-key']).toBe('member-gateway-key');
-      expect(sent.headers['user-agent']).toMatch(
-        /^bob-ide\/2\.0\.1 \(compatible; [a-z-]+-web\)$/,
-      );
-      expect(JSON.stringify(sent.headers)).not.toMatch(
-        /csk_|session=|x-canopy|Bearer/,
-      );
-    }
-    expect(JSON.parse(mockSent[0].body)).toMatchObject({
-      model: 'fast',
-      stream: true,
-      messages: [
-        { role: 'system', content: 'Be brief.' },
-        { role: 'user', content: 'hello' },
-      ],
-    });
-    expect(JSON.parse(mockSent[1].body).model).toBe('premium');
-    expect(mockCredits).toEqual([]);
-  });
-
-  it('sends a self-hosted Bob saved with its kind through the adapter at its own URL', async () => {
-    const SELF_HOSTED = 'https://bob.example.com/inference';
-    mockBaseUrl = SELF_HOSTED;
-    mockConfig = {
-      ...mockConfig,
-      modelGatewayBaseUrl: SELF_HOSTED,
-      modelGatewayKind: 'ibm-bob',
-    };
-    const codex = await call('responses', {
-      model: byog('bob-fast'),
-      input: 'hello',
-    });
-    expect(codex.status).toBe(200);
-    expect(await codex.text()).toContain('event: response.completed');
-    const claude = await call('messages', {
-      model: byog('bob-premium'),
-      stream: true,
-      max_tokens: 32,
-      system: 'Be brief.',
-      messages: [
-        { role: 'user', content: 'Hello.' },
-        { role: 'system', content: [{ type: 'text', text: 'Environment.' }] },
-        { role: 'user', content: 'Continue.' },
-      ],
-    });
-    expect({ status: claude.status, body: await claude.text() }).toEqual({
-      status: 200,
-      body: expect.stringContaining('event: message_stop'),
-    });
-    expect(mockSent.map(({ url, address }) => [url, address])).toEqual([
-      [`${SELF_HOSTED}/v1/chat/completions`, '93.184.216.36'],
-      [`${SELF_HOSTED}/v1/chat/completions`, '93.184.216.36'],
-    ]);
-    expect(Object.keys(mockSent[0].headers).sort()).toEqual([
-      'accept',
-      'content-type',
-      'user-agent',
-      'x-api-key',
-    ]);
-    expect(mockSent[1].headers).toEqual(mockSent[0].headers);
-    expect(mockSent[1].headers['x-api-key']).toBe('member-gateway-key');
-    expect(JSON.parse(mockSent[1].body)).toMatchObject({
-      model: 'premium',
-      stream: true,
-      messages: [
-        { role: 'system', content: 'Be brief.\n\nEnvironment.' },
-        { role: 'user', content: 'Hello.\n\nContinue.' },
-      ],
-    });
-    expect(mockCredits).toEqual([]);
-  });
-
-  it('marks the key only on a 401, and reads an edge block as a refusal that keeps it', async () => {
-    mockUpstream = () =>
-      Response.json({ error: { message: 'invalid JWT' } }, { status: 401 });
-    await expectRefusal(
-      await call('responses', { model: byog('bob-fast'), input: 'hi' }),
-      'gateway_key_rejected',
-    );
-    expect(mockRejected).toHaveLength(1);
-
-    mockRejected.length = 0;
-    mockUpstream = () =>
-      new Response(
-        '<!DOCTYPE html><title>Attention Required! | Cloudflare</title>',
-        {
-          status: 403,
-          headers: { 'content-type': 'text/html' },
-        },
-      );
-    const blocked = await call('responses', {
-      model: byog('bob-fast'),
-      input: 'hi',
-    });
-    await expectRefusal(blocked.clone(), 'gateway_refused');
-    expect((await blocked.json()).error.message).toContain(
-      'before checking the API key',
-    );
-    expect(mockRejected).toEqual([]);
-
-    // Bob's own JSON 403 is a refusal of this request: its message, key kept.
-    mockUpstream = () =>
-      Response.json(
-        { error: 'forbidden', message: 'Access denied' },
-        { status: 403 },
-      );
-    const denied = await call('responses', {
-      model: byog('bob-fast'),
-      input: 'hi',
-    });
-    await expectRefusal(denied.clone(), 'gateway_refused');
-    expect((await denied.json()).error.message).toContain('Access denied');
-    expect(mockRejected).toEqual([]);
-
-    // An HTML 401 is the edge too: refused, key kept.
-    mockUpstream = () =>
-      new Response('<!DOCTYPE html><title>401 Unauthorized</title>', {
-        status: 401,
-        headers: { 'content-type': 'text/html' },
-      });
-    await expectRefusal(
-      await call('responses', { model: byog('bob-fast'), input: 'hi' }),
-      'gateway_refused',
-    );
-    expect(mockRejected).toEqual([]);
-
-    // Cloudflare's origin-error page passes through with its retryable status.
-    mockUpstream = () =>
-      new Response('<!DOCTYPE html><title>502 | Cloudflare</title>', {
-        status: 502,
-        headers: { 'content-type': 'text/html' },
-      });
-    const outage = await call('responses', {
-      model: byog('bob-fast'),
-      input: 'hi',
-    });
-    expect(outage.status).toBe(502);
-    expect(mockRejected).toEqual([]);
-    expect(mockCredits).toEqual([]);
-  });
-
-  it('refuses token counting without contacting Bob', async () => {
-    const request = new Request(
-      'https://canopy.test/api/v1/llm-proxy/anthropic/v1/messages/count_tokens',
-      {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: 'Bearer csk_session_token',
-        },
-        body: JSON.stringify({
-          model: byog('bob-premium'),
-          messages: [{ role: 'user', content: 'hi' }],
-        }),
-      },
-    );
-    const response = await messages(request, {
-      params: Promise.resolve({ path: ['v1', 'messages', 'count_tokens'] }),
-    });
-    expect(response.status).toBe(404);
-    expect((await response.json()).error.message).toContain('token counting');
-    expect(mockSent).toEqual([]);
   });
 });

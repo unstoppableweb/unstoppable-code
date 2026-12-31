@@ -19,16 +19,10 @@ import {
 } from './subagents/subagent-copy';
 
 interface SteeringRequestTitleProps {
-  /** The requesting delegate's task description, when the request names it. */
   requestedBy?: string;
-  /** As {@link WatcherFiredTitle}'s `layout`: `inline` leads a queued row. */
   layout?: 'block' | 'inline';
 }
 
-/**
- * Title row above a delegate's steering request in its root chat, queued or
- * sent, in the watcher title's place: `Steering request from Port handlers`.
- */
 export const SteeringRequestTitle = memo(function SteeringRequestTitle({
   requestedBy,
   layout = 'block',
@@ -44,7 +38,6 @@ export const SteeringRequestTitle = memo(function SteeringRequestTitle({
       }
     >
       <SubagentIcon size={inline ? 14 : 11} className="shrink-0" />
-      {/* The delegate's task description is user content: mask it. */}
       <span
         className={inline ? `truncate ${REPLAY_MASK_CLASS}` : REPLAY_MASK_CLASS}
       >
@@ -56,14 +49,6 @@ export const SteeringRequestTitle = memo(function SteeringRequestTitle({
   );
 });
 
-/**
- * How every queued and sent bubble, on every host, shows a delegate's
- * steering request: its readable text on the info tint watcher messages use,
- * under {@link SteeringRequestTitle}, or under the trusted sender marker when
- * the host recorded the delegate as its sender. Undefined for any other
- * message, and for an external agent's message: an outside agent controls
- * its text, so text-derived presentation never applies to it.
- */
 export interface SteeringRequestPresentation {
   readonly text: string;
   readonly title: JSX.Element;
@@ -80,8 +65,6 @@ export function steeringRequestPresentation(
   if (!request) return undefined;
   return {
     text: request.text,
-    // The broker wrote the wrapper, so its request text is shown, but only
-    // the host's sender record names the delegate.
     title: agentSent ? (
       <AgentSentMarker agentSent={agentSent} layout={layout} />
     ) : (
@@ -91,22 +74,12 @@ export function steeringRequestPresentation(
   };
 }
 
-/**
- * How a bubble shows a host message: a delegate's steering request, or a
- * fired watcher (see {@link watcherFiredPresentation}), each as its readable
- * part, under its title on the info tint when the host vouches for it.
- * `watcherFired` is the host's marker on the message. Undefined for an
- * ordinary message. A message with a trusted sender is never a watcher; see
- * {@link steeringRequestPresentation}.
- */
 export function hostMessagePresentation(
   text: string,
   agentSent?: AgentSentInfo,
   layout: 'block' | 'inline' = 'block',
   watcherFired?: ChatWatcherFiredInfo,
 ): SteeringRequestPresentation | WatcherFiredPresentation | undefined {
-  // Only a managed delegate's recorded request keeps a text-derived
-  // presentation; a Canopy chat or an external agent controls its own text.
   if (agentSent)
     return 'kind' in agentSent
       ? steeringRequestPresentation(text, agentSent, layout)

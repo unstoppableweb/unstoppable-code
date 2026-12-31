@@ -32,13 +32,6 @@ interface WorkComposerProps {
   readonly signedIn: boolean;
 }
 
-/**
- * Offer the real browser composer in the /work hero when its flag is on. A
- * signed-out send saves the prompt and signs in, so no guest-mint gate applies
- * (CAN-4769). Existing viewers get their own
- * policy-filtered catalog; a lookup failure never substitutes the unrestricted
- * anonymous catalog for a signed-in member.
- */
 async function loadWorkComposer(
   session: MarketingViewerSession,
   currentHeaders: Headers,
@@ -61,8 +54,6 @@ async function loadWorkComposer(
     return {
       availableModels: await loadCloudModelCatalogForUser(accountUser.id, {
         guestDisplayDefault: accountUser.isAnonymous,
-        // No AI gateway rows: the chat's owner is decided later, by the New
-        // Task context on /chat that receives this draft.
         workOwner: undefined,
       }),
       signedIn: true,
@@ -77,12 +68,6 @@ async function loadWorkComposer(
   }
 }
 
-/**
- * METADATA IS PER-REQUEST, NOT MODULE-SCOPE. See the twin note in
- * `app/code/page.tsx`: a static `<title>` hard-coding one brand's product name
- * leaks that brand into another brand's `<head>` on a multi-hostname
- * deployment.
- */
 export async function generateMetadata(): Promise<Metadata> {
   const brand = await requireMarketingBrandForCurrentRequest();
   const productName = brand.web.title || brand.displayName;
@@ -98,8 +83,6 @@ export async function generateMetadata(): Promise<Metadata> {
 }
 
 export default async function WorkPage(): Promise<JSX.Element> {
-  // See the twin note in `app/code/page.tsx`: every chrome input this page
-  // renders is viewer-dependent, so none may fall back to a component default.
   const [brand, currentHeaders] = await Promise.all([
     requireMarketingBrandForCurrentRequest(),
     headers(),
@@ -125,7 +108,6 @@ export default async function WorkPage(): Promise<JSX.Element> {
       ? Promise.resolve(undefined)
       : loadWorkComposer(session, currentHeaders),
   ]);
-  // The feature showcase keeps its own ItemList; this adds the visible FAQ.
   return (
     <>
       <RouteJsonLd entities={[buildFaqPageJsonLd(faqItems(brand.web.title))]} />

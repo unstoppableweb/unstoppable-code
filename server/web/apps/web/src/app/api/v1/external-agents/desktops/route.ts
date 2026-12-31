@@ -19,7 +19,6 @@ export const GET = externalAgentsNoStoreRoute(
       const auth = await authorizeExternalAgentsRequest(request).catch(
         () => null,
       );
-      // Authorization errors are hidden as not found.
       if (auth === null) return notFoundResponse();
       if (!auth.ok) return auth.response;
 

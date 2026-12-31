@@ -30,11 +30,6 @@ function brokerOrigin(requestOrigin: string): string {
   return parsed.origin;
 }
 
-/**
- * A route's MCP proxy URL on the canonical broker origin, or on `origin`
- * itself with `exactOrigin`, as a cloud run's bundle names its session's
- * origin (CAN-6439).
- */
 export function mcpProxyUrlForRoute(
   routeId: string,
   origin: string,
@@ -48,7 +43,6 @@ export function mcpProxyUrlForRoute(
   ).toString();
 }
 
-/** The cloud agent-actions MCP endpoint on the canonical broker origin. */
 export function agentActionsMcpUrl(origin: string): string {
   return new URL('/api/v1/agent-actions/mcp', brokerOrigin(origin)).toString();
 }

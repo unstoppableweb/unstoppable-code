@@ -2,7 +2,7 @@
 title: 'Cap how many chats and workflow runs run at once'
 description: 'Set a ceiling on active chat turns and workflow runs, and stop idle agent processes, in Settings > Advanced > Limits.'
 date: 2026-12-09
-updated: 2026-12-17
+updated: 2026-12-28
 author: michael-campagnolo
 category: troubleshooting
 keywords:
@@ -37,13 +37,13 @@ When the chat cap is reached, the composer shows "Sending paused" and you can't 
 
 Items already running when you lower a cap keep going. The new cap applies to the next item that tries to start.
 
-If "Sending paused" says "Memory pressure is high, so sends resume when active work finishes.", the memory guard paused sending, not this cap. See [Pause new work when your computer is low on memory](/support/troubleshooting/pause-new-work-when-memory-is-low).
+High memory use can also hold new messages. In version 1.36.1, that happens only if you turned on **Pause new work when memory is low**. "Sending paused" then says "Memory pressure is high, so sends resume when active work finishes." You see the same message at the chat cap if memory use is high, even with the pause off. In versions after 1.36.1, the composer says messages are waiting for memory. See [Pause new work when your computer is low on memory](/support/troubleshooting/pause-new-work-when-memory-is-low).
 
 Workflows behave differently at the cap, depending on how they start:
 
 - A workflow you start yourself is refused. The app says, for example, "Unstoppable Code is already running 5 workflow executions. Wait for one to finish before starting another workflow." The number matches your cap.
 - A workflow a hook starts waits in line by default, whenever any other workflow is running, and starts when it finishes. If the hook has **Allow workflow concurrency** turned on, it starts right away instead, so at the cap it fails to start.
-- A scheduled run that can't start shows as **Failed** on the **Runs** tab in **Workflows**, with "Couldn't start: too many workflows were running at once". Select **Edit limit** on that run to open this setting.
+- A scheduled run that can't start shows as **Failed** on the **Runs** tab in **Workflows**, with "Couldn't start: too many workflows were running at once". Select **Edit limit** on that run to open this setting. If the workflow ran more than once that day, open its row first.
 
 ## Stop idle agent processes
 

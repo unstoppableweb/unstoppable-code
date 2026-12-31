@@ -3,8 +3,6 @@ import { randomUUID } from 'node:crypto';
 import { MEMORY_CONSTANTS } from '@canopy/memory-engine';
 import { isOrganizationMemoryEnabled } from '@/lib/feature-flags/organization-memory';
 
-// Re-exported from the shared helper so existing importers (e.g. the telemetry
-// enqueue path) keep a single source of truth with the worker.
 export { messageOf } from './log-safe';
 
 const MEMORY_EVENT_TYPES = new Set(['WORKTREE_CHAT', 'WORKTREE_PLAN_CHAT']);
@@ -167,12 +165,6 @@ export async function enqueueMemoryEpisodes(
     now().getTime() + MEMORY_CONSTANTS.JOB_DEBOUNCE_MS,
   );
   for (const episode of episodes) {
-    // Single atomic upsert per episode: the read-decide-write is expressed as a
-    // conditional in one statement, so concurrent ingests for the same episode
-    // cannot race on a stale status. DEAD jobs are left untouched (the conflict
-    // update is excluded by the WHERE), DONE/FAILED jobs are revived to PENDING
-    // with a fresh attempt budget, and PENDING/RUNNING jobs only have their
-    // debounce window pushed forward.
     await db.$executeRaw`
       INSERT INTO memory_ingest_jobs
         (id, organization_id, worktree_id, episode_discriminator, status, attempts, not_before, updated_at)

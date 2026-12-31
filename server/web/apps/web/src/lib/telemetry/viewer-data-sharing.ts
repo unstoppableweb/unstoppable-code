@@ -13,7 +13,6 @@ import {
   recentDataSharingWindow,
 } from './recent-data-sharing';
 
-/** Recent positive row evidence, never a projection of desktop preferences. */
 export async function getViewerDataSharingStatus(
   user: { id: number; externalId: string },
   orgExternalId: string,
@@ -33,8 +32,6 @@ export async function getViewerDataSharingStatus(
   const planBase = { createdByUserId: user.id, createdAt: window };
   const summaryBase = { createdByUserId: user.id, summaryUpdatedAt: window };
   const summaryPresent = { summary: { not: null }, NOT: { summary: '' } };
-  // Bounded existence probes select no content. Ownership/content ORs remain
-  // separate AND groups, including for archive-only bodies.
   const [
     metadataShared,
     metadataPrivate,

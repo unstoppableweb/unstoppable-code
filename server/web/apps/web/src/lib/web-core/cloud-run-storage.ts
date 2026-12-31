@@ -1,18 +1,3 @@
-// ---------------------------------------------------------------------------
-// Cloud run checkpoints, step logs and artifacts in object storage (CAN-6170,
-// plan CP-20).
-//
-// Bytes go to the private object bucket, the one chat attachments use
-// (`uploads/private-object-storage.ts`), under
-// `web-core-runs/<delegation>/<lease epoch>/<kind>/<id>`. Only the reference
-// is recorded: a `web_core_execution_artifacts` or
-// `web_core_execution_checkpoints` row through the lease fence (CAN-6162),
-// under the run's retention, and an event in the run's log that names it.
-// Nothing is stored that carries a known secret value of the run
-// (`cloud-run-redaction.ts`). If the record is refused, the object is
-// deleted again, so a superseded incarnation leaves nothing behind.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -34,10 +19,8 @@ import {
   type WebCoreObjectReference,
 } from './run-records';
 
-/** The largest single object a run stores, as the run records' JSON allows. */
 export const CLOUD_RUN_OBJECT_MAX_BYTES = 64 * 1024 * 1024;
 
-/** Where run objects live; the private bucket outside tests. */
 export interface CloudRunObjectStore {
   put(objectKey: string, bytes: Uint8Array, contentType: string): Promise<void>;
   delete(objectKey: string): Promise<void>;
@@ -50,7 +33,6 @@ export const WEB_CORE_CLOUD_RUN_OBJECTS: CloudRunObjectStore = {
   delete: (objectKey) => deletePrivateObject(objectKey),
 };
 
-/** Where object references and their events are recorded; the run records by default. */
 export interface CloudRunObjectRecords {
   recordArtifact(
     fence: WebCoreLeaseFence,
@@ -91,13 +73,11 @@ export interface CloudRunStorageDeps {
   readonly now?: () => Date;
 }
 
-/** Artifact kinds the web core stores for a run. */
 export const CLOUD_RUN_ARTIFACT_KINDS = [
   'step_log',
   'report',
   'report_json',
   'output',
-  // An agent step's transcript (CAN-6421).
   'transcript',
 ] as const;
 export type CloudRunArtifactKind = (typeof CLOUD_RUN_ARTIFACT_KINDS)[number];
@@ -116,10 +96,6 @@ function sha256(bytes: Uint8Array): string {
   return `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 }
 
-/**
- * A record write that certainly did not commit: the run records refused it
- * inside the transaction (the lease fence, or the record's own checks).
- */
 function recordRefused(error: unknown): boolean {
   return (
     error instanceof WebCoreStaleLeaseEpochError ||
@@ -127,16 +103,11 @@ function recordRefused(error: unknown): boolean {
   );
 }
 
-/**
- * Writes the bytes, then records them; deletes the object again when the
- * record is refused. Refuses bytes that carry a known secret value.
- */
 async function storeObject<T>(
   fence: WebCoreLeaseFence,
   kind: string,
   bytes: Uint8Array,
   contentType: string,
-  /** What is recorded beside the object: its name, step, reason. */
   metadata: Readonly<Record<string, string | null | undefined>>,
   deps: CloudRunStorageDeps,
   record: (reference: WebCoreObjectReference) => Promise<T>,
@@ -144,7 +115,6 @@ async function storeObject<T>(
   if (!SEGMENT.test(kind)) throw new RangeError('Invalid run object kind.');
   if (bytes.byteLength > CLOUD_RUN_OBJECT_MAX_BYTES)
     throw new RangeError('The run object is too large to store.');
-  // Nothing of it is stored if any part carries a secret: bytes or metadata.
   if (
     deps.guard.bytesCarrySecret(bytes) ||
     deps.guard.carriesSecret({ ...metadata, contentType })
@@ -160,10 +130,6 @@ async function storeObject<T>(
       sha256: sha256(bytes),
     });
   } catch (error) {
-    // Only a record known not to have committed gives its object back. When
-    // the outcome is unknown, as when the commit's answer was lost, the
-    // object stays for the run's retention sweep (CP-53) rather than leave a
-    // committed row naming nothing.
     if (recordRefused(error))
       await objects.delete(objectKey).catch(() => undefined);
     throw error;
@@ -179,10 +145,6 @@ export interface CloudRunArtifactInput {
   readonly bytes: Uint8Array;
 }
 
-/**
- * Stores an artifact of the run without an event of its own: the step log
- * chunks the events ingest writes, whose output events name them.
- */
 export async function storeCloudRunObject(
   fence: WebCoreLeaseFence,
   artifact: CloudRunArtifactInput,
@@ -208,7 +170,6 @@ export async function storeCloudRunObject(
   );
 }
 
-/** Stores an artifact of the run and records an `artifact` event naming it. */
 export async function storeCloudRunArtifact(
   fence: WebCoreLeaseFence,
   sourceRuntime: string,
@@ -236,10 +197,6 @@ export async function storeCloudRunArtifact(
   return stored;
 }
 
-/**
- * Stores a checkpoint of the run, which a resume starts after
- * `eventSequence`, and records a `checkpoint` event naming it.
- */
 export async function storeCloudRunCheckpoint(
   fence: WebCoreLeaseFence,
   sourceRuntime: string,

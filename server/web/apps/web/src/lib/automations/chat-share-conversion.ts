@@ -1,31 +1,3 @@
-/**
- * The web side of the one-off conversion of shared chat automations to
- * workflows (CAN-6455): exporting the stored chat documents, and writing the
- * workflow documents converted from them, or the originals back. The
- * conversion itself runs outside the web app
- * (`pnpm run automations:convert-shared-chat`), because it uses the desktop's
- * converter, which the web app may not import. The runbook is in
- * docs/planning/2026-11-11-shared-automation-conversion/.
- *
- * Three stores hold shared automation documents: team and organization shares
- * (`automations`), the snapshots public links pin (`automation_public_shares`),
- * and the curated catalog (`curated_automations`).
- *
- * A write replaces a document only while its row still holds the content hash
- * the record expects, so a document changed since is left alone. The new
- * document must parse, and be of the kind the write expects: a workflow when
- * converting, a chat action when restoring. A share's write records a
- * revision, as an update does. Nothing sends update notifications.
- *
- * A document with a capability package travels with that package
- * (`ChatSharePackage`): a converted one with the package rebuilt for its
- * workflow, a restored one with the package it had. The write stores the
- * package if it isn't stored already, linked to the files the server already
- * holds (nothing is copied or uploaded), keeps its creator, and links the share
- * or public link to it in the same transaction as the document. The package a
- * share leaves stays only while something else links it; a restore stores it
- * again from the backup. Curated entries don't take packages here.
- */
 import type { Prisma } from '../../../generated/client';
 import {
   computePipelinePackageDigest,
@@ -51,7 +23,6 @@ export const CHAT_SHARE_CONVERTED_FORMAT =
   'canopy-shared-chat-automations-converted';
 export const CHAT_SHARE_BACKUP_FORMAT = 'canopy-shared-chat-automations-backup';
 
-/** The chat action types a stored document may still have. */
 export const CHAT_SHARE_ACTION_TYPES = [
   'worktree_prompt',
   'standalone_prompt',
@@ -63,55 +34,37 @@ export type ChatShareTable =
   | 'automation_public_share'
   | 'curated_automation';
 
-/** A capability package as a write stores and links it. */
 export interface ChatSharePackage {
   digest: string;
   pipelineContentHash: string;
   manifest: unknown;
-  /** Who created it; a rebuilt package keeps its original's creator. */
   createdByUserId: number | null;
 }
 
-/** One stored chat document: its row, content hash and document. */
 export interface ChatShareExportRecord {
   table: ChatShareTable;
-  /** The share's or public link's external ID, or the curated key. */
   id: string;
   contentHash: string;
   automation: Prisma.JsonValue;
-  /** The package the row links, for a share or public link that has one. */
   package?: ChatSharePackage;
 }
 
-/**
- * A document to write in place of the one with `expectedContentHash`: a
- * converted workflow, or, in a backup, the original it replaced.
- */
 export interface ChatShareWriteRecord {
   table: ChatShareTable;
   id: string;
   expectedContentHash: string;
   automation: unknown;
-  /** The package `automation` names, when it names one. */
   package?: ChatSharePackage;
 }
 
-/** What a write expects the new documents to be. */
 export type ChatShareWriteKind = 'workflow' | 'chat';
 
-export type ChatShareWriteOutcome =
-  /** Written, or would be in a dry run. */
-  | 'written'
-  /** The row changed or went away since; left alone. */
-  | 'changed'
-  /** The new document doesn't parse, or is the wrong kind. */
-  | 'invalid';
+export type ChatShareWriteOutcome = 'written' | 'changed' | 'invalid';
 
 export interface ChatShareWriteResult {
   table: ChatShareTable;
   id: string;
   outcome: ChatShareWriteOutcome;
-  /** Why a document is invalid. */
   detail?: string;
 }
 
@@ -155,13 +108,12 @@ function exportedPackage(
     : {};
 }
 
-/** Every stored chat document, in stable order. Reads only. */
 export async function exportChatShareRecords(): Promise<
   ChatShareExportRecord[]
 > {
   const records: ChatShareExportRecord[] = [];
   const actionType = { in: [...CHAT_SHARE_ACTION_TYPES] };
-  for (let cursor = 0; ; ) {
+  for (let cursor = 0; ;) {
     const rows = await prisma.automation.findMany({
       where: { id: { gt: cursor }, actionType },
       select: {
@@ -186,7 +138,7 @@ export async function exportChatShareRecords(): Promise<
       });
     cursor = last.id;
   }
-  for (let cursor = 0; ; ) {
+  for (let cursor = 0; ;) {
     const rows = await prisma.automationPublicShare.findMany({
       where: { id: { gt: cursor }, pinnedActionType: actionType },
       select: {
@@ -236,7 +188,6 @@ function kindError(kind: ChatShareWriteKind): string {
     : 'The restored document is not a chat automation.';
 }
 
-/** A share or public-link document parsed, or why it can't be written. */
 function parsedDocument(
   automation: unknown,
   kind: ChatShareWriteKind,
@@ -250,7 +201,6 @@ function parsedDocument(
   return isKind(parsed.actionType, kind) ? parsed : kindError(kind);
 }
 
-/** A curated document validated, or why it can't be written. */
 async function validatedCurated(
   automation: unknown,
   kind: ChatShareWriteKind,
@@ -264,10 +214,6 @@ async function validatedCurated(
   return isKind(metadata.actionType, kind) ? metadata : kindError(kind);
 }
 
-/**
- * The package `record` brings, checked against itself and the document that
- * names it, or why it can't be written. `null` when neither names one.
- */
 async function checkedPackage(
   record: ChatShareWriteRecord,
   document: SharedAutomationDocument,
@@ -298,7 +244,6 @@ async function checkedPackage(
   return { package: brought, manifest };
 }
 
-/** The files a package needs that the server doesn't hold, by hash. */
 async function missingBlobs(
   db: Pick<Prisma.TransactionClient, 'capabilityBlob'>,
   manifest: PipelinePackageManifestV1,
@@ -321,15 +266,8 @@ async function missingBlobs(
 
 class MissingPackageFilesError extends Error {}
 
-/** Attempts per record when its transaction loses a deadlock. */
 const WRITE_ATTEMPTS = 3;
 
-/**
- * Whether `error` is a transaction Postgres aborted for a deadlock or a
- * serialization failure. Storing a package takes the blob-reference lock
- * before the package row, while the package collector deletes package rows
- * before taking it, so a write can lose a deadlock to the collector.
- */
 function isTransactionConflict(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   if ('code' in error && error.code === 'P2034') return true;
@@ -338,11 +276,6 @@ function isTransactionConflict(error: unknown): boolean {
   );
 }
 
-/**
- * Stores the package unless it is stored already, linked to the files the
- * server holds, and returns its row. Holds the blob-reference lock, so the
- * orphan collector can't remove a file between the check and the link.
- */
 async function ensurePackage(
   tx: Prisma.TransactionClient,
   checked: { package: ChatSharePackage; manifest: PipelinePackageManifestV1 },
@@ -372,7 +305,6 @@ async function ensurePackage(
   return row.id;
 }
 
-/** Why the package can't be written now, read-only, or `null`. */
 async function packageProblem(
   checked: { manifest: PipelinePackageManifestV1 } | null,
 ): Promise<string | null> {
@@ -435,7 +367,6 @@ async function writeShare(
         update: { packageId },
       });
     }
-    // As an update records it; no person saved this one.
     await tx.automationRevision.create({
       data: {
         automationId: row.id,
@@ -513,7 +444,6 @@ async function writeCurated(
   const metadata = await validatedCurated(record.automation, kind);
   if (typeof metadata === 'string') return outcome(record, 'invalid', metadata);
   const where = { key: record.id, contentHash: record.expectedContentHash };
-  // The catalog fields the document decides; the ones an admin sets stay.
   const matched = write
     ? (
         await prisma.curatedAutomation.updateMany({
@@ -548,11 +478,6 @@ function writeRecord(
   }
 }
 
-/**
- * Writes a record, again from the start when its transaction lost a deadlock:
- * the rollback undid it, and the content-hash guard makes another attempt
- * safe.
- */
 async function writeRecordWithRetry(
   record: ChatShareWriteRecord,
   kind: ChatShareWriteKind,
@@ -568,10 +493,6 @@ async function writeRecordWithRetry(
   }
 }
 
-/**
- * Checks each record and, with `write`, writes it. A dry run reads only, and
- * reports what a write would do now.
- */
 export async function writeChatShareRecords(
   records: readonly ChatShareWriteRecord[],
   kind: ChatShareWriteKind,
@@ -582,7 +503,6 @@ export async function writeChatShareRecords(
     try {
       results.push(await writeRecordWithRetry(record, kind, write));
     } catch (error) {
-      // A file went missing after the check; the transaction rolled back.
       if (!(error instanceof MissingPackageFilesError)) throw error;
       results.push(outcome(record, 'invalid', error.message));
     }
@@ -590,7 +510,6 @@ export async function writeChatShareRecords(
   return results;
 }
 
-/** The document a record's row holds now, with its content hash. */
 async function currentDocument(record: ChatShareWriteRecord): Promise<{
   contentHash: string;
   automation: Prisma.JsonValue;
@@ -643,13 +562,6 @@ async function currentDocument(record: ChatShareWriteRecord): Promise<{
   }
 }
 
-/**
- * The backup a conversion write needs first: for each record a write would
- * replace, the document it holds now, and the package it links, to be written
- * back over the converted one. Writing the backup with kind `chat` restores
- * the originals, each only while its row still holds the converted document,
- * and stores the original package again if nothing kept it meanwhile.
- */
 export async function backupChatShareRecords(
   records: readonly ChatShareWriteRecord[],
 ): Promise<ChatShareWriteRecord[]> {

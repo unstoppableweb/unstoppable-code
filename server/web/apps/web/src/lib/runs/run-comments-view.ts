@@ -1,11 +1,3 @@
-// ---------------------------------------------------------------------------
-// The comments-only answer of the run read and comment write routes
-// (CAN-10309). A route asked for `?view=comments` answers only the run's
-// comment state, never its diff, transcript, plans or rollup, so a comment
-// write on a big run still answers within a capped client's limit. Without the
-// query the routes answer the whole detail, as every existing caller expects.
-// ---------------------------------------------------------------------------
-
 import {
   SHARED_RUN_COMMENTS_VIEW,
   sharedRunCommentAnchorPreview,
@@ -14,15 +6,8 @@ import {
 } from '@canopy/protocol/runs';
 import { RunParseError } from './run-errors';
 
-/** What a run route answers with: the whole detail, or its comment state. */
 export type RunReplyView = 'detail' | typeof SHARED_RUN_COMMENTS_VIEW;
 
-/**
- * The route's `view` query. Absent is the whole detail; anything other than
- * one `comments` (a typo, or `view` repeated) is a 400, so a request never
- * silently answers the 5 MiB detail or a view it didn't ask for. Parse it
- * before the write, so a refused query writes nothing.
- */
 export function parseRunReplyView(request: Request): RunReplyView {
   const views = new URL(request.url).searchParams.getAll('view');
   if (views.length === 0) return 'detail';
@@ -31,11 +16,6 @@ export function parseRunReplyView(request: Request): RunReplyView {
   throw new RunParseError(`view must be ${SHARED_RUN_COMMENTS_VIEW}`);
 }
 
-/**
- * A detail's comment state. Only messages a matched thread is anchored to
- * cross, once each and in transcript order, with their anchor preview as
- * `text`; an orphaned anchor has no message to preview.
- */
 export function sharedRunCommentsView(
   detail: SharedRunDetail,
 ): SharedRunCommentsView {
@@ -55,10 +35,10 @@ export function sharedRunCommentsView(
     commentThreads: detail.commentThreads,
     commentRevision: detail.commentRevision,
     viewerUserId: detail.viewerUserId,
+    author: { userId: detail.author.userId },
   };
 }
 
-/** The route's answer for `view`. */
 export function runReply(
   detail: SharedRunDetail,
   view: RunReplyView,

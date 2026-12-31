@@ -1,4 +1,3 @@
-/** Operator entrypoint: upserts default SYSTEM marketplaces pending review. */
 import { prisma } from '@/lib/prisma';
 import { seedDefaultPluginMarketplaces } from '@/lib/plugin-marketplaces/default-seed';
 

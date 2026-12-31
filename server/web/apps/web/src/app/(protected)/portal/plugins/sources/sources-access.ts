@@ -7,22 +7,15 @@ import { notFound } from 'next/navigation';
 import { isCloudPluginMarketplacesEnabled } from '@/lib/feature-flags/plugin-marketplaces';
 import { resolvePortalPluginsPrincipal } from '../plugins-access';
 
-/**
- * Gate for the Marketplaces source routes (CAN-4262). Source management is
- * account-only and behind the cloud marketplace flag: a guest or a flag-off
- * request 404s instead of redirecting, so the route never advertises itself.
- */
 export async function requireMarketplaceSourcesAccess(): Promise<{
   readonly sharedAgentsEnabled: boolean;
 }> {
   const principal = await resolvePortalPluginsPrincipal();
   if (principal.kind === 'guest') notFound();
   if (!(await isCloudPluginMarketplacesEnabled())) notFound();
-  // Shared custom agents are on for every account.
   return { sharedAgentsEnabled: true };
 }
 
-/** Only public catalog plugins have a detail route in this account-source view. */
 export async function marketplaceSourcePluginDestinations(
   sourceId: string,
 ): Promise<Record<string, string>> {

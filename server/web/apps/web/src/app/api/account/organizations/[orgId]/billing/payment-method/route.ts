@@ -14,12 +14,6 @@ interface RouteContext {
   params: Promise<{ orgId: string }>;
 }
 
-/**
- * Remove the org's default payment method. OWNER-only (mirrors the confirm
- * route's gate); ADMIN sees the card read-only in the UI and never reaches
- * here. Reuses the shared {@link removePaymentMethod} with an org owner, which
- * is idempotent, so a repeated delete still converges to "no card".
- */
 export const DELETE = accountRoute(
   'organizations/[orgId]/billing/payment-method',
   async (request: Request, { params }: RouteContext): Promise<Response> => {

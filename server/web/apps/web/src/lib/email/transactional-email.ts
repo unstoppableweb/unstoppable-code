@@ -60,11 +60,6 @@ function normalizeName(name: string | undefined): string | null {
   return truncated.length === 0 ? null : truncated;
 }
 
-/**
- * Normalize a publisher recipient set independently of its source order.
- * Invalid addresses are dropped, addresses are lowercased, and a deterministic
- * name winner is selected for duplicate addresses.
- */
 export function normalizeRecipients(recipients: EmailRecipient[]): Recipient[] {
   const candidates: Recipient[] = [];
   for (const recipient of recipients) {
@@ -103,7 +98,6 @@ export function normalizeRecipients(recipients: EmailRecipient[]): Recipient[] {
   return unique;
 }
 
-/** Partition an already normalized recipient set into contract-sized batches. */
 export function chunkRecipients(recipients: Recipient[]): Recipient[][] {
   const chunks: Recipient[][] = [];
   for (
@@ -127,7 +121,6 @@ function parseLaunchPayload(
   return EmailPayloadSchema.parse({ ...fields, template });
 }
 
-/** Build deterministic, validated events for a launch email. */
 export function buildEmailEvents(
   input: BuildEmailEventsInput,
 ): EmailSendRequested[] {
@@ -150,7 +143,6 @@ function currentDate(): Date {
   return new Date();
 }
 
-/** Build a domain-neutral, best-effort transactional email sender. */
 export function makeTransactionalEmailSender({
   log,
   requireDelivery = false,

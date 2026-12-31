@@ -44,7 +44,6 @@ type Repository = Prisma.TrackedWorkspaceRepositoryGetPayload<{
 }>;
 
 export interface SharedMultiRepoCreationOptions {
-  /** Trusted composition/tests only; URLs are never authorization inputs. */
   verifyRepository?: RepositoryVerifier;
   verifyByName?: typeof verifyRepositoryByName;
 }
@@ -69,7 +68,6 @@ function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
-/** Host-scoped immutable id; coordinates only for legacy held definitions. */
 function identity(repository: Repository): string {
   return `GITHUB:${repository.host.toLowerCase()}:${repository.providerRepoId ?? `${repository.ownerLogin}/${repository.repoName}`.toLowerCase()}`;
 }
@@ -279,7 +277,6 @@ async function installation(
   return JSON.stringify(row);
 }
 
-/** Atomic hosted definition creation; sources are read-only at every boundary. */
 export async function createSharedMultiRepoOrgProject(
   actor: { id: number },
   request: CreateSharedMultiRepoOrgProjectRequest,
@@ -294,7 +291,6 @@ export async function createSharedMultiRepoOrgProject(
     );
   input.name = validateOrgProjectName(input.name);
   const key = `shared-multi-repo:${sha256(`${input.organizationId}:${input.creationKey}`)}`;
-  // Versioned normalized submitted payload, deliberately independent of live rows.
   const digest = sha256(JSON.stringify({ version: 1, ...input }));
   const existing = await replay(prisma, actor, input, key, digest);
   if (existing) return existing;
@@ -308,7 +304,6 @@ export async function createSharedMultiRepoOrgProject(
   }, 'The selection changed; retry with the same creation key');
   const verified: Array<NonNullable<Awaited<ReturnType<RepositoryVerifier>>>> =
     [];
-  // Bounded concurrency of one, with the shared GitHub client's network timeout.
   for (const repository of prepared.repositories) {
     const result =
       repository.providerRepoId === null
@@ -465,7 +460,6 @@ export async function createSharedMultiRepoOrgProject(
   }
 }
 
-/** Setup is a member action; repository access is verified again before its first claim. */
 export async function verifySharedMultiRepoSetup(
   actor: { id: number },
   projectId: string,

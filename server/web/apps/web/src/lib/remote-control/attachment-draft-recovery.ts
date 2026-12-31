@@ -11,7 +11,6 @@ export interface PendingCloudAttachment {
   sendStarted?: boolean;
   abort?: AbortController;
   error?: string;
-  /** `false` when retrying can't fix the error. */
   retryable?: boolean;
 }
 

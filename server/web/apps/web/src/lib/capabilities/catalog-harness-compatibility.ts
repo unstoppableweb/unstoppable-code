@@ -21,7 +21,6 @@ const derived = new Map<
   }
 >();
 
-/** File metadata is already validated and revisioned by curated ingestion. */
 export function catalogSkillCompatibilityEvidence(source: {
   files: readonly {
     path: string;
@@ -38,7 +37,6 @@ export function catalogSkillCompatibilityEvidence(source: {
   };
 }
 
-/** Both curated APIs use the same original skill and linked-server evidence. */
 export function catalogPluginCompatibilityEvidence(source: {
   skills: readonly {
     curatedSkill: Parameters<typeof catalogSkillCompatibilityEvidence>[0];
@@ -74,12 +72,6 @@ export function catalogPluginCompatibilityEvidence(source: {
   return { kind: 'plugin', publisherManifests: [], facets: { claude: facet } };
 }
 
-/**
- * Curated catalogs have no repository ingest. Their database snapshot refresh
- * is the derivation boundary: projectors only consume these cached results.
- * Identity, revision, normalized evidence and rule version fence every reuse,
- * including linked MCP changes that do not change a plugin's content hash.
- */
 export function refreshCatalogHarnessCompatibility(
   identity: string,
   revision: string,
@@ -93,7 +85,6 @@ export function refreshCatalogHarnessCompatibility(
   ]);
   const previous = derived.get(identity);
   if (previous?.fingerprint === fingerprint) {
-    // Reinsert so eviction drops the least recently read item.
     derived.delete(identity);
     derived.set(identity, previous);
     return parseHarnessCompatibility(previous.value);
@@ -113,7 +104,6 @@ export function refreshCatalogHarnessCompatibility(
   return parseHarnessCompatibility(value);
 }
 
-/** Catalog connection policy, independent of credentials and connection state. */
 export function catalogMcpCompatibilityEvidence(source: {
   transport: string;
   url: string;

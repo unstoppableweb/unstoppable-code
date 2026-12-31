@@ -17,12 +17,6 @@ interface RouteContext {
   params: Promise<{ workspaceId: string }>;
 }
 
-/**
- * The stored repository of an owned repository project (REG-3021): identity,
- * setup state, manifest and template diagnostics. Reads storage only; no
- * GitHub token or Core call is needed. Rollout-gated; a missing, foreign,
- * archived or Cowork project answers the same fixed 404 as the gate.
- */
 export const GET = cloudRoute(
   ENDPOINT,
   async (request: Request, context: RouteContext) => {

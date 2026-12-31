@@ -2,7 +2,7 @@
 title: 'Invite your team'
 description: 'Create an organization from Personal, bring your projects into it, and invite people by email. Or invite more people to an organization you manage.'
 date: 2026-11-03
-updated: 2026-12-17
+updated: 2026-12-28
 author: drew-steadman
 category: remote-and-teams
 keywords:
@@ -20,7 +20,7 @@ An organization is one shared place to work with your team. Teammates see the pr
 
 ## Before you start
 
-- **Sign-in required.** You invite people from the context switcher at the top of the sidebar, which appears once you sign in. See [Log in to your account](/support/accounts-and-billing/sign-in-to-your-account).
+- **Sign-in required.** You invite people from the context switcher at the top of the sidebar. Sign in first. See [Log in to your account](/support/accounts-and-billing/sign-in-to-your-account).
 - To invite people to an existing organization, you need to be one of its owners or admins.
 
 ## Create an organization from Personal

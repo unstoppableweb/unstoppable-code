@@ -4,24 +4,6 @@ import type { Prisma } from '../../../generated/client';
 import type { OrganizationRole } from '@/lib/teams/types';
 import { isUuid } from '@/lib/uuid';
 
-/**
- * One resolver for `(actor, definition, action)` (plan chapter 02
- * "Authorization"). Every read, command, worker, and stream re-derives
- * access from live membership and grants; nothing is cached across requests.
- *
- * - ADMINISTER: organization OWNER/ADMIN of an organization-visible
- *   definition, the creator of a member-owned project while their original
- *   membership remains live, or the Personal owner. Administration never
- *   implies USE. PRIVATE definitions derive no capability from role.
- * - USE, READ_ACTIVITY, RUN_OWN, STOP_OWN: an effective grant (direct, any
- *   team the actor currently belongs to, or the organization-wide "everyone"
- *   grant while the actor is a current member), or the Personal owner.
- * - MANAGE_CLOUD: separate organization OWNER capability (chapter 02).
- * - Archived definitions retain reads/own stop, but deny USE and RUN_OWN.
- *
- * Missing, malformed, deleted, tombstoned-organization, and inaccessible
- * definitions all answer the same 404 so an id probe learns nothing.
- */
 export type TrackedWorkspaceAction =
   | 'ADMINISTER'
   | 'USE'
@@ -70,8 +52,6 @@ export function isAdministratorRole(role: OrganizationRole): boolean {
   return role === 'OWNER' || role === 'ADMIN';
 }
 
-// Chapter 02 requires a separate audited Cloud capability; until delegated
-// permissions exist, only organization OWNER qualifies, never ADMIN or Personal.
 export function canManageCloud(role: OrganizationRole): boolean {
   return role === 'OWNER';
 }
@@ -107,12 +87,10 @@ function actionAllowed(
       return capabilities.use;
     case 'READ_ACTIVITY':
     case 'STOP_OWN':
-      // Chapters 05/06 preserve authorized history and graceful stop on archive.
       return effectiveUseGrant;
   }
 }
 
-/** Current team rows must belong to the actor's current organization membership. */
 export async function currentTeamMembershipWhere(
   userId: number,
   tx: Prisma.TransactionClient = prisma,
@@ -126,13 +104,11 @@ export async function currentTeamMembershipWhere(
     userId,
     OR: memberships.map(
       (membership): Prisma.OrganizationTeamUserWhereInput => ({
-        // An orphaned team row from before rejoin must not revive its grant.
         createdAt: { gte: membership.createdAt },
         organizationTeam: {
           organizationId: membership.organizationId,
           organization: {
             deletedAt: null,
-            // Recheck the same live membership period in the grant query.
             users: { some: { userId, createdAt: membership.createdAt } },
           },
         },
@@ -141,12 +117,6 @@ export async function currentTeamMembershipWhere(
   };
 }
 
-/**
- * The organization-wide grant (CAN-3411) applies to `userId` only while they
- * are a current member of the definition's live owning organization. The
- * row stores no member list, so a joiner is covered from their first request
- * and a leaver loses it on the next one; nothing is copied or cached.
- */
 export function organizationGrantWhereForMember(
   userId: number,
 ): Prisma.TrackedWorkspaceOrganizationGrantWhereInput {
@@ -158,7 +128,6 @@ export function organizationGrantWhereForMember(
   };
 }
 
-/** Whether `userId` holds an effective use grant on `trackedWorkspaceId`. */
 export async function hasEffectiveUseGrant(
   trackedWorkspaceId: number,
   userId: number,

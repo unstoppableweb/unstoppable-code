@@ -31,7 +31,6 @@ type HostRouteResolution =
   | { ok: true; host: ResolvedHost }
   | { ok: false; error: ToolError };
 
-/** Typed definition for a tool dispatched to a supported Tasks host route. */
 export type HostToolSpec<
   Input extends { host: string } & Record<string, unknown>,
   Output extends Record<string, unknown>,
@@ -125,7 +124,6 @@ function isStringSchema(value: unknown): boolean {
   );
 }
 
-/** Throws at definition time unless the schema requires `host` as a string. */
 export function requireHostArgument(schema: z.ZodType): void {
   const jsonSchema = objectJsonSchema(schema);
   const hostProperty = jsonSchema.properties.host;
@@ -138,7 +136,6 @@ export function requireHostArgument(schema: z.ZodType): void {
   }
 }
 
-/** A host tool's description with its host-support note. */
 export function describedForHosts(
   description: string,
   hostSupport: HostSupport,
@@ -158,10 +155,6 @@ function missingRouteHookError(): ToolError {
   return toolError('internal_error', 'The tool could not complete the call.');
 }
 
-/**
- * Runs one connected route. A direct remote gets the call's session, opened
- * only if the route reaches the computer and always released when it ends.
- */
 async function withConnectedRemote<T>(
   context: ServerAuthorizedToolContext,
   remote: ResolvedRemote,
@@ -218,8 +211,6 @@ async function resolveHostRoute<
   ) {
     return {
       ok: false,
-      // A direct remote lacks the capability because the direct path does
-      // not implement it yet, not because the computer is outdated.
       error: directUnsupportedError(spec.hostSupport.action),
     };
   }
@@ -227,7 +218,6 @@ async function resolveHostRoute<
   return { ok: true, host };
 }
 
-/** Resolve and authorize the call's host, then run its route. */
 function routeRunner<
   Input extends { host: string } & Record<string, unknown>,
   Output extends Record<string, unknown>,
@@ -261,19 +251,12 @@ function routeRunner<
     if (connected === undefined) {
       return { ok: false, error: missingRouteHookError() };
     }
-    // A direct write is never resent, so its unknown outcome says to read
-    // the task's state rather than retry the key.
     return withConnectedRemote(context, route.host.remote, async (remote) =>
       directOutcomeAdvice(remote, await connected(args, context, remote)),
     );
   };
 }
 
-/**
- * The dispatch of one host tool call: resolve and authorize the host, then
- * run its route. Tools that read several hosts in one call use this per host.
- * It runs only `run`, so it refuses a spec with other route hooks.
- */
 export function hostRouteRunner<
   Input extends { host: string } & Record<string, unknown>,
   Output extends Record<string, unknown>,
@@ -298,7 +281,6 @@ export function hostRouteRunner<
   return routeRunner(spec, spec);
 }
 
-/** Builds a Tasks tool whose host is resolved and authorized before dispatch. */
 export function defineHostTool<
   Input extends { host: string } & Record<string, unknown>,
   Output extends Record<string, unknown>,

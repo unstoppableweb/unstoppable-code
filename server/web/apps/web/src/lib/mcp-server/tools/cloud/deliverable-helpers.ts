@@ -72,9 +72,7 @@ export function deliverableFilenameFromHeader(
       const decoded = decodeURIComponent(encoded);
       const filename = safeDeliverableFilename(decoded, null);
       if (filename !== null) return filename;
-    } catch {
-      // A malformed extended filename is ignored in favor of a plain filename.
-    }
+    } catch {}
   }
 
   const plain = /(?:^|;)\s*filename\s*=\s*(?:"((?:\\.|[^"])*)"|([^;]*))/iu.exec(

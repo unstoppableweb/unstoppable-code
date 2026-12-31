@@ -30,16 +30,6 @@ import {
 } from '@/lib/cloud-client/terminal/cloud-terminal-runtime';
 import { cloudSandboxStatusCopy } from '@canopy/ui-app/cloud-sandbox-status';
 
-/*
- * The web terminal panel's recovery state: the one notice above the terminal
- * output and its one primary action. The shared surface renders output only
- * (`ownsRecoveryUi`) and hands this hook its start and restart actions.
- *
- * Only an explicit action here starts, restarts or wakes: mounting, selecting
- * and reloading never do. A restart or start that finds the project asleep
- * wakes it once and retries once, within the same action.
- */
-
 export type TerminalRecoveryActionKind = 'start' | 'restart' | 'wake' | 'retry';
 export type TerminalRecoveryViewKind =
   | 'starting'
@@ -68,17 +58,10 @@ export interface TerminalRecoveryButton {
   readonly onSelect: () => void;
 }
 export interface TerminalRecoveryView {
-  /** Test id suffix: `remote-control-terminal-<kind>`. */
   readonly kind: TerminalRecoveryViewKind;
   readonly intent: 'neutral' | 'attention' | 'destructive';
   readonly copy: string;
-  /** An operation or a project wake is in progress: show a spinner. */
   readonly busy: boolean;
-  /**
-   * The notice's one primary action. With `buyCredits` it is the secondary
-   * retry, and opening billing is the primary action. `buyCredits` is set
-   * only for a user who may buy credits.
-   */
   readonly action: TerminalRecoveryButton | null;
   readonly buyCredits: boolean;
 }
@@ -97,15 +80,10 @@ export interface TerminalRecoveryInput {
   readonly sandbox: CloudTerminalSandboxState;
   readonly control: CloudTerminalControl | undefined;
   readonly appName: string;
-  /**
-   * The user's billing flag. Out of credits offers `Buy credits` only when
-   * true; otherwise `Wake` is the one action, retrying once credits arrive.
-   */
   readonly canPurchase: boolean;
 }
 export interface TerminalRecovery {
   readonly view: TerminalRecoveryView | null;
-  /** Stable options the panel passes to the shared surface's host. */
   readonly hostOptions: TerminalRecoveryHostOptions;
 }
 
@@ -155,7 +133,6 @@ function rateLimitCopy(retryAfterSeconds: number, elapsed: boolean): string {
   return `Couldn't open the terminal. Try again in ${delay}.`;
 }
 
-/** The terminal and client an operation belongs to; replaced when any changes. */
 interface RecoveryIdentity {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -164,12 +141,10 @@ interface RecoveryIdentity {
   readonly control: CloudTerminalControl | undefined;
 }
 type RecoveryBusy = 'restarting' | 'waking';
-/** How an action recovers: straight to start/restart, or wake first. */
 type RecoveryPath = 'restart' | 'wake';
 interface RecoveryOperation {
   readonly identity: RecoveryIdentity;
   readonly action: TerminalRecoveryActionKind;
-  /** The terminal client (and so account) the operation began in. */
   readonly lifetime: TerminalClientLifetime | null;
 }
 interface RecoveryStatus {
@@ -179,11 +154,9 @@ interface RecoveryStatus {
   readonly error: string | null;
 }
 type SetStatus = Dispatch<SetStateAction<RecoveryStatus | null>>;
-/** Mutable bookkeeping read by async work, never during render. */
 interface RecoveryBook {
   mounted: boolean;
   identity: RecoveryIdentity;
-  /** The operation in flight: a second click joins it instead of starting another. */
   operation: RecoveryOperation | null;
   readonly starts: Map<string, () => Promise<void>>;
   readonly restarts: Map<string, () => Promise<void>>;
@@ -197,11 +170,6 @@ function currentLifetime(): TerminalClientLifetime | null {
   }
 }
 
-/**
- * The operation may still act: its panel is mounted, shows the same terminal
- * through the same control, no newer operation replaced it, and the terminal
- * client (account) has not changed.
- */
 function isCurrent(book: RecoveryBook, operation: RecoveryOperation): boolean {
   return (
     book.mounted &&
@@ -219,11 +187,6 @@ function isWakeableSleep(error: unknown): boolean {
   );
 }
 
-/**
- * The runtime publishes an actionable state before it rejects, so read it
- * now rather than from the last render. That typed state is the message;
- * anything else is an unknown failure.
- */
 function failureCopy(
   identity: RecoveryIdentity,
   error?: unknown,
@@ -233,8 +196,6 @@ function failureCopy(
     identity.terminalId,
   );
   if (state && state.kind !== 'ready') return null;
-  // Another shell opened, so the chat reads ready, but this one was refused
-  // for a reason the user can act on (CAN-6924).
   if (error instanceof CloudTerminalUnavailableError) {
     if (error.kind === 'insufficient-balance') return error.message;
     if (error.kind === 'rate-limited') return COPY.rateLimited;
@@ -252,7 +213,6 @@ async function wakeProject(
   return control.wake(worktreeId, terminalId);
 }
 
-/** Looks the surface's action up now: the surface re-registers as it changes. */
 async function startOrRestart(
   book: RecoveryBook,
   operation: RecoveryOperation,
@@ -260,7 +220,6 @@ async function startOrRestart(
   const registry =
     operation.identity.terminalId === undefined ? book.starts : book.restarts;
   const action = registry.get(book.identity.panelId);
-  // An unregistered action is not success.
   if (!action) throw new Error('The terminal is not ready to recover');
   await action();
 }
@@ -278,11 +237,9 @@ async function runOperation(
     identity.worktreeId,
     identity.terminalId,
   );
-  // A known sleep goes straight to the wake.
   const wakeFirst =
     path === 'wake' || (known?.kind === 'sleeping' && known.wakeAllowed);
   showBusy(wakeFirst ? 'waking' : 'restarting');
-  // A wake no new shell took is dropped, for the chat it woke (CAN-6924).
   let abandonWake: (() => void) | undefined;
   const wakeThenStart = async (): Promise<void> => {
     abandonWake = await wakeProject(operation);
@@ -298,16 +255,10 @@ async function runOperation(
       await startOrRestart(book, operation);
     } catch (error: unknown) {
       if (!isCurrent(book, operation) || !isWakeableSleep(error)) throw error;
-      // Discovered asleep: wake once and retry once. A second sleep, a 402,
-      // 429, expiry or denied access ends the operation with its state.
       showBusy('waking');
       await wakeThenStart();
     }
-    // Resolving is not recovery: the view shows the notice again unless the
-    // panel's bound session is live now.
   } catch (error: unknown) {
-    // An obsolete operation (closed or replaced panel, changed terminal or
-    // account, or a client change that rejected it) stays silent.
     if (isCurrent(book, operation))
       setStatus({
         identity,
@@ -341,7 +292,6 @@ interface ViewInputs {
   readonly appName: string;
   readonly canPurchase: boolean;
 }
-/** A notice action before its handler is attached; `path` null is inert. */
 interface PlannedAction {
   readonly kind: TerminalRecoveryActionKind;
   readonly label: string;
@@ -352,11 +302,6 @@ type PlannedView = Omit<TerminalRecoveryView, 'action'> & {
   readonly action: PlannedAction | null;
 };
 
-/**
- * Precedence: this panel's operation → a live session (no notice) → the
- * project's actionable state → an unknown failure → the ended session → the
- * empty panel's Start.
- */
 function deriveView(inputs: ViewInputs): PlannedView | null {
   const { terminalId, session, sandbox } = inputs;
   const hadTerminal = terminalId !== undefined;
@@ -367,7 +312,6 @@ function deriveView(inputs: ViewInputs): PlannedView | null {
   ): PlannedAction => ({
     kind,
     label: LABEL[kind],
-    // An absent control or surface action is not success: wait for it.
     disabled:
       unavailable ||
       !inputs.actionAvailable ||
@@ -408,7 +352,6 @@ function deriveView(inputs: ViewInputs): PlannedView | null {
       busy: true,
     });
   if (session?.live) return null;
-  // A bound terminal still hydrating shows the surface's loading state.
   if (hadTerminal && !session) return null;
 
   switch (sandbox.kind) {
@@ -446,7 +389,6 @@ function deriveView(inputs: ViewInputs): PlannedView | null {
       );
     }
     case 'insufficient-balance':
-      // Billing redirects a user without it away, so Wake stays the one action.
       return view(
         'insufficient-balance',
         'attention',
@@ -456,8 +398,6 @@ function deriveView(inputs: ViewInputs): PlannedView | null {
       );
     case 'no-sandbox':
       return view('no-sandbox', 'neutral', COPY.noSandbox, null);
-    // A repository worktree with every chat closed: no action can reach a
-    // terminal until a chat exists, so there is nothing to retry.
     case 'unavailable':
       return view('no-chat', 'neutral', COPY.noChat, null);
     case 'expired':
@@ -522,8 +462,6 @@ export function useTerminalRecovery(
     starts: new Map(),
     restarts: new Map(),
   });
-  // Operation state belongs to one identity: a replaced terminal, panel or
-  // control starts clean, and the old operation's results are dropped.
   const [status, setStatus] = useState<RecoveryStatus | null>(null);
   const [surfaceStarting, setSurfaceStarting] = useState(false);
   const [registered, setRegistered] = useState<{
@@ -558,7 +496,6 @@ export function useTerminalRecovery(
     (action: TerminalRecoveryActionKind, path: RecoveryPath): void => {
       const book = bookRef.current;
       if (!book.mounted) return;
-      // A click before React rerenders joins the operation already running.
       if (book.operation?.identity === book.identity) return;
       const operation: RecoveryOperation = {
         identity: book.identity,
@@ -604,12 +541,9 @@ export function useTerminalRecovery(
     },
     [],
   );
-  // A start the surface began itself (a queued Add panel gesture). It never
-  // wakes: opening a terminal does not wake a project.
   const onRecoveryError = useCallback((): void => {
     const book = bookRef.current;
     if (!book.mounted) return;
-    // This panel's own operation reports its outcome, including a joined start.
     if (book.operation?.identity === book.identity) return;
     setStatus({
       identity: book.identity,

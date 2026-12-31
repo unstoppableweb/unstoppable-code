@@ -3,7 +3,6 @@ import {
   sharedResourceAuthErrorResponse,
 } from '@/lib/shared-resources/shared-resource-auth';
 
-/** A handled service-layer failure that maps to a specific HTTP status. */
 export class PlanServiceError extends Error {
   constructor(
     public readonly status: number,
@@ -15,7 +14,6 @@ export class PlanServiceError extends Error {
   }
 }
 
-/** A request-shape / validation failure that maps to HTTP 400. */
 export class PlanParseError extends Error {
   constructor(message: string) {
     super(message);
@@ -23,10 +21,6 @@ export class PlanParseError extends Error {
   }
 }
 
-/**
- * Maps a thrown plan error to a JSON `Response`, or `null` when the error is
- * not a recognized service error (so the route can rethrow / 500).
- */
 export function serializePlanError(error: unknown): Response | null {
   if (error instanceof PlanServiceError) {
     return Response.json(error.body ?? { error: error.message }, {

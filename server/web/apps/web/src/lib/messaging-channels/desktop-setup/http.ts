@@ -10,7 +10,6 @@ const MAX_BODY_BYTES = 2 * 1024;
 
 const NO_STORE = { 'Cache-Control': 'no-store' } as const;
 
-/** A desktop setup route's JSON body, or `invalid_request`. */
 export async function readDesktopSetupBody<T>(
   request: Request,
   schema: z.ZodType<T>,
@@ -19,7 +18,6 @@ export async function readDesktopSetupBody<T>(
   try {
     text = await readBoundedRequestText(request, MAX_BODY_BYTES);
   } catch {
-    // Too large (`RequestBodyTooLargeError`) or unreadable.
     return { ok: false, refusal: 'invalid_request' };
   }
   let json: unknown;
@@ -34,11 +32,6 @@ export async function readDesktopSetupBody<T>(
     : { ok: false, refusal: 'invalid_request' };
 }
 
-/**
- * A refusal as `{ error, code }` with its status. `code` is what the desktop
- * cloud client reads a refusal from (`serverCode`); `error` alone only
- * reaches its prose message.
- */
 export function desktopSetupRefusalResponse<R extends string>(
   refusal: R,
   status: Readonly<Record<R, number>>,
@@ -58,7 +51,6 @@ export function desktopSetupResponse<T, R extends string>(
     : desktopSetupRefusalResponse(outcome.refusal, status);
 }
 
-/** The messaging desktop setup routes' response. */
 export function messagingDesktopSetupResponse<T>(
   outcome: DesktopSetupOutcome<T>,
 ): Response {

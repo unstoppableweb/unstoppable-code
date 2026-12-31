@@ -1,11 +1,3 @@
-// ---------------------------------------------------------------------------
-// Feed keyset cursor encode/decode (CAN-373).
-//
-// Cursors are opaque base64url strings. Malformed or wrong-version cursors
-// decode to `null` so the caller transparently falls back to the first page
-// rather than erroring.
-// ---------------------------------------------------------------------------
-
 import { FEED_ITEM_TYPES, type FeedItemType } from '@canopy/protocol';
 import type { FeedCursorPayload } from './feed-types';
 

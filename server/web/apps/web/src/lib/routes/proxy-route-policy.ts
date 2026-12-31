@@ -10,7 +10,6 @@ import {
   isPublicMarketplacePath,
 } from './public-routes';
 
-/** Exactly the proxy's admission policy; downstream services still authorize reads. */
 export function classifyProxyRoute(
   pathname: string,
   hasSession: boolean,
@@ -33,9 +32,6 @@ export function classifyProxyRoute(
     );
   return {
     path,
-    // Proxy admission cannot validate sessions, guest availability, account
-    // status or 2FA. Keep downstream-gated and canonical redirect routes on
-    // legacy capture until an authoritative render decision is available.
     canCaptureWithoutAuth:
       publicPage &&
       ![CHAT_PAGE, '/login', '/blog/page/1'].includes(path) &&
@@ -58,7 +54,6 @@ export function hasProxySession(cookies: {
   );
 }
 
-/** Excludes handlers and metadata even when Accept is absent or claims HTML. */
 export function isPageDocumentRequest(
   method: string,
   pathname: string,

@@ -26,15 +26,9 @@ import {
 } from '@canopy/ui-shared/components';
 import { ProviderSourceRow } from './ProviderSourceRow';
 
-/** How a host names and marks one source. */
 export interface ProviderChoicePresentation {
   readonly icon?: ReactNode;
-  /**
-   * The row's name. The credits row carries the host's brand app name; a
-   * user-named source (a gateway) wraps its name in the replay mask.
-   */
   readonly name: ReactNode;
-  /** The signed-in account, or what the source is, under the name. */
   readonly description?: ReactNode;
 }
 
@@ -42,13 +36,10 @@ export type ProviderChoicePresentations = Readonly<
   Partial<Record<ProviderSourceId, ProviderChoicePresentation>>
 >;
 
-/** What a row's control needs to know about the list around it. */
 export interface ProviderChoiceActionContext {
-  /** The one row the list emphasizes: its button is the only primary. */
   readonly recommended: boolean;
 }
 
-/** The last row action's failure, shown on that row. */
 export interface ProviderChoiceRowError {
   readonly source: ProviderSourceId;
   readonly message: string;
@@ -56,48 +47,23 @@ export interface ProviderChoiceRowError {
 
 export interface ProviderChoiceListProps<TModel extends ProviderChoiceModel> {
   readonly rows: readonly ProviderChoiceRow<TModel>[];
-  /** `choices.recommended`: the row whose button is primary, if any. */
   readonly recommended: ProviderSourceId | null;
   readonly presentation: ProviderChoicePresentations;
-  /**
-   * The row's trailing control. Hosts own sign-in and purchase mechanics;
-   * return {@link ProviderChoiceActionButton} where the action is a plain
-   * button (passing `recommended` through), or `null` for none.
-   */
   readonly renderAction: (
     row: ProviderChoiceRow<TModel>,
     context: ProviderChoiceActionContext,
   ) => ReactNode;
-  /** Formats a reset time for "Limit reached, resets at …". */
   readonly formatResetsAt?: (resetsAt: number) => string;
-  /** The clock that decides whether a reset time has passed. */
   readonly now?: () => number;
-  /** The chat's model, for "Stays on {model}" when a row doesn't name it. */
   readonly targetModelLabel?: string;
-  /** The last action's failure, on the row that failed. */
   readonly rowError?: ProviderChoiceRowError | null;
-  /** Under the groups. */
   readonly footer?: ReactNode;
   readonly ariaLabel?: string;
   readonly dataTestId?: string;
-  /** The model a `run-model` list is for, for "Doesn't offer {model}". */
   readonly modelNotOfferedLabel?: string;
-  /**
-   * `grouped` (default): one heading per non-empty group, for recovery.
-   * `flat`: one box in row order, no headings and no outcome line, for a
-   * `set-up` list. A row still checking draws no dot until its read
-   * settles. A row never changes parent there, so state a host renders
-   * inside it (an inline editor) survives a connect.
-   */
   readonly layout?: 'grouped' | 'flat';
-  /** The rows' box surface. Grouped lists default to `plain`. */
   readonly surface?: SettingsRowsGroupProps['surface'];
-  /** Rendered inside a row, under its lines: an inline editor. */
   readonly rowChildren?: (row: ProviderChoiceRow<TModel>) => ReactNode;
-  /**
-   * A host row that `presentation` and `renderAction` can't express without
-   * a visual change. Return `undefined` to render the default row.
-   */
   readonly renderRow?: (
     row: ProviderChoiceRow<TModel>,
     defaultRow: ReactNode,
@@ -119,11 +85,6 @@ function statusTone(
   }
 }
 
-/**
- * A row's one outcome line, as words: what choosing it does (`lead`, then
- * the `model` a row sets apart, then the step it needs first), or a plain
- * reason in `lead` alone.
- */
 export interface ProviderChoiceRowOutcome extends ProviderChoiceOutcomeWords {
   readonly suffix?: string;
 }
@@ -133,16 +94,12 @@ function plainOutcome(lead: string): ProviderChoiceRowOutcome {
 }
 
 export interface ProviderChoiceRowOutcomeOptions {
-  /** The chat's model, when the row's own outcome doesn't name it. */
   readonly modelLabel?: string;
   readonly formatResetsAt?: (resetsAt: number) => string;
-  /** The clock that decides whether a reset time has passed. */
   readonly now?: () => number;
-  /** The model a `run-model` list is for, for "Doesn't offer {model}". */
   readonly modelNotOfferedLabel?: string;
 }
 
-/** The step a row's action needs before its outcome applies. */
 function setupStep(
   row: ProviderChoiceRow<ProviderChoiceModel>,
 ): ProviderChoiceSetupStep | undefined {
@@ -162,7 +119,6 @@ function setupStep(
   }
 }
 
-/** The line for a row whose source can't take the chat now, if it has one. */
 function unavailableLine<TModel extends ProviderChoiceModel>(
   outcome: Extract<
     ProviderChoiceRow<TModel>['outcome'],
@@ -184,7 +140,6 @@ function unavailableLine<TModel extends ProviderChoiceModel>(
       return PROVIDER_CHOICE_ROW_COPY.policy;
     case 'limited':
       return PROVIDER_CHOICE_ROW_COPY.limited(
-        // A reset time that has passed is dropped, as in the dialog subtitle.
         outcome.resetsAt != null &&
           outcome.resetsAt > now() &&
           formatResetsAt !== undefined
@@ -204,13 +159,6 @@ function unavailableLine<TModel extends ProviderChoiceModel>(
   }
 }
 
-/**
- * Every row's one outcome line, in precedence order (first match wins):
- * checking, the admin line, a gateway to set up whose models are unknown,
- * an unavailable reason, then what choosing it does ("Stays on" or
- * "Switches to") with the step it needs first (reconnect, connect, add
- * credits, credits arriving), and a fallback so no row is ever blank.
- */
 export function providerChoiceRowOutcome<TModel extends ProviderChoiceModel>(
   row: ProviderChoiceRow<TModel>,
   options: ProviderChoiceRowOutcomeOptions = {},
@@ -223,7 +171,6 @@ export function providerChoiceRowOutcome<TModel extends ProviderChoiceModel>(
   }
   const { outcome } = row;
   if (outcome.kind === 'unavailable') {
-    // Not set up yet: its models are unknown until it is.
     if (
       outcome.reason === 'no-runnable-model' &&
       (row.action === 'set-up' || row.action === 'connect')
@@ -241,8 +188,6 @@ export function providerChoiceRowOutcome<TModel extends ProviderChoiceModel>(
   if (step !== undefined) {
     return { ...words, suffix: PROVIDER_CHOICE_SETUP_SUFFIXES[step] };
   }
-  // A current source that still runs a locked model offers no button, and
-  // stays on it.
   const usableCurrent =
     row.isCurrent &&
     row.connection.kind === 'ready' &&
@@ -251,7 +196,6 @@ export function providerChoiceRowOutcome<TModel extends ProviderChoiceModel>(
   return plainOutcome(PROVIDER_CHOICE_ROW_COPY.notAvailableNow);
 }
 
-/** The outcome as the row's text, with the model set apart. */
 function outcomeText(outcome: ProviderChoiceRowOutcome): ReactNode {
   return (
     <>
@@ -267,22 +211,6 @@ function outcomeText(outcome: ProviderChoiceRowOutcome): ReactNode {
   );
 }
 
-/**
- * The provider-choice rows, from `resolveProviderChoices`, under one heading
- * per non-empty group (Ready now, Needs setup, Not available). The same list
- * on every host: the recovery dialog and locked-model picks. Nothing here
- * branches on the host; unsupported rows come from the facts the host passed
- * the resolver.
- *
- * Each group is its own parent, so a row that changes group (a connect that
- * finishes, credits that arrive) remounts: no modal or in-flight state lives
- * in a row; hosts keep it above the list.
- *
- * The `flat` layout (a `set-up` list: first run, the web first-visit card)
- * is one box in row order with no headings and no outcome line. Its rows
- * keep their parent, so a host's inline editor (`rowChildren`) survives a
- * connect.
- */
 export function ProviderChoiceList<TModel extends ProviderChoiceModel>({
   rows,
   recommended,
@@ -321,13 +249,9 @@ export function ProviderChoiceList<TModel extends ProviderChoiceModel>({
         key={row.source}
         icon={shown?.icon}
         name={shown?.name ?? row.source}
-        // A flat list has no outcome line to say a row is checking, so the
-        // row's description says it and the dot waits for the read.
         {...(flat && row.connection.kind === 'checking'
           ? {}
           : { status: statusTone(row) })}
-        // A grouped row still checking keeps its pending dot. A flat list has
-        // no groups, so only an unavailable outcome quiets its row.
         unavailable={
           flat
             ? row.outcome.kind === 'unavailable'
@@ -418,19 +342,12 @@ export function ProviderChoiceList<TModel extends ProviderChoiceModel>({
 
 export interface CreditsRowPendingActionProps {
   readonly row: ProviderChoiceRow<ProviderChoiceModel>;
-  /** The notice's tracked hand-off's Reopen billing, once it reports. */
   readonly onReopenBilling?: () => void;
   readonly reopenPending?: boolean;
   readonly onCheckAgain?: () => void;
   readonly checking?: boolean;
 }
 
-/**
- * The credits row's control while a purchase from the list is pending. The
- * notice already shows Check again, so the row offers Reopen billing, the
- * way back to a closed checkout tab. After a failed check the rule is to
- * retry with Check again, never Reopen billing, so the row offers that.
- */
 export function CreditsRowPendingAction({
   row,
   onReopenBilling,
@@ -472,18 +389,10 @@ export interface ProviderChoiceActionButtonProps {
   readonly onClick: () => void;
   readonly busy?: boolean;
   readonly disabled?: boolean;
-  /** The list's one emphasized row: the only primary button. */
   readonly recommended?: boolean;
-  /** The chat's current source: its Connect or Set up reads Reconnect. */
   readonly isCurrent?: boolean;
 }
 
-/**
- * A row action that is a plain button, labelled from its action. Primary
- * only on the recommended row, so a list has at most one; every other
- * button is secondary. Renders nothing for `none` and `ask-admin` (the
- * admin line is the row's outcome).
- */
 export function ProviderChoiceActionButton({
   source,
   action,

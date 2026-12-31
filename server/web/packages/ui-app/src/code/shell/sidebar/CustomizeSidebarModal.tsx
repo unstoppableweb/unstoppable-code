@@ -54,7 +54,6 @@ import {
 } from './customize-sidebar-layout';
 import { SHARED_WITH_YOU_SECTION_LABEL } from './shared-with-you-label';
 
-/** What Customize sidebar saves: the nav rows and the sections. */
 export interface CustomizeSidebarLayout {
   readonly navLayout: SidebarNavLayout;
   readonly sectionLayout: SidebarSectionLayout;
@@ -63,21 +62,8 @@ export interface CustomizeSidebarLayout {
 export interface CustomizeSidebarModalProps {
   readonly navLayout: SidebarNavLayout;
   readonly sectionLayout: SidebarSectionLayout;
-  /**
-   * The host's nav visibility policy: a key it doesn't render is left out of
-   * the editor, and keeps its stored place on Save.
-   */
   readonly isNavKeyShown: (key: string) => boolean;
-  /**
-   * The name of the host's `shared` section: what it holds differs by host
-   * (live collaboration on desktop, shared cloud chats on the web).
-   * Omitted: "Shared with you".
-   */
   readonly sharedSectionLabel?: string;
-  /**
-   * Sections this host can render. One it can't is left out of the editor
-   * and keeps its stored place on Save. Omitted: every section.
-   */
   readonly isSectionAvailable?: (section: SidebarSectionId) => boolean;
   readonly onSave: (layout: CustomizeSidebarLayout) => void;
   readonly onClose: () => void;
@@ -96,10 +82,6 @@ const GROUP_HEADING_CLASSNAME = 'px-2 pb-1 text-xs font-normal fg-tertiary';
 
 const everySection = (): boolean => true;
 
-/**
- * One draggable entry. A fixed entry (the More heading) stays a drop target
- * without being a handle itself: rows move across it.
- */
 function SortableRow({
   id,
   fixed = false,
@@ -128,8 +110,6 @@ function SortableRow({
       }}
       {...(fixed ? {} : attributes)}
       {...(fixed ? {} : listeners)}
-      // dnd-kit puts the keyboard handle (tabindex, role) on this wrapper, so
-      // the focus ring belongs here, shaped like the row inside it.
     >
       {children(isDragging)}
     </SidebarCustomizeDragFrame>
@@ -148,10 +128,6 @@ function DragHandle({ testId }: { readonly testId: string }): JSX.Element {
   );
 }
 
-/**
- * The editor's section order with any sections the host can't show placed
- * back where the stored layout had them.
- */
 function mergeUnavailableSections(
   edited: readonly SidebarSectionId[],
   stored: readonly SidebarSectionId[],
@@ -164,11 +140,6 @@ function mergeUnavailableSections(
   return merged;
 }
 
-/**
- * Customize sidebar (desktop and web): drag the nav rows to reorder them or
- * move them into the More menu, and reorder, show or hide the rail's
- * sections. Edits stay in the dialog until Save.
- */
 export function CustomizeSidebarModal({
   navLayout,
   sectionLayout,
@@ -186,7 +157,6 @@ export function CustomizeSidebarModal({
     }),
   );
 
-  // Keep edits for hidden entries so a gate flip never resets the draft.
   const [editableEntries, setEditableEntries] = useState(() =>
     toEntries(navLayout.order, navLayout.moreStartIndex),
   );
@@ -261,7 +231,6 @@ export function CustomizeSidebarModal({
     setHiddenSections(DEFAULT_SIDEBAR_SECTION_LAYOUT.hidden);
   };
 
-  // The switch sits inside a drag handle: its keys must not start a drag.
   const keepKeysOnSwitch = (event: ReactKeyboardEvent): void => {
     event.stopPropagation();
   };
@@ -281,8 +250,6 @@ export function CustomizeSidebarModal({
       scrollableBody={false}
       dataTestId="customize-sidebar-modal"
     >
-      {/* The rows are drawn as the sidebar draws them, so the editor previews
-          the result; headings, not a dashed placeholder, mark the groups. */}
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-2 pt-1">
         <DndContext
           sensors={sensors}

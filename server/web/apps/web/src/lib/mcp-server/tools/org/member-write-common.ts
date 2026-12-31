@@ -85,7 +85,6 @@ export type OrganizationWriteErrorMessages = {
   internal: string;
 };
 
-/** Safe service error projection shared by the organization write adapters. */
 export function mapOrganizationWriteError(
   error: unknown,
   messages: OrganizationWriteErrorMessages,

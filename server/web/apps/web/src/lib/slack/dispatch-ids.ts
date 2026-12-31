@@ -1,24 +1,8 @@
-// ---------------------------------------------------------------------------
-// The IDs a Slack mention is sent under (CAN-7607), derived so every retry
-// and every worker pod sends the same ones. The paired computer dedupes on
-// `chatId` + `userMessageId`, so a resend never starts a second turn.
-//
-// Each is a lowercase, version 8 UUID of a SHA-256 over a purpose and its
-// parts, joined with U+001F, which no Slack ID contains. That form passes the
-// computer's ID check (`/^[a-z0-9][a-z0-9-]*$/`), which raw Slack IDs don't.
-//
-// The tab (`chatId`) is a function of exactly the install workspace, the
-// channel, the root thread and the sender: one tab per sender per thread. It
-// takes nothing else, so no event field can steer a mention into another
-// person's tab. The dispatch golden pins that.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 
 const PART_SEPARATOR = '\u001f';
 
-/** A version 8 UUID from a hash of its parts: stable across retries. */
 function derivedUuid(purpose: string, ...parts: readonly string[]): string {
   const digest = createHash('sha256')
     .update([purpose, ...parts].join(PART_SEPARATOR), 'utf8')
@@ -29,12 +13,9 @@ function derivedUuid(purpose: string, ...parts: readonly string[]): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
-/** The sender's tab for one Slack thread. */
 export function slackTabChatId(input: {
-  /** The install workspace the event arrived through. */
   readonly teamId: string;
   readonly channelId: string;
-  /** The root of the thread. */
   readonly threadTs: string;
   readonly senderUserId: string;
 }): string {
@@ -47,10 +28,6 @@ export function slackTabChatId(input: {
   );
 }
 
-/**
- * The message ID of one Slack message, keyed on the message rather than the
- * event, so a second event for the same message dedupes.
- */
 export function slackUserMessageId(input: {
   readonly teamId: string;
   readonly channelId: string;
@@ -64,7 +41,6 @@ export function slackUserMessageId(input: {
   );
 }
 
-/** The chat command ID for one event, stable across retries. */
 export function slackDispatchCommandId(input: {
   readonly teamId: string;
   readonly appId: string;

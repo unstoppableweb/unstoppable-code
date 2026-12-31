@@ -11,7 +11,6 @@ import { Button } from '@canopy/ui-shared/primitives/Button';
 import { useCookieConsent } from './cookie-consent-provider';
 import { loadCookiePreferencesForm } from '@/lib/cookie-preferences-module';
 
-/** The dialog shell owns focus throughout loading, failure and retry. */
 export function CookiePreferencesLoader(): JSX.Element {
   const { closePreferences } = useCookieConsent();
   const [Form, setForm] = useState<ComponentType | null>(null);

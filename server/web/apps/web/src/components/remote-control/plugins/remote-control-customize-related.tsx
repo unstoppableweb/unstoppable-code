@@ -38,10 +38,6 @@ const RelatedCatalogContext = createContext<RemoteControlRelatedCatalog | null>(
   null,
 );
 
-/**
- * The catalog lanes the plugins layout read for every page's Related; `null`
- * for a guest, who has no Related.
- */
 export function RemoteControlRelatedCatalogProvider({
   catalog,
   children,
@@ -56,7 +52,6 @@ export function RemoteControlRelatedCatalogProvider({
   );
 }
 
-/** Marketplace entries with a cloud detail page, using the list's routes. */
 export function useRemoteControlRelatedSection(
   subject: UnifiedPluginEntry | CustomizeRelatedSubject | undefined,
 ): ReactNode {
@@ -64,9 +59,6 @@ export function useRemoteControlRelatedSection(
   const router = useRouter();
   const { personalOrganizationId } = useResourceContext();
   const catalog = useContext(RelatedCatalogContext);
-  // Related reads the account's shares and automations, so it is the
-  // account's: the plugins layout supplies its catalog only for an account.
-  // A guest has no lists to read and no Related (CAN-9812).
   const enabled = catalog !== null;
   const shares = useRemoteControlMarketplaceShares({
     enabled,
@@ -120,15 +112,11 @@ export function useRemoteControlRelatedSection(
   const retry = (): void => {
     if (shares.failedKinds.length > 0) shares.retry();
     if (automations.failed) automations.retry();
-    // The catalog lanes are the layout's server read.
     if (catalog?.failed === true) router.refresh();
   };
-  // Unknown is not empty: the section waits for every source's first read.
   const pending =
     Object.values(shares.paging).some((paging) => paging.loadingMore) ||
     automations.loadingMore;
-  // Prefer tile metadata when present. The detail already knows its subject
-  // even when the browse results don't include it.
   const shown =
     subject && !('ref' in subject)
       ? (listed.entries.find((entry) => entry.id === subject.id) ?? subject)
@@ -167,12 +155,10 @@ export function useRemoteControlRelatedSection(
   );
 }
 
-/** Hands the page's Related to the shared layout, which shows it last. */
 export function RemoteControlRelatedProvider({
   subject,
   children,
 }: {
-  /** The page's tile entry. */
   subject: UnifiedPluginEntry | undefined;
   children: ReactNode;
 }): JSX.Element {

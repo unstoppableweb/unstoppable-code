@@ -33,15 +33,14 @@ const logger = loggerFor('run-lifecycle-notifier');
 
 export interface RunLifecyclePush {
   userId: number;
-  /** Scoped activity's space and occurrence. Without it (unscoped work or an
-   * older desktop) the push keeps today's default delivery. */
   occurrence?: ScopedNotificationOccurrence;
   dedupeKey: string;
-  /** Older exact claims that must suppress a canonical replacement key. */
   legacyDedupeKeys?: readonly string[];
   category: PushCategory;
   clientWorktreeId: string;
   clientChatId: string;
+  collapseKey?: string;
+  androidTag?: string;
   title: string;
   subtitle?: string;
   body: string;
@@ -56,7 +55,6 @@ type RunLifecycleHandoffOutcome =
   | RunLifecyclePushOutcome
   | { outcome: 'retryable_failure' };
 
-/** Compact human duration for notification bodies: `45s`, `4m 12s`, `1h 4m`. */
 export function formatRunDuration(durationMs: number): string {
   const totalSeconds = Math.round(durationMs / 1000);
   const hours = Math.floor(totalSeconds / 3600);
@@ -71,15 +69,10 @@ export function formatRunDuration(durationMs: number): string {
   return `${seconds}s`;
 }
 
-/** Shared reserve → send path for both lifecycle outcomes. The unique dedupe
- * row is claimed before delivery so concurrent callers cannot both send. A
- * skipped or failed delivery releases the claim for a future retry. */
 export async function sendRunLifecyclePush(
   push: RunLifecyclePush,
   now: Date = new Date(),
 ): Promise<RunLifecyclePushOutcome> {
-  // A push with no originating space (a failed run with no worktree) is
-  // genuinely unscoped and keeps today's default delivery.
   if (!push.occurrence) {
     const unscoped = await sendAdmittedRunLifecyclePush(push, now);
     if (unscoped.outcome === 'retryable_failure')
@@ -117,16 +110,11 @@ export async function sendRunLifecyclePush(
     (result) => result.outcome === 'sent',
   );
   if (outcome.held) return { outcome: 'suppressed', reason: outcome.reason };
-  // Confirmed zero-delivery failures restore PENDING before surfacing the
-  // retry. Unexpected throws keep the committed claim as a tombstone.
   if (outcome.result.outcome === 'retryable_failure')
     throw new Error('retryable push delivery failure');
   return outcome.result;
 }
 
-/** Releases a zero-delivery reservation so a later attempt may retry.
- * Best-effort: the delivery outcome is already known, so a cleanup failure
- * must not escape and turn a retryable result into a lost claim. */
 async function releaseReservation(push: RunLifecyclePush): Promise<void> {
   try {
     await prisma.pushNotificationLog.deleteMany({
@@ -146,11 +134,6 @@ async function sendAdmittedRunLifecyclePush(
   now: Date,
   legacyCooldownWorktreeId?: string,
 ): Promise<RunLifecycleHandoffOutcome> {
-  // Serialize policy admission for one recipient. Without this lock, two
-  // provisional claims can each count the other and both delete themselves at
-  // the ceiling, suppressing every candidate instead of admitting one.
-  // Admission runs before any provider call, so a failure here (a dropped
-  // connection, a lock timeout) means nothing was sent and may be retried.
   const admission = await admitRunLifecyclePush(
     push,
     now,
@@ -180,13 +163,15 @@ async function sendAdmittedRunLifecyclePush(
       title: push.title,
       ...(push.subtitle === undefined ? {} : { subtitle: push.subtitle }),
       body: push.body,
-      // Grouping stays on the producer's source id so a registered space
-      // still collapses with notifications sent before it was registered.
       ...pushGrouping(
         legacyCooldownWorktreeId ?? push.clientWorktreeId,
         push.clientChatId,
         push.category !== 'run_completed',
       ),
+      ...(push.collapseKey === undefined
+        ? {}
+        : { collapseKey: push.collapseKey }),
+      ...(push.androidTag === undefined ? {} : { androidTag: push.androidTag }),
       data: push.data,
     });
     logger.info('Run lifecycle push send outcome', {
@@ -209,9 +194,6 @@ async function sendAdmittedRunLifecyclePush(
     }
     return { outcome: 'sent', sent: result.sent };
   } catch (error) {
-    // `sendPushToUser` throws only when no message was accepted (every
-    // provider request failed), so this is a confirmed zero delivery that a
-    // later attempt may retry.
     await releaseReservation(push);
     logger.warn('Run lifecycle push send failed', {
       userId: push.userId,
@@ -223,12 +205,6 @@ async function sendAdmittedRunLifecyclePush(
   }
 }
 
-/**
- * Best-effort push notifier for run-lifecycle feed items (failed + completed):
- * notifies the run's owner that their agent run failed, deduped per (user, item id)
- * so re-syncs of an unchanged feed item never re-notify. Never throws — a failure
- * here must not affect the feed-publish path that triggers it.
- */
 export async function notifyRunFailedItems(
   items: readonly FeedItem[],
   now: Date = new Date(),
@@ -237,9 +213,6 @@ export async function notifyRunFailedItems(
     if (item.type !== 'run_failed') {
       continue;
     }
-    // run_failed is derived only from primary chat sessions. Keep the notifier
-    // defensive against stale or malformed feed items from the previous query
-    // behavior, where background helpers without a chat id could surface here.
     if (item.clientChatId === null) {
       continue;
     }
@@ -258,9 +231,6 @@ export async function notifyRunFailedItems(
         continue;
       }
 
-      // Feed items carry only the worktree externalId, so resolve the
-      // workspace/task context here; a missed lookup (stale item) falls
-      // back to the previous generic copy rather than dropping the push.
       const context = item.worktreeId
         ? await prisma.worktree.findUnique({
             where: { externalId: item.worktreeId },
@@ -332,8 +302,6 @@ export async function notifyRunFailedItems(
             projectName: context.workspace.name,
             worktreeSummary: context.summary,
             branchName: context.branchName,
-            // No reply excerpt: a failed turn's last line is usually a step
-            // from before the failure, which would read like a final answer.
             facts: [await latestPullRequestStatus(context.id)],
           })
         : { title: 'Agent run failed', body: item.label };
@@ -344,8 +312,6 @@ export async function notifyRunFailedItems(
       await sendRunLifecyclePush(
         {
           userId,
-          // A stale item whose worktree is gone keeps the generic default
-          // delivery above rather than being held as an unresolved space.
           ...(item.worktreeId && context
             ? {
                 occurrence: {
@@ -384,8 +350,6 @@ type RunLifecycleAdmission =
   | { admitted: true }
   | { admitted: false; reason: PushSuppressionReason };
 
-/** Reserve the dedupe row and apply cooldown and rate ceilings for one push,
- * serialized per recipient. Runs before any provider call. */
 async function admitRunLifecyclePush(
   push: RunLifecyclePush,
   now: Date,
@@ -466,12 +430,6 @@ async function admitRunLifecyclePush(
   });
 }
 
-/**
- * Claims one email for a run notice, under the email hourly ceiling and
- * serialized with the recipient's push admission. False when it was claimed
- * before or the ceiling is reached. A claim is kept once taken, so an email
- * whose send then fails is not retried.
- */
 export async function admitRunLifecycleEmail(
   claim: Pick<
     RunLifecyclePush,

@@ -26,7 +26,6 @@ function fail(path: string, code: string, message: string): never {
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
-/** Reject alias graphs before any recursive semantic work; bound object expansion and nesting. */
 function boundDocument(value: unknown): void {
   const seen = new Set<object>();
   let count = 0;
@@ -61,9 +60,6 @@ function optionalString(value: unknown, path: string, max: number): string {
 }
 function safeSemanticIssue(error: unknown): PipelineCatalogIssue {
   const sourceMessage = error instanceof Error ? error.message : '';
-  // Never return interpolated normalizer text: even a quoted identifier can
-  // contain newlines or quotes and defeat substring redaction. Select only
-  // static diagnostic prose; validated short identifiers may identify a path.
   const job = /Job "([A-Za-z_][A-Za-z0-9_]{0,127})"/i.exec(sourceMessage)?.[1];
   const step = /Step "([A-Za-z_][A-Za-z0-9_]{0,127})"/i.exec(
     sourceMessage,
@@ -126,7 +122,6 @@ function safeSemanticIssue(error: unknown): PipelineCatalogIssue {
   }
   return { path, code: 'invalid_pipeline', message };
 }
-/** Uses the exact normalizer consumed by desktop execution, with publication-only portability checks. */
 export function validateCuratedPipeline(
   rawPipeline: string,
   options: { packageManifest?: PipelinePackageManifestV1 } = {},
@@ -215,8 +210,6 @@ export function validateCuratedPipeline(
         'unknown_field',
         'Unknown pipeline field',
       );
-  // Curated definitions carry no file package, so v1 has nowhere to put
-  // asset files; they travel only in automation shares.
   if (raw.assets !== undefined)
     fail(
       'assets',
@@ -240,7 +233,6 @@ export function validateCuratedPipeline(
       : record(raw.on)
         ? Object.keys(raw.on)
         : [];
-  // A readable trigger that can't be published yet gets its own reason.
   if (triggers.includes('workflow'))
     fail('on', 'invalid_trigger', LOCAL_ONLY_PIPELINE_TRIGGER_MESSAGE);
   if (
@@ -374,9 +366,6 @@ export function validateCuratedPipeline(
         );
     }
   const pipeline = parsePipelineText(rawPipeline);
-  // An inline child (`with.pipeline_yaml`) that declares `workflow` is
-  // refused like the root (CAN-5782): curated entries stay readable by
-  // desktops that don't know the trigger.
   if (pipelineDeclaresLocalOnlyTrigger(pipeline))
     fail('on', 'invalid_trigger', LOCAL_ONLY_PIPELINE_TRIGGER_MESSAGE);
   try {

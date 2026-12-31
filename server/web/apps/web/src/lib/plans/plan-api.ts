@@ -34,7 +34,7 @@ export type {
   SharedPlanUpdateRequest,
 } from '@canopy/protocol/plans';
 
-export const SHARED_PLAN_INCLUDE = {
+export const SHARED_PLAN_SUMMARY_INCLUDE = {
   createdByUser: {
     select: {
       externalId: true,
@@ -67,10 +67,12 @@ export const SHARED_PLAN_INCLUDE = {
       name: true,
     },
   },
+} satisfies Prisma.SharedPlanInclude;
+
+export const SHARED_PLAN_INCLUDE = {
+  ...SHARED_PLAN_SUMMARY_INCLUDE,
   commentThreads: {
     orderBy: { createdAt: 'asc' },
-    // Bound reads to the protocol caps so accumulated threads past 999 comments
-    // still page cleanly without loading an unbounded number of rows.
     take: MAX_COMMENT_THREADS,
     include: {
       comments: {
@@ -93,6 +95,11 @@ export type SharedPlanRecord = Prisma.SharedPlanGetPayload<{
   include: typeof SHARED_PLAN_INCLUDE;
 }> &
   SharedResourceOwnerRecord;
+
+export type SharedPlanSummaryRecord = Omit<
+  SharedPlanRecord,
+  'content' | 'diagrams' | 'commentThreads'
+>;
 
 export function toSharedPlanShareScope(
   plan: Pick<SharedPlanRecord, 'ownerType'>,
@@ -304,13 +311,11 @@ function toWirePlanCommentThread(
 export function toSharedPlanCommentThreads(
   plan: SharedPlanRecord,
 ): WirePlanCommentThread[] {
-  // `commentThreads` is always present via SHARED_PLAN_INCLUDE, but tolerate a
-  // partial/legacy record that omits the relation.
   return (plan.commentThreads ?? []).map(toWirePlanCommentThread);
 }
 
 export function toSharedPlanSummary(
-  plan: SharedPlanRecord,
+  plan: SharedPlanSummaryRecord,
   currentUser: CurrentCanopyApiUser,
   accessMode: ResourceAccessMode = 'standard',
 ): SharedPlanSummary {

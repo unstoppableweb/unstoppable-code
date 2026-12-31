@@ -3,7 +3,6 @@ import { notFound, redirect } from 'next/navigation';
 import { auth } from '@/lib/auth';
 import { isCloudAgentsEnabledForBrowserUser } from '@/lib/feature-flags/cloud';
 
-/** Keep existing bookmarks while the overview now lives in the chat shell. */
 export default async function ArchivedPage({
   searchParams,
 }: {

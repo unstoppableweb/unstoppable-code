@@ -1,28 +1,4 @@
 #!/bin/sh
-# Install Unstoppable Code on Ubuntu:
-#
-#   curl -fsSL https://unstoppable.ai/install.sh | sh
-#
-# This script checks for Ubuntu 24.04 or 26.04 LTS on x64 (amd64) or arm64,
-# adds the signed Unstoppable Code APT repository, and installs the
-# unstoppable-code-desktop package with apt-get. The repository's signing
-# keyring is embedded below. The script writes the keyring and the APT source
-# file at the paths the package itself uses, with the same contents, and never
-# replaces a file it did not write. APT verifies the repository signature,
-# downloads the package and installs its dependencies. On any other system the
-# script changes nothing.
-#
-# To read the script before you run it:
-#
-#   curl -fsSLO https://unstoppable.ai/install.sh
-#   less install.sh
-#   sh install.sh
-#
-# Help and manual installation:
-# https://unstoppable.ai/support/getting-started/ubuntu-install
-#
-# All code is inside main(), which the last line calls, so a partial download
-# runs nothing.
 
 main() {
   package=unstoppable-code-desktop
@@ -37,7 +13,6 @@ main() {
     exit 1
   }
 
-  # 1. Detect the system. Nothing is written before this passes.
   tools="dpkg dpkg-query apt-get base64 cmp"
   [ "$(id -u)" = 0 ] || tools="$tools sudo"
   for tool in $tools; do
@@ -45,7 +20,6 @@ main() {
       fail "This installer needs $tool, which was not found. $supported"
   done
 
-  # Read /etc/os-release without running it.
   os_id=
   os_version=
   if [ -r /etc/os-release ]; then
@@ -72,8 +46,6 @@ main() {
     *[Mm]icrosoft*) fail "$supported" ;;
   esac
 
-  # 2. Check what is installed. A test build (0.0.0~internal.N or x.y.z~rc.N)
-  # ships a disabled source file, so it must be purged first.
   # shellcheck disable=SC2016
   installed=$(dpkg-query -W -f '${Status} ${Version}' "$package" 2>/dev/null)
   # shellcheck disable=SC2086
@@ -94,8 +66,6 @@ main() {
     *) fail "The $package package is only partly installed. Run 'sudo dpkg --configure -a', then run this again." ;;
   esac
 
-  # 3. Get root. sudo asks for the password on the terminal, which also works
-  # when this script arrives on a pipe.
   sudo=
   if [ "$(id -u)" != 0 ]; then
     sudo=sudo
@@ -107,8 +77,6 @@ main() {
     fi
   fi
 
-  # 4. Add the repository: the same keyring and source file that the package
-  # installs. Check both before writing either.
   keyring_base64='
 mQINBGrhXYwBEADGlCwjjx+Jn5vVXVvvhhQiB0mW36h1S4nUGebrUoHC4e79bFoG8ze9Tuy1mvdF
 yZMIL4md7Yl16zBy26piDuHefvYAFVax3Fg95xOS70DBgG7hE/2ckFIokIGvmRoJ+u54xTX2jG99
@@ -177,8 +145,6 @@ EOF
     created="$created $source_file"
   fi
 
-  # 5. Install. Error-Mode=any makes apt-get update fail on any signature or
-  # download error instead of keeping old package lists.
   if ! $sudo env DEBIAN_FRONTEND=noninteractive \
     apt-get -o APT::Update::Error-Mode=any update </dev/null; then
     remove_created
@@ -188,7 +154,6 @@ EOF
     apt-get -o DPkg::Lock::Timeout=120 install -y "$package" </dev/null ||
     fail "apt-get install failed. See the messages from APT above."
 
-  # 6. Report. The app is never started from here.
   # shellcheck disable=SC2016
   version=$(dpkg-query -W -f '${Version}' "$package")
   cat <<EOF

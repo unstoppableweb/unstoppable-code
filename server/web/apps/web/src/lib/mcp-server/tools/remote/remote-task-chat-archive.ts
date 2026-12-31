@@ -46,28 +46,13 @@ import { loadConnectedChat } from './projection';
 import { resolveActiveRemoteForWrite } from './remote-write';
 import { remoteAgentReads } from './target';
 
-/**
- * `task_chat_archive` on a computer connected directly for agents (CAN-7446):
- * one `chat.archive_tab` step naming only the chat. A Work Entry's chat is its
- * task's main chat and closes only with the task (`task_delete`), as on cloud;
- * the computer also refuses every chat in a Work Entry project. A busy chat is
- * pre-checked here and refused by the computer too. The computer's reply
- * reason never reaches the agent or the receipt.
- *
- * A same-key retry after a lost reply never resends the step; a live read of
- * the chat settles it instead: chat gone reads as archived.
- */
 const OPERATION = 'task_chat_archive';
 const STEP_KEY = 'archive_chat';
 const SUCCESS_TEXT = 'Archived the chat.';
 
-// The same text as cloud (`cloud-task-chat-archive.ts`).
 const MAIN_CHAT_REFUSAL = 'Use task_delete to close the task’s main chat.';
-// The computer answers `rejected` for a busy chat and for a task's main chat,
-// so this holds for both causes.
 const ARCHIVE_REFUSED =
   "The computer didn't archive the chat. It may have work in progress. Wait for it to finish, or stop it, then try again.";
-// A same-key retry never resends a submitted archive, so only a new key can.
 const ARCHIVE_NOT_APPLIED =
   "The computer didn't archive the chat. It may have work in progress. Wait for it to finish, or stop it, then try again with a new idempotency key.";
 const CHAT_BUSY =
@@ -122,7 +107,6 @@ function outputFor(
   });
 }
 
-/** The project saved before the step, so a lost reply can still complete. */
 function savedProjectId(progress: unknown): string | null {
   if (!isRecord(progress) || !isRecord(progress.connectedChatArchive))
     return null;
@@ -132,7 +116,6 @@ function savedProjectId(progress: unknown): string | null {
     : null;
 }
 
-/** Whether an earlier call sent the step and never learned its outcome. */
 function stepWasSubmitted(progress: unknown): boolean {
   if (!isRecord(progress) || !isRecord(progress.directSteps)) return false;
   const step = progress.directSteps[STEP_KEY];
@@ -172,7 +155,6 @@ async function prepare(
   if (receipt.kind === 'conflict') {
     return { ok: false, error: connectedChatWriteIdempotencyConflict() };
   }
-  // A saved archive may have removed the chat already.
   if (receipt.kind === 'completed' || receipt.kind === 'pending') {
     return {
       ok: true,
@@ -232,7 +214,6 @@ async function run(
     connectedChatWriteUnknownError(context, OPERATION, operationKey);
   const unknown = (): ChatRunResult => ({ ok: false, error: unknownError() });
   let claimToken: string | null = null;
-  // Gives the claim back for a later same-key call, keeping its progress.
   const release = async (error: ToolError): Promise<ChatRunResult> => {
     const token = claimToken;
     claimToken = null;
@@ -249,7 +230,6 @@ async function run(
       return unknown();
     }
   };
-  // Drops the claim: nothing ran, or the computer refused for good.
   const abandon = async (error: ToolError): Promise<ChatRunResult> => {
     const token = claimToken;
     claimToken = null;
@@ -323,7 +303,6 @@ async function run(
       claimToken: claim.claimToken,
     });
 
-    // A lost reply: settle it from a live read of the chat, never a resend.
     if (stepWasSubmitted(progress)) {
       const projectId = savedProjectId(progress);
       if (projectId === null) return await release(unknownError());
@@ -412,7 +391,6 @@ async function run(
           ),
         );
       case 'failed': {
-        // An older computer refuses `chat.archive_tab` before anything ran.
         if (step.delivered && step.response === null)
           return await release(directReadError(DIRECT_STATUS.hostOutdated));
         if (!step.delivered)

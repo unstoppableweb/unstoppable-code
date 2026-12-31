@@ -26,29 +26,13 @@ interface RemoteControlTargetSelectionOptions {
   readonly state: RemoteControlSessionShellState;
   readonly commandsDisabled: boolean;
   readonly send: RemoteControlCommandSender;
-  /**
-   * Restored on mount in place of the persisted target (`null` restores the
-   * default). Hydration passes the target the server painted with; the
-   * persisted one is then restored after mount like any later restore.
-   */
   readonly restoredTarget?: RemoteControlSidebarTarget | null;
-  /**
-   * Optional restored browser destination for the offer, independent of the
-   * server-painted selection above. Undefined reads storage after mount;
-   * explicit null means no offer.
-   */
   readonly restoredLastViewedTarget?: RemoteControlSidebarTarget | null;
 }
 
 interface RemoteControlTargetSelection {
   readonly target: RemoteControlSidebarTarget;
   readonly select: (target: RemoteControlSidebarTarget) => void;
-  /**
-   * The New Task Last viewed offer (CAN-1783): the destination this browser
-   * had persisted when the session opened, until the first destination
-   * selection consumes it. Restores and fallbacks neither consume nor
-   * replace it.
-   */
   readonly lastViewed: RemoteControlLastViewedCandidate | null;
 }
 
@@ -57,11 +41,6 @@ interface LastViewedOffer {
   readonly candidate: RemoteControlLastViewedCandidate | null;
 }
 
-/**
- * Reads the offer's destination once. `restored` stands in for the persisted
- * target when supplied; `null` means there is none. Workspace and empty
- * targets have no Last viewed row.
- */
 function captureLastViewedOffer(
   sessionId: string,
   restored: RemoteControlSidebarTarget | null | undefined,
@@ -97,7 +76,6 @@ function captureLastViewedOffer(
   return { sessionId, candidate: null };
 }
 
-/** Portal-owned exact-target restore and server view-scope synchronization. */
 export function useRemoteControlTargetSelection({
   sessionId,
   state,
@@ -114,8 +92,6 @@ export function useRemoteControlTargetSelection({
           ? readPersistedRemoteControlTarget(sessionId)
           : restoredTarget,
       ),
-    // Mount-time restore is intentionally one-shot; streamed state is handled
-    // by the guarded effect below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
@@ -129,10 +105,6 @@ export function useRemoteControlTargetSelection({
   );
   const [storedLastViewedOffer, setLastViewedOffer] =
     useState<LastViewedOffer | null>(null);
-  // Capture before the restore/fallback effects can persist another target.
-  // Waiting until mount keeps browser-local state out of the hydration paint.
-  // A new paired session hides the old offer immediately, then reads its own
-  // storage once. A consumed (null-candidate) offer is already initialized.
   useEffect(() => {
     if (storedLastViewedOffer?.sessionId === sessionId) return;
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -170,8 +142,6 @@ export function useRemoteControlTargetSelection({
         return next.kind === 'empty' ? current : next;
       }
       if (isTargetAvailable(current, state)) return current;
-      // A worktree an Add repository combine moved keeps its id under its
-      // new project: follow it before any fallback picks a sibling.
       const moved =
         current.kind === 'worktree'
           ? state.worktrees.find(
@@ -203,7 +173,6 @@ export function useRemoteControlTargetSelection({
   }
   const select = (next: RemoteControlSidebarTarget): void => {
     userSelectedRef.current = true;
-    // Any destination selection consumes the offer, the current one included.
     if (next.kind !== 'empty') {
       setLastViewedOffer({ sessionId, candidate: null });
     }

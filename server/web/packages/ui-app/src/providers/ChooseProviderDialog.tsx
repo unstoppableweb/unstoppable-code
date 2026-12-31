@@ -25,56 +25,31 @@ import {
 export interface ChooseProviderDialogProps<TModel extends ProviderChoiceModel> {
   readonly open: boolean;
   readonly onClose: () => void;
-  /** The resolved rows, the current source and the recommended row. */
   readonly choices: Pick<
     ProviderChoices<TModel>,
     'rows' | 'current' | 'recommended'
   >;
   readonly target: ProviderChoiceTarget<TModel>;
-  /**
-   * Why the dialog is open, for its title and subtitle. `null` (the
-   * Components Lab, or a condition cleared while open) reads "Choose a
-   * provider" with no subtitle.
-   */
   readonly condition: ProviderChoiceConditionKey | null;
   readonly presentation: ProviderChoicePresentations;
   readonly renderAction: (
     row: ProviderChoiceRow<TModel>,
     context: ProviderChoiceActionContext,
   ) => ReactNode;
-  /** The notice's own reset formatter, so both show the same time. */
   readonly formatResetsAt?: (resetsAt: number) => string;
-  /**
-   * The last row action's failure, shown on that row; under the rows only
-   * when the source has no row, so a failure is never shown twice.
-   */
   readonly rowError?: ProviderChoiceRowError | null;
-  /** The control that opened the dialog; focus returns to it on close. */
   readonly restoreFocusRef?: RefObject<HTMLElement | null>;
-  /**
-   * Read when the dialog closes: `false` leaves focus where it is, for a row
-   * action that hands focus to another surface (such as a sign-in).
-   */
   readonly restoreFocusWhen?: () => boolean;
   readonly footer?: ReactNode;
   readonly dataTestId?: string;
-  /** The clock for "resets at", so a past reset drops its clause. */
   readonly now?: () => number;
-  /** Inline editors under a row, as in {@link ProviderChoiceList}. */
   readonly rowChildren?: (row: ProviderChoiceRow<TModel>) => ReactNode;
-  /** A host row, as in {@link ProviderChoiceList}. */
   readonly renderRow?: (
     row: ProviderChoiceRow<TModel>,
     defaultRow: ReactNode,
   ) => ReactNode;
 }
 
-/**
- * The subtitle: why the dialog is open and that the conversation carries
- * over. A usage limit names the limited current source as a node (a
- * gateway's name is user-written and masked), with its reset time when it
- * is known and still ahead.
- */
 function dialogSubtitle<TModel extends ProviderChoiceModel>({
   target,
   condition,
@@ -111,17 +86,6 @@ function dialogSubtitle<TModel extends ProviderChoiceModel>({
   return providerChoiceReason(condition);
 }
 
-/**
- * The provider list as a dialog: what a recovery notice's Switch provider
- * (or Choose provider) and a locked-model pick open. Its header says why it
- * opened, so the current source drops out of the list unless it offers an
- * action (Reconnect, Buy). Primary actions only, so it has no footer; the X
- * or the backdrop dismisses it (docs/design/overlays.md). Hosts close it
- * before opening anything a row starts (a sign-in, a switch dialog, a
- * checkout), so two modals never stack. A `set-up` target (opened from any
- * flow to connect providers) reads "Choose a provider" with no subtitle, in
- * the flat layout.
- */
 export function ChooseProviderDialog<TModel extends ProviderChoiceModel>({
   open,
   onClose,
@@ -166,8 +130,6 @@ export function ChooseProviderDialog<TModel extends ProviderChoiceModel>({
       onClose={onClose}
       maxWidth="md"
       dataTestId={dataTestId}
-      // Focus moves into the list when it opens, including when a host
-      // opens it on its own, and returns on close.
       trapFocus
       {...(restoreFocusRef !== undefined ? { restoreFocusRef } : {})}
       {...(restoreFocusWhen !== undefined ? { restoreFocusWhen } : {})}

@@ -1,12 +1,3 @@
-// ---------------------------------------------------------------------------
-// Organization admin management for recommended connectors across projects.
-//
-// Mirrors `organization-connections.ts`'s `projectsByConnection` and
-// `applyOrganizationConnectionProjects` so owners and admins can view every
-// connector recommended in the organization or any active organization-visible
-// project, and update every-project or per-project scope in one transaction.
-// ---------------------------------------------------------------------------
-
 import { createHash } from 'node:crypto';
 import {
   CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_LIMIT,
@@ -50,11 +41,6 @@ export type OrganizationRecommendedConnectorErrorCode =
 const MAX_CONCURRENT_RECOMMENDATION_WRITES = 4;
 const activeRecommendationWriteOrgs = new Set<string>();
 
-/**
- * Bounds concurrent bulk recommendation writes in this process before opening
- * a Prisma transaction, preventing an organization owner or admin from
- * exhausting the shared DB pool with overlapping updates.
- */
 export async function withOrganizationRecommendationWriteGate<T>(
   organizationExternalId: string,
   run: () => Promise<T>,
@@ -112,10 +98,6 @@ export interface OrganizationRecommendedConnectorProjectRow {
 }
 
 export interface OrganizationRecommendedConnectorsStore {
-  /**
-   * Runs `read` on one repeatable-read database snapshot so organization
-   * defaults and project setups cannot come from opposite sides of a save.
-   */
   snapshot?<T>(
     read: (store: OrganizationRecommendedConnectorsStore) => Promise<T>,
   ): Promise<T>;
@@ -126,12 +108,10 @@ export interface OrganizationRecommendedConnectorsStore {
     organizationId: number,
     userId: number,
   ): Promise<'OWNER' | 'ADMIN' | 'MEMBER' | null>;
-  /** Holds the caller's membership row (`FOR SHARE`) until commit. */
   lockRole(
     organizationId: number,
     userId: number,
   ): Promise<'OWNER' | 'ADMIN' | 'MEMBER' | null>;
-  /** Exclusive organization recommendation lock + defaults/workspace rows. */
   lockOrganizationWrite(organizationId: number, userId: number): Promise<void>;
   readDefaults(organizationId: number): Promise<{
     readonly recommendedConnectorItems: unknown;
@@ -322,10 +302,6 @@ async function requireAdminOrganization(
   return organization;
 }
 
-/**
- * Refuses anyone but the organization's owners and admins. Used before and
- * after keyed replay so a demoted caller never receives a stored outcome.
- */
 export async function assertOrganizationRecommendedConnectorsAdmin(
   userId: number,
   organizationExternalId: string,
@@ -374,12 +350,6 @@ function affectedProjectsFingerprintOf(
   );
 }
 
-/**
- * Order-sensitive fingerprint bound into `nextProjectsCursor` so a project
- * rename that shifts name-ordered pagination between pages invalidates the
- * cursor, while keeping `affectedProjectsFingerprint` order-independent for
- * write preconditions.
- */
 function orderedProjectListFingerprintOf(
   organizationDefault: boolean,
   orderedProjectIds: readonly string[],
@@ -441,10 +411,6 @@ function parseSnapshotCursor(
   return { offset, fingerprint: match[2] ?? null };
 }
 
-/**
- * Projects each recommended connector's active, organization-visible projects
- * and exclusions from the organization defaults and active projects.
- */
 async function buildOrganizationRecommendedConnectors(
   store: Pick<OrganizationRecommendedConnectorsStore, 'catalogServers'>,
   brandId: string,
@@ -663,10 +629,6 @@ async function buildOrganizationRecommendedConnectors(
   };
 }
 
-/**
- * Lists every connector recommended in the organization's defaults or in at
- * least one active, organization-visible project. Owners and admins only.
- */
 export async function listOrganizationRecommendedConnectors(
   store: OrganizationRecommendedConnectorsStore,
   userId: number,
@@ -774,11 +736,6 @@ function tooManyRecommendations(): OrganizationRecommendedConnectorError {
   );
 }
 
-/**
- * Computes one project's next `{ added, removed }` for `ref` under the next
- * organization defaults, changing as little as possible and pruning stale
- * switch-offs when room is needed for a new exclusion.
- */
 function projectRecommendationsWithScope(
   current: StoredProjectRecommendedConnectorSetup,
   ref: CapabilitySetupRecommendedConnectorRef,
@@ -830,10 +787,6 @@ function projectRecommendationsWithScope(
   return { added, removed };
 }
 
-/**
- * Updates where one connector is recommended across the organization and its
- * active, organization-visible projects in one transaction.
- */
 export async function applyOrganizationRecommendedConnectorProjects(
   store: OrganizationRecommendedConnectorsStore,
   userId: number,
@@ -972,10 +925,6 @@ export async function applyOrganizationRecommendedConnectorProjects(
     }
   }
 
-  // When removing a recommendation everywhere, verify under the write lock
-  // that the complete set of affected active, organization-visible projects
-  // still matches what the admin confirmed (by server-issued fingerprint when
-  // supplied, supporting >2,048 projects, or by explicit changes otherwise).
   const removeAllVisibleByFingerprint =
     Boolean(input.removeEverywhere) &&
     input.expectedAffectedProjectsFingerprint !== undefined;
@@ -996,9 +945,6 @@ export async function applyOrganizationRecommendedConnectorProjects(
     }
   }
 
-  // Only newly recommended servers are checked against the brand's active,
-  // hosted-connectable catalog; removing or adjusting an already-stored
-  // unavailable server stays allowed.
   if (addingAnywhere) {
     const [record] = await store.catalogServers(brandId, [ref.serverKey]);
     if (!record?.available)
@@ -1027,10 +973,6 @@ export async function applyOrganizationRecommendedConnectorProjects(
 
   for (const project of projects) {
     if (!isAdminVisibleProject(project)) {
-      // Unlisted projects (private, archived, default chats) are outside the
-      // organization admin's bulk project scope: never write to their
-      // project-owned setup or consume their exclusion slots. They keep their
-      // own additions and exclusions untouched and inherit defaults naturally.
       projectTransitions.push({
         externalId: project.externalId,
         before: project.recommendedConnectorSetup,

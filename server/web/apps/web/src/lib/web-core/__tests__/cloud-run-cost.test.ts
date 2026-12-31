@@ -1,8 +1,3 @@
-// A cloud run's billing and cost (CAN-6881, cloud pipelines CP-52): the
-// sandbox settlement sweep bills a run sandbox's compute to its run and the
-// run owner's organization, and `core.cost.cloudRun.get` shows a run's cost
-// as exactly the ledger entries charged to it, in all and per step.
-
 import { Prisma } from '../../../../generated/client';
 
 const RUN = '0b6c5b0e-6a5f-4c39-9a1e-3f4f7a1d2c11';
@@ -188,7 +183,6 @@ const source: BilledSource = {
 
 let nextId = 1;
 
-/** A ledger USAGE row as `debitWithOrgFallback` writes one leg. */
 function leg(
   reason: string,
   amount: Prisma.Decimal,
@@ -206,7 +200,6 @@ function leg(
   };
 }
 
-/** A model call's debit as the proxy captures it, with its step route. */
 function proxyDebit(
   gatewayCostUsd: number,
   step?: { jobId: string; stepId: string; attempt: number },
@@ -230,7 +223,6 @@ function proxyDebit(
   return { amountCredits, metadata: { ...metadata } };
 }
 
-/** A model call the proxy billed to the run's session, as its ledger row. */
 function proxyCall(
   gatewayCostUsd: number,
   minute: number,
@@ -240,11 +232,6 @@ function proxyCall(
   return leg('llm_proxy_usage', amountCredits, metadata, minute);
 }
 
-/**
- * A model call an organization's pool paid only part of: `debitWithOrgFallback`
- * writes a personal and an organization leg, each with the whole call's
- * metadata.
- */
 function splitProxyCall(
   gatewayCostUsd: number,
   minute: number,
@@ -289,14 +276,11 @@ describe('cloud run billing (CAN-6881)', () => {
         cloudRunIncarnation: 2,
       },
     });
-    // A sandbox no run or project claims settles against the wallet only,
-    // untagged, as before.
     expect(chat).toMatchObject({
       fundingOrganizationId: null,
       metadata: { source: 'cloud-sandbox' },
     });
     expect(chat?.metadata).not.toHaveProperty('cloudRunOperationId');
-    // Both at Core's cost with the markup: the same charge either way.
     expect(run?.amountCredits.toFixed(6)).toBe(chat?.amountCredits.toFixed(6));
   });
 
@@ -306,18 +290,12 @@ describe('cloud run billing (CAN-6881)', () => {
       (debit) => debit.metadata.coreSandboxId === RUN_SANDBOX,
     );
     if (sandbox === undefined) throw new Error('No sandbox debit.');
-    // The organization's pool paid part of the sandbox and the person the
-    // rest: a split debit writes two legs, each with the whole metadata.
     const orgPart = sandbox.amountCredits.mul('0.4').toDecimalPlaces(6);
     const entries: CloudRunLedgerEntry[] = [
-      // The host numbers attempts from 0: two attempts of one step.
       proxyCall(0.0731, 1, { jobId: 'build', stepId: 'ask', attempt: 0 }),
       proxyCall(0.2042, 2, { jobId: 'build', stepId: 'ask', attempt: 1 }),
       proxyCall(0.0119, 3, { jobId: 'build', stepId: 'review', attempt: 1 }),
-      // A call made without a step route counts for the run only.
       proxyCall(0.0333, 4),
-      // A call split between the organization and the person: both legs'
-      // amounts, its tokens and its turn once.
       ...splitProxyCall(0.0412, 4, {
         jobId: 'build',
         stepId: 'review',
@@ -338,7 +316,6 @@ describe('cloud run billing (CAN-6881)', () => {
       ].result.safeParse(view).success,
     ).toBe(true);
 
-    // The ledger's own arithmetic: every entry's amount, at the catalog rate.
     const charged = (rows: readonly CloudRunLedgerEntry[]): Prisma.Decimal =>
       rows.reduce(
         (sum, row) => sum.plus(new Prisma.Decimal(row.amountCredits).negated()),
@@ -350,7 +327,6 @@ describe('cloud run billing (CAN-6881)', () => {
     expect(view.run.totals.byBilling.ai_credits).toBe(view.run.totals.usd);
     expect(view.run.totals.bySource.pipeline).toBe(view.run.totals.usd);
 
-    // Each step is its own calls, every attempt counted; nothing else is.
     const [ask, review] = [
       view.steps.find((step) => step.stepId === 'ask'),
       view.steps.find((step) => step.stepId === 'review'),
@@ -361,7 +337,6 @@ describe('cloud run billing (CAN-6881)', () => {
       attemptCount: 2,
     });
     expect(ask?.totals.usd).toBeCloseTo(usd(entries.slice(0, 2)), 12);
-    // A step the detail doesn't name yet reads as its id.
     expect(review).toMatchObject({ label: 'review', attemptCount: 1 });
     expect(review?.totals.usd).toBeCloseTo(
       usd([...entries.slice(2, 3), ...entries.slice(4, 6)]),
@@ -369,15 +344,12 @@ describe('cloud run billing (CAN-6881)', () => {
     );
     expect(review?.totals.tokens).toMatchObject({ input: 2000, output: 400 });
     expect(view.run.agentStepCount).toBe(2);
-    // The run is its steps and what no step claims: the unrouted call and
-    // its sandbox's compute, both legs.
     const unclaimed =
       view.run.totals.usd - (ask?.totals.usd ?? 0) - (review?.totals.usd ?? 0);
     expect(unclaimed).toBeCloseTo(
       usd([...entries.slice(3, 4), ...entries.slice(6)]),
       12,
     );
-    // Five calls: the split one's tokens and turn count once.
     expect(view.run.totals.tokens).toMatchObject({ input: 5000, output: 1000 });
     expect(view.byModel).toEqual([
       expect.objectContaining({ model: 'claude-sonnet-5-5', turnCount: 5 }),
@@ -394,9 +366,6 @@ describe('cloud run billing (CAN-6881)', () => {
   });
 
   it("shows a root run's child runs, each as its own row, within the root's total", () => {
-    // A read-only job's variant runs as a child in a sandbox of its own, with
-    // its own session (CAN-6892); a child in its parent's host bills its calls
-    // on the root's session, tagged with it (CAN-6868).
     const VARIANT = '7c1f4b2a-0000-4000-8000-0000000000c1';
     const NESTED = '7c1f4b2a-0000-4000-8000-0000000000c2';
     const own = proxyCall(0.01, 1, {
@@ -458,7 +427,6 @@ describe('cloud run billing (CAN-6881)', () => {
         )
         .mul(String(AI_CREDIT_USD_PER_CREDIT))
         .toNumber();
-    // The root's total is its whole tree, as the budget it is held to is.
     expect(view.run.totals.usd).toBeCloseTo(usd(entries), 12);
     expect(view.childRuns).toEqual([
       expect.objectContaining({
@@ -477,12 +445,10 @@ describe('cloud run billing (CAN-6881)', () => {
       12,
     );
     expect(view.childRuns[1]?.usd).toBeCloseTo(usd([nestedCall]), 12);
-    // The steps are the root's own; a child's count in its row.
     expect(
       view.steps.map((step) => [step.executionId, step.jobId, step.stepId]),
     ).toEqual([[RUN, 'build', 'ask']]);
     expect(view.run.agentStepCount).toBe(2);
-    // A child's own view keeps only its own.
     expect(
       cloudRunCostView(
         {
@@ -539,8 +505,6 @@ describe('core.cost.cloudRun.get (CAN-6881)', () => {
 
   it('serves the cost of a run the caller may read, under the cost read grant', async () => {
     expect(isWebCoreOperation('core.cost.cloudRun.get')).toBe(true);
-    // A signed-in user holds its grant; a guest does not. While the flag is
-    // off for the caller (the `unavailable` set) the manifest leaves it out.
     const grants = webCoreGrants('user:u-1');
     const offered = (unavailable: ReadonlySet<string>): string[] =>
       webCoreManifestOperations(grants, unavailable, false)
@@ -567,8 +531,6 @@ describe('core.cost.cloudRun.get (CAN-6881)', () => {
   });
 
   it('names each child run as its newest report names it', async () => {
-    // A child in its parent's host carries no workflow document in its
-    // start: only its runner's report names its workflow.
     const store = new MemoryRuns();
     const root = store.add(MINE);
     const child = store.add(MINE);
@@ -642,7 +604,6 @@ describe('core.cost.cloudRun.get (CAN-6881)', () => {
         ),
       ),
     ).toMatchObject({ kind: 'capability_unavailable' });
-    // The run reads' own not-found is answered with this operation's code.
     expect(
       await refusal(
         getWebCoreCloudRunCost(
@@ -674,8 +635,6 @@ describe('core.cost.cloudRun.get (CAN-6881)', () => {
   });
 });
 
-// CAN-6868: a child run's model calls bill on its root run's session, tagged
-// with the child; each run's cost keeps only its own.
 describe('the model calls a child run and its root each own', () => {
   const ROOT = '7c1f4b2a-0000-4000-8000-0000000000aa';
   const CHILD = '7c1f4b2a-0000-4000-8000-0000000000bb';
@@ -693,7 +652,6 @@ describe('the model calls a child run and its root each own', () => {
     expect(cloudRunUsageOf(call(CHILD), CHILD, ROOT)).toBe(true);
     expect(cloudRunUsageOf(call(ROOT), CHILD, ROOT)).toBe(false);
     expect(cloudRunUsageOf(call(), CHILD, ROOT)).toBe(false);
-    // A run's sandbox usage is its own as the query selected it.
     expect(
       cloudRunUsageOf(
         { reason: 'cloud_sandbox_usage', metadata: {} },

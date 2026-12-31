@@ -71,9 +71,6 @@ export const POST = accountRoute(
         uploadUrl,
       } satisfies OrgLogoUploadUrlResponse);
     } catch (error) {
-      // Misconfigured credentials / missing bucket is a server-side failure, so
-      // surface it as the contract JSON error with a 5xx status rather than a 400
-      // that would imply bad client input.
       logger.error('createSignedOrgLogoUploadUrl failed', { error });
       return jsonError(500, ORG_LOGO_UPLOAD_ERROR);
     }

@@ -127,7 +127,6 @@ async function prepareMemberRoleSet(
   }
 }
 
-/** Changes an existing member between member and admin, never owner. */
 export const orgMemberRoleSet = defineTool({
   name: 'org_member_role_set',
   server: 'account',

@@ -1,4 +1,3 @@
-/** Compatibility re-export; the definitions live in `@canopy/protocol/settings`. */
 export {
   LAPSED_LIVE_TABS,
   type AccountSettingsNavFlags,

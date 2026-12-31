@@ -28,9 +28,6 @@
   overflow-wrap: anywhere;
 }
 
-/* The fingerprint is the public key's download link. Two classes outrank
-   the marketing shell's unlayered `.root a { text-decoration: none }`, so the
-   link keeps its underline on every page that renders the signing keys. */
 .key .fingerprint a {
   text-decoration: underline;
   text-underline-offset: 4px;

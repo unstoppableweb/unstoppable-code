@@ -1,4 +1,3 @@
-/** DOM search shared by rendered previews and desktop content search. */
 export interface SearchExecutor {
   findMatches: (query: string) => number;
   clearHighlights: () => void;
@@ -12,10 +11,6 @@ export interface DomSearchOptions {
   visibleOnly?: boolean;
 }
 
-/**
- * Self-contained so the HTML preview can install this same implementation in
- * its opaque frame. Keep runtime dependencies inside the factory.
- */
 export function createDomSearchExecutor(
   getContainer: () => HTMLElement | null,
   getScrollContainer?: () => HTMLElement | null,
@@ -26,11 +21,6 @@ export function createDomSearchExecutor(
   const matchesName = options.matches ?? 'search-matches';
   const activeName = options.active ?? 'search-match-active';
   let matchRanges: Range[] = [];
-  // Highlights belong to the window that owns the container: a popped-out
-  // panel keeps its DOM in its own window, whose registry paints it. The
-  // realm is resolved on each scan (the container mounts after construction
-  // and can move between windows), and every registry written to is
-  // remembered so a clear reaches all of them.
   type HighlightRealm = Pick<typeof globalThis, 'Highlight' | 'CSS'> & {
     closed?: boolean;
   };
@@ -58,9 +48,7 @@ export function createDomSearchExecutor(
       try {
         written.CSS?.highlights?.delete(matchesName);
         written.CSS?.highlights?.delete(activeName);
-      } catch {
-        // The window went away mid-query; it has nothing left to paint.
-      }
+      } catch {}
     }
     writtenRealms.clear();
     matchRanges = [];
@@ -124,8 +112,6 @@ export function createDomSearchExecutor(
     while (traversedTextParts < maxTextParts && (node = walker.nextNode())) {
       traversedTextParts += 1;
       const parent = node.parentElement;
-      // Generated text the reader does not see as content: Mermaid's labels,
-      // and the hidden copies that draw a shimmering step's words.
       if (parent?.closest('[data-markdown-generated], [data-search-skip]'))
         continue;
       if (
@@ -206,8 +192,6 @@ export function createDomSearchExecutor(
     const range = matchRanges[index];
     const scrollEl = getScrollContainer?.() ?? getContainer();
     if (!range || !scrollEl) return;
-    // A match inside a capped inner scroller (a card's output, say) is first
-    // brought into view there, innermost first, then in the scroll container.
     const view = scrollEl.ownerDocument.defaultView;
     for (
       let node = range.startContainer.parentElement;

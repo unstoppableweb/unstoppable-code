@@ -7,15 +7,6 @@ import {
 } from '@canopy/protocol/memory-sync';
 import type { MemorySyncFailure } from './results';
 
-/*
- * Memory sync refusals on the wire (CAN-5184, contract section 7.1). Routes
- * throw a MemorySyncHttpError, or map a data-layer MemorySyncFailure to one,
- * and serialize it as a MemorySyncErrorResponse with the code's status and a
- * retry directive. Anything else is rethrown so the platform answers 500.
- * Messages never carry memory content, paths or origin IDs.
- */
-
-/** How long a desktop waits while the content key or a scope is unavailable. */
 export const MEMORY_SYNC_UNAVAILABLE_RETRY_AFTER_MS = 5 * 60_000;
 
 export const MEMORY_SYNC_MINIMUM_PROTOCOL_VERSION =
@@ -155,7 +146,6 @@ export interface MemorySyncErrorDetail {
   readonly message?: string;
 }
 
-/** A typed memory sync refusal; routes answer it as its wire error body. */
 export class MemorySyncHttpError extends Error {
   readonly retry: MemorySyncRetry;
 
@@ -180,7 +170,6 @@ export function memorySyncError(
   return new MemorySyncHttpError(code, detail);
 }
 
-/** The wire error for a data-layer refusal, with the detail its code needs. */
 export function memorySyncFailureError(
   failure: MemorySyncFailure,
   now: Date = new Date(),
@@ -236,7 +225,6 @@ export function memorySyncErrorBody(
   };
 }
 
-/** Serializes a memory sync refusal, or rethrows anything else. */
 export function memorySyncErrorResponse(error: unknown): Response {
   if (!(error instanceof MemorySyncHttpError)) throw error;
   const retryAfterMs = error.detail.retryAfterMs;
@@ -253,7 +241,6 @@ export function memorySyncErrorResponse(error: unknown): Response {
   });
 }
 
-/** Unwraps a data-layer result or throws its wire error. */
 export function memorySyncResult<T extends { readonly ok: true }>(
   result: T | MemorySyncFailure,
   now?: Date,

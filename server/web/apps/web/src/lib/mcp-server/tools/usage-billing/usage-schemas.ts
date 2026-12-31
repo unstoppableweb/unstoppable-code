@@ -105,10 +105,6 @@ const billedCostSchema = z.strictObject({
   unpricedAccountCount: metricSchema,
 });
 
-/**
- * Explicit customer-safe projection of TeamUsageResponse. In particular it
- * contains no host paths or per-run/session/worktree identifiers.
- */
 export const usageGetOutputSchema = z.strictObject({
   scope: z.enum(['organization', 'team']),
   teamId: z.string().uuid().nullable(),

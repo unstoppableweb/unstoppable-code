@@ -89,7 +89,6 @@ async function prepare(
   };
 }
 
-/** Revokes an open invitation from an explicitly selected organization. */
 export const orgInvitationRevoke = defineTool<
   OrgInvitationRevokeInput,
   OrganizationInvitationRevokeOutput

@@ -1,17 +1,9 @@
-/**
- * The computers this browser profile has paired with, one list per account
- * (CAN-5985). A pin records the host's Ed25519 public key, so later control
- * sessions refuse any other key for that device ID, plus the name to show
- * while the computer is offline. A pin is written only after the host
- * approved the pairing; it is not a secret, and losing it means pairing again.
- */
 import { isDeviceId } from '@canopy/protocol/device-relay';
 import { z } from 'zod';
 
 const DATABASE = 'canopy-remote-control-hosts';
 const STORE = 'pins';
 const VERSION = 1;
-/** Matches the owner's computer list bound. */
 const MAX_PINS = 64;
 
 export const PinnedHostSchema = z.object({
@@ -36,9 +28,7 @@ export class PinnedHostStoreUnavailableError extends Error {
 
 export interface PinnedHostStore {
   list(accountKey: string): Promise<PinnedHost[]>;
-  /** Adds or replaces the pin for `host.deviceId`. */
   put(accountKey: string, host: PinnedHost): Promise<void>;
-  /** Forgets every pin for the account. */
   clear(accountKey: string): Promise<void>;
 }
 
@@ -55,7 +45,6 @@ function transactionDone(transaction: IDBTransaction): Promise<void> {
     transaction.onerror = () => reject(transaction.error);
     transaction.onabort = () => reject(transaction.error);
   });
-  // Observed here too, so a read that fails first leaves no unhandled rejection.
   done.catch(() => undefined);
   return done;
 }

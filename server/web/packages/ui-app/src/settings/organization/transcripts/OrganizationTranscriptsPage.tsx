@@ -7,11 +7,6 @@ import { TranscriptAccessView } from './TranscriptAccessView';
 import { TranscriptExportsView } from './TranscriptExportsView';
 import { TranscriptSessionsView } from './TranscriptSessionsView';
 
-/**
- * `/organization/[orgId]/transcripts[/exports|/access]`, owners only. Page
- * data carries the header, the active view and whether exports can be
- * stored; each view loads its rows through `organization.transcripts.*`.
- */
 export function OrganizationTranscriptsPage({
   page,
 }: SettingsPageProps<'organization.transcripts'>): JSX.Element {

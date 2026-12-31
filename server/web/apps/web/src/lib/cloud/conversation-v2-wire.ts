@@ -56,12 +56,6 @@ const artifactSchema = z
   })
   .passthrough();
 
-/**
- * Which session of a chained transcript a history row comes from (REG-3022
- * C3): absent for the current session, -1 for the session before it, and so
- * on. Sequences and queue orders restart in every session, so rows order by
- * this first. Only the cloud server's chained history pages set it.
- */
 const historySegment = z.number().int().safe().negative().optional();
 
 const messageSchema = z
@@ -69,15 +63,7 @@ const messageSchema = z
     id: nonEmptyString,
     seq: z.number().int().safe().nonnegative(),
     historySegment,
-    /**
-     * Set on the oldest row a chained history can reach when its session
-     * chain was cut at a bound (REG-3022 C3): older history is unavailable.
-     */
     historyIncomplete: z.literal(true).optional(),
-    /**
-     * Set on the newest row of an earlier session whose tool details could
-     * not be read whole (REG-3022 C3).
-     */
     historyToolActivityIncomplete: z.literal(true).optional(),
     role: z.enum(['USER', 'ASSISTANT', 'SYSTEM', 'TOOL']),
     content: z.unknown(),
@@ -88,7 +74,6 @@ const messageSchema = z
     toolCallId: z.string().nullable().optional(),
     toolName: z.string().nullable().optional(),
     additionalContext: z.array(z.unknown()).optional(),
-    /** Who sent the message on the user's behalf (REG-3118); null when no one. */
     sender: z.unknown().optional(),
     siteBuilderContext: z.unknown().optional(),
     externalToolCallbackMetadata: z.unknown().optional(),
@@ -111,8 +96,6 @@ const messageSchema = z
     message: 'content is required',
     path: ['content'],
   })
-  // A subagent's USER text (its spawn prompt and the parent agent's later
-  // messages) is masked as the spawn call's input is (CAN-9901).
   .transform((message) =>
     maskCoreTaskUserMessage(
       { ...message, content: message.content },
@@ -120,11 +103,6 @@ const messageSchema = z
     ),
   );
 
-/**
- * What started a wake turn (agentic-core REG-3078): the background tasks
- * whose change it answers. Read leniently: a wake Core describes in a newer
- * shape still parses as a turn, just without the wake row.
- */
 const turnWakeSchema = z
   .object({
     taskIds: z.array(nonEmptyString).min(1),
@@ -133,13 +111,6 @@ const turnWakeSchema = z
   .optional()
   .catch(undefined);
 
-/**
- * Core would hold this queued user turn now, because sending it would end
- * live background work (agentic-core REG-3081): the kinds of setting that
- * differ, in display order, with names this build does not know dropped. An
- * empty list means a difference Core cannot name. Null once the hold ends;
- * absent while it would not hold. A malformed hold reads as no hold.
- */
 const backgroundWorkHoldSchema = z
   .object({
     changes: z
@@ -169,40 +140,25 @@ const turnSchema = z
       'INTERRUPTED',
       'CANCELLED',
     ]),
-    /**
-     * 1 when queued, plus 1 for each edit that changed the prompt; absent
-     * from a Core before CAN-5841.
-     */
     revision: z.number().int().safe().positive().optional().catch(undefined),
-    /** `task_notification` for a wake turn; absent for a user's turn. */
     origin: z.string().optional().catch(undefined),
     wake: turnWakeSchema,
-    /**
-     * `background_work` while Core holds a queued turn because its settings
-     * would end live background work (agentic-core REG-3081 W12).
-     */
     waitingReason: z.string().nullable().optional().catch(undefined),
     backgroundWorkHold: backgroundWorkHoldSchema,
   })
   .passthrough();
 
-/**
- * Wake turns Core stopped starting after too many in a row or in a day
- * (REG-3078 B8); null when none are paused. Absent from a Core without wakes.
- */
 const wakeParkedSchema = z
   .object({ reason: z.string(), since: z.string() })
   .nullable()
   .optional()
   .catch(undefined);
 
-/** The session capabilities the client reads; unknown keys are stripped. */
 const serverCapabilitiesSchema = z
   .object({
     queuedEditHold: z.boolean().optional(),
     backgroundWorkCap: z.boolean().optional().catch(undefined),
     backgroundWorkHold: z.boolean().optional().catch(undefined),
-    /** Queued turns say whether, and why, Core would hold them now. */
     backgroundWorkHoldPreview: z.boolean().optional().catch(undefined),
   })
   .optional();
@@ -263,7 +219,6 @@ const capabilitySelectionsSchema = z
         }),
       )
       .optional(),
-    /** Catalog identities awaiting install/auth (CAN-4359). */
     unresolvedCapabilities: z
       .array(z.custom<TryItCapability>(isTryItCapability))
       .optional(),
@@ -288,37 +243,20 @@ const acceptedTurnSchema = z
     replayed: z.boolean(),
     modelDefinitionId: z.string().nullable().optional(),
     modelSelectionMode: z.enum(['auto', 'manual']).optional(),
-    /**
-     * The thinking level the turn sent, after the clamp to its model's
-     * declared levels (CAN-6632); `null` sent no level. Absent when the turn
-     * named none.
-     */
     thinkingEffort: z
       .custom<CoreThinkingLevel>(isCoreThinkingLevel)
       .nullable()
       .optional(),
-    /**
-     * The level Core froze for the turn, which it runs; `null` runs none
-     * (CAN-6855). Core reports it for a level the turn inherited from the
-     * chat, which no client sent. A Core from before CAN-6855, or a level
-     * this client doesn't know, leaves it absent: no clamp reported.
-     */
     effectiveThinkingEffort: z
       .custom<CoreThinkingLevel>(isCoreThinkingLevel)
       .nullable()
       .optional()
       .catch(undefined),
-    /**
-     * The chat's saved level Core clamped to `effectiveThinkingEffort`
-     * because the turn's model doesn't declare it (CAN-6855). Absent when
-     * nothing was clamped, or from a Core that doesn't report clamps.
-     */
     thinkingEffortClampedFrom: z
       .custom<CoreThinkingLevel>(isCoreThinkingLevel)
       .optional()
       .catch(undefined),
     modelRoutingNotice: z.string().optional(),
-    /** The model routing picked for this turn, for its attribution chip. */
     autoRouting: z
       .object({
         autoRoutedModel: nonEmptyString,
@@ -329,14 +267,8 @@ const acceptedTurnSchema = z
     capabilityBundleStateVersion: z.number().finite().optional(),
     capabilitySelections: capabilitySelectionsSchema.optional(),
     inheritedCapabilitySelections: capabilitySelectionsSchema.optional(),
-    /** The stamp of the defaults the selections used (CAN-9977). */
     capabilityDefaultsRevision: z.string().min(1).max(64).optional(),
     warnings: z.array(z.string()).optional(),
-    /**
-     * The turn route continued the chat on a new session at this turn
-     * (REG-3022 C3): Core accepted it on `toSessionId`, not on the session
-     * the request was bound to.
-     */
     sessionRebound: z
       .object({ fromSessionId: nonEmptyString, toSessionId: nonEmptyString })
       .strict()
@@ -399,11 +331,6 @@ const completionSchema = z
   })
   .passthrough();
 
-/**
- * A task that fails to read becomes `null` rather than failing the whole
- * changed event or snapshot: a newer task shape must never cost the client
- * its conversation stream.
- */
 const agentTaskSchema = z
   .unknown()
   .transform((value): CloudAgentTask | null => {
@@ -441,7 +368,6 @@ const changedEventSchema = z
     stateVersion: decimalString,
     changes: z.array(changeSchema),
     capabilities: serverCapabilitiesSchema,
-    /** Present only on the change that parks or resumes wake turns. */
     wakeParked: wakeParkedSchema,
     backgroundWork: optionalBackgroundWorkSchema,
     completion: completionSchema.optional(),
@@ -537,7 +463,6 @@ const snapshotSchema = z
     capabilities: serverCapabilitiesSchema,
     wakeParked: wakeParkedSchema,
     backgroundWork: optionalBackgroundWorkSchema,
-    /** Added by the cloud server from Core's event log (CAN-5280). */
     keptSettingsWarnings: keptSettingsWarningsSchema,
     messages: z.array(messageSchema),
     turns: z.array(turnSchema),
@@ -552,18 +477,9 @@ const snapshotSchema = z
     historyIncomplete: z.literal(true).optional(),
     hasMoreHistory: z.boolean(),
     historyCursor: z.string().nullable(),
-    /**
-     * Core's root rows up to the snapshot's watermark, queued and running
-     * turns' rows included, so positions only append (agentic-core
-     * REG-3112); the web core's transcript pages count by it.
-     */
     historyCount: z.number().int().safe().nonnegative().optional(),
     eventAfter: nonEmptyString,
     streamResume: nonEmptyString,
-    /**
-     * The running turn's published execution link (CAN-4162). The resume
-     * cursor starts after its `message.start`; the reducer validates it.
-     */
     activeExecution: z.unknown().optional(),
     turnAuthors: z.record(z.string(), turnAuthorSchema).optional(),
     actor: cloudChatActorSchema.optional(),
@@ -586,7 +502,6 @@ const historyPageSchema = z
     taskErrors: z.unknown().transform(parseCloudAgentTaskErrors).optional(),
     hasMoreHistory: z.boolean(),
     historyCursor: z.string().nullable(),
-    /** The durable tool activity of an earlier session a page enters (REG-3022 C3). */
     toolActivity: toolActivityListSchema.optional(),
   })
   .passthrough();
@@ -614,8 +529,6 @@ const recoveryRequiredSchema = z
   .passthrough();
 
 const coreErrorSchema = z.union([
-  // Atomic promotion rejects an obsolete execution source key with Core's
-  // existing generic conflict payload, without conversation metadata.
   z.object({ code: z.literal('CONFLICT'), message: z.string() }).passthrough(),
   z
     .object({
@@ -701,7 +614,6 @@ export interface ConversationSendInput {
   readonly clientRequestId: string;
   readonly content: unknown;
   readonly retryUncertain?: boolean;
-  /** Local delivery metadata; never sent to Core or used for replay recovery. */
   readonly deliveryRetry?: boolean;
   readonly modelDefinitionId?: string;
   readonly thinkingEffort?: unknown;
@@ -726,18 +638,8 @@ export interface ConversationCommandInput {
   readonly expectedStateVersion: string;
   readonly content?: unknown;
   readonly holdId?: string;
-  /** Exact execution sourceKey, checked atomically with promotion and hold barriers. */
   readonly interruptTurnId?: string;
-  /**
-   * Promote only: true runs a turn Core holds for background work on the
-   * settings that work started with (`backgroundWorkHoldPreview` Cores).
-   */
   readonly runOnKeptSettings?: boolean;
-  /**
-   * The turn's revision when the command was built (CAN-5841), for the web
-   * core route (CAN-6092); fixed with the command id, so every retry sends
-   * the same. The REST route ignores it.
-   */
   readonly entryRevision?: number;
 }
 
@@ -791,10 +693,6 @@ export const parseQueuedTurnEditHoldReleaseReceipt = (
     'queued edit hold release receipt',
   );
 
-/**
- * Core's answer to a send fence (CAN-6856): the send was accepted before
- * the fence, or the fence now refuses it.
- */
 const commandFenceReceiptSchema = z.discriminatedUnion('outcome', [
   z.object({
     protocolVersion: z.literal(2),
@@ -832,11 +730,6 @@ export const parseConversationAcceptedTurn = (
 ): ConversationAcceptedTurn =>
   parse(acceptedTurnSchema, value, 'conversation accepted turn');
 
-/**
- * What a binding reads from a send's answer: the accepted turn's identity
- * and what it was accepted with. REST's accepted turn is one; the web core's
- * send receipt (CAN-6092) carries these fields alone.
- */
 const sendReceiptSchema = acceptedTurnSchema.extend({
   turn: z
     .object({

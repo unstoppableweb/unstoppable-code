@@ -14,10 +14,6 @@ import {
 
 export const WORKTREE_DISCARD_DIALOG_TEST_ID = 'worktree-discard-dialog';
 
-/**
- * Offers a line break after each separator, so a long path wraps between
- * folder names instead of in the middle of one.
- */
 function PathText({ path }: { readonly path: string }): JSX.Element {
   const parts = path.split(/(?<=[/\\])/);
   return (
@@ -32,11 +28,6 @@ function PathText({ path }: { readonly path: string }): JSX.Element {
   );
 }
 
-/**
- * The paths a discard deletes, or the missing sources it names: a label above
- * each full path. Bounded with its own scroll so a multi-repo worktree's list
- * never pushes the actions off screen. Exported for project deletion (CAN-4995 E).
- */
 export function WorktreeDiscardPathList({
   rows,
   testId,
@@ -80,23 +71,13 @@ interface WorktreeDiscardDialogBaseProps {
   readonly description: WorktreeDiscardDescription;
   readonly busy: boolean;
   readonly onConfirm: () => void;
-  /** Omitted when the ordinary removal isn't the way back: no Retry then. */
   readonly onRetry?: () => void;
   readonly onCancel: () => void;
 }
 
-/** `errorMessage` is why the last attempt didn't run; the dialog stays open. */
 export type WorktreeDiscardDialogProps = WorktreeDiscardDialogBaseProps &
   ConfirmDialogErrorProps;
 
-/**
- * CAN-5336: confirms the permanent discard of a worktree whose ordinary
- * removal can't finish. Design deviation, pending a design-system review
- * (docs/design/feedback.md "ConfirmDialog"): the message slot carries several
- * sentences and the path list, because every deleted path must be named, and
- * Retry takes the secondary action slot as the non-lossy alternative rather
- * than the other answer of a two-way choice.
- */
 export function WorktreeDiscardDialog({
   worktreeName,
   description,

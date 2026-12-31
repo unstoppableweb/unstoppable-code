@@ -45,34 +45,12 @@ import {
 } from './scope-store';
 import { isMemoryOriginBlocked } from './settings-service';
 
-/*
- * Note push (CAN-5184, contract section 10.2). Each op is applied in its own
- * transaction under the scope lock and answered on its own; a push is never
- * all or nothing. Before a put is stored the server checks, in order: the
- * device pushes its own notes, the body matches its hash, the D17 origin
- * policy (user scope only), the secret scan (content the shared redaction
- * would change is refused rather than rewritten, so the hash stays
- * meaningful, and a note the bounded scan cannot finish within the push's
- * budget is refused as invalid), then, under the lock, import
- * de-duplication (CAN-5193: a live import with the same origin key and
- * content answers `deduplicated`) and the pending-note and stored-byte
- * quotas. A replace closes the note it supersedes and stores the new one
- * together, so an edit keeps its file key and the pending-note quota does
- * not count the note the replace closes; a replace that de-duplicates still
- * closes the note it supersedes. Every check before the lock runs before
- * anything is written, so a refused note leaves nothing closed. A web edit
- * (`editMemoryNote`) also names the note it was opened at, and is refused as
- * a conflict, under the lock and before any write, once that note changed.
- */
-
 const logger = loggerFor('memory-sync-push');
 
-/** Refusals after which the device keeps its note as a local-only note. */
 const DROPPED_REFUSALS: ReadonlySet<MemorySyncErrorCode> = new Set([
   'memory_invalid_request',
 ]);
 
-/** Refusals that are about the whole scope, not one note. */
 const SCOPE_REFUSALS: ReadonlySet<MemorySyncErrorCode> = new Set([
   'memory_scope_not_found',
   'memory_scope_suspended',
@@ -80,7 +58,6 @@ const SCOPE_REFUSALS: ReadonlySet<MemorySyncErrorCode> = new Set([
 
 interface OpOutcome {
   readonly result: MemoryNoteOpResult;
-  /** The feed position after the op, when it changed the feed. */
   readonly cursor: string | null;
 }
 
@@ -113,11 +90,6 @@ async function noteState(
   return note?.state ?? null;
 }
 
-/**
- * The quota refusal for storing a note, if any. `replaces` is the note a
- * replace closes in the same transaction: while it is still pending, the
- * replace leaves the pending count as it is.
- */
 async function quotaFailure(
   tx: Prisma.TransactionClient,
   scopeRowId: number,
@@ -125,7 +97,6 @@ async function quotaFailure(
   replaces: string | null,
   bodyBytes: number,
 ): Promise<MemorySyncFailure | null> {
-  // A replay answers what the first push stored, whatever the quota now.
   if ((await noteState(tx, scopeRowId, noteId)) !== null) return null;
   const pending = await tx.memoryNote.count({
     where: { memoryScopeId: scopeRowId, state: 'PENDING' },
@@ -154,7 +125,6 @@ async function quotaFailure(
 interface DeduplicatedImport {
   readonly ok: true;
   readonly deduplicatedInto: string;
-  /** The feed position after closing the note a replace supersedes. */
   readonly cursor: string | null;
 }
 
@@ -164,7 +134,6 @@ interface ImportDigests {
   readonly contentDigest: string;
 }
 
-/** The note's digests under `keyVersion`, or null once that key is gone. */
 function importDigestsUnder(
   originKey: string,
   contentHash: string,
@@ -182,13 +151,6 @@ function importDigestsUnder(
   }
 }
 
-/**
- * Import de-duplication (section 24.3): one live import per scope, origin
- * key and content. A second device's identical import of the same Claude or
- * Codex source answers the note already stored, under whichever retained key
- * version that note's digests were made with. Neither a replay of the note
- * itself nor the note a replace supersedes is a twin.
- */
 async function liveTwinImport(
   tx: Prisma.TransactionClient,
   scopeRowId: number,
@@ -227,10 +189,6 @@ async function liveTwinImport(
   return twin?.externalId ?? null;
 }
 
-/**
- * A note answered by its live twin. A replace still closes the note it
- * supersedes, in the same transaction, so the removal reaches the feed.
- */
 async function deduplicated(
   tx: Prisma.TransactionClient,
   locked: LockedMemoryScope,
@@ -256,17 +214,12 @@ async function deduplicated(
   };
 }
 
-/**
- * The inbox note a web edit was opened at: its ID, file key and the content
- * hash it showed (the edit's revision).
- */
 export interface MemoryNoteEditExpectation {
   readonly noteId: string;
   readonly fileKey: string;
   readonly contentHash: string;
 }
 
-/** A conflict when the note is no longer pending as the edit saw it. */
 async function staleEdit(
   tx: Prisma.TransactionClient,
   locked: LockedMemoryScope,
@@ -304,7 +257,6 @@ async function staleEdit(
       };
 }
 
-/** Undoes a replace's close when its new note is refused. */
 class RolledBackReplace extends Error {
   constructor(readonly failure: MemorySyncFailure) {
     super(failure.code);
@@ -391,7 +343,6 @@ async function putNote(
         sealed.bodyBytes,
       );
       if (quota !== null) return quota;
-      // The superseded note closes first so the edit can keep its file key.
       const superseding =
         replaces === null
           ? null
@@ -509,7 +460,6 @@ interface NoteOpsInput {
   readonly session: MemorySyncDeviceSession;
   readonly now?: Date;
   readonly env?: EncryptionEnv;
-  /** Additional host authority, rechecked under the scope lock before any effect. */
   readonly beforeWrite?: (
     tx: Prisma.TransactionClient,
     scope: LockedMemoryScope,
@@ -530,10 +480,6 @@ export async function pushMemoryNotes(
   );
 }
 
-/**
- * A web edit of one inbox note: a `replace` or `tombstone` that is applied
- * only while the note is still pending as `expected` describes it.
- */
 export async function editMemoryNote(
   input: NoteOpsInput & {
     readonly op: Extract<MemoryNoteOp, { op: 'replace' | 'tombstone' }>;

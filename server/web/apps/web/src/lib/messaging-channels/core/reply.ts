@@ -1,70 +1,5 @@
-// ---------------------------------------------------------------------------
-// The channel core's reply worker (CAN-7608, generalized by CAN-9003). One
-// job names one dispatched message by its key (the mapping the dispatch
-// worker wrote once the computer acknowledged the send). Each delivery is
-// one bounded attempt: it waits a short while for the Orchestrator turn,
-// reads its final answer (from a tab the desktop auto-closed too) and posts
-// at most one reply or one terminal status in the conversation. Nothing is
-// held between attempts; Pub/Sub's redelivery is the poll.
-//
-// Replay safety: one final slot per event holds the reply or exactly one
-// terminal status, and the first kind reserved sticks. A post is reserved
-// (restamped before a re-send) and confirmed after; a copy that finds a
-// reservation without a confirmation reads the conversation for the keyed
-// message before it re-sends. Zero or one post is acceptable; two is not.
-//
-// Consent: no new post and no computer read happens before the sender's link
-// re-resolves to the same link and computer as the mapping. A changed link
-// ends the row with no post. A gate that reads off (or unavailable) retries
-// without reading the computer and ends at the deadline with no post.
-//
-// Follow-ups: a follow-up row whose turn answers with exactly the no-reply
-// marker posts nothing (or only its task handoff note), clears the pending
-// mark and never confirms the final slot, so the follow-up window is not
-// extended. A mention or DM row never honors the marker. A follow-up the
-// computer no longer has, or whose reply it can't read, ends quietly after
-// the not-found grace (`follow_up_lost`).
-//
-// Pending signals: after a reply the bot only clears the pending mark (the
-// reply is the signal). A follow-up gets the mark only here (CAN-9846), once
-// the computer's turn status says its turn decided to reply (`replying`) and
-// before anything reserved its final post: a turn that stays silent, or
-// answers before the status says so, never shows it. The row records it
-// before the one add, so a redelivery never adds it twice, and completion
-// clears it, whatever the outcome. A mention or DM row also ends the
-// conversation's "working" status, best effort, at its first release point:
-// completion, a confirmed approval, or a confirmed acknowledgment that
-// promised a result. The status belongs to the thread, so it ends only when
-// no other row of the thread still holds it. Each row's own release is
-// written before that check runs, so two rows finishing at once never both
-// skip. A failed status call never changes the outcome or the ack.
-//
-// Results after an acknowledgment: when the turn armed a completion watcher
-// on work it started, its final reply is an acknowledgment and the row stays
-// open. Later attempts claim the first unclaimed watcher-fired turn after it
-// in the tab and post that turn's answer once in the result slot, with the
-// same reservation and read-back as the final post. The 2-hour deadline
-// still bounds the row.
-//
-// Work tracking (slack work tracking): when the acknowledgment's turn armed a
-// watcher, the desktop reported watcher facts and the binding tracks work
-// (`trackingEnabled`, with a tracking store), the row tracks the work
-// instead of waiting for one result. The acknowledgment becomes a status
-// card. Each watcher-started turn in the tab after it is an update, claimed
-// by message ID and processed oldest first: its status line edits the card,
-// and a body becomes a post, at most 5 progress posts plus one reserved
-// final post. Between updates the row is parked (acked with no claim); the
-// channel's waker republishes it. Tracking ends on a `done` marker, when
-// nothing still targets the tab, on a stop, after 72 hours (one unmentioned
-// post), when a newer tracked request in the tab takes over, or on a
-// permanent app error or a changed link. The card gets one last edit saying
-// why, except after a `done` marker.
-//
-// Logs carry IDs, attempt counts, outcomes, turn states and refusal codes
-// only: never text, tokens, or app user or conversation IDs.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
+import { BOT_SILENCE_TOKEN } from '@canopy/agent-transcript/lib/bot-silence';
 import { CHANNEL_AMBIENT_LIMITS } from './ambient-limits';
 import type { RemoteControlChatMessage } from '@canopy/protocol/remote-control/shell';
 import {
@@ -108,99 +43,56 @@ import type {
 import {
   finalAnswerText,
   findArmedResultWatcher,
+  hasNoReplyMarker,
   isNoReplyAnswer,
+  isSilentAnswer,
   parseChannelUpdateAnswer,
   plainAnswer,
 } from './turn-reading';
 
-/** How long one attempt waits for the turn to settle. */
 export const CHANNEL_REPLY_WAIT_BUDGET_MS = 45_000;
-/** How long the session open may take. */
 export const CHANNEL_REPLY_OPEN_TIMEOUT_MS = 20_000;
-/** The whole attempt's bound. */
 export const CHANNEL_REPLY_WORK_TIMEOUT_MS = 90_000;
-/** Longer than the work timeout, so a running copy never loses its claim. */
 export const CHANNEL_REPLY_CLAIM_LEASE_MS = 150_000;
-/** No wait ends past this offset into the attempt; the rest is for posting. */
 export const CHANNEL_REPLY_WAIT_WINDOW_MS = 65_000;
-/** How often a waiting row re-reads the tab for its result turn. */
 export const CHANNEL_REPLY_RESULT_POLL_MS = 10_000;
-/** The overall deadline, from `sent_at`. */
 export const CHANNEL_REPLY_DEADLINE_MS = 2 * 60 * 60_000;
-/** The backstop on Pub/Sub's own counter; `reply_attempts` is diagnostic. */
 export const CHANNEL_REPLY_ATTEMPT_CUTOFF = 95;
-/** A row with no reservation this far past `sent_at` expires silently. */
 export const CHANNEL_REPLY_EXPIRY_MS = 3 * 60 * 60_000;
-/** How long a turn the computer can't find may still appear. */
 export const CHANNEL_REPLY_NOT_FOUND_GRACE_MS = 10 * 60_000;
-/**
- * No read-back sooner than this after the latest send. It must exceed the
- * longest a send stopped mid-flight can still run (two 5 s calls around one
- * 3 s rate-limit wait, about 13 s), or a read could miss a post still landing.
- */
 export const CHANNEL_REPLY_READBACK_FLOOR_MS = 20_000;
-/** The read-back window around the latest send. */
 export const CHANNEL_REPLY_READBACK_BEFORE_MS = 60_000;
 export const CHANNEL_REPLY_READBACK_AFTER_MS = 120_000;
-/** A rate limit up to this long is waited out in the handler, once. */
 export const CHANNEL_REPLY_RATE_LIMIT_WAIT_MAX_MS = 3_000;
-/** Each app call's own timeout. */
 export const CHANNEL_REPLY_CALL_TIMEOUT_MS = 5_000;
-/**
- * The latest a send may start after its reservation stamp: one that starts
- * later could still be landing when the next copy reads back at the floor.
- */
 const CHANNEL_REPLY_SEND_START_MAX_MS =
   CHANNEL_REPLY_READBACK_FLOOR_MS -
   (2 * CHANNEL_REPLY_CALL_TIMEOUT_MS + CHANNEL_REPLY_RATE_LIMIT_WAIT_MAX_MS);
 
-/** How long a tracked row follows its work, from `tracking_started_at`. */
 export const CHANNEL_TRACKING_MAX_MS = 72 * 60 * 60_000;
-/** A parked tracked row runs again after this long with no wake request. */
 export const CHANNEL_TRACKING_BACKSTOP_MS = 20 * 60_000;
-/** Posts per tracked row; progress posts stop one short of it. */
 export const CHANNEL_TRACKING_POST_CAP = 6;
-/** Updates one run processes before it nacks for the rest. */
 export const CHANNEL_TRACKING_UPDATES_PER_RUN = 2;
-/** The least time between card edits for a progress status. */
 export const CHANNEL_TRACKING_CARD_EDIT_FLOOR_MS = 2 * 60_000;
-/** Runs that may fail to find an update's turn before it is skipped. */
 export const CHANNEL_TRACKING_UPDATE_ATTEMPTS_MAX = 5;
 
 export interface ChannelReplyContext {
-  /** Pub/Sub's delivery attempt; unset when the subscription gives none. */
   readonly deliveryAttempt: number | undefined;
-  /** Fires on shutdown: in-flight work releases and nacks. */
   readonly signal: AbortSignal;
 }
 
-/** A turn's task handoff, already worded for the app; null when none. */
 export interface ChannelReplyHandoff {
   readonly title: string | null;
 }
 
-/** The text the reply worker posts, worded and rendered by the channel. */
 export interface ChannelReplyCopy<N> {
-  /** The longest reply body, before notes. */
   readonly replyBodyMax: number;
-  /** The longest status line a card shows. */
   readonly statusLineMax: number;
   render(markdown: string, budget: number): ChannelRenderedText;
   truncationNote(): string;
-  /** `title` is already escaped. */
   handoffNote(title: string | null): string;
-  /** What a reply or a tracking post that ends tracking starts with; '' where none. */
   prefix(row: ChannelReplyRow<N>): string;
-  /**
-   * What a tracking post that needs the sender to act (the change into
-   * blocked) starts with; '' where none.
-   */
   attentionPrefix(row: ChannelReplyRow<N>): string;
-  /**
-   * A reply's text with its first owner-mention token turned into a mention
-   * of the row's owner, the sender on a row that isn't ambient (CAN-9801); a
-   * channel without it posts the text as written.
-   */
   addressOwner?(row: ChannelReplyRow<N>, text: string): string;
   approval(row: ChannelReplyRow<N>): string;
   status(
@@ -215,49 +107,32 @@ export interface ChannelReplyCopy<N> {
   trackingTurnStopped(row: ChannelReplyRow<N>): string;
 }
 
-/** Everything channel-specific the reply worker needs. */
 export interface ChannelReplyBinding<K, N, C, T extends ChannelTarget> {
   readonly channel: ChannelId;
-  /** The log line prefix, such as `slack_reply`. */
   readonly logPrefix: string;
-  /** The log field a failed status call's error code is written under. */
   readonly errorField: string;
-  /** The log field a failed mark removal's error code is written under. */
   readonly clearErrorField: string;
   logIds(key: K): Record<string, unknown>;
   readonly store: ChannelReplyStore<K, N>;
-  /**
-   * Work tracking's store. Required while `trackingEnabled`; a channel
-   * whose tables can't track leaves both out and keeps the one-result path.
-   */
   readonly tracking?: ChannelTrackingStore<K>;
-  /** True only while the channel's waker runs, so a parked row wakes. */
   readonly trackingEnabled: boolean;
   resolve(row: ChannelReplyRow<N>): Promise<T>;
-  /** A refusal that means the gate reads off or unavailable: retry. */
   isGateRefusal(reason: string): boolean;
   openSession(input: ChannelSessionTarget): Promise<ChannelSessionOpenResult>;
-  /** The realm's credential; null when the install is gone or disabled. */
   credential(row: ChannelReplyRow<N>): Promise<C | null>;
   readonly egress: ChannelReplyEgress<C>;
-  /** The key a slot's post is tagged with, which a copy reads back. */
   postKey(key: K, slot: ChannelPostSlot): string;
-  /** The turn's task handoff, worded for the app. */
   findHandoff(
     reply: readonly RemoteControlChatMessage[],
   ): ChannelReplyHandoff | null;
-  /** The `DispatchAction` names a transcript may carry. */
   readonly dispatchActionToolNames: ReadonlySet<string>;
   readonly copy: ChannelReplyCopy<N>;
   readonly logger: ChannelWorkerLogger;
   now(): Date;
-  /** Resolves after `ms`, or at once when `signal` fires. */
   sleep(ms: number, signal: AbortSignal): Promise<void>;
-  /** A fresh claim token (a UUID). */
   newToken(): string;
 }
 
-/** A keyed post's slot: its key suffix. */
 export type ChannelPostSlot =
   | 'final'
   | 'approval'
@@ -279,7 +154,6 @@ const RESULT_OUTCOME_OF_KIND: Readonly<Record<ChannelReplyResultKind, string>> =
     turn_stopped: 'result_turn_stopped',
   };
 
-/** Every outcome the reply worker writes; each fits `reply_outcome` (48). */
 export function channelReplyOutcomes(): readonly string[] {
   const posted = [
     ...Object.values(OUTCOME_OF_KIND),
@@ -311,7 +185,6 @@ export function channelReplyOutcomes(): readonly string[] {
   ];
 }
 
-/** Thrown inside the work once the run stopped or a guarded write lost. */
 class RunEndedError extends Error {
   override readonly name = 'RunEndedError';
 }
@@ -320,7 +193,6 @@ class CredentialMissingError extends Error {
   override readonly name = 'CredentialMissingError';
 }
 
-/** A tracked path reached without a tracking store: a binding bug. */
 class TrackingUnavailableError extends Error {
   override readonly name = 'TrackingUnavailableError';
 }
@@ -331,11 +203,9 @@ type WorkEnd =
   | {
       readonly kind: 'complete';
       readonly outcome: string;
-      /** A tracked row's end state, written with the completion. */
       readonly tracking?: TrackingEnd;
     }
   | { readonly kind: 'retry'; readonly cause: string }
-  /** A tracked row waits for its waker: ack with the claim cleared. */
   | { readonly kind: 'park'; readonly cause: string };
 
 const complete = (outcome: string, tracking?: TrackingEnd): WorkEnd => ({
@@ -346,7 +216,6 @@ const complete = (outcome: string, tracking?: TrackingEnd): WorkEnd => ({
 const retry = (cause: string): WorkEnd => ({ kind: 'retry', cause });
 const park = (cause: string): WorkEnd => ({ kind: 'park', cause });
 
-/** Exhaustive: a new admission code fails to compile until it has a row. */
 function openRefusalCause(code: ChannelSessionRefusal): string {
   switch (code) {
     case 'host_offline':
@@ -381,52 +250,34 @@ type SessionAttempt<R> =
 
 type WaitAttempt = SessionAttempt<ChannelOrchestratorWaitResult>;
 
-/** The result turn's answer, or why there is none yet. */
 type ResultWait =
   | { readonly kind: 'turn'; readonly result: ChannelOrchestratorWaitResult }
   | { readonly kind: 'pending'; readonly cause: string };
 
 type TurnWatchers = ChannelTurnStatus['watchers'];
 
-/**
- * An ordinary reply's answer with any leading status marker stripped. The
- * exact no-reply marker passes through for the follow-up check, so a mention
- * or DM keeps its handling of it; a marker with nothing after it reads as no
- * answer.
- */
 function replyAnswer(answer: string | null): string | null {
   if (answer === null || isNoReplyAnswer(answer)) return answer;
-  return plainAnswer(answer);
+  return (
+    plainAnswer(answer) ?? (hasNoReplyMarker(answer) ? BOT_SILENCE_TOKEN : null)
+  );
 }
 
-/** Where the sender reads the row's posts. */
 export function surfaceOfReply<N>(row: ChannelReplyRow<N>): ChannelSurface {
   return row.source === 'direct_message' ? 'dm' : 'thread';
 }
 
-/** One claimed attempt at one mapping row. */
 class ReplyRun<K, N, C, T extends ChannelTarget> {
   readonly startedAt: number;
   readonly pastDeadline: boolean;
-  /** Fires when the handler stopped waiting: late work must not post. */
   private readonly controller = new AbortController();
   private credentialValue: C | null = null;
-  /**
-   * The agent the latest turn status this run read names (CAN-9804): the
-   * Orchestrator until a status says a named Bot answered. Read before any
-   * post is reserved, so a post never looks it up.
-   */
   private agentValue: ChannelPostAgent = { kind: 'orchestrator' };
   private markCleared = false;
-  /** A follow-up's pending mark was added, by this run or an earlier one. */
   private markAdded: boolean;
-  /** The final reply promised a result: confirming it doesn't finish. */
   private resultExpected: boolean;
-  /** The row tracks its work: confirming the card parks it. */
   private trackingValue: boolean;
-  /** When the card was last edited, this run's writes included. */
   cardEditedAt: Date | null;
-  /** Confirmed update posts, this run's included. */
   postCount: number;
   private readonly onContextAbort = (): void => {
     this.controller.abort();
@@ -447,8 +298,6 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
     this.cardEditedAt = row.trackingCardEditedAt;
     this.postCount = row.trackingPostCount;
     this.startedAt = binding.now().getTime();
-    // A tracked row's only deadline is the tracking limit: the delivery
-    // cutoff doesn't apply, since the waker republishes it.
     this.pastDeadline =
       row.trackingState !== null
         ? this.startedAt >= this.trackingDeadline()
@@ -466,14 +315,12 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
     return this.trackingValue;
   }
 
-  /** The tracking store; a tracked path always has one. */
   get trackingStore(): ChannelTrackingStore<K> {
     const store = this.binding.tracking;
     if (store === undefined) throw new TrackingUnavailableError();
     return store;
   }
 
-  /** When a tracked row stops following its work. */
   trackingDeadline(): number {
     return (
       (this.row.trackingStartedAt ?? this.row.sentAt).getTime() +
@@ -485,7 +332,6 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
     return `${this.binding.logPrefix}.${name}`;
   }
 
-  /** Detaches from the subscriber's signal, which outlives this run. */
   dispose(): void {
     this.context.signal.removeEventListener('abort', this.onContextAbort);
   }
@@ -510,12 +356,10 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
     if (this.signal.aborted) throw new RunEndedError();
   }
 
-  /** A token-guarded write; a lost claim ends the run with no post. */
   async write(write: Promise<ChannelClaimedWrite>): Promise<void> {
     if ((await write) === 'claim_lost') throw new RunEndedError();
   }
 
-  /** The wait's sleep: throws once the run stopped, so the loop ends. */
   readonly waitSleep = async (ms: number): Promise<void> => {
     await this.binding.sleep(ms, this.signal);
     this.guard();
@@ -530,7 +374,6 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
     return this.credentialValue;
   }
 
-  /** One app call, retried once after a short rate limit; stop-checked first. */
   async platformCall<R>(
     call: () => Promise<R>,
     retryAfter: (result: R) => number | undefined,
@@ -546,7 +389,6 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
     return call();
   }
 
-  /** Stores a long `Retry-After`, so later copies skip the app until then. */
   async storeRetryAfter(retryAfterMs: number | undefined): Promise<void> {
     if (
       retryAfterMs === undefined ||
@@ -560,16 +402,10 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
     );
   }
 
-  /**
-   * Whose agent every post and card edit speaks for (CAN-9800): the row's
-   * linked owner's Orchestrator, or the named Bot the computer routed the
-   * message to, as its turn status said (CAN-9804).
-   */
   get author(): ChannelPostAuthor {
     return { userId: this.row.userId, agent: this.agentValue };
   }
 
-  /** Remembers the agent a located turn status names; see `agentValue`. */
   private noteAgent(status: ChannelTurnStatus): void {
     if (status.state === 'not_found') return;
     const picture =
@@ -582,10 +418,6 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
         : { kind: 'bot', name: status.agent.name, ...picture };
   }
 
-  /**
-   * The session, with every turn status read noting its agent and, for a
-   * follow-up, whether its turn decided to reply.
-   */
   private observed(
     session: ChannelOrchestratorSession,
   ): ChannelOrchestratorSession {
@@ -601,11 +433,6 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
     };
   }
 
-  /**
-   * Adds a follow-up's pending mark once its unsettled turn decided to reply
-   * (CAN-9846): one try, recorded first, never fatal. Skipped once a final
-   * post is reserved, since the reply itself is the signal then.
-   */
   private async notePendingMark(status: ChannelTurnStatus): Promise<void> {
     if (
       this.row.source !== 'follow_up' ||
@@ -628,7 +455,6 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
         binding.now(),
       );
     } catch {
-      // Whether it was written is unknown: no mark, never a second one.
       binding.logger.warn(this.event('reaction_failed'), {
         ...this.logIds(),
         [binding.errorField]: 'reserve_failed',
@@ -653,11 +479,6 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
     });
   }
 
-  /**
-   * Clears a follow-up's pending mark this row added (CAN-9846), on
-   * completion, whatever the outcome: a turn that failed, stopped or ran out
-   * of time never leaves it behind. A run that stopped meanwhile skips it.
-   */
   async releasePendingMark(): Promise<void> {
     if (
       this.row.source !== 'follow_up' ||
@@ -687,7 +508,6 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
     );
   }
 
-  /** The keyed read around the latest send of a post. */
   readBack(
     reservedAt: number,
     slot: Exclude<ChannelPostSlot, 'approval'> = 'final',
@@ -707,11 +527,6 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
     );
   }
 
-  /**
-   * The pending mark is cleared after a reply, or for a follow-up that
-   * needed no reply; tried once per delivery, never fatal. A row that used
-   * the status instead finds nothing to clear, which reads as success.
-   */
   async clearPendingMark(): Promise<void> {
     if (this.markCleared) return;
     this.markCleared = true;
@@ -733,12 +548,6 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
     }
   }
 
-  /**
-   * Ends the conversation's "working" status, for a mention or DM row,
-   * unless another row of the thread still holds it. Best effort: it never
-   * throws and never changes the run's end. Each caller has already written
-   * the row's own release.
-   */
   async releaseStatus(): Promise<void> {
     if (this.row.source === 'follow_up' || this.row.source === 'ambient')
       return;
@@ -771,7 +580,6 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
     } catch {
       platformError = 'status_threw';
     }
-    // Normal when the app or its plan has no such status.
     if (binding.egress.isWorkingUnavailable(platformError)) return;
     binding.logger.warn(this.event('status_failed'), {
       ...this.logIds(),
@@ -779,11 +587,6 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
     });
   }
 
-  /**
-   * Completes with the kind's outcome, clearing the mark for a reply. A reply
-   * that promised a result keeps the mark and the row open for it; a card
-   * parks. Their confirmed acknowledgment releases the status.
-   */
   async finishConfirmed(kind: ChannelReplyFinalKind): Promise<WorkEnd> {
     if (kind === 'reply' && this.trackingValue) {
       await this.releaseStatus();
@@ -793,18 +596,12 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
       await this.releaseStatus();
       return retry('awaiting_result');
     }
-    // An ambient message never had a mark (CAN-9801).
     if (kind === 'reply' && this.row.source !== 'ambient') {
       await this.clearPendingMark();
     }
     return complete(OUTCOME_OF_KIND[kind]);
   }
 
-  /**
-   * Records, before the final reply posts, that the reply promised more: a
-   * tracked row when the desktop reported watcher facts and the binding
-   * tracks work, otherwise one result.
-   */
   async promiseFollowUp(watchers: TurnWatchers): Promise<void> {
     if (this.trackingValue || this.resultExpected) return;
     if (watchers !== undefined && this.binding.trackingEnabled) {
@@ -821,7 +618,6 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
     await this.expectResult();
   }
 
-  /** Records, before the final reply posts, that a result follows it. */
   async expectResult(): Promise<void> {
     if (this.resultExpected) return;
     await this.write(
@@ -830,16 +626,11 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
     this.resultExpected = true;
   }
 
-  /** Completes a confirmed result, clearing the mark for an answer. */
   async finishResult(kind: ChannelReplyResultKind): Promise<WorkEnd> {
     if (kind === 'reply') await this.clearPendingMark();
     return complete(RESULT_OUTCOME_OF_KIND[kind]);
   }
 
-  /**
-   * Posts in the result slot: a first send reserves, a re-send under an
-   * existing reservation restamps it first, and never switches its kind.
-   */
   async postResult(
     kind: ChannelReplyResultKind,
     text: string,
@@ -900,10 +691,6 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
     return retry(`post_refused:${result.error}`);
   }
 
-  /**
-   * Posts in the final slot. A first send reserves; a re-send under an
-   * existing reservation restamps it first, and never switches its kind.
-   */
   async postFinal(
     kind: ChannelReplyFinalKind,
     text: string,
@@ -927,12 +714,6 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
     return this.sendReservedFinal(kind, text, now);
   }
 
-  /**
-   * Posts an ambient reply (CAN-9801): first the ambient reservation, which
-   * holds the thread's stop, the one-post-in-a-row rule and the limits, then
-   * the send. Every refusal is silent. A re-send under an existing
-   * reservation passed those gates already.
-   */
   async postAmbientFinal(text: string, existing: boolean): Promise<WorkEnd> {
     if (existing) return this.postFinal('reply', text, true);
     const { binding } = this;
@@ -959,15 +740,12 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
     }
   }
 
-  /** Sends the final post under the reservation stamped `now`. */
   private async sendReservedFinal(
     kind: ChannelReplyFinalKind,
     text: string,
     now: Date,
   ): Promise<WorkEnd> {
     const { binding } = this;
-    // A slow write leaves too little of the floor for the send: keep the
-    // reservation and let the next copy read back, then send.
     if (
       binding.now().getTime() - now.getTime() >
       CHANNEL_REPLY_SEND_START_MAX_MS
@@ -977,7 +755,6 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
     const result = await this.post(text, 'final');
     const outcome = OUTCOME_OF_KIND[kind];
     if (result.ok) {
-      // The text is kept with the ref: a card edit rebuilds from it.
       await this.write(
         binding.store.confirmFinal(
           this.key,
@@ -1010,7 +787,6 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
     return retry(`post_refused:${result.error}`);
   }
 
-  /** The one approval status: at most once, with no read-back. */
   async postApproval(): Promise<void> {
     const { binding } = this;
     const now = binding.now();
@@ -1029,7 +805,6 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
       await this.releaseStatus();
       return;
     }
-    // Kept: an unknown post may have landed, and a permanent one never will.
     if (binding.egress.isUnknownDelivery(result.error)) {
       binding.logger.warn(this.event('post_unknown'), {
         ...this.logIds(),
@@ -1046,13 +821,10 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
       });
       return;
     }
-    // A definite, non-permanent refusal: nothing was posted, so the slot is
-    // freed and a later copy may post the status once.
     await this.write(binding.store.clearApproval(this.key, this.token, now));
     await this.storeRetryAfter(result.retryAfterMs);
   }
 
-  /** Opens the session and waits for the turn the app message started. */
   waitForTurn(target: ChannelSessionTarget): Promise<WaitAttempt> {
     return this.withSession(target, (session, deadline) =>
       waitForOrchestratorReply(
@@ -1067,11 +839,6 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
     );
   }
 
-  /**
-   * Opens the session (bounded) and runs `work` until `deadline`. The
-   * session is released exactly once on every path, including an open that
-   * settles after its timeout.
-   */
   async withSession<R>(
     target: ChannelSessionTarget,
     work: (session: ChannelOrchestratorSession, deadline: number) => Promise<R>,
@@ -1104,9 +871,7 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
       void opening.then((late) => {
         try {
           if (late !== null && late.ok) late.release();
-        } catch {
-          // Nothing awaits this path; a throwing release must not escape it.
-        }
+        } catch {}
       });
       return { kind: 'failed', cause: `open_${opened}` };
     }
@@ -1120,11 +885,6 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
       this.signal.removeEventListener('abort', release);
       opened.release();
     };
-    // A stop releases this lease at once. When it was the session's last
-    // lease, the pool's zero idle time closes the session, so a call still in
-    // flight throws. A dispatch sharing the session keeps it open, and the
-    // call then runs to its own timeout; the handler has already returned
-    // and can't post.
     this.signal.addEventListener('abort', release, { once: true });
     try {
       this.guard();
@@ -1149,11 +909,6 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
 
 type AnyRun<K, N, C, T extends ChannelTarget> = ReplyRun<K, N, C, T>;
 
-/**
- * The reply text: the sender's prefix, the rendered body, the truncation
- * note and the handoff note. A card's body leaves room for the status line
- * its first edit adds.
- */
 function replyText<K, N, C, T extends ChannelTarget>(
   run: AnyRun<K, N, C, T>,
   answer: string | null,
@@ -1169,19 +924,15 @@ function replyText<K, N, C, T extends ChannelTarget>(
   }
   if (handoff !== null) pieces.push(copy.handoffNote(handoff.title));
   const text = `${copy.prefix(run.row)}${pieces.join('\n\n')}`;
-  // Every reply, not only an ambient one: an ambient turn leaves the token
-  // in the owner's tab, where a later turn can copy it (CAN-9801).
   return copy.addressOwner?.(run.row, text) ?? text;
 }
 
-/** Everything that runs under the claim and the timeout. */
 async function runClaimed<K, N, C, T extends ChannelTarget>(
   run: AnyRun<K, N, C, T>,
 ): Promise<WorkEnd> {
   const { binding, row } = run;
   const sentAt = row.sentAt.getTime();
 
-  // A stored `Retry-After`, then the credential.
   if (
     row.platformRetryAt !== null &&
     row.platformRetryAt.getTime() > binding.now().getTime()
@@ -1197,11 +948,6 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
   if (credential === null) return complete('install_disabled');
   run.setCredential(credential);
 
-  // The final post is already confirmed: finish. This runs before the
-  // re-resolve on purpose: it posts nothing and reads nothing from the
-  // computer, and clearing the mark on a reply already posted is
-  // idempotent. A row waiting on its result or tracking its work goes
-  // straight on, so its polls make no status call.
   if (row.finalPostedAt !== null && row.finalKind !== null) {
     if (row.finalKind === 'reply' && row.trackingState !== null) {
       return runTracking(run);
@@ -1212,7 +958,6 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
     return run.finishConfirmed(row.finalKind);
   }
 
-  // Reserved but not confirmed: read the conversation before any re-send.
   let carried: ChannelReplyFinalKind | null = null;
   if (row.finalKind !== null) {
     const kind = row.finalKind;
@@ -1240,7 +985,6 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
       return complete(unknownOutcome);
     }
     if (!('found' in read)) {
-      // Incomplete, failed or rate limited: unresolved, never "not found".
       if ('error' in read) await run.storeRetryAfter(read.retryAfterMs);
       if (run.pastDeadline) {
         binding.logger.warn(run.event('post_unknown'), {
@@ -1249,14 +993,10 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
         });
         return complete(unknownOutcome);
       }
-      // A busy conversation past the page cap reads `incomplete`; logged
-      // apart so it can be counted.
       return retry(
         'incomplete' in read ? 'readback_incomplete' : 'readback_unresolved',
       );
     }
-    // Not found. A reply past the deadline never switches kinds and opens
-    // no session: zero posts is the accepted cost.
     if (kind === 'reply' && run.pastDeadline) {
       binding.logger.warn(run.event('post_unknown'), { ...run.logIds(), kind });
       return complete(unknownOutcome);
@@ -1264,7 +1004,6 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
     carried = kind;
   }
 
-  // Expired: an old row with nothing reserved ends silently.
   if (
     row.finalKind === null &&
     binding.now().getTime() >= sentAt + CHANNEL_REPLY_EXPIRY_MS
@@ -1272,16 +1011,13 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
     return complete('expired');
   }
 
-  // Re-resolve the sender: gates every new post and every computer read.
   const resolved = await resolveSender(run);
   if ('end' in resolved) return resolved.end;
   const { target } = resolved;
 
-  // Status posts that need no computer read.
   if (carried !== null && carried !== 'reply') {
     return run.postFinal(carried, binding.copy.status(row, carried), true);
   }
-  // An ambient message's sender never hears about the owner's computer.
   if (run.pastDeadline && carried === null && row.source === 'ambient') {
     return complete('expired');
   }
@@ -1293,10 +1029,8 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
     );
   }
 
-  // An offline computer waits for a later attempt.
   if (!target.desktop.online) return retry('open_host_offline');
 
-  // Open and wait, leaving time to post.
   if (binding.now().getTime() >= run.startedAt + CHANNEL_REPLY_WAIT_WINDOW_MS) {
     return retry('no_time_to_wait');
   }
@@ -1315,7 +1049,6 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
   }
   if (waited.kind === 'failed') return retry(waited.cause);
 
-  // Act on the turn.
   const existing = carried === 'reply';
   const result = waited.result;
   binding.logger.info(run.event('turn_state'), {
@@ -1326,10 +1059,8 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
   if (row.source === 'ambient') return actOnAmbientTurn(run, result, existing);
   switch (result.state) {
     case 'completed': {
-      const answer = replyAnswer(finalAnswerText(result.reply));
+      const settled = replyAnswer(finalAnswerText(result.reply));
       const handoff = binding.findHandoff(result.reply);
-      // The desktop's own fact rescues arming when the transcript's tool
-      // input was cut; the receipt read covers older desktops.
       const armed =
         result.watchers?.armedThisTurn === true ||
         findArmedResultWatcher(result.reply, binding.dispatchActionToolNames);
@@ -1337,14 +1068,10 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
         armed && result.watchers !== undefined && binding.trackingEnabled
           ? binding.copy.replyBodyMax - binding.copy.statusLineMax
           : binding.copy.replyBodyMax;
-      // A follow-up that wasn't for the bot: the marker is never posted.
-      // With a task handoff the note posts alone (a redelivery re-sends the
-      // same note under its reservation); without one nothing is reserved,
-      // so `final_posted_at` stays null and the window doesn't extend.
       if (
         row.source === 'follow_up' &&
-        answer !== null &&
-        isNoReplyAnswer(answer)
+        settled !== null &&
+        isNoReplyAnswer(settled)
       ) {
         if (handoff !== null) {
           if (armed) await run.promiseFollowUp(result.watchers);
@@ -1358,6 +1085,8 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
         await run.clearPendingMark();
         return complete('no_reply_needed');
       }
+      const answer =
+        settled === null || isSilentAnswer(settled) ? null : settled;
       if (answer !== null || handoff !== null) {
         if (armed) await run.promiseFollowUp(result.watchers);
         return run.postFinal(
@@ -1394,10 +1123,6 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
       ) {
         return retry(`turn_${result.state}`);
       }
-      // A follow-up didn't address the bot, so one the computer no longer
-      // has (not found, or its reply unreadable) posts nothing; several lost
-      // in one thread would each say "Mention me again". The outcome is
-      // stored and logged with the completion, so a drop stays visible.
       if (row.source === 'follow_up') {
         await run.clearPendingMark();
         return complete('follow_up_lost');
@@ -1410,14 +1135,6 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
   }
 }
 
-/**
- * An ambient turn's end (CAN-9801): only a useful answer is posted, through
- * the ambient reservation. Silence (the no-reply marker or no answer), a
- * turn that failed, stopped or waits on the owner, and a turn that can't be
- * read all end quietly: the sender didn't ask this agent, and never hears
- * about the owner's computer. A task handoff can't happen (an ambient turn
- * starts no work) and is never posted.
- */
 async function actOnAmbientTurn<K, N, C, T extends ChannelTarget>(
   run: AnyRun<K, N, C, T>,
   result: ChannelOrchestratorWaitResult,
@@ -1453,10 +1170,6 @@ async function actOnAmbientTurn<K, N, C, T extends ChannelTarget>(
   }
 }
 
-/**
- * Re-resolves the sender: the gate on every new post and every computer
- * read. Ends the row when the link or its computer changed.
- */
 async function resolveSender<K, N, C, T extends ChannelTarget>(
   run: AnyRun<K, N, C, T>,
 ): Promise<
@@ -1496,11 +1209,6 @@ async function resolveSender<K, N, C, T extends ChannelTarget>(
   return { target };
 }
 
-/**
- * Finds the turn that carries the promised result, claiming the first
- * watcher-fired prompt after the acknowledgment that no other row of the tab
- * took, then waits for it.
- */
 async function waitForResultTurn<K, N, C, T extends ChannelTarget>(
   run: AnyRun<K, N, C, T>,
   session: ChannelOrchestratorSession,
@@ -1517,8 +1225,6 @@ async function waitForResultTurn<K, N, C, T extends ChannelTarget>(
       return { kind: 'pending', cause: `result_ack_${status.state}` };
     }
     const worktreeId = status.worktreeId;
-    // Polled inside the session until the wait window ends, so a waiting row
-    // spends one delivery per window, not one per Pub/Sub backoff.
     for (;;) {
       const following = await session.readFollowing({
         worktreeId,
@@ -1557,22 +1263,15 @@ async function waitForResultTurn<K, N, C, T extends ChannelTarget>(
   return { kind: 'turn', result };
 }
 
-/**
- * The result phase of a row whose acknowledgment is confirmed: one post in
- * the result slot, replay-safe like the final post, under the same consent
- * check and deadline.
- */
 async function runResult<K, N, C, T extends ChannelTarget>(
   run: AnyRun<K, N, C, T>,
 ): Promise<WorkEnd> {
   const { binding, row } = run;
 
-  // The result is confirmed: finish with the kind that posted.
   if (row.resultPostedAt !== null && row.resultKind !== null) {
     return run.finishResult(row.resultKind);
   }
 
-  // Reserved but not confirmed: read the conversation before any re-send.
   let carried: ChannelReplyResultKind | null = null;
   if (row.resultKind !== null && row.resultReservedAt !== null) {
     const kind = row.resultKind;
@@ -1617,8 +1316,6 @@ async function runResult<K, N, C, T extends ChannelTarget>(
         'incomplete' in read ? 'readback_incomplete' : 'readback_unresolved',
       );
     }
-    // Not found. A result past the deadline never switches kinds and opens
-    // no session: zero posts is the accepted cost, as for the final post.
     if (kind === 'reply' && run.pastDeadline) {
       binding.logger.warn(run.event('post_unknown'), {
         ...run.logIds(),
@@ -1629,13 +1326,10 @@ async function runResult<K, N, C, T extends ChannelTarget>(
     carried = kind;
   }
 
-  // Re-resolve the sender, as for the final post.
   const resolved = await resolveSender(run);
   if ('end' in resolved) return resolved.end;
   const { target } = resolved;
 
-  // A carried status re-posts its own text; no result by the deadline says
-  // where to look instead.
   if (carried !== null && carried !== 'reply') {
     return run.postResult(carried, binding.copy.status(row, carried), true);
   }
@@ -1647,13 +1341,11 @@ async function runResult<K, N, C, T extends ChannelTarget>(
     );
   }
 
-  // An offline computer waits for a later attempt.
   if (!target.desktop.online) return retry('open_host_offline');
   if (binding.now().getTime() >= run.startedAt + CHANNEL_REPLY_WAIT_WINDOW_MS) {
     return retry('no_time_to_wait');
   }
 
-  // Find the result turn and wait for it.
   const waited = await run.withSession(
     {
       userId: target.userId,
@@ -1672,7 +1364,6 @@ async function runResult<K, N, C, T extends ChannelTarget>(
   if (waited.kind === 'failed') return retry(waited.cause);
   if (waited.result.kind === 'pending') return retry(waited.result.cause);
 
-  // Act on the result turn.
   const existing = carried === 'reply';
   const result = waited.result.result;
   binding.logger.info(run.event('result_turn_state'), {
@@ -1684,8 +1375,6 @@ async function runResult<K, N, C, T extends ChannelTarget>(
     case 'completed': {
       const raw = finalAnswerText(result.reply);
       const handoff = binding.findHandoff(result.reply);
-      // A leading status marker never posts raw: guidance and row kind can
-      // disagree (an in-flight legacy row after the desktop switched).
       const answer = raw === null ? null : plainAnswer(raw);
       if (raw !== null && answer === null) {
         if (existing) return retry('result_unreadable');
@@ -1775,7 +1464,6 @@ async function completeRun<K, N, C, T extends ChannelTarget>(
     binding.logger.warn(run.event('claim_lost'), run.logIds());
     return 'nack';
   }
-  // Every outcome but `install_disabled`, which has no credential to call with.
   if (outcome !== 'install_disabled') {
     await run.releaseStatus();
     await run.releasePendingMark();
@@ -1790,10 +1478,6 @@ async function completeRun<K, N, C, T extends ChannelTarget>(
   return 'ack';
 }
 
-/**
- * Handles one reply job: `ack` when the row is settled (or never will be),
- * `nack` to redeliver. Never throws.
- */
 export async function handleChannelReplyJob<K, N, C, T extends ChannelTarget>(
   key: K | null,
   context: ChannelReplyContext,
@@ -1815,7 +1499,6 @@ async function handleJob<K, N, C, T extends ChannelTarget>(
   binding: ChannelReplyBinding<K, N, C, T>,
 ): Promise<'ack' | 'nack'> {
   const event = (name: string): string => `${binding.logPrefix}.${name}`;
-  // The job and the row.
   if (key === null) {
     binding.logger.warn(event('malformed_job'), {
       deliveryAttempt: context.deliveryAttempt,
@@ -1841,8 +1524,6 @@ async function handleJob<K, N, C, T extends ChannelTarget>(
     return 'ack';
   }
 
-  // The claim. A copy that meets a live claim nacks; it never acks an
-  // unfinished row, because after a crash it may be the only copy left.
   if (context.signal.aborted) return 'nack';
   const token = binding.newToken();
   let claimed: ChannelReplyClaimResult;
@@ -1861,7 +1542,6 @@ async function handleJob<K, N, C, T extends ChannelTarget>(
     binding.logger.info(event('claim_held'), ids);
     return 'nack';
   }
-  // Reload under the claim: another copy may have written after the read.
   try {
     row = await binding.store.load(key);
   } catch {
@@ -1872,7 +1552,6 @@ async function handleJob<K, N, C, T extends ChannelTarget>(
     return row === null ? 'nack' : 'ack';
   }
 
-  // The work timeout; everything below runs inside it.
   const run = new ReplyRun(key, row, token, claimed.attempts, context, binding);
   try {
     return await runAndSettle(run);
@@ -1901,8 +1580,6 @@ async function runAndSettle<K, N, C, T extends ChannelTarget>(
   if (end.kind === 'complete') {
     return completeRun(run, end.outcome, end.tracking);
   }
-  // A tracked row that keeps retrying past the delivery cutoff parks: the
-  // waker, not Pub/Sub's backoff, brings it back.
   if (
     end.kind === 'park' ||
     (run.tracking &&
@@ -1918,10 +1595,6 @@ async function runAndSettle<K, N, C, T extends ChannelTarget>(
   await releaseQuietly(run);
   return 'nack';
 }
-
-// ---------------------------------------------------------------------------
-// Work tracking
-// ---------------------------------------------------------------------------
 
 async function parkRun<K, N, C, T extends ChannelTarget>(
   run: AnyRun<K, N, C, T>,
@@ -1950,17 +1623,6 @@ async function parkRun<K, N, C, T extends ChannelTarget>(
 
 type CardEdit = 'edited' | 'refused' | 'failed';
 
-/**
- * Edits the card's status line. `refused` when it can never be edited (no
- * card ref, or a permanent edit error); `failed` when this attempt didn't
- * land (the card can't be read, or a transient error), and is tried again
- * later. `line` is already app text.
- *
- * CAN-10212: the card is rebuilt from the base the worker posted, so an
- * edit makes no read: a Slack read-back spends the workspace's one
- * `conversations.replies` call a minute that the agent's thread read needs.
- * Only a row with no stored base reads the card back.
- */
 async function editCard<K, N, C, T extends ChannelTarget>(
   run: AnyRun<K, N, C, T>,
   line: string,
@@ -1988,7 +1650,6 @@ async function editCard<K, N, C, T extends ChannelTarget>(
   return 'failed';
 }
 
-/** The card's base from the app's copy of it; null when it can't be read. */
 async function readCardBase<K, N, C, T extends ChannelTarget>(
   run: AnyRun<K, N, C, T>,
 ): Promise<string | null> {
@@ -2004,7 +1665,6 @@ async function readCardBase<K, N, C, T extends ChannelTarget>(
   return binding.copy.cardBase(read.text, run.cardEditedAt !== null);
 }
 
-/** Edits the card and records it; best effort for an end line. */
 async function editCardAndMark<K, N, C, T extends ChannelTarget>(
   run: AnyRun<K, N, C, T>,
   line: string,
@@ -2021,7 +1681,6 @@ async function editCardAndMark<K, N, C, T extends ChannelTarget>(
   return edited;
 }
 
-/** Ends tracking: the card's last line, the mark cleared, the row completed. */
 async function endTracking<K, N, C, T extends ChannelTarget>(
   run: AnyRun<K, N, C, T>,
   state: TrackingEnd,
@@ -2051,7 +1710,6 @@ function updateSlot(
     : `update:${update.seq}`;
 }
 
-/** A tracking line's text. */
 function line<K, N, C, T extends ChannelTarget>(
   run: AnyRun<K, N, C, T>,
   kind: ChannelTrackingLine,
@@ -2059,11 +1717,6 @@ function line<K, N, C, T extends ChannelTarget>(
   return run.binding.copy.trackingLine(kind);
 }
 
-/**
- * One update's post, replay-safe like the result post: reserved (only while
- * tracking is active, unless `anyState`), confirmed after, and read back by
- * a later run when its delivery is unknown.
- */
 async function postUpdate<K, N, C, T extends ChannelTarget>(
   run: AnyRun<K, N, C, T>,
   update: ChannelUpdateRow,
@@ -2138,12 +1791,6 @@ async function postUpdate<K, N, C, T extends ChannelTarget>(
   return { kind: 'end', end: retry(`post_refused:${result.error}`) };
 }
 
-/**
- * An update reserved but not finished: a confirmed post is finished, and an
- * unconfirmed one is read back from the conversation, before anything else.
- * Null when nothing is left to do here (finished, or the read found nothing
- * and the reservation was cleared, so the update is processed again).
- */
 async function resolveUnfinishedPost<K, N, C, T extends ChannelTarget>(
   run: AnyRun<K, N, C, T>,
   update: ChannelUpdateRow,
@@ -2153,8 +1800,6 @@ async function resolveUnfinishedPost<K, N, C, T extends ChannelTarget>(
   if (reservedAt === null) return null;
   const slot = updateSlot(update);
   const expired = slot === 'update:expired';
-  // Confirmed but not finished (a crash between the two writes): the post
-  // landed and was counted, so only the finish is left.
   if (update.postedAt !== null) return finishLandedPost(run, update, expired);
   if (
     binding.now().getTime() <
@@ -2204,14 +1849,12 @@ async function resolveUnfinishedPost<K, N, C, T extends ChannelTarget>(
       'incomplete' in read ? 'readback_incomplete' : 'readback_unresolved',
     );
   }
-  // Not found: nothing landed, so the update is processed again.
   await run.write(
     run.trackingStore.clearUpdate(run.key, run.token, update.id, reservedAt),
   );
   return null;
 }
 
-/** An update whose post landed: finished, and tracking ended when it says. */
 async function finishLandedPost<K, N, C, T extends ChannelTarget>(
   run: AnyRun<K, N, C, T>,
   update: ChannelUpdateRow,
@@ -2241,7 +1884,6 @@ async function finishLandedPost<K, N, C, T extends ChannelTarget>(
   return null;
 }
 
-/** The status a stored update carried, by its kind. */
 function lastStatusKind(
   updates: readonly ChannelUpdateRow[],
   exceptId: bigint,
@@ -2256,18 +1898,12 @@ function lastStatusKind(
   return null;
 }
 
-/**
- * The tracked row's run: one bounded pass over its unprocessed updates,
- * under the same consent check as every other post.
- */
 async function runTracking<K, N, C, T extends ChannelTarget>(
   run: AnyRun<K, N, C, T>,
 ): Promise<WorkEnd> {
   const { binding, row } = run;
   const tracking = run.trackingStore;
 
-  // Re-resolve the sender: gates every post, edit, read-back and computer
-  // read. A changed link ends tracking with no edit.
   const resolved = await resolveSender(run);
   if ('end' in resolved) {
     const end = resolved.end;
@@ -2275,8 +1911,6 @@ async function runTracking<K, N, C, T extends ChannelTarget>(
   }
   const { target } = resolved;
 
-  // An update post reserved but not finished is resolved first: read back
-  // when unconfirmed, finished when confirmed.
   let updates = await tracking.loadUpdates(row.id);
   const unfinished = updates.find(
     (update) => update.reservedAt !== null && update.completedAt === null,
@@ -2287,7 +1921,6 @@ async function runTracking<K, N, C, T extends ChannelTarget>(
     updates = await tracking.loadUpdates(row.id);
   }
 
-  // The asker stopped it: the card says so, no post.
   if (row.trackingState === 'stopped') {
     return endTracking(
       run,
@@ -2297,7 +1930,6 @@ async function runTracking<K, N, C, T extends ChannelTarget>(
     );
   }
   if (row.trackingState !== 'active') {
-    // Ended but not completed (a crash between writes): finish quietly.
     return endTracking(
       run,
       row.trackingState ?? 'done',
@@ -2306,17 +1938,13 @@ async function runTracking<K, N, C, T extends ChannelTarget>(
     );
   }
 
-  // Past the limit: one unmentioned post, then the card, even with the
-  // computer off.
   if (run.pastDeadline) return expireTracking(run);
 
-  // An offline computer waits for its waker.
   if (!target.desktop.online) return park('open_host_offline');
   if (binding.now().getTime() >= run.startedAt + CHANNEL_REPLY_WAIT_WINDOW_MS) {
     return retry('no_time_to_wait');
   }
 
-  // Everything else reads the computer, in one session.
   const worked = await run.withSession(
     {
       userId: target.userId,
@@ -2336,7 +1964,6 @@ async function runTracking<K, N, C, T extends ChannelTarget>(
   return worked.result;
 }
 
-/** The 72-hour post, keyed `update:expired`, and the card's last line. */
 async function expireTracking<K, N, C, T extends ChannelTarget>(
   run: AnyRun<K, N, C, T>,
 ): Promise<WorkEnd> {
@@ -2382,7 +2009,6 @@ async function expireTracking<K, N, C, T extends ChannelTarget>(
   return endTracking(run, 'expired', 'tracking_expired', line(run, 'expired'));
 }
 
-/** The deferred card edit, then up to two updates oldest first. */
 async function trackUpdates<K, N, C, T extends ChannelTarget>(
   run: AnyRun<K, N, C, T>,
   session: ChannelOrchestratorSession,
@@ -2403,7 +2029,6 @@ async function trackUpdates<K, N, C, T extends ChannelTarget>(
   let watchers: TurnWatchers = ack.watchers;
   const boundary = await tracking.nextTrackedBoundary(row.chatId, row.sentAt);
 
-  /** Watcher-fired prompts after the card, cut at a newer tracked request. */
   const readCandidates = async (): Promise<readonly string[] | null> => {
     const following = await session.readFollowing({
       worktreeId,
@@ -2453,7 +2078,6 @@ async function trackUpdates<K, N, C, T extends ChannelTarget>(
       taken += 1;
     }
     if (claimed === null) {
-      // Messages another row holds: counted, so a mismatch can be traced.
       if (taken > 0) {
         binding.logger.info(run.event('tracking_candidates_taken'), {
           ...run.logIds(),
@@ -2468,7 +2092,6 @@ async function trackUpdates<K, N, C, T extends ChannelTarget>(
           line(run, 'superseded'),
         );
       }
-      // Unknown is never an end: only a definite "nothing pending".
       if (watchers !== undefined && !watchers.pending) {
         return endTracking(run, 'done', 'tracking_done', line(run, 'finished'));
       }
@@ -2489,7 +2112,6 @@ async function trackUpdates<K, N, C, T extends ChannelTarget>(
       result.state === 'failed' ||
       result.state === 'cancelled'
     ) {
-      // The freshest facts: this settled read.
       watchers = result.watchers;
     }
     binding.logger.info(run.event('tracking_turn_state'), {
@@ -2533,7 +2155,6 @@ async function trackUpdates<K, N, C, T extends ChannelTarget>(
         else {
           await editCardAndMark(run, line(run, 'approval'), null);
         }
-        // The turn's end pushes the next wake.
         return park('update_waiting_on_user');
       case 'timed_out':
         return retry('update_running');
@@ -2549,7 +2170,6 @@ async function trackUpdates<K, N, C, T extends ChannelTarget>(
         if (attempts < CHANNEL_TRACKING_UPDATE_ATTEMPTS_MAX) {
           return park('update_not_found');
         }
-        // One unreadable message never blocks later updates.
         await run.write(
           tracking.finishUpdate(
             run.key,
@@ -2575,12 +2195,6 @@ async function trackUpdates<K, N, C, T extends ChannelTarget>(
   }
 }
 
-/**
- * The deferred card edit: the newest update that carried a status, when
- * that status was never applied and the floor has passed. Its line isn't
- * stored, so it is re-read from the transcript; older unapplied statuses are
- * dropped.
- */
 async function applyDeferredCardEdit<K, N, C, T extends ChannelTarget>(
   run: AnyRun<K, N, C, T>,
   session: ChannelOrchestratorSession,
@@ -2596,7 +2210,6 @@ async function applyDeferredCardEdit<K, N, C, T extends ChannelTarget>(
     }
   }
   if (newest === null || newest.cardEditedAt !== null) return;
-  // A later card line (approval needed, over the cap) supersedes it.
   if (
     run.cardEditedAt !== null &&
     newest.completedAt !== null &&
@@ -2631,7 +2244,6 @@ function floorPassed<K, N, C, T extends ChannelTarget>(
   );
 }
 
-/** Whether one more post fits: progress posts stop one short of the cap. */
 function postFits<K, N, C, T extends ChannelTarget>(
   run: AnyRun<K, N, C, T>,
   endsTracking: boolean,
@@ -2642,7 +2254,6 @@ function postFits<K, N, C, T extends ChannelTarget>(
   );
 }
 
-/** Records an update processed; the first one clears the mark. */
 async function finishTrackedUpdate<K, N, C, T extends ChannelTarget>(
   run: AnyRun<K, N, C, T>,
   update: ChannelUpdateRow,
@@ -2672,7 +2283,6 @@ async function finishTrackedUpdate<K, N, C, T extends ChannelTarget>(
   });
 }
 
-/** A failed, cancelled or empty update turn. */
 async function processStoppedTurn<K, N, C, T extends ChannelTarget>(
   run: AnyRun<K, N, C, T>,
   update: ChannelUpdateRow,
@@ -2682,7 +2292,6 @@ async function processStoppedTurn<K, N, C, T extends ChannelTarget>(
     await finishTrackedUpdate(run, update, 'none', null, run.postCount, false);
     return null;
   }
-  // `kind` stays null until the finish: a confirmed post records `post`.
   let kind: ChannelUpdateKind = 'none';
   if (postFits(run, true)) {
     const posted = await postUpdate(
@@ -2706,7 +2315,6 @@ async function processStoppedTurn<K, N, C, T extends ChannelTarget>(
   return endTracking(run, 'done', 'tracking_done', line(run, 'finished'));
 }
 
-/** One completed update turn's answer. */
 async function processUpdate<K, N, C, T extends ChannelTarget>(
   run: AnyRun<K, N, C, T>,
   update: ChannelUpdateRow,
@@ -2718,7 +2326,6 @@ async function processUpdate<K, N, C, T extends ChannelTarget>(
   const { copy } = binding;
   const parsed = parseChannelUpdateAnswer(answer);
   const statusKind = parsed.status?.kind ?? null;
-  // Decided before the post: the cap and the mention depend on it.
   const ends = await decideEnds(statusKind === 'done');
   const rawLine = parsed.status?.line ?? '';
   const statusLine = rawLine === '' ? null : copy.statusLine(rawLine);
@@ -2737,10 +2344,6 @@ async function processUpdate<K, N, C, T extends ChannelTarget>(
       : null;
   }
 
-  // The status kind is recorded before any edit or post: the deferred edit
-  // and the next update's "previous status" read it, and crash recovery ends
-  // tracking on a `done` one (kept even with an empty line). `kind` stays
-  // null until the finish records what happened.
   await run.write(
     run.trackingStore.setUpdateKind(
       run.key,
@@ -2751,17 +2354,12 @@ async function processUpdate<K, N, C, T extends ChannelTarget>(
     ),
   );
 
-  // The status line edits the card. A progress status inside the floor is
-  // applied later by the deferred edit; blocked and done ignore the floor.
   let edit: CardEdit | 'deferred' | 'none' = 'none';
   if (statusLine !== null) {
     if (statusKind === 'progress' && !floorPassed(run)) edit = 'deferred';
     else edit = await editCardAndMark(run, statusLine, update.id);
   }
 
-  // The post: the body; for blocked or done with no body, the line, so the
-  // mention lands; the line joins the body when the card can't take it. A
-  // progress line alone never posts.
   const urgent = statusKind === 'blocked' || statusKind === 'done';
   const pieces: string[] = [];
   if (
@@ -2781,9 +2379,6 @@ async function processUpdate<K, N, C, T extends ChannelTarget>(
   let kind: ChannelUpdateKind = statusLine === null ? 'none' : 'status';
   if (pieces.length > 0) {
     if (postFits(run, ends)) {
-      // The change into blocked takes the attention prefix; done, and any
-      // post that ends tracking, take the reply prefix; progress posts and a
-      // repeated blocked take neither.
       let prefix = '';
       if (statusKind === 'blocked') {
         if (lastStatusKind(updates, update.id) !== 'blocked') {
@@ -2809,15 +2404,12 @@ async function processUpdate<K, N, C, T extends ChannelTarget>(
       }
       kind = 'post';
     } else if (statusLine === null) {
-      // Over the cap: the body is dropped, and the card points to the app.
       await editCardAndMark(run, line(run, 'over_cap'), null);
     }
   }
 
   await finishTrackedUpdate(run, update, kind, statusKind, run.postCount, ends);
   if (!ends) return null;
-  // After a `done` marker whose line landed, the model's own line stays; one
-  // whose edit failed this time gets that line once more, not the generic end.
   const doneLine = statusKind === 'done' ? statusLine : null;
   let endLine: string | null = line(run, 'finished');
   if (doneLine !== null && edit === 'edited') endLine = null;

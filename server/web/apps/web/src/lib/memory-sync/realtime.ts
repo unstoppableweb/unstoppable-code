@@ -5,13 +5,6 @@ import {
 import { loggerFor } from '@/lib/logger';
 import { publishRealtimeEvent } from '@/lib/realtime/publish';
 
-/*
- * The `memory.scope` nudge (CAN-5184, contract section 9.4): after a scope's
- * write commits, its account's devices are told to pull. The signal names the
- * scope and its feed position, never content. Publishing is best effort and
- * never fails the write that triggered it; devices also pull on a timer.
- */
-
 const logger = loggerFor('memory-sync-realtime');
 
 export interface MemoryScopeSignalInput {
@@ -49,7 +42,6 @@ export async function publishMemoryScopeSignal(
   }
 }
 
-/** Nudges every scope of the account, for a change that affects them all. */
 export async function publishMemoryScopeSignals(
   userId: number,
   scopes: readonly { readonly scopeId: string; readonly seq: bigint }[],

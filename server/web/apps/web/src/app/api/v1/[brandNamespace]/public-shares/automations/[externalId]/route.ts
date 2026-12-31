@@ -32,8 +32,6 @@ export const GET = v1Route(
     const expectedHashes = new URL(request.url).searchParams.getAll(
       'expectedAutomationContentHash',
     );
-    // Pinless resolution remains permanently lenient: released clients and
-    // existing public links predate automation content pins.
     if (
       expectedHashes.length > 1 ||
       (expectedHashes[0] !== undefined &&

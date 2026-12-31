@@ -37,7 +37,6 @@ export const GET = adminRoute(
           payloadKey: 'planId',
           payloadValue: plan.externalId,
         },
-        // Access is otherwise checked only at connect (CAN-9502).
         revalidate: createPlanStreamAccessRevalidator(
           planId,
           { userId: user.id, scope },

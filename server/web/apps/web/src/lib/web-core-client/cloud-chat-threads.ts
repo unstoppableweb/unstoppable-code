@@ -1,12 +1,3 @@
-// ---------------------------------------------------------------------------
-// Cloud chats read through the web core (CAN-6092).
-//
-// Each open cloud chat binds the shared `bindCloudChatThread` to the page's
-// chat store: its transcript and live reply come from the web core, while the
-// chat's status, queue, sends and side effects stay on the REST path until
-// the later CAN-6092 slices and CAN-6105/CAN-6106 move them.
-// ---------------------------------------------------------------------------
-
 import {
   bindCloudChatThread,
   CloudChatStopUnavailableError,
@@ -54,10 +45,6 @@ import { withCloudDelegationCard } from '@/lib/cloud/cloud-delegation-parts';
 import type { WebCoreConnection } from './web-core-connection';
 import { cloudExternalIdOf } from '@/lib/cloud-client/cloud-snapshot';
 
-/**
- * Hidden cloud chats kept streaming, so switching back needs no re-read.
- * Threads with a shown pane are pinned and never count against it.
- */
 export const WEB_CORE_CLOUD_CHAT_THREAD_LIMIT = 8;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -65,7 +52,6 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 const ROLES: ReadonlySet<unknown> = new Set(['user', 'assistant', 'system']);
 
-/** The persisted message shape the web core serves; anything else is dropped. */
 function isPersistedChatMessage(value: unknown): value is PersistedChatMessage {
   return (
     isRecord(value) &&
@@ -82,8 +68,6 @@ function isPersistedChatMessage(value: unknown): value is PersistedChatMessage {
 export const projectWebCoreCloudChatMessages: ProjectCloudChatMessages = (
   input,
 ) =>
-  // A Delegate Task call that started a delegation shows its managed card,
-  // as on the REST path (CAN-6303).
   projectWebCoreCloudChatRows(input).map((message) => {
     const parts = message.parts;
     if (parts === undefined) return message;
@@ -98,8 +82,6 @@ const projectWebCoreCloudChatRows: ProjectCloudChatMessages = ({
   messages,
   tasks,
 }) =>
-  // Subagent rows nest into their spawn call's card, as on desktop, and never
-  // show as main-agent replies (CAN-5976).
   projectAgentTaskTranscript({
     messages: messages.filter(isPersistedChatMessage),
     tasks,
@@ -114,19 +96,12 @@ const projectWebCoreCloudChatRows: ProjectCloudChatMessages = ({
             relatedMessages: persisted,
           },
           undefined,
-          // The page shows the whole transcript, as the REST path does.
           REMOTE_CONTROL_CHAT_UNBOUNDED_LIMITS,
         ),
       );
     },
   });
 
-/**
- * An older page of a chat no thread holds yet (CAN-6924), read as
- * `core.chat.transcript.page` the way a thread reads one: its messages under
- * `target.key`, and the position before them while older ones are left.
- * `'v1'`: a conversation v1 chat, which reads no history on the web.
- */
 export async function readWebCoreCloudChatHistory(
   connection: WebCoreConnection,
   target: CloudChatThreadTarget,
@@ -147,8 +122,6 @@ export async function readWebCoreCloudChatHistory(
   const page = CoreChatTranscriptPageResultSchema.safeParse(reply.value);
   if (!page.success) throw new Error('Invalid cloud chat history');
   return {
-    // The bound thread's projection, so a reply keeps its step ids and its
-    // artifact cards as the thread shows them.
     messages: projectCloudChatTranscript({
       chatKey: target.key,
       messages: page.data.messages,
@@ -162,20 +135,9 @@ export async function readWebCoreCloudChatHistory(
   };
 }
 
-/**
- * The shared chat panel's first older-page cursor: the page snapshot already
- * shows the newest rows. REST reads it as an offset; the web core, which
- * pages by position, reads it as "older than the newest page".
- */
 export const CLOUD_CHAT_HISTORY_FIRST_CURSOR = '50';
 const CORE_CURSOR = 'core:';
 
-/**
- * An older page of an unbound chat (CAN-6924). A `core:` cursor stays on the
- * web core, failing while it can't serve the chat so the pane keeps its
- * cursor; the panel's first cursor or none picks the web core when it serves
- * the chat; any other cursor is REST's. `undefined`: read it over REST.
- */
 export async function readUnboundCloudChatHistory(
   connection: WebCoreConnection | null,
   target: CloudChatThreadTarget | null,
@@ -203,7 +165,6 @@ export async function readUnboundCloudChatHistory(
   let page = await readWebCoreCloudChatHistory(connection, target, before);
   if (page === 'v1') return 'v1';
   const messages = page.messages;
-  // The panel shows the newest rows already: its first click reads past them.
   if (cursor === CLOUD_CHAT_HISTORY_FIRST_CURSOR && page.before !== null) {
     page = await readWebCoreCloudChatHistory(connection, target, page.before);
     if (page === 'v1') return 'v1';
@@ -222,12 +183,10 @@ interface ChatStoreHandle {
   getState(): ChatStoreState;
 }
 
-/** Bound threads, least recently opened first. */
 const threads = new Map<
   string,
   { readonly thread: CloudChatThread; readonly store: ChatStoreHandle }
 >();
-/** The connection and generation the bound threads read through. */
 let boundTo: {
   readonly connection: WebCoreConnection;
   readonly generation: number;
@@ -238,13 +197,11 @@ let version = 0;
 const listeners = new Set<() => void>();
 function changed(): void {
   version += 1;
-  // Threads bind while a pane renders: tell the other panes afterwards.
   queueMicrotask(() => {
     for (const listener of [...listeners]) listener();
   });
 }
 
-/** Re-renders a pane when a thread binds, is evicted or closes. */
 export function subscribeWebCoreCloudChatThreads(
   listener: () => void,
 ): () => void {
@@ -258,10 +215,6 @@ export function webCoreCloudChatThreadsVersion(): number {
   return version;
 }
 
-/**
- * Ends every thread: the connection changed, reconnected or went offline. A
- * reset, so a running turn stays marked until the next thread reads it.
- */
 export function closeAllWebCoreCloudChatThreads(): void {
   const open = [...threads.values()];
   threads.clear();
@@ -271,11 +224,6 @@ export function closeAllWebCoreCloudChatThreads(): void {
   if (open.length > 0) changed();
 }
 
-/**
- * Closes the threads of shared chats whose recipient scope went (CAN-6924):
- * the share left the listing, or a reconnect reached a server below
- * revision 6. Closing hands the transcript back before REST hydrates it.
- */
 export function releaseUnscopedWebCoreCloudChatThreads(
   scoped: (chatKey: string) => boolean,
 ): void {
@@ -289,14 +237,8 @@ export function releaseUnscopedWebCoreCloudChatThreads(
   if (released) changed();
 }
 
-/** Recipients' chats a binding revoked over each connection (CAN-6924). */
 const revokedRecipients = new WeakMap<WebCoreConnection, Set<string>>();
 
-/**
- * Closes a recipient's thread whose share their binding revoked (CAN-6924),
- * and opens none for that chat over `connection` again, reconnects included:
- * the stale listing row still scopes it until the page reloads its listing.
- */
 export function revokeWebCoreCloudChatThread(
   connection: WebCoreConnection,
   chatKey: string,
@@ -310,12 +252,6 @@ export function revokeWebCoreCloudChatThread(
   changed();
 }
 
-/**
- * Binds `chatKey`'s thread afresh over the connection it is on (CAN-6924): a
- * recipient's thread refused as not found reads nothing more, so a share the
- * recheck confirms needs a new one. Only while `refused` is still the chat's
- * thread: one a reconnect replaced stays as it is. Returns the new thread.
- */
 export function rebindWebCoreCloudChatThread(
   chatKey: string,
   refused: object,
@@ -332,14 +268,12 @@ export function rebindWebCoreCloudChatThread(
   );
 }
 
-/** `chatKey`'s bound thread, or null (CAN-6924). */
 export function currentWebCoreCloudChatThread(
   chatKey: string,
 ): CloudChatThread | null {
   return threads.get(chatKey)?.thread ?? null;
 }
 
-/** `target`'s bound thread, without binding one: a hidden pane's view. */
 export function peekWebCoreCloudChatThread(
   target: CloudChatThreadTarget,
   chatStore: ChatStoreHandle,
@@ -353,10 +287,6 @@ export function peekWebCoreCloudChatThread(
     : null;
 }
 
-/**
- * The model Auto picked for a send, for the turn timer of the chat's thread
- * (by the chat's external id) to name, as REST's binding does (CAN-6092).
- */
 export function noteWebCoreCloudChatAutoRouting(
   chatId: string,
   promptMessageId: string,
@@ -367,14 +297,6 @@ export function noteWebCoreCloudChatAutoRouting(
       thread.noteAutoRouting(promptMessageId, routing);
 }
 
-/**
- * The thread for `target` over `connection`'s `generation`, bound once and
- * kept in a small LRU; null unless the connection is online (and, for a
- * recipient, serves chat-scoped events). A new generation
- * rebinds every thread, and `reread` (the store evicted the transcript)
- * rebinds this one, so each re-reads its authoritative transcript. Threads
- * close as soon as the connection leaves online or reconnects.
- */
 export function retainWebCoreCloudChatThread(
   connection: WebCoreConnection,
   generation: number,
@@ -409,8 +331,6 @@ export function retainWebCoreCloudChatThread(
   const previous = threads.get(target.key);
   previous?.thread.close();
   threads.delete(target.key);
-  // A recipient's reads name their chat, which an older server refuses: none
-  // opens there, and the page moves its binding to REST (CAN-6924).
   if (
     target.recipient === true &&
     ((connection.schemaRevision?.('core.chat.events') ?? 1) <
@@ -437,13 +357,6 @@ export function retainWebCoreCloudChatThread(
   return thread;
 }
 
-/**
- * Stop through `chatKey`'s thread (CAN-6092): it cancels the turn the web
- * core reports running, read now, at the click. Null without a thread. A
- * refusal (that turn no longer runs) is `stale`, which asks the user to try
- * again; `fallback` when the thread knows no running turn, so the binding's
- * interrupt or REST stops it instead.
- */
 export function stopWebCoreCloudChatThread(
   chatKey: string,
 ): Promise<'stopped' | 'stale' | 'failed' | 'fallback'> | null {
@@ -462,11 +375,6 @@ export function stopWebCoreCloudChatThread(
   );
 }
 
-/**
- * Calls `on` with what `read` takes from `chatKey`'s thread, now and as
- * `subscribe` reports it changing, following the thread across rebinds.
- * `gone` reports a thread that closed with none bound after it.
- */
 function followThread(
   chatKey: string,
   subscribe: (thread: CloudChatThread, listener: () => void) => () => void,
@@ -497,11 +405,6 @@ function followThread(
   };
 }
 
-/**
- * Calls `onIds` with the message ids `chatKey`'s thread holds, now and as
- * they change, following the thread across rebinds (CAN-6509). Never called
- * while no thread is bound, so flag off it never fires.
- */
 export function observeWebCoreCloudChatMessageIds(
   chatKey: string,
   onIds: (messageIds: ReadonlySet<string>) => void,
@@ -513,7 +416,6 @@ export function observeWebCoreCloudChatMessageIds(
   );
 }
 
-/** A served entry read for display; null when it lacks a row's facts. */
 function queuedEntryOf(entry: CoreChatQueueEntry): WebCoreQueuedEntry | null {
   const {
     clientRequestId,
@@ -564,7 +466,6 @@ function queuedEntryOf(entry: CoreChatQueueEntry): WebCoreQueuedEntry | null {
   };
 }
 
-/** The thread's queue for the binding's view; null unless every entry reads. */
 function webCoreQueueOf(queue: CloudChatQueue | null): WebCoreQueue | null {
   if (queue === null) return null;
   const entries: WebCoreQueuedEntry[] = [];
@@ -580,12 +481,6 @@ function webCoreQueueOf(queue: CloudChatQueue | null): WebCoreQueue | null {
   };
 }
 
-/**
- * Calls `onQueue` with `chatKey`'s thread's queue, now and as it changes,
- * following the thread across rebinds, and with null once no thread holds
- * it (CAN-6509). Never called while no thread is bound, so flag off it never
- * fires.
- */
 export function observeWebCoreCloudChatQueue(
   chatKey: string,
   onQueue: (queue: WebCoreQueue | null) => void,
@@ -598,14 +493,8 @@ export function observeWebCoreCloudChatQueue(
   );
 }
 
-/** Chats whose v2 binding reads its conversation from the thread (CAN-6863). */
 const conversationReaders = new Map<string, number>();
 
-/**
- * While held, `chatKey`'s thread snapshot reads ask for its v2 conversation,
- * so its binding reads it there rather than over REST (CAN-6863). Returns the
- * release.
- */
 export function holdWebCoreCloudChatConversation(chatKey: string): () => void {
   conversationReaders.set(chatKey, (conversationReaders.get(chatKey) ?? 0) + 1);
   let held = true;
@@ -618,17 +507,12 @@ export function holdWebCoreCloudChatConversation(chatKey: string): () => void {
   };
 }
 
-/** The conversation `chatKey`'s thread last read, while fresh; null without one. */
 export function latestWebCoreCloudChatConversation(
   chatKey: string,
 ): CloudChatConversation | null {
   return threads.get(chatKey)?.thread.getConversation() ?? null;
 }
 
-/**
- * Reads `chatKey`'s snapshot through its thread and resolves with the
- * conversation; null without a thread, or when the read gave none.
- */
 export function rereadWebCoreCloudChatConversation(
   chatKey: string,
 ): Promise<CloudChatConversation | null> {
@@ -637,18 +521,6 @@ export function rereadWebCoreCloudChatConversation(
   );
 }
 
-/**
- * A page of `chatKey`'s v2 conversation over the web core (CAN-6924): the
- * snapshot without a cursor, an older history page with one, each the body
- * REST answers. `tooLarge` when one message is over the page's ceiling; null
- * without a thread, on a connection that serves no paging, or when the read
- * fails, and the binding reads it again later.
- */
-/**
- * The page's chat scopes over its connection (CAN-6924), set as the page's
- * web core chats change: a chat a page load opens reads its conversation by
- * its own scope before its thread binds.
- */
 let pageScopes: {
   readonly connection: WebCoreConnection;
   readonly scopeFor: (
@@ -656,7 +528,6 @@ let pageScopes: {
   ) => Pick<CloudChatThreadTarget, 'workspaceId' | 'worktreeId'> | null;
 } | null = null;
 
-/** Sets the page's chat scopes, or clears them (null). */
 export function setWebCoreCloudChatScopes(next: typeof pageScopes): void {
   pageScopes = next;
 }
@@ -704,16 +575,11 @@ export async function readWebCoreCloudChatConversationPage(
     : null;
 }
 
-/** Reads the queue of the chat's thread (by its external id) again. */
 export function refreshWebCoreCloudChatQueue(chatId: string): void {
   for (const { thread } of threads.values())
     if (thread.target.chatId === chatId) thread.refreshQueue();
 }
 
-/**
- * Subscribes to an event of `chatKey`'s thread, following the thread across
- * rebinds; never called while no thread is bound, so flag off it never fires.
- */
 function followThreadEvents(
   chatKey: string,
   subscribe: (thread: CloudChatThread) => () => void,
@@ -735,7 +601,6 @@ function followThreadEvents(
   };
 }
 
-/** Calls `onTurn` with each turn `chatKey`'s thread sees stop running (CAN-6509). */
 export function observeWebCoreCloudChatTurnSettled(
   chatKey: string,
   onTurn: (turn: CloudChatSettledTurn) => void,
@@ -745,7 +610,6 @@ export function observeWebCoreCloudChatTurnSettled(
   );
 }
 
-/** Calls `onChange` each time `chatKey`'s running turn changes its files (CAN-6924). */
 export function observeWebCoreCloudChatFilesChanged(
   chatKey: string,
   onChange: () => void,
@@ -755,7 +619,6 @@ export function observeWebCoreCloudChatFilesChanged(
   );
 }
 
-/** Calls `onMeter` with each live answer's meter on `chatKey`'s thread (CAN-6509). */
 export function observeWebCoreCloudChatMeters(
   chatKey: string,
   onMeter: (meter: CloudChatMeter) => void,
@@ -765,7 +628,6 @@ export function observeWebCoreCloudChatMeters(
   );
 }
 
-/** Calls `onRead` with each newest-page read of `chatKey`'s thread (CAN-6509). */
 export function observeWebCoreCloudChatCompactionReads(
   chatKey: string,
   onRead: (read: CloudChatCompactionRead) => void,
@@ -775,12 +637,6 @@ export function observeWebCoreCloudChatCompactionReads(
   );
 }
 
-/**
- * Calls `onRunning` with whether `chatKey`'s thread runs a turn, now and as it
- * changes, and false once no thread holds it, so the rail marks the chat
- * without REST frames (CAN-6509). Never called while no thread is bound, so
- * flag off it never fires.
- */
 export function observeWebCoreCloudChatRunning(
   chatKey: string,
   onRunning: (running: boolean) => void,
@@ -799,12 +655,6 @@ export function observeWebCoreCloudChatRunning(
   );
 }
 
-/**
- * Calls `onChange` as the set of `chatKey`'s thread's unanswered questions
- * changes, so the question cards read again without REST's interaction
- * frames (CAN-6509). A thread that opens with none, or rereads the same, is
- * no change.
- */
 export function observeWebCoreCloudChatQuestions(
   chatKey: string,
   onChange: () => void,
@@ -826,17 +676,10 @@ export function observeWebCoreCloudChatQuestions(
   );
 }
 
-/**
- * Calls `onSession` with the Core session and runtime `chatKey`'s thread
- * read, now and as they change, and null once no thread holds it, so the
- * host binds the chat's sends without REST discovery (CAN-6509). Never
- * called while no thread is bound, so flag off it never fires.
- */
 export function observeWebCoreCloudChatSession(
   chatKey: string,
   onSession: (session: CloudChatSession | null) => void,
 ): () => void {
-  // Unset, so a first read naming none, or an early close, still reports.
   let reported: CloudChatSession | null | undefined;
   const report = (session: CloudChatSession | null): void => {
     if (session === reported) return;
@@ -846,7 +689,6 @@ export function observeWebCoreCloudChatSession(
   return followThread(
     chatKey,
     (thread, listener) => thread.subscribeSession(listener),
-    // Not read yet: nothing to report until the thread's first read answers.
     (thread) => {
       const session = thread.getSession();
       if (session !== undefined) report(session);
@@ -855,10 +697,6 @@ export function observeWebCoreCloudChatSession(
   );
 }
 
-/**
- * Calls `onNotFound` with the thread's scope, and the thread, when
- * `chatKey`'s thread is refused as not found.
- */
 export function observeWebCoreCloudChatNotFound(
   chatKey: string,
   onNotFound: (scope: string, thread: CloudChatThread) => void,
@@ -873,12 +711,6 @@ export function observeWebCoreCloudChatNotFound(
   );
 }
 
-/**
- * Calls `onChange` at most once per batch of the chat's thread: with no work
- * when its agent tasks changed or its agent work must be read again, else
- * with the agent work it carries, which the host reads only when it does not
- * show it (CAN-6746). Never on attach.
- */
 export function observeWebCoreCloudChatAgentTasks(
   chatKey: string,
   onChange: (work?: CloudChatAgentWork) => void,
@@ -891,10 +723,8 @@ export function observeWebCoreCloudChatAgentTasks(
   );
 }
 
-/** The approval stream's first reopen delay; it doubles up to the max. */
 const APPROVAL_REOPEN_MS = 1_000;
 const APPROVAL_REOPEN_MAX_MS = 30_000;
-/** Refusals that no reopen will change. */
 const APPROVAL_REFUSALS: ReadonlySet<string> = new Set([
   'unauthenticated',
   'permission_denied',
@@ -902,14 +732,6 @@ const APPROVAL_REFUSALS: ReadonlySet<string> = new Set([
   'capability_unavailable',
 ]);
 
-/**
- * Calls `onChange` when the approval requests of `chatKey`'s chat may have
- * changed, while a thread holds it (CAN-6509): once its
- * `core.approval.request.events` stream opens (for what came before) and at
- * each request or settlement after. It follows the thread across rebinds and
- * resumes a dropped stream from its cursor. Never called while no thread is
- * bound, so flag off it never fires.
- */
 export function observeWebCoreCloudChatApprovals(
   chatKey: string,
   onChange: () => void,
@@ -935,7 +757,6 @@ export function observeWebCoreCloudChatApprovals(
   };
 }
 
-/** Follows one chat's approval events until stopped; returns the stop. */
 function followApprovals(
   invoker: CoreCoworkInvoker,
   chatId: string,
@@ -956,7 +777,6 @@ function followApprovals(
     const kind = kindOf(error);
     return typeof kind === 'string' && APPROVAL_REFUSALS.has(kind);
   };
-  // A cursor from another epoch, or one Core reset: re-list and follow from now.
   const forgetStaleCursor = (error: unknown): void => {
     if (kindOf(error) === 'failed_precondition') cursor = null;
   };
@@ -985,7 +805,6 @@ function followApprovals(
       return;
     }
     stream = opened;
-    // A request or settlement may have gone by before the open.
     onChange();
     let again = true;
     try {
@@ -1007,7 +826,6 @@ function followApprovals(
         }
       }
     } catch {
-      // Reopened below.
     } finally {
       void opened.close();
       if (stream === opened) stream = null;
@@ -1022,18 +840,10 @@ function followApprovals(
   };
 }
 
-/** Shown panes' chats, by pane count: their threads are never evicted. */
 const pins = new Map<string, number>();
-/** Chats whose binding waits for their thread, with no REST (CAN-7248): never evicted. */
 const kept = new Set<string>();
 const evictable = (key: string): boolean => !pins.has(key) && !kept.has(key);
 
-/**
- * Closes the oldest hidden threads over the limit. As a reset: a turn the
- * thread saw run stays marked interrupted, so a hidden pane whose Explorer
- * shows again still counts it as running and rebinds it, and the next thread
- * settles it (CAN-10298).
- */
 function evictHidden(): boolean {
   let hidden = [...threads.keys()].filter(evictable).length;
   let evicted = false;
@@ -1048,11 +858,9 @@ function evictHidden(): boolean {
   return evicted;
 }
 
-/** Keeps `chatKey`'s thread while a pane shows it; returns the release. */
 export function pinWebCoreCloudChatThread(chatKey: string): () => void {
   const pinned = pins.has(chatKey);
   pins.set(chatKey, (pins.get(chatKey) ?? 0) + 1);
-  // The shown set decides which chats keep a REST binding (CAN-6092).
   if (!pinned) {
     shown = new Set(pins.keys());
     changed();
@@ -1066,11 +874,6 @@ export function pinWebCoreCloudChatThread(chatKey: string): () => void {
   };
 }
 
-/**
- * Marks `chatKey` as a chat whose binding waits for its web core thread, with
- * no REST stream (CAN-7248), even with no pane showing it (a send in flight,
- * the route chat): its thread is kept past the LRU. Returns the release.
- */
 export function keepWebCoreCloudChatThread(chatKey: string): () => void {
   kept.add(chatKey);
   return () => {
@@ -1081,7 +884,6 @@ export function keepWebCoreCloudChatThread(chatKey: string): () => void {
 
 let shown: ReadonlySet<string> = new Set();
 
-/** The chats a pane shows; a new set on each change (`useSyncExternalStore`). */
 export function shownWebCoreCloudChats(): ReadonlySet<string> {
   return shown;
 }

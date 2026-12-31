@@ -14,10 +14,6 @@ interface Context {
   params: Promise<{ remoteId: string }>;
 }
 
-/**
- * Removes a computer from hosted agents (CAN-5985). Answers `pending` until
- * the computer confirms it forgot the root.
- */
 export const POST = externalAgentsNoStoreRoute(
   v1Route(
     'external-agents/computers/[remoteId]/remove',

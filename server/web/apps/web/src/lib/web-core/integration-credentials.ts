@@ -1,5 +1,12 @@
 import 'server-only';
-import { CORE_INTEGRATION_CREDENTIAL_INSTRUCTIONS as D } from '@canopy/protocol/canopy-core';
+import {
+  CORE_INTEGRATION_CREDENTIAL_INSTRUCTIONS as D,
+  CORE_INTEGRATION_ISSUE_TRACKER_CREDENTIAL_SAVE_INSTRUCTIONS,
+  JIRA_ISSUE_TRACKER_PROVIDER_ID,
+  decodeJiraConnections,
+  isJiraCredentialShape,
+  issueTrackerCredentialWriteOf,
+} from '@canopy/protocol/canopy-core';
 import { keyedHashHex } from '@/lib/crypto/envelope-encryption';
 import { cloudPipelineRunsEnabled } from '@/lib/web-core/cloud-pipeline-flag';
 import {
@@ -22,23 +29,17 @@ function unavailable(): never {
   );
 }
 
-function storageUnavailable(cause: unknown): never {
-  throw refuse(
-    'unavailable',
-    "Your Linear key can't be saved right now. Try again.",
-    {
-      code: 'core.integration.credential.storageUnavailable',
-      retry: { kind: 'same_idempotency_key', delayMs: 1000 },
-      cause,
-    },
-  );
+function storageUnavailable(
+  cause: unknown,
+  message = "Your Linear key can't be saved right now. Try again.",
+): never {
+  throw refuse('unavailable', message, {
+    code: 'core.integration.credential.storageUnavailable',
+    retry: { kind: 'same_idempotency_key', delayMs: 1000 },
+    cause,
+  });
 }
 
-/**
- * The Linear API key for cloud runs (CAN-6215) is the only credential this
- * core stores, and only while cloud pipeline runs are on for the caller:
- * GitHub tokens stay local, and nothing changes while the flag is off.
- */
 async function servesCredential(
   session: WebCoreSession,
   credentialKind: string,
@@ -49,22 +50,19 @@ async function servesCredential(
   );
 }
 
-/** Injectable for tests. */
 export const CLOUD_INTEGRATION_CREDENTIAL_DEPS: {
   store: CloudIntegrationCredentialStore;
 } = { store: PRISMA_CLOUD_INTEGRATION_CREDENTIAL_STORE };
 
 const SET = D['core.integration.credential.set'];
 
+const SAVE =
+  CORE_INTEGRATION_ISSUE_TRACKER_CREDENTIAL_SAVE_INSTRUCTIONS[
+    'core.integration.issueTracker.credential.save'
+  ];
+
 const MASTER_KEY_ENV = /^SECRET_ENCRYPTION_KEY_V(\d+)$/;
 
-/**
- * The master key version a set receipt's MAC uses: the oldest configured
- * one. Rotating adds a newer version and leaves the oldest in place until
- * its data is re-encrypted, long after a receipt's 24 hours, so a retry
- * across a rotation digests the same MAC and replays instead of being
- * refused as a reused key.
- */
 export function receiptKeyVersion(
   env: Record<string, string | undefined> = process.env,
 ): string {
@@ -78,32 +76,51 @@ export function receiptKeyVersion(
   return `v${String(Math.min(...versions))}`;
 }
 
+function receiptHashOf(secret: string): string {
+  return keyedHashHex(
+    secret,
+    'cloud-integration-credential.receipt',
+    process.env,
+    receiptKeyVersion(),
+  );
+}
+
+function holdsUsableJiraConnections(secret: string): boolean {
+  const connections = decodeJiraConnections(secret);
+  return (
+    connections !== null &&
+    connections.every((connection) => {
+      const shape = isJiraCredentialShape(connection);
+      return shape.email && shape.token;
+    })
+  );
+}
+
+async function acceptsJiraConnections(
+  session: WebCoreSession,
+): Promise<boolean> {
+  if (!(await cloudPipelineRunsEnabled(session))) return false;
+  const { isIssueTrackerChoiceEnabledForBrowserUser } =
+    await import('@/lib/feature-flags/issue-tracker-choice');
+  return isIssueTrackerChoiceEnabledForBrowserUser(session.user);
+}
+
 export const WEB_CORE_INTEGRATION_CREDENTIAL_OPERATIONS = {
   'core.integration.credential.set': defineWebCoreOperation(
     'core.integration.credential.set',
     { ...SET, params: SET.params.extend(WEB_CORE_KEYED_META) },
     async ({ session, params }) => {
-      // Create-if-absent is the daemon's GitHub PAT seed; this store only replaces.
       if (
         params.ifAbsent ||
         !(await servesCredential(session, params.credentialKind))
       )
         unavailable();
-      // The receipt digests a keyed MAC of the key, never the key or a plain
-      // hash of it (CAN-4411).
       let receiptSecret: string;
       try {
-        receiptSecret = keyedHashHex(
-          params.secret,
-          'cloud-integration-credential.receipt',
-          process.env,
-          receiptKeyVersion(),
-        );
+        receiptSecret = receiptHashOf(params.secret);
       } catch (error) {
         storageUnavailable(error);
       }
-      // The write commits with its receipt, so a same-key retry never writes
-      // again over a later clear or replace.
       return withTransactionalIdempotency(
         session,
         { name: 'core.integration.credential.set', result: SET.result },
@@ -152,5 +169,62 @@ export const WEB_CORE_INTEGRATION_CREDENTIAL_OPERATIONS = {
       return { credentialKind: params.credentialKind, configured: false };
     },
     cloudPipelineRunsEnabled,
+  ),
+  'core.integration.issueTracker.credential.save': defineWebCoreOperation(
+    'core.integration.issueTracker.credential.save',
+    { ...SAVE, params: SAVE.params.extend(WEB_CORE_KEYED_META) },
+    async ({ session, params }) => {
+      if (params.providerId !== JIRA_ISSUE_TRACKER_PROVIDER_ID) unavailable();
+      const write = issueTrackerCredentialWriteOf(params.secret);
+      const failed = (cause: unknown): never =>
+        storageUnavailable(
+          cause,
+          write.kind === 'clear'
+            ? "Your Jira connections can't be removed right now. Try again."
+            : "Your Jira connections can't be saved right now. Try again.",
+        );
+      let receiptSecret: string | null = null;
+      if (write.kind === 'set') {
+        if (!(await acceptsJiraConnections(session))) unavailable();
+        if (!holdsUsableJiraConnections(write.secret))
+          throw refuse(
+            'invalid_argument',
+            "These Jira connections can't be read.",
+          );
+        try {
+          receiptSecret = receiptHashOf(write.secret);
+        } catch (error) {
+          failed(error);
+        }
+      }
+      return withTransactionalIdempotency(
+        session,
+        {
+          name: 'core.integration.issueTracker.credential.save',
+          result: SAVE.result,
+        },
+        params._meta.idempotencyKey,
+        { providerId: params.providerId, secret: receiptSecret },
+        async (tx) => {
+          const { store } = CLOUD_INTEGRATION_CREDENTIAL_DEPS;
+          const { externalId } = session.user;
+          try {
+            if (write.kind === 'clear')
+              await store.clear(externalId, 'jira.apiToken', tx);
+            else
+              await saveCloudIntegrationCredential(
+                store,
+                externalId,
+                'jira.apiToken',
+                write.secret,
+                tx,
+              );
+          } catch (error) {
+            failed(error);
+          }
+          return { configured: write.kind === 'set' };
+        },
+      );
+    },
   ),
 };

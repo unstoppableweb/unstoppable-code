@@ -1,36 +1,9 @@
-// ---------------------------------------------------------------------------
-// The Discord gateway connection (CAN-9007): one WebSocket session to
-// Discord, held by one worker at a time, that survives restarts.
-//
-// Nothing lost, nothing doubled:
-// - Events are handled one at a time, in order. The sequence the worker
-//   resumes from only moves past an event once its handler finished
-//   (recorded the message, or decided to drop it). A handler that fails
-//   closes the connection without moving it, so Discord replays that event.
-// - Every handled sequence is kept in the session row (the ones that matter
-//   at once, the rest within seconds), and the connection is never closed
-//   with 1000 or 1001, which would end the session. A restarted worker takes
-//   the lease and resumes: Discord replays everything after that sequence.
-// - Replays are safe: the channel core records each message once per
-//   message id, so a replayed message is a duplicate that starts nothing.
-// - A session Discord won't resume (it was gone too long) starts fresh; the
-//   READY that follows lists the servers the bot is in, and the handler
-//   reconciles them, so a server it was removed from meanwhile is closed.
-//   Messages sent while no session existed at all are not replayed by
-//   Discord; that window is the outage, and is logged.
-// - A lease in the session row keeps one connection per application: a
-//   worker that loses it stops and leaves the session to the new holder.
-//
-// The bot token is used only to identify and resume; it is never logged.
-// ---------------------------------------------------------------------------
-
 import type {
   DiscordGatewayLease,
   DiscordGatewaySessionStore,
   DiscordGatewayState,
 } from './session-store';
 
-/** Discord's gateway opcodes. */
 const OP = {
   dispatch: 0,
   heartbeat: 1,
@@ -42,32 +15,19 @@ const OP = {
   heartbeatAck: 11,
 } as const;
 
-/** Close codes Discord answers for a mistake no reconnect fixes. */
 const FATAL_CLOSE_CODES: ReadonlySet<number> = new Set([
   4004, 4010, 4011, 4012, 4013, 4014,
 ]);
-/** Close codes after which the session can't be resumed. */
 const FRESH_SESSION_CLOSE_CODES: ReadonlySet<number> = new Set([4007, 4009]);
 
-/**
- * The code this worker closes with. Anything but 1000 and 1001 keeps the
- * session resumable, which a restart relies on.
- */
 export const DISCORD_RESUMABLE_CLOSE_CODE = 4900;
 
 export const DISCORD_GATEWAY_LEASE_MS = 45_000;
 export const DISCORD_GATEWAY_LEASE_RENEW_MS = 15_000;
-/** Unimportant sequences are saved at most this often. */
 export const DISCORD_GATEWAY_SEQUENCE_SAVE_MS = 5_000;
 const RECONNECT_BACKOFF_MAX_MS = 60_000;
-/**
- * How many times one event is retried before it is skipped. A handler that
- * fails the same way every time would otherwise replay that event forever
- * and block every event behind it.
- */
 export const DISCORD_GATEWAY_EVENT_RETRIES_MAX = 5;
 
-/** Whether a resume URL is Discord's own gateway, over TLS. */
 export function isDiscordGatewayUrl(value: string): boolean {
   try {
     const url = new URL(value);
@@ -101,19 +61,12 @@ export type DiscordGatewayConnect = (
   handlers: DiscordGatewaySocketHandlers,
 ) => DiscordGatewaySocket;
 
-/** One dispatched event. */
 export interface DiscordGatewayEvent {
   readonly name: string;
   readonly data: unknown;
-  /** The bot's user id, from READY. */
   readonly botUserId: string;
 }
 
-/**
- * Handles one event. `done` lets the sequence move past it; `retry` closes
- * the connection so Discord replays it. `important` saves the sequence at
- * once rather than within seconds.
- */
 export type DiscordGatewayHandler = (event: DiscordGatewayEvent) => Promise<{
   readonly outcome: 'done' | 'retry';
   readonly important: boolean;
@@ -128,16 +81,10 @@ export interface DiscordGatewayLogger {
 export interface DiscordGatewayOptions {
   readonly token: string;
   readonly intents: number;
-  /**
-   * The bot's user id, known before connecting: a resumed session gets
-   * RESUMED, never READY, so it can't learn the id from the gateway.
-   */
   readonly botUserId: string;
-  /** Discord's gateway URL for a new session (`GET /gateway/bot`). */
   readonly gatewayUrl: () => Promise<string>;
   readonly connect: DiscordGatewayConnect;
   readonly store: DiscordGatewaySessionStore;
-  /** This worker's lease holder id. */
   readonly holder: string;
   readonly handle: DiscordGatewayHandler;
   readonly logger: DiscordGatewayLogger;
@@ -157,21 +104,17 @@ function withVersion(url: string): string {
   return `${base}/?v=10&encoding=json`;
 }
 
-/** One application's gateway connection. */
 export class DiscordGatewayClient {
   private readonly options: DiscordGatewayOptions;
   private readonly random: () => number;
   private stopped = false;
   private leased = false;
   private state: DiscordGatewayState | null = null;
-  /** The last sequence a handler finished; what a resume sends. */
   private handledSeq: number | null = null;
-  /** The last sequence received; what a heartbeat sends. */
   private receivedSeq: number | null = null;
   private savedSeq: number | null = null;
   private botUserId: string;
   private socket: DiscordGatewaySocket | null = null;
-  /** Bumped per connection, so a closed one's queue never runs on. */
   private generation = 0;
   private queue: Promise<void> = Promise.resolve();
   private heartbeatTimer: Timer | null = null;
@@ -181,9 +124,7 @@ export class DiscordGatewayClient {
   private reconnectTimer: Timer | null = null;
   private failures = 0;
   private fatal = false;
-  /** When the lease was last taken or renewed, epoch milliseconds. */
   private leaseRenewedAt = 0;
-  /** The sequence being retried and how often, for the retry cap. */
   private retrySeq: number | null = null;
   private retryCount = 0;
 
@@ -193,17 +134,14 @@ export class DiscordGatewayClient {
     this.random = options.random ?? Math.random;
   }
 
-  /** Whether a fatal close (a bad token or intents) stopped the client. */
   get isFatal(): boolean {
     return this.fatal;
   }
 
-  /** The last sequence handled; tests and shutdown read it. */
   get handledSequence(): number | null {
     return this.handledSeq;
   }
 
-  /** Takes the lease (retrying until it is free), then connects. */
   async start(): Promise<void> {
     while (!this.stopped && !this.leased) {
       let lease: DiscordGatewayLease;
@@ -238,10 +176,6 @@ export class DiscordGatewayClient {
     await this.connect();
   }
 
-  /**
-   * Stops: waits for the event being handled, saves the handled sequence,
-   * closes without ending the session, and releases the lease.
-   */
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
@@ -249,8 +183,6 @@ export class DiscordGatewayClient {
     this.clearTimer('leaseTimer');
     this.clearTimer('saveTimer');
     this.clearTimer('reconnectTimer');
-    // The event being handled finishes and moves the sequence; the ones
-    // queued behind it don't start, and the resume replays them.
     await this.queue.catch(() => undefined);
     this.generation += 1;
     this.socket?.close(DISCORD_RESUMABLE_CLOSE_CODE);
@@ -295,8 +227,6 @@ export class DiscordGatewayClient {
       );
       if (renewed) this.leaseRenewedAt = Date.now();
     } catch {
-      // A failed renewal is retried while the lease still holds; once it
-      // would have expired, another worker may hold it, so this one stops.
       renewed = Date.now() - this.leaseRenewedAt < DISCORD_GATEWAY_LEASE_MS;
     }
     if (this.stopped) return;
@@ -307,10 +237,6 @@ export class DiscordGatewayClient {
     this.scheduleLeaseRenewal();
   }
 
-  /**
-   * Another worker holds the session now (or may): close without ending
-   * the session, so the holder resumes it, and wait to take the lease back.
-   */
   private loseLease(): void {
     if (!this.leased || this.stopped) return;
     this.options.logger.warn('discord_gateway.lease_lost', {});
@@ -399,7 +325,6 @@ export class DiscordGatewayClient {
     const beat = (delay: number): void => {
       this.heartbeatTimer = setTimeout(() => {
         if (!this.heartbeatAcked) {
-          // No ack since the last beat: a zombie connection.
           this.options.logger.warn('discord_gateway.zombie', {});
           this.dropConnection();
           return;
@@ -412,7 +337,6 @@ export class DiscordGatewayClient {
     beat(Math.round(intervalMs * this.random()));
   }
 
-  /** Closes this connection, keeping the session, and reconnects. */
   private dropConnection(): void {
     this.generation += 1;
     this.clearTimer('heartbeatTimer');
@@ -449,7 +373,6 @@ export class DiscordGatewayClient {
         this.dropConnection();
         return;
       case OP.invalidSession: {
-        // `d` says whether the session can be resumed.
         if (data !== true) {
           this.options.logger.warn('discord_gateway.session_invalid', {});
           this.state = null;
@@ -496,7 +419,6 @@ export class DiscordGatewayClient {
     }
     if (name === 'RESUMED')
       this.options.logger.info('discord_gateway.resumed', {});
-    // In order, one at a time; a closed connection's events never run.
     this.queue = this.queue.then(async () => {
       if (generation !== this.generation || this.stopped) return;
       const result = await this.options
@@ -515,22 +437,14 @@ export class DiscordGatewayClient {
             event: name,
             attempt: attempts,
           });
-          // Discord never replays READY on a resume: identify again so a
-          // fresh READY reaches the handler. The stored session keeps the old
-          // one until the new READY saves; a worker that takes over in
-          // between resumes it, gets op 9 and identifies, which is harmless.
           if (name === 'READY') {
             this.state = null;
             this.handledSeq = null;
             this.receivedSeq = null;
           }
-          // The sequence stays: a resume replays this event. The backoff
-          // keeps growing until an event is handled.
           this.dropConnection();
           return;
         }
-        // The same event failed every time: skip it rather than block every
-        // event behind it.
         this.options.logger.error('discord_gateway.event_skipped', {
           event: name,
           attempts,
@@ -567,7 +481,6 @@ export class DiscordGatewayClient {
         this.state = state;
         this.savedSeq = this.handledSeq;
       } else {
-        // The row names another holder: the lease is gone.
         this.loseLease();
       }
     } catch (error) {
@@ -583,8 +496,6 @@ export class DiscordGatewayClient {
     this.socket = null;
     if (this.stopped) return;
     if (FATAL_CLOSE_CODES.has(code)) {
-      // A bad token or intents: no reconnect fixes it. Free the lease so a
-      // fixed deployment takes over at once, and log it for alerting.
       this.fatal = true;
       this.options.logger.error('discord_gateway.fatal_close', { code });
       this.clearTimer('leaseTimer');

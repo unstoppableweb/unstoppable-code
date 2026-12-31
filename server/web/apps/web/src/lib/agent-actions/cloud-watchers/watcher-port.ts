@@ -27,21 +27,10 @@ import {
   resolveCloudWatcherTarget,
 } from './service';
 
-/** The longest workflow id the web core takes (`worker.pipeline.*`). */
 const PIPELINE_ID_MAX_LENGTH = 512;
 
-/**
- * The cloud chat-completion watchers, watchers on the cloud runs the
- * calling chat started or starts later, and project chat watchers
- * (CAN-6310), and wakeups of the calling chat (CAN-6311), owned by the
- * calling chat's owner. Project targets resolve as
- * the projects reads resolve them: only projects with the calling chat's
- * project's saved owner, and only their live tasks and chats; anything else
- * is `not_found`.
- */
 export function createCloudChatWatcherPort(
   options: {
-    /** Where project targets are looked up; the owner's live projects by default. */
     readonly projects?: Pick<WebProjectReadSource, 'listProjects'>;
   } = {},
 ): AgentChatWatcherPort<WebAgentActionHost> {
@@ -66,7 +55,6 @@ export function createCloudChatWatcherPort(
         idempotencyKey: input.idempotencyKey,
       }),
     armPipelineCompletion: async (input, call) => {
-      // A retry returns what its key armed, even once the run has ended.
       const armed = await cloudWatcherArmedForKey(
         call.host.user.id,
         input.idempotencyKey,
@@ -107,7 +95,6 @@ export function createCloudChatWatcherPort(
       });
     },
     armProjectChatCompletion: async (input, call) => {
-      // A retry returns what its key armed, even once the chat has moved on.
       const armed = await cloudWatcherArmedForKey(
         call.host.user.id,
         input.idempotencyKey,
@@ -120,7 +107,6 @@ export function createCloudChatWatcherPort(
       );
       const task = projectTask(project, input.target.taskId);
       const chat = taskChat(task, input.target.chatId);
-      // The tools compare ids as given; this compares the resolved chat.
       if (chat.externalId === call.host.scope.chatId)
         throw new AgentPortError(
           'invalid_target',

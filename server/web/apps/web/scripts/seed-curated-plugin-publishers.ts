@@ -1,14 +1,3 @@
-/**
- * CAN-6594 operator seed. Preview (including the real hash/tree cascade) rolls
- * back by default. Pass --apply to commit. No deployment/startup hook runs it.
- *
- * DATABASE_URL=... pnpm --filter @canopy/web exec tsx scripts/seed-curated-plugin-publishers.ts [--apply]
- *
- * Provenance: installed SOURCE.md files pin wshobson/agents@a30778f and
- * anthropics/skills@41bbe19. Unslop derives from poteto/plugins/pstack (MIT).
- * Short answers declares original Canopy content. Deep research is omitted
- * because its installed content does not establish authorship.
- */
 import { prisma } from '@/lib/prisma';
 import {
   lockCuratedPluginProjectionCatalog,
@@ -50,8 +39,6 @@ const publishers = [
 export async function seedCuratedPluginPublishers(
   tx: Prisma.TransactionClient,
 ): Promise<string[]> {
-  // Use the admin writers' catalog-before-row lock order. Read metadata only
-  // after taking the lock, so a concurrent curator edit is never overwritten.
   await lockCuratedPluginProjectionCatalog(tx);
   const rows = await tx.curatedPlugin.findMany({
     where: { key: { in: publishers.map((publisher) => publisher.key) } },

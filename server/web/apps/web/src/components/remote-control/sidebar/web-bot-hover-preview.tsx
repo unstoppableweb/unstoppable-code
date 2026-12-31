@@ -1,10 +1,5 @@
 'use client';
 
-/**
- * A web Bots rail row's hover card (CAN-10656): the shared card, fed from the
- * controlled computer's Bot chat list and schedules. The card mounts this
- * only while it is open, so the reads run on hover.
- */
 import { useCallback, useEffect, useState, type JSX } from 'react';
 import type { BotSchedulesRead, CanopyClient } from '@canopy/app-core';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
@@ -18,7 +13,6 @@ import {
 } from '@/lib/remote-control/bot-hover-facts';
 
 interface Shown {
-  /** The opening these replies belong to. */
   readonly key: string;
   readonly chats?: BotHoverChatList | null;
   readonly schedules?: BotSchedulesRead | null;
@@ -32,9 +26,7 @@ export function WebBotHoverPreview({
 }: {
   bot: BotRecord;
   client: CanopyClient;
-  /** The controlled computer: its Bots answer only for it. */
   authorityId: string;
-  /** The computer's schedules read; absent when it serves none. */
   readSchedules:
     | ((botId: string) => Promise<BotSchedulesRead | null>)
     | undefined;

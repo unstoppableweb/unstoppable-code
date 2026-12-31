@@ -8,10 +8,6 @@ import type { UserModel } from '../../generated/models/User';
 
 type CurrentSessionUser = CurrentAccountUser;
 
-/**
- * Why {@link getCurrentSessionUser} refused a request, for a caller that
- * answers with a page of its own instead of the JSON `response`.
- */
 export type SessionUserRefusal = 'signed_out' | 'inactive' | 'two_factor';
 
 type SessionUserFailure = {
@@ -34,17 +30,7 @@ export function jsonError(status: number, error: string): Response {
 
 export interface CurrentSessionUserOptions {
   disableCookieCache?: boolean;
-  /** Read the session without extending its expiry, for a background recheck. */
   disableRefresh?: boolean;
-  /**
-   * Opt in to browser guest (anonymous) sessions. **Defaults to `false`, and
-   * that default is the guardrail**: a guest is a real ACTIVE `User` with a
-   * real Better Auth session, so without an explicit default-deny every
-   * session-gated route in the app would have admitted one the day the
-   * `anonymous` plugin was registered. The cloud chat surface
-   * (`/api/cloud/*`) and the credit balance read/stream do not opt in: a
-   * guest gets their signed-out 401 (CAN-6924).
-   */
   allowAnonymous?: boolean;
 }
 
@@ -71,8 +57,6 @@ export async function getCurrentSessionUser(
   const memoKey = scope ?? request;
   let resultsByAnonymousPolicy = sessionUserByRequest.get(memoKey);
   const memoized = resultsByAnonymousPolicy?.get(allowAnonymous);
-  // Requests sharing a scope each answer with the refusal, so each gets its
-  // own copy of it: a response body can be read once.
   if (memoized) return scope ? memoized.then(withOwnRefusal) : memoized;
   const pending = resolveCurrentSessionUser(request, options);
   if (!resultsByAnonymousPolicy) {
@@ -80,9 +64,6 @@ export async function getCurrentSessionUser(
     sessionUserByRequest.set(memoKey, resultsByAnonymousPolicy);
   }
   resultsByAnonymousPolicy.set(allowAnonymous, pending);
-  // A rejected resolution (a transient DB/auth failure) must not be pinned to
-  // the request: the wrapper rethrows it, and any later look at the same
-  // request deserves a fresh attempt rather than the replayed rejection.
   void pending.catch(() => {
     if (resultsByAnonymousPolicy.get(allowAnonymous) === pending) {
       resultsByAnonymousPolicy.delete(allowAnonymous);
@@ -94,18 +75,12 @@ export async function getCurrentSessionUser(
   return scope ? pending.then(withOwnRefusal) : pending;
 }
 
-/** Resolve the authenticated browser cookie to its authoritative Session row. */
 export async function getCurrentBrowserSessionRowId(
   request: Request,
   expectedUserId: number,
 ): Promise<number | null> {
-  // Better Auth signs the browser cookie as `session.token.signature`; that
-  // value is not the raw token stored in the Session table. Let Better Auth
-  // verify the cookie and return the raw database token instead of parsing it.
   const { auth } = await import('@/lib/auth');
   const browserHeaders = new Headers(request.headers);
-  // Bearer auth is enabled for mobile APIs, but browser decisions must be
-  // bound to the cookie session whose 2FA gate was checked above.
   browserHeaders.delete('authorization');
   const authenticatedSession = await auth.api.getSession({
     headers: browserHeaders,
@@ -151,12 +126,6 @@ async function resolveCurrentSessionUser(
     };
   }
 
-  // 401, not 403: off an explicitly opted-in surface a guest is indistinguishable
-  // from signed-out in every way that matters to the caller, and 401 is what routes
-  // the client to sign-in (which is exactly the upgrade path a guest needs)
-  // instead of surfacing a dead-end "account is not active" error. It also
-  // keeps the response identical to the no-session case, so the endpoint does
-  // not confirm that a guest session exists.
   if (user.isAnonymous && options?.allowAnonymous !== true) {
     return {
       ok: false as const,
@@ -187,11 +156,6 @@ async function resolveCurrentSessionUser(
   };
 }
 
-/**
- * Session lookup for flows that PENDING users must be able to reach, such as
- * invite redemption. Rejects only a missing session (401) and INACTIVE users
- * (403); PENDING and ACTIVE users pass through with their fresh DB status.
- */
 export async function getCurrentSessionUserAllowPending(
   request: Request,
 ): Promise<CurrentSessionUserAllowPendingResult> {
@@ -217,10 +181,6 @@ export async function getCurrentSessionUserAllowPending(
     return { ok: false as const, response: jsonError(401, 'Unauthorized') };
   }
 
-  // No `allowAnonymous` opt-in here on purpose: the flows this serves (invite
-  // redemption) are account-establishing actions a throwaway guest must never
-  // perform. A guest that wants an invite signs in first, which merges its
-  // state into the real account anyway.
   if (user.isAnonymous) {
     return { ok: false as const, response: jsonError(401, 'Unauthorized') };
   }

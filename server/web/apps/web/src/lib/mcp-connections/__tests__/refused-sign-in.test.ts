@@ -1,13 +1,3 @@
-/**
- * A sign-in a browser can't run (CAN-6226). The desktop opens an added
- * account's sign-in page in the person's browser and polls the pending
- * connection; when that browser is signed in to an account that isn't
- * active, owes two-factor verification or didn't start the flow, the page
- * must end the flow and record why, or the desktop waits out its timeout
- * and the person retries into duplicate rows. The page answers with the
- * usual completion page, never the session check's JSON, and reports only
- * to the tab whose attempt it ended.
- */
 import { MCP_COMPLETION_DATA_ID } from '../completion-page';
 
 interface MockFlow {
@@ -86,7 +76,6 @@ function mockConnectionMatches(
 
 jest.mock('@/lib/prisma', () => {
   const client = {
-    // Rolls back what the work wrote when it throws, as a transaction does.
     $transaction: async (work: (tx: unknown) => Promise<unknown>) => {
       const snapshot = structuredClone(mockDb);
       try {
@@ -98,7 +87,6 @@ jest.mock('@/lib/prisma', () => {
       }
     },
     $executeRaw: async () => 0,
-    // No cloud project uses these accounts.
     cloudWorkspace: { findMany: async () => [] },
     mcpOAuthPendingFlow: {
       findUnique: async ({ where }: { where: { state: string } }) => {
@@ -242,15 +230,10 @@ describe('a sign-in the browser can’t run (CAN-6226)', () => {
     const { response, body, data } = await openSignInPage();
     expect(response.headers.get('content-type') ?? '').toContain('text/html');
     expect(body).not.toContain('User account is not active');
-    // The desktop's poll reads this and stops at once. The owner learns only
-    // that the browser's account couldn't continue, not why.
     expect(mockDb.connections[0]?.lastError).toBe('browser_account_refused');
     expect(mockDb.flows).toHaveLength(0);
-    // A desktop flow names no attempt, so no other tab is told.
     expect(data.message).toBeNull();
-    // Never where the owner's flow returns to.
     expect(data.next).not.toContain('owner-only');
-    // Only this browser's page says why, and it stays open to say it.
     expect(data.next).toContain('mcp_error=account_inactive');
     expect(body).toContain('isn’t active');
     expect(data.stay).toBe(true);
@@ -270,7 +253,6 @@ describe('a sign-in the browser can’t run (CAN-6226)', () => {
     mockSession = { ok: true, user: { id: 2 } };
     const { data, body } = await openSignInPage();
     expect(mockDb.connections[0]?.lastError).toBe('account_mismatch');
-    // Not the owner's name for the connection.
     expect(body).not.toContain('Acme workspace Slack');
     expect(mockDb.flows).toHaveLength(0);
     expect(data.message).toMatchObject({
@@ -293,8 +275,6 @@ describe('a sign-in the browser can’t run (CAN-6226)', () => {
     seed();
     const flow = mockDb.flows[0];
     if (!flow) throw new Error('No flow seeded.');
-    // The retry without the account chooser rotates the row's state after
-    // the refusal looked it up by the old one.
     const findUnique = jest.requireMock<{
       prisma: {
         mcpOAuthPendingFlow: {

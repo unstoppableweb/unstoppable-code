@@ -5,22 +5,14 @@ import type { ConversationV2Persistence } from '@/lib/cloud-client/persistence/c
 import type { createConversationHostBindingResource as CreateResource } from '@/lib/cloud-client/session-v2/host-binding';
 import type { ConversationQueueRoute } from '@/lib/cloud-client/session-v2/store';
 
-// CAN-6863: the page's chat bindings share one conversation cache. A binding
-// takes its lease in a commit-phase effect, never during render, so Strict
-// Mode's second render or a render React drops leaves no lease behind, and
-// the database closes once the last binding is disposed. The binding uses
-// the cache only after it has taken its lease.
-
 type ResourceOptions = Parameters<typeof CreateResource>[0];
 
 const events: string[] = [];
-/** Each resource built, whether it reads the web core, and its disposals. */
 const resources: {
   readonly webCore: boolean;
   opened: boolean;
   disposals: number;
 }[] = [];
-/** Listeners bound to the web core's threads: a refusal reaches each one. */
 const threadListeners = new Set<unknown>();
 
 jest.mock('@/lib/cloud-client/persistence/conversation-v2-persistence', () => {
@@ -46,8 +38,6 @@ jest.mock('@/lib/cloud-client/persistence/conversation-v2-persistence', () => {
     },
   };
 });
-// As the real resource does: open activates through the cache, dispose
-// closes its lease.
 jest.mock('@/lib/cloud-client/session-v2/host-binding', () => ({
   createConversationHostBindingResource: (options: ResourceOptions) => {
     const built = {
@@ -60,7 +50,6 @@ jest.mock('@/lib/cloud-client/session-v2/host-binding', () => ({
     return {
       open: async () => {
         built.opened = true;
-        // As the real resource does: it observes its thread until disposed.
         const session = options.webCoreSession;
         if (session !== undefined && stops.length === 0)
           stops.push(
@@ -98,7 +87,6 @@ jest.mock('@/lib/web-core-client/cloud-chat-threads', () => {
     observeWebCoreCloudChatNotFound: observe,
   };
 });
-// A recipient's kept thread needs a live connection; this golden has none.
 jest.mock('../web-core-cloud-chat-thread', () => ({
   ...jest.requireActual<typeof import('../web-core-cloud-chat-thread')>(
     '../web-core-cloud-chat-thread',
@@ -118,7 +106,6 @@ jest.mock('@canopy/app-state/conversation', () => {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const react = require('react') as typeof import('react');
   return {
-    // As the real hook does: open after commit, close on cleanup.
     useConversationHostBinding: (resource: {
       open(): Promise<void>;
       close(): void;
@@ -160,7 +147,6 @@ const identity = (chat: string) => ({
   sharedRecipient: false,
 });
 
-/** Never called here: these bindings send nothing. */
 const QUEUE_ROUTE: ConversationQueueRoute = {
   send: () => Promise.reject(new Error('No send here')),
   command: () => Promise.reject(new Error('No command here')),
@@ -204,7 +190,6 @@ describe("the page's conversation cache lease (CAN-6863)", () => {
       );
       await flush();
     });
-    // Every open used a taken lease on the one database, activated once.
     expect(events).toEqual(['database opened', 'activated']);
     await act(async () => {
       root.unmount();
@@ -254,10 +239,7 @@ describe("the page's conversation cache lease (CAN-6863)", () => {
       render(false);
       await flush();
     });
-    // No refusal or session change on the old thread reaches a binding.
     expect(threadListeners.size).toBe(0);
-    // The web core's binding is gone; REST's took its place on the open
-    // cache. Strict Mode's render-only resources never open.
     const opened = () => resources.filter((r) => r.opened);
     expect(opened().map((r) => [r.webCore, r.disposals])).toEqual([
       [true, 1],

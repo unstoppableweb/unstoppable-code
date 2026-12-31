@@ -18,7 +18,6 @@ const profileUpdateInput = z
       .min(PROFILE_NAME_MIN_LENGTH)
       .max(PROFILE_NAME_MAX_LENGTH)
       .optional(),
-    // Avatar creation remains on the moderated upload/commit path.
     image: z.null().optional(),
   })
   .superRefine((input, issueContext) => {
@@ -77,7 +76,6 @@ async function prepareCurrentUser(
   };
 }
 
-/** Updates only the authenticated connection user's display name/avatar. */
 export const accountProfileUpdate = defineTool({
   name: 'account_profile_update',
   server: 'account',
@@ -139,8 +137,6 @@ export const accountProfileUpdate = defineTool({
     const updated = await updateUserProfile({
       userId: context.user.id,
       data: input,
-      // The profile service falls back to the explicit connection user ID
-      // when no browser session is present.
       headers: new Headers(),
     });
     return {
@@ -151,7 +147,6 @@ export const accountProfileUpdate = defineTool({
   },
 });
 
-/** Returns the authenticated connection user's push-notification preference. */
 export const accountNotificationSettingsGet = defineTool({
   name: 'account_notification_settings_get',
   server: 'account',
@@ -208,7 +203,6 @@ export const accountNotificationSettingsGet = defineTool({
   },
 });
 
-/** Sets the authenticated connection user's push-notification preference. */
 export const accountNotificationSettingsUpdate = defineTool({
   name: 'account_notification_settings_update',
   server: 'account',

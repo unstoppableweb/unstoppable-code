@@ -22,13 +22,9 @@ import {
   subagentWorkflowRunPhaseLine,
 } from '../common/SubagentWorkflow';
 
-/** Props for the leftmost root-chat card in the tree canvas. */
 export interface SubagentRootCardProps {
-  /** The root chat's display title. */
   readonly title: string;
-  /** Number of live subagents in this root chat. */
   readonly activeCount: number;
-  /** Whether this card is highlighted by the current interaction. */
   readonly selected?: boolean;
 }
 
@@ -36,7 +32,6 @@ function cardShell(selected: boolean): string {
   return `flex h-full w-full min-w-0 flex-col justify-center gap-1 rounded-lg border bg-card px-2.5 py-1.5 text-left ${selected ? 'border-line-accent ring-2 ring-line-accent/30' : ''}`;
 }
 
-/** Pure display for the root chat; clicks belong to the diagram wrapper. */
 export const SubagentRootCard = memo(function SubagentRootCard({
   title,
   activeCount,
@@ -63,17 +58,12 @@ export const SubagentRootCard = memo(function SubagentRootCard({
 
 SubagentRootCard.displayName = 'SubagentRootCard';
 
-/** Props for a Claude Code workflow run on the tree canvas. */
 export interface SubagentWorkflowRunCardProps {
-  /** Complete source tree used to summarize run progress. */
   readonly tree: SubagentTree;
-  /** The workflow run represented by this card. */
   readonly run: SubagentNode;
-  /** Whether the inspector currently describes this run. */
   readonly selected?: boolean;
 }
 
-/** Pure display for a workflow run; clicks belong to the diagram wrapper. */
 export const SubagentWorkflowRunCard = memo(function SubagentWorkflowRunCard({
   tree,
   run,
@@ -111,15 +101,11 @@ export const SubagentWorkflowRunCard = memo(function SubagentWorkflowRunCard({
 
 SubagentWorkflowRunCard.displayName = 'SubagentWorkflowRunCard';
 
-/** Props for a workflow phase grouping card on the tree canvas. */
 export interface SubagentWorkflowPhaseCardProps {
-  /** Complete source tree used to summarize phase progress. */
   readonly tree: SubagentTree;
-  /** The workflow phase represented by this card. */
   readonly phase: SubagentNode;
 }
 
-/** Pure display for a workflow phase; clicks belong to the diagram wrapper. */
 export const SubagentWorkflowPhaseCard = memo(
   function SubagentWorkflowPhaseCard({
     tree,
@@ -153,15 +139,11 @@ export const SubagentWorkflowPhaseCard = memo(
 
 SubagentWorkflowPhaseCard.displayName = 'SubagentWorkflowPhaseCard';
 
-/** Props for the dashed card at the visible edge of a Levels window. */
 export interface SubagentMoreBelowCardProps {
-  /** Number of descendants hidden below this card. */
   readonly hiddenCount: number;
-  /** Live descendants among the hidden tasks. */
   readonly hiddenLiveCount: number;
 }
 
-/** Pure display for a clickable-by-canvas depth stub. */
 export const SubagentMoreBelowCard = memo(function SubagentMoreBelowCard({
   hiddenCount,
   hiddenLiveCount,
@@ -186,15 +168,11 @@ export const SubagentMoreBelowCard = memo(function SubagentMoreBelowCard({
 
 SubagentMoreBelowCard.displayName = 'SubagentMoreBelowCard';
 
-/** Props for the folded root-to-focus ancestry card. */
 export interface SubagentFoldedParentsCardProps {
-  /** Title of the root chat that owns the tree. */
   readonly rootTitle: string;
-  /** Root-down ancestry, with the nearest parent last. */
   readonly ancestors: readonly SubagentNode[];
 }
 
-/** Pure display for folded ancestry; its interaction belongs to the canvas. */
 export const SubagentFoldedParentsCard = memo(
   function SubagentFoldedParentsCard({
     rootTitle,

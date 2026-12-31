@@ -192,10 +192,6 @@ function recordPipelineOwnerTransition(
   }
 }
 
-/**
- * Tell installers a pipeline they installed has new content. Runs after the
- * owner's write commits. Scheduling must never fail that save.
- */
 function schedulePipelineUpdateNotification(
   pipelineId: number,
   contentHash: string,
@@ -210,9 +206,7 @@ function schedulePipelineUpdateNotification(
       actorUserId,
       trigger,
     });
-  } catch {
-    // The notify service already swallows its own failures.
-  }
+  } catch {}
 }
 
 const VALID_SHARE_SCOPES: readonly PipelineShareScope[] = [
@@ -228,7 +222,6 @@ export class PipelineServiceError extends Error {
   constructor(
     public readonly status: number,
     message: string,
-    /** Route body when the refusal carries more than its message. */
     public readonly body?: SharedResourceRefusalBody,
   ) {
     super(message);
@@ -700,12 +693,6 @@ async function resolvePipelineOwnerForCreate(
   }
 }
 
-/**
- * The internal org id that owns a pipeline, or `null` for a USER-owned
- * (private) pipeline that carries no single org context. Team-owned pipelines
- * resolve to the team's owning org so an override set on the org applies to a
- * team-shared pipeline's creator too.
- */
 function pipelineOwningOrgId(pipeline: PipelineSummaryRecord): number | null {
   if (pipeline.ownerType === 'ORGANIZATION') {
     return pipeline.ownerOrganization?.id ?? null;
@@ -716,18 +703,8 @@ function pipelineOwningOrgId(pipeline: PipelineSummaryRecord): number | null {
   return null;
 }
 
-/**
- * List reads leave out `rawPipeline`: at up to 10 MiB a row, a page of YAML
- * could exhaust a web pod's memory. Rows carry stored scopes and a content
- * hash instead.
- */
 const PIPELINE_LIST_OMIT = { rawPipeline: true } as const;
 
-/**
- * Loads `rawPipeline` only for rows last saved before scopes and the content
- * hash were stored. Those rows predate the 10 MiB limit, so each is at most
- * 1 MiB, the same cost list reads always had.
- */
 async function withLegacyRawPipelines<T extends PipelineSummaryRecord>(
   rows: T[],
 ): Promise<T[]> {
@@ -746,13 +723,6 @@ async function withLegacyRawPipelines<T extends PipelineSummaryRecord>(
   });
 }
 
-/**
- * Overlay each org/team-owned pipeline's creator name with that owning org's
- * per-member override, mutating `createdByUser.name` in place before mapping.
- * The list is mixed-ownership / cross-org, so records are grouped by their own
- * org id and resolved with one query per distinct org (bounded by the viewer's
- * org count, not the row count). USER-owned pipelines are left untouched.
- */
 function applyPipelineCreatorOverrides(
   pipelines: PipelineSummaryRecord[],
 ): Promise<void> {
@@ -980,7 +950,6 @@ export async function revokePipelinePublicShare(
   }
 }
 
-/** Save the public share's pinned version as a private, user-owned pipeline. */
 export async function saveSharedPipelineCopy(
   userId: number,
   pipelineExternalId: string,
@@ -1098,7 +1067,6 @@ export interface PublicPipelineShareView {
   pinnedName: string;
   pinnedDescription: string;
   pinnedRawPipeline: string;
-  /** Version pin of the snapshot; desktop save idempotency keys on it. */
   pinnedContentHash: string;
   updatedAt: string;
   authorUsername: string | null;
@@ -1106,7 +1074,6 @@ export interface PublicPipelineShareView {
   package?: PipelinePackageSummary;
 }
 
-/** Anonymous read of only the pinned snapshot behind a capability URL. */
 export async function getPublicPipelineShare(
   pipelineExternalId: string,
 ): Promise<PublicPipelineShareView | null> {
@@ -1151,11 +1118,6 @@ export async function getPublicPipelineShare(
   };
 }
 
-/**
- * Live-org-gated share source for the saved-copy provenance checks below —
- * the pipeline counterpart of the skills helper. Null for unknown/revoked/
- * tombstoned shares.
- */
 async function findPipelineShareSourceForProvenance(
   pipelineExternalId: string,
 ): Promise<{
@@ -1188,15 +1150,6 @@ async function findPipelineShareSourceForProvenance(
   };
 }
 
-/**
- * The caller's saved copies of `source` at its current pin that are still
- * unedited. Provenance is immutable, so a copy is unedited when its current
- * content equals the pin (the save path stores the pinned YAML verbatim): an
- * edited copy is neither reported installed nor deletable. Copies with a
- * stored hash compare it; older copies are hashed from their YAML (at most
- * 1 MiB, since they predate the 10 MiB limit), which is kept so a delete can
- * recheck it.
- */
 async function findUneditedSavedPipelineCopies(
   userId: number,
   source: {
@@ -1240,7 +1193,6 @@ async function findUneditedSavedPipelineCopies(
   };
 }
 
-/** CAN-2361 v2 State-B detection — see `hasSavedSharedSkillCopy`. */
 export async function hasSavedSharedPipelineCopy(
   userId: number,
   pipelineExternalId: string,
@@ -1251,7 +1203,6 @@ export async function hasSavedSharedPipelineCopy(
   return copies.hashedIds.length + copies.legacy.length > 0;
 }
 
-/** CAN-2361 v2 kebab Uninstall — see `uninstallSavedSharedSkillCopy`. */
 export async function uninstallSavedSharedPipelineCopy(
   userId: number,
   pipelineExternalId: string,
@@ -1270,10 +1221,6 @@ export async function uninstallSavedSharedPipelineCopy(
       savedFromPipelineId: source.id,
       savedFromContentHash: source.pinnedContentHash,
       savedFromPackageDigest: source.savedFromPackageDigest,
-      // Recheck the content guard in the delete itself, so Uninstall only
-      // removes exactly what State B claimed was installed, never a copy
-      // edited in the meantime: a save sets a new hash, and an older copy
-      // must still hold the YAML that was checked.
       OR: [
         { id: { in: hashedIds }, contentHash: source.pinnedContentHash },
         ...legacy.map((copy) => ({
@@ -1294,9 +1241,6 @@ export async function listPipelines(
 ): Promise<PipelineApiListResponse> {
   const query = parseListQuery(searchParams);
   const cursor = query.cursor ? decodeCursor(query.cursor) : null;
-  // Shared lists hide private-only rows (USER-owned with no public link):
-  // `private` is a storage value, not an audience. Admin inventory still
-  // sees every row, including those left behind by Remove public link.
   const whereClauses: object[] =
     accessMode === 'admin'
       ? []
@@ -1308,7 +1252,6 @@ export async function listPipelines(
             ],
           },
         ];
-  // Scope is an additional predicate, never a replacement for visibility.
   const shareScope = searchParams.get('shareScope');
   if (shareScope === 'private') {
     whereClauses.push({ ownerType: 'USER', ownerUserId: user.id });
@@ -1408,28 +1351,14 @@ export async function listPipelines(
   };
 }
 
-/** Maximum number of a member's shared pipelines returned in one page. */
 const MAX_MEMBER_SHARED_PIPELINES = 50;
-/** Default page size for a member's shared pipelines. */
 const DEFAULT_MEMBER_SHARED_PIPELINES = 10;
 
-/** A single page of a member's shared pipelines plus the cursor for the next. */
 export interface MemberSharedPipelinesPage {
   items: PipelineApiItem[];
   nextCursor: string | null;
 }
 
-/**
- * List the TEAM/ORGANIZATION-shared pipelines authored by `memberExternalId` and
- * scoped to the org identified by `orgExternalId`. The viewer (`user`) is
- * authorized as an org member first via `requireMembership`; non-members and the
- * subject's non-membership both resolve to a 404 `TeamServiceError`, so neither
- * is leaked. Private (USER-owned) pipelines are never returned, and team-owned
- * pipelines are constrained to teams belonging to both this org and the viewer
- * to prevent cross-org or cross-team leakage.
- *
- * Paged via a keyset cursor on `(updatedAt desc, externalId desc)`.
- */
 export async function listSharedPipelinesByMember(
   user: CurrentCanopyApiUser,
   orgExternalId: string,
@@ -1578,11 +1507,6 @@ export async function createPipeline(
       }),
     });
 
-    // A pipeline row created moments ago in this same transaction cannot
-    // already carry a package link, so the definition-only detach that
-    // `applyPipelinePackageAttachment` performs is a guaranteed no-op here.
-    // The mutually exclusive `distributionMode`/`committedPackageUploadId`
-    // combinations are already rejected during request parsing.
     if (createRequest.distributionMode === 'definition_only') {
       await options.onCommit?.(tx, {
         kind: 'library_pipeline',
@@ -1701,8 +1625,6 @@ export async function updatePipeline(
       'Workflow has changed; review its supporting files before sharing',
     );
   }
-  // Build the diff before the transaction: it is the slowest step of a save,
-  // and the transaction holds a row lock and a connection while it runs.
   const revisionData = contentChanged
     ? buildPipelineRevisionCreateData({
         pipelineId: pipeline.id,
@@ -1725,10 +1647,6 @@ export async function updatePipeline(
     );
 
     const written = await tx.pipeline.updateMany({
-      // Compare-and-swap on the content loaded above. The stored hash is
-      // trustworthy (a trigger clears it when anything else rewrites the
-      // YAML) and avoids sending up to 10 MiB back to Postgres; rows without
-      // one compare the YAML itself.
       where: pipeline.contentHash
         ? { id: pipeline.id, contentHash: pipeline.contentHash }
         : { id: pipeline.id, rawPipeline: pipeline.rawPipeline },
@@ -1744,9 +1662,6 @@ export async function updatePipeline(
                 parsedPipeline.triggerTypes.map(toPrismaTriggerType),
             }
           : {}),
-        // Always written, so every save touches the row (and its
-        // `updatedAt`); unchanged content also backfills rows saved before
-        // these were stored.
         ...pipelineDerivedFieldsForSave(parsedPipeline),
         ...(ownerData ?? {}),
         ...sharedByUserIdUpdate(pipeline, ownerData, user.id),

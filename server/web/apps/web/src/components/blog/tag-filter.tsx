@@ -5,18 +5,11 @@ import { blogTagLabel } from '@/lib/blog/blog-presentation';
 
 export interface TagFilterProps {
   tags: readonly string[];
-  /** Tag currently being filtered on, rendered as the selected chip. */
   activeTag?: string;
-  /** Optional "all posts" chip linking back to the unfiltered index. */
   showAllLink?: boolean;
-  /**
-   * Overrides the automation hook. Article cards each render their own tag row,
-   * so the default id would appear many times on one index page.
-   */
   testId?: string;
 }
 
-/** Row of tag chips linking into the tag archives. */
 export function TagFilter({
   activeTag,
   showAllLink = false,

@@ -22,14 +22,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * Resolve the New Task suggestion source for one cloud workspace.
- *
- * An array, including `[]`, is authoritative project state. `null` means the
- * caller should use its server-picked generic pool. When the project setting
- * is absent but seed provenance exists, the current Blueprint document fills
- * the middle tier of the project setting, Blueprint, generic precedence.
- */
 export async function resolveWorkspaceStarterPrompts(
   workspaceLocalId: string,
   apiNamespace: string,
@@ -61,11 +53,6 @@ export async function resolveWorkspaceStarterPrompts(
   return parsed.ok ? parsed.document.starterPrompts : null;
 }
 
-/**
- * `resolveWorkspaceStarterPrompts` for New Task. Its first resolve may be
- * answered by the settings the page arrived with; every later one (another
- * project, or the same one after its settings were saved) reads them again.
- */
 export function useWorkspaceStarterPromptsResolver(
   apiNamespace: string | undefined,
   webCore: WebCoreConnection | null = null,
@@ -74,8 +61,6 @@ export function useWorkspaceStarterPromptsResolver(
 ) => Promise<readonly WorkspaceTemplateStarterPrompt[] | null> {
   const firstScreenRequest = useFirstScreenRequest();
   const { isGuest } = useGuestGate();
-  // Read at each resolve, so a connection published after the first render
-  // never makes a new resolver, which would rerun New Task's first read.
   const webCoreRef = useRef(webCore);
   useLayoutEffect(() => {
     webCoreRef.current = webCore;

@@ -36,13 +36,6 @@ import {
   resolvePersonalGatewayScope,
 } from './service';
 
-/**
- * The `*.settings.ai-gateways.*` operations (CAN-10011): an owner's list of
- * AI gateways. Personal is the caller's own; an organization's needs its
- * owner or admin, and its writes the `custom_model_gateway` entitlement
- * unless they only take something away. Every write keeps the legacy columns
- * mirroring the default in the same transaction.
- */
 export type AiGatewayListScope =
   | { kind: 'personal'; expectedOrganizationId: string }
   | { kind: 'organization'; organizationId: string };
@@ -62,7 +55,6 @@ function listOf(
   );
 }
 
-/** The caller's Personal list, or an organization's for its owner or admin. */
 export async function listAiGateways(
   user: { id: number },
   scope:
@@ -95,10 +87,6 @@ export async function listAiGateways(
   );
 }
 
-/**
- * An organization's gateways for a caller that already authorized the read
- * (the cloud agent's `settings.ai_gateway.get`): no settings gate.
- */
 export async function readOrganizationAiGateways(
   organizationId: string,
 ): Promise<AiGatewayList> {
@@ -115,7 +103,6 @@ interface LockedOwner {
   readonly externalId: string;
 }
 
-/** Lock the owner for a write and check the caller may change its gateways. */
 async function lockOwner(
   tx: Prisma.TransactionClient,
   userId: number,
@@ -130,8 +117,6 @@ async function lockOwner(
     return { kind: 'personal', ...owner };
   }
   const { requireMembership } = await import('@/lib/teams/team-service');
-  // The organization, then the caller's membership: the order every
-  // organization config writer locks in.
   const initial = await requireMembership(userId, scope.organizationId, tx);
   await tx.$queryRaw`SELECT id FROM organizations WHERE id = ${initial.orgId} FOR UPDATE`;
   await tx.$queryRaw`SELECT user_id FROM organization_users WHERE organization_id = ${initial.orgId} AND user_id = ${userId} FOR UPDATE`;
@@ -152,19 +137,9 @@ async function lockOwner(
 
 interface GatewayChange {
   readonly gateways: readonly OwnerGateway[];
-  /**
-   * False when the write only takes something away (a removal, switching a
-   * gateway off): an organization may always relax, entitled or not.
-   */
   readonly needsEntitlement: boolean;
 }
 
-/**
- * Run one list write: lock the owner, read its gateways with the legacy
- * columns reconciled, apply `change`, check the list rules, and store the
- * rows and the default's mirror together. Removed gateways lose their cloud
- * chats keys in the same transaction.
- */
 async function writeAiGateways(
   user: { id: number },
   scope: AiGatewayListScope,
@@ -201,7 +176,6 @@ async function writeAiGateways(
     }
     const data = {
       ...legacyMirrorColumns(owner.kind, gateways, offered),
-      // With no gateway left, only-mode would block every model.
       ...(gateways.length === 0
         ? {
             modelGatewayEnforced: false,
@@ -212,8 +186,6 @@ async function writeAiGateways(
         : {}),
     } satisfies Prisma.OrganizationConfigUpdateInput;
     validateLegacyMirror(owner.kind, gateways, offered);
-    // Re-checked under the lock: the account may have been disabled while
-    // this write waited for it, as the single-gateway update does.
     await requireGatewaySettings(user.id);
     await tx.organizationConfig.upsert({
       where: { organizationId: owner.id },
@@ -233,17 +205,10 @@ async function writeAiGateways(
     });
     return listOf(owner.kind, owner.externalId, saved);
   });
-  // Enforced settings are cached per person; an organization's reach everyone.
   invalidateModelPolicyForUser(scope.kind === 'personal' ? user.id : undefined);
   return result;
 }
 
-/**
- * Whether an update tightens what an offered gateway exposes, as the flat
- * fields decide it (`modelGatewayRequiresCapability`): switching it on, a new
- * URL or kind, a new or changed model, or, under only-mode, any change to the
- * model count. A rename, narrowing models or switching it off never does.
- */
 function gatewayChangeTightens(
   before: OwnerGateway,
   after: OwnerGateway,
@@ -291,7 +256,6 @@ function findGateway(
   return gateway;
 }
 
-/** Add a gateway at the end of the list; an owner's first becomes the default. */
 export function createAiGateway(
   user: { id: number },
   scope: AiGatewayListScope,
@@ -317,7 +281,6 @@ export function createAiGateway(
   });
 }
 
-/** Change one gateway; switching the default off makes the next one on the default. */
 export function updateAiGateway(
   user: { id: number },
   scope: AiGatewayListScope,
@@ -352,7 +315,6 @@ export function updateAiGateway(
   });
 }
 
-/** Remove one gateway and its cloud chats keys; the next one on becomes the default. */
 export function removeAiGateway(
   user: { id: number },
   scope: AiGatewayListScope,
@@ -368,7 +330,6 @@ export function removeAiGateway(
   });
 }
 
-/** Move a gateway to the top; the others keep their order. */
 export function makeDefaultAiGateway(
   user: { id: number },
   scope: AiGatewayListScope,
@@ -389,8 +350,6 @@ export function makeDefaultAiGateway(
         gateway,
         ...gateways.filter((candidate) => candidate.gatewayId !== gatewayId),
       ],
-      // A new default changes what older desktops and cloud chats use; the
-      // current default again changes nothing.
       needsEntitlement: gateways[0]?.gatewayId !== gatewayId,
     };
   });

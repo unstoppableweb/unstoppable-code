@@ -48,29 +48,6 @@ import { remoteNotFound } from './projection';
 import { connectedReceipt } from './connected-receipt';
 import { authorizeConnectedChatCollection } from './collection-authorization';
 
-/**
- * `task_chat_queue_update` on a computer connected directly for agents
- * (CAN-7445). A live read of the chat's queue checks the entry before any
- * step: a missing entry is `not_found`, any action on an entry the person is
- * editing is `failed_precondition`, and so is an edit of an entry carrying
- * attachments (a hosted edit replaces the whole queued message, so it would
- * drop them).
- *
- * Steer reads its typed `chat:command` reply. Cancel, edit and interrupt are
- * confirmed by the step's own live re-read of the queue (`direct-writes.ts`),
- * which the receipt saves, so a retry replays the first outcome:
- *
- * - cancel or interrupt, entry gone: `cancelled` or `interrupting`;
- * - edit, entry queued with the requested text: `edited`;
- * - an edit the computer refused because it would run with that computer's
- *   own trust: `remote_edit_refused`, final (CAN-8717);
- * - otherwise `failed_precondition`; a failed re-read is
- *   `host_outcome_unknown`.
- *
- * A message the computer sent on its own between the pre-read and the step
- * also reads as gone, so it reports `cancelled` or `interrupting`; the re-read
- * cannot tell the two apart.
- */
 const OPERATION = 'task_chat_queue_update';
 const SUCCESS_TEXT: Record<HostTaskChatQueueUpdateResult['outcome'], string> = {
   steered: 'Moved the queued message into the running turn.',
@@ -96,16 +73,6 @@ function canonicalArguments(
   };
 }
 
-/**
- * A known refusal of the queued entry, checked from the live read before any
- * step. Every action refuses an entry the person is editing: the desktop's
- * cancel and force don't check its edit lock, so an interrupt or cancel would
- * discard their draft. The desktop clears a queued message's attachments and
- * file references when a hosted edit omits them, so an edit also refuses an
- * entry that has any. The read and the step are not atomic, so a change the
- * person makes between them is not caught (an accepted limitation in the
- * CAN-7445 inventory).
- */
 function entryRefusal(
   input: HostTaskChatQueueUpdateInput,
   queued: {
@@ -141,12 +108,10 @@ function isQueueStepResponse(value: unknown): value is DirectQueueStepResponse {
   );
 }
 
-/** A step the computer settled without applying it. */
 function refusedStepError(
   step: Extract<ConnectedWriteStep, { kind: 'failed' | 'undelivered' }>,
 ): ReturnType<typeof toolError> {
   if (step.kind === 'failed' && isQueueStepResponse(step.response)) {
-    // Final: the computer refuses this edit from any other computer.
     if (!step.response.ok && step.response.refusal === 'remote_edit_refused')
       return toolError(
         'remote_edit_refused',
@@ -155,16 +120,12 @@ function refusedStepError(
     return toolError(
       'failed_precondition',
       step.response.entry === 'gone'
-        ? // The refusal may have come after the row left the queue (a refused
-          // Run now), so never claim it was gone before (CAN-8699).
-          "The computer didn't make the change, and the message is no longer queued. It may not have been sent; read the chat before trying again."
+        ? "The computer didn't make the change, and the message is no longer queued. It may not have been sent; read the chat before trying again."
         : step.response.entry === 'unknown'
           ? "The computer refused the change, and the queued message's current state couldn't be checked. Read the chat before trying again."
           : 'The computer left the queued message unchanged. It may have been busy; try again with a new idempotency key.',
     );
   }
-  // An older computer refuses a channel it doesn't know with
-  // `remote_channel_unavailable`: delivered, with no reply.
   if (step.kind === 'failed' && step.delivered && step.response === null) {
     return toolError(
       'host_unsupported',
@@ -275,7 +236,6 @@ async function failBeforeStep(
   error: ReturnType<typeof toolError>,
 ) {
   if (resumed) {
-    // The saved step may already have been delivered; keep it available to retry.
     return releasePending(
       context,
       operationKey,
@@ -589,7 +549,6 @@ async function run(
         remoteNotFound().error,
       );
     }
-    // A resumed step may have removed the row before its receipt was completed.
     const queued = await resolveQueuedMessage(
       input,
       context,
@@ -673,7 +632,6 @@ async function run(
       target: address.target,
       payload,
       deadline,
-      // Never retried: a refused step replays its saved outcome.
     });
     if (step.kind === 'pending') {
       return await releasePending(
@@ -706,7 +664,6 @@ async function run(
       }
     }
     if (step.kind === 'undelivered' || step.kind === 'failed') {
-      // Keep the receipt: a retry with the same key replays this outcome.
       const error = refusedStepError(step);
       return await releasePending(context, operationKey, claimToken, {
         ...error,

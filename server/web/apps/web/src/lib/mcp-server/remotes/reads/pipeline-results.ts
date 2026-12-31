@@ -4,8 +4,6 @@ import type {
   RemoteControlPipelineRun,
 } from '@canopy/protocol/remote-control/shell';
 
-/** Validators for a computer's pipeline read results. */
-
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -52,7 +50,6 @@ function validPipelineSummary(value: unknown): boolean {
   return true;
 }
 
-/** A Portal pipeline run as the desktop's pipeline services return it. */
 export function validPipelineRun(
   value: unknown,
 ): value is RemoteControlPipelineRun {
@@ -101,11 +98,6 @@ export function validPipelineRun(
   return true;
 }
 
-/**
- * Drops trigger types this build doesn't know from each listed pipeline, so a
- * newer desktop can add one (such as `workflow`) without the whole list
- * reading as invalid.
- */
 export function withKnownPipelineTriggers(value: unknown): unknown {
   if (!isObject(value) || !Array.isArray(value.pipelines)) return value;
   return {
@@ -124,7 +116,6 @@ export function withKnownPipelineTriggers(value: unknown): unknown {
   };
 }
 
-/** A pipeline list as the desktop's pipeline services return it. */
 export function validPipelineListResult(
   value: unknown,
 ): value is RemoteControlPipelineListResult {
@@ -136,7 +127,6 @@ export function validPipelineListResult(
   );
 }
 
-/** A run list as the desktop's pipeline services return it. */
 export function validPipelineExecutionListResult(
   value: unknown,
 ): value is RemoteControlPipelineExecutionListResult {

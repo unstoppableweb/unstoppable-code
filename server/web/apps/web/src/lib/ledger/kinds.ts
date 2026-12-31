@@ -17,8 +17,6 @@ import type {
   LedgerScopeKind as DbLedgerScopeKind,
 } from '../../../generated/client';
 
-/** Wire values of the Ledger's enums, as the mirror's columns store them. */
-
 export const DB_SCOPE_KIND: {
   readonly [Kind in LedgerScopeKind]: DbLedgerScopeKind;
 } = {

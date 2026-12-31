@@ -54,7 +54,6 @@ export type CoreOrgProjectConversionErrorCode = z.output<
 >;
 
 export const CoreOrgProjectMemberMultiRepoCreateParamsSchema = z.strictObject({
-  // The trusted peer binds local effects to one live request, never a renderer-supplied id.
   attemptId: z.uuid().optional(),
   organizationId: id,
   name: z.string().max(1024),

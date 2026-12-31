@@ -7,12 +7,6 @@ interface TeamGroupsPageProps {
   params: Promise<{ orgId: string }>;
 }
 
-/**
- * `/organization/[orgId]/teams` — the organization's teams (sub-teams) list,
- * viewable by any member. Thin server component: loads/validates via
- * {@link loadTeamPageData}, then renders the shared teams page. Management
- * actions inside the list stay role-gated.
- */
 export default async function TeamGroupsPage({
   params,
 }: TeamGroupsPageProps): Promise<JSX.Element> {

@@ -16,11 +16,6 @@ interface BlogPageParams {
   params: Promise<{ page: string }>;
 }
 
-/**
- * Only unpadded positive integers are pages. `01`, `1.0`, `-2`, and `two` all
- * 404 rather than coercing, so a single page slice is not reachable through a
- * family of near-miss URLs.
- */
 const PAGE_SEGMENT = /^[1-9][0-9]*$/;
 
 function parsePageSegment(segment: string): number | undefined {
@@ -55,13 +50,6 @@ export async function generateMetadata({
   });
 }
 
-/**
- * `/blog/page/<n>` — paginated index.
- *
- * Page 1 permanently redirects to `/blog` so the first slice has exactly one
- * URL. The brand gate runs first: a brand that does not own this section gets a
- * 404 rather than a redirect that advertises the section exists.
- */
 export default async function BlogPaginatedIndexPage({
   params,
 }: BlogPageParams): Promise<JSX.Element> {

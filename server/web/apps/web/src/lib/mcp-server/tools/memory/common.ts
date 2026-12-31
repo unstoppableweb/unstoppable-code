@@ -3,7 +3,6 @@ import type { OrganizationTarget } from '../../organization-target';
 import type { ToolError } from '../../tool-errors';
 import type { ServerAuthorizedToolContext } from '../../types';
 
-/** Apply connection policy before the memory-specific, non-oracular gates. */
 export async function resolveMemoryTarget(
   context: ServerAuthorizedToolContext,
   organizationId: string,
@@ -14,8 +13,6 @@ export async function resolveMemoryTarget(
 > {
   const resolved = await resolveOrganizationTarget(context, organizationId, {
     access,
-    // Role and Teams are checked by the authorized memory wrappers so their
-    // denials keep the route's empty/opaque response instead of a role error.
     minRole: null,
   });
   if (!resolved.ok && resolved.error.code === 'not_found') {

@@ -1,17 +1,3 @@
-// ---------------------------------------------------------------------------
-// Managed delegation for cloud chats (CAN-6301; cloud delegation contract
-// 04, sections 4 and 8). The `core.managedDelegation.*` web core operations
-// call these, and the agent-actions delegation tools call those operations,
-// so agents and the UI share one implementation.
-//
-// Every call acts for one parent chat its owner holds: Core shows a
-// delegation only to the session that created it and its ancestors, and
-// answers anything else as not found. A parent chat continued in place has
-// a new Core session, and its children were created under the old one, so a
-// call that names a delegation reads the session from that child's row
-// (`delegationParentCoreSessionId`); everything else uses the chat's own.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import {
@@ -86,13 +72,11 @@ import { isCoreThinkingLevel } from './thinking';
 
 const logger = loggerFor('cloud/managed-delegation');
 
-/** The parent chat a call acts for, and its owner. */
 export interface ManagedDelegationParent {
   readonly user: CurrentAccountUser;
   readonly chat: OwnedChat;
 }
 
-/** Pages `stopAll` reads at most: the lifetime cap is 512 delegations. */
 const STOP_ALL_MAX_PAGES = 6;
 
 function failure(
@@ -108,11 +92,6 @@ const notDescendant = (): {
   readonly error: AgentDelegationError;
 } => ({ ok: false, error: { ...DELEGATION_NOT_DESCENDANT_ERROR } });
 
-/**
- * A failed Core call to read or control a delegation, as the agent-facing
- * error (contract 4.0). Unlike a launch, nothing here is uncertain: a
- * timeout or 5xx is retryable, and the same call may be sent again.
- */
 export function managedDelegationErrorOf(error: unknown): AgentDelegationError {
   if (!(error instanceof CoreApiError) || error.status >= 500)
     return {
@@ -174,11 +153,6 @@ async function attempt<T>(
   }
 }
 
-/**
- * The Core session `delegationId` was created under: its child row's
- * recorded parent session when this chat claimed it, else the chat's own.
- * Null for an id Core can't have issued.
- */
 async function parentSessionFor(
   chat: OwnedChat,
   delegationId: string,
@@ -228,7 +202,6 @@ function costUsd(value: string | null): number | undefined {
   return Number.isFinite(cost) && cost >= 0 ? cost : undefined;
 }
 
-/** Who stopped a delegation, from Core's stop reason. */
 function stopFields(
   reason: string | null,
 ): Pick<
@@ -255,18 +228,10 @@ function stopFields(
   }
 }
 
-/** Model display names by Core model definition id. */
 type DelegationModelLabels = ReadonlyMap<string, string>;
 
 const NO_MODEL_LABELS: DelegationModelLabels = new Map();
 
-/**
- * The names of the model definitions the snapshots run on, as the owner's
- * model catalog labels them: a definition's `name` (CAN-6786). Core's
- * shared definitions come from the cached snapshot the picker reads; an
- * account's own, an AI gateway model's, are read only when one is missing.
- * A name that can't be read leaves its delegate on the definition id.
- */
 async function delegationModelLabels(
   accountId: string,
   snapshots: readonly CoreDelegationSnapshot[],
@@ -296,11 +261,6 @@ async function delegationModelLabels(
   return labels;
 }
 
-/**
- * Core's child harness as the desktop's harness id, so a cloud delegate's
- * card names it as a desktop one does (CAN-6787). A harness Core doesn't
- * name here reports none: the card says Not reported rather than guessing.
- */
 const CORE_HARNESS_IDS: ReadonlyMap<string, string> = new Map([
   ['CLAUDE_CODE', 'claude'],
   ['CODEX', 'codex'],
@@ -315,12 +275,6 @@ function tokenCount(value: number | null | undefined): number | undefined {
     : undefined;
 }
 
-/**
- * The child's spend as the card shows it: cost, input and output tokens.
- * Core's `totalTokens` isn't mapped. The shared usage has no total, and
- * when it exceeds input plus output the rest isn't split into cache counts
- * Core didn't report (CAN-6787).
- */
 function delegationUsage(
   usage: CoreDelegationSnapshot['usage'],
 ): AgentDelegationUsage | undefined {
@@ -340,12 +294,6 @@ function delegationUsage(
   };
 }
 
-/**
- * A gateway id the card may show as a model name: a plain provider model id
- * such as `claude-sonnet-4-5` or `openai/gpt-5`. Not an opaque `byog/` id,
- * which names a member's AI gateway model by hash, nor anything shaped like
- * a URL or with spaces.
- */
 const DISPLAYABLE_GATEWAY_ID = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/;
 
 function displayableGatewayId(gatewayId: string): string | undefined {
@@ -356,11 +304,6 @@ function displayableGatewayId(gatewayId: string): string | undefined {
     : undefined;
 }
 
-/**
- * The model the child runs on, as its card reports it (CAN-6787): Core's
- * definition id with its name, or the gateway id when Core has no name. A
- * model it can't name safely reports nothing, so the card says Not reported.
- */
 function reportedRuntimeModel(
   runtimeModel: CoreDelegationSnapshot['route']['runtimeModel'],
 ): Pick<AgentDelegationReportedRoute, 'runtimeModelId' | 'runtimeModelLabel'> {
@@ -379,7 +322,6 @@ function reportedRuntimeModel(
   };
 }
 
-/** Core's snapshot (4.13) as the shared delegation snapshot. */
 export function projectDelegationSnapshot(
   core: CoreDelegationSnapshot,
   modelLabels: DelegationModelLabels = NO_MODEL_LABELS,
@@ -410,14 +352,11 @@ export function projectDelegationSnapshot(
     ...(modelId === null ? {} : { requestedModelId: modelId }),
     ...(modelLabel === undefined ? {} : { requestedModelLabel: modelLabel }),
     ...(Object.keys(reportedRoute).length === 0 ? {} : { reportedRoute }),
-    // Omitted permissions mean read-only, as Delegate Task takes them.
     ...(core.writeGrant === 'full'
       ? { permissions: { writePaths: ['.'] } }
       : {}),
     nestedDelegation: core.nestedAllowed ? 'enabled' : 'not_enabled',
     approvalPending: core.approvalPending,
-    // `tree_limit`: behind the tree's other delegates; `vm_slot`: admitted,
-    // but the workspace machine has no free turn slot yet.
     ...(core.waitingFor === null
       ? {}
       : {
@@ -433,7 +372,6 @@ export function projectDelegationSnapshot(
   };
 }
 
-/** The brand a chat's agent actions speak for. */
 function chatBrand(chat: OwnedChat): AgentActionBrand | null {
   const brand =
     chat.catalogBrand === undefined || chat.catalogBrand === null
@@ -459,14 +397,6 @@ const EMPTY_BUNDLE: CapabilityBundleV1 = {
   warnings: [],
 };
 
-/**
- * The capability bundle a child runs with (security addendum, section 4.4):
- * the parent's active bundle when it inherits, otherwise none, always with
- * the brand's agent-actions server the parent has and a delegate's
- * guidance in place of the parent's. `delegatedChildCapabilityBundle` then
- * keeps a read-only child to that server alone. Core gives a child only the
- * bundle Canopy sends.
- */
 async function childCapabilityBundle(
   chat: OwnedChat,
   brand: AgentActionBrand,
@@ -477,7 +407,6 @@ async function childCapabilityBundle(
     where: { externalId: chat.chatId },
     select: { activeCapabilityBundleDigest: true, memoryUsedAt: true },
   });
-  // Tool reads also expose private provider context, without a memory bundle.
   if (row?.memoryUsedAt != null)
     return failure(
       'policy_blocked',
@@ -492,7 +421,6 @@ async function childCapabilityBundle(
           chatExternalId: chat.chatId,
         });
   const parentBundle = parent?.bundle ?? null;
-  // Delegates are outside the owner-only memory admission contract.
   if (parentBundle !== null && hasCapabilityBundleMemory(parentBundle))
     throw new CapabilityBundleStorageError();
   const agentActions = parentBundle?.mcpServers.find(
@@ -525,7 +453,6 @@ async function childCapabilityBundle(
     {
       writeGrant,
       toolNamespace: brand.toolNamespace,
-      // Explicit capabilities are refused before this (unsupportedSpawnField).
       assignedMcpServerNames: [],
     },
   );
@@ -547,17 +474,6 @@ async function childCapabilityBundle(
   return narrowed;
 }
 
-/**
- * The catalog model a DelegateTask `modelId` names, among those the owner's
- * library unlocks (CAN-6795). The model's Core definition id or gateway id
- * matches first; a gateway model keeps its stable id in `gatewayId` once its
- * first use made it a Core definition, so a retry naming it still matches.
- * Otherwise an agent's name for a model resolves when exactly one model
- * answers to it: by its gateway id under the provider aliases model routing
- * uses (`claude-haiku-4-5` and `claude-haiku-4.5` both name
- * `anthropic/claude-haiku-4.5`), by that id without its vendor prefix, or by
- * its label, in any case. A name two models answer to resolves to neither.
- */
 function offeredDelegateModel(
   models: readonly CloudModelOption[],
   modelId: string,
@@ -581,11 +497,6 @@ function offeredDelegateModel(
   return named.length === 1 ? named[0] : undefined;
 }
 
-/**
- * The forms a model name matches under, lowercased: itself, its canonical
- * gateway id and that id without its vendor prefix. The alias table is
- * lowercase, so the name is lowercased before it is looked up there.
- */
 function delegateModelNames(name: string): readonly string[] {
   const lowered = name.toLowerCase();
   if (lowered.length === 0) return [];
@@ -593,11 +504,6 @@ function delegateModelNames(name: string): readonly string[] {
   return [lowered, canonical, canonical.slice(canonical.indexOf('/') + 1)];
 }
 
-/**
- * Start a delegate of `parent.chat` for its agent's running turn
- * (`parentTurnId`), keyed by the agent call (`callKey`), through the child
- * row saga. Succeeds only once Core confirms the delegate is running.
- */
 export async function spawnManagedDelegation(
   parent: ManagedDelegationParent,
   input: {
@@ -624,9 +530,6 @@ export async function spawnManagedDelegation(
       'parent_unavailable',
       'This chat can’t start a delegation right now.',
     );
-  // Only a model the owner's picker offers, and one their model library
-  // unlocks, as a chat's model choice checks: never an internal definition
-  // outside the curated catalog.
   let offered: CloudModelOption | undefined;
   try {
     const catalog = await ownerModelCatalog(parent);
@@ -647,12 +550,6 @@ export async function spawnManagedDelegation(
       'route_unavailable',
       'That model isn’t available for delegates. Pick one from ListDelegates with includeModels: true.',
     );
-  // A gateway model not yet picked anywhere becomes its Core definition
-  // first, as a chat's model choice does (CAN-5811). A member's gateway
-  // model always resolves through its `byog/` id, however the agent named
-  // it, so its definition is found and synced with the current gateway
-  // settings; any other model runs on the row's own definition id, never on
-  // the name the agent wrote (CAN-6795).
   const selection =
     offered.gatewayId?.startsWith('byog/') === true
       ? offered.gatewayId
@@ -687,10 +584,6 @@ export async function spawnManagedDelegation(
     writeGrant,
   );
   if (!bundle.ok) return bundle;
-  // The tree's limits are the owner's account settings (CAN-7571), read on
-  // every create at any depth and never taken from the call, so a delegate
-  // can't raise them. Core keeps the newest on the tree's root, so a change
-  // reaches the next admission only.
   let limits: { readonly maxConcurrent: number; readonly maxDepth: number };
   try {
     const settings = await readAccountDelegationSettings(parent.user);
@@ -734,7 +627,6 @@ export async function spawnManagedDelegation(
     },
   });
   if (!created.ok) return { ok: false, error: created.error };
-  // The card names the model as the picker the agent chose it from does.
   const label = offered.label.trim();
   return {
     ok: true,
@@ -747,7 +639,6 @@ export async function spawnManagedDelegation(
   };
 }
 
-/** One delegation of the parent chat's tree. */
 export async function getManagedDelegation(
   parent: ManagedDelegationParent,
   delegationId: string,
@@ -768,10 +659,6 @@ export async function getManagedDelegation(
   return { ok: true, value: projectDelegationSnapshot(read.value, labels) };
 }
 
-/**
- * One page of the live delegations below the parent chat (or below
- * `underDelegationId`, one of them), newest first.
- */
 export async function listManagedDelegations(
   parent: ManagedDelegationParent,
   query: { readonly underDelegationId?: string; readonly cursor?: string },
@@ -864,11 +751,6 @@ function isNoResult(error: unknown): boolean {
   );
 }
 
-/**
- * A settled result of one delegate, by `resultIndex` or the latest. Without
- * a settled result yet, the latest read answers `result: null` with the
- * delegate's current run; a named `resultIndex` it doesn't have is refused.
- */
 export async function readManagedDelegationOutput(
   parent: ManagedDelegationParent,
   request: GetDelegateOutputRequest,
@@ -922,11 +804,6 @@ export async function readManagedDelegationOutput(
   };
 }
 
-/**
- * A follow-up, steer or interrupt to one delegate. `operationId` keys the
- * run in Core, so a retry reaches the run it already started. The sender is
- * the parent's agent, or the user for a call from the UI.
- */
 export async function messageManagedDelegation(
   parent: ManagedDelegationParent,
   request: MessageDelegateRequest,
@@ -952,9 +829,6 @@ export async function messageManagedDelegation(
         },
       };
     } catch (error) {
-      // Core's interrupt takes no request id, so a retry after an answer
-      // that was lost would interrupt whatever runs by then, perhaps a later
-      // run. Say so rather than offer the retry.
       if (!(error instanceof CoreApiError) || error.status >= 500)
         return failure(
           'launch_uncertain',
@@ -968,7 +842,6 @@ export async function messageManagedDelegation(
       'capability_unavailable',
       'A delegate’s write access is fixed for its life. Leave out permissions.',
     );
-  // A follow-up or steer starts a run, which a running Stop all refuses.
   if (await stopAllRunning(parent.chat.chatId)) return stopAllInProgress();
   const receipt = await attempt(() =>
     core.messageAgentDelegation(
@@ -998,10 +871,6 @@ export async function messageManagedDelegation(
     : receipt;
 }
 
-/**
- * Stops one delegate: by the parent's agent, or by the user from the UI.
- * Acceptance doesn't prove its harness has stopped.
- */
 export async function stopManagedDelegation(
   parent: ManagedDelegationParent,
   delegationId: string,
@@ -1020,20 +889,11 @@ export async function stopManagedDelegation(
   return stopped.ok ? { ok: true, value: { accepted: true } } : stopped;
 }
 
-/**
- * Stops every live delegate of the parent chat's current session, as the
- * user. Only delegates: the chat's own background work keeps running, as
- * desktop's Stop all delegates leaves it. A delegate Core already closed is
- * skipped. Each stop is its own Core call, so a delegate started while this
- * runs may survive it; the caller that must not leave one (archiving the
- * chat) refuses new delegates first.
- */
 export async function stopAllManagedDelegations(
   parent: {
     readonly chat: Pick<OwnedChat, 'accountId' | 'coreAgentSessionId'>;
   },
   options: {
-    /** Checked before each stop; false ends the pass without stopping more. */
     readonly stillWanted?: () => Promise<boolean>;
   } = {},
 ): Promise<AgentDelegationResult<{ readonly stopped: number }>> {
@@ -1049,7 +909,6 @@ export async function stopAllManagedDelegations(
     );
     if (!listed.ok) return listed;
     for (const delegation of listed.value.items) {
-      // Stopping a delegate stops its own delegates with it.
       if (delegation.parentDelegationId !== null) continue;
       if (delegation.state === 'closed') continue;
       if (options.stillWanted !== undefined && !(await options.stillWanted()))
@@ -1078,14 +937,10 @@ export async function stopAllManagedDelegations(
   return { ok: true, value: { stopped } };
 }
 
-/** How long one user Stop all fences the chat's new delegates at most. */
 export const STOP_ALL_FENCE_MS = 120_000;
-/** Rounds of stops one user Stop all runs before it gives the fence up. */
 const STOP_ALL_ROUNDS = 4;
-/** How long a round waits for a delegate claimed before the fence to show. */
 const STOP_ALL_SETTLE_MS = 1_000;
 
-/** Desktop's refusal while a stop-all runs, for the agent and the UI. */
 export function stopAllInProgress(): AgentDelegationResult<never> {
   return failure(
     'policy_blocked',
@@ -1094,7 +949,6 @@ export function stopAllInProgress(): AgentDelegationResult<never> {
   );
 }
 
-/** Whether a user Stop all holds the chat's fence now. */
 async function stopAllRunning(chatId: string): Promise<boolean> {
   const row = await prisma.cloudChat.findUnique({
     where: { externalId: chatId },
@@ -1104,13 +958,6 @@ async function stopAllRunning(chatId: string): Promise<boolean> {
   return until instanceof Date && until.getTime() > Date.now();
 }
 
-/**
- * Takes the chat's Stop all fence under its workspace lock, the lock a
- * delegate's claim takes, so every claim after this one sees it. A Stop all
- * that finds another one's fence up joins it: it stops under that fence and
- * leaves it to its owner (`owned: false`), so overlapping requests never
- * clear each other's fence. Null when the chat's row is gone.
- */
 async function holdStopAllFence(
   chatId: string,
 ): Promise<{ readonly until: Date; readonly owned: boolean } | null> {
@@ -1137,17 +984,9 @@ async function holdStopAllFence(
   });
 }
 
-/** How long a joined Stop all waits for the running one, at most. */
 const STOP_ALL_JOIN_WAIT_MS = 30_000;
 const STOP_ALL_JOIN_POLL_MS = 500;
 
-/**
- * Waits until the running Stop all releases the chat's fence (or its lease
- * runs out, or the wait does), then answers as joined: the running pass
- * reports what it stopped, this one stops nothing itself. It succeeds only
- * when nothing is live by then: the running pass may have failed or given
- * up, and the user then tries again.
- */
 async function awaitRunningStopAll(
   chat: Pick<OwnedChat, 'chatId' | 'accountId' | 'coreAgentSessionId'>,
 ): Promise<AgentDelegationResult<{ readonly stopped: number }>> {
@@ -1162,7 +1001,6 @@ async function awaitRunningStopAll(
   return { ok: true, value: { stopped: 0 } };
 }
 
-/** A Stop all that couldn't leave the chat quiet: retryable. */
 function stillRunning(): AgentDelegationResult<never> {
   return failure(
     'runtime_error',
@@ -1171,7 +1009,6 @@ function stillRunning(): AgentDelegationResult<never> {
   );
 }
 
-/** Drops the fence this pass holds; a later Stop all's own lease stays. */
 async function releaseStopAllFence(chatId: string, until: Date): Promise<void> {
   await prisma.cloudChat.updateMany({
     where: { externalId: chatId, delegationStopAllUntil: until },
@@ -1179,12 +1016,6 @@ async function releaseStopAllFence(chatId: string, until: Date): Promise<void> {
   });
 }
 
-/**
- * Delegates the chat claimed that Core hasn't shown live yet: a claim the
- * fence came too late for, still on its way to Core. A claim older than the
- * claim lease belongs to a spawn that failed, which the delegation sweep
- * closes; it can't start a delegate behind the fence (activation refuses).
- */
 async function claimsInFlight(chatId: string): Promise<boolean> {
   const claimed = await prisma.cloudChat.count({
     where: {
@@ -1200,7 +1031,6 @@ async function claimsInFlight(chatId: string): Promise<boolean> {
   return claimed > 0;
 }
 
-/** Whether any direct delegate of the chat's session is still open. */
 async function anyLiveDelegate(
   chat: Pick<OwnedChat, 'accountId' | 'coreAgentSessionId'>,
 ): Promise<AgentDelegationResult<boolean>> {
@@ -1221,31 +1051,14 @@ async function anyLiveDelegate(
   };
 }
 
-/**
- * The user's Stop all delegates (desktop's `stopAllUnderFence`): the chat's
- * new delegates, follow-ups and steers are refused while it runs, and it
- * stops round after round until nothing is live and no claim is on its way,
- * so a delegate started just before it is stopped too. When nothing runs but
- * a claim is still pending after the last round (a spawn that failed and
- * awaits the sweep), it succeeds and leaves the fence to its lease, so that
- * claim can't start a delegate meanwhile. A Stop all requested while one
- * runs waits for it instead of running a second pass, and succeeds only
- * if nothing is live by then. Core keeps no stop-all fence of its own yet,
- * so the fence is this chat's row.
- */
 export async function stopAllManagedDelegationsUnderFence(
   parent: ManagedDelegationParent,
 ): Promise<AgentDelegationResult<{ readonly stopped: number }>> {
   const { chat } = parent;
   const fence = await holdStopAllFence(chat.chatId);
   if (fence === null) return notDescendant();
-  // Another Stop all owns the fence: one pass stops the chat, so this one
-  // waits for it rather than run a second pass the owner's release would
-  // leave unfenced (desktop's stop-all join).
   if (!fence.owned) return awaitRunningStopAll(chat);
   let stopped = 0;
-  // Claims still on their way when the rounds end keep the fence up until
-  // its lease runs out, so their activation is refused rather than started.
   let keepFence = false;
   try {
     for (let round = 0; round < STOP_ALL_ROUNDS; round += 1) {
@@ -1257,13 +1070,8 @@ export async function stopAllManagedDelegationsUnderFence(
         claimsInFlight(chat.chatId),
       ]);
       if (!live.ok) return live;
-      // Stopped delegates close in Core at once: one still open started late,
-      // and the next round stops it. A claim still on its way is refused at
-      // activation while the fence holds, or listed by a later round.
       if (!live.value) {
         if (!inFlight) return { ok: true, value: { stopped } };
-        // Nothing runs: a claim that never reaches Core (a failed spawn)
-        // mustn't fail the stop.
         if (round === STOP_ALL_ROUNDS - 1) {
           keepFence = true;
           return { ok: true, value: { stopped } };
@@ -1277,7 +1085,6 @@ export async function stopAllManagedDelegationsUnderFence(
     if (!keepFence)
       await releaseStopAllFence(chat.chatId, fence.until).catch(
         (error: unknown) => {
-          // The lease runs out by itself.
           logger.warn('stop-all fence release failed', {
             error: error instanceof Error ? error.message : String(error),
           });
@@ -1286,15 +1093,10 @@ export async function stopAllManagedDelegationsUnderFence(
   }
 }
 
-/** Core's `clientRequestId` for a keyed request: at most 256 characters. */
 export function delegationClientRequestId(key: string): string {
   return createHash('sha256').update(key, 'utf8').digest('hex');
 }
 
-/**
- * A delegate's request for steering from its parent, as the delegate. Core
- * records it and wakes the parent; the delegate doesn't wait.
- */
 export async function requestManagedDelegationSteering(
   child: {
     readonly accountId: string;
@@ -1315,7 +1117,6 @@ export async function requestManagedDelegationSteering(
     : receipt;
 }
 
-/** The owner's cloud model catalog, as a chat's model picker reads it. */
 async function ownerModelCatalog(
   parent: ManagedDelegationParent,
 ): Promise<Awaited<ReturnType<typeof loadCloudModelCatalogForUser>>> {
@@ -1330,14 +1131,6 @@ async function ownerModelCatalog(
   });
 }
 
-/**
- * The models a delegate of `chat` can run on, from the owner's cloud model
- * catalog (advisory: Core rechecks the route at launch). Production runs
- * Claude delegates only: Core refuses a Codex-routed child unless the
- * deployment allows it (security addendum, section 4.3), so those models are
- * listed with their availability unknown. Configured Agents don't run as
- * cloud delegates: Core's create takes a model only.
- */
 export async function listManagedDelegationModels(
   parent: ManagedDelegationParent,
 ): Promise<AgentDelegationResult<DelegationModelDiscovery>> {
@@ -1400,11 +1193,6 @@ export async function listManagedDelegationModels(
   }
 }
 
-/**
- * The Core session of `chatId` when it is a live delegate row its owner
- * holds (CAN-6298), for the delegate's own steering requests. Null for any
- * other chat.
- */
 export async function delegatedChildSession(
   user: Pick<CurrentAccountUser, 'id'>,
   chatId: string,
@@ -1438,18 +1226,6 @@ export async function delegatedChildSession(
       };
 }
 
-/**
- * After a chat is archived, deleted or closed as a tab (contract 6.2): stops
- * the live delegates it started (`chat`), or that any chat of its task
- * started when the whole task retired (`task`), then
- * archives their rows Core has activated. Rows not yet activated are the
- * delegation sweep's: it closes their keys in Core first. It runs once the
- * lifecycle change committed, so a refused change stops nothing, and an
- * archived parent already refuses new delegates (the claim rechecks it), so
- * none can start behind the stop. Best effort and never throws: an
- * unreachable Core is logged, and a delegate may then run on until its turn
- * ends, within its tree's limits.
- */
 export async function stopDelegatesOfRetiredChat(
   userId: number,
   chatExternalId: string,
@@ -1459,8 +1235,6 @@ export async function stopDelegatesOfRetiredChat(
   const chatId = chatExternalId.toLowerCase();
   try {
     const owner = { workspace: { account: { userId } } };
-    // Only a change that left the chat archived: a replay of an earlier
-    // change to a chat restored since stops nothing.
     const parents = await prisma.cloudChat.findMany({
       where: {
         ...owner,
@@ -1478,8 +1252,6 @@ export async function stopDelegatesOfRetiredChat(
       },
     });
     if (parents.length === 0) return;
-    // Whatever their rows' state: a task's archive takes its delegates'
-    // rows along (they are tabs of the task), but not their Core sessions.
     const children = await prisma.cloudChat.findMany({
       where: {
         ...owner,
@@ -1494,8 +1266,6 @@ export async function stopDelegatesOfRetiredChat(
         .map((child) => child.id);
       if (childRowIds.length === 0 || parent.coreAgentSessionId === '')
         continue;
-      // A restore in the meantime keeps the same Core session: stop nothing
-      // more once the chat is live again.
       const stillRetired = async (): Promise<boolean> =>
         (await prisma.cloudChat.findFirst({
           where: { externalId: parent.externalId, archivedAt: { not: null } },

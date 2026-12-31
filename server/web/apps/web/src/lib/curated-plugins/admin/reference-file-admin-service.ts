@@ -19,19 +19,11 @@ import { Prisma } from '../../../../generated/client';
 
 const logger = loggerFor('curated-plugin-catalog-admin');
 
-/**
- * List projection. Deliberately omits `content`: a reference file holds up to
- * 500,000 characters, so selecting bodies here would make one admin list call
- * materialize the entire corpus. `contentHash`/`size` are enough for the list
- * UI; the detail read below returns the body.
- */
 const REFERENCE_FILE_SUMMARY_SELECT = {
   key: true,
   description: true,
   contentHash: true,
   size: true,
-  // INTERNAL USE ONLY: this select belongs exclusively to authenticated
-  // admin services/routes. Never add internalNotes to a public select.
   internalNotes: true,
   skillFiles: {
     select: { curatedSkill: { select: { key: true } } },
@@ -41,7 +33,6 @@ const REFERENCE_FILE_SUMMARY_SELECT = {
   updatedAt: true,
 } satisfies Prisma.CuratedReferenceFileSelect;
 
-/** Single-row projection: the summary plus the file body. */
 const ADMIN_REFERENCE_FILE_SELECT = {
   ...REFERENCE_FILE_SUMMARY_SELECT,
   content: true,
@@ -59,11 +50,8 @@ export interface AdminCuratedReferenceFileListItem {
   key: string;
   description: string | null;
   contentHash: string;
-  /** UTF-8 byte length of the file body. */
   size: number;
-  /** INTERNAL USE ONLY. Returned only from authenticated admin routes. */
   internalNotes: string | null;
-  /** Keys of every skill that mounts this file, deduplicated and sorted. */
   linkedSkillKeys: string[];
   createdAt: string;
   updatedAt: string;
@@ -73,10 +61,6 @@ export interface AdminCuratedReferenceFileView extends AdminCuratedReferenceFile
   content: string;
 }
 
-/**
- * Fields are copied explicitly rather than spread so a detail row passed in
- * here can never leak its `content` into a list payload.
- */
 function toListView(
   row: ReferenceFileSummaryRow,
 ): AdminCuratedReferenceFileListItem {
@@ -172,11 +156,6 @@ export async function createCuratedReferenceFile(
   return toAdminView(row);
 }
 
-/**
- * Patches a reference file. A content change re-hashes the file and cascades
- * to every skill that mounts it and every plugin bundling those skills, all
- * inside one transaction so no consumer can observe a half-updated chain.
- */
 export async function updateCuratedReferenceFile(
   identifier: ReferenceFileIdentifier,
   patch: UpdateCuratedReferenceFileBody,
@@ -184,10 +163,6 @@ export async function updateCuratedReferenceFile(
 ): Promise<AdminCuratedReferenceFileView> {
   const result = await prisma.$transaction(async (tx) => {
     const catalogDeadline = createCuratedPluginGlobalRefreshDeadline();
-    // Content changes participate in the global projection catalog. Take the
-    // fence before even deciding whether the supplied bytes are a no-op: a
-    // stale comparison made ahead of the fence can otherwise overwrite a
-    // newer helper body without running its cascade.
     if (patch.content !== undefined) {
       await lockCuratedPluginProjectionCatalog(tx, [], {
         deadline: catalogDeadline,
@@ -234,10 +209,6 @@ export async function updateCuratedReferenceFile(
   return toAdminView(result.row);
 }
 
-/**
- * Hard-deletes an unreferenced reference file. Deleting a mounted file would
- * orphan skill file rows, so a linked file is a 409 instead.
- */
 export async function deleteCuratedReferenceFile(
   identifier: ReferenceFileIdentifier,
   adminId: number,

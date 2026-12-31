@@ -3,7 +3,6 @@ import type { CloudWorktreeSummaryDto } from '@/lib/cloud/cloud-worktree-contrac
 import type { WebCoreSession } from '@/lib/web-core/connections';
 import { WebCoreError } from '@/lib/web-core/operations';
 
-/** A handler's answer or its typed refusal, so tests assert on either. */
 export type Outcome<Result> =
   | { readonly ok: true; readonly result: Result }
   | { readonly ok: false; readonly error: CanopyErrorPayload };
@@ -19,7 +18,6 @@ export async function outcome<Result>(
   }
 }
 
-/** A READY cloud worktree `wt-1` with one repository, as its summary reads. */
 export function cloudWorktreeSummary(
   overrides: Partial<CloudWorktreeSummaryDto> = {},
 ): CloudWorktreeSummaryDto {
@@ -63,7 +61,6 @@ export function cloudWorktreeSummary(
   };
 }
 
-/** A signed-in user's session on the canopy brand. */
 export function webCoreTestSession(userId: number): WebCoreSession {
   return {
     auth: { kind: 'browser', sessionId: 1 },

@@ -2,10 +2,6 @@ import type { FeedItemType } from '@canopy/protocol';
 import type { FeedCursorPayload } from '@/lib/feed/feed-types';
 import { canonicalUuidSchema } from './common';
 
-// UUID v5 uses fixed version/variant bits, leaving 122 bits for the activity
-// cursor payload: asOf(42) + occurredAt(42) + sourceId(31) + itemType(4) +
-// namespace(3). Times are milliseconds after the Unix epoch, through the
-// largest instant representable by 42 unsigned bits (in 2109).
 const CURSOR_TIME_BITS = BigInt(42);
 const CURSOR_SOURCE_ID_BITS = BigInt(31);
 const CURSOR_ITEM_TYPE_BITS = BigInt(4);
@@ -21,10 +17,6 @@ const ACTIVITY_CURSOR_NAMESPACE = BigInt(0b101);
 
 type ActivityCursorInput = Omit<FeedCursorPayload, 'v'> & { v: number };
 
-/**
- * Explicit stable codes. Do not derive these from FEED_ITEM_TYPES order: these
- * values are part of the opaque UUID cursor wire format.
- */
 const FEED_ITEM_TYPE_CODES = {
   pr_opened: 0,
   pr_merged: 1,
@@ -81,8 +73,6 @@ function timestampMilliseconds(value: string): bigint | null {
   ) {
     return null;
   }
-  // Cursor payloads are produced from Date#toISOString by the feed service.
-  // Requiring that canonical form makes re-encoding lossless to the millisecond.
   try {
     if (new Date(milliseconds).toISOString() !== value) return null;
   } catch {
@@ -163,7 +153,6 @@ function payloadFromUuid(cursor: string): bigint | null {
   return payload;
 }
 
-/** Encodes a feed key as a deterministic, reversible canonical UUID v5. */
 export function encodeActivityCursor(
   payload: ActivityCursorInput,
 ): string | null {
@@ -173,7 +162,6 @@ export function encodeActivityCursor(
   return canonicalUuidSchema.safeParse(cursor).success ? cursor : null;
 }
 
-/** Decodes only this activity cursor namespace and its supported field ranges. */
 export function decodeActivityCursor(cursor: string): FeedCursorPayload | null {
   const packed = payloadFromUuid(cursor);
   if (packed === null) return null;

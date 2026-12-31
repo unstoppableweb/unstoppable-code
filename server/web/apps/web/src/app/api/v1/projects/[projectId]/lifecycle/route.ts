@@ -9,7 +9,6 @@ interface RouteContext {
   params: Promise<{ projectId: string }>;
 }
 
-/** Archive, restore or delete one of the caller's Personal projects. */
 export const POST = v1Route(
   'projects/[projectId]/lifecycle',
   async (request: Request, context: RouteContext): Promise<Response> => {

@@ -21,11 +21,6 @@ import {
   type OrganizationExternalAgentAccessWire,
 } from './organization-reach';
 
-/**
- * Effective D8 values keyed by organization external ID. A missing config
- * row (and Personal, which never has one) is `allowed`. Without `db` it reads
- * through the shared client.
- */
 export async function readExternalAgentAccess(
   db: Pick<OAuthDb, 'organizationConfig'> | undefined,
   organizationExternalIds: readonly string[],
@@ -79,11 +74,6 @@ async function recordIncluded(
   });
 }
 
-/**
- * Insert the missing inclusion rows and audit each new one. An inserted row is
- * also the owner-notice outbox record; an existing row (and its exclusion) is
- * never reset.
- */
 async function insertInclusions(
   tx: OAuthDb,
   input: {
@@ -119,14 +109,6 @@ async function insertInclusions(
   }
 }
 
-/**
- * Run in the transaction that commits a connection's policy (consent,
- * reauthorization, dashboard edit). Refuses a newly selected organization
- * whose owner set D8 to not allowed, then records the first inclusion of each
- * current non-Personal membership the policy covers. Only the person's own
- * memberships are checked, so the result never reveals another organization's
- * setting; other selected IDs reach nothing.
- */
 export async function stageOrganizationInclusions(
   tx: OAuthDb,
   input: {
@@ -183,11 +165,6 @@ export async function stageOrganizationInclusions(
   return { ok: true };
 }
 
-/**
- * Run in the transaction that adds a membership (invitation join,
- * organization creation): every live connection of that person whose policy
- * covers and reaches the new organization records its first inclusion.
- */
 export async function stageMembershipInclusions(
   tx: OAuthDb,
   input: {
@@ -272,7 +249,6 @@ async function ensureInclusionIn(
     ],
     now: input.now,
   });
-  // Either this call or a concurrent authorization inserted it.
   const row = await tx.agentConnectionOrganizationAccess.findUnique({
     where,
     select: INCLUSION_SELECT,
@@ -281,14 +257,6 @@ async function ensureInclusionIn(
   return row;
 }
 
-/**
- * The repair path for one organization-targeted authorization: return the
- * inclusion row, first recording it (and its notice) when a covered
- * membership was never staged. Callers must already have checked membership,
- * coverage and non-Personal. Pass `db` when the caller already holds a
- * transaction (for example the confirmation service, which locks the
- * connection row); a separate transaction would wait on that lock.
- */
 export async function ensureOrganizationInclusion(
   input: EnsureInclusionInput & { db?: OAuthDb },
 ): Promise<{ ownerRemovedAt: Date | null }> {

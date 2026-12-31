@@ -1,11 +1,3 @@
-// The object storage factory (CAN-7960).
-//
-// Only the loaded backend module is cached. Bucket config and SDK clients are
-// resolved on every call, as the storage modules did before the port, so
-// tests that mock `@/lib/gcp/runtime-storage` or change `process.env` between
-// cases keep working. Each backend is reached through a literal-specifier
-// `import()`, so a self-hosted server never evaluates the Google Cloud SDK.
-
 import type { EnvSource } from '@/lib/config/env';
 import {
   resolveStorageBackend,
@@ -39,13 +31,11 @@ function loadBackend(
       pending = import('./backends/s3');
       break;
   }
-  // A failed load is retried on the next call rather than cached.
   pending.catch(() => loaded.delete(backend));
   loaded.set(backend, pending);
   return pending;
 }
 
-/** The active backend's store for `store`. */
 export async function getObjectStore(
   store: ObjectStoreName,
   env: EnvSource = process.env,
@@ -55,7 +45,6 @@ export async function getObjectStore(
   return backendModule.openObjectStore(store, env);
 }
 
-/** The active backend; throws on an invalid setting. */
 export function activeStorageBackend(
   env: EnvSource = process.env,
 ): StorageBackend {

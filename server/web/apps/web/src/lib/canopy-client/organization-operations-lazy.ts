@@ -4,9 +4,6 @@ import type {
   upgradePersonalOrganizationViaSession as Upgrade,
 } from './organization-operations';
 
-// Team creation and invitations run only from the team dialogs, so the
-// clients load these transports on first use, not with every route.
-
 export async function upgradePersonalOrganizationViaSession(
   ...args: Parameters<typeof Upgrade>
 ): ReturnType<typeof Upgrade> {

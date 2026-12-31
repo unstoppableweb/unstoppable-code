@@ -71,44 +71,14 @@ import {
   refreshCatalogHarnessCompatibility,
 } from './catalog-harness-compatibility';
 
-/**
- * Cloud capability catalog (REG-2782): the server-side counterpart of the
- * desktop `portal.chat.list_plugin_catalog` inventory. It reuses the
- * {@link RemoteControlPluginCatalog} wire shape exactly so the existing web picker
- * can consume cloud rows without a parallel component path, and so the
- * `sourceId`/`skillName`, `marketplaceId`/`pluginName`, and
- * `serverId`/`configId` selection keys flow verbatim into
- * `RemoteControlChatTabPluginSelections` and, from there, into the capability bundle
- * producer.
- */
-
-/**
- * Wire version of the capability catalog response. Bump only on breaking
- * shape changes; additive optional fields do not require a bump.
- */
 export const CAPABILITY_CATALOG_API_VERSION = 1;
 
-/**
- * `sourceId` for skills backed by `CustomSkill` rows (user/team/org shared
- * skills). The paired `skillName` is the skill's `externalId` UUID — stable
- * across renames, unlike the display name.
- */
 export { CLOUD_CUSTOM_SKILL_SOURCE_ID };
 
-/**
- * `sourceId` for skills backed by `CuratedSkill` rows. The paired `skillName`
- * is the curated skill's stable `key`.
- */
 export { CLOUD_CURATED_SKILL_SOURCE_ID };
 
-// Browser-safe so client launchers (CAN-4359) name the same runtime ids.
 export { CLOUD_CURATED_MCP_CONFIG_ID, CLOUD_CURATED_PLUGIN_MARKETPLACE_ID };
 
-/**
- * The selection refs of the curated MCP servers a curated plugin links
- * (`CuratedPluginMcpServer`, in link order): the servers the plugin brings
- * to a chat, resolved like direct selections under the one curated config.
- */
 export function curatedPluginMcpServerRefs(
   serverKeys: readonly string[],
 ): { serverId: string; configId: string }[] {
@@ -118,26 +88,13 @@ export function curatedPluginMcpServerRefs(
   }));
 }
 
-/**
- * Description suffix for curated MCP servers whose `oauthHints` or
- * `requiredConfigFields` indicate an account connection is required. The
- * flag-off and guest catalogs annotate those servers, which the bundle
- * producer then skips with a warning. With account connections on, the
- * per-user projection shows the plain description and the server's
- * connection state instead; a connected server is bundled through the web
- * MCP proxy (REG-3037).
- */
 export const CAPABILITY_CATALOG_AUTH_REQUIRED_SUFFIX =
   ' (needs an account connection)';
 
-/** Source label for USER-owned custom skills. */
 const MY_SKILLS_SOURCE_LABEL = 'My skills';
-/** Fallback source labels when the owning team/org row carries no name. */
 const TEAM_SKILLS_SOURCE_LABEL = 'Team skills';
 const ORGANIZATION_SKILLS_SOURCE_LABEL = 'Organization skills';
-/** Source label for curated skills and marketplace label for curated plugins. */
 const CURATED_SOURCE_LABEL = 'Curated';
-/** Stable unified-source label shared by every account-scoped custom skill. */
 const CUSTOM_SOURCE_LABEL = 'Custom skills';
 const MARKETPLACE_CLOUD_UNAVAILABLE_SUFFIX =
   ' (not yet available in cloud sessions)';
@@ -148,7 +105,6 @@ export function marketplaceCatalogSourceId(externalId: string): string {
   return `marketplace:${externalId}`;
 }
 
-/** Response wrapper served by `[brandNamespace]/capabilities/catalog`. */
 export interface CapabilityCatalogResponse {
   version: number;
   marketplacesEnabled: boolean;
@@ -247,9 +203,7 @@ function skillUnifiedEntry(
   };
 }
 
-/** The owning cloud workspace a catalog read is scoped to (CAN-3458). */
 export interface CapabilityCatalogWorkspaceScope {
-  /** Internal owner organization id; null = Personal. */
   readonly ownerOrganizationId: number | null;
   readonly ownerUserId?: number | null;
 }
@@ -279,8 +233,6 @@ async function listVisibleCustomSkills(
       refreshCatalogHarnessCompatibility(
         `custom-skill:${row.externalId}`,
         row.contentHash,
-        // The stored content hash is the SHA-256 of the whole document, so
-        // emptiness is exact without loading the body on each catalog read.
         {
           kind: 'skill',
           complete: true,
@@ -300,12 +252,6 @@ async function listVisibleCustomSkills(
   };
 }
 
-/**
- * Curated skills reachable for a brand: active skills linked to at least one
- * brand-visible curated plugin. Curated skills have no brand link of their
- * own — plugin membership is what scopes them to a brand, mirroring how the
- * desktop only ever sees curated skills through the plugin catalog.
- */
 async function listBrandCuratedSkills(
   brandExternalId: string,
 ): Promise<RemoteControlPluginCatalogSkill[]> {
@@ -321,7 +267,6 @@ async function listBrandCuratedSkills(
       name: true,
       shortDescription: true,
       contentHash: true,
-      // Compatibility reads only the skill definition.
       files: {
         where: { path: 'SKILL.md' },
         select: {
@@ -517,10 +462,6 @@ async function listBrandCuratedPlugins(
             codexTreeManifest: true,
           },
         });
-  // Fence the entire artifact row set after it has been read. If an old or
-  // concurrent writer invalidated the catalog between the singleton read and
-  // the rows, suppress every derived inventory consistently rather than
-  // serving a partial mix of projection generations.
   const projectionGenerationCurrent =
     projectionSnapshot !== null &&
     (await isCuratedPluginProjectionCatalogGenerationCurrent(
@@ -615,8 +556,6 @@ async function listBrandCuratedPlugins(
         lastUpdated: plugin.updatedAt,
         memberSummary: summary,
         ...(inventory ? { memberInventory: inventory } : {}),
-        // Always present, whatever the artifacts: the servers are what sign-in
-        // and the chat's MCP Servers card read, not the member inventory.
         mcpServerRefs: curatedPluginMcpServerRefs(plugin.mcpServers),
         selectionRef: {
           type: 'marketplace-plugin',
@@ -676,9 +615,6 @@ async function listMarketplacePlugins(
               scope.ownerOrganizationId,
               scope.ownerUserId ?? null,
             ),
-        // ERROR may describe a failed refresh while the last confirmed
-        // snapshot remains intact. Only marketplaces with no promoted
-        // revision (initial sync not yet successful) stay out of the catalog.
         { pinnedRevision: { not: null } },
       ],
     },
@@ -820,10 +756,6 @@ async function listMarketplacePlugins(
   return { plugins, entries };
 }
 
-/**
- * Shared with the bundle producer so the catalog annotation and the producer
- * skip-with-warning rule can never drift apart.
- */
 export const curatedMcpServerRequiresConnection = curatedMcpRequiresConnection;
 
 const DESKTOP_ONLY_STATE: Pick<
@@ -856,8 +788,6 @@ async function listBrandCuratedMcpServers(
         : server.shortDescription,
       transport: 'http',
       ...(server.urlOptions ? { urlOptions: server.urlOptions } : {}),
-      // Brand-wide, so it holds for guests and with account connections off
-      // too; the per-user projection below keeps it (REG-3035).
       ...(curatedMcpDesktopOnly(server) ? DESKTOP_ONLY_STATE : {}),
     }),
   );
@@ -956,41 +886,11 @@ function loadCuratedCatalog(
   return pending;
 }
 
-/**
- * Drop this process's curated catalog snapshots after a curated catalog write,
- * so a server, skill, or plugin an admin removed stops being offered at once
- * here; other processes catch up within the snapshot window.
- */
 export function invalidateCuratedCapabilityCatalog(): void {
   curatedSnapshots.clear();
   curatedRequests.clear();
 }
 
-/**
- * Builds the cloud capability catalog for one authenticated API user and
- * resolved brand.
- *
- * Tiering: guest keys (`apiKeySource === 'GUEST'`) get curated defaults only —
- * curated skills, popular curated MCP servers, and curated plugins — never
- * account-scoped custom skills. Full accounts additionally get every custom
- * skill their `buildCustomSkillVisibilityWhere` visibility allows (own, team,
- * org).
- *
- * Plugin members remain in `skills` for direct selections and slash commands;
- * `entries` lists standalone custom skills and whole plugins for discovery.
- *
- * `collections` is intentionally `[]` for now: cloud `SkillCollection` rows
- * exist, but the bundle producer cannot resolve collection selections yet, so
- * advertising them here would offer selections that silently do nothing.
- *
- * `scope` (CAN-3458) narrows custom skills and marketplaces to one cloud
- * workspace's owner lanes — the same lanes its chats' bundles resolve in — so
- * the picker never offers content the bundle would drop. Cloud workspace
- * surfaces (composer, activity rail, onboarding) always pass it. Omitted keeps
- * the all-organizations union for non-workspace callers: the v1 desktop
- * catalog, workspace-template ref resolution, and reads with no owned
- * workspace (shared-with-me rows).
- */
 export async function buildCapabilityCatalog(
   user: CurrentCanopyApiUser,
   brandExternalId: string,
@@ -1017,7 +917,6 @@ export async function buildCapabilityCatalog(
     mcp: cachedMcpCatalog,
   } = curatedCatalog;
 
-  // Account state must never enter the brand-wide curated cache.
   let mcpCatalog = cachedMcpCatalog;
   if (!isGuest) {
     const connections = await listConnections(user);
@@ -1026,9 +925,6 @@ export async function buildCapabilityCatalog(
       configId: string,
       definition?: CuratedMcpServerEntry,
     ): RemoteControlMcpConnectionMetadata => {
-      // A desktop's own server names exactly one row. A curated row reaches
-      // the person's default account when they have none under its own
-      // config id (CAN-6226), as the bundle does.
       const connection = isDesktopServerKey(serverKey)
         ? connections.find(
             (row) =>
@@ -1088,8 +984,6 @@ export async function buildCapabilityCatalog(
         cachedMcpCatalog.definitions[index],
       ),
     }));
-    // Several accounts of one curated connector (CAN-6226): one row per
-    // account, named by the account (see planCatalogAccountRows).
     const accountRows = planCatalogAccountRows(
       servers.map((server, index) => ({
         serverId: server.serverId,
@@ -1135,17 +1029,12 @@ export async function buildCapabilityCatalog(
         ...info,
       });
     }
-    // A desktop's own servers (CAN-6176 reach-back) list beside custom
-    // ones, available only while that desktop says it can serve them.
     const desktopServing = connections.some((row) => row.kind === 'DESKTOP')
       ? await desktopServingByConnection(user.id)
       : new Map<string, DesktopServing>();
     for (const connection of connections.filter(
       (row) => row.kind === 'CUSTOM' || row.kind === 'DESKTOP',
     )) {
-      // A desktop that reports serving state (CAN-6659) fails closed: its
-      // server is usable in a cloud chat only once its current connection
-      // reported it ready. An older desktop's is usable while it's online.
       const info = {
         ...metadata(connection.serverKey, connection.configId),
         ...(connection.kind === 'DESKTOP'

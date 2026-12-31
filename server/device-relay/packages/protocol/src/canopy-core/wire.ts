@@ -29,7 +29,6 @@ import { CanopyEventNameSchema, CanopyOperationNameSchema } from './names';
 
 export const CANOPY_JSON_RPC_VERSION = '2.0';
 
-/** Frozen operation-error mapping (protocol README §Frozen JSON-RPC error-code mapping). */
 export const CANOPY_JSON_RPC_ERROR_CODES = {
   invalid_argument: -32602,
   unauthenticated: -32001,
@@ -46,7 +45,6 @@ export const CANOPY_JSON_RPC_ERROR_CODES = {
   internal: -32603,
 } as const satisfies Record<CanopyErrorKind, number>;
 
-/** Envelope failures raised before any operation handler runs. */
 export const CANOPY_JSON_RPC_PROTOCOL_ERROR_CODES = {
   parseError: -32700,
   invalidRequest: -32600,
@@ -56,12 +54,9 @@ export const CANOPY_JSON_RPC_PROTOCOL_ERROR_CODES = {
 export type CanopyJsonRpcOperationErrorCode =
   (typeof CANOPY_JSON_RPC_ERROR_CODES)[CanopyErrorKind];
 
-/** The mapping's codes in `CANOPY_ERROR_KINDS` order, as the catalog lists them. */
 export const CANOPY_JSON_RPC_OPERATION_ERROR_CODES: readonly CanopyJsonRpcOperationErrorCode[] =
   CANOPY_ERROR_KINDS.map((kind) => CANOPY_JSON_RPC_ERROR_CODES[kind]);
 
-// Protocol-level codes have no operation kind; map them to the nearest stable
-// kind so clients still branch on `kind`, never on the integer.
 const PROTOCOL_ERROR_KINDS: ReadonlyMap<number, CanopyErrorKind> = new Map([
   [CANOPY_JSON_RPC_PROTOCOL_ERROR_CODES.parseError, 'invalid_argument'],
   [CANOPY_JSON_RPC_PROTOCOL_ERROR_CODES.invalidRequest, 'invalid_argument'],
@@ -86,8 +81,6 @@ const ErrorResponseIdSchema = z.union([z.string(), z.number().int(), z.null()]);
 const ErrorMessageSchema = z.string().min(1).max(4_096);
 const IdentifierSchema = z.string().min(1).max(512);
 const TimestampSchema = z.iso.datetime({ offset: true });
-// Bodies are validated by their operation schema; the generic envelope only
-// requires a present value.
 const PresentValueSchema = z.custom<unknown>(
   (value) => value !== undefined,
   'Expected a value',
@@ -187,7 +180,6 @@ export type CanopyJsonRpcParseResult =
   | { success: true; message: CanopyJsonRpcMessage }
   | { success: false; error: CanopyErrorPayload };
 
-/** Validates one decoded envelope. Batch arrays are rejected (normative rule 4). */
 export function parseCanopyJsonRpcMessage(
   value: unknown,
 ): CanopyJsonRpcParseResult {
@@ -195,8 +187,6 @@ export function parseCanopyJsonRpcMessage(
     ? null
     : CanopyJsonRpcMessageSchema.safeParse(value);
   if (parsed?.success) return { success: true, message: parsed.data };
-  // An error response keeps its known fields, as `decodeCanopyError` does,
-  // so a newer peer's extra error field does not fail the envelope.
   const tolerant =
     parsed && typeof value === 'object' && value !== null && 'error' in value
       ? CanopyJsonRpcErrorResponseSchema.safeParse({
@@ -217,7 +207,6 @@ export function parseCanopyJsonRpcMessage(
   };
 }
 
-/** Maps a typed operation error onto its JSON-RPC error object. */
 export function encodeCanopyError(
   error: CanopyErrorPayload | { readonly payload: CanopyErrorPayload },
 ): CanopyJsonRpcOperationErrorObject {
@@ -242,7 +231,6 @@ function pickKeys(value: unknown, keys: readonly string[]): unknown {
     : value;
 }
 
-/** A newer peer's extra fields on an error object and its payload, dropped. */
 function knownErrorFields(error: unknown): unknown {
   const object = pickKeys(error, ERROR_OBJECT_KEYS);
   return typeof object === 'object' && object !== null && 'data' in object
@@ -250,11 +238,6 @@ function knownErrorFields(error: unknown): unknown {
     : object;
 }
 
-/**
- * Inverse of `encodeCanopyError`. A newer peer's extra field on the error
- * object or its payload is dropped; invalid known fields still fail closed
- * as `internal`.
- */
 export function decodeCanopyError(error: unknown): CanopyErrorPayload {
   const strict = CanopyJsonRpcErrorObjectSchema.safeParse(error);
   const parsed = strict.success
@@ -275,7 +258,6 @@ export function decodeCanopyError(error: unknown): CanopyErrorPayload {
   );
 }
 
-/** A stale or foreign cursor (doc 03 §Events and reconnect). */
 export function isCanopySnapshotRequiredError(
   error: CanopyErrorPayload | null | undefined,
 ): boolean {
@@ -286,13 +268,10 @@ export function isCanopySnapshotRequiredError(
   );
 }
 
-/** One cursored, scoped domain event: the `core.events.subscribe` item. */
 export const CanopyEventSchema = z
   .object({
     cursor: CanopyStreamCursorSchema,
     eventId: IdentifierSchema,
-    // The catalog's JSON Schema freezes only the plane prefix; the runtime
-    // also enforces the full name grammar (normative rule 2).
     name: z
       .string()
       .regex(/^(core|worker)\./)
@@ -355,10 +334,6 @@ export function canopyStreamEndNotificationSchema(
 
 export type CanopyStreamFrameType = 'item' | 'end' | 'snapshot_required';
 
-/**
- * Classifies a stream notification. `snapshot_required` is an end frame whose
- * typed error asks the client to re-query canonical state before resubscribing.
- */
 export function canopyStreamFrameType(
   name: string,
   notification: CanopyJsonRpcNotification,
@@ -374,7 +349,6 @@ export function canopyStreamFrameType(
 export interface CanopyOperationEnvelopes {
   readonly request: ZodType;
   readonly response: ZodType;
-  /** Stream item and end notifications; absent for queries and instructions. */
   readonly notification?: ZodType;
 }
 
@@ -384,7 +358,6 @@ function withRequestMetadata(
   params: ZodType,
   kind: RequestMetadataKind,
 ): ZodType {
-  // A union of objects (for example create-or-replace) gets `_meta` per branch.
   if (
     params instanceof z.ZodUnion &&
     params.options.every((option) => option instanceof z.ZodObject)
@@ -395,10 +368,6 @@ function withRequestMetadata(
         withRequestMetadata(option, kind),
       ),
     });
-  // Any preprocessed object gets `_meta` on its output side; today only the
-  // Ledger's size-limited params use one. The preprocess still sees the whole
-  // request, so a Ledger query's request limit counts its `_meta` too, as the
-  // Ledger commands' already does.
   if (
     params instanceof z.ZodPipe &&
     params.def.in instanceof z.ZodTransform &&
@@ -420,7 +389,6 @@ function withRequestMetadata(
   });
 }
 
-/** Admits `_execution` beside `_meta`; no params schema may declare it. */
 function withHostExecution(name: string, params: ZodType): ZodType {
   const options =
     params instanceof z.ZodUnion &&
@@ -440,18 +408,13 @@ function withHostExecution(name: string, params: ZodType): ZodType {
     [CANOPY_HOST_EXECUTION_MEMBER]:
       canopyHostExecutionSchemaForOperation(name).optional(),
   });
-  // `extend` keeps the refinements but not the JSON Schema metadata that
-  // publishes them (`core.worktree.create`'s exclusive-field `allOf`).
   const meta = params.meta();
   if (meta === undefined) return extended;
-  // JSON Schema conversion refuses two different schemas with one `id`, and
-  // the extended schema is another schema, so the id stays with the params.
   const { id, ...published } = meta;
   void id;
   return extended.meta(published);
 }
 
-/** One error kind's payload variants and every message they may carry. */
 export interface CanopyClosedErrorGroup {
   readonly kind: CanopyErrorKind;
   readonly messages: readonly string[];
@@ -466,11 +429,6 @@ function closedUnion<T>(options: readonly ZodType<T>[]): ZodType<T> {
   return only && rest.length === 0 ? only : z.union(options);
 }
 
-/**
- * An operation error schema whose every message is fixed (CAN-9909): the
- * response envelope then pins the JSON-RPC `error.message` to the fixed set
- * for its code, so no free text crosses outside `data` either.
- */
 export function canopyClosedErrorSchema(
   groups: readonly CanopyClosedErrorGroup[],
 ): ZodType<CanopyErrorPayload> {
@@ -530,11 +488,6 @@ function requestResponseEnvelopes(
   };
 }
 
-/**
- * Composes an operation definition into its full JSON-RPC envelopes: the
- * catalog's per-operation Request, Response, and stream Notification blocks.
- * A stream's `open` frame is its request; its success result is `openResult`.
- */
 export function composeCanopyOperationEnvelopes(
   name: string,
   definition:

@@ -1,10 +1,3 @@
-/**
- * Two desktop uploads racing for one marketplace (CAN-6176 D13): each fits
- * the stored blob quota alone, but not together. Through the real sync, with
- * a store that claims and promotes by generation as the database does,
- * exactly one is promoted and the marketplace never holds both, whether the
- * two collide at the claim or one lands while the other is still checking.
- */
 import { createHash } from 'node:crypto';
 import type { CurrentCanopyApiUser } from '@/lib/canopy-api-auth';
 import type { StagedMarketplacePlugin } from '../snapshot-loader';
@@ -15,9 +8,7 @@ const mockDb = {
   generation: 0,
   plugins: [] as StagedMarketplacePlugin[],
   blobs: new Map<string, number>(),
-  /** Every promote the store accepted, as the plugin keys it left. */
   promoted: [] as string[][],
-  /** Holds a sync at a stage, so a test can order two of them. */
   gate: undefined as ((stage: Stage) => Promise<void>) | undefined,
 };
 
@@ -61,7 +52,6 @@ jest.mock('../sync-service', () => {
   const actual: Record<string, unknown> = jest.requireActual('../sync-service');
   return {
     ...actual,
-    // A small quota, so two modest plugins fill it.
     MARKETPLACE_MAX_STORED_BLOB_BYTES: 1024 * 1024,
     prismaPluginMarketplaceSyncStore: (): unknown => ({
       load: async (id: number) => {
@@ -125,7 +115,6 @@ const file = (
   content: content.toString('base64'),
 });
 
-/** A plugin of about 600 KiB: either fits the 1 MiB quota, both don't. */
 const upload = (name: string): Parameters<typeof publishDesktopPlugin>[1] => ({
   pluginKey: name,
   source: { id: 'local-tools', label: 'Local tools' },
@@ -156,7 +145,6 @@ beforeEach(() => {
 
 describe('two desktop uploads that fit alone but not together (CAN-6176 D13)', () => {
   it('promotes exactly one when both read the empty marketplace and claim together', async () => {
-    // Both syncs load the same generation before either claims.
     let arrived = 0;
     let release: () => void = () => undefined;
     const bothAtClaim = new Promise<void>((resolve) => {
@@ -185,8 +173,6 @@ describe('two desktop uploads that fit alone but not together (CAN-6176 D13)', (
   });
 
   it('refuses the second when the first lands while it is still checking', async () => {
-    // Bravo has read the empty marketplace and passed its quota check; alpha
-    // then lands before bravo's sync loads.
     let alphaDone: () => void = () => undefined;
     const landed = new Promise<void>((resolve) => {
       alphaDone = resolve;
@@ -201,7 +187,6 @@ describe('two desktop uploads that fit alone but not together (CAN-6176 D13)', (
       () => null,
       (error: unknown) => error,
     );
-    // Let bravo reach its held load before alpha starts.
     while (!held) await new Promise((resolve) => setImmediate(resolve));
     await expect(
       publishDesktopPlugin(DESKTOP_USER, upload('alpha')),

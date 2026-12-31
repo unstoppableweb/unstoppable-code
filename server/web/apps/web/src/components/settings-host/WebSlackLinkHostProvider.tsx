@@ -10,21 +10,6 @@ import {
 } from '@canopy/ui-app/settings/slack/slack-settings-host';
 import { fetchBackendUrl } from '@/lib/backend-api/base';
 
-/**
- * The web Slack host for the shared Account → Integrations → Slack section
- * (CAN-7606): Sign in with Slack runs on this page.
- *
- * - Connect posts `{ remoteId }` or `{ intent }` to the link start route
- *   through `fetchBackendUrl` (session cookie included, split deployment
- *   prefix applied, so the state cookie lands on the host the callback runs
- *   on), and the shared section follows Slack's authorize URL in this tab.
- * - A connect intent the desktop put in this page's address
- *   (`?slack=connect&intent=…`) is removed from the address with
- *   `history.replaceState` before it is handed over, and handed over once.
- *
- * Mounted once from the account layout; the ports are constant.
- */
-
 const START_PATH = '/v1/slack/link/start';
 const INTENT_PARAM = 'intent';
 
@@ -66,7 +51,6 @@ async function startLink(
   if (!isRecord(body)) return { ok: false, reason: 'failed' };
   if (ok) {
     const url = body.authorizeUrl;
-    // Only ever Slack's own sign-in; anything else is a failure.
     if (typeof url !== 'string' || !url.startsWith('https://slack.com/'))
       return { ok: false, reason: 'failed' };
     return { ok: true, authorizeUrl: url };

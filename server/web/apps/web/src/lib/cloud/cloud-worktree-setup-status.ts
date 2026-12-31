@@ -1,4 +1,3 @@
-// Setup scripts describe project health, separately from checkout readiness.
 import { z } from 'zod';
 import type { CloudWorktreeSetupStatus } from './cloud-worktree-contracts';
 import type { CloudCoreSandboxDetail } from './core-wire';
@@ -28,7 +27,6 @@ export const worktreeSetupStatusSchema = z.object({
   canCancel: z.boolean().optional(),
   runKey: z.string().optional(),
 });
-/** Unknown attempts keep their original checkout generation fenced. */
 export function hasWorktreeSetupAttempt(row: {
   readonly provisioningProgress: unknown;
 }): boolean {
@@ -79,7 +77,6 @@ type SetupRow = {
   readonly repositories: readonly { readonly externalId: string }[];
 };
 
-/** Legacy rows store only the root; new rows keep each mount's own receipt. */
 export function projectRepositorySetup(
   row: SetupRow,
   repositoryId: string,
@@ -114,7 +111,6 @@ export function projectRepositorySetup(
     : null;
 }
 
-/** The worktree notice follows active/failed commands, ignoring manual idle scripts. */
 export function aggregateRepositorySetup(
   setups: readonly (CloudWorktreeSetupStatus | null)[],
 ): CloudWorktreeSetupStatus | null {
@@ -168,9 +164,6 @@ export function setupFromSandbox(
   const mount = detail.projectMounts.find(
     (mount) => mount.externalId === repoId,
   );
-  // History supplies display metadata after a verified resume. A scheduled
-  // current command takes priority, and callers must not use history as the
-  // acknowledgement of an admitted invocation.
   const run =
     mount?.setupRun ?? (mount?.setupPending ? null : mount?.setupLastRun);
   const historical = mount?.setupRun == null;
@@ -206,8 +199,6 @@ export function setupFromSandbox(
       runKey: run.key,
       command: sanitizeSetupOutput(run.command) ?? '',
       output: sanitizeSetupOutput(run.output),
-      // Desktop treats an explicitly cancelled run as Stopped, independent of
-      // the shell/provider's signal exit encoding (for example 130).
       exitCode: run.status === 'CANCELLED' ? null : run.exitCode,
       startedAtMs,
       finishedAtMs,

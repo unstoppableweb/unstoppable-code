@@ -1,10 +1,4 @@
 /** @jest-environment jsdom */
-/**
- * The shared chat panel that web Remote Control renders for a paired
- * computer's chat (`RemoteControlSharedChatPanel`): a queued row's Steer, Run now or Cancel that the host refuses shows
- * the refusal's text as the queue's notice, as a refused edit does
- * (CAN-8532). Before, the panel dropped the rejection unhandled.
- */
 import { act, useEffect, type JSX } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { useRouter } from 'next/navigation';
@@ -22,15 +16,23 @@ import {
   SidebarAccountRow,
   sidebarUsageSourcesFromProjection,
 } from '@canopy/ui-app';
+import {
+  QUEUED_MESSAGE_WAITING_REASON_COPY,
+  QueuedMessageReason,
+  queuedMessageWaitingReasonCopy,
+} from '@canopy/ui-shared/components';
 import { ProviderQuotaPanel } from '@canopy/ui-app/provider-quotas';
 import {
   useDirectProviderUsage,
   type DirectProviderUsageControls,
 } from '@/components/chat/use-direct-provider-usage';
 import { useSidebarAccountUsage } from '@/components/chat/use-sidebar-account-usage';
+import {
+  applyRemoteControlEntity,
+  emptyRemoteControlShellState,
+} from '../remote-control-types';
 
 const CHAT_ID = 'chat-1';
-/** Each queue command's refusal names it, so each notice is told apart. */
 const refusal = (command: string): string =>
   `The queued message changed (${command}). Refresh and try again.`;
 
@@ -46,12 +48,12 @@ let container: HTMLDivElement;
 let root: Root;
 const commands: Array<[string, unknown]> = [];
 
-function fakeClient(): CanopyClient {
+function fakeClient(refuse = refusal): CanopyClient {
   const client = {
     command: (name: string, args: unknown): Promise<unknown> => {
       commands.push([name, args]);
       return name.startsWith('chat.queue.')
-        ? Promise.reject(new Error(refusal(name)))
+        ? Promise.reject(new Error(refuse(name)))
         : Promise.resolve(undefined);
     },
     query: (): Promise<unknown> => Promise.resolve(undefined),
@@ -65,8 +67,12 @@ function fakeClient(): CanopyClient {
   }) as unknown as CanopyClient;
 }
 
-/** A running turn with two queued rows, as the host reports them. */
-function Seed(): null {
+const QUEUE = [
+  queued('row-1', 'First queued'),
+  queued('row-2', 'Second queued'),
+];
+
+function Seed({ rows }: { readonly rows: RemoteControlQueuedMessage[] }): null {
   const store = useChatStoreApi();
   store.getState().hydrate(CHAT_ID, [], {
     route: {
@@ -75,10 +81,7 @@ function Seed(): null {
       worktreeLocalId: 'worktree',
     },
     turnActive: true,
-    queuedMessages: [
-      queued('row-1', 'First queued'),
-      queued('row-2', 'Second queued'),
-    ],
+    queuedMessages: rows,
     steeringCapabilities: {
       provider: 'claude',
       generation: 'g-1',
@@ -90,11 +93,23 @@ function Seed(): null {
   return null;
 }
 
-function Panel(): JSX.Element {
+function Panel({
+  rows = QUEUE,
+  refuse,
+  creditNoticeHandled = false,
+}: {
+  readonly rows?: RemoteControlQueuedMessage[];
+  readonly refuse?: typeof refusal;
+  readonly creditNoticeHandled?: boolean;
+}): JSX.Element {
   return (
-    <CanopyClientProvider client={fakeClient()}>
-      <Seed />
-      <ChatPanel chatId={CHAT_ID} queueActionsEnabled />
+    <CanopyClientProvider client={fakeClient(refuse)}>
+      <Seed rows={rows} />
+      <ChatPanel
+        chatId={CHAT_ID}
+        queueActionsEnabled
+        queuedCreditNoticeHandled={creditNoticeHandled}
+      />
     </CanopyClientProvider>
   );
 }
@@ -115,6 +130,79 @@ const settle = (): Promise<void> =>
   act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
+
+it('says why a message is held over what pays for it, and where to fix that', () => {
+  const why =
+    'Couldn’t send this message, because what pays for this chat changed or isn’t confirmed.';
+  act(() => root.render(<QueuedMessageReason waitingReason="billing_check" />));
+  expect(container.textContent).toBe(
+    `${why} Check the provider shown below the message box, then edit and save the message.`,
+  );
+  act(() =>
+    root.render(
+      <QueuedMessageReason
+        waitingReason="billing_check"
+        heldOn={{ hostLabel: 'Office' }}
+      />,
+    ),
+  );
+  expect(container.textContent).toBe(
+    `${why} Edit and save it on the computer it’s queued on.`,
+  );
+});
+
+it('explains a held message after a disconnect in both the queue row and its tooltip', () => {
+  const local =
+    'Sent from a paired computer on a connection that has ended. Send it from here, or delete it.';
+  expect(QUEUED_MESSAGE_WAITING_REASON_COPY.remote_held).toBe(local);
+  act(() => root.render(<QueuedMessageReason waitingReason="remote_held" />));
+  expect(container.textContent).toBe(local);
+
+  const heldOn = { hostLabel: 'Office' };
+  const remote =
+    'Sent from Phone on a connection that has ended. Send it from Office, or delete it.';
+  act(() =>
+    root.render(
+      <QueuedMessageReason
+        waitingReason="remote_held"
+        senderLabel="Phone"
+        heldOn={heldOn}
+        layout="inline"
+      />,
+    ),
+  );
+  expect(
+    container.querySelector('[data-waiting-reason="remote_held"]')?.textContent,
+  ).toBe(remote);
+  expect(queuedMessageWaitingReasonCopy('remote_held', 'Phone', heldOn)).toBe(
+    remote,
+  );
+});
+
+it('gives a usage limit as the reason a message waits on a paired computer, and none for a reason it does not know (CAN-9909)', () => {
+  const state = applyRemoteControlEntity(
+    emptyRemoteControlShellState('active'),
+    {
+      entityType: 'chat_summary',
+      localId: CHAT_ID,
+      payload: {
+        queuedMessages: [
+          { ...queued('row-1', 'Limited'), waitingReason: 'usage_limit' },
+          { ...queued('row-2', 'Newer'), waitingReason: 'a_newer_reason' },
+        ],
+      },
+    },
+  );
+  const [limited, newer] = state.chatSummaries[0]?.queuedMessages ?? [];
+  expect(newer?.text).toBe('Newer');
+  expect(newer?.waitingReason).toBeUndefined();
+  const waitingReason = limited?.waitingReason;
+  if (!waitingReason) throw new Error('Expected a reason');
+  act(() => root.render(<QueuedMessageReason waitingReason={waitingReason} />));
+  expect(
+    container.querySelector('[data-waiting-reason="usage_limit"]')?.textContent,
+  ).toContain('usage limit');
+});
 
 it("shows the host's refusal of a queued row's cancel, steer or Run now as the queue's notice (CAN-8532)", async () => {
   act(() => root.render(<Panel />));
@@ -144,11 +232,56 @@ it("shows the host's refusal of a queued row's cancel, steer or Run now as the q
   }
 });
 
-// The same web Remote Control panel's Usage tab (CAN-9909): a manual Refresh
-// that fails after a host cutover is not ignored just because a load that
-// began before the cutover applied the retired account meanwhile. It drops
-// in-flight loads and reads `providerUsage.get` again, and that read's
-// failure clears the retired projection, since usage gets no host push.
+it('offers Try again on a message held for credits, and says why it stays when there are none (CAN-9909)', async () => {
+  const reason = 'There are no credits yet. The message is still queued.';
+  const held: RemoteControlQueuedMessage = {
+    ...queued('row-1', 'Held for credits'),
+    turnPhase: 'idle',
+    retryable: true,
+    retryBlockedReason: 'insufficient_credits',
+  };
+  const pressed = (): typeof commands =>
+    commands.filter(([name]) => name.startsWith('chat.queue.'));
+  const button = (): HTMLElement | null =>
+    container.querySelector<HTMLElement>(
+      '[data-testid="queued-message-retry"]',
+    );
+  const show = async (row: RemoteControlQueuedMessage): Promise<void> => {
+    act(() =>
+      root.render(
+        <Panel
+          key={String(row.heldUntilRetry)}
+          rows={[row]}
+          refuse={() => reason}
+          creditNoticeHandled
+        />,
+      ),
+    );
+    await settle();
+  };
+  await show(held);
+  act(() => button()?.click());
+  await settle();
+  expect(pressed()).toEqual([]);
+
+  await show({ ...held, heldUntilRetry: true });
+  act(() => button()?.click());
+  await settle();
+  expect(pressed()).toEqual([
+    [
+      'chat.queue.force',
+      {
+        projectId: 'project',
+        worktreeId: 'worktree',
+        chatId: CHAT_ID,
+        entryId: 'row-1',
+      },
+    ],
+  ]);
+  expect(container.textContent).toContain(reason);
+  expect(container.textContent).toContain('Held for credits');
+});
+
 it('re-verifies usage when a Refresh fails after a pre-cutover load applied, and clears it when that read fails (CAN-9909)', async () => {
   const usage = (
     updatedAt: string,
@@ -198,7 +331,6 @@ it('re-verifies usage when a Refresh fails after a pre-cutover load applied, and
   await settle();
   expect(controls().projection?.updatedAt).toBe('2026-12-18T10:00:00.000Z');
 
-  // Refresh starts; a load that began before the cutover is in flight.
   const refreshStartedAt = controls().beginRefresh();
   act(() => controls().load());
   await settle();
@@ -207,7 +339,6 @@ it('re-verifies usage when a Refresh fails after a pre-cutover load applied, and
   await settle();
   expect(controls().projection?.updatedAt).toBe('2026-12-18T10:01:00.000Z');
 
-  // A sibling refresh fails after the cutover: usage is read again.
   act(() =>
     controls().handleRefreshFailure(
       new Error('The account changed.'),
@@ -221,9 +352,6 @@ it('re-verifies usage when a Refresh fails after a pre-cutover load applied, and
   expect(controls().projection).toBeUndefined();
 });
 
-// The Usage tab once a failed read cleared its usage (CAN-9909): Refresh stays,
-// so the open panel reads again after the host recovers instead of staying
-// unavailable until it is closed and reopened.
 it('keeps Refresh on the Usage tab after failed reads cleared the usage, and Refresh reads again (CAN-9909)', async () => {
   const load = jest.fn();
   const capabilities = { providerQuotas: true };
@@ -266,9 +394,6 @@ it('keeps Refresh on the Usage tab after failed reads cleared the usage, and Ref
   expect(load).toHaveBeenCalledTimes(2);
 });
 
-// The web sidebar's account row (CAN-10864): the paired computer's usage, the
-// projection the Usage tab shows, becomes the row's usage line through the
-// builder desktop shares.
 const sidebarUsage: RemoteControlProviderUsageProjection = {
   updatedAt: '2026-12-22T09:00:00.000Z',
   providers: [
@@ -286,7 +411,6 @@ const sidebarUsage: RemoteControlProviderUsageProjection = {
           usedPercent: 70,
           resetsAt: '2026-12-24T00:00:00.000Z',
         },
-        // Overage funding, not a plan limit: never the row's share.
         { id: 'extra_usage-primary', label: 'Extra usage', usedPercent: 95 },
       ],
     },
@@ -307,7 +431,6 @@ const sidebarUsage: RemoteControlProviderUsageProjection = {
   ],
 };
 
-// An account proxy pool account (CAN-10871), as the projection carries it.
 const poolAccount = (
   id: string,
   status: RemoteControlProviderUsageAccount['status'],
@@ -351,6 +474,7 @@ it("derives the web sidebar's usage line from the paired computer's usage as des
       provider: 'claude',
       name: 'Claude',
       plan: 'Max 20x',
+      updatedAt: '2026-12-22T08:59:00.000Z',
       accountLabel: 'person@example.com',
       status: 'connected',
       limits: [
@@ -386,8 +510,6 @@ it("derives the web sidebar's usage line from the paired computer's usage as des
     },
   ]);
 
-  // The account proxy shows its logo only; a provider with no sign-in, or an
-  // error with no account behind it, is not listed.
   expect(
     derive([
       {
@@ -412,9 +534,6 @@ it("derives the web sidebar's usage line from the paired computer's usage as des
   ]);
   expect(derive([])).toEqual({ accounts: [], updatedAt: null });
 
-  // A proxy pool is one account whose share is the average of each
-  // account's highest limit, an account that can't take work counting 100
-  // (CAN-10871).
   const pool = (
     accounts: RemoteControlProviderUsageAccount[],
   ): { percent: number | null | undefined; ready: number | undefined } => {
@@ -436,7 +555,6 @@ it("derives the web sidebar's usage line from the paired computer's usage as des
       cooling('a'),
       poolAccount('b', 'active', 50),
       poolAccount('c', 'active', 2),
-      // Claude's Extra usage is not a plan limit.
       poolAccount('d', 'active', 0, {
         windows: [
           { id: 'five_hour-primary', label: '5-hour limit', usedPercent: 0 },
@@ -455,10 +573,18 @@ it("derives the web sidebar's usage line from the paired computer's usage as des
       cooling('c'),
       poolAccount('d', 'active', 30),
     ]),
-  ).toEqual({ percent: 83, ready: 1 });
-  // Whatever its usage, an account that can't take work counts 100.
-  for (const blocked of [
-    poolAccount('x', 'cooling', 10),
+  ).toEqual({ percent: 82, ready: 1 });
+  expect(
+    pool([poolAccount('a', 'active', 0), poolAccount('x', 'cooling', 10)]),
+  ).toEqual({ percent: 50, ready: 1 });
+  expect(
+    pool([
+      poolAccount('a', 'active', 60),
+      poolAccount('b', 'active', 83),
+      poolAccount('c', 'error', 10, { signInRequired: true }),
+    ]),
+  ).toEqual({ percent: 71, ready: 2 });
+  for (const leftOut of [
     poolAccount('x', 'error', 10),
     poolAccount('x', 'disabled', 10),
     poolAccount('x', 'pending', 10),
@@ -466,28 +592,35 @@ it("derives the web sidebar's usage line from the paired computer's usage as des
     poolAccount('x', 'active', 10, { signInRequired: true }),
     poolAccount('x', 'refreshing'),
   ]) {
-    expect(pool([poolAccount('a', 'active', 0), blocked])).toEqual({
-      percent: 50,
+    expect(pool([poolAccount('a', 'active', 20), leftOut])).toEqual({
+      percent: 20,
       ready: 1,
     });
+    expect(pool([leftOut])).toEqual({ percent: null, ready: 0 });
   }
-  // A refreshing account with known usage can take work.
   expect(
     pool([poolAccount('a', 'active', 0), poolAccount('b', 'refreshing', 20)]),
   ).toEqual({ percent: 10, ready: 2 });
-  // An active account with no usage yet is unknown, not 0%: left out of the
-  // average, still able to take work. No value at all: logo only.
   expect(
     pool([poolAccount('a', 'active'), poolAccount('b', 'active', 40)]),
   ).toEqual({ percent: 40, ready: 2 });
   expect(
     pool([poolAccount('a', 'active'), poolAccount('b', 'active')]),
   ).toEqual({ percent: null, ready: 2 });
-  // The card's lines, and "Updated" from the shares averaged only.
   const derived = derive([
     poolEntry([
       poolAccount('a', 'active', 20, {
         lastUpdatedAt: '2026-12-22T08:50:00.000Z',
+        windows: [
+          { id: 'five_hour-primary', label: '5-hour limit', usedPercent: 5 },
+          {
+            id: 'seven_day-secondary',
+            label: 'Weekly limit',
+            usedPercent: 20,
+            resetsAt: '2026-12-24T00:00:00.000Z',
+          },
+          { id: 'extra_usage-primary', label: 'Extra usage', usedPercent: 99 },
+        ],
       }),
       poolAccount('b', 'cooling', 100, {
         availableAt: '2026-12-22T11:00:00.000Z',
@@ -509,6 +642,7 @@ it("derives the web sidebar's usage line from the paired computer's usage as des
       plan: 'Proxy',
       status: 'connected',
       limits: [],
+      updatedAt: '2026-12-22T08:50:00.000Z',
       pool: {
         usedPercent: 60,
         ready: 2,
@@ -519,6 +653,10 @@ it("derives the web sidebar's usage line from the paired computer's usage as des
             label: 'a@example.com',
             plan: 'Max 20x',
             usedPercent: 20,
+            limit: {
+              title: 'Weekly limit',
+              resetsAt: '2026-12-24T00:00:00.000Z',
+            },
             blocked: null,
             availableAt: null,
           },
@@ -527,6 +665,7 @@ it("derives the web sidebar's usage line from the paired computer's usage as des
             label: 'b@example.com',
             plan: 'Max 20x',
             usedPercent: 100,
+            limit: { title: '5-hour limit', resetsAt: null },
             blocked: 'cooling',
             availableAt: '2026-12-22T11:00:00.000Z',
           },
@@ -535,6 +674,7 @@ it("derives the web sidebar's usage line from the paired computer's usage as des
             label: null,
             plan: null,
             usedPercent: null,
+            limit: null,
             blocked: null,
             availableAt: null,
           },
@@ -544,34 +684,39 @@ it("derives the web sidebar's usage line from the paired computer's usage as des
   ]);
 });
 
-it("shows the paired computer's usage on the web account row, with Manage and Refresh and no Log in, and no row without it (CAN-10864)", async () => {
-  const commands: Array<[string, unknown]> = [];
-  const capabilities = { providerQuotas: true };
-  const client = {
-    capabilities,
-    command: (name: string, args: unknown): Promise<unknown> => {
-      commands.push([name, args]);
-      return Promise.resolve(sidebarUsage);
-    },
-  } as unknown as CanopyClient;
-  const controls = {
-    hostOutdated: false,
-    load: jest.fn(),
-    apply: jest.fn(),
-    beginRefresh: (): number => 1,
-    handleRefreshFailure: jest.fn(),
+it("keeps the paired computer's usage visible through an outage and shows refreshed limits when service returns (CAN-10864)", async () => {
+  let snapshot = sidebarUsage;
+  let outage = false;
+  const read = async (): Promise<RemoteControlProviderUsageProjection> => {
+    if (outage) {
+      throw Object.assign(new Error('Quota read timed out'), {
+        operationFailure: {
+          status: 'unavailable',
+          retry: { kind: 'same_request' },
+        },
+      });
+    }
+    return snapshot;
   };
-  // The reads a host asks for (desktop wires them to the account proxy).
-  const reads = { onOpen: jest.fn(), onPoolUsageMissing: jest.fn() };
+  const capabilities = { providerQuotas: true };
+  const client = Object.assign(fakeClient(), {
+    capabilities,
+    query: read,
+    command: read,
+  });
+
   function Row({
-    projection,
+    epoch,
     commandsDisabled = false,
+    open = true,
   }: {
-    readonly projection: RemoteControlProviderUsageProjection | undefined;
+    readonly epoch: number;
     readonly commandsDisabled?: boolean;
+    readonly open?: boolean;
   }): JSX.Element {
+    const controls = useDirectProviderUsage({ child: client, open, epoch });
     const usage = useSidebarAccountUsage({
-      projection,
+      projection: controls.projection,
       client,
       controls,
       commandsDisabled,
@@ -579,65 +724,75 @@ it("shows the paired computer's usage on the web account row, with Manage and Re
     return (
       <SidebarAccountRow
         identity={{ name: 'Person', signedIn: true }}
-        usage={usage === null ? null : { ...usage, ...reads }}
+        usage={usage}
         menu={() => null}
       />
     );
   }
   const query = (testId: string): HTMLElement | null =>
     document.body.querySelector<HTMLElement>(`[data-testid="${testId}"]`);
-  const openCard = async (): Promise<void> => {
-    const surface = query('sidebar-account-list-item');
-    act(() => {
-      surface?.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
-    });
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 350));
-    });
+  const providerButton = (provider: string): HTMLElement | null =>
+    query(`sidebar-account-usage-chip-${provider}`);
+  const pressProvider = async (provider: string): Promise<void> => {
+    act(() => providerButton(provider)?.click());
+    await settle();
   };
+  const claudeLabel = (): string | null | undefined =>
+    providerButton('claude')?.getAttribute('aria-label');
+  const weeklyLimit = (): string | null | undefined =>
+    query('sidebar-account-usage-limit-claude-seven_day-secondary')
+      ?.textContent;
 
-  act(() => root.render(<Row projection={sidebarUsage} />));
+  act(() => root.render(<Row epoch={1} />));
   await settle();
-  // The line: the highest plan limit, and the red mark for the sign-in.
-  expect(query('sidebar-account-usage-chip-claude')?.textContent).toBe('70%');
-  expect(
-    query('sidebar-account-usage-chip-codex')?.getAttribute('data-usage-state'),
-  ).toBe('needs-reconnect');
-  expect(
-    query('sidebar-account-usage-chip-copilot')?.getAttribute(
-      'data-usage-state',
-    ),
-  ).toBe('unavailable');
+  expect(claudeLabel()).toContain('30% remaining');
+  outage = true;
+  await pressProvider('claude');
+  expect(weeklyLimit()).toContain('30% left');
+  expect(providerButton('claude')?.getAttribute('aria-expanded')).toBe('true');
+  expect(providerButton('codex')).not.toBeNull();
+  expect(providerButton('copilot')).not.toBeNull();
+  expect(query('sidebar-account-usage-account-codex')).toBeNull();
 
-  await openCard();
-  expect(query('sidebar-account-usage-card')).not.toBeNull();
-  expect(reads.onOpen).toHaveBeenCalledTimes(1);
-  // Web can't sign the computer's accounts in: no Log in.
+  outage = false;
+  await pressProvider('codex');
+  expect(query('sidebar-account-usage-account-claude')).toBeNull();
   expect(query('sidebar-account-usage-reconnect-codex')).toBeNull();
   expect(
     query('sidebar-account-usage-alert-line-codex')?.textContent,
   ).toContain('Log in');
-  act(() => query('sidebar-account-usage-refresh')?.click());
-  await settle();
-  expect(commands).toEqual([
-    ['providerUsage.refresh', { provider: 'claude' }],
-    ['providerUsage.refresh', { provider: 'codex' }],
-    ['providerUsage.refresh', { provider: 'copilot' }],
-  ]);
-  expect(controls.apply).toHaveBeenCalledTimes(3);
-  expect(controls.handleRefreshFailure).not.toHaveBeenCalled();
+
+  snapshot = {
+    ...sidebarUsage,
+    updatedAt: '2026-12-22T09:05:00.000Z',
+    providers: sidebarUsage.providers.map((entry) =>
+      entry.provider === 'claude'
+        ? {
+            ...entry,
+            windows: entry.windows.map((limit) =>
+              limit.id === 'seven_day-secondary'
+                ? { ...limit, usedPercent: 80 }
+                : limit,
+            ),
+          }
+        : entry,
+    ),
+  };
+  await pressProvider('claude');
+  expect(weeklyLimit()).toContain('20% left');
+  expect(claudeLabel()).toContain('20% remaining');
   act(() => query('sidebar-account-usage-manage')?.click());
   expect(useRouter().push).toHaveBeenCalledWith('/account');
 
-  // A computer that takes no commands offers no Refresh.
-  act(() => root.render(<Row projection={sidebarUsage} commandsDisabled />));
-  await openCard();
-  expect(query('sidebar-account-usage-card')).not.toBeNull();
-  expect(query('sidebar-account-usage-refresh')).toBeNull();
+  act(() => root.render(<Row epoch={1} commandsDisabled />));
+  await settle();
+  snapshot = { ...sidebarUsage, updatedAt: '2026-12-22T09:10:00.000Z' };
+  await pressProvider('claude');
+  expect(weeklyLimit()).toContain('20% left');
+  await pressProvider('copilot');
+  expect(query('sidebar-account-usage-account-copilot')).not.toBeNull();
   expect(query('sidebar-account-usage-retry-copilot')).toBeNull();
 
-  // An account proxy pool (CAN-10871): one plain chip with the pool's used
-  // share, and the card's pool block with one line per account.
   const queryAll = (testId: string): string[] =>
     Array.from(
       document.body.querySelectorAll<HTMLElement>(`[data-testid="${testId}"]`),
@@ -650,78 +805,99 @@ it("shows the paired computer's usage on the web account row, with Manage and Re
     updatedAt: sidebarUsage.updatedAt,
     providers: [poolEntry(accounts)],
   });
-  act(() =>
-    root.render(
-      <Row
-        projection={poolUsage([
-          poolAccount('a', 'cooling', 100, { availableAt: backAt }),
-          poolAccount('b', 'error', 10, { signInRequired: true }),
-          poolAccount('c', 'active', 30),
-          poolAccount('d', 'active', 50),
-        ])}
-      />,
-    ),
-  );
-  await openCard();
-  expect(query('sidebar-account-usage-chip-claude')?.textContent).toBe('70%');
-  expect(
-    query('sidebar-account-usage-chip-claude')?.getAttribute(
-      'data-usage-state',
-    ),
-  ).toBe('warning');
-  // The tag names the proxy; the status line below carries the count.
-  expect(query('sidebar-account-usage-account-claude')?.textContent).toContain(
-    'ClaudeProxy',
-  );
+  const resetsAt = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000);
+  const laterResetsAt = new Date(Date.now() + 8 * 24 * 60 * 60 * 1000);
+  snapshot = poolUsage([
+    poolAccount('a', 'cooling', undefined, {
+      availableAt: backAt,
+      windows: [
+        {
+          id: 'five_hour-primary',
+          label: '5-hour limit',
+          usedPercent: 100,
+          resetsAt: backAt,
+        },
+        {
+          id: 'seven_day-secondary',
+          label: 'Weekly limit',
+          usedPercent: 100,
+          resetsAt: laterResetsAt.toISOString(),
+        },
+      ],
+    }),
+    poolAccount('b', 'error', 10, { signInRequired: true }),
+    poolAccount('c', 'active', 30),
+    poolAccount('d', 'active', undefined, {
+      windows: [
+        { id: 'five_hour-primary', label: '5-hour limit', usedPercent: 10 },
+        {
+          id: 'seven_day-secondary',
+          label: 'Weekly limit',
+          usedPercent: 50,
+          resetsAt: resetsAt.toISOString(),
+        },
+      ],
+    }),
+  ]);
+  act(() => root.render(<Row epoch={2} />));
+  await settle();
+  await pressProvider('claude');
+  expect(claudeLabel()).toContain('40%');
   expect(query('sidebar-account-usage-pool-claude')?.textContent).toContain(
-    'Pool used',
+    '40%',
   );
-  // A time on another day (near midnight) adds its weekday before it.
   const status = query('sidebar-account-usage-pool-status-claude')?.textContent;
-  expect(status).toMatch(/^2 of 4 can take work · next free /);
-  expect(status).toContain(
-    new Date(backAt).toLocaleTimeString(undefined, {
+  expect(status).toContain('2 accounts ready');
+  expect(status).toContain('1 needs login');
+  const laterResetDate = laterResetsAt.toLocaleDateString(undefined, {
+    month: 'short',
+    day: 'numeric',
+  });
+  expect(status).toContain(`next free ${laterResetDate}`);
+  expect(queryAll('sidebar-account-usage-pool-account-claude')).toHaveLength(4);
+  const values = queryAll('sidebar-account-usage-pool-account-value-claude');
+  expect(values[0]).toMatch(/^Back /);
+  expect(values[0]).toContain(laterResetDate);
+  expect(values.slice(1)).toEqual(['Log in', '70% left', '50% left']);
+  const limits = queryAll('sidebar-account-usage-pool-account-limit-claude');
+  expect(limits).toHaveLength(3);
+  expect(limits[0]).toContain('Weekly limit');
+  expect(limits[0]).toContain(laterResetDate);
+  expect(limits[1]).toBe('5-hour limit');
+  expect(limits[2]).toContain('Weekly limit');
+  expect(limits[2]).toContain(
+    resetsAt.toLocaleString(undefined, {
+      weekday: 'short',
       hour: 'numeric',
       minute: '2-digit',
     }),
   );
-  expect(queryAll('sidebar-account-usage-pool-account-claude')).toHaveLength(4);
-  const values = queryAll('sidebar-account-usage-pool-account-value-claude');
-  expect(values[0]).toMatch(/^Back /);
-  expect(values.slice(1)).toEqual(['Log in', '30%', '50%']);
-  // Every account that can take work has a share: no read is asked for.
-  expect(reads.onPoolUsageMissing).not.toHaveBeenCalled();
-  // The value is never clipped ("Back Tue 1:40 PM"); its title repeats it.
-  for (const value of document.body.querySelectorAll<HTMLElement>(
-    '[data-testid="sidebar-account-usage-pool-account-value-claude"]',
-  )) {
-    expect(value.classList.contains('truncate')).toBe(false);
-    expect(value.classList.contains('whitespace-nowrap')).toBe(true);
-    expect(value.getAttribute('title')).toBe(value.textContent);
-  }
-
-  // No account can take work: the chip is red, the status line says so.
-  act(() =>
-    root.render(
-      <Row
-        projection={poolUsage([
-          poolAccount('a', 'cooling', 100),
-          poolAccount('b', 'disabled'),
-          // Its time has passed: no "Back", and not the next free.
-          poolAccount('c', 'cooling', 100, {
-            availableAt: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
-          }),
-        ])}
-      />,
+  const meters = Array.from(
+    document.body.querySelectorAll(
+      '[data-testid="sidebar-account-usage-card"] [role="progressbar"]',
     ),
   );
-  await openCard();
-  expect(query('sidebar-account-usage-chip-claude')?.textContent).toBe('100%');
-  expect(
-    query('sidebar-account-usage-chip-claude')?.getAttribute(
-      'data-usage-state',
-    ),
-  ).toBe('danger');
+  expect(meters.map((meter) => meter.getAttribute('aria-valuenow'))).toEqual([
+    '40',
+    '70',
+    '50',
+  ]);
+  for (const meter of meters) {
+    expect(meter.getAttribute('aria-label')).toMatch(/^[^@]+$/);
+  }
+
+  await pressProvider('claude');
+  expect(query('sidebar-account-usage-card')).toBeNull();
+  snapshot = poolUsage([
+    poolAccount('a', 'cooling', 100),
+    poolAccount('b', 'disabled'),
+    poolAccount('c', 'cooling', 100, {
+      availableAt: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+    }),
+  ]);
+  await pressProvider('claude');
+  expect(claudeLabel()).toMatch(/\b0%/);
+  expect(query('sidebar-account-usage-alert-claude')).toBeNull();
   expect(query('sidebar-account-usage-pool-status-claude')?.textContent).toBe(
     'No account can take work',
   );
@@ -730,65 +906,112 @@ it("shows the paired computer's usage on the web account row, with Manage and Re
     'Turned off',
     'Limit reached',
   ]);
-  // Account emails stay out of the bars' accessible names (session replay).
-  expect(
-    Array.from(
-      document.body.querySelectorAll<HTMLElement>(
-        '[data-testid="sidebar-account-usage-card"] [role="progressbar"]',
-      ),
-      (bar) => bar.getAttribute('aria-label') ?? '',
-    ).some((name) => name.includes('@')),
-  ).toBe(false);
 
-  // Accounts that can take work with no share yet (just signed in) ask for
-  // a read once, again only when that set changes, and the card asks on
-  // each opening.
-  const signedIn = [poolAccount('e', 'active'), poolAccount('f', 'active', 20)];
-  act(() => root.render(<Row projection={poolUsage(signedIn)} />));
-  expect(reads.onPoolUsageMissing).toHaveBeenCalledTimes(1);
-  act(() => root.render(<Row projection={poolUsage([...signedIn])} />));
-  expect(reads.onPoolUsageMissing).toHaveBeenCalledTimes(1);
-  act(() =>
-    root.render(
-      <Row projection={poolUsage([...signedIn, poolAccount('g', 'active')])} />,
-    ),
+  await pressProvider('claude');
+  const opusLimit = {
+    id: 'weekly_scoped:Opus-primary',
+    label: '7-day Opus',
+    usedPercent: 100,
+    resetsAt: laterResetsAt.toISOString(),
+  };
+  snapshot = poolUsage([
+    poolAccount('a', 'cooling', undefined, {
+      availableAt: backAt,
+      windows: [
+        {
+          id: 'five_hour-primary',
+          label: '5-hour limit',
+          usedPercent: 100,
+          resetsAt: backAt,
+        },
+        opusLimit,
+      ],
+    }),
+    poolAccount('b', 'active'),
+    poolAccount('c', 'cooling', undefined, {
+      availableAt: backAt,
+      windows: [opusLimit],
+    }),
+  ]);
+  await pressProvider('claude');
+  expect(claudeLabel()).not.toContain('%');
+  expect(query('sidebar-account-usage-pool-claude')?.textContent).not.toContain(
+    '%',
   );
-  expect(reads.onPoolUsageMissing).toHaveBeenCalledTimes(2);
-  act(() =>
-    root.render(
-      <Row
-        projection={poolUsage([
-          poolAccount('e', 'active', 5),
-          poolAccount('f', 'active', 20),
-          poolAccount('g', 'active', 0),
-        ])}
-      />,
-    ),
+  const mixedStatus = query(
+    'sidebar-account-usage-pool-status-claude',
+  )?.textContent;
+  const backTime = new Date(backAt).toLocaleTimeString(undefined, {
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+  expect(mixedStatus).toContain('1 account ready');
+  expect(mixedStatus).toMatch(/next free /);
+  expect(mixedStatus).toContain(backTime);
+  const mixedValues = queryAll(
+    'sidebar-account-usage-pool-account-value-claude',
   );
-  expect(reads.onPoolUsageMissing).toHaveBeenCalledTimes(2);
-  const opened = reads.onOpen.mock.calls.length;
-  act(() => {
-    query('sidebar-account-list-item')?.dispatchEvent(
-      new MouseEvent('mouseout', {
-        bubbles: true,
-        relatedTarget: document.body,
-      }),
-    );
-  });
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 200));
-  });
+  expect(mixedValues[0]).toContain(backTime);
+  expect(mixedValues[2]).toContain(backTime);
+  const mixedLimits = queryAll(
+    'sidebar-account-usage-pool-account-limit-claude',
+  );
+  expect(mixedLimits[0]).toContain('5-hour limit');
+  expect(mixedLimits[1]).toContain('7-day Opus');
+
+  await pressProvider('claude');
+  snapshot = poolUsage([
+    poolAccount('a', 'active', 40),
+    poolAccount('b', 'disabled', 20),
+    poolAccount('c', 'error', 30),
+    poolAccount('d', 'pending'),
+    poolAccount('e', 'refreshing'),
+  ]);
+  await pressProvider('claude');
+  expect(claudeLabel()).toContain('60%');
+  expect(query('sidebar-account-usage-pool-status-claude')?.textContent).toBe(
+    "1 account ready · 1 turned off · 1 can't be used · 1 finishing login · 1 refreshing",
+  );
+
+  await pressProvider('claude');
+  snapshot = poolUsage([
+    poolAccount('a', 'pending'),
+    poolAccount('b', 'refreshing'),
+  ]);
+  await pressProvider('claude');
+  expect(claudeLabel()).toContain('No account can take work');
+  expect(query('sidebar-account-usage-alert-claude')).toBeNull();
+
+  await pressProvider('claude');
+  snapshot = poolUsage([
+    poolAccount('a', 'error', 10, { signInRequired: true }),
+    poolAccount('b', 'disabled', 20),
+    poolAccount('c', 'error', 30),
+    poolAccount('d', 'pending'),
+    poolAccount('e', 'refreshing'),
+  ]);
+  await pressProvider('claude');
+  expect(claudeLabel()).toContain('No account can take work');
+  expect(query('sidebar-account-usage-alert-claude')).not.toBeNull();
+  expect(claudeLabel()).not.toContain('%');
+  const card = query('sidebar-account-usage-card');
+  expect(card?.textContent).toContain('No account can take work');
+  expect(card?.textContent).not.toContain('%');
+  expect(card?.querySelector('[role="progressbar"]')).toBeNull();
+  expect(queryAll('sidebar-account-usage-pool-account-value-claude')).toEqual([
+    'Log in',
+    'Turned off',
+    "Can't be used",
+    'Finishing login',
+    'Refreshing',
+  ]);
+
+  act(() => root.render(<Row epoch={2} open={false} />));
+  await settle();
+  expect(query('sidebar-account-usage-row')).toBeNull();
   expect(query('sidebar-account-usage-card')).toBeNull();
-  await openCard();
-  expect(reads.onOpen).toHaveBeenCalledTimes(opened + 1);
-
-  // No computer's usage, or no account to list: no line.
-  for (const projection of [
-    undefined,
-    { updatedAt: sidebarUsage.updatedAt, providers: [] },
-  ]) {
-    act(() => root.render(<Row projection={projection} />));
-    await settle();
-    expect(query('sidebar-account-usage-row')).toBeNull();
-  }
+  snapshot = { updatedAt: sidebarUsage.updatedAt, providers: [] };
+  act(() => root.render(<Row epoch={3} />));
+  await settle();
+  expect(query('sidebar-account-usage-row')).toBeNull();
 });

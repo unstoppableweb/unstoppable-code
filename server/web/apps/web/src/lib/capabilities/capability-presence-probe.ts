@@ -15,51 +15,6 @@ import {
   CLOUD_CUSTOM_SKILL_SOURCE_ID,
 } from './capability-catalog-service';
 
-/**
- * Which capabilities a bundle CARRIES have since left what the producer would
- * resolve (REG-3042): a skill or plugin it resolved that the same
- * visibility-scoped reads no longer find, or a curated MCP server it reaches
- * that is no longer in the brand's cloud catalog. A pinned bundle keeps
- * working with content its selection lost access to until something rebuilds
- * it; the pre-turn reconcile asks this to know when to.
- *
- * A custom skill that is still visible but whose content moved since the
- * bundle resolved it (its stored content hash differs from the one the
- * bundle recorded, or the bundle recorded none) is in `changed`, by its
- * external id (CAN-6751): not
- * a hazard, since the owner may still use it, but a reason to rebuild, so a
- * chat never keeps running a skill's older SKILL.md once it was updated.
- *
- * Only a cheap trigger, never the verdict: the rebuild it causes runs the
- * producer, which decides what is gone. Every read here mirrors the producer's
- * own filter, so a rebuild always resolves what this saw as present and the
- * check cannot ask for a rebuild every turn. Only refs the bundle resolved are
- * read, so a bundle whose capabilities are all unavailable reads nothing.
- *
- * Latency: the check runs before every turn, so it costs one round trip in
- * the common case. Curated skills, plugins and MCP servers are answered from
- * per-process caches of the brand's catalog (refreshed every 30 seconds, and
- * at once by a catalog write on the same process), so a warm turn makes no
- * curated read. Those caches can be behind a write another process took, so
- * a curated key they miss is confirmed against the database before it counts
- * as left: a second round trip, only when something looks gone. Only refs
- * scoped to the workspace owner, custom skills and marketplace refs, are read
- * every turn, and those reads go out together.
- *
- * What left is told apart by what guards it: `content`
- * is skill or plugin material the bundle carries itself, and
- * `directMcpServers` are curated servers it reaches at their own URL, which
- * nothing downstream stops once delivered; `proxiedMcpServers` are account
- * servers the MCP proxy refuses on its own, by the chat's brand and by the
- * brand each connection was made under, as the proxy checks both. Read
- * failures propagate.
- *
- * With no brand (REG-3042: a recipient's turn on a chat whose catalog brand
- * is not known yet), only what no brand decides is read: custom skills.
- * Curated content, marketplace refs, and servers reached at their own URL
- * are then `unverifiable`; proxied servers are left to the proxy, which
- * checks the brand signed into the bundle.
- */
 export async function capabilitiesThatLeft(
   provenance: Pick<CapabilityBundleProvenance, 'resolved'>,
   ctx: CapabilityPresenceContext,
@@ -113,21 +68,11 @@ export async function capabilitiesThatLeft(
   };
 }
 
-/**
- * A curated server a bundle reaches through an account connection, with the
- * brand that connection was made under (null once that brand is gone).
- */
 export interface ProxiedCuratedMcpServer {
   readonly key: string;
   readonly connectionBrand: string | null;
 }
 
-/**
- * Whether the proxy refuses a carried server for its connection's own brand
- * (REG-3042): that brand is gone, or no longer lists the server. A
- * connection made under the chat's brand is answered by the chat brand's
- * check. One confirmed read per other brand, all at once.
- */
 async function proxiedLeftForConnectionBrands(
   proxied: readonly ProxiedCuratedMcpServer[],
   chatBrand: string,
@@ -148,13 +93,11 @@ async function proxiedLeftForConnectionBrands(
   return missing.some((keys) => keys.size > 0);
 }
 
-/** The producer context a presence check reads as; the brand may be unknown. */
 export type CapabilityPresenceContext = Omit<
   CapabilityBundleProducerContext,
   'brandExternalId'
 > & { readonly brandExternalId: string | null };
 
-/** Every curated skill and plugin key the refs name. */
 function curatedCatalogKeysOf(
   skills: ReadonlyArray<{ readonly source: string; readonly name: string }>,
   plugins: ReadonlyArray<{ readonly source: string; readonly name: string }>,
@@ -165,7 +108,6 @@ function curatedCatalogKeysOf(
   ];
 }
 
-/** `<source>/<name>` refs of one kind, split at the first `/`. */
 function refsOfKind(
   provenance: Pick<CapabilityBundleProvenance, 'resolved'>,
   kind: 'skill' | 'plugin',
@@ -191,11 +133,6 @@ function namesFrom(
   ];
 }
 
-/**
- * Whether a custom skill the bundle resolved is no longer visible to the
- * owner (`left`), and the visible ones whose content moved since the bundle
- * recorded it (`changed`), from one read of the visible rows.
- */
 async function customSkillsState(
   provenance: Pick<CapabilityBundleProvenance, 'resolved'>,
   skills: ReadonlyArray<{ readonly source: string; readonly name: string }>,
@@ -233,11 +170,6 @@ async function customSkillsState(
   };
 }
 
-/**
- * Curated skills and plugins the brand's catalog no longer serves: from the
- * cached catalog keys, with a key the cache misses confirmed against the
- * database.
- */
 async function curatedCatalogRefsLeft(
   skills: ReadonlyArray<{ readonly source: string; readonly name: string }>,
   plugins: ReadonlyArray<{ readonly source: string; readonly name: string }>,
@@ -253,11 +185,6 @@ async function curatedCatalogRefsLeft(
   return missing.skillKeys.length > 0 || missing.pluginKeys.length > 0;
 }
 
-/**
- * Marketplace plugins and skills by the producer's resolution rule: a
- * visible, pinned marketplace, a plugin row without a sync error, with
- * content built by this runtime, and for a skill, listed in its inventory.
- */
 async function marketplaceRefsLeft(
   skills: ReadonlyArray<{ readonly source: string; readonly name: string }>,
   plugins: ReadonlyArray<{ readonly source: string; readonly name: string }>,
@@ -318,7 +245,6 @@ async function marketplaceRefsLeft(
   return !pluginRefs.every(pluginPresent) || !skillRefs.every(skillPresent);
 }
 
-/** The marketplace refs among `skills` and `plugins`, skills first. */
 function marketplaceRefsOf(
   skills: ReadonlyArray<{ readonly source: string; readonly name: string }>,
   plugins: ReadonlyArray<{ readonly source: string; readonly name: string }>,

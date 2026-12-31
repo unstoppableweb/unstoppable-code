@@ -32,12 +32,6 @@ function getHeaders(requestOrHeaders: Request | Headers): Headers {
     : requestOrHeaders.headers;
 }
 
-/**
- * The session token Better Auth authenticates with: the first copy of the
- * session cookie in the family this environment writes
- * (`activeBetterAuthCookieNames`). A copy under the other family's name was
- * not written by Better Auth here and must not shadow the real session.
- */
 export function getSessionTokenFromRequest(
   requestOrHeaders: Request | Headers,
 ): string | null {
@@ -169,7 +163,6 @@ export function createTwoFactorCookieValue(input: {
   return `${encodedPayload}.${signature}`;
 }
 
-/** The payload of a well-formed, correctly signed, unexpired proof. */
 function readSignedPayload(
   cookieValue: string | undefined,
 ): TwoFactorSessionPayload | null {
@@ -205,11 +198,6 @@ export function verifyTwoFactorCookieValue(input: {
     return false;
   }
 
-  // A trusted proof intentionally skips the session-token binding below, so it
-  // validates for any of the user's session tokens. Callers that require the
-  // proof to be bound to one specific token (the bearer/header path, where the
-  // mobile flow only ever mints trusted:false proofs) pass disallowTrusted to
-  // refuse a trusted proof outright rather than honor a session-unbound one.
   if (input.disallowTrusted && payload.trusted) {
     return false;
   }
@@ -224,7 +212,6 @@ function buildTwoFactorCookie(input: {
   value: string;
   trusted: boolean;
   domain: string | undefined;
-  /** Overrides a trusted proof's full lifetime. */
   maxAge?: number;
 }): string {
   const attributes = [
@@ -271,21 +258,11 @@ function buildExpiredTwoFactorCookie(domain?: string): string {
   return attributes.join('; ');
 }
 
-/**
- * Parent domain the proof may live at. Only while gateway hosts are
- * configured, the one state in which sessions legitimately exist in both
- * cookie scopes; otherwise the proof stays host-only as before.
- */
 function twoFactorProofParentDomain(): string | undefined {
   const domain = configuredBackendApiCookieDomain();
   return domain && backendApiGatewayHosts().length > 0 ? domain : undefined;
 }
 
-/**
- * Whether a session cookie `Domain` attribute is the configured parent domain
- * (case-insensitive, leading dot ignored). Any other value, or none, is a
- * host-only scope for this purpose.
- */
 export function sessionScopeForCookieDomain(
   domain: string | undefined,
 ): 'host' | 'parent' {
@@ -300,11 +277,6 @@ function normalizeCookieDomain(domain: string): string {
   return domain.trim().replace(/^\./, '').toLowerCase();
 }
 
-/**
- * Scope of the Better Auth session-token cookie in a set of Set-Cookie
- * strings: `parent` when it carries the parent `Domain`, `host` otherwise, and
- * `undefined` when none of them sets a session token.
- */
 export function sessionScopeFromSetCookies(
   setCookies: string[],
 ): 'host' | 'parent' | undefined {
@@ -332,22 +304,6 @@ export function sessionScopeFromSetCookies(
   return undefined;
 }
 
-/**
- * Set-Cookie values that issue a proof for this request. A proof follows the
- * cookie scope of the session it is bound to; `sessionScope` is the scope of
- * the session cookie written in the same response, when there is one.
- *
- * - Gateway hosts unset: one host-only proof, as before.
- * - Gateway ingress: a parent-domain proof, since that instance writes
- *   parent-domain sessions.
- * - A brand host outside the parent domain: host-only; it cannot share the
- *   parent's cookies.
- * - A brand host under the parent domain: the session's scope. A parent-domain
- *   proof also expires the host-only copy. With no session cookie in the
- *   response (a re-verification), the existing session may live in either
- *   scope, so a proof is written in both. The gate accepts any valid copy, and
- *   each copy is useless without its session.
- */
 export function buildTwoFactorProofCookies(
   headers: Headers,
   input: {
@@ -379,24 +335,6 @@ export function buildTwoFactorProofCookies(
   return [proof(undefined), proof(parent)];
 }
 
-/**
- * Set-Cookie values that move this request's 2FA proof to `domain` together
- * with the session the proxy is moving there (raw token `sessionToken`).
- *
- * A copy may move when it is signed and unexpired and either bound to that
- * session token or trusted: a trusted proof is already valid for any session
- * of its user, and the gate still checks the user. Any other copy stays where
- * it is: a moved proof reaches more hosts but gains no authority. The parent
- * domain holds one copy: one bound to this session is preferred over a
- * trusted one, unless a trusted copy of the same user exists, which is just as
- * valid for this session and longer-lived. The host-only copy is expired only
- * when every copy the browser sent equals the moved one; otherwise it may hold
- * a trusted copy or another user's valid proof, which must not be dropped.
- *
- * A moved trusted proof's Max-Age is its remaining trust, which ends 30 days
- * after the signed `createdAt` (`isExpiredTrustedPayload`). A trusted copy
- * with under a second left does not move: `Max-Age=0` would expire it.
- */
 export function buildMovedTwoFactorProofCookies(
   headers: Headers,
   domain: string,
@@ -424,9 +362,6 @@ export function buildMovedTwoFactorProofCookies(
   const bound = movable.find(
     ({ payload }) => payload?.sessionTokenHash === sessionTokenHash,
   );
-  // A same-user trusted copy keeps "trust this device", but only when it
-  // outlives the moved session cookie; otherwise the gateway would lose the
-  // proof while the session is still valid, so the bound copy moves instead.
   const chosen =
     (bound?.payload &&
       movable.find(
@@ -453,7 +388,6 @@ export function buildMovedTwoFactorProofCookies(
   ];
 }
 
-/** Set-Cookie values that expire the proof in every scope it may live in. */
 export function buildExpiredTwoFactorProofCookies(): string[] {
   const domain = twoFactorProofParentDomain();
   return domain
@@ -461,7 +395,6 @@ export function buildExpiredTwoFactorProofCookies(): string[] {
     : [buildExpiredTwoFactorCookie()];
 }
 
-/** Every proof copy the browser sent, in header order. */
 export function getTwoFactorCookiesFromHeaders(headers: Headers): string[] {
   return readAllCookieValues(headers.get('cookie'), TWO_FACTOR_VERIFIED_COOKIE);
 }
@@ -490,11 +423,6 @@ export function getTwoFactorProofFromHeaders(
   );
 }
 
-// Reads a single cookie value by name. Shared so callers that need one specific
-// cookie do not each reimplement cookie-header parsing. Last-wins on purpose,
-// as before the first-wins readers existed: it serves non-Better-Auth cookies
-// such as the mobile OAuth nonce. Session and proof readers use first-wins
-// (`readFirstCookieValue`) or all copies (`readAllCookieValues`) instead.
 export function readCookieValue(
   requestOrHeaders: Request | Headers,
   name: string,

@@ -13,20 +13,16 @@ import { createVisibilityAwarePoll } from './visibility-aware-poll';
 
 export interface OrgProjectCatalogValue {
   projects: readonly OrgProjectSummary[];
-  /** False until this organization's first catalog read settles. */
   loaded: boolean;
   degraded: boolean;
   refreshing: boolean;
   pending: boolean;
   error: string | null;
-  /** Resolves `true` once the server confirmed the new preference. */
   setPreference: (
     projectId: string,
     preference: OrgProjectPreference,
   ) => Promise<boolean>;
-  /** Request a catalog read and return its completion token. */
   refresh: () => number;
-  /** Last requested refresh that settled for the selected organization. */
   settledRefresh: number;
 }
 interface CatalogState {
@@ -178,8 +174,6 @@ export function useOrgProjectCatalog(
       setPending(true);
       setState((previous) => ({ ...previous, error: null }));
       try {
-        // The settings API loads with the first preference change, off the
-        // signed-in shell's first load.
         const { setOrganizationProjectPreference } =
           await import('@/components/team/team-api');
         const fresh = await setOrganizationProjectPreference(

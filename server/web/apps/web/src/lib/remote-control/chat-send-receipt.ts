@@ -50,10 +50,6 @@ export function readChatSendReceipt(
     return { chatId: value.entityId, result: value };
   }
 
-  // Older (`ok`/`chatId`) receipts come from desktops that ignore the
-  // requested `userMessageId` and mint their own. Only a receipt with
-  // `outcome` echoes the requested id, so a differing id here is not a failed
-  // send; rejecting it would roll back a delivered turn and invite a resend.
   if (
     value.ok !== true ||
     !isIdentifier(value.chatId) ||

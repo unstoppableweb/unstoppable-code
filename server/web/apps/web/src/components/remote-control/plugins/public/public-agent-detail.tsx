@@ -24,7 +24,6 @@ import { PUBLIC_SHARE_KIND_LABELS } from '../public-share-entries';
 
 export interface PublicAgentDetailBodyProps {
   share: PublicAgentShareSnapshot;
-  /** False on mobile browsers, which have no share handler. */
   showDesktopCta: boolean;
   brand: Pick<WebBrandRuntime, 'internalName' | 'displayName' | 'web'>;
 }
@@ -33,10 +32,6 @@ function pluginName(ref: ShareablePluginRef): string {
   return ref.type === 'skill' ? ref.skill_name : ref.plugin_name;
 }
 
-/**
- * A public agent's header (CAN-4266): its model and who shared it, for the
- * Marketplace frame's item header.
- */
 export function publicAgentDetailHeader(
   share: PublicAgentShareSnapshot,
 ): MarketplaceDetailPageHeader {
@@ -58,10 +53,6 @@ export function publicAgentDetailHeader(
   };
 }
 
-/**
- * A public agent's detail: its definition, package contents and the install
- * handoff, which is the frame header's primary action.
- */
 export function PublicAgentDetailBody({
   share,
   showDesktopCta,

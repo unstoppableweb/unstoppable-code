@@ -5,12 +5,6 @@ import { isCloudManagedDelegationEnabledFor } from '@/lib/feature-flags/cloud-ma
 import { readCloudChatsPageData } from '@/lib/model-provider-keys/page-data';
 import { loadSettingsNavViewer } from '@/lib/settings-nav/load-organization-settings-nav-model';
 
-/**
- * Cloud chats tab: what applies only to cloud chats, your own API keys and
- * the delegation limits. Each section follows its own gate, and the page is
- * not found while both are off, as the rail leaves it out then. The
- * session/PENDING gate and the shared page header live in the account layout.
- */
 export default async function AccountCloudChatsPage(): Promise<JSX.Element> {
   const user = await loadSettingsNavViewer();
   if (user === null) redirect('/login');

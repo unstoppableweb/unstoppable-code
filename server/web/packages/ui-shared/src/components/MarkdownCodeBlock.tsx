@@ -16,8 +16,6 @@ import './markdown-overflow.css';
 
 const CODE_COPY_FAILED_ANNOUNCEMENT = "Couldn't copy the code";
 
-// Keep long generated files plain, and wait for streaming updates to settle
-// before paying for the grammar chunk and the highlighted spans.
 const MAX_HIGHLIGHT_LENGTH = 16_384;
 function useHighlightedCode(
   language: string | undefined,
@@ -38,9 +36,7 @@ function useHighlightedCode(
           const tokens = highlightCode(language, source);
           if (tokens) setResult({ language, source, tokens });
         })
-        .catch(() => {
-          // A missing chunk or unsupported grammar leaves literal code intact.
-        });
+        .catch(() => {});
     }, 120);
     return (): void => {
       cancelled = true;
@@ -52,21 +48,11 @@ function useHighlightedCode(
     : null;
 }
 
-/**
- * Shared fenced/indented code-block chrome for markdown surfaces that do not
- * supply a specialized transcript renderer. Inline code never renders through
- * `pre`, so it does not receive a copy affordance.
- *
- * The same badge sits in the header of an assistant's code block and on
- * the corner of other blocks. Keep the language outside the copied text.
- */
 export function MarkdownCodeBlock({
   children,
   ...props
 }: ComponentPropsWithoutRef<'pre'>): JSX.Element {
   const preRef = useRef<HTMLPreElement>(null);
-  // markdown-to-jsx puts the fence language on the child, including when
-  // the transcript supplies its own code element for mention handling.
   const code = isValidElement<{ className?: unknown; children?: ReactNode }>(
     children,
   )
@@ -117,7 +103,6 @@ export function MarkdownCodeBlock({
     return (): void => observer.disconnect();
   }, [visible, wrapped, tokens]);
 
-  // Read at click time: the rendered text is what the person sees.
   const readCode = useCallback(
     (): string => preRef.current?.textContent ?? '',
     [],

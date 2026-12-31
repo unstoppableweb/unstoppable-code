@@ -7,25 +7,14 @@ import {
   type SpaceNotificationFetch,
 } from './space-notification-settings';
 
-/**
- * Maps a rail row (a worktree, or a Cowork Work Entry in its workspace's
- * worktree slot) to the server notification space id the paired desktop
- * projected for it, or `undefined` when it has none. The id must come from
- * the projection: never derive it from names, hashes, or selection.
- */
 export type ResolveNotificationSpaceId = (
   workspaceLocalId: string,
   worktreeLocalId: string,
 ) => string | undefined;
 
 export interface UseSpaceNotificationSettingsOptions {
-  /**
-   * The signed-in account's Remote Control session; a change discards every
-   * choice and pending save. `null` offers no choices.
-   */
   readonly accountKey: string | null;
   readonly resolveSpaceId: ResolveNotificationSpaceId;
-  /** Injected in tests; defaults to the browser's same-origin `fetch`. */
   readonly fetchImpl?: SpaceNotificationFetch;
 }
 
@@ -48,11 +37,6 @@ const browserFetch: SpaceNotificationFetch = (input, init) =>
     signal: AbortSignal.timeout(10_000),
   });
 
-/**
- * One store for the whole rail, read synchronously per row on render and
- * refreshed only when a row's menu opens. Rows hold no subscription of
- * their own.
- */
 export function useSpaceNotificationSettings({
   accountKey,
   resolveSpaceId,
@@ -76,7 +60,6 @@ export function useSpaceNotificationSettings({
   return useMemo(
     (): SpaceNotificationSidebarProps => ({
       getWorktreeNotificationSettings: (workspaceLocalId, worktreeLocalId) => {
-        // `version` is read so this identity changes with the store.
         void version;
         if (storeAccountKey === null) return undefined;
         const id = resolveSpaceId(workspaceLocalId, worktreeLocalId);

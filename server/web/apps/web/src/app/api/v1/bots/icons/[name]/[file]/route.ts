@@ -6,7 +6,6 @@ interface Context {
   params: Promise<{ name: string; file: string }>;
 }
 
-/** One answer for every path that isn't a known pair: nothing echoed. */
 function notFound(): Response {
   return new Response('Not found', {
     status: 404,
@@ -14,12 +13,6 @@ function notFound(): Response {
   });
 }
 
-/**
- * A Bot icon's picture, `<name>/<color>.png`, the avatar Linear shows on a
- * Bot's comments (CAN-10458). Public: it reads no session and no account,
- * and serves one picture per icon name and colour token, which never
- * changes, to everyone.
- */
 export const GET = v1Route(
   'bots/icons',
   async (_request: Request, { params }: Context) => {

@@ -1,36 +1,21 @@
 import { readField } from '@/lib/slack/response';
 
-// ---------------------------------------------------------------------------
-// Renewing a rotating Slack bot token (CAN-7603).
-//
-// A Slack app with token rotation issues bot tokens that expire about 12 hours
-// after they are issued. `oauth.v2.access` with `grant_type=refresh_token`
-// returns a new bot token and a new refresh token, and the old refresh token
-// stops working. The "Add to Slack" install holds the row lock during the
-// exchange so a refresh token is spent once.
-// ---------------------------------------------------------------------------
-
 const SLACK_OAUTH_ACCESS_URL = 'https://slack.com/api/oauth.v2.access';
 
-/** Inside the install store’s refresh transaction timeout. */
 const SLACK_TOKEN_REFRESH_TIMEOUT_MS = 10_000;
 
-/** A token closer than this to its expiry is refreshed before use. */
 export const SLACK_BOT_TOKEN_REFRESH_MARGIN_MS = 5 * 60_000;
 
-/** `oauth.v2.access` errors meaning the refresh token can never work again. */
 const DEAD_REFRESH_TOKEN_ERRORS: ReadonlySet<string> = new Set([
   'account_inactive',
   'invalid_refresh_token',
   'token_revoked',
 ]);
 
-/** Seconds until a rotating token expires, as Slack reports them. */
 export function isTokenLifetime(value: number): boolean {
   return Number.isSafeInteger(value) && value > 0;
 }
 
-/** The Slack app a refresh is sent as. */
 interface SlackAppClient {
   readonly clientId: string;
   readonly clientSecret: string;
@@ -49,7 +34,6 @@ type SlackTokenRefreshResult =
       readonly refreshToken: string;
       readonly expiresInSeconds: number;
     }
-  /** Slack refused the refresh token for good: a new install or sign-in. */
   | { readonly kind: 'dead'; readonly slackError: string }
   | {
       readonly kind: 'failed';
@@ -61,10 +45,6 @@ function nonEmptyString(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
-/**
- * Exchanges a refresh token for the next bot token and refresh token. A
- * `null` client (the Slack app isn't configured) sends nothing.
- */
 export async function requestSlackTokenRefresh(
   client: SlackAppClient | null,
   refreshToken: string,

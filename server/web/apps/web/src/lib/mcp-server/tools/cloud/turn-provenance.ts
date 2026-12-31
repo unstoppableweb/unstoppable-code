@@ -24,11 +24,6 @@ function database(context?: ServerAuthorizedToolContext) {
   return context?.db ?? prisma;
 }
 
-/**
- * Records the intent before dispatch and answers the row as stored: a retry
- * keeps the session and the sender the first attempt recorded, so it sends
- * Core the same turn.
- */
 export async function recordCloudTurnProvenance(
   context: ServerAuthorizedToolContext,
   input: CloudTurnProvenanceInput,
@@ -48,11 +43,6 @@ export async function recordCloudTurnProvenance(
   return upsertCloudTurnProvenance(database(context), { ...input, origin });
 }
 
-/**
- * Moves an intent from a session that ended before accepting its request to
- * that session's continuation, so keyed retries follow the turn there. Refuses
- * when the intent names any other session.
- */
 export async function moveCloudTurnProvenanceSession(
   context: ServerAuthorizedToolContext,
   input: {

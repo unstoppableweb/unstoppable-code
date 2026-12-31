@@ -1,4 +1,5 @@
 import { getCurrentCanopyApiUser } from '@/lib/canopy-api-auth';
+import { canopyApiRefusal } from '@/lib/canopy-api-refusal';
 import { v1Route } from '@/lib/observability/api-route';
 import { prisma } from '@/lib/prisma';
 import { isUuid } from '@/lib/uuid';
@@ -141,7 +142,7 @@ async function downloadSessionExportBundle(
   const authResult = await getCurrentCanopyApiUser(request);
 
   if (!authResult.ok) {
-    return jsonError(authResult.status, authResult.error);
+    return canopyApiRefusal(authResult);
   }
 
   const { sessionExportId } = await params;

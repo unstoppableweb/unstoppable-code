@@ -13,11 +13,6 @@ import {
 
 export const dynamic = 'force-dynamic';
 
-/**
- * `POST /api/v1/settings/page-data` with `{ route }` — the first-screen data
- * the route's web server loader reads, for the session viewer. A read, but a
- * POST so the structured route travels as a validated body.
- */
 export const POST = v1Route(
   'settings/page-data',
   async (request: Request): Promise<Response> => {

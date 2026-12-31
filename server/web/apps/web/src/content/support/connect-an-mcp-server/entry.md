@@ -2,7 +2,7 @@
 title: 'Connect an MCP server'
 description: 'Add an MCP server from Customize or your own URL or command, sign in with the right account, keep it on this device or your account, and check it.'
 date: 2026-11-03
-updated: 2026-12-22
+updated: 2026-12-28
 author: drew-steadman
 category: agents-and-models
 keywords:
@@ -22,7 +22,7 @@ An MCP server connects your agents to an outside tool or service, such as an iss
 
 1. Select **Customize** in the sidebar, then select **Available**.
 2. To list only servers, open **Filter**, select **Type**, and choose **MCP servers**. Then select a server to open its details.
-3. Select **Add**. If the server needs you to sign in, your browser opens its sign-in page, so finish there. First check which account your browser uses, as described below. To sign in later, select **Connect** followed by the service's name, such as **Connect Linear**, on the server's details.
+3. Select **Add**. If the server needs you to sign in, your browser opens its sign-in page, so finish there. First check which account your browser uses, as described below. To sign in later, select **Connect** on the server's details. The button may include the service's name, such as **Connect Linear**.
 
 Once it's ready, select **Try it** on the server's details. The app puts an example prompt that uses the server in a chat's message box, ready to edit and send.
 
@@ -52,12 +52,14 @@ If the wrong account connected, disconnect or delete that connection, sign in to
 
 ## Keep a server on this device or your account
 
-A server's details in **Customize** show where it lives under **Placement**:
+For a server you added yourself, the details in **Customize** show where it lives under **Placement**:
 
 - **This device** keeps the server and its sign-in on this computer. Chats and workflow runs on this computer can use it.
-- **Cloud account** saves the server to your Unstoppable Code account as an account connection, so every desktop where you're signed in can use it. New HTTP servers with an `https` address start here when you're signed in.
+- **Cloud account** saves the server to your Unstoppable Code account as an account connection, so every desktop where you're signed in can use it. New HTTP servers with an `https` address start here when you're signed in. Chats use it once you add it to a project, turn it on in a chat, or set it to **Always on**. Organization projects have [their own rule](#use-your-servers-in-an-organization-project).
 
-For an HTTP server you added yourself, **Move to cloud** and **Move to device** change where it lives. Anything that runs away from this computer can't use a **This device** server. If your account runs workflows in the cloud, a server the workflow requires that is set up only on this computer stops the run, with a message that says so. Move the server to your **Cloud account**, use a plugin that brings the server, or run the workflow on **This computer**. A server the workflow can do without is left out of cloud runs, with a warning.
+For an HTTP server you added yourself, **Move to cloud** and **Move to device** change where it lives. An OAuth sign-in doesn't move to the cloud, so sign in again after the move. Your account can hold up to 32 custom servers.
+
+Anything that runs away from this computer can't use a **This device** server. If your account runs workflows in the cloud, a server the workflow requires that is set up only on this computer stops the run, with a message that says so. Move the server to your **Cloud account**, use a plugin that brings the server, or run the workflow on **This computer**. A server the workflow can do without is left out of cloud runs, with a warning.
 
 ## Choose how sign-in works
 
@@ -79,7 +81,9 @@ An organization can also share connections with its projects. They're listed in 
 
 Open a server's details in **Customize** to manage it:
 
-**Health** shows **Connected**, **Auth required**, **Unreachable**, or **Not checked**, with the time of the last check or **No recorded check**. Select **Test connection** to check it again. The row also offers **Test connection** in its menu.
+**Health** shows **Connected**, **Auth required**, **Unreachable**, or **Not checked**, with the time of the last check or **No recorded check**. For a server on this device, select **Test connection** to check it again, on its details or in its row's menu. **Test connection** isn't available for a **Cloud account** server.
+
+When a connector from **Available** has an account connection, its details show an **Accounts** list instead of **Health** and **Placement**. Each account's row shows its status.
 
 To stop using a server, choose one of these:
 

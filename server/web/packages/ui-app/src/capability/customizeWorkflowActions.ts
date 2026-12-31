@@ -9,49 +9,28 @@ import {
   WORKFLOW_RUN_UNAVAILABLE_HERE,
 } from '../workflows/workflow-library-model';
 
-/**
- * What a host can do from a Customize Workflows row (CAN-4845). The host
- * passes its capabilities as data and fills only the callbacks it can
- * perform; the shared row gates the rest instead of branching on the host.
- */
 export interface CustomizeWorkflowActions {
-  /** The host's full capabilities. */
   readonly capabilities: CanopyCapabilities;
-  /** Pipelines. A returned promise keeps the row busy and rejects on failure. */
   readonly onRun?: (entry: UnifiedPluginEntry) => void | Promise<void>;
-  /** Automations; rejects on failure. */
   readonly onSetEnabled?: (
     entry: UnifiedPluginEntry,
     enabled: boolean,
   ) => Promise<void>;
-  /** Automations; rejects on failure. */
   readonly onRunNow?: (entry: UnifiedPluginEntry) => Promise<void>;
   readonly onEdit?: (entry: UnifiedPluginEntry) => void;
   readonly onViewRuns?: (entry: UnifiedPluginEntry) => void;
-  /**
-   * Resolves `null` once removed, or the error the dialog keeps showing.
-   * `confirmationShown` tells, as the delete fails, whether that dialog is
-   * still on screen to show and record the failure; a host that also keeps the
-   * failure elsewhere records it there only once the dialog is gone.
-   */
   readonly onDelete?: (
     entry: UnifiedPluginEntry,
     confirmationShown?: () => boolean,
   ) => Promise<string | null>;
-  /** Reports a failed action, usually as a toast. */
   readonly onActionError?: (message: string) => void;
 }
 
 export interface CustomizeWorkflowActionState {
   readonly available: boolean;
-  /** Why the action is unavailable; the disabled control's tooltip. */
   readonly reason?: string;
 }
 
-/**
- * A workflow page's Source row, from its Customize row: where it comes from
- * (Built-in, Yours, Project…) and, for a share, who shared it.
- */
 export function customizeWorkflowSource(
   entry: Pick<UnifiedPluginEntry, 'sourceLabel' | 'workflow'>,
 ): string | undefined {
@@ -108,10 +87,6 @@ function manageState(
     : MANAGE_UNAVAILABLE;
 }
 
-/**
- * Which row controls and menu items a workflow row can use on this host, and
- * why the rest are disabled. The most specific reason wins.
- */
 export function customizeWorkflowAvailability(
   entry: UnifiedPluginEntry,
   actions: CustomizeWorkflowActions,
@@ -147,7 +122,6 @@ export function customizeWorkflowAvailability(
         : MANAGE_UNAVAILABLE,
     edit: manageState(actions, actions.onEdit),
     viewRuns: manageState(actions, actions.onViewRuns),
-    // A built-in workflow is never deletable, whatever the host can do.
     delete:
       bundledReason !== undefined
         ? unavailable(bundledReason)

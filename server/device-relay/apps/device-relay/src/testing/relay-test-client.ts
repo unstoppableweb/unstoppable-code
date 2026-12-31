@@ -82,7 +82,6 @@ export function createTestToken(
   );
 }
 
-/** A live-share viewer token (CAN-10166) for one grant. */
 export function createLiveShareTestToken(
   userId: string,
   deviceId: string,
@@ -111,7 +110,6 @@ interface Waiter<T> {
   accept(item: T): boolean;
 }
 
-/** A real `ws` client with queued, type-filtered reads for assertions. */
 export class RelayTestClient {
   readonly closed: Promise<CloseEvent>;
   private readonly messages: DeviceRelayServerMessage[] = [];
@@ -143,16 +141,9 @@ export class RelayTestClient {
         resolve({ code, reason: reason.toString('utf8') });
       });
     });
-    socket.on('error', () => {
-      // Surfaced through `closed` or the open promise.
-    });
+    socket.on('error', () => {});
   }
 
-  /**
-   * Opens an upgraded socket offering `subprotocols` (by default the relay
-   * protocol with `token`). Rejects with the HTTP status of a refused
-   * upgrade as `UpgradeRefusedError`.
-   */
   static open(
     port: number,
     options: ClientOptions & {
@@ -220,13 +211,11 @@ export class RelayTestClient {
     this.socket.send(frame, { binary: true });
   }
 
-  /** Stops reading from the TCP socket so the relay's send buffer grows. */
   pauseReading(): void {
     if (this.tcpSocket === null) throw new Error('Socket is not upgraded');
     this.tcpSocket.pause();
   }
 
-  /** Writes bytes straight to the TCP socket, bypassing WebSocket framing. */
   writeRaw(bytes: Uint8Array): void {
     if (this.tcpSocket === null) throw new Error('Socket is not upgraded');
     this.tcpSocket.write(bytes);
@@ -291,7 +280,6 @@ export class RelayTestClient {
     });
   }
 
-  /** Messages of `type` received so far and not yet consumed. */
   pending<T extends ServerMessageType>(type: T): Array<ServerMessageOf<T>> {
     return this.messages.filter((message): message is ServerMessageOf<T> =>
       isMessageOfType(message, type),
@@ -318,7 +306,6 @@ export class RelayTestClient {
   }
 }
 
-/** An upgrade the relay answered with an HTTP status instead of 101. */
 export class UpgradeRefusedError extends Error {
   constructor(readonly status: number) {
     super(`Upgrade refused with HTTP ${status}`);
@@ -326,7 +313,6 @@ export class UpgradeRefusedError extends Error {
   }
 }
 
-/** The HTTP status the relay refuses an upgrade with, or 101. */
 export async function upgradeStatus(
   port: number,
   options: Parameters<typeof RelayTestClient.open>[1] = {},

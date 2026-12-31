@@ -1,6 +1,5 @@
 import type { PipelinePackageManifestV1 } from './package';
 
-/** The kind of manifest text a secret check names, never its value. */
 export type PipelinePackageManifestTextKind =
   | 'id'
   | 'name'
@@ -20,15 +19,9 @@ export interface PipelinePackageManifestTextField {
   kind: PipelinePackageManifestTextKind;
   value: string;
   isPath: boolean;
-  /** Writes `shown` in the value's place; an installed item ref is dropped. */
   replace: (shown: string) => void;
 }
 
-/**
- * Every free-text field a package manifest carries, in one order, so the
- * desktop's final check and the hosted commit read the same list (CAN-7476,
- * CAN-7568). Only string values are visited.
- */
 export function forEachPipelinePackageManifestText(
   manifest: PipelinePackageManifestV1,
   visit: (field: PipelinePackageManifestTextField) => void,
@@ -43,8 +36,6 @@ export function forEachPipelinePackageManifestText(
   };
   const ids = (list: string[]): void =>
     list.forEach((id, index) => text('id', id, (v) => (list[index] = v)));
-  // A location is replaced with a copy rather than written, so one shared
-  // with another field stays as it was.
   const steps = (list: Array<{ jobId: string; stepId: string }>): void =>
     list.forEach((step, index) => {
       const shown = (patch: { jobId: string } | { stepId: string }): void => {
@@ -106,10 +97,6 @@ export function forEachPipelinePackageManifestText(
   }
 }
 
-/**
- * What a package refused for secret-looking text says: the kinds of field
- * hit and the rule, never a value.
- */
 export function secretShapedTextMessage(input: {
   kinds: readonly string[];
   ruleLabel: string;

@@ -1,19 +1,3 @@
-/**
- * `@canopy/remote-session`: the portable end-to-end encrypted Remote Control
- * session stack for browser workers and Node 22+ (WebCrypto Ed25519/X25519,
- * AES-256-GCM, HKDF, raw-deflate streams). It speaks the desktop's wire
- * format unchanged (protocol version 17); see docs/remote-control-protocol.md.
- *
- * Typical controller composition:
- *
- *   identity  = await generateDeviceIdentity()            // or restore/import
- *   relay     = new RelayClient({ kind, mintToken, deviceInfo, createSocket })
- *   sessions  = new RemoteSessionManager({ transport: relay, identity: () => identity })
- *   relay.start()
- *   pairing   = await pairWithHost({ sessions, hostDeviceId, controller, request, proofSecret? })
- *   control   = new RemoteControllerConnection({ sessions, host, controller, delegation? })
- *   await control.connect(); control.transport.invoke(channel, ...args)
- */
 export { decodeBase64Url, encodeBase64Url, type Bytes } from './bytes';
 export {
   HostUnsupportedError,
@@ -152,6 +136,7 @@ export {
   type RelaySocketFactory,
   type RelaySocketHandlers,
 } from './relay-client';
+export type { CoreStreamEvent, CoreStreamListener } from './core-streams';
 export {
   RemoteControllerConnection,
   SESSION_HELLO_TIMEOUT_MS,

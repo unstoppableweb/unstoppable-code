@@ -1,16 +1,4 @@
 import { ensurePersonalOrganization } from '@/lib/teams/personal-organization';
-// ---------------------------------------------------------------------------
-// Session → CurrentCanopyApiUser bridge for the standalone shared-plan web
-// surface (CAN-393).
-//
-// The shared-plan REST API is API-key (Bearer) authenticated for the desktop
-// client. The standalone web plan page and its comment server actions are
-// browser/session-cookie authenticated instead, but reuse the same
-// `canReadSharedResource` / `canCommentOnSharedResource` authorization that
-// operates on a `CurrentCanopyApiUser`. This bridge resolves the cookie session
-// into that shape by loading the user's org/team memberships, mirroring the
-// API-key path in `canopy-api-auth.ts`.
-// ---------------------------------------------------------------------------
 
 import { prisma } from '@/lib/prisma';
 import {
@@ -24,35 +12,9 @@ import { projectUserOrganizationContext } from '@/lib/account/user-organization-
 
 export interface WebSessionApiUserOptions {
   disableCookieCache?: boolean;
-  /**
-   * A session user the CALLER has already resolved for this same request.
-   *
-   * Optional, and omitting it keeps the original behavior byte for byte: the
-   * bridge resolves the session itself. It exists for callers that gate on
-   * `getCurrentSessionUser` (or another `getFreshSessionUser` consumer) one
-   * line earlier and would otherwise pay for a second Better Auth session read
-   * plus a second org-including user query on every request — the session-user
-   * memo is request-scoped to `getCurrentSessionUser` and this bridge does not
-   * pass through it.
-   *
-   * It also closes a correctness gap, not just a cost one: without it the
-   * gate's verdict (2FA satisfied, ACTIVE, not a guest) is reached against a
-   * SEPARATELY resolved principal from the one this function returns, so a
-   * session mutated between the two reads could be admitted on one identity
-   * and answered as another.
-   *
-   * The `status`/`isAnonymous` checks below still run against whatever is
-   * supplied — this shortcut skips the LOOKUP, never the authorization.
-   */
   sessionUser?: CurrentAccountUser;
 }
 
-/**
- * Resolve the current browser session into a `CurrentCanopyApiUser`, or `null`
- * when there is no active session. `apiKeyId` / `apiKeySource` are not
- * meaningful for a cookie session and are set to inert sentinels — shared
- * authorization only reads `id`, `role`, and the org/team membership arrays.
- */
 export async function getCanopyApiUserForWebSession(
   requestOrHeaders: Request | Headers,
   options?: WebSessionApiUserOptions,
@@ -66,9 +28,6 @@ export async function getCanopyApiUserForWebSession(
     return null;
   }
 
-  // Guests are always refused here, not left to callers: several
-  // `'use server'` actions gate only on `if (!user)`, and `/share/*` is a
-  // public lander no route-level session check guards (REG-2784).
   if (sessionUser.isAnonymous) {
     return null;
   }
@@ -76,16 +35,6 @@ export async function getCanopyApiUserForWebSession(
   return getCanopyApiUserById(sessionUser.id);
 }
 
-/**
- * A server action's viewer, checked in the protected route's order (CAN-10454):
- * - `signed-out`: no session, or one `getCanopyApiUserForWebSession` refuses
- *   (not ACTIVE, a guest, or a row it can no longer load). `sessionUser` is the
- *   session that was read, if any, for callers that tell those apart.
- * - `two-factor-required`: an active account whose two-factor proof is still
- *   pending. The action reads and writes nothing, and the client reloads into
- *   the protected route's verify step.
- * - `ok`: the viewer, with the session it was resolved from.
- */
 export type GatedWebSessionViewer =
   | {
       readonly status: 'signed-out';
@@ -98,13 +47,6 @@ export type GatedWebSessionViewer =
       readonly sessionUser: CurrentSessionUser;
     };
 
-/**
- * {@link getCanopyApiUserForWebSession} plus the two-factor step-up, for
- * server actions: the session is read once, then the account (ACTIVE, not a
- * guest), then the two-factor proof, as `gateProtectedRoute` checks them. The
- * bridge itself stays without the step-up: it also serves API routes and pages
- * whose answers must not change (CAN-10454).
- */
 export async function resolveGatedWebSessionViewer(
   requestOrHeaders: Request | Headers,
 ): Promise<GatedWebSessionViewer> {
@@ -124,13 +66,6 @@ export async function resolveGatedWebSessionViewer(
   return { status: 'ok', user, sessionUser };
 }
 
-/**
- * Resolve a stored user into a `CurrentCanopyApiUser` without a session, for
- * server-side work done on that user's behalf: a shared cloud chat's
- * capability bundle is rebuilt as its OWNER when a recipient sends the turn.
- * `null` unless the user exists and is ACTIVE. Guests are projected as guests;
- * callers that must refuse them do so.
- */
 export async function getCanopyApiUserById(
   userId: number,
 ): Promise<CurrentCanopyApiUser | null> {
@@ -188,9 +123,6 @@ export async function getCanopyApiUserById(
     image: dbUser.image,
     role: dbUser.role,
     status: dbUser.status,
-    // Read from the row, not hard-coded: a guest chat owner reaches this when
-    // their bundle is rebuilt, and it is what makes the guest tier
-    // (`isGuestPrincipal`) see them — no API key, so `apiKeySource` cannot.
     isAnonymous: dbUser.isAnonymous,
     isServiceAccount: false,
     ...organizationContext,

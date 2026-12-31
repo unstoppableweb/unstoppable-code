@@ -38,7 +38,6 @@ export function policyFromConsent(
       ? null
       : new Date(now.getTime() + decision.durationDays * DAY_MS).toISOString();
 
-  // Preserve foreign groups so the policy validator can reject them.
   const groups: ConnectionPolicy['groups'] = {
     account: 'read',
     ...decision.groups,
@@ -47,8 +46,6 @@ export function policyFromConsent(
   return {
     ...baseline,
     groups,
-    // The decision lists every disabled tool: presets enable the four
-    // baseline-disabled account reads, so the baseline list is not merged in.
     tools: {
       disabled: [...new Set(decision.disabledTools)],
       enabledDefaultOff: [...decision.enabledDefaultOff],
@@ -93,7 +90,6 @@ export async function approveAuthorization(input: {
   user: { id: number; externalId: string };
   request: ValidatedAuthorizationRequest;
   decision: ConsentDecision;
-  /** The person's own name for the connection; null for none. */
   label: string | null;
   now?: Date;
 }): Promise<

@@ -9,9 +9,6 @@ export async function reembedAllFacts(
   const total = await store.countLiveFacts();
   let done = 0;
   await store.dropVectorIndex();
-  // The vector index is dropped up front for throughput; guarantee it is always
-  // recreated so a mid-run failure (embedder/store error) cannot leave the
-  // retrieval lane permanently disabled.
   try {
     for await (const batch of store.streamFactsForReembed(
       MEMORY_CONSTANTS.EMBED_BATCH_SIZE,
@@ -27,9 +24,6 @@ export async function reembedAllFacts(
         newEmbedder.id,
       );
       done += batch.length;
-      // Clamp progress: countLiveFacts() and streamFactsForReembed() are not
-      // contractually guaranteed to cover the same row population, so never
-      // report done > total (which would surface as >100% to hosts).
       opts.onProgress(Math.min(done, total), total);
     }
   } finally {

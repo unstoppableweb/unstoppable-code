@@ -27,25 +27,16 @@ import { WebCoreCloudChatsContext } from './web-core-cloud-chat-thread';
 export interface CloudChatSecretsProps {
   readonly chatId: string;
   readonly store?: CloudInteractionStore;
-  /** For tests; defaults to the browser's backend fetch. */
   readonly fetchBackend?: CloudChatSecretsFetch;
 }
 
-/**
- * A cloud chat's Secrets chip (agent secret requests): the secrets its agent
- * holds, with Revoke. It reads again when it opens and whenever one of the
- * chat's secret requests settles; a read that fails for now keeps what
- * shows. Shown only while agent secret requests are on for this person.
- */
 export function CloudChatSecrets({
   chatId,
   store = cloudInteractionStore,
   fetchBackend,
 }: CloudChatSecretsProps): JSX.Element | null {
   const enabled = useBrowserAgentSecretRequests();
-  // The page's web core connection when it has one; null keeps the routes.
   const webCore = useContext(WebCoreCloudChatsContext)?.connection ?? null;
-  // Reads again when a connection comes online or is refused for good.
   const webCoreState = useSyncExternalStore(
     useCallback(
       (listener: () => void) => webCore?.subscribe(listener) ?? (() => {}),
@@ -63,14 +54,12 @@ export function CloudChatSecrets({
   const [errorMessage, setErrorMessage] = useState<string | undefined>();
   const generation = useRef(0);
 
-  // Only the newest read lands; a failed one keeps what shows.
   const read = useCallback(async (): Promise<void> => {
     const started = (generation.current += 1);
     const next = await listCloudChatSecrets(chatId, fetchBackend, webCore);
     if (next !== null && generation.current === started) setSecrets(next);
   }, [chatId, fetchBackend, webCore]);
 
-  // The chat's pending secret requests: one settling may add secrets.
   const pending = useSyncExternalStore(
     store.subscribe,
     () =>

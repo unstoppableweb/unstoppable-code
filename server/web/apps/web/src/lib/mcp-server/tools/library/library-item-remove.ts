@@ -109,7 +109,6 @@ async function prepareRemove(
 }
 
 async function authorizeRemoveCollection(): Promise<{ ok: true }> {
-  // The deleted owner is gone; confirmation already checked scope and the argument hash.
   return { ok: true };
 }
 
@@ -189,7 +188,6 @@ async function runRemove(
   }
 }
 
-/** Deletes an existing library item after explicit destructive confirmation. */
 export const libraryItemRemove = defineTool({
   name: 'library_item_remove',
   server: 'account',

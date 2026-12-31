@@ -1,5 +1,3 @@
-// Project setup commands preserve the checkout and use Core's command fence.
-// A read may settle a completed receipt; it never dispatches setup.
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
@@ -84,8 +82,6 @@ async function writeSetup(
     const terminal =
       setup?.status === 'succeeded' || setup?.status === 'failed';
     const stored = projectRepositorySetup(current, repositoryId);
-    // A live acknowledgement identifies the child but does not prove it has
-    // exited. Preserve an unknown-completion barrier until terminal proof.
     if (
       stored?.status === 'blocked' &&
       !terminal &&
@@ -224,8 +220,6 @@ async function reconcileRepositorySetup(
   const storedSetup = projectRepositorySetup(row, repositoryId);
   const storedStatus = storedSetup?.status;
   if (value === null && storedSetup?.manual) return;
-  // Core publishes a pending/running setup with checkout readiness. A null
-  // bound setup means this checkout has no setup command to follow.
   if (value === null && storedStatus === undefined) return;
   const unresolved =
     value !== null ||
@@ -242,8 +236,6 @@ async function reconcileRepositorySetup(
     );
   } catch (error) {
     if (!(error instanceof CoreApiError) || error.status !== 404) throw error;
-    // Completed setup has no child left to fence. Losing its VM belongs to
-    // verification/recovery, preserving the terminal diagnostic and state.
     if (unresolved)
       await write(row, value, {
         status: 'blocked',
@@ -283,8 +275,6 @@ async function reconcileRepositorySetup(
       });
       return;
     }
-    // A prior command, including a prior terminal command, cannot acknowledge
-    // the currently admitted attempt or release its execution claim.
     if (value !== null && run.key !== value.key) return;
     if (
       (detail.status !== 'READY' && detail.status !== 'STOPPED') ||
@@ -308,8 +298,6 @@ async function reconcileRepositorySetup(
       }
       const historical = mount.setupLastRun;
       if (historical) {
-        // Verified history supplies display metadata after resume, never an
-        // acknowledgement of an unknown child or an admitted invocation.
         if (
           storedStatus === 'blocked' ||
           !historical.terminationConfirmed ||
@@ -326,15 +314,11 @@ async function reconcileRepositorySetup(
         return;
       }
     }
-    // Legacy Core reports only the materializer receipt. It cannot prove the
-    // newer asynchronous child completed if its setupRun is unavailable.
     if (unresolved || !results?.length || mount?.status !== 'READY') return;
     if (detail.status === 'READY' || detail.status === 'STOPPED')
       await write(row, null, setupFromSandbox(detail, repoId));
     return;
   }
-  // Historical display and a pending marker never acknowledge this attempt,
-  // including when retained legacy results happen to carry its retry key.
   if (
     mount?.setupLastRun != null ||
     mount?.setupPending != null ||
@@ -357,9 +341,6 @@ async function reconcileRepositorySetup(
     }
     return;
   }
-  // Core may resume the same persistent sandbox into a new provider session.
-  // Only the exact attempt's terminal receipt proves the retained checkout
-  // completed setup there; an unrelated session/result never clears the fence.
   await write(
     row,
     value,
@@ -373,10 +354,6 @@ export async function retryWorktreeSetup(
   row: OwnedWorktreeRow,
   now: Date,
   repositoryId?: string,
-  /**
-   * The caller's key for the run, so a retry of its request names the same
-   * run: Core runs one command per key, whatever retries reach it.
-   */
   attemptKey?: string,
 ): Promise<void> {
   const userId = row.cloudWorkspace.account.userId;
@@ -418,15 +395,12 @@ export async function retryWorktreeSetup(
       throw new CloudWorktreeError('cloud-worktree-provisioning-in-progress');
     if (existing !== null && !sameCheckout(current, existing))
       throw new CloudWorktreeError('cloud-worktree-provisioning-failed');
-    // Another run is in flight: this caller's run is not it.
     if (
       attemptKey !== undefined &&
       existing !== null &&
       existing.key !== attemptKey
     )
       throw new CloudWorktreeError('cloud-worktree-provisioning-in-progress');
-    // A replay may discover its terminal receipt during the pre-action read.
-    // Finishing that attempt must not turn this request into a second run.
     if (requested !== null && existing?.key !== requested.key) return null;
     if (
       existing === null &&
@@ -436,7 +410,6 @@ export async function retryWorktreeSetup(
       )
     )
       throw new CloudWorktreeError('cloud-worktree-provisioning-failed');
-    // Resolve the selected repository again under the worktree lock.
     const repoId =
       existing?.repoId ??
       current.repositories.find(
@@ -444,9 +417,6 @@ export async function retryWorktreeSetup(
       )?.coreRepoId;
     if (!repoId)
       throw new CloudWorktreeError('cloud-worktree-provisioning-failed');
-    // A lifecycle fence may have advanced while this admitted operation was
-    // unresolved. Reuse its original key, even if archive reaped its claim;
-    // re-admission still applies all current lifecycle and checkout fences.
     const key = existing?.key ?? attemptKey ?? randomUUID();
     const claim = await admitWorktreeExecutionClaimLocked(tx, {
       userId,
@@ -514,14 +484,9 @@ export async function retryWorktreeSetup(
       status: error.status,
       code: error.code,
     });
-    // Another request may still own this same attempt. Keep its key and
-    // execution claim even after a 409; a read settles only its exact receipt.
   }
   const current = await readOwnedWorktreeRow(userId, row.externalId);
   if (current !== null) {
-    // A successful POST already carries Core's command acknowledgement. Reuse
-    // the same receipt validation without making that proof depend on another
-    // network read succeeding.
     if (receipt !== null) {
       const acknowledged = receipt;
       await reconcileAfterAction(
@@ -565,7 +530,6 @@ async function reconcileAfterAction(
   }
 }
 
-/** The run a cancellation named is no longer the repository's current run. */
 export class CloudSetupRunChangedError extends Error {
   constructor() {
     super('The setup run changed.');
@@ -573,13 +537,11 @@ export class CloudSetupRunChangedError extends Error {
   }
 }
 
-/** Cancel only the observed command, including an initial Core-owned setup. */
 export async function cancelWorktreeSetup(
   core: Pick<CoreFacade, 'getSandbox' | 'cancelSandboxProjectSetup'>,
   row: OwnedWorktreeRow,
   now: Date,
   repositoryId?: string,
-  /** Cancel only the run Core keys so. */
   expectedRunKey?: string,
 ): Promise<void> {
   if (
@@ -590,7 +552,6 @@ export async function cancelWorktreeSetup(
   )
     throw new CloudWorktreeError('cloud-worktree-provisioning-in-progress');
   const sandboxId = row.coreSandboxId;
-  // Omitted selectors retain the legacy first-repository target.
   const selected = row.repositories.find(
     (repository) =>
       repository.externalId ===
@@ -622,7 +583,6 @@ export async function cancelWorktreeSetup(
     run.providerSessionId !== row.lastProviderSessionId
   )
     throw new CloudWorktreeError('cloud-worktree-provisioning-failed');
-  // Checked on the very read whose run key the cancellation names.
   if (expectedRunKey !== undefined && run.key !== expectedRunKey)
     throw new CloudSetupRunChangedError();
   if (!['QUEUED', 'STARTING', 'RUNNING'].includes(run.status)) {

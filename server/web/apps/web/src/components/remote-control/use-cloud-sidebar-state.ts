@@ -1,26 +1,5 @@
 'use client';
 
-/**
- * Cloud half of the shared app sidebar (`SidebarDataProvider`).
- *
- * `/chat` owns the real cloud session: `useCloudWorkspaces` fans out per-chat
- * transcripts, opens SSE streams, holds chat leases on an interval, and runs a
- * 1s gap-repair tick. None of that may be mounted a second time from another
- * route — the two mounts would contend for the same leases.
- *
- * The sidebar does not need any of it. `buildCloudShellState` is pure, and the
- * `workspaces`/`worktrees` arrays it produces come entirely from the workspaces
- * response; `messagesByChat` only refines `chatMessages` and the activity
- * timestamps, and the model catalog only chat details the rail never shows
- * (CAN-6924). So `{}` and an empty catalog yield a complete, correct row
- * projection from one cheap cached read.
- *
- * Polling goes through the shared `createVisibilityAwarePoll`: the next tick is scheduled only once the current
- * request SETTLES (never on a wall-clock interval), so a hung endpoint holds
- * one pending request instead of stacking one per tick and responses can never
- * resolve out of order, and the chain pauses entirely while the tab is hidden.
- * Failures retain the last known rows and flip `degraded`.
- */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useFirstScreen } from '@/components/first-screen/first-screen';
 import {
@@ -31,14 +10,13 @@ import { toModelCatalog } from '@canopy/protocol/models';
 import { buildCloudShellState } from '@/lib/cloud-client/cloud-snapshot';
 import { withReadableWorktrees } from '@/lib/cloud-client/cloud-worktree-summaries';
 import type { RemoteControlSessionShellState } from '@/components/remote-control/remote-control-types';
-// Type-only import (erased at build): the service module is server-only and
-// must never enter the client bundle.
 import type { CloudWorkspaceSummary } from '@/lib/cloud/cloud-service';
 import { fetchBackendUrl } from '@/lib/backend-api/base';
 import { createVisibilityAwarePoll } from './visibility-aware-poll';
 import type { SidebarLegMode } from './sidebar/sidebar-store';
 
-const CLOUD_SIDEBAR_REFRESH_INTERVAL_MS = 5_000;
+const CLOUD_SIDEBAR_REFRESH_INTERVAL_MS = 30_000;
+const CLOUD_SIDEBAR_RETRY_INTERVAL_MS = 5_000;
 const CLOUD_WORKSPACES_PATH = '/cloud/workspaces';
 
 function isWorkspaceListing(
@@ -52,10 +30,6 @@ function isWorkspaceListing(
   );
 }
 
-/**
- * The rail's cloud rows from the server-rendered first screen's workspace
- * read, or `null` without one: the same projection a poll makes.
- */
 export function cloudSidebarStateFromFirstScreen(
   read: FirstScreenRead | undefined,
 ): RemoteControlSessionShellState | null {
@@ -66,22 +40,14 @@ export function cloudSidebarStateFromFirstScreen(
 }
 
 export interface CloudSidebarValue {
-  /** Last successfully projected cloud state; `null` before the first one. */
   state: RemoteControlSessionShellState | null;
-  /**
-   * True when the most recent fetch failed. Last-known rows are kept (the next
-   * tick retries), so the sidebar degrades instead of blanking.
-   */
   degraded: boolean;
 }
 
-/** The cloud leg as the rail reads it: its value, and a way to read again now. */
 export interface CloudSidebarLeg extends CloudSidebarValue {
-  /** Reads the cloud rows now, the rail's Reconnect while the leg is offline. */
   readonly retry: () => void;
 }
 
-/** `path` is backend-relative — see `lib/backend-api/base.ts`. */
 async function fetchCloudJson<T>(
   path: string,
   signal: AbortSignal,
@@ -107,51 +73,20 @@ async function fetchCloudSidebarState(
     workspaces: readonly CloudWorkspaceSummary[];
   }>(CLOUD_WORKSPACES_PATH, signal, priority);
   return buildCloudShellState(
-    // The listing reaches the projection typed only, so its worktree rows are
-    // read at this fetch boundary, as the chat hook reads its own copy of it.
     workspaces.map(withReadableWorktrees),
-    // No rail reader shows a model; `/chat` reads its own catalog (CAN-6924).
     toModelCatalog([], null),
-    // Deliberately empty: see the module comment. Fetching every chat's
-    // transcript to order sidebar rows would cost one request per chat.
     {},
   );
 }
 
-/**
- * Poll the cloud workspace read and project it into shell state.
- *
- * A mode other than `off` is the caller's cloud entitlement: the deployment
- * serves cloud agents (resolved server-side by
- * `isCloudAgentsEnabledForBrowserUser`) for a signed-in principal. A guest never polls: the cloud routes answer a guest
- * as no session (CAN-6924). NOT the retired Portal flag —
- * reading it as that flag is the mistake that produced the bug fixed in
- * `1e14ac8597`. `/api/cloud/*` 404s when cloud agents are not served and
- * rejects a visitor with no session, so the hook must issue no request at all
- * in either case.
- *
- * `refreshKey` asks for a read now instead of at the next tick: a change of
- * key while `active` restarts the request chain at once and keeps the rows
- * already shown. The superseded chain is aborted and stopped first, so its
- * response cannot land over newer state and only one timer ever exists. The
- * same key, an absent key, `standby`, and `off` change nothing.
- */
 export function useCloudSidebarState(
   mode: SidebarLegMode,
   options: {
     readonly refreshKey?: string | null;
-    /**
-     * Cloud rows a releasing `/chat` handed back (`SidebarStore.getReleaseSeed`).
-     * A new seed is fresher than anything this hook fetched before `/chat`
-     * claimed the rail, so it is adopted at once and shown until the next
-     * response replaces it.
-     */
     readonly seed?: RemoteControlSessionShellState | null;
   } = {},
 ): CloudSidebarLeg {
   const seed = options.seed ?? null;
-  // Only an active leg has a chain to restart; holding the key constant
-  // otherwise keeps `off` and `standby` from rerunning the effect at all.
   const refreshKey = mode === 'active' ? (options.refreshKey ?? null) : null;
   const [revision, setRevision] = useState(0);
   useEffect(() => {
@@ -160,8 +95,6 @@ export function useCloudSidebarState(
     return () => window.removeEventListener('cloud:retained-changed', refresh);
   }, []);
   const firstScreen = useFirstScreen();
-  // The server painted the rail from these rows; hydrating from them keeps the
-  // server HTML and the first poll answers in place of a mount-time fetch.
   const [value, setValue] = useState<CloudSidebarValue>(() => ({
     state:
       seed ??
@@ -172,12 +105,7 @@ export function useCloudSidebarState(
           )),
     degraded: false,
   }));
-  // Only a request made at mount may be answered by the first screen. A hook
-  // that mounts standing by (`/chat` owns the rail) first requests when that
-  // owner releases it, with fresher rows than the page loaded with.
   const firstScreenRequest = useRef(mode === 'active' ? firstScreen : null);
-  // Adjust during render (not in an effect) so the seeded rows land in the
-  // same commit as the release instead of one painted skeleton later.
   const [adoptedSeed, setAdoptedSeed] = useState(seed);
   if (seed !== adoptedSeed) {
     setAdoptedSeed(seed);
@@ -186,9 +114,6 @@ export function useCloudSidebarState(
     }
   }
 
-  // Whether the rail already shows rows: refreshing them is background work,
-  // which reads at low priority behind the page's own reads (CAN-3751).
-  // Declared before the poll so a commit updates it before the poll runs.
   const showsRowsRef = useRef(value.state !== null);
   useEffect(() => {
     showsRowsRef.current = value.state !== null;
@@ -196,8 +121,6 @@ export function useCloudSidebarState(
 
   useEffect(() => {
     if (mode === 'off') {
-      // Drop anything a previous enabled run left behind so a sign-out cannot
-      // keep painting the former account's rows.
       // eslint-disable-next-line react-hooks/set-state-in-effect
       setValue((previous) =>
         previous.state === null && !previous.degraded
@@ -206,33 +129,16 @@ export function useCloudSidebarState(
       );
       return undefined;
     }
-    // A live `/chat` claim owns the painted value. Stop the baseline request
-    // chain but retain its last successful projection so releasing the claim
-    // can fall back synchronously instead of blanking the rail.
     if (mode === 'standby') return undefined;
     const controller = new AbortController();
-    // Request-generation ticket: only the latest issued request may commit
-    // state. The poll helper is settle-chained and holds an in-flight guard,
-    // so at most one request exists per effect run and this can never fire
-    // today; it is belt and braces against any future path that issues a
-    // second refresh (a manual retry button, say). The abort check beside it
-    // is the one that does real work, on effect rerun and unmount.
     let generation = 0;
-    // Last committed projection, serialized. Every poll builds a BRAND-NEW
-    // state object, so committing unconditionally would invalidate the
-    // consumer's `snapshot` memo on identity every tick and re-render the
-    // whole `SidebarSurface` every 5s on every protected route, for rows that
-    // almost never change. Comparing the projection is far cheaper than that
-    // render. `null` until the first commit, so the first one always lands.
     let lastSerialized: string | null = null;
-    // External sync (cached cloud reads); the setState is its whole point.
+    let nextReadMs = CLOUD_SIDEBAR_REFRESH_INTERVAL_MS;
     const refresh = (): Promise<void> => {
       generation += 1;
       const ticket = generation;
       const scope = firstScreenRequest.current;
       firstScreenRequest.current = null;
-      // The server answered the mount-time read: the rows painted from it are
-      // current, so the chain starts from them and the next tick reads again.
       const answered = cloudSidebarStateFromFirstScreen(
         scope?.take(CLOUD_WORKSPACES_PATH),
       );
@@ -246,10 +152,9 @@ export function useCloudSidebarState(
       ).then(
         (state) => {
           if (controller.signal.aborted || ticket !== generation) return;
+          nextReadMs = CLOUD_SIDEBAR_REFRESH_INTERVAL_MS;
           const serialized = JSON.stringify(state);
           if (serialized === lastSerialized) {
-            // Identical rows. Still clear a stale `degraded` flag — that is
-            // state the last tick set, not something this response repeats.
             setValue((previous) =>
               previous.degraded
                 ? { state: previous.state, degraded: false }
@@ -262,18 +167,12 @@ export function useCloudSidebarState(
         },
         () => {
           if (controller.signal.aborted || ticket !== generation) return;
+          nextReadMs = CLOUD_SIDEBAR_RETRY_INTERVAL_MS;
           setValue((previous) => ({ state: previous.state, degraded: true }));
         },
       );
     };
-    const poll = createVisibilityAwarePoll(
-      refresh,
-      CLOUD_SIDEBAR_REFRESH_INTERVAL_MS,
-    );
-    // Rows already on screen (a releasing `/chat` handed them over) are
-    // refreshed once the browser is idle: the page that just mounted issues
-    // its own reads first, instead of queueing behind this refresh for the
-    // same connections (CAN-3751).
+    const poll = createVisibilityAwarePoll(refresh, () => nextReadMs);
     let cancelStart: (() => void) | null = null;
     const { requestIdleCallback: requestIdle, cancelIdleCallback: cancelIdle } =
       window;

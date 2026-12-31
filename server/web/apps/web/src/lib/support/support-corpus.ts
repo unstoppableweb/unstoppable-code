@@ -28,10 +28,6 @@ export function findPublishedSupportArticle(
   );
 }
 
-/**
- * The published article with `slug` in any category. Slugs are unique across
- * the silo, so this finds an article whose category changed.
- */
 export function findPublishedSupportArticleBySlug(
   slug: string,
   articles: readonly SupportArticle[] = SUPPORT_ARTICLES,
@@ -60,17 +56,8 @@ export function publishedSupportCategories(
   ].sort();
 }
 
-/** How much a query term counts where it appears; the body counts least. */
 const SEARCH_FIELD_WEIGHTS = { title: 8, keywords: 4, description: 2 };
 
-/**
- * Articles that contain every query term, best match first: a term in the
- * title outranks one in the keywords, then the description, then only the
- * body, so a focused article comes before a long one that mentions the term
- * in passing. Terms match as substrings, as the search always has. Ties keep
- * title order: `publishedSupportArticles` sorts by title, and the sort below
- * is stable.
- */
 export function searchSupportArticles(
   query: string,
   articles: readonly SupportArticle[] = SUPPORT_ARTICLES,

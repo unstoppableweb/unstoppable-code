@@ -58,9 +58,7 @@ function capabilityCountLabel(node: SubagentNode): string | undefined {
   return delegatedAgentCapabilityCountsLabel(summary);
 }
 
-/** Write paths listed before Show more; one more is shown rather than hidden. */
 const COLLAPSED_WRITE_PATHS = 5;
-/** Characters of a long error shown before Show full error. */
 const COLLAPSED_ERROR_CHARACTERS = 240;
 
 function PermissionsDetail({
@@ -86,7 +84,6 @@ function PermissionsDetail({
         className="flex min-w-0 list-none flex-col gap-0.5 p-0 font-mono text-2xs fg-secondary"
       >
         {shown.map((path, index) => (
-          // A hanging indent keeps a wrapped path apart from the next one.
           <li
             key={`${index}:${path}`}
             className="min-w-0 pl-3 -indent-3 wrap-anywhere"
@@ -157,7 +154,6 @@ function ErrorDetail({ error }: { readonly error: string }): JSX.Element {
   );
 }
 
-/** Reports only provider-supplied facts for native subagents. */
 export function SubagentSetupDetails({
   node,
   executionMode,
@@ -185,7 +181,6 @@ export function SubagentSetupDetails({
     node.kind === 'managed' && node.snapshot
       ? (node.snapshot.permissions?.writePaths ?? [])
       : undefined;
-  // The facts line already shows a short error.
   const failure = subagentFailureText(node);
   const longError =
     failure && failure.length > SUBAGENT_FACTS_ERROR_MAX_LENGTH

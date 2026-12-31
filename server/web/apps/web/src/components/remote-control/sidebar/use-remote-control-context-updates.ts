@@ -8,13 +8,6 @@ import { SidebarStoreContext } from './sidebar-context';
 const NO_SOURCES: readonly never[] = [];
 const noopSubscribe = (): (() => void) => (): void => {};
 
-/**
- * Other-context updates for the portal's footer scope switcher (CAN-3522).
- * A thin consumer: `@/lib/remote-control/context-updates-tracker` owns the carryover
- * state and its timer; this hook feeds it the sidebar store's snapshot and
- * authoritative legs and subscribes to the result. Outside the sidebar data
- * provider there is nothing to observe, so nothing is reported.
- */
 export function useRemoteControlContextUpdates(
   context: WorkspaceContext,
   enabled: boolean,

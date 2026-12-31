@@ -6,7 +6,6 @@ import {
 import { TeamServiceError } from '@/lib/teams/team-permissions';
 import { getCurrentSessionUser, jsonError } from '@/lib/session-user';
 
-/** Open outgoing invitations for the selected organization, scoped by the service. */
 export const GET = accountRoute(
   'organizations/[orgId]/invites',
   async (

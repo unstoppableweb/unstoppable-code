@@ -7,7 +7,6 @@ import {
   sealCapabilityBundle,
 } from './sealed-capability-bundle';
 
-/** Bounded operator pass; callers log counts only, never row contents. */
 export async function rewrapSealedCapabilityBundles(options: {
   readonly afterId: number;
   readonly apply: boolean;

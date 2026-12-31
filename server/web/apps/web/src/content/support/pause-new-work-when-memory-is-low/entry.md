@@ -1,65 +1,88 @@
 ---
 title: 'Pause new work when your computer is low on memory'
-description: 'Turn on the memory-pressure guard in Unstoppable Code so new chat turns and workflow runs wait when tracked memory use reaches your threshold.'
+description: 'Unstoppable Code can hold new chat turns and workflow runs while memory is high. Turn the pause on or off, and see how it works in your version.'
 date: 2026-12-09
-updated: 2026-12-17
+updated: 2026-12-28
 author: mike-standing
 category: troubleshooting
 keywords:
   - pause new chat turns when memory is low
-  - memory pressure guard
+  - memory pressure is high
+  - messages waiting for memory
+  - delayed waiting for memory
   - low memory warning
   - set memory thresholds
-  - stop new workflow runs
-  - resource monitor warning
-  - sending paused memory pressure is high
 heroImage: /support/troubleshooting/pause-new-work-when-memory-is-low/hero.png
 draft: false
 ---
 
-Unstoppable Code can watch how much memory its tracked processes use and hold new chat turns and workflow runs until memory frees up. Already-running turns keep going. The guard is off until you turn it on.
+When its memory use runs high, Unstoppable Code can hold new chat turns and workflow runs until memory frees up. Chats that are already running keep going.
+
+The pause changed after version 1.36.1. To see which version you have, open **Settings** and select **About**.
+
+- [Version 1.36.1](#version-1361): the pause is off until you turn it on, and you choose the level where it starts.
+- [Versions after 1.36.1](#versions-after-1361): the pause is on by default, and held work starts on its own.
 
 ## Before you start
 
-- **Desktop app only.** The guard measures memory on the computer where the desktop app runs.
-- Open **Settings** and select **Advanced** in the sidebar. The guard is in the **Limits** section of that page.
+- **Desktop app only.** The pause watches memory on the computer where the desktop app runs, and holds only work that starts there. Workflows scheduled in the cloud aren't affected.
+- Open **Settings** and select **Advanced** in the sidebar. The switch is in the **Limits** section of that page.
 
-## Turn on the pause and set the thresholds
-
-The guard uses two memory levels. **Warn at** is where a warning appears. **Pause at** is where new work holds. Both measure the memory used by the app, its background service, and the agent processes it runs. The defaults are 2 GiB for **Warn at** and 4 GiB for **Pause at**.
+## Version 1.36.1
 
 1. Scroll to the **Limits** section.
 2. Turn on **Pause new work when memory is low**. Its description reads "Stop new chat turns and workflow runs from starting until memory frees up."
-3. Set **Warn at** to the GiB of memory in use where you want the warning to show. The minimum is 1 GiB.
-4. Set **Pause at** to the GiB of memory in use where you want new work to hold. The maximum is 1024 GiB.
+3. Set **Warn at** to the memory use, in GiB, where the resource monitor in the sidebar shows a warning. The default is 2 GiB.
+4. Set **Pause at** to the memory use where new work holds. The default is 4 GiB.
+
+Both levels measure the memory used by the app, its background service, and the agent processes it runs. The resource monitor uses **Warn at** even when the pause is off.
 
 **Warn at** must stay at least 1 GiB below **Pause at**. If a field won't take the number you want, change the other one first.
 
-The defaults suit a light load. If you run many chats at once, raise **Pause at** so it leaves room for the operating system and your other apps.
+When memory use reaches **Pause at**, the composer shows "Sending paused" with "Memory pressure is high, so sends resume when active work finishes." You can send again when memory use falls below **Pause at**. If you see this message with the pause off, you've reached the [chat cap](/support/troubleshooting/cap-active-chats-and-workflow-runs) while memory use is high. A run scheduled on this computer that comes due during the pause fails with "Couldn't start: memory was low".
 
-## What you see when new work pauses
+**Close idle Codex servers early at the pause point** is on by default. After a Codex chat turn ends, the app keeps a helper running so your next message starts faster. With this switch on, idle Codex helpers close as soon as memory use reaches **Pause at**.
 
-When memory use reaches **Pause at**, the composer shows "Sending paused" with "Memory pressure is high, so sends resume when active work finishes." Sending resumes when memory use falls below **Pause at**, usually as active work finishes.
+## Versions after 1.36.1
 
-If "Sending paused" says the app "is at its limit of" a number of concurrent chat turns, the chat cap paused sending, not memory. See [Cap how many chats and workflow runs run at once](/support/troubleshooting/cap-active-chats-and-workflow-runs).
+When the memory of the app or its background service runs high, the app holds new chat turns, queued messages, and scheduled runs. Nothing you send is lost. Held work starts on its own, in order, once memory drops. When the app is closed, the background service still watches its own memory.
 
-## Free memory faster at the pause point
+### Turn the pause on or off
 
-Under the two thresholds, **Close idle Codex servers early at the pause point** is on by default. Its description reads "Frees memory sooner instead of waiting for the idle timeout." It affects Codex chats only.
+1. Scroll to the **Limits** section.
+2. Turn **Pause new work when memory is low** on or off. Its description reads "New chats, queued messages and scheduled runs wait while memory is high, then start on their own. Running chats keep going."
 
-After a Codex chat turn ends, the app keeps a helper running so your next message starts faster. That helper normally closes after **Stop idle agent processes after**, which is 10 minutes by default. With this switch on, idle Codex helpers close as soon as memory reaches **Pause at**.
+The app decides when memory is high. You don't set a level for the pause. If you turn it off, new work starts even when memory is high, and the app is more likely to run out of memory with many chats running at once.
 
-## Where the warning appears
+### What you see when work waits
 
-When memory use crosses **Warn at**, the memory reading in the resource monitor turns to a warning. The resource monitor sits just above **Settings** in the sidebar and shows live CPU and memory usage. To keep it visible, leave **Resource monitor in the sidebar** on, in the **System** section of the same page. It is on by default.
+In a chat with a held message, the composer shows "1 message waiting for memory", or the number of messages waiting, with "Memory is high, so new turns wait while running ones finish." Each held message in the queue reads "Starts when memory frees up. Nothing is lost." You can keep typing and sending. New messages join the queue.
 
-The thresholds drive this warning even when **Pause new work when memory is low** is off.
+Other chats show nothing unless they have held messages too.
 
-## When new work still doesn't pause
+A message you send from a paired device to a chat that isn't running anything still starts right away, even while memory is high.
 
-- Check that **Pause new work when memory is low** is on. Setting the thresholds alone does not pause anything.
-- If you cannot save a threshold, check the other one. **Warn at** cannot be within 1 GiB of **Pause at** or above it.
-- Already-running chat turns and workflow runs do not stop at the pause point. Wait for them to finish, or stop them yourself.
+A run scheduled on this computer that comes due while memory is high shows **Delayed · waiting for memory** in the Library. It runs once when memory frees up and never counts as a failed run. Scheduled runs wait only for the app's own memory, unless they are already queued behind a running chat.
+
+### Start a held message now
+
+Select **Start now** on the notice, or on the first held message in the queue. It starts the oldest held message in that chat right away. The others keep waiting. Starting work while memory is high can slow the app down or make it run out of memory, so use it for a message you need now.
+
+### The resource monitor's memory levels
+
+The resource monitor sits just above **Settings** in the sidebar and shows live CPU and memory use for the app and the agents it runs. Its memory levels are under **Resource monitor in the sidebar**, in the **System** section of the same page:
+
+- **Warn at** is where the memory reading turns to a warning. The default is 2 GiB.
+- **High at** is where it shows memory as high. The default is 4 GiB.
+
+**Warn at** must stay at least 1 GiB below **High at**. If a field won't take the number you want, change the other one first. These levels only change the resource monitor. They don't hold any work.
+
+**Close idle Codex servers early when memory is high** is in the **Limits** section, below **Pause new work when memory is low**, and on by default. After a Codex chat turn ends, the app keeps a helper running so your next message starts faster. That helper normally closes after **Stop idle agent processes after**, which is 10 minutes by default. With this switch on, idle Codex helpers close as soon as memory reaches **High at**.
+
+## When work stays held
+
+- New work starts once running chats finish and memory drops. Stop a chat you don't need to free memory sooner.
+- If "Sending paused" says the app "is at its limit of" a number of concurrent chat turns, the chat cap paused sending, not memory. See [Cap how many chats and workflow runs run at once](/support/troubleshooting/cap-active-chats-and-workflow-runs).
 
 ## Next steps
 

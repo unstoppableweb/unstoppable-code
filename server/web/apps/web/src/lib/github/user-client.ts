@@ -1,38 +1,3 @@
-// ---------------------------------------------------------------------------
-// GitHub user-token client (REG-3025). Server-only.
-//
-// Every pull request call for a cloud worktree runs with the owner's own
-// GitHub user token, so GitHub attributes writes to the user and refuses what
-// the user may not do. This client carries the desktop broker's safe
-// behaviors for those calls:
-//
-// - Conditional reads: a GET sends `If-None-Match` with the last ETag seen for
-//   the same user and key, and a 304 answers from the cached body. GitHub does
-//   not count a 304 against the primary rate limit.
-// - In-flight dedupe: identical concurrent GETs for one user share a request.
-//   There is no queue. A client opened with its own abort signal neither
-//   joins nor offers a shared request.
-// - Rate-limit pause: a primary or secondary limit pauses that user's calls
-//   until GitHub's reset; calls during the pause fail at once with
-//   `GitHubRateLimitedError` and never reach GitHub.
-// - 401: reported to `onUnauthorized` (production: generation-fenced
-//   NEEDS_REAUTH, REG-3020). A 403 without a rate limit is a missing App or
-//   repository permission and never a reauth.
-//
-// State (cache, in-flight, pause) is per process and keyed by the Canopy user
-// id and the GitHub credential (account and token generation), so a read
-// started with one GitHub login never answers a client holding another. A new
-// credential for a user starts from empty state. Callers put the repository
-// and, for head-scoped reads, the commit SHA in the path, so a cache entry can
-// never answer for another head. One 10 s deadline covers each request from
-// sending it to reading its whole body. Writes are
-// sent once, never cached, never retried, and never follow a redirect. Errors
-// reuse `GitHubApiError` and never carry the token or a response body.
-//
-// The installation-token reads in `app-client.ts` and the provenance writer
-// do not use this module, so they are unaffected when Cloud Git is off.
-// ---------------------------------------------------------------------------
-
 import {
   GitHubApiError,
   GitHubRateLimitedError,
@@ -42,53 +7,32 @@ import {
 
 const GITHUB_API_VERSION = '2022-11-28';
 const REQUEST_TIMEOUT_MS = 10_000;
-/** Upper bound on one buffered success body. */
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const DEFAULT_CACHE_ENTRIES = 500;
-/** An error body is read only to spot a rate-limit message. */
 const MAX_ERROR_BODY_BYTES = 4096;
-/** Pause used when GitHub signals a limit without saying for how long. */
 const DEFAULT_RATE_LIMIT_PAUSE_MS = 60_000;
 const RATE_LIMIT_MESSAGE = /secondary rate limit|rate limit exceeded/i;
 
 export interface GitHubUserClientDeps {
   readonly fetch: typeof fetch;
   readonly now: () => number;
-  /** Defaults to `githubUserApiBase()` (the real API outside the e2e seam). */
   readonly apiBase?: string;
-  /** Called once per 401 answer, before the error is thrown. */
   readonly onUnauthorized?: () => void;
-  /** Cache entries kept per user. */
   readonly cacheEntries?: number;
-  /** Largest success body read, in bytes. */
   readonly maxBodyBytes?: number;
-  /**
-   * Which GitHub credential the token is, such as account and generation.
-   * State is never shared across credentials of one user.
-   */
   readonly credentialKey?: string;
-  /** Deadline for one request, body included. */
   readonly timeoutMs?: number;
-  /**
-   * Aborts every request of this client, with its per-request deadline: a
-   * caller's own deadline (the usage-sync sweep's, REG-3026).
-   */
   readonly signal?: AbortSignal;
 }
 
 export type GitHubUserWriteMethod = 'POST' | 'PUT' | 'PATCH';
 
 export interface GitHubUserClient {
-  /**
-   * A conditional GET. `parse` validates the JSON body (also a cached one on
-   * a 304) and may throw. `cacheKey` overrides the path as the cache key.
-   */
   get<T>(
     path: string,
     parse: (body: unknown) => T,
     options?: { readonly cacheKey?: string },
   ): Promise<T>;
-  /** One write. `parse` receives `null` for a 204. */
   send<T>(
     method: GitHubUserWriteMethod,
     path: string,
@@ -111,10 +55,6 @@ interface UserState {
 
 const states = new Map<number, UserState>();
 
-/**
- * The user's state for this credential. A different credential replaces it;
- * a client already open keeps the state object it was created with.
- */
 function stateFor(userId: number, credentialKey: string): UserState {
   let state = states.get(userId);
   if (state === undefined || state.credentialKey !== credentialKey) {
@@ -156,7 +96,6 @@ function tooLarge(status: number): GitHubApiError {
   );
 }
 
-/** Settles with `promise`, or rejects as soon as `signal` aborts. */
 function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) return Promise.reject(networkError());
   return new Promise<T>((resolve, reject) => {
@@ -175,11 +114,6 @@ function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
-/**
- * Reads a body as UTF-8 text without ever buffering more than `maxBytes`: a
- * larger declared Content-Length is refused unread, and the stream is
- * cancelled as soon as the byte count passes the limit or `signal` aborts.
- */
 async function readText(
   response: Response,
   maxBytes: number,
@@ -237,7 +171,6 @@ function messageOf(text: string): string | null {
   }
 }
 
-/** When GitHub accepts the next call, or null when this is not a limit. */
 function rateLimitRetryAt(
   response: Response,
   errorText: string,
@@ -286,10 +219,6 @@ export function createGitHubUserClient(
     }
   }
 
-  /**
-   * Sends one request and hands its response to `consume` under the same
-   * deadline, so a body that stalls after the headers still times out.
-   */
   async function exchange<T>(
     method: 'GET' | GitHubUserWriteMethod,
     path: string,
@@ -334,7 +263,6 @@ export function createGitHubUserClient(
     }
   }
 
-  /** Throws the typed error for a non-2xx, non-304 answer. */
   async function fail(
     response: Response,
     what: string,
@@ -344,7 +272,6 @@ export function createGitHubUserClient(
     try {
       errorText = await readText(response, MAX_ERROR_BODY_BYTES, signal);
     } catch {
-      // Too large or unreadable: classify from status and headers alone.
       errorText = '';
     }
     const retryAt = rateLimitRetryAt(response, errorText, deps.now());
@@ -374,7 +301,6 @@ export function createGitHubUserClient(
       { etag: cached?.etag },
       async (response, signal) => {
         if (response.status === 304 && cached !== undefined) {
-          // Refresh recency.
           state.cache.delete(key);
           state.cache.set(key, cached);
           return cached.body;
@@ -404,8 +330,6 @@ export function createGitHubUserClient(
     async get(path, parse, options) {
       assertNotPaused();
       const key = options?.cacheKey ?? path;
-      // Never shared: this client's abort must not fail another caller's
-      // read, nor may its deadline wait on one it did not start.
       if (deps.signal !== undefined) return parse(await fetchBody(path, key));
       let pending = state.inFlight.get(key);
       if (pending === undefined) {
@@ -437,18 +361,12 @@ export function createGitHubUserClient(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Production wiring
-// ---------------------------------------------------------------------------
-
 export interface OpenGitHubUserClientDeps {
-  /** REG-3020: the user's token for a new decision, with its generation. */
   readonly requireAccess: (userId: number) => Promise<{
     readonly accessToken: string;
     readonly githubAccountId: string;
     readonly generation: number;
   }>;
-  /** REG-3020: generation-fenced NEEDS_REAUTH on credential evidence. */
   readonly markNeedsReauth: (
     userId: number,
     generation: number,
@@ -461,17 +379,11 @@ export interface OpenGitHubUserClientDeps {
 
 export interface OpenedGitHubUserClient {
   readonly client: GitHubUserClient;
-  /** The GitHub account the token belongs to. */
   readonly githubAccountId: string;
-  /**
-   * The credential the token is (account and generation): a reconnection
-   * gets a new one, so state kept for one never answers the next.
-   */
   readonly credentialKey: string;
 }
 
 async function defaultOpenDeps(): Promise<OpenGitHubUserClientDeps> {
-  // Loaded lazily: the connection service pulls in Prisma and Better Auth.
   const connection = await import('./cloud-connection');
   return {
     requireAccess: connection.requireGitHubCloudAccess,
@@ -479,12 +391,6 @@ async function defaultOpenDeps(): Promise<OpenGitHubUserClientDeps> {
   };
 }
 
-/**
- * A client for the user's own GitHub token, resolved through the cloud
- * connection (REG-3020): a disconnected or reauth-pending connection throws
- * its `GitHubCloudConnectionError` here. A 401 from GitHub then marks the
- * connection NEEDS_REAUTH for this token's generation only.
- */
 export async function openGitHubUserClient(
   userId: number,
   overrides?: OpenGitHubUserClientDeps,
@@ -493,8 +399,6 @@ export async function openGitHubUserClient(
   const deps = overrides ?? (await defaultOpenDeps());
   if (signal?.aborted === true) throw networkError();
   const pending = deps.requireAccess(userId);
-  // A shared token refresh is not cancelled: the caller stops waiting at its
-  // deadline and `untilAborted` still observes the refresh's late rejection.
   const access = await (signal === undefined
     ? pending
     : untilAborted(pending, signal));

@@ -15,18 +15,6 @@ export interface CloudWorkspaceInvocableInventory {
   defaultPluginSelections: RemoteControlChatTabPluginSelections | null;
 }
 
-/**
- * Browser fetch for one cloud chat's slash-invocable skill inventory.
- *
- * The response is validated here, exactly once; the returned options are
- * trusted downstream. Rows map onto `SlashCommandOption` using the server's
- * harness-projected insertion text. `section: 'available'` plus the enable ref
- * in `data` marks rows that must be enabled before insertion, and promoted
- * rows have no section.
- *
- * With a web core connection (CAN-6093) it reads
- * `core.catalog.invocables.list`, which answers the route's body.
- */
 export async function fetchCloudInvocables(
   chatId: string,
   modelDefinitionId?: string,
@@ -43,7 +31,6 @@ export async function fetchCloudInvocables(
   );
 }
 
-/** Browser fetch for a cloud workspace's pre-chat slash inventory. */
 export async function fetchCloudWorkspaceInvocables(
   workspaceId: string,
   modelDefinitionId?: string,
@@ -62,12 +49,6 @@ export async function fetchCloudWorkspaceInvocables(
   );
 }
 
-/**
- * One chat's or project's inventory as `core.catalog.invocables.list` answers
- * it (CAN-6111): over the web core when connected (CAN-6093), the route
- * otherwise. A refusal, a malformed body or malformed project defaults give
- * no rows, as a route's error status does.
- */
 export async function fetchCloudInvocablesList(
   params: CatalogInvocablesListParams,
   webCore: WebCoreConnection | null,
@@ -93,7 +74,6 @@ export async function fetchCloudInvocablesList(
   }
 }
 
-/** A project's rows with its default selections; none without them. */
 export function workspaceInvocableInventory(
   inventory: CatalogInvocablesList,
 ): CloudWorkspaceInvocableInventory {
@@ -139,7 +119,6 @@ export function invocableRowsToCommands(
 ): SlashCommandOption[] {
   return inventory.rows.map((row) => ({
     name: row.name,
-    // Search identity only; invocation text and enablement stay server-owned.
     ...(row.pluginName ? { namespace: row.pluginName } : {}),
     ...(row.memberName ? { memberName: row.memberName } : {}),
     description: row.description,

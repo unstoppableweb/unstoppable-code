@@ -39,7 +39,6 @@ function failureFor(error: unknown): ToolError {
   );
 }
 
-/** Lists the open invitations for one explicitly selected organization. */
 export const orgInvitationsList = defineTool({
   name: 'org_invitations_list',
   server: 'account',

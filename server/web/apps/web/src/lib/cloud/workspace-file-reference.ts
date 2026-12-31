@@ -21,7 +21,6 @@ export function parseWorkspaceFileReference(ref: {
   return isUuid(fileId) ? { fileId } : null;
 }
 
-/** Preserve first-mentioned order; repeated pills consume only one pin. */
 export function workspaceFileReferencesForMessage(
   value: unknown,
 ): Array<{ kind: 'workspace-file'; workspaceFileId: string }> {

@@ -1,27 +1,4 @@
 import { BRANCH_PR_LIMIT } from '@canopy/protocol/pull-requests';
-// ---------------------------------------------------------------------------
-// Pull requests for cloud repository worktrees (REG-3025). Server-only.
-//
-// Every GitHub call runs with the worktree owner's user token (option C):
-// GitHub attributes the work to the user and refuses what the user may not
-// do. Core supplies only the sandbox's git sample (`git/status`, never
-// waking it); GitHub supplies the pull request.
-//
-// Refresh: the PR is found by the sampled branch (falling back to the
-// recorded branch while the sandbox sleeps), same-repository heads only, an
-// open PR before a newer closed one. Checks are read for the PR's head SHA
-// and projected by `cloud-pull-request-projection.ts`. The result is
-// recorded as the repository's `lastPullRequest` (REG-3022 reserved it), which
-// also stops automatic branch renaming (`pr-exists`).
-//
-// The returned status carries `worktreeLocalId = worktreeExternalId`; the
-// browser keys it by its own local id.
-//
-// A multi-repository worktree (REG-3023) refreshes every repository and
-// merges them into one view: `repos` in project order, the root's flat fields
-// and git sample. A mutation acts on one repository and names it in its
-// `mutationResult`; the view that follows it is the merged one.
-// ---------------------------------------------------------------------------
 
 import type {
   RemoteControlPrStatus,
@@ -90,7 +67,6 @@ import type {
 
 const log = loggerFor('cloud-pull-requests');
 
-/** `CloudWorktreeRepository.lastPullRequest`, version 1. */
 export interface LastPullRequestV1 {
   readonly v: 1;
   readonly number: number;
@@ -103,12 +79,10 @@ export interface LastPullRequestV1 {
   readonly observedAt: string;
   readonly title: string;
   readonly checkStatus: NonNullable<RemoteControlPrStatus['checkStatus']>;
-  /** The status row's `repos[].repoId`/`repoName`, so a load can seed it. */
   readonly repoId: string;
   readonly repoName: string;
 }
 
-/** The sandbox's git sample for the repository; null fields as Core says. */
 export interface CloudPullRequestGitState {
   readonly branch: string | null;
   readonly headSha: string | null;
@@ -116,19 +90,12 @@ export interface CloudPullRequestGitState {
   readonly ahead: number | null;
   readonly behind: number | null;
   readonly dirty: boolean;
-  /**
-   * The branch has commits its base does not (merge base ≠ head): what the
-   * desktop header calls commits ahead, which Create PR needs. `null` when
-   * the committed range could not be read.
-   */
   readonly commitsAheadOfBase: boolean | null;
 }
 
 export interface CloudPullRequestView {
   readonly status: RemoteControlPrStatus | null;
-  /** Null when the sandbox could not be sampled without waking it. */
   readonly git: CloudPullRequestGitState | null;
-  /** What the action row may offer, decided here (REG-3025). */
   readonly actions: CloudPullRequestActionState;
   readonly refreshedAt: string;
 }
@@ -141,7 +108,6 @@ export interface CloudPullRequestStore {
 }
 
 export interface CloudPullRequestDeps {
-  /** `signal` aborts every GitHub request of the client (REG-3026). */
   readonly openGitHub: (
     userId: number,
     signal?: AbortSignal,
@@ -155,29 +121,19 @@ export interface CloudPullRequestDeps {
     input: PullRequestContentInput,
   ) => Promise<{ title: string; body: string }>;
   readonly now: () => number;
-  /** Aborts the Core and GitHub reads at the sweep's deadline (REG-3026). */
   readonly signal?: AbortSignal;
-  /** The sweep shows no git state, so it skips CAN-6508's GitHub compare. */
   readonly skipRemoteCompare?: true;
-  /**
-   * The sweep's pull request hooks (CAN-6882): told what each repository's
-   * look saw, once it was recorded. A person's refresh fires none.
-   */
   readonly observe?: CloudPullRequestHookObserver;
 }
 
-/** What the user saw when they chose Create PR. */
 export interface CloudPullRequestCreateExpectation {
   readonly expectedBaseBranch: string;
   readonly expectedHeadBranch: string;
   readonly expectedHeadSha: string;
-  /** What the caller wrote (`core.pullRequest.create`); absent, it is generated. */
   readonly content?: { readonly title: string; readonly body: string };
-  /** Epoch ms; past it, the create refuses (`cancelled`) instead of posting. */
   readonly deadlineAt?: number;
 }
 
-/** Maps a GitHub or connection failure to the route's typed error. */
 export function toCloudPullRequestGitHubError(
   error: unknown,
 ): CloudPullRequestError {
@@ -233,18 +189,12 @@ export function toCloudPullRequestGitHubError(
   return new CloudPullRequestError('github-unavailable', { cause: error });
 }
 
-/**
- * The repository's git sample, without waking the sandbox. Any failure
- * (asleep, busy, unsupported, transport) is `null`: the PR card still shows.
- */
-/** The sweep's abort signal for a Core read; a request's reads carry none. */
 function coreOptions(
   deps: CloudPullRequestDeps,
 ): [] | [{ readonly signal: AbortSignal }] {
   return deps.signal === undefined ? [] : [{ signal: deps.signal }];
 }
 
-/** Whether HEAD has commits the tracked base does not; null when unknown. */
 async function readCommitsAheadOfBase(
   target: CloudPullRequestTarget,
   deps: CloudPullRequestDeps,
@@ -305,10 +255,6 @@ async function readGitState(
   }
 }
 
-/**
- * The branch the worktree's pull requests are found by: the sampled one
- * (never waking the sandbox), else the recorded one.
- */
 export async function readCloudPullRequestBranch(
   target: CloudPullRequestTarget,
   deps: CloudPullRequestDeps = defaultCloudPullRequestDeps(),
@@ -325,7 +271,6 @@ export async function readCloudPullRequestBranch(
     );
     if (entry?.state === 'OK' && entry.branch !== null) return entry.branch;
   } catch (error) {
-    // Asleep, busy or unreachable: the recorded branch.
     if (!(error instanceof CoreApiError)) {
       log.warn('cloud pull request branch sample failed', {
         worktreeExternalId: target.worktreeExternalId,
@@ -336,7 +281,6 @@ export async function readCloudPullRequestBranch(
   return target.repository.branchName;
 }
 
-/** The newest open same-repository PR, else the newest same-repository one. */
 function selectPull(
   pulls: readonly GitHubPull[],
   target: CloudPullRequestTarget,
@@ -347,10 +291,6 @@ function selectPull(
   return own.find((pull) => pull.state === 'open') ?? own[0] ?? null;
 }
 
-/**
- * The worktree's PR for `branch`: the open one when there is one, however
- * many closed PRs came after it, or else the newest closed or merged one.
- */
 async function findPullForHead(
   target: CloudPullRequestTarget,
   client: GitHubUserClient,
@@ -414,10 +354,6 @@ function lastPullRequestOf(
   };
 }
 
-/**
- * Unresolved review threads, or null when unknown: Merge then carries the
- * warning the desktop header shows for an unknown thread state.
- */
 async function unresolvedThreads(
   client: GitHubUserClient,
   ref: { owner: string; repo: string; number: number },
@@ -425,9 +361,6 @@ async function unresolvedThreads(
   try {
     return await countUnresolvedReviewThreads(client, ref);
   } catch (error) {
-    // A rate limit or lost connection fails the whole refresh as it would
-    // for any other read; anything else (GraphQL refusing the query, say)
-    // only leaves the thread state unknown.
     if (
       error instanceof GitHubRateLimitedError ||
       isGitHubCloudConnectionError(error)
@@ -438,7 +371,6 @@ async function unresolvedThreads(
   }
 }
 
-/** Reads the PR and its checks; no Core mutation, no sandbox wake. */
 async function readPullRequest(
   target: CloudPullRequestTarget,
   client: GitHubUserClient,
@@ -446,9 +378,7 @@ async function readPullRequest(
 ): Promise<{
   pull: GitHubPull;
   status: RemoteControlPrStatus;
-  /** Each check detail's identity (CAN-6882), in their order. */
   checkRuns: PullRequestCheckIdentity[];
-  /** Every check run and status of the head was read (CAN-6882). */
   checksComplete: boolean;
 } | null> {
   const ref = { owner: target.repository.owner, repo: target.repository.name };
@@ -456,8 +386,6 @@ async function readPullRequest(
   if (found === null) return null;
   const { primary: listed, related } = found;
   const open = listed.state === 'open';
-  // Lists omit the diff. Optional reads must not turn a missing count into
-  // a failed primary refresh or change the PR targeted by a write.
   const withCounts = async (item: GitHubPull): Promise<GitHubPull> => {
     const details = await getPullRequest(client, {
       ...ref,
@@ -508,21 +436,11 @@ async function readPullRequest(
           pull.headSha,
         ),
         checksComplete:
-          // As the projection reads it: only the head's own status counts.
           checkRuns.complete &&
           (combinedStatus?.sha !== pull.headSha || combinedStatus.complete),
       };
 }
 
-/**
- * GitHub's head of the checkout's branch when the sandbox may be behind it
- * unseen (CAN-6508): it never fetches, so its sample reads 0 behind after
- * the branch gains commits. Only a published branch with nothing of its own
- * on top is compared; a diverged one keeps its sample. The open pull
- * request's head is the branch's, so at the checkout's head nothing is read;
- * while they differ one compare decides, since GitHub moves the pull request
- * a moment after a push lands. 0 when GitHub's branch is not strictly ahead.
- */
 export async function readRemoteBehind(
   target: CloudPullRequestTarget,
   client: GitHubUserClient,
@@ -551,7 +469,6 @@ export async function readRemoteBehind(
   });
 }
 
-/** What the hooks read of a look at the repository's pull request (CAN-6882). */
 function hookObservationOf(
   target: CloudPullRequestTarget,
   found: {
@@ -579,13 +496,11 @@ function hookObservationOf(
     openedAt: pull.createdAt,
     headBranch: pull.headRef,
     baseBranch: pull.baseRef,
-    // The details past the read runs stand for unread checks: not a check.
     checks: (status.checkDetails ?? [])
       .slice(0, checkRuns.length)
       .map((detail, index) => ({
         key: checkRuns[index]?.key ?? `name:${detail.name}`,
         name: detail.name,
-        // Action required and stale read as neutral, but don't pass.
         status:
           detail.status === 'neutral' &&
           detail.executionState !== 'neutral' &&
@@ -595,7 +510,6 @@ function hookObservationOf(
         run: checkRuns[index]?.run ?? null,
       })),
     checksComplete,
-    // GitHub reports `unknown` while it computes mergeability.
     hasConflicts:
       mergeable === undefined || mergeable === 'unknown'
         ? null
@@ -603,18 +517,11 @@ function hookObservationOf(
   };
 }
 
-/**
- * One repository's pull request and git sample. Throws
- * `CloudPullRequestError` for GitHub and connection failures; never for a
- * sleeping sandbox.
- */
 export async function refreshCloudPullRequestRepository(
   target: CloudPullRequestTarget,
   deps: CloudPullRequestDeps = defaultCloudPullRequestDeps(),
 ): Promise<CloudPullRequestView> {
   const refreshedAt = new Date(deps.now()).toISOString();
-  // Read before GitHub is sampled (CAN-6882): the look keeps its hook state
-  // only over this one, so an earlier sample never replaces a later one's.
   const hooks =
     deps.observe === undefined
       ? null
@@ -634,10 +541,7 @@ export async function refreshCloudPullRequestRepository(
   } catch (error) {
     throw toCloudPullRequestGitHubError(error);
   }
-  // A read past the deadline may have settled as unknown: record nothing.
   deps.signal?.throwIfAborted();
-  // The sweep's hooks see the look (CAN-6882); a person's refresh fires
-  // none, and the sweep keeps a pull request its hooks still see open.
   if (deps.observe !== undefined && hooks !== null)
     await deps.observe.observe({
       worktreeExternalId: target.worktreeExternalId,
@@ -645,7 +549,6 @@ export async function refreshCloudPullRequestRepository(
       observed: hookObservationOf(target, found),
       ...(deps.signal === undefined ? {} : { signal: deps.signal }),
     });
-  // Past the deadline the record waits for the next look, as its hooks do.
   deps.signal?.throwIfAborted();
   await deps.store.recordLastPullRequest(
     target.repository.externalId,
@@ -660,8 +563,6 @@ export async function refreshCloudPullRequestRepository(
   );
   const status = found?.status ?? null;
   const prHeadSha = found?.pull.headSha ?? null;
-  // At its merged pull request's head the branch has nothing new, though
-  // the sandbox's stale base still reads it as ahead (CAN-6505).
   const merged = atMergedHead(
     git,
     status,
@@ -674,7 +575,6 @@ export async function refreshCloudPullRequestRepository(
       : {
           ...git,
           ...(merged ? { commitsAheadOfBase: false } : {}),
-          // GitHub's count: the sandbox never fetches, so its own reads 0.
           ...(remoteBehind > 0 ? { behind: remoteBehind } : {}),
         };
   return {
@@ -691,19 +591,12 @@ export async function refreshCloudPullRequestRepository(
   };
 }
 
-/** Repositories a multi-repository refresh reads at once, as desktop does. */
 const REFRESH_CONCURRENCY = 4;
 
 type RepositoryRefresh =
   | { readonly ok: true; readonly view: CloudPullRequestView }
   | { readonly ok: false; readonly error: CloudPullRequestError };
 
-/**
- * The worktree's pull requests and git sample: its one repository's, or, for
- * a multi-repository worktree, every repository's merged into one view. A
- * repository whose refresh is refused shows as unavailable; the refresh
- * throws only when every repository's is (a rate limit, say).
- */
 export async function refreshCloudPullRequest(
   target: CloudPullRequestTarget,
   deps: CloudPullRequestDeps = defaultCloudPullRequestDeps(),
@@ -711,8 +604,6 @@ export async function refreshCloudPullRequest(
   if (target.repositories === undefined) {
     return refreshCloudPullRequestRepository(target, deps);
   }
-  // The target's own entry carries what the caller just changed (an aligned
-  // base).
   const repositories = target.repositories.map((repository) =>
     repository.externalId === target.repository.externalId
       ? target.repository
@@ -785,19 +676,11 @@ export async function refreshCloudPullRequest(
   };
 }
 
-/** What the sweep's refresh of one worktree came to (REG-3026). */
 export interface CloudPullRequestSweepOutcome {
   readonly kind: 'refreshed' | 'skipped';
   readonly code?: string;
 }
 
-/**
- * The usage-sync sweep's refresh of worktree `worktreeId` (REG-3026), so its
- * recorded PR stays fresh with no browser open: only while this deployment
- * offers Cloud Git, never waking, its Core and GitHub reads aborted at
- * `deadlineMs`, nothing started or recorded after it (`deadline`). A typed
- * refusal (not ready, rate limit, reauth) is a skip; anything else throws.
- */
 export async function refreshCloudPullRequestForSweep(
   worktreeId: number,
   options: { readonly deadlineMs: number },
@@ -810,11 +693,9 @@ export async function refreshCloudPullRequestForSweep(
   if (!isCloudGitEnabled()) {
     return { kind: 'skipped', code: 'cloud-git-disabled' };
   }
-  // Whole milliseconds: the timer refuses a fractional delay.
   const left = Math.max(1, Math.floor(options.deadlineMs - deps.now()));
   const signal = AbortSignal.timeout(left);
   try {
-    // Loaded lazily: the hooks bring in the web core's run service.
     const observe =
       deps.observe ??
       (
@@ -836,13 +717,8 @@ export async function refreshCloudPullRequestForSweep(
   return { kind: 'refreshed' };
 }
 
-/** How many committed files get a patch in the content request. */
 const CONTENT_DIFF_FILES = 20;
 
-/**
- * Committed changes against the base, for the PR content. Best effort and
- * never waking: a sleeping sandbox gives empty inputs (fallback content).
- */
 async function readContentInput(
   target: CloudPullRequestTarget,
   deps: CloudPullRequestDeps,
@@ -891,7 +767,6 @@ async function readContentInput(
   }
 }
 
-/** The open same-repository PR for `branch`, or null. */
 async function findOpenPull(
   target: CloudPullRequestTarget,
   client: GitHubUserClient,
@@ -907,15 +782,6 @@ async function findOpenPull(
   return found?.state === 'open' ? found : null;
 }
 
-/**
- * Opens the worktree's pull request, or adopts the one that already exists.
- * Refuses (`stale-state`) unless the base is the worktree's base, the head
- * branch and SHA are what the user saw, the repository at the recorded name
- * is still the recorded GitHub repository, and GitHub's branch points at that
- * SHA both before and after the PR content is generated. A 422 or a lost
- * answer re-reads the head and adopts what GitHub created; it never posts
- * twice. Past the caller's `deadlineAt` it posts nothing (`cancelled`).
- */
 export async function createCloudPullRequest(
   target: CloudPullRequestTarget,
   expected: CloudPullRequestCreateExpectation,
@@ -925,8 +791,6 @@ export async function createCloudPullRequest(
     throw new CloudPullRequestError('stale-state');
   }
   const git = await readGitState(target, deps);
-  // A sleeping sandbox gives no sample: the branch the worktree records must
-  // then be the one the user saw (GitHub's tip still pins the SHA below).
   const branchNow = git?.branch ?? target.repository.branchName;
   if (
     branchNow !== expected.expectedHeadBranch ||
@@ -938,9 +802,6 @@ export async function createCloudPullRequest(
   const ref = { owner: target.repository.owner, repo: target.repository.name };
   try {
     const client = await deps.openGitHub(target.userId);
-    // The name may now belong to another repository (renamed, then reused):
-    // only the repository the project recorded may receive the PR, and only
-    // from a user who may push to it (a read is not push authorization).
     const access = await getRepositoryAccess(client, ref);
     if (access?.id !== target.repository.githubRepositoryId) {
       throw new CloudPullRequestError('stale-state', {
@@ -968,10 +829,6 @@ export async function createCloudPullRequest(
         (await deps.generateContent(
           await readContentInput(target, deps, branch),
         ));
-      // Content generation takes a while. The PR posts only with the user's
-      // GitHub connection as it is now (a disconnect or reauth meanwhile
-      // throws its typed error here and posts nothing), and only on the head
-      // the content describes.
       const writer = await deps.openGitHub(target.userId);
       await requireExpectedHead(writer);
       if (
@@ -1007,10 +864,6 @@ export async function createCloudPullRequest(
   return refreshCloudPullRequest(target, deps);
 }
 
-// ---------------------------------------------------------------------------
-// Production wiring
-// ---------------------------------------------------------------------------
-
 function sameRecord(stored: unknown, next: LastPullRequestV1 | null): boolean {
   if (next === null) return stored === null;
   if (typeof stored !== 'object' || stored === null) return false;
@@ -1028,11 +881,6 @@ function sameRecord(stored: unknown, next: LastPullRequestV1 | null): boolean {
   );
 }
 
-/**
- * Writes `lastPullRequest` only when the PR changed (a refresh every minute
- * must not write every minute), and locks automatic branch renaming with
- * `pr-exists` through a compare-and-set that never overwrites another reason.
- */
 export async function recordLastPullRequestInDatabase(
   repositoryExternalId: string,
   record: LastPullRequestV1 | null,

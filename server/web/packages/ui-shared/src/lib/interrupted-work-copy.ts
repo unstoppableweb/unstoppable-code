@@ -3,12 +3,12 @@ import {
   type ModelCatalogProvider,
 } from './model-catalog';
 
-/** Minimal display inputs; hosts adapt their own listing contracts. */
 export interface InterruptedChatDisplay {
   kind: 'chat';
   provider?: ModelCatalogProvider;
   resumeReason?: string;
   resumePromptKind?: 'continue' | 'resend_user_message';
+  resumesAutomaticMessage?: boolean;
   worktreeId: string;
   worktreeName?: string;
 }
@@ -26,18 +26,9 @@ export type InterruptedWorkDisplay =
 export interface InterruptedChatStepDisplay {
   toolName: string;
   detail?: string;
-  /**
-   * Evidence-based status of this invocation: `true` only for a recorded
-   * success, `false` only for positive evidence it did not finish. Absent
-   * when unknown; never inferred from a missing result.
-   */
   finished?: boolean;
 }
 
-/**
- * Copy for interrupted chats and workflows in Home and the resume dialog.
- * User-facing text says `chat` and `workflow`, never `session`.
- */
 export interface InterruptedWorkCounts {
   chats: number;
   pipelines: number;
@@ -54,7 +45,6 @@ export function countInterruptedWork(
   return { chats, pipelines: sessions.length - chats };
 }
 
-/** `1 chat`, `3 chats`, `2 workflows`, `1 chat and 2 workflows`. */
 export function interruptedWorkNouns(
   counts: InterruptedWorkCounts,
   adjective = '',
@@ -65,7 +55,6 @@ export function interruptedWorkNouns(
   return `${plural(counts.chats, `${prefix}chat`)} and ${plural(counts.pipelines, 'workflow')}`;
 }
 
-/** `null` while nothing has loaded. */
 export function resumeDialogTitle(
   counts: InterruptedWorkCounts | null,
 ): string {
@@ -85,7 +74,6 @@ export function resumeDialogTitle(
   return 'Resume interrupted chats and workflows';
 }
 
-/** `Resume chat`, `Resume 3 chats`, `Resume 1 chat and 2 workflows`. */
 export function resumeConfirmLabel(selected: InterruptedWorkCounts): string {
   const total = selected.chats + selected.pipelines;
   if (total === 0) return 'Resume';
@@ -105,10 +93,6 @@ const STOP_CAUSE: Readonly<Record<string, StopCause | undefined>> = {
   provider_sign_in: 'sign_in',
 };
 
-/**
- * Normalized causes, or `null` when a pipeline lacks reason metadata. Chats
- * without a reason are legacy usage-limit entries.
- */
 function stopCauses(session: InterruptedWorkDisplay): StopCause[] | null {
   const reasons =
     session.kind === 'chat'
@@ -136,10 +120,6 @@ function stoppedSubject(counts: InterruptedWorkCounts): string {
   return 'this work';
 }
 
-/**
- * Why the listed work stopped, when one cause explains all of it. Several
- * causes, or a pipeline without reasons, defer to the per-row labels.
- */
 export function interruptedWorkReasonSummary(
   sessions: readonly InterruptedWorkDisplay[],
   appDisplayName: string,
@@ -168,7 +148,6 @@ export function interruptedWorkReasonSummary(
 
 export interface SelectedInterruptedWork {
   session: InterruptedWorkDisplay;
-  /** The listing group's workspace kind; cowork chats have no worktree. */
   workspaceType?: 'single-repo' | 'multi-repo' | 'cowork';
 }
 
@@ -185,11 +164,18 @@ function hasKnownWorktree({
   );
 }
 
-/**
- * What confirming does for the current selection. Previews the listing; the
- * resume itself re-evaluates the prompt policy at dispatch. `null` when
- * nothing is selected, so no action is promised.
- */
+function resumedMessage(
+  selected: readonly SelectedInterruptedWork[],
+  names: { own: string; automatic: string; mixed: string },
+): string {
+  const automatic = selected.filter(
+    ({ session }) =>
+      session.kind === 'chat' && session.resumesAutomaticMessage === true,
+  ).length;
+  if (automatic === 0) return names.own;
+  return automatic === selected.length ? names.automatic : names.mixed;
+}
+
 export function resumeEffectDisclosure(
   selected: readonly SelectedInterruptedWork[],
 ): string | null {
@@ -204,20 +190,38 @@ export function resumeEffectDisclosure(
         session.kind === 'chat' ? session.resumePromptKind : undefined,
       ),
     );
+    const resent = resumedMessage(
+      chats.filter(
+        ({ session }) =>
+          session.kind === 'chat' &&
+          session.resumePromptKind === 'resend_user_message',
+      ),
+      {
+        own: 'your last message',
+        automatic: 'an automatic message',
+        mixed: 'the last message',
+      },
+    );
+    const request = one ? 'request' : 'requests';
+    const original = resumedMessage(chats, {
+      own: `your original ${request}`,
+      automatic: `the original automatic ${one ? 'message' : 'messages'}`,
+      mixed: `the original ${request}`,
+    });
     if (kinds.has(undefined)) {
       parts.push(`Resuming asks the agent to continue ${where}.`);
     } else if (kinds.size > 1) {
       parts.push(
-        'Resuming sends "Continue" or re-sends your last message, as shown for each selected chat.',
+        `Resuming sends "Continue" or re-sends ${resent}, as shown for each selected chat.`,
       );
     } else if (kinds.has('continue')) {
       parts.push(
         one
-          ? `Resuming sends "Continue" ${where}, so the agent picks up where it stopped without sending your original request again.`
-          : `Resuming sends "Continue" ${where}, so each agent picks up where it stopped without sending your original requests again.`,
+          ? `Resuming sends "Continue" ${where}, so the agent picks up where it stopped without sending ${original} again.`
+          : `Resuming sends "Continue" ${where}, so each agent picks up where it stopped without sending ${original} again.`,
       );
     } else {
-      parts.push(`Resuming re-sends your last message ${where}.`);
+      parts.push(`Resuming re-sends ${resent} ${where}.`);
     }
     if (chats.every(hasKnownWorktree)) {
       parts.push(
@@ -237,10 +241,6 @@ export function resumeEffectDisclosure(
   return parts.length > 0 ? parts.join(' ') : null;
 }
 
-/**
- * Whether rows spell out each chat's resume message: always for a resend,
- * and for every chat once the listed chats do not share one known message.
- */
 export function shouldShowEveryChatResumeEffect(
   sessions: readonly InterruptedWorkDisplay[],
 ): boolean {
@@ -253,11 +253,16 @@ export function shouldShowEveryChatResumeEffect(
 }
 
 export function chatResumeEffectLabel(
-  chat: Pick<InterruptedChatDisplay, 'resumePromptKind'>,
+  chat: Pick<
+    InterruptedChatDisplay,
+    'resumePromptKind' | 'resumesAutomaticMessage'
+  >,
   showEvery: boolean,
 ): string | null {
   if (chat.resumePromptKind === 'resend_user_message') {
-    return 'Re-sends your last message';
+    return chat.resumesAutomaticMessage
+      ? 'Re-sends an automatic message'
+      : 'Re-sends your last message';
   }
   if (!showEvery) return null;
   return chat.resumePromptKind === 'continue'
@@ -269,13 +274,6 @@ function startOfLocalDay(at: Date): number {
   return new Date(at.getFullYear(), at.getMonth(), at.getDate()).getTime();
 }
 
-/**
- * `Stopped today 6:33 PM`, `Stopped yesterday …`, `Stopped Mon …`, or a date,
- * with the year outside the current one. Calendar days are local, so
- * daylight-saving changes never shift them. Missing, invalid, or future
- * times return `null` rather than a misleading label. `withVerb: false`
- * drops the leading `Stopped` when a `Stopped during …` step precedes it.
- */
 export function formatStoppedAt(
   detectedAt: number | undefined,
   now: Date,
@@ -325,11 +323,6 @@ export function formatStoppedAt(
   return stopped(`${date}, ${time}`);
 }
 
-/**
- * `Last step: Edit src/api/client.ts`, with ` (finished)` after a recorded
- * success, or `Stopped during Edit … (not finished)` only with positive
- * evidence it did not finish. Unknown status stays neutral.
- */
 export function lastStepLabel(
   step: InterruptedChatStepDisplay | undefined,
 ): string | null {
@@ -344,7 +337,6 @@ export function lastStepLabel(
   return `Last step: ${subject}`;
 }
 
-/** Whether a rendered step label already says the work stopped. */
 export function stepLabelSaysStopped(label: string | null): boolean {
   return label?.startsWith('Stopped during ') === true;
 }

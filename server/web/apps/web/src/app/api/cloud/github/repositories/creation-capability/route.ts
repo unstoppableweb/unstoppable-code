@@ -14,11 +14,6 @@ export const dynamic = 'force-dynamic';
 
 const ENDPOINT = 'github/repositories/creation-capability';
 
-/**
- * Whether Create new may run under one installation right now (REG-3021):
- * `?installationId=`. Evaluated from fresh GitHub evidence on every request,
- * never stored or cached; the create itself checks again before its POST.
- */
 export const GET = cloudRoute(ENDPOINT, async (request: Request) => {
   const gate = await requireGitHubCloudUser(request, {
     requireCloudGit: true,

@@ -39,11 +39,6 @@ import {
 } from '../../definitions';
 import { inherentOperationErrorSchema } from '../shared';
 
-/**
- * Local-only desktop grant for `core.config.telemetrySync.*` (CAN-9905).
- * Issued only to the launching desktop's proven peer, never to ordinary
- * same-user peers, renderer windows, or remote clients.
- */
 export const CORE_CONFIG_TELEMETRY_SYNC_GRANTS = {
   access: 'core.config.telemetrySync.access',
 } as const;
@@ -301,8 +296,8 @@ export const CoreConfigTelemetrySyncNowParamsSchema = z.strictObject({
 
 export const CoreConfigTelemetrySyncActivityRecordParamsSchema = z.strictObject(
   {
-    projectId: ID_STRING,
-    worktreeId: ID_STRING,
+    projectId: ID_STRING.optional(),
+    worktreeId: ID_STRING.optional(),
     at: ISO_TIMESTAMP.optional(),
     _meta: CanopyRequestMetadataSchema.optional(),
   },
@@ -323,11 +318,6 @@ export const CoreConfigTelemetrySyncWorktreeParamsSchema = z.strictObject({
 export const CoreConfigTelemetrySyncWorktreeDrainParamsSchema = z.strictObject({
   projectId: ID_STRING,
   worktreeId: ID_STRING,
-  /**
-   * When true (reconnect/teardown replay after an earlier failed drain), persist
-   * the deletion tombstone and drop queued work locally without waiting on a
-   * remote cloud upload.
-   */
   fenceOnly: z.boolean().optional(),
   _meta: CanopyRequestMetadataSchema.optional(),
 });
@@ -357,16 +347,16 @@ export const CoreConfigTelemetrySyncPreferencesRefreshParamsSchema =
     _meta: CanopyRequestMetadataSchema.optional(),
   });
 
+export const CORE_TELEMETRY_SYNC_SHARE_INGEST_SCHEMA_REVISION = 2;
+
 export const CoreConfigTelemetrySyncIngestSessionParamsSchema = z.strictObject({
   projectId: ID_STRING,
   worktreeId: ID_STRING,
   chatId: ID_STRING,
-  /**
-   * When `useSelectedContext` is true, `selectedOrganizationId` overrides the
-   * daemon's stored workspace context selection (null means personal).
-   */
   useSelectedContext: z.boolean().optional(),
   selectedOrganizationId: ID_STRING.nullable().optional(),
+  skipUploadedTurns: z.boolean().optional(),
+  expectedAccountId: ID_STRING.optional(),
   _meta: CanopyRequestMetadataSchema.optional(),
 });
 
@@ -395,11 +385,6 @@ export type CoreConfigTelemetrySyncIngestSessionResult = z.output<
   typeof CoreConfigTelemetrySyncIngestSessionResultSchema
 >;
 
-/**
- * Desktop's `runs:share-eligibility` probe (CAN-9910): whether a chat's run
- * can be shared at all, without doing any of the share work. Same session
- * identity and selected-organization override as `session.ingestForShare`.
- */
 export const CoreConfigTelemetrySyncShareEligibilityParamsSchema =
   z.strictObject({
     projectId: ID_STRING,
@@ -732,7 +717,6 @@ export const CORE_CONFIG_TELEMETRY_SYNC_STREAM_DEFINITIONS =
     }),
   });
 
-// Re-export limits used by callers constructing bounded telemetry-sync payloads.
 export const TELEMETRY_SYNC_WIRE_LIMITS = {
   maxPlansPerWorktree: MAX_TELEMETRY_PLANS_PER_WORKTREE,
   maxPipelineRunsPerWorktree: MAX_TELEMETRY_PIPELINE_RUNS_PER_WORKTREE,

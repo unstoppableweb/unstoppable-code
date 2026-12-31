@@ -56,18 +56,10 @@ import {
   usePendingInsertion,
 } from './pending-insertion';
 
-/**
- * Imperative handle exposed via `ref`. Hosts use this to drive the editor
- * from outside React state (voice dictation, drag/drop, external commands).
- */
 export interface SlateEditorHandle {
-  /** Insert plain text at the current cursor. */
   insertText: (text: string) => void;
-  /** Append a file-reference pill (and trailing space) to the editor. */
   insertFileReference: (reference: SerializedFileReference) => void;
-  /** Move focus into the editor. */
   focus: () => void;
-  /** Serialize the current editor content into plain text + file references. */
   serialize: () => SerializedEditorValue;
 }
 
@@ -75,25 +67,17 @@ export interface SlateEditorProps {
   editor: ChatEditor;
   value: Descendant[];
   placeholder: string;
-  /** Drawn after the placeholder text, such as a key hint. */
+  label?: string;
   placeholderSuffix?: ReactNode;
   onChange: (value: Descendant[]) => void;
   onSelectionChange?: () => void;
   onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
   onPaste?: (event: ClipboardEvent<HTMLDivElement>) => void;
   monospace?: boolean;
-  /** When true, the editable renders its content but rejects input. */
   readOnly?: boolean;
-  /** Optional override for the outer container's class list. */
   containerClassName?: string;
-  /** Optional override for the inner editable's class list. */
   editableClassName?: string;
-  /** Test hook attached to the editable element. */
   dataTestId?: string;
-  /**
-   * Take printable keys pressed anywhere in the document while nothing else
-   * wants them. Set on a page's main chat composer, never on form fields.
-   */
   typeToFocus?: boolean;
 }
 
@@ -106,9 +90,6 @@ function renderEditorElement(props: RenderElementProps): JSX.Element {
   if (props.element.type === 'file-reference') {
     return <FileReferencePillElement {...props} />;
   }
-  // Each paragraph, not the editable, is the replay block: the draft stays
-  // out, while focus and clicks on the editable still count as activity for
-  // the recorder. File-reference pills are inline inside a paragraph.
   return (
     <p {...props.attributes} className={`${REPLAY_BLOCK_CLASS} m-0`}>
       {props.children}
@@ -116,13 +97,6 @@ function renderEditorElement(props: RenderElementProps): JSX.Element {
   );
 }
 
-/**
- * Leaves render as Slate's default span; the one at the caret also draws
- * the pending text (see `pending-insertion.ts`) in light italics. It is not
- * editable or selectable and isn't part of the draft. On an empty line it
- * comes first: Slate ends an empty line with a line break, and text drawn
- * after the break would fall to a second line.
- */
 function renderEditorLeaf({
   attributes,
   children,
@@ -149,12 +123,6 @@ function renderEditorLeaf({
   );
 }
 
-/**
- * Slate removes its editor-to-element weak-map entry during unmount. Chromium
- * can still deliver a blur that was queued before that cleanup, so invoke
- * Slate's handler behind the same narrow stale-mapping guard used by deferred
- * focus. Other editor exceptions continue to surface normally.
- */
 const LifecycleSafeEditableElement = forwardRef<
   HTMLDivElement,
   ComponentPropsWithoutRef<'div'>
@@ -178,10 +146,6 @@ const LifecycleSafeEditableElement = forwardRef<
   return <div {...props} ref={ref} onBlur={handleBlur} />;
 });
 
-/**
- * A handler whose identity never changes and that always calls the latest
- * `handler`, so a parent's new closure does not re-render the editable.
- */
 function useLatestHandler<Input>(
   handler: ((input: Input) => void) | undefined,
 ): (input: Input) => void {
@@ -189,14 +153,9 @@ function useLatestHandler<Input>(
   useLayoutEffect(() => {
     latest.current = handler;
   });
-  // Slate reads a handler's return value to tell whether it took the event.
   return useCallback((input: Input): void => latest.current?.(input), []);
 }
 
-/**
- * What is drawn after the placeholder text. A context, so a new suffix
- * element re-renders the placeholder alone, not the editable around it.
- */
 const PlaceholderSuffixContext = createContext<ReactNode>(undefined);
 
 function PlaceholderContent({
@@ -206,7 +165,6 @@ function PlaceholderContent({
 }): JSX.Element {
   const suffix = useContext(PlaceholderSuffixContext);
   return suffix ? (
-    // The suffix sits one inline gap after the text, which may wrap.
     <span className="inline-flex max-w-full items-center gap-2">
       <span className="min-w-0">{children}</span>
       {suffix}
@@ -216,14 +174,6 @@ function PlaceholderContent({
   );
 }
 
-// The placeholder takes the tertiary text token. Slate draws it in the
-// editor's own ink at 33% opacity, which is no token and drifts with the
-// surface behind it, so its opacity is reset and the token set instead.
-// It shows at once, with no fade: the editor remounts on every chat switch,
-// and an entry animation blinked the placeholder in each time. Slate draws
-// it inside the first paragraph, the replay block, so session replay never
-// records it, which matters when it is conversation-derived (a next prompt
-// suggestion).
 function renderEditorPlaceholder({
   attributes,
   children,
@@ -239,35 +189,24 @@ function renderEditorPlaceholder({
   );
 }
 
+function readSelectionBeforeDelete(event: InputEvent): void {
+  if (event.inputType.startsWith('delete'))
+    document.dispatchEvent(new Event('selectionchange'));
+}
+
 interface EditableSurfaceProps {
-  /**
-   * The editor's document and selection, only so that a change to either
-   * renders the editable. Slate tells the editable about a change itself
-   * once its provider has mounted, but a draft restored before that (a chat
-   * opening with one) reaches it only through its parent's next render.
-   */
   content: Descendant[];
   selection: Editor['selection'];
   placeholder: string;
-  /** The editable's accessible name, which outlives a hidden placeholder. */
   label: string;
   readOnly: boolean;
   onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void;
   onPaste: (event: ClipboardEvent<HTMLDivElement>) => void;
   className: string;
   dataTestId: string | undefined;
-  /** Draws pending text at the caret; absent while there is none. */
   decorate: ((entry: NodeEntry) => DecoratedRange[]) | undefined;
 }
 
-/**
- * The Slate editable, memoized. After every render while it holds focus,
- * Slate reads the DOM selection, and that read makes the browser lay the
- * whole page out on the spot. The composer's parent re-renders through a
- * streamed reply and every chat or worktree switch, so the editable only
- * renders for its own changes: the editor's content and selection, and the
- * props here.
- */
 const EditableSurface = memo(function EditableSurface({
   placeholder,
   label,
@@ -289,6 +228,7 @@ const EditableSurface = memo(function EditableSurface({
       placeholder={placeholder}
       renderPlaceholder={renderEditorPlaceholder}
       readOnly={readOnly}
+      onDOMBeforeInput={readSelectionBeforeDelete}
       onKeyDown={onKeyDown}
       onPaste={onPaste}
       renderElement={renderEditorElement}
@@ -298,29 +238,21 @@ const EditableSurface = memo(function EditableSurface({
   );
 });
 
-/**
- * The editable with any pending text drawn at the caret. It follows the
- * selection, so the text moves with the caret as the person types or
- * clicks elsewhere. While text is pending, the empty draft's placeholder
- * gives way to it.
- */
 function EditableWithPendingInsertion({
   editor,
   placeholder,
+  label = placeholder,
   ...surface
 }: Omit<EditableSurfaceProps, 'decorate' | 'selection' | 'label'> & {
+  readonly label: string | undefined;
   readonly editor: ChatEditor;
 }): JSX.Element {
   const pending = usePendingInsertion(editor);
   const selection = useSlateSelection();
-  // An IME composition owns the caret's text node; splitting its leaf
-  // mid-composition breaks the composition in Chromium.
   const composing = useComposing();
   const decorate = useMemo(() => {
     if (!pending || composing) return undefined;
     const point = pendingInsertionPoint(editor, selection);
-    // Spaced as the caret's text renders, so an edit beside it that leaves
-    // the selection alone (a forward delete) still spaces the words right.
     return ([node, path]: NodeEntry): DecoratedRange[] =>
       Text.isText(node) && Path.equals(path, point.path)
         ? [
@@ -336,9 +268,7 @@ function EditableWithPendingInsertion({
     <EditableSurface
       {...surface}
       selection={selection}
-      // The placeholder disappears once text is typed or pending; it stays
-      // the editable's name.
-      label={placeholder}
+      label={label}
       placeholder={pending ? '' : placeholder}
       decorate={decorate}
     />
@@ -350,6 +280,7 @@ function SlateEditorInner(
     editor,
     value,
     placeholder,
+    label,
     placeholderSuffix,
     onChange,
     onSelectionChange,
@@ -406,7 +337,6 @@ function SlateEditorInner(
     [editor],
   );
 
-  // Selected text uses the shared muted background token.
   const mergedEditableClassName = useMemo(
     () =>
       `${editableClassName ?? DEFAULT_EDITABLE_CLASS_NAME}${
@@ -434,6 +364,7 @@ function SlateEditorInner(
             editor={editor}
             content={editor.children}
             placeholder={placeholder}
+            label={label}
             readOnly={readOnly}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}

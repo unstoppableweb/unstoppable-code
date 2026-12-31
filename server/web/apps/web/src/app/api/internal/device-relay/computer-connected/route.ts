@@ -1,17 +1,3 @@
-// ---------------------------------------------------------------------------
-// The device relay's computer-connected notice (CAN-10425).
-//
-// POST /api/internal/device-relay/computer-connected
-//   Authorization: Bearer <DEVICE_RELAY_REVOCATIONS_SECRET>
-//   { "userIds": ["42", ...] }
-//
-// Sent by the relay when controllable computers register, so Bot trigger
-// events queued while they were away are delivered now instead of at the
-// next minute sweep. Answers before the passes run; a pass only sends what
-// the account's queue, link and lease allow, so a repeated notice is
-// harmless. Refused while the secret is unset.
-// ---------------------------------------------------------------------------
-
 import { after } from 'next/server';
 import { DeviceRelayComputerConnectedRequestSchema } from '@canopy/protocol/device-relay';
 import { verifyCronAuthorization } from '@/lib/billing/cron-auth';
@@ -23,9 +9,7 @@ import { internalRoute } from '@/lib/observability/api-route';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-/** A full batch of 256-character ids, with room for JSON. */
 const MAX_BODY_CHARACTERS = 256 * 1024;
-/** Web account ids (Postgres `int`); anything else names no account here. */
 const ACCOUNT_ID = /^\d{1,10}$/;
 const MAX_ACCOUNT_ID = 2_147_483_647;
 
@@ -67,14 +51,12 @@ export const POST = internalRoute(
           try {
             await wakeBotTriggersOnReconnect(userIds);
           } catch (error) {
-            // The name only: a Prisma message can quote ids.
             log.warn('Bot trigger reconnect wake failed', {
               errorName: error instanceof Error ? error.name : 'unknown',
             });
           }
         });
       } catch {
-        // Nothing was scheduled; the sweep delivers instead.
         log.warn('Bot trigger reconnect wake unscheduled', {
           count: userIds.length,
         });

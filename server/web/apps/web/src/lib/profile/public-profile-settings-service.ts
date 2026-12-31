@@ -1,12 +1,3 @@
-// ---------------------------------------------------------------------------
-// Authenticated public-profile settings service (/account side).
-//
-// Owns the read/upsert of a user's PublicProfile row plus username-availability
-// checks. All validation (username rules, social links, bio length) runs here so
-// the route handlers stay thin. Username uniqueness collisions surface as a
-// typed `UsernameTakenError` (P2002 via `instanceof`, no casts).
-// ---------------------------------------------------------------------------
-
 import { Prisma } from '../../../generated/client';
 import { prisma } from '@/lib/prisma';
 import {
@@ -21,7 +12,6 @@ import type {
   UpdatePublicProfileRequest,
 } from '@/lib/account-api-contracts';
 
-/** Thrown when a username claim collides with another profile (P2002). */
 export class UsernameTakenError extends Error {
   constructor() {
     super('That username is already taken.');
@@ -29,7 +19,6 @@ export class UsernameTakenError extends Error {
   }
 }
 
-/** Thrown when a patch fails validation before it reaches the database. */
 export class PublicProfileValidationError extends Error {
   constructor(message: string) {
     super(message);
@@ -37,18 +26,11 @@ export class PublicProfileValidationError extends Error {
   }
 }
 
-/** Availability outcome: available, taken, or a specific validation failure. */
 export type UsernameAvailability =
   | 'available'
   | 'taken'
   | UsernameValidationError;
 
-/**
- * Parse a Prisma `Json` links value into a validated typed array. Anything that
- * does not pass {@link validateSocialLinks} degrades to an empty array rather
- * than throwing — persisted rows are always app-validated, so this only guards
- * against a hand-edited or legacy-null column.
- */
 function parseStoredLinks(value: Prisma.JsonValue | null): SocialLink[] {
   if (value === null || value === undefined) {
     return [];
@@ -75,7 +57,6 @@ function toSettings(row: {
   };
 }
 
-/** Current settings for the account card, or null when the user has no row. */
 export async function getPublicProfileSettings(
   userId: number,
 ): Promise<PublicProfileSettings | null> {
@@ -83,20 +64,6 @@ export async function getPublicProfileSettings(
   return row ? toSettings(row) : null;
 }
 
-/**
- * Narrow "does this viewer have a live public profile?" read, keyed by email.
- *
- * Deliberately email-keyed rather than `userId`-keyed: `getFreshSessionUser`
- * (`@/lib/account/auth-gate-service`) is the only thing that maps a session to a
- * numeric user id, it is not `cache()`-wrapped, and it carries a heavy
- * `organizationUsers` / `organizationTeamUsers` include that `PublicPageShell`
- * already pays for on its ACTIVE branch. Email is on the session and is what
- * `getFreshSessionUser` itself looks up by, so this stays a single indexed
- * lookup instead of duplicating that read.
- *
- * Returns `null` when the user has no row at all; callers treat `null` and
- * `{ enabled: false }` the same way.
- */
 export async function getPublicProfileStatusForEmail(
   email: string,
 ): Promise<{ enabled: boolean } | null> {
@@ -107,11 +74,6 @@ export async function getPublicProfileStatusForEmail(
   return row ? { enabled: row.enabled } : null;
 }
 
-/**
- * Availability check for a claimed username. Validates via the protocol rules
- * first (so the error is specific), then checks for a colliding row owned by a
- * different user. The caller's own current username is always "available".
- */
 export async function checkUsernameAvailability(
   rawUsername: string,
   currentUserId: number,
@@ -130,13 +92,6 @@ export async function checkUsernameAvailability(
   return 'taken';
 }
 
-/**
- * Upsert the caller's public-profile settings from a partial patch. Validates
- * every present field. A `username` collision surfaces as {@link
- * UsernameTakenError}; other validation failures surface as {@link
- * PublicProfileValidationError}. Renames simply overwrite `username` (the old
- * handle frees up; no redirect is created).
- */
 export async function upsertPublicProfile(
   userId: number,
   patch: UpdatePublicProfileRequest,
@@ -200,9 +155,6 @@ export async function upsertPublicProfile(
     update.showHeatmap = patch.showHeatmap;
   }
 
-  // The DB username column is non-null, so a first-ever create must carry one.
-  // Reuse the existing handle when a patch does not rename; error clearly if the
-  // caller tries to create a row without ever supplying a username.
   if (usernameForCreate === undefined) {
     const existing = await prisma.publicProfile.findUnique({
       where: { userId },

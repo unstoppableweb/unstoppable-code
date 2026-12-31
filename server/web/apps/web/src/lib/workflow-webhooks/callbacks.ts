@@ -1,22 +1,3 @@
-// ---------------------------------------------------------------------------
-// Workflow webhook callbacks. Each lifecycle event of a run that named a
-// callback URL is delivered as an HTTPS POST of its immutable body, signed
-// exactly like the message webhook's callbacks: `webhook-id` (the event ID,
-// the same on every retry), `webhook-timestamp` (fresh on every attempt) and
-// `webhook-signature` (`v1,` and the base64 HMAC-SHA256 of
-// `{id}.{timestamp}.{body}` under the token-derived callback key).
-//
-// The same protections as the message callbacks apply: the URL was checked
-// when the request was accepted, and every delivery resolves it again and
-// refuses any non-public address; redirects are never followed; 10 seconds
-// per attempt; a 2xx is delivered whatever its body; 3xx and most 4xx give
-// up at once; others retry after 30 s, 2 min, 10 min, 1 h and 3 h. Delivery
-// is at least once and may arrive out of order: receivers dedupe by
-// `eventId` and order by `sequence`. A revoked token, or the feature turned
-// off for the account, stops delivery. Retrying a callback never touches the
-// run: delivery state lives only on the event row.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   WEBHOOK_CALLBACK_MAX_ATTEMPTS,
@@ -50,7 +31,6 @@ export type WorkflowCallbackOutcome =
   | 'skipped'
   | 'superseded';
 
-/** Sends one signed request; the golden injects a fake. */
 export type CallbackSender = (input: {
   readonly url: string;
   readonly headers: Record<string, string>;
@@ -58,7 +38,6 @@ export type CallbackSender = (input: {
   readonly signal: AbortSignal;
 }) => Promise<{ readonly status: number }>;
 
-/** The production sender: public HTTPS only, no redirects, body dropped. */
 export function publicHttpsCallbackSender(
   network?: PublicHttpsFetchDependencies,
 ): CallbackSender {
@@ -101,8 +80,6 @@ async function deliverOne(
     const flag = await deps.gate.flagState(flagUserOfToken(token));
     if (flag === 'off') stopped = 'not_enabled';
     else if (flag === 'unknown') {
-      // A flag lookup that failed isn't "off": try again later, as for a
-      // receiver that didn't answer.
       const delay = webhookCallbackRetryDelayMs(claim.attempts);
       const settled = await store.settleEvent(
         claim,
@@ -135,7 +112,6 @@ async function deliverOne(
     request.externalId,
     request.callbackUrl,
   );
-  // The body is the event exactly as written with its transition.
   const body = deps.codec.open('event-body', event.externalId, event.body);
   const timestamp = Math.floor(deps.now().getTime() / 1000);
   const signature = signWebhookCallback(readWebhookCallbackKey(token), {
@@ -192,10 +168,6 @@ async function deliverOne(
   return delay === null ? 'failed' : 'retry';
 }
 
-/**
- * One pass: fails deliveries a dead runner left on their last attempt,
- * claims due ones under a lease and delivers each. Never throws for one.
- */
 export async function runWorkflowWebhookCallbackPass(
   deps: WorkflowWebhookDeps,
   send: CallbackSender = publicHttpsCallbackSender(),

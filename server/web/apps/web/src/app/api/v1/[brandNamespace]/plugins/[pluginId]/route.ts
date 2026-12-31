@@ -2,6 +2,7 @@ import {
   getCurrentCanopyApiUser,
   type CurrentCanopyApiUser,
 } from '@/lib/canopy-api-auth';
+import { canopyApiRefusal } from '@/lib/canopy-api-refusal';
 import { requireBrandForRoute } from '@/lib/brand';
 import { v1Route } from '@/lib/observability/api-route';
 import {
@@ -15,8 +16,6 @@ import {
 interface Context {
   params: Promise<{ brandNamespace: string; pluginId: string }>;
 }
-const jsonError = (status: number, error: string) =>
-  Response.json({ error }, { status });
 
 async function handleAuthorized(
   request: Request,
@@ -26,7 +25,7 @@ async function handleAuthorized(
   const brand = await requireBrandForRoute(request, context.params);
   if (brand instanceof Response) return brand;
   const auth = await getCurrentCanopyApiUser(request);
-  if (!auth.ok) return jsonError(auth.status, auth.error);
+  if (!auth.ok) return canopyApiRefusal(auth);
   const { pluginId } = await context.params;
   try {
     return await action(auth.user, pluginId);
@@ -58,7 +57,6 @@ export const PUT = v1Route(
   async (request: Request, context: Context) =>
     handleAuthorized(request, context, async (user, pluginId) =>
       Response.json(
-        // CAN-10044 rule L2: the REST update keeps a reviewed commit.
         await updateSharedPlugin(user, pluginId, await request.text(), {
           keepPluginPins: true,
         }),

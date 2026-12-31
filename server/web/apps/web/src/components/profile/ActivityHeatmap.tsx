@@ -3,22 +3,18 @@ import type { PublicProfileHeatmapDay } from '@canopy/protocol/profile';
 import { ActivityHeatmapCell } from '@canopy/ui-shared/components/ActivityHeatmapCell';
 import { Surface } from '@canopy/ui-shared/primitives/Surface';
 
-/** One rendered heatmap square. `null` cells are leading-week padding. */
 export interface HeatmapCell {
   date: string;
   count: number;
-  /** Quartile intensity, 0 (none) through 4 (most). */
   level: 0 | 1 | 2 | 3 | 4;
 }
 
 export interface HeatmapModel {
-  /** Column-major weeks; each week is 7 rows (Sun..Sat), null = padding. */
   weeks: (HeatmapCell | null)[][];
   total: number;
   max: number;
 }
 
-/** UTC weekday (0=Sun) of a `YYYY-MM-DD` day, parsed as UTC midnight. */
 function utcWeekday(date: string): number {
   return new Date(`${date}T00:00:00Z`).getUTCDay();
 }
@@ -34,11 +30,6 @@ function levelFor(count: number, max: number): 0 | 1 | 2 | 3 | 4 {
   return 4;
 }
 
-/**
- * Pure bucketizer: turn the sequential daily counts into GitHub-style week
- * columns with quartile intensity levels. Leading cells are padded with `null`
- * so the first column starts on Sunday. Exported for unit testing.
- */
 export function bucketizeHeatmap(
   days: PublicProfileHeatmapDay[],
 ): HeatmapModel {
@@ -80,11 +71,6 @@ interface ActivityHeatmapProps {
   days: PublicProfileHeatmapDay[];
 }
 
-/**
- * Dependency-free contribution heatmap: 53 week-columns × 7 day-rows, quartile
- * intensity off the accent token, a Less → More legend, and a muted UTC note.
- * All colors come from semantic tokens so it reads correctly in light/dark.
- */
 export function ActivityHeatmap({ days }: ActivityHeatmapProps): JSX.Element {
   const model = bucketizeHeatmap(days);
   return (
@@ -102,9 +88,6 @@ export function ActivityHeatmap({ days }: ActivityHeatmapProps): JSX.Element {
           {model.total.toLocaleString('en-US')} agent turns in the last year
         </span>
       </div>
-      {/* Fluid grid: the week columns share the full width as equal fractions
-          and the day cells stay square via `aspect-square`, so the heatmap
-          fills any container width (mobile → wide) instead of a fixed size. */}
       <div
         className="grid gap-0.5 sm:gap-1"
         style={{

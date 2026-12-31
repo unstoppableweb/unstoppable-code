@@ -49,7 +49,6 @@ import {
   workflowRunsForHref,
 } from './web-workflows-paths';
 
-/** The triggers a cloud workflow can have. */
 const CLOUD_TRIGGERS: readonly WorkflowTriggerKind[] = [
   'manual',
   'plan-approved',
@@ -57,7 +56,6 @@ const CLOUD_TRIGGERS: readonly WorkflowTriggerKind[] = [
   'workflow',
 ];
 
-/** More than this many workflows aren't read into the Library at once. */
 const LIBRARY_ROWS_MAX = 500;
 
 type Listed =
@@ -66,25 +64,14 @@ type Listed =
   | {
       readonly status: 'ready';
       readonly items: readonly PipelineDefinitionSummary[];
-      /** A source failed to load, so some workflows may be missing. */
       readonly partial: boolean;
     };
 
-/**
- * Workflows › Library on the web (CAN-6341): the workflows a cloud run can
- * use (curated ones and the shared ones the account may read, from the web
- * core) in the shared Library table. Run opens the shared cloud Run dialog
- * and follows the new run on Runs; View runs searches Runs for the
- * workflow. Workflows on a desktop or in a checkout aren't listed until the
- * cloud runner carries them (CP-29).
- */
 export function WebWorkflowsLibraryPage(): JSX.Element {
   useSidebarChrome(WORKFLOWS_CHROME, WORKFLOWS_CHROME_SCOPE);
   const router = useRouter();
   const { connection, invoker, runs } = useWebWorkflows();
   const online = connection.state === 'online';
-  // The account's cloud runs give each row its Last run, kept current while
-  // Library is shown, as on Runs.
   useEffect(
     () => (runs === null || !online ? undefined : runs.retain()),
     [runs, online],
@@ -154,7 +141,6 @@ export function WebWorkflowsLibraryPage(): JSX.Element {
   const [storedFilters, setFilters] = useState<WorkflowLibraryFilters>(
     EMPTY_WORKFLOW_LIBRARY_FILTERS,
   );
-  // A Bot filter that cannot show is not applied (BOTS-15).
   const filters = useShownLibraryFilters(storedFilters);
   const [sort, setSort] = useState<WorkflowLibrarySort>('name');
   const counts = useMemo(() => countLibraryFacets(rows), [rows]);
@@ -164,7 +150,6 @@ export function WebWorkflowsLibraryPage(): JSX.Element {
   );
 
   const brand = useBrandOptional();
-  // Who may own a run: Personal and the account's organizations.
   const owners = useMemo(
     (): SelectOption[] => [
       {
@@ -249,8 +234,6 @@ export function WebWorkflowsLibraryPage(): JSX.Element {
                 />
               ) : (
                 <WorkflowsLibraryTable
-                  // No Next run: web has no schedules of its own yet. No Runs
-                  // in either: cloud rows carry no step metadata.
                   compact
                   rows={sorted}
                   now={now}

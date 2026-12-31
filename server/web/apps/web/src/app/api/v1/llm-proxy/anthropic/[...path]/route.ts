@@ -30,8 +30,6 @@ export const POST = v1Route(
     request: Request,
     context: { params: Promise<{ path: string[] }> },
   ): Promise<Response> =>
-    // `v1Route` rethrows, so anything that REJECTS before the guarded upstream
-    // fetch would otherwise become an uncorrelated Next 500.
     runCorrelatedProxyRoute(async (deliveryMarker): Promise<Response> => {
       const { path } = await context.params;
       if (!isAllowedAnthropicPath(path)) {
@@ -40,15 +38,7 @@ export const POST = v1Route(
       const resolved = await resolveBillingSource(request, undefined, {
         requiredScope: 'llm-proxy',
       });
-      // Stamp the correlation header on the early returns too; they bypass
-      // `proxyToGateway`, and an uncorrelatable failure is the gap the header exists to close.
       if (resolved instanceof Response) return withGatewayCorrelation(resolved);
-      // Verify the work owner (CAN-3462). A desktop claim needs no database
-      // read, so it is checked before any body read, slot, reservation, or
-      // fetch. A Cowork session's bound chat does, so that lookup joins the
-      // funding check inside admission and no prompt byte is released until
-      // it passes. Refusals are returned, not thrown, so a database error
-      // while resolving stays a retryable pre-send failure.
       const user = resolved.user;
       const deferWorkOwner = requestWorkOwnerNeedsLookup(user);
       const workOwner = deferWorkOwner

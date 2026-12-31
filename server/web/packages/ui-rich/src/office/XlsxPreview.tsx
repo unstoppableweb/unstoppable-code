@@ -31,7 +31,6 @@ export interface XlsxPreviewProps {
   readonly fileName: string;
   readonly createWorker: () => Worker;
   readonly copy?: OfficePreviewCopy;
-  /** `error` accompanies a `worker-defect` only, for the host to record. */
   readonly onRenderFailure: (
     failure: OfficePreviewRenderFailure,
     error?: unknown,
@@ -78,8 +77,6 @@ export function XlsxPreview({
     return (): void => controller.abort();
   }, [bytes, createWorker, onRenderFailure]);
 
-  // Both roots share the block: the workbook reuses the loading root div, and
-  // the recorder ignores a block class added to an element it already recorded.
   if (state.status === 'loading' || state.bytes !== bytes) {
     return (
       <div
@@ -163,7 +160,6 @@ function SheetGrid({
   const rowsTruncated = sheet.rowCount > sheet.rows.length;
   const colsTruncated = sheet.colCount > visibleCols;
   const spans = useMemo(() => spanByAnchor(sheet.merges), [sheet.merges]);
-  // TanStack Virtual owns mutable measurement state by design.
   const virtualizer = useVirtualizer({
     count: sheet.rows.length,
     getScrollElement: () => scrollerRef.current,
@@ -230,14 +226,6 @@ function SheetGrid({
           className="text-xs"
           style={{ width: 48 + visibleCols * 140 }}
         >
-          {/*
-           * The frozen edge. Both this header row and the row-number gutter
-           * below are `position: sticky`, so they have to be OPAQUE or the
-           * rows travelling underneath read straight through the column
-           * letters and the row numbers. `bg-secondary` also fills the gutter
-           * corner, so the header and the gutter read as one edge rather than
-           * a filled strip with a hole at its origin.
-           */}
           <OfficeDocumentRegion
             role="row"
             aria-rowindex={1}
@@ -276,15 +264,6 @@ function SheetGrid({
                   gridTemplateColumns,
                 }}
               >
-                {/*
-                 * `z-2`, not the header row's `z-10` and not `z-index: auto`.
-                 * Painting order decides what a sticky gutter covers: the
-                 * cells are positioned siblings LATER in tree order, so at
-                 * `auto` they paint over the gutter and its fill buys
-                 * nothing, and a merged cell explicitly takes `1`. Above
-                 * both, below the header row, so the top-left corner stays
-                 * the header's.
-                 */}
                 <OfficeDocumentRegion
                   role="rowheader"
                   aria-colindex={1}

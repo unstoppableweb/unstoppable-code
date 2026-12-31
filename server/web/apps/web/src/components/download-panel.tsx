@@ -30,21 +30,11 @@ import { LinuxAptSigning } from './linux-apt-signing';
 
 const logger = clientLoggerFor('download-panel');
 
-/**
- * Which surface this panel is rendered on, so download-intent beacons can tell
- * the `/download` page apart from the dashboard hero.
- */
 export type DownloadBeaconSource = Extract<
   DownloadFeedSource,
   'download-page' | 'dashboard'
 >;
 
-/**
- * Wire shapes returned by `GET /api/download`. Mirrors
- * `DesktopDownloadResponse` in `@/lib/desktop-download-service` — kept as a
- * local client-side contract so this client component does not import server
- * code.
- */
 interface DesktopDownloadPlatform {
   url: string;
   filename: string;
@@ -57,16 +47,13 @@ interface DesktopDownloadPlatform {
 interface DesktopDownloadInfo {
   version: string;
   platforms: Partial<Record<DownloadPlatformKey, DesktopDownloadPlatform>>;
-  /** Present only when the stable Arch Linux repository is published. */
   archLinuxX64?: { guidePath: string };
 }
 
-/** Stable stream: per-platform download builds resolved from the update CDN. */
 interface StableDownloadResponse extends DesktopDownloadInfo {
   stream: 'stable';
 }
 
-/** Internal stream: a single link out to the GitHub releases page. */
 interface InternalDownloadResponse {
   stream: 'internal';
   releasesUrl: string;
@@ -76,9 +63,6 @@ type DesktopDownloadResponse =
   | StableDownloadResponse
   | InternalDownloadResponse;
 
-// The platform keys, labels, order, detection, and size formatting live in
-// `@/lib/download-platforms` so other download surfaces share them; they are
-// re-exported here for the existing importers.
 export type { DownloadPlatformKey };
 export { PLATFORM_LABELS, detectPrimaryPlatform, formatSizeMb };
 export { desktopKeyFor } from '@/lib/download-platforms';
@@ -87,11 +71,8 @@ type PanelStatus = 'loading' | 'ready' | 'error';
 
 interface DownloadPanelProps {
   brandDisplayName: string;
-  /** Beacon label for this render surface. Defaults to the `/download` page. */
   beaconSource?: DownloadBeaconSource;
-  /** Optional marketing-page heading override. */
   heading?: string;
-  /** Optional marketing-page supporting-copy override. */
   description?: string;
 }
 
@@ -100,7 +81,6 @@ interface LinuxDownloadLinksProps {
   platform: Pick<DesktopDownloadPlatform, 'checksumsUrl' | 'cliArchiveUrl'>;
 }
 
-/** Companion artifacts navigate directly; only installers report conversions. */
 export function LinuxDownloadLinks({
   platformKey,
   platform,
@@ -138,16 +118,10 @@ export function LinuxDownloadLinks({
 interface DownloadOptionProps {
   platformKey: DownloadPlatformKey;
   platform: DesktopDownloadPlatform;
-  /** Attribution source carried through the confirmation page. */
   source: DownloadBeaconSource;
   onSelect?: (platformKey: DownloadPlatformKey) => void;
 }
 
-/**
- * Presentational secondary download link for one platform build. Kept as a
- * standalone export so it can be unit-tested without driving the metadata
- * fetch in {@link DownloadPanel}.
- */
 export function DownloadOption({
   platformKey,
   platform,
@@ -183,10 +157,6 @@ export function DownloadOption({
   );
 }
 
-/**
- * Secondary option for Arch Linux, which installs from a pacman repository:
- * it opens the install guide instead of starting a download.
- */
 export function ArchLinuxOption({
   guidePath,
 }: {
@@ -217,11 +187,6 @@ interface DownloadPanelContentProps {
   beaconSource?: DownloadBeaconSource;
 }
 
-/**
- * Presentational hero body: version line, primary CTA for the detected
- * platform, and secondary links for the remaining builds. Exported for unit
- * testing via renderToString.
- */
 export function DownloadPanelContent({
   brandDisplayName,
   info,
@@ -231,7 +196,6 @@ export function DownloadPanelContent({
   const available = PLATFORM_ORDER.filter(
     (key) => info.platforms[key] !== undefined,
   );
-  // ARM64 must remain an explicit choice, never an automatic fallback.
   const resolvedPrimaryKey = available.includes(primaryKey)
     ? primaryKey
     : available.find((key) => key !== 'linuxArm64');
@@ -239,9 +203,6 @@ export function DownloadPanelContent({
     resolvedPrimaryKey !== undefined
       ? info.platforms[resolvedPrimaryKey]
       : undefined;
-  // A Mac visitor has already been offered the preferred Mac build in the
-  // primary CTA, so surface Windows before the alternate Mac architecture.
-  // Windows visitors still see both Mac builds in their natural order.
   const secondaryOrder: readonly DownloadPlatformKey[] =
     resolvedPrimaryKey === 'windowsX64'
       ? PLATFORM_ORDER
@@ -257,8 +218,6 @@ export function DownloadPanelContent({
       : undefined;
   const linuxIsPrimary =
     resolvedPrimaryKey === 'linuxX64' || resolvedPrimaryKey === 'linuxArm64';
-  // The card's one Linux signing keys disclosure also covers the Arch option:
-  // the shared key signs the APT and Arch pacman repositories.
   const showSigningDetails =
     beaconSource === 'download-page' &&
     (available.includes('linuxX64') ||
@@ -319,15 +278,9 @@ export function DownloadPanelContent({
         </Stack>
         {(secondaryKeys.length > 0 || archLinux !== undefined) && (
           <Stack gap="item">
-            {/* Distinct subheader styling (uppercase + tracked) so this label
-              reads as a section header rather than blending into the plain
-              "Version …" line directly above it. */}
             <p className="text-xs font-semibold fg-secondary">
               Also available for
             </p>
-            {/* inline-flex (not flex) so the row inherits the panel's ambient
-              text-align: centered on the /download page, left-aligned in the
-              dashboard hero — matching the primary button's alignment in each. */}
             <div>
               <div className="inline-flex flex-wrap items-start gap-2">
                 {secondaryKeys.map((key) => {
@@ -362,12 +315,6 @@ interface InternalDownloadContentProps {
   releasesUrl: string;
 }
 
-/**
- * Internal-stream body: a single CTA linking to the GitHub releases page.
- * Internal builds ship only as GitHub prereleases (not the update CDN), and the
- * audience is developers, so we let them pick the build they want rather than
- * resolving per-platform installers. Exported for unit testing.
- */
 export function InternalDownloadContent({
   brandDisplayName,
   releasesUrl,
@@ -400,12 +347,6 @@ export function InternalDownloadContent({
   );
 }
 
-/**
- * Hero download CTA for the dashboard. Fetches the current desktop release
- * metadata from `/api/download`, detects the visitor's platform, and
- * renders a prominent primary download button plus secondary platform links.
- * For the internal release stream it instead links out to GitHub releases.
- */
 export function DownloadPanel({
   brandDisplayName,
   beaconSource = 'download-page',
@@ -415,9 +356,6 @@ export function DownloadPanel({
   const [status, setStatus] = useState<PanelStatus>('loading');
   const [info, setInfo] = useState<DesktopDownloadResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // Lazy initializer: navigator exists in the browser; SSR falls back to the
-  // Apple Silicon default (the loading markup does not depend on primaryKey,
-  // so there is no hydration mismatch).
   const [primaryKey] = useState<DownloadPlatformKey>(() =>
     typeof navigator === 'undefined'
       ? 'macArm64'
@@ -428,10 +366,6 @@ export function DownloadPanel({
     try {
       setStatus('loading');
       setError(null);
-      // `credentials: 'omit'` overrides the `fetchBackendUrl` default on
-      // purpose: `/download` is anonymous release metadata, and keeping the
-      // session cookie off it preserves the public, cacheable shape the
-      // endpoint was given.
       const res = await fetchBackendUrl('/download', {
         method: 'GET',
         headers: { Accept: 'application/json' },
@@ -451,8 +385,6 @@ export function DownloadPanel({
   }, []);
 
   useEffect(() => {
-    // Use the global timer rather than `window.*` so this stays safe under SSR
-    // (e.g. `renderToString`), where `window` is undefined.
     const timeoutId = setTimeout(() => {
       void refresh();
     }, 0);

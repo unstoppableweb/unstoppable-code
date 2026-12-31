@@ -5,7 +5,6 @@ import {
 } from '@/lib/tracked-workspaces/project-identity/route-support';
 import { matchCloudProject } from '@/lib/tracked-workspaces/project-identity/service';
 
-/** Match a local workspace's repositories to a cloud project (CAN-5189). */
 export const POST = v1Route(
   'projects/personal/match',
   async (request: Request): Promise<Response> => {

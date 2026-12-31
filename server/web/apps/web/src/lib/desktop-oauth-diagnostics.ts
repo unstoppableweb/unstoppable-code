@@ -5,10 +5,6 @@ import { getRequestLog } from '@/lib/observability/request-context';
 
 type DesktopOAuthDiagnosticLevel = 'info' | 'warn';
 
-/**
- * Record an OAuth breadcrumb without ever allowing observability failures to
- * change authorization, token exchange, redirect, or consent behavior.
- */
 export function recordDesktopOAuthDiagnostic(
   logger: Pick<WebLogger, DesktopOAuthDiagnosticLevel>,
   level: DesktopOAuthDiagnosticLevel,
@@ -29,9 +25,7 @@ export function recordDesktopOAuthDiagnostic(
         logger.info(message);
       }
     }
-  } catch {
-    // Diagnostics are best-effort and must never alter the OAuth flow.
-  }
+  } catch {}
 }
 
 export function recordDesktopOAuthRequestDiagnostic(
@@ -41,9 +35,7 @@ export function recordDesktopOAuthRequestDiagnostic(
 ): void {
   try {
     recordDesktopOAuthDiagnostic(getRequestLog(), level, message, meta);
-  } catch {
-    // Resolving request context is part of the same best-effort boundary.
-  }
+  } catch {}
 }
 
 export function recordDesktopOAuthRouteDiagnostic(

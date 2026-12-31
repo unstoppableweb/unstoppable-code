@@ -9,12 +9,6 @@ import { isCloudLocalId } from '@/lib/canopy-client/workspaces-canopy-client';
 import { startPullRequestRefresh } from '@/lib/remote-control/pull-request-refresh-schedule';
 import type { RemoteControlPanelProps } from './remote-control-panel-stub';
 
-/**
- * Opening the activity panel on a cloud repository worktree that shows
- * Changed files asks the cloud host for its lists (REG-3024), then refreshes
- * every minute while the panel and page are visible. Terminal changes have
- * no pushed event. Reads never wake; a paired desktop pushes its own lists.
- */
 export function useCloudChangedFilesRequest({
   target,
   selectedChatId,
@@ -26,7 +20,6 @@ export function useCloudChangedFilesRequest({
     readonly worktreeLocalId: string;
   };
   readonly selectedChatId?: string;
-  /** The target's client advertises `changed-files`. */
   readonly enabled: boolean;
   readonly onSendCommand: NonNullable<RemoteControlPanelProps['onSendCommand']>;
 }): void {

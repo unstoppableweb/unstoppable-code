@@ -1,11 +1,5 @@
 import { annotateRequestError } from '@/lib/observability/request-context';
 
-/**
- * Error contract for the curated plugin catalog admin services (reference
- * files, skills, plugins). Mirrors
- * `@/lib/curated-mcp/admin/errors` so both admin surfaces serialize the same
- * way through `jsonError(status, error)`.
- */
 export class PluginCatalogAdminServiceError extends Error {
   constructor(
     public readonly status: number,
@@ -36,12 +30,10 @@ function hasPrismaErrorCode(error: unknown, code: string): boolean {
   );
 }
 
-/** Prisma P2002: a unique constraint (key, or the source/sourceId pair). */
 export function isUniqueConstraintError(error: unknown): boolean {
   return hasPrismaErrorCode(error, 'P2002');
 }
 
-/** Prisma P2003: an `onDelete: Restrict` foreign key still has referents. */
 export function isForeignKeyConstraintError(error: unknown): boolean {
   return hasPrismaErrorCode(error, 'P2003');
 }

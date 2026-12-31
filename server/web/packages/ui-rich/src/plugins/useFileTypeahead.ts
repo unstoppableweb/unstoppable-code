@@ -13,23 +13,9 @@ import type {
 } from '../types';
 
 export interface UseFileTypeaheadOptions {
-  /** Whether the typeahead should react to `@` triggers. */
   enabled?: boolean;
-  /**
-   * Host-provided search function. Receives the trigger query (without `@`)
-   * and returns ranked completions for the menu. The hook does not perform
-   * any IO of its own.
-   */
   search: (query: string) => FileMentionOption[];
-  /**
-   * Builds the `displayPath` written into the editor when a file is picked.
-   * Defaults to {@link FileMentionOption.relativePath}.
-   */
   buildDisplayPath?: (file: FileMentionOption) => string;
-  /**
-   * Set to true when the host renders pills for files in multiple repos —
-   * makes `repoName` available on the inserted {@link FileReferenceElement}.
-   */
   includeRepoName?: boolean;
 }
 
@@ -48,12 +34,6 @@ interface TriggerMatch {
   range: Range;
 }
 
-/**
- * Walk backward from the cursor through Slate points (not string offsets)
- * to find an `@` trigger. This correctly handles inline void elements
- * (pills) which occupy a position in Slate's point space but produce no
- * text.
- */
 function getTriggerMatch(editor: ChatEditor): TriggerMatch | null {
   const { selection } = editor;
   if (!selection || !Range.isCollapsed(selection)) return null;
@@ -67,10 +47,8 @@ function getTriggerMatch(editor: ChatEditor): TriggerMatch | null {
 
     const char = Editor.string(editor, { anchor: prev, focus: point });
 
-    // Empty string means we crossed a void element — stop searching.
     if (char === '') break;
 
-    // Whitespace before finding `@` means no trigger.
     if (/[\s\n\r]/.test(char)) return null;
 
     if (char === '@') {

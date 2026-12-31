@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { pipelineInputsSchema } from './inputs';
 
 export const PIPELINES_ACTION_TYPES = [
   'pipeline.run',
@@ -7,10 +8,6 @@ export const PIPELINES_ACTION_TYPES = [
 
 export type PipelinesActionType = (typeof PIPELINES_ACTION_TYPES)[number];
 
-/**
- * The pipelines actions a cloud chat offers: it starts cloud runs, and has
- * no local workflow history to read.
- */
 export const CLOUD_PIPELINE_TYPES = [
   'pipeline.run',
 ] as const satisfies readonly PipelinesActionType[];
@@ -23,17 +20,12 @@ export const PIPELINE_RUN_MODES = [
 
 export const PIPELINE_RUN_MAX_WATCHERS = 10;
 
-/** Where a run executes (CAN-6187): this computer, or the cloud. */
 export const PIPELINE_RUN_LOCATIONS = ['local', 'cloud'] as const;
 
 export type PipelineRunLocation = (typeof PIPELINE_RUN_LOCATIONS)[number];
 
 const terminalStatusSchema = z.enum(['success', 'failure', 'cancelled']);
 
-/**
- * An inline completion watcher armed once the run starts. Scoped chats name
- * terminal statuses under `target`; App Advisor names them at the top level.
- */
 export const pipelineRunWatcherSchema = z.object({
   label: z.string().optional(),
   target: z
@@ -53,11 +45,9 @@ export type PipelineRunWatcher = z.output<typeof pipelineRunWatcherSchema>;
 const pipelineRunFields = {
   type: z.literal('pipeline.run'),
   pipelineId: z.string().min(1),
-  /** `global` runs with no project; omitted runs where the caller is. */
   scope: z.literal('global').optional(),
-  /** `cloud` starts the run in the cloud; omitted runs on this computer. */
   runOn: z.enum(PIPELINE_RUN_LOCATIONS).optional(),
-  inputs: z.record(z.string(), z.string()).optional(),
+  inputs: pipelineInputsSchema.optional(),
   runMode: z.enum(PIPELINE_RUN_MODES).optional(),
   planPath: z.string().optional(),
   taskPath: z.string().optional(),
@@ -95,12 +85,6 @@ interface PipelineRunShape {
   watchers?: unknown[];
 }
 
-/**
- * A global run is a plain dispatch with no task inputs or watchers. A cloud
- * run is a plain dispatch too: with no project, or where the caller is, if
- * the web core admits it there (CAN-6354); it takes no local plan or task
- * file, and its completion watchers come later (CP-49).
- */
 function refineGlobalRun(action: PipelineRunShape, ctx: z.RefinementCtx): void {
   if (action.scope === 'global') {
     if (action.runMode !== undefined && action.runMode !== 'dispatch')
@@ -148,21 +132,12 @@ function refineGlobalRun(action: PipelineRunShape, ctx: z.RefinementCtx): void {
     });
 }
 
-/**
- * `pipeline.run` in a chat-scoped surface: the calling chat supplies the
- * project and task, so the payload never names them.
- */
 export const pipelineRunActionSchema = z
   .object(pipelineRunFields)
   .superRefine(refineGlobalRun);
 
 export type PipelineRunAction = z.output<typeof pipelineRunActionSchema>;
 
-/**
- * App Advisor's `pipeline.run`: it has no task of its own, so a targeted run
- * names `projectId` and `worktreeId`; a global run names neither. The host
- * resolves the pair as trusted context and dispatches the common action.
- */
 export const appAdvisorPipelineRunActionSchema = z
   .object({
     ...pipelineRunFields,
@@ -171,7 +146,6 @@ export const appAdvisorPipelineRunActionSchema = z
   })
   .superRefine((action, ctx) => {
     refineGlobalRun(action, ctx);
-    // App Advisor has always required the event's file for these run modes.
     if (action.runMode === 'plan_ready' && !action.planPath)
       ctx.addIssue({
         code: 'custom',
@@ -200,11 +174,6 @@ export type AppAdvisorPipelineRunAction = z.output<
   typeof appAdvisorPipelineRunActionSchema
 >;
 
-/**
- * `pipeline.history`: who made and changed one workflow and its schedules.
- * The payload names only the workflow; the host reads the log it keeps and
- * never takes an actor or event from the request.
- */
 export const pipelineHistoryActionSchema = z.object({
   type: z.literal('pipeline.history'),
   pipelineId: z.string().min(1),
@@ -214,7 +183,7 @@ export type PipelineHistoryAction = z.output<
   typeof pipelineHistoryActionSchema
 >;
 
-export const pipelinesActionSchema = z.union([
+export const pipelinesActionSchema = z.discriminatedUnion('type', [
   pipelineRunActionSchema,
   pipelineHistoryActionSchema,
 ]);

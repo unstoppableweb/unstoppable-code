@@ -96,9 +96,6 @@ export default async function LoginPage({
 
     if (memberAccount?.status === 'INACTIVE') {
       return (
-        // Keyed on the state the server picked, so a finished sign-out
-        // remounts it as the signed-out landing instead of keeping the
-        // inactive view's local state.
         <SsoLoginContent
           key="inactive"
           callbackURL={callbackURL}
@@ -135,19 +132,6 @@ export default async function LoginPage({
     }
   }
 
-  // "Already signed in, go home" for callback-less `/login`. This used to be a
-  // cookie-presence check in `proxy.ts`, which could not tell WHOSE session the
-  // cookie was — and since REG-2784 that matters: a browser guest holds a real
-  // session cookie, and the sign-in form is the guest's ONLY path to a real
-  // account. Bouncing them off it strands the guest session permanently, so the
-  // decision moved to where the session can actually be read. Behavior for
-  // every non-anonymous user is unchanged, including the stale-cookie case:
-  // `readViewerSession` returns null for an invalid session or a service
-  // account, and those fall through to the form rather than looping.
-  // An unconfirmed sign-out landing doesn't go back in: its session can still
-  // read as signed in while the tab that signed out finishes the sign-out
-  // here. Any other tab drops the marker and comes back through this check
-  // (CAN-6370).
   if (
     resolvedSearchParams[CALLBACK_URL_PARAM] === undefined &&
     !unconfirmedSignOut
@@ -165,11 +149,7 @@ export default async function LoginPage({
         keys: await isCloudProviderKeysEnabledForAnonymous(),
         gateway: await isCloudAiGatewayEnabledForAnonymous(),
       }}
-      // This total, secret-free value is the only generic-OAuth configuration
-      // that crosses the RSC boundary.
       signInUiConfig={signInUiConfig}
-      // Provider ids and the sign-up policy only, never their settings
-      // (CAN-7959).
       socialProviders={browserSocialProviders()}
       signUpClosed={isSignUpClosed()}
     />

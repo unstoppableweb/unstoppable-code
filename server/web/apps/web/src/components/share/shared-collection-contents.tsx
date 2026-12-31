@@ -13,13 +13,6 @@ import {
 import { Heading } from '@canopy/ui-shared/primitives/Heading';
 import { Surface } from '@canopy/ui-shared/primitives/Surface';
 
-/**
- * What a shared collection contains, for the public lander and the signed-in
- * Marketplace detail: its skills and plugins as named references, and what
- * the recipient has to set up. A collection's MCP servers travel only as
- * named requirements, so nothing here ever shows a server's configuration.
- */
-
 interface CollectionRow {
   kind: 'skill' | 'plugin';
   key: string;
@@ -118,10 +111,6 @@ function CollectionGroup({
 
 export interface SharedCollectionContentsProps {
   collection: Pick<SharedCollectionDocument, 'items'>;
-  /**
-   * What the recipient sets up, from the share's dependency package. A
-   * collection's MCP servers are listed here by name and nowhere else.
-   */
   requirements?: readonly PipelinePackageEnvironmentRequirement[];
 }
 

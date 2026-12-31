@@ -1,17 +1,3 @@
-// Server-relayed uploads and downloads for the `local` and `s3` backends
-// (CAN-7960), behind `PUT|GET /api/v1/storage/transfers?token=…`.
-//
-// The route has no session and no rate limit, and it is excluded from the
-// proxy (`src/proxy.ts` matcher) so large bodies are not truncated, so it has
-// no trusted client IP either: the signed token is its gate. It is not the
-// only limit on which key is reached: a verified token whose key no issuer
-// produces (`transfer-key-policy.ts`, CAN-8151) is refused like a forged one,
-// before any body byte is read or any store is opened. Tokens are
-// minted only by the authenticated services, which keep their quotas and size
-// limits; each fixes one key and one exact length, so a repeated PUT replaces
-// the same object and cannot grow storage. Never log or record the request
-// URL here: its query string is a bearer credential.
-
 import type { EnvSource } from '@/lib/config/env';
 import {
   pipeRequestBodyToSink,
@@ -29,7 +15,6 @@ import {
   type UploadTransfer,
 } from './transfer-token';
 
-/** Large artifacts on slow links: the idle deadline still applies per chunk. */
 const TRANSFER_TOTAL_TIMEOUT_MS = 60 * 60_000;
 
 const NO_STORE_HEADERS = {
@@ -42,7 +27,6 @@ function empty(status: number): Response {
   return new Response(null, { status, headers: NO_STORE_HEADERS });
 }
 
-/** Forged, malformed, expired, mismatched, unserved key or GCS: always a bare 404. */
 function notFound(): Response {
   return empty(404);
 }
@@ -64,11 +48,8 @@ function transferFor(
   const token = new URL(request.url).searchParams.get('token');
   if (token === null || token === '') return null;
   const payload = verifyTransferToken(token, env);
-  // An upload token cannot download and a download token cannot upload.
   if (payload === null || payload.op !== op) return null;
   if (!isValidObjectKey(payload.key)) return null;
-  // A key no issuer produces is refused like a forged token
-  // (transfer-key-policy.ts).
   if (!isRelayTransferKey(payload.store, payload.op, payload.key)) return null;
   return payload;
 }
@@ -79,7 +60,6 @@ function mediaType(value: string | null): string | null {
   return base === '' ? null : base;
 }
 
-/** Whether the PUT carries exactly what the token signed; no body is read. */
 function matchesSignedRequest(
   request: Request,
   transfer: UploadTransfer,
@@ -99,13 +79,6 @@ function matchesSignedRequest(
   );
 }
 
-/**
- * Stores the body under the token's key. The token is verified before any
- * body byte is read; stored metadata comes from the token, never from the
- * request. A failed or aborted PUT discards its partial write and leaves any
- * object already stored under the key untouched. Success is 200 with an empty
- * body, as GCS answers.
- */
 export async function handleStorageTransferPut(
   request: Request,
   env: EnvSource = process.env,
@@ -131,7 +104,6 @@ export async function handleStorageTransferPut(
   return empty(200);
 }
 
-/** Streams the token's object as an attachment. */
 export async function handleStorageTransferGet(
   request: Request,
   env: EnvSource = process.env,

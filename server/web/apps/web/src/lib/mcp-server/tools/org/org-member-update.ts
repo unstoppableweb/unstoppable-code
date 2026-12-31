@@ -109,9 +109,6 @@ async function authorizedOrganization(
     return resolved;
   }
 
-  // The MCP contract applies the common organization ADMIN/Teams floor before
-  // the memory-specific rollout gate, even though the browser route lets the
-  // service check the memory flag first.
   let memoryEnabled: boolean;
   try {
     memoryEnabled = await isOrganizationMemoryEnabled(
@@ -171,7 +168,6 @@ async function prepareMemberUpdate(
   }
 }
 
-/** Changes another member's organization-scoped profile or memory state. */
 export const orgMemberUpdate = defineTool({
   name: 'org_member_update',
   server: 'account',
@@ -228,7 +224,6 @@ export const orgMemberUpdate = defineTool({
       if (!organization.ok) return null;
 
       if (input.change.kind === 'profile') {
-        // The effective profile falls back to global values, so only the stored override columns prove a clear.
         const stored = await prisma.organizationUser.findFirst({
           where: {
             organizationId: organization.organization.id,

@@ -18,10 +18,6 @@ import {
 } from '@canopy/protocol/automations';
 import type { PinnedShareablePluginRef } from '@canopy/protocol/plugins';
 
-/**
- * CAN-10044 rule A1: only the REST publication routes keep a publisher's
- * plugin pins; other callers (the library tools) store refs unpinned.
- */
 export type AutomationPublicationOptions = {
   readonly keepPluginPins?: boolean;
 };
@@ -116,7 +112,6 @@ export class AutomationServiceError extends Error {
   }
 }
 
-/** Refuses storing a chat document the guard retires (CAN-6455). */
 async function assertNotRetiredChatForm(
   automation: SharedAutomationDocument,
 ): Promise<void> {
@@ -231,11 +226,6 @@ function parseSavedFrom(
   return { remoteId: value.remoteId, contentHash: value.contentHash };
 }
 
-/**
- * Share-event audience for a scoped automation. Private automations return
- * null — they are not shares in the funnel sense, and `ShareEventAudience`
- * has no PRIVATE value by design.
- */
 function shareAudience(
   owner: Pick<SharedResourceOwnerRecord, 'ownerType'>,
 ): 'TEAM' | 'ORGANIZATION' | null {
@@ -249,11 +239,6 @@ function shareAudience(
   }
 }
 
-/**
- * `automationId` is undefined exactly when the row no longer exists (the
- * post-delete REVOKED event): inserting a dangling FK would fail and the
- * fire-and-forget analytics call would swallow the event entirely.
- */
 function recordAutomationShareEvent(
   eventType: 'PUBLISHED' | 'REVOKED' | 'VIEWED',
   audience: 'TEAM' | 'ORGANIZATION' | 'PUBLIC',
@@ -272,10 +257,6 @@ function recordAutomationShareEvent(
   });
 }
 
-/**
- * Tell installers an automation they installed has new content. Runs after the
- * owner's write commits. Scheduling must never fail that save.
- */
 function scheduleAutomationUpdateNotification(
   automationId: number,
   contentHash: string,
@@ -290,9 +271,7 @@ function scheduleAutomationUpdateNotification(
       actorUserId,
       trigger,
     });
-  } catch {
-    // The notify service already swallows its own failures.
-  }
+  } catch {}
 }
 
 function isUniqueConstraintError(error: unknown): boolean {
@@ -381,13 +360,6 @@ function parseUpdateRequestBody(bodyText: string): ParsedUpdateRequest {
   };
 }
 
-/**
- * CAN-10044 rules B1/B2: the workflow plugin pins a publication stores
- * beside its document. Only the REST publication routes keep them (the
- * library tools publish unpinned); they come in the body's
- * `pipelinePluginPins`, outside the document, so an older server ignores
- * them. Pins on a document that isn't a workflow are refused.
- */
 function pipelinePluginPinsForWrite(
   value: unknown,
   automation: SharedAutomationDocument,
@@ -560,10 +532,6 @@ function requireMutableAutomation(
   return automation;
 }
 
-/**
- * Organization owners/admins may revoke public links for automations owned
- * by their organization or its teams, regardless of creator membership.
- */
 async function canOrganizationAdminRevokeAutomationShare(
   user: CurrentCanopyApiUser,
   automation: AutomationRecord,
@@ -628,9 +596,6 @@ export async function publishAutomationPublicShare(
             'Workflow has changed since it was loaded',
           );
         }
-        // Files travel only to Org and Team audiences; the desktop analysis
-        // keeps them out of Public shares, and this keeps an already
-        // committed package that carries them off a public link.
         if (manifestHasFileAssets(automation.packageLink?.package.manifest)) {
           throw new AutomationServiceError(
             409,
@@ -775,8 +740,6 @@ export async function getPublicAutomationDetail(
       select,
     }),
   ]);
-  // UUIDs are unique within each table, not across the item and snapshot tables.
-  // Refuse ambiguity instead of allowing an ID to select another item's content.
   if (
     legacy &&
     canonical &&
@@ -787,7 +750,6 @@ export async function getPublicAutomationDetail(
   if (!share) return null;
   let parsed: ParsedSharedAutomation;
   try {
-    // CAN-10044 rules A1/A4: pins are parsed for a pin-reading reader only.
     parsed = parseSharedAutomation(share.pinnedAutomation, {
       keepPluginPins: readerVersion >= SHARED_AUTOMATION_READER_VERSION,
     });
@@ -817,11 +779,6 @@ export async function getPublicAutomationDetail(
   return { itemId: share.automation.externalId, snapshot };
 }
 
-/**
- * The breadth check for a TEAM container against an ORGANIZATION item needs
- * the owning team's organization id; `SharedResourceOwnerData` does not carry
- * it, so enrich the record the same way the collections service does.
- */
 async function enrichOwnerForVisibility(
   ownerData: SharedResourceOwnerData,
 ): Promise<SharedResourceOwnerRecord> {
@@ -841,14 +798,6 @@ async function enrichOwnerForVisibility(
   };
 }
 
-/**
- * Resolve the shared pipeline referenced by a `worktree_pipeline` document to
- * its internal id, enforcing that everyone who can see the automation can
- * also see the pipeline (the collection-containment rule). Bundled pipeline
- * refs resolve to `null` — they ship with every install — and so do
- * `packaged` refs, whose YAML travels in the automation's own capability
- * package rather than in a remote pipeline row.
- */
 async function resolveReferencedPipelineId(
   user: CurrentCanopyApiUser,
   parsed: ParsedSharedAutomation,
@@ -888,7 +837,6 @@ async function resolveReferencedPipelineId(
   return pipeline.id;
 }
 
-/** Every `packaged` pipeline ref a document carries, action and dependencies. */
 function packagedPipelineRefs(
   automation: SharedAutomationDocument,
 ): Array<Extract<SharedAutomationPipelineRef, { source: 'packaged' }>> {
@@ -902,7 +850,6 @@ function packagedPipelineRefs(
   return refs.flatMap((ref) => (ref.source === 'packaged' ? [ref] : []));
 }
 
-/** `pipelineKey` → `pipelineContentHash` of a manifest's packaged pipelines. */
 function manifestAutomationPipelineHashes(
   manifest: unknown,
 ): Map<string, string> {
@@ -924,7 +871,6 @@ function manifestAutomationPipelineHashes(
   return hashes;
 }
 
-/** Whether a stored capability package manifest carries `file_asset` resources. */
 function manifestHasFileAssets(manifest: unknown): boolean {
   if (!isRecord(manifest) || !Array.isArray(manifest.resources)) return false;
   const resources: unknown[] = manifest.resources;
@@ -933,13 +879,6 @@ function manifestHasFileAssets(manifest: unknown): boolean {
   );
 }
 
-/**
- * Every `packaged` ref in a v5 document must name an `automation_pipeline`
- * resource with the same key and content hash in the capability package the
- * document is bound to. Runs inside the write transaction after the package
- * attachment, which already proved that package is the committed upload the
- * document names, so the package row is read by the document's digest.
- */
 async function assertPackagedPipelineRefsMatchPackage(
   tx: Prisma.TransactionClient,
   automation: SharedAutomationDocument,
@@ -978,12 +917,6 @@ async function assertPackagedPipelineRefsMatchPackage(
   }
 }
 
-/**
- * Resolve optional fork lineage. Lineage is dropped rather than rejected when
- * the source is missing or unreadable: revoking a source share must never
- * block a recipient from re-sharing their own copy, and failing loudly would
- * disclose whether an id exists.
- */
 async function resolveSavedFrom(
   user: CurrentCanopyApiUser,
   savedFrom: ParsedCreateRequest['savedFrom'],
@@ -1022,9 +955,6 @@ export async function listSharedAutomations(
   }
   const cursorParam = searchParams.get('cursor');
   const cursor = cursorParam ? decodeCursor(cursorParam) : null;
-  // Shared lists hide private-only rows (USER-owned with no public link):
-  // `private` is a storage value, not an audience. Admin inventory still
-  // sees every row, including those left behind by Remove public link.
   const whereClauses: object[] =
     accessMode === 'admin'
       ? []
@@ -1036,7 +966,6 @@ export async function listSharedAutomations(
             ],
           },
         ];
-  // Scope is an additional predicate, never a replacement for visibility.
   const shareScope = searchParams.get('shareScope');
   if (shareScope === 'private') {
     whereClauses.push({ ownerType: 'USER', ownerUserId: user.id });
@@ -1300,8 +1229,6 @@ export async function createSharedAutomation(
     if (!isUniqueConstraintError(error)) {
       throw error;
     }
-    // A concurrent identical share (or a concurrent fork with the same
-    // saved-copy identity) won the race. Return the winner instead of a 500.
     const winner = await prisma.automation.findFirst({
       where:
         savedFrom.savedFromAutomationId != null
@@ -1356,7 +1283,6 @@ export async function getSharedAutomation(
   if (!automation || !canReadSharedResource(user, automation, accessMode)) {
     throw new AutomationServiceError(404, 'Workflow not found');
   }
-  // A non-creator opening the detail is the "preview" funnel stage.
   const audience = shareAudience(automation);
   if (audience && automation.createdByUserId !== user.id) {
     recordAutomationShareEvent(
@@ -1397,8 +1323,6 @@ export async function updateSharedAutomation(
       'Workflow has changed since it was loaded',
     );
   }
-  // A write that reuses the stored owner fails closed on a team- or org-owned
-  // row whose backing org is missing, with the uniform not-found error.
   if (
     options.expectedOwner !== undefined ||
     updateRequest.shareScope === undefined
@@ -1453,8 +1377,6 @@ export async function updateSharedAutomation(
     return toSharedAutomationDetail(automation, user, accessMode);
   }
 
-  // Re-validate the pipeline reference against the owner the automation will
-  // have after this update (scope may be broadening).
   const ownerRecord = await enrichOwnerForVisibility(
     ownerData ?? {
       ownerType: automation.ownerType,
@@ -1483,9 +1405,6 @@ export async function updateSharedAutomation(
       options.expectNoPackage,
     );
 
-    // Conditional write: the row must still carry the content hash this
-    // request was validated against, so a concurrent update committed between
-    // load and write surfaces as 409 instead of being silently overwritten.
     const written = await tx.automation.updateMany({
       where: { id: automation.id, contentHash: automation.contentHash },
       data: {
@@ -1495,8 +1414,6 @@ export async function updateSharedAutomation(
               description: parsed.automation.description,
               rawAutomation:
                 parsed.automation as unknown as Prisma.InputJsonValue,
-              // Pins belong to the content they were reviewed with: a
-              // content change replaces them (none from an older client).
               pipelinePluginPins: pipelinePluginPins
                 ? requirePrismaInputJsonValue(
                     storedPipelinePluginPinsValue(
@@ -1588,10 +1505,6 @@ export async function updateSharedAutomation(
     );
   }
   if (ownerData !== undefined) {
-    // Owner transitions are share/unshare moments. Compare the full owner
-    // identity, not just the audience enum: a transfer from one team (or
-    // org) to another keeps the audience equal but still revokes access for
-    // the old audience and publishes to the new one.
     const previousAudience = shareAudience(automation);
     const nextAudience = shareAudience(ownerData);
     const ownerChanged =
@@ -1619,7 +1532,6 @@ export async function updateSharedAutomation(
       );
     }
   }
-  // A revision row is written exactly when the content changed.
   if (contentChanged && shareAudience(ownerData ?? automation)) {
     scheduleAutomationUpdateNotification(
       automation.id,
@@ -1714,7 +1626,6 @@ export function serializeAutomationError(error: unknown): Response | null {
   return null;
 }
 
-/** Snapshot API keeps the public-share row ID and package negotiation unchanged. */
 export async function getPublicAutomationShare(
   externalId: string,
   readerVersion = 1,

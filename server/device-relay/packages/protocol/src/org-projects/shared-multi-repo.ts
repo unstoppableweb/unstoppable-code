@@ -52,7 +52,6 @@ export interface CreateSharedMultiRepoParams extends PrepareSharedMultiRepoParam
   request: CreateSharedMultiRepoOrgProjectRequest;
 }
 
-/** A retry uses the host's immutable journal, never a reconstructed preview. */
 export type SharedMultiRepoCreateCommand =
   | CreateSharedMultiRepoParams
   | { creationKey: string };

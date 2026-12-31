@@ -13,13 +13,6 @@ import { useSettingsClient } from '@canopy/ui-app/settings/host';
 import { Button } from '@canopy/ui-shared/components';
 import { useGuestGate } from '@/components/guest-gate';
 
-/**
- * The person's Personal AI gateway as a provider row on the web's inline
- * choosers (CAN-7502): the first-visit card, the first-run chooser under the
- * New Task composer, and the held-send and out-of-credits lists.
- */
-
-/** The stored gateway's fields a summary reads. */
 interface GatewayConfigFacts {
   readonly enabled: boolean;
   readonly baseUrl: string | null;
@@ -28,7 +21,6 @@ interface GatewayConfigFacts {
   readonly models: readonly unknown[];
 }
 
-/** The configured gateway, or `null` while it can't run a chat yet. */
 export function gatewaySummaryOf(
   organizationId: string,
   config: GatewayConfigFacts | null,
@@ -49,10 +41,6 @@ export function gatewaySummaryOf(
   };
 }
 
-/**
- * The gateway's `set-up` row: Set up before it is configured, ready after.
- * A set-up list has no model to fit, so a configured gateway is ready.
- */
 export function gatewaySetUpSourceFacts(
   summary: AiGatewaySummary | null,
 ): AnyProviderSourceFacts {
@@ -65,7 +53,6 @@ export function gatewaySetUpSourceFacts(
   };
 }
 
-/** A set-up list's gateway action: Set up, or Change once configured. */
 export function GatewaySetUpAction({
   row,
   recommended,
@@ -99,28 +86,16 @@ export interface PersonalGatewaySetup {
   readonly summary: AiGatewaySummary | null;
 }
 
-/**
- * How long a list waits for the gateway read before it shows its other rows.
- * An answer after that still adds the gateway row.
- */
 const GATEWAY_READ_WAIT_MS = 1500;
 
 interface CachedSetup {
   readonly setup: PersonalGatewaySetup | null;
-  /** Bumped by each save, so a read that began earlier can't replace it. */
   readonly generation: number;
 }
 
-/**
- * The last answer per signed-in account, so a list that remounts, as the
- * New Task view's does between its layouts, shows at once while it reads
- * again. Keyed by the account, never by the settings client: the web's
- * client is one module singleton that outlives a sign-out.
- */
 const lastSetups = new Map<string, CachedSetup>();
 
 interface GatewaySetupState {
-  /** The account this state belongs to. */
   readonly accountKey: string | undefined;
   readonly setup: PersonalGatewaySetup | null;
   readonly settled: boolean;
@@ -136,14 +111,6 @@ function initialState(accountKey: string | undefined): GatewaySetupState {
   };
 }
 
-/**
- * The Personal AI gateway's settings when its flag is on, read while
- * `active`: `null` while reading, and when the flag is off or the read
- * fails, so the gateway is then not offered. `settled` turns true when the
- * read answers or after a bounded wait, whichever is first. `saved` records
- * a save from the setup dialog, so the row names the gateway without
- * another read; before the read has answered there is no row to name.
- */
 export function usePersonalGatewaySetup(active: boolean): {
   readonly setup: PersonalGatewaySetup | null;
   readonly settled: boolean;
@@ -152,7 +119,6 @@ export function usePersonalGatewaySetup(active: boolean): {
   const settingsClient = useSettingsClient();
   const { accountKey } = useGuestGate();
   const [stored, setState] = useState(() => initialState(accountKey));
-  // Another account starts from its own answer, never this one's.
   let state = stored;
   if (stored.accountKey !== accountKey) {
     state = initialState(accountKey);
@@ -175,12 +141,9 @@ export function usePersonalGatewaySetup(active: boolean): {
       GATEWAY_READ_WAIT_MS,
     );
     const answer = (next: PersonalGatewaySetup | null): void => {
-      // A save since this read began already recorded something newer, in
-      // the cache and on screen: this answer predates it.
       const stale =
         accountKey !== undefined &&
         (lastSetups.get(accountKey)?.generation ?? 0) !== generation;
-      // A late answer still reaches the next mount.
       if (!stale && accountKey !== undefined)
         lastSetups.set(accountKey, { setup: next, generation });
       if (cancelled) return;
@@ -207,7 +170,6 @@ export function usePersonalGatewaySetup(active: boolean): {
             ),
           });
         },
-        // Flag off, or no Personal organization: no gateway row.
         () => answer(null),
       );
     return (): void => {

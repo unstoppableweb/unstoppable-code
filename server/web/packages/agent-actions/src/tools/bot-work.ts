@@ -7,13 +7,6 @@ import {
 } from '@canopy/protocol/canopy-core';
 import type { AgentJsonSchema } from './definition';
 
-/*
- * TrackWork, ListWork and Suggest: a Bot's tools for its own work record.
- * Defined once here; desktop's injected tools take their schemas and
- * descriptions unchanged. The host supplies the Bot, the chat and who made
- * the change from trusted session context, never from these inputs.
- */
-
 const nullableText = (max: number): z.ZodNullable<z.ZodString> =>
   z.string().min(1).max(max).nullable();
 
@@ -83,6 +76,14 @@ const ITEM_ID_SCHEMA: AgentJsonSchema = {
   type: 'string',
   pattern: '^work_[0-9a-hjkmnp-tv-z]{26}$',
   description: 'A work item ID, as returned by TrackWork or ListWork.',
+};
+
+export const botWorkQuestionProperties = {
+  workItemId: {
+    ...ITEM_ID_SCHEMA,
+    description:
+      'For a question blocking tracked work, the itemId of the needs_you item. Ask one question per call.',
+  },
 };
 
 const CHAT_ADDRESS_SCHEMA: AgentJsonSchema = {

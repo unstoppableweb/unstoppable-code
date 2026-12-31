@@ -27,15 +27,8 @@ import {
   type RemoteReadMetadata,
 } from './projection';
 
-/**
- * Shared target, RPC and paging helpers for the phase 18 remote reads. Every
- * check runs on each call, including cursor continuations, so a policy or
- * pairing change since the first page hides the resource.
- */
-
 type Failure = { ok: false; error: ToolError };
 
-/** Read metadata for the phase 18 reads: state reads or a direct desktop reply. */
 export type ExtendedReadMetadata =
   | RemoteReadMetadata
   | {
@@ -63,7 +56,6 @@ export function worktreeParentNamespace(localWorkspaceId: string): string {
   return JSON.stringify(['workspace', localWorkspaceId]);
 }
 
-/** Opens the call's direct session; a direct remote outside a call has none. */
 export function openDirectSession(
   remote: ResolvedRemote,
 ): Promise<DirectSessionOpenResult> {
@@ -79,11 +71,6 @@ export function openDirectSession(
     : session.open();
 }
 
-/**
- * The agent read service for a remote: live reads over the call's direct
- * session. `chargeRefreshes` charges explicit `noCache` refreshes to the
- * live-read limit.
- */
 export function remoteAgentReads(
   remote: ResolvedRemote,
   options: { chargeRefreshes?: boolean } = {},
@@ -91,10 +78,6 @@ export function remoteAgentReads(
   return createDirectAgentReads(() => openDirectSession(remote), options);
 }
 
-/**
- * File, diff and plan reads for a remote. They open the call's session, so a
- * refused or offline computer fails here with its typed error.
- */
 export async function remoteHostReads(
   remote: ResolvedRemote,
 ): Promise<{ ok: true; reads: RemoteHostReads } | Failure> {
@@ -103,11 +86,6 @@ export async function remoteHostReads(
   return { ok: true, reads: createDirectHostReads(opened.session) };
 }
 
-/**
- * Applies project selection and the owner organization's read policy to a
- * cached project row. An uncached, unselected or policy-hidden project is the
- * uniform not-found; no live refresh is attempted.
- */
 export async function authorizeRemoteProject(
   context: ServerAuthorizedToolContext,
   remote: ResolvedRemote,
@@ -149,15 +127,6 @@ export async function authorizeRemoteProject(
   };
 }
 
-/**
- * Authorizes many cached projects with one project listing, the same source a
- * listing tool's first page read. A read failure is returned; a hidden,
- * unselected or missing project is absent from `scopes`. The listing lacks a
- * project only when it has gone or changed since, so each missing ID gets one
- * single-project read. With `requireAll`, the first absent ID stops the check
- * and the partial map is returned: the caller needs every ID, so further
- * reads cannot change its answer.
- */
 export async function authorizeRemoteProjects(
   context: ServerAuthorizedToolContext,
   remote: ResolvedRemote,
@@ -195,7 +164,6 @@ export async function authorizeRemoteProjects(
       sessionId: remote.sessionId,
       localWorkspaceId,
     });
-    // A workspace the computer no longer has is a visibility answer.
     if (!read.ok && read.error.code !== 'not_found') return read;
     const project = read.ok ? read.value.project : null;
     if (project === null || project.localWorkspaceId !== localWorkspaceId) {
@@ -243,7 +211,6 @@ type RemoteReadTargetInput = {
 };
 type RemoteReadTargetResult = { ok: true; target: RemoteReadTarget } | Failure;
 
-/** Resolves a project and optional worktree on an authorized host. */
 export async function resolveRemoteReadTarget(
   context: ServerAuthorizedToolContext,
   input: RemoteReadTargetInput,
@@ -298,11 +265,6 @@ function remoteInactive(lastSeenAt: Date | null): Failure {
   };
 }
 
-/**
- * Desktop reads are refused, never queued, unless the computer was online
- * when the call resolved it. Its liveness after that is its session: opening
- * it fails offline.
- */
 export async function requireActiveRemote(
   remote: ResolvedRemote,
 ): Promise<Failure | null> {
@@ -311,7 +273,6 @@ export async function requireActiveRemote(
     : remoteInactive(remote.lastSeenAt);
 }
 
-/** Maps a host read failure's status without echoing its text. */
 export async function remoteControlReadFailure(
   remote: ResolvedRemote,
   status: number,
@@ -320,11 +281,6 @@ export async function remoteControlReadFailure(
   return { ok: false, error: directReadError(status) };
 }
 
-/**
- * Metadata for a correlated, on-demand desktop command reply. `repliedAt` is
- * taken after the read service accepted the matching completion, so it is at
- * or after the command's send time; `observedAt` is the payload's own time.
- */
 export function desktopRpcMetadata(
   observedAt: string | null,
   repliedAt: Date,
@@ -367,7 +323,6 @@ export type SnapshotPage<T> = {
   items: T[];
   nextCursor: string | null;
   metadata: ExtendedReadMetadata;
-  /** The source list was longer than the frozen snapshot can hold. */
   cut: boolean;
 };
 
@@ -376,7 +331,6 @@ export type SnapshotPageWithMetadata<T, Metadata> = {
   items: T[];
   nextCursor: string | null;
   metadata: Metadata;
-  /** The source list was longer than the frozen snapshot can hold. */
   cut: boolean;
 };
 
@@ -390,11 +344,6 @@ function invalidCursor(): Failure {
   };
 }
 
-/**
- * Every selector and filter that shaped a snapshot. A cursor only continues
- * a call with the same binding; the connection's organization and project
- * policy are added here, so a policy change also invalidates it.
- */
 export type SnapshotBinding = {
   remoteId: string;
   projectId: string | null;
@@ -403,13 +352,6 @@ export type SnapshotBinding = {
   filters: Readonly<Record<string, string | null>>;
 };
 
-/**
- * Freezes one authorized, already projected snapshot and pages it. A
- * continuation never contacts the desktop again and consumes no live-read
- * admission: it returns the next slice with the original metadata. Callers
- * must re-resolve and re-authorize their target on every call, including a
- * continuation, before paging.
- */
 export async function pageFrozenSnapshotWithMetadata<T, Metadata>(
   context: ServerAuthorizedToolContext,
   input: {
@@ -419,11 +361,6 @@ export async function pageFrozenSnapshotWithMetadata<T, Metadata>(
     limit?: number;
     itemSchema: z.ZodType<T>;
     metadataSchema: z.ZodType<Metadata>;
-    /**
-     * Optionally fit the emitted prefix to its complete response envelope.
-     * Return null when even the first pending row cannot fit. The cursor is
-     * advanced by the returned prefix length, not by the requested page size.
-     */
     fitPage?: (
       page: readonly T[],
       metadata: Metadata,
@@ -514,7 +451,6 @@ export async function pageFrozenSnapshotWithMetadata<T, Metadata>(
   return { ok: true, items: emitted, nextCursor, metadata, cut };
 }
 
-/** Backward-compatible paging for the existing remote-read metadata union. */
 export async function pageFrozenSnapshot<T>(
   context: ServerAuthorizedToolContext,
   input: {

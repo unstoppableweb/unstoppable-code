@@ -21,7 +21,6 @@ import { authorizedCloudWriteScopes } from '@/lib/memory-sync/cloud-write-admiss
 import { webAgentCoreSession } from './agent-core-session';
 import type { WebAgentActionHost } from './host-context';
 
-/** Discovery has the same policy as calls; errors withhold every memory tool. */
 export async function webMemoryReadsAvailable(
   host: WebAgentActionHost,
 ): Promise<boolean> {
@@ -66,10 +65,6 @@ async function guarded<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
-/**
- * The web core never serves a Bot's memory (BOTS-25), so a `bot` result is
- * refused here instead of reaching a cloud chat's agent.
- */
 function agentMemory(memory: MemoryScopeKind): 'user' | 'workspace' {
   if (memory === 'bot')
     throw new AgentPortError(
@@ -79,7 +74,6 @@ function agentMemory(memory: MemoryScopeKind): 'user' | 'workspace' {
   return memory;
 }
 
-/** Observe the attempt around dispatch, including availability refusals. */
 function memoryCall<T>(
   host: WebAgentActionHost,
   operation: CloudMemoryOperation,
@@ -98,10 +92,8 @@ function memoryCall<T>(
   });
 }
 
-/** Both engine paths use this port through the existing session MCP surface. */
 export function createWebMemoryPort(): AgentMemoryPort<WebAgentActionHost> {
   return {
-    // The web core authorizes before its durable receipt, on every retry.
     saveManagesIdempotency: true,
     save: (input, call) =>
       memoryCall(
@@ -163,12 +155,10 @@ export function createWebMemoryPort(): AgentMemoryPort<WebAgentActionHost> {
             { scope: call.host.scope, query },
             Q['core.memory.search'].result,
           );
-          return result.hits.map(
-            (hit): AgentMemorySearchHit => ({
-              ...hit,
-              memory: agentMemory(hit.memory),
-            }),
-          );
+          return result.hits.map((hit): AgentMemorySearchHit => ({
+            ...hit,
+            memory: agentMemory(hit.memory),
+          }));
         },
       ),
     read: async (input, call) =>

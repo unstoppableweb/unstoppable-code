@@ -19,20 +19,12 @@ const SHARED_PATHS: Readonly<Partial<Record<SharedLinkKind, string>>> = {
   plugin: SHARED_PLUGINS_PATH,
 };
 
-/** Whether the browser session can delete this kind's account share. */
 export function remoteControlSharedUnshareAvailable(
   kind: SharedLinkKind,
 ): boolean {
   return Object.hasOwn(SHARED_PATHS, kind);
 }
 
-/**
- * `DELETE /api/account/{kind}s/shared/[id]` with the browser session. The
- * id is the account share's canonical identifier: the member detail `id`
- * for skills, collections and agents, and the plugin's `externalId`.
- * Resolves only on the empty 204; any other answer rejects with the refusal
- * the confirmation dialog explains. The service reauthorizes every request.
- */
 export async function deleteRemoteControlSharedResource(
   kind: SharedLinkKind,
   shareId: string,

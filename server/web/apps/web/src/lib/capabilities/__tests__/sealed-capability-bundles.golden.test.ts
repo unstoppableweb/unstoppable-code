@@ -108,11 +108,10 @@ beforeEach(() => {
   db.$transaction.mockImplementation((fn: (tx: typeof db) => unknown) =>
     fn(db),
   );
-  db.$queryRaw.mockImplementation(
-    async (sql: { strings: readonly string[] }) =>
-      sql.strings.join('').includes('FROM memory_sync_scopes')
-        ? [{ externalId: '33333333-3333-4333-8333-333333333333' }]
-        : [],
+  db.$queryRaw.mockImplementation(async (sql: { strings: readonly string[] }) =>
+    sql.strings.join('').includes('FROM memory_sync_scopes')
+      ? [{ externalId: '33333333-3333-4333-8333-333333333333' }]
+      : [],
   );
   db.capabilityBlob.findMany.mockResolvedValue([]);
   db.cloudChat.findUnique.mockResolvedValue({
@@ -256,7 +255,6 @@ test('claim re-entry and concurrent capability edits preserve the first canonica
   const [, editedDigest] = await Promise.all([persist(), persist(edited)]);
   expect(snapshots.size).toBe(2);
   expect([...snapshots.values()][0]?.payloadEncrypted).toBe(firstEnvelope);
-  // The ambiguous request's receipt still names its original digest.
   expect(serializeCanonicalCapabilityBundle(await loaded(digest))).toBe(
     canonical,
   );
@@ -301,7 +299,6 @@ test('tampering, owner/chat substitution, digest substitution and missing keys f
   const snapshot = [...snapshots.values()][0];
   if (snapshot === undefined) throw new Error('No ciphertext');
   const valid = snapshot.payloadEncrypted;
-  // A ciphertext moved into a matching forged row still fails its AAD.
   for (const who of [
     { ...identity, ownerUserId: 2 },
     { ...identity, chatExternalId: 'other-chat' },

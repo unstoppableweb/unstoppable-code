@@ -1,12 +1,6 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
-/**
- * Where Docker Compose mounts `secrets:`. Each file is named after the
- * setting it holds, for example `/run/secrets/BETTER_AUTH_SECRET`. The
- * default Compose stack passes every setting through `.env` instead, so a
- * missing or empty directory is normal.
- */
 export const DEFAULT_SECRET_FILES_DIR = '/run/secrets';
 
 const SECRET_FILE_SETTINGS = [
@@ -51,28 +45,19 @@ const SECRET_FILE_SETTINGS = [
   'PIPELINE_RELAY_TOKEN_SECRET',
   'PIPELINE_RUNNER_SESSION_SECRET',
   'VOICE_TURN_SECRET',
+  'ARTIFACT_GATEWAY_TOKEN_SECRET',
+  'ARTIFACT_GATEWAY_ACCESS_SECRET',
   'CANOPY_STORAGE_S3_SECRET_ACCESS_KEY',
 ];
 
-/**
- * Secret file name to setting name. Every setting the configuration schema
- * marks `secretFile` is here, and nothing else; the schema tests check both
- * directions. A file is named exactly after its setting.
- */
 export const SECRET_FILE_ENV = new Map(
   SECRET_FILE_SETTINGS.map((name) => [name, name]),
 );
 
-/** Files written by most editors and secret stores end with one newline. */
 function stripTrailingNewline(value) {
   return value.replace(/\n$/, '');
 }
 
-/**
- * Copies each known secret file into `env`. A value already in `env` wins,
- * so a setting in `.env` is never replaced by a file. Unknown files,
- * subdirectories and empty files are skipped.
- */
 export function loadSecretFiles(
   env = process.env,
   secretFilesDir = DEFAULT_SECRET_FILES_DIR,
@@ -99,10 +84,6 @@ export function loadSecretFiles(
   }
 }
 
-/**
- * `DATABASE_URL`, or one assembled from the `DATABASE_*` parts when it is
- * unset. Undefined when neither is complete.
- */
 export function buildDatabaseUrl(env = process.env) {
   if (env.DATABASE_URL) {
     return env.DATABASE_URL;
@@ -125,13 +106,10 @@ export function buildDatabaseUrl(env = process.env) {
     query.set('sslmode', env.DATABASE_SSL_MODE);
   }
 
-  // Encoded exactly as the hosted entrypoint does. Assembled from parts so
-  // this file never holds a URL with credentials in it.
   const userInfo = [user, password].map(encodeURIComponent).join(':');
   return `postgresql://${[userInfo, host].join('@')}:${port}/${encodeURIComponent(name)}?${query.toString()}`;
 }
 
-/** Loads secret files, then sets `DATABASE_URL` when it can be assembled. */
 export function ensureDatabaseUrl(
   env = process.env,
   secretFilesDir = DEFAULT_SECRET_FILES_DIR,

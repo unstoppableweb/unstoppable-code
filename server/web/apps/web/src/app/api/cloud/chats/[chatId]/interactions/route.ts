@@ -12,11 +12,6 @@ interface RouteContext {
   params: Promise<{ chatId: string }>;
 }
 
-/**
- * The questions and tool approvals the chat's agent is waiting on
- * (CAN-4162). Anyone who can see the chat sees them. Whoever may send in the
- * chat may answer questions and decide approvals.
- */
 export const GET = cloudRoute(
   'chats/[chatId]/interactions',
   async (request: Request, context: RouteContext) => {

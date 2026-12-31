@@ -1,21 +1,11 @@
 import type { JsonSchemaValue } from '@canopy/protocol/tool-schemas';
 
-/**
- * Locates every JSON Schema a Responses request advertises for a tool, so the
- * proxy can project those schemas into a provider's dialect.
- */
-
 type JsonRecord = Record<string, unknown>;
 
 function isRecord(value: unknown): value is JsonRecord {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * Whether a value is plain JSON. Walks without recursion, so a value nested
- * any depth is checked without risking the call stack; converters bound depth
- * themselves.
- */
 export function isJsonSchemaValue(value: unknown): value is JsonSchemaValue {
   const seen = new Set<object>();
   const pending: unknown[] = [value];
@@ -45,7 +35,6 @@ interface SerializerFrame {
   close: string;
 }
 
-/** Serialize plain JSON data with an explicit stack instead of recursion. */
 function stringifyIteratively(value: unknown): string {
   const out: string[] = [];
   const stack: SerializerFrame[] = [];
@@ -93,12 +82,6 @@ function stringifyIteratively(value: unknown): string {
   return out.join('');
 }
 
-/**
- * `JSON.stringify` for plain JSON data, falling back to an iterative
- * serializer when the value is nested too deeply for the call stack. Request
- * and response bodies come from clients and models, so any depth must
- * serialize.
- */
 export function stringifyJson(value: unknown): string {
   try {
     return JSON.stringify(value);
@@ -108,40 +91,22 @@ export function stringifyJson(value: unknown): string {
   }
 }
 
-/**
- * Codex's `tool_search` tool is a client-executed tool with no `name`; the
- * gateway declares it to the provider as a function under this name.
- */
 export const TOOL_SEARCH_TOOL_NAME = 'tool_search';
 
-/**
- * Conversion work allowed for all the tool schemas in one request. The full
- * desktop Codex tool set spends about 8,900 units converting for Gemini and
- * 18,300 for strict schemas; each schema is also capped at
- * `MAX_TOOL_SCHEMA_WORK`. A schema converted after the budget runs out is
- * forwarded unchanged.
- */
 export const REQUEST_TOOL_SCHEMA_WORK = 500_000;
 
 export interface ResponsesToolSchema {
-  /** The `namespace` container the tool sits in, if any. */
   namespace: string | undefined;
   name: string;
   parameters: JsonSchemaValue;
-  /**
-   * The tool came from an input item (`tool_search_output`), which providers
-   * receive as a function response rather than a declared tool.
-   */
   deferred: boolean;
 }
 
-/** Return the replacement parameters schema for one tool. */
 export type ResponsesToolSchemaRewriter = (
   tool: ResponsesToolSchema,
 ) => JsonSchemaValue;
 
 export interface RewriteResponsesToolSchemasOptions {
-  /** Remove `custom` (freeform grammar) tools, which the provider rejects. */
   dropCustomTools?: boolean;
   onDroppedTool?: (name: string) => void;
 }
@@ -189,7 +154,6 @@ function rewriteToolList(
       continue;
     }
     if (tool.type === 'namespace' && typeof tool.name === 'string') {
-      // Namespaces do not nest; a nested one is left as it is.
       if (namespace === undefined && Array.isArray(tool.tools)) {
         tool.tools = rewriteToolList(
           tool.tools,
@@ -208,19 +172,11 @@ function rewriteToolList(
   return kept;
 }
 
-/** `input[]` item types whose `tools[]` carry tool definitions. */
 const TOOL_CARRYING_INPUT_TYPES: ReadonlySet<unknown> = new Set([
   'tool_search_output',
   'additional_tools',
 ]);
 
-/**
- * Replace, in place, the parameters schema of every function tool and of the
- * `tool_search` tool in a Responses request: top-level `tools[]` (including
- * `namespace` containers) and the `tools[]` of `tool_search_output` and
- * `additional_tools` input items. Other tool types are left untouched unless
- * `dropCustomTools` removes `custom` tools.
- */
 export function rewriteResponsesToolSchemas(
   payload: JsonRecord,
   rewrite: ResponsesToolSchemaRewriter,

@@ -17,32 +17,22 @@ import {
   type HostedSessionLease,
 } from './session-leases';
 
-/** A pooled session idles at most this long before it closes. */
 export const HOSTED_POOL_IDLE_MS = 60_000;
-/** Calls waiting in this pod for a slot, per account. */
 export const HOSTED_POOL_QUEUE_LIMIT = 8;
 export const HOSTED_POOL_QUEUE_WAIT_MS = 15_000;
-/** No new call starts on a session this close to its delegation expiry. */
 export const HOSTED_POOL_EXPIRY_MARGIN_MS = 15_000;
 
-/** One open delegated session to a paired computer. */
 export interface HostedDirectSession {
   transport: RemoteIpcTransport;
-  /** Delegation expiry, epoch milliseconds. The host closes the session then. */
   expiresAt: number;
   close(): void;
   onClosed(listener: () => void): () => void;
 }
 
-/**
- * Opens sessions. The ephemeral identity is created first so its relay device
- * ID can hold an account slot before anything connects.
- */
 export interface HostedSessionOpener {
   createIdentity(
     user: HostedAdmissionUser,
     targetDeviceId: string,
-    /** Names the first-party caller in a signed v2 delegation (CAN-7604). */
     firstPartyClient?: HostedFirstPartyClient,
   ): Promise<{
     relayDeviceId: string;
@@ -60,10 +50,6 @@ export type HostedSessionCheckout =
       ok: true;
       transport: RemoteIpcTransport;
       release(): void;
-      /**
-       * Called once when the pooled session closes (disconnect, expiry,
-       * revocation); at once if it already has. Returns an unsubscribe.
-       */
       onClosed(listener: () => void): () => void;
     }
   | { ok: false; code: HostedPoolRefusalCode };
@@ -80,18 +66,12 @@ export interface HostedLeaseStore {
 
 export interface HostedSessionPoolDeps {
   opener: HostedSessionOpener;
-  /** Rechecked on every checkout: persisted linkage, reconciled with revocation. */
   isPaired(userId: number, targetDeviceId: string): Promise<boolean>;
   admission?: (
     user: HostedAdmissionUser,
   ) => Promise<HostedAdmissionFailureCode | null>;
   leases?: HostedLeaseStore;
   now?: () => number;
-  /**
-   * How long a session with no holders stays open, at most; defaults to
-   * {@link HOSTED_POOL_IDLE_MS}. `0` closes it as the last holder releases
-   * it, so the account's slot frees at once (the Slack worker, CAN-7607).
-   */
   idleMs?: number;
 }
 
@@ -116,10 +96,6 @@ const DEFAULT_LEASES: HostedLeaseStore = {
   release: releaseHostedSessionLease,
 };
 
-/**
- * A first-party caller's sessions (CAN-7604) are pooled apart from the agents
- * sessions the hosted MCP tools use, so neither ever acts as the other.
- */
 function poolKey(
   userId: number,
   targetDeviceId: string,
@@ -128,12 +104,6 @@ function poolKey(
   return `${userId}\u0000${targetDeviceId}\u0000${firstPartyClient ?? 'agents'}`;
 }
 
-/**
- * Pools delegated sessions by account and computer. Each checkout rechecks
- * admission and pairing. Slots are account-wide leases shared by every pod, so
- * idle sessions here count against the same four slots as live ones; a lease
- * that cannot be renewed closes its session.
- */
 export function createHostedSessionPool(deps: HostedSessionPoolDeps) {
   const admission = deps.admission ?? checkHostedRemoteControlAdmission;
   const leases = deps.leases ?? DEFAULT_LEASES;
@@ -142,7 +112,6 @@ export function createHostedSessionPool(deps: HostedSessionPoolDeps) {
   const entries = new Map<string, PoolEntry>();
   const opening = new Map<string, Promise<PoolEntry | HostedPoolRefusalCode>>();
   const waiters = new Map<number, Array<() => void>>();
-  /** Lease releases still in flight, for {@link drain}. */
   const releasing = new Set<Promise<void>>();
 
   function trackRelease(
@@ -225,7 +194,6 @@ export function createHostedSessionPool(deps: HostedSessionPoolDeps) {
     };
   }
 
-  /** Frees one idle session this pod holds for the account, if any. */
   function evictIdle(userId: number): boolean {
     for (const entry of entries.values()) {
       if (entry.userId === userId && entry.refs === 0) {
@@ -236,10 +204,6 @@ export function createHostedSessionPool(deps: HostedSessionPoolDeps) {
     return false;
   }
 
-  /**
-   * Waits for a local release, or `ms`, whichever is first. False when the
-   * account's queue is already full.
-   */
   function waitForRelease(userId: number, ms: number): Promise<boolean> {
     const queue = waiters.get(userId) ?? [];
     if (queue.length >= HOSTED_POOL_QUEUE_LIMIT) return Promise.resolve(false);
@@ -270,8 +234,6 @@ export function createHostedSessionPool(deps: HostedSessionPoolDeps) {
       if (evictIdle(userId)) continue;
       const remaining = deadline - now();
       if (remaining <= 0) return 'hosted_capacity';
-      // Slots held by another pod free up without a local wake, and a crashed
-      // pod's lease expires on its own, so retry at least every renew period.
       const queued = await waitForRelease(
         userId,
         Math.min(remaining, HOSTED_SESSION_RENEW_MS),
@@ -297,7 +259,6 @@ export function createHostedSessionPool(deps: HostedSessionPoolDeps) {
     try {
       session = await identity.connect();
     } catch (error) {
-      // Free the slot before the caller sees the error, so a retry fits.
       await trackRelease(lease, user.id);
       throw error;
     }
@@ -323,7 +284,6 @@ export function createHostedSessionPool(deps: HostedSessionPoolDeps) {
       stopClosedListener: () => undefined,
     };
     entry.stopClosedListener = session.onClosed(() => teardown(entry));
-    // Stop admitting calls near expiry; the host ends the session at expiry.
     const drainTimer = setTimeout(
       () => {
         entry.draining = true;
@@ -375,7 +335,6 @@ export function createHostedSessionPool(deps: HostedSessionPoolDeps) {
     }
   }
 
-  /** Closes pooled sessions for a removed or revoked computer immediately. */
   function closeTarget(userId: number, targetDeviceId?: string): void {
     for (const entry of [...entries.values()]) {
       if (
@@ -391,10 +350,6 @@ export function createHostedSessionPool(deps: HostedSessionPoolDeps) {
     for (const entry of [...entries.values()]) teardown(entry);
   }
 
-  /**
-   * Resolves once every lease release started so far has settled, rejected
-   * ones included. Shutdown awaits it before closing the database.
-   */
   async function drain(): Promise<void> {
     while (releasing.size > 0) await Promise.all([...releasing]);
   }

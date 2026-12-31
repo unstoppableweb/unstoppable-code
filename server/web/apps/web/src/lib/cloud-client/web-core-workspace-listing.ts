@@ -1,16 +1,3 @@
-// ---------------------------------------------------------------------------
-// The cloud listing over the web core (CAN-6092, CAN-6093).
-//
-// With the web core client on, /chat reads its projects, chats and
-// worktrees through `core.workspace.list` and `core.worktree.list` instead of
-// `GET /api/cloud/workspaces`. Both listings come from the route's own reader
-// (CAN-6111), so this only puts each field back under the route's name; the
-// result goes through the same readers the route's body does
-// (`withReadableWorktrees`, `readCloudWorkspaceRowExecution`). Like the
-// other cloud-client stores, it is part of the web host's cloud adapter
-// layer, so it calls the connection itself (CAN-6092).
-// ---------------------------------------------------------------------------
-
 import { ACCOUNT_EVENTS_CURSOR_EPOCH } from '@/lib/web-core/account-event-cursor';
 import {
   webCoreOnlineOrEnded,
@@ -22,7 +9,6 @@ import { webCoreRequest } from '@/components/chat/web-core-requests';
 
 type Row = Readonly<Record<string, unknown>>;
 
-/** As the shared chat lists and the Files roots read: stage one awaits it. */
 const LISTING_TIMEOUT_MS = 10_000;
 
 const isRow = (value: unknown): value is Row =>
@@ -31,11 +17,9 @@ const isRow = (value: unknown): value is Row =>
 const rows = (value: unknown): readonly Row[] =>
   Array.isArray(value) ? value.filter(isRow) : [];
 
-/** The ISO time as the route's milliseconds; null stays null. */
 const ms = (value: unknown): number | null =>
   typeof value === 'string' ? Date.parse(value) : null;
 
-/** `key` copied when the web core sent it, as the route omits it otherwise. */
 function present(row: Row, key: string, as = key): Record<string, unknown> {
   return Object.hasOwn(row, key) ? { [as]: row[key] } : {};
 }
@@ -93,18 +77,11 @@ function workspaceRow(
     ...present(workspace, 'ownerOrganizationId'),
     executionKind: repository ? 'REPOSITORY' : 'COWORK',
     ...present(workspace, 'repository'),
-    // Cowork keeps its summary without worktrees, as the route sends it.
     ...(repository ? { worktrees: own.map(worktreeRow) } : {}),
     chats: rows(workspace.chats),
   };
 }
 
-/**
- * The route's body from a `core.workspace.list` result (its pages merged),
- * every `core.worktree.list` item, and whether the connection serves
- * `core.events.subscribe` (the route's `realtimeStream`: both read
- * `isRealtimeStreamEnabled`, the stream at the handshake).
- */
 export function listingFromWebCore(
   projects: unknown,
   worktrees: unknown,
@@ -126,7 +103,6 @@ export function listingFromWebCore(
   };
 }
 
-/** Every page of `method`'s listing: items, and the first page's other fields. */
 async function allPages(
   connection: WebCoreConnection,
   method: 'core.workspace.list' | 'core.worktree.list',
@@ -151,26 +127,11 @@ async function allPages(
   return { ...first, items };
 }
 
-/**
- * `GET /api/cloud/workspaces` over the web core: the route's body, for the
- * same readers. Waits while the connection is connecting or offline, as the
- * page has nothing authoritative to show until it is online, but not once it
- * has ended (closed, or refused for good). Throws `CloudRequestError` as the
- * route's read would, also when a page has not answered within 10 s: the
- * load error, not a first screen that waits forever. Null when the web core
- * refused before ever serving the page: the caller reads the route (CAN-6859).
- */
 export async function readWorkspaceListingOverWebCore(
   connection: WebCoreConnection,
 ): Promise<Record<string, unknown> | null> {
-  // Ended otherwise (closed, or access gone), its reads refuse as the load error.
   await webCoreOnlineOrEnded(connection);
   if (webCoreRefused(connection.getSnapshot())) return null;
-  // Projects first: a worktree created after their snapshot is then still in
-  // the worktree read, so no listed chat loses its worktree, and the stream
-  // resumes from the project read's cursor.
-  // Timed here, not by the server against this browser's clock, which may be off.
-  // A cleared timer, not AbortSignal.timeout: it stops when the read ends.
   const deadline = new AbortController();
   const timer = setTimeout(() => deadline.abort(), LISTING_TIMEOUT_MS);
   try {
@@ -184,15 +145,12 @@ export async function readWorkspaceListingOverWebCore(
       'core.worktree.list',
       deadline.signal,
     );
-    // shortcut: the stream setting is read at the handshake, so a change takes
-    // effect on the next connection, not the next listing read.
     return listingFromWebCore(
       projects,
       worktrees.items,
       connection.serves?.('core.events.subscribe') ?? false,
     );
   } catch (error) {
-    // The abort reads as `cancelled`; the person cancelled nothing.
     if (deadline.signal.aborted)
       throw new CloudRequestError(504, null, null, 'The request timed out.');
     throw error;

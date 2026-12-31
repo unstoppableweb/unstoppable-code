@@ -9,22 +9,12 @@ import {
 import { WEB_CORE_IDEMPOTENCY_TTL_MS } from '@/lib/web-core/idempotency';
 import { Prisma } from '../../../generated/client';
 import { prisma } from '@/lib/prisma';
+import { sweepLiveArtifacts, type LiveArtifactSweepResult } from './live';
 import {
   deleteSharedArtifactObject,
   isSharedArtifactObjectKey,
 } from './storage';
 
-/**
- * Shared artifact garbage collection (CAN-8016). The object deletion queue
- * is filled by the delete triggers on revisions and uploads; this drains it
- * after the 24 hour grace period, with live revision content and poster keys as the backstop
- * against a wrongly queued key. The same run deletes expired uploads and
- * committed upload rows older than the idempotency window. It runs from the
- * shared-container GC route behind the same switch.
- */
-
-// The sweeper builds exactly these argument shapes; parsing them keeps the
-// delegate typed without a cast.
 const STATUS = z.enum(['PENDING', 'LEASED', 'QUARANTINED']);
 const DELETE_ARGS = z.object({
   where: z.object({
@@ -69,7 +59,6 @@ const sweepSharedArtifactObjectDeletions = createObjectDeletionSweeper({
       FOR UPDATE SKIP LOCKED
     `),
   async findLiveKeys(tx, keys) {
-    // A live revision's content or poster key (CAN-8231) is never deleted.
     const rows = await tx.sharedArtifactRevision.findMany({
       where: {
         OR: [{ objectKey: { in: keys } }, { posterObjectKey: { in: keys } }],
@@ -101,6 +90,7 @@ const sweepSharedArtifactObjectDeletions = createObjectDeletionSweeper({
 export interface SharedArtifactGcResult extends ObjectDeletionSweepResult {
   expiredUploadsDeleted: number;
   committedUploadsDeleted: number;
+  live: LiveArtifactSweepResult;
 }
 
 export async function runSharedArtifactGc(
@@ -111,8 +101,6 @@ export async function runSharedArtifactGc(
   let expiredUploadsDeleted = 0;
   let committedUploadsDeleted = 0;
   if (!dryRun) {
-    // One conditional delete each, so it cannot race a commit that just
-    // marked a row COMMITTED. The upload trigger queues uncommitted objects.
     expiredUploadsDeleted = (
       await prisma.sharedArtifactUpload.deleteMany({
         where: {
@@ -133,5 +121,6 @@ export async function runSharedArtifactGc(
     ).count;
   }
   const sweep = await sweepSharedArtifactObjectDeletions(options);
-  return { ...sweep, expiredUploadsDeleted, committedUploadsDeleted };
+  const live = await sweepLiveArtifacts({ dryRun, now });
+  return { ...sweep, expiredUploadsDeleted, committedUploadsDeleted, live };
 }

@@ -29,7 +29,6 @@ type ReceiptInput<O extends Operation> = {
   delivery?: 'started' | 'queued' | 'steered' | 'interrupting';
 };
 
-/** One receipt shape for every connected task/chat write. */
 export function connectedReceipt<O extends Operation>(
   context: ServerAuthorizedToolContext,
   input: ReceiptInput<O>,

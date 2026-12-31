@@ -55,7 +55,6 @@ import {
   type MarketplaceShareKind,
 } from './marketplace-params';
 
-/** Public data only. No session enrichment, scoped reads, or VIEWED side effects. */
 async function readPublicDetail(
   kind: MarketplaceShareKind,
   rawId: string,
@@ -65,7 +64,6 @@ async function readPublicDetail(
   if (id === null || !isUuid(id)) return null;
   switch (kind) {
     case 'skill': {
-      // Await the publisher read before falling back to the community snapshot.
       const data =
         (await getMarketplaceSkillShare(brand, id)) ??
         (await getPublicSkillShare(id));
@@ -78,8 +76,6 @@ async function readPublicDetail(
     case 'plugin': {
       const data = await getPublicPluginShare(id);
       if (!data) return null;
-      // Public share authorization precedes catalog lookup. The scoped branch
-      // below never calls enrichment; its original reference is preserved.
       const catalogDetail = await loadPluginShareCatalogDetail(brand, data.ref);
       return { kind, data, itemId: id, catalogDetail };
     }
@@ -87,7 +83,6 @@ async function readPublicDetail(
       const data = await getPublicCollectionShare(id);
       return data ? { kind, data, itemId: id } : null;
     }
-    // Public detail resolves item IDs and legacy snapshot IDs without changing snapshot identity.
     case 'agent': {
       const detail = await getPublicAgentDetail(id);
       return detail
@@ -104,17 +99,13 @@ async function readPublicDetail(
       const data = await getPublicWorkspaceTemplateShare(id);
       return data ? { kind, data, itemId: id } : null;
     }
-    // Rule T (CAN-9780): found only by its link id, which is also its page's
-    // canonical id; `data.externalId` (the Bot's id) keys the counters.
     case 'bot': {
-      // The page renders here, in this build, so it reads every glyph.
       const data = await getPublicBotShare(id, SHARED_BOT_READER_VERSION);
       return data ? { kind, data, itemId: id.toLowerCase() } : null;
     }
   }
 }
 
-/** Explicit request-local cache; useful to non-React server callers as well. */
 export function createPublicMarketplaceDetailLoader() {
   const reads = new Map<string, ReturnType<typeof readPublicDetail>>();
   return (kind: MarketplaceShareKind, id: string, brand: string) => {
@@ -133,7 +124,6 @@ export function createPublicMarketplaceDetailLoader() {
 
 const requestPublicLoader = cache(createPublicMarketplaceDetailLoader);
 
-/** Metadata and page callers share primitive keys in the same React request. */
 export function loadPublicMarketplaceDetail(
   kind: MarketplaceShareKind,
   id: string,
@@ -142,10 +132,6 @@ export function loadPublicMarketplaceDetail(
   return requestPublicLoader()(kind, id, brand);
 }
 
-/**
- * Resolves public snapshots before any account lookup. Missing public metadata
- * must remain noindex: metadata calls only loadPublicMarketplaceDetail above.
- */
 export async function resolveMarketplaceShare(
   kind: MarketplaceShareKind,
   rawId: string,
@@ -156,7 +142,6 @@ export async function resolveMarketplaceShare(
   if (!id || !isUuid(id)) return { source: 'not-found' as const };
   const publicDetail = await loadPublicMarketplaceDetail(kind, id, brand);
   if (publicDetail) {
-    // Viewer facts stay outside the public loader and its cached payload.
     const management = await readPublicShareManagement(
       publicDetail,
       publicDetail.itemId,
@@ -165,10 +150,6 @@ export async function resolveMarketplaceShare(
     return { source: 'public' as const, ...publicDetail, management };
   }
   if (principal.kind === 'guest' || !principal.remoteControlEntitled) {
-    // A Bot link is the Bot's id for every audience. Only a live team or
-    // organization Bot asks a guest to sign in or an unentitled account to
-    // connect; a revoked public share, a private Bot or an unknown id is not
-    // found for everyone (CAN-9526). Other share kinds keep their order.
     if (kind === 'bot' && !(await isBotSharedWithMembers(id)))
       return { source: 'not-found' as const };
     if (principal.kind === 'guest')
@@ -179,10 +160,6 @@ export async function resolveMarketplaceShare(
     return { source: 'unentitled' as const };
   }
   if (kind === 'bot') {
-    // A member Bot is read only behind this request's own protected-route
-    // gate (session, account status, two-factor), the one the layout runs:
-    // Next.js reuses the layout on a client navigation without running it
-    // again (CAN-9526). It redirects as the layout would.
     const requestHeaders = await headers();
     await requireProtectedRouteUser({
       requestHeaders,
@@ -213,7 +190,6 @@ export async function resolveMarketplaceShare(
           const data = await getReadableWorkspaceTemplateShare(user, id);
           return data ? { kind, data } : null;
         }
-        // Team and organization Bots (CAN-9526): not behind a rollout flag.
         case 'bot':
           return {
             kind,
@@ -239,7 +215,6 @@ export async function resolveMarketplaceShare(
   }
 }
 
-/** Member-scoped facts and canonical account identifiers, never part of public caches. */
 export type PublicMarketplaceShareManagement =
   | { kind: 'skill'; data: Awaited<ReturnType<typeof getSharedSkill>> }
   | {
@@ -300,7 +275,6 @@ async function readPublicShareManagement(
         return null;
     }
   } catch {
-    // Management enrichment cannot revoke otherwise authorized public access.
     return null;
   }
 }
@@ -313,13 +287,11 @@ async function loadPublicCuratedPlugin(
   return manifest ? { source: 'curated', manifest } : null;
 }
 
-/** Public fallback is independent of a paired desktop or account entitlement. */
 export async function loadPublicMarketplacePlugin(
   brand: string,
   marketplaceId: string,
   pluginKey: string,
 ) {
-  // Next supplies already-decoded segments. Do not decode a second time.
   if (marketplaceId === 'curated/cloud') {
     return loadPublicCuratedPlugin(brand, pluginKey);
   }
@@ -331,7 +303,6 @@ export async function loadPublicMarketplacePlugin(
   return plugin ? { source: 'system' as const, plugin } : null;
 }
 
-/** Rich public catalog data. Read failures propagate; only catalog misses are null. */
 export async function loadPublicMarketplacePluginDetail(
   brand: string,
   marketplaceId: string,

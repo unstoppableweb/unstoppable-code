@@ -1,54 +1,3 @@
-// ---------------------------------------------------------------------------
-// The cloud run service (CAN-6169, plan CP-18): admission and authorization
-// for cloud pipeline runs, before any sandbox starts.
-//
-// A start is refused, or recorded as a `core.pipeline.run` operation and
-// queued, in this order:
-//
-// 1. The `canopy-cloud-pipelines` flag, the predicate the gated run
-//    operations serve behind (`cloud-pipeline-runs.ts`).
-// 2. The idempotency key: a resend with the same key and request answers the
-//    recorded run without reading anything again; the same key with another
-//    request is refused.
-// 3. The run owner: Personal, or an organization the caller belongs to now.
-// 4. The definition, read through `core.pipeline.definition.get` for that
-//    owner, which applies the desktop owner policy to its current owner.
-// 5. The trigger event (`dispatch`, or `workflow` for a Workflows page run),
-//    and for `plan_ready` and `task_ready` the plan or task the run starts
-//    from (CAN-6327, `cloud-run-plans.ts`): a cloud plan the caller may
-//    edit, a plan's text, or the plan of an earlier run the caller may
-//    control. Its text is pinned with the run.
-// 6. Preflight (`@canopy/pipeline-interop/cloud-preflight`): every step the
-//    parity matrix or the pipeline host refuses, each with a typed reason.
-//    Then the model steps (CAN-6174, CP-26): each step whose model a cloud
-//    run can't use as written (R1 to R3, or blocked by the run owner's model
-//    policy) runs only with a cloud model the user confirmed, in the request
-//    or saved for this workflow or schedule (`cloud-run-models.ts`). Without
-//    one for every such step the start is refused; nothing is substituted
-//    silently, and the local definition is never edited.
-// 7. The pin: the content hash of the document the run executes (with any
-//    confirmed replacements) and the package digest go on the operation row,
-//    and that document and the inputs into its start parameters, so every
-//    incarnation and replay runs the same snapshot.
-// 8. Admission: each account (a person or an organization) holds at most
-//    `WEB_CORE_CLOUD_RUN_ACCOUNT_CAP` admitted runs, or the cap an
-//    administrator set for it (CAN-6377). A start past the cap
-//    waits in the durable queue (CAN-962) instead of being refused, and so
-//    does every start while the platform reports pressure, as
-//    `ExecutionAccounting.admit` refuses at its limit and under critical
-//    memory. A run frees its slot when it ends and the oldest waiting run of
-//    its account is admitted.
-//
-// Replay (resume, retry, rerun) reads the definition again for the run's
-// owner, as desktop's replay fence does (CAN-3568): a shared definition whose
-// owner moved to another organization blocks the replay, a lookup that could
-// not complete leaves the run untouched and retryable, and an allowed replay
-// still runs the pinned snapshot, never the current definition.
-//
-// The supervisor (CP-19) provisions admitted runs; the wire operations that
-// start and control runs, and their clients, are CP-21's.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
@@ -218,7 +167,6 @@ import {
 
 export { WEB_CORE_CLOUD_RUN_ACCOUNT_CAP };
 
-/** Why a queued run is waiting, as `ExecutionAdmissionRefusal` names it. */
 export const CLOUD_RUN_WAITING_REASONS = {
   limit: 'admission_limit',
   pressure: 'admission_pressure',
@@ -226,25 +174,13 @@ export const CLOUD_RUN_WAITING_REASONS = {
 
 const id = z.string().min(1).max(512);
 
-/** What a cloud run start asks for. */
 export const CloudRunStartRequestSchema = z
   .strictObject({
     definitionId: id,
-    /** `personal` or `org:<uuid>`: who the run belongs to. */
     owner: z.string().max(64),
-    /** The portable start's inputs (CAN-6161). */
     inputs: WorkerPipelineLaunchInputsSchema.default({}),
-    /**
-     * The trigger that starts it: `dispatch` for a manual run, `workflow` for
-     * one from the Workflows page or its schedules, `plan_ready` or
-     * `task_ready` for a run that starts from a plan or a task. Omitted picks
-     * `workflow` for a definition that declares only that trigger, `dispatch`
-     * otherwise.
-     */
     eventName: z.enum(CLOUD_PIPELINE_RUN_EVENTS).optional(),
-    /** A `plan_ready` run's plan (CAN-6327). */
     plan: CloudPipelineRunPlanSchema.optional(),
-    /** A `task_ready` run's task (CAN-6327). */
     task: z
       .strictObject({
         text: z
@@ -257,17 +193,7 @@ export const CloudRunStartRequestSchema = z
           ),
       })
       .optional(),
-    /**
-     * The workflow schedule that starts it, whose saved model choices apply
-     * instead of the workflow's (CP-46, CP-47).
-     */
     scheduleId: id.optional(),
-    /**
-     * Cloud models the user just confirmed for the model steps preflight
-     * listed, with the definition hash and policy fingerprint of the preflight
-     * they were shown. Saved for the workflow or schedule once the run is
-     * recorded.
-     */
     modelChoices: z
       .strictObject({
         definitionHash: z.string().length(64),
@@ -276,29 +202,11 @@ export const CloudRunStartRequestSchema = z
       })
       .optional(),
     origin: OperationOriginSchema,
-    /**
-     * The agent chat that started the run, from a trusted in-process caller
-     * (`startWebCoreCloudRun`); the wire start never supplies it.
-     */
     agent: CloudRunAgentChatSchema.optional(),
-    /**
-     * The chat a wire caller says started the run, on its own host
-     * (CAN-6391): reported as the run's agent initiator, never its agent
-     * origin.
-     */
     callerChat: CloudRunAgentChatSchema.optional(),
-    /**
-     * Where the run executes (CAN-6672): a cloud project's folder, or one of
-     * its worktrees. Omitted for a global run.
-     */
     place: z
       .strictObject({ projectId: id, worktreeId: id.optional() })
       .optional(),
-    /**
-     * A pushed branch to run at (CAN-6869), in place of `place`: resolved to
-     * the run owner's cloud worktree on it only after the key's receipt is
-     * read, so a resend answers its recorded run however the branch moved.
-     */
     checkout: CloudPipelineRunCheckoutSchema.optional(),
     idempotencyKey: id,
   })
@@ -309,20 +217,14 @@ export const CloudRunStartRequestSchema = z
 export type CloudRunStartRequest = z.input<typeof CloudRunStartRequestSchema>;
 type CloudRunStartRequestParsed = z.output<typeof CloudRunStartRequestSchema>;
 
-/** What a cloud model preflight or a save names (`core.pipeline.cloudModels.*`). */
 export const CloudRunModelRequestSchema = CloudModelPreflightParamsSchema;
 export type CloudRunModelRequest = z.input<typeof CloudRunModelRequestSchema>;
 
-/** Choices the user confirmed, for the preflight they were shown. */
 export const CloudRunModelSaveRequestSchema = CloudModelSaveParamsSchema;
 export type CloudRunModelSaveRequest = z.input<
   typeof CloudRunModelSaveRequestSchema
 >;
 
-/**
- * Where a `job` child's variant is kept (CAN-6892): its parent incarnation's
- * prefix in the run's storage, the commit, and the request's digest.
- */
 export const CloudRunIsolatedJobStartSchema = z.strictObject({
   prefix: z
     .string()
@@ -334,30 +236,22 @@ export const CloudRunIsolatedJobStartSchema = z.strictObject({
     sha256: z.string().regex(/^[0-9a-f]{64}$/),
     byteSize: z.number().int().positive(),
   }),
-  /** The variant's job in the workflow, the one its runner runs. */
   logicalJobId: id,
 });
 
-/** The start a run was admitted with: what every incarnation runs. */
 export const CloudRunStartParamsSchema = z
   .strictObject({
     version: z.literal(1),
     definitionId: id,
-    /** `user` is a schedule's pinned workflow snapshot (CAN-6914). */
     source: z.enum(['shared', 'curated', 'project', 'user']),
     owner: z.string().max(64),
     eventName: z.enum(CLOUD_PIPELINE_RUN_EVENTS),
-    /** A plan or task run's pinned plan or task (CAN-6327): its portable start's `event`. */
     event: WorkerPipelineLaunchEventSchema.optional(),
     inputs: z.record(z.string(), z.string()),
-    /** Where the run executes (CAN-6672): `global`, or `location`'s scope. */
     runScope: z.enum(['global', 'directory', 'worktree']),
-    /** A directory or worktree run's place, pinned with the run. */
     location: CloudRunLocationSchema.optional(),
-    /** The pinned definition snapshot, with any confirmed model replacements. */
     document: z.string(),
     scheduleId: id.optional(),
-    /** The replacements the user confirmed, by step (CAN-6174). */
     modelChoices: z
       .array(
         z.strictObject({
@@ -367,14 +261,8 @@ export const CloudRunStartParamsSchema = z
         }),
       )
       .optional(),
-    /** SHA-256 of the definition as read, before the replacements. */
     definitionContentHash: z.string().optional(),
-    /** The run this one reran from its pinned snapshot (CAN-6214). */
     rerunSourceId: id.optional(),
-    /**
-     * Where a project workflow's pinned document was read (CAN-6672): the
-     * repository, the commit and the file.
-     */
     projectDefinition: z
       .strictObject({
         repository: z.string().min(3).max(201),
@@ -382,12 +270,6 @@ export const CloudRunStartParamsSchema = z
         path: z.string().min(1).max(512),
       })
       .optional(),
-    /**
-     * The sandbox the run gets (CAN-6325), for the supervisor to provision:
-     * the scope's default, raised by the organization's default or the
-     * workflow's `sandbox.vcpus`, capped by the organization's maximum. Older
-     * runs recorded none and take the scope's default.
-     */
     sandbox: z
       .strictObject({
         vcpus: z.union(
@@ -402,30 +284,9 @@ export const CloudRunStartParamsSchema = z
         ]),
       })
       .optional(),
-    /**
-     * The agent chat that started the run (CAN-6339): its initiator, and the
-     * agent whose rules its host steps follow (`agent_origin`, D11).
-     */
     agentOrigin: CloudRunAgentChatSchema.optional(),
-    /**
-     * The chat on the calling host that started the run (CAN-6391), as the
-     * wire start named it: the run's initiator only, never its agent origin.
-     */
     callerChat: CloudRunAgentChatSchema.optional(),
-    /**
-     * The run's plugin collections and model aliases, resolved before it
-     * started (CAN-6439): each collection's bundle digest and the snapshot its
-     * steps resolve, and each inline alias's base model. The run supervisor
-     * (CP-19) delivers the bundles to every incarnation and sends the rest in
-     * the portable start (`cloudRunCapabilityLaunch`).
-     */
     capabilities: CloudRunCapabilitiesSchema.optional(),
-    /**
-     * A child run placed in a sandbox of its own (CAN-6868 part 3): the run
-     * that started it, its root, the run whose host raised it, and what it
-     * is. Its start is a whole run start, and also reads as its
-     * `CloudRunChildStart`.
-     */
     child: z
       .strictObject({
         parentExecutionId: id,
@@ -435,13 +296,7 @@ export const CloudRunStartParamsSchema = z
         kind: z.enum(CLOUD_RUN_CHILD_KINDS),
       })
       .optional(),
-    /** A child run's workflow id, as its parent's step named it. */
     pipelineId: id.optional(),
-    /**
-     * A `job` child's variant (CAN-6892): where its parent keeps its
-     * request and takes its outcome, and the commit it is cut from. Its
-     * runner runs that request instead of its document's job.
-     */
     isolatedJob: CloudRunIsolatedJobStartSchema.optional(),
   })
   .refine(
@@ -459,12 +314,6 @@ export const CloudRunStartParamsSchema = z
   );
 export type CloudRunStartParams = z.output<typeof CloudRunStartParamsSchema>;
 
-/**
- * What a run's start adds to its portable start (CAN-6327): its pinned plan
- * or task as the launch `event`, owner-bound so the run's plan writes return
- * through `owner.plan.*` (`cloudRunPlanAnswers`). Nothing for any other run.
- * The run supervisor (CP-19) builds the rest of the portable start.
- */
 export function cloudRunLaunchEvent(
   start: CloudRunStartParams,
 ): Pick<WorkerPipelinePortableLaunch, 'event' | 'ownerBound'> {
@@ -476,7 +325,6 @@ export function cloudRunLaunchEvent(
 export interface CloudRunStartResult {
   readonly operation: WebCoreOperationView;
   readonly admission: WebCoreAdmissionEntry['state'];
-  /** The idempotency key was seen before; the recorded run is answered. */
   readonly replayed: boolean;
 }
 
@@ -484,9 +332,7 @@ export type CloudRunReplayControl = 'resume' | 'retry' | 'rerun';
 
 export interface CloudRunReplayAuthorization {
   readonly operation: WebCoreOperationView;
-  /** What the replay runs: the pinned snapshot, never the current definition. */
   readonly start: CloudRunStartParams;
-  /** The portable start's definition pin (CAN-6161). */
   readonly pin: CloudRunDefinitionPin;
 }
 
@@ -494,71 +340,38 @@ export type CloudRunDefinitionPin = z.output<
   typeof WorkerPipelineDefinitionPinSchema
 >;
 
-/** A delegated child the run service starts (`startChild`). */
 export interface CloudRunChildStartRequest {
-  /** The run at the root of the child's tree, as recorded. */
   readonly root: WebCoreOperationView;
-  /** The execution whose step started the child: the root, or a child. */
   readonly parentOperationId: string;
-  /**
-   * The run whose host raised the request: the root, or a delegated run.
-   * Its delegated children share a pool of their own.
-   */
   readonly hostOperationId: string;
   readonly childExecutionId: string;
   readonly pipelineId: string;
-  /** The child's definition as its parent's step resolved it, as JSON. */
   readonly document: string;
   readonly inputs: Readonly<Record<string, string>>;
   readonly target: WorkerPipelineChildTarget;
   readonly kind: (typeof CLOUD_RUN_CHILD_KINDS)[number];
-  /**
-   * The cloud models the run's person chose for this child and its own
-   * children when the run started (CAN-7044), keys relative to the child:
-   * its model steps run them, and its children's are kept in its start.
-   */
   readonly modelChoices?: readonly CloudModelChoice[];
-  /**
-   * A `job` child's variant (CAN-6892) and the place it is cut from, which
-   * its parent's answer pinned to the variant's commit: it runs there, not
-   * at `target`. Required for a `job` child, and only for one.
-   */
   readonly isolatedJob?: z.output<typeof CloudRunIsolatedJobStartSchema> & {
     readonly location: CloudRunLocation;
-    /** Its parent's event, which it starts on as its parent did. */
     readonly eventName: CloudRunStartParams['eventName'];
     readonly event?: CloudRunStartParams['event'];
   };
 }
 
-/** How many delegated children of one run's host may run at once. */
 export const CLOUD_RUN_DELEGATED_CHILDREN_MAX = 8;
 
-/**
- * How many delegated child runs one run's tree may hold before it ends,
- * however they nest: a start beyond it is refused, never queued, so no run
- * waits on a child that can't start. Starts that race may pass it by the
- * few that check at once.
- */
 export const CLOUD_RUN_DELEGATED_TREE_MAX = 16;
 
-/**
- * The admission pool the delegated children a run's host starts take,
- * apart from the account's. Each run has its own, so a delegated run that
- * waits on its own children never holds a slot of theirs.
- */
 export function cloudRunDelegatedQueueKey(hostOperationId: string): string {
   return `${DELEGATED_QUEUE_PREFIX}${hostOperationId.toLowerCase()}`;
 }
 
 const DELEGATED_QUEUE_PREFIX = 'delegated:';
 
-/** Whether an admission pool is a run's delegated children's. */
 export function isCloudRunDelegatedQueueKey(queueKey: string): boolean {
   return queueKey.startsWith(DELEGATED_QUEUE_PREFIX);
 }
 
-/** The records the service reads and writes; `run-records.ts` in production. */
 export interface CloudRunStore {
   findByReceipt: typeof findWebCoreOperationByReceipt;
   create(
@@ -571,92 +384,40 @@ export interface CloudRunStore {
     queueKey: string,
     now: Date,
   ): Promise<WebCoreAdmissionEntry>;
-  /**
-   * Admits the oldest waiting runs of a pool while it holds fewer than the
-   * account's cap: the default, or an administrator's override (CAN-6377),
-   * read under the pool's admission lock, which a cap change takes too, so
-   * no admission uses a cap a committed change replaced.
-   */
   admitWithin(queueKey: string, now: Date): Promise<string[]>;
   admission(operationId: string): Promise<WebCoreAdmissionEntry | null>;
   release(operationId: string, now: Date): Promise<boolean>;
-  /** How many delegated child runs of a run's tree have not ended (CAN-6868). */
   liveDelegated(rootOperationId: string): Promise<number>;
 }
 
 export interface CloudRunServiceDeps {
   readonly store: CloudRunStore;
   readonly definitions: CloudRunDefinitionGet;
-  /** The cloud catalog and the run owner's model policy. */
   readonly models: CloudRunModelSource;
   readonly modelChoices: CloudModelChoiceStore;
-  /** The cloud plans a plan or task run starts from and revises (CAN-6327). */
   readonly plans: CloudRunPlanStore;
   readonly enabled: (session: WebCoreSession) => Promise<boolean>;
-  /**
-   * Whether an administrator stopped new cloud runs for the session's brand
-   * (CAN-6377). Starts and replays are refused while it is on; runs already
-   * recorded keep running, and reads and cancels still serve.
-   */
   readonly stopped?: (brandId: string) => Promise<boolean>;
-  /**
-   * Whether a schedule firing is still launching, so its start may record a
-   * run (CAN-5782); absent, nothing is checked.
-   */
   readonly scheduleFiringOpen?: (firingId: string) => Promise<boolean>;
-  /**
-   * The run insert's guard for a schedule's start: it holds the firing's row
-   * lock and refuses a firing no longer launching, so the insert and an
-   * unapproved skip are serialized (CAN-5782).
-   */
   readonly scheduleFiringGuard?: (
     firingId: string,
   ) => NonNullable<WebCoreOperationCreate['guard']>;
-  /** Whether the platform refuses new admissions now; waiting runs stay queued. */
   readonly pressured: () => Promise<boolean>;
-  /** The run owner's sandbox limits (CAN-6325); none when absent or null. */
   readonly sandboxLimits?: (
     owner: OperationOwner,
   ) => Promise<PipelineSandboxLimits | null>;
-  /**
-   * Resolves the run's plugin collections and model aliases for its run
-   * owner (CAN-6439): what the start records, or why it is refused.
-   */
   readonly capabilities: (
     caller: CloudRunCapabilityCaller,
     pipeline: Pipeline,
   ) => Promise<CloudRunCapabilityResolution>;
-  /**
-   * Whether a run's recorded capabilities reach its runner: the run
-   * supervisor (CP-19) delivers the bundles and sends the snapshots and
-   * alias resolutions in each start. Until it does, a start that records
-   * any is refused, as preflight refused them before CAN-6439, so no run
-   * starts without what it declares.
-   */
   readonly capabilityDelivery: boolean;
-  /** Resolves a start's project or worktree (CAN-6672). */
   readonly locations?: CloudRunLocationResolver;
-  /**
-   * Resolves a start's pushed branch to the run owner's cloud worktree on
-   * it (CAN-6869); without it, such a start is refused.
-   */
   readonly checkouts?: CloudRunCheckoutResolver;
-  /**
-   * Reads a project workflow from the checkout a folder or worktree run
-   * starts from (CAN-6672); without it, project workflows are refused.
-   */
   readonly projectDefinitions?: CloudRunProjectDefinitionRead;
-  /**
-   * The places besides global ones the run supervisor provisions: a
-   * repository project's folder, a Cowork project's, a worktree. A start in
-   * any other is refused before anything is recorded, so no run waits for a
-   * sandbox the supervisor can't give it.
-   */
   readonly runLocations?: ReadonlySet<CloudRunLocation['kind']>;
   readonly now: () => Date;
 }
 
-/** A start without the chat that started it: a rerun is the person's. */
 function withoutAgentOrigin(start: CloudRunStartParams): CloudRunStartParams {
   const rest = { ...start };
   delete rest.agentOrigin;
@@ -664,11 +425,6 @@ function withoutAgentOrigin(start: CloudRunStartParams): CloudRunStartParams {
   return rest;
 }
 
-/**
- * A rerun of a local worktree's run (CAN-6869) runs where the worktree is
- * now: the source run's own commits moved it past the head it was pushed
- * at, which it can never go back to.
- */
 function withoutPinnedHead(start: CloudRunStartParams): CloudRunStartParams {
   if (start.location?.kind !== 'worktree' || start.location.head === undefined)
     return start;
@@ -680,14 +436,12 @@ function withoutPinnedHead(start: CloudRunStartParams): CloudRunStartParams {
 const UNAVAILABLE = (): WebCoreError =>
   refuse('capability_unavailable', "Cloud runs aren't available.");
 
-/** The refusal while an administrator stopped new cloud runs (CAN-6377). */
 export { CLOUD_RUNS_STOPPED_CODE };
 const STOPPED = (): WebCoreError =>
   refuse('capability_unavailable', 'New cloud runs are paused right now.', {
     code: CLOUD_RUNS_STOPPED_CODE,
   });
 
-/** The account facts the owner policy reads, from a web core session. */
 export function cloudRunAccountOf(session: WebCoreSession): CloudRunAccount {
   return {
     principalId: session.principalId,
@@ -698,20 +452,14 @@ export function cloudRunAccountOf(session: WebCoreSession): CloudRunAccount {
   };
 }
 
-/**
- * The child workflows a start check reads before the run (CAN-7044): a
- * step's inline YAML, or a bundled workflow, which the runner stages too.
- */
 const CHILD_WORKFLOWS = cloudChildWorkflowResolver(BUNDLED_CLOUD_WORKFLOWS);
 
-/** Whether a workflow starts a child workflow (`run-pipeline`). */
 function startsChildWorkflows(pipeline: Pipeline): boolean {
   return Object.values(pipeline.jobs).some(
     (job) => Array.isArray(job.steps) && job.steps.some(isRunPipelineStep),
   );
 }
 
-/** Why a child can't start: a model step of it has no confirmed cloud model. */
 const CHILD_MODELS_UNCONFIRMED =
   "Couldn't start this child workflow. It names models the cloud can't run as written, and no cloud model was chosen for them when the run started. Start the run again to choose them, or run it on This computer.";
 
@@ -721,7 +469,6 @@ function sha256(text: string): string {
 
 type CloudRunEventName = (typeof CLOUD_PIPELINE_RUN_EVENTS)[number];
 
-/** The event a delegated child starts from, as the executor runs a child. */
 function childEventOf(pipeline: Pipeline): CloudRunEventName {
   const triggers = getTriggerTypes(pipeline.on);
   return !triggers.includes('dispatch') && triggers.includes('workflow')
@@ -729,7 +476,6 @@ function childEventOf(pipeline: Pipeline): CloudRunEventName {
     : 'dispatch';
 }
 
-/** The event a definition starts from, or null when it does not declare it. */
 function eventNameFor(
   definition: PipelineDefinition,
   requested: CloudRunEventName | undefined,
@@ -745,7 +491,6 @@ function eventNameFor(
 
 const log = loggerFor('web-core');
 
-/** Why a definition can't start from the event a request names. */
 const EVENT_REFUSALS: Readonly<Record<CloudRunEventName, string>> = {
   dispatch: "This workflow can't be started by hand.",
   workflow: "This workflow can't be started from the Workflows page.",
@@ -753,7 +498,6 @@ const EVENT_REFUSALS: Readonly<Record<CloudRunEventName, string>> = {
   task_ready: "This workflow doesn't start from a task.",
 };
 
-/** The most refused items an error lists, so its details stay within bounds. */
 const REFUSALS_LISTED_MAX = 50;
 const USES_LISTED_MAX_LENGTH = 256;
 
@@ -778,20 +522,10 @@ function refusalDetails(refusals: readonly CloudRunRefusal[]): CanopyJsonValue {
 }
 
 export interface CloudRunService {
-  /**
-   * The model steps a cloud run of this definition can't run as written,
-   * each with the cloud models the user may confirm instead, and whether
-   * saved choices cover them. Refused like a start for everything else.
-   */
   preflightModels(
     session: WebCoreSession,
     request: CloudRunModelRequest,
   ): Promise<CloudModelPreflightResult>;
-  /**
-   * Saves the choices the user confirmed for the preflight it was shown;
-   * refused when the definition or the policy changed since, or when a
-   * choice doesn't answer exactly one listed item with a listed model.
-   */
   saveModelChoices(
     session: WebCoreSession,
     request: CloudRunModelSaveRequest,
@@ -800,33 +534,14 @@ export interface CloudRunService {
     session: WebCoreSession,
     request: CloudRunStartRequest,
   ): Promise<CloudRunStartResult>;
-  /**
-   * Starts a child workflow its parent run handed over as a run of its own,
-   * in a sandbox for its target (CAN-6868 part 3), as the run's person: the
-   * target and the definition are checked as for any start, and the child
-   * is admitted at once, outside the account's queue, since its parent holds
-   * a slot and waits on it. A resend for the same child answers its run.
-   */
   startChild(
     session: WebCoreSession,
     request: CloudRunChildStartRequest,
   ): Promise<CloudRunStartResult>;
-  /**
-   * The plugin collections and model aliases a same-target child workflow
-   * declares (CAN-6868 follow-up 3), resolved as the run's person under the
-   * run's owner as a start resolves its run's; null when it declares none.
-   * A definition the cloud can't resolve is refused as a start's is.
-   */
   resolveChildCapabilities(
     session: WebCoreSession,
     request: { readonly owner: string; readonly document: string },
   ): Promise<CloudRunCapabilities | null>;
-  /**
-   * A same-target child workflow's definition with the cloud models its
-   * run's person chose for it when the run started (CAN-7044), as JSON;
-   * null when no step's model changes. Refused, as a start is, when one of
-   * its model steps has no choice.
-   */
   childModels(
     session: WebCoreSession,
     request: {
@@ -842,36 +557,16 @@ export interface CloudRunService {
       readonly control: CloudRunReplayControl;
     },
   ): Promise<CloudRunReplayAuthorization>;
-  /**
-   * Runs a recorded run's pinned snapshot again as a new run (CAN-6214):
-   * replay authorization first, then the new run waits for admission as a
-   * start does. A resend with the same key answers the run it recorded.
-   */
   rerun(
     session: WebCoreSession,
     request: {
       readonly operationId: string;
-      /** The new run's operation id; generated when absent. */
       readonly newOperationId?: string;
       readonly idempotencyKey: string;
     },
   ): Promise<CloudRunStartResult>;
-  /**
-   * Frees an ended or cancelled run's slot and admits the next waiting runs
-   * of its account; returns the runs it admitted.
-   */
   release(operationId: string): Promise<string[]>;
-  /**
-   * Queues and admits a recorded child run that never was (CAN-6892): its
-   * first start died between its record and its admission. A resend of its
-   * start does the same, but a read-only job's variant can't be placed again
-   * to rebuild that start, so its parent's answer asks here instead.
-   */
   readmitChild(operationId: string): Promise<void>;
-  /**
-   * Admits the oldest waiting runs of an account up to its cap, as after an
-   * administrator raised it (CAN-6377); returns the runs it admitted.
-   */
   admitWaiting(queueKey: string): Promise<string[]>;
 }
 
@@ -882,11 +577,6 @@ export function createCloudRunService(
   const servedLocations: ReadonlySet<CloudRunLocation['kind']> =
     deps.runLocations ?? new Set();
 
-  /**
-   * The pool a run is admitted in: its owner's, or, for a child run in a
-   * sandbox of its own, its root run's (CAN-6868 part 3b), since its parent
-   * holds a slot of the owner's and waits on it.
-   */
   function queueKeyOf(operation: WebCoreOperationView): string {
     const start = cloudRunChildStartOf(operation);
     return operation.record.parentOperationId !== null &&
@@ -897,7 +587,6 @@ export function createCloudRunService(
       : admissionQueueKeyOf(operation.record.owner);
   }
 
-  /** Whether a child of `parentId` keeps its chain of parents in bounds. */
   async function withinChildChain(parentId: string): Promise<boolean> {
     let id: string | null = parentId;
     for (let depth = 0; depth < CLOUD_RUN_CHILD_CHAIN_MAX; depth += 1) {
@@ -909,7 +598,6 @@ export function createCloudRunService(
     return false;
   }
 
-  /** Clears the waiting reason of runs that were just admitted. */
   async function markAdmitted(operationIds: readonly string[]): Promise<void> {
     for (const operationId of operationIds) {
       const operation = await store.get(operationId);
@@ -922,9 +610,7 @@ export function createCloudRunService(
           statusReason: null,
           now: deps.now(),
         });
-      } catch {
-        // It moved on (started or cancelled) since; its own writer won.
-      }
+      } catch {}
     }
   }
 
@@ -944,8 +630,6 @@ export function createCloudRunService(
     replayed: boolean,
   ): Promise<CloudRunStartResult> {
     const entry = await store.admission(operation.record.operationId);
-    // Recorded but never queued or never admitted, as when the first start
-    // died between its writes: a resend queues it and tries admission again.
     if (
       !isTerminalOperationStatus(operation.record.status) &&
       (entry === null || entry.state === 'waiting')
@@ -968,10 +652,6 @@ export function createCloudRunService(
     const reason = pressured
       ? CLOUD_RUN_WAITING_REASONS.pressure
       : CLOUD_RUN_WAITING_REASONS.limit;
-    // The waiting reason is written before the run enters the queue, so
-    // whoever admits it, this start or another one, clears it afterwards.
-    // A resend racing that admission may write it again; it clears its own
-    // write below once it sees the run admitted.
     const current = (await store.get(operationId)) ?? operation;
     if (
       current.statusReason !== reason &&
@@ -985,9 +665,7 @@ export function createCloudRunService(
           statusReason: reason,
           now: deps.now(),
         });
-      } catch {
-        // It moved on since; its own writer won.
-      }
+      } catch {}
     await store.enqueue(operationId, queueKey, deps.now());
     if (!pressured)
       await markAdmitted(await store.admitWithin(queueKey, deps.now()));
@@ -1000,7 +678,6 @@ export function createCloudRunService(
     };
   }
 
-  /** The run owner `owner` names, once the caller may act for it. */
   function ownerFor(
     session: WebCoreSession,
     owner: string,
@@ -1024,11 +701,6 @@ export function createCloudRunService(
     return { account, runOwner };
   }
 
-  /**
-   * The plan or task a plan or task run pins (CAN-6327). A run it chains on
-   * from counts only when the caller may control it, as a replay does; any
-   * plan it can't use is not found, so nothing about it is revealed.
-   */
   async function eventFor(
     session: WebCoreSession,
     account: CloudRunAccount,
@@ -1076,7 +748,6 @@ export function createCloudRunService(
     }
   }
 
-  /** The definition, read for the run owner; refused when it has an error. */
   async function readDefinition(
     session: WebCoreSession,
     account: CloudRunAccount,
@@ -1087,12 +758,6 @@ export function createCloudRunService(
       { account, brandId: session.brandId },
     );
     const { definition } = read;
-    // A schedule's timed fire of a live share, on the definition admitted
-    // here, so an edit after the scheduler's own check can't slip through
-    // (CAN-5782). From its trigger declarations, before any other refusal
-    // (an invalid job included), so the scheduler always takes its skip and
-    // records its cleanup. A pinned snapshot (`user`) came from a person's
-    // save.
     if (
       session.auth.kind === 'cloud-schedule' &&
       (definition.source === 'shared' || definition.source === 'curated') &&
@@ -1119,10 +784,6 @@ export function createCloudRunService(
     return read;
   }
 
-  /**
-   * The parsed definition, once nothing in it is refused outright and the
-   * web core serves its source.
-   */
   function portable(
     definition: PipelineDefinition,
     requested?: PipelineExecutionScope,
@@ -1142,8 +803,6 @@ export function createCloudRunService(
           details: refusalDetails(refusals),
         },
       );
-    // A `user` workflow is only ever a schedule's pinned snapshot here
-    // (`cloud-run-workflow-snapshots.ts`, CAN-6914).
     if (
       definition.source !== 'shared' &&
       definition.source !== 'curated' &&
@@ -1158,11 +817,6 @@ export function createCloudRunService(
     return { pipeline, source: definition.source };
   }
 
-  /**
-   * A project workflow as the checkout the run starts from holds it
-   * (CAN-6672): read at the pinned commit for the run's place, refused for a
-   * global or Cowork run, which has no repository.
-   */
   async function readProjectDefinition(
     session: WebCoreSession,
     request: CloudRunStartRequestParsed,
@@ -1200,11 +854,6 @@ export function createCloudRunService(
     return { definition, packageDigest: null, projectDefinition: read.ref };
   }
 
-  /**
-   * Where a start runs (CAN-6672): nothing for a global run, else its
-   * project or worktree as the caller may reach it now. A scope the run
-   * supervisor doesn't provision yet is refused before anything is read.
-   */
   async function locationFor(
     session: WebCoreSession,
     request: Pick<
@@ -1212,9 +861,6 @@ export function createCloudRunService(
       'place' | 'checkout' | 'owner' | 'idempotencyKey'
     >,
   ): Promise<CloudRunLocation | undefined> {
-    // A pushed branch resolves to the run owner's cloud worktree on it, its
-    // head pinned (CAN-6869), after the receipt was read; a worktree still
-    // being set up is refused, recording nothing, for the caller to resend.
     let head: CloudRunPinnedHead | undefined;
     let place = request.place;
     if (request.checkout !== undefined) {
@@ -1257,20 +903,12 @@ export function createCloudRunService(
           : { worktreeId: place.worktreeId }),
       },
     );
-    // A project's kind is known once it is read.
     if (!servedLocations.has(location.kind)) throw unserved();
-    // A local worktree's run pins the head it pushed (CAN-6869).
     return location.kind === 'worktree' && head !== undefined
       ? { ...location, head }
       : location;
   }
 
-  /**
-   * The scope a model preflight checks a definition in, with no place named
-   * yet: the one that admits the most of it among those served, a worktree
-   * before a folder before global (a worktree also serves a folder's
-   * workflow and has a checkout's actions).
-   */
   function widestServedScope(pipeline: Pipeline): PipelineExecutionScope {
     const reachable = reachableExecutionContexts(
       normalizePipelineScopes(pipeline.scope, 'scope'),
@@ -1286,12 +924,6 @@ export function createCloudRunService(
     );
   }
 
-  /**
-   * The run's plugin collections and model aliases as the start records
-   * them (CAN-6439), or null when it has neither. A collection default
-   * the cloud can't provide refuses the start as preflight does; a read that
-   * could not complete is retryable, and nothing is recorded.
-   */
   async function capabilitiesFor(
     session: WebCoreSession,
     runOwner: WorkspaceContext,
@@ -1355,10 +987,6 @@ export function createCloudRunService(
     return capabilities;
   }
 
-  /**
-   * A read of the cloud catalog, the model policy or saved choices that
-   * could not complete: retryable, and nothing is recorded or saved.
-   */
   async function modelsUnavailableOnFailure<T>(
     read: () => Promise<T>,
   ): Promise<T> {
@@ -1374,11 +1002,6 @@ export function createCloudRunService(
     }
   }
 
-  /**
-   * A child workflow's definition with the choices its run's person made for
-   * it (CAN-7044), checked against the run owner's catalog and policy now;
-   * refused when one of its model steps has none.
-   */
   async function childModelsFor(
     userId: WebCoreSession['user']['id'],
     runOwner: WorkspaceContext,
@@ -1409,11 +1032,9 @@ export function createCloudRunService(
     readonly definitionHash: string;
     readonly policyFingerprint: string;
     readonly saved: CloudModelSavedState;
-    /** The saved choices, while `saved` is `current`. */
     readonly current: readonly CloudModelChoice[] | null;
   }
 
-  /** The model steps that need a confirmed cloud model, and saved choices. */
   async function checkModels(
     session: WebCoreSession,
     runOwner: WorkspaceContext,
@@ -1431,8 +1052,6 @@ export function createCloudRunService(
       definitionId: request.definitionId,
       scheduleKey: request.scheduleId ?? '',
     };
-    // A workflow with no agent steps, and no child workflow that may have
-    // some, needs neither the catalog nor the policy.
     if (!hasCloudModelSteps(pipeline) && !startsChildWorkflows(pipeline))
       return {
         key,
@@ -1445,8 +1064,6 @@ export function createCloudRunService(
     const { context, policyFingerprint } = await modelsUnavailableOnFailure(
       () => deps.models(session.user.id, runOwner),
     );
-    // A child workflow's model steps are listed with the run's (CAN-7044),
-    // within a budget the check stops at.
     let items: CloudModelPreflightItem[];
     try {
       items = findCloudRunModelItems(pipeline, context, CHILD_WORKFLOWS);
@@ -1500,7 +1117,6 @@ export function createCloudRunService(
     };
   }
 
-  /** A start or save whose model steps aren't all confirmed. */
   function unconfirmed(check: ModelCheck): WebCoreError {
     return refuse(
       'failed_precondition',
@@ -1529,13 +1145,6 @@ export function createCloudRunService(
     );
   }
 
-  /**
-   * The document the run executes: the definition as read when no step
-   * needs a replacement, or a copy with the models the user confirmed, in
-   * the request or saved earlier and still current. Refused when any listed
-   * step has none, or when the request's choices were confirmed for another
-   * version of the definition or the policy.
-   */
   function withConfirmedModels(
     check: ModelCheck,
     confirmed: CloudRunStartRequestParsed['modelChoices'],
@@ -1565,7 +1174,6 @@ export function createCloudRunService(
     };
   }
 
-  /** The run, its pinned start and pin, once a replay of it is allowed. */
   async function authorizeReplay(
     session: WebCoreSession,
     { operationId }: { readonly operationId: string },
@@ -1587,8 +1195,6 @@ export function createCloudRunService(
     const start = CloudRunStartParamsSchema.safeParse(operation.startParams);
     if (!start.success)
       throw refuse('failed_precondition', "This run can't be replayed.");
-    // A delegated child's definition came through its parent (CAN-6868), so
-    // access is checked on the definition its tree's root run uses.
     const checked =
       start.data.child === undefined
         ? start.data
@@ -1597,10 +1203,6 @@ export function createCloudRunService(
           ).data;
     if (checked === undefined)
       throw refuse('failed_precondition', "This run can't be replayed.");
-    // A project workflow belongs to its project, which the run's owner holds
-    // (CAN-6672), and a schedule's workflow snapshot to its person
-    // (CAN-6914): a replay runs its pinned snapshot, and there is no stored
-    // definition whose owner could have moved.
     if (checked.source !== 'project' && checked.source !== 'user') {
       try {
         await deps.definitions(
@@ -1674,7 +1276,6 @@ export function createCloudRunService(
         pipeline,
         definition.document,
       );
-      // Confirmed against what the user was shown, never a later version.
       if (
         check.definitionHash !== request.definitionHash ||
         check.policyFingerprint !== request.policyFingerprint
@@ -1749,9 +1350,6 @@ export function createCloudRunService(
           throw refuse('invalid_argument', WEB_CORE_KEY_REUSED_MESSAGE);
         return answer(recorded.operation, true);
       }
-      // A schedule's start records its run only while its firing is still
-      // launching: one another worker settled since (skipped as unapproved,
-      // say) records none (CAN-5782).
       if (
         session.auth.kind === 'cloud-schedule' &&
         deps.scheduleFiringOpen !== undefined &&
@@ -1763,8 +1361,6 @@ export function createCloudRunService(
           { code: 'core.pipeline.cloudRunRefused' },
         );
 
-      // A project workflow is read from the checkout the run starts from,
-      // so its place comes first; every other source is read for the owner.
       const projectPath = projectDefinitionPath(request.definitionId);
       if (
         projectPath === null &&
@@ -1787,10 +1383,6 @@ export function createCloudRunService(
               location,
               projectPath,
             );
-      // A managed MCP agent starts runs as `dispatch`, as agents, the CLI
-      // and the Portal do everywhere (CAN-5782). Trusted server policy on
-      // the session, not the request, so receipts recorded before it keep
-      // their fingerprint and replay.
       const requestedEvent =
         session.auth.kind === 'agent-connection'
           ? (request.eventName ?? 'dispatch')
@@ -1807,9 +1399,6 @@ export function createCloudRunService(
 
       const event = await eventFor(session, account, request);
 
-      // Every model step the cloud can't run as written runs only with the
-      // model the user confirmed: in this request, or saved and still
-      // current for this workflow or schedule. Nothing else replaces it.
       const check = await checkModels(
         session,
         runOwner,
@@ -1829,8 +1418,6 @@ export function createCloudRunService(
           'This workflow is too large to run in the cloud.',
           { code: 'core.pipeline.cloudRunRefused' },
         );
-      // Resolved from the pinned document: a confirmed model on an inline
-      // alias runs a copy of the alias, which resolves too (CAN-6439).
       const capabilities = await capabilitiesFor(
         session,
         runOwner,
@@ -1874,7 +1461,6 @@ export function createCloudRunService(
         WEB_CORE_START_PARAMS_MAX_BYTES
       )
         throw refuse('invalid_argument', 'The run inputs are too large.');
-      // Recorded only as every incarnation and replay will read it.
       if (!CloudRunStartParamsSchema.safeParse(start).success)
         throw refuse('invalid_argument', 'The cloud run request is not valid.');
       const { operation, created } = await store.create({
@@ -1896,8 +1482,6 @@ export function createCloudRunService(
           ? { guard: deps.scheduleFiringGuard(session.auth.firingId) }
           : {}),
       });
-      // Saved only once the run is recorded, so a refused start changes
-      // nothing. A failed save loses no run: the next one asks again.
       if (request.modelChoices !== undefined && check.items.length > 0)
         await deps.modelChoices
           .save(check.key, {
@@ -1911,7 +1495,6 @@ export function createCloudRunService(
               error,
             }),
           );
-      // A concurrent resend recorded it first.
       if (!created) return answer(operation, true);
       return admit(operation, false);
     },
@@ -1952,8 +1535,6 @@ export function createCloudRunService(
           throw refuse('invalid_argument', WEB_CORE_KEY_REUSED_MESSAGE);
         return answer(recorded.operation, true);
       }
-      // A chain of children ends somewhere: one that started itself would
-      // start runs until its budget ran out.
       if (!(await withinChildChain(request.parentOperationId)))
         throw refuse(
           'failed_precondition',
@@ -1969,10 +1550,6 @@ export function createCloudRunService(
           `A run can have at most ${String(CLOUD_RUN_DELEGATED_TREE_MAX)} child workflows on other targets at once.`,
           { code: 'core.pipeline.cloudRunRefused' },
         );
-      // The target, checked for the run's person as any start's place is:
-      // a worktree of a project they hold for the run's owner, or none.
-      // A variant runs where its parent's answer cut it from its commit
-      // (CAN-6892), a run sandbox of its own.
       if ((request.kind === 'job') !== (request.isolatedJob !== undefined))
         throw refuse('invalid_argument', "The child workflow can't start.");
       if (
@@ -2026,8 +1603,6 @@ export function createCloudRunService(
           },
         );
       const definitionId = `child:${request.pipelineId}`;
-      // No one is there to confirm a model the cloud can't run as written:
-      // it runs what the run's person chose when the run started (CAN-7044).
       const models = await childModelsFor(
         session.user.id,
         runOwner,
@@ -2041,7 +1616,6 @@ export function createCloudRunService(
       const childChoices = (request.modelChoices ?? []).filter((choice) =>
         choice.itemKey.includes(CLOUD_CHILD_ITEM_SEPARATOR),
       );
-      // Its own collections and aliases, resolved as any start's are.
       const capabilities = await capabilitiesFor(
         session,
         runOwner,
@@ -2053,10 +1627,7 @@ export function createCloudRunService(
         definitionId,
         source: rootStart.data.source,
         owner: rootStart.data.owner,
-        // As the executor runs a child: from `workflow` when it declares
-        // that and not `dispatch` (its host launches it so).
         eventName: request.isolatedJob?.eventName ?? childEventOf(pipeline),
-        // A variant starts on its parent's event, as its parent did.
         ...(request.isolatedJob?.event === undefined
           ? {}
           : { event: request.isolatedJob.event }),
@@ -2064,7 +1635,6 @@ export function createCloudRunService(
         runScope,
         ...(location === undefined ? {} : { location }),
         document,
-        // Its own replacements, and its children's choices for their starts.
         ...(models.applied.length === 0 && childChoices.length === 0
           ? {}
           : {
@@ -2080,8 +1650,6 @@ export function createCloudRunService(
           limits: (await deps.sandboxLimits?.(operationOwner)) ?? null,
         }),
         ...(capabilities === null ? {} : { capabilities }),
-        // An agent's run hands its chat to its children, so their host
-        // steps are held to what that chat may do.
         ...(rootStart.data.agentOrigin === undefined
           ? {}
           : { agentOrigin: rootStart.data.agentOrigin }),
@@ -2123,10 +1691,7 @@ export function createCloudRunService(
         startParams: start,
         now: deps.now(),
       });
-      // A resend that finds it records nothing new.
       if (!created) return answer(operation, true);
-      // Admitted at once in the run's own pool, up to its cap; its parent
-      // holds a slot of the owner's and waits on it.
       return admit(operation, false);
     },
 
@@ -2184,7 +1749,6 @@ export function createCloudRunService(
       const receipt = {
         caller: session.principalId,
         kind: WEB_CORE_PIPELINE_RUN_KIND,
-        // Hashed: the caller's key may take the column's whole length.
         idempotencyKey: `rerun:${request.operationId}:${sha256(request.idempotencyKey)}`,
       };
       const fingerprint = sha256(
@@ -2206,7 +1770,6 @@ export function createCloudRunService(
       } = await authorizeReplay(session, {
         operationId: request.operationId,
       });
-      // A delegated child runs for the step that started it (CAN-6868).
       if (start.child !== undefined)
         throw refuse(
           'failed_precondition',
@@ -2225,7 +1788,6 @@ export function createCloudRunService(
         initiatorId: session.principalId,
         receipt: { ...receipt, fingerprint },
         definition: pin,
-        // The person who reran it started it, not the source's agent.
         startParams: {
           ...withoutPinnedHead(withoutAgentOrigin(start)),
           rerunSourceId: source.record.operationId,
@@ -2254,7 +1816,6 @@ export function createCloudRunService(
   };
 }
 
-/** The production store: the durable web core run records. */
 export const WEB_CORE_CLOUD_RUN_STORE: CloudRunStore = {
   findByReceipt: findWebCoreOperationByReceipt,
   create: createWebCoreOperation,
@@ -2264,7 +1825,6 @@ export const WEB_CORE_CLOUD_RUN_STORE: CloudRunStore = {
   admitWithin: (queueKey, now) =>
     admitWebCoreAdmissionsWithin(
       queueKey,
-      // A run's delegated children have a pool of their own (CAN-6868).
       (tx) =>
         isCloudRunDelegatedQueueKey(queueKey)
           ? Promise.resolve(CLOUD_RUN_DELEGATED_CHILDREN_MAX)
@@ -2276,13 +1836,8 @@ export const WEB_CORE_CLOUD_RUN_STORE: CloudRunStore = {
   liveDelegated: countLiveWebCoreDelegatedRuns,
 };
 
-/**
- * The web core's cloud run service. No platform pressure signal exists yet:
- * CP-14 caps run sandboxes per account and reports it.
- */
 export const webCoreCloudRunService: CloudRunService = createCloudRunService({
   store: WEB_CORE_CLOUD_RUN_STORE,
-  // A schedule's pinned workflow snapshot runs too (CAN-6914).
   definitions: withWorkflowSnapshots(
     createCloudRunDefinitionGet(PRISMA_CLOUD_RUN_DEFINITION_SOURCES),
     PRISMA_CLOUD_RUN_WORKFLOW_SNAPSHOTS,
@@ -2293,30 +1848,21 @@ export const webCoreCloudRunService: CloudRunService = createCloudRunService({
   enabled: cloudPipelineRunsEnabled,
   stopped: cloudRunsStoppedForBrand,
   pressured: () => Promise.resolve(false),
-  // Loaded lazily: the schedule store reads this module's schemas.
   scheduleFiringGuard: (firingId) => async (tx) =>
     (await import('./cloud-schedule-store')).lockLaunchingFiring(tx, firingId),
   scheduleFiringOpen: async (firingId) =>
     (await import('./cloud-schedule-store')).cloudScheduleFiringLaunching(
       firingId,
     ),
-  // An account's run sandbox size limits, as an administrator set them for
-  // the person or organization (CAN-6881, CP-52).
   sandboxLimits: cloudRunOwnerSandboxLimits,
   capabilities: resolveCloudRunCapabilitiesFor,
-  // The run supervisor delivers them before every incarnation's start and
-  // sends their snapshots in it (CAN-6619 part 7).
   capabilityDelivery: true,
   locations: PRISMA_CLOUD_RUN_LOCATIONS,
-  // Loaded lazily: the resolver reads GitHub and the worktree create.
   checkouts: async (session, request) =>
     (
       await import('@/lib/web-core/cloud-run-checkout')
     ).webCoreCloudRunCheckouts.resolve(session, request),
   projectDefinitions: PRISMA_CLOUD_RUN_PROJECT_DEFINITIONS,
-  // The supervisor provisions repository project folders in their own run
-  // sandboxes (CAN-6672 part 2), and worktree and Cowork runs in that
-  // place's sandbox (part 3).
   runLocations: new Set(['project', 'cowork', 'worktree']),
   now: () => new Date(),
 });

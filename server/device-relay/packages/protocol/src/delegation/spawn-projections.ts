@@ -86,8 +86,6 @@ const taskIdsProperty = {
     'Open Feed task UUIDs this delegate should take over when it is admitted.',
 } as const;
 
-// Names and registration belong to each host's injected brand namespace.
-// These schemas are inert until an eligible parent surface registers them.
 export const CLAUDE_DELEGATION_SPAWN_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -154,7 +152,6 @@ export const CODEX_DELEGATION_SPAWN_SCHEMA = {
   },
 } as const;
 
-/** Feed-aware variants are selected only for a parent with Feed tools. */
 export const CLAUDE_DELEGATION_SPAWN_FEED_SCHEMA = {
   ...CLAUDE_DELEGATION_SPAWN_SCHEMA,
   properties: {
@@ -198,13 +195,10 @@ function withoutIsolation<TProperties extends { readonly isolation: unknown }>(
 }
 
 export interface DelegationSpawnProjectionOptions {
-  /** Whether this parent has the Feed tools and may hand off Feed task IDs. */
   readonly includeFeed?: boolean;
-  /** Trusted host surface. Omitted means the Code (worktree chat) surface. */
   readonly surface?: ManagedDelegationSurface;
 }
 
-/** Feed adds task IDs; Cowork and Advisor parents never see `isolation`. */
 export function getClaudeDelegationSpawnSchema(
   options: DelegationSpawnProjectionOptions = {},
 ): ClaudeDelegationSpawnSchema {
@@ -215,7 +209,6 @@ export function getClaudeDelegationSpawnSchema(
   return { ...schema, properties: withoutIsolation(schema.properties) };
 }
 
-/** Feed adds task IDs; Cowork and Advisor parents never see `isolation`. */
 export function getCodexDelegationSpawnSchema(
   options: DelegationSpawnProjectionOptions = {},
 ): CodexDelegationSpawnSchema {

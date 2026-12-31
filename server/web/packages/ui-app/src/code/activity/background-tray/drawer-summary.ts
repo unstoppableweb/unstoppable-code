@@ -6,7 +6,6 @@ import {
   type BackgroundTrayRunStatus,
 } from './RunRow';
 
-/** The leading dot while nothing runs: the most pressing state first. */
 export type DrawerDot =
   | 'needs-input'
   | 'failed'
@@ -15,10 +14,8 @@ export type DrawerDot =
   | 'succeeded';
 
 export interface DrawerSummary {
-  /** One line in priority order; empty when there is nothing to show. */
   readonly text: string;
   readonly running: number;
-  /** Agents waiting on an approval: they lead Needs you (D7). */
   readonly approvalAgents: readonly BackgroundTrayAgent[];
   readonly runningAgents: readonly BackgroundTrayAgent[];
   readonly needsInputRuns: readonly BackgroundTrayRun[];
@@ -26,13 +23,10 @@ export interface DrawerSummary {
   readonly pausedRuns: readonly BackgroundTrayRun[];
   readonly runningRuns: readonly BackgroundTrayRun[];
   readonly finishedRuns: readonly BackgroundTrayRun[];
-  /** The header's leading dot, or null while something runs. */
   readonly dot: DrawerDot | null;
-  /** More than one group has work, so the groups get labels. */
   readonly labelled: boolean;
 }
 
-/** A run kind's icon's corner dot: one waits on the user, or one failed. */
 export function runCornerDot(
   runs: readonly BackgroundTrayRun[],
 ): 'needs-input' | 'failed' | null {
@@ -44,7 +38,6 @@ export function runCornerDot(
   return runs.some((run) => run.status === 'failed') ? 'failed' : null;
 }
 
-/** What the drawer's header and groups show for its live work and runs. */
 export function summarizeDrawer(
   live: readonly BackgroundTask[],
   agents: readonly BackgroundTrayAgent[],

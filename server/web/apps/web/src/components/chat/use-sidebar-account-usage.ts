@@ -10,27 +10,17 @@ import {
   type SidebarAccountUsage,
 } from '@canopy/ui-app';
 import { useProviderUsageRefresh } from '@canopy/ui-app/provider-quotas';
-import type { DirectProviderUsageControls } from './use-direct-provider-usage';
+import {
+  isRetryableUsageOutage,
+  type DirectProviderUsageControls,
+} from './use-direct-provider-usage';
 
-/**
- * The account row's usage line and card on web (CAN-10864): the paired
- * computer's usage, derived by the builder desktop shares. Null, so no
- * line, without a computer's usage or with no account to list.
- *
- * Web has no sign-in for the computer's accounts, so the card offers no
- * Log in; Manage opens the account settings the rail's gear opens. Refresh
- * is the Usage panel's, offered only while the computer takes commands and
- * reads quotas. A refresh that fails withdraws the unverified usage, as the
- * panel's does (CAN-9909), and reads it once more, so the line comes back
- * when the computer answers.
- */
 export function useSidebarAccountUsage({
   projection,
   client,
   controls,
   commandsDisabled,
 }: {
-  /** The gated shell state's usage: absent while no computer's leg shows. */
   readonly projection: RemoteControlProviderUsageProjection | undefined;
   readonly client: CanopyClient | null;
   readonly controls: DirectProviderUsageControls | undefined;
@@ -54,9 +44,10 @@ export function useSidebarAccountUsage({
     },
     [handleRefreshFailure, load],
   );
-  const { refresh, refreshing } = useProviderUsageRefresh({
+  const { refreshProviders } = useProviderUsageRefresh({
     client: refreshClient,
     projection,
+    keepOnProviderFailure: isRetryableUsageOutage,
     ...(controls === undefined
       ? {}
       : {
@@ -81,10 +72,9 @@ export function useSidebarAccountUsage({
         ? null
         : {
             accounts: snapshot.accounts,
-            updatedAt: snapshot.updatedAt,
             onManage: () => router.push('/account'),
-            ...(canRefresh ? { onRefresh: refresh, refreshing } : {}),
+            ...(canRefresh ? { onOpen: refreshProviders } : {}),
           },
-    [snapshot, router, canRefresh, refresh, refreshing],
+    [snapshot, router, canRefresh, refreshProviders],
   );
 }

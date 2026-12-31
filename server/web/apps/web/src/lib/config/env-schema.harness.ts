@@ -1,14 +1,3 @@
-// ---------------------------------------------------------------------------
-// Test-only harness switches for the web app (CAN-8179).
-//
-// Every `CANOPY_PORTAL_E2E*` variable the web app reads, declared apart from
-// `env-schema.ts` so no runtime bundle carries the names: the server and the
-// workers bundle `env-schema.ts`, and nothing outside tests and the env
-// census may import this file. A production build strips every read of these
-// switches, and a production server refuses to start while one is set
-// (`test-switches.ts`). Each name must start with `CANOPY_PORTAL_E2E`.
-// ---------------------------------------------------------------------------
-
 import { settingBuilders } from './setting-kit';
 import type { SettingDefinition, SettingGroup } from './env-schema';
 
@@ -58,5 +47,3 @@ export const HARNESS_ENV_SETTINGS = {
     'Harness opt-in for the signed-out composer.',
   ),
 } satisfies Record<string, SettingDefinition>;
-
-export type HarnessSettingName = keyof typeof HARNESS_ENV_SETTINGS;

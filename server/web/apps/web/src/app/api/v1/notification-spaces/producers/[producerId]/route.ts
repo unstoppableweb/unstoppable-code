@@ -14,7 +14,6 @@ interface Context {
   params: Promise<{ producerId: string }>;
 }
 
-/** The desktop registers its own spaces and reads their saved choices. */
 export const POST = v1Route(
   'notification-spaces/producers/[producerId]',
   async (request: Request, context: Context): Promise<Response> => {

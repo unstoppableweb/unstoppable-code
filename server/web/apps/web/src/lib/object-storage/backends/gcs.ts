@@ -1,12 +1,3 @@
-// The Google Cloud Storage backend (CAN-7960): the hosted deployment's
-// storage, moved from the storage modules with their SDK call shapes intact.
-// Native SDK errors pass through unwrapped (`errors.ts` reads their `code`).
-//
-// The web E2E GCS stub (`tests/e2e/harness/gcsStub.mjs`) serves only
-// multipart uploads, media reads, metadata reads, prefix listing and deletes,
-// so `put` stays `resumable: false` and `get` stays `download()`. The golden
-// call-shape table in `object-storage/__tests__` pins every option here.
-
 import type { File, FileMetadata } from '@google-cloud/storage';
 import { getStorageClient } from '@/lib/gcp/runtime-storage';
 import type { EnvSource } from '@/lib/config/env';
@@ -24,18 +15,8 @@ import type {
 } from '../port';
 
 const GCS_PUBLIC_ORIGIN = 'https://storage.googleapis.com';
-/**
- * Resumable writes upload in chunks of this size (a multiple of 256 KiB). The
- * SDK buffers each chunk and sends it as a complete request with a known
- * length, instead of one request whose body streams from a slow producer for
- * the whole upload. It retries only transient failures (408, 429, 5xx,
- * connection resets) within its total retry window from the upload's start.
- * Costs up to one chunk of memory per open write stream, and the producer
- * waits one round trip per chunk.
- */
 export const GCS_RESUMABLE_CHUNK_BYTES = 8 * 1024 * 1024;
 
-/** Build the public HTTPS URL for an object in a public bucket. */
 export function gcsPublicUrl(bucket: string, key: string): string {
   return `${GCS_PUBLIC_ORIGIN}/${bucket}/${key}`;
 }
@@ -120,8 +101,6 @@ export function openObjectStore(
         options.metadata === undefined
           ? undefined
           : lowercaseMetadata(options.metadata);
-      // A Buffer goes to the SDK as is: `Buffer.from` would copy it, and
-      // callers such as shared artifacts hold their bytes once on purpose.
       await (
         await file(key)
       ).save(Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes), {
@@ -167,7 +146,9 @@ export function openObjectStore(
 
     async list(prefix) {
       assertValidObjectPrefix(prefix);
-      const [files] = await (await getStorageClient())
+      const [files] = await (
+        await getStorageClient()
+      )
         .bucket(bucketName())
         .getFiles({ prefix, autoPaginate: true });
       return files.map(toListing);
@@ -219,10 +200,6 @@ export function openObjectStore(
         ...(options.contentType === undefined
           ? {}
           : { contentType: options.contentType }),
-        // Bind the exact byte length (and any metadata) into the signed
-        // request so GCS rejects a PUT whose body or headers differ.
-        // Content-Length is CORS-safelisted, so the avatar flow needs no
-        // custom bucket CORS entry.
         extensionHeaders: headers,
       });
       return { url, method: 'PUT', headers };

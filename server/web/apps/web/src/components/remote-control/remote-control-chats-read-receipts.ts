@@ -1,12 +1,5 @@
 import type { RemoteControlStandaloneChatEntity } from './remote-control-types';
 
-/**
- * Chats the reader has read on the portal this session, keyed by chat id, each
- * with the `lastMessageAt` it had when it was read (`null` when it had none).
- *
- * These optimistic visual receipts bridge canonical acknowledgement latency.
- * Acknowledgement retries operate independently, against raw desktop state.
- */
 export type RemoteControlChatReadReceipts = ReadonlyMap<string, string | null>;
 
 type ReadStateChat = Pick<
@@ -18,7 +11,6 @@ function localChatIdentity(chat: ReadStateChat): string {
   return chat.localId;
 }
 
-/** Whether `receipt` still covers the chat's current output. */
 function receiptCovers(
   receipt: string | null | undefined,
   chat: ReadStateChat,
@@ -30,19 +22,6 @@ function receiptCovers(
   );
 }
 
-/**
- * Brings the receipts up to date with the latest projection.
- *
- * - The chat on screen is read once its turn has finished: an idle chat the
- *   desktop reports unread gets a receipt for its current output. A chat
- *   still running is not read yet, since its reply lands after the reader
- *   may have moved on.
- * - A receipt is dropped once the desktop stops reporting the chat unread,
- *   or the chat is gone, since there is nothing left for it to hide.
- *
- * Returns `receipts` itself when nothing changed, so a caller can store the
- * result without re-rendering.
- */
 export function updateRemoteControlChatReadReceipts<T extends ReadStateChat>(
   receipts: RemoteControlChatReadReceipts,
   chats: readonly T[],
@@ -68,10 +47,6 @@ export function updateRemoteControlChatReadReceipts<T extends ReadStateChat>(
   return next ?? receipts;
 }
 
-/**
- * Clears `hasUnread` on the chats a receipt still covers: read here, and with
- * no output since. Returns `chats` itself when no receipt applies.
- */
 export function applyRemoteControlChatReadReceipts<T extends ReadStateChat>(
   chats: T[],
   receipts: RemoteControlChatReadReceipts,

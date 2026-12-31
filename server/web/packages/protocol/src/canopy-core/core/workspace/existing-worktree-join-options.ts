@@ -32,11 +32,6 @@ export const CoreWorkspaceExistingWorktreeJoinCandidateSchema = z.strictObject({
   addsNewRepo: z.boolean(),
 });
 
-/**
- * Portable wire projection of a workspace group of candidate worktrees for an
- * existing-worktree join (CAN-9912). Host filesystem paths (`repoPath`) never
- * cross the wire; desktop projects single-repo `repoPath` locally.
- */
 export const CoreWorkspaceExistingWorktreeJoinGroupSchema = z.strictObject({
   workspaceId: CanopyIdentifierSchema,
   workspaceName: z.string().min(1).max(512),

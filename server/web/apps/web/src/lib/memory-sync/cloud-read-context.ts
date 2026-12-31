@@ -46,7 +46,6 @@ export async function trustedCloudReadAdmission(
   return resolveTrustedCloudMemoryAdmission(chat.chatId);
 }
 
-/** Write and delivery callers remain unqualified until their fences are wired. */
 export async function cloudReadAdmission(
   session: WebCoreSession,
   scope: CanopyWorkspaceScope,

@@ -1,62 +1,19 @@
-/**
- * Plays a demo in an app window's shadow root: a person working in the app
- * while the visitor watches. No app code runs. The window starts as its still
- * picture (`./generated/snapshot.generated.ts`); this module, loaded after
- * the window mounts, steps it through captured states of the real app
- * (`./generated/demo.generated.ts`) following a timeline
- * (`./demo-timelines.ts`).
- *
- * Rebuilt on 2026-12-03 (Daniil: "fully rebuilt, to make the demos cleaner",
- * "smooth and closer to real behaviour of the app without bubbles that are
- * jumping"). What moves is only what moves in the app's own chat:
- * - a change of state is applied in place, at once, as the app re-renders:
- *   a message appears at the end of the transcript, a status changes where
- *   it is, a menu opens. Nothing fades between states, glides to a new place
- *   or eases in; each state is the real app's DOM, so its own CSS
- *   transitions and animations (a menu's entry, spinners, the "Thinking"
- *   shimmer) run as they do there;
- * - the transcript stays at its end: when its content grows, it scrolls
- *   there smoothly (`pinned`), one scroll offset on one element;
- * - the answer arrives as the app streams text: in 32 ms beats, each new
- *   stretch fading in over 180 ms;
- * - the running turn's "Working for 3s" ticks every second;
- * - the composer shows a caret as the browser draws one, and the pointer
- *   puts the app's own hover, press and focus styles on what it points at.
- *
- * It plays once and stays on its last frame; `onEnd` then lets the page show
- * Replay, which starts again from the first view (it fades in, so the reset
- * is not seen as content jumping). The clock only runs while the window is
- * on screen, the tab is visible, and no other window on the page is more in
- * view. With reduced motion the last state shows at once, with no pointer.
- */
 import { applyPatch, restTranscript, type DemoData } from './demo-patch';
 import type { DemoStep } from './demo-timelines';
 
-/** A demo: its captured changes of state and its timeline. */
 export interface DemoScript {
   readonly data: DemoData;
   readonly timeline: readonly DemoStep[];
 }
 
 export interface DemoOptions {
-  /**
-   * Reduced motion: the demo's last state, shown at once (no pointer, no
-   * typing, no fades), and no `onEnd`.
-   */
   readonly instant?: boolean;
-  /** Called once the demo has played through. */
   readonly onEnd?: () => void;
 }
 
-/** The state a window shows before its demo when the data names none. */
 const DEFAULT_START = 'start';
 
-/**
- * One demo plays at a time on a page: of the windows on screen, the one most
- * in view (the first, when equal). The others hold their clocks.
- */
 const ON_SCREEN = new Map<symbol, number>();
-/** The window's share that must be on screen for the demo to run. */
 const VISIBLE_RATIO = 0.35;
 
 function leads(me: symbol): boolean {
@@ -71,60 +28,26 @@ function leads(me: symbol): boolean {
   return best === me;
 }
 
-/** Each window's first view, for replays. */
 const PRISTINE = new WeakMap<ShadowRoot, DocumentFragment>();
 
-/**
- * The newer macOS pointer (Daniil, 2026-12-01): the arrowhead alone, no tail,
- * with rounded corners, inverted (white with a dark edge) so it reads as the
- * demo's own pointer on the dark window. Its tip is at (1.5, 1.5) of the
- * drawing; `CURSOR_SCALE` makes it a quarter bigger than drawn. A soft
- * white halo sits behind it, under the dark edge shadow, so it reads on the
- * dark window as a gentle glow, not a blur (Daniil, 2026-12-02: white glow).
- * Inside the window's shadow root, which is a picture of the desktop app, so
- * its colors are the picture's, not the page's tokens.
- */
 const CURSOR_SVG =
   '<svg width="18" height="20" viewBox="0 0 18 20" style="display:block;overflow:visible;filter:drop-shadow(0 0 6px rgb(255 255 255 / .4)) drop-shadow(0 0 2px rgb(255 255 255 / .3)) drop-shadow(0 1px 2px rgb(0 0 0 / .4))"><path d="M1.5 1.5v15.6l4.3-4.1h7.1L1.5 1.5z" fill="#fff" stroke="#000" stroke-opacity=".85" stroke-width="1.25" stroke-linejoin="round"/></svg>';
 const CURSOR_TIP = 1.5;
 const CURSOR_SCALE = 1.25;
-/**
- * The pointer's tilt: it leans against its travel as it speeds up and swings
- * back past upright as it stops, a damped spring driven by its acceleration.
- * Never more than `TILT_MAX_DEG`, always about the tip.
- */
 const TILT_MAX_DEG = 8;
 const TILT_FREQUENCY_HZ = 2.6;
 const TILT_DAMPING = 0.32;
-/** Degrees of lean per px/ms² of acceleration. */
 const TILT_GAIN = 2600;
-/** How long the tilt is left to settle after a move ends, ms. */
 const TILT_SETTLE_MS = 700;
 
-/** The app's streaming text: a reveal at most every 32 ms, each fading in over 180 ms. */
 const STREAM_BEAT_MS = 32;
 const STREAM_FADE_MS = 180;
-/** The browser's caret: half a second on, half a second off, solid for a moment after a keystroke. */
 const CARET_BLINK_MS = 500;
-/**
- * The captured chat transcripts: one resting at its end (`e`, it overflows)
- * or at its top (`v`, it fits).
- */
 const TRANSCRIPTS = '[data-s="e"], [data-s="v"]';
-/**
- * How the transcript comes to rest after its content changed: the distance
- * left falls by 1/e every `PIN_MS` (most of the way in a third of a second,
- * the app's own scroll-to-section time), and under `PIN_REST_PX` it is there.
- * A change that moves it further than `PIN_MAX_SHARE` of its height is
- * another chat's content, not a scroll: it cuts, as the app does.
- */
 const PIN_MS = 110;
 const PIN_REST_PX = 0.3;
 const PIN_MAX_SHARE = 0.75;
-/** A replay's first view fades in. */
 const REPLAY_FADE_MS = 240;
-/** The pointer fades in when a demo starts, instead of popping in (Daniil,
- * 2026-12-03). Opacity only, so it never fights the pointer's transform. */
 const CURSOR_FADE_MS = 360;
 
 const PLAYER_CSS =
@@ -140,7 +63,6 @@ function easeInOut(t: number): number {
   return t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2;
 }
 
-/** "9s", "1m 14s", "2m": the app's own work duration format. */
 function workDuration(seconds: number): string {
   if (seconds < 60) return `${String(seconds)}s`;
   const minutes = Math.floor(seconds / 60);
@@ -171,10 +93,6 @@ interface HeldStates {
   focus: string | null;
 }
 
-/**
- * An answer about to stream in (`startStream`): its element, what is hidden
- * in it until its text arrives, what follows it and waits, and its text.
- */
 interface OpenStream {
   readonly answer: Element;
   readonly inside: readonly Element[];
@@ -190,12 +108,6 @@ interface WindowBox {
   readonly scale: number;
 }
 
-/**
- * Plays the demo once in `root` (the window's shadow root, holding its still
- * view) and stays on its last frame (Daniil, 2026-12-01: no loop; Replay
- * plays it again), then calls `onEnd`. Returns a function that stops it early
- * and puts the still view back.
- */
 export function startDemo(
   root: ShadowRoot,
   script: DemoScript,
@@ -212,7 +124,6 @@ export function startDemo(
 
   let stopped = false;
 
-  // ---- The clock: runs only while the window is watched.
   let now = 0;
   let last = performance.now();
   let onScreen = false;
@@ -220,8 +131,6 @@ export function startDemo(
   const frameCallbacks = new Set<(time: number, delta: number) => void>();
   const watching = (): boolean =>
     onScreen && document.visibilityState === 'visible' && leads(me);
-  // The pointer's travel runs as a compositor animation (smooth even when the
-  // page is busy); it pauses and resumes with the demo's clock.
   let cursorAnimation: Animation | null = null;
   let pausedAnimation = false;
   const tick = (time: number): void => {
@@ -251,7 +160,6 @@ export function startDemo(
     new Promise((resolve) => {
       waiting.push({ at: now + ms, resolve });
     });
-  /** Calls `draw(progress 0..1)` every frame for `ms` of demo time. */
   const tween = (ms: number, draw: (progress: number) => void): Promise<void> =>
     new Promise((resolve) => {
       const from = now;
@@ -276,10 +184,6 @@ export function startDemo(
   );
   observer.observe(root.host);
 
-  // ---- States: the still view's DOM, and patches from one state to the next.
-  // A replay starts from the very beginning (Daniil, 2026-12-01): the
-  // window's first view is kept per root on the first play and put back on
-  // each later one, and the last play's leftovers go.
   for (const old of root.querySelectorAll(
     'style[data-pl-style], [data-pl-cursor], [data-pl-caret]',
   )) {
@@ -288,7 +192,6 @@ export function startDemo(
   const pristine = PRISTINE.get(root);
   if (pristine) {
     view.replaceChildren(pristine.cloneNode(true));
-    // The reset is one fade in, not content moving back to where it began.
     if (!instant) {
       view.animate([{ opacity: 0 }, { opacity: 1 }], {
         duration: REPLAY_FADE_MS,
@@ -300,7 +203,6 @@ export function startDemo(
   style.setAttribute('data-pl-style', '');
   style.textContent = PLAYER_CSS;
   root.appendChild(style);
-  /** Copies of the states a later change starts from (`via`). */
   const needed = new Set(
     Object.values(script.data.transitions).map((change) => change.via),
   );
@@ -312,8 +214,6 @@ export function startDemo(
   keep(startState);
   let current = startState;
 
-  // ---- What the pointer and the keyboard hold: the app's own hover, press
-  // and focus styles, through attributes the snapshot's CSS answers to.
   const targetElement = (name: string): HTMLElement | null =>
     [...view.querySelectorAll<HTMLElement>('[data-t]')].find((element) =>
       (element.getAttribute('data-t') ?? '').split(' ').includes(name),
@@ -330,7 +230,6 @@ export function startDemo(
     }
     return chain;
   };
-  /** Puts the held states on the DOM as it is now (a patch may have replaced the nodes). */
   const syncHeld = (): void => {
     for (const attribute of ['data-hv', 'data-ac', 'data-fw', 'data-f']) {
       for (const element of view.querySelectorAll(`[${attribute}]`)) {
@@ -348,7 +247,6 @@ export function startDemo(
     for (const element of focused) element.setAttribute('data-fw', '');
   };
 
-  // ---- The running turn's clock: "Working for 3s", a second at a time.
   let turnStartedAt: number | null = null;
   let clockShows = -1;
   const drawClock = (): void => {
@@ -364,7 +262,6 @@ export function startDemo(
   };
   frameCallbacks.add(drawClock);
 
-  // ---- The caret, where the browser would draw it.
   const caret = document.createElement('div');
   caret.setAttribute('data-pl-caret', '');
   caret.style.display = 'none';
@@ -377,9 +274,6 @@ export function startDemo(
       scale: frame.offsetWidth > 0 ? box.width / frame.offsetWidth : 1,
     };
   };
-  // Measured only when what it depends on changes (the field, a keystroke,
-  // the state, the window's size); each frame only blinks it. Measuring
-  // every frame forced a layout per frame and made the pointer stutter.
   let caretKey = '';
   let caretSize = 0;
   const caretResize = new ResizeObserver(() => {
@@ -406,7 +300,6 @@ export function startDemo(
       caret.style.display = 'none';
       return;
     }
-    // After the last character typed; in an empty field, before its first.
     const walker = document.createTreeWalker(field, NodeFilter.SHOW_TEXT);
     let lastText: Text | null = null;
     let firstText: Text | null = null;
@@ -418,7 +311,6 @@ export function startDemo(
       )
         continue;
       firstText ??= node;
-      // The field's hint ("@ to mention…") is not text in it.
       if (node.parentElement?.closest('[data-t~="placeholder"]')) continue;
       if (node.data.replace(/[​﻿]/g, '') !== '') lastText = node;
     }
@@ -429,7 +321,6 @@ export function startDemo(
     range.collapse(true);
     let rect: DOMRect | undefined = range.getClientRects()[0];
     if (!rect || rect.height === 0) {
-      // No box for an empty text: a character's box, at its start.
       const probe = lastText ?? firstText;
       if (probe && probe.data.length > 0) {
         range.setStart(probe, lastText ? probe.data.length - 1 : 0);
@@ -457,36 +348,14 @@ export function startDemo(
   };
   frameCallbacks.add(drawCaret);
 
-  // ---- The transcript stays at its end, and scrolls there smoothly.
-  /**
-   * How far below its resting place each transcript's content is drawn now,
-   * in the window's own pixels (negative: above it). It falls to nothing
-   * frame by frame (`settle`).
-   */
   const offsets = new Map<HTMLElement, number>();
-  /**
-   * How far above its resting place a transcript's content stays (negative,
-   * as in `offsets`): where a turn folds as its answer starts, its content
-   * got shorter, and what is above keeps its place instead of sinking; the
-   * answer then grows into that room (`pinned`, `startStream`).
-   */
   const lifts = new Map<HTMLElement, number>();
-  /** Each lifted transcript's own bottom padding (`drawOffset`). */
   const lifted = new Map<HTMLElement, number>();
-  /**
-   * Draws a transcript's content `offset` from its resting place. One
-   * resting at its end is really scrolled there, so the app's pinned turn
-   * headers stay pinned as when the app scrolls: below its place, it is
-   * scrolled back; above it (its content got shorter), room under its end
-   * holds it up. What that cannot give, and a transcript resting at its
-   * top, is one translate.
-   */
   const drawOffset = (content: HTMLElement, offset: number): void => {
     const scroller = content.parentElement;
     if (!scroller) return;
     let rest = offset;
     if (scroller.getAttribute('data-s') === 'e') {
-      // Its end is scroll offset 0 (it is laid out end first).
       if (offset > 0) {
         scroller.scrollTop = -offset;
         rest = offset + scroller.scrollTop;
@@ -526,13 +395,6 @@ export function startDemo(
     }
   };
   frameCallbacks.add(settle);
-  /**
-   * Makes a change to the window with every transcript keeping its place:
-   * what the change moves its content by (a message added at its end, a
-   * taller composer under it) is not drawn at once; the content starts where
-   * it was drawn and scrolls to rest. Read and written on the change's own
-   * task, before the browser paints, so it is never drawn at rest first.
-   */
   const pinned = (change: () => void): void => {
     if (instant) {
       change();
@@ -547,7 +409,6 @@ export function startDemo(
       }
     }
     change();
-    // Its resting place is worked out with nothing held back.
     for (const { content } of before) {
       if (content.isConnected) drawOffset(content, 0);
     }
@@ -563,7 +424,6 @@ export function startDemo(
       };
     });
     for (const { content, offset, limit } of reads) {
-      // What it was held up by stays held, less what the change grew it by.
       const was = lifts.get(content);
       const stays =
         was === undefined || offset >= 0 ? 0 : Math.max(offset, was);
@@ -579,7 +439,6 @@ export function startDemo(
       }
     }
   };
-  /** What a change just made shorter stays where it is drawn (see `lifts`). */
   const hold = (): void => {
     for (const [content, offset] of [...offsets]) {
       if (offset >= 0) continue;
@@ -588,7 +447,6 @@ export function startDemo(
     }
   };
 
-  /** Shows a captured state: a patch on what is showing, or on a copy of an earlier state. */
   const show = (id: string): void => {
     if (id === current) return;
     const change = script.data.transitions[`${current}>${id}`];
@@ -606,28 +464,23 @@ export function startDemo(
     });
   };
 
-  // ---- The pointer.
   const cursor = document.createElement('div');
   cursor.setAttribute('data-pl-cursor', '');
   cursor.innerHTML = CURSOR_SVG;
   const position = { x: 0, y: 0, press: 0, tilt: 0 };
   const placeAt = (x: number, y: number, tilt: number): string =>
     `translate(${String(x)}px,${String(y)}px) rotate(${String(tilt)}deg) scale(${String(CURSOR_SCALE)}) translate(${String(-CURSOR_TIP)}px,${String(-CURSOR_TIP)}px)`;
-  /** The press shrinks the drawing about its tip, apart from the travel's animation. */
   const drawPress = (): void => {
     const art = cursor.firstElementChild;
     if (art instanceof SVGElement) {
       art.style.transform = `scale(${String(1 - 0.1 * position.press)})`;
     }
   };
-  /** A target's point in the window's own pixels (it may be scaled on the page). */
   const pointOf = (name: string): { x: number; y: number } | null => {
     const target = targetElement(name);
     if (!target) return null;
     const { left, top, scale } = windowBox();
     const rect = target.getBoundingClientRect();
-    // A wide target (a text field) is pointed at past where its text will
-    // be, so the arrow never covers what is being typed.
     const dx = rect.width > 300 * scale ? rect.width * 0.72 : rect.width / 2;
     return {
       x: (rect.left + dx - left) / scale,
@@ -640,11 +493,7 @@ export function startDemo(
     held.hover = null;
     syncHeld();
     const from = { x: position.x, y: position.y };
-    // A slight arc, as a hand moves: the path bows by a tenth of its length.
     const bow = { x: -(to.y - from.y) * 0.1, y: (to.x - from.x) * 0.1 };
-    // The whole move, its tilt spring and the settle after it are worked out
-    // up front at 60 frames a second and handed to the compositor, so a busy
-    // page can't make the pointer stutter.
     const step = 1000 / 60;
     const travel = Math.max(2, Math.ceil(ms / step));
     const total = travel + Math.ceil(TILT_SETTLE_MS / step);
@@ -704,7 +553,6 @@ export function startDemo(
     held.hover = name;
     syncHeld();
   };
-  /** Down, `between` (what the click does), up: the app's pressed look holds for the press. */
   const press = async (name: string, between: () => void): Promise<void> => {
     held.press = name;
     syncHeld();
@@ -727,8 +575,6 @@ export function startDemo(
   frame.appendChild(caret);
   frame.appendChild(cursor);
 
-  // ---- Text that arrives over time.
-  /** The state's text in `target`, typed a character at a time. */
   const typeInto = async (
     name: string,
     state: string,
@@ -736,7 +582,6 @@ export function startDemo(
   ): Promise<void> => {
     let nodes: Text[] = [];
     let full: string[] = [];
-    // The state comes in with its field empty, in one change.
     pinned(() => {
       show(state);
       const field = targetElement(name);
@@ -750,12 +595,10 @@ export function startDemo(
     for (const [k, node] of nodes.entries()) {
       const text = full[k] ?? '';
       for (let length = 1; length <= text.length; length++) {
-        // A line more in the composer leaves the transcript less room.
         pinned(() => {
           node.data = text.slice(0, length);
         });
         typedAt = now;
-        // A natural rhythm: a beat longer after a word, a little unevenness.
         const beat = 1000 / cps;
         const typed = text[length - 1];
         await sleep(
@@ -765,20 +608,8 @@ export function startDemo(
       }
     }
   };
-  /**
-   * The state's answer (`data-t="answer"`) arriving as the app streams text:
-   * every beat the next stretch (to a word's end) appears in a span that
-   * fades in, and a stretch that has faded becomes plain text again. The
-   * transcript follows it as it grows. What the state shows after the
-   * answer in its transcript (a finished turn's row of actions) keeps its
-   * room and comes when the answer is in, so a demo can stream into the
-   * finished turn and nothing folds away at its end. The state comes in at
-   * once, on the caller's task (a click's press); `playStream` plays the
-   * rest.
-   */
   const startStream = (state: string, cps: number): OpenStream | null => {
     let open: OpenStream | null = null;
-    // The state comes in with its answer empty, as the app starts a reply.
     pinned(() => {
       show(state);
       const answer = targetElement('answer');
@@ -806,7 +637,6 @@ export function startDemo(
       for (const element of later) element.setAttribute('data-pl-later', '');
       open = { answer, inside, later, nodes, full, cps };
     });
-    // The turn's working rows fold as its answer starts: nothing sinks.
     hold();
     return open;
   };
@@ -832,7 +662,6 @@ export function startDemo(
       while (shown < text.length) {
         owed += (cps * STREAM_BEAT_MS) / 1000;
         let next = Math.min(text.length, shown + Math.max(1, Math.floor(owed)));
-        // To the end of the word.
         while (next < text.length && !/\s/.test(text[next] ?? ' ')) next++;
         owed -= next - shown;
         const span = document.createElement('span');
@@ -841,7 +670,6 @@ export function startDemo(
         const first = shown === 0;
         const after = anchor;
         pinned(() => {
-          // A paragraph or list item takes its room as its text starts.
           if (first) {
             for (
               let up: Element | null = node.parentElement;
@@ -882,8 +710,6 @@ export function startDemo(
         const name = step.click;
         let open: OpenStream | null = null;
         await press(name, () => {
-          // A click in a text field focuses it; Send leaves the focus in the
-          // composer, as the app does; a click anywhere else takes it away.
           if (name.endsWith('composer')) {
             held.focus = name;
             typedAt = now;
@@ -920,12 +746,10 @@ export function startDemo(
     cursorAnimation?.cancel();
     cursor.remove();
     caret.remove();
-    // Whatever was still scrolling is at rest.
     for (const content of offsets.keys()) {
       if (content.isConnected) drawOffset(content, lifts.get(content) ?? 0);
     }
     offsets.clear();
-    // What is held up stays so on the last frame.
     lifts.clear();
     for (const waiting of view.querySelectorAll('[data-pl-later]')) {
       waiting.removeAttribute('data-pl-later');
@@ -952,8 +776,6 @@ export function startDemo(
     clear();
     return (): void => undefined;
   }
-  // Played through: it stays on its last frame (no fade back to the first,
-  // Daniil 2026-12-01); only the pointer and the caret go.
   void run().then(() => {
     if (stopped) return;
     stopped = true;

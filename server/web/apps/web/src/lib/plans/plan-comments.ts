@@ -29,8 +29,6 @@ import {
 import { PlanParseError, PlanServiceError } from './plan-errors';
 
 const MAX_COMMENT_BODY_LENGTH = 16_384;
-// Anchor text fields are stored verbatim as JSONB and travel on every desktop
-// pull, so bound them. Generous enough not to reject a real anchored block.
 const MAX_ANCHOR_TEXT_LENGTH = 32_768;
 const MAX_ANCHOR_ID_LENGTH = 256;
 const MAX_HEADING_PATH_ENTRIES = 64;
@@ -63,7 +61,6 @@ function toDbAnchorState(
   return state === 'outdated' ? 'OUTDATED' : 'MATCHED';
 }
 
-/** Convert a wire anchor into a plain JSON object suitable for Prisma storage. */
 function toAnchorJson(anchor: PlanCommentAnchor): Prisma.InputJsonValue {
   const json: Record<string, Prisma.InputJsonValue> = { quote: anchor.quote };
   if (anchor.renderedText !== undefined)
@@ -79,10 +76,6 @@ function toAnchorJson(anchor: PlanCommentAnchor): Prisma.InputJsonValue {
   if (anchor.diagramKind !== undefined) json.diagramKind = anchor.diagramKind;
   return json;
 }
-
-// ---------------------------------------------------------------------------
-// Inbound merge (desktop push → server).
-// ---------------------------------------------------------------------------
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -220,11 +213,6 @@ function parseWireThread(value: unknown): WirePlanCommentThread {
   };
 }
 
-/**
- * Parse the optional `commentThreads` field of a create/update request the
- * owner's desktop pushes. Returns `undefined` when absent so callers can skip
- * the merge entirely.
- */
 export function parseInboundCommentThreads(
   value: unknown,
 ): WirePlanCommentThread[] | undefined {
@@ -240,13 +228,6 @@ export function parseInboundCommentThreads(
   return value.map(parseWireThread);
 }
 
-/**
- * Merge the owner's locally-authored comment threads into the server store
- * (CAN-393). Threads are upserted by `(planId, clientThreadId)`; comments are
- * created if absent by `(threadId, clientCommentId)` and NEVER overwritten, so
- * web-authored teammate comments are preserved untouched. Live status-race
- * reconciliation is deferred to CAN-394.
- */
 export async function syncInboundCommentThreads(
   tx: Prisma.TransactionClient,
   planId: number,
@@ -257,7 +238,6 @@ export async function syncInboundCommentThreads(
     return;
   }
 
-  // Resolve any remote author identities (external UUID → internal id) once.
   const remoteExternalIds = Array.from(
     new Set(
       threads
@@ -296,8 +276,6 @@ export async function syncInboundCommentThreads(
         plan: { connect: { id: planId } },
       },
       update: {
-        // The desktop owns anchor matching against plan content, so it stays
-        // authoritative for the anchor + state. Comments are never deleted.
         status: toDbThreadStatus(thread.status),
         anchor: toAnchorJson(thread.anchor),
         anchorState: toDbAnchorState(thread.anchorState),
@@ -329,23 +307,12 @@ export async function syncInboundCommentThreads(
             ? { authorUser: { connect: { id: authorUserId } } }
             : {}),
         },
-        // Never clobber an existing comment (it may be a teammate's).
         update: {},
       });
     }
   }
 }
 
-// ---------------------------------------------------------------------------
-// Web write surface (teammate authors / replies / resolves from the browser).
-// ---------------------------------------------------------------------------
-
-/**
- * Resolve a plan the caller may comment on. This is the single funnel all
- * three web comment mutations (`createPlanCommentThread` /
- * `replyToPlanCommentThread` / `setPlanCommentThreadStatus`) go through. A
- * caller without comment access gets the uniform 404.
- */
 async function loadCommentablePlan(
   user: CurrentCanopyApiUser,
   planId: string,
@@ -363,9 +330,6 @@ async function loadCommentablePlan(
 
   const ownerOrg = existingSharedResourceOwnerOrg(plan);
   if (ownerOrg.kind === 'unresolvable') {
-    // Fail CLOSED on a row we cannot classify, matching every other
-    // stored-owner path; the uniform 404 keeps the refusal indistinguishable
-    // from an unreadable plan.
     throw new PlanServiceError(404, 'Plan not found');
   }
 
@@ -386,11 +350,6 @@ async function reloadDetail(
   return toSharedPlanDetail(plan, user);
 }
 
-/**
- * Reload the detail and publish a post-commit `plan.detail` signal so any other
- * open viewer (web teammate or the owner's desktop) refetches. Best-effort:
- * `publishPlanDetailEvent` never throws, so a comment write is never affected.
- */
 async function reloadDetailAndPublish(
   user: CurrentCanopyApiUser,
   plan: SharedPlanRecord,
@@ -410,14 +369,11 @@ export interface CreateCommentThreadInput {
 }
 
 export interface CreatePlanCommentThreadOptions {
-  /** Settle a tool receipt in the transaction that creates the thread. */
   onCommit?: ToolReceiptHook;
-  /** Refuse the write if the plan no longer belongs to this organization. */
   expectedOwnerOrganizationId?: string | null;
 }
 
 export interface SetPlanCommentThreadStatusOptions {
-  /** Refuse the write if the plan no longer belongs to this organization. */
   expectedOwnerOrganizationId?: string | null;
 }
 
@@ -449,7 +405,6 @@ async function assertPlanOwnerOrganizationUnchanged(
   }
 }
 
-/** Author a new comment thread on a plan from the web (CAN-393). */
 export async function createPlanCommentThread(
   user: CurrentCanopyApiUser,
   planId: string,
@@ -463,8 +418,6 @@ export async function createPlanCommentThread(
       ? { quote: '', unanchored: true }
       : parseCommentAnchor(input.anchor);
 
-  // Bound the number of threads a reader can add to a plan (mirrors the
-  // desktop-push cap), so a teammate cannot flood the owner's local store.
   const threadCount = await prisma.sharedPlanCommentThread.count({
     where: { planId: plan.id },
   });
@@ -519,7 +472,6 @@ export async function createPlanCommentThread(
   return reloadDetailAndPublish(user, plan);
 }
 
-/** Reply to an existing comment thread from the web (CAN-393). */
 export async function replyToPlanCommentThread(
   user: CurrentCanopyApiUser,
   planId: string,
@@ -555,7 +507,6 @@ export async function replyToPlanCommentThread(
   return reloadDetailAndPublish(user, plan);
 }
 
-/** Open or resolve a comment thread from the web (CAN-393). */
 export async function setPlanCommentThreadStatus(
   user: CurrentCanopyApiUser,
   planId: string,

@@ -5,10 +5,6 @@ export interface ProblemCopy {
   readonly retry: boolean;
 }
 
-/**
- * What a failed read means to the person, and whether retrying can help. A
- * failed list is one sentence: its Try again capsule says the rest.
- */
 export function problemCopy(
   problem: LedgerViewProblem,
   subject: 'list' | 'entry',

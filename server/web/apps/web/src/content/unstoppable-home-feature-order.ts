@@ -3,7 +3,6 @@ export const HOME_FEATURE_HEADING_LINES = [
   'in your head',
 ] as const;
 
-/** Stable identities for the verbatim homepage feature rows. */
 export const HOME_FEATURE_ORDER = [
   'tools',
   'review',

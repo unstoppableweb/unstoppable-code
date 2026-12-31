@@ -11,14 +11,9 @@ import type { LedgerDensity } from './ledger-entry-slots';
 export interface LedgerThreadListSkeletonProps {
   readonly density: LedgerDensity;
   readonly rows?: number;
-  /** Placement only: margin and flex participation. */
   readonly className?: string;
 }
 
-/**
- * Entries are tall (about 150px), so three fill a side panel and leave room
- * below them for the slow-load note.
- */
 const DEFAULT_ROWS = 3;
 
 const SAMPLE_TIME = '2026-01-01T12:00:00.000Z';
@@ -38,11 +33,6 @@ const SAMPLE_ACTORS: Readonly<Record<string, LedgerActorLabel>> = {
   },
 };
 
-/**
- * Plain samples: a title and two or three lines of body, with no lists,
- * files or highlights, so each entry draws as avatar, header, title, body
- * and actions.
- */
 const SAMPLE_BODIES = [
   'The retry test races the payment stub and asserts before the second attempt settles. Wait on the settled event instead of a fixed timeout.',
   'The upload finished, but the status check keeps returning in progress. Retry with backoff and give up after ten minutes.',
@@ -72,13 +62,6 @@ function sampleEntry(index: number): LedgerEntrySearchItem {
 
 const noop = (): void => undefined;
 
-/**
- * Feed entries that have not arrived: `LedgerThreadList` itself, rendered
- * from plain samples inside the measured `Skeleton`, so the bars sit where
- * the entries will. "Loading entries" is announced to assistive technology
- * only. Wrap it in `DelayedLoadingPlaceholder` so a fast read never flashes
- * it.
- */
 export function LedgerThreadListSkeleton({
   density,
   rows = DEFAULT_ROWS,

@@ -23,8 +23,6 @@ import { CLOUD_RUN_LEDGER_RUN_KEY } from '@/lib/web-core/cloud-run-session-id';
 const log = loggerFor('cloud/sandbox-settlement');
 
 const MAX_ACCOUNTS_PER_SWEEP = 500;
-// Twenty batches at Core's 10s facade timeout bound the Core wait to 200s,
-// inside the route's 900s server budget and the CronJob's 960s curl budget.
 const MAX_CONCURRENT_ACCOUNTS = 25;
 
 interface SettlementAccount {
@@ -189,8 +187,6 @@ async function flushPendingCharge(
     typeof capturedFundingOrganizationId === 'number'
       ? capturedFundingOrganizationId
       : null;
-  // Legacy pending metadata predates request-time capture. Re-derive only from
-  // its recorded workspace; unmapped harness sandboxes remain wallet-only.
   if (capturedFundingOrganizationId === undefined) {
     const workspaceExternalId = metadata['workspaceExternalId'];
     if (typeof workspaceExternalId === 'string') {
@@ -279,26 +275,6 @@ const WORKSPACE_OWNER_SELECT = {
   ownerOrganization: { select: { id: true, externalId: true } },
 } as const;
 
-/**
- * The project a Core sandbox's usage belongs to, or null when no project of
- * the account claims it (the usage then settles against the wallet only).
- *
- * A Cowork project owns one shared sandbox (`coreSandboxId`). A repository
- * project (REG-3022) owns one sandbox per worktree: the worktree's current
- * sandbox, every sandbox it retired (a rebuild's predecessor, or a candidate
- * Core created that the row could not hold as current), both recorded where
- * purge reaches them, and a running rebuild's candidate (C3), which the
- * recovery progress names until the cutover makes it current. Pending provisioning claims and unproven sandbox ids are
- * deliberately not identities: a claim names a deterministic sandbox name, not
- * a Core id, and an unproven id is by definition not provably this worktree's.
- * Successful retired cleanup prunes its list only after recording the sandbox
- * in the repository checkpoint journals in the same transaction. Those keys
- * remain after ref cleanup and purge, unlike the bounded deletion marks, and
- * preserve the project identity for usage finalized after the Core delete.
- * Everything is scoped to the account, so another account's rows never match.
- * Lookup errors must propagate: treating an outage as an unknown sandbox would
- * permanently charge the wallet and advance the watermark on the wrong owner.
- */
 async function workspaceForSandbox(
   accountId: number,
   coreSandboxId: string,
@@ -316,8 +292,6 @@ async function workspaceForSandbox(
       OR: [
         { coreSandboxId },
         { retiredCoreSandboxIds: { has: coreSandboxId } },
-        // A rebuild's candidate before its cutover (C3): recorded only in
-        // the recovery progress until it becomes the current sandbox.
         {
           recoveryProgress: {
             path: ['candidate', 'sandboxId'],
@@ -362,22 +336,12 @@ async function workspaceForSandbox(
   return null;
 }
 
-/** The cloud run a run sandbox was created for (CAN-6881). */
 interface SandboxRun {
   readonly operationId: string;
   readonly incarnation: number;
-  /** The organization that owns the run; null for a person's own run. */
   readonly ownerOrganization: { id: number; externalId: string } | null;
 }
 
-/**
- * The cloud run a Core sandbox belongs to, or null when it is no run's.
- * The run supervisor records each run sandbox it creates; worktree and
- * Cowork runs start in their place's sandbox, which `workspaceForSandbox`
- * finds instead. A run of an organization the account's person runs funds
- * the sandbox from that organization's pool, as its model calls are.
- * Lookup errors propagate, as for workspaces.
- */
 async function runForSandbox(
   coreSandboxId: string,
 ): Promise<SandboxRun | null> {
@@ -466,20 +430,12 @@ async function settleFinalizedUsage(
     return;
   }
 
-  // A cloud run's sandbox is billed to the run (CAN-6881); any other to the
-  // project that owns it, if one does.
   const run = await runForSandbox(usage.coreSandboxId);
   const workspace =
     run === null
       ? await workspaceForSandbox(account.id, usage.coreSandboxId)
       : null;
 
-  // The payer is decided per delta from the account's state now, not per
-  // turn. A 0-credit Personal workspace on its own key or gateway may be paid
-  // by the own-key compute allowance; a cloud run, an organization's
-  // workspace, a sandbox with no known workspace, a spendable wallet, and any
-  // delta the allowance can't cover (cap crossed, key removed or rejected,
-  // flag off) pay with credits as before, which can overdraw.
   if (
     run === null &&
     workspace !== null &&
@@ -510,8 +466,6 @@ async function settleFinalizedUsage(
     ...(workspace === null
       ? {}
       : { workspaceExternalId: workspace.externalId }),
-    // The key `core.cost.cloudRun.get` and the run's caps read the charge by
-    // (`ai_credit_ledger_entries_cloud_run_idx`).
     ...(run === null
       ? {}
       : {
@@ -558,19 +512,6 @@ async function settleFinalizedUsage(
   else result.chargedSettlements += 1;
 }
 
-/**
- * Records an allowance-paid delta: in one transaction, advance the watermark
- * with the compare-and-set and, only if it moved one row, add the delta to
- * this UTC month's usage. No pending charge and no ledger row. A replayed
- * sweep fails the compare-and-set and records nothing.
- *
- * The usage is the USD value of the same `charge` a credits user would have
- * been debited (the one credits-to-USD conversion), so the cap and the bill
- * use one number. A delta counts in the UTC month it settles in, even if the
- * sandbox ran across the boundary. The cap is soft: the delta that crosses it
- * is absorbed in full, and sandboxes settling at the same moment can each
- * absorb one before the next decision sees the cap reached.
- */
 async function settleWithOwnKeyAllowance(
   account: SettlementAccount,
   row: SettlementRow,
@@ -700,7 +641,6 @@ async function settleAccount(
   }
 }
 
-/** Sweep every configured cloud account, isolating failures account by account. */
 export async function runSandboxSettlementSweep(
   options: SandboxSettlementSweepOptions = {},
 ): Promise<SandboxSettlementSweepResult> {
@@ -747,19 +687,11 @@ export async function runSandboxSettlementSweep(
           accountId: account.id,
           coreContextAccountId: account.coreContextAccountId,
           error: error instanceof Error ? error.message : String(error),
-          // `DebitWithOrgFallbackError.code` marks a PERMANENT refusal (an
-          // over-long key, or a partial split whose organization cannot be
-          // recovered). Without surfacing it, those are indistinguishable in
-          // logs from a transient database blip the next sweep would clear, and
-          // the typed error buys nothing.
           ...(error instanceof DebitWithOrgFallbackError
             ? { failureCode: error.code, permanent: true }
             : {}),
         });
       } finally {
-        // Rotate failures too: an unavailable Core account must not monopolize
-        // the bounded batch. Compare timestamps so overlapping sweeps cannot
-        // move an account's scheduling watermark backwards.
         try {
           await prisma.cloudAccount.updateMany({
             where: {

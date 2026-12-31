@@ -1,11 +1,3 @@
-// Route bodies for `/api/v1/settings/telegram-links/**` (CAN-9005). The read,
-// Connect and Change computer are not found unless Telegram is offered to the
-// person (its flag is on and this deployment has the bot). Disconnect and
-// Pause act only on the caller's own active link and stay available while the
-// flag is off, so a person can always stop and end a link; Resume needs it
-// on. An agent never calls these: an agent never grants its own access
-// (agent-actions allowlist).
-
 import 'server-only';
 import {
   accountTelegramLinkMoveInputSchema,
@@ -50,7 +42,6 @@ function writeResponse(result: TelegramLinkWriteResult): Response {
   }
 }
 
-/** `account.telegram.link.read`. */
 export async function handleTelegramLinksRead(
   request: Request,
 ): Promise<Response> {
@@ -62,10 +53,6 @@ export async function handleTelegramLinksRead(
   });
 }
 
-/**
- * `account.telegram.link.start`: Connect Telegram for one of the person's
- * computers. A refusal is a 200 result the dialog shows, not an error.
- */
 export async function handleTelegramLinkStart(
   request: Request,
 ): Promise<Response> {
@@ -85,7 +72,6 @@ export async function handleTelegramLinkStart(
   return Response.json(started, { headers: NO_STORE });
 }
 
-/** `account.telegram.link.remove`: Disconnect. */
 export async function handleTelegramLinkRemove(
   request: Request,
   linkId: string,
@@ -96,7 +82,6 @@ export async function handleTelegramLinkRemove(
   return writeResponse(await removeAccountTelegramLink(auth.user.id, linkId));
 }
 
-/** `account.telegram.link.pause`: Pause or Resume. */
 export async function handleTelegramLinkPause(
   request: Request,
   linkId: string,
@@ -106,7 +91,6 @@ export async function handleTelegramLinkPause(
   if (!UUID_PATTERN.test(linkId)) return jsonError(404, 'Not found');
   const body = await parseJsonBody(request, { maxBytes: 1024 });
   if (!body.ok) return body.response;
-  // The path names the link; the body can't.
   const input = accountTelegramLinkPauseInputSchema.safeParse({
     ...bodyObject(body.body),
     linkId,
@@ -123,7 +107,6 @@ export async function handleTelegramLinkPause(
   );
 }
 
-/** `account.telegram.link.move`: Change computer. */
 export async function handleTelegramLinkMove(
   request: Request,
   linkId: string,

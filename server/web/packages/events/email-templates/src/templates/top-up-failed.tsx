@@ -11,8 +11,6 @@ export const topUpFailedTemplate: RenderableTemplate<TopUpFailedPayload> = {
   render(payload, { greetingToken, publicBaseUrl, brandDisplayName, logoUrl }) {
     const amount = formatUsd(payload.amountUsd);
     const detailRows: DetailRow[] = [{ label: 'Amount', value: amount }];
-    // The reason is nullable here; only render a (safe-mapped) reason row when
-    // one is present, so a null reason is omitted rather than asserting a cause.
     if (payload.reason !== null) {
       detailRows.push({
         label: 'Reason',

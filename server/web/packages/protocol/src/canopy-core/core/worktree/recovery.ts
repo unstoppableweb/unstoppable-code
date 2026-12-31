@@ -14,20 +14,10 @@ import {
   CanopyQueryRetryDirectiveSchema,
 } from '../../errors';
 import { WorktreeRecoveryDescriptionSchema } from '../../../remote-control/shell/worktree-discard-schemas';
-// The routes' DTOs carry retained setup output past 32 KiB, as the listing's do.
 import { CoreCloudJsonValueSchema } from '../workspace/reads';
-
-/*
- * A cloud worktree's recovery and a cloud worktree's or repository project's
- * provisioning retry (CAN-6110). The web core serves them over the
- * `/api/cloud` routes' services; like the other web-only registries they stay
- * out of the composed registries, so the desktop dispatcher answers
- * `capability_unavailable`.
- */
 
 const id = z.string().min(1).max(512);
 const revision = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
-/** The route's `Retry-After`, set exactly while the work is still pending. */
 const retryAfterMs = z.number().int().positive().optional();
 const target = {
   worktreeId: id,
@@ -35,7 +25,6 @@ const target = {
 };
 const keyed = CanopyRequestMetadataSchema.extend({ idempotencyKey: id });
 
-/** The recover route's body, one action per call, plus the worktree. */
 export const CoreWorktreeRecoverParamsSchema = z.union([
   z.strictObject({
     ...target,
@@ -56,7 +45,6 @@ export const CoreWorktreeRecoverParamsSchema = z.union([
   z.strictObject({
     ...target,
     verify: z.literal(true),
-    /** Consent to the billable resume of a stopped sandbox. */
     wake: z.boolean().optional(),
   }),
 ]);
@@ -65,7 +53,6 @@ export type CoreWorktreeRecoverParams = z.output<
 >;
 
 export const CoreWorktreeRecoverResultSchema = z.strictObject({
-  /** The route's worktree as it sends it; null once purged. */
   worktree: CoreCloudJsonValueSchema,
   pending: z.boolean(),
   verification: z
@@ -81,9 +68,7 @@ export const CoreWorktreeRetryParamsSchema = z.strictObject({
 
 export const CoreWorktreeRetryResultSchema = z.strictObject({
   pending: z.boolean(),
-  /** The route's worktree as it sends it. */
   worktree: CoreCloudJsonValueSchema,
-  /** The worktree's first chat; null while pending. */
   chat: CoreCloudJsonValueSchema,
   retryAfterMs,
 });
@@ -94,12 +79,10 @@ export const CoreWorkspaceRepositoryRetryParamsSchema = z.strictObject({
 });
 
 export const CoreWorkspaceRepositoryRetryResultSchema = z.strictObject({
-  /** The route's repository as it sends it. */
   repository: CoreCloudJsonValueSchema,
   retryAfterMs,
 });
 
-/** The route's refusal: its status as the kind, its code in `details`. */
 export const CoreWorktreeRecoverErrorSchema = CanopyErrorPayloadSchema.extend({
   code: z.never().optional(),
   retry: CanopyQueryRetryDirectiveSchema,
@@ -168,8 +151,16 @@ export const WorktreeRecoveryListResultSchema = z.object({
       }),
     )
     .optional(),
+  archiving: z
+    .array(
+      z.object({
+        operationId: z.string().uuid(),
+        worktreeId: id,
+        createdAt: z.string(),
+      }),
+    )
+    .optional(),
   check: z.enum(['ok', 'journal-evidence-unreadable']),
-  // Older controllers strip this field; extending the required check enum rejects the entire list.
   unreadableEvidence: z.literal('receipts').optional(),
 });
 export type WorktreeRecoveryListParams = z.infer<
@@ -179,7 +170,6 @@ export type WorktreeRecoveryListResult = z.infer<
   typeof WorktreeRecoveryListResultSchema
 >;
 
-/** Desktop in-process only until archive orchestration and evidence ports move with CAN-4098. */
 export const CORE_WORKTREE_RECOVERY_QUERIES = {
   'core.worktree.recovery.list': defineCanopyQuery({
     plane: 'core',
@@ -230,7 +220,6 @@ export type WorktreeRecoveryResolveResult = z.infer<
   typeof WorktreeRecoveryResolveResultSchema
 >;
 
-/** Exact reviewed operation; no caller-supplied filesystem or Git targets. */
 export const WorktreeRecoveryFinishParamsSchema = z.strictObject({
   workspaceId: id,
   operationId: z.string().uuid(),
@@ -256,7 +245,6 @@ export type WorktreeRecoveryFinishResult = z.infer<
   typeof WorktreeRecoveryFinishResultSchema
 >;
 
-/** CAN-7014: the exact reviewed copy set; no caller-supplied filesystem target. */
 export const WorktreeRecoverySetAsideParamsSchema = z.strictObject({
   workspaceId: id,
   operationId: z.string().uuid(),
@@ -268,9 +256,7 @@ export const WorktreeRecoverySetAsideResultSchema = z.discriminatedUnion(
     z.strictObject({
       status: z.literal('set-aside'),
       operationId: z.string().uuid(),
-      /** Journal file names only, as they now appear in the quarantine folder. */
       quarantinedNames: z.array(z.string().min(1).max(512)).min(1),
-      /** The single copy must be restored to its original name, never the tagged name. */
       putBackCopies: z
         .array(
           z.strictObject({
@@ -279,9 +265,7 @@ export const WorktreeRecoverySetAsideResultSchema = z.discriminatedUnion(
           }),
         )
         .min(1),
-      /** Display-only destination folder for manual put-back. */
       journalLocationLabel: z.string(),
-      /** Display-only and portable (`<data>/…`); never a host path. */
       quarantineLocationLabel: z.string(),
     }),
     z.strictObject({
@@ -298,7 +282,6 @@ export const WorktreeRecoverySetAsideResultSchema = z.discriminatedUnion(
       status: z.literal('interrupted'),
       operationId: z.string().uuid(),
       check: z.literal('unconfirmed'),
-      /** Rename happened, but durability or put-back could not be confirmed. */
       moved: z
         .strictObject({
           originalName: z.string().min(1).max(255),
@@ -307,7 +290,6 @@ export const WorktreeRecoverySetAsideResultSchema = z.discriminatedUnion(
           quarantineLocationLabel: z.string(),
         })
         .optional(),
-      /** An unused destination reservation whose removal could not be confirmed. */
       reservation: z
         .strictObject({
           quarantinedName: z.string().min(1).max(512),

@@ -1,27 +1,5 @@
-// ---------------------------------------------------------------------------
-// Model Markdown as Telegram HTML, and long text split to Telegram's limit
-// (CAN-9005).
-//
-// Telegram HTML rather than MarkdownV2 (the design doc): MarkdownV2's escaping
-// rules reject a send over one stray character, while HTML needs only `&`,
-// `<` and `>` escaped. The converter is hand-written and small, like Slack's:
-// every text token is escaped, and the only tags in the output are the ones
-// built here (`b`, `i`, `s`, `code`, `pre`, `a`, `blockquote`), so model text
-// can never produce markup of its own. A link is kept only for an `http(s)`
-// address whose text doesn't read as another host; otherwise the address is
-// shown. Headings become bold lines, list markers become bullets, and tables
-// stay as preformatted text, since Telegram has none of those.
-//
-// `splitTelegramHtml` cuts rendered HTML into messages within the limit at
-// line breaks where it can, closing the tags open at a cut and reopening them
-// in the next message, and never inside a tag or an entity.
-//
-// Pure: no I/O, never throws.
-// ---------------------------------------------------------------------------
-
 import { TELEGRAM_MESSAGE_MAX } from './capabilities';
 
-/** Escapes the three characters Telegram HTML reserves. */
 export function escapeTelegramHtml(value: string): string {
   return value
     .replaceAll('&', '&amp;')
@@ -33,10 +11,8 @@ function escapeAttribute(value: string): string {
   return escapeTelegramHtml(value).replaceAll('"', '&quot;');
 }
 
-/** The longest link address kept as a link; a longer one is shown as text. */
 const LINK_URL_MAX = 1_000;
 
-/** Emphasis nesting the converter follows; deeper markers stay as text. */
 const MAX_INLINE_DEPTH = 3;
 
 function safeUrl(raw: string): string | null {
@@ -61,7 +37,6 @@ function hostOf(value: string): string | null {
   }
 }
 
-/** Link text that names a host other than the target's disguises the link. */
 function disguisesLink(text: string, url: string): boolean {
   const target = hostOf(url);
   for (const word of text.split(/\s+/)) {
@@ -87,13 +62,11 @@ function isWordChar(char: string | undefined): boolean {
   return char !== undefined && /[A-Za-z0-9]/.test(char);
 }
 
-/** Inline Markdown on one line, as Telegram HTML. */
 function inline(line: string, depth = 0): string {
   let out = '';
   let i = 0;
   while (i < line.length) {
     const char = line[i];
-    // Code span: everything inside is literal.
     if (char === '`') {
       const end = line.indexOf('`', i + 1);
       if (end > i + 1) {
@@ -102,7 +75,6 @@ function inline(line: string, depth = 0): string {
         continue;
       }
     }
-    // Link: [text](url)
     if (char === '[') {
       const close = line.indexOf('](', i + 1);
       const end = close < 0 ? -1 : line.indexOf(')', close + 2);
@@ -133,7 +105,6 @@ function inline(line: string, depth = 0): string {
         const { marker, tag } = emphasis;
         const start = i + marker.length;
         const end = line.indexOf(marker, start + 1);
-        // `_` inside a word (snake_case) isn't emphasis.
         const intraword =
           marker.startsWith('_') &&
           (isWordChar(line[i - 1]) || isWordChar(line[end + marker.length]));
@@ -163,7 +134,6 @@ const ORDERED = /^(\s*)(\d{1,9})[.)]\s+(\S.*)$/;
 const RULE = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/;
 const TABLE_ROW = /^\s*\|.*\|\s*$/;
 
-/** Model Markdown as Telegram HTML. */
 export function markdownToTelegramHtml(source: string): string {
   const lines = source.replace(/\r\n?/g, '\n').split('\n');
   const out: string[] = [];
@@ -229,7 +199,6 @@ export function markdownToTelegramHtml(source: string): string {
     .trim();
 }
 
-/** The text a person reads, for counting against a budget. */
 export function telegramHtmlTextLength(html: string): number {
   return html.replace(/<[^>]*>/g, '').replace(/&(?:amp|lt|gt|quot);/g, '_')
     .length;
@@ -253,13 +222,6 @@ function tokenize(html: string): HtmlToken[] {
   return tokens;
 }
 
-/**
- * Rendered HTML in messages of at most `max` characters each (the length
- * Telegram counts is the text after entities are parsed, which is never more
- * than the HTML's length, so this is conservative). Cuts at the last line
- * break that fits, else the last space, else anywhere outside a tag or an
- * entity. Tags open at a cut are closed there and reopened after it.
- */
 export function splitTelegramHtml(
   html: string,
   max: number = TELEGRAM_MESSAGE_MAX,
@@ -276,7 +238,6 @@ export function splitTelegramHtml(
       .map((tag) => `</${tag.name}>`)
       .join('');
   const reopening = (): string => open.map((tag) => tag.raw).join('');
-  // Room for the tags a cut has to close.
   const budget = (): number => max - closing().length;
 
   const flush = (): void => {
@@ -286,8 +247,6 @@ export function splitTelegramHtml(
     current = reopening();
   };
 
-  // Tags whose markup alone takes too much of a message are dropped, with
-  // their closing tag, so reopening them can never fill a message.
   const dropped: string[] = [];
   for (const token of tokens) {
     if (token.kind === 'open') {
@@ -315,10 +274,7 @@ export function splitTelegramHtml(
     while (current.length + text.length > budget()) {
       const room = budget() - current.length;
       if (text.startsWith('&') || room <= 0) {
-        // An entity is never cut; a full message moves on.
         flush();
-        // Reopened tags leave no room even for this: carry on without them,
-        // so the loop always makes progress.
         if (current.length + Math.min(text.length, 8) > budget()) {
           open = [];
           current = '';

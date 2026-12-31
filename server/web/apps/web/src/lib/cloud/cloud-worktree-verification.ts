@@ -1,22 +1,3 @@
-// ---------------------------------------------------------------------------
-// Verifying a repository worktree's sandbox (REG-3022 C3). Server-only.
-//
-// Verification (`verifyCloudWorktreeSandboxJob`) is a short job under the
-// worktree's one lease (D10). A non-waking `getSandbox` decides first:
-// - A confirmed loss makes the sticky marker (`sandboxRecoveryNeededAt`):
-//   Core's `SANDBOX_RECOVERY_NEEDED`, a missing checkout
-//   (`SANDBOX_CHECKOUT_MISSING`), a DELETED sandbox, or a confirmed 404 of the
-//   recorded sandbox. Transport, auth, rate limits and 5xx are never a loss.
-// - A STOPPED sandbox defers verification: it is not proof that `.git`
-//   survived, and only the caller's explicit `wake` checks a resumed
-//   generation.
-// - Otherwise the checkout is read through the worktree's git control
-//   session. A changed provider generation is checked this way, never taken
-//   as loss. A healthy checkout records its actual HEAD, branch and upstream
-//   (a branch the user switched to is metadata drift, not grounds to rebuild)
-//   and a restored worktree (still ARCHIVED from its archive) is READY again.
-// ---------------------------------------------------------------------------
-
 import {
   CORE_CONTRACT_VIOLATION,
   CoreApiError,
@@ -68,7 +49,6 @@ import { hasWorktreeSetupAttempt } from './cloud-worktree-setup-status';
 
 const log = loggerFor('cloud-worktree-verification');
 
-/** What a verification decided; only `lost` set (or found) the marker. */
 export type CloudWorktreeVerification =
   | { readonly kind: 'verified'; readonly generation: string }
   | { readonly kind: 'deferred' }
@@ -91,15 +71,12 @@ interface VerifyJob {
   readonly coreAccountId: string;
   readonly guard: WorktreeJobGuard;
   readonly wake: boolean;
-  /** Aborts the job's Core reads (the cloud sweep's deadline, C5). */
   readonly signal: AbortSignal | undefined;
 }
 
-/** Non-waking sandbox reads a woken verification makes while Core settles it. */
 const WAKE_SETTLE_POLLS = 20;
 const WAKE_SETTLE_INTERVAL_MS = 1_000;
 
-/** Statuses Core holds until something changes them. */
 const SETTLED_SANDBOX_STATUSES: ReadonlySet<string> = new Set([
   'READY',
   'STOPPED',
@@ -107,7 +84,6 @@ const SETTLED_SANDBOX_STATUSES: ReadonlySet<string> = new Set([
   'DELETED',
 ]);
 
-/** The loss a sandbox read confirms, if any. */
 function lossOf(detail: SandboxDetail): string | null {
   if (detail.status === 'DELETED') return 'SANDBOX_DELETED';
   if (
@@ -124,7 +100,6 @@ function lossOf(detail: SandboxDetail): string | null {
     : null;
 }
 
-/** Records the sticky loss marker for the job's guard. */
 async function markLost(
   job: VerifyJob,
   code: string,
@@ -158,7 +133,6 @@ export type SandboxDetail = Awaited<
   ReturnType<CloudWorktreeRecoveryCorePort['getSandbox']>
 >;
 
-/** The non-waking sandbox read every verification starts with. */
 async function probeSandbox(job: VerifyJob): Promise<VerifySandboxRead> {
   const sandboxId = job.guard.coreSandboxId;
   if (sandboxId === null) {
@@ -180,7 +154,6 @@ async function probeSandbox(job: VerifyJob): Promise<VerifySandboxRead> {
     ) {
       return { kind: 'done', result: await markLost(job, 'SANDBOX_NOT_FOUND') };
     }
-    // Transport, auth, rate limits and 5xx are never a loss.
     log.warn('cloud worktree verification could not read its sandbox', {
       worktreeId: job.worktreeId,
       status: error instanceof CoreApiError ? error.status : null,
@@ -216,7 +189,6 @@ async function probeSandbox(job: VerifyJob): Promise<VerifySandboxRead> {
     };
   }
   if (detail.status !== 'READY' && !job.wake) {
-    // STOPPED is not proof that `.git` survived: only a wake can tell.
     return {
       kind: 'done',
       result:
@@ -228,20 +200,12 @@ async function probeSandbox(job: VerifyJob): Promise<VerifySandboxRead> {
   return { kind: 'read', sandboxId, detail };
 }
 
-/**
- * The worktree's git control session for the guard's sandbox: the recorded
- * one without any Core call, else a start, which attaches with an immediate
- * launch and so wakes a sandbox that slept since the probe: only with the
- * caller's explicit wake (FF-4). A non-waking check with none recorded (the
- * cloud sweep's loss sweep, a restore's check) answers `no-git-session`.
- */
 async function verificationSession(job: VerifyJob): Promise<string | null> {
   const recorded = await readWorktreeGitSession(job.worktreeId);
   if (recorded !== null && recorded.sandboxId === job.guard.coreSandboxId) {
     return recorded.sessionId;
   }
   if (!job.wake) return null;
-  // A session start cannot be aborted: none begins past the deadline.
   if (job.signal?.aborted === true) return null;
   try {
     const session = await ensureWorktreeGitSession(job.worktreeId, job.guard);
@@ -256,11 +220,6 @@ async function verificationSession(job: VerifyJob): Promise<string | null> {
   }
 }
 
-/**
- * Records each repository's own mount when it is not known yet: the single
- * `USER_OWNED` mount of one repository, or a multi-repo worktree's mount at
- * the row's directory (REG-3023).
- */
 async function ensureRepositoryMounts(
   job: VerifyJob,
   detail: SandboxDetail,
@@ -293,17 +252,11 @@ async function ensureRepositoryMounts(
   return known;
 }
 
-/** A non-waking read while Core settles a sandbox (see `verifyCheckout`). */
 type SettledSandboxRead =
   | { readonly kind: 'settled'; readonly detail: SandboxDetail }
   | { readonly kind: 'not-found' }
   | { readonly kind: 'unsettled' };
 
-/**
- * What a settled read decides: a loss Core reports (as the probe finds it),
- * a failure that is no loss, a sandbox still starting, or the detail of a
- * READY or STOPPED one to go on with.
- */
 async function settledOutcome(
   job: VerifyJob,
   read: SettledSandboxRead,
@@ -348,14 +301,6 @@ async function verifyCheckout(
   const mounts = await ensureRepositoryMounts(job, detail, repositories);
   if (mounts === null) return { kind: 'unknown', reason: 'mount-unknown' };
   await assertWorktreeJobGuardHeld(job.guard);
-  // Core BUG-3: a wake requested of a sandbox Core already reports lost
-  // leaves its materialization unsettled, and Core then never completes that
-  // sandbox's deletion. So a woken check reads the sandbox without waking
-  // before its one wake (the session start may have woken it already), and
-  // after a wake Core is still materializing it waits for Core to settle it
-  // (bounded) rather than wake it again: a loss is then known in one check.
-  // The wait is bounded by its poll count and by the job's signal (the
-  // request's deadline for "Wake and check"), checked before every read.
   const settledSandbox = async (): Promise<SettledSandboxRead> => {
     for (let poll = 0; poll < WAKE_SETTLE_POLLS; poll += 1) {
       if (job.signal?.aborted === true) return { kind: 'unsettled' };
@@ -367,7 +312,6 @@ async function verifyCheckout(
           job.signal === undefined ? undefined : { signal: job.signal },
         );
       } catch (error) {
-        // Gone, as the probe finds it; anything else decides nothing.
         return error instanceof CoreApiError &&
           error.status === 404 &&
           error.code !== CORE_CONTRACT_VIOLATION
@@ -388,7 +332,6 @@ async function verifyCheckout(
   if (job.wake && detail.status !== 'READY') {
     const before = await settledOutcome(job, await settledSandbox());
     if (before.kind === 'decided') return before.result;
-    // Only an explicit wake checks a resumed generation.
     wake = before.detail.status === 'STOPPED';
   }
   let status: CoreGitStatus;
@@ -408,7 +351,6 @@ async function verifyCheckout(
       code !== null &&
       (NOT_READY_GIT_CODES.has(code) || ASLEEP_CODES.has(code))
     ) {
-      // Woken and still materializing: Core settles it, never a second wake.
       const after = await settledOutcome(job, await settledSandbox());
       if (after.kind === 'decided') return after.result;
       if (after.detail.status !== 'READY') {
@@ -484,7 +426,6 @@ async function verifyCheckout(
   return { kind: 'verified', generation: status.generation };
 }
 
-/** The row facts that decide, without any Core call, that a check is moot. */
 export interface CloudWorktreeVerificationSkipFacts {
   readonly state: string;
   readonly archivedAt: Date | null;
@@ -499,13 +440,6 @@ export interface CloudWorktreeVerificationSkipFacts {
   };
 }
 
-/**
- * What a verification answers from the row alone, before any lease or Core
- * call (a retained or deleted worktree, a rebuild, a confirmed loss, a
- * worktree not set up, no sandbox), or null when it must check. The routes
- * read it before the paid boundary (FF-5): a check that would be skipped is
- * never charged.
- */
 export function verificationSkipOf(
   row: CloudWorktreeVerificationSkipFacts,
 ): CloudWorktreeVerification | null {
@@ -532,15 +466,6 @@ export function verificationSkipOf(
   return null;
 }
 
-/**
- * Verifies the worktree's sandbox (step 1 of C3) under its one job lease. A
- * non-waking probe first; `wake` is the caller's explicit consent to
- * resume a stopped sandbox (billable) and check its new generation. Never
- * clears the loss marker, never starts a rebuild. A worktree that is
- * retained, recovering or not set up is skipped; a lease another job holds
- * answers `busy`. `signal` aborts its Core reads (an aborted read decides
- * nothing: `unknown`), and no session start begins once it has fired.
- */
 export async function verifyCloudWorktreeSandboxJob(
   deps: CloudWorktreeRecoveryDependencies,
   worktreeId: number,
@@ -569,7 +494,6 @@ export async function verifyCloudWorktreeSandboxJob(
       WORKTREE_JOB_LEASE_MS,
     );
   } catch (error) {
-    // A combine owns the worktree: its sandbox is fenced, not lost.
     if (
       error instanceof CloudWorktreeError &&
       error.code === 'cloud-worktree-combining'
@@ -596,8 +520,6 @@ export async function verifyCloudWorktreeSandboxJob(
   };
   try {
     if (options.setupPreparation) {
-      // The acquired lease blocks new setup admission. Recheck attempts that
-      // may have won the lock before it; a wake must never rebind their run.
       const current = await prisma.cloudWorktree.findUnique({
         where: { id: worktreeId },
         select: { provisioningProgress: true },

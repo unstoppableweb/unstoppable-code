@@ -31,8 +31,7 @@
     "delegation tree budget golden minting through the hosted billing session-token route",
     "legacy client entitlements contract golden comparing the hosted billing entitlements route",
     "cloud run tests loading packages/core-runtime or packages/execution-engine, which the web export omits",
-    "cloud run telemetry runbook cross-check reading docs/pipelines-cloud-runbook.md, which the web export omits",
-    "web performance core stub test reading apps/web/tests/performance, which the web export omits",
+    "cloud login refusal golden loading packages/core-runtime, which the web export omits",
     "shared package tests needing desktop workspaces or build scripts the web export omits",
     "protocol package tests needing @canopy/desktop-shared, which the web export omits"
   ],

@@ -1,18 +1,3 @@
-/**
- * What New trigger's Add writes (CAN-10654). Pure: the host reads the saved
- * settings inside the save and plans from them, not from what a render
- * showed.
- *
- * - A source set up: each picked event that is off turns on.
- * - Linear or GitHub not set up: `setUp` (every event on; Linear with the
- *   Bot's default label), then each event not picked turns off. Never
- *   `setUpWith`: the writer applies that only while the Bot's template
- *   suggests exactly those events, and the end state is the same.
- * - Gmail or the webhook not set up: nothing. Their own step sets them up
- *   (Turn on, Create URL), and the webhook needs its URL first.
- *
- * Every change sets a state, so planning again from a newer read is safe.
- */
 import {
   BOT_TRIGGER_EVENT_KINDS,
   botTriggerEventChange,
@@ -25,7 +10,6 @@ import {
 export function planBotTriggerAdd(input: {
   readonly saved: BotTriggersShown;
   readonly source: BotTriggerSource;
-  /** The picked event kinds; unknown kinds are ignored. */
   readonly picked: readonly string[];
   readonly botName: string;
 }): readonly BotTriggerChange[] {

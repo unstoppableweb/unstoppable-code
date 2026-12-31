@@ -1,14 +1,3 @@
-/**
- * CAN-10551: curated Bot templates served by the catalog instead of the
- * build. One content shape and one validator, run by the web on every write
- * and again by a desktop on every read. Pure: no I/O, no hashing (hosts hash
- * `canonicalBotTemplateContentJson` with their own SHA-256).
- *
- * The text checks are a screen, not a guarantee: they keep addresses, links,
- * paths, markup and token-like runs out of plain prose, and refuse known
- * secret signatures. The ground rules are never catalog content; the app
- * appends its own (`BOT_TEMPLATE_GROUND_RULES`).
- */
 import { z } from 'zod';
 import { BOT_ICON_NAMES } from '../bot-glyph';
 import { SIDEBAR_ITEM_GROUP_COLORS } from '../sidebar/sidebar-item-groups';
@@ -25,16 +14,13 @@ import {
 import { BOT_TRIGGER_EVENT_KINDS } from './bot-triggers';
 
 export const BOT_TEMPLATE_CATALOG_API_VERSION = 1;
-/** Canonical UTF-8 bytes of one template's content. */
 export const BOT_TEMPLATE_CONTENT_MAX_BYTES = 8 * 1024;
 
 const ID = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 const NAME_TEXT = /^[A-Za-z0-9 ]+$/;
-// Plain ASCII prose only: no `@`, `/`, `#`, `<`, `[`, backticks or `$`.
 const PROSE_TEXT = /^[A-Za-z0-9 .,:;'"()?!-]+$/;
 const TOKEN_RUN = /[A-Za-z0-9_+/=-]{20,}/g;
 
-/** The sources a template may suggest: the ones Bot provenance records. */
 const SUGGESTED_SOURCES = ['linear', 'github', 'webhook'] as const;
 
 const prose = (max: number): z.ZodString => z.string().min(1).max(max);
@@ -86,7 +72,6 @@ export type BotTemplateContentResult =
   | { ok: true; content: CuratedBotTemplateContent; json: string }
   | { ok: false; issues: BotTemplateCatalogIssue[] };
 
-/** The content as JSON with a fixed key order: what `contentHash` covers. */
 export function canonicalBotTemplateContentJson(
   content: CuratedBotTemplateContent,
 ): string {
@@ -127,11 +112,6 @@ function plainProse(text: string): boolean {
   );
 }
 
-/**
- * Checks `value` as a template's content. Issue paths name schema fields and
- * list positions only, and messages are fixed text: a refusal never repeats
- * what it refused, an unknown field's name included.
- */
 export function validateBotTemplateContent(
   value: unknown,
   basePath = 'template',
@@ -232,13 +212,10 @@ export function validateBotTemplateContent(
     : { ok: true, content, json };
 }
 
-/** What every catalog read returns per template. */
 export interface CuratedBotTemplateSummary {
   key: string;
   content: CuratedBotTemplateContent;
-  /** SHA-256 hex of `canonicalBotTemplateContentJson(content)`. */
   contentHash: string;
-  /** Goes up only when the content changes; what a Bot's provenance records. */
   contentVersion: number;
   popular: boolean;
   sortOrder: number;
@@ -251,7 +228,6 @@ export interface AdminCuratedBotTemplate extends Omit<
   CuratedBotTemplateSummary,
   'content'
 > {
-  /** As stored; admin reads do not re-validate it. */
   content: unknown;
   active: boolean;
   brands: Array<{ externalId: string; name: string; active: boolean | null }>;
@@ -264,11 +240,6 @@ export interface AdminCuratedBotTemplateListResponse {
   nextCursor: string | null;
 }
 
-/**
- * A consumer page (desktop key or Portal session): only templates the
- * caller's brand sees, popular first, then `sortOrder`, then key. A stored
- * row that no longer passes the validator or its hash is left out.
- */
 export interface CuratedBotTemplateListResponse {
   version: typeof BOT_TEMPLATE_CATALOG_API_VERSION;
   data: CuratedBotTemplateSummary[];

@@ -8,15 +8,12 @@ import {
   type McpSignInPlacementStore,
 } from './mcp-sign-in-placement';
 
-/** The host's view for {@link useMcpSignInPlacementDriver}. */
 export interface McpSignInPlacementHost extends McpSignInPlacementPort {
   readonly observed: Omit<McpSignInPlacementObserved, 'now'>;
-  /** A claim landed: the host reads its projects again. */
   readonly onPlaced?: () => void;
 }
 
 const NO_RECORDS: readonly McpSignInPlacement[] = [];
-/** The server renders no record: they live in the tab. */
 function noRecords(): readonly McpSignInPlacement[] {
   return NO_RECORDS;
 }
@@ -27,12 +24,6 @@ export function useMcpSignInPlacements(
   return useSyncExternalStore(store.subscribe, store.getSnapshot, noRecords);
 }
 
-/**
- * Steps every waiting record against what the page sees, mounted once on
- * the page that lists the person's accounts. Before a claim it reads the
- * scope afresh: another signed-in account ends the record, and the record
- * is stepped again on what the page sees after that read, then taken once.
- */
 export function useMcpSignInPlacementDriver(
   store: McpSignInPlacementStore,
   host: McpSignInPlacementHost | null,
@@ -58,17 +49,12 @@ export function useMcpSignInPlacementDriver(
         connectionId,
         current,
       );
-      // Nothing could be read: it stays claiming, sent again under its key
-      // the next time this page steps it.
       if (outcome === null) return;
       store.end(taken.attemptId, outcome);
       if (outcome === 'placed') hostRef.current?.onPlaced?.();
     };
     for (const record of records) {
       if (running.current.has(record.attemptId)) continue;
-      // A send cut off by a reload, or left undecided with nothing to read,
-      // goes again under its key: it was admitted, and the read after it
-      // decides.
       if (record.state === 'claiming' && record.connectionId !== undefined) {
         const { connectionId } = record;
         running.current.add(record.attemptId);

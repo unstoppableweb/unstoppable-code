@@ -9,10 +9,6 @@ interface TranscriptsAccessPageProps {
   params: Promise<{ orgId: string }>;
 }
 
-/**
- * `/organization/[orgId]/transcripts/access`: the Access history view. Owners only; anyone
- * else gets not found. The rows load through the settings operations.
- */
 export default async function TranscriptsAccessPage({
   params,
 }: TranscriptsAccessPageProps): Promise<JSX.Element> {

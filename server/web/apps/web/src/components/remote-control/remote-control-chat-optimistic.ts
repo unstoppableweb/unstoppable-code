@@ -7,14 +7,18 @@ export function createOptimisticRemoteControlTurn(input: {
   localChatId: string;
   text: string;
   nowMs?: number;
+  userMessageId?: string;
   workspaceLocalId?: string;
   worktreeLocalId?: string;
 }): RemoteControlChatMessageView[] {
   const nowMs = input.nowMs ?? Date.now();
   const occurredAt = new Date(nowMs).toISOString();
-  const base = `optimistic-${String(nowMs)}`;
+  const base = `optimistic-${input.userMessageId ?? String(nowMs)}`;
   const route = {
     scope: input.scope,
+    ...(input.userMessageId
+      ? { optimisticUserMessageId: input.userMessageId }
+      : {}),
     localChatId: input.localChatId,
     workspaceLocalId: input.workspaceLocalId,
     worktreeLocalId: input.worktreeLocalId,
@@ -23,7 +27,7 @@ export function createOptimisticRemoteControlTurn(input: {
   return [
     {
       ...route,
-      localMessageId: `${base}-user`,
+      localMessageId: input.userMessageId ?? `${base}-user`,
       role: 'user',
       status: 'complete',
       content: input.text,
@@ -59,6 +63,12 @@ function hasAuthoritativeReplacement(
   const optimisticAt = occurredAtMs(optimistic);
   return authoritative.some((message) => {
     if (!sameChat(optimistic, message)) return false;
+    if (optimistic.optimisticUserMessageId !== undefined) {
+      return (
+        message.role === 'user' &&
+        message.localMessageId === optimistic.optimisticUserMessageId
+      );
+    }
     if (message.localMessageId === optimistic.localMessageId) return true;
     if (message.role !== optimistic.role) return false;
     if (occurredAtMs(message) < optimisticAt - AUTHORITATIVE_EVENT_SKEW_MS) {
@@ -106,15 +116,6 @@ function partKindOf(part: unknown): string | undefined {
   return typeof kind === 'string' ? kind : undefined;
 }
 
-/**
- * A per-turn timer row. Two shapes exist: the synthetic live row the
- * desktop emits for portal-initiated turns (`<userMessageId>:turn-timer`)
- * and the desktop renderer's own persisted timer message (arbitrary id, a
- * single turn_timer part, no content). Neither may be hoisted next to its
- * user message like other `<userMessageId>:*` children: while streaming the
- * timer is the "agent is working" indicator and belongs at the bottom of
- * the transcript; once complete it belongs at the END of its turn.
- */
 function isTurnTimerMessage(message: RemoteControlChatMessageView): boolean {
   if (message.localMessageId.endsWith(':turn-timer')) return true;
   if (message.content) return false;
@@ -128,24 +129,24 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * The timer that heads a turn the agent started on its own (a wake, or the
- * continuation after a tools load), read as the shared turn grouping reads
- * it: a timer naming its cause and not anchored to a prompt in the
- * transcript. It opens its turn rather than closing one, so it keeps its
- * place while running and starts a new timer segment.
- */
+function timerData(
+  message: RemoteControlChatMessageView,
+): Record<string, unknown> | undefined {
+  const part: unknown = Array.isArray(message.parts)
+    ? message.parts[0]
+    : undefined;
+  return isPlainRecord(part) && isPlainRecord(part.data)
+    ? part.data
+    : undefined;
+}
+
 function isTurnHeadTimer(
   message: RemoteControlChatMessageView,
   userMessageIds: ReadonlySet<string>,
 ): boolean {
   if (!isTurnTimerMessage(message)) return false;
-  const part: unknown = Array.isArray(message.parts)
-    ? message.parts[0]
-    : undefined;
-  if (!isPlainRecord(part) || !isPlainRecord(part.data)) return false;
-  const { data } = part;
-  if (typeof data.turnId !== 'string') return false;
+  const data = timerData(message);
+  if (typeof data?.turnId !== 'string') return false;
   let spawnedBy: unknown = data.spawnedBy;
   if (typeof spawnedBy === 'string') {
     try {
@@ -163,7 +164,6 @@ function isTurnHeadTimer(
   );
 }
 
-/** Largest completed timestamp among a message's turn_timer parts. */
 function timerCompletedAtMs(
   message: RemoteControlChatMessageView,
 ): number | null {
@@ -183,14 +183,6 @@ function timerCompletedAtMs(
   return max;
 }
 
-/**
- * Whether `messages` contains a live streaming turn-timer row — one that
- * {@link orderRemoteControlChatMessagesForDisplay} pushes to the transcript tail and
- * whose renderer shows its own ticking "Working…" spinner. Used to suppress
- * the transcript-level fallback `<TurnTimer isStreaming />` so the working
- * indicator never doubles up (CAN-2342); the fallback still covers the
- * send→timer-frame gap, when no timer row exists yet.
- */
 export function hasLiveStreamingTimer(
   messages: readonly RemoteControlChatMessageView[],
 ): boolean {
@@ -202,13 +194,6 @@ export function hasLiveStreamingTimer(
   );
 }
 
-/**
- * Chronological sort key. The desktop renderer creates its timer message at
- * turn START (its `occurredAt` is the start time) and only mutates the
- * block's `completedAt` — sorting that row by `occurredAt` would pin the
- * "Completed in M:SS" line directly under the user message, ABOVE the
- * turn's content. Completed timers therefore sort by completion time.
- */
 function messageSortKey(message: RemoteControlChatMessageView): string {
   const completedAt = timerCompletedAtMs(message);
   if (completedAt === null) return message.occurredAt;
@@ -216,13 +201,21 @@ function messageSortKey(message: RemoteControlChatMessageView): string {
   return completedIso > message.occurredAt ? completedIso : message.occurredAt;
 }
 
-/**
- * A turn has exactly one timer, but up to two rows can arrive for it: the
- * synthetic live `:turn-timer` row and the desktop renderer's persisted
- * timer message. Keep one per turn segment — the completed one with the
- * latest completion (drop in-flight rows once their turn has completed) —
- * besides a wake's own head timer, which always stays.
- */
+function startsAfterRun(
+  message: RemoteControlChatMessageView,
+  previous: RemoteControlChatMessageView,
+): boolean {
+  const end = timerCompletedAtMs(previous);
+  if (end === null || previous === message) return false;
+  const current = timerData(message);
+  if (typeof current?.startedAt !== 'number' || current.startedAt < end)
+    return false;
+  return (
+    typeof current.turnId !== 'string' ||
+    timerData(previous)?.turnId !== current.turnId
+  );
+}
+
 function dedupeTurnTimers(
   messages: RemoteControlChatMessageView[],
   userMessageIds: ReadonlySet<string>,
@@ -232,9 +225,6 @@ function dedupeTurnTimers(
 
   const flushSegment = (end: number): void => {
     const segment = result.slice(segmentStart, end);
-    // A wake's own timer heads its segment and carries its cause, which the
-    // wake row is built from; it is never deduplicated away. The segment's
-    // other timers still reduce to one.
     const head =
       segment[0] !== undefined && isTurnHeadTimer(segment[0], userMessageIds)
         ? segment[0]
@@ -244,23 +234,34 @@ function dedupeTurnTimers(
     );
     if (timers.length <= 1) return;
     const completed = timers.filter((t) => timerCompletedAtMs(t) !== null);
-    const keep =
-      completed.length > 0
-        ? completed.reduce((best, t) =>
-            (timerCompletedAtMs(t) ?? 0) >= (timerCompletedAtMs(best) ?? 0)
-              ? t
-              : best,
-          )
-        : timers[timers.length - 1];
-    const filtered = segment.filter(
-      (m) => !isTurnTimerMessage(m) || m === keep || m === head,
+    const latest = completed.reduce<RemoteControlChatMessageView | undefined>(
+      (best, t) =>
+        !best || (timerCompletedAtMs(t) ?? 0) >= (timerCompletedAtMs(best) ?? 0)
+          ? t
+          : best,
+      undefined,
+    );
+    const last = timers[timers.length - 1];
+    const keep = latest && !startsAfterRun(last, latest) ? latest : last;
+    const resumed = completed.some((previous) =>
+      startsAfterRun(keep, previous),
+    );
+    const filtered = segment.flatMap<RemoteControlChatMessageView>(
+      (message) => {
+        if (message === keep)
+          return [resumed ? { ...keep, resumedTurnTimer: true } : keep];
+        return !isTurnTimerMessage(message) || message === head
+          ? [message]
+          : [];
+      },
     );
     result.splice(segmentStart, segment.length, ...filtered);
   };
 
   for (const message of messages) {
     if (
-      (message.role === 'user' || isTurnHeadTimer(message, userMessageIds)) &&
+      ((message.role === 'user' && !message.continuesTurn) ||
+        isTurnHeadTimer(message, userMessageIds)) &&
       result.length > segmentStart
     ) {
       flushSegment(result.length);
@@ -275,16 +276,11 @@ function dedupeTurnTimers(
 export function orderRemoteControlChatMessagesForDisplay(
   messages: readonly RemoteControlChatMessageView[],
 ): RemoteControlChatMessageView[] {
-  // A wake's own timer opens its turn, so it sorts by its start: sorted by
-  // its completion, a reply written before the wake's run completed would
-  // come first and fall into the previous turn.
   const promptIds = new Set(
     messages
       .filter((message) => message.role === 'user')
       .map((message) => message.localMessageId),
   );
-  // Each key once: the comparator runs O(n log n) times, and reading a
-  // timer's parts each time is what a long transcript pays for.
   const sortKeys = new Map(
     messages.map((message) => [
       message,

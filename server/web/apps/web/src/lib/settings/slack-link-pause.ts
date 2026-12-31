@@ -1,18 +1,3 @@
-// ---------------------------------------------------------------------------
-// `account.slack.link.pause` (CAN-9004): Pause and Resume for a Slack link
-// from Settings → Connections → Messaging apps.
-//
-// Pausing a link pauses its own "Slack" connection, the transition External
-// agents runs (`pauseConnection` / `resumeConnection`), so the mention
-// resolver refuses a paused link's mentions and the link keeps its computer
-// and access. Only the caller's own active link changes; the path names the
-// link and the body can't. The route accepts Pause while the Slack gate is
-// off, like Disconnect, and Resume only with it on. Settings shows no Slack
-// rows while the gate is off; the resolver then refuses every mention
-// (`not_enabled`), which is what keeps Slack stopped. An agent never calls
-// this: an agent never grants its own access (agent-actions allowlist).
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { accountSlackLinkPauseInputSchema } from '@canopy/protocol/settings/account-slack-link';
 import { prisma } from '@/lib/prisma';
@@ -34,18 +19,9 @@ export type SlackLinkPauseResult =
   | { readonly ok: true }
   | {
       readonly ok: false;
-      /**
-       * `conflict`: the connection changed meanwhile, so a refresh helps.
-       * `ended`: it can no longer change state (it expired while paused,
-       * say), so only connecting Slack again helps.
-       */
       readonly error: 'not_found' | 'conflict' | 'ended';
     };
 
-/**
- * Pauses or resumes the caller's own active Slack link's connection. Asking
- * for the state the connection is already in succeeds with no write.
- */
 export async function setAccountSlackLinkPaused(
   userId: number,
   linkExternalId: string,
@@ -82,7 +58,6 @@ export async function setAccountSlackLinkPaused(
   }
 }
 
-/** `PUT /api/v1/settings/slack-links/{linkId}/paused`. */
 export async function handleSlackLinkPause(
   request: Request,
   linkId: string,
@@ -92,7 +67,6 @@ export async function handleSlackLinkPause(
   if (!UUID_PATTERN.test(linkId)) return jsonError(404, 'Not found');
   const body = await parseJsonBody(request, { maxBytes: 1024 });
   if (!body.ok) return body.response;
-  // The path names the link; the body can't.
   const input = accountSlackLinkPauseInputSchema.safeParse({
     ...(typeof body.body === 'object' && body.body !== null ? body.body : {}),
     linkId,

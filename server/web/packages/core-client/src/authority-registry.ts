@@ -7,9 +7,7 @@ import {
 import { CanopyClientError, MAX_ERROR_MESSAGE_LENGTH } from './errors';
 import type { CanopyClient, CanopyRuntimeIdentity } from './types';
 
-/** The client surface the registry reads; any typed `CanopyClient` fits. */
 export interface CanopyAuthorityConnection {
-  // CAN-4095 (Phase 6) restores the full identity (runtimeId, hostId, daemonEpoch) for cursor domains once the browser's CAN-4155 web-core handshake supplies it.
   readonly identity: Pick<CanopyRuntimeIdentity, 'authorityId' | 'profile'>;
   readonly signal: CanopyClient['signal'];
 }
@@ -19,7 +17,6 @@ export type CanopyCommandDestination =
   | {
       readonly mode: 'primary-routed';
       readonly primaryAuthorityId: string;
-      /** Opaque to the registry; it may equal another registered authority. */
       readonly executionTargetId: string;
     };
 
@@ -37,7 +34,6 @@ export type CanopyResolvedRoute<C extends CanopyAuthorityConnection> =
       readonly executionTargetId: string;
     };
 
-/** Stores the last cursor for one entry; it never inspects sequence or epoch order. */
 export interface CanopyAuthorityCursorSlot {
   readonly authorityId: string;
   read(): Readonly<CanopyStreamCursor> | null;
@@ -50,12 +46,9 @@ export interface CanopyAuthorityRegistry<C extends CanopyAuthorityConnection> {
   authorityIds(): readonly string[];
   client(authorityId: string): C;
   cursor(authorityId: string): CanopyAuthorityCursorSlot;
-  /** Registers a connected core client and returns its authority ID. */
   add(client: C): string;
-  /** Forgets the entry without closing its client; the primary cannot be removed. */
   remove(authorityId: string): void;
   setPrimary(authorityId: string): void;
-  /** Never fails over: a disconnected destination fails `unavailable`. */
   resolve(destination: CanopyCommandDestination): CanopyResolvedRoute<C>;
 }
 
@@ -109,10 +102,6 @@ function assertConnected(
     );
 }
 
-/**
- * Registry of initialized core clients keyed by authority ID. The constructor
- * registers `primary`, so a registry is never empty.
- */
 export function createCanopyAuthorityRegistry<
   C extends CanopyAuthorityConnection,
 >(options: CanopyAuthorityRegistryOptions<C>): CanopyAuthorityRegistry<C> {

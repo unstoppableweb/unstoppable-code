@@ -15,7 +15,6 @@ export type AgentHookRead = {
   hasSnapshot: boolean;
 };
 
-/** Project a correlated observation while its asynchronous cache projection catches up. */
 export function projectRemoteControlAgentHooks(
   snapshot: RemoteControlStateSnapshotPayload,
   input: AgentHookReadInput,

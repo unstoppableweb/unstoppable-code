@@ -23,11 +23,6 @@ function noStore(response: Response): Response {
   return response;
 }
 
-/**
- * Activates one pending account (CAN-8123). Served only under closed sign-up;
- * elsewhere a 404 after the admin guard's 401 and 403, so hosted gains no new
- * way to activate accounts.
- */
 export const dynamic = 'force-dynamic';
 export const POST = adminRoute(
   'users/activate',

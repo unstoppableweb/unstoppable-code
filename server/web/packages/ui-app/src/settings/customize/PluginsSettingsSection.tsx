@@ -46,7 +46,6 @@ function PluginsSettingsContent({
       title="Active items"
       dataTestId="settings-plugins-active"
     >
-      {/* Only a synced copy carries a pause (web); desktop never sets it. */}
       {state.kind === 'ready' && state.syncPaused ? (
         <SyncedInventoryPausedNotice deviceName={state.syncPaused.deviceName} />
       ) : null}
@@ -62,12 +61,6 @@ function PluginsSettingsContent({
   );
 }
 
-/**
- * Settings → Plugins: what is used in new chats, read-only, with the way
- * into Customize. Shared by desktop Settings and web account settings; the
- * host supplies the snapshot and the hand-off through
- * `CustomizeSettingsPortProvider`.
- */
 export function PluginsSettingsSection(): JSX.Element | null {
   const port = useCustomizeSettingsPort();
   return port === null ? null : <PluginsSettingsContent port={port} />;

@@ -11,7 +11,6 @@ import { getHostedRemoteRuntime } from '@/lib/mcp-server/remotes/direct/runtime'
 
 export const dynamic = 'force-dynamic';
 
-/** The account's computers for hosted agents (CAN-5985). */
 export const GET = externalAgentsNoStoreRoute(
   v1Route(
     'external-agents/computers',

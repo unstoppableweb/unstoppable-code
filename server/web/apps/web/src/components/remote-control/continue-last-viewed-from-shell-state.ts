@@ -14,11 +14,6 @@ export type ContinueLastViewedShellState = Pick<
   'workspaces' | 'worktrees' | 'chatSummaries' | 'standaloneChats'
 >;
 
-/**
- * The destination this browser had selected when the paired session opened,
- * captured once (CAN-1783). A worktree carries the chat tab persisted for it,
- * or null when none was.
- */
 export type RemoteControlLastViewedCandidate =
   | {
       readonly kind: 'worktree';
@@ -28,7 +23,6 @@ export type RemoteControlLastViewedCandidate =
     }
   | { readonly kind: 'standalone-chat'; readonly standaloneChatId: string };
 
-/** Where opening Last viewed lands: the same chat the row names. */
 export type RemoteControlLastViewedOpenTarget =
   | {
       readonly kind: 'worktree-chat';
@@ -48,7 +42,6 @@ export interface ResolvedRemoteControlLastViewed {
   readonly open: RemoteControlLastViewedOpenTarget;
 }
 
-/** Session-local read receipts, as the sidebar and attention rows apply them. */
 export interface ContinueLastViewedReceipts {
   readonly worktreeChats: RemoteControlChatReadReceipts;
   readonly standaloneChats: RemoteControlChatReadReceipts;
@@ -70,17 +63,6 @@ function chatLabel(chat: {
   });
 }
 
-/**
- * Portal New Task's Last viewed row (CAN-1783), resolved from the frozen
- * candidate against the current snapshot on every render. Pure: no storage
- * reads and no navigation.
- *
- * `state.workspaces` must already be narrowed to the selected navigation
- * context. A worktree needs a visible, owned workspace (flat cowork excluded)
- * and a visible worktree of that workspace; a standalone chat needs to be
- * unarchived and owned by a visible, owned workspace (cowork included).
- * Anything missing returns null, so a delayed snapshot can still resolve it.
- */
 export function continueLastViewedFromShellState(
   candidate: RemoteControlLastViewedCandidate | null,
   state: ContinueLastViewedShellState,

@@ -9,12 +9,6 @@ import { parseJsonBody } from '@/lib/teams/route-support';
 
 export const dynamic = 'force-dynamic';
 
-// Desktop bearer-key batch for install registration, used by the desktop
-// outbox flush and the one-time backfill. Answers 200 with one result per
-// item in input order; 401 unauthenticated, 403 guest, 400 for a malformed
-// body or a batch over `MAX_SHARED_ITEM_BATCH_SIZE`.
-
-/** Comfortably above a full batch of maximal entries. */
 const MAX_BODY_BYTES = 512 * 1024;
 
 export const POST = v1Route(

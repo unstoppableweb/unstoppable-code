@@ -3,7 +3,6 @@ import type { AgentExecutionHarness } from '@canopy/protocol/models';
 import type { RemoteControlCommandRequest } from '@/lib/canopy-client/remote-shell-commands';
 import type { SubmitBrowserRemoteControlCommandResponse } from '@canopy/protocol/remote-control/shell';
 
-/** Sends cannot name a non-default harness; persist it before the first turn. */
 export async function applyNewTaskModelHarness(input: {
   model: string;
   executionHarness: AgentExecutionHarness;

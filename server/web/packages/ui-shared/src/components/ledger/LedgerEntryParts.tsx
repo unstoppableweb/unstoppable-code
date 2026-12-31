@@ -52,7 +52,6 @@ export interface LedgerRelativeTimeProps {
   readonly now: Date;
 }
 
-/** A relative time whose tooltip shows the full local date and time. */
 export function LedgerRelativeTime({
   iso,
   now,
@@ -73,20 +72,10 @@ export interface LedgerEntryHeaderProps {
   readonly details?: LedgerEntryRowDetails;
   readonly statusControl?: ReactNode;
   readonly ownerControl?: ReactNode;
-  /** An open entry: the title wraps, and the byline adds the owner and sync. */
   readonly expanded?: boolean;
-  /** Who recorded the entry and where; a resting panel row leaves it out. */
   readonly byline?: boolean;
 }
 
-/**
- * Heads an entry's row, the same on the Feed page and in its panel: the
- * title, with the status and time at the trailing edge so they line up down
- * the column. Who recorded it follows on a quieter line, behind the glyph of
- * what recorded it (a person, a chat, a delegate, a pipeline agent), then
- * where; an open entry adds its owner and how it syncs. The row's avatar is
- * the type's glyph and names it on hover, so the header never prints it.
- */
 export function LedgerEntryHeader({
   entry,
   actors,
@@ -131,7 +120,6 @@ export function LedgerEntryHeader({
         </span>
       </div>
       {byline && (
-        // The gap spaces the separators: a flex item drops its own edge spaces.
         <div
           data-testid="ledger-entry-row-byline"
           className={`flex min-w-0 items-center gap-x-1 text-2xs fg-tertiary ${
@@ -217,7 +205,6 @@ function rowOrigin(
         <WorkPath parts={details.workPath} testId="ledger-entry-work-path" />
       </span>
     );
-  // A work path stands in for the context, after who recorded the row.
   if (workPath !== null) {
     if (attribution === null) return workPath;
     return (
@@ -230,8 +217,6 @@ function rowOrigin(
   }
   const context = details?.context;
   if (context === undefined) return attribution;
-  // A long context, such as an organization's name, truncates; the title
-  // keeps it whole.
   const contextLabel = (
     <span
       data-testid="ledger-entry-row-context"
@@ -251,7 +236,6 @@ function rowOrigin(
   );
 }
 
-/** Who recorded a row elsewhere: a teammate or another device. */
 function rowAttribution(
   entry: LedgerEntrySearchItem,
   attribution: LedgerEntryRowDetails['attribution'],
@@ -267,7 +251,6 @@ function rowAttribution(
           data-testid="ledger-entry-row-teammate"
           className="min-w-0 truncate"
         >
-          {/* The teammate's name is blocked from replay; the organization is not. */}
           {!ownEntry && (
             <>
               <span className={REPLAY_BLOCK_CLASS}>{attribution.name}</span>
@@ -306,7 +289,6 @@ export interface LedgerActorNameTextProps {
   readonly localUser?: boolean;
 }
 
-/** An actor's name; a teammate's is blocked from session replay. */
 export function LedgerActorNameText({
   kind,
   name,
@@ -326,14 +308,11 @@ export interface LedgerEntryTitleProps {
   readonly compact?: boolean;
 }
 
-/** Shows an entry title as text. */
 export function LedgerEntryTitle({
   title,
   density,
   compact = false,
 }: LedgerEntryTitleProps): JSX.Element {
-  // Entry text is agent-written from conversations: replay records a box.
-  // The block sits on the text, because a heading's classes must be static.
   return (
     <Heading
       level={3}
@@ -358,7 +337,6 @@ export interface LedgerFileChipProps {
   readonly onOpen: (file: LedgerFileRef) => void;
 }
 
-/** Opens a referenced file from an entry. */
 export function LedgerFileChip({
   file,
   onOpen,
@@ -385,7 +363,6 @@ export interface LedgerEntryBodyProps {
   readonly title?: ReactNode | null;
 }
 
-/** Shows the title, content, highlights and files of an entry. */
 export function LedgerEntryBody({
   entry,
   density,
@@ -439,22 +416,10 @@ const SOURCE_ACTION_ICONS: Readonly<Record<LedgerSourceActionGlyph, AppIcon>> =
 
 export interface LedgerEntryActionsProps {
   readonly slots: LedgerEntrySlots;
-  /** Whether this entry's details show; labels the toggle and sets aria-expanded. */
   readonly detailsOpen: boolean;
-  /** Shows or hides this entry's details. */
   readonly onToggleDetails: () => void;
 }
 
-/**
- * Shows an entry's source action, details toggle and correction action or
- * read-only note. A source action that opens an archived chat takes the
- * archive glyph and says whose chat it is in its tooltip.
- *
- * That tooltip deliberately deviates from DESIGN.md's "A row or button that
- * already shows its label gets no tooltip that repeats or describes it"
- * (Interaction states), on this action only: the label cannot say whether the
- * archived chat is the entry's own or the one that started its delegate.
- */
 export function LedgerEntryActions({
   slots,
   detailsOpen,
@@ -527,8 +492,6 @@ export function LedgerEntryActions({
           {slots.readOnlyNote}
         </span>
       )}
-      {/* A disabled button takes no pointer events, so the reason's tooltip
-          hangs on its wrapper. */}
       {addCorrection !== false && addCorrectionDisabled ? (
         <Tooltip label={disabledReason}>{addCorrection}</Tooltip>
       ) : (

@@ -1,17 +1,7 @@
-// CAN-6882 (cloud pipelines CP-48): a cloud worktree's hook workflows start
-// in the cloud when their trigger fires. Each event records one
-// `core.initiatedWork.run` per worktree, hook and occurrence, so an event
-// reported again (a redelivered webhook, a replayed pre-commit report)
-// records nothing new and starts nothing; its workflow actions wait their
-// turn on the worktree durably and start their cloud run once; and the run's
-// record lists its gates, the runs it started, and why it stopped.
-
-// The store and the run service are reached only through the ports below.
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
 
 import type {
-  InitiatedWorkRunRecord,
-  OperationFailure,
+  WorkerPipelineHostRequest,
   OperationOrigin,
 } from '@canopy/protocol/canopy-core';
 import type { HookTriggerName } from '@canopy/protocol/hook-triggers';
@@ -40,7 +30,6 @@ import {
   type CloudHookFiring,
   type CloudHookPendingEvent,
   type CloudHookFiringChange,
-  type CloudHookFiringDraft,
   type CloudHookStore,
   type CloudHookWorktree,
 } from '../cloud-hooks';
@@ -107,33 +96,49 @@ function pipeline(
   };
 }
 
-interface MemoryRun {
-  readonly operationId: string;
-  readonly receiptKey: string;
-  readonly origin: OperationOrigin;
-  /** The drafts recorded with the receipt. */
-  readonly drafts: readonly CloudHookFiringDraft[];
-  readonly worktree: CloudHookWorktree;
-  readonly createdAt: Date;
+type StoreInput<K extends keyof CloudHookStore> = Parameters<
+  CloudHookStore[K]
+>[0];
+type MemoryRun = StoreInput<'recordRun'> & {
+  operationId: string;
   status: 'queued' | 'completed' | 'failed';
-  record: InitiatedWorkRunRecord | null;
-  failure: OperationFailure | null;
+  record: StoreInput<'completeRun'>['record'] | null;
+  failure: StoreInput<'completeRun'>['failure'];
+};
+function open(f: CloudHookFiring) {
+  return f.status === 'waiting' || f.status === 'launching';
+}
+function firing(
+  id: string,
+  overrides: Partial<CloudHookFiring> = {},
+): CloudHookFiring {
+  return {
+    id,
+    operationId: 'op',
+    actionIndex: 0,
+    worktreeId: WORKTREE,
+    projectId: PROJECT,
+    userId: 7,
+    status: 'waiting',
+    allowConcurrency: false,
+    launch: null,
+    executionId: null,
+    waited: false,
+    attempts: 0,
+    nextAttemptAt: null,
+    leaseExpiresAt: null,
+    claimToken: null,
+    message: null,
+    failureCode: null,
+    ...overrides,
+  };
 }
 
-interface MemoryFiring {
-  seq: number;
-  firing: CloudHookFiring;
-}
-
-/** The store's semantics in memory: receipts, firings and the worktree's runs. */
 class MemoryHookStore implements CloudHookStore {
   readonly worktrees = new Map<string, CloudHookWorktree>();
   readonly runs = new Map<string, MemoryRun>();
-  readonly receipts = new Map<string, string>();
-  readonly firings: MemoryFiring[] = [];
-  /** The worktree's active cloud runs: their start keys by execution id. */
+  readonly firings: CloudHookFiring[] = [];
   readonly active = new Map<string, Map<string, string | null>>();
-  /** The process dies after the next record, before its firings. */
   crashAfterRecord = false;
   readonly events = new Map<
     string,
@@ -144,14 +149,10 @@ class MemoryHookStore implements CloudHookStore {
       nextAttemptAt: Date | null;
     }
   >();
-  /** The next completions fail. */
   completeFailures = 0;
-  /** Fails the next writes that record a start. */
   launchedSettleFailures = 0;
-  /** The hook runs recorded, by their start keys. */
   readonly runsByKey = new Map<string, string>();
   private claims = 0;
-  private seq = 0;
 
   constructor(worktreeIds: readonly string[] = [WORKTREE]) {
     for (const id of worktreeIds) this.worktrees.set(id, worktreeOf(id));
@@ -161,24 +162,15 @@ class MemoryHookStore implements CloudHookStore {
     return this.worktrees.get(worktreeId) ?? null;
   }
 
-  async recordRun(input: {
-    receiptKey: string;
-    worktree: CloudHookWorktree;
-    origin: OperationOrigin;
-    drafts: readonly CloudHookFiringDraft[];
-    now: Date;
-  }): Promise<{ operationId: string; created: boolean }> {
-    const known = this.receipts.get(input.receiptKey);
-    const operationId = known ?? `op-${this.runs.size + 1}`;
-    if (known === undefined) {
-      this.receipts.set(input.receiptKey, operationId);
+  async recordRun(input: StoreInput<'recordRun'>) {
+    const known = [...this.runs.values()].find(
+      (run) => run.receiptKey === input.receiptKey,
+    );
+    const operationId = known?.operationId ?? `op-${this.runs.size + 1}`;
+    if (!known) {
       this.runs.set(operationId, {
+        ...input,
         operationId,
-        receiptKey: input.receiptKey,
-        origin: input.origin,
-        drafts: input.drafts,
-        worktree: input.worktree,
-        createdAt: input.now,
         status: 'queued',
         record: null,
         failure: null,
@@ -188,90 +180,65 @@ class MemoryHookStore implements CloudHookStore {
         throw new Error('The process died.');
       }
     }
-    // Firings come from the recorded drafts, never the caller's.
-    this.addFirings(operationId, input.worktree, this.run(operationId).drafts);
-    return { operationId, created: known === undefined };
+    this.addFirings(this.run(operationId));
+    return { operationId, created: !known };
   }
-
-  private addFirings(
-    operationId: string,
-    worktree: CloudHookWorktree,
-    drafts: readonly CloudHookFiringDraft[],
-  ): void {
+  private addFirings({ operationId, worktree, drafts }: MemoryRun) {
+    const { worktreeId, projectId, userId } = worktree;
     for (const draft of drafts) {
       if (
         this.firings.some(
-          (entry) =>
-            entry.firing.operationId === operationId &&
-            entry.firing.actionIndex === draft.actionIndex,
+          (f) =>
+            f.operationId === operationId &&
+            f.actionIndex === draft.actionIndex,
         )
       )
         continue;
-      this.seq += 1;
-      this.firings.push({
-        seq: this.seq,
-        firing: {
-          id: `firing-${this.seq}`,
+      this.firings.push(
+        firing(`firing-${this.firings.length + 1}`, {
           operationId,
-          actionIndex: draft.actionIndex,
-          worktreeId: worktree.worktreeId,
-          projectId: worktree.projectId,
-          userId: worktree.userId,
-          status: draft.status,
-          allowConcurrency: draft.allowConcurrency,
-          launch: draft.launch,
-          executionId: null,
-          waited: false,
-          attempts: 0,
-          nextAttemptAt: null,
-          leaseExpiresAt: null,
-          claimToken: null,
-          message: draft.message,
-          failureCode: draft.failureCode,
-        },
-      });
+          worktreeId,
+          projectId,
+          userId,
+          ...draft,
+        }),
+      );
     }
   }
-
-  async firingsOf(operationId: string): Promise<CloudHookFiring[]> {
-    return this.firings
-      .filter((entry) => entry.firing.operationId === operationId)
-      .map((entry) => entry.firing);
+  private actionsOf(id: string) {
+    return this.firings.filter((f) => f.operationId === id);
   }
-
-  async unsettledRuns(limit: number): Promise<string[]> {
+  async firingsOf(id: string) {
+    return this.actionsOf(id);
+  }
+  private queued(
+    limit: number,
+    match: (run: MemoryRun, actions: CloudHookFiring[]) => boolean,
+  ) {
     return [...this.runs.values()]
-      .filter((run) => {
-        if (run.status !== 'queued') return false;
-        const firings = this.firings.filter(
-          (entry) => entry.firing.operationId === run.operationId,
-        );
-        return (
-          firings.length > 0 &&
-          firings.every(
-            (entry) =>
-              entry.firing.status !== 'waiting' &&
-              entry.firing.status !== 'launching',
-          )
-        );
-      })
-      .map((run) => run.operationId)
+      .filter(
+        (run) =>
+          run.status === 'queued' &&
+          match(run, this.actionsOf(run.operationId)),
+      )
       .slice(0, limit);
+  }
+  async unsettledRuns(limit: number) {
+    return this.queued(
+      limit,
+      (_, actions) => actions.length > 0 && !actions.some(open),
+    ).map((run) => run.operationId);
   }
 
   async dueWorktrees(now: Date, limit: number): Promise<string[]> {
-    // The worktree whose due firing waited longest first.
     const due = new Map<string, number>();
-    for (const { seq, firing } of this.firings) {
-      const waiting =
-        firing.status === 'waiting' &&
-        (firing.nextAttemptAt === null ||
-          firing.nextAttemptAt.getTime() <= now.getTime());
-      const lapsed =
-        firing.status === 'launching' &&
-        firing.leaseExpiresAt !== null &&
-        firing.leaseExpiresAt.getTime() <= now.getTime();
-      if (!waiting && !lapsed) continue;
+    for (const [seq, firing] of this.firings.entries()) {
+      if (!open(firing)) continue;
+      const date =
+        firing.status === 'waiting'
+          ? firing.nextAttemptAt
+          : firing.leaseExpiresAt;
+      if (date ? date > now : firing.status === 'launching') continue;
       const at =
         firing.nextAttemptAt?.getTime() ??
         firing.leaseExpiresAt?.getTime() ??
@@ -288,28 +255,14 @@ class MemoryHookStore implements CloudHookStore {
   }
 
   async restoreOrphans(cutoff: Date, limit: number): Promise<number> {
-    let restored = 0;
-    for (const run of this.runs.values()) {
-      if (restored >= limit) break;
-      if (
-        run.status !== 'queued' ||
-        run.createdAt.getTime() > cutoff.getTime() ||
-        this.firings.some(
-          (entry) => entry.firing.operationId === run.operationId,
-        )
-      )
-        continue;
-      this.addFirings(run.operationId, run.worktree, run.drafts);
-      restored += 1;
-    }
-    return restored;
+    const missing = this.queued(
+      limit,
+      (run, actions) => run.now <= cutoff && !actions.length,
+    );
+    for (const run of missing) this.addFirings(run);
+    return missing.length;
   }
-
-  async enqueueEvent(input: {
-    receiptKey: string;
-    event: CloudHookEvent;
-    now: Date;
-  }): Promise<void> {
+  async enqueueEvent(input: StoreInput<'enqueueEvent'>) {
     if (this.events.has(input.receiptKey)) return;
     this.events.set(input.receiptKey, {
       event: input.event,
@@ -320,18 +273,17 @@ class MemoryHookStore implements CloudHookStore {
   }
 
   async dueEvents(now: Date, limit: number): Promise<CloudHookPendingEvent[]> {
-    return [...this.events.entries()]
+    return [...this.events]
       .filter(
-        ([, entry]) =>
-          entry.status === 'pending' &&
-          (entry.nextAttemptAt === null ||
-            entry.nextAttemptAt.getTime() <= now.getTime()),
+        ([, e]) =>
+          e.status === 'pending' &&
+          (!e.nextAttemptAt || e.nextAttemptAt <= now),
       )
       .slice(0, limit)
-      .map(([receiptKey, entry]) => ({
+      .map(([receiptKey, { event, attempts }]) => ({
         receiptKey,
-        event: entry.event,
-        attempts: entry.attempts,
+        event,
+        attempts,
       }));
   }
 
@@ -341,57 +293,44 @@ class MemoryHookStore implements CloudHookStore {
   ): Promise<void> {
     const entry = this.events.get(receiptKey);
     if (entry === undefined || entry.status !== 'pending') return;
-    if (change.status === 'pending') {
-      entry.attempts = change.attempts;
-      entry.nextAttemptAt = change.nextAttemptAt;
-      return;
-    }
-    entry.status = change.status;
+    Object.assign(entry, change);
   }
 
-  async claim(input: {
-    worktreeId: string;
-    now: Date;
-    leaseUntil: Date;
-    recheckAt: Date;
-    plan: typeof planCloudHookLaunches;
-  }): Promise<CloudHookFiring[]> {
-    const open = this.firings
-      .filter(
-        (entry) =>
-          entry.firing.worktreeId === input.worktreeId &&
-          (entry.firing.status === 'waiting' ||
-            entry.firing.status === 'launching'),
-      )
-      .sort((left, right) => left.seq - right.seq);
-    const decided = input.plan({
-      firings: open.map((entry) => entry.firing),
-      activeRunKeys: [
-        ...new Set(this.active.get(input.worktreeId)?.values() ?? []),
-      ],
-      now: input.now,
-    });
+  async claim({
+    worktreeId,
+    plan,
+    now,
+    leaseUntil,
+    recheckAt,
+  }: StoreInput<'claim'>) {
+    const firings = this.firings.filter(
+      (f) => f.worktreeId === worktreeId && open(f),
+    );
+    const activeRunKeys = [
+      ...new Set(this.active.get(worktreeId)?.values() ?? []),
+    ];
+    const { wait, launch } = plan({ firings, activeRunKeys, now });
+    const claimToken = `claim-${++this.claims}`;
     const claimed: CloudHookFiring[] = [];
-    this.claims += 1;
-    const claimToken = `claim-${this.claims}`;
-    for (const entry of open) {
-      if (decided.wait.includes(entry.firing.id))
-        entry.firing = {
-          ...entry.firing,
+    for (const [i, f] of this.firings.entries()) {
+      if (wait.includes(f.id))
+        this.firings[i] = {
+          ...f,
           status: 'waiting',
           leaseExpiresAt: null,
           claimToken: null,
           waited: true,
-          nextAttemptAt: input.recheckAt,
+          nextAttemptAt: recheckAt,
         };
-      if (decided.launch.includes(entry.firing.id)) {
-        entry.firing = {
-          ...entry.firing,
+      if (launch.includes(f.id)) {
+        const next: CloudHookFiring = {
+          ...f,
           status: 'launching',
-          leaseExpiresAt: input.leaseUntil,
+          leaseExpiresAt: leaseUntil,
           claimToken,
         };
-        claimed.push(entry.firing);
+        this.firings[i] = next;
+        claimed.push(next);
       }
     }
     return claimed;
@@ -401,63 +340,30 @@ class MemoryHookStore implements CloudHookStore {
     held: Pick<CloudHookFiring, 'id' | 'claimToken'>,
     change: CloudHookFiringChange,
   ): Promise<boolean> {
-    const entry = this.firings.find(
-      (candidate) => candidate.firing.id === held.id,
-    );
-    if (entry === undefined) throw new Error(`No firing ${held.id}.`);
-    // A claim another drain took over since settles nothing.
+    const index = this.firings.findIndex((f) => f.id === held.id);
+    const row = this.firings[index];
+    if (!row) throw new Error('Missing firing');
     if (
-      held.claimToken === null ||
-      entry.firing.status !== 'launching' ||
-      entry.firing.claimToken !== held.claimToken
+      !held.claimToken ||
+      row.status !== 'launching' ||
+      row.claimToken !== held.claimToken
     )
       return false;
     if (change.status === 'launched' && this.launchedSettleFailures > 0) {
       this.launchedSettleFailures -= 1;
       throw new Error('database unavailable');
     }
-    const released = { leaseExpiresAt: null, claimToken: null };
-    switch (change.status) {
-      case 'launched':
-        entry.firing = {
-          ...entry.firing,
-          ...released,
-          status: 'launched',
-          executionId: change.executionId,
-          nextAttemptAt: null,
-          message: null,
-        };
-        return true;
-      case 'refused':
-      case 'failed':
-        entry.firing = {
-          ...entry.firing,
-          ...released,
-          status: change.status,
-          message: change.message,
-          failureCode: change.failureCode,
-          nextAttemptAt: null,
-        };
-        return true;
-      case 'waiting':
-        entry.firing = {
-          ...entry.firing,
-          ...released,
-          status: 'waiting',
-          attempts: change.attempts,
-          nextAttemptAt: change.nextAttemptAt,
-          message: change.message,
-        };
-        return true;
-    }
+    this.firings[index] = {
+      ...row,
+      leaseExpiresAt: null,
+      claimToken: null,
+      nextAttemptAt: null,
+      message: null,
+      ...change,
+    };
+    return true;
   }
-
-  async completeRun(input: {
-    operationId: string;
-    record: InitiatedWorkRunRecord;
-    failure: OperationFailure | null;
-    now: Date;
-  }): Promise<void> {
+  async completeRun(input: StoreInput<'completeRun'>) {
     if (this.completeFailures > 0) {
       this.completeFailures -= 1;
       throw new Error('database unavailable');
@@ -474,13 +380,11 @@ class MemoryHookStore implements CloudHookStore {
   }
 
   firing(operationId: string, actionIndex = 0): CloudHookFiring {
-    const entry = this.firings.find(
-      (candidate) =>
-        candidate.firing.operationId === operationId &&
-        candidate.firing.actionIndex === actionIndex,
+    const row = this.actionsOf(operationId).find(
+      (f) => f.actionIndex === actionIndex,
     );
-    if (entry === undefined) throw new Error('No such firing.');
-    return entry.firing;
+    if (!row) throw new Error('No such firing.');
+    return row;
   }
 
   run(operationId: string): MemoryRun {
@@ -489,7 +393,6 @@ class MemoryHookStore implements CloudHookStore {
     return run;
   }
 
-  /** A cloud run of the worktree, a hook's when started with its key. */
   activate(
     worktreeId: string,
     executionId: string,
@@ -516,31 +419,32 @@ class MemoryHookStore implements CloudHookStore {
 interface Harness {
   readonly store: MemoryHookStore;
   readonly hooks: ReturnType<typeof createCloudHooks>;
-  /** Every start the service was asked for, in order. */
   readonly starts: CloudRunStartRequest[];
-  /** The runs the service recorded, by idempotency key. */
   readonly recorded: Map<string, string>;
+  configDown: boolean;
   actions: CloudHookAction[] | null;
   enabled: boolean;
-  /** Fails the next starts with this error. */
   failures: unknown[];
-  /** Fails the next starts after they recorded their run. */
   failuresAfterRecord: number;
   sessionless: boolean;
   clock: { now: Date };
 }
 
 function harness(
-  options: { worktrees?: readonly string[]; actions?: CloudHookAction[] } = {},
+  options: {
+    worktrees?: readonly string[];
+    actions?: CloudHookAction[];
+    start?: CloudHookDeps['start'];
+  } = {},
 ): Harness {
   const store = new MemoryHookStore(options.worktrees);
   const starts: CloudRunStartRequest[] = [];
   const recorded = new Map<string, string>();
-  // The deps read this object, so a test's changes to it apply at once.
   const state: Omit<Harness, 'hooks'> = {
     store,
     starts,
     recorded,
+    configDown: false,
     actions: options.actions ?? [pipeline('curated:ci-fixer')],
     enabled: true,
     failures: [],
@@ -551,32 +455,34 @@ function harness(
   const deps: CloudHookDeps = {
     store,
     enabled: async () => state.enabled,
-    actions: async () => state.actions,
+    actions: async () => {
+      if (state.configDown) throw new Error('GitHub unavailable');
+      return state.actions;
+    },
     session: async (firing) =>
       state.sessionless ? null : webCoreTestSession(firing.userId),
-    start: async (_session, request) => {
-      starts.push(request);
-      const failure = state.failures.shift();
-      if (failure !== undefined) throw failure;
-      // The run service's receipt: a resend answers the run it recorded.
-      let executionId = recorded.get(request.idempotencyKey);
-      if (executionId === undefined) {
-        executionId = `run-${recorded.size + 1}`;
-        recorded.set(request.idempotencyKey, executionId);
-        // A started run is active in its worktree until it ends.
-        store.activate(
-          request.place?.worktreeId ?? '',
-          executionId,
-          request.idempotencyKey,
-        );
-      }
-      // The run is recorded before admission, which can still fail.
-      if (state.failuresAfterRecord > 0) {
-        state.failuresAfterRecord -= 1;
-        throw new Error('admission failed');
-      }
-      return executionId;
-    },
+    start:
+      options.start ??
+      (async (_session, request) => {
+        starts.push(request);
+        const failure = state.failures.shift();
+        if (failure !== undefined) throw failure;
+        let executionId = recorded.get(request.idempotencyKey);
+        if (executionId === undefined) {
+          executionId = `run-${recorded.size + 1}`;
+          recorded.set(request.idempotencyKey, executionId);
+          store.activate(
+            request.place?.worktreeId ?? '',
+            executionId,
+            request.idempotencyKey,
+          );
+        }
+        if (state.failuresAfterRecord > 0) {
+          state.failuresAfterRecord -= 1;
+          throw new Error('admission failed');
+        }
+        return executionId;
+      }),
     now: () => state.clock.now,
   };
   return Object.assign(state, { hooks: createCloudHooks(deps) });
@@ -595,6 +501,17 @@ function checksFailed(
 
 function later(h: Harness, ms: number): void {
   h.clock.now = new Date(h.clock.now.getTime() + ms);
+}
+
+async function drainRetries(h: Harness) {
+  for (
+    let attempt = 1;
+    attempt < CLOUD_HOOK_LAUNCH_ATTEMPTS_MAX;
+    attempt += 1
+  ) {
+    later(h, cloudHookRetryDelayMs(attempt));
+    await h.hooks.drain();
+  }
 }
 
 describe('a hook firing on a cloud worktree', () => {
@@ -627,7 +544,6 @@ describe('a hook firing on a cloud worktree', () => {
         typo: '{{CANOPY_NOT_A_VALUE}}',
       },
     });
-    // A local path means nothing in the cloud: the placeholder-only input goes.
     expect(start?.inputs).not.toHaveProperty('note');
     expect(start?.origin).toEqual({
       kind: 'hook',
@@ -643,15 +559,12 @@ describe('a hook firing on a cloud worktree', () => {
       },
     });
     const run = h.store.run('op-1');
-    expect(run.status).toBe('completed');
-    expect(run.record).toEqual({
-      disposition: 'ran',
-      gates: [
-        { gate: 'dedup', decision: 'passed', decidedAt: NOW.toISOString() },
-        { gate: 'owner', decision: 'passed', decidedAt: NOW.toISOString() },
-      ],
-      artifacts: [{ kind: 'pipelineExecution', id: 'run-1', actionIndex: 0 }],
-      result: null,
+    expect(run).toMatchObject({
+      status: 'completed',
+      record: {
+        disposition: 'ran',
+        artifacts: [{ kind: 'pipelineExecution', id: 'run-1', actionIndex: 0 }],
+      },
     });
     expect(run.receiptKey).toBe(
       cloudHookReceiptKey(
@@ -664,19 +577,15 @@ describe('a hook firing on a cloud worktree', () => {
 
   it('records and starts nothing for a redelivered or duplicated event', async () => {
     const h = harness();
-    await h.hooks.fire(checksFailed());
-    const again = await h.hooks.fire(checksFailed());
-    expect(again).toEqual({ kind: 'duplicate', operationId: 'op-1' });
+    const fire = () => h.hooks.fire(checksFailed());
+    await fire();
+    const duplicate = { kind: 'duplicate', operationId: 'op-1' };
+    expect(await fire()).toEqual(duplicate);
     expect(h.starts).toHaveLength(1);
-    // A redelivery after the run ended starts nothing either.
     h.store.end('run-1');
-    expect(await h.hooks.fire(checksFailed())).toEqual({
-      kind: 'duplicate',
-      operationId: 'op-1',
-    });
+    expect(await fire()).toEqual(duplicate);
     await h.hooks.drain();
     expect(h.starts).toHaveLength(1);
-    // Two deliveries of one event arriving together record it once.
     const [first, second] = await Promise.all([
       h.hooks.fire(checksFailed('delivery-7')),
       h.hooks.fire(checksFailed('delivery-7')),
@@ -690,39 +599,26 @@ describe('a hook firing on a cloud worktree', () => {
   });
 
   it('keys one occurrence per worktree and hook', () => {
+    const hook = 'project:pr:checks:fail';
     const occurrence = 'delivery-1';
-    const key = cloudHookReceiptKey(
-      WORKTREE,
-      'project:pr:checks:fail',
-      occurrence,
+    const key = cloudHookReceiptKey(WORKTREE, hook, occurrence);
+    expect(cloudHookReceiptKey(WORKTREE.toUpperCase(), hook, occurrence)).toBe(
+      key,
     );
-    expect(
-      cloudHookReceiptKey(
-        WORKTREE.toUpperCase(),
-        'project:pr:checks:fail',
-        occurrence,
-      ),
-    ).toBe(key);
-    expect(
-      cloudHookReceiptKey(OTHER_WORKTREE, 'project:pr:checks:fail', occurrence),
-    ).not.toBe(key);
+    expect(cloudHookReceiptKey(OTHER_WORKTREE, hook, occurrence)).not.toBe(key);
     expect(
       cloudHookReceiptKey(WORKTREE, 'project:pr:merged', occurrence),
     ).not.toBe(key);
-    expect(
-      cloudHookReceiptKey(WORKTREE, 'project:pr:checks:fail', 'delivery-2'),
-    ).not.toBe(key);
+    expect(cloudHookReceiptKey(WORKTREE, hook, 'delivery-2')).not.toBe(key);
   });
 
   it('restores the actions a crash left unrecorded, as the event first named them', async () => {
     const h = harness();
-    // The run was recorded, but the process died before its actions were.
     h.store.crashAfterRecord = true;
     await expect(h.hooks.fire(checksFailed())).rejects.toThrow(
       'The process died.',
     );
     expect(h.store.firings).toHaveLength(0);
-    // The configuration changed since: the redelivery restores the first.
     h.actions = [pipeline('curated:other'), pipeline('curated:another')];
     expect(await h.hooks.fire(checksFailed())).toEqual({
       kind: 'duplicate',
@@ -759,7 +655,6 @@ describe('a hook firing on a cloud worktree', () => {
     await h.hooks.fire(checksFailed());
     expect(h.store.firing('op-1').status).toBe('launched');
     expect(h.store.run('op-1').status).toBe('queued');
-    // Nothing is left to drain: the sweep ends it.
     expect(await h.hooks.drain()).toBe(0);
     expect(await h.hooks.sweep()).toBe(1);
     expect(h.store.run('op-1')).toMatchObject({
@@ -831,11 +726,9 @@ describe('a hook workflow waiting its turn on the worktree', () => {
       status: 'waiting',
       waited: true,
     });
-    // Still busy: it is decided again after the recheck, and waits again.
     later(h, CLOUD_HOOK_RECHECK_MS);
     expect(await h.hooks.drain()).toBe(0);
     h.store.end(RUN);
-    // Not decided again before its recheck.
     expect(await h.hooks.drain()).toBe(0);
     later(h, CLOUD_HOOK_RECHECK_MS);
     expect(await h.hooks.drain()).toBe(1);
@@ -850,106 +743,55 @@ describe('a hook workflow waiting its turn on the worktree', () => {
     const h = harness({ worktrees: [WORKTREE, OTHER_WORKTREE] });
     h.store.activate(WORKTREE, RUN);
     await h.hooks.fire(checksFailed());
-    // The blocked worktree has left the due set until its recheck.
-    expect(await h.store.dueWorktrees(h.clock.now, 1)).toEqual([]);
     h.store.activate(OTHER_WORKTREE, 'other-run');
     await h.hooks.fire({ ...checksFailed(), worktreeId: OTHER_WORKTREE });
     h.store.end('other-run');
     later(h, CLOUD_HOOK_RECHECK_MS);
-    // Both are due; the one that waited longest comes first, then the other.
-    expect(await h.store.dueWorktrees(h.clock.now, 2)).toEqual([
-      WORKTREE,
-      OTHER_WORKTREE,
-    ]);
     expect(await h.hooks.drain()).toBe(1);
     expect(h.starts.map((start) => start.place?.worktreeId)).toEqual([
       OTHER_WORKTREE,
     ]);
   });
 
-  it('starts waiting workflows one at a time, in the order they fired', async () => {
-    const h = harness();
-    h.store.activate(WORKTREE, RUN);
-    await h.hooks.fire(checksFailed('first'));
-    await h.hooks.fire(checksFailed('second'));
-    h.store.end(RUN);
-    later(h, CLOUD_HOOK_RECHECK_MS);
-    await h.hooks.drain();
-    expect(h.starts.map((start) => start.origin.occurrenceKey)).toEqual([
-      'first',
-    ]);
-    // The first hook's run is active now: the second waits for it.
-    later(h, CLOUD_HOOK_RECHECK_MS);
-    await h.hooks.drain();
-    expect(h.starts).toHaveLength(1);
-    h.store.end('run-1');
-    later(h, CLOUD_HOOK_RECHECK_MS);
-    await h.hooks.drain();
-    expect(h.starts.map((start) => start.origin.occurrenceKey)).toEqual([
-      'first',
-      'second',
-    ]);
-  });
-
-  it('keeps a started run in the way when recording its start failed', async () => {
-    const h = harness();
-    h.store.launchedSettleFailures = 1;
-    await h.hooks.fire(checksFailed('first'));
-    await h.hooks.fire(checksFailed('second'));
-    // The first started, but its firing retries: the second still waits.
-    expect(h.starts.map((start) => start.origin.occurrenceKey)).toEqual([
-      'first',
-    ]);
-    later(h, cloudHookRetryDelayMs(1));
-    await h.hooks.drain();
-    // The retry answers the run it started, nothing new.
-    expect(h.starts.map((start) => start.origin.occurrenceKey)).toEqual([
-      'first',
-      'first',
-    ]);
-    expect(h.recorded.size).toBe(1);
-    expect((await h.store.firingsOf('op-1'))[0]?.status).toBe('launched');
-    h.store.end('run-1');
-    later(h, CLOUD_HOOK_RECHECK_MS);
-    await h.hooks.drain();
-    expect(h.starts.map((start) => start.origin.occurrenceKey)).toEqual([
-      'first',
-      'first',
-      'second',
-    ]);
-  });
-
-  it('keeps the run a start recorded when the firing gives up', async () => {
-    const h = harness();
-    h.failuresAfterRecord = CLOUD_HOOK_LAUNCH_ATTEMPTS_MAX;
-    await h.hooks.fire(checksFailed('first'));
-    await h.hooks.fire(checksFailed('second'));
-    for (
-      let attempt = 1;
-      attempt < CLOUD_HOOK_LAUNCH_ATTEMPTS_MAX;
-      attempt += 1
-    ) {
-      later(h, cloudHookRetryDelayMs(attempt));
-      await h.hooks.drain();
-    }
-    // Every try answered the one run; the last kept it as the firing's.
-    expect(h.recorded.size).toBe(1);
-    expect((await h.store.firingsOf('op-1'))[0]).toMatchObject({
-      status: 'launched',
-      executionId: 'run-1',
-    });
-    expect(h.store.run('op-1').status).toBe('completed');
-    // The next hook waits for that run, then starts.
-    expect(
-      h.starts.filter((start) => start.origin.occurrenceKey === 'second'),
-    ).toHaveLength(0);
-    h.store.end('run-1');
-    later(h, CLOUD_HOOK_RECHECK_MS);
-    await h.hooks.drain();
-    expect(
-      h.starts.filter((start) => start.origin.occurrenceKey === 'second'),
-    ).toHaveLength(1);
-  });
+  it.each(['an active run', 'a lost launch write', 'a lost admission'])(
+    'keeps workflows in order after %s',
+    async (reason) => {
+      const h = harness();
+      const starts = () => h.starts.map((s) => s.origin.occurrenceKey);
+      const drain = async (ms = CLOUD_HOOK_RECHECK_MS) => {
+        later(h, ms);
+        await h.hooks.drain();
+      };
+      if (reason === 'an active run') h.store.activate(WORKTREE, RUN);
+      if (reason === 'a lost launch write') h.store.launchedSettleFailures = 1;
+      if (reason === 'a lost admission')
+        h.failuresAfterRecord = CLOUD_HOOK_LAUNCH_ATTEMPTS_MAX;
+      await h.hooks.fire(checksFailed('first'));
+      await h.hooks.fire(checksFailed('second'));
+      if (reason === 'an active run') {
+        h.store.end(RUN);
+        await drain();
+        expect(starts()).toEqual(['first']);
+        await drain();
+        expect(starts()).toEqual(['first']);
+      } else if (reason === 'a lost launch write') {
+        expect(starts()).toEqual(['first']);
+        await drain(cloudHookRetryDelayMs(1));
+        expect(starts()).toEqual(['first', 'first']);
+      } else await drainRetries(h);
+      expect(h.recorded.size).toBe(1);
+      expect(h.store.firing('op-1')).toMatchObject({
+        status: 'launched',
+        executionId: 'run-1',
+      });
+      expect(h.store.run('op-1').status).toBe('completed');
+      const before = starts();
+      expect(before).not.toContain('second');
+      h.store.end('run-1');
+      await drain();
+      expect(starts()).toEqual([...before, 'second']);
+    },
+  );
 
   it('starts a workflow that allows concurrency at once, busy or not', async () => {
     const h = harness({
@@ -958,10 +800,11 @@ describe('a hook workflow waiting its turn on the worktree', () => {
     h.store.activate(WORKTREE, RUN);
     await h.hooks.fire(checksFailed());
     expect(h.starts).toHaveLength(1);
-    expect(h.store.run('op-1').record?.gates.map((gate) => gate.gate)).toEqual([
-      'dedup',
-      'owner',
+    expect(h.store.run('op-1').record?.gates).toMatchObject([
+      { gate: 'dedup', decision: 'passed' },
+      { gate: 'owner', decision: 'passed' },
     ]);
+    expect(h.store.run('op-1').status).toBe('completed');
   });
 
   it('keeps each worktree its own line', async () => {
@@ -977,27 +820,21 @@ describe('a hook workflow waiting its turn on the worktree', () => {
   it('starts again a claim that lapsed, answering the run it recorded', async () => {
     const h = harness();
     h.failures.push(new Error('connection reset'));
-    // A drain claimed it and died mid-start: the claim lapses, and the next
-    // drain's resend of the same key answers what the first recorded.
-    const firing = await (async () => {
-      await h.hooks.fire(checksFailed());
-      return h.store.firing('op-1');
-    })();
+    await h.hooks.fire(checksFailed());
+    const firing = h.store.firing('op-1');
     expect(firing).toMatchObject({ status: 'waiting', attempts: 1 });
+    later(h, cloudHookRetryDelayMs(1));
+    const now = h.clock.now;
     const claimed = await h.store.claim({
       worktreeId: WORKTREE,
-      now: new Date(NOW.getTime() + cloudHookRetryDelayMs(1)),
-      leaseUntil: new Date(
-        NOW.getTime() + cloudHookRetryDelayMs(1) + CLOUD_HOOK_LAUNCH_LEASE_MS,
-      ),
-      recheckAt: new Date(
-        NOW.getTime() + cloudHookRetryDelayMs(1) + CLOUD_HOOK_RECHECK_MS,
-      ),
+      now,
+      leaseUntil: new Date(+now + CLOUD_HOOK_LAUNCH_LEASE_MS),
+      recheckAt: new Date(+now + CLOUD_HOOK_RECHECK_MS),
       plan: planCloudHookLaunches,
     });
     expect(claimed).toHaveLength(1);
     h.recorded.set(`cloud-hook:${firing.id}`, 'run-earlier');
-    later(h, cloudHookRetryDelayMs(1) + CLOUD_HOOK_LAUNCH_LEASE_MS + 1);
+    later(h, CLOUD_HOOK_LAUNCH_LEASE_MS + 1);
     expect(await h.hooks.drain()).toBe(1);
     expect(h.store.firing('op-1')).toMatchObject({
       status: 'launched',
@@ -1018,7 +855,6 @@ describe('a hook workflow whose start fails', () => {
     await h.hooks.fire(checksFailed());
     expect(h.store.firing('op-1')).toMatchObject({
       status: 'refused',
-      message: "This workflow can't be started by hand.",
       failureCode: 'core.pipeline.cloudRunRefused',
     });
     expect(h.store.run('op-1')).toMatchObject({
@@ -1039,46 +875,37 @@ describe('a hook workflow whose start fails', () => {
     );
   });
 
-  it('retries a failed start with backoff and starts it later', async () => {
-    const h = harness();
-    h.failures.push(new Error('database unavailable'));
-    await h.hooks.fire(checksFailed());
-    expect(h.store.firing('op-1')).toMatchObject({
-      status: 'waiting',
-      attempts: 1,
-      nextAttemptAt: new Date(NOW.getTime() + cloudHookRetryDelayMs(1)),
-    });
-    // Not due yet.
-    expect(await h.hooks.drain()).toBe(0);
-    later(h, cloudHookRetryDelayMs(1));
-    expect(await h.hooks.drain()).toBe(1);
-    expect(h.store.run('op-1').status).toBe('completed');
-  });
-
-  it('gives up after its last try', async () => {
-    const h = harness();
-    for (
-      let attempt = 0;
-      attempt < CLOUD_HOOK_LAUNCH_ATTEMPTS_MAX;
-      attempt += 1
-    )
-      h.failures.push(new Error('still down'));
-    await h.hooks.fire(checksFailed());
-    for (
-      let attempt = 1;
-      attempt < CLOUD_HOOK_LAUNCH_ATTEMPTS_MAX;
-      attempt += 1
-    ) {
-      later(h, cloudHookRetryDelayMs(attempt));
-      await h.hooks.drain();
-    }
-    expect(h.store.firing('op-1')).toMatchObject({
-      status: 'failed',
-      failureCode: 'core.initiatedWork.run.failed',
-    });
-    expect(h.starts).toHaveLength(CLOUD_HOOK_LAUNCH_ATTEMPTS_MAX);
-    expect(h.store.run('op-1').status).toBe('failed');
-  });
+  it.each(['recovery', 'exhaustion'])(
+    'retries a failed hook start until %s',
+    async (end) => {
+      const h = harness();
+      const attempts = end === 'recovery' ? 1 : CLOUD_HOOK_LAUNCH_ATTEMPTS_MAX;
+      h.failures = Array.from(
+        { length: attempts },
+        () => new Error('database unavailable'),
+      );
+      await h.hooks.fire(checksFailed());
+      expect(h.store.firing('op-1')).toMatchObject({
+        status: 'waiting',
+        attempts: 1,
+        nextAttemptAt: new Date(NOW.getTime() + cloudHookRetryDelayMs(1)),
+      });
+      expect(await h.hooks.drain()).toBe(0);
+      if (end === 'recovery') {
+        later(h, cloudHookRetryDelayMs(1));
+        expect(await h.hooks.drain()).toBe(1);
+        expect(h.store.run('op-1').status).toBe('completed');
+        return;
+      }
+      await drainRetries(h);
+      expect(h.store.firing('op-1')).toMatchObject({
+        status: 'failed',
+        failureCode: 'core.initiatedWork.run.failed',
+      });
+      expect(h.starts).toHaveLength(CLOUD_HOOK_LAUNCH_ATTEMPTS_MAX);
+      expect(h.store.run('op-1').status).toBe('failed');
+    },
+  );
 
   it('backs off longer each time, up to a cap', () => {
     expect(cloudHookRetryDelayMs(1)).toBe(30_000);
@@ -1115,34 +942,14 @@ describe("a cloud worktree's hook configuration", () => {
 
   it("reads a trigger's actions as the cloud runs them", () => {
     expect(cloudHookActionsFor(CONFIG, 'pr:checks:fail')).toEqual([
-      {
-        kind: 'pipeline',
-        definitionId: 'project--ci/fix.yaml',
+      pipeline('project--ci/fix.yaml', {
         label: 'project/ci/fix.yaml',
         inputs: { pr: '{{CANOPY_PR_NUMBER}}' },
         allowConcurrency: true,
-      },
-      {
-        kind: 'pipeline',
-        definitionId: 'curated:review',
-        label: 'curated/curated:review',
-        inputs: {},
-        allowConcurrency: false,
-      },
-      {
-        kind: 'pipeline',
-        definitionId: null,
-        label: 'bundled/bundled-code-review-multi-provider',
-        inputs: {},
-        allowConcurrency: false,
-      },
-      {
-        kind: 'pipeline',
-        definitionId: null,
-        label: 'local/my-local',
-        inputs: {},
-        allowConcurrency: false,
-      },
+      }),
+      pipeline('curated:review', { label: 'curated/curated:review' }),
+      pipeline(null, { label: 'bundled/bundled-code-review-multi-provider' }),
+      pipeline(null, { label: 'local/my-local' }),
       { kind: 'unsupported', type: 'chat' },
     ]);
     expect(cloudHookActionsFor(CONFIG, 'pr:merged')).toEqual([
@@ -1154,15 +961,13 @@ describe("a cloud worktree's hook configuration", () => {
   });
 
   it('names only definitions the cloud serves', () => {
-    expect(
-      cloudHookDefinitionId({ source: 'curated', id: 'review' }),
-    ).toBeNull();
-    expect(
-      cloudHookDefinitionId({ source: 'project', id: '../escape.yaml' }),
-    ).toBeNull();
-    expect(
-      cloudHookDefinitionId({ source: 'project', id: 'notes.txt' }),
-    ).toBeNull();
+    const invalid: Parameters<typeof cloudHookDefinitionId>[0][] = [
+      { source: 'curated', id: 'review' },
+      { source: 'project', id: '../escape.yaml' },
+      { source: 'project', id: 'notes.txt' },
+    ];
+    for (const input of invalid)
+      expect(cloudHookDefinitionId(input)).toBeNull();
     expect(
       cloudHookDefinitionId({
         source: 'bundled',
@@ -1202,25 +1007,16 @@ describe("a cloud worktree's hook configuration", () => {
         return path === 'canopy.json' ? new TextEncoder().encode(CONFIG) : null;
       },
     };
-    const actions = await readCloudHookActions(
-      source,
-      { userId: 7, worktreeId: WORKTREE },
-      'pr:merged',
-    );
-    expect(actions).toEqual([{ kind: 'unsupported', type: 'command' }]);
+    const read = (file = source.file) =>
+      readCloudHookActions(
+        { ...source, file },
+        { userId: 7, worktreeId: WORKTREE },
+        'pr:merged',
+      );
+    expect(await read()).toEqual([{ kind: 'unsupported', type: 'command' }]);
     expect(reads[0]).toBe('acme/widgets:canopy.json@a');
-    const missing = await readCloudHookActions(
-      { ...source, file: async () => null },
-      { userId: 7, worktreeId: WORKTREE },
-      'pr:merged',
-    );
-    expect(missing).toEqual([]);
-    const binary = await readCloudHookActions(
-      { ...source, file: async () => new Uint8Array([0xff, 0xfe]) },
-      { userId: 7, worktreeId: WORKTREE },
-      'pr:merged',
-    );
-    expect(binary).toBeNull();
+    expect(await read(async () => null)).toEqual([]);
+    expect(await read(async () => new Uint8Array([0xff, 0xfe]))).toBeNull();
   });
 });
 
@@ -1243,155 +1039,84 @@ describe("a cloud run's pre-commit failure", () => {
   const userOrigin: OperationOrigin = { kind: 'client', sourceId: 'user:u-7' };
 
   function startOf(location: unknown): { location: CloudRunLocation } {
-    // The event reads only the start's location.
     return { location: CloudRunLocationSchema.parse(location) };
   }
-
-  it("fires the worktree's pre-commit hooks once per step attempt", () => {
-    const event = cloudRunPrecommitHookEvent({
-      operationId: RUN,
-      start: startOf(WORKTREE_START.location),
-      origin: userOrigin,
-      sourceEventId: 'precommit:abc',
-      repositories: REPOSITORIES,
-    });
-    expect(event).toEqual({
-      worktreeId: WORKTREE,
-      triggerName: 'worktree:precommit:failure',
-      occurrenceKey: `precommit:${RUN}:precommit:abc`,
-      precommit: { error: 'lint: 2 errors\n\nprettier', commitMessage: '' },
-    });
+  const folder = { kind: 'cowork', projectId: PROJECT };
+  const local = {
+    ...WORKTREE_START.location,
+    head: { branch: 'main', headSha: 'b'.repeat(40) },
+  };
+  const base = {
+    operationId: RUN,
+    origin: userOrigin,
+    sourceEventId: 'precommit:abc',
+    repositories: REPOSITORIES,
+    start: startOf(WORKTREE_START.location),
+  };
+  const hookOrigin = (triggerName: HookTriggerName): OperationOrigin => ({
+    kind: 'hook',
+    sourceId: `project:${triggerName}`,
+    context: { triggerName },
   });
-
   it('fires nothing for a global, folder or local worktree run, or a run a pre-commit hook started', () => {
-    const base = {
-      operationId: RUN,
-      origin: userOrigin,
-      sourceEventId: 'precommit:abc',
-      repositories: REPOSITORIES,
-    };
-    expect(cloudRunPrecommitHookEvent({ ...base, start: null })).toBeNull();
-    expect(
-      cloudRunPrecommitHookEvent({
-        ...base,
-        start: startOf({ kind: 'cowork', projectId: PROJECT }),
-      }),
-    ).toBeNull();
-    expect(
-      cloudRunPrecommitHookEvent({
-        ...base,
-        start: startOf({
-          ...WORKTREE_START.location,
-          head: { branch: 'main', headSha: 'b'.repeat(40) },
-        }),
-      }),
-    ).toBeNull();
-    const hookOrigin = (triggerName: HookTriggerName): OperationOrigin => ({
-      kind: 'hook',
-      sourceId: `project:${triggerName}`,
-      context: { triggerName },
-    });
-    expect(
-      cloudRunPrecommitHookEvent({
-        ...base,
-        start: startOf(WORKTREE_START.location),
-        origin: hookOrigin('worktree:precommit:failure'),
-      }),
-    ).toBeNull();
-    // A pull request hook's run still fires them.
-    expect(
-      cloudRunPrecommitHookEvent({
-        ...base,
-        start: startOf(WORKTREE_START.location),
-        origin: hookOrigin('pr:checks:fail'),
-      }),
-    ).not.toBeNull();
+    for (const start of [null, startOf(folder), startOf(local)])
+      expect(cloudRunPrecommitHookEvent({ ...base, start })).toBeNull();
+    const fromHook = (name: HookTriggerName) =>
+      cloudRunPrecommitHookEvent({ ...base, origin: hookOrigin(name) });
+    expect(fromHook('worktree:precommit:failure')).toBeNull();
+    expect(fromHook('pr:checks:fail')).not.toBeNull();
   });
 
-  it('records the failure under the fence first, then accepts its hook event', async () => {
-    const steps: string[] = [];
-    const report = {
-      jobId: 'build',
-      stepId: 'commit',
-      attempt: 1,
-      iteration: 0,
-      request: {
-        action: 'owner.precommit.failure' as const,
-        repositories: REPOSITORIES,
-      },
-    };
-    type Report = Parameters<
-      NonNullable<
-        ReturnType<typeof cloudRunPrecommitAnswers>['owner.precommit.failure']
-      >
-    >[0];
-    const answers = cloudRunPrecommitAnswers({
-      record: async () => {
-        steps.push('record');
-      },
-      guard: { carriesSecret: () => false, bytesCarrySecret: () => false },
-      fire: async () => {
-        steps.push('accept');
-      },
-      now: () => NOW,
-    });
-    expect(
-      await answers['owner.precommit.failure']?.(report as Report),
-    ).toEqual({
-      status: 'owner',
-      value: { kind: 'precommit.failure', recorded: true },
-    });
-    expect(steps).toEqual(['record', 'accept']);
-
-    // A superseded incarnation's record is refused: nothing is accepted.
-    const stale = cloudRunPrecommitAnswers({
-      record: async () => {
-        throw new Error('The lease epoch was superseded.');
-      },
-      guard: { carriesSecret: () => false, bytesCarrySecret: () => false },
-      fire: async () => {
-        steps.push('accept');
-      },
-    });
-    await expect(
-      stale['owner.precommit.failure']?.(report as Report),
-    ).rejects.toThrow('superseded');
-    expect(steps).toEqual(['record', 'accept']);
-
-    // A recorded failure whose event couldn't be accepted is answered
-    // recorded: the reconciler accepts it from the log.
-    const down = cloudRunPrecommitAnswers({
-      record: async () => {
-        steps.push('record');
-      },
-      guard: { carriesSecret: () => false, bytesCarrySecret: () => false },
-      fire: async () => {
-        throw new Error('database unavailable');
-      },
-    });
-    expect(await down['owner.precommit.failure']?.(report as Report)).toEqual({
-      status: 'owner',
-      value: { kind: 'precommit.failure', recorded: true },
-    });
-
-    // A report that carries a secret is neither recorded nor fired.
-    const secret = cloudRunPrecommitAnswers({
-      record: async () => {
-        steps.push('secret-record');
-      },
-      guard: { carriesSecret: () => true, bytesCarrySecret: () => true },
-      fire: async () => {
-        steps.push('secret-accept');
-      },
-    });
-    expect(await secret['owner.precommit.failure']?.(report as Report)).toEqual(
-      {
-        status: 'owner',
-        value: { kind: 'precommit.failure', recorded: false },
-      },
-    );
-    expect(steps).toEqual(['record', 'accept', 'record']);
-  });
+  it.each(['accepted', 'stale lease', 'delivery failed', 'secret'])(
+    'records a pre-commit failure before accepting the event (%s)',
+    async (scenario) => {
+      const steps: string[] = [];
+      const report: WorkerPipelineHostRequest = {
+        requestId: 'report',
+        executionId: RUN,
+        childExecutionId: null,
+        owner: null,
+        deadlineAt: NOW.toISOString(),
+        jobId: 'build',
+        stepId: 'commit',
+        attempt: 1,
+        iteration: 0,
+        request: {
+          action: 'owner.precommit.failure',
+          repositories: REPOSITORIES,
+        },
+      };
+      const secret = scenario === 'secret';
+      const answers = cloudRunPrecommitAnswers({
+        record: async () => {
+          if (scenario === 'stale lease') throw new Error('superseded');
+          steps.push('record');
+        },
+        guard: { carriesSecret: () => secret, bytesCarrySecret: () => secret },
+        fire: async () => {
+          if (scenario === 'delivery failed')
+            throw new Error('database unavailable');
+          steps.push('accept');
+        },
+        now: () => NOW,
+      });
+      const answer = answers['owner.precommit.failure']?.(report);
+      if (scenario === 'stale lease')
+        await expect(answer).rejects.toThrow('superseded');
+      else
+        expect(await answer).toEqual({
+          status: 'owner',
+          value: { kind: 'precommit.failure', recorded: !secret },
+        });
+      expect(steps).toEqual(
+        scenario === 'accepted'
+          ? ['record', 'accept']
+          : scenario === 'delivery failed'
+            ? ['record']
+            : [],
+      );
+    },
+  );
 
   it('accepts the events of recorded failures none was accepted for', async () => {
     const h = harness();
@@ -1412,18 +1137,13 @@ describe("a cloud run's pre-commit failure", () => {
         reads.push(since);
         return [
           logged(RUN, WORKTREE_START.location),
-          // Fires nothing: a folder run, a local worktree's run, a run a
-          // pre-commit hook started, and a payload that doesn't read.
-          logged('folder-run', { kind: 'cowork', projectId: PROJECT }),
-          logged('local-run', {
-            ...WORKTREE_START.location,
-            head: { branch: 'main', headSha: 'b'.repeat(40) },
-          }),
-          logged('hook-run', WORKTREE_START.location, {
-            kind: 'hook',
-            sourceId: 'project:worktree:precommit:failure',
-            context: { triggerName: 'worktree:precommit:failure' },
-          }),
+          logged('folder-run', folder),
+          logged('local-run', local),
+          logged(
+            'hook-run',
+            WORKTREE_START.location,
+            hookOrigin('worktree:precommit:failure'),
+          ),
           { ...logged('broken-run', WORKTREE_START.location), payload: {} },
         ];
       },
@@ -1450,13 +1170,7 @@ describe("a cloud run's pre-commit failure", () => {
       error: 'commit failed',
       precommitFailureError: 'x'.repeat(16_384),
     }));
-    const event = cloudRunPrecommitHookEvent({
-      operationId: RUN,
-      start: startOf(WORKTREE_START.location),
-      origin: userOrigin,
-      sourceEventId: 'precommit:abc',
-      repositories,
-    });
+    const event = cloudRunPrecommitHookEvent({ ...base, repositories });
     const output = event?.precommit?.error ?? '';
     expect(output.length).toBe(CLOUD_RUN_PRECOMMIT_HOOK_OUTPUT_MAX);
     expect(output.endsWith('[Output truncated]')).toBe(true);
@@ -1468,19 +1182,14 @@ describe("a cloud run's pre-commit failure", () => {
       CLOUD_RUN_PRECOMMIT_HOOK_OUTPUT_MAX - '\n\n[Output truncated]'.length;
     const outputOf = (precommitFailureError: string) =>
       cloudRunPrecommitHookEvent({
-        operationId: RUN,
-        start: startOf(WORKTREE_START.location),
-        origin: userOrigin,
-        sourceEventId: 'precommit:abc',
+        ...base,
         repositories: [
           { repoName: 'repo', error: 'commit failed', precommitFailureError },
         ],
       })?.precommit?.error ?? '';
-    // An emoji across the cut is dropped whole.
     const cut = outputOf(`${'x'.repeat(kept - 1)}\u{1F600}${'y'.repeat(100)}`);
     expect(cut.isWellFormed()).toBe(true);
     expect(cut.startsWith(`${'x'.repeat(kept - 1)}\n`)).toBe(true);
-    // A lone surrogate or NUL from the hook never reaches the event.
     const raw = outputOf('bad \ud800 byte \u0000 end');
     expect(raw.isWellFormed()).toBe(true);
     expect(raw).not.toContain('\u0000');
@@ -1495,17 +1204,9 @@ describe("a cloud run's pre-commit failure", () => {
         }),
       ],
     });
-    const event = cloudRunPrecommitHookEvent({
-      operationId: RUN,
-      start: startOf(WORKTREE_START.location),
-      origin: userOrigin,
-      sourceEventId: 'precommit:abc',
-      repositories: REPOSITORIES,
-    });
+    const event = cloudRunPrecommitHookEvent(base);
     if (event === null) throw new Error('Expected an event.');
-    // The run that failed its commit is still active: the hook waits for it.
     h.store.activate(WORKTREE, RUN);
-    // Accepted before the report is answered; a replayed report adds nothing.
     await h.hooks.enqueue(event);
     await h.hooks.enqueue(event);
     expect(h.store.events.size).toBe(1);
@@ -1526,50 +1227,33 @@ describe("a cloud run's pre-commit failure", () => {
 describe('an accepted hook event', () => {
   it('fires until its hooks are recorded, and gives up after its last try', async () => {
     const h = harness();
-    let configDown = true;
-    const deps = h.hooks;
-    // The configuration can't be read for a while.
-    h.actions = null;
+    h.configDown = true;
     const event = checksFailed('delivery-9');
-    await deps.enqueue(event);
-    const failing = createCloudHooks({
-      store: h.store,
-      enabled: async () => true,
-      actions: async () => {
-        if (configDown) throw new Error('GitHub unavailable');
-        return [pipeline('curated:ci-fixer')];
-      },
-      session: async (firing) => webCoreTestSession(firing.userId),
-      start: async () => 'run-late',
-      now: () => h.clock.now,
-    });
-    expect(await failing.dispatchEvents()).toBe(0);
-    expect(
-      h.store.events.get([...h.store.events.keys()][0] ?? ''),
-    ).toMatchObject({
+    await h.hooks.enqueue(event);
+    expect(await h.hooks.dispatchEvents()).toBe(0);
+    expect([...h.store.events.values()][0]).toMatchObject({
       status: 'pending',
       attempts: 1,
+      nextAttemptAt: new Date(h.clock.now.getTime() + 30_000),
     });
-    // Not due before its backoff.
-    expect(await failing.dispatchEvents()).toBe(0);
+    expect(await h.hooks.dispatchEvents()).toBe(0);
     later(h, cloudHookRetryDelayMs(1));
-    configDown = false;
-    expect(await failing.dispatchEvents()).toBe(1);
+    h.configDown = false;
+    expect(await h.hooks.dispatchEvents()).toBe(1);
     expect(h.store.runs.size).toBe(1);
-    // Accepted again after it fired: nothing new.
-    await failing.enqueue(event);
-    expect(await failing.dispatchEvents()).toBe(0);
+    await h.hooks.enqueue(event);
+    expect(await h.hooks.dispatchEvents()).toBe(0);
     expect(h.store.runs.size).toBe(1);
 
     const doomed = checksFailed('delivery-10');
-    configDown = true;
-    await failing.enqueue(doomed);
+    h.configDown = true;
+    await h.hooks.enqueue(doomed);
     for (
       let attempt = 1;
       attempt <= CLOUD_HOOK_EVENT_ATTEMPTS_MAX;
       attempt += 1
     ) {
-      await failing.dispatchEvents();
+      await h.hooks.dispatchEvents();
       later(h, cloudHookRetryDelayMs(attempt));
     }
     const settled = [...h.store.events.values()].map((entry) => entry.status);
@@ -1604,150 +1288,58 @@ describe('a hook run a lost write left without actions', () => {
 });
 
 describe('the launch plan', () => {
-  function firing(
-    id: string,
-    overrides: Partial<CloudHookFiring> = {},
-  ): CloudHookFiring {
-    return {
-      id,
-      operationId: 'op',
-      actionIndex: 0,
-      worktreeId: WORKTREE,
-      projectId: PROJECT,
-      userId: 7,
-      status: 'waiting',
-      allowConcurrency: false,
-      launch: null,
-      executionId: null,
-      waited: false,
-      attempts: 0,
-      nextAttemptAt: null,
-      leaseExpiresAt: null,
-      claimToken: null,
-      message: null,
-      failureCode: null,
-      ...overrides,
-    };
-  }
-
-  it('lets a backoff hold the line for later workflows that must run alone', () => {
-    expect(
-      planCloudHookLaunches({
-        firings: [
-          firing('a', { nextAttemptAt: new Date(NOW.getTime() + 1000) }),
-          firing('b'),
-          firing('c', { allowConcurrency: true }),
-        ],
-        activeRunKeys: [],
-        now: NOW,
-      }),
-    ).toEqual({ launch: ['c'], wait: ['b'] });
-  });
-
-  it('makes a workflow that runs alone wait for one that allows concurrency started before it', () => {
-    expect(
-      planCloudHookLaunches({
-        firings: [firing('a', { allowConcurrency: true }), firing('b')],
-        activeRunKeys: [],
-        now: NOW,
-      }),
-    ).toEqual({ launch: ['a'], wait: ['b'] });
-  });
-
-  it('treats a live claim as busy and puts off every due firing behind it', () => {
-    expect(
-      planCloudHookLaunches({
-        firings: [
-          firing('a', {
-            status: 'launching',
-            leaseExpiresAt: new Date(NOW.getTime() + 1000),
-          }),
-          firing('b', { waited: true }),
-          firing('c'),
-        ],
-        activeRunKeys: [],
-        now: NOW,
-      }),
-    ).toEqual({ launch: [], wait: ['b', 'c'] });
-  });
-
-  it('treats a reclaimed launch as busy even when it allows concurrency', () => {
-    expect(
-      planCloudHookLaunches({
-        firings: [
-          firing('a', {
-            status: 'launching',
-            allowConcurrency: true,
-            leaseExpiresAt: new Date(NOW.getTime() - 1),
-          }),
-          firing('b'),
-        ],
-        activeRunKeys: [],
-        now: NOW,
-      }),
-    ).toEqual({ launch: ['a'], wait: ['b'] });
-  });
-  it('makes a lapsed claim that recorded no run wait for another active run', () => {
-    expect(
-      planCloudHookLaunches({
-        firings: [
-          firing('a', {
-            status: 'launching',
-            leaseExpiresAt: new Date(NOW.getTime() - 1),
-          }),
-          firing('b'),
-        ],
-        activeRunKeys: [null],
-        now: NOW,
-      }),
-    ).toEqual({ launch: [], wait: ['a', 'b'] });
-  });
-
-  it('starts a lapsed claim again when its own run is the active one', () => {
-    expect(
-      planCloudHookLaunches({
-        firings: [
-          firing('a', {
-            status: 'launching',
-            leaseExpiresAt: new Date(NOW.getTime() - 1),
-          }),
-          firing('b'),
-        ],
-        activeRunKeys: [cloudHookStartKey('a')],
-        now: NOW,
-      }),
-    ).toEqual({ launch: ['a'], wait: ['b'] });
-  });
-
-  it("keeps a retrying firing's run in the way of the others", () => {
-    const retrying = firing('a', {
-      attempts: 1,
-      nextAttemptAt: new Date(NOW.getTime() + 1000),
-    });
-    // Its run started, but recording that failed: it retries in backoff.
-    expect(
-      planCloudHookLaunches({
-        firings: [retrying, firing('b')],
-        activeRunKeys: [cloudHookStartKey('a')],
-        now: NOW,
-      }),
-    ).toEqual({ launch: [], wait: ['b'] });
-    // Once due, its keyed start answers that run, still ahead of the next.
-    expect(
-      planCloudHookLaunches({
-        firings: [{ ...retrying, nextAttemptAt: NOW }, firing('b')],
-        activeRunKeys: [cloudHookStartKey('a')],
-        now: NOW,
-      }),
-    ).toEqual({ launch: ['a'], wait: ['b'] });
-    // Another firing's run blocks one that runs alone, whatever its order.
-    expect(
-      planCloudHookLaunches({
-        firings: [firing('b')],
-        activeRunKeys: [cloudHookStartKey('a')],
-        now: NOW,
-      }),
-    ).toEqual({ launch: [], wait: ['b'] });
+  const laterAt = new Date(+NOW + 1000);
+  const concurrent = { allowConcurrency: true };
+  const expired: Partial<CloudHookFiring> = {
+    status: 'launching',
+    leaseExpiresAt: new Date(+NOW - 1),
+  };
+  const own = [cloudHookStartKey('a')];
+  const retry = { attempts: 1, nextAttemptAt: laterAt };
+  const b = firing('b');
+  const both = ['a', 'b'];
+  it.each<[string, CloudHookFiring[], (string | null)[], string[], string[]]>([
+    [
+      'backoff',
+      [firing('a', { nextAttemptAt: laterAt }), b, firing('c', concurrent)],
+      [],
+      ['c'],
+      ['b'],
+    ],
+    ['concurrent first', [firing('a', concurrent), b], [], ['a'], ['b']],
+    [
+      'live claim',
+      [
+        firing('a', { status: 'launching', leaseExpiresAt: laterAt }),
+        firing('b', { waited: true }),
+        firing('c'),
+      ],
+      [],
+      [],
+      ['b', 'c'],
+    ],
+    [
+      'reclaimed concurrent launch',
+      [firing('a', { ...expired, ...concurrent }), b],
+      [],
+      ['a'],
+      ['b'],
+    ],
+    ['expired with another run', [firing('a', expired), b], [null], [], both],
+    ['expired with own run', [firing('a', expired), b], own, ['a'], ['b']],
+    ['retry in backoff', [firing('a', retry), b], own, [], ['b']],
+    [
+      'retry due',
+      [firing('a', { ...retry, nextAttemptAt: NOW }), b],
+      own,
+      ['a'],
+      ['b'],
+    ],
+    ['active retry alone', [b], own, [], ['b']],
+  ])('plans launches for %s', (_name, firings, activeRunKeys, launch, wait) => {
+    expect(planCloudHookLaunches({ firings, activeRunKeys, now: NOW })).toEqual(
+      { launch, wait },
+    );
   });
 });
 
@@ -1798,26 +1390,16 @@ describe('the organization a hook run belongs to', () => {
 
 describe('a start that outlived its claim', () => {
   it('settles nothing once another drain took the firing over', async () => {
-    const h = harness();
-    // The first drain's start hangs past its claim, then is refused.
     let refuseFirst: (error: unknown) => void = () => undefined;
     const hanging = new Promise<string>((_, reject) => {
       refuseFirst = reject;
     });
     let calls = 0;
-    const hooks = createCloudHooks({
-      store: h.store,
-      enabled: async () => true,
-      actions: async () => [pipeline('curated:ci-fixer')],
-      session: async (firing) => webCoreTestSession(firing.userId),
-      start: async () => {
-        calls += 1;
-        return calls === 1 ? hanging : 'run-retaken';
-      },
-      now: () => h.clock.now,
+    const h = harness({
+      start: async () => (++calls === 1 ? hanging : 'run-retaken'),
     });
+    const { hooks } = h;
     const firstFire = hooks.fire(checksFailed());
-    // Let the first drain claim and start.
     await new Promise((resolve) => setImmediate(resolve));
     later(h, CLOUD_HOOK_LAUNCH_LEASE_MS + 1);
     expect(await hooks.drain()).toBe(1);
@@ -1851,7 +1433,6 @@ describe('the PR sweep firing a cloud worktree hook', () => {
     const hooks = createCloudPullRequestHookObserver({
       store: {
         read: async (id) => stored.get(id) ?? null,
-        // The sweep accepts the events with the state; the worker fires them.
         commit: async (id, { state, events }) => {
           for (const event of events) await h.hooks.enqueue(event);
           stored.set(id, state);

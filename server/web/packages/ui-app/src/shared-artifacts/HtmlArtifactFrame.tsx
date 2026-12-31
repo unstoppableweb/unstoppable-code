@@ -23,11 +23,6 @@ export const SHARED_ARTIFACT_FRAME_TEST_IDS = {
   retryButton: 'shared-artifact-frame-retry',
 } as const;
 
-/**
- * Whether the built frame document fits the shell's load cap. The shell
- * drops a longer document silently, so a legal 8 MiB artifact plus the
- * builder's wrapper would otherwise show a blank frame.
- */
 export function fitsSharedArtifactFrame(
   markup: string,
   network: AgentVisualNetworkAccess,
@@ -40,11 +35,6 @@ export function fitsSharedArtifactFrame(
   return built.length <= AGENT_VISUAL_LOAD_MAX_CHARS;
 }
 
-/**
- * HTML and SVG artifacts render only inside the agent-visual sandbox
- * (`AgentVisualFrame`), never as a page of our origin and never through a
- * `srcdoc` this component builds.
- */
 export function HtmlArtifactFrame({
   markup,
   title,
@@ -55,7 +45,6 @@ export function HtmlArtifactFrame({
   readonly markup: string;
   readonly title: string;
   readonly frame: SharedArtifactFrameHost;
-  /** A site page's relative link clicks (CAN-8079); absent elsewhere. */
   readonly onNavigate?: (href: string) => boolean;
   readonly scrollTarget?: { readonly fragment: string; readonly key: number };
 }): JSX.Element {
@@ -76,8 +65,6 @@ export function HtmlArtifactFrame({
     );
   }
   return (
-    // Fills the viewer's content area, which the viewer's page sizes to the
-    // window (CAN-8229), so the frame never scrolls the page as well.
     <div className="flex min-h-0 w-full flex-1 flex-col">
       <AgentVisualFrame
         document={markup}
@@ -97,11 +84,6 @@ export function HtmlArtifactFrame({
   );
 }
 
-/**
- * An SVG inside a minimal document for the same frame, scaled to its width.
- * The XML declaration and doctype are stripped for looks only: the sandbox
- * is what keeps it contained.
- */
 export function svgArtifactMarkup(svg: string): string {
   const body = svg
     .replace(/^\uFEFF/, '')
@@ -110,7 +92,6 @@ export function svgArtifactMarkup(svg: string): string {
   return `<style>html,body{margin:0;background:transparent}svg{display:block;width:100%;height:auto;max-width:100%}</style>${body}`;
 }
 
-/** An SVG artifact, through the same sandbox as HTML. */
 export function SvgArtifactFrame({
   markup,
   ...props

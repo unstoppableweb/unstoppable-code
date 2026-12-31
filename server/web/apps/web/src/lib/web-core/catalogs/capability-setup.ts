@@ -1,13 +1,3 @@
-// ---------------------------------------------------------------------------
-// Web core organization defaults and project setups (CAN-6236, CAN-6237).
-//
-// `core.catalog.organizationDefaults.*` and `core.catalog.projectSetup.*`
-// call the capability setup service over its Prisma store; the service owns
-// permissions, revisions and validation. A write and the outcome its
-// idempotency key replays commit in one transaction.
-// The desktop core does not serve these: desktop main reads them here.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   CORE_CATALOG_CAPABILITY_SETUP_INSTRUCTION_DEFINITIONS,
@@ -26,7 +16,6 @@ import type {
   CapabilitySetupStore,
 } from '@/lib/capability-setup/service';
 
-/** Loaded on first call, as the other catalog operations load theirs. */
 async function loadSetup() {
   const [service, store, idempotency] = await Promise.all([
     import('@/lib/capability-setup/service'),
@@ -38,7 +27,6 @@ async function loadSetup() {
 
 let storeOverride: CapabilitySetupStore | null = null;
 
-/** Tests run the handlers over another store. */
 export function setCapabilitySetupStoreForTests(
   store: CapabilitySetupStore | null,
 ): void {
@@ -70,7 +58,6 @@ function refusalOf(error: CapabilitySetupError) {
 
 type Setup = Awaited<ReturnType<typeof loadSetup>>;
 
-/** Runs `call` with the shared store, its setup refusals as typed errors. */
 async function withStore<T>(
   call: (store: CapabilitySetupStore, setup: Setup) => Promise<T>,
 ): Promise<T> {
@@ -83,11 +70,6 @@ async function withStore<T>(
   }
 }
 
-/**
- * A keyed write: the setup write, its revision and the outcome the key
- * replays commit in one transaction, so a committed write always replays and
- * a failed one leaves nothing behind.
- */
 function keyedWrite<Result extends ZodType>(
   session: WebCoreSession,
   operation: { readonly name: string; readonly result: Result },
@@ -151,8 +133,6 @@ export const WEB_CORE_CAPABILITY_SETUP_HANDLERS: Readonly<
     ORGANIZATION_DEFAULTS_UPDATE,
     organizationDefaultsUpdateDefinition,
     ({ session, params }) =>
-      // The key stores a receipt without Bot details (CAN-9817); each answer,
-      // fresh or replayed, describes the suggested Bots from a live read.
       withStore(async (store, setup) =>
         setup.organizationDefaultsUpdateResult(
           store,
@@ -177,8 +157,6 @@ export const WEB_CORE_CAPABILITY_SETUP_HANDLERS: Readonly<
       ),
     signedIn,
   ),
-  // A member's own Hide of a suggested Bot (CAN-9818). It opens nothing
-  // beyond what the defaults read above serves, so it has the same gate.
   [SUGGESTED_BOTS_HIDE]: defineWebCoreOperation(
     SUGGESTED_BOTS_HIDE,
     suggestedBotsHideDefinition,

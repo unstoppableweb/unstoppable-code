@@ -22,15 +22,9 @@ import {
   type WebCoreError,
 } from '@/lib/web-core/operations';
 
-/**
- * A person's own Anthropic and OpenAI keys for cloud chats, behind the
- * server-only provider-keys flag. Desktop core and the daemon don't serve
- * these; their clients read `-32601` as `capability_unavailable`.
- */
 const available = (session: WebCoreSession): Promise<boolean> =>
   providerKeysEnabledFor(session.user.id);
 
-/** Keyed calls retry with the same key; the others repeat the request. */
 function refusal(error: unknown, keyed = false): WebCoreError {
   const retryKind = keyed ? 'same_idempotency_key' : 'same_request';
   if (!(error instanceof ProviderKeyError)) {
@@ -98,11 +92,8 @@ export const WEB_CORE_PROVIDER_KEY_OPERATIONS = {
     'core.integration.providerKey.set',
     { ...SET, params: SET.params.extend(WEB_CORE_KEYED_META) },
     async ({ session, params }) => {
-      // The receipt digests a keyed MAC of the key, never the key or a plain
-      // hash of it.
       let receiptSecret: string;
       try {
-        // The key as saved, so a retry differing only in whitespace replays.
         receiptSecret = keyedHashHex(
           normalizeProviderApiKey(params.apiKey),
           'cloud-provider-key.receipt',

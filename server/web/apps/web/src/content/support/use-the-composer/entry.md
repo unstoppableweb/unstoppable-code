@@ -2,7 +2,7 @@
 title: 'Use the composer'
 description: 'Write to an agent, attach files, choose plugins, schedule a message, run a terminal command, dictate, and queue or steer messages while the agent works.'
 date: 2026-11-03
-updated: 2026-12-22
+updated: 2026-12-28
 author: drew-steadman
 category: agents-and-models
 keywords:
@@ -12,6 +12,7 @@ keywords:
   - run a terminal command from chat
   - voice dictation
   - queue a message while the agent works
+  - stash a draft
 heroImage: /support/agents-and-models/use-the-composer/hero.png
 draft: false
 ---
@@ -32,7 +33,7 @@ The placeholder in an empty composer reminds you which of these work in that cha
 Select **+** in the composer to open its menu:
 
 - **Files and folders** attaches a file or folder. You can also press ⌘U (Ctrl+U on Windows and Linux).
-- **Linear** attaches a Linear issue. It appears once you've connected Linear.
+- **Linear** or **Jira** attaches an issue from that tracker. It appears once you've connected the tracker. To connect Linear, open **Settings**, select **Linear**, and enter your Linear API key. With both connected, the row reads **Issues** until the project is set to one of them. See [Connect Jira](/support/projects-and-repos/connect-jira).
 - **Plugins** opens the **Plugins** dialog for this chat. Items that are on by default show **Global default** or **Project default**. Turn items on or off for this chat, then select **Save**. To add new ones, see [Add skills and plugins](/support/agents-and-models/add-skills-and-plugins).
 - **Plan mode**, in Code chats, has the agent write a plan for you to review before it changes anything. Choose it again to turn it off.
 - **Schedule message** sends your message later. Pick a **Date** and **Time**, then select **Set schedule**.
@@ -56,6 +57,16 @@ A sound plays as the microphone turns on, and your words appear at the cursor in
 Dictation settings are in the **Dictation** section of **Settings**, on the **Voice** page.
 
 The first time you select the microphone, the app downloads a one-time speech model. The composer shows **Getting voice ready** with the download's progress, then starts listening.
+
+## Stash a draft for later
+
+Version 1.36.1 doesn't have this feature. In versions after 1.36.1, open **Settings** and select **Labs**. If the page lists **Prompt stash**, switch it on.
+
+Press ⌘S (Ctrl+S on Windows and Linux), or select **+** and then **Stash draft**, to put the draft away and clear the composer. A stashed draft keeps its text and its @ file mentions. If the draft has attached files or code selections, send or remove them first. Each chat keeps its own stashed drafts, and in chats on this computer they stay after you quit and reopen the app. In a paired computer's chats, stashed drafts last only until you quit the app or the pairing ends. Stashing isn't available in cloud chats.
+
+To bring one back, empty the composer and press ⌘S again, or select **+** and then **Restore stashed draft**. With one stashed draft, it goes straight back into the composer. With more, the **Stashed drafts** menu lists each one with its first words and when you saved it. Select a draft to restore it, or select **Delete stashed draft** (the trash can) to remove it. With the keyboard, use the arrow keys, Enter to restore, and Backspace to delete. After you delete one, **Undo** brings it back.
+
+A chat holds up to 50 stashed drafts. To change the keys or turn the shortcut off, open **Settings**, select **Shortcuts**, and select **Stash or restore draft** under **Composer**. Without the shortcut, use the **+** menu, or press ⌘K (Ctrl+K on Windows and Linux) and choose **Stash or restore draft** in the command palette.
 
 ## Send messages while the agent works
 

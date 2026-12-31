@@ -7,12 +7,6 @@ interface TeamStatisticsPageProps {
   params: Promise<{ orgId: string }>;
 }
 
-/**
- * `/organization/[orgId]/statistics` — the organization usage & cost dashboard. Thin server
- * component: loads/validates via {@link loadTeamPageData}, then renders the
- * shared statistics page. The tab gates its own content on the viewer's
- * `canViewUsageStats`.
- */
 export default async function TeamStatisticsPage({
   params,
 }: TeamStatisticsPageProps): Promise<JSX.Element> {

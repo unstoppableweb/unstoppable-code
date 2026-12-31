@@ -1,22 +1,3 @@
-// ---------------------------------------------------------------------------
-// Tells a cloud run's person when it needs them or ends (CAN-6355, plan CP-40).
-//
-// The events ingest (`cloud-runner-events.ts`) records what the runner
-// reports. Each append that records a lifecycle item moving the run into
-// needing input, blocked, failed or completed is a transition, and each
-// recorded `notification` item (a `builtin/notify` step) is a notice of its
-// own. Only what an append newly records counts: a replayed item the log
-// already holds is never a transition again, so a retry never notifies twice.
-// An append that threw may have committed with its reply lost, so its items
-// still count when the replay finds them recorded. The push log's dedupe key,
-// named by the item that made the transition, keeps that to one push.
-//
-// Delivery reuses the account's run notifications (`lib/push`): the same
-// push policy, cooldown and hourly ceiling as a chat's, then an email for a
-// run that waits on its person or failed, once the push policy admitted it.
-// Both link to the run on the web Workflows page (CAN-6341).
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { z } from 'zod';
 import {
@@ -27,14 +8,12 @@ import { reportedView } from './cloud-run-projection';
 import type { CloudRunEventLog } from './cloud-runner-events';
 import type { WebCoreExecutionEventInput } from './run-records';
 
-/** What a run's report asks of its person; null when it asks nothing. */
 export type CloudRunAttention =
   | 'needs_input'
   | 'blocked'
   | 'run_failed'
   | 'run_completed';
 
-/** Why a blocked run stopped, as its notice names it. */
 export type CloudRunBlockedReason = 'sign_in' | 'usage_limit' | 'attention';
 
 export type CloudRunNotice =
@@ -42,7 +21,6 @@ export type CloudRunNotice =
       readonly kind: 'transition';
       readonly attention: CloudRunAttention;
       readonly execution: WorkerPipelineExecution;
-      /** The recorded item that made the transition. */
       readonly sourceEventId: string;
     }
   | {
@@ -53,7 +31,6 @@ export type CloudRunNotice =
       readonly sourceEventId: string;
     };
 
-/** Reasons a person answers: a step's input or an action that paused. */
 const INPUT_REASONS: ReadonlySet<string> = new Set([
   'input_required',
   'action_paused',
@@ -62,11 +39,6 @@ const SIGN_IN_REASONS: ReadonlySet<string> = new Set([
   'provider_sign_in',
   'provider_authentication_required',
 ]);
-/**
- * Reasons only a person clears. A checkpoint for a rollover or a shutdown
- * (`host_rollover`, `app_shutdown`) resumes without them, so it notifies no
- * one.
- */
 const BLOCKED_REASONS: ReadonlySet<string> = new Set([
   ...SIGN_IN_REASONS,
   'provider_usage_limit',
@@ -112,12 +84,6 @@ const RecordedItemSchema = z.object({
   item: WorkerPipelineExecutionEventsItemSchema,
 });
 
-/**
- * The notices `events`, recorded in order after a report that asked
- * `previous`, carry; and what the last of them asks. A `null` previous means
- * the run asked nothing; `undefined` that it is unknown, when the first
- * report only says where the run stands.
- */
 export function cloudRunNoticesOf(
   previous: CloudRunAttention | null | undefined,
   events: readonly Pick<
@@ -146,7 +112,6 @@ export function cloudRunNoticesOf(
     const execution = reportedView(event)?.execution;
     if (execution === undefined) continue;
     const next = cloudRunAttentionOf(execution);
-    // A run that ended asks nothing more, whatever a late read says.
     if (attention === 'run_completed' || attention === 'run_failed') continue;
     if (next !== null && next !== attention && attention !== undefined)
       notices.push({
@@ -160,26 +125,16 @@ export function cloudRunNoticesOf(
   return { notices, attention };
 }
 
-/** Who is told of a cloud run's transitions, and how. */
 export interface CloudRunNotifier {
-  /** What the run's newest recorded report asks; null when none asks anything. */
   attention(executionId: string): Promise<CloudRunAttention | null>;
-  /** Delivers one notice. Never throws: a notice never fails the ingest. */
   deliver(executionId: string, notice: CloudRunNotice): Promise<void>;
 }
 
 export interface CloudRunNoticeTracker {
-  /** `log`, telling the notifier what each append newly records. */
   readonly log: CloudRunEventLog;
-  /** Settles once every notice found so far was delivered. */
   settled(): Promise<void>;
 }
 
-/**
- * Watches one run's appends for notices. The run's standing is read once,
- * before the first append; a read that fails leaves it unknown, so the first
- * report records where the run stands without notifying.
- */
 export function trackCloudRunNotices(
   executionId: string,
   log: CloudRunEventLog,
@@ -188,8 +143,6 @@ export function trackCloudRunNotices(
   let attention: CloudRunAttention | null | undefined;
   let read = false;
   let delivering: Promise<void> = Promise.resolve();
-  // Sent to an append that threw: it may have committed with its reply
-  // lost, so the retry that finds them recorded still considers them.
   const unconsidered = new Set<string>();
   return {
     log: {
@@ -210,8 +163,6 @@ export function trackCloudRunNotices(
           throw error;
         }
         const duplicates = new Set(result.duplicates);
-        // What the log held already was considered when it was recorded,
-        // unless its append threw.
         const found = cloudRunNoticesOf(
           attention,
           events.filter(

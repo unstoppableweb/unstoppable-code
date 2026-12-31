@@ -11,7 +11,7 @@ import {
 
 import { createVisibilityAwarePoll } from './visibility-aware-poll';
 
-const NOTICE_POLL_INTERVAL_MS = 15_000;
+const NOTICE_POLL_INTERVAL_MS = 60_000;
 
 const store = new SharedContainerOwnerDeparturesStore((input, init) =>
   fetchBackendUrl(input, {
@@ -30,10 +30,6 @@ export interface SharedContainerOwnerDepartures extends OwnerDeparturesSnapshot 
   readonly retrying: boolean;
 }
 
-/**
- * Subscribes to the account's notices. A caller with a refresh key also reads
- * on mount, on account or key changes, and when the page becomes visible.
- */
 export function useSharedContainerOwnerDepartures(
   refreshKey?: string,
   pollWhileVisible = false,

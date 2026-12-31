@@ -19,14 +19,6 @@ interface OrganizationLayoutProps {
   readonly params: Promise<{ orgId: string }>;
 }
 
-/**
- * The web-only inline pieces the shared organization pages render: seat
- * quoting, card capture and promotion (organization slots), in-place subtab
- * URLs and the same-tab GitHub App install (subtab slots), and the billing
- * page's financial editors (billing slots). For a signed-in viewer who is
- * not a guest, a view-only shared artifact host port for the Policies card's
- * public artifacts row and list (CAN-8018).
- */
 function OrganizationWebSlots({
   sharedArtifacts,
   children,
@@ -50,14 +42,6 @@ function OrganizationWebSlots({
   );
 }
 
-/**
- * Publishes the settings rail, including the current organization's group,
- * for `/organization/<orgId>` and every descendant. It adds no guard of its
- * own: each page keeps its existing access, redirect, and not-found behavior.
- * An unauthorized or unreadable organization only omits the organization
- * group; the request-scoped loaders are shared with the pages, so this adds
- * no duplicate reads.
- */
 export default async function OrganizationLayout({
   children,
   params,
@@ -92,10 +76,6 @@ export default async function OrganizationLayout({
   );
 }
 
-/**
- * The page owns this organization's error states. A failure here must not
- * replace them with a layout error, so the rail just omits the group.
- */
 async function loadOrganizationNavOrNull(
   orgId: string,
   externalAgentsEnabled: boolean,

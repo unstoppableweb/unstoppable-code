@@ -1,20 +1,3 @@
-// ---------------------------------------------------------------------------
-// The transcript-read family for cloud chat agents (CAN-6309):
-// `chat.transcript.page`, `chat.content.read` and
-// `chat.transcript.blocks.page`.
-//
-// The owner of a read is a chat of the calling chat's owner in the calling
-// chat's workspace, resolved from metadata only; any other chat, including
-// one the owner can see in another workspace or through sharing, reads as
-// `not_found`. Each read then runs the web core's own transcript read as that
-// owner (`VIEWER_TRANSCRIPT_READS`), which checks the chat again and serves
-// what `core.chat.transcript.page`, `core.chat.content.read` and
-// `core.chat.transcript.blocks.page` serve: the primary transcript of a cloud
-// v2 chat. Cloud chats have no delegation runs yet, so a delegation target
-// (every `chat.transcript.page`) is refused as unsupported. Backend messages
-// never reach the reply.
-// ---------------------------------------------------------------------------
-
 import {
   AgentPortError,
   type AgentActionCall,
@@ -27,19 +10,13 @@ import type { WebAgentActionHost } from './host-context';
 
 type Call = AgentActionCall<WebAgentActionHost>;
 type ViewerReads = typeof VIEWER_TRANSCRIPT_READS;
-/** A web core transcript read, as `host`'s owner, stopped by `signal`. */
 type Read<Name extends keyof ViewerReads> = (
   host: WebAgentActionHost,
   params: Parameters<ViewerReads[Name]>[1],
   signal: AbortSignal | undefined,
 ) => ReturnType<ViewerReads[Name]>;
 
-/** The cloud reads the port composes, as the calling chat's owner. */
 export interface WebTranscriptReadSource {
-  /**
-   * The owner's chat `chatId` in `workspaceId` with its canonical id and
-   * task, from metadata only, or null when the owner has no such chat there.
-   */
   ownedChat(
     host: WebAgentActionHost,
     workspaceId: string,
@@ -50,7 +27,6 @@ export interface WebTranscriptReadSource {
   blocks: Read<'blocks'>;
 }
 
-// Loaded lazily: the cloud services bring the persistence layer and Core.
 const viewerReads = async (): Promise<ViewerReads> =>
   (await import('@/lib/web-core/transcript')).VIEWER_TRANSCRIPT_READS;
 
@@ -71,7 +47,6 @@ export const CLOUD_TRANSCRIPT_READ_SOURCE: WebTranscriptReadSource = {
 
 const UNAVAILABLE = 'Transcript read is unavailable.';
 
-/** Reads with a closed error code; never copies a backend message. */
 async function read<T>(
   operation: () => Promise<T>,
   hasCursor = false,
@@ -96,7 +71,6 @@ async function read<T>(
     switch (refusal.kind) {
       case 'not_found':
       case 'permission_denied':
-        // A chat the owner cannot read never reveals that it exists.
         throw new AgentPortError(
           'not_found',
           'Transcript owner was not found.',
@@ -126,12 +100,9 @@ function checkSignal(call: Call): void {
     throw new AgentPortError('timeout', 'Transcript read was cancelled.');
 }
 
-/** The cloud transcript-read port over `source`. */
 export function createWebTranscriptReadPort(
   source: WebTranscriptReadSource = CLOUD_TRANSCRIPT_READ_SOURCE,
 ): AgentTranscriptReadPort<WebAgentActionHost> {
-  // The owner names the chat by its canonical id, so the scope and the
-  // target agree however the agent spelled it.
   const targetOf = <Target extends { chatId: string }>(
     target: Target,
     owner: AgentTranscriptReadOwner,

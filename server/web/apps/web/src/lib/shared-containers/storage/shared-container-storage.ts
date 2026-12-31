@@ -36,9 +36,6 @@ async function verifyStoredObject(input: {
   const head = await (
     await getObjectStore('shared-containers')
   ).head(input.objectKey);
-  // The upload URL signs the plaintext SHA-256 declaration alongside the exact
-  // ciphertext length. AEAD chunk tags authenticate stored bytes; recipients
-  // decrypt, then verify this publisher declaration against the plaintext.
   if (
     !Number.isSafeInteger(head.sizeBytes) ||
     head.sizeBytes < 0 ||
@@ -68,8 +65,6 @@ export async function createSharedContainerUploadTargets(
     if (!parseSharedContainerObjectKey(input.objectKey)) {
       throw new Error('Invalid shared-container object key.');
     }
-    // Shipped desktops send exactly these two headers, on every backend:
-    // `x-goog-meta-plaintext-sha256` stays the wire name off GCS too.
     const target = await store.createUploadTarget(input.objectKey, {
       contentLength: input.objectSizeBytes,
       metadata: { [PLAINTEXT_SHA256_METADATA_KEY]: input.contentHash },
@@ -118,8 +113,6 @@ export async function promoteSharedContainerObject(input: {
     });
   } catch (error) {
     if (!isPreconditionFailure(error)) throw error;
-    // A prior ambiguous attempt may already have completed the copy. Accept it
-    // only after verifying that the destination contains the expected bytes.
     await verifyStoredObject({
       objectKey: input.revisionObjectKey,
       objectSizeBytes: input.objectSizeBytes,

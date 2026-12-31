@@ -19,8 +19,6 @@ export const GET = v1Route(
         request.headers.get(LABS_EXPERIMENTS_VERSION_HEADER) === '2';
       const result = await listExperimentChoices(userId, includeExtracted);
       if (includeExtracted) return result;
-      // Older desktops cap the complete wire map at 100, even though they do
-      // not consume the newly extracted ids. Keep their response compatible.
       return {
         choices: Object.fromEntries(
           Object.entries(result.choices).filter(

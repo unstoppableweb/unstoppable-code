@@ -219,7 +219,6 @@ function projectUsage(response: TeamUsageResponse): UsageGetOutput {
   };
 }
 
-/** Reads the authenticated user's organization usage, matching the browser route. */
 export const usageGet = defineTool({
   name: 'usage_get',
   server: 'account',

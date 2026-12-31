@@ -79,13 +79,11 @@ export const SKILL_COLLECTION_INCLUDE = {
     select: {
       externalId: true,
       pinnedContentHash: true,
-      // CAN-10044 rule C5: a refreshed pin reads as a stale link.
       pinnedReviewedPins: true,
       createdAt: true,
       updatedAt: true,
     },
   },
-  // What public link freshness compares; the detail include loads full rows.
   customSkillLinks: {
     select: {
       customSkill: {
@@ -198,8 +196,6 @@ export function toSharedCollectionSummary(
       ? {
           externalId: collection.publicShare.externalId,
           pinnedContentHash: collection.publicShare.pinnedContentHash,
-          // Compared against the document publication would pin now, so a
-          // skill edited since the last publish reads as a stale link.
           upToDate:
             collection.publicShare.pinnedContentHash ===
               hashRawCollection(
@@ -210,8 +206,6 @@ export function toSharedCollectionSummary(
                   ),
                 ),
               ) &&
-            // CAN-10044 rule C5: same content, so the row's members check
-            // both pin sets; the link's are keyed to its own hash.
             sameCollectionPluginPins(
               storedCollectionPluginPins(
                 collection.reviewedPins,

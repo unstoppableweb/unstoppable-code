@@ -23,11 +23,6 @@ export async function requireMemoryExplorerAccess(
   return resolveMemoryExplorerAccess(session.user.id, orgExternalId);
 }
 
-/**
- * The explorer's access rule for one explicit, already-authenticated viewer:
- * a team (not personal) org and a role that may edit memory settings. Every
- * failure is the same `TeamServiceError(404)`.
- */
 export async function resolveMemoryExplorerAccess(
   userId: number,
   orgExternalId: string,

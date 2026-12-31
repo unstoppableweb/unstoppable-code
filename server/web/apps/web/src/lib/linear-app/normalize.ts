@@ -1,18 +1,3 @@
-// ---------------------------------------------------------------------------
-// What a verified Linear delivery means (CAN-10229, CAN-10220 R3 and R4).
-// Pure: a closed allow-list of shapes; anything else is ignored.
-//
-// - `assigned`: an issue created delegated to the app, or whose delegate
-//   became the app, with the issue's labels (CAN-10221: the computer starts
-//   the Bot whose label it has). `labelled`: an issue created with labels,
-//   or that gained labels. Only names a Bot's label could have are kept.
-//   `mentioned`: a comment created on an issue with an `@handle` (a
-//   heuristic; the desktop decides).
-// - The actor must be a person other than the app's own user.
-// - Issue events keep the identifier, title and URL, never the description.
-// - Keys come from content, so Linear's retries of one change share them.
-// ---------------------------------------------------------------------------
-
 import { isBotTriggerLabel } from '@canopy/protocol/bots';
 import { z } from 'zod';
 import type { BotTriggerEnvelope } from '@/lib/bot-triggers/outbox';
@@ -20,7 +5,6 @@ import { isLinearId } from './config';
 
 const TITLE_MAX = 500;
 const TEXT_MAX = 16_000;
-/** `BotTriggerDeliveryEventSchema` carries at most this many labels. */
 const LABELS_MAX = 500;
 const MENTION_PATTERN = /(^|[\s(])@[a-z0-9][a-z0-9-]{0,63}\b/i;
 
@@ -88,10 +72,8 @@ export type LinearDelivery =
     }
   | { readonly kind: 'ignored'; readonly reason: LinearIgnoredReason };
 
-/** What the receiver does with a verified delivery, before any read. */
 export function classifyLinearDelivery(payload: unknown): LinearDelivery {
   const type = z.object({ type: z.string() }).safeParse(payload);
-  // Agent session events are acknowledged, never forwarded (CAN-10231).
   if (type.success && type.data.type === 'AgentSessionEvent')
     return { kind: 'session' };
   const delivery = DeliverySchema.safeParse(payload);
@@ -126,13 +108,11 @@ export interface LinearTriggerEvent {
 export type LinearNormalized =
   | {
       readonly ok: true;
-      /** The Linear user who acted, the only one the events are for. */
       readonly identity: string;
       readonly events: readonly LinearTriggerEvent[];
     }
   | { readonly ok: false; readonly reason: LinearIgnoredReason };
 
-/** A Linear web URL, or null: nothing else is offered as a link. */
 function linearUrl(value: string | undefined): string | null {
   try {
     const url = new URL(value ?? '');
@@ -168,8 +148,6 @@ function issueEvents(
     },
   };
   const events: LinearTriggerEvent[] = [];
-  // A name no Bot's label can have is not kept, and no more than an event
-  // carries to the computer.
   const names = (labels: readonly { readonly name: string }[]): string[] =>
     labels
       .map((label) => label.name)
@@ -206,7 +184,6 @@ function issueEvents(
   return events;
 }
 
-/** The trigger events an issue or comment delivery makes. */
 export function normalizeLinearEvent(
   payload: unknown,
   delivery: Extract<LinearDelivery, { kind: 'issue' | 'comment' }>,

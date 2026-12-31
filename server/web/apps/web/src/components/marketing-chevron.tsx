@@ -7,11 +7,6 @@ interface MarketingChevronProps {
   className?: string;
 }
 
-/**
- * The marketing navbar's disclosure glyph, shared with download menus. Its
- * existing two legs pivot about their own midpoints so the V becomes a caret
- * without spinning or flattening the whole icon.
- */
 export function MarketingChevron({
   size,
   expanded,

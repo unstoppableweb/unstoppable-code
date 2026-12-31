@@ -11,14 +11,6 @@ function expandLegacyRoles(roles: readonly ProfileRole[]): ProfileRole[] {
   });
 }
 
-/**
- * Decides whether a curated plugin is surfaced in the desktop's "Recommended
- * for you" section for a given user.
- *
- * The server owns this rule because it is the only side that knows the user's
- * stored roles; the client owns the layout. Ordering stays with `sortOrder`, so
- * this returns a flag rather than a rank.
- */
 export function isRecommendedForRoles(
   scope: RecommendationScope,
   roles: readonly ProfileRole[],

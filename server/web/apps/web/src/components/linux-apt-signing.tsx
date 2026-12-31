@@ -44,13 +44,8 @@ function readPublicSigningKey(value: unknown): PublicSigningKey | null {
   };
 }
 
-/**
- * One key signs the APT repository and the Arch pacman repository; only the
- * name of the repository its download link is announced for differs.
- */
 const REPOSITORY_NAMES = { apt: 'APT', arch: 'Arch Linux' } as const;
 
-/** Public identities are validated independently; absent identities stay hidden. */
 export function LinuxAptSigning({
   centered = false,
   repository = 'apt',
@@ -59,7 +54,6 @@ export function LinuxAptSigning({
   repository?: keyof typeof REPOSITORY_NAMES;
 }) {
   const pathname = usePathname();
-  // Only public download documents may load or display signing identities.
   const onDownloadRoute =
     pathname === '/download' || pathname === '/download/started';
   const [keys, setKeys] = useState<{
@@ -87,15 +81,12 @@ export function LinuxAptSigning({
             manifest: readManifestKeyId(value),
           });
         }
-      } catch {
-        // Unavailable public metadata must not invent a signing identity.
-      }
+      } catch {}
     }
     void load();
     return () => controller.abort();
   }, [onDownloadRoute, pathname]);
 
-  // Route-tagged results cannot flash after navigating away or between routes.
   if (
     !onDownloadRoute ||
     keys.pathname !== pathname ||

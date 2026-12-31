@@ -161,13 +161,6 @@ export async function resolveOrganizationTarget(
   return { ok: true, organization };
 }
 
-/**
- * A per-call check for resources owned by an organization: the owner, as
- * `resolveOrganizationTarget` sees it at `access`, or null when this
- * connection may not see that organization's resources. Results are cached
- * per organization so a list resolves each owner once. User-owned resources
- * never need it.
- */
 export function organizationOwnerFilter(
   context: ServerAuthorizedToolContext,
   access: 'read' | 'write' | 'destructive',

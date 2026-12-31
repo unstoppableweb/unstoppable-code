@@ -42,31 +42,26 @@ import {
   type BlockOffsets,
 } from './plan-selection-anchor';
 import {
-  Stack,
   ErrorBanner,
   EmptyState,
   EmptyStateRow,
+  PageHeader,
   Surface,
 } from '@canopy/ui-shared/components';
+import { commentSave } from '@/lib/shared-resources/comment-save';
 import { Heading } from '@canopy/ui-shared/primitives/Heading';
 import { Dot } from '@canopy/ui-shared/primitives/Badge';
 
-// Theme-aware prose container mirroring the Portal chat renderer
-// (apps/web/src/components/remote-control/chat/message-renderer.tsx) so headings,
-// lists, code, and dark mode all read correctly.
+const createThread = commentSave(createPlanCommentThreadAction);
+const replyToThread = commentSave(replyToPlanCommentThreadAction);
+const setThreadStatus = commentSave(setPlanCommentThreadStatusAction);
 
 interface SharedPlanViewProps {
   planId: string;
   initialDetail: SharedPlanDetail;
-  /** External id of the signed-in viewer, to mark their own comments. */
   viewerUserId: string;
 }
 
-/**
- * Map a wire comment to the shared review author shape: the owner reads "Plan
- * owner", the agent keeps its role, and a teammate uses their display name
- * (marked "you" when it is the signed-in viewer).
- */
 function toReviewAuthor(
   comment: WirePlanComment,
   viewerUserId: string,
@@ -87,12 +82,6 @@ function toReviewAuthor(
   }
 }
 
-/**
- * Standalone shared-plan view (CAN-393). Renders plan content and comment
- * threads, and lets a permitted teammate author / reply / resolve comments via
- * server actions. Plan content itself is read-only here (mutation stays
- * creator-only on the desktop).
- */
 export function SharedPlanView({
   planId,
   initialDetail,
@@ -103,8 +92,6 @@ export function SharedPlanView({
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const contentRef = useRef<HTMLDivElement>(null);
-  // A live text selection inside the plan content, used to anchor a comment to
-  // the highlighted passage (mirrors the desktop highlight-to-comment flow).
   const [selection, setSelection] = useState<{
     text: string;
     top: number;
@@ -113,13 +100,8 @@ export function SharedPlanView({
   } | null>(null);
   const [anchorComposerOpen, setAnchorComposerOpen] = useState(false);
   const [anchorBody, setAnchorBody] = useState('');
-  // The owner stopped sharing (or this viewer lost access): any action that
-  // answers `notFound` swaps the plan for the empty state for good (CAN-5904).
   const [noLongerShared, setNoLongerShared] = useState(false);
   const noLongerSharedRef = useRef(false);
-  // A result that lands after the viewer left this view must not reload the
-  // page they navigated to (CAN-10296). A layout effect clears it in the
-  // navigation's commit; a passive cleanup would run too late.
   const mountedRef = useRef(false);
   useLayoutEffect(() => {
     mountedRef.current = true;
@@ -128,9 +110,6 @@ export function SharedPlanView({
     };
   }, []);
 
-  // Stable across renders (only touches state setters), so callbacks that close
-  // over it — `refetch`, anchor composer handlers, the child `onResult` — can
-  // safely depend on it without re-creating every render.
   const applyResult = useCallback(
     (result: PlanCommentActionResult): boolean => {
       if (result.ok && result.detail) {
@@ -143,9 +122,6 @@ export function SharedPlanView({
         setNoLongerShared(true);
         return false;
       }
-      // An expired 2FA proof (CAN-10296): reload, as the stream's 401 does, so
-      // the protected route asks the viewer to verify instead of showing a
-      // stale plan.
       if (result.twoFactorRequired === true) {
         if (mountedRef.current) window.location.reload();
         return false;
@@ -156,9 +132,6 @@ export function SharedPlanView({
     [],
   );
 
-  // Pull fresh authoritative detail through the durable read path. Drives both
-  // the live `plan.detail` subscription and the manual Refresh button — state
-  // never re-inits from props after mount, so this is the only way to update.
   const refetch = useCallback(async (): Promise<void> => {
     if (noLongerSharedRef.current) {
       return;
@@ -167,13 +140,6 @@ export function SharedPlanView({
     applyResult(result);
   }, [planId, applyResult]);
 
-  // Live subscription: every `plan.detail` signal (and each post-error reopen)
-  // refetches the authoritative detail. When the stream is gated off the hook
-  // reports `disabled` and the manual Refresh button is the fallback; a
-  // refusal after the stream had opened ends the view: a 401 (signed out, in
-  // this tab or another) reloads, so the protected route asks the viewer to
-  // sign in; otherwise one refetch shows a plan deleted, unshared or no longer
-  // readable as unavailable (CAN-10270).
   const subscriptionState = usePlanSubscription({
     planId,
     enabled: !noLongerShared,
@@ -199,8 +165,6 @@ export function SharedPlanView({
     }
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
-      // A plain click (no selection) dismisses a pending highlight affordance,
-      // unless the composer is already open.
       if (!anchorComposerOpen) {
         setSelection(null);
       }
@@ -237,7 +201,7 @@ export function SharedPlanView({
       detail.content,
       selection.block,
     );
-    const result = await createPlanCommentThreadAction(planId, body, anchor);
+    const result = await createThread(planId, body, anchor);
     if (applyResult(result)) {
       clearSelection();
     }
@@ -250,7 +214,7 @@ export function SharedPlanView({
       return;
     }
     setPending(true);
-    const result = await createPlanCommentThreadAction(planId, body);
+    const result = await createThread(planId, body);
     if (applyResult(result)) {
       setNewComment('');
     }
@@ -277,23 +241,32 @@ export function SharedPlanView({
       className="mx-auto flex max-w-3xl flex-col gap-6 p-6"
       data-testid="shared-plan-view"
     >
-      <header className="flex items-start justify-between gap-4">
-        <Stack gap="tight" className="min-w-0">
-          <Heading level={1} variant="page" truncate>
-            {detail.title}
-          </Heading>
-          <p className="text-s fg-secondary">
-            Shared {detail.shareScope} · revision {detail.remoteRevisionNumber}
-          </p>
-        </Stack>
-        <div className="flex shrink-0 items-center gap-3">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:gap-4">
+        <PageHeader
+          className="sm:flex-1"
+          title={detail.title}
+          description={
+            <>
+              Shared {detail.shareScope} · revision{' '}
+              {detail.remoteRevisionNumber}
+            </>
+          }
+          inset="none"
+        />
+        <div className="flex shrink-0 items-center gap-2">
           <PlanLiveIndicator state={subscriptionState} />
           <Button onClick={() => void refetch()} data-testid="plan-refresh">
             <RefreshCw size={14} />
             Refresh
           </Button>
         </div>
-      </header>
+      </div>
+
+      <ErrorBanner
+        className="sticky top-4 z-10"
+        errorSource="shared-plan"
+        error={anchorComposerOpen ? null : error}
+      />
 
       <Surface as="section" variant="base" corner="16" padding="default">
         <DocumentProse
@@ -313,6 +286,7 @@ export function SharedPlanView({
           composerOpen={anchorComposerOpen}
           body={anchorBody}
           pending={pending}
+          error={error}
           onOpenComposer={() => setAnchorComposerOpen(true)}
           onChangeBody={setAnchorBody}
           onSubmit={() => void addAnchoredComment()}
@@ -354,7 +328,6 @@ export function SharedPlanView({
             submitTestId="plan-add-comment"
             placeholder="Leave feedback for the plan owner… (Enter to send, Shift+Enter for a new line)"
           />
-          <ErrorBanner errorSource="shared-plan" error={error} />
         </Surface>
       </section>
     </div>
@@ -365,12 +338,6 @@ interface PlanLiveIndicatorProps {
   state: PlanSubscriptionState;
 }
 
-/**
- * Minimal live/reconnecting status dot for the plan header (CAN-394), following
- * the affordance in `components/team/team-feed-section.tsx`: green when the
- * stream is open, a pulsing amber while (re)connecting, and gray when the stream
- * is gated off — in which case the adjacent Refresh button is the fallback.
- */
 function PlanLiveIndicator({ state }: PlanLiveIndicatorProps): JSX.Element {
   const label =
     state === 'open'
@@ -413,7 +380,6 @@ function CommentThreadCard({
 }: CommentThreadCardProps): JSX.Element {
   const [reply, setReply] = useState('');
   const [pending, setPending] = useState(false);
-  // Resolved threads start collapsed to keep the focus on open feedback.
   const [collapsed, setCollapsed] = useState(thread.status === 'resolved');
   const firstComment = thread.comments[0];
 
@@ -423,11 +389,7 @@ function CommentThreadCard({
       return;
     }
     setPending(true);
-    const result = await replyToPlanCommentThreadAction(
-      planId,
-      thread.id,
-      body,
-    );
+    const result = await replyToThread(planId, thread.id, body);
     if (onResult(result)) {
       setReply('');
     }
@@ -440,21 +402,14 @@ function CommentThreadCard({
     }
     setPending(true);
     const next = thread.status === 'resolved' ? 'open' : 'resolved';
-    const result = await setPlanCommentThreadStatusAction(
-      planId,
-      thread.id,
-      next,
-    );
+    const result = await setThreadStatus(planId, thread.id, next);
     if (onResult(result)) {
-      // Collapse on resolve, expand on reopen.
       setCollapsed(next === 'resolved');
     }
     setPending(false);
   };
 
   const anchored = !thread.anchor.unanchored && thread.anchor.quote.length > 0;
-  // Header reference: the anchored passage when present, otherwise — once
-  // collapsed — a snippet of the first comment so the summary row reads well.
   const reference = anchored
     ? {
         text: `“${thread.anchor.renderedText ?? thread.anchor.quote}”`,

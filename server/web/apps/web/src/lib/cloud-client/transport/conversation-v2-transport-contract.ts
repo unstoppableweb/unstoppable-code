@@ -1,4 +1,3 @@
-/** The conversation v2 binding's contract: bindings, results, frames, errors. */
 import type {
   ConversationChangedEvent,
   ConversationCoreError,
@@ -19,15 +18,9 @@ export interface ConversationBinding extends ConversationDiscoveryMetadata {
 export interface ConversationResult<T> {
   readonly binding: ConversationBinding;
   readonly value: T;
-  /**
-   * The server accepted the request on the chat's new current session, as
-   * it declared (REG-3022 C3): `value` belongs to that session, not to
-   * `binding`, which must be rediscovered before anything else is sent.
-   */
   readonly rebound?: true;
 }
 
-/** A read of the conversation: the snapshot, or an older history page. */
 export type ConversationRead = Promise<
   ConversationResult<ConversationSnapshot | ConversationHistoryPage>
 >;
@@ -44,30 +37,15 @@ export interface ConversationStreamFrame {
   readonly changed?: ConversationChangedEvent;
 }
 
-/**
- * Marks a delivery the server accepted on the chat's new session (REG-3022
- * C3): delivered, not failed, and never sent again; its binding must be
- * rediscovered before anything else is sent.
- */
 export const CONVERSATION_SESSION_REBOUND = 'conversation_session_rebound';
 
-/**
- * Observer-only events (CAN-5654): the live stream dropped and the browser is
- * reconnecting it, or it is open again. They never reach the conversation.
- */
 export const CONVERSATION_STREAM_CONNECTING = 'stream.connecting';
 export const CONVERSATION_STREAM_OPEN = 'stream.open';
 
-/** The queue read a command that may have landed is waiting for (CAN-7196). */
 export interface QueueRead {
-  /**
-   * Settles once a read of the queue after the command is in (true), or once
-   * no read can be (false: one message too large; CAN-6924).
-   */
   readonly shown: Promise<boolean>;
 }
 
-/** `error` as it stands, waiting for `queueRead` (CAN-7196). */
 export function awaitingQueueRead(
   error: ConversationTransportError,
   queueRead: QueueRead,
@@ -95,22 +73,8 @@ export class ConversationTransportError extends Error {
   readonly status: number;
   readonly retryable: boolean;
   readonly uncertain: boolean;
-  /**
-   * Whether the composer may say it couldn't confirm the write: its answer
-   * never came, as opposed to a refusal the core answered (CAN-7196).
-   * Defaults to `uncertain`.
-   */
   readonly unconfirmed: boolean;
-  /**
-   * Whether Core refused this edit because its hold ended, which proves that
-   * no attempt under its key landed or can: only then is a replay dropped
-   * (CAN-7196).
-   */
   readonly holdGone: boolean;
-  /**
-   * A command that may have landed whose queue isn't read again yet: nothing
-   * goes again until a read is in (CAN-7196).
-   */
   readonly queueRead?: QueueRead;
   readonly stale: boolean;
   readonly code?: string;
@@ -150,7 +114,6 @@ export class ConversationTransportError extends Error {
   }
 }
 
-/** One request attempt's deadline and the notice it ends with. */
 export interface ConversationRequestBound {
   readonly timeoutMs: number;
   readonly timeoutNotice: string;
@@ -159,11 +122,6 @@ export interface ConversationRequestBound {
 const EDIT_TIMEOUT_NOTICE = 'Editing request timed out';
 const COMMAND_TIMEOUT_NOTICE = 'The request timed out. Try again.';
 
-/**
- * Per-attempt deadlines: editing waits briefly, while cancel and Force can
- * wait on Core's lock and running-turn interrupt. A timeout is retryable and
- * does not establish that the command failed to execute.
- */
 export function conversationRequestBound(
   kind: 'edit' | 'cancel' | 'promote' | 'hold',
 ): ConversationRequestBound {

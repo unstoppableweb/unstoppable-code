@@ -1,12 +1,3 @@
-// ---------------------------------------------------------------------------
-// Webhook retention (CAN-9006). What the core posted for a message (its
-// answer's text) is deleted 24 hours after the message was sent, as the
-// channel core clears a message's own text after a day; the status endpoint
-// answers `410 expired` after that. The message row itself is kept for the
-// channel event's 7 days, so an idempotency key reused within a week answers
-// the first request and starts no second turn.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { prisma } from '@/lib/prisma';
 import {
@@ -14,14 +5,11 @@ import {
   CHANNEL_EVENT_TEXT_RETENTION_MS,
 } from '../core/sweep';
 
-/** How long a message's answer is kept and readable. */
 export const WEBHOOK_ANSWER_RETENTION_MS = CHANNEL_EVENT_TEXT_RETENTION_MS;
 
 const PRUNE_BATCH = 500;
-/** Batches per table per pass: up to 5,000 rows each, every few seconds. */
 const PRUNE_MAX_BATCHES = 10;
 
-/** Deletes batches until one comes back short, or the per-pass cap. */
 async function pruneBatch(
   select: () => Promise<readonly { readonly id: bigint }[]>,
   remove: (ids: bigint[]) => Promise<{ readonly count: number }>,
@@ -37,10 +25,6 @@ async function pruneBatch(
   return total;
 }
 
-/**
- * Deletes expired answers, then expired messages (their remaining posts
- * cascade), in batches. Returns how many rows went.
- */
 export async function pruneWebhookMessages(now: Date): Promise<number> {
   const posts = await pruneBatch(
     () =>

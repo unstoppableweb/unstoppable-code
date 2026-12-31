@@ -21,17 +21,6 @@ interface RouteContext {
   params: Promise<{ workspaceId: string }>;
 }
 
-/**
- * Create a worktree in an owned repository project (REG-3022) and, with it,
- * its first chat. The body is the worktree request (`externalId`, `label`,
- * `checkout`) beside the first chat's defaults (`chatId` and the fields the
- * chats POST takes) and New Task's optional `firstMessage`, which the server
- * holds and posts into that chat once it exists (REG-3094). Session and ownership come first; the Cloud Git gate
- * and the deployment readiness switch are the service's, and apply only to an
- * id it has not admitted before. 201 is a worktree with its chat; 202 with
- * `Retry-After` is the same request still working (repeat it, or poll the
- * worktree).
- */
 export const POST = cloudRoute(
   ENDPOINT,
   async (request: Request, context: RouteContext) => {
@@ -42,8 +31,6 @@ export const POST = cloudRoute(
 
     const body = await readCloudWorktreeBody(request);
     if (!body.ok) return body.response;
-    // The chat keeps the creating owner's brand for every later bundle build,
-    // exactly as the chats POST records it (REG-3042).
     const parsed = parseCloudWorktreeCreateBody(
       body.body,
       await requestCatalogBrand(request),

@@ -50,39 +50,24 @@ interface ServiceAccountDetailPanelProps {
   accountId: string;
 }
 
-/**
- * Detail view for one service account: read-only identity metadata, a
- * name/role editor, confirmed activate/deactivate, and API-key management
- * scoped to the account (create with one-time token reveal, revoke with
- * confirmation). Account and key state load and mutate independently so
- * editing the account never discards already-loaded key metadata.
- *
- * The one-time `csk_` token lives only in React component state and is
- * cleared when the reveal is dismissed and on unmount; it is never written to
- * storage, logs, URL state, or analytics.
- */
 export function ServiceAccountDetailPanel({
   accountId,
 }: ServiceAccountDetailPanelProps): JSX.Element {
   const accountPath = `/admin/service-accounts/${encodeURIComponent(accountId)}`;
 
-  // -- Account state ---------------------------------------------------------
   const [detailStatus, setDetailStatus] = useState<DetailStatus>('loading');
   const [account, setAccount] = useState<ServiceAccountAdminView | null>(null);
   const [accountError, setAccountError] = useState<string | null>(null);
 
-  // Editable fields, reconciled from the last server state after each PATCH.
   const [name, setName] = useState('');
   const [role, setRole] = useState<ServiceAccountRole>('VIEWER');
   const [saving, setSaving] = useState(false);
 
-  // Status-change confirmation dialog + in-flight flag.
   const [pendingStatusChange, setPendingStatusChange] = useState<
     'ACTIVE' | 'INACTIVE' | null
   >(null);
   const [changingStatus, setChangingStatus] = useState(false);
 
-  // -- API-key state ---------------------------------------------------------
   const [keysStatus, setKeysStatus] = useState<KeysStatus>('loading');
   const [keys, setKeys] = useState<ServiceAccountApiKeyListItem[]>([]);
   const [keysError, setKeysError] = useState<string | null>(null);
@@ -97,9 +82,6 @@ export function ServiceAccountDetailPanel({
   );
   const [deletingKeyId, setDeletingKeyId] = useState<string | null>(null);
   const copiedTimeoutRef = useRef<number | null>(null);
-  // Revoking removes the row holding the Revoke button, so focus has no
-  // trigger to return to. The API keys heading is the nearest thing that
-  // survives the mutation.
   const keysHeadingRef = useRef<HTMLHeadingElement | null>(null);
 
   const clearCopiedTimeout = useCallback(() => {
@@ -179,14 +161,9 @@ export function ServiceAccountDetailPanel({
     };
   }, [loadAccount, loadKeys]);
 
-  // Clear the copied-feedback timer (and with it any pending state update)
-  // on unmount. The one-time token itself lives only in this component's
-  // state, so unmounting drops the last reference to the plaintext.
   useEffect(() => {
     return clearCopiedTimeout;
   }, [clearCopiedTimeout]);
-
-  // -- Account mutations -----------------------------------------------------
 
   const trimmedName = name.trim();
   const nameValid = trimmedName.length > 0 && trimmedName.length <= 256;
@@ -262,8 +239,6 @@ export function ServiceAccountDetailPanel({
       setChangingStatus(false);
     }
   };
-
-  // -- API-key mutations -----------------------------------------------------
 
   const handleSubmitCreateKey = async (
     event: React.FormEvent<HTMLFormElement>,
@@ -363,8 +338,6 @@ export function ServiceAccountDetailPanel({
       setDeletingKeyId(null);
     }
   };
-
-  // -- Render ----------------------------------------------------------------
 
   if (detailStatus === 'not-found') {
     return (
@@ -505,7 +478,6 @@ export function ServiceAccountDetailPanel({
           </FormField>
           <div>
             <Button
-              // The open create-key form owns the one primary action.
               variant={creatingKey ? 'secondary' : 'primary'}
               size="compact"
               type="submit"
@@ -760,11 +732,6 @@ interface ServiceAccountApiKeyRowProps {
   onRequestDelete: () => void;
 }
 
-/**
- * Presentational row for a single service-account API key: name, creation /
- * IP / last-used metadata, and the revoke affordance. Exported for unit
- * tests.
- */
 export function ServiceAccountApiKeyRow({
   apiKey,
   deleting,

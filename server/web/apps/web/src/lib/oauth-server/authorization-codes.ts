@@ -129,8 +129,6 @@ export async function exchangeAuthorizationCode(
     );
     if (!connection) return storeError('invalid_grant');
 
-    // The first read only locates the connection to lock. Re-read the code
-    // after taking that lock before consuming or trusting any of its fields.
     const code = await tx.oAuthAuthorizationCode.findUnique({
       where: { id: locatedCode.id },
     });
@@ -163,7 +161,6 @@ export async function exchangeAuthorizationCode(
     let failure: 'invalid_grant' | null = null;
     if (
       connection.oauthClient.clientId !== input.clientId ||
-      // The client kill switch also stops codes it was already issued.
       !connection.oauthClient.isEnabled ||
       code.oauthClientId !== connection.oauthClientId ||
       code.userId !== connection.userId ||

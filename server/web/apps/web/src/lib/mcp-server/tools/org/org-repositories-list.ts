@@ -84,7 +84,6 @@ function repositoryServiceError(error: unknown): ToolError {
   return internalError();
 }
 
-/** Explicitly project only the public repository and external project fields. */
 function projectRepository(
   repository: OrganizationRepository,
 ): OrganizationRepositoryListItem | null {
@@ -144,7 +143,6 @@ function hasCanonicalNextPage(currentPage: string, nextPage: string): boolean {
   );
 }
 
-/** Lists an organization's GitHub repositories with safe UUID cursor paging. */
 export const orgRepositoriesList = defineTool({
   name: 'org_repositories_list',
   server: 'account',
@@ -221,8 +219,6 @@ export const orgRepositoriesList = defineTool({
     const limit = input.limit ?? ORGANIZATION_REPOSITORIES_LIST_DEFAULT_LIMIT;
     let page: OrganizationRepositoryPage;
     try {
-      // The browser's force-fresh path follows its explicit refresh action.
-      // List calls otherwise use the short-lived service cache by default.
       page = await listOrganizationRepositories(
         { id: context.user.id },
         organizationId,

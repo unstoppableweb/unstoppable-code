@@ -1,16 +1,7 @@
-/**
- * Owner-aware copy shared by the AI credit top-up generic templates.
- *
- * Every billing email names the account it concerns (Personal or the
- * organization's display name), explains why the recipient got it, and links to
- * that account's billing page. Keeping those pieces here keeps the three
- * top-up definitions consistent.
- */
 import { z } from 'zod';
 
 import { collapseHeaderText, ellipsize } from './header-text';
 
-/** Owner the email is about, as published by the web producer. */
 export const billingOwnerSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('personal') }),
   z.strictObject({
@@ -21,7 +12,6 @@ export const billingOwnerSchema = z.discriminatedUnion('type', [
 
 export type BillingOwner = z.infer<typeof billingOwnerSchema>;
 
-/** A billing link must be an absolute http(s) URL, or null to use the default. */
 export const billingUrlSchema = z
   .string()
   .refine((value) => isHttpUrl(value), { message: 'Expected an http(s) URL' })
@@ -48,24 +38,16 @@ function capitalize(value: string): string {
 export type BillingOwnerCopy =
   | {
       kind: 'personal';
-      /** Account detail row value. */
       accountLabel: string;
     }
   | {
       kind: 'organization';
-      /** Account detail row value. */
       accountLabel: string;
-      /** Sanitized org name, or "your organization" when it is unknown. */
       name: string;
-      /** Sentence-start form of `name`. */
       sentenceName: string;
-      /** `name` in possessive form. */
       possessive: string;
-      /** Sentence-start form of `possessive`. */
       sentencePossessive: string;
-      /** Whether the organization name is known. */
       named: boolean;
-      /** Why an org owner or admin received this email. */
       footer: string;
     };
 
@@ -96,7 +78,6 @@ export function billingOwnerCopy(
   };
 }
 
-/** The account's billing page, falling back to the worker's configured link. */
 export function billingCtaHref(
   billingUrl: string | null,
   fallbackUrl: string,

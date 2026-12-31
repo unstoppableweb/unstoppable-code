@@ -1,17 +1,5 @@
 import type { RemoteControlChatSendPayload } from '@canopy/protocol/remote-control/shell';
 
-/**
- * Follow-up queue rows held for an explicit retry (CAN-4396), kept across a
- * reload. The browser queue itself is in memory; a held row is the only owner
- * of a refused Try it prompt once its continuation retires, so it must outlive
- * the page. One entry per account and request, written before the handoff.
- *
- * Only the narrow payload a Try it continuation sends is kept. A payload with
- * anything this cannot restore whole is refused, so its caller keeps the
- * prompt with its previous owner instead of saving part of it.
- */
-
-/** A runner retry keeps its replay hint; nothing else beyond the wire shape. */
 export type HeldFollowUpPayload = RemoteControlChatSendPayload & {
   readonly retryTryItContinuation?: true;
 };
@@ -22,11 +10,9 @@ export type HeldFollowUpRefusalCode =
 
 export interface HeldFollowUp {
   readonly accountKey: string;
-  /** The cloud chat's local id. */
   readonly chatId: string;
   readonly requestId: string;
   readonly payload: HeldFollowUpPayload;
-  /** Absent on legacy rows: reconcile funding conservatively before retry. */
   readonly refusalCode?: HeldFollowUpRefusalCode;
 }
 
@@ -62,7 +48,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** The restorable payload, or `null` when any field would be lost. */
 function restorable(value: unknown): HeldFollowUpPayload | null {
   if (!isRecord(value)) return null;
   const allowed = new Set<string>([
@@ -113,7 +98,6 @@ function restorable(value: unknown): HeldFollowUpPayload | null {
   };
 }
 
-/** Saves the row; `false` when the payload or storage refused it. */
 export function saveHeldFollowUp(row: {
   readonly accountKey: string;
   readonly chatId: string;
@@ -145,19 +129,15 @@ export function saveHeldFollowUp(row: {
   return true;
 }
 
-/** Drops the row once it was sent or cancelled. */
 export function forgetHeldFollowUp(
   accountKey: string,
   requestId: string,
 ): void {
   try {
     local()?.removeItem(storageKey(accountKey, requestId));
-  } catch {
-    // A stale row restores as a held row the user can still cancel.
-  }
+  } catch {}
 }
 
-/** Every valid held row this account saved. */
 export function listHeldFollowUps(accountKey: string): HeldFollowUp[] {
   const target = local();
   if (!target) return [];

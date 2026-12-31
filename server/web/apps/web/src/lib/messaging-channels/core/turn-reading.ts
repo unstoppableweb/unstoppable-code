@@ -1,21 +1,8 @@
-// ---------------------------------------------------------------------------
-// Reading an Orchestrator turn for a messaging channel (CAN-7608, moved into
-// the channel core by CAN-9003).
-//
-// - Only the final answer of a completed turn is posted: the last assistant
-//   message with text. Earlier narration, tool calls, tool output and
-//   thinking never are.
-// - A best-effort task handoff from the turn's `DispatchAction` call, and
-//   whether that call armed a completion watcher, so a result follows.
-// - The no-reply marker a follow-up's turn may answer with (CAN-7832), and
-//   the status markers a watcher-started update turn leads with (slack work
-//   tracking). A leading marker never reaches an app raw from any path.
-//
-// How the app shows the text (escaping, Markdown, length) is the adapter's.
-// Pure: no I/O, never throws.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
+import {
+  BOT_SILENCE_TOKEN,
+  isBotSilenceText,
+} from '@canopy/agent-transcript/lib/bot-silence';
 import {
   buildInjectedToolNamesForBrand,
   type BrandCore,
@@ -29,19 +16,10 @@ import type {
   RemoteControlChatPart,
 } from '@canopy/protocol/remote-control/shell';
 
-/** The longest task title a handoff note shows. */
 export const CHANNEL_HANDOFF_TITLE_MAX = 120;
 
-/**
- * The answer a turn gives when a follow-up wasn't for the bot. The desktop
- * defines it (named for Slack until CAN-9004 generalizes the protocol).
- */
 export const CHANNEL_NO_REPLY_MARKER = SLACK_NO_REPLY_MARKER;
 
-/**
- * The turn's final answer: the last assistant message whose status isn't
- * `cancelled` and whose text is non-empty after trimming, or null.
- */
 export function finalAnswerText(
   reply: readonly RemoteControlChatMessage[],
 ): string | null {
@@ -57,7 +35,6 @@ export function finalAnswerText(
   return null;
 }
 
-/** The App Advisor `DispatchAction` names a transcript may carry. */
 export function dispatchActionToolNames(
   brand: Pick<BrandCore, 'tools'>,
 ): ReadonlySet<string> {
@@ -65,16 +42,11 @@ export function dispatchActionToolNames(
   return new Set([
     `${appAdvisor.claudeNamespacePrefix}DispatchAction`,
     `${appAdvisor.codexNamespacePrefix}dispatch_action`,
-    // The persisted display label, when a transcript carries it.
     'DispatchAction',
   ]);
 }
 
 export interface ChannelTaskHandoff {
-  /**
-   * The task title, whitespace collapsed and cut to the cap, not yet escaped
-   * for any app; null when the call named none.
-   */
   readonly title: string | null;
 }
 
@@ -93,7 +65,6 @@ function jsonRecord(value: unknown): Record<string, unknown> | null {
   }
 }
 
-/** A successful call's receipt, or null when the result reads otherwise. */
 function receiptOf(result: unknown): Record<string, unknown> | null {
   if (!isRecord(result) || result.isError === true) return null;
   const output = jsonRecord(result.output);
@@ -120,12 +91,6 @@ interface DispatchCall {
   readonly result: unknown;
 }
 
-/**
- * The turn's `DispatchAction` calls in order, each with its result: inline,
- * or the `tool_result` paired by `toolUseId`. A call whose input can't be
- * read is skipped. Calls come from assistant messages (Claude) and from
- * system rows (Codex persists its tool calls as `system` messages).
- */
 function dispatchCalls(
   reply: readonly RemoteControlChatMessage[],
   toolNames: ReadonlySet<string>,
@@ -160,11 +125,6 @@ function dispatchCalls(
   return calls;
 }
 
-/**
- * The last task the turn started with `DispatchAction`, or null. Total: any
- * shape it can't read (truncated input, an externalized or failed result)
- * adds nothing.
- */
 export function findTaskHandoff(
   reply: readonly RemoteControlChatMessage[],
   toolNames: ReadonlySet<string>,
@@ -183,7 +143,6 @@ export function findTaskHandoff(
   return found;
 }
 
-/** The project and bot actions whose inline watchers notify the caller. */
 const WATCHED_SEND_ACTIONS: ReadonlySet<string> = new Set([
   'projects.create_task',
   'projects.create_task_chat',
@@ -193,10 +152,6 @@ const WATCHED_SEND_ACTIONS: ReadonlySet<string> = new Set([
   'bots.send_message',
 ]);
 
-/**
- * Whether a receipt lists a watcher this call created. A `deduplicated` one
- * already belongs to an earlier send, whose row expects its result.
- */
 function createdWatcher(receipts: unknown): boolean {
   return (
     Array.isArray(receipts) &&
@@ -213,14 +168,6 @@ function hasWatcherReceipt(receipt: Record<string, unknown> | null): boolean {
   return isRecord(input) && createdWatcher(input.watcherReceipts);
 }
 
-/**
- * Whether the turn armed a completion watcher on work it started or sent
- * with `DispatchAction`, and the call succeeded: the computer will bring the
- * result back to this tab in a later turn. Only the inline `watchers` of a
- * project or bot send count, read from the receipt's `watcherReceipts` with
- * disposition `created`, so a failed call, a watcher only asked for, or one
- * an earlier send already holds never counts.
- */
 export function findArmedResultWatcher(
   reply: readonly RemoteControlChatMessage[],
   toolNames: ReadonlySet<string>,
@@ -233,41 +180,45 @@ export function findArmedResultWatcher(
   );
 }
 
-/**
- * Whether a final answer is the no-reply marker (CAN-7832): the whole answer,
- * trimmed, with at most one pair of surrounding backticks removed. The marker
- * inside a longer answer doesn't count.
- */
-export function isNoReplyAnswer(answer: string): boolean {
+function unquotedAnswer(answer: string): string {
   const trimmed = answer.trim();
-  const unquoted =
-    trimmed.length >= 2 && trimmed.startsWith('`') && trimmed.endsWith('`')
-      ? trimmed.slice(1, -1).trim()
-      : trimmed;
-  return unquoted === CHANNEL_NO_REPLY_MARKER;
+  return trimmed.length >= 2 && trimmed.startsWith('`') && trimmed.endsWith('`')
+    ? trimmed.slice(1, -1).trim()
+    : trimmed;
+}
+
+export function isSilentAnswer(answer: string): boolean {
+  return isBotSilenceText(unquotedAnswer(answer));
+}
+
+export function isNoReplyAnswer(answer: string): boolean {
+  return (
+    unquotedAnswer(answer) === CHANNEL_NO_REPLY_MARKER || isSilentAnswer(answer)
+  );
+}
+
+export function hasNoReplyMarker(answer: string): boolean {
+  return (
+    answer.includes(CHANNEL_NO_REPLY_MARKER) ||
+    answer.includes(BOT_SILENCE_TOKEN)
+  );
+}
+
+function shownText(text: string): string {
+  return isNoReplyAnswer(text) ? '' : text.trim();
 }
 
 export type ChannelStatusKind = keyof typeof SLACK_STATUS_MARKERS;
 
 export interface ChannelUpdateAnswer {
-  /** Post nothing: the no-reply marker, or a marker with nothing after it. */
   readonly noReply: boolean;
-  /**
-   * The marker's kind and the rest of its line (empty when the marker stood
-   * alone), or null without a marker.
-   */
   readonly status: {
     readonly kind: ChannelStatusKind;
     readonly line: string;
   } | null;
-  /** What a thread post carries, or null when nothing follows the status. */
   readonly body: string | null;
 }
 
-/**
- * `[[status]]`, `[[status:<variant>]]`, in any letter case, so a model's
- * `[[status:Done]]` is never posted raw; an unknown variant reads as progress.
- */
 const STATUS_MARKER = /^\[\[status(?::([a-z_-]{1,32}))?\]\]/i;
 
 function statusKindOf(variant: string | undefined): ChannelStatusKind {
@@ -277,13 +228,6 @@ function statusKindOf(variant: string | undefined): ChannelStatusKind {
   return 'progress';
 }
 
-/**
- * Reads an answer's leading status marker (slack work tracking). A marker
- * counts only at the start of the first line, with at most one pair of
- * backticks around it, as `isNoReplyAnswer` allows; anywhere else it is
- * plain text. The rest of the first line is the status line, and everything
- * after it is the body. With no marker, the whole answer is the body.
- */
 export function parseChannelUpdateAnswer(answer: string): ChannelUpdateAnswer {
   const normalized = answer.replaceAll('\r\n', '\n').trim();
   if (isNoReplyAnswer(normalized)) {
@@ -303,15 +247,14 @@ export function parseChannelUpdateAnswer(answer: string): ChannelUpdateAnswer {
     };
   }
   let after = head.slice(match[0].length);
-  // One pair of backticks around the marker only: drop the closing one.
   if (quoted) {
     if (!after.startsWith('`')) {
       return { noReply: false, status: null, body: normalized };
     }
     after = after.slice(1);
   }
-  const line = after.trim();
-  const body = rest.trim();
+  const line = shownText(after);
+  const body = shownText(rest);
   return {
     noReply: line === '' && body === '',
     status: { kind: statusKindOf(match[1]), line },
@@ -319,11 +262,6 @@ export function parseChannelUpdateAnswer(answer: string): ChannelUpdateAnswer {
   };
 }
 
-/**
- * What a plain reply path (a follow-up reply, a legacy result) posts from an
- * answer: the body, or the status line when there is no body, with any
- * leading marker stripped. Null means post nothing.
- */
 export function plainAnswer(answer: string): string | null {
   const parsed = parseChannelUpdateAnswer(answer);
   if (parsed.noReply) return null;

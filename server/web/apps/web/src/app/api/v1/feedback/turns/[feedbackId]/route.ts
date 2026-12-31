@@ -1,15 +1,3 @@
-// Detail step for turn-level feedback (CAN-1521).
-//
-// `PATCH`, not a second `POST`: the rating row already exists from step 1, so
-// the dialog *amends* it. Skipping the dialog simply never calls this, which
-// makes "skip never undoes the rating" the shape of the API rather than a
-// runtime guard.
-//
-// `GET` returns the row including its decrypted comment. Authorized for the
-// author and for system admins (`User.role === 'ADMIN'`) only — organization
-// admins are never authorized. Denial is a 404, not a 403, so the endpoint
-// cannot be used as an existence oracle for feedback ids.
-
 import { getCurrentFeedbackPrincipal } from '@/lib/feedback/feedback-principal';
 import { parseTurnFeedbackDetailRequest } from '@/lib/feedback/turn-feedback-contracts';
 import {
@@ -67,11 +55,6 @@ export const PATCH = v1Route<Request, [RouteContext]>(
   },
 );
 
-/**
- * Retracts a rating the user cleared by clicking the selected thumb again.
- * Without this the next `GET /api/v1/feedback/turns?clientChatId=…` would
- * rehydrate the cleared thumb and read as the app un-doing the click.
- */
 export const DELETE = v1Route<Request, [RouteContext]>(
   'feedback/turns/[feedbackId]',
   async (request: Request, context: RouteContext): Promise<Response> => {

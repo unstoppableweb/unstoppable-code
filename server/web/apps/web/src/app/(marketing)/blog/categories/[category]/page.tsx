@@ -58,13 +58,6 @@ export async function generateMetadata({
   });
 }
 
-/**
- * `/blog/categories/<category>` — category archive backed by a tag.
- *
- * Membership is decided by `publishedBlogPostsByTag`, whose index is built with
- * `Object.create(null)` + `Object.hasOwn`, so `constructor` and `__proto__` are
- * empty archives (404) rather than prototype hits.
- */
 export default async function BlogTagArchivePage({
   params,
 }: BlogCategoryParams): Promise<JSX.Element> {

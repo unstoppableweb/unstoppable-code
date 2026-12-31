@@ -11,28 +11,10 @@ import {
 } from './authz';
 import { qualifyingTurnSql } from './session-selection';
 
-/**
- * Entry points into the Transcripts pages (feed session cards, the member
- * profile's sessions). Viewer-specific: callers apply these after any shared
- * hydration or cache, never inside it, since the links exist only for owners
- * with the flag on.
- *
- * Routes start `startTranscriptLinkAccess` as soon as the viewer and org are
- * known, so the authorization overlaps the feed or usage work and only one
- * small indexed lookup remains after it. That also runs the authorization for
- * responses that end up with nothing to link, or that the route rejects; it
- * never replaces the route's own authorization. A refused viewer costs that
- * authorization and no lookup. Links are best-effort: a failed authorization
- * or lookup returns the items without links, so it never fails the Timeline
- * or usage response it decorates.
- */
-
 const logger = loggerFor('org-transcripts');
 
-/** Pairs per lookup statement, well under the driver's bind-parameter limit. */
 const LINK_LOOKUP_CHUNK = 1000;
 
-/** Runs a link lookup, answering null (no links) when it throws. */
 async function bestEffortLinks<T>(lookup: () => Promise<T>): Promise<T | null> {
   try {
     return await lookup();
@@ -42,10 +24,6 @@ async function bestEffortLinks<T>(lookup: () => Promise<T>): Promise<T | null> {
   }
 }
 
-/**
- * Starts the link authorization for a viewer. Never rejects: a refused
- * viewer or a failed check answers null, so a route may drop the promise.
- */
 export function startTranscriptLinkAccess(
   viewerUserId: number,
   orgExternalId: string,
@@ -60,13 +38,6 @@ interface WorktreeChatPair {
   clientChatId: string;
 }
 
-/**
- * Canonical session IDs for `(worktree external ID, clientChatId)` pairs,
- * keyed `worktreeExternalId:clientChatId` as the caller wrote them: the
- * lowest-id qualifying turn of the session up to now, the list's own rule.
- * Pairs whose worktree ID isn't a canonical UUID can't match a worktree and
- * are skipped without costing the others their links.
- */
 export async function canonicalSessionIdsForWorktreeChats(
   access: OrgTranscriptAccess,
   pairs: readonly WorktreeChatPair[],
@@ -114,12 +85,6 @@ export async function canonicalSessionIdsForWorktreeChats(
   return result;
 }
 
-/**
- * Sets `transcriptSessionId` on each `agent_session` item whose session has a
- * qualifying turn, for an owner with the flag on. One field carries both
- * conditions; other viewers get the items unchanged. `access` comes from
- * `startTranscriptLinkAccess`.
- */
 export async function withFeedTranscriptLinks(
   access: Promise<OrgTranscriptAccess | null>,
   items: readonly FeedItem[],
@@ -149,13 +114,6 @@ export async function withFeedTranscriptLinks(
   });
 }
 
-/**
- * Sets `transcriptSessionId` (or null) on each expensive run for an owner
- * with the flag on; other viewers get the runs unchanged. A run's
- * `sessionId` is `worktreeExternalId:sessionKey`, and only a session keyed by
- * its `clientChatId` can have a transcript. `access` comes from
- * `startTranscriptLinkAccess`.
- */
 export async function withExpensiveRunTranscriptLinks(
   access: Promise<OrgTranscriptAccess | null>,
   runs: readonly TelemetryExpensiveRun[],

@@ -131,7 +131,6 @@ function shareError(error: unknown): ToolError {
   return toolError('internal_error', 'The public share could not be changed.');
 }
 
-/** Sets public-link state; this never grants organization or team sharing. */
 export const libraryShareSet = defineTool({
   name: 'library_share_set',
   server: 'account',

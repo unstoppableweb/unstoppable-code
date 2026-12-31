@@ -79,7 +79,6 @@ const mutableFields = {
     .refine(isCursorCatalogModelId, 'Must be a Cursor base model ID')
     .nullable()
     .optional(),
-  // The provider's own model id for a `byok/` twin; server-only.
   providerModelId: z
     .string()
     .trim()
@@ -90,8 +89,6 @@ const mutableFields = {
     .optional(),
   label: z.string().trim().min(1).max(96),
   family: familyKey,
-  // Nullable so a PATCH can clear a description back to NULL. Omitting the key
-  // still means "leave unchanged"; an explicit null is the only way to erase.
   description: z
     .union([z.string().trim().min(1).max(256), z.null()])
     .optional(),

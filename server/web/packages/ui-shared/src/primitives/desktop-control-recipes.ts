@@ -3,25 +3,9 @@ import {
   SIDEBAR_STATUS_SURFACE_CLASSNAME,
 } from '../lib/sidebar-status-surface';
 
-/** Shared nested row geometry inside the 16px turn summary's 4px content inset. */
 export const TURN_FILE_ROW_CLASS_NAME =
   'flex min-h-8 w-full min-w-0 items-center gap-3 rounded-row px-2 text-s transition-colors hover:bg-subtle pointer-coarse:min-h-11';
 
-/**
- * Shared chrome for the badges pinned to a chat bubble's corners — the
- * leading voice indicator on a user message and the remaining raw-button
- * badges. The copy/revert/edit/clear actions on user, queued and delivery
- * bubbles are the 28px secondary icon `Button`, which carries the same round
- * quaternary surface, elevation and hairline ring.
- *
- * Kept in one place so the passive indicator and the interactive actions
- * cannot drift apart in shape, surface, or elevation. Size is applied
- * separately: the passive indicator is a compact dot, while the action
- * buttons stay large enough for a comfortable pointer target. The badges
- * overlap a bubble on the same quaternary surface, so they carry the house
- * hairline ring (`ring-[length:var(--border-hairline)] ring-line-secondary`, as on the send button
- * and Open dropdown) to stay legible against it in dark mode.
- */
 export const BUBBLE_BADGE_CHROME =
   'flex items-center justify-center rounded-full bg-quaternary fg-secondary shadow-sm ring-[length:var(--border-hairline)] ring-line-secondary';
 
@@ -58,10 +42,7 @@ const CALENDAR_EVENT_APPEARANCE = {
   paused: 'border-fg-info/40 bg-info-subtle fg-info border-dashed opacity-50',
 } as const;
 
-/** Paint and geometry for host-specific compound controls. */
 export const DESKTOP_CONTROL_RECIPES = {
-  // A file or folder in a tree: 26px, or 44px on touch. `width` is `content` in
-  // a tree that scrolls sideways, so a long name keeps its own width.
   'diff-file': ({
     width,
     selected = false,
@@ -100,9 +81,6 @@ export const DESKTOP_CONTROL_RECIPES = {
     'nodrag flex shrink-0 items-center gap-2 px-3 text-left transition-colors hover:bg-fg-primary/[0.04]',
   'diagram-step': (selected: boolean) =>
     `nodrag flex shrink-0 items-center gap-2 rounded border px-2 text-left transition-colors ${selected ? 'border-line-accent bg-accent-subtle' : 'bg-fg-primary/[0.03] hover:bg-fg-primary/[0.07]'}`,
-  // The one drag handle: 20px with the grab hand. `icon` is an item's own icon
-  // that also drags its row; `grip` is the dotted mark, which starts a drag on
-  // touch at once and keeps a 28px target.
   'workspace-drag-handle': ({ mark }: { mark: 'icon' | 'grip' }) =>
     `focus-ring relative inline-flex h-5 w-5 shrink-0 cursor-grab items-center justify-center rounded-full active:cursor-grabbing ${
       mark === 'grip'

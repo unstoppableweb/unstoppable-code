@@ -1,16 +1,5 @@
 import { resolveTrustedClientIp } from '@/lib/client-ip';
 
-// In-memory per-IP rate limiter for the custom mobile OAuth endpoints. Better
-// Auth's own rate limiter only covers its `/api/auth/*` handler, not these
-// custom routes, so the token-exchange endpoint gets its own coarse backstop.
-//
-// The primary defense against exchange-code brute force is the 256-bit code,
-// not this limiter, so the cap is deliberately generous: mobile clients
-// frequently share a carrier-grade NAT egress IP, and a strict per-IP limit
-// would throttle unrelated legitimate users. This only stops a single client
-// hammering the endpoint. In-memory means per-instance and reset on restart,
-// matching the existing 2FA-session limiter; a shared store (e.g. Redis) would
-// be required for strict cross-instance enforcement.
 const MOBILE_OAUTH_RATE_LIMIT_MAX = 60;
 const MOBILE_OAUTH_RATE_LIMIT_WINDOW_MS = 60 * 1000;
 

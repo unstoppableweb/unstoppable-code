@@ -16,12 +16,6 @@ import { MESSAGING_APPS_TITLE } from './messaging-apps-copy';
 
 const noop = (): void => undefined;
 
-/**
- * Messaging apps while its channels are read: the section heading as itself
- * over one sample row per offered channel, each the channel's own row with
- * a line of state and Connect. Whether a row lands under Connected or
- * Available isn't known yet, so they all sit in one list.
- */
 export function MessagingAppsSkeleton({
   channels,
 }: {

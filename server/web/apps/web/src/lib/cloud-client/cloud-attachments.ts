@@ -37,12 +37,6 @@ const readyAttachmentFields = new Set([
 const attachmentMutationRevisionByChat = new Map<string, number>();
 const attachmentMutationListeners = new Set<() => void>();
 
-/**
- * Shared browser-local invalidation signal for every attachment surface.
- * Composer, New Task, and Activity all call the same mutation helpers below,
- * so a successful mutation advances the affected chat's revision regardless
- * of which surface initiated it.
- */
 export function subscribeCloudAttachmentMutations(
   listener: () => void,
 ): () => void {
@@ -76,7 +70,6 @@ export class CloudAttachmentRequestError extends Error {
   }
 }
 
-/** False when the server refused the file as it is, so sending it again can't succeed. */
 export function isRetryableCloudAttachmentError(error: unknown): boolean {
   return !(
     error instanceof CloudAttachmentRequestError &&
@@ -90,7 +83,6 @@ const attachmentFailure = (
 ): CloudAttachmentRequestError =>
   new CloudAttachmentRequestError(status, error.message);
 
-/** Over the web core when `webCore` is given (CAN-6108); the route otherwise. */
 export async function uploadCloudAttachment(args: {
   chatId: string;
   file: File;
@@ -179,13 +171,6 @@ async function uploadOverRoute(args: {
   return body;
 }
 
-/**
- * The chat's attachment inventory (REG-2871 C2).
- *
- * Whole-list strict, matching the facade's boundary: a row the browser cannot
- * validate fails the load and shows the retry state rather than silently
- * shortening a list whose only job is to say what is attached.
- */
 export async function listCloudAttachments(args: {
   chatId: string;
   signal?: AbortSignal;
@@ -220,25 +205,16 @@ export async function listCloudAttachments(args: {
   return rows;
 }
 
-/** The fields the Attachments section, its count and its preview read. */
 export type CloudAttachmentListRow = Pick<
   RemoteControlChatCloudAttachmentRef,
   'attachmentId' | 'filename' | 'mediaType' | 'size'
 >;
 
-/**
- * The chat's attachments for the Attachments section and its count: over
- * `core.artifact.list` (the chat as owner, kind attachment) when `webCore` is
- * given (CAN-6924), else the route. Whole-list strict, as the route is. A
- * mention's send ref needs the content source only the route sends, so it
- * keeps `listCloudAttachments`.
- */
 export async function listCloudAttachmentRows(args: {
   chatId: string;
   signal?: AbortSignal;
   webCore?: WebCoreConnection | null;
 }): Promise<readonly CloudAttachmentListRow[]> {
-  // A connection refused for good lists over the route, as before it.
   const webCore = webCoreUnlessRefused(args.webCore ?? null);
   if (webCore === null) return listCloudAttachments(args);
   const prefix = `att:${args.chatId}:`;
@@ -247,8 +223,6 @@ export async function listCloudAttachmentRows(args: {
       502,
       'Attachment list returned an invalid response',
     );
-  // Revision 3 pages after the last row listed, so an attachment deleted
-  // between pages shifts none; revision 1's offsets would skip one.
   const keyed =
     (webCore.schemaRevision?.('core.artifact.list') ?? 1) >=
     CORE_ARTIFACT_LIST_ORIGIN_REVISION
@@ -256,7 +230,6 @@ export async function listCloudAttachmentRows(args: {
       : {};
   const rows: CloudAttachmentListRow[] = [];
   let cursor: string | null = null;
-  // The route lists a chat's attachments whole; 20 pages of 500 is the bound.
   for (let page = 0; page < 20; page += 1) {
     const listed = CoreArtifactListResultSchema.safeParse(
       await requestArtifactOverWebCore(
@@ -296,11 +269,6 @@ export async function listCloudAttachmentRows(args: {
   throw invalid();
 }
 
-/**
- * Authenticated proxy URL for one attachment's bytes (also usable as an <img>
- * src), FULLY RESOLVED against the backend base. Pass it to `safeFetch` with
- * `credentials: 'include'`, never to `fetchBackendUrl` — that double-prefixes.
- */
 export function cloudAttachmentContentUrl(
   chatId: string,
   attachmentId: string,
@@ -310,10 +278,6 @@ export function cloudAttachmentContentUrl(
   );
 }
 
-/**
- * The attachment's content URL, fully resolved like `cloudAttachmentContentUrl`:
- * from `worker.artifact.download.open` when `webCore` is given (CAN-6108).
- */
 export async function resolveCloudAttachmentContentUrl(args: {
   chatId: string;
   attachmentId: string;
@@ -333,12 +297,6 @@ export async function resolveCloudAttachmentContentUrl(args: {
   );
 }
 
-/**
- * Saves one attachment to disk through the same authenticated fetch + blob
- * path the sandbox file download uses: the bytes arrive over a request a plain
- * `<a download>` navigation could not make, and the server's
- * `content-disposition` still names the file.
- */
 export async function downloadCloudAttachment(args: {
   chatId: string;
   attachmentId: string;
@@ -360,7 +318,6 @@ export async function downloadCloudAttachment(args: {
   await saveResponseAsDownload(response, args.filename);
 }
 
-/** Over the web core when `webCore` is given (CAN-6108); the route otherwise. */
 export async function deleteCloudAttachment(args: {
   chatId: string;
   attachmentId: string;
@@ -368,7 +325,6 @@ export async function deleteCloudAttachment(args: {
   webCore?: WebCoreConnection | null;
 }): Promise<void> {
   if (args.webCore) {
-    // As over the route, an attachment already gone counts as deleted.
     await deleteArtifactOverWebCore(
       args.webCore,
       `attachment:${args.attachmentId}`,
@@ -376,9 +332,9 @@ export async function deleteCloudAttachment(args: {
       attachmentFailure,
       args.signal,
     ).catch((error: unknown) => {
-      if (
-        !(error instanceof CloudAttachmentRequestError && error.status === 404)
-      )
+      if (!(
+        error instanceof CloudAttachmentRequestError && error.status === 404
+      ))
         throw error;
     });
     publishCloudAttachmentMutation(args.chatId);

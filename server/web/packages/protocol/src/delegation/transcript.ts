@@ -7,13 +7,6 @@ import type {
   DelegationStoppedBy,
 } from './index';
 
-/**
- * Whether a delegate may start its own delegates:
- * - `enabled`: it has the managed delegation tools.
- * - `not_enabled`: its parent did not enable nesting for it.
- * - `depth_limit`: nesting was enabled, but it is already at the user's
- *   maximum delegation depth.
- */
 export const DELEGATION_NESTING_STATES = [
   'enabled',
   'not_enabled',
@@ -21,7 +14,6 @@ export const DELEGATION_NESTING_STATES = [
 ] as const;
 export type DelegationNestingState = (typeof DELEGATION_NESTING_STATES)[number];
 
-/** Owned transcript records never masquerade as a provider-native child session. */
 export const CANOPY_DELEGATION_EVENT_TYPE = 'canopy_delegation';
 
 export type DelegationMessageAuthor =
@@ -37,10 +29,6 @@ export type AgentDelegationTranscriptItem = {
   readonly id: string;
   readonly sequence: number;
   readonly occurredAt: number;
-  /**
-   * Set only on a compatibility projection of a stream row whose content was
-   * shortened or omitted; legacy items never carry it.
-   */
   readonly truncated?: true;
 } & (
   | {
@@ -59,14 +47,12 @@ export type AgentDelegationTranscriptItem = {
     }
 );
 
-/** A delegate's child transcript kept in its parent chat's delegate log. */
 export const DELEGATION_TRANSCRIPT_CHAT_LOG = 'chat-log-v1';
 export const DELEGATION_TRANSCRIPT_CHAT_STREAM = 'chat-stream-v2';
 export type DelegationTranscriptStore =
   | typeof DELEGATION_TRANSCRIPT_CHAT_LOG
   | typeof DELEGATION_TRANSCRIPT_CHAT_STREAM;
 
-/** A complete cumulative snapshot. Replaying it has no delivery or execution side effects. */
 export interface AgentDelegationTranscript {
   readonly delegationId: string;
   readonly runGeneration: number;
@@ -81,13 +67,7 @@ export interface AgentDelegationTranscript {
   >;
   readonly snapshot: AgentDelegationSnapshot;
   readonly transcript: readonly AgentDelegationTranscriptItem[];
-  /** Sidecar patches reduce JSONL volume; live, recovery and terminal events carry full snapshots. */
   readonly transcriptMode?: 'patch';
-  /**
-   * Where the run's child transcript is persisted. `chat-log-v1`: in the
-   * parent chat's delegate log, not as rows of the parent's transcript; the
-   * card itself is the only parent row. Absent: legacy child rows.
-   */
   readonly transcriptStore?: DelegationTranscriptStore;
 }
 
@@ -105,7 +85,6 @@ function label(value: unknown): value is string {
     !/[\0\r\n]/.test(value)
   );
 }
-/** Structural check for a retained `stoppedBy`; it never grants authority. */
 export function isDelegationStoppedBy(
   value: unknown,
 ): value is DelegationStoppedBy {
@@ -334,9 +313,6 @@ export function isAgentDelegationTranscript(
     return false;
   const route = snapshot.routeSnapshot;
   if (route === undefined) {
-    // A host whose delegates run on a route it doesn't report (cloud chats:
-    // Core resolves the model) still shows them running and finished, by
-    // the model they asked for.
     if (!label(snapshot.requestedModelId)) return false;
   } else {
     if (
@@ -384,19 +360,9 @@ export interface AgentDelegationCardData extends AgentDelegationSnapshot {
   readonly prompt: string;
   readonly executionMode: 'foreground' | 'background';
   readonly transcriptStore?: DelegationTranscriptStore;
-  /**
-   * Display only: the child stream revision the card was read at, so a mounted
-   * reader can tell that a newer child page exists. Never part of a snapshot
-   * or of durable card state.
-   */
   readonly streamRevision?: number;
 }
 
-/**
- * Read-only presentation validation; it never authorizes a route or native action.
- * It ignores `transcriptStore`: display never reads a child log, so a card from a
- * newer build still renders.
- */
 export function isAgentDelegationCardData(
   value: unknown,
 ): value is AgentDelegationCardData {
@@ -421,10 +387,6 @@ export function isAgentDelegationCardData(
   });
 }
 
-/**
- * Read-only presentation validation of a bare snapshot (one a delegation
- * list or tool answer carries), as a card would read it.
- */
 export function isAgentDelegationSnapshotValue(
   value: unknown,
 ): value is AgentDelegationSnapshot {

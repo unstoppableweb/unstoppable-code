@@ -20,7 +20,6 @@ import type { MobileEmailSignInResult } from './email-auth-contracts';
 
 const log = loggerFor('mobile-email-auth');
 const inputSchema = z.strictObject({
-  // Trim first, like the web policy hook, so padded input validates.
   email: z.string().trim().pipe(z.email().max(256)),
   password: z.string().min(1).max(128),
   code_challenge: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
@@ -81,15 +80,11 @@ export async function signInMobileEmail(request: Request): Promise<Response> {
   const parsed = inputSchema.safeParse(raw);
   if (!parsed.success) return result({ error: 'INVALID_REQUEST' }, 400);
   const body = parsed.data;
-  // Ambient browser sessions, bearer auth, trusted-device and 2FA cookies are
-  // never forwarded. A mobile password exchange must prove its own factors.
   const headers = buildCleanAuthHeaders(request);
   const ip = resolveTrustedClientIp(request);
   if (ip) headers.set(CLIENT_IP_HEADER, ip);
   let orphanToken: string | undefined;
   try {
-    // An alias signs in to its mailbox's stored account; the policy hook
-    // resolves again inside signInEmail, which is idempotent.
     const resolved = await resolveAuthEmail(prisma, body.email, {
       mode: 'sign-in',
     });

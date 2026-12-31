@@ -10,13 +10,6 @@ export type LockedAgentConnection = Prisma.AgentConnectionGetPayload<{
   include: typeof LOCKED_CONNECTION_INCLUDE;
 }>;
 
-/**
- * Lock one `agent_connections` row, then read it. This is the one lock order
- * for every connection and token-family writer (code exchange, rotation,
- * revoke, pause/resume, policy edits, expiry and idle-family sweeps): lock the
- * connection first, then make every authoritative read inside the lock.
- * Returns null when the row does not exist.
- */
 export async function lockAndLoadAgentConnection(
   tx: OAuthDb,
   agentConnectionId: number,

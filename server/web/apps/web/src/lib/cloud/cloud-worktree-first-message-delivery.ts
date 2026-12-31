@@ -1,17 +1,3 @@
-// ---------------------------------------------------------------------------
-// New Task's first message: its status changes and its post (REG-3094).
-// Server-only. See `cloud-worktree-first-message.ts` for the stored shape.
-//
-// - Every status change is a compare-and-set under the worktree row lock,
-//   and bumps the DTO revision so a client patch is never older than it.
-// - `held` → `sending` → `sent` | `held` (a failure a retry can clear) |
-//   `failed` (a typed refusal, with its code). A `sending` found again means
-//   an earlier attempt stopped mid-post: its retry asks Core for the copy it
-//   may already have accepted (`replayHint`), under the same request id.
-// - `held` or `failed` → `withdrawn`: the user's Stop or Edit, a cancelled
-//   setup or an archive. Once `sending`, the post owns the outcome.
-// ---------------------------------------------------------------------------
-
 import type { ExternalAgentSender } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import { CoreApiError, getCoreFacade } from '@/lib/agentic-core/core-facade';
 import { getDefaultBrand, resolveBrandById } from '@/lib/brand';
@@ -55,7 +41,6 @@ import { lockCloudWorktree } from './cloud-worktree-store';
 
 const log = loggerFor('cloud-worktree-first-message');
 
-/** Posts tried before a failure no refusal explains is given up on. */
 const MAX_DELIVERY_ATTEMPTS = 10;
 
 const UNDELIVERABLE_MESSAGE =
@@ -80,11 +65,6 @@ type Transition = (
   },
 ) => CloudWorktreeFirstMessage | null;
 
-/**
- * Applies `transition` to the stored message under the row lock; null when
- * there is no message, the row is purged, or the transition declines. The
- * DTO revision moves with every change.
- */
 async function transitionFirstMessage(
   worktreeId: number,
   transition: Transition,
@@ -120,11 +100,6 @@ async function transitionFirstMessage(
   });
 }
 
-/**
- * Moves an origin-bound first message and its provenance together before the
- * actor sender posts to a continued session. A stale delivery attempt cannot
- * move either durable pin.
- */
 async function continueFirstMessageDeliverySession(input: {
   readonly worktreeId: number;
   readonly attempt: number;
@@ -196,11 +171,6 @@ async function continueFirstMessageDeliverySession(input: {
   });
 }
 
-/**
- * Takes the message for a post: `held` (or a `sending` an earlier attempt
- * left) → `sending`, only on a live READY worktree. Null when there is
- * nothing to post. `uncertain` when an earlier attempt may have reached Core.
- */
 async function claimFirstMessageDelivery(
   worktreeId: number,
   coreAgentSessionId: string,
@@ -214,12 +184,10 @@ async function claimFirstMessageDelivery(
       message.text === null ||
       row.archivedAt !== null ||
       row.state !== 'READY' ||
-      // Held, not spent, while a combine owns the worktree.
       row.activeCombineId != null
     )
       return null;
     if (message.attempts > 0 && message.coreAgentSessionId === undefined) {
-      // An older ambiguous record cannot prove which session may still accept it.
       return {
         ...message,
         status: 'failed',
@@ -254,7 +222,6 @@ type DeliveryOutcome =
       readonly message: string;
     };
 
-/** Only the attempt that claimed this post can settle its outcome. */
 async function settleFirstMessageDelivery(
   worktreeId: number,
   attempt: number,
@@ -263,7 +230,6 @@ async function settleFirstMessageDelivery(
   await transitionFirstMessage(worktreeId, (message) => {
     if (message.status !== 'sending' || message.attempts !== attempt)
       return null;
-    // A new outcome replaces an earlier attempt's error.
     const rest: CloudWorktreeFirstMessage = {
       text: message.text,
       clientRequestId: message.clientRequestId,
@@ -297,11 +263,6 @@ async function settleFirstMessageDelivery(
   });
 }
 
-/**
- * Stop keeps the message available for Edit, including repeated requests after a
- * lost response. Only explicit Dismiss or lifecycle retirement discards text.
- * Uncertain attempts require confirmed Core cancellation before withdrawal.
- */
 export async function withdrawCloudWorktreeFirstMessage(
   worktreeId: number,
   mode: 'stop' | 'dismiss' | 'retire' | 'cancelled',
@@ -312,21 +273,18 @@ export async function withdrawCloudWorktreeFirstMessage(
       message.error?.code === 'first-message-session-unknown'
     )
       return null;
-    // A lost Dismiss response must not turn its retry into a session cancel.
     if (
       mode === 'dismiss' &&
       message.status === 'withdrawn' &&
       message.text === null
     )
       return message;
-    // Core confirmed cancellation; a held uncertain post must not be retried.
     if (
       mode === 'cancelled' &&
       message.status !== 'failed' &&
       message.status !== 'held'
     )
       return null;
-    // A later refusal cannot prove an earlier ambiguous post never reached Core.
     if (
       (mode === 'stop' || mode === 'dismiss') &&
       message.attempts > 0 &&
@@ -356,10 +314,6 @@ export async function withdrawCloudWorktreeFirstMessage(
   return withdrawn === null ? null : { text: withdrawn.before.text };
 }
 
-// ---------------------------------------------------------------------------
-// Delivery
-// ---------------------------------------------------------------------------
-
 interface CloudWorktreeFirstMessageSendBase {
   readonly ownerUserId: number;
   readonly chatExternalId: string;
@@ -367,7 +321,6 @@ interface CloudWorktreeFirstMessageSendBase {
   readonly text: string;
   readonly clientRequestId: string;
   readonly fileReferences?: readonly WorkspaceFileReference[];
-  /** An earlier attempt may have been accepted: ask Core for its copy. */
   readonly uncertain: boolean;
 }
 
@@ -381,16 +334,10 @@ export type CloudWorktreeFirstMessageSendInput =
       readonly onSessionContinued?: never;
     });
 
-/** Posts the message; resolves with the id of the message Core accepted. */
 export type CloudWorktreeFirstMessageSend = (
   input: CloudWorktreeFirstMessageSendInput,
 ) => Promise<{ readonly acceptedMessageId: string }>;
 
-/**
- * A refusal no retry of the same post can change, as its code; null for a
- * failure a later attempt may clear (Core timeouts, 5xx, busy answers, a
- * dropped request).
- */
 function firstMessageRefusal(
   error: unknown,
 ): { readonly code: string; readonly message: string } | null {
@@ -432,13 +379,6 @@ function firstMessageRefusal(
   return null;
 }
 
-/**
- * Posts a held first message into its worktree's reserved first chat, which
- * the caller has just created or found settled, under the job lease that
- * created it. Answers whether the message still waits (held or sending): a
- * failure a retry may clear puts it back to `held` for the next replay,
- * retry or sweep pass.
- */
 export async function deliverCloudWorktreeFirstMessage(input: {
   readonly worktreeId: number;
   readonly ownerUserId: number;
@@ -511,7 +451,6 @@ export async function deliverCloudWorktreeFirstMessage(input: {
       }
     }
   }
-  // A stale attempt can lose settlement to another post that still owns delivery.
   const row = await prisma.cloudWorktree.findUnique({
     where: { id: input.worktreeId },
     select: { firstMessage: true },
@@ -519,11 +458,6 @@ export async function deliverCloudWorktreeFirstMessage(input: {
   return { pending: cloudWorktreeFirstMessagePending(row?.firstMessage) };
 }
 
-/**
- * The production post: as the chat's owner (the `api` actor, with the brand
- * the chat was created for), through the same send path the messages POST
- * uses for the chat's protocol, as a watcher delivery posts its notice.
- */
 export const sendCloudWorktreeFirstMessage: CloudWorktreeFirstMessageSend =
   async (input) => {
     const [user, chat] = await Promise.all([
@@ -557,7 +491,6 @@ export const sendCloudWorktreeFirstMessage: CloudWorktreeFirstMessageSend =
       provenanceSender = provenance.sender;
     }
     if (chat.coreAgentSessionId !== input.coreAgentSessionId) {
-      // Absence is not proof a delayed post cannot still land in the old session.
       const originalChat = {
         ...chat,
         coreAgentSessionId: input.coreAgentSessionId,

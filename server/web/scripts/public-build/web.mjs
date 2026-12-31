@@ -1,7 +1,4 @@
 #!/usr/bin/env node
-// Public web server build entrypoint. Runs reviewed steps directly, never a
-// workspace script. No deployment, image build, upload or hosted service.
-// Paths are relative to the source root, which is the working directory.
 import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -9,12 +6,6 @@ import { fileURLToPath } from 'node:url';
 
 const web = 'apps/web';
 
-/**
- * Build-time placeholders, the same names the private image's builder stage
- * sets. None is a usable credential; the server refuses to start with them.
- * The Google and GitHub sign-in placeholders stay until those providers are
- * optional at build time.
- */
 export const buildPlaceholders = Object.freeze({
   DATABASE_URL:
     'postgresql://canopy:canopy@localhost:5432/canopy?schema=public',
@@ -28,30 +19,15 @@ export const buildPlaceholders = Object.freeze({
   GITHUB_CLIENT_SECRET: '__BUILD_PLACEHOLDER_DO_NOT_USE__GITHUB_CLIENT_SECRET',
 });
 
-/**
- * Build settings the private image's builder stage passes as build
- * arguments, at their defaults. Not secrets; they shape the client bundle.
- */
 export const buildSettings = Object.freeze({
   NEXT_PUBLIC_WORKSPACE_FILES_ENABLED: 'true',
   CANOPY_WEB_IMAGE_BUCKETS: '',
 });
 
-/**
- * Build settings only the public build sets. The private image never sets
- * them, so hosted output is unchanged; the export's tests keep these names out
- * of the private Dockerfile. Marketing artwork skips the image optimizer so a
- * self-hosted server never fetches the marketing bucket (CAN-7965).
- */
 export const publicBuildSettings = Object.freeze({
   NEXT_PUBLIC_CANOPY_MARKETING_IMAGES_UNOPTIMIZED: 'true',
 });
 
-/**
- * The esbuild bundles the public build produces, with the arguments of the
- * matching apps/web/package.json script after shell quoting. The export's
- * tests compare this table with the private scripts.
- */
 export const bundles = Object.freeze([
   {
     script: 'build:worker',
@@ -155,7 +131,6 @@ const baseEnv = () => ({
   CHECKPOINT_DISABLE: '1',
 });
 
-/** A package binary, looked up the way `pnpm run` puts them on PATH. */
 function bin(name, cwd) {
   const suffix = process.platform === 'win32' ? '.cmd' : '';
   for (const directory of [cwd, '.']) {
@@ -181,7 +156,6 @@ function run(command, args, { cwd = '.', env = baseEnv() } = {}) {
     );
 }
 
-/** Generated inputs every other mode needs. Safe to run again. */
 function prepare() {
   run(process.execPath, ['../../scripts/web/copy-pdf-worker.mjs'], {
     cwd: web,
@@ -207,7 +181,6 @@ function build() {
   const env = {
     ...baseEnv(),
     ...buildSettings,
-    // An operator's user-asset buckets win over the empty default.
     ...(process.env.CANOPY_WEB_IMAGE_BUCKETS
       ? { CANOPY_WEB_IMAGE_BUCKETS: process.env.CANOPY_WEB_IMAGE_BUCKETS }
       : {}),
@@ -224,11 +197,6 @@ function test() {
   run(bin('jest', web), ['--ci', '--config', 'jest.config.cjs'], { cwd: web });
 }
 
-/**
- * Starts the standalone server the way the self-host image lays it out, so
- * docker/start.mjs runs the boot check first. The self-host gates run the
- * image; this host path needs a database and the same environment.
- */
 function start() {
   const standalone = join(web, '.next', 'standalone');
   const app = join(standalone, web);
@@ -252,16 +220,10 @@ function start() {
   });
 }
 
-/** Applies the database migrations; the self-host image's migrate step runs the same script. */
 function migrate() {
   run(process.execPath, [join(web, 'docker', 'migrate.mjs')]);
 }
 
-/**
- * Creates the first admin with the self-host command, building its bundle
- * when it is missing. Arguments after the mode pass through, so
- * `--password-stdin` reads this process's standard input.
- */
 function createAdmin(args) {
   const bundle = join(web, 'dist', 'selfhost-create-admin.cjs');
   if (!existsSync(bundle)) {

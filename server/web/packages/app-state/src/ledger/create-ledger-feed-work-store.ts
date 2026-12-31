@@ -62,7 +62,6 @@ export interface LedgerFeedWorkListState {
   readonly olderCount: number;
   readonly truncated: boolean;
   readonly problem: LedgerViewProblem | null;
-  /** A successful page stays visible while the next one is loading. */
   readonly settled: boolean;
 }
 
@@ -87,15 +86,12 @@ export interface LedgerFeedWorkStoreOptions {
 
 export interface LedgerFeedWorkCloseIntent {
   readonly entryId: string;
-  /** Exact for rollups; a lower bound for the one-row review descendant probe. */
   readonly openCount: number;
   readonly openCountIsLowerBound: boolean;
-  /** Which list asked, so only that list shows the choice. */
   readonly origin: 'row' | 'review';
 }
 
 export type LedgerFeedWorkActionResult =
-  /** `needsChoice`: nothing was written; the close waits on `closeIntent`. */
   | { readonly ok: true; readonly needsChoice?: true }
   | { readonly ok: false; readonly message: string };
 
@@ -120,17 +116,12 @@ export interface LedgerFeedWorkState {
   readonly reviews: LedgerFeedWorkReviewsState;
   readonly closeIntent: LedgerFeedWorkCloseIntent | null;
   readonly load: (options?: { readonly refresh?: boolean }) => Promise<void>;
-  /** Lists the older rows already loaded; reads nothing. */
   readonly showOlder: () => void;
   readonly hideOlder: () => void;
   readonly setStatusFilter: (status: LedgerWorkStatus | null) => void;
   readonly toggleSort: (column: LedgerWorkSortColumn) => void;
   readonly toggleOpen: (entryId: string) => Promise<void>;
   readonly loadReviews: () => Promise<void>;
-  /**
-   * `origin` says which list shows the close choice when one is needed;
-   * by default an id is an Operations row and a Feed row is a review.
-   */
   readonly markCompleted: (
     row: LedgerFeedRow | string,
     options?: { readonly origin?: LedgerFeedWorkCloseIntent['origin'] },
@@ -141,7 +132,6 @@ export interface LedgerFeedWorkState {
   readonly moveOutOpenTasks: (
     entryId: string,
   ) => Promise<LedgerFeedWorkMoveResult>;
-  /** Subscribes to Ledger changes; the caller owns the returned cleanup. */
   readonly connect: () => () => void;
   readonly reset: () => void;
 }
@@ -175,7 +165,6 @@ function receivedUpdateProblem(
   return problem.kind === 'error' ? problem.message : problem.reason;
 }
 
-/** Moving a task moves its whole subtree, so never update its open children. */
 function nearestOpenTasks(
   rootEntryId: string,
   entries: readonly LedgerEntrySearchItem[],
@@ -203,7 +192,6 @@ function nearestOpenTasks(
   });
 }
 
-/** The independent Operations/Needs you store for Feed variant E. */
 export function createLedgerFeedWorkStore(
   feedClient: LedgerFeedClient,
   client: LedgerClient,
@@ -224,7 +212,6 @@ export function createLedgerFeedWorkStore(
       loadOptions: { readonly refresh?: boolean } = {},
     ): Promise<void> => {
       const generation = ++workGeneration;
-      // A settled list refreshes in place: it never reads as loading again.
       if (!get().work.settled) {
         set((state) => ({
           work: { ...state.work, status: 'loading', problem: null },
@@ -233,8 +220,6 @@ export function createLedgerFeedWorkStore(
 
       let result: LedgerViewResult<LedgerFeedWorkPage>;
       try {
-        // Older rows always load, marked `older`, so counts include them;
-        // the list shows them once the person asks.
         result = await feedClient.listFeedWork({
           includeOlder: true,
           ...(options.scope === undefined ? {} : { scope: options.scope }),
@@ -307,7 +292,6 @@ export function createLedgerFeedWorkStore(
 
       const generation = (treeGenerations.get(entryId) ?? 0) + 1;
       treeGenerations.set(entryId, generation);
-      // A loaded tree stays on screen while it reads again.
       if (existingTree?.status !== 'ready') {
         set((state) => ({
           trees: {
@@ -403,7 +387,6 @@ export function createLedgerFeedWorkStore(
 
     const loadReviews = async (): Promise<void> => {
       const generation = ++reviewGeneration;
-      // Reviews already shown stay while they read again.
       if (get().reviews.status !== 'ready') {
         set((state) => ({
           reviews: { ...state.reviews, status: 'loading', problem: null },
@@ -578,7 +561,6 @@ export function createLedgerFeedWorkStore(
           );
           if (workRow === undefined)
             return { ok: false, message: 'This entry is no longer available.' };
-          // Operations rows are top-level work.
           target = { entryId: row, scope: workRow.scope };
         } else {
           if (row.origin.kind !== 'this_device') {
@@ -591,8 +573,6 @@ export function createLedgerFeedWorkStore(
           };
           parentEntryId = row.entry.parentEntryId;
         }
-        // Rollups flag child tasks only, and their leaf counts miss an open
-        // task whose own tasks are closed, so read every open entry under it.
         const open = await readLedgerOpenDescendants(
           client,
           target.scope,
@@ -759,8 +739,6 @@ export function createLedgerFeedWorkStore(
         } catch {
           return (): void => undefined;
         }
-        // Changes went unheard while nothing was connected; open trees read
-        // again, as the host reloads the work and reviews itself.
         for (const entryId of get().openIds) {
           if (get().trees[entryId] !== undefined) void loadTree(entryId);
         }

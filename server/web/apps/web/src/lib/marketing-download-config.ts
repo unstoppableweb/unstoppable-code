@@ -24,13 +24,10 @@ export interface MarketingDownloadConfig {
   internalReleasesUrl: string;
   stream: DesktopReleaseStream;
   windowsDownloadAvailable: boolean;
-  /** Serializable server result; null when the CDN could not resolve a release. */
   initialDownloads?: DesktopDownloadResponse | null;
-  /** Only artifacts actually available in the selected public release. */
   platformDownloads?: DesktopDownloadInfo['platforms'];
 }
 
-/** Resolve the same release and Windows gate used by the homepage CTA. */
 export async function resolveMarketingDownloadConfig(
   brandDisplayName: string,
   brand?: WebBrandRuntime,

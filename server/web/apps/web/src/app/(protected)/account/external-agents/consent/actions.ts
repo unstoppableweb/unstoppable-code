@@ -117,7 +117,6 @@ async function runApproveConsent(
     return { status: 'invalid_decision' };
   }
 
-  // A blank or missing field means no label.
   const labelField = formData.get('label');
   const trimmedLabel = typeof labelField === 'string' ? labelField.trim() : '';
   const parsedLabel = externalAgentLabelSchema.safeParse(
@@ -162,8 +161,6 @@ async function runCancelConsent(
   redirect(denyAuthorizationLocation(validation.request));
 }
 
-// `redirect()` is how both actions finish; `withServerActionLog` rethrows it
-// untouched and only logs a genuine failure before it reaches Next.
 export async function approveConsent(
   previous: ConsentActionState,
   formData: FormData,

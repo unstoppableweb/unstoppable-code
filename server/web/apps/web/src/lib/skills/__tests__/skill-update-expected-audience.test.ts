@@ -1,14 +1,3 @@
-/**
- * A desktop updating its cloud copy names the audience the person consented
- * to (CAN-6176). The cloud checks it under the skill's row lock, as it
- * writes, so a public link published or a move made after the desktop's own
- * read can't widen who receives the update. A client that names no audience
- * keeps the old behaviour.
- *
- * A create names it too (CAN-7037): creation finds an identical skill the
- * owner already has by its content hash, and that row is refused rather than
- * returned or relinked when it reaches anyone the caller didn't agree to.
- */
 const SKILL_ID = '5f0e2a1c-7a3b-4c6d-9e8f-0a1b2c3d4e5f';
 const OLD_SKILL = '---\nname: notes\ndescription: Notes.\n---\nOld body.\n';
 const NEW_SKILL = '---\nname: notes\ndescription: Notes.\n---\nNew body.\n';
@@ -16,9 +5,7 @@ const NEW_SKILL = '---\nname: notes\ndescription: Notes.\n---\nNew body.\n';
 type Record = { [key: string]: unknown };
 
 const db = {
-  /** What each read of the skill returns, in order; then `current`. */
   reads: [] as Record[],
-  /** The identical skill a create finds by content hash, or none. */
   identical: null as Record | null,
   attached: 0,
   current: null as Record | null,
@@ -151,8 +138,6 @@ describe('a cloud copy update names the audience it was consented for', () => {
   });
 
   it('refuses under the row lock when a public link appeared after the update first read the copy', async () => {
-    // The unlocked read still sees the private copy; the locked one sees
-    // the public link published in between.
     db.reads = [skill()];
     db.current = skill({ publicShare: PUBLIC_LINK });
     const refused = await update({
@@ -188,7 +173,6 @@ describe('a cloud copy update names the audience it was consented for', () => {
       status: 409,
       body: { code: 'audience_changed' },
     });
-    // Named rightly, the same update goes ahead.
     await expect(
       update({ rawSkill: NEW_SKILL, expectedAudience: 'public_link' }),
     ).resolves.toBeDefined();
@@ -229,7 +213,6 @@ describe('a create names the audience it was consented for (CAN-7037)', () => {
       body: { code: 'audience_changed' },
     });
     expect(db.attached).toBe(0);
-    // A client that names no audience gets the identical skill, as before.
     await expect(
       create({ rawSkill: OLD_SKILL, shareScope: 'private' }),
     ).resolves.toMatchObject({ id: SKILL_ID });
@@ -256,8 +239,6 @@ describe('a create names the audience it was consented for (CAN-7037)', () => {
   });
 
   it('never relinks a new package onto an identical skill that gained a public link, checked under its row lock', async () => {
-    // The unlocked read finds a private copy; the locked one sees the public
-    // link published in between.
     db.identical = skill();
     db.current = skill({ publicShare: PUBLIC_LINK });
     const refused = await create({
@@ -291,9 +272,6 @@ describe('a create names the audience it was consented for (CAN-7037)', () => {
   });
 
   it('behaves exactly as before for a caller that names no audience', async () => {
-    // Every existing create caller: the identical skill comes back even with
-    // a public link, a new package relinks onto it without a row lock, and a
-    // first share creates the row, all as before CAN-7037.
     db.identical = skill({ publicShare: PUBLIC_LINK });
     await expect(
       create({ rawSkill: OLD_SKILL, shareScope: 'private' }),
@@ -324,8 +302,6 @@ describe('a create names the audience it was consented for (CAN-7037)', () => {
 describe('a cloud copy update names the package it expects to replace (CAN-7733)', () => {
   const OURS = `pp:v1:${'a'.repeat(43)}`;
   const THEIRS = `pp:v1:${'b'.repeat(43)}`;
-  // Stored at OLD_SKILL's real hash, so resending OLD_SKILL takes the
-  // package-only relink branch and NEW_SKILL the content branch.
   const stored = (overrides: Record = {}): Record =>
     skill({ contentHash: hashRawSkill(OLD_SKILL), ...overrides });
   const linkedTo = (digest: string): Record =>
@@ -339,8 +315,6 @@ describe('a cloud copy update names the package it expects to replace (CAN-7733)
   ])(
     'refuses %s SKILL.md under the row lock when another package was attached after the first read',
     async (_case, rawSkill) => {
-      // The unlocked read still sees the package the desktop read; the
-      // locked one sees the package another publish attached in between.
       db.reads = [linkedTo(OURS)];
       db.current = linkedTo(THEIRS);
       await expect(

@@ -37,11 +37,6 @@ import { SIGN_UP_CLOSED_ERROR } from './email-auth-state';
 export type SsoLoginState =
   | 'redirecting'
   | 'error'
-  /**
-   * Closed sign-up refused a new account (CAN-8123). Terminal like `'error'`:
-   * it never starts the automatic redirect, so an identity provider that
-   * signs the same account back in silently can't loop.
-   */
   | 'sign-up-closed'
   | 'signed-out'
   | 'unavailable'
@@ -51,7 +46,6 @@ export interface SsoLoginContentProps {
   callbackURL: string;
   initialState: SsoLoginState;
   signInEnabled: boolean;
-  /** The user arrived from a sign-out the server didn't confirm in time. */
   unconfirmedSignOut?: boolean;
 }
 
@@ -83,16 +77,12 @@ export function SsoLoginContent({
       stashDesktopAuthCallback(callbackURL);
     }
     const compactedCallback = compactDesktopAuthCallbackForSignIn(callbackURL);
-    // Closed sign-up admits a new SSO account only with an invite (CAN-7959).
     const inviteCode = inviteCodeFromCallback(callbackURL);
 
     void authClient.signIn
       .social({
         provider: SSO_SERVER_PROVIDER_ID,
         ...(inviteCode !== undefined ? { additionalData: { inviteCode } } : {}),
-        // Absolute on the page's own origin, as on the main sign-in page: on
-        // API gateway ingress a relative callback would resolve against the
-        // API host and name no brand.
         callbackURL: absoluteFrontendAuthCallback(
           buildAuthCompleteUrl(compactedCallback),
           window.location.origin,
@@ -139,8 +129,6 @@ export function SsoLoginContent({
     case 'sign-up-closed':
       message = SIGN_UP_CLOSED_ERROR;
       role = 'alert';
-      // For someone who picked the wrong identity-provider account. The
-      // invite code, if any, rides along from the callback URL.
       action = (
         <Button variant="primary" onClick={startSignIn}>
           Log in
@@ -180,9 +168,6 @@ export function SsoLoginContent({
   }
 
   if (marketing) {
-    // The marketing login screen (Daniil, 2026-12-02): no heading on this
-    // route, only the line, larger, and its one action, in the login
-    // screen's column.
     return (
       <AuthFocusStage>
         <AuthFocusBody centered>
@@ -208,7 +193,7 @@ export function SsoLoginContent({
         <div className="flex flex-col items-center gap-6 text-center">
           <div className="flex items-center gap-2.5">
             <BrandLogo size={36} className="fg-accent" />
-            <span className="font-mono text-xl font-semibold fg-accent">
+            <span className="font-mono text-xl font-medium fg-accent">
               {brand.web.title || brand.displayName}
             </span>
           </div>

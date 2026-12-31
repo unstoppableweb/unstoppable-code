@@ -13,20 +13,10 @@ export interface CloudCreditReplenishment {
   readonly at: string;
 }
 
-/** Safe subset of billing state needed by the cloud composer recovery notice. */
 export interface CloudCreditRecovery {
   readonly funded: boolean;
   readonly canPurchase: boolean;
-  /**
-   * Always null: no allotment or daily refill replenishes a wallet any more.
-   * Kept, typed as before, because shipped web bundles read the field.
-   */
   readonly replenishment: CloudCreditReplenishment | null;
-  /**
-   * The own-key compute allowance and which own sources are usable now.
-   * Optional and additive: a reader that predates it, or a body without it,
-   * reads the allowance as not available.
-   */
   readonly ownKeyCompute?: OwnKeyComputeStatus;
 }
 
@@ -36,7 +26,6 @@ export function projectCloudCreditRecovery(
   ownKeyCompute?: OwnKeyComputeStatus,
 ): CloudCreditRecovery {
   const funded = summary.balanceCredits > 0 || summary.orgPool != null;
-  // compat: shipped web bundles read `replenishment` and already handle null.
   return {
     funded,
     canPurchase,
@@ -45,11 +34,6 @@ export function projectCloudCreditRecovery(
   };
 }
 
-/**
- * The own-key allowance for a recovery read, or undefined for a guest or when
- * it can't be read: a body without it reads as not available, so a failure
- * here never fails the recovery read.
- */
 export async function readRecoveryOwnKeyCompute(
   user: { readonly id: number; readonly isAnonymous: boolean },
   ownerOrganization: FundingOrganization | null,

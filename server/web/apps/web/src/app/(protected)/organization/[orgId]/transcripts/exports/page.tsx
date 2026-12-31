@@ -9,10 +9,6 @@ interface TranscriptsExportsPageProps {
   params: Promise<{ orgId: string }>;
 }
 
-/**
- * `/organization/[orgId]/transcripts/exports`: the Exports view. Owners only; anyone
- * else gets not found. The rows load through the settings operations.
- */
 export default async function TranscriptsExportsPage({
   params,
 }: TranscriptsExportsPageProps): Promise<JSX.Element> {

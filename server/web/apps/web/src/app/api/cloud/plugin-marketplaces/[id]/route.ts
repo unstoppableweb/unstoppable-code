@@ -21,14 +21,8 @@ export const DELETE = cloudRoute(
     if (context instanceof Response) return context;
     const { id } = await routeContext.params;
     if (!isUuid(id)) return jsonError(404, 'Plugin marketplace not found');
-    // staged=1 restricts deletion to rows whose sync was never confirmed
-    // (pinnedRevision still null). Dialog cleanup uses it so a cleanup racing
-    // a successful confirmation can never delete the promoted marketplace.
     const params = new URL(request.url).searchParams;
     const stagedOnly = params.get('staged') === '1';
-    // Optional ownership token: the syncGeneration the deleting flow last
-    // observed. Another flow's later sync claims a newer generation, so its
-    // row cannot be lost to this cleanup.
     const generationParam = params.get('generation');
     const expectedSyncGeneration =
       generationParam !== null && /^\d{1,9}$/.test(generationParam)

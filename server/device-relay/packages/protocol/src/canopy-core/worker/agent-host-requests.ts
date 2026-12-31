@@ -1,4 +1,29 @@
+import { mainHostedRequests, mainHostedAnswers } from './chat-turn-main-hosted';
+import { CORE_CHAT_PINNED_RESUME_REFUSALS } from '../core/chat/pinned-resume';
+import {
+  WorkerAgentTurnMcpLeaseSchema,
+  WorkerAgentTurnMcpServersReleaseRequestSchema,
+  WorkerAgentTurnMcpServersSchema,
+} from './agent-turn-mcp-servers';
+import {
+  WorkerAgentCopilotSignInAnswerSchema,
+  WorkerAgentCopilotSignInRequestSchema,
+} from './agent-copilot-sign-in';
+import {
+  WorkerAgentOpenCodeSignInRequestSchema,
+  WorkerAgentOpenCodeSignInVariablesSchema,
+} from './agent-opencode-sign-in';
+import {
+  WorkerAgentTurnShellVariablesRequestSchema,
+  WorkerAgentTurnShellVariablesSchema,
+} from './agent-turn-shell-variables';
+import { VoiceBridgeIdentitySchema } from '../core/voice/conversation';
 import { z } from 'zod';
+import { AGENT_SECRET_NAME_PATTERN } from '../../agent-secrets/names';
+import { BotTurnOriginsSchema } from '../core/bots/approvals';
+import { BOT_TURN_AGENTS } from '../core/bots/turn-context';
+import { servedRevisionGated } from '../served-revision-gate';
+import { SKIPPED_PICKS_MAX, SkippedPickSchema } from '../../skipped-picks';
 import { THINKING_LEVELS } from '../../thinking';
 import { boundedRecord } from '../bounded-record';
 import {
@@ -18,6 +43,8 @@ import {
   CanopyQueryRetryDirectiveSchema,
   canopyJsonValueSchemaWithin,
 } from '../errors';
+import { AnnotationFileRefSchema } from '../core/annotation/schemas';
+import { INTERFACE_TOOL_INPUT_MAX_BYTES } from '../core/client/tools';
 import { utf8ByteLength } from '../core/ledger/text';
 import { CoreApprovalPendingPresentationSchema } from '../core/approval/pending-operations';
 import {
@@ -34,66 +61,44 @@ import {
   WorkerAgentHelperUsageSchema,
   type WorkerAgentHelperKind,
 } from './agent-helpers';
-import { WORKER_AGENT_APPROVAL_MODES } from './agent-turns';
+import { WORKER_AGENT_PROVIDER_IDS } from './agent-providers';
+import {
+  WORKER_AGENT_APPROVAL_MODES,
+  WORKER_AGENT_HARNESSES,
+  WorkerAgentTurnLaunchSchema,
+} from './agent-turns';
+import {
+  WorkerVisualPageParamsSchema,
+  WorkerVisualPageResultSchema,
+} from './visual';
 
-/*
- * `worker.agent.hostRequests` and `worker.agent.hostRequest.respond`
- * (CAN-9909): the agent worker raises a request its owner settles, in the
- * shape of `worker.pipeline.hostRequests` (CAN-5771). The owner is Electron
- * main, which keeps the lookups and OS capabilities that stay in the desktop
- * shell (signed-in account, credentials, billing state, app packaging flag,
- * and power-save wake lock). Admitted kinds:
- * - `helper.policy.check`: whether the stored organization model policy
- *   blocks a helper's model;
- * - `helper.route.resolve`: the route a helper runs on. The answer carries
- *   the SDK model, harness, Codex provider block and Ollama or E2E-mock env,
- *   never an encryption key. Proxy routes require a single-use ticket
- *   and a validated loopback configuration.
- * - `helper.route.waitForQuota` waits for the account bound to a live lease.
- * - `helper.route.release`: release the gateway routes a resolved route
- *   holds;
- * - `owner.app.isPackaged`: whether the owning desktop app is a packaged build;
- * - `owner.wakeLock.acquire` / `owner.wakeLock.release`: acquire or release a
- *   scoped system sleep blocker held on the owning desktop app;
- * - `owner.model.routing` / `owner.model.invocation`: flag-only model routing
- *   and harness invocation probes for a running agent turn. The owner
- *   unregisters any ephemeral proxy session before responding and returns
- *   non-secret route flags only—never keys, tokens, headers, URLs,
- *   environment values, or account-proxy connection ids. (Leased proxy routes
- *   for real daemon turns arrive with provider spawn.)
- * - `claudeWorker.approval.open` / `claudeWorker.approval.check` /
- *   `claudeWorker.approval.close` (CAN-9909 B2): a Claude worker the daemon
- *   runs asks the owner's shared approval service about each tool call. The
- *   owner keeps one unattended approval session per open worker session
- *   (no window, so a check that would prompt is denied) and answers allow or
- *   deny. Fail closed: an unknown or closed session, an owner that did not
- *   opt in, no answer, or a timeout is a denial. The daemon's Claude worker
- *   runner raises them; once a session's owner is gone, the daemon denies
- *   its calls itself (CAN-10779).
- * - `owner.turnCredential.attest` / `owner.turnCredential.release`
- *   (CAN-6995 native_auth option A): the daemon asks the owner to vouch for
- *   one chat turn launch attempt's credential, bound to its attempt,
- *   admission generation, chat scope, provider and route. The owner stays
- *   the credential custodian: the answer carries a single-use attestation
- *   id and, for a route only the owner can reach, a turn-scoped loopback
- *   lease in the helper broker shape (never a key or token). The daemon
- *   releases it when the streaming turn ends; the owner drops every
- *   attestation and lease when the daemon's subscription ends.
- * - `owner.model.default` (CAN-6995 G2-b): the model a chat turn that names
- *   none runs on. The owner resolves its lane-aware default for the chat's
- *   workspace and provider, as its own model-less send does (AI Credits,
- *   gateway and account routing stay with the owner), and answers the model
- *   and the provider it runs on, or none. The daemon never falls back to a
- *   static default: no answer launches nothing.
- * Only the owner holds `worker.agent.host`; interface callers never reach
- * these operations.
- */
+export const WORKER_AGENT_HOST_REQUEST_BOT_AGENTS_REVISION = 30 as const;
+export const WORKER_AGENT_HOST_REQUEST_COPILOT_TURNS_REVISION = 52 as const;
+export const WORKER_AGENT_HOST_REQUEST_COWORK_COPILOT_REVISION = 54 as const;
+export const WORKER_AGENT_HOST_REQUEST_CLAUDE_FOLDER_REVISION = 57 as const;
+export const WORKER_AGENT_HOST_REQUEST_CLOUD_PAYERS_REVISION = 58 as const;
+export const WORKER_AGENT_HOST_REQUEST_SETTINGS_VARIABLES_REVISION =
+  59 as const;
+export const WORKER_AGENT_HOST_REQUEST_COWORK_CLAUDE_FOLDER_REVISION =
+  60 as const;
+export const WORKER_AGENT_HOST_REQUEST_COPILOT_SIGN_IN_REVISION = 61 as const;
+export const WORKER_AGENT_HOST_REQUEST_CODEX_OWN_KEY_REVISION = 62 as const;
+export const WORKER_AGENT_HOST_REQUEST_SKIPPED_PICKS_REVISION = 63 as const;
+export const WORKER_AGENT_HOST_REQUEST_UNRECORDED_STARTERS_REVISION =
+  64 as const;
 
 export const WORKER_AGENT_HOST_REQUEST_KINDS = [
   'helper.policy.check',
   'helper.route.resolve',
   'helper.route.release',
   'helper.route.waitForQuota',
+  'owner.claudeMod.surfacePush',
+  'chatTurn.mainHosted.history',
+  'chatTurn.mainHosted.capabilities',
+  'chatTurn.mainHosted.steer',
+  'chatTurn.mainHosted.stop',
+  'chatTurn.mainHosted.offer',
+  'owner.voice.pairing',
   'owner.app.isPackaged',
   'owner.wakeLock.acquire',
   'owner.wakeLock.release',
@@ -111,6 +116,22 @@ export const WORKER_AGENT_HOST_REQUEST_KINDS = [
   'claudeTerminal.prompt.facts',
   'claudeTerminal.botMode.check',
   'claudeTerminal.hook.observed',
+  'owner.promptSuggestion.offer',
+  'owner.interface.fileCommentsChanged',
+  'owner.interface.planCommentsChanged',
+  'owner.interface.showFiles',
+  'owner.turn.capabilities',
+  'owner.appTool.run',
+  'owner.turn.mcpServers.release',
+  'owner.agentSecrets',
+  'owner.botTool.run',
+  'owner.turn.modelGateway',
+  'owner.visual.render',
+  'owner.delegate.agentItems',
+  'owner.turn.shellVariables',
+  'owner.openCode.signIn',
+  'owner.copilot.signIn',
+  'owner.cursor.feedback',
 ] as const;
 export type WorkerAgentHostRequestKind =
   (typeof WORKER_AGENT_HOST_REQUEST_KINDS)[number];
@@ -119,7 +140,10 @@ export const WORKER_AGENT_HOST_REQUEST_ERROR_CODES = [
   'worker.agent.hostRequestNotFound',
 ] as const;
 
-/** At most this many host requests wait for the owner at once. */
+export const MAIN_HOSTED_OFFER_ANSWER_MS = 28_000;
+
+export const WORKER_AGENT_PROMPT_SUGGESTION_TEXT_MAX = 8_192;
+
 export const WORKER_AGENT_HOST_REQUESTS_PENDING_MAX = 256;
 
 const id = z.string().min(1).max(512);
@@ -137,14 +161,8 @@ export const WorkerAgentHostWorkOwnerSchema = z.discriminatedUnion('kind', [
   }),
 ]);
 
-/**
- * The owner a helper is bound to. Absent keeps the owner the host resolves
- * from the workspace; `null` is an explicit override to none.
- */
 const boundOwner = WorkerAgentHostWorkOwnerSchema.nullable().optional();
 
-// A one-use reference to an invocation already selected by the desktop owner.
-// It confers no authority to choose a proxy endpoint or a provider config.
 export function isLeasedHelperKind(
   kind: string,
 ): kind is
@@ -161,7 +179,6 @@ export function isLeasedHelperKind(
 }
 
 export const WorkerAgentHelperRoutingSchema = z.strictObject({
-  /** One-use reference, never a provider credential or caller-selected URL. */
   proxyTicket: z.uuid().optional(),
   onDeviceOnly: flag,
   preserveModelSelection: flag.optional(),
@@ -176,12 +193,40 @@ export const WorkerAgentHelperPolicyCheckRequestSchema = z.strictObject({
   workOwner: boundOwner,
 });
 
+export const WorkerAgentVoiceRouteSchema = z.strictObject({
+  chat: z.strictObject({
+    projectId: id,
+    worktreeId: id,
+    chatId: id,
+    executionContext: WorkerAgentTurnLaunchSchema.shape.executionContext
+      .unwrap()
+      .optional(),
+  }),
+  thinkingLevel: z.enum(THINKING_LEVELS),
+  chatCredits: z
+    .strictObject({
+      activatedAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+      untilReset: z.literal(true).optional(),
+    })
+    .optional(),
+  chatSubscription: z.literal(true).optional(),
+  chatProvider: z.enum(['claude', 'codex']).optional(),
+});
+export type WorkerAgentVoiceRoute = z.output<
+  typeof WorkerAgentVoiceRouteSchema
+>;
+export type WorkerAgentVoiceChatBilling = Pick<
+  WorkerAgentVoiceRoute,
+  'chatCredits' | 'chatSubscription' | 'chatProvider'
+>;
+
 export const WorkerAgentHelperRouteResolveRequestSchema = z.strictObject({
   kind: z.literal('helper.route.resolve'),
   model,
   workspaceId: optId,
   workOwner: boundOwner,
   routing: WorkerAgentHelperRoutingSchema,
+  voice: WorkerAgentVoiceRouteSchema.optional(),
 });
 
 export const WorkerAgentHelperRouteReleaseRequestSchema = z.strictObject({
@@ -192,6 +237,13 @@ export const WorkerAgentHelperRouteReleaseRequestSchema = z.strictObject({
 const ownerModelHarness = z.enum(['claude', 'codex']);
 export type WorkerAgentOwnerModelHarness = z.output<typeof ownerModelHarness>;
 
+const ownerModelStoredProvider = z.enum([...WORKER_AGENT_HARNESSES, 'ollama']);
+export type WorkerAgentOwnerModelStoredProvider = z.output<
+  typeof ownerModelStoredProvider
+>;
+
+const ownerModelDefaultHarness = z.enum(WORKER_AGENT_HARNESSES);
+
 const ownerModelReqBase = {
   turnRunId: id,
   model: model.optional(),
@@ -201,23 +253,9 @@ const ownerModelReqBase = {
   workOwner: boundOwner,
 };
 
-/*
- * Claude worker tool approvals (CAN-9909 B2). The worker session id is the
- * daemon's own id for one worker launch; the owner answers checks only for
- * a session it opened and has not closed.
- */
-
-/** At most this many Claude worker approval sessions are open on an owner. */
 export const WORKER_AGENT_CLAUDE_WORKER_APPROVAL_SESSIONS_MAX = 64;
-/** The largest tool input, as JSON, an approval check carries. */
 export const WORKER_AGENT_CLAUDE_WORKER_TOOL_INPUT_MAX = 1_048_576;
 
-/**
- * The fixed session rules a worker launch may ask for, the same ones the
- * desktop worker service seeds: native tool discovery, the structured
- * result tool, the Ledger tools and the pipeline agent action tools. A
- * daemon never names a rule target of its own.
- */
 export const WORKER_AGENT_CLAUDE_WORKER_APPROVAL_ALLOWANCES = [
   'toolSearch',
   'reportStructuredResult',
@@ -232,16 +270,10 @@ const workerSessionId = z.string().min(1).max(128);
 export const WorkerAgentClaudeWorkerApprovalOpenRequestSchema = z.strictObject({
   kind: z.literal('claudeWorker.approval.open'),
   workerSessionId,
-  /**
-   * The workspace and worktree whose approval rules apply. No chat id: a
-   * worker's session never stands in for a chat's own approval session.
-   */
   workspaceId: optId,
   worktreeId: optId,
-  /** The worker's working directory, which tool paths are checked against. */
   cwd: z.string().min(1).max(4_096),
   mode: z.enum(WORKER_AGENT_APPROVAL_MODES),
-  /** The launch runs in plan mode: read-only tools only. */
   planMode: flag,
   allowances: z
     .array(z.enum(WORKER_AGENT_CLAUDE_WORKER_APPROVAL_ALLOWANCES))
@@ -252,7 +284,6 @@ export const WorkerAgentClaudeWorkerApprovalCheckRequestSchema = z.strictObject(
   {
     kind: z.literal('claudeWorker.approval.check'),
     workerSessionId,
-    /** Claude's `tool_name`, `tool_input` and `tool_use_id`, as the hook got them. */
     toolName: z.string().min(1).max(256),
     toolInput: canopyJsonValueSchemaWithin(
       WORKER_AGENT_CLAUDE_WORKER_TOOL_INPUT_MAX,
@@ -261,14 +292,6 @@ export const WorkerAgentClaudeWorkerApprovalCheckRequestSchema = z.strictObject(
   },
 );
 
-/*
- * Turn credential attestations (CAN-6995 native_auth option A). The binding
- * is what the daemon read for the attempt; the owner refuses one that does
- * not match its own view, and echoes it on the attestation, which the
- * daemon accepts once and only on an exact match.
- */
-
-/** The billing routes a chat turn runs on, as the daemon and owner read them. */
 export const WORKER_AGENT_TURN_CREDENTIAL_ROUTES = [
   'native',
   'apiKey',
@@ -279,8 +302,23 @@ export const WORKER_AGENT_TURN_CREDENTIAL_ROUTES = [
 export type WorkerAgentTurnCredentialRoute =
   (typeof WORKER_AGENT_TURN_CREDENTIAL_ROUTES)[number];
 
-/** At most this many turn credential attestations are live on an owner. */
 export const WORKER_AGENT_TURN_CREDENTIALS_MAX = 64;
+
+const DELEGATE_ATTEMPT_PREFIX = 'delegate:';
+
+export const delegateAttemptRef = (
+  delegationId: string,
+  runGeneration: number,
+): string => `${DELEGATE_ATTEMPT_PREFIX}${delegationId}:${runGeneration}`;
+
+export const isDelegateAttemptRef = (attemptRef: string): boolean =>
+  attemptRef.startsWith(DELEGATE_ATTEMPT_PREFIX);
+
+export const WORKER_AGENT_TURN_CREDENTIAL_PROVIDERS = [
+  'claude',
+  'codex',
+  'opencode',
+] as const;
 
 export const WorkerAgentTurnCredentialBindingSchema = z.strictObject({
   attemptRef: id,
@@ -290,55 +328,63 @@ export const WorkerAgentTurnCredentialBindingSchema = z.strictObject({
     worktreeId: id,
     chatId: id,
   }),
-  provider: ownerModelHarness,
+  provider: servedRevisionGated(
+    z.enum(WORKER_AGENT_TURN_CREDENTIAL_PROVIDERS),
+    {
+      opencode: {
+        revision: WORKER_AGENT_HOST_REQUEST_BOT_AGENTS_REVISION,
+        golden:
+          'apps/core-daemon/src/__tests__/turn-capabilities-suite.ts :: CAN-9905: asks an app that knows only Claude and Codex Bots to vouch for no OpenCode turn',
+      },
+    },
+  ),
   route: z.enum(WORKER_AGENT_TURN_CREDENTIAL_ROUTES),
 });
 export type WorkerAgentTurnCredentialBinding = z.output<
   typeof WorkerAgentTurnCredentialBindingSchema
 >;
 
+export const WorkerAgentTurnChatRoutingSchema = z.strictObject({
+  active: z.boolean(),
+  scope: z.enum(['session', 'persistent']),
+  activatedAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  resetsAt: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+  modelId: model.optional(),
+});
+export type WorkerAgentTurnChatRouting = z.output<
+  typeof WorkerAgentTurnChatRoutingSchema
+>;
+
 export const WorkerAgentTurnCredentialAttestRequestSchema = z.strictObject({
   kind: z.literal('owner.turnCredential.attest'),
   binding: WorkerAgentTurnCredentialBindingSchema,
-  /** The model the turn asked for; a routing input, not part of the binding. */
   model: model.optional(),
+  chatRouting: WorkerAgentTurnChatRoutingSchema.optional(),
+  subscriptionBillingOverride: z.literal(true).optional(),
+  requiredAccountProxyConnectionId: id.optional(),
+  executionContext: WorkerAgentTurnLaunchSchema.shape.executionContext
+    .unwrap()
+    .optional(),
 });
 
-/**
- * The model default a chat turn that names no model runs on (CAN-6995 G2-b).
- * The owner reads the chat's lane (chat or worktree) from the workspace,
- * as its own send does.
- */
-export const WorkerAgentModelDefaultRequestSchema = z.strictObject({
-  kind: z.literal('owner.model.default'),
-  workspaceId: id,
-  provider: ownerModelHarness,
-});
+export const WorkerAgentModelDefaultRequestSchema = z
+  .strictObject({
+    kind: z.literal('owner.model.default'),
+    workspaceId: id,
+    provider: ownerModelStoredProvider.optional(),
+    anyProvider: z.literal(true).optional(),
+  })
+  .refine(
+    (request) =>
+      request.anyProvider === true ||
+      request.provider === 'claude' ||
+      request.provider === 'codex',
+    {
+      message:
+        'A model default request names Claude or Codex unless it is for any provider.',
+    },
+  );
 
-/*
- * CAN-9905: a daemon-owned Claude terminal session's requests to the desktop
- * owner (revision 6, `claudeTerminalHooks`). The daemon raises them only to
- * an owner that opted in, and fails closed for any other owner.
- * - `claudeTerminal.launch.credentials`: the per-launch route token, once per
- *   launch. The owner answers only for a launch it started and has not yet
- *   answered (it vouches for that launch); the daemon holds the token in
- *   memory, puts it only into that CLI's environment, and never writes or
- *   logs it. No answer: no launch.
- * - `claudeTerminal.approval.card`: a tool call the daemon's own rules left
- *   to the person. The owner only shows the card and returns the click; it
- *   evaluates no policy. No answer: deny.
- * - `claudeTerminal.codeGraph.context` and the Ledger hint in
- *   `claudeTerminal.prompt.facts`: read-only advisory text. The daemon
- *   decides; no answer: no hint.
- * - `claudeTerminal.prompt.facts` also says whether Bot modes govern the
- *   turn (the Bot modes shell switch, which main keeps). No answer: they do.
- * - `claudeTerminal.botMode.check`: Bot modes stay main's (CAN-10155), so a
- *   governed turn's tool call asks main's Bot mode gate; its refusal text,
- *   or null to proceed. Raised only for a governed turn. No answer: deny.
- * - `claudeTerminal.hook.observed`: a hook the daemon answered, for the
- *   owner's presentation (the window's terminal state, transcript import,
- *   turn diffs, plan file sync, watchers and audit).
- */
 const claudeTerminalScope = {
   sessionKey: id,
   projectId: id,
@@ -354,11 +400,6 @@ export const WorkerAgentClaudeTerminalCredentialsRequestSchema = z.strictObject(
   },
 );
 
-/**
- * A rule target as the desktop host keeps it (`ApprovalRuleTarget`): the
- * card's Always options. Local to the desktop peer, so a file rule names its
- * host path.
- */
 export const WorkerAgentClaudeTerminalRuleTargetSchema = z.discriminatedUnion(
   'kind',
   [
@@ -386,7 +427,6 @@ export const WorkerAgentClaudeTerminalRuleTargetSchema = z.discriminatedUnion(
   ],
 );
 
-/** The person's click on a card: `ApprovalPromptDecision`'s card fields. */
 export const WorkerAgentClaudeTerminalCardDecisionSchema = z.strictObject({
   behavior: z.enum(['allow', 'deny']),
   scope: z.enum(['once', 'session', 'project', 'global']),
@@ -399,14 +439,12 @@ export const WorkerAgentClaudeTerminalApprovalCardRequestSchema =
   z.strictObject({
     kind: z.literal('claudeTerminal.approval.card'),
     sessionKey: id,
-    /** The card (its suggested target is `suggestedTarget` below). */
     presentation: CoreApprovalPendingPresentationSchema.omit({
       suggestedTarget: true,
     }),
     suggestedTarget: WorkerAgentClaudeTerminalRuleTargetSchema.optional(),
   });
 
-/** Most characters of advisory hook context the owner returns. */
 export const WORKER_AGENT_CLAUDE_TERMINAL_ADVISORY_MAX = 65_536;
 
 export const WorkerAgentClaudeTerminalCodeGraphRequestSchema = z.strictObject({
@@ -446,9 +484,618 @@ export const WorkerAgentClaudeTerminalHookObservedRequestSchema =
       CORE_TERMINAL_CLAUDE_HOOK_PAYLOAD_MAX_BYTES,
     ),
     origin: CoreTerminalClaudePromptOriginSchema.optional(),
-    /** When the daemon received the hook (epoch ms). */
     receivedAt: z.number().int().min(0),
   });
+
+export const WorkerAgentPromptSuggestionRequestSchema = z.strictObject({
+  kind: z.literal('owner.promptSuggestion.offer'),
+  projectId: id,
+  worktreeId: id,
+  chatId: id,
+  turnUserMessageId: id,
+  text: z.string().min(1).max(WORKER_AGENT_PROMPT_SUGGESTION_TEXT_MAX),
+});
+export type WorkerAgentPromptSuggestionRequest = z.output<
+  typeof WorkerAgentPromptSuggestionRequestSchema
+>;
+
+export const WorkerAgentFileCommentsChangedRequestSchema = z.strictObject({
+  kind: z.literal('owner.interface.fileCommentsChanged'),
+  projectId: id,
+  worktreeId: id,
+  file: AnnotationFileRefSchema,
+});
+export type WorkerAgentFileCommentsChangedRequest = z.output<
+  typeof WorkerAgentFileCommentsChangedRequestSchema
+>;
+
+export const WorkerAgentPlanCommentsChangedRequestSchema = z.strictObject({
+  kind: z.literal('owner.interface.planCommentsChanged'),
+  projectId: id,
+  worktreeId: id,
+  planId: id,
+});
+export type WorkerAgentPlanCommentsChangedRequest = z.output<
+  typeof WorkerAgentPlanCommentsChangedRequestSchema
+>;
+
+const lineNumber = z.number().int().positive();
+
+export const WorkerAgentShowFilesRequestSchema = z
+  .strictObject({
+    kind: z.literal('owner.interface.showFiles'),
+    projectId: id,
+    worktreeId: id,
+    chatId: id,
+    cwd: z.string().min(1).max(4_096),
+    target: z.strictObject({ projectId: id, worktreeId: id }).optional(),
+    startedBy: z.enum(['person', 'other']),
+    files: z
+      .array(
+        z.strictObject({
+          path: z.string().min(1),
+          view: z.enum(['rich', 'raw']).optional(),
+          line: lineNumber.optional(),
+          annotations: z
+            .array(
+              z.strictObject({
+                startLine: lineNumber,
+                endLine: lineNumber.optional(),
+                title: z.string().max(200).optional(),
+                comment: z.string().max(10_000).optional(),
+              }),
+            )
+            .max(50)
+            .optional(),
+        }),
+      )
+      .min(1)
+      .max(10),
+  })
+  .refine(
+    (request) =>
+      utf8ByteLength(JSON.stringify(request)) <= INTERFACE_TOOL_INPUT_MAX_BYTES,
+    { message: 'The files to show are too large.' },
+  );
+export type WorkerAgentShowFilesRequest = z.output<
+  typeof WorkerAgentShowFilesRequestSchema
+>;
+
+const fileCount = z.number().int().min(0);
+
+export const WorkerAgentShowFilesResultSchema = z.strictObject({
+  presentation: z.enum(['foreground', 'background', 'deferred']).optional(),
+  reason: z
+    .enum(['automation_turn', 'browser_handoff', 'unknown_turn'])
+    .optional(),
+  handoffId: id.optional(),
+  activated: flag.optional(),
+  opened: fileCount,
+  failed: fileCount,
+  deferred: fileCount.optional(),
+  files: z
+    .array(
+      z.strictObject({
+        path: z.string(),
+        ok: flag,
+        opened: flag.optional(),
+        activated: flag.optional(),
+        deferred: flag.optional(),
+        absolutePath: z.string().optional(),
+        tabId: z.string().optional(),
+        browserId: z.string().optional(),
+        openedIn: z.literal('browser').optional(),
+        warning: z.string().optional(),
+        error: z.string().optional(),
+      }),
+    )
+    .max(10),
+});
+export type WorkerAgentShowFilesResult = z.output<
+  typeof WorkerAgentShowFilesResultSchema
+>;
+
+export const WORKER_AGENT_TURN_CAPABILITY_ITEMS_MAX = 512;
+export const WORKER_AGENT_TURN_CAPABILITY_REASONS_MAX = 32;
+export const WORKER_AGENT_TURN_CAPABILITY_REASON_MAX = 1_024;
+export const WORKER_AGENT_TURN_CAPABILITY_DESCRIPTION_MAX = 16_384;
+export const WORKER_AGENT_TURN_CAPABILITIES_UNCHECKED =
+  "The app couldn't check this chat's skills and plugins.";
+export const WORKER_AGENT_HOST_REQUEST_UNANSWERED =
+  'The desktop could not answer this agent host request.';
+
+const capabilityPicks = canopyJsonValueSchemaWithin(262_144);
+const capabilityFolder = z.string().min(1).max(4_096);
+
+export const WorkerAgentTurnCapabilitiesRequestSchema = z.strictObject({
+  kind: z.literal('owner.turn.capabilities'),
+  projectId: id,
+  worktreeId: id,
+  chatId: id,
+  provider: z.enum(['claude', 'codex', 'opencode']),
+  selections: capabilityPicks.optional(),
+  turnedOff: capabilityPicks.optional(),
+  inheritsProjectDefaults: flag,
+  mcp: WorkerAgentTurnMcpLeaseSchema.extend({
+    cowork: z
+      .strictObject({
+        harness: servedRevisionGated(
+          z.enum(['cursor', 'copilot', 'opencode', 'antigravity']),
+          {
+            copilot: {
+              revision: WORKER_AGENT_HOST_REQUEST_COWORK_COPILOT_REVISION,
+              golden:
+                'apps/core-daemon/src/__tests__/copilot-turns-suite.ts :: asks only an app that knows Copilot Cowork chats for their MCP servers',
+            },
+          },
+        ),
+        planMode: flag,
+      })
+      .optional(),
+  }).optional(),
+  automation: z
+    .strictObject({
+      packageOverlay: capabilityPicks.optional(),
+      sharedConnectionWrites: z
+        .record(id, z.array(id).max(512))
+        .refine((writes) => Object.keys(writes).length <= 64, {
+          message: 'An automation names too many connections.',
+        })
+        .optional(),
+    })
+    .optional(),
+});
+export type WorkerAgentTurnCapabilitiesRequest = z.output<
+  typeof WorkerAgentTurnCapabilitiesRequestSchema
+>;
+
+const delegateItemRef = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('skill'), sourceId: id, skillName: id }),
+  z.strictObject({
+    kind: z.literal('plugin'),
+    marketplaceId: id,
+    pluginName: id,
+  }),
+  z.strictObject({
+    kind: z.literal('mcp'),
+    serverId: id,
+    configId: id,
+    organizationId: optId,
+  }),
+]);
+export type WorkerAgentDelegateItemRef = z.output<typeof delegateItemRef>;
+
+const DELEGATE_ITEMS_MAX = 512;
+const delegateItems = <T extends z.ZodType>(item: T): z.ZodArray<T> =>
+  z.array(item).max(DELEGATE_ITEMS_MAX);
+
+export const WorkerAgentDelegateItemSchema = z.strictObject({
+  ref: delegateItemRef,
+  name: id,
+  inChat: flag,
+  servers: delegateItems(
+    z.strictObject({
+      name: id,
+      digests: z
+        .array(z.string().regex(/^[0-9a-f]{8,64}$/))
+        .min(1)
+        .max(8),
+    }),
+  ),
+});
+export type WorkerAgentDelegateItem = z.output<
+  typeof WorkerAgentDelegateItemSchema
+>;
+
+export const WorkerAgentDelegateItemsRequestSchema = z.strictObject({
+  kind: z.literal('owner.delegate.agentItems'),
+  projectId: id,
+  worktreeId: id,
+  chatId: id,
+  provider: z.enum(['claude', 'codex']),
+  agent: capabilityPicks,
+  selections: capabilityPicks.optional(),
+  turnedOff: capabilityPicks.optional(),
+  inheritsProjectDefaults: flag,
+  load: z
+    .strictObject({
+      refs: delegateItems(delegateItemRef),
+      mcp: WorkerAgentTurnMcpLeaseSchema,
+    })
+    .optional(),
+});
+export type WorkerAgentDelegateItemsRequest = z.output<
+  typeof WorkerAgentDelegateItemsRequestSchema
+>;
+
+export const WorkerAgentTurnModelGatewayRequestSchema = z.strictObject({
+  kind: z.literal('owner.turn.modelGateway'),
+  projectId: id,
+  worktreeId: id,
+  chatId: id,
+  provider: z.enum(WORKER_AGENT_PROVIDER_IDS),
+  model,
+});
+export type WorkerAgentTurnModelGatewayRequest = z.output<
+  typeof WorkerAgentTurnModelGatewayRequestSchema
+>;
+
+export const WorkerAgentTurnCapabilitiesSchema = z.strictObject({
+  skills: z
+    .array(
+      z.strictObject({
+        name: id,
+        description: z
+          .string()
+          .max(WORKER_AGENT_TURN_CAPABILITY_DESCRIPTION_MAX),
+        sourceDir: capabilityFolder,
+        plugin: z
+          .strictObject({ marketplaceId: id, pluginName: id })
+          .optional(),
+      }),
+    )
+    .max(WORKER_AGENT_TURN_CAPABILITY_ITEMS_MAX),
+  plugins: z
+    .array(
+      z.strictObject({
+        marketplaceId: id,
+        pluginName: id,
+        path: capabilityFolder,
+        provider: ownerModelHarness,
+        mode: z.enum(['native', 'compat']),
+        category: z.string().max(512),
+        removeMcpServers: z.literal(true).optional(),
+      }),
+    )
+    .max(WORKER_AGENT_TURN_CAPABILITY_ITEMS_MAX),
+  mcpServers: WorkerAgentTurnMcpServersSchema.optional(),
+  skippedMcpServers: z
+    .array(
+      z.strictObject({
+        name: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+        reason: z.enum(['path', 'absolute', 'relative', 'tool-policy']),
+      }),
+    )
+    .max(WORKER_AGENT_TURN_CAPABILITY_ITEMS_MAX)
+    .optional(),
+  skippedPicks: z.array(SkippedPickSchema).max(SKIPPED_PICKS_MAX).optional(),
+  unprepared: z
+    .array(z.string().min(1).max(WORKER_AGENT_TURN_CAPABILITY_REASON_MAX))
+    .max(WORKER_AGENT_TURN_CAPABILITY_REASONS_MAX),
+});
+export type WorkerAgentTurnCapabilities = z.output<
+  typeof WorkerAgentTurnCapabilitiesSchema
+>;
+
+const { skills, plugins, mcpServers, unprepared } =
+  WorkerAgentTurnCapabilitiesSchema.shape;
+
+export const WorkerAgentDelegateItemsSchema = z.strictObject({
+  items: delegateItems(WorkerAgentDelegateItemSchema),
+  leftOut: delegateItems(z.strictObject({ kind: id, name: id })),
+  loaded: z
+    .strictObject({
+      skills: delegateItems(
+        skills.element.extend({ ref: delegateItemRef }).strict(),
+      ),
+      plugins: delegateItems(
+        plugins.element.extend({ ref: delegateItemRef }).strict(),
+      ),
+      mcpServers,
+    })
+    .optional(),
+  unprepared,
+});
+export type WorkerAgentDelegateItems = z.output<
+  typeof WorkerAgentDelegateItemsSchema
+>;
+
+export const WORKER_AGENT_CHAT_APP_TOOLS = [
+  'dispatch_action',
+  'search_actions',
+  'start_forked_agent',
+  'start_branched_agent',
+  'show_capabilities',
+  'set_work_entry_auto_delete',
+  'set_base_branch',
+] as const;
+export const WORKER_AGENT_EDITOR_APP_TOOLS = [
+  'pipeline_list',
+  'pipeline_open',
+  'pipeline_create',
+  'pipeline_get_current',
+  'pipeline_set_yaml',
+  'pipeline_save',
+  'navigation_to_list',
+  'automation_list',
+  'automation_get',
+  'automation_create',
+  'automation_update',
+] as const;
+export type WorkerAgentEditorAppTool =
+  (typeof WORKER_AGENT_EDITOR_APP_TOOLS)[number];
+export const WORKER_AGENT_APP_TOOLS = [
+  ...WORKER_AGENT_CHAT_APP_TOOLS,
+  ...WORKER_AGENT_EDITOR_APP_TOOLS,
+] as const;
+
+export function isWorkerAgentEditorAppTool(
+  tool: string,
+): tool is WorkerAgentEditorAppTool {
+  return WORKER_AGENT_EDITOR_APP_TOOLS.some((name) => name === tool);
+}
+export type WorkerAgentAppTool = (typeof WORKER_AGENT_APP_TOOLS)[number];
+
+export const WORKER_AGENT_APP_TOOL_INPUT_MAX = 1_048_576;
+export const WORKER_AGENT_APP_TOOL_RESULT_MAX_BYTES = 6 * 1_048_576;
+
+export const WorkerAgentAppToolRunRequestSchema = z.strictObject({
+  kind: z.literal('owner.appTool.run'),
+  projectId: id,
+  worktreeId: id,
+  chatId: id,
+  messageId: id,
+  toolUseId: id,
+  cwd: z.string().min(1).max(4_096),
+  repoId: optId,
+  approvalMode: z.enum(WORKER_AGENT_APPROVAL_MODES),
+  startedBy: z.enum(['person', 'other']),
+  botModeOrigins: z.tuple([]).optional(),
+  origins: BotTurnOriginsSchema.optional(),
+  starterUnrecorded: z.literal(true).optional(),
+  republishAutomationId: optId,
+  tool: z.enum(WORKER_AGENT_APP_TOOLS),
+  input: canopyJsonValueSchemaWithin(WORKER_AGENT_APP_TOOL_INPUT_MAX),
+});
+export type WorkerAgentAppToolRunRequest = z.output<
+  typeof WorkerAgentAppToolRunRequestSchema
+>;
+
+export const WorkerAgentAppToolResultSchema = z
+  .strictObject({
+    text: z.string(),
+    isError: flag.optional(),
+    imageDataUrl: z
+      .string()
+      .regex(/^data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+$/)
+      .optional(),
+  })
+  .refine(
+    ({ text, imageDataUrl }) =>
+      utf8ByteLength(JSON.stringify(text)) + (imageDataUrl?.length ?? 0) <=
+      WORKER_AGENT_APP_TOOL_RESULT_MAX_BYTES,
+    { message: "The tool's result is too large." },
+  );
+export type WorkerAgentAppToolResult = z.output<
+  typeof WorkerAgentAppToolResultSchema
+>;
+
+export const WorkerAgentSecretsInputSchema = canopyJsonValueSchemaWithin(
+  256 * 1024,
+);
+const agentSecretPath = z.string().min(1).max(32_768);
+const agentSecretUse = z.strictObject({
+  tool: z.enum(['RunWithSecrets', 'WriteSecretsFile']),
+  command: z.string().max(65_536).optional(),
+  cwd: agentSecretPath.optional(),
+  path: agentSecretPath.optional(),
+  secretNames: z.array(z.string().regex(AGENT_SECRET_NAME_PATTERN)).max(64),
+});
+export type WorkerAgentSecretUse = z.output<typeof agentSecretUse>;
+
+const agentSecretProvider = servedRevisionGated(
+  z.enum(['claude', 'codex', 'cursor', 'opencode', 'copilot']),
+  {
+    copilot: {
+      revision: WORKER_AGENT_HOST_REQUEST_COPILOT_TURNS_REVISION,
+      golden:
+        'apps/core-daemon/src/__tests__/copilot-turns-suite.ts :: asks an app that knows no Copilot turns for no secrets and no Bot tool',
+    },
+  },
+);
+
+export const WorkerAgentSecretsRequestSchema = z.strictObject({
+  kind: z.literal('owner.agentSecrets'),
+  projectId: id,
+  worktreeId: id,
+  chatId: id,
+  call: z.discriminatedUnion('op', [
+    z.strictObject({
+      op: z.literal('ask'),
+      provider: agentSecretProvider.optional(),
+      approvalMode: z.enum(WORKER_AGENT_APPROVAL_MODES),
+      toolUseId: optId,
+      input: WorkerAgentSecretsInputSchema,
+    }),
+    z.strictObject({
+      op: z.literal('use'),
+      provider: agentSecretProvider.optional(),
+      tool: agentSecretUse.shape.tool,
+      root: agentSecretPath,
+      toolUseId: optId,
+      input: WorkerAgentSecretsInputSchema,
+      approved: z
+        .strictObject({ use: agentSecretUse, byPerson: flag })
+        .optional(),
+    }),
+    z.strictObject({ op: z.literal('ambient.codex'), launchId: z.uuid() }),
+    z.strictObject({
+      op: z.literal('ambient.open'),
+      inheritedEnvFile: agentSecretPath.optional(),
+    }),
+    z.strictObject({
+      op: z.literal('ambient.mode'),
+      launchId: z.uuid(),
+      fullAccess: flag,
+    }),
+    z.strictObject({ op: z.literal('ambient.close'), launchId: z.uuid() }),
+  ]),
+});
+export type WorkerAgentSecretsRequest = z.output<
+  typeof WorkerAgentSecretsRequestSchema
+>;
+
+const agentSecretName = z.string().regex(AGENT_SECRET_NAME_PATTERN);
+const agentSecretText = z.string().max(65_536);
+
+const WorkerAgentSecretsResultSchema = z.union([
+  z.strictObject({
+    status: z.enum(['provided', 'partial', 'declined', 'expired', 'cancelled']),
+    secrets: z
+      .array(
+        z.strictObject({
+          name: agentSecretName,
+          state: z.enum(['provided', 'skipped', 'unavailable']),
+          source: z.enum(['entered', 'saved', 'chat']).optional(),
+          scope: z.enum(['chat', 'project']).optional(),
+        }),
+      )
+      .max(10),
+    usage: agentSecretText,
+  }),
+  z.strictObject({
+    exitCode: z.number().int().nullable(),
+    signal: z.string().max(32).optional(),
+    timedOut: flag.optional(),
+    stdout: agentSecretText,
+    stderr: agentSecretText,
+    redactions: z.number().int().min(0),
+    missing: z.array(agentSecretName).max(64).optional(),
+  }),
+  z.strictObject({
+    path: agentSecretPath,
+    written: z.array(z.string().min(1).max(256)).max(64),
+    gitExcluded: flag,
+    warning: agentSecretText,
+  }),
+]);
+export type WorkerAgentSecretsResult = z.output<
+  typeof WorkerAgentSecretsResultSchema
+>;
+
+const WorkerAgentSecretsAnswerSchema = z.discriminatedUnion('outcome', [
+  z.strictObject({
+    outcome: z.literal('result'),
+    result: WorkerAgentSecretsResultSchema,
+  }),
+  z.strictObject({ outcome: z.literal('approval'), use: agentSecretUse }),
+  z.strictObject({
+    outcome: z.literal('refused'),
+    message: z.string().min(1).max(65_536),
+  }),
+  z.strictObject({ outcome: z.literal('unavailable') }),
+  z.strictObject({
+    outcome: z.literal('ambient'),
+    launchId: z.uuid(),
+    envFile: agentSecretPath,
+    valuesFile: agentSecretPath,
+  }),
+  z.strictObject({ outcome: z.literal('done') }),
+]);
+export type WorkerAgentSecretsAnswer = z.output<
+  typeof WorkerAgentSecretsAnswerSchema
+>;
+
+export const WORKER_AGENT_BOT_APP_TOOLS = [
+  'dispatch_action',
+  'search_actions',
+  'get_current_ui_state',
+  'show_capabilities',
+  'start_forked_agent',
+  'run_approved_action',
+  'run_check',
+  'search_deferred_tools',
+  'load_deferred_tools',
+  'get_github_pull_request_status',
+  'set_auto_archive',
+  'set_work_entry_auto_delete',
+  'set_project_work_entry_auto_delete',
+  'save_memory',
+  'search_memory',
+  'read_memory',
+] as const;
+export type WorkerAgentBotAppTool = (typeof WORKER_AGENT_BOT_APP_TOOLS)[number];
+
+export const WORKER_AGENT_BOT_DAEMON_TOOLS = [
+  'get_script_output',
+  'show_files',
+  'get_file_comments',
+  'respond_to_file_comment',
+  'get_pipeline_debug_context',
+  'add_ledger_entry',
+  'search_ledger_entries',
+  'update_ledger_entry',
+  'record_decision',
+  'track_work',
+  'list_work',
+  'suggest',
+  'read_pipeline_yaml',
+  'search_watchers',
+  'setup_watchers',
+  'watch_github_items',
+  'schedule_wakeup',
+  'watch_command',
+] as const;
+export type WorkerAgentBotDaemonTool =
+  (typeof WORKER_AGENT_BOT_DAEMON_TOOLS)[number];
+export type WorkerAgentBotTool =
+  | WorkerAgentBotAppTool
+  | WorkerAgentBotDaemonTool;
+
+const LATER_BOT_AGENT = {
+  revision: WORKER_AGENT_HOST_REQUEST_BOT_AGENTS_REVISION,
+  golden:
+    "apps/core-daemon/src/__tests__/turn-capabilities-suite.ts :: CAN-9905: asks an app that knows only Claude and Codex Bots to run no other Bot's tool",
+};
+export const WorkerAgentBotToolRunRequestSchema = z.strictObject({
+  kind: z.literal('owner.botTool.run'),
+  projectId: id,
+  worktreeId: id,
+  chatId: id,
+  messageId: id,
+  harness: servedRevisionGated(z.enum(BOT_TURN_AGENTS), {
+    cursor: LATER_BOT_AGENT,
+    opencode: LATER_BOT_AGENT,
+    copilot: {
+      revision: WORKER_AGENT_HOST_REQUEST_COPILOT_TURNS_REVISION,
+      golden:
+        'apps/core-daemon/src/__tests__/copilot-turns-suite.ts :: asks an app that knows no Copilot turns for no secrets and no Bot tool',
+    },
+  }),
+  smallImages: z.literal(true).optional(),
+  invocationId: z.string().min(1).max(2_048),
+  toolUseId: id,
+  approvalMode: z.enum(WORKER_AGENT_APPROVAL_MODES),
+  startedBy: z.enum(['person', 'other']),
+  ambient: flag,
+  personInputs: z.array(id).min(1).max(1_024).nullable(),
+  origins: BotTurnOriginsSchema,
+  tool: z.enum(WORKER_AGENT_BOT_APP_TOOLS),
+  input: canopyJsonValueSchemaWithin(WORKER_AGENT_APP_TOOL_INPUT_MAX),
+});
+export type WorkerAgentBotToolRunRequest = z.output<
+  typeof WorkerAgentBotToolRunRequestSchema
+>;
+
+const cursorObservation = z.strictObject({
+  epoch: z.string().uuid(),
+  generation: z.number().int().nonnegative(),
+  sequence: z.number().int().positive(),
+});
+
+const cursorFeedback = z.discriminatedUnion('action', [
+  z.strictObject({ action: z.literal('observe') }),
+  z.strictObject({
+    action: z.literal('refused'),
+    observation: cursorObservation,
+  }),
+  z.strictObject({
+    action: z.literal('config'),
+    model: z.string().min(1).max(512),
+  }),
+]);
+
+export type WorkerAgentCursorFeedback = z.output<typeof cursorFeedback>;
 
 export const WorkerAgentHostActionRequestSchema = z.discriminatedUnion('kind', [
   WorkerAgentHelperPolicyCheckRequestSchema,
@@ -457,6 +1104,18 @@ export const WorkerAgentHostActionRequestSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('helper.route.waitForQuota'),
     leaseId: z.uuid(),
+  }),
+  z.strictObject({
+    kind: z.literal('owner.claudeMod.surfacePush'),
+    projectId: id,
+    worktreeId: id,
+    chatId: id,
+    push: canopyJsonValueSchemaWithin(256 * 1024),
+  }),
+  z.strictObject({
+    kind: z.literal('owner.voice.pairing'),
+    bridge: VoiceBridgeIdentitySchema,
+    fullWindow: z.literal(true).optional(),
   }),
   z.strictObject({ kind: z.literal('owner.app.isPackaged') }),
   z.strictObject({
@@ -485,6 +1144,7 @@ export const WorkerAgentHostActionRequestSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('owner.turnCredential.release'),
     attestationId: z.uuid(),
+    keepLease: z.literal(true).optional(),
   }),
   WorkerAgentModelDefaultRequestSchema,
   WorkerAgentClaudeTerminalCredentialsRequestSchema,
@@ -493,15 +1153,36 @@ export const WorkerAgentHostActionRequestSchema = z.discriminatedUnion('kind', [
   WorkerAgentClaudeTerminalPromptFactsRequestSchema,
   WorkerAgentClaudeTerminalBotModeCheckRequestSchema,
   WorkerAgentClaudeTerminalHookObservedRequestSchema,
+  WorkerAgentPromptSuggestionRequestSchema,
+  WorkerAgentFileCommentsChangedRequestSchema,
+  WorkerAgentPlanCommentsChangedRequestSchema,
+  WorkerAgentShowFilesRequestSchema,
+  WorkerAgentTurnCapabilitiesRequestSchema,
+  WorkerAgentAppToolRunRequestSchema,
+  WorkerAgentTurnMcpServersReleaseRequestSchema,
+  WorkerAgentSecretsRequestSchema,
+  WorkerAgentBotToolRunRequestSchema,
+  WorkerAgentTurnModelGatewayRequestSchema,
+  z.strictObject({
+    kind: z.literal('owner.visual.render'),
+    page: WorkerVisualPageParamsSchema,
+  }),
+  WorkerAgentDelegateItemsRequestSchema,
+  WorkerAgentTurnShellVariablesRequestSchema,
+  WorkerAgentOpenCodeSignInRequestSchema,
+  WorkerAgentCopilotSignInRequestSchema,
+  z.strictObject({
+    kind: z.literal('owner.cursor.feedback'),
+    feedback: cursorFeedback,
+  }),
+  ...mainHostedRequests,
 ]);
 export type WorkerAgentHostActionRequest = z.output<
   typeof WorkerAgentHostActionRequestSchema
 >;
 
-/** One request the agent worker raises for its owner to settle. */
 export const WorkerAgentHostRequestSchema = z.strictObject({
   requestId: id,
-  /** When the worker withdraws the request. */
   deadlineAt: timestamp,
   request: WorkerAgentHostActionRequestSchema,
 });
@@ -509,7 +1190,6 @@ export type WorkerAgentHostRequest = z.output<
   typeof WorkerAgentHostRequestSchema
 >;
 
-/** A request the worker withdrew before the owner settled it. */
 export const WorkerAgentHostWithdrawalSchema = z.strictObject({
   withdrawn: z.literal(true),
   requestId: id,
@@ -518,7 +1198,6 @@ export type WorkerAgentHostWithdrawal = z.output<
   typeof WorkerAgentHostWithdrawalSchema
 >;
 
-/** One `worker.agent.hostRequests` item: a request, or its withdrawal. */
 export const WorkerAgentHostRequestsItemSchema = z.union([
   WorkerAgentHostRequestSchema,
   WorkerAgentHostWithdrawalSchema,
@@ -535,10 +1214,6 @@ export function isWorkerAgentHostWithdrawal(
 
 const ENV_ENTRIES_MAX = 64;
 
-/**
- * Why the owner will not hand a helper route to the agent worker: each of
- * these routes runs on the owner's loopback proxy env.
- */
 export const WORKER_AGENT_HELPER_ROUTE_UNAVAILABLE_REASONS = [
   'accountProxyRouted',
   'modelGatewayRouted',
@@ -547,10 +1222,6 @@ export const WORKER_AGENT_HELPER_ROUTE_UNAVAILABLE_REASONS = [
 export type WorkerAgentHelperRouteUnavailableReason =
   (typeof WORKER_AGENT_HELPER_ROUTE_UNAVAILABLE_REASONS)[number];
 
-/**
- * The reason a resolved helper route may not cross to the agent worker, or
- * `null` for a route that may (native subscription, Ollama, E2E mock).
- */
 export function workerAgentHelperRouteUnavailableReason(route: {
   aiCreditsRouted: boolean;
   modelGatewayRouted?: boolean;
@@ -562,7 +1233,6 @@ export function workerAgentHelperRouteUnavailableReason(route: {
   return null;
 }
 
-/** A resolved helper route; the lease holds its gateway routes. */
 export const WorkerAgentHelperRouteLeaseSchema = z.strictObject({
   leaseId: id,
   harness: z.enum(['claude', 'codex']),
@@ -570,16 +1240,16 @@ export const WorkerAgentHelperRouteLeaseSchema = z.strictObject({
   source: z.string().min(1).max(64),
   sdkModel: model.optional(),
   resolvedModel: model.optional(),
-  /** Proxy overrides require a matching ticket and the narrow shape below. */
   envOverride: boundedRecord(
     z.record(z.string().min(1).max(128), z.string().max(4_096)),
     ENV_ENTRIES_MAX,
   ).optional(),
-  /** The Codex provider block for a routed or local Codex helper. */
   codexConfig: boundedRecord(
     z.record(z.string().min(1).max(128), CanopyJsonValueSchema),
     ENV_ENTRIES_MAX,
   ).optional(),
+  thinkingLevel: z.enum(THINKING_LEVELS).optional(),
+  workOwner: WorkerAgentHostWorkOwnerSchema.optional(),
   aiCreditsRouted: flag,
   modelGatewayRouted: flag.optional(),
   accountProxyRouted: flag.optional(),
@@ -588,9 +1258,6 @@ export type WorkerAgentHelperRouteLease = z.output<
   typeof WorkerAgentHelperRouteLeaseSchema
 >;
 
-// The upstream credential stays behind the desktop broker. Validate both
-// before replying and at redemption, independently of the general route
-// schema (which also carries arbitrary local model and E2E settings).
 const brokerUrl = z
   .string()
   .regex(/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/codex-gateway\/[a-f0-9]{48}$/)
@@ -643,6 +1310,56 @@ const brokerEnv = z.strictObject({
   ANTHROPIC_SMALL_FAST_MODEL: sideModel,
   CLAUDE_CODE_SUBAGENT_MODEL: sideModel,
 });
+
+export function isLoopbackClaudeEnv(env: unknown): boolean {
+  return brokerEnv.safeParse(env).success;
+}
+
+const brokerSignInEnv = brokerEnv.extend({
+  ANTHROPIC_AUTH_TOKEN: z.literal(''),
+  CLAUDE_CODE_OAUTH_TOKEN: z.literal('canopy-loopback-broker'),
+});
+
+export function isLoopbackClaudeSignInEnv(env: unknown): boolean {
+  return brokerSignInEnv.safeParse(env).success;
+}
+
+const cloudEnv = {
+  ANTHROPIC_API_KEY: z.literal(''),
+  ANTHROPIC_AUTH_TOKEN: z.literal(''),
+  CLAUDE_CODE_OAUTH_TOKEN: z.literal(''),
+  AWS_BEARER_TOKEN_BEDROCK: z.literal(''),
+  ANTHROPIC_DEFAULT_HAIKU_MODEL: sideModel,
+  ANTHROPIC_DEFAULT_SONNET_MODEL: sideModel,
+  ANTHROPIC_DEFAULT_OPUS_MODEL: sideModel,
+  ANTHROPIC_SMALL_FAST_MODEL: sideModel,
+  CLAUDE_CODE_SUBAGENT_MODEL: sideModel,
+};
+const cloudPlace = z.string().regex(/^[a-z0-9-]{1,64}$/);
+const brokerCloudEnv = z.union([
+  z.strictObject({
+    ...cloudEnv,
+    CLAUDE_CODE_USE_BEDROCK: z.literal('1'),
+    CLAUDE_CODE_USE_VERTEX: z.literal(''),
+    CLAUDE_CODE_SKIP_BEDROCK_AUTH: z.literal('1'),
+    ANTHROPIC_BEDROCK_BASE_URL: brokerUrl,
+    AWS_REGION: cloudPlace,
+  }),
+  z.strictObject({
+    ...cloudEnv,
+    CLAUDE_CODE_USE_VERTEX: z.literal('1'),
+    CLAUDE_CODE_USE_BEDROCK: z.literal(''),
+    CLAUDE_CODE_SKIP_VERTEX_AUTH: z.literal('1'),
+    ANTHROPIC_VERTEX_BASE_URL: brokerUrl,
+    ANTHROPIC_VERTEX_PROJECT_ID: cloudPlace,
+    CLOUD_ML_REGION: cloudPlace,
+  }),
+]);
+
+export function isLoopbackClaudeCloudEnv(env: unknown): boolean {
+  return brokerCloudEnv.safeParse(env).success;
+}
+
 const providerId = z.enum([
   'canopy_account_proxy',
   'canopy_org_gateway',
@@ -664,6 +1381,35 @@ const brokerConfig = z.strictObject({
     }),
   ),
 });
+
+export const CODEX_OWN_KEY_PROVIDER = 'canopy_own_key';
+
+const codexOwnKeyConfig = z.strictObject({
+  model_provider: z.literal(CODEX_OWN_KEY_PROVIDER),
+  model_providers: z.strictObject({
+    [CODEX_OWN_KEY_PROVIDER]: z.strictObject({
+      name: z.literal('Own API key'),
+      base_url: brokerUrl,
+      wire_api: z.literal('responses'),
+      requires_openai_auth: z.boolean(),
+      request_max_retries: z.number().int().min(0).max(100).optional(),
+      stream_max_retries: z.number().int().min(0).max(100).optional(),
+      stream_idle_timeout_ms: z
+        .number()
+        .int()
+        .min(1)
+        .max(86_400_000)
+        .optional(),
+    }),
+  }),
+});
+export type CodexOwnKeyConfig = z.output<typeof codexOwnKeyConfig>;
+
+export function readCodexOwnKeyConfig(
+  config: unknown,
+): CodexOwnKeyConfig | undefined {
+  return codexOwnKeyConfig.safeParse(config).data;
+}
 
 export function isWorkerHelperProxyLease(
   route: WorkerAgentHelperRouteLease,
@@ -718,28 +1464,67 @@ export type WorkerAgentOwnerModelInvocation = z.output<
   typeof ownerModelInvocation
 >;
 
-/**
- * A turn-scoped loopback lease: the helper broker's env or Codex block (a
- * loopback URL and fixed sentinel, never an upstream credential), or the
- * E2E mock transport of a test-only profile.
- */
+const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
+
+export const WorkerAgentOpenCodeRouteLeaseSchema = z.strictObject({
+  funding: z.enum(['ai-credits', 'org-gateway']),
+  route: z.strictObject({
+    bindingKey: sha256,
+    selection: z.strictObject({ modelId: model, fundingKey: sha256 }),
+    protocol: z.enum(['anthropic-messages', 'openai-responses']),
+    baseUrl: z
+      .string()
+      .regex(
+        /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/codex-gateway\/[a-f0-9]{48}$/,
+      ),
+    model: z.strictObject({
+      id: model,
+      contextWindow: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+      outputLimit: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+      supportsVision: flag,
+    }),
+    headers: boundedRecord(
+      z.record(z.string().min(1).max(128), z.string().max(2_048)),
+      16,
+    ),
+  }),
+});
+export type WorkerAgentOpenCodeRouteLease = z.output<
+  typeof WorkerAgentOpenCodeRouteLeaseSchema
+>;
+
 export const WorkerAgentTurnCredentialLeaseSchema = z.strictObject({
   leaseId: z.uuid(),
   envOverride: WorkerAgentHelperRouteLeaseSchema.shape.envOverride,
   codexConfig: WorkerAgentHelperRouteLeaseSchema.shape.codexConfig,
+  codexProxyWindow: z
+    .strictObject({
+      model,
+      maxTokens: z
+        .number()
+        .int()
+        .positive()
+        .max(Number.MAX_SAFE_INTEGER)
+        .nullable(),
+    })
+    .optional(),
+  hiddenVariables: z.array(z.string().min(1).max(256)).max(64).optional(),
+  sdkModel: WorkerAgentHelperRouteLeaseSchema.shape.sdkModel,
+  openCode: WorkerAgentOpenCodeRouteLeaseSchema.optional(),
+  accountProxyConnectionId: id.optional(),
 });
 export type WorkerAgentTurnCredentialLease = z.output<
   typeof WorkerAgentTurnCredentialLeaseSchema
 >;
 
 export const WorkerAgentTurnCredentialAttestationSchema = z.strictObject({
-  /** Single use: the daemon accepts each id once. */
   attestationId: z.uuid(),
   binding: WorkerAgentTurnCredentialBindingSchema,
-  /** `test`: a test-only profile (E2E builds only), never a user's account. */
   profile: z.enum(['default', 'test']),
-  /** Required for every route but `native`; optional for a test profile. */
   lease: WorkerAgentTurnCredentialLeaseSchema.optional(),
+  claudeRouting: WorkerAgentTurnLaunchSchema.shape.routing,
+  claudeFolder: z.string().min(1).max(4_096).optional(),
+  promptSuggestions: z.literal(true).optional(),
 });
 export type WorkerAgentTurnCredentialAttestation = z.output<
   typeof WorkerAgentTurnCredentialAttestationSchema
@@ -755,10 +1540,28 @@ export const WorkerAgentHostResultSchema = z.discriminatedUnion('status', [
     route: WorkerAgentHelperRouteLeaseSchema,
   }),
   z.strictObject({
-    /** `helper.route.resolve` only: the route stays with the owner. */
     status: z.literal('unavailable'),
     reason: z.enum(WORKER_AGENT_HELPER_ROUTE_UNAVAILABLE_REASONS),
   }),
+  z.strictObject({
+    status: z.literal('claudeMod.pushed'),
+  }),
+  z
+    .strictObject({
+      status: z.literal('voice.pairing'),
+      paired: flag,
+      connectionUnknown: z.literal(true).optional(),
+      fullWindow: z.literal(true).optional(),
+      senderLabel: z.string().max(64).optional(),
+      reason: z.enum(['revoked', 'other_run']).optional(),
+      devicePaired: z.literal(true).optional(),
+    })
+    .refine((reply) => !reply.connectionUnknown || !reply.paired)
+    .refine(
+      (reply) =>
+        !reply.devicePaired ||
+        (reply.connectionUnknown === true && reply.reason === 'other_run'),
+    ),
   z.strictObject({ status: z.literal('released') }),
   z.strictObject({ status: z.literal('quota.ready') }),
   z.strictObject({
@@ -777,11 +1580,9 @@ export const WorkerAgentHostResultSchema = z.discriminatedUnion('status', [
   }),
   z.strictObject({ status: z.literal('claudeWorker.approval.opened') }),
   z.strictObject({
-    /** The owner's decision on one tool call; anything but allow is a deny. */
     status: z.literal('claudeWorker.approval.decision'),
     decision: z.enum(['allow', 'deny']),
     message: message.optional(),
-    /** The denial also stops the worker's turn. */
     stopTurn: z.literal(true).optional(),
   }),
   z.strictObject({ status: z.literal('claudeWorker.approval.closed') }),
@@ -792,113 +1593,216 @@ export const WorkerAgentHostResultSchema = z.discriminatedUnion('status', [
   z.strictObject({ status: z.literal('turnCredential.released') }),
   z.strictObject({
     status: z.literal('model.default'),
-    /**
-     * `null`: the owner has no dispatchable default for this lane and
-     * provider (its `NoDispatchableModelError`), so the turn does not run.
-     */
     selection: z
       .strictObject({
         model,
-        /** The provider the model runs on; a lane may substitute another. */
-        provider: ownerModelHarness,
+        provider: ownerModelDefaultHarness,
       })
       .nullable(),
   }),
+  z.strictObject({ status: z.literal('promptSuggestion.taken') }),
+  z.strictObject({ status: z.literal('interface.fileCommentsAnnounced') }),
+  z.strictObject({ status: z.literal('interface.planCommentsAnnounced') }),
+  z.strictObject({
+    status: z.literal('interface.filesShown'),
+    result: WorkerAgentShowFilesResultSchema,
+  }),
+  z.strictObject({
+    status: z.literal('turn.capabilities'),
+    capabilities: WorkerAgentTurnCapabilitiesSchema,
+  }),
+  z.strictObject({ status: z.literal('turn.mcpServers.released') }),
+  z.strictObject({
+    status: z.literal('botTool.ran'),
+    result: WorkerAgentAppToolResultSchema,
+  }),
+  z.strictObject({
+    status: z.literal('appTool.ran'),
+    result: WorkerAgentAppToolResultSchema,
+  }),
+  z.strictObject({
+    status: z.literal('agentSecrets.answered'),
+    answer: WorkerAgentSecretsAnswerSchema,
+  }),
+  z.strictObject({
+    status: z.literal('turn.modelGateway'),
+    refusal: message.nullable(),
+  }),
+  z.strictObject({
+    status: z.literal('visual.rendered'),
+    page: WorkerVisualPageResultSchema,
+  }),
+  z.strictObject({
+    status: z.literal('delegate.agentItems'),
+    answer: WorkerAgentDelegateItemsSchema,
+  }),
+  z.strictObject({
+    status: z.literal('turn.shellVariables'),
+    shellVariables: WorkerAgentTurnShellVariablesSchema,
+  }),
+  z.strictObject({
+    status: z.literal('openCode.signIn'),
+    variables: WorkerAgentOpenCodeSignInVariablesSchema,
+  }),
+  z.strictObject({
+    status: z.literal('copilot.signIn'),
+    answer: WorkerAgentCopilotSignInAnswerSchema,
+  }),
+  z.strictObject({
+    status: z.literal('cursor.feedback'),
+    observation: cursorObservation.optional(),
+    message: z.string().max(512).optional(),
+  }),
   z.strictObject({
     status: z.literal('claudeTerminal.launch.credentials'),
-    /** The per-launch route token. Never logged, persisted or echoed. */
     token: z.string().min(32).max(256),
   }),
   z.strictObject({
     status: z.literal('claudeTerminal.approval.answer'),
-    /** The person's click; null when the card ended unanswered (a deny). */
     decision: WorkerAgentClaudeTerminalCardDecisionSchema.nullable(),
   }),
   z.strictObject({
     status: z.literal('claudeTerminal.codeGraph.facts'),
-    /** Steering text for this call, or null when Code Graph has none. */
     context: z
       .string()
       .max(WORKER_AGENT_CLAUDE_TERMINAL_ADVISORY_MAX)
       .nullable(),
-    /** The turn's orientation is current, so steering is not needed. */
     orientationCurrent: flag,
   }),
   z.strictObject({
     status: z.literal('claudeTerminal.prompt.facts'),
-    /** The Ledger's assignment hint for the prompt, or null. */
     ledgerHint: z
       .string()
       .max(WORKER_AGENT_CLAUDE_TERMINAL_ADVISORY_MAX)
       .nullable(),
-    /** Bot modes check this turn's tool calls (main's Bot modes switch). */
     botModesGovern: flag,
   }),
   z.strictObject({
     status: z.literal('claudeTerminal.botMode.verdict'),
-    /** Main's Bot mode refusal text, or null to proceed. */
     refusal: z.string().min(1).max(4_096).nullable(),
   }),
   z.strictObject({ status: z.literal('claudeTerminal.hook.projected') }),
   z.strictObject({
     status: z.literal('failure'),
-    /** The owner's refusal, such as a model no billing source pays for. */
     message,
+    reason: z
+      .enum([
+        'usage_limit',
+        'credits_unavailable',
+        'credits_apply',
+        'app_token',
+        'codex_settings_unread',
+        'organization_key',
+        ...CORE_CHAT_PINNED_RESUME_REFUSALS,
+      ])
+      .optional(),
+    voiceRefused: z.literal(true).optional(),
   }),
+  ...mainHostedAnswers,
 ]);
 export type WorkerAgentHostResult = z.output<
   typeof WorkerAgentHostResultSchema
 >;
 
-/**
- * Minor schema revisions the agent worker advertises. Revision 2 of
- * `worker.agent.hostRequests` admits `proxyFreeHelperRoutes`, so an owner
- * sends it only to a worker that advertises 2 (CAN-9909 QR-4). Revision 3
- * admits `claudeWorkerToolApprovals` (CAN-9909 B2), likewise. Revision 4
- * admits `turnCredentialAttestations` (CAN-6995 native_auth option A).
- * Revision 5 admits `modelDefaults` (CAN-6995 G2-b). Revision 6 admits
- * `claudeTerminalHooks` (CAN-9905).
- */
+export const WORKER_AGENT_HOST_REQUEST_TURN_SHELL_VARIABLES_REVISION =
+  39 as const;
+export const WORKER_AGENT_HOST_REQUEST_OPENCODE_SIGN_IN_REVISION = 40 as const;
+export const WORKER_AGENT_HOST_REQUEST_DEVICE_PAIRED_REVISION = 41 as const;
+export const WORKER_AGENT_HOST_REQUEST_INPUT_HISTORY_REVISION = 45 as const;
+export const WORKER_AGENT_HOST_REQUEST_ACP_SECRETS_REVISION = 46 as const;
+export const WORKER_AGENT_HOST_REQUEST_OWN_CREDENTIALS_REVISION = 47 as const;
+
+export const WORKER_AGENT_HOST_REQUEST_CURSOR_FEEDBACK_REVISION = 48 as const;
+export const WORKER_AGENT_HOST_REQUEST_CODEX_PROXY_WINDOW_REVISION =
+  49 as const;
+export const WORKER_AGENT_HOST_REQUEST_CODEX_AMBIENT_REVISION = 50;
+
+export const WORKER_AGENT_HOST_REQUEST_COWORK_MCP_SERVERS_REVISION =
+  53 as const;
+
 export const WORKER_AGENT_HOST_REQUEST_SCHEMA_REVISIONS = {
-  'worker.agent.hostRequests': 6,
+  'worker.agent.hostRequests':
+    WORKER_AGENT_HOST_REQUEST_UNRECORDED_STARTERS_REVISION,
 } as const;
 
+export const WORKER_AGENT_HOST_REQUEST_OFFER_FLAGS_REVISION = 7 as const;
+
+export const WORKER_AGENT_HOST_REQUEST_BOT_ORIGINS_REVISION = 10 as const;
+export const WORKER_AGENT_HOST_REQUEST_SCHEDULE_OFFERS_REVISION = 12 as const;
+
+export const WORKER_AGENT_HOST_REQUEST_TURN_BILLING_REVISION = 13 as const;
+export const WORKER_AGENT_HOST_REQUEST_COMMENT_NOTICES_REVISION = 14 as const;
+export const WORKER_AGENT_HOST_REQUEST_INTERFACE_REVISION = 15 as const;
+export const WORKER_AGENT_HOST_REQUEST_TURN_CAPABILITIES_REVISION = 16 as const;
+export const WORKER_AGENT_HOST_REQUEST_APP_TOOLS_REVISION = 19 as const;
+export const WORKER_AGENT_HOST_REQUEST_VOICE_ROUTES_REVISION = 20 as const;
+export const WORKER_AGENT_HOST_REQUEST_VOICE_CREDITS_UNTIL_RESET_REVISION =
+  21 as const;
+export const WORKER_AGENT_HOST_REQUEST_EDITOR_TOOLS_REVISION = 22 as const;
+export const WORKER_AGENT_HOST_REQUEST_BOT_TOOLS_REVISION = 25 as const;
+export const WORKER_AGENT_HOST_REQUEST_TURN_MODEL_GATEWAY_REVISION =
+  26 as const;
+export const WORKER_AGENT_HOST_REQUEST_TURN_MCP_SERVERS_REVISION = 28 as const;
+export const WORKER_AGENT_HOST_REQUEST_AGENT_SECRETS_REVISION = 28 as const;
+export const WORKER_AGENT_HOST_REQUEST_CODEX_SECRETS_REVISION = 33;
+export const WORKER_AGENT_HOST_REQUEST_DIRECT_TOOLS_REVISION = 29 as const;
+export const WORKER_AGENT_HOST_REQUEST_BASE_BRANCH_TOOL_REVISION = 32 as const;
+export const WORKER_AGENT_HOST_REQUEST_DELEGATE_PAYERS_REVISION = 36 as const;
+export const WORKER_AGENT_HOST_REQUEST_SKILL_PLUGINS_REVISION = 36 as const;
+export const WORKER_AGENT_HOST_REQUEST_DELEGATE_ITEMS_REVISION = 37 as const;
+export const WORKER_AGENT_HOST_REQUEST_APP_TOKEN_REVISION = 38 as const;
+
+export const WORKER_AGENT_PROMPT_SUGGESTIONS_REVISION = 7 as const;
+
+export function workerAdmitsPromptSuggestions(revision: number): boolean {
+  return revision >= WORKER_AGENT_PROMPT_SUGGESTIONS_REVISION;
+}
+
+export const WORKER_AGENT_HOST_REQUEST_ANY_PROVIDER_DEFAULTS_REVISION =
+  7 as const;
+
 export const WorkerAgentHostRequestsParamsSchema = z.strictObject({
-  /** The stream doesn't resume; a new subscriber gets every pending request. */
   cursor: z.null().optional(),
-  /**
-   * Revision 2 requires refusal of unticketed proxy routes. The worker raises
-   * `helper.route.resolve` only to an owner that says so, and refuses the
-   * request itself for any other owner.
-   */
   proxyFreeHelperRoutes: z.literal(true).optional(),
-  /**
-   * Revision 3: this owner answers Claude worker tool approvals on its
-   * shared approval service. The worker raises `claudeWorker.approval.*`
-   * only to an owner that says so, and denies the call itself for any
-   * other owner (CAN-9909 B2).
-   */
   claudeWorkerToolApprovals: z.literal(true).optional(),
-  /**
-   * Revision 4: this owner vouches for chat turn credentials per launch
-   * attempt and leases turn-scoped loopback routes. The worker raises
-   * `owner.turnCredential.*` only to an owner that says so; for any other
-   * owner the attestation fails, so the launch refuses `native_auth`.
-   */
   turnCredentialAttestations: z.literal(true).optional(),
-  /**
-   * Revision 5: this owner answers `owner.model.default`, the model a chat
-   * turn that names none runs on. For any other owner the worker fails the
-   * request itself, so a model-less launch is refused.
-   */
   modelDefaults: z.literal(true).optional(),
-  /**
-   * Revision 6: this owner answers daemon-owned Claude terminal sessions'
-   * `claudeTerminal.*` requests (CAN-9905). The daemon opens such a session
-   * only while an owner that says so is subscribed, and fails closed
-   * otherwise.
-   */
   claudeTerminalHooks: z.literal(true).optional(),
+  voicePairing: z.literal(true).optional(),
+  persistentEffortOffers: z.literal(true).optional(),
+  agentSenderOffers: z.literal(true).optional(),
+  scheduleOffers: z.literal(true).optional(),
+  inputHistory: z.literal(true).optional(),
+  promptSuggestions: z.literal(true).optional(),
+  botOriginOffers: z.literal(true).optional(),
+  modelDefaultsAnyProvider: z.literal(true).optional(),
+  turnBilling: z.literal(true).optional(),
+  commentNotices: z.literal(true).optional(),
+  interfaceRequests: z.literal(true).optional(),
+  turnCapabilities: z.literal(true).optional(),
+  appTools: z.literal(true).optional(),
+  voiceRoutes: z.literal(true).optional(),
+  voiceCreditsUntilReset: z.literal(true).optional(),
+  botTools: z.literal(true).optional(),
+  editorTools: z.literal(true).optional(),
+  turnModelGateways: z.literal(true).optional(),
+  turnMcpServers: z.literal(true).optional(),
+  coworkMcpServers: z.literal(true).optional(),
+  coworkCopilot: z.literal(true).optional(),
+  agentSecrets: z.literal(true).optional(),
+  codexSecretsRevision: z.number().int().positive().optional(),
+  visualRenders: z.literal(true).optional(),
+  autoDeleteTool: z.literal(true).optional(),
+  baseBranchTool: z.literal(true).optional(),
+  delegatePayers: z.literal(true).optional(),
+  delegateItems: z.literal(true).optional(),
+  botAgents: z.literal(true).optional(),
+  turnShellVariables: z.literal(true).optional(),
+  openCodeSignIn: z.literal(true).optional(),
+  copilotSignIn: z.literal(true).optional(),
+  cursorFeedback: z.literal(true).optional(),
+  copilotTurns: z.literal(true).optional(),
+  unrecordedStarters: z.literal(true).optional(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
 
@@ -914,7 +1818,6 @@ export const WorkerAgentHostRequestRespondParamsSchema = z.strictObject({
 
 export const WorkerAgentHostRequestRespondResultSchema = z.strictObject({
   requestId: id,
-  /** `already_settled` when the request settled first, or was withdrawn. */
   outcome: z.enum(['applied', 'already_settled']),
   settledAt: timestamp,
 });
@@ -937,7 +1840,7 @@ export const WORKER_AGENT_HOST_REQUEST_INSTRUCTION_DEFINITIONS =
     'worker.agent.hostRequest.respond': defineCanopyInstruction({
       plane: 'worker',
       domain: 'agent',
-      version: 2,
+      version: 4,
       placement: 'target-selectable',
       idempotency: 'inherent',
       requiredGrants: [WORKER_AGENT_GRANTS.host],
@@ -952,16 +1855,7 @@ export const WORKER_AGENT_HOST_REQUEST_STREAM_DEFINITIONS =
     'worker.agent.hostRequests': defineCanopyStream({
       plane: 'worker',
       domain: 'agent',
-      // 5 (CAN-6995): the `owner.turnCredential.*` request kinds (native_auth
-      // option A) and `owner.model.default` (G2-b: main's default model for
-      // a daemon turn that names none), whole new item options a version 4
-      // reader rejects (an option, unlike an enum value, can't be
-      // served-revision-gated). Both ship in version 5, unreleased; they
-      // reach only an owner that opened with revision 4 and 5 respectively.
-      // 6 (CAN-9905, daemon-owned Claude terminal sessions): the
-      // `claudeTerminal.*` request kinds, new item options a version 5 reader
-      // rejects. They reach only an owner that opened with revision 6.
-      version: 6,
+      version: 54,
       placement: 'target-selectable',
       idempotency: 'inherent',
       requiredGrants: [WORKER_AGENT_GRANTS.host],
@@ -973,22 +1867,6 @@ export const WORKER_AGENT_HOST_REQUEST_STREAM_DEFINITIONS =
     }),
   });
 
-/*
- * `worker.agent.helper.request` (CAN-9909 H, Ruling 19:45): the portable
- * structured helper request (CAN-4115). The owner sends the whole request as
- * plain data: prompts, output schema, model and the inputs it read from its
- * own preferences. The daemon checks policy and resolves the route back over
- * `worker.agent.hostRequests`, runs the helper on its agent host and answers
- * with usage and the JSON values the provider answered with; the owner's
- * result predicate picks among them. No env, credential, cwd or route
- * crosses: the daemon runs the helper report-only in its own data root.
- *
- * Only kinds in {@link HELPER_DAEMON_KINDS} are admitted. The generators,
- * Split PR and the three window-scoped Bot helpers can lease the owner's loopback proxy
- * on this connection. Other kinds keep their existing route restrictions.
- */
-
-/** Helper kinds the daemon runs, except on routes only main can run. Grows only. */
 export const HELPER_DAEMON_KINDS = [
   'bot_avatar_generation',
   'bot_share_fix',
@@ -1002,33 +1880,20 @@ export const HELPER_DAEMON_KINDS = [
 ] as const satisfies readonly WorkerAgentHelperKind[];
 export type HelperDaemonKind = (typeof HELPER_DAEMON_KINDS)[number];
 
-/** The request shape this owner sends; a reader refuses any other. */
 export const WORKER_AGENT_HELPER_REQUEST_VERSION = 1;
-/** The longest prompt or output schema a request carries, as the host bounds it. */
 export const WORKER_AGENT_HELPER_REQUEST_TEXT_MAX = 1_048_576;
-/** At most this many answers come back, as the agent host bounds them. */
 export const WORKER_AGENT_HELPER_REQUEST_CANDIDATES_MAX = 4;
-/** At most this many connector-read deny entries cross on one request. */
 export const WORKER_AGENT_HELPER_CONNECTOR_READ_DISALLOWED_TOOLS_MAX = 500;
-/** At most this many raw SDK events a connector-read reply carries. */
 export const WORKER_AGENT_HELPER_CONNECTOR_READ_EVENTS_MAX = 256;
-/** The largest single raw event (UTF-8 JSON) a connector-read reply carries. */
 export const WORKER_AGENT_HELPER_CONNECTOR_READ_EVENT_BYTES_MAX = 6_291_456;
-/** The total UTF-8 JSON bytes across all events in one connector-read reply. */
 export const WORKER_AGENT_HELPER_CONNECTOR_READ_TOTAL_BYTES_MAX = 7_340_032;
 
-/**
- * The connector tools each connector-read helper kind is permitted to call.
- * Enforced on the wire so the semantic owner pins each kind to its read-only
- * tool contract.
- */
 export const WORKER_AGENT_HELPER_CONNECTOR_READ_ALLOWED_TOOLS: Readonly<
   Record<'gmail_trigger_poll', readonly string[]>
 > = {
   gmail_trigger_poll: ['mcp__claude_ai_Gmail__search_threads'],
 };
 
-/** Why a connector-read helper stopped at init before calling its tool. */
 export const WORKER_AGENT_HELPER_CONNECTOR_READ_UNAVAILABLE_STATUSES = [
   'permission_mode',
   'api_key',
@@ -1039,13 +1904,9 @@ export type WorkerAgentHelperConnectorReadUnavailableStatus =
   (typeof WORKER_AGENT_HELPER_CONNECTOR_READ_UNAVAILABLE_STATUSES)[number];
 
 export const WORKER_AGENT_HELPER_REQUEST_ERROR_CODES = [
-  /** The daemon composes no agent host, or the route has no helper runner. */
   'worker.agent.helperUnavailable',
-  /** The stored organization model policy blocks the model. */
   'worker.agent.helperPolicyBlocked',
-  /** The connector read requires the person's own native Claude sign-in. */
   'worker.agent.helperConnectorReadRoute',
-  /** The provider failed; never carries provider or error text. */
   WORKER_AGENT_HELPER_FAILED_CODE,
 ] as const;
 
@@ -1053,7 +1914,6 @@ const promptText = z.string().max(WORKER_AGENT_HELPER_REQUEST_TEXT_MAX);
 const CONNECTOR_TOOL_NAME = /^mcp__[A-Za-z0-9_-]+$/;
 const connectorToolName = z.string().min(1).max(256).regex(CONNECTOR_TOOL_NAME);
 
-/** `mcp__<server>` for `mcp__<server>__<tool>`, or null. */
 function connectorServerRule(name: string): string | null {
   const end = name.indexOf('__', 'mcp__'.length);
   return name.startsWith('mcp__') && end > 'mcp__'.length
@@ -1061,15 +1921,6 @@ function connectorServerRule(name: string): string | null {
     : null;
 }
 
-/**
- * Reconciled Cloud custody binding carried from desktop main to core-daemon
- * for connector-read helper requests (CAN-9909). Both live Cloud authority
- * and matching custody are mandatory at runtime. The desktop admission
- * expires independently of the daemon credential, even on a same-key edit:
- * - `signed_out`: positively confirmed empty/inactive custody on this daemon.
- * - `signed_in`: exact `routeIdentity` and `credentialGeneration` matching the
- *   daemon's live verified Cloud account record.
- */
 export const WorkerAgentHelperConnectorReadCustodySchema = z.discriminatedUnion(
   'kind',
   [
@@ -1093,13 +1944,10 @@ export type WorkerAgentHelperConnectorReadCustody = z.output<
 
 export const WorkerAgentHelperConnectorReadParamsSchema = z
   .strictObject({
-    /** `mcp__<server>__<tool>`, exactly as the init event lists it. */
     tool: connectorToolName,
-    /** Other connector tools and `mcp__<server>` rules kept out of context. */
     disallowedTools: z
       .array(connectorToolName)
       .max(WORKER_AGENT_HELPER_CONNECTOR_READ_DISALLOWED_TOOLS_MAX),
-    /** Expected reconciled Cloud custody state on this daemon (required at runtime). */
     custody: WorkerAgentHelperConnectorReadCustodySchema.optional(),
   })
   .superRefine((read, ctx) => {
@@ -1132,7 +1980,6 @@ export type WorkerAgentHelperConnectorReadParams = z.output<
 
 export const WorkerAgentHelperConnectorReadResultSchema = z
   .strictObject({
-    /** Raw SDK events captured in order; bounded in count and total bytes. */
     events: z
       .array(
         canopyJsonValueSchemaWithin(
@@ -1140,12 +1987,6 @@ export const WorkerAgentHelperConnectorReadResultSchema = z
         ),
       )
       .max(WORKER_AGENT_HELPER_CONNECTOR_READ_EVENTS_MAX),
-    /**
-     * How the connector read ended once started: `ok` completed normally
-     * (including ending at max turns), `unavailable` stopped at init with
-     * `unavailableStatus`, `failed` hit a provider/stream error or host
-     * deadline after start, `overflow` hit the bounded raw-event capture cap.
-     */
     status: z.enum(['ok', 'unavailable', 'failed', 'overflow']),
     unavailableStatus: z
       .enum(WORKER_AGENT_HELPER_CONNECTOR_READ_UNAVAILABLE_STATUSES)
@@ -1204,7 +2045,6 @@ export const WorkerAgentHelperRequestParamsSchema = z
     version: z.literal(WORKER_AGENT_HELPER_REQUEST_VERSION),
     kind: z.enum(HELPER_DAEMON_KINDS),
     label: z.string().min(1).max(128),
-    /** The model the owner's preferences chose, before routing. */
     model: z.string().min(1).max(WORKER_AGENT_HELPER_MODEL_MAX),
     thinkingLevel: z.enum(THINKING_LEVELS).optional(),
     workspaceId: optId,
@@ -1222,7 +2062,6 @@ export const WorkerAgentHelperRequestParamsSchema = z
     timeoutMs: z.number().int().min(1_000).max(600_000),
     localMemoryEnabled: flag,
     routing: WorkerAgentHelperRoutingSchema,
-    /** Required for connector-read kinds (`gmail_trigger_poll`), refused for others. */
     connectorRead: WorkerAgentHelperConnectorReadParamsSchema.optional(),
     _meta: CanopyUnkeyedInstructionRequestMetadataSchema.optional(),
   })
@@ -1283,12 +2122,10 @@ export type WorkerAgentHelperRequestParams = z.output<
 export const WorkerAgentHelperRequestResultSchema = z
   .strictObject({
     kind: z.enum(HELPER_DAEMON_KINDS),
-    /** What the provider answered, in the order the predicate should try. */
     candidates: z
       .array(canopyJsonValueSchemaWithin(WORKER_AGENT_HELPER_REQUEST_TEXT_MAX))
       .max(WORKER_AGENT_HELPER_REQUEST_CANDIDATES_MAX),
     usage: WorkerAgentHelperUsageSchema,
-    /** Present for connector-read kinds (`gmail_trigger_poll`) only. */
     connectorRead: WorkerAgentHelperConnectorReadResultSchema.optional(),
   })
   .superRefine((result, ctx) => {
@@ -1318,17 +2155,8 @@ export const WORKER_AGENT_HELPER_REQUEST_INSTRUCTION_DEFINITIONS =
     'worker.agent.helper.request': defineCanopyInstruction({
       plane: 'worker',
       domain: 'agent',
-      // 4 (CAN-10625): the `bot_job_suggestion` kind, which a version 3
-      // reader rejects.
-      // 5 (CAN-9909): the `gmail_trigger_poll` connector-read kind, custody
-      // binding, and bounded raw-event result.
-      // 6: one-use owner proxy tickets for generators and Split PR.
-      // 7 (CAN-9910): New Bot job suggestions redeem the same tickets, which
-      // a version 6 reader refuses.
-      // 8 (CAN-9909): Bot avatar generation and share fixes can redeem tickets.
       version: 8,
       placement: 'target-selectable',
-      // A model call is never replayed: a lost reply is a failed helper.
       idempotency: 'none',
       requiredGrants: [WORKER_AGENT_GRANTS.host],
       params: WorkerAgentHelperRequestParamsSchema,

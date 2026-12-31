@@ -40,8 +40,6 @@ export const POST = accountRoute(
       return jsonError(400, AVATAR_COMMIT_ERROR);
     }
 
-    // Authorization: only publish objects under the caller's own avatar prefix,
-    // so a body-supplied path cannot target another user's quarantined upload.
     if (!isOwnAvatarPath(body.filePath, authResult.user.externalId)) {
       return jsonError(403, AVATAR_COMMIT_ERROR);
     }
@@ -51,8 +49,6 @@ export const POST = accountRoute(
     try {
       moderation = await moderateAndPublish(body.filePath);
     } catch (error) {
-      // Vision/GCS failures should surface as the contract JSON error, not a
-      // generic 500, so the client's error parsing stays consistent.
       logger.error('moderateAndPublish failed', { error });
       return jsonError(500, AVATAR_COMMIT_ERROR);
     }
@@ -70,8 +66,6 @@ export const POST = accountRoute(
         headers: request.headers,
       });
     } catch (error) {
-      // The image is already published; a persistence failure still maps to the
-      // contract error so the client gets JSON rather than a generic 500.
       logger.error('Persisting avatar URL failed', { error });
       return jsonError(500, AVATAR_COMMIT_ERROR);
     }

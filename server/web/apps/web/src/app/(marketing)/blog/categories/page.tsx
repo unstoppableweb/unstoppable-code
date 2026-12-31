@@ -38,12 +38,6 @@ export async function generateMetadata(): Promise<Metadata> {
   });
 }
 
-/**
- * `/blog/categories` — category directory backed by frontmatter tags.
- *
- * Only tags that carry a published post are listed. An allowlisted tag with
- * nothing behind it would link to an archive that 404s.
- */
 export default async function BlogTagsPage(): Promise<JSX.Element> {
   const [, { autoActivateSignups, pendingSession }] = await Promise.all([
     requireMarketingBrandForCurrentRequest(),

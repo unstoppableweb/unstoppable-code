@@ -8,7 +8,6 @@ interface Context {
   params: Promise<{ artifactId: string }>;
 }
 
-/** A public artifact's link preview image. */
 export const GET = v1Route(
   'shared-artifacts/[artifactId]/card',
   async (request: Request, context: Context): Promise<Response> => {

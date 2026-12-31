@@ -4,12 +4,6 @@ import { MemoryChangeSeqSchema, MemoryScopeIdSchema } from './identifiers';
 
 const CURSOR_PREFIX = 'mc1';
 
-/**
- * A position in one scope's change feed. `generation` changes only when the
- * server rebuilds the feed (a purge and re-upload, or a database restore);
- * positions from different generations are not comparable and the replica
- * must take a fresh snapshot.
- */
 export interface MemoryChangeCursor {
   scopeId: string;
   generation: number;
@@ -51,14 +45,12 @@ export function initialMemoryChangeCursor(
   return formatMemoryChangeCursor({ scopeId, generation, seq: '0' });
 }
 
-/** Orders two canonical decimal sequences without converting to numbers. */
 export function compareMemoryChangeSeq(left: string, right: string): number {
   if (left.length !== right.length) return left.length < right.length ? -1 : 1;
   if (left === right) return 0;
   return left < right ? -1 : 1;
 }
 
-/** Null when the cursors are from different scopes or feed generations. */
 export function compareMemoryChangeCursors(
   left: string,
   right: string,

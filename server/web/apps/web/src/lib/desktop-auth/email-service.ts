@@ -1,23 +1,3 @@
-// In-app desktop email and password sign-in, sign-up, verification and reset
-// (CAN-10018).
-//
-// The desktop's account screen collects the address, password and emailed
-// codes; desktop main posts them here over HTTPS. These handlers call Better
-// Auth server-side, which skips the catch-all `/api/auth` route, so they apply
-// that route's guards themselves: email auth must be on, service accounts
-// cannot sign in, and ambient cookies are never forwarded. Better Auth's
-// endpoint hooks still run (the email policy plugin's per-address and
-// per-address-and-IP budgets keyed on the trusted client IP, breached-password,
-// closed sign-up, verification, account lockout). Better Auth's router-level
-// rate limiter does not, because these are direct server calls; the per-IP
-// backstop in rate-limit.ts stands in for it.
-//
-// A successful sign-in returns a one-time desktop authorization code bound to
-// the desktop's PKCE challenge, redeemed by the ordinary token exchange. The
-// Better Auth session that sign-in creates never reaches a browser, so it is
-// deleted once the code is minted. Accounts with two-factor turned on get a
-// challenge instead, verified by two-factor-service.ts.
-
 import { safeErrorMeta } from '@canopy/backend-logging';
 import 'server-only';
 
@@ -123,7 +103,6 @@ function refuse(
   };
 }
 
-/** Shared preamble: email auth on, JSON only, IP backstop, bounded body, schema. */
 async function prepare<T>(
   request: Request,
   schema: z.ZodType<T>,
@@ -133,7 +112,6 @@ async function prepare<T>(
   if (!(await isEmailPasswordAuthEnabledForAnonymous())) {
     return { kind: 'refused', result: refuse(404, 'email_auth_unavailable') };
   }
-  // Before the budget, so a refused cross-site request doesn't spend it.
   if (!isJsonContentType(request)) {
     return { kind: 'refused', result: refuse(400, 'failed') };
   }
@@ -157,7 +135,6 @@ async function prepare<T>(
   return { kind: 'ready', body: parsed.data };
 }
 
-/** Clean headers plus the trusted client IP Better Auth's limiter keys on. */
 function authHeaders(request: Request): Headers {
   const headers = buildCleanAuthHeaders(request);
   const ip = resolveTrustedClientIp(request);
@@ -179,7 +156,6 @@ function retryAfter(headers: Headers): number {
   return Number.isFinite(value) && value > 0 ? Math.ceil(value) : 60;
 }
 
-/** Maps a Better Auth email endpoint failure onto the desktop vocabulary. */
 function mapAuthFailure(
   status: number,
   code: string | undefined,
@@ -229,7 +205,6 @@ function mapThrown(error: unknown): DesktopStepResult {
   return refuse(503, 'failed');
 }
 
-/** Deletes any session cookie a Better Auth email endpoint emitted. */
 async function deleteEmittedSession(headers: Headers): Promise<void> {
   const context = await auth.$context;
   const cookie = emittedCookie(headers, context.authCookies.sessionToken.name);
@@ -248,7 +223,6 @@ export async function signInDesktopEmail(
 
   let orphanToken: string | undefined;
   try {
-    // An alias signs in to its mailbox's stored account.
     const resolved = await resolveAuthEmail(prisma, body.email, {
       mode: 'sign-in',
     });
@@ -398,10 +372,6 @@ export async function signInDesktopEmail(
   } catch (error) {
     return mapThrown(error);
   } finally {
-    // The password session never reaches a browser. The desktop credential
-    // is the API key the exchange mints, so this session is never needed.
-    // Best effort: a cleanup failure is logged and never replaces the
-    // outcome already decided above.
     if (orphanToken) {
       try {
         await prisma.session.deleteMany({ where: { token: orphanToken } });
@@ -433,8 +403,6 @@ export async function signUpDesktopEmail(
   if (isServiceAccountEmail(body.email)) return refuse(400, 'failed');
   try {
     const response = await auth.api.signUpEmail({
-      // Names stay editable in account settings; sign-up asks for none, as
-      // on the web.
       body: { name: '', email: body.email, password: body.password },
       headers: authHeaders(request),
       asResponse: true,
@@ -448,7 +416,6 @@ export async function signUpDesktopEmail(
         response.headers,
       );
     }
-    // New and existing addresses get the same next step, as on the web.
     return ok({ result: 'verification_required' });
   } catch (error) {
     return mapThrown(error);

@@ -12,12 +12,6 @@ import {
 import { searchLedgerMirror } from '@/lib/ledger/search-service';
 import { accountRoute } from '@/lib/observability/api-route';
 
-/**
- * The web Feed's search. POST keeps free-text queries out of URLs and access
- * logs. `teammates` reads the account's own entries and its permitted
- * teammates' in one search with one cursor; `mine` reads its own on every
- * device.
- */
 export const POST = accountRoute(
   'ledger/search',
   (request: Request): Promise<Response> =>

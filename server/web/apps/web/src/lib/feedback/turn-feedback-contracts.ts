@@ -1,16 +1,3 @@
-/**
- * Hand-rolled request guards for the turn-feedback endpoints (CAN-1521).
- *
- * Deliberately `Request`-free and dependency-free (no Zod) so every branch is
- * unit-testable by calling the function with a plain object.
- *
- * The governing rule for the optional metadata fields (`provider`, `eventType`,
- * `chatMode`): **unknown enum values are dropped, not rejected.** A rating must
- * never fail because a newer desktop build shipped a provider or chat mode this
- * server does not know about yet. Only the fields the row cannot exist without
- * — `clientUserMessageId` and `rating` — are hard validation errors.
- */
-
 import {
   MAX_TURN_FEEDBACK_CLIENT_ID_LENGTH,
   MAX_TURN_FEEDBACK_COMMENT_LENGTH,
@@ -55,7 +42,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Reads a bounded plaintext string, dropping anything blank or over-long. */
 function readBoundedString(
   value: unknown,
   maxLength: number,
@@ -80,14 +66,6 @@ function readEnum<T extends string>(
   return allowed.find((candidate) => candidate === value);
 }
 
-/**
- * Trim a free-text comment and enforce the length cap.
- *
- * Returns `undefined` for an absent/blank comment (nothing to store) and an
- * error for one past {@link MAX_TURN_FEEDBACK_COMMENT_LENGTH}. The cap is a
- * hard rejection rather than a silent truncation: silently discarding the tail
- * of what a user typed is worse than telling them it was too long.
- */
 export function normalizeTurnFeedbackComment(
   value: unknown,
 ): ContractResult<string | undefined> {
@@ -110,7 +88,6 @@ export function normalizeTurnFeedbackComment(
   return { ok: true, value: trimmed };
 }
 
-/** Guard for `POST /api/v1/feedback/turns`. */
 export function parseTurnFeedbackRateRequest(
   body: unknown,
 ): ContractResult<ParsedTurnFeedbackRate> {
@@ -158,7 +135,6 @@ export function parseTurnFeedbackRateRequest(
   };
 }
 
-/** Guard for `PATCH /api/v1/feedback/turns/{feedbackId}`. */
 export function parseTurnFeedbackDetailRequest(
   body: unknown,
 ): ContractResult<ParsedTurnFeedbackDetail> {
@@ -169,9 +145,6 @@ export function parseTurnFeedbackDetailRequest(
   let reason: TurnFeedbackReason | undefined;
   if (body.reason !== undefined && body.reason !== null) {
     if (!isTurnFeedbackReason(body.reason)) {
-      // Unlike the optional metadata, an unrecognized reason is a real client
-      // bug: the picker is a closed set rendered from the same protocol
-      // constant. Rejecting keeps a typo from being stored as "no reason".
       return { ok: false, error: 'reason is not a recognized value' };
     }
     reason = body.reason;

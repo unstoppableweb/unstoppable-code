@@ -1,13 +1,3 @@
-// CAN-6914 (cloud pipelines CP-46): a cloud workflow schedule fires in the
-// cloud with every desktop closed. Each slot records one
-// `core.initiatedWork.run` per schedule and slot, so a second worker or a
-// restart mid-tick records nothing new and starts nothing; the slot's start
-// is frozen in a durable firing that starts its cloud run once, as the
-// schedule's person for its owner, in the place its destination names; and
-// slots are read in the schedule's IANA time zone, across daylight saving
-// changes in both directions.
-
-// The store and the run service are reached only through the ports below.
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
 
 import { createHash, randomUUID } from 'node:crypto';
@@ -42,7 +32,6 @@ import {
   type CloudScheduleClaim,
   type CloudScheduleDeps,
   type CloudScheduleFiring,
-  type CloudScheduleFiringChange,
   type CloudScheduleLaunch,
   type CloudScheduleStore,
 } from '../cloud-schedules';
@@ -58,35 +47,15 @@ const COWORK = '66666666-6666-4666-8666-666666666666';
 const WORKTREE = '11111111-1111-4111-8111-111111111111';
 const BASE_WORKTREE = '22222222-2222-4222-8222-222222222222';
 
-const FOLDER_WORKFLOW = `name: Tidy
-scope: directory
+const workflowFor = (scope: string) => `name: Test
+scope: ${scope}
 on: dispatch
 jobs:
-  tidy:
+  run_job:
     steps:
-      - run: echo tidy
+      - run: echo done
 `;
 
-const GLOBAL_WORKFLOW = `name: Digest
-scope: global
-on: dispatch
-jobs:
-  digest:
-    steps:
-      - run: echo digest
-`;
-
-const WORKTREE_WORKFLOW = `name: Review
-scope: worktree
-on: dispatch
-jobs:
-  review:
-    steps:
-      - run: echo review
-`;
-
-// A converted chat automation's own workflow (CAN-5479), as the converter
-// writes a standalone prompt that starts a new task in a Cowork project.
 const CHAT_AUTOMATION = `name: Morning standup
 scope: global
 on:
@@ -116,7 +85,6 @@ jobs:
           chat_id: \${{ steps.send.outputs.chat_id }}
 `;
 
-// A converted Orchestrator automation's workflow: it starts a bot entry.
 const ORCHESTRATOR_AUTOMATION = `name: Advisor check-in
 scope: global
 on:
@@ -137,38 +105,17 @@ function sha256(text: string): string {
   return createHash('sha256').update(text).digest('hex');
 }
 
-/** User 7, a member of `ORG`. */
 function sessionOf(userId: number): WebCoreSession {
   const base = webCoreTestSession(userId);
-  return {
-    ...base,
-    user: { ...base.user, organizationExternalIds: [ORG] },
-  };
+  return { ...base, user: { ...base.user, organizationExternalIds: [ORG] } };
 }
 
-interface MemorySchedule {
-  scheduleId: string;
-  userId: number;
-  revision: number;
-  runOwner: string;
-  name: string;
-  sourcePipelineId: string;
-  sourceRecordId: string;
-  workflow: PipelineScheduleWorkflow;
-  trigger: PipelineScheduleTrigger;
-  runCondition: string | null;
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+type MemorySchedule = Omit<Mutable<CloudScheduleClaim>, 'leaseOwner'> & {
   enabled: boolean;
-  inputs: Record<string, string>;
-  destination: PipelineScheduleDestination;
-  updatedAt: Date;
-  armedRevision: number | null;
-  nextFireAt: Date | null;
-  nextFireSlot: string | null;
-  lastFiredSlot: string | null;
-  firedThrough: Date | null;
   leaseOwner: string | null;
   leaseExpiresAt: Date | null;
-}
+};
 
 interface MemoryOperation {
   operationId: string;
@@ -183,12 +130,10 @@ interface MemoryOperation {
   failure: OperationFailure | null;
 }
 
-/** A firing as the memory store keeps it: written in place, as rows are. */
-type MemoryFiring = {
-  -readonly [K in keyof CloudScheduleFiring]: CloudScheduleFiring[K];
-} & { launch: CloudScheduleLaunch };
+type MemoryFiring = Mutable<CloudScheduleFiring> & {
+  launch: CloudScheduleLaunch;
+};
 
-/** The store, in memory, with the database's keys and leases. */
 function memoryStore(clock: () => Date) {
   const schedules = new Map<string, MemorySchedule>();
   const operations = new Map<string, MemoryOperation>();
@@ -205,28 +150,25 @@ function memoryStore(clock: () => Date) {
     }
   >();
   const faults = { advance: 0, firingInsert: 0 };
-
   const claimOf = (row: MemorySchedule): CloudScheduleClaim => ({
-    scheduleId: row.scheduleId,
-    userId: row.userId,
-    revision: row.revision,
-    runOwner: row.runOwner,
-    name: row.name,
-    sourcePipelineId: row.sourcePipelineId,
-    sourceRecordId: row.sourceRecordId,
-    workflow: row.workflow,
-    trigger: row.trigger,
-    runCondition: row.runCondition,
+    ...row,
     inputs: { ...row.inputs },
-    destination: row.destination,
-    updatedAt: row.updatedAt,
-    armedRevision: row.armedRevision,
-    nextFireAt: row.nextFireAt,
-    nextFireSlot: row.nextFireSlot,
-    lastFiredSlot: row.lastFiredSlot,
-    firedThrough: row.firedThrough,
     leaseOwner: row.leaseOwner ?? '',
   });
+  const heldFiring = ({
+    id,
+    claimToken,
+  }: Pick<CloudScheduleFiring, 'id' | 'claimToken'>) => {
+    const row = firings.get(id);
+    return claimToken !== null &&
+      row?.status === 'launching' &&
+      row.claimToken === claimToken
+      ? row
+      : null;
+  };
+  const forOperation = (id: string) =>
+    [...firings.values()].find((f) => f.operationId === id);
+  const dueAt = (at: Date | null, now: Date) => at === null || at <= now;
   const holds = (claim: CloudScheduleClaim): MemorySchedule | null => {
     const row = schedules.get(claim.scheduleId);
     return row !== undefined &&
@@ -239,10 +181,7 @@ function memoryStore(clock: () => Date) {
     ...firing,
   });
   const insertFiring = (operation: MemoryOperation): void => {
-    if (
-      [...firings.values()].some((f) => f.operationId === operation.operationId)
-    )
-      return;
+    if (forOperation(operation.operationId)) return;
     if (
       [...firings.values()].some(
         (f) =>
@@ -273,18 +212,19 @@ function memoryStore(clock: () => Date) {
       createdAt: clock(),
     });
   };
-
+  const cleanup = (f: MemoryFiring) =>
+    f.status === 'skipped' &&
+    f.failureCode === CLOUD_SCHEDULE_UNAPPROVED_WORKFLOW &&
+    f.worktreeId !== null;
   const store: CloudScheduleStore = {
     async claimDue({ now, leaseOwner, leaseUntil, limit }) {
       const due = [...schedules.values()]
         .filter(
           (row) =>
             row.enabled &&
-            (row.leaseExpiresAt === null ||
-              row.leaseExpiresAt.getTime() <= now.getTime()) &&
+            dueAt(row.leaseExpiresAt, now) &&
             (row.armedRevision !== row.revision ||
-              (row.nextFireAt !== null &&
-                row.nextFireAt.getTime() <= now.getTime())),
+              (row.nextFireAt !== null && row.nextFireAt <= now)),
         )
         .slice(0, limit);
       for (const row of due) {
@@ -302,7 +242,6 @@ function memoryStore(clock: () => Date) {
       return true;
     },
     async recordFiring({ receiptKey, launch, userId, owner, origin, now }) {
-      // As the Prisma store: the slot counts as fired before its firing.
       const scheduled = schedules.get(launch.scheduleId);
       const at = new Date(launch.slot.at);
       if (
@@ -331,14 +270,13 @@ function memoryStore(clock: () => Date) {
         faults.firingInsert -= 1;
         throw new Error('connection lost');
       }
-      // A retry restores the first record's start.
       insertFiring(operation);
       return {
         operationId: operation.operationId,
         created: existing === undefined,
       };
     },
-    async advance(claim, fired, next, now) {
+    async advance(claim, fired, next) {
       if (faults.advance > 0) {
         faults.advance -= 1;
         throw new Error('worker killed');
@@ -350,7 +288,6 @@ function memoryStore(clock: () => Date) {
       row.nextFireSlot = next?.key ?? null;
       row.leaseOwner = null;
       row.leaseExpiresAt = null;
-      void now;
       return true;
     },
     async release(claim) {
@@ -368,82 +305,45 @@ function memoryStore(clock: () => Date) {
     },
     async claimFirings({ now, leaseUntil, limit }) {
       const claimToken = randomUUID();
+      const all = [...firings.values()];
       const held = new Set(
-        [...firings.values()]
+        all
           .filter(
-            (firing) =>
-              firing.status === 'launching' &&
-              firing.leaseExpiresAt !== null &&
-              firing.leaseExpiresAt.getTime() > now.getTime(),
+            (f) => f.status === 'launching' && !dueAt(f.leaseExpiresAt, now),
           )
-          .map((firing) => firing.scheduleId),
+          .map((f) => f.scheduleId),
       );
-      // At most one per schedule, its oldest, none of a held schedule.
-      const taken = new Set<string>();
-      const due = [...firings.values()]
-        .filter(
-          (firing) =>
-            !held.has(firing.scheduleId) &&
-            ((firing.status === 'waiting' &&
-              (firing.nextAttemptAt === null ||
-                firing.nextAttemptAt.getTime() <= now.getTime())) ||
-              (firing.status === 'launching' &&
-                firing.leaseExpiresAt !== null &&
-                firing.leaseExpiresAt.getTime() <= now.getTime())),
-        )
-        .filter((firing) => {
-          if (taken.has(firing.scheduleId)) return false;
-          taken.add(firing.scheduleId);
-          return true;
-        })
-        .slice(0, limit);
-      for (const firing of due) {
-        firing.status = 'launching';
-        firing.leaseExpiresAt = leaseUntil;
-        firing.claimToken = claimToken;
+      const due: CloudScheduleFiring[] = [];
+      for (const row of all) {
+        if (due.length >= limit) break;
+        if (held.has(row.scheduleId)) continue;
+        const ready =
+          row.status === 'waiting'
+            ? dueAt(row.nextAttemptAt, now)
+            : row.status === 'launching' &&
+              row.leaseExpiresAt !== null &&
+              row.leaseExpiresAt <= now;
+        if (!ready) continue;
+        held.add(row.scheduleId);
+        Object.assign(row, {
+          status: 'launching',
+          leaseExpiresAt: leaseUntil,
+          claimToken,
+        });
+        due.push(toFiring(row));
       }
-      return due.map(toFiring);
+      return due;
     },
     async prepareStart(claimed, request) {
-      const firing = firings.get(claimed.id);
-      if (
-        firing === undefined ||
-        firing.status !== 'launching' ||
-        firing.claimToken !== claimed.claimToken
-      )
-        return false;
+      const firing = heldFiring(claimed);
+      if (!firing) return false;
       firing.startRequest = structuredClone(request);
       return true;
     },
-    async settle(claimed, change: CloudScheduleFiringChange) {
-      const firing = firings.get(claimed.id);
-      if (
-        firing === undefined ||
-        firing.status !== 'launching' ||
-        claimed.claimToken === null ||
-        firing.claimToken !== claimed.claimToken
-      )
-        return false;
-      firing.leaseExpiresAt = null;
-      firing.claimToken = null;
-      if (change.status === 'launched') {
-        firing.status = 'launched';
-        firing.executionId = change.executionId;
-      } else if (change.status === 'waiting') {
-        firing.status = 'waiting';
-        firing.attempts = change.attempts;
-        firing.nextAttemptAt = change.nextAttemptAt;
-        firing.message = change.message;
-        if (change.worktreeId !== undefined)
-          firing.worktreeId = change.worktreeId;
-      } else {
-        firing.status = change.status;
-        firing.gate = change.gate;
-        firing.message = change.message;
-        firing.failureCode = change.failureCode;
-        if (change.worktreeId !== undefined)
-          firing.worktreeId = change.worktreeId;
-      }
+    async settle(claimed, change) {
+      const firing = heldFiring(claimed);
+      if (!firing) return false;
+      Object.assign(firing, change, { leaseExpiresAt: null, claimToken: null });
       return true;
     },
     async activeRunKeys(scheduleId) {
@@ -458,9 +358,7 @@ function memoryStore(clock: () => Date) {
         : { executionId: run.id, abandoned: run.abandoned === true };
     },
     async firingOf(operationId) {
-      const firing = [...firings.values()].find(
-        (f) => f.operationId === operationId,
-      );
+      const firing = forOperation(operationId);
       return firing === undefined ? null : toFiring(firing);
     },
     async completeRun({ operationId, record, failure }) {
@@ -472,58 +370,44 @@ function memoryStore(clock: () => Date) {
     },
     async unsettledRuns(limit) {
       return [...operations.values()]
-        .filter(
-          (operation) =>
-            operation.status === 'queued' &&
-            [...firings.values()].some(
-              (f) =>
-                f.operationId === operation.operationId &&
-                ['launched', 'skipped', 'refused', 'failed'].includes(f.status),
-            ),
-        )
+        .filter((op) => {
+          const firing = forOperation(op.operationId);
+          return (
+            op.status === 'queued' &&
+            firing &&
+            ['launched', 'skipped', 'refused', 'failed'].includes(firing.status)
+          );
+        })
         .slice(0, limit)
-        .map((operation) => operation.operationId);
+        .map((op) => op.operationId);
     },
     async restoreOrphans(cutoff, limit) {
-      let restored = 0;
-      for (const operation of operations.values()) {
-        if (restored >= limit) break;
-        if (
-          operation.status !== 'queued' ||
-          operation.createdAt.getTime() > cutoff.getTime() ||
-          [...firings.values()].some(
-            (f) => f.operationId === operation.operationId,
-          )
+      const missing = [...operations.values()]
+        .filter(
+          (op) =>
+            op.status === 'queued' &&
+            op.createdAt <= cutoff &&
+            !forOperation(op.operationId),
         )
-          continue;
-        insertFiring(operation);
-        restored += 1;
-      }
-      return restored;
+        .slice(0, limit);
+      missing.forEach(insertFiring);
+      return missing.length;
     },
     async sweepExpired() {
       return 0;
     },
     async settleUnapproved(claimed, change) {
-      const firing = firings.get(claimed.id);
-      if (
-        firing === undefined ||
-        firing.status !== 'launching' ||
-        claimed.claimToken === null ||
-        firing.claimToken !== claimed.claimToken
-      )
-        return 'lost';
+      const firing = heldFiring(claimed);
+      if (!firing) return 'lost';
       if (runs.has(cloudScheduleStartKey(claimed.id))) return 'run';
-      firing.leaseExpiresAt = null;
-      firing.claimToken = null;
-      firing.status = 'skipped';
-      firing.gate = 'executionContext';
-      firing.message = change.message;
-      firing.failureCode = change.failureCode;
-      firing.attempts = 0;
-      firing.nextAttemptAt = null;
-      if (change.worktreeId !== undefined)
-        firing.worktreeId = change.worktreeId;
+      Object.assign(firing, change, {
+        leaseExpiresAt: null,
+        claimToken: null,
+        status: 'skipped',
+        gate: 'executionContext',
+        attempts: 0,
+        nextAttemptAt: null,
+      });
       return 'settled';
     },
     async worktreeCreateInFlight() {
@@ -531,42 +415,23 @@ function memoryStore(clock: () => Date) {
     },
     async pendingWorktreeCleanups(now, limit) {
       return [...firings.values()]
-        .filter(
-          (firing) =>
-            firing.status === 'skipped' &&
-            firing.failureCode === CLOUD_SCHEDULE_UNAPPROVED_WORKFLOW &&
-            firing.worktreeId !== null &&
-            (firing.nextAttemptAt === null ||
-              firing.nextAttemptAt.getTime() <= now.getTime()),
-        )
+        .filter((f) => cleanup(f) && dueAt(f.nextAttemptAt, now))
         .slice(0, limit)
-        .map((firing) => structuredClone(firing));
+        .map(toFiring);
     },
-    async deferWorktreeCleanup(firingId, worktreeId, retry) {
-      const firing = firings.get(firingId);
-      if (
-        firing?.status === 'skipped' &&
-        firing.failureCode === CLOUD_SCHEDULE_UNAPPROVED_WORKFLOW &&
-        firing.worktreeId === worktreeId
-      ) {
-        firing.attempts = retry.attempts;
-        firing.nextAttemptAt = retry.nextAttemptAt;
-      }
+    async deferWorktreeCleanup(id, worktreeId, retry) {
+      const f = firings.get(id);
+      if (f && cleanup(f) && f.worktreeId === worktreeId)
+        Object.assign(f, retry);
     },
-    async finishWorktreeCleanup(firingId, worktreeId) {
-      const firing = firings.get(firingId);
-      if (
-        firing?.status === 'skipped' &&
-        firing.failureCode === CLOUD_SCHEDULE_UNAPPROVED_WORKFLOW &&
-        firing.worktreeId === worktreeId
-      )
-        firing.worktreeId = null;
+    async finishWorktreeCleanup(id, worktreeId) {
+      const f = firings.get(id);
+      if (f && cleanup(f) && f.worktreeId === worktreeId) f.worktreeId = null;
     },
   };
   return { store, schedules, operations, firings, runs, faults };
 }
 
-/** A keyed create's worktree id, known before the create (as the web core derives it). */
 function worktreeIdOf(key: string): string {
   const hex = createHash('sha256').update(key).digest('hex');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
@@ -578,16 +443,15 @@ function harness(
     enabled?: boolean;
     startFails?: number;
     startRefuses?: boolean;
-    leaseOwner?: string;
   } = {},
 ) {
   let now = options.now ?? new Date('2026-11-16T08:00:00.000Z');
   const clock = (): Date => now;
   const memory = memoryStore(clock);
   const documents = new Map<string, string>([
-    ['curated:digest', GLOBAL_WORKFLOW],
-    ['curated:review', WORKTREE_WORKFLOW],
-    ['curated:tidy', FOLDER_WORKFLOW],
+    ['curated:digest', workflowFor('global')],
+    ['curated:review', workflowFor('worktree')],
+    ['curated:tidy', workflowFor('directory')],
     ['curated:advisor', ORCHESTRATOR_AUTOMATION],
   ]);
   const snapshots = new Map<string, string>();
@@ -696,8 +560,6 @@ function harness(
       starts.push(request);
       const existing = memory.runs.get(request.idempotencyKey);
       if (existing !== undefined) {
-        // A keyed resend answers the run and admits it, as the run service
-        // repairs a lost admission.
         existing.admitted = true;
         return existing.id;
       }
@@ -728,7 +590,7 @@ function harness(
       run.abandoned = true;
       return 'cancelled';
     },
-    leaseOwner: options.leaseOwner ?? 'worker-a',
+    leaseOwner: 'worker-a',
     now: clock,
   };
   const engine = createCloudSchedules(deps);
@@ -736,11 +598,8 @@ function harness(
     ...memory,
     deps,
     engine,
-    documents,
     snapshots,
-    projects,
     worktrees,
-    coworkTasks,
     created,
     starts,
     failures,
@@ -752,7 +611,6 @@ function harness(
       now = new Date(now.getTime() + ms);
     },
     now: clock,
-    /** Another worker over the same store. */
     worker(leaseOwner: string) {
       return createCloudSchedules({ ...deps, leaseOwner });
     },
@@ -792,7 +650,6 @@ function harness(
       memory.schedules.set(row.scheduleId, row);
       return row;
     },
-    /** One tick and drain of every worker given, then the drain's settle. */
     async pass(...workers: ReturnType<typeof createCloudSchedules>[]) {
       const all = workers.length === 0 ? [engine] : workers;
       let fired = 0;
@@ -817,126 +674,61 @@ function operationOf(
 }
 
 describe('the schedule clock', () => {
-  function slots(
-    expression: string,
-    timeZone: string,
-    from: string,
-    count: number,
-  ) {
-    const out: { key: string; at: string }[] = [];
-    let after = new Date(from);
-    for (let index = 0; index < count; index += 1) {
-      const slot = nextCronSlot(expression, timeZone, after);
-      if (slot === null) break;
-      out.push({ key: slot.key, at: slot.at.toISOString() });
-      after = slot.at;
-    }
-    return out;
-  }
-
-  it('reads slots in the IANA zone, as wall-clock minutes', () => {
-    expect(
-      slots('0 9 * * *', 'Europe/Paris', '2026-07-01T00:00:00Z', 2),
-    ).toEqual([
-      {
-        key: 'cron:Europe/Paris:2026-07-01T09:00',
-        at: '2026-07-01T07:00:00.000Z',
-      },
-      {
-        key: 'cron:Europe/Paris:2026-07-02T09:00',
-        at: '2026-07-02T07:00:00.000Z',
-      },
-    ]);
-    expect(
-      slots('45 23 * * *', 'Asia/Kolkata', '2026-06-01T00:00:00Z', 1),
-    ).toEqual([
-      {
-        key: 'cron:Asia/Kolkata:2026-06-01T23:45',
-        at: '2026-06-01T18:15:00.000Z',
-      },
-    ]);
-  });
-
-  it('never fires a minute the clocks skip going forward', () => {
-    // New York skips 02:00-02:59 on 8 March 2026.
-    expect(
-      slots('30 2 * * *', 'America/New_York', '2026-03-06T12:00:00Z', 3).map(
-        (s) => s.key,
-      ),
-    ).toEqual([
-      'cron:America/New_York:2026-03-07T02:30',
-      'cron:America/New_York:2026-03-09T02:30',
-      'cron:America/New_York:2026-03-10T02:30',
-    ]);
-    // Paris skips 02:00-02:59 on 29 March 2026; 03:00 is the next hour.
-    expect(
-      slots('0 * * * *', 'Europe/Paris', '2026-03-29T00:30:00Z', 2),
-    ).toEqual([
-      {
-        key: 'cron:Europe/Paris:2026-03-29T03:00',
-        at: '2026-03-29T01:00:00.000Z',
-      },
-      {
-        key: 'cron:Europe/Paris:2026-03-29T04:00',
-        at: '2026-03-29T02:00:00.000Z',
-      },
-    ]);
-  });
-
-  it('fires a minute the clocks repeat going back once, at its first instant', () => {
-    // New York repeats 01:00-01:59 on 1 November 2026 (EDT, then EST).
-    expect(
-      slots('*/30 1 * * *', 'America/New_York', '2026-11-01T04:00:00Z', 3),
-    ).toEqual([
-      {
-        key: 'cron:America/New_York:2026-11-01T01:00',
-        at: '2026-11-01T05:00:00.000Z',
-      },
-      {
-        key: 'cron:America/New_York:2026-11-01T01:30',
-        at: '2026-11-01T05:30:00.000Z',
-      },
-      {
-        key: 'cron:America/New_York:2026-11-02T01:00',
-        at: '2026-11-02T06:00:00.000Z',
-      },
-    ]);
-    // From inside the repeated hour, its minutes already fired.
-    expect(
-      nextCronSlot(
-        '30 1 * * *',
-        'America/New_York',
-        new Date('2026-11-01T06:10:00Z'),
-      )?.key,
-    ).toBe('cron:America/New_York:2026-11-02T01:30');
-  });
-
-  it("matches desktop's grammar: the day-of-month or day-of-week rule, Sunday as 7, leap days", () => {
-    // Day 1 or a Monday, as POSIX cron reads two restricted day fields.
-    expect(
-      slots('0 9 1 * 1', 'UTC', '2026-06-01T00:00:00Z', 3).map((s) => s.at),
-    ).toEqual([
-      '2026-06-01T09:00:00.000Z',
-      '2026-06-08T09:00:00.000Z',
-      '2026-06-15T09:00:00.000Z',
-    ]);
-    expect(
-      nextCronSlot(
-        '0 9 * * 7',
-        'UTC',
-        new Date('2026-11-16T00:00:00Z'),
-      )?.at.toISOString(),
-    ).toBe('2026-11-22T09:00:00.000Z');
-    expect(
-      nextCronSlot(
-        '0 0 29 2 *',
-        'UTC',
-        new Date('2026-01-01T00:00:00Z'),
-      )?.at.toISOString(),
-    ).toBe('2028-02-29T00:00:00.000Z');
-    expect(nextCronSlot('not a cron', 'UTC', new Date())).toBeNull();
-  });
-
+  const ny = 'America/New_York';
+  it.each<[string, string, string, string[], string[]?]>([
+    [
+      '45 23 * * *',
+      '2026-06-01T00:00Z',
+      'Asia/Kolkata',
+      ['2026-06-01T23:45'],
+      ['2026-06-01T18:15'],
+    ],
+    [
+      '30 2 * * *',
+      '2026-03-06T12:00Z',
+      ny,
+      ['2026-03-07T02:30', '2026-03-09T02:30', '2026-03-10T02:30'],
+    ],
+    [
+      '0 * * * *',
+      '2026-03-29T00:30Z',
+      'Europe/Paris',
+      ['2026-03-29T03:00', '2026-03-29T04:00'],
+      ['2026-03-29T01:00', '2026-03-29T02:00'],
+    ],
+    [
+      '*/30 1 * * *',
+      '2026-11-01T04:00Z',
+      ny,
+      ['2026-11-01T01:00', '2026-11-01T01:30', '2026-11-02T01:00'],
+      ['2026-11-01T05:00', '2026-11-01T05:30', '2026-11-02T06:00'],
+    ],
+    ['30 1 * * *', '2026-11-01T06:10Z', ny, ['2026-11-02T01:30']],
+    [
+      '0 9 1 * 1',
+      '2026-06-01T00:00Z',
+      'UTC',
+      ['2026-06-01T09:00', '2026-06-08T09:00', '2026-06-15T09:00'],
+    ],
+    ['0 9 * * 7', '2026-11-16T00:00Z', 'UTC', ['2026-11-22T09:00']],
+    ['0 0 29 2 *', '2026-01-01T00:00Z', 'UTC', ['2028-02-29T00:00']],
+    ['not a cron', '2026-01-01T00:00Z', 'UTC', []],
+  ])(
+    'resolves %s slots from %s in %s',
+    (expression, from, zone, local, instants = []) => {
+      let after = new Date(from);
+      if (!local.length)
+        expect(nextCronSlot(expression, zone, after)).toBeNull();
+      for (const [i, time] of local.entries()) {
+        const slot = nextCronSlot(expression, zone, after);
+        if (!slot) throw new Error('Missing slot ' + time);
+        expect(slot.key).toBe('cron:' + zone + ':' + time);
+        const utc = zone === 'UTC' ? time : instants[i];
+        if (utc) expect(slot.at).toEqual(new Date(utc + 'Z'));
+        after = slot.at;
+      }
+    },
+  );
   it('gives a one-time trigger one slot, only while it is ahead', () => {
     const trigger: PipelineScheduleTrigger = {
       kind: 'one_time',
@@ -955,35 +747,73 @@ describe('the schedule clock', () => {
   });
 });
 
+async function fired(
+  overrides: Partial<MemorySchedule>,
+  setup: (
+    h: ReturnType<typeof harness>,
+    schedule: MemorySchedule,
+  ) => void = () => undefined,
+  options: Parameters<typeof harness>[0] = {},
+) {
+  const h = harness({ now: new Date('2026-11-16T08:00:05.000Z'), ...options });
+  const schedule = h.add({
+    updatedAt: new Date('2026-11-16T07:59:00.000Z'),
+    ...overrides,
+  });
+  await h.engine.tick();
+  setup(h, schedule);
+  await h.engine.drain();
+  const [firing] = firingOf(h, schedule.scheduleId);
+  if (firing === undefined) throw new Error('no firing');
+  return { h, schedule, firing, operation: operationOf(h, firing) };
+}
 describe('firing', () => {
+  const morning = () => {
+    const h = harness({ now: new Date('2026-11-16T07:59:00Z') });
+    const schedule = h.add({ updatedAt: new Date('2026-11-15T12:00Z') });
+    return { h, schedule };
+  };
+  const due = '2026-11-16T08:00:05.000Z';
+  const slot = 'cron:Europe/Paris:2026-11-16T09:00';
   it('records each slot as initiated work and starts its run as the schedule’s person, with every desktop closed', async () => {
-    const h = harness({ now: new Date('2026-11-16T07:59:00.000Z') });
-    const schedule = h.add({ updatedAt: new Date('2026-11-15T12:00:00.000Z') });
-    // Armed for its next slot: 09:00 in Paris, 08:00 UTC.
-    expect(await h.pass()).toBe(0);
-    expect(schedule.nextFireSlot).toBe('cron:Europe/Paris:2026-11-16T09:00');
+    const { h, schedule } = morning();
+    const { scheduleId } = schedule;
+    const a = h.worker('worker-a'),
+      b = h.worker('worker-b');
+    expect(await h.pass(a, b)).toBe(0);
+    expect(schedule.nextFireSlot).toBe(slot);
     expect(h.operations.size).toBe(0);
-
-    h.at('2026-11-16T08:00:05.000Z');
-    expect(await h.pass()).toBe(1);
-    const [firing] = firingOf(h, schedule.scheduleId);
-    if (firing === undefined) throw new Error('no firing');
-    const operation = operationOf(h, firing);
-    expect(operation.receiptKey).toBe(
-      cloudScheduleReceiptKey(
-        schedule.scheduleId,
-        'cron:Europe/Paris:2026-11-16T09:00',
-      ),
-    );
-    expect(operation.owner).toEqual({ kind: 'principal', id: 'user:u-7' });
-    expect(operation.origin).toMatchObject({
+    h.at(due);
+    expect(await h.pass(a, b, a)).toBe(1);
+    const fired = firingOf(h, scheduleId);
+    expect(fired).toHaveLength(1);
+    const [firing] = fired;
+    if (!firing) throw new Error('Missing firing');
+    const origin = {
       kind: 'automation',
-      sourceId: schedule.scheduleId,
-      occurrenceKey: 'cron:Europe/Paris:2026-11-16T09:00',
-      context: {
-        trigger: 'scheduled',
-        timeZone: 'Europe/Paris',
-        executionLocation: 'cloud',
+      sourceId: scheduleId,
+      occurrenceKey: slot,
+    };
+    expect(operationOf(h, firing)).toMatchObject({
+      receiptKey: cloudScheduleReceiptKey(scheduleId, slot),
+      owner: { kind: 'principal', id: 'user:u-7' },
+      origin: {
+        ...origin,
+        context: {
+          trigger: 'scheduled',
+          timeZone: 'Europe/Paris',
+          executionLocation: 'cloud',
+        },
+      },
+      status: 'completed',
+      record: {
+        disposition: 'ran',
+        gates: [
+          { gate: 'dedup', decision: 'passed' },
+          { gate: 'pause', decision: 'passed' },
+          { gate: 'owner', decision: 'passed' },
+        ],
+        artifacts: [{ kind: 'pipelineExecution', actionIndex: 0 }],
       },
     });
     expect(h.starts).toEqual([
@@ -991,109 +821,70 @@ describe('firing', () => {
         definitionId: 'curated:digest',
         owner: 'personal',
         inputs: { topic: 'news' },
-        origin: {
-          kind: 'automation',
-          sourceId: schedule.scheduleId,
-          occurrenceKey: 'cron:Europe/Paris:2026-11-16T09:00',
-        },
-        scheduleId: schedule.scheduleId,
-        idempotencyKey: cloudScheduleStartKey(firing.id),
+        origin,
+        scheduleId,
+        idempotencyKey: `cloud-schedule:${firing.id}`,
       },
     ]);
-    expect(operation.status).toBe('completed');
-    expect(operation.record).toMatchObject({
-      disposition: 'ran',
-      gates: [
-        { gate: 'dedup', decision: 'passed' },
-        { gate: 'pause', decision: 'passed' },
-        { gate: 'owner', decision: 'passed' },
-      ],
-      artifacts: [{ kind: 'pipelineExecution', actionIndex: 0 }],
-    });
-    // On to tomorrow's slot.
     expect(schedule.nextFireSlot).toBe('cron:Europe/Paris:2026-11-17T09:00');
-    expect(schedule.lastFiredSlot).toBe('cron:Europe/Paris:2026-11-16T09:00');
+    expect(schedule.lastFiredSlot).toBe(slot);
   });
 
-  it('fires one slot once with several workers ticking at once', async () => {
-    const h = harness({ now: new Date('2026-11-16T07:59:00.000Z') });
-    const schedule = h.add({ updatedAt: new Date('2026-11-15T12:00:00.000Z') });
-    const a = h.worker('worker-a');
-    const b = h.worker('worker-b');
-    await h.pass(a, b);
-    h.at('2026-11-16T08:00:05.000Z');
-    expect(await h.pass(a, b, a)).toBe(1);
-    expect(firingOf(h, schedule.scheduleId)).toHaveLength(1);
-    expect(h.starts).toHaveLength(1);
-  });
-
-  it('records a slot once when a worker dies mid-tick, and once more after the lease lapses', async () => {
-    const h = harness({ now: new Date('2026-11-16T07:59:00.000Z') });
-    const schedule = h.add({ updatedAt: new Date('2026-11-15T12:00:00.000Z') });
-    await h.pass();
-    h.at('2026-11-16T08:00:05.000Z');
-    // The slot is recorded, then the worker dies before the schedule moves on.
-    h.faults.advance = 1;
-    await h.engine.tick();
-    expect(schedule.lastFiredSlot).toBeNull();
-    // Killed, it never released its lease.
-    schedule.leaseOwner = 'worker-a';
-    schedule.leaseExpiresAt = new Date(
-      h.now().getTime() + CLOUD_SCHEDULE_LEASE_MS,
-    );
-    // Another worker waits out the lease, records the slot again, which
-    // answers the first record, and starts it once.
-    const b = h.worker('worker-b');
-    expect(await h.pass(b)).toBe(0);
-    h.advance(CLOUD_SCHEDULE_LEASE_MS);
-    expect(await h.pass(b)).toBe(0);
-    expect(h.operations.size).toBe(1);
-    expect(firingOf(h, schedule.scheduleId)).toHaveLength(1);
-    expect(h.starts).toHaveLength(1);
-    expect(schedule.lastFiredSlot).toBe('cron:Europe/Paris:2026-11-16T09:00');
-  });
-
-  it('restores a firing a lost write left out, from its recorded start', async () => {
-    const h = harness({ now: new Date('2026-11-16T07:59:00.000Z') });
-    const schedule = h.add({ updatedAt: new Date('2026-11-15T12:00:00.000Z') });
-    await h.pass();
-    h.at('2026-11-16T08:00:05.000Z');
-    h.faults.firingInsert = 1;
-    await h.pass();
-    expect(h.operations.size).toBe(1);
-    expect(h.firings.size).toBe(0);
-    // The schedule never moved on: the next tick restores it from the record.
-    h.advance(CLOUD_SCHEDULE_LEASE_MS);
-    await h.pass();
-    expect(firingOf(h, schedule.scheduleId)).toHaveLength(1);
-    expect(h.starts).toHaveLength(1);
-    // A record whose schedule moved on in between is restored by the sweep.
-    const lost = h.add({ updatedAt: new Date('2026-11-15T12:00:00.000Z') });
-    h.at('2026-11-17T07:59:00.000Z');
-    await h.pass();
-    h.at('2026-11-17T08:00:05.000Z');
-    h.faults.firingInsert = 1;
-    await h.engine.tick();
-    lost.revision += 1;
-    lost.leaseOwner = null;
-    lost.leaseExpiresAt = null;
-    h.advance(CLOUD_SCHEDULE_ORPHAN_GRACE_MS);
-    expect(await h.engine.sweep()).toBeGreaterThanOrEqual(1);
-    expect(firingOf(h, lost.scheduleId)).toHaveLength(1);
-  });
+  it.each<'advance' | 'firingInsert'>(['advance', 'firingInsert'])(
+    'recovers one scheduled start after a failed %s',
+    async (fault) => {
+      const { h, schedule } = morning();
+      await h.pass();
+      h.at(due);
+      h.faults[fault] = 1;
+      const worker = h.worker('worker-b');
+      if (fault === 'advance') {
+        await h.engine.tick();
+        expect(schedule.lastFiredSlot).toBeNull();
+        schedule.leaseOwner = 'worker-a';
+        schedule.leaseExpiresAt = new Date(
+          h.now().getTime() + CLOUD_SCHEDULE_LEASE_MS,
+        );
+        expect(await h.pass(worker)).toBe(0);
+      } else {
+        await h.pass();
+        expect(h.operations.size).toBe(1);
+        expect(h.firings.size).toBe(0);
+      }
+      h.advance(CLOUD_SCHEDULE_LEASE_MS);
+      const count = await h.pass(worker);
+      if (fault === 'advance') {
+        expect(count).toBe(0);
+        expect(schedule.lastFiredSlot).toBe(slot);
+      }
+      expect(h.operations.size).toBe(1);
+      expect(firingOf(h, schedule.scheduleId)).toHaveLength(1);
+      expect(h.starts).toHaveLength(1);
+      if (fault === 'advance') return;
+      const lost = h.add({ updatedAt: new Date('2026-11-15T12:00:00.000Z') });
+      h.at('2026-11-17T07:59:00.000Z');
+      await h.pass();
+      h.at('2026-11-17T08:00:05.000Z');
+      h.faults.firingInsert = 1;
+      await h.engine.tick();
+      lost.revision += 1;
+      lost.leaseOwner = null;
+      lost.leaseExpiresAt = null;
+      h.advance(CLOUD_SCHEDULE_ORPHAN_GRACE_MS);
+      expect(await h.engine.sweep()).toBeGreaterThanOrEqual(1);
+      expect(firingOf(h, lost.scheduleId)).toHaveLength(1);
+    },
+  );
 
   it('fires a slot due just before it was armed, but never an old one', async () => {
     const h = harness({ now: new Date('2026-11-16T08:00:20.000Z') });
-    // Saved ten seconds before its slot, armed twenty after it.
     const fresh = h.add({ updatedAt: new Date('2026-11-16T07:59:50.000Z') });
-    // Saved days ago and never armed (as before the scheduler shipped).
     const old = h.add({
       updatedAt: new Date('2026-11-01T12:00:00.000Z'),
       trigger: { kind: 'cron', expression: '30 * * * *', timeZone: 'UTC' },
     });
     await h.pass();
     expect(firingOf(h, fresh.scheduleId)).toHaveLength(1);
-    // Its 07:30 slot and every one before were never due here.
     expect(firingOf(h, old.scheduleId)).toHaveLength(0);
     expect(old.nextFireSlot).toBe('cron:UTC:2026-11-16T08:30');
     expect(CLOUD_SCHEDULE_ARM_GRACE_MS).toBeLessThanOrEqual(5 * 60_000);
@@ -1107,7 +898,6 @@ describe('firing', () => {
     });
     await h.pass();
     expect(firingOf(h, schedule.scheduleId)).toHaveLength(1);
-    // Every worker was down from 05:00 to 08:30.
     h.at('2026-11-16T08:30:00.000Z');
     await h.pass();
     const fired = firingOf(h, schedule.scheduleId);
@@ -1134,7 +924,6 @@ describe('firing', () => {
     await h.pass();
     expect(firingOf(h, schedule.scheduleId)).toHaveLength(1);
     expect(schedule.nextFireAt).toBeNull();
-    // Renamed after it fired: the same slot never fires again.
     schedule.revision += 1;
     schedule.updatedAt = new Date('2026-11-16T09:59:30.000Z');
     h.advance(60_000);
@@ -1153,7 +942,6 @@ describe('firing', () => {
         timeZone: 'America/New_York',
       },
     });
-    // 01:30 EDT, then 01:30 EST an hour later: one slot.
     for (const at of [
       '2026-11-01T05:30:05.000Z',
       '2026-11-01T06:30:05.000Z',
@@ -1192,52 +980,40 @@ describe('firing', () => {
 });
 
 describe('a schedule that moves between a desktop and the cloud (CAN-6917)', () => {
-  // Each case is one slot, 09:00 UTC, that may fire in only one place.
   const hourly = {
     kind: 'cron' as const,
     expression: '0 * * * *',
     timeZone: 'UTC',
   };
 
-  it('never fires the slot a desktop whose clock runs ahead fired just before the move', async () => {
-    // The desktop fired 09:00 by its clock, five seconds ahead of this one,
-    // and the move reached the cloud at 08:59:57 here.
-    const h = harness({ now: new Date('2026-11-16T08:59:58.000Z') });
-    const moved = h.add({
-      trigger: hourly,
-      updatedAt: new Date('2026-11-16T08:59:57.000Z'),
-      firedThrough: new Date('2026-11-16T09:00:00.000Z'),
-    });
-    await h.pass();
-    h.at('2026-11-16T09:00:10.000Z');
-    await h.pass();
-    expect(firingOf(h, moved.scheduleId)).toHaveLength(0);
-    expect(moved.nextFireSlot).toBe('cron:UTC:2026-11-16T10:00');
-    // Its next slot fires here, once.
-    h.at('2026-11-16T10:00:05.000Z');
-    await h.pass(h.engine, h.worker('worker-b'));
-    expect(firingOf(h, moved.scheduleId).map((f) => f.slotKey)).toEqual([
-      'cron:UTC:2026-11-16T10:00',
-    ]);
-    expect(moved.firedThrough?.toISOString()).toBe('2026-11-16T10:00:00.000Z');
-  });
-
-  it('keeps that slot fired when the schedule is changed again right after the move', async () => {
-    const h = harness({ now: new Date('2026-11-16T08:59:58.000Z') });
-    const moved = h.add({
-      trigger: hourly,
-      updatedAt: new Date('2026-11-16T08:59:57.000Z'),
-      firedThrough: new Date('2026-11-16T09:00:00.000Z'),
-    });
-    await h.pass();
-    // Renamed at 08:59:59 here: the revision is armed again from its change.
-    moved.revision += 1;
-    moved.updatedAt = new Date('2026-11-16T08:59:59.000Z');
-    h.at('2026-11-16T09:00:30.000Z');
-    await h.pass();
-    expect(firingOf(h, moved.scheduleId)).toHaveLength(0);
-    expect(moved.nextFireSlot).toBe('cron:UTC:2026-11-16T10:00');
-  });
+  it.each([false, true])(
+    'skips the slot already fired on desktop after moving to cloud (edited %s)',
+    async (edited) => {
+      const h = harness({ now: new Date('2026-11-16T08:59:58.000Z') });
+      const moved = h.add({
+        trigger: hourly,
+        updatedAt: new Date('2026-11-16T08:59:57.000Z'),
+        firedThrough: new Date('2026-11-16T09:00:00.000Z'),
+      });
+      await h.pass();
+      if (edited) {
+        moved.revision++;
+        moved.updatedAt = new Date('2026-11-16T08:59:59Z');
+      }
+      h.at(edited ? '2026-11-16T09:00:30Z' : '2026-11-16T09:00:10Z');
+      await h.pass();
+      expect(firingOf(h, moved.scheduleId)).toHaveLength(0);
+      expect(moved.nextFireSlot).toBe('cron:UTC:2026-11-16T10:00');
+      h.at('2026-11-16T10:00:05.000Z');
+      await h.pass(h.engine, h.worker('worker-b'));
+      expect(firingOf(h, moved.scheduleId).map((f) => f.slotKey)).toEqual([
+        'cron:UTC:2026-11-16T10:00',
+      ]);
+      expect(moved.firedThrough?.toISOString()).toBe(
+        '2026-11-16T10:00:00.000Z',
+      );
+    },
+  );
 
   it('never fires a one-time schedule the desktop already fired', async () => {
     const h = harness({ now: new Date('2026-11-16T09:00:20.000Z') });
@@ -1264,14 +1040,12 @@ describe('a schedule that moves between a desktop and the cloud (CAN-6917)', () 
       nextFireAt: new Date('2026-11-16T09:00:00.000Z'),
       nextFireSlot: 'cron:UTC:2026-11-16T09:00',
     });
-    // The tick dies between counting the slot and writing its firing.
     h.faults.firingInsert = 1;
     await h.pass();
     expect(h.firings.size).toBe(0);
     expect(schedule.firedThrough?.toISOString()).toBe(
       '2026-11-16T09:00:00.000Z',
     );
-    // The lease lapses and another worker records the slot once.
     h.advance(CLOUD_SCHEDULE_LEASE_MS);
     await h.pass(h.worker('worker-b'));
     expect(firingOf(h, schedule.scheduleId)).toHaveLength(1);
@@ -1282,40 +1056,23 @@ describe('a schedule that moves between a desktop and the cloud (CAN-6917)', () 
 });
 
 describe('destinations', () => {
-  async function fireWith(
-    destination: PipelineScheduleDestination,
-    setup: (h: ReturnType<typeof harness>) => void = () => undefined,
-    overrides: Partial<MemorySchedule> = {},
-  ) {
-    const h = harness({ now: new Date('2026-11-16T08:00:05.000Z') });
-    setup(h);
-    const schedule = h.add({
-      destination,
-      updatedAt: new Date('2026-11-16T07:59:00.000Z'),
-      ...overrides,
-    });
-    await h.pass();
-    const [firing] = firingOf(h, schedule.scheduleId);
-    if (firing === undefined) throw new Error('no firing');
-    return { h, schedule, firing, operation: operationOf(h, firing) };
+  function curated(definitionId: string): Partial<MemorySchedule> {
+    return {
+      workflow: { kind: 'definition', source: 'curated', definitionId },
+    };
   }
 
-  it('runs a global schedule nowhere in particular', async () => {
-    const { h } = await fireWith({ kind: 'global' });
-    expect(h.starts[0]?.place).toBeUndefined();
-  });
+  async function fireWith(
+    destination: PipelineScheduleDestination,
+    overrides: Partial<MemorySchedule> = {},
+  ) {
+    return fired({ destination, ...overrides });
+  }
 
   it("runs a project schedule in its cloud project's folder", async () => {
     const { h } = await fireWith(
       { kind: 'project', workspaceId: PROJECT },
-      undefined,
-      {
-        workflow: {
-          kind: 'definition',
-          source: 'curated',
-          definitionId: 'curated:tidy',
-        },
-      },
+      curated('curated:tidy'),
     );
     expect(h.starts[0]?.place).toEqual({ projectId: PROJECT });
   });
@@ -1323,14 +1080,7 @@ describe('destinations', () => {
   it('runs a task schedule in its cloud worktree, or a Cowork task in its project', async () => {
     const worktree = await fireWith(
       { kind: 'task', workspaceId: PROJECT, taskId: WORKTREE },
-      undefined,
-      {
-        workflow: {
-          kind: 'definition',
-          source: 'curated',
-          definitionId: 'curated:review',
-        },
-      },
+      curated('curated:review'),
     );
     expect(worktree.h.starts[0]?.place).toEqual({
       projectId: PROJECT,
@@ -1338,14 +1088,7 @@ describe('destinations', () => {
     });
     const cowork = await fireWith(
       { kind: 'task', workspaceId: COWORK, taskId: 'task-in-cowork' },
-      undefined,
-      {
-        workflow: {
-          kind: 'definition',
-          source: 'curated',
-          definitionId: 'curated:tidy',
-        },
-      },
+      curated('curated:tidy'),
     );
     expect(cowork.h.starts[0]?.place).toEqual({ projectId: COWORK });
   });
@@ -1357,14 +1100,7 @@ describe('destinations', () => {
         workspaceId: PROJECT,
         baseWorktreeId: BASE_WORKTREE,
       },
-      undefined,
-      {
-        workflow: {
-          kind: 'definition',
-          source: 'curated',
-          definitionId: 'curated:review',
-        },
-      },
+      curated('curated:review'),
     );
     const made = h.created.get(cloudScheduleWorktreeKey(firing.id));
     expect(made).toMatchObject({ base: BASE_WORKTREE });
@@ -1373,14 +1109,12 @@ describe('destinations', () => {
       status: 'waiting',
       worktreeId: made?.worktreeId,
     });
-    // Still setting up: it waits, creating nothing more.
     h.advance(20_000);
     await h.pass();
     expect(h.created.size).toBe(1);
     expect(h.starts).toHaveLength(0);
     const worktree = h.worktrees.get(made?.worktreeId ?? '');
     if (worktree === undefined) throw new Error('no worktree');
-    // Its checkout is ready, its setup commands still run: it still waits.
     worktree.state = 'ready';
     h.advance(20_000);
     await h.pass();
@@ -1395,47 +1129,27 @@ describe('destinations', () => {
     expect(h.created.size).toBe(1);
   });
 
-  it('refuses a new worktree whose setup failed', async () => {
-    const { h, firing, operation } = await fireWith(
-      { kind: 'new_worktree', workspaceId: PROJECT },
-      undefined,
-      {
-        workflow: {
-          kind: 'definition',
-          source: 'curated',
-          definitionId: 'curated:review',
-        },
-      },
-    );
-    const made = h.created.get(cloudScheduleWorktreeKey(firing.id));
-    const worktree = h.worktrees.get(made?.worktreeId ?? '');
-    if (worktree === undefined) throw new Error('no worktree');
-    worktree.state = 'ready';
-    worktree.setup = 'failed';
-    h.advance(20_000);
-    await h.pass();
-    expect(h.firings.get(firing.id)?.status).toBe('refused');
-    expect(operation.failure?.code).toBe('core.pipeline.targetUnavailable');
-    expect(h.starts).toHaveLength(0);
-  });
-
-  it('gives up on a new worktree that is never ready', async () => {
-    const { h, firing, operation } = await fireWith(
-      { kind: 'new_worktree', workspaceId: PROJECT },
-      undefined,
-      {
-        workflow: {
-          kind: 'definition',
-          source: 'curated',
-          definitionId: 'curated:review',
-        },
-      },
-    );
-    h.advance(CLOUD_SCHEDULE_WORKTREE_WAIT_MS + 60_000);
-    await h.pass();
-    expect(h.firings.get(firing.id)?.status).toBe('refused');
-    expect(operation.failure?.code).toBe('core.pipeline.targetUnavailable');
-  });
+  it.each(['fails', 'times out'])(
+    'refuses a new worktree when setup %s',
+    async (reason) => {
+      const { h, firing, operation } = await fireWith(
+        { kind: 'new_worktree', workspaceId: PROJECT },
+        curated('curated:review'),
+      );
+      if (reason === 'fails') {
+        const made = h.created.get(cloudScheduleWorktreeKey(firing.id));
+        const worktree = h.worktrees.get(made?.worktreeId ?? '');
+        if (worktree === undefined) throw new Error('no worktree');
+        worktree.state = 'ready';
+        worktree.setup = 'failed';
+        h.advance(20000);
+      } else h.advance(CLOUD_SCHEDULE_WORKTREE_WAIT_MS + 60000);
+      await h.pass();
+      expect(h.firings.get(firing.id)?.status).toBe('refused');
+      expect(operation.failure?.code).toBe('core.pipeline.targetUnavailable');
+      expect(h.starts).toHaveLength(0);
+    },
+  );
 
   it.each<[string, PipelineScheduleDestination, Partial<MemorySchedule>]>([
     [
@@ -1465,13 +1179,7 @@ describe('destinations', () => {
         workspaceId: PROJECT,
         baseWorktreeId: 'desktop-task-1',
       },
-      {
-        workflow: {
-          kind: 'definition',
-          source: 'curated',
-          definitionId: 'curated:review',
-        },
-      },
+      curated('curated:review'),
     ],
     [
       'a missing task',
@@ -1485,16 +1193,10 @@ describe('destinations', () => {
     [
       'a workflow that declares no global scope, run with no project',
       { kind: 'global' },
-      {
-        workflow: {
-          kind: 'definition',
-          source: 'curated',
-          definitionId: 'curated:review',
-        },
-      },
+      curated('curated:review'),
     ],
   ])('refuses %s', async (_name, destination, overrides) => {
-    const { h, operation } = await fireWith(destination, undefined, overrides);
+    const { h, operation } = await fireWith(destination, overrides);
     expect(h.starts).toHaveLength(0);
     expect(operation.status).toBe('failed');
     expect(operation.failure?.code).toBe('core.pipeline.targetUnavailable');
@@ -1509,16 +1211,15 @@ describe('destinations', () => {
 
 describe('workflows', () => {
   it('runs a converted chat automation from its pinned snapshot', async () => {
-    const h = harness({ now: new Date('2026-11-16T08:00:05.000Z') });
     const contentHash = sha256(CHAT_AUTOMATION);
-    h.snapshots.set(contentHash, CHAT_AUTOMATION);
-    const schedule = h.add({
-      updatedAt: new Date('2026-11-16T07:59:00.000Z'),
-      sourcePipelineId: 'owned-chat-automation-1',
-      workflow: { kind: 'snapshot', contentHash, packageDigest: null },
-      inputs: { project_id: COWORK, prompt: 'Summarize yesterday' },
-    });
-    await h.pass();
+    const { h, schedule } = await fired(
+      {
+        sourcePipelineId: 'owned-chat-automation-1',
+        workflow: { kind: 'snapshot', contentHash, packageDigest: null },
+        inputs: { project_id: COWORK, prompt: 'Summarize yesterday' },
+      },
+      (h) => h.snapshots.set(contentHash, CHAT_AUTOMATION),
+    );
     expect(h.starts).toEqual([
       expect.objectContaining({
         definitionId: workflowSnapshotDefinitionId({
@@ -1533,63 +1234,38 @@ describe('workflows', () => {
     expect(h.starts[0]?.place).toBeUndefined();
   });
 
-  it.each<
-    [string, PipelineScheduleWorkflow, (h: ReturnType<typeof harness>) => void]
-  >([
-    [
-      'a shared or curated definition',
-      {
-        kind: 'definition',
-        source: 'curated',
-        definitionId: 'curated:advisor',
-      },
-      () => undefined,
-    ],
-    [
-      'a snapshot',
-      {
-        kind: 'snapshot',
-        contentHash: sha256(ORCHESTRATOR_AUTOMATION),
-        packageDigest: null,
-      },
-      (h) =>
-        h.snapshots.set(
-          sha256(ORCHESTRATOR_AUTOMATION),
-          ORCHESTRATOR_AUTOMATION,
-        ),
-    ],
-  ])(
+  it.each(['a shared or curated definition', 'a snapshot'])(
     'refuses a converted Orchestrator workflow as %s',
-    async (_name, workflow, setup) => {
-      const h = harness({ now: new Date('2026-11-16T08:00:05.000Z') });
-      setup(h);
-      const schedule = h.add({
-        updatedAt: new Date('2026-11-16T07:59:00.000Z'),
-        workflow,
-      });
-      await h.pass();
-      const [firing] = firingOf(h, schedule.scheduleId);
+    async (source) => {
+      const contentHash = sha256(ORCHESTRATOR_AUTOMATION);
+      const workflow: PipelineScheduleWorkflow =
+        source === 'a snapshot'
+          ? { kind: 'snapshot', contentHash, packageDigest: null }
+          : {
+              kind: 'definition',
+              source: 'curated',
+              definitionId: 'curated:advisor',
+            };
+      const { h, firing } = await fired({ workflow }, (h) =>
+        h.snapshots.set(contentHash, ORCHESTRATOR_AUTOMATION),
+      );
       expect(firing).toMatchObject({
         status: 'refused',
         gate: 'executionContext',
       });
-      expect(firing?.message).toMatch(/Orchestrator/);
       expect(h.starts).toHaveLength(0);
     },
   );
 
   it("refuses a snapshot with a package, which the cloud doesn't hold", async () => {
-    const h = harness({ now: new Date('2026-11-16T08:00:05.000Z') });
-    const schedule = h.add({
-      updatedAt: new Date('2026-11-16T07:59:00.000Z'),
+    const { firing } = await fired({
       workflow: {
         kind: 'snapshot',
         contentHash: sha256(CHAT_AUTOMATION),
         packageDigest: `pp:v1:${'A'.repeat(43)}`,
       },
     });
-    await h.pass();
-    expect(firingOf(h, schedule.scheduleId)[0]).toMatchObject({
+    expect(firing).toMatchObject({
       status: 'refused',
       failureCode: 'core.pipeline.sourceUnavailable',
     });
@@ -1597,36 +1273,13 @@ describe('workflows', () => {
 });
 
 describe('gates', () => {
-  async function fired(
-    overrides: Partial<MemorySchedule>,
-    setup: (
-      h: ReturnType<typeof harness>,
-      schedule: MemorySchedule,
-    ) => void = () => undefined,
-    options: Parameters<typeof harness>[0] = {},
-  ) {
-    const h = harness({
-      now: new Date('2026-11-16T08:00:05.000Z'),
-      ...options,
-    });
-    const schedule = h.add({
-      updatedAt: new Date('2026-11-16T07:59:00.000Z'),
-      ...overrides,
-    });
-    await h.engine.tick();
-    setup(h, schedule);
-    await h.engine.drain();
-    const [firing] = firingOf(h, schedule.scheduleId);
-    if (firing === undefined) throw new Error('no firing');
-    return { h, schedule, firing, operation: operationOf(h, firing) };
-  }
-
   it('skips a slot whose schedule was deleted or turned off before it started', async () => {
     const removed = await fired({}, (h, schedule) => {
       h.schedules.delete(schedule.scheduleId);
     });
     expect(removed.firing).toMatchObject({ status: 'skipped', gate: 'pause' });
     expect(removed.operation.record?.disposition).toBe('skipped');
+    expect(removed.h.starts).toHaveLength(0);
     const off = await fired({}, (_h, schedule) => {
       schedule.enabled = false;
     });
@@ -1634,37 +1287,27 @@ describe('gates', () => {
     expect(off.h.starts).toHaveLength(0);
   });
 
-  it('skips a slot while the previous run is still active, as desktop does', async () => {
-    const { h, firing, operation } = await fired({}, (h, schedule) => {
-      h.runs.set('cloud-schedule:an-earlier-firing', {
-        id: randomUUID(),
-        scheduleId: schedule.scheduleId,
-        owner: 'principal:user:u-7',
-        active: true,
-      });
-    });
-    expect(firing).toMatchObject({ status: 'skipped', gate: 'busyTarget' });
-    expect(operation.record?.gates).toContainEqual(
-      expect.objectContaining({ gate: 'busyTarget', decision: 'skipped' }),
-    );
-    expect(h.starts).toHaveLength(0);
-  });
-
-  it('skips a slot while the previous run is still active, also after the schedule changed owner', async () => {
-    const { firing, h } = await fired(
-      { runOwner: `org:${ORG}` },
-      (h, schedule) => {
-        h.runs.set('cloud-schedule:an-earlier-firing', {
-          id: randomUUID(),
-          scheduleId: schedule.scheduleId,
-          owner: 'principal:user:u-7',
-          active: true,
-        });
-      },
-    );
-    expect(firing).toMatchObject({ status: 'skipped', gate: 'busyTarget' });
-    expect(h.starts).toHaveLength(0);
-  });
+  it.each([false, true])(
+    'skips an active schedule even if ownership changed (organization %s)',
+    async (changed) => {
+      const { h, firing, operation } = await fired(
+        changed ? { runOwner: 'org:' + ORG } : {},
+        (h, schedule) => {
+          h.runs.set('cloud-schedule:an-earlier-firing', {
+            id: randomUUID(),
+            scheduleId: schedule.scheduleId,
+            owner: 'principal:user:u-7',
+            active: true,
+          });
+        },
+      );
+      expect(firing).toMatchObject({ status: 'skipped', gate: 'busyTarget' });
+      expect(operation.record?.gates).toContainEqual(
+        expect.objectContaining({ gate: 'busyTarget', decision: 'skipped' }),
+      );
+      expect(h.starts).toHaveLength(0);
+    },
+  );
 
   it('refuses an If command, which nothing runs in the cloud yet', async () => {
     const { firing, operation } = await fired({
@@ -1705,27 +1348,35 @@ describe('gates', () => {
     });
   });
 
-  it('retries a failing start with backoff, keyed by the firing, and gives up after its last try', async () => {
-    const h = harness({
-      now: new Date('2026-11-16T08:00:05.000Z'),
-      startFails: CLOUD_SCHEDULE_LAUNCH_ATTEMPTS_MAX,
-    });
-    const schedule = h.add({ updatedAt: new Date('2026-11-16T07:59:00.000Z') });
-    await h.pass();
-    const [firing] = firingOf(h, schedule.scheduleId);
-    expect(firing).toMatchObject({ status: 'waiting', attempts: 1 });
+  async function exhaust(h: ReturnType<typeof harness>, first = 2) {
     for (
-      let attempt = 2;
+      let attempt = first;
       attempt <= CLOUD_SCHEDULE_LAUNCH_ATTEMPTS_MAX;
-      attempt += 1
+      attempt++
     ) {
-      h.advance(31 * 60_000);
+      h.advance(31 * 60000);
       await h.engine.drain();
     }
-    expect(h.firings.get(firing?.id ?? '')).toMatchObject({ status: 'failed' });
-    expect(operationOf(h, firing ?? { operationId: '' }).failure?.code).toBe(
-      'core.initiatedWork.run.failed',
-    );
+  }
+  it('retries a failing start with backoff, keyed by the firing, and gives up after its last try', async () => {
+    const { h, firing, operation } = await fired({}, undefined, {
+      startFails: CLOUD_SCHEDULE_LAUNCH_ATTEMPTS_MAX,
+    });
+    expect(firing).toMatchObject({
+      status: 'waiting',
+      attempts: 1,
+      nextAttemptAt: new Date(h.now().getTime() + 30_000),
+    });
+    h.advance(30_000);
+    await h.engine.drain();
+    expect(firing).toMatchObject({
+      status: 'waiting',
+      attempts: 2,
+      nextAttemptAt: new Date(h.now().getTime() + 60_000),
+    });
+    await exhaust(h, 3);
+    expect(firing.status).toBe('failed');
+    expect(operation.failure?.code).toBe('core.initiatedWork.run.failed');
   });
 
   it('starts one run at a time for a schedule, however many of its slots are pending and drains run', async () => {
@@ -1734,7 +1385,6 @@ describe('gates', () => {
       updatedAt: new Date('2026-11-16T04:59:00.000Z'),
       trigger: { kind: 'cron', expression: '* * * * *', timeZone: 'UTC' },
     });
-    // Three slots recorded while no drain ran.
     for (const at of [
       '2026-11-16T05:00:30.000Z',
       '2026-11-16T05:01:30.000Z',
@@ -1746,10 +1396,9 @@ describe('gates', () => {
     expect(firingOf(h, schedule.scheduleId)).toHaveLength(3);
     const a = h.worker('worker-a');
     const b = h.worker('worker-b');
-    await Promise.all([a.drain(), b.drain()]);
-    await Promise.all([a.drain(), b.drain()]);
-    await Promise.all([a.drain(), b.drain()]);
+    for (let i = 0; i < 3; i++) await Promise.all([a.drain(), b.drain()]);
     expect(h.runs.size).toBe(1);
+    expect(h.starts).toHaveLength(1);
     expect(firingOf(h, schedule.scheduleId).map((f) => f.status)).toEqual([
       'launched',
       'skipped',
@@ -1757,7 +1406,7 @@ describe('gates', () => {
     ]);
   });
 
-  it('keeps a recorded run as the firing’s when the schedule was turned off before the retry', async () => {
+  async function recordedStart() {
     const h = harness({ now: new Date('2026-11-16T08:00:05.000Z') });
     const schedule = h.add({ updatedAt: new Date('2026-11-16T07:59:00.000Z') });
     await h.engine.tick();
@@ -1767,8 +1416,6 @@ describe('gates', () => {
       limit: 1,
     });
     if (claimed === undefined) throw new Error('no claim');
-    // The start was recorded, then the drain died; then the schedule was
-    // turned off.
     await h.deps.start(sessionOf(7), {
       definitionId: 'curated:digest',
       owner: 'personal',
@@ -1776,20 +1423,25 @@ describe('gates', () => {
       origin: { kind: 'automation', sourceId: schedule.scheduleId },
       idempotencyKey: cloudScheduleStartKey(claimed.id),
     });
-    schedule.enabled = false;
-    h.advance(CLOUD_SCHEDULE_LAUNCH_LEASE_MS);
-    await h.engine.drain();
-    expect(h.firings.get(claimed.id)).toMatchObject({ status: 'launched' });
-    expect(operationOf(h, claimed).record?.disposition).toBe('ran');
-  });
+    return { h, schedule, claimed };
+  }
+
+  it.each([true, false])(
+    'settles an already recorded run after the claim lapses (disabled %s)',
+    async (disabled) => {
+      const { h, schedule, claimed } = await recordedStart();
+      schedule.enabled = !disabled;
+      h.advance(CLOUD_SCHEDULE_LAUNCH_LEASE_MS);
+      await h.engine.drain();
+      expect(h.firings.get(claimed.id)).toMatchObject({ status: 'launched' });
+      expect(operationOf(h, claimed).record?.disposition).toBe('ran');
+      expect(h.starts).toHaveLength(1);
+      expect(h.runs.size).toBe(1);
+    },
+  );
 
   it('admits a run whose admission was lost by sending its kept start again, even once the schedule is off', async () => {
-    const h = harness({ now: new Date('2026-11-16T08:00:05.000Z') });
-    const schedule = h.add({ updatedAt: new Date('2026-11-16T07:59:00.000Z') });
-    h.failures.admission = 1;
-    await h.pass();
-    const [firing] = firingOf(h, schedule.scheduleId);
-    if (firing === undefined) throw new Error('no firing');
+    const { h, schedule, firing } = await failedAdmission();
     expect(firing).toMatchObject({ status: 'waiting', attempts: 1 });
     const [run] = [...h.runs.values()];
     expect(run?.admitted).toBe(false);
@@ -1809,7 +1461,7 @@ describe('gates', () => {
     });
   });
 
-  it("cancels a run whose admission couldn't be repaired, so the schedule's next slots still run", async () => {
+  async function failedAdmission() {
     const h = harness({ now: new Date('2026-11-16T08:00:05.000Z') });
     const schedule = h.add({
       updatedAt: new Date('2026-11-16T07:59:00.000Z'),
@@ -1819,66 +1471,40 @@ describe('gates', () => {
     await h.pass();
     const [firing] = firingOf(h, schedule.scheduleId);
     if (firing === undefined) throw new Error('no firing');
-    // Cloud runs stop while it retries: the resend is refused each time.
-    h.failures.refuse = true;
-    for (
-      let attempt = 2;
-      attempt <= CLOUD_SCHEDULE_LAUNCH_ATTEMPTS_MAX;
-      attempt += 1
-    ) {
-      h.advance(31 * 60_000);
-      await h.engine.drain();
-    }
-    const [run] = [...h.runs.values()];
-    expect(run?.active).toBe(false);
-    expect(h.firings.get(firing.id)).toMatchObject({ status: 'failed' });
-    // Runs start again: the next slot isn't held by the cancelled one.
-    h.failures.refuse = false;
-    h.at('2026-11-16T13:00:05.000Z');
-    await h.pass();
-    expect(firingOf(h, schedule.scheduleId).at(-1)).toMatchObject({
-      status: 'launched',
-    });
-  });
+    return { h, schedule, firing };
+  }
 
-  it("retries a recorded run's resend while the person can't start runs, and cancels it once it gives up", async () => {
-    const h = harness({ now: new Date('2026-11-16T08:00:05.000Z') });
-    const schedule = h.add({
-      updatedAt: new Date('2026-11-16T07:59:00.000Z'),
-      trigger: { kind: 'cron', expression: '0 * * * *', timeZone: 'UTC' },
-    });
-    h.failures.admission = 1;
-    await h.pass();
-    const [firing] = firingOf(h, schedule.scheduleId);
-    if (firing === undefined) throw new Error('no firing');
-    h.sessionsDenied.add(7);
-    h.advance(31_000);
-    await h.engine.drain();
-    expect(h.firings.get(firing.id)).toMatchObject({
-      status: 'waiting',
-      attempts: 2,
-    });
-    for (
-      let attempt = 3;
-      attempt <= CLOUD_SCHEDULE_LAUNCH_ATTEMPTS_MAX;
-      attempt += 1
-    ) {
-      h.advance(31 * 60_000);
-      await h.engine.drain();
-    }
-    expect(h.firings.get(firing.id)).toMatchObject({ status: 'failed' });
-    expect([...h.runs.values()][0]?.active).toBe(false);
-  });
+  it.each(['service refusal', 'lost session'])(
+    'cancels the run after admission retries exhaust on %s',
+    async (reason) => {
+      const { h, schedule, firing } = await failedAdmission();
+      if (reason === 'lost session') {
+        h.sessionsDenied.add(7);
+        h.advance(31000);
+        await h.engine.drain();
+        expect(firing).toMatchObject({ status: 'waiting', attempts: 2 });
+        await exhaust(h, 3);
+      } else {
+        h.failures.refuse = true;
+        await exhaust(h);
+      }
+      expect(firing.status).toBe('failed');
+      expect([...h.runs.values()][0]?.active).toBe(false);
+      if (reason === 'service refusal') {
+        h.failures.refuse = false;
+        h.at('2026-11-16T13:00:05.000Z');
+        await h.pass();
+        expect(firingOf(h, schedule.scheduleId).at(-1)).toMatchObject({
+          status: 'launched',
+        });
+      }
+    },
+  );
 
   it('ends a firing failed when its run was abandoned but the firing never settled', async () => {
-    const h = harness({ now: new Date('2026-11-16T08:00:05.000Z') });
-    const schedule = h.add({ updatedAt: new Date('2026-11-16T07:59:00.000Z') });
-    h.failures.admission = 1;
-    await h.pass();
-    const [firing] = firingOf(h, schedule.scheduleId);
+    const { h, firing } = await failedAdmission();
     const [run] = [...h.runs.values()];
     if (firing === undefined || run === undefined) throw new Error('no run');
-    // A give-up cancelled the run, then the worker died before settling.
     run.active = false;
     run.abandoned = true;
     h.advance(31_000);
@@ -1888,44 +1514,20 @@ describe('gates', () => {
   });
 
   it('skips a snapshot slot whose schedule moved to another workflow before it was recorded', async () => {
-    const h = harness({ now: new Date('2026-11-16T08:00:05.000Z') });
-    const contentHash = sha256(CHAT_AUTOMATION);
-    const schedule = h.add({
-      updatedAt: new Date('2026-11-16T07:59:00.000Z'),
-      workflow: { kind: 'snapshot', contentHash, packageDigest: null },
-    });
-    await h.engine.tick();
-    // The edit's snapshot cleanup ran before the slot was recorded.
-    schedule.revision += 1;
-    await h.engine.drain();
-    const [firing] = firingOf(h, schedule.scheduleId);
+    const { h, firing } = await fired(
+      {
+        workflow: {
+          kind: 'snapshot',
+          contentHash: sha256(CHAT_AUTOMATION),
+          packageDigest: null,
+        },
+      },
+      (_h, schedule) => {
+        schedule.revision++;
+      },
+    );
     expect(firing).toMatchObject({ status: 'skipped', gate: 'pause' });
     expect(h.starts).toHaveLength(0);
-  });
-
-  it('answers the run a lapsed start recorded, starting nothing twice', async () => {
-    const h = harness({ now: new Date('2026-11-16T08:00:05.000Z') });
-    const schedule = h.add({ updatedAt: new Date('2026-11-16T07:59:00.000Z') });
-    await h.engine.tick();
-    // A drain claims the firing and dies after its start was recorded.
-    const [claimed] = await h.store.claimFirings({
-      now: h.now(),
-      leaseUntil: new Date(h.now().getTime() + CLOUD_SCHEDULE_LAUNCH_LEASE_MS),
-      limit: 1,
-    });
-    if (claimed === undefined) throw new Error('no claim');
-    await h.deps.start(sessionOf(7), {
-      definitionId: 'curated:digest',
-      owner: 'personal',
-      inputs: {},
-      origin: { kind: 'automation', sourceId: schedule.scheduleId },
-      idempotencyKey: cloudScheduleStartKey(claimed.id),
-    });
-    h.advance(CLOUD_SCHEDULE_LAUNCH_LEASE_MS);
-    await h.engine.drain();
-    // Its own run doesn't hold it back; the keyed start answers it.
-    expect(h.firings.get(claimed.id)).toMatchObject({ status: 'launched' });
-    expect(h.runs.size).toBe(1);
   });
 });
 

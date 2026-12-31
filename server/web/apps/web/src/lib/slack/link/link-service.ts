@@ -1,31 +1,3 @@
-// ---------------------------------------------------------------------------
-// Sign in with Slack callback (CAN-7606): turns Slack's redirect into a link
-// from the Slack user to the account and one computer, with its first-party
-// "Slack" connection. Steps, in order (plan section 2):
-//  1. load the attempt by the hash of `state`; require the state cookie to
-//     match in constant time, the attempt unexpired and unconsumed, and the
-//     current session's user and session to be the attempt's. A miss consumes
-//     nothing (`expired` for a known but expired attempt, else `failed`);
-//  2. consume the attempt (a lost race is `failed`);
-//  3. Slack's `error=access_denied` is `cancelled`; any other error, or no
-//     code, is `failed`;
-//  4. exchange the code with the stored `redirect_uri`;
-//  5. verify the id_token;
-//  5a. refuse a workspace in the forward list (`forwarded_workspace`,
-//     CAN-7905): it uses staging, and production never acts on it;
-//  6. require an enabled install of our app for the token's team
-//     (`not_installed`);
-//  7. re-check the computer's pairing and the feature gate;
-//  8. resolve the brand's OAuth server identity (`unavailable` when none);
-//  9. make sure the `canopy:slack` client row exists (outside the
-//     transaction);
-// 10. in one transaction: lock the Slack user key then the account+team key,
-//     refuse a disabled client (`unavailable`), supersede the active links on
-//     either key (revoking their connections), then create the connection
-//     and the link. Any store refusal or error rolls back as `failed`.
-// Logs carry Slack ids and reason codes only.
-// ---------------------------------------------------------------------------
-
 import { loggerFor } from '@/lib/logger';
 import type { OAuthServerIdentity } from '@/lib/oauth-server/issuer';
 import type { PolicyToolCatalog } from '@/lib/oauth-server/contract';
@@ -41,7 +13,6 @@ import { hashLinkSecret, isLinkSecretShape, linkSecretsEqual } from './tokens';
 
 const log = loggerFor('slack/link');
 
-/** The `?slack=` outcome the Integrations page reads. */
 export type SlackLinkOutcome =
   | 'linked'
   | 'cancelled'
@@ -61,7 +32,6 @@ export const SLACK_LINK_OUTCOMES: readonly SlackLinkOutcome[] = [
   'forwarded_workspace',
 ];
 
-/** The signed-in browser session the callback arrived with, if any. */
 export interface SlackLinkSession {
   readonly userId: number;
   readonly userExternalId: string;
@@ -70,7 +40,6 @@ export interface SlackLinkSession {
 
 export interface SlackLinkCallbackInput {
   readonly params: URLSearchParams;
-  /** The state cookie's value, or `null` when the browser sent none. */
   readonly stateCookie: string | null;
   readonly session: SlackLinkSession | null;
   readonly now?: Date;
@@ -80,9 +49,7 @@ export interface SlackLinkCallbackDeps {
   readonly store: SlackLinkStore;
   readonly oidc: SlackOidcDeps;
   readonly config: () => SlackLinkConfig | null;
-  /** The feature gate for the session's user, evaluated at step 7. */
   readonly gateEnabled: () => Promise<boolean>;
-  /** Teams whose events production forwards to staging (CAN-7905). */
   readonly forwardedTeamIds: () => ReadonlySet<string>;
   readonly identityFor: (brand: string) => OAuthServerIdentity | null;
   readonly catalog: PolicyToolCatalog;
@@ -90,15 +57,7 @@ export interface SlackLinkCallbackDeps {
 
 export interface SlackLinkCallbackResult {
   readonly outcome: SlackLinkOutcome;
-  /**
-   * The attempt's pinned frontend origin, or `null` when no attempt was
-   * found (the route then uses the configured origin for the host's brand).
-   */
   readonly frontendOrigin: string | null;
-  /**
-   * The state cookie to clear (the attempt's callback pathname and scheme),
-   * or `null` when the cookie must be left alone.
-   */
   readonly clearCookie: SlackLinkCookieScope | null;
 }
 
@@ -142,7 +101,6 @@ export async function completeSlackLink(
   const now = input.now ?? new Date();
   const state = input.params.get('state');
 
-  // 1. The attempt, the cookie and the session.
   if (!isLinkSecretShape(state)) {
     return refuse('failed', 'state_invalid', null, null);
   }
@@ -176,12 +134,10 @@ export async function completeSlackLink(
   }
   const session = input.session;
 
-  // 2. Consume it.
   if (!(await deps.store.consumeAttempt(attempt.id, now))) {
     return refuse('failed', 'attempt_race', origin, cookieScope);
   }
 
-  // 3. Slack's own answer.
   const slackError = input.params.get('error');
   if (slackError !== null) {
     return slackError === 'access_denied'
@@ -195,7 +151,6 @@ export async function completeSlackLink(
   if (!config)
     return refuse('unavailable', 'config_missing', origin, cookieScope);
 
-  // 4. Exchange the code.
   const exchanged = await exchangeSlackOidcCode(
     {
       code,
@@ -215,7 +170,6 @@ export async function completeSlackLink(
     );
   }
 
-  // 5. Verify the id_token.
   const verified = await verifySlackIdToken(
     exchanged.idToken,
     { clientId: config.clientId, nonceHash: attempt.nonceHash, now },
@@ -233,7 +187,6 @@ export async function completeSlackLink(
       : { enterpriseId: slack.enterpriseId }),
   };
 
-  // 5a. A forwarded workspace uses staging; production never links it.
   if (deps.forwardedTeamIds().has(slack.teamId)) {
     return refuse(
       'forwarded_workspace',
@@ -244,12 +197,10 @@ export async function completeSlackLink(
     );
   }
 
-  // 6. Our app must be installed in that workspace.
   if (!(await deps.store.isInstallEnabled(slack.teamId, config.appId))) {
     return refuse('not_installed', 'install_missing', origin, cookieScope, ids);
   }
 
-  // 7. The computer is still paired, and the gate is still on.
   const computer = await deps.store.findComputer(attempt.userId, {
     agentRemoteIdentityId: attempt.agentRemoteIdentityId,
   });
@@ -260,8 +211,6 @@ export async function completeSlackLink(
     return refuse('unavailable', 'gate_off', origin, cookieScope, ids);
   }
 
-  // 8. The brand's OAuth server identity: slack.com's redirect carries no
-  // Origin or Referer, so the attempt's pinned brand decides.
   const identity = deps.identityFor(attempt.brand);
   if (!identity)
     return refuse('unavailable', 'identity_missing', origin, cookieScope, ids);
@@ -270,7 +219,6 @@ export async function completeSlackLink(
   if (!policy)
     return refuse('failed', 'policy_over_bound', origin, cookieScope, ids);
 
-  // 9. The client row, outside the transaction.
   try {
     await deps.store.ensureFirstPartyClient();
   } catch (error) {
@@ -288,7 +236,6 @@ export async function completeSlackLink(
     };
   }
 
-  // 10. The link transaction.
   const commit = {
     userId: attempt.userId,
     userExternalId: session.userExternalId,
@@ -347,7 +294,6 @@ export async function completeSlackLink(
         commit,
       });
       if (!connection.ok) {
-        // Throwing rolls back the supersede as well.
         throw new SlackLinkCommitRefusal(connection.error);
       }
       await tx.createLink({ agentConnectionId: connection.id, commit });
@@ -391,7 +337,6 @@ export async function completeSlackLink(
   };
 }
 
-/** A store refusal inside the link transaction; its code is safe to log. */
 class SlackLinkCommitRefusal extends Error {
   readonly code: string;
 

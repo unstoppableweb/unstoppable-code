@@ -2,13 +2,6 @@ import { MEMORY_SYNC_QUOTAS } from '@canopy/protocol/memory-sync';
 import { prisma } from '@/lib/prisma';
 import type { MemorySyncRateBucket } from '../../../generated/client';
 
-/*
- * Fixed rate windows (CAN-5184, contract section 19), after the memory search
- * limiter: one row per (account, bucket, subject), advanced by a single
- * atomic upsert, so concurrent requests on every replica share one count and
- * server time owns the window.
- */
-
 interface RateWindowRule {
   readonly windowMs: number;
   readonly limit: number;
@@ -32,11 +25,6 @@ export interface MemorySyncRateDecision {
   readonly retryAfterMs: number;
 }
 
-/**
- * Counts `cost` units against the window and answers whether the window is
- * over its limit. A refused request still counts, so a client that ignores
- * the answer stays refused until the window ends.
- */
 export async function consumeMemorySyncRateWindow(input: {
   readonly userId: number;
   readonly bucket: MemorySyncRateBucket;
@@ -87,7 +75,6 @@ export async function consumeMemorySyncRateWindow(input: {
   return { limited, retryAfterMs: limited ? row.retry_after_ms : 0 };
 }
 
-/** Deletes windows that ended long ago; the retention pass calls it. */
 export async function pruneMemorySyncRateWindows(now: Date): Promise<number> {
   const longest = Math.max(
     ...Object.values(MEMORY_SYNC_RATE_RULES).map((rule) => rule.windowMs),

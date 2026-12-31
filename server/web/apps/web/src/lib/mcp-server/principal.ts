@@ -6,7 +6,6 @@ import type { McpBearerResolution } from '@/lib/oauth-server/bearer';
 import type { ServerAuthorizedToolContext } from './types';
 
 export type McpPrincipal = {
-  /** The endpoint supplies its origin and registry, and evaluates live feature gates. */
   context: Omit<
     ServerAuthorizedToolContext,
     'registry' | 'openFeatureGates' | 'db' | 'origin'
@@ -19,7 +18,6 @@ export type McpPrincipal = {
   };
 };
 
-/** Loads the current eligible user and OAuth client for a verified bearer. */
 export async function loadMcpPrincipal(
   resolution: Extract<McpBearerResolution, { ok: true }>,
 ): Promise<McpPrincipal | null> {

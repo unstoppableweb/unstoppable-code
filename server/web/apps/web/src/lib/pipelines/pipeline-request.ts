@@ -7,11 +7,6 @@ import {
   pipelineRequestTooLargeMessage,
 } from './pipeline-size-limits';
 
-/**
- * Reads a pipeline create or update body, or returns a 413 naming the pipeline
- * size limit. A body over the cap would otherwise reach the handler truncated
- * by the Next proxy and fail as unparseable instead of as too large.
- */
 export async function readPipelineRequestText(
   request: Request,
 ): Promise<string | Response> {

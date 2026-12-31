@@ -1,6 +1,5 @@
 import type { HomeFeatureId } from './unstoppable-home-feature-order';
 
-/** Audience-specific copy; layout, artwork, and reading-position behavior stay shared. */
 export const WORK_FRONTIER_COPY = [
   {
     title: 'Bring your own agents & tools',

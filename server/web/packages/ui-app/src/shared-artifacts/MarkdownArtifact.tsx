@@ -19,12 +19,6 @@ import {
 
 const OpenLinkContext = createContext<((url: string) => void) | null>(null);
 
-/**
- * A markdown link never navigates the page: it hands its (already
- * sanitized) target to the host's `openLink`, which checks it and opens it
- * without an opener or referrer. No `href` is placed in the app DOM, so a
- * middle click can't bypass that check.
- */
 function ArtifactMarkdownLink({
   href,
   children,
@@ -55,12 +49,6 @@ function isHttpsUrl(value: string): boolean {
   }
 }
 
-/**
- * An https image the host allows loads as it would on any web page, without
- * a referrer. Anything else (a relative path the artifact can't resolve,
- * `http:`, `data:`, a host on the viewer's own site, or any image on a host
- * that allows none) reads as unavailable, as a failed load does.
- */
 function ArtifactMarkdownImage(
   props: ComponentPropsWithoutRef<'img'>,
 ): JSX.Element {
@@ -84,11 +72,6 @@ const ARTIFACT_MARKDOWN_OPTIONS: MarkdownOptions = {
   },
 };
 
-/**
- * A markdown artifact through the shared renderer. Raw HTML stays inert
- * (the renderer never parses it), links go through `openLink`, and an image
- * loads only when `allowImage` accepts it; without it, none does.
- */
 export function MarkdownArtifact({
   text,
   openLink,
@@ -106,7 +89,6 @@ export function MarkdownArtifact({
           className="mx-auto w-full max-w-3xl px-6 py-8"
           data-testid="shared-artifact-markdown"
         >
-          {/* The prose typography desktop and web transcripts share. */}
           <div className={TRANSCRIPT_PROSE_CLASS}>
             <Markdown options={options}>{text}</Markdown>
           </div>

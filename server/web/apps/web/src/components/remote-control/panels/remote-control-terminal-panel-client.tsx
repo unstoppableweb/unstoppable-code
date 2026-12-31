@@ -102,7 +102,6 @@ export function RemoteControlTerminalPanelClient({
   const host = useMemo<TerminalPanelHost>(
     () => ({
       restoreOnReveal: false,
-      // The panel shows the one recovery notice; the surface shows output only.
       ownsRecoveryUi: true,
       ...hostOptions,
       getBinding(_worktreeKey, id) {

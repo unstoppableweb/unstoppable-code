@@ -31,11 +31,6 @@ interface LoadedSupportCategory {
   articles: SupportArticle[];
 }
 
-/**
- * A category exists only when it is registered and has a published article.
- * `resolveSupportCategory` uses `Object.hasOwn`, so `constructor` and
- * `__proto__` 404 instead of resolving through the prototype.
- */
 function loadSupportCategory(id: string): LoadedSupportCategory | undefined {
   const category = resolveSupportCategory(id);
   if (category === undefined) return undefined;
@@ -71,7 +66,6 @@ export async function generateMetadata({
   });
 }
 
-/** `/support/<category>` — every published article in one category. */
 export default async function SupportCategoryPage({
   params,
 }: SupportCategoryParams): Promise<JSX.Element> {

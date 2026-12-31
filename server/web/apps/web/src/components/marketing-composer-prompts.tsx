@@ -35,7 +35,6 @@ const INTEGRATION_ASSETS = {
   },
 } as const;
 
-/** Same prompt tiles for the live /work composer and product-page handoff. */
 export function MarketingComposerPrompts({
   prompts,
   onSelect,

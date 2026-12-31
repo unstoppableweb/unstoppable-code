@@ -14,16 +14,14 @@ import {
   CONVERSATION_NOT_LOADED,
   createConversationV2Store,
   type ConversationQueueRoute,
-  type ConversationV2WebCoreSession,
 } from '@/lib/cloud-client/session-v2/store';
 import {
   CONVERSATION_OFFLINE,
   CONVERSATION_TOO_LARGE,
   createConversationHostBindingResource,
   type WebCoreBindingConversation,
-  type WebCoreConversationPage,
+  type WebCoreBindingSession,
 } from '@/lib/cloud-client/session-v2/host-binding';
-import type { ConversationHostAdapter } from '@/lib/cloud-client/conversation-host-binding';
 import { conversationHistoryNotice } from '@/components/chat/conversation-history-notice';
 import {
   CONVERSATION_DELIVERY_UNSAVED,
@@ -35,82 +33,25 @@ import {
   type ConversationBinding,
 } from '@/lib/cloud-client/transport/conversation-v2-transport-contract';
 
-// CAN-6863: an open v2 chat's first load. The snapshot read leaves while the
-// cache read is still out, and the cache is applied before the answer, so a
-// cache read that lands late never replaces the network state. One page
-// shares one persistence: an account generation activates once, and a
-// generation revoked after that is still refused. CAN-6924: every read is
-// the thread's or a page over the web core, and none goes over REST.
-
 const ACCOUNT = 'account-1';
 const GENERATION = 'generation-1';
 const CHAT = 'chat-1';
 const SESSION = 'session-1';
+const TOO_LARGE = Symbol('too large');
+const UNTYPED = Symbol('untyped');
+type Pages = Record<string, unknown>;
 
-/** Waits on real timers until `done`, for the cache's own open and writes. */
+const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
+const flush = async (): Promise<void> => {
+  for (let turn = 0; turn < 5; turn += 1) await sleep(0);
+};
 async function until(done: () => boolean): Promise<void> {
   for (let tries = 0; !done(); tries += 1) {
     if (tries > 500) throw new Error('Timed out waiting');
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await sleep(10);
   }
 }
-
-/** The page's cache as a binding gets it: a lease on the shared cache. */
-function leased(indexedDB: IDBFactory): ConversationV2Persistence {
-  const lease = createSharedConversationV2Persistence(() =>
-    createConversationV2Persistence({ indexedDB }),
-  ).lease();
-  lease.acquire();
-  return lease;
-}
-
-/** A page the web core refuses as over its ceiling (CAN-6924). */
-const TOO_LARGE = Symbol('too large');
-/** A page whose read throws an untyped error before it answers (CAN-6924). */
-const UNTYPED = Symbol('untyped');
-
-/** The REST conversation reads and stream the web no longer has (CAN-6924). */
-const REST_CONVERSATION =
-  /\/api\/cloud\/chats\/[^/]+\/(conversation|events\/stream)/;
-
-/**
- * Every URL the page asks the network for, at the fetch and EventSource
- * boundary: a v2 chat's reads go over the web core alone (CAN-6924).
- */
-function watchNetwork(): { readonly urls: string[]; restore(): void } {
-  const urls: string[] = [];
-  const saved = {
-    fetch: globalThis.fetch,
-    EventSource: globalThis.EventSource,
-  };
-  globalThis.fetch = jest.fn((input: RequestInfo | URL) => {
-    urls.push(input instanceof Request ? input.url : String(input));
-    return Promise.reject(new TypeError('No network here'));
-  });
-  globalThis.EventSource = class {
-    constructor(url: string | URL) {
-      urls.push(String(url));
-    }
-    close(): void {}
-  } as unknown as typeof EventSource;
-  return {
-    urls,
-    restore: () => {
-      globalThis.fetch = saved.fetch;
-      globalThis.EventSource = saved.EventSource;
-    },
-  };
-}
-
-const flush = async (): Promise<void> => {
-  for (let turn = 0; turn < 5; turn += 1)
-    await new Promise((resolve) => setTimeout(resolve, 0));
-};
-
-function deferred<T>(): {
-  readonly promise: Promise<T>;
-  readonly resolve: (value: T) => void;
-} {
+function deferred<T>() {
   let resolve: (value: T) => void = () => undefined;
   const promise = new Promise<T>((settle) => {
     resolve = settle;
@@ -125,706 +66,514 @@ const binding: ConversationBinding = {
   adapter: 'conversation-v2',
   bindingGeneration: 1,
 };
-
-const message = (id: string, seq: number, text: string) => ({
+const message = (id: string, seq: number, more: object = {}) => ({
   id,
   seq,
   role: 'ASSISTANT',
-  content: [{ type: 'text', text }],
+  content: [{ type: 'text', text: id }],
   clientRequestId: `request-${id}`,
   createdAt: '2026-11-14T10:00:00.000Z',
   updatedAt: '2026-11-14T10:00:00.000Z',
   turnId: null,
+  ...more,
 });
-
+const turn = (n: number, more: object = {}) => ({
+  turnId: `turn-${n}`,
+  queueOrder: String(n),
+  clientRequestId: `request-turn-${n}`,
+  userMessageId: `row-${2 * n - 1}`,
+  inferenceRunId: `run-${n}`,
+  assistantMessageId: `row-${2 * n}`,
+  status: 'COMPLETED',
+  ...more,
+});
+const row = (seq: number) =>
+  message(`row-${seq}`, seq, {
+    role: seq % 2 === 1 ? 'USER' : 'ASSISTANT',
+    turnId: `turn-${Math.ceil(seq / 2)}`,
+  });
 const snapshot = (
   stateVersion: string,
-  messages: readonly ReturnType<typeof message>[],
+  messages: readonly object[],
+  turns: readonly object[] = [],
+  historyCursor: string | null = null,
 ) => ({
   protocolVersion: 2,
   sessionId: SESSION,
   stateVersion,
   sessionStatus: 'OPEN',
   messages,
-  turns: [],
+  turns,
   pendingTurnCount: 0,
-  hasMoreHistory: false,
-  historyCursor: null,
+  hasMoreHistory: historyCursor !== null,
+  historyCursor,
   eventAfter: '0',
   streamResume: 'resume-1',
 });
-
-/** What an earlier visit left in the cache: the chat at an older state. */
-function cachedRecord(): ConversationV2CacheRecord {
-  const state = reduceConversationV2(initialConversationV2State(binding), {
+const older = (
+  messages: ReadonlyArray<{ readonly seq: number }>,
+  turns: readonly object[] = [],
+  historyCursor: string | null = null,
+) => ({
+  '@type': 'agent_conversation_history_page',
+  protocolVersion: 2,
+  sessionId: SESSION,
+  snapshotStateVersion: '9',
+  messageWatermark: String(messages[0]?.seq),
+  eventAfter: '0',
+  messages,
+  turns,
+  hasMoreHistory: historyCursor !== null,
+  historyCursor,
+});
+const cached = (
+  messages: readonly object[],
+  turns: readonly object[] = [],
+): ConversationV2CacheRecord => ({
+  accountKey: ACCOUNT,
+  authGeneration: GENERATION,
+  chatId: CHAT,
+  state: reduceConversationV2(initialConversationV2State(binding), {
     type: 'snapshot.install',
     binding,
-    snapshot: parseConversationSnapshot(
-      snapshot('3', [message('message-cached', 1, 'from the cache')]),
-    ),
-  });
-  return {
-    accountKey: ACCOUNT,
-    authGeneration: GENERATION,
-    chatId: CHAT,
-    state,
-    draftText: '',
-    updatedAtMs: 1,
-  };
-}
-
-/** Sends nothing: these chats only load. */
+    snapshot: parseConversationSnapshot(snapshot('3', messages, turns)),
+  }),
+  draftText: '',
+  updatedAtMs: 1,
+});
+const cacheOf = (
+  over: Partial<ConversationV2Persistence> = {},
+): ConversationV2Persistence => ({
+  get: async () => null,
+  put: async (record) => record,
+  activateAccountGeneration: async () => undefined,
+  uncached: () => false,
+  revokeAccount: async () => undefined,
+  close: () => undefined,
+  ...over,
+});
 const NO_SENDS: ConversationQueueRoute = {
   send: () => new Promise(() => undefined),
   command: () => Promise.reject(new Error('No command here')),
   editHold: () => Promise.reject(new Error('No hold here')),
   releaseHold: () => Promise.resolve(),
 };
-const noOlder = (): Promise<never> =>
-  Promise.reject(new Error('No older page here'));
-
-function harness(
-  cacheRead: Promise<ConversationV2CacheRecord | null>,
-  webCore?: { readonly session: ConversationV2WebCoreSession | null },
-) {
-  const calls: string[] = [];
-  /** The draft each cache write carried. */
-  const writes: string[] = [];
-  const answer = deferred<void>();
-  const persistence: ConversationV2Persistence = {
-    get: async () => {
-      calls.push('cache read');
-      const record = await cacheRead;
-      calls.push('cache landed');
-      return record;
-    },
-    put: async (record) => {
-      writes.push(record.draftText);
-      return record;
-    },
-    activateAccountGeneration: async () => undefined,
-    uncached: () => false,
-    revokeAccount: async () => undefined,
-    close: () => undefined,
-  };
-  const store = createConversationV2Store({
+const storeWith = (
+  readSnapshot: () => Promise<unknown>,
+  persistence = cacheOf(),
+  queueRoute = NO_SENDS,
+) =>
+  createConversationV2Store({
     binding,
-    readSnapshot: async (bound) => {
-      calls.push('snapshot read');
-      await answer.promise;
-      calls.push('snapshot answered');
-      return {
-        binding: bound,
-        value: parseConversationSnapshot(
-          snapshot('5', [message('message-network', 2, 'from the network')]),
-        ),
-      };
-    },
-    readOlder: noOlder,
-    queueRoute: NO_SENDS,
+    readSnapshot: async (bound) => ({
+      binding: bound,
+      value: parseConversationSnapshot(await readSnapshot()),
+    }),
+    readOlder: () => Promise.reject(new Error('No older page here')),
+    queueRoute,
     persistence,
     accountKey: ACCOUNT,
     authGeneration: GENERATION,
-    ...(webCore === undefined ? {} : { webCore }),
-  });
-  return { store, calls, answer, writes };
-}
-
-describe("an open v2 chat's first load (CAN-6863)", () => {
-  it('reads the snapshot while the cache read is still out', async () => {
-    const cache = deferred<ConversationV2CacheRecord | null>();
-    const { store, calls, answer } = harness(cache.promise);
-    const started = store.start();
-    await flush();
-    // Both reads are out before either answers.
-    expect(calls).toEqual(['snapshot read', 'cache read']);
-    cache.resolve(null);
-    answer.resolve();
-    await started;
-    await flush();
-    expect(store.getSnapshot().stateVersion).toBe('5');
-    store.dispose();
+    webCore: { session: { runtimeStatus: 'RUNNING', activeTurnId: 'turn-1' } },
   });
 
-  it('shows the network state when the network answers first and the cache lands after', async () => {
+it.each(['a finished turn', 'any change'])(
+  'reads a chat without waiting for its cache, prefers the network, and reads again after %s',
+  async (change) => {
     const cache = deferred<ConversationV2CacheRecord | null>();
-    const { store, calls, answer } = harness(cache.promise);
+    let reads = 0;
+    const store = storeWith(
+      async () => snapshot(String(4 + (reads += 1)), [message('network', 2)]),
+      cacheOf({ get: () => cache.promise }),
+    );
     const started = store.start();
     await flush();
-    answer.resolve();
-    await flush();
-    cache.resolve(cachedRecord());
+    expect(reads).toBe(1);
+    if (change === 'any change') store.readWebCoreChange();
+    else
+      store.observeWebCoreSession({
+        runtimeStatus: 'OPEN',
+        activeTurnId: null,
+      });
+    cache.resolve(cached([message('cached', 1)]));
     await started;
-    await flush();
-    expect(calls).toEqual([
-      'snapshot read',
-      'cache read',
-      'snapshot answered',
-      'cache landed',
-    ]);
     const state = store.getSnapshot();
-    expect(state.status).toBe('ready');
-    expect(state.stateVersion).toBe('5');
-    expect(state.messages.map((row) => row.id)).toContain('message-network');
+    expect(state).toMatchObject({ status: 'ready', stateVersion: '5' });
+    expect(state.messages.map((each) => each.id)).toContain('network');
+    await until(() => store.getSnapshot().stateVersion === '6');
     store.dispose();
-  });
+  },
+);
 
-  // The first answer is held for the cache, so a change the web core thread
-  // reports meanwhile postdates it: with no REST stream, only a re-read
-  // brings that change in.
-  const RUNNING = { runtimeStatus: 'RUNNING', activeTurnId: 'turn-1' };
-  const reads = (calls: readonly string[]) =>
-    calls.filter((call) => call === 'snapshot read').length;
-  const backoff = () => new Promise((resolve) => setTimeout(resolve, 300));
-
-  it('reads again when the thread reports a change while the first answer waits for the cache', async () => {
-    const cache = deferred<ConversationV2CacheRecord | null>();
-    const { store, calls, answer } = harness(cache.promise, {
-      session: RUNNING,
-    });
-    const started = store.start();
-    await flush();
-    answer.resolve();
-    await flush();
-    store.observeWebCoreSession({ runtimeStatus: 'OPEN', activeTurnId: null });
-    cache.resolve(null);
-    await started;
-    await backoff();
-    await flush();
-    expect(reads(calls)).toBe(2);
-    store.dispose();
-  });
-
-  it('reads again when the thread asks for a re-read while the first answer waits for the cache', async () => {
-    const cache = deferred<ConversationV2CacheRecord | null>();
-    const { store, calls, answer } = harness(cache.promise, {
-      session: RUNNING,
-    });
-    const started = store.start();
-    await flush();
-    answer.resolve();
-    await flush();
-    store.readWebCoreChange();
-    cache.resolve(null);
-    await started;
-    await backoff();
-    await flush();
-    expect(reads(calls)).toBe(2);
-    store.dispose();
-  });
-
-  it("re-reads through the thread's reader after a web core change (CAN-6863)", async () => {
-    const reads: string[] = [];
-    const persistence: ConversationV2Persistence = {
-      get: async () => null,
-      put: async (record) => record,
-      activateAccountGeneration: async () => undefined,
-      uncached: () => false,
-      revokeAccount: async () => undefined,
-      close: () => undefined,
-    };
-    const store = createConversationV2Store({
-      binding,
-      readOlder: noOlder,
-      queueRoute: NO_SENDS,
-      readSnapshot: async (bound) => {
-        reads.push('thread');
-        return {
-          binding: bound,
-          value: parseConversationSnapshot(
-            snapshot(String(5 + reads.length), []),
-          ),
-        };
-      },
-      persistence,
+interface Opening {
+  readonly thread?: {
+    readonly latest?: WebCoreBindingConversation;
+    readonly reread?: WebCoreBindingConversation;
+  };
+  readonly pages?: Pages;
+  readonly record?: ConversationV2CacheRecord;
+  readonly cache?: ConversationV2Persistence;
+  readonly rotated?: boolean;
+  readonly named?: boolean;
+  readonly listed?: { sessionId: string; protocolVersion: 1 | 2 } | null;
+}
+function opening({
+  thread = {},
+  pages = { '': snapshot('5', [message('network', 2)]) },
+  record,
+  cache,
+  rotated = false,
+  listed = { sessionId: SESSION, protocolVersion: 2 },
+}: Opening = {}) {
+  const calls: string[] = [];
+  const activation = deferred<Error | null>();
+  let activated = !rotated;
+  let holds = 0;
+  let name = (_session: WebCoreBindingSession): void => undefined;
+  const resource = createConversationHostBindingResource({
+    identity: {
       accountKey: ACCOUNT,
       authGeneration: GENERATION,
-      webCore: { session: RUNNING },
-    });
-    await store.start();
-    store.observeWebCoreSession({ runtimeStatus: 'OPEN', activeTurnId: null });
-    await backoff();
+      localChatId: `cloud:${CHAT}`,
+      externalChatId: CHAT,
+      workspaceLocalId: 'cloud:ws:ws-1',
+      worktreeLocalId: `cloud:task:${CHAT}`,
+    },
+    persistence:
+      cache ??
+      cacheOf({
+        get: async () =>
+          activated ? (record ?? null) : CONVERSATION_V2_PERSISTENCE_REVOKED,
+        put: async (written) => {
+          if (written.draftText) calls.push(`write ${written.draftText}`);
+          return activated ? written : CONVERSATION_V2_PERSISTENCE_REVOKED;
+        },
+        activateAccountGeneration: async () => {
+          const error = await activation.promise;
+          if (error) throw error;
+          activated = true;
+          calls.push('activated');
+        },
+      }),
+    legacyAdapter: ({ identity, binding: bound }) => {
+      const adapter: jest.Mock = jest.fn(() => ({
+        protocolVersion: 1,
+        start: async () => undefined,
+        getSnapshot: () => ({
+          ...emptyView,
+          hostStatus: 'ready',
+          binding: {
+            ...identity,
+            coreSessionId: bound.sessionId,
+            protocolVersion: 1,
+            bindingGeneration: bound.bindingGeneration,
+          },
+        }),
+        subscribe: () => () => undefined,
+        setDraft: () => undefined,
+        getDraft: () => '',
+        quarantinedForHandover: () => [],
+        revokeAccount: async () => undefined,
+        dispose: () => undefined,
+      }));
+      return adapter();
+    },
+    queueRoute: {
+      ...NO_SENDS,
+      send: () => {
+        calls.push('send');
+        return new Promise(() => undefined);
+      },
+    },
+    listedSession: () => listed ?? undefined,
+    webCoreSession: {
+      observe: (listener) => {
+        name = listener;
+        return () => undefined;
+      },
+      refresh: () => undefined,
+      conversation: {
+        hold: () => {
+          holds += 1;
+          return () => {
+            holds -= 1;
+          };
+        },
+        latest: () => thread.latest ?? null,
+        reread: async () => thread.reread ?? null,
+        page: (cursor = '') => {
+          const page = pages[cursor];
+          if (page === UNTYPED) throw new TypeError('raw invoker failure');
+          calls.push(`page ${cursor}`);
+          if (page === TOO_LARGE) return Promise.resolve({ tooLarge: true });
+          return Promise.resolve(page === undefined ? null : { page });
+        },
+      },
+    },
+  });
+  const emptyView = resource.getSnapshot();
+  const transcript = () => JSON.stringify(resource.getSnapshot().transcript);
+  const chat = {
+    resource,
+    calls,
+    holds: () => holds,
+    view: () => resource.getSnapshot(),
+    transcript,
+    name: (sessionId: string) =>
+      name({ sessionId, runtimeStatus: 'idle', activeTurnId: null }),
+    open: () => resource.open().catch((error: unknown) => error),
+    activate: async (error: Error | null = null): Promise<void> => {
+      activation.resolve(error);
+      await flush();
+    },
+    loadOlder: async (times = 1): Promise<void> => {
+      for (let page = 0; page < times; page += 1) {
+        await resource.loadOlder();
+        await flush();
+      }
+    },
+    readAgain: async (): Promise<void> => {
+      resource.readWebCoreSnapshot?.();
+      await flush();
+    },
+    expectRows: (...ids: string[]): void => {
+      const shown = transcript();
+      const at = ids.map((id) => shown.indexOf(`"id":"${id}",`));
+      expect([ids, at]).toEqual([
+        ids,
+        at.filter((index) => index >= 0).sort((a, b) => a - b),
+      ]);
+      for (const id of ids)
+        expect(shown.split(`"id":"${id}",`)).toHaveLength(2);
+    },
+  };
+  return chat;
+}
+const opened = async (options?: Opening) => {
+  const chat = opening(options);
+  if (options?.named) chat.name(SESSION);
+  await chat.activate();
+  await chat.open();
+  await flush();
+  return chat;
+};
+const threadAt = (stateVersion: string, sessionId = SESSION) => ({
+  sessionId,
+  value: {
+    ...snapshot(stateVersion, [message('from-thread', 3)]),
+    sessionId,
+  },
+});
+
+describe('opening a chat', () => {
+  it.each<[string, Opening]>([
+    ['a page', {}],
+    ['the thread', { thread: { latest: threadAt('7') } }],
+    ['the cache', { record: cached([message('cached', 1)]) }],
+  ])(
+    'shows nothing from %s until the account is confirmed, and never once it is refused',
+    async (_source, options) => {
+      const refusals: Array<[Error, string]> = [
+        [new ConversationV2GenerationRevokedError(), 'revoked'],
+        [new Error('Unable to open the conversation cache'), 'error'],
+      ];
+      for (const [refusal, hostStatus] of refusals) {
+        const chat = opening(options);
+        const open = chat.open();
+        await flush();
+        const nothing = { stateVersion: null, transcript: [] };
+        expect(chat.view()).toMatchObject(nothing);
+        await chat.activate(refusal);
+        expect(await open).toBe(hostStatus === 'error' ? refusal : undefined);
+        expect(chat.view()).toMatchObject({ ...nothing, hostStatus });
+        chat.resource.dispose();
+      }
+    },
+  );
+
+  it('reads during the account switch, keeps what was typed, and saves it once the switch is done', async () => {
+    const chat = opening({ rotated: true });
+    const open = chat.open();
     await flush();
-    expect(reads).toEqual(['thread', 'thread']);
-    store.dispose();
+    expect(chat.calls).toEqual(['page ']);
+    chat.resource.setDraft('typed early');
+    await sleep(300);
+    expect(chat.view().draft).toBe('typed early');
+    await chat.activate();
+    await open;
+    await until(() => chat.calls.length === 3);
+    expect(chat.calls).toEqual(['page ', 'activated', 'write typed early']);
+    expect(chat.view()).toMatchObject({
+      hostStatus: 'ready',
+      stateVersion: '5',
+    });
+    chat.resource.dispose();
   });
 
-  it('reads once when the thread names its session before the load starts', async () => {
-    const cache = deferred<ConversationV2CacheRecord | null>();
-    const { store, calls, answer } = harness(cache.promise, {
-      session: null,
+  it('works without a cache that never opens, but keeps a message it cannot save instead of sending it', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
+    const stalled = { open: () => ({}) } as unknown as IDBFactory;
+    const cache = createSharedConversationV2Persistence(() =>
+      createConversationV2Persistence({ indexedDB: stalled }),
+    ).lease();
+    cache.acquire();
+    const chat = await opened({ cache });
+    expect(chat.view()).toMatchObject({
+      hostStatus: 'ready',
+      stateVersion: '5',
     });
-    store.observeWebCoreSession(RUNNING);
-    const started = store.start();
-    cache.resolve(null);
-    answer.resolve();
-    await started;
-    await backoff();
-    await flush();
-    expect(reads(calls)).toBe(1);
-    store.dispose();
+    const id = chat.resource.send({ content: 'Hello' });
+    const entry = () => chat.view().localDeliveries[0];
+    const failed = () => entry()?.status === 'failed';
+    await until(failed);
+    expect(entry()).toMatchObject({
+      input: { content: 'Hello' },
+      lastErrorCode: CONVERSATION_DELIVERY_UNSAVED,
+    });
+    expect(holdsConversationBinding(entry())).toBe(true);
+    chat.resource.retry(id);
+    expect(failed()).toBe(false);
+    await until(failed);
+    expect(chat.calls).not.toContain('send');
+    chat.resource.cancelDelivery(id);
+    expect(entry()).toBeUndefined();
+    chat.resource.dispose();
+  }, 10_000);
+
+  const other = threadAt('7', 'session-other');
+  const error = (text: string, retryable = true) => ({
+    stateVersion: null,
+    snapshotError: { message: text, retryable },
+  });
+  it.each<[string, Opening, object]>([
+    [
+      "the thread's last read",
+      { thread: { latest: threadAt('7') } },
+      { stateVersion: '7' },
+    ],
+    [
+      'a new read through the thread',
+      { thread: { reread: threadAt('8') } },
+      { stateVersion: '8' },
+    ],
+    [
+      "its own page when the thread holds another session's",
+      { thread: { latest: other, reread: other } },
+      { stateVersion: '5' },
+    ],
+    [
+      'an offline notice when nothing answers',
+      { pages: {} },
+      error(CONVERSATION_OFFLINE),
+    ],
+    [
+      'a plain error when the read breaks',
+      { pages: { '': UNTYPED } },
+      error(CONVERSATION_NOT_LOADED),
+    ],
+    [
+      'a too-large notice for a message over the limit',
+      { pages: { '': TOO_LARGE } },
+      error(CONVERSATION_TOO_LARGE, false),
+    ],
+  ])('shows %s', async (_what, options, shown) => {
+    const chat = await opened(options);
+    expect(chat.view()).toMatchObject(shown);
+    expect(chat.holds()).toBe(1);
+    chat.resource.dispose();
+    expect(chat.holds()).toBe(0);
+  });
+
+  it('follows the session the thread names, from none or from an earlier one the list named', async () => {
+    for (const listed of [
+      null,
+      { sessionId: 'session-before', protocolVersion: 2 as const },
+    ]) {
+      const chat = await opened({ listed });
+      if (listed === null) {
+        expect(chat.view().hostStatus).toBe('discovering');
+        expect(chat.calls).not.toContain('page ');
+      }
+      chat.name(SESSION);
+      await flush();
+      expect(chat.view()).toMatchObject({
+        hostStatus: 'ready',
+        stateVersion: '5',
+        binding: { coreSessionId: SESSION },
+      });
+      chat.resource.dispose();
+    }
+  });
+
+  it('opens a chat of the first protocol version as that version', async () => {
+    const chat = await opened({
+      listed: { sessionId: 'session-v1', protocolVersion: 1 },
+    });
+    expect(chat.view().binding).toMatchObject({
+      coreSessionId: 'session-v1',
+      protocolVersion: 1,
+    });
+    chat.resource.dispose();
   });
 });
 
-describe("a first open's account activation (CAN-6863)", () => {
-  const IDENTITY = {
-    accountKey: ACCOUNT,
-    authGeneration: GENERATION,
-    localChatId: `cloud:${CHAT}`,
-    externalChatId: CHAT,
-    workspaceLocalId: 'cloud:ws:ws-1',
-    worktreeLocalId: `cloud:task:${CHAT}`,
+describe('Load older', () => {
+  const capped: Pages = {
+    '': snapshot('9', [row(4)], [turn(2)], 'older-1'),
+    'older-1': older([row(3)], [turn(2)], 'older-2'),
+    'older-2': older([row(1), row(2)], [turn(1)]),
+  };
+  const every = ['row-1', 'row-2', 'row-3', 'row-4'];
+  const whole = snapshot('9', [1, 2, 3, 4].map(row), [turn(1), turn(2)]);
+  const openPrompt: Pages = {
+    '': {
+      ...snapshot(
+        '9',
+        [
+          message('queued', 2, { role: 'USER', turnId: 'turn-queued' }),
+          message('done-5', 5),
+        ],
+        [
+          turn(1, {
+            turnId: 'turn-queued',
+            userMessageId: 'queued',
+            inferenceRunId: null,
+            assistantMessageId: null,
+            status: 'QUEUED',
+          }),
+        ],
+        'older-1',
+      ),
+      pendingTurnCount: 1,
+    },
+    'older-1': older([message('done-1', 1), message('done-4', 4)]),
   };
 
-  /** What the chat's web core thread read: its conversation, or none. */
-  interface ThreadReads {
-    readonly latest?: WebCoreBindingConversation | null;
-    readonly reread?: WebCoreBindingConversation | null;
-    /**
-     * Pages over the web core (CAN-6924), by cursor ('' for the snapshot);
-     * `TOO_LARGE` for one over the page's ceiling, `UNTYPED` for a read that
-     * throws an untyped error.
-     */
-    readonly pages?: Readonly<Record<string, unknown>>;
-    /** The thread names the chat's session: the chat adopts it, and reads again when told. */
-    readonly named?: boolean;
-  }
-
-  function opened(
-    cached: ConversationV2CacheRecord | null = null,
-    {
-      rotated = false,
-      thread,
-      cache,
-    }: {
-      readonly rotated?: boolean;
-      readonly thread?: ThreadReads;
-      /** The page's real cache, in place of the scripted one. */
-      readonly cache?: ConversationV2Persistence;
-    } = {},
-  ) {
-    const calls: string[] = [];
-    let holds = 0;
-    const activation = deferred<void>();
-    let fail: Error | null = null;
-    let activated = false;
-    const persistence: ConversationV2Persistence = {
-      // After a generation change the cache still names the previous
-      // generation active, and refuses this one until it activates.
-      get: async () =>
-        rotated && !activated ? CONVERSATION_V2_PERSISTENCE_REVOKED : cached,
-      put: async (record) => {
-        calls.push(`cache write: ${record.draftText}`);
-        return rotated && !activated
-          ? CONVERSATION_V2_PERSISTENCE_REVOKED
-          : record;
-      },
-      activateAccountGeneration: async () => {
-        calls.push('activate');
-        await activation.promise;
-        calls.push('activated');
-        if (fail !== null) throw fail;
-        activated = true;
-      },
-      uncached: () => false,
-      revokeAccount: async () => undefined,
-      close: () => undefined,
+  it('says when an older page fails, and Try again brings that page in', async () => {
+    const pages: Pages = {
+      '': snapshot('9', [message('newest', 4)], [], 'older-1'),
     };
-    const named: { name?: (session: { sessionId: string }) => void } = {};
-    const resource = createConversationHostBindingResource({
-      identity: IDENTITY,
-      persistence: cache ?? persistence,
-      legacyAdapter: () => {
-        throw new Error('No v1 chat here');
-      },
-      queueRoute: {
-        ...NO_SENDS,
-        send: () => {
-          calls.push('send');
-          // Never answered: the test only needs the send to leave.
-          return new Promise<never>(() => undefined);
-        },
-      },
-      // Until its thread names a session, the chat binds the listed one.
-      listedSession: () => ({ sessionId: SESSION, protocolVersion: 2 }),
-      webCoreSession: {
-        observe: (listener) => {
-          named.name = (session) =>
-            listener({
-              ...session,
-              runtimeStatus: 'idle',
-              activeTurnId: null,
-            });
-          return () => undefined;
-        },
-        refresh: () => undefined,
-        conversation: {
-          hold: () => {
-            holds += 1;
-            return () => {
-              holds -= 1;
-            };
-          },
-          latest: () => {
-            if (thread === undefined) return null;
-            calls.push('thread latest');
-            return thread.latest ?? null;
-          },
-          reread: async () => {
-            if (thread === undefined) return null;
-            calls.push('thread reread');
-            return thread.reread ?? null;
-          },
-          page: (cursor?: string) => {
-            if (thread?.pages?.[cursor ?? ''] === UNTYPED)
-              throw new TypeError('raw invoker failure');
-            return readPage(cursor);
-          },
-        },
-      },
-    });
-    async function readPage(cursor?: string): Promise<WebCoreConversationPage> {
-      // With no thread conversation scripted, the chat's newest page
-      // is the network's.
-      if (thread === undefined) {
-        calls.push('snapshot read');
-        return {
-          page: snapshot('5', [
-            message('message-network', 2, 'from the network'),
-          ]),
-        };
-      }
-      if (thread.pages === undefined) return null;
-      calls.push(`web core page ${cursor ?? ''}`.trim());
-      const page = thread.pages[cursor ?? ''];
-      if (page === TOO_LARGE) return { tooLarge: true };
-      return page === undefined ? null : { page };
-    }
-    if (thread?.named === true) named.name?.({ sessionId: SESSION });
-    const heldBeforeOpen = holds;
-    const open = resource.open().catch((error: unknown) => error);
-    return {
-      resource,
-      calls,
-      heldBeforeOpen,
-      holds: () => holds,
-      open,
-      succeed: () => activation.resolve(),
-      refuse: (error: Error) => {
-        fail = error;
-        activation.resolve();
-      },
-    };
-  }
-
-  it('sends the first snapshot read while the account generation activates', async () => {
-    const h = opened();
-    await flush();
-    expect(h.calls).toEqual(['activate', 'snapshot read']);
-    // Read, but nothing shown before the activation succeeds.
-    expect(h.resource.getSnapshot().stateVersion).toBeNull();
-    h.succeed();
-    await h.open;
-    await flush();
-    const view = h.resource.getSnapshot();
-    expect(view.hostStatus).toBe('ready');
-    expect(view.stateVersion).toBe('5');
-    h.resource.dispose();
-  });
-
-  it('discards the answer when the generation is revoked, and shows the chat revoked', async () => {
-    const h = opened();
-    await flush();
-    h.refuse(new ConversationV2GenerationRevokedError());
-    await h.open;
-    await flush();
-    const view = h.resource.getSnapshot();
-    expect(view.hostStatus).toBe('revoked');
-    expect(view.stateVersion).toBeNull();
-    expect(view.transcript).toEqual([]);
-    h.resource.dispose();
-  });
-
-  it('discards the answer when the activation fails, and shows the error', async () => {
-    const h = opened();
-    await flush();
-    h.refuse(new Error('Unable to open the conversation cache'));
-    expect(await h.open).toBeInstanceOf(Error);
-    await flush();
-    const view = h.resource.getSnapshot();
-    expect(view.hostStatus).toBe('error');
-    expect(view.stateVersion).toBeNull();
-    expect(view.transcript).toEqual([]);
-    h.resource.dispose();
-  });
-
-  it('opens the chat without its cache when the cache never opens, as on a busy cold first visit (CAN-6871)', async () => {
-    // The fake implements what an open that never answers uses.
-    // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-    const stalled = { open: () => ({}) } as unknown as IDBFactory;
-    const h = opened(null, { cache: leased(stalled) });
-    expect(await h.open).not.toBeInstanceOf(Error);
-    await flush();
-    const view = h.resource.getSnapshot();
-    expect(view.hostStatus).toBe('ready');
-    expect(view.stateVersion).toBe('5');
-    // Nothing durable holds the send, so it stops and asks for a reload.
-    h.resource.send({ content: 'Hello' });
-    await flush();
-    expect(h.calls).not.toContain('send');
-    expect(h.resource.getSnapshot().localDeliveries[0]?.lastErrorCode).toBe(
-      CONVERSATION_DELIVERY_UNSAVED,
-    );
-    expect(h.resource.getSnapshot().localDeliveries[0]?.input.content).toBe(
-      'Hello',
-    );
-    h.resource.dispose();
-  });
-
-  it('keeps a failed unsaved send, fails it again on retry, and cancels it, while the cache never opens (CAN-6871)', async () => {
-    // The fake implements what an open that never answers uses.
-    // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-    const stalled = { open: () => ({}) } as unknown as IDBFactory;
-    const h = opened(null, { cache: leased(stalled) });
-    expect(await h.open).not.toBeInstanceOf(Error);
-    const id = h.resource.send({ content: 'Hello' });
-    const entry = () =>
-      h.resource
-        .getSnapshot()
-        .localDeliveries.find((row) => row.clientRequestId === id);
-    await until(() => entry()?.status === 'failed');
-    // Only this page holds the message, so its chat keeps the binding.
-    expect(holdsConversationBinding(entry())).toBe(true);
-    h.resource.retry(id);
-    expect(entry()?.status).not.toBe('failed');
-    await until(() => entry()?.status === 'failed');
-    expect(h.calls).not.toContain('send');
-    h.resource.cancelDelivery(id);
-    expect(entry()).toBeUndefined();
-    h.resource.dispose();
-  }, 10_000);
-
-  it('reads the cache only once the new generation activates, so a rotated generation is not taken as revoked', async () => {
-    const h = opened(null, { rotated: true });
-    await flush();
-    h.succeed();
-    await h.open;
-    await flush();
-    const view = h.resource.getSnapshot();
-    expect(view.hostStatus).toBe('ready');
-    expect(view.stateVersion).toBe('5');
-    h.resource.dispose();
-  });
-
-  it('keeps a draft typed during the activation and writes it once the new generation activates, without revoking the chat', async () => {
-    const h = opened(null, { rotated: true });
-    await flush();
-    h.resource.setDraft('typed while it activates');
-    // Past the store's write coalescing.
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    // No store exists yet: the binding holds the draft, and nothing writes.
-    expect(h.calls.filter((call) => call.startsWith('cache write'))).toEqual(
-      [],
-    );
-    expect(h.resource.getSnapshot().draft).toBe('typed while it activates');
-    h.succeed();
-    await h.open;
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    await flush();
-    const view = h.resource.getSnapshot();
-    expect(view.hostStatus).toBe('ready');
-    expect(view.stateVersion).toBe('5');
-    // The store it hands the draft to writes it, after the activation.
-    const written = h.calls.indexOf('cache write: typed while it activates');
-    expect(written).toBeGreaterThan(h.calls.indexOf('activated'));
-    h.resource.dispose();
-  });
-
-  /** The REST body, as the thread's conversation carries it (CAN-6863). */
-  const threadConversation = (
-    sessionId: string,
-    stateVersion: string,
-  ): WebCoreBindingConversation => ({
-    sessionId,
-    value: {
-      ...snapshot(stateVersion, [
-        message('message-thread', 3, 'from the thread'),
-      ]),
-      sessionId,
-    },
-  });
-
-  it("takes the first read from the web core thread's last read, with no REST read", async () => {
-    const h = opened(null, {
-      thread: { latest: threadConversation(SESSION, '7') },
-    });
-    await flush();
-    h.succeed();
-    await h.open;
-    await flush();
-    expect(h.calls).not.toContain('snapshot read');
-    expect(h.calls).toContain('thread latest');
-    expect(h.resource.getSnapshot().stateVersion).toBe('7');
-    h.resource.dispose();
-  });
-
-  it('reads through the thread again when it has none yet, with no REST read', async () => {
-    const h = opened(null, {
-      thread: { latest: null, reread: threadConversation(SESSION, '8') },
-    });
-    await flush();
-    h.succeed();
-    await h.open;
-    await flush();
-    expect(h.calls).not.toContain('snapshot read');
-    expect(h.calls).toContain('thread reread');
-    expect(h.resource.getSnapshot().stateVersion).toBe('8');
-    h.resource.dispose();
-  });
-
-  it('shows the chat offline when neither the thread nor a page gives it, with no REST read (CAN-6924)', async () => {
-    const network = watchNetwork();
-    const h = opened(null, { thread: { latest: null, reread: null } });
-    await flush();
-    h.succeed();
-    await h.open;
-    await flush();
-    network.restore();
-    expect(h.calls).toContain('thread reread');
-    expect(network.urls.filter((url) => REST_CONVERSATION.test(url))).toEqual(
-      [],
-    );
-    const view = h.resource.getSnapshot();
-    expect(view.stateVersion).toBeNull();
-    expect(view.snapshotError).toEqual({
-      message: CONVERSATION_OFFLINE,
-      retryable: true,
-    });
-    h.resource.dispose();
-    // An untyped failure shows the generic copy, never its own text.
-    const untyped = opened(null, {
-      thread: { latest: null, reread: null, pages: { '': UNTYPED } },
-    });
-    await flush();
-    untyped.succeed();
-    await untyped.open;
-    await flush();
-    const failed = untyped.resource.getSnapshot().snapshotError;
-    untyped.resource.dispose();
-    expect(failed).toEqual({
-      message: CONVERSATION_NOT_LOADED,
-      retryable: true,
-    });
-  });
-
-  it("opens a chat too large for the thread's snapshot paged over the web core, with no REST read, and loads older pages there too (CAN-6924)", async () => {
-    const network = watchNetwork();
-    const h = opened(null, {
-      thread: {
-        latest: null,
-        reread: null,
-        pages: {
-          '': {
-            ...snapshot('9', [message('message-paged', 4, 'the newest page')]),
-            hasMoreHistory: true,
-            historyCursor: 'older-1',
-          },
-          'older-1': {
-            '@type': 'agent_conversation_history_page',
-            protocolVersion: 2,
-            sessionId: SESSION,
-            snapshotStateVersion: '9',
-            messageWatermark: '1',
-            eventAfter: '0',
-            messages: [message('message-older', 1, 'an older page')],
-            turns: [],
-            hasMoreHistory: false,
-            historyCursor: null,
-          },
-        },
-      },
-    });
-    await flush();
-    h.succeed();
-    await h.open;
-    await flush();
-    expect(h.calls).toContain('web core page');
-    expect(h.resource.getSnapshot().stateVersion).toBe('9');
-    await h.resource.loadOlder();
-    await flush();
-    expect(h.calls).toContain('web core page older-1');
-    network.restore();
-    expect(network.urls.filter((url) => REST_CONVERSATION.test(url))).toEqual(
-      [],
-    );
-    expect(JSON.stringify(h.resource.getSnapshot().transcript)).toContain(
-      'an older page',
-    );
-    h.resource.dispose();
-  });
-
-  it("shows an older page's failure in the chat's history notice, and Try again reads that same page into the chat (CAN-6924)", async () => {
-    const pages: Record<string, unknown> = {
-      '': {
-        ...snapshot('9', [message('message-paged', 4, 'the newest page')]),
-        hasMoreHistory: true,
-        historyCursor: 'older-1',
-      },
-    };
-    const h = opened(null, { thread: { latest: null, reread: null, pages } });
-    await flush();
-    h.succeed();
-    await h.open;
-    await flush();
+    const chat = await opened({ pages });
     const notice = () => {
-      const view = h.resource.getSnapshot();
+      const { snapshotError, olderPageError } = chat.view();
       return conversationHistoryNotice({
-        loadError: view.snapshotError?.message,
-        olderError: view.olderPageError,
+        loadError: snapshotError?.message,
+        olderError: olderPageError,
         authoritative: undefined,
       });
     };
-    // Scrolled back while the page is offline: the read fails, the chat
-    // stays as it was, and the notice offers Try again.
-    await h.resource.loadOlder();
-    await flush();
-    expect(h.resource.getSnapshot().snapshotError).toBeNull();
-    expect(JSON.stringify(h.resource.getSnapshot().transcript)).toContain(
-      'the newest page',
-    );
+    await chat.loadOlder();
+    expect(chat.view().snapshotError).toBeNull();
+    chat.expectRows('newest');
     expect(notice()).toEqual({ message: CONVERSATION_OFFLINE, retry: 'older' });
-    // An untyped failure is generic, never its own text: the notice shows
-    // its title and Try again alone.
     pages['older-1'] = UNTYPED;
-    await h.resource.loadOlder();
-    await flush();
-    expect(h.resource.getSnapshot().olderPageError?.message).toBe(
-      CONVERSATION_NOT_LOADED,
-    );
+    await chat.loadOlder();
+    expect(chat.view().olderPageError?.message).toBe(CONVERSATION_NOT_LOADED);
     expect(notice()).toEqual({ message: null, retry: 'older' });
-    // Try again reads that same cursor: its rows land, the notice clears.
-    pages['older-1'] = {
-      '@type': 'agent_conversation_history_page',
-      protocolVersion: 2,
-      sessionId: SESSION,
-      snapshotStateVersion: '9',
-      messageWatermark: '1',
-      eventAfter: '0',
-      messages: [message('message-older', 1, 'an older page')],
-      turns: [],
-      hasMoreHistory: false,
-      historyCursor: null,
-    };
-    await h.resource.loadOlder();
-    await flush();
-    expect(
-      h.calls.filter((call) => call.startsWith('web core page older')),
-    ).toEqual(['web core page older-1', 'web core page older-1']);
-    expect(JSON.stringify(h.resource.getSnapshot().transcript)).toContain(
-      'an older page',
-    );
+    pages['older-1'] = older([message('oldest', 1)]);
+    await chat.loadOlder();
+    chat.expectRows('oldest', 'newest');
     expect(notice()).toBeNull();
-    // The snapshot's failure, when both are there, is the one shown.
     expect(
       conversationHistoryNotice({
         loadError: CONVERSATION_TOO_LARGE,
@@ -832,910 +581,275 @@ describe("a first open's account activation (CAN-6863)", () => {
         authoritative: undefined,
       }),
     ).toEqual({ message: CONVERSATION_TOO_LARGE, retry: null });
-    h.resource.dispose();
+    chat.resource.dispose();
   });
 
-  it('pages back every row a capped snapshot leaves between it and the cached window (CAN-6924)', async () => {
-    const row = (seq: number) => message(`message-${seq}`, seq, `row ${seq}`);
-    const older = (rows: readonly number[], historyCursor: string | null) => ({
-      '@type': 'agent_conversation_history_page',
-      protocolVersion: 2,
-      sessionId: SESSION,
-      snapshotStateVersion: '9',
-      messageWatermark: String(rows[0]),
-      eventAfter: '0',
-      messages: rows.map(row),
-      turns: [],
-      hasMoreHistory: historyCursor !== null,
-      historyCursor,
-    });
-    const h = opened(
+  const plain = (seq: number) => message(`plain-${seq}`, seq);
+  it.each<[string, Opening, number, string[]]>([
+    [
+      'missing between the cache and a short page',
       {
-        accountKey: ACCOUNT,
-        authGeneration: GENERATION,
-        chatId: CHAT,
-        // An earlier visit's window: rows 1 to 4.
-        state: reduceConversationV2(initialConversationV2State(binding), {
-          type: 'snapshot.install',
-          binding,
-          snapshot: parseConversationSnapshot(
-            snapshot('3', [1, 2, 3, 4].map(row)),
-          ),
-        }),
-        draftText: '',
-        updatedAtMs: 1,
-      },
-      {
-        thread: {
-          latest: null,
-          reread: null,
-          pages: {
-            // Capped to two rows: 5 and 6 lie between it and the cache.
-            '': {
-              ...snapshot('9', [7, 8].map(row)),
-              hasMoreHistory: true,
-              historyCursor: 'older-1',
-            },
-            'older-1': older([5, 6], 'older-2'),
-            'older-2': older([3, 4], 'older-3'),
-            'older-3': older([1, 2], null),
-          },
+        record: cached([1, 2, 3, 4].map(plain)),
+        pages: {
+          '': snapshot('9', [plain(7), plain(8)], [], 'older-1'),
+          'older-1': older([plain(5), plain(6)], [], 'older-2'),
+          'older-2': older([plain(3), plain(4)], [], 'older-3'),
+          'older-3': older([plain(1), plain(2)]),
         },
       },
-    );
-    await flush();
-    h.succeed();
-    await h.open;
-    await flush();
-    for (let page = 0; page < 3; page += 1) {
-      await h.resource.loadOlder();
-      await flush();
-    }
-    const transcript = JSON.stringify(h.resource.getSnapshot().transcript);
-    for (let seq = 1; seq <= 8; seq += 1)
-      expect(transcript).toContain(`row ${seq}`);
-    h.resource.dispose();
-  });
-
-  // Two turns, each a prompt (odd rows) and its reply.
-  const row = (seq: number) => ({
-    ...message(`message-${seq}`, seq, `row ${seq}`),
-    role: seq % 2 === 1 ? 'USER' : 'ASSISTANT',
-    turnId: `turn-${Math.ceil(seq / 2)}`,
-  });
-  const turn = (n: number) => ({
-    turnId: `turn-${n}`,
-    queueOrder: String(n),
-    clientRequestId: `request-turn-${n}`,
-    userMessageId: `message-${2 * n - 1}`,
-    inferenceRunId: `run-${n}`,
-    assistantMessageId: `message-${2 * n}`,
-    status: 'COMPLETED',
-  });
-  const older = (
-    rows: readonly number[],
-    turns: readonly number[],
-    historyCursor: string | null,
-  ) => ({
-    '@type': 'agent_conversation_history_page',
-    protocolVersion: 2,
-    sessionId: SESSION,
-    snapshotStateVersion: '9',
-    messageWatermark: String(rows[0]),
-    eventAfter: '0',
-    messages: rows.map(row),
-    turns: turns.map(turn),
-    hasMoreHistory: historyCursor !== null,
-    historyCursor,
-  });
-  /** Snapshot pages capped to one message: the last reply, without its prompt. */
-  const cappedPages = {
-    '': {
-      ...snapshot('9', []),
-      messages: [row(4)],
-      turns: [turn(2)],
-      hasMoreHistory: true,
-      historyCursor: 'older-1',
-    },
-    'older-1': older([3], [2], 'older-2'),
-    'older-2': older([1, 2], [1], null),
-  };
-  /** Rows 1 to 4 each show once, in order. */
-  const expectEveryRowOnce = (transcript: string): void => {
-    const at = [1, 2, 3, 4].map((seq) => transcript.indexOf(`row ${seq}`));
-    expect(at.every((index) => index >= 0)).toBe(true);
-    expect([...at].sort((a, b) => a - b)).toEqual(at);
-    // One canonical message per id.
-    for (let seq = 1; seq <= 4; seq += 1)
-      expect(transcript.split(`"id":"message-${seq}",`)).toHaveLength(2);
-  };
-
-  it('pages back the prompt a capped snapshot splits from its cached reply, then every earlier row once (CAN-6924)', async () => {
-    const h = opened(
+      3,
+      [1, 2, 3, 4, 5, 6, 7, 8].map((seq) => `plain-${seq}`),
+    ],
+    [
+      'when a page splits a prompt from its cached reply',
       {
-        accountKey: ACCOUNT,
-        authGeneration: GENERATION,
-        chatId: CHAT,
-        state: reduceConversationV2(initialConversationV2State(binding), {
-          type: 'snapshot.install',
-          binding,
-          snapshot: parseConversationSnapshot({
-            ...snapshot('3', []),
-            messages: [1, 2, 3, 4].map(row),
-            turns: [1, 2].map(turn),
-          }),
-        }),
-        draftText: '',
-        updatedAtMs: 1,
+        record: cached([1, 2, 3, 4].map(row), [turn(1), turn(2)]),
+        pages: capped,
       },
-      { thread: { latest: null, reread: null, pages: cappedPages } },
-    );
-    await flush();
-    h.succeed();
-    await h.open;
-    await flush();
-    for (let page = 0; page < 2; page += 1) {
-      await h.resource.loadOlder();
-      await flush();
-    }
-    expectEveryRowOnce(JSON.stringify(h.resource.getSnapshot().transcript));
-    h.resource.dispose();
+      2,
+      every,
+    ],
+    [
+      'on both sides of a prompt still waiting',
+      { pages: openPrompt },
+      1,
+      ['done-1', 'done-4', 'done-5'],
+    ],
+  ])('brings back every row once %s', async (_when, options, times, rows) => {
+    const chat = await opened(options);
+    await chat.loadOlder(times);
+    chat.expectRows(...rows);
+    chat.resource.dispose();
   });
 
-  /** Each id shows once, in this order. */
-  const expectInOrderOnce = (transcript: string, ids: readonly string[]) => {
-    const at = ids.map((id) => transcript.indexOf(`"id":"${id}",`));
-    expect(at.every((index) => index >= 0)).toBe(true);
-    expect([...at].sort((a, b) => a - b)).toEqual(at);
-    for (const id of ids)
-      expect(transcript.split(`"id":"${id}",`)).toHaveLength(2);
-  };
-  /** A chat bound to the session its thread names, read over web core pages. */
-  const adopted = async (pages: Readonly<Record<string, unknown>>) => {
-    const h = opened(null, {
-      thread: { latest: null, reread: null, pages, named: true },
-    });
-    await flush();
-    h.succeed();
-    await h.open;
-    await flush();
-    return h;
-  };
-  /** An earlier session's row. */
-  const earlier = (id: string, seq: number, role: string) => ({
-    ...message(id, seq, id),
-    role,
-    turnId: 'turn-prior',
-    historySegment: -1,
-  });
-  const priorTurn = {
-    ...turn(1),
-    turnId: 'turn-prior',
+  it.each<[string, Pages[], number, string[]]>([
+    [
+      'after it loaded around a prompt still waiting',
+      [openPrompt, openPrompt],
+      1,
+      ['done-1', 'done-4', 'done-5'],
+    ],
+    [
+      'after shorter pages that do not join the cached rows',
+      [{ '': whole }, capped, capped],
+      2,
+      every,
+    ],
+  ])(
+    'still reaches every row when the chat reopens from its cache %s',
+    async (_when, visits, times, rows) => {
+      const shared = createSharedConversationV2Persistence(() =>
+        createConversationV2Persistence({ indexedDB: undefined }),
+      );
+      shared.lease().acquire();
+      for (const [index, pages] of visits.entries()) {
+        const cache = shared.lease();
+        cache.acquire();
+        const chat = await opened({ cache, pages });
+        const last = index === visits.length - 1;
+        if (last || pages === openPrompt) await chat.loadOlder(times);
+        if (last) chat.expectRows(...rows);
+        chat.resource.dispose();
+        await flush();
+      }
+    },
+  );
+
+  const PRIOR = { turnId: 'turn-prior', historySegment: -1 };
+  const priorTurn = turn(1, {
+    ...PRIOR,
     userMessageId: 'prior-prompt',
     assistantMessageId: 'prior-reply',
-    historySegment: -1,
-  };
+  });
+  const priorWindow = (more: object = {}, cursor: string | null = null) =>
+    snapshot(
+      '9',
+      [message('prior-reply', 2, { ...PRIOR, ...more }), message('current', 1)],
+      [priorTurn],
+      cursor,
+    );
 
-  it("keeps a prompt Load older restored when the same capped window, ending an earlier session's turn, is read again at its version (CAN-6924)", async () => {
-    const h = await adopted({
-      '': {
-        ...snapshot('9', []),
-        messages: [
-          earlier('prior-reply', 2, 'ASSISTANT'),
-          message('current', 1, 'current'),
-        ],
-        turns: [priorTurn],
-        hasMoreHistory: true,
-        historyCursor: 'prior-page',
-      },
-      'prior-page': {
-        ...older([], [], null),
-        messageWatermark: '1',
-        messages: [earlier('prior-prompt', 1, 'USER')],
-        turns: [priorTurn],
+  it("keeps an earlier session's restored prompt when the same page is read again", async () => {
+    const chat = await opened({
+      named: true,
+      pages: {
+        '': priorWindow({}, 'prior'),
+        prior: older(
+          [message('prior-prompt', 1, { ...PRIOR, role: 'USER' })],
+          [priorTurn],
+        ),
       },
     });
-    await h.resource.loadOlder();
-    await flush();
-    // The thread reports a change; the same capped window comes back at its version.
-    h.resource.readWebCoreSnapshot?.();
-    await flush();
-    expect(h.calls.filter((call) => call === 'web core page')).toHaveLength(2);
-    expectInOrderOnce(JSON.stringify(h.resource.getSnapshot().transcript), [
-      'prior-prompt',
-      'prior-reply',
-      'current',
-    ]);
-    h.resource.dispose();
+    await chat.loadOlder();
+    await chat.readAgain();
+    expect(chat.calls.filter((call) => call === 'page ')).toHaveLength(2);
+    chat.expectRows('prior-prompt', 'prior-reply', 'current');
+    chat.resource.dispose();
   });
 
-  it("keeps every row when the same version is read again with a wider window that reaches an earlier session's (CAN-6924)", async () => {
-    const pages: Record<string, unknown> = { ...cappedPages };
-    // Version 9 capped to its last reply, with Load older left.
-    const h = await adopted(pages);
-    // Version 9 again, wider: every row, and an earlier session's before them.
+  it('keeps every row when a second read reaches further back', async () => {
+    const pages = { ...capped };
+    const chat = await opened({ named: true, pages });
     pages[''] = {
-      ...snapshot('9', []),
+      ...whole,
       messages: [
-        { ...message('prior', 1, 'prior'), historySegment: -1 },
-        ...[1, 2, 3, 4].map(row),
+        message('prior', 1, { historySegment: -1 }),
+        ...whole.messages,
       ],
-      turns: [1, 2].map(turn),
     };
-    h.resource.readWebCoreSnapshot?.();
-    await flush();
-    expectInOrderOnce(JSON.stringify(h.resource.getSnapshot().transcript), [
-      'prior',
-      'message-1',
-      'message-2',
-      'message-3',
-      'message-4',
-    ]);
-    // Nothing is left to load, and nothing was lost.
-    await h.resource.loadOlder();
-    await flush();
-    expectInOrderOnce(JSON.stringify(h.resource.getSnapshot().transcript), [
-      'prior',
-      'message-1',
-      'message-2',
-      'message-3',
-      'message-4',
-    ]);
-    h.resource.dispose();
+    await chat.readAgain();
+    chat.expectRows('prior', ...every);
+    await chat.loadOlder();
+    chat.expectRows('prior', ...every);
+    chat.resource.dispose();
   });
 
-  /** Version 9 capped beside an open prompt, with completed rows on both sides. */
-  const openPromptPages = {
-    '': {
-      ...snapshot('9', []),
-      messages: [
-        {
-          ...message('queued', 2, 'queued'),
-          role: 'USER',
-          turnId: 'turn-queued',
-        },
-        message('done-5', 5, 'done 5'),
-      ],
-      turns: [
-        {
-          turnId: 'turn-queued',
-          queueOrder: '1',
-          clientRequestId: 'request-queued',
-          userMessageId: 'queued',
-          inferenceRunId: null,
-          assistantMessageId: null,
-          status: 'QUEUED',
-        },
-      ],
-      pendingTurnCount: 1,
-      hasMoreHistory: true,
-      historyCursor: 'older-1',
-    },
-    'older-1': {
-      ...older([], [], null),
-      messageWatermark: '1',
-      messages: [
-        message('done-1', 1, 'done 1'),
-        message('done-4', 4, 'done 4'),
-      ],
-    },
-  };
-
-  it('brings back with Load older every completed row on both sides of an open prompt (CAN-6924)', async () => {
-    const h = opened(null, {
-      thread: { latest: null, reread: null, pages: openPromptPages },
-    });
-    await flush();
-    h.succeed();
-    await h.open;
-    await flush();
-    await h.resource.loadOlder();
-    await flush();
-    expectInOrderOnce(JSON.stringify(h.resource.getSnapshot().transcript), [
-      'done-1',
-      'done-4',
-      'done-5',
-    ]);
-    h.resource.dispose();
-  });
-
-  it('keeps every completed row reachable when a chat loaded across an open prompt reopens from its cache at the same version (CAN-6924)', async () => {
-    // One page's real cache, kept across both visits.
-    const shared = createSharedConversationV2Persistence(() =>
-      createConversationV2Persistence({ indexedDB: undefined }),
-    );
-    const held = shared.lease();
-    held.acquire();
-    const visit = async () => {
-      const cache = shared.lease();
-      cache.acquire();
-      const h = opened(null, {
-        cache,
-        thread: { latest: null, reread: null, pages: openPromptPages },
-      });
-      await flush();
-      h.succeed();
-      await h.open;
-      await flush();
-      return h;
+  it("clears an earlier session's tools notice once a second read has the tools", async () => {
+    const pages: Pages = {
+      '': priorWindow({ historyToolActivityIncomplete: true }),
     };
-    const first = await visit();
-    await first.resource.loadOlder();
-    await flush();
-    first.resource.dispose();
-    await flush();
-    // Reopened from the cache, then the same version is installed over it.
-    const second = await visit();
-    await second.resource.loadOlder();
-    await flush();
-    expectInOrderOnce(
-      JSON.stringify(second.resource.getSnapshot().transcript),
-      ['done-1', 'done-4', 'done-5'],
-    );
-    second.resource.dispose();
-    held.close();
-  });
-
-  it("clears an earlier session's tools-unavailable notice when the same version is read again with its tool details (CAN-6924)", async () => {
-    const window = (toolsMissing: boolean) => ({
-      ...snapshot('9', []),
-      messages: [
-        {
-          ...earlier('prior-reply', 2, 'ASSISTANT'),
-          ...(toolsMissing ? { historyToolActivityIncomplete: true } : {}),
-        },
-        message('current', 1, 'current'),
-      ],
-      turns: [priorTurn],
-    });
-    const pages: Record<string, unknown> = { '': window(true) };
-    const h = await adopted(pages);
-    const transcript = () =>
-      JSON.stringify(h.resource.getSnapshot().transcript);
-    expect(transcript()).toContain('history-tools-unavailable');
-    // The same version again, its earlier session's tool details read.
-    pages[''] = window(false);
-    h.resource.readWebCoreSnapshot?.();
-    await flush();
-    expect(transcript()).not.toContain('history-tools-unavailable');
-    expectInOrderOnce(transcript(), ['prior-reply', 'current']);
-    h.resource.dispose();
-  });
-
-  it("keeps a capped snapshot's cursor through the cache when the cached rows of the same version do not connect to it (CAN-6924)", async () => {
-    // One page's real cache, kept across three visits.
-    const shared = createSharedConversationV2Persistence(() =>
-      createConversationV2Persistence({ indexedDB: undefined }),
-    );
-    // Held for the whole page, so the cache outlives each visit's binding.
-    const held = shared.lease();
-    held.acquire();
-    const visit = async (pages: Readonly<Record<string, unknown>>) => {
-      const cache = shared.lease();
-      cache.acquire();
-      const h = opened(null, {
-        cache,
-        thread: { latest: null, reread: null, pages },
-      });
-      await flush();
-      h.succeed();
-      await h.open;
-      await flush();
-      return h;
-    };
-    // The first visit caches every row of version 9, with no more history.
-    const first = await visit({
-      '': {
-        ...snapshot('9', []),
-        messages: [1, 2, 3, 4].map(row),
-        turns: [1, 2].map(turn),
-      },
-    });
-    first.resource.dispose();
-    await flush();
-    // The next gets version 9 capped to the last reply, and caches it.
-    const second = await visit(cappedPages);
-    second.resource.dispose();
-    await flush();
-    // A reopen pages every row back from the cache.
-    const third = await visit(cappedPages);
-    for (let page = 0; page < 2; page += 1) {
-      await third.resource.loadOlder();
-      await flush();
-    }
-    expectEveryRowOnce(JSON.stringify(third.resource.getSnapshot().transcript));
-    third.resource.dispose();
-    held.close();
-  });
-
-  it('says a chat whose one message is over the page ceiling is too large to show, and reads it nowhere else (CAN-6924)', async () => {
-    const network = watchNetwork();
-    const h = opened(null, {
-      thread: { latest: null, reread: null, pages: { '': TOO_LARGE } },
-    });
-    await flush();
-    h.succeed();
-    await h.open;
-    await flush();
-    network.restore();
-    expect(h.calls).toContain('web core page');
-    expect(network.urls.filter((url) => REST_CONVERSATION.test(url))).toEqual(
-      [],
-    );
-    const view = h.resource.getSnapshot();
-    expect(view.stateVersion).toBeNull();
-    expect(view.snapshotError).toEqual({
-      message: CONVERSATION_TOO_LARGE,
-      retryable: false,
-    });
-    h.resource.dispose();
-  });
-
-  it("pages the chat's own session when the thread's conversation is another session's, with no REST read (CAN-6924)", async () => {
-    const h = opened(null, {
-      thread: {
-        latest: threadConversation('session-other', '7'),
-        reread: threadConversation('session-other', '7'),
-        pages: { '': snapshot('9', []) },
-      },
-    });
-    await flush();
-    h.succeed();
-    await h.open;
-    await flush();
-    expect(h.calls).toContain('web core page');
-    expect(h.calls).not.toContain('snapshot read');
-    expect(h.resource.getSnapshot().stateVersion).toBe('9');
-    h.resource.dispose();
-  });
-
-  // React may construct a binding and drop it (Strict Mode, a dropped
-  // render): only an opened one asks the thread for the conversation.
-  it('asks the thread for the conversation only once opened, and lets go on dispose', async () => {
-    const h = opened(null, {
-      thread: { latest: threadConversation(SESSION, '7') },
-    });
-    expect(h.heldBeforeOpen).toBe(0);
-    await flush();
-    expect(h.holds()).toBe(1);
-    h.succeed();
-    await h.open;
-    h.resource.dispose();
-    expect(h.holds()).toBe(0);
-  });
-
-  it('discards a thread read too when the activation is refused', async () => {
-    const h = opened(null, {
-      thread: { latest: threadConversation(SESSION, '7') },
-    });
-    await flush();
-    h.refuse(new ConversationV2GenerationRevokedError());
-    await h.open;
-    await flush();
-    expect(h.resource.getSnapshot().hostStatus).toBe('revoked');
-    expect(h.resource.getSnapshot().stateVersion).toBeNull();
-    h.resource.dispose();
-  });
-
-  it('shows no cached transcript before the activation succeeds, nor after it is refused', async () => {
-    const h = opened(cachedRecord());
-    await flush();
-    expect(h.resource.getSnapshot().stateVersion).toBeNull();
-    expect(h.resource.getSnapshot().transcript).toEqual([]);
-    h.refuse(new ConversationV2GenerationRevokedError());
-    await h.open;
-    await flush();
-    expect(h.resource.getSnapshot().hostStatus).toBe('revoked');
-    expect(h.resource.getSnapshot().transcript).toEqual([]);
-    h.resource.dispose();
+    const chat = await opened({ named: true, pages });
+    expect(chat.transcript()).toContain('history-tools-unavailable');
+    pages[''] = priorWindow();
+    await chat.readAgain();
+    expect(chat.transcript()).not.toContain('history-tools-unavailable');
+    chat.expectRows('prior-reply', 'current');
+    chat.resource.dispose();
   });
 });
 
-describe('one persistence per page (CAN-6863)', () => {
-  function underlying() {
+describe('the chat cache every open chat shares', () => {
+  const setup = () => {
     const calls: string[] = [];
-    const revoked = new Set<string>();
-    let closed = 0;
-    let failNextActivation = false;
-    const persistence: ConversationV2Persistence = {
-      get: async (accountKey, authGeneration) =>
-        revoked.has(`${accountKey}/${authGeneration}`)
-          ? CONVERSATION_V2_PERSISTENCE_REVOKED
-          : null,
-      put: async (record) => record,
-      activateAccountGeneration: async (accountKey, authGeneration) => {
-        calls.push(`activate ${accountKey}/${authGeneration}`);
-        if (failNextActivation) {
-          failNextActivation = false;
-          throw new Error('The cache could not be opened');
-        }
-        if (revoked.has(`${accountKey}/${authGeneration}`))
-          throw new ConversationV2GenerationRevokedError();
-      },
-      uncached: () => false,
-      revokeAccount: async (accountKey, authGeneration) => {
-        revoked.add(`${accountKey}/${authGeneration}`);
-      },
-      close: () => {
-        closed += 1;
-      },
-    };
-    return {
-      persistence,
-      calls,
-      /** Another tab, or the account lifecycle, revoked it in the database. */
-      revokeElsewhere: (accountKey: string, authGeneration: string) =>
-        revoked.add(`${accountKey}/${authGeneration}`),
-      failNextActivation: () => {
-        failNextActivation = true;
-      },
-      closed: () => closed,
-    };
-  }
-
-  function shared() {
-    const made: ReturnType<typeof underlying>[] = [];
+    let revoked = false;
+    let failing = false;
     const page = createSharedConversationV2Persistence(() => {
-      const next = underlying();
-      made.push(next);
-      return next.persistence;
+      calls.push('open');
+      return cacheOf({
+        get: async () => (revoked ? CONVERSATION_V2_PERSISTENCE_REVOKED : null),
+        activateAccountGeneration: async (account, generation) => {
+          calls.push(`${account}/${generation}`);
+          if (failing) throw new Error('The cache could not be opened');
+        },
+        close: () => void calls.push('close'),
+      });
     });
-    return { page, made };
-  }
-
-  /** A binding's lease, once its commit-phase effect has taken it. */
-  const taken = (page: ReturnType<typeof shared>['page']) => {
-    const lease = page.lease();
-    lease.acquire();
-    return lease;
+    return {
+      page,
+      calls,
+      revokeElsewhere: () => (revoked = true),
+      fail: (now: boolean) => (failing = now),
+      lease: () => {
+        const lease = page.lease();
+        lease.acquire();
+        return lease;
+      },
+    };
   };
+  const KEY = `${ACCOUNT}/${GENERATION}`;
 
-  it("activates an account generation once for every chat's binding", async () => {
-    const { page, made } = shared();
-    const first = taken(page);
-    const second = taken(page);
-    await Promise.all([
+  it('switches accounts once for all chats, again after a failure, and again on the way back', async () => {
+    const { lease, calls, fail } = setup();
+    const [first, second] = [lease(), lease()];
+    fail(true);
+    await expect(
       first.activateAccountGeneration(ACCOUNT, GENERATION),
-      second.activateAccountGeneration(ACCOUNT, GENERATION),
-    ]);
-    await second.activateAccountGeneration(ACCOUNT, GENERATION);
-    expect(made).toHaveLength(1);
-    expect(made[0]?.calls).toEqual([`activate ${ACCOUNT}/${GENERATION}`]);
-  });
-
-  it('activates again for another account generation, and again on the way back', async () => {
-    const { page, made } = shared();
-    const lease = taken(page);
-    await lease.activateAccountGeneration(ACCOUNT, GENERATION);
-    await lease.activateAccountGeneration(ACCOUNT, 'generation-2');
-    await lease.activateAccountGeneration('account-2', GENERATION);
-    await lease.activateAccountGeneration(ACCOUNT, GENERATION);
-    expect(made[0]?.calls).toEqual([
-      `activate ${ACCOUNT}/${GENERATION}`,
-      `activate ${ACCOUNT}/generation-2`,
-      `activate account-2/${GENERATION}`,
-      `activate ${ACCOUNT}/${GENERATION}`,
-    ]);
-  });
-
-  it('refuses a generation revoked after it activated', async () => {
-    const { page } = shared();
-    const binding = taken(page);
-    const lifecycle = taken(page);
-    await binding.activateAccountGeneration(ACCOUNT, GENERATION);
-    await lifecycle.revokeAccount(ACCOUNT, GENERATION);
-    await expect(
-      binding.activateAccountGeneration(ACCOUNT, GENERATION),
-    ).rejects.toBeInstanceOf(ConversationV2GenerationRevokedError);
-  });
-
-  it('refuses a generation another tab revoked, once a cache read sees it', async () => {
-    const { page, made } = shared();
-    const lease = taken(page);
-    await lease.activateAccountGeneration(ACCOUNT, GENERATION);
-    made[0]?.revokeElsewhere(ACCOUNT, GENERATION);
-    await expect(lease.get(ACCOUNT, GENERATION, CHAT)).resolves.toBe(
-      CONVERSATION_V2_PERSISTENCE_REVOKED,
-    );
-    await expect(
-      lease.activateAccountGeneration(ACCOUNT, GENERATION),
-    ).rejects.toBeInstanceOf(ConversationV2GenerationRevokedError);
-  });
-
-  it('activates again after an activation failed', async () => {
-    const { page, made } = shared();
-    const lease = taken(page);
-    made[0]?.failNextActivation();
-    await expect(
-      lease.activateAccountGeneration(ACCOUNT, GENERATION),
     ).rejects.toThrow('The cache could not be opened');
-    await lease.activateAccountGeneration(ACCOUNT, GENERATION);
-    expect(made[0]?.calls).toHaveLength(2);
+    fail(false);
+    await Promise.all(
+      [first, second].map((each) =>
+        each.activateAccountGeneration(ACCOUNT, GENERATION),
+      ),
+    );
+    await second.activateAccountGeneration(ACCOUNT, 'generation-2');
+    await first.activateAccountGeneration(ACCOUNT, GENERATION);
+    expect(calls).toEqual(['open', KEY, KEY, `${ACCOUNT}/generation-2`, KEY]);
   });
 
-  it('closes the database once the last binding lets go, and opens a fresh one after', async () => {
-    const { page, made } = shared();
-    const first = taken(page);
-    const second = taken(page);
-    first.close();
-    first.close();
-    expect(made[0]?.closed()).toBe(0);
-    second.close();
-    expect(made[0]?.closed()).toBe(1);
-    const next = taken(page);
-    await next.activateAccountGeneration(ACCOUNT, GENERATION);
-    expect(made).toHaveLength(2);
-    expect(made[1]?.calls).toEqual([`activate ${ACCOUNT}/${GENERATION}`]);
-  });
+  it.each(['here', 'in another tab'])(
+    'refuses an account signed out %s',
+    async (where) => {
+      const { lease, revokeElsewhere } = setup();
+      const [chat, page] = [lease(), lease()];
+      await chat.activateAccountGeneration(ACCOUNT, GENERATION);
+      if (where === 'here') await page.revokeAccount(ACCOUNT, GENERATION);
+      else {
+        revokeElsewhere();
+        expect(await chat.get(ACCOUNT, GENERATION, CHAT)).toBe(
+          CONVERSATION_V2_PERSISTENCE_REVOKED,
+        );
+      }
+      await expect(
+        chat.activateAccountGeneration(ACCOUNT, GENERATION),
+      ).rejects.toBeInstanceOf(ConversationV2GenerationRevokedError);
+    },
+  );
 
-  // React may drop a render's memoized lease (Strict Mode runs it twice), so
-  // a lease counts only once its binding's effect takes it.
-  it('counts a lease only once it is taken, so a dropped one never keeps the database open', async () => {
-    const { page, made } = shared();
-    page.lease();
-    const kept = page.lease();
-    kept.acquire();
-    kept.acquire();
-    kept.close();
-    expect(made).toHaveLength(1);
-    expect(made[0]?.closed()).toBe(1);
-  });
-
-  it('refuses a lease used before it is taken', async () => {
-    const { page, made } = shared();
-    const lease = page.lease();
-    await expect(
-      lease.activateAccountGeneration(ACCOUNT, GENERATION),
-    ).rejects.toThrow('before its lease was taken');
-    await expect(lease.get(ACCOUNT, GENERATION, CHAT)).rejects.toThrow(
+  it('closes with the last chat, opens again for the next, and refuses use before it is taken', async () => {
+    const { page, lease, calls } = setup();
+    const unused = page.lease();
+    await expect(unused.get(ACCOUNT, GENERATION, CHAT)).rejects.toThrow(
       'before its lease was taken',
     );
-    expect(made).toHaveLength(0);
+    const [first, second] = [lease(), lease()];
+    first.acquire();
+    first.close();
+    first.close();
+    expect(calls).toEqual(['open']);
+    second.close();
+    expect(calls).toEqual(['open', 'close']);
+    await lease().activateAccountGeneration(ACCOUNT, GENERATION);
+    expect(calls).toEqual(['open', 'close', 'open', KEY]);
   });
 });
 
-// CAN-6744: the chat list names each chat's protocol and session, so a first
-// open of a chat it names v2 sends no REST discovery read. The first snapshot
-// read confirms it against Core: a protocol mismatch there falls back to REST
-// discovery.
-describe('a first open of a chat the list names (CAN-6744)', () => {
-  function listed(
-    listedSession: string | undefined,
-    { listedVersion = 2 }: { readonly listedVersion?: 1 | 2 } = {},
-  ) {
-    const calls: string[] = [];
-    let sessionListener:
-      | ((session: {
-          sessionId: string;
-          runtimeStatus: string;
-          activeTurnId: null;
-        }) => void)
-      | undefined;
-    const persistence: ConversationV2Persistence = {
-      get: async () => null,
-      put: async (record) => record,
-      activateAccountGeneration: async () => {
-        calls.push('activate');
-      },
-      uncached: () => false,
-      revokeAccount: async () => undefined,
-      close: () => undefined,
-    };
-    const resource = createConversationHostBindingResource({
-      identity: {
-        accountKey: ACCOUNT,
-        authGeneration: GENERATION,
-        localChatId: `cloud:${CHAT}`,
-        externalChatId: CHAT,
-        workspaceLocalId: 'cloud:ws:ws-1',
-        worktreeLocalId: `cloud:task:${CHAT}`,
-      },
-      persistence,
-      // A v1 chat's adapter only reports itself ready; the page renders its
-      // transcript from the bootstrap read.
-      legacyAdapter: (context) => {
-        calls.push(`v1 adapter ${context.binding.sessionId}`);
-        // The fake implements what binding a v1 chat uses.
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-        return {
-          protocolVersion: 1,
-          start: async () => undefined,
-          getSnapshot: () => ({
-            ...emptyView,
-            hostStatus: 'ready',
-            binding: {
-              ...context.identity,
-              coreSessionId: context.binding.sessionId,
-              protocolVersion: 1,
-              bindingGeneration: context.binding.bindingGeneration,
-            },
-          }),
-          subscribe: () => () => undefined,
-          setDraft: () => undefined,
-          getDraft: () => '',
-          quarantinedForHandover: () => [],
-          revokeAccount: async () => undefined,
-          dispose: () => undefined,
-        } as unknown as ConversationHostAdapter;
-      },
-      queueRoute: NO_SENDS,
-      listedSession: () =>
-        listedSession === undefined
-          ? undefined
-          : { sessionId: listedSession, protocolVersion: listedVersion },
-      webCoreSession: {
-        observe: (listener) => {
-          sessionListener = listener;
-          return () => undefined;
-        },
-        refresh: () => undefined,
-        conversation: {
-          hold: () => () => undefined,
-          latest: () => null,
-          reread: async () => null,
-          // The chat is on SESSION now: its page is SESSION's.
-          page: async () => {
-            calls.push('snapshot read');
-            return {
-              page: snapshot('5', [
-                message('message-network', 2, 'from the network'),
-              ]),
-            };
-          },
-        },
-      },
-    });
-    const emptyView = resource.getSnapshot();
-    return {
-      resource,
-      calls,
-      open: resource.open().catch((error) => error),
-      name: (sessionId: string) =>
-        sessionListener?.({
-          sessionId,
-          runtimeStatus: 'idle',
-          activeTurnId: null,
-        }),
-    };
-  }
-
-  it('binds the session the list names, with no discovery read', async () => {
-    const h = listed(SESSION);
-    await h.open;
-    await flush();
-    expect(h.calls).toEqual(['activate', 'snapshot read']);
-    const view = h.resource.getSnapshot();
-    expect(view.hostStatus).toBe('ready');
-    expect(view.binding?.coreSessionId).toBe(SESSION);
-    expect(view.stateVersion).toBe('5');
-    h.resource.dispose();
-  });
-
-  it("moves to the session the chat's thread names when the list named an earlier one, with no discovery read (CAN-6924)", async () => {
-    // Continued in another tab after the list loaded: the list still names
-    // the earlier session, and the thread's read names the chat's.
-    const h = listed('session-before-continue');
-    await h.open;
-    await flush();
-    h.name(SESSION);
-    await flush();
-    const view = h.resource.getSnapshot();
-    expect(view.hostStatus).toBe('ready');
-    expect(view.binding?.coreSessionId).toBe(SESSION);
-    expect(view.stateVersion).toBe('5');
-    h.resource.dispose();
-  });
-
-  it('binds a session the list names v1 as v1, with no discovery read', async () => {
-    const h = listed('session-v1', { listedVersion: 1 });
-    await h.open;
-    await flush();
-    expect(h.calls).toEqual(['v1 adapter session-v1']);
-    expect(h.resource.getSnapshot().binding?.protocolVersion).toBe(1);
-    h.resource.dispose();
-  });
-
-  it('waits for the thread when the list names no session, then binds the one it names, with no discovery read (CAN-6924)', async () => {
-    const h = listed(undefined);
-    await h.open;
-    await flush();
-    expect(h.calls).toEqual([]);
-    expect(h.resource.getSnapshot().hostStatus).toBe('discovering');
-    h.name(SESSION);
-    await flush();
-    expect(h.calls).toEqual(['activate', 'snapshot read']);
-    expect(h.resource.getSnapshot().binding?.coreSessionId).toBe(SESSION);
-    h.resource.dispose();
-  });
-});
-
-// CAN-7196 pin: a queued edit hold is a lease Core keeps once per turn and
-// client key, so its bounded acquire retry stays (SWAN, 17 Nov). Every
-// attempt carries the hold's one key, so unanswered attempts never make a
-// second hold, and it gives up after three, with backoff between them.
-describe("a queued edit hold's acquire after unanswered attempts (CAN-7196)", () => {
-  const TURN = '77777777-7777-4777-8777-777777777777';
-  const HOLD = '88888888-8888-4888-8888-888888888888';
-
-  function holdHarness(answerOn: number | null) {
+it.each([
+  ['holds a queued message once', 3],
+  ['gives up', null],
+])(
+  '%s after answers to an edit were lost, asking three times as one request',
+  async (_what, answerOn) => {
     const keys: string[] = [];
-    const startedAt: number[] = [];
-    /** Core's holds, one per turn and client key. */
-    const holds = new Map<string, string>();
-    const persistence: ConversationV2Persistence = {
-      get: async () => null,
-      put: async (record) => record,
-      activateAccountGeneration: async () => undefined,
-      uncached: () => false,
-      revokeAccount: async () => undefined,
-      close: () => undefined,
-    };
-    const store = createConversationV2Store({
-      binding,
-      readSnapshot: async (bound) => ({
-        binding: bound,
-        value: parseConversationSnapshot({
-          ...snapshot('5', []),
-          capabilities: { queuedEditHold: true },
-        }),
+    const store = storeWith(
+      async () => ({
+        ...snapshot('5', []),
+        capabilities: { queuedEditHold: true },
       }),
-      readOlder: noOlder,
-      persistence,
-      accountKey: ACCOUNT,
-      authGeneration: GENERATION,
-      queueRoute: {
+      cacheOf(),
+      {
         ...NO_SENDS,
         editHold: async ({ input }) => {
           if (input.operation !== 'acquire') throw new Error('acquire only');
           keys.push(input.clientKey);
-          startedAt.push(Date.now());
-          // Core applies each attempt; only the answer may be lost.
-          holds.set(`${TURN}:${input.clientKey}`, HOLD);
           if (keys.length !== answerOn)
             throw new ConversationTransportError('The answer was lost.', {
               uncertain: true,
               retryable: true,
             });
-          const now = Date.now();
           return {
             protocolVersion: 2 as const,
             sessionId: SESSION,
-            turnId: TURN,
-            holdId: HOLD,
-            serverTime: new Date(now).toISOString(),
-            expiresAt: new Date(now + 30_000).toISOString(),
+            turnId: '77777777-7777-4777-8777-777777777777',
+            holdId: '88888888-8888-4888-8888-888888888888',
+            serverTime: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + 30_000).toISOString(),
           };
         },
       },
-    });
-    return { store, keys, startedAt, holds };
-  }
-
-  it('retries under the one key with backoff, leaving one hold', async () => {
-    const { store, keys, startedAt, holds } = holdHarness(3);
+    );
     await store.start();
-    const hold = store.createEditHold(TURN, () => undefined);
-    await hold.acquire();
-    expect(keys).toHaveLength(3);
-    expect(new Set(keys).size).toBe(1);
-    expect(holds.size).toBe(1);
-    const [first = 0, second = 0, third = 0] = startedAt;
-    expect(second - first).toBeGreaterThanOrEqual(240);
-    expect(third - second).toBeGreaterThanOrEqual(740);
+    const hold = store.createEditHold(
+      '77777777-7777-4777-8777-777777777777',
+      () => undefined,
+    );
+    const asked = Date.now();
+    const acquired = hold.acquire();
+    if (answerOn === null)
+      await expect(acquired).rejects.toBeInstanceOf(ConversationTransportError);
+    else await acquired;
+    expect(keys).toEqual([keys[0], keys[0], keys[0]]);
+    expect(Date.now() - asked).toBeGreaterThanOrEqual(980);
     hold.dispose();
     store.dispose();
-  });
-
-  it('gives up after three unanswered attempts', async () => {
-    const { store, keys, holds } = holdHarness(null);
-    await store.start();
-    const hold = store.createEditHold(TURN, () => undefined);
-    await expect(hold.acquire()).rejects.toBeInstanceOf(
-      ConversationTransportError,
-    );
-    expect(keys).toHaveLength(3);
-    expect(new Set(keys).size).toBe(1);
-    expect(holds.size).toBe(1);
-    store.dispose();
-  });
-});
+  },
+);

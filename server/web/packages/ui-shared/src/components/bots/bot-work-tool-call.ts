@@ -1,12 +1,3 @@
-/**
- * A Bot's work tool call, read from its name, input and JSON result: what the
- * chat draws for it. TrackWork draws one quiet line ("Tracking" or
- * "Updated"), a granted Suggest a "Suggestion" line, and ListWork or a
- * refused Suggest nothing. A failed or unreadable call stays an ordinary
- * tool row. Every value is what the call's result said; nothing is looked
- * up.
- */
-
 export interface BotWorkTrackCall {
   readonly kind: 'track';
   readonly itemId: string;
@@ -52,7 +43,6 @@ function escape(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/** Which work tool a tool name is, under the app's own tool namespace. */
 function workToolKind(
   toolName: string,
   trustedNamespace: string,
@@ -74,10 +64,6 @@ function parse(output: string): Record<string, unknown> | null {
   }
 }
 
-/**
- * The work call one tool row holds, or null when the row is not a work call
- * the chat draws in its own way (not one, failed, or unreadable).
- */
 export function readBotWorkToolCall(
   toolName: string,
   result: { readonly output: string; readonly isError: boolean } | undefined,
@@ -115,10 +101,6 @@ export function readBotWorkToolCall(
   };
 }
 
-/**
- * Whether a tracking line offers the check-in card: check-ins are off, the
- * offer wasn't dismissed and the item has a next check.
- */
 export function botWorkCallOffersCheckIns(call: BotWorkTrackCall): boolean {
   return (
     !call.checkIns.enabled &&

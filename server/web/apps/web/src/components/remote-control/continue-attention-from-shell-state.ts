@@ -22,25 +22,6 @@ function parseTime(value: string | undefined): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-/**
- * Portal New Task's Continue attention rows (CAN-4958), from the worktree chat
- * summaries the session already hydrates:
- *
- * - question: a chat with an unanswered projected AskUserQuestion; dismissed
- *   questions are dropped by the desktop projection itself;
- * - unread: a chat the desktop reports unread that no session-local read
- *   receipt still covers, so newer output after a read reappears. A completed
- *   `lastTurnEnd` with no running turn is the completion evidence; otherwise
- *   the row says the chat has unread updates.
- *
- * Tool approvals and plan reviews are omitted: the snapshot has no exact
- * chat target for them (worktree `awaitingApproval` is an aggregate). Last
- * viewed comes from `continueLastViewedFromShellState`. Hidden worktrees,
- * hidden, cowork, or shared-group (`sharedFrom`) workspaces, and summaries
- * whose parents are not in the snapshot are excluded. The snapshot carries no
- * worktree unread aggregate, so there are no worktree fallbacks: every row
- * names an exact chat.
- */
 export function continueAttentionFromShellState(
   state: ContinueShellState,
   receipts: RemoteControlChatReadReceipts,

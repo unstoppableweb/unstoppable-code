@@ -5,43 +5,14 @@ import type {
   ExecutionTargetRecord,
 } from './records';
 
-/*
- * The field-for-field equality check of delegation and placement records
- * (ADR 23; CAN-6214, plan CP-21). One unit of work placed on two execution
- * targets, such as a pipeline run on desktop's in-process worker and on a
- * cloud runner, or the daemon's bundled worker and its split worker
- * (CAN-5098), must be recorded identically except for what the placement
- * itself decides:
- *
- * - Identifiers and timestamps are compared by shape: every link between
- *   records the reference holds holds in the candidate too (the
- *   delegation's lease, target, parent, child and root, the executor key
- *   that is the delegation's id, the child's delegation and execution id),
- *   every identifier is present or absent alike, and every timestamp is
- *   present or absent alike and in the same order.
- * - The target's descriptors and the lease terms may differ, but must agree
- *   with each other: the lease's binding is the target's, the activation is
- *   delivered as the target delivers it, a lease with a TTL expires and one
- *   without never does, and only a lease that is granted again carries an
- *   epoch.
- * - Every other field, and the set of fields each record has, is equal.
- *
- * `delegationPlacementDifferences` lists every difference; none means the
- * records are equal. `samePlacement` also compares the placement fields, for
- * two records of one target, such as a golden against its reference.
- */
-
-/** The records one dispatch leaves: its target, delegation, lease and child. */
 export interface DelegationPlacementRecords {
   readonly target: ExecutionTargetRecord;
   readonly delegation: DelegationRecord;
   readonly lease: DelegationLeaseRecord;
-  /** The child operation the delegation runs. */
   readonly child: OperationRecord;
 }
 
 export interface DelegationPlacementDifference {
-  /** The field, as `record.path`, such as `delegation.operation.name`. */
   readonly path: string;
   readonly reference: unknown;
   readonly candidate: unknown;
@@ -49,7 +20,6 @@ export interface DelegationPlacementDifference {
 
 type RecordName = 'target' | 'delegation' | 'lease' | 'child';
 
-/** Fields the placement decides, by record. */
 const PLACEMENT_FIELDS: Readonly<Record<RecordName, ReadonlySet<string>>> = {
   target: new Set([
     'targetId',
@@ -64,8 +34,6 @@ const PLACEMENT_FIELDS: Readonly<Record<RecordName, ReadonlySet<string>>> = {
     'signal',
     'renewAfterMs',
     'ttlMs',
-    // Follow the terms: expiry with a TTL; an epoch and its last renewal
-    // only on a lease that is granted again (ADR 31).
     'expiresAt',
     'leaseEpoch',
     'lastRenewal',
@@ -74,7 +42,6 @@ const PLACEMENT_FIELDS: Readonly<Record<RecordName, ReadonlySet<string>>> = {
   child: new Set(['executionTargetId', 'scope.targetId']),
 };
 
-/** Fields compared by the records they name, never by value. */
 const IDENTITY_FIELDS: Readonly<Record<RecordName, ReadonlySet<string>>> = {
   target: new Set(),
   lease: new Set(['leaseId', 'runEpoch']),
@@ -108,7 +75,6 @@ function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** The records of a dispatch, by name, in a fixed order. */
 function parts(
   records: DelegationPlacementRecords,
 ): ReadonlyArray<readonly [RecordName, unknown]> {
@@ -120,11 +86,6 @@ function parts(
   ];
 }
 
-/**
- * The child operation as placement records it: where it runs, what placed
- * it, for whom and how far it got. Its revision count and outcome are its
- * domain's, not its placement's.
- */
 function childPlacement(child: OperationRecord): Record<string, unknown> {
   return {
     operationId: child.operationId,
@@ -147,7 +108,6 @@ function childPlacement(child: OperationRecord): Record<string, unknown> {
   };
 }
 
-/** Every leaf of a record by its dotted path; arrays are leaves. */
 function leaves(
   value: unknown,
   prefix = '',
@@ -166,7 +126,6 @@ function sameValue(left: unknown, right: unknown): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
-/** Each identifier field's value, by `record.field`. */
 function identifiers(
   records: DelegationPlacementRecords,
 ): Map<string, unknown> {
@@ -186,14 +145,6 @@ function identifiers(
   return values;
 }
 
-/**
- * The links between identifiers that the reference holds, and that the
- * candidate breaks: two fields naming the same record, such as the
- * delegation's lease and the lease, must name the same record in both, and
- * a field absent in one is absent in the other. Identifiers are opaque, so
- * two fields that happen to hold the same value in the candidate only, such
- * as a cloud run whose execution id is its operation id, are no difference.
- */
 function brokenLinks(
   reference: DelegationPlacementRecords,
   candidate: DelegationPlacementRecords,
@@ -224,7 +175,6 @@ function brokenLinks(
   return broken;
 }
 
-/** The placement fields' own consistency, which every placement must keep. */
 function placementRules(
   records: DelegationPlacementRecords,
 ): Map<string, boolean> {
@@ -255,7 +205,6 @@ function placementRules(
   ]);
 }
 
-/** Timestamps present, absent and ordered alike. */
 function timeline(records: DelegationPlacementRecords): Map<string, string> {
   const { delegation, lease, child, target } = records;
   const at = (value: string | null): number | null =>
@@ -309,11 +258,6 @@ function timeline(records: DelegationPlacementRecords): Map<string, string> {
   ]);
 }
 
-/**
- * Every difference between two dispatches' records; none means they are
- * equal field for field. `reference` is the placement the candidate must
- * match, such as desktop's in-process worker.
- */
 export function delegationPlacementDifferences(
   reference: DelegationPlacementRecords,
   candidate: DelegationPlacementRecords,

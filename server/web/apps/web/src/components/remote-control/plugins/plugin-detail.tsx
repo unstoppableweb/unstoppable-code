@@ -54,7 +54,6 @@ export function RemoteControlCloudPluginRelated({
   );
 }
 
-/** What the selected computer installs for this plugin (CAN-7442). */
 function useCloudPluginTarget(
   plugin: RemoteControlCloudPlugin,
 ): MarketplacePluginTarget | null {
@@ -72,12 +71,6 @@ function useCloudPluginTarget(
   }, [marketplaceId, pluginName]);
 }
 
-/**
- * The cloud catalog's account of a plugin: a catalog plugin renders its rich
- * detail under the page's Marketplace heading; a curated one keeps its
- * summary. With a live computer selected, Add installs there (CAN-7442);
- * otherwise it leads to pairing.
- */
 function CloudPluginFallback({
   plugin,
   brandName,
@@ -122,27 +115,13 @@ function CloudPluginFallback({
   );
 }
 
-/**
- * The Marketplace plugin detail page. The paired desktop's own detail came
- * over its Portal session, which is retired (CAN-5986): the page shows the
- * cloud catalog's account of the plugin when it has one, and otherwise
- * offers to connect a desktop. With a live computer selected, the plugin
- * installs there and the connect banner is hidden (CAN-7442). A plugin only
- * the computer knows keeps the connect prompt.
- */
 export function RemoteControlPluginDetail({
   cloudFallback,
   brandName,
   marketplaceSourcesEnabled = false,
 }: {
-  /** The cloud marketplace flag: without it no source page exists to open. */
   marketplaceSourcesEnabled?: boolean;
-  /**
-   * The cloud catalog's account of this plugin, when it has one. Absent for
-   * a desktop-only plugin, which is not visible without its desktop.
-   */
   cloudFallback?: RemoteControlCloudPlugin;
-  /** Named by the rich fallback's own copy. */
   brandName: string;
 }): JSX.Element {
   return cloudFallback ? (

@@ -1,27 +1,3 @@
-// ---------------------------------------------------------------------------
-// `core.chat.task.events` over the cloud chat change feed (CAN-4185).
-//
-// One item per committed batch of any chat in a cowork task the caller can
-// see, as `core.workspace.list` lists its projects: an invalidation signal
-// naming the task, which the client re-reads with `core.chat.task.list`. A
-// cursorless open yields one `resync` first, and a cursor older than the
-// retained batches asks the client to list again.
-//
-// Batch ids are one global bigserial, so they can commit out of order. An
-// id is taken by the feed trigger at commit, so a late one lands within
-// moments of the ids around it, however long its transaction ran. Each wake
-// reads the ids above a floor, skipping those this stream already sent: the
-// floor is the newest id the stream saw at least a few seconds earlier (never
-// above the highest it sent), so a late commit is still delivered once on a
-// live stream. The pump only sends a cursor above the last one, so a cursor
-// is the batch id scaled by `SLOTS`, and a late batch takes the next free
-// sequence below the next id.
-// A resume (the pump restoring a subscription from its acknowledged cursor)
-// cannot tell which late batches the client already holds, nor whether
-// batches after the cursor were pruned since, so it always yields a `resync`
-// first, above every late sequence that band is likely to have used.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   CORE_CHAT_TASK_STREAM_DEFINITIONS,
@@ -44,24 +20,15 @@ const EVENTS = CORE_CHAT_TASK_STREAM_DEFINITIONS['core.chat.task.events'];
 type EventsParams = z.output<typeof EVENTS.params>;
 type Item = Extract<WebCoreStreamFrame, { readonly kind: 'item' }>;
 
-/** Its own epoch: a `core.chat.events` revision is not a batch position. */
 export const TASK_EVENTS_CURSOR_EPOCH = 'web-core-task-events-1';
-/** Sequences per batch id: room for late batches below the next id. */
 export const TASK_EVENTS_SLOTS = 1024;
-/** How long after the stream sees an id a lower one may still commit. */
 export const TASK_EVENTS_WINDOW_MS = 5_000;
-/** Ids below the newest that may still be committing when a stream starts. */
 const OPENING_LATE_IDS = 1_000;
 const MAX_IN_FLIGHT = 256;
 const PAGE = 100;
 
 export interface TaskFeedSource {
-  /** The oldest and newest retained batch ids; 0 when none is retained. */
   bounds(): Promise<{ oldest: number; newest: number }>;
-  /**
-   * Up to `limit` batches of the tasks `userId` can see (in `workspaceId`
-   * when set) with an id after `after` and not in `exclude`, in id order.
-   */
   batches(
     userId: number,
     workspaceId: string | null,
@@ -71,7 +38,6 @@ export interface TaskFeedSource {
       readonly limit: number;
     },
   ): Promise<readonly VisibleTaskBatch[]>;
-  /** Wakes `next` on any task's next committed batch (or a poll). */
   watch(): { next(signal: AbortSignal): Promise<void>; close(): void };
   now(): number;
 }
@@ -116,7 +82,6 @@ async function open(
   if (
     cursor.daemonEpoch !== TASK_EVENTS_CURSOR_EPOCH ||
     high > newest ||
-    // A gap before the oldest retained batch may hold pruned ones.
     (oldest > 0 && high < oldest - 1)
   )
     throw relist('The cursor is not a retained position of this stream.');
@@ -140,9 +105,7 @@ async function* frames(
   const workspaceId = workspaceOf(stored.data.scope);
   let last = context.first?.cursor.sequence ?? context.from.sequence;
   let high = Math.floor(last / TASK_EVENTS_SLOTS);
-  /** Ids above the floor sent (or held before this stream started). */
   const sent = new Set<number>();
-  /** The newest id, as each wake saw it. */
   const seen: { readonly at: number; readonly newest: number }[] = [];
   let floor = 0;
   const read = () =>
@@ -151,18 +114,12 @@ async function* frames(
       exclude: [...sent],
       limit: PAGE,
     });
-  // Registered before the first read, so no commit in between is missed.
   const watch = source.watch();
   try {
     const { newest } = await source.bounds();
-    // A resume lists again from the newest id, so its resync lands above any
-    // an earlier resume sent from the same acknowledgement.
     if (context.first === undefined) high = Math.max(high, newest);
     floor = Math.max(0, Math.min(high, newest) - OPENING_LATE_IDS);
     seen.push({ at: source.now(), newest });
-    // What is visible at or below the cursor: the client lists again on the
-    // opening resync, or on the one a resume yields here. Both are sent only
-    // after this read, so the list covers every batch it holds.
     for (;;) {
       const held = (await read()).filter((batch) => batch.id <= high);
       if (held.length === 0) break;
@@ -188,8 +145,6 @@ async function* frames(
       };
     }
     while (!context.signal.aborted) {
-      // Read before the floor moves, so a batch that committed while the
-      // stream waited is read even when its wake was missed.
       const now = source.now();
       const newest = (await source.bounds()).newest;
       const batches = await read();
@@ -222,7 +177,6 @@ async function* frames(
         };
       }
       seen.push({ at: now, newest });
-      // A full page may leave late batches above the floor unread.
       if (batches.length === PAGE) continue;
       while ((seen[1]?.at ?? now) <= now - TASK_EVENTS_WINDOW_MS) seen.shift();
       const settled = seen[0];
@@ -242,7 +196,6 @@ function end(error: WebCoreError): WebCoreStreamFrame {
 
 export const WEB_CORE_CHAT_TASK_EVENT_HANDLERS = { open, frames };
 
-/** The cloud chats' feed, with Prisma loaded only when a stream runs. */
 const CLOUD_TASK_FEED: TaskFeedSource = {
   bounds: async () =>
     (await import('@/lib/web-core/chat-feed')).batchIdBounds(),
@@ -253,7 +206,6 @@ const CLOUD_TASK_FEED: TaskFeedSource = {
       window,
     ),
   watch() {
-    // Synchronous registration; the listener module loads with the watcher.
     let watcher: ReturnType<TaskFeedSource['watch']> | null = null;
     const loaded = import('@/lib/web-core/chat-feed').then((feed) => {
       watcher = feed.watchEveryTask();
@@ -278,7 +230,6 @@ export const WEB_CORE_CHAT_TASK_EVENT_OPERATIONS: Readonly<
     EVENTS,
     ({ params }) => open(CLOUD_TASK_FEED, params),
     (context) => frames(CLOUD_TASK_FEED, context),
-    // Items reach the client only over the connection's push stream.
     isRealtimeStreamEnabled,
   ),
 };

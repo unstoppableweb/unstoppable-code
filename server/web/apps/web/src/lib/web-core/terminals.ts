@@ -1,33 +1,3 @@
-// ---------------------------------------------------------------------------
-// Web core cloud terminals (CAN-4160): `worker.terminal.create`, `.get`,
-// `.list`, `.kill` and `.release` over a cloud chat's durable sandbox
-// terminals (Core REG-3104); `terminal-attach.ts` serves attach, write and
-// resize.
-//
-// A call names its chat by `scope.chatId`; the chat must be the caller's, and
-// its current Core session owns the terminals, so another chat's, worktree's
-// or account's terminal is `not_found`. Create, kill and release run under
-// the worktree's execution claim, as the terminal mint does; get and list
-// are reads. Only a create with `wake: true` and the same-origin wake proof
-// wakes the sandbox, after the spend gate, as the terminal mint does
-// (CAN-6924); otherwise a sleeping one is `failed_precondition` with
-// `details.reason: 'sandbox_sleeping'`. `worker.terminal.keepalive` keeps the
-// sandbox up while its terminals are in use, as the REST keepalive does. A shell
-// starts with Core's `bash -l` in the session checkout: other shells, cwds,
-// kinds, profiles and initial commands are `capability_unavailable`. That
-// checkout is the first root of the chat's file catalog (`files.ts`): a
-// single-repository worktree's checkout, else the workspace, as Core's
-// `canonicalSessionWorkdir` picks it; `cwdRootId` names that root.
-// Release is Core's kill: the daemon drops an exited terminal's replay on its
-// own, 10 minutes after exit. No rollout flag gates them (CAN-6924).
-//
-// A shell a browser session creates is recorded (`WebCoreTerminal`, CAN-6195)
-// before create answers, and a create that cannot record it kills it and
-// fails: the sign-out lease release (`connections.ts`) ends that session's
-// recorded shells through the Core session that started each, also ones no
-// page has loaded. A kill or release through the web core forgets the shell.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import {
@@ -77,7 +47,6 @@ import {
 const NAMESPACE = 'worker.terminal';
 const log = loggerFor('web-core/terminals');
 
-/** The Core calls a terminal operation makes. */
 export type WebCoreTerminalCore = Pick<
   CoreFacade,
   | 'createSessionTerminal'
@@ -88,21 +57,14 @@ export type WebCoreTerminalCore = Pick<
   | 'keepaliveSessionTerminal'
 >;
 
-/** The chat's Core session and sandbox key, which every Core call takes. */
 export interface WebCoreTerminalTarget {
   readonly accountId: string;
   readonly coreAgentSessionId: string;
   readonly key: string;
-  /** The file root a shell starts in; read only by the calls that report it. */
   readonly cwdRootId: () => Promise<string>;
 }
 
 export interface WebCoreSandboxTerminals {
-  /**
-   * Resolves the caller's chat (for mutation when `mutate`, to wake past the
-   * spend gate when `wake`, then under the worktree's execution claim) and
-   * runs `call` against Core.
-   */
   run<T>(
     userId: number,
     chatId: string,
@@ -128,11 +90,6 @@ function unsupported(option: string): WebCoreError {
   );
 }
 
-/**
- * A Core failure as the catalog's typed error. `retry` is the retry a
- * transient refusal offers: create is keyed and the daemon dedupes its
- * request id, so it retries with the same key.
- */
 export function failed(
   failure: CloudSessionFailure,
   retry: 'same_request' | 'same_idempotency_key' | 'never',
@@ -140,8 +97,6 @@ export function failed(
   const { error } = failure.body;
   const code = typeof error === 'string' ? undefined : error.code;
   const details = typeof error === 'string' ? undefined : error.details;
-  // Not awake: a stopping sandbox wakes; an expired or failed one waits for a
-  // turn to restart it.
   if (isCloudSandboxNotAwakeCode(code))
     throw sandboxSleeping(
       NAMESPACE,
@@ -149,13 +104,11 @@ export function failed(
         (code === 'SANDBOX_NOT_READY' && wakeAllowedFromDetails(details)),
       { cloudCode: code },
     );
-  // REST's 402: the spend gate refused a wake.
   if (failure.status === 402)
     throw wakeUnfunded(NAMESPACE, {
       ...(code === undefined ? {} : { code }),
       message: typeof error === 'string' ? error : error.message,
     });
-  // REST's 429, typed so the client shows it as rate limited.
   if (failure.status === 429)
     throw refuse('resource_exhausted', 'Too many terminal requests.', {
       details: { reason: 'rate_limited' },
@@ -176,7 +129,6 @@ export function failed(
       'capability_unavailable',
       'Durable terminals are not available for this sandbox.',
     );
-  // 403: the chat's owner left the project's organization (REG-3091).
   if (failure.status === 404 || failure.status === 403) throw notFound();
   if (failure.status === 409)
     throw refuse('failed_precondition', 'The chat sandbox changed.', {
@@ -188,7 +140,6 @@ export function failed(
     throw refuse('unavailable', 'The chat sandbox is unavailable.', {
       retry: { kind: retry },
     });
-  // Typed, so the dispatcher answers this call instead of failing the POST.
   throw refuse(
     'internal',
     `Unexpected cloud terminal failure (${failure.status}).`,
@@ -206,7 +157,6 @@ export function scopedChat(
   return scope.chatId;
 }
 
-/** Core's terminal as the catalog describes it, in the chat's scope. */
 export function terminalOf(
   chatId: string,
   terminal: CoreSessionTerminal,
@@ -216,8 +166,6 @@ export function terminalOf(
   return {
     terminalId: terminal.terminalId,
     scope: { chatId },
-    // shortcut: Core reports only running/exited; an exit by signal reads as
-    // killed, the only way a web shell gets one, until Core reports why.
     state:
       terminal.status === 'running'
         ? 'running'
@@ -247,7 +195,6 @@ export async function call<T>(
   return result.value;
 }
 
-/** Core's request id for a key: bounded, and per principal. */
 function requestId(session: WebCoreSession, idempotencyKey: string): string {
   return createHash('sha256')
     .update(JSON.stringify([session.principalId, idempotencyKey]))
@@ -261,7 +208,6 @@ async function create(
 ): Promise<WorkerTerminalCreateResult> {
   const chatId = scopedChat(session, params.scope);
   const wake = params.wake === true;
-  // Before anything is resolved, as the terminal mint checks it first.
   if (wake) requireWakeProof(session);
   if (params.cwdRelativePath !== '') throw unsupported('cwdRelativePath');
   if (params.shell != null) throw unsupported('shell');
@@ -270,7 +216,6 @@ async function create(
   if (params.profileId != null && params.profileId !== 'default')
     throw unsupported('profileId');
   if (params.initialCommand != null) throw unsupported('initialCommand');
-  // Core's own bounds (IsTerminalEnvironment), checked before any call.
   const entries = Object.entries(params.env ?? {});
   const env: Record<string, string> = {};
   if (entries.length > 64)
@@ -289,7 +234,6 @@ async function create(
     env[name] = value;
   }
   const { _meta } = params;
-  // Loaded lazily: the record store brings the persistence layer.
   const { withIdempotency } = await import('@/lib/web-core/idempotency');
   const answered = await withIdempotency(
     session,
@@ -311,10 +255,6 @@ async function create(
           'The request deadline passed before the terminal started.',
           { retry: { kind: 'same_idempotency_key' } },
         );
-      // A wake spends sandbox resources: the terminal mint's per-user limit,
-      // taken only by a call still in time. Inside the replay guard, so a
-      // same-key retry replays its terminal; a refusal stores nothing, so the
-      // key can try again.
       const limit = wake ? consumeTerminalMintRateLimit(session.user.id) : null;
       if (limit?.limited)
         throw refuse('resource_exhausted', 'Too many terminal requests.', {
@@ -324,8 +264,6 @@ async function create(
           },
           retry: { kind: 'same_idempotency_key' },
         });
-      // By the database's clock, as a sign-out is stamped (`record`), and
-      // before session preparation, which can wait on a waking sandbox.
       const startedAt =
         session.auth.kind === 'browser'
           ? await databaseNow((await import('@/lib/prisma')).prisma)
@@ -336,9 +274,6 @@ async function create(
         chatId,
         wake ? 'wake' : 'mutate',
         async (core, target) => {
-          // Core picks the directory: only the root it starts in is served.
-          // A waking create may leave it to us, as the chat's place is known
-          // only once the session is prepared to wake (CAN-6924).
           const cwdRootId = await target.cwdRootId();
           if (params.cwdRootId !== undefined && params.cwdRootId !== cwdRootId)
             throw notFound();
@@ -362,7 +297,6 @@ async function create(
               created.terminalId,
               startedAt,
             ).catch(async (error: unknown) => {
-              // Fail closed: a shell no row names would outlive a sign-out.
               log.warn('cloud terminal not recorded; killing it', { error });
               await core
                 .killSessionTerminal(
@@ -389,8 +323,6 @@ async function create(
       };
     },
   );
-  // Also for a replay the idempotency layer answers without running: its
-  // shell becomes this session's, unless a kill is ending it.
   if (session.auth.kind === 'browser')
     await rebind(session.auth.sessionId, session.user.id, answered.terminalId);
   return answered;
@@ -422,7 +354,6 @@ async function list(
   params: WorkerTerminalListParams,
 ): Promise<WorkerTerminalListResult> {
   const chatId = scopedChat(session, params.scope);
-  // The cursor is an offset into Core's list, which holds at most 16.
   const offset = params.cursor === undefined ? 0 : Number(params.cursor);
   if (!Number.isSafeInteger(offset) || offset < 0)
     throw refuse('invalid_argument', 'The cursor is not one this core issued.');
@@ -449,21 +380,12 @@ async function list(
   return {
     items: items.slice(offset, end),
     nextCursor: end < items.length ? String(end) : null,
-    // shortcut: Core has no list revision; 0 until it reports one.
     revision: 0,
   };
 }
 
-/**
- * How long a kill's claim on a row holds: past Core's session preparation
- * (60 s by default) and the kill, so a claim this old belongs to a kill whose
- * process ended. shortcut: the app clock stamps and judges it; skew between
- * replicas shifts a lapse by seconds against 5 minutes. Move it to the
- * database clock if a claim ever needs to lapse precisely.
- */
 const CLAIM_TTL_MS = 5 * 60_000;
 
-/** No kill holds the row, or the one that took it is long gone. */
 export function unclaimed(now: Date) {
   return {
     OR: [
@@ -473,10 +395,6 @@ export function unclaimed(now: Date) {
   };
 }
 
-/**
- * The database's clock as it reads now: clock_timestamp(), not now(), which
- * inside a transaction is its start, before any lock wait.
- */
 async function databaseNow(
   db: Pick<Prisma.TransactionClient, '$queryRaw'>,
 ): Promise<Date> {
@@ -487,14 +405,8 @@ async function databaseNow(
   return row.now;
 }
 
-/** The advisory lock key space for a browser session's terminal records. */
 const SIGN_OUT_LOCK = 6549;
 
-/**
- * Orders a browser session's sign-out release against recording its shells:
- * whichever takes the lock first, the other sees what it wrote. Held to the
- * end of `tx`.
- */
 export async function lockSessionTerminals(
   tx: Pick<Prisma.TransactionClient, '$executeRaw'>,
   sessionId: number,
@@ -502,30 +414,15 @@ export async function lockSessionTerminals(
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(${SIGN_OUT_LOCK}, ${sessionId})`;
 }
 
-/**
- * Marks a browser session signed out, under `lockSessionTerminals`, stamped
- * by the database. It outlives the session row and the connection, so a
- * create that started before it still refuses to record its shell.
- */
 export async function markSessionSignedOut(
   tx: Pick<Prisma.TransactionClient, '$queryRaw' | 'webCoreTerminalSignOut'>,
   sessionId: number,
 ): Promise<void> {
-  // Read after the lock, by the clock that stamps a create's start.
   const signedOutAt = await databaseNow(tx);
-  // Replaced, not kept: the latest sign-out is the one that fences.
   await tx.webCoreTerminalSignOut.deleteMany({ where: { sessionId } });
   await tx.webCoreTerminalSignOut.create({ data: { sessionId, signedOutAt } });
 }
 
-/**
- * Records a shell a browser session started, under its session's lock. A
- * shell whose create started before that session signed out is refused, so
- * the caller kills it: the sign-out release has already read the rows it
- * ends. A replayed create (Core dedupes its request id, so the same key
- * answers the same shell) finds its row already there and leaves it to
- * `rebind`.
- */
 async function record(
   sessionId: number,
   userId: number,
@@ -534,7 +431,6 @@ async function record(
   terminalId: string,
   startedAt: Date,
 ): Promise<void> {
-  // Loaded lazily, as the record store is above.
   const { prisma } = await import('@/lib/prisma');
   await prisma.$transaction(async (tx) => {
     await lockSessionTerminals(tx, sessionId);
@@ -543,7 +439,6 @@ async function record(
     });
     if (signedOut !== null && signedOut.signedOutAt >= startedAt)
       throw new Error('The session signed out while the terminal started.');
-    // INSERT ... ON CONFLICT DO NOTHING: an existing row is never touched here.
     await tx.webCoreTerminal.createMany({
       data: [{ terminalId, chatId, coreAgentSessionId, userId, sessionId }],
       skipDuplicates: true,
@@ -551,11 +446,6 @@ async function record(
   });
 }
 
-/**
- * Makes a created shell's row this session's, fresh or replayed, while no
- * kill holds it. Otherwise the shell is ending (or ended and forgotten), and
- * the create is refused rather than answer a shell about to go.
- */
 async function rebind(
   sessionId: number,
   userId: number,
@@ -572,34 +462,15 @@ async function rebind(
     });
 }
 
-/** A recorded shell, as `endRecordedTerminals` kills it. */
 export interface RecordedTerminal {
   readonly terminalId: string;
   readonly chatId: string;
-  /** The Core session that started it, which Core scopes it to. */
   readonly coreAgentSessionId: string;
   readonly userId: number;
 }
 
-/**
- * Kills run 4 at a time: each holds pool connections for its claim and writes,
- * and the minute sweep ends up to 50 (CAN-6096).
- */
 const TERMINAL_KILL_CONCURRENCY = 4;
 
-/**
- * Kills recorded shells for the server, each through the Core session that
- * started it (the chat may have moved to another since) under the chat's
- * execution claim, and forgets each one that ended: one Core no longer has,
- * or whose sandbox sleeps (sleep ended it). A row is killed only once its
- * kill takes it: unclaimed, and its session gone, expired or `signedOut`.
- * A create replayed with the same key that claimed it for a live session
- * keeps it. The web core's own not found for a chat purged or missing
- * forgets the row without a kill, and for a chat now another user's (a guest
- * merge moved it) hands the row to that owner for the next kill. Any other
- * refusal (a 403, an archived chat's not found, Core's own) releases it,
- * behind newer rows.
- */
 export async function endRecordedTerminals(
   shells: readonly RecordedTerminal[],
   signedOut: number | null = null,
@@ -638,7 +509,6 @@ export async function endRecordedTerminals(
             status: result.status,
             body: result.body,
           });
-        // The web core's own not found, before Core: is the chat still there?
         const owner =
           result !== null &&
           result.status === 404 &&
@@ -652,13 +522,7 @@ export async function endRecordedTerminals(
   );
 }
 
-/**
- * Ends this user's recorded shells whose session is gone, such as one whose
- * sign-out couldn't read its records (CAN-6195). Runs when the user next
- * opens a connection; a shell that still can't be ended keeps its record.
- */
 export async function endOrphanedTerminals(userId: number): Promise<void> {
-  // Loaded lazily, as the record store is above.
   const { prisma } = await import('@/lib/prisma');
   const shells = await prisma.webCoreTerminal.findMany({
     where: { userId, sessionId: null },
@@ -668,19 +532,12 @@ export async function endOrphanedTerminals(userId: number): Promise<void> {
       coreAgentSessionId: true,
       userId: true,
     },
-    // shortcut: 20 per open, oldest first, so the read stays small; the CAN-6549 sweep takes over the rest.
     orderBy: { createdAt: 'asc' },
     take: 20,
   });
   await endRecordedTerminals(shells);
 }
 
-/**
- * Takes a row to kill: unclaimed, and its session gone, expired or
- * `signedOut` (deleting a session sets its rows' to null, so a sign-out
- * judges both). Returns the claim, or null when the row is not one to kill
- * (a create replayed for a live session claimed it) or another kill holds it.
- */
 async function take(
   terminalId: string,
   userId: number,
@@ -706,7 +563,6 @@ async function take(
     );
 }
 
-/** The rows whose session ended: gone, expired, or the one signing out. */
 export function endedSessions(now: Date, signedOut: number | null = null) {
   return [
     { sessionId: null },
@@ -715,11 +571,6 @@ export function endedSessions(now: Date, signedOut: number | null = null) {
   ];
 }
 
-/**
- * Deletes an ended shell's row, while `claim` (this kill's) holds it. A
- * failure only logs: the shell ended, and a row left behind is killed again,
- * harmlessly, by a later sweep.
- */
 async function forget(
   terminalId: string,
   userId: number,
@@ -739,12 +590,6 @@ async function forget(
     });
 }
 
-/**
- * Releases a refused kill's claim, handing the row to `owner` when given (the
- * chat's owner now). The update stamps `updatedAt`, so the row goes behind
- * newer ones and refusals cannot starve the sweep. A failure only logs: the
- * claim lapses after its TTL.
- */
 async function requeue(
   terminalId: string,
   claim: Date,
@@ -764,12 +609,6 @@ async function requeue(
     });
 }
 
-/**
- * The user whose account owns the chat, if it still exists unpurged (an
- * archived one does): a guest merge moves a guest's chats to the account it
- * joined and deletes the guest. Null when the chat is gone (purged, missing,
- * or deleted with its user); undefined when the read fails, so the row stays.
- */
 async function chatOwner(chatId: string): Promise<number | null | undefined> {
   const { prisma } = await import('@/lib/prisma');
   return prisma.cloudChat
@@ -792,12 +631,6 @@ async function chatOwner(chatId: string): Promise<number | null | undefined> {
     );
 }
 
-/**
- * Core no longer has the shell, or the sandbox sleeps. The web core's own
- * refusals before Core (a 403 for a member who left the organization,
- * REG-3091; a 404 for an archived or missing chat) say nothing about the
- * shell; `endRecordedTerminals` reads whether the chat is gone.
- */
 function gone(failure: CloudSessionFailure): boolean {
   const { error } = failure.body;
   return (
@@ -807,7 +640,6 @@ function gone(failure: CloudSessionFailure): boolean {
   );
 }
 
-/** Core's kill, which a kill and a release both are. */
 async function killed(
   terminals: WebCoreSandboxTerminals,
   session: WebCoreSession,
@@ -820,7 +652,6 @@ async function killed(
     chatId,
     'mutate',
     async (core, t) => {
-      // Resolved before the kill, so a refusal never follows the effect.
       const cwdRootId = await t.cwdRootId();
       return terminalOf(
         chatId,
@@ -845,7 +676,6 @@ async function kill(
   params: WorkerTerminalKillParams,
 ): Promise<WorkerTerminal> {
   const chatId = scopedChat(session, params.scope);
-  // Core sends SIGHUP, then SIGKILL after its own 2 s grace.
   if (params.signal !== undefined && params.signal !== 'SIGHUP')
     throw unsupported('signal');
   if (params.graceMs !== undefined) throw unsupported('graceMs');
@@ -862,8 +692,6 @@ async function release(
   return { released: true };
 }
 
-/** The handlers by operation, for tests; the dispatcher uses the map below. */
-/** The REST keepalive's call, typed: it never wakes the sandbox. */
 async function keepalive(
   terminals: WebCoreSandboxTerminals,
   session: WebCoreSession,
@@ -901,10 +729,8 @@ export const WEB_CORE_TERMINAL_HANDLERS = {
   keepalive,
 };
 
-/** The Core-backed calls; exported for its wiring test. */
 export const SANDBOX_TERMINALS: WebCoreSandboxTerminals = {
   async run(userId, chatId, mode, run) {
-    // Loaded lazily: the chat store brings the persistence layer.
     const [
       access,
       { CloudWorktreeError },
@@ -922,8 +748,6 @@ export const SANDBOX_TERMINALS: WebCoreSandboxTerminals = {
       const chat = await access.currentSessionChat(userId, chatId, mode);
       if (!chat.ok) return chat;
       const owned = access.ownedFileSession(chat.value, mode);
-      // The chat's account is the caller's; an organization project also
-      // needs the caller to still be a member (REG-3091), whatever Core says.
       try {
         await assertCloudWorkOwner(userId, owned.ownerOrganization);
       } catch (error) {
@@ -941,7 +765,6 @@ export const SANDBOX_TERMINALS: WebCoreSandboxTerminals = {
         accountId: owned.accountId,
         coreAgentSessionId: owned.coreAgentSessionId,
         key: key.key,
-        // shortcut: a single checkout Core has not marked READY starts in the workspace, which its catalog does not list; report the checkout until Core says where a shell started.
         cwdRootId: async (): Promise<string> => {
           const [start] =
             (await readChatFileRoots(userId, owned.worktreeExternalId)) ?? [];
@@ -962,14 +785,12 @@ export const SANDBOX_TERMINALS: WebCoreSandboxTerminals = {
             });
       return { ok: true, value };
     } catch (error) {
-      // The claim's own typed refusals (REG-3022) are not Core errors.
       if (error instanceof CloudWorktreeError)
         return {
           ok: false,
           status: error.status,
           body: { error: { code: error.code, message: error.message } },
         };
-      // codedCoreFailure rethrows a Core error without a code, such as a timeout.
       if (error instanceof CoreApiError && error.code === undefined)
         return {
           ok: false,
@@ -981,7 +802,6 @@ export const SANDBOX_TERMINALS: WebCoreSandboxTerminals = {
   },
 };
 
-/** Binds a handler to the Core calls; the session is the connection's. */
 function bind<Params, Result>(
   handler: (
     terminals: WebCoreSandboxTerminals,
@@ -1001,8 +821,6 @@ function bind<Params, Result>(
 const QUERIES = WORKER_TERMINAL_QUERY_DEFINITIONS;
 const INSTRUCTIONS = WORKER_TERMINAL_INSTRUCTION_DEFINITIONS;
 
-// No `available`: served wherever the connection is, which the cloud surface
-// gate already covers; the durable-terminals rollout flag is retired (CAN-6924).
 export const WEB_CORE_TERMINAL_OPERATIONS: Readonly<
   Record<string, WebCoreDomainOperation>
 > = {

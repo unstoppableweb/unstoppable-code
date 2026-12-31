@@ -28,26 +28,15 @@ export type SharedBotPreviewVariant = 'page' | 'install';
 
 export interface SharedBotPreviewProps {
   readonly document: SharedBotDocument;
-  /** The sharer's public username; omitted when there is none to show. */
   readonly authorUsername: string | null;
   readonly variant: SharedBotPreviewVariant;
-  /** The host's own actions under the header (Add, Download). */
   readonly actions?: ReactNode;
 }
 
-/**
- * Every plugin and skill a shared Bot needs (CAN-9526): its own plugins, then
- * each routine's plugins it does not already list, once each by
- * {@link getShareablePluginRefKey}. The one rule for what a preview lists
- * under Needs and what a host checks against the device. Today's desktop
- * builder sends no routines (CAN-9528), but the document contract accepts
- * routine plugin refs, so this must not rely on that.
- */
 export function sharedBotNeededPlugins(
   document: Pick<SharedBotDocument, 'plugins' | 'routines'>,
 ): PinnedShareablePluginRef[] {
   const seen = new Set<string>();
-  // The Bot's own plugins come first and keep their pinned commit (CAN-10045).
   const needed: PinnedShareablePluginRef[] = [];
   const add = (ref: PinnedShareablePluginRef): void => {
     const key = getShareablePluginRefKey(ref);
@@ -57,18 +46,12 @@ export function sharedBotNeededPlugins(
   };
   for (const ref of document.plugins) add(ref);
   for (const routine of document.routines) {
-    // A workflow routine carries no plugins (CAN-9550).
     if (routine.action.kind === 'chat')
       for (const ref of routine.action.plugins) add(ref);
   }
   return needed;
 }
 
-/**
- * Whether a shared copy names or carries something its sharer must see before
- * it goes out, so the Share dialog opens Includes by itself: a GitHub
- * repository (CAN-9924) or a workflow's whole text (CAN-9550).
- */
 export function sharedBotNeedsReview(document: SharedBotDocument): boolean {
   return (
     sharedBotNeededPlugins(document).some(namesGitHubRepository) ||
@@ -93,16 +76,6 @@ function DetailSection({
   );
 }
 
-/**
- * What a shared Bot is (CAN-9526), the same on the web page, the desktop
- * install modal and the share dialog: its glyph, name, sharer and
- * description, then, under Show details, its full instructions, what it
- * needs, its routines (added turned off) and what never travels
- * with it. The page also says what each workflow routine runs (CAN-9550); the
- * dialogs list that themselves, outside the details.
- * Presentational only: each host loads the document and brings its own
- * actions.
- */
 export function SharedBotPreview({
   document,
   authorUsername,
@@ -115,11 +88,6 @@ export function SharedBotPreview({
     ? document.routines.filter(isSharedWorkflowRoutine)
     : [];
   return (
-    // Replay (CAN-9526): what a shared Bot shows (its name, sharer,
-    // description, instructions, needs and routines) is Bot content, and an
-    // unlisted Bot's page is its link. The desktop recorder blocks each of
-    // those elements, so the toggle and section headings stay recordable; the
-    // web recorder hides the whole root.
     <div
       className="flex min-w-0 flex-col gap-4"
       data-dd-privacy="hidden"
@@ -179,7 +147,6 @@ export function SharedBotPreview({
                 variant="tint"
                 size="xs"
                 font="sans"
-                // CodeBlock blocks its own content in replay.
                 className="max-h-80"
                 data-testid="shared-bot-preview-instructions"
               >

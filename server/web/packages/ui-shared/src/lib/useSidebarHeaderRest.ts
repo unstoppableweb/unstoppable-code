@@ -16,15 +16,12 @@ export interface SidebarHeaderRest {
   readonly onKeyDownCapture: KeyboardEventHandler<HTMLElement>;
 }
 
-/** A collapse ends the current hover interaction; fresh input reveals actions. */
 export function useSidebarHeaderRest(
   collapsed: boolean,
   actionsActive = false,
 ): SidebarHeaderRest {
   const [state, setState] = useState({ collapsed, resting: false });
   const pointer = useRef<{ x: number; y: number } | null>(null);
-  // Update before paint, including controlled/optimistic host projections.
-  // Initially collapsed headers still respond to their first hover normally.
   if (state.collapsed !== collapsed || (actionsActive && state.resting)) {
     setState({ collapsed, resting: collapsed && !actionsActive });
   }

@@ -28,18 +28,6 @@ interface RouteContext {
   params: Promise<{ worktreeId: string }>;
 }
 
-/**
- * Move a repository worktree's lifecycle (REG-3022 C6), one action per
- * request (`cloud-worktree-lifecycle-contracts.ts`):
- * `{ state, expectedRevision, wake?, cancelProvisioning? }` restores,
- * archives (a READY worktree through its archive job), deletes, purges, or
- * cancels an unfinished setup into retention; `{ choice,
- * expectedArchiveAttempt }` answers a blocked archive. `{ continueArchive: true,
- * expectedArchiveAttempt, expectedRevision }` continues only that running archive. 202 with
- * `Retry-After: 2` while a job still works, 200 otherwise, with
- * `{ worktree, pending }`. `deleted` and `purged` need the trash gate; a wake
- * needs the same-origin wake proof. Works with the Cloud Git gate off.
- */
 export const POST = cloudRoute(
   ENDPOINT,
   async (request: Request, context: RouteContext) => {

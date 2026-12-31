@@ -14,8 +14,6 @@ import {
 
 interface ParsedProfileUpdate {
   name?: string;
-  /** PATCH only clears the avatar; setting a new one goes through the
-   * moderated avatar-commit flow, never a raw URL on this route. */
   image?: null;
 }
 
@@ -42,10 +40,6 @@ function parseProfileUpdate(value: unknown): ParsedProfileUpdate | null {
   }
 
   if ('image' in value) {
-    // Only `null` (clear) is accepted here. Publishing a new avatar URL must go
-    // through the avatar-commit route so the bytes are moderated by Vision
-    // SafeSearch first; accepting an arbitrary string would let a caller set an
-    // unmoderated or external image directly.
     if (value.image !== null) {
       return null;
     }
@@ -82,8 +76,6 @@ export const PATCH = accountRoute(
       return jsonError(400, UPDATE_PROFILE_ERROR);
     }
 
-    // Authorization: writes always target the current session user; the request
-    // body cannot name a different user.
     const updated = await updateUserProfile({
       userId: authResult.user.id,
       data: parsed,

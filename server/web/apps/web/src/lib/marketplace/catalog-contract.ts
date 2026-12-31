@@ -8,7 +8,6 @@ import type {
 } from '@/lib/public-share-directory';
 import type { SystemMarketplaceCatalog } from '@/lib/plugin-marketplaces/marketplace-catalog';
 
-/** Type-only imports: this contract is safe to consume from client components. */
 export type MarketplacePublicEntry = Omit<PublicShareDirectoryItem, 'kind'> & {
   kind: PublicShareDirectoryKind | 'collection';
 };
@@ -19,7 +18,6 @@ export interface MarketplaceWorkflowLane {
   hasNextPage: boolean | null;
 }
 
-/** Append/retry uses kind-qualified identity, replacing existing rows in place. */
 export function mergeMarketplacePublicEntries(
   previous: readonly MarketplacePublicEntry[],
   incoming: readonly MarketplacePublicEntry[],
@@ -38,7 +36,6 @@ export interface MarketplaceCatalogView {
   principal: 'guest' | 'account';
   publicEntries: MarketplacePublicEntry[];
   installedEntries: MarketplacePublicEntry[];
-  /** Kind-qualified identities; equal UUIDs in different kinds never collide. */
   installedIds: string[];
   curatedPlugins: CuratedPluginEntry[];
   curatedMcpServers: CuratedMcpServerEntry[];
@@ -52,20 +49,16 @@ export interface MarketplaceCatalogView {
     page: number;
     query: string;
     hasNextPage: boolean;
-    /** Only the public directory; supplemental lanes do not inflate totals. */
     counts: Record<PublicShareDirectoryKind | 'collection', number>;
     redirectPage: number | null;
-    /** Workflows totals are unknown while either directory lane is unavailable. */
     total?: number | null;
     totalsComplete?: boolean;
-    /** False means a failed lane prevents concluding that pagination is exhausted. */
     hasNextPageKnown?: boolean;
     workflowLanes?: Record<'pipeline' | 'automation', MarketplaceWorkflowLane>;
   };
   unavailableLanes: string[];
 }
 
-/** Verify the actual JSON boundary, rejecting Dates, Maps and class instances. */
 export function assertMarketplaceJson(value: unknown): void {
   if (value === null || typeof value === 'string' || typeof value === 'boolean')
     return;
@@ -85,12 +78,9 @@ export function assertMarketplaceJson(value: unknown): void {
   throw new Error('Marketplace view must contain only JSON values');
 }
 
-/** The catalog lanes New Customize's Related reads on Portal detail pages. */
 export interface RemoteControlRelatedCatalog {
   readonly systemMarketplaces: SystemMarketplaceCatalog[];
   readonly curatedPlugins: CuratedPluginEntry[];
-  /** A lane couldn't be read; the others are still served. */
   readonly failed: boolean;
-  /** The signed-in account, which the list folds its own shares in by. */
   readonly viewerId: string | null;
 }

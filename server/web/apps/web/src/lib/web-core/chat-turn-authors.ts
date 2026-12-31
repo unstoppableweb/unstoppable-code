@@ -1,11 +1,3 @@
-// ---------------------------------------------------------------------------
-// Turn authors of a shared cloud chat over the web core (CAN-6924).
-//
-// `core.chat.turn.authors.get` answers what `GET /api/cloud/chats/:chatId/
-// turn-authors` does, from the same check and reader: the caller needs VIEW
-// on the chat, as its owner or a recipient, and anyone else reads not_found.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { CORE_CHAT_TURN_AUTHOR_QUERY_DEFINITIONS } from '@canopy/protocol/canopy-core';
 import { isUuid } from '@/lib/uuid';
@@ -35,7 +27,6 @@ const get = defineWebCoreOperation(
       ]),
     };
   },
-  // No `available`: a chat read, which the connection route already covers.
 );
 
 export const WEB_CORE_CHAT_TURN_AUTHOR_OPERATIONS: Readonly<

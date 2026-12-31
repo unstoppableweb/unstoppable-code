@@ -1,52 +1,7 @@
-// ---------------------------------------------------------------------------
-// The run supervisor's Core port (CAN-6619 part 2, plan CP-19): a cloud
-// run's sandboxes and its runner process, through Core.
-//
-// - A run sandbox per incarnation (REG-3145): created for the run id (the
-//   operation id) and the incarnation id, billed to the run's person's Core
-//   billing profile, at the size the run recorded (CAN-6325), with the
-//   runner layer the web core pins (`cloud-run-runner-layer.ts`). A global
-//   run's is a scratch workspace; a run in a repository project's folder
-//   (CAN-6672) gets a DIRECTORY sandbox cut from the project's template,
-//   every template project checked out at its pinned commit on the run's
-//   own branch. A create replayed for the same incarnation answers the same
-//   sandbox and starts a FAILED one again.
-// - A run in a worktree or a Cowork project (CAN-6672) runs in that place's
-//   own sandbox, beside its chats: the incarnation wakes it
-//   (`CloudRunHostSandboxes`), never creates or deletes it, and stops its
-//   runner process at teardown. The launch script installs the pinned
-//   runner layer first, as Core's install does in a run sandbox, under a
-//   folder per layer digest so runs on another layer keep theirs; the run
-//   keeps its data in a folder of its own; and its memory budget leaves a
-//   chat's share free.
-// - A folder run's GitHub credential window (REG-3149), opened on its run
-//   sandbox for the project's repositories before the runner starts, so its
-//   steps' git and gh reach them through Core's egress transform; the
-//   process gets the window's environment (a placeholder token, never a
-//   credential). Core closes it when the run sandbox is deleted. An account
-//   Core doesn't open windows for, or repositories it can't reach, run
-//   without one.
-// - A worktree run's window (CAN-6739) opens the same way on the worktree's
-//   sandbox, for the worktree's repositories, naming the incarnation's
-//   runner process; Core closes it once that process ends, and teardown
-//   closes it for the incarnation after its runner has stopped. A Cowork
-//   run has no repositories, so it opens none.
-// - The runner process in it (REG-3144), keyed by the incarnation id. Its
-//   start takes the sandbox's RUN lease (REG-3140) for the same run and
-//   incarnation, and Core renews it while the process runs. The runner reads
-//   its bootstrap activation (CAN-6215) from stdin: it reaches the process
-//   only in its environment, which Core never stores, logs or returns, and
-//   the launch command takes it out of the environment before the runner
-//   starts, so no step inherits it.
-// - Every answer is folded into the supervisor's outcomes: 429
-//   `RUN_SANDBOX_LIMIT_REACHED` queues the run, a 4xx refusal is permanent,
-//   anything else (5xx, a timeout, a lost answer) is transient. Reads that
-//   fail throw, which the supervisor reads as `unknown`.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { CoreApiError, type CoreFacade } from '@/lib/agentic-core/core-facade';
 import { loggerFor } from '@/lib/logger';
+import { CloudRunSecretsError } from './cloud-run-secrets';
 import { withCloudRunId } from './cloud-run-telemetry';
 import type { CoreSandboxProcess } from '@/lib/agentic-core/core-run-sandboxes';
 import type {
@@ -64,65 +19,30 @@ import type { CloudRunLocation } from './cloud-run-location';
 
 const log = withCloudRunId(loggerFor('cloud-run-supervisor'));
 
-/** Where the template's checkouts are mounted in a run sandbox. */
 export const CLOUD_RUN_SANDBOX_ROOT = '/vercel/sandbox';
 
-/** A mount folder as Core lays one out, which the launch script may name. */
 const MOUNT_PATH =
   /^(?:workspace(?:\/repos\/[a-z0-9][a-z0-9-]*)?|(?!\.)(?!repos$)[A-Za-z0-9._-]{1,100})$/;
 
-/**
- * Where a run in a sandbox it doesn't own installs the runner layer: one
- * folder per layer digest, so a run on a newer layer never replaces the
- * layer another run in the same sandbox is running from.
- */
 export const CLOUD_RUN_HOSTED_LAYERS_ROOT = '/opt/canopy-runner-layers';
 
-/**
- * The most memory a worktree or Cowork sandbox keeps for its chats while a
- * run works beside them (CAN-6325's chat reserve). The runner keeps it free
- * of what the machine has available, which counts the chats.
- */
 export const CLOUD_RUN_CHAT_RESERVE_BYTES = 2 * 1024 * 1024 * 1024;
 
-/**
- * The chat share a sandbox of `memoryBytes` keeps free while a run works
- * in it: an eighth of it, at most `CLOUD_RUN_CHAT_RESERVE_BYTES`.
- */
 export function cloudRunChatReserveBytes(memoryBytes: number): number {
   return Math.min(CLOUD_RUN_CHAT_RESERVE_BYTES, Math.floor(memoryBytes / 8));
 }
 
-/**
- * Pages of a sandbox's processes a read follows (100 each) when nothing
- * bounds it: a guard against a cursor that never ends, far past any history
- * a read needs, since a read stops at the incarnation's placement.
- */
 export const CLOUD_RUN_PROCESS_LIST_MAX_PAGES = 1000;
 
-/**
- * How much older than its placement a record of the incarnation may look:
- * Core's clock and ours may disagree by this much.
- */
 export const CLOUD_RUN_PROCESS_CLOCK_SLACK_MS = 10 * 60_000;
 
-/** The owner a layer install process names: its incarnation's. */
 export const CLOUD_RUN_LAYER_OWNER_TYPE = 'canopy_cloud_run_layer';
 
-/** Install attempts an incarnation makes before it gives up. */
 export const CLOUD_RUN_LAYER_INSTALL_ATTEMPTS = 3;
 
-/**
- * How long one start waits for a layer install; a slower one is waited for
- * again on the next attempt.
- */
 export const CLOUD_RUN_LAYER_INSTALL_WAIT_MS = 2 * 60_000;
 const CLOUD_RUN_LAYER_INSTALL_POLL_MS = 2_000;
 
-/**
- * The folder a layer is installed in when the run's sandbox is shared; null
- * for a digest the launch script must not name.
- */
 export function cloudRunHostedLayerDir(digest: string): string | null {
   const match = /^sha256:([0-9a-f]{64})$/.exec(digest);
   return match === null
@@ -130,11 +50,6 @@ export function cloudRunHostedLayerDir(digest: string): string | null {
     : `${CLOUD_RUN_HOSTED_LAYERS_ROOT}/sha256-${match[1]}`;
 }
 
-/**
- * Whether the run has a sandbox of its own, which it creates and deletes: a
- * global run's, or a repository folder run's. A worktree or Cowork run
- * works in that place's sandbox.
- */
 export function cloudRunOwnsSandbox(
   location: CloudRunLocation | undefined,
 ): boolean {
@@ -144,13 +59,6 @@ export function cloudRunOwnsSandbox(
 const RUN_ID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/**
- * The run's data folder: the run sandbox's own, or one per run in a sandbox
- * other runs and chats share, the same on every incarnation, as the
- * handoff's absolute state paths need. The launch empties a shared one
- * first (`CloudRunLaunchOptions.freshData`). Null for a run id the launch
- * script must not name.
- */
 export function cloudRunDataDir(
   location: CloudRunLocation | undefined,
   operationId: string,
@@ -161,24 +69,14 @@ export function cloudRunDataDir(
     : null;
 }
 
-/** The branch a folder run's checkouts start on: the run's own. */
 export function cloudRunBranchName(operationId: string): string {
   return `cloud-run/${operationId}`;
 }
 
-/**
- * Where a folder run's gh finds its GitHub window's placeholder token: the
- * pipeline executor keeps inherited `*_TOKEN` variables from its steps, so
- * the token reaches them as gh's own configuration instead (`GH_CONFIG_DIR`,
- * which the runner passes on with the no-prompt switches). The placeholder
- * is never a credential: Core's egress transform replaces it.
- */
 export const CLOUD_RUN_GH_CONFIG_DIR = '/vercel/sandbox/.canopy-run/gh';
 
-/** The most repositories Core scopes one run's GitHub window to (REG-3149). */
 export const CLOUD_RUN_GITHUB_REPOSITORIES_MAX = 16;
 
-/** Writes `GH_TOKEN` into gh's configuration and out of the environment. */
 const GH_CONFIG = [
   'if [ -n "${GH_TOKEN:-}" ]; then',
   `  export GH_CONFIG_DIR="${CLOUD_RUN_GH_CONFIG_DIR}"`,
@@ -189,19 +87,8 @@ const GH_CONFIG = [
   'fi',
 ];
 
-/** The project folder a multi-repository template mounts its repositories in. */
 const WORKSPACE_MOUNT = 'workspace';
 
-/**
- * The folder the runner works in: a folder run's single repository mount,
- * or a manifest project's root repository (`workspace`), which holds its
- * children's `workspace/repos/<id>` mounts; a worktree's root mount
- * (`hostedMount`, read when the incarnation was placed); a Cowork project's
- * shared folder; else the global run's scratch checkout folder. Null for a
- * layout with no root repository holding every mount (a combined project's,
- * which the start refuses), or a mount folder the launch script must not
- * name.
- */
 export function cloudRunCheckoutDir(
   location: CloudRunLocation | undefined,
   hostedMount?: string | null,
@@ -229,24 +116,10 @@ export function cloudRunCheckoutDir(
     case 'worktree':
       return mount(hostedMount);
     case 'cowork':
-      // Where the project's chats work: Core's shared session folder.
       return `${CLOUD_RUN_SANDBOX_ROOT}/${WORKSPACE_MOUNT}`;
   }
 }
 
-/**
- * Installs the runner layer the script's `$1` (digest) and `$2` (URL) name
- * under its own folder, unless it is there, as Core installs it in a run
- * sandbox (agentic-core `libs/open-sandbox/src/runner-layer.ts`): download
- * to a scratch file, check the digest, unpack into a staging folder, move
- * it in and write the marker last; concurrent launches serialize on a lock.
- * An attempt that fails or is stopped removes its scratch and staging
- * folders, so none piles up in a sandbox chats share.
- *
- * It runs as a process of its own before the runner's, with no
- * environment: no activation or credential is in any process while a
- * download from the network is unpacked and installed.
- */
 export const CLOUD_RUN_LAYER_INSTALL_SCRIPT = [
   'set -eu',
   'digest="$1"; url="$2"; hex="${digest#sha256:}"',
@@ -273,39 +146,15 @@ export const CLOUD_RUN_LAYER_INSTALL_SCRIPT = [
   'fi',
 ].join('\n');
 
-/** How the launch script starts the runner. */
 export interface CloudRunLaunchOptions {
-  /** The memory the run's steps may take together, if recorded. */
   readonly memoryBudgetBytes?: number | null;
-  /**
-   * Of the machine's available memory, what the runner keeps free for the
-   * chats sharing its sandbox; below the budget, or not passed.
-   */
   readonly chatReserveBytes?: number | null;
-  /** The folder the run works in; see `cloudRunCheckoutDir`. */
   readonly checkoutDir?: string;
-  /** The run's data folder; see `cloudRunDataDir`. */
   readonly dataDir?: string;
-  /**
-   * Empties the data folder before the runner starts, as a run sandbox of
-   * its own starts empty: in a sandbox the run shares, the folder outlives
-   * an incarnation, and a new one must never adopt the execution state one
-   * that died left there. The supervisor restores the saved handoff and
-   * pipeline data into it after the runner starts.
-   */
   readonly freshData?: boolean;
-  /**
-   * The installed layer folder the runner starts from in a sandbox the run
-   * doesn't own (`cloudRunHostedLayerDir`); the image's layer otherwise.
-   */
   readonly layerDir?: string;
 }
 
-/**
- * GitHub credential refusals a run starts without (REG-3149): Core opens no
- * window for the account or reaches none of its repositories. Anything else
- * (a sandbox not ready yet, GitHub not answering) is asked again.
- */
 const CREDENTIALS_FOREGONE: ReadonlySet<string> = new Set([
   'RUN_GITHUB_CREDENTIALS_DISABLED',
   'RUN_GITHUB_CREDENTIALS_NOT_ALLOWED',
@@ -314,42 +163,17 @@ const CREDENTIALS_FOREGONE: ReadonlySet<string> = new Set([
   'GITHUB_APP_NOT_CONFIGURED',
 ]);
 
-/** Where the runner layer is unpacked in every run sandbox (REG-3145). */
 export const CLOUD_RUN_RUNNER_LAYER_ROOT = '/opt/canopy-runner';
-/**
- * The runner's data root and checkout: the same paths on every incarnation
- * of a run, since state paths are absolute (docs/pipelines-cloud-runner.md,
- * Resuming on a fresh incarnation).
- */
 export const CLOUD_RUN_RUNNER_DATA_DIR = '/vercel/sandbox/.canopy-run/data';
 export const CLOUD_RUN_RUNNER_CHECKOUT_DIR =
   '/vercel/sandbox/.canopy-run/checkout';
-/**
- * The environment variables the activation reaches the launch command in,
- * `CANOPY_RUNNER_ACTIVATION_0` and on: Core takes at most 64 variables of at
- * most 8,192 characters each, and an activation with its relay token and a
- * secrets grant can be longer than one.
- */
 export const CLOUD_RUN_ACTIVATION_ENV_PREFIX = 'CANOPY_RUNNER_ACTIVATION_';
 export const CLOUD_RUN_ACTIVATION_CHUNK_LENGTH = 8_000;
 export const CLOUD_RUN_ACTIVATION_CHUNKS_MAX = 48;
-/**
- * The largest process start body sent: Core's runner refuses a control
- * request over 65,535 bytes, which also carries Core's own envelope.
- */
 export const CLOUD_RUN_PROCESS_START_MAX_BYTES = 56_000;
-/** Who runs the process, as Core records it on the process and lease. */
 export const CLOUD_RUN_PROCESS_OWNER_TYPE = 'canopy_cloud_run';
-/**
- * The RUN lease Core keeps for the runner process: renewed every 45 s by
- * Core's supervision tick, so it lapses only once Core stops supervising.
- */
 export const CLOUD_RUN_PROCESS_LEASE_TTL_MS = 10 * 60_000;
 
-/**
- * The activation as the process environment carries it, in order; null
- * when it does not fit.
- */
 export function cloudRunActivationEnv(
   activation: string,
 ): Readonly<Record<string, string>> | null {
@@ -362,8 +186,6 @@ export function cloudRunActivationEnv(
       offset + CLOUD_RUN_ACTIVATION_CHUNK_LENGTH,
       activation.length,
     );
-    // Never split a surrogate pair: Core's daemon encodes each value on its
-    // own, and a lone surrogate cannot be encoded.
     const last = activation.charCodeAt(end - 1);
     if (end < activation.length && last >= 0xd800 && last <= 0xdbff) end -= 1;
     env[`${CLOUD_RUN_ACTIVATION_ENV_PREFIX}${index}`] = activation.slice(
@@ -376,25 +198,8 @@ export function cloudRunActivationEnv(
   return index === 0 ? null : env;
 }
 
-/** The shell the launch script runs in; bash, for process substitution. */
 export const CLOUD_RUN_LAUNCH_SHELL = '/bin/bash';
 
-/**
- * The launch command for an activation in `chunks` variables. It moves the
- * activation from the environment to the runner's stdin, and out of the
- * environment the runner's steps inherit. The script names only the
- * variables, never a value.
- *
- * The runner replaces the shell Core started (`exec` at the top level, not
- * in a pipeline), so no process whose recorded environment still holds the
- * chunks (`/proc/<pid>/environ`, which `unset` does not change) outlives the
- * launch. Its stdin is always a pipe (process substitution), never a file:
- * a file would stay readable through `/proc/<runner>/fd/0` to the steps the
- * runner starts, where a drained pipe gives nothing. The pipe's writer is a
- * builtin `printf` in a subshell that writes the whole activation (well
- * under a pipe's buffer, `CLOUD_RUN_PROCESS_START_MAX_BYTES`) and exits as
- * the runner starts, long before the runner starts any step.
- */
 export function cloudRunLaunchScript(
   chunks: number,
   options: CloudRunLaunchOptions = {},
@@ -429,9 +234,6 @@ export function cloudRunLaunchScript(
     ...GH_CONFIG,
     ...(options.freshData === true
       ? [
-          // A rename is atomic, so the runner never sees part of the old
-          // folder; a runner of a superseded incarnation still writing there
-          // writes into the retired copy, which is removed.
           `if [ -e "${dataDir}" ]; then`,
           `  retired="${dataDir}.retired.$$"`,
           `  mv "${dataDir}" "$retired"`,
@@ -444,52 +246,23 @@ export function cloudRunLaunchScript(
   ].join('\n');
 }
 
-/** Where a run's sandboxes are billed, and their size. */
 export interface CloudRunPlacement {
-  /** The run's person's Core context account. */
   readonly coreContextAccountId: string;
   readonly coreBillingProfileId: string;
-  /** The size the run recorded (CAN-6325); Core's default when absent. */
   readonly vcpus: 1 | 2 | 4 | 8 | null;
-  /**
-   * The memory the recorded size gives the run's steps (CAN-6325), passed
-   * to the runner as its budget; none for a run that recorded no size. A
-   * global run's sandbox keeps no chat reserve.
-   */
   readonly memoryBytes?: number | null;
-  /** Where the run executes (CAN-6672); absent for a global run. */
   readonly location?: CloudRunLocation;
-  /** A worktree run's root mount folder, read when it was placed. */
   readonly hostedMount?: string | null;
-  /** When an incarnation in a sandbox it doesn't own was placed. */
   readonly placedAt?: string;
 }
 
-/**
- * The sandboxes worktree and Cowork runs work in (CAN-6672): that place's
- * own, which the run never creates or deletes.
- */
 export interface CloudRunHostSandboxes {
-  /**
-   * A worktree's root mount folder; null for a Cowork project, or a
-   * worktree that isn't the run person's any more.
-   */
   mount(
     placement: Pick<CloudRunPlacement, 'coreContextAccountId' | 'location'>,
   ): Promise<string | null>;
-  /**
-   * A worktree's GitHub repositories as `owner/name` (CAN-6739), for its run's
-   * credential window; empty for a Cowork project, or a worktree that isn't
-   * the run person's any more.
-   */
   repositories(
     placement: Pick<CloudRunPlacement, 'coreContextAccountId' | 'location'>,
   ): Promise<readonly string[]>;
-  /**
-   * The place's sandbox id, woken when it sleeps: `{ ok: true, sandboxId }`,
-   * or `refused` when the place can't run work now (archived, being
-   * recovered, lost, or its owner can't pay for a wake).
-   */
   wake(
     incarnation: CloudRunIncarnationRef,
     placement: Pick<CloudRunPlacement, 'coreContextAccountId' | 'location'>,
@@ -509,34 +282,19 @@ export interface CloudRunSupervisorCoreDeps {
     | 'stopSandboxProcess'
     | 'listSandboxProcesses'
   >;
-  /** Worktree and Cowork sandboxes; without it, those runs are refused. */
   readonly hosts?: CloudRunHostSandboxes;
-  /** Null when the run has no person whose account can hold it. */
   placement(operationId: string): Promise<CloudRunPlacement | null>;
-  /** The pinned runner layer; null when none is configured. */
   runnerLayer(): CloudRunRunnerLayer | null;
-  /**
-   * The incarnation's bootstrap activation, serialized: its relay token,
-   * session key and secrets grant. Never logged; it reaches the process
-   * only in its environment.
-   */
   activation(incarnation: CloudRunIncarnationRef): Promise<string>;
-  /**
-   * Records a run sandbox Core created for the incarnation (CAN-6881), so the
-   * sandbox settlement sweep bills its compute to the run once it stops.
-   * Called again for a create a retry replays; keyed by the sandbox.
-   */
   readonly recordSandbox?: (
     incarnation: CloudRunIncarnationRef,
     sandboxId: string,
   ) => Promise<void>;
-  /** Waits between layer install reads; a timer by default. */
   readonly sleep?: (ms: number) => Promise<void>;
   readonly now?: () => number;
 }
 
 const LIMIT_CODE = 'RUN_SANDBOX_LIMIT_REACHED';
-/** 409s that clear on their own (REG-3144 process starts). */
 const RETRYABLE_CONFLICTS: ReadonlySet<string> = new Set([
   'SANDBOX_NOT_READY',
   'SANDBOX_SESSION_EXPIRED',
@@ -552,14 +310,17 @@ function failure(
     : { ok: false, error, message, cause };
 }
 
-/** A Core failure as the supervisor's outcome. */
 export function cloudRunCoreOutcome(error: unknown): CloudRunActionOutcome {
+  if (error instanceof CloudRunSecretsError && error.code === 'not_granted')
+    return {
+      ok: false,
+      error: 'refused',
+      message: error.message,
+      endsRun: true,
+    };
   if (error instanceof CoreApiError) {
     if (error.status === 429 && error.code === LIMIT_CODE)
       return failure('limit', 'The account holds its most run sandboxes.');
-    // A 502 is our own unreadable answer, which a retry may read; a 408, any
-    // other 429 (a gateway's rate limit) and a sandbox not ready yet or
-    // between provider sessions are worth asking again.
     if (
       error.status >= 400 &&
       error.status < 500 &&
@@ -581,7 +342,6 @@ export function cloudRunCoreOutcome(error: unknown): CloudRunActionOutcome {
   );
 }
 
-/** Core's sandbox status as the supervisor reads it. */
 export function cloudRunSandboxStateOf(status: string): CloudRunSandboxState {
   switch (status) {
     case 'PENDING':
@@ -621,7 +381,6 @@ function endCauseOf(process: CoreSandboxProcess): CloudRunProcessEndCause {
   return 'exited';
 }
 
-/** Core's process record as the supervisor reads it. */
 export function cloudRunProcessObservationOf(
   process: CoreSandboxProcess,
 ): CloudRunProcessObservation {
@@ -639,11 +398,6 @@ export function cloudRunProcessObservationOf(
   }
 }
 
-/**
- * Who a runner process belongs to, as its start and (CAN-6739) a worktree
- * run's GitHub window name it: the run in a sandbox the run owns, the
- * incarnation in one it shares.
- */
 function runnerProcessOwner(
   ref: CloudRunIncarnationRef,
   owned: boolean,
@@ -657,10 +411,6 @@ function runnerProcessOwner(
 export function createCloudRunSupervisorCore(
   deps: CloudRunSupervisorCoreDeps,
 ): CloudRunSupervisorCore {
-  /**
-   * The incarnation's pinned placement. One pinned before this part (or
-   * lost) is looked up again from the run's person, the way `place` pins it.
-   */
   async function placed(
     ref: CloudRunIncarnationRef,
   ): Promise<CloudRunPlacement | CloudRunActionOutcome> {
@@ -673,14 +423,6 @@ export function createCloudRunSupervisorCore(
     );
   }
 
-  /**
-   * A folder or worktree run's GitHub credential window (REG-3149,
-   * CAN-6739), opened for its repositories, and the environment its
-   * processes get; nothing for a global or Cowork run, or one Core opens no
-   * window for. A replay with the same repositories answers the open window.
-   * A worktree's names the incarnation's runner process, which is started
-   * with the same owner.
-   */
   async function githubEnvironment(
     ref: CloudRunIncarnationRef,
     placement: CloudRunPlacement,
@@ -705,8 +447,6 @@ export function createCloudRunSupervisorCore(
       ];
     else return { env: {} };
     if (repositories.length === 0) return { env: {} };
-    // Core scopes one window to at most 16 repositories: a larger place
-    // runs without one, as an account Core opens none for does.
     if (repositories.length > CLOUD_RUN_GITHUB_REPOSITORIES_MAX) {
       log.warn('cloud_run.github_credentials_foregone', {
         operationId: ref.operationId,
@@ -727,9 +467,6 @@ export function createCloudRunSupervisorCore(
           }),
         },
       );
-      // A window opened, but not yet with its transform in place (a replay
-      // of an open that hasn't finished), or one closing, is asked again:
-      // the runner must not start before its git and gh are authenticated.
       if (window.status === 'OPEN' && window.installed)
         return { env: window.environment };
       if (window.status === 'CLOSED') {
@@ -750,8 +487,6 @@ export function createCloudRunSupervisorCore(
         error instanceof CoreApiError &&
         error.code !== undefined &&
         (CREDENTIALS_FOREGONE.has(error.code) ||
-          // The sandbox's egress policy can't reach GitHub by host; a 502
-          // with the same code is GitHub not issuing a token, asked again.
           (error.code === 'RUN_GITHUB_CREDENTIALS_UNAVAILABLE' &&
             error.status === 409))
       ) {
@@ -761,10 +496,6 @@ export function createCloudRunSupervisorCore(
         });
         return { env: {} };
       }
-      // A worktree sandbox holds one window at a time: another run in the
-      // worktree (or an earlier incarnation's window still closing) holds it
-      // until its runner ends. This run waits in line for it, as for Core's
-      // sandbox limit, without spending its start's retries.
       if (
         location.kind === 'worktree' &&
         error instanceof CoreApiError &&
@@ -777,8 +508,6 @@ export function createCloudRunSupervisorCore(
           ),
         };
       const outcome = cloudRunCoreOutcome(error);
-      // Asked again until it opens or is foregone: a window refused for
-      // another reason (a conflict) never ends the launch for good.
       return {
         failed:
           outcome.ok || outcome.error !== 'refused'
@@ -788,12 +517,6 @@ export function createCloudRunSupervisorCore(
     }
   }
 
-  /**
-   * Closes one incarnation's GitHub window on a worktree sandbox. A window
-   * that is gone (or never opened, or an older Core's 404) or that belongs to
-   * a newer incarnation is done; anything else is asked again, and Core
-   * closes it anyway once the runner process is gone.
-   */
   async function closeGitHubWindow(
     ref: CloudRunIncarnationRef,
     accountId: string,
@@ -825,18 +548,6 @@ export function createCloudRunSupervisorCore(
     ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
   const now = deps.now ?? Date.now;
 
-  /**
-   * The run's memory (CAN-6325). A run in its own sandbox gets the recorded
-   * size's as its budget. In a worktree's or Cowork project's sandbox, which
-   * its chats share and whose size the place chose, the sandbox's own memory
-   * as Core states it is what there is: the runner keeps a chat's share free
-   * of what the machine has available, and its steps may take the rest. The
-   * share is an eighth of the sandbox, at most 2 GiB (2 GiB on the 16 GiB
-   * sandboxes REG-3141 measured), so a small sandbox's chats and runner can
-   * leave its steps room to start; a fixed 2 GiB kept the steps of a 4 GiB
-   * Cowork sandbox waiting for memory forever. Without Core's size the
-   * recorded size stands in. None for a run that recorded no size.
-   */
   function memoryOf(
     placement: CloudRunPlacement,
     sandboxMemoryBytes?: number,
@@ -857,14 +568,6 @@ export function createCloudRunSupervisorCore(
     };
   }
 
-  /**
-   * The sandbox's supervised processes an incarnation may own, newest
-   * first, page by page. Core keeps ended records, so a shared sandbox's
-   * history only grows: the read stops at the first page that reaches back
-   * before the incarnation was placed (less the clock slack), as nothing
-   * of the incarnation's is older. Without a placement time it reads every
-   * page. It throws rather than decide from part of the list.
-   */
   async function processesOf(
     accountId: string,
     sandboxId: string,
@@ -901,14 +604,6 @@ export function createCloudRunSupervisorCore(
     );
   }
 
-  /**
-   * Installs the layer in a sandbox the run shares, in a process of its own
-   * with no environment, before the runner's process exists: null once it
-   * is there. Its attempts are the incarnation's install processes, which
-   * Core lists by owner, so a retry waits for the one in flight and a
-   * failed one is followed by the next, up to
-   * `CLOUD_RUN_LAYER_INSTALL_ATTEMPTS`.
-   */
   async function installLayer(
     ref: CloudRunIncarnationRef,
     accountId: string,
@@ -934,7 +629,6 @@ export function createCloudRunSupervisorCore(
       install = await deps.core.startSandboxProcess(accountId, sandboxId, {
         idempotencyKey: `${ref.incarnationId}.layer.${String(attempts.length)}`,
         command: CLOUD_RUN_LAUNCH_SHELL,
-        // The layer reaches the script as its `$1` and `$2`, never inside it.
         args: [
           '-c',
           CLOUD_RUN_LAYER_INSTALL_SCRIPT,
@@ -975,7 +669,6 @@ export function createCloudRunSupervisorCore(
             'refused',
             'The run has no person whose account can hold it.',
           );
-        // A worktree's mount, read once per incarnation as it is placed.
         const hostedMount =
           placement.location?.kind === 'worktree'
             ? await deps.hosts?.mount(placement)
@@ -994,7 +687,6 @@ export function createCloudRunSupervisorCore(
               ? {}
               : { location: placement.location }),
             ...(hostedMount === undefined ? {} : { hostedMount }),
-            // Bounds the incarnation's reads of a shared sandbox's history.
             ...(cloudRunOwnsSandbox(placement.location)
               ? {}
               : { placedAt: new Date(now()).toISOString() }),
@@ -1006,8 +698,6 @@ export function createCloudRunSupervisorCore(
     },
 
     async createSandbox(ref) {
-      // Every create of the incarnation sends the layer it pinned, so a
-      // retry matches the first even after a rollout.
       const layer = ref.placement?.runnerLayer ?? deps.runnerLayer();
       if (layer === null)
         return failure('transient', 'No runner layer is configured.');
@@ -1015,7 +705,6 @@ export function createCloudRunSupervisorCore(
         const placement = await placed(ref);
         if ('ok' in placement) return placement;
         const location = placement.location;
-        // A worktree or Cowork run wakes its place's sandbox instead.
         if (location !== undefined && location.kind !== 'project')
           return deps.hosts === undefined
             ? failure('refused', 'The run has no sandbox to run in.')
@@ -1045,9 +734,6 @@ export function createCloudRunSupervisorCore(
                 ),
               },
         );
-        // Recorded before the create is answered, so no sandbox of the run
-        // settles unattributed. A record that fails is retried with the
-        // create, which Core answers with the same sandbox.
         await deps.recordSandbox?.(ref, sandbox.sandboxId);
         return { ok: true, sandboxId: sandbox.sandboxId };
       } catch (error) {
@@ -1065,7 +751,6 @@ export function createCloudRunSupervisorCore(
         );
         return cloudRunSandboxStateOf(sandbox.status);
       } catch (error) {
-        // A sandbox Core no longer has is gone; anything else is unknown.
         if (error instanceof CoreApiError && error.status === 404)
           return 'gone';
         throw error;
@@ -1075,16 +760,7 @@ export function createCloudRunSupervisorCore(
     async deleteSandbox(ref, sandboxId, processId = null) {
       try {
         const placement = await placed(ref);
-        // No account to ask: Core's orphan sweep deletes a sandbox no RUN
-        // lease holds, so the release goes on rather than wait forever.
         if ('ok' in placement) return { ok: true };
-        // A worktree's or Cowork project's sandbox is never deleted: its
-        // runner stops, and its RUN lease with it. With no process recorded
-        // (a start whose answer was lost), every process the incarnation
-        // started there is found by its owner. Teardown holds (transient,
-        // asked again) until each has ended: a runner checkpoints on TERM
-        // into the run's data folder, which the next incarnation's launch
-        // empties and reuses, so it must be gone first.
         if (!cloudRunOwnsSandbox(placement.location)) {
           const account = placement.coreContextAccountId;
           const ids =
@@ -1093,9 +769,6 @@ export function createCloudRunSupervisorCore(
               : (await processesOf(account, sandboxId, placement.placedAt))
                   .filter(
                     (process) =>
-                      // This incarnation's runner or its layer install
-                      // (which holds the sandbox's install lock); another
-                      // incarnation's are its own teardown's.
                       (process.ownerType === CLOUD_RUN_PROCESS_OWNER_TYPE ||
                         process.ownerType === CLOUD_RUN_LAYER_OWNER_TYPE) &&
                       process.ownerId === ref.incarnationId &&
@@ -1112,22 +785,17 @@ export function createCloudRunSupervisorCore(
                 id,
               );
             } catch (error) {
-              // A process Core no longer has is gone.
               if (error instanceof CoreApiError && error.status === 404)
                 continue;
               throw error;
             }
             if (ended(process)) continue;
             stopping = true;
-            // A stop already sent keeps its signal and grace.
             if (process.state !== 'STOPPING')
               await deps.core.stopSandboxProcess(account, sandboxId, id);
           }
           if (stopping)
             return failure('transient', "The run's runner is still stopping.");
-          // Its runner gone, the worktree run's GitHub window closes now
-          // rather than when Core next sees no process (CAN-6739); Cowork
-          // runs open none.
           if (placement.location?.kind === 'worktree')
             return await closeGitHubWindow(ref, account, sandboxId);
           return { ok: true };
@@ -1138,12 +806,9 @@ export function createCloudRunSupervisorCore(
         );
         return { ok: true };
       } catch (error) {
-        // Already gone counts as deleted.
         if (error instanceof CoreApiError && error.status === 404)
           return { ok: true };
         const outcome = cloudRunCoreOutcome(error);
-        // A delete is never refused for good: Core's orphan sweep is the
-        // backstop, and the supervisor keeps asking.
         return outcome.ok || outcome.error !== 'refused'
           ? outcome
           : failure('transient', outcome.message);
@@ -1166,9 +831,6 @@ export function createCloudRunSupervisorCore(
         let layerDir: string | undefined;
         let sandboxMemoryBytes: number | undefined;
         if (!owned) {
-          // Each attempt wakes the place's sandbox again: a session that
-          // expired since the incarnation's wake (Core answers a start
-          // SANDBOX_SESSION_EXPIRED, which is retried) is renewed first.
           if (deps.hosts === undefined)
             return failure('refused', 'The run has nowhere to run.');
           const woken = await deps.hosts.wake(ref, placement);
@@ -1182,7 +844,6 @@ export function createCloudRunSupervisorCore(
           const dir = cloudRunHostedLayerDir(layer.digest);
           if (dir === null)
             return failure('refused', "The runner layer can't be named.");
-          // Before any activation or credential exists in the sandbox.
           const installed = await installLayer(
             ref,
             placement.coreContextAccountId,
@@ -1212,14 +873,9 @@ export function createCloudRunSupervisorCore(
             }),
           ],
           env,
-          // In a sandbox the run shares, the incarnation (`<run>.<n>`): a
-          // late teardown of one incarnation finds only its own runner,
-          // never a newer incarnation's beside it. A worktree run's GitHub
-          // window names the same owner (CAN-6739).
           ...runnerProcessOwner(ref, owned),
           leaseTtlMs: CLOUD_RUN_PROCESS_LEASE_TTL_MS,
         };
-        // What Core can forward to its runner, envelope included.
         if (
           Buffer.byteLength(JSON.stringify(request), 'utf8') >
           CLOUD_RUN_PROCESS_START_MAX_BYTES

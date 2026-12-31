@@ -1,20 +1,9 @@
-// ---------------------------------------------------------------------------
-// The gateway worker's connection state (CAN-9007): `discord_gateway_sessions`.
-//
-// One row per application and shard. A lease (holder and expiry on the
-// database clock) keeps one connection at a time, so two workers never hold
-// the same Discord session. The holder alone writes the session id, the
-// resume URL and the last sequence it finished handling; a restarted worker
-// takes the lease and resumes from there.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { z } from 'zod';
 
 export interface DiscordGatewayState {
   readonly sessionId: string;
   readonly resumeUrl: string;
-  /** The last sequence handled, or null before the first event. */
   readonly sequence: number | null;
 }
 
@@ -23,11 +12,8 @@ export type DiscordGatewayLease =
   | { readonly acquired: false };
 
 export interface DiscordGatewaySessionStore {
-  /** Takes the lease when it is free, expired or already this holder's. */
   acquire(holder: string, leaseMs: number): Promise<DiscordGatewayLease>;
-  /** Extends this holder's lease; false when another holder took it. */
   renew(holder: string, leaseMs: number): Promise<boolean>;
-  /** Saves the state while this holder has the lease; null clears it. */
   save(holder: string, state: DiscordGatewayState | null): Promise<boolean>;
   release(holder: string): Promise<void>;
 }
@@ -45,7 +31,6 @@ async function loadPrisma(): Promise<typeof import('@/lib/prisma').prisma> {
   return prisma;
 }
 
-/** The Prisma store for one application and shard. */
 export function createPrismaDiscordGatewaySessionStore(
   applicationId: string,
   shardId = 0,
@@ -54,7 +39,6 @@ export function createPrismaDiscordGatewaySessionStore(
     acquire: async (holder, leaseMs) => {
       const prisma = await loadPrisma();
       const { Prisma } = await import('../../../../generated/client');
-      // The row exists before the conditional update can take it.
       await prisma.discordGatewaySession.createMany({
         data: [{ applicationId, shardId }],
         skipDuplicates: true,

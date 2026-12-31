@@ -67,7 +67,6 @@ import type {
 export type CloudConversationBindingDescriptor = ConversationHostIdentity & {
   readonly sharedRecipient: boolean;
   readonly sharedContainerId?: string;
-  /** The session and protocol the listing names for this chat (CAN-6744). */
   readonly listedSession?: {
     readonly sessionId: string;
     readonly protocolVersion: 1 | 2;
@@ -76,27 +75,10 @@ export type CloudConversationBindingDescriptor = ConversationHostIdentity & {
 
 interface CloudConversationBindingsProps {
   readonly bindings: readonly CloudConversationBindingDescriptor[];
-  /**
-   * Chats bound only to learn their protocol (CAN-6092). A v2 session stops
-   * their binding there and calls `onDiscoveredV2`, so they unbind without
-   * reading a snapshot.
-   */
   readonly discoveryOnlyChatIds?: ReadonlySet<string>;
   readonly onDiscoveredV2?: (chatId: string) => void;
-  /**
-   * Refreshes the listing and answers whether it still shares the chat with
-   * this recipient (CAN-6924): asked before a not-found revokes it.
-   */
   readonly onRecheckShare?: (chatId: string) => Promise<boolean>;
-  /**
-   * Sends and queued-message commands over the web core (CAN-6092). Must be
-   * stable: a new one rebuilds every binding.
-   */
   readonly queueRoute: ConversationQueueRoute;
-  /**
-   * Flag on: an open chat binds from the session its web core thread names
-   * (CAN-6509), a shared recipient's once the web core serves it (CAN-6924).
-   */
   readonly bindFromWebCoreThreads?: boolean;
   readonly client: CloudCanopyClient | null;
   readonly userMessageIdFor: (clientRequestId: string) => string | undefined;
@@ -118,7 +100,6 @@ interface CloudConversationBindingsProps {
     chatId: string,
     receipt: ConversationSendReceipt,
   ) => void;
-  /** `offline` is checked as the queued step runs, before its /fork POST. */
   readonly onContinueSession: (
     chatId: string,
     sourceSessionId: string,
@@ -127,21 +108,16 @@ interface CloudConversationBindingsProps {
   ) => Promise<void>;
   readonly onTranscriptReplaced: (chatId: string) => void;
   readonly onOpenError: (chatId: string, error: unknown) => void;
-  /** A turn the chat's web core thread saw stop running (CAN-6509). */
   readonly onWebCoreTurnSettled?: (
     chatId: string,
     turn: CloudChatSettledTurn,
   ) => void;
-  /** The running turn changed the chat's files, on its web core thread (CAN-6924). */
   readonly onWebCoreFilesChanged?: (chatId: string) => void;
-  /** A live answer's meter on the chat's web core thread (CAN-6509). */
   readonly onWebCoreMeter?: (chatId: string, meter: CloudChatMeter) => void;
-  /** A newest-page read by the chat's web core thread (CAN-6509). */
   readonly onWebCoreCompactionRead?: (
     chatId: string,
     read: CloudChatCompactionRead,
   ) => void;
-  /** Whether the chat's web core thread runs a turn (CAN-6509). */
   readonly onWebCoreRunning?: (chatId: string, running: boolean) => void;
 }
 
@@ -193,7 +169,6 @@ const legacyAdapter: ConversationHostAdapterFactory = (context) => {
     send: unavailable,
     retry: unavailable,
     editDelivery: unavailable,
-    // The v1 queue reads the chat's model when it drains: nothing to move.
     retargetCreditHeldDeliveries: () => undefined,
     setDeliveryEditLock: unavailable,
     cancelDelivery: unavailable,
@@ -206,16 +181,9 @@ const legacyAdapter: ConversationHostAdapterFactory = (context) => {
   };
 };
 
-/**
- * Whether a binding stops at a v2 discovery answer. The resource reads it when
- * discovery answers, so a switch never rebuilds it (which would reject the
- * chat's binding waiters). It goes from discovery-only to full, never back: a
- * full binding may be mid-start.
- */
 function discoveryOnlyMode(initial: boolean): {
   readonly read: () => boolean;
   readonly stopped: () => void;
-  /** Ends discovery-only; true when the binding had stopped and must reopen. */
   readonly promote: () => boolean;
 } {
   let discoveryOnly = initial;
@@ -262,8 +230,6 @@ function CloudConversationBinding({
 }): JSX.Element | null {
   const stableIdentity = useMemo(
     () => identity,
-    // Identity objects are projected from shell state and are recreated when
-    // unrelated chat state changes. Only a changed identity rebinds a chat.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
       identity.accountKey,
@@ -284,24 +250,16 @@ function CloudConversationBinding({
     mode.stopped();
     onDiscoveredV2?.(identity.localChatId);
   }, [identity.localChatId, mode, onDiscoveredV2]);
-  // The resource this row has mounted: a Strict Mode remount keeps it, a
-  // replacement or an unmount disposes it.
   const mountedResourceRef = useRef<object | null>(null);
-  // Read when the binding opens, so a listing refresh never rebinds.
   const listedSessionRef = useRef(identity.listedSession);
   const onRecheckShareRef = useRef(onRecheckShare);
   const webCoreChats = useContext(WebCoreCloudChatsContext);
   const webCoreConnection = webCoreChats?.connection;
-  // A shared chat's recipient reads it from the web core once that serves it
-  // (CAN-6924).
   const fromWebCoreThreads =
     bindFromWebCoreThreads === true &&
     (!stableIdentity.sharedRecipient ||
       webCoreChats?.scopeFor(stableIdentity.localChatId)?.recipient === true);
-  // Whether a v2 chat on the web core waits for one that is offline: its
-  // continuation is refused as its sends are (CAN-7248). Set once bound.
   const webCoreOfflineRef = useRef<() => boolean>(() => false);
-  // The connection a revoked recipient's thread stays closed over (CAN-6924).
   const webCoreConnectionRef = useRef(webCoreConnection);
   useEffect(() => {
     webCoreConnectionRef.current = webCoreConnection;
@@ -310,8 +268,6 @@ function CloudConversationBinding({
     listedSessionRef.current = identity.listedSession;
     onRecheckShareRef.current = onRecheckShare;
   }, [identity.listedSession, onRecheckShare]);
-  // Each resource leases the page's one cache (CAN-6863), so disposing one
-  // a replacement abandoned closes only its own lease.
   const { resource, persistence } = useMemo(() => {
     const lease = sharedPersistence.lease();
     return {
@@ -361,7 +317,6 @@ function CloudConversationBinding({
                     stableIdentity.localChatId,
                     listener,
                   ),
-                // The store's snapshot reads are the thread's (CAN-6863).
                 conversation: {
                   hold: () =>
                     holdWebCoreCloudChatConversation(
@@ -406,12 +361,9 @@ function CloudConversationBinding({
     stableIdentity,
     userMessageIdFor,
   ]);
-  // A lease counts once taken after commit, here, before the binding opens.
   useEffect(() => {
     persistence.acquire();
   }, [persistence]);
-  // A discovery-only chat that opens gets a full binding: one that already
-  // stopped at discovery opens again, now in full.
   useEffect(() => {
     if (discoveryOnly || !mode.promote()) return;
     void resource.open().catch((error: unknown) => {
@@ -470,8 +422,6 @@ function CloudConversationBinding({
       ),
     [identity.localChatId, resource],
   );
-  // With the flag on, an accepted send retires once Core's message shows in
-  // the chat's web core transcript (CAN-6509); flag off no thread binds.
   useEffect(
     () =>
       observeWebCoreCloudChatMessageIds(identity.localChatId, (ids) =>
@@ -479,8 +429,6 @@ function CloudConversationBinding({
       ),
     [identity.localChatId, resource],
   );
-  // The queue's rows and Cancel, Edit and Send now read the thread's queue
-  // when it is current (CAN-6509).
   useEffect(
     () =>
       observeWebCoreCloudChatQueue(identity.localChatId, (queue) =>
@@ -488,8 +436,6 @@ function CloudConversationBinding({
       ),
     [identity.localChatId, resource],
   );
-  // With the flag on, the thread's turn ends run the turn-end reactions,
-  // once per turn with REST's (CAN-6509); flag off no thread binds.
   useEffect(
     () =>
       onWebCoreTurnSettled === undefined
@@ -499,10 +445,6 @@ function CloudConversationBinding({
           ),
     [identity.localChatId, onWebCoreTurnSettled],
   );
-  // The thread's mid-turn file changes refresh the chat's files (CAN-6924).
-  // shortcut: the files signal rides the chat's live stream, which closes when
-  // the chat pane is hidden, so an Explorer shown instead catches up at turn
-  // end; tie the stream to visible file consumers if that matters.
   useEffect(
     () =>
       onWebCoreFilesChanged === undefined
@@ -512,8 +454,6 @@ function CloudConversationBinding({
           ),
     [identity.localChatId, onWebCoreFilesChanged],
   );
-  // With the flag on, the thread's live meters and page reads feed the usage
-  // meter, once per answer with REST's (CAN-6509); flag off no thread binds.
   useEffect(
     () =>
       onWebCoreMeter === undefined
@@ -532,9 +472,6 @@ function CloudConversationBinding({
           ),
     [identity.localChatId, onWebCoreCompactionRead],
   );
-  // The chat's approval cards also re-read on its web core approval events,
-  // and its question cards as its thread's questions change (CAN-6509);
-  // flag off no thread binds.
   useEffect(
     () =>
       observeWebCoreCloudChatApprovals(identity.localChatId, () =>
@@ -549,8 +486,6 @@ function CloudConversationBinding({
       ),
     [identity.localChatId],
   );
-  // Background work can end, and wake turns park or resume, with the runtime
-  // unchanged: read the chat again (CAN-6746).
   useEffect(
     () =>
       observeWebCoreCloudChatAgentTasks(identity.localChatId, (work) =>
@@ -558,7 +493,6 @@ function CloudConversationBinding({
       ),
     [identity.localChatId, resource],
   );
-  // The rail marks the chat working while its thread runs a turn (CAN-6509).
   useEffect(() => {
     if (onWebCoreRunning === undefined) return;
     const chatId = identity.localChatId;
@@ -570,7 +504,6 @@ function CloudConversationBinding({
       onWebCoreRunning(chatId, false);
     };
   }, [identity.localChatId, onWebCoreRunning]);
-  // A conversation stream that comes back may have missed task updates.
   const attachedOnceRef = useRef(false);
   useEffect(() => {
     if (view.attachment !== 'attached') return;
@@ -608,10 +541,6 @@ function CloudConversationBinding({
     };
   }, [identity.localChatId, onRemove, resource]);
   useEffect(() => () => bridge?.reset(), [bridge]);
-  // Flag on, a v2 chat's binding never streams over REST (CAN-7248): one no
-  // pane shows (a send in flight, the route chat) keeps a thread of its own.
-  // A recipient's binding opens with no pane (it is always bound): its thread
-  // binds first, so its first snapshot is the thread's, not REST's (CAN-6924).
   return onWebCore || (fromWebCoreThreads && stableIdentity.sharedRecipient) ? (
     <KeptWebCoreCloudChatThread chatId={identity.localChatId} />
   ) : null;
@@ -620,15 +549,11 @@ function CloudConversationBinding({
 export function CloudConversationBindings(
   props: CloudConversationBindingsProps,
 ): JSX.Element {
-  // Every chat's binding shares one cache database and one account
-  // generation activation (CAN-6863).
   const [sharedPersistence] = useState(() =>
     pageSharedConversationV2Persistence(() =>
       createConversationV2Persistence(),
     ),
   );
-  // A recipient's chat binds once the web core says whether it serves it,
-  // which it cannot before the page has a connection (CAN-6924).
   const webCoreChats = useContext(WebCoreCloudChatsContext);
   const recipientsPending =
     webCoreChats === null || webCoreChats.recipientsPending === true;

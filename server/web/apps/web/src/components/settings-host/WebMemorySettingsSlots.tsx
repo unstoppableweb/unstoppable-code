@@ -8,10 +8,6 @@ import {
 } from '@canopy/ui-app/settings/memory/memory-settings-slots';
 import { ChatMessageRenderer } from '@/components/remote-control/chat/message-renderer';
 
-/**
- * Memory source transcripts and organization transcript sessions render with
- * the Portal chat message renderer on web.
- */
 function WebTranscriptMessage({
   message,
 }: MemoryTranscriptMessageProps): ReactNode {

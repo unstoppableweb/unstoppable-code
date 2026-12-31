@@ -17,12 +17,6 @@ import type { MemoryParticipationMember } from '@canopy/protocol';
 
 const logger = loggerFor('memory-participation-service');
 
-/**
- * Authorize an org OWNER/ADMIN to read or write org-memory participation.
- *
- * The single chokepoint for both the list and the toggle. The rollout flag
- * answers first, so an org the flag never turned on gets "not found".
- */
 async function authorizeMemorySettings(
   userId: number,
   orgExternalId: string,
@@ -114,8 +108,6 @@ export async function setMemoryParticipation(
   const authorized = await authorizeMemorySettings(user.id, orgId);
   const target = await resolveOrgMember(authorized.orgId, memberId);
   const updated = await prisma.$transaction(async (tx) => {
-    // Organization first, like every membership writer: the membership trigger
-    // takes it anyway, but only after locking this row.
     await tx.$queryRaw`SELECT id FROM organizations WHERE id = ${authorized.orgId} FOR UPDATE`;
     const membership = await tx.organizationUser.update({
       where: {
@@ -129,12 +121,6 @@ export async function setMemoryParticipation(
     });
 
     if (!input.enabled) {
-      // Expire facts with no remaining participating source. The flag update
-      // above runs first in this transaction, so the toggled member already
-      // counts as excluded here. Sources with an unknown actor (NULL) count as
-      // participating — we cannot attribute them, so we never expire on their
-      // account. Keep this predicate in sync with the sweep in
-      // src/worker/memory-worker.ts (expireFullyExcludedFacts).
       await tx.$executeRaw`
         UPDATE memory_facts f SET expired_at = now()
         WHERE f.organization_id = ${authorized.orgId}

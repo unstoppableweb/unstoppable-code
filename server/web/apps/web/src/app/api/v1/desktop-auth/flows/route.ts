@@ -5,7 +5,6 @@ import {
 import { v1Route } from '@/lib/observability/api-route';
 import { noStoreJson, readJsonObject } from '../_lib';
 
-// Desktop main registers an in-app provider sign-in attempt (CAN-10018).
 export const POST = v1Route(
   'desktop-auth/flows',
   async (request: Request): Promise<Response> => {

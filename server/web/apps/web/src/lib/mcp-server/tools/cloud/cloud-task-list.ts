@@ -19,13 +19,9 @@ import { resolveCloudTask, mintCloudWorkEntryTaskIds } from './task-identities';
 import { managedTaskSetup, readManagedTask } from './task-read';
 import { readCloudTaskCreationOrigin } from './turn-provenance';
 const position = z.object({ createdAt: z.iso.datetime(), localId: z.uuid() });
-/** How many tasks one call reads while filling a filtered page. */
 const MAX_SCANNED_CANDIDATES = 200;
-/** Candidate rows fetched per query, whatever the page limit. */
 const SCAN_BATCH_SIZE = 50;
-/** Candidate tasks read at once. */
 const CANDIDATE_READ_CONCURRENCY = 4;
-/** Time a filtered scan may spend before it returns what it has. */
 const SCAN_TIME_BUDGET_MS = 10_000;
 type Candidate = {
   kind: 'worktree' | 'work_entry';
@@ -70,7 +66,6 @@ export const managedTaskListRoute: ManagedHostRoute<
         setup: input.setup,
         lifecycle: input.lifecycle ?? 'active',
         origin: input.origin ?? 'all',
-        // Added only when set, so cursors issued without it stay valid.
         ...(input.activity === undefined
           ? {}
           : { activity: [...input.activity].sort() }),
@@ -215,7 +210,6 @@ export const managedTaskListRoute: ManagedHostRoute<
           if (origin?.connectionId !== context.connection.externalId)
             return null;
         }
-        // The setup filter needs only the row, so it runs before the read.
         if (
           input.setup !== undefined &&
           managedTaskSetup(target) !== input.setup
@@ -235,9 +229,6 @@ export const managedTaskListRoute: ManagedHostRoute<
         return { ...task, activeChats: selectTaskActiveChats(chats) };
       };
 
-      // Filters apply before paging: keep scanning until the page is full,
-      // the tasks run out, or the scan bound is reached. A bounded page can
-      // hold fewer than `limit` rows while nextCursor is still set.
       const items: HostTaskListItem[] = [];
       const positions = new Map<string, Candidate>();
       let after = parsed?.success ? parsed.data : null;
@@ -247,7 +238,6 @@ export const managedTaskListRoute: ManagedHostRoute<
       const scanDeadline = Date.now() + SCAN_TIME_BUDGET_MS;
       let outOfTime = false;
       while (items.length < input.limit && !outOfTime) {
-        // Past the budget, stop before loading another batch.
         if (scannedCount > 0 && Date.now() >= scanDeadline) {
           more = true;
           break;
@@ -265,16 +255,11 @@ export const managedTaskListRoute: ManagedHostRoute<
           start < scanned.length && !filled;
           start += chunk.length
         ) {
-          // Past the budget, stop at a chunk boundary; the cursor resumes
-          // after the last task read.
           if (scannedCount > 0 && Date.now() >= scanDeadline) {
             more ||= start < scanned.length;
             outOfTime = true;
             break;
           }
-          // Read a few candidates at once, no more than the page has room
-          // for, then take them in order; reads past the row that fills the
-          // page are dropped and redone later.
           chunk = scanned.slice(
             start,
             start +

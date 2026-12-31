@@ -1,37 +1,3 @@
-// ---------------------------------------------------------------------------
-// Slack thread context (CAN-7749, web side).
-//
-// The Orchestrator in a person's Slack tab asks their own desktop to read the
-// thread behind the request; the desktop calls two routes with its `csk_`
-// key. Neither takes a channel, thread or Slack id: every Slack call is
-// pinned to the Slack `channel_dispatches` row recorded for the caller's own
-// tab, and bounded by that row's message (`latest = message_ts`, inclusive).
-// Cursors and handles are this service's own signed tokens, pinned to the
-// row that minted them; channel and `ts` are never read from them.
-//
-// Order of work on every call. Nothing past step 8 runs unless every earlier
-// step passed, so a refused call costs no Slack call and no budget:
-//   1. the account key, refusing a guest (`unauthorized`);
-//   2. the body's shape (`invalid_request`);
-//   3. a cursor or handle: signature, kind and strict shape
-//      (`invalid_request`), then its expiry (`expired`);
-//   4. the row: the latest for the caller and tab, or the one a token names,
-//      which must be the caller's and this tab's (`not_available`);
-//   5. a row more than 2 hours past `sent_at` (`not_available`);
-//   6. the row's sender, live: the link is still active, the caller's and
-//      the sender's, `evaluateSlackLink` passes, and it still selects the
-//      row's computer (`not_available`);
-//   7. the configured app is the row's, and its install is enabled;
-//   8. the bot token (waits out a refresh), the stored scopes, the page
-//      limit and the signer;
-//   9. a thread read only: claim the workspace's budget, then call Slack.
-//
-// Nothing is stored. Log lines carry the row and event ids, the outcome
-// class, the page, counts, a file's kind and size bucket; never text, names,
-// file names, bytes, cursors, handles, URLs, or Slack user, channel or file
-// ids.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import {
@@ -99,24 +65,11 @@ import {
   type SlackThreadPageResult,
 } from './web-api';
 
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
-/**
- * Which way pages run (decision 3, step 0). Newest first is the target: page
- * 1 holds the request message. Flip only this constant if Slack's paging
- * proves to run oldest first.
- */
 export const SLACK_THREAD_PAGE_ORDER: SlackThreadPageOrder = 'newest_first';
 
-/** Each Slack Web API call's own timeout. */
 export const SLACK_THREAD_SLACK_CALL_TIMEOUT_MS = 8_000;
-/** Each `users.info` lookup's timeout. */
 export const SLACK_THREAD_NAME_LOOKUP_TIMEOUT_MS = 2_000;
-/** Name lookups a page, authors first. */
 export const SLACK_THREAD_NAME_LOOKUPS_MAX = 20;
-/** A 429 this short is waited out once, under the claim already held. */
 export const SLACK_THREAD_RATE_LIMIT_RETRY_MAX_MS = 3_000;
 
 export const SLACK_THREAD_CURSOR_KIND = 'slack-thread-cursor';
@@ -129,11 +82,9 @@ const SLACK_CURSOR_PATTERN = /^[A-Za-z0-9+/=_-]{1,1024}$/;
 const MESSAGE_TS_PATTERN = /^\d{1,16}\.\d{1,9}$/;
 const USER_ID_PATTERN = /^[UW][A-Z0-9]{1,31}$/;
 
-/** Slack scopes this reads with, as the install stored them. */
 export { SLACK_USERS_READ_SCOPE };
 export const SLACK_FILES_READ_SCOPE = 'files:read';
 
-/** Message subtypes that carry a person's or app's words; others drop. */
 const KEPT_SUBTYPES: ReadonlySet<string> = new Set([
   'bot_message',
   'thread_broadcast',
@@ -141,7 +92,6 @@ const KEPT_SUBTYPES: ReadonlySet<string> = new Set([
   'me_message',
 ]);
 
-/** Slack errors on a thread read that mean "this thread, not now". */
 const NOT_AVAILABLE_SLACK_ERRORS: ReadonlySet<string> = new Set([
   'thread_not_found',
   'channel_not_found',
@@ -179,7 +129,6 @@ const TEXT_MIME_TYPES: ReadonlySet<string> = new Set([
   'image/svg+xml',
 ]);
 
-/** Slack `filetype`s for snippets and code posted as files. */
 const TEXT_FILETYPES: ReadonlySet<string> = new Set([
   'text',
   'markdown',
@@ -209,11 +158,6 @@ const TEXT_FILETYPES: ReadonlySet<string> = new Set([
   'csv',
 ]);
 
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
-
-/** The mapping row columns this reads. */
 export interface SlackThreadContextRow {
   readonly id: bigint;
   readonly teamId: string;
@@ -224,7 +168,6 @@ export interface SlackThreadContextRow {
   readonly messageTs: string;
   readonly senderUserId: string;
   readonly userId: number;
-  /** A `channel_account_links` id; the name predates the channel tables. */
   readonly slackAccountLinkId: number;
   readonly remoteId: string;
   readonly chatId: string;
@@ -232,12 +175,10 @@ export interface SlackThreadContextRow {
   readonly sentAt: Date;
 }
 
-/** The row's Slack account link, loaded live with its evaluation. */
 export interface SlackThreadContextLink {
   readonly unlinkedAt: Date | null;
   readonly userId: number;
   readonly slackUserId: string;
-  /** `evaluateSlackLink` over the loaded link. */
   evaluate(now: Date): Promise<SlackLinkEvaluation>;
 }
 
@@ -246,11 +187,9 @@ export type SlackThreadContextOutcome<T> =
   | {
       readonly ok: false;
       readonly refusal: SlackThreadContextRefusal;
-      /** `rate_limited` only. */
       readonly retryAfterSeconds?: number;
     };
 
-/** A request body as the route read it: JSON, or unreadable. */
 export type SlackThreadContextBody =
   | { readonly ok: true; readonly json: unknown }
   | { readonly ok: false };
@@ -289,14 +228,12 @@ export interface SlackThreadContextDeps {
     teamId: string,
     appId: string,
   ) => Promise<boolean>;
-  /** `null` without an enabled install; throws when a refresh failed. */
   readonly botToken: (
     teamId: string,
     appId: string,
   ) => Promise<SlackBotToken | null>;
   readonly budget: SlackRepliesBudget;
   readonly slack: SlackThreadContextSlack;
-  /** `null` when no signing secret is configured. */
   readonly sign: (payload: object) => string | null;
   readonly readSigned: (token: string) => { payload: unknown } | null;
   readonly logger: SlackThreadContextLogger;
@@ -306,10 +243,6 @@ export interface SlackThreadContextDeps {
   readonly readDeadlineMs: number;
   readonly fileDeadlineMs: number;
 }
-
-// ---------------------------------------------------------------------------
-// Production wiring
-// ---------------------------------------------------------------------------
 
 function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
@@ -350,7 +283,6 @@ const CHANNEL_ROW_SELECT = {
   sentAt: true,
 } as const;
 
-/** A Slack `channel_dispatches` row as the route reads it, or null. */
 function threadRowOfChannel(
   row: {
     readonly id: bigint;
@@ -460,10 +392,6 @@ function productionDeps(): SlackThreadContextDeps {
   return productionDepsValue;
 }
 
-// ---------------------------------------------------------------------------
-// Small helpers
-// ---------------------------------------------------------------------------
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -481,11 +409,6 @@ function refuse<T>(
     : { ok: false, refusal, retryAfterSeconds };
 }
 
-/**
- * Strips control, format and line-separator characters from a name someone
- * else chose, collapses whitespace, and cuts it at 80 UTF-16 code units, the
- * unit the shared response schema counts, without splitting a character.
- */
 export function sanitizeSlackName(value: string): string {
   const cleaned = value
     .replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, ' ')
@@ -519,7 +442,6 @@ function errorNameOf(error: unknown): string {
 
 const DEADLINE = Symbol('deadline');
 
-/** Races `work` against the route's overall deadline. */
 async function withDeadline<T>(
   ms: number,
   work: (signal: AbortSignal) => Promise<T>,
@@ -539,10 +461,6 @@ async function withDeadline<T>(
   }
 }
 
-// ---------------------------------------------------------------------------
-// Text decoding
-// ---------------------------------------------------------------------------
-
 const SPECIAL_MENTIONS: ReadonlySet<string> = new Set([
   'here',
   'channel',
@@ -556,12 +474,6 @@ function splitPipe(inner: string): { head: string; label: string | null } {
     : { head: inner.slice(0, index), label: inner.slice(index + 1) };
 }
 
-/**
- * Slack's message markup as plain text: `<@U…>` becomes `@name`,
- * `<#C…|name>` becomes `#name`, `<url|label>` becomes `label (url)`,
- * `<!here>` and friends become `@here`, and `&amp;`, `&lt;` and `&gt;` are
- * unescaped.
- */
 export function decodeSlackText(
   text: string,
   nameOf: (userId: string) => string,
@@ -592,7 +504,6 @@ export function decodeSlackText(
     .replace(/&amp;/g, '&');
 }
 
-/** User ids mentioned in `text`, in order, once each. */
 export function mentionedUserIds(text: string): string[] {
   const ids: string[] = [];
   for (const match of text.matchAll(/<@([UW][A-Z0-9]{1,31})(?:\|[^>]*)?>/g)) {
@@ -601,10 +512,6 @@ export function mentionedUserIds(text: string): string[] {
   }
   return ids;
 }
-
-// ---------------------------------------------------------------------------
-// Signed cursors and handles
-// ---------------------------------------------------------------------------
 
 interface CursorPayload {
   readonly v: typeof SLACK_THREAD_TOKEN_VERSION;
@@ -696,10 +603,6 @@ function tokenExpiryOf(row: SlackThreadContextRow): number {
   return row.sentAt.getTime() + SLACK_THREAD_CONTEXT_WINDOW_MS;
 }
 
-// ---------------------------------------------------------------------------
-// Steps 1 to 8: the caller, the row, the link, the install, the token
-// ---------------------------------------------------------------------------
-
 interface AuthorizedRow {
   readonly user: CurrentCanopyApiUser;
   readonly row: SlackThreadContextRow;
@@ -719,17 +622,12 @@ async function authenticate(
   return { ok: true, value: auth.user };
 }
 
-/**
- * Steps 4 to 8 for a row: `rowId` set for a token's row, which must be the
- * caller's and this tab's; otherwise the latest row for the tab.
- */
 async function authorizeRow(
   user: CurrentCanopyApiUser,
   chatId: string,
   rowId: string | null,
   deps: SlackThreadContextDeps,
 ): Promise<SlackThreadContextOutcome<AuthorizedRow>> {
-  // 4. The row.
   const row =
     rowId === null
       ? await deps.findLatestRow(user.id, chatId)
@@ -737,10 +635,8 @@ async function authorizeRow(
   if (row === null || row.userId !== user.id || row.chatId !== chatId) {
     return refuse('not_available');
   }
-  // 5. Stale: the same instant a token for the row expires.
   const now = deps.now();
   if (tokenExpiryOf(row) <= now.getTime()) return refuse('not_available');
-  // 6. The sender, live.
   const link = await deps.loadLink(row.slackAccountLinkId);
   if (
     link === null ||
@@ -754,7 +650,6 @@ async function authorizeRow(
   if (!evaluation.ok || evaluation.desktop.remoteId !== row.remoteId) {
     return refuse('not_available');
   }
-  // 7. The app and its install.
   const config = deps.readConfig();
   if (config === null || config.appId !== row.appId) {
     return refuse('not_available');
@@ -762,7 +657,6 @@ async function authorizeRow(
   if (!(await deps.isInstallEnabled(row.teamId, row.appId))) {
     return refuse('not_available');
   }
-  // 8. The bot token, which waits out a refresh.
   let bot: SlackBotToken | null;
   try {
     bot = await deps.botToken(row.teamId, row.appId);
@@ -776,10 +670,6 @@ async function authorizeRow(
   if (bot === null) return refuse('not_available');
   return { ok: true, value: { user, row, bot } };
 }
-
-// ---------------------------------------------------------------------------
-// Thread read
-// ---------------------------------------------------------------------------
 
 function threadTsOf(row: SlackThreadContextRow): string {
   return row.threadTs === '' ? row.messageTs : row.threadTs;
@@ -815,7 +705,6 @@ function isKeptMessage(message: Record<string, unknown>): boolean {
   return typeof subtype === 'string' && KEPT_SUBTYPES.has(subtype);
 }
 
-/** A stable label for one person in one request: never their Slack id. */
 function labelFor(row: SlackThreadContextRow, slackUserId: string): string {
   if (slackUserId === row.senderUserId) return 'the asker';
   const digest = createHash('sha256')
@@ -841,11 +730,6 @@ function resolvedNameOf(body: Record<string, unknown>): string | null {
   return null;
 }
 
-/**
- * Names for `userIds` (authors first), at most 20 lookups in parallel, each
- * with its own short timeout. A miss, error or 429 labels that person only;
- * no lookup touches the thread-read budget.
- */
 async function resolveNames(
   userIds: readonly string[],
   row: SlackThreadContextRow,
@@ -956,10 +840,6 @@ function rawTextOf(message: Record<string, unknown>): string {
   return '';
 }
 
-/**
- * Keeps whole messages within the result text cap, dropping the oldest
- * first; the request message and the thread's first message stay.
- */
 function fitResult(
   messages: SlackThreadMessage[],
   rootTs: string,
@@ -997,10 +877,6 @@ type SlackReadOutcome =
       readonly slackError?: string;
     };
 
-/**
- * One `conversations.replies` call under the claim, and at most one retry
- * under the same claim after a 429 of 3 seconds or less. Every 429 is noted.
- */
 async function callRepliesUnderClaim(
   authorized: AuthorizedRow,
   target: Parameters<typeof readThreadPage>[1],
@@ -1014,7 +890,6 @@ async function callRepliesUnderClaim(
     const first = result.retryAfterMs;
     if (first !== undefined && first <= SLACK_THREAD_RATE_LIMIT_RETRY_MAX_MS) {
       await deps.sleep(first, signal);
-      // The route already answered its deadline: no second Slack call.
       if (signal.aborted) return { ok: false, refusal: 'unavailable' };
       result = await deps.slack.readThreadPage(bot.botToken, target);
       if (!result.ok && result.error === 'ratelimited') {
@@ -1059,8 +934,6 @@ async function readAuthorized(
   const { row, bot } = authorized;
   const ids = logIdsOf(row);
 
-  // 9. The budget, then Slack. Work still running after the route answered
-  // its deadline must not spend the workspace's read.
   if (signal.aborted) return refuse('unavailable');
   const claim = await deps.budget.claim(row.teamId, row.appId);
   if (claim.kind !== 'claimed') {
@@ -1101,8 +974,6 @@ async function readAuthorized(
   const exp = tokenExpiryOf(row);
   const rowId = row.id.toString();
 
-  // Messages: kept subtypes, inside the request's bound, the thread's first
-  // message on page 1 only, oldest to newest.
   const raw = read.page.messages.filter(isKeptMessage).filter((message) => {
     const ts = stringOf(message.ts) ?? '';
     if (compareSlackTs(ts, row.messageTs) > 0) return false;
@@ -1127,7 +998,6 @@ async function readAuthorized(
   const requestMissing = mustHoldRequest && !requestIncluded;
   const source = requestMissing ? [] : unique;
 
-  // Names: authors first, then mentioned people, within the lookup cap.
   const people: string[] = [];
   for (const message of source) {
     const user = stringOf(message.user);
@@ -1252,7 +1122,6 @@ async function readAuthorized(
   };
 }
 
-/** `POST /api/v1/slack/thread-context`. */
 export async function readSlackThreadContext(
   request: Request,
   body: SlackThreadContextBody,
@@ -1261,16 +1130,13 @@ export async function readSlackThreadContext(
   const deps = given ?? productionDeps();
   try {
     const result = await withDeadline(deps.readDeadlineMs, async (signal) => {
-      // 1. The caller.
       const auth = await authenticate(request, deps);
       if (!auth.ok) return auth;
-      // 2. The body.
       if (!body.ok) return refuse<SlackThreadReadResponse>('invalid_request');
       const parsed = slackThreadReadRequestSchema.safeParse(body.json);
       if (!parsed.success) {
         return refuse<SlackThreadReadResponse>('invalid_request');
       }
-      // 3. The cursor.
       let page = 1;
       let rowId: string | null = null;
       let slackCursor: string | undefined;
@@ -1281,7 +1147,6 @@ export async function readSlackThreadContext(
         rowId = cursor.payload.rowId;
         slackCursor = cursor.payload.slackCursor;
       }
-      // 4 to 8.
       const authorized = await authorizeRow(
         auth.value,
         parsed.data.chatId,
@@ -1310,11 +1175,6 @@ export async function readSlackThreadContext(
   }
 }
 
-// ---------------------------------------------------------------------------
-// File open
-// ---------------------------------------------------------------------------
-
-/** The image type from the bytes' magic number, or null. */
 export function sniffImageMimeType(
   bytes: Uint8Array,
 ): SlackThreadImageMimeType | null {
@@ -1357,7 +1217,6 @@ export function sniffImageMimeType(
   return null;
 }
 
-/** Whether the bytes look like an HTML page: Slack's sign-in page. */
 function looksLikeHtml(bytes: Uint8Array): boolean {
   const head = Buffer.from(bytes.subarray(0, 512))
     .toString('utf8')
@@ -1422,7 +1281,6 @@ async function openAuthorized(
       return finish(refuse('missing_scope'), { slackError: info.error });
     }
     if (info.error === 'ratelimited') {
-      // `files.info` keeps its own tier: no budget note.
       return finish(
         refuse(
           'rate_limited',
@@ -1555,7 +1413,6 @@ async function openAuthorized(
   );
 }
 
-/** `POST /api/v1/slack/thread-context/file`. */
 export async function openSlackThreadFile(
   request: Request,
   body: SlackThreadContextBody,

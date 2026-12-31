@@ -16,20 +16,11 @@ import {
 export interface PersonalTeamUpgradeDialogProps {
   readonly accountKey: string;
   readonly personalOrganizationId: string;
-  /** `true` when opened to invite someone; the email then leads the form. */
   readonly inviteRequired?: boolean;
-  /** The directly controlled computer whose Personal projects can be brought. */
   readonly computerProjects?: ComputerProjectSource | null;
   readonly onClose: () => void;
 }
 
-/**
- * The web mount of the shared Create a team flow (CAN-3706). With a directly
- * controlled computer it also brings that computer's Personal projects
- * (CAN-7440). After a committed promotion it selects the team once the
- * refreshed account lists it and refreshes the router; neither failing reads
- * as a failed promotion. Manage opens the new team's settings.
- */
 export function PersonalTeamUpgradeDialog({
   accountKey,
   personalOrganizationId,
@@ -96,10 +87,6 @@ export interface TeamInviteDialogProps {
   readonly onClose: () => void;
 }
 
-/**
- * The web mount of the same shared dialog for an existing team: only
- * invitations, as a checklist, ending with Manage (CAN-3706).
- */
 export function TeamInviteDialog({
   accountKey,
   organizationId,

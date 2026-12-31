@@ -10,7 +10,6 @@ import {
 
 const EMPTY_TASKS: readonly BackgroundTask[] = [];
 
-/** One cloud chat's background tasks; empty for any other chat. */
 export function useCloudChatBackgroundTasks(
   chatId: string | undefined,
   store: CloudAgentTaskStore = cloudAgentTaskStore,
@@ -25,10 +24,6 @@ export function useCloudChatBackgroundTasks(
   );
 }
 
-/**
- * The background tasks of `chatIds` (a worktree's chats), newest change
- * first, as desktop's Activity section lists its worktree's processes.
- */
 export function useCloudChatsBackgroundTasks(
   chatIds: readonly string[],
   store: CloudAgentTaskStore = cloudAgentTaskStore,
@@ -41,7 +36,6 @@ export function useCloudChatsBackgroundTasks(
   return useSyncExternalStore(store.subscribe, getSnapshot, () => EMPTY_TASKS);
 }
 
-/** Live background tasks per cloud chat, only chats with at least one. */
 export function useCloudBackgroundTaskCounts(
   store: CloudAgentTaskStore = cloudAgentTaskStore,
 ): ReadonlyMap<string, number> {
@@ -52,10 +46,6 @@ export function useCloudBackgroundTaskCounts(
   );
 }
 
-/**
- * A snapshot reader for several chats' tasks that returns the same array
- * while none of their lists changes, as `useSyncExternalStore` requires.
- */
 function chatsTasksSnapshot(
   store: CloudAgentTaskStore,
   chatIdsKey: string,

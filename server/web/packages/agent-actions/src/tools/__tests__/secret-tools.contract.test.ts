@@ -1,12 +1,3 @@
-/**
- * The agent secret request tools are a contract with Agentic Core: desktop
- * offers request_secrets, run_with_secrets and write_secrets_file from these
- * schemas, and Core offers the same tools to cloud chats with the same
- * names, inputs and fixed texts, so an agent's call means the same thing on
- * either side. A value must never fit where a name goes: every name field
- * takes only environment-variable-shaped secret names, and paths stay inside
- * the worktree.
- */
 import Ajv from 'ajv';
 import { buildInjectedToolNamesForBrand } from '@canopy/protocol/brand';
 import {

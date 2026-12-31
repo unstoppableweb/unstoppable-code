@@ -86,7 +86,6 @@ function projectCreditsSummary(summary: CreditsSummary): CreditsSummaryOutput {
   };
 }
 
-/** Reads the caller's personal wallet or one explicitly selected org pool. */
 export const usageCreditsGet = defineTool({
   name: 'usage_credits_get',
   server: 'account',

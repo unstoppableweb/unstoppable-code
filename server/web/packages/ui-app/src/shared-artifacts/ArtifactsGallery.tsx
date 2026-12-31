@@ -12,12 +12,13 @@ import {
   SharedArtifactsClientError,
   type SharedArtifactsClient,
 } from '@canopy/app-core';
-import { useSharedArtifactList } from '@canopy/app-state/shared-artifacts';
-import type { SharedArtifact } from '@canopy/protocol/canopy-core';
+import { useAnySharedArtifactList } from '@canopy/app-state/shared-artifacts';
+import type { AnySharedArtifact } from '@canopy/protocol/canopy-core';
 import {
   SHARED_ARTIFACT_KINDS,
+  SHARED_ARTIFACT_LIVE_KIND,
   sharedArtifactSharePath,
-  type SharedArtifactKind,
+  type SharedArtifactAnyKind,
 } from '@canopy/protocol/shared-artifacts';
 import {
   Button,
@@ -43,6 +44,7 @@ import {
   Copy,
   ExternalLink,
   PanelLayoutIcon,
+  Pencil,
   RefreshCw,
   ShareIcon,
   StopIcon,
@@ -61,13 +63,16 @@ import {
   type ArtifactsGalleryLayout,
   type ArtifactsGalleryTab,
 } from './artifacts-gallery-model';
+import { SharedArtifactRenameDialog } from './SharedArtifactRenameDialog';
 import { SharedArtifactShareDialog } from './SharedArtifactShareDialog';
 import {
+  LIVE_ARTIFACT_COPY,
   SHARED_ARTIFACT_COPY,
   SHARED_ARTIFACT_KIND_LABELS,
 } from './shared-artifact-copy';
 import {
   canManageSharedArtifact,
+  canRenameSharedArtifact,
   newSharedArtifactIdempotencyKey,
 } from './shared-artifact-view-model';
 import {
@@ -80,22 +85,11 @@ const MINE = { view: 'mine' } as const;
 const SHARED_WITH_ME = { view: 'sharedWithMe' } as const;
 
 export interface ArtifactsGalleryProps {
-  /**
-   * Starts a chat, offered by the empty state. Absent where the host can't
-   * start one; the empty state then only explains.
-   */
   readonly onStartChat?: () => void;
-  /** The host's toast stack, for Copy link, Update and Stop sharing. */
   readonly notify: ShareNotify;
+  readonly headingInset?: 'page' | 'none';
 }
 
-/**
- * The Artifacts page (CAN-8227): every artifact you shared and every one
- * shared with you, as tiles or a list, with tabs, search and a kind filter.
- * One component for desktop and the web; it reads only the
- * `SharedArtifactsHost` port, and a host without a client renders the
- * signed-out notice.
- */
 export function ArtifactsGallery(props: ArtifactsGalleryProps): JSX.Element {
   const host = useSharedArtifactsHost();
   const client = host?.capabilities.view === true ? host.client : null;
@@ -106,7 +100,7 @@ export function ArtifactsGallery(props: ArtifactsGalleryProps): JSX.Element {
           <PageHeader
             title={SHARED_ARTIFACT_COPY.pageTitle}
             description={SHARED_ARTIFACT_COPY.pageDescription}
-            inset="none"
+            inset={props.headingInset}
           />
           <Notice data-testid="artifacts-gallery-unavailable">
             {SHARED_ARTIFACT_COPY.pageUnavailable}
@@ -120,42 +114,41 @@ export function ArtifactsGallery(props: ArtifactsGalleryProps): JSX.Element {
 }
 
 type Dialog =
-  | { readonly kind: 'share'; readonly artifact: SharedArtifact }
-  | { readonly kind: 'stop'; readonly artifact: SharedArtifact };
+  | { readonly kind: 'share'; readonly artifact: AnySharedArtifact }
+  | { readonly kind: 'rename'; readonly artifact: AnySharedArtifact }
+  | { readonly kind: 'stop'; readonly artifact: AnySharedArtifact };
 
 function GalleryWithClient({
   host,
   client,
   notify,
   onStartChat,
+  headingInset,
 }: ArtifactsGalleryProps & {
   readonly host: SharedArtifactsHost;
   readonly client: SharedArtifactsClient;
 }): JSX.Element {
   const posters = useArtifactPosters(client);
-  const mine = useSharedArtifactList(client, MINE);
-  const sharedWithMe = useSharedArtifactList(client, SHARED_WITH_ME);
+  const mine = useAnySharedArtifactList(client, MINE);
+  const sharedWithMe = useAnySharedArtifactList(client, SHARED_WITH_ME);
   const [tab, setTab] = useState<ArtifactsGalleryTab>('all');
   const [query, setQuery] = useState('');
-  const [kind, setKind] = useState<SharedArtifactKind | null>(null);
+  const [kind, setKind] = useState<SharedArtifactAnyKind | null>(null);
   const [layout, setLayout] = useState<ArtifactsGalleryLayout>('grid');
-  // Changes made from this page, over the loaded pages until they reload.
-  const [replaced, setReplaced] = useState<ReadonlyMap<string, SharedArtifact>>(
-    () => new Map(),
-  );
+  const [replaced, setReplaced] = useState<
+    ReadonlyMap<string, AnySharedArtifact>
+  >(() => new Map());
   const [removed, setRemoved] = useState<ReadonlySet<string>>(() => new Set());
   const [dialog, setDialog] = useState<Dialog | null>(null);
-  // Stop sharing is in flight.
   const [busy, setBusy] = useState(false);
   const [dialogError, setDialogError] = useState<string | null>(null);
   const stopKeyRef = useRef<string | null>(null);
-  // One clock per render, so every tile's age reads against the same moment.
   const now = Date.now();
 
   const items = useMemo((): readonly ArtifactsGalleryItem[] => {
-    const current = (artifact: SharedArtifact): SharedArtifact =>
+    const current = (artifact: AnySharedArtifact): AnySharedArtifact =>
       replaced.get(artifact.id) ?? artifact;
-    const keep = (artifact: SharedArtifact): boolean =>
+    const keep = (artifact: AnySharedArtifact): boolean =>
       !removed.has(artifact.id);
     return mergeArtifactLists(
       mine.state.artifacts.filter(keep).map(current),
@@ -163,7 +156,7 @@ function GalleryWithClient({
     );
   }, [mine.state.artifacts, removed, replaced, sharedWithMe.state.artifacts]);
 
-  const replace = useCallback((artifact: SharedArtifact): void => {
+  const replace = useCallback((artifact: AnySharedArtifact): void => {
     setReplaced((current) => new Map(current).set(artifact.id, artifact));
   }, []);
   const remove = useCallback((artifactId: string): void => {
@@ -190,7 +183,7 @@ function GalleryWithClient({
     stopKeyRef.current = null;
   };
 
-  const copyLink = (artifact: SharedArtifact): void => {
+  const copyLink = (artifact: AnySharedArtifact): void => {
     void host
       .copyText(host.absoluteUrl(sharedArtifactSharePath(artifact.id)))
       .then((copied) => {
@@ -208,7 +201,7 @@ function GalleryWithClient({
       });
   };
 
-  const stopSharing = async (artifact: SharedArtifact): Promise<void> => {
+  const stopSharing = async (artifact: AnySharedArtifact): Promise<void> => {
     if (busy) return;
     setBusy(true);
     setDialogError(null);
@@ -226,7 +219,6 @@ function GalleryWithClient({
         message: SHARED_ARTIFACT_COPY.stopSharingToast,
       });
     } catch (error) {
-      // Already gone: drop the tile rather than offer a retry that can't work.
       if (
         error instanceof SharedArtifactsClientError &&
         error.kind === 'not_found'
@@ -260,10 +252,24 @@ function GalleryWithClient({
         onSelect: (): void => copyLink(artifact),
       },
     ];
-    // Artifacts shared with you offer only Open and Copy link (CAN-8222).
-    if (!item.yours) return rows;
-    const live = artifact.takedown === null;
-    if (live && host.share !== undefined && canManageSharedArtifact(artifact))
+    const active = artifact.takedown === null;
+    const renameRows: WorkflowsRowMenuItem[] = canRenameSharedArtifact(
+      host,
+      artifact,
+    )
+      ? [
+          {
+            id: 'rename',
+            label: SHARED_ARTIFACT_COPY.menuRename,
+            icon: <Pencil size="sm" aria-hidden="true" />,
+            group: 'manage',
+            disabled: update.isUpdating(artifact.id),
+            onSelect: (): void => setDialog({ kind: 'rename', artifact }),
+          },
+        ]
+      : [];
+    if (!item.yours) return [...rows, ...renameRows];
+    if (active && host.share !== undefined && canManageSharedArtifact(artifact))
       rows.push({
         id: 'share',
         label: SHARED_ARTIFACT_COPY.galleryShare,
@@ -271,7 +277,13 @@ function GalleryWithClient({
         group: 'manage',
         onSelect: (): void => setDialog({ kind: 'share', artifact }),
       });
-    if (live && artifact.permissions.canEdit && update.available)
+    rows.push(...renameRows);
+    if (
+      active &&
+      artifact.kind !== 'live' &&
+      artifact.permissions.canEdit &&
+      update.available
+    )
       rows.push({
         id: 'update',
         label: SHARED_ARTIFACT_COPY.galleryUpdateFromSource,
@@ -299,8 +311,6 @@ function GalleryWithClient({
       : tab === 'sharedWithYou'
         ? [sharedWithMe]
         : [mine, sharedWithMe];
-  // Each list stands on its own: one that loaded is shown even while the
-  // other is still loading or has failed.
   const anyReady = lists.some((list) => list.state.status === 'ready');
   const stillLoading = lists.some((list) => list.state.status === 'loading');
   const failedLists = lists.filter((list) => list.state.status === 'failed');
@@ -309,7 +319,6 @@ function GalleryWithClient({
   const loadMoreFailed = lists.some(
     (list) => list.state.loadMoreFailure !== null,
   );
-  // Rows whose place a later page can't change; the rest wait for Load more.
   const settled = settledArtifacts(
     items,
     lists.map((list) => ({
@@ -320,7 +329,6 @@ function GalleryWithClient({
   const tabItems = artifactsInTab(settled, tab);
   const shown = filterArtifacts(settled, { tab, query, kind });
   const narrowed = artifactsGalleryNarrowed({ query, kind });
-  // Nothing anywhere yet: search and the filter have nothing to act on.
   const nothingShared =
     [mine, sharedWithMe].every((list) => list.state.status === 'ready') &&
     items.length === 0 &&
@@ -379,7 +387,6 @@ function GalleryWithClient({
     body = (
       <Stack gap="item">
         {failedLists.length > 0 && (
-          // The other list loaded: keep its artifacts and offer a retry.
           <ErrorBanner
             className=""
             errorSource="shared-artifact-list-partial"
@@ -390,7 +397,6 @@ function GalleryWithClient({
           />
         )}
         {shown.length === 0 && narrowed && (
-          // More pages may hold a match: say so rather than show no rows.
           <EmptyStateRow
             testId="artifacts-gallery-no-matches-loaded"
             title={SHARED_ARTIFACT_COPY.galleryNoMatchesLoaded}
@@ -445,14 +451,21 @@ function GalleryWithClient({
     );
   }
 
-  const kindFilter = pageFilter<SharedArtifactKind>({
+  const kindOptions: { value: SharedArtifactAnyKind; label: string }[] =
+    SHARED_ARTIFACT_KINDS.map((value) => ({
+      value,
+      label: SHARED_ARTIFACT_KIND_LABELS[value],
+    }));
+  if (items.some((item) => item.artifact.kind === 'live'))
+    kindOptions.push({
+      value: SHARED_ARTIFACT_LIVE_KIND,
+      label: LIVE_ARTIFACT_COPY.kindLabel,
+    });
+  const kindFilter = pageFilter<SharedArtifactAnyKind>({
     key: 'kind',
     title: SHARED_ARTIFACT_COPY.galleryKindFilterTitle,
     anyLabel: SHARED_ARTIFACT_COPY.galleryKindFilterAny,
-    options: SHARED_ARTIFACT_KINDS.map((value) => ({
-      value,
-      label: SHARED_ARTIFACT_KIND_LABELS[value],
-    })),
+    options: kindOptions,
     selected: kind === null ? [] : [kind],
     onToggle: (value): void => setKind(kind === value ? null : value),
     onClear: (): void => setKind(null),
@@ -464,7 +477,7 @@ function GalleryWithClient({
       <PageHeader
         title={SHARED_ARTIFACT_COPY.pageTitle}
         description={SHARED_ARTIFACT_COPY.pageDescription}
-        inset="none"
+        inset={headingInset}
         actions={
           <SegmentedControl<ArtifactsGalleryLayout>
             label={SHARED_ARTIFACT_COPY.galleryLayoutLabel}
@@ -558,6 +571,14 @@ function GalleryWithClient({
           onClose={(): void => setDialog(null)}
         />
       )}
+      {dialog?.kind === 'rename' && (
+        <SharedArtifactRenameDialog
+          client={client}
+          artifact={dialog.artifact}
+          onRenamed={replace}
+          onClose={(): void => setDialog(null)}
+        />
+      )}
       {dialog?.kind === 'stop' && (
         <ConfirmDialog
           title={SHARED_ARTIFACT_COPY.stopSharingTitle}
@@ -587,7 +608,6 @@ function GalleryEmptyState({
   onStartChat,
 }: {
   readonly tab: ArtifactsGalleryTab;
-  /** The host can publish; without it, Share and Start a chat can't help. */
   readonly canCreate: boolean;
   readonly onStartChat?: () => void;
 }): JSX.Element {

@@ -35,11 +35,6 @@ const TYPE_ROW: Record<
   },
 };
 
-/**
- * The Webhooks group while it is read: the type rows it will show, each its
- * own row with Add, measured into bars. Whether a type is offered isn't
- * known until the read answers, so the rows are not drawn as themselves.
- */
 export function WebhookRowsSkeleton({
   kinds,
 }: {
@@ -65,7 +60,6 @@ export function WebhookRowsSkeleton({
   );
 }
 
-/** The Webhooks section before the page knows which types it offers. */
 export function WebhooksSectionSkeleton(): JSX.Element {
   return (
     <SettingsRowsSection

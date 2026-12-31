@@ -1,11 +1,3 @@
-/**
- * Questions and tool approvals each cloud chat's agent waits on (CAN-4162),
- * read through `GET /api/cloud/chats/:chatId/interactions` and answered
- * through its respond route, or over the web core while it serves the chat
- * (CAN-6092). Core settles each one once: a send that lost
- * its response retries the same answer, and a 409 means it was already
- * answered, expired or cancelled, which the chat shows quietly.
- */
 import type { RemoteControlAskUserQuestionAnswer } from '@canopy/protocol/remote-control/shell';
 import { fetchBackendUrl } from '@/lib/backend-api/base';
 import { cloudExternalIdOf } from '@/lib/cloud-client/cloud-snapshot';
@@ -30,48 +22,30 @@ import {
   type SecretSubmitOutcome,
 } from '@/lib/cloud-client/secret-submit-outcome';
 
-/**
- * One answer this browser sent. `failed`: no decision came back (network or
- * 5xx), so only this same answer may be retried. `rejected`: the server
- * refused it (4xx), so the next answer is the person's new one.
- */
 export interface CloudInteractionSend {
   readonly answer: CloudInteractionAnswer;
   readonly state: 'sending' | 'failed' | 'rejected';
-  /** The web core's idempotency key, kept for a retry of a failed send. */
   readonly key: string;
 }
 
-/**
- * One secret request answer this browser sent: its state only. Unlike a
- * question's answer it never keeps the values, so a failed send is never
- * resent: the form asks for the values again.
- */
 export interface CloudSecretSend {
   readonly action: 'provide' | 'decline';
   readonly state: 'sending' | 'failed' | 'rejected';
-  /** Why it was refused, safe to show; never a value. */
   readonly message?: string;
 }
 
-/** A secret request answer as the form sends it. Holds values. */
 export interface CloudSecretSubmission {
   readonly action: 'provide' | 'decline';
   readonly values?: Readonly<Record<string, string>>;
 }
 
 export interface CloudChatInteractionState extends CloudChatInteractionList {
-  /** Sends by interaction id. */
   readonly sends: Readonly<Record<string, CloudInteractionSend>>;
-  /** Secret request sends by interaction id. */
   readonly secretSends: Readonly<Record<string, CloudSecretSend>>;
-  /** Our last answer found the interaction already settled. */
   readonly alreadyAnswered: boolean;
-  /** Interactions a Stop hid until Core settles them; see `hideForStop`. */
   readonly hidden: readonly string[];
 }
 
-/** Whether the chat's turn runs and its stream is attached. */
 export interface CloudChatActivity {
   readonly running: boolean;
   readonly attached: boolean;
@@ -80,69 +54,30 @@ export interface CloudChatActivity {
 export interface CloudInteractionStore {
   readonly get: (chatId: string) => CloudChatInteractionState | null;
   readonly activity: (chatId: string) => CloudChatActivity;
-  /**
-   * The chat's live stream is reconnecting or its last read failed, so its
-   * cards may be out of date until a read succeeds (CAN-5654).
-   */
   readonly stale: (chatId: string) => boolean;
-  /** Records the chat's conversation activity as its binding reports it. */
   readonly observe: (chatId: string, activity: CloudChatActivity) => void;
-  /** Re-reads the chat's pending interactions. */
   readonly refresh: (chatId: string) => Promise<void>;
-  /**
-   * Re-reads soon, for a stream signal: a burst of signals runs at most one
-   * read at a time per chat, plus one more after it for any that arrived.
-   */
   readonly requestRefresh: (chatId: string) => void;
-  /**
-   * Applies one chat stream event (CAN-5654): a question or approval opened,
-   * or one settled anywhere (answered, expired or cancelled), which drops its
-   * card at once. Either way one read confirms the list.
-   */
   readonly onStreamEvent: (
     chatId: string,
     event: string,
     payload: unknown,
   ) => void;
-  /**
-   * Answers one interaction. Nothing is sent while an earlier send is in
-   * flight; after a `failed` one this resends that earlier answer instead.
-   */
   readonly respond: (
     chatId: string,
     interactionId: string,
     answer: CloudInteractionAnswer,
   ) => Promise<void>;
-  /**
-   * Answers a secret request with the person's values or a decline. The
-   * values go out once and are never kept here; nothing is sent while an
-   * earlier send of it is in flight.
-   */
   readonly submitSecrets: (
     chatId: string,
     interactionId: string,
     submission: CloudSecretSubmission,
   ) => Promise<void>;
   readonly clearAlreadyAnswered: (chatId: string) => void;
-  /**
-   * Hides the chat's current cards at once, as desktop does when Stop is
-   * pressed: stopping the turn cancels what it waits on. Returns the undo for
-   * a Stop that did not go through, which shows them again.
-   */
   readonly hideForStop: (chatId: string) => () => void;
   readonly subscribe: (listener: () => void) => () => void;
-  /**
-   * Drops every chat's interactions and reads in flight. Chat activity stays:
-   * the bindings that report it outlive the reset.
-   */
   readonly reset: () => void;
-  /** Counts resets, so a reader can read again after one. */
   readonly epoch: () => number;
-  /**
-   * Reads and answers over the web core while `webCore` answers a connection
-   * and `targetOf` the chat (CAN-6092); returns the removal, after which
-   * they use the routes again.
-   */
   readonly connectWebCore: (
     webCore: () => WebCoreConnection | null,
     targetOf: (chatId: string) => WebCoreChatTarget | null,
@@ -166,9 +101,7 @@ export function createCloudInteractionStore(
   let byChat = new Map<string, CloudChatInteractionState>();
   let webCore: () => WebCoreConnection | null = () => null;
   let targetOf: (chatId: string) => WebCoreChatTarget | null = () => null;
-  // Chats whose web core read failed offline, waiting for the connection.
   const waitingOnline = new Map<string, () => void>();
-  /** Reads the chat again once `connection` is back online. */
   const rereadOnline = (
     connection: WebCoreConnection,
     chatId: string,
@@ -184,7 +117,6 @@ export function createCloudInteractionStore(
       waitingOnline.delete(chatId);
     });
   };
-  /** The chat's live connection and ids on it; null while it uses routes. */
   const served = (
     chatId: string,
   ): readonly [WebCoreConnection, WebCoreChatTarget] | null => {
@@ -193,14 +125,9 @@ export function createCloudInteractionStore(
     return connection === null || target === null ? null : [connection, target];
   };
   let activityByChat = new Map<string, CloudChatActivity>();
-  // Bumped by every read and answer: only the latest read lands, and no read
-  // that started before an answer can bring the answered interaction back.
   const generation = new Map<string, number>();
-  // Bumped by reset, so nothing started for the previous account lands.
   let epoch = 0;
-  // Chats with a requested read in flight; true once another was requested.
   const requested = new Map<string, boolean>();
-  // Chats whose stream is reconnecting, or whose latest read failed.
   const reconnecting = new Set<string>();
   const readFailed = new Set<string>();
   const listeners = new Set<() => void>();
@@ -290,7 +217,6 @@ export function createCloudInteractionStore(
         interactions: list.interactions,
         canAnswerQuestions: list.canAnswerQuestions,
         canApprove: list.canApprove,
-        // A send whose interaction is gone has nothing left to retry.
         sends: Object.fromEntries(
           Object.entries(current.sends).filter(([id]) => live.has(id)),
         ),
@@ -323,7 +249,6 @@ export function createCloudInteractionStore(
         event === CONVERSATION_STREAM_OPEN
       ) {
         mark(reconnecting, chatId, event === CONVERSATION_STREAM_CONNECTING);
-        // A request or settle may have gone by while the stream was down.
         if (event === CONVERSATION_STREAM_OPEN) store.requestRefresh(chatId);
         return;
       }
@@ -340,7 +265,6 @@ export function createCloudInteractionStore(
           ? Reflect.get(payload, 'interactionId')
           : undefined;
       if (typeof settledId === 'string') {
-        // No read begun before the settle can bring its card back.
         bump(chatId);
         if (byChat.get(chatId)?.interactions.some(({ id }) => id === settledId))
           update(chatId, (current) => ({
@@ -356,16 +280,12 @@ export function createCloudInteractionStore(
     async respond(chatId, interactionId, answer) {
       const earlier = byChat.get(chatId)?.sends[interactionId];
       if (earlier?.state === 'sending') return;
-      // After a failed send only that same answer may go: swapping in another
-      // could act on a decision the user never made, as the UI cannot know
-      // whether the failed one reached Core.
       if (
         earlier?.state === 'failed' &&
         JSON.stringify(earlier.answer) !== JSON.stringify(answer)
       )
         return;
       const sent = answer;
-      // A retry of a failed send is the same request to the web core.
       const key =
         earlier?.state === 'failed' ? earlier.key : crypto.randomUUID();
       const startedEpoch = epoch;
@@ -403,12 +323,8 @@ export function createCloudInteractionStore(
         status = 0;
       }
       if (epoch !== startedEpoch) return;
-      // 409: settled already, perhaps by our own send whose response was
-      // lost. 404: no longer this chat's to answer. Either way it is gone.
       const settled = status >= 200 && status < 300;
       const gone = status === 409 || status === 404;
-      // Only a send that removed the interaction outdates reads begun during
-      // it; a failed send must not discard a newer read such as a turn end's.
       if (settled || gone) bump(chatId);
       update(chatId, (current) =>
         settled || gone
@@ -447,8 +363,6 @@ export function createCloudInteractionStore(
         },
         alreadyAnswered: false,
       }));
-      // A new key each time: a resend after a lost response that Core had
-      // settled reads as already answered, which it was.
       const body = {
         submissionId: crypto.randomUUID(),
         action: submission.action,
@@ -561,11 +475,9 @@ export function createCloudInteractionStore(
   return store;
 }
 
-/** The page's one store; `useCloudWorkspaces` resets it when the account changes. */
 export const cloudInteractionStore: CloudInteractionStore =
   createCloudInteractionStore();
 
-/** The respond body for the shared question card's answers. */
 export function questionAnswerOf(
   questions: readonly { readonly id?: string; readonly question: string }[],
   answers: readonly RemoteControlAskUserQuestionAnswer[],

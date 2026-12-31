@@ -31,7 +31,6 @@ export interface RailSectionHeaderProps extends RailSectionHeaderFrameProps {
   readonly settingsTestId?: string;
 }
 
-/** Complete production section chrome; hosts supply actions and persistence. */
 export const RailSectionHeader = forwardRef<
   HTMLDivElement,
   RailSectionHeaderProps
@@ -68,11 +67,7 @@ export const RailSectionHeader = forwardRef<
   const createLabel = projects ? 'Add project' : 'New chat';
   const controls =
     renderMenuItems || onCreate || onSettings ? (
-      <span
-        // 2px from the edge, as every sidebar row's controls; the header's
-        // 4px side padding still holds its label.
-        className="-mr-0.5 ml-auto flex shrink-0 items-center"
-      >
+      <span className="-mr-0.5 ml-auto flex shrink-0 items-center">
         {onSettings && (
           <RailIconButton
             icon={SettingsIcon}

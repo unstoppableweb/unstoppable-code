@@ -487,8 +487,6 @@ function commandEnvelopes(
       pluginSelections,
     );
     if (!translated.ok) return translated;
-    // The plugins already went on the new chat with `chat.create_tab`; the
-    // direct send carries no plugin field.
     const sendSettings = { ...translated.value };
     delete sendSettings.pluginSelections;
     envelopes.push(
@@ -815,9 +813,7 @@ async function run(
         operationKey,
         claimToken,
       });
-    } catch {
-      // Keep the receipt pending when the claim cannot be released.
-    }
+    } catch {}
     return {
       ok: false,
       error: outcomeUnknown(context, operationKey, input.taskId),

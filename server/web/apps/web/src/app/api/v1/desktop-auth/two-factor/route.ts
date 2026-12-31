@@ -7,11 +7,9 @@ import { consumeDesktopAuthRateLimit } from '@/lib/desktop-auth/rate-limit';
 import { v1Route } from '@/lib/observability/api-route';
 import { desktopStepResponse, readJsonObject } from '../_lib';
 
-// The desktop submits a second factor for its own challenge (CAN-10018).
 export const POST = v1Route(
   'desktop-auth/two-factor',
   async (request: Request): Promise<Response> => {
-    // Before the budget, so a refused cross-site request doesn't spend it.
     if (!isJsonContentType(request)) {
       return desktopStepResponse({ error: 'failed' }, 400);
     }

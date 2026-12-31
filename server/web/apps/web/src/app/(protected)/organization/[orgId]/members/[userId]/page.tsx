@@ -6,13 +6,6 @@ interface MemberProfileRouteProps {
   params: Promise<{ orgId: string; userId: string }>;
 }
 
-/**
- * `/organization/[orgId]/members/[userId]` — a read-only member profile, viewable by
- * any org member. Thin server component: resolves/validates via
- * {@link loadMemberProfilePageData}, then renders the shared member profile
- * page. The usage stats block inside is gated by the org's existing
- * `usageStatsMinRole` setting.
- */
 export default async function MemberProfileRoute({
   params,
 }: MemberProfileRouteProps): Promise<JSX.Element> {

@@ -8,28 +8,17 @@ import {
   type UnifiedPluginEntry,
 } from './unifiedPluginEntries';
 
-/**
- * An item the user just created from Customize's Add menu, named by what
- * its create dialog learns on success.
- */
 export type CreatedCustomItem =
   | { readonly kind: 'skill'; readonly sourceId: string; readonly name: string }
   | {
       readonly kind: 'mcp-server';
       readonly serverId: string;
-      /** The account configuration it was connected under, when it has one. */
       readonly configId?: string;
-      /** The catalog key it was added under, whose card lists it. */
       readonly curatedKey?: string;
     }
   | { readonly kind: 'collection'; readonly collectionId: string }
   | { readonly kind: 'agent'; readonly agentId: string };
 
-/**
- * How long a created item may take to list before its detail no longer
- * opens, so a slow refresh never pulls the user away from wherever they went
- * next.
- */
 const CREATED_ITEM_OPEN_WINDOW_MS = 15_000;
 
 function refNamesCreatedItem(
@@ -62,7 +51,6 @@ function refNamesCreatedItem(
   }
 }
 
-/** The listed row whose detail shows a created item, once it is listed. */
 export function findCreatedCustomEntry(
   entries: readonly UnifiedPluginEntry[],
   item: CreatedCustomItem,
@@ -70,13 +58,6 @@ export function findCreatedCustomEntry(
   return entries.find((entry) => refNamesCreatedItem(entry.ref, item));
 }
 
-/**
- * After a successful create from Customize's Add menu, opens the new item's
- * detail the way clicking its row does, so the user
- * sees where it went. The host passes its row-click handler; the item opens
- * as soon as the host's list includes it, once, and never after
- * {@link CREATED_ITEM_OPEN_WINDOW_MS}.
- */
 export function useOpenCreatedCustomItem(
   entries: readonly UnifiedPluginEntry[],
   openEntry: (entry: UnifiedPluginEntry) => void,
@@ -102,8 +83,6 @@ export function useOpenCreatedCustomItem(
 
   return useCallback((item: CreatedCustomItem): void => {
     const latest = latestRef.current;
-    // An agent's detail resolves its definition by id, the way a deep link
-    // opens one, so it never waits on an agent list the host may not load.
     const entry =
       findCreatedCustomEntry(latest.entries, item) ??
       (item.kind === 'agent'

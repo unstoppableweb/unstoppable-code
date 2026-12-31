@@ -13,8 +13,4 @@ export interface CuratedAutomationSeed {
   brands?: string[];
 }
 
-/**
- * Operator-reviewed built-in catalog entries. An entry without an explicit
- * brand remains inactive so adding source data cannot publish it by accident.
- */
 export const CURATED_AUTOMATION_SEEDS: readonly CuratedAutomationSeed[] = [];

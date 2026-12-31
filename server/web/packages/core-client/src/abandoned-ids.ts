@@ -1,14 +1,8 @@
-/** Inclusive run of consecutive request ids. */
 interface IdRange {
   start: number;
   end: number;
 }
 
-/**
- * Exact set of abandoned request ids still owed a late reply, kept as sorted
- * disjoint, non-adjacent ranges so contiguous cancellations share one entry.
- * The owner bounds memory through `rangeCount`.
- */
 export class AbandonedIds {
   private readonly ranges: IdRange[] = [];
 
@@ -36,7 +30,6 @@ export class AbandonedIds {
     }
   }
 
-  /** Removes `id`; true only if it was present. An interior id splits its range. */
   take(id: number): boolean {
     const index = this.firstEndingAtOrAfter(id);
     const range = this.rangeAt(index);
@@ -60,7 +53,6 @@ export class AbandonedIds {
       : undefined;
   }
 
-  /** Binary search for the first range with `end >= id`. */
   private firstEndingAtOrAfter(id: number): number {
     let low = 0;
     let high = this.ranges.length;

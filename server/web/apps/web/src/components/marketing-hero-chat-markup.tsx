@@ -41,8 +41,6 @@ export function HeroChatMarkup({
     <div className={styles.chatColumn} ref={columnRef}>
       <div aria-hidden="true" className={styles.tabbar}>
         <div className={styles.tabs}>
-          {/* Open chats in this worktree; the icon is the agent each one
-              runs on (Claude or Codex, on the visitor's own subscription). */}
           {CHAT_TABS.map(({ label, agent }, index) => (
             <div
               key={label}
@@ -145,7 +143,6 @@ export function HeroChatMarkup({
               value={draft}
             />
           </div>
-          {/* The mic gives way to Send once the visitor has typed something. */}
           {draft.trim() ? (
             <ControlButton
               presentation="marketing-hero-send"

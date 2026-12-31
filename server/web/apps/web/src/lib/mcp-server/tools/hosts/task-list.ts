@@ -74,10 +74,9 @@ const metadata = {
   },
   idempotency: 'inherent',
   parityTestReference: {
-    status: 'wired',
-    path: 'apps/web/src/lib/mcp-server/__tests__/tasks-tools-golden.test.ts',
-    testCase:
-      'finds active tasks before paging, on one host and across every host',
+    status: 'pending',
+    path: null,
+    testCase: null,
   },
   shippingPreconditions: [],
   shippingSlice: 'S6',
@@ -94,16 +93,9 @@ const runOnHost = hostRouteRunner({
   ...connectedTaskListRoute,
 } satisfies HostToolSpec<HostTaskListInput, HostTaskListResult>);
 
-/** Hosts read at once on an all-hosts page. */
 const HOST_READ_CONCURRENCY = 6;
-/**
- * Time an all-hosts page may spend before later hosts wait a page. A group
- * of hosts that has started still finishes, so a page ends within this plus
- * the longest deadline among one group's hosts, which run in parallel.
- */
 const PAGE_TIME_BUDGET_MS = 10_000;
 
-/** Hosts an all-hosts page has yet to finish; a null cursor is not started. */
 const allHostsCursorSchema = z.strictObject({
   hosts: z
     .array(z.strictObject({ host: hostIdSchema, cursor: z.uuid().nullable() }))
@@ -122,7 +114,6 @@ function invalidCursor(): ToolServiceOutcome<TaskListToolResult> {
   };
 }
 
-/** A host's tool error as its report carries it, with its remedy fields. */
 function hostReportError(
   error: ToolError,
 ): NonNullable<TaskListHostReport['error']> {
@@ -167,7 +158,6 @@ function pageText(
   return notes.join(' ');
 }
 
-/** Whether an all-hosts page with these rows and reports fits one result. */
 function pageFits(
   items: readonly HostTaskListItem[],
   reports: readonly TaskListHostReport[],
@@ -183,19 +173,10 @@ function pageFits(
   ).isError;
 }
 
-/**
- * Lists every host this connection can use. Each page reads the remaining
- * hosts, a few at a time, through the same per-host route, authorization and
- * paging as a single-host call, sharing the page limit between them. Once the
- * page is full, hosts not yet read wait for the next page. A host that fails
- * is reported in `hosts` and left out of later pages, so a host that stays
- * down cannot keep the walk going; the caller retries it on its own.
- */
 async function listAllHosts(
   input: TaskListToolInput,
   context: ServerAuthorizedToolContext,
 ): Promise<ToolServiceOutcome<TaskListToolResult>> {
-  // Project and organization IDs are scoped to one host.
   if (input.projectId !== undefined || input.organizationId !== undefined) {
     return {
       ok: false,
@@ -261,8 +242,6 @@ async function listAllHosts(
     start += HOST_READ_CONCURRENCY
   ) {
     const chunk = participants.slice(start, start + HOST_READ_CONCURRENCY);
-    // Once the page is full or its time is spent, read these hosts from the
-    // same place next time.
     if (full || (start > 0 && Date.now() >= pageDeadline)) {
       remaining.push(...chunk);
       continue;
@@ -293,7 +272,6 @@ async function listAllHosts(
           status: 'unavailable',
           error: hostReportError(outcome.error),
         };
-        // A report takes room too; one that does not fit waits a page.
         if (!pageFits(items, [...reports, report])) {
           full = true;
           remaining.push(entry);
@@ -313,8 +291,6 @@ async function listAllHosts(
         !pageFits([...items, ...outcome.output.items], [...reports, report])
       ) {
         if (!pageFits(outcome.output.items, [report])) {
-          // This host's page fits its own result but never an all-hosts
-          // page, even alone; report it instead of reading it forever.
           const oversized: TaskListHostReport = {
             host: entry.host,
             status: 'unavailable',
@@ -363,7 +339,6 @@ async function listAllHosts(
   };
 }
 
-// The same definition-time checks and description defineHostTool applies.
 requireHostArgument(taskListToolInputSchema);
 
 export const taskList = defineTool({

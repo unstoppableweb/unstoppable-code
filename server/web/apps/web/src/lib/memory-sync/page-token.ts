@@ -2,15 +2,6 @@ import { MEMORY_SYNC_LIMITS } from '@canopy/protocol/memory-sync';
 import { z } from 'zod';
 import { memorySyncError } from './errors';
 
-/*
- * Opaque page tokens for snapshot, export and revision document pages
- * (CAN-5184, contract section 9.3). A token pins what its first page read
- * (the revision, and for a snapshot the feed position) and where the next
- * page starts: a path identity in the documents phase, a note row ID in the
- * notes phase. It only ever addresses the caller's own scope, which the
- * route resolves from the path, so it is encoded, not signed.
- */
-
 const RevisionSchema = z.int().min(0).max(2_147_483_647);
 const SeqSchema = z.string().regex(/^(0|[1-9][0-9]{0,17})$/);
 const PhaseSchema = z.enum(['documents', 'notes']);
@@ -84,7 +75,6 @@ function invalidToken(): Error {
   });
 }
 
-/** Decodes a token of the schema's kind for the scope, or refuses it. */
 export function decodeMemoryPageToken<
   Schema extends z.ZodType<{ readonly scopeId: string }>,
 >(schema: Schema, value: string, scopeId: string): z.output<Schema> {

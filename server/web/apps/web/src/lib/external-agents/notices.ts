@@ -30,9 +30,7 @@ export type ExternalAgentNoticeKind = 'connected' | 'widened';
 export type SendExternalAgentNoticeInput = {
   kind: ExternalAgentNoticeKind;
   userId: number;
-  /** The opaque, public connection ID shown in the account detail route. */
   connectionId: string;
-  /** The committed connection revision; each policy change is a new notice. */
   revision: number;
   clientName: string;
   server: HostedMcpServer;
@@ -64,7 +62,6 @@ function logSkipped(
   });
 }
 
-/** Publish a best-effort email after the connection change has committed. */
 export async function sendExternalAgentNotice(
   input: SendExternalAgentNoticeInput,
 ): Promise<void> {

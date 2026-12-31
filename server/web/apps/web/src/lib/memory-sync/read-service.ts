@@ -43,18 +43,6 @@ import {
   memoryScopeRecord,
 } from './scope-store';
 
-/*
- * Scope reads (CAN-5184, contract sections 9.1, 9.3, 14.1 and 14.4): the
- * change feed, snapshots, history and export. Snapshot, export and revision
- * pages hold at most `snapshotPageMaxBytes` of encoded items and always at
- * least one, which the document and note limits keep within a page. A
- * snapshot's notes are the notes pending at its pinned position: put at or
- * before it and still pending, or closed only after it, so a replica that
- * applies the snapshot and then pulls from its cursor sees every later put
- * and close exactly once. Export is live: it pins only the revision of its
- * documents and lists notes as they are when each page is read.
- */
-
 const PAGE_ENVELOPE_BYTES = MEMORY_SYNC_LIMITS.changesPageEnvelopeMaxBytes;
 const BATCH = 64;
 
@@ -73,7 +61,6 @@ type PageScope = Prisma.MemoryScopeGetPayload<{
 
 interface DocumentPage {
   readonly documents: MemoryDocument[];
-  /** The last path identity added, when the page filled before the end. */
   readonly after: string | null;
   readonly done: boolean;
   readonly bytes: number;
@@ -208,11 +195,6 @@ function pendingAt(record: MemoryNoteRecord): MemoryNoteRecord {
   };
 }
 
-/**
- * Notes pending at revision `revision` and feed position `seq`: put at or
- * before it, and pending then. The caller has checked that retention has not
- * pruned past `seq`, so a note put after it still has its `note_put` entry.
- */
 function pendingAtWhere(
   revision: number,
   seq: bigint,

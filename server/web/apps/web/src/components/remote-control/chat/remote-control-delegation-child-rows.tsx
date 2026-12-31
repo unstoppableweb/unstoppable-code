@@ -33,7 +33,6 @@ interface ChildMessageEnvelope {
   readonly delegationAuthor?: unknown;
 }
 
-/** The portable envelope is not itself a validated persisted message. */
 function isChildMessage(value: unknown): value is ChildMessageEnvelope {
   return (
     isRecord(value) &&
@@ -68,7 +67,6 @@ function authorOf(value: unknown): DelegationMessageAuthor | undefined {
   };
 }
 
-/** Copy only validated display fields; unknown blocks become notices, not casts. */
 function childBlock(value: unknown): PersistedChatBlock | undefined {
   if (!isRecord(value)) return undefined;
   if (
@@ -159,7 +157,6 @@ function prepareRow(entry: DelegationChildRowEntry): PreparedRow {
   }
   const author = authorOf(raw.delegationAuthor);
   let omitted = false;
-  // Keep a placeholder for unsupported blocks so conversion retains raw ordinals.
   const blocks: PersistedChatBlock[] = raw.blocks.map((block) => {
     const parsed = childBlock(block);
     if (parsed) return parsed;
@@ -173,7 +170,6 @@ function prepareRow(entry: DelegationChildRowEntry): PreparedRow {
     blocks,
     ...(author ? { delegationAuthor: author } : {}),
   };
-  // One page is already byte-bounded. Do not reapply the small seed limits.
   const parts =
     raw.hidden === true
       ? []
@@ -197,7 +193,6 @@ function prepareRow(entry: DelegationChildRowEntry): PreparedRow {
   return { entry, message, omitted, parts: parts.map((part) => ({ part })) };
 }
 
-/** Adapts one chronological visible window, never searching outside it for calls. */
 export function renderRemoteControlDelegationChildRows(
   entries: readonly DelegationChildRowEntry[],
   display?: DelegationChildRowDisplay,
@@ -245,7 +240,6 @@ export function renderRemoteControlDelegationChildRows(
         ),
     );
     const author = message?.delegationAuthor;
-    // As on desktop, only a row with a delegation author names who wrote it.
     const label = author?.kind === 'user' ? 'You' : author?.description;
     return (
       <Fragment key={entry.key}>
@@ -271,7 +265,6 @@ export function renderRemoteControlDelegationChildRows(
   });
 }
 
-/** Reuse the host's validated persisted-part renderer without creating locators. */
 export function renderRemoteControlDelegationChildBlock(
   entry: TranscriptBlockEntry,
   row: PortableChildRow,

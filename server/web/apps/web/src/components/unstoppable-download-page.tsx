@@ -58,10 +58,6 @@ import styles from './unstoppable-download-page.module.css';
 
 const logger = clientLoggerFor('unstoppable-download-page');
 
-/*
- * Mirrors the `/api/download` contract the way `download-panel.tsx` does, so
- * this client component never imports server code.
- */
 interface DesktopDownloadPlatform {
   url: string;
   filename: string;
@@ -75,7 +71,6 @@ interface StableDownloadResponse {
   stream: 'stable';
   version: string;
   platforms: Partial<Record<DownloadPlatformKey, DesktopDownloadPlatform>>;
-  /** Present only when the stable Arch Linux repository is published. */
   archLinuxX64?: { guidePath: string };
 }
 
@@ -92,12 +87,6 @@ type ListStatus = 'loading' | 'ready' | 'error';
 
 type Os = 'mac' | 'windows' | 'linux';
 
-/**
- * A desktop build's name in its card, one line: the system, then the chip in
- * brackets (Daniil, 2026-12-02: "Mac (Apple Silicon), Windows (x64)"). No
- * size or file type (Daniil, 2026-12-02: "no need to show MB and file
- * format").
- */
 const BUILD_NAMES: Record<DownloadPlatformKey, string> = {
   macArm64: 'Mac (Apple Silicon)',
   macIntel: 'Mac (Intel)',
@@ -106,13 +95,11 @@ const BUILD_NAMES: Record<DownloadPlatformKey, string> = {
   linuxArm64: 'Linux (arm64)',
 };
 
-/** The OS names as the cards say them. */
 const OS_NAME: Record<Os, string> = {
   mac: 'macOS',
   windows: 'Windows',
   linux: 'Linux',
 };
-/** Card anchors: `/download#macos` and so on. */
 const OS_ANCHOR: Record<Os, string> = {
   mac: 'macos',
   windows: 'windows',
@@ -139,7 +126,6 @@ const STORE_LABELS = {
   },
 } as const;
 
-/** The support article for installing the desktop app (setup, Git). */
 const INSTALL_GUIDE_PATH = supportArticlePath({
   category: 'getting-started',
   slug: 'install-the-app',
@@ -151,9 +137,7 @@ function OsMark({ os }: { os: Os }): JSX.Element {
   return <ApplePlatformIcon size="xl" aria-hidden />;
 }
 
-/** The landing's 30° stripe, the "Your device" badge's mark. */
 function StripeMark(): JSX.Element {
-  // A parallelogram 10 wide rising at 30°, 8 tall at each end.
   const width = 10;
   const rise = width * Math.tan(Math.PI / 6);
   const upright = 8;
@@ -172,11 +156,6 @@ function StripeMark(): JSX.Element {
   );
 }
 
-/**
- * "Version N | All versions": the release and the brand's releases page, in
- * Geist Mono capitals (Daniil, 2026-12-02). "All versions" replaces the old
- * Help section's "Older versions" link; its arrow moves up and out on hover.
- */
 function VersionEyebrow({
   version,
   releasesUrl,
@@ -208,13 +187,6 @@ function VersionEyebrow({
   );
 }
 
-/**
- * A square grey card (bg-secondary): a header with a mark and a name, rows
- * between hairlines, and an optional note pinned to the bottom. Every card
- * looks the same; the visitor's adds only "Your device", which shimmers
- * once as it appears (Daniil, 2026-12-02: "make sure all cards have same
- * styling").
- */
 function Card({
   id,
   mark,
@@ -230,13 +202,11 @@ function Card({
   id?: string;
   mark: ReactNode;
   title: string;
-  /** h2 when the card heads its own row, h3 under a row intro. */
   titleLevel: 2 | 3;
   own?: boolean;
   subtitle?: ReactNode;
   rows: ReactNode;
   foot?: ReactNode;
-  /** A terminal card: the code block reaches 8 from the card's edges. */
   command?: boolean;
   testId: string;
 }): JSX.Element {
@@ -268,7 +238,6 @@ function Card({
   );
 }
 
-/** A quiet link inside a card's note: its underline fills from the centre. */
 function NoteLink({
   href,
   children,
@@ -294,12 +263,6 @@ function NoteLink({
   );
 }
 
-/**
- * One hairline row, a link as a whole (Daniil, 2026-12-02: "make the whole
- * items clickable, no need to have buttons on the right"): the name and a
- * small trailing glyph that says what a click does, the download arrow or an
- * up-right arrow to open a page.
- */
 function Row({
   label,
   href,
@@ -341,7 +304,6 @@ function Row({
   );
 }
 
-/** A build that can't be downloaded now: loading, missing or unavailable. */
 function PendingRow({
   label,
   state,
@@ -389,7 +351,6 @@ function DesktopCard({
   const rows = OS_BUILDS[os].flatMap((key) => {
     const name = BUILD_NAMES[key];
     const build = platforms[key];
-    // Linux rows show only for builds a ready feed carries.
     if (os === 'linux' && build === undefined) return [];
     if (build === undefined) {
       return [
@@ -405,9 +366,6 @@ function DesktopCard({
       <Row
         actionName={`Download for ${name}`}
         ariaLabel={`Download for ${name}`}
-        // The tracked download: the tracker records it first-party and hands
-        // the browser the file, so the link sends no beacon of its own and
-        // the visitor stays on this page (Daniil, 2026-12-02).
         href={downloadIntentHref(key, 'download-page')}
         key={key}
         kind="download"
@@ -418,7 +376,6 @@ function DesktopCard({
     ];
   });
   if (os === 'linux' && stable?.archLinuxX64 !== undefined) {
-    // A package-manager row opening its guide, one line like the others.
     rows.push(
       <Row
         actionName="Open the Arch Linux install guide"
@@ -445,10 +402,6 @@ function DesktopCard({
   );
 }
 
-/**
- * A desktop card's note, balanced, its links quiet and inside the sentence
- * (Daniil, 2026-12-02: "subtler links, in same text block as the hint").
- */
 function DesktopNote({
   os,
   releasesUrl,
@@ -457,7 +410,6 @@ function DesktopNote({
   releasesUrl: string | null;
 }): JSX.Element {
   if (os === 'mac') {
-    // The support article's tip for picking a Mac build.
     return (
       <p>
         Not sure which Mac you have? Open the Apple menu and choose About This
@@ -466,8 +418,6 @@ function DesktopNote({
     );
   }
   if (os === 'windows') {
-    // On Windows the app can set up Git with winget; the install guide
-    // (setup, Git) moved here from the old Help section.
     return (
       <p>
         If Git is missing, the app can install it for you with winget.{' '}
@@ -478,7 +428,6 @@ function DesktopNote({
   return <LinuxNote releasesUrl={releasesUrl} />;
 }
 
-/** The .deb builds' requirement, then their checksums and command-line tool. */
 function LinuxNote({
   releasesUrl,
 }: {
@@ -490,8 +439,6 @@ function LinuxNote({
       {releasesUrl !== null && (
         <>
           {' '}
-          {/* The latest release lists each file's checksum and the
-              command-line archive, for x64 and arm64. */}
           <NoteLink
             actionName="Open the latest release"
             external
@@ -505,7 +452,6 @@ function LinuxNote({
   );
 }
 
-/** The first slot of a two-card row: the row's title and one line. */
 function RowIntro({
   title,
   body,
@@ -525,15 +471,6 @@ function RowIntro({
   );
 }
 
-/**
- * "Scan QR code" (Daniil, 2026-12-02: "just the scan qr list item, so
- * hovering on it we will show qr code"): hovering or focusing the row shows
- * the store's code just above the cursor, and it follows the cursor (Daniil,
- * 2026-12-02: "show qr code just above my cursor"). Hidden on touch screens,
- * where the visitor is already on the device it would open; a narrow window
- * on a computer keeps it, and there the code stays inside the window's
- * edges instead of following the cursor out of them.
- */
 function QrRow({
   matrix,
   storeName,
@@ -543,8 +480,6 @@ function QrRow({
 }): JSX.Element {
   const rowRef = useRef<HTMLLIElement | null>(null);
   const followRef = useRef<HTMLDivElement | null>(null);
-  // The first move after entering places the code without the glide, so it
-  // doesn't fly in from the last spot.
   const place = (x: number, y: number, glide: boolean): void => {
     const follow = followRef.current;
     if (!follow) return;
@@ -559,8 +494,6 @@ function QrRow({
   ): void => {
     const rect = rowRef.current?.getBoundingClientRect();
     if (!rect) return;
-    // The code is centred on the cursor: keep its half width, and 8 more,
-    // inside the window on both sides.
     const pop = followRef.current?.firstElementChild;
     const reach = (pop instanceof HTMLElement ? pop.offsetWidth / 2 : 0) + 8;
     const x = Math.min(
@@ -574,7 +507,6 @@ function QrRow({
       <ControlButton
         aria-label={`Scan a QR code to open ${storeName}`}
         onFocus={(event) => {
-          // Keyboard focus: above the glyph at the row's right end.
           const row = rowRef.current?.getBoundingClientRect();
           const glyph = event.currentTarget
             .querySelector('svg')
@@ -597,8 +529,6 @@ function QrRow({
       <div className={styles.qrFollow} ref={followRef}>
         <div className={styles.qrPop} role="tooltip">
           <div className={styles.qrTile}>
-            {/* The shared styled code (dots, rounded finders, the mark in a
-                cleared centre); the server encodes the short link at Q. */}
             <div className={styles.qrImage}>
               <StyledQrCode
                 center={<UnstoppableSolidMark />}
@@ -619,11 +549,6 @@ const SLOT_LINES: readonly (readonly [number, number])[] = [
   [9, 13],
 ];
 
-/**
- * A row of cards on the page's three slots, 12 + 1 + 12 + 1 + 12 of the 38
- * columns. Below 1080 every slot takes the full width and the visitor's card
- * comes first.
- */
 function CardRow({
   id,
   labelledBy,
@@ -754,8 +679,6 @@ function MobileSection({
         {
           key: 'intro',
           content: (
-            // Phones only, no tablets (Daniil, 2026-12-02: "just for phones,
-            // on the go").
             <RowIntro
               body="Pair the app with your computer and keep agents moving on the go."
               id="download-mobile-title"
@@ -810,10 +733,6 @@ function MobileSection({
   );
 }
 
-/**
- * A command set to wrap only between words and after a path's slashes, never
- * inside a name ("unstoppable-code" stays whole).
- */
 function CommandText({ command }: { command: string }): JSX.Element {
   return (
     <>
@@ -832,12 +751,6 @@ function CommandText({ command }: { command: string }): JSX.Element {
   );
 }
 
-/**
- * A terminal command as a block (Daniil, 2026-12-02: "literally show input
- * like, with bg border and copy icon"): a "$" prompt, the command in mono and
- * a copy glyph. The whole block copies the command; the glyph morphs into a
- * check while it's copied, and a live region announces it.
- */
 function CommandField({
   command,
   label,
@@ -862,7 +775,6 @@ function CommandField({
         <code className={styles.commandText}>
           <CommandText command={command} />
         </code>
-        {/* Both glyphs stay mounted, stacked, and morph into each other. */}
         <span aria-hidden="true" className={styles.commandGlyph}>
           <span className={`${styles.glyph} ${styles.glyphCopy}`}>
             <CopyIcon size="md" />
@@ -877,7 +789,6 @@ function CommandField({
   );
 }
 
-/** A terminal install: what it's for and its guide, then the command. */
 function CommandCard({
   title,
   os,
@@ -903,9 +814,6 @@ function CommandCard({
           />
         </li>
       }
-      // Under the title, with the guide as a quiet link on a line of its own
-      // (Daniil, 2026-12-02: "view guide show as the link as a part of
-      // subtitle"), so both cards' code blocks line up.
       subtitle={
         <>
           <span className={styles.subtitleLine}>{meta}</span>
@@ -961,7 +869,6 @@ function TerminalSection({
         },
   ].filter((card) => card !== null);
   if (cards.length === 0) return null;
-  // A Linux visitor sees Ubuntu first.
   const ordered = visitorPlatform === 'linux' ? [...cards].reverse() : cards;
   return (
     <CardRow
@@ -985,21 +892,6 @@ function TerminalSection({
   );
 }
 
-/**
- * The `/download` page for brands with the marketing surface (Daniil,
- * 2026-12-02): the release badge and the title, then rows of cards
- * on the 38-column grid: the computers, the phones, and the terminal, each
- * section a divider apart.
- *
- * Desktop rows come from the server-resolved release (`initialDownloads`), so
- * working anchors are in the initial HTML; the client falls back to
- * `/api/download` only when the server had no result. Phone cards come from
- * the brand's store listings, their QR codes encoded on the server. The
- * visitor's own platform is resolved from the user agent on the server, so
- * the order is right on first paint: phones put the phone section first, the
- * visitor's card is marked "Your device" (and leads once the cards stack),
- * and a Linux visitor sees Ubuntu's command first.
- */
 export function UnstoppableDownloadPage({
   productName,
   storeCodes = [],
@@ -1010,19 +902,10 @@ export function UnstoppableDownloadPage({
   releasesUrl = null,
 }: {
   productName: string;
-  /** The brand's store listings and their server-encoded QR codes. */
   storeCodes?: readonly DownloadStoreCode[];
-  /** The Homebrew command and guide, or `null` when the guide is unpublished. */
   homebrewInstall?: TerminalInstall | null;
-  /** The Ubuntu one-command install and guide, or `null` when unpublished. */
   ubuntuInstall?: TerminalInstall | null;
-  /** The brand's public releases page, or `null` when it declares no repository. */
   releasesUrl?: string | null;
-  /**
-   * Server-resolved release. `null` means the server lookup failed: rows show
-   * as unavailable and the client retries once. Omitted means the caller did
-   * not resolve one, so the client fetches it.
-   */
   initialDownloads?: DesktopDownloadResponse | null;
   visitorPlatform?: VisitorPlatform;
 }): JSX.Element {
@@ -1035,13 +918,8 @@ export function UnstoppableDownloadPage({
     initialDownloads ?? null,
   );
 
-  // Status is not reset to `loading` here: after a server failure the rows
-  // keep their unavailable state while the retry runs and if it fails.
   const refresh = useCallback(async (): Promise<void> => {
     try {
-      // `credentials: 'omit'`: `/download` is anonymous release metadata,
-      // and keeping the session cookie off it preserves its public,
-      // cacheable shape.
       const response = await fetchBackendUrl('/download', {
         method: 'GET',
         headers: { Accept: 'application/json' },
@@ -1096,7 +974,6 @@ export function UnstoppableDownloadPage({
   const mobile = (
     <MobileSection storeCodes={storeCodes} visitorPlatform={visitorPlatform} />
   );
-  // The internal stream has no terminal installs.
   const terminal =
     info?.stream === 'internal' ? null : (
       <TerminalSection
@@ -1114,7 +991,6 @@ export function UnstoppableDownloadPage({
             <VersionEyebrow releasesUrl={releasesUrl} version={version} />
           </LandingCell>
           <LandingCell col={[1, 6]} row={2}>
-            {/* A no-break space keeps the product's name on one line. */}
             <h1
               className={landingTitleClass({
                 wide: 'display-m',
@@ -1137,8 +1013,6 @@ export function UnstoppableDownloadPage({
           )}
         </LandingGrid>
 
-        {/* Computers and phones in sections of their own, a divider between
-            them (Daniil, 2026-12-02). A phone visitor sees phones first. */}
         <div className={styles.downloads}>{mobileFirst ? mobile : desktop}</div>
         {(mobileFirst || storeCodes.length > 0) && (
           <div className={styles.section}>{mobileFirst ? desktop : mobile}</div>

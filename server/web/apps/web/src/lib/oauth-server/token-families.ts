@@ -95,7 +95,6 @@ function auditSubject(connection: LockedAgentConnection): AuditSubject {
   };
 }
 
-/** Revoke the family's live rows; returns how many were newly revoked. */
 async function revokeFamilyRows(
   tx: OAuthDb,
   connectionId: number,
@@ -295,15 +294,12 @@ export async function rotateRefreshToken(
 
     if (
       input.clientId !== connection.oauthClient.clientId ||
-      // A disabled client keeps nothing: its refresh tokens stop rotating.
       !connection.oauthClient.isEnabled ||
       input.issuer.brand !== connection.brand ||
       input.issuer.issuerUrl !== connection.issuerUrl
     ) {
       return storeError('invalid_grant');
     }
-    // RFC 8707: the right client asking for another resource is a target
-    // error, not a dead grant. Nothing is consumed.
     if (input.resource !== connection.resourceUrl) {
       return storeError('invalid_target');
     }
@@ -443,8 +439,6 @@ export async function rotateRefreshToken(
 }
 
 export async function revokeToken(input: RevokeTokenInput): Promise<void> {
-  // RFC 7009 requires an indistinguishable no-op for unknown or malformed
-  // values. The hint is deliberately not an authorization decision.
   const tokenKind = credentialKindOf(input.token);
   if (tokenKind !== 'access_token' && tokenKind !== 'refresh_token') return;
 
@@ -483,8 +477,6 @@ export async function revokeToken(input: RevokeTokenInput): Promise<void> {
       return;
     }
 
-    // A repeat revoke of an already-dead family is not a transition: no event
-    // and no retention extension, so stale tokens cannot keep tombstones alive.
     const revoked = await revokeFamilyRows(
       tx,
       connection.id,
@@ -561,9 +553,6 @@ export async function purgeExpiredCredentialRecords(
   }
   let deletedTokens = 0;
   for (const [connectionId, ids] of idsByConnection) {
-    // Same lock order as rotation, which extends tombstone retention under the
-    // connection lock: a spent refresh hash is never deleted while a rotation
-    // of its family is in flight, so a later replay is still detected.
     deletedTokens += await prisma.$transaction(async (tx) => {
       const connection = await lockAndLoadAgentConnection(tx, connectionId);
       if (!connection) return 0;
@@ -573,9 +562,6 @@ export async function purgeExpiredCredentialRecords(
           agentConnectionId: connectionId,
           id: { in: ids },
           retainedUntil: { lt: now },
-          // Never drop the live family's spent refresh hashes, whatever the
-          // clocks say: they are only reclaimed after the idle sweep or a
-          // revoke retires the family, so a replay is always detected.
           ...(activeFamilyId === null
             ? {}
             : {

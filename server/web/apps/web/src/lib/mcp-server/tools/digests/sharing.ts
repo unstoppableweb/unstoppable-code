@@ -56,8 +56,6 @@ const sharingInput = z.strictObject({
   action: shareLinkAction,
 });
 
-// Only the share state: a report body could exceed the result size limit and
-// turn a saved change into a reported failure.
 const sharedDigestFields = {
   externalId: canonicalUuid,
   sharingEnabled: z.boolean(),
@@ -67,8 +65,6 @@ const sharedDigestSchema = z.strictObject({
   ...sharedDigestFields,
   shareUrl: z.url(),
 });
-// Drops the report fields the digest service also returns; the headline
-// names the digest on the confirmation page.
 const sharedDigestSource = z.object({
   ...sharedDigestFields,
   sharePath: z.string(),
@@ -176,9 +172,6 @@ async function authorizeOrganizationAction(
   const profileAction = action.kind === 'set-profile-feature';
   const target = await resolveOrganizationTarget(context, organizationId, {
     access: 'write',
-    // Granting a personal digest on an organization profile is restricted to
-    // org owners. Revoking remains available to any current member so an
-    // existing grant can always be withdrawn.
     minRole: profileAction ? (action.featured ? 'OWNER' : null) : 'ADMIN',
   });
   return target.ok
@@ -336,9 +329,6 @@ async function reconcileSharing(
       context,
     );
     if (input.action.kind === 'rotate') {
-      // Rotation's intended effect is to invalidate the submitted bearer URL.
-      // A different current slug proves that outcome, including after the
-      // handler committed but lost its response. Never rotate again here.
       return digest.shareSlug === input.action.currentShareSlug
         ? null
         : toolSuccessResult(
@@ -359,7 +349,6 @@ async function reconcileSharing(
   }
 }
 
-/** Changes a digest's public link or its caller-owned personal profile grant. */
 export const digestsSharingSet = defineTool({
   name: 'digests_sharing_set',
   server: 'account',

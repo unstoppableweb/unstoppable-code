@@ -1,13 +1,6 @@
 import type { OrganizationRole } from './organization';
 import type { OrganizationSettingsSubtab } from './routes';
 
-/**
- * Typed error for the team service layer. Mirrors `InviteServiceError`:
- * routes catch it and map `status`/`message` onto an HTTP response.
- *
- * Defined here (not in `team-service.ts`) so the pure permission helpers below
- * can throw it without creating a circular import back into the service.
- */
 export class TeamServiceError extends Error {
   constructor(
     public readonly status: number,
@@ -19,10 +12,6 @@ export class TeamServiceError extends Error {
   }
 }
 
-/**
- * Privilege ordering: higher rank = more authority. Used for "can this actor
- * act on that target" comparisons throughout the service.
- */
 export function roleRank(role: OrganizationRole): number {
   switch (role) {
     case 'OWNER':
@@ -34,39 +23,26 @@ export function roleRank(role: OrganizationRole): number {
   }
 }
 
-/** Edit org name. OWNER + ADMIN. */
 export function canEditOrg(role: OrganizationRole): boolean {
   return roleRank(role) >= roleRank('ADMIN');
 }
 
-/** Create / rename / delete sub-teams and manage their membership. OWNER + ADMIN. */
 export function canManageSubTeams(role: OrganizationRole): boolean {
   return roleRank(role) >= roleRank('ADMIN');
 }
 
-/** Manage organization project definitions and access. OWNER + ADMIN. */
 export function canManageProjects(role: OrganizationRole): boolean {
   return roleRank(role) >= roleRank('ADMIN');
 }
 
-/**
- * Browse, download and export the transcripts members share with the
- * organization. OWNER only: admins never qualify.
- */
 export function canViewOrgTranscripts(role: OrganizationRole): boolean {
   return role === 'OWNER';
 }
 
-/** Invite members / add existing by email. OWNER + ADMIN. */
 export function canManageMembers(role: OrganizationRole): boolean {
   return roleRank(role) >= roleRank('ADMIN');
 }
 
-/**
- * View the team usage & cost dashboard. The threshold is org-configurable
- * (`OrganizationConfig.usageStatsMinRole`, default `ADMIN`); a viewer qualifies
- * when their rank meets or exceeds the configured minimum.
- */
 export function canViewUsageStats(
   viewerRole: OrganizationRole,
   minRole: OrganizationRole,
@@ -74,26 +50,18 @@ export function canViewUsageStats(
   return roleRank(viewerRole) >= roleRank(minRole);
 }
 
-/** Edit the org usage-stats configuration. OWNER + ADMIN (same as org edit). */
 export function canEditUsageStatsConfig(role: OrganizationRole): boolean {
   return canEditOrg(role);
 }
 
-/** Edit org-enforced member settings (e.g. required telemetry sync). OWNER + ADMIN. */
 export function canEditOrgEnforcedSettings(role: OrganizationRole): boolean {
   return canEditOrg(role);
 }
 
-/** Edit per-member organization-memory participation. OWNER + ADMIN. */
 export function canEditMemorySettings(role: OrganizationRole): boolean {
   return canEditOrg(role);
 }
 
-/**
- * Role transitions: Owners may assign any role; Admins may change non-owners
- * between Member and Admin. Identity and last-owner checks belong at the
- * authoritative mutation boundary, separately from this role matrix.
- */
 export function canAssignRole(
   actorRole: OrganizationRole,
   currentRole: OrganizationRole,
@@ -105,11 +73,6 @@ export function canAssignRole(
   );
 }
 
-/**
- * Remove a member. The actor must be able to manage members and outrank the
- * target. This yields: ADMIN can remove MEMBER only; OWNER can remove ADMIN and
- * MEMBER; nobody can remove an OWNER via this path (demote/transfer first).
- */
 export function canRemoveMember(
   actorRole: OrganizationRole,
   targetRole: OrganizationRole,
@@ -119,11 +82,6 @@ export function canRemoveMember(
   );
 }
 
-/**
- * Guard the invariant that an org always retains at least one OWNER. Throws
- * `TeamServiceError(409)` when the operation would remove, demote, or let leave
- * the final remaining owner.
- */
 export function assertNotLastOwner(params: {
   targetIsOwner: boolean;
   ownerCount: number;
@@ -136,47 +94,19 @@ export function assertNotLastOwner(params: {
   }
 }
 
-/** What decides which organization Settings pages a viewer gets. */
 export interface OrganizationSettingsSubtabAccess {
   readonly aiGatewayEnabled?: boolean;
   readonly viewerRole: OrganizationRole;
-  /** The organization lost its `teams` capability (CAN-2311). */
   readonly lapsed: boolean;
-  /** The billing flag is on for this viewer. */
   readonly billingEnabled: boolean;
-  /** The viewer meets the organization's statistics role threshold. */
   readonly canViewUsageStats: boolean;
-  /**
-   * The viewer manages members' outside agents here (the host supplies the
-   * card, the viewer is an OWNER, the organization is not Personal).
-   */
   readonly externalAgentsPolicy: boolean;
-  /** The viewer's Personal organization, whose only page is AI gateway. */
   readonly personal: boolean;
 }
 
-/**
- * The organization Settings pages (General, Policies, Project defaults,
- * Integrations, Usage, AI gateway, Billing) the viewer can open, in rail order. Each page shows only when at
- * least one of its sections renders for this viewer, so neither the settings
- * rail nor the page offers an empty page. The page and the rail share this
- * one rule; the server stays the enforcement boundary.
- *
- * - Billing is reachable while lapsed: it is the one page that undoes a lapse.
- * - Integrations (the GitHub App and the organization's shared connections,
- *   merged with Connectors in CAN-8437) shows to owners and admins only: they
- *   manage what the organization holds; members use it through projects. It
- *   stays while lapsed, as Connectors did, so nothing is stranded.
- * - Policies stays while lapsed only for the outside-agents card.
- * - Personal gets only AI gateway, its owner's account gateway.
- * - Project defaults shows to every member: owners and admins change them,
- *   members read them (CAN-6237). It stays while lapsed, since the defaults
- *   keep loading and an admin must still be able to turn one off.
- */
 export function visibleOrganizationSettingsSubtabs(
   access: OrganizationSettingsSubtabAccess,
 ): OrganizationSettingsSubtab[] {
-  // Personal's other pages run team operations that refuse it.
   if (access.personal)
     return canAccessAiGatewaySettings(access) ? ['ai-gateway'] : [];
   const canEdit = canEditOrg(access.viewerRole);
@@ -200,7 +130,6 @@ export function visibleOrganizationSettingsSubtabs(
   return visible;
 }
 
-/** Owners and admins manage the AI gateway page while setup is on. */
 export function canAccessAiGatewaySettings(
   access: Pick<
     OrganizationSettingsSubtabAccess,

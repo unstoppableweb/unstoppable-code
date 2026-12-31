@@ -5,11 +5,6 @@ import {
 } from '@canopy/protocol/chat-detail';
 import { prisma } from '@/lib/prisma';
 
-/**
- * Account → Appearance, shared by the session route
- * (`/api/account/appearance`) and the chat page, which reads the level on the
- * server when it loads.
- */
 export async function getAccountAppearance(user: {
   id: number;
 }): Promise<AccountAppearance> {
@@ -17,7 +12,6 @@ export async function getAccountAppearance(user: {
     where: { id: user.id },
     select: { chatDetail: true },
   });
-  // Null (never chosen) or an unknown stored value reads as the default.
   return { chatDetail: normalizeChatDetail(row?.chatDetail) };
 }
 

@@ -9,7 +9,6 @@ import {
 } from '@/components/landing/landing-layout';
 import styles from './not-found-page.module.css';
 
-/** A digit, three blocks wide and five tall: `1` is a lit block. */
 const DIGIT_ROWS = {
   four: ['101', '101', '111', '001', '001'],
   zero: ['111', '101', '101', '101', '111'],
@@ -17,7 +16,6 @@ const DIGIT_ROWS = {
 
 const DIGITS = [DIGIT_ROWS.four, DIGIT_ROWS.zero, DIGIT_ROWS.four];
 
-/** How far up its lane a column starts, in blocks, by the column. */
 const START_CLASSES = [styles.from2, styles.from3, styles.from4];
 
 interface Block {
@@ -25,10 +23,6 @@ interface Block {
   readonly row: number;
 }
 
-/**
- * The lit blocks of 404: the digits with a block between them, in a field
- * one block larger on every side (thirteen by seven).
- */
 const BLOCKS: readonly Block[] = DIGITS.flatMap((rows, digit) =>
   rows.flatMap((line, row) =>
     Array.from(line).flatMap((cell, column) =>
@@ -37,11 +31,6 @@ const BLOCKS: readonly Block[] = DIGITS.flatMap((rows, digit) =>
   ),
 );
 
-/**
- * The public site's page for an address that has nothing at it (Daniil,
- * 2026-12-03: "for the website we need fancy 404 page", the "Blocks"
- * concept). The picture is decoration; the title carries the meaning.
- */
 export function NotFoundPage(): JSX.Element {
   return (
     <LandingPage className={styles.page}>

@@ -30,7 +30,6 @@ import type { CloudModelCatalogResponse } from '@/lib/cloud/model-catalog';
 export const STORAGE_UNAVAILABLE_MESSAGE =
   "Browser storage is blocked, so your message can't be saved while you log in. Allow site data for this page, or log in first.";
 
-/** What a send carries beyond the composer, such as a Try it launch (CAN-4359). */
 export type GuestComposerSendExtras = Pick<
   GuestDraftSnapshot,
   'pluginSelections' | 'destination' | 'tryItLaunch'
@@ -38,27 +37,9 @@ export type GuestComposerSendExtras = Pick<
 
 export interface GuestComposerHandoffOptions {
   readonly availableModels: CloudModelCatalogResponse;
-  /**
-   * Index of the heading the host is currently showing, when that heading came
-   * from `NEW_TASK_HEADINGS`. Omitted by hosts whose heading is their own copy
-   * (the /work marketing hero), which have nothing to preserve across the hop.
-   */
   readonly newTaskHeadingIndex?: number;
-  /**
-   * Ids of the suggested-prompt rows the host was handed, for the same reason
-   * as `newTaskHeadingIndex`: the far side re-picks them otherwise, and on a
-   * phone a different set can move the composer. Omitted (or empty) by hosts
-   * that show no rows.
-   */
   readonly suggestedPromptIds?: readonly string[];
-  /**
-   * Whether the viewer already has a session. A signed-out send saves the
-   * prompt and goes to sign up first, with `/chat` as the callback; a
-   * signed-in send goes straight to `/chat` (CAN-4769). Neither creates an
-   * anonymous account.
-   */
   readonly signedIn: boolean;
-  /** Which surface hosts the composer, for the paid-send funnel. */
   readonly source: PaidSendSource;
 }
 
@@ -72,11 +53,9 @@ export interface GuestComposerHandoff {
   readonly selectedModel: string | undefined;
   readonly setSelectedModel: (value: string | undefined) => void;
   readonly catalog: ModelCatalog;
-  /** The catalog's model-library access, validated off the server response. */
   readonly modelLibraryAccess: ModelLibraryAccess | undefined;
   readonly sending: boolean;
   readonly error: string | null;
-  /** Resolves `true` once the draft is stashed and the next page is opening. */
   readonly handleSend: (input?: {
     intent?: 'stage-draft';
     text: string;
@@ -87,16 +66,6 @@ export interface GuestComposerHandoff {
   readonly handleSignIn: () => void;
 }
 
-/**
- * The stash -> navigate machine behind the pre-session composer, lifted out of
- * `GuestChatEntry` so any surface can host it (REG-2784).
- *
- * Web chat is paid-only (CAN-4769): a send never mints an anonymous guest. The
- * draft is saved with `awaitFunding`, which keeps it for a day, and a
- * signed-out viewer signs up (or signs in) first. The New Task view on `/chat` takes the
- * draft, checks the balance, opens checkout when it is empty, and sends once
- * the account is funded.
- */
 export function useGuestComposerHandoff({
   availableModels,
   newTaskHeadingIndex,
@@ -120,7 +89,6 @@ export function useGuestComposerHandoff({
     [availableModels],
   );
 
-  /** Everything the composer currently holds, in the shape the store takes. */
   const draftSnapshot = useCallback(
     (text: string, fileReferences: readonly SerializedFileReference[]) => ({
       target: { kind: 'new-task' } as const,
@@ -157,17 +125,10 @@ export function useGuestComposerHandoff({
       const draftPersisted = writeGuestDraft(CHAT_SHELL_SESSION_ID, {
         ...draftSnapshot(text, fileReferences),
         ...extras,
-        // The viewer already pressed send. The far side must SEND this, not
-        // re-present it in an empty composer for them to press send again.
         autoSend: input?.intent !== 'stage-draft',
-        // Sign-in, sign-up approval and checkout can all sit between here and
-        // the send. The take leaves a funding-wait send in place until it is
-        // claimed; like every draft, it keeps for a day.
         awaitFunding: true,
       });
       if (!draftPersisted) {
-        // Signed out, the stash is the only copy that survives sign-in, so
-        // leave the text where it is rather than navigating away from it.
         setSending(false);
         setError(STORAGE_UNAVAILABLE_MESSAGE);
         recordPaidSendAction({
@@ -180,17 +141,6 @@ export function useGuestComposerHandoff({
         name: 'paid_send:prompt_save',
         payload: { source, is_signed_in: signedIn },
       });
-      // `hs=1` is the send marker, carried by EVERY host: it is what keeps the
-      // arriving composer visibly in progress instead of painting one idle
-      // frame before its own mount effect raises the status.
-      //
-      // The heading index rides along only when the host was showing one of the
-      // rolled `NEW_TASK_HEADINGS` — the server re-rolls on every render, so
-      // without it the largest text on the screen would change at the exact
-      // moment this surface is supposed to be continuous. A host with its own
-      // marketing heading has nothing to preserve and omits it. The suggested
-      // rows ride along on the same terms: re-picked, a set that wraps
-      // differently would move the phone composer at the same moment.
       const params = new URLSearchParams({ [SEND_HANDOFF_PARAM]: '1' });
       if (newTaskHeadingIndex !== undefined) {
         params.set(HEADING_HANDOFF_PARAM, String(newTaskHeadingIndex));
@@ -205,10 +155,6 @@ export function useGuestComposerHandoff({
       if (signedIn) {
         navigateToHref(handoffHref);
       } else {
-        // Web chat runs on AI Credits, and a signed-out sender most likely has
-        // no account yet, so the page opens on sign up with the credits line.
-        // Same-origin by construction; the builder drops the callback if the
-        // handoff URL ever changes shape.
         recordPaidSendAction({
           name: 'paid_send:auth_handoff',
           payload: { mode: 'signup' },
@@ -231,9 +177,6 @@ export function useGuestComposerHandoff({
   const handleSignIn = useCallback((): void => {
     const text = composerText.trim();
     if (text.length === 0) return;
-    // `autoSend: false`: the guest reached for Sign in, not for Send, so the
-    // message comes back into the composer on the far side rather than firing
-    // itself.
     writeGuestDraft(CHAT_SHELL_SESSION_ID, {
       ...draftSnapshot(text, composerFileReferences),
       autoSend: false,

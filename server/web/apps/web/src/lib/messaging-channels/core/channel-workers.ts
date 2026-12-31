@@ -1,15 +1,3 @@
-// ---------------------------------------------------------------------------
-// The channel core's workers for a channel on the channel-neutral tables
-// (CAN-9003): one adapter plus the store ports give its webhook endpoint,
-// its dispatch worker and its reply worker. Telegram, the personal webhook
-// and Discord compose this; Slack keeps its own stores over the same tables
-// and binds the same engines through `adapters/slack/*-binding.ts`.
-//
-// The stores, the Orchestrator session, the publishers and the resolver
-// arrive injected, so the core holds the policy and nothing here imports a
-// database, a queue or an app SDK.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { errorLogFields } from './log-fields';
 import type { PublishResult } from '@canopy/pubsub';
@@ -69,9 +57,7 @@ import {
 } from './reply';
 import { findTaskHandoff } from './turn-reading';
 
-/** What a channel-table row carries for its bindings. */
 export interface ChannelTableRow extends ChannelEventKey {
-  /** Arrival order on the table, for follow-ups. */
   readonly id: bigint;
   readonly eventTime: Date;
   readonly conversationId: string;
@@ -80,7 +66,6 @@ export interface ChannelTableRow extends ChannelEventKey {
   readonly senderId: string;
 }
 
-/** The stores a channel on the channel-neutral tables runs on. */
 export interface ChannelTableStores<R extends ChannelTableRow> {
   readonly events: ChannelEventIngressStore<
     ChannelEventKey,
@@ -95,11 +80,8 @@ export interface ChannelTableStores<R extends ChannelTableRow> {
 
 export interface ChannelWorkerDeps<C, R extends ChannelTableRow> {
   readonly stores: ChannelTableStores<R>;
-  /** Resolves a sender to their linked computer (`resolveLinkTarget`). */
   resolve(row: R): Promise<ChannelLinkTarget>;
-  /** The realm's credential; null when the channel is off for it. */
   credential(realm: string): Promise<C | null>;
-  /** Whether the channel takes messages for this realm right now. */
   isIngressEnabled(realm: string): Promise<boolean>;
   openSession(input: ChannelSessionTarget): Promise<ChannelSessionOpenResult>;
   publishDispatch(job: ChannelDispatchJobBody): Promise<PublishResult>;
@@ -117,10 +99,6 @@ export interface ChannelWorkers {
     headers: Headers,
     rawBody: string,
   ): Promise<ChannelWebhookResponse>;
-  /**
-   * Records a message a trusted in-process worker received and verified
-   * (a gateway connection), for a channel with no webhook to verify.
-   */
   receiveTrustedEvent(
     message: InboundMessage,
   ): Promise<ChannelRecordOutcome | 'disabled' | 'wrong_channel' | 'error'>;
@@ -134,11 +112,6 @@ export interface ChannelWorkers {
   ): Promise<'ack' | 'nack'>;
 }
 
-/**
- * The kind a stored `event_type` dispatches as; the tables store kinds. An
- * ambient message (CAN-9801) is unsupported here: these stores can't hold
- * one to its claim, stop and limits, so it is acked unsent.
- */
 function storedKindOf(eventType: string): ChannelMessageKind | null {
   switch (eventType) {
     case 'mention':
@@ -150,7 +123,6 @@ function storedKindOf(eventType: string): ChannelMessageKind | null {
   }
 }
 
-/** The notice a refusal earns: the channel-neutral resolver's reasons. */
 export function channelNoticeForRefusal(
   target: Extract<ChannelLinkTarget, { ok: false }>,
 ): ChannelSetupNotice | null {
@@ -170,7 +142,6 @@ export function channelNoticeForRefusal(
     case 'not_enabled':
     case 'client_disabled':
       return { kind: 'not_available' };
-    // An inactive account isn't told why.
     case 'account_inactive':
       return null;
   }
@@ -256,11 +227,8 @@ function replyBinding<C, R extends ChannelTableRow>(
     clearErrorField: 'platformError',
     logIds: keyLog,
     store: deps.stores.replies,
-    // The channel tables don't track work yet: an acknowledgment that armed
-    // a watcher waits for one result instead.
     trackingEnabled: false,
     resolve: (row: ChannelReplyRow<R>) => deps.resolve(row.native),
-    // The gate reads off: retry, never read the computer.
     isGateRefusal: (reason) => reason === 'not_enabled',
     openSession: (input) => deps.openSession(input),
     credential: (row) => deps.credential(row.native.realm),
@@ -300,7 +268,6 @@ function replyBinding<C, R extends ChannelTableRow>(
   };
 }
 
-/** The webhook endpoint and the two workers for one adapter. */
 export function createChannelWorkers<C, R extends ChannelTableRow>(
   adapter: ChannelAdapter<C>,
   deps: ChannelWorkerDeps<C, R>,
@@ -314,13 +281,10 @@ export function createChannelWorkers<C, R extends ChannelTableRow>(
     now: () => deps.now(),
     onStampFailed: (key) =>
       deps.logger.warn(`${adapter.id}_ingress.stamp_failed`, keyLog(key)),
-    // The error's name and code, as Slack logs them, never its message: a
-    // message could carry what the person wrote.
     onIngressFailed: (key, error) => {
       const fields = errorLogFields(error);
       deps.logger.error(`${adapter.id}_ingress.failed`, {
         ...keyLog(key),
-        // A throw that isn't an Error and has no code still says something.
         ...(Object.keys(fields).length === 0
           ? { errorName: 'unknown' }
           : fields),

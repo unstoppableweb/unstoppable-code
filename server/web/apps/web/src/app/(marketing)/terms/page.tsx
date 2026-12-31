@@ -26,16 +26,7 @@ export async function generateMetadata(): Promise<Metadata> {
   });
 }
 
-/**
- * Public Terms of Service page. Shares the landing chrome (SiteHeader /
- * SiteFooter) and renders the Terms of Service content.
- */
 export default async function TermsPage(): Promise<JSX.Element> {
-  // This page is public but is NOT only reached by anonymous visitors, and the
-  // marketing chrome it renders is viewer-dependent (the primary CTA, the
-  // sign-in destination). Resolving those through the shared helper keeps ONE
-  // resolver for the public chrome: a PENDING viewer is not offered a trial here while `app/page.tsx` tells them
-  // "Request status" in the same session.
   const [brand, { autoActivateSignups, pendingSession }] = await Promise.all([
     getBrandForCurrentRequest(),
     resolveMarketingChromeFlags(),
@@ -67,13 +58,6 @@ export default async function TermsPage(): Promise<JSX.Element> {
   }
   return (
     <Surface variant="page">
-      {/*
-        `pendingSession` is threaded here too, not just into the marketing
-        shell above. `SiteHeader` defaults it to `false`, so omitting it gave a
-        PENDING viewer on a non-marketing brand "Sign in" -> `/login` while
-        `/` gave the same viewer "Request status" -> `/pending` in the same
-        session.
-      */}
       <SiteHeader brand={brand} pendingSession={pendingSession} />
       <main className="flex-1">
         {structuredData}

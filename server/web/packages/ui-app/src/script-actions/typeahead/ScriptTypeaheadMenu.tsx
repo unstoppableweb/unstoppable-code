@@ -18,7 +18,6 @@ import { TaskIcon, TerminalIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { reviewScriptsLabel } from './script-suggestions';
 import type { ScriptTypeaheadController } from './use-script-typeahead';
 
-/** Heading of the review row's group. */
 export const SCRIPT_REVIEW_GROUP = 'Not yet approved';
 
 const REVIEW_ROW_ID = 'script-actions:review';
@@ -26,31 +25,13 @@ const ROW_SELECTOR = '[data-action-row]:not(:disabled)';
 
 export interface ScriptTypeaheadMenuProps {
   readonly typeahead: ScriptTypeaheadController;
-  /**
-   * A non-interactive element spanning the composer box; the menu sits above
-   * it at its width. It must not contain the editor (Menu opens on
-   * ArrowDown/ArrowUp pressed inside its anchor).
-   */
   readonly anchorRef: RefObject<HTMLElement | null>;
-  /** The editor surface: presses there do not dismiss the menu. */
   readonly boundaryRef?: RefObject<HTMLElement | null>;
-  /**
-   * The composer box. Presses on its other controls (Run, attach, pickers)
-   * dismiss the menu and still activate the control, so the first click on
-   * Run sends the draft.
-   */
   readonly composerRef?: RefObject<HTMLElement | null>;
-  /** Where focus returns on Escape; defaults to the anchor. */
   readonly returnFocusRef?: RefObject<HTMLElement | null>;
   readonly dataTestIdPrefix?: string;
 }
 
-/**
- * The `!` typeahead's rows above the composer: runnable scripts grouped by
- * repository/package and Personal aliases, plus a separate review row while
- * detected definitions wait for approval. The editor keeps focus; the
- * typeahead controller owns the keyboard.
- */
 export function ScriptTypeaheadMenu({
   typeahead,
   anchorRef,
@@ -86,8 +67,6 @@ export function ScriptTypeaheadMenu({
     return next;
   }, [dataTestIdPrefix, openReview, reviewCount, select, suggestions]);
 
-  // The list keys its highlight by DOM id; the controller by row index. Rows
-  // render in the controller's (group-contiguous) order.
   const [activeDomId, setActiveDomId] = useState<string | null>(null);
   const { activeIndex, open } = typeahead;
   useLayoutEffect(() => {

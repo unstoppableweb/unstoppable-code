@@ -13,14 +13,11 @@ const NOT_STOPPABLE = "This subagent can't be interrupted.";
 export interface RemoteControlSubagentNativeInterruptInput {
   readonly projectId: string;
   readonly worktreeId: string;
-  /** The cloud root chat; absent for a Portal root, which has no Interrupt. */
   readonly rootChatId: string | undefined;
   readonly node: Pick<SubagentNode, 'kind'> | undefined;
-  /** The node's agent card part, which carries its Core task. */
   readonly nativePart: RemoteControlChatPart | undefined;
 }
 
-/** The live, stoppable Core task behind an agent card part, if any. */
 export function agentPartStopTaskId(
   part: RemoteControlChatPart | undefined,
 ): string | null {
@@ -35,11 +32,6 @@ export function agentPartStopTaskId(
   return agentPartTaskStoppable(fields) ? fields.taskId : null;
 }
 
-/**
- * Interrupt for a cloud Claude subagent (CAN-5205): a stop of its Core task,
- * through the same pending-stop state its transcript card shows. Codex
- * children have none, as on desktop (D2).
- */
 export function useRemoteControlSubagentNativeInterrupt({
   projectId,
   worktreeId,

@@ -1,21 +1,3 @@
-// ---------------------------------------------------------------------------
-// Web core shared connections (CAN-6243, CAN-6247).
-//
-// `core.integration.sharedConnection.session.issue` signs the claim a desktop
-// chat in an organization project sends with every call to the project's
-// shared connections, after the shared connections service checks that the
-// person was added to the project, has it set up, and that the chat belongs
-// there. Only a desktop's own key may ask: the claim is bound to that key,
-// and the proxy refuses it from any other. The desktop core does not serve
-// this operation; desktop main calls it here.
-//
-// `core.integration.sharedConnection.{list,connect,reconnect,disconnect,
-// remove}` (CAN-6245) let organization owners and admins manage the
-// connections the organization holds, over the organization connections
-// service, which checks the role on every call; `.projects.update` sets
-// where one is used, in one transaction.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   CORE_INTEGRATION_ORGANIZATION_CONNECTION_INSTRUCTION_DEFINITIONS,
@@ -35,7 +17,6 @@ import type {
   SharedConnectionStore,
 } from '@/lib/shared-connections/service';
 
-/** Loaded on first call, as the catalog operations load theirs. */
 async function loadSharedConnections() {
   const [service, store] = await Promise.all([
     import('@/lib/shared-connections/service'),
@@ -46,7 +27,6 @@ async function loadSharedConnections() {
 
 let storeOverride: SharedConnectionStore | null = null;
 
-/** Tests run the handler over another store. */
 export function setSharedConnectionStoreForTests(
   store: SharedConnectionStore | null,
 ): void {
@@ -78,7 +58,6 @@ function refusalOf(error: SharedConnectionSessionError) {
 
 const SESSION_ISSUE = 'core.integration.sharedConnection.session.issue';
 
-/** The desktop key the session was opened with, or null for any other. */
 function desktopKeyOf(session: WebCoreSession): number | null {
   return session.auth.kind === 'desktop-key' ? session.auth.userApiKeyId : null;
 }
@@ -120,7 +99,6 @@ export const WEB_CORE_SHARED_CONNECTION_HANDLERS: Readonly<
   ),
 };
 
-/** The organization connections service, loaded on first call. */
 async function loadOrganizationConnections() {
   const [service, connections, brand, idempotency] = await Promise.all([
     import('@/lib/shared-connections/organization-connections'),
@@ -141,7 +119,6 @@ const ORGANIZATION_CODE = {
   changed: 'core.integration.sharedConnection.changed',
 } as const;
 
-/** Runs `call`, its refusals as typed web core errors. */
 async function managing<T>(
   call: (loaded: OrganizationConnections) => Promise<T>,
 ): Promise<T> {
@@ -158,8 +135,6 @@ async function managing<T>(
         { code: ORGANIZATION_CODE[error.code] },
       );
     }
-    // The hosted connections service's own refusals (a server it cannot
-    // reach, a sign-in it cannot start) keep their code as the message.
     if (error instanceof loaded.McpConnectionError)
       throw refuse(
         error.status === 404 ? 'not_found' : 'failed_precondition',
@@ -169,7 +144,6 @@ async function managing<T>(
   }
 }
 
-/** A keyed write: replays answer the first outcome. */
 function keyed<Result extends ZodType>(
   session: WebCoreSession,
   name: string,
@@ -339,11 +313,8 @@ export const WEB_CORE_ORGANIZATION_CONNECTION_HANDLERS: Readonly<
   [PROJECTS]: defineWebCoreOperation(
     PROJECTS,
     MANAGE[PROJECTS],
-    // The update and its replayable outcome commit together, so a retry
-    // under the same key never reruns a committed update.
     ({ session, params }) =>
       managing(async (loaded) => {
-        // A replay answers only a caller who is still an owner or admin.
         await loaded.assertOrganizationAdmin(
           session.user.id,
           params.organizationId,
@@ -367,8 +338,6 @@ export const WEB_CORE_ORGANIZATION_CONNECTION_HANDLERS: Readonly<
             ),
           }),
         );
-        // Again after a replay that waited on an in-flight original: a
-        // caller demoted meanwhile gets nothing back.
         await loaded.assertOrganizationAdmin(
           session.user.id,
           params.organizationId,

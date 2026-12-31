@@ -72,16 +72,9 @@ import type {
 
 const logger = loggerFor('agent-actions/cloud-backend');
 
-/** Bounds every listing; a workspace past it lists its oldest items. */
 const MAX_LISTED = 500;
 const LAST_RESPONSE_WINDOW = 20;
 
-/**
- * The calling chat as the sender of a turn it sends, from the trusted host:
- * its project, task and chat ids and the labels they have now. A retry of an
- * accepted turn re-posts the labels Core accepted (`replayedCoreSender`), so
- * a chat renamed in between still replays it.
- */
 function callingChatSender(host: WebAgentActionHost): CloudChatTurnSender {
   return {
     kind: 'cloud_chat',
@@ -106,7 +99,6 @@ function actorOf(host: WebAgentActionHost): CloudChatActor {
   };
 }
 
-/** Socket failures after which a request may or may not have reached Core. */
 const UNAVAILABLE_TRANSPORT_CODES: ReadonlySet<string> = new Set([
   'ECONNREFUSED',
   'ECONNRESET',
@@ -132,13 +124,6 @@ function transportCode(error: unknown): string | null {
   return typeof cause.code === 'string' ? cause.code : null;
 }
 
-/**
- * A failure that says nothing about whether the write happened: Core or the
- * service in front of it timed out or was briefly unavailable, or the cloud
- * service asked to be tried again shortly. The family treats these as an
- * unknown outcome (`isUnknownWriteOutcome`), so a retry of the same call
- * converges on what the first attempt may have done.
- */
 function transientPortError(error: unknown): AgentPortError | null {
   if (error instanceof CoreApiError) {
     if (error.status === 504 || error.status === 408) {
@@ -186,7 +171,6 @@ function transientPortError(error: unknown): AgentPortError | null {
   return null;
 }
 
-/** The cloud service refusals an agent can act on, as port errors. */
 export function toAgentPortError(error: unknown): unknown {
   const transient = transientPortError(error);
   if (transient !== null) return transient;
@@ -232,17 +216,6 @@ async function translated<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
-/**
- * A chat create or fork, translated like any write, except that a failure
- * after Core may have minted the session is an unknown outcome. Once the
- * service reports the chat exists (`onEffect`), the port treats any failure
- * that way; before that, Core may still have minted it when the saga
- * leaves the row pointing at the session for the reconciler to adopt
- * (`CloudProvisioningError`), or Core failed a create it was sent without
- * definitively refusing it. Such a write may have happened, so it keeps its
- * reservation, and a retry of the same call resumes the same row: its id
- * (or fork claim id) is the saga's claim and Core's idempotency key.
- */
 async function translatedProvisioning<T>(work: () => Promise<T>): Promise<T> {
   try {
     return await work();
@@ -294,10 +267,6 @@ const CHAT_SELECT = {
   },
 } satisfies Prisma.CloudChatSelect;
 
-/**
- * Chats the owner may see: settled, not deleted, in a live workspace; with a
- * workspace id, only that workspace's.
- */
 function visibleChatWhere(
   userId: number,
   workspaceExternalId?: string,
@@ -359,10 +328,6 @@ async function listModels(host: WebAgentActionHost): Promise<AgentModelList> {
   return projectCloudModelList(catalog);
 }
 
-/**
- * The newest assistant reply of a backward (newest-first) page. When every
- * message carries a sequence the highest one wins, whatever the page order.
- */
 function newestAssistantText(
   newestFirst: readonly { role: string; text: string; sequence?: number }[],
 ): string | undefined {
@@ -396,7 +361,6 @@ function toAgentTask(row: {
   };
 }
 
-/** Rows after a keyset position in the (created_at, id) order. */
 function afterCursor(after: {
   createdAt: Date;
   id: number;
@@ -409,7 +373,6 @@ function afterCursor(after: {
   };
 }
 
-/** The opaque position after a row: its creation time and row id. */
 function encodeTaskCursor(row: { createdAt: Date; id: number }): string {
   return Buffer.from(
     `${String(row.createdAt.getTime())}:${String(row.id)}`,
@@ -428,16 +391,11 @@ function decodeTaskCursor(cursor: string): { createdAt: Date; id: number } {
   return { createdAt: new Date(time), id };
 }
 
-/** The instant title a prompted chat gets, for a chat created without one. */
 function titleOf(prompt: string): { title?: string } {
   const title = deriveChatTitle(prompt);
   return title === null ? {} : { title };
 }
 
-/**
- * A chat its owner can see in one workspace, with its task, from metadata
- * only (no Core call), or null.
- */
 export async function findOwnedChatTask(
   userId: number,
   workspaceExternalId: string,
@@ -459,10 +417,6 @@ export async function findOwnedChatTask(
       };
 }
 
-/**
- * A task's chats its owner can see in one workspace, oldest first, archived
- * ones included; `cursor` is the previous page's `nextCursor`.
- */
 export async function listTaskChats(
   userId: number,
   workspaceExternalId: string,
@@ -499,11 +453,6 @@ export async function listTaskChats(
   };
 }
 
-/**
- * The observed state of each of the owner's live chats named, by chat id:
- * `running` while its Core session is live, else `idle` or `archived`.
- * Chats the owner cannot see are left out.
- */
 export async function observeCloudChatStates(
   userId: number,
   chatIds: readonly string[],
@@ -516,17 +465,14 @@ export async function observeCloudChatStates(
   });
   return new Map(
     await Promise.all(
-      rows.map(
-        async (row): Promise<[string, AgentChatState]> => [
-          row.externalId,
-          await chatState(row),
-        ],
-      ),
+      rows.map(async (row): Promise<[string, AgentChatState]> => [
+        row.externalId,
+        await chatState(row),
+      ]),
     ),
   );
 }
 
-/** The cloud backend of the agent surface, as the calling chat's owner. */
 export const cloudAgentBackend: WebAgentBackend = {
   workspace: (host) =>
     Promise.resolve({
@@ -598,7 +544,6 @@ export const cloudAgentBackend: WebAgentBackend = {
     translatedProvisioning(async () => {
       const thinkingLevel = input.model?.thinkingLevel;
       if (thinkingLevel !== undefined && !isCoreThinkingLevel(thinkingLevel)) {
-        // models.list never advertises it; refuse rather than drop it.
         throw new AgentPortError(
           'validation_failed',
           `Thinking level ${thinkingLevel} is not available for cloud chats.`,
@@ -609,7 +554,6 @@ export const cloudAgentBackend: WebAgentBackend = {
         {
           workspaceId: input.workspaceId ?? host.scope.workspaceId,
           externalId: input.externalId,
-          // No prompt: the port submits it once the chat is set up.
           ...(input.title === undefined
             ? titleOf(input.openingPrompt)
             : { title: input.title }),
@@ -664,7 +608,6 @@ export const cloudAgentBackend: WebAgentBackend = {
             ...(input.fromCallingChat === true
               ? { agentSender: callingChatSender(host) }
               : {}),
-            // A retry after an unknown outcome recovers the accepted turn.
             ...(input.retryUncertain === true ? { retryUncertain: true } : {}),
           },
           { after: host.after, onEffect: tookEffect },
@@ -709,8 +652,6 @@ export const cloudAgentBackend: WebAgentBackend = {
           onEffect: tookEffect,
         },
       ).catch((error: unknown) => {
-        // An older-format chat is never forked (CAN-6924): a final refusal,
-        // not a write whose outcome is unknown.
         if (
           error instanceof CoreApiError &&
           error.code === 'AGENT_CONVERSATION_PROTOCOL_MISMATCH'
@@ -739,8 +680,6 @@ export const cloudAgentBackend: WebAgentBackend = {
             ),
         });
       } catch (error) {
-        // Some queued turns may be cancelled already: an unknown outcome
-        // that a retry of the same call finishes.
         if (error instanceof ChatQueueKeptMovingError)
           throw new AgentPortError(
             'surface_unavailable',
@@ -766,8 +705,6 @@ export const cloudAgentBackend: WebAgentBackend = {
         return { archived: await archiveChatTab(host.user.id, row) };
       const archivedWith = await chatsArchivedWith(host, row);
       try {
-        // Claimed, so no send dispatches to them between Core's answer and
-        // the archive (CAN-6332).
         return await withChatArchiveClaim(
           [row, ...archivedWith].map((each) => each.externalId),
           async (confirm) => {
@@ -788,8 +725,6 @@ export const cloudAgentBackend: WebAgentBackend = {
                 true,
               )
             : runningError(row, error.sendingChatId);
-        // A worktree's live task is archived with its worktree, which saves
-        // its changes first; that stays the user's call.
         if (error instanceof CloudWorktreeError)
           throw new AgentPortError(
             'invalid_target',
@@ -801,7 +736,6 @@ export const cloudAgentBackend: WebAgentBackend = {
     }),
 };
 
-/** A task root's live tabs, which archiving the root archives too. */
 function chatsArchivedWith(
   host: WebAgentActionHost,
   row: ChatRow,
@@ -818,12 +752,6 @@ function chatsArchivedWith(
     : Promise.resolve([]);
 }
 
-/**
- * Refuses an archive that would hide work still running: the chat itself,
- * or, for a task's root, any live tab the archive takes with it. Core's own
- * session status decides; a status it cannot report refuses too, since an
- * archived chat's work would go on out of sight.
- */
 async function assertNothingRunsIn(
   row: ChatRow,
   archivedWith: readonly ChatRow[],
@@ -843,7 +771,6 @@ function runningError(row: ChatRow, runningChatId: string): AgentPortError {
   );
 }
 
-/** Whether Core reports the chat's session live; throws when it cannot say. */
 async function runsWork(row: ChatRow): Promise<boolean> {
   try {
     return isLiveCoreSession(
@@ -869,7 +796,6 @@ function notFoundChat(chatId: string): AgentPortError {
   return new AgentPortError('not_found', `Chat ${chatId} was not found.`);
 }
 
-/** The owner's chat in the calling chat's workspace, for a control write. */
 async function workspaceChat(
   host: WebAgentActionHost,
   chatId: string,

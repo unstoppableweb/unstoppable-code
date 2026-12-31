@@ -32,29 +32,6 @@ import type {
   SharedItemUnsubscribeScope,
 } from './unsubscribe-token';
 
-/*
- * Which id `remoteId` carries, per kind and source. It is the id the desktop
- * stores for the install, which is also the id the item's web detail page and
- * public snapshot route take.
- *
- * | Kind               | `shared`                          | `public`                                 |
- * | ------------------ | --------------------------------- | ---------------------------------------- |
- * | skill              | CustomSkill.externalId            | CustomSkill.externalId (live public share)|
- * | pipeline           | Pipeline.externalId               | Pipeline.externalId (live public share)  |
- * | automation         | Automation.externalId             | AutomationPublicShare.externalId         |
- * | collection         | SkillCollection.externalId        | SkillCollection.externalId (live share)  |
- * | agent              | CustomAgent.externalId            | CustomAgentPublicShare.externalId        |
- * | workspace-template | WorkspaceTemplateShare.externalId | WorkspaceTemplateShare.externalId        |
- *
- * Desktop sources: automations `installedFrom.remoteId` (the public snapshot's
- * share `externalId`), agents `publicShareExternalId`, pipelines
- * `originExternalId`, skills `writePublicShareSkillForContext`, collections
- * `sharedSource`, all fetched from `getPublic*Share` in the item services.
- *
- * The hash recorded for `shared` is the live item hash, and for `public` the
- * public share's pinned hash, because that is what each installer received.
- */
-
 const log = loggerFor('shared-item-updates/subscriptions');
 
 export const PRISMA_SHARED_ITEM_KIND = {
@@ -66,14 +43,10 @@ export const PRISMA_SHARED_ITEM_KIND = {
   'workspace-template': 'WORKSPACE_TEMPLATE',
 } as const satisfies Record<SharedItemKind, PrismaSharedItemKind>;
 
-/** A live item an install can subscribe to. */
 export interface ResolvedSharedItem {
   readonly kind: SharedItemKind;
-  /** The row the subscription FK points at (the template share for templates). */
   readonly itemId: number;
-  /** The hash an installer from this source currently receives. */
   readonly contentHash: string;
-  /** Read access for this source, fail closed. */
   readonly canRead: (user: CurrentCanopyApiUser) => boolean;
 }
 
@@ -115,7 +88,6 @@ function publicItem(
   };
 }
 
-/** The live pipeline hash, hashing the YAML for rows saved before it was stored. */
 export async function livePipelineContentHash(row: {
   id: number;
   contentHash: string | null;
@@ -283,11 +255,6 @@ async function resolveAgent(
   };
 }
 
-/**
- * The template read check, loaded lazily. The template service imports this
- * module, so a static import would be a cycle, and it would pull the cloud
- * service into every item service that imports this one.
- */
 async function loadTemplateReadCheck(): Promise<
   typeof WorkspaceTemplateService.canReadWorkspaceTemplateShare
 > {
@@ -296,7 +263,6 @@ async function loadTemplateReadCheck(): Promise<
   return canReadWorkspaceTemplateShare;
 }
 
-/** Templates are addressed by their share for every source. */
 async function resolveWorkspaceTemplate(
   remoteId: string,
 ): Promise<ResolvedSharedItem | null> {
@@ -325,16 +291,9 @@ async function resolveWorkspaceTemplate(
   };
 }
 
-/**
- * The live row an install of `remoteId` subscribes to, with the hash an
- * installer from that source currently receives, or `null` when there is no
- * live item (or no live public share for a `public` source).
- */
 export async function resolveSharedItem(
   reference: SharedItemReference,
 ): Promise<ResolvedSharedItem | null> {
-  // Every remote id is a uuid column. Checked first so a malformed id is a
-  // clean miss instead of a Postgres cast error.
   if (!isUuid(reference.remoteId)) return null;
   switch (reference.kind) {
     case 'skill':
@@ -380,7 +339,6 @@ function subscriptionItemForeignKey(
   }
 }
 
-/** Every subscription to one item, for the notify service's recipient query. */
 export function subscriptionsForItemWhere(
   kind: SharedItemKind,
   itemId: number,
@@ -417,12 +375,6 @@ function subscriptionUniqueWhere(
   }
 }
 
-/**
- * Upsert the user's subscription to the item's row in the transaction.
- * `installedContentHash` always takes the newest reported hash, so several
- * sources share one subscription. `mutedAt` and `lastNotifiedContentHash` are
- * never written here, so a mute survives a reinstall.
- */
 async function upsertSubscription(
   tx: Prisma.TransactionClient,
   input: {
@@ -445,11 +397,6 @@ async function upsertSubscription(
   });
 }
 
-/**
- * Record one install source of `item` for `userId`. A `null` hash (a backfill
- * with no stored hash) records the item's live hash. `remoteId` is the id the
- * source holds, kept so {@link removeInstall} can match it later.
- */
 export async function upsertInstall(input: {
   userId: number;
   item: ResolvedSharedItem;
@@ -483,13 +430,6 @@ export async function upsertInstall(input: {
   });
 }
 
-/**
- * Delete one install source. The subscription row (and any mute) stays.
- * Idempotent, and deliberately not gated on access or liveness: a user may
- * always stop being emailed about something they removed. It matches the id
- * stored on the install row, not the live item, because a revoked public
- * automation or agent share no longer resolves.
- */
 export async function removeInstall(input: {
   userId: number;
   reference: SharedItemReference;
@@ -517,7 +457,6 @@ const GUEST_REFUSAL = {
   error: 'Log in to an account to track installed items.',
 } as const;
 
-/** Desktop owns `desktop:` sources. `cloud:` rows are written only by web. */
 function isDesktopSourceKey(sourceKey: string): boolean {
   return sourceKey.startsWith('desktop:');
 }
@@ -590,11 +529,6 @@ export async function applyRemoval(
   return { ok: true, value: await unregisterInstall(user, removal) };
 }
 
-/**
- * Apply a desktop batch. Upserts run before removals, so an install and
- * uninstall of the same item in one batch ends removed. Results are per item,
- * in input order, and one failure never fails the batch.
- */
 export async function applyBatch(
   user: CurrentCanopyApiUser,
   batch: SharedItemSubscriptionBatch,
@@ -618,10 +552,6 @@ export async function applyBatch(
   return { ok: true, value: { upserts, removals } };
 }
 
-/**
- * Mute one subscription, scoped to its owner so a token can only mute its own
- * user's rows. Already muted or missing rows are a success.
- */
 export async function muteSubscription(
   subscriptionExternalId: string,
   userId: number,
@@ -641,14 +571,6 @@ function isRecordNotFound(error: unknown): boolean {
   );
 }
 
-/**
- * Apply a verified unsubscribe token. `requested` is the button the recipient
- * chose on the confirmation page, and a bare one-click post applies the
- * token's own scope. Any token may stop all update emails for its user, and
- * any token that names a subscription may mute just that item. Returns the
- * scope that was applied. A user or subscription that no longer exists is a
- * success.
- */
 export async function redeemSharedItemUnsubscribe(
   payload: SharedItemUnsubscribePayload,
   requested?: SharedItemUnsubscribeScope,
@@ -669,7 +591,6 @@ export async function redeemSharedItemUnsubscribe(
         installUpdateEmailsEnabled: false,
       });
     } catch (error) {
-      // Deleted between the lookup and the write: nothing left to email.
       if (!isRecordNotFound(error)) throw error;
     }
   } else if (payload.subscriptionExternalId !== undefined) {
@@ -682,10 +603,6 @@ function cloudSourceKey(cloudWorkspaceExternalId: string): string {
   return `cloud:${cloudWorkspaceExternalId}`;
 }
 
-/**
- * Record a cloud workspace installed from a template share, inside the
- * install transaction. The install row cascades away with the workspace.
- */
 export async function upsertWorkspaceTemplateCloudInstall(
   tx: Prisma.TransactionClient,
   input: {
@@ -720,7 +637,6 @@ export async function upsertWorkspaceTemplateCloudInstall(
   });
 }
 
-/** Remove a cloud workspace's install row only. Idempotent. */
 export async function removeWorkspaceTemplateCloudInstall(
   tx: Prisma.TransactionClient,
   input: {

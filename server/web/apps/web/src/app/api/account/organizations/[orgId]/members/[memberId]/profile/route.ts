@@ -15,11 +15,7 @@ interface RouteContext {
 }
 
 interface ParsedProfileUpdate {
-  /** A string sets the name override; `null` clears it → revert to the member's
-   * real global name. */
   name?: string | null;
-  /** PATCH only clears the avatar override; setting a new one goes through the
-   * moderated avatar-commit flow, never a raw URL on this route. */
   image?: null;
 }
 
@@ -32,8 +28,6 @@ function parseProfileUpdate(value: unknown): ParsedProfileUpdate | null {
 
   if ('name' in value) {
     const name = value.name;
-    // `null` clears the override (revert to the member's global name). A string
-    // sets it, subject to the same length bounds as the self-edit path.
     if (name === null) {
       parsed.name = null;
     } else if (typeof name !== 'string') {
@@ -51,10 +45,6 @@ function parseProfileUpdate(value: unknown): ParsedProfileUpdate | null {
   }
 
   if ('image' in value) {
-    // Only `null` (clear → revert to global) is accepted here. Publishing a new
-    // avatar override must go through the avatar-commit route so the bytes are
-    // moderated first; accepting an arbitrary string would let a caller set an
-    // unmoderated or external image directly.
     if (value.image !== null) {
       return null;
     }
@@ -89,9 +79,6 @@ export const PATCH = accountRoute(
 
     const { orgId, memberId } = await params;
 
-    // The service resolves the viewer's org role and enforces the admin gate; it
-    // writes only the target member's `OrganizationUser` override columns, never
-    // the target's global `User` record.
     try {
       const updated = await setMemberProfileOverride({
         viewer: authResult.user,

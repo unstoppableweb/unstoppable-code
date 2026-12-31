@@ -25,12 +25,6 @@ import {
 } from './agent-turns';
 import { WorkerCodeGraphJsonValueSchema } from './code-graph-reads';
 
-/*
- * `worker.agent.turn.steer` and `worker.agent.turn.control` (CAN-6995 S2,
- * CAN-9115): live control of a running turn on the worker that serves it,
- * addressed by its turn run id, so a core never calls a live provider session
- * itself. Results reuse the input-delivery shapes the chat already shows.
- */
 export const WORKER_AGENT_TURN_CONTROL_ERROR_CODES = [
   'worker.agent.runNotFound',
   'worker.agent.steeringUnavailable',
@@ -62,7 +56,6 @@ export const WORKER_AGENT_STEER_REFUSAL_CODES = [
   'empty-expected-turn-id',
   'empty-input',
 ] as const;
-/** Stops compiling if the input-delivery refusal table gains or loses a code. */
 export type WorkerAgentSteerRefusalCodesMatch = Assert<
   Equals<
     (typeof WORKER_AGENT_STEER_REFUSAL_CODES)[number],
@@ -101,7 +94,6 @@ export type WorkerAgentSteerFailureClassesMatch = Assert<
   >
 >;
 
-// Only the fixed table's text crosses, never provider or payload text.
 const refusal = z
   .strictObject({
     code: z.enum(WORKER_AGENT_STEER_REFUSAL_CODES),
@@ -128,6 +120,8 @@ const failure = z
     },
   );
 
+export { failure as ChatInputDeliveryFailureSchema };
+
 const accepted = z.strictObject({
   kind: z.literal('accepted'),
   attemptId: id,
@@ -136,7 +130,6 @@ const accepted = z.strictObject({
 const notAccepted = {
   attemptId: id,
   reason,
-  /** The provider proved that no input was accepted, so ordinary dispatch is safe. */
   fallback: z.literal('ordinary').optional(),
   refusal: refusal.optional(),
   failure: failure.optional(),
@@ -160,24 +153,16 @@ export type WorkerAgentTurnSteerAdmissionMatches = Assert<
 
 export const WorkerAgentTurnSteerParamsSchema = z.strictObject({
   turnRunId: id,
-  /** The delivery attempt; also the operation's idempotency key. */
   attemptId: id,
   userMessageId: id,
   text: z.string().min(1).max(WORKER_AGENT_TURN_LAUNCH_LIMITS.promptTextChars),
   expected: z.strictObject({
-    /** The steering capability generation the core read. */
     generation: z.string().min(1).max(256),
-    /** Where the core expects the steer to land; a moved turn is refused. */
     target: z.strictObject({ sessionId: id, turnId: id.optional() }).optional(),
   }),
   handoff: z
     .strictObject({
       expectedTurnId: id,
-      /**
-       * The pairing check the provider runs at its last synchronous point
-       * before writing the steer. Redeemed in process through a trusted port;
-       * the cross-process form, a core-held reservation, is S2 debt.
-       */
       fenceId: id,
     })
     .optional(),
@@ -186,11 +171,6 @@ export type WorkerAgentTurnSteerParams = z.output<
   typeof WorkerAgentTurnSteerParamsSchema
 >;
 
-/**
- * `pending`: the provider has not confirmed within the delivery deadline while
- * the session is still alive. The settlement follows on
- * `worker.agent.turn.events` as the session's input-delivery event.
- */
 export const WorkerAgentTurnSteerResultSchema = z.discriminatedUnion('kind', [
   accepted,
   rejected,
@@ -217,11 +197,6 @@ export type WorkerAgentTurnWithdrawalMatches = Assert<
 
 const utf8 = new TextEncoder();
 
-/**
- * A person's answers to an open question wait (CAN-9909 S2), keyed by each
- * question's id, or its index when it has none. Bounded by count and by its
- * serialized size; the worker checks the keys against the open question.
- */
 const answers = boundedRecord(
   z.record(z.string().min(1).max(512), WorkerCodeGraphJsonValueSchema).refine(
     (value) => {
@@ -242,13 +217,7 @@ const answers = boundedRecord(
 export const WorkerAgentTurnControlSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('stop'),
-    /** Stops only this turn, never a newer one. */
     userMessageId: id,
-    /**
-     * An opaque handle to the stop fence the worker captured when the Stop was
-     * captured, so the stop applies to that capture only. Absent, the worker
-     * captures the current fence.
-     */
     fence: id.optional(),
   }),
   z.strictObject({ kind: z.literal('interrupt') }),
@@ -256,17 +225,14 @@ export const WorkerAgentTurnControlSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('approvalMode'),
     mode: z.enum(WORKER_AGENT_APPROVAL_MODES),
-    /** The approval authority revision the mode was decided at. */
     authorityRevision: count,
   }),
   z.strictObject({
     kind: z.literal('answerWait'),
-    /** The `wait_opened` wait of the run this settles. */
     waitId: id,
     response: z.discriminatedUnion('kind', [
       z.strictObject({ kind: z.literal('answer'), answers }),
       z.strictObject({ kind: z.literal('dismiss') }),
-      /** Settles an `approval` wait; only `allow` runs the tool (CAN-9909 S3-i). */
       z.strictObject({
         kind: z.literal('decide'),
         decision: z.enum(['allow', 'deny']),
@@ -299,7 +265,6 @@ export const WorkerAgentTurnControlResultSchema = z.discriminatedUnion('kind', [
   }),
   z.strictObject({
     kind: z.literal('answerWait'),
-    /** `not_open`: the wait was already settled, cancelled or never opened. */
     outcome: z.enum(['settled', 'not_open']),
   }),
 ]);
@@ -313,7 +278,21 @@ export const WorkerAgentTurnControlErrorSchema =
     retry: CanopyKeyedRetryDirectiveSchema,
   });
 
-/** Exported for explicit composition; the in-process desktop worker serves it (CAN-9115). */
+export const WORKER_AGENT_TURN_CONTROL_ONLY_INSTRUCTION_DEFINITIONS =
+  defineCanopyInstructionRegistry('worker', {
+    'worker.agent.turn.control': defineCanopyInstruction({
+      plane: 'worker',
+      domain: 'agent',
+      version: 3,
+      placement: 'target-selectable',
+      idempotency: 'keyed',
+      requiredGrants: [WORKER_AGENT_GRANTS.execute],
+      params: WorkerAgentTurnControlParamsSchema,
+      result: WorkerAgentTurnControlResultSchema,
+      error: WorkerAgentTurnControlErrorSchema,
+    }),
+  });
+
 export const WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('worker', {
     'worker.agent.turn.steer': defineCanopyInstruction({
@@ -327,15 +306,5 @@ export const WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS =
       result: WorkerAgentTurnSteerResultSchema,
       error: WorkerAgentTurnControlErrorSchema,
     }),
-    'worker.agent.turn.control': defineCanopyInstruction({
-      plane: 'worker',
-      domain: 'agent',
-      version: 3,
-      placement: 'target-selectable',
-      idempotency: 'keyed',
-      requiredGrants: [WORKER_AGENT_GRANTS.execute],
-      params: WorkerAgentTurnControlParamsSchema,
-      result: WorkerAgentTurnControlResultSchema,
-      error: WorkerAgentTurnControlErrorSchema,
-    }),
+    ...WORKER_AGENT_TURN_CONTROL_ONLY_INSTRUCTION_DEFINITIONS,
   });

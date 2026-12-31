@@ -1,4 +1,3 @@
-/** Ownership and time predicates shared by viewer evidence and admin participation. */
 export function recentDataSharingWindow(now: Date) {
   return { gte: new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000), lte: now };
 }

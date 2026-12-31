@@ -30,25 +30,8 @@ import {
 } from './registry';
 import type { RemoteResolution, ResolvedRemote } from './types';
 
-/**
- * Route selection for the hosted MCP Remote Control tools (CAN-5985).
- *
- * Hosted MCP reaches computers directly only (CAN-5986): a remote whose
- * identity is linked to a hosted pairing (and not pending removal) runs over
- * the direct device relay while hosted admission allows it, and every other
- * remote is refused with a pairing link. Nothing is served from cached state.
- */
-
 const REMOTE_LIST_LIMIT = 100;
 
-/**
- * Portal capability flags the direct path honors, so the existing capability
- * gates keep their meaning: model selection, a new chat's starting model,
- * exact-turn stops (`chat:cancel` with the expected turn) and no-repository
- * task creation (`work-entries:create`, then the chat). Portal's trusted
- * command origin is not one of them: on a direct session the computer stamps
- * the agent attribution itself.
- */
 export const DIRECT_REMOTE_CAPABILITIES: readonly string[] = [
   MODEL_LIBRARY_REMOTE_CONTROL_CAPABILITY,
   REMOTE_CONTROL_CAPABILITY_PROVIDER_USAGE_LIMITS,
@@ -68,7 +51,6 @@ export type RemoteRouteDecision =
   | { readonly kind: 'direct'; readonly relayDeviceId: string }
   | { readonly kind: 'refused'; readonly error: ToolError };
 
-/** The relay device of a linked, not-pending-removal hosted pairing. */
 export function activeHostedRelayDevice(link: HostedLinkFacts): string | null {
   return link.relayDeviceId !== null &&
     link.hostedPairedAt !== null &&
@@ -78,11 +60,9 @@ export function activeHostedRelayDevice(link: HostedLinkFacts): string | null {
     : null;
 }
 
-/** Chooses one route for one call; see the module comment. */
 export function decideRemoteRoute(input: {
   readonly link: HostedLinkFacts;
   readonly admission: HostedAdmissionFailureCode | null;
-  /** The deployment origin, for the pairing link in a refusal. */
   readonly origin: string;
 }): RemoteRouteDecision {
   const relayDeviceId = activeHostedRelayDevice(input.link);
@@ -115,7 +95,6 @@ const DEFAULT_DEPS: HostedRoutingDeps = {
 
 let deps: HostedRoutingDeps = DEFAULT_DEPS;
 
-/** Replaces the routing dependencies; returns a restore function. Tests only. */
 export function setHostedRoutingDepsForTesting(
   next: Partial<HostedRoutingDeps>,
 ): () => void {
@@ -136,20 +115,14 @@ const factsByCall = new WeakMap<
   Promise<RoutingFacts>
 >();
 
-/** The calls whose host resolved to a route, for their audit row. */
 const directCalls = new WeakSet<ServerAuthorizedToolContext>();
 
-/**
- * The route this call's host resolved to, if it resolved to one. A refused or
- * host-less call has none.
- */
 export function routeForCall(
   context: ServerAuthorizedToolContext,
 ): 'direct' | undefined {
   return directCalls.has(context) ? 'direct' : undefined;
 }
 
-/** Account facts for one call, read fresh once per tool call context. */
 function routingFacts(
   context: ServerAuthorizedToolContext,
 ): Promise<RoutingFacts> {
@@ -208,7 +181,6 @@ async function observe(
   try {
     return await deps.observeComputers(user);
   } catch {
-    // Presence that cannot be read is no evidence the computer is online.
     return [];
   }
 }
@@ -222,9 +194,11 @@ async function directRemote(
   const coded = await ensureIdentityHostCode(context.db ?? prisma, identity);
   const peer = peers.find((candidate) => candidate.deviceId === relayDeviceId);
   if (peer && peer.name !== identity.hostedDeviceName) {
-    void rememberHostedDeviceName(context.user.id, relayDeviceId, peer.name)
-      // A stale offline name is cosmetic.
-      .catch(() => undefined);
+    void rememberHostedDeviceName(
+      context.user.id,
+      relayDeviceId,
+      peer.name,
+    ).catch(() => undefined);
   }
   const name = peer?.name ?? identity.hostedDeviceName ?? '';
   return {
@@ -254,10 +228,6 @@ function notFound(): RemoteResolution {
   };
 }
 
-/**
- * Resolves an owned, selected host code to its route for this call. Ownership
- * and selection are checked on every call, before any route.
- */
 export async function resolveRoutedRemoteByHostCode(
   context: ServerAuthorizedToolContext,
   hostCode: string,
@@ -289,11 +259,6 @@ export async function resolveRoutedRemoteByHostCode(
   };
 }
 
-/**
- * The caller's selected remotes: computers paired for agents from persisted
- * linkage (pending removals excluded), online only from fresh relay presence.
- * A refused account still sees its paired computers; their tools explain.
- */
 export async function listRoutedRemotes(
   context: ServerAuthorizedToolContext,
 ): Promise<readonly ResolvedRemote[]> {

@@ -1,15 +1,3 @@
-// ---------------------------------------------------------------------------
-// `core.pullRequest.review.publish`: a packaged code review posted as the
-// GitHub App (review-publisher.ts). Served by the web core only, behind the
-// `canopy-github-app-reviews` flag; the desktop `github-publish-review` host
-// step sends it for desktop and daemon runs. The actor is the session's user,
-// never anything in params; the publisher authorizes the run owner itself.
-// The result is projected onto the approval reasons the caller says it reads
-// (`knownApprovalReasons`, absent: the baseline), replays included, so a
-// released desktop never receives a reason its bundled schema refuses. The
-// stored result keeps the precise reason.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   CORE_PULL_REQUEST_REVIEW_PUBLISH_INSTRUCTION_DEFINITIONS,
@@ -34,10 +22,8 @@ import {
   type ReviewPublisherDeps,
 } from '@/lib/github/review-publisher';
 
-/** One flag evaluation per request session. */
 const enabled = new WeakMap<WebCoreSession, Promise<boolean>>();
 
-/** The rollout flag for the session's user. Fails closed. */
 export function githubAppReviewsEnabled(
   session: WebCoreSession,
 ): Promise<boolean> {
@@ -51,11 +37,6 @@ export function githubAppReviewsEnabled(
 
 const PUBLISH = 'core.pullRequest.review.publish';
 
-/**
- * Log why a desktop publishing connection's handshake left the operation out
- * of its manifest. That client then refuses the call locally, so nothing else
- * on the server records the refusal. Never rejects.
- */
 export async function logWithheldReviewPublish(
   session: WebCoreSession,
   clientName: string,
@@ -79,7 +60,6 @@ export async function logWithheldReviewPublish(
   });
 }
 
-/** The publisher's input: the actor from the session, the key from `_meta`. */
 export function publishReviewInputFor(
   session: WebCoreSession,
   params: ReviewPublishParams,

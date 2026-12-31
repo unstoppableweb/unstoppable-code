@@ -31,9 +31,6 @@ function toolResultTyped(value: Record<string, unknown>): boolean {
   return typedAs(value, ['tool_result', 'tool-result', 'toolresult']);
 }
 
-// Reasoning traces are the agent's speculation, not evidence — the distill
-// prompt explicitly distrusts user/agent framing, and thinking blocks are the
-// single largest token sink in a transcript, so they are dropped outright.
 function thinkingTyped(value: unknown): boolean {
   return (
     isRecord(value) &&
@@ -51,8 +48,6 @@ function toolUseTyped(value: Record<string, unknown>): boolean {
   ]);
 }
 
-// Keep both the start and the end of an oversized tool result: exit statuses
-// and error text usually live at the tail, which a head-only slice discards.
 function truncateToolValue(value: string): string {
   const cap = MEMORY_CONSTANTS.TOOL_RESULT_TRUNCATE_CHARS;
   if (value.length <= cap) return value;
@@ -61,9 +56,6 @@ function truncateToolValue(value: string): string {
   return `${value.slice(0, head)}…[truncated]…${value.slice(-tail)}`;
 }
 
-// What a tool was asked to do carries the context for its output, but full
-// inputs (whole Edit/Write payloads) do not — keep the name plus a bounded
-// slice of the serialized input.
 function compactToolUse(value: Record<string, unknown>): unknown {
   const name =
     typeof value.name === 'string'
@@ -98,10 +90,6 @@ function codexToolTyped(value: Record<string, unknown>): boolean {
   ]);
 }
 
-// Codex tool items arrive inside item.started/updated/completed envelopes
-// rather than as Claude-style tool_use/tool_result blocks. Normalize those
-// provider-specific fields into the same bounded input/result representation
-// before the recursive sanitizer can retain their full payloads.
 function compactCodexTool(value: Record<string, unknown>): unknown {
   const type = typeof value.type === 'string' ? value.type.toLowerCase() : '';
   const namespace =
@@ -220,18 +208,8 @@ function renderTurnBody(turn: EpisodeSourceTurn): string[] {
       try {
         const parsed: unknown = JSON.parse(line);
         if (!isRecord(parsed)) return String(parsed);
-        // Provider system/init events are session plumbing, not evidence.
         if (typedAs(parsed, ['system'])) return null;
-        // Canopy-injected prompts (org_memory blocks, system prompt appends)
-        // are Canopy plumbing, not conversation content. Uploaded turn bodies
-        // re-include the org_memory record as the usefulness-judge join
-        // anchor (CAN-2253); distilling that injected text as evidence would
-        // let memory re-ingest its own output.
         if (typedAs(parsed, ['canopy_injected_prompt'])) return null;
-        // Reasoning arrives as an array block in Claude transcripts but as a
-        // whole event in Codex transcripts — either the record itself or its
-        // nested `item` (item.started/updated/completed wrappers) is typed
-        // reasoning. Drop the entire line in both shapes.
         if (thinkingTyped(parsed)) return null;
         if (isRecord(parsed.item) && thinkingTyped(parsed.item)) return null;
         return renderJsonLine(parsed);
@@ -242,11 +220,6 @@ function renderTurnBody(turn: EpisodeSourceTurn): string[] {
     .filter((line): line is string => line !== null);
 }
 
-// Plaintext user/assistant conversation only: text blocks, no thinking, no
-// tool traffic. This is the cheap screening input for triage — per-turn
-// summaries were designed for that role but no producer populates them yet
-// (the desktop never sends `TelemetryTurnPayload.summary`), so triage reads a
-// bounded excerpt of the real conversation instead.
 function plainTextOf(value: unknown): string {
   if (typeof value === 'string') return value;
   if (Array.isArray(value)) {
@@ -259,14 +232,6 @@ function plainTextOf(value: unknown): string {
   return '';
 }
 
-// One JSONL event → its conversation text, covering both provider shapes:
-// - the desktop's synthetic `canopy_user_prompt` (both providers) carries the
-//   user's message as `original_text`;
-// - Codex app-server transcripts carry assistant text as `item.completed`
-//   events with a nested `agent_message`/`plan` item (started/updated deltas
-//   are skipped to avoid duplicating the completed text);
-// - Claude stream events carry user/assistant text blocks under
-//   `message.content`.
 function eventConversationText(parsed: Record<string, unknown>): string {
   if (typedAs(parsed, ['canopy_user_prompt'])) {
     const text = parsed.original_text ?? parsed.submitted_text;
@@ -314,10 +279,6 @@ export function conversationExcerpt(
   return parts.join(' ').slice(0, maxChars);
 }
 
-// `index` is the 0-based position of the turn WITHIN its chunk. Keeping the
-// visible label chunk-local and 0-based matches how ingest interprets the
-// model's sourceTurnIndices (chunk.turnIds[index]), so a model that echoes the
-// visible turn numbers attributes provenance to the correct source turn.
 function turnHeader(turn: EpisodeSourceTurn, index: number): string {
   return `--- turn ${index} (${turn.referenceTime.toISOString()}) by ${turn.actorUserId ?? 'unknown'} ---`;
 }
@@ -361,8 +322,6 @@ interface PreparedTurn {
   id: string;
 }
 
-// Turn headers are numbered 0-based per chunk (position within `items`) so the
-// visible labels match ingest's chunk.turnIds[index] provenance mapping.
 function renderChunk(items: PreparedTurn[]): EpisodeChunk {
   return {
     text: items.map((item, local) => turnSection(item.turn, local)).join('\n'),
@@ -383,7 +342,6 @@ export function chunkEpisodeDetailed(episode: Episode): EpisodeChunk[] {
   const chunks: EpisodeChunk[] = [];
   let current: PreparedTurn[] = [];
   for (const item of prepared) {
-    // A turn placed alone renders at local index 0.
     const soloText = turnSection(item.turn, 0);
     if (soloText.length > cap) {
       if (current.length > 0) {

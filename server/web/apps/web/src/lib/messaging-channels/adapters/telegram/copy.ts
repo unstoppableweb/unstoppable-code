@@ -1,23 +1,5 @@
-// ---------------------------------------------------------------------------
-// What the core posts in Telegram (CAN-9005), worded for Telegram and escaped
-// as Telegram HTML. Every value from outside this file is escaped first, and
-// the only markup is built here.
-//
-// Telegram has no message only one person sees, so the adapter sends a
-// status or setup notice for a group mention to the sender's private chat
-// with the bot instead (`adapter.ts`). In a private chat only the sender is
-// there; the wording says "message me" there and "mention me" in a group.
-// Replies in a group answer the person's message as a Telegram reply, so no
-// post needs a mention prefix.
-//
-// The setup notice for an unlinked sender is the approved F2 copy
-// (CAN-9002 mockups): it names Settings → Connections and the Connect button
-// on the Telegram row, which exist.
-// ---------------------------------------------------------------------------
-
 import { createHash } from 'node:crypto';
 import { settingsRouteToPath } from '@canopy/protocol/settings/route-paths';
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol/ui-labels';
 import {
   CHANNEL_UNNAMED_COMPUTER,
   type ChannelCopy,
@@ -25,25 +7,18 @@ import {
 } from '@/lib/messaging-channels/core/contract';
 import { escapeTelegramHtml, markdownToTelegramHtml } from './format';
 
-/** Settings → Connections, where the Telegram row lives. */
 export const TELEGRAM_CONNECTIONS_PATH = settingsRouteToPath({
   scope: 'account',
   page: 'integrations',
 });
 
-/** Three messages' worth: `postKeyed` splits a reply at Telegram's limit. */
 export const TELEGRAM_REPLY_BODY_MAX = 12_000;
-/** The longest status line a card shows. */
 const STATUS_LINE_MAX = 200;
-/** The longest computer name a status shows. */
 const COMPUTER_NAME_MAX = 80;
-/** The label in front of a card's status line; fixed, `cardBase` cuts at it. */
 const STATUS_LABEL = '<b>Status:</b>';
 
 export interface TelegramCopyContext {
-  /** The brand's display name. */
   readonly product: string;
-  /** The brand's web origin, without a trailing slash. */
   readonly origin: string;
 }
 
@@ -59,7 +34,6 @@ function againSentence(surface: ChannelSurface): string {
   return surface === 'dm' ? 'Message me again' : 'Mention me again';
 }
 
-/** A computer's name for a status: one line, cut and escaped. */
 export function telegramComputerLabel(name: string): string {
   // eslint-disable-next-line no-control-regex -- removing control characters is the point.
   const cleaned = name.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim();
@@ -70,7 +44,6 @@ export function telegramComputerLabel(name: string): string {
   );
 }
 
-/** Greetings for a message with nothing to do in it. */
 export const TELEGRAM_GREETINGS: readonly string[] = [
   '👋 Hi! What can I do for you?',
   '👋 Hey, what are we working on today?',
@@ -78,15 +51,12 @@ export const TELEGRAM_GREETINGS: readonly string[] = [
   '👋 Hello! What should I look into?',
 ];
 
-/** The note a file the bot can't read is sent with. */
 export const TELEGRAM_ATTACHMENT_NOTE =
   "[Telegram attachment: their message has a file attached, such as a photo, and only the text reaches you. You can't open it. If the request depends on it, ask them to describe it or paste the text.]";
 
-/** The note a group mention is sent with. */
 export const TELEGRAM_GROUP_NOTE =
   '[Telegram group: they mentioned you in a group chat, and everyone in it reads your reply. Never post secrets or file contents they did not ask for.]';
 
-/** Model Markdown as Telegram HTML, cut to `budget` source characters. */
 export function renderTelegramReply(
   markdown: string,
   budget: number,
@@ -113,7 +83,7 @@ export function createTelegramCopy(context: TelegramCopyContext): ChannelCopy {
         ? "Couldn't pick up this conversation on your computer. Send me a new message to start over."
         : "Couldn't pick up this conversation on your computer. Mention me in a new message to start over.",
     desktopRefused: (surface) =>
-      `Your computer couldn't start this request. Open ${product} on it and check that the ${ORCHESTRATOR_LABEL} can run, then ${again(surface)}.`,
+      `Your computer couldn't start this request. Open ${product} on it and check that the Bot can run, then ${again(surface)}.`,
     gaveUp: (surface) =>
       `Couldn't reach your computer just now. ${againSentence(surface)} in a few minutes.`,
     greeting: (eventKey) => {
@@ -149,7 +119,6 @@ export function createTelegramCopy(context: TelegramCopyContext): ChannelCopy {
       if (prepared !== '') parts.push(prepared);
       return parts.join('\n\n');
     },
-    // Telegram has no session title.
     sessionTitle: () => null,
     replyBodyMax: TELEGRAM_REPLY_BODY_MAX,
     statusLineMax: STATUS_LINE_MAX,
@@ -168,7 +137,7 @@ export function createTelegramCopy(context: TelegramCopyContext): ChannelCopy {
         case 'deadline':
           return `Still running. Check ${product} on your computer for the reply.`;
         case 'turn_stopped':
-          return `The ${ORCHESTRATOR_LABEL} stopped before it replied. Check ${product} on your computer.`;
+          return `The Bot stopped before it replied. Check ${product} on your computer.`;
         case 'not_found':
           return `Couldn't find this request on your computer anymore. ${againSentence(surface)} if you still need help.`;
       }
@@ -206,6 +175,6 @@ export function createTelegramCopy(context: TelegramCopyContext): ChannelCopy {
     trackingExpiredPost: () =>
       `Stopped following this work after 72 hours. Check ${product} on your computer for updates.`,
     trackingTurnStopped: () =>
-      `The ${ORCHESTRATOR_LABEL} stopped before it finished an update on this work. Check ${product} on your computer.`,
+      `The Bot stopped before it finished an update on this work. Check ${product} on your computer.`,
   };
 }

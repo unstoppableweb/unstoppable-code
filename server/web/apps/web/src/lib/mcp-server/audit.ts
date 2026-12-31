@@ -19,16 +19,12 @@ export type ToolCallAudit = {
   toolName: string;
   group: ToolGroup;
   access: ToolAccess;
-  /** Resolved server-side targets of the call; empty when it has none. */
   targets: AgentAuditTarget[];
-  /** `toolArgumentDigest` of the presented arguments. */
   argumentDigest: string;
-  /** Canonical UUID of this call. */
   requestId: string;
   protocolVersion: McpProtocolVersion;
   outcomeCode: AuditOutcomeCode;
   durationMs: number;
-  /** How the call's connected host was reached; omitted without one. */
   route?: McpCallRoute;
   coarseIp?: string;
 };
@@ -45,17 +41,12 @@ export function canonicalJson(value: unknown): string {
   return JSON.stringify(value) ?? 'null';
 }
 
-/** SHA-256 hex of the arguments in canonical key order; never the arguments themselves. */
 export function toolArgumentDigest(args: unknown): string {
   return createHash('sha256')
     .update(canonicalJson(args ?? {}), 'utf8')
     .digest('hex');
 }
 
-/**
- * One bounded event per tool call outcome. Arguments, results and
- * credentials are never recorded; only their digest.
- */
 export async function recordToolCall(audit: ToolCallAudit): Promise<void> {
   await recordConnectionEvent(prisma, {
     agentConnectionId: audit.connectionId,

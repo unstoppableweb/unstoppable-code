@@ -1,16 +1,3 @@
-// ---------------------------------------------------------------------------
-// Where the run supervisor keeps its records (CAN-6619, plan CP-19):
-// `web_core_run_supervisions`, one row per admitted cloud run.
-//
-// Supervisor workers share the table the way the digest and memory workers
-// share theirs: a claim takes due rows whose claim lapsed
-// with `FOR UPDATE SKIP LOCKED`, so two workers never step one run, and a
-// worker that dies leaves its claims to lapse for the next. A save lands
-// only while the saving worker holds the claim, so a worker whose claim
-// another took over never overwrites the record that worker moved on; a
-// wake that landed meanwhile keeps the earlier timer.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { z } from 'zod';
 import { CloudRunLocationSchema } from './cloud-run-location';
@@ -74,13 +61,8 @@ const isoDate = z
   .datetime()
   .transform((value) => new Date(value));
 
-/**
- * The most waits a parked run records (CAN-6857): as many as a run's matrix
- * can run at once. A run with more never parks.
- */
 export const CLOUD_RUN_PARKED_WAIT_KEYS_MAX = 256;
 
-/** The record members kept in `state`, beside the indexed columns. */
 const SupervisionStateSchema = z.strictObject({
   placement: z
     .strictObject({
@@ -89,14 +71,10 @@ const SupervisionStateSchema = z.strictObject({
       vcpus: z
         .union([z.literal(1), z.literal(2), z.literal(4), z.literal(8)])
         .nullable(),
-      // Absent from a placement pinned before part 9.
       memoryBytes: z.number().int().positive().nullable().optional(),
       runnerLayer: z.strictObject({ digest: z.string(), url: z.string() }),
-      // Absent for a global run (CAN-6672).
       location: CloudRunLocationSchema.optional(),
-      // A worktree run's root mount folder, read when it was placed.
       hostedMount: z.string().min(1).max(255).nullable().optional(),
-      // When a worktree or Cowork incarnation was placed (CAN-6672).
       placedAt: z.string().datetime().optional(),
     })
     .nullable(),
@@ -109,13 +87,10 @@ const SupervisionStateSchema = z.strictObject({
       intent: z.enum(CLOUD_RUN_RELEASE_INTENTS),
       saved: z.boolean(),
       cancelSent: z.boolean(),
-      // Absent from a release saved before part 8: nothing was kept then.
       kept: z.boolean().default(false),
       incarnationEnded: z.boolean(),
       sandboxDeleted: z.boolean(),
       failReason: z.string().max(64).nullable(),
-      // Absent from a release saved before CAN-6869 said why a refusal
-      // ended the run.
       failMessage: z
         .string()
         .max(CLOUD_RUN_FAIL_MESSAGE_MAX)
@@ -146,9 +121,7 @@ const SupervisionStateSchema = z.strictObject({
     .array(z.string().max(128))
     .max(CLOUD_RUN_PARKED_WAIT_KEYS_MAX)
     .default([]),
-  // The run's sandbox time and budget floor (CAN-6881); absent before them.
   sandboxMs: z.number().nonnegative().default(0),
-  // Undefined only in a record saved before it: see claimOf.
   sandboxSince: isoDate.nullable().optional(),
   budgetFloor: z
     .strictObject({
@@ -200,7 +173,6 @@ function stateOf(supervision: CloudRunSupervision): SupervisionStateJson {
   };
 }
 
-/** A claimed row as the claim query returns it. */
 const ClaimedRowSchema = z.object({
   id: z.number().int(),
   operation_external_id: z.string(),
@@ -242,9 +214,6 @@ function claimOf(
       processId: row.process_id,
       wakeAt: row.wake_at,
       ...state,
-      // A record saved before sandbox time was kept (CAN-6881) has a
-      // sandbox whose create it never timed: its time counts from the
-      // first claim that reads it, so the hours cap holds that sandbox too.
       sandboxSince:
         sandboxSince !== undefined
           ? sandboxSince
@@ -255,12 +224,6 @@ function claimOf(
   };
 }
 
-/**
- * Wakes a run's supervision now, as a cancel or a resume request recorded
- * on the run does, so a paused run does not wait for its timer. The wake
- * bumps the record's version, so a worker that read the record before it
- * keeps the earlier timer when it saves.
- */
 export async function wakeCloudRunSupervision(
   operationId: string,
   now: Date = new Date(),
@@ -276,10 +239,8 @@ export async function wakeCloudRunSupervision(
   `);
 }
 
-/** A resume asked for a paused run with no sandbox (CAN-6619 part 5). */
 export const CloudRunResumeRequestSchema = z.strictObject({
   requestId: z.string().min(1).max(512),
-  /** Who asked: a replay is matched on the caller and the request id. */
   callerId: z.string().min(1).max(512).optional(),
   pauseResponses: z
     .array(WorkerPipelinePauseResponseSchema)
@@ -287,7 +248,6 @@ export const CloudRunResumeRequestSchema = z.strictObject({
     .max(256)
     .optional(),
   statusReasonIds: z.array(z.string().min(1)).min(1).max(256).optional(),
-  /** Who asked, as the control named it; a person when absent. */
   initiationSource: z.enum(WORKER_PIPELINE_CONTROL_SOURCES).optional(),
   persistInitiationSource: z.boolean().optional(),
 });
@@ -295,12 +255,6 @@ export type CloudRunResumeRequest = z.output<
   typeof CloudRunResumeRequestSchema
 >;
 
-/**
- * Keeps a person's resume of a paused run that has no sandbox, and wakes
- * its supervision so a new incarnation resumes it with these answers.
- * Answers false when the run's supervision is not paused (it has a sandbox,
- * or none was started), so the caller refuses it as before.
- */
 export async function requestCloudRunResume(
   operationId: string,
   request: CloudRunResumeRequest,
@@ -308,9 +262,6 @@ export async function requestCloudRunResume(
 ): Promise<boolean> {
   const parsed = CloudRunResumeRequestSchema.parse(request);
   const callerId = parsed.callerId ?? null;
-  // One statement: a replay of this caller's resume (still pending, or
-  // already used) is answered again without rewriting it, whatever the run
-  // has done since; a new one is kept only for a paused run with none.
   const pendingReplay = Prisma.sql`(s."resume_request" ->> 'requestId' = ${parsed.requestId}
       AND s."resume_request" ->> 'callerId' IS NOT DISTINCT FROM ${callerId})`;
   const consumedReplay = Prisma.sql`(s."resume_consumed" ->> 'requestId' = ${parsed.requestId}
@@ -333,11 +284,6 @@ export async function requestCloudRunResume(
   return updated > 0;
 }
 
-/**
- * Whether this caller's resume with this id was already kept for the run,
- * still pending or already used: a retry is answered as the first was,
- * whatever the run has done since.
- */
 export async function cloudRunResumeReplayed(
   operationId: string,
   requestId: string,
@@ -356,7 +302,6 @@ export async function cloudRunResumeReplayed(
   return z.array(z.unknown()).parse(rows).length > 0;
 }
 
-/** The resume waiting for the run, or null. */
 export async function pendingCloudRunResume(
   operationId: string,
 ): Promise<CloudRunResumeRequest | null> {
@@ -371,12 +316,6 @@ export async function pendingCloudRunResume(
   return request.success ? request.data : null;
 }
 
-/**
- * The answers of the last person's resume that landed, with the checkpoint
- * it resumed from (CAN-6673). While that checkpoint is the run's latest, a
- * resume from it after a host loss finds the same pauses pending, so it
- * sends these answers again instead of asking the person twice.
- */
 export const CloudRunCarriedAnswersSchema = z.object({
   pauseResponses: z.array(WorkerPipelinePauseResponseSchema).min(1).max(256),
   checkpointId: z.string().min(1),
@@ -385,7 +324,6 @@ export type CloudRunCarriedAnswers = z.output<
   typeof CloudRunCarriedAnswersSchema
 >;
 
-/** The answers a landed resume carries for its checkpoint, or null. */
 export async function carriedCloudRunResumeAnswers(
   operationId: string,
 ): Promise<CloudRunCarriedAnswers | null> {
@@ -428,8 +366,6 @@ export const PRISMA_CLOUD_RUN_SUPERVISION_STORE: CloudRunSupervisionStore = {
 
   async claim({ workerId, limit, ttlMs, now, skip = [] }) {
     const until = new Date(now.getTime() + ttlMs);
-    // The worker's own rows are claimed again, held or not, except those it
-    // steps now: they would only fill the limit.
     const stepping = [...skip];
     const rows: unknown = await prisma.$queryRaw(Prisma.sql`
       WITH due AS (
@@ -461,15 +397,8 @@ export const PRISMA_CLOUD_RUN_SUPERVISION_STORE: CloudRunSupervisionStore = {
   },
 
   async save({ workerId, claim, supervision, ttlMs, now }) {
-    // Lands while this worker holds the claim, so what an action did (a
-    // sandbox it created) is never lost to a wake. A wake that landed since
-    // the claim was read moved the version: the earlier timer wins.
-    // A person's resume is kept until the run it resumed is saved running,
-    // or the run ended: a launch replayed before then sends it again.
     const resumed =
       supervision.phase === 'running' || supervision.phase === 'ended';
-    // A resume whose launch gave up (the run is parked paused again) is
-    // spent too: the run waits for a new one instead of trying it again.
     const parked = supervision.phase === 'paused';
     const rows: unknown = await prisma.$queryRaw(Prisma.sql`
       UPDATE "web_core_run_supervisions"
@@ -555,7 +484,6 @@ export const PRISMA_CLOUD_RUN_SUPERVISION_STORE: CloudRunSupervisionStore = {
   },
 };
 
-/** Unclaimed runs due longer than this count as overdue (CAN-6918). */
 export const CLOUD_RUN_SUPERVISION_OVERDUE_MS = 60_000;
 
 const CensusPhaseRowSchema = z.object({
@@ -573,13 +501,6 @@ const CensusQueueRowSchema = z.object({
   unsupervised_runs: z.number().int(),
 });
 
-/**
- * What the supervision table holds across every worker, for the census the
- * supervisor writes each minute (CAN-6918): each live phase's runs, the
- * claimed ones, the unclaimed ones overdue and the longest overdue, the
- * oldest; and the cloud runs waiting for admission or admitted without a
- * supervision yet.
- */
 export async function readCloudRunSupervisionCensus(
   now: Date,
 ): Promise<CloudRunSupervisionCensus> {

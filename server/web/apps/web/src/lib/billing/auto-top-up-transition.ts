@@ -32,7 +32,6 @@ export interface AutoTopUpAttemptExpectation {
 export interface AutoTopUpAttemptSnapshot {
   accountId: number;
   owner: LedgerOwner;
-  /** PostgreSQL row-version fence. Valid only for this live attempt. */
   rowVersion: string;
 }
 
@@ -89,11 +88,6 @@ function ownerPredicate(owner: LedgerOwner): Prisma.Sql {
     : Prisma.sql`organization_id = ${owner.organizationId} AND user_id IS NULL`;
 }
 
-/**
- * Capture the live PostgreSQL row version at the actual charge boundary.
- * Settings and provider identifiers are read in the same statement as `xmin`,
- * so the token is never paired with stale Prisma-model data.
- */
 export async function captureAutoTopUpAttempt(
   expected: AutoTopUpAttemptExpectation,
   executor: AutoTopUpTransitionQueryExecutor = defaultExecutor,
@@ -140,13 +134,6 @@ export async function captureAutoTopUpAttempt(
   };
 }
 
-/**
- * Own one enabled -> disabled transition only when the account still has the
- * row version captured at the provider boundary. The transaction result is
- * awaited before the occurrence identity is allocated or exposed. A zero-row
- * result is a normal stale/lost-race outcome and must never be retried with a
- * fresh token.
- */
 export async function claimAutoTopUpDisableTransition(
   snapshot: AutoTopUpAttemptSnapshot,
   reason: AutoTopUpDisableReason,

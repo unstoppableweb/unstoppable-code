@@ -8,7 +8,6 @@ import {
 } from '@canopy/app-state';
 import type { RemoteControlSessionShellState } from './remote-control-types';
 
-/** Read the message boundary actually observed, never a summary-only guess. */
 export function observedRemoteControlChatRead(
   state: RemoteControlSessionShellState,
   activeKey: string | null,
@@ -56,8 +55,6 @@ export function observedRemoteControlChatRead(
       chatId: chat.localId,
     };
   }
-  // Standalone historical messages sometimes lack a parent; use those only
-  // when the inventory proves their id is unambiguous within that scope.
   const standaloneUnique =
     target.scope === 'standalone' &&
     state.standaloneChats.filter((chat) => chat.localId === target.chatId)
@@ -120,7 +117,6 @@ export interface RemoteControlChatReadAcknowledgementOptions {
   }) => Promise<{ commandId: string; error?: string }>;
 }
 
-/** Canonical acknowledgement is independent of optimistic sidebar receipts. */
 export function useRemoteControlChatReadAcknowledgement(
   options: RemoteControlChatReadAcknowledgementOptions,
 ): void {
@@ -192,9 +188,6 @@ export function useRemoteControlChatReadAcknowledgement(
     const target = payloadRef.current;
     const key =
       payloadKey === null ? null : JSON.stringify([sessionKey, payloadKey]);
-    // A completed read only deduplicates its boundary while it stays the one
-    // observed. A chat marked unread and later reopened shows the same
-    // boundary again, and must be read again (CAN-4378).
     for (const [recordKey, done] of attemptsRef.current) {
       if (done.status === 'success' && recordKey !== key)
         attemptsRef.current.delete(recordKey);
@@ -220,7 +213,6 @@ export function useRemoteControlChatReadAcknowledgement(
         }
         attempt.commandId = submitted.commandId;
         attempt.status = 'waiting';
-        // Reconcile completion even when it beat the submit response.
         setRetryVersion((version) => version + 1);
         attempt.timer = setTimeout(() => failed(attempt), 60_000);
       } catch {

@@ -58,23 +58,10 @@ import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connectio
 import { CHAT_SHELL_SESSION_ID } from './chat-session-key';
 import { webCoreChatScope } from './web-core-cloud-chat-thread';
 
-/**
- * Signed-in Try it setup continuation on `/chat` (CAN-4451). Mounted once by
- * the chat page; the notice itself is a separate on-demand chunk that only
- * renders what {@link CloudTryItGate} resolved here. Web has no guest chats
- * since CAN-6924, so there is no guest sign-in half (CAN-10280).
- *
- * Host state owns eligibility; the lazily loaded runner resolves fresh
- * account capabilities, stages authorized replacement chats, and reconciles
- * durable receipts. The display chunk is independent of that runner.
- */
-
 export type TryItAccountState = 'loading' | 'signed-in';
 
-/** Transient setup progress for one record; never persisted (CAN-4451). */
 export type CloudTryItSetupPhase = 'idle' | 'active' | 'cancelled' | 'failed';
 
-/** The signed-in setup step a chat's record waits on. */
 export interface CloudTryItSetupState {
   chatExternalId: string;
   requestId: string;
@@ -88,11 +75,9 @@ type ChatMessage = RemoteControlSessionShellState['chatMessages'][number];
 export interface CloudTryItGate {
   state: TryItSignInGateState;
   capability: TryItCapability;
-  /** True once the continuation was durably saved for this chat. */
   promptSaved: boolean;
   retry: 'continuation' | 'setup';
   errorMessage?: string;
-  /** Set only for a signed-in chat whose own record waits on setup. */
   setup?: CloudTryItSetupState;
 }
 
@@ -118,11 +103,6 @@ function userMessagesFor(
   );
 }
 
-/**
- * The completed detail-page launch that created this chat, found through the
- * chat's own unresolved selections, so provenance is never inferred from a
- * user message or from whichever capability happens to be unresolved.
- */
 export function findTryItLaunchForChat(
   accountKey: string | undefined,
   chatExternalId: string,
@@ -137,11 +117,6 @@ export function findTryItLaunchForChat(
   return null;
 }
 
-/**
- * The target capability's facts as the web projection knows them. Selected
- * runtime refs have no catalog identity here, so a capability is only ever
- * `unresolved` or `unknown`; unknown never authorizes a send.
- */
 export function cloudTryItSnapshot(
   summary: ChatSummary | undefined,
   transcriptLoading: boolean,
@@ -173,10 +148,6 @@ function isAccountSetupCapability(capability: TryItCapability): boolean {
   );
 }
 
-/**
- * Whether another continuation already owns this launch or targets this chat,
- * such as the New Task replacement whose send created it.
- */
 function ownedByContinuation(
   records: ReadonlyMap<string, WebTryItContinuation>,
   launch: WebTryItLaunch,
@@ -208,7 +179,6 @@ function isExistingChatSetup(
   );
 }
 
-/** Pure: what the composer shows for one chat. `null` hides it. */
 export function resolveCloudTryItGate(
   input: CloudTryItGateInput,
 ): CloudTryItGate | null {
@@ -220,7 +190,6 @@ export function resolveCloudTryItGate(
     capability,
     cloudTryItSnapshot(summary, input.transcriptLoading),
   );
-  // V1 shows the first send's user row only after transcript bootstrap.
   const hasUserTurn = userMessagesFor(input.shell, chatExternalId).length > 0;
   const state = resolveTryItSignInGate({
     account: input.account,
@@ -228,12 +197,10 @@ export function resolveCloudTryItGate(
     chatId: chatExternalId,
     capability,
     transcriptLoading: input.transcriptLoading,
-    // A continuation exists only after its launch settled.
     initialAttemptSettled: continuation !== null,
     hasUserTurn,
     staged: continuation?.intent === 'select-capability',
     readiness,
-    // Only a guest signs in; a signed-in gate never reads this.
     authentication: 'idle',
     ...(input.setup === undefined ? {} : { setup: input.setup }),
     continuation,
@@ -266,10 +233,6 @@ export function resolveCloudTryItGate(
   };
 }
 
-/**
- * A fresh continuation for this launch, or the existing one when it still
- * belongs to it, so repeated activation never mints a second request id.
- */
 export function continuationForLaunch(input: {
   existing: WebTryItContinuation | null;
   launch: WebTryItLaunch;
@@ -309,15 +272,12 @@ export interface UseTryItSignInContinuationInput {
   account: TryItAccountState;
   accountKey?: string;
   shell: RemoteControlSessionShellState | null;
-  /** Chats this account reads only through a share; never bound to. */
   sharedChatIds: ReadonlySet<string>;
   transcriptPendingChatIds: readonly string[];
   sendCommand: WebTryItRunnerPorts['sendCommand'];
-  /** The page's web core connection, which reads the conversation (CAN-6924). */
   webCore: WebCoreConnection | null;
 }
 
-/** The runner's ports over the hook's latest input. */
 function runnerPorts(
   latest: { readonly current: UseTryItSignInContinuationInput },
   mounted: { readonly current: boolean },
@@ -349,13 +309,7 @@ export interface TryItSignInContinuation {
   retryContinuation(chatId: string): void;
   handoffGate: CloudTryItGate | null;
   retryHandoff(): void;
-  /** Records this tab's transient setup progress for one record. */
   setSetupPhase(requestId: string, phase: CloudTryItSetupPhase): void;
-  /**
-   * Requeues the chat's `setup-required` record once and runs it through the
-   * runner's coordination. False when another call (or tab) already did, the
-   * record was replaced, or the account changed.
-   */
   resumeAfterSetup(chatId: string, requestId: string): boolean;
 }
 
@@ -367,10 +321,6 @@ function serverSnapshot(): string {
   return '[]';
 }
 
-/**
- * The New Task draft slot a staged replacement hands off to. Subscribe to
- * draft writes directly: edits need not also change a continuation record.
- */
 function subscribeHandoffDraft(listener: () => void): () => void {
   return subscribeGuestDraft(CHAT_SHELL_SESSION_ID, listener);
 }
@@ -406,12 +356,9 @@ export function useTryItSignInContinuation(
     transcriptPendingChatIds,
     webCore,
   } = input;
-  // Keyed by account and request, so an account change never carries a
-  // phase (or a cancellation) to another account's record.
   const [setupPhases, setSetupPhases] = useState<
     Readonly<Record<string, CloudTryItSetupPhase>>
   >({});
-  // Re-derive after any write here or in another tab.
   const snapshot = useSyncExternalStore(
     subscribeTryItContinuations,
     readTryItContinuationSnapshot,
@@ -485,8 +432,6 @@ export function useTryItSignInContinuation(
     ],
   );
 
-  // A signed-in launch that needs account setup keeps its continuation,
-  // only for its own unresolved chat.
   useEffect(() => {
     if (account !== 'signed-in' || !accountKey || !shell) return;
     for (const summary of shell.chatSummaries) {
@@ -543,8 +488,6 @@ export function useTryItSignInContinuation(
       .catch(() => markTryItSendFailed(chatExternalId));
   }, []);
   const attempted = useRef(new Set<string>());
-  // A run that found no online connection runs again on the next connection,
-  // keyed by its generation so a drop and reconnect is a new key.
   const webCoreLive = useSyncExternalStore(
     useCallback(
       (listener: () => void) => webCore?.subscribe(listener) ?? noop,
@@ -556,7 +499,6 @@ export function useTryItSignInContinuation(
     },
     serverOffline,
   );
-  // null while the shell loads, so loading to an empty chat list reruns too.
   const shellReadiness =
     shell === null
       ? null
@@ -568,9 +510,6 @@ export function useTryItSignInContinuation(
           .join('|');
   useEffect(() => {
     if (account !== 'signed-in' || !accountKey) return;
-    // Settled records never run, so they never need the runner chunk. A
-    // setup-required record waits in its chat, and runs only once that chat
-    // is gone so it can leave New Task's notice (CAN-10281).
     const loadedShell = latest.current.shell;
     const candidates = [...records.values()].filter(
       (record) =>
@@ -648,9 +587,6 @@ export function useTryItSignInContinuation(
           record.capability,
           records.get(chatExternalId)?.capability ?? record.capability,
         );
-      // Read and write run in one synchronous step, so only the call that
-      // performs the write runs it here; another tab's concurrent write is
-      // settled by the runner's lock.
       if (!waiting(readTryItContinuation(chatExternalId))) return false;
       const resumed = updateTryItContinuation(
         chatExternalId,
@@ -659,8 +595,6 @@ export function useTryItSignInContinuation(
           waiting(record) ? resumeTryItContinuationAfterSetup(record) : record,
       );
       if (resumed?.status !== 'pending') return false;
-      // The recovery effect may already have attempted this request id, so
-      // the run is explicit rather than left to that effect.
       run(chatExternalId);
       return true;
     },
@@ -673,7 +607,6 @@ export function useTryItSignInContinuation(
           (record) =>
             record.destinationAccountKey === accountKey &&
             record.status !== 'completed' &&
-            // New Task owns the next step: its draft is ready to send.
             !(
               record.status === 'pending' &&
               ownsStagedTryItDraft(record, handoffDraft, accountKey)

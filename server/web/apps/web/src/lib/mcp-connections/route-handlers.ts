@@ -55,10 +55,8 @@ const startSchema = z
       .strict()
       .optional(),
     returnTo: z.string().max(4096).optional(),
-    /** The starting tab's id for this sign-in (REG-3030). */
     attemptId: z.string().refine(isMcpSignInAttemptId).optional(),
     displayName: z.string().trim().min(1).max(120).optional(),
-    /** The account's name (CAN-6226), such as its workspace. */
     label: z
       .string()
       .trim()
@@ -124,7 +122,6 @@ function json(value: unknown, status = 200): Response {
     headers: { 'Cache-Control': 'no-store' },
   });
 }
-/** A refused body; a header problem names the refused header when known. */
 function invalidBody(raw: unknown, error: z.ZodError): Response {
   return json(
     error.issues.some((issue) => issue.path[0] === 'headers')
@@ -189,16 +186,12 @@ export function connectionRoute(
         return json(response);
       }
       if (action === 'disconnect') {
-        // `?remove=1` deletes the row instead of keeping it disconnected.
         if (new URL(request.url).searchParams.get('remove') === '1')
           await removeConnection(auth.user, params.id);
         else await disconnect(auth.user, params.id);
         return json({ ok: true });
       }
       if (action === 'abandon') {
-        // A failed sign-in's own cleanup removes the account it added only
-        // while it never connected (`connection_connected` otherwise). Its
-        // own route, so a server without it answers 404 and changes nothing.
         await removeConnection(auth.user, params.id, { unlessConnected: true });
         return json({ ok: true });
       }
@@ -245,7 +238,6 @@ export function connectionRoute(
           { error: error.code, code: error.code },
           error.code === 'transient' ? 503 : 400,
         );
-      // Do not let the generic route logger serialize arbitrary upstream errors.
       return json({ error: 'connection_failed' }, 500);
     }
   };

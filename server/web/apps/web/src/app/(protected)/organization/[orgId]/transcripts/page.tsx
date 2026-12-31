@@ -9,10 +9,6 @@ interface TranscriptsSessionsPageProps {
   params: Promise<{ orgId: string }>;
 }
 
-/**
- * `/organization/[orgId]/transcripts`: the Sessions view. Owners only; anyone
- * else gets not found. The rows load through the settings operations.
- */
 export default async function TranscriptsSessionsPage({
   params,
 }: TranscriptsSessionsPageProps): Promise<JSX.Element> {

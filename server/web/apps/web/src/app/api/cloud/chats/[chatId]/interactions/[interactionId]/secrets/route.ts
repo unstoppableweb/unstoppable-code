@@ -15,7 +15,6 @@ interface RouteContext {
   params: Promise<{ chatId: string; interactionId: string }>;
 }
 
-/** The body: `core.chat.secretRequest.submit` params without the ids the path names. */
 const bodySchema = CoreChatSecretRequestSubmitParamsSchema.omit({
   chatId: true,
   interactionId: true,
@@ -27,22 +26,12 @@ function refusal(status: number, error: string, extra: object = {}): Response {
   return Response.json({ error, ...extra }, { status, headers: NO_STORE });
 }
 
-/**
- * Answers the chat agent's secret request (`RequestSecrets`) with the
- * person's values or a decline, as `core.chat.secretRequest.submit` does
- * over the web core: a signed-in person who may send in the chat, with the
- * feature on for them. The values go to Agentic Core's encrypted store; the
- * body is never logged and no answer carries a value. A retry with the same
- * `submissionId` replays the first answer; any other answer to a settled
- * request gets 409 `INTERACTION_ALREADY_RESOLVED`.
- */
 export const POST = cloudRoute(
   'chats/[chatId]/interactions/[interactionId]/secrets',
   async (request: Request, context: RouteContext) => {
     const { chatId, interactionId } = await context.params;
     if (interactionId.trim().length === 0 || interactionId.length > 512)
       return jsonError(400, 'invalid interactionId');
-    // Parsed without echoing a value: a refusal names no field content.
     const body = bodySchema.safeParse(await request.json().catch(() => null));
     if (!body.success) return refusal(400, 'invalid secret submission');
     if (body.data.action === 'decline' && body.data.values !== undefined)

@@ -1,13 +1,11 @@
 import { CoreChatTranscriptPageResultSchema } from './transcript';
 
-/** One stored child row, with the fields shared readers present narrowed. */
 export interface CoreChatChildPageRow {
   readonly id: string;
   readonly role: 'user' | 'assistant' | 'system';
   readonly timestamp: number;
   readonly truncated?: true;
   readonly blocksPaged?: { readonly blockCount: number };
-  /** The row as read; each host validates it against its own message model. */
   readonly row: unknown;
 }
 
@@ -40,7 +38,6 @@ function isBlockCount(value: unknown): value is { blockCount: number } {
   );
 }
 
-/** The protocol's catchall fields must be narrowed before presentation. */
 function isReadRow(value: unknown): value is ReadRow {
   return (
     isRecord(value) &&
@@ -56,10 +53,6 @@ function isReadRow(value: unknown): value is ReadRow {
   );
 }
 
-/**
- * Narrows a `core.chat.transcript.page` child stream result for the shared
- * reader; undefined when the result or any row is malformed.
- */
 export function parseCoreChatChildPage(
   value: unknown,
 ): CoreChatChildPage | undefined {

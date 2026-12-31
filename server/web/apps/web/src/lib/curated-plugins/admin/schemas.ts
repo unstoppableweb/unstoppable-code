@@ -1,3 +1,4 @@
+import { urlPreservingText } from '@canopy/protocol/zod-compat';
 import {
   isCuratedCatalogKey,
   isCuratedSkillFilePath,
@@ -5,29 +6,12 @@ import {
 } from '@canopy/protocol/plugin-catalog';
 import { z } from 'zod';
 
-/**
- * Request-body schemas for the curated plugin catalog admin API (reference
- * files, skills, plugins).
- *
- * Every object schema is `.strict()`: that is the unknown-field rejection
- * mechanism for admin writes, and it is what keeps a typo'd field from
- * silently no-op'ing. Bounds mirror the Prisma column widths in
- * `apps/web/prisma/schema.prisma` so a valid body can never fail at the
- * database layer with a truncation error.
- *
- * Style mirrors `@/lib/curated-mcp/admin/schemas`.
- */
-
 const SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const SLUG_MESSAGE = 'Must be a lowercase slug';
 
 const nonEmptyTrimmed = z.string().trim().min(1);
 
-const nullableHttpsUrl = z
-  .string()
-  .url()
-  // Matches the `@db.VarChar(512)` URL columns so an over-long URL is a 400
-  // rather than a Postgres truncation error surfacing as a 500.
+const nullableHttpsUrl = urlPreservingText()
   .max(512)
   .refine(
     (value) => {
@@ -48,7 +32,6 @@ const nullableHttpsUrl = z
   )
   .nullable();
 
-/** Stable public identifier for a catalog row (`@db.VarChar(64)`). */
 export const slugKeySchema = nonEmptyTrimmed
   .max(64)
   .regex(SLUG_PATTERN, SLUG_MESSAGE)
@@ -56,11 +39,6 @@ export const slugKeySchema = nonEmptyTrimmed
     message: 'Must not use a Windows reserved device name',
   });
 
-/**
- * Relative POSIX path of a file inside a curated skill directory. The path
- * safety rule itself lives in the protocol package so the web admin API and
- * the desktop sync engine agree on exactly which paths are writable.
- */
 export const skillFilePathSchema = z
   .string()
   .trim()
@@ -70,10 +48,6 @@ export const skillFilePathSchema = z
       'Must be a relative POSIX path without a leading "/", backslashes, empty segments, or "."/".." segments',
   });
 
-/**
- * File content is hashed byte-for-byte and written to disk verbatim by the
- * desktop sync engine, so it is never trimmed.
- */
 const fileContentSchema = z.string().max(500_000);
 
 const internalNotesSchema = z.string().trim().max(50_000).nullable().optional();
@@ -84,11 +58,6 @@ const sourceSchema = nonEmptyTrimmed
   .optional();
 const sourceIdSchema = nonEmptyTrimmed.max(160).nullable().optional();
 
-/**
- * One file in a curated skill: either inline content or a mount of a shared
- * `CuratedReferenceFile`, never both (mirrors the SQL CHECK on
- * `curated_skill_files`).
- */
 export const skillFileInputSchema = z
   .object({
     path: skillFilePathSchema,
@@ -180,7 +149,6 @@ function requireUniqueKeys(
   }
 }
 
-/** Create-time rule: `source` and `sourceId` are a single identity pair. */
 function requireSourcePairOnCreate(
   value: { source?: string | null; sourceId?: string | null },
   context: z.RefinementCtx,
@@ -196,7 +164,6 @@ function requireSourcePairOnCreate(
   }
 }
 
-/** Patch-time rule: patch both, and clear both or neither. */
 function requireSourcePairOnUpdate(
   value: { source?: string | null; sourceId?: string | null },
   context: z.RefinementCtx,
@@ -221,18 +188,9 @@ function requireSourcePairOnUpdate(
   }
 }
 
-// ---------------------------------------------------------------------------
-// Reference files
-// ---------------------------------------------------------------------------
-
 const referenceFileCommonFields = {
   description: z.string().trim().max(256).nullable().optional(),
-  /** A reference file exists to be mounted, so empty content is a mistake. */
   content: fileContentSchema.min(1),
-  /**
-   * INTERNAL USE ONLY. Admin services/routes may expose this field to
-   * authenticated admins; public catalog projections must never select it.
-   */
   internalNotes: internalNotesSchema,
 };
 
@@ -243,15 +201,10 @@ export const createCuratedReferenceFileBodySchema = z
   })
   .strict();
 
-/** No rename in v0: `key` is intentionally absent from the patch shape. */
 export const updateCuratedReferenceFileBodySchema = z
   .object(referenceFileCommonFields)
   .partial()
   .strict();
-
-// ---------------------------------------------------------------------------
-// Skills
-// ---------------------------------------------------------------------------
 
 const skillCommonFields = {
   name: nonEmptyTrimmed.max(96),
@@ -260,10 +213,6 @@ const skillCommonFields = {
   active: z.boolean().optional(),
   source: sourceSchema,
   sourceId: sourceIdSchema,
-  /**
-   * INTERNAL USE ONLY. Admin services/routes may expose this field to
-   * authenticated admins; public catalog projections must never select it.
-   */
   internalNotes: internalNotesSchema,
 };
 
@@ -275,16 +224,11 @@ export const createCuratedSkillBodySchema = z
   .strict()
   .superRefine(requireSourcePairOnCreate);
 
-/** `files`, when present, replaces the skill's entire file set. */
 export const updateCuratedSkillBodySchema = z
   .object(skillCommonFields)
   .partial()
   .strict()
   .superRefine(requireSourcePairOnUpdate);
-
-// ---------------------------------------------------------------------------
-// Plugins
-// ---------------------------------------------------------------------------
 
 const pluginCommonFields = {
   name: nonEmptyTrimmed.max(96),
@@ -299,10 +243,6 @@ const pluginCommonFields = {
   categories: z.array(nonEmptyTrimmed.max(64)).max(32).optional(),
   popular: z.boolean().optional(),
   recommendationScope: z.enum(['UNIVERSAL', 'ROLES', 'NONE']).optional(),
-  /**
-   * Onboarding role ids (kebab-case, as the wizard emits them). Mapped onto the
-   * `ProfileRole` enum by the admin service.
-   */
   roles: z.array(z.enum(PROFILE_ROLES)).max(PROFILE_ROLES.length).optional(),
   active: z.boolean().optional(),
   sortOrder: z.number().int().optional(),
@@ -311,19 +251,9 @@ const pluginCommonFields = {
   brands: z.array(curatedPluginBrandLinkSchema).max(64).optional(),
   source: sourceSchema,
   sourceId: sourceIdSchema,
-  /**
-   * INTERNAL USE ONLY. Admin services/routes may expose this field to
-   * authenticated admins; public catalog projections must never select it.
-   */
   internalNotes: internalNotesSchema,
 };
 
-/**
- * Keeps `recommendationScope` and `roles` from disagreeing. `ROLES` with no
- * roles is functionally `NONE` while looking targeted in the admin UI, and
- * roles under any other scope are silently ignored — both are authoring
- * mistakes worth surfacing at the boundary rather than storing.
- */
 function requireCoherentRoleTargeting(
   value: { recommendationScope?: string; roles?: string[] },
   context: z.RefinementCtx,
@@ -389,10 +319,6 @@ export const createCuratedPluginBodySchema = z
     requireSourcePairOnCreate(value, context);
   });
 
-/**
- * `skills`, `mcpServers`, and `brands`, when present, each replace the
- * corresponding link set wholesale.
- */
 export const updateCuratedPluginBodySchema = z
   .object(pluginCommonFields)
   .partial()

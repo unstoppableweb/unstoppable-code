@@ -14,7 +14,6 @@ interface MarketplaceMutationTargets {
   readonly remove: ReadonlySet<string>;
 }
 
-/** Project the targets the current ready rows expose to Marketplace mutations. */
 export function marketplaceMutationTargets(
   entryStatusStates: InstalledEntryStatusStates,
   canUninstall: boolean,
@@ -44,7 +43,6 @@ interface MarketplaceCommandBinding extends MarketplaceMutationTargets {
   readonly uninstallInstalled: InstalledItemStatusController['uninstall'];
 }
 
-/** Dispatch only against the current committed authority for the row. */
 export function dispatchMarketplaceStatus(
   authorized: MarketplaceCommandBinding,
   current: MarketplaceCommandBinding | null,
@@ -62,12 +60,6 @@ export function dispatchMarketplaceStatus(
   return setInstalledStatus(target, status);
 }
 
-/**
- * Dispatch only against the current committed authority for the row. The
- * `companions` are the linked copies the confirmation listed (CAN-9864):
- * they fold under the item's row and have no row of their own here, so the
- * computer alone guards them, removing only copies the item still links.
- */
 export function dispatchMarketplaceUninstall(
   authorized: MarketplaceCommandBinding,
   current: MarketplaceCommandBinding | null,

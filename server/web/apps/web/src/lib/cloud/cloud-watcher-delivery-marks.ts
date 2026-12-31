@@ -5,16 +5,6 @@ import { canonicalizeUuid, isUuid } from '@/lib/uuid';
 
 const DEFAULT_WATCHER_KIND = 'Watcher';
 
-/**
- * The watcher marks of a chat's user messages that are fired-watcher
- * deliveries, by client request id. Core's v1 message reads omit the hidden
- * event item a protocol-2 transcript reads the mark from, so a delivery is
- * recognized by its request id instead: the id of an arm of one of the chat's
- * own watchers, which Canopy derives from the watcher's internal id (and,
- * for a notification that left it armed, how many it delivered before). A
- * message another participant of a shared chat posted under that id is never
- * one, since only the owner's turns deliver watchers.
- */
 export async function cloudWatcherDeliveryMarks(
   chat: { readonly chatId: string; readonly userId: number },
   clientRequestIds: readonly string[],
@@ -43,7 +33,6 @@ export async function cloudWatcherDeliveryMarks(
   });
   const marks = new Map<string, ChatWatcherFiredInfo>();
   for (const watcher of watchers) {
-    // The count never resets, so every arm's notifications fall under it.
     const lastFiredArm =
       watcher.firedAt === null && watcher.deliveryCount === 0
         ? watcher.armGeneration - 1

@@ -1,16 +1,6 @@
 import { withoutAutomationOwnedPipelines } from '../workflows/workflow-library-model';
 import { installedShareUpdateAvailable } from './installed-share-provenance';
 import type { ResourceOwner } from '@canopy/protocol/resource-owner';
-/**
- * Unified capability marketplace projection (CAN-1080 / API-2153 / CAN-1565).
- * A PURE projection over already-loaded desktop data — no React, no IPC, no
- * side effects. Every function here is deterministic given its inputs and
- * never mutates them.
- *
- * See `docs/planning/2026-08-17-plugins-discovery-redesign/design.md` for the
- * design decisions this module implements (unified entry shape, dedup rules,
- * search bands).
- */
 import {
   curatedMcpDesktopOnly,
   curatedMcpProviderOnly,
@@ -147,12 +137,6 @@ import {
   modelPresetSearchAlias,
 } from '@canopy/ui-shared/lib/model-preset-labels';
 
-// ---------------------------------------------------------------------------
-// Public types — verbatim per the task brief; later tasks depend on these
-// exact names.
-// ---------------------------------------------------------------------------
-
-// Shared with the connector rows so "what do we advertise" has one answer.
 import {
   buildProviderConnectorRows,
   providerConnectorCatalogEntry,
@@ -187,7 +171,6 @@ export type {
 } from '@canopy/protocol/unified-entry';
 export type { UnifiedPluginEntry } from '@canopy/ui-shared';
 
-/** Structural marketplace row required by the pure unified projection. */
 export interface UnifiedMarketplacePluginInput extends Pick<
   PluginInfo,
   | 'name'
@@ -209,7 +192,6 @@ export interface UnifiedMarketplacePluginInput extends Pick<
   | 'harnessInstalls'
 > {
   marketplaceId: string;
-  /** Local inventory only. Never used as a cross-provider key on its own. */
   sourcePath?: string;
   curated?: boolean;
   recommended?: boolean;
@@ -217,34 +199,17 @@ export interface UnifiedMarketplacePluginInput extends Pick<
     PluginDetails,
     'skills' | 'mcpServers' | 'commands' | 'agents'
   > | null;
-  /** Browser summaries collapse provider-specific install state to one bit. */
   installed?: boolean;
-  /** Paired inventory's aggregate classification when harness rows are absent. */
   compactInstallHint?: boolean;
-  /** Whether this listing can use the host's existing Browse install action. */
   browseInstallAvailable?: boolean;
-  /**
-   * The plugin package's own source URL, for hosts whose rows carry no
-   * `externalSource` (the Portal's sanitized projection). Distinct from the
-   * marketplace's repository URL.
-   */
   externalSourceUrl?: string;
   marketplacePackageSourceUrl?: string;
-  /** Bundled MCP servers, for hosts whose rows carry no `details`. */
   bundledMcpServers?: readonly UnifiedBundledMcpServerInput[];
-  /** Bundled skills, for hosts whose rows carry no `details` (CAN-4844). */
   bundledSkills?: readonly Pick<PluginSkillInfo, 'name' | 'description'>[];
-  /** The host's harness rows for this plugin (New Customize). */
   harnessRows?: readonly UnifiedEntryHarnessRow[];
-  /**
-   * The saved companion links as record keys, for hosts whose rows carry no
-   * `harnessInstalls` (the Portal projection, CAN-9832). Read through
-   * `readCompanionLinkKeys`; ignored when `harnessInstalls` is present.
-   */
   companionKeys?: readonly string[];
 }
 
-/** An MCP server a plugin bundles, without command, args, or env. */
 export interface UnifiedBundledMcpServerInput {
   name: string;
   type: 'command' | 'http';
@@ -261,15 +226,9 @@ export interface UnifiedMarketplaceInput
       >
     > {
   plugins: UnifiedMarketplacePluginInput[];
-  /**
-   * A cloud system catalog: the server names it, not its manifest, so its id
-   * alone says whether it is official. Every other marketplace is official
-   * only when its source confirms it (`verifiedOfficialMarketplaceProvider`).
-   */
   systemCatalog?: true;
 }
 
-/** The official provider whose listing a marketplace is (CAN-8510). */
 function marketplaceOfficialProvider(
   marketplace: UnifiedMarketplaceInput,
 ): 'Claude' | 'Codex' | undefined {
@@ -293,61 +252,33 @@ export type UnifiedInstalledSkillInput = Pick<
       | 'harnessCompatibility'
     >
   > & {
-    /** Existing browser-safe author-side identity supplied by the Portal. */
     shareRemoteId?: string;
-    /** Current source hash resolved independently of the paginated browse list. */
     sourceContentHash?: string;
   };
 
-/**
- * A pipeline row. Desktop local rows link to their own share through
- * `remote`; the Portal supplies the same browser-safe link as
- * `shareRemoteId`, with that share's audience in `shareScope` (the skills
- * precedent is {@link UnifiedInstalledSkillInput}).
- */
 export type UnifiedPipelineInput = PipelineInfo & { shareRemoteId?: string };
 
-/**
- * A local Collection row. Desktop links its own share through `remote`; the
- * Portal supplies `shareRemoteId`.
- */
 export type UnifiedCollectionInput = CollectionIndexEntry & {
   shareRemoteId?: string;
 };
 
-/**
- * Structural local automation row. `@canopy/ui-app` cannot import the desktop
- * `ScheduledActivity`, so the host maps its automations onto this shape.
- */
 export interface UnifiedLocalAutomationInput {
-  /** Local scheduled-activity id. */
   id: string;
   name: string;
-  /** One line saying when it runs and what it does. */
   description: string;
-  /** Team share this automation was published as, when the user shared it. */
   sharedRemoteId?: string;
-  /** Where this copy was installed from, when it was installed. */
   installedFrom?: {
-    /** Team-share id, public-share id, or curated key, per `sourceKind`. */
     remoteId: string;
     contentHash: string;
-    /** Absent means a team share. */
     sourceKind?: 'shared' | 'public' | 'curated';
   };
-  /** Current source hash resolved independently of the paginated browse list. */
   sourceContentHash?: string;
-  /** Trigger, action, last run and on/off for the Customize Workflows row. */
   readonly workflow?: Pick<
     UnifiedWorkflowFacets,
     'triggerText' | 'summary' | 'lastRun' | 'enabled'
   >;
 }
 
-/**
- * Cached MCP status a host supplies. Desktop status entries and the Portal's
- * redacted row projection (with its row id as `serverId`) both satisfy it.
- */
 export interface UnifiedMcpStatusInput {
   serverId: string;
   connectionStatus: McpServerStatusEntry['connectionStatus'];
@@ -363,75 +294,37 @@ export interface UnifiedMcpStatusInput {
 }
 
 export interface UnifiedEntryInputs {
-  /** Authenticated account id in the shared summaries' creator namespace. */
   viewerId?: string | null;
   personalOrganizationId?: string | null;
   curatedPlugins: CuratedPluginEntry[];
-  /** Customize keeps each provider listing addressable from the grouped row. */
   retainProviderListings?: boolean;
   marketplaces: UnifiedMarketplaceInput[];
   installedSkills: UnifiedInstalledSkillInput[];
   mcpServers: McpServerIndexEntry[];
   mcpStatuses: UnifiedMcpStatusInput[];
   curatedMcpServers: CuratedMcpServerEntry[];
-  /** Per-provider connector reads; empty until they resolve. */
   providerConnectors: ProviderConnectorInput[];
   pipelines?: UnifiedPipelineInput[];
-  /**
-   * User pipelines a live automation owns (CAN-4551); each is listed under
-   * its automation instead of as a pipeline.
-   */
   ownedPipelineIds?: ReadonlySet<string>;
-  /**
-   * Newest run per pipeline id; a listed id with no run maps to null.
-   * Omitted when the host has no run data (or has not loaded it yet).
-   */
   pipelineLastRuns?: ReadonlyMap<string, WorkflowLastRun | null>;
-  /** Host-specific reason a manually runnable pipeline entry cannot run. */
   pipelineRunUnavailable?: ReadonlyMap<string, string>;
   localCollections?: UnifiedCollectionInput[];
   sharedSkills?: SharedSkillSummary[];
   sharedCollections?: SharedCollectionSummary[];
-  /**
-   * What the public links of Collections installed from them publish now,
-   * keyed by `publicCollectionFreshnessKey` (CAN-10145).
-   */
   publicCollectionShares?: ReadonlyMap<string, PublicCollectionShareFreshness>;
   localAutomations?: UnifiedLocalAutomationInput[];
   sharedAutomations?: SharedAutomationSummary[];
   curatedAutomations?: CuratedAutomationSummary[];
-  /** Pipeline templates from the cloud's curated catalog. */
   curatedPipelines?: CuratedPipelineSummary[];
-  /**
-   * List every shared automation even when a local copy or source exists.
-   * Only the Automations tab's "Shared by me" facet sets it, so the user's
-   * own share appears beside the local automation it was published from.
-   */
   skipLocalAutomationDedupe?: boolean;
-  /** New section hosts keep installed catalog rows in Browse as well. */
   retainAutomationCatalogEntries?: boolean;
-  /**
-   * The host's complete local agent inventory; omitted while the Agents flag
-   * is off or when the host has no local agents to supply.
-   */
   localAgents?: UnifiedLocalAgentInput[];
-  /** Agents shared with the viewer; omitted while the Agents flag is off. */
   sharedAgents?: SharedAgentSummary[];
-  /** Plugin references shared with the viewer. */
   sharedPlugins?: SharedPluginSummary[];
-  /** Project templates shared with the viewer's teams and organizations. */
   sharedBlueprints?: WorkspaceTemplateShareSummary[];
   appName?: string;
-  /**
-   * Fold a curated plugin that declares exactly one curated MCP key into that
-   * key's integration card (REG-3033). Only a host whose MCP detail can
-   * install the folded plugin opts in; a host whose card detail cannot keeps
-   * the plugin's own card so it stays reachable and installable.
-   */
   foldSingleKeyPlugins?: boolean;
-  /** New Customize All search exposes plugins as their own install targets. */
   customizeAllSearch?: boolean;
-  /** Confirmed browser-session changes for the selected computer's curated plugins. */
   curatedPluginSessionInstalls?: ReadonlyMap<string, boolean>;
 }
 
@@ -440,7 +333,6 @@ export interface RankedResults {
   curatedPlugins: UnifiedPluginEntry[];
   curatedApps: UnifiedPluginEntry[];
   marketplace: UnifiedPluginEntry[];
-  /** Plugin references shared with the viewer, apart from the catalog. */
   sharedPlugins: UnifiedPluginEntry[];
   skills: UnifiedPluginEntry[];
   pipelines: UnifiedPluginEntry[];
@@ -450,24 +342,6 @@ export interface RankedResults {
   projectTemplates: UnifiedPluginEntry[];
 }
 
-/**
- * Project the curated marketplace row back into catalog-entry shape for the
- * unified projection.
- *
- * The curated **plugin** catalog is fetched, hashed, and materialized entirely
- * in the main process (`main/plugins/curated-plugin-catalog.ts`); the renderer
- * has no `CuratedPluginEntry` accessor and this change adds no IPC. What the
- * renderer does receive is the synced `curated/cloud` marketplace row, whose
- * `PluginInfo` entries carry the catalog's display metadata (`displayName`,
- * `description`, `category`, `author`) plus the per-user `recommended` flag
- * that the curated scan copies out of the managed marketplace manifest.
- *
- * Fields the row genuinely cannot carry (`contentHash`,
- * `sortOrder`, `updatedAt`, `popular`) are filled with inert defaults — the
- * projection never reads them. `key` is the plugin `name`, which is exactly the
- * join key `buildUnifiedPluginEntries` uses to merge a catalog entry with its
- * marketplace row.
- */
 export function curatedCatalogFromMarketplaces(
   marketplaces: UnifiedMarketplaceInput[],
 ): CuratedPluginEntry[] {
@@ -506,10 +380,6 @@ export function curatedCatalogFromMarketplaces(
   });
 }
 
-// ---------------------------------------------------------------------------
-// Shared helpers
-// ---------------------------------------------------------------------------
-
 const NEUTRAL_PROVIDER_SUPPORT: { claude: boolean; codex: boolean } = {
   claude: true,
   codex: true,
@@ -540,10 +410,6 @@ function sharedOwnershipLabel(
   return [ownerLabel, scopeLabel].filter(Boolean).join(' · ') || undefined;
 }
 
-/**
- * The ownership label of a local row the viewer's own loaded share folds
- * into. A private (public-link) share reads `Shared`, not the viewer's name.
- */
 function authorShareOwnershipLabel(share: {
   owner?: ResourceOwner;
   shareScope?: string;
@@ -553,10 +419,6 @@ function authorShareOwnershipLabel(share: {
     : sharedOwnershipLabel(share.owner, share.shareScope);
 }
 
-/**
- * The team or organization a shared row is shared with, read from its owner.
- * A personal owner (a private or public share) names no narrower audience.
- */
 function sharedWithFromOwner(
   owner: ResourceOwner | undefined,
 ): Pick<UnifiedPluginEntry, 'sharedWith'> {
@@ -573,10 +435,6 @@ function sharedWithFromOwner(
   };
 }
 
-/**
- * For each share the viewer created that exactly one local row links to, the
- * index of that row (see `authorLinkedLocalIndex`), keyed by share id.
- */
 function authorLinkedLocals<TShare>(
   shares: readonly TShare[],
   shareKey: (
@@ -596,20 +454,11 @@ function authorLinkedLocals<TShare>(
   return linked;
 }
 
-/** Which providers a capability can actually run on. */
 export interface CapabilityReach {
   claude: boolean;
   codex: boolean;
 }
 
-/**
- * `PluginProviderSupport` uses per-facet mode strings; every consumer of this
- * module only needs a boolean per provider. Codex `'compat'` still counts as
- * supported — the compatibility layer makes the plugin usable from Codex.
- *
- * Exported so the plugin picker derives reach the same way this page does,
- * instead of re-deriving it from the mode strings and drifting.
- */
 export function capabilityReach(
   support: PluginProviderSupport,
 ): CapabilityReach {
@@ -619,16 +468,6 @@ export function capabilityReach(
   };
 }
 
-/**
- * Whether `a` reaches every provider `b` does, so dropping `b` in favour of
- * `a` takes nothing away.
- *
- * Exported because the picker collapses the same duplicates this page does and
- * must not use a different rule: a Claude-only copy and a Codex-only copy both
- * "reach one provider", so a plain first-wins tie-break lets marketplace order
- * decide which survives, and whichever loses takes that capability away
- * entirely from users of its provider.
- */
 export function capabilityCovers(
   a: CapabilityReach,
   b: CapabilityReach,
@@ -642,12 +481,6 @@ function pluginProviderSupport(
   return capabilityReach(plugin.providerSupport);
 }
 
-/**
- * The catalog item's own compatibility metadata, computed at ingestion or
- * refresh, as an optional row fact. The projection only validates and carries
- * it: invalid or unsupported versions read as unknown, and the row and its
- * `providerSupport` fallback stay exactly as they were.
- */
 function harnessCompatibilityFact(
   value: unknown,
 ): Pick<UnifiedPluginEntry, 'harnessCompatibility'> {
@@ -683,26 +516,16 @@ function isCuratedMarketplace(marketplace: UnifiedMarketplaceInput): boolean {
   );
 }
 
-// ---------------------------------------------------------------------------
-// Rule 1 — curated plugins: catalog entry + curated/cloud marketplace row.
-// ---------------------------------------------------------------------------
-
 function findCuratedMarketplace(
   marketplaces: UnifiedMarketplaceInput[],
 ): UnifiedMarketplaceInput | undefined {
   return marketplaces.find(isCuratedMarketplace);
 }
 
-/** Distinct curated MCP keys a plugin declares, in declaration order. */
 function pluginCuratedMcpKeys(entry: CuratedPluginEntry): string[] {
   return Array.from(new Set(entry.mcpServers));
 }
 
-/**
- * Whether the user installed this curated plugin. Provider install state is
- * the answer when the row carries it. Search also accepts recorded and synced
- * harness installs. A cached listing alone can still open the legacy detail.
- */
 function curatedPluginInstalled(
   row: UnifiedMarketplacePluginInput | undefined,
   requireInstallEvidence = false,
@@ -718,7 +541,6 @@ function curatedPluginInstalled(
     : row.installed === true;
 }
 
-/** Install facts shared by New Customize search, detail and inventory sync. */
 export function hasCuratedPluginInstallEvidence(
   row: Pick<
     UnifiedMarketplacePluginInput,
@@ -748,17 +570,9 @@ export function hasCuratedPluginInstallEvidence(
 
 interface CuratedPluginProjection {
   entries: UnifiedPluginEntry[];
-  /** Plugins folded into the integration card for their one curated key. */
   folded: Map<string, UnifiedEntryFoldedPlugin>;
 }
 
-/**
- * Rule 1 with the REG-3033 fold: a curated plugin that declares exactly one
- * curated MCP key the catalog lists becomes part of that key's integration
- * card instead of a card of its own. A plugin that needs several integrations
- * stays a plugin card with one requirement chip per key, because folding it
- * anywhere would hide the other requirements.
- */
 function buildCuratedPluginEntries(
   curatedPlugins: CuratedPluginEntry[],
   marketplaces: UnifiedMarketplaceInput[],
@@ -777,7 +591,6 @@ function buildCuratedPluginEntries(
   >,
 ): CuratedPluginProjection {
   const curatedMarketplace = findCuratedMarketplace(marketplaces);
-  // The curated marketplace's maker publishes a plugin with no author.
   const curatedOwner =
     curatedMarketplace?.ownerName?.trim() || appName?.trim() || undefined;
   const rowsByPluginName = new Map<string, UnifiedMarketplacePluginInput>();
@@ -807,17 +620,12 @@ function buildCuratedPluginEntries(
       keys.length === 1 &&
       onlyKey !== undefined &&
       curatedMcpByKey.has(onlyKey);
-    // One key, one card: the first plugin to claim a key folds into it. A
-    // later plugin for the same key keeps its own card, naming the
-    // integration it needs, rather than vanishing behind the first.
     if (foldable && !folded.has(onlyKey)) {
       folded.set(onlyKey, {
         key: entry.key,
         name,
         skills: entry.skills.length,
         installed: searchInstalled ?? curatedPluginInstalled(row),
-        // Its record joins the card's, so its warnings and a harness set up
-        // later reach it (CAN-6817).
         ...pluginHarnessInstallsFact(installedRow),
       });
       continue;
@@ -867,12 +675,7 @@ function buildCuratedPluginEntries(
         agents: 0,
       },
       providerSupport,
-      // The catalog entry's own metadata; the marketplace row is not a
-      // revision-matched source for it, so it never fills a gap here.
       ...harnessCompatibilityFact(entry.harnessCompatibility),
-      // The installed copy's harness names, for the uninstall list only: a
-      // harness no provider flag covers still shows (CAN-7547). Not
-      // `harnessRows`, which would displace the catalog's Works with data.
       ...(installedNames.length > 0
         ? { installedHarnessNames: installedNames }
         : {}),
@@ -887,11 +690,6 @@ function buildCuratedPluginEntries(
   return { entries, folded };
 }
 
-// ---------------------------------------------------------------------------
-// Rules 2 & 5 — MCP server entries: curated-catalog merge, and local-only.
-// ---------------------------------------------------------------------------
-
-/** Portable Portal account rows carry configuration identity without cloud credentials. */
 function accountConfigId(server: McpServerIndexEntry): string | undefined {
   return (
     server.accountConnection?.configId ??
@@ -925,14 +723,6 @@ function mcpStateFromStatus(
 type McpConfigAuthStatus =
   McpServerStatusEntry['configs'][number]['authStatus'];
 
-/**
- * The state an account row's cloud connection lifecycle decides, or
- * `undefined` when the status decides (a connected or non-account row). A
- * pending or disconnected connection is not installed, whatever its status
- * entry says; configuration auth only refines a connected row. A Portal
- * account row can arrive without its connection, and there the desktop's
- * `not_connected` stands for that same pending or disconnected lifecycle.
- */
 function accountLifecycleState(
   server: McpServerIndexEntry,
   ownAuthStatus: McpConfigAuthStatus | undefined,
@@ -959,11 +749,6 @@ function mcpServerState(
   return accountLifecycleState(server, undefined) ?? mcpStateFromStatus(status);
 }
 
-/**
- * The Installed badge for one server, from the same derivation the detail
- * health section uses. An account row reads only its own configuration's
- * status; without one it falls back to the cloud connection state.
- */
 function mcpEntryConnection(
   server: McpServerIndexEntry,
   status: UnifiedMcpStatusInput | undefined,
@@ -993,9 +778,6 @@ function mcpEntryConnection(
     : labels.includes('Connect')
       ? 'connect'
       : undefined;
-  // Status carries no probe result, so a device HTTP server this desktop signs
-  // in to reads as unknown until a check says otherwise; never as `No auth`.
-  // It also reports a disabled config as not_configured, which asks nothing.
   const requirementUnknown =
     badge.status === 'unknown' &&
     server.type === 'http' &&
@@ -1022,7 +804,6 @@ function mcpAppComponents(): UnifiedPluginEntry['components'] {
   return { ...emptyComponents(), mcpServers: 1 };
 }
 
-/** The MCP server's own state. A folded plugin may affect the card separately. */
 export function curatedMcpConnectionState(
   connections: readonly UnifiedEntryConnection[],
   desktopOnly: boolean,
@@ -1037,7 +818,6 @@ export function curatedMcpConnectionState(
   return 'available';
 }
 
-/** How an index row names itself on its integration card. */
 function connectionName(server: McpServerIndexEntry): string {
   const account =
     server.scope === 'account' || server.accountConnection !== undefined;
@@ -1051,20 +831,12 @@ function connectionName(server: McpServerIndexEntry): string {
   return server.name;
 }
 
-/**
- * The state of one connection on a card. Account rows for one key share the
- * provider server id, so a status matched on the id alone handed every
- * connection the first match's state; an account row reads the status entry's
- * own configuration. The connection's lifecycle decides first; the
- * configuration only refines a connected row.
- */
 function connectionState(
   server: McpServerIndexEntry,
   status: UnifiedMcpStatusInput | undefined,
 ): UnifiedEntryState {
   const configId = accountConfigId(server);
   if (status && configId !== undefined && status.configs.length > 0) {
-    // Undefined when the entry describes other configurations, not this one.
     const config = status.configs.find(
       (candidate) => candidate.configId === configId,
     );
@@ -1087,11 +859,6 @@ function authStatusState(authStatus: McpConfigAuthStatus): UnifiedEntryState {
   }
 }
 
-/**
- * Whether a configuration waits for the user to sign in: never connected, or
- * its sign-in expired. An auth error is a failure to fix, not a pending
- * sign-in, so it keeps `Needs attention` (CAN-4840).
- */
 function authStatusAwaitsSignIn(authStatus: McpConfigAuthStatus): boolean {
   switch (authStatus) {
     case 'not_connected':
@@ -1102,7 +869,6 @@ function authStatusAwaitsSignIn(authStatus: McpConfigAuthStatus): boolean {
   }
 }
 
-/** The sign-in half of `mcpServerState`. */
 function serverAwaitsSignIn(
   server: McpServerIndexEntry,
   status: UnifiedMcpStatusInput | undefined,
@@ -1112,7 +878,6 @@ function serverAwaitsSignIn(
   return status?.connectionStatus === 'auth_required';
 }
 
-/** The sign-in half of `connectionState`, read from the same sources. */
 function connectionAwaitsSignIn(
   server: McpServerIndexEntry,
   status: UnifiedMcpStatusInput | undefined,
@@ -1129,11 +894,6 @@ function connectionAwaitsSignIn(
   return serverAwaitsSignIn(server, status);
 }
 
-/**
- * How many sign-ins one installed row is waiting on; the row's chip shows
- * exactly this count. A device row with configurations counts each one that
- * waits for sign-in; any other row counts its own connection.
- */
 function mcpPendingSignIns(
   server: McpServerIndexEntry,
   status: UnifiedMcpStatusInput | undefined,
@@ -1184,7 +944,6 @@ function serverConnection(
 }
 
 interface FoldedConnector extends UnifiedEntryFoldedConnector {
-  /** Providers the connector is linked on, for the card's connection rows. */
   connectedProviders: readonly ('claude' | 'codex')[];
 }
 
@@ -1193,11 +952,6 @@ const PROVIDER_ACCOUNT_LABELS: Record<'claude' | 'codex', string> = {
   codex: 'Codex account',
 };
 
-/**
- * Rule 2 with the REG-3033 fold: one card per curated key carrying every
- * connection to it (account, device, or a provider account) and the plugin
- * that ships its skills.
- */
 function buildCuratedMcpEntry(
   entry: CuratedMcpServerEntry,
   servers: readonly McpServerIndexEntry[],
@@ -1223,13 +977,7 @@ function buildCuratedMcpEntry(
     });
   }
   const desktopOnly = curatedMcpDesktopOnly(entry);
-  // The cloud account never runs a desktop-only server (REG-3035). A
-  // connection made before it was marked stays on the card so its detail can
-  // disconnect it, but it never decides the card's state: it cannot make the
-  // card set up, ask for a cloud reconnect, or stand in for the device
-  // server Add creates.
   const serverState = curatedMcpConnectionState(connections, desktopOnly);
-  // An installed plugin with nothing to run against offers connection setup.
   const state =
     serverState === 'available' && plugin?.installed
       ? 'needs-auth'
@@ -1237,8 +985,6 @@ function buildCuratedMcpEntry(
   const accountBound = connections.some(
     (connection) => connection.binding === 'account',
   );
-  // The sum of what each server's own row would count; provider account
-  // connections never wait for sign-in here.
   const pendingSignIns = servers
     .filter((server) => !desktopOnly || !isAccountServer(server))
     .reduce(
@@ -1253,8 +999,6 @@ function buildCuratedMcpEntry(
   const surface = desktopOnly ? 'desktop' : accountBound ? 'cloud' : undefined;
   const logoUrl =
     entry.logoUrl ?? servers.find((server) => server.logoUrl)?.logoUrl;
-  // One binding has one health; several (Personal and Work) keep theirs on
-  // the detail rather than an invented aggregate.
   const onlyServer = servers.length === 1 ? servers[0] : undefined;
   const connection =
     onlyServer === undefined
@@ -1308,7 +1052,6 @@ function buildCuratedMcpEntry(
     availabilityLabel: availabilityLabel(state),
     components: { ...mcpAppComponents(), skills: plugin?.skills ?? 0 },
     providerSupport: NEUTRAL_PROVIDER_SUPPORT,
-    // The server's own catalog metadata; a folded plugin keeps its own.
     ...harnessCompatibilityFact(entry.harnessCompatibility),
     ...cardHarnessInstallsFact(mcpHarnessInstalls, plugin?.harnessInstalls),
     state,
@@ -1325,8 +1068,6 @@ function buildCuratedMcpEntry(
     accountProxyMcp:
       entry.platformOAuth === true && !desktopOnly ? true : undefined,
     curatedManagedConnection: !curatedMcpProviderOnly(entry) ? true : undefined,
-    // The catalog's editorial pick, independent of platform sign-in. It only
-    // drives the row mark, so it stays out of the `recommended` ranking input.
     ...(entry.recommended === true ? { curatedRecommended: true } : {}),
     recommended: false,
     catalogSortOrder: entry.sortOrder,
@@ -1348,10 +1089,6 @@ function buildCuratedMcpEntry(
   };
 }
 
-/**
- * An integration card's per-harness result: its servers' and its folded
- * plugin's, merged by the shared rule (CAN-6817).
- */
 function cardHarnessInstallsFact(
   mcp: UnifiedEntryHarnessInstalls | undefined,
   plugin: UnifiedEntryHarnessInstalls | undefined,
@@ -1362,7 +1099,6 @@ function cardHarnessInstallsFact(
   return merged === undefined ? {} : { harnessInstalls: merged };
 }
 
-/** One Add's per-harness result (CAN-6815), read only by New Customize. */
 function harnessInstallsFact(
   ...servers: readonly McpServerIndexEntry[]
 ): Pick<UnifiedPluginEntry, 'harnessInstalls'> {
@@ -1371,8 +1107,6 @@ function harnessInstallsFact(
   const records: UnifiedEntryHarnessRecord[] = [];
   for (const server of servers) {
     const record = server.harnessInstalls;
-    // A plugin's ChatGPT app stand-in shows through the plugin's record,
-    // which also adds newly set-up harnesses to it (CAN-6818).
     if (record === undefined || isAccountServer(server)) continue;
     for (const harness of mcpInstalledHarnesses(record)) installed.add(harness);
     for (const failure of mcpFailedHarnessInstalls(record))
@@ -1385,8 +1119,6 @@ function harnessInstallsFact(
       ),
     });
   }
-  // A record with any result stays addressable for a harness set up later
-  // (CAN-6817); the row's lines read only its installed and failed lists.
   if (records.every((record) => record.harnesses.length === 0)) return {};
   return {
     harnessInstalls: {
@@ -1399,10 +1131,6 @@ function harnessInstallsFact(
   };
 }
 
-/**
- * An MCP server's derived publisher (Sergii's Customize QA), for one without
- * a catalog author: the owner of its host (`mcp.sentry.dev` reads "Sentry").
- */
 function mcpDerivedPublisher(
   authorName: string | undefined,
   endpoint: string | undefined,
@@ -1419,8 +1147,6 @@ function buildLocalMcpEntry(
   connection: UnifiedEntryConnectionStatus,
   pendingSignIns: number,
 ): UnifiedPluginEntry {
-  // Account rows for one key share the server id, so the configuration is
-  // part of the identity; a device row's id is already its own.
   const configId = accountConfigId(server);
   return {
     id:
@@ -1464,19 +1190,11 @@ function buildLocalMcpEntry(
       type: 'local-mcp',
       serverId: server.id,
       ...(configId !== undefined ? { configId } : {}),
-      // The catalog can be empty or stale while the bundled mark for this key
-      // ships with the app; keep the key so the logo still resolves.
       ...(server.curatedKey ? { curatedKey: server.curatedKey } : {}),
     },
   };
 }
 
-/**
- * An installed MCP server's identity as its Customize row shows it, for a
- * detail page that reads the server alone (the Portal's MCP page): the same
- * logo chain (curated key, catalog logo) and publisher (the catalog author,
- * else the endpoint's owner) as `buildLocalMcpEntry`.
- */
 export function mcpServerDetailEntry(server: {
   readonly id: string;
   readonly name: string;
@@ -1485,14 +1203,8 @@ export function mcpServerDetailEntry(server: {
   readonly logoUrl?: string;
   readonly curatedKey?: string;
   readonly authorName?: string;
-  /**
-   * The server's row in the synced inventory, which the Customize list
-   * reads: its logo and harness facts, so the page matches the tile.
-   */
   readonly row?: McpServerIndexEntry;
 }): UnifiedPluginEntry {
-  // With the inventory row, the exact builder the Customize list's local MCP
-  // tile comes from, so page and tile cannot disagree.
   if (server.row)
     return buildLocalMcpEntry(
       server.row,
@@ -1531,21 +1243,11 @@ export function mcpServerDetailEntry(server: {
 }
 
 interface CuratedServerGroups {
-  /** Every server for a key, in index order: a Personal and a Work connection are two rows on one card. */
   serversByKey: Map<string, McpServerIndexEntry[]>;
-  /** Curated keys in the order the index first names them. */
   cardOrder: string[];
-  /** Rows no catalog entry claims; each keeps a card of its own. */
   uncurated: McpServerIndexEntry[];
 }
 
-/**
- * Groups the index by curated key. The inventory nests a device file under
- * the account row it shadows, and the picker projection lifts only the copies
- * whose key differs from the row's; a same-key copy is still one of the key's
- * bindings, so it counts on the card. A device id is taken once even where a
- * copy was also lifted to the top level.
- */
 function groupServersByCuratedKey(
   mcpServers: readonly McpServerIndexEntry[],
   curatedByKey: ReadonlyMap<string, CuratedMcpServerEntry>,
@@ -1635,10 +1337,6 @@ function buildMcpAppEntries(
   return [...cards, ...entries];
 }
 
-// ---------------------------------------------------------------------------
-// Rule 3 — non-curated marketplace plugins.
-// ---------------------------------------------------------------------------
-
 function marketplacePluginState(
   plugin: UnifiedMarketplacePluginInput,
 ): UnifiedEntryState {
@@ -1654,36 +1352,16 @@ function marketplacePluginState(
     : 'available';
 }
 
-/** Pixel size requested from GitHub's avatar endpoint. */
 const GITHUB_AVATAR_SIZE_PX = 128;
 
-/**
- * GitHub owner avatar for a repository URL, or nothing if it is not one.
- *
- * Fetching is not done here: the returned URL is handed to the existing
- * main-process image resolver (`useSafeRemoteImageUrl`), which fetches off the
- * renderer, refuses private hosts, caps size and redirects, and hands back an
- * inert data URL.
- */
 export function githubOwnerAvatarUrl(
   repoUrl: string | undefined,
 ): string | undefined {
-  // The owner is validated against a strict handle pattern before it is
-  // interpolated, so nothing can carry a path or query out of that position.
   const owner = githubOwner(repoUrl);
   if (owner === undefined) return undefined;
   return `https://github.com/${owner}.png?size=${String(GITHUB_AVATAR_SIZE_PX)}`;
 }
 
-/**
- * A product-site favicon for catalog records whose provider omitted artwork.
- *
- * The result still goes through the main-process remote-image resolver before
- * it reaches an `<img>`, so the renderer never loads the third-party resource
- * directly. Keeping this as a final fallback means catalog product artwork and
- * bundled marks always win, while every official connector with an author URL
- * avoids dropping all the way to a misleading initial-only avatar.
- */
 function marketplaceProductIconUrl(
   productUrl: string | undefined,
 ): string | undefined {
@@ -1705,22 +1383,6 @@ function marketplaceProductIconUrl(
   return `https://www.google.com/s2/favicons?domain_url=${encodeURIComponent(parsed.toString())}&sz=128`;
 }
 
-/**
- * Bundled mark for a marketplace plugin, when Canopy already ships one.
- *
- * Two cases, both resolved from data rather than from a per-plugin mapping:
- *
- * - Canopy's OWN built-in plugins wear the app's brand mark. They ship inside
- *   the app, so there is no publisher repo to point at, and the brand asset
- *   comes from the runtime rather than a constant so whitelabel builds show
- *   their own mark rather than Canopy's.
- * - Recognizable entries from Codex's built-in marketplace reuse their product
- *   mark. Publisher metadata is not consistent enough to establish identity:
- *   the same official feed may identify the publisher as OpenAI, the connected
- *   product, or omit it. The marketplace id plus the explicit product mapping
- *   below is stable, while an arbitrary plugin merely named `github` cannot
- *   impersonate GitHub.
- */
 function bundledPluginLogo(
   marketplaceId: string,
   plugin: MarketplacePluginLogoInput,
@@ -1729,27 +1391,6 @@ function bundledPluginLogo(
   return logoKey === undefined ? undefined : MCP_BRAND_LOGOS[logoKey];
 }
 
-/**
- * Fallback logo for a marketplace plugin: the avatar of whoever publishes it.
- *
- * Codex catalog entries normally carry their own product logo. Older cached
- * rows and provider catalogs without that field still use this source-derived
- * fallback before the card gives up and renders a monogram.
- *
- * Resolved PER PLUGIN, from the plugin's own source, never from the
- * marketplace that lists it. A marketplace is usually an aggregator:
- * `claude-plugins-official` publishes 286 plugins from 179 different owners
- * (Auth0, CrowdStrike, Adobe, Figma…). Using the marketplace owner would badge
- * every one of those with Anthropic's mark, which is worse than a monogram —
- * a blank tile says nothing, but the wrong logo asserts the wrong provenance.
- *
- * `externalSource.url` is the vendored repo the plugin is pulled from and is
- * the strongest signal; `homepage` covers the plugins that live in the
- * marketplace repo itself (it points at their own subdirectory, so the owner
- * still resolves correctly — including genuinely first-party ones). A plugin
- * with neither keeps its monogram rather than borrowing the marketplace's
- * identity.
- */
 export function pluginOwnerAvatarUrl(
   plugin: Pick<UnifiedMarketplacePluginInput, 'externalSource' | 'homepage'>,
 ): string | undefined {
@@ -1759,24 +1400,11 @@ export function pluginOwnerAvatarUrl(
   );
 }
 
-/** The fields a marketplace listing's mark is resolved from. */
 export type MarketplacePluginLogoInput = Pick<
   UnifiedMarketplacePluginInput,
   'name' | 'author' | 'logoUrl' | 'homepage' | 'externalSource' | 'builtIn'
 >;
 
-/**
- * The mark a non-curated marketplace listing wears, resolved exactly as its
- * card resolves it. Curated listings' cards resolve through
- * `buildCuratedPluginEntries` instead; on the portal the two agree today only
- * through the explicit installed-record logo, without inferring publisher art.
- *
- * Exported because a detail page can load a listing on its own — the web
- * portal's does, by route, and never sees the entry its card was built from.
- * Resolving there by hand is how the portal detail came to show a monogram
- * beside a card wearing the Microsoft 365 mark; sharing the resolver keeps the
- * two from drifting.
- */
 export function marketplacePluginLogo(
   marketplaceId: string,
   plugin: MarketplacePluginLogoInput,
@@ -1788,8 +1416,6 @@ export function marketplacePluginLogo(
     return { logoUrl: plugin.logoUrl };
   }
   if (marketplaceId === CLAUDE_PLUGIN_MARKETPLACE_ID) {
-    // Claude listing homepages can point into Anthropic's marketplace repo,
-    // including for third-party plugins. A catalog URL is not product artwork.
     const logoUrl = plugin.logoUrl?.trim();
     return logoUrl
       ? { logoUrl }
@@ -1812,11 +1438,6 @@ export function marketplacePluginLogo(
   };
 }
 
-/**
- * Official multi-publisher marketplaces and the GitHub org of their own
- * repository. A listing homepage inside that repository names the
- * marketplace, not the plugin's publisher.
- */
 const OFFICIAL_MARKETPLACE_REPO_OWNERS: Readonly<Record<string, string>> = {
   'claude-plugins-official': 'anthropics',
   'openai-curated': 'openai',
@@ -1824,13 +1445,6 @@ const OFFICIAL_MARKETPLACE_REPO_OWNERS: Readonly<Record<string, string>> = {
   'openai-curated-remote': 'openai',
 };
 
-/**
- * New Customize's GitHub avatar for a listing with no art (Sergii's QA, logo
- * step 4): the owner of its package source, then of its GitHub homepage,
- * then, for a single-publisher marketplace, of the marketplace repository.
- * A homepage inside an official marketplace's own repository is skipped for
- * other publishers, so GitLab's plugin never wears Anthropic's avatar.
- */
 function listingGithubAvatar(
   marketplace: UnifiedMarketplaceInput,
   plugin: UnifiedMarketplacePluginInput,
@@ -1854,16 +1468,11 @@ function listingGithubAvatar(
     : undefined;
 }
 
-/** Repository owners whose handle is not their name. */
 const KNOWN_PUBLISHER_HANDLES: Readonly<Record<string, string>> = {
   anthropics: 'Anthropic',
   openai: 'OpenAI',
 };
 
-/**
- * First-party marketplaces whose own plugins (those inside the marketplace
- * repository, with no author of their own) are by the marketplace's maker.
- */
 const FIRST_PARTY_MARKETPLACE_OWNERS: Readonly<Record<string, string>> = {
   'claude-plugins-official': 'Anthropic',
   'openai-curated': 'OpenAI',
@@ -1873,10 +1482,6 @@ const FIRST_PARTY_MARKETPLACE_OWNERS: Readonly<Record<string, string>> = {
   'openai-primary-runtime': 'OpenAI',
 };
 
-/**
- * "vercel-labs" as a publisher name: "Vercel Labs". The listing's own name
- * gives the casing when it is the same word ("DeepWiki").
- */
 function publisherFromHandle(handle: string, properName?: string): string {
   const known = KNOWN_PUBLISHER_HANDLES[handle.toLowerCase()];
   if (known !== undefined) return known;
@@ -1894,13 +1499,6 @@ function publisherFromHandle(handle: string, properName?: string): string {
     .join(' ');
 }
 
-/**
- * Who publishes a marketplace listing (Sergii's Customize QA): the listing's
- * declared author (or its official product's vendor), then the marketplace
- * manifest's owner, then the owner of the package's repository or homepage.
- * An official multi-publisher marketplace (Claude's, Codex's) lists other
- * publishers' plugins, so its own owner is never credited for them.
- */
 function marketplacePluginPublisher(
   marketplace: UnifiedMarketplaceInput,
   plugin: UnifiedMarketplacePluginInput,
@@ -1919,17 +1517,11 @@ function marketplacePluginPublisher(
     (handle !== undefined
       ? publisherFromHandle(handle, plugin.displayName)
       : undefined) ??
-    // A plugin inside a first-party marketplace's own repository.
     (official ? marketplaceOwner : undefined) ??
     FIRST_PARTY_MARKETPLACE_OWNERS[marketplace.id];
   return derived ? { derivedPublisher: derived } : {};
 }
 
-/**
- * One Add for every harness's record for an installed plugin (CAN-6816),
- * read only by New Customize. A record left behind by an uninstalled plugin
- * says nothing.
- */
 function pluginHarnessInstallsFact(
   plugin: UnifiedMarketplacePluginInput | undefined,
 ): Pick<UnifiedPluginEntry, 'harnessInstalls'> {
@@ -1945,8 +1537,6 @@ function pluginHarnessInstallsFact(
     marketplaceId: plugin.marketplaceId,
     pluginName: plugin.name,
   } as const;
-  // Turning Codex compatibility off after Add means Codex no longer runs
-  // it, whatever the record says; the provider facts read it the same way.
   const runs = (harness: HarnessCompatibilityHarness): boolean =>
     harness !== 'codex' || plugin.codexCompatDisabled !== true;
   const installed = itemInstalledHarnesses(record).filter(runs);
@@ -1956,28 +1546,18 @@ function pluginHarnessInstallsFact(
   const harnesses = ITEM_INSTALL_HARNESSES.filter(
     (harness) => record.harnesses[harness] !== undefined,
   );
-  // Every harness skipped still leaves a record a harness set up later is
-  // added to (CAN-6817); the row's lines read only installed and failed.
   if (harnesses.length === 0) return {};
   return {
     harnessInstalls: { installed, failed, records: [{ item, harnesses }] },
   };
 }
 
-/**
- * A plugin's saved companion links as record keys, the one reading both
- * hosts share (CAN-9832): the desktop's saved record through
- * `companionLinkKeys`, or the Portal projection's keys through
- * `readCompanionLinkKeys`, which is the same list `companionLinkKeys` sent.
- * A row with neither (an older desktop, a list over budget) has no links.
- */
 function savedCompanionKeys(plugin: UnifiedMarketplacePluginInput): string[] {
   return plugin.harnessInstalls !== undefined
     ? companionLinkKeys(plugin.harnessInstalls.companions)
     : readCompanionLinkKeys(plugin.companionKeys);
 }
 
-/** The copies an installed plugin's one Add linked to it (saved state). */
 function pluginCompanionLinksFact(
   plugin: UnifiedMarketplacePluginInput | undefined,
 ): Pick<UnifiedPluginEntry, 'companionLinks' | 'companionOwnerKey'> {
@@ -1988,7 +1568,6 @@ function pluginCompanionLinksFact(
   return { companionLinks, companionOwnerKey: pluginRecordKey(plugin) };
 }
 
-/** The key main saves a plugin's one-Add record under. */
 function pluginRecordKey(plugin: UnifiedMarketplacePluginInput): string {
   return harnessInstallItemKey({
     kind: 'plugin',
@@ -1997,11 +1576,6 @@ function pluginRecordKey(plugin: UnifiedMarketplacePluginInput): string {
   });
 }
 
-/**
- * Every listed plugin's saved companion links, whatever its state: main
- * keeps a copy any record still links, so the uninstall confirmation and
- * Works with count them all too.
- */
 function marketplaceCompanionLinks(
   marketplaces: readonly UnifiedMarketplaceInput[],
 ): ItemCompanionLinks[] {
@@ -2035,14 +1609,11 @@ function providerInstallFacts(
 ): Pick<UnifiedPluginEntry, 'version' | 'installedHarnesses'> {
   const status = plugin?.globalInstallStatus;
   if (!status) {
-    // Without provider status the manifest version is the installed cache's.
     const version = plugin?.version?.trim();
     return plugin && version && marketplacePluginState(plugin) === 'installed'
       ? { version }
       : {};
   }
-  // Turning Codex compatibility off leaves the generated copy's install status
-  // in place, but Codex no longer runs it.
   const codex = plugin?.codexCompatDisabled === true ? undefined : status.codex;
   const installed = [status.claude, codex].filter(
     (provider) => provider?.installed === true,
@@ -2081,9 +1652,7 @@ function buildMarketplacePluginEntries(
     const marketplaceProvider = marketplaceOfficialProvider(marketplace);
     for (const plugin of marketplace.plugins) {
       const logo = marketplacePluginLogo(marketplace.id, plugin);
-      // Product over publisher, the same rule the mark above follows.
       const publisher = marketplacePluginPublisher(marketplace, plugin);
-      // The curated catalog's provider-facing copy is the app maker's.
       if (
         publisher.authorName === undefined &&
         publisher.derivedPublisher === undefined &&
@@ -2116,8 +1685,6 @@ function buildMarketplacePluginEntries(
         ...(publisher.derivedPublisher !== undefined
           ? { derivedPublisher: publisher.derivedPublisher }
           : {}),
-        // New Customize's guesses: the vendored source owner's avatar for a
-        // Claude listing with no art, and the homepage for its site icon.
         ...((): Pick<UnifiedPluginEntry, 'derivedLogoUrl'> => {
           if (logo.logoUrl || logo.bundledLogo !== undefined) return {};
           const avatar = listingGithubAvatar(
@@ -2149,7 +1716,6 @@ function buildMarketplacePluginEntries(
         ...(plugin.harnessRows ? { harnessRows: plugin.harnessRows } : {}),
         state: marketplacePluginState(plugin),
         ...installedPluginFacts(plugin),
-        // Breaks ties between installed copies of one integration (CAN-6811).
         ...(plugin.cachedAt && marketplacePluginState(plugin) !== 'available'
           ? { installedAt: plugin.cachedAt }
           : {}),
@@ -2165,7 +1731,6 @@ function buildMarketplacePluginEntries(
   return entries;
 }
 
-/** A plugin's bundled skills, first of each name only. */
 function bundledSkillsOf(
   plugin: UnifiedMarketplacePluginInput,
 ): readonly Pick<PluginSkillInfo, 'name' | 'description'>[] {
@@ -2180,7 +1745,6 @@ function bundledSkillsOf(
   return [...byName.values()];
 }
 
-/** A marketplace plugin's skill names, as its skill rows are named. */
 function bundledSkillNamesOf(
   plugin: UnifiedMarketplacePluginInput,
 ): readonly string[] {
@@ -2191,13 +1755,6 @@ function bundledSkillNamesOf(
   ];
 }
 
-/**
- * Records on every plugin, installed or not, the names of the skills its
- * marketplace row lists (CAN-6812). Curated plugins read their curated
- * marketplace row, the same join `buildPluginSkillEntries` uses, else the
- * skills their catalog entry lists. A plugin whose sources list no skills
- * gets nothing; nothing is fetched.
- */
 function withBundledSkillNames(
   entries: readonly UnifiedPluginEntry[],
   marketplaces: readonly UnifiedMarketplaceInput[],
@@ -2229,8 +1786,6 @@ function withBundledSkillNames(
   }
   if (byEntryId.size === 0 && byCuratedKey.size === 0) return [...entries];
   return entries.map((entry) => {
-    // A curated plugin folded into its integration card (REG-3033) lends
-    // the card its skills, so a skill search still finds it.
     const folded = entry.integration?.plugin;
     if (entry.kind !== 'plugin' && folded === undefined) return entry;
     const names =
@@ -2243,12 +1798,6 @@ function withBundledSkillNames(
   });
 }
 
-/**
- * The skills each installed marketplace plugin bundles, as Installed rows
- * that follow the plugin's status (CAN-4844). They have no status, update or
- * removal of their own; `bundledBy` links them to the canonical plugin row,
- * including curated plugins whose ids come from the catalog projection.
- */
 export function buildPluginSkillEntries(
   marketplaces: readonly UnifiedMarketplaceInput[],
   curatedEntries: readonly UnifiedPluginEntry[] = [],
@@ -2310,19 +1859,6 @@ export function buildPluginSkillEntries(
   return entries;
 }
 
-// ---------------------------------------------------------------------------
-// Rule 4 — installed skills.
-// ---------------------------------------------------------------------------
-
-/**
- * Publisher avatar for an installed skill, from the repo it was installed
- * from.
- *
- * Skills record their origin as `github:<owner>:<repo>` (colon-separated, not
- * a URL — see `SkillLockEntry.sourceId`), so this reassembles the repo URL and
- * reuses the same resolution the plugin entries use. Locally authored and
- * built-in skills have no such origin and keep their monogram.
- */
 export function skillOwnerAvatarUrl(
   skill: UnifiedInstalledSkillInput,
 ): string | undefined {
@@ -2333,15 +1869,10 @@ export function skillOwnerAvatarUrl(
   return githubOwnerAvatarUrl(`https://github.com/${owner}/${repo}`);
 }
 
-/** The unified entry id of a locally installed skill. */
 function installedSkillEntryId(skill: UnifiedInstalledSkillInput): string {
   return `skill:${skill.sourceId}:${skill.name}`;
 }
 
-/**
- * The install receipt of a skill copied from a share, when it may stand in
- * for that share: only an app-authored copy, never a built-in one.
- */
 function sharedInstallReceipt(
   skill: UnifiedInstalledSkillInput,
 ): SharedSkillInstallOrigin | undefined {
@@ -2355,7 +1886,6 @@ function trimmedName(value: string | undefined): string | undefined {
   return text ? text : undefined;
 }
 
-/** The receipt's names for the installed row; empty when it names nobody. */
 function receiptAttribution(
   receipt: SharedSkillInstallOrigin,
 ): UnifiedEntryInstalledFrom {
@@ -2381,8 +1911,6 @@ function projectInstalledSkill(
     name: skill.name,
     description: skill.description,
     logoUrl: skillOwnerAvatarUrl(skill),
-    // Built-in skills ship inside the app, same as built-in plugins, so they
-    // wear the app's mark rather than a publisher's.
     brandMark: skill.builtIn === true,
     categories: [],
     authorName: undefined,
@@ -2413,8 +1941,6 @@ function projectInstalledSkill(
           ),
         }
       : {}),
-    // Built-in skills carry an empty `updatedAt`; only the viewer's own skills
-    // say when they were edited (CAN-4844).
     editedAt:
       skill.custom === true && skill.updatedAt ? skill.updatedAt : undefined,
     recommended: false,
@@ -2428,21 +1954,12 @@ function buildSkillEntries(
   return installedSkills.map(projectInstalledSkill);
 }
 
-/**
- * The `buildUnifiedPluginEntries` entry for one locally installed skill,
- * display name included. Exported so a host can open an installed skill's
- * detail page before its own inventory projection has caught up (CAN-3483).
- */
 export function buildInstalledSkillEntry(
   skill: UnifiedInstalledSkillInput,
 ): UnifiedPluginEntry {
   const entry = projectInstalledSkill(skill);
   return { ...entry, name: marketplaceTitleCase(entry.name) };
 }
-
-// ---------------------------------------------------------------------------
-// Capability marketplace additions (CAN-1565 / CAN-1567).
-// ---------------------------------------------------------------------------
 
 function pipelineSourceLabel(source: PipelineInfo['source']): string {
   switch (source) {
@@ -2539,33 +2056,6 @@ function pipelineWorkflowFacets(
   };
 }
 
-/**
- * One pipeline's Customize row, as `buildUnifiedPluginEntries` lists it, so
- * its detail page shows the tile's identity and Run availability. The
- * viewer's own share it links to (`authorShares`) folds in as on the list.
- */
-export function buildPipelineEntry(
-  pipeline: UnifiedPipelineInput,
-  options: {
-    readonly viewerId?: string | null;
-    readonly runUnavailable?: ReadonlyMap<string, string>;
-    readonly authorShares?: readonly UnifiedPipelineInput[];
-  } = {},
-): UnifiedPluginEntry | undefined {
-  return buildPipelineEntries(
-    [pipeline, ...(options.authorShares ?? [])],
-    options.viewerId,
-    undefined,
-    options.runUnavailable,
-  )[0];
-}
-
-/**
- * Pipeline rows. The viewer's own share that exactly one local pipeline links
- * to folds into that row: the share stays in the projection with
- * `installedEntryId`, so Browse leaves it out while direct links and "Shared
- * by me" still find it, and the local row carries the share's audience.
- */
 function buildPipelineEntries(
   pipelines: UnifiedPipelineInput[],
   viewerId: string | null | undefined,
@@ -2657,16 +2147,6 @@ function buildPipelineEntries(
   });
 }
 
-/**
- * The local copy each share was installed as, by install receipt (CAN-5223).
- * The receipt's share id wins anywhere in the inventory; otherwise a copy
- * whose recorded source hash equals the share's, which recognizes a source
- * shared again under a new id. The receipt hash describes the installed
- * source, not the current file, so it never proves byte equality. Within each
- * rule the first copy wins. Copies without a receipt (resource context
- * enforcement off) never match here; the detail page still finds them by
- * reading their bytes.
- */
 function sharedSkillInstalls(
   installedSkills: UnifiedInstalledSkillInput[],
 ): (skill: SharedSkillSummary) => string | undefined {
@@ -2689,11 +2169,6 @@ function sharedSkillInstalls(
   };
 }
 
-/**
- * Shared skills, each folded into its local copy when one is installed. The
- * alias stays in the projection, so shared-detail routes and Shared by me
- * still find it; Customize lists the local copy and leaves it out of Browse.
- */
 function buildSharedSkillEntries(
   skills: SharedSkillSummary[],
   installedSkills: UnifiedInstalledSkillInput[],
@@ -2738,7 +2213,6 @@ function buildSharedSkillEntries(
   });
 }
 
-/** Plugins and skills a shared collection lists, custom skills included. */
 function sharedCollectionItemCounts(collection: SharedCollectionSummary): {
   skills: number;
   plugins: number;
@@ -2747,28 +2221,6 @@ function sharedCollectionItemCounts(collection: SharedCollectionSummary): {
     skills: collection.itemCounts.skills + collection.itemCounts.customSkills,
     plugins: collection.itemCounts.plugins,
   };
-}
-
-/**
- * Local and shared collections, with each local copy added from a share
- * linked to that share: the local row learns who shared it and whether the
- * share changed since, and the share's Browse card reads Installed. When
- * several local copies name one share, all of them link and the card installs
- * to the first by index order. The viewer's own share that exactly one local
- * Collection links to folds the same way, and that local row carries the
- * share's audience.
- */
-/**
- * One local collection's Customize row, as `buildUnifiedPluginEntries` lists
- * it, so its detail page shows the tile's logo and publisher.
- */
-export function buildLocalCollectionEntry(
-  collection: UnifiedCollectionInput,
-  viewerId?: string | null,
-  /** The share a copy came from, for its "Shared by" line and update state. */
-  sharedCollections: SharedCollectionSummary[] = [],
-): UnifiedPluginEntry | undefined {
-  return buildCollectionEntries([collection], sharedCollections, viewerId)[0];
 }
 
 function buildCollectionEntries(
@@ -2855,9 +2307,6 @@ function buildCollectionEntries(
       base.ownedByViewer = undefined;
       const installedContentHash = source.contentHash;
       const fromPublicShare = source.fromPublicShare === true;
-      // Apply reads a public link's own snapshot, so that snapshot, not the
-      // list's team or organization copy, decides Update (CAN-10145). Until
-      // it is read, the row keeps its list state.
       const publicLatest =
         fromPublicShare && installedContentHash
           ? publicCollectionShares?.get(
@@ -2925,7 +2374,6 @@ function buildCollectionEntries(
           ...(installedContentHash ? { installedContentHash } : {}),
           latestContentHash,
           ...(sharedBy ? { sharedBy } : {}),
-          // Never a mix: once read, the public link supplies all of these.
           ...(publicLatest
             ? {
                 ...(publicLatest.updatedAt
@@ -2988,14 +2436,9 @@ function buildCollectionEntries(
   return [...local, ...shared];
 }
 
-/** The unified entry id of a local collection, as its detail page opens it. */
 export function localCollectionEntryId(collectionId: string): string {
   return `collection:local:${collectionId}`;
 }
-
-// ---------------------------------------------------------------------------
-// Agents, plugin references and project templates shared with the viewer.
-// ---------------------------------------------------------------------------
 
 function ownerDisplayName(owner: ResourceOwner): string | undefined {
   return owner.type === 'system' ? undefined : (owner.name ?? undefined);
@@ -3003,7 +2446,6 @@ function ownerDisplayName(owner: ResourceOwner): string | undefined {
 
 function buildLocalAgentEntries(
   agents: UnifiedLocalAgentInput[],
-  /** Shares from other people by id, whose local copies Shared with me lists. */
   othersShares: ReadonlyMap<string, SharedAgentSummary> = new Map(),
 ): UnifiedPluginEntry[] {
   return agents.map((agent): UnifiedPluginEntry => {
@@ -3044,18 +2486,12 @@ function sharedAgentEntryId(agentId: string): string {
 
 const LOCAL_AGENT_ENTRY_PREFIX = localAgentEntryId('');
 
-/** The local agent id an entry id names, or `null` for any other entry. */
 export function localAgentIdFromEntryId(entryId: string): string | null {
   if (!entryId.startsWith(LOCAL_AGENT_ENTRY_PREFIX)) return null;
   const agentId = entryId.slice(LOCAL_AGENT_ENTRY_PREFIX.length);
   return agentId === '' ? null : agentId;
 }
 
-/**
- * A local agent opened by id before the inventory lists it, such as a deep
- * link that lands while agents hydrate. Its detail resolves the definition,
- * or reports the agent missing once the inventory has settled.
- */
 export function pendingLocalAgentEntry(
   entryId: string,
 ): UnifiedPluginEntry | null {
@@ -3079,13 +2515,6 @@ export function pendingLocalAgentEntry(
   };
 }
 
-/**
- * Shared agents the viewer already holds a local copy of are listed once, as
- * the local row. Only an exact `sharedRemoteId` match folds; names never do.
- * The viewer's own non-private share passes through so it stays resolvable
- * for direct links and "Shared by me"; {@link buildSharedAgentEntries} folds
- * it into the local row.
- */
 function sharedAgentsWithoutLocalCopies(
   shared: SharedAgentSummary[],
   local: UnifiedLocalAgentInput[],
@@ -3106,10 +2535,6 @@ function sharedAgentsWithoutLocalCopies(
   );
 }
 
-/**
- * A team-shared agent's Customize row as the list builds it, for a host that
- * lists no local agents (the Portal) and so folds no local copy into it.
- */
 export function sharedAgentEntry(
   agent: SharedAgentSummary,
 ): UnifiedPluginEntry | undefined {
@@ -3121,7 +2546,6 @@ function buildSharedAgentEntries(
   local: readonly UnifiedLocalAgentInput[],
   viewerId: string | null | undefined,
 ): UnifiedPluginEntry[] {
-  // A local agent records no account on its link, so any link counts.
   const localIndexByShare = authorLinkedLocals(
     agents,
     (agent) => agent,
@@ -3156,11 +2580,6 @@ function buildSharedAgentEntries(
   });
 }
 
-/**
- * A shared plugin carries no logo of its own, so it shows its catalog
- * listing's. Joined on the ref's catalog and plugin name, never on the display
- * name, so a same-named plugin from another catalog lends it nothing.
- */
 interface SharedPluginListing {
   marketplace: UnifiedMarketplaceInput;
   plugin: UnifiedMarketplacePluginInput;
@@ -3213,11 +2632,6 @@ function sharedPluginCatalogFacts(
   };
 }
 
-/**
- * Shared plugin references. A shared plugin has no author-side link, so the
- * viewer's own share folds into the catalog listing it names when that
- * listing is installed and listed (`installedListingIds`).
- */
 function buildSharedPluginEntries(
   plugins: SharedPluginSummary[],
   marketplaces: readonly UnifiedMarketplaceInput[],
@@ -3230,7 +2644,6 @@ function buildSharedPluginEntries(
     const listingId = listing
       ? `mkt:${listing.marketplace.id}/${listing.plugin.name}`
       : undefined;
-    // The listing a share names supplies its skills (CAN-6812).
     const skillNames = listing ? bundledSkillNamesOf(listing.plugin) : [];
     const installedEntryId =
       viewerId &&
@@ -3268,78 +2681,63 @@ function buildSharedPluginEntries(
 function buildCuratedPipelineEntries(
   pipelines: readonly CuratedPipelineSummary[],
 ): UnifiedPluginEntry[] {
-  return pipelines.map(
-    (pipeline): UnifiedPluginEntry => ({
-      id: `pipeline:curated:${pipeline.key}`,
-      kind: 'pipeline',
-      origin: 'curated',
-      name: pipeline.name,
-      description: pipeline.shortDescription,
-      categories: pipeline.categories,
-      authorName: pipeline.authorName ?? undefined,
-      typeLabel: WORKFLOW_ITEM_LABEL,
-      sourceLabel: 'Curated',
-      availabilityLabel: 'Available',
-      components: emptyComponents(),
-      providerSupport: { claude: false, codex: false },
-      state: 'available',
-      recommended: pipeline.popular,
-      catalogSortOrder: pipeline.sortOrder,
-      pipeline: {
-        source: 'curated',
-        scopes: pipeline.scopes,
-        triggerTypes: pipeline.triggerTypes,
-      },
-      ref: { type: 'curated-pipeline', key: pipeline.key },
-    }),
-  );
+  return pipelines.map((pipeline): UnifiedPluginEntry => ({
+    id: `pipeline:curated:${pipeline.key}`,
+    kind: 'pipeline',
+    origin: 'curated',
+    name: pipeline.name,
+    description: pipeline.shortDescription,
+    categories: pipeline.categories,
+    authorName: pipeline.authorName ?? undefined,
+    typeLabel: WORKFLOW_ITEM_LABEL,
+    sourceLabel: 'Curated',
+    availabilityLabel: 'Available',
+    components: emptyComponents(),
+    providerSupport: { claude: false, codex: false },
+    state: 'available',
+    recommended: pipeline.popular,
+    catalogSortOrder: pipeline.sortOrder,
+    pipeline: {
+      source: 'curated',
+      scopes: pipeline.scopes,
+      triggerTypes: pipeline.triggerTypes,
+    },
+    ref: { type: 'curated-pipeline', key: pipeline.key },
+  }));
 }
 
 function buildSharedBlueprintEntries(
   blueprints: WorkspaceTemplateShareSummary[],
 ): UnifiedPluginEntry[] {
-  return blueprints.map(
-    (blueprint): UnifiedPluginEntry => ({
-      id: `blueprint:shared:${blueprint.externalId}`,
-      kind: 'blueprint',
-      origin: 'shared',
-      name: blueprint.name,
-      description: blueprint.description,
-      categories: [],
-      authorName: blueprint.createdBy.name ?? ownerDisplayName(blueprint.owner),
-      // `blueprint` is the internal kind; users read "project template".
-      typeLabel: WORKSPACE_TEMPLATE_SHARE_LABEL,
-      sourceLabel: 'Shared',
-      ownershipLabel: sharedOwnershipLabel(
-        blueprint.owner,
-        blueprint.audience === 'PUBLIC'
-          ? undefined
-          : blueprint.audience.toLowerCase(),
-      ),
-      ...sharedWithFromOwner(blueprint.owner),
-      sharedSince: blueprint.createdAt,
-      availabilityLabel: 'Available',
-      components: emptyComponents(),
-      providerSupport: NEUTRAL_PROVIDER_SUPPORT,
-      state: 'available',
-      recommended: false,
-      ref: { type: 'shared-blueprint', blueprintId: blueprint.externalId },
-    }),
-  );
+  return blueprints.map((blueprint): UnifiedPluginEntry => ({
+    id: `blueprint:shared:${blueprint.externalId}`,
+    kind: 'blueprint',
+    origin: 'shared',
+    name: blueprint.name,
+    description: blueprint.description,
+    categories: [],
+    authorName: blueprint.createdBy.name ?? ownerDisplayName(blueprint.owner),
+    typeLabel: WORKSPACE_TEMPLATE_SHARE_LABEL,
+    sourceLabel: 'Shared',
+    ownershipLabel: sharedOwnershipLabel(
+      blueprint.owner,
+      blueprint.audience === 'PUBLIC'
+        ? undefined
+        : blueprint.audience.toLowerCase(),
+    ),
+    ...sharedWithFromOwner(blueprint.owner),
+    sharedSince: blueprint.createdAt,
+    availabilityLabel: 'Available',
+    components: emptyComponents(),
+    providerSupport: NEUTRAL_PROVIDER_SUPPORT,
+    state: 'available',
+    recommended: false,
+    ref: { type: 'shared-blueprint', blueprintId: blueprint.externalId },
+  }));
 }
-
-// ---------------------------------------------------------------------------
-// Automations: local copies, team shares, and the curated catalog.
-// ---------------------------------------------------------------------------
 
 type AutomationInstallSourceKind = 'shared' | 'curated';
 
-/**
- * Which Marketplace source a local automation was installed from, or `null`
- * for one the user authored or installed from a public share. Public installs
- * record a public-share id, a different namespace from team-share ids and
- * curated keys, so they never pair with a Marketplace row.
- */
 function automationInstallSourceKind(
   automation: UnifiedLocalAutomationInput,
 ): AutomationInstallSourceKind | null {
@@ -3349,18 +2747,12 @@ function automationInstallSourceKind(
 }
 
 interface AutomationEntryOptions {
-  /**
-   * Keep a shared row even when a local copy or source exists. Set only by
-   * the "Shared by me" facet; curated rows keep their local-copy rule.
-   */
   readonly skipLocalDedupe?: boolean;
   readonly retainCatalogEntries?: boolean;
 }
 
-/** Entry id prefix of a team-shared automation: `automation:shared:<id>`. */
 const SHARED_AUTOMATION_ENTRY_PREFIX = 'automation:shared:';
 
-/** A team-shared automation's Customize row, as the list builds it. */
 export function sharedAutomationEntry(
   summary: SharedAutomationSummary,
 ): UnifiedPluginEntry {
@@ -3389,7 +2781,6 @@ export function sharedAutomationEntry(
   };
 }
 
-/** A catalog automation's Customize row, as the list builds it. */
 export function curatedAutomationEntry(
   summary: CuratedAutomationSummary,
 ): UnifiedPluginEntry {
@@ -3414,12 +2805,6 @@ export function curatedAutomationEntry(
   };
 }
 
-/**
- * A stand-in entry for a shared automation opened by id while the browse
- * inventory does not list it, such as the user's own public-link-only share
- * outside the "Shared by me" facet. The detail loads the share by id and
- * reports its real name. Returns `null` for any other entry id.
- */
 export function pendingSharedAutomationEntry(
   entryId: string,
 ): UnifiedPluginEntry | null {
@@ -3444,10 +2829,6 @@ export function pendingSharedAutomationEntry(
   };
 }
 
-/**
- * Whether an entry is `pendingSharedAutomationEntry`'s stand-in rather than a
- * listed share: a listed share always carries when it was shared.
- */
 export function isPendingSharedAutomationEntry(
   entry: UnifiedPluginEntry,
 ): boolean {
@@ -3458,15 +2839,6 @@ export function isPendingSharedAutomationEntry(
   );
 }
 
-/**
- * One row per automation, and the local copy wins. A team share the user
- * published or installed lists only as their local automation, and so does a
- * curated automation they installed; the local row says when its source has
- * changed since. On every path the user's own share stays in the projection
- * folded into its local row (`installedEntryId`), so direct links resolve it
- * and "Shared by me" lists it through ownership rather than as a separate
- * Browse row.
- */
 function buildAutomationEntries(
   localAutomations: UnifiedLocalAutomationInput[],
   sharedAutomations: SharedAutomationSummary[],
@@ -3565,9 +2937,6 @@ function buildAutomationEntries(
     });
   }
 
-  // The author fold follows the shared rule (exactly one local copy links to
-  // the viewer's share); a local automation records no account on its link.
-  // The viewer's own share is never dropped, so an ambiguous one stays listed.
   const authorIndexByShare = authorLinkedLocals(
     sharedAutomations,
     (summary) => summary,
@@ -3622,20 +2991,6 @@ function buildAutomationEntries(
   return entries;
 }
 
-/**
- * Marketplaces whose catalogues overlap, so the same plugin arrives more than
- * once.
- *
- * Deliberately a fixed set rather than a global name match. Codex subscribes to
- * Anthropic's marketplace as well as OpenAI's, so the same `slack` package
- * shows up from `claude-plugins-official` through both providers — rows that
- * differ only by the catalog that relisted them. Collapsing on name across
- * *every* marketplace would silently merge two genuinely different plugins
- * that a user or org happened to name the same. Even inside this set, copies
- * collapse only when they are the same package (CAN-3653); two different
- * packages for one app both stay, each with its source label, and link to
- * each other from their plugin pages.
- */
 export const OVERLAPPING_MARKETPLACE_IDS: ReadonlySet<string> = new Set([
   'openai-curated-remote',
   'openai-curated',
@@ -3643,43 +2998,17 @@ export const OVERLAPPING_MARKETPLACE_IDS: ReadonlySet<string> = new Set([
   'claude-plugins-official',
 ]);
 
-/**
- * Whether a catalog entry advertises a connector that can actually produce a
- * row. One predicate for all three consumers — the picker's read gate, the
- * source options, and the Plugins page — because they had drifted into three.
- * An entry with `providerConnector: { providers: [] }`, a shape the catalog
- * reader tolerates for forward-compatibility, passed a `!== undefined` gate
- * and then produced no row and no source option: a Claude CLI spawn and a
- * Codex cache parse paid for nothing.
- */
 export function advertisesProviderConnector(
   entry: CuratedMcpServerEntry,
 ): boolean {
   return (entry.providerConnector?.providers.length ?? 0) > 0;
 }
 
-/** Names and catalog keys already covered by a provider-account connector. */
 export interface ConnectorOwnership {
   names: ReadonlySet<string>;
   keys: ReadonlySet<string>;
 }
 
-/**
- * Whether a connector row already covers this capability, so listing it again
- * would show the same thing twice.
- *
- * Shared by the Plugins page and the chat plugin picker. The picker grew
- * connector rows without this rule and immediately showed two Gmails — the
- * connector plus the provider's own marketplace wrapper — which is the
- * duplicate this whole change exists to remove. The wrapper is also the worse
- * of the two: its `ON_INSTALL` auth is not implemented, so it is the copy that
- * dead-ends, and it is the one the user can actually tick.
- *
- * Curated entries match on catalog key, which is what the connector actually
- * replaces; a display name is neither unique nor stable. Everything else is
- * matched case-folded, because Codex's plugin manifests carry no displayName
- * and fall back to a bare `name` — `slack`, not `Slack`.
- */
 export function supersededByConnector(
   candidate: { name: string; curatedKey?: string },
   ownership: ConnectorOwnership,
@@ -3690,23 +3019,6 @@ export function supersededByConnector(
   return ownership.names.has(candidate.name.toLowerCase());
 }
 
-/**
- * Collapse duplicate copies of a capability, keeping every copy that reaches a
- * provider no kept copy reaches.
- *
- * Exported and generic because the chat plugin picker collapses the same
- * duplicates this page does, and sharing only the `capabilityCovers` predicate
- * was not enough: the picker had its own single-slot first-seen comparison, so
- * with three overlapping copies the two surfaces still returned different
- * counts, and a pinned subset could evict the covering superset. Sharing the
- * whole traversal is what makes them agree.
- *
- * @param groupKey Folded key for collapsible items; `null` passes an item
- *   through untouched.
- * @param pinned Items that must never be dropped — installed copies on the
- *   Plugins page, already-selected rows in the picker. A pinned item displaces
- *   another only when it actually covers it.
- */
 export function collapseByCoverage<T>(
   items: readonly T[],
   options: {
@@ -3735,7 +3047,6 @@ export function collapseByCoverage<T>(
 
   const covers = (a: T, b: T): boolean => capabilityCovers(reach(a), reach(b));
 
-  /** Keep every copy that nothing else in the same set covers. */
   const survivorsOf = (items: readonly T[]): T[] =>
     items.filter(
       (candidate, index) =>
@@ -3743,8 +3054,6 @@ export function collapseByCoverage<T>(
           (other, otherIndex) =>
             otherIndex !== index &&
             covers(other, candidate) &&
-            // A strict cover, or the earlier of two equals — so mutually
-            // covering copies collapse to one rather than eliminating both.
             (!covers(candidate, other) || otherIndex < index),
         ),
     );
@@ -3752,20 +3061,12 @@ export function collapseByCoverage<T>(
   const chosen = new Map<string, T[]>();
   for (const [key, group] of Array.from(groups.entries())) {
     const keep = pinned ? group.filter((item) => pinned(item)) : [];
-    // Pinned copies are always kept, and they hide another copy only when they
-    // actually cover it — otherwise pinning a Codex-only copy would take the
-    // Claude-capable one away from Claude users.
     if (keep.length > 0) {
       const uncovered = group.filter(
         (candidate) =>
           !(pinned?.(candidate) ?? false) &&
           !keep.some((survivor) => covers(survivor, candidate)),
       );
-      // The survivors of what the pinned copies did not cover still have to be
-      // deduped against each other. Comparing them only against `keep` left two
-      // identical uninstalled copies both standing — the same "three Slacks"
-      // the unpinned branch below has always collapsed, surviving whenever one
-      // copy happened to be installed.
       chosen.set(key, [...keep, ...survivorsOf(uncovered)]);
       continue;
     }
@@ -3783,31 +3084,6 @@ export function collapseByCoverage<T>(
   );
 }
 
-/**
- * Collapse the same package published by overlapping marketplaces.
- *
- * Copies group by name AND package (`pluginPackageKey`): two copies with the
- * same external source collapse, as do two copies that publish none (the name
- * is all there is to go on). A copy with a source never collapses with one
- * without, nor with a different source: those are different packages for one
- * app, which `linkSameAppPlugins` links instead (CAN-3653).
- *
- * Never collapses two copies the user has installed: those are two things they
- * can uninstall, and hiding one leaves no way to reach it from this list —
- * which is the invariant `notOwned` above spends fifteen lines defending.
- *
- * Among uninstalled copies, one is dropped only when another genuinely covers
- * it — its provider support is a superset. A count-based comparison looked
- * equivalent and was not: a Claude-only copy and a Codex-only copy both
- * "reach one provider", so marketplace order decided which survived, and
- * whichever lost took that capability away entirely from users of its
- * provider. Copies that cover each other collapse; copies that merely tie do
- * not.
- *
- * Customize retains cross-provider copies here, then groups its display rows.
- * The copies not shown remain listed in the per-marketplace plugins modal,
- * which reads `marketplace.plugins` directly rather than this projection.
- */
 function collapseDuplicateCapabilities(
   entries: UnifiedPluginEntry[],
   packageKeys: ReadonlyMap<string, string | undefined>,
@@ -3824,13 +3100,10 @@ function collapseDuplicateCapabilities(
           ])
         : null,
     reach: (entry) => entry.providerSupport,
-    // Two installs are two things the user can uninstall; hiding either leaves
-    // no way to reach it from this list.
     pinned: (entry) => entry.state !== 'available',
   });
 }
 
-/** Entry id → bundled MCP servers for every marketplace plugin. */
 function marketplaceBundledServers(
   marketplaces: readonly UnifiedMarketplaceInput[],
 ): Map<string, readonly UnifiedBundledMcpServerInput[]> {
@@ -3846,7 +3119,6 @@ function marketplaceBundledServers(
   return servers;
 }
 
-/** Entry id → marketplace row for every marketplace plugin. */
 function marketplacePluginsById(
   marketplaces: readonly UnifiedMarketplaceInput[],
 ): Map<string, UnifiedMarketplacePluginInput> {
@@ -3859,7 +3131,6 @@ function marketplacePluginsById(
   return plugins;
 }
 
-/** Entry id → package key for every marketplace plugin. */
 function marketplacePackageKeys(
   marketplaces: readonly UnifiedMarketplaceInput[],
 ): Map<string, string | undefined> {
@@ -3875,28 +3146,11 @@ function marketplacePackageKeys(
   return keys;
 }
 
-/**
- * How a linked plugin's source reads after "Also available from". The
- * curated catalog's rows carry the bare label `Curated`, which does not.
- */
 function alternativeLabel(entry: UnifiedPluginEntry): string {
   if (entry.origin === 'curated') return 'the curated catalog';
   return entry.sourceLabel ?? entry.name;
 }
 
-/**
- * Whether the item's uninstall takes this copy with it: the item's saved
- * companion links name it and no other item's links still do
- * (`linkedElsewhere`, from `companionKeysLinkedElsewhere`, the rule main's
- * uninstall applies). This is the one place Works with and the uninstall
- * confirmation learn a copy belongs to the item. Links compare through
- * `harnessInstallItemKey`, main's own key, so a plugin the catalog renamed
- * by case only still matches the link saved under its old spelling. One Add
- * installs no new copies (CAN-9832), so no catalog rule decides it. While
- * `WORKS_WITH_SHOWS_LINKED_COMPANIONS` is off it reads no saved links and
- * marks no copy. On, the desktop and the Portal read the same keys
- * (`savedCompanionKeys`), so both mark the same copies.
- */
 function addedWithItem(
   entry: UnifiedPluginEntry,
   other: UnifiedPluginEntry,
@@ -3937,7 +3191,6 @@ function alternativeCopyBase(entry: UnifiedPluginEntry): {
     : { name: entry.name };
 }
 
-/** "Slack (slackapi)": the copy's name and, when it adds anything, publisher. */
 function alternativeCopyName(entry: UnifiedPluginEntry): string {
   const publisher = (entry.authorName ?? entry.derivedPublisher)?.trim();
   return publisher &&
@@ -3964,23 +3217,12 @@ function marketplaceVariant(
   );
 }
 
-/**
- * Link each catalog plugin to the same app's plugins from other catalogs, so
- * a plugin page can say where else the app is published. Runs after the
- * collapse, so a copy collapsed away is never offered.
- */
 function linkSameAppPlugins(
   entries: readonly UnifiedPluginEntry[],
-  /** Every listed plugin's saved companion links (`marketplaceCompanionLinks`). */
   companionLinks: readonly ItemCompanionLinks[],
-  /** The catalog the native copies an Add brings are chosen from. */
   marketplaces: readonly UnifiedMarketplaceInput[],
 ): UnifiedPluginEntry[] {
   let index: CompanionCatalogIndex | undefined;
-  // The copies the entry's one Add would still install, by copy key and
-  // harness: main's own rule (`pluginCompanionCandidates`), less what it
-  // would keep as it is (`pluginCompanionPromises`). Every item's saved links
-  // tell a copy an Add brought from the user's own, as main's Add reads them.
   let linkedCopies: ReadonlySet<string> | undefined;
   const promised = (
     entry: UnifiedPluginEntry,
@@ -4078,9 +3320,7 @@ function linkSameAppPlugins(
   });
 }
 
-/** What the provenance pass needs that the entries themselves do not carry. */
 interface ProvenanceFacts {
-  /** Marketplace plugin entry id → the MCP servers it bundles. */
   bundledServers: ReadonlyMap<string, readonly UnifiedBundledMcpServerInput[]>;
   curatedPlugins: ReadonlyMap<string, CuratedPluginEntry>;
   curatedMcp: ReadonlyMap<string, CuratedMcpServerEntry>;
@@ -4099,11 +3339,6 @@ function provenanceEndpoint(
   return server.type === 'http' && server.url ? server.url : null;
 }
 
-/**
- * Whether a server a plugin bundled is listed as that plugin rather than on
- * its own row: not when it needs attention, since hiding it would also hide
- * the only place to connect it or see its failure (CAN-3653).
- */
 export function bundledServerStandsBehindPlugin(
   entry: UnifiedPluginEntry,
 ): boolean {
@@ -4112,12 +3347,6 @@ export function bundledServerStandsBehindPlugin(
   );
 }
 
-/**
- * Records on every plugin, installed or not, the MCP servers it bundles and
- * the row or card already representing each one, so search can reach a server
- * through its plugin. A command server is never matched to a row: the index
- * carries no executable, so a shared name does not show it is the same server.
- */
 function withBundledServers(
   entries: readonly UnifiedPluginEntry[],
   facts: ProvenanceFacts,
@@ -4196,34 +3425,12 @@ function withBundledServers(
   });
 }
 
-/**
- * Attribute MCP rows and catalog cards to the installed plugin that bundles
- * their endpoint (CAN-3653). An installed server row the plugin brought gets
- * `bundledBy`, so sections hide it behind its plugin; an uninstalled catalog
- * card for that endpoint gets `installedVia` instead of offering Add again.
- *
- * Installed plugins claim endpoints in list order and the first claim wins, so
- * two installed plugins bundling one endpoint attribute deterministically.
- * An endpoint is its `mcpEndpointKey` plus the server's name: index rows know
- * only their host, so the name keeps two servers on one host apart.
- *
- * Never tagged: account connections, rows installed from the catalog
- * (`curatedKey`), cards already holding a connection, a folded plugin, or a
- * provider connector — those are the user's own connections or connect
- * flows, not something a plugin brought along. Command server rows are never
- * tagged either: the index carries no executable, so a name match cannot show
- * the plugin installed the row, and hiding a user's own server would drop its
- * only management entry. For the same reason, when several installed rows
- * match one bundled server, none of them is tagged.
- */
 function attachPluginProvenance(
   entries: readonly UnifiedPluginEntry[],
   facts: ProvenanceFacts,
   requireVerifiedEndpoint = false,
 ): UnifiedPluginEntry[] {
   const claims = new Map<string, UnifiedEntryPluginLink>();
-  // Claim key → the bundled server's manifest name and endpoint, for the
-  // plugin page.
   const claimedServers = new Map<string, { name: string; endpoint: string }>();
   const claim = (
     key: string,
@@ -4271,8 +3478,6 @@ function attachPluginProvenance(
   ): { key: string; owner: UnifiedEntryPluginLink } | null => {
     if (entry.kind !== 'app') return null;
     if (entry.ref.type === 'local-mcp') {
-      // Indexed device rows expose a host only, so search cannot verify that
-      // a matching name belongs to the endpoint the plugin declares.
       if (requireVerifiedEndpoint || entry.ref.curatedKey !== undefined)
         return null;
       const server = facts.mcpServers.get(entry.ref.serverId);
@@ -4317,8 +3522,6 @@ function attachPluginProvenance(
     entry,
     claimed: ownerOf(entry),
   }));
-  // Several installed rows matching one bundled server leave which one the
-  // plugin brought unknown, so none of them is hidden behind it.
   const localRowsPerClaim = new Map<string, number>();
   for (const { entry, claimed } of claimedEntries) {
     if (claimed === null || entry.ref.type !== 'local-mcp') continue;
@@ -4327,10 +3530,7 @@ function attachPluginProvenance(
       (localRowsPerClaim.get(claimed.key) ?? 0) + 1,
     );
   }
-  // Plugin entry id → the installed rows hidden behind it, so its page can
-  // still open each row's own settings.
   const hiddenRows = new Map<string, UnifiedEntryBundledServerRow[]>();
-  // Plugin entry id → sign-ins its hidden rows are waiting on.
   const pendingSignIns = new Map<string, number>();
   const tagged = claimedEntries.map(({ entry, claimed }) => {
     if (claimed === null) return entry;
@@ -4348,8 +3548,6 @@ function attachPluginProvenance(
       serverId: entry.ref.serverId,
     });
     hiddenRows.set(claimed.owner.entryId, rows);
-    // The plugin row shows the sign-ins of the servers it stands in for
-    // (CAN-4840); a server that stays listed shows its own.
     const waiting = bundledServerStandsBehindPlugin(entry)
       ? (entry.pendingSignIns ?? 0)
       : 0;
@@ -4377,9 +3575,7 @@ function attachPluginProvenance(
   );
 }
 
-/** What integration grouping reads that the entries do not carry. */
 interface IntegrationFacts extends ProvenanceFacts {
-  /** Marketplace plugin entry id → its marketplace row. */
   marketplacePlugins: ReadonlyMap<string, UnifiedMarketplacePluginInput>;
 }
 
@@ -4389,10 +3585,6 @@ function definedStrings(values: readonly (string | undefined)[]): string[] {
   );
 }
 
-/**
- * How one catalog entry reads to integration grouping, or nothing for an
- * entry that is not an integration copy (skills, workflows, shares, …).
- */
 function integrationSource(
   entry: UnifiedPluginEntry,
   facts: IntegrationFacts,
@@ -4473,16 +3665,6 @@ function integrationSource(
   }
 }
 
-/**
- * The publisher's MCP server that stands in for a plugin's ChatGPT app
- * (CAN-6818): the integration's preferred endpoint (CAN-6808), when it is an
- * https address. Once any listing of the row is installed, its harnesses
- * are only the stand-ins desktop main served from the installed copy; while
- * none is, they are the catalog's estimate: harnesses where a listing's
- * ChatGPT app doesn't run but it bundles an MCP server on that endpoint's
- * host and that harness loads its MCP servers. Named after the MCP catalog card on that host when the
- * integration has one, else after the plugin.
- */
 function chatGptAppStandIn(
   entry: UnifiedPluginEntry,
   integration: CatalogIntegration,
@@ -4497,10 +3679,6 @@ function chatGptAppStandIn(
   const onHost = (url: string | undefined): boolean =>
     url !== undefined && standInEndpointHost(url) === host;
   const listings = [entry, ...(entry.marketplaceListings ?? [])];
-  // The candidate goes with any plugin whose ChatGPT app doesn't run on some
-  // harness, so every Add (a reinstall of an older install too) hands it to
-  // main, which decides from the installed copy. The harnesses it claims
-  // are separate and may be empty.
   if (
     !listings.some(
       (listing) =>
@@ -4508,10 +3686,6 @@ function chatGptAppStandIn(
     )
   )
     return undefined;
-  // Installed (as `marketplaceEntryIsInstalled` reads a row's state): only
-  // main's served stand-ins count, read from the installed copy. A host
-  // without that record (the Portal's list rows, or an install from before
-  // one Add for every harness) claims nothing rather than guess.
   const installed = listings.filter(
     (listing) =>
       listing.state === 'installed' || listing.state === 'needs-auth',
@@ -4526,9 +3700,7 @@ function chatGptAppStandIn(
             (harness) => record?.standIns?.[harness] !== undefined,
           );
         })
-      : // Nothing installed yet: the catalog's estimate of where it will
-        // stand in once added.
-        listings.flatMap((listing) => {
+      : listings.flatMap((listing) => {
           const bundles = (facts.bundledServers.get(listing.id) ?? []).some(
             (server) => onHost(server.url),
           );
@@ -4564,11 +3736,6 @@ function chatGptAppStandIn(
   };
 }
 
-/**
- * Stamps `integrationKey` and `integrationEndpoint` on every integration copy
- * (CAN-6808), including the listings behind a grouped marketplace row. Only
- * adds optional fields: ids, order and every other field stay as they were.
- */
 function withIntegrationKeys(
   entries: readonly UnifiedPluginEntry[],
   facts: IntegrationFacts,
@@ -4619,82 +3786,6 @@ function withIntegrationKeys(
   });
 }
 
-/**
- * The installed MCP rows hidden behind one marketplace plugin, for a plugin
- * page that loaded that plugin on its own (the web Portal's detail route).
- * Runs the projection's provenance pass over marketplace plugins and the
- * installed MCP index only.
- */
-export function marketplacePluginBundledServerRows(
-  marketplaces: readonly UnifiedMarketplaceInput[],
-  mcpServers: McpServerIndexEntry[],
-  ref: { marketplaceId: string; pluginName: string },
-): UnifiedEntryBundledServerRow[] {
-  const entries = attachPluginProvenance(
-    [
-      ...collapseDuplicateCapabilities(
-        buildMarketplacePluginEntries(marketplaces),
-        marketplacePackageKeys(marketplaces),
-        true,
-      ),
-      ...buildMcpAppEntries(
-        mcpServers,
-        [],
-        [],
-        new Map(),
-        new Map(),
-        new Map(),
-      ),
-    ],
-    {
-      bundledServers: marketplaceBundledServers(marketplaces),
-      curatedPlugins: new Map(),
-      curatedMcp: new Map(),
-      mcpServers: new Map(mcpServers.map((server) => [server.id, server])),
-    },
-  );
-  const id = `mkt:${ref.marketplaceId}/${ref.pluginName}`;
-  return [
-    ...(entries.find((entry) => entry.id === id)?.bundledServerRows ?? []),
-  ];
-}
-
-/**
- * The same app's plugins from other catalogs, for a plugin page that loaded
- * one marketplace plugin on its own (the web Portal's detail route). Runs the
- * projection's collapse and linking over marketplace plugins only.
- */
-export function marketplacePluginAlternatives(
-  marketplaces: readonly UnifiedMarketplaceInput[],
-  ref: { marketplaceId: string; pluginName: string },
-):
-  | Pick<UnifiedPluginEntry, 'marketplaceGroup' | 'alsoAvailableFrom'>
-  | undefined {
-  const listing = marketplacePluginListing(marketplaces, ref);
-  return (
-    listing && {
-      marketplaceGroup: listing.marketplaceGroup,
-      alsoAvailableFrom: listing.alsoAvailableFrom,
-    }
-  );
-}
-
-/**
- * The marketplace plugin's row as Customize lists it, so a detail page shows
- * the identity (logo, publisher) of the tile it was opened from.
- */
-export function marketplacePluginListing(
-  marketplaces: readonly UnifiedMarketplaceInput[],
-  ref: { marketplaceId: string; pluginName: string },
-): UnifiedPluginEntry | undefined {
-  return marketplacePluginListingWithCopies(marketplaces, ref)?.listing;
-}
-
-/**
- * The marketplace plugin's row with the other listings Customize groups
- * into its tile (the same package group or integration), so a detail page
- * opened on its own can read the tile's identity from every copy.
- */
 export function marketplacePluginListingWithCopies(
   marketplaces: readonly UnifiedMarketplaceInput[],
   ref: { marketplaceId: string; pluginName: string },
@@ -4724,10 +3815,6 @@ export function marketplacePluginListingWithCopies(
   return { listing, copies };
 }
 
-// ---------------------------------------------------------------------------
-// Projection entry point
-// ---------------------------------------------------------------------------
-
 export function buildUnifiedPluginEntries(
   inputs: UnifiedEntryInputs,
 ): UnifiedPluginEntry[] {
@@ -4742,25 +3829,6 @@ export function buildUnifiedPluginEntries(
     inputs.appName,
   );
   const providerEntries = connectors.entries;
-  // One card per curated key (REG-3033). A connector the catalog advertises
-  // for a key folds into that key's card as an alternative binding; it no
-  // longer stands in for the entry. Gmail and Drive once needed the stand-in
-  // because their curated endpoints could not authenticate; the card now
-  // carries the connector route alongside, so the working path stays visible
-  // and the user sees one Gmail rather than three.
-  //
-  // Connectors the catalog does not describe keep their own row, and their
-  // names still suppress the provider marketplace's connector wrappers (whose
-  // ON_INSTALL auth is not implemented), as the folded connectors' names do.
-  //
-  // A server the user installed is never suppressed. The advertised set is
-  // served, so suppressing on it alone would let a catalog change hide a
-  // server the user configured and authenticated — their configuration, hidden
-  // by remote data they cannot see.
-  //
-  // Case-folded for the rest: Codex's plugin manifests carry no displayName, so
-  // their entries fall back to a bare `name` — `slack`, not `Slack` — and an
-  // exact comparison let every one of them through as a duplicate.
   const ownedNames = new Set(
     [
       ...providerEntries.map((entry) => entry.name),
@@ -4769,37 +3837,14 @@ export function buildUnifiedPluginEntries(
       ),
     ].map((name) => name.toLowerCase()),
   );
-  // Nothing the user already has is ever suppressed, whatever kind it is.
-  //
-  // Keyed on state rather than ref type, because `notOwned` guards three lists
-  // and narrower exemptions kept missing one. A `local-mcp`-only exemption
-  // missed installed curated servers; adding those missed installed curated
-  // and marketplace plugins — and Codex's marketplace publishes connector
-  // wrappers for these very capabilities, so that collision is the expected
-  // shape. Each miss was the same failure: a working, authenticated capability
-  // vanishing from the grid and the Installed list, replaced by a row reading
-  // "not set up", triggerable remotely by a hub checkbox.
-  //
-  // An MCP row is `available` only for a disconnected or pending account
-  // connection (`accountLifecycleState`), so "not available" is exactly "the
-  // user has this already".
   const ownership: ConnectorOwnership = {
     names: ownedNames,
-    // Every keyed connector folds into its card, so no key is owned by a
-    // stand-in any more.
     keys: new Set<string>(),
   };
   const notOwned = (entry: UnifiedPluginEntry): boolean => {
     if (entry.state !== 'available') return true;
-    // All search lists the Claude and Codex plugins independently of the
-    // service's MCP connection. A provider connector is not their replacement.
     if (inputs.customizeAllSearch && entry.kind === 'plugin') return true;
-    // Name suppression is for a provider marketplace's wrapper of the
-    // connector. A curated plugin is not one: a multi-key plugin named like a
-    // folded connector keeps its card and its requirement chips.
     if (entry.ref.type === 'curated-plugin') return true;
-    // Curated entries match on catalog key, which is what the connector
-    // actually replaces; a display name is neither unique nor stable.
     return !supersededByConnector(
       {
         name: entry.name,
@@ -4816,8 +3861,6 @@ export function buildUnifiedPluginEntries(
     curatedMcpByKey,
     inputs,
   );
-  // Installed listings are pinned through the collapse, so a shared plugin
-  // folds into a listing id that survives it.
   const marketplacePlugins = collapseDuplicateCapabilities(
     buildMarketplacePluginEntries(inputs.marketplaces, inputs.appName).filter(
       notOwned,
@@ -4934,8 +3977,6 @@ export function buildUnifiedPluginEntries(
   );
   const creators = new Map<string, string>();
   const publications = new Map<string, boolean>();
-  // Rebuilt from the current summaries on every projection, so a removed
-  // link never outlives its summary. `null` and absent both mean no link.
   const publicShares = new Map<string, UnifiedEntryPublicShare>();
   const publicOnlyShares = new Set<string>();
   function recordShare(
@@ -4977,8 +4018,6 @@ export function buildUnifiedPluginEntries(
     creators.set(`blueprint:shared:${share.externalId}`, share.createdBy?.id);
     publications.set(`blueprint:shared:${share.externalId}`, true);
   }
-  // A shared pipeline names its creator on the row itself, so the viewer's
-  // own share (folded into its local copy or not) lists in "Shared by me".
   for (const pipeline of inputs.pipelines ?? []) {
     if (pipeline.source === 'shared' && pipeline.createdBy) {
       creators.set(`pipeline:shared:${pipeline.id}`, pipeline.createdBy.id);
@@ -5004,15 +4043,9 @@ export function buildUnifiedPluginEntries(
           sharedWith: { ...entry.sharedWith, personal: true, name: 'Personal' },
         }
       : {}),
-    // An owner is not necessarily an audience: private shares can have just
-    // a public link. Match the detail card instead of naming their owner or
-    // treating the record's creation date as an account-share date.
     ...(entry.origin === 'shared' && publicOnlyShares.has(entry.id)
       ? { sharedWith: undefined, sharedSince: undefined }
       : {}),
-    // Plugins, agents, project templates and curated pipeline templates carry
-    // an authored display name; every other kind is named by a slug that
-    // reads better title-cased.
     name:
       entry.kind === 'plugin' ||
       entry.kind === 'agent' ||
@@ -5023,7 +4056,6 @@ export function buildUnifiedPluginEntries(
   }));
 }
 
-/** The catalog entry's mark, bundled first as its own card resolves it. */
 function sameServiceLogo(
   entry: CuratedMcpServerEntry,
 ): Pick<UnifiedPluginEntry, 'logoUrl' | 'bundledLogo'> {
@@ -5040,39 +4072,16 @@ function sameServiceLogo(
 }
 
 interface ProviderConnectorProjection {
-  /** Connectors the catalog does not describe, as rows of their own. */
   entries: UnifiedPluginEntry[];
-  /** Connectors folded into the integration card for their catalog key. */
   folded: Map<string, FoldedConnector>;
 }
 
-/**
- * Connectors reachable through a provider's own account.
- *
- * These are advertised whether or not anything is linked — a user with nothing
- * set up still has to be able to discover that Gmail is connectable, and the
- * providers publish no way to ask "could I connect this?" without asking the
- * account. The served catalog is the only source of what to advertise; there
- * is no bundled fallback, so a cold or unreachable catalog hides connectors
- * exactly as it already hides every other curated entry.
- */
 function buildProviderConnectorEntries(
   results: ProviderConnectorInput[],
   curated: CuratedMcpServerEntry[],
   curatedByKey: ReadonlyMap<string, CuratedMcpServerEntry>,
   appName: string | undefined,
 ): ProviderConnectorProjection {
-  // Deliberately not gated on `results`. The catalog decides which connectors
-  // exist and is available on first paint; the reads only decide whether each
-  // is linked and take seconds. Returning [] here meant the first paint had no
-  // connector rows, so nothing was suppressed and the provider's own
-  // marketplace plugins rendered — then swapped once the reads landed. It also
-  // conflated "the catalog advertises nothing" with "the read failed".
-  // Linked state comes from the same builder the detail panel uses. Computing
-  // it here independently meant the two joins could disagree: this one matched
-  // on the catalog display name alone, so a connector linked under a different
-  // account-side name (`claudeConnectorName`, or a Codex entry pinned by id)
-  // read "Connected" in the detail panel and `available` in this list.
   const rows = buildProviderConnectorRows(results, curated);
   const folded = new Map<string, FoldedConnector>();
   const entries: UnifiedPluginEntry[] = [];
@@ -5091,14 +4100,10 @@ function buildProviderConnectorEntries(
       });
       continue;
     }
-    // Only the accounts that report the connector carry it; neither harness
-    // reaches it through the other's account.
     const accounts = row.providers.map((provider) => provider.provider);
     const accountLabels = accounts.map(
       (provider) => MCP_PROVIDER_CONNECTOR_LABELS[provider],
     );
-    // The same service under the catalog's name lends its brand and summary,
-    // never its key: a key would fold the connector into that entry's card.
     const sameService = providerConnectorCatalogEntry(row, curated);
     const routes = mcpProviderRoutesDescription(
       appName ?? 'The app',
@@ -5116,7 +4121,6 @@ function buildProviderConnectorEntries(
       categories: sameService ? [...sameService.categories] : [],
       authorName: undefined,
       typeLabel: 'MCP server',
-      // Where it lives, said instead of a publisher it does not have.
       ...(accountLabels.length > 0
         ? {
             sourceLabel: `${accountLabels.join(' and ')} account${accountLabels.length > 1 ? 's' : ''}`,
@@ -5127,10 +4131,6 @@ function buildProviderConnectorEntries(
         claude: accounts.includes('claude'),
         codex: accounts.includes('codex'),
       },
-      // `needs-auth` buckets into Installed, which is right for a curated
-      // server the user added and wrong here: an unlinked connector was never
-      // installed, so listing it as such — with a "Needs attention" badge —
-      // reports work the user never started.
       state: connected ? 'installed' : 'available',
       recommended: false,
       ref: {
@@ -5142,10 +4142,6 @@ function buildProviderConnectorEntries(
   }
   return { entries, folded };
 }
-
-// ---------------------------------------------------------------------------
-// Search / ranking
-// ---------------------------------------------------------------------------
 
 interface ScoredEntry {
   entry: UnifiedPluginEntry;
@@ -5178,13 +4174,10 @@ function matchScore(
       entry.availabilityLabel,
       entry.authorName,
       entry.marketplaceProvider,
-      // A bundled skill or server is found by its plugin's name (CAN-4844).
       entry.bundledBy?.name,
       entry.installedVia?.name,
       entry.integration?.plugin?.name,
-      // A plugin is found by the servers it bundles.
       ...(entry.bundledServers?.map((server) => server.name) ?? []),
-      // The source label names provider and owner, not the catalog (CAN-3653).
       entry.ref.type === 'marketplace-plugin'
         ? entry.ref.marketplaceId
         : undefined,
@@ -5230,8 +4223,6 @@ function bandFor(entry: UnifiedPluginEntry): RankedResultsKey {
   if (entry.kind === 'agent') return 'agents';
   if (entry.kind === 'blueprint') return 'projectTemplates';
   if (entry.kind === 'skill' && entry.origin === 'shared') return 'skills';
-  // A shared plugin reference is not a catalog listing: it has no category
-  // and is listed under its own heading, like shared skills.
   if (entry.kind === 'plugin' && entry.origin === 'shared') {
     return 'sharedPlugins';
   }
@@ -5261,7 +4252,6 @@ function compareCuratedBand(a: ScoredEntry, b: ScoredEntry): number {
   return compareByScoreThenName(a, b);
 }
 
-/** Local agents lead their section; each group keeps a stable order. */
 function compareAgentBand(a: ScoredEntry, b: ScoredEntry): number {
   const aLocal = a.entry.ref.type === 'local-agent';
   const bLocal = b.entry.ref.type === 'local-agent';
@@ -5339,16 +4329,9 @@ export function searchUnifiedEntries(
   return results;
 }
 
-// ---------------------------------------------------------------------------
-// Category union
-// ---------------------------------------------------------------------------
-
 export function collectEntryCategories(
   entries: UnifiedPluginEntry[],
 ): string[] {
-  // Catalog and marketplace data mix casings ("productivity" vs
-  // "Productivity"); merge case-insensitively, keeping the first-seen
-  // display casing. Filtering already lowercases, so any variant matches.
   const categories = new Map<string, string>();
   for (const entry of entries) {
     for (const category of entry.categories) {

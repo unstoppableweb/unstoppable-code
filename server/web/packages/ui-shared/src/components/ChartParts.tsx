@@ -2,26 +2,19 @@ import type { JSX } from 'react';
 import { hoverCardSurfaceClassName } from '../primitives/HoverCard';
 import { Surface } from '../primitives/Surface';
 
-/** How a tooltip row marks its series: a bar's square, a line's dash, or nothing. */
 export type ChartTooltipMarker = 'swatch' | 'line' | 'none';
 
-/** One row of a {@link ChartTooltip}, as the chart library hands it over. */
 export interface ChartTooltipEntry {
   readonly name: string;
   readonly value: number;
-  /** The series key the row belongs to. */
   readonly dataKey: unknown;
-  /** The chart row the value came from. */
   readonly row: unknown;
 }
 
 export interface ChartTooltipProps {
   readonly active?: boolean;
-  /** Whether the chart enables keyboard accessibility announcements. */
   readonly accessibilityLayer?: boolean;
-  /** The hovered bucket or category. */
   readonly label?: unknown;
-  /** One entry per series. */
   readonly payload?: readonly unknown[];
   readonly marker?: ChartTooltipMarker;
   readonly formatValue: (value: number, entry: ChartTooltipEntry) => string;
@@ -44,10 +37,6 @@ function labelText(label: unknown): string {
   return typeof label === 'number' ? String(label) : '';
 }
 
-/**
- * What a chart shows on hover: the bucket's name over one row per series. The
- * chart library positions it; it draws on the tooltip surface.
- */
 export function ChartTooltip({
   active,
   accessibilityLayer,
@@ -110,18 +99,11 @@ export function ChartTooltip({
 }
 
 export interface ChartEmptyProps {
-  /** One short sentence: `No data for this range`. */
   readonly label: string;
-  /** The height the chart would take, so nothing moves when data arrives. */
   readonly heightPx: number;
-  /**
-   * `small` is the compact box of a chart inside a dense page section (the
-   * usage page): smaller corners and extra-small type.
-   */
   readonly size?: 'default' | 'small';
 }
 
-/** A chart with nothing to plot: a dashed box in the chart's own place. */
 export function ChartEmpty({
   label,
   heightPx,

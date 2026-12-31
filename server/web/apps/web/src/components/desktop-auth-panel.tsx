@@ -78,12 +78,6 @@ function restoreOptionalDesktopAuthParams(
   };
 }
 
-/**
- * Which of the three fallbacks actually supplied the core desktop-auth params.
- * The server page logs its own `serverParamSource`, but it can only see `query`
- * and `recovery_cookie`: the tab-scoped `sessionStorage` stash is client-only,
- * so the final precedence among all three is knowable here and nowhere else.
- */
 type ResolvedDesktopAuthParamSource =
   | 'query'
   | 'session_storage'
@@ -95,9 +89,6 @@ function resolveDesktopAuthParamSource(
   stashedParams: DesktopAuthParams | null,
   serverRecoveryParams: DesktopAuthParams | null,
 ): ResolvedDesktopAuthParamSource {
-  // Mirrors the precedence used to compute `params` below: the core params
-  // always come from the first non-null source, and the later sources only
-  // ever graft the optional guest link ticket on top.
   if (queryParams) return 'query';
   if (stashedParams) return 'session_storage';
   if (serverRecoveryParams) return 'recovery_cookie';
@@ -131,11 +122,6 @@ export function DesktopAuthPanel({
         : null,
     [recoverySearchParams],
   );
-  // The server recovery params come from the continuation captured before the
-  // sign-in redirect. Keep consulting the older sessionStorage fallback too,
-  // both for in-flight sessions created before this server fallback shipped and
-  // to recover optional guest metadata. Reading browser storage during render
-  // would mismatch the server HTML, so it is published from a mount effect.
   const [stash, setStash] = useState<{
     checked: boolean;
     params: DesktopAuthParams | null;
@@ -162,13 +148,7 @@ export function DesktopAuthPanel({
       ? browserRecoveryParams
       : null;
   const stashChecked = queryParams ? true : stash.checked;
-  // Emit the resolved source exactly once per mount, as soon as every fallback
-  // has been consulted. Diagnostics only: never log `state`, the code, the
-  // verifier, or the guest link ticket itself.
   const paramSourceLogged = useRef(false);
-  // The stash effect above bails out early when the query already carries a
-  // guest link ticket, so `stash.checked` never flips in that case. Treat that
-  // as settled too, otherwise the diagnostic would silently never fire.
   const paramResolutionSettled =
     stash.checked || Boolean(queryParams?.guestLinkTicket);
   const selectedState = params?.state;
@@ -183,9 +163,6 @@ export function DesktopAuthPanel({
     if (!paramResolutionSettled || paramSourceLogged.current) return;
     void deriveDesktopOAuthCorrelationId(selectedState)
       .then((correlationId) => {
-        // Multiple renders can hash concurrently. Claim the single emission
-        // only after hashing settles so effect cleanup (including React
-        // StrictMode's mount probe) cannot permanently suppress it.
         if (paramSourceLogged.current) return;
         paramSourceLogged.current = true;
         const diagnostic = {
@@ -195,17 +172,13 @@ export function DesktopAuthPanel({
         };
         try {
           logger.info('desktop_oauth_param_source_resolved', diagnostic);
-        } catch {
-          // Client logging is best-effort and must not affect consent rendering.
-        }
+        } catch {}
         try {
           browserTelemetry.addAction(
             'desktop_oauth_param_source_resolved',
             diagnostic,
           );
-        } catch {
-          // RUM collection is best-effort and must never affect consent rendering.
-        }
+        } catch {}
       })
       .catch(() => undefined);
   }, [

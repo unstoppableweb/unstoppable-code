@@ -23,62 +23,17 @@ const AUTH_STEPS = [
   { title: CODE_FACTORY_STEP_TITLES[3], Icon: SettingsSliderHorIcon },
 ];
 
-/**
- * Visible name of the hosting product, read from the injected brand runtime.
- *
- * The hosted web app serves multiple branded hostnames, so the product name may
- * never be hard-coded in shared chrome. Third-party names rendered below (Claude
- * Code, Codex, OpenCode, Cursor) are literals on purpose — those are other
- * vendors' products, not this one.
- *
- * With no brand context (a stray render outside `<BrandProvider>`) this degrades
- * to a brand-neutral noun rather than falling back to one brand's literal name.
- */
 function useHostProductName(): string {
   return useBrandOptional()?.web.title ?? 'this workspace';
 }
 
-/**
- * Public chrome for marketing and hosted-app routes outside the homepage.
- * Keeping the exact homepage header and footer here prevents download,
- * authentication, and public share and profile surfaces from becoming a second
- * marketing site.
- */
 export function UnstoppableMarketingShell({
   children,
   pendingSession = false,
-  /**
-   * Viewer already has a non-guest ACTIVE account session. Every surface this
-   * shell wraps is public to signed-in members too, so without it the header
-   * offers them a sign-in link instead of a way back into the app.
-   */
   signedIn = false,
-  /**
-   * Request-resolved feature flag, forwarded to the chrome.
-   *
-   * `autoActivateSignups` decides whether the header's primary CTA is a
-   * self-serve "Try it free" or the invite-only "Request access" -- the shell
-   * had no such prop at all, so every surface it wraps advertised a trial that
-   * invite-only deployments do not offer.
-   *
-   * REQUIRED. See the matching note on `UnstoppableCodeLanding`: an optional
-   * `= true` on a request-facing wrapper is indistinguishable from a resolved
-   * `true`, which is exactly how the omission survived review.
-   */
   autoActivateSignups,
-  /** Marks the header nav link for the public section being rendered. */
   currentPage,
-  /**
-   * The redesigned pages' surface (Daniil, 2026-12-02): the page, header and
-   * footer on bg-depth (changelog, download, login) or bg-base (home,
-   * connectors), with the webpage behind them on the darkest role. Omitted,
-   * the shell keeps its earlier bg-secondary page.
-   */
   surface,
-  /**
-   * `auth` is the login screen's chrome (Daniil, 2026-12-02): a header with
-   * the logo alone and no footer, so nothing competes with the form.
-   */
   chrome = 'site',
 }: {
   children: ReactNode;
@@ -108,16 +63,6 @@ export function UnstoppableMarketingShell({
   );
 }
 
-/**
- * Shared product context beside sign-in and verification forms.
- *
- * The slogan is deliberately a paragraph rather than a heading. This aside is
- * rendered next to four different pages (sign-in, two-factor, invite, pending),
- * so a heading here would give all four the same page-agnostic top-level
- * heading — and the pending page, which already owns an `<h1>`, would render
- * two. The region is already announced through its `aria-label`, and each page
- * keeps its own `<h1>`.
- */
 export function UnstoppableAuthAside(): JSX.Element {
   const productName = useHostProductName();
   return (

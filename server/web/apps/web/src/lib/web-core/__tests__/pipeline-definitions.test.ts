@@ -1,15 +1,7 @@
-// CAN-6341 (plan CP-39): the web core lists the workflows a cloud run can
-// use, curated first and then the shared ones the account may read, and reads
-// one's document so a client can show the inputs it declares. Other sources
-// are named unavailable, a failing source never hides the other, and a read
-// for a run owner is refused. The listing logic runs over in-memory sources;
-// the registered operations run over a Prisma double with the stored rows, so
-// the flag gate, the row mapping and the definition read are the ones served.
 const mockPrisma = {
   pipeline: { findMany: jest.fn(), findUnique: jest.fn() },
   curatedPipeline: { findMany: jest.fn(), findFirst: jest.fn() },
 };
-// Read when called: modules load before this file's constants are set.
 jest.mock('@/lib/prisma', () => ({
   get prisma() {
     return mockPrisma;
@@ -19,8 +11,6 @@ jest.mock('@/lib/feature-flags/cloud-pipelines', () => ({
   isCloudPipelinesEnabledFor: (user: { externalId: string }) =>
     Promise.resolve(user.externalId !== 'u-2'),
 }));
-// A configured cloud runtime: without Agentic Core the cloud pipeline flag
-// reads off whatever the rollout says (CAN-7958).
 jest.mock('@/lib/agentic-core/config', () => ({
   ...jest.requireActual<object>('@/lib/agentic-core/config'),
   isAgenticCoreConfigured: () => true,
@@ -181,7 +171,6 @@ describe('web core pipeline definition reads (CAN-6341)', () => {
       enabled: true,
     });
     expect(result.nextCursor).toBeNull();
-    // Definitions that live with a desktop or a checkout aren't here.
     expect([...result.unavailableSources].sort()).toEqual([
       'bundled',
       'project',
@@ -244,7 +233,6 @@ describe('web core pipeline definition reads (CAN-6341)', () => {
     });
     expect(JSON.stringify(definition.normalized)).toContain('version');
 
-    // Someone else's private workflow reads as missing.
     expect(
       await outcome(
         reads.get({ definitionId: `shared:canopy-cloud:${OTHERS}` }, reader),
@@ -253,7 +241,6 @@ describe('web core pipeline definition reads (CAN-6341)', () => {
       ok: false,
       error: { kind: 'not_found', code: 'core.pipeline.definitionNotFound' },
     });
-    // A stored document larger than a read may carry is refused, not sent.
     const large = createPipelineDefinitionReads(memoryListing(), {
       ...sources,
       shared: () =>
@@ -273,7 +260,6 @@ describe('web core pipeline definition reads (CAN-6341)', () => {
         code: 'core.pipeline.definitionUnreadable',
       },
     });
-    // Only the cloud run service reads a workflow for a run owner.
     expect(
       await outcome(
         reads.get(
@@ -295,7 +281,6 @@ describe('web core pipeline definition reads (CAN-6341)', () => {
       name: 'Release notes',
       description: '',
       icon: '',
-      // Saved before scopes were stored.
       scopes: [],
       triggerTypes: ['DISPATCH', 'WORKFLOW'],
       contentHash: 'a'.repeat(64),

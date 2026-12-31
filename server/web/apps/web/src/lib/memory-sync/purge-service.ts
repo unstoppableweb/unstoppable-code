@@ -5,15 +5,6 @@ import { purgeMemoryScope, purgeMemorySyncAccount } from './purge-store';
 import { publishMemoryScopeSignal } from './realtime';
 import { missingMemoryScopeFailure } from './scope-service';
 
-/*
- * "Delete from the cloud" (CAN-5184, contract section 14.4). Deleting a
- * scope, or every scope with `/purge`, removes its rows and leaves a
- * tombstone; each deleted scope's devices are nudged and then answered 410
- * `memory_scope_deleted`, so they keep their replica as local memory.
- * Deletions take their scope locks in one order, so they should not
- * deadlock; one aborted as a deadlock anyway is run again, a few times.
- */
-
 const logger = loggerFor('memory-sync-purge');
 
 export async function deleteMemoryScopeFromCloud(input: {
@@ -30,7 +21,6 @@ export async function deleteMemoryScopeFromCloud(input: {
       input.userId,
       input.scopeId,
     );
-    // Deleting a scope twice is a repeat of the same request, not an error.
     if (missing.code === 'memory_scope_deleted') return;
     throw memorySyncError(missing.code);
   }

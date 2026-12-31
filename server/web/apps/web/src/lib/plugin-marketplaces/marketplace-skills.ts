@@ -25,12 +25,10 @@ import { extractSkillDependencies } from '@/lib/skills/skill-dependency-extracto
 import { summarizePipelinePackage } from '@/lib/pipelines/pipeline-package-summary';
 import { PipelinePackageServiceError } from '@/lib/pipelines/pipeline-package-service';
 
-/** Only the two reviewed publisher seeds opt in to public skill distribution. */
 const PUBLISHER_SEEDS = ['anthropic-skills', 'openai-plugins'];
 const sha256 = (bytes: string | Uint8Array): string =>
   createHash('sha256').update(bytes).digest('hex');
 
-/** Stable across resyncs and environments, independent of replaceable DB rows. */
 export function marketplaceSkillId(
   systemKey: string,
   pluginKey: string,
@@ -59,7 +57,6 @@ interface PublisherSkill {
   entries: CapabilityBundleFileTreeEntry[];
 }
 
-/** A read-only projection of operator-confirmed snapshots; never selects a skill. */
 async function publisherSkills(brandId: string): Promise<PublisherSkill[]> {
   if (!(await isCloudPluginMarketplacesEnabled())) return [];
   const sources = await prisma.pluginMarketplace.findMany({
@@ -121,8 +118,6 @@ async function publisherSkills(brandId: string): Promise<PublisherSkill[]> {
               !tree.some((entry) => entry.path === `${skill.path}/SKILL.md`)
             )
               return [];
-            // OpenAI's multi-skill bundles use ../../references and sibling skills.
-            // Preserve their reviewed layout beneath a hidden support directory.
             const wrapped = source.systemKey === 'openai-plugins';
             const entries = wrapped
               ? tree
@@ -202,7 +197,6 @@ export interface MarketplaceSkillShare extends PublicSkillShareView {
 }
 
 async function resolvePackage(brandId: string, externalId: string) {
-  // User-created shares use v4 UUIDs; do not query the publisher catalog for them.
   if (
     !/^[a-f0-9]{8}-[a-f0-9]{4}-5[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(
       externalId,
@@ -244,7 +238,6 @@ async function resolvePackage(brandId: string, externalId: string) {
   } catch {
     return null;
   }
-  // Keep upstream frontmatter verbatim, including invocation/tool constraints.
   const frontmatter = /^(---\r?\n[\s\S]*?\r?\n---)(?:\r?\n|$)/.exec(
     upstream,
   )?.[1];
@@ -302,9 +295,6 @@ async function resolvePackage(brandId: string, externalId: string) {
   };
   if (!validatePipelinePackageManifest(manifest).ok) return null;
   const digest = await computePipelinePackageDigest(manifest);
-  // Prefer an explicit identifier in this skill's pinned license file over
-  // frontmatter such as "Complete terms in LICENSE.txt". Never borrow a
-  // sibling's license or infer a license from an unrecognized document.
   let fileLicense: string | null = null;
   if (!skill.license) {
     const licenseEntry = skill.entries.find((entry) =>
@@ -331,8 +321,6 @@ async function resolvePackage(brandId: string, externalId: string) {
     }
   }
   const sourceSuffix = `/${skill.path.split('/').map(encodeURIComponent).join('/')}`;
-  // Anthropic's synthesized rows already point to the selected skill folder.
-  // Its marketplace bundles and OpenAI plugin roots still need the member path.
   const skillSourceUrl =
     !skill.wrapped && skill.sourceUrl.endsWith(sourceSuffix)
       ? skill.sourceUrl
@@ -387,7 +375,6 @@ export async function getMarketplaceSkillPackage(
   return result;
 }
 
-/** Membership and the current pin are checked before touching the shared blob store. */
 export async function getMarketplaceSkillBlob(
   brandId: string,
   externalId: string,

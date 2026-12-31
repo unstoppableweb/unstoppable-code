@@ -1,11 +1,3 @@
-// Retention sweep for turn-feedback comments (CAN-1521).
-//
-// Scrubs comment ciphertext past its 90-day deadline while leaving the rating,
-// the reason, and the technical metadata in place — those are the aggregate
-// signal and are kept indefinitely. There is no object storage in this feature,
-// so this DB sweep is the whole of retention: no paired bucket lifecycle rule
-// exists or is needed.
-
 import { authorizeBillingCronRequest } from '@/lib/billing/cron-auth';
 import { runTurnFeedbackRetention } from '@/lib/feedback/turn-feedback-service';
 import { loggerFor } from '@/lib/logger';
@@ -32,8 +24,6 @@ export const POST = internalRoute(
       });
     }
 
-    // `runTurnFeedbackRetention` drains in bounded batches; a `hasMore: true`
-    // response tells the operator (and the next run) that more remains.
     const result = await runTurnFeedbackRetention();
     if (!result.ok) {
       log.error('turn feedback retention sweep failed', {

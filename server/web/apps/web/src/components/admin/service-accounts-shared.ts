@@ -3,7 +3,6 @@ import type {
   ServiceAccountRole,
 } from '@/lib/admin/service-accounts-schemas';
 
-/** Role options offered when creating or editing a service account. */
 export const SERVICE_ACCOUNT_ROLE_OPTIONS: ReadonlyArray<{
   value: ServiceAccountRole;
   label: string;
@@ -13,7 +12,6 @@ export const SERVICE_ACCOUNT_ROLE_OPTIONS: ReadonlyArray<{
   { value: 'ADMIN', label: 'Admin' },
 ];
 
-/** Human-facing label for a service-account role. */
 export function formatServiceAccountRole(role: ServiceAccountRole): string {
   const option = SERVICE_ACCOUNT_ROLE_OPTIONS.find(
     (entry) => entry.value === role,
@@ -21,25 +19,18 @@ export function formatServiceAccountRole(role: ServiceAccountRole): string {
   return option ? option.label : role;
 }
 
-/** Locale-aware date (no time) for list-level metadata. */
 export function formatServiceAccountDate(value: string): string {
   const ms = Date.parse(value);
   if (Number.isNaN(ms)) return value;
   return new Date(ms).toLocaleDateString();
 }
 
-/** Locale-aware date-time for detail-level metadata. */
 export function formatServiceAccountDateTime(value: string): string {
   const ms = Date.parse(value);
   if (Number.isNaN(ms)) return value;
   return new Date(ms).toLocaleString();
 }
 
-/**
- * Build the per-key metadata line for a service-account API key, mirroring
- * the account API-keys panel:
- * `Created {createdAt} · IP {createdIpOrUnknown} · {lastUsedText}`
- */
 export function formatServiceAccountApiKeyMetadata(
   key: ServiceAccountApiKeyListItem,
 ): string {
@@ -53,10 +44,6 @@ export function formatServiceAccountApiKeyMetadata(
   return `Created ${formatServiceAccountDateTime(key.createdAt)} · IP ${createdIpOrUnknown} · ${lastUsedText}`;
 }
 
-/**
- * Extract the API's `{ error }` message from a failed response when safely
- * available; fall back to a stable generic message otherwise. Never throws.
- */
 export async function readServiceAccountApiError(
   res: Response,
   fallback: string,
@@ -72,8 +59,6 @@ export async function readServiceAccountApiError(
     ) {
       return data.error;
     }
-  } catch {
-    // Non-JSON body (proxy error page, empty body, …) — use the fallback.
-  }
+  } catch {}
   return fallback;
 }

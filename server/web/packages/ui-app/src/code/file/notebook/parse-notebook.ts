@@ -125,7 +125,6 @@ function parseOutputs(value: unknown): NotebookOutput[] {
   return outputs;
 }
 
-/** Image attachments only, validated like image outputs; other MIME types drop. */
 function parseAttachments(value: unknown): ReadonlyMap<string, string> {
   const attachments = new Map<string, string>();
   if (!isRecord(value)) return attachments;
@@ -171,7 +170,6 @@ function parseCells(value: unknown[]): NotebookCell[] {
   return cells;
 }
 
-/** Parse untrusted nbformat v4 JSON into a display-ready notebook model. */
 export function parseNotebook(content: string): NotebookParseResult {
   let value: unknown;
   try {
@@ -197,10 +195,6 @@ export function parseNotebook(content: string): NotebookParseResult {
   return { status: 'ok', notebook };
 }
 
-/**
- * Same result as parseNotebook; caches the most recent few inputs (by string
- * equality) so repeated renders of the same content parse once.
- */
 export function parseNotebookCached(content: string): NotebookParseResult {
   const cached = notebookCache.get(content);
   if (cached !== undefined) {
@@ -218,13 +212,7 @@ export function parseNotebookCached(content: string): NotebookParseResult {
   return result;
 }
 
-/**
- * Removes ANSI escape sequences (CSI like ESC[0;31m / ESC[38;5;241m / ESC[K,
- * and OSC like ESC]8;;url ESC\ or BEL-terminated).
- */
 export function stripAnsi(text: string): string {
-  // Single forward pass: notebook output is untrusted, so an unterminated
-  // sequence must never trigger a rescan of the remaining text.
   if (!text.includes('\u001b')) return text;
   let output = '';
   let index = 0;
@@ -238,7 +226,6 @@ export function stripAnsi(text: string): string {
     const kind = text[escape + 1];
     let cursor = escape + 2;
     if (kind === '[') {
-      // CSI: parameter bytes 0x30-0x3f, intermediates 0x20-0x2f, final 0x40-0x7e.
       while (cursor < text.length && isInRange(text, cursor, 0x30, 0x3f)) {
         cursor += 1;
       }
@@ -247,7 +234,6 @@ export function stripAnsi(text: string): string {
       }
       index = isInRange(text, cursor, 0x40, 0x7e) ? cursor + 1 : escape + 1;
     } else if (kind === ']') {
-      // OSC ends at BEL or ESC \; an unterminated one drops the rest.
       while (cursor < text.length) {
         const code = text.charCodeAt(cursor);
         if (code === BEL) {

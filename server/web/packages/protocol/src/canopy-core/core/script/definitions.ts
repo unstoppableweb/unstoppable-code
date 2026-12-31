@@ -45,26 +45,16 @@ export const CORE_SCRIPT_ERROR_CODES = [
 
 export type CoreScriptErrorCode = (typeof CORE_SCRIPT_ERROR_CODES)[number];
 
-// Identifiers match the desktop `validateId` slug, so a request the IPC
-// projection accepted is never refused here.
 const id = z
   .string()
   .min(1)
   .regex(/^[a-z0-9][a-z0-9-]*$/);
-// Reads accept any name a source may hold; changes keep the settings
-// command's 512-character bound.
 const scriptName = z
   .string()
   .min(1)
   .refine((value) => value.trim() === value, 'Script names are trimmed');
 const settingName = scriptName.max(512);
 
-/**
- * Where a script is defined: a single-repository project, the root of a
- * multi-repository workspace, or one of its repositories. `worktreeId` reads
- * the source-controlled configuration of that worktree's checkout instead of
- * the source checkout.
- */
 export const CoreScriptTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('project'),
@@ -85,7 +75,6 @@ export const CoreScriptTargetSchema = z.discriminatedUnion('kind', [
 ]);
 export type CoreScriptTarget = z.output<typeof CoreScriptTargetSchema>;
 
-/** The layer that supplied a resolved script (the ten resolver kinds). */
 export const CORE_SCRIPT_SOURCE_KINDS = [
   'local-override',
   'local-disabled',
@@ -101,21 +90,12 @@ export const CORE_SCRIPT_SOURCE_KINDS = [
 export const CoreScriptSourceKindSchema = z.enum(CORE_SCRIPT_SOURCE_KINDS);
 export type CoreScriptSourceKind = z.output<typeof CoreScriptSourceKindSchema>;
 
-/**
- * The shell a run would select on each operating system, without probing the
- * host. `default` is PowerShell when installed, otherwise `cmd`, on Windows,
- * and the user's login shell on macOS.
- */
 export const CoreScriptShellSelectionSchema = z.strictObject({
   windows: z.enum(['default', 'cmd', 'powershell', 'bash']),
   mac: z.enum(['default', 'zsh', 'bash']),
   linux: z.enum(['bash', 'zsh']),
 });
 
-/**
- * The timeout a run would apply. `default` is the user's script timeout
- * preference; `none` names why a run has no timeout.
- */
 export const CoreScriptTimeoutSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('none'),
@@ -148,15 +128,12 @@ const definitionFields = {
   shell: commandShell.optional(),
 };
 
-/** A persisted script value: a command, a definition, or a disable (`null`). */
 export const CoreScriptValueSchema = z.union([
   command,
   z.strictObject({ command, ...definitionFields }),
   z.null(),
 ]);
 
-// A stored value may predate the write bound on commands; reads still report
-// it, so a save can replace or remove it.
 const storedScriptValue = z.union([
   commandText,
   z.strictObject({ command: commandText, ...definitionFields }),
@@ -169,10 +146,6 @@ const resolvedBase = {
   source: CoreScriptSourceKindSchema,
 };
 
-/**
- * A resolved script. A `disabled` script is a disable from a higher layer that
- * hides every lower definition of the name.
- */
 export const CoreScriptDefinitionSchema = z.discriminatedUnion('state', [
   z.strictObject({ state: z.literal('disabled'), ...resolvedBase }),
   z.strictObject({
@@ -187,11 +160,6 @@ export const CoreScriptDefinitionSchema = z.discriminatedUnion('state', [
 ]);
 export type CoreScriptDefinition = z.output<typeof CoreScriptDefinitionSchema>;
 
-/**
- * One layer that defines a script, highest priority first. `file` names the
- * source-controlled file a layer was read from; `note` marks a configuration
- * file that is a lower-priority fallback, missing, or the one in use.
- */
 export const CoreScriptSourceLayerSchema = z.strictObject({
   sourceKey: z.string().min(1),
   source: CoreScriptSourceKindSchema.exclude([
@@ -211,11 +179,6 @@ export type CoreScriptSourceLayer = z.output<
 
 export const CoreScriptDefinitionListParamsSchema = z.strictObject({
   target: CoreScriptTargetSchema,
-  /**
-   * `effective` (the default) resolves every layer; `local` lists only the
-   * target's own settings, which `core.script.definition.upsert` and
-   * `.delete` change.
-   */
   layer: z.enum(['effective', 'local']).optional(),
 });
 export type CoreScriptDefinitionListParams = z.output<
@@ -223,16 +186,7 @@ export type CoreScriptDefinitionListParams = z.output<
 >;
 export const CoreScriptDefinitionListResultSchema = z.strictObject({
   definitions: z.array(CoreScriptDefinitionSchema),
-  /**
-   * With `layer: 'local'`, the target's own settings as stored, by name: the
-   * values `core.script.definition.upsert` sets and `.delete` removes.
-   */
   settings: z.record(z.string().min(1), storedScriptValue).optional(),
-  /**
-   * With `layer: 'local'`, the workspace revision (`workspace:{id}`) read
-   * before `settings`, for the `expectedRevision` of a change planned from
-   * them. Absent when the host keeps no revisions.
-   */
   revision: z.int().nonnegative().optional(),
 });
 export type CoreScriptDefinitionListResult = z.output<

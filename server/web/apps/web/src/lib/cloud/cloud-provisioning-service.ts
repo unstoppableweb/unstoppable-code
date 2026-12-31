@@ -8,7 +8,6 @@ import {
 } from './cloud-lifecycle-service';
 import { parseCloudProvisioningClaim } from './cloud-provisioning-claim';
 
-/** Record returned identities even after purge, before retiring their claims. */
 export async function recordCloudProvisioningSession(
   chatId: number,
   coreAgentSessionId: string,
@@ -42,10 +41,6 @@ export async function recordCloudProvisioningSession(
   });
 }
 
-/** A tombstone proves neither billing settlement nor completed cleanup. Retire
- * only claims for recorded, settled identities whose chats cannot be restored;
- * the purge worker still requires the deletion endpoint's completion proof.
- */
 async function recoverDeletedProvisioningSession(
   chatId: number,
   coreAgentSessionId: string,
@@ -73,13 +68,6 @@ async function recoverDeletedProvisioningSession(
   });
 }
 
-/** Read-only Core lookups retry the queue committed BEFORE dispatch. A lookup
- * failure (including 404) never invents absence or releases an in-flight mint
- * here. The claims whose lookup Core answered with a typed session not-found
- * are reported (`notFound`), so a caller with its own proof that no start can
- * still land (a worktree chat's purge past its quiet window, REG-3022 R77) may
- * settle them; every other caller ignores the report.
- */
 export async function reconcileCloudSessionProvisioning(
   workspace: {
     id: number;

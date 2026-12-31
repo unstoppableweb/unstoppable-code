@@ -24,13 +24,11 @@ const scope = CanopyWorkspaceScopeSchema.safeExtend({
 });
 const HOST_PATH = /^(?:\/|[A-Za-z]:[\\/]|\\\\|file:\/\/)/;
 
-/** A verified tool-output artifact that holds a body too large to inline. */
 export const PersistedToolOutputReferenceSchema = z.strictObject({
   version: z.literal(1),
   artifactId: z.string().min(1),
   byteLength: z.number().int().nonnegative(),
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
-  /** UTF-16LE preserves rare unpaired code units that UTF-8 would replace. */
   encoding: z.enum(['utf-8', 'utf-16le']),
   mediaType: z.literal('text/plain'),
 });
@@ -39,8 +37,6 @@ export type PersistedToolOutputReference = z.infer<
   typeof PersistedToolOutputReferenceSchema
 >;
 
-// Storage identities are portable. Hosts validate chat IDs again before using
-// them as path components; delegation IDs never become path components.
 const streamIdentity = z.string().min(1).max(256);
 const streamDigest = z.string().regex(/^[a-f0-9]{64}$/);
 const streamRevision = z.number().int().nonnegative().safe();
@@ -83,7 +79,6 @@ export type TranscriptStreamRegistryHeader = z.infer<
   typeof TranscriptStreamRegistryHeaderSchema
 >;
 
-/** Mutable, portable projection of a stream-backed delegation card. */
 export const CardStateV1Schema = z.strictObject({
   version: z.literal(1),
   status: z.enum([
@@ -112,7 +107,6 @@ export const CardStateV1Schema = z.strictObject({
 });
 export type CardStateV1 = z.infer<typeof CardStateV1Schema>;
 
-/** Encoded JSON bytes, including value quotes/brackets; prompt is separate. */
 export const STREAM_CARD_CAPS = Object.freeze({
   aggregate: 128 * 1024,
   draft: 60_000,
@@ -147,7 +141,6 @@ const cardId = boundedString(STREAM_CARD_CAPS.id);
 const cardLabel = boundedString(STREAM_CARD_CAPS.label);
 const cardMessage = boundedString(STREAM_CARD_CAPS.message);
 const cardNumber = z.number().finite().nonnegative();
-// Portable wire literals; core contracts cannot import host-facing subpaths.
 const THINKING_LEVELS = [
   'off',
   'low',
@@ -356,15 +349,12 @@ const cardDraftShape = {
   detailOmitted: z.boolean().optional(),
 };
 
-/** Prompt has its own 196,610-byte maximum and does not spend this budget. */
 function draftBudget(value: { prompt?: string }): boolean {
   const { prompt: _prompt, ...bounded } = value;
   void _prompt;
   return encodedBytes(bounded) <= STREAM_CARD_CAPS.draft;
 }
 
-// Every draft names its status and truncation, so a later state never needs a
-// value only an earlier merge saw.
 export const CardStateDraftSchema = z
   .strictObject({
     ...cardDraftShape,
@@ -455,7 +445,6 @@ export const CardStateV2Schema = z
     void _canonical;
     return draftBudget(draft);
   })
-  // A stored draft is whole: canonical-only, or draft with status and truncation.
   .refine((value) => {
     const {
       version: _version,
@@ -566,80 +555,27 @@ export type TranscriptStreamCatalog = z.infer<
   typeof TranscriptStreamCatalogSchema
 >;
 
-/**
- * Revision 2 of `core.chat.transcript.page` and `core.chat.events` (protocol
- * rule 5, CAN-6509): an assistant message carries its `meter`, and a page its
- * chat's `latestCompaction`. A runtime advertises it in its manifest; a client
- * asks for it with `revision` only when it is advertised, and a client that
- * does not ask gets revision 1 output.
- */
 export const CORE_CHAT_TRANSCRIPT_PAGE_SCHEMA_REVISION = 2;
 export const CORE_CHAT_EVENTS_SCHEMA_REVISION = 2;
 
-/**
- * Revision 2 of `core.chat.transcript.search` (CAN-9199): same params and
- * result as revision 1, and the core honors the cancel below, so an aborted
- * search stops scanning and frees its chat scope instead of running to the
- * end for nobody.
- */
 export const CORE_CHAT_TRANSCRIPT_SEARCH_SCHEMA_REVISION = 2;
-/** Revision 2 connection-local JSON-RPC notification `{ requestId }`, never an instruction. */
 export const CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL =
   'core.chat.transcript.search.cancel';
 
-/**
- * Revision 3 of `core.chat.events` (CAN-6766): revision 2's output plus
- * `sandbox.changed`. Readers before it reject that change type, so only a
- * subscription that asks for revision 3 gets it; a sandbox change reaches
- * any other subscription as an empty `tab.metadata_patched`, which changes
- * nothing and keeps its revisions contiguous.
- */
 export const CORE_CHAT_EVENTS_SANDBOX_REVISION = 3;
 
-/**
- * Revision 4 of `core.chat.events` (CAN-4174): revision 3's output plus
- * `chat.initiated`, which says that work started on its own behalf (an
- * automation, for now) sent a message a client accepted, and what an attached
- * client should do with that chat. Readers before it reject that change type,
- * so only a subscription that asks for revision 4 gets it; any other
- * subscription gets an empty `tab.metadata_patched` in its place, which
- * changes nothing and keeps its revisions contiguous.
- */
 export const CORE_CHAT_EVENTS_INITIATED_REVISION = 4;
 
-/**
- * Revision 5 of `core.chat.events` (CAN-6746): revision 4's output plus
- * `agent_work.changed`, a chat's paused wake turns and background work, sent
- * only when they change. At revision 5 a stream also sends
- * `agent_tasks.replaced` only when the list changed since it last sent it.
- * Readers before it reject the new change type, so only a subscription that
- * asks for revision 5 gets it, and every other one keeps getting the list
- * with each Core batch.
- */
 export const CORE_CHAT_EVENTS_AGENT_WORK_REVISION = 5;
 
-/**
- * Revision 6 of `core.chat.events` (CAN-6924): revision 5's output, and a
- * task scope may name `chatId` to narrow the stream to that one chat. A
- * shared chat's recipient must name it: their stream carries that chat
- * alone, and a change to another chat of the task arrives as an empty patch
- * of theirs. A runtime before it rejects the field, so a client sends it only
- * when the runtime advertises revision 6.
- */
 export const CORE_CHAT_EVENTS_CHAT_SCOPE_REVISION = 6;
 
 const tokenCount = z.number().min(0);
-/** A decimal USD amount as Core writes it, never converted to a number. */
 const usdAmount = z
   .string()
   .regex(/^-?\d+(\.\d+)?$/)
   .max(64);
 
-/**
- * What an assistant message ran on and cost, from the fields REST's
- * conversation wire already carries for it (CAN-6509): Core's model
- * reference, its token usage, its cost and its execution source key.
- */
 export const CoreChatMessageMeterSchema = z.strictObject({
   model: z
     .strictObject({
@@ -667,7 +603,6 @@ export const CoreChatMessageMeterSchema = z.strictObject({
 });
 export type CoreChatMessageMeter = z.output<typeof CoreChatMessageMeterSchema>;
 
-/** The chat's latest context compaction, from Core's durable event log (CAN-6509). */
 export const CoreChatLatestCompactionSchema = z.strictObject({
   tokensBefore: tokenCount.optional(),
   tokensAfter: tokenCount,
@@ -682,15 +617,7 @@ export const CoreChatTranscriptMessageSchema = z
     role: z.enum(['user', 'assistant', 'system']),
     blocks: z.array(z.unknown()),
     timestamp: z.number(),
-    /**
-     * Child stream pages only: the row's blocks exceed the page byte budget,
-     * so `blocks` is empty; read its logical blocks by block page.
-     */
     blocksOmitted: z.strictObject({ blockCount: ordinal }).optional(),
-    /**
-     * A shared cloud chat's user turn: the member who sent it (CAN-6106).
-     * Absent for an unattributed turn and on hosts that keep no attribution.
-     */
     author: z
       .strictObject({
         userId: z.string().min(1),
@@ -698,7 +625,6 @@ export const CoreChatTranscriptMessageSchema = z
         image: z.string().nullable(),
       })
       .optional(),
-    /** Revision 2: an assistant message's meter, when Core recorded one. */
     meter: CoreChatMessageMeterSchema.optional(),
   })
   .catchall(z.unknown())
@@ -741,11 +667,6 @@ export function containsHostPath(value: unknown): boolean {
   return false;
 }
 
-/**
- * The stream a read selects. Absent, or `primary`, reads the chat's own
- * transcript; a `delegation` target reads that run's child stream, which
- * exists only in format 4 scopes. The target's chat must be the scope's.
- */
 const readTarget = TranscriptTargetSchema.optional();
 function targetsScopeChat(params: {
   scope: { chatId?: string };
@@ -762,16 +683,11 @@ export const CoreChatTranscriptPageParamsSchema = z
     archivedContainerId: safeId.optional(),
     standaloneHistory: z.literal(true).optional(),
     target: readTarget,
-    /**
-     * Child stream pages continue with the opaque cursor the previous page
-     * returned; it binds scope, archive, target, revision and position.
-     */
     cursor: z.string().min(1).max(2048).optional(),
     before: ordinal.optional(),
     view: z.literal('turns').optional(),
     turnId: anchorId.optional(),
     transcriptRevision: ordinal.optional(),
-    /** Revision 2 output, sent only when the runtime advertises it. */
     revision: z.literal(CORE_CHAT_TRANSCRIPT_PAGE_SCHEMA_REVISION).optional(),
   })
   .refine(
@@ -813,7 +729,6 @@ function isSummaryRecord(value: unknown): value is Record<string, unknown> {
   return prototype === Object.prototype || prototype === null;
 }
 
-/** File evidence on a turn or its tools-loaded continuations stays host-local. */
 export function turnCarriesFiles(turn: unknown): boolean {
   if (!isSummaryRecord(turn) || 'files' in turn) return true;
   const { continuations } = turn;
@@ -826,7 +741,6 @@ export function turnCarriesFiles(turn: unknown): boolean {
   );
 }
 
-/** The page window fields a transcript page and an archived tab share. */
 export const CORE_CHAT_TRANSCRIPT_WINDOW_FIELDS = {
   runTruncated: z.literal(true).optional(),
   view: z.literal('turns').optional(),
@@ -843,9 +757,10 @@ export const CoreChatTranscriptPageResultSchema = z
     messages: z.array(CoreChatTranscriptMessageSchema),
     ...CORE_CHAT_TRANSCRIPT_WINDOW_FIELDS,
     turns: z.array(z.unknown()).optional(),
-    /** A child stream's cursor for the next older page; absent at its start. */
+    hiddenUserMessages: z
+      .array(z.object({ ordinal, timestamp: z.number() }))
+      .optional(),
     cursor: z.string().min(1).max(2048).optional(),
-    /** Revision 2: the chat's latest compaction, when it had one. */
     latestCompaction: CoreChatLatestCompactionSchema.optional(),
   })
   .refine(
@@ -892,7 +807,6 @@ export const CoreChatTranscriptPageErrorSchema =
       .enum([
         'core.chat.transcript.page.invalidState',
         'core.chat.transcript.page.notFound',
-        /** A child page cursor from an older stream revision; read newest. */
         'core.chat.transcript.page.staleCursor',
       ])
       .optional(),

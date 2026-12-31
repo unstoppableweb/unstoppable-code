@@ -25,53 +25,12 @@ import {
 import { MAX_SHARED_SKILL_BYTES } from '@canopy/protocol/skills';
 import type { SessionCapabilityBundle } from '@/lib/agentic-core/types';
 
-/**
- * Cloud-chat capability selections plumbing (REG-2782): the defensive
- * request-shape validation for `pluginSelections` bodies and the digest →
- * session-state projection the chat summaries expose.
- *
- * Deliberately pure (protocol imports only): `cloud-service` consumes the
- * projections, so this module must not drag brand/auth/producer machinery
- * into every cloud-service consumer. The request-scoped side — resolving the
- * producer context from a browser session and persisting resolved bundles —
- * lives in `cloud-chat-capability-request.ts`.
- */
-
-/**
- * Upper bound on each selections array; a request beyond it is rejected. For
- * `collectionIds` the bound is enforced on the MERGED list (after the
- * deprecated `bundleIds` alias is folded in), so the parser's own output
- * always parses again — see the merge in `parsePluginSelectionsInput`.
- */
 export const MAX_SELECTION_REFS = 200;
 
-/**
- * Upper bound, in bytes, on the canonical serialization of a produced
- * capability bundle. The per-array ref caps and ref de-duplication bound
- * COUNTS, but a custom skill may carry up to {@link MAX_SHARED_SKILL_BYTES}
- * (1 MiB) of content each, so without a byte ceiling enough distinct near-cap
- * skills still amplify a small request into a bundle that is canonically
- * serialized for the digest, parsed back, written to the `capability_bundles`
- * JSON column, and stringified again into the agentic-core start body. Eight
- * shared-skill caps (8 MiB) is generous for a real toolset while keeping
- * every one of those copies bounded.
- */
 export const MAX_CAPABILITY_BUNDLE_BYTES = 8 * MAX_SHARED_SKILL_BYTES;
 
-/**
- * Upper bound on the file content referenced by a bundle's plugin-tree
- * manifests. The content itself is not embedded in the canonical bundle: it
- * rides the capability-blob channel, while only the compact manifests count
- * toward {@link MAX_CAPABILITY_BUNDLE_BYTES}.
- */
 export const MAX_CAPABILITY_BUNDLE_MATERIALIZED_TREE_BYTES = 16 * 1024 * 1024;
 
-/**
- * Thrown by the producer when a resolved bundle's canonical serialization
- * exceeds {@link MAX_CAPABILITY_BUNDLE_BYTES}. This is the one producer error
- * that means "request too big", not "producer bug": routes answer it with 413
- * instead of letting it surface as a 500.
- */
 export class CapabilityBundleTooLargeError extends Error {
   constructor(totalBytes: number) {
     super(
@@ -81,24 +40,8 @@ export class CapabilityBundleTooLargeError extends Error {
   }
 }
 
-/**
- * Upper bound on a workspace's default agent instructions (REG-2847). The
- * block rides into every bundle built for the workspace as a
- * `CapabilityBundleV1.instructions` entry, so it is charged against
- * {@link MAX_CAPABILITY_BUNDLE_BYTES} (8 MiB) alongside the resolved skill
- * content — 16 KiB of prose is a generous system-prompt preamble and leaves
- * the ceiling effectively untouched for the capabilities the user actually
- * selected.
- */
 export { MAX_DEFAULT_AGENT_INSTRUCTIONS_LENGTH } from '@canopy/protocol';
 
-/**
- * Project a workspace's stored default instructions into the producer's
- * `instructions` blocks. Unset and whitespace-only both mean "no instructions"
- * — an empty array, which is byte-identical to the bundles produced before
- * workspace settings existed, so digests of instruction-less bundles do not
- * move.
- */
 export function workspaceInstructionBlocks(
   defaultAgentInstructions: string | null | undefined,
 ): string[] {
@@ -106,14 +49,6 @@ export function workspaceInstructionBlocks(
   return trimmed.length === 0 ? [] : [trimmed];
 }
 
-/**
- * Project the durable bundle instruction blocks onto the session-start field
- * agentic-core currently consumes. The text deliberately travels through two
- * channels: `CapabilityBundleV1.instructions` remains the content-addressed
- * source of truth, while only `customInstructions` reaches the live prompt.
- * When agentic-core consumes `CapabilityBundleV1.instructions`, delete this
- * function and its single call site; do not stop populating the bundle field.
- */
 export function sessionCustomInstructions(
   bundle: SessionCapabilityBundle | undefined,
 ): string | undefined {
@@ -123,15 +58,6 @@ export function sessionCustomInstructions(
     : instructions.join('\n\n');
 }
 
-/**
- * Upper bound on each individual reference string (collection ids and every
- * ref field: sourceId/skillName/marketplaceId/pluginName/serverId/configId).
- * Real ids are short slugs; resolved bundles embed unmatched refs verbatim in
- * provenance and warning text before hashing, and every unique digest persists
- * an immutable `capability_bundles` row forever — so an unbounded ref string
- * is an unbounded-row-growth primitive, not a permissive convenience. A ref
- * beyond this is rejected with a 400 before any resolution work happens.
- */
 export const MAX_SELECTION_REF_LENGTH = 256;
 
 export type ParsedPluginSelections =
@@ -175,12 +101,6 @@ type McpRef = NonNullable<
   RemoteControlChatTabPluginSelections['mcpServerRefs']
 >[number];
 
-/**
- * Validate one ref object against its exact expected key set, returning the
- * validated string values in `keys` order. Unknown extra properties are
- * rejected too: a ref format this module does not recognize must fail the
- * request (400), never silently resolve to nothing.
- */
 function readRefFields(
   entry: unknown,
   field: string,
@@ -219,22 +139,10 @@ function readRefFields(
   return { ok: true, values };
 }
 
-/**
- * Stable-order de-duplication key over one ref's full field tuple. The NUL
- * separator cannot appear in a validated field, so two DIFFERENT tuples can
- * never collide into one key. Duplicates matter beyond tidiness: the producer
- * resolves ref-by-ref and copies the full skill content per occurrence, so
- * repeated refs used to amplify a small request body into a bundle carrying
- * many copies of the same 1 MiB skill.
- */
 function refKey(values: readonly string[]): string {
   return values.join('\u0000');
 }
 
-/**
- * A selection ref's owner (CAN-6235). Absent is the person's own; a present
- * but malformed owner fails the request rather than reading as personal.
- */
 function readRefOwner(
   entry: unknown,
   field: string,
@@ -417,15 +325,6 @@ export function parseMcpHttpAuthPreferences(
   return { ok: true, values: preferences };
 }
 
-/**
- * Defensively parse a request-supplied `pluginSelections` value into a
- * normalized {@link RemoteControlChatTabPluginSelections}. Every ref array is
- * de-duplicated on its full field tuple in first-seen order, so repeated refs
- * cannot multiply resolved content in the produced bundle. Deprecated
- * `bundleIds` are merged into `collectionIds` (the read-side migration the
- * protocol type documents). MCP HTTP auth preferences retain only validated
- * protocol handlers and bounded standalone/plugin targets.
- */
 export function parsePluginSelectionsInput(
   value: unknown,
 ): ParsedPluginSelections {
@@ -487,13 +386,6 @@ export function parsePluginSelectionsInput(
   const mergedCollectionIds = [
     ...new Set([...collectionIds.values, ...bundleIds.values]),
   ];
-  // The cap has to hold on the MERGED list, not on the two input arrays
-  // separately. `collectionIds` is what this function RETURNS, and the
-  // workspace-default path (REG-2847) persists that result and parses it back
-  // on read — so a limit that only bounded the inputs let 200 + 200 distinct
-  // entries through as 400, which then failed its own re-parse. That made a
-  // default which saved successfully read back as "no defaults" at the next
-  // chat create. Whatever this parser accepts must survive a round trip.
   if (mergedCollectionIds.length > MAX_SELECTION_REFS) {
     return {
       ok: false,
@@ -517,7 +409,6 @@ export function parsePluginSelectionsInput(
   };
 }
 
-/** True when the parsed selections reference at least one capability. */
 export function hasCapabilitySelections(
   selections: RemoteControlChatTabPluginSelections,
 ): boolean {
@@ -532,11 +423,6 @@ export function hasCapabilitySelections(
 
 const DIGEST_VERSION_PATTERN = /^cb:v(\d+):/;
 
-/**
- * Project a stored digest into the `CapabilityBundleRef` wire shape. The
- * version rides inside the digest prefix (`cb:v1:`), so no bundle-table read
- * is needed to build the ref summaries expose.
- */
 export function capabilityBundleRefForDigest(
   digest: string,
 ): CapabilityBundleRef {
@@ -548,12 +434,6 @@ export function capabilityBundleRefForDigest(
   return { version, digest };
 }
 
-/**
- * Project the chat row's digest columns into the wire-facing
- * `CapabilityBundleSessionState`. Undefined when the chat has no bundle at
- * all, so summaries for selection-less chats stay byte-identical to before
- * capability bundles existed.
- */
 export function capabilityBundleSessionStateForDigests(digests: {
   activeDigest: string | null;
   pendingDigest?: string | null;
@@ -571,33 +451,13 @@ export function capabilityBundleSessionStateForDigests(digests: {
   return state;
 }
 
-/** Selections + warnings recovered from a stored bundle. */
 export interface CloudChatCapabilityDetails {
   selections: RemoteControlChatTabPluginSelections;
   warnings: string[];
-  /**
-   * The bundle's records of selected capabilities it could not fully carry
-   * (REG-3042), which clients render instead of the warnings. Absent when it
-   * recorded none.
-   */
   unavailable?: CapabilityUnavailable[];
-  /** The brand the bundle was built against, when it recorded one. */
   catalogBrand?: string;
 }
 
-/**
- * Recover the selections snapshot (and producer warnings) from a bundle's
- * provenance, in the `RemoteControlChatTabPluginSelections` shape the composer picker
- * seeds from. The provenance fields structurally mirror the selections the
- * bundle was produced from, so no separate selections column is needed on the
- * chat row.
- *
- * Takes the two fields rather than the whole bundle so a caller that only
- * PROJECTED them out of storage — the listing enrichment reads
- * `payload->'provenance'`/`payload->'warnings'` instead of materializing the
- * skill contents — derives details through the same code as a caller holding
- * the produced bundle in memory.
- */
 export function capabilityDetailsFromProvenance(
   provenance: CapabilityBundleProvenance,
   warnings: readonly string[],
@@ -627,12 +487,6 @@ export function capabilityDetailsFromProvenance(
   };
 }
 
-/**
- * Whether a bundle's `gone` records hold for a chat (REG-3042). A capability
- * is only known gone for the brand whose catalog the bundle was built
- * against, so only a bundle built against the chat's own catalog brand may
- * prune its selection or project defaults, or show a picker anything as gone.
- */
 export function goneRecordsHoldForChat(
   bundleCatalogBrand: string | undefined,
   chatCatalogBrand: string | null | undefined,
@@ -643,11 +497,6 @@ export function goneRecordsHoldForChat(
   );
 }
 
-/**
- * `details` as a chat's clients receive them (REG-3042): a `gone` record
- * that does not hold for the chat ({@link goneRecordsHoldForChat}) reads as
- * `unavailable`, which a picker keeps selected and never drops from a save.
- */
 export function capabilityDetailsForChat(
   details: CloudChatCapabilityDetails,
   chatCatalogBrand: string | null | undefined,
@@ -667,7 +516,6 @@ export function capabilityDetailsForChat(
   };
 }
 
-/** {@link capabilityDetailsFromProvenance} over a whole in-memory bundle. */
 export function capabilityDetailsFromBundle(
   bundle: CapabilityBundleV1,
 ): CloudChatCapabilityDetails {

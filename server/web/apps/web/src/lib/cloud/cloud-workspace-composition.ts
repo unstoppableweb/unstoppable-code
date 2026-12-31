@@ -1,36 +1,3 @@
-// ---------------------------------------------------------------------------
-// Combined (COMPOSITION) cloud projects for Add repository. Server-only.
-//
-// A worktree that gains repositories moves (Task 5) into a destination
-// project whose repositories are the source project's plus every selected
-// project's. This module owns that destination: the frozen plan it is cut
-// from, choosing or reserving it, and provisioning its Core template. Nothing
-// user-reachable calls it yet; the combine route and its rollout gate do.
-//
-// - The plan is pure: repositories flattened in request order (the source
-//   project first, each project in its own order), deduped by host and
-//   GitHub's stable id (same-name repositories stay distinct), each mounted
-//   rootless at `workspace/repos/<id>` with Desktop-style unique ids. No root
-//   manifest is ever fabricated.
-// - Commands are frozen per repository and run in that repository's own
-//   mount (no cwd), under the manifest's limits. A manifest root keeps its
-//   own commands; a child's commands, composed onto the root with `cwd:
-//   repos/<id>`, move to that child. A root command of a project with
-//   children is refused (its child paths would not resolve rootless). The
-//   worktree setup status follows the first mount, so at most one repository
-//   may carry setup and it is placed first; an order a rootless layout cannot keep is refused, never reordered.
-//   No environment or secret of any project is copied.
-// - Reuse needs the same account, owner and compatibility key: the layout
-//   with its commands plus the configuration chats read live from the
-//   project. A repository set alone never matches. Preference: a READY
-//   permanent combination, then an active temporary one, then a fresh
-//   temporary reservation; one account lock serializes equivalent requests,
-//   and a retried reservation key answers its own row.
-// - Authorization is fresh: the user's token and the current GitHub
-//   connection generation for every repository, never another project's
-//   stored grant.
-// ---------------------------------------------------------------------------
-
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { isCanopyJsonId } from '@canopy/protocol/canopy-json';
@@ -78,23 +45,15 @@ import type { CloudRepositoryCoreResources } from './cloud-repository-store';
 import { liveOrganizationMembershipId } from './cloud-service';
 import { lockCloudWorkspace } from './cloud-workspace-lock';
 
-// ---------------------------------------------------------------------------
-// Snapshot
-// ---------------------------------------------------------------------------
-
-/** Core caps checkout overrides at 16: the root's limit plus its children. */
 const MAX_COMPOSITION_REPOSITORIES = CLOUD_MANIFEST_MAX_CHILD_REPOS + 1;
-/** Projects one combine may select (the hosted request's bound). */
 const MAX_SELECTED_PROJECTS = 8;
 const GITHUB_HOST = 'github.com';
 const CHILD_CWD_PREFIX = 'repos/';
-/** Room for a `-<n>` suffix inside the child id bound. */
 const PREFERRED_ID_MAX_LENGTH = CLOUD_MANIFEST_MAX_CHILD_REPO_ID_LENGTH - 4;
 const NAME_MAX_LENGTH = 100;
 
 const uuidSchema = z.uuid().refine((value) => value === value.toLowerCase());
 
-/** A frozen command: always in its own repository's mount, so no cwd. */
 const commandSchema = z.strictObject({
   command: z.string().refine((value) => value.trim().length > 0),
   timeoutMs: z
@@ -106,7 +65,6 @@ const commandSchema = z.strictObject({
 });
 
 const repositorySchema = z.strictObject({
-  /** Mounted at `workspace/repos/<id>`. */
   id: z
     .string()
     .max(CLOUD_MANIFEST_MAX_CHILD_REPO_ID_LENGTH)
@@ -117,7 +75,6 @@ const repositorySchema = z.strictObject({
   ownerLogin: z.string().min(1).max(255),
   repoName: z.string().min(1).max(255),
   defaultBranch: z.string().min(1).max(255),
-  /** Where it was selected from: the project and its repository row. */
   sourceWorkspaceExternalId: uuidSchema,
   sourceRepositoryExternalId: uuidSchema,
   setupCommands: z.array(commandSchema),
@@ -178,7 +135,6 @@ function teardownFitsCore(
   return total <= CORE_TEARDOWN_MAX_TOTAL_MS;
 }
 
-/** Reads a stored snapshot; null for anything this version does not write. */
 export function parseCloudWorkspaceCompositionSnapshot(
   value: unknown,
 ): CloudWorkspaceCompositionSnapshotV1 | null {
@@ -186,7 +142,6 @@ export function parseCloudWorkspaceCompositionSnapshot(
   return parsed.success ? parsed.data : null;
 }
 
-/** SHA-256 hex of the snapshot's canonical JSON (keys sorted). */
 export function hashCloudWorkspaceComposition(
   snapshot: CloudWorkspaceCompositionSnapshotV1,
 ): string {
@@ -195,14 +150,8 @@ export function hashCloudWorkspaceComposition(
     .digest('hex');
 }
 
-// ---------------------------------------------------------------------------
-// Compatibility
-// ---------------------------------------------------------------------------
-
-/** What every chat turn reads live from its project (Web audit §2). */
 export interface CloudWorkspaceCompositionConfiguration {
   readonly defaultAgentInstructions: string | null;
-  /** The stored `RemoteControlChatTabPluginSelections` JSON, compared by content. */
   readonly defaultPluginSelections: unknown;
   readonly defaultModelDefinitionId: string | null;
   readonly egressAllowedHosts: readonly string[];
@@ -210,12 +159,6 @@ export interface CloudWorkspaceCompositionConfiguration {
   readonly hostPorts: readonly number[];
 }
 
-/**
- * The destination-reuse key: SHA-256 over the account, the owner, the
- * ordered layout (identity, mount id, default branch, both command lists)
- * and the effective
- * configuration. Lineage and list order of hosts/ports do not count.
- */
 export function cloudWorkspaceCompatibilityKey(input: {
   readonly accountId: number;
   readonly ownerOrganizationId: number | null;
@@ -233,7 +176,6 @@ export function cloudWorkspaceCompatibilityKey(input: {
           host: repository.host,
           providerRepoId: repository.providerRepoId,
           id: repository.id,
-          // A changed default is another checkout base: never reuse it.
           defaultBranch: repository.defaultBranch,
           setupCommands: repository.setupCommands,
           teardownCommands: repository.teardownCommands,
@@ -254,11 +196,6 @@ export function cloudWorkspaceCompatibilityKey(input: {
     .digest('hex');
 }
 
-// ---------------------------------------------------------------------------
-// The plan (pure)
-// ---------------------------------------------------------------------------
-
-/** One stored repository row of a project a combination reads. */
 export interface CloudWorkspaceCompositionSourceRepository {
   readonly externalId: string;
   readonly ordinal: number;
@@ -270,7 +207,6 @@ export interface CloudWorkspaceCompositionSourceRepository {
   readonly subdirectoryName: string;
 }
 
-/** A READY project a combination reads, as stored. */
 export interface CloudWorkspaceCompositionSource {
   readonly externalId: string;
   readonly repositorySourceKind: CloudWorkspaceRepositorySourceKind;
@@ -279,20 +215,6 @@ export interface CloudWorkspaceCompositionSource {
   readonly repositories: readonly CloudWorkspaceCompositionSourceRepository[];
 }
 
-/**
- * Every typed refusal: fixed tokens with no details, safe for a route to
- * surface as its own sanitized failure code.
- * - source-invalid: the worktree's project is not a READY repository
- *   project of the caller.
- * - selection-invalid: a selected project is unknown, not READY, another
- *   owner's, or repeated.
- * - owner-unavailable: the caller is no longer a member of the live owner
- *   organization.
- * - setup-unsupported: commands a rootless, first-mount-setup layout cannot
- *   run as frozen.
- * - idempotency-conflict: the reservation key was used for another
- *   combination.
- */
 export const CLOUD_WORKSPACE_COMPOSITION_REFUSALS = [
   'source-invalid',
   'selection-invalid',
@@ -322,10 +244,8 @@ interface SourceRepositoryCommands {
   readonly teardownCommands: readonly FrozenCommand[];
 }
 
-/** A project's repositories with their frozen commands and command order. */
 interface SourceReading {
   readonly repositories: readonly SourceRepositoryCommands[];
-  /** Per list, the identity key of each command's repository, in order. */
   readonly commandOrders: readonly (readonly string[])[];
 }
 
@@ -341,10 +261,6 @@ function preferredIdOf(repoName: string): string {
   return slugify(repoName).slice(0, PREFERRED_ID_MAX_LENGTH) || 'repo';
 }
 
-/**
- * Desktop's `uniqueId`: the id, else `<id>-2`, `<id>-3`, ..., with `<id>`
- * cut so a preserved id of up to the limit still fits with its suffix.
- */
 function uniqueId(base: string, taken: ReadonlySet<string>): string {
   if (!taken.has(base)) return base;
   for (let suffix = 2; ; suffix += 1) {
@@ -362,7 +278,6 @@ function frozen(command: CloudManifestCommand): FrozenCommand {
   };
 }
 
-/** A manifest's child rows by canopy.json id; null when one is off-layout or missing. */
 function childRowsById(
   childIds: readonly { readonly id: string }[],
   children: readonly CloudWorkspaceCompositionSourceRepository[],
@@ -382,7 +297,6 @@ function childRowsById(
   return complete ? byChildId : null;
 }
 
-/** The repository a composed manifest command runs in: its cwd's child, else the root. */
 function commandRepository(
   command: CloudManifestCommand,
   root: CloudWorkspaceCompositionSourceRepository,
@@ -394,10 +308,6 @@ function commandRepository(
     : undefined;
 }
 
-/**
- * One composed command list split per repository (by external id), with the
- * repository each command runs in, in order. Null for an unknown cwd.
- */
 function homeCommands(
   commands: readonly CloudManifestCommand[],
   root: CloudWorkspaceCompositionSourceRepository,
@@ -419,12 +329,6 @@ function homeCommands(
   return { byRepository, order };
 }
 
-/**
- * A manifest project: the root (ordinal 0) keeps its own commands, each
- * `repos/<id>` command moves to that child without its cwd. A root command
- * of a project with children is refused: the combined layout mounts the
- * root beside them, so its paths to them (`repos/<id>/...`) would not resolve.
- */
 function readManifestSource(
   source: CloudWorkspaceCompositionSource,
   rows: readonly CloudWorkspaceCompositionSourceRepository[],
@@ -462,7 +366,6 @@ function readManifestSource(
   };
 }
 
-/** A combination: its frozen snapshot, row for row. */
 function readCompositionSource(
   source: CloudWorkspaceCompositionSource,
   rows: readonly CloudWorkspaceCompositionSourceRepository[],
@@ -542,10 +445,6 @@ function hasCommands(repository: {
   );
 }
 
-/**
- * One repository selected again from another project: one frozen command
- * set, never two. False when both carry different commands.
- */
 function mergeCommands(
   existing: PlannedRepository,
   item: SourceRepositoryCommands,
@@ -562,7 +461,6 @@ function mergeCommands(
   );
 }
 
-/** Adds one project's new repositories; false on conflicting commands. */
 function addRepositories(
   sourceWorkspaceExternalId: string,
   reading: SourceReading,
@@ -589,7 +487,6 @@ function addRepositories(
   return true;
 }
 
-/** Each project's repositories in request order, deduped by identity. */
 function collectRepositories(
   projects: readonly CloudWorkspaceCompositionSource[],
 ):
@@ -622,10 +519,6 @@ function collectRepositories(
   return { ok: true, planned, sourceCount, commandOrders };
 }
 
-/**
- * Setup repositories retain their relative order, followed by the rest as
- * collected. Null when command order cannot be kept as frozen.
- */
 function orderRepositories(
   planned: readonly PlannedRepository[],
   commandOrders: readonly (readonly string[])[],
@@ -635,7 +528,6 @@ function orderRepositories(
     ...withSetup,
     ...planned.filter((entry) => entry.setupCommands.length === 0),
   ];
-  // Core runs mounts in order: each project's commands must keep theirs.
   const position = new Map(ordered.map((entry, index) => [entry.key, index]));
   const at = (key: string): number => position.get(key) ?? 0;
   const keepsOrder = commandOrders.every((order) =>
@@ -644,11 +536,6 @@ function orderRepositories(
   return keepsOrder && teardownFitsCore(ordered) ? ordered : null;
 }
 
-/**
- * The frozen snapshot a destination for `source` plus `selected` is cut
- * from, or why there is none. Deterministic: equal inputs give equal
- * layouts, and equal layouts equal compatibility keys.
- */
 export function planCloudWorkspaceComposition(input: {
   readonly reservationKey: string;
   readonly source: CloudWorkspaceCompositionSource;
@@ -695,16 +582,10 @@ export function planCloudWorkspaceComposition(input: {
     },
   };
   const snapshot = parseCloudWorkspaceCompositionSnapshot(candidate);
-  // Every stored row is already a valid identity: anything else is a bug.
   if (snapshot === null) throw new Error('Composition snapshot is invalid');
   return { ok: true, snapshot };
 }
 
-// ---------------------------------------------------------------------------
-// Fresh authorization
-// ---------------------------------------------------------------------------
-
-/** The user's own GitHub token and REG-3020's current generation. */
 class CompositionAuthority implements CloudRepositoryGitHubRun {
   constructor(
     private readonly deps: CloudWorkspaceCompositionDependencies,
@@ -733,12 +614,6 @@ class CompositionAuthority implements CloudRepositoryGitHubRun {
   }
 }
 
-/**
- * Fresh authorization of repositories projects already store, with the
- * user's own token: each is still the same repository, writable, and
- * covered by a current, adopted installation target. Answers the GitHub
- * connection generation it was proven at; throws the typed failure.
- */
 export async function reauthorizeStoredRepositories(
   deps: CloudWorkspaceCompositionDependencies,
   userId: number,
@@ -752,7 +627,6 @@ export async function reauthorizeStoredRepositories(
   try {
     await reverifyStoredRepositories(authority, repositories);
   } catch (error) {
-    // As the create path does: a 401 is reported with the token's generation.
     if (error instanceof GitHubCredentialRejected) {
       await deps.connection.markGitHubCloudNeedsReauth(
         userId,
@@ -764,10 +638,6 @@ export async function reauthorizeStoredRepositories(
   }
   return authority.access.generation;
 }
-
-// ---------------------------------------------------------------------------
-// Destination resolution
-// ---------------------------------------------------------------------------
 
 export interface CloudWorkspaceCompositionDependencies {
   readonly github: CloudRepositoryGitHubPort;
@@ -783,11 +653,8 @@ export interface CloudWorkspaceCompositionDependencies {
 
 export interface CloudWorkspaceCompositionRequest {
   readonly userId: number;
-  /** The combine's operation id: one reservation per key, ever. */
   readonly reservationKey: string;
-  /** The project of the worktree being combined. */
   readonly sourceWorkspaceExternalId: string;
-  /** In request order; 1 to 8, distinct, never the source. */
   readonly selectedWorkspaceExternalIds: readonly string[];
 }
 
@@ -795,7 +662,6 @@ export type CloudWorkspaceCompositionDisposition =
   | 'reused-permanent'
   | 'reused-temporary'
   | 'reserved'
-  /** The reservation key's own earlier destination; nothing was read. */
   | 'replayed';
 
 export type CloudWorkspaceCompositionResolution =
@@ -808,13 +674,8 @@ export type CloudWorkspaceCompositionResolution =
       readonly disposition: CloudWorkspaceCompositionDisposition;
       readonly workspaceExternalId: string;
       readonly temporary: boolean;
-      /** PENDING until `provisionCompositionDestination` publishes READY. */
       readonly provisioningState: RepositoryProvisioningState;
       readonly compatibilityKey: string;
-      /**
-       * The GitHub connection generation every repository was authorized
-       * at; null for a replay, which reads nothing.
-       */
       readonly authorizationGeneration: number | null;
     };
 
@@ -885,7 +746,6 @@ function configurationOf(
   };
 }
 
-/** A READY, active repository project whose repositories are all mounted. */
 function isCombinable(project: ProjectRow | undefined): project is ProjectRow {
   return (
     project !== undefined &&
@@ -962,7 +822,6 @@ function destinationOf(
   };
 }
 
-/** Plain JSON for a write, or nothing for a null column. */
 function jsonColumn(
   value: Prisma.JsonValue | null,
 ): Prisma.InputJsonValue | undefined {
@@ -978,11 +837,6 @@ function destinationName(projects: readonly ProjectRow[]): string {
     : `${name.slice(0, NAME_MAX_LENGTH - 1)}…`;
 }
 
-/**
- * A combined project's compatibility key from its frozen snapshot and its
- * live settings: what reusing it, or a combine's COMMIT into it, must still
- * match. Null when the snapshot is unreadable.
- */
 export function liveCompositionCompatibilityKey(
   project: CloudWorkspaceCompositionConfiguration & {
     readonly accountId: number;
@@ -1002,7 +856,6 @@ export function liveCompositionCompatibilityKey(
   });
 }
 
-/** Whether `candidate`'s repositories carry the freshly authorized bindings. */
 function sameBindings(
   candidate: ProjectRow,
   snapshot: CloudWorkspaceCompositionSnapshotV1,
@@ -1020,11 +873,6 @@ function sameBindings(
   });
 }
 
-/**
- * Inside the account lock: the best compatible destination, else a fresh
- * temporary one. A permanent candidate must be READY; a temporary one may
- * still be PENDING (an equivalent reservation is provisioning it).
- */
 async function chooseOrReserve(
   tx: Prisma.TransactionClient,
   input: {
@@ -1044,7 +892,6 @@ async function chooseOrReserve(
     repositories: snapshot.repositories,
     configuration: configurationOf(source),
   });
-  // shortcut: permanent MANIFEST projects never match (layout differs), revisit with Desktop parity follow-up
   const candidates = await tx.cloudWorkspace.findMany({
     where: {
       accountId: source.accountId,
@@ -1066,9 +913,6 @@ async function chooseOrReserve(
     ) {
       continue;
     }
-    // The stored key is a hint: its live configuration must still match,
-    // and so must each repository's GitHub binding (READY ones are never
-    // re-provisioned, so a stale installation or Core source would stay).
     if (
       liveCompositionCompatibilityKey(candidate) === compatibilityKey &&
       sameBindings(candidate, snapshot, input.rows)
@@ -1093,16 +937,12 @@ async function chooseOrReserve(
       compositionHash: hashCloudWorkspaceComposition(snapshot),
       compositionCompatibilityKey: compatibilityKey,
       compositionReservationKey: input.request.reservationKey,
-      // The source's effective configuration, so chats keep theirs. Never
-      // an environment, secret or install of any project.
       defaultAgentInstructions: source.defaultAgentInstructions,
       defaultPluginSelections: jsonColumn(source.defaultPluginSelections),
-      // Web audit §5d: a moved chat's applied revision remaps from here.
       defaultPluginSelectionsRevision: Math.max(
         source.defaultPluginSelectionsRevision,
         1,
       ),
-      // Which of those defaults "All projects" added (CAN-7661).
       mcpScopeFills: jsonColumn(source.mcpScopeFills),
       defaultModelDefinitionId: source.defaultModelDefinitionId,
       egressAllowedHosts: source.egressAllowedHosts,
@@ -1130,8 +970,6 @@ async function chooseOrReserve(
             installationId: row.installationId,
             coreProjectSourceId: row.coreProjectSourceId,
             subdirectoryName: cloudChildRepositorySubdirectory(repository.id),
-            // The same Core project the source mounts (keyed by source and
-            // name in Core); only the template and its mounts are new.
             coreProjectId: row.coreProjectId,
           };
         }),
@@ -1142,15 +980,6 @@ async function chooseOrReserve(
   return destinationOf(created, 'reserved', input.generation);
 }
 
-/**
- * The destination project for combining the source project's worktree with
- * `selectedWorkspaceExternalIds`: a compatible permanent combination, else a
- * compatible temporary one, else a freshly reserved temporary project
- * (PENDING; provision it with {@link provisionCompositionDestination}). The
- * same reservation key always answers the destination it reserved. Throws
- * the typed GitHub/repository failure when the user may no longer use a
- * repository.
- */
 export async function resolveCompositionDestination(
   deps: CloudWorkspaceCompositionDependencies,
   request: CloudWorkspaceCompositionRequest,
@@ -1172,7 +1001,6 @@ export async function resolveCompositionDestination(
     select: { id: true },
   });
   if (account === null) return { kind: 'refused', reason: 'source-invalid' };
-  // Replay before any GitHub read, as every durable create does.
   const replay = await readReservation(prisma, account.id, request);
   if (replay !== null) return replay;
 
@@ -1227,8 +1055,6 @@ export async function resolveCompositionDestination(
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
     const raced = await readReservation(tx, account.id, request);
     if (raced !== null) return raced;
-    // Live membership of the live owner organization, re-checked under the
-    // lock as a repository project's insert does (REG-3091).
     if (
       source.ownerOrganizationId !== null &&
       (await liveOrganizationMembershipId(tx, request.userId, {
@@ -1248,10 +1074,6 @@ export async function resolveCompositionDestination(
     });
   });
 }
-
-// ---------------------------------------------------------------------------
-// Provisioning
-// ---------------------------------------------------------------------------
 
 const PROVISIONING_SELECT = {
   id: true,
@@ -1304,7 +1126,6 @@ function templateConflict(): Error {
   return repositoryFailure('cloud-repository-template-conflict');
 }
 
-/** Set once: the stored id, or the new one when none is stored. */
 function setOnce(
   stored: string | null,
   next: string | undefined,
@@ -1314,11 +1135,6 @@ function setOnce(
   return next;
 }
 
-/**
- * A combined project's convergence run. No creation attempt exists, so the
- * fence is the project row: still a live, unpublished combination, under
- * the current GitHub generation, with every Core id set once.
- */
 class CompositionProvisioningRun implements CoreConvergenceRun {
   readonly deps: { readonly core: CloudRepositoryCorePort };
 
@@ -1331,9 +1147,7 @@ class CompositionProvisioningRun implements CoreConvergenceRun {
     this.deps = { core: dependencies.core };
   }
 
-  async keepAlive(): Promise<void> {
-    // No lease to renew: every mutation is fenced by `checkpoint`.
-  }
+  async keepAlive(): Promise<void> {}
 
   async checkpoint(
     installationId: string,
@@ -1396,7 +1210,6 @@ class CompositionProvisioningRun implements CoreConvergenceRun {
   }
 }
 
-/** The stored rows must be exactly the frozen snapshot's, in order. */
 function frozenRepositories(
   row: ProvisioningRow,
 ): readonly CloudWorkspaceCompositionRepositoryV1[] {
@@ -1453,14 +1266,6 @@ async function publishReady(workspaceId: number): Promise<void> {
   });
 }
 
-/**
- * Converges a combined project's Core template from its frozen snapshot,
- * reusing each repository's existing Core project: one rootless revision-1
- * template, one mount per repository at `workspace/repos/<id>`, each with
- * its own frozen commands. Publishes READY and returns it; a READY project
- * answers at once. A typed failure is recorded as FAILED (a later call
- * retries) and rethrown. Never creates a sandbox, session or VM.
- */
 export async function provisionCompositionDestination(
   deps: CloudWorkspaceCompositionDependencies,
   input: { readonly userId: number; readonly workspaceExternalId: string },
@@ -1513,7 +1318,6 @@ export async function provisionCompositionDestination(
     });
     await publishReady(row.id);
   } catch (error) {
-    // A concurrent provisioner published READY first: its answer is ours.
     const current = await prisma.cloudWorkspace.findUnique({
       where: { id: row.id },
       select: { repositoryProvisioningState: true },

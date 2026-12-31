@@ -13,37 +13,24 @@ import { WORKSPACE_COLOR_PALETTE } from './workspace-color-palette';
 
 export interface ColorSwatchOption {
   value: string;
-  /** Read out only until the rendered color has been named. */
   label: string;
-  /** Semantic CSS color, independent of the persisted value. */
   color: string;
-  /** Contrast-solved indicator ink; omitted for existing workspace palettes. */
   ink?: string;
 }
 
 export interface ColorSwatchPickerProps {
-  /** Currently selected color, or `undefined` when nothing is chosen yet. */
   value: string | undefined;
   onChange: (color: string) => void;
-  /** Defaults to the app-wide workspace palette. */
   palette?: readonly (string | ColorSwatchOption)[];
   disabled?: boolean;
-  /** Applied to the swatch row, for automation. */
   testId?: string;
-  /**
-   * `compact` is the 20px swatch that sits in a settings row beside its
-   * label; `default` is the 24px swatch of a menu or a page of its own.
-   * `icon-grid` centers a 16px swatch in a compact icon button's 28px cell.
-   */
-  size?: 'default' | 'compact' | 'icon-grid';
-  /** The radio group's accessible name. */
+  size?: 'default' | 'compact' | 'icon-grid' | 'avatar';
   label?: string;
 }
 
-// On a coarse pointer each swatch's hit area grows to 44px, and the row's gap
-// grows to match, so neighboring hit areas meet without overlapping.
 const SWATCH_SIZE_CLASS_NAMES = {
   default: 'h-6 w-6 pointer-coarse:before:-inset-2.5',
+  avatar: 'size-6 pointer-coarse:before:-inset-2.5',
   compact: 'h-5 w-5 pointer-coarse:before:-inset-3',
   'icon-grid':
     'size-7 bg-clip-content p-1.5 pointer-coarse:before:-inset-2 after:absolute after:inset-0 after:rounded-field-button-md after:transition-colors enabled:hover:after:bg-subtle',
@@ -51,11 +38,11 @@ const SWATCH_SIZE_CLASS_NAMES = {
 
 const ROW_GAP_CLASS_NAMES = {
   default: 'gap-2 pointer-coarse:gap-5',
+  avatar: 'justify-center gap-4 pointer-coarse:gap-5',
   compact: 'gap-2 pointer-coarse:gap-6',
   'icon-grid': 'gap-2 pointer-coarse:gap-4',
 } as const;
 
-// The app checkmark's compact tier, as in a checkbox.
 const CHECK_SIZE = 14;
 
 function sameNames(left: readonly string[], right: readonly string[]): boolean {
@@ -65,11 +52,6 @@ function sameNames(left: readonly string[], right: readonly string[]): boolean {
   );
 }
 
-/**
- * Each swatch's name, from the color it renders in now: the palette's slots
- * change hue with the theme and brand (CAN-6407). Measured again when the
- * document's theme attributes or the system color scheme change.
- */
 function useRenderedColorNames(
   options: readonly ColorSwatchOption[],
   buttons: RefObject<(HTMLButtonElement | null)[]>,
@@ -122,23 +104,6 @@ function useRenderedColorNames(
   return names;
 }
 
-/**
- * The New project mock tests a colored border with a white inset. Other
- * sizes follow the ColorSwatchPicker checkmark rule in design/interaction.
- *
- * Every surface that lets a user color something — workspaces, sidebar
- * groups, browser profiles — renders this. There is
- * deliberately no free-form color input: an arbitrary hue cannot be checked
- * for contrast against the surfaces it lands on, and the palette is what
- * keeps the app's colored marks legible in both color modes.
- *
- * The row is a radio group: each swatch is announced by the name of the
- * color it shows, the selected one is checked, and arrow keys move the
- * choice. Selection state is the caller's. This component reports a choice
- * and nothing else, so a host that tracks dirty state or revisions (the
- * workspace dialog) and one that writes straight through (browser profiles)
- * can share it.
- */
 export function ColorSwatchPicker({
   value,
   onChange,
@@ -235,7 +200,6 @@ export function ColorSwatchPicker({
   );
 }
 
-/** Inline preview for a color typed into a field. */
 export function ColorSwatchPreview({
   color,
 }: {

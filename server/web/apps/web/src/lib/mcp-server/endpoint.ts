@@ -114,11 +114,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * The spec's backwards-compatible form for clients that give the model only
- * text: the summary, then the structured content as JSON. The repeat can take
- * the encoded result past the 64 KiB bound, to about twice it.
- */
 function withStructuredContentText(result: CallToolResult): CallToolResult {
   if (result.structuredContent === undefined) return result;
   const json = JSON.stringify(result.structuredContent);
@@ -362,7 +357,6 @@ function isResponse(value: unknown): value is Response {
   return value instanceof Response;
 }
 
-/** Authenticates and serves one stateless account or tasks MCP request. */
 export async function handleMcpEndpointRequest(
   request: Request,
   server: HostedMcpServer,
@@ -428,9 +422,7 @@ export async function handleMcpEndpointRequest(
   try {
     parsedBody = JSON.parse(text);
     parsedJson = true;
-  } catch {
-    // The SDK owns the JSON-RPC parse error response.
-  }
+  } catch {}
 
   if (parsedJson && isBatch(parsedBody)) {
     return Response.json(

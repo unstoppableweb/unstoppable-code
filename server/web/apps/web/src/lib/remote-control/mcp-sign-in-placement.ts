@@ -10,10 +10,6 @@ import { McpAccountScopeProjectsResultSchema } from '@canopy/protocol/canopy-cor
 import { onlineWebCore } from '@/lib/cloud-client/cloud-workspace-defaults';
 import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
 
-/**
- * "All projects" of `scopeKey` for one connector over the web core (CAN-8553),
- * or null without an online connection or when it is refused.
- */
 export async function readScopeProjects(
   live: WebCoreConnection | null,
   serverKey: string,
@@ -31,7 +27,6 @@ export async function readScopeProjects(
   return parsed.success ? { ...parsed.data, scopeKey } : null;
 }
 
-/** One web core request over `webCore`, refused by throwing. */
 export async function webCoreRequest(
   webCore: WebCoreConnection | null,
   request: {
@@ -54,15 +49,9 @@ function tabStorage(): McpSignInPlacementStorage | null {
   }
 }
 
-/**
- * This tab's sign-in placements (CAN-8552), kept in the tab's session
- * storage: a sign-in whose popup was blocked leaves the page and comes back
- * to it, and the choice must come back with it.
- */
 export const webMcpSignInPlacements =
   createMcpSignInPlacementStore(tabStorage());
 
-/** The Projects editor's claim and scope read over `webCore`. */
 export function webMcpSignInPlacementPort(
   webCore: WebCoreConnection | null,
   accountKey: string,

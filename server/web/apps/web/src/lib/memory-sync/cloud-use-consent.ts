@@ -7,7 +7,6 @@ import { serverOnlyVariation } from '@/lib/feature-flags/server';
 import { SERVER_ONLY_FEATURE_FLAGS } from '@/lib/feature-flags/server-only';
 import { refuse } from '@/lib/web-core/operations';
 
-/** Fail closed for missing, guest, inactive accounts and flag service failures. */
 export async function cloudMemoryUseEnabled(userId: number): Promise<boolean> {
   try {
     const user = await prisma.user.findUnique({ where: { id: userId } });
@@ -37,7 +36,6 @@ export async function readCloudMemoryConsent(
   };
 }
 
-/** Shares the sync settings CAS revision, never its existing consents. */
 export async function setCloudMemoryConsent(
   tx: Prisma.TransactionClient,
   userId: number,

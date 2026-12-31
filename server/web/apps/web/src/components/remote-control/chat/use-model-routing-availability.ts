@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import { MODEL_PICKER_AUTO_REASONS } from '@canopy/ui-shared';
 import { fetchBackendUrl } from '@/lib/backend-api/base';
+import { createVisibilityAwarePoll } from '../visibility-aware-poll';
 
 type AvailabilityState = 'loading' | 'available' | 'no-credits' | 'hidden';
 
@@ -27,21 +28,15 @@ async function loadAvailability(): Promise<
 export interface BrowserModelRoutingAvailability {
   readonly offered: boolean;
   readonly unavailableReason?: string;
-  /** Opens the fix for {@link unavailableReason} when the user can resolve it. */
   readonly unavailableAction?: () => void;
 }
 
 const BILLING_PATH = '/account/billing';
 
-/**
- * Billing opens in a new tab so the chat and its draft stay put; the focus
- * refresh above re-reads availability when the user comes back.
- */
 function openBillingInNewTab(): void {
   window.open(BILLING_PATH, '_blank', 'noopener');
 }
 
-/** Browser-user rollout and Jev-funding gate shared by cloud and Remote. */
 export function useBrowserModelRoutingAvailability(
   supportedByExecutionHost: boolean,
 ): BrowserModelRoutingAvailability {
@@ -52,7 +47,8 @@ export function useBrowserModelRoutingAvailability(
   useEffect(() => {
     if (!supportedByExecutionHost) return;
     let mounted = true;
-    const refresh = (force = false): void => {
+    let firstPoll = true;
+    const refresh = async (force: boolean): Promise<void> => {
       if (
         !force &&
         cached !== null &&
@@ -71,21 +67,23 @@ export function useBrowserModelRoutingAvailability(
         .finally(() => {
           pending = null;
         });
-      void pending.then((value) => {
-        if (mounted) setState(value);
-      });
+      const value = await pending;
+      if (mounted) setState(value);
     };
-    const onFocus = (): void => refresh(true);
-    refresh();
+    const onFocus = (): void => {
+      void refresh(true);
+    };
+    const poll = createVisibilityAwarePoll(() => {
+      const force = !firstPoll;
+      firstPoll = false;
+      return refresh(force);
+    }, AVAILABILITY_TTL_MS);
+    poll.start();
     window.addEventListener('focus', onFocus);
-    const interval = window.setInterval(
-      () => refresh(true),
-      AVAILABILITY_TTL_MS,
-    );
     return () => {
       mounted = false;
       window.removeEventListener('focus', onFocus);
-      window.clearInterval(interval);
+      poll.stop();
     };
   }, [supportedByExecutionHost]);
 

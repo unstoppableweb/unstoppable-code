@@ -11,13 +11,6 @@ import {
 } from '@canopy/protocol/org-projects';
 import type { SetOrganizationRepositoryHiddenRequest } from './organization-repository-admin-types';
 
-/**
- * Shape validation for the organization project request bodies. Routes call
- * these before the service so a malformed body is a 400 with a plain message
- * and never reaches a database query. Semantic checks (membership, limits
- * that need data) stay in the service.
- */
-
 export type ParseResult<T> =
   | { ok: true; value: T }
   | { ok: false; error: string };
@@ -60,8 +53,6 @@ function parseGrant(value: unknown): OrgProjectGrant | null {
       defaultListed: value.defaultListed,
     };
   }
-  // CAN-3411: every current member of the owning organization. The service
-  // rejects it when listed by default or repeated.
   if (principal.type === 'organization') {
     return {
       principal: { type: 'organization' },
@@ -286,7 +277,6 @@ function parseOptionalDisplayName(value: unknown): string | undefined | null {
     : null;
 }
 
-/** `PUT .../projects/repositories/[repositoryId]` (CAN-3414). */
 export function parseSetOrganizationRepositoryHiddenRequest(
   body: unknown,
 ): ParseResult<SetOrganizationRepositoryHiddenRequest> {

@@ -41,7 +41,6 @@ async function requireRateWindow(
     );
 }
 
-/** Stable across a lost receipt/response. The note store also detects divergent bodies. */
 function noteIdentity(
   session: WebCoreSession,
   params: MemoryEntryAppendParams,
@@ -64,7 +63,6 @@ export async function saveCloudMemory(
   params: MemoryEntryAppendParams,
 ): Promise<{ memory: MemoryEntryAppendParams['memory']; fileKey: string }> {
   const memory = cloudMemoryKind(params.memory);
-  // Always authorize before replaying a receipt, including after consent withdrawal.
   const { admission, target } = await authorizedCloudWriteScope(
     session,
     params.scope,
@@ -100,7 +98,6 @@ export async function saveCloudMemory(
     createdAt: now.toISOString(),
     modifiedAt: now.toISOString(),
     device: { deviceId: device.deviceId, label: device.label },
-    // The wire source is retained for desktop compatibility, but is never authority here.
     source: {
       provider: 'cloud',
       chatId: chat.chatId,
@@ -118,12 +115,9 @@ export async function saveCloudMemory(
     session,
     { name: 'core.memory.entry.append', result: APPEND.result },
     params._meta.idempotencyKey,
-    // Only client intent belongs in the digest: session replacement must replay the original provenance.
     { scope: params.scope, memory, content: params.content },
     async () => {
       await authorizedCloudWriteScope(session, params.scope, memory);
-      // The push primitive relies on each host enforcing these shared windows.
-      // Charge only a fresh attempt; an existing receipt replays without charge.
       await requireRateWindow({
         userId: session.user.id,
         bucket: 'DEVICE_WRITES',
@@ -141,8 +135,6 @@ export async function saveCloudMemory(
         session: device,
         request: { ops: [{ op: 'put', note }] },
         beforeWrite: async (tx, locked) => {
-          // The same lock order as cloud consolidation: scope, then settings.
-          // A consent withdrawal cannot commit between this check and the note.
           await tx.$queryRaw(Prisma.sql`
             SELECT "id" FROM "memory_sync_settings"
             WHERE "user_id" = ${session.user.id} FOR SHARE

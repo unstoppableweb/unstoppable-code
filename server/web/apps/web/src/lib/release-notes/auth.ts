@@ -8,17 +8,11 @@ const keys = createRemoteJWKSet(new URL(`${ISSUER}/.well-known/jwks`), {
 
 interface ReleaseNotesWorkflowConfig {
   readonly audience: string;
-  /** `owner/name` of the repository whose workflows may write notes. */
   readonly repository: string;
   readonly repositoryId: string;
   readonly repositoryOwnerId: string;
 }
 
-/**
- * The trusted release workflow (CAN-7958): the OIDC audience and the
- * repository, read from the environment with no code default. Helm sets
- * them; unset means no workflow is trusted and every write answers 401.
- */
 function releaseNotesWorkflowConfig(): ReleaseNotesWorkflowConfig {
   const audience = process.env.CANOPY_RELEASE_NOTES_OIDC_AUDIENCE?.trim();
   const repository = process.env.CANOPY_RELEASE_NOTES_REPOSITORY?.trim();

@@ -40,11 +40,6 @@ function categoryRow(category: ConsentCategory): UsageDataRow<ConsentCategory> {
   };
 }
 
-/**
- * Pre-checks usage analytics when it was never asked (no decision, or a
- * cookie that predates the category) and recordings when there is no
- * decision; marketing stays off unless already allowed.
- */
 function seedValue(preferences: CookiePreferences | null): SheetValue {
   return {
     usageAnalytics: preferences?.usageAnalytics ?? true,
@@ -53,14 +48,6 @@ function seedValue(preferences: CookiePreferences | null): SheetValue {
   };
 }
 
-/**
- * The one-time "What you share" sheet for signed-in accounts. Client only (it
- * seeds from the browser cookie) and mounted by `AppShell`. It floats over the
- * bottom edge like the cookie banner rather than taking space from the frame,
- * so showing and saving it never shifts the page layout. Only the card takes
- * pointer input; the strip around it passes clicks through to the page.
- * No close button: "Save choices" with everything off is how to decline.
- */
 export function DataChoicesSheet(): JSX.Element | null {
   const {
     preferences,
@@ -69,16 +56,10 @@ export function DataChoicesSheet(): JSX.Element | null {
     sessionReplayConfigured,
     marketingConfigured,
     setDataChoicesPending,
-    // Saved in this document (held by the provider, which outlives client
-    // navigations): a remount must not ask again. A failed step write
-    // therefore shows the sheet on the next landing, seeded from the cookie.
     dataChoicesSaved: saved,
     markDataChoicesSaved,
   } = useCookieConsent();
   const [value, setValue] = useState<SheetValue>(() => seedValue(preferences));
-  // A decision saved while the sheet is up (Cookie preferences, another tab)
-  // is newer than its switches: re-seed so "Save choices" never writes stale
-  // values over it.
   const [seededAt, setSeededAt] = useState(preferences?.updatedAt);
   if (preferences?.updatedAt !== seededAt) {
     setSeededAt(preferences?.updatedAt);
@@ -87,7 +68,6 @@ export function DataChoicesSheet(): JSX.Element | null {
   const [expanded, setExpanded] = useState(false);
   const [saveFailed, setSaveFailed] = useState(false);
 
-  // Layout effect so the cookie banner never paints alongside the sheet.
   useLayoutEffect((): (() => void) | undefined => {
     if (saved) return undefined;
     setDataChoicesPending(true);
@@ -115,8 +95,6 @@ export function DataChoicesSheet(): JSX.Element | null {
   const busy = status === 'saving' || status === 'reloading';
 
   const save = (): void => {
-    // A category without a row here keeps its stored choice, or off with no
-    // decision: the sheet never turns on something it did not show.
     const choices: ConsentChoices = {
       usageAnalytics: value.usageAnalytics,
       sessionRecordings: sessionReplayConfigured
@@ -133,8 +111,6 @@ export function DataChoicesSheet(): JSX.Element | null {
     }
     setSaveFailed(false);
     markDataChoicesSaved();
-    // `keepalive`: saving can schedule the marketing-shutdown reload. A failed
-    // write only means the sheet returns on the next landing.
     void fetchBackendUrl(DATA_CHOICES_STEP_PATH, {
       method: 'POST',
       keepalive: true,

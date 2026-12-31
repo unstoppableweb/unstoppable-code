@@ -1,4 +1,5 @@
 import { getCurrentCanopyApiUser } from '@/lib/canopy-api-auth';
+import { canopyApiRefusal } from '@/lib/canopy-api-refusal';
 import { requireBrandForRoute } from '@/lib/brand';
 import { v1Route } from '@/lib/observability/api-route';
 import {
@@ -50,8 +51,7 @@ export const GET = v1Route(
     const brand = await requireBrandForRoute(request, context.params);
     if (brand instanceof Response) return brand;
     const auth = await getCurrentCanopyApiUser(request);
-    if (!auth.ok)
-      return Response.json({ error: auth.error }, { status: auth.status });
+    if (!auth.ok) return canopyApiRefusal(auth);
     try {
       return Response.json(
         await listWorkspaceTemplateShares(
@@ -74,7 +74,7 @@ export const POST = v1Route(
     if (brand instanceof Response) return brand;
     const auth = await getCurrentCanopyApiUser(request);
     if (!auth.ok) {
-      return Response.json({ error: auth.error }, { status: auth.status });
+      return canopyApiRefusal(auth);
     }
     try {
       const body: unknown = await request.json();

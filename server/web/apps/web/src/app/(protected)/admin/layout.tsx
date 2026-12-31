@@ -9,13 +9,6 @@ import { SettingsRail } from '@/components/settings-nav/SettingsRail';
 import { loadSettingsNavModel } from '@/lib/settings-nav/load-settings-nav-model';
 import { loadSettingsNavScopes } from '@/lib/settings-nav/load-settings-nav-scopes';
 
-/**
- * Shared chrome and navigation guard for the Admin area. The `(protected)`
- * layout continues to own login, 2FA, and PENDING handling; this layout adds
- * defense-in-depth for the Admin surface: only an ACTIVE ADMIN may view these
- * pages. Service accounts never reach here — `getFreshSessionUser` returns
- * null for them. Server APIs remain the authoritative security boundary.
- */
 export default async function AdminLayout({
   children,
 }: {
@@ -27,7 +20,6 @@ export default async function AdminLayout({
     redirect(CHAT_PAGE);
   }
 
-  // Published only after the ADMIN guard above has passed.
   const [common, scopes] = await Promise.all([
     loadSettingsNavModel(user),
     loadSettingsNavScopes(),

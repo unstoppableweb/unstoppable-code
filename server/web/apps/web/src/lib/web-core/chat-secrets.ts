@@ -1,16 +1,3 @@
-// ---------------------------------------------------------------------------
-// Agent secret requests in cloud chats over the web core (agent secret
-// requests, unit U5).
-//
-// `core.chat.secretRequest.submit` answers an agent's `RequestSecrets` call:
-// the values go straight to Agentic Core's encrypted store for the chat's
-// session, never through a question answer, the chat snapshot, events or a
-// log. `core.chat.secret.list` and `core.chat.secret.revoke` serve the
-// chat's Secrets chip. Each call rechecks the caller's access to the chat
-// (a signed-in member who may send in it) and that the feature is on for
-// them; the person who answers is the session's user, never a param.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   CORE_CHAT_SECRET_INSTRUCTION_DEFINITIONS,
@@ -30,15 +17,10 @@ const REVOKE =
   CORE_CHAT_SECRET_INSTRUCTION_DEFINITIONS['core.chat.secret.revoke'];
 const LIST = CORE_CHAT_SECRET_QUERY_DEFINITIONS['core.chat.secret.list'];
 
-/**
- * Only a signed-in person sees the operations: a guest cannot provide
- * secrets. Each call checks the person again (`chatFor`).
- */
 function signedIn(session: WebCoreSession): boolean {
   return !session.user.isAnonymous;
 }
 
-/** A Core outage as a typed refusal the caller may retry; anything else propagates. */
 function coreFailure(error: unknown): never {
   if (
     error instanceof CoreApiError &&
@@ -50,10 +32,6 @@ function coreFailure(error: unknown): never {
   throw error;
 }
 
-/**
- * The chat when the caller may manage its secrets; otherwise the refusal,
- * coded for `family` (`secretRequest` for submit, `secret` for the chip).
- */
 async function chatFor(
   session: WebCoreSession,
   chatId: string,
@@ -96,7 +74,6 @@ const submit = defineWebCoreOperation(
         action: params.action,
         ...(params.values === undefined ? {} : { values: params.values }),
       },
-      // The trusted session's person, never one the params name.
       session.user.externalId,
     ).catch(coreFailure);
     switch (outcome.kind) {
@@ -131,7 +108,6 @@ const submit = defineWebCoreOperation(
     }
   },
   signedIn,
-  // Values come from an interactive client, never a bare connection.
   { requiresLease: true },
 );
 
@@ -143,7 +119,6 @@ const list = defineWebCoreOperation(
     const { listCloudChatSecrets } =
       await import('@/lib/cloud/cloud-chat-secrets');
     const secrets = await listCloudChatSecrets(chat).catch((error) => {
-      // A session Core no longer holds: the route's 404, so the chip clears.
       if (error instanceof CoreApiError && error.status === 404)
         throw refuse('not_found', 'The chat session was not found.', {
           code: 'core.chat.secret.notFound',

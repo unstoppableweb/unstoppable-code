@@ -8,7 +8,6 @@ interface Context {
   params: Promise<{ artifactId: string }>;
 }
 
-/** Serves the latest revision's poster as inert bytes (CAN-8231). */
 export const GET = v1Route(
   'shared-artifacts/[artifactId]/poster',
   async (request: Request, context: Context): Promise<Response> => {

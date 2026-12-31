@@ -1,21 +1,3 @@
-/**
- * Turn-level thumbs up/down feedback service (CAN-1521).
- *
- * Every exported function returns a {@link FeedbackServiceResult} (the
- * retention run, a {@link TurnFeedbackRetentionRunResult}) and never throws,
- * so the route handlers stay thin transport adapters.
- *
- * Two invariants worth restating at the top of the file:
- *
- * 1. **Never store a plaintext comment.** When `isEncryptionConfigured()` is
- *    false the comment is dropped and the rating is still recorded — a lost
- *    comment is recoverable, a plaintext one is not.
- * 2. **Individual feedback is visible to its author and to system admins
- *    (`User.role === 'ADMIN'`) only.** `TurnFeedback.organizationId` exists for
- *    the BigQuery org slice and is explicitly *not* an ACL input. Do not add an
- *    org-admin read path against it.
- */
-
 import {
   TelemetryAgentProvider,
   TelemetryChatMode as PrismaChatMode,
@@ -53,16 +35,8 @@ import type { ParsedTurnFeedbackRate } from '@/lib/feedback/turn-feedback-contra
 
 const log = loggerFor('feedback/turn-feedback-service');
 
-/** Comment retention window. Ratings themselves are kept indefinitely. */
 export const TURN_FEEDBACK_COMMENT_RETENTION_DAYS = 90;
 
-/**
- * `TurnFeedback.externalId` is a `@db.Uuid` column, so handing Prisma a
- * non-UUID string raises `P2023` rather than returning `null`. Every
- * feedback-id lookup screens the shape first and treats a malformed id as
- * "not found", so a trivially bad path segment produces the same 404 as an
- * unowned id instead of a 500 plus an error-log line.
- */
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -70,12 +44,6 @@ function isUuid(value: string): boolean {
   return UUID_PATTERN.test(value);
 }
 
-/**
- * Prisma unique-constraint violation. Read structurally rather than with
- * `instanceof PrismaClientKnownRequestError`, matching
- * `guest-auth-service.ts` and `teams/route-support.ts`, so it stays true for
- * the mocked client the tests use.
- */
 function isUniqueConstraintError(error: unknown): boolean {
   return (
     typeof error === 'object' &&
@@ -84,11 +52,6 @@ function isUniqueConstraintError(error: unknown): boolean {
     error.code === 'P2002'
   );
 }
-
-// ===========================================================================
-// Enum maps (protocol union -> Prisma enum). Explicit, no `as` casting —
-// mirroring the `telemetry-service.ts` convention.
-// ===========================================================================
 
 const RATING_TO_DB: Record<TurnFeedbackRating, PrismaRating> = {
   up: PrismaRating.UP,
@@ -203,19 +166,6 @@ export interface RecordTurnFeedbackParams {
   request: ParsedTurnFeedbackRate;
 }
 
-/**
- * Step 1 of the flow: record (or re-record) the rating for one turn.
- *
- * Idempotent on `(userId, clientUserMessageId)`. A repeat call with a different
- * rating flips the thumb and clears any reason/comment the previous rating had
- * accumulated — the detail belongs to the rating it was given with.
- *
- * A repeat call carrying a *different* `clientChatId` than the stored row is a
- * **409**, not a merge: `nextMsgId()` resets its counter on renderer reload, so
- * two reloads minting their first id in the same millisecond produce the same
- * `clientUserMessageId` for two genuinely different turns. Silently merging
- * them would attribute one turn's feedback to another.
- */
 export async function recordTurnFeedback(
   params: RecordTurnFeedbackParams,
 ): Promise<FeedbackServiceResult<TurnFeedbackSummary>> {
@@ -270,8 +220,6 @@ export async function recordTurnFeedback(
           where: { turnFeedbackId: existing.id },
         });
       }
-      // Re-rating drops the previous reason/comment: the detail was given for
-      // the previous rating and does not carry over.
       return tx.turnFeedback.upsert({
         where: {
           userId_clientUserMessageId: {
@@ -288,8 +236,6 @@ export async function recordTurnFeedback(
         },
         update: {
           rating: RATING_TO_DB[request.rating],
-          // Older clients send no owner claim. Preserve the prior attribution
-          // on re-rate in that case; an explicit Personal claim still clears it.
           ...(params.organizationId === undefined
             ? {}
             : { organizationId: params.organizationId }),
@@ -304,11 +250,6 @@ export async function recordTurnFeedback(
 
     return { ok: true, value: toSummary(row) };
   } catch (error) {
-    // Two concurrent first-time ratings for the same
-    // (userId, clientUserMessageId) can both miss the `existing` read and race
-    // into the create path; the loser trips the unique constraint. That is a
-    // benign double-submit, not a server fault, so re-read and return the row
-    // the winner wrote instead of surfacing a 500 the client would retry.
     if (isUniqueConstraintError(error)) {
       const settled = await prisma.turnFeedback.findUnique({
         where: {
@@ -333,20 +274,17 @@ export async function recordTurnFeedback(
 export interface AttachTurnFeedbackDetailParams {
   userId: number;
   feedbackId: string;
-  /** When given, the row must rate this turn (the web core, CAN-4171). */
   clientUserMessageId?: string;
   reason?: TurnFeedbackReason;
   comment?: string;
 }
 
-/** A 409 for a hosted id that rates another of the caller's turns. */
 const OTHER_TURN = {
   ok: false,
   status: 409,
   error: 'Feedback belongs to another turn.',
 } as const;
 
-/** Whether a row the caller owns rates a turn other than the one named. */
 function ratesOtherTurn(
   row: { clientUserMessageId: string },
   clientUserMessageId: string | undefined,
@@ -357,18 +295,6 @@ function ratesOtherTurn(
   );
 }
 
-/**
- * Step 2: amend an existing rating with the thumbs-down reason and/or comment.
- *
- * The row already exists from step 1, so this is a PATCH rather than a second
- * POST — which makes "skip never undoes the rating" the shape of the API rather
- * than a runtime guard, since skipping simply never calls this.
- *
- * The comment is overwritten unconditionally. There is no `contentHash`
- * short-circuit (as `TranscriptTurn` has): `transcript_turns.content_hash` is
- * published to Datastream, and a SHA-256 of a 15-character comment is
- * brute-forceable from the warehouse.
- */
 export async function attachTurnFeedbackDetail(
   params: AttachTurnFeedbackDetailParams,
 ): Promise<FeedbackServiceResult<TurnFeedbackSummary>> {
@@ -385,7 +311,6 @@ export async function attachTurnFeedbackDetail(
         clientUserMessageId: true,
       },
     });
-    // 404 rather than 403 so the endpoint is not an existence oracle.
     if (existing === null || existing.userId !== params.userId) {
       return { ok: false, status: 404, error: 'Feedback not found.' };
     }
@@ -401,12 +326,6 @@ export async function attachTurnFeedbackDetail(
       };
     }
 
-    // The reason codes are the thumbs-down taxonomy, so the same rating gate
-    // the comment gets applies here. Without it a `PATCH { reason }` against a
-    // thumbs-up row is accepted and files a negative reason code under a
-    // positive rating, which silently skews the reason rollup this child table
-    // exists to keep clean. The DB CHECK only covers `encrypted_comment`, so
-    // this guard is the enforcement point.
     if (params.reason !== undefined && existing.rating !== 'DOWN') {
       return {
         ok: false,
@@ -415,9 +334,6 @@ export async function attachTurnFeedbackDetail(
       };
     }
 
-    // The PATCH replaces the detail wholesale: whatever this request carries is
-    // what the row ends up with. No content-hash short-circuit — see the
-    // doc comment above.
     let commentWrite: {
       encryptedComment: string | null;
       keyVersion: string | null;
@@ -439,7 +355,6 @@ export async function attachTurnFeedbackDetail(
           commentExpiresAt: commentExpiryFrom(new Date()),
         };
       } else {
-        // Keep the rating, drop the comment. Never store plaintext.
         commentDropped = true;
         log.warn('dropping turn feedback comment: encryption not configured');
       }
@@ -478,10 +393,6 @@ export async function attachTurnFeedbackDetail(
   }
 }
 
-/**
- * List the caller's own ratings for one chat, so a reopened chat rehydrates its
- * thumbs. Never returns comment text.
- */
 export async function listTurnFeedbackForChat(params: {
   userId: number;
   clientChatId: string;
@@ -501,22 +412,9 @@ export async function listTurnFeedbackForChat(params: {
   }
 }
 
-/**
- * Retract a rating the user cleared by clicking the selected thumb again.
- *
- * This exists because ratings rehydrate: the chat pulls the caller's rows back
- * on open, so a clear that only ever happened in renderer state would be
- * resurrected by the next fetch and read as the app un-doing the user's click.
- * The row is deleted rather than tombstoned — the reasons cascade with it, and
- * a retracted rating carries no signal worth keeping.
- *
- * Only the author can retract. Denial is a 404 for the same reason
- * {@link readTurnFeedback} uses one: no existence oracle for feedback ids.
- */
 export async function deleteTurnFeedback(params: {
   userId: number;
   feedbackId: string;
-  /** When given, the row must rate this turn (the web core, CAN-4171). */
   clientUserMessageId?: string;
 }): Promise<FeedbackServiceResult<{ deleted: true }>> {
   try {
@@ -543,11 +441,6 @@ export async function deleteTurnFeedback(params: {
   }
 }
 
-/**
- * Whether the caller has a rating of one turn by its client message id, in
- * any chat, for a client that never learned the hosted id (the web core,
- * CAN-4171). Scoped to the caller by the (user, message) key.
- */
 export async function turnFeedbackStoredForMessage(params: {
   userId: number;
   clientUserMessageId: string;
@@ -575,14 +468,6 @@ export interface ReadTurnFeedbackParams {
   readerIsSystemAdmin: boolean;
 }
 
-/**
- * Read one feedback row including its decrypted comment.
- *
- * Authorized for the author and for system admins (`User.role === 'ADMIN'`)
- * only. **Organization admins are never authorized** — `organizationId` on the
- * row is an analytics dimension, not a grant. Denial is a 404 so the endpoint
- * cannot be used to probe which feedback ids exist.
- */
 export async function readTurnFeedback(
   params: ReadTurnFeedbackParams,
 ): Promise<FeedbackServiceResult<TurnFeedbackDetailRecord>> {
@@ -610,8 +495,6 @@ export async function readTurnFeedback(
           buildTurnFeedbackAad(row.externalId),
         );
       } catch (error) {
-        // A comment that cannot be decrypted must not fail the whole read; the
-        // rating and metadata are still useful.
         log.error('failed to decrypt turn feedback comment', {
           feedbackId: params.feedbackId,
           error: error instanceof Error ? error.message : String(error),
@@ -653,32 +536,11 @@ export async function readTurnFeedback(
 
 export interface PurgeExpiredTurnFeedbackCommentsResult {
   scrubbed: number;
-  /**
-   * True when the sweep stopped because it hit `limit` and more expired rows
-   * remain. The caller can re-invoke to continue; each batch commits on its
-   * own, so a timed-out run never loses the work it already did.
-   */
   hasMore: boolean;
 }
 
-/**
- * Default per-invocation ceiling for the retention sweep.
- *
- * The route runs under `maxDuration = 30` and the CronJob calls it with
- * `curl --max-time 60` / `backoffLimit: 1`, so an unbounded `updateMany` over
- * a backlog can burn the whole budget and fail the job with nothing committed.
- * Batching bounds each statement and makes partial progress durable.
- */
 export const TURN_FEEDBACK_PURGE_DEFAULT_LIMIT = 5000;
 
-/**
- * Retention sweep: scrub comment ciphertext past its 90-day deadline while
- * leaving the rating, the reason, and the technical metadata in place. Those
- * are the aggregate signal and are kept indefinitely.
- *
- * There is no object storage in this feature, so there is no paired bucket
- * lifecycle rule — this sweep is the whole of retention.
- */
 export async function purgeExpiredTurnFeedbackComments(params?: {
   now?: Date;
   limit?: number;
@@ -690,10 +552,6 @@ export async function purgeExpiredTurnFeedbackComments(params?: {
       encryptedComment: { not: null },
       commentExpiresAt: { lte: now },
     };
-    // Select the batch first, then scrub exactly those ids. `updateMany` has no
-    // `take`, so bounding the work means naming the rows. The partial index on
-    // (comment_expires_at) where encrypted_comment is not null serves this
-    // lookup.
     const batch = await prisma.turnFeedback.findMany({
       where,
       select: { id: true },
@@ -732,18 +590,8 @@ export type TurnFeedbackRetentionRunResult =
       scrubbedBeforeFailure: number;
     };
 
-/** Batches one retention run drains before it stops; see below. */
 const TURN_FEEDBACK_RETENTION_MAX_BATCHES = 5;
 
-/**
- * One retention run, called by the `feedback/run-turn-feedback-retention`
- * route and the scheduler (CAN-7962). Drains in batches rather than one
- * unbounded statement. Each batch commits on its own, so if the backlog
- * outlasts the caller's budget the work already done survives and the next
- * scheduled run picks up where this one stopped. The batch cap keeps a single
- * run inside the route budget; `hasMore: true` tells the operator (and the
- * next run) that more remains.
- */
 export async function runTurnFeedbackRetention(): Promise<TurnFeedbackRetentionRunResult> {
   let scrubbed = 0;
   let hasMore = false;

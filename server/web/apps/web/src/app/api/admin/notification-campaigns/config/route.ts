@@ -11,21 +11,6 @@ import {
 
 export const dynamic = 'force-dynamic';
 
-/**
- * Hub authoring for activation campaign config (CAN-2765).
- *
- * The path is `notification-campaigns/config` and publish is POST rather than
- * PUT so this fits the internal hub's admin proxy, which forwards only
- * allowlisted `<root>/<collection>` pairs and exports no PUT handler. A
- * single-segment PUT route would be unreachable from the hub UI, and bending
- * that proxy -- whose path matching is the security boundary between a
- * browser session and a service-account key -- is the wrong side to change.
- *
- * The body is only shape-checked here. `publishCampaignConfig` runs the same
- * parser desktop does, so authoring cannot store a document that desktop would
- * silently reject — the author gets a 422 instead of a config that looks
- * published and never applies.
- */
 const publishBodySchema = z.object({
   brand: z.string().min(1).max(64),
   config: z.unknown(),
@@ -59,14 +44,8 @@ export const POST = adminRoute(
       parsed.data.config,
     );
     if (published === null) {
-      // The document failed the shared parser, carries a literal product
-      // name, or names an unknown brand. All three mean "this would not have
-      // served", which is worth surfacing at authoring time rather than as a
-      // silent desktop fallback.
       return Response.json(
         {
-          // Names all three reasons: an author whose only mistake was writing
-          // a product name should not read this as a schema error.
           error:
             'Campaign config was rejected: it does not satisfy the wire contract, it carries a literal product name (use {appName}), or the brand is unknown',
         },

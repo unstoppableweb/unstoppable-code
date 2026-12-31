@@ -3,7 +3,6 @@ import { releaseNotesResponse } from '@/lib/release-notes/read';
 
 export const dynamic = 'force-dynamic';
 
-// Brand-neutral approved content; rollout is evaluated for the current viewer.
 export const GET = v1Route('release-notes', releaseNotesResponse);
 
 import { releaseNotesWriteResponse } from '@/lib/release-notes/write';

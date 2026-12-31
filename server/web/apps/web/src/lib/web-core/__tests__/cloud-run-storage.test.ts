@@ -1,17 +1,5 @@
-// CAN-6170 (cloud pipelines CP-20): a cloud run's checkpoints and artifacts
-// go to object storage with only their reference recorded, through the
-// lease fence, and nothing that carries a known secret value of the run is
-// stored at all. CAN-6421 (CP-24): each finished agent step's transcript is
-// read back from the runner in chunks and kept as its `transcript` artifact.
-
-// The run records are reached only through the ports below.
-jest.mock('@/lib/prisma', () => ({ prisma: {} }));
-jest.mock('@/lib/uploads/private-object-storage', () => ({
-  writePrivateObject: () => Promise.reject(new Error('Use the test store.')),
-  deletePrivateObject: () => Promise.reject(new Error('Use the test store.')),
-}));
-
 import { createHash } from 'node:crypto';
+import type { WorkerPipelineExecutionTranscriptExportParams } from '@canopy/protocol/canopy-core';
 import {
   CLOUD_RUN_REDACTION_MIN_LENGTH,
   CloudRunRedactionError,
@@ -20,25 +8,22 @@ import {
 import {
   storeCloudRunArtifact,
   storeCloudRunCheckpoint,
+  type CloudRunArtifactInput,
   type CloudRunObjectRecords,
-  type CloudRunObjectStore,
 } from '../cloud-run-storage';
+import {
+  cloudRunTranscriptSteps,
+  saveCloudRunTranscripts,
+} from '../cloud-run-transcripts';
+import { CloudRunnerCallError } from '../cloud-runner-binding';
 import {
   WebCoreStaleLeaseEpochError,
   type WebCoreExecutionEventInput,
   type WebCoreLeaseFence,
 } from '../run-records';
-import {
-  WORKER_PIPELINE_DATA_CHUNK_MAX_BYTES,
-  type WorkerPipelineExecutionTranscriptExportParams,
-  type WorkerPipelineExecutionTranscriptExportResult,
-} from '@canopy/protocol/canopy-core';
-import { CloudRunnerCallError } from '../cloud-runner-binding';
-import {
-  cloudRunTranscriptSteps,
-  saveCloudRunTranscripts,
-  type CloudRunTranscriptRunner,
-} from '../cloud-run-transcripts';
+
+jest.mock('@/lib/prisma', () => ({ prisma: {} }));
+jest.mock('@/lib/uploads/private-object-storage', () => ({}));
 
 const FENCE: WebCoreLeaseFence = {
   delegationId: '5a1f0c3e-7a4b-4c2d-9e6f-0123456789ab',
@@ -46,511 +31,286 @@ const FENCE: WebCoreLeaseFence = {
 };
 const RUNTIME = '7c9e6679-7425-40de-944b-e07fc1f90ae7';
 const SECRET = 'hosted-secret-canary-6170';
+const digest = (bytes: Uint8Array) =>
+  createHash('sha256').update(bytes).digest('hex');
 
-class MemoryStore implements CloudRunObjectStore {
-  readonly objects = new Map<
-    string,
-    { bytes: Uint8Array; contentType: string }
-  >();
-
-  put(key: string, bytes: Uint8Array, contentType: string): Promise<void> {
-    this.objects.set(key, { bytes, contentType });
-    return Promise.resolve();
-  }
-
-  delete(key: string): Promise<void> {
-    this.objects.delete(key);
-    return Promise.resolve();
-  }
-}
-
-type ArtifactRecord = Parameters<CloudRunObjectRecords['recordArtifact']>[1];
-type CheckpointRecord = Parameters<
-  CloudRunObjectRecords['recordCheckpoint']
+type Saved<Name extends 'recordArtifact' | 'recordCheckpoint'> = Parameters<
+  CloudRunObjectRecords[Name]
 >[1];
 
-class MemoryRecords implements CloudRunObjectRecords {
-  readonly artifacts: ArtifactRecord[] = [];
-  readonly checkpoints: CheckpointRecord[] = [];
-  readonly events: WebCoreExecutionEventInput[] = [];
-  currentEpoch = FENCE.leaseEpoch;
-
-  private fenced(fence: WebCoreLeaseFence): Promise<never> | null {
-    return fence.leaseEpoch === this.currentEpoch
-      ? null
-      : Promise.reject(
-          new WebCoreStaleLeaseEpochError(
-            fence,
-            'superseded',
-            this.currentEpoch,
-          ),
-        );
-  }
-
-  recordArtifact(
-    fence: WebCoreLeaseFence,
-    artifact: ArtifactRecord,
-  ): Promise<{ artifactId: string }> {
-    const refused = this.fenced(fence);
-    if (refused) return refused;
-    this.artifacts.push(artifact);
-    return Promise.resolve({
-      artifactId: `artifact-${String(this.artifacts.length)}`,
-    });
-  }
-
-  recordCheckpoint(
-    fence: WebCoreLeaseFence,
-    checkpoint: CheckpointRecord,
-  ): Promise<{ checkpointId: string }> {
-    const refused = this.fenced(fence);
-    if (refused) return refused;
-    this.checkpoints.push(checkpoint);
-    return Promise.resolve({
-      checkpointId: `checkpoint-${String(this.checkpoints.length)}`,
-    });
-  }
-
-  appendEvents(
-    fence: WebCoreLeaseFence,
-    _runtime: string,
-    events: readonly WebCoreExecutionEventInput[],
-  ): Promise<unknown> {
-    const refused = this.fenced(fence);
-    if (refused) return refused;
-    this.events.push(...events);
-    return Promise.resolve({ duplicates: [] });
-  }
-}
-
-function deps(store: MemoryStore, records: MemoryRecords) {
-  return {
+function storage(refusal?: Error) {
+  const objects = new Map<string, Uint8Array>();
+  const artifacts: Saved<'recordArtifact'>[] = [];
+  const checkpoints: Saved<'recordCheckpoint'>[] = [];
+  const events: WebCoreExecutionEventInput[] = [];
+  const records: CloudRunObjectRecords = {
+    recordArtifact: async (_fence, artifact) => {
+      if (refusal) throw refusal;
+      return { artifactId: `artifact-${artifacts.push(artifact)}` };
+    },
+    recordCheckpoint: async (_fence, checkpoint) => {
+      if (refusal) throw refusal;
+      return { checkpointId: `checkpoint-${checkpoints.push(checkpoint)}` };
+    },
+    appendEvents: async (_fence, _runtime, added) => events.push(...added),
+  };
+  const deps = {
     guard: createCloudRunRedactionGuard([SECRET]),
-    objects: store,
     records,
-    now: () => new Date('2026-11-10T12:00:00.000Z'),
+    objects: {
+      put: async (key: string, bytes: Uint8Array) => {
+        objects.set(key, bytes);
+      },
+      delete: async (key: string) => {
+        objects.delete(key);
+      },
+    },
+  };
+  return {
+    objects,
+    artifacts,
+    checkpoints,
+    events,
+    deps,
+    artifact: (change: Partial<CloudRunArtifactInput> = {}) =>
+      storeCloudRunArtifact(
+        FENCE,
+        RUNTIME,
+        {
+          kind: 'report',
+          jobId: 'j',
+          stepId: 's',
+          name: 'report.md',
+          contentType: 'text/markdown',
+          bytes: Buffer.from('clean'),
+          ...change,
+        },
+        deps,
+      ),
+    checkpoint: (reason = 'drained') =>
+      storeCloudRunCheckpoint(
+        FENCE,
+        RUNTIME,
+        { eventSequence: BigInt(41), reason, bytes: Buffer.from('state') },
+        deps,
+      ),
   };
 }
 
-describe('cloud run objects (CAN-6170)', () => {
-  it('stores an artifact under the run’s epoch and records only its reference and an event', async () => {
-    const store = new MemoryStore();
-    const records = new MemoryRecords();
-    const bytes = Buffer.from('{"summary":"ok"}', 'utf8');
-    const { artifactId } = await storeCloudRunArtifact(
-      FENCE,
-      RUNTIME,
+describe('what a cloud run stores', () => {
+  it('is kept under the run and its attempt, and shown in its history', async () => {
+    const run = storage();
+    await run.artifact();
+    await run.checkpoint();
+    const [report, state] = [...run.objects.keys()];
+    const folder = `web-core-runs/${FENCE.delegationId}/2`;
+    expect(report).toMatch(new RegExp(`^${folder}/report/[0-9a-f-]{36}$`));
+    expect(state).toMatch(new RegExp(`^${folder}/checkpoint/[0-9a-f-]{36}$`));
+    expect(run.artifacts).toEqual([
       {
-        kind: 'report_json',
+        objectKey: report,
+        byteSize: BigInt(5),
+        sha256: `sha256:${digest(Buffer.from('clean'))}`,
+        kind: 'report',
         jobId: 'j',
         stepId: 's',
-        name: 'report.json',
-        contentType: 'application/json',
-        bytes,
-      },
-      deps(store, records),
-    );
-    const [key] = [...store.objects.keys()];
-    expect(key).toMatch(
-      new RegExp(
-        `^web-core-runs/${FENCE.delegationId}/2/report_json/[0-9a-f-]{36}$`,
-      ),
-    );
-    expect(records.artifacts).toEqual([
-      {
-        objectKey: key,
-        byteSize: BigInt(bytes.byteLength),
-        sha256: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
-        kind: 'report_json',
-        jobId: 'j',
-        stepId: 's',
-        name: 'report.json',
-        contentType: 'application/json',
+        name: 'report.md',
+        contentType: 'text/markdown',
       },
     ]);
-    expect(records.events).toEqual([
-      expect.objectContaining({
-        sourceEventId: `artifact:${artifactId}`,
+    expect(run.checkpoints).toMatchObject([
+      { objectKey: state, eventSequence: BigInt(41), reason: 'drained' },
+    ]);
+    expect(run.events).toMatchObject([
+      {
+        sourceEventId: 'artifact:artifact-1',
         type: 'artifact',
-        payload: expect.objectContaining({ artifactId, kind: 'report_json' }),
-      }),
-    ]);
-  });
-
-  it('stores a checkpoint with the event sequence a resume starts after', async () => {
-    const store = new MemoryStore();
-    const records = new MemoryRecords();
-    const { checkpointId } = await storeCloudRunCheckpoint(
-      FENCE,
-      RUNTIME,
-      {
-        eventSequence: BigInt(41),
-        reason: 'drained',
-        bytes: Buffer.from('state'),
+        payload: { artifactId: 'artifact-1', kind: 'report' },
       },
-      deps(store, records),
-    );
-    expect(records.checkpoints).toEqual([
-      expect.objectContaining({ eventSequence: BigInt(41), reason: 'drained' }),
-    ]);
-    expect(records.events).toEqual([
-      expect.objectContaining({
-        sourceEventId: `checkpoint:${checkpointId}`,
+      {
+        sourceEventId: 'checkpoint:checkpoint-1',
         type: 'checkpoint',
-        payload: expect.objectContaining({ eventSequence: '41' }),
-      }),
+        payload: { eventSequence: '41' },
+      },
     ]);
-    expect(store.objects.size).toBe(1);
   });
 
-  it('deletes the object again when the fence refuses its record', async () => {
-    const store = new MemoryStore();
-    const records = new MemoryRecords();
-    records.currentEpoch = FENCE.leaseEpoch + 1;
-    await expect(
-      storeCloudRunCheckpoint(
-        FENCE,
-        RUNTIME,
-        { eventSequence: BigInt(1), reason: 'paused', bytes: Buffer.from('x') },
-        deps(store, records),
-      ),
-    ).rejects.toBeInstanceOf(WebCoreStaleLeaseEpochError);
-    expect(store.objects.size).toBe(0);
-    expect(records.events).toEqual([]);
+  it.each([
+    [
+      'is removed again when a newer attempt has taken over',
+      new WebCoreStaleLeaseEpochError(FENCE, 'superseded', 3),
+      0,
+    ],
+    [
+      'is kept when it may have been recorded',
+      new Error('Connection reset during commit.'),
+      1,
+    ],
+  ])('%s', async (_name, refusal, kept) => {
+    for (const store of ['artifact', 'checkpoint'] as const) {
+      const run = storage(refusal);
+      await expect(run[store]()).rejects.toBe(refusal);
+      expect(run.objects.size).toBe(kept);
+      expect(run.events).toEqual([]);
+    }
   });
 
-  it('keeps the object when the record’s outcome is unknown', async () => {
-    const store = new MemoryStore();
-    const records = new MemoryRecords();
-    // As when the commit landed but its answer was lost.
-    records.recordArtifact = () =>
-      Promise.reject(new Error('Connection reset during commit.'));
-    await expect(
-      storeCloudRunArtifact(
-        FENCE,
-        RUNTIME,
-        {
-          kind: 'report',
-          contentType: 'text/markdown',
-          bytes: Buffer.from('report', 'utf8'),
-        },
-        deps(store, records),
-      ),
-    ).rejects.toThrow('Connection reset during commit.');
-    expect(store.objects.size).toBe(1);
-  });
-
-  it('stores nothing that carries a known secret value of the run', async () => {
-    const store = new MemoryStore();
-    const records = new MemoryRecords();
-    await expect(
-      storeCloudRunArtifact(
-        FENCE,
-        RUNTIME,
-        {
-          kind: 'output',
-          contentType: 'text/plain',
-          bytes: Buffer.from(`leaked ${SECRET} here`, 'utf8'),
-        },
-        deps(store, records),
-      ),
-    ).rejects.toBeInstanceOf(CloudRunRedactionError);
-    expect(store.objects.size).toBe(0);
-    expect(records.artifacts).toEqual([]);
-    expect(records.events).toEqual([]);
+  it.each<[string, (run: ReturnType<typeof storage>) => Promise<unknown>]>([
+    [
+      'content',
+      (run) => run.artifact({ bytes: Buffer.from(`leaked ${SECRET} here`) }),
+    ],
+    ['name', (run) => run.artifact({ name: `report-${SECRET}.md` })],
+    ['job', (run) => run.artifact({ jobId: SECRET })],
+    ['step', (run) => run.artifact({ stepId: SECRET })],
+    ['checkpoint reason', (run) => run.checkpoint(SECRET)],
+  ])('never has a secret of the run in its %s', async (_where, store) => {
+    const run = storage();
+    await expect(store(run)).rejects.toBeInstanceOf(CloudRunRedactionError);
+    expect(run.objects.size).toBe(0);
+    expect([...run.artifacts, ...run.checkpoints, ...run.events]).toEqual([]);
   });
 });
 
-describe('the cloud run redaction guard (CAN-6170)', () => {
-  it('finds a known value in any string, key or byte range, at any depth', () => {
-    const guard = createCloudRunRedactionGuard([SECRET]);
-    expect(guard.carriesSecret({ a: [{ b: `x${SECRET}y` }] })).toBe(true);
-    expect(guard.carriesSecret({ [SECRET]: 1 })).toBe(true);
-    expect(guard.carriesSecret({ a: ['clean', 1, null, true] })).toBe(false);
-    expect(guard.bytesCarrySecret(Buffer.from(`..${SECRET}..`))).toBe(true);
-    expect(guard.bytesCarrySecret(Buffer.from('clean'))).toBe(false);
-  });
-
-  it('ignores values too short to be masked, as the engine does', () => {
-    const short = 'x'.repeat(CLOUD_RUN_REDACTION_MIN_LENGTH - 1);
-    const guard = createCloudRunRedactionGuard([short]);
-    expect(guard.carriesSecret(`contains ${short}`)).toBe(false);
-    expect(guard.bytesCarrySecret(Buffer.from(short))).toBe(false);
-  });
-});
-
-describe('cloud run object metadata (CAN-6170)', () => {
-  it('stores nothing whose name, step or reason carries a known secret value', async () => {
-    const store = new MemoryStore();
-    const records = new MemoryRecords();
-    await expect(
-      storeCloudRunArtifact(
-        FENCE,
-        RUNTIME,
-        {
-          kind: 'report',
-          name: `report-${SECRET}.md`,
-          contentType: 'text/markdown',
-          bytes: Buffer.from('clean', 'utf8'),
-        },
-        deps(store, records),
-      ),
-    ).rejects.toBeInstanceOf(CloudRunRedactionError);
-    await expect(
-      storeCloudRunArtifact(
-        FENCE,
-        RUNTIME,
-        {
-          kind: 'report',
-          stepId: SECRET,
-          contentType: 'text/markdown',
-          bytes: Buffer.from('clean', 'utf8'),
-        },
-        deps(store, records),
-      ),
-    ).rejects.toBeInstanceOf(CloudRunRedactionError);
-    await expect(
-      storeCloudRunCheckpoint(
-        FENCE,
-        RUNTIME,
-        { eventSequence: BigInt(1), reason: SECRET, bytes: Buffer.from('x') },
-        deps(store, records),
-      ),
-    ).rejects.toBeInstanceOf(CloudRunRedactionError);
-    expect(store.objects.size).toBe(0);
-    expect(records.artifacts).toEqual([]);
-    expect(records.checkpoints).toEqual([]);
-    expect(records.events).toEqual([]);
-  });
-});
-
-/**
- * A runner's transcript export over in-memory files, by `<job>/<step>`. A
- * file changed while a read continues answers `transcriptSnapshotGone`.
- */
-class TranscriptRunner implements CloudRunTranscriptRunner {
-  readonly fence = FENCE;
-  readonly calls: WorkerPipelineExecutionTranscriptExportParams[] = [];
-
-  constructor(
-    readonly files: Map<string, Buffer>,
-    private readonly chunkBytes = WORKER_PIPELINE_DATA_CHUNK_MAX_BYTES,
-  ) {}
-
-  exportTranscript(
-    params: WorkerPipelineExecutionTranscriptExportParams,
-  ): Promise<WorkerPipelineExecutionTranscriptExportResult> {
-    this.calls.push(params);
-    const bytes = this.files.get(`${params.jobId}/${params.stepId}`);
-    if (bytes === undefined)
-      return Promise.reject(
-        new CloudRunnerCallError({
-          kind: 'not_found',
-          code: 'worker.pipeline.transcriptNotFound',
-          message: 'This step has no transcript.',
-          retry: { kind: 'never' },
-        }),
-      );
-    const sha256 = createHash('sha256').update(bytes).digest('hex');
-    if (params.snapshot !== undefined && params.snapshot.sha256 !== sha256)
-      return Promise.reject(
-        new CloudRunnerCallError({
-          kind: 'failed_precondition',
-          code: 'worker.pipeline.transcriptSnapshotGone',
-          message: "This step's transcript changed. Export it again.",
-          retry: { kind: 'never' },
-        }),
-      );
-    const offset = params.snapshot?.offset ?? 0;
-    const chunk = bytes.subarray(offset, offset + this.chunkBytes);
-    return Promise.resolve({
-      transcript: { sha256, byteSize: bytes.byteLength },
-      offset,
-      chunk: chunk.toString('base64'),
-      complete: offset + chunk.byteLength >= bytes.byteLength,
-    });
+it('a secret is found at any depth, unless it is too short for the runner to mask', () => {
+  const guard = createCloudRunRedactionGuard([SECRET]);
+  expect(guard.carriesSecret({ a: [{ b: `x${SECRET}y` }] })).toBe(true);
+  expect(guard.carriesSecret({ [SECRET]: 1 })).toBe(true);
+  expect(guard.carriesSecret({ a: ['clean', 1, null, true] })).toBe(false);
+  const masked = 'x'.repeat(CLOUD_RUN_REDACTION_MIN_LENGTH);
+  for (const [value, found] of [
+    [masked, true],
+    [masked.slice(1), false],
+  ] as const) {
+    const short = createCloudRunRedactionGuard([value]);
+    expect(short.carriesSecret(`contains ${value}`)).toBe(found);
+    expect(short.bytesCarrySecret(Buffer.from(value))).toBe(found);
   }
-}
+});
 
-describe('cloud run agent step transcripts (CAN-6421)', () => {
-  const EXECUTION = '3f8a2b1c-4d5e-4f60-8a9b-0c1d2e3f4a5b';
-  const transcript = (reply: string): Buffer =>
-    Buffer.from(
-      `${JSON.stringify({ type: 'assistant', text: reply })}\n`.repeat(40),
-      'utf8',
-    );
+describe('agent step transcripts', () => {
+  const transcript = (reply: string) =>
+    Buffer.from(`${JSON.stringify({ text: reply })}\n`.repeat(40));
 
-  it('keeps each finished agent step’s transcript, read whole in chunks, once per digest', async () => {
-    const store = new MemoryStore();
-    const records = new MemoryRecords();
-    const claude = transcript('a bird');
-    const runner = new TranscriptRunner(
-      new Map([
-        ['j/claude', claude],
-        ['j/codex', transcript('a wren')],
-      ]),
-      100,
-    );
-    const save = () =>
-      saveCloudRunTranscripts(
-        runner,
-        EXECUTION,
-        [
-          { jobId: 'j', stepId: 'claude' },
-          { jobId: 'j', stepId: 'codex' },
-          { jobId: 'j', stepId: 'skipped' },
-        ],
+  const failed = (kind: 'not_found' | 'failed_precondition', code: string) =>
+    new CloudRunnerCallError({
+      kind,
+      code: `worker.pipeline.${code}`,
+      message: 'No.',
+      retry: { kind: 'never' },
+    });
+  function saving(files: Record<string, Buffer>, onNextPage = () => undefined) {
+    const run = storage();
+    const exportTranscript = async ({
+      stepId,
+      snapshot,
+    }: WorkerPipelineExecutionTranscriptExportParams) => {
+      if (snapshot) onNextPage();
+      const bytes = files[stepId];
+      if (!bytes) throw failed('not_found', 'transcriptNotFound');
+      const sha256 = digest(bytes);
+      if (snapshot && snapshot.sha256 !== sha256)
+        throw failed('failed_precondition', 'transcriptSnapshotGone');
+      const offset = snapshot?.offset ?? 0;
+      const chunk = bytes.subarray(offset, offset + 100);
+      return {
+        transcript: { sha256, byteSize: bytes.byteLength },
+        offset,
+        chunk: chunk.toString('base64'),
+        complete: offset + chunk.byteLength >= bytes.byteLength,
+      };
+    };
+    const save = async (...steps: string[]) => {
+      const outcomes = await saveCloudRunTranscripts(
+        { fence: FENCE, exportTranscript },
+        '3f8a2b1c-4d5e-4f60-8a9b-0c1d2e3f4a5b',
+        steps.map((stepId) => ({ jobId: 'j', stepId })),
         { sourceRuntime: RUNTIME },
         {
-          ...deps(store, records),
-          storedDigest: (_execution, step) =>
-            Promise.resolve(
-              records.artifacts.find(
-                (artifact) =>
-                  artifact.jobId === step.jobId &&
-                  artifact.stepId === step.stepId,
-              )?.sha256 ?? null,
-            ),
+          ...run.deps,
+          storedDigest: async (_execution, { stepId }) =>
+            run.artifacts.find((artifact) => artifact.stepId === stepId)
+              ?.sha256 ?? null,
         },
       );
-    expect(await save()).toEqual([
-      {
-        jobId: 'j',
-        stepId: 'claude',
-        outcome: 'stored',
-        artifactId: 'artifact-1',
-      },
-      {
-        jobId: 'j',
-        stepId: 'codex',
-        outcome: 'stored',
-        artifactId: 'artifact-2',
-      },
-      { jobId: 'j', stepId: 'skipped', outcome: 'none' },
-    ]);
-    // Read whole, in order, each chunk continuing the same transcript.
-    const claudeCalls = runner.calls.filter((call) => call.stepId === 'claude');
-    expect(claudeCalls).toHaveLength(Math.ceil(claude.byteLength / 100));
-    expect(claudeCalls.map((call) => call.snapshot?.offset ?? 0)).toEqual(
-      claudeCalls.map((_, index) => index * 100),
-    );
-    const [claudeKey] = [...store.objects.keys()];
-    expect(store.objects.get(claudeKey)?.bytes).toEqual(claude);
-    expect(records.artifacts[0]).toMatchObject({
+      return outcomes.map(({ outcome }) => outcome);
+    };
+    return { run, save };
+  }
+
+  it('are saved whole, once, for each step that has one', async () => {
+    const files = { claude: transcript('a bird'), codex: transcript('a wren') };
+    const { run, save } = saving(files);
+    const steps = ['claude', 'codex', 'skipped'];
+    expect(await save(...steps)).toEqual(['stored', 'stored', 'none']);
+    expect([...run.objects.values()]).toEqual([files.claude, files.codex]);
+    expect(run.artifacts[0]).toMatchObject({
       kind: 'transcript',
       jobId: 'j',
       stepId: 'claude',
       name: 'transcript.jsonl',
       contentType: 'application/x-ndjson',
-      sha256: `sha256:${createHash('sha256').update(claude).digest('hex')}`,
     });
-    expect(records.events.map((event) => event.type)).toEqual([
-      'artifact',
-      'artifact',
-    ]);
-    // A save after the next checkpoint keeps the same transcripts once.
-    expect((await save()).map((outcome) => outcome.outcome)).toEqual([
-      'unchanged',
-      'unchanged',
-      'none',
-    ]);
-    expect(records.artifacts).toHaveLength(2);
+    expect(await save(...steps)).toEqual(['unchanged', 'unchanged', 'none']);
+    expect(run.artifacts).toHaveLength(2);
   });
 
-  it('reads a transcript that changed mid-read once more, and keeps none that carries a secret', async () => {
-    const store = new MemoryStore();
-    const records = new MemoryRecords();
-    const files = new Map([
-      ['j/claude', transcript('first')],
-      ['j/leaky', transcript(`token ${SECRET}`)],
-    ]);
-    const runner = new TranscriptRunner(files, 100);
-    const changed = transcript('recovered');
-    const original = runner.exportTranscript.bind(runner);
-    let swapped = false;
-    runner.exportTranscript = (params) => {
-      // A recovery rewrote the transcript after its first chunk.
-      if (!swapped && params.snapshot !== undefined) {
-        swapped = true;
-        files.set('j/claude', changed);
-      }
-      return original(params);
+  it('are read again if they change midway, and never saved with a secret', async () => {
+    const files = {
+      claude: transcript('first'),
+      leaky: transcript(`token ${SECRET}`),
     };
-    expect(
-      await saveCloudRunTranscripts(
-        runner,
-        EXECUTION,
-        [
-          { jobId: 'j', stepId: 'claude' },
-          { jobId: 'j', stepId: 'leaky' },
-        ],
-        { sourceRuntime: RUNTIME },
-        { ...deps(store, records), storedDigest: () => Promise.resolve(null) },
-      ),
-    ).toEqual([
-      {
-        jobId: 'j',
-        stepId: 'claude',
-        outcome: 'stored',
-        artifactId: 'artifact-1',
-      },
-      { jobId: 'j', stepId: 'leaky', outcome: 'refused' },
-    ]);
-    expect([...store.objects.values()].map((object) => object.bytes)).toEqual([
-      changed,
-    ]);
-    expect(records.artifacts).toHaveLength(1);
+    const latest = transcript('recovered');
+    const { run, save } = saving(files, () => {
+      files.claude = latest;
+      return undefined;
+    });
+    expect(await save('claude', 'leaky')).toEqual(['stored', 'refused']);
+    expect([...run.objects.values()]).toEqual([latest]);
+    expect(run.artifacts).toHaveLength(1);
   });
 
-  it('lists every step of a run’s detail that ended or paused, whatever agent metadata it shows', () => {
-    const step = (
-      stepId: string,
-      status:
-        | 'success'
-        | 'failure'
-        | 'cancelled'
-        | 'paused'
-        | 'skipped'
-        | 'running'
-        | 'pending'
-        | 'waiting_for_capacity',
-    ) => ({ stepId, status });
+  it('are looked for in every step that ended or paused, in every job variant', () => {
+    const variant = (
+      jobId: string,
+      statuses: Parameters<
+        typeof cloudRunTranscriptSteps
+      >[0]['jobs'][0]['variants'][0]['steps'][0]['status'][],
+    ) => ({
+      jobId,
+      steps: statuses.map((status) => ({ stepId: status, status })),
+    });
     expect(
       cloudRunTranscriptSteps({
         jobs: [
           {
             variants: [
-              {
-                jobId: 'build',
-                steps: [
-                  // A default-model agent-prompt or a planner step can show
-                  // no agent metadata; the runner knows its transcript.
-                  step('planner', 'success'),
-                  step('failed', 'failure'),
-                  step('recovering', 'paused'),
-                  step('skipped', 'skipped'),
-                  step('running', 'running'),
-                  step('next', 'pending'),
-                  step('held', 'waiting_for_capacity'),
-                ],
-              },
+              variant('build', [
+                'success',
+                'failure',
+                'paused',
+                'skipped',
+                'running',
+                'pending',
+                'waiting_for_capacity',
+              ]),
             ],
           },
           {
             variants: [
-              { jobId: 'matrix-0', steps: [step('codex', 'cancelled')] },
-              { jobId: 'matrix-1', steps: [step('codex', 'success')] },
+              variant('m-0', ['cancelled']),
+              variant('m-1', ['success']),
             ],
           },
         ],
-      }),
+      }).map(({ jobId, stepId }) => `${jobId}/${stepId}`),
     ).toEqual([
-      { jobId: 'build', stepId: 'planner' },
-      { jobId: 'build', stepId: 'failed' },
-      { jobId: 'build', stepId: 'recovering' },
-      { jobId: 'build', stepId: 'skipped' },
-      { jobId: 'matrix-0', stepId: 'codex' },
-      { jobId: 'matrix-1', stepId: 'codex' },
+      'build/success',
+      'build/failure',
+      'build/paused',
+      'build/skipped',
+      'm-0/cancelled',
+      'm-1/success',
     ]);
   });
 });

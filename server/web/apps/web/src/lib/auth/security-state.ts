@@ -8,12 +8,10 @@ export function securityKey(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
-/** Throttle and lock key shared by every alias of one mailbox. */
 export function authEmailIdentityKey(email: string): string {
   return canonicalizeEmail(email) ?? email.toLowerCase();
 }
 
-/** Serializes typed and resolved callers alike: aliases share one identity key. */
 export async function lockAuthEmail(
   tx: Prisma.TransactionClient,
   email: string,
@@ -21,7 +19,6 @@ export async function lockAuthEmail(
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`email-auth:${authEmailIdentityKey(email)}`}, 0))`;
 }
 
-/** Timestamp accounting implements a rolling window, including first insertion. */
 export async function reserveWindow(
   tx: Prisma.TransactionClient,
   input: { key: string; max: number; windowMs: number; cooldownMs?: number },
@@ -64,11 +61,6 @@ export async function reserveWindow(
   return { admitted: true, retryAfterSeconds: 0, reservation: now };
 }
 
-/**
- * Gives back one admission `reserveWindow` granted for `key`, identified by its
- * `reservation` timestamp, so neither its window count nor its cooldown stays
- * spent. A reservation already gone (expired or released) is a no-op.
- */
 export async function releaseWindow(
   tx: Prisma.TransactionClient,
   key: string,

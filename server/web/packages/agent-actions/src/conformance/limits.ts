@@ -6,7 +6,6 @@ import type {
 import { check, checkEqual } from './assert';
 import type { AgentConformanceTestApi } from './suite';
 
-/** A fresh, empty limits port with these caps. */
 export type MakeAgentConformanceLimits = (
   limits: AgentActionLimitValues,
 ) => AgentActionLimitsPort | Promise<AgentActionLimitsPort>;
@@ -32,13 +31,6 @@ function request(
   };
 }
 
-/**
- * Holds a host's limits port to the reservation ownership rules: a retry
- * that reserves a held key takes the reservation over, so the superseded
- * attempt can no longer free it, and only the current owner's release
- * returns the slot. A reservation marked uncertain stays counted through
- * any takeover and release, and a commit counts it once.
- */
 export function runAgentActionLimitsConformance(
   t: AgentConformanceTestApi,
   makeLimits: MakeAgentConformanceLimits,

@@ -34,7 +34,6 @@ export type ConnectedProviderTypeResult =
   | { ok: true; providerType: RemoteControlChatAgentProviderType | undefined }
   | { ok: false; error: ToolError };
 
-/** Narrow MCP's open string to the closed Portal provider enum without casting. */
 export function connectedProviderType(
   value: string | undefined,
 ): ConnectedProviderTypeResult {
@@ -61,7 +60,6 @@ export function connectedChatSettingsInputError(
   return provider.ok ? null : provider.error;
 }
 
-/** S1 input rule shared by update without narrowing its per-field provider outcome. */
 export function connectedChatProviderModelError(
   settings: ChatSettings | undefined,
 ): ToolError | null {
@@ -126,7 +124,6 @@ function connectedChatSettingsFields(
   };
 }
 
-/** Translate MCP settings into a Portal firstChat after item IDs are resolved. */
 export function connectedChatSettingsToFirstChat(
   settings: ChatSettings | undefined,
   pluginSelections?: RemoteControlChatTabPluginSelections,
@@ -147,7 +144,6 @@ export type ConnectedSendSettings = ConnectedFirstChatSettings & {
   modelSelectionMode?: 'auto';
 };
 
-/** Translate MCP settings into supported one-turn Portal fields. */
 export function connectedChatSettingsToSend(
   settings: ChatSettings | undefined,
   pluginSelections?: RemoteControlChatTabPluginSelections,
@@ -240,7 +236,6 @@ export function connectedChatSendSettingsRefusal(
   return null;
 }
 
-/** Per-field refusals for the connected `task_chat_update` matrix. */
 export function connectedChatUpdateFieldMessages(
   settings: ChatSettings,
   taskKind: ConnectedTaskKind,

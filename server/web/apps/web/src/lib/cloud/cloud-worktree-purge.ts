@@ -1,41 +1,3 @@
-// ---------------------------------------------------------------------------
-// Worktree purge (REG-3022 C4). Server-only.
-//
-// The trash sweep (`purgeCorePendingItems`) claims a tombstoned worktree with
-// `FOR UPDATE SKIP LOCKED` and a bounded purge lease, then advances it here,
-// one pass per claim, with no lock held across Core or GitHub I/O:
-//
-// 1. Inventory: what the row owns, read under the project and worktree locks
-//    after the irreversible tombstone (`readWorktreePurgeInventory`). The
-//    tombstone fences every publication, so nothing is adopted back from the
-//    retired lists while the purge deletes them.
-// 2. Barriers, resolved from Core before anything is called complete:
-//    - a pending worktree-owned session start by its persisted key
-//      (`findAgentSessionByClientIdempotencyKey`);
-//    - a pending sandbox mint (provisioning or a rebuild's candidate) by its
-//      persisted deterministic name `worktree:<id>:r<n>`; Core keeps deleted
-//      sandboxes listed, so any row under the name is the outcome;
-//    - every live sandbox carrying the worktree's name prefix that the row
-//      does not hold yet (proven ownership, R26) joins its retired list.
-//    A found resource is recorded before its barrier settles; a barrier with
-//    no outcome is kept, however old (age never proves absence), and keeps
-//    the purge open.
-// 3. Deletes: the worktree-owned sessions (control, retired, a rebuild's
-//    maintenance session, an archive's), then, once every chat of the
-//    worktree finished its own purge (closed tabs and the C3 session chain
-//    included, through the chat and history queues), every sandbox. A partial
-//    deletion is retried until each resource answers complete.
-// 4. `corePurgedAt`, decided again under the lock: only when everything the
-//    row owns is confirmed deleted and no barrier or admitted operation is
-//    left (operations abandoned past their expiry are reaped).
-// 5. Checkpoint refs (D8), once the sandboxes are gone: one journal entry per
-//    sandbox whose ref may exist, recorded before any GitHub call; each ref is
-//    deleted with the owner's token from the repository its immutable id
-//    names, after its access is verified. Ref cleanup has its own bounded
-//    retries and never holds the VM purge open; a failure stays recorded and
-//    scheduled after `corePurgedAt`.
-// ---------------------------------------------------------------------------
-
 import {
   CoreApiError,
   getCoreFacade,
@@ -77,7 +39,6 @@ import type {
 
 const log = loggerFor('cloud-worktree-purge');
 
-/** The Core and GitHub calls a worktree purge makes; nothing else. */
 export interface CloudWorktreePurgeDependencies {
   readonly core: Pick<
     CoreFacade,
@@ -93,10 +54,6 @@ export interface CloudWorktreePurgeDependencies {
   readonly connection: CloudWorktreeConnectionPort;
 }
 
-/**
- * The production wiring. The GitHub connection service is loaded on first
- * use: it reaches the chat service, which the trash sweep must not import.
- */
 export async function createDefaultCloudWorktreePurgeDependencies(): Promise<CloudWorktreePurgeDependencies> {
   const { requireGitHubCloudAccess, markGitHubCloudNeedsReauth } =
     await import('@/lib/github/cloud-connection');
@@ -111,7 +68,6 @@ export async function createDefaultCloudWorktreePurgeDependencies(): Promise<Clo
   };
 }
 
-/** A worktree the sweep claimed: its lease and what the claim read. */
 export interface WorktreePurgeClaim {
   readonly id: number;
   readonly lease: Date;
@@ -119,18 +75,11 @@ export interface WorktreePurgeClaim {
   readonly deleteRequestedAt: Date | null;
 }
 
-/**
- * - `purged`: this pass confirmed every Core resource deleted
- *   (`corePurgedAt` recorded).
- * - `settled`: nothing is left, its refs included.
- * - `pending`: more to do; the next attempt is recorded.
- */
 export type WorktreePurgeOutcome = 'purged' | 'settled' | 'pending';
 
 interface PurgeContext {
   readonly now: Date;
   readonly signal: AbortSignal;
-  /** The sweep's backoff for this claim. */
   readonly retryAt: Date;
   readonly deps: CloudWorktreePurgeDependencies;
 }
@@ -147,21 +96,11 @@ function fenceOf(claim: WorktreePurgeClaim): WorktreePurgeFence {
   };
 }
 
-// ---------------------------------------------------------------------------
-// Barriers
-// ---------------------------------------------------------------------------
-
 interface BarrierPass {
   readonly resolution: WorktreePurgeResolution;
-  /** The sandbox list was read: absence under the name prefix is known. */
   readonly listed: boolean;
 }
 
-/**
- * Whether the quiet window after the worktree's tombstone has passed, so a
- * barrier this pass finds no trace of may be judged absent (R71). The store
- * decides it again under the lock against the row's own `purgedAt`.
- */
 function pastQuietWindow(
   inventory: WorktreePurgeInventory,
   context: PurgeContext,
@@ -172,7 +111,6 @@ function pastQuietWindow(
   );
 }
 
-/** Core's typed answer that no session was ever started under a key. */
 function isSessionNotFound(error: unknown): boolean {
   return (
     error instanceof CoreApiError &&
@@ -181,11 +119,6 @@ function isSessionNotFound(error: unknown): boolean {
   );
 }
 
-/**
- * The pending session starts Core answered for, by their persisted key; and,
- * past the quiet window, those Core answered a typed not-found for (absent).
- * Any other failure keeps the barrier: it proves nothing.
- */
 async function resolveSessionIntents(
   inventory: WorktreePurgeInventory,
   context: PurgeContext,
@@ -207,7 +140,6 @@ async function resolveSessionIntents(
           intent.key,
           { signal: context.signal },
         );
-      // A deleted session needs no delete; either way the outcome is known.
       if (!found.deleted) retireSessionIds.push(found.id);
       settleClaims.push(intent.token);
     } catch (error) {
@@ -226,11 +158,6 @@ async function resolveSessionIntents(
   return { retireSessionIds, settleClaims, absentClaims };
 }
 
-/**
- * Every sandbox Core lists under the worktree's own name prefix, any status
- * (Core keeps deleted ones listed), or null when the list cannot be read.
- * Only names carrying this worktree's own id are ever touched (R26).
- */
 async function listNamedSandboxes(
   inventory: WorktreePurgeInventory,
   context: PurgeContext,
@@ -253,15 +180,6 @@ async function listNamedSandboxes(
   return sandboxes.filter((sandbox) => sandbox.name.startsWith(prefix));
 }
 
-/**
- * The live sandboxes named for the worktree that the row does not hold yet,
- * and the pending mints whose exact deterministic name Core lists (a prefix
- * of `r1` is `r10`). Core's list is every sandbox of the account, deleted
- * ones included, so past the quiet window a name it does not carry is absent
- * (R71); an unreadable mint names nothing and is absent only once no live
- * sandbox carries the worktree's name at all. Within the window a mint Core
- * does not list keeps its barrier.
- */
 function resolveSandboxNames(
   inventory: WorktreePurgeInventory,
   named: readonly CloudCoreSandbox[],
@@ -300,11 +218,6 @@ function resolveSandboxNames(
   return { retireSandboxIds, settleClaims, absentClaims };
 }
 
-/**
- * Asks Core what each pending session start and sandbox mint became, and
- * finds every live sandbox named for the worktree that the row does not hold
- * yet. Reads only; the caller records the answer.
- */
 async function resolveBarriers(
   inventory: WorktreePurgeInventory,
   context: PurgeContext,
@@ -330,19 +243,11 @@ async function resolveBarriers(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Core deletes
-// ---------------------------------------------------------------------------
-
 interface DeleteOutcome {
   readonly complete: boolean;
   readonly accepted: boolean;
 }
 
-/**
- * Deletes the worktree-owned sessions the inventory read under the lock. Each
- * failure is logged and keeps the purge open; the rest still go.
- */
 async function deleteWorktreeSessions(
   inventory: WorktreePurgeInventory,
   context: PurgeContext,
@@ -372,7 +277,6 @@ async function deleteWorktreeSessions(
   return { complete, accepted };
 }
 
-/** Deletes the sandboxes the inventory read under the lock; see sessions. */
 async function deleteWorktreeSandboxes(
   inventory: WorktreePurgeInventory,
   context: PurgeContext,
@@ -404,14 +308,11 @@ async function deleteWorktreeSandboxes(
 
 interface CorePass {
   readonly inventory: WorktreePurgeInventory;
-  /** Everything owned is deleted and nothing holds the purge open. */
   readonly complete: boolean;
-  /** Every owned sandbox answered complete: no sandbox can push a ref. */
   readonly sandboxesGone: boolean;
   readonly accepted: boolean;
 }
 
-/** Records the barrier pass, logging each barrier settled as absent. */
 async function recordBarriers(
   inventory: WorktreePurgeInventory,
   resolution: WorktreePurgeResolution,
@@ -434,7 +335,6 @@ async function recordBarriers(
   }
 }
 
-/** One pass of the Core purge of a worktree whose purge is still open. */
 async function purgeCoreResources(
   initial: WorktreePurgeInventory,
   fence: WorktreePurgeFence,
@@ -450,7 +350,6 @@ async function purgeCoreResources(
     resolution.absentClaims.length > 0
   ) {
     await recordBarriers(inventory, resolution, fence, context);
-    // Re-read under the lock: delete exactly what the row now owns.
     inventory =
       (await readWorktreePurgeInventory(inventory.worktreeId)) ?? inventory;
   }
@@ -460,7 +359,6 @@ async function purgeCoreResources(
   );
   const sessions = await deleteWorktreeSessions(inventory, context);
   const chatsDone = inventory.chatsPending === 0;
-  // A chat's session runs on the worktree's sandbox: it goes first.
   const sandboxes =
     sessions.complete && chatsDone
       ? await deleteWorktreeSandboxes(inventory, context)
@@ -473,7 +371,6 @@ async function purgeCoreResources(
     operations.remaining === 0 &&
     !inventory.unreadableProgress;
   if (!barriersClear || !chatsDone) {
-    // Unreadable state holds the purge open until someone looks: warn.
     const fields = {
       worktreeId: inventory.worktreeId,
       pendingChats: inventory.chatsPending,
@@ -499,20 +396,10 @@ async function purgeCoreResources(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Entry
-// ---------------------------------------------------------------------------
-
-/** The Core state of a worktree whose Core purge completed earlier. */
 function purgedEarlier(inventory: WorktreePurgeInventory): CorePass {
   return { inventory, complete: true, sandboxesGone: true, accepted: false };
 }
 
-/**
- * Records a pass's Core outcome and every ref to clean, before any GitHub
- * call: a crash from here on resumes the refs on the next sweep. The lease is
- * kept only when refs are due now (the second record releases it).
- */
 async function recordCorePass(
   claim: WorktreePurgeClaim,
   core: CorePass,
@@ -551,7 +438,6 @@ async function recordCorePass(
             nextRefAttempt(journals, now),
           ),
       release: !refsDue,
-      // The GitHub calls run under a fresh lease, not the claim's remainder.
       ...(refsDue
         ? {
             renewLeaseUntil: new Date(
@@ -564,13 +450,6 @@ async function recordCorePass(
   );
 }
 
-/**
- * Advances the purge of one claimed worktree by one pass (see the module
- * comment). Every acknowledgement is fenced by the claim's purge lease and
- * lifecycle revision. Throws only for what the sweep must retry on its
- * backoff (a deadline, an unreadable connection); the caller then defers the
- * claim, and whatever this pass recorded stays.
- */
 export async function advanceWorktreePurge(
   claim: WorktreePurgeClaim,
   options: PurgeContext,
@@ -602,8 +481,6 @@ export async function advanceWorktreePurge(
         options,
       ));
     } catch (error) {
-      // The sweep's own deferral is fenced by the claim's lease, which this
-      // pass renewed: defer under the lease it holds, then let it log.
       await deferWorktreePurge(held, options.retryAt, now);
       throw error;
     }
@@ -615,8 +492,6 @@ export async function advanceWorktreePurge(
       fenceOf(held),
       {
         refJournals: journalsJson(journals),
-        // A token that answered a rate limit (or a revoked one) holds the
-        // refs it did not reach until its retry, not the next batch.
         nextAttemptAt:
           heldUntil !== null && next !== null && next < heldUntil
             ? heldUntil
@@ -632,11 +507,6 @@ export async function advanceWorktreePurge(
     : 'pending';
 }
 
-/**
- * Defers a claimed worktree after a pass failed: its next attempt and the
- * end of the purge lease, fenced like every acknowledgement. Whatever the
- * pass recorded before it failed stays.
- */
 export async function deferWorktreePurge(
   claim: WorktreePurgeClaim,
   retryAt: Date,

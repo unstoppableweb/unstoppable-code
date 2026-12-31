@@ -19,119 +19,38 @@ import { gatewayHttpStatus } from './gateway';
 import { GatewayLlmJson } from './llm';
 import { messageOf } from './log-safe';
 
-/**
- * Transcript-grounded usefulness judging for DELIVERED memory injections
- * (CAN-2253, spec 02 Layer 1).
- *
- * Every other live quality signal (injection judge, calibration, offline
- * eval) measures topical relevance; none can distinguish a fact the agent
- * acted on from a fact restating what it already had. This module joins each
- * delivered injection back to the turn transcript it landed in (the
- * `canopy_injected_prompt`/`org_memory` audit record is the anchor), then
- * labels each injected fact in two tiers: a free trace prefilter that marks
- * facts with no behavioral trace as `unused`, and an LLM judge for the rest.
- *
- * Versioning contract (same as injection-judge.ts): the label definitions and
- * the anchored examples below ARE the rubric. Editing either requires bumping
- * {@link MEMORY_USEFULNESS_RUBRIC_VERSION}; judgments from different rubric
- * versions must never be pooled as if the labels meant the same thing.
- */
-
 const logger = loggerFor('memory-usefulness-judge');
 
-/** Bump on any change to labels, definitions, or anchored examples. */
 export const MEMORY_USEFULNESS_RUBRIC_VERSION = 'v1-2026-08-12';
 
-/** Labels the LLM judge may emit. */
 export type UsefulnessLabel =
   | 'load_bearing'
   | 'corroborating'
   | 'unused'
   | 'contradicted';
 
-/**
- * Persisted when the (search log, fact) pair could not be joined to an
- * anchored turn transcript. Counted, never silently dropped.
- */
 export const USEFULNESS_JOIN_FAILED_LABEL = 'join_failed';
-/**
- * Persisted when the judge call (or evidence encryption) failed for a fact.
- * The rolling 24h sampling allowance is derived from persisted judgment
- * rows, so a failed attempt must still leave a row — otherwise a log whose
- * facts all fail stays eligible on every 6h run and multiplies LLM spend
- * past the documented cap. A rubric bump re-opens these tuples like any
- * other.
- */
 export const USEFULNESS_JUDGE_FAILED_LABEL = 'judge_failed';
-/** judgeModel value for tier-0 verdicts recorded without any model call. */
 export const USEFULNESS_PREFILTER_JUDGE_MODEL = 'trace-prefilter';
-/** judgeModel value for join_failed rows recorded without any model call. */
 export const USEFULNESS_JOIN_JUDGE_MODEL = 'join';
 
-/**
- * Search logs judged per org per rolling 24h, enforced across runs: each run
- * counts the distinct logs already judged in-window under the current rubric
- * and samples only the remainder. A per-run cap would let the worker's 6h
- * cadence spend 4x the approved ≤20 logs/org/day budget (spec 02, Cost
- * envelope).
- */
 export const USEFULNESS_SAMPLE_MAX_LOGS = 20;
-/** Sampling window for delivered search logs judged in one run. */
 export const USEFULNESS_SAMPLE_WINDOW_MS = 24 * 60 * 60_000;
-/** Search → transcript join window after the search's createdAt. */
 export const USEFULNESS_JOIN_WINDOW_MS = 30 * 60_000;
-// Transcript uploads follow completed turns. Long coding turns can outlive
-// the initial join window, so retry missing anchors before making a final label.
 const USEFULNESS_JOIN_GRACE_MS = 6 * 60 * 60_000;
-/**
- * Recent delivered logs scanned to find up to
- * {@link USEFULNESS_SAMPLE_MAX_LOGS} logs still carrying unjudged
- * (searchLog, fact, rubricVersion) tuples. Bounds the already-judged skip
- * scan.
- */
 export const USEFULNESS_SAMPLE_SCAN_LOGS = 100;
 
-/** Max fact characters shown to the judge; longer facts are truncated. */
 export const USEFULNESS_FACT_MAX_CHARS = 600;
-/** Max user-request characters shown to the judge. */
 export const USEFULNESS_REQUEST_MAX_CHARS = 1200;
-/** Max compacted-transcript characters shown to the judge. */
 export const USEFULNESS_TRANSCRIPT_MAX_CHARS = 30_000;
-/**
- * Budget reserved inside {@link USEFULNESS_TRANSCRIPT_MAX_CHARS} for the
- * following-user-message section, appended AFTER the main body is bounded so
- * an over-budget body can never push it off the end.
- */
 export const USEFULNESS_FOLLOWING_REQUEST_MAX_CHARS = 3_000;
-/**
- * Characters kept on each side of the first fact-token match when splicing an
- * agent-trace evidence excerpt into a bounded transcript (prefilter/judge
- * consistency: the tier-0 prefilter scans the FULL agent trace, so evidence
- * it accepted must be visible to the judge even when the compacted body
- * elided or truncated it away).
- */
 export const USEFULNESS_EVIDENCE_WINDOW_RADIUS_CHARS = 1_000;
-/**
- * Characters on each side of the trace match probed against the bounded main
- * body: the splice is skipped only when this probe already appears verbatim
- * there, so a match visible only in USER text (which the prefilter ignores)
- * or only in a compactor-truncated tool payload still gets its excerpt.
- */
 export const USEFULNESS_EVIDENCE_PROBE_RADIUS_CHARS = 40;
-/** Max evidence-quote characters persisted. */
 export const USEFULNESS_EVIDENCE_MAX_CHARS = 500;
 
-/** Turns fetched on the primary delivered_chat_id join path. */
 export const USEFULNESS_CHAT_TURN_LIMIT = 10;
-/** Turns scanned per log on the anchor-text fallback path. */
 export const USEFULNESS_FALLBACK_TURN_LIMIT = 25;
 
-/**
- * Rubric v1 (see MEMORY_USEFULNESS_RUBRIC_VERSION). The label definitions and
- * the four anchored examples are the contract; editing either requires a
- * version bump. One vote per fact — there is no decision boundary to defend
- * here, unlike the injection judge's tau-adjacent candidates.
- */
 const USEFULNESS_JUDGE_SYSTEM_PROMPT = `You judge whether a fact injected from an organizational memory system changed
 the behavior of the coding agent in the turn transcript below. The fact was
 shown to the agent inside an <org_memory> block before it acted. Label the
@@ -196,19 +115,12 @@ interface UsefulnessJudgeRawVerdict {
 
 export interface UsefulnessVerdict {
   label: UsefulnessLabel;
-  /** Truncated to {@link USEFULNESS_EVIDENCE_MAX_CHARS}; null when absent. */
   evidenceQuote: string | null;
-  /** Clamped into [0, 1]. */
   confidence: number;
   inputTokens: number;
   outputTokens: number;
 }
 
-/**
- * The narrow JSON-completion surface required by the usefulness judge.
- * Keeping the concrete verdict in this port lets tests implement a type-safe
- * scripted judge (same pattern as InjectionJudgeLlm).
- */
 export interface UsefulnessJudgeLlm {
   complete(p: {
     model: string;
@@ -232,12 +144,6 @@ function clampConfidence(value: number): number {
   return Math.min(Math.max(value, 0), 1);
 }
 
-/**
- * One usefulness vote through the shared gateway LlmJson plumbing (schema-
- * forced JSON, one repair retry, shared concurrency semaphore,
- * MEMORY_AI_GATEWAY_API_KEY attribution). Throws when the verdict cannot be
- * parsed even after repair; callers skip the fact.
- */
 export async function judgeUsefulness(
   llm: UsefulnessJudgeLlm,
   judgeModel: string,
@@ -272,10 +178,6 @@ export async function judgeUsefulness(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Turn-body JSONL parsing: anchor verification, user request, agent trace.
-// ---------------------------------------------------------------------------
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -287,9 +189,7 @@ function parseBodyLines(bodyText: string): Record<string, unknown>[] {
     try {
       const parsed: unknown = JSON.parse(line);
       if (isRecord(parsed)) lines.push(parsed);
-    } catch {
-      // Non-JSON lines carry no structured records.
-    }
+    } catch {}
   }
   return lines;
 }
@@ -299,11 +199,6 @@ function recordType(value: Record<string, unknown>): string {
   return typeof type === 'string' ? type : '';
 }
 
-/**
- * Rendered `<org_memory>` block texts from the turn body's
- * `canopy_injected_prompt` records of kind `org_memory` — the audit anchor
- * proving the injection reached this turn's prompt.
- */
 export function extractOrgMemoryBlocks(bodyText: string): string[] {
   const blocks: string[] = [];
   for (const parsed of parseBodyLines(bodyText)) {
@@ -328,11 +223,6 @@ function plainTextBlocks(content: unknown): string {
   return parts.join(' ');
 }
 
-/**
- * The user's visible request for this turn: the desktop's synthetic
- * `canopy_user_prompt` record's original text, falling back to the first
- * user-role message's plain text blocks (tool_result traffic excluded).
- */
 export function extractUserRequest(bodyText: string): string {
   const lines = parseBodyLines(bodyText);
   for (const parsed of lines) {
@@ -406,14 +296,6 @@ function assistantContentTrace(content: unknown, parts: string[]): void {
   }
 }
 
-/**
- * The agent's behavioral trace for the tier-0 prefilter: assistant text plus
- * tool-call names and arguments. Deliberately EXCLUDED: user-message text
- * (the user mentioning a fact is not the agent using it), tool results
- * (environment output, not agent behavior), and every `canopy_injected_prompt`
- * record — the injected `org_memory` block itself trivially contains each
- * fact's tokens and would defeat the prefilter.
- */
 export function agentTraceText(bodyText: string): string {
   const parts: string[] = [];
   for (const parsed of parseBodyLines(bodyText)) {
@@ -443,15 +325,6 @@ export function agentTraceText(bodyText: string): string {
   return parts.join('\n');
 }
 
-// ---------------------------------------------------------------------------
-// Tier 0 trace prefilter.
-// ---------------------------------------------------------------------------
-
-/**
- * Distinctive tokens for one fact: the memory engine's selective-term
- * extraction over the fact text plus the fact's linked entity canonical
- * names, normalized names, and aliases (lowercased, min 3 chars).
- */
 export function factDistinctiveTokens(
   factText: string,
   entityTerms: string[],
@@ -464,11 +337,6 @@ export function factDistinctiveTokens(
   return [...tokens];
 }
 
-/**
- * True when any distinctive token appears in the agent trace
- * (case-insensitive substring). An empty token list never matches — callers
- * must send those facts to the LLM instead of marking them unused for free.
- */
 export function traceContainsAnyToken(
   traceText: string,
   tokens: string[],
@@ -478,11 +346,6 @@ export function traceContainsAnyToken(
   return tokens.some((token) => lower.includes(token));
 }
 
-// ---------------------------------------------------------------------------
-// Search → transcript join.
-// ---------------------------------------------------------------------------
-
-/** One candidate turn row projected for anchor scanning and compaction. */
 export interface UsefulnessTurnRow {
   id: number;
   externalId: string;
@@ -501,26 +364,13 @@ export interface UsefulnessTurnRow {
 
 export interface UsefulnessTurnQuery {
   organizationId: number;
-  /** Restrict to one chat (primary delivered_chat_id join path) when set. */
   clientChatId: string | null;
-  /**
-   * The searching user (memory_search_logs.user_id). Both join paths are
-   * scoped to this user's turns: the fallback window scan is not chat-scoped,
-   * so without it the same fact injected for two members could anchor another
-   * member's turn and mis-attribute the judgment.
-   */
   createdByUserId: number;
   from: Date;
   to: Date;
   limit: number;
 }
 
-/**
- * The transcript surface judged turns are read through; injected so tests can
- * script turns. The prisma-backed default applies the same owner-type,
- * event-type, and memory-excluded predicate as the ingestion episode
- * assembler (memory-worker assembleEpisode).
- */
 export interface UsefulnessTranscriptSource {
   findTurns(query: UsefulnessTurnQuery): Promise<UsefulnessTurnRow[]>;
 }
@@ -633,16 +483,8 @@ function elisionMarker(elidedChars: number): string {
   return `[... transcript truncated: ${elidedChars} characters elided ...]`;
 }
 
-/**
- * Bound a compacted body to at most `budget` chars, keeping the head plus a
- * larger tail (~1/3 head, ~2/3 tail) joined by an explicit elision marker
- * line. Use/contradiction evidence concentrates late in a turn — the final
- * response and late tool calls — which a head-only prefix slice would drop.
- */
 export function boundTranscriptBody(fullBody: string, budget: number): string {
   if (fullBody.length <= budget) return fullBody;
-  // Reserve marker space using the worst-case digit count (the full body
-  // length) so the real, shorter marker can only come in under budget.
   const markerReserve = elisionMarker(fullBody.length).length + 2;
   const available = budget - markerReserve;
   if (available <= 0) return fullBody.slice(0, Math.max(0, budget));
@@ -652,7 +494,6 @@ export function boundTranscriptBody(fullBody: string, budget: number): string {
   return `${fullBody.slice(0, headChars)}\n${elisionMarker(elided)}\n${fullBody.slice(-tailChars)}`;
 }
 
-/** Earliest index of any (lowercased) token in `text`, or -1. */
 function firstTokenMatchIndex(text: string, tokens: string[]): number {
   const lower = text.toLowerCase();
   let first = -1;
@@ -663,26 +504,6 @@ function firstTokenMatchIndex(text: string, tokens: string[]): number {
   return first;
 }
 
-/**
- * Compacted judge transcript: the anchored turn rendered through the
- * ingestion chunker's turn compaction (tool traffic bounded, thinking
- * dropped), bounded to {@link USEFULNESS_TRANSCRIPT_MAX_CHARS} total.
- *
- * Structure-aware bounding, not a prefix slice:
- * - The following turn's user message gets its own reserved budget
- *   ({@link USEFULNESS_FOLLOWING_REQUEST_MAX_CHARS}) and is appended AFTER
- *   the main body is bounded, so it is never dropped.
- * - An over-budget main body keeps its head plus a larger tail with an
- *   explicit elision marker (see {@link boundTranscriptBody}).
- * - When `factTokens` match `agentTrace` — the SAME content the tier-0
- *   prefilter scanned (full tool arguments, user text excluded) — and a short
- *   probe around that match is not already present verbatim in the bounded
- *   main, a ±{@link USEFULNESS_EVIDENCE_WINDOW_RADIUS_CHARS} excerpt around
- *   the first trace match is spliced in (main body re-bounded to keep the
- *   total within budget). This covers evidence in the elided middle, evidence
- *   beyond the compactor's tool-input truncation, and matches the compacted
- *   main shows only inside user text.
- */
 export function compactTurnTranscript(
   organizationId: number,
   turn: {
@@ -725,11 +546,6 @@ export function compactTurnTranscript(
     (followingSection === null ? 0 : followingSection.length + 1);
   let main = boundTranscriptBody(fullBody, mainBudget);
 
-  // Prefilter/judge consistency: the tier-0 prefilter scans the FULL agent
-  // trace, while `fullBody` bounds tool inputs (compactor truncation) and
-  // includes user text the prefilter ignores. Splice a bounded excerpt from
-  // the same content the prefilter matched, unless a short probe around that
-  // match is already present verbatim in the bounded main.
   if (factTokens.length > 0 && agentTrace !== null) {
     const matchIndex = firstTokenMatchIndex(agentTrace, factTokens);
     if (matchIndex !== -1) {
@@ -763,33 +579,20 @@ export function compactTurnTranscript(
   return sections.join('\n');
 }
 
-// ---------------------------------------------------------------------------
-// Per-organization judging run.
-// ---------------------------------------------------------------------------
-
 export interface RunUsefulnessJudgingOptions {
   signal?: AbortSignal;
-  /** Injected for tests; defaults to the shared AI Gateway JSON client. */
   llm?: UsefulnessJudgeLlm;
-  /** Injected for tests; defaults to the prisma-backed transcript source. */
   transcripts?: UsefulnessTranscriptSource;
-  /** Injected for tests; defaults to process.env. */
   env?: TelemetryEnv;
-  /** Injected for tests; defaults to the wall clock. */
   now?: () => Date;
 }
 
 export interface UsefulnessJudgingResult {
   skipped: 'disabled' | null;
-  /** Sampled logs still carrying unjudged tuples that this run processed. */
   sampledLogs: number;
-  /** Facts labeled by the LLM judge (tier 1). */
   judgedFacts: number;
-  /** Facts labeled unused for free by the trace prefilter (tier 0). */
   prefilteredUnused: number;
-  /** (searchLog, fact) pairs recorded join_failed. */
   joinFailed: number;
-  /** Persisted labels → counts (join_failed included). Never fact text. */
   labelCounts: Record<string, number>;
   tokens: { input: number; output: number };
 }
@@ -818,15 +621,6 @@ interface JudgmentRow {
   rubricVersion: string;
 }
 
-/**
- * AAD binding an encrypted evidence quote to its judgment row's immutable
- * scope, mirroring the search-log query-text convention
- * (`memory-search-log:v1:${org}:${user}`). searchLogId is deliberately NOT
- * bound: the FK is ON DELETE SET NULL, and an AAD built from a mutable column
- * would orphan decryptability the moment the source log's TTL fires — the
- * daily sweep, which NULLs both evidence columns on searchLogId-less rows, is
- * the retention mechanism instead.
- */
 export function usefulnessEvidenceAad(
   organizationId: number,
   factId: string,
@@ -834,7 +628,6 @@ export function usefulnessEvidenceAad(
   return `memory-usefulness-evidence:v1:${organizationId}:${factId}`;
 }
 
-/** Same `v<N>` → N parse the search-log write path applies (search-log.ts). */
 function parseKeyVersion(value: string): number {
   const match = /^v(\d+)$/.exec(value);
   const parsed = match === null ? Number.NaN : Number(match[1]);
@@ -850,26 +643,12 @@ interface SampledFact {
   entityTerms: string[];
 }
 
-/**
- * One usefulness judging run for an organization: sample delivered,
- * non-holdout search logs from the last 24h that still carry unjudged
- * (searchLog, fact, rubricVersion) tuples — at most
- * {@link USEFULNESS_SAMPLE_MAX_LOGS} per rolling 24h across runs, so this
- * run's allowance shrinks by the distinct logs already judged in-window —
- * join each to its anchored turn transcript, prefilter facts with no
- * behavioral trace, judge the rest with the LLM, and persist one judgment
- * row per tuple (unique-constraint idempotent). The returned counters carry
- * label counts and token totals only — never fact or transcript text — so
- * the worker pass logs them verbatim as `memory.usefulness.org_done`.
- */
 export async function runUsefulnessJudging(
   organizationId: number,
   options: RunUsefulnessJudgingOptions = {},
 ): Promise<UsefulnessJudgingResult> {
   const { signal } = options;
   signal?.throwIfAborted();
-  // Hard gate, read per run: judging spends judge-model tokens, so the pass
-  // is OFF unless the environment explicitly opts in.
   if (!isMemoryUsefulnessJudgeEnabled()) {
     return emptyResult('disabled');
   }
@@ -883,11 +662,6 @@ export async function runUsefulnessJudging(
 
   const sampleSince = new Date(now().getTime() - USEFULNESS_SAMPLE_WINDOW_MS);
 
-  // Rolling daily cap, enforced ACROSS runs: the worker's 6h cadence would
-  // otherwise multiply the approved ≤USEFULNESS_SAMPLE_MAX_LOGS logs/org/day
-  // budget by 4. Distinct logs already judged in-window under the current
-  // rubric shrink this run's allowance; searchLogId-less rows (TTL'd source
-  // logs, necessarily older than the window) are excluded.
   signal?.throwIfAborted();
   const alreadyJudgedLogs = await prisma.memoryUsefulnessJudgment.findMany({
     where: {
@@ -905,14 +679,6 @@ export async function runUsefulnessJudging(
   );
   if (sampleAllowance === 0) return emptyResult(null);
 
-  // Delivered population only: outcome-attributed 'delivered' rows, plus the
-  // pre-CAN-2252 legacy shape (delivered_at set, no outcome). Holdout rows
-  // are excluded — a withheld injection has no delivery to judge.
-  // A log younger than the join window may precede its turn's debounced
-  // transcript upload; judging it now would persist join_failed permanently
-  // (the tuple never retries under this rubric). Only sample logs old enough
-  // for the full [createdAt, +USEFULNESS_JOIN_WINDOW_MS] window to have
-  // elapsed, so the anchor turn has had every chance to land.
   const joinWindowCutoff = new Date(
     now().getTime() - USEFULNESS_JOIN_WINDOW_MS,
   );
@@ -939,8 +705,6 @@ export async function runUsefulnessJudging(
     },
   });
 
-  // Skip (searchLog, fact, rubricVersion) tuples already judged; a rubric
-  // bump deliberately makes older logs eligible again.
   signal?.throwIfAborted();
   const judged = await prisma.memoryUsefulnessJudgment.findMany({
     where: {
@@ -967,9 +731,6 @@ export async function runUsefulnessJudging(
 
   const factRows = await prisma.memoryFact.findMany({
     where: {
-      // Org-scoped like every other read in this run: the fact text goes
-      // outbound to the judge and into an org-labeled row, so a stale or
-      // mismatched id in injected_fact_ids must never cross tenants.
       organizationId,
       id: { in: pendingLogs.flatMap((log) => log.pendingFactIds) },
     },
@@ -1024,13 +785,6 @@ export async function runUsefulnessJudging(
     const windowEnd = new Date(
       log.createdAt.getTime() + USEFULNESS_JOIN_WINDOW_MS,
     );
-    // Primary join: delivered_chat_id → transcript_turns.client_chat_id.
-    // Fallback for rows without delivered_chat_id: scan candidate turns in
-    // the window for the org_memory block-text anchor directly, bounded by
-    // the per-log turn limit and the 20-log sample cap.
-    // TODO(CAN-2253): delete this fallback branch (clientChatId: null) 30
-    // days after the CAN-2252 delivered_chat_id attribution has deployed;
-    // every fresh delivered log then carries delivered_chat_id.
     signal?.throwIfAborted();
     const turns = await transcripts.findTurns({
       organizationId,
@@ -1044,9 +798,6 @@ export async function runUsefulnessJudging(
           : USEFULNESS_CHAT_TURN_LIMIT,
     });
 
-    // Anchor verification: the decrypted body must contain an org_memory
-    // canopy_injected_prompt record whose text contains the injected facts'
-    // texts. Absent anchor → join_failed, counted, never silently dropped.
     let anchorTurn: UsefulnessTurnRow | null = null;
     let anchorBody: string | null = null;
     let anchorBlocks: string[] = [];
@@ -1100,17 +851,12 @@ export async function runUsefulnessJudging(
           fact === undefined ||
           !anchorBlocks.some((block) => block.includes(fact.factText))
         ) {
-          // Fact row missing (never expected — facts are expired, not
-          // deleted) or its text absent from the anchored block.
           rows.push(joinFailedRow(factId));
           continue;
         }
         anchoredFacts.push(fact);
       }
 
-      // Tier 0 — trace prefilter (no LLM cost): a fact whose distinctive
-      // tokens never appear in the agent's output or tool arguments is
-      // unused; the user mentioning it does not count.
       const trace = agentTraceText(anchorBody);
       const llmFacts: Array<{ fact: SampledFact; tokens: string[] }> = [];
       for (const fact of anchoredFacts) {
@@ -1134,9 +880,6 @@ export async function runUsefulnessJudging(
         }
       }
 
-      // Tier 1 — LLM judge over the compacted turn transcript, plus the
-      // immediately following turn's user message when one exists in-window
-      // (same chat only).
       if (llmFacts.length > 0) {
         const followingTurn = turns
           .slice(anchorIndex + 1)
@@ -1161,10 +904,6 @@ export async function runUsefulnessJudging(
         const userRequest = extractUserRequest(anchorBody);
         for (const { fact, tokens } of llmFacts) {
           signal?.throwIfAborted();
-          // Per fact: the bounded transcript can differ when this fact's
-          // prefilter evidence is invisible in the compacted main (elided
-          // middle, truncated tool payload) and needs an agent-trace excerpt
-          // spliced in — sourced from the same trace the prefilter scanned.
           const transcript = compactTurnTranscript(
             organizationId,
             {
@@ -1189,11 +928,6 @@ export async function runUsefulnessJudging(
               signal,
             );
             signal?.throwIfAborted();
-            // The cited span is decrypted-transcript content: persist it only
-            // envelope-encrypted (same mechanism as the search log's
-            // query_text_encrypted / query_key_version). Nothing decrypts it
-            // yet; the daily sweep crypto-shreds it once the source search
-            // log's 90-day TTL fires.
             const evidence =
               verdict.evidenceQuote === null
                 ? null
@@ -1220,14 +954,6 @@ export async function runUsefulnessJudging(
             result.tokens.output += verdict.outputTokens;
           } catch (error) {
             if (isMemoryCancellation(error, signal)) throw error;
-            // A verdict that failed (even after the LlmJson repair pass) or
-            // an evidence-encryption failure still persists a judge_failed
-            // marker row: without it the log would not count against the
-            // rolling 24h allowance and would be re-sampled every run.
-            // The verdict failure can be a JSON.parse error quoting model
-            // output; keep the log message-free. The gateway HTTP status (if
-            // any) is an allowlisted number, so a 401 is distinguishable from
-            // an exhausted 429.
             const gatewayStatus = gatewayHttpStatus(error);
             logger.warn('Skipping usefulness judgment: judge verdict failed', {
               organizationId,
@@ -1253,8 +979,6 @@ export async function runUsefulnessJudging(
     }
 
     if (rows.length > 0) {
-      // skipDuplicates + the (searchLogId, factId, rubricVersion) unique
-      // constraint make concurrent or repeated runs idempotent.
       signal?.throwIfAborted();
       await prisma.memoryUsefulnessJudgment.createMany({
         data: rows,
@@ -1272,8 +996,5 @@ export async function runUsefulnessJudging(
     result.sampledLogs += 1;
   }
 
-  // The worker pass logs memory.usefulness.org_done with this result (label
-  // counts and token totals only — never fact or transcript text), mirroring
-  // the calibration pass's org_done logging.
   return result;
 }

@@ -1,18 +1,3 @@
-// ---------------------------------------------------------------------------
-// Web core archive (CAN-6109).
-//
-// `core.archive.container.list`, `.update`, `.restore` and `.delete` over the
-// cloud's retained items. An Archived item (kept indefinitely) is a locked container; a Trash
-// item (deleted, expiring after its project's retention days) is an unlocked
-// one. Lock and unlock are the lifecycle services' archived ⇄ deleted
-// transitions, each fenced by the revision the item was listed at, so an item
-// restored in between is never archived again. Every change commits its
-// receipt in the transaction of the change itself, and every read it makes
-// goes through that transaction: a restore or permanent delete leaves the
-// archive, so only its receipt can answer a retry, and a lock change answers
-// the revision its own write made, never a later one.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import type { z, ZodType } from 'zod';
 import {
@@ -60,16 +45,10 @@ const deleteDefinition =
   CORE_ARCHIVE_DELETE_INSTRUCTION_DEFINITIONS['core.archive.container.delete'];
 type UpdateResult = z.output<typeof updateDefinition.result>;
 type Kind = ArchiveContainerSummary['kind'];
-/** The receipt's transaction, which a restore or delete reads and writes in. */
 export type WebCoreArchiveTx = Prisma.TransactionClient;
 
-/** The cloud reads and writes the archive uses; injectable for tests. */
 export interface WebCoreArchiveDeps {
   readonly listRetained: (userId: number) => Promise<CloudRetainedItems>;
-  /**
-   * Moves a retained item between Archived and the Trash, fenced by its
-   * revision; false when it was already there under its lock.
-   */
   readonly setRetainedIn: (
     tx: WebCoreArchiveTx,
     userId: number,
@@ -77,31 +56,26 @@ export interface WebCoreArchiveDeps {
     state: 'archived' | 'deleted',
     expectedRevision: number,
   ) => Promise<boolean>;
-  /** `listRetained` in the receipt's transaction. */
   readonly listRetainedIn: (
     tx: WebCoreArchiveTx,
     userId: number,
   ) => Promise<CloudRetainedItems>;
-  /** Brings a retained item back in place, fenced by its revision. */
   readonly restoreIn: (
     tx: WebCoreArchiveTx,
     userId: number,
     target: CloudTrashTarget,
     expectedRevision: number,
   ) => Promise<unknown>;
-  /** Empty Trash's per-item purge; false when it purged nothing. */
   readonly purgeIn: (
     tx: WebCoreArchiveTx,
     userId: number,
     target: CloudTrashTarget,
     expectedRevision: number,
   ) => Promise<boolean>;
-  /** The restored worktree's sandbox check, after the restore commits. */
   readonly verifyRestoredWorktree: (
     userId: number,
     worktreeId: string,
   ) => Promise<void>;
-  /** The keyed store whose receipt commits with the change (CAN-4161). */
   readonly withTransactionalIdempotency: <Result>(
     session: WebCoreSession,
     operation: { readonly name: string; readonly result: ZodType<Result> },
@@ -112,7 +86,6 @@ export interface WebCoreArchiveDeps {
 }
 
 const DEFAULT_DEPS: WebCoreArchiveDeps = {
-  // Loaded lazily: the cloud services bring the persistence layer.
   listRetained: async (userId) =>
     (await import('@/lib/cloud/cloud-lifecycle-service')).listRetainedItems(
       userId,
@@ -131,8 +104,6 @@ const DEFAULT_DEPS: WebCoreArchiveDeps = {
         state,
         { expectedRevision },
       );
-    // The route's worktree change also retires its first message; a retained
-    // worktree's was retired when it was archived.
     return service.setWorktreeLifecycleIn(tx, userId, target.externalId, {
       state,
       expectedRevision,
@@ -188,26 +159,21 @@ const DEFAULT_DEPS: WebCoreArchiveDeps = {
     ),
 };
 
-/** A listed item as the container it is, with what its writes need. */
 interface Listed {
   readonly kind: Kind;
   readonly externalId: string;
   readonly revision: number;
   readonly summary: ArchiveContainerSummary;
-  /** A task with no title (CAN-6792). */
   readonly untitled: boolean;
 }
 
-/** What a caller below list revision 2 reads for an untitled task. */
 const UNTITLED_TASK_NAME = 'Untitled chat';
 
-// The archive id names the item's kind, so one id never reaches two tables.
 const archiveIdOf = (kind: Kind, externalId: string): string =>
   `${kind}:${externalId}`;
 
 const iso = (ms: number): string => new Date(ms).toISOString();
 
-/** The item's own ids: its project, and its worktree or task. */
 function scopeOf(
   kind: Kind,
   workspaceId: string,
@@ -231,7 +197,6 @@ function summaryOf(
     workspaceId: item.workspaceExternalId,
     workspaceName: item.workspaceName,
     revision,
-    // The name older callers read for a task with no title (CAN-6792).
     name:
       kind === 'work-entry' && item.title === ''
         ? UNTITLED_TASK_NAME
@@ -240,9 +205,7 @@ function summaryOf(
     archivedAt: iso(item.archivedAtMs),
     expiresAt: item.expiresAtMs === null ? null : iso(item.expiresAtMs),
     locked,
-    // The cloud keeps no lock time: an Archived item is locked since its archive.
     lockedAt: locked ? iso(item.archivedAtMs) : null,
-    // The cloud counts no chats or executions per retained item.
     chatCount: 0,
     archivedChatCount: 0,
     executionCount: 0,
@@ -252,7 +215,6 @@ function summaryOf(
   };
 }
 
-/** Every retained item of the caller, as the flag-off Trash page lists it. */
 async function listedItems(
   deps: WebCoreArchiveDeps,
   userId: number,
@@ -263,38 +225,32 @@ async function listedItems(
       ? await deps.listRetained(userId)
       : await deps.listRetainedIn(tx, userId);
   return [
-    ...items.workspaces.map(
-      (item): Listed => ({
-        kind: 'workspace',
-        externalId: item.externalId,
-        revision: item.revision,
-        summary: summaryOf('workspace', item, item.revision),
-        untitled: false,
-      }),
-    ),
-    ...items.chats.map(
-      (item): Listed => ({
-        kind: 'work-entry',
-        externalId: item.externalId,
-        revision: item.revision,
-        summary: summaryOf('work-entry', item, item.revision),
-        untitled: item.title === '',
-      }),
-    ),
-    ...items.worktrees.map(
-      (item): Listed => ({
-        kind: 'worktree',
-        externalId: item.externalId,
-        revision: item.lifecycleRevision,
-        summary: summaryOf(
-          'worktree',
-          item,
-          item.lifecycleRevision,
-          item.checkpointUnavailable,
-        ),
-        untitled: false,
-      }),
-    ),
+    ...items.workspaces.map((item): Listed => ({
+      kind: 'workspace',
+      externalId: item.externalId,
+      revision: item.revision,
+      summary: summaryOf('workspace', item, item.revision),
+      untitled: false,
+    })),
+    ...items.chats.map((item): Listed => ({
+      kind: 'work-entry',
+      externalId: item.externalId,
+      revision: item.revision,
+      summary: summaryOf('work-entry', item, item.revision),
+      untitled: item.title === '',
+    })),
+    ...items.worktrees.map((item): Listed => ({
+      kind: 'worktree',
+      externalId: item.externalId,
+      revision: item.lifecycleRevision,
+      summary: summaryOf(
+        'worktree',
+        item,
+        item.lifecycleRevision,
+        item.checkpointUnavailable,
+      ),
+      untitled: false,
+    })),
   ];
 }
 
@@ -330,8 +286,6 @@ export async function listWebCoreArchive(
   const project =
     params.workspaceId === undefined ? null : projectOf(params.workspaceId);
   const listed = await listedItems(deps, session.user.id);
-  // Revision 2 sends an untitled task's empty name, for the client to label
-  // as its sidebar does (CAN-6792).
   const emptyUntitled =
     params.revision === CORE_ARCHIVE_CONTAINER_LIST_SCHEMA_REVISION;
   return {
@@ -346,7 +300,6 @@ export async function listWebCoreArchive(
   };
 }
 
-/** A cloud refusal of the lock change as the catalog's typed error. */
 function archiveRefusal(error: unknown): WebCoreError {
   if (error instanceof CloudNotFoundError) return containerNotFound();
   if (
@@ -386,17 +339,12 @@ export async function updateWebCoreArchive(
           entry.summary.archiveId === params.archiveId &&
           entry.summary.workspaceId === project,
       );
-      // Only a retained item is a container: an active one is never archived here.
       if (!item) throw containerNotFound();
-      // A stale revision is a conflict even when the item is already in the
-      // asked state: the caller acts on a row that changed since it saw it
-      // (a permanent delete unlocks first).
       if (
         params.expectedRevision !== undefined &&
         params.expectedRevision !== item.revision
       )
         throw revisionConflict();
-      // Already in the asked state: nothing to write.
       if (item.summary.locked === params.locked)
         return { container: item.summary };
       const wrote = await deps
@@ -410,7 +358,6 @@ export async function updateWebCoreArchive(
         .catch((error: unknown) => {
           throw archiveRefusal(error);
         });
-      // Moved there since the read above, by another change: not this one.
       if (!wrote) throw revisionConflict();
       const after = (await listedItems(deps, userId, tx)).find(
         (entry) => entry.summary.archiveId === params.archiveId,
@@ -421,11 +368,9 @@ export async function updateWebCoreArchive(
   );
 }
 
-/** What a web core restore brings back: the item's own scope. */
 const restoredScopeOf = (item: Listed): CanopyWorkspaceScope =>
   scopeOf(item.kind, item.summary.workspaceId, item.externalId);
 
-// The restore declares no container code: its not found carries none.
 const restoreNotFound = (): WebCoreError =>
   refuse('not_found', 'Archived item not found.');
 
@@ -437,7 +382,6 @@ function notInPlace(): WebCoreError {
   );
 }
 
-/** The project a restore names: its `workspaceId` and nothing else. */
 function restoreProjectOf(params: CoreArchiveContainerRestoreParams): string {
   const { workspaceId, ...rest } = params.destinationScope;
   if (
@@ -458,7 +402,6 @@ export async function restoreWebCoreArchive(
   const project = restoreProjectOf(params);
   const userId = session.user.id;
   const key = params._meta.idempotencyKey;
-  // Set only when this call restored a worktree, never on a replay.
   let restoredWorktree: string | null = null;
   const answer = await deps.withTransactionalIdempotency(
     session,
@@ -476,7 +419,6 @@ export async function restoreWebCoreArchive(
       if (!item) throw restoreNotFound();
       if (item.summary.workspaceId !== project) throw notInPlace();
       if (params.expectedRevision !== item.revision) throw revisionConflict();
-      // Beneath a retained project, the item comes back with the project.
       if (
         item.kind !== 'workspace' &&
         listed.some(
@@ -489,7 +431,6 @@ export async function restoreWebCoreArchive(
       try {
         await deps.restoreIn(tx, userId, targetOf(item), item.revision);
       } catch (error) {
-        // Purged between the read and its lock.
         if (error instanceof CloudNotFoundError) throw restoreNotFound();
         throw archiveRefusal(error);
       }
@@ -549,7 +490,6 @@ export function deleteWebCoreArchive(
       } catch (error) {
         throw archiveRefusal(error);
       }
-      // It changed between the read and its lock: reread and retry.
       if (!purged) throw revisionConflict();
       return {
         archiveId: item.summary.archiveId,
@@ -561,9 +501,6 @@ export function deleteWebCoreArchive(
 }
 
 export const WEB_CORE_ARCHIVE_OPERATIONS = {
-  // These read and change only the caller's own retained items, which the
-  // Trash page already lists and changes, so they need no own gate beyond the
-  // connection route's cloud surface gate.
   'core.archive.container.list': defineWebCoreOperation(
     'core.archive.container.list',
     CORE_ARCHIVE_QUERY_DEFINITIONS['core.archive.container.list'],

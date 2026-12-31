@@ -1,16 +1,3 @@
-/**
- * Pause and Resume for a Slack link from Settings → Connections (CAN-9004),
- * `account.slack.link.pause` (`PUT /api/v1/settings/slack-links/:id/paused`).
- *
- * Pausing a link pauses its own "Slack" connection, the transition External
- * agents ran before the design review moved it here, so the mention resolver
- * refuses a paused link's mentions and the link keeps its computer. Only the
- * caller's own active link can change; the path names the link and the body
- * can't name another. Pausing works while the Slack gate is off, like
- * Disconnect, so a person can always stop Slack; resuming needs the gate. A
- * break lets one person pause or resume another's link, or turns Slack back
- * on for an account it was switched off for.
- */
 import {
   handleSlackLinkPause,
   setAccountSlackLinkPaused,
@@ -201,7 +188,6 @@ describe('the service', () => {
     await expect(setAccountSlackLinkPaused(99, LINK_ID, true)).resolves.toEqual(
       { ok: false, error: 'not_found' },
     );
-    // A link whose connection belongs to someone else is not the caller's.
     mockLinks = [
       link({
         agentConnection: {
@@ -247,7 +233,6 @@ describe('the service', () => {
   });
 
   it('reports a connection that can no longer resume as ended, not changed', async () => {
-    // An expired connection still reads PAUSED until the sweep ends it.
     mockTransitionError = 'failed_precondition';
     await expect(
       setAccountSlackLinkPaused(OWNER, LINK_ID, true),

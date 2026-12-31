@@ -24,8 +24,6 @@ import {
   type ChatMatch as Match,
 } from './cloud-chat-matches';
 
-// No transcript/index/cache writer. The only retained data are bounded, opaque
-// locations, never titles, queries, snippets or excerpts. Every read reopens Core.
 const TTL_MS = 15 * 60_000;
 const MAX_CHATS = 20;
 const MAX_PAGES = 8;
@@ -47,12 +45,6 @@ const missing = (): Error =>
     { code: 'core.memory.chats.matchUnavailable' },
   );
 
-/**
- * CAN-5640: earlier-chat retrieval is refused for every admission until its
- * search and excerpt run inside the final memory exposure fence. The refusal
- * is fixed and free of I/O: the web-core dispatchers and the session MCP
- * endpoint answer it before any availability probe or admission reads a chat.
- */
 export const CLOUD_CHAT_HISTORY_REFUSAL: CanopyErrorPayload = Object.freeze(
   refuse(
     'failed_precondition',
@@ -61,16 +53,10 @@ export const CLOUD_CHAT_HISTORY_REFUSAL: CanopyErrorPayload = Object.freeze(
   ).payload,
 );
 
-/**
- * The first step of search, excerpt and every page, for any caller that
- * reaches the service directly, so no Core read, match handle write or
- * exposure happens.
- */
 async function admission(): Promise<string> {
   throw new WebCoreError(CLOUD_CHAT_HISTORY_REFUSAL);
 }
 
-/** A private current cloud scope. No shared-container grants or link access. */
 function workspaceWhere(
   session: WebCoreSession,
   scope: Scope,
@@ -89,9 +75,6 @@ function workspaceWhere(
   };
 }
 
-// A shared container's absence is the existing owner-author attribution
-// contract. Any container (even revoked or link-only), agent provenance,
-// delegated/spawned chat or continued session is conservatively excluded.
 const PRIVATE_CHAT = {
   archivedAt: null,
   purgedAt: null,
@@ -168,7 +151,6 @@ async function targetChat(
   };
 }
 
-/** One existing v2 page/content read, never the aggregate transcript hydrator. */
 async function page(
   session: WebCoreSession,
   scope: Scope,
@@ -205,8 +187,6 @@ async function page(
       'resource_exhausted',
       'Chat history page exceeds the scan budget.',
     );
-  // Only owner-authored explicit prompts and their answers are reference data.
-  // Copied, agent-originated or unknown user rows make the page unsupported.
   if (
     data.messages.some(
       (row) =>
@@ -231,7 +211,6 @@ async function page(
   };
 }
 
-/** Assistant references require their owner prompt in the validated read window. */
 function ownerRows(
   rows: readonly ConversationMessage[],
 ): ConversationMessage[] {
@@ -249,7 +228,6 @@ function ownerRows(
   );
 }
 
-/** Bounded context around the match: at most 64 whitespace tokens / 6000 chars. */
 function excerpt(text: string, position: number): string {
   const before = (
     text.slice(Math.max(0, position - 500), position).match(/\S+\s*/gu) ?? []
@@ -435,8 +413,6 @@ export async function readCloudChatExcerpt(
   const rows: ConversationMessage[] = [];
   let cursor = match.cursor;
   let ref: ReturnType<typeof reference> = null;
-  // A cursorless snapshot moves on append. Follow only Core's continuation,
-  // at most two validated pages (512 KiB), including a displaced owner prompt.
   for (let index = 0; index < MAX_CHAT_PAGES; index += 1) {
     const result = await page(session, scope, { ...match, cursor }, signal);
     rows.push(...result.rows);

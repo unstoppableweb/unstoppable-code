@@ -1,13 +1,5 @@
 import { getObjectStore } from '@/lib/object-storage';
 
-/**
- * Minimal server-side read/write/delete for private objects in the quarantine
- * store (CAN-7960: through the object storage port). Unlike the signed-URL
- * flows in `gcs-storage.ts`, bytes pass through the web process; callers must
- * already have bounded them (≤ 10 MiB for chat attachments) with
- * `readRequestBodyWithLimit`.
- */
-
 function hasCode(error: unknown, code: number): boolean {
   return (
     typeof error === 'object' &&
@@ -17,11 +9,6 @@ function hasCode(error: unknown, code: number): boolean {
   );
 }
 
-/**
- * Writes the object. With `ifAbsent` it is written only if absent, and with
- * `ifGeneration` only over that generation; otherwise it answers false,
- * writing nothing.
- */
 export async function writePrivateObject(input: {
   filePath: string;
   bytes: Uint8Array;
@@ -52,7 +39,6 @@ export async function readPrivateObject(filePath: string): Promise<Buffer> {
   return (await getObjectStore('private')).get(filePath);
 }
 
-/** Streams a private object and stops the storage read when its request aborts. */
 export async function streamPrivateObject(
   filePath: string,
   signal?: AbortSignal,
@@ -98,7 +84,6 @@ export async function streamPrivateObject(
   });
 }
 
-/** The private objects under `prefix`, with when each was written, its size and its generation. */
 export async function listPrivateObjects(
   prefix: string,
 ): Promise<
@@ -113,10 +98,6 @@ export async function listPrivateObjects(
   }));
 }
 
-/**
- * Deletes the object; a missing object is treated as already deleted. With
- * `ifGeneration`, only that generation is deleted: a newer one is left.
- */
 export async function deletePrivateObject(
   filePath: string,
   ifGeneration?: string,

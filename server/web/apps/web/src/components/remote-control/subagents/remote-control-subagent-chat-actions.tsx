@@ -18,7 +18,6 @@ export interface RemoteControlSubagentChatActionsProviderProps {
   readonly children: ReactNode;
 }
 
-/** Supplies the same Open chat action to both Portal transcript renderers. */
 export function RemoteControlSubagentChatActionsProvider({
   worktreeKey,
   rootChatId,

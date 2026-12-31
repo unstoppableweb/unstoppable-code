@@ -1,5 +1,3 @@
-// Keep the legacy path for installed desktop releases; new releases use the
-// brand-neutral landing path. Both remain exact loopback-only callbacks.
 const LOOPBACK_CALLBACK_PATH =
   '(?:/desktop-connect|/canopy-cloud/oauth/callback)';
 const LOOPBACK_REDIRECT_URI_PATTERN = new RegExp(

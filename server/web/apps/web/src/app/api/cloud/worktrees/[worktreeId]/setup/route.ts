@@ -17,7 +17,6 @@ interface RouteContext {
   params: Promise<{ worktreeId: string }>;
 }
 
-/** Run a stored setup command on an owned worktree repository. */
 export const POST = cloudRoute(
   'worktrees/[worktreeId]/setup',
   async (request: Request, context: RouteContext) => {

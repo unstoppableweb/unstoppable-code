@@ -1,27 +1,3 @@
-// ---------------------------------------------------------------------------
-// The Slack event sweeper (CAN-7605), run every minute by the
-// `slack-event-sweep` CronJob through `POST /api/internal/slack/events/sweep`.
-//
-// It is the only thing that recovers, clears and deletes Slack's
-// `channel_events` rows.
-// One pass:
-//
-// 1. abandons pending rows older than 1 hour (a mention answered that late is
-//    worse than none);
-// 2. claims pending rows past a 30-second grace period, clear of in-flight
-//    endpoint publishes, under a 60-second lease (so overlapping sweeps do not
-//    double-publish), and republishes them; skipped entirely while publishing
-//    is disabled;
-// 3. clears the text of rows older than 24 hours and deletes rows older than
-//    7 days, one batch each;
-// 4. deletes setup notice rows (`channel_setup_notices`, CAN-7607) last sent
-//    more than 2 days ago, one batch;
-// 5. deletes expired interest profiles (`channel_interest_profiles`,
-//    CAN-9803), one batch.
-//
-// A deleted event takes its dispatch mapping with it (cascade).
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { loggerFor } from '@/lib/logger';
 import { SLACK_DISPATCH_PUBLISH_TIMEOUT_MS } from './dispatch-publisher';
@@ -42,7 +18,6 @@ export const SLACK_EVENT_ROW_RETENTION_MS = 7 * 24 * 60 * 60_000;
 export const SLACK_SETUP_NOTICE_RETENTION_MS = 2 * 24 * 60 * 60_000;
 export const SLACK_EVENT_SWEEP_BATCH = 25;
 const PUBLISH_CONCURRENCY = 5;
-/** About one claimed batch's worth of publishing: 5 rounds of 1.5 seconds. */
 const CLAIM_BUDGET_MS = 10_000;
 
 export interface SlackEventSweepResult {
@@ -50,9 +25,7 @@ export interface SlackEventSweepResult {
   republished: number;
   cleared: number;
   deleted: number;
-  /** Setup notice rows pruned. */
   noticesPruned: number;
-  /** Expired interest profiles deleted (CAN-9803). */
   profilesDeleted: number;
   hasMore: boolean;
 }
@@ -62,7 +35,6 @@ export interface SlackEventSweepDeps {
   readonly publish: PublishSlackDispatchJob;
   readonly isPublishingEnabled: () => Promise<boolean>;
   readonly notices: Pick<SlackSetupNoticeStore, 'prune'>;
-  /** Deletes up to `batch` expired interest profiles (CAN-9803). */
   readonly deleteExpiredProfiles: (batch: number) => Promise<number>;
 }
 
@@ -111,7 +83,6 @@ async function republish(
   return published;
 }
 
-/** One sweep pass with one claim batch. `deps` is replaced only in tests. */
 export async function sweepSlackEvents(
   options: {
     readonly now?: () => Date;
@@ -187,11 +158,6 @@ export async function sweepSlackEvents(
 const SWEEP_RUN_MAX_PASSES = 5;
 const SWEEP_RUN_BUDGET_MS = 40_000;
 
-/**
- * One scheduled sweep run: up to five passes inside a 40-second budget,
- * stopping early once a pass reports no more work. Called by the
- * `slack/events/sweep` route and the scheduler (CAN-7962).
- */
 export async function runSlackEventSweepPasses(): Promise<SlackEventSweepResult> {
   const totals: SlackEventSweepResult = {
     abandoned: 0,

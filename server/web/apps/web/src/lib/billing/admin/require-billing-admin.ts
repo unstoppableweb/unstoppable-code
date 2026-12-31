@@ -1,12 +1,3 @@
-// ---------------------------------------------------------------------------
-// Billing admin auth gate (CAN-1029 / T14).
-//
-// The namespace-wide ADMIN/API-key/session/2FA checks live in `requireAdmin`.
-// This wrapper adds only billing's feature-flag evaluation so
-// `requireBillingAdminApi` can continue hiding the surface with a 404 while
-// billing is dark.
-// ---------------------------------------------------------------------------
-
 import { requireAdmin } from '@/lib/admin/require-admin';
 import {
   isCanopyBillingEnabledForApiUser,

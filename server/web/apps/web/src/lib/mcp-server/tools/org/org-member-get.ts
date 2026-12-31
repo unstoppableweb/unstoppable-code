@@ -165,9 +165,7 @@ async function runOrgMemberGet(
     let digestsEnabled = false;
     try {
       digestsEnabled = await isDigestsEnabled('digest-list');
-    } catch {
-      // A flag-provider failure fails closed, matching the digest list route.
-    }
+    } catch {}
     if (!digestsEnabled) {
       return {
         ok: false,
@@ -179,7 +177,6 @@ async function runOrgMemberGet(
     }
 
     try {
-      // Featured only, even for the caller: their full archive needs digests:read.
       const archive = await listMemberProfileDigests({
         viewerUserId: context.user.id,
         organizationExternalId: organization.organization.externalId,
@@ -291,7 +288,6 @@ async function runOrgMemberGet(
   }
 }
 
-/** Reads one explicitly selected, Teams-backed member profile section. */
 export const orgMemberGet = defineTool({
   name: 'org_member_get',
   server: 'account',

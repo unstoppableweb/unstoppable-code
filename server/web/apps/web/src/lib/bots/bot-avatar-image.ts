@@ -1,17 +1,3 @@
-/**
- * A Bot's image avatar in its owner's cloud account, for the line that names
- * whose agent wrote a Slack post (`lib/slack/attribution.ts`). The desktop
- * keeps a Bot's avatar as a PNG or WebP glyph; only a signed-in person's
- * desktop sends it here, and only for a Bot whose turn posts to Slack.
- *
- * Slack shows only PNG, JPEG or GIF pictures, so the image is decoded and
- * written again as a PNG of at most 128 pixels a side (Slack draws it far
- * smaller), which also drops anything but the pixels. The PNG then takes the
- * profile picture path: into the private store, through the same safety
- * check (`moderateAndPublish`), and into the public store under the person's
- * own profile pictures. Its key is the PNG's content hash, so a repeat
- * upload of a stored picture answers with its URL and checks nothing again.
- */
 import 'server-only';
 import { createHash } from 'node:crypto';
 import sharp from 'sharp';
@@ -25,9 +11,7 @@ import { isNotFound } from '@/lib/object-storage/errors';
 import { botAvatarObjectKey } from '@/lib/uploads/gcs-config';
 import { moderateAndPublish } from '@/lib/uploads/gcs-storage';
 
-/** The largest upload body: a 128 KiB image as base64, and its JSON. */
 export const MAX_BOT_AVATAR_REQUEST_BYTES = 200 * 1024;
-/** The stored picture's largest side, in pixels. */
 const STORED_SIDE_MAX = 128;
 
 export type BotAvatarImageResult =
@@ -49,7 +33,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** The glyph's pixels as a PNG, or null when they don't decode. */
 async function storedPng(image: Buffer): Promise<Buffer | null> {
   try {
     return await sharp(image, { limitInputPixels: 256 * 256 })
@@ -81,11 +64,6 @@ async function storedAt(key: string): Promise<BotAvatarImageResult> {
   };
 }
 
-/**
- * Stores a Bot's image avatar for the person `userExternalId` and answers
- * with its public URL; 400 for a body that isn't exactly a valid image glyph,
- * 422 for a picture the safety check refused.
- */
 export async function storeBotAvatarImage(
   userExternalId: string,
   bodyText: string,
@@ -117,9 +95,6 @@ export async function storeBotAvatarImage(
   ).put(key, png, { contentType: 'image/png' });
   const moderation = await moderateAndPublish(key);
   if (!moderation.isSafe) {
-    // A concurrent upload of the same picture shares this key, and its safety
-    // check removes the private copy this one may still be reading. The
-    // public object then shows that the picture passed.
     if (await publicObjectExists(key)) return storedAt(key);
     return {
       ok: false,

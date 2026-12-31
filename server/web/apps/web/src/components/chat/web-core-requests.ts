@@ -1,15 +1,3 @@
-// ---------------------------------------------------------------------------
-// Cloud actions over the web core connection (CAN-6093).
-//
-// With the web core client on, the chat client sends an action the web
-// core serves with the same contract through the connection's invoker
-// instead of its `/api/cloud` route. Offline, the call fails `unavailable`;
-// there is no route fallback. A refusal becomes the `CloudRequestError` the
-// route's answer would have been, so every existing copy mapping still reads
-// it: the cloud's own code (`details.cloudCode`) when the web core carries
-// one, the revision conflict as the route's `cloud-worktree-changed`.
-// ---------------------------------------------------------------------------
-
 import {
   CORE_APPROVAL_QUERY_DEFINITIONS,
   CORE_APPROVAL_REQUEST_LIST_DEFERRED_REVISION,
@@ -101,7 +89,6 @@ export const STATUS_BY_KIND: Readonly<Record<string, number>> = {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
-/** A web core refusal as the `/api/cloud` route's error. */
 export function cloudRequestErrorFromWebCore(
   payload: CanopyErrorPayload,
 ): CloudRequestError {
@@ -123,8 +110,6 @@ export function cloudRequestErrorFromWebCore(
   const delayMs = 'delayMs' in payload.retry ? payload.retry.delayMs : null;
   const retryAfterSeconds =
     typeof delayMs === 'number' ? Math.ceil(delayMs / 1000) : null;
-  // A repository code reads as its route's does: its status, fixed copy,
-  // allowlisted details and retryable flag (CAN-6110).
   const repository = readCloudRepositoryErrorBody({
     error: { code, details: payload.details },
   });
@@ -137,9 +122,6 @@ export function cloudRequestErrorFromWebCore(
       retryAfterSeconds,
       repository.retryable,
     );
-  // A refusal with no code the page reads shows REST's generic copy: the
-  // route's flat `{ error: string }` body has no envelope, so REST never shows
-  // its text (CAN-6924). Coded refusals keep their message.
   const uncoded = code === null && typeof details?.cloudCode !== 'string';
   return new CloudRequestError(
     status,
@@ -152,10 +134,6 @@ export function cloudRequestErrorFromWebCore(
   );
 }
 
-/**
- * Calls `method` on the live connection; throws `CloudRequestError`.
- * `headers` go on this call's request alone (the wake proof).
- */
 export async function webCoreRequest(
   connection: WebCoreConnection,
   method: string,
@@ -171,33 +149,24 @@ export async function webCoreRequest(
   return reply.value;
 }
 
-/** `params` with a new idempotency key, for a keyed instruction. */
 export function keyedParams(
   params: Record<string, unknown>,
 ): Record<string, unknown> {
   return { ...params, _meta: { idempotencyKey: crypto.randomUUID() } };
 }
 
-// ---------------------------------------------------------------------------
-// A cloud chat's Stop and model (CAN-6092), each answering what its route's
-// answer gives the page.
-// ---------------------------------------------------------------------------
-
-/** A chat on the web core: its project and its task (the root chat). */
 export interface WebCoreChatTarget {
   readonly workspaceId: string;
   readonly worktreeId: string;
   readonly chatId: string;
 }
 
-/** The chat's model as `PATCH /cloud/chats/<id>` answers it in `{ chat }`. */
 export interface CloudChatModelAnswer {
   readonly modelDefinitionId: string | null;
   readonly thinkingLevel: string | null;
   readonly fastMode?: boolean;
 }
 
-/** The providers `chat.set_model` names; the cloud derives its own. */
 const SET_MODEL_PROVIDERS = new Set([
   'claude',
   'codex',
@@ -224,7 +193,6 @@ function chatCommand(
   });
 }
 
-/** Whether the connection clears a chat's model (`core.chat.update` revision 3). */
 export function servesChatModelClear(connection: WebCoreConnection): boolean {
   return (
     (connection.schemaRevision?.('core.chat.update') ?? 1) >=
@@ -232,12 +200,6 @@ export function servesChatModelClear(connection: WebCoreConnection): boolean {
   );
 }
 
-/**
- * `PATCH /cloud/chats/<id>` with `{ modelDefinitionId }` through
- * `core.chat.update`, answering the model the chat now has, or null when the
- * answer carries none (as an unreadable `{ chat }`). A null model clears it,
- * at revision 3: check `servesChatModelClear` first.
- */
 export async function setChatModelOverWebCore(
   connection: WebCoreConnection,
   target: WebCoreChatTarget,
@@ -274,18 +236,10 @@ export async function setChatModelOverWebCore(
   };
 }
 
-/**
- * `PUT /cloud/chats/<id>/capabilities` with `{ pluginSelections }` through
- * `core.chat.update`'s revision 2, answering the capability state the PUT
- * answers, or null when the answer carries none. Undefined, with nothing
- * sent, when the connection does not advertise revision 2 or the selection
- * is beyond update's JSON detail bound: the PUT takes it instead.
- */
 export async function savePluginSelectionsOverWebCore(
   connection: WebCoreConnection,
   target: WebCoreChatTarget,
   pluginSelections: Record<string, unknown>,
-  /** The stamp of the defaults the picker showed (CAN-9977). */
   basedOnDefaultsRevision?: string,
 ): Promise<Record<string, unknown> | null | undefined> {
   if (
@@ -312,29 +266,18 @@ export async function savePluginSelectionsOverWebCore(
     : null;
 }
 
-/** A create as `POST /cloud/workspaces/<id>/chats` takes it from the page. */
 export interface CloudChatCreateBody {
-  /** The chat's claim, kept across retries; absent mints one per attempt. */
   readonly externalId?: string;
-  /** A repository row's CloudWorktree. */
   readonly worktreeId?: string;
-  /** Set for a tab of that task. */
   readonly taskChatExternalId?: string;
   readonly sidebarItemGroupId?: string;
   readonly modelDefinitionId?: string;
   readonly modelSelectionMode?: 'AUTO';
-  /** null is the explicit default. */
   readonly thinkingLevel?: string | null;
   readonly fastMode?: boolean;
   readonly pluginSelections?: unknown;
 }
 
-/**
- * `POST /cloud/workspaces/<id>/chats`, answering its `chat` and `itemGroups`
- * (CAN-6924): through `core.chat.create`'s revision 2 on an advertising
- * connection, else the route. The route's codes ride the refusal, so
- * provisioning, credits and model refusals read as they do on REST.
- */
 export async function createChat(
   connection: WebCoreConnection | null,
   workspaceExternalId: string,
@@ -365,7 +308,6 @@ export async function createChat(
         )
       ).body,
     );
-  // The tab id is the claim, so a fresh command key per retry is safe.
   const tabId = body.externalId ?? crypto.randomUUID();
   const commandId = crypto.randomUUID();
   const modelConfig = {
@@ -404,7 +346,6 @@ export async function createChat(
     },
     headers,
   );
-  // Another chat holds the tab id: refused, as nothing was created.
   if (isRecord(result) && result.outcome === 'conflict')
     throw new CloudRequestError(
       409,
@@ -420,16 +361,6 @@ export async function createChat(
 const APPROVALS = CORE_APPROVAL_QUERY_DEFINITIONS['core.approval.request.list'];
 const SNAPSHOT = CORE_QUERY_DEFINITIONS['core.chat.snapshot.get'];
 
-/**
- * `GET /cloud/chats/<id>/interactions`: the chat's pending approvals through
- * `core.approval.request.list`'s revision 2, which carries the route's card
- * and what the caller may answer (3 adds when Core deferred each), and its
- * questions from a chat-scope
- * `core.chat.snapshot.get`. Undefined, with nothing sent, when the online
- * connection does not advertise revision 2: the route reads instead.
- * Offline it fails, as the other web core reads do, rather than showing the
- * route's cards as current.
- */
 export async function readInteractionsOverWebCore(
   connection: WebCoreConnection,
   target: WebCoreChatTarget,
@@ -444,7 +375,6 @@ export async function readInteractionsOverWebCore(
       scope: { chatId: target.chatId },
       states: ['pending'],
       cursor: null,
-      // A chat waits on a few approvals at most; the route lists them all.
       limit: 500,
       revision:
         advertised < CORE_APPROVAL_REQUEST_LIST_DEFERRED_REVISION
@@ -459,7 +389,6 @@ export async function readInteractionsOverWebCore(
   const { requests, viewer } = APPROVALS.result.parse(listed);
   const { pendingQuestions = [], unreadQuestionChatIds = [] } =
     SNAPSHOT.result.parse(snapshot);
-  // A read missing a part fails as the route's would, keeping what shows.
   if (viewer === undefined) throw new Error('The approvals carry no viewer.');
   if (unreadQuestionChatIds.includes(target.chatId))
     throw new Error("The chat's questions could not be read.");
@@ -482,7 +411,6 @@ export async function readInteractionsOverWebCore(
   }
   for (const pending of pendingQuestions) {
     if (pending.chatId !== target.chatId) continue;
-    // A secret request rides as one question holding its form (metadata).
     const secretRequest = secretRequestOfQuestions(pending.questions);
     if (secretRequest !== undefined) {
       interactions.push({
@@ -499,7 +427,6 @@ export async function readInteractionsOverWebCore(
       const question = parseAskUserQuestion(raw);
       if (question !== null) questions.push(question);
     }
-    // The route drops a question it cannot present, as this does.
     if (questions.length !== pending.questions.length) continue;
     interactions.push({
       kind: 'question',
@@ -513,12 +440,6 @@ export async function readInteractionsOverWebCore(
   return { interactions, ...viewer };
 }
 
-/**
- * `POST /cloud/chats/<id>/interactions/<interactionId>/secrets` through
- * `core.chat.secretRequest.submit`. Answers the route's status and, for a
- * refusal the person can act on, why; 0 when no answer came back. The values
- * are sent once and appear in no error.
- */
 export async function submitSecretsOverWebCore(
   connection: WebCoreConnection,
   target: WebCoreChatTarget,
@@ -556,13 +477,6 @@ export async function submitSecretsOverWebCore(
   }
 }
 
-/**
- * `POST /cloud/chats/<id>/interactions/<interactionId>/respond`: a decision
- * through `core.approval.request.respond` under `idempotencyKey`, answers or
- * a dismissal through `core.chat.question.respond`. Answers the route's
- * status: 200, the refusal's (409 settled, 404 gone, another 4xx refused),
- * or 0 when no answer came back.
- */
 export async function respondToInteractionOverWebCore(
   connection: WebCoreConnection,
   target: WebCoreChatTarget,
@@ -607,7 +521,6 @@ export async function respondToInteractionOverWebCore(
   }
 }
 
-/** `PATCH /cloud/chats/<id>` with `{ modelSelectionMode: 'AUTO' }`. */
 export async function setChatAutoModelOverWebCore(
   connection: WebCoreConnection,
   target: WebCoreChatTarget,
@@ -618,7 +531,6 @@ export async function setChatAutoModelOverWebCore(
   });
 }
 
-/** `PATCH /cloud/chats/<id>` with `{ title }`; null clears the custom title. */
 export async function renameChatOverWebCore(
   connection: WebCoreConnection,
   target: WebCoreChatTarget,
@@ -630,7 +542,6 @@ export async function renameChatOverWebCore(
   });
 }
 
-/** Whether the connection closes one tab of a task (`core.chat.delete` revision 2). */
 export function servesTabClose(connection: WebCoreConnection): boolean {
   return (
     (connection.schemaRevision?.('core.chat.delete') ?? 1) >=
@@ -638,12 +549,6 @@ export function servesTabClose(connection: WebCoreConnection): boolean {
   );
 }
 
-/**
- * `DELETE /cloud/chats/<id>?mode=` through `core.chat.delete`: the task
- * archived, or (`delete`) discarded to the Trash. `tab` is `?scope=tab`, the
- * tab alone, at revision 2: check `servesTabClose` first. A refusal rejects,
- * as the route's failure does.
- */
 export async function closeChatOverWebCore(
   connection: WebCoreConnection,
   target: WebCoreChatTarget,
@@ -664,7 +569,6 @@ export async function closeChatOverWebCore(
   return { body, retryAfterSeconds: null };
 }
 
-/** A fork as `POST /cloud/chats/<id>/fork` takes it: the session the client saw. */
 export type CloudForkRequest =
   | {
       readonly mode: 'continue';
@@ -674,17 +578,9 @@ export type CloudForkRequest =
   | {
       readonly mode: 'branch';
       readonly sourceAgentSessionId: string;
-      /** The fork's claim, kept across retries. */
       readonly externalId: string;
     };
 
-/**
- * `POST /cloud/chats/<id>/fork`, answering its `chat` (CAN-6924): through
- * `core.chat.fork`'s revision 2 when the chat is on an advertising
- * connection, else the route. A fork the web core answered without its chat
- * is read once with `GET /cloud/chats/<id>`, never forked again. The route's
- * conflict codes read with the route's copy.
- */
 export async function forkChat(
   connection: WebCoreConnection | null,
   target: WebCoreChatTarget | null,
@@ -712,7 +608,6 @@ export async function forkChat(
       ).body,
     );
   const continuing = request.mode === 'continue';
-  // A branch keys on its claim, so a retry after a lost answer replays.
   const commandId = continuing ? crypto.randomUUID() : request.externalId;
   const result = await webCoreRequest(connection, 'core.chat.fork', {
     projectId: target.workspaceId,
@@ -761,12 +656,6 @@ export async function forkChat(
   );
 }
 
-/**
- * `POST /cloud/chats/<id>/turns/<turnId>/interrupt` through
- * `core.chat.turn.cancel`, answering the route's `outcome`. The web core
- * answers the chat's state, so a Stop that lost to a newer turn reads as
- * requested here; the page sees the newer turn on its stream.
- */
 export async function interruptTurnOverWebCore(
   connection: WebCoreConnection,
   chatId: string,
@@ -785,11 +674,6 @@ export async function interruptTurnOverWebCore(
   };
 }
 
-/**
- * `POST /cloud/chats/<id>/cancel` with `{ withdrawFirstMessage }` through
- * `core.chat.turn.cancel`'s `firstMessage`, answering the route's body. The
- * operation answers no worktree, so a withdrawal reads `worktreeId`'s after.
- */
 export async function withdrawFirstMessageOverWebCore(
   connection: WebCoreConnection,
   chatId: string,
@@ -803,8 +687,6 @@ export async function withdrawFirstMessageOverWebCore(
   });
   const withdrawn = isRecord(result) ? result.firstMessage : undefined;
   if (!isRecord(withdrawn) || withdrawn.withdrawn !== true) return result;
-  // The composer reads Send and Edit from the row: a failed read tries the
-  // route before the row is left as it is.
   const read =
     worktreeId === null
       ? null
@@ -818,20 +700,13 @@ export async function withdrawFirstMessageOverWebCore(
   };
 }
 
-/** The edit `PATCH /cloud/worktrees/<id>` takes. */
 export interface CloudWorktreeEdit {
   readonly label?: string | null;
   readonly hidden?: boolean;
   readonly baseBranch?: string;
-  /** The repository whose base changes; absent for the root. */
   readonly repoId?: string;
 }
 
-/**
- * The route's worktree edit through `core.worktree.update`, answering the
- * route's `{ worktree }`. Checked against the revision read just before, so
- * a concurrent edit is overwritten as the route's unchecked write would be.
- */
 export async function updateWorktreeOverWebCore(
   connection: WebCoreConnection,
   externalId: string,
@@ -860,12 +735,6 @@ export async function updateWorktreeOverWebCore(
   return { worktree: await readWorktreeOverWebCore(connection, externalId) };
 }
 
-/**
- * A live worktree's archive through `core.worktree.archive`, answering as
- * the route's `DELETE ?mode=archive` does: the worktree, still `pending`
- * while its job runs. A checkpoint block is answered with the blocked
- * worktree, as the route answers it, so the page offers the same choice.
- */
 export async function archiveWorktreeOverWebCore(
   connection: WebCoreConnection,
   externalId: string,
@@ -878,8 +747,6 @@ export async function archiveWorktreeOverWebCore(
       archived: true,
     });
   } catch (error) {
-    // Only a block is answered with the worktree; a stale revision stays the
-    // conflict, even if another tab's archive reads back blocked meanwhile.
     if (
       !(error instanceof CloudRequestError) ||
       error.status !== 409 ||
@@ -900,18 +767,8 @@ export async function archiveWorktreeOverWebCore(
   };
 }
 
-/** When a waiting setup call first shows its run, as the route answered at once. */
 export const SETUP_EARLY_READ_MS = 1_500;
 
-/**
- * A setup Run or Stop, which the web core answers once the run ends or after
- * 20 s (`deadline_exceeded`: still running, the follow reads it on). A later
- * run replacing the call's (`run_replaced`, as a Run right after a Stop) is
- * not a failure either: the route had already answered. One
- * worktree read `SETUP_EARLY_READ_MS` in, unless it answered first or
- * `signal` aborted, shows the run meanwhile; the answer is the route's body,
- * the worktree read after the call.
- */
 async function setupCall(
   connection: WebCoreConnection,
   method: 'worker.script.execute' | 'worker.script.execution.cancel',
@@ -948,10 +805,6 @@ const scope = (worktree: CloudWorktreeSummaryDto) => ({
   worktreeId: worktree.externalId,
 });
 
-/**
- * The route's setup Run (`POST .../setup`) through `worker.script.execute`,
- * under a new UUID run id, which the web core requires (Core's run key).
- */
 export function runSetupOverWebCore(
   connection: WebCoreConnection,
   worktree: CloudWorktreeSummaryDto,
@@ -1000,7 +853,6 @@ export function runSetupOverWebCore(
   );
 }
 
-/** The route's setup Stop (`POST .../setup/cancel`): the script's current run. */
 export function stopSetupOverWebCore(
   connection: WebCoreConnection,
   worktree: CloudWorktreeSummaryDto,
@@ -1018,23 +870,12 @@ export function stopSetupOverWebCore(
   );
 }
 
-// ---------------------------------------------------------------------------
-// A worktree's recovery, retries and archive lifecycle (CAN-6110): each call
-// takes the page's connection (null with the flag off) and answers what its
-// route answers, `{ body, retryAfterSeconds }`, the operation's
-// `retryAfterMs` read as the route's 202 `Retry-After`. Without a connection
-// it is the route request it always was.
-// ---------------------------------------------------------------------------
-
-/** A route's JSON answer with its `Retry-After`, as `requestJson` reads it. */
 export type CloudRouteAnswer = Awaited<ReturnType<typeof requestJson>>;
 
-/** The same-origin wake proof, on a waking call's own request only. */
 const WAKE_PROOF = {
   [CLOUD_SESSION_WAKE_HEADER]: CLOUD_SESSION_WAKE_HEADER_VALUE,
 };
 
-/** An operation's result as its route's body and `Retry-After`. */
 function routeAnswer(value: unknown): CloudRouteAnswer {
   if (!isRecord(value)) return { body: value, retryAfterSeconds: null };
   const { retryAfterMs, ...body } = value;
@@ -1045,10 +886,6 @@ function routeAnswer(value: unknown): CloudRouteAnswer {
   };
 }
 
-/**
- * `POST /cloud/worktrees/<id>/recover`, or `core.worktree.recover`. A waking
- * verify carries the wake proof on its own request, either way.
- */
 export async function requestWorktreeRecover(
   webCore: WebCoreConnection | null,
   worktreeId: string,
@@ -1071,18 +908,8 @@ export async function requestWorktreeRecover(
   });
 }
 
-/**
- * How long one `core.worktree.retry` may take: past the server's own
- * provisioning budget, so only a request that will never answer hits it.
- */
 export const WORKTREE_RETRY_ATTEMPT_MS = 60_000;
 
-/**
- * `POST /cloud/worktrees/<id>/retry`, or `core.worktree.retry` under
- * `idempotencyKey`: a pending answer is asked again with the same key. Over
- * the web core it settles when `signal` aborts, as the route's fetch does,
- * or at `WORKTREE_RETRY_ATTEMPT_MS`, so the caller can ask again (CAN-6110).
- */
 export async function requestWorktreeRetry(
   webCore: WebCoreConnection | null,
   worktreeId: string,
@@ -1122,7 +949,6 @@ export async function requestWorktreeRetry(
   });
 }
 
-/** `core.workspace.repository.retry` under a new key: each Retry is its own. */
 export async function retryRepositoryOverWebCore(
   connection: WebCoreConnection,
   workspaceId: string,
@@ -1136,18 +962,11 @@ export async function retryRepositoryOverWebCore(
   );
 }
 
-/** The lifecycle route's archive bodies, which `core.worktree.archive` takes. */
 export type CloudWorktreeArchiveLifecycleBody = Exclude<
   CloudWorktreeLifecycleBody,
   { readonly state: 'active' | 'deleted' | 'purged' }
 >;
 
-/**
- * `POST /cloud/worktrees/<id>/lifecycle` with an archive choice, continue or
- * archive, or `core.worktree.archive` with the same params at the worktree's
- * aggregate revision, answering the worktree read after and `pending`. A
- * wake carries the wake proof, as `requestWorktreeRecover` says.
- */
 export async function requestWorktreeLifecycle(
   webCore: WebCoreConnection | null,
   worktree: CloudWorktreeSummaryDto,
@@ -1188,8 +1007,6 @@ export async function requestWorktreeLifecycle(
     'core.worktree.archive',
     {
       worktreeId: worktree.externalId,
-      // A choice is fenced by its archive attempt; a continue by the
-      // follow's own latest read.
       expectedRevision:
         'state' in body
           ? await currentWorktreeRevision(webCore, worktree)
@@ -1212,7 +1029,6 @@ export async function requestWorktreeLifecycle(
   };
 }
 
-/** Rejects on abort even if the invoker hasn't settled yet. */
 function aborted(signal: AbortSignal): Promise<never> {
   return new Promise((_, reject) => {
     if (signal.aborted) return reject(signal.reason);
@@ -1222,7 +1038,6 @@ function aborted(signal: AbortSignal): Promise<never> {
   });
 }
 
-/** A listed worktree's catalog fields, which the route names apart. */
 const CATALOG_ONLY = new Set([
   'worktreeId',
   'state',
@@ -1238,12 +1053,6 @@ const CATALOG_ONLY = new Set([
   'creationBlockedBy',
 ]);
 
-/**
- * `GET /cloud/worktrees/<id>`'s JSON, `{ worktree, creation }`, or
- * `core.worktree.get` mapped back to it: the web core lists the route's
- * worktree under the catalog's names and ISO times, and answers its
- * `creation` as the route does.
- */
 export async function requestWorktreeRead(
   webCore: WebCoreConnection | null,
   worktreeId: string,
@@ -1298,7 +1107,6 @@ export async function requestWorktreeRead(
   };
 }
 
-/** The worktree a change left, read over `core.worktree.get` too. */
 async function readWorktreeOverWebCore(
   connection: WebCoreConnection,
   externalId: string,
@@ -1312,12 +1120,6 @@ async function readWorktreeOverWebCore(
   return worktree;
 }
 
-/**
- * The aggregate revision to fence `known`'s archive or delete by: the
- * current one, while the lifecycle revision `known` was read at holds. The
- * routes fence by that alone, and setup or a first message moves only the
- * aggregate one (CAN-6110). A moved lifecycle is the stale revision.
- */
 export async function currentWorktreeRevision(
   connection: WebCoreConnection,
   known: CloudWorktreeSummaryDto,
@@ -1333,11 +1135,6 @@ export async function currentWorktreeRevision(
   return current.revision;
 }
 
-/**
- * An archived worktree's delete: the lifecycle route's `deleted` at its
- * lifecycle revision, or `core.worktree.delete` at its aggregate one,
- * answering the worktree read after.
- */
 export async function requestArchivedWorktreeDelete(
   webCore: WebCoreConnection | null,
   archived: CloudWorktreeSummaryDto,
@@ -1367,13 +1164,6 @@ export async function requestArchivedWorktreeDelete(
   };
 }
 
-// ---------------------------------------------------------------------------
-// A cloud project's settings Save (CAN-6093): the REST PATCH's fields, split
-// across the operations that serve them. Retention is the Save's last call,
-// over the web core at `core.workspace.cowork.update` revision 2, otherwise
-// the PATCH.
-
-/** The settings dialog's Save as the REST PATCH reads it, retention aside. */
 export interface WorkspaceSettingsEdit {
   readonly name?: string;
   readonly description?: string | null;
@@ -1386,12 +1176,6 @@ export interface WorkspaceSettingsEdit {
   readonly egressAllowedHosts?: readonly string[];
 }
 
-/**
- * A web core Save that stopped at a refusal. `landedEdit` is the part of the
- * edit an earlier call saved, so the stored settings are now partly the
- * edit, and `warnings` what those calls answered; `details` is the server's
- * text, as the PATCH's `{ error }`.
- */
 export class WorkspaceSettingsSaveError extends Error {
   readonly details: string | undefined;
   readonly landed: boolean;
@@ -1408,11 +1192,6 @@ export class WorkspaceSettingsSaveError extends Error {
   }
 }
 
-/**
- * Whether `edit` goes over the web core: the connection advertises the
- * instructions save's warnings (revision 2), and every field has an
- * operation. Otherwise the whole Save is the REST PATCH, never a mix.
- */
 export function savesWorkspaceSettingsOverWebCore(
   connection: WebCoreConnection | null,
   edit: WorkspaceSettingsEdit,
@@ -1421,19 +1200,10 @@ export function savesWorkspaceSettingsOverWebCore(
     connection !== null &&
     (connection.schemaRevision?.('core.workspace.instructions.update') ?? 1) >=
       CORE_WORKSPACE_INSTRUCTIONS_UPDATE_SCHEMA_REVISION &&
-    // `core.workspace.update` stores a color but never clears one.
     edit.color !== null
   );
 }
 
-/**
- * `edit` through the web core, one operation at a time and each only when
- * its fields changed: the Cowork fields first, as a refused model is the
- * likeliest refusal, then the default plugins, the project fields and the
- * instructions. Answers every call's warnings, each once; throws
- * {@link WorkspaceSettingsSaveError} at the first refusal, sending nothing
- * after it.
- */
 export async function saveWorkspaceSettingsOverWebCore(
   connection: WebCoreConnection,
   workspaceId: string,
@@ -1464,7 +1234,6 @@ export async function saveWorkspaceSettingsOverWebCore(
     ...(hostPorts === undefined ? {} : { hostPorts }),
     ...(egressAllowedHosts === undefined ? {} : { egressAllowedHosts }),
   };
-  // Each step's method, params and the part of the edit it saves.
   const steps: (readonly [
     string,
     Record<string, unknown>,
@@ -1476,7 +1245,6 @@ export async function saveWorkspaceSettingsOverWebCore(
       keyedParams({
         workspaceId,
         settings: {
-          // REST clears a blank description; the operation takes no null.
           ...(description === undefined
             ? {}
             : { description: description ?? '' }),
@@ -1511,7 +1279,6 @@ export async function saveWorkspaceSettingsOverWebCore(
       keyedParams({ workspaceId, patch: project }),
       project,
     ]);
-  // Inherent: a repeat converges, so it takes no key.
   if (defaultAgentInstructions !== undefined)
     steps.push([
       'core.workspace.instructions.update',
@@ -1538,11 +1305,9 @@ export async function saveWorkspaceSettingsOverWebCore(
       for (const warning of result.warnings)
         if (typeof warning === 'string') warnings.push(warning);
   }
-  // Each call retries the same pending host-port sync; REST shows it once.
   return { warnings: [...new Set(warnings)] };
 }
 
-/** Whether `connection` saves the cloud Trash retention (revision 2). */
 export function savesRetentionOverWebCore(
   connection: WebCoreConnection,
 ): boolean {
@@ -1552,12 +1317,6 @@ export function savesRetentionOverWebCore(
   );
 }
 
-/**
- * A project's Trash retention over `core.workspace.cowork.update` revision 2,
- * answered as the REST PATCH answers it: `workspace`, the stored settings
- * (its `cloudSettings`), and any `warnings`. A refusal is the
- * `CloudRequestError` the PATCH's answer would be.
- */
 export async function saveRetentionOverWebCore(
   connection: WebCoreConnection,
   workspaceId: string,
@@ -1580,29 +1339,16 @@ export async function saveRetentionOverWebCore(
     : { workspace: undefined };
 }
 
-/** The settings dialog's effects around a web core Save. */
 export interface WorkspaceSettingsSaveHost {
-  /** Moves the diff baseline to what a web core call stored. */
   stored(edit: WorkspaceSettingsEdit): void;
-  /** A host-port sync is pending: the next Save retries it. */
   warned(): void;
-  /** Reports the project saved, wholly or partly. */
   saved(): void;
-  /** Re-reads the baseline from the server; never throws. */
   reread(): Promise<void>;
-  /** The REST PATCH: moves the baseline to what it stored, answers its warnings. */
   patch(retention: {
     readonly deletionRetentionDays: number;
   }): Promise<readonly string[]>;
 }
 
-/**
- * The dialog's Save with the flag on: `edit` over the web core, then
- * retention alone on the REST PATCH, last. Answers the warnings to show,
- * each once. At a refusal after anything landed, the landed part is the
- * baseline, a pending sync stays pending, the project is reported saved and
- * the baseline is re-read, so a second Save sends only what did not land.
- */
 export async function saveWorkspaceSettingsEdit(
   connection: WebCoreConnection,
   workspaceId: string,
@@ -1645,10 +1391,6 @@ export async function saveWorkspaceSettingsEdit(
   return [...new Set([...answer.warnings, ...retained])];
 }
 
-// ---------------------------------------------------------------------------
-// The Host tab's sandbox routes (CAN-6093).
-// ---------------------------------------------------------------------------
-
 const SANDBOX_ROUTES =
   CORE_WORKSPACE_SANDBOX_QUERY_DEFINITIONS['core.workspace.sandboxRoutes.get'];
 
@@ -1661,11 +1403,6 @@ function withExpiresAtMs<
   };
 }
 
-/**
- * A project's sandbox routes over `core.workspace.sandboxRoutes.get`, as
- * `GET /api/cloud/workspaces/<id>/sandbox-routes` sends them in
- * `sandboxRoutes`: each ISO `expiresAt` back as epoch `expiresAtMs`.
- */
 export async function readSandboxRoutesOverWebCore(
   connection: WebCoreConnection,
   workspaceId: string,
@@ -1683,11 +1420,6 @@ export async function readSandboxRoutesOverWebCore(
   };
 }
 
-// ---------------------------------------------------------------------------
-// The hosted model catalog (CAN-6093).
-// ---------------------------------------------------------------------------
-
-/** Whether `connection` serves the model catalog at revision 2. */
 export function servesCloudModels(connection: WebCoreConnection): boolean {
   return (
     (connection.schemaRevision?.('core.catalog.snapshot.get') ?? 1) >=
@@ -1695,7 +1427,6 @@ export function servesCloudModels(connection: WebCoreConnection): boolean {
   );
 }
 
-/** Whether `connection` serves own-key `byok/` model rows (revision 6). */
 function servesProviderKeyModels(connection: WebCoreConnection): boolean {
   return (
     (connection.schemaRevision?.('core.catalog.snapshot.get') ?? 1) >=
@@ -1703,19 +1434,9 @@ function servesProviderKeyModels(connection: WebCoreConnection): boolean {
   );
 }
 
-/**
- * An owner scope's model catalog over `core.catalog.snapshot.get` revision 2
- * (or 6, with own-key rows, where served):
- * its `cloudModels`, exactly the body `GET /api/cloud/models` sends. A
- * refusal is the `CloudRequestError` the route's answer would be.
- */
 export async function readModelCatalogOverWebCore(
   connection: WebCoreConnection,
   scope: { readonly workspaceId?: string; readonly organizationId?: string },
-  /**
-   * The composer's picker shows own-key rows; a list that only names a stored
-   * default (project settings) leaves them out, as its route read does.
-   */
   { providerKeyModels = true }: { readonly providerKeyModels?: boolean } = {},
 ): Promise<unknown> {
   const { cloudModels } = CatalogSnapshotGetResultSchema.parse(
@@ -1730,8 +1451,6 @@ export async function readModelCatalogOverWebCore(
       },
       kinds: ['model'],
       includeUnavailable: true,
-      // Revision 6 adds the caller's own-key `byok/` rows, which this bundle
-      // shows; a connection that predates it answers revision 2.
       revision:
         providerKeyModels && servesProviderKeyModels(connection)
           ? CORE_CATALOG_SNAPSHOT_GET_PROVIDER_KEY_REVISION

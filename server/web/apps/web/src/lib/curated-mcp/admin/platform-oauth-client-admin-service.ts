@@ -39,10 +39,6 @@ const logger = loggerFor('curated-mcp-catalog-admin');
 
 const NOT_FOUND = 'MCP platform OAuth client not found';
 
-/**
- * Never selects the secret's key version, and the envelope itself only to
- * report whether there is one: no view or log carries the secret.
- */
 const PLATFORM_CLIENT_SELECT = {
   id: true,
   externalId: true,
@@ -66,25 +62,17 @@ type PlatformClientRow = Prisma.McpPlatformOAuthClientGetPayload<{
 
 export interface PlatformOAuthClientView {
   externalId: string;
-  /** Normalized as the broker compares issuers; fixed once created. */
   issuer: string;
   clientId: string;
   hasClientSecret: boolean;
   secretUpdatedAt: string | null;
-  /** Pinned from discovery at creation; fixed once created. */
   authorizationEndpoint: string;
   tokenEndpoint: string;
-  /** How a token request authenticates the client; null when no method fits. */
   tokenEndpointAuthMethod: TokenEndpointAuthMethod | null;
-  /**
-   * Whether the server sends RFC 9207 `iss`: sign-ins then use the bare
-   * callback, otherwise the issuer-keyed one.
-   */
   issParameterSupported: boolean;
   serverKeys: string[];
   active: boolean;
   notes: string | null;
-  /** Every callback the broker may send with this client. */
   redirectUris: string[];
   createdAt: string;
   updatedAt: string;
@@ -93,7 +81,6 @@ export interface PlatformOAuthClientView {
 export interface DeletedPlatformOAuthClient {
   deleted: true;
   externalId: string;
-  /** Connections that signed in with the client and must sign in again. */
   connectionsAffected: number;
 }
 
@@ -106,12 +93,6 @@ function prismaErrorCode(error: unknown): string | undefined {
     : undefined;
 }
 
-/**
- * The issuer as the broker holds one it discovered: a public HTTPS URL
- * (the cloud E2E harness's mock authorization server included) in its
- * serialized form, without a query or fragment. The secret's AAD binds this
- * exact string.
- */
 function normalizeIssuer(value: string): string {
   let url: URL;
   try {
@@ -130,7 +111,6 @@ function normalizeIssuer(value: string): string {
   return url.toString();
 }
 
-/** Every key names a curated server the cloud broker may connect. */
 async function assertServerKeysUsable(keys: readonly string[]): Promise<void> {
   const fields = await getCuratedMcpConnectionFieldsByKey(keys);
   const unknown = keys.filter((key) => !fields.has(key));
@@ -165,10 +145,6 @@ function duplicateIssuer(): CatalogAdminServiceError {
   );
 }
 
-/**
- * The issuer's metadata through the broker's own discovery and transport,
- * which requires PKCE with S256 as every sign-in does.
- */
 async function discoverIssuer(
   issuer: string,
 ): Promise<AuthorizationServerMetadata> {
@@ -205,7 +181,6 @@ function storedMetadata(
     : null;
 }
 
-/** Throws unless the server takes a client with (or without) a secret. */
 function assertClientKindAccepted(
   metadata: AuthorizationServerMetadata | null,
   hasClientSecret: boolean,
@@ -220,11 +195,6 @@ function assertClientKindAccepted(
   );
 }
 
-/**
- * The public bases the broker addresses its callbacks under: the split
- * deployment's backend prefix, else `/api` on every brand web host and on
- * this request's trusted origin (a local or E2E origin among them).
- */
 async function redirectBases(): Promise<string[]> {
   const backend = resolveBackendApiBase();
   if (backend !== LOCAL_BACKEND_API_BASE) return [backend];
@@ -340,12 +310,6 @@ export async function createPlatformOAuthClient(
   return { client: toView(row, await redirectBases()) };
 }
 
-/**
- * Rotates or clears the secret (with every registration materialized from
- * the client, in one transaction), rebinds server keys, and sets `active` or
- * notes. The issuer, client ID and endpoints never change: a different client
- * is a new one.
- */
 export async function updatePlatformOAuthClient(
   externalId: string,
   patch: UpdatePlatformOAuthClientBody,
@@ -397,11 +361,6 @@ export async function updatePlatformOAuthClient(
   return { client: toView(row, await redirectBases()) };
 }
 
-/**
- * Deletes the client and, by cascade, every registration materialized from
- * it. Connections that signed in with it keep their access token until it
- * expires and then need a new sign-in.
- */
 export async function deletePlatformOAuthClient(
   externalId: string,
   adminId: number,

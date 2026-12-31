@@ -17,12 +17,6 @@ import {
 import { isMobileUserAgent } from '@/lib/mobile-user-agent';
 import { createVisibilityAwarePoll } from './visibility-aware-poll';
 
-/**
- * An empty list usually means sharing is off on every desktop, so point at
- * the desktop switch. A mobile browser cannot open the desktop app, so it
- * gets the same sentence without the link. Rendered only after a client-side
- * load, so reading `navigator` here never runs on the server.
- */
 function EnrollmentHint(): JSX.Element {
   const brand = useBrand();
   const settings = isMobileUserAgent(window.navigator.userAgent) ? (
@@ -48,16 +42,7 @@ export function PersonalCatalogRows({
   listsOtherProjects = false,
   enabled = true,
 }: {
-  /**
-   * Off renders the children with no rows and no hint, and reads nothing. A
-   * host keeps this component mounted across a context switch instead of
-   * swapping it out, which would remount everything it wraps.
-   */
   enabled?: boolean;
-  /**
-   * The sidebar already lists Personal projects (the paired desktop's), so an
-   * empty web list does not mean one is missing: no hint, as on desktop.
-   */
   listsOtherProjects?: boolean;
   children?: (
     projects: readonly SidebarAdditionalProject[],
@@ -67,8 +52,6 @@ export function PersonalCatalogRows({
   const [projects, setProjects] = useState<PersonalCatalogProject[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState(false);
-  // The server's read for this account answers the mount-time request; the
-  // rows still render after mount (they format times in the browser's zone).
   const firstScreen = useFirstScreen();
   const firstScreenRequest = useRef(firstScreen);
   useEffect(() => {
@@ -100,8 +83,6 @@ export function PersonalCatalogRows({
           setError(false);
         }
       } catch {
-        // The rows last read stay: one failed poll is not an empty catalog.
-        // The notice below says the list could not be refreshed.
         if (!controller.signal.aborted) setError(true);
       }
     }, 30_000);
@@ -131,8 +112,6 @@ export function PersonalCatalogRows({
             {project.name}
           </span>
           <span className="flex items-center gap-1.5 text-xs fg-secondary">
-            {/* Grey, not red, when offline: a computer that is off or asleep
-                is not a failure. */}
             <Dot tone={project.online ? 'success' : 'filter'} />
             <span>
               {project.online ? 'Online' : 'Offline'} · Updated{' '}

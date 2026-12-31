@@ -34,13 +34,6 @@ import {
   type SettingsFailure,
 } from '../errors';
 
-// ---------------------------------------------------------------------------
-// A searchable, filterable multi-select over one GitHub App installation's
-// repositories. Shared by the organization projects create dialog and the
-// code review approvals section; each caller supplies the page loader, its
-// error scope and how a failure renders.
-// ---------------------------------------------------------------------------
-
 export type GitHubRepositoryMultiPickerItem = GitHubRepositoryPickerItem;
 
 export interface GitHubRepositoryPageRequest {
@@ -48,7 +41,6 @@ export interface GitHubRepositoryPageRequest {
   cursor?: string;
 }
 
-/** Class tokens joined without stray whitespace when one is empty. */
 function joinClasses(...classes: string[]): string {
   return classes.filter(Boolean).join(' ');
 }
@@ -95,11 +87,6 @@ interface RepositoryFilterMenuProps {
   testIdPrefix: string;
 }
 
-/**
- * Private and Archived filters for the picker (CAN-3466), following the
- * shared filter-menu pattern: a filter icon with an active dot and a checked
- * menu that stays open while choosing.
- */
 function RepositoryFilterMenu({
   filters,
   onChange,
@@ -190,7 +177,6 @@ function RepositoryFilterMenu({
 
 interface RepositoryChoiceProps {
   repository: GitHubRepositoryPickerItem;
-  /** The host's session-replay block token; '' when the host has none. */
   blockClassName: string;
   selected: boolean;
   disabled: boolean;
@@ -198,7 +184,6 @@ interface RepositoryChoiceProps {
   testIdPrefix: string;
 }
 
-/** One repository in the picker: its name, default branch, and pills. */
 function RepositoryChoice({
   repository,
   blockClassName,
@@ -238,7 +223,6 @@ function RepositoryChoice({
 
 const noop = (): void => undefined;
 
-/** Sample repositories for the loading state: plain, of the loaded shape. */
 const SAMPLE_REPOSITORIES: readonly GitHubRepositoryPickerItem[] = [
   {
     id: 1,
@@ -262,10 +246,6 @@ const SAMPLE_REPOSITORIES: readonly GitHubRepositoryPickerItem[] = [
   },
 ];
 
-/**
- * The repository picker while it loads: the real choices with sample
- * repositories inside `Skeleton`, so skullet measures them into bars in place.
- */
 function RepositoryChoicesSkeleton({
   testIdPrefix,
 }: {
@@ -295,7 +275,6 @@ function RepositoryChoicesSkeleton({
   );
 }
 
-/** The default failure notice: the chosen copy and its copyable details. */
 function DefaultPickerError({
   failure,
 }: {
@@ -322,26 +301,16 @@ const EMPTY_PAGE: GitHubRepositoryPickerPage = {
 };
 
 export interface GitHubRepositoryMultiPickerProps {
-  /** Loads one page of the installation's repositories. */
   listRepositories: (
     request: GitHubRepositoryPageRequest,
   ) => Promise<GitHubRepositoryPickerPage>;
   selected: readonly GitHubRepositoryPickerItem[];
   onSelectionChange: (repositories: GitHubRepositoryPickerItem[]) => void;
   disabled: boolean;
-  /** Most repositories the caller accepts at once. */
   maxSelected: number;
-  /** Logs scope for the picker's load failures. */
   errorScope: string;
-  /** Known server failures and their copy. */
   knownErrors?: readonly KnownSettingsError[];
-  /** How a failure renders; a plain attention notice by default. */
   renderError?: (error: unknown, failure: SettingsFailure) => ReactNode;
-  /**
-   * Prefix of every test id: `<prefix>-picker` on the section,
-   * `<prefix>-<repository id>` on a row, `<prefix>-filter-*` on the filter
-   * menu and `<prefix>-load-more` on the paging button.
-   */
   testIdPrefix: string;
 }
 
@@ -372,8 +341,6 @@ export function GitHubRepositoryMultiPicker({
   const requestVersion = useRef(0);
   const pending = useRef(false);
   const searchEdited = useRef(false);
-  // The loader is read through a ref so a caller's inline function does not
-  // reload the first page on every render.
   const loader = useRef(listRepositories);
   loader.current = listRepositories;
   const known = useRef(knownErrors);
@@ -387,8 +354,6 @@ export function GitHubRepositoryMultiPicker({
         const response = await loader.current({ query });
         if (requestVersion.current === version) {
           setPage(response);
-          // The latest read wins: a failure kept from an earlier one (a
-          // desktop Settings page reads again each time it is shown) ends.
           setError(null);
         }
       } catch (err) {
@@ -404,7 +369,6 @@ export function GitHubRepositoryMultiPicker({
         }
       }
     };
-    // The first page opens immediately; edits to the query wait for typing to settle.
     const timer = searchEdited.current
       ? setTimeout((): void => {
           void load();
@@ -463,7 +427,6 @@ export function GitHubRepositoryMultiPicker({
     }
   };
   const capped = selected.length >= maxSelected;
-  // Filters narrow what is shown, never the selection.
   const filtered = page.repositories.filter((repository) =>
     matchesFilters(repository, filters),
   );

@@ -55,11 +55,6 @@ export interface ObjectDeletionSweeperConfig {
   labels: ObjectDeletionLabels;
 }
 
-/**
- * A short, non-reversible tag for correlating a deletion object across logs.
- * Object keys encode owner scope and worktree/chat identifiers, so the raw key
- * is hashed rather than logged: these sweeper logs ship to Datadog.
- */
 function objectKeyTag(objectKey: string): string {
   return createHash('sha256').update(objectKey).digest('hex').slice(0, 12);
 }
@@ -178,8 +173,6 @@ export function createObjectDeletionSweeper(
           await config.deleteObject(row.objectKey);
           return { row, ok: true as const };
         } catch (error) {
-          // The raw error is carried so the log site can reduce it to
-          // message-free metadata; storage error messages can echo object keys.
           return {
             row,
             ok: false as const,
@@ -194,8 +187,6 @@ export function createObjectDeletionSweeper(
       .map(({ row }) => row.id);
     const failed = outcomes.filter((outcome) => !outcome.ok);
     for (const outcome of failed) {
-      // The object key (owner/worktree/chat) is hashed and the raw storage
-      // error is reduced to message-free metadata before shipping to Datadog.
       logger.warn(config.labels.failureLog, {
         deletionId: outcome.row.id,
         objectKeyHash: objectKeyTag(outcome.row.objectKey),

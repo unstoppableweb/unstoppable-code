@@ -5,7 +5,6 @@ import {
   type WorkspaceOwnerOrganizationRef,
 } from '@/lib/work-owner/verified-work-owner';
 
-/** Verify the workspace owner and return the organization that may fund it. */
 export async function assertCloudWorkOwner(
   user: number | Pick<BrowserFeatureFlagUser, 'organizationExternalIds'>,
   ownerOrganization: WorkspaceOwnerOrganizationRef | null,

@@ -1,6 +1,3 @@
-// Started Linear installs (CAN-10228) in `channel_link_attempts`, as
-// `channel='linear'`, `flow='install'`, the realm the Linear organization id.
-
 import 'server-only';
 import { z } from 'zod';
 import { isLinearId } from './config';
@@ -55,7 +52,6 @@ export const PRISMA_LINEAR_INSTALL_ATTEMPT_STORE: LinearInstallAttemptStore = {
   consume: async (stateHash, now) => {
     const { prisma } = await import('@/lib/prisma');
     const { Prisma } = await import('../../../generated/client');
-    // One conditional update spends the attempt at most once and returns it.
     const rows = ConsumedRowsSchema.parse(
       await prisma.$queryRaw(Prisma.sql`
         UPDATE "channel_link_attempts"

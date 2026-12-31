@@ -1,3 +1,4 @@
+import { urlPreservingText } from '@canopy/protocol/zod-compat';
 import { z } from 'zod';
 import { MAX_SHARED_AUTOMATION_BYTES } from '@canopy/protocol/automations';
 import { isPipelinePackageDigest } from '@canopy/protocol/pipelines';
@@ -10,10 +11,7 @@ import {
 } from '@/lib/curated-pipelines/admin/schemas';
 import { AutomationCatalogError } from './errors';
 
-const httpsUrl = z
-  .string()
-  .max(512)
-  .url()
+const httpsUrl = urlPreservingText(z.string().max(512))
   .refine((value) => {
     if (!URL.canParse(value)) return false;
     const parsed = new URL(value);

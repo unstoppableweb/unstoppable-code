@@ -47,53 +47,25 @@ import {
   useStandingConditionPins,
 } from '@/components/standing-conditions/standing-condition-pins';
 
-/**
- * A condition shown as a card in the same stack until it clears or is closed,
- * such as cloud projects failing to load. Its producer owns it: it is never
- * queued, timed or evicted.
- */
 export interface PinnedToast {
-  /**
-   * The condition's identity. A closed card stays closed while a pinned
-   * entry keeps this id; once the condition clears (no entry has the id), it
-   * shows again the next time it is pinned.
-   */
   readonly id: string;
   readonly type: Extract<ToastType, 'error' | 'warning'>;
   readonly title?: string;
   readonly message: string;
-  /** The card's `data-testid`. */
   readonly testId?: string;
-  /**
-   * Runs when the person closes the card, instead of the host remembering it
-   * as closed: the producer clears the condition itself (a send error).
-   */
   readonly onDismiss?: () => void;
-  /** The card's one action, such as opening the settings that fix it. */
   readonly action?: Toast['action'];
 }
 
 export interface ToastHostProps {
   readonly store: ToastStore;
-  /** Conditions shown in front of nothing: the queue's toasts land on top. */
   readonly pinned?: readonly PinnedToast[];
   readonly recovery?: W5RecoveryStatus;
-  /** Account/auth generation plus Direct Remote Control authority. */
   readonly recoveryScopeKey?: string | null;
-  /**
-   * The paired computer's background service failure (CAN-7061). Shown with
-   * Copy diagnostics and where to act; Try again runs only on that computer.
-   */
   readonly backgroundService?: BackgroundServiceStatus;
   readonly recoveryCapability?: boolean;
   readonly recoveryClient?: CanopyClient;
   readonly recoverySnapshot?: WorktreeRecoverySnapshot | null;
-  /**
-   * The app shell's own stack, shown only while no page stack is mounted.
-   * Every other host is a page stack; the first one mounted (the page's own,
-   * not a dialog's nested stack) carries the app's standing-condition card
-   * (CAN-6361), so it shows exactly once and stays above page toasts.
-   */
   readonly appLevel?: boolean;
 }
 
@@ -103,12 +75,9 @@ const PLACEMENT = DEFAULT_IN_APP_NOTIFICATION_PLACEMENT;
 interface StackedToast extends ToastStackItem {
   readonly toast: Toast;
   readonly testId?: string;
-  /** Closes the card; a queued toast is dismissed from the store. */
   readonly dismiss?: () => void;
 }
 
-// One stack item per store toast, so an unchanged toast keeps its identity
-// across store updates and the stack leaves it alone.
 const stackedToasts = new WeakMap<Toast, StackedToast>();
 
 function stacked(toast: Toast): StackedToast {
@@ -124,7 +93,6 @@ function stacked(toast: Toast): StackedToast {
   return item;
 }
 
-/** A toast opened in full: its own copy, so it outlives the toast. */
 interface ExpandedToast {
   readonly id: string;
   readonly message: string;
@@ -143,26 +111,29 @@ function ToastCard({
   readonly onExpand: (toast: ExpandedToast) => void;
   readonly onReport: (report: ToastFailureReport) => void;
 }): JSX.Element {
-  const { id, link, openTarget, failure } = toast;
-  // A failure's button goes to where it happened, as an action would, but the
-  // toast stays up when its destination can't open.
-  let originOpened = true;
+  const { id, link, openTarget, failure, action: ownAction } = toast;
+  let opened = true;
   const action =
-    failure === undefined
-      ? toast.action
-      : {
+    failure !== undefined
+      ? {
           label: failure.origin.label,
           run: (): void => {
-            originOpened = failure.origin.open() !== false;
+            opened = failure.origin.open() !== false;
           },
-        };
+        }
+      : ownAction === undefined
+        ? undefined
+        : {
+            ...ownAction,
+            run: (): unknown => {
+              const result = ownAction.run();
+              opened = result !== false;
+              return result;
+            },
+          };
   const preview = previewToastMessage(toast.message);
-  // The text preview can keep a message that still wraps past the three-line
-  // clamp; the clamp reports that, and the card then opens the full message.
   const [clampOverflow, setClampOverflow] = useState(false);
   return (
-    // A toast about something opens it; otherwise a message cut short opens
-    // in full when the card is clicked.
     <ToastStackActivatableCard
       onActivate={
         openTarget !== undefined
@@ -204,8 +175,6 @@ function ToastCard({
         actions={
           action === undefined && link === undefined ? undefined : (
             <>
-              {/* Copying keeps the toast up so its Copied state shows; the
-                  link is only ever copied by this click. */}
               {link === undefined ? null : (
                 <CopyLinkButton
                   url={link}
@@ -230,7 +199,7 @@ function ToastCard({
                   actionKey={id}
                   run={action.run}
                   onDone={(): void => {
-                    if (originOpened) onDismiss();
+                    if (opened) onDismiss();
                   }}
                 />
               )}
@@ -260,17 +229,10 @@ function ToastFailureReportDialog({
   );
 }
 
-/**
- * The web portal's notification stack: the shared `ToastStack` in the shared
- * default corner (bottom-right), with the shared `Notice` drawing each toast.
- */
 const NO_PINNED: readonly PinnedToast[] = [];
 
-/** A pinned card as a stack item; cached so an unchanged one keeps its identity. */
 const stackedPinned = new WeakMap<PinnedToast, StackedToast>();
 
-// Identified computers outlive page toast stores, but never a browser reload.
-// SSR must not retain every account/device in the server process's registry.
 const recoveryDismissalSession = typeof window === 'undefined' ? null : {};
 
 export function ToastHost({
@@ -289,7 +251,6 @@ export function ToastHost({
   const dismissalStore = useMemo(
     () =>
       getWorkspaceRecoveryDismissalStore(
-        // Unidentified hosts and SSR never share the browser session registry.
         recoveryScopeKey === null || recoveryDismissalSession === null
           ? anonymousRecoveryScope
           : recoveryDismissalSession,
@@ -305,7 +266,6 @@ export function ToastHost({
             ...(cliName && {
               repairCommand: backgroundServiceRepairCommand(cliName),
             }),
-            // The support silo is served from this origin too.
             helpUrl: BACKGROUND_SERVICE_SECURITY_POLICY_HELP_PATH,
           }
         : undefined,
@@ -328,8 +288,6 @@ export function ToastHost({
     store.getSnapshot,
     store.getSnapshot,
   );
-  // Closed conditions, by id, while they are still pinned. A condition that
-  // clears leaves this set, so the next time it happens it shows again.
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set());
   const live = Array.from(closed).filter((id) =>
     pinned.some((entry) => entry.id === id),
@@ -354,9 +312,6 @@ export function ToastHost({
             ...(entry.action === undefined ? {} : { action: entry.action }),
           },
           ...(entry.testId === undefined ? {} : { testId: entry.testId }),
-          // A producer that clears its condition on close (`onDismiss`)
-          // decides itself when it shows again; any other card stays closed
-          // until its condition clears.
           dismiss:
             onDismiss === undefined
               ? (): void => {
@@ -373,11 +328,7 @@ export function ToastHost({
     if (item.dismiss === undefined) store.dismiss(item.id);
     else item.dismiss();
   };
-  // The dialog holds its own copy, so a toast that expires or is dismissed
-  // while it is open leaves it readable; only Close or Escape ends it.
   const [expanded, setExpanded] = useState<ExpandedToast | null>(null);
-  // Here, not on the card: the form outlives a toast that is evicted, cleared
-  // or dismissed while it is open.
   const [report, setReport] = useState<ToastFailureReport | null>(null);
   return (
     <div
@@ -385,31 +336,31 @@ export function ToastHost({
         clearHeader: true,
       })}
     >
-      {recoveryClient ? (
-        <WorktreeRecoveryPanel
-          // One panel per attached computer (CAN-7439): the composite client
-          // outlives a switch, so its records and read gap must not carry over.
-          key={recoveryScopeKey ?? undefined}
-          computerScopeKey={recoveryScopeKey}
-          client={recoveryClient}
-          dismissalStore={dismissalStore}
-          snapshot={recoverySnapshot}
-          status={recovery}
-          canRecover={recoveryCapability}
-          service={service}
-        />
-      ) : recovery || service ? (
-        <WorkspaceRecoveryNotice
-          dismissalStore={dismissalStore}
-          status={recovery}
-          canRecover={recoveryCapability}
-          service={service}
-        />
-      ) : null}
       <ToastStack
         data-testid="toast-live-region"
         placement={PLACEMENT}
         toasts={items}
+        notices={
+          recoveryClient ? (
+            <WorktreeRecoveryPanel
+              key={recoveryScopeKey ?? undefined}
+              computerScopeKey={recoveryScopeKey}
+              client={recoveryClient}
+              dismissalStore={dismissalStore}
+              snapshot={recoverySnapshot}
+              status={recovery}
+              canRecover={recoveryCapability}
+              service={service}
+            />
+          ) : recovery || service ? (
+            <WorkspaceRecoveryNotice
+              dismissalStore={dismissalStore}
+              status={recovery}
+              canRecover={recoveryCapability}
+              service={service}
+            />
+          ) : null
+        }
         onClose={(id): void => {
           const item = items.find((entry) => entry.id === id);
           if (item === undefined) store.dismiss(id);

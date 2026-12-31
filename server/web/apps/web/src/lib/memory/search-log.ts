@@ -7,7 +7,6 @@ import { encryptSecret, keyedHashHex } from '@/lib/crypto/envelope-encryption';
 import { prisma } from '@/lib/prisma';
 import { getMemoryConfig } from './config';
 
-/** Domain separator for the keyed query hash stored on MemorySearchLog. */
 const QUERY_HASH_CONTEXT = 'memory-search-log-query';
 
 interface LogSearchInput {
@@ -38,30 +37,13 @@ function roundScores(scores: number[]): number[] {
 }
 
 export interface LogSearchHandle {
-  /** Row id generated synchronously; expose it only after `written` commits. */
   searchId: string;
-  /** Resolves when the audit row is committed; rejects on write failure. */
   written: Promise<void>;
 }
 
-/**
- * Encryption and hashing are cheap CPU and stay synchronous; only the DB
- * round trip (plus the config lookup it needs) runs in the returned `written`
- * promise. Callers that expose `searchId` for a dependent write must await that
- * promise; diagnostics-only callers may handle it in the background. The row
- * id is generated here with `randomUUID()` and passed explicitly —
- * `memory_search_logs.id` has no DB-side default (Prisma supplies the uuid
- * today), so an explicit id is equivalent.
- */
 export function logSearch(input: LogSearchInput): LogSearchHandle {
   const aad = `memory-search-log:v1:${input.organizationId}:${input.userId}`;
   const encrypted = encryptSecret(input.query, aad);
-  // Pin the keyed query hash to the SAME master-key version as the ciphertext
-  // so the single persisted `queryKeyVersion` authoritatively describes both.
-  // `keyedHashHex` derives its subkey from that version's master key, so equal
-  // queries only collide within one key version; recording the version lets
-  // grouping/dedup consumers bucket by it across a SECRET_ENCRYPTION rotation
-  // instead of silently treating pre- and post-rotation hashes as distinct.
   const queryKeyVersion = parseKeyVersion(encrypted.keyVersion);
   const queryHash = keyedHashHex(
     input.query,
@@ -69,9 +51,6 @@ export function logSearch(input: LogSearchInput): LogSearchHandle {
     process.env,
     encrypted.keyVersion,
   );
-  // Every lane counts — a graph-only retrieval still produces candidates, and
-  // missing it here would record a rerankerId for searches where reranking
-  // never ran, erasing the reranker-degradation signal.
   const hasCandidates =
     input.diagnostics.laneCounts.vector > 0 ||
     input.diagnostics.laneCounts.fts > 0 ||
@@ -94,9 +73,6 @@ export function logSearch(input: LogSearchInput): LogSearchHandle {
           !hasCandidates || input.diagnostics.rerankUsed
             ? config.rerankerId
             : null,
-        // laneErrors/shadow are additive keys inside the existing top_scores
-        // jsonb (no migration): they appear only when the diagnostics carry
-        // them, so rows logged without them keep today's exact shape.
         topScores: {
           rerank: roundScores(input.diagnostics.topScores.rerank),
           cosine: roundScores(input.diagnostics.topScores.cosine),

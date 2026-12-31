@@ -1,7 +1,3 @@
-// CAN-6170 (cloud pipelines CP-20, ADR 31): the web core and a cloud runner
-// hold an authenticated, encrypted session end to end, so the pipeline relay
-// between them is trusted for availability only. The vectors pin the wire
-// format the runner end (CP-11) must speak.
 import vectors from '../../../../../../packages/protocol/src/pipeline-relay/fixtures/session-vectors.json';
 import {
   PIPELINE_RELAY_MAX_MESSAGE_BYTES,
@@ -29,10 +25,6 @@ interface End {
   ready: boolean;
 }
 
-/**
- * Two ends joined through a stand-in relay that records every frame and
- * checks it is one the real relay would forward.
- */
 function pair(
   coreKey: Uint8Array = KEY,
   runnerKey: Uint8Array = KEY,
@@ -41,7 +33,6 @@ function pair(
   runner: End;
   wire: string[];
   flush(): void;
-  /** Takes the oldest frame in flight without delivering it. */
   take(): string;
 } {
   const wire: string[] = [];
@@ -99,7 +90,6 @@ describe('the runner session (CAN-6170, ADR 31)', () => {
     flush();
     expect(core.ready).toBe(true);
     expect(runner.ready).toBe(true);
-    // Long, distinctive markers: random base64url never holds one by chance.
     const sent = [1, 2, 3].map(
       (n) => `plaintext-marker-6170-core-${String(n)}`,
     );
@@ -109,7 +99,6 @@ describe('the runner session (CAN-6170, ADR 31)', () => {
     flush();
     expect(runner.received).toEqual(sent);
     expect(core.received).toEqual([reply]);
-    // The relay saw only session frames, never a plaintext.
     for (const frame of wire) {
       expect(
         PipelineSessionFrameSchema.safeParse(JSON.parse(frame)).success,
@@ -125,8 +114,6 @@ describe('the runner session (CAN-6170, ADR 31)', () => {
   });
 
   it('drops a data frame from an earlier session that arrives before the handshake', () => {
-    // The runner's output to a core that left can reach the core that came
-    // back before the new hello does (CP-11).
     const earlier = pair();
     earlier.core.session.start();
     earlier.flush();
@@ -161,8 +148,6 @@ describe('the runner session (CAN-6170, ADR 31)', () => {
     const altered = (text: string): string[] => {
       const frame = PipelineSessionFrameSchema.parse(JSON.parse(text));
       if (frame.t !== 'data') throw new Error('Expected a data frame.');
-      // Flip one ciphertext byte: editing a base64 character could land on
-      // bits the decoder ignores.
       const bytes = Buffer.from(frame.ct, 'base64url');
       bytes[0] = (bytes[0] ?? 0) ^ 0x01;
       return [JSON.stringify({ ...frame, ct: bytes.toString('base64url') })];
@@ -208,7 +193,6 @@ describe('the runner session (CAN-6170, ADR 31)', () => {
     );
     flush();
     expect(runner.received.at(-1)).toHaveLength(largest.length);
-    // One byte more is never sealed: it ends the session instead.
     expect(core.session.send(`${largest}x`)).toBe(false);
     expect(core.failures).toEqual(['too_large']);
   });

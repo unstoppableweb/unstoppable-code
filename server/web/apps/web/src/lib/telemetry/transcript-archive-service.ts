@@ -43,27 +43,10 @@ function resolveArchiveTransactionOptions(env: TelemetryEnv): {
   };
 }
 
-/**
- * A short, non-reversible tag for correlating an archive object across logs.
- * The object key embeds the owner scope, worktree and chat identifiers, so it
- * is hashed rather than logged: these worker logs ship to Datadog.
- */
 function objectKeyTag(objectKey: string): string {
   return createHash('sha256').update(objectKey).digest('hex').slice(0, 12);
 }
 
-/**
- * Days a session stays hot in Postgres before its bodies become archivable.
- *
- * The 30-day default is the measured value: the memory pipeline's observed max
- * lag is 22.75 days and the amend tail terminates at 30. The override exists so
- * the window can be *widened* per environment during rollout without a deploy;
- * narrowing it below the memory lag risks archiving sessions the memory worker
- * still needs, and is only safe alongside the pending/running ingest-job gate
- * in `claimArchiveCandidates`. A non-positive or non-integer value is ignored
- * rather than clamped, so a typo fails safe to the default instead of
- * silently archiving recent sessions.
- */
 export function resolveTranscriptHotDays(env: TelemetryEnv): number {
   return positiveIntegerOr(
     env.TRANSCRIPT_ARCHIVE_HOT_DAYS,
@@ -101,8 +84,6 @@ type ArchiveSessionOutcome =
       stage: 'upload' | 'pointer';
       enqueued: boolean;
       pointerMs: number;
-      // The caught value is carried raw so the log site can reduce it to
-      // message-free metadata; storage error messages can echo object paths.
       error: unknown;
     };
 
@@ -111,7 +92,6 @@ export interface TranscriptDrainResult {
   hasMore: boolean;
 }
 
-/** Per-session failures are reported here instead of rejecting the batch. */
 export interface ArchiveColdTranscriptBodiesResult extends TranscriptDrainResult {
   sessions: number;
   failedSessions: number;
@@ -119,7 +99,6 @@ export interface ArchiveColdTranscriptBodiesResult extends TranscriptDrainResult
   claimMs: number;
   pointerMs: number;
   slowestPointerMs: number;
-  /** One representative turn id per failed/skipped session, for run-local exclusion. */
   failedSessionAnchorIds: number[];
 }
 
@@ -193,11 +172,6 @@ async function claimArchiveCandidates(input: {
                   ) = COALESCE(t.client_chat_id, t.external_id::text)
           )`;
   return prisma.$transaction(async (tx) => {
-    // set_config(..., is_local => true) is SET LOCAL expressed as a
-    // parameterisable function. These settings therefore apply only to the
-    // claim transaction and cannot leak through the pooled connection.
-    // statement_timeout is the real query-work bound; the interactive
-    // transaction timeout below only rejects an over-budget commit.
     await tx.$queryRaw`SELECT set_config('statement_timeout', ${String(statementTimeoutMs)}, true)`;
     if (workMem) {
       await tx.$queryRaw`SELECT set_config('work_mem', ${workMem}, true)`;
@@ -300,9 +274,6 @@ function groupSessions(rows: readonly ArchiveCandidateRow[]): {
       });
     } catch (error) {
       skippedSessionAnchorIds.push(first.id);
-      // anchorId (a turn id) is enough to correlate with the run's
-      // failedSessionAnchorIds; worktree/chat identifiers and the raw error
-      // message stay out of these Datadog-shipped logs.
       logger.warn('Skipping transcript archive session', {
         anchorId: first.id,
         ...safeErrorMeta(error),
@@ -456,8 +427,6 @@ export async function archiveColdTranscriptBodies(
   );
   const failed = outcomes.filter((outcome) => !outcome.ok);
   for (const outcome of failed) {
-    // Log only non-identifying fields: the object key (owner/worktree/chat) is
-    // hashed and the raw error is reduced to message-free metadata.
     logger.warn('Transcript archive session failed', {
       anchorId: outcome.anchorId,
       objectKeyHash: objectKeyTag(outcome.objectKey),
@@ -487,9 +456,6 @@ export async function archiveColdTranscriptBodies(
       ...skippedSessionAnchorIds,
       ...failed.map((outcome) => outcome.anchorId),
     ],
-    // The byte budget can bind before the session-count limit. Any non-empty
-    // successful batch therefore earns one follow-up claim to prove the queue
-    // empty. An all-failed batch stops this run so it cannot livelock.
     hasMore: sessions.length > 0 && successful.length > 0,
   };
 }

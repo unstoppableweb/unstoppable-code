@@ -35,16 +35,9 @@ export interface GenericTemplateView {
   ctaHref?: string;
   code?: string;
   nameless?: boolean;
-  /** Omitted to use the layout's default billing footer. */
   footer?: string;
-  /**
-   * Links appended after `footer`, each followed by a period. Hrefs must
-   * already be validated http(s) URLs.
-   */
   footerLinks?: GenericTemplateFooterLink[];
-  /** Heading accent; defaults to the layout's neutral heading. */
   accent?: EmailAccent;
-  /** Numbered steps after the call to action, with an optional closing note. */
   steps?: GenericTemplateSteps;
 }
 
@@ -174,43 +167,31 @@ const autoTopUpDisabledSchema = z.strictObject({
   billingUrl: billingUrlSchema,
 });
 
-/**
- * Live collaboration (CAN-10166, CAN-10741): someone invited the recipient's
- * email address to collaborate live on a worktree or Cowork entry on their
- * computer. `existingAccount` picks the email: an account gets a Join button
- * that opens the entry in the app; anything else (no account, or a lookup
- * that failed) gets the onboarding email with the download and the steps.
- * `shareId` is optional so a message published before it existed still
- * renders, as the onboarding email.
- */
 const liveShareInviteSchema = z.strictObject({
   title: z.string().trim().min(1).max(256),
   ownerName: z.string().trim().min(1).max(256),
-  /** Shown beside the owner's chosen name, so the sender is identifiable. */
   ownerEmail: z.string().trim().min(3).max(256),
   organizationName: z.string().trim().min(1).max(256).nullable(),
-  /** The share's id, for the Join link (`/share/live/<shareId>`). */
   shareId: z.uuid().optional(),
   existingAccount: z.boolean(),
 });
 
-/**
- * The viewer's sidebar section, as the app names it
- * (`LIVE_COLLABORATION_SECTION_LABEL` in `@canopy/ui-app`; the live share
- * golden keeps the two the same).
- */
 const LIVE_COLLABORATION_SECTION_LABEL = 'Collaborating with you';
 
-/**
- * Someone shared an artifact with the recipient's team or organization. Four
- * fields only: the worker owns the settings path, as it owns `/login`.
- */
 const sharedArtifactSharedSchema = z.strictObject({
   sharerName: z.string().trim().min(1).max(256),
   artifactTitle: z.string().trim().min(1).max(256),
   audienceName: z.string().trim().min(1).max(256),
-  /** `/share/artifacts/<external id>`, lowercase hex as the web produces it. */
   sharePath: z.string().regex(/^\/share\/artifacts\/[0-9a-f-]{36}$/),
+});
+
+const sharedArtifactInviteSchema = z.strictObject({
+  inviterName: z.string().trim().min(1).max(256),
+  inviterEmail: z.string().trim().min(3).max(256),
+  artifactTitle: z.string().trim().min(1).max(256),
+  organizationName: z.string().trim().min(1).max(256).nullable(),
+  sharePath: z.string().regex(/^\/share\/artifacts\/[0-9a-f-]{36}$/),
+  existingAccount: z.boolean(),
 });
 
 const externalAgentNoticeSchema = z.strictObject({
@@ -228,12 +209,6 @@ const externalAgentOrganizationIncludedSchema = z.strictObject({
   pageUrl: z.url({ protocol: /^https?$/ }).max(MAX_EMAIL_URL_LENGTH),
 });
 
-/**
- * Something an organization's owners and admins should know about its shared
- * connections: a scheduled run tried a write its automation wasn't allowed
- * (CAN-6252); a person who set up scheduled runs is no longer on a project,
- * or a connection needs a new sign-in (CAN-6253).
- */
 const sharedConnectionNoticeName = z.string().trim().min(1).max(256);
 const sharedConnectionNoticePageUrl = z
   .url({ protocol: /^https?$/ })
@@ -263,7 +238,6 @@ const sharedConnectionAdminNoticeSchema = z.discriminatedUnion('kind', [
   }),
 ]);
 
-/** A cloud workflow run that waits on its person or failed (CAN-6355). */
 const cloudRunAttentionSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('needs_input'),
@@ -283,11 +257,6 @@ const cloudRunAttentionSchema = z.discriminatedUnion('kind', [
   }),
 ]);
 
-/**
- * Kinds of shared item whose installers are emailed on update. Same string
- * values as `SHARED_ITEM_KINDS` in `@canopy/protocol`; the worker is
- * framework-free and keeps its own copy, pinned by a test.
- */
 export const SHARED_ITEM_UPDATE_KINDS = [
   'skill',
   'pipeline',
@@ -299,7 +268,6 @@ export const SHARED_ITEM_UPDATE_KINDS = [
 
 type SharedItemUpdateKind = (typeof SHARED_ITEM_UPDATE_KINDS)[number];
 
-/** User-facing type labels, following `docs/ux-writing.md`. */
 export const SHARED_ITEM_KIND_LABELS: ReadonlyMap<
   SharedItemUpdateKind,
   string
@@ -314,11 +282,6 @@ export const SHARED_ITEM_KIND_LABELS: ReadonlyMap<
 
 const MAX_SHARED_ITEM_URL_LENGTH = 2048;
 
-/**
- * A same-origin app path: one leading slash, never `//` or `/\` (which the
- * URL parser resolves to another host), and no whitespace or control
- * characters (which the parser strips before resolving).
- */
 // eslint-disable-next-line no-control-regex
 const APP_PATH_PATTERN = /^\/(?![/\\])[^\s\u0000-\u001f\u007f]*$/;
 
@@ -343,13 +306,6 @@ const sharedItemUpdateSchema = z.strictObject({
 
 type SharedItemUpdateData = z.infer<typeof sharedItemUpdateSchema>;
 
-/**
- * Display-case a raw Stripe card brand. `card.brand` arrives lowercase
- * (`visa`, `mastercard`), and every other Canopy surface renders it through
- * `formatCardBrand` in `@canopy/ui-shared`. The worker cannot import that
- * browser/React package, so the same one-line rule is mirrored here rather
- * than pushing presentation into the publisher's opaque blob.
- */
 function formatCardBrand(brand: string): string {
   return brand.length === 0
     ? brand
@@ -558,8 +514,6 @@ const topUpFailedDefinition: GenericTemplateDefinition<
       { label: 'Account', value: owner.accountLabel },
       { label: 'Amount', value: amount },
     ];
-    // Raw provider reasons never render; only the safe mapped phrase does, and
-    // a null reason is omitted rather than asserting a cause.
     if (data.reason !== null) {
       detailRows.push({
         label: 'Reason',
@@ -643,11 +597,6 @@ const autoTopUpDisabledDefinition: GenericTemplateDefinition<
   },
 };
 
-/**
- * Someone invited this email address to collaborate live on their work. The
- * owner chooses their name and the entry's title, so the subject and
- * heading always carry the owner's account email beside the name.
- */
 const liveShareInviteDefinition: GenericTemplateDefinition<
   z.infer<typeof liveShareInviteSchema>
 > = {
@@ -713,7 +662,6 @@ const liveShareInviteDefinition: GenericTemplateDefinition<
   },
 };
 
-/** An artifact was shared with a team or organization the recipient is in. */
 const sharedArtifactSharedDefinition: GenericTemplateDefinition<
   z.infer<typeof sharedArtifactSharedSchema>
 > = {
@@ -737,6 +685,65 @@ const sharedArtifactSharedDefinition: GenericTemplateDefinition<
           href: safeAppPathUrl(context.publicBaseUrl, '/account/notifications'),
         },
       ],
+    };
+  },
+};
+
+const sharedArtifactInviteDefinition: GenericTemplateDefinition<
+  z.infer<typeof sharedArtifactInviteSchema>
+> = {
+  schema: sharedArtifactInviteSchema,
+  buildView(data, context) {
+    const brand = ellipsize(collapseHeaderText(context.brandDisplayName), 60);
+    const title = ellipsize(collapseHeaderText(data.artifactTitle), 80);
+    const inviter = ellipsize(collapseHeaderText(data.inviterName), 80);
+    const inviterEmail = ellipsize(collapseHeaderText(data.inviterEmail), 120);
+    const heading = `${inviter} (${inviterEmail}) shared ${title} with you`;
+    const detailRows: DetailRow[] =
+      data.organizationName === null
+        ? []
+        : [
+            {
+              label: 'Organization',
+              value: ellipsize(collapseHeaderText(data.organizationName), 80),
+            },
+          ];
+    const ctaHref = safeAppPathUrl(context.publicBaseUrl, data.sharePath);
+    const footer = `You're getting this because ${inviter} shared an artifact with this email address.`;
+    if (data.existingAccount) {
+      const explanation = `Open it with your ${brand} account.`;
+      return {
+        subject: heading,
+        preview: explanation,
+        heading,
+        paragraphs: [explanation],
+        detailRows,
+        ctaLabel: 'Open artifact',
+        ctaHref,
+        footer,
+      };
+    }
+    const explanation = `Sign up for ${brand} with this email address to open it.`;
+    return {
+      subject: heading,
+      preview: explanation,
+      heading,
+      paragraphs: [
+        explanation,
+        `Only the people it's shared with can open it, so ${brand} asks you to log in first.`,
+      ],
+      detailRows,
+      ctaLabel: 'Sign up and open',
+      ctaHref,
+      steps: {
+        lead: 'Then:',
+        items: [
+          'Sign up with this email address.',
+          `Open “${title}” from this email again.`,
+        ],
+        note: 'The invitation waits for you after you sign up.',
+      },
+      footer,
     };
   },
 };
@@ -1024,7 +1031,6 @@ interface SharedItemUpdateParts {
   footerLinks: GenericTemplateFooterLink[];
 }
 
-/** Sanitized strings and links shared by both item-update emails. */
 function sharedItemUpdateParts(
   data: SharedItemUpdateData,
   context: GenericTemplateContext,
@@ -1049,10 +1055,6 @@ function sharedItemUpdateParts(
   };
 }
 
-/**
- * Action required: the installer's automation keeps running its current
- * version until they review and switch. Copy never claims their copy changed.
- */
 const sharedAutomationUpdateAvailableDefinition: GenericTemplateDefinition<SharedItemUpdateData> =
   {
     schema: sharedItemUpdateSchema,
@@ -1076,7 +1078,6 @@ const sharedAutomationUpdateAvailableDefinition: GenericTemplateDefinition<Share
     },
   };
 
-/** FYI: every other installable kind links to the item's latest version. */
 const sharedItemUpdatedDefinition: GenericTemplateDefinition<SharedItemUpdateData> =
   {
     schema: sharedItemUpdateSchema,
@@ -1103,9 +1104,7 @@ const sharedItemUpdatedDefinition: GenericTemplateDefinition<SharedItemUpdateDat
 const organizationTranscriptExportSchema = z.strictObject({
   organizationName: z.string().trim().min(1).max(256),
   sessionCount: z.number().int().min(0),
-  /** Display date the export stays available until, for the ready email. */
   availableUntil: z.string().trim().min(1).max(64).nullable(),
-  /** The organization Transcripts page, never the file. */
   transcriptsPath: z
     .string()
     .regex(/^\/organization\/[0-9a-f-]{36}\/transcripts\/exports$/),
@@ -1119,7 +1118,6 @@ function sessionsLabel(count: number): string {
   return `${count.toLocaleString('en-US')} ${count === 1 ? 'session' : 'sessions'}`;
 }
 
-/** An owner's organization transcript export finished. Links to the page, never the file. */
 const organizationTranscriptExportReadyDefinition: GenericTemplateDefinition<OrganizationTranscriptExportData> =
   {
     schema: organizationTranscriptExportSchema,
@@ -1143,7 +1141,6 @@ const organizationTranscriptExportReadyDefinition: GenericTemplateDefinition<Org
     },
   };
 
-/** An owner's organization transcript export didn't finish after its retries. */
 const organizationTranscriptExportFailedDefinition: GenericTemplateDefinition<OrganizationTranscriptExportData> =
   {
     schema: organizationTranscriptExportSchema,
@@ -1163,10 +1160,6 @@ const organizationTranscriptExportFailedDefinition: GenericTemplateDefinition<Or
     },
   };
 
-/**
- * A definition with its data type erased: parsing and view building are closed
- * over, so the registry can hold keys with unrelated `templateData` shapes.
- */
 interface ResolvedGenericTemplate {
   resolve(
     payload: GenericTemplatePayload,
@@ -1183,15 +1176,6 @@ function defineGenericTemplate<T>(
   };
 }
 
-/**
- * Worker-owned allowlist for open generic-template keys. Adding an email
- * template is a worker-only change: add an entry here plus its definition. No
- * Avro regeneration and no infrastructure change is involved.
- *
- * A `Map` rather than an object literal so a `templateKey` that happens to name
- * an `Object.prototype` member (`constructor`, `toString`) misses cleanly
- * instead of resolving to an inherited value.
- */
 export const GENERIC_TEMPLATE_DEFINITIONS: ReadonlyMap<
   string,
   ResolvedGenericTemplate
@@ -1220,9 +1204,6 @@ export const GENERIC_TEMPLATE_DEFINITIONS: ReadonlyMap<
     'credits-expiring-soon',
     defineGenericTemplate(creditsExpiringSoonDefinition),
   ],
-  // The AI credit top-up keys reuse their closed launch-branch names on purpose:
-  // generic keys live in their own namespace, and legacy closed-branch events
-  // still render through the unchanged `templates/*top-up*.tsx`.
   ['top-up-receipt', defineGenericTemplate(topUpReceiptDefinition)],
   ['auto-top-up-receipt', defineGenericTemplate(autoTopUpReceiptDefinition)],
   ['top-up-failed', defineGenericTemplate(topUpFailedDefinition)],
@@ -1232,6 +1213,10 @@ export const GENERIC_TEMPLATE_DEFINITIONS: ReadonlyMap<
     defineGenericTemplate(sharedArtifactSharedDefinition),
   ],
   ['live-share-invite', defineGenericTemplate(liveShareInviteDefinition)],
+  [
+    'shared-artifact-invite',
+    defineGenericTemplate(sharedArtifactInviteDefinition),
+  ],
   [
     'external-agent-connected',
     defineGenericTemplate(externalAgentConnectedDefinition),

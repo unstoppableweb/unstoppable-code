@@ -1,10 +1,3 @@
-/**
- * Core's warning on a held message the user ran now (agentic-core REG-3081
- * W12): it ran with the settings the background work started with. A v2
- * transcript is the conversation's projection, so live side-channel notices
- * do not survive it; the warning is kept here and projected beside the reply
- * it concerns, live and after a reload.
- */
 import { z } from 'zod';
 import {
   BACKGROUND_WORK_SETTINGS_KEPT,
@@ -12,7 +5,6 @@ import {
 } from './background-work-wire';
 
 export interface KeptSettingsWarning {
-  /** The execution the warning concerns; its reply carries the same key. */
   readonly sourceKey: string;
   readonly text: string;
 }
@@ -23,7 +15,6 @@ const warningSchema = z.object({
   warningMessage: z.string().min(1).optional().catch(undefined),
 });
 
-/** The kept-settings warning in a `harness.warning` payload, if it is one. */
 export function keptSettingsWarningOf(
   payload: unknown,
 ): KeptSettingsWarning | undefined {
@@ -35,7 +26,6 @@ export function keptSettingsWarningOf(
   };
 }
 
-/** Snapshot field: the warnings of the returned history, read leniently. */
 export const keptSettingsWarningsSchema = z
   .array(z.unknown())
   .transform((entries) =>

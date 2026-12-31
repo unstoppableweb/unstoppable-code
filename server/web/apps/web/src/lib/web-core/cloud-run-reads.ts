@@ -1,35 +1,3 @@
-// ---------------------------------------------------------------------------
-// Cloud run reads, live events and cancel through the web core (CAN-6214,
-// plan CP-21).
-//
-// A cloud run is a `core.pipeline.run` operation (CAN-6169) whose execution
-// id is its operation id. The web core serves it to its clients as desktop
-// serves a local run:
-//
-// - `worker.pipeline.execution.get` and `.list`, with the detail projection
-//   (CAN-6117): the run's operation merged with its runner's newest report
-//   (`cloud-run-projection.ts`). A runner this pod holds answers `get` live;
-//   otherwise the recorded reports do.
-// - `worker.pipeline.execution.events`: the run's recorded event log
-//   (CAN-6162), live over the web core connection push (CAN-4155). A stream
-//   opens with a snapshot of the run, sends each recorded item once, wakes
-//   on every recorded change (`cloud-run-watch.ts`) and ends after the run
-//   ends. Output text comes back from the step log chunks it was stored in.
-// - `worker.pipeline.execution.cancel` and `core.operation.get` / `.cancel`:
-//   a run on a runner this pod holds is cancelled there; a run nothing was
-//   dispatched for is cancelled at once, atomically against a dispatch, and
-//   frees its admission slot; any other keeps the request on its operation
-//   for the supervisor (CP-19), and reports `requested`.
-// - `core.pipeline.execution.stepLog.read` and `.artifact.read`: a step's
-//   full log by line index, and a stored report's bytes by offset, from the
-//   run storage (CAN-6170).
-//
-// Every call reads the run for the signed-in caller: their own Personal
-// run, or a run of an organization they belong to now, as the replay fence
-// decides it (`decideRunControl`). Any other run is not found. Everything
-// is behind the cloud pipelines flag.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { z } from 'zod';
 import {
@@ -98,7 +66,6 @@ import {
   type WebCoreRunListPosition,
 } from './run-records';
 
-/** The records and storage cloud run reads use; the run records by default. */
 export interface CloudRunReadStore {
   getRun(operationId: string): Promise<WebCoreOperationView | null>;
   listRuns(query: {
@@ -108,15 +75,12 @@ export interface CloudRunReadStore {
     readonly after?: WebCoreRunListPosition;
     readonly limit: number;
   }): Promise<WebCoreOperationView[]>;
-  /** The newest `execution`, `refresh` or `detail` event; null when none. */
   latestReport(
     operationId: string,
   ): Promise<WebCoreExecutionEventRecord | null>;
-  /** The newest `refresh` or `detail` event that carries a detail. */
   latestDetail(
     operationId: string,
   ): Promise<WebCoreExecutionEventRecord | null>;
-  /** The run's newest event, for where a new stream starts. */
   lastEvent(operationId: string): Promise<WebCoreExecutionEventRecord | null>;
   events(
     operationId: string,
@@ -130,10 +94,6 @@ export interface CloudRunReadStore {
     readonly fromIndex: number;
     readonly limit: number;
   }): Promise<WebCoreExecutionEventRecord[]>;
-  /**
-   * The run's `job` children, oldest first, each with whether its log holds
-   * the step under `jobId`: read-only job variants' own runs (CAN-7046).
-   */
   jobChildren(query: {
     readonly parentOperationId: string;
     readonly jobId: string;
@@ -141,13 +101,11 @@ export interface CloudRunReadStore {
   }): Promise<
     { readonly view: WebCoreOperationView; readonly holdsStep: boolean }[]
   >;
-  /** The job ids the run's log holds the step under, at most `limit`. */
   stepLogJobIds(query: {
     readonly operationId: string;
     readonly stepId: string;
     readonly limit: number;
   }): Promise<string[]>;
-  /** The run's stored reports, newest of each kind, job and step. */
   reports(operationId: string): Promise<WorkerPipelineArtifact[]>;
   artifact(
     operationId: string,
@@ -161,7 +119,6 @@ export interface CloudRunReadStore {
   }): Promise<WebCoreExecutionArtifactRecord | null>;
   readObject(objectKey: string): Promise<Uint8Array>;
   update(input: WebCoreOperationUpdate): Promise<WebCoreOperationView>;
-  /** Ends a run nothing was dispatched for, atomically against a dispatch. */
   cancelUndispatched(input: {
     readonly operationId: string;
     readonly cancellation: OperationCancellation;
@@ -177,24 +134,12 @@ export interface CloudRunReadDeps {
   readonly store: CloudRunReadStore;
   readonly runners: CloudRunRunners;
   readonly enabled: (session: WebCoreSession) => Promise<boolean>;
-  /** Frees an ended run's admission slot and admits the next waiting runs. */
   readonly release: (operationId: string) => Promise<unknown>;
   readonly watch: (operationId: string) => CloudRunWatcher;
-  /**
-   * Whether the user belongs to the organization now. A stream outlives the
-   * request that opened it, so its session's memberships go stale; a stream
-   * of an organization's run asks this before it sends anything.
-   */
   readonly member: (userId: number, organizationId: string) => Promise<boolean>;
-  /** Wakes this pod's streams of a run after a change it made. */
   readonly wake: (operationId: string) => void;
-  /**
-   * Wakes the run's supervision (CAN-6619) once a cancel is recorded, so a
-   * run with no runner here is torn down without waiting for its timer.
-   */
   readonly wakeSupervisor?: (operationId: string) => Promise<void>;
   readonly now: () => Date;
-  /** How long a call to a runner may take before the records answer. */
   readonly runnerTimeoutMs: number;
 }
 
@@ -207,7 +152,6 @@ function executionNotFound(): WebCoreError {
   });
 }
 
-/** The account facts the owner policy reads, from a web core session. */
 function accountOf(session: WebCoreSession): CloudRunAccount {
   return {
     principalId: session.principalId,
@@ -218,22 +162,14 @@ function accountOf(session: WebCoreSession): CloudRunAccount {
   };
 }
 
-/** The cursor epoch of a run's events stream: its log, not a runner's journal. */
 export function cloudRunEventsEpoch(operationId: string): string {
   return `web-core-run:${operationId}`;
 }
 
-/**
- * Cursor positions per recorded event. An event at log sequence `s` is sent
- * at `s * SLOTS`; snapshots and changes the web core made itself, which have
- * no event, take the free positions above the last one sent.
- */
 export const CLOUD_RUN_EVENTS_SLOTS = 1024;
 const MAX_IN_FLIGHT = 256;
-/** How long a stream trusts an organization membership it checked. */
 const MEMBERSHIP_RECHECK_MS = 1_000;
 const EVENTS_PAGE = 200;
-/** Step log chunks a stream or read keeps parsed. */
 const CHUNKS_KEPT = 16;
 
 function snapshotRequired(message: string): WebCoreError {
@@ -243,7 +179,6 @@ function snapshotRequired(message: string): WebCoreError {
   });
 }
 
-/** Races a runner call against the timeout; null when it lost or failed. */
 async function fromRunner<T>(
   timeoutMs: number,
   call: (signal: AbortSignal) => Promise<T>,
@@ -276,19 +211,8 @@ const LogLineSchema = z.object({
 });
 type LogLine = z.output<typeof LogLineSchema>;
 
-/**
- * How far apart `job` children's step log index bases are (CAN-7046): past
- * any index a child's own log can hold (a 32-bit column).
- */
 const JOB_CHILD_INDEX_STRIDE = 2 ** 31;
 
-/**
- * Where a `job` child's step log indexes start (CAN-7046): the whole seconds
- * from its run's start to when it was recorded, times the stride. Its record
- * never changes, so the base never moves, and a variant sent again after a
- * withdrawal is recorded later, so its newer attempt's indexes follow the
- * older one's. A run's eight-hour cap keeps every base a safe integer.
- */
 function jobChildIndexBase(
   run: WebCoreOperationView,
   child: WebCoreOperationView,
@@ -300,11 +224,6 @@ function jobChildIndexBase(
   return Math.max(0, seconds) * JOB_CHILD_INDEX_STRIDE;
 }
 
-/**
- * The run whose log holds a step (CAN-7046): its entries under `jobId`, at
- * `offset` past their own indexes, and whether every run that may still
- * write the step has ended.
- */
 interface StepLogSource {
   readonly run: WebCoreOperationView;
   readonly jobId: string;
@@ -312,7 +231,6 @@ interface StepLogSource {
   readonly settled: boolean;
 }
 
-/** A read-only job variant's own run (CAN-6892): its start names its job. */
 const JobChildStartSchema = z.object({
   child: z.object({ kind: z.literal('job') }),
   isolatedJob: z.object({ logicalJobId: z.string() }),
@@ -345,15 +263,10 @@ export interface CloudRunReads {
     session: WebCoreSession,
     params: CorePipelineArtifactReadParams,
   ): Promise<CorePipelineArtifactReadResult>;
-  /**
-   * The run, once the caller may read it; null otherwise. Refused while the
-   * flag is off.
-   */
   run(
     session: WebCoreSession,
     operationId: string,
   ): Promise<WebCoreOperationView | null>;
-  /** The run's operation record, or null when the caller can't read it. */
   operation(
     session: WebCoreSession,
     operationId: string,
@@ -370,10 +283,6 @@ export interface CloudRunReads {
     readonly run: WebCoreOperationView;
     readonly outcome: 'cancelled' | 'requested' | 'already-terminal';
   } | null>;
-  /**
-   * Cancels any cloud run for an administrator (CAN-6377), as `cancel` does
-   * for its owner; null when no such run exists.
-   */
   adminCancel(request: {
     readonly operationId: string;
     readonly idempotencyKey: string;
@@ -383,19 +292,10 @@ export interface CloudRunReads {
     readonly run: WebCoreOperationView;
     readonly outcome: 'cancelled' | 'requested' | 'already-terminal';
   } | null>;
-  /**
-   * Cancels a delegated child run (CAN-6868 part 3) of `parentExecutionId`,
-   * as `cancel` does for its owner, recording its parent as who asked: one
-   * whose parent ended without withdrawing it, or whose step ended. Null
-   * when no such child of that parent (and host run) exists, so no other
-   * run is ever cancelled this way.
-   */
   cancelDelegated(request: {
     readonly operationId: string;
     readonly parentExecutionId: string;
-    /** When given, the run whose host must have raised the child. */
     readonly hostExecutionId?: string;
-    /** Why: its parent ended (the default), or the step that started it. */
     readonly why?: 'parent-ended' | 'step-ended';
   }): Promise<{
     readonly run: WebCoreOperationView;
@@ -421,7 +321,6 @@ export interface CloudRunReads {
   }): AsyncGenerator<WebCoreStreamFrame>;
 }
 
-/** The execution statuses a list filter names, as run operation statuses. */
 const OPERATION_STATUS_OF: Readonly<
   Record<WorkerPipelineExecutionStatus, OperationStatus>
 > = {
@@ -469,7 +368,6 @@ function decodeListCursor(cursor: string): WebCoreRunListPosition | null {
   }
 }
 
-/** A bounded cache of parsed step log chunks, by artifact id. */
 function chunkCache(
   store: CloudRunReadStore,
 ): (operationId: string, artifactId: string) => Promise<LogLine[] | null> {
@@ -500,7 +398,6 @@ function chunkCache(
   };
 }
 
-/** The stored line an output event names; null when it names none. */
 async function lineOf(
   event: WebCoreExecutionEventRecord,
   operationId: string,
@@ -515,7 +412,6 @@ async function lineOf(
 export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
   const { store } = deps;
 
-  /** The run, once the caller may read it; null otherwise. */
   async function readable(
     session: WebCoreSession,
     operationId: string,
@@ -528,19 +424,6 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
       : null;
   }
 
-  /**
-   * Where a step's log is kept (CAN-7046). A read-only job's variant that
-   * ran as a `job` child of the run (CAN-6892) keeps its steps' output in
-   * that child's log, under the variant's job id. A run whose own log holds
-   * nothing for the step reads the newest job child whose log holds it: a
-   * variant sent again after a withdrawal runs in a newer child, and its
-   * newest attempt is the one shown, while an older attempt's log stays on
-   * its own run. Each child's indexes start at a base of its own, from when
-   * it was recorded, so a reader paging an older attempt's log goes on into
-   * a newer one from its first line, and no index ever moves. A job child names the variant's job by its parent's
-   * logical id, so it reads its log under the variant's own job id, the one
-   * job its log holds the step under.
-   */
   async function stepLogSource(
     session: WebCoreSession,
     run: WebCoreOperationView,
@@ -561,7 +444,6 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
       jobId,
       stepId,
     });
-    // A job child that hasn't ended may still write the step.
     const settled = children.every(({ view }) =>
       isTerminalOperationStatus(view.record.status),
     );
@@ -600,7 +482,6 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
     return found;
   }
 
-  /** The run from its records: its operation and its runner's reports. */
   async function recorded(
     found: WebCoreOperationView,
     detail: boolean,
@@ -650,7 +531,6 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
     };
   }
 
-  /** The owners whose runs the caller may list, narrowed by `filter`. */
   function visibleOwners(
     session: WebCoreSession,
     filter: string | undefined,
@@ -660,9 +540,10 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
     );
     const all: OperationOwner[] = [
       { kind: 'principal', id: session.principalId },
-      ...organizations.map(
-        (id): OperationOwner => ({ kind: 'organization', id }),
-      ),
+      ...organizations.map((id): OperationOwner => ({
+        kind: 'organization',
+        id,
+      })),
     ];
     if (filter === undefined) return all;
     if (filter === 'personal') return all.slice(0, 1);
@@ -672,7 +553,6 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
       : [];
   }
 
-  /** Writes a change at the revision read, reading again on a conflict. */
   async function change(
     operationId: string,
     next: (
@@ -707,11 +587,6 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
     });
   }
 
-  /**
-   * Ends a live run as its runner reported it, keeping its cancellation, and
-   * frees its slot. A failed run keeps the runner's error, as desktop's run
-   * operation records a failure.
-   */
   async function end(
     operationId: string,
     reported: WorkerPipelineExecution,
@@ -753,12 +628,6 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
     });
   }
 
-  /**
-   * Records the cancellation on the run before anyone is asked to stop it:
-   * at the caller's revision when it named one (a change since is a
-   * conflict), else at the revision it reads. A request already recorded
-   * stands.
-   */
   async function recordCancellation(
     operationId: string,
     cancellation: OperationCancellation,
@@ -807,7 +676,6 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
     readonly run: WebCoreOperationView;
     readonly outcome: 'cancelled' | 'requested' | 'already-terminal';
   } | null> {
-    // With the flag off there is no cloud run to find, as for a read.
     if (!(await deps.enabled(session))) return null;
     const found = await readable(session, request.operationId);
     if (found === null) return null;
@@ -818,11 +686,6 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
     });
   }
 
-  /**
-   * An administrator's cancel (CAN-6377): the same cancel as the owner's,
-   * for any cloud run, whatever its owner and the rollout flag, with the
-   * administrator recorded as who asked.
-   */
   async function adminCancel(request: {
     readonly operationId: string;
     readonly idempotencyKey: string;
@@ -890,8 +753,6 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
     )
       throw revisionConflict(found.record.revision);
     const id = found.record.operationId;
-    // A child run in its parent's host has no runner of its own to stop:
-    // it ends with the run that started it (CAN-6868).
     if (cloudRunChildStartOf(found)?.child.placement === 'parent_host')
       throw refuse(
         'failed_precondition',
@@ -899,7 +760,6 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
         { retry: { kind: 'never' } },
       );
     if (isTerminalOperationStatus(found.record.status)) {
-      // A cancel that ended the run but lost its release frees the slot now.
       await deps.release(id);
       return { run: found, outcome: 'already-terminal' };
     }
@@ -910,8 +770,6 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
     };
     const runner = deps.runners.runnerOf(id);
     if (runner === null) {
-      // No runner here: a run nothing was dispatched for ends now, under a
-      // lock a dispatch takes too, so the two never both win.
       const undispatched = await store.cancelUndispatched({
         operationId: id,
         cancellation,
@@ -935,8 +793,6 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
         };
       }
     }
-    // The request is on the run before anyone is asked to stop it, so
-    // whoever holds the run (this pod's runner, or CP-19) finds it.
     const requested = await recordCancellation(
       id,
       cancellation,
@@ -976,7 +832,6 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
     };
   }
 
-  /** One recorded event as a stream item; null for one it doesn't send. */
   async function itemOf(
     found: WebCoreOperationView,
     event: WebCoreExecutionEventRecord,
@@ -996,7 +851,6 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
               : (z
                   .object({ item: z.object({ event: z.string() }) })
                   .safeParse(event.payload).data?.item.event ?? 'updated'),
-          // History as the runner reported it, under the run's identity.
           execution: cloudRunExecution(found, reported.execution, {
             history: true,
           }),
@@ -1044,7 +898,6 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
         return item.success ? item.data : null;
       }
       case 'redaction.rejected': {
-        // Output that carried a secret value was never stored.
         const rejected = RejectedSchema.safeParse(event.payload);
         return rejected.data?.kind === 'output'
           ? { kind: 'gap', droppedOutputItems: 1 }
@@ -1088,8 +941,6 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
         throw refuse('invalid_argument', 'The list cursor is not valid.', {
           code: 'worker.pipeline.invalidCursor',
         });
-      // A run in a project or worktree (CAN-6672) is listed for its place;
-      // like the statuses, these are kept from each page as projected.
       const inPlace = (execution: {
         readonly runScope: string;
         readonly workspaceId: string | null;
@@ -1105,9 +956,6 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
       const limit = params.limit ?? WORKER_PIPELINE_LIST_LIMIT_DEFAULT;
       const wanted =
         params.statuses === undefined ? null : new Set(params.statuses);
-      // A live run's status is its runner's, which may already be any
-      // status: query every live operation with the matching ended ones,
-      // then keep the runs whose projected status matches.
       const statuses =
         params.statuses === undefined
           ? undefined
@@ -1160,7 +1008,6 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
         params.stepId,
       );
       const operationId = source.run.record.operationId;
-      // One past the most a read returns, so it can tell more remain.
       const events = (
         await store.stepLog({
           operationId,
@@ -1209,7 +1056,6 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
         complete:
           !stopped &&
           events.length <= limit &&
-          // A run that hasn't ended may still send a variant to a new child.
           isTerminalOperationStatus(run.record.status) &&
           isTerminalOperationStatus(source.run.record.status) &&
           source.settled,
@@ -1314,10 +1160,6 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
       const operationId = params.data.executionId;
       const epoch = cloudRunEventsEpoch(operationId.toLowerCase());
       const chunk = chunkCache(store);
-      /**
-       * Rechecks an organization run's membership against the records, at
-       * most once a second: removal from the organization ends the stream.
-       */
       let checkedAt = Number.NEGATIVE_INFINITY;
       const stillMember = async (owner: OperationOwner): Promise<boolean> => {
         if (owner.kind !== 'organization') return true;
@@ -1341,15 +1183,10 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
         daemonEpoch: epoch,
         sequence,
       });
-      /**
-       * The next free position for an item no event recorded: above the
-       * last one sent, below the next event's. Null once the band is full.
-       */
       const own = (): CanopyStreamCursor | null => {
         const next = last + 1;
         return next % CLOUD_RUN_EVENTS_SLOTS === 0 ? null : at(next);
       };
-      // Registered before the first read, so no change in between is missed.
       const watch = deps.watch(operationId);
       try {
         for (let opened = true; !signal.aborted; opened = false) {
@@ -1379,8 +1216,6 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
               sent = stableStringify(snapshot.data?.execution ?? null);
               yield { ...context.first, ready };
             } else {
-              // A resume can't tell what the client holds: it opens with a
-              // snapshot, as a new stream does.
               const cursor = own();
               if (cursor === null) {
                 yield {
@@ -1446,8 +1281,6 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
               };
             }
           } while (page.length === EVENTS_PAGE && !signal.aborted);
-          // A change the web core made itself, such as a cancel before any
-          // runner took the run, has no event: send the run as it stands.
           const now = await store.getRun(found.record.operationId);
           if (now === null) return;
           const current = (await view(now, false)).execution;
@@ -1474,8 +1307,6 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
             };
           }
           if (isTerminalOperationStatus(now.record.status) && read === 0) {
-            // Events may have committed between the log read and the read
-            // that saw the run end: send them before the stream ends.
             const late = await store.events(
               found.record.operationId,
               logged,
@@ -1497,7 +1328,6 @@ export function createCloudRunReads(deps: CloudRunReadDeps): CloudRunReads {
 const CANCEL =
   WORKER_PIPELINE_INSTRUCTION_DEFINITIONS['worker.pipeline.execution.cancel'];
 
-/** Runs a keyed cancel once per key, replaying its outcome. */
 export type CloudRunKeyed = (
   session: WebCoreSession,
   key: string,
@@ -1520,7 +1350,6 @@ const withWebCoreIdempotency: CloudRunKeyed = async (
   );
 
 const READS = CORE_PIPELINE_RUN_READ_QUERY_DEFINITIONS;
-/** The production reads: the run records, private storage and this pod's runners. */
 async function productionReads(): Promise<CloudRunReads> {
   const [records, storage, service, watch, registry, flag] = await Promise.all([
     import('@/lib/web-core/run-records'),
@@ -1558,8 +1387,6 @@ async function productionReads(): Promise<CloudRunReads> {
         import('@/lib/prisma'),
         import('@/lib/teams/personal-organization'),
       ]);
-      // A run of an organization the user can see now: never a Personal or
-      // deleted one.
       return (
         (await prisma.organizationUser.count({
           where: {
@@ -1583,20 +1410,13 @@ async function productionReads(): Promise<CloudRunReads> {
 }
 
 let production: Promise<CloudRunReads> | null = null;
-/** Loaded on first use: the records and storage bring the persistence layer. */
 export function webCoreCloudRunReads(): Promise<CloudRunReads> {
   production ??= productionReads();
   return production;
 }
 
-/**
- * The run operations a `CloudRunReads` serves, keyed as
- * `CORE_PIPELINE_CLOUD_RUN_OPERATIONS` names them; the flag gate is the
- * caller's (`cloud-pipeline-runs.ts`).
- */
 export function cloudRunReadOperations(
   reads: () => Promise<CloudRunReads>,
-  /** Runs a keyed cancel once per key; the web core's keyed store by default. */
   keyed: CloudRunKeyed = withWebCoreIdempotency,
 ): {
   readonly 'worker.pipeline.execution.get': WebCoreDomainOperation;
@@ -1652,8 +1472,6 @@ export function cloudRunReadOperations(
           };
         };
         const answer = await keyed(session, _meta.idempotencyKey, args, run);
-        // A replayed key answers from the keyed store without the run: the
-        // caller must still reach the run now.
         if ((await service.run(session, args.executionId)) === null)
           throw executionNotFound();
         return answer;

@@ -14,18 +14,12 @@ import {
   type HostedHostOperations,
 } from './hosted-host-operations';
 
-/** The hosted allowlist, enforced here before anything reaches the wire. */
 export const HOSTED_AUTHORIZED_CHANNELS: ReadonlySet<string> = new Set(
   HOSTED_CONTROLLER_CHANNELS,
 );
 
 export const HOSTED_CHANNEL_REFUSED_CODE = 'hosted_channel_refused';
 
-/**
- * A hosted tool path asked for a channel or arguments outside the hosted
- * profile. Raised before the transport, so nothing ran on the computer; the
- * computer would refuse the same call.
- */
 export class HostedChannelRefusedError extends Error {
   readonly code = HOSTED_CHANNEL_REFUSED_CODE;
   constructor(readonly channel: string) {
@@ -41,11 +35,6 @@ function allowed(channel: string, args: readonly unknown[]): boolean {
   );
 }
 
-/**
- * Wraps a session transport so a hosted tool can only use the hosted
- * allowlist and its argument policy. The computer enforces the same profile;
- * this keeps a refusal local and typed instead of a round trip.
- */
 export function guardHostedTransport(
   transport: RemoteIpcTransport,
 ): RemoteIpcTransport {
@@ -69,7 +58,6 @@ export function guardHostedTransport(
   };
 }
 
-/** The `chat:command` reply fields the hosted tools read. */
 export interface HostedChatCommandReply {
   readonly commandId: string;
   readonly revision: number;
@@ -77,7 +65,6 @@ export interface HostedChatCommandReply {
   readonly reason?: string;
   readonly entityId?: string;
   readonly messageId?: string;
-  /** A send's start or queue; absent from older computers and other commands. */
   readonly delivery?: 'accepted' | 'queued';
 }
 
@@ -109,14 +96,12 @@ function chatCommandReply(value: unknown): HostedChatCommandReply {
   };
 }
 
-/** One chat command's routing: the computer's project, worktree and command ID. */
 export interface HostedChatTarget {
   readonly commandId: string;
   readonly projectId: string;
   readonly worktreeId: string;
 }
 
-/** One answer to one part of an agent's question. */
 export interface HostedQuestionAnswer {
   readonly questionId?: string;
   readonly question: string;
@@ -124,11 +109,6 @@ export interface HostedQuestionAnswer {
   readonly freeformText?: string;
 }
 
-/**
- * The settings patch a hosted controller may send (CAN-7445): auto model
- * selection, thinking level, speed, plan mode and plugin selections. The host
- * refuses every other patch key, and a hosted patch has no compare-and-set.
- */
 export interface HostedTabSettingsPatch {
   readonly modelSelectionMode?: 'auto';
   readonly modelConfig?: {
@@ -139,15 +119,6 @@ export interface HostedTabSettingsPatch {
   readonly pluginSelections?: RemoteControlChatTabPluginSelections;
 }
 
-/**
- * The hosted chat operations outside the CanopyClient manifest: starting a
- * chat (with its plugin selections), sending it a message, answering its
- * ordinary question, and since CAN-7445 setting its model, changing the
- * reviewed settings ({@link HostedTabSettingsPatch}) and steering a queued
- * message. All travel on `chat:command`, deduplicated by the computer under
- * `commandId`; none carries approval, origin or attachment fields. The
- * computer stamps the agent attribution itself.
- */
 export interface HostedChatOperations {
   createTab(
     target: HostedChatTarget,
@@ -176,7 +147,6 @@ export interface HostedChatOperations {
       readonly answers: readonly HostedQuestionAnswer[];
     },
   ): Promise<HostedChatCommandReply>;
-  /** `chat.set_model`; the computer checks the provider against the model. */
   setModel(
     target: HostedChatTarget,
     input: {
@@ -186,12 +156,14 @@ export interface HostedChatOperations {
       readonly executionHarness?: string;
     },
   ): Promise<HostedChatCommandReply>;
-  /** `chat.patch_tab_settings` with the reviewed keys only. */
   patchTabSettings(
     target: HostedChatTarget,
-    input: { readonly chatId: string; readonly patch: HostedTabSettingsPatch },
+    input: {
+      readonly chatId: string;
+      readonly patch: HostedTabSettingsPatch;
+      readonly shownPluginSelections?: RemoteControlChatTabPluginSelections;
+    },
   ): Promise<HostedChatCommandReply>;
-  /** `chat.steer_queued_message`: deliver one queued message into the running turn. */
   steerQueued(
     target: HostedChatTarget,
     input: {
@@ -200,11 +172,6 @@ export interface HostedChatOperations {
       readonly queuedMessageRevision?: number;
     },
   ): Promise<HostedChatCommandReply>;
-  /**
-   * `chat.archive_tab` with the tab only (CAN-7446): no `keepSession` or
-   * `unread`. The computer refuses a busy chat and any chat in a Work Entry
-   * project as `rejected`.
-   */
   archiveTab(
     target: HostedChatTarget,
     input: { readonly chatId: string },
@@ -326,6 +293,15 @@ function createHostedChatOperations(
         type: 'chat.patch_tab_settings',
         tabId: input.chatId,
         patch: patchArg(input.patch),
+        ...(input.shownPluginSelections === undefined
+          ? {}
+          : {
+              basedOnChatPlugins: {
+                pluginSelections: pluginSelectionsArg(
+                  input.shownPluginSelections,
+                ),
+              },
+            }),
       }),
     steerQueued: (target, input) =>
       dispatch(target, {
@@ -341,35 +317,13 @@ function createHostedChatOperations(
   };
 }
 
-/** What one tool call uses on a paired computer. */
 export interface HostedToolSession {
-  /** The portable adapter, held to the hosted allowlist. */
   readonly client: CanopyClient;
   readonly chat: HostedChatOperations;
-  /** Direct channel calls outside the manifest, held to the allowlist. */
   readonly host: HostedHostOperations;
-  /**
-   * Called once when the session closes; at once if it already has.
-   * Returns an unsubscribe.
-   */
   onClosed(listener: () => void): () => void;
 }
 
-/**
- * The CanopyClient the hosted tools use: the web baseline narrowed to the
- * hosted allowlist, without worktree branching (a desktop-only port).
- *
- * The CAN-7445 Tasks channels would also make base-branch changes, activity
- * rows and item grouping reachable through the client. The tools call those
- * channels through `session.host` with their own argument policy, never
- * through the client, so the client keeps them off.
- *
- * The CAN-7446 archive channels would likewise make the client's worktree
- * removal and standalone chat archive reachable. The client's own
- * `worktree.archive` sends `repoPath` and the remaining-order keys, which the
- * argument policy refuses; the tools archive through `session.host` instead,
- * so both stay off.
- */
 export function hostedCapabilities(): CanopyClient['capabilities'] {
   return {
     ...effectiveDirectCapabilities({
@@ -393,7 +347,6 @@ export function createHostedToolSession(
     client: createIpcCanopyClient(guarded, {
       capabilities: hostedCapabilities(),
       authorizedChannels: HOSTED_AUTHORIZED_CHANNELS,
-      // Agents never open links on the computer or in a browser.
       openExternalUrl: () => undefined,
     }),
     chat: createHostedChatOperations(guarded),

@@ -23,7 +23,6 @@ import { requireMembership, resolveUsageStatsMinRole } from './team-service';
 const MAX_PLAN_KEY_LENGTH = 96;
 const MAX_MONTHLY_PRICE_USD = 1_000_000;
 
-/** Map the Prisma provider enum to a catalog subscription provider. */
 function toSubscriptionProvider(
   provider: TelemetryAgentProvider,
 ): SubscriptionProvider | null {
@@ -43,12 +42,6 @@ interface PlanAggregate {
   rawPlanTypes: Set<string>;
 }
 
-/**
- * Resolve the observed, priceable subscription plan types for an org, joined
- * with catalog defaults and per-org overrides. Member-visible per
- * `canViewUsageStats`; the response's `canEdit` reflects whether the caller may
- * change overrides.
- */
 export async function getSubscriptionPlanPricing(
   user: { id: number },
   orgId: string,
@@ -125,10 +118,6 @@ export async function getSubscriptionPlanPricing(
   return { plans, canEdit: canEditUsageStatsConfig(membership.role) };
 }
 
-/**
- * Create, update, or (when `monthlyPriceUsd` is null) delete a per-org plan
- * price override. Gated on `canEditUsageStatsConfig`.
- */
 export async function setSubscriptionPlanPriceOverride(
   user: { id: number },
   orgId: string,

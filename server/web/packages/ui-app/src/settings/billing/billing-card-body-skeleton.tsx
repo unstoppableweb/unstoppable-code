@@ -12,17 +12,6 @@ import { SettingsCard } from '@canopy/ui-shared/components/settings/SettingsCard
 import type { AiCreditsLedgerEntry } from '@canopy/protocol';
 import { BillingTogglePanel } from './billing-toggle-panel';
 
-/**
- * Loading states for the billing cards whose titles are already on screen
- * while their figures load. Each renders the card body's own markup with
- * sample figures inside `Skeleton`, so skullet measures it into bars and the
- * loaded body replaces the skeleton in place. The card's own chrome holds
- * the shape, so there is no second border. The samples never show: skullet
- * draws over them, unseen and inert. The bodies' live parts (payment slots,
- * the payment-area handoff) need services a skeleton must not reach, so the
- * samples repeat their markup rather than mounting them.
- */
-
 const noop = (): void => undefined;
 
 const sampleDate = (iso: string): string => iso.slice(0, 10);
@@ -66,24 +55,15 @@ const SAMPLE_LEDGER: AiCreditsLedgerEntry[] = [
 ];
 
 export const AI_CREDIT_POOL_TITLE = 'AI Credits pool';
-/**
- * The pool's subtitle. A turn spends the member's own wallet first and then
- * the pool of the organization that owns the work (CAN-3463).
- */
 export const AI_CREDIT_POOL_SUBTITLE =
   "Shared AI Credits for this organization's work, used after a member's own run out.";
 
-/**
- * A funded pool as the loaded card lays it out (`BalanceSurface`'s card):
- * the balance beside its top-up button, the month's usage, the automatic
- * top-up panel where the host shows one, then the Activity ledger.
- */
 function SampleBody({ autoTopUp }: { autoTopUp: boolean }): JSX.Element {
   return (
     <>
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <p className="text-lg font-semibold fg-primary">1,250 credits</p>
+          <p className="text-lg font-medium fg-primary">1,250 credits</p>
         </div>
         <Button size="compact" variant="secondary" onClick={noop}>
           {AI_CREDITS_PURCHASE_LABEL}
@@ -113,11 +93,6 @@ function SampleBody({ autoTopUp }: { autoTopUp: boolean }): JSX.Element {
   );
 }
 
-/**
- * The body of the AI Credits pool card while its figures load. Announces
- * "Loading" to assistive technology only. `autoTopUp`: the host shows the
- * automatic top-up panel (`WalletAutoTopUp` renders one).
- */
 export function BillingCardBodySkeleton({
   autoTopUp,
 }: {
@@ -130,7 +105,6 @@ export function BillingCardBodySkeleton({
   );
 }
 
-/** The whole AI Credits pool card before the page loads. */
 export function AiCreditPoolCardSkeleton({
   autoTopUp,
 }: {
@@ -146,7 +120,6 @@ export function AiCreditPoolCardSkeleton({
   );
 }
 
-/** The transactions table while the first page of charges loads. */
 export function BillingTransactionsSkeleton(): JSX.Element {
   return (
     <DelayedLoadingPlaceholder>

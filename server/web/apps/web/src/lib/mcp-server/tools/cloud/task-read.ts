@@ -28,7 +28,6 @@ import { readCloudTaskCreationOrigin } from './turn-provenance';
 
 export type TaskTarget = Extract<CloudTaskResolution, { ok: true }>;
 
-/** A managed task's setup state, from its row alone. */
 export function managedTaskSetup(
   target: TaskTarget,
 ): 'pending' | 'ready' | 'failed' | null {
@@ -208,7 +207,6 @@ export async function readManagedTask(
     context.user.id,
     target.workspace.externalId,
   );
-  // Groups hold a worktree by its live root chat, as the sidebar does.
   const memberId =
     task.kind === 'worktree'
       ? ((await liveWorktreeRootChatId(db, task.row.id)) ??

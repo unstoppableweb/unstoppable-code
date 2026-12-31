@@ -30,28 +30,21 @@ import {
   pairedSecretUpdateHint,
 } from '@/lib/remote-control/paired-secret-request';
 
-/** Where a paired chat's secret answers go, and whether it is reachable. */
 export interface PairedSecretTarget {
-  /** Routes the answer to the chat's computer; without it the form locks. */
   readonly workspaceLocalId: string | undefined;
   readonly chatId: string | null | undefined;
-  /** The computer can't be reached: the form locks, nothing is queued. */
   readonly offline: boolean;
 }
 
-/** One secret form's send, by request id. Never holds a value. */
 type SecretSend =
   | { readonly action: 'provide' | 'decline'; readonly state: 'sending' }
   | {
       readonly action: 'provide' | 'decline';
       readonly state: 'failed';
       readonly message: string;
-      /** The request can't take any answer now. */
       readonly settled?: 'ended' | 'answered';
     }
-  /** The computer predates paired secret answers: locked, never resent. */
   | { readonly state: 'unsupported' }
-  /** The computer took it: the form is done, whatever the rows say yet. */
   | { readonly state: 'accepted' };
 
 type SettleArgs =
@@ -62,18 +55,6 @@ type SettleArgs =
     }
   | { readonly action: 'decline' };
 
-/**
- * A paired desktop's secret request (RequestSecrets, U7) as the composer
- * asks it: the shared secret form, or `null` when the chat's waiting
- * question is an ordinary one. Values go only to `chat.secretRequest.settle`
- * on the computer's client, sent once over the encrypted session and never
- * kept here.
- *
- * The request's metadata (never a value) is remembered while the computer
- * is away, whose rows the shell then withholds, so the form stays in place,
- * locked with the offline notice, until the computer is back and says
- * whether the request still waits.
- */
 export function usePairedSecretQuestion(
   pending: RemoteControlAskUserQuestionState | undefined,
   target: PairedSecretTarget | undefined,
@@ -89,8 +70,6 @@ export function usePairedSecretQuestion(
       ? pending
       : undefined;
   const offline = target?.offline === true;
-  // Kept outside this component, so a chat view that remounts while the
-  // computer is away (its rows withheld) still finds the request.
   const remembered = useSyncExternalStore(
     subscribeRememberedSecretRequests,
     () => (chatId === null ? undefined : rememberedSecretRequest(chatId)),
@@ -99,12 +78,9 @@ export function usePairedSecretQuestion(
   useEffect(() => {
     if (chatId === null) return;
     if (live !== undefined) rememberSecretRequest(chatId, live);
-    // Back online without it: the request was settled or withdrawn.
     else if (!offline) forgetSecretRequest(chatId);
   }, [chatId, live, offline]);
   const shown = live ?? (offline ? remembered : undefined);
-  // Kept outside this component too, so a remount while the rows still show
-  // an answered request waiting never reopens its form.
   const answered = useSyncExternalStore(
     subscribeRememberedSecretRequests,
     () =>
@@ -148,8 +124,6 @@ export function usePairedSecretQuestion(
           if (result.accepted && target.chatId)
             markSecretRequestAnswered(target.chatId, requestId);
           setSends((current) => {
-            // Accepted: the request is settled on the computer, so the form
-            // retires now rather than waiting for its rows to catch up.
             if (result.accepted)
               return { ...current, [requestId]: { state: 'accepted' } };
             return {
@@ -183,9 +157,6 @@ export function usePairedSecretQuestion(
       );
     };
 
-    // A readable request on a computer that is away shows the offline
-    // notice, whatever else is missing while it is away (its client, its
-    // row's workspace).
     const readOnlyHint =
       request === 'invalid'
         ? PAIRED_SECRET_UNREADABLE_HINT
@@ -236,8 +207,6 @@ export function usePairedSecretQuestion(
       requestId,
       ...(shown.toolUseId === undefined ? {} : { toolUseId: shown.toolUseId }),
       questions: shown.questions,
-      // The question's own answers never carry secrets: the host refuses
-      // them for a secret request.
       busy: null,
       errorKind: null,
       locked: false,

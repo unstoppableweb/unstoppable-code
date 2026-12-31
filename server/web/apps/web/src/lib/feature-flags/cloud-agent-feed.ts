@@ -7,12 +7,6 @@ const FLAG = SERVER_ONLY_FEATURE_FLAGS.cloudAgentFeed;
 
 export const CLOUD_AGENT_FEED_FLAG_KEY = FLAG.key;
 
-/**
- * Rollout gate for the Feed tools of cloud chat agents (CAN-6313), evaluated
- * for the chat owner a session credential names. Off in both LaunchDarkly
- * modes, so only a served `true` offers the tools; a failed evaluation is
- * off.
- */
 export async function isCloudAgentFeedEnabledForApiUser(
   user: CurrentCanopyApiUser,
 ): Promise<boolean> {

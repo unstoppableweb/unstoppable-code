@@ -76,42 +76,18 @@ export function buildRemoteControlFileRootsStateRequest(
 
 export interface UseRemoteControlFileTreeInput {
   readonly client?: CanopyClient;
-  /**
-   * Whether THIS host is the live file-tree host right now.
-   *
-   * The whole point of the input: every hook instance owns its own dedupe,
-   * activation, and auto-wake refs, so two mounted hosts would each issue the
-   * same `portal.file.directory` command. The activity rail passes
-   * `activeTab === 'files'` (it is only a host while Files is open) and the
-   * File Explorer panel passes its grid `isVisible` (the grid keeps inactive
-   * tabs mounted, so a hidden panel would otherwise keep fetching — and
-   * auto-wake a sleeping sandbox). A disabled host sends nothing and re-arms
-   * its dedupe sets so re-enabling refetches.
-   */
   readonly enabled: boolean;
   readonly state: RemoteControlSessionShellState;
   readonly target: WorktreeTarget;
   readonly commandsDisabled: boolean;
   readonly onSendCommand: NonNullable<RemoteControlPanelProps['onSendCommand']>;
-  /**
-   * The chat the host is showing. Every chat of a cloud worktree shares one
-   * sandbox, so the top-level `deliverables/` listing marks this chat's own
-   * session folder with a "This chat" badge beside its title (see
-   * {@link RemoteControlFileTree.entries}). Omit it, or select a chat without an
-   * agent session yet, and no folder carries the badge.
-   */
   readonly selectedChatId?: string;
-  /**
-   * After a rename succeeds: the file or folder at `from` is now at
-   * `toRelativePath`, in the same root, so open files and their tab follow it.
-   */
   readonly onRenamed?: (
     from: RemoteControlFileReadPayload,
     toRelativePath: string,
   ) => void;
 }
 
-/** One selectable file root, shaped for the shared FilesTab root switcher. */
 export interface RemoteControlFileTreeRoot {
   readonly localId: string;
   readonly label: string;
@@ -134,25 +110,13 @@ export interface RemoteControlFileTree {
   readonly indexError: string | null;
   readonly onEnsureIndex: () => void;
   readonly fileRoots: readonly RemoteControlFileTreeRoot[];
-  /** `localId` of the active root, for the switcher's selected state. */
+  readonly rootsLoading: boolean;
   readonly activeRootLocalId: string | undefined;
-  /** Root id the wire is addressed by (`fileRootLocalId ?? localId`). */
   readonly fileRootLocalId: string | undefined;
-  /** `fileTree` cache key for the listed directory, or `undefined` with no root. */
   readonly cacheKey: string | undefined;
-  /**
-   * The listed directory's rows as the host must render them: the cached
-   * `state.fileTree[cacheKey]`, with the selected chat's session folder in
-   * the top-level `deliverables/` listing marked `currentSession` (a "This
-   * chat" badge beside its title). Same rows, titles, order, and paths as the
-   * cache. Derived at read time — never refetched — so a chat switch moves
-   * the badge without another `portal.file.directory` round trip (or sandbox
-   * wake). `undefined` until the directory has been listed.
-   */
   readonly entries: readonly RemoteControlFileTreeNode[] | undefined;
   readonly relativeDir: string;
   readonly downloadError: string | null;
-  /** Present only where a root has a file download transport. */
   readonly onDownloadFile: ((relativePath: string) => void) | undefined;
   readonly onSelectFileRoot: (rootLocalId: string) => void;
   readonly onListDirectory: (dir: string) => void;
@@ -164,10 +128,6 @@ export interface RemoteControlFileTree {
   readonly directoryRequestKey: string | undefined;
   readonly onRetrySavedFiles: () => void;
   readonly wakePending: boolean;
-  /**
-   * A read that asks to wake can wake the sandbox. False for one whose idle
-   * session ended: it sleeps, and only a turn restarts it (CAN-6654).
-   */
   readonly wakeAllowed: boolean;
   readonly directoryError: boolean;
   readonly directoryUnavailable: boolean;
@@ -176,16 +136,6 @@ export interface RemoteControlFileTree {
   readonly onRetry: () => void;
 }
 
-/**
- * The portal's file-tree transport state machine: root discovery, directory
- * listing, request dedupe, activation/stale-response guards, and the sandbox
- * sleep/wake/retry recovery — plus the sandbox-only per-row download.
- *
- * Extracted from `RemoteControlSharedActivityPanel` so the activity rail's Files tab
- * and the standalone File Explorer panel run the identical machine. See
- * {@link UseRemoteControlFileTreeInput.enabled} for why exactly one mounted host may
- * be live at a time.
- */
 export function useRemoteControlFileTree({
   client,
   enabled,
@@ -199,19 +149,12 @@ export function useRemoteControlFileTree({
   const webCore = useContext(WebCoreCloudChatsContext)?.connection ?? null;
   const targetCapabilities =
     client?.capabilitiesFor?.(target.workspaceLocalId) ?? client?.capabilities;
-  // Roots fetch is driven by an effect on (host enabled, command
-  // availability), not only a tab-click callback: a user can open Files while
-  // the session is still pending (commands disabled), and no new activation
-  // fires when commands become enabled — click-only wiring would leave the
-  // listing empty (the exact CAN-1005 failure). The ref re-arms when the host
-  // goes idle (fresh roots on re-open) or the request fails.
   const fileRootsRequestedForRef = useRef<string | null>(null);
   useEffect(() => {
     if (!enabled) {
       fileRootsRequestedForRef.current = null;
       return;
     }
-    // Keyed per worktree so switching worktrees while open re-fetches.
     const requestKey = `${target.workspaceLocalId}/${target.worktreeLocalId}`;
     if (commandsDisabled || fileRootsRequestedForRef.current === requestKey) {
       return;
@@ -231,6 +174,11 @@ export function useRemoteControlFileTree({
       root.workspaceLocalId === undefined ||
       root.workspaceLocalId === target.workspaceLocalId,
   );
+  const rootsLoading =
+    roots.length === 0 &&
+    state.fileRootsLoading?.[
+      `${target.workspaceLocalId}/${target.worktreeLocalId}`
+    ] === true;
   const [activeRootLocalId, setActiveRootLocalId] = useState<string | null>(
     null,
   );
@@ -296,15 +244,12 @@ export function useRemoteControlFileTree({
     promise: Promise<void>;
   } | null>(null);
   const mutationInFlightRef = useRef<string | null>(null);
-  // A finished change's follow-up, run with the latest render (CAN-10297).
   const changeFollowUpRef = useRef<(scope: string, wasAsleep: boolean) => void>(
     () => undefined,
   );
   const latestDownloadRequestIdRef = useRef(0);
   const directorySequenceRef = useRef(0);
   const latestReadySequenceRef = useRef(0);
-  // Invalidate before effects: hidden/root-switched hosts must never act on a
-  // response that settles between the transition render and its commit.
   if (
     activation.targetKey !== targetKey ||
     activation.rootId !== rootId ||
@@ -359,8 +304,6 @@ export function useRemoteControlFileTree({
     target.worktreeLocalId,
     selectedChatId,
   );
-  // Only the workspace's own deliverables folder is the chat's: a repository
-  // root's paths sit under its mount (CAN-6093 A2).
   const atDeliverables =
     cloudSandboxWorkspacePath(rootId ?? '', relativeDir) ===
     DELIVERABLES_DIRECTORY;
@@ -473,10 +416,6 @@ export function useRemoteControlFileTree({
       if (!isCurrentRoot(selectedRootId, generation)) return false;
       const current = contextRef.current;
       if (isSandboxNotAwakeCode(code)) {
-        // Publishing the saved source may bump the revision before this
-        // envelope reaches the hook. Status still belongs to this root, not
-        // the now-obsolete directory request key. A newer ready result or a
-        // subsequent live source transition does fence an old offline result.
         if (
           sequence < latestReadySequenceRef.current ||
           (current?.revision !== requestRevision &&
@@ -486,8 +425,6 @@ export function useRemoteControlFileTree({
           return false;
         setDirectoryErrorKey(null);
         setDirectoryUnavailableKey(null);
-        // Over the REST route Core sends no wakeAllowed; the code decides
-        // whether a read can wake it (CAN-6654).
         const wakeAllowed = cloudSandboxWakeAllowed(code, details);
         setNotAwake({
           rootId: selectedRootId,
@@ -514,8 +451,6 @@ export function useRemoteControlFileTree({
         current?.directory === dir &&
         !current.savedSource
       ) {
-        // A missing folder still proves the sandbox answered. The adapter may
-        // already have committed its live-source revision before this error.
         const currentKey = `${generation}:${current.revision}:${fileTreeCacheKey(selectedRootId, dir)}`;
         setNotAwake(null);
         setDirectoryUnavailableKey(currentKey);
@@ -526,10 +461,6 @@ export function useRemoteControlFileTree({
         );
         return false;
       }
-      // Wakes retain ownership across navigation and revision bumps: the
-      // adapter marks discarded wakes explicitly (rejected above), so an
-      // accepted wake is authoritative even if the saved listing published
-      // and bumped the revision while it was in flight.
       if (
         !wake &&
         (current?.directory !== dir || current.revision !== requestRevision)
@@ -546,14 +477,6 @@ export function useRemoteControlFileTree({
         requestedTreeKeysRef.current.delete(requestKey);
         return false;
       }
-      // The command adapter returns an empty envelope for discarded requests.
-      // A real live listing clears saved-source metadata before it can become
-      // ready; an empty stale no-wake envelope must not erase the offline
-      // status. A wake is different: the adapter already accepts a wake=true
-      // listing as the live source, and its state commit lands one scheduler
-      // task after this continuation, so `savedSource` may still be stale here.
-      // Discarding the wake left the status at 'sleeping' (Wake button back
-      // on screen) until the revision bump re-listed the directory.
       if (current?.savedSource && !wake) return false;
       setDirectoryErrorKey(null);
       setDirectoryUnavailableKey(null);
@@ -663,7 +586,6 @@ export function useRemoteControlFileTree({
     setRelativeDir(dir);
     if (contextRef.current)
       contextRef.current = { ...contextRef.current, directory: dir };
-    // Explicit navigation re-lists even a previously cached directory.
     void sendDirectoryRef.current(rootId, dir, false);
   };
 
@@ -725,9 +647,7 @@ export function useRemoteControlFileTree({
                     );
                     return;
                   }
-                } catch {
-                  /* Preserve the original live failure when saved lookup fails. */
-                }
+                } catch {}
               }
               if (current())
                 setDownloadError(
@@ -900,11 +820,6 @@ export function useRemoteControlFileTree({
         setMutationPendingKey(null);
       }
     }
-    // Every hide and show bumps the activation, and a show's own read may
-    // predate the change, so the follow-up keys on the worktree and root
-    // instead: it runs with the latest render whenever they are active again,
-    // and a real worktree or root switch, or a hidden panel, drops it
-    // (CAN-10297).
     changeFollowUpRef.current(scope, wasAsleep);
   };
   useEffect(() => {
@@ -997,8 +912,6 @@ export function useRemoteControlFileTree({
     if (indexState?.key !== indexKey) void fetchIndex();
   }, [indexState?.key, indexKey, fetchIndex]);
   const onReload = (): void => {
-    // Root titles are display metadata and can change independently of the
-    // selected directory. Keep the active root/path while refreshing them.
     if (enabled && !commandsDisabled) {
       void onSendCommand(buildRemoteControlFileRootsStateRequest(target)).catch(
         (): void => {
@@ -1035,6 +948,7 @@ export function useRemoteControlFileTree({
     indexError:
       indexState?.key === indexKey ? (indexState.error ?? null) : null,
     onEnsureIndex,
+    rootsLoading,
     fileRoots: roots.map((r) => ({
       localId: r.localId,
       label: r.label,

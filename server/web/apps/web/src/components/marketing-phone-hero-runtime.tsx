@@ -4,7 +4,6 @@ import { useEffect } from 'react';
 import { applyPhoneHero } from '@/lib/marketing-phone-hero';
 import { PHONE_HERO_ASSETS } from '@/lib/marketing-phone-hero-assets';
 
-/** Prepaint owns the first source; this island owns later layout/theme changes. */
 export function PhoneHeroRuntime(): null {
   useEffect(() => {
     let current = true;

@@ -1,7 +1,4 @@
 #!/usr/bin/env node
-// Public device relay build entrypoint. Runs reviewed steps directly, never a
-// workspace script. No deployment, image build or upload. Paths are relative
-// to the source root, which is the working directory.
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -9,11 +6,6 @@ import { fileURLToPath } from 'node:url';
 
 const relay = 'apps/device-relay';
 
-/**
- * The esbuild bundles, with the arguments of the matching
- * apps/device-relay/package.json script. The export's tests compare this
- * table with the private scripts.
- */
 export const bundles = Object.freeze([
   {
     script: 'build',

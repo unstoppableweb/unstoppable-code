@@ -12,24 +12,14 @@ import { useBrand } from '@/components/brand-provider';
 import { WebMcpServerLogo } from './remote-control-plugins-page';
 
 export interface RemoteControlProviderConnectorPanelProps {
-  /** The connector's name, as its row and the provider reads name it. */
   displayName: string;
-  /** Each provider's read, as the paired desktop last synced it. */
   results: readonly ProviderConnectorInput[];
   curatedMcpServers: readonly CuratedMcpServerEntry[];
-  /** True while the synced inventory is being read again. */
   refreshing: boolean;
-  /** Reads the desktop's synced inventory again. */
   onRefresh: () => void;
   onClose: () => void;
 }
 
-/**
- * A provider account connector's detail on the web (CAN-7857), the same
- * shared detail the desktop opens. Linking or managing one happens on the
- * provider's own site, so the web opens that page in a new tab exactly as the
- * desktop opens it in a browser; no credential or account changes here.
- */
 export function RemoteControlProviderConnectorPanel({
   displayName,
   results,

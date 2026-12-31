@@ -5,7 +5,6 @@ import { prisma } from '@/lib/prisma';
 import { isUuid } from '@/lib/uuid';
 import { openReadToken, sealReadToken } from './cloud-read-tokens';
 
-// Closed, bounded metadata only. Never persist query, snippet or transcript bytes.
 const Locator = z.strictObject({
   binding: z.string().length(64),
   chatId: z.string().uuid(),
@@ -22,7 +21,7 @@ const Locator = z.strictObject({
 });
 export type ChatMatch = z.infer<typeof Locator>;
 const CAPACITY = 512;
-const MAX_SEALED_LENGTH = 65536; // Includes worst-case JSON escaping of Core cursors.
+const MAX_SEALED_LENGTH = 65536;
 const owner = (userId: number, id: string): string =>
   `chat-match:${userId}:${id}`;
 
@@ -49,7 +48,6 @@ export async function rememberChatMatches(
     };
   });
   await prisma.$transaction(async (tx) => {
-    // Serialize the per-owner cap across healthy replicas, including first use.
     await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
     await tx.cloudChatHistoryMatch.deleteMany({
       where: { userId, expiresAt: { lte: new Date(Date.now()) } },
@@ -92,11 +90,10 @@ export async function readChatMatch(
       MAX_SEALED_LENGTH,
     );
   } catch {
-    return null; // Malformed, expired, substituted or retired-key locator.
+    return null;
   }
 }
 
-/** Existing hourly external-agent sweep; at most 5000 rows per pass. */
 export async function purgeExpiredChatMatches(now: Date): Promise<number> {
   let count = 0;
   for (let batch = 0; batch < 10; batch += 1) {

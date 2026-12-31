@@ -16,7 +16,6 @@ import {
 } from './ai-gateway-copy';
 
 export interface DeviceAiGatewayChoiceNoticeProps {
-  /** The account's gateway now holds this computer's; re-read it. */
   readonly onAccountGatewayReplaced: () => void;
 }
 
@@ -27,11 +26,6 @@ const isStaleRevision = (error: unknown): boolean =>
   error instanceof SettingsOperationError &&
   error.serverCode === 'stale_revision';
 
-/**
- * Sign-in found one AI gateway on the account and a different one set up on
- * this computer while signed out. Only a host that keeps a device gateway
- * supplies the port, so elsewhere this renders nothing.
- */
 export function DeviceAiGatewayChoiceNotice({
   onAccountGatewayReplaced,
 }: DeviceAiGatewayChoiceNoticeProps): JSX.Element | null {
@@ -69,8 +63,6 @@ export function DeviceAiGatewayChoiceNotice({
       if (decision === 'device') onAccountGatewayReplaced();
     } catch (error) {
       if (isStaleRevision(error)) {
-        // The account's gateway changed since this was read: show the
-        // current one and ask again rather than replace it unseen.
         const next = await port.read().catch(() => null);
         setChoice(next);
         if (next)

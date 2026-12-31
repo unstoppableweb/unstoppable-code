@@ -1,4 +1,3 @@
-/** Collapse control characters and whitespace before text reaches a header. */
 export function collapseHeaderText(value: string): string {
   return (
     value
@@ -9,7 +8,6 @@ export function collapseHeaderText(value: string): string {
   );
 }
 
-/** Bound header text without splitting the trailing ellipsis from its budget. */
 export function ellipsize(value: string, maxLength: number): string {
   if (maxLength <= 0) return '';
   if (value.length <= maxLength) return value;

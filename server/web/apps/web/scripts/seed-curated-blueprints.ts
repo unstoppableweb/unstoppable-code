@@ -1,18 +1,3 @@
-/**
- * Operator entrypoint: upserts the curated Blueprints and marks them curated.
- *
- * Runs automatically after `prisma migrate deploy` in the migration job, so
- * editing a document in `src/lib/workspace-templates/admin/curated-blueprints.ts`
- * ships it. `MIGRATE_STEPS` in `apps/web/docker/migrate-steps.mjs` is the source
- * of truth for how the job invokes this file; `migrate.mjs` runs those steps.
- * Kept as a standalone entrypoint too, for a local database or a one-off rerun.
- *
- * The migration image runs the esbuild bundle from `apps/web/dist`. Its build
- * uses `apps/web/tsconfig.json`; an import outside the Dockerfile's copied
- * source closure fails the image build before any migration Job can start.
- *
- * Needs `DATABASE_URL` and nothing else.
- */
 import { prisma } from '../src/lib/prisma';
 import { seedCuratedBlueprints } from '../src/lib/workspace-templates/admin/seed-curated-blueprints';
 

@@ -40,37 +40,11 @@ import {
   type RealtimeSubscription,
 } from '@/lib/realtime/realtime-envelope-stream';
 
-/**
- * Web transport for `CanopyClient.settings`.
- *
- * Every call names a fixed `SETTINGS_OPERATIONS` entry. Input is validated
- * against the entry before anything is sent, and the response is validated
- * against the entry's result schema before the call resolves. Failures
- * reject with `SettingsOperationError`.
- *
- * Transports:
- *
- * - `backend`: the entry's `/api/...` path goes through `fetchBackendUrl`
- *   (path after `/api`, credentials included), so a split deployment reaches
- *   the same backend origin as every other browser call.
- * - `auth`: Better Auth endpoints (`/api/auth/...`). The browser auth client
- *   resolves to `<backend base>/auth`, which is exactly what
- *   `fetchBackendUrl('/auth/...')` reaches, so the session cookies match.
- * - `upload`: the bytes travel as a `file` field holding a `Blob` (a `File`
- *   from an `<input type="file">` on web) inside the entry's input, so an
- *   upload entry's input schema must declare `file`. The client checks the
- *   blob's size and type against the entry's `upload.maxBytes` and
- *   `upload.contentTypes` before signing, PUTs the bytes to the signed URL
- *   without credentials, then commits through the backend.
- */
-
-/** Fetch for a backend path after `/api`; defaults to {@link fetchBackendUrl}. */
 export type WebSettingsBackendFetch = (
   path: string,
   init?: RequestInit,
 ) => Promise<Response>;
 
-/** Fetch for a signed storage URL; never given credentials. */
 export type WebSettingsUploadFetch = (
   url: string,
   init: RequestInit,
@@ -79,17 +53,13 @@ export type WebSettingsUploadFetch = (
 export interface WebSettingsClientDeps {
   readonly fetchBackend?: WebSettingsBackendFetch;
   readonly fetchUpload?: WebSettingsUploadFetch;
-  /** Absolute or same-origin URL for a backend path after `/api`. */
   readonly backendUrl?: (path: string) => string;
-  /** The page's origin, trusted as an upload target; defaults to `window.location.origin`. */
   readonly pageOrigin?: () => string;
-  /** Test seams for the organization feed stream. */
   readonly realtime?: RealtimeStreamTransport;
 }
 
 const API_PREFIX = '/api';
 const AUTH_PREFIX = '/api/auth/';
-/** Reported as `unsupported_server` when this read 404s: the server predates hosted settings. */
 const BOOTSTRAP_OPERATION: SettingsOperationName = 'settings.bootstrap';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -103,11 +73,6 @@ function failure(
   return new SettingsOperationError({ code, ...details });
 }
 
-/**
- * The path after `/api` for a table path, refusing anything that is not an
- * `/api/...` path (or, for `auth`, an `/api/auth/...` path). A table entry is
- * the only source of paths, so a refusal is a table bug, never user input.
- */
 function backendPath(
   path: string,
   transport: 'backend' | 'auth',
@@ -164,12 +129,6 @@ async function readJsonBody(
   }
 }
 
-/**
- * Signed upload targets must be https; plain http only for local storage
- * emulators, or for the server's own storage relay on the page's origin (a
- * self-host served over http, CAN-7960). The relay URL is built from
- * `BETTER_AUTH_URL`, so it matches only when that equals the browsed origin.
- */
 function isAllowedUploadUrl(value: string, pageOrigin: string): boolean {
   let url: URL;
   try {
@@ -197,11 +156,6 @@ function uploadFileFrom(input: unknown): Blob | null {
   return typeof Blob !== 'undefined' && file instanceof Blob ? file : null;
 }
 
-/**
- * Narrows a validation to the entry it was produced for. Sound only when
- * `validation` came from `validateSettingsOperationResult(name, ...)` with
- * the same `name`, which {@link parseOperationResult} guarantees.
- */
 function isResultOf<K extends SettingsOperationName>(
   _name: K,
   validation: SettingsResultValidation,
@@ -209,7 +163,6 @@ function isResultOf<K extends SettingsOperationName>(
   return validation.ok;
 }
 
-/** Validate a response against an entry's result schema, typed per entry. */
 function parseOperationResult<K extends SettingsOperationName>(
   name: K,
   body: unknown,
@@ -219,7 +172,6 @@ function parseOperationResult<K extends SettingsOperationName>(
   return validation.result;
 }
 
-/** Lenient feed envelope guard, matching the web feed controller's check. */
 function isFeedEnvelope(value: unknown): value is RealtimeFeedEnvelope {
   return settingsFeedEnvelopeSchema.safeParse(value).success;
 }
@@ -292,8 +244,6 @@ export function createWebSettingsClient(
     if (!definition.contentTypes.includes(file.type))
       throw failure('failed', { serverCode: 'unsupported_file_type' });
 
-    // Signing reserves an object; nothing the account sees has changed yet,
-    // so a dropped connection here is `offline`, not `uncertain`.
     const signedBody = await send(
       name,
       definition.sign(validatedInput),
@@ -365,7 +315,6 @@ export function createWebSettingsClient(
       operation: K,
       input: SettingsReadMap[K]['input'],
     ): Promise<SettingsReadMap[K]['result']> {
-      // Checked on a widened copy so `operation` keeps its generic type.
       const name: unknown = operation;
       if (!isSettingsReadName(name))
         throw failure('failed', { message: 'Unknown settings read' });
@@ -393,14 +342,6 @@ export function createWebSettingsClient(
   };
 }
 
-/**
- * The organization feed as settings events, over the same realtime stream
- * primitive `createFeedSubscription` uses. That controller hands its consumer
- * only the feed item; settings events also carry the envelope's `sequence`
- * and `eventId`, so this reads the envelope itself. Frames at or below the
- * last sequence seen (including the scope's `lastSequence`) are dropped, so
- * a replay after a reconnect never repeats an item.
- */
 function subscribeOrganizationFeed(
   scope: SettingsOrganizationFeedScope,
   listener: (event: SettingsEvent) => void,
@@ -454,11 +395,6 @@ function subscribeOrganizationFeed(
   };
 }
 
-/**
- * A wallet's `credit.pool` signals as settings events, over the same stream
- * the web credit-pool controller reads. A signal carries no balance: it only
- * tells the subscriber to read the wallet again.
- */
 function subscribeCreditPool(
   scope: SettingsCreditPoolScope,
   listener: (event: SettingsEvent) => void,

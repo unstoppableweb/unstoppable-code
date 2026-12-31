@@ -8,20 +8,18 @@ import {
   defineCanopyInstruction,
   defineCanopyInstructionRegistry,
 } from '../shared-messaging';
+import {
+  CORE_TERMINAL_CLAUDE_LOST_UNSUPPORTED_CODE,
+  CoreTerminalClaudeChatFactsSchema,
+  CoreTerminalClaudeChatOutcomeSchema,
+  CoreTerminalClaudeInputOutcomeSchema,
+  CoreTerminalClaudeInputStatusSchema,
+  CoreTerminalClaudeLostOutcomeSchema,
+  CoreTerminalClaudeLostStatusSchema,
+} from './claude-chat';
 import { CoreWorkspacePluginSelectionsSchema } from '../workspace/guarded-commands';
 
-/*
- * CAN-9905: `core.terminal.claude.launch` and
- * `core.terminal.claude.launch.settle`. Under the daemon agent host route
- * (`chat_storage_v2` / `chat_storage_manifests` daemon-owned), Electron main
- * never constructs `ChatStateService`; core-daemon authoritatively reads/seeds
- * the chat tab, validates provider eligibility, allocates/persists
- * `sdkSessionId` and `claudeTerminal` launch state, computes the bounded
- * CAN-8775 handoff transcript, and settles spawned/failed outcomes (including
- * fork handoff completion, native automation pickup, and plan implementation
- * failure) in `ChatStateV2Repository`. Only Electron main's trusted desktop
- * peer may call these operations; renderer relays and agents are refused.
- */
+export * from './claude-chat';
 
 export const CORE_TERMINAL_CLAUDE_LAUNCH_GRANTS = {
   write: 'core.chat.write',
@@ -29,16 +27,12 @@ export const CORE_TERMINAL_CLAUDE_LAUNCH_GRANTS = {
 
 export const CORE_TERMINAL_CLAUDE_LAUNCH_HANDOFF_MAX_CHARS = 16_000;
 
-/**
- * Session approval rules a launch carries. Deny rules are never dropped to fit:
- * a launch with more deny rules than this, or with one that has no portable
- * form, is refused.
- */
 export const CORE_TERMINAL_CLAUDE_LAUNCH_MAX_SESSION_RULES = 256;
 
 export const CORE_TERMINAL_CLAUDE_LAUNCH_ERROR_CODES = [
   'core.chat.scopeReadOnly',
   'core.terminal.claude.retiredScope',
+  CORE_TERMINAL_CLAUDE_LOST_UNSUPPORTED_CODE,
 ] as const;
 
 const id = z.string().min(1).max(256);
@@ -141,6 +135,7 @@ export const CoreTerminalClaudeLaunchParamsSchema = z.strictObject({
   assistantMode: z.enum(['default', 'app-advisor']).optional(),
   interfaceMode: z.enum(['auto', 'claude-code']).optional(),
   initialPromptPresent: z.boolean().optional(),
+  hookPromptMessageId: id.optional(),
   initialPromptTurnId: id.optional(),
   initialPromptIdempotencyKey: id.optional(),
   preflightAuthReady: z.boolean().optional(),
@@ -210,6 +205,10 @@ export const CoreTerminalClaudeLaunchSettleOutcomeSchema = z.discriminatedUnion(
   'kind',
   [
     z.strictObject({
+      kind: z.literal('hookPromptHandoff'),
+      messageId: id,
+    }),
+    z.strictObject({
       kind: z.literal('spawned'),
       terminalId: id,
       lastHookAt: z.number().int().min(0),
@@ -223,24 +222,29 @@ export const CoreTerminalClaudeLaunchSettleOutcomeSchema = z.discriminatedUnion(
       planImplementationUserMessageId: id.optional(),
       preserveExistingState: z.boolean().optional(),
     }),
-    // Cleanup or an unexpected exit of a launched terminal: ends the tracked
-    // plan implementation turn this launch carried (`planOutcome`, cancelled
-    // unless the process failed) and, when `exitState` is present, records
-    // the exited runtime state while this sessionKey still owns the tab.
     z.strictObject({
       kind: z.literal('exited'),
       exitState: CoreTerminalClaudeRuntimeStateSchema.optional(),
       planImplementationUserMessageId: id.optional(),
       planOutcome: z.enum(['cancelled', 'failed']).optional(),
     }),
-    // A plan implementation turn's hook-driven progress while the terminal
-    // runs: `started` on its UserPromptSubmit, then its end. The same commit
-    // main's in-process `recordTerminalPlanImplementation` makes.
     z.strictObject({
       kind: z.literal('plan'),
       phase: z.enum(['started', 'completed', 'failed', 'cancelled']),
       planImplementationUserMessageId: id,
     }),
+    z.strictObject({
+      kind: z.literal('progress'),
+      sequence: z.number().int().min(0),
+      state: CoreTerminalClaudeRuntimeStateSchema,
+    }),
+    z.strictObject({
+      kind: z.literal('chatStarted'),
+      firedAt: z.iso.datetime({ offset: true }),
+    }),
+    CoreTerminalClaudeChatOutcomeSchema,
+    CoreTerminalClaudeInputOutcomeSchema,
+    CoreTerminalClaudeLostOutcomeSchema,
   ],
 );
 export type CoreTerminalClaudeLaunchSettleOutcome = z.output<
@@ -261,10 +265,11 @@ export type CoreTerminalClaudeLaunchSettleParams = z.output<
 export const CoreTerminalClaudeLaunchSettleResultSchema = z.strictObject({
   applied: z.boolean(),
   superseded: z.boolean(),
-  // `plan` outcomes: whether the tab still tracks that plan implementation
-  // turn, unsettled (main keeps the turn ID only when it does).
   planMatched: z.boolean().optional(),
   state: CoreTerminalClaudeRuntimeStateSchema.optional(),
+  chat: CoreTerminalClaudeChatFactsSchema.optional(),
+  input: CoreTerminalClaudeInputStatusSchema.optional(),
+  lost: CoreTerminalClaudeLostStatusSchema.optional(),
 });
 export type CoreTerminalClaudeLaunchSettleResult = z.output<
   typeof CoreTerminalClaudeLaunchSettleResultSchema

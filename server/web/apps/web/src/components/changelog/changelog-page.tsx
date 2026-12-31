@@ -26,7 +26,6 @@ export function changelogDescription(appName: string): string {
   return `Release highlights and notes for the ${appName} desktop app.`;
 }
 
-/** Calendar dates are rendered in UTC so a release never shifts a day. */
 export function formatReleaseDate(date: string): string {
   return new Date(`${date}T00:00:00.000Z`).toLocaleDateString('en-US', {
     day: 'numeric',
@@ -38,14 +37,9 @@ export function formatReleaseDate(date: string): string {
 
 export interface ChangelogPageProps {
   readonly appName: string;
-  /** Published, branded entries in descending version order. */
   readonly entries: readonly ReleaseNotesEntry[];
   readonly nextBefore?: string;
   readonly showAllReleases?: boolean;
-  /**
-   * Which shell hosts the page: the marketing shell's sticky header, or the
-   * neutral public shell's header in normal flow.
-   */
   readonly chrome?: 'marketing' | 'plain';
 }
 
@@ -89,11 +83,6 @@ function ReleaseHistoryNavigation({
   );
 }
 
-/**
- * One release (Daniil, 2026-12-02): its date and version on the left,
- * sticky while its notes scroll by, and its notes on the right: the title,
- * the highlights straight under it, and every change behind one toggle.
- */
 function Release({ entry }: { entry: ReleaseNotesEntry }): JSX.Element {
   const anchor = changelogAnchor(entry.version);
   const titleId = `${anchor}-title`;
@@ -107,11 +96,6 @@ function Release({ entry }: { entry: ReleaseNotesEntry }): JSX.Element {
       <LandingGrid>
         <LandingCell className={styles.metaCell} col={[1, 5]}>
           <div className={styles.meta}>
-            {/* The date first, in the body text's style so it lines up with
-                the title's first line, then the version number alone in
-                Geist Mono grey (Daniil, 2026-12-02). The version stays the
-                release's heading and its anchor; its accessible name keeps
-                the word. */}
             {entry.releasedOn ? (
               <p className={styles.date}>
                 <time dateTime={entry.releasedOn}>
@@ -128,9 +112,6 @@ function Release({ entry }: { entry: ReleaseNotesEntry }): JSX.Element {
         </LandingCell>
         <LandingCell className={styles.notesCell} col={[5, 13]}>
           <div className={styles.notes}>
-            {/* The feed's headline as written: new releases follow the title
-                rule (no product name or version, sentence case, no full
-                stop), and older ones keep their sentence. */}
             {entry.headline ? (
               <div className={styles.headline}>
                 <Heading level={3} variant="display">
@@ -138,8 +119,6 @@ function Release({ entry }: { entry: ReleaseNotesEntry }): JSX.Element {
                 </Heading>
               </div>
             ) : null}
-            {/* Straight under the title: no heading and no divider (Daniil,
-                2026-12-02). */}
             {entry.highlights.length > 0 && (
               <div className={styles.highlights}>
                 <ReleaseHighlightsList
@@ -156,11 +135,6 @@ function Release({ entry }: { entry: ReleaseNotesEntry }): JSX.Element {
   );
 }
 
-/**
- * The `/changelog` page (Daniil, 2026-12-02), on the landing grid: the title
- * alone, then the releases a divider apart. Every release starts collapsed,
- * the latest too, so the page scans title by title.
- */
 export function ChangelogPage({
   entries,
   chrome = 'marketing',
@@ -172,8 +146,6 @@ export function ChangelogPage({
       <article data-chrome={chrome} data-testid="changelog-page">
         <LandingGrid className={styles.hero}>
           <LandingCell col={[1, 6]}>
-            {/* Just "Changelog": no badge and no description (Daniil,
-                2026-12-02). */}
             <h1
               className={landingTitleClass({
                 wide: 'display-m',

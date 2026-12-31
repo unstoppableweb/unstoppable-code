@@ -5,7 +5,6 @@ export const BILLING_PAGE_DEFAULT_LIMIT = 3;
 export const BILLING_PAGE_MAX_LIMIT = 24;
 
 const isoDateTimeSchema = z.iso.datetime();
-// Browser billing DTOs preserve Stripe's lowercase ISO currency codes (e.g. "usd").
 const currencySchema = z.string().regex(/^[A-Za-z]{3}$/);
 
 const billingPlanSchema = z.strictObject({
@@ -31,7 +30,6 @@ const pendingCancellationSchema = z.strictObject({
   requestedAt: isoDateTimeSchema.nullable(),
 });
 
-/** Customer-facing projection returned by the browser billing summary routes. */
 export const billingSummarySchema = z.strictObject({
   plan: billingPlanSchema.nullable(),
   status: z.enum(['TRIALING', 'ACTIVE', 'PAST_DUE', 'CANCELED']).nullable(),
@@ -41,7 +39,6 @@ export const billingSummarySchema = z.strictObject({
   upgradeChargeUsd: z.number().finite().nullable().optional(),
   seatCount: z.number().int().nonnegative().nullable(),
   paymentMethod: billingPaymentMethodSchema.nullable(),
-  // Signed: the ledger allows an overdraft.
   walletBalanceUsd: z.number().finite(),
   capabilities: z.array(z.enum(BILLING_CAPABILITIES)),
   trialEndedAt: isoDateTimeSchema.nullable(),
@@ -54,7 +51,6 @@ export const billingSummarySchema = z.strictObject({
 });
 
 const invoiceItemSchema = z.strictObject({
-  /** Opaque UUID cursor derived reversibly from periodStart. */
   invoiceId: z.uuid(),
   number: z.string().min(1).max(64),
   issuedAt: isoDateTimeSchema,

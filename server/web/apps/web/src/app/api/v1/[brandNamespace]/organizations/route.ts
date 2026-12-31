@@ -5,6 +5,10 @@ import {
   type OrganizationApiItem,
 } from '@/lib/canopy-entities';
 import { requireBrandForRoute } from '@/lib/brand';
+import {
+  organizationBotModes,
+  type OrganizationBotModes,
+} from '@/lib/teams/organization-bot-modes';
 import { loadOrganizationRolesForUser } from '@/lib/teams/organization-roles';
 import { v1Route } from '@/lib/observability/api-route';
 import { prisma } from '@/lib/prisma';
@@ -52,8 +56,10 @@ function parseListQuery(searchParams: URLSearchParams): OrganizationsListQuery {
   };
 }
 
+type OrganizationsListItem = OrganizationApiItem & OrganizationBotModes;
+
 export interface OrganizationsListResponse {
-  data: OrganizationApiItem[];
+  data: OrganizationsListItem[];
 }
 
 export const GET = v1Route(
@@ -99,7 +105,10 @@ export const GET = v1Route(
             : []),
         ],
       },
-      include: { _count: { select: { users: true } } },
+      include: {
+        _count: { select: { users: true } },
+        config: { select: { botDefaultMode: true, botMaxMode: true } },
+      },
       orderBy: [{ name: 'asc' }, { externalId: 'asc' }],
       take: query.limit,
     });
@@ -110,14 +119,13 @@ export const GET = v1Route(
     );
 
     const responseBody: OrganizationsListResponse = {
-      // The member count is for the share panel's People with access
-      // (CAN-8242).
-      data: organizations.map((organization) => ({
+      data: organizations.map(({ config, ...organization }) => ({
         ...toOrganizationApiItem(
           organization,
           roles.get(organization.id) ?? null,
         ),
         memberCount: organization._count.users,
+        ...organizationBotModes(config),
       })),
     };
 

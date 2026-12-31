@@ -47,7 +47,6 @@ export interface GitHubRepositorySnapshot {
 
 export interface GitHubSubtreePreflight {
   fileCount: number;
-  /** Null when GitHub omitted at least one blob size. */
   declaredBytes: number | null;
 }
 
@@ -80,9 +79,7 @@ async function responseBytes(
   if (declared !== null && Number(declared) > maxBytes) {
     try {
       await response.body?.cancel();
-    } catch {
-      // The deterministic size error below is authoritative.
-    }
+    } catch {}
     throw new Error(`${subject} exceeds size limit`);
   }
   if (response.body === null) return Buffer.alloc(0);
@@ -97,9 +94,7 @@ async function responseBytes(
       if (totalBytes > maxBytes) {
         try {
           await reader.cancel();
-        } catch {
-          // The deterministic size error below is authoritative.
-        }
+        } catch {}
         throw new Error(`${subject} exceeds size limit`);
       }
       chunks.push(
@@ -215,8 +210,6 @@ function parseTree(value: unknown): GitHubTreeEntry[] {
     if (type !== 'blob' && type !== 'tree' && type !== 'commit') {
       throw new Error('GitHub repository tree contains an invalid entry');
     }
-    // An unrecognized mode on a valid entry type is skipped like a submodule:
-    // it can never be imported, but it must not fail the whole repository.
     const classification = classifyGitHubTreeEntry(type, mode);
     if (classification === null || classification.kind === 'submodule')
       continue;
@@ -318,10 +311,6 @@ export async function extractGitHubArchive(
         (expected.size !== undefined &&
           expected.size > CORE_CAPABILITY_BLOB_MAX_BYTES)
       ) {
-        // Such a file can never pass subtree preflight. Do not retain an
-        // unrelated oversized repository file merely because the archive
-        // contains it; a selected subtree still receives the precise cap
-        // error from inspectGitHubSubtree before readFile is called.
         return;
       }
       const bytes = await entry.bytes();
@@ -341,7 +330,6 @@ export async function extractGitHubArchive(
   return files;
 }
 
-/** Resolve an unauthenticated public GitHub source to one immutable commit. */
 export async function fetchGitHubRepositorySnapshot(
   source: GitHubMarketplaceSourceSpec,
   fetchImpl: MarketplaceFetch = fetch,
@@ -401,7 +389,6 @@ export async function fetchGitHubRepositorySnapshot(
   };
 }
 
-/** Restricts a subtree read to the paths a plugin actually materializes. */
 export type GitHubSubtreeFilter = (relativePath: string) => boolean;
 
 function subtreeEntries(
@@ -417,10 +404,6 @@ function subtreeEntries(
   );
 }
 
-/**
- * Validate a subtree and compute its declared resource cost without fetching
- * any blob bodies. Symlinks are intentionally excluded and never followed.
- */
 export function inspectGitHubSubtree(
   snapshot: GitHubRepositorySnapshot,
   root: string,
@@ -464,7 +447,6 @@ export function inspectGitHubSubtree(
   };
 }
 
-/** Read a path-contained subtree by value without following symlinks. */
 export async function readGitHubSubtree(
   snapshot: GitHubRepositorySnapshot,
   root: string,

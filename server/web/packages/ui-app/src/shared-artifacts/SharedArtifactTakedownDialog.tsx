@@ -1,8 +1,11 @@
 'use client';
 
 import { useId, useRef, useState, type JSX } from 'react';
-import type { SharedArtifactsClient } from '@canopy/app-core';
-import type { SharedArtifact } from '@canopy/protocol/canopy-core';
+import {
+  SharedArtifactsClientError,
+  type SharedArtifactsClient,
+} from '@canopy/app-core';
+import type { AnySharedArtifact } from '@canopy/protocol/canopy-core';
 import {
   MAX_SHARED_ARTIFACT_REPORT_DETAIL_LENGTH,
   SHARED_ARTIFACT_REPORT_REASONS,
@@ -26,17 +29,11 @@ import {
 } from './shared-artifact-failure-copy';
 import { newSharedArtifactIdempotencyKey } from './shared-artifact-view-model';
 
-/**
- * Take an artifact down, or restore it (CAN-8018). Shown only when the
- * server's `permissions.canTakedown` says so; the server authorizes every
- * call again. Taking down needs a reason and takes an optional note; restore
- * takes only the note. One idempotency key covers retries of the same
- * input, so a double submit applies once.
- */
 export function SharedArtifactTakedownDialog({
   client,
   artifactId,
   mode,
+  live = false,
   onDone,
   onReload,
   onCancel,
@@ -44,9 +41,8 @@ export function SharedArtifactTakedownDialog({
   readonly client: SharedArtifactsClient;
   readonly artifactId: string;
   readonly mode: 'take_down' | 'restore';
-  /** Receives the updated artifact. */
-  readonly onDone: (artifact: SharedArtifact) => void;
-  /** The artifact is gone or changed state: load it again. */
+  readonly live?: boolean;
+  readonly onDone: (artifact: AnySharedArtifact) => void;
   readonly onReload: () => void;
   readonly onCancel: () => void;
 }): JSX.Element {
@@ -74,11 +70,14 @@ export function SharedArtifactTakedownDialog({
     setBusy(true);
     setError(null);
     try {
-      const updated = await client.takedown({
-        artifactId,
-        action,
-        idempotencyKey: keyRef.current.key,
-      });
+      const step = { artifactId, action, idempotencyKey: keyRef.current.key };
+      let updated: AnySharedArtifact;
+      if (!live) updated = await client.takedown(step);
+      else if (client.live === undefined)
+        throw new SharedArtifactsClientError({
+          kind: 'capability_unavailable',
+        });
+      else updated = await client.live.takedown(step);
       keyRef.current = null;
       onDone(updated);
     } catch (failure) {

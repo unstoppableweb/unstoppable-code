@@ -20,7 +20,6 @@ const PULL_REQUEST_URL =
   /^https:\/\/github\.com\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)(?:[/?#].*)?$/;
 const PULL_REQUEST_REF = /^([^/\s]+)\/([^/#\s]+)#(\d+)$/;
 
-/** A pull request URL or `owner/repository#number`, as its parts. */
 export const pullRequestReferenceSchema = z
   .string()
   .min(1)
@@ -45,11 +44,6 @@ export const pullRequestReferenceSchema = z
     return parsed.data;
   });
 
-/**
- * One review posted to its pull request as the GitHub App. The approval facts
- * are the agent's own report about its review; the server checks the pull
- * request's state, head and the requester's access itself.
- */
 export const pullRequestReviewActionSchema = z
   .strictObject({
     type: z.literal('pull_request.review.publish'),
@@ -64,19 +58,11 @@ export const pullRequestReviewActionSchema = z
       .max(REVIEW_PUBLISH_MAX_REPLIES)
       .default([]),
     reviewedHead: ReviewPublishReviewedHeadSchema,
-    // Required, never defaulted: false is the value that allows approval.
     reviewedUncommitted: z.boolean(),
-    // The same bounds as the operation's approval facts: the server never
-    // refuses a value this accepts; anything but an integer 1-10 never approves.
     verdict: z.string().max(64),
     score: z.number().nullable(),
     complete: z.boolean(),
   })
-  // Refused before the port, so nothing is sent: the request would exceed
-  // what the hosts send (the pipeline step fits reviews within the same).
-  // The bound covers the review itself; the owner, pull request, facts and
-  // `_meta` add a little, with the same headroom below the hosts' request
-  // limits as the pipeline step.
   .refine(
     (action) =>
       new TextEncoder().encode(
@@ -96,7 +82,6 @@ export type PullRequestReviewAction = z.output<
   typeof pullRequestReviewActionSchema
 >;
 
-/** The publication the port sends; the host adds the owner and the key. */
 export interface AgentReviewPublishRequest {
   pr: { owner: string; repo: string; number: number };
   reviewedHead: string;

@@ -66,7 +66,6 @@ interface Cursor {
   revision: number;
 }
 
-/** A neutral retained-run backend. Cursors are opaque, per-store capabilities, not grants. */
 export function createConformanceTranscriptStore(
   world: ConformanceWorld,
 ): ConformanceTranscriptStore {

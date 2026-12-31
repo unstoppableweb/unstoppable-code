@@ -7,7 +7,6 @@ import {
   RESERVED_GROUP_SCOPES,
 } from './scopes';
 
-/** Builds RFC 8414 authorization-server metadata for the configured issuer. */
 export function authorizationServerMetadata(
   identity: OAuthServerIdentity,
 ): Record<string, unknown> {
@@ -44,7 +43,6 @@ export function authorizationServerMetadata(
   };
 }
 
-/** Builds RFC 9728 metadata for one hosted MCP resource. */
 export function protectedResourceMetadata(
   identity: OAuthServerIdentity,
   server: HostedMcpServer,

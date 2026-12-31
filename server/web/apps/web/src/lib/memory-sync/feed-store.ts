@@ -36,17 +36,6 @@ import {
   memoryScopeRecord,
 } from './scope-store';
 
-/*
- * The change feed (CAN-5183, contract section 9). A page is read in one
- * repeatable-read snapshot: the scope's head and every entry at or below it
- * are visible together, so a page never skips an entry that a concurrent
- * write or retention pass is changing. A cursor from another feed generation,
- * from beyond the head, or from before what retention kept needs a snapshot
- * (`memory_cursor_expired`). A page stops before the entry that would take
- * it past the byte target, but always holds its first entry, which the commit
- * size limits keep within the hard maximum.
- */
-
 const WIRE_REMOVAL_REASON: Readonly<
   Record<DbMemoryNoteRemovalReason, 'tombstoned' | 'superseded' | 'withheld'>
 > = {
@@ -198,10 +187,6 @@ async function pageChanges(
   return { changes, lastSeq, cut: false };
 }
 
-/**
- * The changes after `cursor`, oldest first, up to `limit` entries and the page
- * byte target.
- */
 export async function readMemoryChangesPage(input: {
   readonly scope: MemoryScopeAddress;
   readonly cursor: string;

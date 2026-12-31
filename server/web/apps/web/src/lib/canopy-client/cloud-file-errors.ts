@@ -1,7 +1,3 @@
-/**
- * A repository worktree with no chat (REG-3022, D2) has nothing to address:
- * its sandbox is reached through a chat's routes and credentials.
- */
 export const CHATLESS_WORKTREE_MESSAGE = 'Start a chat in this worktree first.';
 
 export class CloudFileRequestError extends Error {

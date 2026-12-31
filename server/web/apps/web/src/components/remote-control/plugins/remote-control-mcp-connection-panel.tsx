@@ -93,8 +93,6 @@ import dynamic from 'next/dynamic';
 
 const NO_ACCOUNTS: readonly AccountMcpConnection[] = [];
 
-// The panel is in the signed-in layout (Getting started), so a static import
-// put the whole Try it launcher on every route's first load (CAN-4359).
 const WebTryItPrimaryCta = dynamic(
   () =>
     import('./web-try-it-primary-cta').then(
@@ -103,7 +101,6 @@ const WebTryItPrimaryCta = dynamic(
   { ssr: false },
 );
 
-// Editing is opened explicitly; keep its custom-server form off first load.
 const RemoteControlMcpConnectionEditDialog = dynamic(
   () =>
     import('./remote-control-mcp-connection-edit-dialog').then(
@@ -112,25 +109,17 @@ const RemoteControlMcpConnectionEditDialog = dynamic(
   { ssr: false },
 );
 
-/** One MCP server the Marketplace manages at the account level. */
 export interface RemoteControlMcpPanelServer {
-  /** Stable identity: the unified entry id the row rendered. */
   key: string;
   name: string;
   description: string;
   curated: CuratedMcpServerEntry | null;
   connection: AccountMcpConnection | null;
   accountConnections?: readonly AccountMcpConnection[];
-  /** Desktop installs of the same server, shown read-only. */
   deviceCopies: McpServerIndexEntry[];
   connections?: readonly UnifiedEntryConnection[];
 }
 
-/**
- * Whether a Marketplace row opens this panel instead of a desktop detail
- * route: curated catalog rows and account connection rows, neither of which
- * the desktop relay can serve.
- */
 export function opensMcpConnectionPanel(
   entry: UnifiedPluginEntry,
   rows: readonly McpServerIndexEntry[],
@@ -143,10 +132,6 @@ export function opensMcpConnectionPanel(
   );
 }
 
-/**
- * Resolves a Marketplace row against the merged MCP rows and the curated
- * catalog. Null when the row is not an account-level server or has gone.
- */
 export function resolveRemoteControlMcpPanelServer(
   entry: Pick<UnifiedPluginEntry, 'id' | 'ref' | 'integration'>,
   rows: readonly McpServerIndexEntry[],
@@ -185,8 +170,6 @@ export function resolveRemoteControlMcpPanelServer(
   if (!account?.accountConnection) return null;
   const serverKey = account.accountConnection.serverKey;
   return {
-    // Every account of this connector, so Add to project replaces the others
-    // (CAN-6229) and the account controls see them all.
     accountConnections: rows.flatMap((row) =>
       row.scope === 'account' && row.accountConnection?.serverKey === serverKey
         ? [row.accountConnection]
@@ -237,17 +220,10 @@ function statusLabel(name: string, state: McpConnectionState): string {
 
 const DISCONNECT_FAILED = 'Couldn’t disconnect. Try again.';
 
-/**
- * Where a desktop-only server connects (REG-3035): a provider connector links
- * through the user's Claude or Codex account; a server the catalog marks
- * desktop only signs in from the desktop app itself.
- */
 function desktopOnlyNotice(
   curated: CuratedMcpServerEntry | null,
   connection: AccountMcpConnection | null,
 ): string {
-  // A connection made before the server was marked desktop only still holds a
-  // credential; cloud chats no longer use it, but the user can revoke it.
   if (hasLiveConnection(connection))
     return 'Cloud chats can’t use this server anymore. Connect it from the desktop app, or disconnect it here.';
   return curated && curatedMcpProviderOnly(curated)
@@ -255,7 +231,6 @@ function desktopOnlyNotice(
     : 'Connect this server from the desktop app.';
 }
 
-/** A connection that still holds or awaits a credential the user can revoke. */
 function hasLiveConnection(
   connection: AccountMcpConnection | null,
 ): connection is AccountMcpConnection {
@@ -292,9 +267,7 @@ interface McpPanelDetailsProps {
   name: string;
   state: McpConnectionState;
   connection: AccountMcpConnection | null;
-  /** The catalog endpoint the connection uses, when the panel can name it. */
   endpoint: CuratedMcpUrlOption | null;
-  /** Sign-in was handed to a new tab and has not come back yet. */
   signInPending: boolean;
   providerStatus?: InstalledEntryStatusState;
   versions?: ReactNode;
@@ -335,9 +308,6 @@ function McpPanelDetails({
     ) : (
       statusLabel(name, state)
     );
-  // In an account's row, as on desktop: no label column, and only a status
-  // the row doesn't already say (CAN-8552). The connection's endpoint, server
-  // and headers are in Edit, and Other versions on the page.
   if (inAccountRow)
     return state === 'connected' &&
       !signInPending &&
@@ -386,16 +356,10 @@ interface McpPanelProjectsProps {
   serverRef: McpServerSelectionRef;
   workspaces: readonly McpWorkspaceTarget[];
   state: McpConnectionState;
-  /** The account connection shown, if any. */
   connectionId: string | null;
-  /** The person's other accounts of this connector, by configuration. */
   otherAccountConfigIds: readonly string[];
 }
 
-/**
- * Signing in never adds the server to a project; this says where it is on
- * and offers to add it, ahead of the tools once it is signed in.
- */
 function McpPanelProjects({
   serverRef,
   workspaces,
@@ -518,7 +482,6 @@ function McpPanelAccount({
   );
 }
 
-/** Disconnect state for the panel's header action and its body error. */
 function useMcpPanelDisconnect(
   connectionId: string | undefined,
   onRefresh: () => Promise<unknown>,
@@ -561,28 +524,13 @@ interface RemoteControlMcpConnectionPanelProps {
   startRequests?: AccountMcpStartRequests;
   shareAction?: MarketplaceShareAction;
   server: RemoteControlMcpPanelServer;
-  /** The synced desktop's name, when the store reported one. */
   desktopName: string | null;
-  /** False for guests, who have no account to connect with. */
   canConnect: boolean;
   onRefresh: () => Promise<void>;
   onClose: () => void;
-  /**
-   * Cloud projects the server can be added to, the last open one first.
-   * Signing in never adds it to one; the panel offers that separately.
-   */
   workspaces?: readonly McpWorkspaceTarget[];
 }
 
-/**
- * Connect, manage, or disconnect one account MCP server from the web
- * Marketplace (REG-3007). Connecting only signs in: the connection lives on
- * the account, and chats use the server once it is in a project's default
- * plugins or turned on in the chat. A server with more than one endpoint asks
- * which one before it connects (REG-3034). Setup only the desktop can collect
- * (an OAuth app of the user's own) points there instead of being asked for
- * here.
- */
 export function RemoteControlMcpConnectionPanel(
   props: RemoteControlMcpConnectionPanelProps,
 ): JSX.Element {
@@ -625,7 +573,6 @@ function RemoteControlMcpConnectionDetail({
   signIn,
   onSelectAccount,
 }: RemoteControlMcpConnectionPanelProps & {
-  /** Shows another of the person's accounts in this panel. */
   onSelectAccount: (connectionId: string) => void;
 }): JSX.Element {
   const state = connectionState(server);
@@ -651,8 +598,6 @@ function RemoteControlMcpConnectionDetail({
     startRequests,
   });
   const baseStart = signIn ?? ownedStart;
-  // Where a new account goes once signed in (CAN-8552): beside the first
-  // account's sign-in, and in Add another account.
   const placementScope = useWebMcpSignInPlacementScope(
     canConnect && server.curated && state !== 'desktop_only'
       ? target.serverKey
@@ -715,7 +660,6 @@ function RemoteControlMcpConnectionDetail({
     () => ({ serverId: target.serverKey, configId: target.configId }),
     [target.configId, target.serverKey],
   );
-  // Desktop only blocks new sign-ins, never revoking one made before it.
   const disconnectable =
     state === 'connected' ||
     state === 'reauth_required' ||
@@ -724,8 +668,6 @@ function RemoteControlMcpConnectionDetail({
     canConnect && state !== 'desktop_only' ? connection : null;
   const canDisconnect = canConnect && connection !== null && disconnectable;
   const [confirmingDisconnect, setConfirmingDisconnect] = useState(false);
-  // Add another account, Rename and Make default (CAN-6226), for a curated
-  // connector the person already holds an account of.
   const addTemplate = useMemo(
     (): AccountMcpConnectionTarget | null =>
       canConnect &&
@@ -736,9 +678,6 @@ function RemoteControlMcpConnectionDetail({
         : null,
     [canConnect, server.accountConnections, server.curated, server.key, state],
   );
-  // A row's Sign in runs on the open account through the panel's own
-  // controller and target, so the row and the panel share one sign-in, and
-  // opens any other account first.
   const rowSignIn = useMemo(
     () =>
       canConnect && server.curated && state !== 'desktop_only'
@@ -759,8 +698,6 @@ function RemoteControlMcpConnectionDetail({
       target,
     ],
   );
-  // Remove, Rename and Make default stay offered where Add isn't, such as a
-  // connector only the desktop signs in to.
   const accountActions = useRemoteControlMcpAccountActions({
     manageable:
       canConnect &&
@@ -784,7 +721,6 @@ function RemoteControlMcpConnectionDetail({
   const { savedAdd, recovery, connectionRecovery } = useMcpSavedAdd(
     startRequests,
     target.serverKey,
-    // The exact-link panel has no account list.
     server.accountConnections === undefined ? target.configId : undefined,
   );
   const accountConnections = server.accountConnections ?? [];
@@ -803,8 +739,6 @@ function RemoteControlMcpConnectionDetail({
     savedAdd !== undefined &&
     (accountConnections.length === 0 ||
       (stalePendingId !== undefined && connection?.id === stalePendingId));
-  // Adding an account to a project replaces the connector's other accounts
-  // there (CAN-6229).
   const otherAccountConfigIds = useMemo(
     (): readonly string[] =>
       (server.accountConnections ?? []).flatMap((account) =>
@@ -824,8 +758,6 @@ function RemoteControlMcpConnectionDetail({
     />
   );
 
-  // With an accounts list, these describe the account it shows and sit in
-  // its row; otherwise they are the panel's own.
   const details = (
     <McpPanelDetails
       name={server.name}
@@ -878,8 +810,6 @@ function RemoteControlMcpConnectionDetail({
       <DialogModal
         onClose={onClose}
         title={server.name}
-        // The standard action bar in the title bar, before close:
-        // [Disconnect] [Edit] [Share] [Sign in].
         topRightActions={
           <DetailActionBar
             dataTestId="remote-control-mcp-panel-actions"
@@ -927,9 +857,6 @@ function RemoteControlMcpConnectionDetail({
                 />
               ) : undefined
             }
-            // An account that can connect keeps the connect flow, with its
-            // endpoint choice and waiting state, as the Install primary.
-            // Everyone else gets Try it (CAN-4359).
             primary={
               awaitingAccountRead ? undefined : signsIn ? (
                 <AccountMcpConnectionButtons
@@ -991,9 +918,6 @@ function RemoteControlMcpConnectionDetail({
                         }
                       : undefined
                   }
-                  // Connecting happens above for an account that can; a
-                  // guest or a desktop-only server tries with the catalog
-                  // identity, never a silent connect.
                   installation={
                     state === 'connected' || connection?.status === 'CONNECTED'
                       ? 'installed'
@@ -1080,7 +1004,6 @@ function RemoteControlMcpConnectionDetail({
               {deviceCopyNote}
               {firstPlacementScope && signsIn ? (
                 <McpSignInPlacementPicker
-                  // A first account replaces no one.
                   offer={{
                     scopeLabel: firstPlacementScope.scopeLabel,
                     holderName: null,

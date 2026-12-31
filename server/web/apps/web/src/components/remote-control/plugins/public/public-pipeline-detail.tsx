@@ -32,25 +32,14 @@ export interface PublicPipelineDetailBodyProps {
     | 'package'
     | 'authorUsername'
   >;
-  /** The parsed definition, or `null` when the content cannot be displayed. */
   projection: PublicPipelineDefinition | null;
-  /**
-   * Set when the page serves a member-scoped read instead of a public
-   * snapshot: the owner's name, or `null` when the share reports none.
-   */
   scopedOwnerName?: string | null;
   audience: 'PUBLIC' | 'TEAM' | 'ORGANIZATION';
-  /** False on mobile browsers, which have no share handler. */
   showDesktopCta: boolean;
-  /** The signed-in account already saved this pinned version. */
   hasSavedCopy: boolean;
   brand: Pick<WebBrandRuntime, 'internalName' | 'displayName' | 'web'>;
 }
 
-/**
- * A shared pipeline's detail: identity, the install action pinned to the
- * snapshot on the page, its definition and package contents.
- */
 export function PublicPipelineDetailBody({
   shareId,
   share,
@@ -72,15 +61,11 @@ export function PublicPipelineDetailBody({
         audience={audience}
         label={hasSavedCopy ? 'Try now' : 'Install'}
         intent={hasSavedCopy ? 'try' : 'install'}
-        // Pin exactly the snapshot rendered on this page. A republish
-        // between review and install is rejected rather than followed.
         expectedPipelineContentHash={share.pinnedContentHash}
         expectedDistributionMode={share.distributionMode}
         {...(share.distributionMode === 'package' && share.package
           ? {
               expectedPackageDigest: share.package.digest,
-              // Keep the link parseable by released v1 desktop clients. The
-              // HTTP capability header gates publisherNotes and returns 426.
               packageVersion: 1 as const,
             }
           : {})}
@@ -95,10 +80,6 @@ export function PublicPipelineDetailBody({
       )}
     </div>
   ) : null;
-  // A definition-only share installs without its dependencies, so its warning
-  // must sit immediately next to the install action rather than in the shell
-  // header where the action would be read without it. Packaged shares place
-  // their actions in the aside.
   const definitionOnly = share.distributionMode === 'definition_only';
 
   return (
@@ -199,8 +180,6 @@ export function PublicPipelineDetailBody({
             </p>
           )}
         </section>
-        {/* Packaged dependency and setup metadata is secondary to the pipeline
-      itself, so it follows the complete projection as a compact row. */}
         {share.distributionMode === 'package' && (
           <CapabilityPackageSummarySection
             entity="pipeline"

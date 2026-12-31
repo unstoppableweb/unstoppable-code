@@ -139,7 +139,6 @@ function artifactOwner(row: ArtifactOwnerRow): ArtifactOwner {
   return { userOwned: true };
 }
 
-/** Loaded lazily, as prisma is: importing it loads the database client. */
 async function ownerFilter(
   context: ServerAuthorizedToolContext,
   access: 'read' | 'write',
@@ -148,11 +147,6 @@ async function ownerFilter(
   return target.organizationOwnerFilter(context, access);
 }
 
-/**
- * Authorship alone lets the profile service publish an artifact, so an
- * organization-owned one is also held to this connection's organization
- * inclusions and that organization's external-agent policy.
- */
 async function artifactReachable(
   owner: ArtifactOwner,
   filter: ReturnType<typeof organizationOwnerFilter>,
@@ -199,7 +193,6 @@ async function resolveOwnedArtifact(
   return source && { title: source.name, owner: artifactOwner(source) };
 }
 
-/** The owners of listed artifacts, keyed by kind and id; missing rows are left out. */
 async function listedArtifactOwners(
   userId: number,
   items: readonly { kind: ArtifactPathKind; id: string }[],
@@ -537,8 +530,6 @@ async function reconcileArtifactSet(
     }
     return null;
   } catch {
-    // Reconciliation never repeats the mutation. An unavailable or ambiguous
-    // snapshot remains unknown so the caller must not infer success.
     return null;
   }
 }
@@ -680,8 +671,6 @@ export const accountPublicArtifactSet = defineTool({
   reconcile: reconcileArtifactSet,
   run: async (input, context) => {
     try {
-      // The run can come long after prepare, behind a confirmation, so check
-      // the owner again here.
       const artifact = await resolveOwnedArtifact(
         context,
         input.kind,

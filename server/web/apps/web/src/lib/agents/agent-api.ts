@@ -57,7 +57,6 @@ export const CUSTOM_AGENT_INCLUDE = {
     select: {
       externalId: true,
       pinnedContentHash: true,
-      // CAN-10044 P5: what the link pins is compared with the Agent's pins.
       pinnedAgent: true,
       createdAt: true,
       updatedAt: true,

@@ -1,18 +1,6 @@
-/**
- * Stable identity for ordinary Portal tool parts, so every merge keeps a live
- * result's output locator on the occurrence that canonical admission proved,
- * and never lends it to another call that reuses the same provider tool id.
- * Browser-safe and pure: the web server, the browser shell and the shared
- * chat store use the same rules.
- */
 import type { RemoteControlChatPart } from './index';
 
-/** Upper bound on {@link RemoteControlToolOccurrence.id}. */
 export const REMOTE_CONTROL_TOOL_OCCURRENCE_ID_MAX_LENGTH = 512;
-/**
- * The canonical call (or, for an unpaired result, result) block a visible tool
- * part shows, and the admission revision of its read target.
- */
 export interface RemoteControlToolOccurrence {
   readonly id: string;
   readonly revision: number;
@@ -22,8 +10,6 @@ export type RemoteControlToolOutputLocator = NonNullable<
   RemoteControlChatPart['outputLocator']
 >;
 
-// Printable ASCII without spaces: canonical row ids are generated, so this
-// alphabet survives event sanitization unchanged.
 const OCCURRENCE_ID_ALPHABET = /^[\x21-\x7e]+$/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -42,12 +28,6 @@ function isRevision(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
-/**
- * The occurrence id of a canonical block: its row id and absolute block
- * ordinal. Live admission and the persisted projection derive it the same
- * way, before display rows converge. Undefined when the id is not
- * representable, which leaves the part unkeyed and preview-only.
- */
 export function remoteControlToolOccurrenceId(
   rowId: string,
   blockOrdinal: number,
@@ -57,7 +37,6 @@ export function remoteControlToolOccurrenceId(
   return isOccurrenceId(id) ? id : undefined;
 }
 
-/** A validated occurrence, or undefined. Extra fields are rejected. */
 export function readRemoteControlToolOccurrence(
   value: unknown,
 ): RemoteControlToolOccurrence | undefined {
@@ -71,7 +50,6 @@ export function readRemoteControlToolOccurrence(
   return { id: value.id, revision: value.revision };
 }
 
-/** A validated output locator, or undefined. */
 export function readRemoteControlToolOutputLocator(
   value: unknown,
 ): RemoteControlToolOutputLocator | undefined {
@@ -110,7 +88,6 @@ function toolUseIdOf(part: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
-/** A tool part's validated occurrence; undefined for every other part. */
 export function remoteControlToolPartOccurrence(
   part: unknown,
 ): RemoteControlToolOccurrence | undefined {
@@ -119,10 +96,6 @@ export function remoteControlToolPartOccurrence(
     : undefined;
 }
 
-/**
- * Where a part keeps its result locator: on a standalone result, or on a
- * paired call's folded `data.result`.
- */
 function readPartLocator(
   part: Record<string, unknown>,
 ): RemoteControlToolOutputLocator | undefined {
@@ -142,7 +115,6 @@ function withPartLocator(
   if (toolKind(part) === 'tool_result')
     return { ...part, outputLocator: locator };
   const data = isRecord(part.data) ? part.data : undefined;
-  // A call without a folded result has nowhere to show a result locator.
   if (!data || !isRecord(data.result)) return part;
   return {
     ...part,
@@ -160,12 +132,6 @@ function sameLocator(
   );
 }
 
-/**
- * Combine two frames of the same occurrence. The incoming frame wins, except
- * that its read metadata never regresses: a frame without a locator keeps the
- * existing one and its revision, and a conflicting locator replaces it only
- * at a newer revision.
- */
 function mergeSameOccurrence(existing: unknown, incoming: unknown): unknown {
   if (!isRecord(existing) || !isRecord(incoming)) return incoming;
   const held = readRemoteControlToolOccurrence(existing.occurrence);
@@ -176,7 +142,6 @@ function mergeSameOccurrence(existing: unknown, incoming: unknown): unknown {
   }
   const nextLocator = readPartLocator(incoming);
   if (nextLocator && next) {
-    // The same target never moves its revision backwards.
     if (sameLocator(nextLocator, heldLocator))
       return next.revision >= held.revision
         ? incoming
@@ -203,7 +168,6 @@ function occurrenceKey(part: unknown): string | undefined {
     : undefined;
 }
 
-/** How many parts of each kind and tool id a frame carries, keyed or not. */
 function countLegacyKeys(parts: readonly unknown[]): Map<string, number> {
   const counts = new Map<string, number>();
   for (const part of parts) {
@@ -213,10 +177,6 @@ function countLegacyKeys(parts: readonly unknown[]): Map<string, number> {
   return counts;
 }
 
-/**
- * Occurrence ids of calls that already carry their folded result, so a fold
- * can drop a separate result part for the same occurrence that a merge kept.
- */
 export function foldedRemoteControlToolOccurrenceIds(
   parts: readonly unknown[],
 ): Set<string> {
@@ -230,7 +190,6 @@ export function foldedRemoteControlToolOccurrenceIds(
   return ids;
 }
 
-/** Whether a part is a standalone result its call has already folded in. */
 export function isFoldedRemoteControlToolResult(
   part: unknown,
   folded: ReadonlySet<string>,
@@ -241,25 +200,10 @@ export function isFoldedRemoteControlToolResult(
 }
 
 export interface RemoteControlChatPartMergeOptions {
-  /** The caller's existing key for every part that is not keyed by occurrence. */
   readonly legacyKey: (part: unknown) => string;
-  /** The caller's existing same-key resolution (timers, delegation cards). */
   readonly mergeMatched: (existing: unknown, incoming: unknown) => unknown;
 }
 
-/**
- * Union two part lists of one message, as the server cache and the browser
- * shell already do, with tool parts keyed by occurrence when they have one:
- *
- * - The same occurrence matches and keeps its read metadata
- *   ({@link mergeSameOccurrence}).
- * - Different occurrences never exchange read metadata, even with one tool id.
- * - An unkeyed tool part upgrades the one keyed part of its kind and tool id
- *   in place, when it is also the frame's only part of that kind and tool id. With several, it cannot be attributed and is dropped; the keyed
- *   parts stay as they were.
- * - A keyed part replaces the unkeyed part of its kind and tool id in place.
- * - Every other part keeps the caller's existing behavior.
- */
 export function mergeRemoteControlChatPartLists(
   existing: readonly unknown[],
   incoming: readonly unknown[],
@@ -287,8 +231,6 @@ export function mergeRemoteControlChatPartLists(
       continue;
     }
     if (occurrence) {
-      // A keyed frame of a part first seen unkeyed takes its place, as the
-      // same key did before; later unkeyed frames then find it by occurrence.
       const legacyKey = options.legacyKey(part);
       const legacyIndex = indexes.get(legacyKey);
       if (legacyIndex !== undefined && !occurrenceKey(merged[legacyIndex])) {
@@ -299,8 +241,6 @@ export function mergeRemoteControlChatPartLists(
       }
     } else {
       const legacy = legacyToolKey(part);
-      // Only the frame's one part of its kind and tool id can be the keyed
-      // part's later frame; a sibling beside it is another occurrence.
       const candidates =
         legacy && incomingCounts.get(legacy) === 1
           ? keyed.get(legacy)
@@ -320,13 +260,6 @@ export function mergeRemoteControlChatPartLists(
   return merged;
 }
 
-/**
- * Carry read metadata into a replacement frame of the same message, as the
- * shared chat store replaces a message on every event. Keyed parts match by
- * occurrence. An unkeyed part matches a keyed one only when each side has
- * exactly one part of its kind and tool id, keyed or not; any other ambiguity
- * gains nothing. Parts absent from the incoming frame stay absent.
- */
 export function retainRemoteControlToolPartMetadata(
   existing: readonly RemoteControlChatPart[],
   incoming: readonly RemoteControlChatPart[],
@@ -369,13 +302,6 @@ function isRemoteControlChatPartRecord(
   return isRecord(value) && typeof value.kind === 'string';
 }
 
-/**
- * Pair each result with its call. A result that names an occurrence pairs
- * with the unmatched call of that occurrence; otherwise each result consumes
- * the nearest preceding unmatched call of its tool id that is not keyed to a
- * different occurrence. Indices identify occurrences, not potentially
- * duplicated provider tool ids.
- */
 export function pairToolResultOccurrences<T>(
   items: readonly T[],
   identify: (item: T) =>
@@ -410,7 +336,6 @@ export function pairToolResultOccurrences<T>(
         callOccurrence === wanted
       ) {
         if (wanted !== undefined && callOccurrence === undefined) {
-          // An unkeyed call is only a fallback for a keyed result.
           if (position < 0) position = at;
           continue;
         }

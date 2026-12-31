@@ -1,17 +1,5 @@
 'use client';
 
-/**
- * The New Bot setup's "How should I start working?" step (CAN-10622): one
- * block of three choices. Messages are always on; On a schedule uses the
- * Schedules tab's preset picker, with a cron field for Custom, and shows the
- * routine Turn on would start;
- * When something happens shows the Triggers tab's sources and events, with a
- * source's setup in place of its events while it needs one. Telegram sits
- * with them (CAN-10623): its one event is Answer Telegram messages, and its
- * setup is the Triggers tab's Telegram step. Nothing turns on
- * until Turn on, and the host does the writing: this only shows the choice,
- * what the host read, and each part's last result.
- */
 import { useEffect, useRef, useState, type JSX, type ReactNode } from 'react';
 import { BOT_TRIGGER_EVENT_KINDS } from '@canopy/protocol/bots/bot-triggers';
 import {
@@ -43,7 +31,6 @@ import { SOURCE_GLYPHS } from './triggers/BotTriggersPanel';
 const COPY = BOT_START_COPY;
 const PICKER_COPY = BOT_SCHEDULES_COPY.picker;
 
-/** The sources step 4 offers, in the chips' order. */
 export const BOT_START_SOURCES: readonly BotStartSource[] = [
   'github',
   'linear',
@@ -52,10 +39,8 @@ export const BOT_START_SOURCES: readonly BotStartSource[] = [
   'webhook',
 ];
 
-/** Telegram's one event: Answer Telegram messages. */
 const TELEGRAM_EVENT = 'messages';
 
-/** The events ticked for a source. */
 export function botStartTicked(
   value: BotStartChoice,
   source: BotStartSource,
@@ -75,10 +60,8 @@ function withTicked(
     : { ...value, triggers: { ...value.triggers, [source]: events } };
 }
 
-/** The preset a newly ticked schedule starts from. */
 export const BOT_START_DEFAULT_SCHEDULE = '0 9 * * 1-5';
 
-/** A source's events, with the Triggers tab's labels. */
 export function botStartEvents(
   source: BotStartSource,
 ): readonly { readonly id: string; readonly label: string }[] {
@@ -89,56 +72,39 @@ export function botStartEvents(
   return kinds.map((kind) => ({ id: kind, label: labels[kind] ?? kind }));
 }
 
-/** A source that can't start the Bot yet, and its one setup step. */
 export interface BotStartSetup {
-  /** Telegram's names a computer, inside the replay mask. */
   readonly title: ReactNode;
   readonly line: ReactNode;
-  /** The setup's control: a button or the host's picker. */
   readonly action?: ReactNode;
 }
 
-/** The routine Turn on would start, as the host read it. */
 export type BotStartRoutine =
   | { readonly kind: 'loading' }
   | { readonly kind: 'unreadable' }
   | {
-      /** `held`: the template's routine, off until Turn on. `new`: added. */
       readonly kind: 'held' | 'new';
       readonly name: string;
       readonly prompt: string;
     };
 
-/** A part of the last Turn on that failed. */
 export interface BotStartPartFailure {
   readonly part: keyof typeof BOT_START_COPY.parts;
   readonly reason: keyof typeof BOT_START_COPY.failed;
-  /** Main's own words, when it gave any. */
   readonly message?: string;
 }
 
 export interface BotStartOptionsProps {
   readonly value: BotStartChoice;
   readonly onChange: (next: BotStartChoice) => void;
-  /** Whether Bot triggers are released here; off, there is no trigger row. */
   readonly triggersShown: boolean;
-  /** The sources offered here, in the chips' order; all by default. */
   readonly sources?: readonly BotStartSource[];
   readonly timeOptions: (keep: string) => readonly SelectOption[];
   readonly timeZoneNote: string;
-  /**
-   * Why a schedule's cron can't be saved, as the host's scheduler reads it
-   * (syntax, or no run ahead); null when it can. Turn on waits for it, and
-   * Custom's field shows it.
-   */
   readonly cronProblem: (expression: string) => Promise<string | null>;
-  /** Null when the source can start the Bot now. */
   readonly setupFor: (source: BotStartSource) => BotStartSetup | null;
-  /** A line under a ready source's events (Gmail's connector). */
   readonly noteFor?: (source: BotStartSource) => ReactNode;
   readonly routine: BotStartRoutine;
   readonly failures: readonly BotStartPartFailure[];
-  /** Try again: only the failed parts, as sent. Null when it can't. */
   readonly onRetry: (() => void) | null;
   readonly busy: boolean;
   readonly onTurnOn: () => void;
@@ -157,7 +123,6 @@ function sourceName(source: BotStartSource): string {
     : BOT_TRIGGERS_COPY.sources[source];
 }
 
-/** The first ticked source that still needs its setup, if any. */
 export function botStartBlockedBy(
   value: BotStartChoice,
   triggersShown: boolean,
@@ -202,7 +167,6 @@ function RoutinePreview({
       <span className="text-xs fg-tertiary">{COPY.routineHeading}</span>
       <span className="text-s fg-primary" data-testid="bot-start-routine-name">
         <span className={REPLAY_BLOCK_CLASS}>{routine.name}</span>
-        {/* A custom cron is the person's text, as typed. */}
         <span className={`fg-tertiary ${REPLAY_BLOCK_CLASS}`}>
           {' '}
           · {scheduleWords(expression)}
@@ -224,7 +188,6 @@ function RoutinePreview({
   );
 }
 
-/** What the routine preview shows, as one comparable string. */
 function routineShown(routine: BotStartRoutine): string {
   return routine.kind === 'loading' || routine.kind === 'unreadable'
     ? routine.kind
@@ -250,9 +213,6 @@ export function BotStartOptions({
   const firstTicked =
     sources.find((source) => botStartTicked(value, source).length > 0) ??
     'github';
-  // Follows the first ticked source (a later prefill included) until the
-  // person picks a source or ticks one of its events. A picked source that
-  // is no longer offered (Telegram's read changed) falls back.
   const [picked, setShown] = useState<BotStartSource | null>(null);
   const shown =
     picked !== null && sources.includes(picked) ? picked : firstTicked;
@@ -266,11 +226,6 @@ export function BotStartOptions({
     onChange(withTicked(value, shown, next));
   };
   const expression = value.schedule ?? BOT_START_DEFAULT_SCHEDULE;
-  // docs/design/forms.md: the cron's problem shows once Turn on is pressed,
-  // and clears when the person edits the cron. The check is the host's
-  // scheduler's (a cron that reads but never runs is refused), and Turn on
-  // waits for it: a refused create can't be retried with a fixed cron, since
-  // the setup never creates a second routine while one may have landed.
   const [cronError, setCronError] = useState<{
     readonly expression: string;
     readonly message: string;
@@ -278,11 +233,6 @@ export function BotStartOptions({
   const [checking, setChecking] = useState(false);
   const shownCronError =
     cronError?.expression === expression ? cronError.message : null;
-  // A check's answer goes on only for the press that asked, with what it
-  // showed: a change to any choice or to the routine shown while it runs, a
-  // newer press, or leaving the step drops it. The press sends its own
-  // `onTurnOn`, so a routine read since then (its revision) is never sent as
-  // the one reviewed.
   const shownRoutine = routineShown(routine);
   const latest = useRef({ value, shownRoutine });
   latest.current = { value, shownRoutine };
@@ -370,7 +320,6 @@ export function BotStartOptions({
                     description={PICKER_COPY.cronHint}
                     error={
                       shownCronError === null ? null : (
-                        // The parser's words can quote the typed cron.
                         <span className={REPLAY_BLOCK_CLASS}>
                           {shownCronError}
                         </span>
@@ -473,8 +422,6 @@ export function BotStartOptions({
                     ticked.length === 0 ? (
                       setup.action
                     ) : (
-                      // A prefilled source that can't start the Bot here
-                      // can be dropped without finishing its setup.
                       <div className="flex flex-wrap items-center justify-center gap-2">
                         {setup.action}
                         <Button

@@ -71,7 +71,7 @@
     "tar": "^8.0.2",
     "tsx": "^4.21.0",
     "yazl": "^3.3.1",
-    "zod": "4.3.6"
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@jest/globals": "30.4.1",
@@ -88,12 +88,10 @@
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "@types/yazl": "^3.3.1",
-    "@typescript/native": "npm:typescript@7.0.2",
+    "@typescript/native": "npm:typescript@7.1.2",
     "colorjs.io": "0.6.1",
     "dialkit": "2.2.1",
     "esbuild": "0.25.12",
-    "eslint": "^9",
-    "eslint-config-next": "16.1.6",
     "globals": "16.5.0",
     "jest": "^30.3.0",
     "jest-environment-jsdom": "30.4.1",

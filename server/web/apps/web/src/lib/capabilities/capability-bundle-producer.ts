@@ -115,12 +115,6 @@ import {
 
 const logger = loggerFor('capability-bundle-producer');
 
-/**
- * Debug text for an account MCP server left out of a bundle, after
- * `mcp server "<key>" ` (or `plugin "<key>" mcp server "<key>" `). Readers
- * never parse these: the same skip is recorded in `provenance.unavailable`
- * (REG-3042).
- */
 const MCP_SKIP_NEEDS_RECONNECT = 'needs to be reconnected';
 const MCP_SKIP_NOT_CONNECTED =
   'is not connected; connect it from the MCP Servers panel';
@@ -132,95 +126,33 @@ const MCP_SKIP_RESERVED_NAME =
 const MCP_SKIP_CONNECTION_BRAND =
   "isn't listed by the brand its connection was made under; reconnect it to use it here";
 
-/**
- * Cloud capability bundle producer (REG-2782): resolves a
- * `RemoteControlChatTabPluginSelections` snapshot against the cloud catalog (custom
- * skills, curated skills/plugins, curated MCP servers) into an immutable,
- * digested `CapabilityBundleV1`.
- *
- * Mirrors the desktop resolver's degrade-gracefully contract: unknown or
- * currently-unusable refs become WARNINGS recorded on the bundle, never
- * errors — an error from this module means a producer bug, not bad user
- * input. Each skipped or degraded ref is also recorded as data in
- * `provenance.unavailable` (REG-3042); the warnings are debug text only. A
- * record says `gone` only after a read that ignores visibility confirms the
- * row is deleted, hidden, or out of the brand's catalog; a failed read
- * throws rather than guess.
- */
-
-/** Caller identity + brand scope of a browser-session capability request. */
 export interface CapabilityCallerContext {
   user: CurrentCanopyApiUser;
-  /** Resolved brand key (`WebBrandRuntime.id`), as passed to catalog reads. */
   brandExternalId: string;
 }
 
-/**
- * Who a cloud chat's capabilities are checked and built as (REG-3042). The
- * bundle is built against the chat's own catalog brand; `brandExternalId` is
- * only the fallback the owner's request offers while the chat has none, and
- * null when the caller may not choose one (a shared chat's recipient).
- */
 export interface ChatCapabilityCaller {
   user: CurrentCanopyApiUser;
   brandExternalId: string | null;
 }
 
-/**
- * Caller identity, brand scope, and owning workspace the selections are
- * resolved against.
- */
 export interface CapabilityBundleProducerContext extends CapabilityCallerContext {
-  /**
-   * Internal id of the owning cloud workspace's organization (CAN-3458); null
-   * = Personal. Required so no caller can fall back to the all-organizations
-   * union: custom skills and marketplaces resolve only through the owner's
-   * lanes (plus personal and global).
-   */
   ownerOrganizationId: number | null;
   ownerUserId?: number | null;
-  /**
-   * The origin whose MCP proxy the bundle's account servers name. A cloud
-   * pipeline run's runner sends its AI Credits session key only to that
-   * session's origin (CAN-6439), so a run passes it and its servers name it
-   * exactly, not the canonical broker origin; the run's bundle also leaves
-   * out the built-in agent-actions server, whose credential the runner
-   * doesn't attach. Omitted, the request's origin through the broker
-   * origin, as a cloud chat's bundle uses.
-   */
   proxyOrigin?: string;
 }
 
-/**
- * Bundle inputs that come from the owning workspace rather than the request's
- * selections (REG-2847).
- */
 export interface CapabilityBundleWorkspaceContext {
-  /**
-   * Extra system-prompt instruction blocks, in producer order — the workspace's
-   * default agent instructions, already normalized by
-   * `workspaceInstructionBlocks`. Omitted or empty reproduces the pre-REG-2847
-   * bundle byte-for-byte, so instruction-less digests do not move.
-   */
   readonly instructions?: readonly string[];
 }
 
-/** Result of {@link resolveCapabilityBundle}. */
 export interface ResolvedCapabilityBundle {
   bundle: CapabilityBundleV1;
-  /** `cb:v1:` + base64url sha256 over the canonical serialization. */
   digest: string;
-  /** Convenience copy of `bundle.warnings`. */
   warnings: string[];
-  /** Convenience copy of `bundle.provenance.unavailable`, empty when absent. */
   unavailable: CapabilityUnavailable[];
 }
 
-/**
- * One resolved-but-not-yet-named skill. `preferredName` is sanitized and
- * deduped once ALL skills are collected so collision suffixes are assigned in
- * stable input order.
- */
 interface SkillDraft {
   preferredName: string;
   description: string;
@@ -232,21 +164,10 @@ interface SkillDraft {
 type AccountConnection = Awaited<ReturnType<typeof listConnections>>[number];
 interface ProducerState {
   accountConnections: () => Promise<AccountConnection[] | null>;
-  /**
-   * The selection's own MCP refs. A connector it picks one account of sends
-   * the servers its plugins bring to that account too (CAN-6232).
-   */
   directMcpRefs: readonly { serverId: string; configId: string }[];
-  /**
-   * The owner's stored connections whatever the rollout flag says, with the
-   * brand each was made under, read only when a server would be reached at
-   * its own URL or through a curated connection; empty for a guest.
-   */
   storedConnections: () => Promise<readonly McpConnectionStatusRow[]>;
   proxyOrigin: () => Promise<string>;
-  /** Whether servers name {@link proxyOrigin} itself rather than the broker origin. */
   exactProxyOrigin: boolean;
-  /** The brand whose catalog the proxy checks this bundle's servers against. */
   brandExternalId: string;
   skillDrafts: SkillDraft[];
   mcpServers: CapabilityBundleMcpServer[];
@@ -254,46 +175,17 @@ interface ProducerState {
   fileTrees: CapabilityBundleFileTree[];
   resolved: CapabilityBundleResolvedEntry[];
   warnings: string[];
-  /** Account servers left out for their connection, recorded beside the warning. */
   skippedMcpServers: CapabilityBundleSkippedMcpServer[];
-  /** Every skipped or degraded selected ref, in producer order (REG-3042). */
   unavailable: CapabilityUnavailable[];
-  /** The selected ref and display name behind each bundled MCP server name. */
   mcpServerOrigins: Map<string, McpServerOrigin>;
-  /**
-   * Running STRICT lower bound on the bundle's canonical serialized size,
-   * charged as each entry is ADDED: raw UTF-8 byte lengths of the content
-   * strings only, with ZERO charge for JSON structure. Serialization can only
-   * add bytes on top of that (quotes, keys, separators, escapes — every JSON
-   * escape is at least as long as the raw bytes it replaces), so crossing
-   * {@link MAX_CAPABILITY_BUNDLE_BYTES} here only ever aborts bundles the
-   * exact post-serialization check would reject too.
-   */
   approxBytes: number;
-  /** Manifest-declared bytes that the runtime would materialize. */
   materializedTreeBytes: number;
-  /** Custom skills whose package files {@link addSupportingFiles} fills last. */
   pendingSkillFiles: PendingSkillFiles[];
-  /** Number of manifest entries that the runtime would materialize. */
   materializedTreeEntries: number;
 }
 
 export { MAX_CAPABILITY_BUNDLE_MATERIALIZED_TREE_BYTES };
 
-/**
- * Charges `bytes` against the running lower bound, aborting the resolve the
- * moment the bundle can no longer fit under
- * {@link MAX_CAPABILITY_BUNDLE_BYTES}. Called as each entry is added, BEFORE
- * further refs are loaded, so an over-ceiling selection set (up to 200 refs,
- * each skill up to 1 MiB) stops costing memory and catalog reads at the entry
- * that crossed the cap instead of materializing the whole working set first.
- * Callers must charge only raw content-string bytes (never an estimate of
- * JSON structure), keeping the counter a provable lower bound: a flat
- * per-entry syntax charge here once overshot the true canonical size and
- * falsely rejected valid bundles. The exact check over the canonical
- * serialization in {@link resolveCapabilityBundle} stays the authoritative
- * gate.
- */
 function chargeApproxBundleBytes(state: ProducerState, bytes: number): void {
   state.approxBytes += bytes;
   if (state.approxBytes > MAX_CAPABILITY_BUNDLE_BYTES) {
@@ -301,13 +193,6 @@ function chargeApproxBundleBytes(state: ProducerState, bytes: number): void {
   }
 }
 
-/**
- * Lower-bound serialized cost of one skill draft: raw UTF-8 bytes of the
- * strings that reach the bundle verbatim — the SANITIZED name (sanitization
- * maps multi-byte characters to `-`, so the preferred name could overcount),
- * description, content, and each file's path and body. No structural charge:
- * everything JSON adds around these strings only grows the true size.
- */
 function approximateSkillDraftBytes(draft: SkillDraft): number {
   let bytes =
     Buffer.byteLength(
@@ -324,7 +209,6 @@ function approximateSkillDraftBytes(draft: SkillDraft): number {
   return bytes;
 }
 
-/** The only way drafts enter the state: every added skill is charged. */
 function addSkillDraft(state: ProducerState, draft: SkillDraft): void {
   chargeApproxBundleBytes(state, approximateSkillDraftBytes(draft));
   state.skillDrafts.push(draft);
@@ -341,10 +225,6 @@ function identityOf(ref: CapabilityUnavailableRef): string {
   return JSON.stringify(ref);
 }
 
-/**
- * Record one skipped or degraded ref with its debug warning. A ref is
- * recorded once, by the first reason found; every warning is kept.
- */
 function recordUnavailable(
   state: ProducerState,
   warning: string,
@@ -357,7 +237,6 @@ function recordUnavailable(
   noteUnavailable(state, ref, reason, disposition, displayName);
 }
 
-/** {@link recordUnavailable} for a ref whose warnings are already pushed. */
 function noteUnavailable(
   state: ProducerState,
   ref: CapabilityUnavailableRef,
@@ -378,7 +257,6 @@ function noteUnavailable(
   });
 }
 
-/** Record a ref the visibility-scoped read missed, by the lookup's answer. */
 function recordAbsence(
   state: ProducerState,
   warning: string,
@@ -396,11 +274,6 @@ function recordAbsence(
   );
 }
 
-/**
- * A selection its catalog switch keeps out: gone when its source no longer
- * exists for this owner, so it is pruned instead of waiting on a switch that
- * would not bring it back (REG-3042); otherwise kept until the switch turns.
- */
 function recordCatalogDisabled(
   state: ProducerState,
   label: string,
@@ -426,11 +299,6 @@ function recordCatalogDisabled(
   );
 }
 
-/**
- * A selected skill's record ref. It keeps the selection ref's owner
- * (CAN-6237), so pruning an organization's item leaves the person's own ref
- * of the same item.
- */
 function skillRef(
   sourceId: string,
   skillName: string,
@@ -445,7 +313,6 @@ function skillRef(
   };
 }
 
-/** A selected plugin's record ref, with its owner as {@link skillRef}. */
 function pluginRef(
   marketplaceId: string,
   pluginName: string,
@@ -476,11 +343,6 @@ const CUSTOM_SKILL_BUNDLE_SELECT = {
   packageLink: { select: { package: { select: { manifest: true } } } },
 } satisfies Prisma.CustomSkillSelect;
 
-/**
- * Same file projection the curated plugin content endpoint uses
- * (`CONTENT_SKILL_FILE_SELECT` in `@/lib/curated-plugins/catalog-service`):
- * inline body or shared reference-file body, coalesced per row.
- */
 const CURATED_SKILL_FILE_SELECT = {
   path: true,
   content: true,
@@ -550,8 +412,6 @@ function createCustomSkillBodyLoader(
           break;
         batchKeys.push(candidate);
         bytes += size;
-        // The current skill still needs parsing: invalid skills are skipped,
-        // even when their raw size would exceed the remaining bundle budget.
         if (bytes >= budget) break;
       }
       const loaded = await prisma.customSkill.findMany({
@@ -832,20 +692,14 @@ function approximateFileTreeBytes(tree: CapabilityBundleFileTree): number {
   return bytes;
 }
 
-/** What {@link addTreeBackedPluginTrees} could bundle of a plugin's trees. */
 interface TreeOutcome {
   readonly retained: number;
-  /** The first reason a tree stayed out, when one did. */
   readonly failure?: Extract<
     CapabilityUnavailableReason,
     'awaiting_rematerialization' | 'limit_exceeded' | 'files_unavailable'
   >;
 }
 
-/**
- * Record a tree-backed ref whose trees did not all make it: unavailable when
- * none did, degraded when only some did. The tree warnings are already in.
- */
 function noteTreeOutcome(
   state: ProducerState,
   ref: CapabilityUnavailableRef,
@@ -1021,18 +875,8 @@ async function addCuratedPluginTrees(
   );
 }
 
-/**
- * The primary skill document, by the same convention the desktop skill
- * scanner and curated plugin materializer use: `SKILL.md` at the skill root.
- */
 const SKILL_DOCUMENT_PATH = 'SKILL.md';
 
-/**
- * Coalesces a curated skill file to its effective body — reference-file rows
- * report the shared body, inline rows their own (same rule as
- * `resolveContentFile` in `@/lib/curated-plugins/catalog-service`). `null`
- * only when the SQL CHECK invariant was bypassed.
- */
 function curatedFileBody(file: CuratedSkillFileRow): string | null {
   if (file.referenceFile !== null) {
     return file.referenceFile.content;
@@ -1040,37 +884,24 @@ function curatedFileBody(file: CuratedSkillFileRow): string | null {
   return file.content;
 }
 
-/** agentic-core's `CAPABILITY_BUNDLE_MAX_FILES_PER_SKILL`. */
 const MAX_BUNDLE_SKILL_FILES = 512;
 
-/** Headroom the supporting files leave for the rest of the bundle. */
 const BUNDLE_ENVELOPE_RESERVE_BYTES = 64 * 1024;
 
-/** How many skipped files a warning names; it and each name are clipped. */
 const SKIPPED_FILES_NAMED = 3;
 const SKIPPED_TEXT_MAX = 100;
 
-/**
- * The most one skipped-files warning adds: its clipped label and names, the
- * fixed text and count, at six bytes a character (`\u001f`, the costliest
- * JSON escape), plus quotes and a comma.
- */
 const SKIPPED_FILES_WARNING_RESERVE_BYTES =
   6 * ((SKIPPED_FILES_NAMED + 1) * (SKIPPED_TEXT_MAX + 1) + 120) + 3;
 
-/** The most a record's display name (120 characters) and recheck marker add. */
 const SKIPPED_FILES_RECORD_EXTRA_BYTES = 6 * 120 + 512 + 96;
 
-/** `"unavailable":[]`, when the first record arrives. */
 const UNAVAILABLE_KEY_BYTES = 32;
 
-/** The one warning for skills whose files and diagnostics get no room. */
 const CROWDED_OUT_WARNING_BYTES = 128;
 
-/** Package entries whose blobs one read loads. */
 const SKILL_FILE_BATCH = 64;
 
-/** `,"files":[]` around a skill's files. */
 const SKILL_FILES_KEY_BYTES = 11;
 
 interface PendingSkillFiles {
@@ -1084,15 +915,6 @@ interface PendingSkillFiles {
   };
 }
 
-/**
- * The files a skill's package holds beside its SKILL.md, in path order. The
- * skill's own resources are the `standalone_skill` trees whose SKILL.md has
- * the skill's content hash (one per provider); other ones are skills it
- * invokes. Their files are merged by path, Claude's first, as the desktop
- * import does (`findPrimaryResourceIds` in `skill-package-install.ts`), and
- * a path the bundle validator would reject beside the others or SKILL.md is
- * skipped. Null when the package has no tree for the skill.
- */
 function skillPackageEntries(
   pending: PendingSkillFiles,
   skipped: string[],
@@ -1137,7 +959,6 @@ function skillPackageEntries(
   return [...byPath.values()].sort(byEntryPath);
 }
 
-/** The text of an entry's blob, or why it is left out. */
 function decodeSkillFile(
   entry: PipelinePackageFileEntry,
   bytes: Uint8Array | undefined,
@@ -1153,7 +974,6 @@ function decodeSkillFile(
   } catch {
     return { skip: 'not a text file' };
   }
-  // Valid UTF-8, but jsonb cannot store U+0000.
   return content.includes('\u0000') ? { skip: 'not a text file' } : { content };
 }
 
@@ -1166,7 +986,6 @@ function skippedFilesWarning(label: string, skipped: string[]): string {
   return `${clipSkipped(label)} supporting files left out: ${named.join(', ')}${more > 0 ? ` and ${String(more)} more` : ''}`;
 }
 
-/** The most a skill's skipped-files warning and partial record can add. */
 function skippedFilesReserve(pending: PendingSkillFiles): number {
   return (
     SKIPPED_FILES_WARNING_RESERVE_BYTES +
@@ -1175,25 +994,11 @@ function skippedFilesReserve(pending: PendingSkillFiles): number {
   );
 }
 
-/**
- * Fills the custom skills' supporting files once everything the selection
- * requires is in the bundle, so these optional files only ever use what is
- * left: `budget` is the room under the bundle limit after the bundle without
- * them was measured, and each file is charged its serialized size. Files are
- * text, so a binary file, a blob that is missing or fails its hash, and one
- * that does not fit or passes the runner's per-skill cap are left out, and
- * the skill is recorded as partial.
- */
 async function addSupportingFiles(
   skills: CapabilityBundleSkill[],
   state: ProducerState,
   budget: number,
 ): Promise<void> {
-  // Nothing here may grow the bundle past `budget`, diagnostics included.
-  // One bounded warning for the skills that get no room is set aside first;
-  // then each skill, in selection order, sets aside the most its own warning,
-  // record and files key can add, while that fits. Only after that is any
-  // file kept, and a skill hands back what it turns out not to use.
   let remaining = budget - UNAVAILABLE_KEY_BYTES - CROWDED_OUT_WARNING_BYTES;
   if (remaining < 0) return;
   const served: PendingSkillFiles[] = [];
@@ -1231,9 +1036,6 @@ async function addSupportingFiles(
     const files: CapabilityBundleSkillFile[] = [];
     let next = 0;
     while (next < entries.length) {
-      // Blobs load a batch at a time, at most what could still fit (a file's
-      // raw size bounds its serialized size from below); only kept files are
-      // charged, so a rejected blob costs no room or slot.
       const batch: PipelinePackageFileEntry[] = [];
       let batchBytes = 0;
       while (next < entries.length && batch.length < SKILL_FILE_BATCH) {
@@ -1346,17 +1148,12 @@ function curatedSkillToDraft(
   };
 }
 
-/** The UUID a `marketplace:<uuid>` source or marketplace id names, if any. */
 function marketplaceExternalIdOf(id: string): string | null {
   const prefix = 'marketplace:';
   const externalId = id.startsWith(prefix) ? id.slice(prefix.length) : '';
   return isUuid(externalId) ? externalId : null;
 }
 
-/**
- * Every ref the selection names that the resolution could ask an absence
- * for, by category, so each category's absences are read in one batch.
- */
 function absenceRefsOf(
   selections: RemoteControlChatTabPluginSelections,
   rows: SelectionRows,
@@ -1441,10 +1238,6 @@ async function resolveSkillRefs(
         continue;
       }
       try {
-        // Name/description come from the stored frontmatter; `content` stays
-        // the raw stored SKILL.md VERBATIM (no frontmatter re-emission or
-        // stripping), so any extra frontmatter of the source skill is
-        // preserved for the harness.
         const parsed = parseSharedSkill(row.rawSkill);
         const manifest = row.packageLink?.package.manifest;
         if (manifest !== undefined)
@@ -1559,8 +1352,6 @@ async function resolveSkillRefs(
         row.capabilityMaterializerVersion !== CANOPY_COMPATIBILITY_VERSION ||
         skill === undefined
       ) {
-        // The plugin is there; its content is still being rebuilt for this
-        // runtime, so the selection waits for it.
         recordUnavailable(
           state,
           `${label} is waiting for its marketplace plugin to be rebuilt; skipped`,
@@ -1779,9 +1570,6 @@ async function resolvePluginRefs(
       contentHash: currentCapabilityRevisionHash ?? row.contentHash,
     });
     if (!hasCurrentCapabilityArtifacts) {
-      // Rollout compatibility: missing artifacts and complete artifacts from
-      // an older projector both use the previous skills-only behavior until
-      // the operator backfill writes the current materializer version.
       recordUnavailable(
         state,
         `plugin "${row.key}" capability artifacts are missing or stale; using inline skills with degraded plugin fidelity`,
@@ -1826,8 +1614,6 @@ async function resolvePluginRefs(
         const key = link.curatedMcpServer.key;
         const entry = servers.find((server) => server.key === key);
         if (!entry) {
-          // The plugin stays selected; only the server it brings is missing,
-          // so the plugin is degraded rather than anything being gone.
           const absence = await absences.curatedMcpServer(key);
           recordUnavailable(
             state,
@@ -1878,16 +1664,6 @@ async function resolvePluginRefs(
   }
 }
 
-/**
- * Account-enabled resolutions use connected proxy routes only (REG-3037: the
- * bundle names each connected server's web proxy URL, through which a cloud
- * turn's MCP calls reach the vault token). Flag-off resolutions retain the
- * legacy no-auth path and skip a server that needs an account connection,
- * since that account has none to route through. A
- * desktop-only server (REG-3035) is never bundled on either path, not even
- * through a connection made before it was marked: a cloud session cannot use
- * it, and signing in never changes that, so it is not recorded as skipped.
- */
 async function addCuratedMcpServer(
   entry: CuratedMcpServerEntry,
   state: ProducerState,
@@ -1920,10 +1696,6 @@ async function addCuratedMcpServer(
   }
   const connections = await state.accountConnections();
   if (connections !== null) {
-    // Several accounts of one server (CAN-6226): a server a plugin brings
-    // reaches the account the selection picks for it, else the person's
-    // default account (CAN-6232); a direct ref its own account, or the
-    // default when it names none of them (never for an `acct-*` ref).
     const curated = connections.filter((row) => row.kind === 'CURATED');
     const connection =
       via.kind === 'plugin'
@@ -1968,8 +1740,6 @@ async function addCuratedMcpServer(
   if (state.mcpServers.some((server) => server.name === entry.key)) {
     return;
   }
-  // A server the account turned off stays out even while account
-  // connections are off for it, where the URL would bypass the proxy.
   if (curatedMcpServerTurnedOff(await state.storedConnections(), entry.key)) {
     recordAccountMcpSkip(
       { key: entry.key, configId, via },
@@ -1992,13 +1762,6 @@ async function addCuratedMcpServer(
   state.resolved.push({ kind: 'mcp', ref: entry.key });
 }
 
-/**
- * Whether the brand a curated connection was made under lists `serverKey`
- * too: the proxy refuses the connection otherwise, and once that brand is
- * gone (REG-3042). The chat's own brand already listed it to get here. The
- * brands come from the owner's stored connections, read once per build; the
- * answer from the same cached, miss-confirmed catalog the proxy refuses by.
- */
 async function connectionBrandLists(
   state: ProducerState,
   connectionId: string,
@@ -2012,12 +1775,10 @@ async function connectionBrandLists(
 
 type SkippedMcpServerVia = CapabilityBundleSkippedMcpServer['via'];
 
-/** `plugin "<key>" ` for a server a plugin brings; nothing for a direct one. */
 function skipWarningPrefix(via: SkippedMcpServerVia): string {
   return via.kind === 'plugin' ? `plugin "${via.pluginName}" ` : '';
 }
 
-/** The account server a selection asks for, and how it asked. */
 interface AccountMcpServerRequest {
   readonly key: string;
   readonly configId: string;
@@ -2033,12 +1794,6 @@ interface AccountMcpSkip {
   readonly warning: string;
 }
 
-/**
- * Why an unusable account server stays out of the bundle. A connection the
- * user turned off is recorded as `not_connected` among the skipped servers,
- * the reason every reader already accepts, and as `turned_off` among the
- * unavailable ones.
- */
 function accountMcpSkip(
   connection: AccountConnection | undefined,
 ): AccountMcpSkip {
@@ -2061,11 +1816,6 @@ function accountMcpSkip(
       };
 }
 
-/**
- * An account server left out of the bundle: the text warning, the skipped
- * server the pre-turn reconcile has always matched connections against
- * (REG-3030), and the unavailability record (REG-3042).
- */
 function recordAccountMcpSkip(
   request: AccountMcpServerRequest,
   { reason, unavailableReason, warning }: AccountMcpSkip,
@@ -2115,8 +1865,6 @@ async function addAccountMcpServer(
   }
   const routeKey = JSON.stringify([key, connection.configId]);
   if (state.accountMcpServerKeys.has(routeKey)) return;
-  // One of several accounts of a connector (CAN-6228): its tools and its
-  // approvals name the account (see accountMcpServerNaming).
   const { baseName, account } = accountMcpServerNaming(
     key,
     connection,
@@ -2137,8 +1885,6 @@ async function addAccountMcpServer(
         ),
       ]
     : undefined;
-  // The proxy sees the shared broker host, not this brand, so the brand
-  // travels signed with the server (REG-3042).
   const brandClaim = mcpProxyBrandClaim(
     connection.routeId,
     state.brandExternalId,
@@ -2187,8 +1933,6 @@ async function resolveMcpServerRefs(
   for (const ref of refs) {
     const selected = mcpServerRef(ref.serverId, ref.configId, DIRECT);
     const warning = `mcp server "${ref.serverId}" ${MCP_SKIP_NOT_FOUND}`;
-    // Custom servers, and a desktop's own (CAN-6176 reach-back), exist only
-    // as account connections; the proxy answers for a desktop that is offline.
     const accountKind = ref.serverId.startsWith('custom:')
       ? 'CUSTOM'
       : isDesktopServerKey(ref.serverId)
@@ -2213,8 +1957,6 @@ async function resolveMcpServerRefs(
           state,
         );
       else if (connections === null)
-        // Custom servers exist only as account connections; while those are
-        // off for the account, the server is out of reach, not gone.
         recordUnavailable(
           state,
           warning,
@@ -2243,12 +1985,6 @@ async function resolveMcpServerRefs(
   }
 }
 
-/**
- * Assigns final skill names: sanitize each draft's preferred name, then
- * dedupe collisions deterministically by suffixing `-2`, `-3`, … in stable
- * input order (draft order is selection order, so the same selections always
- * produce the same names).
- */
 function nameSkillDrafts(state: ProducerState): CapabilityBundleSkill[] {
   const names = resolveCapabilitySkillNames(state.skillDrafts);
   const skills: CapabilityBundleSkill[] = [];
@@ -2266,7 +2002,6 @@ function nameSkillDrafts(state: ProducerState): CapabilityBundleSkill[] {
   return skills;
 }
 
-/** `reservedSlots` keeps room under the server limit for built-in servers. */
 function enforceMcpValidationPolicy(
   state: ProducerState,
   reservedSlots: number,
@@ -2309,8 +2044,6 @@ function enforceMcpValidationPolicy(
         );
     }
   }
-  // Request parsing admits far more refs than a bundle may carry; drop the
-  // overflow deterministically here instead of failing final validation.
   for (const server of retained.splice(
     CAPABILITY_BUNDLE_MAX_MCP_SERVERS - reservedSlots,
   )) {
@@ -2334,7 +2067,6 @@ function enforceMcpValidationPolicy(
   );
 }
 
-/** Loose name normalization for dependency matching (display vs key names). */
 function normalizeDependencyName(name: string): string {
   return name
     .toLowerCase()
@@ -2342,12 +2074,6 @@ function normalizeDependencyName(name: string): string {
     .replace(/^-+|-+$/g, '');
 }
 
-/**
- * Warns when a skill's extracted MCP/plugin dependencies are not satisfied by
- * the bundle. Matching is best-effort by normalized name: extracted names are
- * humanized display names while bundle entries carry catalog keys, so both
- * sides are folded to a lowercase-hyphen form before comparison.
- */
 function collectDependencyWarnings(
   skills: CapabilityBundleSkill[],
   state: ProducerState,
@@ -2383,10 +2109,6 @@ function collectDependencyWarnings(
   }
 }
 
-/**
- * `refs` with no more than {@link MAX_SELECTION_REFS} distinct refs kept, in
- * order; each later distinct ref is left out once.
- */
 function splitAtSelectionLimit<Ref>(
   refs: readonly Ref[],
   identity: (ref: Ref) => string,
@@ -2397,9 +2119,6 @@ function splitAtSelectionLimit<Ref>(
   const leftOut: Ref[] = [];
   for (const ref of refs) {
     const id = identity(ref);
-    // One item is resolved once: a person's own ref and an organization's ref
-    // of the same item (CAN-6237) share an identity here, and the first one
-    // selected is the one its records name.
     if (keptIds.has(id)) continue;
     if (keptIds.size < MAX_SELECTION_REFS) {
       keptIds.add(id);
@@ -2417,13 +2136,6 @@ interface LeftOutRef {
   readonly ref: CapabilityUnavailableRef;
 }
 
-/**
- * The part of a selection the producer resolves: the request parser's
- * per-category limit, applied again. Rebuilt selections (the project defaults
- * plus a chat's own additions) are never parsed as a whole and can exceed
- * it, which would cost catalog reads no parsed request can. The refs past the
- * limit stay in the selection and its provenance, recorded as left out.
- */
 function withinSelectionLimit(
   selections: RemoteControlChatTabPluginSelections,
 ): {
@@ -2467,7 +2179,6 @@ function withinSelectionLimit(
   };
 }
 
-/** Computes the formatted digest over the canonical serialization. */
 export function computeCapabilityBundleDigest(
   bundle: CapabilityBundleV1,
 ): string {
@@ -2478,19 +2189,6 @@ export function computeCapabilityBundleDigest(
   );
 }
 
-/**
- * Resolves one selections snapshot into an immutable, digested capability
- * bundle. Unknown/unusable refs degrade to warnings; a thrown error means the
- * producer built an invalid bundle (a bug), not bad user input — with one
- * deliberate exception: {@link CapabilityBundleTooLargeError}. Per-skill
- * content is capped at 1 MiB elsewhere, but nothing else bounds the SUM
- * across refs, so the {@link MAX_CAPABILITY_BUNDLE_BYTES} ceiling is enforced
- * twice: approximately WHILE the bundle is built (each added entry charges the
- * running total, aborting before further resolved refs are processed), and
- * exactly over the canonical serialization BEFORE the digest is computed —
- * the authoritative backstop that guarantees an over-ceiling bundle is never
- * digested, persisted, or handed to agentic-core.
- */
 export async function resolveCapabilityBundle(
   selections: RemoteControlChatTabPluginSelections,
   ctx: CapabilityBundleProducerContext,
@@ -2531,8 +2229,6 @@ export async function resolveCapabilityBundle(
     pendingSkillFiles: [],
   };
 
-  // One lazy curated-server catalog read shared by plugin-declared servers
-  // and direct mcpServerRefs.
   let curatedServersPromise: Promise<CuratedMcpServerEntry[]> | null = null;
   const curatedServers = (): Promise<CuratedMcpServerEntry[]> => {
     curatedServersPromise ??= listActiveCuratedServers(ctx.brandExternalId);
@@ -2545,10 +2241,6 @@ export async function resolveCapabilityBundle(
     return marketplaceCatalogEnabledPromise;
   };
 
-  // `bundleIds` is the deprecated protocol alias for `collectionIds`, which
-  // receivers must merge. The live ingress path already normalizes it away
-  // (`parsePluginSelectionsInput`), so this only covers callers that hand the
-  // producer a raw/replayed selections payload.
   const collectionIds = Array.from(
     new Set([
       ...(selections.collectionIds ?? []),
@@ -2556,8 +2248,6 @@ export async function resolveCapabilityBundle(
     ]),
   );
   for (const collectionId of collectionIds) {
-    // Cloud collections are not resolvable yet (the catalog serves
-    // `collections: []`); recorded in provenance, surfaced as a warning.
     state.warnings.push(
       `collection "${collectionId}" cannot be resolved to cloud capabilities yet; skipped`,
     );
@@ -2605,8 +2295,6 @@ export async function resolveCapabilityBundle(
     recordUnavailable(state, warning, ref, 'limit_exceeded', 'unavailable');
 
   const skills = nameSkillDrafts(state);
-  // Canopy's own server is never one of the selections: it stays out of the
-  // provenance, warnings and records every capability view reads.
   const builtInServer = state.exactProxyOrigin
     ? null
     : await resolveAgentActionsBundleServer(ctx, state.proxyOrigin);
@@ -2614,12 +2302,6 @@ export async function resolveCapabilityBundle(
   collectDependencyWarnings(skills, state);
   const assemble = (): CapabilityBundleV1 => ({
     version: 1,
-    // Workspace default agent instructions (REG-2847). They ride the canonical
-    // serialization, so changing a workspace's instructions changes the digest
-    // — which is exactly what makes the next bundle a distinct, shareable
-    // content-addressed row rather than a silent mutation of an existing one.
-    // Live delivery is projected from this bundle onto `customInstructions`
-    // when the Core session starts.
     instructions: [
       ...(workspace?.instructions ?? []),
       ...(builtInServer === null ? [] : [builtInServer.instructions]),
@@ -2639,8 +2321,6 @@ export async function resolveCapabilityBundle(
             ),
           }
         : {}),
-      // Each ref keeps its owner (CAN-6237); a person's own ref has none, so
-      // a bundle without organization refs keeps its bytes and digest.
       skillRefs: selections.skillRefs.map((ref) =>
         withSelectionRefOwner(
           { sourceId: ref.sourceId, skillName: ref.skillName },
@@ -2661,12 +2341,9 @@ export async function resolveCapabilityBundle(
       ...(state.skippedMcpServers.length === 0
         ? {}
         : { skippedMcpServers: state.skippedMcpServers }),
-      // Present whenever there are warnings, even empty: that is what tells
-      // this bundle from one built before records existed.
       ...(state.warnings.length === 0
         ? {}
         : { unavailable: state.unavailable }),
-      // A gone record holds only for this brand's catalog (REG-3042).
       catalogBrand: ctx.brandExternalId,
     },
     warnings: state.warnings,
@@ -2683,8 +2360,6 @@ export async function resolveCapabilityBundle(
     );
   }
 
-  // Records that may recover carry what their cause depended on, so the
-  // pre-turn check rebuilds once it moves and never while it holds.
   if (state.unavailable.some(isRecheckableRecord)) {
     const markers = await currentRecheckMarkers(state.unavailable, {
       brandExternalId: ctx.brandExternalId,
@@ -2708,13 +2383,6 @@ export async function resolveCapabilityBundle(
     );
   }
 
-  // The authoritative ceiling check. The construction-time counter above is
-  // a strict under-approximation (it skips warnings, provenance, and ALL
-  // JSON syntax), so a bundle can pass it and still serialize over the
-  // cap — this exact measurement is what decides. The
-  // digest is computed over this same serialization, so measuring it here
-  // costs nothing extra — and rejecting first guarantees an over-ceiling
-  // bundle never even gets a digest a caller could persist.
   const serialized = serializeCanonicalCapabilityBundle(bundle);
   const totalBytes = Buffer.byteLength(serialized, 'utf8');
   if (totalBytes > MAX_CAPABILITY_BUNDLE_BYTES) {

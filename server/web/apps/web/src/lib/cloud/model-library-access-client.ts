@@ -3,13 +3,6 @@ import { fetchBackendUrl } from '@/lib/backend-api/base';
 import { readModelLibraryAccessField } from '@/lib/cloud/model-catalog-projection';
 import { modelCatalogPath } from '@/lib/first-screen/first-screen-paths';
 
-/**
- * One owner's model-library access, read fresh from the catalog route that
- * computes it: the account's own, or the organization's when `organizationId`
- * is given. Resolves `undefined` when the route predates the field and rejects
- * when the read fails, so a caller never mistakes "could not read" for
- * "still locked".
- */
 export async function fetchOwnerModelLibraryAccess(
   organizationId?: string,
 ): Promise<ModelLibraryAccess | undefined> {

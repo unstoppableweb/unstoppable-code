@@ -1,11 +1,5 @@
 export type PlanDetectionRuleKind = 'include' | 'exclude';
 
-/**
- * One plan-detection glob rule. `include` rules nominate files as plan
- * documents; `exclude` rules veto them (exclude always wins at match time).
- * `label` is purely organizational. `id` is stable; built-in rule ids must
- * never change once shipped so finer tiers can disable them by id.
- */
 export interface PlanDetectionRule {
   id: string;
   label: string;
@@ -14,21 +8,11 @@ export interface PlanDetectionRule {
   enabled: boolean;
 }
 
-/**
- * Workspace-local tier (machine-specific), stored in `workspace.json` as
- * `planDetection`.
- */
 export interface WorkspacePlanDetectionConfig {
-  /** Ids of any inherited rule (built-in, global custom, or canopy.json) to disable. */
   disabledRuleIds?: string[];
   customRules?: PlanDetectionRule[];
 }
 
-/**
- * Built-in plan-detection rules, structured like `file-indexing.ts`. Ids are
- * stable kebab-case strings; never change a shipped id. A finer tier disables
- * a built-in by adding its id to its disabled set.
- */
 export const BUILTIN_PLAN_DETECTION_RULES: readonly PlanDetectionRule[] = [
   {
     id: 'superpowers-specs',
@@ -53,10 +37,6 @@ export const BUILTIN_PLAN_DETECTION_RULES: readonly PlanDetectionRule[] = [
   },
 ] as const;
 
-/**
- * Set of every valid built-in rule id, used by preference normalization to
- * drop unknown entries from a persisted disabled-id list.
- */
 export const BUILTIN_PLAN_DETECTION_RULE_IDS: ReadonlySet<string> = new Set(
   BUILTIN_PLAN_DETECTION_RULES.map((rule) => rule.id),
 );
@@ -102,7 +82,6 @@ export function normalizePlanDetectionRule(
   };
 }
 
-/** Trimmed, unique, non-empty strings; undefined when none remain. */
 function normalizeStringList(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) {
     return undefined;
@@ -123,10 +102,6 @@ function normalizeStringList(value: unknown): string[] | undefined {
   return entries.length > 0 ? entries : undefined;
 }
 
-/**
- * The stored form of a workspace's plan detection configuration: valid rules
- * with unique ids and unique disabled ids; undefined when both are empty.
- */
 export function normalizeWorkspacePlanDetection(
   value: unknown,
 ): WorkspacePlanDetectionConfig | undefined {
@@ -155,7 +130,6 @@ export function normalizeWorkspacePlanDetection(
 }
 
 export interface ResolvePlanDetectionRulesInput {
-  /** The preferences tier: built-in ids it disables and its own rules. */
   global: {
     disabledBuiltinRuleIds: string[];
     customRules: PlanDetectionRule[];
@@ -169,11 +143,6 @@ export interface ResolvedPlanDetectionRules {
   excludes: PlanDetectionRule[];
 }
 
-/**
- * Union the rules from every tier, apply workspace-local per-id disables, keep
- * enabled rules, and split into include/exclude. Exclude always wins at match
- * time (the detected-plan matcher enforces that).
- */
 export function resolvePlanDetectionRules(
   input: ResolvePlanDetectionRulesInput,
 ): ResolvedPlanDetectionRules {

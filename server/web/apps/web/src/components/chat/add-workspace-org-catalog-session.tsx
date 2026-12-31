@@ -7,7 +7,6 @@ import { useRemoteControlOrgProjectCatalog } from '@/components/remote-control/o
 import { isRemoteControlOrgCatalogKnownEmpty } from '@/components/remote-control/org-project-catalog-known-empty';
 import { useOrgProjectCatalogManagement } from '@/components/remote-control/use-org-project-catalog-management';
 
-/** Keep catalog updates local to the open dialog (CAN-3984). */
 export function AddWorkspaceOrgCatalogSession({
   organizationId,
   accountIdentity,
@@ -53,7 +52,6 @@ export function AddWorkspaceOrgCatalogSession({
       revision: refreshOrgCatalog(),
     };
     let active = true;
-    // Recorded after the request, like any answer from outside this render.
     void Promise.resolve().then((): void => {
       if (active) setOrgCatalogOpenRead(read);
     });

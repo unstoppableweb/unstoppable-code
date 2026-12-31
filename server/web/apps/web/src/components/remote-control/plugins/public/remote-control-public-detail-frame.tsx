@@ -18,17 +18,6 @@ import {
 import { RemoteControlSharedByYou } from '../remote-control-shared-by-you';
 import type { RemoteControlSharedByYouResource } from '../shared-detail-unshare';
 
-/**
- * The Marketplace frame around a public share detail (CAN-2989): the section
- * label and the Marketplace breadcrumb trail, for guests and accounts alike.
- * The trail is the way back, so there is no separate Back control. The body
- * is the kind's own shared detail component. A signed-in owner whose member
- * verdict allows deleting the account share behind the public link also gets
- * its Unshare, last in the ⋯ menu that leads the page actions. With a
- * `header` (CAN-4266) the frame shows the item's title, description and meta
- * with those actions beside it, and the body declares its Install through
- * `DetailPageActions`.
- */
 export function RemoteControlPublicDetailFrame({
   kind,
   title,
@@ -45,14 +34,12 @@ export function RemoteControlPublicDetailFrame({
   kind: MarketplaceKindFilter;
   origin?: string;
   itemId?: string;
-  /** Rich plugin details own their header action slot. */
   copyInBody?: boolean;
   title: string;
   testId: string;
   children: ReactNode;
   structuredData?: ReactNode;
   unshare?: RemoteControlSharedResourceUnshare;
-  /** The signed-in owner's audiences (CAN-4842). */
   sharedByYou?: RemoteControlSharedByYouResource;
   header?: MarketplaceDetailPageHeader;
 }): JSX.Element {
@@ -69,13 +56,9 @@ export function RemoteControlPublicDetailFrame({
       data-testid={testId}
     >
       {structuredData}
-      {/* The trail sits inside the shell so it shares the full-width
-          column of the public detail body, unlike the narrow scoped details. */}
       <MarketplaceDetailPageShell
         title={title}
         breadcrumbs={
-          // The first crumb's padding sits outside the column so its text
-          // lines up with the body.
           <div className="-ml-1.5 min-w-0">
             <MarketplaceBreadcrumbs
               items={remoteControlMarketplaceBreadcrumbItems(kind, title)}

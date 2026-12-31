@@ -4,16 +4,8 @@ import { useCallback, useEffect, useRef } from 'react';
 import type { RemoveWorktreeInBatch } from '@canopy/ui-app';
 import { remoteControlWorktreeBatchRemovalError } from '@/lib/remote-control/worktree-archive-refusals';
 
-/**
- * How long one Remote Control removal may take before its row fails as
- * unanswered: long enough for a worktree's teardown script.
- */
 export const REMOTE_WORKTREE_REMOVAL_TIMEOUT_MS = 120_000;
 
-/**
- * After the last Remote Control item settles, the one overview refresh waits
- * this long.
- */
 export const BATCH_OVERVIEW_REFRESH_DELAY_MS = 250;
 
 export const REMOTE_WORKTREE_REMOVAL_TIMEOUT_MESSAGE =
@@ -21,12 +13,10 @@ export const REMOTE_WORKTREE_REMOVAL_TIMEOUT_MESSAGE =
 
 interface SendCommandResponse {
   readonly commandId: string;
-  /** A waited command reached a terminal FAILED/EXPIRED state. */
   readonly error?: string;
 }
 
 export interface UseWorktreeBatchRemovalCommandInput {
-  /** The rail can send commands right now. */
   readonly enabled: boolean;
   readonly recoverySupported?: boolean;
   readonly completedCommandResults?: Readonly<
@@ -37,14 +27,8 @@ export interface UseWorktreeBatchRemovalCommandInput {
     target?: Record<string, string | undefined>;
     payload: unknown;
   }) => Promise<SendCommandResponse>;
-  /** Remote Control commands the desktop finished. */
   readonly completedCommandIds: readonly string[];
-  /** Remote Control commands that failed, by id. */
   readonly failedCommandErrors: Readonly<Record<string, string | undefined>>;
-  /**
-   * A cloud worktree's awaited response is final; a Remote Control one only
-   * says the command was queued, so its completion is awaited separately.
-   */
   readonly isCloudWorkspace: (workspaceLocalId: string) => boolean;
   readonly refreshOverview: () => unknown;
 }
@@ -54,14 +38,6 @@ interface Waiter {
   readonly reject: (error: Error) => void;
 }
 
-/**
- * The web rail's bulk removal (CAN-3975): one awaited `portal.worktree.archive`
- * per confirmed worktree, serving Portal and cloud chats through the one
- * merged `sendCommand`. A batch with a Remote Control item triggers one
- * overview refresh, after its last item, rather than one per worktree. A cloud
- * item needs none: its confirmed archive already reconciled the rows, and a
- * late id-less overview refresh there is a full client rebuild (CAN-2837).
- */
 export function useWorktreeBatchRemovalCommand({
   enabled,
   recoverySupported = false,
@@ -81,7 +57,6 @@ export function useWorktreeBatchRemovalCommand({
   const isCloudRef = useRef(isCloudWorkspace);
   const refreshRef = useRef(refreshOverview);
   const refreshTimerRef = useRef<number | null>(null);
-  // A Remote Control item settled and its refresh has not been sent yet.
   const refreshPendingRef = useRef(false);
   useEffect(() => {
     sendRef.current = sendCommand;
@@ -101,8 +76,6 @@ export function useWorktreeBatchRemovalCommand({
     }
   }, [completedCommandIds, completedCommandResults, failedCommandErrors]);
 
-  // On unmount, pending waits settle as unanswered (clearing their timers)
-  // and no refresh is scheduled for a rail that is gone.
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -164,17 +137,13 @@ export function useWorktreeBatchRemovalCommand({
 
   const remove = useCallback<RemoveWorktreeInBatch>(
     async (workspaceLocalId, worktreeLocalId, { mode }) => {
-      // The runner starts the next item as soon as this one settles, which
-      // cancels the pending refresh: only the batch's last item refreshes.
       if (refreshTimerRef.current !== null) {
         window.clearTimeout(refreshTimerRef.current);
         refreshTimerRef.current = null;
       }
       const cloud = isCloudRef.current(workspaceLocalId);
-      // A streamed answer uses the contract negotiated when it was sent.
       const typedRefusal = !cloud && recoverySupportedRef.current;
       try {
-        // `portal.worktree.archive` carries no branch choice.
         const response = await sendRef.current({
           type: 'portal.worktree.archive',
           target: { workspaceLocalId, worktreeLocalId },

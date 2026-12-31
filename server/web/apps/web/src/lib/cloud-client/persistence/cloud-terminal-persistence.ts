@@ -12,10 +12,6 @@ export interface CloudTerminalRecord extends PersistedTerminalEntry {
   terminalId: string;
   seq: number;
   live: boolean;
-  /**
-   * A live web core terminal (CAN-6094): a reload reattaches to it, with its
-   * shell integration armed once it had drawn a prompt.
-   */
   durable?: DurablePtyResume & { readonly armed?: boolean };
   updatedAt: number;
 }
@@ -67,12 +63,10 @@ function done(transaction: IDBTransaction): Promise<void> {
   });
 }
 
-/** Account-scoped history only. Credentials never enter this store. */
 export function createCloudTerminalPersistence(
   options: {
     indexedDB?: IDBFactory;
     dbName?: string;
-    /** How long an open may take before history falls back to memory. */
     openTimeoutMs?: number;
   } = {},
 ): CloudTerminalPersistence {
@@ -102,7 +96,6 @@ export function createCloudTerminalPersistence(
         ? 'deleted'
         : 'present';
     } catch {
-      // Do not hydrate disk history when its deletion journal cannot be read.
       return 'unavailable';
     }
   };
@@ -115,18 +108,12 @@ export function createCloudTerminalPersistence(
     deletedTerminals.add(id);
     terminals.delete(key(account, worktree, terminal));
     try {
-      // Write only identifiers, synchronously, before an IDB operation can fail
-      // or navigation can dispose this instance. Each terminal has its own key.
       if (factory) globalThis.localStorage?.setItem(id, '1');
-    } catch {
-      // Still attempt the durable erase when localStorage is unavailable/full.
-    }
+    } catch {}
     await erase(account, worktree, terminal);
     try {
       globalThis.localStorage?.removeItem(id);
-    } catch {
-      // A leftover tombstone is safe and will retry on the next hydration.
-    }
+    } catch {}
   };
   const generations = new Map<string, number>();
   const generation = (account: string, worktree: string): number =>
@@ -214,8 +201,6 @@ export function createCloudTerminalPersistence(
       const transaction = db.transaction(store, 'readwrite');
       const completion = done(transaction);
       action(transaction.objectStore(store));
-      // Begin committing while the page lifecycle callback is still active;
-      // waiting for automatic commit can lose its final write on navigation.
       transaction.commit();
       await completion;
     } catch {
@@ -241,7 +226,6 @@ export function createCloudTerminalPersistence(
     const shared = handle;
     const db = shared ?? (await open(true));
     if (!db) {
-      // Memory fallback has nothing on disk. A failed IDB open cannot prove a purge.
       if (factory) throw new Error('Unable to erase terminal history');
       return;
     }
@@ -400,7 +384,6 @@ export function createCloudTerminalPersistence(
             );
             if (status === 'unavailable') continue;
             if (status === 'deleted') {
-              // A failed close must stay hidden while its durable erase retries.
               await deleteTerminal(
                 accountKey,
                 worktreeId,
@@ -456,7 +439,6 @@ export function createCloudTerminalPersistence(
         record.accountKey,
         record.worktreeId,
         (store) => {
-          // Recheck after an asynchronous database open: close may have won.
           if (
             deletionStatus(
               record.accountKey,

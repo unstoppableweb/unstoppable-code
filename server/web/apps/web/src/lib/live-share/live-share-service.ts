@@ -4,22 +4,20 @@ import {
   LIVE_SHARE_MAX_VIEWERS,
   LIVE_SHARE_TOUCH_MIN_INTERVAL_MS,
   type LiveShare,
+  type LiveShareAccessKind,
+  type LiveShareAudience,
+  type LiveShareAudienceSetParams,
+  type LiveShareAudienceSetResult,
   type LiveShareCreateParams,
   type LiveShareKind,
   type LiveShareSharedWithMe,
   type LiveShareSharedWithMeResult,
   LIVE_SHARE_READ_FEATURES,
   liveShareReadAsks,
-  type LiveSharePersonProfile,
   type LiveShareViewer,
   type LiveShareViewerListParams,
   type LiveShareViewerListResult,
 } from '@canopy/protocol/canopy-core/core/liveShare/operations';
-import { getObjectStore } from '@/lib/object-storage';
-import {
-  AVATAR_OBJECT_PREFIX,
-  isOwnAvatarPath,
-} from '@/lib/uploads/gcs-config';
 import { normalizeEmailAddress } from '@/lib/email-validation';
 import { loggerFor } from '@/lib/logger';
 import { prisma } from '@/lib/prisma';
@@ -33,6 +31,17 @@ import { LIVE_SHARE_CONTAINER_TYPES } from './container-types';
 import { processLiveShareBindingRechecks } from './live-share-binding-rechecks';
 import { sendLiveShareInviteEmail } from './live-share-email';
 import { lockLiveShareOwner } from './live-share-owner-lock';
+import {
+  acceptedProfiles,
+  isOrganizationMember as isMember,
+  liveShareAccountAvatarUrlPrefix,
+  lockOrganizationSettings,
+  lookUpRecipient,
+  organizationNameOf as organizationName,
+  sharerEmails as ownerEmails,
+  spendInviteAttempt,
+  verifiedEmailsOf,
+} from './live-share-people';
 import { nudgeLiveShareSharedWithMe } from './live-share-realtime';
 import {
   liveShareWorkspaceStands,
@@ -40,18 +49,12 @@ import {
 } from './live-share-workspace-owner';
 
 export { LIVE_SHARE_CONTAINER_TYPES };
-
-/**
- * Live share grants (CAN-10166) on the kept shared-container tables. A live
- * container names its owner's host relay device and the entry's host-local
- * id; its grants and pending email invites are the people who may watch it.
- *
- * Enumeration safety (CAN-10118, D20): whatever an email resolves to (an
- * organization member, another account, a guest or service account, or
- * nobody), the owner gets the same answer and sees the same row. Only a
- * verified email on an active, registered, non-service account ever becomes
- * a grant; anything else stays a pending invite that nothing can claim.
- */
+export {
+  LIVE_SHARE_INVITE_EMAIL_COOLDOWN_MS,
+  LIVE_SHARE_INVITE_RATE_LIMIT,
+  LIVE_SHARE_INVITE_RATE_WINDOW_MS,
+  liveShareAccountAvatarUrlPrefix,
+} from './live-share-people';
 
 const log = loggerFor('live-share');
 
@@ -68,15 +71,6 @@ function kindOf(type: SharedContainerType): LiveShareKind | null {
   return null;
 }
 
-/** New email recipients one owner may add per hour, as organization invites. */
-export const LIVE_SHARE_INVITE_RATE_LIMIT = 50;
-export const LIVE_SHARE_INVITE_RATE_WINDOW_MS = 60 * 60 * 1000;
-/**
- * An address gets at most one invitation email per owner in this window,
- * however often it is removed and added again.
- */
-export const LIVE_SHARE_INVITE_EMAIL_COOLDOWN_MS = 24 * 60 * 60 * 1000;
-
 export type LiveShareErrorKind =
   | 'not_found'
   | 'invalid'
@@ -86,7 +80,7 @@ export type LiveShareErrorKind =
   | 'rate_limited'
   | 'workspace_unverified'
   | 'organization_changed'
-  /** Something the add needs couldn't be read; the same request may work. */
+  | 'audience_unavailable'
   | 'unavailable';
 
 export class LiveShareError extends Error {
@@ -106,17 +100,11 @@ function isUniqueViolation(error: unknown): boolean {
   );
 }
 
-/**
- * Serializes with a change to the organization's settings: its write holds
- * the organization row FOR UPDATE, so this waits for it and then reads the
- * committed setting (or the settings write waits for this transaction and
- * sweeps after it commits).
- */
-async function lockOrganizationSettings(
-  tx: Db,
-  organizationId: number,
-): Promise<void> {
-  await tx.$executeRaw`SELECT 1 FROM organizations WHERE id = ${organizationId} FOR SHARE`;
+function isForeignKeyViolation(error: unknown): boolean {
+  return (
+    error instanceof Prisma.PrismaClientKnownRequestError &&
+    error.code === 'P2003'
+  );
 }
 
 const notFound = (): LiveShareError =>
@@ -182,7 +170,6 @@ async function toLiveShare(container: LiveContainer): Promise<LiveShare> {
   };
 }
 
-/** The caller's own live container, or not_found. */
 async function ownedContainer(
   ownerUserId: number,
   shareId: string,
@@ -212,11 +199,6 @@ const organizationChanged = (): LiveShareError =>
     'This work moved to another organization. Stop sharing it, then share it again.',
   );
 
-/**
- * The organization the owner's workspace belongs to, from their project
- * binding (CAN-10118, D28), or null for a personal workspace. Never from the
- * desktop. Unverified ownership refuses, so nothing is shared.
- */
 async function workspaceOrganization(
   ownerUserId: number,
   workspaceClientLocalId: string,
@@ -231,11 +213,6 @@ async function workspaceOrganization(
   return owner.kind === 'organization' ? owner.organizationId : null;
 }
 
-/**
- * Refuses a share whose workspace no longer belongs to the share's
- * organization (or to none), as `share.create` would (CAN-10177). A share
- * from before workspaces were recorded never stands.
- */
 async function requireStandingWorkspace(
   container: LiveContainer,
   db: Db,
@@ -249,19 +226,10 @@ async function requireStandingWorkspace(
   if (organizationId !== container.organizationId) throw organizationChanged();
 }
 
-/**
- * Creates the share for one entry on one of the owner's computers, or
- * returns it. The organization is derived from the entry's workspace; the
- * kind, workspace and organization are fixed when the share is first
- * created, and a later call may only rename it. A share whose workspace now
- * belongs elsewhere is refused until its owner ends it and shares again.
- */
 export async function createLiveShare(
   owner: { id: number },
   params: LiveShareCreateParams,
 ): Promise<LiveShare> {
-  // Derived before the row is written, outside any lock: a binding that
-  // changes in between is caught by the recheck at every mint.
   const organizationId = await workspaceOrganization(
     owner.id,
     params.workspaceClientLocalId,
@@ -293,7 +261,6 @@ export async function createLiveShare(
       });
     } catch (error) {
       if (!isUniqueViolation(error)) throw error;
-      // A concurrent create for the same entry won.
       container = await find();
       if (container === null) throw error;
     }
@@ -317,9 +284,6 @@ export async function createLiveShare(
   }
   if (container.organizationId !== organizationId) throw organizationChanged();
   if (container.hostWorkspaceId === null) {
-    // A share from before workspaces were recorded gets its workspace once,
-    // now that the derived organization matches it. Only a null workspace is
-    // written, so a concurrent call naming another workspace can't win twice.
     await prisma.sharedContainer.updateMany({
       where: { id: container.id, hostWorkspaceId: null },
       data: { hostWorkspaceId: params.workspaceClientLocalId },
@@ -340,16 +304,6 @@ export async function createLiveShare(
   return toLiveShare(container);
 }
 
-/**
- * Drops revocations past their retention. The relay's pull does this too;
- * running it beside removals keeps the table bounded while the relay's
- * live-share switch is off and nothing pulls.
- *
- * Retention is measured on database time, the clock that stamps each
- * revocation and that the relay's pull reads (CAN-10213). This server's own
- * clock may run ahead of it, and would then drop rows the relay has yet to
- * list.
- */
 async function pruneLiveShareRevocations(): Promise<void> {
   try {
     const cutoff = new Date(
@@ -365,13 +319,6 @@ async function pruneLiveShareRevocations(): Promise<void> {
   }
 }
 
-/**
- * The owner's computer saw activity in a shared entry (CAN-10740): record
- * the web's own time, so the share's viewers can mark it unread. At most one
- * write per share every LIVE_SHARE_TOUCH_MIN_INTERVAL_MS whatever the owner
- * sends, with a raw update that leaves updated_at alone. Only the owner's own
- * live share; anything else reads as not_found.
- */
 export async function touchLiveShare(
   owner: { id: number },
   shareId: string,
@@ -398,7 +345,6 @@ export async function touchLiveShare(
   return { touched: updated > 0 };
 }
 
-/** Ends a share: its grants and invites go with it, each grant revoked. */
 export async function deleteLiveShare(
   owner: { id: number },
   shareId: string,
@@ -412,8 +358,6 @@ export async function deleteLiveShare(
     select: { id: true },
   });
   if (!container) return { deleted: false };
-  // Read before the cascade takes them: these people's lists drop it. A
-  // grant added meanwhile misses its nudge; the viewer's poll covers it.
   const holders = await prisma.sharedContainerGrant.findMany({
     where: { containerId: container.id },
     select: { recipientUserId: true },
@@ -437,8 +381,31 @@ interface ViewerRows {
     createdAt: Date;
     recipientUserId: number;
     acceptedAt: Date | null;
+    audience: GrantAudience;
+    viaAudience: boolean;
   }[];
   invites: { externalId: string; normalizedEmail: string; createdAt: Date }[];
+}
+
+type GrantAudience = 'ORGANIZATION' | 'DIRECT' | 'TEAM';
+
+function seatsTaken(rows: ViewerRows, exceptGrantId?: string): number {
+  return (
+    rows.invites.length +
+    rows.grants.filter(
+      (grant) =>
+        grant.externalId !== exceptGrantId &&
+        (!grant.viaAudience || grant.acceptedAt !== null),
+    ).length
+  );
+}
+
+function accessOf(grant: {
+  audience: GrantAudience;
+  viaAudience: boolean;
+}): LiveShareAccessKind {
+  if (!grant.viaAudience) return 'invited';
+  return grant.audience === 'TEAM' ? 'team' : 'organization';
 }
 
 async function viewerRows(
@@ -454,6 +421,8 @@ async function viewerRows(
         createdAt: true,
         recipientUserId: true,
         acceptedAt: true,
+        audience: true,
+        viaAudience: true,
       },
     }),
     db.sharedContainerPendingInvite.findMany({
@@ -464,24 +433,26 @@ async function viewerRows(
   return { grants, invites };
 }
 
-function viewersOf(rows: ViewerRows): LiveShareViewer[] {
+function viewersOf(rows: ViewerRows, withAudience = false): LiveShareViewer[] {
   return [
-    // Every live grant is created from an email the owner entered.
-    ...rows.grants.flatMap((grant) =>
-      grant.recipientEmail === null
+    ...rows.grants.flatMap((grant): LiveShareViewer[] =>
+      grant.recipientEmail === null ||
+      (grant.viaAudience && (!withAudience || grant.acceptedAt === null))
         ? []
         : [
             {
               viewerId: grant.externalId,
               email: grant.recipientEmail,
               addedAt: grant.createdAt.toISOString(),
+              ...(withAudience && { access: accessOf(grant) }),
             },
           ],
     ),
-    ...rows.invites.map((invite) => ({
+    ...rows.invites.map((invite): LiveShareViewer => ({
       viewerId: invite.externalId,
       email: invite.normalizedEmail,
       addedAt: invite.createdAt.toISOString(),
+      ...(withAudience && { access: 'invited' as const }),
     })),
   ].sort(
     (left, right) =>
@@ -496,124 +467,39 @@ export async function listLiveShareViewers(
 ): Promise<LiveShareViewerListResult> {
   const container = await ownedContainer(owner.id, params.shareId);
   const rows = await viewerRows(container.id, prisma);
-  const viewers = viewersOf(rows);
+  const withAudience = liveShareReadAsks(
+    params,
+    LIVE_SHARE_READ_FEATURES.audience,
+  );
+  const viewers = viewersOf(rows, withAudience);
+  const audience = withAudience
+    ? {
+        audience: await audienceView(
+          container,
+          await audienceOf(container.id, prisma),
+        ),
+        organizationId: await organizationExternalId(container.organizationId),
+      }
+    : {};
   if (!liveShareReadAsks(params, LIVE_SHARE_READ_FEATURES.identity))
-    return { viewers, maxViewers: LIVE_SHARE_MAX_VIEWERS };
-  const profiles = await acceptedProfiles(container.organizationId, rows);
+    return { viewers, maxViewers: LIVE_SHARE_MAX_VIEWERS, ...audience };
+  const listed = new Set(viewers.map((viewer) => viewer.viewerId));
+  const profiles = await acceptedProfiles(
+    container.organizationId,
+    rows.grants.flatMap((grant) =>
+      grant.recipientEmail !== null && listed.has(grant.externalId)
+        ? [{ ...grant, recipientEmail: grant.recipientEmail }]
+        : [],
+    ),
+  );
   return {
     viewers: viewers.map((viewer) => {
       const profile = profiles.get(viewer.viewerId);
       return profile === undefined ? viewer : { ...viewer, profile };
     }),
     maxViewers: LIVE_SHARE_MAX_VIEWERS,
+    ...audience,
   };
-}
-
-/**
- * The web's account avatars (CAN-10562): the URL prefix every account's
- * uploaded avatar is served under, and whether an image is one account's
- * own. Null when no public store is configured, so nobody's avatar goes out.
- */
-async function accountAvatars(): Promise<{
-  readonly prefix: string;
-  readonly isOwnAvatar: (url: string, userExternalId: string) => boolean;
-} | null> {
-  try {
-    const store = await getObjectStore('public');
-    const sample = store.publicUrl(`${AVATAR_OBJECT_PREFIX}/x`);
-    // A store whose URLs don't end in the key (a query string, say) would
-    // give a prefix viewers can't check against: then nobody's avatar goes
-    // out.
-    if (!sample.endsWith(`${AVATAR_OBJECT_PREFIX}/x`)) return null;
-    const prefix = sample.slice(0, -1);
-    return {
-      prefix,
-      isOwnAvatar: (url, userExternalId): boolean => {
-        if (!url.startsWith(prefix)) return false;
-        const key = store.keyFromPublicUrl(url);
-        return key !== null && isOwnAvatarPath(key, userExternalId);
-      },
-    };
-  } catch (error) {
-    log.warn('Live share account avatars unavailable', {
-      errorName: error instanceof Error ? error.name : typeof error,
-    });
-    return null;
-  }
-}
-
-/** Where account avatars are served, for a viewer's identity read. */
-export async function liveShareAccountAvatarUrlPrefix(): Promise<
-  string | null
-> {
-  return (await accountAvatars())?.prefix ?? null;
-}
-
-/**
- * A display name as other people may see it: control characters and
- * bidirectional overrides removed, so a name can't rearrange what sits
- * beside it (the email, the External badge), then trimmed and capped.
- */
-function displayName(name: string): string {
-  return name
-    .replace(
-      /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
-      '',
-    )
-    .trim()
-    .slice(0, 256);
-}
-
-/**
- * Each accepted grant's profile (CAN-10562), by viewer id: only grants whose
- * person has opened the share (`acceptedAt`), never a pending invite or a
- * grant not opened yet, so the owner can't learn from an add that an email
- * has an account. External means outside the share's organization, as
- * membership says now; a personal share marks nobody. The avatar goes out
- * only when it is the account's own upload in the web's avatar store, never
- * a sign-in provider's URL.
- */
-async function acceptedProfiles(
-  organizationId: number | null,
-  rows: ViewerRows,
-): Promise<Map<string, LiveSharePersonProfile>> {
-  const accepted = rows.grants.filter(
-    (grant) => grant.acceptedAt !== null && grant.recipientEmail !== null,
-  );
-  if (accepted.length === 0) return new Map();
-  const userIds = [...new Set(accepted.map((grant) => grant.recipientUserId))];
-  const [users, memberships, avatars] = await Promise.all([
-    prisma.user.findMany({
-      where: { id: { in: userIds } },
-      select: { id: true, externalId: true, name: true, image: true },
-    }),
-    organizationId === null
-      ? Promise.resolve([])
-      : // personal-org-memberships: authorization -- Only the share's owning organization, which is never Personal; membership decides whether a person is outside it.
-        prisma.organizationUser.findMany({
-          where: { organizationId, userId: { in: userIds } },
-          select: { userId: true },
-        }),
-    accountAvatars(),
-  ]);
-  const userById = new Map(users.map((user) => [user.id, user]));
-  const members = new Set(memberships.map((row) => row.userId));
-  const profiles = new Map<string, LiveSharePersonProfile>();
-  for (const grant of accepted) {
-    const user = userById.get(grant.recipientUserId);
-    if (!user) continue;
-    const name = displayName(user.name);
-    const image =
-      user.image !== null && avatars?.isOwnAvatar(user.image, user.externalId)
-        ? user.image
-        : undefined;
-    profiles.set(grant.externalId, {
-      ...(name !== '' && { name }),
-      ...(image !== undefined && image.length <= 2048 && { image }),
-      external: organizationId !== null && !members.has(grant.recipientUserId),
-    });
-  }
-  return profiles;
 }
 
 async function allowsOutsideSharing(
@@ -624,78 +510,13 @@ async function allowsOutsideSharing(
     where: { organizationId },
     select: { allowExternalLiveSharing: true },
   });
-  // No config row means the defaults, and the default is on (D21).
   return config?.allowExternalLiveSharing ?? true;
-}
-
-async function isMember(
-  organizationId: number,
-  userId: number,
-  db: Pick<Db, 'organizationUser'> = prisma,
-): Promise<boolean> {
-  const membership = await db.organizationUser.findFirst({
-    where: { organizationId, userId },
-    select: { userId: true },
-  });
-  return membership !== null;
-}
-
-/**
- * The account an entered email may become a grant for: an account, none, or
- * unknown because the lookup failed (CAN-10741).
- */
-type RecipientLookup =
-  | { readonly kind: 'account'; readonly id: number }
-  | { readonly kind: 'none' }
-  | { readonly kind: 'failed' };
-
-async function lookUpRecipient(email: string): Promise<RecipientLookup> {
-  try {
-    const user = await findActiveUserByVerifiedEmail(email);
-    if (user === null) return { kind: 'none' };
-    const account = await prisma.user.findUnique({
-      where: { id: user.id },
-      select: { isServiceAccount: true },
-    });
-    return account === null || account.isServiceAccount
-      ? { kind: 'none' }
-      : { kind: 'account', id: user.id };
-  } catch (error: unknown) {
-    // Error, not warning: a lookup that keeps failing quietly sends every
-    // invitee the onboarding email.
-    log.error('Live share recipient lookup failed', {
-      errorName: error instanceof Error ? error.name : typeof error,
-    });
-    return { kind: 'failed' };
-  }
-}
-
-async function ownerEmails(ownerUserId: number): Promise<Set<string>> {
-  const owner = await prisma.user.findUnique({
-    where: { id: ownerUserId },
-    select: {
-      email: true,
-      name: true,
-      verifiedEmails: { select: { email: true } },
-    },
-  });
-  return new Set(
-    [owner?.email, ...(owner?.verifiedEmails ?? []).map(({ email }) => email)]
-      .map(normalizeEmailAddress)
-      .filter((email): email is string => email !== null),
-  );
 }
 
 export interface AddViewerOptions {
   now?: () => Date;
 }
 
-/**
- * Adds a person by email. Already on the share: returns them unchanged. A
- * new person gets a grant at once when the email is verified on a grantable
- * account, otherwise a pending invite; either way an email goes out and the
- * owner sees the same row.
- */
 export async function addLiveShareViewer(
   owner: { id: number; name: string; email: string },
   shareId: string,
@@ -715,17 +536,11 @@ export async function addLiveShareViewer(
     (viewer) => viewer.email === email,
   );
   if (existing) {
-    // Adding someone already on the share again brings it back to a list
-    // they removed it from (CAN-10738); the owner's answer is the same.
     await restoreDismissedGrant(container.id, existing.viewerId, shareId);
     return existing;
   }
 
   const lookup = await lookUpRecipient(email);
-  // A failed lookup reads as no account (CAN-10741): a pending invite and
-  // the onboarding email, which the account claims at its next list. A share
-  // only members may join can't tell a member from an outsider without the
-  // lookup, so it fails retryably instead of refusing a possible member.
   if (
     lookup.kind === 'failed' &&
     container.organizationId !== null &&
@@ -741,8 +556,6 @@ export async function addLiveShareViewer(
     recipient !== null &&
     container.organizationId !== null &&
     (await isMember(container.organizationId, recipient.id));
-  // Members of the owning organization are inside it; everyone else, and
-  // every address that matches no account, is outside.
   if (
     container.organizationId !== null &&
     !memberAudience &&
@@ -755,11 +568,6 @@ export async function addLiveShareViewer(
   }
 
   const added = await prisma.$transaction(async (tx) => {
-    // One owner's adds run one at a time, across all their shares, so the
-    // viewer limit, the hourly limit and the email cooldown count each other.
-    // Binding rechecks take the same lock, so the workspace read here is
-    // current: a change committed before it refuses the add, and one after
-    // it queues a recheck that revokes this person too.
     await lockLiveShareOwner(tx, owner.id);
     await requireStandingWorkspace(container, tx);
     await tx.sharedContainer.update({
@@ -767,9 +575,6 @@ export async function addLiveShareViewer(
       data: { updatedAt: now },
       select: { id: true },
     });
-    // Membership and the setting are read again here, under the settings
-    // lock, so the audience is current and an add can't land after the
-    // setting was turned off.
     let member = false;
     if (container.organizationId !== null) {
       await lockOrganizationSettings(tx, container.organizationId);
@@ -789,45 +594,57 @@ export async function addLiveShareViewer(
     const rows = await viewerRows(container.id, tx);
     const again = viewersOf(rows).find((viewer) => viewer.email === email);
     if (again) return { viewer: again, created: false, emailedRecently: true };
-    if (rows.grants.length + rows.invites.length >= LIVE_SHARE_MAX_VIEWERS) {
+    const joined =
+      recipient === null
+        ? undefined
+        : rows.grants.find(
+            (grant) =>
+              grant.recipientUserId === recipient.id && grant.viaAudience,
+          );
+    if (seatsTaken(rows, joined?.externalId) >= LIVE_SHARE_MAX_VIEWERS) {
       throw new LiveShareError(
         'viewer_limit',
         `A share can have at most ${LIVE_SHARE_MAX_VIEWERS} people.`,
       );
     }
-    // Attempts are append-only, so removing people or ending a share never
-    // frees room. Every entered email counts, whatever it became, so the
-    // limit reveals nothing about who has an account.
-    const cooldownStart = new Date(
-      now.getTime() - LIVE_SHARE_INVITE_EMAIL_COOLDOWN_MS,
-    );
-    await tx.liveShareInviteAttempt.deleteMany({
-      where: { ownerUserId: owner.id, createdAt: { lt: cooldownStart } },
+    const attempt = await spendInviteAttempt(tx, {
+      inviterUserId: owner.id,
+      email,
+      surface: 'LIVE_SHARE',
+      now,
     });
-    const recent = await tx.liveShareInviteAttempt.count({
-      where: {
-        ownerUserId: owner.id,
-        createdAt: {
-          gte: new Date(now.getTime() - LIVE_SHARE_INVITE_RATE_WINDOW_MS),
-        },
-      },
-    });
-    if (recent >= LIVE_SHARE_INVITE_RATE_LIMIT) {
+    if (!attempt.ok) {
       throw new LiveShareError(
         'rate_limited',
         'Too many people added in the last hour. Try again later.',
       );
     }
-    const emailedRecently =
-      (await tx.liveShareInviteAttempt.count({
-        where: { ownerUserId: owner.id, normalizedEmail: email },
-      })) > 0;
-    await tx.liveShareInviteAttempt.create({
-      data: { ownerUserId: owner.id, normalizedEmail: email, createdAt: now },
-      select: { id: true },
-    });
-    // One grant per account per share. Another email of a person already on
-    // it stays an unclaimable invite, so the owner can't tell the two apart.
+    const { emailedRecently } = attempt;
+    if (joined !== undefined && recipient !== null) {
+      await tx.sharedContainerGrant.update({
+        where: { externalId: joined.externalId },
+        data: {
+          viaAudience: false,
+          audience: member ? 'ORGANIZATION' : 'DIRECT',
+          organizationId: member ? container.organizationId : null,
+          teamId: null,
+          recipientEmail: email,
+          lastNotifiedAt: now,
+          dismissedAt: null,
+        },
+        select: { id: true },
+      });
+      return {
+        viewer: {
+          viewerId: joined.externalId,
+          email,
+          addedAt: joined.createdAt.toISOString(),
+        },
+        created: true,
+        emailedRecently,
+        grantedUserId: recipient.id,
+      };
+    }
     const grantFor =
       recipient !== null &&
       !rows.grants.some((grant) => grant.recipientUserId === recipient.id)
@@ -878,16 +695,13 @@ export async function addLiveShareViewer(
     };
   });
 
-  // The person's desktops show the new share within seconds (CAN-10738).
   if (added.grantedUserId !== undefined)
     await nudgeLiveShareSharedWithMe([added.grantedUserId], shareId);
   if (added.created && !added.emailedRecently) {
-    // The share stands even when the email can't go out.
     await sendLiveShareInviteEmail({
       email,
       viewerId: added.viewer.viewerId,
       title: container.title,
-      // The template needs a name; an account with none reads as its email.
       ownerName: owner.name.trim() || owner.email,
       ownerEmail: owner.email,
       organizationName: await organizationName(container.organizationId),
@@ -902,13 +716,6 @@ export async function addLiveShareViewer(
   return added.viewer;
 }
 
-/**
- * Clears a grant's dismissal (CAN-10738), with a raw update that leaves
- * updated_at alone, and tells its holder's desktops. A grant not dismissed,
- * or an invite, changes nothing. Outside the add's lock on purpose: it only
- * clears a list-only flag on a row the owner already saw on their share, and
- * a removal racing it deletes the row, so the update matches nothing.
- */
 async function restoreDismissedGrant(
   containerId: number,
   viewerId: string,
@@ -928,32 +735,26 @@ async function restoreDismissedGrant(
     );
 }
 
-async function organizationName(
-  organizationId: number | null,
-): Promise<string | null> {
-  if (organizationId === null) return null;
-  const organization = await prisma.organization.findUnique({
-    where: { id: organizationId },
-    select: { name: true },
-  });
-  return organization?.name ?? null;
-}
-
-/** Removes a person or their pending invite; the grant is revoked at once. */
 export async function removeLiveShareViewer(
   owner: { id: number },
   shareId: string,
   viewerId: string,
 ): Promise<{ removed: boolean }> {
   const container = await ownedContainer(owner.id, shareId);
-  // Whose list drops it. A concurrent removal can make this stale; the
-  // nudge only asks for a read, and the viewer's poll covers a missed one.
   const holder = await prisma.sharedContainerGrant.findFirst({
-    where: { containerId: container.id, externalId: viewerId },
+    where: {
+      containerId: container.id,
+      externalId: viewerId,
+      viaAudience: false,
+    },
     select: { recipientUserId: true },
   });
   const grants = await prisma.sharedContainerGrant.deleteMany({
-    where: { containerId: container.id, externalId: viewerId },
+    where: {
+      containerId: container.id,
+      externalId: viewerId,
+      viaAudience: false,
+    },
   });
   const invites = await prisma.sharedContainerPendingInvite.deleteMany({
     where: { containerId: container.id, externalId: viewerId },
@@ -964,56 +765,11 @@ export async function removeLiveShareViewer(
   return { removed: grants.count + invites.count > 0 };
 }
 
-// ---------------------------------------------------------------------------
-// Viewers
-// ---------------------------------------------------------------------------
-
-async function verifiedEmailsOf(userId: number): Promise<string[]> {
-  const user = await prisma.user.findUnique({
-    where: { id: userId },
-    select: {
-      email: true,
-      emailVerified: true,
-      status: true,
-      isAnonymous: true,
-      isServiceAccount: true,
-      verifiedEmails: { select: { email: true } },
-    },
-  });
-  if (
-    !user ||
-    user.status !== 'ACTIVE' ||
-    user.isAnonymous ||
-    user.isServiceAccount
-  ) {
-    return [];
-  }
-  return [
-    ...new Set(
-      [
-        ...(user.emailVerified ? [user.email] : []),
-        ...user.verifiedEmails.map(({ email }) => email),
-      ]
-        .map(normalizeEmailAddress)
-        .filter((email): email is string => email !== null),
-    ),
-  ];
-}
-
-/**
- * Turns pending live-share invites into grants for every address this
- * active, registered account has verified. An unverified address never
- * claims, so registering someone else's address gets nothing. The grant
- * keeps the invite's id, so the owner's row doesn't change.
- */
 export async function claimPendingLiveShareInvites(
   userId: number,
 ): Promise<number> {
   const emails = await verifiedEmailsOf(userId);
   if (emails.length === 0) return 0;
-  // Live invites only, and none on a share this account already holds a
-  // grant on: those stay invites (below), and re-checking them under the
-  // owner's lock on every list would serialize the owner's adds for nothing.
   const held = await prisma.sharedContainerGrant.findMany({
     where: {
       recipientUserId: userId,
@@ -1047,14 +803,11 @@ export async function claimPendingLiveShareInvites(
       select: { id: true, ownerUserId: true, organizationId: true },
     });
     if (container === null || container.ownerUserId === userId) continue;
-    // Another account may hold the same verified address; never guess.
     const emailOwner = await findActiveUserByVerifiedEmail(
       invite.normalizedEmail,
     );
     if (emailOwner?.id !== userId) continue;
     const claim = prisma.$transaction(async (tx) => {
-      // The owner's adds and this account's other claims to the share run
-      // one at a time with this one, and the setting is read under its lock.
       await lockLiveShareOwner(tx, container.ownerUserId);
       let member = false;
       if (container.organizationId !== null) {
@@ -1071,8 +824,6 @@ export async function claimPendingLiveShareInvites(
         where: { containerId: container.id, recipientUserId: userId },
         select: { id: true },
       });
-      // Already on the share through another address: the invite stays, so
-      // the owner can't tell the two addresses belong to one person.
       if (held !== null) return false;
       const removed = await tx.sharedContainerPendingInvite.deleteMany({
         where: { id: invite.id },
@@ -1094,8 +845,6 @@ export async function claimPendingLiveShareInvites(
       });
       return true;
     });
-    // A grant for this account appearing at the same moment leaves the
-    // invite in place, as an existing grant does; the rest still claim.
     const done = await claim.catch((error: unknown) => {
       if (isUniqueViolation(error)) return false;
       throw error;
@@ -1105,7 +854,6 @@ export async function claimPendingLiveShareInvites(
   return claimed;
 }
 
-/** Sign-in hook: the lazy claim in the shared-with-me list is the recovery path. */
 export async function claimPendingLiveShareInvitesBestEffort(
   userId: string | number,
 ): Promise<void> {
@@ -1120,13 +868,6 @@ export async function claimPendingLiveShareInvitesBestEffort(
   }
 }
 
-/**
- * The caller opened a share they hold a grant on (CAN-10562): the grant is
- * accepted from now on, so its person's profile reaches the owner and other
- * viewers. Only the grant's own holder can accept it, only while it stands,
- * and once; written with a raw update that leaves updated_at alone. Anything
- * else reads as not_found.
- */
 export async function openLiveShareSharedWithMe(
   user: { id: number },
   grantId: string,
@@ -1138,13 +879,8 @@ export async function openLiveShareSharedWithMe(
       container: { containerType: { in: [...LIVE_SHARE_CONTAINER_TYPES] } },
     },
     select: {
-      id: true,
-      externalId: true,
-      audience: true,
-      recipientUserId: true,
-      createdAt: true,
+      ...LIVE_GRANT_SELECT,
       acceptedAt: true,
-      container: { select: CONTAINER_SELECT },
     },
   });
   if (
@@ -1154,23 +890,29 @@ export async function openLiveShareSharedWithMe(
   )
     throw notFound();
   if (grant.acceptedAt !== null) return { accepted: false };
-  const updated = await prisma.$executeRaw`
+  const accept = (
+    db: Pick<Db, '$executeRaw'>,
+  ): Promise<number> => db.$executeRaw`
     UPDATE "shared_container_grants"
     SET "accepted_at" = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
     WHERE "id" = ${grant.id} AND "accepted_at" IS NULL`;
+  if (!grant.viaAudience) return { accepted: (await accept(prisma)) > 0 };
+  const { ownerUserId, externalId: shareId } = grant.container;
+  const updated = await prisma.$transaction(async (tx) => {
+    await lockLiveShareOwner(tx, ownerUserId);
+    const rows = await viewerRows(grant.container.id, tx);
+    if (seatsTaken(rows, grant.externalId) >= LIVE_SHARE_MAX_VIEWERS) {
+      throw new LiveShareError(
+        'viewer_limit',
+        `A share can have at most ${LIVE_SHARE_MAX_VIEWERS} people.`,
+      );
+    }
+    return accept(tx);
+  });
+  if (updated > 0) await nudgeLiveShareSharedWithMe([ownerUserId], shareId);
   return { accepted: updated > 0 };
 }
 
-/**
- * The caller removes a share from their own "Shared with you" list
- * (CAN-10738). Only the grant's own holder can, on a live-share grant;
- * anything else reads as not_found. Whether the grant still stands doesn't
- * matter here: this only narrows the caller's own list, which leaves out a
- * grant that no longer stands anyway. The grant itself stands, so the
- * owner's view is unchanged and tells them nothing; the owner adding this
- * person again clears it. Written with a raw update that leaves updated_at
- * alone. The caller's other desktops drop the row too.
- */
 export async function dismissLiveShareSharedWithMe(
   user: { id: number },
   grantId: string,
@@ -1201,21 +943,25 @@ export async function dismissLiveShareSharedWithMe(
 export interface LiveGrantRow {
   id: number;
   externalId: string;
-  audience: 'ORGANIZATION' | 'DIRECT';
+  audience: GrantAudience;
+  viaAudience: boolean;
+  teamId: number | null;
   recipientUserId: number;
   createdAt: Date;
   container: LiveContainer;
 }
 
-/**
- * Whether a live grant still stands beyond its row, checked at every mint:
- * the owner is an active, registered account; the share's workspace still
- * belongs to the share's organization (or to none), as its owner's project
- * binding says now (D28); an `ORGANIZATION` grant's holder is still a member
- * (the membership cascade deletes the row too); and a grant to someone
- * outside the owning organization is allowed by its setting. A share from
- * before workspaces were recorded never stands.
- */
+export const LIVE_GRANT_SELECT = {
+  id: true,
+  externalId: true,
+  audience: true,
+  viaAudience: true,
+  teamId: true,
+  recipientUserId: true,
+  createdAt: true,
+  container: { select: CONTAINER_SELECT },
+} as const;
+
 export async function liveGrantStands(grant: LiveGrantRow): Promise<boolean> {
   const { container } = grant;
   if (container.hostWorkspaceId === null) return false;
@@ -1226,6 +972,16 @@ export async function liveGrantStands(grant: LiveGrantRow): Promise<boolean> {
   if (!owner || owner.status !== 'ACTIVE' || owner.isAnonymous) return false;
   if (!(await liveShareWorkspaceStands(container))) return false;
   const { organizationId } = container;
+  if (grant.viaAudience) {
+    if (organizationId === null) return false;
+    if (!(await isMember(organizationId, grant.recipientUserId))) return false;
+    if (!grantFits(grant, await audienceOf(container.id, prisma))) return false;
+    return (
+      grant.teamId === null ||
+      ((await onTeam(grant.teamId, grant.recipientUserId, prisma)) &&
+        (await onTeam(grant.teamId, container.ownerUserId, prisma)))
+    );
+  }
   if (organizationId === null) return true;
   if (await isMember(organizationId, grant.recipientUserId)) return true;
   return (
@@ -1242,7 +998,6 @@ function decodeCursor(cursor: string | undefined): number | null {
   return value;
 }
 
-/** The live shares the caller can watch now, newest first. */
 export async function listLiveSharesSharedWithMe(
   user: { id: number },
   params: { cursor?: string; limit?: number; features?: string[] },
@@ -1256,26 +1011,32 @@ export async function listLiveSharesSharedWithMe(
       errorName: error instanceof Error ? error.name : typeof error,
     });
   }
-  // Shares this person holds whose workspace binding changed are rechecked
-  // first, so the list drops one that no longer stands. A recheck that is
-  // backed off (CAN-10197) leaves its share listed until it is due again.
   await processLiveShareBindingRechecks({ viewerUserId: user.id });
+  const withAudience = liveShareReadAsks(
+    params,
+    LIVE_SHARE_READ_FEATURES.audience,
+  );
+  if (withAudience && before === null) {
+    try {
+      await reachLiveShareAudiences(user.id);
+    } catch (error) {
+      log.warn('Live share audience reach failed', {
+        errorName: error instanceof Error ? error.name : typeof error,
+      });
+    }
+  }
   const page = await prisma.sharedContainerGrant.findMany({
     where: {
       recipientUserId: user.id,
-      // Removed from this list by its holder (CAN-10738).
       dismissedAt: null,
       container: { containerType: { in: [...LIVE_SHARE_CONTAINER_TYPES] } },
+      ...(withAudience ? {} : { viaAudience: false }),
       ...(before === null ? {} : { id: { lt: before } }),
     },
     orderBy: { id: 'desc' },
     take: limit + 1,
     select: {
-      id: true,
-      externalId: true,
-      audience: true,
-      recipientUserId: true,
-      createdAt: true,
+      ...LIVE_GRANT_SELECT,
       acceptedAt: true,
       container: { select: { ...CONTAINER_SELECT, activityAt: true } },
     },
@@ -1288,7 +1049,10 @@ export async function listLiveSharesSharedWithMe(
   const readAt = withActivity
     ? new Date(await readDatabaseTimeMs()).toISOString()
     : null;
-  const shares = await sharedWithMeRows(user.id, rows, withActivity);
+  const shares = await sharedWithMeRows(user.id, rows, {
+    withActivity,
+    withAudience,
+  });
   const last = rows.at(-1);
   const avatarPrefix = liveShareReadAsks(
     params,
@@ -1307,12 +1071,6 @@ export async function listLiveSharesSharedWithMe(
   };
 }
 
-/**
- * One page's rows, in four batched reads whatever its size: the owners,
- * their organizations, those organizations' settings and the caller's own
- * memberships in them. A grant that no longer stands (as `liveGrantStands`
- * decides) is left out, not reported.
- */
 interface SharedWithMeGrantRow extends LiveGrantRow {
   acceptedAt: Date | null;
   container: LiveContainer & { activityAt: Date | null };
@@ -1321,9 +1079,57 @@ interface SharedWithMeGrantRow extends LiveGrantRow {
 async function sharedWithMeRows(
   viewerUserId: number,
   rows: readonly SharedWithMeGrantRow[],
-  withActivity: boolean,
+  {
+    withActivity,
+    withAudience,
+  }: { withActivity: boolean; withAudience: boolean },
 ): Promise<LiveShareSharedWithMe[]> {
   if (rows.length === 0) return [];
+  const viaAudience = rows.filter((row) => row.viaAudience);
+  const teamIds = [
+    ...new Set(
+      viaAudience.flatMap((row) => (row.teamId === null ? [] : [row.teamId])),
+    ),
+  ];
+  const ownersOfTeamShares = [
+    ...new Set(
+      viaAudience.flatMap((row) =>
+        row.teamId === null ? [] : [row.container.ownerUserId],
+      ),
+    ),
+  ];
+  const [audiences, teams, ownerTeams] = await Promise.all([
+    viaAudience.length === 0
+      ? []
+      : prisma.liveShareAudience.findMany({
+          where: {
+            containerId: { in: viaAudience.map((row) => row.container.id) },
+          },
+          select: { containerId: true, scope: true, teamId: true },
+        }),
+    teamIds.length === 0
+      ? []
+      : prisma.organizationTeamUser.findMany({
+          where: { userId: viewerUserId, organizationTeamId: { in: teamIds } },
+          select: { organizationTeamId: true },
+        }),
+    teamIds.length === 0
+      ? []
+      : prisma.organizationTeamUser.findMany({
+          where: {
+            userId: { in: ownersOfTeamShares },
+            organizationTeamId: { in: teamIds },
+          },
+          select: { organizationTeamId: true, userId: true },
+        }),
+  ]);
+  const ownerOnTeam = new Set(
+    ownerTeams.map((row) => `${row.organizationTeamId}:${row.userId}`),
+  );
+  const audienceByContainer = new Map(
+    audiences.map((audience) => [audience.containerId, audience]),
+  );
+  const onTeams = new Set(teams.map((team) => team.organizationTeamId));
   const ownerIds = [...new Set(rows.map((row) => row.container.ownerUserId))];
   const organizationIds = [
     ...new Set(
@@ -1378,7 +1184,6 @@ async function sharedWithMeRows(
     if (
       kind === null ||
       container.hostDeviceId === null ||
-      // A share from before workspaces were recorded can't be opened.
       container.hostWorkspaceId === null ||
       !owner ||
       owner.status !== 'ACTIVE' ||
@@ -1388,10 +1193,20 @@ async function sharedWithMeRows(
     }
     const organizationId = container.organizationId;
     if (
+      row.viaAudience &&
+      (organizationId === null ||
+        !memberOf.has(organizationId) ||
+        !grantFits(row, audienceByContainer.get(container.id) ?? null) ||
+        (row.teamId !== null &&
+          (!onTeams.has(row.teamId) ||
+            !ownerOnTeam.has(`${row.teamId}:${container.ownerUserId}`))))
+    ) {
+      return [];
+    }
+    if (
       organizationId !== null &&
       row.audience === 'DIRECT' &&
       !memberOf.has(organizationId) &&
-      // No config row means the defaults, and the default is on (D21).
       outsideAllowed.get(organizationId) === false
     ) {
       return [];
@@ -1417,13 +1232,387 @@ async function sharedWithMeRows(
             : { id: organization.externalId, name: organization.name },
         hostDeviceId: container.hostDeviceId,
         sharedAt: row.createdAt.toISOString(),
-        // Only to a read that asked (CAN-10740): an earlier desktop's
-        // strict schema would refuse the whole list.
         ...(withActivity && {
           activityAt: container.activityAt?.toISOString() ?? null,
           opened: row.acceptedAt !== null,
         }),
+        ...(withAudience && { access: accessOf(row) }),
       },
     ];
+  });
+}
+
+const audienceUnavailable = (message: string): LiveShareError =>
+  new LiveShareError('audience_unavailable', message);
+
+interface AudienceRow {
+  scope: 'ORGANIZATION' | 'TEAM';
+  teamId: number | null;
+}
+
+async function audienceOf(
+  containerId: number,
+  db: Pick<Db, 'liveShareAudience'>,
+): Promise<AudienceRow | null> {
+  return db.liveShareAudience.findUnique({
+    where: { containerId },
+    select: { scope: true, teamId: true },
+  });
+}
+
+function grantFits(
+  grant: { audience: GrantAudience; teamId: number | null },
+  audience: AudienceRow | null,
+): boolean {
+  if (audience === null) return false;
+  if (audience.scope === 'ORGANIZATION') return true;
+  return grant.audience === 'TEAM' && grant.teamId === audience.teamId;
+}
+
+async function onTeam(
+  teamId: number,
+  userId: number,
+  db: Pick<Db, 'organizationTeamUser'>,
+): Promise<boolean> {
+  const row = await db.organizationTeamUser.findFirst({
+    where: { organizationTeamId: teamId, userId },
+    select: { userId: true },
+  });
+  return row !== null;
+}
+
+async function audienceView(
+  container: { organizationId: number | null },
+  row: AudienceRow | null,
+  db: Pick<Db, 'organization' | 'organizationTeam'> = prisma,
+): Promise<LiveShareAudience> {
+  const invited: LiveShareAudience = { scope: 'invited' };
+  if (row === null || container.organizationId === null) return invited;
+  if (row.scope === 'ORGANIZATION') {
+    const organization = await db.organization.findUnique({
+      where: { id: container.organizationId },
+      select: { externalId: true, name: true },
+    });
+    return organization === null
+      ? invited
+      : {
+          scope: 'organization',
+          organization: {
+            id: organization.externalId,
+            name: organization.name,
+          },
+        };
+  }
+  if (row.teamId === null) return invited;
+  const team = await db.organizationTeam.findUnique({
+    where: { id: row.teamId },
+    select: { externalId: true, name: true },
+  });
+  return team === null
+    ? invited
+    : { scope: 'team', team: { id: team.externalId, name: team.name } };
+}
+
+const AUDIENCE_TRANSACTION = { maxWait: 10_000, timeout: 20_000 } as const;
+
+function widens(from: AudienceRow | null, to: AudienceRow | null): boolean {
+  if (to === null) return false;
+  if (from === null) return true;
+  if (from.scope === 'ORGANIZATION') return false;
+  return to.scope === 'ORGANIZATION' || to.teamId !== from.teamId;
+}
+
+export interface SetAudienceOptions {
+  mayWiden: () => Promise<boolean>;
+}
+
+export async function setLiveShareAudience(
+  owner: { id: number },
+  params: LiveShareAudienceSetParams,
+  options: SetAudienceOptions,
+): Promise<LiveShareAudienceSetResult> {
+  const container = await ownedContainer(owner.id, params.shareId);
+  const wanted = params.audience;
+  const { organizationId } = container;
+  if (organizationId === null) {
+    if (wanted.scope === 'invited') return { audience: { scope: 'invited' } };
+    throw audienceUnavailable(
+      'Only people you invite can join work shared from a personal workspace.',
+    );
+  }
+  const resolve = async (
+    db: Pick<Db, 'organizationTeam' | 'organizationTeamUser'>,
+  ): Promise<AudienceRow | null> => {
+    if (wanted.scope === 'invited') return null;
+    if (wanted.scope === 'organization')
+      return { scope: 'ORGANIZATION', teamId: null };
+    const team = await db.organizationTeam.findFirst({
+      where: { externalId: wanted.teamId, organizationId },
+      select: { id: true },
+    });
+    if (team === null || !(await onTeam(team.id, owner.id, db))) {
+      throw audienceUnavailable(
+        "You can only share with a team you're on in this organization.",
+      );
+    }
+    return { scope: 'TEAM', teamId: team.id };
+  };
+  const same = (a: AudienceRow | null, b: AudienceRow | null): boolean =>
+    a?.scope === b?.scope && (a?.teamId ?? null) === (b?.teamId ?? null);
+  const before = await audienceOf(container.id, prisma);
+  const picked = await resolve(prisma);
+  if (same(before, picked))
+    return { audience: await audienceView(container, before) };
+  const mayWiden = widens(before, picked) ? await options.mayWiden() : null;
+  const { removed, next } = await prisma
+    .$transaction(async (tx) => {
+      await lockLiveShareOwner(tx, owner.id);
+      const next = await resolve(tx);
+      const current = await audienceOf(container.id, tx);
+      if (same(current, next)) return { removed: [], next };
+      if (widens(current, next)) {
+        if (mayWiden === null)
+          throw audienceUnavailable('The audience just changed. Try again.');
+        if (!mayWiden) {
+          throw audienceUnavailable(
+            "Live collaboration isn't available for your account yet.",
+          );
+        }
+        await requireStandingWorkspace(container, tx);
+        await lockOrganizationSettings(tx, organizationId);
+      }
+      if (next === null) {
+        await tx.liveShareAudience.deleteMany({
+          where: { containerId: container.id },
+        });
+      } else if (current === null) {
+        await tx.liveShareAudience.create({
+          data: {
+            containerId: container.id,
+            organizationId,
+            scope: next.scope,
+            teamId: next.teamId,
+          },
+          select: { id: true },
+        });
+      } else {
+        await tx.liveShareAudience.update({
+          where: { containerId: container.id },
+          data: { scope: next.scope, teamId: next.teamId },
+          select: { id: true },
+        });
+      }
+      const viaAudience = { containerId: container.id, viaAudience: true };
+      if (next !== null && next.scope === 'ORGANIZATION') {
+        await tx.sharedContainerGrant.updateMany({
+          where: { ...viaAudience, audience: 'TEAM' },
+          data: { audience: 'ORGANIZATION', teamId: null },
+        });
+        return { removed: [], next };
+      }
+      const teamId = next?.teamId ?? null;
+      const doomedWhere =
+        teamId === null
+          ? viaAudience
+          : {
+              ...viaAudience,
+              recipientUser: {
+                organizationTeamUsers: { none: { organizationTeamId: teamId } },
+              },
+            };
+      const doomed = await tx.sharedContainerGrant.findMany({
+        where: doomedWhere,
+        select: { recipientUserId: true },
+      });
+      if (doomed.length > 0)
+        await tx.sharedContainerGrant.deleteMany({ where: doomedWhere });
+      if (teamId !== null) {
+        await tx.sharedContainerGrant.updateMany({
+          where: { ...viaAudience, NOT: { audience: 'TEAM', teamId } },
+          data: { audience: 'TEAM', teamId },
+        });
+      }
+      return { removed: doomed.map((grant) => grant.recipientUserId), next };
+    }, AUDIENCE_TRANSACTION)
+    .catch((error: unknown) => {
+      if (isForeignKeyViolation(error))
+        throw audienceUnavailable('The audience just changed. Try again.');
+      throw error;
+    });
+  if (removed.length > 0) {
+    await pruneLiveShareRevocations();
+    await nudgeLiveShareSharedWithMe(removed, params.shareId);
+  }
+  return { audience: await audienceView(container, next) };
+}
+
+const LIVE_SHARE_AUDIENCE_REACH_BATCH = 25;
+const LIVE_SHARE_AUDIENCE_REACH_PAGES = 4;
+
+async function reachLiveShareAudiences(userId: number): Promise<void> {
+  const account = await prisma.user.findUnique({
+    where: { id: userId },
+    select: {
+      email: true,
+      status: true,
+      isAnonymous: true,
+      isServiceAccount: true,
+    },
+  });
+  const email =
+    account === null ? null : normalizeEmailAddress(account.email ?? '');
+  if (
+    account === null ||
+    email === null ||
+    account.status !== 'ACTIVE' ||
+    account.isAnonymous ||
+    account.isServiceAccount
+  ) {
+    return;
+  }
+  // personal-org-memberships: authorization -- Audiences bind to a share's own organization, never a Personal one (the composite foreign key needs a non-null organization_id); membership decides who the audience includes.
+  const memberships = await prisma.organizationUser.findMany({
+    where: { userId },
+    select: { organizationId: true },
+  });
+  if (memberships.length === 0) return;
+  const where = {
+    containerType: { in: [...LIVE_SHARE_CONTAINER_TYPES] },
+    ownerUserId: { not: userId },
+    grants: { none: { recipientUserId: userId } },
+    liveShareAudiences: {
+      some: {
+        organizationId: { in: memberships.map((row) => row.organizationId) },
+        OR: [
+          { scope: 'ORGANIZATION' as const },
+          { scope: 'TEAM' as const, team: { users: { some: { userId } } } },
+        ],
+      },
+    },
+  };
+  let attempts = 0;
+  let before: number | null = null;
+  for (let page = 0; page < LIVE_SHARE_AUDIENCE_REACH_PAGES; page += 1) {
+    const containers: LiveContainer[] = await prisma.sharedContainer.findMany({
+      where: before === null ? where : { ...where, id: { lt: before } },
+      orderBy: { id: 'desc' },
+      take: LIVE_SHARE_AUDIENCE_REACH_BATCH,
+      select: CONTAINER_SELECT,
+    });
+    for (const container of await reachable(containers)) {
+      if (attempts >= LIVE_SHARE_AUDIENCE_REACH_BATCH) return;
+      attempts += 1;
+      await reachLiveShareAudience(container, userId, email);
+    }
+    if (
+      containers.length < LIVE_SHARE_AUDIENCE_REACH_BATCH ||
+      attempts >= LIVE_SHARE_AUDIENCE_REACH_BATCH
+    )
+      return;
+    before = containers[containers.length - 1]?.id ?? null;
+    if (before === null) return;
+  }
+}
+
+async function reachable(
+  containers: LiveContainer[],
+): Promise<LiveContainer[]> {
+  if (containers.length === 0) return [];
+  const audiences = await prisma.liveShareAudience.findMany({
+    where: { containerId: { in: containers.map((row) => row.id) } },
+    select: { containerId: true, scope: true, teamId: true },
+  });
+  const teamOf = new Map(
+    audiences.flatMap((row) =>
+      row.scope === 'TEAM' && row.teamId !== null
+        ? [[row.containerId, row.teamId] as const]
+        : [],
+    ),
+  );
+  const pairs = containers.flatMap((container) => {
+    const teamId = teamOf.get(container.id);
+    return teamId === undefined
+      ? []
+      : [{ organizationTeamId: teamId, userId: container.ownerUserId }];
+  });
+  const ownerOnTeam = new Set(
+    pairs.length === 0
+      ? []
+      : (
+          await prisma.organizationTeamUser.findMany({
+            where: { OR: pairs },
+            select: { organizationTeamId: true, userId: true },
+          })
+        ).map((row) => `${row.organizationTeamId}:${row.userId}`),
+  );
+  const standing = await Promise.all(
+    containers.map(async (container) => {
+      const teamId = teamOf.get(container.id);
+      if (
+        teamId !== undefined &&
+        !ownerOnTeam.has(`${teamId}:${container.ownerUserId}`)
+      )
+        return false;
+      try {
+        await requireStandingWorkspace(container, prisma);
+        return true;
+      } catch (error) {
+        if (error instanceof LiveShareError) return false;
+        throw error;
+      }
+    }),
+  );
+  return containers.filter((_, index) => standing[index]);
+}
+
+async function reachLiveShareAudience(
+  container: LiveContainer,
+  userId: number,
+  email: string,
+): Promise<void> {
+  const { organizationId } = container;
+  if (organizationId === null) return;
+  const reach = prisma.$transaction(async (tx) => {
+    await lockLiveShareOwner(tx, container.ownerUserId);
+    try {
+      await requireStandingWorkspace(container, tx);
+    } catch (error) {
+      if (error instanceof LiveShareError) return false;
+      throw error;
+    }
+    const audience = await audienceOf(container.id, tx);
+    if (audience === null) return false;
+    if (!(await isMember(organizationId, userId, tx))) return false;
+    if (
+      audience.scope === 'TEAM' &&
+      (audience.teamId === null ||
+        !(await onTeam(audience.teamId, userId, tx)) ||
+        !(await onTeam(audience.teamId, container.ownerUserId, tx)))
+    ) {
+      return false;
+    }
+    const existing = await tx.sharedContainerGrant.findFirst({
+      where: { containerId: container.id, recipientUserId: userId },
+      select: { id: true },
+    });
+    if (existing !== null) return false;
+    await tx.sharedContainerGrant.create({
+      data: {
+        containerId: container.id,
+        audience: audience.scope,
+        organizationId,
+        teamId: audience.scope === 'TEAM' ? audience.teamId : null,
+        viaAudience: true,
+        recipientUserId: userId,
+        recipientEmail: email,
+        capabilities: ['VIEW'],
+      },
+      select: { id: true },
+    });
+    return true;
+  });
+  await reach.catch((error: unknown) => {
+    if (isUniqueViolation(error)) return false;
+    throw error;
   });
 }

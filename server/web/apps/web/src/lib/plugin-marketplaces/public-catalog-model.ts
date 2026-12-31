@@ -29,7 +29,6 @@ export interface SystemMarketplacePlugin {
   readme?: string | null;
   readmeTruncated?: boolean;
   details?: PluginDetails;
-  /** Exact exposed entry documents, including supported generated Codex members. */
   componentFiles?: string[];
   sourceUrl: string | null;
   license: string | null;

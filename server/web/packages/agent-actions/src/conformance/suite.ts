@@ -115,111 +115,35 @@ import goldenJson from './golden/surface.json';
 import scenarioJson from './scenarios/environment-basic.json';
 import { loadConformanceWorld, type ConformanceWorld } from './world';
 
-/** The test framework the suite registers with; no globals are assumed. */
 export interface AgentConformanceTestApi {
   describe(name: string, body: () => void): void;
   it(name: string, body: () => Promise<void>): void;
 }
 
 export interface AgentConformanceCallIdentity {
-  /** Absent when the call carries no turn. */
   turnKey?: string;
-  /** Absent when the call carries no tool-use id. */
   toolUseId?: string;
   actorKey: string;
-  /**
-   * A seeded chat other than the world's current chat that makes the call.
-   * The host builds the call's trusted scope from that chat's workspace and
-   * worktree. Absent: the world's current chat.
-   */
   callingChatId?: string;
 }
 
-/**
- * Changes to the seeded world that happen outside the agent's tool calls,
- * such as a user archiving a chat between a call and its retry.
- */
 export interface AgentConformanceWorldControl {
-  /** Counts transcript body reads, excluding metadata and rejected cursors. */
   transcriptReadCount(): number;
-  /**
-   * Counts GitHub requests behind GetGitHubPullRequestStatus. Hosts that
-   * offer the tool supply it, so the suite can check that repeated and
-   * concurrent reads share one request.
-   */
   pullRequestReadCount?(): number;
-  /**
-   * Disconnects the owner's GitHub credential, so the next pull request read
-   * is refused. Hosts that offer the tool supply it.
-   */
   disconnectGitHub?(): Promise<void>;
-  /**
-   * Counts the Feed entry revisions the host's Ledger wrote. Hosts that offer
-   * the Feed tools supply it, so the suite can check that refused and
-   * replayed writes write nothing.
-   */
   feedWriteCount?(): number;
-  /**
-   * Counts the AI gateway changes the host applied. A host that cannot ask
-   * the user to confirm a gateway change (a cloud chat) supplies it; the
-   * suite then checks `connect` and `update` are refused with
-   * `missing_capability` and change nothing.
-   */
   gatewayWriteCount?(): number;
   archiveChat(chatId: string): Promise<void>;
-  /**
-   * A seeded chat's state as the host stores it, or null. Hosts whose agent
-   * surface reads no chat state (chat.get is retired) supply it, for the
-   * cases that check a chat's state after acting on it.
-   */
   chatState?(chatId: string): Promise<string | null>;
-  /**
-   * Starts a turn in a seeded chat, as a message from the calling chat
-   * would. Hosts whose agent surface cannot message the seeded chats
-   * (chat.send_message is retired) supply it.
-   */
   startTurn?(chatId: string, text: string): Promise<void>;
-  /**
-   * Makes a seeded chat one the host cannot deliver chat.send_message to,
-   * or deliverable again. Hosts that never refuse a listed chat omit it.
-   */
   setChatMessageable?(chatId: string, messageable: boolean): Promise<void>;
-  /** Makes a seeded model unavailable to models.list and chat.create. */
   withdrawModel(modelId: string): Promise<void>;
-  /** Moves the clock the host's limits read forward. */
   advanceClock(ms: number): Promise<void>;
-  /**
-   * Holds the next chat start once it begins, until the hold finishes it.
-   * Hosts apply it where the environment port starts a chat.
-   */
   holdNextChatStart(): AgentConformanceWriteHold;
-  /** Holds the next message post the same way (`createWriteHolds`). */
   holdNextMessagePost(): AgentConformanceWriteHold;
-  /**
-   * Makes the next commit of a limits reservation reject without counting
-   * it, as a lost limits-store write would, after the write it covers
-   * happened. Hosts apply it where their limits port commits
-   * (`createLimitCommitFailures`); a host without limits ignores it.
-   */
   failNextLimitCommit(): Promise<void>;
-  /**
-   * Finishes the oldest running or queued turn of a chat, as its provider
-   * would, and returns the ids of the chat-completion watchers that fired.
-   */
   completeTurn(chatId: string): Promise<readonly string[]>;
-  /**
-   * Every chat-completion watcher that has fired so far, in firing order:
-   * those `completeTurn` fired, and those a host fired when they were armed
-   * for a write whose turn had already finished.
-   */
   firedWatchers(): Promise<readonly string[]>;
-  /**
-   * A person starts a chat in the world's project with a first message, in
-   * the task named or as a new task. Returns the chat's canonical address
-   * and the ids of the new-chat watchers its start fired. Hosts that serve
-   * canonical project chat watchers through `createChatWatcherTools`
-   * provide it; the suite runs the project watcher cases only with it.
-   */
   startProjectChat?(taskId: string | null): Promise<{
     readonly address: {
       readonly projectId: string;
@@ -228,56 +152,26 @@ export interface AgentConformanceWorldControl {
     };
     readonly firedWatchers: readonly string[];
   }>;
-  /**
-   * Delivers the scheduled wakeups due by the host's clock
-   * (`advanceClock`), each once, and returns their watcher ids in due order.
-   * Hosts that offer `scheduled_wakeup` provide it; the suite runs the
-   * wakeup cases only with it.
-   */
   fireDueWakeups?(): Promise<readonly string[]>;
-  /**
-   * Every settings destination the host asked its UI to open, in order.
-   * Hosts that cannot observe their UI omit it; the suite then checks only
-   * the action results.
-   */
   openedSettings?(): Promise<readonly unknown[]>;
 }
 
 export interface AgentConformanceWriteHold {
-  /** Resolves when the held start has begun. */
   started: Promise<void>;
-  /**
-   * Lets the held write complete, or fails it. `fail` fails it before it
-   * writes anything; `timeout` lets the write happen and then reports a
-   * retryable `timeout`, an outcome the caller cannot know.
-   */
   finish(outcome: AgentConformanceHoldOutcome): void;
 }
 
 export type AgentConformanceHoldOutcome = 'succeed' | 'fail' | 'timeout';
 
-/** A host under test, seeded with the conformance world. */
 export interface AgentConformanceHost<H> {
   surface: AgentActionSurface<H>;
   capabilities: AgentActionHostCapabilities;
-  /**
-   * The project the limit cases create tasks in with projects.create_task,
-   * for a host whose project actions accept no seeded workspace id. The
-   * seeded workspace by default.
-   */
   creationProjectId?: string;
-  /** A call from the world's current chat with this identity. */
   call(identity: AgentConformanceCallIdentity): AgentActionCall<H>;
   control: AgentConformanceWorldControl;
-  /**
-   * The caps the host's limits port applies, when they differ from
-   * `AGENT_ACTION_LIMITS`. An infinite `perUserPerHour`, `perParentTurn` or
-   * `maxDepth` is no such cap, and the suite skips the cases that need it.
-   */
   limitValues?: AgentActionLimitValues;
 }
 
-/** One of the host's caps, or null when it has none. */
 function hostCap(
   host: { limitValues?: AgentActionLimitValues },
   cap: 'perParentTurn' | 'perUserPerHour' | 'maxDepth',
@@ -286,25 +180,18 @@ function hostCap(
   return Number.isFinite(value) ? value : null;
 }
 
-/** The host's hourly cap, or null when it has none. */
 function hourlyCap(host: {
   limitValues?: AgentActionLimitValues;
 }): number | null {
   return hostCap(host, 'perUserPerHour');
 }
 
-/** The host's per-turn cap, or null when it has none. */
 function perTurnCap(host: {
   limitValues?: AgentActionLimitValues;
 }): number | null {
   return hostCap(host, 'perParentTurn');
 }
 
-/**
- * An action that starts a chat with `message` on this host: chat.create
- * where it is offered, else its projects.create_task replacement, so the
- * creation limits stay covered once chat.create is retired.
- */
 function startChatAction<H>(
   current: Session<H>,
   world: ConformanceWorld,
@@ -362,7 +249,6 @@ type ScenarioStep = z.output<typeof scenarioSchema>['steps'][number];
 
 const HOUR_MS = 60 * 60 * 1000;
 
-/** One write that counts against the limits, keyed by its tool-use id. */
 interface LimitedWrite {
   label: string;
   run: (
@@ -402,18 +288,12 @@ interface Session<H> {
     action: Record<string, unknown>,
     identity?: Partial<AgentConformanceCallIdentity>,
   ) => Promise<{ result: AgentActionToolResult; json: unknown }>;
-  /** Dispatches with exactly this identity, without default ids. */
   dispatchAs: (
     action: Record<string, unknown>,
     identity: AgentConformanceCallIdentity,
   ) => Promise<{ result: AgentActionToolResult; json: unknown }>;
 }
 
-/**
- * Structural JSON Schema problems every validator rejects or that make a
- * property impossible: an empty `enum`, or `required` naming a property the
- * same object schema does not declare.
- */
 function schemaProblems(schema: unknown, path: string): string[] {
   if (Array.isArray(schema)) {
     return schema.flatMap((entry, index) =>
@@ -439,10 +319,6 @@ function schemaProblems(schema: unknown, path: string): string[] {
   return problems;
 }
 
-/**
- * A chat.create without a placement gets one the host advertises, preferring
- * `current`, so cases that do not test placement run on every host.
- */
 function withSupportedPlacement(
   action: Record<string, unknown>,
   capabilities: AgentActionHostCapabilities,
@@ -496,7 +372,6 @@ function expectedToolKeys(
       'search_ledger_entries',
       'update_ledger_entry',
     );
-  // The world's chat may delegate; it is not itself a delegate.
   if (capabilities.managedDelegation === true)
     keys.push(...MANAGED_DELEGATION_PARENT_TOOL_KEYS);
   return keys;
@@ -531,11 +406,6 @@ function withoutDescription(value: unknown): unknown {
   return rest;
 }
 
-/**
- * Whether an advertised property still offers the golden property after the
- * host's families were merged: the same schema, possibly with a longer
- * description, or one `anyOf` branch of it.
- */
 function advertisesProperty(actual: unknown, expected: unknown): boolean {
   const sameSchema = (candidate: unknown): boolean => {
     if (
@@ -565,14 +435,11 @@ function advertisesProperty(actual: unknown, expected: unknown): boolean {
   );
 }
 
-/** The shared actions a host offers, in its advertised order. */
 function sharedActionOffer(
   world: ConformanceWorld,
   capabilities: AgentActionHostCapabilities,
   aiGateway = false,
 ): AgentActionDescriptionOffer {
-  // The settings family offers the AI gateway actions only while its host
-  // enables them, whatever its capability list says.
   const supported = new Set<string>([
     ...(aiGateway ? AI_GATEWAY_ACTION_TYPES : []),
     ...environmentSupportedTypes(capabilities),
@@ -622,11 +489,6 @@ function sharedActionOffer(
   };
 }
 
-/**
- * The wording of a tool whose description depends on capabilities or
- * offered actions the golden's host does not share, built by the shared
- * builders instead.
- */
 function capabilityWordedTool(
   key: AgentActionToolKey,
   world: ConformanceWorld,
@@ -767,8 +629,6 @@ function checkDispatchSchema(
       );
       continue;
     }
-    // The reference host merges environment, transcript and history limits,
-    // in that order. Compare only the families this host advertises.
     const limitBranches = arrayAt(property, 'anyOf').filter(
       (_, index) =>
         index === 0 ||
@@ -797,7 +657,6 @@ function checkDispatchSchema(
       TRANSCRIPT_READ_ACTION_TYPES.some((type) => type === ruleType)
     )
       continue;
-    // A host that does not offer chat control need not compose its family.
     if (
       CHAT_CONTROL_ACTION_TYPES.some(
         (type) => type === ruleType && !capabilities.actionTypes.includes(type),
@@ -816,8 +675,6 @@ function checkDispatchSchema(
       `DispatchAction is missing the conditional ${canonicalJson(rule)}`,
     );
   }
-  // A family that keeps a scope field as an explicit target advertises it,
-  // and the description then names it.
   const targetFields = ['projectId', 'worktreeId'].filter(
     (field) => at(schema, ...ACTION_PATH, 'properties', field) !== undefined,
   );
@@ -844,8 +701,6 @@ function checkWatcherSchema(
   triggerPath: string[],
   triggers: readonly string[],
 ): void {
-  // Canonical watchers add a strict entry branch; the shared builder's schema
-  // for these triggers is the expectation, enum included.
   if (offersCanonicalChatWatchers(triggers)) {
     checkEqual(schema, expected, `${label} schema`);
     return;
@@ -862,11 +717,6 @@ function checkWatcherSchema(
   );
 }
 
-/**
- * Compare one tool schema with the golden. Parts that depend on capabilities
- * are compared with the golden filtered by the host's capabilities; action
- * types other families add are ignored.
- */
 function checkToolSchema(
   definition: AgentActionToolDefinition<AgentActionToolKey>,
   expected: GoldenTool['inputSchema'],
@@ -907,11 +757,6 @@ function checkToolSchema(
   }
 }
 
-/**
- * Register the agent action conformance suite. Every host runs it against
- * the neutral world; groups whose capability a host lacks assert the
- * identical structured error instead.
- */
 export function runAgentActionConformance<H>(
   t: AgentConformanceTestApi,
   makeHost: MakeAgentConformanceHost<H>,
@@ -1076,7 +921,6 @@ export function runAgentActionConformance<H>(
           !current.supports('inventory_sync.get_state') ||
           !current.supports('inventory_sync.set_enabled')
         ) {
-          // Only a desktop syncs inventory; other hosts don't register the family.
           return;
         }
         const read = await current.dispatch({
@@ -1136,7 +980,6 @@ export function runAgentActionConformance<H>(
         const current = await session();
         const actions = [
           { type: 'shared_run.comment.list' },
-          // Comment text may start with '/', like a path; it is free text.
           { type: 'shared_run.comment.create', body: '/retry this step' },
           {
             type: 'shared_run.comment.reply',
@@ -1150,7 +993,6 @@ export function runAgentActionConformance<H>(
           },
         ];
         if (!current.supports('shared_run.comment.list')) {
-          // Desktop only until the web core serves shared runs (CAN-7880).
           for (const action of actions)
             checkErrorCode(
               await current.dispatch(action),
@@ -1160,7 +1002,6 @@ export function runAgentActionConformance<H>(
           return;
         }
         for (const invalid of [
-          // The target is always the calling chat, never the payload.
           { type: 'shared_run.comment.list', chatId: 'other-chat' },
           { type: 'shared_run.comment.list', threadId: 'a b' },
           { type: 'shared_run.comment.create', body: '   ' },
@@ -1191,8 +1032,6 @@ export function runAgentActionConformance<H>(
             'number',
           'the seen revision is explicit',
         );
-        // Each write answers the run's comment state with the thread it wrote:
-        // a create's new thread, then a reply and a resolve on that thread.
         const threads = (written: { json: unknown }): unknown[] =>
           arrayAt(written.json, 'result', 'comments', 'commentThreads');
         const created = await current.dispatch(create);
@@ -1261,7 +1100,6 @@ export function runAgentActionConformance<H>(
           !current.supports('remote_control.open_dialog') ||
           !current.supports('remote_control.close_dialog')
         ) {
-          // Only a desktop has the Remote Control dialog.
           return;
         }
         for (const invalid of [
@@ -1879,7 +1717,6 @@ export function runAgentActionConformance<H>(
       'chat.cancel',
       'chat.archive',
     ] as const;
-    // c1 is the world's running current chat, c2 idle, c3 archived.
     const fromIdle = (toolUseId: string): AgentConformanceCallIdentity => ({
       actorKey: 'conformance-actor',
       turnKey: 'chat-control-turn',
@@ -1979,8 +1816,6 @@ export function runAgentActionConformance<H>(
           first.json,
           'a retried call replays its result',
         );
-        // More calls than any per-turn cap allows: stopping work is not
-        // counted against the limits.
         const cap =
           perTurnCap(current.host) ?? AGENT_ACTION_LIMITS.perParentTurn;
         for (let index = 0; index <= cap; index += 1) {
@@ -2140,7 +1975,6 @@ export function runAgentActionConformance<H>(
           check(at(accountResult.json, 'ok') === true, 'account settings open');
           checkOpened(at(accountResult.json, 'result'), account);
         }
-        // Every current membership opens; none is singled out.
         const organizations: SettingsRoute[] = world.organizations.map(
           (membership) => ({
             scope: 'organization',
@@ -2221,8 +2055,6 @@ export function runAgentActionConformance<H>(
           await dispatch({
             scope: {
               kind: 'organization',
-              // Gateway scopes take UUIDs; the account belongs to no
-              // organization with this one.
               organizationId: '00000000-0000-4000-8000-0000000000ff',
             },
           }),
@@ -2277,8 +2109,6 @@ export function runAgentActionConformance<H>(
           );
           return;
         }
-        // The family keeps its explicit target: search advertises it as a
-        // required field instead of hiding it as runtime scope.
         const searched = await current.execute('search_actions', {
           actionType: action.type,
         });
@@ -2314,11 +2144,6 @@ export function runAgentActionConformance<H>(
     );
   });
 
-  /**
-   * The environment writes that count against the limits and this host
-   * offers. Forks are covered by the split-port tests: a host's split
-   * runtime need not go through the limits.
-   */
   function limitedWrites(current: Session<H>): LimitedWrite[] {
     const writes: LimitedWrite[] = [];
     if (current.supports('chat.create')) {
@@ -2356,7 +2181,6 @@ export function runAgentActionConformance<H>(
     return writes;
   }
 
-  /** The writes this host offers, as actions whose request text varies. */
   function reusableWrites(current: Session<H>): {
     label: string;
     action: (text: string) => Record<string, unknown>;
@@ -2390,10 +2214,6 @@ export function runAgentActionConformance<H>(
     return writes;
   }
 
-  /**
-   * A settings destination a host opened, or, for a host with no UI to
-   * navigate, the web settings link it answered: the route's own path.
-   */
   function checkOpened(result: unknown, destination: SettingsRoute): void {
     if (stringAt(result, 'status') !== 'link') {
       checkEqual(
@@ -2548,7 +2368,6 @@ export function runAgentActionConformance<H>(
         'lists environment actions of a category in catalog order',
         async () => {
           const current = await session();
-          // Search-hidden aliases appear only for an exact actionType lookup.
           const hidden = new Set(
             current.host.capabilities.searchHiddenActionTypes ?? [],
           );
@@ -2618,7 +2437,6 @@ export function runAgentActionConformance<H>(
                   at(worktree, 'isCurrent') === false &&
                   typeof stringAt(worktree, 'uuid') === 'string',
               );
-              // Hosts whose worktrees have no UUID (cloud tasks) skip.
               if (target === undefined) return;
               const uuid = stringAt(target, 'uuid');
               const worktreeId = stringAt(target, 'worktreeId');
@@ -3441,9 +3259,6 @@ export function runAgentActionConformance<H>(
             'chat.send_message to unmessageable c2 reached the host write',
           );
 
-          // The same tool call with another message would conflict with a
-          // claimed receipt, and a watcher the refusal armed would fire with
-          // this write's turn.
           await control.setChatMessageable('c2', true);
           checkSubset(
             (
@@ -3541,8 +3356,6 @@ export function runAgentActionConformance<H>(
             'projects.get_last_agent_response',
           ],
         ];
-        // A host with the project actions has retired the environment ones;
-        // only a host without them (the reference host) may still offer them.
         const replaced = current.supports('projects.send_message');
         for (const [action, replacement] of retired) {
           const type = String(action.type);
@@ -4908,7 +4721,6 @@ export function runAgentActionConformance<H>(
             at(first.json, 'error', 'retryable') === true,
             'the timed-out post is retryable',
           );
-          // The message landed: its turn finishes and the kept watcher fires.
           const fired = [
             ...(await current.host.control.completeTurn(target.chatId)),
           ];
@@ -5422,8 +5234,6 @@ export function runAgentActionConformance<H>(
           const fireDue = (): Promise<readonly string[]> =>
             control.fireDueWakeups?.() ??
             Promise.reject(new Error('fireDueWakeups is not available.'));
-          // Each call is its own tool call in its own turn, so the turns'
-          // limits never refuse one; a retry reuses its call's ids.
           let calls = 0;
           const schedule = async (
             args: Record<string, unknown>,

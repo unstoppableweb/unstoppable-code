@@ -13,7 +13,6 @@ function positiveFiniteNumber(
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
-/** Default cumulative credit ceiling stamped onto newly minted sessions. */
 export function getSessionCeilingCredits(): number {
   return positiveFiniteNumber(
     process.env.AI_CREDITS_SESSION_CEILING_CREDITS,
@@ -21,7 +20,6 @@ export function getSessionCeilingCredits(): number {
   );
 }
 
-/** Per-process, per-token in-flight safety backstop for cowork sessions. */
 export function getSessionConcurrencyLimit(): number {
   return Math.max(
     1,
@@ -34,15 +32,6 @@ export function getSessionConcurrencyLimit(): number {
   );
 }
 
-/**
- * Per-process, per-user in-flight limit for signed-in (non-cowork, non-guest)
- * keys. Read on every call; `1` restores the pre-CAN-3088 behavior.
- *
- * Clamped to `MAX_USER_CONCURRENCY_LIMIT`. These keys are admitted on a
- * point-in-time balance check with no hold and usage debits may go negative,
- * so this limit is the only bound on how many unpaid turns one account can
- * have in flight per process. A mistyped value must not switch it off.
- */
 export function getUserConcurrencyLimit(): number {
   return Math.min(
     MAX_USER_CONCURRENCY_LIMIT,
@@ -58,7 +47,6 @@ export function getUserConcurrencyLimit(): number {
   );
 }
 
-/** Nonzero ceiling-only fallback when a completed turn reports no usage. */
 export function getSessionMissingUsageFloorCredits(): number {
   return positiveFiniteNumber(
     process.env.AI_CREDITS_SESSION_MISSING_USAGE_FLOOR_CREDITS,
@@ -66,7 +54,6 @@ export function getSessionMissingUsageFloorCredits(): number {
   );
 }
 
-/** Keep expired credential tombstones long enough to preserve session spend. */
 export function getSessionTokenRetentionHours(): number {
   return positiveFiniteNumber(
     process.env.AI_CREDITS_SESSION_TOKEN_RETENTION_HOURS,

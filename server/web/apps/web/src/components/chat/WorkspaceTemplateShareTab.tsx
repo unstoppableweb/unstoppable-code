@@ -34,18 +34,6 @@ import { listShareTargets, loadOrganizationAccess } from '@/lib/share-targets';
 import { shareToastInput } from '@/components/remote-control/notifications/remote-control-toast-context';
 import { useRemoteControlToastStore } from '@/components/remote-control/notifications/remote-control-toast-context';
 
-/**
- * Share tab for the cloud workspace settings dialog: publish this workspace's
- * *setup* as a project template others can open and start from.
- *
- * The tab is the same small surface every shared resource gets: who it is
- * shared with, Copy link, and Share. Sharing itself happens in the common
- * {@link ShareResourceDialog}, the share panel, which also offers Publish
- * update and Stop sharing. The Plugins tab already shows what is configured, so this tab never
- * enumerates the contents; it names an excluded category only when one
- * actually applies.
- */
-
 export interface WorkspaceTemplateShareState {
   readonly externalId: string;
   readonly sharePath: string;
@@ -69,9 +57,7 @@ export interface WorkspaceTemplateShareTabProps {
     readonly defaultPluginSelections: RemoteControlChatTabPluginSelections | null;
   };
   readonly draftIsPersisted: boolean;
-  /** The share dialog's team flow brings this computer's Personal projects. */
   readonly computerProjects?: ComputerProjectSource | null;
-  /** The share reads and writes go over it where it serves them (CAN-6924). */
   readonly webCore?: WebCoreConnection | null;
 }
 
@@ -81,16 +67,11 @@ const SHARE_SCOPES: readonly ShareResourceScope[] = [
   'public',
 ];
 
-/**
- * The dialog gates on the sharing account's capabilities. Here that account
- * is the signed-in browser session, which can always publish its own project.
- */
 const SHARE_CAPABILITY = 'workspace-templates-v1';
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-/** `PUBLIC` when the route does not say: every share it publishes is public. */
 function parseAudience(value: unknown): SelectableShareAudience {
   const audience = WORKSPACE_TEMPLATE_SHARE_AUDIENCES.find(
     (candidate) => candidate === value,
@@ -135,7 +116,6 @@ function parseShare(value: unknown): WorkspaceTemplateShareState | null {
   };
 }
 
-/** The route's own `{ error }` text, for Copy details only; never rendered. */
 async function serverReason(response: Response): Promise<string | undefined> {
   try {
     const body: unknown = await response.json();
@@ -150,12 +130,6 @@ async function serverReason(response: Response): Promise<string | undefined> {
 
 const SHARE_CHECK_ERROR = 'Couldn’t check this share link.';
 
-/**
- * The connection when it serves `method`, else null for the route.
- * shortcut: the transport choice sits here, as in the other cloud callers
- * moved to the web core under CAN-6924, rather than in the web
- * `CanopyClient` adapter; it goes when CAN-6924 retires the route fallback.
- */
 function servingWebCore(
   webCore: WebCoreConnection | null,
   method: string,
@@ -163,7 +137,6 @@ function servingWebCore(
   return webCore?.serves?.(method) === true ? webCore : null;
 }
 
-/** A failed share read; `details` is the server's own text, for Copy details. */
 export class TemplateShareCheckError extends Error {
   constructor(readonly details?: string) {
     super(SHARE_CHECK_ERROR);
@@ -180,15 +153,12 @@ const GET_SHARE = 'core.workspace.templateShare.get';
 const PUBLISH_SHARE = 'core.workspace.templateShare.publish';
 const UNPUBLISH_SHARE = 'core.workspace.templateShare.unpublish';
 
-/** The project's share, or null (CAN-6924: over the connection that serves it). */
 export async function readTemplateShare(
   webCore: WebCoreConnection | null,
   workspaceExternalId: string,
 ): Promise<WorkspaceTemplateShareState | null> {
   const core = servingWebCore(webCore, GET_SHARE);
   if (core !== null) {
-    // The refusal's own text for Copy details, as the route's body has it;
-    // `webCoreRequest` reads an uncoded refusal with REST's generic copy.
     const reply = await core.invoker.request(GET_SHARE, {
       workspaceId: workspaceExternalId,
     });
@@ -210,7 +180,6 @@ export interface TemplateSharePublishBody {
   readonly organizationId?: string;
 }
 
-/** Publishes or republishes; throws our sentence, never the server's text. */
 export async function publishTemplateShare(
   webCore: WebCoreConnection | null,
   workspaceExternalId: string,
@@ -242,7 +211,6 @@ export async function publishTemplateShare(
   return published;
 }
 
-/** Stops sharing; throws our sentence, never the server's text. */
 export async function unpublishTemplateShare(
   webCore: WebCoreConnection | null,
   workspaceExternalId: string,
@@ -299,8 +267,6 @@ export function WorkspaceTemplateShareTab({
   webCore = null,
 }: WorkspaceTemplateShareTabProps): JSX.Element {
   const [share, setShare] = useState<WorkspaceTemplateShareState | null>(null);
-  // Starts true so the first paint is the checking state; the effect below
-  // only ever clears it, keeping the load out of the render path.
   const [loading, setLoading] = useState(true);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [error, setError] = useState<{
@@ -312,10 +278,6 @@ export function WorkspaceTemplateShareTab({
     signature: string;
   } | null>(null);
   const draftSignature = JSON.stringify(draft);
-  // Share toasts (a removed link, a pending delivery) go to the page's one
-  // notification stack, which the chat page lends the settings dialog, so
-  // they share it with the standing-condition card instead of a second stack
-  // in the same corner (CAN-6361).
   const toastStore = useRemoteControlToastStore();
   const notify = useCallback(
     (toast: ShareToast): void => {
@@ -386,8 +348,6 @@ export function WorkspaceTemplateShareTab({
     [],
   );
   const loadAccount = useCallback(async (): Promise<ShareResourceAccount> => {
-    // The access read lists the same organizations; only when it fails does
-    // membership come from the plain list.
     const [teams, organizationAccess] = await Promise.all([
       listTeams(''),
       loadOrganizationAccess(),
@@ -419,7 +379,6 @@ export function WorkspaceTemplateShareTab({
             targetAudience: share.audience,
           }
         : {}),
-      // The shared copy is pinned to the setup it was published from.
       unpublishedChanges: !shareUpToDate,
       link: {
         url: shareUrl,
@@ -534,7 +493,6 @@ export function WorkspaceTemplateShareTab({
           onClose={(): void => setDialogOpen(false)}
         />
       )}
-      {/* Fixed-position, so it stays visible over the settings dialog. */}
     </div>
   );
 }

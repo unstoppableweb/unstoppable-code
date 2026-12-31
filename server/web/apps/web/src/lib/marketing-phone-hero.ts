@@ -5,7 +5,6 @@ export interface PhoneHeroAsset {
   readonly file: string;
 }
 
-/** Existing captured tiers. Add a tier only after its live-reference assets pass. */
 export const PHONE_HERO_SELECTION = {
   viewports: [320, 390, 639],
   desktopMinWidth: 640,
@@ -23,11 +22,6 @@ export interface PhoneHeroPreloadDescriptor {
   readonly media: string;
 }
 
-/**
- * innerWidth rounds the layout viewport to a whole CSS pixel. Half-pixel
- * boundaries make the media hints agree even inside fractional-width frames.
- * DPR uses ceil, with the highest tier also covering densities above 3.
- */
 export function buildPhoneHeroPreloads(
   assets: readonly PhoneHeroAsset[],
   defaultColorMode: 'light' | 'dark' | 'system',
@@ -63,7 +57,6 @@ export function buildPhoneHeroPreloads(
   });
 }
 
-/** Self-contained so the identical selector can run with a nonce before hydration. */
 export function applyPhoneHero(
   root: HTMLElement | null,
   assets: readonly PhoneHeroAsset[],
@@ -72,8 +65,6 @@ export function applyPhoneHero(
   if (!root || window.innerWidth >= selection.desktopMinWidth) return;
   const image = root.firstElementChild;
   if (!(image instanceof HTMLImageElement)) return;
-  // ThemeProvider's blocking script has already applied a valid manual choice.
-  // Without a theme class, use the request-resolved brand default or system mode.
   let dark = document.documentElement.classList.contains('dark');
   if (!dark && !document.documentElement.classList.contains('light')) {
     const mode = root.dataset.defaultColorMode;
@@ -108,8 +99,6 @@ export function applyPhoneHero(
   );
   const src = '/landing/home/phone-hero/' + asset.file;
   if (image.getAttribute('src') !== src) image.setAttribute('src', src);
-  // Playwright/Chromium's source crop encloses whole CSS pixels. Preserve that
-  // origin rather than stretching its overscan into the panel's aspect ratio.
   const top = bounds.top;
   image.style.top = Math.floor(top) - top + 'px';
 }

@@ -1,18 +1,3 @@
-// ---------------------------------------------------------------------------
-// Browser reads of a cloud repository worktree's git changes (REG-3024).
-//
-// Fetches `GET /api/cloud/chats/:chatId/git/{changes,diff}` (always
-// `wake=false`: these reads never start a sandbox or bill) and maps the
-// answers onto the shared Portal contracts the Changed files section and the
-// diff viewer render. Every incomplete answer becomes explicit metadata, never
-// an empty list or a zero count presented as complete.
-//
-// With the web core client on and `worker.git.diff.get` revision 2
-// advertised, the same reads are that query on the web core connection
-// (CAN-6093), one call per repository a pull request refresh listed, mapped
-// back to the routes' bodies.
-// ---------------------------------------------------------------------------
-
 import { z } from 'zod';
 import type {
   CloudSessionGitChangedFile,
@@ -37,7 +22,6 @@ import { GENERIC_FAILURE_MESSAGE } from '@/components/chat/cloud-request-error';
 import { CloudFileRequestError } from '@/lib/canopy-client/cloud-file-errors';
 import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
 
-/** A read's answer, or the sandbox is asleep and was deliberately not woken. */
 export type CloudGitRead<T> =
   | { readonly kind: 'ok'; readonly value: T }
   | { readonly kind: 'sleeping' };
@@ -121,7 +105,6 @@ const BASE_UNAVAILABLE_CODES: ReadonlySet<string> = new Set([
 const BASE_UNAVAILABLE_COPY =
   "The base branch isn't available, so committed changes can't be compared.";
 
-/** The diff viewer's error text for a refused diff read. */
 function diffErrorMessage(code: string | undefined): string {
   if (code === 'SANDBOX_NOT_READY') {
     return 'Project is sleeping. The diff loads when it wakes.';
@@ -178,10 +161,6 @@ function gitPath(
   return `/cloud/chats/${encodeURIComponent(chatId)}/git/${route}?${params.toString()}`;
 }
 
-/**
- * One scope of the chat's worktree changes, every repository or one. A
- * sleeping sandbox is an answer, not a failure: it is never woken here.
- */
 export async function fetchCloudGitChanges(
   chatId: string,
   scope: CloudSessionGitScope,
@@ -209,10 +188,6 @@ export async function fetchCloudGitChanges(
   }
 }
 
-/**
- * One path's patch. A refusal is rethrown with the diff viewer's copy as its
- * message and Core's code kept on `code`.
- */
 export async function fetchCloudGitDiff(
   chatId: string,
   args: {
@@ -246,10 +221,6 @@ export async function fetchCloudGitDiff(
   }
 }
 
-/**
- * The name an entry shows: the one a multi-repository worktree gives it
- * (REG-3023), else the repository's own name from `owner/name`.
- */
 function repoNameOf(entry: {
   readonly repository?: string;
   readonly repoName?: string;
@@ -268,7 +239,6 @@ function remoteControlFile(
 ): RemoteControlChangedFile {
   return {
     filePath: file.filePath,
-    // The shared status vocabulary spells it with a hyphen.
     status: file.status === 'type_changed' ? 'type-changed' : file.status,
     ...(file.previousPath === undefined
       ? {}
@@ -333,7 +303,6 @@ function projectScope(
   return { files, notices };
 }
 
-/** Notices in first-seen order, one per kind and repository. */
 function uniqueNotices(
   notices: readonly RemoteControlChangedFilesNotice[],
 ): RemoteControlChangedFilesNotice[] {
@@ -346,11 +315,6 @@ function uniqueNotices(
   });
 }
 
-/**
- * The worktree's Changed files lists from its uncommitted and committed
- * reads. A scope the sandbox's sleep kept from being read keeps `previous`'s
- * list (empty when there is none) under a `sleeping` notice.
- */
 export function toRemoteControlChangedFiles(input: {
   readonly workspaceLocalId: string;
   readonly worktreeLocalId: string;
@@ -383,7 +347,6 @@ export function toRemoteControlChangedFiles(input: {
   };
 }
 
-/** Desktop's range labels: `<base>...HEAD`, `<merge base>..WORKTREE`. */
 function rangeLabelOf(diff: CloudSessionGitDiff): string | undefined {
   if (diff.scope === 'committed') {
     return diff.base === null ? undefined : `${diff.base}...HEAD`;
@@ -396,10 +359,6 @@ function rangeLabelOf(diff: CloudSessionGitDiff): string | undefined {
   return undefined;
 }
 
-/**
- * The diff viewer's payload: the path's patch with its bounds, beside the
- * changed-file roster of the same repository and scope.
- */
 export function toRemoteControlDiffPayload(input: {
   readonly workspaceLocalId: string;
   readonly worktreeLocalId: string;
@@ -407,8 +366,6 @@ export function toRemoteControlDiffPayload(input: {
   readonly roster: CloudSessionGitChanges;
 }): RemoteControlDiffPayload {
   const { diff } = input;
-  // A roster that does not list this repository (unreadable, asleep or
-  // errored) is an incomplete file list, not an empty one.
   let rosterTruncated = true;
   const files: RemoteControlChangedFile[] = [];
   for (const entry of input.roster.repositories) {
@@ -435,13 +392,6 @@ export function toRemoteControlDiffPayload(input: {
   };
 }
 
-/**
- * The cloud adapter's `diff.read` for a repository worktree, read through
- * `chatId`'s session: the requested path's patch and the same repository's
- * roster for the same source, in parallel. A roster that cannot be read
- * leaves the patch shown with its file list marked incomplete. A path-less
- * (whole-worktree) request is refused: Core diffs one path at a time.
- */
 export async function readCloudWorktreeDiff(
   request: RemoteControlDiffReadPayload,
   chatId: string,
@@ -449,13 +399,10 @@ export async function readCloudWorktreeDiff(
   if (request.path === undefined || request.path === '') {
     throw new Error('Select a file to see its diff.');
   }
-  // Desktop reads an omitted source as uncommitted.
   const scope = request.source ?? 'uncommitted';
   const repo = request.repoId === undefined ? {} : { repoId: request.repoId };
   const [diff, roster] = await Promise.all([
     fetchCloudGitDiff(chatId, { scope, path: request.path, ...repo }),
-    // Only the patch can fail the read: any list failure, sleeping or not,
-    // leaves an unlisted roster that the payload marks incomplete.
     fetchCloudGitChanges(chatId, scope, repo).catch((): undefined => undefined),
   ]);
   return toRemoteControlDiffPayload({
@@ -469,10 +416,6 @@ export async function readCloudWorktreeDiff(
   });
 }
 
-/**
- * A repository worktree on the web core connection: its project and itself,
- * and its repositories as a pull request refresh listed them, the root first.
- */
 export interface CloudGitWebCoreTarget {
   readonly connection: WebCoreConnection;
   readonly scope: { readonly workspaceId: string; readonly worktreeId: string };
@@ -481,7 +424,6 @@ export interface CloudGitWebCoreTarget {
   >;
 }
 
-// The routes' scopes as ranges; an omitted base is the worktree row's.
 const WEB_CORE_RANGES = {
   uncommitted: { base: 'HEAD', head: 'WORKTREE' },
   committed: { head: 'HEAD' },
@@ -503,7 +445,6 @@ const UNREADABLE = (): CloudFileRequestError =>
     'cloud git read returned an unreadable body',
   );
 
-/** The Core code the route would have answered a web core refusal with. */
 function routeCodeOf(error: CanopyErrorPayload): string | undefined {
   const { details } = error;
   if (typeof details !== 'object' || details === null) return undefined;
@@ -547,12 +488,10 @@ async function readOverWebCore(
   });
   if (!reply.ok) return { ok: false, error: reply.error };
   const parsed = WorkerGitDiffGetResultSchema.safeParse(reply.value);
-  // Without revision 2 output the route's answer cannot be rebuilt.
   if (!parsed.success || parsed.data.headSha === undefined) throw UNREADABLE();
   return { ok: true, result: parsed.data };
 }
 
-/** One repository's revision 2 result as the `git/changes` route's entry. */
 function routeEntry(
   result: WorkerGitDiffGetResult,
   scope: CloudSessionGitScope,
@@ -576,7 +515,6 @@ function routeEntry(
           ? {}
           : { previousPath: file.previousPath }),
         ...(file.staged === undefined ? {} : { staged: file.staged }),
-        // shortcut: one flag for both counts; Core omits them together.
         ...(file.counted === false
           ? {}
           : { insertions: file.additions, deletions: file.deletions }),
@@ -586,12 +524,6 @@ function routeEntry(
   };
 }
 
-/**
- * One scope of the worktree's changes over `worker.git.diff.get`, answering
- * what `git/changes` answers: a repository's Git refusal is its entry, a
- * sleeping sandbox is an answer, and any other refusal fails the read. The
- * read carries no sandbox generation; the loader compares heads instead.
- */
 export async function fetchCloudGitChangesOverWebCore(
   target: CloudGitWebCoreTarget,
   scope: CloudSessionGitScope,
@@ -610,9 +542,7 @@ export async function fetchCloudGitChangesOverWebCore(
       continue;
     }
     const code = routeCodeOf(read.error);
-    // The route's first sandbox-level refusal decides the whole read.
     if (code === 'SANDBOX_NOT_READY') return { kind: 'sleeping' };
-    // No route code: REST's generic copy, never raw text (CAN-6924).
     if (code === undefined)
       throw webCoreFailure(read.error, code, GENERIC_FAILURE_MESSAGE);
     if (!code.startsWith('GIT_'))
@@ -629,12 +559,6 @@ export async function fetchCloudGitChangesOverWebCore(
   return { kind: 'ok', value: parsed.data };
 }
 
-/**
- * The cloud adapter's `diff.read` over `worker.git.diff.get`: the path's
- * patch and the same repository's roster, in parallel, as
- * {@link readCloudWorktreeDiff} reads them from the routes; only the patch
- * can fail the read.
- */
 export async function readCloudWorktreeDiffOverWebCore(
   request: RemoteControlDiffReadPayload,
   target: CloudGitWebCoreTarget,
@@ -652,7 +576,6 @@ export async function readCloudWorktreeDiffOverWebCore(
       diffErrorMessage(undefined),
     );
   });
-  // A single repository answers to any of its ids, as the route reads them.
   const row =
     rows.length === 1
       ? rows[0]
@@ -679,7 +602,6 @@ export async function readCloudWorktreeDiffOverWebCore(
   }
   const { result } = read;
   const file = result.files.find((each) => each.path === path);
-  // Only a listed file has a patch here.
   if (file === undefined)
     throw new CloudFileRequestError(
       404,
@@ -687,7 +609,6 @@ export async function readCloudWorktreeDiffOverWebCore(
       undefined,
       diffErrorMessage(undefined),
     );
-  // An unread roster is an incomplete file list, as the route's.
   const roster = changesSchema.safeParse({
     generation: null,
     repositories:

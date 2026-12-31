@@ -1,27 +1,3 @@
-// ---------------------------------------------------------------------------
-// Repository listing and Create new capability for cloud projects (REG-3021).
-// Server-only.
-//
-// Both answers use the signed-in user's own GitHub token through REG-3020's
-// gates: `requireGitHubCloudAccess` (consent, token, identity, generation),
-// then `requireGitHubCloudTarget` for the installation at that generation
-// before any GitHub call, and again before any data is returned, so a
-// Disconnect, account switch or sync that happened meanwhile answers its
-// typed error instead of stale data. Nothing is cached: every request reads
-// GitHub again.
-//
-// Listing pages are local filtering over the installation's own pages (see
-// `cloud-repository-listing-contracts.ts`). Capability is evaluated from
-// fresh `GET /user/installations` evidence with A3's evaluator; no permission
-// is stored.
-//
-// GitHub failures are typed: 401 is reported to `markGitHubCloudNeedsReauth`
-// with the generation the token belonged to and answers needs-reauth; a rate
-// limit stays rate-limited; an ordinary 403/404 means the installation is not
-// visible to this user; anything else is GitHub being unavailable. No token
-// or provider text reaches an error or a log line.
-// ---------------------------------------------------------------------------
-
 import {
   evaluateRepositoryCreationCapability,
   GitHubApiError,
@@ -71,12 +47,10 @@ export interface GitHubCloudRepositoryListingDependencies {
 }
 
 export interface GitHubCloudRepositoryListingService {
-  /** One page of the installation's repositories the user's token can see. */
   listRepositories(
     userId: number,
     input: GitHubCloudRepositoryListingInput,
   ): Promise<GitHubCloudRepositoryPageDto>;
-  /** Whether Create new may run under this installation, right now. */
   getCreationCapability(
     userId: number,
     installationId: string,
@@ -109,7 +83,6 @@ function toRepositoryDto(
   };
 }
 
-/** Local search: the full name contains the trimmed, lower-cased query. */
 function matches(repository: GitHubUserRepository, needle: string): boolean {
   return needle === '' || repository.fullName.toLowerCase().includes(needle);
 }
@@ -118,7 +91,6 @@ interface ScanResult {
   readonly repositories: readonly GitHubCloudRepositoryDto[];
   readonly repositorySelection: 'all' | 'selected' | null;
   readonly totalCount: number;
-  /** The first page not scanned, or null when upstream is exhausted. */
   readonly unscanned: number | null;
 }
 
@@ -127,7 +99,6 @@ export function createGitHubCloudRepositoryListingService(
 ): GitHubCloudRepositoryListingService {
   const { github, connection } = deps;
 
-  /** Access and the installation's current target, before any GitHub call. */
   async function authorize(
     userId: number,
     installationId: string,
@@ -141,7 +112,6 @@ export function createGitHubCloudRepositoryListingService(
     return access;
   }
 
-  /** The same target at the same generation, before any data leaves. */
   async function recheck(
     userId: number,
     installationId: string,
@@ -171,7 +141,6 @@ export function createGitHubCloudRepositoryListingService(
     }
   }
 
-  /** One user-token GitHub call, its failures typed by kind. */
   async function call<T>(
     userId: number,
     access: GitHubCloudAccess,
@@ -275,10 +244,6 @@ export function createGitHubCloudRepositoryListingService(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Default wiring and module-level entry points
-// ---------------------------------------------------------------------------
-
 let defaultService: GitHubCloudRepositoryListingService | null = null;
 
 function service(): GitHubCloudRepositoryListingService {
@@ -297,7 +262,6 @@ function service(): GitHubCloudRepositoryListingService {
   return defaultService;
 }
 
-/** See `GitHubCloudRepositoryListingService.listRepositories`. */
 export function listGitHubCloudRepositories(
   userId: number,
   input: GitHubCloudRepositoryListingInput,
@@ -305,12 +269,6 @@ export function listGitHubCloudRepositories(
   return service().listRepositories(userId, input);
 }
 
-/**
- * Whether the signed-in user can Create new under `installationId`: fresh
- * user-token installation evidence, the current consent, target and
- * generation, then A3's evaluator (all repositories, the creation grant,
- * suspension, personal-owner match). The same evaluator gates A7's POST.
- */
 export function getGitHubCloudRepositoryCreationCapability(
   userId: number,
   installationId: string,

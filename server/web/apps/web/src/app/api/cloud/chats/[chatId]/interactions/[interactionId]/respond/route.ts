@@ -14,11 +14,6 @@ interface RouteContext {
   params: Promise<{ chatId: string; interactionId: string }>;
 }
 
-/**
- * Answers one question or tool approval the chat's agent waits on
- * (CAN-4162), for the owner or a `PROMPT` member. Anyone else gets 404. The first answer wins: a later or repeated one gets 409
- * `INTERACTION_ALREADY_RESOLVED`, and the tool never runs without an approval.
- */
 export const POST = cloudRoute(
   'chats/[chatId]/interactions/[interactionId]/respond',
   async (request: Request, context: RouteContext) => {

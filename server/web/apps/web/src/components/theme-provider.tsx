@@ -9,11 +9,6 @@ export function ThemeProvider({
   darkOnlyMarketingPages = false,
   ...props
 }: React.ComponentProps<typeof NextThemesProvider> & {
-  /**
-   * The brand has a marketing surface, so its redesigned landing pages render
-   * dark only (see `isDarkOnlyMarketingPath`). The visitor's stored choice is
-   * kept and applies again on every other route.
-   */
   readonly darkOnlyMarketingPages?: boolean;
 }) {
   const pathname = usePathname();

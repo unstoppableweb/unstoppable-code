@@ -20,16 +20,6 @@ interface RouteContext {
   params: Promise<{ workspaceId: string }>;
 }
 
-/**
- * Retry setup of an owned repository project (REG-3021). All scope comes
- * from the stored creation attempt; any request body is ignored. The service
- * reacquires GitHub authorization before any mutation and refuses a stored
- * failure Retry setup cannot repair with that stored code at its contract
- * status (409 for a conflict, 422 for a manifest failure) and no mutation.
- *
- * 200 with the repository when it is READY (unchanged) or FAILED; 202 with
- * `Retry-After` while it is PENDING (this or another holder is running).
- */
 export const POST = cloudRoute(
   ENDPOINT,
   async (request: Request, context: RouteContext) => {

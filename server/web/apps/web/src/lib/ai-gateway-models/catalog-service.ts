@@ -65,11 +65,6 @@ const PUBLIC_TOOL_SCHEMA_PROFILE_BY_PRISMA: Record<
   FLAT: 'flat',
 };
 
-/**
- * Project a row onto the public contract. `description` is omitted rather than
- * emitted as `null` because the wire type declares it optional; admin callers
- * that need to distinguish "cleared" from "unset" read the row directly.
- */
 export function toPublicAiGatewayModel(
   row: AiGatewayPublicRow,
 ): AiGatewayModel {
@@ -182,10 +177,6 @@ function legacyThinkingLevels(
   );
 }
 
-/**
- * Version 1 is frozen: fields are listed explicitly so future additions to
- * `AiGatewayModel` cannot leak into it. Do not replace this with a spread.
- */
 function toV1PublicAiGatewayModel(
   model: AiGatewayModel,
 ): Omit<AiGatewayLegacyModel, 'family'> {
@@ -202,10 +193,6 @@ function toV1PublicAiGatewayModel(
   };
 }
 
-/**
- * Version 2 is likewise frozen. Same rule as v1: list fields explicitly so a
- * later addition to `AiGatewayModel` cannot reach clients pinned to v2.
- */
 function toV2PublicAiGatewayModel(model: AiGatewayModel): AiGatewayLegacyModel {
   return {
     id: model.id,
@@ -221,7 +208,6 @@ function toV2PublicAiGatewayModel(model: AiGatewayModel): AiGatewayLegacyModel {
   };
 }
 
-/** Version 3 adds `off` to the thinking-level enum. */
 function toV3PublicAiGatewayModel(model: AiGatewayModel): AiGatewayModelV3 {
   return {
     id: model.id,
@@ -237,7 +223,6 @@ function toV3PublicAiGatewayModel(model: AiGatewayModel): AiGatewayModelV3 {
   };
 }
 
-/** Version 4 adds the local-harness-support gate. */
 function toV4PublicAiGatewayModel(model: AiGatewayModel): AiGatewayModelV4 {
   return {
     ...toV3PublicAiGatewayModel(model),
@@ -245,7 +230,6 @@ function toV4PublicAiGatewayModel(model: AiGatewayModel): AiGatewayModelV4 {
   };
 }
 
-/** Version 5 adds picker placement metadata. */
 function toV5PublicAiGatewayModel(model: AiGatewayModel): AiGatewayModelV5 {
   return {
     ...toV4PublicAiGatewayModel(model),
@@ -253,12 +237,10 @@ function toV5PublicAiGatewayModel(model: AiGatewayModel): AiGatewayModelV5 {
   };
 }
 
-/** Version 6 adds the API-owned family display label. */
 function toV6PublicAiGatewayModel(model: AiGatewayModel): AiGatewayModelV6 {
   return { ...toV5PublicAiGatewayModel(model), familyLabel: model.familyLabel };
 }
 
-/** Version 7 adds explicit Cursor reconciliation metadata. */
 function toV7PublicAiGatewayModel(model: AiGatewayModel): AiGatewayModelV8 {
   return {
     ...toV6PublicAiGatewayModel(model),
@@ -266,25 +248,11 @@ function toV7PublicAiGatewayModel(model: AiGatewayModel): AiGatewayModelV8 {
   };
 }
 
-/**
- * One serializer per supported version, each stamping its OWN version number.
- *
- * Serving `AI_GATEWAY_MODEL_CATALOG_VERSION` for every non-v1 request would
- * make retained-version negotiation a lie: once the constant is 6, a client
- * that negotiated 5 would receive `{ version: 6 }`, reject it, and fall back
- * to package-only models — the failure `catalog-version.ts` exists to prevent.
- * Because this is a mapped type over `AiGatewayModelCatalogVersion`, adding a
- * version to that union without adding a frozen serializer here is a compile
- * error.
- */
 const SERIALIZE_BY_VERSION: {
   [V in AiGatewayModelCatalogVersion]: (
     models: AiGatewayModel[],
   ) => Extract<AiGatewayModelCatalogVersionedResponse, { version: V }>;
 } = {
-  // Versions 1-3 predate the local-harness-support field, so those clients
-  // cannot safely decide whether a gated model is runnable. Keep such models
-  // out of their frozen payloads rather than silently dropping the gate.
   1: (models) => ({
     version: 1,
     models: models
@@ -307,10 +275,7 @@ const SERIALIZE_BY_VERSION: {
   5: (models) => ({ version: 5, models: models.map(toV5PublicAiGatewayModel) }),
   6: (models) => ({ version: 6, models: models.map(toV6PublicAiGatewayModel) }),
   7: (models) => ({ version: 7, models: models.map(toV7PublicAiGatewayModel) }),
-  // Version 8 opens `family` to any registry key; the family filter in
-  // readActiveAiGatewayModelCatalog keeps unknown families away from v1-v7.
   8: (models) => ({ version: 8, models: models.map(toV7PublicAiGatewayModel) }),
-  // v9 clients honor exact effort sets. Older serializers never expose the bit.
   9: (models) => ({
     version: 9,
     models: models.map((model) => ({
@@ -345,15 +310,6 @@ export function invalidateAiGatewayModelCatalog(): void {
   inFlight.clear();
 }
 
-/**
- * `version` is required on purpose. A `version?: 2` overload plus a default
- * would hard-code the current version in a signature the compiler does not
- * actually check: TypeScript's overload/implementation compatibility rule is
- * loose enough that after a bump to 3 a no-arg call still type-checks as
- * returning `{ version: 2 }` while returning `{ version: 3 }`. Callers that
- * want "whatever is current" pass `AI_GATEWAY_MODEL_CATALOG_VERSION`
- * explicitly, which stays true across bumps.
- */
 export function getActiveAiGatewayModelCatalog(
   version: 1,
 ): Promise<AiGatewayModelCatalogV1Response>;
@@ -426,8 +382,6 @@ async function readActiveAiGatewayModelCatalog(
         minimumClientCatalogVersion: { lte: version },
       },
       OR: [
-        // Preserve pre-v9 gateway-only availability. A v9+ minimum is a
-        // client capability gate even without a package/native harness pin.
         {
           requiresLocalHarnessSupport: false,
           minimumClientCatalogVersion: {

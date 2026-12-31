@@ -3,6 +3,7 @@ import {
   getCurrentCanopyApiUser,
   type CurrentCanopyApiUser,
 } from '@/lib/canopy-api-auth';
+import { canopyApiRefusal } from '@/lib/canopy-api-refusal';
 import { v1Route } from '@/lib/observability/api-route';
 import {
   publishSharedPluginPublicShare,
@@ -24,7 +25,7 @@ async function handleAuthorized(
   const brand = await requireBrandForRoute(request, context.params);
   if (brand instanceof Response) return brand;
   const auth = await getCurrentCanopyApiUser(request);
-  if (!auth.ok) return jsonError(auth.status, auth.error);
+  if (!auth.ok) return canopyApiRefusal(auth);
   const { pluginId } = await context.params;
   try {
     return await action(auth.user, pluginId);

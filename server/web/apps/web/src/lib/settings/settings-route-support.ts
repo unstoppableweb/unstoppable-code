@@ -6,7 +6,6 @@ import type { SettingsReadOutcome } from './page-data-outcome';
 import type { SettingsPageRequestContext } from './page-data-service';
 import type { CurrentAccountUser } from '@/lib/account/auth-gate-service';
 
-/** Settings responses are per-viewer and never cacheable. */
 const NO_STORE = 'no-store';
 
 export function settingsJson(body: unknown, status = 200): Response {
@@ -16,7 +15,6 @@ export function settingsJson(body: unknown, status = 200): Response {
   });
 }
 
-/** The repository's standard `{ error }` JSON failure, uncacheable. */
 export function settingsJsonError(status: number, error: string): Response {
   return settingsJson({ error }, status);
 }
@@ -35,12 +33,6 @@ export type SettingsViewerResult =
   | { ok: true; user: CurrentAccountUser }
   | { ok: false; response: Response };
 
-/**
- * The hosted settings endpoints' session gate: the same resolver the
- * Organizations page uses. No session, a browser guest, and a service account
- * are 401; an inactive account or an unmet two-factor requirement is 403.
- * Identity comes only from the session, never from the request body.
- */
 export async function requireSettingsViewer(
   request: Request,
 ): Promise<SettingsViewerResult> {
@@ -63,11 +55,6 @@ export function settingsOutcomeResponse<T>(
   }
 }
 
-/**
- * Request facts for a page read. The brand falls back to the deployment
- * default when the request names no served brand (a desktop calling the
- * backend host without an `Origin`), since the brand only labels copy.
- */
 export function settingsPageRequestContext(
   request: Request,
 ): SettingsPageRequestContext {

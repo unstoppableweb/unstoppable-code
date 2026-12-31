@@ -21,10 +21,6 @@ export type OrganizationStatusProjection = {
   organizations: VisibleOrganizationStatus[];
 };
 
-/**
- * Loads the user's visible memberships. Every organization holds team
- * features, so `teamsEntitled` is always true (kept for tool consumers).
- */
 export async function getOrganizationStatusProjection(
   userId: number,
 ): Promise<OrganizationStatusProjection> {
@@ -60,7 +56,6 @@ export async function getOrganizationStatusProjection(
     orderBy: [{ organization: { name: 'asc' } }, { organizationId: 'asc' }],
   });
 
-  // Personal is visible only to its owner, and its invariant role is OWNER.
   const visibleMemberships = memberships.filter(
     (membership) =>
       membership.organization.personalOwnerUserId === null ||

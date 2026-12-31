@@ -37,11 +37,9 @@ import type { PaidSendOwnSource } from '@/lib/paid-send-telemetry';
 import { FirstRunProviderChooser } from './first-run-run-choice';
 import { useCreditsRowPresentation } from './own-key-choice-rows';
 
-/** Shown in place of the intro when nobody here can fund the organization. */
 const CONTACT_ADMIN_INTRO =
   'Ask an admin of this organization to add credits so you can start a chat.';
 
-/** Is focus in an editor (the composer the gate is about to replace)? */
 function focusIsInEditor(): boolean {
   if (typeof document === 'undefined') return false;
   const active = document.activeElement;
@@ -54,30 +52,16 @@ function focusIsInEditor(): boolean {
 }
 
 export interface BillingSetupGateOptions {
-  /** The latch: show the gate in place of the New Task composer. */
   readonly show: boolean;
-  /** The personal or organization owner the gate is for. */
   readonly target: WebBillingTarget;
-  /** The own-key allowance can fund a send now. */
   readonly ownSourcesCanFund: boolean;
-  /** Nobody here can fund this organization's pool. */
   readonly contactAdmin: boolean;
-  /** The personal wallet, for the AI Credits row. */
   readonly creditsBalance: CreditsBalanceState;
-  /** A key or the gateway connected: refetch the catalog. */
   readonly onSourceConnected: (source: PaidSendOwnSource) => void;
   readonly onSourceRemoved?: (() => void) | undefined;
-  /** Read balances and funding again after a purchase. */
   readonly onFundingChanged: () => void;
 }
 
-/**
- * The billing setup gate for the New Task view, or `undefined` when it
- * doesn't show. A hook so the page owns the purchase: the view can remount
- * the composer slot between its waiting and composer layouts, and a checkout
- * owned by the slot would close then. Records `view` once per gate episode;
- * the latch records `end`.
- */
 export function useBillingSetupGate({
   show,
   target,
@@ -126,7 +110,6 @@ export function useBillingSetupGate({
   if (target.kind !== 'personal' && target.kind !== 'organization')
     return undefined;
 
-  // `null` while the host checks; a click then would do nothing.
   const canBuy = purchase.mode === 'inline' || purchase.mode === 'handoff';
   const buy = (): void => {
     onClick('buy', 'credits');
@@ -135,7 +118,6 @@ export function useBillingSetupGate({
       {
         accountKey,
         onComplete: (): void => {
-          // The gate clears when the balance read sees the credits.
           onFundingChanged();
           router.refresh();
         },
@@ -174,16 +156,10 @@ interface BillingSetupGateSectionProps {
   readonly onSourceRemoved?: (() => void) | undefined;
 }
 
-/**
- * Personal work with own keys offered gets the same rows as the first-run
- * chooser (keys, gateway, AI Credits, the desktop app). Otherwise only AI
- * Credits can pay: an organization's pool, or a host without own keys.
- */
 function BillingSetupGateSection(
   props: BillingSetupGateSectionProps,
 ): JSX.Element {
   const canopyClient = useOptionalCanopyClient();
-  // Read once, while the composer the gate replaces is still mounted.
   const [focusOnMount] = useState(focusIsInEditor);
   if (props.personal && canopyClient?.capabilities.providerApiKeys === true)
     return (

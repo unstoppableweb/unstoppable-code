@@ -3,7 +3,6 @@ interface LinuxDownloadCompanions {
   cliArchiveUrl: string;
 }
 
-/** Infer companions only for a canonical, version-scoped publisher artifact. */
 export function getLinuxDownloadCompanions(
   url: string,
   filename: string,
@@ -50,8 +49,6 @@ export function getLinuxDownloadCompanions(
       : `cli--${stamp}.tar.gz`;
     segments.pop();
     const checksumsUrl = `${parsed.origin}${segments.join('/')}/${encodeURIComponent(manifest)}`;
-    // Replace the publisher kind, never a desktop segment in the CDN base.
-    // The artifact prefix is independent of the brand ID embedded in the stamp.
     segments[kindIndex] = 'cli';
     const cliArchiveUrl = `${parsed.origin}${segments.join('/')}/${encodeURIComponent(cli)}`;
     return { checksumsUrl, cliArchiveUrl };

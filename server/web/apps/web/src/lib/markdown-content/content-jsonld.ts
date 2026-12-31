@@ -25,7 +25,6 @@ export function buildMarkdownFaqJsonLd(
   };
 }
 
-/** Escapes HTML-significant `<` before embedding JSON in a script element. */
 export function serializeMarkdownJsonLd(value: unknown): string {
   return JSON.stringify(value).replaceAll('<', '\\u003c');
 }

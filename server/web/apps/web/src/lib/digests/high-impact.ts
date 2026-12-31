@@ -54,14 +54,11 @@ function median(values: readonly number[]): number {
     : sorted[middle];
 }
 
-/** Select at most one clearly dominant, substantive model-produced theme. */
 export function selectHighImpactTopic(
   inventory: CompletedWorkInventory,
   topics: readonly CompletedTopic[],
 ): ScoredCompletedTopic | null {
   if (topics.length === 0) return null;
-  // Built once here rather than per topic: `scoreTopic` used to rebuild it on
-  // every call, making selection O(items × topics).
   const byIndex = new Map(inventory.items.map((item) => [item.index, item]));
   const scored = topics.map((topic) => scoreTopic(byIndex, topic));
   const total = scored.reduce((sum, topic) => sum + topic.points, 0);
@@ -75,11 +72,6 @@ export function selectHighImpactTopic(
     return (
       substantive &&
       candidate.points >= total * HIGH_IMPACT_GATES.minShare &&
-      // With a single topic the median IS the candidate's own score, so the
-      // median multiple can never hold and a lone topic could never headline
-      // however much work it contained. Gate that case on absolute points
-      // instead, so a lone topic of ten major PRs qualifies just as a lone
-      // topic holding one major PR does.
       (scored.length === 1
         ? candidate.points >= IMPACT_WEIGHTS.feat.high
         : candidate.points >=
@@ -108,7 +100,6 @@ function plural(
   return `${count.toLocaleString('en-US')} ${count === 1 ? singular : pluralValue}`;
 }
 
-/** Render counts, dates, and hrefs exclusively from the deterministic inventory. */
 export function renderHighImpactSection(
   selected: ScoredCompletedTopic,
 ): string {
@@ -133,20 +124,11 @@ export function renderHighImpactSection(
       : '';
   const links = [...selected.items]
     .sort((a, b) => b.points - a.points || a.index - b.index)
-    // Same validation as the Completed section: `ref`/`url` come from
-    // client-reported telemetry, so an unvalidated interpolation let a `)` in
-    // `prUrl` close the link early and append attacker-chosen markdown.
-    // `renderFactAnchor` returns '' for anything that is not exactly a GitHub
-    // pull-request URL plus an `owner/repo#123` label.
     .map((item) => renderFactAnchor(item.ref, item.url))
     .filter((anchor) => anchor.length > 0)
     .slice(0, HIGH_IMPACT_GATES.maxLinkedItems);
   return [
     '## High impact work',
-    // Model-authored, so sanitized exactly like the Completed section: a raw
-    // title could otherwise smuggle a live link, an image embed, or (because
-    // this path previously did not even collapse whitespace) a `\n\n## ...`
-    // sequence that injects a fabricated heading into the stored body.
     `**${sanitizeModelText(selected.topic.title)}** — ${sanitizeModelText(selected.topic.blurb)}`,
     `${kinds}${repoCopy}, ${dateSpan}.`,
     ...(links.length > 0 ? [`(${links.join(', ')})`] : []),

@@ -18,11 +18,6 @@ import {
   computeResourceClosureIds,
 } from '../sharing/capability-package/capability-package-closure';
 
-/**
- * Every file the copy sends, as `<skill or plugin>/<path>`: the required
- * members and the optional ones ticked, each file once whichever provider
- * tree carries it.
- */
 export function cloudCopySentPaths(
   analysis: PipelinePackageAnalysisSummary | null,
   selectedOptionalResourceIds: readonly string[],
@@ -48,17 +43,12 @@ const WITHHELD_COPY = {
   helper: 'These stay on this computer. The cloud copy goes without them.',
 };
 
-/**
- * Who already sees the copy this adds or updates. A skill linked to a copy
- * the account shares is updated in place, so that audience gets the changes.
- */
 export type CloudCopyConsentAudience =
   | 'private'
   | 'public_link'
   | 'team'
   | 'organization';
 
-/** Who sees the kept copy, for the "Keep the cloud copy up to date" note. */
 const KEEP_IN_STEP_AUDIENCE: Record<CloudCopyConsentAudience, string> = {
   private: 'its private copy',
   team: 'the copy your team sees',
@@ -75,56 +65,29 @@ const SHARED_AUDIENCE_COPY: Record<
   public_link: 'a public link, so anyone with the link sees these changes too',
 };
 
-/** What the person chose beyond the files, sent with Add. */
 export interface CloudCopyConsentChoice {
-  /**
-   * Ticked, a later change to the skill uploads without asking again, to
-   * the same account and audience and within the same files.
-   */
   readonly keepInStep: boolean;
 }
 
 export interface CloudCopyConsentDialogProps {
-  /** The skill or plugin going to the cloud, by its display name. */
   readonly subject: {
     readonly kind: 'skill' | 'plugin';
     readonly name: string;
   };
-  /**
-   * Whether the dialog offers "Keep the cloud copy up to date": for a skill
-   * the host can keep in step. Off, any later change asks again.
-   */
   readonly offerKeepInStep: boolean;
-  /** A cloud copy exists and this replaces it with the current files. */
   readonly replacing: boolean;
-  /** Who sees the copy this adds or updates; private for a new copy. */
   readonly audience: CloudCopyConsentAudience;
-  /** The cloud-copy analysis of the subject; null until it arrives. */
   readonly analysis: PipelinePackageAnalysisSummary | null;
   readonly loading: boolean;
-  /** Why the analysis failed; null while it hasn't. */
   readonly analysisError: string | null;
   readonly selectedOptionalResourceIds: readonly string[];
   readonly onToggleOptionalResource: (resourceId: string) => void;
   readonly onRetry: () => void;
-  /**
-   * Resolves when the copy is made; rejects with a message to show.
-   * `keepInStep` is the skill's "Keep the cloud copy up to date", unticked
-   * until the person ticks it, and always false for a plugin.
-   */
   readonly onAdd: (choice: CloudCopyConsentChoice) => Promise<void>;
   readonly onClose: () => void;
-  /** The document the dialog portals into, such as a popped-out window's. */
   readonly ownerDocument?: Document;
 }
 
-/**
- * Asks before a desktop skill or plugin goes to the cloud account as a
- * private copy (CAN-6176 D7, D13). It lists every file that will be sent,
- * and the files that won't: secret-looking, git-ignored or linked files are
- * left out and shown with their reason, never offered as a choice. Optional
- * dependencies start unticked. The data and the upload come from the host.
- */
 export function CloudCopyConsentDialog({
   subject,
   offerKeepInStep,
@@ -143,7 +106,6 @@ export function CloudCopyConsentDialog({
   const [adding, setAdding] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [keepInStep, setKeepInStep] = useState(false);
-  // A failed check leaves nothing to agree to, even an earlier analysis.
   const ready =
     analysis?.state === 'ready' && !loading && analysisError === null;
   const sent = useMemo(

@@ -1,7 +1,6 @@
 import { prisma } from '../src/lib/prisma';
 import { seedCuratedBotTemplates } from '../src/lib/curated-bot-templates/seed-curated-bot-templates';
 
-/** Usage: seed-curated-bot-templates.ts [brand-key ...] */
 async function main(): Promise<void> {
   const { created, kept } = await seedCuratedBotTemplates(
     process.argv.slice(2),

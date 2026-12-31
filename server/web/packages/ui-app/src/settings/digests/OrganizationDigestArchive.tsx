@@ -14,21 +14,9 @@ import { Heading } from '@canopy/ui-shared/components';
 
 export interface OrganizationDigestArchiveProps {
   organizationId: string;
-  /**
-   * The `organization.digests` archive. `null` while the org is lapsed: the
-   * organization page renders its lapsed panel instead and nothing renders
-   * here.
-   */
   archive: OrganizationDigestsPageData['archive'];
 }
 
-/**
- * The org Digests tab body: the request form for editors (or its unavailable
- * notice when the billing read failed), the archive, and the bounded
- * auto-refresh while a requested report is still being made. Members can read
- * the archive but cannot request a digest, so `request` is `null` for them and
- * no form renders.
- */
 export function OrganizationDigestArchive({
   organizationId,
   archive,
@@ -48,8 +36,6 @@ export function OrganizationDigestArchive({
           credits={request.credits}
         />
       )}
-      {/* Labeled group, so the raised rows below are read as the archive
-          rather than as more of the request control above them. */}
       <div className="pt-1 flex flex-col gap-3">
         <Heading
           level={3}

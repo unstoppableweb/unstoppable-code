@@ -42,25 +42,16 @@ import {
   useUserCreditPoolSubscription,
 } from '@/lib/realtime/credit-pool-subscription';
 
-/** How long a model carried back from sign-in stays worth applying. */
 const RETURNED_MODEL_TTL_MS = 10 * 60 * 1000;
 
-/** Who pays to unlock the catalog on screen. */
 export type ModelUnlockOwner =
   | { readonly kind: 'personal' }
   | {
       readonly kind: 'organization';
       readonly organizationId: string;
-      /** Only an organization's owner can buy its credits. */
       readonly canFund: boolean;
     };
 
-/**
- * The billing owner of a model catalog: the organization that owns the
- * project (or shares it), else the account. `null` while that cannot be told
- * (a project whose row has not landed), so nothing is ever charged to a
- * guessed owner.
- */
 export function modelUnlockOwnerOf(
   catalogOwner: CloudModelCatalogOwner | null,
   workspaces: readonly Pick<
@@ -91,7 +82,6 @@ export function modelUnlockOwnerOf(
   };
 }
 
-/** The wallet a purchase for this owner pays into, or `null` while unknown. */
 function paymentOwnerOf(
   owner: ModelUnlockOwner | null,
 ): SettingsPaymentOwner | null {
@@ -101,10 +91,6 @@ function paymentOwnerOf(
     : { kind: 'organization', organizationId: owner.organizationId };
 }
 
-/**
- * The unlock dialog's owner. Only whether an organization's owner can fund it
- * matters to a locked model; its credit pool does not.
- */
 function promptOwnerOf(owner: ModelUnlockOwner | null): CreditsPromptOwner {
   if (owner === null) return { kind: 'unknown' };
   return owner.kind === 'personal'
@@ -112,7 +98,6 @@ function promptOwnerOf(owner: ModelUnlockOwner | null): CreditsPromptOwner {
     : { kind: 'organization', canFund: owner.canFund, creditPool: false };
 }
 
-/** One identity and owner. A pending recovery never outlives a change of it. */
 export function modelUnlockOwnerKey(
   accountKey: string | undefined,
   owner: ModelUnlockOwner | null,
@@ -124,24 +109,17 @@ export function modelUnlockOwnerKey(
 }
 
 export interface UseModelLibraryRecoveryInput {
-  /** Only the outer cloud surface consumes the sign-in return parameters. */
   readonly consumeReturn?: boolean;
-  /** Recovery identity, including the current authentication generation. */
   readonly accountKey: string | undefined;
-  /** Stable payer identity; a new login must not release an unresolved charge. */
   readonly billingAccountKey: string | undefined;
-  /** The work owner's access for the catalog on screen. */
   readonly access: ModelLibraryAccess | undefined;
   readonly owner: ModelUnlockOwner | null;
-  /** Refetch that owner's access; see `CloudWorkspaces.refreshModelLibrary`. */
   readonly refreshAccess: () => Promise<ModelLibraryAccess | undefined>;
 }
 
 export interface ModelLibraryRecovery {
   readonly host: ModelLibraryHost;
-  /** The server refused an explicit selection; open the matching recovery. */
   readonly onRefusal: (refusal: CloudModelLibraryRefusal) => void;
-  /** The open recovery dialog, to render once anywhere on the surface. */
   readonly dialog: JSX.Element | null;
 }
 
@@ -150,7 +128,6 @@ interface OpenCheckout {
   readonly id: number;
   readonly ownerKey: string;
   readonly pending: PendingModelUnlock;
-  /** The shared checkout sheet, or `null` for the contact-admin dialog. */
   readonly sheet: CreditsCheckoutHandle | null;
 }
 
@@ -160,15 +137,6 @@ interface HeldPendingModel extends PendingModel {
   readonly expiresAtMs: number | null;
 }
 
-/**
- * Model-library recovery for the chat surface: which checkout is open, for
- * which owner, and which model waits on it.
- *
- * It owns no payment state (the checkout does) and no model state (the
- * composer applies the model through its own setter). It holds the intent
- * between them, bound to one account and owner, and drops it when either
- * changes.
- */
 export function useModelLibraryRecovery({
   consumeReturn = true,
   accountKey,
@@ -179,10 +147,8 @@ export function useModelLibraryRecovery({
 }: UseModelLibraryRecoveryInput): ModelLibraryRecovery {
   const guestGate = useGuestGate();
   const ownerKey = modelUnlockOwnerKey(accountKey, owner);
-  // The payer a checkout's payment journal is bound to.
   const checkoutAccountKey = billingAccountKey ?? guestGate.accountKey;
   const [refreshSignal, setRefreshSignal] = useState(0);
-  // Read when a checkout opens, so a signal does not re-create the actions.
   const refreshSignalRef = useRef(refreshSignal);
   useEffect(() => {
     refreshSignalRef.current = refreshSignal;
@@ -192,9 +158,6 @@ export function useModelLibraryRecovery({
     void refreshAccess().catch(() => undefined);
     setRefreshSignal((value) => value + 1);
   }, [accountKey, ownerKey, refreshAccess]);
-  // The owner is briefly unknown while a newly selected chat's catalog loads.
-  // The stream follows the account's last known owner through that gap
-  // instead of closing and reopening on every selection.
   const [held, setHeld] = useState({ accountKey, owner });
   if (
     held.accountKey !== accountKey ||
@@ -205,9 +168,6 @@ export function useModelLibraryRecovery({
     setHeld({ accountKey, owner });
   }
   const streamOwner = held.accountKey === accountKey ? held.owner : null;
-  // Only the purchase gate makes access change with a payment. The browser
-  // account's gate covers every surface this hook serves, the paired desktop
-  // composer included; there checkout polling and focus refresh still apply.
   const streamEnabled =
     guestGate.modelLibraryPurchaseGate === true &&
     accountKey !== undefined &&
@@ -231,8 +191,6 @@ export function useModelLibraryRecovery({
     return (): void => window.removeEventListener('focus', refreshPending);
   }, [refreshPending]);
   const [checkout, setCheckout] = useState<OpenCheckout | null>(null);
-  // The same value, readable by a callback that outlived its render: a
-  // checkout that reports after it was closed or replaced must find that out.
   const checkoutRef = useRef<OpenCheckout | null>(null);
   const writeCheckout = useCallback((next: OpenCheckout | null): void => {
     checkoutRef.current = next;
@@ -264,8 +222,6 @@ export function useModelLibraryRecovery({
     accountKey,
     ownerKey,
   });
-  // Adjust this component's state during rendering so children never receive
-  // a previous account's intent, and no effect adds a cascading render.
   if (
     recoveryContext.accountKey !== accountKey ||
     recoveryContext.ownerKey !== ownerKey
@@ -279,7 +235,6 @@ export function useModelLibraryRecovery({
       ) {
         setPendingModel(null);
       } else if (pendingModel.ownerKey === null && ownerKey !== null) {
-        // A sign-in return can precede its first authorized workspace read.
         setPendingModel({ ...pendingModel, ownerKey });
       }
     }
@@ -305,9 +260,6 @@ export function useModelLibraryRecovery({
     return (): void => window.clearTimeout(timeout);
   }, [pendingModel]);
 
-  // The model a visitor reached for before signing in, read once and taken out
-  // of the address bar. It only names what to try: the composer it belongs to
-  // decides from its owner's access whether to apply it or open checkout.
   useEffect(() => {
     if (!consumeReturn) return;
     const taken = takeModelUnlockReturn(window.location.href);
@@ -316,7 +268,6 @@ export function useModelLibraryRecovery({
     }
     const modelId = taken.pending?.modelId;
     if (modelId === undefined) return;
-    // One-shot: the parameters are gone from the address bar once this ran.
     setPendingModel({
       accountKey,
       ownerKey,
@@ -331,18 +282,12 @@ export function useModelLibraryRecovery({
     });
   }, [accountKey, consumeReturn, nextId, ownerKey]);
 
-  // Bound to the owner it was opened for: a checkout for another owner, or
-  // another account, is not this surface's to show or to act on.
   const openCheckout =
     checkout !== null && checkout.ownerKey === ownerKey ? checkout : null;
   const selectionFailed =
     selectionRetry !== null &&
     pendingModel?.token === selectionRetry.token &&
     pendingModel.application === 'failed';
-  // The open sheet, while its owner can still fund it and no failed
-  // selection takes its place. It closes when the checkout ends, moves to
-  // another owner, or this surface unmounts, as the sheet this surface once
-  // rendered did; the rest follows the checkout.
   const shownSheet =
     !selectionFailed &&
     openCheckout !== null &&
@@ -393,8 +338,6 @@ export function useModelLibraryRecovery({
         current.pending.modelId,
       );
       const { modelId, chatId, harness } = current.pending;
-      // Access can be ready before webhook credits. The sheet keeps the
-      // settled attempt visible until funding is confirmed as well.
       if (modelId === undefined) return;
       setPendingModel({
         accountKey,
@@ -430,17 +373,12 @@ export function useModelLibraryRecovery({
     },
     [access, ownerKey, writeCheckout],
   );
-  // Every purchase starts through the shared AI Credits action. The web
-  // checks out in place, so an inline start opens the shared checkout sheet,
-  // bound to this opening.
   const purchase = useCreditsPurchase(paymentOwnerOf(owner));
   const cannotFund = owner?.kind === 'organization' && !owner.canFund;
   const startPurchase = useCallback(
     (pending: PendingModelUnlock, source: ModelLibraryUnlockSource): void => {
       if (ownerKey === null) return;
       const id = nextId();
-      // A member who cannot fund the organization gets the contact-admin
-      // dialog in place of a checkout.
       if (cannotFund && purchase.mode === 'inline') {
         openPurchase(id, pending, source, null);
         return;
@@ -539,8 +477,6 @@ export function useModelLibraryRecovery({
       setPendingModel((current) =>
         current !== null && current.chatId === chatId ? null : current,
       );
-      // The checkout stays open, since the purchase is still wanted; it just
-      // no longer has a model to apply over the one the visitor chose.
       const current = checkoutRef.current;
       if (
         current !== null &&
@@ -624,8 +560,6 @@ export function useModelLibraryRecovery({
         ...(refusal.modelId === undefined ? {} : { modelId: refusal.modelId }),
         ...(refusal.chatId === undefined ? {} : { chatId: refusal.chatId }),
       };
-      // The picker let this through, so what it holds is stale: refresh it
-      // while the checkout opens. A failed refresh changes nothing here.
       void refreshAccess().catch(() => undefined);
       startPurchase(pending, 'proxy_error');
     },
@@ -662,9 +596,6 @@ export function useModelLibraryRecovery({
     ],
   );
 
-  // The shared unlock dialog shows what the checkout sheet can't: a confirmed
-  // unlock whose model could not be selected, and an opening for an owner
-  // this account cannot fund, which UnlockDialog answers with the admin line.
   const retrySelection = useCallback((): void => {
     if (selectionRetry !== null)
       applyPendingModel(selectionRetry.token, selectionRetry.select);
@@ -679,8 +610,6 @@ export function useModelLibraryRecovery({
     dialogProgress === null ? null : (
       <UnlockDialog
         owner={promptOwnerOf(owner)}
-        // The picker starts every purchase into the checkout sheet; this
-        // dialog never offers one of its own.
         purchase={{ mode: purchase.mode ?? 'unavailable' }}
         progress={dialogProgress}
         onRetrySelection={retrySelection}

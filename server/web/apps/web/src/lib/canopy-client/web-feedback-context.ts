@@ -7,11 +7,6 @@ type WebFeedbackChatContext = Pick<
 
 let current: WebFeedbackChatContext | undefined;
 
-/**
- * Effective selection (including covering views) lives in RemoteControlShell, not in
- * the URL/navigation store. Publish only identifiers so the shared feedback
- * client survives adapter rebuilds without retaining a shell or its messages.
- */
 export function registerWebFeedbackChatContext(
   context: WebFeedbackChatContext,
 ): () => void {

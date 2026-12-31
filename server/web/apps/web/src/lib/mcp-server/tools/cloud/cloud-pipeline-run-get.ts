@@ -32,10 +32,6 @@ type CloudRunRead =
     }
   | { ok: false; error: ToolError };
 
-/**
- * One cloud run with its detail through `worker.pipeline.execution.get`,
- * once this connection may reach its owner at `access`.
- */
 export async function readCloudRun(
   context: ServerAuthorizedToolContext,
   runId: string,
@@ -81,7 +77,6 @@ async function pipelineRunGet(
   };
 }
 
-/** Reads a cloud run through the web core. */
 export const managedPipelineRunGetRoute: ManagedHostRoute<
   HostPipelineRunGetInput,
   HostPipelineRunGetResult

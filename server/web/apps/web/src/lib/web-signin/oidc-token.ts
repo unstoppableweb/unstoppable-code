@@ -16,13 +16,9 @@ type VerifyToken = (
   protectedHeader: { alg?: unknown };
 }>;
 
-// Better Auth copies the token object between the exchange and UserInfo, and
-// spreads keep enumerable symbol keys. Only this module holds the symbol, and
-// serialization never emits it.
 const VERIFIED_SUBJECT = Symbol('canopy.verifiedOidcSubject');
 const CLOCK_TOLERANCE_SECONDS = 60;
 
-/** Which step rejected the exchange; logged instead of the error message. */
 type OidcTokenCheck =
   | 'exchange'
   | 'id_token_missing'
@@ -132,8 +128,6 @@ export function createOidcTokenExchange(options: {
   verifyToken?: VerifyToken;
 }): OidcTokenExchange {
   return async ({ code, codeVerifier, redirectURI }) => {
-    // Failures before the ID token check (nonce lookup, code exchange) and
-    // inside the signature verification carry no check of their own.
     let stage: OidcTokenCheck = 'exchange';
     try {
       const expectedNonce = await expectedOidcTransactionNonce();
@@ -207,10 +201,6 @@ export function createOidcTokenExchange(options: {
       });
       return sanitizedTokens;
     } catch (error) {
-      // Better Auth logs anything thrown by getToken. Discard the provider's
-      // parsed response so error_description and other untrusted fields never
-      // cross that logging boundary; only the failed check and the message-free
-      // error fields are logged.
       loggerFor('web-signin/oidc').warn('web_signin.oidc_token_rejected', {
         check: error instanceof OidcTokenCheckError ? error.check : stage,
         ...safeErrorMeta(error),

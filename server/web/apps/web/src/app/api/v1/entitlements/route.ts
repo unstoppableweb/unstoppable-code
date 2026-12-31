@@ -1,15 +1,3 @@
-// ---------------------------------------------------------------------------
-// GET /api/v1/entitlements (CAN-1031 / T20).
-//
-// The desktop-facing capability surface. Returns the caller's capability list
-// (every capability; the tier-era plan/trial fields are compat constants) so
-// desktop gates features on CAPABILITIES. Brand-agnostic, csk-authed route.
-//
-// Native Canopy is the only entitlements source (CAN-1557): the real resolver is
-// always used, keyed on the caller's Canopy externalId. It no longer gates on
-// `canopy-billing-enabled` and has no legacy AI-Credits mirror.
-// ---------------------------------------------------------------------------
-
 import { isModelLibraryRequiresPurchaseForApiUser } from '@/lib/feature-flags/model-library';
 import { resolveUserEntitlements } from '@/lib/billing/entitlements';
 import {
@@ -27,7 +15,6 @@ export const dynamic = 'force-dynamic';
 export const GET = v1Route(
   'entitlements',
   async (request: Request): Promise<Response> => {
-    // csk auth (same failure relay as every other v1 route).
     const authResult = await getCurrentCanopyApiUser(request);
     if (!authResult.ok) {
       return Response.json(
@@ -47,9 +34,6 @@ export const GET = v1Route(
     const requiresPurchase = await isModelLibraryRequiresPurchaseForApiUser(
       authResult.user,
     );
-    // Desktop deep-links to org billing, so this is the one route that needs
-    // `billingManageableOrg` resolved (the extra membership query is gated off for
-    // every other caller of the resolver).
     const entitlements = await resolveUserEntitlements(
       authResult.user.externalId,
       {

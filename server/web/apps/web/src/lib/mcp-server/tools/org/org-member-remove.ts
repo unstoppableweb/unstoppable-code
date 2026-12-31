@@ -183,7 +183,6 @@ async function runMemberRemoval(
       { id: context.user.id },
       resolved.target.organization.externalId,
       resolved.target.member.externalId,
-      // As the browser route: archive the former member's cloud projects.
       {
         refuseOwner: true,
         onMemberRemoved: scheduleFormerMemberCloudProjectArchive,
@@ -203,7 +202,6 @@ async function runMemberRemoval(
   }
 }
 
-/** Removes a lower-ranked organization member after destructive confirmation. */
 export const orgMemberRemove = defineTool({
   name: 'org_member_remove',
   server: 'account',

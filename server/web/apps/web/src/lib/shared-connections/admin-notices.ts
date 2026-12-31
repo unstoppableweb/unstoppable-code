@@ -14,21 +14,6 @@ import { loggerFor } from '@/lib/logger';
 import { prisma, type RootPrismaClient } from '@/lib/prisma';
 import { isUniqueConstraintError } from '@/lib/prisma-serializable';
 
-// ---------------------------------------------------------------------------
-// What an organization's owners and admins are told about its shared
-// connections by email (CAN-6252, CAN-6253). Something queues a notice when
-// an admin is needed; the MCP connections refresh sweep sends them.
-//
-// - `scheduledWriteRefused`: the proxy refused a scheduled run's write its
-//   automation wasn't allowed. Once a day per connection, project and tool,
-//   so a run that fails every hour doesn't flood anyone.
-// - `memberDeparted`: a scheduled run's claim was refused because the person
-//   who set it up is no longer on the project. Once per person and project
-//   since they last started using its shared connections.
-// - `connectionNeedsSignIn`: an organization connection needs a new sign-in.
-//   Once per expiry: per connection since its last successful sign-in.
-// ---------------------------------------------------------------------------
-
 const log = loggerFor('shared-connections/admin-notices');
 
 export type SharedConnectionAdminNoticeKind =
@@ -36,7 +21,6 @@ export type SharedConnectionAdminNoticeKind =
   | 'memberDeparted'
   | 'connectionNeedsSignIn';
 
-/** The email-worker generic template each kind is sent with. */
 export const SHARED_CONNECTION_NOTICE_TEMPLATE_KEY =
   'shared-connection-admin-notice' as const;
 
@@ -51,7 +35,6 @@ const clip = (text: string, max: number): string =>
 export interface SharedConnectionAdminNoticeInput {
   readonly organizationId: number;
   readonly kind: SharedConnectionAdminNoticeKind;
-  /** Null for a notice about a person, not one connection. */
   readonly connection: { readonly id: number; readonly name: string } | null;
   readonly project: {
     readonly trackedWorkspaceId: number;
@@ -61,22 +44,15 @@ export interface SharedConnectionAdminNoticeInput {
   readonly tool: string | null;
 }
 
-/**
- * Queues a notice unless the same one was already queued: in the last day,
- * or since `since` when given. Never throws: a notice that can't be queued
- * must not change what the call does.
- */
 export async function queueSharedConnectionAdminNotice(
   notice: SharedConnectionAdminNoticeInput,
   now: Date = new Date(),
   options: {
-    /** Counts a notice queued since this moment as the same one. */
     readonly since?: Date;
     readonly db?: RootPrismaClient;
   } = {},
 ): Promise<void> {
   const db = options.db ?? prisma;
-  // A departure is about one person; the other kinds merge people.
   const perPerson = notice.kind === 'memberDeparted';
   const key = JSON.stringify([
     notice.organizationId,
@@ -88,8 +64,6 @@ export async function queueSharedConnectionAdminNotice(
   ]);
   const since = options.since ?? new Date(now.getTime() - DEDUPE_MS);
   try {
-    // The check and the insert hold one lock per notice, so refusals that
-    // arrive together queue one notice, not one each.
     await db.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`shared-connection-notice:${key}`}, 0))`;
       const recent = await tx.sharedConnectionAdminNotice.findFirst({
@@ -134,12 +108,6 @@ export async function queueSharedConnectionAdminNotice(
   }
 }
 
-/**
- * Queues `connectionNeedsSignIn` for every organization connection that
- * needs a new sign-in and hasn't had one since it was last signed in
- * (CAN-6253), a bounded batch per run. Called by the MCP connections
- * refresh cron before it sends notices.
- */
 export async function queueSharedConnectionExpiryNotices(
   options: {
     readonly now?: Date;
@@ -152,10 +120,6 @@ export async function queueSharedConnectionExpiryNotices(
   const batchSize = options.batchSize ?? 200;
   let queued = 0;
   let after = 0;
-  // Pages forward by id, so connections already told about (which stay
-  // REAUTH_REQUIRED until someone reconnects them) never hold up a later
-  // expiry. A run queues at most a batch, reading a page at a time until it
-  // has or every expired connection was read.
   while (queued < batchSize) {
     const page = await db.mcpConnection.findMany({
       where: {
@@ -183,7 +147,6 @@ export async function queueSharedConnectionExpiryNotices(
     for (const row of page) {
       after = row.id;
       if (row.ownerOrganizationId === null) continue;
-      // The sign-in that expired: a notice from before it was about another.
       const since = row.connectedAt ?? new Date(0);
       const last = row.adminNotices[0]?.createdAt;
       if (last !== undefined && last.getTime() >= since.getTime()) continue;
@@ -213,7 +176,6 @@ export interface SharedConnectionNoticeEmail {
   readonly businessKey: string;
 }
 
-/** The template data each kind needs, or null for an unknown kind. */
 function noticeData(notice: {
   readonly kind: string;
   readonly connectionName: string;
@@ -254,10 +216,6 @@ interface NoticeForEmail {
   };
 }
 
-/**
- * The template data every message for a notice carries, whichever path sends
- * it, or null for an unknown kind.
- */
 function noticeTemplateData(
   notice: NoticeForEmail,
   baseUrl: string,
@@ -271,7 +229,6 @@ function noticeTemplateData(
   };
 }
 
-/** The email for a notice, or null when it has no one to go to. */
 export function sharedConnectionNoticeEmail(
   notice: NoticeForEmail,
   admins: readonly { email: string | null; name: string | null }[],
@@ -292,7 +249,6 @@ export function sharedConnectionNoticeEmail(
   };
 }
 
-/** An organization owner or admin a notice may go to. */
 export interface SharedConnectionNoticeAdmin {
   readonly id: number;
   readonly externalId: string;
@@ -300,21 +256,11 @@ export interface SharedConnectionNoticeAdmin {
   readonly name: string | null;
 }
 
-/** One address a notice goes to, and every admin who shares it. */
 export interface SharedConnectionNoticeRecipient {
-  /** The admin the message and its ledger row are for: the lowest id. */
   readonly representative: SharedConnectionNoticeAdmin & { email: string };
-  /** Whether any admin with this address already has a ledger row. */
   readonly served: boolean;
 }
 
-/**
- * The addresses a notice goes to under a synchronous transport (CAN-8123):
- * admins whose address survives `normalizeRecipients`, one entry per
- * normalized address. The representative and the served state don't depend
- * on query order, so a retry never re-sends to an address already served.
- * Sorted by address.
- */
 export function sharedConnectionNoticeRecipients(
   admins: readonly SharedConnectionNoticeAdmin[],
   servedUserIds: ReadonlySet<number>,
@@ -356,28 +302,11 @@ export function sharedConnectionNoticeRecipients(
 
 const sendEmail = makeTransactionalEmailSender({ log, requireDelivery: true });
 
-/**
- * A run stops starting new messages before its claims' shortest backoff ends,
- * so a later sweep can't pick a notice up mid-run. The window is measured from
- * the sweep's start, when every claim's backoff starts, not from each notice's
- * turn. Each submit finishes within `EMAIL_SUBMIT_MAX_TIMEOUT_MS`.
- */
 const PER_RECIPIENT_SEND_WINDOW_MS =
   INITIAL_RETRY_MS - 2 * EMAIL_SUBMIT_MAX_TIMEOUT_MS;
 
-/**
- * `served` when every address is now served; `incomplete` when one is still
- * missing; `stop` when the sweep must not start another notice this run (the
- * send window ended or the server is unreachable).
- */
 type PerRecipientOutcome = 'served' | 'incomplete' | 'stop';
 
-/**
- * Sends a notice one message per address (CAN-8123), skipping addresses a
- * ledger row says were served, and records each address served. Used under a
- * synchronous transport, where a multi-recipient send stops at its first
- * failure, so retrying the whole event would re-send to admins already served.
- */
 async function deliverNoticePerRecipient(
   notice: { readonly id: number; readonly externalId: string },
   recipients: readonly SharedConnectionNoticeRecipient[],
@@ -430,10 +359,7 @@ async function deliverNoticePerRecipient(
         reason,
       });
       complete = false;
-      // The server refused this address; the others may still be served.
       if (reason === 'rejected') continue;
-      // The server is unreachable: stop the run, rather than wait out every
-      // address and claim further notices for nothing.
       return 'stop';
     }
     try {
@@ -446,8 +372,6 @@ async function deliverNoticePerRecipient(
       });
     } catch (error) {
       if (!isUniqueConstraintError(error)) {
-        // The message went out but isn't recorded: the next attempt may
-        // repeat this one message (at-least-once).
         log.warn('Shared connection admin notice delivery not recorded', {
           noticeId: notice.externalId,
           errorName: error instanceof Error ? error.name : typeof error,
@@ -459,16 +383,6 @@ async function deliverNoticePerRecipient(
   return complete ? 'served' : 'incomplete';
 }
 
-/**
- * Sends the notices that are due to the organization's owners and admins, a
- * bounded batch per run, retrying with backoff. Called by the MCP
- * connections refresh cron.
- *
- * Under a synchronous transport (SMTP, console) each address gets its own
- * message and a ledger row once accepted, so a retry sends only to the
- * addresses still missing (at-least-once per address). Under the queued
- * transport the notice is one event, which the queue retries.
- */
 export async function runSharedConnectionAdminNoticeSweep(
   options: { readonly now?: Date; readonly batchSize?: number } = {},
 ): Promise<{ delivered: number; failed: number; dropped: number }> {
@@ -516,11 +430,7 @@ export async function runSharedConnectionAdminNoticeSweep(
   });
   let stopped = false;
   for (const notice of due) {
-    // Past the send window, or with the server unreachable, leave the rest
-    // unclaimed so they stay due for the next run without spending an attempt.
     if (perRecipient && (stopped || Date.now() > sendDeadline)) break;
-    // Claim the attempt first, so a crash mid-send retries later instead of
-    // sending twice in this run.
     const claimed = await prisma.sharedConnectionAdminNotice.updateMany({
       where: { id: notice.id, deliveredAt: null, attempts: notice.attempts },
       data: {
@@ -538,8 +448,6 @@ export async function runSharedConnectionAdminNoticeSweep(
         notice.organization.deletedAt === null
           ? noticeTemplateData(notice, baseUrl)
           : null;
-      // The admin set is re-read each run: one added since the last attempt
-      // gets the notice, one removed or demoted no longer holds it open.
       const recipients = sharedConnectionNoticeRecipients(
         admins,
         new Set(notice.deliveries.map((row) => row.recipientUserId)),

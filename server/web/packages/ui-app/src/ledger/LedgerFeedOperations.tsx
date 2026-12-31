@@ -106,12 +106,7 @@ export interface LedgerFeedOperationsProps {
   readonly layout?: 'page' | 'panel';
   readonly pathRoot?: LedgerViewScope;
   readonly leftOpenActions?: LedgerFeedOperationsLeftOpenActions;
-  /**
-   * Draw nothing while there is no work and no problem, including during the
-   * first read, as the Feed panel does.
-   */
   readonly hideWhenEmpty?: boolean;
-  /** Only rows on this root chat's line, as the Feed panel's picker sets. */
   readonly rootChat?: LedgerRootChatFilter | null;
 }
 
@@ -130,7 +125,6 @@ function namesForWorkRow(
   row: LedgerWorkRowView['row'],
   scopeNames: LedgerScopeNamesFor,
 ): LedgerScopeNames | null {
-  // The host's names come first, so a row reads like Activity's rows.
   const names = scopeNames(row.scope);
   if (names !== null || row.projectName === null) return names;
   return { projectName: row.projectName, taskName: row.taskName };
@@ -381,7 +375,6 @@ function TreeEntryRow({
   onToggle,
 }: {
   readonly row: LedgerWorkTreeRow;
-  /** Its details, and the tasks under it, show below it. */
   readonly open: boolean;
   readonly onToggle: () => void;
   readonly workRow: LedgerFeedWorkRow;
@@ -417,7 +410,6 @@ function TreeEntryRow({
     return store.getState().markCompleted(feedRow, { origin: 'row' });
   };
   const updated = formatLedgerRelativeTime(entry.updatedAt, new Date(now));
-  // The details sit under the title, past the chevron.
   const details = (
     <div className="pl-5">
       <Surface
@@ -446,7 +438,6 @@ function TreeEntryRow({
               {ownerName(entry.author, actors, personActorId, personName)}
             </span>
             {' · '}
-            {/* "Just now" is the only capitalized form; it sits mid-sentence. */}
             Updated {updated === 'Just now' ? 'just now' : updated}
           </p>
           {onOpenEntry === undefined ? null : (
@@ -467,7 +458,6 @@ function TreeEntryRow({
       </Surface>
     </div>
   );
-  // The task opens in place to its details and to the tasks under it.
   const label = (
     <span className="flex min-w-0 items-center gap-2">
       <LedgerStatusPill
@@ -515,7 +505,6 @@ function TreeEntryRow({
       >
         {details}
       </Disclosure>
-      {/* A parent task's dots are its own tasks; the warning sits last. */}
       {row.childStatuses.length > 0 ||
       (leftOpenShown && entry.leftOpen !== undefined) ? (
         <span className="flex h-6 shrink-0 items-center gap-2">
@@ -574,8 +563,6 @@ function TreeEntryRow({
         testId="feed-operations-tree-close-intent"
       />
     ) : null;
-  // One structure whether or not the options show, so the Left open trigger
-  // keeps its identity, and its focus, as they open and close.
   return (
     <div
       data-testid="feed-operations-tree-row"
@@ -651,7 +638,6 @@ function WorkRowDetails({
     store.getState().work.actorHosts,
     personActorId,
   );
-  // The opened row already names the item: its tree is what is under it.
   const treeRows =
     tree?.status === 'ready'
       ? ledgerWorkTreeRows(
@@ -659,7 +645,6 @@ function WorkRowDetails({
           item.owner,
         )
       : [];
-  // Tasks start closed: the tree shows its top level until one opens.
   const [openTreeIds, setOpenTreeIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -828,11 +813,6 @@ function WorkOperationRow({
   );
 }
 
-/**
- * The open tasks under a row. The opened row's tree counts them at any depth;
- * until it loads, the row's open leaves stand in, which miss an open task whose
- * own tasks are closed.
- */
 function openTaskCount(
   item: LedgerWorkRowView['row']['item'],
   tree: PanelWorkTree,
@@ -1017,7 +997,6 @@ function PanelWorkOperationRow({
       gap="inline"
     >
       <div className="flex min-w-0 items-start gap-3">
-        {/* Centred on the title's 32px row. */}
         <span className="flex h-8 shrink-0 items-center">
           <StatusGlyph
             state={LEDGER_WORK_STATUS_GLYPHS[view.status]}
@@ -1129,7 +1108,6 @@ function PanelWorkOperationRow({
   );
 }
 
-/** The panel shows this many Operations rows, and this many more each time. */
 const LEDGER_PANEL_WORK_PAGE_SIZE = 20;
 
 export function LedgerFeedOperations({
@@ -1149,8 +1127,6 @@ export function LedgerFeedOperations({
   rootChat = null,
 }: LedgerFeedOperationsProps): JSX.Element | null {
   const state = useStore(store);
-  // A busy task can hold hundreds of top-level tasks; the panel renders them
-  // a page at a time, as Activity does.
   const [panelRowLimit, setPanelRowLimit] = useState(
     LEDGER_PANEL_WORK_PAGE_SIZE,
   );
@@ -1171,8 +1147,6 @@ export function LedgerFeedOperations({
       ),
     [rootChat, state.actors, state.work.actorHosts, state.work.rows, snapshot],
   );
-  // Counts take every row, older ones included; the list leaves older rows
-  // out until the person shows them.
   const counts = useMemo(() => ledgerWorkStatusCounts(views), [views]);
   const filtered = useMemo(
     () => filterWorkRowViews(views, state.statusFilter),
@@ -1215,9 +1189,7 @@ export function LedgerFeedOperations({
   const toggleSort = (column: LedgerWorkSortColumn): void => {
     state.toggleSort(column);
   };
-  const sortDirection = (
-    column: LedgerWorkSortColumn,
-  ): 'asc' | 'desc' | null =>
+  const sortDirection = (column: LedgerWorkSortColumn): 'asc' | 'desc' | null =>
     state.sort.column === column ? state.sort.direction : null;
 
   const renderPanelRow = (view: LedgerWorkRowView): JSX.Element => (

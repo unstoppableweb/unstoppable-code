@@ -1,12 +1,3 @@
-// ---------------------------------------------------------------------------
-// The Slack dispatch job (CAN-7605): an IDs-only Pub/Sub message announcing a
-// recorded mention, or a thread follow-up (CAN-7832), to the dispatch worker
-// (CAN-7607), which reads the row by the triple. The `eventType` attribute is
-// informational: the worker trusts the row's own type. No message text
-// travels through Pub/Sub, so none sits in its retention or dead-letter
-// topics. `publish` never throws (`AsyncPublisher`).
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   AsyncPublisher,
@@ -20,18 +11,11 @@ import type { SlackEventKey } from './event-store';
 
 export const SLACK_DISPATCH_JOB_SCHEMA_VERSION = 1;
 
-/** The job body: `{ schemaVersion, teamId, appId, eventId }`. */
 export interface SlackDispatchJob extends SlackEventKey {
   readonly schemaVersion: typeof SLACK_DISPATCH_JOB_SCHEMA_VERSION;
-  /** A message attribute only; not part of the body. */
   readonly eventType: string;
 }
 
-/**
- * The publish ceiling for one job. The endpoint answers Slack within 3
- * seconds, so a publish gets half of that; the row stays pending for the
- * sweeper when it runs out.
- */
 export const SLACK_DISPATCH_PUBLISH_TIMEOUT_MS = 1_500;
 
 export interface SlackDispatchTopicPublishOptions {
@@ -55,7 +39,6 @@ export interface SlackDispatchPubSubClient {
   ): TopicPublishHandle;
 }
 
-/** The job body as JSON. */
 export function serializeSlackDispatchJob(job: SlackDispatchJob): string {
   return JSON.stringify({
     schemaVersion: job.schemaVersion,
@@ -113,10 +96,6 @@ export class SlackDispatchPublisher extends AsyncPublisher<SlackDispatchJob> {
   }
 }
 
-/**
- * Publishing is on only when both the project and the topic are set; an
- * absent topic yields `disabled`. There is no separate switch.
- */
 export function readSlackDispatchPublisherConfig(
   env: Record<string, string | undefined>,
 ): SlackDispatchPublisherConfig {
@@ -136,10 +115,6 @@ const SlackDispatchJobBodySchema = z.object({
   eventId: z.string().min(1).max(32),
 });
 
-/**
- * Reads a dispatch job's body (CAN-7607), or `null` when it is malformed.
- * The event type travels as an attribute; the worker handles `app_mention`.
- */
 export function parseSlackDispatchJob(
   data: string,
   attributes: Readonly<Record<string, string>> = {},

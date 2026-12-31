@@ -27,7 +27,6 @@ export type AuthorizedOrgProjectResult =
   | { ok: true; project: AuthorizedOrgProject }
   | { ok: false; error: ToolError };
 
-/** Resolve the caller's explicit organization and live ADMINISTER access. */
 export async function resolveAuthorizedOrgProject(
   context: ServerAuthorizedToolContext,
   organizationId: string,
@@ -64,7 +63,6 @@ export async function resolveAuthorizedOrgProject(
   }
 }
 
-/** The route uses the same service error statuses; keep inaccessible IDs opaque. */
 export function mapProjectWriteError(error: unknown): ToolError {
   const underlyingError =
     error instanceof AuthorizedOrgProjectDetailLoadError
@@ -143,7 +141,6 @@ export const PROJECT_CONFIRMATION_TARGET_RESOLVERS = [
   ORGANIZATION_TARGET_RESOLVER,
 ] as const;
 
-/** Mirrors the service's private-project share confirmation condition. */
 export function requiresPrivateShareConfirmation(
   detail: OrgProjectDetail,
   grants: readonly OrgProjectGrant[],

@@ -1,21 +1,3 @@
-// ---------------------------------------------------------------------------
-// The Slack app's bot install in each Slack workspace (CAN-7603).
-//
-// "Add to Slack" (`/api/slack/callback`) saves the bot token Slack returns,
-// envelope-encrypted with its AAD bound to the Slack team, app and token kind,
-// so a row's ciphertext cannot be replayed under another workspace or as the
-// other token. The app rotates tokens: the install also returns a refresh
-// token and an expiry, saved the same way, and `bot-token.ts` refreshes the
-// pair under the store's per-install lock. The install has no user or
-// organization link (CAN-7606 owns linking). A reinstall replaces the tokens
-// and re-enables the row; a disable (`app_uninstalled`, `tokens_revoked`, a
-// rejected refresh token) clears them and keeps the row. The row also keeps
-// the workspace's name (CAN-8455), for the Slack settings card: the install
-// saves it, and the settings read fills it in once for an older install
-// (`fillSlackInstallTeamName`). Nothing here logs, and no error message or
-// return value carries a token.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   AAD_FIELD_SEPARATOR,
@@ -29,20 +11,16 @@ export type SlackBotInstallDisabledReason =
   | 'tokens_revoked'
   | 'refresh_token_invalid';
 
-/** A stored install, tokens as ciphertext. */
 export interface SlackBotInstallRow {
   readonly botUserId: string;
   readonly botTokenEnc: string | null;
-  /** `null` for a token that does not rotate. */
   readonly refreshTokenEnc: string | null;
   readonly keyVersion: string | null;
-  /** When the bot token expires; `null` for a token that does not rotate. */
   readonly tokenExpiresAt: Date | null;
   readonly scopes: readonly string[];
   readonly disabledAt: Date | null;
 }
 
-/** A refreshed token pair, as ciphertext. */
 export interface SlackBotTokenPairRecord {
   readonly botTokenEnc: string;
   readonly refreshTokenEnc: string;
@@ -50,10 +28,6 @@ export interface SlackBotTokenPairRecord {
   readonly tokenExpiresAt: Date;
 }
 
-/**
- * The install as read under its refresh lock, which stays held until the
- * `withRefreshLock` callback settles. Writes through it commit with the lock.
- */
 export interface LockedSlackBotInstall {
   readonly row: SlackBotInstallRow | null;
   saveRefreshed(tokens: SlackBotTokenPairRecord): Promise<void>;
@@ -63,13 +37,8 @@ export interface LockedSlackBotInstall {
   ): Promise<void>;
 }
 
-/** Where installs are kept, as ciphertext; Postgres outside tests. */
 export interface SlackBotInstallStore {
   read(teamId: string, appId: string): Promise<SlackBotInstallRow | null>;
-  /**
-   * Creates the row, or replaces its tokens and re-enables it. A `null`
-   * `teamName` keeps the stored name.
-   */
   upsert(record: {
     readonly teamId: string;
     readonly appId: string;
@@ -82,17 +51,12 @@ export interface SlackBotInstallStore {
     readonly scopes: readonly string[];
     readonly installedAt: Date;
   }): Promise<void>;
-  /** Clears the tokens of an enabled row; keeps the first reason on a repeat. */
   disable(
     teamId: string,
     appId: string,
     reason: SlackBotInstallDisabledReason,
     disabledAt: Date,
   ): Promise<void>;
-  /**
-   * Runs `fn` holding the install's refresh lock, which excludes every other
-   * holder in every process, and the install upsert, until `fn` settles.
-   */
   withRefreshLock<T>(
     teamId: string,
     appId: string,
@@ -103,11 +67,9 @@ export interface SlackBotInstallStore {
 export interface SlackBotInstallInput {
   readonly teamId: string;
   readonly appId: string;
-  /** The workspace's name, cleaned; `null` when Slack sent none. */
   readonly teamName: string | null;
   readonly botUserId: string;
   readonly botToken: string;
-  /** Both set for a rotating token, both `null` for one that does not rotate. */
   readonly refreshToken: string | null;
   readonly expiresInSeconds: number | null;
   readonly scopes: readonly string[];
@@ -115,10 +77,6 @@ export interface SlackBotInstallInput {
 
 type TokenKind = 'bot' | 'refresh';
 
-/**
- * Slack team, app and user ids. 32 is the column width; the pattern also
- * keeps `AAD_FIELD_SEPARATOR` out of the AAD fields.
- */
 export const SLACK_ID_PATTERN = /^[A-Z0-9]{1,32}$/;
 
 export function isSlackId(value: string): boolean {
@@ -129,7 +87,6 @@ function aadOf(teamId: string, appId: string, kind: TokenKind): string {
   return ['slack-bot-install', teamId, appId, kind].join(AAD_FIELD_SEPARATOR);
 }
 
-/** Encrypts a token pair for the workspace under the active key. */
 export function encryptSlackBotTokenPair(
   teamId: string,
   appId: string,
@@ -155,7 +112,6 @@ export function encryptSlackBotTokenPair(
   };
 }
 
-/** Encrypts a bot token that does not rotate. */
 function encryptStaticBotToken(
   teamId: string,
   appId: string,
@@ -178,10 +134,6 @@ function encryptStaticBotToken(
   };
 }
 
-/**
- * Decrypts one of the row's tokens, in memory only. Throws on a missing key or
- * an envelope that does not belong to this workspace and kind.
- */
 export function decryptSlackBotToken(
   teamId: string,
   appId: string,
@@ -192,7 +144,6 @@ export function decryptSlackBotToken(
   return decryptSecret(envelope, keyVersion, aadOf(teamId, appId, kind));
 }
 
-/** Saves the workspace's bot install. Throws `invalid_slack_install` on bad input. */
 export async function saveSlackBotInstall(
   store: SlackBotInstallStore,
   install: SlackBotInstallInput,
@@ -239,10 +190,6 @@ export async function saveSlackBotInstall(
   });
 }
 
-/**
- * Saves the workspace's name on an install that has none yet. A name already
- * saved (by the install or an earlier fill) is kept.
- */
 export async function saveSlackInstallTeamNameIfMissing(
   teamId: string,
   appId: string,
@@ -255,10 +202,6 @@ export async function saveSlackInstallTeamNameIfMissing(
   });
 }
 
-/**
- * Disables the workspace's install. Idempotent; a no-op when none exists. The
- * events endpoint calls this on `app_uninstalled` and `tokens_revoked`.
- */
 export async function disableSlackBotInstall(
   store: SlackBotInstallStore,
   target: {
@@ -301,11 +244,6 @@ function disabledData(
   };
 }
 
-/**
- * Holds the row lock across the Slack refresh call, whose own timeout
- * (10 seconds) sits well inside `timeout`, so a slow Slack response does not
- * roll back a rotation Slack has already made.
- */
 const REFRESH_TRANSACTION = { maxWait: 5_000, timeout: 30_000 } as const;
 
 export const PRISMA_SLACK_BOT_INSTALL_STORE: SlackBotInstallStore = {
@@ -352,8 +290,6 @@ export const PRISMA_SLACK_BOT_INSTALL_STORE: SlackBotInstallStore = {
   withRefreshLock: async (teamId, appId, fn) => {
     const { prisma } = await import('@/lib/prisma');
     return prisma.$transaction(async (tx) => {
-      // The row lock waits out any other refresh or install upsert; the read
-      // after it sees what that holder committed.
       await tx.$executeRaw`SELECT 1 FROM "slack_bot_installs" WHERE "team_id" = ${teamId} AND "app_id" = ${appId} FOR UPDATE`;
       const row = await tx.slackBotInstall.findUnique({
         where: { teamId_appId: { teamId, appId } },

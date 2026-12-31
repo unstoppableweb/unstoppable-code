@@ -52,7 +52,6 @@ export const DELETE = accountRoute(
       const detail = await deleteSubTeam(authResult.user, orgId, teamId);
       return Response.json(detail);
     } catch (error) {
-      // Same reason as the org delete: this path clears `Restrict` FKs too.
       return teamErrorResponse(error, { organizationId: orgId });
     }
   },

@@ -16,15 +16,11 @@ export interface FindBarProps {
   totalCount: number;
   onNext: () => void;
   onPrevious: () => void;
-  /** When provided, renders a close button (X) and Escape dismisses. */
   onClose?: () => void;
   autoFocus?: boolean;
   className?: string;
-  /** Allows the parent to imperatively focus the input (e.g. on repeated Cmd+F). */
   inputRef?: RefObject<HTMLInputElement | null>;
-  /** Accessible input name; defaults to the common search label. */
   label?: string;
-  /** Input placeholder; defaults to `Search…`. */
   placeholder?: string;
 }
 
@@ -58,7 +54,6 @@ export function FindBar({
     [onNext, onPrevious, onClose],
   );
 
-  // Focus input on mount when autoFocus is true (handles lazy-rendered tray)
   useEffect(() => {
     if (autoFocus && inputRef?.current) {
       inputRef.current.focus();
@@ -72,18 +67,12 @@ export function FindBar({
 
   return (
     <div
-      // Coarse pointers part the icon buttons by 16px, so their 44px touch
-      // areas do not overlap.
       className={`flex items-center gap-1.5 pointer-coarse:gap-4 ${className}`}
       data-testid="content-search-bar"
     >
-      {/* One live region, mounted from the start: a region added with its
-          first text is often not announced. */}
       <span aria-live="polite" className="sr-only">
         {hasQuery ? counterText : ''}
       </span>
-      {/* A find bar: the text field keeps its textbox role, and Escape
-          belongs to the host (it closes the bar), not to clearing. */}
       <SearchField
         ref={inputRef}
         inputType="text"

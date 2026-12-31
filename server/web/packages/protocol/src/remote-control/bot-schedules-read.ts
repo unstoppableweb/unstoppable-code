@@ -3,17 +3,6 @@ import { z } from 'zod';
 import type { BotScheduleRow } from '../bots/bot-schedules';
 import { BotIdSchema } from '../canopy-core/core/bots/record';
 
-/**
- * A custom Bot's schedules as web Remote Control's read-only Bot settings
- * show them (CAN-10512): `bots:schedules:read`, served to a browser the
- * computer announced `features.botSchedules` to.
- *
- * The rows are the shared `BotScheduleRow`s, copied key by key: a prompt, a
- * run's message, workflow inputs and where a schedule runs stay on the
- * computer. `timeZone` is the computer's IANA zone, which every time is in.
- * `off` while Bots are off there; `unreadable` for anything else, with no
- * error text.
- */
 export const RemoteBotSchedulesReadRequestSchema = z.strictObject({
   botId: BotIdSchema,
 });
@@ -23,11 +12,6 @@ export type RemoteBotSchedulesReadRequest = z.output<
 
 const IsoTimeSchema = z.iso.datetime({ offset: true });
 
-/**
- * Only what the tab shows, at every level: unknown keys (a newer computer's
- * field) are dropped; an unknown kind or status fails the read, which the
- * web shows as one it can't read.
- */
 export const RemoteBotScheduleRowSchema = z.object({
   id: z.string().min(1),
   name: z.string(),
@@ -75,11 +59,10 @@ export const RemoteBotSchedulesReadReplySchema = z
     if (reply.status !== 'ok') return reply;
     return {
       ...reply,
-      rows: reply.rows.map(
-        (row): BotScheduleRow =>
-          row.status.kind === 'on' && row.status.waitingForCredits === true
-            ? { ...row, status: { kind: 'waiting-for-credits' } }
-            : row,
+      rows: reply.rows.map((row): BotScheduleRow =>
+        row.status.kind === 'on' && row.status.waitingForCredits === true
+          ? { ...row, status: { kind: 'waiting-for-credits' } }
+          : row,
       ),
     };
   });
@@ -90,10 +73,6 @@ export type RemoteBotSchedulesReadReply = z.output<
   typeof RemoteBotSchedulesReadReplySchema
 >;
 
-/**
- * A row as the browser may see it, key by key, so a field a later row gains
- * stays on the computer until it is added here.
- */
 export function remoteBotScheduleRow(
   row: BotScheduleRow,
 ): RemoteBotScheduleRow {

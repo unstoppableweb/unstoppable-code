@@ -1,6 +1,5 @@
 const ZERO = BigInt(0);
 
-/** Compares two Slack `ts` values numerically. */
 export function compareSlackTs(a: string, b: string): number {
   const [aSec = '0', aFrac = ''] = a.split('.');
   const [bSec = '0', bFrac = ''] = b.split('.');

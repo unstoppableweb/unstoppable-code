@@ -1,7 +1,3 @@
-/**
- * The agent read contracts and pure projections the hosted MCP remote tools
- * use, independent of where a computer's state is read from.
- */
 export type * from './types';
 export {
   projectRemoteControlAgentProject,

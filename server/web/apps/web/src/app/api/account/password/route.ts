@@ -59,7 +59,6 @@ export const POST = accountRoute(
     });
 
     if (result.status === 'invalid') {
-      // A structured `code` lets shared settings copy name the breach case.
       if (result.error === PASSWORD_COMPROMISED_CODE) {
         return Response.json(
           {

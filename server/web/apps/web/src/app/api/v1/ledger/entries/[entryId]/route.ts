@@ -27,8 +27,6 @@ export const GET = v1Route(
         await getLedgerMirrorEntry(user, entryId, {
           operations,
           ...ledgerHistoryPage(request),
-          // `X-Canopy-Ledger-Version`: a version-1 reader never sees a global
-          // entry.
           readVersion: ledgerReadVersion(request),
         }),
       );

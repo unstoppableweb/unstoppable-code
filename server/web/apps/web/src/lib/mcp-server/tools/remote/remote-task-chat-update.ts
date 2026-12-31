@@ -1,23 +1,3 @@
-/**
- * `task_chat_update` on a computer connected for agents (CAN-7445). Each
- * requested setting is one direct `chat:command` step, run in a fixed order
- * with a keyed receipt:
- *
- * - model: `chat.set_model`, with the provider read from the computer's model
- *   catalog before any step (the desktop also refuses a known mismatch);
- * - auto: `chat.patch_tab_settings {modelSelectionMode: 'auto'}`;
- * - thinking level, speed and plan mode: one `chat.patch_tab_settings` key
- *   each, worktree chats only (a Work Entry chat fails them with S4, S5, S7
- *   and S8, as on Portal);
- * - plugins: resolved against the live `plugin-catalog:list` before the first
- *   step, so an older computer (`host_unsupported`) or an unknown selection
- *   ends the call with nothing written; then
- *   `chat.patch_tab_settings {pluginSelections}`.
- *
- * A Work Entry chat is addressed like any chat on the computer, by its cowork
- * project and Work Entry, as a direct send is. A hosted patch carries no
- * compare-and-set, so it replaces a selection the person changed meanwhile.
- */
 import type {
   RemoteControlChatAgentProviderType,
   RemoteControlChatTabPluginSelections,
@@ -64,6 +44,7 @@ import {
   nonEmptyString,
   readConnectedChatWriteCommandPlan,
   readConnectedChatWriteStepProgress,
+  connectedChatShownPlugins,
   readConnectedChatWritePluginSelections,
   reconcileConnectedChatWrite,
   refreshConnectedChatWriteTarget,
@@ -333,8 +314,6 @@ async function pluginSelections(
   if (address === null) return { ok: false, error: remoteNotFound().error };
   let providerType = requestedProviderType;
   if (providerType === undefined) {
-    // Provider selection is not an update field; without a new model, retain
-    // the saved provider as the plugin-eligibility context.
     const providerResult = connectedProviderType(
       target.loaded.chat.settings.providerType,
     );
@@ -352,14 +331,10 @@ async function pluginSelections(
 
 type StepValues = {
   selections: RemoteControlChatTabPluginSelections | undefined;
+  shown: RemoteControlChatTabPluginSelections | undefined;
   providerType: RemoteControlChatAgentProviderType | undefined;
 };
 
-/**
- * One envelope per applicable setting. A retry rebuilds each saved step from
- * its saved address, selections and provider, so the receipt's envelope check
- * sees the same command even if the chat or the catalog moved on.
- */
 function buildEnvelopes(
   input: HostTaskChatUpdateInput,
   target: ConnectedChatWriteTarget,
@@ -492,9 +467,25 @@ function buildEnvelopes(
         const selections = readConnectedChatWritePluginSelections(
           derived.selections,
         );
-        return selections === null ? null : { selections };
+        if (selections === null) return null;
+        const shown = readConnectedChatWritePluginSelections(
+          derived.basedOnSelections,
+        );
+        return {
+          selections,
+          ...(shown === null
+            ? {}
+            : { basedOnChatPlugins: { pluginSelections: shown } }),
+        };
       },
-      values.selections === undefined ? {} : { selections: values.selections },
+      values.selections === undefined
+        ? {}
+        : {
+            selections: values.selections,
+            ...(values.shown === undefined
+              ? {}
+              : { basedOnSelections: values.shown }),
+          },
     );
   }
   return incomplete ? null : envelopes;
@@ -658,9 +649,6 @@ async function run(
     }
     let preflightTarget: ConnectedChatWriteTarget | null = null;
     let requestedProviderType: RemoteControlChatAgentProviderType | undefined;
-    // The model's provider comes from the computer's catalog before the
-    // claim, so a model it cannot place refuses with nothing written. A retry
-    // reuses the provider saved with the step.
     if (existing.kind === 'missing' && input.settings.model !== undefined) {
       const preflight = await resolveConnectedChatWriteTarget(
         context,
@@ -858,7 +846,11 @@ async function run(
       input,
       target,
       kind,
-      { selections: resolvedSelections, providerType: requestedProviderType },
+      {
+        selections: resolvedSelections,
+        shown: connectedChatShownPlugins(target.loaded),
+        providerType: requestedProviderType,
+      },
       messages,
       savedPlan,
     );
@@ -1010,8 +1002,6 @@ async function run(
           (result.response.ok === false || result.response.success === false))
       ) {
         fields[field] = 'failed';
-        // An older computer refuses a command it doesn't know with
-        // `remote_channel_unavailable`: delivered, with no reply.
         if (
           result.kind === 'failed' &&
           result.delivered &&
@@ -1023,8 +1013,6 @@ async function run(
         stepApplied = true;
       }
     }
-    // Nothing was written, so say the computer needs an update. The receipt
-    // keeps the refused steps, so a same-key retry answers the same.
     if (hostOutdated && !stepApplied) {
       return await releasePending(
         context,
@@ -1070,10 +1058,7 @@ async function run(
           });
           resultText = [SUCCESS_TEXT, ...fieldMessages].join(' ');
         }
-      } catch {
-        // The setter outcomes are already durable. Return the honest cached
-        // summary instead of turning an applied update into an unknown result.
-      }
+      } catch {}
     }
     const output = outputFor(
       input,

@@ -1,14 +1,3 @@
-// ---------------------------------------------------------------------------
-// Web core catalog selection writes (CAN-4161).
-//
-// `core.catalog.selection.update` replaces a workspace's default selection
-// through `updateWorkspaceSettings`, under the defaults revision
-// `core.catalog.selection.get` returns, once per idempotency key. A chat's
-// selection changes through `core.chat.update` (CAN-4156), so a chat scope is
-// refused here. No materialization is scheduled: each chat rebuilds its bundle
-// from the new defaults before its next turn.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   CORE_CATALOG_INSTRUCTION_DEFINITIONS,
@@ -41,7 +30,6 @@ type Refs = Pick<
   'collectionIds' | 'skillRefs' | 'pluginRefs' | 'mcpServerRefs'
 >;
 
-/** Loaded on first call, as the catalog reads load theirs. */
 async function cloud() {
   const [entries, capabilityCatalog, cloudService, errors, input, store] =
     await Promise.all([
@@ -69,11 +57,6 @@ const selectionNotFound = () =>
     code: 'core.catalog.selection.notFound',
   });
 
-/**
- * The refs `ids` name, in their order, or the first id that names none. An id
- * resolves against the refs it was built from (the catalog, and what is
- * already selected), never by splitting it: a ref's parts may hold a `/`.
- */
 async function selectedRefs(
   ids: readonly string[],
   catalog: RemoteControlPluginCatalog,
@@ -162,8 +145,6 @@ async function updateWorkspaceSelection(
     );
     if (typeof refs === 'string')
       throw refuse('invalid_argument', `No catalog entry is named ${refs}.`);
-    // The same validation the settings route applies; what a ref keeps
-    // beyond its ids (auth preferences, pending capabilities) stays.
     const patch = parseWorkspaceSettingsPatch({
       defaultPluginSelections: {
         ...current.defaultPluginSelections,
@@ -211,7 +192,6 @@ const selectionUpdate = defineWebCoreOperation(
     if (Object.keys(rest).length > 0 || workspaceId === undefined)
       throw refuse('invalid_argument', 'Scope a selection by a workspace.');
     const { withIdempotency } = await cloud();
-    // shortcut: the selection commits before its replay receipt, so a crash between them turns a same-key retry into the revision guard's conflict (never a second write); write both in one transaction if that refusal is ever seen.
     return withIdempotency(
       session,
       { name: NAME, result: definition.result },

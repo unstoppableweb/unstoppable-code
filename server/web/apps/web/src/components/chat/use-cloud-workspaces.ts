@@ -51,6 +51,7 @@ import {
   CLOUD_RETAINED_PATH,
   CLOUD_WORKSPACES_PATH,
   modelCatalogPath,
+  sharedChatListPath,
   sharedContainerListPath,
 } from '@/lib/first-screen/first-screen-paths';
 import { DEFAULT_ARCHIVE_RETENTION_DAYS } from '@canopy/protocol/archive-retention';
@@ -58,29 +59,6 @@ import {
   OLDER_FORMAT_CHAT_NOTICE_COPY,
   ownKeyLimitMessage,
 } from '@canopy/ui-shared/components';
-
-// ---------------------------------------------------------------------------
-// Cloud (agentic-core) half of the unified `/chat` tab.
-//
-// CODE MOTION from the POC `cowork-page.tsx`: the bootstrap fetch, the shell
-// projection, the `CloudCanopyClient` lifecycle (including stream-cursor
-// carryover across rebuilds), the completed-command mirroring, the sandbox
-// file-root projection, and the command interception all move here unchanged
-// in behavior. New in this task: real per-workspace targeting (the POC filed
-// every chat under `workspaces[0]`), `portal.workspace.create`, and the
-// 402 → `INSUFFICIENT_CREDITS` composer error.
-//
-// The hook is fully inert when `enabled` is false: no fetch is issued, no
-// client is built, and every returned value is null. `/api/cloud` routes 404 while
-// the deployment has no Agentic Core configured, so the surface must not call it.
-//
-// Lifecycle (REG-2798): the bootstrap is fetched once per generation and
-// projected into `baseShellState`; creates, renames and archives PATCH that
-// projection in place while the client — and every stream open on it — stays
-// alive. Only a genuine
-// refetch (`scope:overview`, `reload()`, bootstrap-error retry) bumps the
-// generation and rebuilds both.
-// ---------------------------------------------------------------------------
 
 import {
   readPersistedRemoteControlTarget,
@@ -167,7 +145,13 @@ import {
   type WebCoreConnection,
 } from '@/lib/web-core-client/web-core-connection';
 import { readWorkspaceListingOverWebCore } from '@/lib/cloud-client/web-core-workspace-listing';
+import type {
+  SharedByMeChat,
+  SharedWithMeChat,
+} from '@canopy/protocol/canopy-core';
 import {
+  parseSharedByMeChats,
+  parseSharedWithMeChats,
   sharedByMeOverWebCore,
   sharedChatsWebCore,
   sharedWithMeOverWebCore,
@@ -345,6 +329,7 @@ import {
   cloudAttachmentReferenceAbsolutePath,
   resolveCloudAttachmentReferences,
 } from '@/lib/cloud-client/attachment-reference';
+import { projectCloudChatSnapshot } from '@/lib/remote-control/cloud-chat-snapshot';
 import { isReadyCloudAttachment } from '@/lib/cloud-client/cloud-attachments';
 import {
   emptyRemoteControlShellState,
@@ -427,8 +412,6 @@ import {
   queueCommandStateOf,
   type ConversationV2QueueCommands,
 } from './conversation-v2-host-commands';
-// Type-only import (erased at build) — the service module itself is
-// server-only and must never enter the client bundle.
 import type {
   CloudChatBootstrap,
   CloudChatCompaction,
@@ -494,7 +477,6 @@ import {
 import type { ChatRouteSharedChat } from '@/lib/chat-route';
 import { useCloudSubagentStoreAccountScope } from '@/lib/cloud-client/agent-tasks/use-cloud-subagent-data';
 
-/** User-facing copy for a drained AI-credit wallet (HTTP 402 from the API). */
 export const INSUFFICIENT_CREDITS_MESSAGE =
   "You're out of credits. Choose a provider to keep chatting with cloud agents.";
 const INSUFFICIENT_CREDITS_CODE = 'INSUFFICIENT_CREDITS';
@@ -504,38 +486,18 @@ export interface CloudCreditRecoveryNotice {
   readonly chatId: string;
   readonly surface: 'chat' | 'new-task';
   readonly origin: 'composer' | 'queue' | 'create';
-  /** Queue payload preserved across a guest's full-page sign-in navigation. */
   readonly guestDraft?: GuestDraftSnapshot;
   readonly canPurchase: boolean;
-  /**
-   * The refusal was the own-key compute cap (CAN-7502), not an empty wallet:
-   * the notice says so and offers only the purchase.
-   */
   readonly ownKeyLimit?: { readonly resetsAt: string | null };
-  /**
-   * The last funding read says the own-key compute allowance can pay for
-   * this work (Personal, available, under its cap), so a key or gateway
-   * row can fund it. Unset until the read answers.
-   */
   readonly ownSourcesCanFund?: boolean;
 }
 
-/**
- * A chat whose queued rows wait for AI credits (CAN-4450). `revision` orders
- * holds so a funding recheck answered after a newer refusal, a release or an
- * account switch cannot lift the newer hold.
- */
 interface QueuedCreditHoldState extends QueuedCreditHold {
   readonly revision: number;
 }
 
-/**
- * The longest a chat New Task just created stays loading while the shell's
- * send of its first message is on its way; the send normally settles first.
- */
 const FIRST_SEND_PENDING_MAX_MS = 20_000;
 
-/** Own-key credit-hold release (CAN-7502). */
 const creditHoldLogger = clientLoggerFor('cloud-credit-hold');
 
 class InsufficientCreditsSendError extends Error {
@@ -554,10 +516,6 @@ function isInsufficientCreditsRefusal(
   );
 }
 
-/**
- * The code both cloud Core hand-off routes return when the org model policy
- * refuses the turn's model (CAN-2314).
- */
 const MODEL_POLICY_BLOCKED_CODE = 'model_policy_blocked';
 const TERMINAL_CHAT_STATE_CHANGED_CODE = 'terminal_chat_state_changed';
 const CLOUD_CHAT_LIVENESS_UNKNOWN_MESSAGE =
@@ -565,30 +523,15 @@ const CLOUD_CHAT_LIVENESS_UNKNOWN_MESSAGE =
 const CLOUD_CHAT_CONTINUE_FAILED_MESSAGE =
   "Couldn't continue this chat. Try again.";
 
-/**
- * User-facing copy for an org-blocked model (HTTP 403). Distinct from the
- * generic transport failure: the member did not do anything wrong and cannot
- * fix it by retrying, so the message has to name the cause.
- */
 export const MODEL_POLICY_BLOCKED_MESSAGE =
   'Your organization has blocked this model. Pick a different model to continue.';
 
 const CLOUD_REORDER_UNSUPPORTED = 'Cloud tasks cannot be reordered yet.';
-/**
- * Shown when Core refuses (or cannot reach) the cancel. Stop stays honest on a
- * paid surface: a failure is reported so the user knows the turn is still
- * running and still spending, rather than being told it stopped.
- */
 const CLOUD_CANCEL_FAILED = 'The cloud agent could not be stopped.';
 const CLOUD_STOP_STALE =
   'The active turn changed before it could be stopped. Try again.';
 export const CLOUD_ARCHIVE_FAILED =
   "Couldn't archive the cloud session. Try again.";
-/**
- * A New Task whose create answered after its project was archived (CAN-2849).
- * Reported rather than answered with a task id the projection will never
- * carry, which would leave the shell waiting out its create timeout.
- */
 export const CLOUD_TASK_PROJECT_ARCHIVED =
   "Couldn't start the task. Its project was archived.";
 export const CLOUD_CHAT_LEASE_CONFLICT_MESSAGE =
@@ -597,18 +540,8 @@ const CLOUD_CHAT_LEASE_TTL_MS = 15_000;
 const CLOUD_CHAT_LEASE_REFRESH_MS = 5_000;
 const CLOUD_CHAT_LEASE_OWNER_KEY = 'canopy.cloud-chat-lease-owner.v1';
 const CLOUD_FORCE_TERMINAL_TIMEOUT_MS = 15_000;
-// Outlast the server's 20s provisioning budget (`PROVISIONING_BUDGET_MS`,
-// lib/cloud/cloud-worktrees.ts) plus transit, so its 202 is received, and
-// keep request + confirmation read (29s) inside the shell's 30s create wait
-// (`NEW_TASK_CREATE_TIMEOUT_MS`, remote-control/remote-control-shell.tsx).
 const WORKTREE_CREATE_REQUEST_TIMEOUT_MS = 25_000;
 const WORKTREE_CREATE_CONFIRM_TIMEOUT_MS = 4_000;
-/**
- * How long a send waits for its chat's conversation to finish connecting.
- * A connection that fails, is revoked or closes rejects the send at once, so
- * this only bounds a connection that is still loading. A slow but healthy
- * server can take more than 15 s, and dropping the send then loses it.
- */
 const CONVERSATION_CONNECT_WAIT_MS = 60_000;
 const CLOUD_FORCE_TERMINAL_TIMEOUT_MESSAGE =
   'The cloud agent did not stop in time. Try again.';
@@ -621,52 +554,21 @@ const CLOUD_MODEL_RECONCILE_FAILED =
   'The chat model could not be reconciled. Reload and try again.';
 const CROSS_HARNESS_MODEL_ERROR =
   'This chat cannot switch to a model on another harness.';
-/**
- * Hiding is the one half of `worktree.update` cloud cannot serve. It is
- * reversible per-row UI state that the desktop persists in its own worktree
- * store; `CloudChat` has no counterpart column, and inventing one means a
- * schema change plus the datastream-publication review that comes with it.
- * Reported rather than silently accepted so the row does not appear to hide.
- */
 const CLOUD_HIDE_UNSUPPORTED = 'Cloud tasks cannot be hidden yet.';
 
-/**
- * A Cowork task's row is its task chat, so it has no base branch to track.
- * Reported rather than dropped, so the edit does not appear to land.
- */
 const CLOUD_BASE_BRANCH_UNSUPPORTED = "Cloud tasks don't track a base branch.";
 
-/**
- * Background read cadence shared by the title and worktree collectors: eight
- * reads over about 90 seconds.
- */
 const BACKGROUND_READ_DELAYS_MS: readonly number[] = [
   0, 1_000, 2_000, 4_000, 8_000, 15_000, 30_000, 30_000,
 ];
 
-/**
- * Advance a pending create for three minutes (REG-3022, R42). Then follow
- * the server sweep with reads only: checkout and setup can outlast retries,
- * and another retry could restart a failed create.
- */
 const WORKTREE_CREATION_RETRY_BASE_MS = 2_000;
 const WORKTREE_CREATION_RETRY_MAX_MS = 15_000;
 const WORKTREE_CREATION_RETRY_LIMIT_MS = 180_000;
 const WORKTREE_CREATION_STATUS_TIMEOUT_MS = 10_000;
 const WORKTREE_CREATION_FOLLOW_LIMIT_MS = 41 * 60_000;
-/**
- * How many conversation bindings a chat started for a message in an empty
- * worktree waits through before its send goes ahead (REG-3022). A binding
- * remounted while it is still discovering (React's development replay of
- * effects, or a replaced resource) closes the first one it was waiting on.
- */
 const STARTED_CHAT_BINDING_ATTEMPTS = 3;
-/** Why a wait for a conversation binding ends when its binding unmounts. */
 const CONVERSATION_BINDING_CLOSED_MESSAGE = 'The conversation was closed.';
-/**
- * A wait for a conversation binding that ended because the binding unmounted
- * (a remount, or the chat left the page), not because the binding failed.
- */
 class ConversationBindingClosedError extends Error {
   constructor() {
     super(CONVERSATION_BINDING_CLOSED_MESSAGE);
@@ -674,82 +576,39 @@ class ConversationBindingClosedError extends Error {
   }
 }
 
-/** A pending repository worktree create that never produced its first chat. */
 const CLOUD_WORKTREE_CREATION_STALLED_MESSAGE =
   'Setup is taking longer than expected. Reload to check this worktree before trying again.';
 
-/** A pending repository worktree create failed in a way with no copy of its own. */
 const CLOUD_WORKTREE_CREATION_FAILED_MESSAGE =
   "Couldn't finish setting up this worktree. Try again.";
 
 const CLOUD_WORKTREE_CREATION_KEY_MISSING_MESSAGE =
   'Check the API key for this model, then try again.';
 
-/** The first chat of a pending worktree create will not come. */
 const CLOUD_WORKTREE_FIRST_CHAT_UNAVAILABLE_MESSAGE =
   "Couldn't start a chat in this worktree. Try again.";
 
-/**
- * Hard cap on how long a send waits for a bootstrap-driven client rebuild.
- * A wedged refetch must delay a turn, never swallow it.
- */
 const REBUILD_GATE_TIMEOUT_MS = 8_000;
 
-/**
- * Unreachable placeholder for the client's live shell-state view: the client is
- * only built once a bootstrap has been projected, in the same commit.
- */
 const EMPTY_CLOUD_SHELL_STATE = emptyRemoteControlShellState('active');
 
-/**
- * The owner whose gateway and model policy scope a model catalog (CAN-3464):
- * the selected owned workspace, or the organization that owns the selected
- * shared one. Neither means the account's own catalog.
- */
 interface CloudModelCatalogScope {
   readonly workspaceId?: string;
   readonly organizationId?: string;
 }
 
-/**
- * One owner's model catalog, tagged with the scope that fetched it.
- *
- * Kept apart from the workspace rows because it is the only part of the shell
- * that depends on the selected target: moving the selection to another owner
- * refetches this alone and leaves the rows, transcripts, and client in place.
- */
 interface CloudModelCatalogData {
-  /** Owner target used to fetch this exact model catalog generation. */
   readonly catalogWorkspaceId?: string;
   readonly catalogOrganizationId?: string;
   readonly models: readonly CloudModelOption[];
   readonly modelHarnesses: Readonly<Record<string, AiGatewayHarness>>;
-  /** The persona's default model, for picker display only (REG-2814). */
   readonly defaultModelId: string | null;
-  /**
-   * Whether the persona's default model is blocked by the org model policy
-   * (CAN-2314), as distinct from simply not being seeded.
-   *
-   * This is the one case where the "display only, never pin" rule above has to
-   * bend: Core runs the persona default for any turn carrying no
-   * `modelDefinitionId`, so leaving the override off would run the very model
-   * the org blocked. The message route refuses that turn, so without pinning an
-   * allowed model the member just gets a 403 on a chat they never picked a
-   * model for.
-   */
   readonly defaultModelBlocked: boolean;
   readonly defaultModelFallbackId?: string;
-  /**
-   * This owner's model-library access, as the catalog read answered it. Held
-   * with the rows it locks, so it is withdrawn with them on an owner change.
-   * Absent when the route predates the field.
-   */
   readonly modelLibrary?: ModelLibraryAccess;
-  /** Why the owner's AI gateway models are missing (CAN-5811). */
   readonly modelGatewayNotice?: CloudModelGatewayNotice;
 }
 
-/** The catalog a bootstrap shell arrived with, without the rows around it. */
 function modelCatalogDataOf(
   shell: CloudModelCatalogData,
 ): CloudModelCatalogData {
@@ -786,73 +645,40 @@ function isCatalogForScope(
   );
 }
 
-/**
- * Stage one of the bootstrap: everything the chat CHROME needs — the workspace
- * rows, their chat summaries, and the model catalog — and nothing that depends
- * on the per-chat transcript fan-out below.
- *
- * Split out so the shell can commit on this alone. The fan-out is one request
- * per chat, so waiting for all of them before showing anything meant a
- * returning user watched the sidebar, tab strip, composer toolbar and rail pop
- * in together, long after the server had already answered what they contain.
- */
 interface BootstrapShellData extends CloudModelCatalogData {
   readonly hasRetainedItems: boolean;
-  /**
-   * The retained lookup did not answer, so `hasRetainedItems` means "unknown"
-   * rather than "nothing retained" (REG-2963). Kept as its own field instead
-   * of widening `hasRetainedItems`: the auto-provision guard and the first-run
-   * takeover read that one, and falling open there would suppress a genuine
-   * first run on a transient failure.
-   */
   readonly retainedEvidenceUnavailable: boolean;
   readonly cloudChatSharingEnabled: boolean;
   readonly ownerSharedChatsById: Readonly<
     Record<string, OwnerSharedChatSummary>
   >;
   readonly workspaces: readonly CloudWorkspaceSummary[];
-  /**
-   * The owner's workspace stream position as of the listing, or null when the
-   * server did not answer one.
-   */
   readonly realtimeCursor: number | null;
-  /** False when the server serves no workspace stream to subscribe to. */
   readonly realtimeStream: boolean;
 }
 
-/** Stage two: everything produced by the per-chat transcript fan-out. */
 interface BootstrapTranscriptData {
   readonly activeTurnIdsByChat?: Readonly<Record<string, string>>;
   readonly messagesByChat: Record<string, readonly CoreMessage[]>;
   readonly v2ChatsByExternalId: Readonly<Record<string, true>>;
-  /** Server-resolved runtime binding per owned chat, keyed by external id. */
   readonly executionHarnessBindingsByChat: Readonly<
     Record<string, AnsweredHarnessBinding>
   >;
-  /** Durable tool events per chat (CAN-2344), keyed by chat EXTERNAL id. */
   readonly toolActivityByChat: Record<string, readonly CloudCoreToolActivity[]>;
   readonly harnessWarningsByChat: Record<
     string,
     readonly CloudChatHarnessWarning[]
   >;
-  /** Durable context compactions per chat (REG-2943), keyed by external id. */
   readonly compactionsByChat: Record<string, readonly CloudChatCompaction[]>;
-  /** Agent task messages per v1 chat (REG-3095), keyed by external id. */
   readonly taskMessagesByChat: Record<string, readonly CoreMessage[]>;
   readonly taskErrorsByChat: Record<string, readonly CloudAgentTaskError[]>;
   readonly terminalSessionsByChat: Readonly<Record<string, TerminalCloudChat>>;
-  /** Chats whose individual bootstrap request failed, keyed by external id. */
   readonly degradedBootstrapByChat: Readonly<Record<string, true>>;
-  /**
-   * Chats a reconnect's reload held without reading (CAN-6278), keyed by
-   * external id: also degraded, read when opened or shown.
-   */
   readonly unreadByChat: Readonly<Record<string, true>>;
 }
 
 interface BootstrapData extends BootstrapShellData, BootstrapTranscriptData {}
 
-/** The stage-two shape a cold load has before any transcript has landed. */
 const EMPTY_BOOTSTRAP_TRANSCRIPTS: BootstrapTranscriptData = {
   messagesByChat: {},
   v2ChatsByExternalId: {},
@@ -867,11 +693,6 @@ const EMPTY_BOOTSTRAP_TRANSCRIPTS: BootstrapTranscriptData = {
   unreadByChat: {},
 };
 
-/**
- * Overlay a growing stage-two snapshot onto the last complete bootstrap.
- * Every settled chat has a `messagesByChat` entry, including degraded ones, so
- * those keys are the authoritative replacement set for every transcript map.
- */
 function mergeBootstrapTranscriptProgress(
   previous: BootstrapData | null,
   progress: BootstrapData,
@@ -970,7 +791,6 @@ interface ConfirmedModelMutation {
   readonly revision: number;
   readonly modelDefinitionId: string | null;
   readonly thinkingLevel: string | null;
-  /** Terminal model to restore after applying a durable override clear. */
   readonly answeredModelDefinitionId?: string;
   readonly answeredHarness?: AiGatewayHarness;
 }
@@ -1003,12 +823,6 @@ type ConfirmedShellEntityMutation =
       readonly chat: CloudChatSummary;
     }
   | {
-      /**
-       * A repository worktree row (REG-3022) a response put on screen, so a
-       * bootstrap that read the listing before it cannot drop or roll it back.
-       * Recorded before its first chat's `chat` mutation, so a replay places
-       * the row before the chat that sits on it.
-       */
       readonly revision: number;
       readonly kind: 'worktree';
       readonly worktree: CloudWorktreeSummaryDto;
@@ -1025,20 +839,8 @@ function isArchiveTombstone(
   );
 }
 
-/**
- * An optimistic archive, replayed over any bootstrap snapshot that read the
- * workspace list before the DELETE committed (CAN-2837). It is recorded when
- * the rows are patched out — BEFORE the DELETE is answered — with
- * `revision: Infinity`, which outranks every in-flight and future bootstrap:
- * while the server has not confirmed the archive, no snapshot can be
- * authoritative about the row. A successful DELETE re-stamps it with the next
- * mutation revision, after which a bootstrap requested later is authoritative
- * again and prunes it (a session restored elsewhere must be able to come back).
- * A failed DELETE drops it before the rollback refetch so the rows return.
- */
 type ArchiveTombstone = ArchiveTarget & { readonly revision: number };
 
-/** A single closed tab, an archived task with its tabs, or a workspace. */
 type ArchiveTarget =
   | { readonly kind: 'closed-chat'; readonly chatId: string }
   | {
@@ -1052,81 +854,36 @@ type ArchiveTarget =
       readonly mode: 'archive' | 'delete';
     };
 
-/**
- * What `retireChats` took from a chat when an archive removed it, kept so a
- * failed DELETE can give it back before the rollback refetch (CAN-2837).
- */
 interface RetiredChat {
   readonly chatId: string;
-  /**
-   * A follow-up drain was armed: parked for the next send callback, or about
-   * to be decided by an in-flight terminal-status request that the retirement
-   * aborted.
-   */
   readonly drainArmed: boolean;
-  /**
-   * The background title upgrade the chat was awaiting: the title it last
-   * applied (the placeholder the server may still replace), and whether its
-   * collector was already reading — a turn had gone terminal — rather than
-   * waiting for the terminal that starts it.
-   */
   readonly titleUpgrade?: {
     readonly expectedTitle: string;
     readonly collecting: boolean;
   };
 }
 
-/**
- * Per-chat retirement bookkeeping for a send whose POST is on the wire when
- * an archive retires its chat (CAN-2837). A POST already sent cannot be
- * recalled, and its continuation would otherwise open the turn and echo the
- * user bubble into a chat that has left the page. The send captures the
- * chat's generation before it waits and compares afterwards: unchanged means
- * no archive touched the chat meanwhile and the fast path stands. `retired`
- * says whether the chat is still out (the DELETE unanswered) or not — back,
- * because the archive was refused, or gone, because it was confirmed.
- */
 interface ChatRetirement {
   readonly generation: number;
   readonly retired: boolean;
 }
 
-/**
- * Where a created chat lands: its project and, for a tab, the task it joins.
- * A create still on the wire knows only what its request named — a new task's
- * id arrives with the answer.
- */
 interface ChatPlacement {
   readonly workspaceLocalId: string;
   readonly worktreeLocalId?: string;
 }
 
-/**
- * A chat create on the wire, from its POST to its adoption (CAN-2849). The
- * object is the create's identity: an archive records the ones that overlap
- * it, and only those are retired into it.
- */
 interface ChatCreate {
   readonly placement: ChatPlacement;
-  /** Stop tracking the create; call once its answer has been adopted. */
   readonly release: () => void;
 }
 
-/** A New Task create that failed with nothing more specific to say. */
 const CLOUD_TASK_CREATE_FAILED_MESSAGE =
   'Unable to create the task. Try again.';
 
-/** The title of a worktree New Task is creating, until the server names it. */
 const UNANSWERED_WORKTREE_LABEL = 'New worktree';
-/** How soon a withdrawal that beat its create's claim is sent again. */
 const FIRST_MESSAGE_WITHDRAW_RETRY_MS = 250;
 
-/**
- * The row of a repository worktree New Task is creating while its create
- * request is in flight (REG-3094): being set up, with the first message the
- * request carries. Its revision is below any server answer's, which
- * therefore always replaces it; a refusal takes it away again.
- */
 function unansweredWorktreeRow(
   workspaceExternalId: string,
   worktreeExternalId: string,
@@ -1156,7 +913,6 @@ function unansweredWorktreeRow(
   };
 }
 
-/** The plain-text first message a New Task create carries (REG-3094). */
 function payloadFirstMessageText(
   payload: Readonly<Record<string, unknown>>,
 ): string | null {
@@ -1168,17 +924,12 @@ function payloadFirstMessageText(
     : null;
 }
 
-/** Whether the server still waits to post a worktree's first message. */
 function isPendingFirstMessage(
   message: CloudWorktreeSummaryDto['firstMessage'],
 ): boolean {
   return message?.status === 'held' || message?.status === 'sending';
 }
 
-/**
- * The answer of a chat cancel that took a held first message back
- * (REG-3094): its text and the worktree after it; null for a normal cancel.
- */
 function readFirstMessageWithdrawal(value: unknown): {
   readonly text: string | null;
   readonly worktree: CloudWorktreeSummaryDto | null;
@@ -1193,67 +944,26 @@ function readFirstMessageWithdrawal(value: unknown): {
   return { text: value.text, worktree: readWorktreeSummary(value.worktree) };
 }
 
-/**
- * A repository worktree create still waiting for its first chat (REG-3022);
- * see `followWorktreeCreation`.
- */
 interface PendingWorktreeCreation {
   retryKey: string;
-  /** The first chat the create claimed; unknown for a row a reload found. */
   readonly chatExternalId: string | undefined;
-  /**
-   * The New Task commands waiting on it, whose failure the shell reads off
-   * `failedCommandErrors`: the one that started it, and any retry of the
-   * same submission that found it still pending.
-   */
   readonly commandIds: Set<string>;
   readonly controller: AbortController;
-  /** The adopted chat's local id, or a rejection when none will come. */
   readonly chat: Promise<string>;
   readonly settle: (
     outcome: { readonly chatId: string } | { readonly error: Error },
   ) => void;
-  /** Tracked for an archive of its project or row until it settles. */
   readonly create: ChatCreate;
 }
 
-/**
- * An archive the page has issued and not yet let go of (CAN-2849).
- *
- * `retireChats` retires the chats the projection held when the archive
- * started, but a create already on the wire for the same task or project
- * answers later — during the DELETE, or after it. Its chat is inside the
- * archive all the same: the server either refused the create (the claim runs
- * under the workspace lock and checks the task and project) or accepted it
- * first and swept it into the archive. So `adoptCreatedChat` retires such a
- * chat into the archive instead of projecting it, and the archive settles it
- * with the rest: a confirmed DELETE resets it, a refused one hands it back.
- * The create is answered only once that is decided (`settleCreatedChat`).
- * Only a create the archive recorded as overlapping it is retired: one started
- * after the confirmation is the server's to refuse, and if the task was
- * restored meanwhile its chat is live.
- *
- * The record stays until the DELETE is confirmed AND every create that
- * overlapped it has settled, outliving the tombstone: a bootstrap requested
- * after the confirmation prunes that, and a create answering later still has
- * to find the archive to retire its chat into.
- */
 interface ActiveArchive {
   readonly target: ArchiveTarget;
-  /** Every chat retired for the archive, including ones adopted late. */
   readonly retired: RetiredChat[];
-  /** The DELETE was answered with success. */
   confirmed: boolean;
-  /** Creates on the wire while the DELETE was that could land inside it. */
   readonly overlappingCreates: Set<ChatCreate>;
-  /** How the DELETE was answered, once it was. */
   readonly outcome: Promise<'confirmed' | 'refused'>;
 }
 
-/**
- * What adopting a created chat did with it: projected it, or retired it into
- * an archive whose DELETE decides what it finally is.
- */
 type ChatAdoption =
   | { readonly kind: 'adopted' }
   | {
@@ -1261,10 +971,6 @@ type ChatAdoption =
       readonly outcome: Promise<'confirmed' | 'refused'>;
     };
 
-/**
- * Whether a chat created at `placement` lands inside the archive. A closed tab
- * covers nothing: a create always makes a chat of its own.
- */
 function archiveCovers(
   target: ArchiveTarget,
   placement: ChatPlacement,
@@ -1298,47 +1004,17 @@ function applyArchiveTombstone(
     : patchShellStateWithArchivedWorkspace(state, target.workspaceLocalId);
 }
 
-/**
- * The digests a response reports for a chat's session, plus the database
- * version they were committed at (REG-2782). Both the capabilities PUT and the
- * messages POST answer this shape, and the version is what orders them against
- * each other: every capability-state write goes through one version-guarded
- * transition server-side, so the higher version is the later state regardless
- * of which response the network delivers first.
- */
 interface CloudCapabilityState {
   readonly capabilityBundles?: {
     readonly activeBundle?: { readonly digest: string };
     readonly pendingBundle?: { readonly digest: string };
   };
   readonly capabilityBundleStateVersion?: number;
-  /**
-   * Selections + warnings of the bundle the digests above actually NAME, which
-   * is not always the one the request produced: both endpoints answer the
-   * committed row, so a concurrent capability write can leave the chat on a
-   * different bundle. Absent means the server could not establish them and the
-   * chat degrades to refs-only — never a licence to substitute whatever
-   * details the client already held for the previous digest.
-   */
   readonly capabilitySelections?: RemoteControlChatTabPluginSelections;
-  /**
-   * The part of `capabilitySelections` inherited from the workspace defaults
-   * (REG-3015). Absent when the workspace has none or the selections name
-   * another request's bundle.
-   */
   readonly inheritedCapabilitySelections?: RemoteControlChatTabPluginSelections;
-  /** The stamp of the defaults `capabilitySelections` used (CAN-9977). */
   readonly capabilityDefaultsRevision?: string;
   readonly warnings?: string[];
-  /**
-   * The named bundle's records of selected capabilities it could not fully
-   * carry (REG-3042), read entry by entry with `readCapabilityUnavailable`.
-   */
   readonly capabilityUnavailable?: unknown;
-  /**
-   * What the save, or the turn's pre-send rebuild, took out of the chat
-   * because it is gone for good (REG-3042). Shown once above the composer.
-   */
   readonly capabilityPruned?: unknown;
 }
 
@@ -1347,32 +1023,20 @@ export interface CloudModelRoutingNotice {
   readonly message: string;
 }
 
-/** The capabilities PUT response (REG-2782). */
 type CloudCapabilitiesResponse = CloudCapabilityState;
 
-/** Command request shape the portal shell dispatches (legacy command bus). */
 export interface CloudCommandRequest {
   readonly type: string;
   readonly target?: Record<string, string | undefined>;
   readonly payload: unknown;
 }
 
-/** A projected repository project, as {@link CloudWorkspaces} lists it. */
 export interface CloudRepositoryWorkspaceRef {
-  /** `cloud:ws:<externalId>`. */
   readonly localId: string;
-  /** The owning organization's external id; null is Personal. */
   readonly ownerOrganizationId: string | null;
-  /** `owner/name` on GitHub. */
   readonly fullName: string;
-  /** GitHub's repository id; null from a server that did not send it. */
   readonly providerRepoId: string | null;
-  /** Its setup is READY: it can take part in Add repository. */
   readonly ready: boolean;
-  /**
-   * A combined (Add repository) project: whether it is Temporary and the
-   * names of its repositories in order; null for any other project.
-   */
   readonly composition: {
     readonly temporary: boolean;
     readonly repositoryNames: readonly string[];
@@ -1380,31 +1044,17 @@ export interface CloudRepositoryWorkspaceRef {
 }
 
 export interface CloudWorkspaces {
-  /**
-   * Listen for questions and approvals in the user's chats starting or
-   * ending (CAN-5656), from the page's cloud stream. Returns the
-   * unsubscribe. A new function whenever the stream's account or auth
-   * generation changes, so a subscriber withdraws what the old one raised.
-   */
   readonly subscribeChatAttention: (
     listener: (signal: CloudAttentionRealtimeSignal) => void,
   ) => () => void;
-  /**
-   * Erase locally stored terminal history: a whole project's, or one row's.
-   * A row is addressed by a Cowork task's chat (`chat`) or by a repository
-   * worktree (`worktree`, REG-3022); either way its history is per row.
-   */
   readonly purgeTerminalHistory: (
     items: readonly {
       kind: 'chat' | 'workspace' | 'worktree';
       externalId: string;
     }[],
   ) => Promise<void>;
-  /** Mounted per-chat protocol bindings. The host renders this once. */
   readonly bindings: ReactNode;
-  /** Server-resolved kill switch for owner-side share affordances. */
   readonly cloudChatSharingEnabled: boolean;
-  /** Recipient metadata keyed by projected cloud chat id. */
   readonly sharedChatsById: Readonly<
     Record<
       string,
@@ -1417,90 +1067,38 @@ export interface CloudWorkspaces {
       }
     >
   >;
-  /** Recipient-only placeholder project ids rendered outside Projects. */
   readonly sharedWorkspaceIds: readonly string[];
-  /**
-   * Projected cloud project ids where no work may start: rows whose execution
-   * kind could not be read. New task, send, terminal and file-write refuse
-   * here with `CLOUD_WORKSPACE_EXECUTION_UNAVAILABLE_MESSAGE`; a draft is
-   * never sent to another project instead. A repository project is not listed
-   * (REG-3022): its chats run in their own worktrees.
-   */
   readonly executionUnavailableWorkspaceIds: readonly string[];
-  /**
-   * Projected repository project ids where New task makes no worktree
-   * (REG-3022): the Cloud Git gate or the deployment's readiness is off,
-   * or the project's setup is not READY. New task refuses there before any
-   * request; tabs and messages in existing worktrees keep working.
-   */
   readonly worktreeCreationUnavailableWorkspaceIds: readonly string[];
-  /**
-   * Projected repository projects with their owner and GitHub full name
-   * (REG-3091), including ones created since the last listing: what "From my
-   * org" checks before offering Add to Cloud again.
-   */
   readonly repositoryWorkspaces: readonly CloudRepositoryWorkspaceRef[];
-  /**
-   * Creates a repository-backed project (REG-3021) and says what came of it.
-   * The request is claimed before it is sent (account-scoped, surviving a
-   * reload or the GitHub round-trip), so submitting the same input again
-   * re-sends the same id; it is never retried automatically. Also reachable
-   * as `portal.workspace.create` with a `repository` key.
-   */
   readonly createRepositoryWorkspace: (
     payload: CloudWorkspaceCreateCommandPayload,
   ) => Promise<CloudWorkspaceCreateOutcome>;
-  /** Explicit abandon: forgets the pending repository create request. */
   readonly abandonRepositoryCreate: () => void;
-  /** Owner-side cloud share containers and whether each still has recipients. */
   readonly ownerSharedChatsById: Readonly<
     Record<string, OwnerSharedChatSummary>
   >;
-  /** Returns whether this browser submitted the given v2 request. */
   readonly isViewerAuthoredRequest: (clientRequestId: string) => boolean;
-  /** Projected chat ids whose discovery response selected conversation v2. */
   readonly v2ChatIds: readonly string[];
-  /** Each shared chat's web core scope, by local chat id (CAN-6924). */
   readonly sharedChatScopes: Readonly<
     Record<
       string,
       { readonly workspaceId: string; readonly worktreeId: string }
     >
   >;
-  /**
-   * Projected chat ids discovered as conversation v1, read-only on the web
-   * (CAN-7747). A chat still being discovered is in neither list.
-   */
   readonly v1ChatIds: readonly string[];
-  /** Shared chats whose latest v2 open/reconnect resolved to revoked access. */
   readonly lostSharedChatIds: readonly string[];
   readonly lostSharedChatContainers: Readonly<Record<string, string | null>>;
-  /**
-   * Repository worktrees whose chats show a notice (REG-3022 C7), by row id:
-   * an archive paused on a choice or still running, a failed setup, a lost
-   * environment, a rebuild running or blocked, a restored worktree still to
-   * be checked. Rebuilt from the listing on a reload.
-   */
   readonly worktreeAttention: Readonly<Record<string, CloudWorktreeAttention>>;
-  /**
-   * A project archive (or delete) the server refused while worktrees in it
-   * are still live: the ones the sidebar shows, and how many more.
-   */
   readonly projectArchiveBlock: CloudProjectArchiveBlock | null;
-  /** What the worktree and project notices can do (REG-3022 C7). */
   readonly worktreeLifecycle: CloudWorktreeLifecycleActions;
   readonly retryHeldFirstMessage: (
     worktreeLocalId: string,
     chatExternalId: string,
   ) => Promise<void>;
-  /**
-   * The newest DTO the page holds for a repository worktree row: what Add
-   * repository reads its `lifecycleRevision` and saved `activeCombine` from.
-   */
   readonly readWorktreeDto: (
     worktreeLocalId: string,
   ) => CloudWorktreeSummaryDto | undefined;
-  /** Puts a newer worktree answer on its row (unless a newer one is known). */
   readonly applyWorktreeDto: (worktree: CloudWorktreeSummaryDto) => void;
   readonly retentionByWorkspace: Readonly<
     Record<string, { retainedChatCount: number; deletionRetentionDays: number }>
@@ -1511,153 +1109,58 @@ export interface CloudWorkspaces {
     chatId?: string,
     clientInfo?: CloudChatDebugClientInfo,
   ) => CloudChatDebugInfo | null;
-  /** Archived/deleted items are returning-user evidence even with no live workspaces. */
   readonly hasRetainedItems: boolean;
-  /**
-   * The retained lookup failed, so `hasRetainedItems === false` means unknown
-   * rather than empty. Surfaces whose only job is to reach the retained list
-   * should fall open on this; surfaces that decide whether the account is new
-   * must not (REG-2963).
-   */
   readonly retainedEvidenceUnavailable: boolean;
-  /** Projected cloud shell state, or `null` while disabled / still loading. */
   readonly shellState: RemoteControlSessionShellState | null;
-  /** The web core connection is offline (CAN-6093). */
   readonly webCoreOffline: boolean;
-  /** Back online, but the projects have not been read again yet (CAN-6093). */
   readonly webCoreReading: boolean;
-  /** A web core listing was confirmed on this page (`hidesCloudSidebarLeg`). */
   readonly webCoreListed: boolean;
-  /**
-   * Whether this page's own first bootstrap has committed stage one. Unlike
-   * `shellState`, which a hydrated first screen already fills, this stays
-   * `false` until the client's listing lands.
-   */
   readonly clientShellLoaded: boolean;
-  /**
-   * The shell state stage one commits from a first screen's reads, with the
-   * owner its model catalog was read for, or `null` when they do not carry it
-   * (CAN-3751). Built as this hook builds its own from them, so a data region
-   * that renders from it renders what the surface renders once the reads
-   * reach it.
-   */
   readonly firstScreenShellState: (
     peek: (path: string) => FirstScreenRead | undefined,
   ) => ServedShellState | null;
-  /**
-   * The owner whose model catalog `shellState` offers, empty or not; `null`
-   * while the selected owner's catalog is still on its way.
-   */
   readonly modelCatalogOwner: CloudModelCatalogOwner | null;
-  /**
-   * The offered catalog owner's model-library access; `undefined` while that
-   * owner's catalog is on its way or when the route predates the field.
-   */
   readonly modelLibrary: ModelLibraryAccess | undefined;
-  /** The offered catalog owner's AI gateway notice (CAN-5811). */
   readonly modelGatewayNotice: CloudModelGatewayNotice | undefined;
-  /**
-   * Refetch the selected owner's catalog and answer its access. Resolves
-   * `undefined` when the owner moved while the read was out, and rejects when
-   * the read failed; either way the held value is left as it was.
-   */
   readonly refreshModelLibrary: () => Promise<ModelLibraryAccess | undefined>;
-  /** Cloud child for the composite client; `null` while disabled / loading. */
   readonly client: CloudCanopyClient | null;
-  /** Bootstrap failure message (the surface cannot render without it). */
   readonly error: string | null;
-  /**
-   * Last non-fatal command failure worth showing next to the composer — today
-   * only the 402 `INSUFFICIENT_CREDITS` case. Additive to the brief's shape:
-   * a drained wallet must not blank the whole tab the way `error` does.
-   */
   readonly sendError: string | null;
   readonly clearSendError: () => void;
   readonly modelRoutingNotice: CloudModelRoutingNotice | null;
   readonly clearModelRoutingNotice: () => void;
-  /** What the last save or turn removed from a chat as gone (REG-3042). */
   readonly capabilityPruneNotice: CloudCapabilityPruneNotice | null;
   readonly clearCapabilityPruneNotice: () => void;
   readonly creditRecovery: CloudCreditRecoveryNotice | null;
   readonly dismissCreditRecovery: () => void;
-  /** Re-read funding for the shown recovery, e.g. after the drip is turned on. */
   readonly recheckCreditRecovery: () => void;
-  /**
-   * Lift a chat's queued credit hold because its work no longer needs
-   * credits: the chat moved onto the person's own key (CAN-7502). Its held
-   * and queued rows move onto `modelId` too, since each carries the model it
-   * was queued with. As with a funded hold, the held row sends on its next
-   * Retry (CAN-4450).
-   */
   readonly releaseCreditHold: (chatId: string, modelId: string) => void;
   readonly retargetCreditRecovery: (commandId: string, chatId: string) => void;
-  /** Re-run the bootstrap (chat list, transcripts, models). */
   readonly reload: () => void;
-  /**
-   * Whether the projection lists a project, after one refetch when it does
-   * not (REG-3091): a project another tab created is landed on only once it
-   * is here.
-   */
   readonly ensureWorkspaceListed: (
     workspaceLocalId: string,
   ) => Promise<boolean>;
-  /**
-   * Re-read a repository worktree's Changed files lists without waking its
-   * sandbox (REG-3024), through `chatLocalId` when it is one of the
-   * worktree's chats. REG-3025 calls it after a push.
-   */
   readonly refreshWorktreeChanges: (
     worktreeLocalId: string,
     chatLocalId?: string,
   ) => Promise<void>;
-  /** Terminal Core sessions keyed by projected cloud chat id. */
   readonly terminalChatsById: Readonly<Record<string, TerminalCloudChat>>;
-  /**
-   * Projected chat ids whose transcript has not landed yet, because the shell
-   * now commits on the workspace/model stage of the bootstrap alone. Their
-   * chrome renders in full; their composer renders read-only until the
-   * fan-out settles, so a mid-turn chat cannot accept a send while reading as
-   * idle.
-   *
-   * A first-run visitor has no chats, so this is empty and nothing is gated —
-   * which is the point of publishing early.
-   */
   readonly transcriptPendingChatIds: readonly string[];
-  /** Bumps when a continued chat's copied transcript must replace its cache. */
   readonly transcriptEpochByChat: Readonly<Record<string, number>>;
-  /** Chats whose latest transcript snapshot came from a successful bootstrap. */
   readonly snapshotMessagesAuthoritativeByChat: Readonly<
     Record<string, boolean>
   >;
-  /**
-   * Why a v2 chat's conversation could not be read over the web core: its
-   * connection is offline, or one message is too large (CAN-6924).
-   */
   readonly conversationLoadErrorByChat: Readonly<Record<string, string>>;
-  /** Reads a chat's failed conversation again now: its notice's Try again (CAN-6924). */
   readonly retryConversation: (chatId: string) => void;
-  /** Why a v2 chat's last older page failed to read, apart from its snapshot (CAN-6924). */
   readonly olderPageErrorByChat: Readonly<
     Record<string, { readonly message: string; readonly retryable: boolean }>
   >;
-  /** Reads the same older page again: its notice's Try again (CAN-6924). */
   readonly retryOlderPage: (chatId: string) => void;
-  /** Clears a chat's older page failure: its notice was dismissed (CAN-6924). */
   readonly dismissOlderPageError: (chatId: string) => void;
-  /**
-   * Chats whose ended session is being replaced. Retained on the public surface
-   * with no external reader on purpose: the hook feeds it to its own
-   * `projectCloudWorktreeStreaming` call, and exposing it keeps the
-   * continuation lifecycle (raised on entry, cleared in the `finally`)
-   * assertable without reaching into hook internals. The `chat-page.tsx`
-   * banner that used to read it is gone; the label now rides
-   * `streamingStatus`.
-   */
   readonly continuingChatIds: readonly string[];
   readonly continueTerminalChat: (chatId: string) => Promise<void>;
   readonly forkPendingChatIds: readonly string[];
   readonly forkTerminalChat: (chatId: string) => Promise<CloudForkTarget>;
-  /** Handle a cloud-bound shell command. */
   readonly sendCommand: (
     request: CloudCommandRequest,
   ) => Promise<SubmitBrowserRemoteControlCommandResponse>;
@@ -1726,10 +1229,6 @@ function cloudAttachmentSourceSessionId(source: string): string | null {
 
 const CLOUD_FORK_FAILED_MESSAGE = "Couldn't fork this chat. Try again.";
 
-/**
- * Whether a chat's last turn offers Fork: an owned chat the shell lists, and
- * not an older-format (v1) one, which can't be forked (CAN-6924).
- */
 export function offersCloudFork(
   cloud: {
     readonly sharedChatsById: Readonly<Record<string, unknown>>;
@@ -1757,40 +1256,23 @@ export function cloudForkFailureMessage(failure: unknown): string {
     : CLOUD_FORK_FAILED_MESSAGE;
 }
 
-/**
- * `url` is backend-relative (the path AFTER `/api`) so a split deployment can
- * point every cloud call at a separate backend origin — see
- * `lib/backend-api/base.ts`. `fetchBackendUrl` supplies `credentials: 'include'`.
- */
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetchBackendUrl(url, {
     cache: 'no-store',
     ...init,
   });
   if (!response.ok) {
-    // Canopy's own coded messages are actionable ("The selected workspace is
-    // no longer available.") and pass through. Anything else used to read
-    // "<url> failed with 403", which the New Task composer then rendered
-    // verbatim: a URL, an HTTP status and an internal noun in front of a
-    // first-time visitor, the FIRST thing a guest sees when a send is blocked
-    // before it ever reaches Canopy. It now reads as generic copy; the status
-    // and code stay on the error for diagnostics.
     throw await cloudRequestErrorFromResponse(response);
   }
   const data: T = await response.json();
   return data;
 }
 
-/** A JSON answer with the `Retry-After` it carried, as a `202` says it. */
 interface JsonAnswer<T> {
   readonly body: T;
   readonly retryAfterSeconds: number | null;
 }
 
-/**
- * `fetchJson`, keeping the success's `Retry-After`: a pending repository
- * worktree create (`202`) says when to ask for it again (REG-3022).
- */
 async function fetchJsonAnswer<T>(
   url: string,
   init?: RequestInit,
@@ -1804,51 +1286,10 @@ async function fetchJsonAnswer<T>(
   return { body, retryAfterSeconds: readRetryAfterSeconds(response.headers) };
 }
 
-/**
- * How many times a create may be attempted in total (the first try plus its
- * retries) while the caller's Core tenancy is still being provisioned.
- *
- * Budgeted per CALLER, because the two have different tolerances for waiting.
- * The BACKGROUND first-workspace provision runs behind a composer that says
- * "Setting up your project" and stays usable throughout, so it can afford the
- * full budget — with `Retry-After` clamped at 30s that is up to ~60s of
- * backoff. A FOREGROUND create from the add-workspace dialog has no such story:
- * the dialog only ever sees the settled result, so a long hold is a frozen
- * modal with no progress and no cancel. It gets one retry, which still absorbs
- * the ordinary "another request is provisioning this tenancy" bounce while
- * failing fast enough to be retried by hand.
- */
 const PROVISIONING_ATTEMPTS = 3;
-/**
- * The background budget for a wait on a WORKSPACE sandbox bind, which is a
- * different length of wait from a tenancy provision.
- *
- * Sized against the server's own ceiling rather than guessed: the eager mint at
- * workspace creation runs `IMMEDIATE` under `CORE_SANDBOX_PROVISION_TIMEOUT_MS`
- * (15s, `core-facade.ts`), and the guest handoff races it by construction — two
- * workspace creates run, the loser adopts the existing row and returns 201
- * straight away while the WINNER is still minting, so the chat create that
- * follows meets a claim that is legitimately held and is answered 503 +
- * `Retry-After: 2`.
- *
- * Three attempts spanned about four seconds and gave up while that mint was
- * still running perfectly normally, turning a healthy race into a terminal
- * error. Ten spans ~18s at the server's fixed two-second `Retry-After`, which
- * clears the 15s ceiling with margin.
- *
- * It does NOT try to outlast `WORKSPACE_SANDBOX_CLAIM_STALE_MS` (60s): a claim
- * whose holder died is a different failure, the stale window is its own
- * recovery, and holding a composer for a minute to cover it would be worse than
- * the error.
- */
 const WORKSPACE_PROVISIONING_ATTEMPTS = 10;
-/**
- * The foreground budget. One retry, which still absorbs the ordinary bounce
- * while failing fast enough that the dialog can be retried by hand.
- */
 const FOREGROUND_PROVISIONING_ATTEMPTS = 2;
 
-/** Which caller is waiting, and therefore how long it can afford to. */
 type ProvisioningCaller =
   | 'background'
   | 'foreground'
@@ -1861,24 +1302,8 @@ const PROVISIONING_ATTEMPTS_BY_CALLER: Readonly<
   foreground: FOREGROUND_PROVISIONING_ATTEMPTS,
   'background-workspace-sandbox': WORKSPACE_PROVISIONING_ATTEMPTS,
 };
-/** Backoff used when the 503 arrived without a usable `Retry-After`. */
 const PROVISIONING_FALLBACK_DELAY_MS = 2000;
 
-/**
- * The two 503s that mean "come back in a moment", not "this failed".
- *
- * `CLOUD_ACCOUNT_PROVISIONING` is the tenancy still being provisioned;
- * `CLOUD_WORKSPACE_PROVISIONING` is that workspace's sandbox still being bound.
- * `cloud-service.ts` declares the second the deliberate "workspace-level twin"
- * of the first and gives it the same `retryAfterSeconds`, so retrying one and
- * not the other was an omission rather than a decision: a task create racing
- * its own workspace's sandbox bind threw on the first attempt and became a
- * terminal error under a composer that had been saying "Starting your chat" a
- * second earlier.
- *
- * Still a closed list. Every other status — including every other 503 — throws
- * on the first attempt, so this cannot paper over a real outage.
- */
 const RETRYABLE_PROVISIONING_CODES: readonly string[] = [
   'CLOUD_ACCOUNT_PROVISIONING',
   'CLOUD_WORKSPACE_PROVISIONING',
@@ -1892,30 +1317,8 @@ function isProvisioningError(error: unknown): error is CloudRequestError {
   );
 }
 
-/**
- * `fetchJson` plus a bounded retry for `CLOUD_ACCOUNT_PROVISIONING`.
- *
- * The first-ever create for a new user is the one that provisions that user's
- * Core tenancy, and a second POST racing it is answered 503 + `Retry-After: 2`
- * rather than being served. That is a "come back in a moment", not a failure,
- * but plain `fetchJson` surfaces it as a thrown `CloudRequestError` like any
- * other — so a caller without this would show a new user a hard error on the
- * one request that matters most.
- *
- * Only that code is retried: every other status (including other 503s) throws
- * on the first attempt, so this cannot silently paper over a real outage.
- *
- * `init.signal` aborts the WAIT as well as the request. The backoff can hold
- * for the better part of a minute, which easily outlives a user who navigates
- * away mid-provision, and a bare `setTimeout` would keep the loop alive to
- * issue another POST for a screen that is gone.
- */
 async function fetchJsonWhileProvisioning<T>(
   url: string,
-  // Required, and named rather than numeric: the two budgets exist precisely
-  // because the wrong one is a frozen modal, so the choice must not be
-  // available by omission. A defaulted count would hand a future foreground
-  // caller the background budget for free.
   caller: ProvisioningCaller,
   init?: RequestInit,
 ): Promise<T> {
@@ -1926,10 +1329,6 @@ async function fetchJsonWhileProvisioning<T>(
   );
 }
 
-/**
- * The retry loop of `fetchJsonWhileProvisioning`, for any request: `attempt`
- * runs again, on the caller's budget, while it is refused as provisioning.
- */
 async function retryWhileProvisioning<R>(
   attempt: () => Promise<R>,
   caller: ProvisioningCaller,
@@ -1942,8 +1341,6 @@ async function retryWhileProvisioning<R>(
     } catch (error) {
       if (remaining <= 0 || !isProvisioningError(error)) throw error;
       if (signal?.aborted === true) throw error;
-      // A `Retry-After: 0` means "retry now" and is honored as such; the
-      // fallback covers an absent or unparseable header, not a zero one.
       const retryAfterSeconds = error.retryAfterSeconds;
       const delayMs =
         retryAfterSeconds === null
@@ -1960,8 +1357,6 @@ async function retryWhileProvisioning<R>(
         }
         signal?.addEventListener('abort', onAbort, { once: true });
       });
-      // Rethrow the 503 rather than inventing an abort error: the caller is
-      // unmounted by definition, so this only has to stop the loop.
       if (aborted) throw error;
     }
   }
@@ -1985,12 +1380,10 @@ interface CloudModelCatalogResponseBody {
   defaultModelId?: string | null;
   defaultModelBlocked?: boolean;
   defaultModelFallbackId?: string;
-  /** Read off the wire, so validated before it is held. */
   modelLibrary?: unknown;
   modelGatewayNotice?: unknown;
 }
 
-/** A gateway notice off the wire; a malformed one is dropped, an off-site link too. */
 function readModelGatewayNotice(
   value: unknown,
 ): CloudModelGatewayNotice | undefined {
@@ -2047,22 +1440,16 @@ function modelCatalogDataFrom(
   };
 }
 
-/** What the server asked for when it refused an explicit model selection. */
 export type CloudModelLibraryRecovery = 'add_credits';
 
 export interface CloudModelLibraryRefusal {
   readonly recovery: CloudModelLibraryRecovery;
-  /** The chat the selection was for; absent for a chat not created yet. */
   readonly chatId?: string;
   readonly modelId?: string;
 }
 
 const MODEL_LOCKED_CODE = 'model_locked';
 
-/**
- * The recovery a refused model selection names, or `null` for any other
- * failure.
- */
 export function modelLibraryRecoveryOf(
   error: unknown,
 ): CloudModelLibraryRecovery | null {
@@ -2072,20 +1459,11 @@ export function modelLibraryRecoveryOf(
     : null;
 }
 
-/**
- * The model catalog for one owner scope, and nothing else. With
- * the web core client on, `webCore` waits for the page's connection to be
- * online (or ended: closed, or refused for good), and a connection serving `core.catalog.snapshot.get` revision 2
- * answers the route's body over it (CAN-6093); otherwise, the route.
- */
 export async function fetchModelCatalog(
   scope: CloudModelCatalogScope,
   webCore: (() => Promise<WebCoreConnection>) | null = null,
 ): Promise<CloudModelCatalogData> {
   const connection = webCore === null ? null : await webCore();
-  // Its revisions are known only once online: a /chat load reads this while
-  // the handshake is still out, and must not take the route for that. A
-  // connection that will never be online again takes it, so this never hangs.
   if (connection !== null) await webCoreOnlineOrEnded(connection);
   if (connection === null || !servesCloudModels(connection))
     return modelCatalogDataFrom(
@@ -2098,11 +1476,6 @@ export async function fetchModelCatalog(
   return modelCatalogDataFrom(scope, body);
 }
 
-/**
- * The override to pin when the persona default is blocked or unavailable; a
- * genuinely unset default still leaves Core in charge (REG-2922). See
- * `policyFallbackModelRef`.
- */
 function policyFallbackModelIdOf(
   catalog: CloudModelCatalogData,
 ): string | undefined {
@@ -2112,20 +1485,8 @@ function policyFallbackModelIdOf(
   );
 }
 
-/** What the projection reads from the held catalog. */
 interface HeldModelCatalogProjection {
-  /**
-   * Whether the held catalog was fetched for the selected owner. Another
-   * owner's catalog is never offered (CAN-3464): neither a picker nor a send
-   * may use it while this owner's is on its way.
-   */
   readonly offered: boolean;
-  /**
-   * The held rows and harness map, for deriving what a chat is running from
-   * its own history. Read even when not offered — a chat is never derived
-   * against an empty catalog, which would drop a pending pick — and withdrawn
-   * from the result before it is published.
-   */
   readonly catalog: ModelCatalog;
   readonly modelHarnesses: Readonly<Record<string, AiGatewayHarness>>;
   readonly policyFallbackModelId: string | undefined;
@@ -2164,10 +1525,6 @@ const NO_RETAINED_EVIDENCE: RetainedEvidence = {
   unavailable: false,
 };
 
-// Returning-user evidence is optional; a flag flip or transient retained-items
-// failure must not block workspaces and models. The marker keeps "we could
-// not find out" distinguishable from "nothing is retained" for consumers that
-// must fall open on the former (REG-2963).
 const UNKNOWN_RETAINED_EVIDENCE: RetainedEvidence = {
   workspaces: [],
   chats: [],
@@ -2177,7 +1534,6 @@ const UNKNOWN_RETAINED_EVIDENCE: RetainedEvidence = {
 interface CloudWorkspaceListing {
   readonly workspaces: readonly CloudWorkspaceSummary[];
   readonly cloudChatSharingEnabled?: boolean;
-  /** The owner's workspace stream position as of this listing. */
   readonly realtimeCursor?: number;
   readonly realtimeStream?: boolean;
 }
@@ -2232,41 +1588,16 @@ function isModelCatalogBody(
   return isRecord(value) && Array.isArray(value.models);
 }
 
-/**
- * Whether a first-screen shared-container listing lets stage one compose
- * without further reads: a failed listing reads as empty, as it does in
- * `fetchAllSharedContainerPages`'s callers, and a listing with more pages or
- * a shared cloud chat (whose discovery is its own read) does not.
- */
-function sharedListingComposesEmpty(
+function firstScreenSharedChats<Chat>(
   read: FirstScreenRead | undefined,
-): boolean {
-  if (read === undefined) return false;
-  const body = firstScreenBody(read);
-  if (body === undefined) return true;
-  if (!isRecord(body)) return false;
-  if (typeof body.nextCursor === 'string') return false;
-  const containers: unknown[] = Array.isArray(body.containers)
-    ? body.containers
-    : [];
-  return !containers.some(
-    (container) =>
-      isRecord(container) && container.containerType === 'CLOUD_CHAT',
-  );
+  parse: (
+    value: unknown,
+  ) => { chats: readonly Chat[]; nextCursor: string | null } | null,
+): readonly Chat[] | null {
+  const page = parse(firstScreenBody(read));
+  return page === null || page.nextCursor !== null ? null : page.chats;
 }
 
-/**
- * Stage one from the server-rendered first screen's reads, composed as
- * `fetchBootstrapShell` composes the browser's own, or `null` when a read it
- * needs is missing, and the browser then fetches stage one itself.
- */
-/**
- * The chat (local id) the browser last had selected, if a task was. Without a
- * remembered tab it is the row's own chat, which `rowOwnerChatId` resolves:
- * by default the chat a Cowork task row is named for. A repository worktree's
- * row names the worktree rather than any chat (REG-3022), so a caller holding
- * the shell passes a resolver that finds its first tab.
- */
 function persistedSelectedChatId(
   rowOwnerChatId: (worktreeLocalId: string) => string | undefined = (
     worktreeLocalId,
@@ -2301,27 +1632,30 @@ export function bootstrapShellFromFirstScreen(
   }
   const catalog = firstScreenBody(peek(modelCatalogPath(catalogScope)));
   if (!isModelCatalogBody(catalog)) return null;
+  const sharedWithMe: SharedWithMeChat[] = [];
+  const sharedByMe: SharedByMeChat[] = [];
   for (const organizationId of organizationIds) {
-    for (const list of ['shared-with-me', 'shared-by-me'] as const) {
-      if (
-        !sharedListingComposesEmpty(
-          peek(sharedContainerListPath(list, organizationId)),
-        )
-      ) {
-        return null;
-      }
-    }
+    const received = firstScreenSharedChats(
+      peek(sharedChatListPath('shared-with-me', organizationId)),
+      parseSharedWithMeChats,
+    );
+    const given = firstScreenSharedChats(
+      peek(sharedChatListPath('shared-by-me', organizationId)),
+      parseSharedByMeChats,
+    );
+    if (received === null || given === null) return null;
+    sharedWithMe.push(...received);
+    sharedByMe.push(...given);
   }
   return composeBootstrapShell(
     listing,
     retained,
     modelCatalogDataFrom(catalogScope, catalog),
-    [],
-    {},
+    sharedChatProjects(sharedWithMe.flatMap(sharedChatOf)),
+    ownerSharedChatsOf(sharedByMe),
   );
 }
 
-/** No catalog yet: the projection withdraws it until the real one lands. */
 const NO_MODEL_CATALOG: CloudModelCatalogData = {
   models: [],
   modelHarnesses: {},
@@ -2329,19 +1663,6 @@ const NO_MODEL_CATALOG: CloudModelCatalogData = {
   defaultModelBlocked: false,
 };
 
-/**
- * The rows of stage one from the app-wide first screen's workspace listing,
- * while the chat surface's own reads (the model catalog, retained items) are
- * still streaming in (CAN-3751). The surface then renders its projects from
- * the first paint, and New Task renders settled rather than waiting for a
- * project to target, so its composer is never replaced when they land. The
- * catalog stays withdrawn, as it is while a new owner's catalog loads.
- *
- * Only for a returning account: one with chats in projects of its own and no
- * organization. Shared projects come with the chat surface's reads, and so
- * do the retained items, which only decide first-run chrome an account with
- * chats never shows; until they land the shell reads none, as the rail does.
- */
 export function provisionalShellFromFirstScreen(
   peek: (path: string) => FirstScreenRead | undefined,
   organizationIds: readonly string[],
@@ -2362,15 +1683,12 @@ export function provisionalShellFromFirstScreen(
   );
 }
 
-/** Stage one includes retained-item evidence before choosing first-run chrome. */
 export async function fetchBootstrapShell(
   trashEnabled: boolean,
   organizationIds: readonly string[],
   catalogScope: CloudModelCatalogScope,
   webCore: (() => Promise<WebCoreConnection>) | null,
 ): Promise<BootstrapShellData> {
-  // The shared-chat listings depend on nothing above, so they run in the same
-  // round as the workspace, retained, and catalog reads instead of after them.
   const sharing =
     webCore === null
       ? Promise.resolve(null)
@@ -2380,9 +1698,6 @@ export async function fetchBootstrapShell(
         });
   const [listing, retained, catalog, sharedWorkspaces, ownerSharedChatsById] =
     await Promise.all([
-      // With the web core client on, the listing comes over the web core
-      // (CAN-6092, CAN-6093), or its route when the web core refused for
-      // good (CAN-6859); the rest of stage one stays on its routes.
       webCore === null
         ? fetchJson<CloudWorkspaceListing>(CLOUD_WORKSPACES_PATH)
         : webCore()
@@ -2430,25 +1745,26 @@ async function fetchOwnerSharedCloudChats(
       }),
     ),
   );
-  // A failed list (its recipient count, say) must not hide the shares:
-  // those organizations take the routes, which count each chat apart.
   const overRoutes =
     failed.length === 0 ? {} : await ownerSharedChatsOverRoutes(failed);
-  return {
-    ...Object.fromEntries(
-      chats.flat().map((chat) => [
-        cloudChatLocalId(chat.chatId),
-        {
-          containerId: chat.containerId,
-          organizationId: chat.organizationId,
-          hasRecipients: chat.recipientCount > 0,
-          recipientCount: chat.recipientCount,
-          recipientCountExact: true,
-        },
-      ]),
-    ),
-    ...overRoutes,
-  };
+  return { ...ownerSharedChatsOf(chats.flat()), ...overRoutes };
+}
+
+function ownerSharedChatsOf(
+  chats: readonly SharedByMeChat[],
+): Readonly<Record<string, OwnerSharedChatSummary>> {
+  return Object.fromEntries(
+    chats.map((chat) => [
+      cloudChatLocalId(chat.chatId),
+      {
+        containerId: chat.containerId,
+        organizationId: chat.organizationId,
+        hasRecipients: chat.recipientCount > 0,
+        recipientCount: chat.recipientCount,
+        recipientCountExact: true,
+      },
+    ]),
+  );
 }
 
 async function ownerSharedChatsOverRoutes(
@@ -2468,8 +1784,6 @@ async function ownerSharedChatsOverRoutes(
       cloudChatId: string;
       organizationId: string;
     } =>
-      // Cloud-chat sharing is organization-only, so every cloud-chat
-      // container carries its owning organization.
       container.containerType === 'CLOUD_CHAT' &&
       typeof container.cloudChatId === 'string' &&
       typeof container.organizationId === 'string',
@@ -2509,13 +1823,11 @@ async function ownerSharedChatsOverRoutes(
   return Object.fromEntries(summaries);
 }
 
-/** A cloud chat share the recipient listing can place under a project. */
 type SharedCloudChatContainer = SharedContainerSummary & {
   cloudChatId: string;
   organizationId: string;
 };
 
-/** What the shared-chat projection reads from a share. */
 type SharedChatListing = Pick<
   SharedCloudChatContainer,
   | 'id'
@@ -2528,7 +1840,6 @@ type SharedChatListing = Pick<
   | 'cloudWorkspace'
 >;
 
-/** A listed shared chat, with the share it lists under. */
 interface SharedChat {
   readonly listing: SharedChatListing;
   readonly chat: CloudChatSummary;
@@ -2538,15 +1849,12 @@ function isSharedCloudChatContainer(
   container: SharedContainerSummary,
 ): container is SharedCloudChatContainer {
   return (
-    // Cloud-chat sharing is organization-only, so every cloud-chat container
-    // carries its owning organization.
     container.containerType === 'CLOUD_CHAT' &&
     typeof container.cloudChatId === 'string' &&
     typeof container.organizationId === 'string'
   );
 }
 
-/** One chat shared with this account, as its synthetic project lists it. */
 function sharedCloudChatSummary(
   container: SharedChatListing,
   coreAgentSessionId: string,
@@ -2560,7 +1868,6 @@ function sharedCloudChatSummary(
     modelDefinitionId: null,
     thinkingLevel: null,
     coreAgentSessionId,
-    // Only v2 chats with a session are listed as shared (CAN-6924).
     protocolVersion: 2,
     createdAtMs: Date.parse(container.createdAt),
     sharedFrom: {
@@ -2581,12 +1888,6 @@ function sharedCloudChatSummary(
   };
 }
 
-/**
- * The synthetic project a shared chat lists under: one per owner, owner
- * project, and organization. Grouped per organization too (CAN-3458): a share
- * lists only under the organization it was shared into, so one owner
- * workspace shared into two organizations yields one project per organization.
- */
 function sharedChatProjectId(container: SharedChatListing): string {
   return `shared-with-me:${container.ownerUserId}:${container.organizationId}:${container.cloudWorkspace?.id ?? 'owner'}`;
 }
@@ -2626,6 +1927,12 @@ async function fetchSharedCloudChats(
     connection === null
       ? await sharedChatsOverRoutes(organizationIds)
       : await sharedChatsOverWebCore(connection, organizationIds);
+  return sharedChatProjects(shared);
+}
+
+function sharedChatProjects(
+  shared: readonly SharedChat[],
+): readonly CloudWorkspaceSummary[] {
   const grouped = new Map<
     string,
     { listing: SharedChatListing; chats: CloudChatSummary[] }
@@ -2679,11 +1986,6 @@ async function sharedChatsOverRoutes(
   return chats.filter((chat): chat is SharedChat => chat !== null);
 }
 
-/**
- * The same chats from `core.sharing.chats.sharedWithMe.list`: each row has
- * its session, protocol version and owner, so nothing is looked up per chat.
- * An organization whose list fails takes the routes.
- */
 async function sharedChatsOverWebCore(
   connection: WebCoreConnection,
   organizationIds: readonly string[],
@@ -2697,48 +1999,41 @@ async function sharedChatsOverWebCore(
       }),
     ),
   );
-  const listed = rows
-    .flat()
-    .flatMap(({ sessionId, protocolVersion, ...row }) => {
-      // As over the routes: a version 1 chat, or one Core has not provisioned.
-      if (protocolVersion !== 2 || sessionId === null) return [];
-      const listing: SharedChatListing = {
-        id: row.containerId,
-        cloudChatId: row.chatId,
-        organizationId: row.organizationId,
-        ownerUserId: row.owner.userId,
-        title: row.title,
-        createdAt: row.createdAt,
-        capabilities: row.capabilities,
-        ...(row.workspace === undefined
-          ? {}
-          : { cloudWorkspace: row.workspace }),
-      };
-      return [
-        {
-          listing,
-          chat: sharedCloudChatSummary(
-            listing,
-            sessionId,
-            row.owner,
-            row.worktreeId,
-          ),
-        },
-      ];
-    });
+  const listed = rows.flat().flatMap(sharedChatOf);
   return failed.length === 0
     ? listed
     : [...listed, ...(await sharedChatsOverRoutes(failed))];
 }
 
-/**
- * `workspaces` with the shared chat a chat link was authorized for
- * (REG-3030). Shared-chat discovery fails softly, per organization listing and
- * per chat, so the chat the server already resolved for the link is listed
- * from that answer, in the project the listing would put it in. When
- * `workspaces` already list the chat, they are returned as they are, which
- * tells the caller that discovery found it itself.
- */
+function sharedChatOf({
+  sessionId,
+  protocolVersion,
+  ...row
+}: SharedWithMeChat): readonly SharedChat[] {
+  if (protocolVersion !== 2 || sessionId === null) return [];
+  const listing: SharedChatListing = {
+    id: row.containerId,
+    cloudChatId: row.chatId,
+    organizationId: row.organizationId,
+    ownerUserId: row.owner.userId,
+    title: row.title,
+    createdAt: row.createdAt,
+    capabilities: row.capabilities,
+    ...(row.workspace === undefined ? {} : { cloudWorkspace: row.workspace }),
+  };
+  return [
+    {
+      listing,
+      chat: sharedCloudChatSummary(
+        listing,
+        sessionId,
+        row.owner,
+        row.worktreeId,
+      ),
+    },
+  ];
+}
+
 export function withRouteSharedChat(
   workspaces: readonly CloudWorkspaceSummary[],
   routeChat: ChatRouteSharedChat,
@@ -2766,7 +2061,6 @@ export function withRouteSharedChat(
         : workspace,
     );
   }
-  // Shared projects come first, as the bootstrap lists them.
   const sharedCount = workspaces.filter(
     (workspace) => workspace.sharedFrom !== undefined,
   ).length;
@@ -2794,13 +2088,6 @@ async function fetchAllSharedContainerPages(
   return containers;
 }
 
-/**
- * Whether the rail lists no cloud project (CAN-6093): only while the web core
- * is offline or reading the projects again before any listing was confirmed
- * on this page. After one, the rail keeps the rows it last confirmed under
- * the offline row, as it does with the web core off; calls still fail
- * `unavailable` while offline.
- */
 export function hidesCloudSidebarLeg(web: {
   readonly offline: boolean;
   readonly reading: boolean;
@@ -2809,12 +2096,6 @@ export function hidesCloudSidebarLeg(web: {
   return (web.offline || web.reading) && !web.listed;
 }
 
-/**
- * Which fan-out the next bootstrap runs (CAN-6278): lazy only when every
- * reload folded into it came from a web core reconnect. Taken when a
- * bootstrap starts, so a request after that start counts toward the next;
- * a bootstrap cancelled before its fan-out lands restores what it took.
- */
 export function createReloadRequests(): {
   request(kind: 'reconnect' | 'full'): void;
   take(): { readonly fanOut: 'lazy' | 'full'; restore(): void };
@@ -2848,14 +2129,8 @@ async function discoverChatProtocol(
   priority?: RequestPriority,
   trustListed = true,
 ): Promise<1 | 2> {
-  // The listing names the session's protocol from the chat row (CAN-6744); a
-  // summary without it (an older server), or one Core refused, is discovered
-  // below. A v1 chat open when its binding mounts still discovers it, which
-  // confirms the row.
   if (trustListed && chat.protocolVersion !== undefined)
     return chat.protocolVersion;
-  // The chat's conversation binding discovers it too; reuse that answer while
-  // the chat still names the same session rather than asking twice.
   if (scope !== undefined && chat.coreAgentSessionId !== undefined) {
     const known = await knownConversationProtocol(
       scope,
@@ -2893,14 +2168,6 @@ async function discoverChatProtocol(
   }
 }
 
-/**
- * Stage two: selected transcript first, then bounded background loading.
- * A failed chat contributes a degraded snapshot. Each callback receives a
- * cloned cumulative snapshot so siblings cannot mutate it after publication.
- * `lazy` (a web core reconnect, CAN-6278) loads only the selected and opened
- * chats, and holds every other one degraded and unread on its last
- * transcript until it is opened or shown.
- */
 export async function fetchBootstrapTranscripts(
   shell: BootstrapShellData,
   previous: BootstrapData | null,
@@ -2909,22 +2176,11 @@ export async function fetchBootstrapTranscripts(
   authoritativeWorkspaces: readonly CloudWorkspaceSummary[] = shell.workspaces,
   options?: {
     selectedChatId?: string;
-    /** An opened chat loads at once; a shown one (`'low'`) behind it. */
     registerActivation?: (
       activate: (chatId: string, priority?: RequestPriority) => void,
     ) => void;
     lazy?: boolean;
-    /**
-     * Account scope (`conversationDiscoveryScope`) for sharing discovery
-     * answers with the chats' conversation bindings. Omitted, every chat is
-     * discovered here.
-     */
     discoveryScope?: string;
-    /**
-     * Take each chat's protocol from its summary rather than discovering it
-     * (CAN-6744, with the web core client on). Off, every chat is
-     * discovered, as before.
-     */
     trustListedProtocol?: boolean;
     onProtocolDiscovered?: (
       chatExternalId: string,
@@ -2933,8 +2189,6 @@ export async function fetchBootstrapTranscripts(
   },
 ): Promise<BootstrapData> {
   const { workspaces } = shell;
-  // Flat chat list for the transcript prefetch and the artifact projection;
-  // the shell projection itself is workspace-shaped.
   const chats = workspaces.flatMap((workspace) => workspace.chats);
   const previousSessions = new Map(
     (previous?.workspaces ?? []).flatMap((workspace) =>
@@ -2976,8 +2230,6 @@ export async function fetchBootstrapTranscripts(
     degradedBootstrapByChat: { ...degradedBootstrapByChat },
     unreadByChat: { ...unreadByChat },
   });
-  // Failed reads say nothing about history or liveness. Keep the last
-  // loaded history only while this chat still names the same Core session.
   const hold = (chat: CloudChatSummary): void => {
     const cached =
       previousSessions.get(chat.externalId) === chat.coreAgentSessionId
@@ -2997,14 +2249,10 @@ export async function fetchBootstrapTranscripts(
       cached?.taskErrorsByChat[chat.externalId] ?? [];
     degradedBootstrapByChat[chat.externalId] = true;
   };
-  // Background chats yield to the first screen: the selected transcript and
-  // the page's own reads go first in the browser's request queue.
   const load = async (
     chat: CloudChatSummary,
     priority?: RequestPriority,
   ): Promise<void> => {
-    // A held chat stays held until its reads answer: a sibling settling
-    // meanwhile publishes this chat's snapshot too.
     const release = (): void => {
       delete v2ChatsByExternalId[chat.externalId];
       delete degradedBootstrapByChat[chat.externalId];
@@ -3020,9 +2268,6 @@ export async function fetchBootstrapTranscripts(
       );
       options?.onProtocolDiscovered?.(chat.externalId, protocolVersion);
       release();
-      // A v2 chat's transcript comes from its conversation binding. A v1 chat
-      // is read-only and its history isn't read on the web (CAN-7747,
-      // CAN-6924): the older-format notice shows over an empty transcript.
       messagesByChat[chat.externalId] = [];
       if (protocolVersion === 2) v2ChatsByExternalId[chat.externalId] = true;
     } catch {
@@ -3046,13 +2291,11 @@ export async function fetchBootstrapTranscripts(
     for (const chat of queued.splice(0)) {
       hold(chat);
       unreadByChat[chat.externalId] = true;
-      // Still bound to its own conversation, which stays live (v2).
       if (previous?.v2ChatsByExternalId[chat.externalId] === true)
         v2ChatsByExternalId[chat.externalId] = true;
     }
   }
   const started = new Set<string>();
-  /** Chats the user opened while queued; they load at default priority. */
   const activated = new Set<string>();
   let running = 0;
   let selectedPending = true;
@@ -3106,9 +2349,6 @@ export async function fetchBootstrapTranscripts(
   return snapshot();
 }
 
-/**
- * Wait `delayMs`, or less when `signal` aborts. Resolves `false` when aborted.
- */
 function waitForDelay(delayMs: number, signal: AbortSignal): Promise<boolean> {
   if (signal.aborted) return Promise.resolve(false);
   if (delayMs <= 0) return Promise.resolve(true);
@@ -3124,14 +2364,6 @@ function waitForDelay(delayMs: number, signal: AbortSignal): Promise<boolean> {
   });
 }
 
-/**
- * Where a repository worktree create stands (REG-3022), read from either of
- * the answers that carry it: the create and its retry
- * (`{ pending, worktree, chat }`) and the read-only worktree GET
- * (`{ worktree, creation: { pending, chat } }`). `null` when the answer says
- * neither; a worktree row that cannot be read is `worktree: null`, and the
- * chat stays untyped for the adoption to read.
- */
 interface WorktreeCreationAnswer {
   readonly worktree: CloudWorktreeSummaryDto | null;
   readonly pending: boolean;
@@ -3161,11 +2393,6 @@ function readWorktreeCreationAnswer(
   };
 }
 
-/**
- * How long a pending worktree create waits before its next retry: the
- * server's `Retry-After` when it names one, else 2 s, doubling per attempt to
- * a 15 s cap. A longer `Retry-After` is honored as given.
- */
 function worktreeCreationRetryDelayMs(
   attempt: number,
   retryAfterSeconds: number | null,
@@ -3179,13 +2406,6 @@ function worktreeCreationRetryDelayMs(
     : Math.max(retryAfterSeconds * 1000, backoff);
 }
 
-/**
- * What a failed retry of a pending worktree create means (R42). Work still
- * running, a busy tenancy, an untyped server or
- * gateway failure and a dropped request are tried again. Anything typed is
- * the create's answer, reported in the fixed copy for its code (never the
- * body's text); a create that is gone or not this account's also refetches.
- */
 type WorktreeCreationRetryFailure =
   | {
       readonly kind: 'transient';
@@ -3201,7 +2421,6 @@ type WorktreeCreationRetryFailure =
 function classifyWorktreeCreationRetryFailure(
   error: unknown,
 ): WorktreeCreationRetryFailure {
-  // Offline, reset, or an answer that was not JSON: ask again.
   if (!(error instanceof CloudRequestError)) {
     return { kind: 'transient', retryAfterSeconds: null };
   }
@@ -3209,9 +2428,6 @@ function classifyWorktreeCreationRetryFailure(
     kind: 'transient',
     retryAfterSeconds: error.retryAfterSeconds,
   });
-  // This is a confirmed setup failure, not an ambiguous create response.
-  // Another POST can mint a new sandbox and rerun the same failing commands.
-  // Publish the failed row and leave that retry to the person who owns it.
   if (error.code === 'cloud-worktree-provisioning-failed') {
     return {
       kind: 'terminal',
@@ -3253,7 +2469,6 @@ function classifyWorktreeCreationRetryFailure(
       reload: true,
     };
   }
-  // The tenancy or the project sandbox is still being bound.
   if (
     error.code !== null &&
     RETRYABLE_PROVISIONING_CODES.includes(error.code)
@@ -3282,8 +2497,6 @@ function classifyWorktreeCreationRetryFailure(
   ) {
     return transient();
   }
-  // Canopy's own coded refusals carry product copy; anything else reads as
-  // the generic failure.
   return {
     kind: 'terminal',
     message:
@@ -3294,18 +2507,10 @@ function classifyWorktreeCreationRetryFailure(
   };
 }
 
-/** Worktree collection of one repository project, by its Core external id. */
 function worktreesPathFor(workspaceExternalId: string): string {
   return `/cloud/workspaces/${encodeURIComponent(workspaceExternalId)}/worktrees`;
 }
 
-/**
- * Narrow a create response onto the summary the patch helpers project from.
- * A body that does not match is never patched: the caller falls back to a
- * refetch, so a route contract that drifts degrades to the old behavior rather
- * than to an invisible (or half-projected) new row.
- */
-/** Narrow one `{version, digest}` bundle ref off a summary payload. */
 function readCapabilityRef(
   value: unknown,
 ): { version: number; digest: string } | undefined {
@@ -3317,7 +2522,6 @@ function readCapabilityRef(
   };
 }
 
-/** Narrow the summary's capability fields (REG-2782); absent when unusable. */
 function readCapabilityFields(value: Record<string, unknown>): {
   capabilityBundles?: NonNullable<CloudChatSummary['capabilityBundles']>;
   capabilitySelections?: RemoteControlChatTabPluginSelections;
@@ -3339,8 +2543,6 @@ function readCapabilityFields(value: Record<string, unknown>): {
     )
       ? value.capabilityWarnings
       : undefined;
-  // Selections are server-typed same-origin data narrowed at the container
-  // level only; the projection and picker treat them as opaque refs.
   const selections = isRecord(value.capabilitySelections)
     ? readPluginSelections(value.capabilitySelections)
     : undefined;
@@ -3360,8 +2562,6 @@ function readCapabilityFields(value: Record<string, unknown>): {
     ...(selections !== undefined && inheritedSelections !== undefined
       ? { inheritedCapabilitySelections: inheritedSelections }
       : {}),
-    // Kept with or without a selection: a chat that selects nothing still
-    // names the defaults its picker shows (CAN-9977).
     ...(typeof value.capabilityDefaultsRevision === 'string'
       ? { capabilityDefaultsRevision: value.capabilityDefaultsRevision }
       : {}),
@@ -3377,7 +2577,6 @@ function readCapabilityFields(value: Record<string, unknown>): {
   };
 }
 
-/** Container-level narrowing of a selections snapshot off a summary payload. */
 function readPluginSelections(
   value: Record<string, unknown>,
 ): RemoteControlChatTabPluginSelections | undefined {
@@ -3415,8 +2614,6 @@ function readPluginSelections(
             : [],
         )
       : [],
-    // Kept so a later capability save does not drop what a Try it selected
-    // before it was installed (CAN-4359).
     ...(isTryItCapabilityArray(value.unresolvedCapabilities) &&
     value.unresolvedCapabilities.length > 0
       ? {
@@ -3428,7 +2625,6 @@ function readPluginSelections(
   };
 }
 
-/** A chat's ids on the web core, or null while it stays on REST (CAN-6092). */
 function webCoreChatTarget(
   state: RemoteControlSessionShellState | null,
   chatId: string,
@@ -3439,11 +2635,6 @@ function webCoreChatTarget(
     : { ...scope, chatId: cloudExternalIdOf(chatId) };
 }
 
-/**
- * A chat's ids for its sends and answers on the web core: an owned chat's, or
- * a shared chat recipient's (CAN-6924); null while they stay on REST. Never
- * for owner-only commands, which take webCoreChatTarget.
- */
 function webCoreCommandTarget(
   state: RemoteControlSessionShellState | null,
   sharedChatScopes: Readonly<
@@ -3464,24 +2655,14 @@ function webCoreCommandTarget(
     : { ...scope, chatId: cloudExternalIdOf(chatId) };
 }
 
-/**
- * The server's `WORKSPACE_DEFAULTS_CONFLICT_CODES.changed`: a capability save
- * named project defaults other than the stored ones (CAN-9977).
- */
 const WORKSPACE_DEFAULTS_CHANGED_CODE = 'workspace_defaults_changed';
 
-/**
- * A chat's capability save (REG-2782): over the web core while it serves the
- * chat (CAN-6092), else `PUT /cloud/chats/<id>/capabilities`. Both answer the
- * PUT's fields; null when the web core answer carries none.
- */
 async function saveChatCapabilities(
   connection: WebCoreConnection | null,
   state: RemoteControlSessionShellState | null,
   chatId: string,
   pluginSelections: Record<string, unknown>,
   headers: Readonly<Record<string, string>> = {},
-  /** The stamp of the defaults the picker showed (CAN-9977). */
   basedOnDefaultsRevision?: string,
 ): Promise<CloudCapabilitiesResponse | null> {
   const target = webCoreChatTarget(state, chatId);
@@ -3494,7 +2675,6 @@ async function saveChatCapabilities(
           pluginSelections,
           basedOnDefaultsRevision,
         );
-  // A chat on REST, or a selection too large for the web core's update.
   if (answer === undefined)
     return fetchJson<CloudCapabilitiesResponse>(
       `/cloud/chats/${encodeURIComponent(cloudExternalIdOf(chatId))}/capabilities`,
@@ -3510,7 +2690,6 @@ async function saveChatCapabilities(
       },
     );
   if (answer === null) return null;
-  // As fetchJson reads the PUT's JSON: the same fields, unnarrowed.
   const saved: CloudCapabilitiesResponse = JSON.parse(JSON.stringify(answer));
   return saved;
 }
@@ -3527,9 +2706,6 @@ export function readChatSummary(value: unknown): CloudChatSummary | null {
       typeof value.taskChatExternalId === 'string'
         ? value.taskChatExternalId
         : null,
-    // Absent for a Cowork chat and from an older server, and left absent for
-    // anything that is not an id, so a Cowork summary keeps its shape and a
-    // summary overlaid on a listed chat never clobbers its id with null.
     ...(typeof value.worktreeId === 'string'
       ? { worktreeId: value.worktreeId }
       : {}),
@@ -3583,15 +2759,8 @@ export function readChatSummary(value: unknown): CloudChatSummary | null {
   };
 }
 
-/** A project answer narrowed onto the summary the patch helpers project from. */
 interface CloudWorkspaceSummaryRead {
   readonly workspace: CloudWorkspaceSummary;
-  /**
-   * A worktree row, or the whole worktree list, was unreadable and left out
-   * of `workspace`. The summary is still projected, so the project is never
-   * invisible, and the caller refetches to bring the missing rows in, as it
-   * does for a project it cannot read at all.
-   */
   readonly hasUnreadableWorktrees: boolean;
 }
 
@@ -3599,9 +2768,6 @@ export function readWorkspaceSummary(
   value: unknown,
 ): CloudWorkspaceSummaryRead | null {
   if (!isRecord(value)) return null;
-  // How the project executes (REG-3021). An older server omits the kind, which
-  // is Cowork; a row whose kind cannot be read is not projected at all (the
-  // caller refetches), so a repository project is never patched in as Cowork.
   const execution = readCloudWorkspaceRowExecution(value);
   if (
     typeof value.externalId !== 'string' ||
@@ -3614,8 +2780,6 @@ export function readWorkspaceSummary(
   const chats = Array.isArray(value.chats)
     ? value.chats.map(readChatSummary)
     : [];
-  // Only a repository project has worktrees. An absent key stays absent
-  // ("not loaded"), never an empty list.
   const worktrees =
     execution.executionKind === 'REPOSITORY'
       ? readWorktreeRows(value.worktrees)
@@ -3625,7 +2789,6 @@ export function readWorkspaceSummary(
     ...(typeof value.defaultModelDefinitionId === 'string'
       ? { defaultModelDefinitionId: value.defaultModelDefinitionId }
       : {}),
-    // CAN-3898: the server's Chats placement hint, omitted unless set.
     ...(value.chatsHome === true ? { chatsHome: true as const } : {}),
     externalId: value.externalId,
     name: value.name,
@@ -3648,7 +2811,6 @@ export function readWorkspaceSummary(
       typeof value.deletionRetentionDays === 'number'
         ? value.deletionRetentionDays
         : DEFAULT_ARCHIVE_RETENTION_DAYS,
-    // A created workspace is empty today; project whatever it does carry.
     chats: chats.filter((chat): chat is CloudChatSummary => chat !== null),
     ...(isRecord(value.sharedFrom) &&
     typeof value.sharedFrom.ownerUserId === 'string'
@@ -3689,12 +2851,6 @@ function defaultModelDefinitionId(catalog: ModelCatalog): string | undefined {
   return catalog.find((option) => option.isDefault === true)?.id;
 }
 
-/**
- * A model to send that the user did not pick, or nothing when the owner's
- * model library locks it. The server reads any named model as an explicit
- * selection and refuses a locked one; with none named it pins the allowlisted
- * fallback itself.
- */
 function unlockedImplicitModel(
   catalog: ModelCatalog,
   modelDefinitionId: string | undefined,
@@ -3712,13 +2868,6 @@ function commandError(
   return { commandId, queuedWhileReconnecting: false, error };
 }
 
-/**
- * A repository create's outcome on the command bus (REG-3021). The id rides
- * `result.workspaceId` whenever the project exists, like a Cowork create, so a
- * host can land on it; a failure carries its fixed copy, typed code and
- * allowlisted details. Callers that need the four-way outcome use
- * `createRepositoryWorkspace` instead.
- */
 function cloudWorkspaceCreateCommandResponse(
   commandId: string,
   outcome: CloudWorkspaceCreateOutcome,
@@ -3753,12 +2902,6 @@ function cloudWorkspaceCreateCommandResponse(
   }
 }
 
-/**
- * Queue `run` behind the work already queued for `chatId` and publish the
- * resulting tail on `chains`, so overlapping calls for one chat settle in call
- * order. The caller still sees its own rejection; the published tail never
- * rejects, so a waiter only ever waits.
- */
 function chainPerChat<T>(
   chains: Map<string, Promise<void>>,
   chatId: string,
@@ -3838,25 +2981,11 @@ function reapplyConversationQueueProjection(
       queuedMessages,
     );
     if (view?.binding?.protocolVersion !== 2) continue;
-    const transcriptMessages = view.transcript.flatMap((row) => row.projected);
-    next = {
-      ...next,
-      chatMessages: [
-        ...next.chatMessages.filter(
-          (message) => message.localChatId !== summary.chatId,
-        ),
-        ...transcriptMessages,
-      ],
-    };
+    next = projectCloudChatSnapshot(next, summary.chatId, view);
   }
   return next;
 }
 
-/**
- * Order-insensitive identity of a selection. The server answers a chat's
- * effective selection with the workspace defaults first (REG-3015), so the
- * composer's own ordering of the same refs must not read as a change.
- */
 function capabilitySelectionsKey(selections: Record<string, unknown>): string {
   const refs = (value: unknown): string[] =>
     Array.isArray(value)
@@ -3881,83 +3010,32 @@ function capabilitySelectionsKey(selections: Record<string, unknown>): string {
 
 export interface UseCloudWorkspacesInput {
   readonly trashEnabled?: boolean;
-  /** Whether this deployment serves cloud agents. False keeps the hook fully inert. */
   readonly enabled: boolean;
   readonly accountKey?: string;
   readonly authGeneration?: string;
   readonly organizationIds?: readonly string[];
-  /** Active owned Cloud workspace whose owner scopes the model catalog. */
   readonly activeWorkspaceId?: string;
-  /** Active shared Cloud workspace's organization owner. */
   readonly activeOrganizationId?: string;
-  /**
-   * The shared chat a `/chat/<chatId>` load was authorized for (REG-3030).
-   * Listed from the bootstrap until shared-chat discovery lists it itself.
-   */
   readonly routeSharedChat?: ChatRouteSharedChat;
-  /**
-   * The chat a `/chat/<chatId>` load opens (REG-3030). It is the selected
-   * chat until the first bootstrap has loaded it: the saved selection is
-   * shared by every tab, so it may name another chat.
-   */
   readonly routeChatId?: string;
-  /**
-   * The account's Cloud Git gate (`isCloudGitEnabled`), resolved on
-   * the server. With `worktreeCreationAvailable` it gates only NEW repository
-   * worktrees (REG-3022). Default false.
-   */
   readonly cloudGitEnabled?: boolean;
-  /**
-   * The deployment's readiness for new repository worktrees, as the server
-   * projects it; the browser never reads the environment itself. Default
-   * false.
-   */
   readonly worktreeCreationAvailable?: boolean;
-  /**
-   * The server refused an explicit model selection for library access. The
-   * host opens the matching recovery; the selection itself is not applied.
-   */
   readonly onModelLibraryRefusal?: (refusal: CloudModelLibraryRefusal) => void;
-  /**
-   * Cloud terminals through the web core connection (CAN-6094): `false` (the
-   * default) keeps the sandbox PTY socket; otherwise the connection, `null`
-   * while it is not open yet.
-   */
   readonly durableTerminals?: DurableTerminalConnection | null | false;
-  /**
-   * The web core connection while the web core client is on (CAN-6093):
-   * the actions it serves with the route's contract go through it, and fail
-   * `unavailable` while it is offline. Null keeps every route.
-   */
   readonly webCore?: WebCoreConnection | null;
-  /**
-   * The web core client is on for this viewer. Known before `webCore`
-   * connects, so the bound chat set is never "every chat" with the flag on.
-   */
   readonly webCoreEnabled?: boolean;
-  /**
-   * The server-only provider-keys flag is on for this viewer: the client
-   * reports the `providerApiKeys` capability (CAN-7502).
-   */
   readonly providerApiKeys?: boolean;
 }
 
 interface InitialCloudShell {
   readonly shell: BootstrapShellData;
-  /** `null` for provisional rows: the catalog is still on its way. */
   readonly catalog: CloudModelCatalogData | null;
-  /** Rows alone; the bootstrap composes stage one when the reads land. */
   readonly provisional: boolean;
   readonly shellState: RemoteControlSessionShellState;
   readonly policyFallbackModelId: string | undefined;
   readonly pendingChatIds: readonly string[];
 }
 
-/**
- * The state the bootstrap's stage-one commit would produce for `fetched` on a
- * fresh mount (no transcripts, no confirmed mutations yet), so a page that
- * hydrates from first-screen stage one renders what that commit renders.
- */
 function initialCloudShell(
   fetched: BootstrapShellData | null,
   routeShared: ChatRouteSharedChat | null,
@@ -3978,7 +3056,6 @@ function initialCloudShell(
       shell,
       catalog: null,
       provisional,
-      // As the projection withdraws a catalog that is not this owner's.
       shellState: withdrawShellStateModelCatalog(
         buildCloudShellState(
           shell.workspaces,
@@ -4024,10 +3101,8 @@ function initialCloudShell(
 
 const EMPTY_ORGANIZATION_IDS: readonly string[] = [];
 
-/** How long announced chats gather before one projection reload. */
 const CLOUD_CHAT_ANNOUNCEMENT_DELAY_MS = 250;
 
-/** Runs `work` once the browser is idle; returns the cancel. */
 function whenBrowserIdle(work: () => void): () => void {
   const { requestIdleCallback: requestIdle, cancelIdleCallback: cancelIdle } =
     window;
@@ -4060,7 +3135,6 @@ export function useCloudWorkspaces({
   const billingFeePercent = useTopUpFeePercent();
   const webCoreRef = useRef(webCore);
   const webCoreEnabledRef = useRef(webCoreEnabled);
-  // Listed shared chats' scopes, for a recipient's sends and answers (CAN-6924).
   const sharedChatScopesRef = useRef<
     Readonly<
       Record<
@@ -4069,7 +3143,6 @@ export function useCloudWorkspaces({
       >
     >
   >({});
-  // Reads waiting for the connection, which chat-page opens after mount.
   const webCoreWaitersRef = useRef<((connection: WebCoreConnection) => void)[]>(
     [],
   );
@@ -4094,13 +3167,10 @@ export function useCloudWorkspaces({
     () => webCore?.getSnapshot() ?? null,
     () => null,
   );
-  // Refused for good, the routes serve the page instead (CAN-6859).
   const webCoreOffline =
     (webCoreSnapshot?.state === 'offline' &&
       !webCoreRefused(webCoreSnapshot)) ||
     webCoreSnapshot?.state === 'closed';
-  // Background chats with the flag on (CAN-6092): which keep a REST binding,
-  // and the cowork tasks working without one.
   const backgroundChats = useWebCoreBackgroundChats({
     enabled: webCoreEnabled,
     accountKey,
@@ -4147,14 +3217,7 @@ export function useCloudWorkspaces({
     accountKey !== undefined &&
     String(organizationAccount.accountId) === accountKey &&
     organizationAccount.personalOrganizationId !== null;
-  // The server's answer for this page load's chat link (`withRouteSharedChat`).
-  // A ref rather than an effect dependency: it only shapes the bootstraps, and
-  // is dropped once discovery lists the chat itself, after which a listing
-  // without it means the share has ended.
   const routeSharedChatRef = useRef(routeSharedChat ?? null);
-  // Stage one as the server rendered it from the first screen's reads, so the
-  // chrome hydrates already filled. The bootstrap below takes it in place of
-  // its own stage-one requests, then loads transcripts as usual.
   const firstScreen = useFirstScreen();
   const [initial] = useState((): InitialCloudShell | null => {
     if (!enabled || firstScreen === null) return null;
@@ -4181,9 +3244,6 @@ export function useCloudWorkspaces({
         : null)
     );
   });
-  // A combine that finished before this load (Add repository): the first
-  // screen already lists the worktree in its new project, and what this
-  // browser kept under the old one is discarded before anything renders.
   const [discardedWorktreeIds] = useState((): readonly string[] => {
     const rows = initial?.shellState?.worktrees;
     if (rows === undefined || !accountKey) return [];
@@ -4214,8 +3274,6 @@ export function useCloudWorkspaces({
           await terminalRuntime.purgeProject(
             cloudWorkspaceLocalId(item.externalId),
           );
-        // A Cowork task's row is its task chat's, and a repository row is
-        // its worktree's (REG-3022): both are `cloud:task:<externalId>`.
         else
           await terminalRuntime.purgeWorktrees([
             cloudWorktreeLocalId(item.externalId),
@@ -4225,17 +3283,10 @@ export function useCloudWorkspaces({
     [terminalRuntime],
   );
 
-  // Chats opened before the transcript fan-out registered its activation,
-  // oldest first (CAN-3751). A surface that renders from first-screen rows
-  // opens its chat at hydration, before the fan-out starts; those openings
-  // are kept and the fan-out treats them as opened chats: loaded first and
-  // published the moment they land. The state keeps their bindings out of
-  // the background until the fan-out has taken them over.
   const earlyActivationsRef = useRef<string[]>([]);
   const [earlyActivatedChatIds, setEarlyActivatedChatIds] = useState<
     readonly string[]
   >([]);
-  /** Every chat opened on this page; a reconnect re-reads them (CAN-6278). */
   const openedChatIdsRef = useRef(new Set<string>());
   const activateTranscriptRef = useRef<(chatId: string) => void>((chatId) => {
     openedChatIdsRef.current.add(chatId);
@@ -4246,7 +3297,6 @@ export function useCloudWorkspaces({
     earlyActivationsRef.current = kept;
     setEarlyActivatedChatIds(kept);
   });
-  // A chat a reconnect held, shown on screen: read in the background.
   const showTranscriptRef = useRef<(chatId: string) => void>(() => {});
   const [transcriptFanOuts, setTranscriptFanOuts] = useState(0);
   const reloadRequestsRef = useRef(createReloadRequests());
@@ -4257,7 +3307,6 @@ export function useCloudWorkspaces({
   const firstScreenShellRef = useRef(
     initial?.provisional === true ? null : (initial?.shell ?? null),
   );
-  // The reads' stage one, with the inputs `initial` was built with.
   const [firstScreenShellState] = useState(
     () =>
       (
@@ -4289,8 +3338,6 @@ export function useCloudWorkspaces({
         };
       },
   );
-  // The first screen's reads, when they were still on their way at mount: the
-  // first bootstrap waits for them instead of making stage one's requests.
   const pendingFirstScreenRef = useRef(
     enabled &&
       (initial === null || initial.provisional) &&
@@ -4302,7 +3349,6 @@ export function useCloudWorkspaces({
   useEffect(() => {
     cloudBackgroundWorkStore.reset();
   }, [accountKey]);
-  // Background tasks live in their own store; an account's never outlive it.
   useEffect(() => {
     cloudAgentTaskStore.reset();
     cloudWakeStore.reset();
@@ -4310,8 +3356,6 @@ export function useCloudWorkspaces({
     cloudInteractionStore.reset();
     cloudAgentTaskReconciler.reset();
   }, [accountKey]);
-  // Questions and approvals follow it while it serves the chat (CAN-6092):
-  // a bound v2 chat, as the web core snapshot holds no v1 chat's questions.
   useEffect(
     () =>
       cloudInteractionStore.connectWebCore(
@@ -4329,7 +3373,6 @@ export function useCloudWorkspaces({
       ),
     [],
   );
-  // Task reads and stop controls follow the page's web core (CAN-6107).
   useEffect(() => cloudAgentTaskReconciler.start(() => webCoreRef.current), []);
   useEffect(
     () => cloudAgentTaskStore.connectWebCore(() => webCoreRef.current),
@@ -4346,13 +3389,6 @@ export function useCloudWorkspaces({
       );
   }, [bootstrapToolActivityByChat]);
   const backgroundTaskCounts = useCloudBackgroundTaskCounts();
-  // Stage one of the same bootstrap, committed before the transcript fan-out.
-  // It is what makes the client (and therefore the chrome's commands) exist
-  // ahead of `bootstrap`; everything transcript-derived still keys off the
-  // full one, so the rebuild gate and snapshot-authority reporting are
-  // unchanged.
-  // Tagged with the account it was listed for. A shell the page hydrated
-  // with was listed for the signed-in account.
   const [taggedBootstrapShell, setTaggedBootstrapShell] = useState<{
     readonly accountKey: string | undefined;
     readonly shell: BootstrapShellData;
@@ -4361,31 +3397,16 @@ export function useCloudWorkspaces({
   );
   const bootstrapShell = taggedBootstrapShell?.shell ?? null;
   const [clientShellLoaded, setClientShellLoaded] = useState(false);
-  // The listing as this account's work reads it: the previous account's
-  // stays on screen until the new one lands, but nothing follows its
-  // worktrees meanwhile (REG-3022).
   const accountBootstrapShell =
     taggedBootstrapShell?.accountKey === accountKey ? bootstrapShell : null;
-  // Released once a stage-one commit has landed. The chats' bindings mount in
-  // that commit and discover their chats in its effects, which run before this
-  // hook's; a fan-out started after them reuses those answers.
   const stageOneCommitWaitersRef = useRef<(() => void)[]>([]);
-  // Waiting for a refetch's rows (REG-3091): settled once a generation at
-  // least that new projects its rows, or fails.
   const listingWaitersRef = useRef<ListingWaiter[]>([]);
   useEffect(() => {
     const waiters = stageOneCommitWaitersRef.current;
     stageOneCommitWaitersRef.current = [];
     for (const release of waiters) release();
   }, [taggedBootstrapShell]);
-  // Read from the stage-one publish, which runs outside render: the preview
-  // projection reuses the transcripts already on screen so a REFETCH does not
-  // blank every open chat for the length of its fan-out.
   const latestBootstrapRef = useRef<BootstrapData | null>(null);
-  // The model catalog, held apart from the rows it arrived with: it is scoped
-  // to the selected target's owner (CAN-3464), so a target change refetches it
-  // alone. State and ref move together — the state drives the picker, while
-  // the ref is what an in-flight bootstrap reads when its transcripts land.
   const [modelCatalogData, setModelCatalogData] =
     useState<CloudModelCatalogData | null>(initial?.catalog ?? null);
   const modelCatalogDataRef = useRef<CloudModelCatalogData | null>(
@@ -4393,8 +3414,6 @@ export function useCloudWorkspaces({
   );
   const [catalogIdentity, setCatalogIdentity] = useState(modelLibraryIdentity);
   if (catalogIdentity !== modelLibraryIdentity) {
-    // A held access answer belongs to its account/auth generation. Withdraw
-    // it before painting another account, even while its bootstrap is delayed.
     setCatalogIdentity(modelLibraryIdentity);
     setModelCatalogData(null);
   }
@@ -4415,23 +3434,11 @@ export function useCloudWorkspaces({
     }),
     [activeWorkspaceId, activeOrganizationId],
   );
-  // The owner scope a bootstrap fetches its catalog for. A ref, so that a
-  // target change is not a bootstrap dependency (CAN-2837).
   const catalogScopeRef = useRef(catalogScope);
-  // The scope of the catalog an in-flight bootstrap is bringing, so the
-  // catalog refetch does not ask for the same one twice.
   const bootstrapCatalogScopeRef = useRef<CloudModelCatalogScope | null>(null);
-  // The held catalog the projection currently carries, or null while it
-  // carries none (nothing built yet, or the previous owner's was withdrawn).
   const projectedCatalogDataRef = useRef<CloudModelCatalogData | null>(
     initial?.catalog ?? null,
   );
-  // The chat rows the latest bootstrap listed, from its stage-one publish on:
-  // which chats name no model is known before any transcript lands.
-  // The workspace stream binds the session user when it opens, and the page
-  // stays mounted across an account switch or re-auth, so the stream belongs
-  // to one identity: the one whose bootstrap last settled, with the position
-  // that bootstrap was listed at.
   const streamIdentity = `${accountKey ?? ''}|${authGeneration ?? ''}`;
   const streamIdentityRef = useRef(streamIdentity);
   useEffect(() => {
@@ -4445,23 +3452,12 @@ export function useCloudWorkspaces({
   const bootstrapWorkspacesRef = useRef<readonly CloudWorkspaceSummary[]>(
     initial?.shell.workspaces ?? [],
   );
-  // Chats (local ids) whose current transcript request has not settled. Their
-  // composer is rendered read-only: a mid-turn chat would otherwise read as
-  // idle with a live composer during the fan-out.
-  // Chats the latest bootstrap listed but did not select. Their conversation
-  // bindings discover at low priority, behind the first screen's requests.
-  // A shell the page hydrated with mounts its bindings on the first render,
-  // so they start out knowing the same.
   const routeChatIdRef = useRef(
     routeChatId === undefined ? undefined : cloudChatLocalId(routeChatId),
   );
   const [transcriptPendingChatIds, setTranscriptPendingChatIds] = useState<
     readonly string[]
   >(() => initial?.pendingChatIds ?? []);
-  // Chats New Task created with a first message the shell is still sending.
-  // The send waits for the chat's conversation binding before anything of the
-  // message shows, so until that send settles the chat reads as loading, not
-  // as an empty chat: a ready binding alone does not release it.
   const firstSendChatIdsRef = useRef(new Set<string>());
   const settleFirstSendChat = useCallback((chatId: string): void => {
     if (!firstSendChatIdsRef.current.delete(chatId)) return;
@@ -4496,12 +3492,9 @@ export function useCloudWorkspaces({
   const [protocolVersionByChat, setProtocolVersionByChat] = useState<
     Readonly<Record<string, 1 | 2>>
   >({});
-  // Read by the stream-resume effect without re-running it.
   const protocolVersionByChatRef = useRef(protocolVersionByChat);
+  // eslint-disable-next-line react-hooks/refs -- callbacks read the latest value
   protocolVersionByChatRef.current = protocolVersionByChat;
-  // Partial transcript publishes intentionally update `bootstrap` per chat.
-  // Keep the operation-level rebuild gate held until the whole generation has
-  // either completed or failed.
   const [bootstrapSettlementRevision, setBootstrapSettlementRevision] =
     useState(0);
   const [answeredFileSourceRevision, setAnsweredFileSourceRevision] =
@@ -4509,10 +3502,6 @@ export function useCloudWorkspaces({
   const [terminalSessionsByChat, setTerminalSessionsByChat] = useState<
     Readonly<Record<string, TerminalCloudChat>>
   >({});
-  // The projection the surface renders: a full build of the latest bootstrap,
-  // then PATCHED in place by creates (REG-2798). State and ref move together —
-  // the state drives rendering, while the ref is what the client reads, so a
-  // stream attached in the same tick as a create already sees the new chat.
   const [baseShellState, setBaseShellState] =
     useState<RemoteControlSessionShellState | null>(
       initial?.shellState ?? null,
@@ -4522,30 +3511,19 @@ export function useCloudWorkspaces({
       optimisticPendingChatIds: [],
       liveMessages: new Map(),
     });
-  /** Chats whose web core thread runs a turn (CAN-6509); none flag off. */
   const [threadRunningChatIds, setThreadRunningChatIds] = useState<
     ReadonlySet<string>
   >(() => new Set());
-  /**
-   * The same, read by the interactions dock's activity: a chat bound from
-   * its thread has no REST stream to say a turn runs (CAN-6509).
-   */
   const threadRunningRef = useRef(new Set<string>());
-  /** Each v2 chat's activity as its binding last showed it. */
   const viewActivityRef = useRef(
     new Map<
       string,
       { readonly running: boolean; readonly attached: boolean }
     >(),
   );
-  /**
-   * Chats whose outbox holds a prompt to deliver, and chats a command waits
-   * on (CAN-6092): they keep their binding.
-   */
   const [deliveringChatIds, setDeliveringChatIds] = useState<
     ReadonlySet<string>
   >(() => new Set());
-  /** Chats whose binding still discovers or restores its outbox: bound too. */
   const [discoveringChatIds, setDiscoveringChatIds] = useState<
     ReadonlySet<string>
   >(() => new Set());
@@ -4589,9 +3567,7 @@ export function useCloudWorkspaces({
   const [awaitedChatIds, setAwaitedChatIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
-  // Counted, so overlapping commands on one chat release it once all settle.
   const bindingHoldsRef = useRef(new Map<string, number>());
-  /** Keeps `chatId` bound until the returned release runs (CAN-6092). */
   const holdBinding = useCallback((chatId: string): (() => void) => {
     const holds = bindingHoldsRef.current;
     holds.set(chatId, (holds.get(chatId) ?? 0) + 1);
@@ -4642,8 +3618,6 @@ export function useCloudWorkspaces({
       isCloudMultiRepoWorktree(shellStateRef.current, worktreeLocalId),
     [],
   );
-  // Pull requests of repository worktrees (REG-3025): only with the caller's
-  // Cloud Git gate.
   const pullRequests = useCloudPullRequests({
     enabled: enabled && cloudGitEnabled,
     scopeKey: `${accountKey ?? ''}:${String(authGeneration)}`,
@@ -4652,8 +3626,6 @@ export function useCloudWorkspaces({
     readShell: readCloudShellState,
   });
   const onPullRequestTurnEnded = pullRequests.onTurnEnded;
-  // Changed files of repository worktrees (REG-3024): read only while the
-  // Cloud Git gate is open, never waking a sandbox.
   const worktreeChanges = useCloudWorktreeChanges({
     enabled: cloudGitEnabled,
     readShell: readCloudShellState,
@@ -4669,7 +3641,6 @@ export function useCloudWorkspaces({
     readonly owner: string;
     readonly message: string;
   } | null>(null);
-  /** Says a message the lifecycle may later take back by `owner`. */
   const reportOwnedSendError = useCallback(
     (message: string, owner?: string): void => {
       sendErrorOwnerRef.current =
@@ -4678,7 +3649,6 @@ export function useCloudWorkspaces({
     },
     [],
   );
-  /** Takes back the owner's message, unless another replaced it since. */
   const clearOwnedSendError = useCallback((owner: string): void => {
     const said = sendErrorOwnerRef.current;
     if (said?.owner !== owner) return;
@@ -4687,8 +3657,6 @@ export function useCloudWorkspaces({
   }, []);
   const [modelRoutingNotice, setModelRoutingNotice] =
     useState<CloudModelRoutingNotice | null>(null);
-  // One notice per prune (REG-3042): set by the response that pruned, and
-  // gone once dismissed or once the chat's next response prunes nothing.
   const [capabilityPruneNotice, setCapabilityPruneNotice] =
     useState<CloudCapabilityPruneNotice | null>(null);
   const noteCapabilityPruned = useCallback(
@@ -4726,8 +3694,6 @@ export function useCloudWorkspaces({
   const terminalSessionsRef = useRef<
     Readonly<Record<string, TerminalCloudChat>>
   >({});
-  // Retained across failed requests so an ambiguous retry converges on the
-  // same Canopy row and Core idempotency key instead of creating a second fork.
   const forkClaimBySourceRef = useRef(new Map<string, string>());
   const forkInFlightByChatRef = useRef(
     new Map<string, Promise<CloudForkTarget>>(),
@@ -4755,38 +3721,19 @@ export function useCloudWorkspaces({
     firstMessageHistoryReloadsRef.current.clear();
     firstSendChatIdsRef.current.clear();
   }, [accountKey, authGeneration]);
-  // Per-chat model choice mirrored for the next send after immediate persistence.
   const modelByChatRef = useRef(new Map<string, string>());
-  // Successful model PATCHes newer than an in-flight bootstrap snapshot. The
-  // bootstrap applies these as overlays so a response that read the old chat
-  // row cannot visually undo a mutation that committed while it was loading.
   const modelMutationRevisionRef = useRef(0);
   const confirmedModelMutationsRef = useRef(
     new Map<string, ConfirmedModelMutation>(),
   );
-  // Live usage and compaction patches newer than an in-flight bootstrap
-  // snapshot. A rebuild hydrates usage from the transcript rows it read, so
-  // turns that finished after that read must be folded back in.
   const usageMutationRevisionRef = useRef(0);
   const confirmedUsageMutationsRef = useRef(
     new Map<number, ConfirmedUsageMutation>(),
   );
-  // Successful creates newer than an in-flight bootstrap snapshot. Transcript
-  // fan-out rebuilds the projection as each chat settles, so it must replay an
-  // entity created after that older workspace list was read.
   const shellEntityMutationRevisionRef = useRef(0);
   const confirmedShellEntityMutationsRef = useRef(
     new Map<string, ConfirmedShellEntityMutation>(),
   );
-  /**
-   * The row and transcript each chat's catalog-decided fields derive from: the
-   * latest bootstrap's rows, with the transcripts and harness bindings read so
-   * far, plus the chats created since. A chat with a pick or an accepted send
-   * of this session is left out: its summary already carries that result, and
-   * the row read before it would undo it. That chat is therefore not repaired
-   * if it was last projected while another owner's catalog was held; the next
-   * bootstrap re-reads it.
-   */
   const catalogChatSources = useCallback((): ReadonlyMap<
     string,
     CloudChatCatalogSource
@@ -4802,7 +3749,6 @@ export function useCloudWorkspaces({
           : [],
     );
     const sources = new Map<string, CloudChatCatalogSource>();
-    // Bootstrap rows last: where both name a chat, the row read later wins.
     for (const chat of [
       ...createdSinceBootstrap,
       ...bootstrapWorkspacesRef.current.flatMap((workspace) => workspace.chats),
@@ -4824,41 +3770,15 @@ export function useCloudWorkspaces({
     }
     return sources;
   }, []);
-  // Per-chat thinking override chosen via the composer; applied on the next
-  // send just like the model override above.
   const thinkingByChatRef = useRef(new Map<string, ThinkingUpdate>());
   const fastModeByChatRef = useRef(new Map<string, boolean>());
-  /** Projected ids of chats shared with this viewer (recipient side). */
   const sharedRecipientChatIdsRef = useRef(new Set<string>());
   const thinkingMutationRevisionByChatRef = useRef(new Map<string, number>());
   const fastModeMutationRevisionByChatRef = useRef(new Map<string, number>());
-  /**
-   * The model to pin when the persona default is blocked or unavailable under
-   * an org model policy and the member has not picked one — the first ALLOWED model in
-   * catalog order, matching the desktop fallback rule so the two surfaces land
-   * on the same row.
-   *
-   * `undefined` in every other case, including an unseeded default: sending no
-   * override is correct there and pinning would freeze today's default instead
-   * of following the persona.
-   *
-   * A ref, not derived state, because the send callback is created once and
-   * would otherwise capture a stale bootstrap.
-   */
   const policyFallbackModelRef = useRef<string | undefined>(
     initial?.policyFallbackModelId,
   );
-  // Per-chat capability-save chain (REG-2782). The picker's Save fires its PUT
-  // without the composer awaiting it, so the mutations are serialized here and
-  // the next send waits on the tail: a message posted right after a Save must
-  // carry the bundle that Save staged, not the previous one. Entries never
-  // reject — a failed save is reported through its own command — so a waiter
-  // only ever waits.
   const capabilitySavesRef = useRef(new Map<string, Promise<void>>());
-  // Per-chat legacy send/model chain (REG-2782). A message POST can carry a staged
-  // bundle to Core, and model PATCHes affect which model its turn uses. Keep
-  // operations in invocation order. Recovery-failure and edited-row races are
-  // undefined in v1; conversation v2 owns canonical queue admission/mutation.
   const chatOperationsRef = useRef(new Map<string, Promise<void>>());
   const followUpQueueRef = useRef<BrowserCloudFollowUpQueue | null>(null);
   const chatLeaseRef = useRef<BrowserCloudChatLease | null>(null);
@@ -4873,12 +3793,7 @@ export function useCloudWorkspaces({
   const terminalStatusRequestsRef = useRef(new Map<string, AbortController>());
   const agentSessionByChatRef = useRef(new Map<string, string>());
   const unmountedRef = useRef(false);
-  // See `ActiveArchive`: pending archives retain recovery state for rollback.
   const activeArchivesRef = useRef(new Map<string, ActiveArchive>());
-  // Queued credit holds live apart from the recovery notice: Dismiss hides
-  // the notice, but every queued row in a held chat stays unsendable until a
-  // recheck confirms funding. A release never sends; only an explicit retry
-  // does (CAN-4450).
   const [queuedCreditHolds, setQueuedCreditHolds] = useState<
     readonly QueuedCreditHoldState[]
   >([]);
@@ -4911,7 +3826,6 @@ export function useCloudWorkspaces({
     },
     [writeQueuedCreditHolds],
   );
-  /** Lifts `chatId`'s hold; with `revision`, only that hold. */
   const releaseQueuedCreditHold = useCallback(
     (chatId: string, revision?: number): void => {
       writeQueuedCreditHolds((holds) => {
@@ -4932,9 +3846,6 @@ export function useCloudWorkspaces({
       const holdRevision = queuedCreditHoldsRef.current.find(
         (hold) => hold.chatId === chatId,
       )?.revision;
-      // The org pool that can fund this chat is its workspace owner's
-      // (CAN-3463), so recovery asks about that workspace. A chat not yet in
-      // the snapshot (a create still settling) asks about the wallet only.
       const workspace = latestBootstrapRef.current?.workspaces.find(
         (workspace) =>
           workspace.chats.some(
@@ -4944,10 +3855,6 @@ export function useCloudWorkspaces({
           ),
       );
       const workspaceExternalId = workspace?.externalId;
-      // The typed refusal remains retryable when recovery metadata is
-      // unavailable; a queued hold stays until a recheck confirms funding.
-      // The shared read bounds a hung request (15 s), which settles the same
-      // way as a failed one.
       const recovery = await readSendFunding(
         workspaceExternalId
           ? cloudWorkspaceLocalId(workspaceExternalId)
@@ -4974,8 +3881,6 @@ export function useCloudWorkspaces({
           ))
       )
         return;
-      // Only the hold this recheck started under may change: a newer
-      // refusal or an account switch replaced it.
       if (holdRevision !== undefined && recovery.funded) {
         releaseQueuedCreditHold(chatId, holdRevision);
       }
@@ -5023,8 +3928,6 @@ export function useCloudWorkspaces({
       creditRecoveryChatIdRef.current = chatId;
       creditRecoveryOriginRef.current = origin;
       creditRecoveryCommandIdRef.current = commandId ?? null;
-      // A 402 reached the fallback: say whether the pre-send gate saw this
-      // send (CAN-7493), and forget every memoized funded answer.
       clearSendFundingMemo();
       const refusedWorkspace = latestBootstrapRef.current?.workspaces.find(
         (workspace) =>
@@ -5076,8 +3979,6 @@ export function useCloudWorkspaces({
       try {
         bound.resource.retargetCreditHeldDeliveries(modelId);
       } catch (error) {
-        // A binding that closed meanwhile keeps its rows; their Retry is
-        // refused again and the notice offers the key once more.
         creditHoldLogger.warn('retarget_credit_held_failed', {
           chatId: localChatId,
           error: error instanceof Error ? error.message : String(error),
@@ -5086,7 +3987,6 @@ export function useCloudWorkspaces({
     },
     [releaseQueuedCreditHold],
   );
-  /** Funding may have changed: recheck the notice's chat and every hold. */
   const recheckCreditRecovery = useCallback((): void => {
     const chatIds = new Set(
       queuedCreditHoldsRef.current.map((hold) => hold.chatId),
@@ -5123,9 +4023,6 @@ export function useCloudWorkspaces({
       document.removeEventListener('visibilitychange', recheck);
     };
   }, [creditRecovery, refreshCreditRecovery]);
-  // A hold whose notice was dismissed, or that belongs to another chat, keeps
-  // rechecking on the notice's triggers. Funding added elsewhere is seen only
-  // when one of them fires: there is no realtime funding signal.
   const creditRecoveryChatId = creditRecovery?.chatId;
   useEffect(() => {
     const unattended = queuedCreditHolds.filter(
@@ -5143,14 +4040,10 @@ export function useCloudWorkspaces({
       document.removeEventListener('visibilitychange', recheck);
     };
   }, [creditRecoveryChatId, queuedCreditHolds, refreshCreditRecovery]);
-  // Holds belong to one account and session: a switch drops them, and a late
-  // recheck from before it finds no matching revision.
   useEffect(() => {
     writeQueuedCreditHolds((holds) => (holds.length === 0 ? holds : []));
     if (creditRecoveryOriginRef.current === 'queue') dismissCreditRecovery();
   }, [streamIdentity, writeQueuedCreditHolds, dismissCreditRecovery]);
-  // A removed chat no longer owns a recovery hold. Retiring it also fences
-  // replies to a previous incarnation of the chat from releasing a new hold.
   useEffect(() => {
     if (baseShellState === null) return;
     const chatIds = new Set(
@@ -5172,8 +4065,6 @@ export function useCloudWorkspaces({
       return retained.length === holds.length ? holds : retained;
     });
   }, [baseShellState, writeQueuedCreditHolds, dismissCreditRecovery]);
-  // Expected local title for chats awaiting background naming. A refresh may
-  // advance only the title it last applied, preserving concurrent user edits.
   const pendingTitleUpgradesRef = useRef(new Map<string, string>());
   const unnamedChatsRef = useRef(new Set<string>());
   const titleRefreshesRef = useRef(new Map<string, AbortController>());
@@ -5182,29 +4073,6 @@ export function useCloudWorkspaces({
     titleRefreshesRef.current.delete(chatId);
     pendingTitleUpgradesRef.current.delete(chatId);
   }, []);
-  // The shell follows every fulfilled Archive Session with an id-less
-  // `scope:overview` refresh (`RemoteControlShell.handleArchiveWorktree`): on the
-  // desktop leg that snapshot is what takes the row off the list. The page
-  // routes an id-less command here whenever the desktop half is not on screen
-  // (`chat-page.tsx`, `idLessFallback`), and here a confirmed archive has
-  // ALREADY reconciled the projection — honouring the refresh would rebuild
-  // the client, and every stream open on it, for nothing (CAN-2837). The same
-  // holds for the refresh that follows a repository worktree's label, Hide or
-  // Show (`RemoteControlShell.handleUpdateWorktree`), whose answer is patched in
-  // (REG-3022); a rebuild there also re-reads every transcript, and one whose
-  // turn the page holds only live then lists each message twice. Armed by a
-  // confirmed archive or a patched worktree edit, consumed by the next
-  // overview request, and cleared by any other bus command so a genuine
-  // refresh is never swallowed.
-  //
-  // The follow-up carries nothing that ties it to its command (no target, the
-  // same `{scope, refresh}` payload every overview refresh uses), so it is
-  // recognised by WHEN it arrives: the shell dispatches it from the command's
-  // own continuation, within the task that answered the command.
-  // The timer bounds the answer to that task. With a desktop leg on screen the
-  // page routes the follow-up there instead and it never reaches this hook;
-  // an answer left armed would then swallow the next genuine overview request
-  // (the desktop leg gone, a rename's refresh), so it expires on its own.
   const reconciledOverviewRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
   );
@@ -5219,10 +4087,7 @@ export function useCloudWorkspaces({
       reconciledOverviewRef.current = null;
     }, 0);
   }, [disarmReconciledOverview]);
-  // See `ChatRetirement`. Written by `retireChats` / `restoreRetiredChats` /
-  // a confirmed archive, read by the send continuation.
   const retirementByChatRef = useRef(new Map<string, ChatRetirement>());
-  // Chat creates on the wire may still land inside an active archive.
   const pendingChatCreatesRef = useRef(new Set<ChatCreate>());
   const markRetirement = useCallback(
     (chatId: string, retired: boolean): void => {
@@ -5266,7 +4131,6 @@ export function useCloudWorkspaces({
         now: () => Date.now(),
       });
     } catch {
-      // Browser storage is a best-effort cross-tab guardrail.
       return null;
     }
     return chatLeaseRef.current;
@@ -5308,22 +4172,8 @@ export function useCloudWorkspaces({
     },
     [chatLease, stopLeaseRefresh],
   );
-  // Highest capability-state version applied per chat (REG-2782). The server
-  // stamps every capability-state answer — the capabilities PUT and the
-  // messages POST alike — with the database version it holds, so the two are
-  // ordered against each other by that number rather than by which one the
-  // network happens to deliver last. A response below the high-water mark is
-  // stale and dropped; a response at or above it is the newer state and wins,
-  // even when a save resolved while its POST was still in flight.
   const capabilityStateVersionRef = useRef(new Map<string, number>());
-  // Every command id sendCommand has resolved, surfaced through the state
-  // prop: the shell's "waited command" machinery (New Task control hydration,
-  // create/refresh reconciliation) polls state.completedCommandIds instead of
-  // trusting the returned promise alone. Bounded tail like the relay's.
   const [completedCommandIds, setCompletedCommandIds] = useState<string[]>([]);
-  // A create can commit server-side while its response is lost. Hold the UUID
-  // across a retry of the same draft so the unique workspace row is the claim,
-  // just as optimistic chat ids make chat creation idempotent.
   const workspaceCreateClaimRef = useRef<{
     readonly name: string;
     readonly blueprintSeedKey: string;
@@ -5333,10 +4183,6 @@ export function useCloudWorkspaces({
   const recordCompletedCommand = useCallback((commandId: string): void => {
     setCompletedCommandIds((prev) => [...prev.slice(-49), commandId]);
   }, []);
-  // Terminal failures of commands that answered before their work finished,
-  // surfaced through the state prop the shell's waited-command machinery
-  // reads (`failedCommandErrors`). Today only a repository New Task whose
-  // pending worktree never produced its first chat (REG-3022). Bounded tail.
   const [failedCommandErrors, setFailedCommandErrors] = useState<
     Readonly<Record<string, string>>
   >({});
@@ -5349,10 +4195,6 @@ export function useCloudWorkspaces({
     },
     [],
   );
-  // How each project executes (REG-3021), keyed by local id: projects created
-  // since the last bootstrap, which the bootstrap rows then extend. The ref is
-  // what the command guard reads, so a project created in this tick is
-  // already refused before the state that renders it commits.
   const [createdWorkspaceExecution, setCreatedWorkspaceExecution] = useState<
     Readonly<Record<string, CloudWorkspaceExecutionSummary | null>>
   >({});
@@ -5376,10 +4218,11 @@ export function useCloudWorkspaces({
     [],
   );
 
-  // Read through refs so `applyShellState` keeps one identity.
   const accountKeyRef = useRef(accountKey);
+  // eslint-disable-next-line react-hooks/refs -- callbacks read the latest value
   accountKeyRef.current = accountKey;
   const terminalRuntimeRef = useRef(terminalRuntime);
+  // eslint-disable-next-line react-hooks/refs -- callbacks read the latest value
   terminalRuntimeRef.current = terminalRuntime;
 
   const applyShellState = useCallback(
@@ -5416,9 +4259,6 @@ export function useCloudWorkspaces({
       }
       const migrationAccountKey = accountKeyRef.current;
       if (next !== null && migrationAccountKey) {
-        // A worktree the listing now shows in another project was moved by
-        // an Add repository combine: it lands there fresh, so what this
-        // browser kept under the old project is discarded.
         const before =
           shellStateRef.current === null
             ? null
@@ -5433,16 +4273,12 @@ export function useCloudWorkspaces({
         };
         for (const move of movedCloudWorktrees(scope, before, next.worktrees)) {
           discardMovedCloudWorktreeClientState({ ...scope, ...move });
-          // shortcut: keyed by worktree, so a fresh terminal another tab
-          // already opened there loses its saved copy until that tab's next
-          // save; key the discard by project if that ever matters.
           void terminalRuntimeRef.current
             ?.purgeWorktrees([move.worktreeLocalId])
-            .catch(() => {
-              // Best effort: nothing reads the old project's history again.
-            });
+            .catch(() => {});
         }
       }
+      // eslint-disable-next-line react-hooks/immutability -- the ref mirrors the state set below
       shellStateRef.current = next;
       setBaseShellState(next);
     },
@@ -5462,13 +4298,6 @@ export function useCloudWorkspaces({
     [],
   );
 
-  /**
-   * Apply a create patch. The patches are pure and guarded against re-applying
-   * an entity the projection already has, so a retried command cannot duplicate
-   * a row. Reports `false` when there is nothing to patch yet (the bootstrap is
-   * still in flight, or failed) — the caller then refetches, because a create
-   * with no projection to land in would otherwise be invisible.
-   */
   const patchShellState = useCallback(
     (
       patch: (
@@ -5488,18 +4317,7 @@ export function useCloudWorkspaces({
     },
     [applyShellState, followUpQueue],
   );
-  /**
-   * The highest DTO revision applied per repository worktree (REG-3022),
-   * including the one whose answer took the row away. A row gone from the
-   * projection has no revision of its own to order against, so without this
-   * a late, older answer would put it back.
-   */
   const worktreeRevisionFloorRef = useRef(new Map<string, number>());
-  /**
-   * The worktree lifecycle (REG-3022 C7) keeps every worktree answer this
-   * page applies, and archives repository worktrees and reads a project
-   * archive's refusal on the page's behalf. Bound once that hook runs below.
-   */
   const worktreeLifecycleRef = useRef<Pick<
     CloudWorktreeLifecycleState,
     | 'archiveRepositoryWorktree'
@@ -5508,33 +4326,16 @@ export function useCloudWorkspaces({
     | 'lifecycle'
     | 'readWorktree'
   > | null>(null);
-  /** The create follow (B9), for the lifecycle hook that runs before it. */
   const worktreeCreationControlRef = useRef<CloudWorktreeCreationControl>({
     follow: () => undefined,
     abandon: () => undefined,
     holds: () => false,
   });
 
-  /**
-   * Put a repository worktree answer on screen (REG-3022): a create, a
-   * metadata PATCH, a pending create's read, or the worktree a chat read
-   * carries. Ordered by the DTO `revision` (D15), so an older answer never
-   * rolls a row back, and recorded as a confirmed mutation so a bootstrap
-   * that read the listing before it cannot drop it.
-   *
-   * A row that is no longer active leaves, and an archive tombstone is
-   * recorded for it, so neither a stale bootstrap nor a late chat insert can
-   * bring it back. Every tombstone that covers the row or its project is
-   * replayed over the patch for the same reason. Reports whether a projection
-   * took the answer.
-   */
   const patchWorktreeRow = useCallback(
     (worktree: CloudWorktreeSummaryDto): boolean => {
       const worktreeLocalId = cloudWorktreeLocalId(worktree.externalId);
       const workspaceLocalId = cloudWorkspaceLocalId(worktree.workspaceId);
-      // Bootstrap and live projections can advance the canonical row without
-      // going through this callback. Reject an older DTO before recording a
-      // floor or tombstone: the row patch alone cannot undo those side effects.
       const projectedRevision = shellStateRef.current?.worktrees.find(
         (row) =>
           row.localId === worktreeLocalId &&
@@ -5557,10 +4358,6 @@ export function useCloudWorkspaces({
         worktreeLocalId,
         mode: 'archive',
       });
-      // An archive this page is still waiting out holds the row off screen
-      // (REG-3022 C7): an answer that still shows it live (a chat read
-      // during the job) must not put it back. Not recorded as a floor, so
-      // the archive's own answer can still restore the row if it blocks.
       if (
         worktree.lifecycle === 'active' &&
         activeArchivesRef.current.get(removedKey)?.confirmed === false
@@ -5586,8 +4383,6 @@ export function useCloudWorkspaces({
           revision,
         });
       } else {
-        // Newer than the answer that took the row away: restored. Only
-        // answers record a repository row's removal, so this one stands.
         mutations.delete(removedKey);
         if (!mutations.has(projectKey)) {
           mutations.set(worktreeKey, { revision, kind: 'worktree', worktree });
@@ -5614,8 +4409,6 @@ export function useCloudWorkspaces({
     [patchShellState],
   );
 
-  // The live typed client also owns the root-to-chat pins used by read/save.
-  // It is set after the client memo commits, before any Files interaction.
   const clientRef = useRef<CloudCanopyClient | null>(null);
   const boundConversationsRef = useRef(new Map<string, BoundConversation>());
   const retryConversation = useCallback((chatId: string): void => {
@@ -5629,7 +4422,6 @@ export function useCloudWorkspaces({
       .get(chatId)
       ?.resource.dismissOlderPageError?.();
   }, []);
-  // A chat left behind drops its older page failure (CAN-6924).
   const shownRouteChatId =
     routeChatId === undefined ? undefined : cloudChatLocalId(routeChatId);
   useEffect(
@@ -5649,12 +4441,10 @@ export function useCloudWorkspaces({
     authoredRequestIds.clear();
     return () => authoredRequestIds.clear();
   }, [accountKey, authGeneration]);
-  // A withdrawn capability belongs to the account whose chat pruned it.
   useEffect(
     () => clearCloudCapabilityWithdrawals,
     [accountKey, authGeneration],
   );
-  // Cloud Subagents reads (CAN-5206) belong to one account and generation.
   useCloudSubagentStoreAccountScope(accountKey, authGeneration);
   const v2ProvisionalKeysRef = useRef(new Map<string, string>());
   const v2SideEffectMapperStatesRef = useRef(new Map<string, MapperState>());
@@ -5662,10 +4452,6 @@ export function useCloudWorkspaces({
     () => createConversationV2FailureTracker(),
     [],
   );
-  // The composer took a refused send's draft back: its failed row goes, as
-  // on desktop (CAN-6401). Until the chat's binding has restored its outbox
-  // the store keeps asking; a row retried meanwhile, or refused again on a
-  // later attempt, keeps its row.
   useEffect(
     () =>
       conversationV2SendRefusals.handleRecovered((chatId, refusal) => {
@@ -5704,8 +4490,6 @@ export function useCloudWorkspaces({
       if (current?.view.hostStatus === 'error') {
         return current.resource.rediscover().then(() => {
           const refreshed = boundConversationsRef.current.get(chatId);
-          // The binding effect that refreshes the ref can lag rediscover(),
-          // so read the resource itself when it is still the bound one.
           if (refreshed === current) {
             current.view = current.resource.getSnapshot();
           }
@@ -5725,7 +4509,6 @@ export function useCloudWorkspaces({
       }
       return new Promise<BoundConversation>((resolve, reject) => {
         const waiters = bindingWaitersRef.current.get(chatId) ?? new Set();
-        // A chat a command waits on binds even while hidden (CAN-6092).
         const release = holdBinding(chatId);
         const finish = (result: BoundConversation | Error): void => {
           clearTimeout(timeout);
@@ -5759,9 +4542,6 @@ export function useCloudWorkspaces({
     [followUpQueue, patchShellState],
   );
 
-  // The operation-level rebuild gate: held from `requestReload` until the
-  // refetched generation has settled, awaited by every path that must not
-  // run against a projection about to be replaced (sends, queue drains).
   const rebuildGateRef = useRef<{
     readonly promise: Promise<void>;
     readonly release: () => void;
@@ -5786,13 +4566,7 @@ export function useCloudWorkspaces({
       entryId?: string,
       cancelCurrent = false,
     ): Promise<void> => {
-      // A drain parked for a rebuild runs once the refetched projection is in
-      // (as sends do), and a chat with no row on this page takes no more turns
-      // from it: an archive can have removed the chat between the moment a
-      // drain was decided and the moment it runs (CAN-2837).
       await awaitRebuild();
-      // A credit hold blocks every row in its chat, including rows behind
-      // the refused head; a funded hold sends only on an explicit retry.
       if (queuedCreditHoldsRef.current.some((hold) => hold.chatId === chatId))
         return;
       const projection = shellStateRef.current;
@@ -5872,9 +4646,6 @@ export function useCloudWorkspaces({
                 }
                 if (!unmountedRef.current) setSendError(null);
               }
-              // The cancel response only acknowledges Core's request. Wait for
-              // the old stream to close so its late finish cannot settle the
-              // promoted turn.
               const terminalError = await terminalPromise;
               if (terminalError !== undefined) throw terminalError;
             }
@@ -5931,8 +4702,6 @@ export function useCloudWorkspaces({
     ],
   );
 
-  // A held row outlives the page (CAN-4396): put this account's saved rows
-  // back in their chats' queues, still waiting for their explicit retry.
   const restoredHeldFollowUpsRef = useRef(new Set<string>());
   useEffect(() => {
     restoredHeldFollowUpsRef.current.clear();
@@ -5960,8 +4729,6 @@ export function useCloudWorkspaces({
       });
       publishFollowUpQueue(row.chatId);
     }
-    // Credit and legacy rows reconcile funding before enabling Retry. Known
-    // model-policy refusals retain their existing retry behavior at any balance.
     for (const chatId of restoredChatIds) {
       holdQueuedCredits(chatId);
       void refreshCreditRecovery(chatId);
@@ -5975,7 +4742,6 @@ export function useCloudWorkspaces({
     refreshCreditRecovery,
   ]);
 
-  /** A held row's saved copy follows its edits and leaves with it. */
   const syncHeldFollowUp = useCallback(
     (
       chatId: string,
@@ -6008,7 +4774,6 @@ export function useCloudWorkspaces({
       readonly entryId: string;
     }): Promise<void> => {
       const chatId = toCloudChatLocalId(args.chatId);
-      // Clearing a held chat's last row leaves nothing for its hold to guard.
       const releaseIfCleared = (): void => {
         const rows = shellStateRef.current?.chatSummaries.find(
           (summary) => summary.chatId === chatId,
@@ -6158,8 +4923,6 @@ export function useCloudWorkspaces({
       readonly entryId: string;
     }): Promise<void> => {
       const chatId = toCloudChatLocalId(args.chatId);
-      // A held row never sends from this attempt, even when the recheck it
-      // starts finds credits: the next explicit Retry sends (CAN-4450).
       if (queuedCreditHoldsRef.current.some((hold) => hold.chatId === chatId)) {
         void refreshCreditRecovery(chatId);
         return;
@@ -6189,11 +4952,6 @@ export function useCloudWorkspaces({
     [refreshCreditRecovery, runQueueDrain],
   );
 
-  /**
-   * Apply the worktree a chat read carries (REG-3022): `GET /cloud/chats/<id>`
-   * answers a repository chat's worktree beside it, which is how a branch
-   * renamed after the first turn reaches the row without a listing.
-   */
   const applyChatReadWorktree = useCallback(
     (value: unknown): void => {
       if (value === undefined) return;
@@ -6203,11 +4961,6 @@ export function useCloudWorkspaces({
     [patchWorktreeRow],
   );
 
-  // Naming can trail a fast turn: the initial Core message read has a 60s
-  // deadline and title inference adds up to 10s. Read at most eight times over
-  // 90s, with a 100s hard deadline including fetches. Keep reading after an
-  // intermediate derived title; only our own last-applied title may advance.
-  // A repository chat's read also carries its worktree, applied as it comes.
   const collectTitleUpgrade = useCallback(
     (chatId: string, chatExternalId: string): void => {
       let expectedTitle = pendingTitleUpgradesRef.current.get(chatId);
@@ -6290,9 +5043,6 @@ export function useCloudWorkspaces({
     [applyChatReadWorktree, patchShellState],
   );
 
-  // Repository rows (REG-3022) whose branch the server may still rename after
-  // a first turn (D7), keyed by the chat whose turn does it, with the branch
-  // the row showed when the worktree was created.
   const pendingWorktreeUpgradesRef = useRef(new Map<string, string>());
   const worktreeRefreshesRef = useRef(new Map<string, AbortController>());
   const cancelWorktreeRefresh = useCallback((chatId: string): void => {
@@ -6312,7 +5062,6 @@ export function useCloudWorkspaces({
     },
     [],
   );
-  /** Expect a branch rename on this chat's row after its first turn. */
   const armWorktreeUpgrade = useCallback(
     (chatId: string): void => {
       const branch = worktreeBranchOfChat(chatId);
@@ -6322,12 +5071,6 @@ export function useCloudWorkspaces({
     },
     [worktreeBranchOfChat],
   );
-  /**
-   * Once an armed chat's turn ends, read the chat (and with it its worktree)
-   * on the title cadence until the row's branch moves on from the one armed,
-   * or the cadence ends. A read the title collector already makes for the
-   * same chat is not made twice: that collector applies the worktree too.
-   */
   const collectWorktreeUpgrade = useCallback(
     (chatId: string): void => {
       const armedBranch = pendingWorktreeUpgradesRef.current.get(chatId);
@@ -6354,8 +5097,6 @@ export function useCloudWorkspaces({
           )?.worktreeLocalId;
           try {
             if (webCore !== null && worktreeLocalId !== undefined) {
-              // The worktree alone, over the web core (CAN-6092); a
-              // repository row's id is its CloudWorktree's.
               const body = await requestWorktreeRead(
                 webCore,
                 cloudExternalIdOf(worktreeLocalId),
@@ -6410,8 +5151,6 @@ export function useCloudWorkspaces({
           `/cloud/chats/${encodeURIComponent(chatExternalId)}/messages?statusOnly=true`,
           { signal: controller.signal },
         );
-        // During a rolling deployment an older server ignores statusOnly and
-        // returns the complete bootstrap. Accept only that recognizable shape.
         const statusSession =
           latest.sourceAgentSessionId ??
           (Array.isArray(latest.messages)
@@ -6484,8 +5223,6 @@ export function useCloudWorkspaces({
       refreshWorktreeChangesAfterTurn(chatId);
       collectTitleUpgrade(chatId, cloudExternalIdOf(chatId));
       collectWorktreeUpgrade(chatId);
-      // M3: a finished turn may have committed or pushed; refresh the PR of
-      // a repository worktree whose card has been shown.
       const turnWorktree = shellStateRef.current?.chatSummaries.find(
         (summary) => summary.chatId === chatId,
       )?.worktreeLocalId;
@@ -6515,7 +5252,6 @@ export function useCloudWorkspaces({
       stopLeaseRefresh,
     ],
   );
-  /** A recorded answer or a turn end: the Files source reads again. */
   const handleTurnAnswered = useCallback((): void => {
     setAnsweredFileSourceRevision((revision) => revision + 1);
   }, []);
@@ -6554,8 +5290,6 @@ export function useCloudWorkspaces({
     },
     [turnEnd, turnEndReactions],
   );
-  // Files tab data: live or saved files projected into the shell state's fileRoots
-  // + fileTree records (the activity panel reads state, not client queries).
   const [fileRoots, setFileRoots] = useState<RemoteControlFileRootEntity[]>([]);
   const [fileTree, setFileTree] = useState<
     Record<string, RemoteControlFileTreeNode[]>
@@ -6570,8 +5304,6 @@ export function useCloudWorkspaces({
   const [fileSavedCopies, setFileSavedCopies] = useState<
     Record<string, RemoteControlSavedCopiesStatus>
   >({});
-  // Object identity is the source epoch. Resetting a root never reuses an
-  // epoch, so pending work cannot become current again after cache reset.
   const fileSourceByRootRef = useRef(
     new Map<
       string,
@@ -6595,8 +5327,6 @@ export function useCloudWorkspaces({
     [],
   );
 
-  // A newer request supersedes only the same composite cache key. Distinct
-  // directories may resolve in either order and must both remain cached.
   const fileLoadGenerationByCacheKeyRef = useRef(new Map<string, number>());
   const fileRequestSequenceRef = useRef(0);
 
@@ -6652,8 +5382,6 @@ export function useCloudWorkspaces({
     [setSavedCopies],
   );
 
-  // Declared ahead of the bootstrap so a commit that changes both the target
-  // and a bootstrap dependency fetches the catalog for the new owner.
   useEffect(() => {
     catalogScopeRef.current = catalogScope;
   }, [catalogScope]);
@@ -6691,18 +5419,6 @@ export function useCloudWorkspaces({
     const activityRevisionsAtStart = new Map(
       streamActivityRevisionByChatRef.current,
     );
-    /**
-     * Develop's REG-2922 debug-activity rebuild, lifted verbatim out of the
-     * single `fetchBootstrap().then()` body it used to live in.
-     *
-     * It is transcript-derived, and this branch commits the shell BEFORE the
-     * transcripts land, so it runs only on the final commit — the one that
-     * corresponds to the completed bootstrap it was written against. Running it
-     * on the stage-one preview would rebuild from empty `messagesByChat` and
-     * drop every observation; running it per settled chat would rebuild
-     * repeatedly from a partial fan-out, which the "cannot replace observations
-     * received after it started" merge below assumes does not happen.
-     */
     const rebuildDebugActivity = (data: BootstrapData): void => {
       debugCreatedChatsRef.current.clear();
       const nextDebugActivity = new Map<string, CloudChatDebugActivity>();
@@ -6740,7 +5456,6 @@ export function useCloudWorkspaces({
           nextDebugActivity.set(chatId, {
             ...(latestClientRequestId ? { latestClientRequestId } : {}),
             ...(lastTurnId ? { lastTurnId } : {}),
-            // A previous turn's settlement does not establish this turn's liveness.
             ...(lastTurnId &&
             lastTurnId !== debugActivityRef.current.get(chatId)?.lastTurnId
               ? { streamSettled: false }
@@ -6761,8 +5476,6 @@ export function useCloudWorkspaces({
             : {}),
         });
       }
-      // A refresh cannot replace observations received after it started,
-      // or disprove prior observations when a chat's liveness is unknown.
       for (const [chatId, activity] of debugActivityRef.current) {
         const observedAfterRequest =
           (debugActivityRevisionByChatRef.current.get(chatId) ?? 0) !==
@@ -6782,14 +5495,6 @@ export function useCloudWorkspaces({
       }
       debugActivityRef.current = nextDebugActivity;
     };
-    /**
-     * Re-apply the model changes confirmed after this request began, which the
-     * rebuilt-from-server projection would otherwise revert.
-     *
-     * `prune` is false for the stage-one preview: that commit is thrown away
-     * by stage two, so dropping the settled entries there would leave the
-     * authoritative rebuild with nothing to replay and flip the chip back.
-     */
     const replayConfirmedModelMutations = (
       state: RemoteControlSessionShellState,
       catalog: ModelCatalog,
@@ -6840,8 +5545,6 @@ export function useCloudWorkspaces({
           continue;
         }
         if (mutation.revision > shellEntityRevisionAtStart) {
-          // Insertion order is replay order, so an archive recorded after a
-          // create removes what that create put back.
           next =
             mutation.kind === 'workspace'
               ? patchShellStateWithWorkspace(next, mutation.workspace, catalog)
@@ -6867,13 +5570,6 @@ export function useCloudWorkspaces({
       }
       return next;
     };
-    /**
-     * Usage folds are additive, so unlike the model and entity overlays a
-     * replay must not re-add a turn the fetched transcript already contains.
-     * A turn is matched to its persisted row by `sourceKey`; a compaction is
-     * superseded once a later turn hydrated. Unmatched turns stay recorded
-     * until a transcript carries their row.
-     */
     const replayConfirmedUsageMutations = (
       state: RemoteControlSessionShellState,
       catalog: ModelCatalog,
@@ -6898,9 +5594,6 @@ export function useCloudWorkspaces({
         mutation.kind === 'turn' &&
         mutation.turn.sourceKey !== undefined &&
         sourceKeysOf(mutation.chatId).has(mutation.turn.sourceKey);
-      // A turn the rebuilt transcript already accounts for: matched by row,
-      // or (with no source key to match on) finished before this request read
-      // the transcript. Any such turn supersedes an earlier compaction.
       const isSettledTurn = (mutation: ConfirmedUsageMutation): boolean =>
         mutation.kind === 'turn' &&
         (isHydratedTurn(mutation) ||
@@ -6951,14 +5644,6 @@ export function useCloudWorkspaces({
         readonly settledChatId?: string;
       },
     ): void => {
-      // Projected here, not in a memo: creates patch this state in place, and a
-      // memo would recompute (and so discard) every patch. A refetch rebuilds
-      // from the server, then reapplies model mutations confirmed after that
-      // request began. The catalog is the one HELD, not the one this request
-      // fetched: the target may have moved to another owner while the
-      // transcripts loaded, and its catalog refetch has then already landed.
-      // If that refetch is still out, the held catalog only derives what each
-      // chat is running and is withdrawn before the publish below.
       const heldCatalogProjection = heldModelCatalogProjectionOf(
         modelCatalogDataRef.current,
         catalogScopeRef.current,
@@ -7104,11 +5789,6 @@ export function useCloudWorkspaces({
         followUpQueue(),
         (clientRequestId) => v2UserMessageIdsRef.current.get(clientRequestId),
       );
-      // Degraded chats are keyed by the chats the SNAPSHOT listed, but the
-      // projection above is what decides which chats exist on this page: an
-      // archive tombstone can have removed some of them (CAN-2837). A chat
-      // with no row must not count as sidebar activity, so the map is
-      // narrowed to the projected chats before anything below reads it.
       const projectedChatIds = new Set(
         nextShellState.chatSummaries.map((chat) => chat.chatId),
       );
@@ -7173,10 +5853,6 @@ export function useCloudWorkspaces({
       latestBootstrapRef.current = resolvedData;
       terminalSessionsRef.current = terminalSessionsByChat;
       setTerminalSessionsByChat(terminalSessionsByChat);
-      // Use a policy-filtered override for a blocked or unavailable default;
-      // a genuinely unset default still leaves Core in charge (REG-2922).
-      // Only when the default is BLOCKED, never when it is merely
-      // unseeded — see `policyFallbackModelRef`.
       policyFallbackModelRef.current =
         heldCatalogProjection.policyFallbackModelId;
       setStreamingActivity((current) => {
@@ -7201,8 +5877,6 @@ export function useCloudWorkspaces({
           ),
         };
       });
-      // `projectedCatalogDataRef` is left alone: an offered catalog is already
-      // the one projected, and a withdrawn projection stays withdrawn.
       applyShellState(
         heldCatalogProjection.offered
           ? nextShellState
@@ -7211,7 +5885,6 @@ export function useCloudWorkspaces({
               catalogChatSources(),
             ),
       );
-      // Replace cached aliases only alongside this refresh's authoritative history.
       for (const [chatId, revision] of firstMessageHistoryReloadsRef.current) {
         const externalId = cloudExternalIdOf(chatId);
         if (
@@ -7222,7 +5895,6 @@ export function useCloudWorkspaces({
         )
           continue;
         firstMessageHistoryReloadsRef.current.delete(chatId);
-        // V2's binding owns its canonical transcript, not this legacy history read.
         if (data.v2ChatsByExternalId[externalId] !== true)
           replaceConversationTranscript(chatId);
       }
@@ -7231,7 +5903,6 @@ export function useCloudWorkspaces({
           current.filter((chatId) => chatId !== options.settledChatId),
         );
       } else if (options.final) {
-        // A chat the reconnect held stays gated until it is read.
         setTranscriptPendingChatIds((current) =>
           current.filter(
             (chatId) =>
@@ -7270,7 +5941,6 @@ export function useCloudWorkspaces({
     const requestedCatalogScope = catalogScopeRef.current;
     bootstrapCatalogScopeRef.current = requestedCatalogScope;
     const backgroundTranscripts = createBackgroundTranscriptCoalescer();
-    // The first bootstrap starts from the stage one the page hydrated with.
     const firstScreenShell = firstScreenShellRef.current;
     firstScreenShellRef.current = null;
     const pendingFirstScreen = pendingFirstScreenRef.current;
@@ -7282,8 +5952,6 @@ export function useCloudWorkspaces({
         requestedCatalogScope,
         webCoreEnabledRef.current ? awaitWebCore : null,
       );
-    // Stage one built from first-screen reads that landed after mount: its
-    // bindings mount with it, after this run, and must discover first.
     let stageOneLandedLate = false;
     void (
       firstScreenShell !== null &&
@@ -7305,9 +5973,6 @@ export function useCloudWorkspaces({
       .then((fetchedShell) => {
         if (cancelled) return null;
         bootstrapCatalogScopeRef.current = null;
-        // The target may have moved to another owner while this request was
-        // out. A catalog already held for that owner outranks the one this
-        // request fetched for the previous one.
         const heldCatalog = modelCatalogDataRef.current;
         const catalogData =
           heldCatalog !== null &&
@@ -7342,9 +6007,6 @@ export function useCloudWorkspaces({
             continuedChatSummaryByChatRef.current,
           ),
         };
-        // The chrome commits HERE, once the requests already carry
-        // everything it renders. Transcripts and terminal sessions land in the
-        // follow-up commit below.
         policyFallbackModelRef.current =
           heldCatalogProjection.policyFallbackModelId;
         setTaggedBootstrapShell({ accountKey, shell: projectedShell });
@@ -7353,17 +6015,11 @@ export function useCloudWorkspaces({
         listedRealtimeCursor = projectedShell.realtimeCursor;
         listedRealtimeStream = projectedShell.realtimeStream;
         const previous = latestBootstrapRef.current;
-        // Every transcript request gates its chat until that generation's
-        // messages and stream-liveness state publish. Cached messages remain on
-        // screen during a refetch, but are not authoritative enough to send
-        // against until the current request settles.
         const pendingChatIds = projectedShell.workspaces.flatMap((workspace) =>
           workspace.chats.map((chat) => cloudChatLocalId(chat.externalId)),
         );
         setTranscriptPendingChatIds(pendingChatIds);
         const previewCatalog = heldCatalogProjection.catalog;
-        // Reuses the transcripts already held, so a refetch re-projects the
-        // rows without blanking any open chat while its fan-out runs.
         const transcripts = previous ?? EMPTY_BOOTSTRAP_TRANSCRIPTS;
         let previewShellState = buildCloudShellState(
           projectedShell.workspaces,
@@ -7417,12 +6073,7 @@ export function useCloudWorkspaces({
           reloadNonce,
           true,
         );
-        // A chat already opened is the one on screen; it leads the fan-out
-        // over the selection the browser restored.
         const earlyActivations = earlyActivationsRef.current;
-        // Without a remembered tab, the row's own chat: a Cowork task's
-        // task chat, or a repository worktree's first tab (REG-3022), whose
-        // row id names the worktree rather than any chat.
         const rowOwnerChatId = (
           worktreeLocalId: string,
         ): string | undefined => {
@@ -7474,7 +6125,6 @@ export function useCloudWorkspaces({
                   lazy: fanOut === 'lazy' && previous !== null,
                   registerActivation: (activate) => {
                     activateTranscriptRef.current = (chatId) => {
-                      // An opened chat shows its transcript the moment it lands.
                       openedChatIdsRef.current.add(chatId);
                       activatedChatIds.add(chatId);
                       backgroundTranscripts.flush();
@@ -7483,12 +6133,7 @@ export function useCloudWorkspaces({
                     showTranscriptRef.current = (chatId) => {
                       activate(chatId, 'low');
                     };
-                    // Shown rows are watched afresh per fan-out: a read the
-                    // last one dropped is asked again.
                     setTranscriptFanOuts((count) => count + 1);
-                    // The chats opened before this fan-out could hear them. A
-                    // reconnect also re-reads every chat opened on this page:
-                    // a pane still showing one never asks again.
                     const opened =
                       fanOut === 'lazy' ? openedChatIdsRef.current : [];
                     for (const chatId of new Set([
@@ -7527,7 +6172,6 @@ export function useCloudWorkspaces({
       .then((data) => {
         fanOutLanded = true;
         if (!cancelled && data !== null) {
-          // Loaded: from here the selection the user moves to leads.
           routeChatIdRef.current = undefined;
           backgroundTranscripts.flush();
           publishTranscriptData(data, { final: true });
@@ -7539,9 +6183,6 @@ export function useCloudWorkspaces({
           setBootstrapError(
             error instanceof Error ? error.message : 'bootstrap failed',
           );
-          // A fan-out that dies wholesale reports no per-chat settlement, so
-          // release the gate here too rather than leaving those composers
-          // read-only with nothing left to clear them.
           setTranscriptPendingChatIds([]);
           setBootstrapSettlementRevision((revision) => revision + 1);
           settleStreamSource();
@@ -7574,10 +6215,6 @@ export function useCloudWorkspaces({
     awaitWebCore,
   ]);
 
-  // Stage one carries the catalog, so the picker is populated from the same
-  // commit that puts the composer toolbar on screen. A catalog fetched for
-  // another owner is not offered: the picker stays empty until this owner's
-  // lands.
   const catalogScopeMatches =
     modelCatalogData !== null &&
     isCatalogForScope(modelCatalogData, catalogScope);
@@ -7612,29 +6249,20 @@ export function useCloudWorkspaces({
   useEffect(() => {
     modelCatalogRef.current = modelCatalog;
     modelHarnessesRef.current = modelSource?.modelHarnesses ?? {};
-    // Transcript-derived, so it stays on the FULL bootstrap: an empty binding
-    // means "not answered yet", which is exactly the stage-one truth.
     executionHarnessBindingsByChatRef.current =
       bootstrap?.executionHarnessBindingsByChat ?? {};
   }, [bootstrap, modelSource, modelCatalog]);
 
-  // A removed or purged worktree's Changed files go with it (REG-3024).
   useEffect(() => {
     if (baseShellState === null) return;
     retainWorktreeChanges(baseShellState.worktrees.map((row) => row.localId));
   }, [baseShellState, retainWorktreeChanges]);
 
-  // A chat whose binding reports a send, a live reply or a delivery in flight
-  // keeps it until that settles: unbinding mid-turn would leave its marks
-  // unsettled and drop its queue (CAN-6092). A projected running turn alone
-  // does not (CAN-6772).
   const activeBindingKey = activeBindingChatIds({
     optimisticPendingChatIds: streamingActivity.optimisticPendingChatIds,
     liveMessages: [...streamingActivity.liveMessages.values()],
     deliveringChatIds: new Set([...deliveringChatIds, ...awaitedChatIds]),
   }).join('\n');
-  // The rail's rows on screen. A collapsed group's header shows its members'
-  // activity unmounted.
   const shownWorktreeIds = useMemo(
     () =>
       new Set([
@@ -7643,15 +6271,11 @@ export function useCloudWorkspaces({
       ]),
     [background.shownWorktreeIds, baseShellState?.workspaces],
   );
-  // The chats the listing names v2 (CAN-6744): known with no discovery read.
-  // Flag off, nothing is taken from the listing.
   const listedV2 = useMemo(
     () =>
       webCoreEnabled ? listedV2ChatIds(bootstrapShell?.workspaces ?? []) : [],
     [bootstrapShell?.workspaces, webCoreEnabled],
   );
-  // Each listed shared chat's web core scope, when its listing names its
-  // owner's project and task (CAN-6924).
   const sharedChatScopes = useMemo(
     () =>
       Object.fromEntries(
@@ -7676,12 +6300,6 @@ export function useCloudWorkspaces({
   useEffect(() => {
     sharedChatScopesRef.current = sharedChatScopes;
   }, [sharedChatScopes]);
-  /**
-   * The chats that keep a REST conversation binding (CAN-6092), derived in
-   * render so no other chat binds before it is known. Null: every chat.
-   * `discoveryOnly`: the bound chats held only because their protocol is
-   * unknown; a v2 answer ends their binding at discovery, with no snapshot.
-   */
   const boundSets = useMemo(() => {
     if (backgroundChats === null || baseShellState === null) return null;
     const input: Parameters<typeof boundCloudChatIds>[0] = {
@@ -7692,8 +6310,6 @@ export function useCloudWorkspaces({
         ...(activeBindingKey === '' ? [] : activeBindingKey.split('\n')),
         ...earlyActivatedChatIds,
         ...(routeChatId === undefined ? [] : [cloudChatLocalId(routeChatId)]),
-        // A chat shared with this viewer keeps its binding: no task list
-        // carries it.
         ...(bootstrapShell?.workspaces ?? []).flatMap((workspace) =>
           workspace.chats.flatMap((chat) =>
             chat.sharedFrom === undefined
@@ -7728,22 +6344,19 @@ export function useCloudWorkspaces({
   ]);
   const boundChatIds = boundSets?.bound ?? null;
   const discoveryOnlyChatIds = boundSets?.discoveryOnly;
-  // Queued messages over the web core with the flag on (CAN-6092): read when
-  // a command starts, so one route serves every binding.
-  // A recipient's send refused under a stale scope rechecks the share as
-  // their binding does (CAN-6924); set once that recheck exists, below.
   const recheckSharedScopeRef = useRef<
     (chatId: string) => Promise<{
       readonly workspaceId: string;
       readonly worktreeId: string;
     } | null>
   >(async () => null);
+  // eslint-disable-next-line react-hooks/preserve-manual-memoization -- it only captures refs
   const webCoreQueue = useMemo(
     () =>
       webCoreQueueRoute(
+        // eslint-disable-next-line react-hooks/refs -- the callbacks read it after render
         (externalChatId) => {
           const connection = webCoreRef.current;
-          // A recipient's target sends only: their queue commands are refused.
           const target = webCoreCommandTarget(
             shellStateRef.current,
             sharedChatScopesRef.current,
@@ -7754,8 +6367,10 @@ export function useCloudWorkspaces({
             ? null
             : { ...target, connection };
         },
+        // eslint-disable-next-line react-hooks/refs -- the callbacks read it after render
         (externalChatId) =>
           recheckSharedScopeRef.current(cloudChatLocalId(externalChatId)),
+        // eslint-disable-next-line react-hooks/refs -- the callbacks read it after render
         () => webCoreRef.current,
       ),
     [],
@@ -7765,8 +6380,6 @@ export function useCloudWorkspaces({
       current[chatId] === 2 ? current : { ...current, [chatId]: 2 },
     );
   }, []);
-  // A parked chat's subagent count badge (CAN-4050): Core's report, read
-  // once per task change.
   useEffect(() => {
     if (backgroundChats === null || boundChatIds === null) return;
     backgroundChats.readParkedWork(
@@ -7800,8 +6413,6 @@ export function useCloudWorkspaces({
       ),
     ]);
   }, [backgroundTaskCounts, background.parkedCounts, boundChatIds]);
-  // A chat losing its binding mid-turn would keep its live marks: nothing
-  // settles them now. Its task marks its worktree instead.
   const previousBoundChatIdsRef = useRef<ReadonlySet<string> | null>(null);
   useEffect(() => {
     const previous = previousBoundChatIdsRef.current;
@@ -7833,7 +6444,6 @@ export function useCloudWorkspaces({
         ...baseShellState.failedCommandErrors,
         ...failedCommandErrors,
       },
-      // Seeded from the last recorded PRs until a refresh answers (REG-3026).
       prStatuses: {
         ...baseShellState.prStatuses,
         ...seedCloudPullRequestStatuses(bootstrap?.workspaces ?? [], {
@@ -7852,8 +6462,6 @@ export function useCloudWorkspaces({
         ...worktreeChanges.changedFiles,
       },
     };
-    // Holds overlay the finished projection, so every queued row a host
-    // renders carries the same block its force command enforces.
     return overlayQueuedCreditHolds(
       catalogScopeMatches
         ? projected
@@ -7884,32 +6492,6 @@ export function useCloudWorkspaces({
     pullRequests.actionStates,
   ]);
 
-  // Keyed on the BOOTSTRAP generation, not on any projected state: a rebuild
-  // mints a fresh per-client chat store, so it
-  // must happen only on a genuine refetch — never on a resolved command and
-  // never on a create patch. The client is handed a LIVE VIEW of the projection
-  // instead of a snapshot, so a patched-in chat still routes its events onto
-  // the right workspace/worktree.
-  /**
-   * Bump the bootstrap nonce and hold sends until the rebuild settles.
-   *
-   * Creates no longer come through here (REG-2798). `portal.workspace.create`,
-   * `portal.worktree.create` and `portal.chat.create_tab` patch the projection
-   * in place, so the created entity is visible immediately and the client — with
-   * its open streams and its per-client chat store — survives; the New Task
-   * first reply therefore streams live instead of waiting for a later bootstrap
-   * to carry it, which retires the REG-2785 residual documented here before.
-   *
-   * What is left is genuine refetches: the shell's post-create `scope:overview`
-   * refresh, the explicit `reload()`, and the bootstrap-error retry. Those still
-   * rebuild, so the gate still matters — a send now waits out the ONE refetch
-   * that may be in flight rather than racing a second, unrequested one. The turn
-   * is never lost either way: Core persists it and the next bootstrap carries
-   * it (the backstop pinned in `use-cloud-workspaces.test.tsx`).
-   *
-   * `reconnect` marks a web core reconnect's re-read, whose fan-out reads only
-   * the open chats unless another request is folded in (CAN-6278).
-   */
   const requestReload = useCallback((reconnect?: true): number => {
     reloadRequestsRef.current.request(reconnect ? 'reconnect' : 'full');
     if (!rebuildGateRef.current) {
@@ -7923,12 +6505,6 @@ export function useCloudWorkspaces({
     setReloadNonce(reloadRevisionRef.current);
     return reloadRevisionRef.current;
   }, []);
-  // A recipient's thread was not found (CAN-6924): refetch the listing (data
-  // only, no page reload) and answer whether it still shares the chat, as it
-  // does when the chat's task moved. Only that refetch's rows answer: one
-  // that fails or never lands confirms nothing.
-  // One recheck per chat at a time: a read and a send refused together share
-  // one refetch.
   const sharedRechecksRef = useRef(new Map<string, Promise<boolean>>());
   const recheckSharedChat = useCallback(
     (chatId: string): Promise<boolean> => {
@@ -7957,7 +6533,6 @@ export function useCloudWorkspaces({
     [requestReload],
   );
   useEffect(() => {
-    // The refetched rows, read before the page re-renders them.
     recheckSharedScopeRef.current = async (chatId) => {
       if (!(await recheckSharedChat(chatId))) return null;
       const sharedFrom = bootstrapWorkspacesRef.current
@@ -7985,15 +6560,6 @@ export function useCloudWorkspaces({
     },
     [patchShellState],
   );
-  /**
-   * Re-read a project's sidebar groups after a change the server made to
-   * their membership on its own (REG-3022): a repository worktree's first
-   * chat created into a group (its create answers no groups), or a closed
-   * tab whose row lost its member chat. Applied through the same revision
-   * guard as any confirmed group state, after the row and chat patches it
-   * resolves against, and announced to other tabs. A failed read changes
-   * nothing: the next bootstrap reads the groups anyway.
-   */
   const refreshCloudGroups = useCallback(
     async (workspaceLocalId: string): Promise<void> => {
       try {
@@ -8007,9 +6573,7 @@ export function useCloudWorkspaces({
         if (unmountedRef.current) return;
         applyCloudGroups(workspaceLocalId, groups);
         publishCloudItemGroupChange(workspaceLocalId);
-      } catch {
-        // Best effort; see above.
-      }
+      } catch {}
     },
     [applyCloudGroups],
   );
@@ -8022,20 +6586,6 @@ export function useCloudWorkspaces({
         : undefined,
     [enabled, requestReload],
   );
-  // A chat created elsewhere (another tab or device, the API, an agent
-  // action) reaches this page only through the owner's `cloud.workspace`
-  // signal. One subscription per page; a burst of chats it does not hold
-  // costs one reload, and its own creates, already patched in, cost none.
-  // The stream opens only once the first load has settled and the browser is
-  // idle, so it never holds a connection the bootstrap and its transcript
-  // fan-out need, and resumes from the position that bootstrap was listed
-  // at, so a chat created meanwhile is replayed to it rather than missed. A
-  // stream that had to be reopened with no position to replay from asks for
-  // one reload, since it cannot say what it missed.
-  // The stream may open for the identity whose bootstrap has settled, once
-  // the browser is idle. An identity change closes the open stream at once,
-  // and the next one waits for the new identity's bootstrap. Waiting for idle
-  // inside the effect keeps the open from rerendering the page.
   const settledStreamIdentity =
     settledStreamSource?.available === true
       ? settledStreamSource.identity
@@ -8049,8 +6599,6 @@ export function useCloudWorkspaces({
   const [chatAttentionListeners] = useState(
     () => new Set<(signal: CloudAttentionRealtimeSignal) => void>(),
   );
-  // Refused for good, the rows came from the route, and so do their changes
-  // (CAN-6859); each snapshot renders again, so this follows the refusal.
   const streamWebCore = webCoreUnlessRefused(webCore);
   useEffect(() => {
     if (openStreamIdentity === null) return undefined;
@@ -8092,8 +6640,6 @@ export function useCloudWorkspaces({
           if (current()) requestReload();
         },
       };
-      // With the web-core flag on, the same signals come over its connection
-      // (CAN-6113); otherwise over the stream route.
       const unsubscribe = streamWebCore
         ? subscribeCloudWorkspaceChangesOverWebCore({
             connection: streamWebCore,
@@ -8119,7 +6665,6 @@ export function useCloudWorkspaces({
     (
       listener: (signal: CloudAttentionRealtimeSignal) => void,
     ): (() => void) => {
-      // No stream, nothing to hear: a closed stream never settles alerts.
       if (openStreamIdentity === null) return (): void => undefined;
       chatAttentionListeners.add(listener);
       return (): void => {
@@ -8129,11 +6674,6 @@ export function useCloudWorkspaces({
     [chatAttentionListeners, openStreamIdentity],
   );
 
-  /**
-   * Put a held catalog under the rows on screen, or withdraw the one there
-   * (`null`). Every chat carries its own copy, which the picker and the send
-   * path read, so the copies and the policy pin move together.
-   */
   const projectModelCatalog = useCallback(
     (catalogData: CloudModelCatalogData | null): void => {
       if (projectedCatalogDataRef.current === catalogData) return;
@@ -8148,9 +6688,6 @@ export function useCloudWorkspaces({
               sources,
             ),
       );
-      // No projection yet means the bootstrap is still out. Its stage-one
-      // publish builds from the held catalog and sets both refs below itself,
-      // so they are left alone here.
       if (!patched) return;
       projectedCatalogDataRef.current = catalogData;
       policyFallbackModelRef.current =
@@ -8159,25 +6696,13 @@ export function useCloudWorkspaces({
     [catalogChatSources, patchShellState],
   );
 
-  // The selected target moved to another owner: refetch the catalog alone
-  // (CAN-3464) and swap it under the rows already on screen. This is NOT a
-  // bootstrap — the workspace list, the retained lookup and every transcript
-  // are unchanged by a selection, and CAN-2837 forbids refetching them for one
-  // (archiving the open task moves the selection while its DELETE is in
-  // flight).
   useEffect(() => {
     if (!enabled) return;
     if (catalogScopeMatches) {
-      // The selection came back to the owner whose catalog is still held,
-      // before a refetch for another owner landed: put it back.
       projectModelCatalog(modelCatalogDataRef.current);
       return;
     }
-    // The catalog on screen belongs to the previous owner: withdraw it now
-    // rather than leave it usable until the answer.
     projectModelCatalog(null);
-    // A bootstrap already out for this owner brings its catalog with it. If
-    // it fails it reports that itself, and its retry fetches the catalog.
     const bootstrapScope = bootstrapCatalogScopeRef.current;
     if (
       bootstrapScope !== null &&
@@ -8192,19 +6717,12 @@ export function useCloudWorkspaces({
       webCoreEnabledRef.current ? awaitWebCore : null,
     ).then(
       (catalogData) => {
-        // `cancelled` flips in this effect's cleanup, which runs after the
-        // commit that changed the owner. An answer landing in between is
-        // applied for that one tick; the next run of this effect finds the
-        // scope does not match, withdraws it and refetches.
         if (cancelled) return;
         modelCatalogDataRef.current = catalogData;
         setModelCatalogData(catalogData);
         projectModelCatalog(catalogData);
       },
       () => {
-        // The bootstrap fetches this owner's catalog too and reports its own
-        // failure, so a failed refetch falls back to it rather than leaving
-        // the picker empty with nothing to retry.
         if (!cancelled) requestReload();
       },
     );
@@ -8220,20 +6738,6 @@ export function useCloudWorkspaces({
     awaitWebCore,
   ]);
 
-  /**
-   * Forget what the hook holds for chats that just left the projection: the
-   * pending background title refresh (its result has no row to land on), the
-   * sidebar's streaming overlay for it, and the cross-tab lease. The lease is
-   * normally released by the turn's terminal report, but a retired chat's
-   * report never arrives here, so its refresh interval would otherwise keep
-   * re-leasing a chat nobody on this page can see for the life of the page.
-   *
-   * The follow-up queue is disarmed the same way: the terminal-status request
-   * that decides whether the queue may drain is aborted, and a drain parked
-   * for the next send callback is dropped, so neither can start a turn in a
-   * chat that has left the page. What was taken is returned so a failed
-   * archive can hand it back (`restoreRetiredChats`).
-   */
   const retireChats = useCallback(
     (chatIds: readonly string[]): RetiredChat[] => {
       return chatIds.map((chatId) => {
@@ -8272,22 +6776,6 @@ export function useCloudWorkspaces({
     ],
   );
 
-  /**
-   * Undo `retireChats` for an archive the server refused, then request the
-   * authoritative refetch that brings the rows back. A drain that was armed
-   * is re-parked so the send callback the rebuild installs runs it once the
-   * rows are back. Only a drain that was already armed is re-parked: a
-   * follow-up queued behind a turn still running is released by that turn's
-   * terminal report.
-   *
-   * The pending title upgrade is handed back the same way. A collector that
-   * was waiting for its turn to end restarts from that turn's terminal frame;
-   * one that was already reading is restarted here — but only once the
-   * rollback has put the row back, because it reads the title off that row
-   * and would otherwise take the row's absence for a rename and stop. If the
-   * rollback snapshot already carries the generated title, the restarted
-   * collector finds the row past its expected title and stops on its own.
-   */
   const restoreRetiredChats = useCallback(
     (retired: readonly RetiredChat[]): void => {
       const collecting: string[] = [];
@@ -8322,19 +6810,6 @@ export function useCloudWorkspaces({
     ],
   );
 
-  /**
-   * Settle chats whose archive the server confirmed. `retireChats` kept each
-   * chat's open turn so a refused archive could pick the turn back up. Now
-   * nothing will: the report that settles the turn can no longer arrive
-   * here, and a later bootstrap that lists the chat again (restored elsewhere,
-   * once the tombstone has been pruned) would find `isTurnActive` stuck on and
-   * queue every new message behind a turn that ended while the chat was
-   * archived. Reset the turn outright — without a terminal
-   * callback, since no turn finished from this page's point of view. A send
-   * accepted while the chat was out is forgotten the same way: the chat is
-   * gone, so its continuation has nothing to open (a send still out sees the
-   * retirement generation move and finds no row).
-   */
   const settleRetiredChats = useCallback(
     (retired: readonly RetiredChat[]): void => {
       for (const chat of retired) {
@@ -8351,7 +6826,6 @@ export function useCloudWorkspaces({
     [dismissCreditRecovery, markRetirement, releaseQueuedCreditHold],
   );
 
-  /** Let go of a confirmed archive no create on the wire can answer into. */
   const releaseSettledArchive = useCallback(
     (key: string, archive: ActiveArchive): void => {
       if (
@@ -8365,15 +6839,6 @@ export function useCloudWorkspaces({
     [],
   );
 
-  /**
-   * Record a chat create going on the wire, for an archive issued before it
-   * answers (`ActiveArchive`). Held until the answer has been adopted — not
-   * merely received — so the archive is still on record when the adoption
-   * looks for it; the adoption is handed the returned create.
-   *
-   * An archive the server already confirmed does not take a create issued
-   * after it: the server refuses that create itself, or the task was restored.
-   */
   const trackChatCreate = useCallback(
     (placement: ChatPlacement): ChatCreate => {
       const create: ChatCreate = {
@@ -8396,16 +6861,6 @@ export function useCloudWorkspaces({
     [releaseSettledArchive],
   );
 
-  /**
-   * Retire a just-created chat into the archive its create overlapped, if
-   * one is on record (`ActiveArchive`), and return that archive. A pending
-   * archive settles it with the chats it retired itself, and its rows are
-   * patched out again in case anything put them back; a confirmed one settles
-   * it now and leaves the projection to the bootstraps since, which may carry
-   * the task restored. Nothing else about the chat is kept: it is not
-   * projected, records no overlay a bootstrap could replay, and opens no
-   * stream.
-   */
   const retireIntoArchive = useCallback(
     (chat: CloudChatSummary, create: ChatCreate): ActiveArchive | undefined => {
       const archive = [...activeArchivesRef.current.values()].find(
@@ -8429,37 +6884,6 @@ export function useCloudWorkspaces({
     [patchShellState, retireChats, settleRetiredChats],
   );
 
-  /**
-   * Archive optimistically: patch the rows out of the projection, THEN issue
-   * the DELETE. Awaiting the DELETE and refetching used to be what removed the
-   * rows, which kept them on screen for the whole round trip plus a bootstrap.
-   *
-   * With retention enabled, success refreshes sidebar counts. Otherwise the
-   * patch is the truth until the next genuine
-   * bootstrap, which filters `archivedAt: null` server-side and so agrees with
-   * it. A failed DELETE rolls back through an authoritative refetch (the server
-   * still lists the rows, so they come back) and rethrows for the caller to
-   * surface. With no projection to patch yet (bootstrap in flight or failed) a
-   * refetch after the DELETE is the only way the rows can go, so it runs then.
-   *
-   * The patch alone cannot survive a bootstrap that was already in flight: its
-   * response read the rows before the DELETE and would put them straight back
-   * (CAN-2837). The archive is therefore also recorded as a tombstone in the
-   * confirmed-mutation log the bootstrap replays over every snapshot — see
-   * `ArchiveTombstone` for its lifecycle.
-   *
-   * Nor can it see a chat whose create is still on the wire: that answer
-   * lands after the rows were retired, so the archive stays on record for
-   * `adoptCreatedChat` to retire it into (CAN-2849) — see `ActiveArchive`.
-   *
-   * A repository worktree's archive (REG-3022 C7) is a server job: its
-   * request may be a POST (a blocked archive's choice, a cancelled setup),
-   * and `settle` waits the job out from the answer. A `settle` that throws
-   * (the archive blocked, or stopped) is a refusal like a failed request:
-   * the rows come back. A blocked archive's choice arrives already answered
-   * (`request.answered`): it was sent before any row left, so a refused one
-   * never moves the selection (R90).
-   */
   const archiveOptimistically = useCallback(
     async (
       request: CloudWorktreeArchiveRequest,
@@ -8495,8 +6919,6 @@ export function useCloudWorkspaces({
         applyArchiveTombstone(state, target, catalog),
       );
       try {
-        // The answer's Retry-After paces the first read of the job. A
-        // choice the server already answered is not sent again.
         const answer =
           request.answered ??
           (await request.send?.()) ??
@@ -8509,14 +6931,9 @@ export function useCloudWorkspaces({
           }));
         await settle?.(answer.body, answer.retryAfterSeconds);
       } catch (error) {
-        // Refused: a create still out may land its chat after all, and does
-        // so like any other. Chats it already landed are handed back with the
-        // rest; the rollback refetch brings their rows.
         if (activeArchivesRef.current.get(key) === archive)
           activeArchivesRef.current.delete(key);
         confirmedShellEntityMutationsRef.current.delete(key);
-        // After the rollback refetch is requested, so a create waiting on this
-        // answer can wait that refetch out too.
         restoreRetiredChats(archive.retired);
         answer('refused');
         throw error;
@@ -8544,13 +6961,6 @@ export function useCloudWorkspaces({
     ],
   );
 
-  /**
-   * The settings dialog's workspace delete. It travels on the TYPED client
-   * (`remoteControlClient.command('workspace.delete')`), not the shell's command bus,
-   * so the cloud child dispatches back into the hook through this delegate.
-   * The dialog awaits it and shows a rejection itself, so a failed DELETE is
-   * rethrown rather than reported through the send-error banner.
-   */
   const archiveCloudWorkspace = useCallback(
     async (
       workspaceLocalId: string,
@@ -8574,8 +6984,6 @@ export function useCloudWorkspaces({
           { kind: 'archived-workspace', workspaceLocalId, mode },
         );
       } catch (error) {
-        // A repository project waits on its live worktrees (REG-3022): the
-        // project notice lists them and leads to each one's archive.
         throw (
           worktreeLifecycleRef.current?.noteProjectArchiveRefusal(
             workspaceLocalId,
@@ -8588,10 +6996,7 @@ export function useCloudWorkspaces({
       if (mode === 'delete') {
         try {
           await terminalRuntime?.purgeProject(workspaceLocalId);
-        } catch {
-          // The server DELETE succeeded. Local storage failure must not turn
-          // it into a failed mutation or skip confirmed-overlay cleanup.
-        }
+        } catch {}
       }
       confirmedShellEntityMutationsRef.current.delete(
         `workspace:${workspaceExternalId}`,
@@ -8617,8 +7022,6 @@ export function useCloudWorkspaces({
     ): Promise<void> => {
       if (mode === 'delete' && !trashEnabled)
         throw new Error('Delete is not available.');
-      // A repository worktree (REG-3022 C7) answers to its own lifecycle:
-      // its archive saves its changes first, as a server job.
       if (
         shellStateRef.current !== null &&
         isCloudRepositoryWorktree(shellStateRef.current, worktreeLocalId)
@@ -8653,9 +7056,7 @@ export function useCloudWorkspaces({
       if (mode === 'delete') {
         try {
           await terminalRuntime?.purgeWorktrees([worktreeLocalId]);
-        } catch {
-          // The server DELETE succeeded; still retire its confirmed overlay.
-        }
+        } catch {}
       }
       confirmedShellEntityMutationsRef.current.delete(`chat:${chatExternalId}`);
     },
@@ -8676,8 +7077,6 @@ export function useCloudWorkspaces({
           body: JSON.stringify(move),
         });
       } else {
-        // Every listed project of the caller's takes part, as the route moves
-        // them all; a shared project's row has no project id to send.
         const visibleWorkspaceIds = (shellStateRef.current?.workspaces ?? [])
           .filter((workspace) => workspace.sharedFrom === undefined)
           .map((workspace) => cloudExternalIdOf(workspace.localId));
@@ -8692,19 +7091,9 @@ export function useCloudWorkspaces({
     [requestReload],
   );
 
-  // Stage one, not the full bootstrap: the client must exist in the same
-  // commit as the chrome it serves, or the composer we just put on screen
-  // would dispatch into a null cloud child for the length of the fan-out —
-  // and the composite would be rebuilt underneath the shell when it arrived.
   const bootstrapReady = bootstrapShell !== null;
-  /**
-   * Queue a chat's sends and model changes in invocation order. Operations for
-   * different chats stay parallel.
-   */
   const chainChatOperation = useCallback(
     <T>(chatId: string, run: () => Promise<T>): Promise<T> => {
-      // A chat keeps its binding for the whole operation, its saves before
-      // the send included (CAN-6092).
       const release = holdBinding(chatId);
       return chainPerChat(chatOperationsRef.current, chatId, run).finally(
         release,
@@ -8713,26 +7102,8 @@ export function useCloudWorkspaces({
     [holdBinding],
   );
 
-  /**
-   * Record the harness a turn actually ran on, reported by core's terminal
-   * frame, and reconcile the model shown for the next turn without waiting
-   * for a bootstrap reload.
-   *
-   * A pick on the SAME harness remains selected and visible: it is a deliberate
-   * choice for the next turn, and core resumes the same runtime across a model
-   * change.
-   * A pick on the other harness is dropped, because until this frame arrived
-   * nothing knew which harness to disable, so the user could choose one the
-   * conversation cannot move to. The send path reads this ref before the
-   * projected model, so leaving it would transmit that choice.
-   */
   const recordAnsweredModel = useCallback(
     (chatId: string, modelDefinitionId: string): void => {
-      // Queued, not immediate: `set_model` PATCHes through this same chain and
-      // writes the chosen model back on success, so a reconciliation applied
-      // outside it would be silently undone by a request still in flight. The
-      // rebuild gate comes first so an older bootstrap cannot overwrite the
-      // terminal harness after this patch lands.
       void chainChatOperation(chatId, async () => {
         await awaitRebuild();
         const catalog = modelCatalogRef.current;
@@ -8769,16 +7140,9 @@ export function useCloudWorkspaces({
                 },
               };
             }
-          } catch {
-            // The answer still projects without a lock. The next bootstrap
-            // retries this owned-chat metadata read.
-          }
+          } catch {}
         }
         const rememberedModelDefinitionId = modelByChatRef.current.get(chatId);
-        // A full-page load rebuilds the picker from the durable chat row but
-        // intentionally starts the optimistic ref empty. A terminal frame
-        // replayed after a reload must treat that projected model as
-        // the pending next-turn choice, just as an in-process setter would.
         const projectedModelDefinitionId =
           shellStateRef.current?.chatSummaries.find(
             (summary) => summary.chatId === chatId,
@@ -8803,11 +7167,6 @@ export function useCloudWorkspaces({
               pendingHarness !== undefined &&
               pendingHarness !== answeredHarness))
         ) {
-          // The choice was persisted before the terminal frame revealed the
-          // running harness, or was removed from the picker while the turn was
-          // running. Repair both the live override and the durable row;
-          // otherwise a transcript-less reload can resurrect the rejected
-          // model and send it back to a process that cannot resume with it.
           const answeredIsSelectable = catalog.some(
             (option) => option.id === modelDefinitionId,
           );
@@ -8828,7 +7187,6 @@ export function useCloudWorkspaces({
           );
           const connection = webCoreUnlessRefused(webCoreRef.current);
           const target = webCoreChatTarget(shellStateRef.current, chatId);
-          // A null model (the clear) needs `core.chat.update` revision 3.
           const updated: CloudChatModelAnswer | null =
             connection !== null &&
             target !== null &&
@@ -8916,9 +7274,6 @@ export function useCloudWorkspaces({
     [awaitRebuild, chainChatOperation, patchShellState],
   );
 
-  // Usage has no durable row to PATCH, so it patches the projection directly;
-  // the mutation is also recorded so a bootstrap that read the transcript
-  // before this turn finished replays it instead of reverting the meter.
   const recordTurnUsage = useCallback(
     (chatId: string, turn: CloudTurnUsage): void => {
       const catalog = modelCatalogRef.current;
@@ -8952,8 +7307,6 @@ export function useCloudWorkspaces({
     },
     [patchShellState],
   );
-  // Each answer's model and usage once, from REST's message.finish or the
-  // chat's web core thread, and the thread's compactions (CAN-6509).
   const answerSinksRef = useRef({
     recordAnsweredModel,
     recordTurnUsage,
@@ -8968,6 +7321,7 @@ export function useCloudWorkspaces({
   }, [recordAnsweredModel, recordTurnUsage, recordCompactedContext]);
   const answerRecorder = useMemo(
     () =>
+      // eslint-disable-next-line react-hooks/refs -- the callbacks read it after render
       createAnswerRecorder({
         model: (chatId, modelId) => {
           void answerSinksRef.current.recordAnsweredModel(chatId, modelId);
@@ -9013,14 +7367,6 @@ export function useCloudWorkspaces({
     [answerRecorder],
   );
 
-  // REG-2981. `'v1'`: a chat bound or discovered as v1 reads no history on
-  // the web (CAN-6924). A chat with no binding yet, whose protocol is
-  // unknown, reads its page over the web core (CAN-6924): a v2 pane can ask
-  // before its binding registers. `undefined` sends it to the REST history
-  // read when the web core can't serve it, and a pane keeps the backend
-  // its cursor came from (readUnboundCloudChatHistory). A bound v2 resource still
-  // discovering its binding, or replaced mid-load, returns `null`: falling
-  // through would parse the opaque v2 cursor as a number.
   const loadConversationHistory = useCallback(
     async (chatId: string, before: string | null) => {
       const bound = boundConversationsRef.current.get(chatId);
@@ -9051,7 +7397,6 @@ export function useCloudWorkspaces({
           before,
         );
         if (page === undefined || page === 'v1') return page;
-        // Unreachable: the web core reads a page only with a target.
         if (ids === null) throw new Error('Could not load older messages');
         return {
           chatId,
@@ -9087,12 +7432,6 @@ export function useCloudWorkspaces({
     [],
   );
 
-  /**
-   * The typed client's `worktree.create` (REG-3022), answered by the same
-   * command the shell's New Task sends, so the two cannot drift: a Cowork
-   * task, or a repository worktree with its refusals. A create still
-   * finishing its first chat reports `pending`; the row it made is on screen.
-   */
   const createWorktreeFromClient = useCallback(
     async (
       args: RemoteControlWorktreeCreatePayload,
@@ -9114,11 +7453,6 @@ export function useCloudWorkspaces({
     },
     [],
   );
-  /**
-   * The typed client's `worktree.update`: a repository worktree's label,
-   * visibility or tracked base branch, or a Cowork task's rename (its hide is
-   * still refused), through the same command the shell sends.
-   */
   const updateWorktreeFromClient = useCallback(
     async (args: RemoteControlWorktreeUpdatePayload): Promise<void> => {
       const send = sendCommandRef.current;
@@ -9141,11 +7475,7 @@ export function useCloudWorkspaces({
   const client = useMemo(
     () =>
       bootstrapReady
-        ? // Both delegates transitively reach `rebuildGateRef` through
-          // `requestReload`, which the ref rule reads as a render-time ref
-          // access. They are async and only ever run from a dispatched command,
-          // long after this render committed.
-
+        ? // eslint-disable-next-line react-hooks/refs -- the callbacks read it after render
           createCloudCanopyClient({
             feedbackReportsSupported: accountKey !== undefined,
             marketplaceSourcesSupported: accountKey !== undefined,
@@ -9210,8 +7540,6 @@ export function useCloudWorkspaces({
             refreshWorktreeChanges,
             worktreeCreationAvailable,
             webCore: () => webCoreRef.current,
-            // A reload lists a repository worktree's roots before chat-page
-            // opens the connection: they wait for it to be online or ended.
             awaitWebCore: async () => {
               if (!webCoreEnabledRef.current) return null;
               const owner = await awaitWebCore();
@@ -9225,10 +7553,6 @@ export function useCloudWorkspaces({
               : { pullRequests: pullRequests.port }),
           })
         : null,
-    // All delegates are stable. The client reads shell state and the model
-    // catalog through refs, so replacing it on each refresh would discard
-    // file-root pins and provider-bound viewer sessions without making those
-    // reads any fresher.
     [
       bootstrapReady,
       accountKey,
@@ -9269,9 +7593,6 @@ export function useCloudWorkspaces({
       view: ConversationPresentationView,
       identity: CloudConversationBindingDescriptor,
     ): void => {
-      // A chat keeps its binding while it discovers and restores its
-      // persisted outbox ('discovering', 'opening') or a delivery is
-      // unsettled: unbinding would cancel its retry (CAN-6092).
       const delivering = view.localDeliveries.some(holdsConversationBinding);
       const discovering =
         view.hostStatus === 'discovering' || view.hostStatus === 'opening';
@@ -9385,9 +7706,6 @@ export function useCloudWorkspaces({
         (bound.resource !== resource ||
           !sameConversationBinding(bound.view, view))
       ) {
-        // A replaced binding reports lost holds while the old entry is still
-        // current, so the notice targets this chat; a resource swap alone
-        // stays silent like a chat switch.
         bound.queue.dispose({
           notifyLostHolds: !sameConversationBinding(bound.view, view),
         });
@@ -9400,8 +7718,6 @@ export function useCloudWorkspaces({
           if (known !== undefined && known.resource !== resource) {
             return knownView;
           }
-          // Queue commands act on the resource's latest delivery state, not on
-          // the last rendered view, while it still has the same binding.
           const latest = resource.getSnapshot();
           return sameConversationBinding(latest, knownView)
             ? latest
@@ -9411,8 +7727,6 @@ export function useCloudWorkspaces({
         const interrupt = createConversationV2ExecutionInterrupt({
           getState: getExecutionState,
           postInterrupt: (externalChatId, sourceKey) => {
-            // With the web core client on, Stop goes over the web core
-            // (CAN-6092); the source key is its turn id.
             const connection = webCoreRef.current;
             return connection === null
               ? fetchJson(
@@ -9504,9 +7818,6 @@ export function useCloudWorkspaces({
             chatId: cloudExternalIdOf(chatId),
             requestId: entry.clientRequestId,
           };
-          // An uncertain delivery may have been accepted, so the continuation
-          // keeps reconciling. A terminal failure's row keeps the prompt and
-          // its retry, so it alone takes the request over.
           if (entry.status === 'uncertain')
             failTryItContinuationReceipt(receipt, true);
           else if (entry.status === 'failed')
@@ -9525,8 +7836,6 @@ export function useCloudWorkspaces({
             recovery?.draft,
           );
         } else if (refused) {
-          // The composer takes the draft back below (CAN-6401); a composer
-          // that moved on leaves the row failed, and the notice holds either way.
           setSendError(
             composerRefusalNotice(
               entry.lastErrorCode === MODEL_POLICY_BLOCKED_CODE
@@ -9550,22 +7859,13 @@ export function useCloudWorkspaces({
         (clientRequestId) => v2UserMessageIdsRef.current.get(clientRequestId),
         bound.queue.isEditing,
       );
-      const projectedMessages = view.transcript.flatMap((row) => row.projected);
       patchShellState((state) => {
         const queued = patchShellStateWithQueuedMessages(
           state,
           chatId,
           queuedMessages,
         );
-        return {
-          ...queued,
-          chatMessages: [
-            ...queued.chatMessages.filter(
-              (message) => message.localChatId !== chatId,
-            ),
-            ...projectedMessages,
-          ],
-        };
+        return projectCloudChatSnapshot(queued, chatId, view);
       });
 
       const provisional = view.provisional;
@@ -9635,11 +7935,6 @@ export function useCloudWorkspaces({
     ],
   );
 
-  /**
-   * Claim a response's capability-state version as the newest applied for the
-   * chat. Equal versions are safe to reapply; lower or missing versions cannot
-   * replace a newer committed state already shown by this client.
-   */
   const claimCapabilityStateVersion = useCallback(
     (chatId: string, version: number | undefined): boolean => {
       if (typeof version !== 'number') return false;
@@ -9654,8 +7949,6 @@ export function useCloudWorkspaces({
 
   const onConversationTurnAccepted = useCallback(
     (chatId: string, result: ConversationSendReceipt): void => {
-      // This POST receipt is authoritative before the transcript catches up.
-      // A local queued/optimistic row alone never reaches this boundary.
       if (
         accountKey &&
         streamIdentityRef.current === streamIdentity &&
@@ -9684,8 +7977,6 @@ export function useCloudWorkspaces({
         acceptedMessageId: result.message.id,
       });
       const applied = result.capabilityBundles;
-      // What a turn pruned is only applied with the capability state it came
-      // with, so a stale response never names a prune the chat no longer has.
       if (
         applied !== undefined &&
         claimCapabilityStateVersion(chatId, result.capabilityBundleStateVersion)
@@ -9775,23 +8066,14 @@ export function useCloudWorkspaces({
     [noteConversationLoadError, noteOlderPageError],
   );
 
-  // A chat still unnamed when its answer lands waits for Core's title.
-  // With the flag on, a turn the chat's web core thread saw end runs what
-  // REST's finish and terminal frames run, once per turn (CAN-6509).
   const handleWebCoreTurnSettled = useCallback(
     (chatId: string, turn: CloudChatSettledTurn): void => {
-      // The Files refresh REST's finish frame runs (CAN-6093), on every report:
-      // it is idempotent, and a turn REST still holds may never get the frame.
       clientRef.current?.refreshChatFiles(chatId);
       const restHoldsTurn = clientRef.current?.isTurnActive(chatId) === true;
       turnEnd.webCore(chatId, turn.turnId, restHoldsTurn, turnEndReactions);
     },
     [turnEnd, turnEndReactions],
   );
-  // A running turn that changes files or makes an artifact refreshes the
-  // Files tab, mention index and deliverables, as REST's stream did, at most
-  // once per 2 s per workspace (CAN-9502); its end still refreshes them all
-  // (CAN-6924).
   const handleWebCoreFilesChanged = useCallback((chatId: string): void => {
     refreshCloudChatFiles(
       shellStateRef.current?.chatSummaries,
@@ -9801,7 +8083,6 @@ export function useCloudWorkspaces({
   }, []);
   const observeConversationSideEffect = useCallback(
     (chatId: string, effect: ConversationHostSideEffect): void => {
-      // Questions and approvals open and settle live, not at the next poll.
       cloudInteractionStore.onStreamEvent(chatId, effect.event, effect.payload);
       if (readWireTaskId(effect.payload) !== undefined) return;
       const summary = shellStateRef.current?.chatSummaries.find(
@@ -9823,7 +8104,6 @@ export function useCloudWorkspaces({
         effect.event === 'tool.call' ||
         effect.event === 'tool.result' ||
         (effect.event === 'harness.warning' &&
-          // The conversation projects this one beside its reply (CAN-5280).
           keptSettingsWarningOf(effect.payload) === undefined) ||
         effect.event === 'harness.event';
       if (
@@ -9952,15 +8232,8 @@ export function useCloudWorkspaces({
     };
   }, [client]);
 
-  // A refetch rebuilds the cloud client — and `CanopyClientProvider` gives a new
-  // client a NEW per-client chat store. A turn posted into that window would
-  // land its optimistic echo on the client being torn down and vanish from the
-  // UI until the next reload (the message itself is persisted; only the live
-  // echo is lost). Sends therefore wait for the rebuild.
   const [fileCacheClient, setFileCacheClient] = useState(client);
   if (fileCacheClient !== client) {
-    // Client replacement is a new account/provider lifetime. Reset before
-    // rendering its tree so the previous account's rows cannot flash.
     setFileCacheClient(client);
     setFileRoots([]);
     setFileTree({});
@@ -9982,8 +8255,6 @@ export function useCloudWorkspaces({
 
   useEffect(() => {
     unmountedRef.current = false;
-    // Aborts the first-workspace provision's in-flight request AND its retry
-    // backoff, which can otherwise hold for tens of seconds past unmount.
     const provisioningAbort = new AbortController();
     provisioningAbortRef.current = provisioningAbort;
     const leaseRefreshTimers = leaseRefreshTimersRef.current;
@@ -10023,32 +8294,12 @@ export function useCloudWorkspaces({
     };
   }, [disarmReconciledOverview, stopLeaseRefresh]);
 
-  /**
-   * Publish (or re-publish) a worktree's file roots into the shell state.
-   *
-   * The roots are synthesized by the client from the worktree's CURRENT chat
-   * ids, and the sandbox root's absolute path comes from the client's own
-   * per-worktree cache of observed root listings — so whichever publish
-   * completes last is freshest-by-construction, with no generation guards.
-   *
-   * When `refreshSandboxAbsolutePath` is set (the shell's worktree-scope
-   * hydration), one non-waking root listing warms that cache first. That
-   * OPTIONAL listing is the only non-fatal leg: a sleeping, unreachable, or
-   * timed-out sandbox still publishes fallback roots and completes hydration.
-   * Client acquisition and fallback-root publication remain outside the
-   * catch, because those failures mean the workspace projection itself is
-   * unusable and must reject so New Task can show its Retry state.
-   */
   const publishFileRoots = useCallback(
     async (
       workspaceLocalId: string,
       worktreeLocalId: string,
       refreshSandboxAbsolutePath = false,
     ): Promise<void> => {
-      // The ref is assigned in one of this hook's own effects, which React
-      // runs AFTER child effects — and the activity panel's first scope
-      // request fires from a child effect on cold load — so fall back to the
-      // client memoized in the same render (same pattern as the send path).
       const fileClient = clientRef.current ?? client;
       if (!fileClient) throw new Error('cloud file client is unavailable');
       if (refreshSandboxAbsolutePath) {
@@ -10074,13 +8325,9 @@ export function useCloudWorkspaces({
               },
               { background: true },
             );
-          } catch {
-            // Task controls never depend on a background sandbox file listing.
-          }
+          } catch {}
         }
       }
-      // Listed AFTER any hydration listing settled, so the published roots
-      // carry the current file source and freshest observed absolute path.
       const roots = await listCloudFileRootsForShell(fileClient, {
         projectId: workspaceLocalId,
         worktreeId: worktreeLocalId,
@@ -10101,8 +8348,6 @@ export function useCloudWorkspaces({
     },
     [client, invalidateFileSystemCache],
   );
-  // Roots published as the one REST root while the connection was still
-  // coming up are listed again once it is online, once per connection.
   const relistedRootsRef = useRef(new Set<string>());
   useEffect(() => {
     const shell = shellStateRef.current;
@@ -10149,14 +8394,8 @@ export function useCloudWorkspaces({
         generation.isCurrentGeneration() &&
         fileSourceByRootRef.current.get(rootLocalId) === epoch &&
         !unmountedRef.current;
-      // Different directories may complete out of order within one source.
-      // Only a request at least as new as the last accepted root decision
-      // may switch sources; a delayed 409 must not undo a newer live read.
       const canSelectSource = (source: 'live' | 'saved'): boolean =>
         epoch?.source === source ||
-        // Navigation may observe sleeping while this same epoch is waking.
-        // Its successful wake is authoritative; epoch identity still fences
-        // an obsolete wake after any intervening live/saved transition.
         (wake && source === 'live') ||
         requestSequence >= (epoch?.decisionSequence ?? 0);
       const selectSource = (source: 'live' | 'saved'): void => {
@@ -10176,8 +8415,6 @@ export function useCloudWorkspaces({
           );
         }
       };
-      // Only the workspace's own deliverables folder is the chat's: a
-      // repository root's paths sit under its mount (CAN-6093 A2).
       const workspaceDir = cloudSandboxWorkspacePath(rootLocalId, relativeDir);
       const isWorkspaceRoot = cloudSandboxWorkspacePath(rootLocalId, '') === '';
       const decorate = (entries: readonly RemoteControlFileTreeNode[]) =>
@@ -10218,10 +8455,6 @@ export function useCloudWorkspaces({
           },
         );
       };
-      // A new request (especially auto-wake) supersedes the directory's
-      // generation, but its in-flight saved tree still owns the source until
-      // a live response is accepted. Transfer publication to this generation
-      // so saved rows remain available while the sandbox request is pending.
       if (epoch.source === 'saved' && epoch.tree) {
         publishSavedTree(epoch, epoch.tree);
       }
@@ -10268,9 +8501,6 @@ export function useCloudWorkspaces({
           relativeDir !== '' &&
           (error.code === 'FILE_NOT_FOUND' || error.code === 'PATH_NOT_FOUND')
         ) {
-          // A file-level missing-directory response comes from an awake
-          // sandbox. Preserve the breadcrumb, but retire the saved source so
-          // the hook can expose directory recovery instead of offline copy.
           if (!canSelectSource('live')) return { fileDirectoryDiscarded: true };
           unstable_batchedUpdates(() => {
             const wasLive = epoch?.source === 'live';
@@ -10303,8 +8533,6 @@ export function useCloudWorkspaces({
           }));
           setSavedCopies(rootLocalId, { status: 'loading' });
         });
-        // A missing binding describes this session, not the worktree's saved
-        // files. Sibling chats may already have published durable deliverables.
         const savedEpoch = epoch;
         savedEpoch.tree ??= fetchDeliverableTree(
           deliverableTreeChatsOf(
@@ -10335,8 +8563,6 @@ export function useCloudWorkspaces({
       return;
     fileRootsHydratedRevisionRef.current = bootstrapSettlementRevision;
     fileRootsAnsweredRevisionRef.current = answeredFileSourceRevision;
-    // Chrome can mount Files before older transcripts arrive. Reconsider the
-    // source once hydration completes, without probing or waking any sandbox.
     const rootsByWorktree = new Map(
       fileRoots.map((root) => [root.worktreeLocalId, root]),
     );
@@ -10347,9 +8573,7 @@ export function useCloudWorkspaces({
       )
         continue;
       void publishFileRoots(root.workspaceLocalId, root.worktreeLocalId).catch(
-        () => {
-          // The explorer retains its current root and owns explicit retry.
-        },
+        () => {},
       );
     }
   }, [
@@ -10358,9 +8582,6 @@ export function useCloudWorkspaces({
     fileRoots,
     publishFileRoots,
   ]);
-  // Released once the full refreshed bootstrap generation settles, or the
-  // client is attached for the first time. Partial per-chat publishes must not
-  // release this operation-level gate while sibling transcripts remain pending.
   useEffect(() => {
     const gate = rebuildGateRef.current;
     if (!gate) return;
@@ -10368,11 +8589,6 @@ export function useCloudWorkspaces({
     gate.release();
   }, [bootstrapSettlementRevision, client]);
 
-  /**
-   * Queue a chat's capability mutation behind the ones already in flight for
-   * it and publish the resulting tail on `capabilitySavesRef`, so overlapping
-   * saves settle in call order and the next send can wait the chain out.
-   */
   const chainCapabilitySave = useCallback(
     <T>(chatId: string, run: () => Promise<T>): Promise<T> => {
       createdCapabilitySelectionsRef.current.delete(chatId);
@@ -10381,12 +8597,6 @@ export function useCloudWorkspaces({
     [],
   );
 
-  /**
-   * Apply a capabilities PUT response to the chat's summary, unless a newer
-   * capability state has already been applied for it — a message POST can
-   * commit its promotion while this save is in flight, and that response is
-   * then the authoritative one (see `capabilityStateVersionRef`).
-   */
   const adoptCapabilitySaveResponse = useCallback(
     (chatId: string, result: CloudCapabilitiesResponse): void => {
       if (
@@ -10425,14 +8635,6 @@ export function useCloudWorkspaces({
     ],
   );
 
-  /**
-   * The chat a worktree-addressed send belongs to. The New Task delivery sends
-   * no `chatId` — it addresses the worktree the shell just created — so resolve
-   * that worktree's active chat here. Falling back to the worktree id (the old
-   * behavior) files the optimistic echo and every streamed frame under an id no
-   * tab renders, which is why the first reply used to surface only once a later
-   * bootstrap carried it in `chatMessages`.
-   */
   const chatIdForWorktree = useCallback((worktreeLocalId: string): string => {
     const summaries = shellStateRef.current?.chatSummaries ?? [];
     const owner =
@@ -10444,15 +8646,6 @@ export function useCloudWorkspaces({
     return owner?.chatId ?? worktreeLocalId;
   }, []);
 
-  /**
-   * Project a just-created chat against the LIVE client: the task/tab is
-   * visible without a refetch, and the first turn's events have somewhere to
-   * land before the shell has rendered the new tab.
-   *
-   * A chat whose `create` overlapped an archive of its task or project is
-   * retired into that archive instead, and reported as `'archived'`
-   * (CAN-2849, `ActiveArchive`).
-   */
   const adoptCreatedChat = useCallback(
     (
       workspaceExternalId: string,
@@ -10476,8 +8669,6 @@ export function useCloudWorkspaces({
           ),
         );
       if (!chat || !patched) {
-        // Unprojectable response, or nothing to project into: fall back to the
-        // refetch so the chat still appears, just not incrementally.
         requestReload();
         return { kind: 'adopted' };
       }
@@ -10495,9 +8686,6 @@ export function useCloudWorkspaces({
       );
       if (chat.title === null)
         unnamedChatsRef.current.add(cloudChatLocalId(chat.externalId));
-      // A v1 answer is read-only (CAN-7747): name it so, and let the page's
-      // own load path read its transcript. A v2 answer gets its web core
-      // thread now, which names the session its binding waits for (CAN-6924).
       const protocolVersion = isRecord(created)
         ? created.protocolVersion
         : undefined;
@@ -10514,13 +8702,6 @@ export function useCloudWorkspaces({
     [patchShellState, requestReload, retireIntoArchive],
   );
 
-  /**
-   * `adoptCreatedChat`, answered only once the answer is final. A chat retired
-   * into an archive whose DELETE is still out is archived only if that DELETE
-   * is confirmed; a refused one hands the chat back through the rollback
-   * refetch, which this waits out so the caller can land on what it created.
-   * The archive never waits on the create, so the two cannot deadlock.
-   */
   const settleCreatedChat = useCallback(
     async (
       workspaceExternalId: string,
@@ -10528,7 +8709,6 @@ export function useCloudWorkspaces({
       create: ChatCreate,
     ): Promise<'adopted' | 'archived'> => {
       const adoption = adoptCreatedChat(workspaceExternalId, created, create);
-      // Adopted either way: the archive no longer has to hold on for it.
       create.release();
       if (adoption.kind === 'adopted') return 'adopted';
       if ((await adoption.outcome) === 'confirmed') return 'archived';
@@ -10538,39 +8718,17 @@ export function useCloudWorkspaces({
     [adoptCreatedChat, awaitRebuild],
   );
 
-  // Repository worktree creates the server answered as still working (202,
-  // REG-3022), keyed by the worktree's row id; see `followWorktreeCreation`.
   const pendingWorktreeCreationsRef = useRef(
     new Map<string, PendingWorktreeCreation>(),
   );
-  // The worktree a New Task claimed, by the first chat it claimed: the shell
-  // holds its chat id across a submission's retries, so a retry re-sends the
-  // same worktree id and the server resumes that create instead of starting
-  // another. Keep the mapping for this page: a lost answer can be retried
-  // even after a listing adopted the chat.
   const worktreeClaimsByChatRef = useRef(new Map<string, string>());
-  // The request id of the first message a New Task create carries, by its
-  // chat claim, so a retry sends the very same create (REG-3094).
   const firstMessageRequestIdsRef = useRef(new Map<string, string>());
-  // Only unconfirmed creates retain their executable request, in page memory.
   const unconfirmedWorktreeRequestsRef = useRef(
     new Map<string, { intent: string; body: string }>(),
   );
-  // New Task creates whose request is still in flight (REG-3094), by row id:
-  // a send to the row, or a Stop, waits for the answer first.
   const worktreeCreatesInFlightRef = useRef(new Map<string, Promise<void>>());
-  // Revisions of rows shown before the server answered: rising, and below
-  // every server revision (which start at 0).
   const unansweredWorktreeRevisionRef = useRef(Number.MIN_SAFE_INTEGER);
-  // The text of a first message the server holds, by its chat, while this
-  // page shows it: the server clears it once sent (REG-3094).
   const heldFirstMessageTextsRef = useRef(new Map<string, string>());
-  /**
-   * The user turn of a first message the server just sent into a chat this
-   * page adopts (REG-3094): the chat's stream brings only the reply, so it
-   * is put in the transcript as a send's own echo would be. Before the
-   * stream attaches, so it comes first.
-   */
   const echoSentFirstMessage = useCallback(
     (
       workspaceExternalId: string,
@@ -10590,7 +8748,6 @@ export function useCloudWorkspaces({
       const text = heldFirstMessageTextsRef.current.get(message.chatId);
       if (text === undefined) return;
       heldFirstMessageTextsRef.current.delete(message.chatId);
-      // A transcript the listing already read has the turn from Core.
       if (
         shellStateRef.current?.chatMessages.some(
           (entry) => entry.localChatId === chatId && entry.role === 'user',
@@ -10604,8 +8761,6 @@ export function useCloudWorkspaces({
         worktreeLocalId: cloudWorktreeLocalId(worktree.externalId),
         chatId,
         message: {
-          // Core's own id, when known, so the transcript's later read of
-          // the same turn replaces this echo instead of adding a second one.
           messageId:
             message.messageId ?? `cloud-first-message:${message.chatId}`,
           chatId,
@@ -10620,10 +8775,6 @@ export function useCloudWorkspaces({
     [clearOwnedSendError, dismissCreditRecovery],
   );
 
-  /**
-   * Where a worktree create stands on the server, or null when the server
-   * holds no such worktree; undefined means the read failed (REG-3094).
-   */
   const readCloudWorktreeCreation = useCallback(
     async (
       worktreeExternalId: string,
@@ -10678,10 +8829,6 @@ export function useCloudWorkspaces({
     [patchShellState, showCreditRecovery],
   );
 
-  /**
-   * Takes away the row a New Task showed for a create the server refused
-   * before holding it (REG-3094). A row the server answered stays.
-   */
   const dropUnansweredWorktreeRow = useCallback(
     (worktreeExternalId: string): void => {
       const worktreeLocalId = cloudWorktreeLocalId(worktreeExternalId);
@@ -10705,38 +8852,8 @@ export function useCloudWorkspaces({
     [patchShellState],
   );
 
-  // Pending creates this page stopped following without a chat (failed, gone
-  // or stalled), and READY rows with no chat a read found settled: a later
-  // listing that still shows them does not start them again; the user's own
-  // retry does.
   const abandonedWorktreeCreationsRef = useRef(new Set<string>());
 
-  /**
-   * Finish a repository worktree create that answered before its first chat
-   * existed (REG-3022): `202` with `chat: null`, a create another request is
-   * already advancing, or one a reload found still pending.
-   *
-   * `POST /cloud/worktrees/<id>/retry` advances a pending create, with no body
-   * (the stored request, first chat id and defaults are the server's): after
-   * the answer's `Retry-After` (2 s by default), then backing off to a 15 s
-   * cap, for at most `WORKTREE_CREATION_RETRY_LIMIT_MS`. After that the
-   * server sweep advances it and the client only reads status. Work still
-   * running, dropped or untyped failures are tried again; a typed refusal
-   * ends it. A reload first reads where the create stands (`GET`, read-only),
-   * unless the caller already has.
-   *
-   * Each answer moves the row on (still being set up, or FAILED) but never
-   * shows a READY row before its chat exists, so the shell, which waits for
-   * the row to leave `git-pending`, never delivers the first message, and no
-   * attachment is read for it, while there is no chat to take them. The first
-   * answer that carries the chat adopts it, once, through `settleCreatedChat`;
-   * a send waiting on the row then goes to it. That holds even after the
-   * shell's own create wait has run out: it keeps the created row and
-   * delivers once the row is ready.
-   *
-   * A failure is reported in product copy on every New Task command waiting
-   * on the create (`failedCommandErrors`), else in the send-error banner.
-   */
   const followWorktreeCreation = useCallback(
     (input: {
       readonly workspaceExternalId: string;
@@ -10745,13 +8862,9 @@ export function useCloudWorkspaces({
       readonly commandId?: string;
       readonly sidebarItemGroupId?: string;
       readonly create?: ChatCreate;
-      /** The pending answer's `Retry-After`, when it named one. */
       readonly retryAfterSeconds?: number | null;
-      /** Read where the create stands before advancing it (a reload). */
       readonly readFirst?: boolean;
-      /** Where the create stands, as the caller just read it. */
       readonly read?: WorktreeCreationAnswer;
-      /** The key of the retry that answered pending, if any (CAN-6110). */
       readonly retryKey?: string;
     }): void => {
       const { workspaceExternalId, worktreeExternalId } = input;
@@ -10761,7 +8874,6 @@ export function useCloudWorkspaces({
       const following = registry.get(worktreeLocalId);
       if (following !== undefined) {
         if (input.retryKey !== undefined) following.retryKey = input.retryKey;
-        // Already followed: a retry of the same submission waits on it too.
         if (input.commandId !== undefined) {
           following.commandIds.add(input.commandId);
         }
@@ -10779,7 +8891,6 @@ export function useCloudWorkspaces({
           else reject(outcome.error);
         };
       });
-      // A send may never ask for it; its failure is reported elsewhere.
       chat.catch(() => undefined);
       const pending: PendingWorktreeCreation = {
         retryKey: input.retryKey ?? crypto.randomUUID(),
@@ -10818,8 +8929,6 @@ export function useCloudWorkspaces({
       };
       const fail = (message: string, reload = false): void => {
         if (!isCurrent()) return;
-        // Reported before the row may change below, so the waiting New Task
-        // reads the failure first and keeps its draft.
         if (pending.commandIds.size > 0) {
           for (const commandId of pending.commandIds) {
             recordFailedCommand(commandId, message);
@@ -10828,8 +8937,6 @@ export function useCloudWorkspaces({
           reportOwnedSendError(message, `first-message:${worktreeExternalId}`);
         }
         finish({ error: new Error(message) });
-        // Show the row as it now stands: the READY row last answered (its
-        // chat will not come from here), or the server's own, refetched.
         if (reload) requestReload();
         else if (lastWorktree !== null && lastWorktree.state === 'READY') {
           patchWorktreeRow(lastWorktree);
@@ -10921,7 +9028,6 @@ export function useCloudWorkspaces({
             ) === true
           ) {
             if (answer.worktree?.firstMessage?.status === 'sent') {
-              // Replace early streamed aliases with Core history, then resume its live tail.
               clientRef.current?.resetStream(chatId, { keepTurnTiming: true });
               firstMessageHistoryReloadsRef.current.set(
                 chatId,
@@ -10937,8 +9043,6 @@ export function useCloudWorkspaces({
             create,
           );
           if (!isCurrent()) return 'settled';
-          // A chat cannot sit on a row the projection does not carry: an
-          // unreadable row is brought in, with its chat, by a refetch.
           if (answer.worktree === null) requestReload();
           if (outcome === 'archived' || chatId === null) {
             finish({ error: new Error(CLOUD_TASK_PROJECT_ARCHIVED) });
@@ -10952,8 +9056,6 @@ export function useCloudWorkspaces({
           return 'settled';
         }
         if (!answer.pending) {
-          // Settled with no chat to adopt. A FAILED row shows its failure
-          // (the shell reads it); anything else has nothing to start.
           if (answer.worktree !== null && answer.worktree.state === 'FAILED') {
             patchWorktreeRow(answer.worktree);
             finish({
@@ -10967,8 +9069,6 @@ export function useCloudWorkspaces({
           }
           return 'settled';
         }
-        // Still being set up: move the row on. A READY row whose first chat
-        // is still to come stays as it was, so nothing is sent into it.
         if (answer.worktree !== null && answer.worktree.state !== 'READY') {
           patchWorktreeRow(answer.worktree);
         }
@@ -11021,16 +9121,12 @@ export function useCloudWorkspaces({
               error instanceof CloudRequestError &&
               [401, 403, 404].includes(error.status)
             ) {
-              // Gone, or not this account's: nothing left to adopt.
               fail(CLOUD_WORKTREE_FIRST_CHAT_UNAVAILABLE_MESSAGE, true);
               return;
             }
-            // Unread: advancing it answers where it stands all the same.
           }
         }
         let retryAfterSeconds = input.retryAfterSeconds ?? null;
-        // Over the web core every ask is the same keyed retry, resumed while
-        // its answer is pending (CAN-6110).
         const retryUntil = startedAt + WORKTREE_CREATION_RETRY_LIMIT_MS;
         let polling = false;
         for (let attempt = 0; ; attempt += 1) {
@@ -11140,18 +9236,6 @@ export function useCloudWorkspaces({
     [followWorktreeCreation],
   );
 
-  /**
-   * The chat a send addressed to a repository worktree goes to (REG-3022).
-   * A row whose create is still finishing its first chat holds the send until
-   * that chat is adopted (and rejects it when none will come), so neither the
-   * message nor its attachments go anywhere first. A repository row with no
-   * chat and nothing pending has nothing to send to (`null`).
-   *
-   * Answers synchronously whenever nothing is pending: a send claims its
-   * per-chat slot before it awaits anything (`chainChatOperation`), and an
-   * extra turn of the event loop here would let a later model change for the
-   * same chat overtake it.
-   */
   const resolveSendChatId = useCallback(function resolve(
     chatId: string | null,
     worktreeLocalId: string | null,
@@ -11169,8 +9253,6 @@ export function useCloudWorkspaces({
         : worktreeLocalIdOfProvisionalChatId(chatExternalId);
     const pendingWorktreeLocalId =
       worktreeLocalId ?? provisionalWorktreeLocalId;
-    // A New Task create still in flight: resolve once it is answered, so a
-    // model choice made meanwhile reaches the chat it creates.
     const inFlight =
       pendingWorktreeLocalId === null
         ? undefined
@@ -11193,10 +9275,6 @@ export function useCloudWorkspaces({
           chatExternalId !== null &&
           candidate.chatExternalId === chatExternalId,
       );
-    // Adoption can publish the first chat before create bookkeeping finishes.
-    // Keep its operations on the same promise so a later choice or send
-    // cannot overtake a model selection made before adoption. Other tabs
-    // retain their own chat even while this worktree's first chat settles.
     if (
       pending !== undefined &&
       (chatId === null ||
@@ -11207,9 +9285,7 @@ export function useCloudWorkspaces({
     ) {
       return pending.chat;
     }
-    // A provisional id without its own pending create must never reach HTTP.
     if (provisionalWorktreeLocalId !== null) return null;
-    // An optimistic sibling keeps its explicit identity before its summary lands.
     if (pending !== undefined || knownChat) return chatId;
     if (
       worktreeLocalId !== null &&
@@ -11224,19 +9300,11 @@ export function useCloudWorkspaces({
     return chatId;
   }, []);
 
-  // The latest follow, for the effect below: it runs once per listing, not
-  // whenever a callback the follow closes over is rebuilt.
   const followWorktreeCreationRef = useRef(followWorktreeCreation);
   useEffect(() => {
     followWorktreeCreationRef.current = followWorktreeCreation;
   }, [followWorktreeCreation]);
 
-  // A reload (or another tab) leaves creates this page did not start: the
-  // ones this tab recorded as pending, and every repository row the listing
-  // still shows being created with no chat yet. Follow them once each. A
-  // READY row with no chat may still be finishing its first chat, or may have
-  // had every tab closed (D2): it is read (read-only) and followed only while
-  // its create is pending; a settled one is left alone from then on.
   useEffect(() => {
     if (!enabled || accountBootstrapShell === null) return;
     const targets = new Map<
@@ -11263,8 +9331,6 @@ export function useCloudWorkspaces({
         ),
       );
       for (const worktree of workspace.worktrees ?? []) {
-        // A first chat whose New Task message the server still holds is
-        // followed like one not made yet, until the message is in it (REG-3094).
         const held = isPendingFirstMessage(worktree.firstMessage);
         if (
           worktree.lifecycle !== 'active' ||
@@ -11337,7 +9403,6 @@ export function useCloudWorkspaces({
             read,
           });
         },
-        // Unread: the next listing reads it again.
         () => undefined,
       );
     }
@@ -11346,8 +9411,6 @@ export function useCloudWorkspaces({
     };
   }, [accountKey, accountBootstrapShell, enabled]);
 
-  // Follows belong to this page and account: a reload resumes them from
-  // storage and the listing, never from a page that is gone.
   useEffect(() => {
     const registry = pendingWorktreeCreationsRef.current;
     return (): void => {
@@ -11362,11 +9425,6 @@ export function useCloudWorkspaces({
     };
   }, [enabled, accountKey]);
 
-  /**
-   * Stop following a create the user cancelled (REG-3022 C7): its setup is
-   * retained without a checkpoint, and nothing advances it any more. Sends
-   * waiting on it are refused as for a create that will not finish.
-   */
   const abandonWorktreeCreation = useCallback(
     (worktreeLocalId: string): void => {
       const registry = pendingWorktreeCreationsRef.current;
@@ -11410,7 +9468,6 @@ export function useCloudWorkspaces({
     };
   }, [abandonWorktreeCreation, followWorktreeCreation]);
 
-  // Archive, recovery and setup of repository worktrees (REG-3022 C7).
   const worktreeLifecycleState = useCloudWorktreeLifecycle({
     enabled,
     accountKey,
@@ -11591,7 +9648,6 @@ export function useCloudWorkspaces({
         });
         if (accountKey !== undefined && authGeneration !== undefined) {
           await options?.beforeBindingReplace?.();
-          // An errored binding is rediscovered inside awaitConversationBinding.
           const alreadyRediscovered =
             boundConversationsRef.current.get(chatId)?.view.hostStatus ===
             'error';
@@ -11682,10 +9738,6 @@ export function useCloudWorkspaces({
         ) {
           throw new Error('This chat changed before it could be forked.');
         }
-        // A fork is a new task in the source's project: an archive of that
-        // project issued meanwhile retires it instead (CAN-2849). A
-        // repository chat's fork stays in the source's worktree (REG-3022),
-        // so an archive of that worktree covers it too.
         const sourceRow = currentSummary?.worktreeLocalId;
         const create = trackChatCreate({
           workspaceLocalId,
@@ -11707,7 +9759,6 @@ export function useCloudWorkspaces({
             },
           );
           const forked = readChatSummary(chat);
-          // Unreadable: fail with the claim kept, so a retry finds this fork.
           if (forked === null) throw new Error(CLOUD_FORK_FAILED_MESSAGE);
           forkClaimBySourceRef.current.delete(sourceClaimKey);
           if (
@@ -11719,14 +9770,9 @@ export function useCloudWorkspaces({
           ) {
             throw new Error(CLOUD_FORK_FAILED_MESSAGE);
           }
-          // A Core branch copies historical messages. The incremental summary
-          // patch makes the task visible, while this bootstrap hydrates that
-          // copied transcript into the new tab.
           requestReload();
           return {
             workspaceLocalId,
-            // A Cowork fork is a task of its own; a repository fork is a tab
-            // on its worktree's row.
             worktreeLocalId: worktreeLocalIdOfChat(forked),
             chatId: cloudChatLocalId(forked.externalId),
           };
@@ -11748,14 +9794,6 @@ export function useCloudWorkspaces({
     [chainChatOperation, requestReload, settleCreatedChat, trackChatCreate],
   );
 
-  /**
-   * Splices a created project into the projection in place, or refetches when
-   * its row could not be read or there is no projection yet, so a project the
-   * user just created is never invisible. Shared by Cowork and repository
-   * creates; records how the project executes either way. A project whose
-   * worktree rows were partly unreadable is projected with the rows that read
-   * and then refetched, so the dropped rows are brought in.
-   */
   const projectCreatedWorkspace = useCallback(
     (read: CloudWorkspaceSummaryRead | null): void => {
       if (read !== null) {
@@ -11770,8 +9808,6 @@ export function useCloudWorkspaces({
           patchShellStateWithWorkspace(state, read.workspace, modelCatalog),
         )
       ) {
-        // Unprojectable response, or nothing to project into: refetch rather
-        // than leave the workspace the user just created invisible.
         requestReload();
         return;
       }
@@ -11781,19 +9817,11 @@ export function useCloudWorkspaces({
         `workspace:${read.workspace.externalId}`,
         { revision, kind: 'workspace', workspace: read.workspace },
       );
-      // Recorded first, so the refetch is requested after this mutation and
-      // is authoritative over it.
       if (read.hasUnreadableWorktrees) requestReload();
     },
     [modelCatalog, patchShellState, recordWorkspaceExecution, requestReload],
   );
 
-  // The pending repository create request (REG-3021) lives in the
-  // account-scoped create draft: `readRepositoryCreateClaim` is the one claim
-  // in effect (session storage, or what storage could not hold), so a full
-  // storage never revives an older request's id in place of a newer one.
-  // One request per claimed id: a second submit of the same request while the
-  // first is on the wire waits for that answer instead of sending again.
   const repositoryCreatesRef = useRef(
     new Map<string, Promise<CloudWorkspaceCreateOutcome>>(),
   );
@@ -11815,8 +9843,6 @@ export function useCloudWorkspaces({
         });
       if (command === null) return refuse('cloud-repository-request-invalid');
       if (!command.ok) return refuse(command.code);
-      // The hook is inert while cloud is off. The claim is the account's, so
-      // a create needs a signed-in account key.
       if (!enabled || accountKey === undefined || accountKey.trim() === '') {
         return refuse('cloud-repository-disabled');
       }
@@ -11828,9 +9854,6 @@ export function useCloudWorkspaces({
       );
       if (!preparation.ok) return refuse(preparation.code);
       const { request, claim } = preparation.prepared;
-      // Claimed BEFORE the request leaves: a lost answer, a reload or a second
-      // tab-local submit re-sends this id, and only changed input mints another.
-      // A write storage refuses still takes effect for this tab.
       writeRepositoryCreateDraft(userKey, {
         source: addProjectSourceOf(request.repository),
         claim,
@@ -11840,23 +9863,16 @@ export function useCloudWorkspaces({
       const run = (async (): Promise<CloudWorkspaceCreateOutcome> => {
         let answer: Awaited<ReturnType<typeof requestCloudRepositoryCreate>>;
         try {
-          // Sent once. Busy, rate-limited and unconfirmed answers come back to
-          // the user; none is retried here.
-          // With the web core client on, core.workspace.create under
-          // this claim where the connection serves it (CAN-6093).
           answer = await requestCloudRepositoryCreate(
             request,
             provisioningAbortRef.current?.signal,
             webCoreUnlessRefused(webCoreRef.current),
           );
         } catch (error) {
-          // Every failure keeps the claim: the same input re-sends this id.
           const outcome = cloudWorkspaceCreateFailureOutcome(
             cloudWorkspaceCreateFailureFromError(error),
           );
           if (outcome.kind === 'failed-with-workspace') {
-            // The project exists: refused for work from now on, and its row
-            // is brought in so recovery happens on it.
             recordWorkspaceExecution(outcome.workspaceId, {
               executionKind: 'REPOSITORY',
               repository: null,
@@ -11874,15 +9890,12 @@ export function useCloudWorkspaces({
           });
         }
         projectCreatedWorkspace(created);
-        // A 2xx is not READY on its own: 202 (and an unreadable answer) is a
-        // project whose setup is still running.
         const outcome = cloudRepositoryCreateAnswerOutcome(
           workspaceId,
           answer.repository,
           answer.retryAfterSeconds,
         );
         if (outcome.kind === 'ready') {
-          // Both copies: storage and anything storage could not hold.
           clearRepositoryCreateDraftForClaim(userKey, request.externalId);
         }
         return outcome;
@@ -11909,12 +9922,6 @@ export function useCloudWorkspaces({
     [runRepositoryCreate],
   );
 
-  /**
-   * Core workspace addressed by a `cloud:ws:<external>` id, falling back to the
-   * first projected workspace for an untargeted command. Read off the
-   * projection, so a workspace created (and patched in) since the last refetch
-   * can still host a chat.
-   */
   const workspaceExternalIdFor = useCallback(
     (workspaceLocalId: string | null): string | null => {
       const localId =
@@ -11936,17 +9943,9 @@ export function useCloudWorkspaces({
       const payload: Record<string, unknown> = isRecord(request.payload)
         ? request.payload
         : {};
-      // Only the overview request that trails a confirmed archive may be
-      // answered from the projection; anything else in between (a send, a
-      // create, a rename) means the next overview refresh is a genuine one.
-      // Other `portal.state.request` scopes (`worktree`, `files`) are the
-      // activity panel re-hydrating after the selection moved off the
-      // archived task, and do not stand between the archive and its refresh.
       if (request.type !== 'portal.state.request') {
         disarmReconciledOverview();
       }
-      // Keep a saved project choice intact in settings, but only pin it on
-      // creation while it is still selectable in the owner's current catalog.
       const implicitModelForWorkspace = (
         workspaceExternalId: string,
       ): string | undefined => {
@@ -11969,12 +9968,7 @@ export function useCloudWorkspaces({
       const modelBody = (
         workspaceExternalId: string,
       ): { modelDefinitionId?: string } => {
-        // Same reasoning as the task create below: pin the model the composer
-        // displayed, so a persona-default change on Core between catalog load
-        // and send cannot move the new tab to a model nobody saw.
         const pinned = implicitModelForWorkspace(workspaceExternalId);
-        // A missing key lets Core resolve its default; an explicit undefined
-        // would be refused by the route's optionalString parser.
         return pinned === undefined ? {} : { modelDefinitionId: pinned };
       };
       const worktreeLocalId =
@@ -11987,18 +9981,12 @@ export function useCloudWorkspaces({
           : typeof payload.workspaceId === 'string'
             ? payload.workspaceId
             : null);
-      // Tab chats: the payload's chatId addresses the tab, normalized because
-      // the shell mints BARE uuids for optimistic tabs; a worktree-addressed
-      // command resolves to that worktree's active chat.
       const addressedChatId =
         typeof payload.chatId === 'string'
           ? toCloudChatLocalId(payload.chatId)
           : worktreeLocalId === null
             ? null
             : chatIdForWorktree(worktreeLocalId);
-      // Messages and model choices for a repository worktree whose first chat
-      // is still being created wait for that chat. A provisional panel id must
-      // never become the chat id in an HTTP request.
       const sendChatId =
         request.type === 'portal.chat.send' ||
         request.type === 'portal.chat.set_model'
@@ -12010,10 +9998,6 @@ export function useCloudWorkspaces({
           : addressedChatId;
       const chatId =
         sendChatId instanceof Promise ? await sendChatId : sendChatId;
-      // No work starts in a project whose execution kind could not be read.
-      // Refused before any request with the fixed explanation, so the caller
-      // keeps its draft and nothing is sent to another project instead. A
-      // repository project executes in its worktrees (REG-3022).
       const executionRefusal = (
         targetWorkspaceLocalId: string | null,
       ): SubmitBrowserRemoteControlCommandResponse | null => {
@@ -12029,10 +10013,6 @@ export function useCloudWorkspaces({
               CLOUD_WORKSPACE_EXECUTION_UNAVAILABLE_MESSAGE,
             );
       };
-      // New task in a repository project makes a NEW worktree (REG-3022): it
-      // needs the Cloud Git gate, the deployment's readiness and a READY
-      // project setup, and is refused before any request without them.
-      // Tabs and messages in existing worktrees never ask.
       const worktreeCreationRefusal = (
         targetWorkspaceLocalId: string,
       ): SubmitBrowserRemoteControlCommandResponse | null => {
@@ -12060,12 +10040,6 @@ export function useCloudWorkspaces({
           workspaceLocalId ?? chatOwner?.workspaceLocalId ?? null;
         const sendWorktreeLocalId =
           worktreeLocalId ?? chatOwner?.worktreeLocalId ?? null;
-        // An empty repository worktree takes new work (REG-3022): with all its
-        // tabs closed it has no chat, so a message sent there first starts one
-        // on the worktree, through the same command (and request) "+" uses,
-        // and then goes to that chat. The answer names the chat so the
-        // composer adopts it as the tab. Never a new worktree, so the creation
-        // gates do not apply; a refused start is answered as it came.
         const dispatch = sendCommandRef.current;
         const emptyRepositoryRow =
           chatId === null &&
@@ -12086,7 +10060,12 @@ export function useCloudWorkspaces({
           sendWorktreeLocalId !== null &&
           typeof payload.text === 'string'
         ) {
-          const startedChatId = toCloudChatLocalId(crypto.randomUUID());
+          const { startedChatId: requestedChatId, ...firstPayload } = payload;
+          const startedChatId = toCloudChatLocalId(
+            typeof requestedChatId === 'string'
+              ? requestedChatId
+              : crypto.randomUUID(),
+          );
           const target = {
             workspaceLocalId: sendWorkspaceLocalId,
             worktreeLocalId: sendWorktreeLocalId,
@@ -12097,11 +10076,6 @@ export function useCloudWorkspaces({
             payload: { chatId: startedChatId },
           });
           if (started.error !== undefined) return started;
-          // The send needs the new chat's conversation binding, which mounts
-          // once its summary lands. A binding remounted while discovering
-          // closes the wait it had; wait for the one that stays. Anything
-          // else (ready, a timeout, an error) goes on to the send, which
-          // reports its own failure.
           const startedChatOpen = (): boolean =>
             shellStateRef.current?.chatSummaries.some(
               (summary) => summary.chatId === startedChatId,
@@ -12120,18 +10094,13 @@ export function useCloudWorkspaces({
               if (!closed || !startedChatOpen()) break;
             }
           }
-          // A chat closed meanwhile (its tab, or any removal) takes no
-          // message: sent anyway, it would find the worktree empty again and
-          // start another chat. Nothing is awaited between this check and the
-          // send resolving its chat, so the send below always addresses the
-          // chat started here.
           if (!startedChatOpen()) {
             return commandError(commandId, CONVERSATION_BINDING_CLOSED_MESSAGE);
           }
           const sent = await dispatch({
             type: 'portal.chat.send',
             target,
-            payload: { ...payload, chatId: startedChatId },
+            payload: { ...firstPayload, chatId: startedChatId },
           });
           return sent.error === undefined
             ? { ...sent, chatId: startedChatId }
@@ -12154,13 +10123,9 @@ export function useCloudWorkspaces({
           requestId: commandId,
           scenario: 'send' as const,
         };
-        // Claim the per-chat operation slot before awaiting anything so a
-        // later model choice cannot overtake this send.
         return chainChatOperation(chatId, async () => {
           await awaitRebuild();
           const directDispatch = directDispatchPayloadsRef.current.has(payload);
-          // Validate before accepting either an immediate send or a queue row.
-          // A rejected draft must stay editable instead of blocking queue drain.
           const text = typeof payload.text === 'string' ? payload.text : '';
           const workspaceFileReferences = workspaceFileReferencesForMessage(
             payload.fileReferences,
@@ -12251,8 +10216,6 @@ export function useCloudWorkspaces({
             continuation.requestId === submissionTiming.requestId &&
             continuation.destinationChatId === cloudExternalIdOf(chatId) &&
             ownsStagedTryItDraft(continuation, draft, accountKey);
-          // CAN-7747: v1 chats are read-only on the web, so only a v2 binding
-          // takes a turn. A chat that is not bound as v2 sends nothing.
           if (conversationV2 === undefined)
             return commandError(
               commandId,
@@ -12281,43 +10244,23 @@ export function useCloudWorkspaces({
                 shellStateRef.current,
                 chatId,
                 pluginSelections,
-                // Server timing only; the web core connection carries none.
                 { [CLOUD_TURN_REQUEST_ID_HEADER]: submissionTiming.requestId },
               ),
             );
             recordCloudTurnPhase(chatId, 'capabilities_staged');
-            // A staging failure REJECTS the send (the throw above propagates):
-            // posting anyway would run the user's first turn on the default
-            // toolset and silently discard the selections they made.
             if (staged !== null) adoptCapabilitySaveResponse(chatId, staged);
           }
           createdCapabilitySelectionsRef.current.delete(chatId);
-          // Then wait out any capability save still in flight for this chat: the
-          // picker's Save is fired without the composer awaiting it, and a
-          // message that overtakes it would run the turn on the previous bundle.
           await capabilitySavesRef.current.get(chatId);
-          // Captured BEFORE the POST: the store's optimistic-echo reconciliation
-          // only supersedes bubbles within ~1 s of the confirming message's
-          // createdAtMs, and the POST alone can take longer than that.
           const sentAtMs = Date.now();
-          // A brand-new task has no `set_model` entry yet, so fall back to the
-          // model the New Task flow put on the payload — otherwise its first
-          // turn silently runs on core's default instead of the user's pick.
           const payloadModel =
             isRecord(payload) && typeof payload.model === 'string'
               ? payload.model
               : undefined;
-          // A full page load reconstructs the selected model from the
-          // persisted chat row, while the per-chat refs intentionally start
-          // empty. Include that projection before the policy fallback so the
-          // next turn keeps the chat's own model choice.
           const projectedSummary = shellStateRef.current?.chatSummaries.find(
             (summary) => summary.chatId === chatId,
           );
           const projectedModel = projectedSummary?.model;
-          // The policy fallback is LAST: a member's own pick and the New Task
-          // payload or persisted chat model all outrank it, and it is
-          // undefined unless the persona default is actually blocked.
           const modelDefinitionId =
             modelByChatRef.current.get(chatId) ??
             payloadModel ??
@@ -12335,14 +10278,6 @@ export function useCloudWorkspaces({
                   (option) => option.isDefault === true,
                 )
               : undefined);
-          // A transcript may name a retired model that the picker no longer
-          // offers. Omit that historical id so Core resumes its sticky session
-          // model; concrete request ids are catalog-validated by the server.
-          //
-          // A row the owner's model library has locked is omitted the same way.
-          // A locked pick never survives its own PATCH, so one here is only an
-          // echo of what the chat ran before; the server pins the allowlisted
-          // fallback for an absent id and would refuse this one.
           const requestedModelDefinitionId =
             selectedModel === undefined ||
             selectedModel.libraryEligibility === 'locked'
@@ -12373,9 +10308,6 @@ export function useCloudWorkspaces({
             fastModeByChatRef.current.set(chatId, fastMode);
           }
           recordCloudTurnPhase(chatId, 'request_started');
-          // A recipient's turn runs under the owner's settings. The server
-          // rejects any model/thinking/fast-mode/attachment override from a
-          // non-owner, so send content only for shared-with-me chats.
           const sharedRecipient = sharedRecipientChatIdsRef.current.has(chatId);
           const retryTryItRequestId =
             (payload.retryTryItContinuation === true || replacementRetry) &&
@@ -12462,14 +10394,6 @@ export function useCloudWorkspaces({
       }
 
       if (request.type === 'portal.workspace.create') {
-        // The Cloud sidebar section's header action. Cloud workspaces are
-        // created over REST (the desktop `workspace.create` command clones a
-        // git remote — a different operation entirely).
-        //
-        // A `repository` key selects a repository-backed project (REG-3021),
-        // validated here before any request: no first-workspace provision, no
-        // Blueprint. An organization owner is checked by the route (REG-3091). Without the key the Cowork
-        // create below is exactly what it was.
         const repositoryCommand = readCloudRepositoryCreateCommand(payload);
         if (repositoryCommand !== null) {
           const outcome = await runRepositoryCreate(repositoryCommand);
@@ -12483,17 +10407,7 @@ export function useCloudWorkspaces({
         if (name.length === 0) {
           return commandError(commandId, 'a project name is required');
         }
-        // Set by the background first-workspace provision only, never by a
-        // user-initiated create (which must always produce a NEW workspace).
-        // It carries no `externalId`: the uuid claim below is per hook instance
-        // and so cannot dedupe a second TAB, whereas the service derives a
-        // deterministic id from the account for this path — which is what makes
-        // two racing provisions collide on the unique index instead of both
-        // succeeding.
         const firstWorkspaceOnly = payload.firstWorkspaceOnly === true;
-        // Curated Blueprint seed (CAN-2964). Both fields or neither: the
-        // service rejects a half-specified seed rather than silently creating
-        // an unseeded workspace the user did not ask for.
         const blueprintExternalId =
           typeof payload.blueprintExternalId === 'string'
             ? payload.blueprintExternalId
@@ -12516,10 +10430,6 @@ export function useCloudWorkspaces({
           blueprintSeed === null
             ? 'empty'
             : `${blueprintSeed.blueprintSeed}:${blueprintSeed.blueprintExternalId}:${blueprintSeed.blueprintContentHash}`;
-        // The sidebar context the project is created in (CAN-3458): an
-        // organization's external id, or absent for Personal. Part of the
-        // claim key, since the server refuses to replay a claim into a
-        // different owner.
         const ownerOrganizationId =
           typeof payload.ownerOrganizationId === 'string' &&
           payload.ownerOrganizationId.length > 0
@@ -12542,22 +10452,10 @@ export function useCloudWorkspaces({
             externalId,
           };
         }
-        // Retrying variant: this is the create that provisions a brand-new
-        // user's tenancy, so it is exactly the one that can lose the race and
-        // come back 503 + `Retry-After`. A retry is idempotent server-side
-        // either way — through the uuid claim above for a user-initiated
-        // create, and through the account-derived id for the background
-        // provision.
         const provisioningSignal = provisioningAbortRef.current?.signal;
-        // A user-initiated create is a foreground modal with no progress
-        // signal and no cancel, so it fails fast rather than holding the
-        // dialog for the background path's full backoff.
         const provisioningCaller = firstWorkspaceOnly
           ? 'background'
           : 'foreground';
-        // With the web core client on, core.workspace.create under the
-        // same claim where the connection serves it (CAN-6093). Its answer
-        // names no listing row, so the listing is refetched below.
         const webCore = webCoreUnlessRefused(webCoreRef.current);
         const body: { workspace: unknown } = servesWorkspaceCreate(webCore)
           ? await retryWhileProvisioning(
@@ -12602,18 +10500,6 @@ export function useCloudWorkspaces({
         workspaceCreateClaimRef.current = null;
         const created = readWorkspaceSummary(body.workspace);
         if (firstWorkspaceOnly && body.workspace === null) {
-          // A real answer, not a failure: this account has already had its
-          // first workspace and archived it, so the service declined to create
-          // a replacement. Nothing to project and nothing to refetch.
-          //
-          // Reported as `result.declined` rather than as a bare success. An
-          // undifferentiated success clears the host's provisioning state
-          // entirely, which unmounts the composer-first branch — and with it
-          // any draft the user already pressed send on during the wait, whose
-          // text was cleared from the box on accept. Dropping that message is
-          // exactly what this surface promises not to do, so the decline
-          // carries its own outcome and the composer stays up to hand the
-          // draft back.
           recordCompletedCommand(commandId);
           return {
             commandId,
@@ -12623,16 +10509,6 @@ export function useCloudWorkspaces({
         }
         projectCreatedWorkspace(created);
         recordCompletedCommand(commandId);
-        // The id is what lets the host LAND on what it just created, the way
-        // `portal.worktree.create` returns `result.id`. Without it a
-        // user-initiated create leaves the composer pointed at the previous
-        // project, so the new one appears in the sidebar and is targeted by
-        // nothing (the shape `SubmitBrowserRemoteControlCommandResponse.result`
-        // already documents for this command).
-        // Falls back to the claimed id on the unprojectable branch: that path
-        // refetches rather than dropping the workspace, so the row does arrive
-        // and the host must still be able to land on it. `firstWorkspaceOnly`
-        // has neither id, and wants no landing either.
         const createdWorkspaceId =
           created?.workspace.externalId ??
           (isRecord(body.workspace) &&
@@ -12649,10 +10525,6 @@ export function useCloudWorkspaces({
       }
 
       if (request.type === 'portal.worktree.create') {
-        // New Task / sidebar "+" → a fresh task chat in THAT cloud workspace.
-        // The shell resolves its create flow by watching the state prop for
-        // `result.id`, then delivers the composer's first message via
-        // portal.chat.send.
         const workspaceExternalId = workspaceExternalIdFor(workspaceLocalId);
         if (!workspaceExternalId) {
           return commandError(commandId, 'no cloud project');
@@ -12662,14 +10534,6 @@ export function useCloudWorkspaces({
           executionRefusal(taskWorkspaceLocalId) ??
           worktreeCreationRefusal(taskWorkspaceLocalId);
         if (taskRefusal !== null) return taskRefusal;
-        // The shell mints this per New Task submission and holds it across the
-        // submission's retries, so an explicit Retry after an ambiguous
-        // failure re-enters the SAME claim: the service answers a colliding
-        // externalId from the existing row instead of provisioning a second
-        // chat on a second billable Core session. Namespaced through the same
-        // round trip `create_tab` uses — the shell mints a BARE uuid, and
-        // `cloudExternalIdOf` is what strips a `cloud:` prefix back off if one
-        // ever arrives already namespaced.
         const claimedChatId =
           typeof payload.chatId === 'string' && payload.chatId.length > 0
             ? cloudExternalIdOf(toCloudChatLocalId(payload.chatId))
@@ -12677,10 +10541,6 @@ export function useCloudWorkspaces({
         const selectedModel =
           typeof payload.model === 'string' ? payload.model : undefined;
         const autoSelected = payload.modelSelectionMode === 'auto';
-        // Pin the model the composer DISPLAYED. The catalog default is Core's
-        // persona default, but sending nothing would let Core re-resolve it at
-        // create time, and a persona change since the catalog load would then
-        // run a different model than the picker showed.
         const modelDefinitionId =
           selectedModel ?? implicitModelForWorkspace(workspaceExternalId);
         const fastModeSupported =
@@ -12698,9 +10558,6 @@ export function useCloudWorkspaces({
           typeof payload.sidebarItemGroupId === 'string'
             ? payload.sidebarItemGroupId
             : undefined;
-        // The first chat's capability selections, recorded so its first send
-        // does not stage them again: what the chat answered with, else the
-        // submitted ones when they are empty and no bundle was built.
         const recordCreatedSelections = (
           chatExternalId: string,
           created: unknown,
@@ -12725,9 +10582,6 @@ export function useCloudWorkspaces({
         };
 
         if (isRepositoryProject(taskWorkspaceLocalId)) {
-          // A repository project (REG-3022): New task makes a worktree, and
-          // the worktree's create makes its first chat, with the defaults
-          // the Cowork chats POST takes beside the worktree's own request.
           const chatClaim =
             claimedChatId !== undefined && isUuid(claimedChatId)
               ? claimedChatId
@@ -12737,10 +10591,6 @@ export function useCloudWorkspaces({
             crypto.randomUUID();
           worktreeClaimsByChatRef.current.set(chatClaim, worktreeClaim);
           const createdWorktreeLocalId = cloudWorktreeLocalId(worktreeClaim);
-          // New Task's plain-text first message travels with the create and
-          // the server holds it until the first chat exists (REG-3094). Its
-          // request id stays with the chat claim, so a retry is the same
-          // create.
           const firstMessageText = payloadFirstMessageText(payload);
           const firstMessage =
             firstMessageText === null
@@ -12808,15 +10658,11 @@ export function useCloudWorkspaces({
               body: createBody,
             });
           }
-          // Tracked until the chat is adopted, which may be after this
-          // command answers: an archive of the project meanwhile retires it.
           const create = trackChatCreate({
             workspaceLocalId: taskWorkspaceLocalId,
             worktreeLocalId: createdWorktreeLocalId,
           });
           let followed = false;
-          // The row is on screen, holding the message, while the request is
-          // in flight, so New Task can open it at once (REG-3094).
           let settleInFlight: (() => void) | undefined;
           if (firstMessage !== undefined) {
             patchWorktreeRow(
@@ -12845,14 +10691,10 @@ export function useCloudWorkspaces({
               : AbortSignal.timeout(WORKTREE_CREATE_REQUEST_TIMEOUT_MS);
           try {
             let answer: WorktreeCreationAnswer | null = null;
-            // When to advance it, if it answers still pending (R42).
             let retryAfterSeconds: number | null = null;
             try {
               const created = await retryWhileProvisioning(
                 () => {
-                  // With the web core client on, the same create over the
-                  // web core, answered as the route answers (CAN-6093); one
-                  // its params can't carry keeps the route.
                   const connection = webCoreUnlessRefused(webCoreRef.current);
                   return connection === null ||
                     !worktreeCreateFitsWebCore(workspaceExternalId, createBody)
@@ -12885,17 +10727,12 @@ export function useCloudWorkspaces({
                 throw new Error(CLOUD_TASK_CREATE_FAILED_MESSAGE);
               retryAfterSeconds = created.retryAfterSeconds;
             } catch (error) {
-              // Another request is already advancing this very create: follow
-              // it like a 202. Anything else is this create's answer.
               if (
                 error instanceof CloudRequestError &&
                 error.code === 'cloud-worktree-provisioning-in-progress'
               ) {
                 retryAfterSeconds = error.retryAfterSeconds;
               } else {
-                // A create the server holds but could not finish (its setup
-                // failed) keeps its row and message (REG-3094); its read
-                // says which. A setup failure waits for the user's Retry.
                 const held =
                   firstMessage === undefined
                     ? null
@@ -12906,8 +10743,6 @@ export function useCloudWorkspaces({
                     isInsufficientCreditsRefusal(error) &&
                     held.chat === null
                   ) {
-                    // The server still owns this executable message: keep
-                    // it held while the user funds it and explicitly retries.
                     patchWorktreeRow(held.worktree);
                     reportHeldFirstMessageRefusal(worktreeClaim, chatClaim);
                     abandonedWorktreeCreationsRef.current.add(worktreeClaim);
@@ -12940,16 +10775,12 @@ export function useCloudWorkspaces({
                   }
                   answer = held;
                 } else if (
-                  // Refused before any claim (CAN-7747): definite even when
-                  // the confirmation read timed out.
                   (held !== undefined || isConversationV2Unavailable(error)) &&
                   (firstMessage === undefined ||
                     (unconfirmed === undefined &&
                       isDefiniteWorktreeCreateRefusal(error)))
                 ) {
                   unconfirmedWorktreeRequestsRef.current.delete(chatClaim);
-                  // Only an original typed refusal ends this request; a 404
-                  // read cannot rule out a POST still validating its claim.
                   dropUnansweredWorktreeRow(worktreeClaim);
                   if (
                     isInsufficientCreditsRefusal(error) &&
@@ -12969,8 +10800,6 @@ export function useCloudWorkspaces({
                       INSUFFICIENT_CREDITS_MESSAGE,
                     );
                   }
-                  // A typed answer, so New Task reopens with the draft and
-                  // says why (an older server refuses the field: reload).
                   if (firstMessage !== undefined) {
                     return commandError(
                       commandId,
@@ -12981,8 +10810,6 @@ export function useCloudWorkspaces({
                   }
                   throw error;
                 } else {
-                  // Keep the submission and claim retryable until the server
-                  // confirms ownership; replaying this create is idempotent.
                   return {
                     ...commandError(
                       commandId,
@@ -12999,8 +10826,6 @@ export function useCloudWorkspaces({
             unconfirmedWorktreeRequestsRef.current.delete(chatClaim);
             recordCreatedSelections(chatClaim, answer?.chat ?? null);
             if (answer !== null && answer.chat !== null) {
-              // Complete (201): the stable row first, then its first chat on
-              // it, then the groups that resolve against both.
               if (answer.worktree !== null) patchWorktreeRow(answer.worktree);
               echoSentFirstMessage(workspaceExternalId, answer.worktree);
               const settled = await settleCreatedChat(
@@ -13008,8 +10833,6 @@ export function useCloudWorkspaces({
                 answer.chat,
                 create,
               );
-              // A chat cannot sit on a row the projection does not carry:
-              // an unreadable row is brought in, with its chat, by a refetch.
               if (answer.worktree === null) requestReload();
               if (settled === 'archived') {
                 return commandError(commandId, CLOUD_TASK_PROJECT_ARCHIVED);
@@ -13033,10 +10856,6 @@ export function useCloudWorkspaces({
                 },
               };
             }
-            // Pending (202): the stable row now, still being set up; its
-            // first chat is adopted once the server has made it. The claim
-            // survives a reload, which resumes the follow without re-sending
-            // anything.
             if (
               answer !== null &&
               answer.worktree !== null &&
@@ -13083,18 +10902,10 @@ export function useCloudWorkspaces({
           }
         }
 
-        // Tracked until the answer is adopted: an archive of this project
-        // issued meanwhile retires the chat instead (CAN-2849).
         const create = trackChatCreate({
           workspaceLocalId: cloudWorkspaceLocalId(workspaceExternalId),
         });
         try {
-          // BACKGROUND budget: this create sits behind the New Task progress row
-          // ("Starting your chat"), which stays on screen and keeps the wait
-          // legible, so it can afford the full backoff. It is also the call that
-          // most often races a sandbox bind — the workspace POST that precedes it
-          // returns 201 the moment the row exists, not the moment the sandbox is
-          // ready.
           let created: Awaited<ReturnType<typeof createChat>>;
           const createModelId = autoSelected ? undefined : modelDefinitionId;
           try {
@@ -13104,14 +10915,6 @@ export function useCloudWorkspaces({
                 createChat(
                   connection,
                   workspaceExternalId,
-                  // No title: an untitled chat is what lets its first turn name it
-                  // (`nameChatFromPrompt`). The projection renders "New task" until
-                  // then, so the row is never blank.
-                  //
-                  // The policy fallback rides along for the same reason it rides the
-                  // send: this route refuses an absent override when the persona
-                  // default is org-blocked, so without it an enforcing org cannot
-                  // create a chat at all. `undefined` in every other case.
                   {
                     ...(claimedChatId === undefined
                       ? {}
@@ -13168,7 +10971,6 @@ export function useCloudWorkspaces({
           }
           const chat = created.chat;
           const createdSummary = readChatSummary(chat);
-          // Unreadable: nothing more specific to say than a failed create.
           if (!isRecord(chat) || createdSummary === null)
             throw new Error(CLOUD_TASK_CREATE_FAILED_MESSAGE);
           if (created.itemGroups !== undefined) {
@@ -13202,8 +11004,6 @@ export function useCloudWorkspaces({
           ) {
             return commandError(commandId, CLOUD_TASK_PROJECT_ARCHIVED);
           }
-          // The shell opens this chat and then sends New Task's message to it;
-          // the chat loads until that send has put the message on screen.
           if (payloadFirstMessageText(payload) !== null) {
             const createdChatId = toCloudChatLocalId(createdSummary.externalId);
             firstSendChatIdsRef.current.add(createdChatId);
@@ -13212,8 +11012,6 @@ export function useCloudWorkspaces({
                 ? current
                 : [...current, createdChatId],
             );
-            // A send that never arrives must not leave the chat loading with
-            // a read-only composer: release it after a bounded wait.
             setTimeout(
               () => settleFirstSendChat(createdChatId),
               FIRST_SEND_PENDING_MAX_MS,
@@ -13223,8 +11021,6 @@ export function useCloudWorkspaces({
           return {
             commandId,
             queuedWhileReconnecting: false,
-            // The shell matches this against the projected worktree ids, which
-            // are `cloud:task:<externalId>`.
             result: { id: cloudWorktreeLocalId(createdSummary.externalId) },
           };
         } finally {
@@ -13276,8 +11072,6 @@ export function useCloudWorkspaces({
           setSendError(message);
           return commandError(commandId, message);
         }
-        // The repository row outlives the closed tab. Re-publish its roots so
-        // a mounted explorer switches to a surviving chat, or the no-chat state.
         if (
           summary.workspaceLocalId !== undefined &&
           summary.worktreeLocalId !== undefined &&
@@ -13288,9 +11082,6 @@ export function useCloudWorkspaces({
             summary.worktreeLocalId,
           );
         }
-        // A repository row's group membership is its member chat's (R33),
-        // which the server drops when that chat closes (REG-3022): read the
-        // groups again rather than keep a membership the row no longer has.
         if (
           summary.workspaceLocalId !== undefined &&
           isRepositoryProject(summary.workspaceLocalId) &&
@@ -13305,21 +11096,9 @@ export function useCloudWorkspaces({
       }
 
       if (request.type === 'portal.chat.create_tab') {
-        // Chat-tab "+": a fresh core session rendered as a tab on the same
-        // worktree, attached to the sibling session's sandbox.
-        //
-        // The UI minted the chat id optimistically, as a BARE uuid; adopting it
-        // as the Core externalId is what makes a retried create idempotent
-        // (the service answers a colliding id from the existing row). The
-        // projection then emits it as `cloud:<uuid>`, which is the id every
-        // later command for that tab resolves to — see `toCloudChatLocalId`.
         if (!worktreeLocalId) {
           return commandError(commandId, 'no worktree');
         }
-        // Explicitly the payload's id, NOT the resolved `chatId` above: its
-        // worktree fallback would adopt the TASK chat's external id, and the
-        // service would answer that collision from the existing row instead of
-        // creating a tab.
         const optimisticChatId =
           typeof payload.chatId === 'string'
             ? toCloudChatLocalId(payload.chatId)
@@ -13329,13 +11108,8 @@ export function useCloudWorkspaces({
           return commandError(commandId, 'no cloud project');
         }
         const tabWorkspaceLocalId = cloudWorkspaceLocalId(workspaceExternalId);
-        // A tab in an existing worktree never needs the creation gates.
         const tabRefusal = executionRefusal(tabWorkspaceLocalId);
         if (tabRefusal !== null) return tabRefusal;
-        // A repository row is its worktree (REG-3022): the tab is bound to it
-        // by id, and joins the row's task when it has one. A row whose tabs
-        // were all closed takes the new chat as its task. A Cowork row is its
-        // task chat.
         const repositoryRow = isRepositoryProject(tabWorkspaceLocalId);
         const rowOwnerChatId =
           shellStateRef.current === null
@@ -13349,9 +11123,6 @@ export function useCloudWorkspaces({
                 : { taskChatExternalId: rowOwnerChatId }),
             }
           : { taskChatExternalId: cloudExternalIdOf(worktreeLocalId) };
-        // Tracked until the answer is adopted: an archive of this task (or its
-        // project) issued meanwhile retires the tab instead (CAN-2849). That
-        // needs no report — the task it was for is gone from the page.
         const create = trackChatCreate({
           workspaceLocalId: tabWorkspaceLocalId,
           worktreeLocalId,
@@ -13367,8 +11138,6 @@ export function useCloudWorkspaces({
                 ...(optimisticChatId === null
                   ? {}
                   : { externalId: cloudExternalIdOf(optimisticChatId) }),
-                // See the task-chat create above: an absent override is refused
-                // outright when the persona default is org-blocked.
                 ...modelBody(workspaceExternalId),
               },
               WEB_CLIENT_SURFACE_HEADERS,
@@ -13376,9 +11145,6 @@ export function useCloudWorkspaces({
           } catch (error) {
             if (isInsufficientCreditsRefusal(error)) {
               setSendError(null);
-              // Without a chat the page names, the row's own chat: a Cowork
-              // task chat, a repository row's task, or for a repository row
-              // with no chat left the tab being created.
               showCreditRecovery(
                 typeof payload.creditRecoveryChatId === 'string'
                   ? toCloudChatLocalId(payload.creditRecoveryChatId)
@@ -13394,8 +11160,6 @@ export function useCloudWorkspaces({
               );
               return commandError(commandId, INSUFFICIENT_CREDITS_MESSAGE);
             }
-            // Core can't start a v2 chat yet (CAN-7747): the tab rolls back,
-            // so say why and leave New chat to try again.
             if (isConversationV2Unavailable(error)) {
               setSendError(error.message);
               return commandError(commandId, error.message);
@@ -13449,16 +11213,8 @@ export function useCloudWorkspaces({
       }
 
       if (request.type === 'portal.state.request') {
-        // The shell's post-create overview refresh: re-fetch chats so the new
-        // worktree lands in the state prop. `files` scope backs the Files tab
-        // (artifact projection). Other hydration scopes (scripts / pipelines /
-        // worktree_actions) succeed as no-ops — a refetch there would loop,
-        // and there is nothing to hydrate.
         const scope = typeof payload.scope === 'string' ? payload.scope : '';
         if (scope === 'overview') {
-          // The refresh that trails a confirmed archive or a patched worktree
-          // edit finds the projection already reconciled (CAN-2837, REG-3022);
-          // every other overview request is a genuine refetch.
           if (reconciledOverviewRef.current !== null) {
             disarmReconciledOverview();
           } else {
@@ -13471,13 +11227,8 @@ export function useCloudWorkspaces({
           workspaceLocalId &&
           worktreeLocalId
         ) {
-          // `publishFileRoots` absorbs only the optional sandbox-path refresh.
-          // A failure to publish even fallback roots deliberately rejects this
-          // command, which the New Task composer surfaces as error + Retry.
           await publishFileRoots(workspaceLocalId, worktreeLocalId, true);
         } else if (scope === 'diff' && worktreeLocalId) {
-          // The activity panel opened on a repository worktree (REG-3024).
-          // A non-waking read; a Cowork task or a disabled reader is a no-op.
           await refreshWorktreeChanges(
             worktreeLocalId,
             typeof payload.chatLocalId === 'string'
@@ -13493,17 +11244,12 @@ export function useCloudWorkspaces({
         request.type === 'portal.chat.set_model' &&
         payload.selectionMode === 'auto'
       ) {
-        // Auto is a MODE, not a model: the PATCH deliberately omits
-        // `modelDefinitionId` so the chat keeps its last concrete model as the
-        // deterministic fallback the server routes against.
         if (!chatId) return commandError(commandId, 'invalid chat');
         if (payload.model !== undefined) {
           return commandError(commandId, 'invalid model');
         }
         return chainChatOperation(chatId, async () => {
           await awaitRebuild();
-          // Auto needs unlocked access; the picker locks the row from the
-          // access it holds, which can be stale by the time this lands.
           const refused = (error: unknown): never => {
             const recovery = modelLibraryRecoveryOf(error);
             if (recovery !== null) {
@@ -13515,7 +11261,6 @@ export function useCloudWorkspaces({
           const target = webCoreChatTarget(shellStateRef.current, chatId);
           let mode: 'auto' | 'manual' = 'auto';
           if (connection !== null && target !== null) {
-            // The web core answers no chat; it applied Auto (CAN-6092).
             await setChatAutoModelOverWebCore(connection, target).catch(
               refused,
             );
@@ -13546,9 +11291,6 @@ export function useCloudWorkspaces({
         const model = typeof payload.model === 'string' ? payload.model : null;
         if (!chatId || !model) return commandError(commandId, 'invalid model');
         return chainChatOperation(chatId, async () => {
-          // A refresh replaces the shell projection wholesale. Let its stale
-          // snapshot land first, then apply the successful PATCH so the picker
-          // cannot visibly revert to the pre-selection model.
           await awaitRebuild();
           const executionHarness = shellStateRef.current?.chatSummaries.find(
             (summary) => summary.chatId === chatId,
@@ -13593,8 +11335,6 @@ export function useCloudWorkspaces({
             if (updated === null) {
               throw new Error('cloud chat model response is invalid');
             }
-            // A first pick of a gateway row answers with its new Core id. Only
-            // the selected owner's catalog is ever re-projected (CAN-3464).
             const heldCatalog = modelCatalogDataRef.current;
             if (
               heldCatalog !== null &&
@@ -13719,11 +11459,6 @@ export function useCloudWorkspaces({
       }
 
       if (request.type === 'portal.chat.set_plugin_selections') {
-        // Capability hot-swap (REG-2782): the picker's selections resolve
-        // server-side into a digested bundle. Same digest as active → revert;
-        // anything else is STAGED and applies at the next turn boundary (the
-        // send path hands the pending bundle to Core and promotes it), which
-        // is what the composer's "applies next turn" notice reflects.
         if (!chatId) return commandError(commandId, 'no chat');
         const selections = isRecord(payload.selections)
           ? payload.selections
@@ -13737,9 +11472,6 @@ export function useCloudWorkspaces({
             : undefined;
         let result: CloudCapabilitiesResponse | null;
         try {
-          // Queued on the chat's save chain so two rapid Saves reach the
-          // server in the order they were made, and so the next send can wait
-          // this staging out before posting its message.
           result = await chainCapabilitySave(chatId, () =>
             saveChatCapabilities(
               webCoreRef.current,
@@ -13754,9 +11486,6 @@ export function useCloudWorkspaces({
           if (error instanceof CloudRequestError && error.status === 400) {
             return commandError(commandId, 'invalid capability selections');
           }
-          // The project's defaults changed since the picker read them
-          // (CAN-9977): read the projects again, so the picker shows the
-          // chat as it now is, with the person's edits, before a new save.
           if (
             error instanceof CloudRequestError &&
             error.code === WORKSPACE_DEFAULTS_CHANGED_CODE
@@ -13828,8 +11557,6 @@ export function useCloudWorkspaces({
       }
 
       if (request.type === 'portal.worktree.update') {
-        // "Set label" and "Hide" are the same shell command, told apart by
-        // which field of the patch is set.
         if (!worktreeLocalId) return commandError(commandId, 'no cloud task');
         const rowWorkspaceLocalId =
           workspaceLocalId ??
@@ -13841,10 +11568,6 @@ export function useCloudWorkspaces({
           rowWorkspaceLocalId !== null &&
           isRepositoryProject(rowWorkspaceLocalId)
         ) {
-          // A repository row is a `CloudWorktree` (REG-3022): its label,
-          // visibility and tracked base branch are its own metadata, edited
-          // whether or not new worktrees are available. A label is a display
-          // name, not a git rename; the base branch is comparison metadata.
           const label =
             'label' in payload
               ? typeof payload.label === 'string' &&
@@ -13860,11 +11583,6 @@ export function useCloudWorkspaces({
             ...(typeof payload.trackedBaseBranch === 'string'
               ? {
                   baseBranch: payload.trackedBaseBranch,
-                  // The editor shows the root's base (REG-3023): a multi-repo
-                  // worktree's PATCH names the repository it changes. A
-                  // worktree moved by Add repository may keep a sibling or
-                  // rootless layout with no manifest root id, so the root is
-                  // named by its own row id, which every layout accepts.
                   ...(shellStateRef.current !== null &&
                   isCloudMultiRepoWorktree(
                     shellStateRef.current,
@@ -13903,10 +11621,6 @@ export function useCloudWorkspaces({
                   cloudExternalIdOf(worktreeLocalId),
                   edit,
                 );
-          // Patched, not refetched, so no stream in the worktree is torn
-          // down; an answer it cannot read is brought in by a refetch. A
-          // patched answer also answers the shell's trailing overview refresh
-          // (`reconciledOverviewRef`).
           const updated = readWorktreeSummary(answer.worktree);
           if (updated === null || !patchWorktreeRow(updated)) {
             requestReload();
@@ -13919,7 +11633,6 @@ export function useCloudWorkspaces({
           recordCompletedCommand(commandId);
           return { commandId, queuedWhileReconnecting: false };
         }
-        // A Cowork row IS its task chat, so a label is that chat's title.
         if (payload.hidden !== undefined) {
           return commandError(commandId, CLOUD_HIDE_UNSUPPORTED);
         }
@@ -13932,8 +11645,6 @@ export function useCloudWorkspaces({
         }
         const label =
           typeof payload.label === 'string' ? payload.label.trim() : '';
-        // Empty clears the custom title; the projection's placeholder takes
-        // over rather than the row rendering blank.
         const title = label.length === 0 ? null : label;
         const taskChatExternalId = cloudExternalIdOf(worktreeLocalId);
         const connection = webCoreUnlessRefused(webCoreRef.current);
@@ -13952,20 +11663,11 @@ export function useCloudWorkspaces({
               body: JSON.stringify({ title }),
             },
           );
-        // An explicit rename always wins over the background title upgrade —
-        // the server enforces that with a compare-and-set on the derived title,
-        // and dropping the pending entry here keeps the client from collecting
-        // a generation that can no longer land. Clearing the title permits
-        // fresh background naming after the next accepted message.
         cancelTitleRefresh(cloudChatLocalId(taskChatExternalId));
         if (title === null)
           unnamedChatsRef.current.add(cloudChatLocalId(taskChatExternalId));
         else
           unnamedChatsRef.current.delete(cloudChatLocalId(taskChatExternalId));
-        // Patched, not refetched: a rename must not tear down the streams of a
-        // turn running in the very task being renamed. The patch re-projects
-        // the workspace block, so the worktree label and the tab's summary
-        // title move together.
         patchShellState((state) =>
           patchShellStateWithChatTitle(
             state,
@@ -13979,38 +11681,21 @@ export function useCloudWorkspaces({
       }
 
       if (request.type === 'portal.worktree.archive') {
-        // Soft archive: the task chat (and its tabs) leave every listing while
-        // Core keeps the sessions and their transcripts. A repository
-        // worktree's archive (REG-3022 C7) saves its changes first, as a
-        // server job, and says in product copy why it did not finish: paused
-        // on a choice its notice offers, or refused.
         if (!worktreeLocalId) return commandError(commandId, 'no cloud task');
         const repositoryWorktree =
           shellStateRef.current !== null &&
           isCloudRepositoryWorktree(shellStateRef.current, worktreeLocalId);
-        // Patched, not refetched: the rows leave the projection before the
-        // DELETE is answered. The shell's own follow-up overview refresh
-        // carries no id: with a desktop leg on screen the page routes it
-        // there, and without one it comes back here, where the confirmed
-        // archive has already reconciled the projection — so it is answered
-        // from that projection rather than with another bootstrap, for the
-        // length of the task this command resolves in
-        // (`reconciledOverviewRef`).
         try {
           await archiveCloudWorktree(
             worktreeLocalId,
             payload.mode === 'delete' ? 'delete' : 'archive',
           );
         } catch (error) {
-          // The hook has already refetched to bring the rows back; what is
-          // left is telling the user why they came back.
           const message = !repositoryWorktree
             ? CLOUD_ARCHIVE_FAILED
             : error instanceof Error
               ? error.message
               : CLOUD_WORKTREE_ACTION_FAILED_MESSAGE;
-          // A paused archive's banner is the worktree lifecycle's: it names
-          // the worktree once per block and takes it back when it resolves.
           if (!(error instanceof CloudWorktreeArchivePausedError))
             setSendError(message);
           return commandError(commandId, message);
@@ -14021,8 +11706,6 @@ export function useCloudWorkspaces({
       }
 
       if (request.type === 'portal.worktree.reorder') {
-        // Chat ordering within a cloud workspace has no persisted counterpart.
-        // Reporting the failure makes the shell revert its optimistic drag.
         return commandError(commandId, CLOUD_REORDER_UNSUPPORTED);
       }
 
@@ -14057,13 +11740,7 @@ export function useCloudWorkspaces({
 
       if (request.type === 'portal.chat.cancel') {
         if (!chatId) return commandError(commandId, 'no chat');
-        // Stop on New Task's first message before it went in (REG-3094):
-        // the reserved first chat's cancel takes it back, chat or not.
         if (payload.withdrawFirstMessage === true) {
-          // The server holds the message from the create's claim, long before
-          // the create answers, so the withdrawal goes at once. Only a create
-          // that has not claimed yet answers 404 (no worktree, no chat): try
-          // again until that create is answered.
           const inFlight =
             worktreeLocalId === null
               ? undefined
@@ -14138,11 +11815,7 @@ export function useCloudWorkspaces({
             return commandError(commandId, CLOUD_CANCEL_FAILED);
           }
         }
-        // Stop clears the chat's cards at once, as on desktop; one that did
-        // not stop anything brings them back.
         const showCards = cloudInteractionStore.hideForStop(chatId);
-        // With the flag on, the chat's web core thread stops the turn the web
-        // core reports running, read at this click (CAN-6092).
         const threadStop = stopWebCoreCloudChatThread(chatId);
         const stop =
           async (): Promise<SubmitBrowserRemoteControlCommandResponse> => {
@@ -14188,8 +11861,6 @@ export function useCloudWorkspaces({
               recordCompletedCommand(commandId);
               return { commandId, queuedWhileReconnecting: false };
             }
-            // CAN-7747: a v1 chat is read-only on the web; nothing is cancelled
-            // over REST. A Stop that stopped nothing still reports failure.
             const message =
               bound?.view.binding?.protocolVersion === 1
                 ? `${OLDER_FORMAT_CHAT_NOTICE_COPY.title}.`
@@ -14270,19 +11941,13 @@ export function useCloudWorkspaces({
   }, [runQueueDrain, sendCommand]);
 
   const reload = useCallback((): void => {
-    // Cleared first, so a closed load-error card shows again if this fails too.
     setBootstrapError(null);
     requestReload();
   }, [requestReload]);
-  // Back online after an outage, or on any later connection: the projects
-  // are read again, not trusted. The generation whose listing was read, and
-  // whether an outage came before any (an offline start); a later generation
-  // after either hides the projects until a read requested under it succeeds.
   const [webCoreRead, setWebCoreRead] = useState({
     generation: 0,
     outage: false,
   });
-  // The generation awaiting its read, with the retry of a failed one.
   const webCoreReadRef = useRef<{
     readonly generation: number;
     timer: ReturnType<typeof setTimeout> | null;
@@ -14292,10 +11957,6 @@ export function useCloudWorkspaces({
     if (timer) clearTimeout(timer);
     webCoreReadRef.current = null;
   }, []);
-  // Reads the listing under `generation`. Its waiter settles once the rows
-  // are published, before the transcript fan-out ends, or when the read
-  // fails: a failed read keeps them hidden and reads again, backing off,
-  // until one succeeds or the connection changes.
   const readWebCoreListing = useCallback(
     function read(generation: number, attempt: number): void {
       listingWaitersRef.current.push({
@@ -14341,6 +12002,7 @@ export function useCloudWorkspaces({
     const current = webCoreSeenRef.current;
     if (webCoreOffline) {
       current.offline = true;
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- records the outage the socket reported
       setWebCoreRead((read) =>
         read.outage || read.generation > 0 ? read : { ...read, outage: true },
       );
@@ -14369,15 +12031,9 @@ export function useCloudWorkspaces({
   const webCoreReading =
     webCoreGeneration > webCoreRead.generation &&
     (webCoreRead.generation > 0 || webCoreRead.outage);
-  // A chat the reconnect held is read once its sidebar row is on screen, so
-  // no shown row keeps its running state or activity from before the outage.
-  // shortcut: reads per shown row; drop it once the listing carries each
-  // chat's running state and last activity (CAN-6111).
   const unreadChatKey = Object.keys(bootstrap?.unreadByChat ?? {})
     .sort()
     .join(' ');
-  // A collapsed group's header shows its members' activity with no rows
-  // mounted, so its held members are read as if shown.
   const collapsedGroupRowKey = (shellState?.workspaces ?? [])
     .flatMap((workspace) => workspace.itemGroups ?? [])
     .filter((group) => group.collapsed)
@@ -14409,7 +12065,6 @@ export function useCloudWorkspaces({
         ) ?? false;
       if (listed()) return true;
       const revision = requestReload();
-      // Capped like the rebuild gate: a wedged refetch answers "not listed".
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, REBUILD_GATE_TIMEOUT_MS);
         listingWaitersRef.current.push({
@@ -14432,8 +12087,6 @@ export function useCloudWorkspaces({
       catalogScopeRef.current,
       webCoreEnabledRef.current ? awaitWebCore : null,
     );
-    // The owner moved while this was out: the answer is the previous owner's
-    // and must not be offered, or reported, for the one now selected.
     if (
       unmountedRef.current ||
       modelLibraryIdentityRef.current !== modelLibraryIdentity ||
@@ -14446,12 +12099,6 @@ export function useCloudWorkspaces({
     projectModelCatalog(catalogData);
     return catalogData.modelLibrary;
   }, [modelLibraryIdentity, projectModelCatalog, awaitWebCore]);
-  // A picked gateway model's `byog/` row becomes its Core definition on the
-  // server (CAN-5811). Refetch once per newly unlisted chat model so the row
-  // carries the id the chat now reports; the picker's optimistic `byog/`
-  // selection then clears itself. Other owners' or retired models stay
-  // unlisted, so each id is tried once; a failed refetch is retried on a
-  // later run, a few times at most.
   const gatewayCatalogTriedRef = useRef(new Set<string>());
   const gatewayCatalogFailuresRef = useRef(new Map<string, number>());
   useEffect(() => {
@@ -14530,8 +12177,6 @@ export function useCloudWorkspaces({
         .map((workspace) => cloudWorkspaceLocalId(workspace.externalId)),
     [bootstrapShell?.workspaces],
   );
-  // Read from the raw listing rows, not the projection: the sidebar entity is
-  // `type: 'cowork'` for every cloud project, and that never decides execution.
   const workspaceExecution = useMemo(() => {
     const byId = new Map<string, CloudWorkspaceExecutionSummary | null>(
       Object.entries(createdWorkspaceExecution),
@@ -14547,8 +12192,6 @@ export function useCloudWorkspaces({
   useEffect(() => {
     workspaceExecutionRef.current = workspaceExecution;
   }, [workspaceExecution]);
-  // The owner comes from the projection, which also carries a project created
-  // since the last listing; the full name from the execution read beside it.
   const repositoryWorkspaces = useMemo(
     (): readonly CloudRepositoryWorkspaceRef[] =>
       (shellState?.workspaces ?? []).flatMap((workspace) => {
@@ -14627,7 +12270,6 @@ export function useCloudWorkspaces({
         unknownChatIds: new Set(
           Object.keys(bootstrap?.degradedBootstrapByChat ?? {})
             .map(cloudChatLocalId)
-            // A settled stream is newer evidence than bootstrap uncertainty.
             .filter(
               (chatId) =>
                 debugActivityRef.current.get(chatId)?.streamSettled !== true,
@@ -14654,8 +12296,6 @@ export function useCloudWorkspaces({
     ) {
       return [];
     }
-    // One binding, so one events stream, per chat, however many listings
-    // place it (CAN-5654).
     const bound = new Set<string>();
     const sharedContainers = new Map(
       (bootstrapShell?.workspaces ?? []).flatMap((workspace) =>
@@ -14671,8 +12311,6 @@ export function useCloudWorkspaces({
         ),
       ),
     );
-    // The session and protocol the listing names per chat (CAN-6744): bound
-    // with no discovery read. Flag off, every chat discovers as before.
     const listedSessions = new Map(
       (webCoreEnabled ? (bootstrapShell?.workspaces ?? []) : []).flatMap(
         (workspace) =>
@@ -14744,7 +12382,6 @@ export function useCloudWorkspaces({
       offline: () => boolean,
     ): Promise<void> =>
       chainChatOperation(chatId, async () => {
-        // Refused as a send is, even if it went offline while queued (CAN-7248).
         if (offline()) throw new Error(WEB_CORE_OFFLINE_SEND);
         const continued = await continueTerminalChatInOperation(
           chatId,
@@ -14759,9 +12396,7 @@ export function useCloudWorkspaces({
   const bindings =
     conversationBindingDescriptors.length === 0
       ? null
-      : // The callback reads its ref only when the resource projects a message.
-
-        createElement(CloudConversationBindings, {
+      : createElement(CloudConversationBindings, {
           bindings: conversationBindingDescriptors,
           queueRoute: webCoreQueue,
           bindFromWebCoreThreads: webCoreEnabled,

@@ -16,22 +16,18 @@ import {
   messagingChangeComputerMessage,
 } from './messaging-apps-copy';
 
-/** A computer a person can pick in Connect or Change computer. */
 export interface MessagingComputerOption {
   readonly value: string;
   readonly label: string;
-  /** Online computers come first, and a picker starts on one. */
   readonly online: boolean;
 }
 
-/** The first online choice, else nothing: Save can't pick one that can't answer. */
 export function firstOnlineComputer(
   options: readonly MessagingComputerOption[],
 ): string | null {
   return options.find((option) => option.online)?.value ?? null;
 }
 
-/** The computer picker Connect and Change computer use, for other dialogs. */
 export function MessagingComputerPicker({
   options,
   value,
@@ -61,19 +57,14 @@ export function MessagingComputerPicker({
 }
 
 export interface MessagingConnectDialogProps {
-  /** "Connect Telegram". */
   readonly title: string;
-  /** What connecting does, in a sentence or two. */
   readonly message: ReactNode;
-  /** Where the person picks a computer; absent when there's no choice. */
   readonly computers?: {
     readonly options: readonly MessagingComputerOption[];
     readonly value: string | null;
     readonly onChange: (value: string) => void;
   };
-  /** A line under the picker, such as how to add the bot to a server. */
   readonly footnote?: ReactNode;
-  /** "Open Telegram", "Sign in with Discord", "Connect". */
   readonly confirmLabel: string;
   readonly confirmDisabled?: boolean;
   readonly busy?: boolean;
@@ -85,11 +76,6 @@ export interface MessagingConnectDialogProps {
   readonly testIdPrefix: string;
 }
 
-/**
- * Connect, as a dialog (the design review, 2026-12-03: never an inline
- * form). One identity reaches one computer, picked here; connecting also
- * turns on Allow incoming on that computer, silently, as it always has.
- */
 export function MessagingConnectDialog({
   title,
   message,
@@ -163,11 +149,9 @@ export function MessagingConnectDialog({
 }
 
 export interface MessagingChangeComputerDialogProps {
-  /** Names the identity: "Acme on Slack", "@aquirk on Telegram". */
   readonly who: ReactNode;
   readonly options: readonly MessagingComputerOption[];
   readonly saving: boolean;
-  /** Resolves true once the move is done and the dialog may close. */
   readonly onSave: (value: string) => Promise<boolean>;
   readonly onCancel: () => void;
   readonly error?: string | null;
@@ -175,12 +159,6 @@ export interface MessagingChangeComputerDialogProps {
   readonly testIdPrefix: string;
 }
 
-/**
- * Change computer, as a dialog: the person's other computers, online ones
- * first, with Save and Cancel. It starts on the first online choice; with
- * every choice offline it starts empty, so Save can't move a link to a
- * computer that can't answer either.
- */
 export function MessagingChangeComputerDialog({
   who,
   options,

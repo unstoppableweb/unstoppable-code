@@ -10,13 +10,6 @@ import {
   keyedOperationErrorSchema,
 } from '../shared';
 
-/**
- * A person's own Anthropic or OpenAI API key for cloud chats. Served by the
- * web core only, so these registries stay out of the composed core ones the
- * desktop dispatcher must own; desktop core and the daemon answer `-32601`,
- * which clients read as `capability_unavailable`. The key is write-only: no
- * result ever carries it, only its last four characters.
- */
 export const CORE_INTEGRATION_PROVIDER_KEY_GRANT =
   'core.integration.providerKey.manage';
 
@@ -27,21 +20,15 @@ export const ProviderKeyProviderSchema = z.enum(PROVIDER_KEY_PROVIDERS);
 export const PROVIDER_KEY_STATUSES = ['none', 'saved', 'rejected'] as const;
 export type ProviderKeyStatusValue = (typeof PROVIDER_KEY_STATUSES)[number];
 
-/** Longest API key a save accepts, after trimming. */
 export const PROVIDER_KEY_MAX_LENGTH = 4096;
 
 export const ProviderKeyStatusSchema = z.strictObject({
   provider: ProviderKeyProviderSchema,
   status: z.enum(PROVIDER_KEY_STATUSES),
-  /** Last four characters of the saved key; null with no key. */
   keyHint: z.string().max(8).nullable(),
-  /** How many models the key listed when saved; 0 when not listed. */
   modelCount: z.number().int().nonnegative(),
-  /** False when the provider didn't list models for this key. */
   modelsListed: z.boolean(),
-  /** ISO time of the last successful save; null with no key. */
   savedAt: z.iso.datetime().nullable(),
-  /** Advances on every save and removal; pass back as `expectedRevision`. */
   revision: z.number().int().nonnegative(),
 });
 export type ProviderKeyStatus = z.output<typeof ProviderKeyStatusSchema>;
@@ -58,13 +45,11 @@ export const CoreIntegrationProviderKeySetParamsSchema = z.strictObject({
     .min(1)
     .max(PROVIDER_KEY_MAX_LENGTH * 2)
     .meta({ writeOnly: true }),
-  /** Omitted means last write wins. */
   expectedRevision: z.number().int().nonnegative().optional(),
 });
 
 export const CoreIntegrationProviderKeyClearParamsSchema = z.strictObject({
   provider: ProviderKeyProviderSchema,
-  /** Omitted means last write wins. Clearing a key that doesn't exist succeeds. */
   expectedRevision: z.number().int().nonnegative().optional(),
 });
 

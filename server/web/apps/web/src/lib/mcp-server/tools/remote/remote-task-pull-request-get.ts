@@ -58,7 +58,6 @@ function httpsUrl(value: unknown): string | null {
   }
 }
 
-// The desktop's getPrState reports an open draft pull request as 'draft'.
 function pullRequestState(value: unknown): string | null {
   if (
     value === 'open' ||
@@ -105,8 +104,6 @@ function pullRequestSummary(value: unknown): PullRequestSummary | null {
       ? value.number
       : null;
   const url = httpsUrl(value.url);
-  // The desktop sends a PR state for every worktree; one with neither a number
-  // nor a URL has no pull request.
   if (number === null && url === null) return null;
   return {
     number,
@@ -171,12 +168,6 @@ function unavailable(): { ok: false; error: ToolError } {
   };
 }
 
-/**
- * A direct remote's pull request status: always read live from the computer
- * (`github:get-pr-state`, the read Portal's `pr` refresh runs), projected as
- * the Portal entity is. An explicit `noCache` read is charged to the
- * connection's live-read limit, as Portal's refresh is.
- */
 async function directPullRequest(
   context: ServerAuthorizedToolContext,
   remote: ResolvedRemote,
@@ -217,7 +208,6 @@ async function directPullRequest(
     text: 'Loaded pull request status.',
   };
 }
-/** Shared pull request status core for the legacy and host-selected tools. */
 async function pullRequestGet(
   input: PullRequestGetInput,
   context: ServerAuthorizedToolContext,

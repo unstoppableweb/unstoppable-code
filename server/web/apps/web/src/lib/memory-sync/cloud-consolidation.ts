@@ -74,62 +74,12 @@ import { loadMemoryScope } from './scope-service';
 import { withLockedMemoryScope } from './scope-store';
 import { usedMemoryDocumentPaths } from './usage-store';
 
-/*
- * The Cloud consolidation backstop (CAN-5187, contract sections 11.2, 12 and
- * 18, D4a). A desktop consolidates a scope minutes after it goes idle; the
- * Cloud takes a scope only when its oldest pending note has waited an hour,
- * its last consolidation is an hour old, no lease is live, and the policy
- * allows server processing. It runs the same shared package as the desktop,
- * over input collected from the scope's documents and pending notes within
- * the package's budgets, under its own lease holder ID, renewing the lease
- * while the model runs; its commit is fenced by the lease epoch, consumes
- * exactly the notes in its input, and is dropped when any input note,
- * consumed or not, was closed or withheld meanwhile (a note from an
- * organization that blocks personal memory sync never enters the input, D17),
- * or a device used a topic it prunes after the prune was judged.
- * The policy reads the scope as stored when the run starts, again before
- * each request to the model, a gateway's JSON repairs and transport retries
- * included (with the input's notes, so nothing the policy no longer allows
- * reaches the model), and before the commit, never as the pass listed it,
- * and the commit re-checks consent under its scope lock. A refusal before a
- * request stops the run there: that request and every later one are never
- * sent, nothing is committed and the lease is abandoned. The model cost is owed by the payer the policy
- * chose when the run started, whatever ends the run, except consent
- * withdrawn while the run was out: a run that commits nothing and ends with
- * consent withdrawn bills nothing. What is owed is recorded with the
- * commit, or before the lease is released, and debited idempotently on the
- * run's usage request ID; later passes retry a debit the ledger rejected
- * (`cloud-charge-store.ts`). An attempt that consumes no note (refused,
- * clean, failed, dropped, or committed without consuming one, as a partial
- * answer is) backs the scope off: an hour, doubling with each such attempt
- * up to a day, until a commit consumes a note. A run cancelled before the
- * model is called (a worker shutdown or a lost lease) is not an attempt.
- *
- * A scope is consolidated only while its owner is inside the memory sync
- * rollout (`canopy-memory-sync-enabled`, evaluated for the owner as the API
- * evaluates it for that account). A run reads it before the policy, once the
- * lease is granted and right before the commit. An owner outside it before
- * the policy backs the scope off as a refusal does; one whose rollout cannot
- * be read is skipped without a back-off. A run the rollout stops later
- * commits nothing, releases its lease, is billed for any model cost and is
- * not an attempt; the pass goes on to the next scope.
- *
- * Cloud-only choices: device-made imports (`canopy-device`, a first enable's
- * local documents) are left for the device's merge review; an import whose
- * prompt entry alone is over the imports budget, which a desktop's import
- * staging refuses but a push accepts, stays pending outside every selection
- * and is logged, so the notes behind it still drain; a topic is pruned only
- * after some device has pushed usage for the scope, since counters the
- * server never received are no evidence a topic went unused.
- */
-
 const logger = loggerFor('memory-sync-cloud-consolidation');
 const DEFAULT_CANDIDATE_LIMIT = 10;
 const TOPICS_PREFIX = 'topics/';
 const CLOUD_RETRY_BASE_MS = MEMORY_SYNC_TIMINGS.consolidationMinIntervalMs;
 const CLOUD_RETRY_MAX_MS = 24 * 60 * 60_000;
 
-/** The wait after a scope's `attempts`-th attempt in a row without a commit. */
 function cloudRetryDelayMs(attempts: number): number {
   return Math.min(
     CLOUD_RETRY_BASE_MS * 2 ** (attempts - 1),
@@ -137,7 +87,6 @@ function cloudRetryDelayMs(attempts: number): number {
   );
 }
 
-/** One structured model call through the server's memory gateway. */
 export interface CloudConsolidationModel {
   complete(input: {
     readonly signal: AbortSignal;
@@ -145,16 +94,10 @@ export interface CloudConsolidationModel {
     readonly system: string;
     readonly user: string;
     readonly schema: Record<string, unknown>;
-    /**
-     * The processing policy gate. The port awaits it before every request it
-     * sends for this call, its JSON repairs and transport retries included,
-     * and sends nothing more once it rejects.
-     */
     readonly beforeRequest: () => Promise<void>;
   }): Promise<{ readonly value: unknown; readonly costUsd?: number }>;
 }
 
-/** Thrown by a model port when a failed call still cost something. */
 export class CloudConsolidationModelError extends Error {
   constructor(
     message: string,
@@ -166,16 +109,13 @@ export class CloudConsolidationModelError extends Error {
 }
 
 export interface CloudConsolidationBilling extends MemoryConsolidationFunding {
-  /** Debits the ledger; idempotent on `usageRequestId`. */
   charge(input: MemoryCloudChargeDebit): Promise<void>;
 }
 
 export interface CloudConsolidationDependencies {
-  /** This worker's lease holder ID, unique per process. */
   readonly workerId: string;
   readonly model: CloudConsolidationModel;
   readonly billing: CloudConsolidationBilling;
-  /** `canopy-memory-sync-enabled` for a scope's owner, by user ID. */
   readonly rolloutEnabled: (userId: number) => Promise<boolean>;
   readonly now?: () => Date;
   readonly signal?: AbortSignal;
@@ -183,10 +123,6 @@ export interface CloudConsolidationDependencies {
   readonly limit?: number;
 }
 
-/**
- * A candidate's identity only: a pass can reach its tenth candidate hours
- * after listing it, so the policy reads everything else as stored then.
- */
 const CANDIDATE_SELECT = {
   id: true,
   externalId: true,
@@ -221,10 +157,6 @@ function backstopCutoffs(now: Date): {
   };
 }
 
-/**
- * D4a: the oldest note waited an hour and the last run is an hour old; and
- * the scope's backoff after Cloud attempts without a commit has ended.
- */
 export function isCloudBackstopEligible(
   scope: {
     readonly syncState: 'ACTIVE' | 'SUSPENDED';
@@ -247,10 +179,6 @@ export function isCloudBackstopEligible(
   );
 }
 
-/**
- * Scopes the backstop may take now: those with the fewest attempts without
- * a commit first, then the oldest waiting note first.
- */
 export async function listCloudConsolidationCandidates(
   now: Date,
   limit: number,
@@ -297,11 +225,6 @@ export async function listCloudConsolidationCandidates(
   });
 }
 
-/**
- * Backs a scope off after a Cloud attempt that ended without a commit. An
- * attempt that finds the scope already waiting, because another worker's
- * attempt raced it, adds nothing.
- */
 async function deferCloudAttempts(
   scope: CandidateScope,
   now: Date,
@@ -340,10 +263,6 @@ async function deferCloudAttempts(
   }
 }
 
-/**
- * Grants the Cloud holder the lease when D4a still holds under the scope
- * lock; another holder's live lease answers `memory_lease_held`.
- */
 export async function acquireCloudMemoryLease(input: {
   readonly userId: number;
   readonly scopeId: string;
@@ -378,16 +297,9 @@ export async function acquireCloudMemoryLease(input: {
 
 interface CollectedInput {
   readonly input: ConsolidationInput;
-  /**
-   * Imports whose prompt entry alone is over the imports budget: left
-   * pending, never selected, and counted in the input's omitted imports.
-   */
   readonly oversizedImports: ConsolidationInputOmission;
-  /** Pending note IDs by the file key the input names them with. */
   readonly noteIds: ReadonlyMap<string, string>;
-  /** Every topic at the base revision, not only those the budget selected. */
   readonly scopeTopics: ScopeTopicInventory;
-  /** The revision each input topic's version was added in. */
   readonly topicVersions: ReadonlyMap<string, number>;
   readonly usageTracked: boolean;
 }
@@ -409,13 +321,6 @@ function compareTopicsForRetention(
   );
 }
 
-/**
- * The desktop's budget rule: `stop` keeps FIFO order (everything behind the
- * first file over budget stays pending), `skip` lets later files fill room.
- * `stop` holds those files back because the one it stopped at leads the next
- * run; a file no empty budget could hold leads nothing, so it is passed over
- * and reported instead of holding every later file back forever.
- */
 function selectWithinBudget(
   candidates: readonly ConsolidationInputFile[],
   budgetBytes: number,
@@ -522,10 +427,6 @@ type PendingNoteInput =
   | { readonly kind: 'oversized'; readonly costBytes: number }
   | { readonly kind: 'skipped' };
 
-/**
- * A pending note as input: device-made imports are skipped, and an import
- * whose prompt entry alone is over the imports budget is never selected.
- */
 function pendingNoteInput(
   note: MemoryNoteRecord,
   usage: ReadonlyMap<string, UsageRow>,
@@ -560,10 +461,6 @@ function pendingNoteInput(
     : { kind: 'oversized', costBytes: promptEntryCostBytes(file) };
 }
 
-/**
- * Reads the scope at `baseRevision` and the pending notes the Cloud may
- * consolidate, within budgets.
- */
 async function collectCloudConsolidationInput(
   scope: {
     readonly id: number;
@@ -699,10 +596,6 @@ async function collectCloudConsolidationInput(
   );
 }
 
-/**
- * Prune candidates still unchanged at the head and still unused. The commit
- * re-checks their use under the scope lock (`prunedTopicPaths`).
- */
 async function confirmPrunableTopics(
   scope: { readonly id: number },
   collected: CollectedInput,
@@ -729,7 +622,6 @@ async function confirmPrunableTopics(
   );
 }
 
-/** The pending note IDs of input files, in order. */
 function noteIdsOf(
   collected: CollectedInput,
   files: readonly ConsolidationInputFile[],
@@ -770,7 +662,6 @@ function planChanges(
   return changes;
 }
 
-/** Refusals that mean memory moved on: the run is dropped, not failed. */
 const SUPERSEDED_CODES = new Set([
   'memory_revision_conflict',
   'memory_notes_changed',
@@ -791,13 +682,9 @@ export interface CloudConsolidationRun {
   readonly costUsd: number;
 }
 
-/** How far a run got and what it spent, read by the caller however it ends. */
 interface RunProgress {
-  /** Whether the model was called; a run cancelled before is no attempt. */
   modelCalled: boolean;
-  /** What the model has cost so far. */
   costUsd: number;
-  /** Notes the run's commit consumed; a run that consumed none backs off. */
   consumedNotes: number;
 }
 
@@ -805,10 +692,6 @@ interface RunContext {
   readonly scope: CandidateScope;
   readonly decision: Extract<MemoryConsolidationDecision, { allowed: true }>;
   readonly lease: MemoryLease;
-  /**
-   * The run's charge key, `memory-sync:<run UUID>`: minted once per run, so
-   * no other run shares it even under a reused lease grant.
-   */
   readonly usageRequestId: string;
   readonly dependencies: CloudConsolidationDependencies;
   readonly controller: AbortController;
@@ -817,31 +700,24 @@ interface RunContext {
 
 const ROLLOUT_OFF = 'memory_sync_rollout_off';
 
-/** A run the worker's shutdown ended before the model was called. */
 const SHUT_DOWN: CloudConsolidationRun = {
   status: 'cancelled',
   reason: 'shutdown',
   costUsd: 0,
 };
 
-/** A run whose lease was lost before the model was called. */
 const LEASE_LOST: CloudConsolidationRun = {
   status: 'cancelled',
   reason: 'memory_lease_lost',
   costUsd: 0,
 };
 
-/** A run its owner's rollout stopped once its lease was granted. */
 const ROLLOUT_STOPPED: CloudConsolidationRun = {
   status: 'cancelled',
   reason: ROLLOUT_OFF,
   costUsd: 0,
 };
 
-/**
- * Whether the scope's owner is inside the rollout. An evaluation that
- * throws answers no, so the scope is skipped.
- */
 async function ownerRolloutOn(
   scope: CandidateScope,
   dependencies: CloudConsolidationDependencies,
@@ -860,14 +736,12 @@ async function ownerRolloutOn(
 const CONSENT_WITHHELD = 'consent_withheld';
 const SCOPE_NOT_FOUND = 'memory_scope_not_found';
 
-/** A run whose scope was deleted before its lease was taken. */
 const SCOPE_GONE: CloudConsolidationRun = {
   status: 'skipped',
   reason: SCOPE_NOT_FOUND,
   costUsd: 0,
 };
 
-/** Thrown in place of a model call the processing policy no longer allows. */
 class CloudDispatchRefusedError extends Error {
   constructor(readonly reason: string) {
     super(`Cloud consolidation may no longer process this input: ${reason}`);
@@ -875,7 +749,6 @@ class CloudDispatchRefusedError extends Error {
   }
 }
 
-/** The scope's policy inputs as stored now, not as the pass listed them. */
 async function currentPolicyScope(
   scope: CandidateScope,
 ): Promise<MemoryConsolidationPolicyScope | null> {
@@ -885,16 +758,6 @@ async function currentPolicyScope(
   });
 }
 
-/**
- * Why the Cloud may no longer send this run's input to its model or commit
- * the answer, or null: the section 18 policy for the run's model, read with
- * the scope as stored now (sync, consent, suspension, device-only, private
- * memory, project access, credits, the organization's model policy), and
- * every input note still one the Cloud may consolidate (closed, withheld or
- * D17-blocked notes refuse). Read before each model call and before the
- * commit. A run whose model is no longer permitted stops even when another
- * is: the next pass plans again.
- */
 async function currentProcessingRefusal(
   context: RunContext,
   inputNoteIds: readonly string[],
@@ -915,7 +778,6 @@ async function currentProcessingRefusal(
   return closed.length > 0 ? 'memory_notes_changed' : null;
 }
 
-/** What a run owes the ledger for its model calls so far. */
 function runCharge(context: RunContext): MemoryCloudChargeInput {
   return {
     owner: context.decision.payer.owner,
@@ -1112,11 +974,6 @@ async function runLeased(context: RunContext): Promise<CloudConsolidationRun> {
   };
 }
 
-/**
- * Whether a run backs its scope off: one that consumed no note, committed
- * or not, unless it was cancelled before the model was called or its
- * owner's rollout stopped it.
- */
 function countsAsAttempt(
   run: CloudConsolidationRun,
   progress: RunProgress,
@@ -1155,17 +1012,6 @@ async function releaseCloudLease(
   }).catch(() => undefined);
 }
 
-/**
- * Consolidates one candidate scope if its owner's rollout, the policy and
- * D4a still allow it. An owner outside the rollout backs the scope off as a
- * policy refusal does; one whose rollout cannot be read is skipped as it is. Every path releases the lease it took and charges
- * what the model cost, unless the run committed nothing and its scope's
- * consent was withdrawn by the time it ended; a refusal or a run that
- * consumes no note backs the scope off. A shutdown or a lost lease before
- * the model is called ends the run cancelled: nothing is called or billed,
- * and the scope is not backed off. Nor is it backed off when its owner's
- * rollout stops the run once its lease is granted.
- */
 export async function consolidateMemoryScopeInCloud(
   scope: CandidateScope,
   dependencies: CloudConsolidationDependencies,
@@ -1280,14 +1126,9 @@ async function consolidateUntilShutDown(
 
 interface OwedCharge {
   readonly charge: MemoryCloudChargeInput;
-  /** Whether the charge is on record, so a failed debit is retried. */
   readonly recorded: boolean;
 }
 
-/**
- * What a run owes, recorded before its lease is released: nothing when it
- * cost nothing, or committed nothing and ended with consent withdrawn.
- */
 async function recordOwedCharge(
   context: RunContext,
   run: CloudConsolidationRun,
@@ -1311,10 +1152,6 @@ async function recordOwedCharge(
   return { charge, recorded: recorded === 'recorded' };
 }
 
-/**
- * Debits a recorded charge through its record, so a rejection is retried by
- * a later pass, or one that could not be recorded directly.
- */
 async function debitOwedCharge(
   owed: OwedCharge,
   dependencies: CloudConsolidationDependencies,
@@ -1346,11 +1183,6 @@ function roundedUsd(costUsd: number): number {
   return Math.round(costUsd * 1_000_000) / 1_000_000;
 }
 
-/**
- * Whether a run that committed nothing ended after its scope's consent was
- * withdrawn: the person is not billed for it. A run that committed held
- * consent under its commit's scope lock and is billed.
- */
 async function consentWithdrawnBeforeCommit(
   scope: CandidateScope,
   run: CloudConsolidationRun,
@@ -1364,15 +1196,6 @@ async function consentWithdrawnBeforeCommit(
   }
 }
 
-/**
- * Records what a run that took a lease owes before the lease goes, unless
- * its commit already did, so the debit can be retried whatever happens to
- * this worker; unlinked from a scope deleted meanwhile. `unrecorded` when
- * the database could not take it, so it is debited directly. `conflict`
- * when another run's charge holds its usage request ID: it is logged and
- * not debited, since the ledger would answer that debit with the other
- * run's entry.
- */
 async function recordRunCharge(
   scope: CandidateScope,
   charge: MemoryCloudChargeInput,
@@ -1400,10 +1223,6 @@ async function recordRunCharge(
   }
 }
 
-/**
- * Retries the charges earlier runs could not debit. Settling what is owed
- * does not depend on any owner's rollout.
- */
 async function settleOwedCharges(
   dependencies: CloudConsolidationDependencies,
   now: Date,
@@ -1426,11 +1245,6 @@ async function settleOwedCharges(
   }
 }
 
-/**
- * One backstop pass: retries owed charges, then consolidates up to `limit`
- * eligible scopes one at a time, each only while its owner is inside the
- * rollout, and logs each run's holder, status, duration and cost.
- */
 export async function runMemorySyncCloudConsolidationPass(
   dependencies: CloudConsolidationDependencies,
 ): Promise<{ readonly scopes: number; readonly committed: number }> {

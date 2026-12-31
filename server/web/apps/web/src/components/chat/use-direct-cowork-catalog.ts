@@ -20,7 +20,6 @@ function routeKeyOf(row: RemoteControlStandaloneChatEntity): string {
   return JSON.stringify([row.model, row.providerType, row.executionHarness]);
 }
 
-/** Only the selected Cowork chat needs a catalog with route-specific proof. */
 export function useDirectCoworkCatalog(
   child: CanopyClient | null,
   open: boolean,
@@ -31,8 +30,6 @@ export function useDirectCoworkCatalog(
   const projectId = selected?.projectLocalId;
   const workEntryId = selected?.workEntryId;
   const routeKey = selected === undefined ? undefined : routeKeyOf(selected);
-  // Child identity also fences the browser's account: the owner replaces its
-  // client on account or sign-in changes. Epoch fences reconnects to that owner.
   const scope = useMemo(
     () =>
       !open || child === null || id === undefined
@@ -79,7 +76,6 @@ export function useDirectCoworkCatalog(
             routeKeyOf(row) === requestedRoute,
         );
         if (row === undefined) {
-          // The overview and scoped read can briefly disagree about the target.
           scheduleRetry();
           return;
         }
@@ -87,7 +83,7 @@ export function useDirectCoworkCatalog(
         const models = row.availableModels;
         setCatalog(
           models === undefined
-            ? null // Older hosts can answer with an unscoped overview.
+            ? null
             : {
                 scope,
                 routeKey: requestedRoute,
@@ -147,8 +143,6 @@ export function useDirectCoworkCatalog(
           ? { ...current, stale: true }
           : current,
       );
-      // An already queued read (including a retry) will use the newest route
-      // and generation. Stale pushes cannot bring a retry forward.
       if (route !== undefined && !queued && initialTimer === undefined) {
         if (!inFlight && retryAttempt === RETRY_DELAYS_MS.length)
           retryAttempt = 0;

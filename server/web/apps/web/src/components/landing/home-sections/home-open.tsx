@@ -14,22 +14,6 @@ import shared from './home-sections.module.css';
 import styles from './home-open.module.css';
 import { OpenSunflower } from './open-sunflower';
 
-/**
- * "Open source" (Daniil, 2026-12-03: the first title, "Read it, build it,
- * host it", was vague; "Open source, all of it" and "We're open source"
- * came after, then "maybe just ... open source"): what the hero's "Open
- * source" eyebrow means
- * in practice, as one centred statement (Daniil, 2026-12-03: "let's
- * simplify, and create centered section describing open source"): the
- * sunflower (`open-sunflower.tsx`), the title, two sentences and the way
- * to the source. Only for a brand that publishes its source.
- *
- * Facts, all from the public README: desktop, mobile and server source is
- * published under the brand's license with every release; a local build
- * runs with every hosted service off; the web app and the device relay can
- * be self-hosted; the Homebrew cask lives in the publisher's `tap`.
- */
-
 const TITLE_CLASS = landingTitleClass({
   wide: 'display-m',
   medium: 'display-m',
@@ -37,7 +21,6 @@ const TITLE_CLASS = landingTitleClass({
 });
 const TEXT_L_CLASS = landingTextClass('text-l');
 
-/** `https://github.com/owner/name` as its two parts, or null. */
 function repositoryParts(url: string): { owner: string; name: string } | null {
   const match = /^https:\/\/github\.com\/([^/]+)\/([^/]+?)\/?$/.exec(url);
   const owner = match?.[1];

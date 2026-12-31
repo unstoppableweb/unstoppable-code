@@ -5,7 +5,6 @@ type SidebarItemGroupCommand = Extract<
   `sidebar.itemGroups.${string}`
 >;
 
-/** Dispatch through the selected owner adapter; the Portal UI retains only display optimism. */
 export function executeRemoteControlSidebarItemGroupCommand<
   K extends SidebarItemGroupCommand,
 >(

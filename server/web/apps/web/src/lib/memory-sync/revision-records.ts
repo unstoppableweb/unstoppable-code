@@ -56,7 +56,6 @@ const WIRE_REVISION_KIND: Readonly<
   MIGRATION: 'migration',
 };
 
-/** The holder columns a revision or lease row stores. */
 export interface MemoryHolderColumns {
   readonly holderKind: DbMemoryHolderKind;
   readonly holderDeviceId: string | null;

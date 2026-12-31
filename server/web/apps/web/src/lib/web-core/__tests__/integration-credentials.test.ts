@@ -5,10 +5,13 @@ import { WEB_CORE_INTEGRATION_CREDENTIAL_OPERATIONS as operations } from '../int
 import { webCoreTestSession } from './outcome';
 
 const session = webCoreTestSession(1);
+const providerKeyOperations = Object.entries(operations).filter(([name]) =>
+  name.startsWith('core.integration.credential.'),
+);
 it.each(['github.pat', 'linear.apiToken'])(
   'registers but refuses %s credential writes without returning secrets',
   async (credentialKind) => {
-    for (const [name, operation] of Object.entries(operations)) {
+    for (const [name, operation] of providerKeyOperations) {
       expect(operation.definition.requiredGrants).toEqual([
         'core.integration.write',
       ]);
@@ -51,9 +54,6 @@ it('validates the first set contract and requires well-formed keyed metadata bef
   }
 });
 
-// CAN-10293: the vault family seed (and CF-0r's execution read) is daemon-only,
-// for the launching desktop's proven peer; the web core never serves a vault
-// operation, even to a caller holding the vault grants.
 it('serves no vault operation', async () => {
   const { WEB_CORE_HANDLERS, isWebCoreOperation, webCoreManifestOperations } =
     await import('../manifest');
@@ -70,7 +70,7 @@ it('serves no vault operation', async () => {
   expect(names.filter((name) => name.startsWith('core.vault.'))).toEqual([]);
 });
 
-it.each(Object.entries(operations))(
+it.each(providerKeyOperations)(
   'marks %s unavailable while retaining its registration',
   async (name, operation) => {
     const {
@@ -99,3 +99,30 @@ it.each(Object.entries(operations))(
     ).toMatchObject({ name, available: false });
   },
 );
+
+it('keeps the issue tracker save served while cloud runs are off, so a saved connection can still be removed (CAN-11062)', async () => {
+  const {
+    webCoreGrants,
+    webCoreManifestOperations,
+    webCoreUnavailableOperations,
+  } = await import('../manifest');
+  const name = 'core.integration.issueTracker.credential.save';
+  const unavailable = await webCoreUnavailableOperations(session);
+  expect(
+    webCoreManifestOperations(
+      webCoreGrants(session.principalId, session.auth),
+      unavailable,
+      false,
+    ).map((operation) => operation.name),
+  ).toContain(name);
+  await expect(
+    operations[name].handle({
+      session,
+      params: {
+        providerId: 'jira',
+        secret: 'synthetic-secret',
+        _meta: { idempotencyKey: 'synthetic-key' },
+      },
+    }),
+  ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
+});

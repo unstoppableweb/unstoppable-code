@@ -22,14 +22,6 @@ import { requireMembership, TeamServiceError } from '@/lib/teams/team-service';
 import type { WebCoreSession } from './connections';
 import { defineWebCoreOperation, refuse, WebCoreError } from './operations';
 
-/**
- * The cloud chats shared with and by the caller in one organization
- * (CAN-6046), served from the REST shared-container services so both answer
- * the same rows. Browser sessions only; every call authorizes membership
- * again. The lists never claim pending invites: those are worktree shares
- * and become direct grants, which these organization lists never show.
- */
-
 function available(session: WebCoreSession): boolean {
   return session.auth.kind === 'browser' && !session.user.isAnonymous;
 }
@@ -59,10 +51,6 @@ async function guarded<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
-/**
- * The REST lists read a malformed cursor as the first page; the catalog
- * refuses it instead.
- */
 function listOptions(params: SharedChatListParams) {
   if (
     params.cursor !== undefined &&
@@ -76,7 +64,6 @@ function listOptions(params: SharedChatListParams) {
   };
 }
 
-/** The fields every row has, from the REST summary of a cloud chat share. */
 function chatRow(summary: SharedContainerSummary, organizationId: string) {
   if (summary.cloudChatId === undefined) {
     throw new Error('A cloud chat share is missing its chat');
@@ -88,12 +75,6 @@ function chatRow(summary: SharedContainerSummary, organizationId: string) {
   };
 }
 
-/**
- * Opening a share, and its owner reading its recipients, apply the
- * organization's sharing policy (requireOrganizationAccess). While it refuses
- * its members shared items, nothing is listed shared with them and no
- * recipient is counted.
- */
 async function policyAllowsSharedItems(
   organizationExternalId: string,
 ): Promise<boolean> {
@@ -126,8 +107,6 @@ async function sharedWithMe(
   if (!(await policyAllowsSharedItems(params.organizationId))) {
     return { chats: [], nextCursor: null };
   }
-  // The caller's facts come from the session and the membership just checked,
-  // not the account loader: that one can write a Personal organization.
   const page = await listOrganizationSharedWithMe(
     {
       id: session.user.id,
@@ -176,12 +155,10 @@ async function sharedWithMe(
         ...(summary.cloudWorkspace
           ? { workspace: { ...summary.cloudWorkspace } }
           : {}),
-        // The scope the recipient's chat operations name (CAN-6924).
         ...(params.revision === SHARED_WITH_ME_TASK_REVISION &&
         chat !== undefined
           ? { worktreeId: chat.taskChatExternalId ?? chat.externalId }
           : {}),
-        // Core writes the session ID once it provisions the chat.
         sessionId: chat?.coreAgentSessionId ? chat.coreAgentSessionId : null,
         protocolVersion: chat?.protocolVersion === 2 ? 2 : 1,
       };
@@ -199,7 +176,6 @@ async function sharedByMe(
     params.organizationId,
     listOptions(params),
   );
-  // One grouped count per page, over the rows the recipients list returns.
   const [counts, counted] = await Promise.all([
     prisma.sharedContainer.findMany({
       where: { externalId: { in: page.items.map(({ id }) => id) } },

@@ -8,6 +8,15 @@ import {
 } from '@canopy/protocol/llm-gateway';
 import { parseWorkspaceContext } from '@canopy/protocol/workspace-context';
 import {
+  AGENT_MODEL_PREFIX,
+  isAgentDefaultBaseModel,
+  parseAgentRouteModelId,
+} from '@canopy/protocol/agents';
+import {
+  readClaudeSessionModelFallback,
+  type ClaudeSessionModelFallback,
+} from './claude-model-fallback';
+import {
   CHILD_TOOLS_ENDED_EVENT_TYPE,
   indexCodexAgentCallBlocks,
   readChildToolLivenessStamp,
@@ -40,6 +49,8 @@ import { normalizeEpochMs } from './epoch-ms';
 import {
   CANOPY_ACCOUNT_PROXY_SWITCH_EVENT_TYPE,
   CANOPY_CLAUDE_MODS_SKIPPED_EVENT_TYPE,
+  CANOPY_SESSION_RESTART_EVENT_TYPE,
+  type SessionRestartInfoBlock,
 } from '../types';
 import {
   isClaudeModsSkippedBlock,
@@ -113,9 +124,6 @@ import {
 import { stripMemoryCitationTags } from './memory-citation';
 import { deriveRuntimeChatMessageId } from '../remote-control/persisted-chat-projection';
 
-// `ChatBlock`/`ChatMessage` are exact aliases of the persisted transcript
-// shapes (`apps/desktop-app/.../stores/chatStore.ts` declares them as such);
-// the browser-safe package works directly on the persisted types.
 type ChatBlock = PersistedChatBlock;
 type ChatMessage = PersistedChatMessage;
 
@@ -133,27 +141,13 @@ export interface TranscriptReducerState {
   currentTodos?: TodoItem[];
   currentTaskTodos?: TodoItem[];
   lastEventAt?: number;
-  /**
-   * Sanitized metadata for the provider usage-limit banner, set when a
-   * structured rate-limit transcript event is detected. Banner-only: it never
-   * alters `messages`. The chat surface reconciles this against
-   * `dismissedLlmProviderUsageLimitBannerKey` to decide visibility.
-   */
   llmProviderUsageLimitBanner?: LlmProviderUsageLimitBannerState;
-  /** Marked hosted 402 metadata, persisted separately from transcript copy. */
   aiCreditsNoBillingSource?: AiCreditsNoBillingSourceState;
-  /**
-   * Per-thread Codex metadata captured from `thread.started` events. Keyed by
-   * Codex thread id. Lets the renderer surface subagent identity and configuration even
-   * when the originating `collabAgentToolCall` item didn't carry them.
-   */
   codexThreads?: Record<string, CodexAgentReceiver & { source?: string }>;
 }
 
 export interface TranscriptReducerOptions {
-  /** Host's bounded capture budget, including one overflow sentinel. */
   toolBlockCaptureLimit?: number;
-  /** Event-local source slot, after canonical row identity is resolved. */
   onToolBlock?: (
     sourceToken: string,
     row: PersistedChatMessage,
@@ -167,44 +161,20 @@ export interface TranscriptReducerOptions {
   turnCompletedAt?: number | null;
   useNowAsTurnTimestamp?: boolean;
   aiCreditsRouted?: boolean;
-  /**
-   * CAN-5727: the input a wrapped provider event names on its wrapper
-   * (`canopy_turn_user_message_id`), for an inner event that doesn't carry it.
-   */
   wrapperTurnUserMessageId?: string;
-  /** Display-only reducers keep bounded Codex tool-result previews; stored chats keep full output. */
   codexToolResults?: 'canonical' | 'preview';
-  /**
-   * Storage format the reduced rows are written to. Absent, 2 and 3 keep the
-   * legacy rows. Format 4 keeps `function_call_output` lossless, for storage
-   * to move its body into an artifact.
-   */
   transcriptStorageFormat?: 2 | 3 | 4;
-  /**
-   * Trusted host preparation of one final Codex item's output body. Used only
-   * with format 4, for `item.completed` of the matching item ID. Provider
-   * events can never supply it.
-   */
   preparedCodexItem?: PreparedCodexItem;
-  /**
-   * `canonical-content-only`: canonical turn effects own root timers and root
-   * status, so a live commit folds content only and leaves every timer row and
-   * the root status as it found them. Absent or `historical` keeps the
-   * result-based fallback for offline parsing.
-   */
   rootTurnMode?: 'historical' | 'canonical-content-only';
 }
 
-/** The prepared output body of a final Codex item; see {@link codexItemOutputBody}. */
 export type PreparedCodexItemOutput =
-  /** `function_call_output`: the complete text block, header included. */
   | {
       field: 'text';
       text: string;
       textRef?: PersistedToolOutputReference;
       needsRead?: boolean;
     }
-  /** `mcp_tool_call` and `dynamic_tool_call`: the tool result output. */
   | {
       field: 'output';
       output: string;
@@ -213,9 +183,7 @@ export type PreparedCodexItemOutput =
     };
 
 export interface PreparedCodexItem {
-  /** The provider item ID (`item.id`), not the `codex-` message ID. */
   itemId: string;
-  /** A preview plus its reference, or the whole body when it was small. */
   output: PreparedCodexItemOutput;
 }
 
@@ -224,7 +192,6 @@ export interface TranscriptParseOptions {
   turnCompletedAt?: number | null;
   closeOpenTurnAtEnd?: boolean;
   aiCreditsRouted?: boolean;
-  /** See {@link TranscriptReducerOptions.transcriptStorageFormat}. */
   transcriptStorageFormat?: 2 | 3 | 4;
 }
 
@@ -317,7 +284,6 @@ function detectErrorEventProvider(
     return undefined;
   }
 
-  // Ollama errors include a provider hint
   if (event.provider === 'ollama') {
     return 'ollama';
   }
@@ -421,6 +387,69 @@ function resolveComparableModel(model: string): string {
   return resolveModelAlias(resolveRuntimeModel(model) ?? model);
 }
 
+function isAgentSelection(model: string): boolean {
+  return model.startsWith(AGENT_MODEL_PREFIX);
+}
+
+function resolveComparableSelection(model: string): string | undefined {
+  if (!isAgentSelection(model)) return resolveComparableModel(model);
+  const base =
+    resolveRuntimeModel(model) ?? parseAgentRouteModelId(model)?.baseModel;
+  return base === undefined ||
+    isAgentDefaultBaseModel(base) ||
+    isAgentSelection(base)
+    ? undefined
+    : resolveComparableModel(base);
+}
+
+function reportsOtherModel(
+  selection: string | undefined,
+  reportedModel: string | undefined,
+): selection is string {
+  if (!selection || !reportedModel) return false;
+  const selected = resolveComparableSelection(selection);
+  return (
+    selected !== undefined && selected !== resolveComparableModel(reportedModel)
+  );
+}
+
+function parseClaudeModelChangeInput(
+  input: string,
+): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(input);
+    return isRecord(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function hasRecordedClaudeFallback(
+  messages: readonly ChatMessage[],
+  selection: string,
+  reportedModel: string,
+): boolean {
+  const reported = resolveComparableModel(reportedModel);
+  return messages.some(
+    (message) =>
+      message.role === 'system' &&
+      message.blocks.some((block) => {
+        if (
+          block.type !== 'tool_use' ||
+          block.toolName !== CLAUDE_MODEL_CHANGE_TOOL_NAME
+        )
+          return false;
+        const parsed = parseClaudeModelChangeInput(block.input);
+        return (
+          typeof parsed?.fallback === 'string' &&
+          parsed.previous_model === selection &&
+          typeof parsed.detected_model === 'string' &&
+          resolveComparableModel(parsed.detected_model) === reported
+        );
+      }),
+  );
+}
+
 function buildClaudeModelChangeToolUseId(args: {
   previousModel: string;
   detectedModel: string;
@@ -444,6 +473,7 @@ function appendClaudeModelChangeMessage(
     detectedModel: string;
     rawDetectedModel?: string;
     turnNumber?: number;
+    fallback?: ClaudeSessionModelFallback['subtype'];
   },
   options: TranscriptReducerOptions,
 ): ChatMessage[] {
@@ -459,16 +489,14 @@ function appendClaudeModelChangeMessage(
       ) {
         return false;
       }
-      try {
-        const parsed = JSON.parse(block.input) as Record<string, unknown>;
-        return (
-          parsed.previous_model === args.previousModel &&
-          parsed.detected_model === args.detectedModel &&
-          parsed.reported_model === expectedReportedModel
-        );
-      } catch {
-        return false;
-      }
+      const parsed = parseClaudeModelChangeInput(block.input);
+      return (
+        parsed !== undefined &&
+        parsed.previous_model === args.previousModel &&
+        parsed.detected_model === args.detectedModel &&
+        parsed.reported_model === expectedReportedModel &&
+        (args.fallback === undefined || parsed.fallback === args.fallback)
+      );
     }),
   );
   if (alreadyPresent) {
@@ -486,6 +514,7 @@ function appendClaudeModelChangeMessage(
     previous_model_display: getModelDisplayName(args.previousModel),
     detected_model_display: getModelDisplayName(args.detectedModel),
     ...(expectedReportedModel ? { reported_model: expectedReportedModel } : {}),
+    ...(args.fallback ? { fallback: args.fallback } : {}),
   });
   const output =
     args.rawDetectedModel && args.rawDetectedModel !== args.detectedModel
@@ -593,42 +622,6 @@ function containsNoBillingSourceProxyFailure(
   );
 }
 
-/**
- * THE no-billing-source detector (CAN-2413) — the single source of truth for
- * "was this failure event caused by the hosted 402?".
- *
- * Main's trusted stamp takes precedence over the scan for surviving marked
- * bodies. Both harnesses may strip response details: Codex can restore its
- * proxy-observed body, while Claude uses a narrow main-owned routing/status/
- * exact-message fallback. Parsing still supports live marked failures and
- * stored transcripts. Bare 402 text is never evidence at this shared boundary.
- *
- * Both the event-shape gate and the recursive payload scan live here because
- * they are one rule, and the renderer's persisted-tab flag and the main
- * process's live banner event must agree about the same turn. They previously
- * had their own copies (`ai-credits-quota-state.ts` in main mirrored this file
- * verbatim); if those drift, a chat shows the recovery banner live but loses it
- * on reload, or vice versa — exactly the class of bug this feature exists to
- * fix. Main imports this rather than re-deriving it.
- *
- * `eventShape` is which reducer shape ran, NOT necessarily the session's
- * provider: a Codex session reports its turn failure twice, once wire-shaped
- * and once as the Claude-shaped `result` that `codex-session.ts` synthesizes.
- *
- * Takes the INNER event. Callers holding the outer `{type:'codex', event}`
- * wrapper unwrap it first.
- */
-/**
- * The failure-shape gate alone, without the payload scan.
- *
- * Exported because the main process must decide whether an event is even
- * ELIGIBLE to carry a no-billing-source verdict before it consults the
- * proxy-side latch — the latch is read-and-clear, so consuming it on an
- * unrelated event (a delta, a completed turn) would silently swallow the one
- * signal the failing turn needed. Keeping the gate here means main and the
- * renderer share the same definition of "failure event" instead of main
- * growing a second copy that can drift.
- */
 export function isAiCreditsFailureEventShape(
   event: unknown,
   eventShape: 'claude' | 'codex',
@@ -637,13 +630,6 @@ export function isAiCreditsFailureEventShape(
   if (eventShape === 'codex') {
     return event.type === 'turn.failed' || event.type === 'error';
   }
-  // `result` requires `is_error === true`. The payload scan this gate protects
-  // walks the WHOLE event, including the final assistant text, and a successful
-  // turn is also a `result` (`codex-session.ts` emits `is_error: false` for
-  // completed and cancelled turns). Without this, a turn that merely *talks
-  // about* the marker and the code — a chat about this very feature — would
-  // persist the no-billing-source flag and raise the recovery banner on a turn
-  // that succeeded (CAN-2413 review round 2).
   return (
     (event.type === 'result' && event.is_error === true) ||
     event.type === 'error' ||
@@ -651,12 +637,6 @@ export function isAiCreditsFailureEventShape(
   );
 }
 
-/**
- * True when main has stamped its own out-of-band no-billing-source verdict on
- * this event (see {@link AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG}). Only an
- * exact `true` counts, so a provider echoing the key with some other value
- * cannot forge the verdict.
- */
 function hasNoBillingSourceStamp(event: Record<string, unknown>): boolean {
   return event[AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG] === true;
 }
@@ -667,9 +647,6 @@ export function isNoBillingSourceFailureEvent(
 ): boolean {
   if (!isRecord(event)) return false;
   if (!isAiCreditsFailureEventShape(event, eventShape)) return false;
-  // The stamp is checked first and short-circuits: when the proxy already
-  // established the cause from the marked hosted body, the provider's rendered
-  // text is irrelevant (and, for Codex, no longer carries the marker at all).
   if (hasNoBillingSourceStamp(event)) return true;
   return containsNoBillingSourceProxyFailure(event);
 }
@@ -677,25 +654,12 @@ export function isNoBillingSourceFailureEvent(
 function withNoBillingSourceState(
   state: TranscriptReducerState,
   event: Record<string, unknown>,
-  /** Which reducer shape ran, NOT necessarily the session's provider. */
   eventShape: 'claude' | 'codex',
   detectedAt: number,
-  /** The input the event's wrapper named, when the event itself names none. */
   wrapperTurnUserMessageId?: string,
 ): TranscriptReducerState {
   if (!isNoBillingSourceFailureEvent(event, eventShape)) return state;
-  // A Codex session reports its turn failure twice: once as the wire-shaped
-  // `{type:'codex', event:{type:'turn.failed'}}` and again as the Claude-shaped
-  // `{type:'result', is_error:true}` that `codex-session.ts` synthesizes from
-  // the resolved turn. The second one lands here through the Claude reducer, so
-  // labelling by event shape would persist `provider: 'claude'` for a Codex
-  // chat and disagree with the `provider` the main process puts on the live
-  // `canopy_ai_credits_no_billing_source` event. The tab's own `providerType`
-  // is the authority; the shape is only the fallback when it is unset.
   const provider = state.providerType === 'codex' ? 'codex' : eventShape;
-  // The failure names its own turn when main stamped it; a late failure from
-  // an earlier turn then never takes a newer prompt's ID. Transcript order
-  // is the fallback for an event without one.
   const stamped =
     typeof event.canopy_turn_user_message_id === 'string' &&
     event.canopy_turn_user_message_id.length > 0
@@ -720,7 +684,6 @@ function withNoBillingSourceState(
   };
 }
 
-/** The wallet a session stamped on its refusal, when it is one. */
 function refusedOwnerOf(event: Record<string, unknown>): {
   billingOwner?: string;
 } {
@@ -730,12 +693,6 @@ function refusedOwnerOf(event: Record<string, unknown>): {
     : {};
 }
 
-/**
- * CAN-5727: the input that opened the turn a refusal ended, so a reader can
- * tell this mark from one another input left: the chat's latest user message,
- * or, for a steer folded into a running turn, the root input it joined. A
- * steer that doesn't name its root counts toward the input before it.
- */
 function refusedTurnInputId(messages: ChatMessage[]): string | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
@@ -808,8 +765,6 @@ export function deriveCurrentTodosFromMessages(
   return currentTodos;
 }
 
-/** Incremental equivalent of the transcript-wide TODO projection, used by
- * durable metadata indexes so paging cannot erase earlier task state. */
 export function foldTranscriptTodoState(
   current: { todos?: TodoItem[]; taskTodos?: TodoItem[] },
   message: ChatMessage,
@@ -837,16 +792,11 @@ export function deriveCurrentTaskTodosFromMessages(
   return currentTaskTodos;
 }
 
-/**
- * Projects the combined desktop TODO-section list from one chat transcript.
- * TodoWrite ids are namespaced to avoid collisions with task-tool ids.
- */
 export function projectTodoItems(messages: ChatMessage[]): TodoItem[] {
   const todos = deriveCurrentTodosFromMessages(messages) ?? [];
   const tasks = deriveCurrentTaskTodosFromMessages(messages) ?? [];
 
   return [
-    // Load-bearing desktop TodoSection contract: TodoWrite items precede task items.
     ...todos.map((item): TodoItem => ({ ...item, id: `todo:${item.id}` })),
     ...tasks,
   ];
@@ -932,7 +882,6 @@ function hasOpenTurnTimer(messages: ChatMessage[]): boolean {
   );
 }
 
-/** Like `hasPausedTurnTimer`, but an earlier turn's abandoned pause does not count. */
 function hasPausedTurnTimerInCurrentTurn(messages: ChatMessage[]): boolean {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
@@ -1048,8 +997,6 @@ function resumeLastPausedTurnTimer(
 
 const UNOWNED_TURN_TIMER_PAUSE_OWNER_ID = '__canopy_unowned_turn_timer_pause__';
 
-// Hidden deliveries continue the visible turn and reuse its timer. Keep this
-// boundary local to timer ownership; other transcript grouping has its own rules.
 function isTurnTimerOwnershipBoundary(message: PersistedChatMessage): boolean {
   return !message.hidden && isUserTurnBoundary(message);
 }
@@ -1065,7 +1012,6 @@ export function pauseOpenTurnTimer(
       (block): block is PersistedChatBlock & { type: 'turn_timer' } =>
         block.type === 'turn_timer',
     );
-    // A canonical timer changes only through its committed turn effects.
     if (timerBlock?.turnId !== undefined) return messages;
     const isRunning =
       timerBlock &&
@@ -1155,7 +1101,6 @@ export function resumePausedTurnTimer(
       (block): block is PersistedChatBlock & { type: 'turn_timer' } =>
         block.type === 'turn_timer',
     );
-    // A canonical timer changes only through its committed turn effects.
     if (timerBlock?.turnId !== undefined) return messages;
     const ownerIds = timerBlock?.pauseOwnerIds ?? [];
     if (
@@ -1229,8 +1174,6 @@ function ensureOpenTurnTimerForContinuation(
   options: TranscriptReducerOptions,
   freshForegroundWork = false,
 ): ChatMessage[] {
-  // A paused timer (e.g. awaiting an approval) still owns the current turn; its
-  // pause owner resumes it, so foreground work must not start a second timer.
   if (
     (state.status === 'streaming' && !freshForegroundWork) ||
     hasOpenTurnTimer(state.messages) ||
@@ -1333,11 +1276,6 @@ function closeOpenToolUseBlocks(
       : shouldCloseToolUseMessage(message, context);
     if (!shouldClose) continue;
     for (const block of message.blocks) {
-      // `codex_agent_call` blocks are Codex-native and intentionally pass
-      // through this cancel-out path unchanged — the renderer's reducer
-      // owns marking subagents as cancelled (via `agentsStates`), so
-      // fabricating a synthetic `tool_result` here would corrupt the
-      // persisted block.
       if (block.type === 'codex_agent_call') {
         continue;
       }
@@ -1427,8 +1365,6 @@ function applyChildToolsEndedEvent(
     : { ...state, messages, lastEventAt: options.now };
 }
 
-// Real results supersede synthetic cancellations by tool id, including a
-// grouped cancellation row containing results for several siblings.
 function withoutPriorToolResults(
   messages: ChatMessage[],
   incoming: ChatBlock[],
@@ -1496,7 +1432,6 @@ function buildSyntheticUserPromptMessage(
   };
 }
 
-/** Hidden deliveries continue the visible turn without editing its settled timer. */
 function resumeHiddenPromptTimer(
   state: TranscriptReducerState,
   prompt: ChatMessage,
@@ -1513,8 +1448,6 @@ function resumeHiddenPromptTimer(
       )
         ? state.messages
         : [...state.messages, prompt];
-      // An open continuation (including one paused by an independent owner)
-      // already owns this delivery. Never release its pauses or duplicate it.
       if (timer.completedAt === null) return messages;
       return [
         ...messages,
@@ -1526,8 +1459,6 @@ function resumeHiddenPromptTimer(
             {
               ...timer,
               completedAt: null,
-              // Static replay's clock is a line number, not wall time. Keep
-              // recorded accounting without inventing an idle gap from it.
               ...(options.useNowAsTurnTimestamp === false
                 ? {}
                 : {
@@ -1547,20 +1478,12 @@ function resumeHiddenPromptTimer(
   return undefined;
 }
 
-/**
- * Hosts mint synthetic ids deterministically per event (main uses
- * `${chatId}:${mutationId}:${sequence}`), so a replayed event upserts the row
- * it created before. A prompt re-processed long after its first delivery
- * reuses that mutation id while its first turn's rows are still in history;
- * advance past ids that already exist instead of shadowing them.
- */
 function createUnusedMessageId(
   messages: readonly ChatMessage[],
   options: TranscriptReducerOptions,
 ): string {
   const used = new Set(messages.map((message) => message.id));
   let id = options.createMessageId();
-  // Distinct candidates cannot all be taken after `used.size + 1` draws.
   for (let attempt = 0; used.has(id) && attempt < used.size; attempt += 1)
     id = options.createMessageId();
   if (!used.has(id)) return id;
@@ -1569,11 +1492,6 @@ function createUnusedMessageId(
   return `${id}:${String(suffix)}`;
 }
 
-/**
- * A prompt row that is already in the transcript is the same message being
- * re-dispatched: move it to the dispatch position (as main's prompt merge
- * does) rather than appending a second row with the same id.
- */
 function movePromptToEnd(
   messages: ChatMessage[],
   promptId: string,
@@ -1697,13 +1615,6 @@ function findMatchingUserPromptIndex(
   return -1;
 }
 
-/**
- * Repair historical running timers before starting an explicit user turn.
- * Old releases could persist a terminal error without settling its timer.
- * Use each old turn's last activity, excluding resume/hook layout banners,
- * so hours spent stopped are not charged to that turn. Static JSONL replay
- * uses line numbers as message timestamps and must not turn those into dates.
- */
 function completeHistoricalTurnTimers(
   messages: ChatMessage[],
   promptIndex: number,
@@ -1725,8 +1636,6 @@ function completeHistoricalTurnTimers(
       pendingTimerIndices.push(index);
     }
     if (isUserTurnBoundary(message) || index === 0) {
-      // Timers may be stored at the start OR end of a turn. Wait until the
-      // whole group has been inspected before choosing its completion time.
       for (const timerIndex of pendingTimerIndices) {
         const timerMessage = messages[timerIndex];
         if (updated === messages) updated = [...messages];
@@ -1754,19 +1663,6 @@ function completeHistoricalTurnTimers(
   return updated;
 }
 
-/**
- * Structured authentication failure (CAN-1814). This belongs in the reducer,
- * not only in the renderer store: `authFailure` is declared on
- * `PersistedChatBlock`, main owns durable chat commits, and main reduces
- * provider events through this same function. Without it the event fell
- * through to `return state`, so no block was ever written with the field and
- * the attachment was lost on idle unload, chat switch, or restart — and
- * dropped entirely when the tab was not loaded.
- *
- * Shared by both provider reducers because `parseAgentTranscriptLines` (the
- * web Portal's JSONL replay path) dispatches `canopy_*` lines to whichever
- * reducer matches the transcript's detected provider.
- */
 function applyCanopyAuthFailureEvent(
   state: TranscriptReducerState,
   data: Record<string, unknown>,
@@ -1786,28 +1682,6 @@ function applyCanopyAuthFailureEvent(
   };
 }
 
-/**
- * Cursor streams model text as incremental `canopy_assistant_patch` frames
- * instead of self-contained items, so the local-memory citation control tag
- * is stripped from the assembled assistant blocks here, mirroring what
- * `parseAssistantBlocks` and the Codex item reducer do for their assembled
- * text.
- *
- * Only the blocks a frame patched are scanned, and an `appendText` patch is
- * scanned only when it carries a `>`: the text before the append was already
- * stripped, and a tag can only close on its `>`, so other appends cannot
- * complete one. That keeps a long streamed reply from being re-scanned in
- * full on every delta.
- *
- * Stripping the folded block (rather than each delta) means a tag split
- * across deltas disappears once the delta that closes it is applied. The
- * partial `<memory_citation` prefix stays visible until then, and would
- * persist only if the turn died mid-tag. The strip never trims, because the
- * stripped text feeds the next append and trimming would glue that delta
- * onto the previous line. Blocks are never dropped, because later patches
- * address them by index. Host notices (`role: 'system'`) are app-authored
- * and pass through intact.
- */
 function stripCursorAssistantMemoryCitations(
   message: PersistedChatMessage,
   patchedIndices: ReadonlySet<number>,
@@ -1833,7 +1707,6 @@ function patchedBlockIndices(patches: unknown): ReadonlySet<number> {
       isRecord(patch) &&
       typeof patch.index === 'number' &&
       Number.isSafeInteger(patch.index) &&
-      // A new tag can only close in an append that carries its `>`.
       (typeof patch.appendText !== 'string' || patch.appendText.includes('>'))
     ) {
       indices.add(patch.index);
@@ -1846,7 +1719,6 @@ function isTurnTimerRow(message: ChatMessage): boolean {
   return message.blocks.some((block) => block.type === 'turn_timer');
 }
 
-/** Keeps root timer rows and root status from `before`; content stays from `after`. */
 function keepCanonicalRootTurn(
   before: TranscriptReducerState,
   after: TranscriptReducerState,
@@ -1864,7 +1736,6 @@ function keepCanonicalRootTurn(
     }
     const prior = priorTimerRows.get(message.id);
     if (prior !== message) changed = true;
-    // Rows the parser synthesized have no prior version and are dropped.
     if (prior) messages.push(prior);
   }
   if (
@@ -2068,7 +1939,6 @@ function reduceClaudeTranscriptEvent(
       promptIndex,
       options,
     );
-    // An open timer from a different user turn cannot stand in for this one.
     const nextMessages = hasOpenTurnTimer(messages.slice(promptIndex + 1))
       ? messages
       : [...messages, buildSyntheticTurnTimerMessage(messages, options, data)];
@@ -2124,6 +1994,9 @@ function reduceClaudeTranscriptEvent(
   if (data.type === CANOPY_CLAUDE_MODS_SKIPPED_EVENT_TYPE) {
     return applyClaudeModsSkippedEvent(state, data, options);
   }
+  if (data.type === CANOPY_SESSION_RESTART_EVENT_TYPE) {
+    return applySessionRestartEvent(state, data, options);
+  }
 
   const claudeHandler = CLAUDE_EVENT_HANDLERS[asString(data.type)];
   if (claudeHandler) {
@@ -2140,13 +2013,6 @@ function reduceClaudeTranscriptEvent(
   return state;
 }
 
-/**
- * Append a `compaction_info` block as a single-block system message. Used by
- * both the native Claude SDK `compact_boundary` system-event branch and the
- * synthetic `canopy_compaction` envelope produced by the backend transcript
- * sync. The block is append-only: earlier transcript content is never
- * rewritten or removed by the renderer.
- */
 function appendCompactionBlock(
   state: TranscriptReducerState,
   block: CompactionInfoBlock,
@@ -2186,10 +2052,6 @@ function boundedLabel(value: unknown): string | undefined {
   return label.length > 0 ? label : undefined;
 }
 
-/**
- * Append an `account_proxy_switch` line (CAN-4021). A replayed event with the
- * same `sourceEventId` is shown once.
- */
 function applyAccountProxySwitchEvent(
   state: TranscriptReducerState,
   data: Record<string, unknown>,
@@ -2233,7 +2095,6 @@ function applyAccountProxySwitchEvent(
     messages: [
       ...state.messages,
       {
-        // Keyed by the event, so the live Portal row and the reloaded one match.
         id: sourceEventId ?? options.createMessageId(),
         role: 'system',
         blocks: [block],
@@ -2244,7 +2105,44 @@ function applyAccountProxySwitchEvent(
   };
 }
 
-/** Append a launch's bounded Claude Mods skip notice once across replay. */
+function applySessionRestartEvent(
+  state: TranscriptReducerState,
+  data: Record<string, unknown>,
+  options: TranscriptReducerOptions,
+): TranscriptReducerState {
+  const sourceEventId =
+    typeof data.sourceEventId === 'string' && data.sourceEventId.length > 0
+      ? data.sourceEventId
+      : undefined;
+  if (
+    sourceEventId !== undefined &&
+    state.messages.some((message) => message.id === sourceEventId)
+  )
+    return { ...state, lastEventAt: options.now };
+  const timestamp =
+    typeof data.timestamp === 'number' && Number.isFinite(data.timestamp)
+      ? data.timestamp
+      : options.now;
+  const block: SessionRestartInfoBlock = {
+    type: 'session_restart_info',
+    timestamp,
+    provider: asAgentProvider(data.provider, 'claude'),
+  };
+  return {
+    ...state,
+    messages: [
+      ...state.messages,
+      {
+        id: sourceEventId ?? options.createMessageId(),
+        role: 'system',
+        blocks: [block],
+        timestamp,
+      },
+    ],
+    lastEventAt: options.now,
+  };
+}
+
 function applyClaudeModsSkippedEvent(
   state: TranscriptReducerState,
   data: Record<string, unknown>,
@@ -2326,11 +2224,6 @@ function asAgentProvider(
   return fallback;
 }
 
-/**
- * Build a `compaction_info` block from a `canopy_compaction` synthetic event
- * envelope. The shape mirrors the persisted block (see
- * {@link CompactionInfoBlock}) and is tolerant of missing optional fields.
- */
 function applyCanopyCompactionEvent(
   state: TranscriptReducerState,
   data: Record<string, unknown>,
@@ -2362,16 +2255,103 @@ function applyCanopyCompactionEvent(
   return appendCompactionBlock(state, block, options);
 }
 
-/**
- * Per-Claude-event handler. Returns the next reducer state. Pure: must not
- * read or write any module-level state besides what is provided through
- * `state` and `options`.
- */
 type ClaudeEventHandler = (
   state: TranscriptReducerState,
   data: Record<string, unknown>,
   options: TranscriptReducerOptions,
 ) => TranscriptReducerState;
+
+function markTurnClaudeModelChangeAsFallback(
+  messages: ChatMessage[],
+  fallback: ClaudeSessionModelFallback,
+): { messages: ChatMessage[]; previousModel: string } | undefined {
+  const fallbackModel = resolveComparableModel(fallback.fallbackModel);
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (isUserPromptBoundaryMessage(message)) return undefined;
+    if (message.role !== 'system') continue;
+    for (const [blockIndex, block] of message.blocks.entries()) {
+      if (
+        block.type !== 'tool_use' ||
+        block.toolName !== CLAUDE_MODEL_CHANGE_TOOL_NAME
+      )
+        continue;
+      const parsed = parseClaudeModelChangeInput(block.input);
+      if (
+        parsed === undefined ||
+        parsed.fallback !== undefined ||
+        typeof parsed.previous_model !== 'string' ||
+        typeof parsed.detected_model !== 'string' ||
+        resolveComparableModel(parsed.detected_model) !== fallbackModel
+      )
+        continue;
+      const blocks = [...message.blocks];
+      blocks[blockIndex] = {
+        ...block,
+        input: JSON.stringify({ ...parsed, fallback: fallback.subtype }),
+      };
+      const marked = [...messages];
+      marked[index] = { ...message, blocks };
+      return { messages: marked, previousModel: parsed.previous_model };
+    }
+  }
+  return undefined;
+}
+
+function handleClaudeSessionModelFallback(
+  state: TranscriptReducerState,
+  fallback: ClaudeSessionModelFallback,
+  options: TranscriptReducerOptions,
+): TranscriptReducerState {
+  const turnChange = markTurnClaudeModelChangeAsFallback(
+    state.messages,
+    fallback,
+  );
+  if (turnChange) {
+    const resultAdoptedFallback =
+      state.model !== undefined &&
+      state.model !== turnChange.previousModel &&
+      resolveComparableModel(state.model) ===
+        resolveComparableModel(fallback.fallbackModel);
+    return {
+      ...state,
+      ...(resultAdoptedFallback ? { model: turnChange.previousModel } : {}),
+      messages: turnChange.messages,
+      lastEventAt: options.now,
+    };
+  }
+  const requestedModel =
+    state.model ||
+    (fallback.originalModel
+      ? resolveKnownModel(fallback.originalModel)
+      : undefined);
+  const previousModel = requestedModel || fallback.originalModel;
+  const detectedModel =
+    resolveKnownModel(fallback.fallbackModel) ?? fallback.fallbackModel;
+  const showsChange =
+    previousModel !== undefined &&
+    (resolveComparableSelection(previousModel) === undefined ||
+      reportsOtherModel(previousModel, detectedModel));
+  return {
+    ...state,
+    ...(!state.model && requestedModel ? { model: requestedModel } : {}),
+    ...(showsChange
+      ? {
+          messages: appendClaudeModelChangeMessage(
+            state.messages,
+            {
+              previousModel,
+              detectedModel,
+              rawDetectedModel: fallback.fallbackModel,
+              fallback: fallback.subtype,
+            },
+            options,
+          ),
+        }
+      : {}),
+    lastEventAt: options.now,
+  };
+}
 
 function handleClaudeSystemEvent(
   state: TranscriptReducerState,
@@ -2401,9 +2381,6 @@ function handleClaudeSystemEvent(
     };
   }
 
-  // Claude Agent SDK emits a `system`/`compact_boundary` event when an
-  // automatic or `/compact` compaction settles. The shape carries optional
-  // metadata under `compact_metadata` plus a `session_id` for correlation.
   if (data.subtype === 'compact_boundary') {
     const compactMetadata = isRecord(data.compact_metadata)
       ? data.compact_metadata
@@ -2448,7 +2425,11 @@ function handleClaudeSystemEvent(
     return appendCompactionBlock(state, block, options);
   }
 
-  // Sent as the CLI exits, after the last result: report it as its own row.
+  const sessionFallback = readClaudeSessionModelFallback(data);
+  if (sessionFallback) {
+    return handleClaudeSessionModelFallback(state, sessionFallback, options);
+  }
+
   if (data.subtype === 'session_writes_lost') {
     const text = `Error: ${claudeSessionWritesLostMessage(data)}`;
     const last = state.messages[state.messages.length - 1];
@@ -2509,18 +2490,8 @@ function handleClaudeSystemEvent(
 }
 
 const CLAUDE_USAGE_LIMIT_DEFAULT_MESSAGE = 'Claude usage limit reached.';
-/**
- * Fixed copy for every Codex usage-limit state. The raw OpenAI text carries
- * upsell and purchase links and is projected to the Portal summary, so it never
- * reaches `state.error`, a subagent thread, or the banner (CAN-4564).
- */
 const CODEX_USAGE_LIMIT_MESSAGE = 'Codex usage limit reached.';
 
-/**
- * Tiny deterministic string hash (djb2-ish) used only to build a stable,
- * compact `dismissKey` when the SDK event carries no `request_id`. Not
- * security-sensitive — just dedupe identity.
- */
 function hashUsageLimitString(value: string): string {
   let hash = 0;
   for (let index = 0; index < value.length; index += 1) {
@@ -2529,13 +2500,6 @@ function hashUsageLimitString(value: string): string {
   return (hash >>> 0).toString(36);
 }
 
-/**
- * Build the sanitized {@link LlmProviderUsageLimitBannerState} for a detected
- * usage-limit event. `dismissKey` prefers the assistant event's `request_id`.
- * Result events do not expose a renderer-visible request id, so their fallback
- * identity must be derived from stable transcript state rather than parse time;
- * `detectedAt` is display metadata only.
- */
 function buildLlmProviderUsageLimitBannerState(args: {
   provider?: 'claude' | 'codex';
   message: string;
@@ -2574,17 +2538,6 @@ function messageIdInUse(messages: ChatMessage[], candidate: string): boolean {
   return messages.some((message) => message.id === candidate);
 }
 
-/**
- * Deterministically de-duplicate a wire-derived id within one transcript.
- *
- * The Claude CLI stream-json path can emit multiple `assistant` events sharing
- * one SDK `message.id` (one event per content block). The wire projector
- * upserts them onto ONE portal row (last write wins), while the renderer keeps
- * each event as its own persisted message. Mapping decision: the FIRST parsed
- * message keeps the wire base id (so the persisted re-push upserts onto the
- * live wire row), and later same-id messages get `:2`, `:3`, … suffixes —
- * renderer-only extra rows that add the remaining content without colliding.
- */
 function ensureUniqueMessageId(
   messages: ChatMessage[],
   baseId: string,
@@ -2601,13 +2554,6 @@ function ensureUniqueMessageId(
   return candidate;
 }
 
-/**
- * Id of the current turn's user prompt message (the last `user` message with a
- * text block). This equals the wire projector's `userMessageId`: the renderer
- * mints the id when sending (`sendMessage({ userMessageId: userMsg.id })`) and
- * the main process round-trips it as `canopy_turn_user_message_id`, which
- * `buildSyntheticUserPromptMessage` reuses on replayed prompts.
- */
 function findTurnUserMessageId(messages: ChatMessage[]): string | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
@@ -2636,23 +2582,6 @@ function resolveClaudeWireMessageId(
     : undefined;
 }
 
-/**
- * Wire-converged id for a message parsed from a Claude SDK event.
- *
- * The persisted transcript is re-pushed to the portal keyed by these ids
- * (`projectPersistedChatTranscript` uses `message.id` verbatim), so they must
- * match what the live wire emitted for the same event:
- *
- *  1. the shared {@link deriveRuntimeChatMessageId} derivation
- *     (`tool:<toolUseId>` / `message.id` / `uuid` / `message_id` / `id`),
- *  2. the wire's per-turn fallback `` `${userMessageId}:assistant` `` when the
- *     event carries no id but the turn's user prompt is known,
- *  3. a locally minted id otherwise (no wire counterpart exists to converge
- *     with — the wire callers always pass a per-turn fallback, but a transcript
- *     replayed without any user prompt has nothing deterministic to key on).
- *
- * Collisions are suffixed via {@link ensureUniqueMessageId}.
- */
 function resolveClaudeEventMessageId(
   messages: ChatMessage[],
   data: Record<string, unknown>,
@@ -2670,14 +2599,6 @@ function resolveClaudeEventMessageId(
   return options.createMessageId();
 }
 
-/**
- * Chain uuid of a top-level Claude SDK event, for point-in-time fork/resume.
- *
- * Only main-chain frames qualify: a sidechain (subagent) frame carries
- * `parent_tool_use_id`, and its uuid is not a fork point on the parent
- * session's chain, so stamping it would hand `resumeSessionAt` an id the CLI
- * cannot resolve against the conversation the fork actually kept.
- */
 function claudeChainUuid(data: Record<string, unknown>): string | undefined {
   if (typeof data.parent_tool_use_id === 'string') return undefined;
   return typeof data.uuid === 'string' && data.uuid.length > 0
@@ -2685,24 +2606,11 @@ function claudeChainUuid(data: Record<string, unknown>): string | undefined {
     : undefined;
 }
 
-/**
- * The restored marked body on a Claude failure frame that main stamped with its
- * own no-billing-source verdict (CAN-3732), or `null`.
- *
- * Main writes the restored body into the harness's synthetic assistant error
- * frame and the terminal result. Both are failures, not answers: left as
- * assistant prose, the marker JSON would render verbatim, because the desktop
- * notice and the Portal summary distinguish failures from ordinary answers.
- * Accept standalone marked wire bodies as well as trusted stamped failures;
- * prose quoting a body keeps its normal rendering.
- */
 function readStampedClaudeProxyFailureText(
   state: TranscriptReducerState,
   data: Record<string, unknown>,
   text: string | undefined,
 ): string | null {
-  // Codex re-reports its failed turn as a Claude-shaped result; its own
-  // reducer already rendered that failure, so this projection is Claude-only.
   if (
     state.providerType === 'codex' ||
     data.subtype === 'codex_error' ||
@@ -2731,7 +2639,6 @@ function isSingleTextMessage(
   );
 }
 
-/** A delayed repeat must not reopen recovery or append a notice on a later turn. */
 function isRepeatedHistoricalClaudeProxyFailure(
   state: TranscriptReducerState,
   data: Record<string, unknown>,
@@ -2775,20 +2682,12 @@ function isRepeatedHistoricalClaudeProxyFailure(
   return false;
 }
 
-/**
- * Show a stamped Claude proxy failure exactly once, as the system row both
- * transcript surfaces render as the proxy notice. The assistant frame and the
- * terminal result carry the same body, so the result promotes or reuses the
- * row the frame produced instead of adding a second notice.
- */
 function upsertClaudeProxyFailureRow(
   messages: ChatMessage[],
   data: Record<string, unknown>,
   text: string,
   options: TranscriptReducerOptions,
 ): ChatMessage[] {
-  // Only the current turn: an identical refusal on an earlier turn is a
-  // genuine repeat and must stay visible.
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const candidate = messages[index];
     if (candidate?.role === 'user') break;
@@ -2872,9 +2771,6 @@ function handleClaudeAssistantEvent(
     };
   }
 
-  // Structured Claude usage-limit detection: the assistant SDK event exposes a
-  // top-level `error` union whose members include `'rate_limit'`. We never read
-  // visible message text. This is independent from the result-event detection.
   const isClaudeUsageLimitAssistant =
     data.type === 'assistant' && data.error === 'rate_limit';
   const usageLimitBanner = isClaudeUsageLimitAssistant
@@ -2892,8 +2788,6 @@ function handleClaudeAssistantEvent(
     : undefined;
 
   if (blocks.length === 0) {
-    // A rate-limit assistant event can arrive with no renderable content; still
-    // surface the banner metadata without mutating `messages`.
     return usageLimitBanner
       ? {
           ...state,
@@ -2913,9 +2807,6 @@ function handleClaudeAssistantEvent(
       ? data.canopy_turn_user_message_id
       : undefined;
   const wireId = deriveRuntimeChatMessageId(data);
-  // Runtime status can already be streaming before the first foreground
-  // frame arrives. Repair its timer, but never let child/replay/error frames
-  // reopen a settled turn. SDK continuations may omit the turn tag.
   const freshForegroundWork =
     parentToolUseId === undefined &&
     (data.error === undefined || data.error === null) &&
@@ -2930,8 +2821,6 @@ function handleClaudeAssistantEvent(
     ? ensureOpenTurnTimerForContinuation(state, options, true)
     : state.messages;
   const assistantMessage: ChatMessage = {
-    // Wire-converged id (see resolveClaudeEventMessageId): the persisted
-    // transcript re-push must upsert onto the live portal row for this event.
     id: resolveClaudeEventMessageId(baseMessages, data, options),
     role: 'assistant',
     blocks,
@@ -2965,11 +2854,13 @@ function handleClaudeAssistantEvent(
     ? resolveKnownModel(messageModel)
     : undefined;
   const selectedModelChanged =
-    typeof state.model === 'string' &&
-    state.model.length > 0 &&
+    reportsOtherModel(state.model, detectedMessageModel) &&
     detectedMessageModel !== undefined &&
-    resolveComparableModel(state.model) !==
-      resolveComparableModel(detectedMessageModel);
+    !hasRecordedClaudeFallback(
+      state.messages,
+      state.model,
+      detectedMessageModel,
+    );
   const contextTokens =
     messageUsage && typeof messageUsage.input_tokens === 'number'
       ? messageUsage.input_tokens +
@@ -3086,7 +2977,6 @@ function handleClaudeAssistantEvent(
   };
 }
 
-/** The tool of the call `toolUseId`, from the newest message holding it. */
 function toolNameOfCall(
   messages: readonly ChatMessage[],
   toolUseId: string,
@@ -3105,9 +2995,6 @@ function handleClaudeUserEvent(
 ): TranscriptReducerState {
   const message = isRecord(data.message) ? data.message : undefined;
   const content = Array.isArray(message?.content) ? message.content : [];
-  // Replay guard for provider-native logs: live events are already stripped
-  // before they reach the parser. The scan runs at most once per event, and
-  // only for a tool result that carries an image.
   let previewToolIds: Set<string> | undefined;
   const lookupPreviewToolIds = (): ReadonlySet<string> => {
     if (previewToolIds) return previewToolIds;
@@ -3156,12 +3043,7 @@ function handleClaudeUserEvent(
     typeof data.parent_tool_use_id === 'string'
       ? data.parent_tool_use_id
       : undefined;
-  // A delayed tool result is not evidence that the foreground agent resumed.
-  // The next assistant work frame owns reopening a completed timer.
   const baseMessages = withoutPriorToolResults(state.messages, blocks);
-  // Mirror the wire projector: a tool_result user event keys by its FIRST
-  // tool_result's tool_use_id (`tool:<id>`); an empty id falls through to the
-  // event-level id derivation, exactly like `runtimeMessageId` on the wire.
   const firstToolResult = blocks.find(
     (block): block is ChatBlock & { type: 'tool_result' } =>
       block.type === 'tool_result',
@@ -3203,8 +3085,6 @@ function handleClaudeResultEvent(
 ): TranscriptReducerState {
   const usage = isRecord(data.usage) ? data.usage : undefined;
   const previous = state.usage ?? defaultUsage();
-  // Antigravity usage is a per-turn measurement, not a model-selection event.
-  // Its retained model may predate the user's next-turn selection.
   const rawDetectedModel =
     data.provider !== 'antigravity' &&
     typeof previous.model === 'string' &&
@@ -3222,17 +3102,15 @@ function handleClaudeResultEvent(
   const sessionContinues = data.canopy_session_continues === true;
   const selectedModelChanged =
     !sessionContinues &&
-    typeof state.model === 'string' &&
-    state.model.length > 0 &&
+    reportsOtherModel(state.model, detectedModel) &&
     detectedModel !== undefined &&
-    resolveComparableModel(state.model) !==
-      resolveComparableModel(detectedModel);
+    !hasRecordedClaudeFallback(state.messages, state.model, detectedModel);
+  const adoptedModel =
+    !sessionContinues &&
+    (!state.model || (selectedModelChanged && !isAgentSelection(state.model)))
+      ? detectedModel
+      : undefined;
 
-  // Structured Claude usage-limit detection on the result event. `api_error_status`
-  // exists only on the success-shaped result (`SDKResultSuccess`); a `429`
-  // alongside `is_error === true` is normally the rate-limit signal. Claude can
-  // also attach 429 to an expired OAuth failure, which must remain an auth issue
-  // and must not create a usage warning. Independent from assistant detection.
   const isClaudeUsageLimitResult =
     data.type === 'result' &&
     data.is_error === true &&
@@ -3413,11 +3291,7 @@ function handleClaudeResultEvent(
           ? 'streaming'
           : 'idle',
     error: data.is_error === true ? claudeResultErrorMessage(data) : null,
-    ...(!sessionContinues &&
-    detectedModel &&
-    (selectedModelChanged || !state.model)
-      ? { model: detectedModel }
-      : {}),
+    ...(adoptedModel ? { model: adoptedModel } : {}),
     messages: messagesWithAuthRecovery,
     usage: {
       ...previous,
@@ -3466,8 +3340,6 @@ function handleClaudeResultEvent(
         modelUsage && typeof modelUsage.maxOutputTokens === 'number'
           ? modelUsage.maxOutputTokens
           : previous.maxOutputTokens,
-      // ACP reports are per prompt. Never inherit an earlier turn's counters
-      // or use the cumulative fields to represent missing measurements.
       ...(data.provider === 'antigravity'
         ? {
             ...defaultUsage(),
@@ -3570,24 +3442,14 @@ const CLAUDE_EVENT_HANDLERS: Record<string, ClaudeEventHandler> = {
 
 interface CodexItemContext {
   onToolBlock?: TranscriptReducerOptions['onToolBlock'];
-  /** Codex `threadId` of the routable wire event that produced this item. */
   threadId?: string;
-  /** Codex `turnId` of the routable wire event that produced this item. */
   turnId?: string;
-  /**
-   * Root Codex thread for this chat (typically `state.sdkSessionId`).
-   * Passed in so `upsertCodexItem` can decide whether an event belongs to the
-   * root or to a subagent without re-walking the full reducer state.
-   */
   rootThreadId?: string;
   previewToolResults?: boolean;
-  /** Format 4: `function_call_output` stays lossless for storage. */
   losslessFunctionOutput?: boolean;
-  /** Trusted prepared body for this event's item; see {@link preparedOutputFor}. */
   preparedOutput?: PreparedCodexItemOutput;
 }
 
-/** Prepared output applies only to format 4 and `item.completed` of its item. */
 function preparedOutputFor(
   options: TranscriptReducerOptions,
   eventType: unknown,
@@ -3604,16 +3466,10 @@ function preparedOutputFor(
     : undefined;
 }
 
-/** The final output body of a Codex item, as chunks; see {@link codexItemOutputBody}. */
 export interface CodexItemOutputBody {
   itemId: string;
   field: PreparedCodexItemOutput['field'];
-  /** Bounded chunks that join to {@link CodexItemOutputBody.whole}. */
   chunks: Iterable<string>;
-  /**
-   * The whole body from the synchronous normalizers. For tests and for the
-   * fallback when iterating `chunks` throws on an unreadable value.
-   */
   whole(): string;
 }
 
@@ -3653,14 +3509,6 @@ function dynamicToolOutputOptions(item: Record<string, unknown>): {
   };
 }
 
-/**
- * The canonical final body that a format 4 reducer stores for this Codex
- * event, for a trusted host to publish before reducing. Covers
- * `item.completed` of `function_call_output` (the whole text block, header
- * included), `mcp_tool_call` and `dynamic_tool_call` (the tool result
- * output). Returns undefined for every other event. Reads nothing until
- * `chunks` is iterated.
- */
 export function codexItemOutputBody(
   event: Record<string, unknown>,
 ): CodexItemOutputBody | undefined {
@@ -3748,10 +3596,6 @@ function codexAsyncQuestionRequestId(
   return `codex-async-${hex}`;
 }
 
-/**
- * Walk the Codex agent call blocks in `messages` and build a map from receiver
- * thread id -> owning `agentBlockId`.
- */
 function buildCodexAgentParentMap(
   messages: ChatMessage[],
 ): Map<string, string> {
@@ -3762,9 +3606,6 @@ function buildCodexAgentParentMap(
         continue;
       }
       for (const receiverThreadId of block.receiverThreadIds) {
-        // Last writer wins — the canonical agentBlockId is deterministic from
-        // the call id, so any pathological reuse still resolves to a stable
-        // parent for the receiver thread.
         map.set(receiverThreadId, block.agentBlockId);
       }
     }
@@ -3772,11 +3613,6 @@ function buildCodexAgentParentMap(
   return map;
 }
 
-/**
- * Resolve the parent `agentBlockId` for a Codex item that came in on
- * `threadId`. Returns undefined when the item belongs to the root thread or
- * when no matching `codex_agent_call` block has been seen yet.
- */
 function resolveParentBlockIdForCodexItem(
   messages: ChatMessage[],
   threadId: string | undefined,
@@ -3912,11 +3748,6 @@ function buildCodexSystemTextMessage(
   };
 }
 
-/**
- * After adding/updating a `codex_agent_call` block, re-attach earlier
- * subagent messages whose `parentBlockId` was unknown when they first arrived.
- * Localized scan — only walks messages and patches in place.
- */
 function reparentCodexMessages(messages: ChatMessage[]): ChatMessage[] {
   const map = buildCodexAgentParentMap(messages);
   if (map.size === 0) {
@@ -3938,10 +3769,6 @@ function reparentCodexMessages(messages: ChatMessage[]): ChatMessage[] {
   return changed ? result : messages;
 }
 
-/**
- * Patch `receiverAgents` on every `codex_agent_call` block whose
- * `receiverThreadIds` contains `threadId`.
- */
 function patchReceiverAgents(
   messages: ChatMessage[],
   threadId: string,
@@ -4039,11 +3866,6 @@ function markCodexAgentThreadErrored(
   return changed ? result : messages;
 }
 
-/**
- * Coerce a generated `agents_states` payload into the renderer's
- * `Record<string, CodexAgentState>` shape. Tolerates unknown statuses and
- * missing `message` fields so transport-layer normalization stays loose.
- */
 function parseAgentsStates(
   raw: unknown,
 ): Record<string, CodexAgentState> | undefined {
@@ -4072,11 +3894,6 @@ function parseAgentsStates(
   return out;
 }
 
-/**
- * Merge an updated `agents_states` snapshot into the existing block. Newer
- * entries always win; entries the update doesn't mention are preserved so
- * partial status snapshots don't drop already-known agents.
- */
 function mergeAgentsStates(
   previous: Record<string, CodexAgentState>,
   next: Record<string, CodexAgentState> | undefined,
@@ -4099,10 +3916,6 @@ function isTransientCodexSpawnStart(
   );
 }
 
-/**
- * Find an existing `codex_agent_call` block by its `agentBlockId`. Returns
- * `[messageIndex, blockIndex]` or `null` when not found.
- */
 function findCodexAgentCallBlock(
   messages: ChatMessage[],
   agentBlockId: string,
@@ -4122,19 +3935,6 @@ function findCodexAgentCallBlock(
   return null;
 }
 
-/**
- * Apply a `collab_agent_tool_call` Codex item.
- *
- * - `tool === 'spawnAgent'`: create or refresh a `codex_agent_call` block on
- *   an assistant message keyed by `codex-agent-${item.id}`. After mutation,
- *   re-parent any orphan subagent messages whose `codexThreadId` matches the
- *   new receiver list.
- * - non-spawn collab calls (`wait`, `sendInput`, `resumeAgent`, `closeAgent`):
- *   merge the latest `status` and `agents_states` into any existing parent
- *   block whose `receiverThreadIds` intersect this call's `receiver_thread_ids`.
- *   When no parent exists, the call is dropped from the visible chat (the raw
- *   observability transcript still records it).
- */
 function applyCodexCollabAgentItem(
   messages: ChatMessage[],
   item: Record<string, unknown>,
@@ -4239,8 +4039,6 @@ function applyCodexCollabAgentItem(
     return reparentCodexMessages([...messages, newMessage]);
   }
 
-  // Non-spawn collab call. Merge status / agents_states into any existing
-  // parent block whose receiver list intersects this call's receivers.
   if (receiverThreadIds.length === 0) {
     return messages;
   }
@@ -4274,7 +4072,6 @@ function applyCodexCollabAgentItem(
   return mutated ? updated : messages;
 }
 
-/** A receiver keeps one group across activity and legacy collaboration events. */
 function findCodexAgentReceiverBlock(
   messages: ChatMessage[],
   threadId: string,
@@ -4291,7 +4088,6 @@ function findCodexAgentReceiverBlock(
   return undefined;
 }
 
-/** Normalize lifecycle-only providers into the existing Codex agent model. */
 function applyCodexSubagentActivity(
   messages: ChatMessage[],
   item: Record<string, unknown>,
@@ -4299,16 +4095,12 @@ function applyCodexSubagentActivity(
   now: number,
 ): ChatMessage[] {
   const kind = asString(item.kind);
-  // Interaction targets include ancestors (including /root); they are not
-  // spawned children and must never introduce groups or reopen settled work.
   if (kind !== 'started' && kind !== 'completed' && kind !== 'interrupted')
     return messages;
   const threadId =
     asString(item.agent_thread_id) || asString(item.agentThreadId);
   if (!threadId || threadId === context.rootThreadId) return messages;
   const existing = findCodexAgentReceiverBlock(messages, threadId);
-  // item.started/item.completed can both describe the same spawn. Keep the
-  // lifecycle status from the child, not the transport item's completion.
   const agentPath = asString(item.agent_path) || asString(item.agentPath);
   if (kind === 'started' && existing) {
     return agentPath
@@ -4337,13 +4129,11 @@ function applyCodexSubagentActivity(
     context,
     now,
   );
-  // Keep the task identity even after the provider supplies a nickname.
   return agentPath
     ? patchReceiverAgents(updated, threadId, { agentPath })
     : updated;
 }
 
-/** Follow-up turns do not emit another spawn; update the existing card. */
 function updateCodexAgentTurn(
   state: TranscriptReducerState,
   event: Record<string, unknown>,
@@ -4398,11 +4188,6 @@ function codexReceiverTimeAt(
   );
 }
 
-/**
- * Record when a child thread's turn started or ended on every card that
- * names it. A start keeps the first start and clears the settle time; a
- * settle keeps the first end its turn reported.
- */
 function recordCodexReceiverTime(
   messages: ChatMessage[],
   threadId: string | undefined,
@@ -4500,9 +4285,6 @@ function maybeCoalesceDuplicateCodexFinalAnswer(
     return null;
   }
 
-  // Codex can emit the same assistant text once as commentary and again as
-  // the final answer. Keep raw observability faithful upstream, but collapse
-  // the duplicate in the chat transcript so the user sees it once.
   return [...messages.slice(0, -1), message];
 }
 
@@ -4519,8 +4301,6 @@ function upsertCodexItem(
     return messages;
   }
 
-  // Codex collab tool calls render as a dedicated `codex_agent_call` block —
-  // never a synthetic Claude-style tool_use.
   if (itemType === 'collab_agent_tool_call') {
     return applyCodexCollabAgentItem(messages, item, context, now);
   }
@@ -4571,8 +4351,6 @@ function upsertCodexItem(
     }
   }
 
-  // Provider-native replay may still carry PreviewVisual image bytes. Strip
-  // those before the shared normalizer while retaining prepared field bodies.
   const replayItem =
     itemType === 'dynamic_tool_call' &&
     /^.+_preview_visual$/.test(asString(item.tool))
@@ -4597,10 +4375,6 @@ function upsertCodexItem(
     codexToolId,
   );
   const nextMessages = [...reconciledMessages];
-  // Resolve the parent codex_agent_call block once for new messages so a
-  // subagent item arriving after its spawning collab call still groups under
-  // the right block. Root-thread items skip the lookup so root assistant text
-  // never accidentally nests itself under a sibling subagent.
   const parentBlockId = resolveParentBlockIdForCodexItem(
     messages,
     context.threadId,
@@ -4620,9 +4394,6 @@ function upsertCodexItem(
     ? nextMessages.indexOf(existingMessage)
     : -1;
   if (resultIndex >= 0) {
-    // Preserve previously-captured routing metadata so an `item.updated`
-    // event that arrives without thread/turn context (e.g. a late delta on a
-    // resumed turn) doesn't strip data we recorded on `item.started`.
     const existing = nextMessages[resultIndex];
     if (
       itemType === 'mcp_tool_call' &&
@@ -4669,8 +4440,6 @@ function upsertCodexItem(
     nextMessages.push(message);
   }
 
-  // An already-paged update has no authoritative logical source-slot map.
-  // Never reinterpret the preview's positions as absolute ordinals.
   if (
     context.onToolBlock !== undefined &&
     !messages.some(
@@ -4693,11 +4462,6 @@ function upsertCodexItem(
   return nextMessages;
 }
 
-/**
- * Per-Codex-event handler. Returns the next reducer state. Pure: must not
- * read or write any module-level state besides what is provided through
- * `state` and `options`.
- */
 type CodexEventHandler = (
   state: TranscriptReducerState,
   event: Record<string, unknown>,
@@ -4715,16 +4479,24 @@ function handleCodexThreadStarted(
     return { ...state, lastEventAt: options.now };
   }
 
-  // Root-thread identity stickiness: only the FIRST `thread.started` for
-  // this chat anchors `sdkSessionId`. Without this guard a subagent
-  // `thread.started` would silently re-anchor the root id and corrupt
-  // `parentBlockId` resolution (Risks section).
-  const isRootThread = state.sdkSessionId === undefined;
-
-  const incoming: CodexAgentReceiver & { source?: string } = {};
   const sourceMetadata = extractSubagentThreadMetadata(event.source);
   const parentThreadId =
     asString(event.parent_thread_id) || sourceMetadata.parentThreadId;
+  const namesSubAgent =
+    Boolean(parentThreadId) ||
+    typeof event.agent_role === 'string' ||
+    typeof event.agent_nickname === 'string' ||
+    (isRecord(event.source) &&
+      (event.source.subAgent !== undefined ||
+        event.source.subagent !== undefined));
+  const isRootThread =
+    state.sdkSessionId === undefined ||
+    (!namesSubAgent &&
+      state.providerType !== undefined &&
+      state.providerType !== 'codex' &&
+      state.providerType !== 'ollama');
+
+  const incoming: CodexAgentReceiver & { source?: string } = {};
   if (sourceMetadata.agentPath) incoming.agentPath = sourceMetadata.agentPath;
   if (typeof event.model === 'string' && event.model)
     incoming.model = event.model;
@@ -4749,8 +4521,6 @@ function handleCodexThreadStarted(
     incoming.source = event.source;
   }
 
-  // Persist the receiver relationship when metadata arrives before its spawn
-  // item. Main intentionally discards reducer-only codexThreads between events.
   const messages =
     parentThreadId && !isRootThread
       ? applyCodexSubagentActivity(
@@ -4778,12 +4548,11 @@ function handleCodexThreadStarted(
   return {
     ...state,
     sdkSessionId: isRootThread ? threadId : state.sdkSessionId,
-    providerType: 'codex',
+    providerType:
+      namesSubAgent && state.providerType !== undefined
+        ? state.providerType
+        : 'codex',
     codexThreads: nextCodexThreads,
-    // Phase F2 step 8: patch any existing codex_agent_call.receiverAgents
-    // entry whose receiver list includes this thread id. The helper bails
-    // when the merged record has no display metadata to apply, so subagent
-    // thread.started events without metadata stay zero-cost.
     messages: patchReceiverAgents(messages, threadId, mergedThreadInfo),
     lastEventAt: options.now,
   };
@@ -4879,8 +4648,6 @@ function handleCodexItem(
       'codex',
     );
   }
-  // Child output can arrive after the root failure. Keep its transcript and
-  // activity cards, but only root events may resume the root's timer/status.
   const isChild = isCodexChildEvent(state, event);
   const pausedContinuationMessages = isChild
     ? state.messages
@@ -4952,11 +4719,6 @@ function handleCodexItemPlanDelta(
   };
 }
 
-/**
- * Apply a Codex `usage` payload to the running totals. `turn.completed` and
- * `turn.failed` both share this aggregation — pull it out so the two case
- * handlers stay focused on the few fields that actually differ between them.
- */
 function accumulateCodexTurnUsage(
   previous: ChatTabUsage,
   rawUsage: Record<string, unknown> | undefined,
@@ -5012,12 +4774,6 @@ function handleCodexTokenUsageUpdated(
   };
 }
 
-/**
- * Read a `resetsAt` value off a Codex event as epoch ms, when present. Codex
- * reports `RateLimitWindow.resetsAt` in epoch seconds, while the main-process
- * client attaches failure reset times in ms, so both are normalized here.
- * Non-finite and non-positive values count as missing.
- */
 function readCodexResetsAt(value: unknown): number | undefined {
   if (typeof value === 'number') {
     return normalizeEpochMs(value);
@@ -5065,9 +4821,6 @@ function buildCodexUsageLimitBannerState(args: {
     provider: 'codex',
     message,
     detectedAt,
-    // The message is constant, so the identity needs a per-occurrence part:
-    // the turn id, else the user message that started the turn. Both are
-    // stable on replay, unlike parse time.
     fallbackIdentity: [
       'codex',
       eventType,
@@ -5099,9 +4852,6 @@ function handleCodexTurnCompleted(
       ? {
           status: 'idle' as const,
           error: null,
-          // Main-owned state settles on this native terminal event and can
-          // reject the provider's later synthetic result. Complete the root
-          // timer here as part of settling the root turn.
           messages: completeTurnTimer(
             state.messages,
             resolveTurnCompletedAt(event, options),
@@ -5120,13 +4870,6 @@ function handleCodexTurnCompleted(
   };
 }
 
-/**
- * Shared tail of the Codex `turn.failed` and `error` handlers. A usage-limit
- * failure is banner-only, like Claude's 429 path: no transcript row and the
- * fixed {@link CODEX_USAGE_LIMIT_MESSAGE} in place of OpenAI's upsell text.
- * Other failures keep their `Error: <message>` row, which auth-failure
- * attachment (CAN-1814) anchors on.
- */
 function applyCodexFailure(
   state: TranscriptReducerState,
   event: Record<string, unknown>,
@@ -5139,9 +4882,6 @@ function applyCodexFailure(
   const { errorMessage, usageLimitBanner } = failure;
   const isUsageLimit = usageLimitBanner !== undefined;
   const displayError = isUsageLimit ? CODEX_USAGE_LIMIT_MESSAGE : errorMessage;
-  // A native `error` and `turn.failed` can both report one failed turn. Once
-  // the turn has settled with a Codex banner, keep that banner so a dismissal
-  // of it still holds.
   const keepsExistingBanner =
     state.status === 'error' &&
     state.llmProviderUsageLimitBanner?.provider === 'codex';
@@ -5229,8 +4969,6 @@ function settleCodexFailedTurn(
   error: string,
   options: TranscriptReducerOptions,
 ): TranscriptReducerState {
-  // The app-server adapter suppresses retry notifications before forwarding
-  // them; keep replay equally safe if a raw notification reaches the reducer.
   if (
     event.willRetry === true ||
     (state.sdkSessionId !== undefined &&
@@ -5239,8 +4977,6 @@ function settleCodexFailedTurn(
   ) {
     return state;
   }
-  // Main settles runtime on this event and may discard the trailing synthetic
-  // result. Persist timer settlement now, even when no renderer has the chat.
   return {
     ...state,
     status: 'error',
@@ -5280,14 +5016,6 @@ function handleCodexError(
   );
 }
 
-/**
- * Proactive Codex usage-limit detection (CAN-838, B2). The main-process client
- * synthesizes `rate_limit.reached` from `account/rateLimits/updated` snapshots
- * when the account has reached a rate/usage limit, so the AI Credits fallback
- * banner can surface before a turn hard-fails. Banner-only, like the
- * usage-limit `turn.failed` / `error` paths (CAN-4564); it is raised before
- * the turn fails, so it does not settle turn state.
- */
 function handleCodexRateLimitReached(
   state: TranscriptReducerState,
   event: Record<string, unknown>,
@@ -5331,12 +5059,6 @@ function handleCodexStartupResult(
     options.now,
     childToolCloseContext(state, event, options),
   );
-  // A native turn.failed/error normally precedes the synthetic result and has
-  // already settled the turn. For a usage limit it left no row to match, only
-  // the Codex banner, so skip the result rather than write a second banner.
-  // The synthetic result carries no usage the reducer records. A usage-limit
-  // result with no preceding native event (a startup failure) falls through
-  // to handleCodexError, which is banner-only for it.
   if (
     isCodexUsageLimitErrorInfo(event.codexErrorInfo) &&
     state.status === 'error' &&
@@ -5349,7 +5071,6 @@ function handleCodexStartupResult(
   const modelAccessFailure = readCodexAccountModelAccessFailure(
     event[CANOPY_MODEL_ACCESS_FAILURE_FIELD],
   );
-  // Other failures keep their row; never print the same failure twice.
   if (
     state.status === 'error' &&
     lastMessage?.role === 'system' &&
@@ -5377,13 +5098,6 @@ function handleCodexStartupResult(
   return stamped === next.messages ? next : { ...next, messages: stamped };
 }
 
-/**
- * Copy the trusted model-access carrier from a failed turn's terminal result
- * onto that turn's `Error:` row (CAN-4716), the way `canopy_display_error_code`
- * reaches its row. The native failure event usually wrote the row first, so
- * this finds it rather than adding one. Only the trailing system row is
- * considered, so an earlier turn's row never changes.
- */
 function stampCodexModelAccessFailure(
   messages: ChatMessage[],
   errorMessage: string,
@@ -5490,8 +5204,6 @@ function reduceCodexTranscriptEvent(
       existingPromptIndex < 0
         ? []
         : state.messages.slice(existingPromptIndex + 1);
-    // Replaying the current open turn must preserve its prompt/timer order.
-    // A timer after a later user boundary belongs to a different turn.
     const replaysOpenTurn =
       existingPromptIndex >= 0 &&
       !existingTurnMessages.some(isUserTurnBoundary) &&
@@ -5619,22 +5331,45 @@ function finalizeParsedTranscript(
   };
 }
 
-export function parseAgentTranscriptLines(
-  lines: string[],
-  preferredProvider?: AgentProviderType,
-  parseOptions: TranscriptParseOptions = {},
-): ParsedTranscript {
-  let state = createEmptyTranscriptReducerState();
-  let skippedLineCount = 0;
-  let detectedProvider = preferredProvider;
-  let messageIndex = 0;
+interface TranscriptParseProgress {
+  readonly lineCount: number;
+  readonly state: TranscriptReducerState;
+  readonly skippedLineCount: number;
+  readonly detectedProvider: AgentProviderType | undefined;
+  readonly messageIndex: number;
+}
+
+function startTranscriptParse(
+  preferredProvider: AgentProviderType | undefined,
+): TranscriptParseProgress {
+  return {
+    lineCount: 0,
+    state: createEmptyTranscriptReducerState(),
+    skippedLineCount: 0,
+    detectedProvider: preferredProvider,
+    messageIndex: 0,
+  };
+}
+
+function transcriptMessageId(messageIndex: number): string {
+  return `transcript-${String(messageIndex)}`;
+}
+
+function advanceTranscriptParse(
+  progress: TranscriptParseProgress,
+  lines: readonly string[],
+  lineCount: number,
+  preferredProvider: AgentProviderType | undefined,
+  parseOptions: TranscriptParseOptions,
+): TranscriptParseProgress {
+  let { state, skippedLineCount, detectedProvider, messageIndex } = progress;
 
   const createMessageId = (): string => {
     messageIndex += 1;
-    return `transcript-${String(messageIndex)}`;
+    return transcriptMessageId(messageIndex);
   };
 
-  lines.forEach((line, index) => {
+  lines.slice(progress.lineCount, lineCount).forEach((line, offset) => {
     const trimmed = line.trim();
     if (trimmed.length === 0) {
       skippedLineCount += 1;
@@ -5654,7 +5389,7 @@ export function parseAgentTranscriptLines(
       return;
     }
 
-    const now = index + 1;
+    const now = progress.lineCount + offset + 1;
     const options: TranscriptReducerOptions = {
       now,
       createMessageId,
@@ -5702,13 +5437,7 @@ export function parseAgentTranscriptLines(
       parsed.type === 'canopy_compaction' ||
       parsed.type === CANOPY_ACCOUNT_PROXY_SWITCH_EVENT_TYPE ||
       parsed.type === CANOPY_CLAUDE_MODS_SKIPPED_EVENT_TYPE ||
-      // The consumer half of the Portal's structured-auth-failure replay —
-      // without this entry the surface the wire model exists for silently
-      // drops every one. The producer half is
-      // `ObservabilityService.observeChatEvent`, which appends the event to the
-      // turn's transcript sidecar (it matches no provider event shape, so it
-      // needs its own branch there too). Both are required; neither alone is
-      // sufficient.
+      parsed.type === CANOPY_SESSION_RESTART_EVENT_TYPE ||
       parsed.type === CANOPY_AUTH_FAILURE_EVENT_TYPE
     ) {
       if (parsed.type === 'canopy_user_prompt') {
@@ -5834,14 +5563,31 @@ export function parseAgentTranscriptLines(
     skippedLineCount += 1;
   });
 
+  return {
+    lineCount,
+    state,
+    skippedLineCount,
+    detectedProvider,
+    messageIndex,
+  };
+}
+
+function finishTranscriptParse(
+  progress: TranscriptParseProgress,
+  parseOptions: TranscriptParseOptions,
+): ParsedTranscript {
+  let { state, messageIndex } = progress;
   if (parseOptions.closeOpenTurnAtEnd === true) {
     const completedAt =
-      parseOptions.turnCompletedAt ?? state.lastEventAt ?? lines.length;
+      parseOptions.turnCompletedAt ?? state.lastEventAt ?? progress.lineCount;
     state = {
       ...state,
       messages: closeOpenToolUseBlocks(
         completeAllOpenTurnTimers(state.messages, completedAt),
-        createMessageId,
+        () => {
+          messageIndex += 1;
+          return transcriptMessageId(messageIndex);
+        },
         completedAt,
         {
           liveness: { kind: 'no-live-session' },
@@ -5852,5 +5598,78 @@ export function parseAgentTranscriptLines(
     };
   }
 
-  return finalizeParsedTranscript(state, skippedLineCount);
+  return finalizeParsedTranscript(state, progress.skippedLineCount);
+}
+
+export function parseAgentTranscriptLines(
+  lines: string[],
+  preferredProvider?: AgentProviderType,
+  parseOptions: TranscriptParseOptions = {},
+): ParsedTranscript {
+  return finishTranscriptParse(
+    advanceTranscriptParse(
+      startTranscriptParse(preferredProvider),
+      lines,
+      lines.length,
+      preferredProvider,
+      parseOptions,
+    ),
+    parseOptions,
+  );
+}
+
+const REWRITABLE_TAIL_LINES = 2;
+
+export interface TranscriptParseCache {
+  readonly lines: readonly string[];
+  readonly preferredProvider: AgentProviderType | undefined;
+  readonly checkpoints: readonly TranscriptParseProgress[];
+}
+
+function countSharedLeadingLines(
+  left: readonly string[],
+  right: readonly string[],
+): number {
+  if (left === right) return left.length;
+  const limit = Math.min(left.length, right.length);
+  let count = 0;
+  while (count < limit && left[count] === right[count]) count += 1;
+  return count;
+}
+
+export function parseAgentTranscriptLinesIncremental(
+  lines: readonly string[],
+  preferredProvider: AgentProviderType | undefined,
+  { closeOpenTurnAtEnd }: Pick<TranscriptParseOptions, 'closeOpenTurnAtEnd'>,
+  previous: TranscriptParseCache | undefined,
+): { parsed: ParsedTranscript; cache: TranscriptParseCache } {
+  const reusable =
+    previous?.preferredProvider === preferredProvider ? previous : undefined;
+  const shared = reusable ? countSharedLeadingLines(reusable.lines, lines) : 0;
+  const checkpoints = (reusable?.checkpoints ?? []).filter(
+    (checkpoint) => checkpoint.lineCount <= shared,
+  );
+  let latest =
+    checkpoints[checkpoints.length - 1] ??
+    startTranscriptParse(preferredProvider);
+  for (let tail = REWRITABLE_TAIL_LINES; tail >= 0; tail -= 1) {
+    const lineCount = lines.length - tail;
+    if (lineCount <= latest.lineCount) continue;
+    latest = advanceTranscriptParse(
+      latest,
+      lines,
+      lineCount,
+      preferredProvider,
+      {},
+    );
+    checkpoints.push(latest);
+  }
+  return {
+    parsed: finishTranscriptParse(latest, { closeOpenTurnAtEnd }),
+    cache: {
+      lines,
+      preferredProvider,
+      checkpoints: checkpoints.slice(-(REWRITABLE_TAIL_LINES + 1)),
+    },
+  };
 }

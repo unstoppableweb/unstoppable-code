@@ -8,12 +8,6 @@ import styles from './changelog-page.module.css';
 
 type ReleaseDetail = NonNullable<ReleaseNotesEntry['details']>[number];
 
-/**
- * Every change in a release, grouped as the feed groups them, behind one
- * toggle (Daniil, 2026-12-02). It starts collapsed. Opening staggers the
- * groups in; closing is immediate, and when the list's top has scrolled out
- * of view it keeps the toggle where it was on screen, under the cursor.
- */
 export function ReleaseDetails({
   details,
 }: {
@@ -23,8 +17,6 @@ export function ReleaseDetails({
   const listId = useId();
   const collapseRef = useRef<HTMLDivElement | null>(null);
   const toggleRef = useRef<HTMLButtonElement | null>(null);
-  // Where the toggle sat on screen before an instant collapse, to put it back
-  // once the list above it is gone.
   const keepToggleAt = useRef<number | null>(null);
   useLayoutEffect(() => {
     const top = keepToggleAt.current;
@@ -39,8 +31,6 @@ export function ReleaseDetails({
   if (details.length === 0) return null;
   const toggle = (): void => {
     const collapse = collapseRef.current;
-    // Hiding a list whose top has scrolled out of view would pull the page
-    // out from under the reader: keep the toggle where it was instead.
     if (open && collapse) {
       const headerBottom =
         document.querySelector('header')?.getBoundingClientRect().bottom ?? 0;
@@ -53,8 +43,6 @@ export function ReleaseDetails({
   };
   return (
     <>
-      {/* Always mounted; its groups animate in on open. Inert while closed,
-          so its text is out of reach. */}
       <div
         className={styles.collapse}
         data-open={open ? '' : undefined}
@@ -79,8 +67,6 @@ export function ReleaseDetails({
           </div>
         </div>
       </div>
-      {/* Primary, with the chevron leading on the bullets' line and the label
-          where the items' text starts (Daniil, 2026-12-02). */}
       <div className={styles.toggleRow}>
         <ControlButton
           aria-controls={listId}

@@ -3,11 +3,6 @@ import { generateHostCode, isHostCode } from './host-code';
 import type { OAuthDb } from '@/lib/oauth-server/contract';
 import type { ServerAuthorizedToolContext } from '../types';
 
-/**
- * Remote identities for the hosted MCP tools: the stable `remoteId` and host
- * code each paired computer has, minted per install and never reused.
- */
-
 type RemoteDb = OAuthDb | RootPrismaClient;
 
 type RemoteIdentity = {
@@ -39,11 +34,6 @@ export function safeBoundedText(value: string, maxCodeUnits: number): string {
   return output.join('');
 }
 
-// Host-code writes skip a taken code instead of raising a unique violation,
-// which would abort a caller's PostgreSQL transaction. A skipped write leaves
-// the row uncoded, so the loop retries with a fresh code. shortcut: two
-// in-flight writes of the same 50-bit code can still raise; add a savepoint
-// retry if that ever shows up.
 export async function ensureIdentityHostCode(
   db: RemoteDb,
   identity: RemoteIdentity,
@@ -53,7 +43,6 @@ export async function ensureIdentityHostCode(
 
   for (let attempt = 0; attempt < HOST_CODE_MINT_ATTEMPTS; attempt++) {
     const hostCode = generateHostCode();
-    // A losing concurrent reader must never overwrite the winner's code.
     await db.$executeRaw`
       UPDATE agent_remote_identities SET host_code = ${hostCode}
       WHERE id = ${identity.id} AND host_code IS NULL
@@ -73,7 +62,6 @@ export async function ensureIdentityHostCode(
   );
 }
 
-/** One read on the normal heartbeat path, minting only for a new device. */
 export async function ensureRemoteIdentityForDevice(
   userId: number,
   stableDeviceIdentity: string,
@@ -113,9 +101,6 @@ async function mintRemoteIdentities(
       })),
       skipDuplicates: true,
     });
-    // skipDuplicates covers *all* unique indexes. A skipped device uniqueness
-    // conflict has a readable row; a skipped host-code collision does not.
-    // Read back by device and retry only the missing devices with fresh codes.
     const identities = await db.agentRemoteIdentity.findMany({
       where: { userId, stableDeviceIdentity: { in: pending } },
       select: REMOTE_IDENTITY_SELECT,
@@ -146,7 +131,6 @@ export function selectedByPolicy(
   );
 }
 
-/** Project saved selections without requiring a current session or minting codes. */
 export async function hostCodesForRemoteIds(
   context: ServerAuthorizedToolContext,
   remoteIds: readonly string[],

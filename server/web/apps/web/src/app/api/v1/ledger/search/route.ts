@@ -13,15 +13,12 @@ import {
 import { searchLedgerMirror } from '@/lib/ledger/search-service';
 import { v1Route } from '@/lib/observability/api-route';
 
-/** POST keeps free-text queries out of URLs and access logs. */
 export const POST = v1Route(
   'ledger/search',
   async (request: Request): Promise<Response> => {
     const user = await authenticateLedgerRequest(request);
     if (user instanceof Response) return user;
     try {
-      // `X-Canopy-Ledger-Version`: a version-1 reader never sees a global
-      // scope, and the version binds the cursor.
       const readVersion = ledgerReadVersion(request);
       const operations = ledgerMirrorOperationsEnabled(request);
       if (operations) {

@@ -6,12 +6,6 @@ export interface BlogPaginationProps {
   pageCount: number;
 }
 
-/**
- * Page 1 is always `/blog`, never `/blog/page/1`.
- *
- * `/blog/page/1` permanently redirects to `/blog`, so linking to it here would
- * publish a redirect chain into the crawlable link graph for no reason.
- */
 function pageHref(page: number): string {
   return page <= 1 ? '/blog' : `/blog/page/${page}`;
 }

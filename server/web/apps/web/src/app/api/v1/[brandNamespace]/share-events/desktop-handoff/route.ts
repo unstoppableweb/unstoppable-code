@@ -12,14 +12,6 @@ interface RouteContext {
   params: Promise<{ brandNamespace: string }>;
 }
 
-/**
- * Desktop-handoff funnel beacon (CAN-2361): accepts CTA_CLICKED from the web
- * share pages (same-origin sendBeacon, session cookie when present) and
- * APP_OPENED / INSTALLED / TRY_NOW from the desktop app (`csk_` bearer when
- * signed in; anonymous accepted deliberately so signed-out opens still
- * count). Fire-and-forget semantics server-side too: a valid event always
- * returns 202, and the insert itself never rejects.
- */
 export const POST = v1Route(
   '[brandNamespace]/share-events/desktop-handoff',
   async (request: Request, { params }: RouteContext): Promise<Response> => {
@@ -44,9 +36,6 @@ export const POST = v1Route(
       );
     }
 
-    // Best-effort actor attribution: desktop bearer first, then the web
-    // session cookie (CTA beacons). Anonymous is a supported outcome, never
-    // an error.
     let actorUserId: number | null = null;
     try {
       const bearer = await getCurrentCanopyApiUser(request);

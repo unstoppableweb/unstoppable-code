@@ -4,11 +4,6 @@ export type LiveRootChatReader = {
   readonly cloudChat: Pick<Prisma.TransactionClient['cloudChat'], 'findFirst'>;
 };
 
-/**
- * A worktree's live root chat: the task's group member, and the chat its new
- * chats join as tabs. Closing the root promotes a sibling, so this is not
- * always the worktree's reserved `rootChatExternalId`. Null when none is live.
- */
 export async function liveWorktreeRootChatId(
   db: LiveRootChatReader,
   worktreeRowId: number,

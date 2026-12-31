@@ -107,8 +107,6 @@ export function createConversationV2AccountLifecycle(
     accountKey: string,
     authGeneration: string,
   ): Promise<void> => {
-    // The page's cache refuses it even with no chat mounted, uncached or not
-    // (CAN-6871).
     pageSharedConversationV2Persistence().markRevoked(
       accountKey,
       authGeneration,
@@ -122,8 +120,6 @@ export function createConversationV2AccountLifecycle(
     const persistence = createPersistence();
     const terminalPersistence = createTerminalPersistence();
     try {
-      // Logout can happen outside /chat after the runtime has unregistered.
-      // Start both purges even if one storage backend is unavailable.
       const results = await Promise.allSettled([
         persistence.revokeAccount(accountKey, authGeneration),
         terminalPersistence.revokeAccount(accountKey),

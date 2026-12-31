@@ -55,7 +55,6 @@ function readOptionalExternalAgentAccess(
   return isOrganizationExternalAgentAccessWire(value) ? value : null;
 }
 
-/** Reads the optional top-level `enforceMemberDataSharing` master switch. */
 function readOptionalEnforceMemberDataSharing(
   body: unknown,
 ): boolean | undefined | null {
@@ -76,10 +75,6 @@ function readOptionalBoolean(
   return typeof body[key] === 'boolean' ? body[key] : null;
 }
 
-/**
- * A Bot mode field (CAN-10152): a string or `null` (clear) passes through for
- * the service to check against the known ids; any other JSON type is invalid.
- */
 function readOptionalBotMode(
   body: unknown,
   key: 'botDefaultMode' | 'botMaxMode',
@@ -91,7 +86,6 @@ function readOptionalBotMode(
   return typeof value === 'string' || value === null ? value : false;
 }
 
-/** Member usage-data prohibitions, each an optional independent boolean. */
 const MEMBER_USAGE_DATA_FIELDS = [
   'prohibitMemberProductAnalytics',
   'prohibitMemberErrorReports',
@@ -100,19 +94,8 @@ const MEMBER_USAGE_DATA_FIELDS = [
   'prohibitMemberFeatureFlagIdentity',
 ] as const;
 
-/**
- * Upper bound on a stored model-id list. The reviewed snapshot is the whole
- * catalog the admin was shown, so the ceiling is the gateway catalog's own cap
- * plus room for the generated native-only pins; doubling it leaves headroom
- * without letting an arbitrary array through.
- *
- * Bounded on purpose: these columns ride every member's enforced-settings probe
- * (roughly every 20 minutes, per member), so an unbounded array written once by
- * one admin would be paid for continuously by the whole org.
- */
 const MAX_MODEL_POLICY_IDS = AI_GATEWAY_MODEL_CATALOG_MAX_MODELS * 2;
 
-/** Upper bound on a single model id; real gateway/native ids are far shorter. */
 const MAX_MODEL_ID_LENGTH = 256;
 
 function isBoundedModelId(id: unknown): id is string {
@@ -152,33 +135,16 @@ function readOptionalGatewayModels(
   return parseGatewayModels(body.modelGatewayModels);
 }
 
-/**
- * The prohibition-aware marker: does this body prove it came from a client that
- * knows `false` means "prohibited"?
- *
- * Single source of truth on purpose. Two places depend on this answer — how
- * `parseEnforcedSync` reads a `false`, and whether `updateOrganizationConfig`
- * may materialize unset scopes into prohibitions — and they must never drift
- * apart, because either one alone leaves the stale-bundle hole open.
- */
 function isProhibitionAware(body: unknown): boolean {
   return isRecord(body) && 'enforceMemberDataSharing' in body;
 }
 
-/**
- * Reads one three-state scope field: `true` / `false` / `null` (unset).
- *
- * `prohibitionAware` gates how `false` is read — see {@link parseEnforcedSync}.
- */
 function readScope(
   raw: Record<string, unknown>,
   key: keyof EnforcedSyncScopes,
   prohibitionAware: boolean,
 ): boolean | null | undefined {
   if (!(key in raw)) {
-    // An OMITTED key means UNSET (member's choice), never `false` — `false` is
-    // now a prohibition, so coercing a missing key would silently block a scope
-    // the admin never touched.
     return null;
   }
   const value = raw[key];
@@ -186,34 +152,11 @@ function readScope(
     return value;
   }
   if (typeof value === 'boolean') {
-    // A pre-prohibition bundle's `false` meant "not required". Nothing on the
-    // wire distinguishes it from a deliberate block, so without the marker the
-    // `false` is downgraded to `null` (member's choice) — the one reading both
-    // wire versions agree on.
     return value === false && !prohibitionAware ? null : value;
   }
   return undefined;
 }
 
-/**
- * Reads the optional `enforcedSync` object from the request body.
- *
- * - Absent (`enforcedSync` key omitted) ⇒ `{ ok: true, value: undefined }`,
- *   meaning "leave enforcement untouched".
- * - Present ⇒ a FULL replacement of all four scopes. Each scope field must be
- *   `true` (required), `false` (prohibited), or `null` (unset) when provided,
- *   and any omitted scope is treated as `null`. This is not a partial/merge
- *   update — send every scope you want configured on each call.
- *
- * The meaning of `false` CHANGED with this feature: it used to mean "not
- * required", it now means "prohibited". During a rolling deploy a stale admin
- * tab still sends the old three-boolean shape, and because the migration turned
- * `enforceMemberDataSharing` on for every org that was already requiring a
- * scope, reading those `false`s literally would prohibit scopes org-wide off a
- * single unrelated save. `enforceMemberDataSharing` is the marker that proves
- * the body came from a prohibition-aware client: the current bundle always
- * sends it alongside the scopes, and no older bundle ever sent it at all.
- */
 function parseEnforcedSync(body: unknown): ParsedEnforcedSync {
   if (!isRecord(body) || !('enforcedSync' in body)) {
     return { ok: true, value: undefined };
@@ -383,7 +326,6 @@ export const PATCH = accountRoute(
       return jsonError(400, 'enforcedSync scopes must be booleans or null');
     }
 
-    // Member usage data: each prohibition is an independent optional boolean.
     const usageData: Partial<
       Record<(typeof MEMBER_USAGE_DATA_FIELDS)[number], boolean>
     > = {};
@@ -423,10 +365,6 @@ export const PATCH = accountRoute(
         botDefaultMode,
         botMaxMode,
         ...(externalAgentAccess !== undefined ? { externalAgentAccess } : {}),
-        // Same marker `parseEnforcedSync` uses to decide how to read `false`.
-        // The service needs it too: materializing unset scopes to `false` is
-        // itself a prohibition write, so it must not run for a body that could
-        // not have meant one.
         prohibitionAware: isProhibitionAware(parsed.body),
       });
       return Response.json(config);

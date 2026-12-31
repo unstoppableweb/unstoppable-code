@@ -21,14 +21,6 @@ const EMPTY_MESSAGE = 'No scripts synced.';
 const SYNCING_MESSAGE = 'Syncing scripts…';
 const NO_RUNS_MESSAGE = 'no runs yet';
 
-/**
- * Build the canonical `portal.script.run` payload for the descriptor
- * (frontend plan §1). The Server panel must send the raw `scriptName`
- * (e.g. `"launch"`) — never the display label `name` — and disambiguate
- * project / workspace-root / workspace-repo targets so the local Canopy
- * adapter can re-execute the script without round-tripping through a UI
- * label.
- */
 export function scriptRunPayload(
   descriptor: RemoteControlScriptDescriptorEntity,
   workspaceLocalId: string | undefined,
@@ -88,19 +80,12 @@ export function listScriptsForTarget(
   }));
 }
 
-/** True when the run is in-flight (running or queued). */
 export function isRunInFlight(
   run: RemoteControlScriptRunEntity | undefined,
 ): boolean {
   return run?.status === 'running' || run?.status === 'queued';
 }
 
-/**
- * The script keys a cancel can address: every in-flight, cancelable run in the
- * worktree, any script (with or without a descriptor). Every run counts, not
- * only the latest per script, so an older instance still running after a newer
- * one finished is stopped too; one cancel stops every instance of its key.
- */
 export function listInFlightScriptKeys(
   state: RemoteControlSessionShellState,
   workspaceLocalId: string,
@@ -108,15 +93,12 @@ export function listInFlightScriptKeys(
 ): string[] {
   const keys = new Set<string>();
   for (const run of state.scriptRuns) {
-    // Worktree ids are unique only within a workspace.
     if (
       run.workspaceLocalId !== workspaceLocalId ||
       run.worktreeLocalId !== worktreeLocalId
     ) {
       continue;
     }
-    // A run that cannot be stopped (cloud setup) offers no Stop, as in the
-    // Scripts panel.
     if (isRunInFlight(run) && run.cancelable !== false && run.scriptKey) {
       keys.add(run.scriptKey);
     }
@@ -148,10 +130,6 @@ export function RemoteControlScriptsPanel({
           (e) => (e.descriptor.scriptKey ?? e.descriptor.name) === selectedKey,
         )
       : entries[0];
-  // Phase 7: scripts now read the canonical `outputTail` (matching hooks /
-  // pipelines). The browser-side projector falls back to the deprecated
-  // `logTail` alias for older emitters, so the panel itself only ever
-  // touches the canonical field.
   const outputTail = selected?.latestRun?.outputTail ?? '';
 
   const refresh = async () => {
@@ -236,8 +214,6 @@ export function RemoteControlScriptsPanel({
                       latestRun ? (
                         <span className="flex items-center gap-2">
                           {runBadge && (
-                            // Keeps the run's raw status on the badge for
-                            // automation; `contents` adds no layout box.
                             <span
                               className="contents"
                               data-status={latestRun.status ?? 'unknown'}
@@ -339,7 +315,7 @@ export function RemoteControlScriptsPanel({
         )}
         {selected && (
           <div className="flex min-w-0 flex-1 flex-col gap-3">
-            <p className="text-xs font-semibold fg-secondary">
+            <p className="text-xs font-medium fg-secondary">
               Log tail — {selected.descriptor.name}
             </p>
             <Surface variant="subtle">

@@ -1,29 +1,19 @@
 import type { RemoteControlChatTabPluginSelections } from '@canopy/protocol/remote-control/shell';
 import type { SerializedFileReference } from '@canopy/ui-rich/types';
 
-/**
- * The New Task draft saved when the browser blocks an MCP sign-in popup
- * (REG-3030). Sign-in then continues in the same tab, which leaves `/chat`,
- * so the draft is kept in this tab's `sessionStorage` under a random id and
- * the sign-in returns to `/chat?draft=<id>`, which restores it once into the
- * New Task composer and scrubs the param.
- */
 export interface McpSignInDraft {
   readonly text: string;
   readonly fileReferences: readonly SerializedFileReference[];
-  /** Absent while the draft still follows the project's default plugins. */
   readonly pluginSelections?: RemoteControlChatTabPluginSelections;
   readonly modelId?: string;
   readonly modelSelectionMode?: 'auto' | 'manual';
   readonly workspaceLocalId?: string;
 }
 
-/** The `/chat` query param naming a saved draft. */
 export const MCP_SIGN_IN_DRAFT_PARAM = 'draft';
 
 const STORAGE_PREFIX = 'portal:mcp-sign-in-draft:';
 const STORED_VERSION = 1;
-/** A sign-in that takes longer than this has been abandoned. */
 const DRAFT_TTL_MS = 60 * 60 * 1000;
 const ID_PATTERN = /^[A-Za-z0-9-]{8,64}$/;
 
@@ -141,7 +131,6 @@ function parseStored(raw: string): McpSignInDraft | null {
   };
 }
 
-/** Saves `draft` for this tab; the id to return with, or null when storage is unavailable. */
 export function saveMcpSignInDraft(draft: McpSignInDraft): string | null {
   const id = newDraftId();
   try {
@@ -155,26 +144,16 @@ export function saveMcpSignInDraft(draft: McpSignInDraft): string | null {
   }
 }
 
-/** Forgets a saved draft whose sign-in never left the page. */
 export function discardMcpSignInDraft(id: string): void {
   try {
     window.sessionStorage.removeItem(`${STORAGE_PREFIX}${id}`);
-  } catch {
-    // Nothing to forget.
-  }
+  } catch {}
 }
 
-/** Where a sign-in that carries draft `id` returns to. */
 export function mcpSignInDraftReturnTo(id: string): string {
   return `/chat?${MCP_SIGN_IN_DRAFT_PARAM}=${encodeURIComponent(id)}`;
 }
 
-/**
- * Saves `draft` for a sign-in whose popup the browser blocked, and names
- * where sign-in returns and how to forget the draft if the tab never leaves.
- * Null when this tab must stay: staged attachments are files the tab can't
- * save, and a draft storage refuses would be lost the same way.
- */
 export function mcpSignInDraftReturn(
   draft: McpSignInDraft,
   { attachmentsStaged }: { readonly attachmentsStaged: boolean },
@@ -188,11 +167,6 @@ export function mcpSignInDraftReturn(
   };
 }
 
-/**
- * The draft the current URL names, taken (so it restores once), with the
- * param scrubbed from the address bar without navigating. Null when the URL
- * names none, or the draft is gone, expired or malformed.
- */
 export function takeMcpSignInDraftFromLocation(): McpSignInDraft | null {
   const url = new URL(window.location.href);
   const id = url.searchParams.get(MCP_SIGN_IN_DRAFT_PARAM);

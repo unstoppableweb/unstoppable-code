@@ -3,23 +3,6 @@ import {
   projectWorktreeSetup,
   projectRepositorySetup,
 } from './cloud-worktree-setup-status';
-// ---------------------------------------------------------------------------
-// Cloud worktree projection (REG-3022). Server-only.
-//
-// Projects a stored worktree row (`WorktreeRow`: the worktree with its
-// repositories and their project-repository identity) to the browser DTO.
-// Kept apart from the worktree service so the chat service's listings (A9)
-// can project rows without importing the provisioning saga.
-//
-// - Lifecycle is derived from `archivedAt` / `expiresAt` / `purgedAt`, as for
-//   chats and projects; `state` only tracks provisioning and the VM.
-// - `stateError` carries the fixed copy of its code, never a stored or
-//   provider message. Checkout failures carry a sanitized `checkoutError`;
-//   confirmed script exits have their own `setup` diagnostic on a READY row.
-// - Persisted JSON (archive progress, checkpoint receipts, archive outcomes)
-//   is read through its fail-closed parser: anything unreadable projects as
-//   absent.
-// ---------------------------------------------------------------------------
 
 import { z } from 'zod';
 import {
@@ -60,7 +43,6 @@ function epochMs(value: Date | null): number | null {
   return value === null ? null : value.getTime();
 }
 
-// `LastPullRequestV1` as stored, without its version; extra fields dropped.
 const lastPullRequestSchema = z.object({
   number: z.number().int().positive(),
   url: z.string(),
@@ -74,7 +56,6 @@ const lastPullRequestSchema = z.object({
   repoName: z.string().optional(),
 });
 
-/** The stored last pull request, or null when absent or unreadable. */
 function lastPullRequestDto(
   value: unknown,
 ): CloudWorktreeRepositoryDto['lastPullRequest'] {
@@ -97,8 +78,6 @@ function repositoryDto(
   return {
     externalId: repository.externalId,
     workspaceRepositoryId: identity.externalId,
-    // The current sandbox's own mount (Core's git `repoId`), not the
-    // template project id the checkout override named.
     repoId: repository.coreRepoId,
     fullName: `${identity.ownerLogin}/${identity.repoName}`,
     branchName: repository.branchName,
@@ -114,8 +93,6 @@ function repositoryDto(
             code: repository.checkoutErrorCode,
             message: repository.checkoutErrorMessage ?? '',
           },
-    // The latest archive decision (C2). A skip never replaces the receipt
-    // below, which stays the (older) recovery point.
     lastArchiveOutcome:
       outcome === null
         ? null
@@ -147,11 +124,6 @@ function repositoryDto(
   };
 }
 
-/**
- * Why a FAILED worktree's setup failed: the fixed copy of its code, never a
- * stored or provider message. Null in any other state. The retained listing
- * (C1) explains a cancelled setup with it too.
- */
 export function cloudWorktreeStateError(row: {
   readonly state: CloudWorktreeDto['state'];
   readonly stateErrorCode: string | null;
@@ -178,19 +150,6 @@ function archive(row: WorktreeRow): CloudWorktreeDto['archive'] {
   };
 }
 
-/**
- * The worktree's loss, rebuild and pending verification (C3). `needed` is the
- * sticky marker only a verification sets, on a confirmed loss: its
- * `verification` is `verified`. A worktree restored from its archive (still
- * ARCHIVED, no longer in the trash) runs again only once a verification read
- * its checkout, which waits for an explicit wake while its sandbox sleeps:
- * `needed` false and `verification` `deferred`. Anything else is `unknown`.
- * `scope` names the repositories a rebuild restores; the block is the running
- * recovery's, waiting for the user's retry or cancel. A `checkpointAvailable`
- * false means only an explicit pushed-branch or base recovery is possible;
- * the repositories' `checkpoint` and `lastArchiveOutcome` disclose how old
- * the saved checkpoint is.
- */
 function recovery(
   row: WorktreeRow,
   repositories: readonly CloudWorktreeRepositoryDto[],
@@ -219,10 +178,6 @@ function recovery(
   };
 }
 
-/**
- * The summary of one worktree of the project `workspaceExternalId`: the DTO
- * without its chat ids, which listings and a chat's own read do not carry.
- */
 export function toCloudWorktreeSummaryDto(
   row: WorktreeRow,
   workspaceExternalId: string,
@@ -259,7 +214,6 @@ export function toCloudWorktreeSummaryDto(
   };
 }
 
-/** Add repository: the unfinished combine, named only while there is one. */
 function activeCombine(
   row: WorktreeRow,
 ): Pick<CloudWorktreeSummaryDto, 'activeCombine'> {
@@ -274,10 +228,6 @@ function activeCombine(
       };
 }
 
-/**
- * The DTO of one worktree of the project `workspaceExternalId`. `chatIds` are
- * the worktree's live chats, which the caller reads.
- */
 export function toCloudWorktreeDto(
   row: WorktreeRow,
   workspaceExternalId: string,

@@ -9,16 +9,6 @@ import {
   type EncryptSecretResult,
 } from '@/lib/crypto/envelope-encryption';
 
-/*
- * Memory sync content at rest (CAN-5183, contract section 6.3). Note bodies,
- * note metadata and document versions use the shared per-row envelope core;
- * each envelope's AAD binds it to its scope and record, so a ciphertext copied
- * to another scope, note or document version fails to decrypt. Digests beside
- * ciphertext are keyed HMACs of the SHA-256 content hash, pinned to the
- * envelope's key version, so a database-only copy cannot dictionary-match a
- * short note.
- */
-
 const AAD_DOMAIN = 'memory-sync';
 const CONTENT_DIGEST_CONTEXT = 'memory-sync/content';
 const IMPORT_ORIGIN_DIGEST_CONTEXT = 'memory-sync/import-origin';
@@ -36,11 +26,6 @@ export function memoryNoteMetaAad(scopeId: string, noteId: string): string {
   return aad('note-meta', scopeId, noteId);
 }
 
-/**
- * Binds a document version to its scope, case-folded path and the revision
- * that added it. Version rows never change after insert, and that triple is
- * unique, so it is known before the row exists.
- */
 export function memoryDocumentAad(
   scopeId: string,
   pathIdentity: string,
@@ -57,7 +42,6 @@ export function utf8Bytes(text: string): number {
   return Buffer.byteLength(text, 'utf8');
 }
 
-/** Keyed digest of a SHA-256 content hash, under the given key version. */
 export function memoryContentDigest(
   contentHash: string,
   keyVersion: string,
@@ -79,7 +63,6 @@ export interface MemoryRequestDigest {
   readonly keyVersion: string;
 }
 
-/** Keyed digest of a commit's canonical request, for idempotent replays. */
 export function memoryCommitRequestDigest(
   canonicalRequest: string,
   env: EncryptionEnv = process.env,

@@ -5,19 +5,7 @@ import {
 } from '@canopy/protocol/try-it/continuation';
 import type { GuestDraftSnapshot } from '@/lib/guest-draft-store';
 
-/**
- * Signed-in Try it continuations on the web (CAN-4451): one record per source
- * cloud chat, keyed by its Core external id, written when a signed-in launch
- * needs account setup and retired only after an authoritative receipt.
- *
- * The record is recovery metadata, never an authorization grant. It runs only
- * for the account it is bound to, and every update matches the stable
- * continuation request id, so a replaced record is never overwritten by an
- * older runner. Web has no guest continuations since CAN-6924 (CAN-10280).
- */
-
 export interface WebTryItContinuationHost {
-  /** Pre-minted, so a replacement chat is created at most once. */
   recreateChatId: string;
   handoff?: 'preparing' | 'staged';
   modelId?: string;
@@ -90,7 +78,6 @@ function publish(chatExternalId: string): void {
   );
 }
 
-/** The live record for this source chat, or `null` (missing, malformed, expired). */
 export function readTryItContinuation(
   chatExternalId: string,
   nowMs = Date.now(),
@@ -105,7 +92,6 @@ export function readTryItContinuation(
   return record?.sourceChatId === chatExternalId ? record : null;
 }
 
-/** Writes the record under its source chat; `false` when storage refused it. */
 export function writeTryItContinuation(record: WebTryItContinuation): boolean {
   const target = local();
   if (!target || !isWebContinuation(record, Date.now())) return false;
@@ -121,11 +107,6 @@ export function writeTryItContinuation(record: WebTryItContinuation): boolean {
   return true;
 }
 
-/**
- * Applies `change` to the record only while it still carries `requestId`.
- * Returns the stored result, or `null` when the record was replaced, the
- * result is invalid, or storage refused the write.
- */
 export function updateTryItContinuation(
   chatExternalId: string,
   requestId: string,
@@ -144,7 +125,6 @@ export function updateTryItContinuation(
   return next;
 }
 
-/** Marks a run that threw before settling as send-failed; a completed handoff stays. */
 export function markTryItSendFailed(chatExternalId: string): void {
   const record = readTryItContinuation(chatExternalId);
   if (record)
@@ -155,7 +135,6 @@ export function markTryItSendFailed(chatExternalId: string): void {
     );
 }
 
-/** Retires the record for `requestId`; a replaced record is left alone. */
 export function clearTryItContinuation(
   chatExternalId: string,
   requestId: string,
@@ -170,11 +149,6 @@ export function clearTryItContinuation(
   publish(chatExternalId);
 }
 
-/**
- * Every live record a runner may still act on: pending, sending (possibly
- * accepted before a reload) and failed. `setup-required` stays readable for
- * the setup slice but is not listed here; `completed` is history.
- */
 export function listRecoverableTryItContinuations(
   nowMs = Date.now(),
 ): WebTryItContinuation[] {
@@ -201,10 +175,6 @@ export function listRecoverableTryItContinuations(
   return records;
 }
 
-/**
- * Every stored continuation entry as one comparable string, for
- * `useSyncExternalStore`: it changes exactly when a record does.
- */
 export function readTryItContinuationSnapshot(): string {
   const target = local();
   if (!target) return '[]';
@@ -223,7 +193,6 @@ export function readTryItContinuationSnapshot(): string {
   );
 }
 
-/** The live records in a {@link readTryItContinuationSnapshot}, by source chat. */
 export function parseTryItContinuationSnapshot(
   snapshot: string,
   nowMs = Date.now(),
@@ -246,7 +215,6 @@ export function parseTryItContinuationSnapshot(
   return records;
 }
 
-/** The record without a failure cause, for a transition out of `failed`. */
 export function withoutTryItFailure(
   record: WebTryItContinuation,
 ): WebTryItContinuation {
@@ -255,11 +223,6 @@ export function withoutTryItFailure(
   return next;
 }
 
-/**
- * Whether `draft` is this record's replacement handoff for `accountKey`: a
- * New Task draft for the same request, pre-minted chat and source chat.
- * A matching request ID alone never proves ownership.
- */
 export function isTryItHandoffDraft(
   record: WebTryItContinuation,
   draft: GuestDraftSnapshot | null,
@@ -276,10 +239,6 @@ export function isTryItHandoffDraft(
   );
 }
 
-/**
- * A staged replacement whose first send New Task owns: the record is bound to
- * this account and its matching draft is still in the composer slot.
- */
 export function ownsStagedTryItDraft(
   record: WebTryItContinuation,
   draft: GuestDraftSnapshot | null,
@@ -294,7 +253,6 @@ export function ownsStagedTryItDraft(
   );
 }
 
-/** Call only for a canonical POST/transcript acceptance, never an optimistic row. */
 export function settleTryItContinuationReceipt(
   receipt: TryItContinuationReceipt,
 ): void {
@@ -350,11 +308,6 @@ export function failTryItContinuationReceipt(
   }
 }
 
-/**
- * Whether `record` is still the reconciliation owner a definitive refusal of
- * `receipt` may retire: an in-flight or failed send. Status alone is never the
- * evidence; the caller must hold a definitive non-acceptance for this request.
- */
 function retirableFor(
   record: WebTryItContinuation,
   receipt: TryItContinuationReceipt,
@@ -370,10 +323,6 @@ function retirableFor(
   );
 }
 
-/**
- * Hands a definitively refused send to the host's own recovery row. Call only
- * after that row holds the prompt; `true` when a matching record was removed.
- */
 export function retireTryItContinuationReceipt(
   receipt: TryItContinuationReceipt,
 ): boolean {
@@ -388,10 +337,6 @@ export function retireTryItContinuationReceipt(
   return retired;
 }
 
-/**
- * Calls `listener` with the changed source chat id after a write in this
- * document or another tab. `null` means another tab cleared storage.
- */
 export function subscribeTryItContinuations(
   listener: (chatExternalId: string | null) => void,
 ): () => void {

@@ -18,45 +18,25 @@ const ROW_BASE_CLASS =
   'focus-ring focus-ring-inset flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-xs transition-colors';
 
 export interface FileTreeRowProps {
-  /** Label shown for this row. */
   label: string;
-  /** Indent depth — each level adds 16px of left padding. */
   depth: number;
-  /** Folder rows render a chevron + folder glyph; file rows their file-type icon. */
   isDirectory: boolean;
-  /** Only meaningful when `isDirectory` is true. */
   expanded?: boolean;
-  /** Tree rows that represent the workspace/repo root get a small-caps label. */
   isRepoRoot?: boolean;
-  /** Visually dim the row (e.g. .gitignored entries). */
   isIgnored?: boolean;
-  /** Highlight the row as currently selected. */
   selected?: boolean;
-  /** Highlight this file as the one shown by the owning file panel. */
   current?: boolean;
-  /** Disable click handling. */
   disabled?: boolean;
-  /** Optional override for the leading icon. */
   icon?: ReactNode;
-  /** Optional host-provided action revealed on hover or keyboard focus. */
   trailingAction?: ReactNode;
-  /** Always visible inside the row, independent of hover actions. */
   badge?: ReactNode;
-  /** Display-only context alongside the original folder name. */
   secondaryLabel?: string;
-  /** Mask the label text in session replays, for user-authored titles. */
   replayMaskLabel?: boolean;
-  /** Full text shown on the truncated label (defaults to the label). */
   title?: string;
-  /** Click handler. */
   onClick?: (event: MouseEvent<HTMLButtonElement>) => void;
-  /** Right-click handler. */
   onContextMenu?: (event: MouseEvent<HTMLButtonElement>) => void;
-  /** Optional test id. */
   dataTestId?: string;
-  /** Optional additional data attributes. */
   dataPath?: string;
-  /** Stable interaction id and ARIA state for full explorer consumers. */
   dataNodeId?: string;
   ariaSelected?: boolean;
   tabIndex?: number;
@@ -68,28 +48,10 @@ export interface FileTreeRowProps {
   onDrop?: (event: DragEvent<HTMLButtonElement>) => void;
   onDragEnd?: (event: DragEvent<HTMLButtonElement>) => void;
   dropTarget?: boolean;
-  /**
-   * Render this row as a VS Code-style sticky header. The row pins to the top
-   * of the scroll container at `depth` rows down, stacking under its ancestor
-   * folders. Only meaningful for folder rows. The scroll container is
-   * responsible for defining the `--file-tree-row-height` custom property and
-   * toggling each pinned row's `data-stuck` attribute.
-   */
   sticky?: boolean;
-  /**
-   * Enforce a ≥44px touch target on the row (CAN-1206). Opt-in so the desktop
-   * file tree stays pixel-identical; the web portal passes it only for the
-   * mobile-drawer variant.
-   */
   touchTarget?: boolean;
 }
 
-/**
- * Single row in a hierarchical file tree. Pure display component used by both
- * the desktop renderer's `FilesTreeTab` and the web portal's file explorer.
- * Indentation is computed from `depth` so callers do not need to track CSS
- * variables.
- */
 export function FileTreeRow({
   label,
   depth,
@@ -125,21 +87,10 @@ export function FileTreeRow({
   touchTarget = false,
 }: FileTreeRowProps): JSX.Element {
   const paddingLeft = `${depth * 16 + 8}px`;
-  // The shared row tooltip keeps full paths readable on hover and focus.
   const tooltip = replayMaskLabel
     ? undefined
     : (title ?? (secondaryLabel ? `${label} — ${secondaryLabel}` : label));
 
-  // Sticky folder headers stack at the top of the scroll container: the root row
-  // (depth 0) pins flush at the top, and each nested header pins directly below
-  // it — offset by the root row's own measured height plus one measured
-  // `--file-tree-row-height` per intervening level. Measuring the root
-  // separately (`--file-tree-root-height`) matters because the repo-root row is
-  // a slightly different height than nested folders, so a uniform `depth * H`
-  // offset would leave a gap under it. The pinned block styling (opaque
-  // background, single bottom edge/radius, and the z-index that lifts pinned
-  // rows above merely-scrolling ones) is applied by the `[data-stuck]` /
-  // `[data-stuck-edge]` rules in the renderer's globals.css.
   const stickyFolder = sticky && isDirectory;
   const stickyStyle: CSSProperties = stickyFolder
     ? {
@@ -175,7 +126,6 @@ export function FileTreeRow({
       className={`shrink-0 fg-secondary ${isIgnored ? 'opacity-50' : ''}`}
     />
   );
-  // A file shows its type, in the file-type family's own colors.
   const fileIcon = (
     <FileTypeIcon
       filename={label}

@@ -8,7 +8,6 @@ void main().catch((error: unknown) => {
       severity: 'ERROR',
       message: 'pipeline relay failed to start',
       errorName: error instanceof Error ? error.name : 'UnknownError',
-      // EADDRINUSE and similar: the name alone cannot tell a bind failure apart.
       errorCode: safeErrorMeta(error).errorCode,
       errorMessage:
         error instanceof Error && error.name === 'PipelineRelayConfigError'

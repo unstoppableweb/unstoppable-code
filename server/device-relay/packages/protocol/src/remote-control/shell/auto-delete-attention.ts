@@ -19,7 +19,6 @@ const reason = z.object({
   }),
 });
 
-/** Display context only: never a journal, host path or permission to remove. */
 export const AutoDeleteAttentionSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('worktree'),
@@ -31,7 +30,6 @@ export const AutoDeleteAttentionSchema = z.discriminatedUnion('kind', [
     reason,
   }),
   z.object({
-    // An unreadable global journal has no attributable owning worktree.
     kind: z.literal('journal-review'),
     id: z.string().uuid(),
     workspaceId: identity,

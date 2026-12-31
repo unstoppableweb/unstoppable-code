@@ -1,4 +1,3 @@
-/** Session state and transcript placement for the kept-settings warning. */
 import type { ConversationProjectedMessage } from '@canopy/app-core/conversation';
 import type {
   ConversationPresentationRouting,
@@ -8,7 +7,6 @@ import type { ConversationV2State } from './types';
 import { BACKGROUND_WORK_SETTINGS_KEPT } from '@/lib/cloud/background-work-wire';
 import type { KeptSettingsWarning } from '@/lib/cloud/kept-settings-warnings-wire';
 
-/** The state with `warnings` added, once per execution. */
 export function withKeptSettingsWarnings(
   state: ConversationV2State,
   warnings: readonly KeptSettingsWarning[] | undefined,
@@ -25,10 +23,6 @@ export function withKeptSettingsWarnings(
     : { ...state, keptSettingsWarnings: [...current, ...added] };
 }
 
-/**
- * The transcript with each warning as a notice just before the first reply
- * row of its execution. A warning whose reply is not loaded shows nothing.
- */
 export function withKeptSettingsNotices(
   rows: ConversationTranscriptRow[],
   state: ConversationV2State,
@@ -64,7 +58,6 @@ export function withKeptSettingsNotices(
       content: warning.text,
       occurredAt: first.occurredAt,
       turnId: first.turnId,
-      // Just ahead of the reply, without renumbering the rows after it.
       ...(first.presentationOrder === undefined
         ? {}
         : { presentationOrder: first.presentationOrder - 0.5 }),

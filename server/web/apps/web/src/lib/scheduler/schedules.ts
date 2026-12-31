@@ -1,24 +1,5 @@
-/**
- * The web app's scheduled jobs (CAN-7962): one checked-in list that the Helm
- * CronJobs are checked against (`pnpm run check:web-schedules`) and that the
- * self-host scheduler (`node dist/scheduler.js`) runs from. See
- * docs/web-scheduled-jobs.md.
- *
- * Data only, with no runtime imports beyond the hosted list, so the check
- * script and esbuild can load it. Every entry declares its public
- * availability:
- *
- * - `default`: the scheduler runs it with no extra configuration.
- * - `optional`: the scheduler runs it only when its feature is configured.
- * - `hosted`: the scheduler never runs it. Hosted entries live in
- *   `schedules.hosted.ts`, so a public export can drop that one file.
- *
- * A new Helm CronJob needs an entry here; the check prints a `hosted` example
- * for one that has none.
- */
 import { HOSTED_SCHEDULES } from './schedules.hosted';
 
-/** A configuration an `optional` job needs before the scheduler runs it. */
 export type ScheduleFeature =
   | 'billing'
   | 'push'
@@ -36,36 +17,21 @@ export const SCHEDULE_FEATURES: readonly ScheduleFeature[] = [
   'transcript-storage',
 ];
 
-/**
- * What the CronJob runs: an internal route (the part after `/api/internal/`)
- * or a worker bundle (the file under `dist/`). `alternatePaths` are other
- * routes the same CronJob may call, chosen by a chart value.
- */
 export type ScheduleTarget =
   | { kind: 'route'; path: string; alternatePaths?: readonly string[] }
   | { kind: 'worker'; bundle: string };
 
-/** Bounds of a job that repeats a call until the work is drained. */
 export interface ScheduleDrain {
   maxIterations: number;
   deadlineSeconds?: number;
 }
 
 interface ScheduleBase {
-  /**
-   * The rendered CronJob name without `canopy-web-`. It also gives the Helm
-   * values key (camel case plus `Cron`) and the override setting
-   * (`CANOPY_SCHEDULE_<ID>`, upper case with underscores).
-   */
   id: string;
-  /** Five-field cron expression, evaluated in `timeZone`. */
   schedule: string;
-  /** IANA time zone. */
   timeZone: string;
   target: ScheduleTarget;
-  /** The CronJob's `activeDeadlineSeconds`. */
   timeoutSeconds: number;
-  /** Drain bounds; each job's loop lives in its runner (`jobs.ts`). */
   drain?: ScheduleDrain;
 }
 
@@ -76,7 +42,6 @@ export type ScheduleEntry = ScheduleBase &
     | { availability: 'hosted' }
   );
 
-/** The jobs a self-hosted instance may run. */
 export const PUBLIC_SCHEDULES = [
   {
     id: 'auth-email',
@@ -161,8 +126,6 @@ export const PUBLIC_SCHEDULES = [
   },
   {
     id: 'digest-fanout',
-    // Helm builds this from `extraEnv.DIGEST_SEND_HOUR_UTC`, which both
-    // overlays set to 13; the check compares the two.
     schedule: '0 13 * * *',
     timeZone: 'Etc/UTC',
     target: { kind: 'route', path: 'digests/run-fanout' },
@@ -218,21 +181,17 @@ export const PUBLIC_SCHEDULES = [
   },
 ] as const satisfies readonly ScheduleEntry[];
 
-/** The id of a job the self-host scheduler can run. */
 export type PublicScheduleId = (typeof PUBLIC_SCHEDULES)[number]['id'];
 
-/** Every scheduled job: the public ones, then the hosted ones. */
 export const SCHEDULES: readonly ScheduleEntry[] = [
   ...PUBLIC_SCHEDULES,
   ...HOSTED_SCHEDULES,
 ];
 
-/** `credit-expiry` → `CANOPY_SCHEDULE_CREDIT_EXPIRY`. */
 export function scheduleOverrideName(id: string): string {
   return `CANOPY_SCHEDULE_${id.toUpperCase().replace(/-/g, '_')}`;
 }
 
-/** `credit-expiry` → `creditExpiryCron`, the job's Helm values key. */
 export function scheduleValuesKey(id: string): string {
   return `${id.replace(/-([a-z0-9])/g, (_match: string, next: string) => next.toUpperCase())}Cron`;
 }

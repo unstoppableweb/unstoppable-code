@@ -11,10 +11,6 @@ function createPipelineRelayLogger(): Logger {
   });
 }
 
-/**
- * Composition root of the pipeline relay (CAN-6170): reads the environment,
- * starts the relay, and closes it gracefully on SIGTERM or SIGINT.
- */
 export async function main(
   environment: NodeJS.ProcessEnv = process.env,
   signals: DeviceRelayProcess = process,

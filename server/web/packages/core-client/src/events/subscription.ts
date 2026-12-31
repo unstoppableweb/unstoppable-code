@@ -56,7 +56,6 @@ const failure = (
 ): CanopyClientError =>
   new CanopyClientError({ kind, message, retry: { kind: 'never' } });
 
-/** One filtered subscription with independent durable resume state per authority. */
 export function createCanopyEventSubscription(
   options: CanopyEventSubscriptionOptions,
 ): CanopyEventSubscription {
@@ -76,7 +75,6 @@ export function createCanopyEventSubscription(
     maxPendingEvents: options.maxPendingEvents ?? 1024,
   };
   const maxSnapshots = options.maxSnapshotAttempts ?? 3;
-  // Validate before any connection, callback, or store mutation.
   new CanopyEventLedger(limits, null);
   if (!Number.isSafeInteger(maxSnapshots) || maxSnapshots < 1)
     throw failure('invalid_argument', 'Invalid snapshot attempt limit.');
@@ -198,7 +196,6 @@ export function createCanopyEventSubscription(
           accepted?.sequence !== requested?.sequence
         ) {
           handle.close();
-          // A null accepted start refuses the checkpoint; no buffered item is handled.
           if (accepted === null && requested) {
             await snapshot(authority, session, 'snapshot_required');
             continue;
@@ -233,7 +230,6 @@ export function createCanopyEventSubscription(
         if (cursor) {
           await save(authority, session, cursor);
           if (!current(authority, session)) return;
-          // End cursors are not checkpoints. Never ack an ended subscription.
           if (!session.end && session.handle)
             await session.client.instruction(
               'core.events.ack',
@@ -274,7 +270,6 @@ export function createCanopyEventSubscription(
       .catch((error: unknown) => fail(authority, session, error))
       .finally(() => {
         session.pumping = false;
-        // Frames can arrive after drain returns but before this continuation.
         if (
           current(authority, session) &&
           (session.ledger.pendingEvents > 0 || session.end)

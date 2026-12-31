@@ -1,20 +1,5 @@
 'use client';
 
-/**
- * Portal add-tab menu — the web catalog for the panel `+` button. Mirrors the
- * desktop `PanelAddTabMenu`'s zero-size anchor-marker pattern (the marker's
- * parent is the tab bar's `+` wrapper, giving the shared view its position
- * anchor and dismissal root) but offers only the web-addable catalog: the
- * `activity-section` and `file-explorer` singletons when they are not already
- * open in the layout family. Subagents is always offered and reveals the
- * worktree singleton wherever it lives. A capable paired desktop also offers
- * the all-provider Usage instance. Chat is bound to the portal's single
- * live chat selection, and file panes open from file/diff pickers, so file
- * panes are not addable here; the other desktop kinds are L3 exclusions (see
- * CAN-1703). Chat, the full activity rail, and the File Explorer remain
- * recovery entries, while each portal-backed activity section is independently
- * addable as an activity card.
- */
 import {
   AUTOMATIONS_PANEL_VARIANTS,
   AUTOMATIONS_PANEL_VARIANT_LABELS,
@@ -50,29 +35,9 @@ import { openRemoteControlSubagentsPanel } from './subagent-panel-open';
 
 export interface RemoteControlPanelAddTabMenuProps extends PanelAddTabMenuRenderProps {
   readonly workspaceLocalId?: string;
-  /**
-   * Classification of the workspace this grid belongs to. A repoless
-   * (`'cowork'`) workspace must not offer the code-only activity cards the
-   * rail already hides for it (CAN-2337).
-   */
   readonly workspaceType?: ActivityWorkspaceType;
-  /**
-   * The activity sections the target's client implements
-   * (`CanopyCapabilities.activitySectionIds`). A repository project is repo
-   * backed, so its type keeps every card; this narrows the menu to the cards
-   * its client has a reader for (REG-3022). Absent offers every card the
-   * workspace type shows.
-   */
   readonly activitySectionIds?: readonly string[];
-  /** The target has a task summary; absent leaves the Summary card out. */
   readonly taskSummary?: boolean;
-  /**
-   * Creates a NEW worktree chat. Every bound chat pane hides the in-panel tab
-   * bar, which carried the only `+` control, so without this the panel strip
-   * offered no way to start a chat at all — and the generic "Chat" entry only
-   * added an unbound `chatTabId: 'current'` pane that reconciliation discards
-   * as a stray (CAN-2519).
-   */
   readonly onCreateChat?: () => void;
   readonly onCreateTerminal?: () => void;
   readonly providerQuotasEnabled?: boolean;
@@ -100,8 +65,6 @@ export function RemoteControlPanelAddTabMenu({
     setAnchor(anchorRef.current?.parentElement ?? null);
   }, []);
 
-  // Open-time snapshot, matching the desktop catalog pattern: the menu is
-  // ephemeral, so panel presence is read once when it opens.
   const chatInstance = { chatTabId: 'current' } as const;
   const chatOpen =
     findPanelByInstanceKey(
@@ -126,9 +89,7 @@ export function RemoteControlPanelAddTabMenu({
     ) !== null;
 
   const recoveryEntries = [
-    // "New chat" issues the real create-tab command. The old entry added an
-    // unbound pane instead, which reconciliation immediately closed.
-    ...(onCreateChat
+    ...(onCreateChat && !excludeKinds?.includes('chat')
       ? [
           {
             testId: 'panel-add-menu-item-new-chat',
@@ -139,7 +100,7 @@ export function RemoteControlPanelAddTabMenu({
             },
           },
         ]
-      : chatOpen
+      : chatOpen || excludeKinds?.includes('chat')
         ? []
         : [
             {
@@ -165,14 +126,18 @@ export function RemoteControlPanelAddTabMenu({
           },
         ]
       : []),
-    {
-      testId: 'panel-add-menu-item-subagents',
-      label: 'Subagents',
-      icon: <AgentIcon />,
-      onActivate: (): void => {
-        openRemoteControlSubagentsPanel(worktreeKey, { groupId });
-      },
-    },
+    ...(excludeKinds?.includes('subagents')
+      ? []
+      : [
+          {
+            testId: 'panel-add-menu-item-subagents',
+            label: 'Subagents',
+            icon: <AgentIcon />,
+            onActivate: (): void => {
+              openRemoteControlSubagentsPanel(worktreeKey, { groupId });
+            },
+          },
+        ]),
     ...(excludeKinds?.includes('terminal')
       ? []
       : [
@@ -186,7 +151,7 @@ export function RemoteControlPanelAddTabMenu({
             },
           },
         ]),
-    ...(activityOpen
+    ...(activityOpen || excludeKinds?.includes('activity-section')
       ? []
       : [
           {
@@ -198,8 +163,6 @@ export function RemoteControlPanelAddTabMenu({
             },
           },
         ]),
-    // Worktree singleton, exactly like the activity rail: it carries no
-    // `instance` binding, so a second entry would only re-open the same pane.
     ...(fileExplorerOpen
       ? []
       : [

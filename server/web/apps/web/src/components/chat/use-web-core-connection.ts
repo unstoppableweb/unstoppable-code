@@ -11,12 +11,6 @@ import {
   type WebCoreConnection,
 } from '@/lib/web-core-client/web-core-connection';
 
-/**
- * Closes the connection one microtask later, after the cleanups and
- * revocations that run in the same tick: the cloud terminals send their kills
- * on it (CAN-6094), and their hook's cleanup runs after this one's. A write
- * kept open lands first, for at most `capMs`; a sign-out never waits.
- */
 export function closeWebCoreConnectionLater(
   connection: Pick<WebCoreConnection, 'close' | 'released'>,
   reason?: 'sign_out',
@@ -31,7 +25,6 @@ export function closeWebCoreConnectionLater(
   });
 }
 
-/** Signs the connection out after the account's other bindings started revoking. */
 export function webCoreSignOutBinding(
   connection: Pick<WebCoreConnection, 'close'>,
 ): ConversationV2Revocable {
@@ -40,11 +33,6 @@ export function webCoreSignOutBinding(
   };
 }
 
-/**
- * One web core connection per signed-in account and auth generation
- * (CAN-6091), or null while the web core client is off. A new account,
- * a new auth generation, or a sign-out in any tab closes the previous one.
- */
 export function useWebCoreConnection({
   enabled,
   accountKey,
@@ -59,8 +47,6 @@ export function useWebCoreConnection({
     authGeneration: string | undefined;
     connection: WebCoreConnection;
   }>();
-  // Allocated in the committed effect: Strict Mode replays effects, and a
-  // closed connection never reopens.
   useEffect(() => {
     if (!enabled || !accountKey) return;
     const connection = createWebCoreConnection();
@@ -74,7 +60,6 @@ export function useWebCoreConnection({
     // eslint-disable-next-line react-hooks/set-state-in-effect -- publish the newly owned resource after setup
     setOwned({ accountKey, authGeneration, connection });
     return () => {
-      // Registered until it closes: a sign-out still cuts a save kept open past the page.
       void closeWebCoreConnectionLater(connection).finally(() =>
         unregister?.(),
       );

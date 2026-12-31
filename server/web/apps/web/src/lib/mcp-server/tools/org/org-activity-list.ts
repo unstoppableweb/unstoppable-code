@@ -43,7 +43,6 @@ function emptyPage(): { items: ActivityFeedItem[]; nextCursor: null } {
   return { items: [], nextCursor: null };
 }
 
-/** Lists organization activity using the same feed scope and filters as the browser route. */
 export const orgActivityList = defineTool({
   name: 'org_activity_list',
   server: 'account',

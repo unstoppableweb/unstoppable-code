@@ -3,13 +3,6 @@ import { isWorkspaceContextOrganizationRole } from '@canopy/protocol/workspace-c
 import { listOrganizationsForUser } from './team-service';
 import { prisma } from '@/lib/prisma';
 
-/**
- * The viewer's memberships in the shape the context picker renders
- * (CAN-2953): id, name, role. Server-side only; the layout resolves it once
- * per page for signed-in, non-guest users.
- * `githubInstallationId` comes from the organization's ACTIVE GitHub
- * connection (REG-3091), `null` without one.
- */
 export async function loadWorkspaceContextOrganizations(user: {
   id: number;
 }): Promise<WorkspaceContextOrganization[]> {

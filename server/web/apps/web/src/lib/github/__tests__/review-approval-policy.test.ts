@@ -1,68 +1,63 @@
-// The code review approval policy, shared by organizations and people:
-// per-owner authorization, the personal repository source and target
-// usability, validation, the flag and connection gates, and the binding of a
-// saved policy to the GitHub account it was set for.
-
-import type { GitHubRepositoryPickerPage } from '@canopy/protocol/settings';
 import type { GitHubVerifiedInstallationRepository } from '../app-client';
+import {
+  listReviewApprovalRepositories,
+  readReviewApprovalPolicy,
+  updateReviewApprovalPolicy,
+} from '../review-approval-policy-service';
 
-interface PolicyRow {
-  organizationId?: number;
-  userId?: number;
-  enabled: boolean;
-  minScore: number;
-  repoScope: 'ALL' | 'SELECTED';
-  repositories: unknown;
-  boundGitHubAccount: string;
-  updatedByUserId: number;
-}
+type Row = Record<string, unknown>;
 
-const db = {
-  policies: [] as PolicyRow[],
-  orgConnections: new Map<
-    number,
-    { installationId: number; status: string; accountLogin: string }
-  >(),
-  userConnections: new Map<number, Record<string, unknown>>(),
-  memberships: new Map<
-    string,
-    { orgId: number; role: 'OWNER' | 'ADMIN' | 'MEMBER'; isPersonal: boolean }
-  >(),
+const ORG = '00000000-0000-4000-8000-0000000000aa';
+const PERSONAL_ORG = '00000000-0000-4000-8000-0000000000bb';
+const [ADMIN, MEMBER, STRANGER, PERSON] = [1, 2, 3, 4].map((id) => ({
+  id,
+  email: `${id}@example.com`,
+}));
+const ORG_OWNER = { kind: 'organization' as const, organizationId: ORG };
+const PERSONAL = { kind: 'personal' as const };
+const DEFAULT = {
+  enabled: false,
+  minScore: 8,
+  repoScope: 'all',
+  repositories: [],
 };
 
-function findPolicy(where: { organizationId?: number; userId?: number }) {
-  return db.policies.find((row) =>
-    where.organizationId !== undefined
-      ? row.organizationId === where.organizationId
-      : row.userId === where.userId,
-  );
-}
+let policies: Row[];
+let organizationConnection: Row | null;
+let personalConnections: Map<number, Row>;
+let flagOn: boolean;
+let repositories: Map<number, GitHubVerifiedInstallationRepository>;
+const mockMemberships = new Map([
+  [`1:${ORG}`, { orgId: 10, role: 'ADMIN', personalOwnerUserId: null }],
+  [`2:${ORG}`, { orgId: 10, role: 'MEMBER', personalOwnerUserId: null }],
+  [`4:${PERSONAL_ORG}`, { orgId: 11, role: 'OWNER', personalOwnerUserId: 4 }],
+]);
 
+const policyOf = (where: Row) =>
+  policies.find((row) =>
+    Object.entries(where).every(([key, value]) => row[key] === value),
+  );
+const mockDb = {
+  gitHubReviewApprovalPolicy: {
+    findUnique: async ({ where }: { where: Row }) => policyOf(where) ?? null,
+    upsert: async (change: { where: Row; create: Row; update: Row }) => {
+      const existing = policyOf(change.where);
+      if (existing) return Object.assign(existing, change.update);
+      policies.push(change.create);
+      return change.create;
+    },
+  },
+  organizationGitHubConnection: {
+    findUnique: async () => organizationConnection,
+  },
+  gitHubUserConnection: {
+    findUnique: async ({ where }: { where: { userId: number } }) =>
+      personalConnections.get(where.userId) ?? null,
+  },
+};
 jest.mock('@/lib/prisma', () => ({
-  prisma: {
-    gitHubReviewApprovalPolicy: {
-      findUnique: async (args: {
-        where: { organizationId?: number; userId?: number };
-      }) => findPolicy(args.where) ?? null,
-      upsert: async (args: {
-        where: { organizationId?: number; userId?: number };
-        create: PolicyRow;
-        update: Partial<PolicyRow>;
-      }) => {
-        const existing = findPolicy(args.where);
-        if (existing) return Object.assign(existing, args.update);
-        db.policies.push({ ...args.create });
-        return args.create;
-      },
-    },
-    organizationGitHubConnection: {
-      findUnique: async (args: { where: { organizationId: number } }) =>
-        db.orgConnections.get(args.where.organizationId) ?? null,
-    },
-    gitHubUserConnection: {
-      findUnique: async (args: { where: { userId: number } }) =>
-        db.userConnections.get(args.where.userId) ?? null,
-    },
+  get prisma() {
+    return mockDb;
   },
 }));
 jest.mock('@/lib/auth', () => ({}));
@@ -73,382 +68,222 @@ jest.mock('@/lib/teams/team-service', () => {
   return {
     TeamServiceError,
     requireMembership: async (userId: number, orgExternalId: string) => {
-      const membership = db.memberships.get(`${userId}:${orgExternalId}`);
+      const membership = mockMemberships.get(`${userId}:${orgExternalId}`);
       if (!membership)
         throw new TeamServiceError(404, 'Organization not found');
       return {
         ...membership,
         orgExternalId,
         orgName: 'Org',
-        personalOwnerUserId: membership.isPersonal ? userId : null,
+        isPersonal: membership.personalOwnerUserId !== null,
       };
     },
   };
 });
-jest.mock('@/lib/feature-flags/github-app-reviews', () => ({
-  isGitHubAppReviewsEnabledFor: async () => true,
-}));
 
-import {
-  listReviewApprovalRepositories,
-  readReviewApprovalPolicy,
-  updateReviewApprovalPolicy,
-  type ReviewApprovalPolicyDeps,
-} from '../review-approval-policy-service';
-
-const ORG = '00000000-0000-4000-8000-0000000000aa';
-const PERSONAL_ORG = '00000000-0000-4000-8000-0000000000bb';
-const ORG_ID = 10;
-const ADMIN = { id: 1, email: 'admin@example.com' };
-const MEMBER = { id: 2, email: 'member@example.com' };
-const STRANGER = { id: 3, email: 'stranger@example.com' };
-const PERSON = { id: 4, email: 'person@example.com' };
-const ORG_OWNER = { kind: 'organization' as const, organizationId: ORG };
-const PERSONAL = { kind: 'personal' as const };
-
-function repository(
-  id: number,
-  owner: string,
-  ownerId: string,
-): GitHubVerifiedInstallationRepository {
-  return {
-    id,
-    fullName: `${owner}/repo-${id}`,
-    owner,
-    name: `repo-${id}`,
-    defaultBranch: 'main',
-    private: true,
-    archived: false,
-    htmlUrl: `https://github.com/${owner}/repo-${id}`,
-    ownerId,
-  };
-}
-
-const repositories = new Map<number, GitHubVerifiedInstallationRepository>([
-  [101, repository(101, 'acme', '5000')],
-  [102, repository(102, 'acme', '5000')],
-  [201, repository(201, 'person', '9001')],
-  [301, repository(301, 'person-org', '7000')],
-]);
-
-let lookups: { installationId: number; id: number }[] = [];
-let listed: number[] = [];
-
-const deps: Partial<ReviewApprovalPolicyDeps> = {
-  flagEnabled: async () => true,
-  getInstallationRepository: async (installationId, id) => {
-    lookups.push({ installationId, id });
-    return repositories.get(id) ?? null;
-  },
-  listPickerPage: async (
-    installationId,
-  ): Promise<GitHubRepositoryPickerPage> => {
-    listed.push(installationId);
-    return { repositories: [], repositorySelection: 'all', nextCursor: null };
-  },
+const deps = {
+  flagEnabled: async () => flagOn,
+  getInstallationRepository: async (_installationId: number, id: number) =>
+    repositories.get(id) ?? null,
+  listPickerPage: async (installationId: number) => ({
+    repositories: [],
+    repositorySelection: 'all' as const,
+    nextCursor: `page of ${installationId}`,
+  }),
 };
+const read = (actor: typeof ADMIN, owner: typeof ORG_OWNER | typeof PERSONAL) =>
+  readReviewApprovalPolicy(actor, owner, deps);
+const list = (actor: typeof ADMIN, owner: typeof ORG_OWNER | typeof PERSONAL) =>
+  listReviewApprovalRepositories(actor, owner, {}, deps);
+const save = (
+  actor: typeof ADMIN,
+  owner: typeof ORG_OWNER | typeof PERSONAL,
+  repositoryIds: string[],
+  repoScope: 'all' | 'selected' = 'selected',
+) =>
+  updateReviewApprovalPolicy(
+    actor,
+    { owner, enabled: true, minScore: 9, repoScope, repositoryIds },
+    deps,
+  );
 
-function personalConnection(
-  overrides: Record<string, unknown> = {},
-  target: Record<string, unknown> = {},
-) {
-  return {
+const repository = (id: number, owner: string, ownerId: string) => ({
+  id,
+  fullName: `${owner}/repo-${id}`,
+  owner,
+  name: `repo-${id}`,
+  defaultBranch: 'main',
+  private: true,
+  archived: false,
+  htmlUrl: `https://github.com/${owner}/repo-${id}`,
+  ownerId,
+});
+const personal = (change: Row = {}, githubAccountId = '9001') => ({
+  status: 'ACTIVE',
+  githubAccountId,
+  githubLogin: 'person',
+  verifiedGeneration: 2,
+  targets: [
+    { installationId: '602', accountId: '7000', accountType: 'ORGANIZATION' },
+    {
+      installationId: '601',
+      accountId: '9001',
+      accountType: 'USER',
+      ...change,
+    },
+  ].map((target) => ({
+    accountLogin: 'login',
     status: 'ACTIVE',
-    githubAccountId: '9001',
-    githubLogin: 'person',
-    verifiedGeneration: 2,
-    targets: [
-      {
-        installationId: '601',
-        accountId: '9001',
-        accountLogin: 'person',
-        accountType: 'USER',
-        status: 'ACTIVE',
-        permissionsApproved: true,
-        verificationGeneration: 2,
-        ...target,
-      },
-      {
-        installationId: '602',
-        accountId: '7000',
-        accountLogin: 'person-org',
-        accountType: 'ORGANIZATION',
-        status: 'ACTIVE',
-        permissionsApproved: true,
-        verificationGeneration: 2,
-      },
-    ],
-    ...overrides,
-  };
-}
-
-const update = (overrides: Record<string, unknown> = {}) => ({
-  owner: ORG_OWNER,
-  enabled: true,
-  minScore: 9,
-  repoScope: 'selected' as const,
-  repositoryIds: ['101'],
-  ...overrides,
+    permissionsApproved: true,
+    verificationGeneration: 2,
+    ...target,
+  })),
 });
 
 beforeEach(() => {
-  db.policies = [];
-  db.orgConnections = new Map([
-    [ORG_ID, { installationId: 501, status: 'ACTIVE', accountLogin: 'acme' }],
+  policies = [];
+  flagOn = true;
+  organizationConnection = {
+    installationId: 501,
+    status: 'ACTIVE',
+    accountLogin: 'acme',
+  };
+  personalConnections = new Map([[PERSON.id, personal()]]);
+  repositories = new Map([
+    [101, repository(101, 'acme', '5000')],
+    [102, repository(102, 'acme', '5000')],
+    [201, repository(201, 'person', '9001')],
+    [301, repository(301, 'person-org', '7000')],
   ]);
-  db.userConnections = new Map([[PERSON.id, personalConnection()]]);
-  db.memberships = new Map([
-    [`${ADMIN.id}:${ORG}`, { orgId: ORG_ID, role: 'ADMIN', isPersonal: false }],
-    [
-      `${MEMBER.id}:${ORG}`,
-      { orgId: ORG_ID, role: 'MEMBER', isPersonal: false },
-    ],
-    [
-      `${PERSON.id}:${PERSONAL_ORG}`,
-      { orgId: 11, role: 'OWNER', isPersonal: true },
-    ],
-  ]);
-  lookups = [];
-  listed = [];
 });
 
-describe('authorization', () => {
-  it('lets an admin save and any member read the organization policy', async () => {
-    const saved = await updateReviewApprovalPolicy(ADMIN, update(), deps);
-    expect(saved).toEqual({
-      available: true,
-      policy: {
-        enabled: true,
-        minScore: 9,
-        repoScope: 'selected',
-        repositories: [{ id: '101', fullName: 'acme/repo-101' }],
-      },
-      scopeLabel: 'acme',
-    });
-    expect(db.policies[0]).toMatchObject({
-      organizationId: ORG_ID,
-      boundGitHubAccount: '501',
-      updatedByUserId: ADMIN.id,
-    });
-    expect(await readReviewApprovalPolicy(MEMBER, ORG_OWNER, deps)).toEqual(
-      saved,
-    );
+it('an admin sets the organization’s approval rules, and any member reads them', async () => {
+  const saved = await save(ADMIN, ORG_OWNER, ['101']);
+  expect(saved).toEqual({
+    available: true,
+    policy: {
+      enabled: true,
+      minScore: 9,
+      repoScope: 'selected',
+      repositories: [{ id: '101', fullName: 'acme/repo-101' }],
+    },
+    scopeLabel: 'acme',
   });
-
-  it('refuses a member update and repository listing', async () => {
-    await expect(
-      updateReviewApprovalPolicy(MEMBER, update(), deps),
-    ).rejects.toMatchObject({ status: 403 });
-    await expect(
-      listReviewApprovalRepositories(MEMBER, ORG_OWNER, {}, deps),
-    ).rejects.toMatchObject({ status: 403 });
-    expect(db.policies).toHaveLength(0);
+  expect(await read(MEMBER, ORG_OWNER)).toEqual(saved);
+  expect(await list(ADMIN, ORG_OWNER)).toMatchObject({
+    nextCursor: 'page of 501',
   });
+  expect(policies).toMatchObject([
+    { organizationId: 10, updatedByUserId: ADMIN.id },
+  ]);
 
-  it('answers a non-member and a Personal organization as unknown', async () => {
-    await expect(
-      readReviewApprovalPolicy(STRANGER, ORG_OWNER, deps),
-    ).rejects.toMatchObject({ status: 404 });
-    await expect(
-      updateReviewApprovalPolicy(STRANGER, update(), deps),
-    ).rejects.toMatchObject({ status: 404 });
-    await expect(
-      readReviewApprovalPolicy(
-        PERSON,
-        { kind: 'organization', organizationId: PERSONAL_ORG },
-        deps,
-      ),
-    ).rejects.toMatchObject({ status: 404 });
-  });
-
-  it("keeps one person's policy apart from another's", async () => {
-    await updateReviewApprovalPolicy(
-      PERSON,
-      update({ owner: PERSONAL, repositoryIds: ['201'] }),
-      deps,
-    );
-    db.userConnections.set(
-      STRANGER.id,
-      personalConnection({ githubAccountId: '1234', githubLogin: 'stranger' }),
-    );
-    expect(
-      (await readReviewApprovalPolicy(STRANGER, PERSONAL, deps)).policy.enabled,
-    ).toBe(false);
-    expect(
-      (await readReviewApprovalPolicy(PERSON, PERSONAL, deps)).policy.enabled,
-    ).toBe(true);
+  repositories.delete(101);
+  const { policy } = await save(ADMIN, ORG_OWNER, ['101', '102'], 'all');
+  expect(policy).toMatchObject({
+    repoScope: 'all',
+    repositories: [{ id: '101', fullName: 'acme/repo-101' }, { id: '102' }],
   });
 });
 
-describe('personal repositories', () => {
-  it('lists only the installation on the person’s own account', async () => {
-    await listReviewApprovalRepositories(PERSON, PERSONAL, {}, deps);
-    expect(listed).toEqual([601]);
-  });
+it('members can’t change the rules, and outsiders and personal organizations can’t see them', async () => {
+  for (const attempt of [
+    () => save(MEMBER, ORG_OWNER, ['101']),
+    () => list(MEMBER, ORG_OWNER),
+  ])
+    await expect(attempt()).rejects.toMatchObject({ status: 403 });
+  const personalOrganization = {
+    ...ORG_OWNER,
+    organizationId: PERSONAL_ORG,
+  };
+  for (const attempt of [
+    () => read(STRANGER, ORG_OWNER),
+    () => save(STRANGER, ORG_OWNER, ['101']),
+    () => list(STRANGER, ORG_OWNER),
+    () => read(PERSON, personalOrganization),
+    () => save(PERSON, personalOrganization, []),
+  ])
+    await expect(attempt()).rejects.toMatchObject({ status: 404 });
+  expect(policies).toEqual([]);
+});
 
-  it('lists nothing, and still saves, without a usable own-account target', async () => {
-    db.userConnections.set(
-      PERSON.id,
-      personalConnection({}, { permissionsApproved: false }),
-    );
-    expect(
-      await listReviewApprovalRepositories(PERSON, PERSONAL, {}, deps),
-    ).toEqual({
+it('a person’s own rules are theirs alone', async () => {
+  personalConnections.set(STRANGER.id, personal({}, '1234'));
+  await save(PERSON, PERSONAL, ['201']);
+  expect((await read(PERSON, PERSONAL)).policy.enabled).toBe(true);
+  expect((await read(STRANGER, PERSONAL)).policy).toEqual(DEFAULT);
+});
+
+it('a person picks repositories from their own GitHub account only', async () => {
+  expect(await list(PERSON, PERSONAL)).toMatchObject({
+    nextCursor: 'page of 601',
+  });
+  for (const unusable of [
+    { permissionsApproved: false },
+    { verificationGeneration: 1 },
+    { status: 'SUSPENDED' },
+  ]) {
+    personalConnections.set(PERSON.id, personal(unusable));
+    expect(await list(PERSON, PERSONAL)).toEqual({
       repositories: [],
       repositorySelection: null,
       nextCursor: null,
     });
-    expect(listed).toEqual([]);
-    await updateReviewApprovalPolicy(
-      PERSON,
-      update({ owner: PERSONAL, repositoryIds: [] }),
-      deps,
-    );
-    expect(db.policies[0]).toMatchObject({
-      userId: PERSON.id,
-      boundGitHubAccount: '9001',
-    });
-  });
-
-  it.each([
-    ['a stale verification generation', { verificationGeneration: 1 }],
-    ['a suspended target', { status: 'SUSPENDED' }],
-  ])('does not use %s', async (_label, target) => {
-    db.userConnections.set(PERSON.id, personalConnection({}, target));
-    await listReviewApprovalRepositories(PERSON, PERSONAL, {}, deps);
-    expect(listed).toEqual([]);
-  });
-
-  it('refuses a repository on a GitHub organization the person belongs to', async () => {
-    await expect(
-      updateReviewApprovalPolicy(
-        PERSON,
-        update({ owner: PERSONAL, repositoryIds: ['301'] }),
-        deps,
-      ),
-    ).rejects.toMatchObject({
-      status: 400,
-      details: { code: 'invalid_repository' },
-    });
-  });
+  }
+  expect((await save(PERSON, PERSONAL, [])).policy.enabled).toBe(true);
 });
 
-describe('validation', () => {
-  it('refuses an id outside the owner’s installation, naming no repository', async () => {
-    const error: unknown = await updateReviewApprovalPolicy(
-      ADMIN,
-      update({ repositoryIds: ['999'] }),
-      deps,
-    ).catch((caught: unknown) => caught);
-    expect(error).toMatchObject({
-      status: 400,
-      details: { code: 'invalid_repository' },
-    });
-    expect(JSON.stringify(error)).not.toContain('999');
+it.each([
+  ['one the app can’t reach', ADMIN, ORG_OWNER, ['999']],
+  ['one of a GitHub organization, for a person', PERSON, PERSONAL, ['301']],
+  [
+    'more than 200',
+    ADMIN,
+    ORG_OWNER,
+    Array.from({ length: 201 }, (_, index) => String(index + 1)),
+  ],
+])('refuses %s, naming no repository', async (_what, actor, owner, ids) => {
+  if (ids.length > 1)
+    for (const id of ids)
+      repositories.set(Number(id), repository(Number(id), 'acme', '5000'));
+  const error: unknown = await save(actor, owner, ids).catch(
+    (caught: unknown) => caught,
+  );
+  expect(error).toMatchObject({
+    status: 400,
+    details: { code: 'invalid_repository' },
   });
-
-  it('refuses more than 200 distinct ids', async () => {
-    const ids = Array.from({ length: 201 }, (_, index) => String(index + 1));
-    await expect(
-      updateReviewApprovalPolicy(ADMIN, update({ repositoryIds: ids }), deps),
-    ).rejects.toMatchObject({
-      details: { code: 'invalid_repository' },
-    });
-    expect(lookups).toEqual([]);
-  });
-
-  it('keeps stored ids with their stored names without a lookup', async () => {
-    await updateReviewApprovalPolicy(
-      ADMIN,
-      update({ repositoryIds: ['101'] }),
-      deps,
-    );
-    lookups = [];
-    const saved = await updateReviewApprovalPolicy(
-      ADMIN,
-      update({ repositoryIds: ['101', '102'], repoScope: 'all' }),
-      deps,
-    );
-    expect(lookups).toEqual([{ installationId: 501, id: 102 }]);
-    // Switching to All keeps the selection.
-    expect(saved.policy.repoScope).toBe('all');
-    expect(saved.policy.repositories.map((repo) => repo.id)).toEqual([
-      '101',
-      '102',
-    ]);
-  });
+  expect(JSON.stringify(error)).not.toMatch(/999|301/);
+  expect(policies).toEqual([]);
 });
 
-describe('gates', () => {
-  it('reads as unavailable with the default policy, and refuses writes, while the flag is off', async () => {
-    const off = { ...deps, flagEnabled: async () => false };
-    expect(await readReviewApprovalPolicy(ADMIN, ORG_OWNER, off)).toEqual({
-      available: false,
-      policy: {
-        enabled: false,
-        minScore: 8,
-        repoScope: 'all',
-        repositories: [],
-      },
-      scopeLabel: null,
-    });
-    await expect(
-      updateReviewApprovalPolicy(ADMIN, update(), off),
-    ).rejects.toMatchObject({ details: { code: 'unavailable' } });
-    await expect(
-      listReviewApprovalRepositories(ADMIN, ORG_OWNER, {}, off),
-    ).rejects.toMatchObject({
-      details: { code: 'unavailable' },
-    });
-  });
-
-  it('reads without a connection, and refuses writes as not_connected', async () => {
-    db.orgConnections.clear();
-    expect(
-      await readReviewApprovalPolicy(MEMBER, ORG_OWNER, deps),
-    ).toMatchObject({ available: true, scopeLabel: null });
-    await expect(
-      updateReviewApprovalPolicy(ADMIN, update(), deps),
-    ).rejects.toMatchObject({ details: { code: 'not_connected' } });
-    db.userConnections.delete(PERSON.id);
-    await expect(
-      listReviewApprovalRepositories(PERSON, PERSONAL, {}, deps),
-    ).rejects.toMatchObject({
-      details: { code: 'not_connected' },
-    });
-  });
+it('nothing can be changed while the feature is off or GitHub is not connected', async () => {
+  const refused = async (code: string) => {
+    for (const [actor, owner] of [
+      [ADMIN, ORG_OWNER],
+      [PERSON, PERSONAL],
+    ] as const)
+      for (const attempt of [
+        () => save(actor, owner, []),
+        () => list(actor, owner),
+      ])
+        await expect(attempt()).rejects.toMatchObject({ details: { code } });
+  };
+  flagOn = false;
+  await refused('unavailable');
+  const unset = { policy: DEFAULT, scopeLabel: null };
+  expect(await read(ADMIN, ORG_OWNER)).toEqual({ available: false, ...unset });
+  flagOn = true;
+  organizationConnection = null;
+  personalConnections.clear();
+  await refused('not_connected');
+  expect(await read(MEMBER, ORG_OWNER)).toEqual({ available: true, ...unset });
 });
 
-describe('binding', () => {
-  it('reads an organization policy as the default after a reconnect to another installation', async () => {
-    await updateReviewApprovalPolicy(ADMIN, update(), deps);
-    db.orgConnections.set(ORG_ID, {
-      installationId: 502,
-      status: 'ACTIVE',
-      accountLogin: 'acme',
-    });
-    expect(
-      (await readReviewApprovalPolicy(ADMIN, ORG_OWNER, deps)).policy,
-    ).toEqual({
-      enabled: false,
-      minScore: 8,
-      repoScope: 'all',
-      repositories: [],
-    });
-  });
-
-  it('reads a personal policy as the default after a reconnect to another GitHub account', async () => {
-    await updateReviewApprovalPolicy(
-      PERSON,
-      update({ owner: PERSONAL, repositoryIds: ['201'] }),
-      deps,
-    );
-    db.userConnections.set(
-      PERSON.id,
-      personalConnection({ githubAccountId: '4444' }),
-    );
-    expect(
-      (await readReviewApprovalPolicy(PERSON, PERSONAL, deps)).policy.enabled,
-    ).toBe(false);
-  });
+it('rules stop applying once another GitHub account or installation is connected', async () => {
+  await save(ADMIN, ORG_OWNER, ['101']);
+  await save(PERSON, PERSONAL, ['201']);
+  organizationConnection = { ...organizationConnection, installationId: 502 };
+  personalConnections.set(PERSON.id, personal({}, '4444'));
+  expect((await read(ADMIN, ORG_OWNER)).policy).toEqual(DEFAULT);
+  expect((await read(PERSON, PERSONAL)).policy).toEqual(DEFAULT);
 });

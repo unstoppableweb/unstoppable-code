@@ -3,23 +3,14 @@ import { NoticeButton, NoticeShapeProvider } from '../../primitives/Notice';
 import { Surface } from '../../primitives/Surface';
 
 export interface BotCheckInCardProps {
-  /** When the Bot may check in, as a sentence: `Weekdays, 9:00 AM to 6:00 PM.` */
   readonly hoursLabel: string;
   readonly busy: boolean;
-  /** One line after a failed save, or null. */
   readonly problem: string | null;
   readonly onNotNow: () => void;
   readonly onTurnOn: () => void;
   readonly testId?: string;
 }
 
-/**
- * The one-time offer under a tracking line: check in on open work? The host
- * draws it from the tool's result; the Bot can never turn check-ins on.
- * Drawn as the Bot proposal card is, the transcript's card for a Bot's offer
- * the person answers: the outline level at corner 16, its title over a quiet
- * line, and the answers as compact notice buttons at the end.
- */
 function BotCheckInCardComponent({
   hoursLabel,
   busy,
@@ -46,7 +37,6 @@ function BotCheckInCardComponent({
             When a piece of work is due for a check, this Bot picks it up and
             moves it along. {hoursLabel}
           </p>
-          {/* Always mounted, so a failed save is announced. */}
           <p role="status" className="text-xs empty:hidden fg-warning">
             {problem}
           </p>

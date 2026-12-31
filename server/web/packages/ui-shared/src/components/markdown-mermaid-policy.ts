@@ -1,8 +1,6 @@
-/** Conservative admission limits for DOM-based layout on the renderer thread. */
 export const MAX_MERMAID_SOURCE_LENGTH = 8_000;
 export const MAX_MERMAID_BLOCKS = 20;
 
-/** A render-only copy; authored Markdown remains authoritative. */
 export function prepareMermaidSource(source: string): string {
   if (
     !source.includes('<') ||
@@ -12,9 +10,6 @@ export function prepareMermaidSource(source: string): string {
   ) {
     return source;
   }
-  // Only ordinary, single-statement messages with simple actor identifiers.
-  // Leave other grammar and HTML (attributes, closing tags, etc.) to admission.
-  // Mermaid's entity codes stay inert through layout and decode in the SVG.
   return source.replace(
     /^([ \t]*[A-Za-z_][\w-]*[ \t]*-{1,2}>{1,2}[+-]?[ \t]*[A-Za-z_][\w-]*[ \t]*:)([^;\r\n\u0085\u2028\u2029]*)$/gm,
     (_message, prefix: string, label: string): string =>
@@ -29,11 +24,8 @@ function escapedCodePoint(hex: string): string {
     : String.fromCodePoint(value);
 }
 
-/** Normalize escape spellings before checking resource-bearing grammar. */
 export function canonicalizeMermaidEscapes(value: string): string {
   let canonical = value;
-  // A small fixed point also catches an escaped backslash followed by an
-  // encoded token without turning this into a general-purpose parser.
   for (let pass = 0; pass < 4; pass += 1) {
     const next = canonical
       .replace(/\\U([0-9a-f]{8})/gi, (_match, hex: string) =>
@@ -64,7 +56,6 @@ export function canonicalizeMermaidEscapes(value: string): string {
   return canonical;
 }
 
-/** Detect CSS constructs that may resolve a document-controlled resource. */
 export function hasMermaidExternalCssResource(value: string): boolean {
   const canonical = canonicalizeMermaidEscapes(value);
   if (
@@ -88,16 +79,10 @@ const EMPTY_ISSUE = 'Add diagram code to see it drawn.';
 const SIZE_ISSUE = 'This diagram is too large to draw here.';
 const UNSUPPORTED_ISSUE =
   "This diagram uses features that can't be drawn here.";
-/** Shown for an unknown diagram family and for a Mermaid render failure. */
 export const MERMAID_RENDER_FAILURE = "This diagram couldn't be drawn.";
 export const MERMAID_DROPPED_STYLING_NOTE =
   "Some highlighting couldn't be shown here.";
 
-/**
- * How a settled Mermaid block may be drawn. The authored source remains the
- * authority for display and copying; `prepared` is render input only and is
- * empty whenever `issue` is set.
- */
 export interface MermaidRenderPlan {
   readonly issue: string | null;
   readonly prepared: string;
@@ -111,7 +96,6 @@ const STYLING_WORD = /classDef|style|linkStyle/i;
 const STYLING_KEYWORD = /^\s*(?:classDef|style|linkStyle)\b/i;
 const STYLING_IN_LINE = /(?:^|;)\s*(?:classDef|style|linkStyle)\b/i;
 
-/** Config/CSS, HTML, resources, interactive links, and nested math. */
 function usesRefusedFeature(source: string): boolean {
   const canonical = canonicalizeMermaidEscapes(source);
   const prepared = prepareMermaidSource(source);
@@ -156,7 +140,6 @@ const NAMED_COLORS = new Set(
   ).split(' '),
 );
 
-/** A finite, nonnegative decimal within `max`, optionally followed by `unit`. */
 function isNumber(value: string, max: number, unit = ''): boolean {
   if (!value.toLowerCase().endsWith(unit)) return false;
   const digits = value.slice(0, value.length - unit.length);
@@ -172,10 +155,6 @@ const isChannel = (value: string): boolean =>
 const isAlpha = (value: string): boolean =>
   isNumber(value, 100, '%') || isNumber(value, 1);
 
-/**
- * `rgb()`/`rgba()` with legacy comma channels and optional comma alpha, or
- * space channels and optional slash alpha. Separators never mix.
- */
 function isRgb(value: string): boolean {
   const inner = /^rgba?\(([^()]*)\)$/i.exec(value)?.[1].trim();
   if (inner === undefined) return false;
@@ -185,7 +164,6 @@ function isRgb(value: string): boolean {
     return (
       !inner.includes('/') &&
       (parts.length === 3 || parts.length === 4) &&
-      // Legacy syntax keeps all three channels in one unit.
       new Set(channels.map((channel) => channel.endsWith('%'))).size === 1 &&
       channels.every(isChannel) &&
       (parts.length === 3 || isAlpha(parts[3]))
@@ -215,7 +193,6 @@ const isDashLength = (value: string): boolean => isNumber(value, 10_000);
 const isDashPattern = (value: string): boolean =>
   value.split(/[ \t]+/).every(isDashLength);
 
-/** The resource-free styling Mermaid diagrams may carry into rendering. */
 function isAllowedDeclaration(declaration: string): boolean {
   const match = DECLARATION.exec(declaration);
   if (!match) return false;
@@ -236,7 +213,6 @@ function isAllowedDeclaration(declaration: string): boolean {
   }
 }
 
-/** Split at top-level commas; `null` when parentheses do not balance. */
 function splitDeclarations(text: string): string[] | null {
   const declarations: string[] = [];
   let depth = 0;
@@ -257,11 +233,6 @@ function splitDeclarations(text: string): string[] | null {
   return declarations;
 }
 
-/**
- * Respell a valid numeric dash pattern split at commas (`stroke-dasharray:5,5`)
- * with spaces. Merging stops at the first fragment that is not a dash length,
- * which the filter then removes together with the pattern it follows.
- */
 function joinDashPatterns(declarations: readonly string[]): string[] {
   const joined: string[] = [];
   for (let index = 0; index < declarations.length; index += 1) {
@@ -273,7 +244,6 @@ function joinDashPatterns(declarations: readonly string[]): string[] {
       isDashPattern(match[2])
     ) {
       while (index + 1 < declarations.length) {
-        // A property, blank or non-length fragment ends the pattern.
         const next = declarations[index + 1].trim();
         if (!isDashLength(next)) break;
         declaration = `${declaration.replace(/[ \t]+$/, '')} ${next}`;
@@ -296,15 +266,9 @@ interface FilteredText {
   readonly dropped: boolean;
 }
 
-/**
- * One styling statement, which Mermaid reads to the end of its line. Returns
- * `null` when its boundary or spelling is ambiguous, so the diagram is refused.
- */
 function filterStylingStatement(statement: string): FilteredText | null {
   const terminator = /[ \t]*(?:;[ \t]*)?$/.exec(statement)?.[0] ?? '';
   const body = statement.slice(0, statement.length - terminator.length);
-  // Quotes, brackets, escapes, comments, and further statements change how
-  // each family's lexer bounds the declarations; never guess.
   if (/["'`[\]{}\;]|%%/.test(body)) return null;
   const match =
     /^([ \t]*)([A-Za-z]+)(?:([ \t]+)([^ \t]+)(?:([ \t]+)(.*))?)?$/.exec(body);
@@ -317,8 +281,6 @@ function filterStylingStatement(statement: string): FilteredText | null {
       ? splitDeclarations(styles)
       : null;
   const declarations = fragments && joinDashPatterns(fragments);
-  // A fragment without a property continues the previous value (for example
-  // `stroke-width:2,5`), so neither half is kept.
   const kept =
     declarations?.filter((declaration, index) => {
       const next = declarations[index + 1];
@@ -338,13 +300,9 @@ function filterStylingStatement(statement: string): FilteredText | null {
   };
 }
 
-/** Label syntax that hides semicolons from a family's statement lexer. */
 interface LabelSyntax {
-  /** Double-quoted labels (not sequence messages or Gantt tasks). */
   readonly quoted: boolean;
-  /** Flowchart `|edge label|` text; class arrows such as `<|--` also use pipes. */
   readonly piped: boolean;
-  /** Multiline state notes contain literal text through `end note`. */
   readonly stateDiagram: boolean;
 }
 
@@ -364,22 +322,16 @@ interface LabelState {
   edgeEnd: RegExp | null;
 }
 
-/**
- * Locate the line's styling statement, if any. A statement begins at the line
- * start or after a top-level semicolon; label and shape text are not statements.
- */
 function filterStylingLine(
   line: string,
   labels: LabelSyntax,
   state: LabelState,
 ): FilteredText | null {
-  // Only flowchart shape/edge delimiters carry label context across lines.
   if (!labels.piped) {
     state.piped = false;
     state.depth = 0;
     state.edgeEnd = null;
   }
-  // Mermaid strips full-line comments before every family's lexer runs.
   if (/^\s*%%/.test(line)) return { text: line, dropped: false };
   if (state.stateNote) {
     if (/^\s*end note\b/i.test(line)) {
@@ -389,8 +341,6 @@ function filterStylingLine(
     return { text: line, dropped: false };
   }
   if (state.accessibilityDescription) {
-    // Mermaid's accessibility block is literal text, including quotes and
-    // directive-looking lines. Only its closing brace ends that lexer mode.
     const end = line.indexOf('}');
     if (end >= 0 && line.slice(end + 1).trim()) return null;
     state.accessibilityDescription = end < 0;
@@ -406,7 +356,6 @@ function filterStylingLine(
       /direction\s+(?:TB|BT|RL|LR)|\[\[(?:fork|join|choice)\]\]/i.test(line)) ||
       (labels.piped && /direction\s+(?:TB|BT|RL|LR|TD)/.test(line)))
   ) {
-    // Family lexers consume these markers and trailing text before label grammar.
     return null;
   }
   let start = 0;
@@ -439,7 +388,6 @@ function filterStylingLine(
       if (/^\s*acc(?:Title|Descr)\s*:/i.test(candidate)) {
         return { text: line, dropped: false };
       }
-      // A block opening split across statements cannot be bounded here.
       if (/^\s*accDescr\b/i.test(candidate)) return null;
       const canonical = canonicalizeMermaidEscapes(candidate);
       if (canonical !== candidate && STYLING_KEYWORD.test(canonical))
@@ -460,8 +408,6 @@ function filterStylingLine(
       continue;
     }
     if (character === '"') {
-      // Metadata and unquoted descriptions consume literal text to EOL.
-      // A quote there must not turn subsequent statements into label text.
       const prefix = line.slice(0, index);
       if (
         !state.quoted &&
@@ -476,7 +422,6 @@ function filterStylingLine(
         !(labels.piped && (state.depth > 0 || state.piped || state.edgeEnd)) &&
         !(labels.stateDiagram && /^[ \t]*state[ \t]+$/i.test(prefix))
       ) {
-        // Do not carry an unknown quote context across statement boundaries.
         return null;
       }
       state.quoted = !state.quoted;
@@ -489,7 +434,6 @@ function filterStylingLine(
       !state.piped &&
       !state.edgeEnd
     ) {
-      // A trailing comment: Mermaid's handling varies, so refuse styling in it.
       return STYLING_IN_LINE.test(line.slice(index + 2))
         ? null
         : { text: line, dropped: false };
@@ -540,24 +484,17 @@ function filterStylingLine(
       state.depth = Math.max(0, state.depth - 1);
     else if (character === ';') {
       if (state.depth === 0 && !state.piped) start = index + 1;
-      // Shape and edge-label text is not a statement, but never guess.
       else if (STYLING_KEYWORD.test(line.slice(index + 1))) return null;
     }
   }
   return { text: line, dropped: false };
 }
 
-/**
- * Drop unsupported resource-free styling and respell comma dash patterns;
- * `null` refuses the diagram.
- */
 function filterMermaidStyling(
   source: string,
   labels: LabelSyntax,
 ): FilteredText | null {
   const parts = source.split(/(\r\n|\r|\n)/);
-  // Mermaid quoted labels may span lines. Their text must not be interpreted
-  // as styling just because a line starts with a directive keyword.
   const state: LabelState = {
     quoted: false,
     accessibilityDescription: false,
@@ -594,12 +531,8 @@ export function planMermaidRender(source: string): MermaidRenderPlan {
   ) {
     return refuse(SIZE_ISSUE);
   }
-  // Never pass document-controlled options to Mermaid, and refuse before
-  // filtering so that removing styling cannot hide a forbidden construct.
   const canonical = canonicalizeMermaidEscapes(source);
   if (usesRefusedFeature(source)) return refuse(UNSUPPORTED_ISSUE);
-  // Some lexers miss these line separators, so a styling directive beside one
-  // cannot be bounded reliably. This also refuses some legitimate diagrams.
   if (
     [source, canonical].some(
       (value) => UNICODE_SEPARATOR.test(value) && STYLING_WORD.test(value),
@@ -621,7 +554,6 @@ export function planMermaidRender(source: string): MermaidRenderPlan {
   ) {
     return refuse(UNSUPPORTED_ISSUE);
   }
-  // Sequence and Gantt text is not quote-delimited; every semicolon splits.
   const styled = filterMermaidStyling(source, {
     quoted: family !== 'sequenceDiagram' && family !== 'gantt',
     piped: family === 'flowchart' || family === 'graph',
@@ -633,8 +565,4 @@ export function planMermaidRender(source: string): MermaidRenderPlan {
   const prepared = prepareMermaidSource(styled.text);
   if (prepared.length > MAX_MERMAID_SOURCE_LENGTH) return refuse(SIZE_ISSUE);
   return { issue: null, prepared, droppedStyling: styled.dropped };
-}
-
-export function mermaidSourceIssue(source: string): string | null {
-  return planMermaidRender(source).issue;
 }

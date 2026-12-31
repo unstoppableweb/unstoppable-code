@@ -34,7 +34,6 @@ function activityPrefixPattern(): string {
   return activityPrefixTypes.join('|');
 }
 
-/** Feed item ids stay in their native, scoped composite form. */
 export function isActivityItemId(value: string): boolean {
   if (value.length === 0 || value.length > MAX_ITEM_ID_LENGTH) return false;
   return ACTIVITY_ITEM_ID_PATTERN.test(value);
@@ -222,7 +221,6 @@ function boundedNullableText(
   return value === null ? null : boundedText(value, maxLength);
 }
 
-/** Explicitly projects the browser Feed DTO; unrecognized/server-only fields never leave. */
 export function projectActivityFeedItem(
   item: FeedItem,
   origin: string,

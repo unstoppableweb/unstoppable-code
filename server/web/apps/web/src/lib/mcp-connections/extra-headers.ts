@@ -21,18 +21,15 @@ export const MAX_EXTRA_HEADER_VALUE_LENGTH = MAX_MCP_EXTRA_HEADER_VALUE_LENGTH;
 export const STORED_ALLOWED_STRIPPED_HEADERS =
   MCP_EXTRA_HEADER_STORED_ALLOWED_STRIPPED;
 
-/** Validated copy of caller-supplied extra upstream headers, or null. */
 export function parseExtraHeaders(value: unknown): ExtraHeaders | null {
   return parseMcpExtraHeaders(value);
 }
 
-/** The first header name the rules refuse, when the problem has one. */
 export function refusedExtraHeaderName(value: unknown): string | undefined {
   const problem = mcpExtraHeadersProblem(value);
   return problem && 'header' in problem ? problem.header : undefined;
 }
 
-/** The start route's refusal body; names the refused header when known. */
 export function invalidHeadersBody(header: string | undefined): {
   error: 'invalid_request';
   code: 'invalid_headers';
@@ -61,11 +58,6 @@ export function encryptExtraHeaders(
   };
 }
 
-/**
- * Decrypts and re-validates a connection's stored extra headers. Any failure
- * throws a bare `invalid_extra_headers` error: parse errors can quote the
- * plaintext, so no cause is attached.
- */
 export function resolveExtraHeaders(
   connection: ExtraHeadersScope & StoredExtraHeaders,
 ): ExtraHeaders {

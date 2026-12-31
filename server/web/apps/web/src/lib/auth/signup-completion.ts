@@ -2,6 +2,7 @@ import type { Prisma } from '../../../generated/client';
 import { z } from 'zod';
 import { prisma } from '@/lib/prisma';
 import { claimPendingLiveShareInvitesBestEffort } from '@/lib/live-share/live-share-service';
+import { claimPendingSharedArtifactInvitesBestEffort } from '@/lib/shared-artifacts/people';
 import { resolveBrandForCurrentHeaders } from '@/lib/brand';
 import { signup } from '@/hosted/registry';
 import { ensurePersonalOrganization } from '@/lib/teams/personal-organization';
@@ -16,7 +17,6 @@ const contextSchema = z.object({
   pendingVisit: z.unknown().optional(),
 });
 
-/** Save only validated attribution facts; never persist the request or cookies. */
 export async function deferCredentialSignup(
   userId: number,
   headers?: Headers,
@@ -58,7 +58,6 @@ export async function deferCredentialSignup(
   }
 }
 
-/** Durable ownership proof is checked again after the OTP transaction commits. */
 export async function completeCredentialSignup(email: string): Promise<void> {
   let userId: number | undefined;
   try {
@@ -69,14 +68,9 @@ export async function completeCredentialSignup(email: string): Promise<void> {
     if (!user?.emailVerified || user.isAnonymous || user.isServiceAccount)
       return;
     userId = user.id;
-    // A verified address claims its live share invites; the shared-with-me
-    // list claims lazily too, so a failure here loses nothing.
     await claimPendingLiveShareInvitesBestEffort(user.id);
-    // Idempotent: failure retains the pending row, and retries do not depend
-    // on request-local headers or cookies.
+    await claimPendingSharedArtifactInvitesBestEffort(user.id);
     await ensurePersonalOrganization(user);
-    // Loaded before the transaction opens, so a first-call module load never
-    // runs inside it (CAN-7961). A failed load retains the pending row.
     const recordCredentialSignup = await signup.loadCredentialSignupRecorder();
     const completed = await prisma.$transaction(
       async (tx) => {
@@ -107,8 +101,6 @@ export async function completeCredentialSignup(email: string): Promise<void> {
       },
       { timeout: 15_000 },
     );
-    // The completion claim commits BEFORE the existing best-effort feed call,
-    // so replayed callbacks never announce a second signup.
     if (completed)
       void signup.announceCredentialSignup({
         brandId: completed.brandId,

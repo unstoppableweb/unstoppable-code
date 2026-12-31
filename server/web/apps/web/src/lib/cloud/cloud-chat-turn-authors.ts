@@ -103,9 +103,6 @@ export async function getCloudChatTurnAuthors(
   if (validClientRequestIds === undefined) {
     return Object.fromEntries(authorsByCanonicalId);
   }
-  // Recipient intake rejects a canonical UUID already attributed to another
-  // actor. This casing-preserving projection remains necessary for owner IDs,
-  // which Core receives verbatim for retry deduplication.
   return Object.fromEntries(
     validClientRequestIds.flatMap((requestedId) => {
       const author = authorsByCanonicalId.get(canonicalizeUuid(requestedId));

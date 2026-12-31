@@ -33,10 +33,6 @@ function accountHosts(): ConnectionPolicy['hosts'] {
   };
 }
 
-/**
- * Project only the editable phase-07 fields onto the revision-matched policy.
- * Non-editor settings remain owned by the server, not by the browser payload.
- */
 export function replaceExternalAgentPolicy(input: {
   current: ConnectionPolicy;
   server: ExternalAgentServer;
@@ -98,7 +94,6 @@ export function replaceExternalAgentPolicy(input: {
           override.organizationId,
         );
       if (!reachable || organizationGroupAccess === undefined) return [];
-      // A retained override may never exceed its newly lowered group grant.
       return [
         {
           organizationId: override.organizationId,
@@ -150,11 +145,6 @@ export function replaceExternalAgentPolicy(input: {
   };
 }
 
-/**
- * Project the stored editable fields to the access wire shape. Destructive
- * group values are passed through only when this server's catalog contains
- * destructive tools in that group.
- */
 export function externalAgentAccessFromPolicy(
   policy: ConnectionPolicy,
   server: ExternalAgentServer,
@@ -197,7 +187,6 @@ export function externalAgentAccessFromPolicy(
   };
 }
 
-/** Groups whose tools act within the selected organizations. */
 const ORGANIZATION_SCOPED_GROUPS: readonly ToolGroup[] = [
   'digests',
   'usage',
@@ -260,7 +249,6 @@ function decimalGreaterThan(after: string, before: string): boolean {
   return afterFraction.padEnd(places, '0') > beforeFraction.padEnd(places, '0');
 }
 
-/** True when the candidate policy grants a broader capability than before. */
 export function isExternalAgentAccessWidened(
   before: ConnectionPolicy,
   after: ConnectionPolicy,
@@ -272,8 +260,6 @@ export function isExternalAgentAccessWidened(
     if (accessRank(afterAccess) > accessRank(beforeAccess)) return true;
   }
 
-  // Compare the tools each policy exposes, not the exception lists: a preset
-  // clears the disabled list even when the lower group hides those tools.
   const beforeTools = new Set(
     expandPolicyTools(before, scope.server, scope.catalog),
   );
@@ -285,8 +271,6 @@ export function isExternalAgentAccessWidened(
     return true;
   }
 
-  // A scope matters only while a group that uses it is granted; changing an
-  // unused scope (for example after turning those groups off) widens nothing.
   if (
     ORGANIZATION_SCOPED_GROUPS.some(
       (group) => after.groups[group] !== undefined,

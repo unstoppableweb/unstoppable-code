@@ -10,23 +10,12 @@ import type {
   DigestSubjectType,
 } from '../../../generated/client';
 
-// Re-exported so existing web imports keep their current source, while
-// `@canopy/protocol/digests` stays the single definition shared with desktop.
 export {
   DEFAULT_DIGEST_PREFERENCES,
   type DigestPreferences,
   type DigestPreferencesPatch,
 };
 
-/**
- * Split a patch into the `create` and `update` halves of an upsert.
- *
- * `create` needs concrete anchors (there is no stored row to preserve), so it
- * falls back to {@link DEFAULT_DIGEST_PREFERENCES}. `update` must contain ONLY
- * the fields the client actually sent: Prisma omits `undefined` keys from the
- * generated UPDATE, which is what lets an already-shipped desktop build PATCH
- * `{daily, weekly, monthly}` without resetting a user's chosen anchors.
- */
 function upsertHalves(patch: DigestPreferencesPatch): {
   create: DigestPreferences;
   update: Partial<DigestPreferences>;
@@ -162,9 +151,6 @@ export async function disableDigestCadence(input: {
     case 'ON_DEMAND':
       return;
   }
-  // An unsubscribe link can arrive before the subject ever saved a preference.
-  // The row it creates spells out the opt-in defaults rather than relying on
-  // the column defaults, so turning one cadence off never turns another on.
   if (input.subjectType === 'USER') {
     const user = await prisma.user.findUnique({
       where: { externalId: input.subjectExternalId },

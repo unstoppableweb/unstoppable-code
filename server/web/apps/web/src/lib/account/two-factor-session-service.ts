@@ -59,9 +59,6 @@ function getTwoFactorRateLimitKey(headers: Headers): string {
     return `two-factor:${twoFactorToken}`;
   }
 
-  // A cookie-less bearer client (e.g. mobile, now that bearer() is global) would
-  // otherwise collapse onto the shared IP bucket; key it by the bearer token so
-  // each client is limited independently rather than as one IP.
   const bearerToken = getBearerTokenFromHeaders(headers);
   if (bearerToken) {
     return `bearer:${bearerToken}`;
@@ -70,9 +67,6 @@ function getTwoFactorRateLimitKey(headers: Headers): string {
   return `ip:${resolveTrustedClientIp({ headers }) ?? 'unknown'}`;
 }
 
-// Keyed variant so callers with no cookies/bearer (the mobile 2FA challenge
-// flow) can scope the limit to their own key instead of collapsing onto the
-// shared IP bucket. Same 3-per-10s window as the header-based path.
 export function consumeTwoFactorRateLimitForKey(
   key: string,
 ): RateLimitedTwoFactorSession | null {
@@ -200,8 +194,6 @@ async function verifyTwoFactorCode(input: {
     code: input.code,
     trustDevice: input.trustDevice,
   };
-  // Verification sets session cookies, so it must run on the instance that
-  // serves this ingress to write the matching cookie scope.
   const requestAuth = authForRequest(input.headers);
   const totpResponse = await requestAuth.api.verifyTOTP({
     body,
@@ -266,9 +258,6 @@ export async function completeTwoFactorSession(input: {
 
   return {
     setCookies,
-    // Scoped like the session cookie written in this same response, so it is
-    // honored wherever that session is presented. Without a session cookie in
-    // the response, the ingress decides.
     completionCookies: buildTwoFactorProofCookies(input.headers, {
       sessionScope: sessionScopeFromSetCookies(setCookies),
       value: createTwoFactorCookieValue({

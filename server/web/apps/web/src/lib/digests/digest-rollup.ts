@@ -36,14 +36,6 @@ export interface DigestRollupInput {
 
 export interface BuildDigestRollupInput extends DigestRollupInput {
   cadence: DigestCadence;
-  /**
-   * When the rollup is being built, used only to detect an in-progress period.
-   *
-   * On-demand ranges may end today, so `periodEnd` can sit in the future and
-   * the row's data then covers `periodStart` through generation time rather
-   * than the full nominal period. Omitted for a closed period, where it would
-   * make no difference.
-   */
   generatedAt?: Date;
 }
 
@@ -112,7 +104,6 @@ export interface DigestRollup {
 
 export type DigestSufficiency = 'sufficient' | 'thin' | 'empty';
 
-/** Classify whether the deterministic facts can support a useful narrative. */
 export function assessDigestSufficiency(
   rollup: DigestRollup,
   options: { minTurns: number },
@@ -133,20 +124,6 @@ export function assessDigestSufficiency(
     : 'sufficient';
 }
 
-/**
- * Telemetry scope for a digest subject.
- *
- * The USER scope is membership-restricted, unlike the public profile's use of
- * `user-global`. Authorship is not access: `created_by_user_id` survives a
- * user leaving an organization, so an unrestricted scope would keep pulling
- * that organization's PR titles, plan summaries, and worktree summaries into
- * the ex-member's personal digest — a report they can then enable anonymous
- * sharing on themselves, with no organization admin in the loop.
- *
- * Restricting to current memberships means a personal digest still covers the
- * work the user actually does at work (which is the point of the feature), but
- * stops covering an organization the moment they lose access to it.
- */
 async function scopeFor(
   input: DigestRollupInput,
 ): Promise<TelemetryRollupScope> {
@@ -167,17 +144,6 @@ async function scopeFor(
   });
   const ownerOrganizationIds = memberships.map((row) => row.organizationId);
 
-  // Team ids are derived FROM the live org memberships, not queried in
-  // parallel on `userId` alone.
-  //
-  // An `OrganizationTeamUser` row is not by itself proof of current access.
-  // The team-service leave/remove paths delete team memberships in the same
-  // transaction as the org membership, but the seat-refund path
-  // (`refund-service.ts`) deletes only `organizationUser` — so a refunded seat
-  // leaves orphaned team rows behind. Trusting those would let TEAM-owned
-  // telemetry from an organization the user has left back into a personal
-  // digest they can anonymously share, which is the exact hole this scoping
-  // exists to close.
   const teams =
     ownerOrganizationIds.length === 0
       ? []
@@ -220,9 +186,6 @@ export async function buildDigestRollup(
   const scope = await scopeFor(input);
   const where = buildOwnerScopeFilter(scope);
   const window = { gte: input.periodStart, lt: input.periodEnd };
-  // Advisory chat surfaces are activity, not authored worktrees, so they are
-  // excluded from the digest's worktree data for the same reason the
-  // leaderboard excludes them.
   const advisoryWorkspaceIds = await getAdvisoryWorkspaceIds(scope);
   const worktreeWhere = {
     ...where,
@@ -237,29 +200,6 @@ export async function buildDigestRollup(
     ...where,
     AND: [{ OR: [{ openedAt: window }, { mergedAt: window }] }],
   };
-  // Compare like with like when the period is still in progress.
-  //
-  // The current-window reads above are all `lt: periodEnd`, so a future end
-  // simply means "everything so far" — but `previousDigestWindow` derives the
-  // comparison window from `periodEnd - periodStart`, i.e. the NOMINAL length.
-  // A today-only digest generated at 10:00Z compared against a full 24-hour
-  // previous day makes every `previousPeriod.*` delta below read as a ~60%
-  // collapse in activity that is purely an artifact of the clock.
-  //
-  // The fix is to take the SAME ELAPSED SLICE one nominal period earlier, not
-  // simply an equally-long window. Shortening the window in place would move
-  // it to `[yesterday 14:00Z, today 00:00Z)` — the previous EVENING measured
-  // against this morning. Work is strongly time-of-day dependent, so for a
-  // US-centric team that compares an overnight stretch against a full previous
-  // workday and reproduces the same phantom collapse from the other direction.
-  // Truncating the END of the nominal previous window yields
-  // `[yesterday 00:00Z, yesterday 10:00Z)`: the same hours, one period back.
-  //
-  // Deriving from the untouched nominal `periodEnd` also keeps MONTHLY intact.
-  // `previousDigestWindow`'s monthly branch does anchor-day arithmetic on that
-  // value (`anchorDayOf(periodEnd)`, then `canonicalEnd === periodEnd`), and a
-  // non-midnight stamp would make that equality unsatisfiable and silently
-  // degrade canonical-anchor recovery to the persisted start anchor.
   const nominalSpanMs = input.periodEnd.getTime() - input.periodStart.getTime();
   const elapsedMs =
     input.generatedAt !== undefined && input.generatedAt < input.periodEnd
@@ -328,9 +268,6 @@ export async function buildDigestRollup(
     gate.run(() =>
       getOpenedPullRequestCount(scope, input.periodStart, input.periodEnd),
     ),
-    // Windowed: this histogram is serialized into the narrative prompt right
-    // under "UTC period: <start> to <end>", so a lifetime count here becomes
-    // LLM prose misreporting the period.
     gate.run(() =>
       getPullRequestCountsByState(scope, {
         startInclusive: input.periodStart,
@@ -394,11 +331,6 @@ export async function buildDigestRollup(
     ),
     gate.run(() =>
       prisma.worktreePullRequest.findMany({
-        // The window goes under `AND`, not a sibling `OR`. The membership-scoped
-        // user filter now returns its own `OR`, and a sibling key would silently
-        // replace it — dropping the ownership restriction entirely and pulling in
-        // work from organizations the user has left. Two keys, one of them
-        // spread, is exactly how that goes unnoticed.
         where: pullRequestWhere,
         select: { title: true, state: true, mergedAt: true },
         orderBy: { updatedAt: 'desc' },
@@ -477,24 +409,11 @@ export async function buildDigestRollup(
       planCount,
       openedPullRequestCount,
       pullRequestsByState,
-      // Exact headline value. `mergedPullRequests` below is deliberately capped
-      // at 10,000 because its detailed rows feed leaderboard/narrative work.
       mergedPullRequestCount,
       mergedPullRequests,
       coworkDeliveryEntries,
-      // `getPipelineUsage` is a `GROUP BY` with no `LIMIT`, so it returns one
-      // row per pipeline the subject touched — and this array is serialized
-      // whole into the narrative prompt. Every other qualitative list here is
-      // capped at the same limit for the same reason: without it, prompt size
-      // and paid token cost scale with the size of the org rather than with
-      // the report. Ordering is already "busiest first", so the cap keeps the
-      // rows that carry the signal.
       pipelines: pipelines.slice(0, QUALITATIVE_LIMIT),
       tools,
-      // NOT sliced: `contributors.length` is the org's headcount in the
-      // narrative facts and the email, so truncating it would silently
-      // misreport team size. Per-person rows are scrubbed before they reach
-      // the prompt (`narrativeFacts`), which is what bounds them there.
       contributors,
       previousPeriod: {
         turnCount: previousTurnTotals.turnCount,
@@ -502,10 +421,6 @@ export async function buildDigestRollup(
         worktreeCount: previousWorktreeCount,
         planCount: previousPlanCount,
         mergedPullRequestCount: previousMergedPullRequestCount,
-        // Match the current Contributors card exactly: the shared Impact
-        // leaderboard is the union of usage and delivery signals, so a turn-
-        // only distinct-user count would under-report contributors who shipped
-        // work without a transcript turn in the period.
         contributorCount: previousLeaderboardInput
           ? computeUserLeaderboard(previousLeaderboardInput).length
           : 0,

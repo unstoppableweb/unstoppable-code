@@ -32,16 +32,11 @@ const ADD_SIGN_IN_PROMPT = {
   body: 'Adding a plugin needs an account and the desktop app.',
 } as const;
 
-/**
- * What Add does: the host's own action for an account, and for a guest, who
- * has none, the sign-in gate returning to this plugin.
- */
 function useAddAction(onAdd: (() => void) | undefined): () => void {
   const guestGate = useGuestGate();
   return (
     onAdd ??
     ((): void => {
-      // Sign-in returns to this plugin, not to the default chat page.
       guestGate.interceptSignIn({
         ...ADD_SIGN_IN_PROMPT,
         callbackUrl: currentGuestReturnPath(),
@@ -50,13 +45,6 @@ function useAddAction(onAdd: (() => void) | undefined): () => void {
   );
 }
 
-/**
- * The primary action's install props: the computer's live install when one
- * is offered, else the cloud catalog's state with the host's Add. Try it
- * starts a cloud chat, so once the computer has the plugin the action follows
- * the cloud catalog again, and its Install stays disabled rather than adding
- * the plugin to the computer a second time.
- */
 function liveInstallCtaProps(
   liveInstall: MarketplacePluginInstall | null | undefined,
   add: () => void,
@@ -80,27 +68,13 @@ function liveInstallCtaProps(
   };
 }
 
-/**
- * The summary of a curated plugin from the cloud's public catalog (CAN-2989),
- * in the same shared `PluginCatalogDetail` the paired-desktop detail opens
- * with. A curated manifest carries no rich detail model, so it keeps this
- * summary where a system catalog plugin renders the full detail.
- *
- * Installing happens on the desktop, so Add asks a guest to sign in; for an
- * account `onAdd` is whatever the host can offer.
- */
 export function RemoteControlCloudPluginSummary({
   entry,
   onAdd,
   liveInstall,
 }: {
   entry: RemoteControlCloudPluginEntry;
-  /** Omitted for a guest, who is asked to sign in instead. */
   onAdd?: () => void;
-  /**
-   * The selected computer's install (CAN-7442): Add installs there, and the
-   * computer's snapshot says whether the plugin is installed.
-   */
   liveInstall?: MarketplacePluginInstall | null;
 }): JSX.Element {
   const add = useAddAction(onAdd);
@@ -127,8 +101,6 @@ export function RemoteControlCloudPluginSummary({
                 description: entry.description,
                 tryNowPrompt: entry.tryNowPrompt,
               })}
-              // The cloud resolves a curated plugin by its key; a page
-              // without the key keeps only the catalog identity.
               runtimeSelections={
                 entry.catalogKey
                   ? {
@@ -155,14 +127,6 @@ export function RemoteControlCloudPluginSummary({
   );
 }
 
-/**
- * The rich detail of a system catalog plugin (CAN-3929): the shared
- * `PluginDetailHost` public plugin shares mount, with Add in its action bar.
- *
- * It is what a guest sees, and what an account sees while no desktop can
- * answer for the plugin. The host owns Back and the action bar, so the shell
- * adds neither; nothing here talks to a paired desktop.
- */
 export function RemoteControlCatalogPluginDetailSection({
   model,
   brandName,
@@ -174,13 +138,10 @@ export function RemoteControlCatalogPluginDetailSection({
 }: {
   model: CatalogPluginDetailModel;
   brandName: string;
-  /** Omitted for a guest, who is asked to sign in instead. */
   onAdd?: () => void;
   titleAs: 'h1' | 'h2';
-  /** Opens the account's cloud source; a guest's name stays plain text. */
   onOpenSource?: () => void;
   related?: ReactNode;
-  /** The selected computer's install (CAN-7442), as for a curated plugin. */
   liveInstall?: MarketplacePluginInstall | null;
 }): JSX.Element {
   const add = useAddAction(onAdd);
@@ -232,10 +193,6 @@ export function RemoteControlCatalogPluginDetailSection({
   );
 }
 
-/**
- * The cloud catalog's plugin as a whole Marketplace page: for a guest, and for
- * an account that cannot pair a desktop.
- */
 export function RemoteControlCloudPluginDetailPage({
   plugin,
   addHref,
@@ -244,12 +201,7 @@ export function RemoteControlCloudPluginDetailPage({
   children,
 }: {
   plugin: RemoteControlCloudPlugin;
-  /**
-   * Where Add leads for an account, which has no sign-in to be asked for.
-   * Omitted for a guest.
-   */
   addHref?: string;
-  /** A notice above the summary, such as an account's connect banner. */
   banner?: ReactNode;
   brandName: string;
   children?: ReactNode;

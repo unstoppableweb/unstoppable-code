@@ -19,17 +19,6 @@ import {
   type MemorySyncFailure,
 } from './results';
 
-/*
- * Scope identity and the per-scope write lock (CAN-5183, contract section
- * 6.1). Every write to a scope's rows runs in one transaction that first
- * locks the scope row FOR UPDATE, as the Ledger's scope lock does, so the
- * revision, change sequence and lease epoch advance gap-free in commit order
- * and a feed reader that sees sequence N also sees every sequence below it.
- * A transaction that needs several scopes locks them all first, in row ID
- * order, before any other write, so it cannot deadlock with a one-scope
- * writer.
- */
-
 const LOCKED_SCOPE_SELECT = {
   id: true,
   externalId: true,
@@ -46,7 +35,6 @@ const LOCKED_SCOPE_SELECT = {
   consolidationState: true,
 } satisfies Prisma.MemoryScopeSelect;
 
-/** A scope row held under FOR UPDATE for the rest of the transaction. */
 export type LockedMemoryScope = Prisma.MemoryScopeGetPayload<{
   select: typeof LOCKED_SCOPE_SELECT;
 }>;
@@ -76,7 +64,6 @@ const WIRE_SERVER_CONSOLIDATION: Readonly<
   Record<DbMemoryScopeServerConsolidation, 'inherit' | 'allowed' | 'disallowed'>
 > = { INHERIT: 'inherit', ALLOWED: 'allowed', DISALLOWED: 'disallowed' };
 
-/** Write transactions wait this long for the scope lock and their work. */
 export const MEMORY_SCOPE_TRANSACTION = {
   maxWait: 10_000,
   timeout: 30_000,
@@ -119,10 +106,6 @@ export function isMemoryUuid(value: string): boolean {
   return MemoryUuidSchema.safeParse(value).success;
 }
 
-/**
- * Locks the account's scope by its external ID. Null when the account has no
- * such scope: another account's scope reads as unknown.
- */
 export async function lockMemoryScope(
   tx: Prisma.TransactionClient,
   address: MemoryScopeAddress,
@@ -142,7 +125,6 @@ export async function lockMemoryScope(
   });
 }
 
-/** Locks a scope by its row ID, for maintenance that runs without a user. */
 export async function lockMemoryScopeById(
   tx: Prisma.TransactionClient,
   id: number,
@@ -163,7 +145,6 @@ export interface LockedAccountMemoryScope {
   readonly changeSeq: bigint;
 }
 
-/** Locks every scope of the account, in row ID order. */
 export async function lockAccountMemoryScopes(
   tx: Prisma.TransactionClient,
   userId: number,
@@ -178,10 +159,6 @@ export async function lockAccountMemoryScopes(
   `);
 }
 
-/**
- * Runs `work` in one transaction holding the scope lock. Compose the
- * `*Locked` primitives inside it to apply several changes atomically.
- */
 export async function withLockedMemoryScope<T>(
   address: MemoryScopeAddress,
   work: (
@@ -198,18 +175,12 @@ export async function withLockedMemoryScope<T>(
 
 export interface MemoryChangeEntry {
   readonly kind: DbMemoryChangeKind;
-  /** The server time of the change; retention ages the entry from it. */
   readonly at: Date;
   readonly memoryNoteId?: bigint;
   readonly memoryRevisionId?: number;
   readonly removedReason?: DbMemoryNoteRemovalReason;
 }
 
-/**
- * Takes the scope's next change sequence and records the entry at it. The
- * caller holds the scope lock, so sequences are gap-free and committed in
- * order.
- */
 export async function appendMemoryChange(
   tx: Prisma.TransactionClient,
   scope: Pick<LockedMemoryScope, 'id'>,
@@ -235,7 +206,6 @@ export async function appendMemoryChange(
   return { seq: next.changeSeq, feedGeneration: next.feedGeneration };
 }
 
-/** The oldest pending note's arrival, for the cloud backstop. */
 export async function oldestPendingAt(
   tx: Prisma.TransactionClient,
   scopeId: number,
@@ -252,7 +222,6 @@ export interface ResolveMemoryScopeInput {
   readonly userId: number;
   readonly scope: MemoryScopeRef;
   readonly create: boolean;
-  /** The project's row, resolved and authorized by the caller. */
   readonly trackedWorkspaceId?: number | null;
 }
 
@@ -277,12 +246,6 @@ function scopeKey(
     : { userId, kind: 'PROJECT', projectExternalId: scope.projectId };
 }
 
-/**
- * Finds the account's scope, or creates it when asked, holding the account
- * to `scopesPerAccount` scopes. Creates take one account lock, so the scope
- * count and the insert agree, and a create that lost a race to the same
- * scope reads the winner's row: resolving is idempotent.
- */
 export async function resolveOrCreateMemoryScope(
   input: ResolveMemoryScopeInput,
 ): Promise<ResolveMemoryScopeResult> {

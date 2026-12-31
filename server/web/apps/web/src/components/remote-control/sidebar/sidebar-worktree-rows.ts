@@ -1,8 +1,3 @@
-/**
- * The rail's mounted worktree rows, reported by the shared sidebar's row ref
- * callbacks, for reads that wait on a row being shown (CAN-6278). The rail
- * and the page that reads are separate trees, so they meet here.
- */
 type RowWatcher = (
   element: HTMLDivElement,
   worktreeLocalId: string,
@@ -29,7 +24,6 @@ export function recordSidebarWorktreeRow(
   for (const watch of watchers) watch(element, worktreeLocalId, true);
 }
 
-/** Calls `watch` for every mounted row now, then for each mount and unmount. */
 export function watchSidebarWorktreeRows(watch: RowWatcher): () => void {
   watchers.add(watch);
   for (const { element, worktree } of rows.values())
@@ -39,15 +33,8 @@ export function watchSidebarWorktreeRows(watch: RowWatcher): () => void {
   };
 }
 
-/** How long a row stays on screen before `show` hears of it (CAN-6278). */
 const SHOWN_ROW_DELAY_MS = 400;
 
-/**
- * Calls `show` with a row's worktree once the row has stayed on screen
- * (CAN-6278): the rail scrolling to the open chat's row passes every row above
- * it on the way. `hide` hears of a shown row leaving the screen or unmounting
- * (CAN-6092). Returns the function that stops watching.
- */
 export function watchShownSidebarWorktreeRows(
   show: (worktreeLocalId: string) => void,
   hide?: (worktreeLocalId: string) => void,

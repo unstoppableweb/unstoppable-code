@@ -11,7 +11,6 @@ let snapshot:
   | undefined;
 let inFlight: Promise<ReadonlySet<string>> | undefined;
 
-/** Drop the cached gateway ids so the next proxy request re-reads them. */
 export function invalidateStrictToolSchemaGatewayIds(): void {
   snapshot = undefined;
   inFlight = undefined;
@@ -41,9 +40,6 @@ function refreshStrictGatewayIds(): Promise<ReadonlySet<string>> {
         return gatewayIds;
       },
       (error: unknown) => {
-        // Fail open to the last known set (or none) and retry soon. A strict
-        // model then reaches the gateway unrewritten and is rejected there;
-        // every other model keeps working.
         logger.error('Failed to read strict tool schema gateway ids', {
           error,
         });
@@ -64,14 +60,6 @@ function refreshStrictGatewayIds(): Promise<ReadonlySet<string>> {
   return pending;
 }
 
-/**
- * Whether the requested gateway model id belongs to a registry row flagged
- * `strictToolSchemas`. Matches the exact `gatewayId`, active or not.
- *
- * Only a cold process waits for the database. Afterwards an expired set is
- * served while one background read refreshes it, so ordinary proxy traffic
- * never pays a round trip for this lookup.
- */
 export async function isStrictToolSchemaGatewayModel(
   model: string | undefined,
 ): Promise<boolean> {

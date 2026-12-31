@@ -12,19 +12,13 @@ import {
 } from './desktop-plugins';
 import { resolveV1MarketplaceUser } from './route-handlers';
 
-/** A 64 MiB plugin in base64 with its JSON framing; reading stops past it. */
 const MAX_UPLOAD_REQUEST_BYTES = 96 * 1024 * 1024;
 const MAX_HASHES = 4096;
-/** 4096 quoted sha256 hashes with their JSON framing. */
 const MAX_HASHES_REQUEST_BYTES = 512 * 1024;
 
 const isJsonObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
-/**
- * Reads a JSON object body of at most `maxBytes`, counted as it streams, so a
- * chunked or understated request is refused without being buffered whole.
- */
 async function readJsonObject(
   request: Request,
   maxBytes: number,
@@ -73,7 +67,6 @@ function errorResponse(error: unknown): Response {
       );
 }
 
-/** POST `{ hashes }`: which of these blobs the cloud does not hold. */
 export async function missingBlobsResponse(
   request: Request,
 ): Promise<Response> {
@@ -95,11 +88,9 @@ export async function missingBlobsResponse(
   });
 }
 
-/** POST `{ pluginKey, files }`: adds or replaces one uploaded plugin. */
 export async function publishResponse(request: Request): Promise<Response> {
   const user = await resolveV1MarketplaceUser(request);
   if (user instanceof Response) return user;
-  // Only a desktop key may upload, so nothing else gets a body read.
   if (user.apiKeySource !== 'OAUTH_DESKTOP')
     return jsonError(403, 'Only a signed-in desktop can upload its plugins.');
   const parsed = await readJsonObject(
@@ -119,7 +110,6 @@ export async function publishResponse(request: Request): Promise<Response> {
   }
 }
 
-/** DELETE: removes one uploaded plugin and the files only it used. */
 export async function removeResponse(
   request: Request,
   pluginKey: string,

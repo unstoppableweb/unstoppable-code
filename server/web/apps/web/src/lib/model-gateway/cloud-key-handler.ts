@@ -16,7 +16,6 @@ const saveSchema = z.object({
   expectedGatewayId: z.uuid().optional(),
 });
 
-/** GET/PUT/DELETE the caller's cloud key. The key is never returned or logged. */
 export async function handleCloudKey(
   request: Request,
   scope: 'personal' | { organizationId: string },

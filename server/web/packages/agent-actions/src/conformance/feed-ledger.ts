@@ -23,16 +23,6 @@ import {
 import { AgentFeedError, type AgentFeedPort } from '../port/feed-port';
 import type { AgentActionCall } from '../surface/family';
 
-/*
- * A small in-memory Ledger for the Feed tools' conformance contract
- * (CAN-6313). It is not a Ledger store: it keeps one scope's entries in
- * memory and decides each write with the protocol's Ledger policy (initial
- * status, the update decision, the close cascade) and revision builders,
- * the rules every real writer calls, so a host's Feed port can be checked
- * against the same answers. Hosts wrap it in their own port; it throws
- * `ConformanceLedgerRefusal` with the Ledger's typed refusal.
- */
-
 export class ConformanceLedgerRefusal extends Error {
   constructor(readonly details: LedgerErrorDetails) {
     super(details.reason);
@@ -41,9 +31,7 @@ export class ConformanceLedgerRefusal extends Error {
 }
 
 export interface ConformanceFeedLedger {
-  /** The scope's person, an owner every actor may assign. */
   readonly user: LedgerActorRef;
-  /** The actor of a chat, by its origin key, registered on first use. */
   actor(originKey: string): LedgerActorRef;
   add(
     actor: LedgerActorRef,
@@ -57,7 +45,6 @@ export interface ConformanceFeedLedger {
     actor: LedgerActorRef,
     params: LedgerSearchEntriesToolInput,
   ): LedgerEntriesSearchResult;
-  /** Every entry revision written so far. */
   writeCount(): number;
 }
 
@@ -77,7 +64,6 @@ const AUTHOR_DETAILS: LedgerAuthorDetails = {
   unavailableReason: null,
 };
 
-/** A UUID numbered within the conformance Ledger. */
 function numberedId(prefix: string, sequence: number): string {
   return `00000000-0000-4000-8000-${prefix}${sequence
     .toString(16)
@@ -91,7 +77,6 @@ function refuse(
   return new ConformanceLedgerRefusal({ reason, ...details });
 }
 
-/** JSON with object keys sorted at every level. */
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
   if (typeof value === 'object' && value !== null)
@@ -160,7 +145,6 @@ export function createConformanceFeedLedger(
     localSequence: String(sequence),
     syncState: 'mirrored',
   });
-  /** Runs a keyed write once per caller and key. */
   const keyedWrite = (
     caller: LedgerActorRef,
     operation: string,
@@ -173,8 +157,6 @@ export function createConformanceFeedLedger(
     if (recorded !== undefined) {
       if (recorded.fingerprint !== print)
         throw refuse('IDEMPOTENCY_KEY_REUSED');
-      // A replay answers what the first write recorded, as a real writer's
-      // idempotency records do.
       return recorded.receipt;
     }
     const result = write();
@@ -423,7 +405,6 @@ export function createConformanceFeedLedger(
   };
 }
 
-/** The calling chat's actor in `ledger`. */
 function callerActor<H>(
   ledger: ConformanceFeedLedger,
   call: AgentActionCall<H>,
@@ -440,10 +421,6 @@ function asFeedError(error: unknown, self: LedgerActorRef): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
 
-/**
- * A Feed port over the in-memory Ledger, as the calling chat: what the
- * reference host serves, and the shape a host's own port takes.
- */
 export function createConformanceFeedPort<H>(
   ledger: ConformanceFeedLedger,
 ): AgentFeedPort<H> {

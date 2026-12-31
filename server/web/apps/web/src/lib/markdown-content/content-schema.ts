@@ -1,4 +1,3 @@
-/** Shared generated-content contracts used by every markdown silo. */
 export interface MarkdownFaqEntry {
   readonly question: string;
   readonly answer: string;

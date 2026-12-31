@@ -19,7 +19,6 @@ const logger = loggerFor('capability-blob-sync');
 const CORE_MISSING_HASH_LIMIT = 4096;
 const CAPABILITY_BLOB_DB_READ_BATCH_SIZE = 256;
 export const CAPABILITY_BLOB_SYNC_CONCURRENCY = 4;
-/** User-facing capability attachment must not wait through every blob timeout. */
 export const CAPABILITY_BLOB_SYNC_DEADLINE_MS = 30_000;
 
 const DEADLINE_EXPIRED = Symbol('capability blob sync deadline expired');
@@ -37,7 +36,6 @@ function chunks<T>(values: readonly T[], size: number): T[][] {
   return result;
 }
 
-/** The digest Core checks a bundle's canonical form against. */
 export function digestCapabilityBundle(bundle: CapabilityBundleV1): string {
   return formatCapabilityBundleDigest(
     createHash('sha256')
@@ -70,7 +68,6 @@ function stripAffectedTrees(
   affectedHashes: ReadonlySet<string>,
   reason: string,
 ): SessionCapabilityBundle {
-  // Never change canonical delivery bytes under a memory replay identity.
   if (hasCapabilityBundleMemory(capabilityBundle.payload))
     throw new CapabilityBundleStorageError();
   const fileTrees = capabilityBundle.payload.fileTrees ?? [];
@@ -92,14 +89,9 @@ function stripAffectedTrees(
     ...(retained.length === 0
       ? { fileTrees: undefined }
       : { fileTrees: retained }),
-    // Memory and its file tree go together, or the bundle is invalid.
     ...(strippedRoots.includes(CAPABILITY_BUNDLE_MEMORY_TREE_ROOT)
       ? { memory: undefined }
       : {}),
-    // Warnings without records would read as a bundle from before records,
-    // which the pre-turn reconcile rebuilds every turn while this keeps
-    // failing (REG-3042). Recovery is the delivery retry's, so the stripped
-    // trees get no records of their own.
     provenance: { ...provenance, unavailable: provenance.unavailable ?? [] },
     warnings,
   };
@@ -120,12 +112,6 @@ function allTreeHashes(bundle: CapabilityBundleV1): string[] {
   ];
 }
 
-/**
- * Ensures Core owns every blob referenced by a bundle before attachment.
- * Missing/upload failures degrade only the trees that depend on failed hashes;
- * the returned payload is re-digested so Core's bundle-integrity check remains
- * valid. Inline skills/MCP/instructions are never affected.
- */
 export async function syncCapabilityBundleBlobs(
   accountId: string,
   capabilityBundle: SessionCapabilityBundle,
@@ -179,9 +165,6 @@ export async function syncCapabilityBundleBlobs(
 
   const failed = new Set<string>();
   const completed = new Set<string>();
-  // Pull one bounded body batch at a time. Workers request the next batch
-  // while their siblings finish uploads, avoiding both all-body buffering and
-  // the old four-upload barrier (one slow upload no longer idles three slots).
   const batches = chunks([...missing], CAPABILITY_BLOB_DB_READ_BATCH_SIZE);
   const pending: Array<{
     sha256: string;

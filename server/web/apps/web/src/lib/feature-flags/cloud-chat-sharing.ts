@@ -28,8 +28,6 @@ export async function isCloudChatSharingEnabledForUserId(
   });
   if (!user) throw new Error('authenticated user not found');
 
-  // Test/local-only open, mirroring the cloud-agents marker in ./cloud.ts: the
-  // paired markers stand in for a LaunchDarkly rule; production ignores them.
   if (
     process.env.NODE_ENV !== 'production' &&
     process.env.CANOPY_PORTAL_E2E === '1' &&

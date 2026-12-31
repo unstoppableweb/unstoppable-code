@@ -54,8 +54,6 @@ async function authenticate(request: NextRequest, transport: Transport) {
       );
     return { kind: 'bearer' as const, user: auth.user };
   }
-  // Cookie mutations keep the browser request bound to its public origin, or
-  // to a client origin a split deployment trusts (`backendApiUrl` callers).
   const origin = request.headers.get('origin');
   const trustedOrigin =
     origin !== null &&
@@ -167,7 +165,6 @@ export async function readMemberProjectSharingRoute(
   if (auth instanceof Response) return auth;
   if (auth.kind !== 'bearer')
     return refused(404, 'Project not found', 'not_found');
-  // Status reads must not spend the mutation tokens needed by the share POST.
   try {
     const access = await resolveTrackedWorkspaceAccess(
       auth.user,

@@ -29,11 +29,6 @@ export interface RecordOrgTranscriptAccessInput {
   format?: 'md' | 'jsonl' | null;
 }
 
-/**
- * Records one access event. Fail closed: callers write it before any
- * transcript content leaves the server, and a failed write fails the read.
- * Never stores transcript text.
- */
 export async function recordOrgTranscriptAccess(
   access: OrgTranscriptAccess,
   input: RecordOrgTranscriptAccessInput,
@@ -70,7 +65,6 @@ const idCursorSchema = z.strictObject({
   id: z.number().int().positive(),
 });
 
-/** Opaque newest-first cursor over a numeric id. */
 export function encodeIdCursor(id: number): string {
   return Buffer.from(JSON.stringify({ v: 1, id })).toString('base64url');
 }
@@ -81,9 +75,7 @@ export function decodeIdCursor(raw: string): number {
       JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')),
     );
     if (parsed.success) return parsed.data.id;
-  } catch {
-    // Fall through to the typed refusal.
-  }
+  } catch {}
   throw new OrgTranscriptError('invalid', 'Invalid cursor');
 }
 
@@ -101,7 +93,6 @@ interface UserRef {
   email: string;
 }
 
-/** Resolves user rows to members; a user without membership is a former member. */
 export async function resolveMembers(
   orgId: number,
   users: readonly (UserRef | null)[],
@@ -111,7 +102,6 @@ export async function resolveMembers(
   ];
   if (ids.length === 0) return new Map();
   // personal-org-memberships: authorization -- labels former members by
-  // their membership in this one organization, which the caller authorized.
   const memberships = await prisma.organizationUser.findMany({
     where: { organizationId: orgId, userId: { in: ids } },
     select: { userId: true },
@@ -129,7 +119,6 @@ export async function resolveMembers(
   return result;
 }
 
-/** A deleted user account reads as a former member with no name. */
 export const DELETED_MEMBER: OrgTranscriptMember = {
   id: null,
   name: null,
@@ -143,7 +132,6 @@ const USER_SELECT = {
   email: true,
 } as const;
 
-/** The access log, newest first, with names resolved at read time. */
 export async function listOrgTranscriptAccessEvents(
   access: OrgTranscriptAccess,
   input: { cursor?: string; limit?: number },

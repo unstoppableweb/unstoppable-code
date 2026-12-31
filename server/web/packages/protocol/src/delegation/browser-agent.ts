@@ -1,17 +1,3 @@
-/**
- * Portable contracts for the managed browser agent: Phase A1 and A2 of
- * `docs/planning/2026-09-24-managed-browser-delegation` (05 §1 and §5, 06 §3).
- *
- * Everything here is an inert, serializable wire shape or a pure validator.
- * Nothing registers a tool, enables a setting, launches a runtime, or grants
- * browser authority: hosts supply identity, leases, destination and network
- * policy, redaction, and token enforcement. Every object is closed (unknown
- * keys are rejected) and every string, array, and number is bounded.
- *
- * The specialist tool arguments have object roots without root refinements,
- * so `z.toJSONSchema` describes each one exactly apart from character-class
- * and URL checks; gateways still validate calls with these schemas.
- */
 import { z } from 'zod';
 
 import { MAX_MANAGED_DELEGATION_DEPTH } from './discovery';
@@ -25,37 +11,22 @@ import {
   type DelegationStoppedBy,
 } from './index';
 
-// ---------------------------------------------------------------------------
-// Versions and limits
-// ---------------------------------------------------------------------------
-
-/** Revision of every host-produced record in this module. */
 export const BROWSER_AGENT_CONTRACT_VERSION = 1;
 
-/**
- * The plan's proposed initial experiment settings (README §4, "Proposed
- * initial bounds"). They are values to measure, not shipped limits. Token
- * context threshold is checked at safe session boundaries by the host; smaller
- * projections remain bounded before injection. No schema counts tokens or
- * claims an exact ceiling on native internal requests.
- */
 export const BROWSER_AGENT_EXPERIMENT_LIMITS = Object.freeze({
   name: 'browser-agent-initial-experiment',
   version: 2,
   tokenBudgets: Object.freeze({
-    /** Session context checkpoint threshold; reserve model-specific output headroom. */
     contextCheckpoint: 125_000,
     handoff: 2_000,
     observation: 6_000,
     result: 2_000,
   }),
-  /** Counted once across every epoch of one run; rotation never renews them. */
   taskBudgets: Object.freeze({
     actions: 50,
     inferenceRequests: 100,
     activeWorkMs: 600_000,
   }),
-  /** Structural observation bounds, applied before the observation token budget. */
   observation: Object.freeze({
     controls: 100,
     textCharacters: 6_000,
@@ -64,17 +35,8 @@ export const BROWSER_AGENT_EXPERIMENT_LIMITS = Object.freeze({
 
 const EXPERIMENT = BROWSER_AGENT_EXPERIMENT_LIMITS;
 
-/**
- * Structural bounds enforced by the schemas below. Characters are UTF-16 code
- * units and counts are array lengths; they bound memory and serialized size,
- * not tokens. The aggregate caps are sized near four characters per budgeted
- * token and hold by construction: the per-field maxima of every
- * model-authored string, evidence IDs included, sum to no more than them.
- * Oversized input is rejected, never truncated.
- */
 export const BROWSER_AGENT_CONTRACT_LIMITS = Object.freeze({
   idCharacters: 128,
-  /** Fits the existing preload refs (`input-<32 hex>-<n>`). */
   refCharacters: 64,
   goalCharacters: 8_000,
   urlCharacters: 2_048,
@@ -106,9 +68,7 @@ export const BROWSER_AGENT_CONTRACT_LIMITS = Object.freeze({
   missingCriteria: 4,
   resultEvidence: 20,
   handoffReceipts: 20,
-  /** Every admitted action has one sequence number, so unknown outcomes always fit. */
   maxActionSequence: EXPERIMENT.taskBudgets.actions,
-  /** Each epoch spends at least one inference request. */
   maxEpoch: EXPERIMENT.taskBudgets.inferenceRequests,
   maxInferenceRequests: EXPERIMENT.taskBudgets.inferenceRequests,
   progressNotesCharacters: 8_000,
@@ -119,10 +79,6 @@ export const BROWSER_AGENT_CONTRACT_LIMITS = Object.freeze({
 });
 
 const LIMITS = BROWSER_AGENT_CONTRACT_LIMITS;
-
-// ---------------------------------------------------------------------------
-// Primitives
-// ---------------------------------------------------------------------------
 
 type Presence = 'required' | 'optional' | 'absent';
 type IssueContext = Pick<z.core.$RefinementCtx<unknown>, 'addIssue'>;
@@ -152,10 +108,6 @@ function hasDuplicates(values: readonly (string | number)[]): boolean {
   return new Set(values).size !== values.length;
 }
 
-/**
- * C0 and C1 controls are never allowed. Tab and line breaks (including the
- * Unicode line and paragraph separators) are allowed only in multi-line text.
- */
 function hasControlCharacters(value: string, allowLayout: boolean): boolean {
   for (let index = 0; index < value.length; index += 1) {
     const code = value.charCodeAt(index);
@@ -214,11 +166,6 @@ function parseUrl(value: string): URL | undefined {
 const HTTP_SCHEME_PATTERN = /^https?:\/\//i;
 const WHITESPACE_OR_BACKSLASH = /[\s\\]/;
 
-/**
- * URL syntax only: an absolute http(s) URL with a host and no credentials,
- * whitespace, or backslashes. The owning core still decides whether the
- * destination is admitted (public origins, private-network denial, grants).
- */
 function isHttpUrlSyntax(value: string): boolean {
   if (
     !HTTP_SCHEME_PATTERN.test(value) ||
@@ -238,7 +185,6 @@ function isHttpUrlSyntax(value: string): boolean {
   );
 }
 
-/** A host-projected page URL (already redacted); never carries credentials. */
 function isDisplayUrl(value: string): boolean {
   if (hasControlCharacters(value, false) || /\s/.test(value)) return false;
   const parsed = parseUrl(value);
@@ -254,7 +200,6 @@ export const BrowserAgentDigestSchema = z
   .length(71)
   .regex(/^sha256:[0-9a-f]{64}$/);
 
-/** Absolute HTTP(S) URL syntax; destination admission belongs to the core. */
 export const BrowserAgentHttpUrlSchema = z
   .string()
   .min(1)
@@ -284,11 +229,6 @@ const PixelSchema = integer(0, LIMITS.maxPixels);
 const ScrollOffsetSchema = integer(-LIMITS.maxPixels, LIMITS.maxPixels);
 const WaitMsSchema = integer(LIMITS.waitMinMs, LIMITS.waitMaxMs);
 
-// ---------------------------------------------------------------------------
-// Identities
-// ---------------------------------------------------------------------------
-
-/** One disposable provider session inside one delegation run generation. */
 export const BrowserAgentEpochIdentitySchema = z.strictObject({
   delegationId: BrowserAgentIdSchema,
   runGeneration: GenerationSchema,
@@ -298,44 +238,27 @@ export type BrowserAgentEpochIdentity = z.output<
   typeof BrowserAgentEpochIdentitySchema
 >;
 
-/** The browser tab and its runtime; profile replacement advances the generation. */
 export const BrowserAgentRuntimeIdentitySchema = z.strictObject({
   browserId: BrowserAgentIdSchema,
   runtimeGeneration: GenerationSchema,
 });
 
-/**
- * `documentId` changes on every new-document navigation; `navigationRevision`
- * also advances on committed same-document navigations.
- */
 export const BrowserAgentDocumentIdentitySchema = z.strictObject({
   documentId: BrowserAgentIdSchema,
   navigationRevision: RevisionSchema,
 });
 
-/** The tab's user-interaction revision; user input is never blocked. */
 export const BrowserAgentInteractionIdentitySchema = z.strictObject({
   revision: RevisionSchema,
-  /** The user interacted with the tab since the agent's previous observation. */
   userInteracted: z.boolean(),
 });
 
-// ---------------------------------------------------------------------------
-// Start Browser Agent request
-// ---------------------------------------------------------------------------
-
-/** The task in the user's or parent's words, with constraints and criteria. */
 export const BrowserAgentGoalSchema = boundedText(
   1,
   LIMITS.goalCharacters,
   'multi',
 );
 
-/**
- * A goal plus exactly one target: an existing tab (`browserId`) or a URL the
- * host opens in a new tab. Model, effort, profile, and limits come from
- * settings and host policy, never from the caller.
- */
 export const BrowserAgentStartRequestSchema = z.union([
   z.strictObject({
     goal: BrowserAgentGoalSchema,
@@ -393,14 +316,6 @@ export function parseBrowserAgentStartRequest(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Closed specialist tool set
-// ---------------------------------------------------------------------------
-
-/**
- * The complete browser-agent tool set. A name outside this list is refused at
- * dispatch; additions need review and a matching allowlist test change.
- */
 export const BROWSER_AGENT_TOOL_NAMES = Object.freeze([
   'observe',
   'read_text',
@@ -427,7 +342,6 @@ export const BROWSER_AGENT_TOOL_NAMES = Object.freeze([
 ] as const);
 export type BrowserAgentToolName = (typeof BROWSER_AGENT_TOOL_NAMES)[number];
 
-/** Reads and bounded waits: no page mutation, no intent or receipt. */
 export const BROWSER_AGENT_READ_TOOL_NAMES = Object.freeze([
   'observe',
   'read_text',
@@ -437,7 +351,6 @@ export const BROWSER_AGENT_READ_TOOL_NAMES = Object.freeze([
   'wait',
 ] as const satisfies readonly BrowserAgentToolName[]);
 
-/** Browser actions: each spends the action budget and records an intent and receipt. */
 export const BROWSER_AGENT_ACTION_TOOL_NAMES = Object.freeze([
   'click',
   'fill',
@@ -456,14 +369,12 @@ export const BROWSER_AGENT_ACTION_TOOL_NAMES = Object.freeze([
 export type BrowserAgentActionToolName =
   (typeof BROWSER_AGENT_ACTION_TOOL_NAMES)[number];
 
-/** Task-ledger controls: progress notes, completion, and blocked reports. */
 export const BROWSER_AGENT_CONTROL_TOOL_NAMES = Object.freeze([
   'record_progress',
   'finish',
   'report_blocked',
 ] as const satisfies readonly BrowserAgentToolName[]);
 
-/** The closed page key vocabulary: no clipboard, browser, or OS chords. */
 export const BROWSER_AGENT_KEYS = Object.freeze([
   'Enter',
   'Tab',
@@ -492,7 +403,6 @@ export const BROWSER_AGENT_BLOCKED_REASONS = Object.freeze([
   'other',
 ] as const);
 
-/** A control ref from one observation; refs never survive a newer observation. */
 export const BrowserAgentElementTargetSchema = z.strictObject({
   observationId: BrowserAgentIdSchema,
   ref: RefSchema,
@@ -508,11 +418,9 @@ const ScrollAmountSchema = z.enum(['half_page', 'page', 'to_edge']);
 
 const FindingSchema = z.strictObject({
   text: boundedText(1, LIMITS.findingCharacters, 'multi'),
-  /** An observation, receipt, or screenshot evidence ID owned by this task. */
   evidenceId: BrowserAgentIdSchema.optional(),
 });
 
-/** `record_progress` arguments: the complete latest notes, replacing earlier ones. */
 export const BrowserAgentProgressNotesSchema = z.strictObject({
   summary: boundedText(1, LIMITS.noteSummaryCharacters, 'multi'),
   findings: z.array(FindingSchema).max(LIMITS.noteFindings).optional(),
@@ -532,7 +440,6 @@ const BlockedSchema = z.strictObject({
   message: boundedText(1, LIMITS.blockedMessageCharacters, 'multi'),
 });
 
-/** Arguments for every specialist tool, keyed by the closed tool names. */
 export const BROWSER_AGENT_TOOL_ARGUMENTS = Object.freeze({
   observe: z.strictObject({ query: QueryTextSchema.optional() }),
   read_text: z.strictObject({
@@ -571,12 +478,10 @@ export const BROWSER_AGENT_TOOL_ARGUMENTS = Object.freeze({
   click: z.strictObject({ target: BrowserAgentElementTargetSchema }),
   fill: z.strictObject({
     target: BrowserAgentElementTargetSchema,
-    /** Replaces the field's value; an empty string clears it. */
     text: boundedText(0, LIMITS.fillTextCharacters, 'multi'),
   }),
   select_option: z.strictObject({
     target: BrowserAgentElementTargetSchema,
-    /** An observed option label of a native select. */
     label: boundedText(1, LIMITS.optionLabelCharacters, 'single'),
   }),
   press_key: z.strictObject({
@@ -628,7 +533,6 @@ export const BROWSER_AGENT_TOOL_ARGUMENTS = Object.freeze({
   finish: z.strictObject({
     answer: boundedText(1, LIMITS.answerCharacters, 'multi'),
     findings: z.array(FindingSchema).max(LIMITS.resultFindings).optional(),
-    /** Unmet completion criteria; omit or leave empty when none remain. */
     missingCriteria: z
       .array(NoteItemSchema)
       .max(LIMITS.missingCriteria)
@@ -686,7 +590,6 @@ const CONTROL_TOOL_CALLS = [
   toolCall('report_blocked', ARGS.report_blocked),
 ] as const;
 
-/** One validated specialist call: a closed tool name and its exact arguments. */
 export const BrowserAgentToolCallSchema = z.discriminatedUnion('tool', [
   ...READ_TOOL_CALLS,
   ...ACTION_TOOL_CALLS,
@@ -694,7 +597,6 @@ export const BrowserAgentToolCallSchema = z.discriminatedUnion('tool', [
 ]);
 export type BrowserAgentToolCall = z.output<typeof BrowserAgentToolCallSchema>;
 
-/** The action calls that go through the per-tab mutation lane. */
 export const BrowserAgentActionCallSchema = z.discriminatedUnion(
   'tool',
   ACTION_TOOL_CALLS,
@@ -719,7 +621,6 @@ export type BrowserAgentToolCallParseResult =
       readonly reason: 'unknown_tool' | 'invalid_arguments';
     };
 
-/** Refuses a guessed or retired tool name before its arguments are read. */
 export function parseBrowserAgentToolCall(
   tool: unknown,
   args: unknown,
@@ -735,7 +636,6 @@ export function parseBrowserAgentToolCall(
     : { ok: false, reason: 'invalid_arguments' };
 }
 
-/** The observed control an action targets, when it targets one. */
 export function browserAgentActionTarget(
   call: BrowserAgentActionCall,
 ): BrowserAgentElementTarget | undefined {
@@ -754,11 +654,6 @@ export function browserAgentActionTarget(
   }
 }
 
-// ---------------------------------------------------------------------------
-// Observation envelope and read results
-// ---------------------------------------------------------------------------
-
-/** Closed control roles; the host maps anything else to `other`. `select` is a native select. */
 export const BROWSER_AGENT_CONTROL_ROLES = Object.freeze([
   'button',
   'link',
@@ -808,7 +703,6 @@ const ControlObjectSchema = z.strictObject({
   role: ControlRoleSchema,
   name: boundedText(0, LIMITS.controlNameCharacters, 'single'),
   value: boundedText(0, LIMITS.controlValueCharacters, 'multi').optional(),
-  /** The value is secret and withheld; it is never reconstructed. */
   valueRedacted: z.literal(true).optional(),
   state: z
     .strictObject({
@@ -822,7 +716,6 @@ const ControlObjectSchema = z.strictObject({
     })
     .optional(),
   inViewport: z.boolean(),
-  /** Native select options with coverage; absent for secret selects. */
   options: SelectOptionsSchema.optional(),
 });
 
@@ -871,12 +764,10 @@ const ObservationObjectSchema = z.strictObject({
     }),
   }),
   controls: z.array(BrowserAgentControlSchema).max(LIMITS.observationControls),
-  /** `found` = `returned` + both omission counts; nothing is dropped silently. */
   controlCoverage: z.strictObject({
     found: CountSchema,
     returned: CountSchema,
     omittedOverLimit: CountSchema,
-    /** For example file inputs and other surfaces outside the tool set. */
     omittedUnsupported: CountSchema,
   }),
   visibleText: z.strictObject({
@@ -884,7 +775,6 @@ const ObservationObjectSchema = z.strictObject({
     totalCharacters: CountSchema,
     omittedCharacters: CountSchema,
   }),
-  /** Secret values withheld from this observation. */
   redactedValues: CountSchema,
   dialog: DialogSchema.optional(),
 });
@@ -927,10 +817,6 @@ function checkObservation(
     ]);
 }
 
-/**
- * The `observe` result: runtime, document, epoch, and interaction identities
- * plus bounded controls and visible text with explicit coverage.
- */
 export const BrowserAgentObservationSchema =
   ObservationObjectSchema.superRefine(checkObservation);
 export type BrowserAgentObservation = z.output<
@@ -942,7 +828,6 @@ const PageIdentityShape = {
   document: BrowserAgentDocumentIdentitySchema,
 };
 
-/** The `read_text` result: one window of page text with a coverage cursor. */
 export const BrowserAgentTextReadResultSchema = z
   .strictObject({
     ...PageIdentityShape,
@@ -950,7 +835,6 @@ export const BrowserAgentTextReadResultSchema = z
     coverage: z.strictObject({
       totalCharacters: CountSchema,
       startOffset: CountSchema,
-      /** Present exactly when text remains after this window. */
       nextCursor: BrowserAgentIdSchema.optional(),
     }),
     redactedValues: CountSchema,
@@ -969,7 +853,6 @@ export const BrowserAgentTextReadResultSchema = z
       ]);
   });
 
-/** The `search_text` result: one page of matches with a coverage cursor. */
 export const BrowserAgentTextSearchResultSchema = z
   .strictObject({
     ...PageIdentityShape,
@@ -985,7 +868,6 @@ export const BrowserAgentTextSearchResultSchema = z
     coverage: z.strictObject({
       totalMatches: CountSchema,
       startIndex: CountSchema,
-      /** Present exactly when matches remain after this page. */
       nextCursor: BrowserAgentIdSchema.optional(),
     }),
   })
@@ -1003,10 +885,6 @@ export const BrowserAgentTextSearchResultSchema = z
       ]);
   });
 
-/**
- * The `screenshot` result: an opaque evidence ID, never a host path. When the
- * host cannot mask secret regions safely, the screenshot is unavailable.
- */
 export const BrowserAgentScreenshotResultSchema = z.discriminatedUnion(
   'status',
   [
@@ -1030,13 +908,11 @@ export const BrowserAgentScreenshotResultSchema = z.discriminatedUnion(
   ],
 );
 
-/** `existing`: a tab the parent supplied, never closed by cleanup. */
 export const BROWSER_AGENT_TAB_ORIGINS = Object.freeze([
   'existing',
   'task',
 ] as const);
 
-/** The `list_tabs` result: only this task's tabs. */
 export const BrowserAgentTabListResultSchema = z
   .strictObject({
     tabs: z
@@ -1059,17 +935,11 @@ export const BrowserAgentTabListResultSchema = z
       addIssue(context, 'Exactly one task tab is active.', ['tabs']);
   });
 
-/** The `wait` result. */
 export const BrowserAgentWaitResultSchema = z.strictObject({
   outcome: z.enum(['satisfied', 'timed_out']),
   elapsedMs: CountSchema,
 });
 
-// ---------------------------------------------------------------------------
-// Action intent and receipt
-// ---------------------------------------------------------------------------
-
-/** Receipt statuses record execution evidence, never the site's business outcome. */
 export const BROWSER_AGENT_ACTION_STATUSES = Object.freeze([
   'not_executed',
   'executed',
@@ -1088,7 +958,6 @@ export const BROWSER_AGENT_NOT_EXECUTED_REASONS = Object.freeze([
   'budget_exhausted',
 ] as const);
 
-/** A dispatched action without completion evidence; it is never replayed. */
 export const BROWSER_AGENT_OUTCOME_UNKNOWN_REASONS = Object.freeze([
   'dispatch_timeout',
   'stopped_after_dispatch',
@@ -1131,14 +1000,12 @@ const SUBJECT_RULES: Readonly<Record<BrowserAgentActionToolName, SubjectRule>> =
 
 const SubjectObjectSchema = z.strictObject({
   tool: z.enum(BROWSER_AGENT_ACTION_TOOL_NAMES),
-  /** Host-derived from the target's observation; page text stays data. */
   control: z
     .strictObject({
       role: ControlRoleSchema,
       name: boundedText(0, LIMITS.controlNameCharacters, 'single'),
     })
     .optional(),
-  /** The redacted destination of `navigate` or `open_tab`. */
   url: BrowserAgentHttpUrlSchema.optional(),
   browserId: BrowserAgentIdSchema.optional(),
   key: z.enum(BROWSER_AGENT_KEYS).optional(),
@@ -1162,7 +1029,6 @@ function checkSubject(
   );
 }
 
-/** A bounded, model-readable description of what an action attempted. */
 export const BrowserAgentActionSubjectSchema =
   SubjectObjectSchema.superRefine(checkSubject);
 export type BrowserAgentActionSubject = z.output<
@@ -1191,7 +1057,6 @@ const IntentObjectSchema = z.strictObject({
   actionId: BrowserAgentIdSchema,
   sequence: ActionSequenceSchema,
   epoch: BrowserAgentEpochIdentitySchema,
-  /** The live state the action was admitted against. */
   basis: z.strictObject({
     leaseId: BrowserAgentIdSchema,
     runtime: BrowserAgentRuntimeIdentitySchema,
@@ -1226,10 +1091,6 @@ function checkIntent(
     addIssue(context, 'The subject must echo the call.', ['subject']);
 }
 
-/**
- * Durable intent, written before dispatch. Required order: intent → dispatch
- * → receipt → checkpoint or result publication.
- */
 export const BrowserAgentActionIntentSchema =
   IntentObjectSchema.superRefine(checkIntent);
 export type BrowserAgentActionIntent = z.output<
@@ -1240,13 +1101,11 @@ const ReceiptShape = {
   version: z.literal(BROWSER_AGENT_CONTRACT_VERSION),
   actionId: BrowserAgentIdSchema,
   sequence: ActionSequenceSchema,
-  /** The epoch that admitted the intent. */
   epoch: BrowserAgentEpochIdentitySchema,
   subject: BrowserAgentActionSubjectSchema,
   recordedAt: TimestampSchema,
 };
 
-/** An action that was dispatched without completion evidence. */
 export const BrowserAgentUnknownOutcomeReceiptSchema = z.strictObject({
   ...ReceiptShape,
   status: z.literal('outcome_unknown'),
@@ -1303,11 +1162,6 @@ type ReceiptIdentity = Pick<
   'actionId' | 'sequence' | 'epoch'
 >;
 
-// ---------------------------------------------------------------------------
-// Epoch handoff
-// ---------------------------------------------------------------------------
-
-/** Why a fresh provider session starts; none of these spends a result generation. */
 export const BROWSER_AGENT_HANDOFF_TRIGGERS = Object.freeze([
   'start',
   'goal_revision',
@@ -1321,17 +1175,13 @@ const LimitsVersionSchema = z.literal(BROWSER_AGENT_EXPERIMENT_LIMITS.version);
 
 const HandoffObjectSchema = z.strictObject({
   version: z.literal(BROWSER_AGENT_CONTRACT_VERSION),
-  /** The epoch this handoff seeds. */
   epoch: BrowserAgentEpochIdentitySchema,
   trigger: z.enum(BROWSER_AGENT_HANDOFF_TRIGGERS),
-  /** Chains immutable handoffs; absent only for the first epoch. */
   previousHandoffDigest: BrowserAgentDigestSchema.optional(),
-  /** The complete current goal; never shortened to make room. */
   goal: z.strictObject({
     revision: GenerationSchema,
     text: BrowserAgentGoalSchema,
   }),
-  /** Host-owned authority; model text cannot change any of it. */
   authority: z.strictObject({
     leaseId: BrowserAgentIdSchema,
     runtime: BrowserAgentRuntimeIdentitySchema,
@@ -1345,19 +1195,16 @@ const HandoffObjectSchema = z.strictObject({
     activeWorkMs: CountSchema,
   }),
   lastCommittedActionSequence: ActionCountSchema,
-  /** Revision 0 means no notes have been recorded. */
   notes: z.strictObject({
     revision: RevisionSchema,
     content: BrowserAgentProgressNotesSchema.optional(),
   }),
-  /** A bounded selection of known outcomes; `omitted` counts the rest. */
   receipts: z.strictObject({
     entries: z
       .array(BrowserAgentActionReceiptSchema)
       .max(LIMITS.handoffReceipts),
     omitted: ActionCountSchema,
   }),
-  /** Every unknown outcome in this run, in full; never omitted. */
   unknownOutcomes: z
     .array(BrowserAgentUnknownOutcomeReceiptSchema)
     .max(LIMITS.maxActionSequence),
@@ -1429,26 +1276,12 @@ function checkHandoff(
   checkHandoffReceipts(handoff, context);
 }
 
-/**
- * The bounded handoff that seeds a fresh provider session: the complete goal,
- * host authority, budgets, latest notes, receipts, and every unknown outcome.
- * The fresh observation is taken at launch; earlier page snapshots never
- * carry over.
- */
 export const BrowserAgentEpochHandoffSchema =
   HandoffObjectSchema.superRefine(checkHandoff);
 export type BrowserAgentEpochHandoff = z.output<
   typeof BrowserAgentEpochHandoffSchema
 >;
 
-// ---------------------------------------------------------------------------
-// User Stop (additive to the generic delegation contract)
-// ---------------------------------------------------------------------------
-
-/**
- * Proposed additive stop reason for the trusted browser-bar Stop. The generic
- * `DelegationStopReason` is unchanged; a user Stop settles `interrupted`.
- */
 export const BROWSER_AGENT_USER_STOPPED_REASON = 'user_stopped';
 export type BrowserAgentStopReason =
   | DelegationStopReason
@@ -1468,7 +1301,6 @@ export function isBrowserAgentStopReason(
   );
 }
 
-/** Generic error codes a browser result can carry; worktree apply never applies. */
 export const BROWSER_AGENT_RESULT_ERROR_CODES = Object.freeze([
   'invalid_request',
   'capability_unavailable',
@@ -1483,7 +1315,6 @@ export const BROWSER_AGENT_RESULT_ERROR_CODES = Object.freeze([
   'terminated_by_parent',
 ] as const satisfies readonly AgentDelegationErrorCode[]);
 
-/** Proposed additive error code, reported only with `user_stopped`. */
 export type BrowserAgentErrorCode =
   | (typeof BROWSER_AGENT_RESULT_ERROR_CODES)[number]
   | typeof BROWSER_AGENT_USER_STOPPED_REASON;
@@ -1494,12 +1325,6 @@ export interface BrowserAgentError {
   readonly retryable: boolean;
 }
 
-/**
- * The locked user Stop contract: `interrupted` with `user_stopped`, a
- * user-attributed stop, the "User stopped" error, and the host-authored notice
- * relayed at most once into an active parent turn. Watch metadata carries the
- * reason code only.
- */
 export const BROWSER_AGENT_USER_STOP: Readonly<{
   status: Extract<AgentDelegationStatus, 'interrupted'>;
   stopReason: typeof BROWSER_AGENT_USER_STOPPED_REASON;
@@ -1524,10 +1349,6 @@ export const BROWSER_AGENT_USER_STOP: Readonly<{
   parentNotice: 'User stopped the browser agent',
 });
 
-// ---------------------------------------------------------------------------
-// Result
-// ---------------------------------------------------------------------------
-
 export type BrowserAgentResultStatus = Extract<
   AgentDelegationStatus,
   DelegateSettledStatus
@@ -1541,27 +1362,17 @@ export const BROWSER_AGENT_RESULT_STATUSES = Object.freeze([
   'interrupted',
 ] as const satisfies readonly BrowserAgentResultStatus[]);
 
-/**
- * Host-determined completion. `verified` means an independent postcondition or
- * evidence check passed; unknown outcomes still stay listed on the result.
- * The model's own claim never verifies itself.
- */
 export const BROWSER_AGENT_COMPLETIONS = Object.freeze([
   'verified',
   'partial',
   'blocked',
 ] as const);
 
-/**
- * `criteria_unmet`: the agent listed unmet completion criteria.
- * `unverified`: the host could not verify the claimed completion.
- */
 export const BROWSER_AGENT_PARTIAL_REASONS = Object.freeze([
   'criteria_unmet',
   'unverified',
 ] as const);
 
-/** Generic stop reasons that settle a browser run `cancelled`. */
 export const BROWSER_AGENT_CANCELLED_STOP_REASONS = Object.freeze([
   'parent_cancelled',
   'user_cancelled',
@@ -1592,7 +1403,6 @@ const InterruptedErrorSchema = z.strictObject({
   retryable: z.boolean(),
 });
 
-/** Mirrors the generic `DelegationStoppedBy` attribution. */
 const StoppedBySchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('user') }),
   z.strictObject({
@@ -1609,7 +1419,6 @@ const ResultCommonShape = {
   runGeneration: GenerationSchema,
   goalRevision: GenerationSchema,
   limitsVersion: LimitsVersionSchema,
-  /** Every tab the run held; complete within the task tab bound. */
   tabs: z
     .array(
       z.strictObject({
@@ -1619,17 +1428,14 @@ const ResultCommonShape = {
       }),
     )
     .max(LIMITS.taskTabs),
-  /** Receipt counts by status, across every epoch of the run. */
   actions: z.strictObject({
     executed: ActionCountSchema,
     notExecuted: ActionCountSchema,
     outcomeUnknown: ActionCountSchema,
   }),
-  /** Every unknown outcome, in full; its length equals `actions.outcomeUnknown`. */
   unknownOutcomes: z
     .array(BrowserAgentUnknownOutcomeReceiptSchema)
     .max(LIMITS.maxActionSequence),
-  /** Opaque evidence references owned by this run; retrieved separately. */
   evidence: z.array(BrowserAgentIdSchema).max(LIMITS.resultEvidence),
   usage: z.strictObject({
     inferenceRequests: InferenceRequestCountSchema,
@@ -1772,7 +1578,6 @@ function checkCompleted(
 
 const StoppedResultShape = {
   ...ResultCommonShape,
-  /** The latest recorded notes, as partial output. */
   progress: BrowserAgentProgressNotesSchema.optional(),
 };
 
@@ -1812,7 +1617,6 @@ function checkCancelled(
 const InterruptedObjectSchema = z.strictObject({
   ...StoppedResultShape,
   status: z.literal('interrupted' satisfies BrowserAgentResultStatus),
-  /** Absent for a parent interrupt or a host restart. */
   stopReason: z.literal(BROWSER_AGENT_USER_STOPPED_REASON).optional(),
   stoppedBy: StoppedBySchema.optional(),
   error: InterruptedErrorSchema.optional(),
@@ -1849,12 +1653,6 @@ function checkInterrupted(
     addIssue(context, 'Only a user stop is attributed here.', ['stoppedBy']);
 }
 
-/**
- * The published result of one run generation. Model-authored text is bounded
- * by construction; host-derived uncertainty (every unknown outcome) and
- * authority (status, stop reason, attribution, tabs) are complete, never
- * shortened to make room.
- */
 export const BrowserAgentResultSchema = z.discriminatedUnion('status', [
   CompletedObjectSchema.superRefine(checkCompleted),
   z
@@ -1877,11 +1675,6 @@ export const BrowserAgentResultSchema = z.discriminatedUnion('status', [
 ]);
 export type BrowserAgentResult = z.output<typeof BrowserAgentResultSchema>;
 
-// ---------------------------------------------------------------------------
-// Reduced parent browser actions (05 §1.5 and §1.10)
-// ---------------------------------------------------------------------------
-
-/** Parent navigation and screenshots, kept while the experiment is on. */
 export const BROWSER_AGENT_PARENT_RETAINED_ACTIONS = Object.freeze([
   'browser.list',
   'browser.open',
@@ -1894,7 +1687,6 @@ export const BROWSER_AGENT_PARENT_RETAINED_ACTIONS = Object.freeze([
   'browser.save_pdf',
 ] as const);
 
-/** Page interaction and content actions parents lose; enforce at catalog and dispatch. */
 export const BROWSER_AGENT_PARENT_REMOVED_ACTIONS = Object.freeze([
   'browser.click',
   'browser.fill',
@@ -1909,6 +1701,7 @@ export const BROWSER_AGENT_PARENT_REMOVED_ACTIONS = Object.freeze([
   'browser.wait_for',
   'browser.input_snapshot',
   'browser.inspect',
+  'browser.read_elements',
   'browser.get_console',
   'browser.get_network',
   'browser.get_dialog',
@@ -1920,7 +1713,6 @@ export const BROWSER_AGENT_PARENT_REMOVED_ACTIONS = Object.freeze([
   'browser.drop_files',
 ] as const);
 
-/** Profile, external-open, and transfer management: neither page interaction nor content. */
 export const BROWSER_AGENT_PARENT_UNCHANGED_ACTIONS = Object.freeze([
   'browser.profile.preview_clear',
   'browser.profile.clear',

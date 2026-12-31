@@ -9,7 +9,6 @@ export interface SupportArticleListProps {
   testId: string;
 }
 
-/** Title-and-summary rows linking to `/support/<category>/<slug>`. */
 export function SupportArticleList({
   articles,
   testId,

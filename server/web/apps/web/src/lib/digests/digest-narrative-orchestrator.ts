@@ -139,18 +139,6 @@ type CandidateResult =
   | { succeeded: true; outcomes: DigestPrimaryModelOutcomes | undefined }
   | { succeeded: false; error: unknown; timedOut: boolean };
 
-/**
- * The single place the orchestrator records the candidate's own circuit.
- *
- * A chunked run reports the candidate's own call outcomes, because fallback
- * retries can rescue a failed chunk or be the reason it finally failed. Those
- * outcomes decide the candidate's circuit whether the run succeeded or threw,
- * so a fallback's error is never recorded against the candidate. A provider
- * erroring mid-run counts as a retryable failure even when some of its calls
- * succeeded, and a failed run never records success. A candidate timeout, and
- * an error without chunk outcomes (single call, pre-chunk failure), keep the
- * error-based classification.
- */
 function recordCandidateCircuit(
   breaker: DigestModelCircuitBreaker,
   model: string,
@@ -172,9 +160,6 @@ function recordCandidateCircuit(
   else if (shouldOpenCircuit(result.error, result.timedOut)) {
     breaker.recordRetryableFailure(model);
   } else {
-    // A semantic/content error is neither provider unavailability nor a
-    // successful completion. Release any half-open probe without erasing
-    // retryable failures still inside the rolling window.
     breaker.recordNeutral(model);
   }
 }
@@ -246,9 +231,6 @@ export async function generateDigestNarrativeWithFailover(
     });
   const prompt = buildDigestNarrativePrompt(input, inventory);
   const promptCharacters = prompt.system.length + prompt.user.length;
-  // `models` is the configured order after policy filtering
-  // (`selectDigestNarrativeModels`), so the first allowed model is always the
-  // first candidate and each candidate is sized by its own profile.
   const candidates = models;
   const firstCandidate = candidates[0];
   const basePlan =
@@ -289,8 +271,6 @@ export async function generateDigestNarrativeWithFailover(
             promptCharacters,
           );
     if (attemptedChunkedCandidate) break;
-    // A later candidate only runs when the remaining narrative budget still
-    // covers one full request at its planned timeout.
     if (attemptedModels > 0 && remainingMs < candidatePlan.requestTimeoutMs) {
       attempts.push({
         model,
@@ -388,11 +368,6 @@ export async function generateDigestNarrativeWithFailover(
         gatewayRequests: session.budget.usedRequests,
         ...(narrative.costUsd === null ? {} : { costUsd: narrative.costUsd }),
       };
-      // The chunked generator degrades instead of throwing, so an abort that
-      // lands mid-generation comes back as a (heavily degraded) narrative
-      // rather than a rejection. Cancellation still has to win here or a
-      // shutting-down worker would bill and ship that narrative instead of
-      // requeuing the digest. Record its spend before surfacing cancellation.
       if (dependencies.signal?.aborted) {
         const leg = billableLeg(model, candidateIndex, usage);
         if (leg !== null) billingLegs.push(leg);
@@ -409,10 +384,6 @@ export async function generateDigestNarrativeWithFailover(
           billingLegs,
         );
       }
-      // Candidate-deadline cancellation is different from worker shutdown: it
-      // should retain usage but fail over instead of shipping degraded output.
-      // Throw through the ordinary failure path so the attempt, circuit
-      // breaker, telemetry, and billing leg are each recorded exactly once.
       if (timedOut) {
         throw new DigestNarrativeGenerationError(
           new GatewayRequestTimeoutError(
@@ -422,8 +393,6 @@ export async function generateDigestNarrativeWithFailover(
           narrative.diagnostics,
         );
       }
-      // A chunked run can mix models; the leg carries the whole candidate's
-      // reported cost under the model the narrative records.
       const leg = billableLeg(narrative.model ?? model, candidateIndex, usage);
       if (leg !== null) billingLegs.push(leg);
       const attempt: DigestNarrativeAttempt = {
@@ -469,8 +438,6 @@ export async function generateDigestNarrativeWithFailover(
         degradedReason: narrative.degradedReason ?? null,
       };
     } catch (error) {
-      // Already shaped above with its billing legs; re-recording it here would
-      // append a duplicate cancelled attempt.
       if (error instanceof DigestNarrativeCancelledError) throw error;
       if (dependencies.signal?.aborted) {
         const usage = usageFromError(error, session.budget.usedRequests);

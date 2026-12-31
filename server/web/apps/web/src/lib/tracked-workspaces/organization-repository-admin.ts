@@ -37,28 +37,6 @@ import {
   requireOrganizationMembership,
 } from './tracked-workspace-service';
 
-/**
- * Admin Repositories controls on the organization Projects tab (CAN-3414,
- * slice of CAN-3387): list the GitHub App's repositories with their hidden
- * state, run seeding now ("Refresh from GitHub"), and hide or unhide a
- * repository.
- *
- * OWNER and ADMIN only, re-checked from live membership on every call (inside
- * the write for hide/unhide). A member, a non-member, and a missing
- * organization all get the same 404 `not_found` as the other organization
- * project routes (`POST /projects`, the management list), so the answer never
- * reveals more than the member already knows.
- *
- * Hiding records the repository in the organization's hidden list and
- * archives its SEEDED project if one is ACTIVE; hand-made (MANUAL) projects
- * are never touched, and nothing is deleted. The archive is stamped with the
- * hidden record's `createdAt`, so unhiding restores exactly the project the
- * hide archived: an archive by hand (before the hide, or after an
- * administrator restored the project) carries a different time and stays.
- * TODO(CAN-3413): once `tracked_workspaces.archive_reason` lands, record the
- * hide as an archive reason instead of matching timestamps.
- */
-
 const log = loggerFor('organization-repository-admin');
 
 const CONFLICT_MESSAGE = 'Another change to this organization is in progress';
@@ -91,7 +69,6 @@ function requireRepositoryId(providerRepoId: string): string {
   return trimmed;
 }
 
-/** The live project of each listed repository, keyed by provider id. */
 async function loadRepositoryProjects(
   organizationId: number,
   providerRepoIds: string[],
@@ -129,11 +106,6 @@ async function loadRepositoryProjects(
   return projects;
 }
 
-/**
- * One page of the repositories the organization's GitHub App installation can
- * access, through the same cached listing the create-project picker uses,
- * each with its hidden state and existing project.
- */
 export async function listOrganizationRepositories(
   actor: { id: number },
   organizationExternalId: string,
@@ -169,11 +141,6 @@ export async function listOrganizationRepositories(
   };
 }
 
-/**
- * "Refresh from GitHub": run the seeding pass for this organization now. The
- * administrator check runs before any GitHub call; seeding re-checks the
- * connection itself.
- */
 export async function refreshOrganizationProjectsFromGitHub(
   actor: { id: number },
   organizationExternalId: string,
@@ -204,7 +171,6 @@ const SEEDED_PROJECT_WHERE = (
   repositories: { some: { provider: 'GITHUB', providerRepoId } },
 });
 
-/** Archive the repository's ACTIVE seeded project, stamped with the hide. */
 async function archiveSeededProject(
   tx: Prisma.TransactionClient,
   input: {
@@ -245,7 +211,6 @@ async function archiveSeededProject(
   return project.id;
 }
 
-/** Restore the seeded project the hide archived, and no other. */
 async function restoreSeededProject(
   tx: Prisma.TransactionClient,
   input: {
@@ -287,12 +252,6 @@ async function restoreSeededProject(
   return project.id;
 }
 
-/**
- * Hide or unhide one repository. Idempotent: asking for the state it is
- * already in changes nothing and reports `changed: false`. One SERIALIZABLE
- * transaction covers the membership check, the hidden list, the project, and
- * its audit event.
- */
 export async function setOrganizationRepositoryHidden(
   actor: { id: number },
   organizationExternalId: string,
@@ -359,7 +318,6 @@ export async function setOrganizationRepositoryHidden(
     };
   }, CONFLICT_MESSAGE);
   if (result.changed) {
-    // Counts and ids only; repository names never reach the logs.
     log.info(
       result.hidden
         ? 'Administrator hid a repository from seeding'

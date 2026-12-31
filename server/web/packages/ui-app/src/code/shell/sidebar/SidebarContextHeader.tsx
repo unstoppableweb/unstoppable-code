@@ -1,6 +1,5 @@
 import type { JSX, ReactNode } from 'react';
 
-/** The context switcher and its trailing actions share one sidebar row. */
 export function SidebarContextHeader({
   children,
   action,

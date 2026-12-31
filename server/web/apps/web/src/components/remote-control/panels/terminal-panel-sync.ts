@@ -27,7 +27,6 @@ function collect(): Map<string, Set<string>> {
   }
   return result;
 }
-/** Moves/collapse keep the session. Only removal from a surviving layout closes it. */
 export function initTerminalPanelSync(client: TerminalClient): () => void {
   let previous = collect();
   let pending = false;
@@ -48,8 +47,6 @@ export function initTerminalPanelSync(client: TerminalClient): () => void {
           useTerminalActivityStore
             .getState()
             .markUserInitiatedClose(terminalId);
-          // Supply the owning scope so inactive restored tabs can journal a
-          // durable delete immediately, without waiting for history hydration.
           void client
             .command('terminal.kill', {
               terminalId,
@@ -59,7 +56,6 @@ export function initTerminalPanelSync(client: TerminalClient): () => void {
           useTerminalStore
             .getState()
             .removeTerminal(projectId, worktreeId, terminalId);
-          // Never pull xterm into the server graph through the binding component.
           void import('@canopy/ui-app/terminal').then(({ disposeInstance }) =>
             disposeInstance(terminalId),
           );

@@ -12,14 +12,9 @@ import {
 } from '../../definitions';
 import { inherentOperationErrorSchema } from '../shared';
 
-// Skill share nudges (CAN-9911): core-daemon solely owns the use counts
-// (`<data>/skill-usage.json`) and the per-chat pending nudges.
-
-/** Only the launching desktop's proven peer holds it. */
 export const CORE_CATALOG_SKILL_SHARE_NUDGE_GRANTS = {
   host: 'core.catalog.skillShareNudge.host',
 } as const;
-// `unconfigured`: no gate from main yet (the daemon restarted).
 const ERROR_CODES = [
   'core.catalog.skillShareNudge.failed',
   'core.catalog.skillShareNudge.unconfigured',
@@ -48,16 +43,13 @@ const TargetSchema = z.discriminatedUnion('kind', [
     pluginName: NameSchema,
   }),
 ]);
-/** Main's id for the asking window; a shown nudge stays that window's. */
 const WindowIdSchema = z
   .int()
   .min(0)
   .max(2 ** 31 - 1);
-/** One agent session's id, so another session's clear never drops it. */
 const SessionIdSchema = z.string().min(1).max(128);
 const EmptyResultSchema = z.strictObject({});
 
-/** Every chat with a pending nudge: on open, then after each change. */
 const EventSchema = z.strictObject({
   pendingOrigins: z
     .array(OriginSchema)
@@ -98,7 +90,6 @@ export const CORE_CATALOG_SKILL_SHARE_NUDGE_QUERY_DEFINITIONS =
     }),
   });
 
-// Counts and one-time resolutions are never replayed after a lost reply.
 export const CORE_CATALOG_SKILL_SHARE_NUDGE_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.catalog.skillShareNudge.resolve': defineCanopyInstruction({
@@ -135,7 +126,6 @@ export const CORE_CATALOG_SKILL_SHARE_NUDGE_INSTRUCTION_DEFINITIONS =
     'core.catalog.skillShareNudge.configure': defineCanopyInstruction({
       ...common,
       idempotency: 'none',
-      // `reset` drops every pending nudge once per main start: its sessions are gone.
       params: z.strictObject({ allowed: z.boolean(), reset: z.boolean() }),
       result: EmptyResultSchema,
     }),
@@ -164,9 +154,6 @@ export const CORE_CATALOG_SKILL_SHARE_NUDGE_OPERATIONS: readonly string[] = [
   ...Object.keys(CORE_CATALOG_SKILL_SHARE_NUDGE_STREAM_DEFINITIONS),
 ];
 
-// Moved from @canopy/desktop-shared/lib/skill-share-nudge (CAN-9911), which
-// re-exports them for the renderer and Electron main.
-/** Installed identity, not display text. Renaming/reinstalling/recreating it can change its lifetime count. */
 export type SkillShareTarget =
   | { kind: 'skill'; sourceId: string; name: string }
   | { kind: 'plugin'; marketplaceId: string; pluginName: string };

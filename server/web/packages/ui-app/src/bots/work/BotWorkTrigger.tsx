@@ -6,23 +6,14 @@ import { Dot } from '@canopy/ui-shared/primitives/Badge';
 import { BOT_WORK_COPY } from './bot-work-copy';
 
 export interface BotWorkTriggerProps {
-  /** The Bot's glyph and name, as the page header shows them. */
   readonly children: ReactNode;
   readonly open: boolean;
-  /** An item waits on the person: an attention dot by the name. */
   readonly needsYou: boolean;
   readonly onToggle: () => void;
-  /** The panel the button opens, for `aria-controls`. */
   readonly panelId?: string;
   readonly testId?: string;
 }
 
-/**
- * The Bot's glyph and name in the page header as one button that opens its
- * Work panel. Its accessible name is the static word "Work": a Bot's name is
- * masked from session replay. Nothing shows beside the name unless an item
- * needs the person.
- */
 export function BotWorkTrigger({
   children,
   open,

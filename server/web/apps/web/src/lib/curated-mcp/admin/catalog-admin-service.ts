@@ -48,8 +48,6 @@ const ADMIN_CATALOG_SELECT = {
   sortOrder: true,
   source: true,
   sourceId: true,
-  // INTERNAL USE ONLY: this select belongs exclusively to authenticated
-  // admin services/routes. Never add internalNotes to the public select.
   internalNotes: true,
   brands: {
     select: {
@@ -77,7 +75,6 @@ export interface AdminCuratedMcpServerView {
   transport: 'HTTP';
   oauthHints: CuratedMcpOAuthHints | null;
   providerConnector: CuratedMcpProviderConnector | null;
-  /** `DESKTOP` when only the desktop app can connect the server. */
   availability: 'ALL' | 'DESKTOP';
   requiredConfigFields: CuratedMcpRequiredConfigField[] | null;
   urlOptions: CuratedMcpUrlOption[] | null;
@@ -94,12 +91,10 @@ export interface AdminCuratedMcpServerView {
   sortOrder: number;
   source: string | null;
   sourceId: string | null;
-  /** INTERNAL USE ONLY. Returned only from authenticated admin routes. */
   internalNotes: string | null;
   brands: Array<{
     externalId: string;
     name: string;
-    /** Null inherits the MCP server's base active value. */
     active: boolean | null;
   }>;
   createdAt: string;
@@ -176,10 +171,6 @@ function toAdminView(row: AdminCatalogRow): AdminCuratedMcpServerView {
     ...fields,
     transport: 'HTTP',
     oauthHints: hints,
-    // Validated on the way out for the same reason the catalog service does
-    // it: a malformed connector reaching the desktop guard discards the whole
-    // catalog, so a bad row degrades to "no connector" rather than taking
-    // every curated server with it.
     providerConnector: isCuratedMcpProviderConnector(row.providerConnector)
       ? row.providerConnector
       : null,
@@ -207,9 +198,6 @@ function jsonInput(
   if (value === undefined) return undefined;
   if (value === null) return Prisma.DbNull;
   if (Array.isArray(value)) return value.map((item) => ({ ...item }));
-  // Array members are copied rather than shared, so the stored JSON cannot
-  // alias the caller's input. Narrowed with `in` rather than a cast, since the
-  // two object shapes this accepts have different array fields.
   return {
     ...value,
     ...('scopes' in value && value.scopes !== undefined
@@ -460,8 +448,6 @@ export async function updateCuratedMcpServer(
     }
     throw error;
   }
-  // This pod stops proxying a newly desktop-only server at once; the others
-  // follow within the key set's lifetime.
   invalidateDesktopOnlyCuratedMcpKeys();
   invalidateCuratedCapabilityCatalog();
   logger.info('Admin updated curated MCP server', { adminId, ...identifier });
@@ -481,7 +467,6 @@ export async function softDeleteCuratedMcpServer(
     },
     select: ADMIN_CATALOG_SELECT,
   });
-  // This pod stops proxying the deactivated server at once (REG-3042).
   invalidateDesktopOnlyCuratedMcpKeys();
   invalidateCuratedCapabilityCatalog();
   logger.info('Admin deactivated curated MCP server', {

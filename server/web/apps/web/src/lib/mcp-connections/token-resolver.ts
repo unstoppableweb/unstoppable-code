@@ -32,7 +32,6 @@ export async function getValidUpstreamToken(
 ): Promise<string | null> {
   return (await resolveSingleFlight(connectionId, 60_000)).token;
 }
-/** Scheduler uses its wider window; normal reads retain the 60-second margin. */
 export function refreshUpstreamTokenWithin(
   connectionId: number,
   withinMs: number,
@@ -126,8 +125,6 @@ async function resolveToken(
   }
   where = { ...where, refreshLeaseId };
   try {
-    // A supplied client secret goes only to the endpoints the catalog pins
-    // now; a grant that would send it anywhere else needs a new sign-in.
     if (!(await mayUseClientSecret(row, row.clientRegistration))) {
       await prisma.mcpConnection.updateMany({
         where,
@@ -153,7 +150,6 @@ async function resolveToken(
     const updated = await prisma.mcpConnection.updateMany({
       where,
       data: {
-        // Re-encrypt retained refresh tokens too: the active master key may have rotated.
         ...encryptTokens(row, token.accessToken, token.refreshToken ?? refresh),
         expiresAt: token.expiresAt ? new Date(token.expiresAt) : null,
         scope: token.scope ?? row.scope,
@@ -182,7 +178,6 @@ async function resolveToken(
         version: { increment: 1 },
       },
     });
-    // Never pass error objects or response bodies into logging.
     log.warn('MCP token refresh failed', {
       connectionId: id,
       classification: code,

@@ -14,12 +14,6 @@ export const dynamic = 'force-dynamic';
 
 const ENDPOINT = 'github/repositories';
 
-/**
- * One page of the repositories the signed-in user's GitHub token can see in
- * one connected installation, for the cloud project picker (REG-3021).
- * `?installationId=&cursor=&q=`; search filters GitHub's own pages locally
- * (see `cloud-repository-listing-contracts.ts`). Rollout-gated; never cached.
- */
 export const GET = cloudRoute(ENDPOINT, async (request: Request) => {
   const gate = await requireGitHubCloudUser(request, {
     requireCloudGit: true,

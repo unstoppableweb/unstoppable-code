@@ -5,12 +5,6 @@ import type { ReleaseNotesFeed } from '@canopy/protocol/release-notes';
 import { readDatabaseReleaseNotes } from './service';
 import { parseReleaseNotesQuery, type ReleaseNotesQuery } from './query';
 
-/**
- * Who may read release notes: an anonymous visitor, a valid API key, or an
- * active signed-in person. Authenticate the request; never accept a
- * caller-supplied user. An auth failure refuses rather than answer as
- * someone else.
- */
 async function releaseNotesReadAllowed(request: Request): Promise<boolean> {
   try {
     if (request.headers.has('authorization'))
@@ -22,7 +16,6 @@ async function releaseNotesReadAllowed(request: Request): Promise<boolean> {
   }
 }
 
-/** One published projection, reached only after the request gate. */
 async function readPublishedReleaseNotes(
   query: ReleaseNotesQuery = {},
 ): Promise<ReleaseNotesFeed | null> {
@@ -85,7 +78,6 @@ export async function releaseNotesResponse(
     {
       status: feed ? 200 : 503,
       headers: {
-        // Never cache a targeted response or share cookies across origins.
         'Access-Control-Allow-Origin': '*',
         'Cache-Control': 'private, no-store',
       },

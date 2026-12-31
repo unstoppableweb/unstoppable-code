@@ -11,7 +11,6 @@ import {
   type DesktopConnectOutcome,
 } from './desktop-connect';
 
-/** The desktop-connect routes' JSON body, or `invalid_request`. */
 export function readDesktopConnectBody<T>(
   request: Request,
   schema: z.ZodType<T>,

@@ -1,4 +1,5 @@
 import { getCurrentCanopyApiUser } from '@/lib/canopy-api-auth';
+import { canopyApiRefusal } from '@/lib/canopy-api-refusal';
 import { requireBrandForRoute } from '@/lib/brand';
 import { v1Route } from '@/lib/observability/api-route';
 import {
@@ -6,10 +7,6 @@ import {
   listSharedPlugins,
   SharedPluginServiceError,
 } from '@/lib/plugins/shared-plugin-service';
-
-function jsonError(status: number, error: string): Response {
-  return Response.json({ error }, { status });
-}
 
 function serializeError(error: unknown): Response | null {
   return error instanceof SharedPluginServiceError
@@ -26,7 +23,7 @@ async function authenticate(
   const brand = await requireBrandForRoute(request, params);
   if (brand instanceof Response) return brand;
   const auth = await getCurrentCanopyApiUser(request);
-  return auth.ok ? auth.user : jsonError(auth.status, auth.error);
+  return auth.ok ? auth.user : canopyApiRefusal(auth);
 }
 
 export const GET = v1Route(
@@ -58,7 +55,6 @@ export const POST = v1Route(
     const user = await authenticate(request, params);
     if (user instanceof Response) return user;
     try {
-      // CAN-10044 rule L2: the REST create keeps a reviewed commit.
       const result = await createSharedPlugin(user, await request.text(), {
         keepPluginPins: true,
       });

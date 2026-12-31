@@ -71,11 +71,6 @@ function projected(
     : (snapshot.workspaces.find((w) => w.localId === scope.workspaceLocalId)
         ?.itemGroups ?? EMPTY_GROUPS);
 }
-/**
- * `requested` is where a moved row asked to go; the shared model shows it
- * there while the projected row order still predates the move. A created row
- * passes none: it arrives already ordered.
- */
 function membership(
   groups: readonly SidebarItemGroupView[],
   itemId: string,
@@ -87,8 +82,6 @@ function membership(
   return moveSidebarItemMembership(groups, itemId, groupId)
     .map((g): SidebarItemGroupView => {
       const joins = g.id === groupId;
-      // A later move can be anchored on the slot an earlier one made, so the
-      // joining group keeps every request in order; the others drop the row.
       const pending = joins
         ? g.pendingPlacements
         : g.pendingPlacements?.filter((p) => p.itemId !== itemId);
@@ -122,14 +115,9 @@ function remoteControlPlacementSnapshot(
     (entry) => entry.localId === workspaceId,
   );
   if (workspace?.type !== 'cowork') {
-    // A code project's rows, in the order the desktop lists them.
     const rows = shell.worktrees
       .filter((row) => row.workspaceLocalId === workspaceId)
       .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-    // No stack units: the projection carries each row's structural parent
-    // but not the desktop's grouping preference or a row's ungroup override,
-    // so every row stays placeable. The desktop pushes the order it wrote,
-    // which carries any stacked rows to their root.
     return {
       order: rows.map((row) => row.localId),
       groups: projected(shell, scope),
@@ -167,16 +155,12 @@ function remoteControlPlacementSnapshot(
   };
 }
 
-/** Preserve legacy editor acknowledgement timing without changing the command transport. */
 async function waitForSidebarProjection(owner: CanopyClient): Promise<void> {
   try {
     await owner.query('session.snapshot', {});
-  } catch {
-    /* The command already committed; a later snapshot can reconcile it. */
-  }
+  } catch {}
 }
 
-/** Interface-only optimism. New projections and connection generations supersede it; the desktop remains the writer. */
 export function useRemoteControlSidebarItemGroups(
   snapshot: RemoteControlSessionShellState,
   client: CanopyClient | null,
@@ -277,7 +261,6 @@ export function useRemoteControlSidebarItemGroups(
     const workspace = snapshot.workspaces.find(
       (entry) => entry.localId === scope.workspaceLocalId,
     );
-    // Every project the connected desktop writes, code and Cowork alike.
     return (
       canMutate(scope) &&
       workspace !== undefined &&
@@ -307,7 +290,6 @@ export function useRemoteControlSidebarItemGroups(
   });
   useLayoutEffect(
     () => () => {
-      // Navigation releases the view, while already-admitted writes finish for their owner.
       for (const placement of Array.from(placements.current.values()))
         placement.unsubscribe();
       placements.current.clear();
@@ -378,8 +360,6 @@ export function useRemoteControlSidebarItemGroups(
   useLayoutEffect(() => {
     for (const placement of Array.from(placements.current.values())) {
       if (placement.generation !== generation) continue;
-      // A pushed projection is trusted; the store reads the desktop again
-      // only for a write a failure left uncertain.
       placement.store.updateInventory(
         remoteControlPlacementSnapshot(snapshot, placement.scope),
       );
@@ -404,7 +384,6 @@ export function useRemoteControlSidebarItemGroups(
     const priorGroups = read(scope);
     const previousOverride = latest.current.overrides.get(key(scope));
     const previousGroups = previousOverride?.groups;
-    // A newer owner projection already places every row it lists.
     const sameBase = previousOverride?.base === base;
     const visibleGroups: SidebarItemGroupView[] = groups.map((group) => {
       const prior = priorGroups.find((item) => item.id === group.id);
@@ -419,8 +398,6 @@ export function useRemoteControlSidebarItemGroups(
           ))
           ? authoritative.memberIds
           : undefined);
-      // A metadata edit is normalized to registry shape; keep where a row
-      // that joined earlier asked to go for as long as it is still a member.
       const pendingPlacements =
         group.pendingPlacements ??
         (sameBase
@@ -579,7 +556,6 @@ export function useRemoteControlSidebarItemGroups(
                 readProjectedSidebarItemGroups(
                   groups.map((group) => {
                     if (group.id !== groupId) return group;
-                    // Keep the editor mounted until deletion is confirmed.
                     if (
                       patch.keepWhenEmpty === false &&
                       group.memberIds.length === 0
@@ -752,7 +728,6 @@ export function useRemoteControlSidebarItemGroups(
             .catch((error: unknown) => latest.current.onError(error));
           return true;
         }
-        // A newer projection or scope edit is already the better display fact.
         if (
           projected(latest.current.snapshot, scope) === base &&
           latest.current.overrides.get(key(scope))?.token === scopeToken

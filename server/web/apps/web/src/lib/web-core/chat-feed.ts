@@ -1,21 +1,3 @@
-// ---------------------------------------------------------------------------
-// Cloud chat change feed (CAN-5476).
-//
-// One revision per task (its root chat), moved by the `cloud_chat_feed_record`
-// trigger on every committed change to a chat's tab-visible columns, with one
-// batch row naming the chat and the columns. `core.chat.events` replays the
-// retained batches; a cursor older than them asks for a snapshot again.
-//
-// Core conversation changes join as pointers: while a stream follows the
-// task, each chat's durable Core events after its watermark fold into one
-// `core_events` batch naming the messages they upserted, and the questions
-// they raised or settled (`core_interactions`, CAN-5709). No chat content is
-// stored; `core.chat.events` reads it from Core when served.
-//
-// `core.chat.task.events` (CAN-4185) reads the batches of every task a user
-// can see by their global id, woken by any task's notification.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { z } from 'zod';
 import { Prisma } from '../../../generated/client';
@@ -33,26 +15,40 @@ import type { ChatFeedBatch, ChatFeedChat } from '@/lib/web-core/chat-events';
 
 const log = loggerFor('web-core');
 
-/** Batches older than this, or this many revisions behind, are pruned. */
 const CHAT_FEED_RETENTION_MS = 24 * 60 * 60 * 1000;
 const CHAT_FEED_RETAINED_REVISIONS = 1000;
 
-/** Deletes up to `limit` expired batches; the next sweep takes the rest. */
 export function pruneCloudChatFeed(limit: number): Promise<number> {
   const expiredBefore = new Date(Date.now() - CHAT_FEED_RETENTION_MS);
   return prisma.$executeRaw(Prisma.sql`
-    DELETE FROM "cloud_chat_feed_batches" WHERE "id" IN (
-      SELECT "batch"."id"
-      FROM "cloud_chat_feed_batches" AS "batch"
-      JOIN "cloud_chat_feed_scopes" AS "scope" ON "scope"."id" = "batch"."scope_id"
-      WHERE "batch"."created_at" < ${expiredBefore}
-        OR "batch"."revision" <= "scope"."revision" - ${CHAT_FEED_RETAINED_REVISIONS}
+    DELETE FROM "cloud_chat_feed_batches" WHERE "id" = ANY(ARRAY(
+      SELECT "prunable"."id" FROM (
+        (
+          SELECT "id" FROM "cloud_chat_feed_batches"
+          WHERE "created_at" < ${expiredBefore}
+          ORDER BY "created_at"
+          LIMIT ${limit}
+        )
+        UNION
+        (
+          SELECT "surplus"."id"
+          FROM "cloud_chat_feed_scopes" AS "scope"
+          CROSS JOIN LATERAL (
+            SELECT "id" FROM "cloud_chat_feed_batches"
+            WHERE "scope_id" = "scope"."id"
+              AND "revision" <= "scope"."revision" - ${CHAT_FEED_RETAINED_REVISIONS}
+            ORDER BY "revision"
+            LIMIT ${limit}
+          ) AS "surplus"
+          WHERE "scope"."revision" > ${CHAT_FEED_RETAINED_REVISIONS}
+          LIMIT ${limit}
+        )
+      ) AS "prunable"
       LIMIT ${limit}
-    )
+    ))
   `);
 }
 
-/** The task's revision, 0 before its first change or for no chat id. */
 export async function head(task: string): Promise<number> {
   if (!isUuid(task)) return 0;
   const scope = await prisma.cloudChatFeedScope.findFirst({
@@ -128,7 +124,6 @@ export async function chats(
   );
 }
 
-/** A live chat of the task, and how far its Core events are folded. */
 export interface FollowedChat {
   readonly chatId: string;
   readonly watermark: {
@@ -164,23 +159,15 @@ export async function followed(task: string): Promise<FollowedChat[]> {
   }));
 }
 
-/** One chat's Core session, as the fold reads it. */
 export interface CoreEventReader {
   readonly sessionId: string;
-  /** Core's durable event position now (a snapshot's `eventAfter`). */
   start(): Promise<string>;
-  /** Up to `FOLD_PAGE` durable events after `after`. */
   page(after: string): Promise<CloudCoreSessionEventPage>;
-  /** The ids of every question of a Core session of this chat, in any state. */
   questions(sessionId: string): Promise<string[]>;
 }
 
 export const FOLD_PAGE = 100;
 const FOLD_PAGES = 10;
-/**
- * The v2 changes a client's transcript, runtime or agent tasks show: a task
- * can settle with no row of its own (CAN-5976).
- */
 const SHOWN = new Set([
   'message.upsert',
   'turn.upsert',
@@ -188,7 +175,6 @@ const SHOWN = new Set([
   'task.upsert',
 ]);
 const turn = z.object({ userMessageId: z.string().optional() });
-/** A row a change or receipt carries: a message, or a turn and its prompt. */
 const row = z.object({
   message: z.object({ id: z.string() }).optional(),
   turn: turn.optional(),
@@ -196,30 +182,22 @@ const row = z.object({
 type Row = z.infer<typeof row>;
 const conversationChanged = z.object({
   changes: z.array(row.extend({ type: z.string() })),
-  // Receipts carry canonical rows too, sometimes with no change beside them.
   completion: row.optional(),
   command: row.extend({ turns: z.array(turn).optional() }).optional(),
-  // Core parks or resumes wake turns, or moves background work, with no
-  // change beside them (CAN-6509).
   wakeParked: z.unknown().optional(),
   backgroundWork: z.unknown().optional(),
 });
-/** A question Core raised (REG-3120 names it), or any interaction it settled. */
 const interaction = z.object({
   interactionId: z.string().min(1),
   type: z.string().optional(),
 });
 
-/** The question an interaction event names, if any. */
 export function questionOf(event: {
   type: string;
   payload: unknown;
 }): string[] {
   const parsed = interaction.safeParse(event.payload);
   if (!parsed.success) return [];
-  // Approvals arrive as approval.requested and serve their own stream. A
-  // secret request rides the questions (as one holding its form), so its
-  // settle removes it too.
   const question =
     event.type === 'interaction.requested' ||
     (event.type === 'interaction.resolved' &&
@@ -228,20 +206,11 @@ export function questionOf(event: {
   return question ? [parsed.data.interactionId] : [];
 }
 
-/**
- * Folds the chat's Core events after its watermark into the task's feed.
- * A chat followed for the first time, or in a new Core session, starts at
- * Core's position with a batch that has clients read its transcript again
- * and names every question of its sessions, old and new: what changed while
- * nobody followed was never recorded, and a snapshot carries no questions.
- */
 export async function foldChat(
   chat: FollowedChat,
   core: CoreEventReader,
 ): Promise<void> {
   if (chat.watermark?.sessionId !== core.sessionId) {
-    // Read after the position: a question settled before it is listed
-    // settled, and any later change folds in from the events after it.
     const start = await core.start();
     const sessions = [core.sessionId, chat.watermark?.sessionId ?? []].flat();
     const interactionIds = [
@@ -278,8 +247,6 @@ export async function foldChat(
         parsed.data;
       return [
         ...changes.filter((change) => SHOWN.has(change.type)),
-        // A changes [] event that carries wakeParked or backgroundWork folds
-        // into core_events, so clients read them again.
         ...(wakeParked !== undefined || backgroundWork !== undefined
           ? [{}]
           : []),
@@ -288,8 +255,6 @@ export async function foldChat(
         ...(command?.turns ?? []).map((promoted) => ({ turn: promoted })),
       ];
     });
-    // A turn names its prompt: claiming a queued turn shows the prompt the
-    // transcript hid while it waited, with no message change of its own.
     const messageIds = [
       ...new Set(
         rows.flatMap((each) =>
@@ -313,13 +278,11 @@ export async function foldChat(
       messageIds,
       interactionIds,
     );
-    // Another follower folded these events, or Core has no more.
     if (!moved || page.pageSize < FOLD_PAGE) return;
     after = page.lastSeq;
   }
 }
 
-/** `cloud_chat_feed_fold`: false when the watermark had already moved. */
 async function fold(
   chatId: string,
   sessionId: string,
@@ -343,10 +306,8 @@ async function fold(
   return row?.moved === true;
 }
 
-/** A missed notification (a listener reconnect) costs at most this long. */
 const POLL_MS = 5_000;
 const watchers = new Map<string, Set<() => void>>();
-/** Wakes on every task's batch: `core.chat.task.events` (CAN-4185). */
 const everyTask = new Set<() => void>();
 let listening = false;
 
@@ -363,13 +324,11 @@ function listen(): void {
     everyTask.forEach((wake) => wake());
   });
   ensureRealtimeListener().catch((error: unknown) => {
-    // Polls only, until the next watcher tries again.
     listening = false;
     log.warn('cloud chat feed listener unavailable', { error });
   });
 }
 
-/** A waiter registered in `set`, woken by a batch or a poll interval. */
 function waiter(set: Set<() => void>, release: () => void): Watcher {
   listen();
   let pending = false;
@@ -402,7 +361,6 @@ function waiter(set: Set<() => void>, release: () => void): Watcher {
   };
 }
 
-/** Wakes `next` once the task commits a batch, or after a poll interval. */
 export function watch(task: string): Watcher {
   const set = watchers.get(task) ?? new Set();
   watchers.set(task, set);
@@ -411,21 +369,17 @@ export function watch(task: string): Watcher {
   });
 }
 
-/** Wakes `next` once any task commits a batch, or after a poll interval. */
 export function watchEveryTask(): Watcher {
   return waiter(everyTask, () => undefined);
 }
 
-/** A batch of a task the caller can see, by its global id. */
 export interface VisibleTaskBatch {
   readonly id: number;
   readonly workspaceId: string;
-  /** The task's root chat external id. */
   readonly worktreeId: string;
   readonly createdAt: Date;
 }
 
-/** The oldest and newest retained batch ids; 0 when none is retained. */
 export async function batchIdBounds(): Promise<{
   oldest: number;
   newest: number;
@@ -437,11 +391,6 @@ export async function batchIdBounds(): Promise<{
   return { oldest: Number(_min.id ?? 0), newest: Number(_max.id ?? 0) };
 }
 
-/**
- * Up to `limit` retained batches of the tasks `userId` can see, as
- * `core.workspace.list` lists their projects, with an id after `after` and
- * not in `exclude`, in id order. `workspaceId` narrows to one project.
- */
 export async function visibleTaskBatches(
   userId: number,
   workspaceId: string | null,
@@ -494,7 +443,6 @@ export async function visibleTaskBatches(
   }));
 }
 
-/** Each task's revision and the time of its latest change, when it has one. */
 export async function taskHeads(
   tasks: readonly string[],
 ): Promise<Map<string, { revision: number; changedAt: Date }>> {

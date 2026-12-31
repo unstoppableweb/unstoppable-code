@@ -43,19 +43,10 @@ export const POST = accountRoute(
 
     const { orgId, memberId } = await params;
 
-    // Authorization: only publish objects under this org+member's own avatar
-    // prefix, so a body-supplied path cannot target another org's or member's
-    // quarantined upload.
     if (!isOrgMemberAvatarPath(body.filePath, orgId, memberId)) {
       return jsonError(403, AVATAR_COMMIT_ERROR);
     }
 
-    // Verify the caller is an OWNER/ADMIN of this org and the target is a member
-    // BEFORE publishing. Path scoping above only ties the object to the URL
-    // org+member, not to the caller's role, so without this check any
-    // authenticated member holding a valid quarantined path could force
-    // moderateAndPublish to copy the object into the public bucket. Mirrors the
-    // upload-url route's gate.
     try {
       const membership = await requireMembership(authResult.user.id, orgId);
       if (!canManageMembers(membership.role)) {
@@ -70,8 +61,6 @@ export const POST = accountRoute(
     try {
       moderation = await moderateAndPublish(body.filePath);
     } catch (error) {
-      // Vision/GCS failures should surface as the contract JSON error, not a
-      // generic 500, so the client's error parsing stays consistent.
       logger.error('moderateAndPublish failed', { error });
       return jsonError(500, AVATAR_COMMIT_ERROR);
     }
@@ -91,8 +80,6 @@ export const POST = accountRoute(
         image: updated.image ?? moderation.url,
       } satisfies AvatarCommitResponse);
     } catch (error) {
-      // The image is already published; a persistence failure still maps to the
-      // contract error so the client gets JSON rather than a generic 500.
       logger.error('Persisting org-member avatar override failed', { error });
       return teamErrorResponse(error);
     }

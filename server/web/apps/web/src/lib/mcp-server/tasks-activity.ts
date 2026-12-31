@@ -18,7 +18,6 @@ function combinedState(states: readonly ActivityState[]): ActivityState {
   return 'idle';
 }
 
-/** Combine the reported chat aspects without turning omitted facts into idle. */
 export function computeChatActivity(aspects: ActivityAspects = {}): Activity {
   const states: ActivityState[] = [];
   if (aspects.agent !== undefined) states.push(aspects.agent.state);
@@ -55,7 +54,6 @@ function earliestDate(values: readonly string[]): string | undefined {
   return earliest;
 }
 
-/** Roll reported chat activity up to a task and add task-level facts. */
 export function rollupTaskActivity(
   chats: readonly Activity[],
   workflows?: TaskWorkflows,
@@ -179,7 +177,6 @@ export function rollupTaskActivity(
   return computeChatActivity(aspects);
 }
 
-/** Project trusted queued-message metadata to the stable queue origin. */
 export function queueItemOrigin(
   input: QueueOriginInput,
   connectionId: string,

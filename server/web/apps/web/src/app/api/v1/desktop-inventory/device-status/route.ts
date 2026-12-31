@@ -1,12 +1,3 @@
-/**
- * `PUT /api/v1/desktop-inventory/device-status` (CAN-7262).
- *
- * The desktop reports whether it holds its inventory uploads back while its
- * sync switch is on (Allow incoming off), so the web can say that computer's
- * synced lists may be out of date. API-key auth and brand only, with no
- * entitlement check, like the opt-out DELETE: a user who lost the plan can
- * still report and clear the state. Idempotent.
- */
 import {
   MAX_DESKTOP_INVENTORY_DEVICE_STATUS_REQUEST_BYTES,
   parseDesktopInventoryDeviceStatusRequest,

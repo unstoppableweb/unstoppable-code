@@ -1,13 +1,5 @@
 'use client';
 
-// ---------------------------------------------------------------------------
-// A project archive (or delete) the server refused while worktrees in it are
-// still live (REG-3022 C1/C7): `cloud-worktree-archive-pending` names them.
-// The project notice lists the ones the sidebar showed, counts the rest, and
-// leads to each one's archive and to the project's archive again. Used by
-// `useCloudWorktreeLifecycle`.
-// ---------------------------------------------------------------------------
-
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { readCloudWorktreeErrorDetails } from '@/lib/cloud/cloud-worktree-contracts';
 import { CLOUD_WORKTREE_ERROR_COPY } from '@/lib/cloud/cloud-worktree-errors';
@@ -24,16 +16,13 @@ import {
 
 type RemovalMode = 'archive' | 'delete';
 
-/** A project archive refused while some of its worktrees are still live. */
 export interface CloudProjectArchiveBlock {
   readonly workspaceLocalId: string;
   readonly mode: RemovalMode;
-  /** The worktrees the sidebar shows, by its label for each. */
   readonly worktrees: readonly {
     readonly worktreeLocalId: string;
     readonly label: string;
   }[];
-  /** Worktrees the refusal named that the sidebar does not show. */
   readonly unlistedCount: number;
   readonly busy: boolean;
   readonly error: string | null;
@@ -41,10 +30,6 @@ export interface CloudProjectArchiveBlock {
 
 export interface CloudProjectArchiveBlockState {
   readonly projectArchiveBlock: CloudProjectArchiveBlock | null;
-  /**
-   * A project archive's refusal: when it waits on worktrees, the project
-   * notice lists them and the error to throw reads in product copy.
-   */
   readonly noteProjectArchiveRefusal: (
     workspaceLocalId: string,
     mode: RemovalMode,
@@ -64,7 +49,6 @@ export function useCloudProjectArchiveBlock(deps: {
     worktreeLocalId: string,
     mode: RemovalMode,
   ) => Promise<void>;
-  /** The project archive the notice tries again. */
   readonly archiveProject: (
     workspaceLocalId: string,
     mode: RemovalMode,
@@ -81,7 +65,6 @@ export function useCloudProjectArchiveBlock(deps: {
     useState<CloudProjectArchiveBlock | null>(null);
   const projectBlockRef = useRef<CloudProjectArchiveBlock | null>(null);
 
-  // The block belongs to one account on one page.
   useEffect(
     () => (): void => {
       projectBlockRef.current = null;
@@ -118,9 +101,6 @@ export function useCloudProjectArchiveBlock(deps: {
       }
       const ids =
         readCloudWorktreeErrorDetails(error.details)?.worktreeIds ?? [];
-      // Only what the sidebar showed when the archive started is named (the
-      // archive took the rows off screen until its refusal brings them
-      // back); the rest (hidden, or not on this page) is counted.
       const worktrees = ids.flatMap((id) => {
         const row = shownRows.find(
           (candidate) =>
@@ -179,8 +159,6 @@ export function useCloudProjectArchiveBlock(deps: {
       await archiveProject(block.workspaceLocalId, block.mode);
       updateProjectBlock(() => null);
     } catch (error) {
-      // A refusal that still waits on worktrees has already replaced the
-      // block; anything else is said under it.
       updateProjectBlock((current) =>
         current === null || !current.busy
           ? current
@@ -193,8 +171,6 @@ export function useCloudProjectArchiveBlock(deps: {
     updateProjectBlock(() => null);
   }, [updateProjectBlock]);
 
-  // The project notice names only rows the sidebar still shows: one archived
-  // from it leaves the list.
   const projectArchiveBlock = useMemo((): CloudProjectArchiveBlock | null => {
     if (projectBlock === null) return null;
     const shown = new Set(

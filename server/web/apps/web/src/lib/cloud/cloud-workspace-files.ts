@@ -86,7 +86,6 @@ export async function listCloudWorkspaceFiles(args: {
   userId: number;
   workspaceId: string;
   core?: CoreFacade;
-  /** False lists without advancing adoption: a paged listing's later pages. */
   adopt?: boolean;
 }): Promise<{ items: readonly CloudWorkspaceFileRow[]; reconcile: Reconcile }> {
   const workspace = await getOwnedWorkspace(args.userId, args.workspaceId);
@@ -134,7 +133,6 @@ export async function listCloudWorkspaceFiles(args: {
   } while (cursor !== undefined);
   return { items: await origins(workspace, [...rows.values()]), reconcile };
 }
-// The active batch is a snapshot: inserts/deletes cannot shift its Core cursor.
 const reconcileStateSchema = z.object({
   afterChatId: z.number().int().nonnegative(),
   agentSessionIds: z.array(z.string()).max(500).nullable(),
@@ -162,8 +160,6 @@ async function reconcileHistoricalFiles(
       cursor: null,
     },
   );
-  // Each successful compare-and-swap owns exactly the next checkpoint. A stale
-  // request may replay idempotent Core work, but cannot rewind or stamp it.
   async function checkpoint(complete = false): Promise<boolean> {
     const result = await prisma.cloudWorkspace.updateMany({
       where: {
@@ -299,19 +295,12 @@ export async function uploadCloudWorkspaceFile(args: {
     signal: args.request.signal,
   });
 }
-/**
- * One file's bytes into an owned workspace, or a new version of one of its
- * files: the REST routes and `worker.artifact.upload.commit` (CAN-6108)
- * share it.
- */
 export async function uploadCloudWorkspaceFileBytes(args: {
   userId: number;
   workspaceId: string;
   mediaType: string | null;
   filename: string | null;
-  /** The declared length, refused over the limit before a slot is held. */
   contentLength: string | null;
-  /** The bytes, read once the slot is held. */
   bytes: () => Promise<ArrayBuffer | Uint8Array>;
   signal?: AbortSignal;
   operationId: string;
@@ -320,8 +309,6 @@ export async function uploadCloudWorkspaceFileBytes(args: {
   core?: CoreFacade;
 }): Promise<CloudWorkspaceFileRow> {
   let workspace = await getOwnedWorkspace(args.userId, args.workspaceId);
-  // REG-3021: before the body is read, an upload slot is held or a sandbox is
-  // minted. A repository project has no sandbox to write to yet.
   assertCloudWorkspaceExecutable(workspace);
   validateIds(args.operationId, args.expectedVersionId, args.replaceFileId);
   if (args.replaceFileId !== undefined && args.expectedVersionId === undefined)
@@ -397,9 +384,6 @@ export async function adoptCloudChatAttachments(args: {
   attachmentIds: readonly string[];
   core?: CoreFacade;
 }): Promise<void> {
-  // Project-level workspace files stay project-scoped (D9): a repository
-  // chat runs in its worktree's sandbox, never the project's, so there is
-  // nothing to adopt attachments into.
   const repositoryChat =
     args.chat.workspaceExecutionKind === 'REPOSITORY' ||
     (args.chat.worktree ?? null) !== null;

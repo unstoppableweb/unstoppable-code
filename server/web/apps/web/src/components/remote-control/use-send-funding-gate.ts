@@ -32,76 +32,39 @@ import {
   type PaidSendTrigger,
 } from '@/lib/paid-send-telemetry';
 
-/** Shown in the composer's footer band while a send is held. */
 export const FUNDING_PENDING_MESSAGE = 'Sends after you buy credits.';
 
-/** The footer band while a held send waits on a provider choice (CAN-7502). */
 export const PROVIDER_PENDING_MESSAGE = 'Sends once you choose a provider.';
 
-/** Bounded re-reads after a paid checkout whose credits have not landed. */
 const DELAYED_GRANT_REREAD_MS = [1500, 4000] as const;
 
-/** One send the gate is asked about. */
 export interface SendFundingGateSend {
-  /** The cloud workspace it targets; `undefined` for one not created yet. */
   readonly workspaceLocalId: string | undefined;
-  /** The viewer's own wallet pays for it. */
   readonly personal: boolean;
   readonly modelId: string | null;
-  /** How the send's model is paid for, from the composer's catalog row. */
   readonly modelFunding?: SendFundingModelFunding;
-  /** Overrides the gate's surface, such as a Try it on the New Task view. */
   readonly surface?: PaidSendSurface;
-  /**
-   * The draft, the target and the composer are unchanged since this send. A
-   * held send is dispatched only while this holds, and ends when it doesn't.
-   */
   readonly isStillCurrent: () => boolean;
-  /** Send it. Called at most once, and only after a funded read. */
   readonly dispatch: (trigger: PaidSendTrigger) => void;
 }
 
-/**
- * - `send`: send now (funded, or the read failed and the 402 is the fallback).
- * - `held`: the gate holds the send until it is funded.
- * - `busy`: another gate read is in flight; this Send does nothing.
- * - `stale`: the draft, target or account changed during the read.
- */
 export type SendFundingGateVerdict = 'send' | 'held' | 'busy' | 'stale';
 
 export interface SendFundingGateOptions {
   readonly surface: Exclude<PaidSendSurface, 'handoff'>;
   readonly slot: SendFundingSlot;
-  /**
-   * A signed-in, real account. Legacy anonymous sessions keep the 402 notice,
-   * and a host without a cloud wallet never gates.
-   */
   readonly enabled: boolean;
-  /** The checkout's account binding (`useGuestGate().accountKey`). */
   readonly accountKey: string | undefined;
-  /** The composer wallet's `${accountKey}|${authGeneration}` key. */
   readonly walletIdentity: string | null;
-  /** The host's `providerApiKeys` capability (CAN-7502). */
   readonly providerApiKeys?: boolean;
 }
 
 export interface SendFundingGate {
   readonly gate: (send: SendFundingGateSend) => Promise<SendFundingGateVerdict>;
-  /** The live hold, for hosts that render it themselves. */
   readonly hold: SendFundingHoldView | null;
-  /** The footer band's row while a send is held, or `null`. */
   readonly footerMessage: string | null;
-  /** A gate read is in flight. */
   readonly checking: boolean;
-  /** End any hold without sending; the draft stays. */
   readonly release: () => void;
-  /**
-   * Hold a send another funding check already bailed out of (the handoff
-   * draft's failed read, closed checkout, paid checkout whose credits have
-   * not landed, an owner the viewer can't buy for, or a send a provider
-   * could fund), so its notice explains it and stays re-armable. Nothing is
-   * read first.
-   */
   readonly adopt: (
     send: SendFundingGateSend,
     state: {
@@ -111,7 +74,6 @@ export interface SendFundingGate {
   ) => void;
 }
 
-/** The bail-outs {@link SendFundingGate.adopt} can hold. */
 export type AdoptedHoldStatus =
   | 'failed'
   | 'closed'
@@ -129,9 +91,7 @@ interface Hold {
   readonly canPurchase: boolean;
   shortfall: SendFundingShortfall | null;
   readonly ownKeyResetsAt: string | undefined;
-  /** A checkout in this hold reported a settled payment. */
   paid: boolean;
-  /** The settled raw balance when the checkout opened, to see a grant land. */
   rawAtCheckout: number | null;
   fired: boolean;
   rereading: boolean;
@@ -150,17 +110,6 @@ function balanceTag(
   return balance < 0 ? 'overdrawn' : 'empty';
 }
 
-/**
- * CAN-7493: the pre-send funding gate for a signed-in web send to a cloud
- * target. A send the server would refuse for credits is held with the draft
- * in the composer: the inline checkout opens, and the send goes out once a
- * read says it is funded. Every decision comes from `send-funding.ts`; the
- * server's 402 stays the enforcement and the fallback.
- *
- * A hold is an intent on the composer's current draft, not a copy of it: an
- * edit, a new target, another account, a dismissal or unmount ends it, and
- * `dispatch` runs at most once.
- */
 export function useSendFundingGate({
   surface,
   slot,
@@ -170,7 +119,6 @@ export function useSendFundingGate({
   providerApiKeys = false,
 }: SendFundingGateOptions): SendFundingGate {
   const [hold, setHold] = useState<Hold | null>(null);
-  // Bumped on every in-place change to the hold, so the view re-renders.
   const [holdRevision, setHoldRevision] = useState(0);
   const [checking, setChecking] = useState(false);
   const holdRef = useRef<Hold | null>(null);
@@ -187,7 +135,6 @@ export function useSendFundingGate({
     walletIdentity ?? '',
     {
       eager: enabled,
-      // A paid checkout waits on the personal `credit.pool` signal.
       realtime: hold?.status === 'waiting' && hold.organizationId === undefined,
     },
   );
@@ -231,7 +178,6 @@ export function useSendFundingGate({
     [rerender],
   );
 
-  /** Send the held message once, if it is still the user's current draft. */
   const fire = useCallback(
     (current: Hold, trigger: PaidSendTrigger): void => {
       if (current.fired || holdRef.current !== current) return;
@@ -255,7 +201,6 @@ export function useSendFundingGate({
     [endHold],
   );
 
-  /** One read for a held send; `ended` when the hold ended meanwhile. */
   const readForHold = useCallback(
     async (
       current: Hold,
@@ -276,11 +221,6 @@ export function useSendFundingGate({
     [],
   );
 
-  /**
-   * Re-read a held send. `explicit` is the user's own Check again, whose
-   * failure shows the "couldn't check" notice; a background trigger's failure
-   * keeps the current state.
-   */
   const reread = useCallback(
     async (current: Hold, explicit: boolean): Promise<void> => {
       if (holdRef.current !== current || current.status === 'checkout') return;
@@ -308,8 +248,6 @@ export function useSendFundingGate({
         return;
       }
       if (current.status === 'waiting') {
-        // Paid, but still overdrawn: once a settled balance shows the grant
-        // landed at or below zero, "still processing" is the wrong message.
         const raw = walletRef.current?.balanceCredits ?? null;
         if (
           current.organizationId === undefined &&
@@ -330,7 +268,6 @@ export function useSendFundingGate({
     [fire, readForHold, setStatus],
   );
 
-  /** After a checkout closes or completes: one re-read for both reports. */
   const afterCheckout = useCallback(
     async (current: Hold): Promise<void> => {
       if (holdRef.current !== current || current.status !== 'checkout') return;
@@ -378,18 +315,10 @@ export function useSendFundingGate({
   const gate = useCallback(
     async (send: SendFundingGateSend): Promise<SendFundingGateVerdict> => {
       if (!enabledRef.current) return 'send';
-      // One gate at a time: a second Send during the read starts nothing.
       if (readingRef.current !== null) return 'busy';
-      // A manual Send on a held draft ends the hold and starts over.
       endHold();
       const currentSurface = send.surface ?? surfaceRef.current;
       const identity = identityRef.current;
-      // The identity already carries the auth generation. The workspace
-      // stands in for its owner: the client has no workspace-to-organization
-      // map before the read, so each organization workspace pays one read.
-      // Only a 402 clears the memo (every key): web has no organization
-      // `credit.pool` stream (the balance store listens for the personal pool
-      // only), and a stale funded answer falls back to that same 402.
       const memoKey = sendFundingMemoKey({
         accountKey: identity ?? '',
         authGeneration: '',
@@ -551,16 +480,12 @@ export function useSendFundingGate({
           name: 'paid_send:purchase_unavailable',
           payload: { surface },
         });
-      // A handed-over send waiting on a provider choice is a gate opening,
-      // as the gate's own needs_provider hold records it (CAN-7502).
       if (state.status === 'choose-provider')
         recordPaidSendAction({
           name: 'paid_send:gate_open',
           payload: { surface, balance: 'unknown' },
         });
       if (state.status === 'waiting') {
-        // Paid, credits not landed: the same bounded re-reads a checkout in
-        // this hook arms, plus the wallet and focus triggers below.
         recordPaidSendAction({
           name: 'paid_send:credits_wait',
           payload: { surface },
@@ -573,7 +498,6 @@ export function useSendFundingGate({
     [endHold, reread],
   );
 
-  // Mount bookkeeping. Unmount ends every hold and read: nothing sends after.
   useEffect(() => {
     mountedRef.current = true;
     return (): void => {
@@ -587,8 +511,6 @@ export function useSendFundingGate({
     };
   }, []);
 
-  // Another account, a sign-out or a disabled gate ends the hold and drops
-  // an in-flight read's answer.
   useEffect(() => {
     if (holdRef.current !== null && holdRef.current.identity !== walletIdentity)
       endHold();
@@ -598,21 +520,16 @@ export function useSendFundingGate({
     }
   }, [enabled, endHold, walletIdentity]);
 
-  // An edited draft or a new target ends the hold: Send is the user's again.
-  // Checked after every render, since the caller's draft state drives renders.
   useEffect(() => {
     const current = holdRef.current;
     if (current !== null && !current.send.isStillCurrent()) endHold();
   });
 
-  // The checkout, for the owner the read named, while the hold is `checkout`.
   const { start } = useCreditsPurchase(
     hold?.organizationId === undefined
       ? { kind: 'personal' }
       : { kind: 'organization', organizationId: hold.organizationId },
   );
-  // Read through a ref: a new `start` identity must not close and reopen an
-  // open checkout.
   const startRef = useRef(start);
   useEffect(() => {
     startRef.current = start;
@@ -637,8 +554,6 @@ export function useSendFundingGate({
         ...(priceUsd !== null && current.organizationId === undefined
           ? { creditPriceUsd: priceUsd }
           : {}),
-        // A settled payment whose credits are delayed reports no completion;
-        // `onPaid` is what tells the hold to wait instead of asking again.
         onPaid: (): void => {
           current.paid = true;
         },
@@ -647,15 +562,12 @@ export function useSendFundingGate({
       },
     );
     if (begun.mode !== 'inline') {
-      // Nothing opened here: the notice's own purchase action takes over.
       setStatus(current, 'closed');
       return undefined;
     }
     return (): void => begun.checkout.close();
   }, [accountKey, afterCheckout, checkoutHoldId, setStatus]);
 
-  // A funded read from any source sends a held message: the wallet's own
-  // signal (a purchase in another tab), or a focus or visibility return.
   const rawCredits = wallet.rawCredits;
   useEffect(() => {
     const current = holdRef.current;
@@ -683,8 +595,6 @@ export function useSendFundingGate({
   const buy = useCallback((): void => {
     const current = holdRef.current;
     if (current === null || !current.canPurchase) return;
-    // A background re-read still in flight belongs to the state Buy leaves:
-    // drop it, so the checkout's own close always gets its re-read.
     current.reads.forEach((controller) => controller.abort());
     current.reads.clear();
     current.rereading = false;
@@ -715,7 +625,6 @@ export function useSendFundingGate({
           checkAgain,
           dismiss: endHold,
         };
-  // Published for the chat page's notice slot, on a real change only.
   const holdStatusKey = hold?.status;
   const holdShortfallKey = hold?.shortfall?.owedUsd;
   const viewRef = useRef(view);
@@ -727,8 +636,6 @@ export function useSendFundingGate({
   }, [slot, hold, holdRevision, holdStatusKey, holdShortfallKey, surface]);
   useEffect(() => (): void => publishSendFundingHold(slot, null), [slot]);
 
-  // While paid credits are processing, the notice carries the fixed
-  // "Payment received…" sentence; a "buy credits" row would contradict it.
   const footerMessage =
     hold === null || hold.status === 'unavailable' || hold.status === 'waiting'
       ? null

@@ -1,8 +1,3 @@
-// Reach-back for desktop-key connections (CAN-6176): the owning desktop
-// receives its cloud chats' MCP requests and answers them. Only a connection
-// opened with a desktop key holds `core.integration.host` (manifest.ts), so a
-// browser session is refused before these handlers run.
-
 import 'server-only';
 import {
   CORE_INTEGRATION_MCP_HOST_INSTRUCTION_DEFINITIONS,
@@ -52,7 +47,6 @@ function hostKeyOf(session: WebCoreSession): number {
   return session.auth.userApiKeyId;
 }
 
-/** The reach-back gate, for the caller's own targeting context. */
 async function reachBackEnabled(session: WebCoreSession): Promise<boolean> {
   if (session.auth.kind !== 'desktop-key') return false;
   return isDesktopCloudChatsEnabledFor(
@@ -65,17 +59,12 @@ async function* frames(context: {
   readonly from: CanopyStreamCursor;
   readonly signal: AbortSignal;
 }): AsyncGenerator<WebCoreStreamFrame> {
-  // Stays open while idle, woken by the proxy's next request or withdrawal.
-  // Each request is claimed in `ready`, after any wait for room; one settled
-  // first is sent as its withdrawal.
   const stream = desktopHostStream(
     hostKeyOf(context.session),
     context.from.sequence,
     context.signal,
     () => reachBackEnabled(context.session),
   );
-  // Closing these frames closes the inner stream too, which releases its
-  // watcher; an early close (abort, a lost delivery, a retry) is common.
   try {
     for (;;) {
       const next = await stream.next();
@@ -98,7 +87,6 @@ async function* frames(context: {
         cursor: at(frame.sequence),
         itemId: frame.itemId,
         occurredAt: frame.occurredAt.toISOString(),
-        // Read when the pump sends it, after `ready` ran.
         get item(): unknown {
           return frame.item;
         },
@@ -144,8 +132,6 @@ export const WEB_CORE_MCP_HOST_OPERATIONS: Readonly<
     },
     reachBackEnabled,
   ),
-  // Only the key that serves a connection writes its serving state
-  // (CAN-6659), over the connection the state is then tied to.
   'core.integration.mcpHostStatus.report': defineWebCoreOperation(
     'core.integration.mcpHostStatus.report',
     REPORT,

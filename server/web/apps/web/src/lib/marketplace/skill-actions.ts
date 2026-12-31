@@ -23,23 +23,13 @@ function isMappedActionError(error: unknown): boolean {
 export interface SaveSharedSkillActionResult {
   ok: boolean;
   error?: string;
-  /**
-   * Pinned dependencies of the share snapshot that was actually saved. The
-   * client renders its post-save nudge from this list — not from anything
-   * captured at page load — so a republish between page load and save can
-   * never produce stale setup guidance.
-   */
   dependencies?: SkillDependency[];
-  /** The viewer's two-factor proof is pending; nothing was saved (CAN-10454). */
   twoFactorRequired?: true;
 }
 
-/** Save a public skill's pinned snapshot using the current browser session. */
 export async function saveSharedSkillAction(
   skillExternalId: string,
 ): Promise<SaveSharedSkillActionResult> {
-  // CAN-10454: no caller in the app today, but a server action is reachable as
-  // a raw POST, so it applies the same gate as its siblings.
   const viewer = await resolveGatedWebSessionViewer(await headers());
   if (viewer.status === 'two-factor-required') {
     return { ok: false, twoFactorRequired: true };
@@ -64,12 +54,6 @@ export async function saveSharedSkillAction(
   }
 }
 
-/**
- * CAN-2361 v2 kebab Uninstall: removes the current user's saved copy of this
- * share's pinned version. Resolves whether a copy was removed; signed-out and
- * unknown-share cases quietly resolve false, and a pending two-factor proof
- * resolves its typed result with nothing removed (CAN-10454).
- */
 export async function uninstallSharedSkillAction(
   skillExternalId: string,
 ): Promise<UninstallShareActionResult> {

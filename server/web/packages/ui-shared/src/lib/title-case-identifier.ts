@@ -1,6 +1,3 @@
-// NOTE: intentionally mirrored from
-// @canopy/desktop-shared/lib/scoped-config-utils (neither package may depend
-// on the other); keep both implementations in sync.
 export function titleCaseIdentifier(value: string): string {
   return value
     .split(/[^A-Za-z0-9]+/)

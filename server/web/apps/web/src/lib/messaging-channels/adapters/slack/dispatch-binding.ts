@@ -1,14 +1,3 @@
-// ---------------------------------------------------------------------------
-// The Slack dispatch worker's binding to the channel core (CAN-9003).
-//
-// Maps the Slack worker's injected dependencies (`SlackDispatchDeps`: the
-// stores over `channel_events`, `channel_dispatches` and
-// `channel_setup_notices`, the resolver, the bot token and the Slack Web API)
-// onto the core's `ChannelDispatchBinding`. Slack keeps its own stores, tab
-// IDs, log names and copy; the core decides everything else. Nothing here
-// touches Prisma, Pub/Sub or Remote Control: those arrive inside the deps.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   HOSTED_SLACK_RELEVANCE_TEXT_MAX,
@@ -76,7 +65,6 @@ import type { SlackApiResult } from '@/lib/slack/web-api';
 import { slackDispatchEgress } from './egress';
 import { prepareSlackMentionText } from './text';
 
-/** Which kind of Slack message a stored `event_type` dispatches as. */
 export function slackMessageKindOf(
   eventType: string,
 ): ChannelMessageKind | null {
@@ -86,14 +74,7 @@ export function slackMessageKindOf(
     case 'message':
       return 'follow_up';
     case 'ambient':
-    // A message that tags a linked person (CAN-9802) is handled as an
-    // ambient message by that person's agent. Its own stored type keeps a
-    // worker that predates it from sending it unchecked: that one acks it
-    // unsent.
     case 'tagged':
-    // An untagged post on a topic relevant to linked people (CAN-9803), the
-    // same way: by the agent whose computer scores it most relevant, and
-    // never by a worker that predates the competition.
     case 'topic':
       return 'ambient';
     case 'direct_message':
@@ -119,10 +100,6 @@ function conversationOf(row: SlackDispatchEventRow): {
   };
 }
 
-/**
- * The person whose agent handles the row: an ambient row's owner (CAN-9801),
- * else its sender. Their link resolves, their tab takes the message.
- */
 function ownerOf(row: SlackDispatchEventRow): {
   readonly userId: string;
   readonly teamId: string;
@@ -136,11 +113,6 @@ function ownerOf(row: SlackDispatchEventRow): {
   };
 }
 
-/**
- * Whether a `users.info` answer names a full member of the workspace: not a
- * guest (`is_restricted`, `is_ultra_restricted`), not a bot, not deleted. An
- * answer that doesn't say reads as not a member (CAN-9801).
- */
 export function isSlackFullMember(result: SlackApiResult): boolean {
   if (!result.ok) return false;
   const user: unknown = result.body.user;
@@ -153,54 +125,25 @@ export function isSlackFullMember(result: SlackApiResult): boolean {
   );
 }
 
-/**
- * The settlement's whole budget, from its start: the membership fill (at most
- * `SLACK_MEMBER_FILL_DEADLINE_MS`) and the relevance window together leave
- * the send its 20 seconds inside the dispatch work's 60.
- */
 export const SLACK_AMBIENT_SETTLE_BUDGET_MS = 35_000;
 
-/**
- * How much topic triage a channel and a person take in an hour, whether or
- * not a reply comes of it (CAN-9803): a channel's topic posts past the
- * first 20 ask nobody, and a person named a candidate in more than 30 of
- * the install's topic posts isn't asked. Rows count candidates, not asks,
- * so this errs toward asking less.
- */
 export const SLACK_TOPIC_TRIAGE_LIMITS = {
   perChannel: 20,
   perPerson: 30,
   windowMs: 60 * 60_000,
 } as const;
 
-/** A relevance window shorter than this asks nobody. */
 const SLACK_RELEVANCE_WINDOW_MIN_MS = 3_000;
 
-/**
- * Whose agent a tagged or topic row goes to. A tagged row (CAN-9802): the
- * first of its candidates, in the message's order, who is a member of the
- * channel. A topic row (CAN-9803): the candidates who are members, in rank
- * order, compete on relevance (`runRelevanceCompetition`), and the winner,
- * if any, gets it once nobody answered in the thread meanwhile. The owner
- * the endpoint wrote (the first candidate) is rewritten under the claim
- * when it isn't the one picked; a topic row's winner is always written,
- * stamped settled, so a retry asks nobody again. Fails closed: no token, no membership
- * scopes, or a member list that can't be read finds nobody; a transient
- * Slack error asks for a retry.
- */
 export async function settleSlackAmbientOwner(
   deps: SlackDispatchDeps,
   row: SlackDispatchEventRow,
   claimToken: string,
 ): Promise<ChannelAmbientOwner<SlackDispatchEventRow>> {
-  // Only a tagged or topic row is settled here; one without candidates
-  // never goes anywhere unchecked.
   if (row.eventType !== 'tagged' && row.eventType !== 'topic') {
     return { kind: 'owner', row };
   }
   if (row.ownerCandidates.length === 0) return { kind: 'none' };
-  // A topic row settled before a retry keeps its winner: no computer is
-  // asked again, and no other owner can be picked.
   if (row.eventType === 'topic' && row.ownerSettledAt !== null) {
     return row.owner === null ? { kind: 'none' } : { kind: 'owner', row };
   }
@@ -223,7 +166,6 @@ export async function settleSlackAmbientOwner(
     row.ownerCandidates,
   );
   if (!found.ok) {
-    // Another fill running, a cooldown or an overtaken fill are expected.
     const expected =
       found.failure === 'busy' ||
       found.failure === 'cooling' ||
@@ -231,8 +173,6 @@ export async function settleSlackAmbientOwner(
     const meta = { ...ids, failure: found.failure };
     if (expected) deps.logger.info('slack.tagged.members_unavailable', meta);
     else deps.logger.warn('slack.tagged.members_unavailable', meta);
-    // A transient Slack error, a fill another worker runs, or one a leave
-    // overtook is retried; every other failure finds nobody.
     return isRetryableSlackMemberFailure(found.failure)
       ? { kind: 'retry' }
       : { kind: 'none' };
@@ -259,22 +199,15 @@ export async function settleSlackAmbientOwner(
     userId = winner ?? undefined;
   }
   if (userId === undefined) return { kind: 'none' };
-  // A topic row's winner is always written, to stamp it settled.
   if (row.eventType === 'tagged' && row.owner?.userId === userId) {
     return { kind: 'owner', row };
   }
-  // A tag or a profile names a user of the install's own team.
   const owner = { userId, teamId: row.teamId };
   const written = await deps.events.setOwner(ids, claimToken, owner);
   if (written === 'claim_lost') return { kind: 'claim_lost' };
   return { kind: 'owner', row: { ...row, owner, ownerSettledAt: deps.now() } };
 }
 
-/**
- * The post as a relevance check takes it: whole characters, at most
- * `HOSTED_SLACK_RELEVANCE_TEXT_MAX` UTF-16 code units, the unit the
- * computer and the session's profile count in.
- */
 export function relevanceTextOf(text: string): string {
   let kept = '';
   for (const character of text) {
@@ -284,13 +217,6 @@ export function relevanceTextOf(text: string): string {
   return kept;
 }
 
-/**
- * The topic row's relevance competition (CAN-9803): asks the candidates'
- * computers, in rank order, skipping those that can't be asked, and answers
- * the winner's Slack user id, null for nobody, or `retry` when the post's
- * text can't be read yet. A person who answered in the thread during the
- * window keeps every agent silent. Logs counts and timings only.
- */
 async function relevanceWinner(
   deps: SlackDispatchDeps,
   row: SlackDispatchEventRow,
@@ -310,16 +236,12 @@ async function relevanceWinner(
     });
     return null;
   };
-  // No computer is asked for a score whose reply the reservation would
-  // refuse: the channel at its ambient limit asks nobody, and an owner at
-  // theirs isn't asked.
   const budget = await deps.followUps.ambientBudget(
     { teamId: row.teamId, appId: row.appId, channelId: row.channelId },
     candidates.map((candidate) => candidate.person),
     CHANNEL_AMBIENT_LIMITS,
     deps.now(),
   );
-  // Scoring itself is bounded too: a reply budget only counts replies.
   const load = await deps.followUps.topicTriageLoad(
     { teamId: row.teamId, appId: row.appId, channelId: row.channelId },
     candidates.map((candidate) => candidate.person),
@@ -363,8 +285,6 @@ async function relevanceWinner(
         slackUserId,
         enterpriseId: row.enterpriseId,
       });
-      // An offline computer, or one whose link or connection refuses, is
-      // skipped; the next candidate may be asked instead.
       if (!target.ok || !target.desktop.online) return null;
       return async () => {
         const opened = await deps.openSession({
@@ -384,7 +304,6 @@ async function relevanceWinner(
     sleep: (ms, signal) => deps.sleep(ms, signal),
     windowMs,
   });
-  // A person who answered meanwhile keeps every agent silent.
   const stillOpen =
     outcome.winner !== null &&
     (await deps.followUps.isAmbientEligible({
@@ -407,7 +326,6 @@ async function relevanceWinner(
   return stillOpen && outcome.winner !== null ? outcome.winner.person : null;
 }
 
-/** A Slack event row as the core reads it. */
 export function slackDispatchRowOf(
   row: SlackDispatchEventRow,
 ): ChannelDispatchRow<SlackDispatchEventRow> {
@@ -432,7 +350,6 @@ export function slackDispatchRowOf(
   };
 }
 
-/** The notice for a resolver refusal, or null when nothing is sent. */
 export function slackNoticeForRefusal(
   target: Extract<SlackMentionTarget, { ok: false }>,
 ): ChannelSetupNotice | null {
@@ -453,8 +370,6 @@ export function slackNoticeForRefusal(
     case 'not_enabled':
     case 'client_disabled':
       return { kind: 'not_available' };
-    // No trusted app or install means no token to post with, and an
-    // inactive account isn't told why.
     case 'slack_unavailable':
     case 'not_installed':
     case 'account_inactive':
@@ -462,7 +377,6 @@ export function slackNoticeForRefusal(
   }
 }
 
-/** The core job for a Slack dispatch job. */
 export function slackChannelDispatchJob(
   job: SlackDispatchJob | null,
 ): ChannelDispatchJob<SlackEventKey> | null {
@@ -473,7 +387,6 @@ export function slackChannelDispatchJob(
   };
 }
 
-/** The Slack worker's dependencies as the core's dispatch binding. */
 export function slackDispatchBinding(
   deps: SlackDispatchDeps,
 ): ChannelDispatchBinding<
@@ -553,12 +466,6 @@ export function slackDispatchBinding(
           messageTs: row.messageTs,
           eventTime: row.eventTime,
         }),
-      // The store's claim, stop and newer-message checks, then the sender:
-      // a guest never reaches someone else's agent (CAN-9801). A failed
-      // lookup reads as a guest, so the message is dropped silently. An
-      // install without `users:read` (from before CAN-7749, until it
-      // reinstalls) can't check, so it drops every ambient message, and says
-      // so in the log without any message detail.
       isAmbientEligible: async (row) => {
         const eligible = await deps.followUps.isAmbientEligible({
           teamId: row.teamId,
@@ -580,12 +487,6 @@ export function slackDispatchBinding(
           await deps.slack.userInfo(token.botToken, row.senderUserId),
         );
       },
-      // A tagged message (CAN-9802) goes to the first tagged person who is a
-      // member of the channel, from the cached list or a fill; a topic post
-      // (CAN-9803) to the member whose computer scores it most relevant. A
-      // failed fill or nobody finds no owner, and the message ends silently.
-      // Any other ambient row keeps the owner the endpoint read from the
-      // thread.
       settleAmbientOwner: (row, claimToken) =>
         settleSlackAmbientOwner(deps, row, claimToken),
       stopConversation: (row, now) =>
@@ -595,8 +496,6 @@ export function slackDispatchBinding(
           now,
         ),
     },
-    // The owner, never someone the message names: an ambient row's owner
-    // comes from the endpoint's read of the thread's own posts (CAN-9801).
     resolve: (row) => {
       const owner = ownerOf(row.native);
       return deps.resolve({
@@ -622,11 +521,8 @@ export function slackDispatchBinding(
         teamId: row.native.teamId,
         channelId: row.native.channelId,
         threadTs: row.native.threadTs,
-        // One conversation per owner per thread (CAN-9801).
         senderUserId: ownerOf(row.native).userId,
       }),
-      // An ambient message's ID carries the prefix the computer reads the
-      // turn's restriction from (CAN-9801).
       userMessageId: `${
         slackMessageKindOf(row.native.eventType) === 'ambient'
           ? SLACK_AMBIENT_MESSAGE_ID_PREFIX

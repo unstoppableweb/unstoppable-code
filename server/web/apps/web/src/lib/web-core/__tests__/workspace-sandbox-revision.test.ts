@@ -1,8 +1,3 @@
-// A cloud project's egress hosts and host settings are guarded by the project
-// revision, as its name and colour are (CAN-7053): each save of them moves the
-// revision, so a second writer at the revision it read is refused and writes
-// nothing. Runs `core.workspace.update` through the real settings service over
-// an in-memory store whose conditional update keeps Postgres's semantics.
 jest.mock('server-only', () => ({}));
 jest.mock('@/lib/auth', () => ({}));
 
@@ -164,13 +159,10 @@ describe("a cloud project's sandbox settings move its revision (CAN-7053)", () =
   beforeEach(reset);
 
   it('refuses a second sandbox-only writer at the revision it read, and it writes nothing', async () => {
-    // Two clients read the project at revision 3. The web saves its egress
-    // hosts first.
     await update(3, { egressAllowedHosts: ['web.example.com'] }, 'web');
     expect(mockStore.row.revision).toBe(4);
     const before = { ...mockStore.row, writes: mockStore.writes };
 
-    // The desktop's draft, from revision 3, changes only sandbox fields.
     for (const patch of [
       { egressAllowedHosts: ['desktop.example.com'] },
       { hostModeEnabled: true },

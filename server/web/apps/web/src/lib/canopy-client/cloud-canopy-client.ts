@@ -57,22 +57,6 @@ import {
   searchCloudFilesOverWebCore,
   type CloudFileOp,
 } from './web-core-file-requests';
-// ---------------------------------------------------------------------------
-// Cloud POC CanopyClient: the reused portal chat UI's data seam, backed by
-// the /api/cloud routes instead of the paired-desktop relay.
-//
-// Serves exactly what the shared `@canopy/app-state` chat store consumes:
-// `session.snapshot` (pre-built cloud shell state), paged `chat.history`,
-// tab settings no-ops, `connection.status` (always active), and
-// `chat.message` events the web core thread's bindings emit through it. Most
-// unsupported queries/commands reject; the
-// managed-delegation lifetime contract is a typed `unsupported` result so
-// consumers can distinguish an unavailable host from an unreadable desktop
-// status.
-//
-// Dispatch uses the same exhaustive typed handler registries as the other
-// adapters (no `as` casts).
-// ---------------------------------------------------------------------------
 
 import type {
   BackgroundTaskStopOutcome,
@@ -253,11 +237,6 @@ function isCloudChatHistory(value: unknown): value is CloudChatHistory {
   );
 }
 
-/**
- * Re-read the optional Codex metadata of a bootstrap that passed
- * `isCloudChatHistory`: invalid metadata is dropped from its event rather
- * than rejecting the history.
- */
 function withValidatedCodexMetadata(
   history: CloudChatHistory,
 ): CloudChatHistory {
@@ -296,22 +275,12 @@ function withValidatedCodexMetadata(
 }
 
 export interface CloudCanopyClientOptions {
-  /** Signed-in browser only: guests file no reports. */
   readonly feedbackReportsSupported?: boolean;
   readonly marketplaceSourcesSupported?: boolean;
-  /** Trusted host account binding for staged Add cleanup. */
   readonly marketplaceSourceAddContext?: MarketplaceSourceAddContext;
   readonly billingFeePercent?: number;
-  /**
-   * The signed-in session user, for the review approval "Link GitHub" calls
-   * to action (CAN-7162). Unset for guests: no readiness, no link.
-   */
   readonly reviewApprovalsUserId?: string;
   readonly personalOrganizationUpgradeSupported?: boolean;
-  /**
-   * The person may save their own Anthropic and OpenAI keys for cloud chats
-   * (the server-only provider-keys flag).
-   */
   readonly providerApiKeysSupported?: boolean;
   readonly organizationInvitesSupported?: boolean;
   readonly onItemGroupsChanged?: (
@@ -320,45 +289,16 @@ export interface CloudCanopyClientOptions {
   ) => void;
   readonly terminal?: CloudTerminalRuntime;
   readonly onChatActivated?: (chatId: string) => void;
-  /**
-   * Load paged protocol-v2 history through its turn-aware host projector.
-   *
-   * A chunk loaded it. `'v1'` means a v1 chat, whose history isn't read on
-   * the web (CAN-6924). `undefined` means "no binding yet, protocol unknown":
-   * the REST history read, which serves v2 rows too. `null` means "this IS a
-   * v2 chat but its binding is unready or was replaced mid-load", which must
-   * not fall through (REG-2981): the REST read parses `before` as a number
-   * and a v2 cursor is opaque.
-   */
   readonly loadConversationHistory?: (
     chatId: string,
     before: string | null,
   ) => Promise<RemoteControlChatHistoryChunk | 'v1' | undefined | null>;
-  /**
-   * Cloud shell state (see `buildCloudShellState`). Read on every access, never
-   * captured: `use-cloud-workspaces` passes a live view so a chat patched into
-   * the projection on create (REG-2798) routes its events onto the right
-   * worktree without the client being rebuilt.
-   */
   readonly shellState: RemoteControlSessionShellState;
-  /** Notify the host that a finished turn made a file-root cache stale. */
   readonly onFileSystemChange?: (fileRootLocalId: string) => void;
-  /**
-   * Archive a cloud workspace (the settings dialog's delete action, which
-   * travels on the typed client rather than the shell's command bus).
-   *
-   * Supplied by `use-cloud-workspaces`, which owns the REST call and drops the
-   * row (and every chat under it) from the projection before the DELETE is
-   * answered; a failed DELETE refetches the rows back and rejects. Absent,
-   * `workspace.delete` keeps rejecting — a client with no host behind it must
-   * not claim it can.
-   */
-  /** Notify the host when a turn settles. */
   readonly onStreamSettled?: (
     chatId: string,
     status: 'complete' | 'failed',
   ) => void;
-  /** Notify the browser queue host after any turn settles. */
   readonly onTurnTerminal?: (
     chatId: string,
     status: 'complete' | 'failed',
@@ -390,45 +330,17 @@ export interface CloudCanopyClientOptions {
     workspaceLocalId: string,
     mode: 'archive' | 'delete',
   ) => Promise<void>;
-  /**
-   * Soft-archive one cloud task session. The host drops it and its tabs from
-   * the projection optimistically (no refetch on success; a failed DELETE
-   * refetches them back and rejects). The shared UI addresses the session
-   * through the legacy worktree command shape, but no git worktree exists
-   * behind it. A repository worktree (REG-3022 C7) goes through its own
-   * lifecycle: its changes are saved first, and it rejects with product copy
-   * when that pauses on a choice or is refused.
-   */
   readonly archiveWorktree?: (
     worktreeLocalId: string,
     mode: 'archive' | 'delete',
   ) => Promise<void>;
-  /**
-   * Reorder two cloud workspaces (the sidebar's typed command path).
-   *
-   * Supplied by `use-cloud-workspaces`, which owns the REST call and the
-   * refetch that reconciles the optimistic row order. Absent,
-   * `workspace.reorder` keeps rejecting — a client with no host behind it
-   * must not claim it can.
-   */
   readonly reorderWorkspaces?: (
     activeLocalId: string,
     overLocalId: string,
   ) => Promise<void>;
-  /**
-   * Create a worktree (REG-3022): a Cowork task, or a `CloudWorktree` in a
-   * repository project. Supplied by `use-cloud-workspaces`, which owns the
-   * REST call and its refusals. Absent, `worktree.create` rejects and no
-   * target reports `worktreeCreation`.
-   */
   readonly createWorktree?: (
     args: RemoteControlWorktreeCreatePayload,
   ) => Promise<WorktreeCreateResult>;
-  /**
-   * Persist a worktree's metadata (label, visibility and, for a repository
-   * worktree, its tracked base branch). Absent, `worktree.update` rejects and
-   * no target reports `worktreeMetadata`.
-   */
   readonly updateWorktree?: (
     args: RemoteControlWorktreeUpdatePayload,
   ) => Promise<void>;
@@ -440,60 +352,21 @@ export interface CloudCanopyClientOptions {
     worktreeLocalId: string,
     repositoryId?: string,
   ) => Promise<void>;
-  /** The account's Cloud Git gate (`isCloudGitEnabled`), server-resolved. */
   readonly cloudGitEnabled?: boolean;
-  /**
-   * The deployment's readiness for new repository worktrees, as the server
-   * projects it. With Cloud Git and `createWorktree`, it gates only NEW
-   * repository worktrees; existing ones keep working without it.
-   */
   readonly worktreeCreationAvailable?: boolean;
-  /**
-   * The Changed files section's reader (REG-3024) is enabled: its whole read
-   * path is wired and the Cloud Git gate is open. Repository projects
-   * advertise `changed-files` only then; existing behavior is unchanged
-   * otherwise.
-   */
   readonly cloudChangedFilesEnabled?: boolean;
-  /** Re-read the host's Changed files after a browser mutation. Reads never wake. */
   readonly refreshWorktreeChanges?: (worktreeLocalId: string) => Promise<void>;
-  /**
-   * Pull requests of repository worktrees (REG-3025), present only while the
-   * caller's Cloud Git gate is open. Absent, `pr.*` commands reject and no
-   * repository project advertises the Pull requests section.
-   */
   readonly pullRequests?: CloudPullRequestPort;
-  /**
-   * A repository worktree's diff reads on the web core (CAN-6093), null
-   * while its connection does not advertise `worker.git.diff.get`
-   * revision 2: then the routes.
-   */
   readonly webCoreGit?: (
     chatExternalId: string,
     worktreeLocalId: string,
   ) => CloudGitWebCoreTarget | null;
-  /**
-   * The page's web core connection while the web core client is on:
-   * task stops (CAN-6107) and a Cowork chat's Files (CAN-6093) go over it.
-   * Null keeps the route.
-   */
   readonly webCore?: () => WebCoreConnection | null;
-  /**
-   * The page's connection once it is online or ended, or null with
-   * the web core client off. A repository worktree's roots wait for it,
-   * so a reload doesn't take the one REST root while the handshake is out.
-   */
   readonly awaitWebCore?: () => Promise<WebCoreConnection | null>;
-  /**
-   * The web core client is on for this viewer, so the page holds a web
-   * core connection: a chat's delegates are read, stopped and opened over
-   * it (CAN-6303). Known before the connection itself.
-   */
   readonly webCoreEnabled?: boolean;
 }
 
 export interface CloudQueryOptions {
-  /** Apply the short listing deadline only to optional background hydration. */
   readonly background?: boolean;
 }
 
@@ -508,74 +381,45 @@ export interface CloudCanopyClient extends CanopyClient {
     args: QueryMap[K]['args'],
     options?: CloudQueryOptions,
   ): Promise<QueryMap[K]['result']>;
-  /** Mark the chat's workspace's sandbox file roots stale, as a finished turn does. */
   refreshChatFiles(chatId: string): void;
-  /** Mark a workspace's sandbox file roots stale; false once disposed. */
   refreshWorkspaceFiles(workspaceLocalId: string): boolean;
-  /**
-   * Forget a replaced Core session's open turn. `keepTurnTiming` keeps the
-   * latency timing of the turn being sent: the send that found its chat on a
-   * new session resets the old one, and the turn it times is the same turn.
-   */
   resetStream(
     chatId: string,
     options?: { readonly keepTurnTiming?: boolean },
   ): void;
-  /** Settle a turn the host reports as terminal. */
-  /** `turnId`, Core's, reaches `onTurnTerminal`. */
   settleTerminalStream(
     chatId: string,
     status: 'complete' | 'failed',
     turnId?: string,
   ): void;
-  /**
-   * Dispatch a chat message to subscribers directly. Used by the send path to
-   * confirm the optimistic user bubble (Core echoes user messages only in the
-   * POST response).
-   */
   emitChatMessage(payload: RemoteControlChatEventPayload): void;
-  /**
-   * Open a turn and remember its user message id so the terminal frame can
-   * close the same timer. Emits the timer unless the host owns its projection.
-   */
   startTurn(
     chatId: string,
     userMessageId: string,
     options?: CloudStartTurnOptions,
   ): void;
-  /**
-   * Record the model Auto picked for a turn, keyed by the turn's canonical
-   * user message id. Its timer carries the model for the routing attribution
-   * chip whether the turn opens before or after the receipt lands.
-   */
   recordAutoRouting(
     chatId: string,
     canonicalUserMessageId: string,
     autoRouting: RemoteControlTurnTimerAutoRoutedModel,
   ): void;
-  /** True while a send-opened turn is open. */
   isTurnActive(chatId: string): boolean;
-  /** Drop every turn and cache (page unmount). */
   dispose(): void;
 }
 
 interface CloudFileRootBinding {
   readonly chatId?: string;
   readonly workspaceLocalId: string;
-  /** Repository roots outlive their source chat, but never their worktree. */
   readonly repositoryWorktreeLocalId?: string;
 }
 
 type CloudTurnTerminalStatus = 'complete' | 'failed' | 'cancelled';
 
-/** One finished turn's usage as the terminal frame and the open turn know it. */
 export interface CloudTurnUsage {
-  /** Core's per-turn namespace; identifies the persisted assistant row. */
   readonly sourceKey?: string;
   readonly usage?: CloudCoreUsage;
   readonly costUsd?: number;
   readonly model?: CloudCoreModelRef;
-  /** Wall-clock time from the send-opened turn to its terminal frame. */
   readonly durationMs?: number;
 }
 
@@ -597,10 +441,6 @@ type SubscribeHandlers = {
   ) => Unsubscribe;
 };
 
-/**
- * The Vercel sandbox default rendered until a root listing reports the
- * sandbox's real absolute path. The ONE place the literal lives.
- */
 const CLOUD_SANDBOX_FALLBACK_ABSOLUTE_PATH = '/vercel/sandbox';
 
 const CLOUD_IMAGE_MIME_TYPES: Readonly<Record<string, string>> = {
@@ -646,21 +486,11 @@ function reject(name: string): () => Promise<never> {
   return () => Promise.reject(new Error(`cloud: ${name} is not supported`));
 }
 
-/**
- * A chat-less repository worktree's terminal state: nothing to retry until a
- * chat exists. Stable, so `useSyncExternalStore` sees an unchanged snapshot.
- */
 const NO_CHAT_SANDBOX: CloudTerminalSandboxState = {
   kind: 'unavailable',
   reason: 'no-chat',
 };
 
-/**
- * The sandbox root of a worktree no chat can address yet. The separator-less
- * form classifies as a sandbox root with a null chat, which every consumer
- * already reads as "no chat to fetch through": its listing answers the
- * saved-deliverables fallback and it offers no download.
- */
 function chatlessSandboxFileRootId(worktreeLocalId: string): string {
   const rootId = `sandbox-${worktreeLocalId}`;
   const parsed = classifyCloudFileRootId(rootId);
@@ -676,20 +506,12 @@ function chatlessSandboxFileRootId(worktreeLocalId: string): string {
 const MAX_PENDING_AUTO_ROUTING = 32;
 
 interface CloudStartTurnOptions {
-  /** The model Auto picked for this turn, when the send response carried it. */
   readonly autoRouting?: RemoteControlTurnTimerAutoRoutedModel;
-  /**
-   * The turn's canonical user message id, when it differs from the local id
-   * the timer is keyed by. Matches a {@link CloudCanopyClient.recordAutoRouting}.
-   */
   readonly canonicalUserMessageId?: string;
-  /** The canonical instant when Core promoted this turn to running. */
   readonly startedAtMs?: number;
-  /** The host projects this turn's timer into its authoritative transcript. */
   readonly hostOwnsTimer?: boolean;
 }
 
-/** A turn opened by the send path, awaiting its terminal report. */
 interface OpenTurn {
   readonly userMessageId: string;
   readonly startedAtMs: number;
@@ -698,19 +520,6 @@ interface OpenTurn {
   readonly hostOwnsTimer?: boolean;
 }
 
-/**
- * The shared store's authoritative turn-lifecycle frame, which core's wire has
- * no equivalent of — it streams assistant content only. The composer raises the
- * working indicator optimistically on send (`turnActive`), and ONLY a terminal
- * `turn_timer` (or a failed assistant frame) lowers it again, so without this
- * the spinner and the Stop button survived the turn that started them, and
- * every later send was misread as a queued follow-up.
- *
- * The id must be `<userMessageId>:turn-timer`: the store binds the optimistic
- * raise to the turn's user message and ignores a timer keyed to another turn.
- * `createdAtMs` stays at the start so the row keeps its transcript position;
- * `messageRevision` reads the embedded `completedAt` to order the two frames.
- */
 function turnTimerMessage(args: {
   readonly chatId: string;
   readonly turn: OpenTurn;
@@ -742,11 +551,8 @@ function turnTimerMessage(args: {
   };
 }
 
-/** What the cloud child actually implements in its typed handler registries. */
 export const CLOUD_CAPABILITIES: CanopyCapabilities = {
   ...WEB_CAPABILITIES,
-  // No cloud task has a summary yet, and Refresh asks a paired desktop that
-  // a cloud task has none of (CAN-6568, CAN-6573).
   taskSummary: false,
   sidebarActivityMode: false,
   chatDrafts: false,
@@ -759,43 +565,22 @@ export const CLOUD_CAPABILITIES: CanopyCapabilities = {
   pipelines: 'read-only',
   fileSystemAccess: 'read-write',
   workspaceCreation: false,
-  // Re-stated from WEB_CAPABILITIES: `workspace.reorder` has a cloud handler.
   workspaceReordering: true,
-  // Cloud task ordering has no persisted counterpart.
   worktreeReordering: false,
   workspaceSettings: 'full',
   workspaceRemoval: 'archive',
   worktreeRemoval: 'archive',
-  // Never granted instance-wide. `capabilitiesFor` grants them per projected
-  // target: creation for a Cowork project with the create callback, or for a
-  // repository project with Cloud Git, readiness and callback; metadata for
-  // a repository project with the update callback.
   worktreeCreation: false,
-  // Never, for a Cowork or a repository target: `worktree.create` refuses a
-  // base worktree and `forkOpenTabs`, so "Branch from" is not offered.
   worktreeBranching: false,
   worktreeMetadata: false,
-  // Cloud chats keep no local request history to suggest skills from (CAN-385).
   skillSuggestions: false,
-  // Delegates are stopped over the web core connection (CAN-6303), so
-  // `cloudCapabilitiesFor` grants Stop only while the page holds one. A
-  // cloud delegate shares its parent's workspace (no worktree details) and
-  // takes follow-ups only from its parent's agent (no composer yet).
   delegationStop: false,
   delegationMessaging: false,
   delegationWorktreeDetails: false,
-  // Core task stops (CAN-5205). Each chat still offers Stop only while its
-  // Core advertises it and the task is stoppable (the task store's controls).
   backgroundTaskStop: true,
   nativeSubagentInterrupt: true,
 };
 
-/**
- * A cloud chat's delegates while the page holds a web core connection
- * (CAN-6303): Stop and Stop all, and their child pages. The Core
- * delegation lifetime count has no read yet, so the Subagents panel shows
- * the lifetime notice's static explanation.
- */
 const CLOUD_DELEGATION_CAPABILITIES = {
   delegationStop: true,
   delegationTranscriptReads: true,
@@ -825,16 +610,9 @@ interface SandboxIndexCacheEntry {
   pending?: Promise<CloudSessionFileIndex>;
 }
 
-/**
- * The part of a workspace-path query a root's own search can match (CAN-6093
- * A4): the longest start of the query that ends the root's mount is dropped,
- * since the search walks root-relative paths. The answer is then filtered by
- * the whole query, so what it drops only widens the search.
- */
 function rootSearchQuery(mountPath: string, needle: string): string {
   if (mountPath === '') return needle;
   const mount = `${mountPath.toLowerCase()}/`;
-  // Inside the mount, every file the root holds matches.
   if (mount.includes(needle)) return '';
   for (
     let length = Math.min(needle.length, mount.length);
@@ -845,7 +623,6 @@ function rootSearchQuery(mountPath: string, needle: string): string {
   return needle;
 }
 
-/** A file op's paths as the workspace paths the Files route takes (CAN-6093 A2). */
 function workspaceFileOp(rootId: string, op: CloudFileOp): CloudFileOp {
   const at = (path: string): string => cloudSandboxWorkspacePath(rootId, path);
   switch (op.op) {
@@ -859,22 +636,16 @@ function workspaceFileOp(rootId: string, op: CloudFileOp): CloudFileOp {
 class CloudCanopyClientImpl implements CloudCanopyClient {
   readonly capabilities: CanopyCapabilities;
   readonly marketplaceSources: MarketplaceSourcesClient | undefined;
-  /** A delegate's child pages over the web core (CAN-6303). */
   readonly transcripts: TranscriptReadClient | undefined;
   readonly feedback: CanopyClient['feedback'];
   readonly billing: import('@canopy/app-core').BillingClient | undefined;
   readonly reviewApprovals: ReviewApprovalsClient | undefined;
-  /** The person's own provider keys (CAN-7502), when the account may save them. */
   readonly providerKeys: ProviderKeysClient | undefined;
 
   private readonly chatHandlers = new Set<
     (event: DomainEventMap['chat.message']) => void
   >();
-  /**
-   * Turns opened by the send path, keyed by local chat id.
-   */
   private readonly openTurns = new Map<string, OpenTurn>();
-  /** Each chat's last settled turn, so a late Auto receipt can still land. */
   private readonly settledTurns = new Map<
     string,
     {
@@ -883,28 +654,16 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
       readonly completedAtMs: number;
     }
   >();
-  /** Auto picks recorded before their turn opened, by canonical user message. */
   private readonly pendingAutoRouting = new Map<
     string,
     RemoteControlTurnTimerAutoRoutedModel
   >();
-  /** Each generated root permanently retains its selected chat and workspace. */
   private readonly fileRootBindings = new Map<string, CloudFileRootBinding>();
-  /**
-   * Sandbox absolute paths observed from root directory listings, keyed by
-   * WORKTREE id. The sandbox root id embeds its selected source chat id, so
-   * changing that source inherits the path a sibling chat observed, since
-   * every chat on a worktree shares one sandbox. The newest successfully
-   * resolved request wins; `file.roots` falls back to the Vercel default until
-   * one exists.
-   */
   private readonly sandboxAbsolutePathByWorktree = new Map<string, string>();
-  /** Monotonic root-listing request sequence, scoped to each worktree. */
   private readonly sandboxRootRequestSequenceByWorktree = new Map<
     string,
     number
   >();
-  /** Newest successful root-listing generation applied to the path cache. */
   private readonly sandboxRootAppliedGenerationByWorktree = new Map<
     string,
     number
@@ -912,10 +671,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
 
   private readonly sandboxIndexes = new Map<string, SandboxIndexCacheEntry>();
   private readonly selectedSandboxRoots = new Map<string, string>();
-  /**
-   * A repository worktree's roots over the web core (CAN-6093 A2), by
-   * worktree, chat and worktree revision; null keeps the one REST root.
-   */
   private readonly repositoryRootLists = new Map<
     string,
     Promise<
@@ -940,7 +695,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
               options.webCoreEnabled === true
                 ? (options.webCore?.() ?? null)
                 : null,
-            // Leaving /chat closes its connection: an Add's step keeps it open.
             hold: (write) => {
               const connection =
                 options.webCoreEnabled === true
@@ -1010,11 +764,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
       };
   }
 
-  /**
-   * A transcript source's chat on the web core, as the chat pages scope it:
-   * its project, its task's root chat and its own id. Null for a chat shared
-   * with this viewer, whose synthetic project the web core can't resolve.
-   */
   private webCoreTranscriptScope(
     source: TranscriptReadSource,
   ): WebCoreTranscriptScope | null {
@@ -1043,27 +792,14 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
       workspace?.itemGroupingAvailable === true
         ? this.capabilities
         : { ...this.capabilities, itemGrouping: false };
-    // Read from the project's type, never from a row's branch (R34).
     if (isCloudRepositoryWorkspaceType(workspace?.type))
       return this.repositoryCapabilities(capabilities);
-    // A Cowork project's creation is callback-backed and independent of the
-    // Cloud Git gate, which gates only new repository worktrees. An id the
-    // projection does not carry keeps the instance-wide `false`.
     return workspace?.type === 'cowork' &&
       this.options.createWorktree !== undefined
       ? { ...capabilities, worktreeCreation: true }
       : capabilities;
   }
 
-  /**
-   * A repository project's rows (REG-3022). Creation needs Cloud Git, the
-   * deployment's readiness and the host callback; metadata needs only its
-   * callback, so existing worktrees stay editable with Cloud Git off.
-   * Removal needs the host's archive (C7: it saves the worktree's changes
-   * first, then retains it), and Delete beside Archive needs retention.
-   * None of them needs Cloud Git: archive, restore and delete of existing
-   * worktrees work with it off.
-   */
   private repositoryCapabilities(
     capabilities: CanopyCapabilities,
   ): CanopyCapabilities {
@@ -1075,23 +811,18 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
       ...(removable && this.options.trashEnabled === true
         ? { worktreeRetention: 'archive-or-delete' as const }
         : {}),
-      // Its archive saves the worktree's changes first: the shared removal
-      // confirmation says so (R78).
       ...(removable ? { worktreeRemovalCopy: 'saved-changes' as const } : {}),
       worktreeCreation:
         this.options.cloudGitEnabled === true &&
         this.options.worktreeCreationAvailable === true &&
         this.options.createWorktree !== undefined,
       worktreeMetadata: this.options.updateWorktree !== undefined,
-      // Add repository (combine) rides Cloud Git; whether a row offers it
-      // (the deployment switch, or a saved combine to resume) is the host's.
       worktreeRepositoryAttachment: this.options.cloudGitEnabled === true,
       worktreeIdPresentation: 'branch',
       activitySectionIds: cloudRepositoryActivitySectionIds({
         changedFiles: this.options.cloudChangedFilesEnabled === true,
         pullRequests: this.options.pullRequests !== undefined,
       }),
-      // Core diffs one path at a time (REG-3024).
       wholeWorktreeDiff: false,
       worktreeRemoval: removable ? 'archive' : false,
     };
@@ -1105,11 +836,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     publishCloudItemGroupChange(workspaceLocalId);
   };
 
-  /**
-   * A finished turn's Files refresh (CAN-6093): every bound sandbox root of
-   * the chat's workspace, child roots included, is stale. REST's finish frame
-   * and a turn the web core thread saw end both run it.
-   */
   refreshChatFiles(chatId: string): void {
     const externalId = cloudExternalIdOf(chatId);
     const workspaceLocalId =
@@ -1124,7 +850,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
   }
 
   refreshWorkspaceFiles(workspaceLocalId: string): boolean {
-    // A coalesced mid-turn refresh can land after a sign-out disposed this.
     if (this.disposed) return false;
     for (const [rootId, binding] of this.fileRootBindings) {
       const classification = classifyCloudFileRootId(rootId);
@@ -1153,13 +878,10 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
   ): Promise<CloudSessionFileIndex> {
     if (this.disposed)
       return Promise.reject(new Error('cloud: client is disposed'));
-    // Resolve membership before using a cached index: a chatless worktree
-    // must refuse even when this root still holds an earlier listing.
     const chatId = this.pinnedChatId(rootId);
     if (refresh) this.sandboxIndexes.delete(rootId);
     const cached = this.sandboxIndexes.get(rootId);
     if (cached !== undefined) {
-      // Touch the entry so insertion order is the least-recently-used order.
       this.sandboxIndexes.delete(rootId);
       this.sandboxIndexes.set(rootId, cached);
       if (cached.pending !== undefined) return cached.pending;
@@ -1177,8 +899,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
       if (settled !== undefined) {
         this.sandboxIndexes.delete(settled[0]);
       } else {
-        // Bound concurrent root scans too. Evicting a pending generation and
-        // retrying it on completion would make nine simultaneous roots churn.
         const oldestPending = this.sandboxIndexes.values().next()
           .value?.pending;
         if (oldestPending !== undefined) {
@@ -1226,7 +946,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
       throw new Error('cloud: only workspace files can be changed');
     for (const path of paths) {
       if (path.length === 0) throw new Error('cloud: path is required');
-      // Only the workspace's own deliverables folder is the chat's (A2).
       const workspacePath = cloudSandboxWorkspacePath(rootId, path);
       if (
         parseDeliverableLocator(workspacePath) !== null ||
@@ -1252,12 +971,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     }
   }
 
-  /**
-   * The web core for a chat's Files (CAN-6093): a Cowork chat's one
-   * `workspace` root, or a repository root `file.roots` listed over it (A2),
-   * which names its web core root. Null keeps the routes. Read after
-   * `pinnedChatId` bound the root.
-   */
   private fileWebCore(rootId: string): WebCoreConnection | null {
     const webCore = this.options.webCore?.() ?? null;
     const binding = this.fileRootBindings.get(rootId);
@@ -1275,11 +988,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
       : null;
   }
 
-  /**
-   * A repository worktree's roots over the web core, one per checkout in the
-   * desktop catalog's order (CAN-6093 A2, desktop parity), or null to keep
-   * its one REST root: no connection, or the listing failed.
-   */
   private repositoryFileRoots(
     worktreeId: string,
     chatId: string,
@@ -1301,7 +1009,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     if (known !== undefined) return known;
     const pending = (async () => {
       const webCore = awaitWebCore === undefined ? now : await awaitWebCore();
-      // Ended without coming online: the one REST root, as before.
       if (webCore === null || webCore.getSnapshot().state !== 'online')
         return null;
       return listCloudFileRootsOverWebCore(webCore, chatId);
@@ -1344,7 +1051,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
       this.invalidateSandboxIndexes(worktreeId);
       this.refreshWorktreeGit(worktreeId, chatId);
     }
-    // A route answers workspace paths; the web core answers the root's own.
     const rooted = (path: string): string =>
       webCore === null
         ? (cloudSandboxRootRelativePath(rootId, path) ?? path)
@@ -1384,7 +1090,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     );
   }
 
-  /** The port and the chat a pull request command for this row goes through. */
   private pullRequestTarget(
     command: string,
     worktreeLocalId: string,
@@ -1399,13 +1104,7 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     return { port, chatId };
   }
 
-  /** Undefined for a repository worktree with no chat (REG-3022). */
   private preferredChatIdFor(worktreeId: string): string | undefined {
-    // A newly added tab has no harness sandbox yet. Prefer a chat whose
-    // runtime has answered, keeping the existing root (and its downloads)
-    // stable when empty tabs are added. Completed messages cover older Core
-    // transcripts without a harness binding; executionHarness also covers
-    // live answers that have not been reloaded into the transcript yet.
     const state = this.options.shellState;
     const answeredChatIds = new Set(
       state.chatMessages
@@ -1454,8 +1153,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
         ? NO_CHAT_SANDBOX
         : this.requireTerminal().sandboxState(chatId);
     },
-    // Chat membership and hydrated terminal ownership can change after mount.
-    // Account-wide notifications let each panel re-read its current owner.
     subscribeSandboxState: (_worktreeId, listener) =>
       this.requireTerminal().subscribeSandboxState(undefined, listener),
   };
@@ -1482,21 +1179,14 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     return this.options.terminal ? this.terminalControl : null;
   }
 
-  /**
-   * Cloud chats take their shell commands on the cloud command bus
-   * (`useCloudWorkspaces`), so this client refuses the operations.
-   */
   private readonly shell = createRemoteControlShellCommandHandlers((request) =>
     Promise.reject(new Error(`cloud: ${request.type} is not supported`)),
   );
 
   private readonly queryHandlers: QueryHandlers = {
     ...this.shell.queries,
-    // Cloud projects offer worktree bases only, so New Task's branch bases
-    // answer the typed unsupported result instead of reading (CAN-7437).
     'worktree.baseBranches': () =>
       Promise.resolve({ supported: false, branches: [], defaultBranch: null }),
-    // With the flag off, a retiring connection could still be in the ref.
     'catalog.invocables.list': ({ params }) =>
       fetchCloudInvocablesList(
         params,
@@ -1522,24 +1212,17 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
       this.options.terminal
         ? this.options.terminal.getWorktreeState(args)
         : reject('terminal.worktreeState.get')(),
-    // Organization projects (CAN-2944): the web hosts wire these with the
-    // admin tab (CAN-2946); the capability stays unset until then.
     'orgProjects.catalog': reject('orgProjects.catalog'),
-    // CAN-7433: computer-only reads; a cloud chat has no clones, quotas or
-    // organization repository lookup of its own.
     'orgProjects.findRepositoryOwner': reject(
       'orgProjects.findRepositoryOwner',
     ),
     'cloneJobs.list': reject('cloneJobs.list'),
-    // CAN-7442: installed items and plugin installs are a computer's; a cloud
-    // chat has none of its own.
     'installedItems.listStatus': reject('installedItems.listStatus'),
     'providerUsage.get': () =>
       Promise.reject(
         new Error('Provider quotas are unavailable for cloud chats.'),
       ),
     'workspaceContext.get': reject('workspaceContext.get'),
-    // CAN-3706: cloud has no local Personal projects to bring.
     'personalOrganization.projects': reject('personalOrganization.projects'),
     'personalOrganization.operationStatus': reject(
       'personalOrganization.operationStatus',
@@ -1547,6 +1230,8 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     'referencePreview.linearScope': reject('referencePreview.linearScope'),
     'referencePreview.linearIssue': reject('referencePreview.linearIssue'),
     'referencePreview.linearTeams': reject('referencePreview.linearTeams'),
+    'referencePreview.issue': reject('referencePreview.issue'),
+    'referencePreview.issueKeys': reject('referencePreview.issueKeys'),
     'referencePreview.githubScope': reject('referencePreview.githubScope'),
     'referencePreview.githubOrigin': reject('referencePreview.githubOrigin'),
     'referencePreview.github': reject('referencePreview.github'),
@@ -1560,11 +1245,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
         args.before,
       );
       if (conversationHistory === null || conversationHistory === 'v1') {
-        // `null`: a v2 chat whose binding is unready or stale. Load nothing
-        // and keep the caller's cursor so the next attempt resumes from the
-        // same place; falling through would throw on the opaque cursor.
-        // `'v1'`: a v1 chat reads no history on the web (CAN-6924), so no
-        // cursor either.
         const pending = this.targetFor(args.chatId);
         return {
           chatId: args.chatId,
@@ -1765,10 +1445,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
         };
       }
       if (classification?.kind === 'attachments') {
-        // Attachment bytes are served only by the document-preview resolver;
-        // this text bridge cannot read them. Reuse the binary sentinel so any
-        // fallthrough (missing mediaType, non-PDF attachment) renders the
-        // graceful "Unsupported file type" card instead of a raw root-id error.
         throw new Error('Binary files cannot be read.');
       }
       throw new Error(`cloud: unknown file root ${rootId}`);
@@ -1778,7 +1454,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
         args.chatId === undefined
           ? this.worktreeChatIds(args.worktreeId)[0]
           : cloudExternalIdOf(args.chatId);
-      // A chat-less repository worktree has no sandbox to resolve against.
       if (chatId === undefined) return null;
       const fileRootLocalId = cloudSandboxFileRootId(args.worktreeId, chatId);
       this.bindSandboxRoot(
@@ -1788,8 +1463,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
         chatId,
       );
       const roots = await this.repositoryFileRoots(args.worktreeId, chatId);
-      // Over the web core (A3), a Cowork chat's link or a listed repository
-      // worktree's lands on the root that holds it, with no route.
       const webCore =
         roots === null
           ? this.fileWebCore(fileRootLocalId)
@@ -1817,8 +1490,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
         href: args.href,
       });
       if (relativePath === null) return null;
-      // The route answers a workspace path: a repository worktree's roots
-      // over the web core (A2) take it under the root that holds it.
       if (roots === null) return { fileRootLocalId, relativePath };
       const rootIds = roots.map((root) =>
         cloudSandboxFileRootId(args.worktreeId, chatId, root),
@@ -1833,8 +1504,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
       return { fileRootLocalId: holder, relativePath: rooted };
     },
     'diff.read': async (args) => {
-      // Repository worktrees only, and only once the reader is enabled
-      // (REG-3024); Cowork tasks have no checkout to diff.
       if (
         this.options.cloudChangedFilesEnabled !== true ||
         !isCloudRepositoryWorktree(this.options.shellState, args.worktreeId)
@@ -1849,8 +1518,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     },
     'file.roots': async (args) => {
       const fileChatId = this.preferredChatIdFor(args.worktreeId);
-      // A chat-less repository worktree (REG-3022) lists one root bound to no
-      // chat, which only the saved-deliverables fallback can answer.
       const sandboxRootId =
         fileChatId === undefined
           ? chatlessSandboxFileRootId(args.worktreeId)
@@ -1868,13 +1535,10 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
       const absolutePath =
         this.sandboxAbsolutePathByWorktree.get(args.worktreeId) ??
         CLOUD_SANDBOX_FALLBACK_ABSOLUTE_PATH;
-      // With the web core, one root per checkout, as on the desktop (A2).
       const roots =
         fileChatId === undefined
           ? null
           : await this.repositoryFileRoots(args.worktreeId, fileChatId);
-      // The chat may have closed (or changed) while the roots were listed:
-      // list again for the current chat rather than bind roots to a gone one.
       if (
         fileChatId !== undefined &&
         this.preferredChatIdFor(args.worktreeId) !== fileChatId
@@ -1919,11 +1583,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
         throw new Error(`cloud: unknown file root ${args.fileRootLocalId}`);
       const rootId = args.fileRootLocalId;
       const parsed = classifyCloudFileRootId(rootId);
-      // A mention's query, or quick-open's empty one, searches the root over
-      // the web core (A4).
-      // Only a live connection searches: a connecting, dropped or refused one,
-      // or a read that fails on it, reads the route's index, so a failure is
-      // never cached as the root's index.
       const fileCore = this.fileWebCore(rootId);
       const searchCore =
         fileCore?.getSnapshot().state === 'online' ? fileCore : null;
@@ -1931,8 +1590,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
         const needle = (args.q ?? '').toLowerCase();
         const limit = Math.max(1, Math.min(args.limit ?? 25_000, 25_000));
         const query = rootSearchQuery(parsed.fileRoot?.mountPath ?? '', needle);
-        // A query names workspace paths, as the mention search shows them: a
-        // query the mount widened is filtered by the whole one, page by page.
         try {
           const found = await searchCloudFilesOverWebCore(
             searchCore,
@@ -1954,8 +1611,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
             truncated: found.truncated,
           };
         } catch (error) {
-          // The web core's answer about the files (missing, asleep, out of
-          // credit) stands; a dropped, cancelled or failed read does not.
           if (
             error instanceof CloudFileRequestError &&
             error.status < 500 &&
@@ -1964,8 +1619,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
             throw error;
         }
       }
-      // One index per sandbox, kept on the workspace's root: a repository
-      // root keeps its own files, re-rooted, and not a deeper root's.
       const fileRoot = parsed?.fileRoot;
       const snapshot = await this.loadSandboxFileIndex(
         fileRoot === undefined || parsed === null || parsed.chatId === null
@@ -1973,8 +1626,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
           : cloudSandboxFileRootId(parsed.worktreeLocalId, parsed.chatId),
         args.refresh === true,
       );
-      // Deeper roots come from this root's own (revision-keyed) listing,
-      // never from shared state an older answer could overwrite.
       const siblings =
         fileRoot === undefined || parsed === null || parsed.chatId === null
           ? null
@@ -2003,7 +1654,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
                 : [relative];
             });
       const needle = (args.q ?? '').toLowerCase();
-      // A query names workspace paths, as the mention search shows them.
       const matched = paths.filter((path): boolean =>
         cloudSandboxWorkspacePath(rootId, path).toLowerCase().includes(needle),
       );
@@ -2017,7 +1667,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     'file.directory': async (args, options) => {
       const classification = classifyCloudFileRootId(args.repoId);
       if (classification?.kind === 'sandbox') {
-        // A shared chat's sandbox is its owner's: the files route refuses the viewer.
         if (
           options?.background === true &&
           this.isSharedProject(args.projectId)
@@ -2029,17 +1678,11 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
             ? this.nextSandboxRootRequestGeneration(args.worktreeId)
             : undefined;
         const params = new URLSearchParams({
-          // Core forwards the path verbatim and the runner rejects '' as
-          // outside the workspace; '.' is its normalized root selector.
           path: cloudSandboxWorkspacePath(args.repoId, args.relativeDir) || '.',
           depth: '0',
           limit: '2000',
           wake: String(args.wake === true),
         });
-        // A background listing only learns the sandbox's absolute path, which
-        // the web core never carries, so the workspace's keeps the route (a
-        // Cowork root or a repository worktree's ''-mounted one, A7). A child
-        // root's path is derived from it.
         const webCore =
           options?.background === true &&
           (classification.fileRoot?.mountPath ?? '') === ''
@@ -2057,8 +1700,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
                       },
                     }
                   : undefined,
-                // Foreground File Explorer loads also use wake=false. Only an
-                // explicit background request may use the short hydration deadline.
                 options?.background === true && args.wake !== true
                   ? { timeoutMs: CLOUD_FILE_DIRECTORY_TIMEOUT_MS }
                   : undefined,
@@ -2070,14 +1711,10 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
                 args.wake === true,
                 classification.fileRoot?.fileRootId,
               );
-        // A route lists workspace paths; a repository root's are its own.
         const rooted = (path: string): string =>
           webCore === null
             ? (cloudSandboxRootRelativePath(args.repoId, path) ?? path)
             : path;
-        // The request's own `relativeDir` is the authoritative root check;
-        // core echoes the runner-normalized '.' for root listings, which
-        // portal consumers read back under the ''-root convention.
         const absolutePath =
           args.relativeDir === '' &&
           (classification.fileRoot?.mountPath ?? '') === '' &&
@@ -2116,8 +1753,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
       throw new Error(`cloud: unknown file root ${args.repoId}`);
     },
     'plan.get': reject('plan.get'),
-    // Failed-turn retry is a paired computer's (CAN-7435); cloud chats leave
-    // `chatFailureRetry` unset.
     'chat.checkFailedTurnRetry': reject('chat.checkFailedTurnRetry'),
     'workspace.claudeMd.get': reject('workspace.claudeMd.get'),
     'workspace.scripts.get': async (args) => {
@@ -2147,17 +1782,11 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     'appAdvisor.settings.get': reject('appAdvisor.settings.get'),
     'appAdvisor.chats': reject('appAdvisor.chats'),
     'worktree.activity': reject('worktree.activity'),
-    // Cloud chats report `chatVisuals` off; visuals are a computer's.
     'chat.readVisual': reject('chat.readVisual'),
-    // Cloud chats keep no tip dismissals; `onboardingTips` stays unset.
     'onboardingTips.get': reject('onboardingTips.get'),
     'claudeMods.get': reject('claudeMods.get'),
-    // Cloud chats keep no suggestion preferences; `suggestions` stays unset.
     'suggestions.get': reject('suggestions.get'),
-    // See the command-side note: gated off by capability, never dispatched.
     'turnFeedback.list': reject('turnFeedback.list'),
-    // Account-level, so it uses the session route rather than the cloud
-    // workspace transport (CAN-2334).
     'account.installUpdateEmails.get': () => loadInstallUpdateEmailPreference(),
     'account.artifactShareEmails.get': () => loadArtifactShareEmailPreference(),
   };
@@ -2204,7 +1833,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
         () => !this.disposed,
         this.groupsChanged,
       );
-      // Members are chats; resolve them onto the rows the sidebar shows.
       const groups =
         scope.appAdvisor === true
           ? []
@@ -2331,8 +1959,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
       this.options.queueSteer?.(args) ?? reject('chat.queue.steer')(),
     'chat.inputDelivery': (args) =>
       this.options.inputDelivery?.(args) ?? reject('chat.inputDelivery')(),
-    // A paired computer's plan review and failed-turn retry (CAN-7435);
-    // cloud chats leave `planProposalReview` and `chatFailureRetry` unset.
     'chat.resolvePlanExit': reject('chat.resolvePlanExit'),
     'chat.retryFailedTurn': reject('chat.retryFailedTurn'),
     'chat.queue.set_edit_lock': (args) =>
@@ -2442,10 +2068,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
                 classifyCloudFileRootId(rootId)?.fileRoot?.fileRootId,
               );
       } catch (error) {
-        // Only a conditional write's 409 / FILE_CONFLICT is a stale-version
-        // refusal; the same code on a create-only write is a collision, and
-        // other 409 codes (sandbox lifecycle) are unrelated failures. A web
-        // core save is always conditional.
         if (
           (webCore !== null || 'expectedMtimeMs' in body) &&
           error instanceof CloudFileRequestError &&
@@ -2458,7 +2080,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
       }
       this.invalidateSandboxIndexes(args.worktreeId);
       this.refreshWorktreeGit(args.worktreeId, chatId);
-      // A route answers the workspace path; the preview is the root's.
       const path =
         webCore === null
           ? (cloudSandboxRootRelativePath(rootId, result.path) ?? result.path)
@@ -2485,27 +2106,20 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
         args.taskId,
         this.options.webCore?.(),
       ),
-    // Cloud deletion keeps no desktop lifecycle journal (CAN-5335).
     'lifecycleJournal.inspect': reject('lifecycleJournal.inspect'),
     'lifecycleJournal.quarantine': reject('lifecycleJournal.quarantine'),
-    // Cloud worktrees have no desktop discard (CAN-5336).
     'worktree.recovery.list': reject('worktree.recovery.list'),
     'worktree.recovery.resolve': reject('worktree.recovery.resolve'),
     'worktree.recovery.finish': reject('worktree.recovery.finish'),
     'worktree.recovery.setAside': reject('worktree.recovery.setAside'),
     'worktree.discard.describe': reject('worktree.discard.describe'),
     'worktree.discard': reject('worktree.discard'),
-    // Cloud deletion has no desktop deletion discard (CAN-5337).
     'workspace.delete.discard.describe': reject(
       'workspace.delete.discard.describe',
     ),
     'workspace.create': reject('workspace.create'),
     'workspace.update': reject('workspace.update'),
-    // Deletion retention is a desktop project setting (CAN-7438).
     'workspace.setArchiveRetention': reject('workspace.setArchiveRetention'),
-    // Archive, not delete: cloud workspaces are soft-archived server-side (the
-    // Core sandbox's sessions and transcripts are paid-for history). Still
-    // rejects when no host delegate was supplied — see `archiveWorkspace`.
     'workspace.delete': async (
       args: CommandMap['workspace.delete']['args'],
     ): Promise<void> => {
@@ -2544,8 +2158,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     ): Promise<void> => {
       const update = this.options.updateWorktree;
       if (!update) throw new Error('cloud: worktree.update is not supported');
-      // Only a repository worktree tracks a base branch; anywhere else the
-      // edit would be dropped, so it is refused instead.
       if (
         args.trackedBaseBranch !== undefined &&
         !isCloudRepositoryWorktree(this.options.shellState, args.worktreeId)
@@ -2557,8 +2169,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
       args: CommandMap['worktree.archive']['args'],
     ): Promise<void> => {
       const archive = this.options.archiveWorktree;
-      // The archive delegate retires a Cowork task, or archives a repository
-      // worktree through its own lifecycle (REG-3022 C7).
       if (!archive) {
         throw new Error('cloud: worktree.archive is not supported');
       }
@@ -2585,7 +2195,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
         attachmentId: args.attachmentId,
         webCore: this.options.webCore?.() ?? null,
       }),
-    // Cloud secret requests go through `core.chat.secretRequest.submit`.
     'chat.secretRequest.settle': reject('chat.secretRequest.settle'),
     'onboardingTips.update': reject('onboardingTips.update'),
     'claudeMods.update': reject('claudeMods.update'),
@@ -2647,21 +2256,14 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     'hook.cancel': reject('hook.cancel'),
     'pipeline.run': reject('pipeline.run'),
     'pipeline.cancel': reject('pipeline.cancel'),
-    // The shared action row (REG-3025): the port maps each action to its
-    // route and refuses the ones cloud does not implement.
     'pr.action': async (args) => {
       const target = this.pullRequestTarget('pr.action', args.worktreeLocalId);
       try {
         await target.port.action(target.chatId, args.worktreeLocalId, args);
       } finally {
-        // A failed or cancelled chain can still have committed an earlier step.
         this.refreshWorktreeGit(args.worktreeLocalId);
       }
     },
-    // Pull requests of a repository worktree (REG-3025): the server routes
-    // are per chat, so a chat-less worktree has none to address. Cloud
-    // writes the title and body itself (the shared content policy), so the
-    // payload's own `title` / `body` are not sent.
     'pr.create': async (args) => {
       const target = this.pullRequestTarget('pr.create', args.worktreeLocalId);
       const base = this.options.shellState.worktrees.find(
@@ -2678,15 +2280,7 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
       await target.port.refresh(target.chatId, args.worktreeLocalId);
     },
     'plan.update': reject('plan.update'),
-    // Cloud chats have no GitHub CLI; the star prompt opens the URL instead.
     'sourceRepository.star': reject('sourceRepository.star'),
-    // Turn feedback (CAN-1521) has no cloud storage: ratings live only behind
-    // `/api/v1/feedback/turns`, and this client has no transport wired to it.
-    // (Those endpoints do accept a Better Auth session principal since
-    // CAN-1957, so the old "a browser session holds no API key" reason no
-    // longer applies — the work simply has not been done.) Same posture as the
-    // web relay — WEB_CAPABILITIES omits `turnFeedback`, which is
-    // default-deny, so the shared UI renders no control and never dispatches.
     'turnFeedback.rate': reject('turnFeedback.rate'),
     'turnFeedback.detail': reject('turnFeedback.detail'),
     'turnFeedback.clear': reject('turnFeedback.clear'),
@@ -2698,15 +2292,12 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
 
   private readonly subscribeHandlers: SubscribeHandlers = {
     'delegation.lifetimeChanged': () => (): void => {},
-    // Cloud chats load no Claude Mods, so they have no Mod surface.
     'claudeMods.surface': () => (): void => {},
     'appAdvisor.changed': () => (): void => {},
     'worktree.activityChanged': () => (): void => {},
     'chat.transientRetry': () => (): void => {},
     'chat.gatewayTurnFailed': () => (): void => {},
-    // A cloud chat has no Add project clones (CAN-7433).
     'cloneJobs.changed': () => (): void => {},
-    // Nor installed items of its own (CAN-7442).
     'installedItems.changed': () => (): void => {},
     'terminal.output': (handler, filter) =>
       this.options.terminal?.subscribe('terminal.output', handler, filter) ??
@@ -2725,15 +2316,11 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     'org-projects.setup-progress': () => (): void => {},
     'scriptActions.changed': () => (): void => {},
     'connection.status': (handler) => {
-      // Emit asynchronously so subscribers finish wiring before the first
-      // event lands (mirrors the portal multiplexer's microtask emit).
       queueMicrotask(() => {
         handler({ status: 'active', occurredAt: new Date().toISOString() });
       });
       return (): void => {};
     },
-    // Inert — the cloud snapshot only changes when the page itself refetches
-    // chats and rebuilds the client.
     'session.snapshot-stale': () => (): void => {},
     'onboardingTips.changed': () => (): void => {},
     'chat.message': (handler) => {
@@ -2771,45 +2358,23 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     return this.subscribeHandlers[name](handler, filter);
   }
 
-  /**
-   * Core chat ids of every chat rendered on a worktree (owner + tabs). The
-   * snapshot holds `cloud:`-namespaced ids; anything addressing Core needs
-   * the external ids back.
-   */
   private worktreeChatIds(worktreeLocalId: string): readonly string[] {
     const ids = this.options.shellState.chatSummaries
       .filter((summary) => summary.worktreeLocalId === worktreeLocalId)
       .map((summary) => cloudExternalIdOf(summary.chatId))
-      // Newest-first within the worktree; file.roots prefers answered chats.
       .reverse();
     if (ids.length > 0) return ids;
-    // A Cowork row is its task chat, so its own id addresses it before the
-    // summary lands, and so does a row the projection does not carry. A
-    // repository row (REG-3022) is a `CloudWorktree`, whose id names no chat:
-    // with every tab closed it has none. Told apart by the project's type,
-    // never by the row's branch (R34).
     return isCloudRepositoryWorktree(this.options.shellState, worktreeLocalId)
       ? []
       : [cloudExternalIdOf(worktreeLocalId)];
   }
 
-  /**
-   * The chat a sidebar group lists for a row: the server keys membership by
-   * chat, a repository worktree's root chat (R33), not by worktree.
-   */
   private groupMemberId(itemId: string): string {
     const chatId = cloudWorktreeOwnerChatId(this.options.shellState, itemId);
     if (chatId === undefined) throw new Error(CHATLESS_WORKTREE_MESSAGE);
     return chatId;
   }
 
-  /**
-   * A `deliverables/.by-id/…` locator names a durable deliverable, not a
-   * sandbox path: the fallback listing hands it out while the sandbox is not
-   * awake (REG-2924). Served from the deliverables API so it reads without a
-   * wake, and refused for chats outside the worktree so a crafted locator
-   * cannot read another task's files.
-   */
   private async readDeliverable(
     args: QueryMap['file.read']['args'],
     locator: DeliverableLocator,
@@ -2873,7 +2438,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
   private pinnedChatId(rootId: string): string {
     const binding = this.fileRootBindings.get(rootId);
     if (binding === undefined) {
-      // A chat-less root: not-ready, so the explorer serves saved copies.
       const parsed = classifyCloudFileRootId(rootId);
       if (parsed?.kind === 'sandbox' && parsed.chatId === null)
         throw chatlessSandboxError();
@@ -2940,11 +2504,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     }
   }
 
-  /**
-   * Where a chat's frames belong on the shell. Tab chats live on another
-   * chat's worktree, so route with the summary's real workspace/worktree ids
-   * or the store slices them onto a surface nothing renders.
-   */
   private targetFor(chatId: string): CloudStreamTarget {
     const summary = this.options.shellState.chatSummaries.find(
       (candidate) => candidate.chatId === chatId,
@@ -3014,9 +2573,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
       }
       return;
     }
-    // A very fast turn can settle before its receipt lands. Re-emit that
-    // completed timer with the pick instead of stashing it for a turn that
-    // will never open.
     const settled = this.settledTurns.get(chatId);
     if (
       settled !== undefined &&
@@ -3035,8 +2591,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
       }
       return;
     }
-    // A receipt for a turn that already settled is never consumed; keep the
-    // map bounded to the few turns that can be in flight at once.
     if (this.pendingAutoRouting.size >= MAX_PENDING_AUTO_ROUTING) {
       const oldest = this.pendingAutoRouting.keys().next();
       if (oldest.done !== true) this.pendingAutoRouting.delete(oldest.value);
@@ -3048,7 +2602,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     return this.openTurns.has(chatId);
   }
 
-  /** Close the chat's open turn timer, if the send path opened one. */
   private settleTurn(chatId: string, status: CloudTurnTerminalStatus): void {
     const turn = this.openTurns.get(chatId);
     if (!turn) return;
@@ -3094,8 +2647,6 @@ class CloudCanopyClientImpl implements CloudCanopyClient {
     this.sandboxIndexes.clear();
     this.selectedSandboxRoots.clear();
     this.repositoryRootLists.clear();
-    // Open turns are NOT settled here: a synthetic "completed" for a turn
-    // still running would tell the user it finished.
     this.openTurns.clear();
     this.pendingAutoRouting.clear();
     this.settledTurns.clear();
@@ -3207,7 +2758,6 @@ async function cloudFileFetch<T>(
   }
 }
 
-/** Encode arbitrarily large Unicode text without spreading a megabyte array. */
 function utf8ToBase64(content: string): string {
   const bytes = new TextEncoder().encode(content);
   const pieces: string[] = [];
@@ -3229,12 +2779,6 @@ export function createCloudCanopyClient(
   return new CloudCanopyClientImpl(options);
 }
 
-/**
- * The repository worktrees whose published roots are the one REST root a
- * chat's listing falls back to (CAN-6093): listed before the connection came
- * online, so the host lists them again once it is. A chat-less root has no
- * web core roots to find.
- */
 export function cloudFileRootsToRelist(
   roots: readonly RemoteControlFileRootEntity[],
   shellState: RemoteControlSessionShellState,
@@ -3252,10 +2796,6 @@ export function cloudFileRootsToRelist(
   });
 }
 
-/**
- * List roots through the real client query so its root-to-chat pin is created,
- * then adapt the neutral projections into the shell entity shape.
- */
 export async function listCloudFileRootsForShell(
   client: CloudCanopyClient,
   args: { readonly projectId: string; readonly worktreeId: string },

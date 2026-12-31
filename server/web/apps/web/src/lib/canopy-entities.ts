@@ -7,11 +7,6 @@ import type { OrganizationRole } from '@/lib/teams/types';
 export type OrganizationApiItem = CanopyOrganizationSummary;
 export type OrganizationTeamApiItem = CanopyTeamSummary;
 
-/**
- * Project an organization for the desktop wire. `role` is the caller's
- * membership role (CAN-2940) and is emitted only when known; organizations
- * embedded in a team summary never carry one.
- */
 export function toOrganizationApiItem(
   organization: {
     externalId: string;

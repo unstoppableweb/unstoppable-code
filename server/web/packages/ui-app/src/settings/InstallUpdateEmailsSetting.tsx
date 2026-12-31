@@ -33,16 +33,11 @@ const DESCRIPTION = `When a skill or ${WORKFLOW_ITEM_LABEL.toLowerCase()} you in
 
 const noop = (): void => undefined;
 
-/**
- * The setting's row, a plain settings row so it sits in any settings box as
- * one of its rows; `control` is absent while the value is unknown.
- */
 function InstallUpdateEmailsRow({
   control,
   failure = null,
 }: {
   readonly control?: ReactNode;
-  /** A failed load or save: it takes the subtitle's place. */
   readonly failure?: SettingsRowFailure | null;
 }): JSX.Element {
   return (
@@ -77,43 +72,26 @@ function InstallUpdateEmailsRow({
 
 export type InstallUpdateEmailState =
   | { readonly kind: 'loading' }
-  // The load failed, so there is no real value to show or write.
   | {
       readonly kind: 'locked';
       readonly failure: SettingsFailure;
-      /** Try again is reading the value again; the failure stays meanwhile. */
       readonly retrying: boolean;
     }
   | {
       readonly kind: 'ready';
-      /** Always the server's value, never the requested one. */
       readonly enabled: boolean;
       readonly saving: boolean;
-      /** The value a failed save asked for, kept so Retry can resend it. */
       readonly failedRequest: boolean | null;
-      /** The failed save (our sentence and its details); null when nothing failed. */
       readonly failure: SettingsFailure | null;
     };
 
-/** What {@link useInstallUpdateEmailPreference} hands the row and its section. */
 export interface InstallUpdateEmailPreferenceController {
-  /** The host reports `installUpdateEmails`; nothing is read otherwise. */
   readonly offered: boolean;
   readonly state: InstallUpdateEmailState;
   readonly toggle: (next: boolean) => void;
   readonly retry: () => void;
 }
 
-/**
- * The account's "Updates to installed items" email preference (CAN-2334),
- * a row of the Notifications page's Email box on desktop and web: read once
- * the host reports `installUpdateEmails`, saved pessimistically. The switch
- * shows the value the server returned, stays disabled while a save is in
- * flight, and keeps the last server value when a save fails. A failed load
- * shows no switch at all, because a switch can only say on or off and either
- * would claim a value nobody read. Split from the row so the Email section
- * can wait for it beside its other reads.
- */
 export function useInstallUpdateEmailPreference(): InstallUpdateEmailPreferenceController {
   const client = useCanopyClient();
   const offered = client.capabilities.installUpdateEmails === true;
@@ -121,7 +99,6 @@ export function useInstallUpdateEmailPreference(): InstallUpdateEmailPreferenceC
     kind: 'loading',
   });
   const mounted = useRef(true);
-  // Rendered state lags a burst of clicks; this does not.
   const saveInFlight = useRef(false);
 
   useEffect(() => {
@@ -133,8 +110,6 @@ export function useInstallUpdateEmailPreference(): InstallUpdateEmailPreferenceC
 
   const load = useCallback((): void => {
     if (!offered) return;
-    // A retry keeps the failed row in place, with Try again busy, until the
-    // read answers: the row never leaves for the moment the read takes.
     setState((current) =>
       current.kind === 'locked'
         ? { ...current, retrying: true }
@@ -212,8 +187,6 @@ export function useInstallUpdateEmailPreference(): InstallUpdateEmailPreferenceC
   );
 
   const toggle = (next: boolean): void => {
-    // The switch is disabled while saving; `save` also drops a click that
-    // lands before the disabled state renders.
     if (state.kind !== 'ready' || state.saving) return;
     save(next);
   };
@@ -231,11 +204,6 @@ export function useInstallUpdateEmailPreference(): InstallUpdateEmailPreferenceC
   return { offered, state, toggle, retry };
 }
 
-/**
- * The setting's row and its loading skeleton, from the preference
- * {@link useInstallUpdateEmailPreference} read. Nothing unless the host
- * offers the setting.
- */
 export function InstallUpdateEmailsPreferenceRow({
   preference,
 }: {

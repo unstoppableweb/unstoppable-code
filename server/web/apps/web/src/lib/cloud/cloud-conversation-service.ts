@@ -90,8 +90,6 @@ export async function discoverOwnedConversation(
   }
   return {
     sessionId: session.id,
-    // Published Core omits the field for persisted v1 sessions. Only this
-    // successful authenticated read may apply that compatibility convention.
     protocolVersion: session.protocolVersion ?? 1,
   };
 }
@@ -119,7 +117,6 @@ export async function acceptedClientRequest(
   clientRequestId: string,
   options?: {
     readonly newestPageOnly?: boolean;
-    /** A bounded read stops at the command, and throws past its budget. */
     readonly budget?: HistoryReadBudget;
   },
 ): Promise<{
@@ -221,11 +218,6 @@ export async function acceptedClientRequest(
   };
 }
 
-/**
- * The v2 turn the session `chat` left accepted under the request id,
- * answered on the chat's current session so a page bound to either session
- * can settle it: the turn is history there, older than any snapshot's state.
- */
 export async function acceptedTurnInEarlierSession(
   chat: OwnedChat,
   clientRequestId: string,
@@ -252,12 +244,6 @@ export async function acceptedTurnInEarlierSession(
   };
 }
 
-/**
- * What an earlier session of `chat` did with `clientRequestId`: the turn it
- * accepted, `null` once it ended without accepting it, or `'open'` while it
- * can still accept it. The status is read before the history, so a session
- * that had ended cannot accept the request after the history was read.
- */
 export async function priorSessionTurn(
   chat: OwnedChat,
   sessionId: string,
@@ -275,7 +261,6 @@ export async function priorSessionTurn(
   return isTerminalChatSessionStatus(session.status) ? null : 'open';
 }
 
-/** A history cursor this server did not mint, or for another chat's history. */
 export class CloudConversationCursorError extends Error {
   constructor() {
     super('invalid cursor');
@@ -283,20 +268,11 @@ export class CloudConversationCursorError extends Error {
   }
 }
 
-/**
- * Prefix of a history cursor across a chat's session chain (REG-3022 C3).
- * Core's own cursor is HMAC-bound to one session; this one names the session
- * of the chain it continues in, Core's cursor there, and the snapshot state
- * version the client pages under.
- */
 const CHAINED_HISTORY_CURSOR_PREFIX = 'chain1.';
 
 const ChainedHistoryCursor = z.object({
-  /** A session of the chat's chain, checked against the server's chain. */
   s: z.string().min(1),
-  /** Core's cursor within that session; null for its newest page. */
   c: z.string().min(1).nullable(),
-  /** The state version of the snapshot the client pages under. */
   v: z.string().regex(/^\d+$/),
 });
 
@@ -309,7 +285,6 @@ function encodeChainedHistoryCursor(cursor: ChainedHistoryCursorV1): string {
   );
 }
 
-/** Null for a cursor without the prefix (Core's own); throws when unreadable. */
 function decodeChainedHistoryCursor(
   cursor: string,
 ): ChainedHistoryCursorV1 | null {
@@ -330,10 +305,6 @@ function decodeChainedHistoryCursor(
   return parsed.data;
 }
 
-/**
- * The cursor after a page of the chain's session at `index`: Core's next
- * page there, else the newest page of the session before it, else none.
- */
 function nextChainedHistoryCursor(
   sessions: readonly string[],
   index: number,
@@ -357,7 +328,6 @@ function nextChainedHistoryCursor(
     : encodeChainedHistoryCursor({ s: earlier, c: null, v: stateVersion });
 }
 
-/** Core's history page size when a request names none. */
 const CORE_CONVERSATION_DEFAULT_LIMIT = 100;
 
 function isHistoryPage(
@@ -366,7 +336,6 @@ function isHistoryPage(
   return value['@type'] === 'agent_conversation_history_page';
 }
 
-/** An earlier session that is gone or never spoke v2: its history ends. */
 function earlierHistoryUnavailable(error: unknown): boolean {
   return (
     error instanceof CoreApiError &&
@@ -375,21 +344,12 @@ function earlierHistoryUnavailable(error: unknown): boolean {
   );
 }
 
-/** The chain a v2 read pages through, with no read for an unlinked chat. */
 function conversationChain(
   chat: OwnedChat,
 ): ChatTranscriptChain | Promise<ChatTranscriptChain> {
   return knownChatTranscriptChain(chat) ?? chatTranscriptChain(chat);
 }
 
-/**
- * An earlier session's rows, marked with their `historySegment` (-1 for the
- * session before the current one, and so on): message sequences and queue
- * orders restart in every session, so the client orders by segment first.
- * A turn that session still had queued or running ended with the rebuild:
- * it reads INTERRUPTED, so its prompt stays visible, as in the v1
- * transcript, and is never taken for the chat's active or queued turn.
- */
 function earlierSessionRows(
   page: ConversationSnapshot | ConversationHistoryPage,
   distance: number,
@@ -410,11 +370,6 @@ function earlierSessionRows(
   };
 }
 
-/**
- * Marks the newest row of each earlier session whose tool details could not
- * be read whole (`historyToolActivityIncomplete`), so the client says so
- * after it instead of showing its tool calls without details.
- */
 function withToolActivityIncomplete(
   messages: readonly ConversationMessage[],
   sessions: readonly string[],
@@ -440,10 +395,6 @@ function withToolActivityIncomplete(
   );
 }
 
-/**
- * The oldest row of a read that reached the end of a chain cut at its bound
- * says older history is unavailable, so the client never ends it silently.
- */
 function withHistoryIncomplete(
   messages: readonly ConversationMessage[],
   chain: ChatTranscriptChain,
@@ -456,14 +407,6 @@ function withHistoryIncomplete(
   return [{ ...oldest, historyIncomplete: true }, ...rest];
 }
 
-/**
- * The snapshot of a chained chat: the current session's own (lifecycle,
- * queue, stream and state version stay that session's alone), filled from
- * the sessions before it when it holds fewer than the page's messages, newest
- * session first and returned in transcript order, so a transcript right
- * after a rebuild still shows the conversation before it. `sessions` names
- * the sessions whose rows it returns, oldest first.
- */
 async function chainedConversationSnapshot(
   chat: OwnedChat,
   chain: ChatTranscriptChain,
@@ -507,7 +450,6 @@ async function chainedConversationSnapshot(
     snapshot,
     stateVersion,
   );
-  // Read newest session first; returned oldest first.
   let historyIncomplete = false;
   const filled: {
     readonly sessionId: string;
@@ -529,7 +471,6 @@ async function chainedConversationSnapshot(
         historyCursor = null;
         break;
       }
-      // Transient: the snapshot stands, and the next page retries here.
       historyCursor = encodeChainedHistoryCursor({
         s: sessionId,
         c: null,
@@ -578,36 +519,54 @@ async function chainedConversationSnapshot(
 
 interface SnapshotReadOptions {
   readonly limit?: number;
-  /** History rows to skip from the oldest, for a chat on one session (REG-3112). */
   readonly offset?: number;
-  /**
-   * A transcript page's position window: honoured for a chat on one session
-   * only; a chained chat's snapshot is read as without it, and says `chained`.
-   */
   readonly positional?: true;
-  /** Tool activity already read for this chat, kept across smaller pages (CAN-6924). */
   readonly activityReads?: ChatActivityReads;
+  readonly activity?: boolean;
 }
 
-/**
- * The chat's v2 snapshot and the durable tool activity of exactly the
- * sessions its rows come from (REG-3022 C3). The chain is computed once and
- * shared by both reads; an unlinked chat costs no chain read, and its Core
- * snapshot and tool feed are read together as before.
- */
-export async function loadOwnedConversationSnapshot(
-  chat: OwnedChat,
-  options: SnapshotReadOptions = {},
-): Promise<{
+interface LoadedConversationSnapshot {
   readonly snapshot: ConversationSnapshot;
   readonly taskErrors?: readonly CloudAgentTaskError[];
   readonly toolActivity: readonly CloudChatToolActivity[];
   readonly keptSettingsWarnings?: readonly CloudHarnessWarning[];
   readonly latestCompaction?: ChatToolActivityRead['latestCompaction'];
-  /** The chat spans more than one Core session (a rebuilt worktree). */
   readonly chained?: true;
-}> {
+}
+
+type ConversationState = Pick<
+  ConversationSnapshot,
+  | 'sessionId'
+  | 'stateVersion'
+  | 'eventAfter'
+  | 'streamResume'
+  | 'activeExecution'
+  | 'turns'
+  | 'backgroundWork'
+  | 'wakeParked'
+>;
+
+const NO_TOOL_ACTIVITY: ChatToolActivityRead = {
+  toolActivity: [],
+  incompleteSessionIds: [],
+};
+
+export async function loadOwnedConversationSnapshot(
+  chat: OwnedChat,
+  options: { readonly limit?: number; readonly activity: false },
+): Promise<{ readonly snapshot: ConversationState }>;
+export async function loadOwnedConversationSnapshot(
+  chat: OwnedChat,
+  options?: SnapshotReadOptions & { readonly activity?: true },
+): Promise<LoadedConversationSnapshot>;
+export async function loadOwnedConversationSnapshot(
+  chat: OwnedChat,
+  options: SnapshotReadOptions = {},
+): Promise<
+  LoadedConversationSnapshot | { readonly snapshot: ConversationState }
+> {
   const loaded = await loadUnattributedConversationSnapshot(chat, options);
+  if (options.activity === false) return { snapshot: loaded.snapshot };
   return {
     ...loaded,
     snapshot: {
@@ -623,14 +582,8 @@ export async function loadOwnedConversationSnapshot(
 async function loadUnattributedConversationSnapshot(
   chat: OwnedChat,
   options: SnapshotReadOptions,
-): Promise<{
-  readonly snapshot: ConversationSnapshot;
-  readonly taskErrors?: readonly CloudAgentTaskError[];
-  readonly toolActivity: readonly CloudChatToolActivity[];
-  readonly keptSettingsWarnings?: readonly CloudHarnessWarning[];
-  readonly latestCompaction?: ChatToolActivityRead['latestCompaction'];
-  readonly chained?: true;
-}> {
+): Promise<LoadedConversationSnapshot> {
+  const skipActivity = options.activity === false;
   const known = knownChatTranscriptChain(chat);
   const [, chain, agentTasks] = await Promise.all([
     known === undefined ? assertV2(chat) : undefined,
@@ -658,14 +611,20 @@ async function loadUnattributedConversationSnapshot(
         }
         return result;
       })(),
-      readChatToolActivity(
-        chat,
-        [chat.coreAgentSessionId],
-        options.activityReads,
-      ),
-      // A Core continue leaves one transcript session whose copied history's
-      // tool events stay in the sessions it copied from (CAN-6276).
-      readForkSourceToolActivity(chat, chain.sessionIds, options.activityReads),
+      skipActivity
+        ? NO_TOOL_ACTIVITY
+        : readChatToolActivity(
+            chat,
+            [chat.coreAgentSessionId],
+            options.activityReads,
+          ),
+      skipActivity
+        ? []
+        : readForkSourceToolActivity(
+            chat,
+            chain.sessionIds,
+            options.activityReads,
+          ),
     ]);
     return {
       snapshot,
@@ -675,15 +634,13 @@ async function loadUnattributedConversationSnapshot(
       latestCompaction: activity.latestCompaction,
     };
   }
-  // shortcut: a chained chat's page window is not read by position (an ended session's left-open rows come back apart from Core's windows), so its pages walk the whole history as before; page it by position once Core returns those rows inline (REG-3154).
   const { snapshot, sessions } = await chainedConversationSnapshot(
     chat,
     chain,
     options.positional === true ? undefined : options.limit,
     agentTasks,
   );
-  // A Core continue copied earlier history without its tool events: those
-  // come from the sessions it copied from (CAN-6276).
+  if (skipActivity) return { snapshot, toolActivity: [] };
   const [tools, forkActivity] = await Promise.all([
     readChatToolActivity(chat, sessions, options.activityReads),
     readForkSourceToolActivity(chat, chain.sessionIds, options.activityReads),
@@ -705,23 +662,9 @@ async function loadUnattributedConversationSnapshot(
   };
 }
 
-/**
- * The chat's v2 conversation (REG-3022 C3). A chat on one session reads
- * exactly as Core serves it. A rebuilt worktree's chat spans sessions (the
- * stored chain the server builds): its snapshot is the current session's,
- * filled from earlier sessions when short (`chainedConversationSnapshot`),
- * and paging back past what it returned continues into the sessions before
- * it. Every cursor handed out then is a chained one, naming its session,
- * which must be on this chat's chain (otherwise
- * `CloudConversationCursorError`). An earlier session's page is presented
- * under the current session's binding and snapshot version, its rows marked
- * with their `historySegment`, and the first page into a session carries
- * that session's tool activity.
- */
 export async function loadOwnedConversation(
   chat: OwnedChat,
   options?: { readonly cursor?: string; readonly limit?: number },
-  /** Tool activity already read for this chat, kept across smaller pages (CAN-6924). */
   activityReads?: ChatActivityReads,
 ): Promise<ConversationSnapshot | ConversationHistoryPage> {
   const loaded = await loadUnattributedConversation(
@@ -770,8 +713,6 @@ async function loadUnattributedConversation(
     ).snapshot;
   }
   if (chained === null) {
-    // Core's own cursor on a chained chat: Core binds it to the current
-    // session, and the next one handed out is chained.
     const page = await getCoreFacade().getAgentConversation(
       chat.accountId,
       chat.coreAgentSessionId,
@@ -831,8 +772,6 @@ async function loadUnattributedConversation(
     distance === 0
       ? { messages: [...result.messages], turns: [...result.turns] }
       : earlierSessionRows(result, distance);
-  // The first page into an earlier session brings that session's tools,
-  // and says so when they could not be read whole.
   const tools =
     distance > 0 && chained.c === null
       ? await readChatToolActivity(chat, [sessionId], activityReads)
@@ -841,7 +780,6 @@ async function loadUnattributedConversation(
   return {
     '@type': 'agent_conversation_history_page',
     protocolVersion: 2,
-    // Every page reads under the current session's binding and snapshot.
     sessionId: chat.coreAgentSessionId,
     snapshotStateVersion:
       distance === 0 && isHistoryPage(result)
@@ -876,26 +814,16 @@ export async function postOwnedConversationTurn(
   chat: OwnedChat,
   input: Omit<ConversationSendInput, 'thinkingEffort'> & {
     readonly thinkingEffort?: CoreThinkingUpdate;
-    /** Context only the model sees; Canopy alone supplies it. */
     readonly hiddenContext?: readonly CloudHiddenContextItem[];
-    /** The agent that sent this turn; the server alone derives it. */
     readonly agentSender?: CloudTurnSender;
   },
   options?: {
     readonly after?: (callback: () => Promise<void>) => void;
     readonly user?: BrowserFeatureFlagUser & { id: number };
-    /** Called once Core accepted the turn; see `postTurn`. */
     readonly onEffect?: () => void;
-    /** Aborts the turn's Core post; see `postTurn`. */
     readonly signal?: AbortSignal;
-    /** The turn's settings are not saved on the chat; see `postTurn`. */
     readonly keepChatSettings?: boolean;
-    /**
-     * The sender can answer secret requests: Core may offer the agent its
-     * secret tools for this turn (agent secret requests).
-     */
     readonly secretRequests?: boolean;
-    /** A scheduled run's turn runs on the state it reconciled (CAN-10104). */
     readonly holdCapabilityState?: boolean;
   },
 ): Promise<ConversationAcceptedTurn> {
@@ -986,8 +914,6 @@ export async function postOwnedConversationTurn(
       return resolved;
     },
   );
-  // Clamped to the levels the turn's own model declares, once that model is
-  // final, so Core never accepts a turn its runner must refuse (CAN-6632).
   const thinkingEffort = await thinkingEffortForTurnModel({
     accountId: chat.accountId,
     chatId: chat.chatId,
@@ -1007,7 +933,6 @@ export async function postOwnedConversationTurn(
     projectId: chat.workspaceId,
     acceptedInputId: input.clientRequestId,
   });
-  // A replay re-posts the sender labels Core accepted; see `replayedCoreSender`.
   const sender =
     attribution.sender === undefined || acceptedRetry === null
       ? attribution.sender
@@ -1086,11 +1011,8 @@ export async function postOwnedConversationTurn(
     ...result,
     modelDefinitionId: modelDefinitionId ?? null,
     modelSelectionMode: authoritativeModelSelectionMode,
-    // The level this turn actually sent, which a clamp may have changed.
     ...(thinkingEffort === undefined ? {} : { thinkingEffort }),
     ...(modelRoutingNotice === undefined ? {} : { modelRoutingNotice }),
-    // Per-turn attribution for the model routing chip, only when the turn
-    // actually runs on the model Auto picked.
     ...(autoRoutedModel !== undefined &&
     autoRoutedModel.autoRoutedModel === modelDefinitionId
       ? { autoRouting: autoRoutedModel }
@@ -1098,13 +1020,11 @@ export async function postOwnedConversationTurn(
   };
 }
 
-/** Core alone owns lease persistence, time and dispatch policy. */
 export async function holdOwnedConversationTurn(
   chat: OwnedChat,
   turnId: string,
   input: QueuedTurnEditHoldInput,
 ): Promise<QueuedTurnEditHoldReceipt | QueuedTurnEditHoldReleaseReceipt> {
-  // Release deliberately stays available after execution support is gone.
   if (input.operation !== 'release') await assertV2(chat);
   return getCoreFacade().queuedTurnEditHold(
     chat.accountId,
@@ -1129,9 +1049,6 @@ export async function commandOwnedConversationTurn(
       operation,
       input,
     );
-  // Promoting a queued turn starts it in the chat's sandbox: in a repository
-  // worktree it runs under the turn's execution claim (REG-3022). Editing or
-  // cancelling a queued turn starts nothing.
   const result =
     operation === 'promote'
       ? await withOwnedChatExecution(

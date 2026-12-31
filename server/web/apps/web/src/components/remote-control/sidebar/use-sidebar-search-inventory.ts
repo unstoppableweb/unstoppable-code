@@ -19,35 +19,18 @@ const EMPTY_SNAPSHOT: SidebarSurfaceProps['snapshot'] = {
 };
 
 export interface SidebarSearchInventory {
-  /** The rows the rail paints: in an organization, its projects only. */
   readonly snapshot: SidebarSurfaceProps['snapshot'];
-  /** The selected context, when contexts are on. */
   readonly context: SidebarSurfaceProps['context'];
-  /**
-   * Every chat in the active context, including projects beyond the rail's
-   * page: what the sidebar search and the search palette list.
-   */
   readonly candidates: readonly SidebarChatSearchResult[];
-  /**
-   * The workspaces the active context shows, so search lists only their
-   * worktrees: in Personal, the rail hides organization-owned projects.
-   */
   readonly contextWorkspaces: SidebarSurfaceProps['snapshot']['workspaces'];
 }
 
-/**
- * The rail's rows and searchable chats for the selected context, read the
- * same way by the rail (`AppSidebar`) and the search palette.
- */
 export function useSidebarSearchInventory(
   value: SidebarValue,
 ): SidebarSearchInventory {
   const { context, catalog } = useRemoteControlOrgProjectCatalog();
   const { enabled: contextEnabled } = useWorkspaceContextOrganizations();
   const baseSnapshot = value.snapshot ?? EMPTY_SNAPSHOT;
-  // The organization sidebar lists the same rows desktop does (CAN-3537):
-  // the real projects, never the catalog. Catalog projects are added from the
-  // Add project dialog, which renders the shared catalog list.
   const snapshot = useMemo(
     () =>
       context === null
@@ -66,7 +49,6 @@ export function useSidebarSearchInventory(
   );
   const linkedPersonalWorkspaceIds =
     value.surfaceProps.linkedPersonalWorkspaceIds;
-  // Search the complete active context, including projects beyond the page.
   const contextWorkspaces = useMemo(
     () =>
       snapshot.workspaces.filter((workspace) =>

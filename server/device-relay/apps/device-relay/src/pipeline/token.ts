@@ -6,14 +6,6 @@ import {
   type PipelineRelayTokenClaims,
 } from '@canopy/protocol/pipeline-relay';
 
-/**
- * Pipeline relay token codec (CAN-6170). A token is
- * `base64url(JSON(claims)) + '.' + base64url(HMAC-SHA256(secret, firstPart))`,
- * the device relay's format with its own claims and its own secret. The web
- * core signs with the same secret; `signPipelineRelayToken` is the reference
- * encoder both sides must agree with.
- */
-
 const BASE64URL_SEGMENT = /^[A-Za-z0-9_-]+$/;
 const HMAC_BYTES = 32;
 

@@ -10,7 +10,6 @@ import { pipelineRun } from './pipeline-run';
 import { pipelineRunCancel } from './pipeline-run-cancel';
 import { pipelineRunGet } from './pipeline-run-get';
 
-/** Content reads, and the cloud pipeline run writes, for the Tasks tool set. */
 export const HOST_CONTENT_TOOLS: readonly ToolDefinition[] = [
   fileList,
   fileRead,

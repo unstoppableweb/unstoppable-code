@@ -5,15 +5,8 @@ import {
   type VoiceCallPeerEvents,
 } from './voice-call-peer';
 
-/** How much of the meter ordinary speech fills, as on desktop. */
 const LEVEL_SCALE = 6;
 
-/**
- * Reads a stream's loudness for the voice meters, as the desktop's meter
- * does: the RMS of its waveform, scaled so ordinary speech fills most of the
- * meter. Its analyser is never connected to the context's destination, so
- * metering the computer's voice never plays it a second time.
- */
 class LevelMeter {
   private readonly source: MediaStreamAudioSourceNode;
   private readonly analyser: AnalyserNode;
@@ -27,7 +20,6 @@ class LevelMeter {
     this.samples = new Float32Array(this.analyser.fftSize);
   }
 
-  /** The level now, or null when the stream reads as pure silence. */
   level(): number | null {
     this.analyser.getFloatTimeDomainData(this.samples);
     let sum = 0;
@@ -41,23 +33,13 @@ class LevelMeter {
   }
 }
 
-/**
- * {@link VoiceCallPeer} over the browser's WebRTC (CAN-8620), as the phone's
- * `WebRtcVoicePeer` is over flutter_webrtc: Opus over DTLS-SRTP, with the
- * browser's echo cancellation, noise suppression and gain control on the
- * microphone so the computer's voice from the speakers is not heard back as
- * the person speaking. ICE servers, TURN included, are the computer's for
- * this call; the browser never holds a TURN secret of its own.
- */
 export function createWebRtcVoicePeer(
   events: VoiceCallPeerEvents,
 ): VoiceCallPeer {
   let connection: RTCPeerConnection | null = null;
   let microphone: MediaStream | null = null;
   let meter: LevelMeter | null = null;
-  /** The computer's voice, metered from the stream the speaker plays. */
   let outputMeter: LevelMeter | null = null;
-  /** One audio graph for both meters, closed with the call. */
   let audio: AudioContext | null = null;
   let speaker: HTMLAudioElement | null = null;
   let closed = false;
@@ -65,16 +47,11 @@ export function createWebRtcVoicePeer(
   const audioContext = (): AudioContext => {
     if (audio === null) {
       audio = new AudioContext();
-      // Started after the click's awaits; resuming keeps it reading.
       void audio.resume().catch(() => undefined);
     }
     return audio;
   };
 
-  /**
-   * The computer's voice level as its receiver reports it, for a browser
-   * whose Web Audio reads a remote stream as silence (Safari).
-   */
   const receiverLevel = (): number => {
     for (const receiver of connection?.getReceivers() ?? []) {
       if (receiver.track.kind !== 'audio') continue;
@@ -96,14 +73,9 @@ export function createWebRtcVoicePeer(
     if (closed) return;
     const element = (speaker ??= new Audio());
     element.autoplay = true;
-    // The stream stays on the element, which plays it: Chrome only feeds a
-    // remote stream to Web Audio while an element holds it.
     element.srcObject = stream;
     outputMeter?.close();
     outputMeter = new LevelMeter(audioContext(), stream);
-    // The person's click started voice mode, so the page may play sound. A
-    // browser that still refuses (Safari after the call's awaits) plays on
-    // the person's next click or key instead of staying silent.
     void element.play().catch(() => {
       if (closed || retryPlayback !== null) return;
       const retry = (): void => {
@@ -184,8 +156,6 @@ export function createWebRtcVoicePeer(
     ): Promise<void> {
       const peer = connection;
       if (peer === null) return;
-      // Each on its own: one the browser can't parse leaves the others, and
-      // the call fails on its own if no path works.
       const added = await Promise.allSettled(
         candidates.map((candidate) =>
           peer.addIceCandidate({

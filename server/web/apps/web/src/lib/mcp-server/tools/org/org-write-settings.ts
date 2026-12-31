@@ -89,12 +89,10 @@ const modelGatewayBaseUrlSchema = z
   .nullable()
   .optional();
 
-/** Closed MCP input matching every ordinary field accepted by the config PATCH. */
 export const organizationSettingsUpdateInputSchema = z.strictObject({
   organizationId: organizationIdSchema,
   usageStatsMinRole: organizationRoleWireSchema.optional(),
   allowExternalContainerSharing: z.boolean().optional(),
-  /** Public links for shared artifacts this organization governs (CAN-8018). */
   allowPublicArtifactSharing: z.boolean().optional(),
   enforceMemberDataSharing: z.boolean().optional(),
   enforceMemberModelPolicy: z.boolean().optional(),
@@ -104,7 +102,6 @@ export const organizationSettingsUpdateInputSchema = z.strictObject({
   modelGatewayDisplayName: gatewayDisplayNameSchema.optional(),
   expectedModelGatewayRevision: z.string().max(128).optional(),
   modelGatewayBaseUrl: modelGatewayBaseUrlSchema,
-  /** The preset a custom URL belongs to, such as a self-hosted IBM Bob. */
   modelGatewayKind: gatewayKindSchema.nullable().optional(),
   modelGatewayModels: modelGatewayModelsSchema.optional(),
   modelGatewayEnforced: z.boolean().optional(),
@@ -193,7 +190,6 @@ function canonicalEnforcedSync(
   };
 }
 
-/** Maps the lower-case MCP visibility role and route-normalized config fields. */
 export function organizationSettingsServicePatch(
   input: OrganizationSettingsUpdateInput,
 ) {
@@ -229,7 +225,6 @@ export function organizationSettingsServicePatch(
   };
 }
 
-/** Projects only the cataloged config fields; D8 owner policy is never returned. */
 export function organizationSettingsUpdateOutput(
   config: OrganizationConfigDetail,
 ): OrganizationSettingsUpdateOutput {

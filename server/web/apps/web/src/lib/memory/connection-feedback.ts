@@ -33,10 +33,6 @@ function successful(
   };
 }
 
-/**
- * The user's membership when they may give memory feedback in the
- * organization (a member, with memory search allowed), or null.
- */
 export async function memoryFeedbackMembership(
   userId: number,
   organizationExternalId: string,
@@ -56,7 +52,6 @@ export async function memoryFeedbackMembership(
     : null;
 }
 
-/** Records feedback only for the connection user and an eligible organization. */
 export async function recordConnectionFactFeedback(
   context: Pick<ServerAuthorizedToolContext, 'user'>,
   input: ConnectionFactFeedbackInput,

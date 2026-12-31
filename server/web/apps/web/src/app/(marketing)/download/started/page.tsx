@@ -35,12 +35,6 @@ export async function generateMetadata(): Promise<Metadata> {
   });
 }
 
-/**
- * Starts the tracked download once per new document. Rendered only for human,
- * non-prefetch requests; `resolveDownloadStartRequest` leaves both null
- * otherwise. The root layout owns the noscript fallback in the document head.
- * Hydration never re-executes this server-rendered inline script.
- */
 function DownloadStartBootstrap({
   start,
 }: {
@@ -56,13 +50,6 @@ function DownloadStartBootstrap({
   );
 }
 
-/**
- * Post-download confirmation for stable desktop installers (CAN-447). Every
- * installer control reaches it through full-document navigation. The request
- * reads headers and the session, so the route is dynamic and its
- * nonce-bearing, request-specific HTML never enters a shared cache. Release
- * availability and attribution stay with the tracker this page navigates to.
- */
 export default async function DownloadStartedRoute({
   searchParams,
 }: {
@@ -83,7 +70,6 @@ export default async function DownloadStartedRoute({
         platform={start.intent.platform}
         communityLinks={resolveDownloadCommunityLinks(brand.web.marketing)}
         ubuntuGuideHref={
-          // Support pages 404 on brands without a marketing surface.
           hasMarketingSurface(brand) ? resolveUbuntuInstallGuidePath() : null
         }
       />

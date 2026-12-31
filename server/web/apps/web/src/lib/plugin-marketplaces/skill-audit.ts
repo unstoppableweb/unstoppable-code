@@ -31,7 +31,6 @@ function highestRisk(
   return RISK_LEVELS.indexOf(left) >= RISK_LEVELS.indexOf(right) ? left : right;
 }
 
-/** Desktop-compatible, advisory-only skill audit. Every failure returns {}. */
 export async function auditMarketplaceSkills(
   source: string,
   skillNames: readonly string[],
@@ -83,15 +82,6 @@ export async function auditMarketplaceSkills(
   }
 }
 
-/**
- * Roll the stored per-skill audit up to one plugin-level result for listings.
- * The worst finding across skills wins; a plugin is only called `safe` when
- * every scanned skill is safe and none is still unscanned, so an unscanned
- * sibling reads as `unknown` rather than inheriting a clean badge. Socket
- * alerts are summed across skills. Null means nothing usable was stored (the
- * advisory audit failed, the row predates auditing, or no entry carries a
- * level), and the listing then shows no scan at all.
- */
 export function summarizeSkillAudit(value: unknown): SkillAuditResult | null {
   if (!isRecord(value)) return null;
   let worst: SkillAuditResult['level'] = 'unknown';

@@ -9,11 +9,9 @@ export interface SupportBreadcrumbTrailItem {
 }
 
 export interface SupportBreadcrumbProps {
-  /** Ancestors after the Support root; the current page is not repeated. */
   trail?: readonly SupportBreadcrumbTrailItem[];
 }
 
-/** Visible counterpart to the BreadcrumbList structured data. */
 export function SupportBreadcrumb({
   trail = [],
 }: SupportBreadcrumbProps): JSX.Element {

@@ -19,9 +19,6 @@ import { isSharedBackendApiRequest, requestHost } from './shared-host';
 export const BACKEND_API_CORS_ALLOW_METHODS =
   'GET,PUT,PATCH,POST,DELETE,OPTIONS';
 
-// Keep this list synchronized with every custom header sent by browser backend
-// calls. Browsers reject the preflight before a route handler can explain a
-// missing entry, so additions belong here and in the exact-list proxy test.
 export const BACKEND_API_CORS_ALLOW_HEADERS = `Accept,Authorization,Content-Type,X-API-Key,X-Canopy-Client,X-Canopy-Client-Version,X-Canopy-Device-Id,${OWNER_DEPARTURE_ACCOUNT_HEADER},X-Canopy-Wake,X-Cloud-Bound-Session-Id,X-Cloud-Turn-Request-Id,${CLOUD_TURN_DELIVERY_ATTEMPT_HEADER},X-Portal-Asset-Acknowledgement,X-Two-Factor-Verified,X-Agent-Conversation-Capabilities`;
 
 const UNSAFE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
@@ -60,25 +57,6 @@ function addCorsHeaders(response: NextResponse, origin: string | null): void {
   );
 }
 
-/**
- * The shared backend API host (gateway ingress or the env-switched backend
- * host, see `isSharedBackendApiRequest`) serves every brand under one Host:
- * `lib/brand.ts` resolves the brand from the requesting page's Origin (or
- * Referer), so a cached response for one brand could be served to another.
- * Every such `/api` response, errors and 404s included, is therefore
- * `private, no-store, no-transform`. The proxy sets it on the pass-through
- * response, and Next applies middleware response headers before the route
- * runs, so it overrides a route handler's own Cache-Control (`sendResponse`
- * only adds headers that are absent). Next also copies proxy response headers
- * onto the request (resolve-routes), which is harmless here.
- *
- * `no-transform` matters for SSE: those routes send `no-cache, no-transform`,
- * this value replaces theirs, and Next's compression skips gzip only when
- * `no-transform` is present. Without it gateway event streams would be
- * gzip-encoded and intermediaries free to transform them.
- *
- * Brand-host responses keep their own policy: their Host names the brand.
- */
 export const BACKEND_API_SHARED_HOST_CACHE_CONTROL =
   'private, no-store, no-transform';
 
@@ -102,10 +80,6 @@ function hasSessionCookie(request: NextRequest): boolean {
   );
 }
 
-/**
- * Handles only split-deployment API concerns. Returning a response here keeps
- * API traffic out of page redirects, attribution, auth bounces, and analytics.
- */
 export function handleBackendApiRequest(
   request: NextRequest,
 ): NextResponse | null {
@@ -114,20 +88,13 @@ export function handleBackendApiRequest(
     return null;
   }
 
-  // Gateway ingress needs cross-origin handling whatever the switch says: the
-  // rollout flag can point brand pages at the gateway at runtime. A bad gateway
-  // host list falls back to brand ingress, as the client-IP check does, so it
-  // cannot fail every API request.
   const gatewayIngress = checkBackendApiGatewayIngress(request.headers);
   const splitDeploymentEnabled =
     resolveBackendApiBase() !== LOCAL_BACKEND_API_BASE || gatewayIngress;
-  // Same predicate brand resolution uses, so the cache policy covers exactly
-  // the requests whose brand comes from Origin/Referer.
   const sharedHost = isSharedBackendApiRequest(
     request.headers,
     requestHost(request.headers),
   );
-  // Plain (env-switch transition) or bound (session move) marker alike.
   const hasStaleParentDomainSession = readAllCookieValues(
     request.headers.get('cookie'),
     BACKEND_API_AUTH_SCOPE_COOKIE,

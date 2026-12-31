@@ -4,14 +4,9 @@ export const CANOPY_PLANES = ['core', 'worker'] as const;
 
 export type CanopyPlane = (typeof CANOPY_PLANES)[number];
 
-/**
- * A coarse compile-time filter for universal names. Runtime schemas enforce the
- * complete grammar and closed registries provide exact operation-name unions.
- */
 export type PlaneQualifiedName<P extends CanopyPlane = CanopyPlane> =
   `${P}.${string}.${string}`;
 
-/** Rejects missing and doubled plane prefixes at registry definition sites. */
 export type ValidPlaneQualifiedName<
   Name extends string,
   P extends CanopyPlane = CanopyPlane,

@@ -26,11 +26,6 @@ const names = z
   .array(name)
   .max(10)
   .refine((items) => new Set(items).size === items.length);
-/**
- * Entered values as the desktop's storage adapter accepts them. They never
- * cross the wire: `submit` carries only their names (`entered`), and the
- * values stay in the opening desktop process until native storage holds them.
- */
 export const agentSecretEnteredValuesSchema = boundedRecord(
   z.record(
     name,
@@ -50,8 +45,6 @@ const scope = z.strictObject({
   worktreeId: scopeId,
   chatId: scopeId,
 });
-// The host keeps this capability private. A form sees only its local question ID.
-// Neither a renderer nor a tool supplies the caller or the lease.
 const binding = z.strictObject({ handle: z.uuid(), scope });
 const receipt = z.strictObject({ handle: z.uuid() });
 const empty = z.strictObject({});
@@ -77,6 +70,56 @@ const outcome = z.strictObject({
 });
 const delivery = binding.extend({ ticket: z.uuid() });
 
+export const AGENT_SECRET_GUARD_ENTRIES_MAX = 16_384;
+
+export const CORE_AGENT_SECRET_GUARD_SCHEDULES_REVISION = 2;
+
+const guardPath = z.string().min(1).max(32_768);
+const guardSnapshot = z.strictObject({
+  epoch: z.uuid(),
+  revision: z.number().int().min(0),
+  readable: z.boolean(),
+  values: z
+    .array(
+      z.strictObject({
+        name,
+        value: z
+          .string()
+          .min(1)
+          .max(AGENT_SECRET_VALUE_MAX_LENGTH)
+          .meta({ writeOnly: true }),
+      }),
+    )
+    .max(AGENT_SECRET_GUARD_ENTRIES_MAX),
+  blocked: z
+    .array(
+      z.strictObject({
+        projectId: scopeId,
+        worktreeId: scopeId,
+        path: guardPath.optional(),
+      }),
+    )
+    .max(AGENT_SECRET_GUARD_ENTRIES_MAX),
+  codex: z
+    .strictObject({
+      scope,
+      launchId: z.uuid(),
+      indices: z
+        .array(
+          z
+            .number()
+            .int()
+            .min(0)
+            .max(AGENT_SECRET_GUARD_ENTRIES_MAX - 1),
+        )
+        .min(1)
+        .max(AGENT_SECRET_GUARD_ENTRIES_MAX),
+    })
+    .optional(),
+  files: z.array(guardPath).max(AGENT_SECRET_GUARD_ENTRIES_MAX),
+});
+export type AgentSecretGuardSnapshot = z.output<typeof guardSnapshot>;
+
 export const CORE_AGENT_SECRET_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.agent.secretRequest.open': defineCanopyInstruction({
@@ -89,7 +132,6 @@ export const CORE_AGENT_SECRET_INSTRUCTION_DEFINITIONS =
       params: binding.extend({ entered: names, useHeld: names, held: names }),
       result: z.strictObject({ ticket: z.uuid() }),
     }),
-    // Single-use storage clearance. This result never reaches the form or agent.
     'core.agent.secretRequest.take': defineCanopyInstruction({
       ...common,
       params: delivery,
@@ -122,6 +164,11 @@ export const CORE_AGENT_SECRET_INSTRUCTION_DEFINITIONS =
       ...common,
       params: binding,
       result: z.strictObject({ restart: z.literal(true) }),
+    }),
+    'core.agent.secretGuard.sync': defineCanopyInstruction({
+      ...common,
+      params: guardSnapshot,
+      result: empty,
     }),
   });
 

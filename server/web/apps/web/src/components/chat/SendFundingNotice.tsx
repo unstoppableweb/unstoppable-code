@@ -22,24 +22,13 @@ import type { ModelCatalog } from '@canopy/protocol/models';
 import type { SendFundingHoldView } from './send-funding-hold-store';
 import { HeldSendProviderChoiceNotice } from './provider-choice/HeldSendProviderChoice';
 
-/**
- * The notice beside a send the pre-send funding gate holds (CAN-7493): why it
- * waits, and how to send it. Web only; it renders the shared `CreditsNotice`
- * and adds no shared UI. Desktop has no pre-send gate: its notice follows a
- * refusal, and other providers can carry the chat.
- *
- * While the checkout is open the sheet is the call to action, so nothing
- * renders here.
- */
 export function SendFundingNotice({
   hold,
   availableModels,
   onKeyConnected,
 }: {
   readonly hold: SendFundingHoldView;
-  /** The composer's catalog, for the provider list's model lines. */
   readonly availableModels?: ModelCatalog | undefined;
-  /** A key connected from the provider list: refetch the catalog. */
   readonly onKeyConnected?: () => void;
 }): JSX.Element | null {
   if (hold.status === 'checkout') return null;
@@ -102,14 +91,12 @@ export function SendFundingNotice({
       message = AI_CREDITS_PROCESSING_MESSAGE;
       break;
     case 'own-key-limit':
-      // The one sentence the cap gets, with Buy credits as its only action.
       title = OUT_OF_CREDITS_TITLE;
       message = ownKeyLimitMessage(ownKeyResetDayLabel(hold.ownKeyResetsAt));
       offersBuy = hold.canPurchase;
       break;
     case 'unavailable':
       title = OUT_OF_CREDITS_TITLE;
-      // An organization member asks an admin: the shared notice says so.
       message =
         hold.organizationId === undefined
           ? SEND_FUNDING_PURCHASE_UNAVAILABLE_MESSAGE

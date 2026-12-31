@@ -25,22 +25,12 @@ import { RemoteControlDesktopAppLink } from '../remote-control-desktop-app-link'
 export interface SharedBotDetailPageProps {
   readonly bot: SharedBotDocument;
   readonly authorUsername: string | null;
-  /** The id the desktop opens: the public share's, or the Bot's for a team or organization. */
   readonly externalId: string;
   readonly audience: DesktopShareDeepLinkAudience;
-  /** False on mobile browsers, which have no share handler. */
   readonly showDesktopCta: boolean;
   readonly brand: Pick<WebBrandRuntime, 'internalName' | 'displayName' | 'web'>;
 }
 
-/**
- * A shared Bot's web page (CAN-9526) as a compact landing (CAN-10052): the
- * brand mark, one centered card with Add (its deep link, handoff beacon and
- * download fallback) and a Download line under it, without the portal's
- * navigation. Public, team and organization shares look the same; the route
- * decides who may read which. An older desktop app refuses a Bot with a
- * workflow routine whole (CAN-9550), so the card says which app adds it.
- */
 export function SharedBotDetailPage({
   bot,
   authorUsername,
@@ -68,16 +58,13 @@ export function SharedBotDetailPage({
       as="main"
       variant="page"
       className="items-center"
-      // Replay (CAN-9526): everything a shared Bot shows is Bot content, and
-      // an unlisted Bot's page is its link, so the web recorder hides the
-      // whole page.
       data-dd-privacy="hidden"
       data-testid="bot-share-page"
     >
       <div className="flex w-full max-w-md flex-col items-center gap-6 px-4 pb-16 pt-10">
         <Link
           href="/"
-          className="flex items-center gap-2 text-lg font-semibold fg-primary"
+          className="flex items-center gap-2 text-lg font-medium fg-primary"
           data-testid="bot-share-brand"
         >
           <BrandLogo size={24} className="fg-accent" />
@@ -100,9 +87,6 @@ export function SharedBotDetailPage({
                     audience={audience}
                     intent="install"
                     label={addLabel}
-                    // Adding a Bot needs an account (Sergii, 2026-12-07): the
-                    // CTA asks a guest to log in first, as on every other
-                    // share kind.
                     renderAction={(onOpen) => (
                       <ControlButton
                         type="button"

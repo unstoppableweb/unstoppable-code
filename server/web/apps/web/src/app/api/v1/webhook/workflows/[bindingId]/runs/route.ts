@@ -3,7 +3,6 @@ import { handleWorkflowWebhookStart } from '@/lib/workflow-webhooks/http';
 
 export const dynamic = 'force-dynamic';
 
-// Starts one run of a workflow webhook binding, for a workflow token of it.
 export const POST = v1Route(
   'webhook/workflows/[bindingId]/runs',
   async (

@@ -3,12 +3,6 @@ import { v1Route } from '@/lib/observability/api-route';
 import { getReviewApprovalReadiness } from '@/lib/github/review-approval-readiness';
 import { getCurrentSessionUser, jsonError } from '@/lib/session-user';
 
-/**
- * Whether the signed-in person's passing code reviews can approve pull
- * requests in one repository under a run owner
- * (`runOwner=personal|org:<id>&repoOwner=<login>&repoName=<name>`). Thin: the
- * service decides. Every refusal it can express is a 200 with a state.
- */
 export const GET = v1Route(
   'github/review-approval-readiness',
   async (request: Request): Promise<Response> => {

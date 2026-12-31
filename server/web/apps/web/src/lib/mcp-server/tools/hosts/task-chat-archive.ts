@@ -61,9 +61,9 @@ const metadata = {
   },
   idempotency: 'keyed',
   parityTestReference: {
-    status: 'wired',
-    path: 'apps/web/src/lib/mcp-server/__tests__/tasks-tools-golden.test.ts',
-    testCase: 'creates, sends and reads tasks on connected hosts',
+    status: 'pending',
+    path: null,
+    testCase: null,
   },
   shippingPreconditions: [],
   shippingSlice: 'S6',

@@ -21,8 +21,6 @@ export async function mintCloudSessionTerminal(args: {
 }): Promise<Response> {
   const wake = booleanQuery(args.url.searchParams, 'wake');
   if (wake === null) return jsonError(400, 'invalid wake');
-  // Minting opens a PTY, so it is a mutation even without `wake`: refused
-  // unless the worktree can execute, and run under a terminal claim.
   const explicitKey = optionalString(args.url.searchParams, 'key');
   const owned = await ownedSession(
     args.userId,
@@ -56,7 +54,6 @@ export async function mintCloudSessionTerminal(args: {
           },
         ),
     });
-    // The body carries the PTY credential: never cache, never log.
     return Response.json(credential, {
       headers: { 'cache-control': 'no-store' },
     });
@@ -84,15 +81,12 @@ export async function keepaliveCloudSessionTerminal(args: {
   readonly core?: CoreFacade;
 }): Promise<Response> {
   const params = new URL(args.request.url).searchParams;
-  // Keepalive never resumes a sandbox; Core answers a code-less 400 to `wake`, so refuse it here.
   if (params.has('wake'))
     return jsonError(400, 'keepalive does not accept wake');
   const parsed = await readJsonObjectBody(args.request);
   if (!parsed.ok) return parsed.response;
   const idleMs = parseKeepaliveIdleMs(parsed.body);
   if (idleMs === null) return jsonError(400, 'invalid idleMs');
-  // Keeping a terminal alive extends the PTY's life, so an archiving or
-  // otherwise non-executable worktree refuses it like a mint.
   const explicitKey = optionalString(params, 'key');
   const owned = await ownedSession(
     args.userId,

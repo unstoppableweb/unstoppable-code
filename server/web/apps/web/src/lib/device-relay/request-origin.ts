@@ -6,7 +6,6 @@ import {
   hasAllowedRequestHost,
 } from '@/lib/request-origin';
 
-/** Use the existing allowlisted deployment resolver, rejecting canonical fallback. */
 export function isRemoteControlRequestOriginTrusted(request: Request): boolean {
   const origin = request.headers.get('origin');
   if (!origin || origin === 'null') return false;
@@ -18,8 +17,6 @@ export function isRemoteControlRequestOriginTrusted(request: Request): boolean {
   }
   if (url.origin !== origin) return false;
   const headers = new Headers(request.headers);
-  // Synthetic in-process Requests need the URL's host; real HTTP requests
-  // already have Host. Forwarded values still pass the established allowlist.
   if (!headers.has('host')) headers.set('host', new URL(request.url).host);
   const deploymentRequest = { headers };
   if (!hasAllowedRequestHost(deploymentRequest)) return false;

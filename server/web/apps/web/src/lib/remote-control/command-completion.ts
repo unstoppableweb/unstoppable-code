@@ -1,4 +1,3 @@
-/** A desktop-reported terminal failure, not a transport timeout or proof of no write. */
 export class RemoteControlCommandFailure extends Error {}
 
 export interface RemoteControlCommandAnswers {
@@ -24,7 +23,6 @@ interface PendingCommand {
 const UNCONFIRMED =
   "The desktop hasn't confirmed the removal. Review the worktree before trying again.";
 
-/** Settles from the session event stream, including answers received before POST returns. */
 export class RemoteControlCommandCompletion {
   private current: CommandContext = {
     sessionId: null,

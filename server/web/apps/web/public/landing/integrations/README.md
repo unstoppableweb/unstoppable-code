@@ -1,15 +1,7 @@
 # Integration identities
 
-Downloaded from the owners' official resources on October 1–2, 2026. These files
-are unmodified. GCP is the source of truth for this static artwork; the website
-references content-hashed public URLs in `src/content/marketing-assets.ts`.
-The original files are no longer duplicated in `public/`.
-
-Uploaded through the in-app browser to the existing production
-`gs://unstoppable-client-assets/images/homepage/` folder on October 2, 2026.
-All six anonymous public downloads returned HTTP 200 with the expected image
-content type and matched the source bytes exactly. No bucket permissions or
-existing objects were changed.
+Unmodified artwork from the owners' official resources, downloaded October 1–2, 2026. It is served from `gs://unstoppable-client-assets/images/homepage/` through the
+URLs in `src/content/marketing-assets.ts`.
 
 | Original file                           | GCP object name (under `images/homepage/`) |
 | --------------------------------------- | ------------------------------------------ |

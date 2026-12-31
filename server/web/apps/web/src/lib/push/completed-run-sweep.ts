@@ -55,28 +55,11 @@ interface CompletedRunRow {
 }
 
 const logger = loggerFor('run-attention-sweep');
-// Deliberately narrower than PRIMARY_WORK_EVENT_TYPES used by run_failed:
-// successful handoffs are only ordinary worktree/standalone chats. That other
-// set also includes plan chat and pipeline agent turns; failures remain useful
-// there, while successful background/plan activity must stay quiet. Both paths
-// independently require null pipeline execution attribution.
 const CHAT_EVENT_TYPES = ['WORKTREE_CHAT', 'STANDALONE_CHAT'] as const;
-// Keep these compile-time enum literals unbound so PostgreSQL can prove that
-// the sweep query implies the predicate on `tt_completed_push_sweep_idx`.
-// Never add dynamic or user-provided values through Prisma.raw.
 const CHAT_EVENT_TYPE_LITERALS = Prisma.join(
   CHAT_EVENT_TYPES.map((eventType) => Prisma.raw(`'${eventType}'`)),
 );
 
-/**
- * True when the turn under `alias` belongs to work a person started: a person's
- * turn, a turn with no source (an older desktop, or a send path that doesn't
- * record one yet), or a continuation whose chain began with a person. A
- * continuation's chain is the chat's latest earlier chat turn that isn't
- * itself a continuation; a source-less root counts as a person's, as does a
- * chat with no such turn. This fails toward notifying, as older desktops do.
- * `alias` is a compile-time table alias, never a dynamic value.
- */
 function personChainSql(alias: 't' | 'newer'): Prisma.Sql {
   const turn = Prisma.raw(alias);
   return Prisma.sql`(
@@ -139,14 +122,9 @@ async function pruneExpiredPushLogs(
   now: Date,
   sweepStartedAt: number,
 ): Promise<number> {
-  // Retention is deliberately one bounded batch per tick. The oldest rows are
-  // selected through `push_log_retention_idx`, then deleted by primary key, so
-  // a first run against a large historical table cannot monopolize the cron.
   const expired = await prisma.pushNotificationLog.findMany({
     where: {
       createdAt: { lt: new Date(now.getTime() - PUSH_LOG_RETENTION_MS) },
-      // Failure feed items can be re-derived indefinitely. Their original
-      // item-id claims remain durable after policy-window logs expire.
       NOT: { dedupeKey: { startsWith: 'run_failed:' } },
     },
     select: { id: true },
@@ -165,11 +143,6 @@ async function pruneExpiredPushLogs(
   return deleted.count;
 }
 
-/**
- * Derive abandoned-session handoffs independently of telemetry ingest. The
- * walk is oldest-first and bounded so an old backlog cannot silently age out
- * behind newer rows or overrun the route deadline.
- */
 export async function runCompletedRunSweep(
   now: Date = new Date(),
 ): Promise<CompletedRunSweepResult> {
@@ -196,9 +169,6 @@ export async function runCompletedRunSweep(
       processedTurnIds.length > 0
         ? Prisma.sql`AND t.id NOT IN (${Prisma.join(processedTurnIds)})`
         : Prisma.empty;
-    // The NOT EXISTS is part of candidate selection, rather than a check after
-    // paging. A noisy chat with hundreds of old successes therefore occupies
-    // one slot (its terminal turn), not an entire bounded sweep.
     const rows = await prisma.$queryRaw<CompletedRunRow[]>`
       SELECT
         t.id,
@@ -335,26 +305,15 @@ export async function runCompletedRunSweep(
       ) ASC NULLS FIRST, t.completed_at ASC, t.id ASC
       LIMIT ${SWEEP_BATCH_SIZE + 1}`;
     const hasMore = rows.length > SWEEP_BATCH_SIZE;
-    // Keep the same guard after the query so tests and any future alternate
-    // candidate source cannot accidentally turn a share copy into a push.
     const page: CompletedRunRow[] = rows
       .slice(0, SWEEP_BATCH_SIZE)
       .filter((row) => !isExplicitRunShareCopy(row));
     if (page.length === 0) {
       break;
     }
-    // Attempt-marker timestamps are deliberately updated while processing a
-    // page, so they cannot also serve as an immutable keyset cursor. Exclude
-    // this invocation's rows explicitly and re-run the same oldest-attempt
-    // ordering for the next bounded page.
     processedTurnIds.push(...page.map((row) => row.id));
 
     for (const row of page) {
-      // Enforce the service budget inside the page as well as between queries.
-      // Push delivery is external I/O, so one slow page can otherwise consume
-      // the route's entire 30-second allowance before the next batch check.
-      // Breaking before the row is safe: the next tick re-derives it, while
-      // rows already sent remain protected by their exact dedupe claims.
       if (Date.now() - startedAt >= SWEEP_TIME_BUDGET_MS) {
         truncated = true;
         break sweep;
@@ -416,7 +375,6 @@ export async function runCompletedRunSweep(
             occurrence: {
               worktreeExternalId: row.worktreeExternalId,
               occurrenceId: `run_completed:${row.clientTurnId}`,
-              // Rows without a completion time were skipped above.
               occurredAt: (completedAt ?? new Date()).toISOString(),
             },
             dedupeKey: completedRunDedupeKey(row),

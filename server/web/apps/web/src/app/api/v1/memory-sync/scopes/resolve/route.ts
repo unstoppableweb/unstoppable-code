@@ -19,7 +19,6 @@ export const POST = v1Route(
         MEMORY_SYNC_LIMITS.requestMaxBytes,
         MemoryScopeResolveRequestSchema,
       );
-      // Creating a scope is a write; finding one is a read.
       if (body.create) await requireMemorySyncWriter(request, caller);
       return Response.json(
         await resolveMemoryScope({

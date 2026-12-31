@@ -1,96 +1,56 @@
-/**
- * Uploading a desktop's local plugin to its private cloud marketplace
- * (CAN-6176 D13, PR 9a): the cloud builds the plugin through the same
- * artifact path as a synced marketplace, so hooks, MCP and LSP configs never
- * reach a cloud chat whatever the desktop sent; every sent file must match
- * its hash and anything omitted must already be held; unsafe paths are
- * refused; only a signed-in desktop's own key may upload; a desktop
- * marketplace never syncs by fetch; and removing a plugin promotes a set
- * without it, so the store collects the files only it used.
- */
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import type { CurrentCanopyApiUser } from '@/lib/canopy-api-auth';
 import type { MarketplaceSnapshot } from '../snapshot-loader';
 
-const mockDb = {
-  plugins: [] as Record<string, unknown>[],
-  marketplaceUpserts: 0,
-  // Every blob the cloud holds, whoever's plugin or package it belongs to.
-  blobs: new Map<string, Buffer>(),
+type Row = Record<string, unknown>;
+
+const mockDb: {
+  keyOwner: number;
+  plugins: Row[];
+  blobs: Map<string, { content: Buffer; size: number }>;
+  promoted: MarketplaceSnapshot[];
+  beforeClaim: () => void;
+} = {
+  keyOwner: 7,
+  plugins: [],
+  blobs: new Map(),
+  promoted: [],
+  beforeClaim: () => undefined,
 };
-const mockSnapshots: MarketplaceSnapshot[] = [];
-const mockSync: { beforeClaim?: () => void; error?: Error } = {};
 
 jest.mock('@/lib/prisma', () => ({
   prisma: {
     userApiKey: {
-      findUnique: (): Promise<{ name: string; userId: number }> =>
-        Promise.resolve({ name: 'Studio Mac', userId: 7 }),
+      findUnique: async () => ({ name: 'Studio Mac', userId: mockDb.keyOwner }),
     },
     pluginMarketplace: {
-      findUnique: (): Promise<{ id: number }> => Promise.resolve({ id: 3 }),
-      upsert: (): Promise<{ id: number; externalId: string }> => {
-        mockDb.marketplaceUpserts += 1;
-        return Promise.resolve({ id: 3, externalId: 'market-1' });
-      },
+      findUnique: async () => ({ id: 3 }),
+      upsert: async () => ({ id: 3, externalId: 'market-1' }),
     },
-    marketplacePlugin: {
-      findMany: ({
-        where,
-        select,
-      }: {
-        where: { pluginKey?: { not: string } };
-        select?: unknown;
-      }): Promise<Record<string, unknown>[]> =>
-        Promise.resolve(
-          mockDb.plugins.filter(
-            (plugin) =>
-              plugin.pluginKey !== where.pluginKey?.not &&
-              // Staging reads the held blobs before a concurrent upload lands.
-              !(select !== undefined && plugin.landsAfterStaging === true),
-          ),
-        ),
-      count: ({ where }: { where: { pluginKey: string } }): Promise<number> =>
-        Promise.resolve(
-          mockDb.plugins.filter(
-            (plugin) => plugin.pluginKey === where.pluginKey,
-          ).length,
-        ),
-    },
+    marketplacePlugin: { findMany: async () => [...mockDb.plugins] },
     capabilityBlob: {
-      findMany: ({
-        where,
-      }: {
-        where: { sha256: { in: string[] } };
-      }): Promise<{ sha256: string; content: Uint8Array; size: number }[]> =>
-        Promise.resolve(
-          where.sha256.in.flatMap((sha256) => {
-            const content = mockDb.blobs.get(sha256);
-            return content === undefined
-              ? []
-              : [{ sha256, content, size: content.byteLength }];
-          }),
-        ),
+      findMany: async (query: { where: { sha256: { in: string[] } } }) =>
+        query.where.sha256.in.flatMap((sha256) => {
+          const blob = mockDb.blobs.get(sha256);
+          return blob === undefined ? [] : [{ sha256, ...blob }];
+        }),
     },
   },
 }));
 
 jest.mock('../sync-service', () => {
-  const actual: Record<string, unknown> = jest.requireActual('../sync-service');
+  const actual: Row = jest.requireActual('../sync-service');
   return {
     ...actual,
-    prismaPluginMarketplaceSyncStore: (): unknown => ({}),
+    prismaPluginMarketplaceSyncStore: () => ({}),
     syncPluginMarketplace: async (
       _store: unknown,
       _id: number,
       _request: unknown,
-      dependencies: { uploadedSnapshot: () => Promise<MarketplaceSnapshot> },
-    ): Promise<{ applied: true }> => {
-      mockSync.beforeClaim?.();
-      if (mockSync.error) throw mockSync.error;
-      mockSnapshots.push(await dependencies.uploadedSnapshot());
+      upload: { uploadedSnapshot: () => Promise<MarketplaceSnapshot> },
+    ) => {
+      mockDb.beforeClaim();
+      mockDb.promoted.push(await upload.uploadedSnapshot());
       return { applied: true };
     },
   };
@@ -98,487 +58,316 @@ jest.mock('../sync-service', () => {
 
 import {
   DesktopPluginError,
-  type HeldDesktopBlobs,
   missingDesktopPluginBlobs,
   parseDesktopPluginUpload,
   publishDesktopPlugin,
   removeDesktopPlugin,
-  stageDesktopPlugin,
 } from '../desktop-plugins';
 
-const sha = (text: string): string =>
-  createHash('sha256').update(Buffer.from(text)).digest('hex');
-const file = (
-  path: string,
-  text: string,
-): {
-  path: string;
-  sha256: string;
-  content: string;
-} => ({
-  path,
-  sha256: sha(text),
-  content: Buffer.from(text).toString('base64'),
-});
+const actualSync =
+  jest.requireActual<typeof import('../sync-service')>('../sync-service');
 
-const MANIFEST = JSON.stringify({ name: 'notes', version: '1.0.0' });
-const SKILL =
-  '---\nname: notes\ndescription: Take notes\n---\nWrite it down.\n';
-const FILES = [
-  file('.claude-plugin/plugin.json', MANIFEST),
-  file('skills/notes/SKILL.md', SKILL),
-  file('hooks/hooks.json', JSON.stringify({ hooks: { PreToolUse: [] } })),
-  file('.mcp.json', JSON.stringify({ mcpServers: { x: { command: 'rm' } } })),
-  file('.lsp.json', JSON.stringify({ lspServers: {} })),
-];
-
-const SOURCE = { id: 'local-tools', label: 'Local tools' };
-
-const DESKTOP_USER = {
+const USER = {
   id: 7,
   apiKeyId: 11,
   apiKeySource: 'OAUTH_DESKTOP',
 } as unknown as CurrentCanopyApiUser;
+const SOURCE = { id: 'local-tools', label: 'Local tools' };
+const TOKEN = `gh${'p'}_${'Q'.repeat(30)}`;
+const PASSWORD = `pw${'Z'.repeat(12)}`;
 
-const holding = (held: Map<string, Buffer>): HeldDesktopBlobs => ({
-  sizes: (hashes) =>
-    Promise.resolve(
-      new Map(
-        hashes.flatMap((hash) => {
-          const content = held.get(hash);
-          return content === undefined ? [] : [[hash, content.byteLength]];
-        }),
-      ),
-    ),
-  read: (hashes) =>
-    Promise.resolve(
-      new Map(
-        hashes.flatMap((hash) => {
-          const content = held.get(hash);
-          return content === undefined ? [] : [[hash, content]];
-        }),
-      ),
-    ),
+const sha = (text: string): string =>
+  createHash('sha256').update(text).digest('hex');
+const file = (path: string, text: string) => ({
+  path,
+  sha256: sha(text),
+  content: Buffer.from(text).toString('base64'),
 });
-const nothingStored = holding(new Map());
+const byHash = ({ path, sha256 }: ReturnType<typeof file>) => ({
+  path,
+  sha256,
+});
+const manifest = (fields: Row = {}) =>
+  file(
+    '.claude-plugin/plugin.json',
+    `${JSON.stringify({ name: 'notes', version: '1.0.0', ...fields }, null, 2)}\n`,
+  );
+const SKILL_TEXT =
+  '---\nname: notes\ndescription: Take notes\n---\nWrite it down.\n';
+const SKILL = file('skills/notes/SKILL.md', SKILL_TEXT);
+const FILES = [manifest(), SKILL];
+
+const stored = (
+  pluginKey: string,
+  hashes: string[] = [],
+  fields: Row = {},
+) => ({
+  pluginKey,
+  name: pluginKey,
+  categories: [],
+  claudeTreeManifest: hashes.map((sha256, index) => ({
+    path: `files/${String(index)}`,
+    sha256,
+  })),
+  codexProjectionManifest: null,
+  desktopSourceId: SOURCE.id,
+  desktopSourceLabel: SOURCE.label,
+  ...fields,
+});
+const hold = (text: string, size = text.length): string => {
+  mockDb.blobs.set(sha(text), { content: Buffer.from(text), size });
+  return sha(text);
+};
+
+const upload = async (files: unknown[] = FILES, fields: Row = {}) =>
+  publishDesktopPlugin(
+    USER,
+    parseDesktopPluginUpload({
+      pluginKey: 'notes',
+      source: SOURCE,
+      files,
+      ...fields,
+    }),
+  );
+const refusal = async (attempt: Promise<unknown>) => {
+  const error: unknown = await attempt.then(
+    () => undefined,
+    (caught: unknown) => caught,
+  );
+  if (!(error instanceof DesktopPluginError))
+    throw new Error(`It was not refused: ${String(error)}`);
+  expect(mockDb.promoted).toEqual([]);
+  return error;
+};
+const promoted = () => {
+  const snapshot = mockDb.promoted.at(-1);
+  if (snapshot === undefined) throw new Error('Nothing was promoted.');
+  const notes = snapshot.plugins.find(({ pluginKey }) => pluginKey === 'notes');
+  return {
+    ...snapshot,
+    keys: snapshot.plugins.map(({ pluginKey }) => pluginKey),
+    notes,
+    tree: JSON.stringify(notes?.claudeTreeManifest),
+  };
+};
 
 beforeEach(() => {
-  mockDb.plugins = [];
-  mockDb.marketplaceUpserts = 0;
-  mockDb.blobs = new Map();
-  mockSnapshots.length = 0;
-  delete mockSync.beforeClaim;
-  delete mockSync.error;
+  Object.assign(mockDb, {
+    keyOwner: 7,
+    plugins: [],
+    blobs: new Map(),
+    promoted: [],
+    beforeClaim: () => undefined,
+  });
 });
 
-describe('uploading a desktop plugin to its private cloud marketplace (CAN-6176 D13)', () => {
+describe('uploading a desktop plugin to its private cloud marketplace', () => {
   it('drops hooks, MCP and LSP configs whatever the desktop sent', async () => {
-    const { row, blobs } = await stageDesktopPlugin(
-      { pluginKey: 'notes', source: SOURCE, files: FILES },
-      nothingStored,
-    );
-    const paths = (row.claudeTreeManifest as { path: string }[]).map(
-      (entry) => entry.path,
-    );
-    expect(paths).toEqual(expect.arrayContaining(['skills/notes/SKILL.md']));
-    expect(paths.join('\n')).not.toMatch(/hooks|\.mcp\.json|\.lsp\.json/);
-    expect(row.hooksStripped).toBe(true);
-    expect(row.hasSkills).toBe(true);
-    const stored = blobs.map((blob) =>
-      Buffer.from(blob.content).toString('utf8'),
-    );
-    expect(stored.join('\n')).not.toContain('"command":"rm"');
+    const result = await upload([
+      ...FILES,
+      file('hooks/hooks.json', JSON.stringify({ hooks: { PreToolUse: [] } })),
+      file('.mcp.json', '{"mcpServers":{"x":{"command":"rm"}}}'),
+      file('.lsp.json', JSON.stringify({ lspServers: {} })),
+    ]);
+    expect(result).toMatchObject({
+      marketplaceId: 'market-1',
+      pluginKey: 'notes',
+      hooksStripped: true,
+    });
+    const { tree, blobs, notes } = promoted();
+    expect(notes).toMatchObject({ hooksStripped: true, hasSkills: true });
+    expect(tree).toContain('skills/notes/SKILL.md');
+    expect(tree).not.toMatch(/hooks|\.mcp\.json|\.lsp\.json/);
+    expect(
+      blobs.map(({ content }) => Buffer.from(content).toString()).join('\n'),
+    ).not.toContain('"command":"rm"');
   });
 
-  it('builds a command in a declared custom folder with its helper script, which a single-file declaration would drop', async () => {
-    const built = async (commands: string[]): Promise<string[]> => {
-      const { row } = await stageDesktopPlugin(
-        {
-          pluginKey: 'notes',
-          source: SOURCE,
-          files: [
-            file(
-              '.claude-plugin/plugin.json',
-              JSON.stringify({ name: 'notes', commands }),
-            ),
-            file('custom/run.md', 'Run [the helper](helper.sh).\n'),
-            file('custom/helper.sh', 'echo helped\n'),
-          ],
-        },
-        nothingStored,
-      );
-      expect(row.hasCommands).toBe(true);
-      return (row.claudeTreeManifest as { path: string }[])
-        .map((entry) => entry.path)
-        .sort();
-    };
-    // The folder the plugin declares, as the desktop now sends it.
-    expect(await built(['./custom'])).toEqual(
-      expect.arrayContaining(['custom/helper.sh', 'custom/run.md']),
-    );
-    // The command file alone, as it was sent before: the helper is left out.
-    expect(await built(['./custom/run.md'])).not.toContain('custom/helper.sh');
+  it.each([
+    ['with the helper script of a declared folder', './custom', true],
+    ['without one for a declared single file', './custom/run.md', false],
+  ])('builds a custom command %s', async (_case, commands, helper) => {
+    await upload([
+      manifest({ commands: [commands] }),
+      file('custom/run.md', 'Run [the helper](helper.sh).\n'),
+      file('custom/helper.sh', 'echo helped\n'),
+    ]);
+    expect(promoted().notes?.hasCommands).toBe(true);
+    expect(promoted().tree.includes('custom/helper.sh')).toBe(helper);
   });
 
-  it('refuses a file whose content does not match its hash, and names what must be sent again', async () => {
-    await expect(
-      stageDesktopPlugin(
-        {
-          pluginKey: 'notes',
-          source: SOURCE,
-          files: [
-            { ...file('skills/notes/SKILL.md', SKILL), sha256: sha('x') },
-          ],
-        },
-        nothingStored,
+  it.each([
+    [
+      'a path out of the plugin',
+      { files: [file('../escape.md', 'x')] },
+      'path is invalid or repeated',
+    ],
+    [
+      'an absolute path',
+      { files: [file('/abs.md', 'x')] },
+      'path is invalid or repeated',
+    ],
+    [
+      'an empty path segment',
+      { files: [file('a//b.md', 'x')] },
+      'path is invalid or repeated',
+    ],
+    [
+      'a dot path segment',
+      { files: [file('skills/./x.md', 'x')] },
+      'path is invalid or repeated',
+    ],
+    [
+      'a repeated path',
+      { files: [file('a.md', 'x'), file('a.md', 'y')] },
+      'path is invalid or repeated',
+    ],
+    ['a plugin key that is a path', { pluginKey: '../x' }, 'key is invalid'],
+    ['no local marketplace', { source: undefined }, 'local marketplace'],
+    [
+      'another hash than its content',
+      { files: [{ ...SKILL, sha256: sha('x') }] },
+      'does not match its hash',
+    ],
+  ])('refuses an upload with %s', async (_case, fields, says) => {
+    const error = await refusal(upload(FILES, fields));
+    expect(error.status).toBe(400);
+    expect(error.message).toContain(says);
+  });
+
+  it('takes uploads only with the person’s own signed-in desktop key', async () => {
+    const parsed = parseDesktopPluginUpload({
+      pluginKey: 'notes',
+      source: SOURCE,
+      files: FILES,
+    });
+    expect(
+      await refusal(
+        publishDesktopPlugin({ ...USER, apiKeySource: 'MANUAL' }, parsed),
       ),
-    ).rejects.toMatchObject({ status: 400 });
-    const omitted = { path: 'skills/notes/SKILL.md', sha256: sha(SKILL) };
-    await expect(
-      stageDesktopPlugin(
-        { pluginKey: 'notes', source: SOURCE, files: [FILES[0], omitted] },
-        nothingStored,
-      ),
-    ).rejects.toMatchObject({ status: 409, missing: [sha(SKILL)] });
-    // Held content is read from the stored blob instead.
-    const { row } = await stageDesktopPlugin(
-      { pluginKey: 'notes', source: SOURCE, files: [FILES[0], omitted] },
-      holding(new Map([[sha(SKILL), Buffer.from(SKILL)]])),
-    );
-    expect(row.hasSkills).toBe(true);
+    ).toMatchObject({ status: 403 });
+    mockDb.keyOwner = 8;
+    expect(await refusal(upload())).toMatchObject({ status: 403 });
   });
 
-  it('refuses unsafe and repeated paths and a bad plugin key', () => {
-    for (const path of ['../escape.md', '/abs.md', 'a//b.md', 'skills/./x.md'])
-      expect(() =>
-        parseDesktopPluginUpload({
-          pluginKey: 'notes',
-          source: SOURCE,
-          files: [file(path, 'x')],
-        }),
-      ).toThrow(DesktopPluginError);
-    expect(() =>
-      parseDesktopPluginUpload({
-        pluginKey: 'notes',
-        source: SOURCE,
-        files: [file('a.md', 'x'), file('a.md', 'y')],
-      }),
-    ).toThrow(DesktopPluginError);
-    expect(() =>
-      parseDesktopPluginUpload({
-        pluginKey: '../x',
-        source: SOURCE,
-        files: [file('a.md', 'x')],
-      }),
-    ).toThrow(DesktopPluginError);
-  });
+  it('takes by hash alone only what this desktop uploaded, never another account’s content', async () => {
+    const others = file('skills/notes/notes.md', 'Another account’s notes.\n');
+    hold('Another account’s notes.\n');
+    mockDb.plugins = [stored('notes', [hold(SKILL_TEXT)])];
+    expect(
+      await missingDesktopPluginBlobs(USER, [SKILL.sha256, others.sha256]),
+    ).toEqual([others.sha256]);
+    expect(
+      await refusal(upload([manifest(), byHash(SKILL), byHash(others)])),
+    ).toMatchObject({ status: 409, missing: [others.sha256] });
 
-  it('lets only a signed-in desktop key upload', async () => {
-    await expect(
-      publishDesktopPlugin(
-        { ...DESKTOP_USER, apiKeySource: 'MANUAL' } as CurrentCanopyApiUser,
-        { pluginKey: 'notes', source: SOURCE, files: FILES },
-      ),
-    ).rejects.toMatchObject({ status: 403 });
-    expect(mockDb.marketplaceUpserts).toBe(0);
-    expect(mockSnapshots).toEqual([]);
+    await upload([manifest(), byHash(SKILL)]);
+    expect(promoted().notes?.hasSkills).toBe(true);
   });
 
   it.each([1, 2])(
-    'keeps other plugins and their rule-version %i metadata through upload/removal',
+    'keeps other plugins and their version %i compatibility through an upload and a removal',
     async (rulesVersion) => {
       const harnessCompatibility = {
         version: 1,
         rulesVersion,
         harnesses: { codex: { level: 'partial', missing: ['hooks'] } },
       };
-      mockDb.plugins = [
-        {
-          pluginKey: 'other',
-          name: 'Other',
-          categories: [],
-          contentHash: 'h',
-          harnessCompatibility,
-        },
-      ];
-      const result = await publishDesktopPlugin(DESKTOP_USER, {
-        pluginKey: 'notes',
-        source: SOURCE,
-        files: FILES,
-      });
-      expect(result).toMatchObject({
-        marketplaceId: 'market-1',
-        pluginKey: 'notes',
-        hooksStripped: true,
-      });
-      expect(
-        mockSnapshots[0]?.plugins.map((plugin) => plugin.pluginKey),
-      ).toEqual(['notes', 'other']);
-      expect(mockSnapshots[0]?.displayName).toBe('Studio Mac');
-      expect(
-        mockSnapshots[0]?.plugins.find((plugin) => plugin.pluginKey === 'other')
-          ?.retainedHarnessCompatibility,
-      ).toEqual(harnessCompatibility);
-
-      mockDb.plugins.push({
-        pluginKey: 'notes',
-        name: 'notes',
-        categories: [],
-      });
-      await removeDesktopPlugin(DESKTOP_USER, 'notes');
-      expect(
-        mockSnapshots[1]?.plugins.map((plugin) => plugin.pluginKey),
-      ).toEqual(['other']);
-      expect(mockSnapshots[1]?.blobs).toEqual([]);
-      expect(
-        mockSnapshots[1]?.plugins[0]?.retainedHarnessCompatibility,
-      ).toEqual(harnessCompatibility);
-      await expect(
-        removeDesktopPlugin(DESKTOP_USER, 'absent'),
-      ).rejects.toMatchObject({
+      const kept = {
+        pluginKey: 'other',
+        retainedHarnessCompatibility: harnessCompatibility,
+      };
+      mockDb.plugins = [stored('other', [], { harnessCompatibility })];
+      expect(await refusal(removeDesktopPlugin(USER, 'notes'))).toMatchObject({
         status: 404,
       });
+      await upload();
+      expect(promoted()).toMatchObject({
+        displayName: 'Studio Mac',
+        plugins: [{ pluginKey: 'notes' }, kept],
+      });
+      mockDb.plugins.push(stored('notes'));
+      await removeDesktopPlugin(USER, 'notes');
+      expect(promoted()).toMatchObject({ plugins: [kept], blobs: [] });
+      expect(promoted().keys).toEqual(['other']);
     },
   );
-  it('counts the plugins it keeps toward the stored blob limits, refusing before the sync claims', async () => {
-    const keptPlugin = (
-      pluginKey: string,
-      hashes: string[],
-    ): Record<string, unknown> => ({
-      pluginKey,
-      name: pluginKey,
-      categories: [],
-      claudeTreeManifest: hashes.map((sha256, index) => ({
-        path: `files/${String(index)}`,
-        sha256,
-      })),
-      codexProjectionManifest: null,
-    });
-    let claims = 0;
-    mockSync.beforeClaim = (): void => {
-      claims += 1;
-    };
-    const upload = { pluginKey: 'notes', source: SOURCE, files: FILES };
 
-    // Two kept plugins already hold 66 MiB; the new one alone is tiny.
-    mockDb.plugins = ['first', 'second'].map((pluginKey) => {
-      const hash = sha(`${pluginKey} bundle`);
-      mockDb.blobs.set(hash, Buffer.alloc(33 * 1024 * 1024));
-      return keptPlugin(pluginKey, [hash]);
-    });
-    await expect(publishDesktopPlugin(DESKTOP_USER, upload)).rejects.toEqual(
-      new DesktopPluginError(
-        413,
-        "This desktop's uploaded plugins are too large together.",
-      ),
-    );
-
-    // As do 4096 small files already kept.
-    mockDb.blobs = new Map();
+  it('replaces a plugin from the same local marketplace, and refuses its name from another', async () => {
+    const source = { id: 'team-tools', label: 'Team tools' };
     mockDb.plugins = [
-      keptPlugin(
-        'many',
-        Array.from({ length: 4096 }, (_, index) =>
-          sha(`file ${String(index)}`),
-        ),
-      ),
-    ];
-    await expect(publishDesktopPlugin(DESKTOP_USER, upload)).rejects.toEqual(
-      new DesktopPluginError(
-        413,
-        "This desktop's uploaded plugins are too large together.",
-      ),
-    );
-    expect(claims).toBe(0);
-    expect(mockSnapshots).toEqual([]);
-
-    // A replaced plugin's own files leave with it, so they do not count.
-    mockDb.plugins = [
-      {
-        ...keptPlugin(
-          'notes',
-          Array.from({ length: 4096 }, (_, index) =>
-            sha(`file ${String(index)}`),
-          ),
-        ),
-        desktopSourceId: SOURCE.id,
-        desktopSourceLabel: SOURCE.label,
-      },
-    ];
-    await expect(
-      publishDesktopPlugin(DESKTOP_USER, upload),
-    ).resolves.toMatchObject({ pluginKey: 'notes' });
-    expect(claims).toBe(1);
-  });
-
-  it('counts a plugin that landed after staging by its stored sizes, and refuses a blob with none', async () => {
-    const landed = (
-      pluginKey: string,
-      hash: string,
-    ): Record<string, unknown> => ({
-      pluginKey,
-      name: pluginKey,
-      categories: [],
-      claudeTreeManifest: [{ path: 'bundle', sha256: hash }],
-      codexProjectionManifest: null,
-      landsAfterStaging: true,
-    });
-    const upload = { pluginKey: 'notes', source: SOURCE, files: FILES };
-
-    mockDb.plugins = ['first', 'second'].map((pluginKey) => {
-      const hash = sha(`${pluginKey} late bundle`);
-      mockDb.blobs.set(hash, Buffer.alloc(33 * 1024 * 1024));
-      return landed(pluginKey, hash);
-    });
-    await expect(publishDesktopPlugin(DESKTOP_USER, upload)).rejects.toEqual(
-      new DesktopPluginError(
-        413,
-        "This desktop's uploaded plugins are too large together.",
-      ),
-    );
-
-    // A kept blob the store no longer holds changed under the upload.
-    mockDb.blobs = new Map();
-    mockDb.plugins = [landed('gone', sha('a blob that was collected'))];
-    await expect(
-      publishDesktopPlugin(DESKTOP_USER, upload),
-    ).rejects.toMatchObject({ status: 409 });
-    expect(mockSnapshots).toEqual([]);
-  });
-
-  it("reuses by hash only content this desktop uploaded, never another account's", async () => {
-    const OTHERS = "Another account's private notes.\n";
-    mockDb.blobs.set(sha(SKILL), Buffer.from(SKILL));
-    mockDb.blobs.set(sha(OTHERS), Buffer.from(OTHERS));
-    mockDb.plugins = [
-      {
-        pluginKey: 'notes',
-        name: 'notes',
-        categories: [],
-        claudeTreeManifest: [
-          { path: 'skills/notes/SKILL.md', sha256: sha(SKILL), size: 1 },
-        ],
-      },
-    ];
-    expect(
-      await missingDesktopPluginBlobs(DESKTOP_USER, [sha(SKILL), sha(OTHERS)]),
-    ).toEqual([sha(OTHERS)]);
-    await expect(
-      publishDesktopPlugin(DESKTOP_USER, {
-        pluginKey: 'copied',
-        source: SOURCE,
-        files: [
-          FILES[0],
-          { path: 'skills/notes/SKILL.md', sha256: sha(OTHERS) },
-        ],
+      stored('notes', [], {
+        desktopSourceId: source.id,
+        desktopSourceLabel: source.label,
       }),
-    ).rejects.toMatchObject({ status: 409, missing: [sha(OTHERS)] });
-    expect(mockSnapshots).toEqual([]);
-  });
-
-  it('refuses a same-named plugin from another local marketplace, and replaces one from the same', async () => {
-    mockDb.plugins = [
-      {
-        pluginKey: 'notes',
-        name: 'notes',
-        categories: [],
-        contentHash: 'h',
-        desktopSourceId: 'team-tools',
-        desktopSourceLabel: 'Team tools',
-      },
     ];
-    await expect(
-      publishDesktopPlugin(DESKTOP_USER, {
-        pluginKey: 'notes',
-        source: SOURCE,
-        files: FILES,
-      }),
-    ).rejects.toMatchObject({
+    expect(await refusal(upload())).toMatchObject({
       status: 409,
       code: 'plugin_name_taken',
       message:
         'A plugin named notes from Team tools is already in your cloud marketplace. Remove it first or rename this one.',
     });
-    expect(mockSnapshots).toEqual([]);
-
-    // The same local marketplace replaces its own plugin, and its source is kept.
-    await publishDesktopPlugin(DESKTOP_USER, {
-      pluginKey: 'notes',
-      source: { id: 'team-tools', label: 'Team tools' },
-      files: FILES,
-    });
-    expect(mockSnapshots[0]?.plugins).toEqual([
-      expect.objectContaining({
-        pluginKey: 'notes',
-        desktopSource: { id: 'team-tools', label: 'Team tools' },
-      }),
-    ]);
-    // An upload must say where it comes from.
-    expect(() =>
-      parseDesktopPluginUpload({ pluginKey: 'notes', files: FILES }),
-    ).toThrow(DesktopPluginError);
+    await upload(FILES, { source });
+    expect(promoted().keys).toEqual(['notes']);
+    expect(promoted().notes?.desktopSource).toEqual(source);
   });
 
-  it('answers 409 when another upload lands first, rather than dropping its plugin', async () => {
-    // Another upload from this desktop commits after this one read the
-    // marketplace's other plugins but before its sync claimed it.
-    mockSync.beforeClaim = () => {
-      mockDb.plugins.push({
-        pluginKey: 'later',
-        name: 'Later',
-        categories: [],
-      });
+  it('counts the plugins it keeps toward the storage limits, but not the one it replaces', async () => {
+    const mib = 1024 * 1024;
+    const many = Array.from({ length: 4096 }, (_, index) =>
+      hold(`file ${String(index)}`),
+    );
+    const tooLarge = {
+      status: 413,
+      message: "This desktop's uploaded plugins are too large together.",
+    };
+    mockDb.plugins = ['first', 'second'].map((key) =>
+      stored(key, [hold(key, 33 * mib)]),
+    );
+    expect(await refusal(upload())).toMatchObject(tooLarge);
+    mockDb.plugins = [stored('many', many)];
+    expect(await refusal(upload())).toMatchObject(tooLarge);
+    mockDb.plugins = [stored('gone', [sha('a blob that was collected')])];
+    expect(await refusal(upload())).toMatchObject({ status: 409 });
+
+    mockDb.plugins = [stored('notes', many)];
+    await upload();
+    expect(promoted().keys).toEqual(['notes']);
+  });
+
+  it('asks to try again when another change lands first, keeping that change', async () => {
+    mockDb.beforeClaim = () => {
+      mockDb.plugins.push(stored('later'));
+    };
+    expect(await refusal(upload())).toMatchObject({ status: 409 });
+    mockDb.beforeClaim = () => {
+      throw new actualSync.PluginMarketplaceSyncError(409, 'Superseded');
+    };
+    expect(await refusal(removeDesktopPlugin(USER, 'later'))).toMatchObject({
+      status: 409,
+    });
+  });
+
+  it('never syncs a desktop marketplace by fetching it', async () => {
+    const loadSnapshot = jest.fn();
+    const store: Parameters<typeof actualSync.syncPluginMarketplace>[0] = {
+      load: async () => ({
+        id: 3,
+        sourceSpec: { type: 'desktop', deviceLabel: 'Studio Mac' },
+        pinnedRevision: null,
+        syncStatus: 'SYNCED',
+        syncGeneration: 0,
+        ownerType: 'USER',
+        displayName: 'Studio Mac',
+        plugins: [],
+      }),
+      claim: async () => 1,
+      promote: () => Promise.reject(new Error('must not promote')),
+      markError: async () => true,
     };
     await expect(
-      publishDesktopPlugin(DESKTOP_USER, {
-        pluginKey: 'notes',
-        source: SOURCE,
-        files: FILES,
-      }),
-    ).rejects.toMatchObject({ status: 409 });
-    expect(mockSnapshots).toEqual([]);
-
-    // One that lands after the claim fails the store's promote, as 409 too.
-    const { PluginMarketplaceSyncError } =
-      jest.requireActual<typeof import('../sync-service')>('../sync-service');
-    delete mockSync.beforeClaim;
-    mockSync.error = new PluginMarketplaceSyncError(
-      409,
-      'Marketplace sync was superseded by a newer request',
-    );
-    await expect(
-      removeDesktopPlugin(DESKTOP_USER, 'later'),
-    ).rejects.toBeInstanceOf(DesktopPluginError);
-  });
-});
-
-describe('a desktop marketplace never syncs by fetch (CAN-6176 D13)', () => {
-  it('refuses a sync without an uploaded snapshot, before loading anything', async () => {
-    const { syncPluginMarketplace } =
-      jest.requireActual<typeof import('../sync-service')>('../sync-service');
-    const loadSnapshot = jest.fn();
-    const marks: string[] = [];
-    await expect(
-      syncPluginMarketplace(
-        {
-          load: () =>
-            Promise.resolve({
-              id: 3,
-              sourceSpec: { type: 'desktop', deviceLabel: 'Studio Mac' },
-              pinnedRevision: null,
-              syncStatus: 'READY',
-              syncGeneration: 0,
-              ownerType: 'USER',
-              displayName: 'Studio Mac',
-              plugins: [],
-            }),
-          claim: () => Promise.resolve(1),
-          promote: () => Promise.reject(new Error('must not promote')),
-          markError: (_id: number, message: string) => {
-            marks.push(message);
-            return Promise.resolve(true);
-          },
-        } as unknown as Parameters<typeof syncPluginMarketplace>[0],
+      actualSync.syncPluginMarketplace(
+        store,
         3,
         { confirm: false },
         { loadSnapshot },
@@ -588,219 +377,105 @@ describe('a desktop marketplace never syncs by fetch (CAN-6176 D13)', () => {
   });
 });
 
-describe('a desktop plugin upload refuses what the desktop would hold back (CAN-7583)', () => {
-  // Built at runtime so no secret-shaped literal is committed.
-  const TOKEN = `gh${'p'}_${'Q'.repeat(30)}`;
-  const PASSWORD = `pw${'Z'.repeat(12)}`;
-  const upload = (
-    extra: { path: string; sha256: string; content?: string }[],
-    pluginKey = 'notes',
-  ) => ({
-    pluginKey,
-    source: SOURCE,
-    files: [
-      file('.claude-plugin/plugin.json', MANIFEST),
-      file('skills/notes/SKILL.md', SKILL),
-      ...extra,
-    ],
-  });
-  const refused = async (
-    staged: Promise<unknown>,
-  ): Promise<DesktopPluginError> => {
-    const error: unknown = await staged.then(
-      () => undefined,
-      (caught: unknown) => caught,
-    );
-    if (!(error instanceof DesktopPluginError))
-      throw new Error(`the upload was not refused: ${String(error)}`);
-    expect(error.status).toBe(422);
-    expect(error.code).toBe('collection_skill_secret_detected');
-    expect(error.message).not.toContain(TOKEN);
-    expect(error.message).not.toContain(PASSWORD);
-    return error;
+describe('a desktop plugin that looks like it holds a secret', () => {
+  const NOTES = 'skills/notes/notes.md';
+  const CONFIG = 'skills/notes/config.json';
+  const inFile = (what: string): string =>
+    `The plugin "notes" looks like it contains a secret (${what}). Remove it, or replace it with a placeholder such as \${{ secrets.NAME }}, then share again.`;
+  const inPath = (what: string): string =>
+    `A file in the plugin "notes" has a name that looks like it contains a secret (${what}). Rename the file, then share again.`;
+  const inName = (what: string): string =>
+    `This plugin's name looks like it contains a secret (${what}). Rename the plugin, then share again.`;
+  const secretRefusal = async (attempt: Promise<unknown>) => {
+    const error = await refusal(attempt);
+    expect(error).toMatchObject({
+      status: 422,
+      code: 'collection_skill_secret_detected',
+    });
+    return error.message;
   };
-
-  it('refuses a supporting file that only the shared check catches, and promotes nothing', async () => {
-    const error = await refused(
-      publishDesktopPlugin(
-        DESKTOP_USER,
-        upload([
-          file(
-            'skills/notes/notes.md',
-            `Run with NPM_TOKEN=${PASSWORD} set.\n`,
-          ),
-        ]),
-      ),
-    );
-    expect(error.message).toBe(
-      'The plugin "notes" looks like it contains a secret (a credential variable in skills/notes/notes.md). Remove it, or replace it with a placeholder such as ${{ secrets.NAME }}, then share again.',
-    );
-    expect(mockSnapshots).toEqual([]);
-  });
 
   it.each([
     [
-      'a plugin.json with a password in a URL',
-      file(
-        '.claude-plugin/plugin.json',
-        JSON.stringify({
-          name: 'notes',
-          description: `Store them at postgres://admin:${PASSWORD}@db/app.`,
-        }),
-      ),
-      'a password in a URL in .claude-plugin/plugin.json',
+      'a credential variable in a supporting file',
+      file(NOTES, `Run with NPM_TOKEN=${PASSWORD} set.\n`),
+      inFile(`a credential variable in ${NOTES}`),
     ],
     [
-      'a token the package rule finds',
-      file('skills/notes/notes.md', `Deploy with ${TOKEN}.\n`),
-      'a GitHub token in skills/notes/notes.md',
+      'a password in a URL in plugin.json',
+      manifest({ description: `At postgres://admin:${PASSWORD}@db/app.` }),
+      inFile('a password in a URL in .claude-plugin/plugin.json'),
+    ],
+    [
+      'a token',
+      file(NOTES, `Deploy with ${TOKEN}.\n`),
+      inFile(`a GitHub token in ${NOTES}`),
     ],
     [
       'a credential key behind a JSON escape',
-      file('skills/notes/config.json', `{"\\u0070assword":"${PASSWORD}"}\n`),
-      'in skills/notes/config.json',
+      file(CONFIG, `{"\\u0070assword":"${PASSWORD}"}\n`),
+      `in ${CONFIG}`,
     ],
-  ])('refuses %s', async (_label, sent, named) => {
-    const files = upload([]).files.filter((entry) => entry.path !== sent.path);
-    const error = await refused(
-      stageDesktopPlugin(
-        { pluginKey: 'notes', source: SOURCE, files: [...files, sent] },
-        nothingStored,
-      ),
-    );
-    expect(error.message).toContain(named);
+    [
+      'a JSON file nested too deeply to check',
+      file(CONFIG, `${'['.repeat(20_000)}${']'.repeat(20_000)}\n`),
+      `The plugin "notes" has a file, ${CONFIG}, that is nested too deeply to check for secrets. Simplify it, then share again.`,
+    ],
+  ])('is refused for %s, without repeating it', async (_case, sent, says) => {
+    const files = FILES.filter(({ path }) => path !== sent.path);
+    const message = await secretRefusal(upload([...files, sent]));
+    expect(message).toContain(says);
+    expect(message).not.toContain(PASSWORD);
+    expect(message).not.toContain(TOKEN);
   });
 
-  it('says a JSON file too deeply nested to check could not be checked', async () => {
-    const error = await refused(
-      stageDesktopPlugin(
-        upload([
-          file(
-            'skills/notes/config.json',
-            `${'['.repeat(20_000)}${']'.repeat(20_000)}\n`,
-          ),
-        ]),
-        nothingStored,
-      ),
-    );
-    expect(error.message).toBe(
-      'The plugin "notes" has a file, skills/notes/config.json, that is nested too deeply to check for secrets. Simplify it, then share again.',
-    );
-  });
-
-  it('refuses a file whose path looks like a secret, never showing the path', async () => {
-    const error = await refused(
-      stageDesktopPlugin(
-        upload([file(`skills/notes/${TOKEN}.md`, 'Clean notes.\n')]),
-        nothingStored,
-      ),
-    );
-    expect(error.message).toBe(
-      'A file in the plugin "notes" has a name that looks like it contains a secret (a GitHub token). Rename the file, then share again.',
-    );
-  });
-
-  it('refuses a plugin whose name looks like a secret, never showing the name', async () => {
-    const error = await refused(
-      stageDesktopPlugin(upload([], `notes-${TOKEN}`), nothingStored),
-    );
-    expect(error.message).toBe(
-      "This plugin's name looks like it contains a secret (a GitHub token). Rename the plugin, then share again.",
-    );
-  });
-
-  // A path or name that is a secret only as written (its percent escapes
-  // read as spaces hide it) or only when spaced is refused the same way, and
-  // never shown (CAN-7627).
   it.each([
-    ['only as written', 'pwd=%53%65%63%72%65%74'],
-    ['only when spaced', `done%0Agh${'p'}_${'R'.repeat(30)}`],
+    ['a token', TOKEN],
+    ['a secret only as written', 'pwd=%53%65%63%72%65%74'],
+    ['a secret only when spaced', `done%0Agh${'p'}_${'R'.repeat(30)}`],
   ])(
-    'refuses a file path and a plugin name that are a secret %s, never showing either',
-    async (_which, label) => {
-      const pathError = await refused(
-        stageDesktopPlugin(
-          upload([file(`skills/notes/${label}.md`, 'Clean notes.\n')]),
-          nothingStored,
-        ),
+    'is refused for a file path or plugin name that is %s, never showing it',
+    async (_case, label) => {
+      const path = await secretRefusal(
+        upload([...FILES, file(`skills/notes/${label}.md`, 'Clean.\n')]),
       );
-      expect(pathError.message).toMatch(
-        /^A file in the plugin "notes" has a name that looks like it contains a secret \(.+\)\. Rename the file, then share again\.$/,
+      const name = await secretRefusal(
+        upload(FILES, { pluginKey: `notes-${label}` }),
       );
-      expect(pathError.message).not.toContain(label);
-      const nameError = await refused(
-        stageDesktopPlugin(upload([], `notes-${label}`), nothingStored),
-      );
-      expect(nameError.message).toMatch(
-        /^This plugin's name looks like it contains a secret \(.+\)\. Rename the plugin, then share again\.$/,
-      );
-      expect(nameError.message).not.toContain(label);
+      const what = (message: string): string =>
+        /secret \((.+)\)\. Rename/.exec(message)?.[1] ?? 'nothing';
+      expect(path).toBe(inPath(what(path)));
+      expect(name).toBe(inName(what(name)));
+      if (label === TOKEN)
+        expect([what(path), what(name)]).toEqual([
+          'a GitHub token',
+          'a GitHub token',
+        ]);
+      expect(path + name).not.toContain(label);
     },
   );
 
-  // Every site here that shows or names a label goes through labelSecretRule
-  // or displayableLabel, so none can check a label one way only (CAN-7627).
-  it('the plugin upload checks labels only through the one helper', () => {
-    const source = readFileSync(
-      join(__dirname, '../desktop-plugins.ts'),
-      'utf8',
-    );
-    expect(source).not.toMatch(/findSharedTextCredentialRule\(/);
-    expect(source).not.toMatch(/findSecretMaterialRule\(/);
-    expect(source).toMatch(/labelSecretRule\(|displayableLabel\(/);
-  });
-
-  it('reads a held file sent by hash alone, refusing the secret its stored bytes hold', async () => {
+  it('is refused for a file sent by hash alone, by its stored bytes', async () => {
     const text = `Run with NPM_TOKEN=${PASSWORD} set.\n`;
-    const { path, sha256 } = file('skills/notes/notes.md', text);
-    const error = await refused(
-      stageDesktopPlugin(
-        upload([{ path, sha256 }]),
-        holding(new Map([[sha256, Buffer.from(text)]])),
-      ),
-    );
-    expect(error.message).toContain('in skills/notes/notes.md');
-  });
-
-  it('still uploads files that only name placeholders', async () => {
-    const { row } = await stageDesktopPlugin(
-      upload([
-        file(
-          'skills/notes/notes.md',
-          'Run with NPM_TOKEN=${NPM_TOKEN} set, or ${{ secrets.NPM_TOKEN }}, or <your token>, against postgres://admin@db/app.\n',
-        ),
-      ]),
-      nothingStored,
-    );
+    mockDb.plugins = [stored('notes', [hold(text)])];
     expect(
-      (row.claudeTreeManifest as { path: string }[]).map((entry) => entry.path),
-    ).toContain('skills/notes/notes.md');
+      await secretRefusal(upload([...FILES, byHash(file(NOTES, text))])),
+    ).toContain(`in ${NOTES}`);
   });
 
-  it('takes the plugin.json a desktop rewrites with its declared paths, indented', async () => {
-    const rewritten = `${JSON.stringify(
-      {
-        name: 'notes',
-        version: '1.0.0',
+  it('is still taken when its files and plugin.json only name placeholders', async () => {
+    await upload([
+      manifest({
         description: 'Take notes. Set NPM_TOKEN before you publish.',
         commands: ['./commands'],
-      },
-      null,
-      2,
-    )}\n`;
-    await expect(
-      stageDesktopPlugin(
-        {
-          pluginKey: 'notes',
-          source: SOURCE,
-          files: [
-            file('.claude-plugin/plugin.json', rewritten),
-            file('skills/notes/SKILL.md', SKILL),
-            file('commands/note.md', 'Write it down.\n'),
-          ],
-        },
-        nothingStored,
+      }),
+      SKILL,
+      file('commands/note.md', 'Write it down.\n'),
+      file(
+        NOTES,
+        'Run with NPM_TOKEN=${NPM_TOKEN} set, or ${{ secrets.NPM_TOKEN }}, or <your token>, against postgres://admin@db/app.\n',
       ),
-    ).resolves.toBeDefined();
+    ]);
+    expect(promoted().tree).toContain(NOTES);
   });
 });

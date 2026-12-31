@@ -8,7 +8,6 @@ interface Context {
   params: Promise<{ uploadId: string }>;
 }
 
-/** Accepts a staged shared artifact upload's bytes (CAN-8016). */
 export const PUT = v1Route(
   'shared-artifacts/uploads/[uploadId]',
   async (request: Request, context: Context): Promise<Response> => {

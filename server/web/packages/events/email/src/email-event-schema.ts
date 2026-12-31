@@ -1,55 +1,18 @@
 import { z } from 'zod';
 
-/**
- * Source of truth for the `EMAIL_SEND_REQUESTED` domain event contract.
- *
- * This Zod schema is the single source of truth for the wire shape. The Avro
- * `.avsc` schema registered with Pub/Sub is generated deterministically from
- * this schema by `scripts/generate-email-event-avro.ts`; see that script and
- * `avro-json-codec.ts` for the encode/decode plumbing.
- *
- * IMPORTANT: the field declaration order below is significant — the generator
- * preserves property order when emitting Avro record fields, so re-ordering
- * these fields changes the generated `.avsc` bytes (and its committed digest).
- */
-
-/** Fixed envelope constants shared by the publisher and the worker. */
 export const EMAIL_EVENT_TYPE = 'EMAIL_SEND_REQUESTED' as const;
 export const EMAIL_SCHEMA_VERSION = 1 as const;
 export const EMAIL_PRODUCER = 'CANOPY_WEB' as const;
 export const EMAIL_BRAND = 'UNSTOPPABLE_CODE' as const;
 
-/** Maximum recipients carried by a single event (publisher chunks past this). */
 export const MAX_RECIPIENTS_PER_EVENT = 50 as const;
-/** Maximum length of a normalized recipient display name. */
 export const MAX_RECIPIENT_NAME_LENGTH = 200 as const;
-/** Maximum length of an (untrusted) failure reason string. */
 export const MAX_REASON_LENGTH = 1000 as const;
-/** Maximum length of an opaque template-specific identifier. */
 export const MAX_EMAIL_IDENTIFIER_LENGTH = 200 as const;
-/** Maximum length of an HTTP(S) URL rendered by an email template. */
 export const MAX_EMAIL_URL_LENGTH = 2048 as const;
-/**
- * Maximum length of an LLM-authored email body section.
- *
- * The renderer runs a scanning regex over this value twice (HTML and text) on
- * the shared email worker's single event loop, and Pub/Sub itself allows 10MB —
- * so an oversized value does not just make one ugly email, it stalls receipts
- * and payment mail queued behind it. The producer bounds the normal path with
- * `maxTokens`, but the schema is the trust boundary, and every other free-form
- * string in this contract is already capped.
- *
- * Sized well above a 2–4 sentence executive summary plus its markdown so a
- * legitimate body is never truncated.
- */
 export const MAX_EMAIL_BODY_SECTION_LENGTH = 20_000 as const;
-/** Maximum length of the opaque JSON blob carried by a generic template. */
 export const MAX_TEMPLATE_DATA_JSON_LENGTH = 20_000 as const;
 
-/**
- * The exact launch template set. Adding a template is an additive contract
- * change (new Avro union branch) and must follow the schema-change procedure.
- */
 export const LAUNCH_EMAIL_TEMPLATES = [
   'renewal-receipt',
   'top-up-receipt',
@@ -63,7 +26,6 @@ export const LAUNCH_EMAIL_TEMPLATES = [
 
 export type LaunchEmailTemplate = (typeof LAUNCH_EMAIL_TEMPLATES)[number];
 
-/** Narrow an unknown value to one of the closed launch templates. */
 export function isLaunchEmailTemplate(
   value: unknown,
 ): value is LaunchEmailTemplate {
@@ -73,16 +35,10 @@ export function isLaunchEmailTemplate(
   );
 }
 
-/** Stamp a launch-template discriminant onto its template-specific data. */
 export type EmailPayloadOf<Template extends LaunchEmailTemplate, Data> = {
   template: Template;
 } & Data;
 
-/**
- * Deterministic Avro record name for a payload union branch. Used by BOTH the
- * generator (to name the `.avsc` union records) and the Avro-JSON codec (to
- * wrap/unwrap the union), so the two can never disagree on branch names.
- */
 export function payloadRecordName(template: LaunchEmailTemplate): string {
   const pascal = template
     .split('-')
@@ -91,15 +47,11 @@ export function payloadRecordName(template: LaunchEmailTemplate): string {
   return `${pascal}Payload`;
 }
 
-/** A single, isolated recipient. Names are pre-normalized by the publisher. */
 export const RecipientSchema = z
   .object({
     email: z.email(),
     name: z.string().max(MAX_RECIPIENT_NAME_LENGTH).nullable(),
   })
-  // Contract invariant (validated, never transformed here): a non-null name is
-  // already trimmed and non-empty; empty names must be normalized to `null` by
-  // the publisher before the event is constructed.
   .refine(
     (recipient) =>
       recipient.name === null ||
@@ -109,19 +61,6 @@ export const RecipientSchema = z
 
 export type Recipient = z.infer<typeof RecipientSchema>;
 
-// Field schemas are written inline (fresh instances, never a reused variable) so
-// `z.toJSONSchema` inlines each field rather than emitting `$ref`/`$defs`, which
-// the deterministic Avro generator does not support:
-//   - ISO-8601 timestamp: z.iso.datetime()
-//   - non-empty identifier: z.string().min(1)
-//   - monetary USD (finite, non-negative): z.number().finite().nonnegative()
-
-/**
- * Closed payload union. Each variant is a first-class named shape that stamps
- * its own `template` discriminant. The exported payload types below are inferred
- * from these schemas so their runtime and TypeScript shapes cannot drift. Field
- * order is significant (see file header).
- */
 export const RenewalReceiptPayloadSchema = z.object({
   template: z.literal('renewal-receipt'),
   subscriptionId: z.string().min(1),
@@ -132,20 +71,12 @@ export const RenewalReceiptPayloadSchema = z.object({
   paymentIntentId: z.string().min(1).nullable(),
 });
 
-/**
- * @deprecated Publish `generic-template` with `templateKey: 'top-up-receipt'` instead.
- * This closed branch stays only so events already in flight still render.
- */
 export const TopUpReceiptPayloadSchema = z.object({
   template: z.literal('top-up-receipt'),
   amountUsd: z.number().finite().nonnegative(),
   paymentIntentId: z.string().min(1),
 });
 
-/**
- * @deprecated Publish `generic-template` with `templateKey: 'auto-top-up-receipt'` instead.
- * This closed branch stays only so events already in flight still render.
- */
 export const AutoTopUpReceiptPayloadSchema = z.object({
   template: z.literal('auto-top-up-receipt'),
   amountUsd: z.number().finite().nonnegative(),
@@ -162,10 +93,6 @@ export const PaymentFailedPayloadSchema = z.object({
   reason: z.string().max(MAX_REASON_LENGTH),
 });
 
-/**
- * @deprecated Publish `generic-template` with `templateKey: 'top-up-failed'` instead.
- * This closed branch stays only so events already in flight still render.
- */
 export const TopUpFailedPayloadSchema = z.object({
   template: z.literal('top-up-failed'),
   amountUsd: z.number().finite().nonnegative(),
@@ -181,18 +108,6 @@ export const WorkDigestPayloadSchema = z.object({
   subjectName: z.string().max(MAX_RECIPIENT_NAME_LENGTH).nullable(),
   periodStart: z.iso.datetime(),
   periodEnd: z.iso.datetime(),
-  /**
-   * LLM-authored and used in the Subject. `subjectName` also reaches that
-   * header for organization digests.
-   *
-   * Deliberately NOT `.regex(/^[^\r\n]*$/)` here. A pattern does not survive
-   * into the generated Avro schema, and `generate-email-event-avro.ts` rejects
-   * standalone patterns outright rather than emit a constraint that only the
-   * TypeScript consumer would enforce — a non-TS producer reading the shared
-   * `.avsc` would have no idea it existed. Header sanitization therefore lives
-   * where it is actually applied, in `work-digest.tsx`, which strips control
-   * characters from both header-bound values before either becomes a header.
-   */
   headline: z.string().max(MAX_REASON_LENGTH),
   executiveSummaryMarkdown: z
     .string()
@@ -227,12 +142,6 @@ export const InvitePayloadSchema = z.object({
   expiresAt: z.iso.datetime().nullable(),
 });
 
-/**
- * Open template envelope whose data shape is owned by the worker's per-key
- * allowlist. `templateDataJson` is opaque to this contract. The worker also
- * enforces `templateKey` charset and control-character rules because the Avro
- * generator rejects standalone string patterns (see `work-digest.headline`).
- */
 export const GenericTemplatePayloadSchema = z.object({
   template: z.literal('generic-template'),
   templateKey: z.string().min(1).max(MAX_EMAIL_IDENTIFIER_LENGTH),
@@ -265,16 +174,11 @@ export type GenericTemplatePayload = z.infer<
 >;
 export type EmailPayload = z.infer<typeof EmailPayloadSchema>;
 
-/** Template-specific data accepted before the discriminant is stamped on. */
 export type LaunchTemplateData<Template extends LaunchEmailTemplate> = Omit<
   Extract<EmailPayload, { template: Template }>,
   'template'
 >;
 
-/**
- * The versioned `EMAIL_SEND_REQUESTED` event. Envelope field order is
- * significant (see file header).
- */
 export const EmailSendRequestedSchema = z.object({
   schemaVersion: z.literal(EMAIL_SCHEMA_VERSION),
   eventId: z.uuid(),
@@ -286,7 +190,6 @@ export const EmailSendRequestedSchema = z.object({
     .array(RecipientSchema)
     .min(1)
     .max(MAX_RECIPIENTS_PER_EVENT)
-    // Contract invariant: addresses are unique case-insensitively.
     .refine(
       (recipients) => {
         const seen = new Set<string>();
@@ -304,7 +207,6 @@ export const EmailSendRequestedSchema = z.object({
 
 export type EmailSendRequested = z.infer<typeof EmailSendRequestedSchema>;
 
-/** Parse and validate an unknown value as an `EmailSendRequested` event. */
 export function parseEmailSendRequested(input: unknown): EmailSendRequested {
   return EmailSendRequestedSchema.parse(input);
 }

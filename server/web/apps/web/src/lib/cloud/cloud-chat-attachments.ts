@@ -38,9 +38,6 @@ import { isUuid } from '@/lib/uuid';
 import { loggerFor } from '@/lib/logger';
 import type { CloudChatAttachmentTransferRecord } from '@/lib/cloud/cloud-chat-attachment-transfers';
 
-// These slots are shared with portal chat attachment uploads
-// (apps/web/src/lib/portal/chat-attachment-service.ts) via acquireUserUploadSlot:
-// three in-flight portal uploads will 429 a cloud-chat upload for the same user.
 const MAX_CONCURRENT_UPLOADS_PER_USER = 3;
 const logger = loggerFor('cloud-chat-attachments');
 const attachmentFields = new Set([
@@ -104,16 +101,9 @@ export async function uploadCloudChatAttachment(args: {
   });
 }
 
-/**
- * One attachment's bytes into an owned chat's Core session: the REST route
- * and `core.chat.attachment.upload` (CAN-5988) share it. Holds one of the
- * user's upload slots while it reads and uploads, normalizes the filename,
- * and checks Core's metadata against the bytes.
- */
 export async function uploadCloudChatAttachmentBytes(args: {
   userId: number;
   chat: { readonly accountId: string; readonly coreAgentSessionId: string };
-  /** The bytes, read once the slot is held. */
   bytes: () => Promise<ArrayBuffer | Uint8Array>;
   filename: string | null;
   mediaType: CloudAttachmentMediaType;
@@ -169,12 +159,6 @@ export async function uploadCloudChatAttachmentBytes(args: {
   }
 }
 
-/**
- * The owned chat's attachment inventory (REG-2871 C2).
- *
- * Blob-backed, so there is no sandbox to wake and nothing to bill: unlike the
- * sandbox file routes this never touches spendability or the wake header.
- */
 export async function listCloudChatAttachments(args: {
   userId: number;
   chatId: string;
@@ -190,18 +174,6 @@ export async function listCloudChatAttachments(args: {
   );
 }
 
-/**
- * Raw byte response for one of the owned chat's attachments. Returned live so
- * the route can pipe `body` straight to the browser instead of buffering it.
- */
-/**
- * One of the chat's user attachments: from its current session, else from
- * the earlier sessions of its chain (REG-3022 C3), newest first, because an
- * attachment on a message from before a worktree rebuild lives on the
- * session that message was sent to. The sessions come from the chain the
- * server builds for this chat only. Core's own refusal otherwise.
- */
-/** Core paths are built from the ID, so `..` would address the session itself. */
 function assertAttachmentId(attachmentId: string): void {
   if (!isUuid(attachmentId))
     throw new CloudChatAttachmentError(400, 'invalid attachment id');
@@ -254,13 +226,6 @@ export async function deleteCloudChatAttachment(args: {
   );
 }
 
-/**
- * A turn's `cloudAttachments`, checked for shape only: no session is read,
- * so a route refuses a malformed request before anything addresses Core (a
- * rebuilt chat's continuation, REG-3022 FR-1). Undefined when there are none;
- * throws `CloudChatAttachmentError` (400) otherwise. The session-bound check
- * of each ref's source is `parseAdditionalContextItems`.
- */
 export function parseCloudAttachmentRefs(
   value: unknown,
 ): readonly CoreAttachmentRef[] | undefined {
@@ -302,13 +267,6 @@ export function parseAdditionalContextItems(
   });
 }
 
-/**
- * An uploaded attachment can outlive its session binding. Only a source on
- * one of this chat's own sessions, as the server builds them (including one a
- * Core continue left, such as an ended session continued for this very send),
- * may be copied to the current session; Core still receives and validates a
- * current-session ref.
- */
 export async function prepareCloudChatAttachmentsForTurn(args: {
   chat: OwnedChat;
   attachments: unknown;
@@ -333,8 +291,6 @@ export async function prepareCloudChatAttachmentsForTurn(args: {
   );
   if (!needsTransfer) return attachments;
   const sessions = await chatLineageSessionIds(chat);
-  // Authorize every source before any download or upload, including requests
-  // mixing one legitimate ref with another chat's ref.
   const scoped = attachments.map((attachment) => {
     const sessionId =
       attachment.source ===
@@ -470,8 +426,6 @@ export async function prepareCloudChatAttachmentsForTurn(args: {
         sourceFor(chat.coreAgentSessionId, id),
       );
       if (target.attachmentId !== uploaded.attachmentId) {
-        // Only delete this call's unpublished losing copy. The winning ref and
-        // a pre-existing identical attachment are never cleanup candidates.
         try {
           await core.deleteSessionAttachment(
             chat.accountId,

@@ -12,11 +12,6 @@ const WINDOWS: ReadonlyArray<{ key: StatsWindow; label: string }> = [
   { key: 'week', label: 'Last 7 days' },
 ];
 
-/**
- * Individual-focused tooltip copy for every card the public profile renders.
- * Overrides the shared (team-worded) defaults in HeadlineCards so a personal
- * profile never says "your team". Every profile card key has an entry here.
- */
 const PROFILE_CARD_DESCRIPTIONS: Record<string, string> = {
   totalCostUsd:
     'Standard list-price cost of all your AI interactions in this period.',
@@ -39,11 +34,6 @@ interface ProfileStatsWindowsProps {
   weekCards: TelemetryHeadlineCard[];
 }
 
-/**
- * One headline-card grid with a centered segmented toggle switching between the
- * all-time, last-7-days, and last-30-days windows, replacing the former two
- * stacked sections.
- */
 export function ProfileStatsWindows({
   lifetimeCards,
   recentCards,

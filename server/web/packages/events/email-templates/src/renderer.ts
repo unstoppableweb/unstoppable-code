@@ -13,38 +13,14 @@ import { applySubjectPrefix } from './subject-prefix';
 import type { RenderableTemplate } from './template-model';
 import { TEMPLATE_REGISTRY } from './template-registry';
 
-/**
- * Configuration injected by the backend composition root. The renderer receives
- * the CTA host as an argument and never reads `process.env` itself.
- */
 export interface EmailRendererConfig {
-  /** Runtime-injected product name shown in the shared email header. */
   brandDisplayName: string;
-  /**
-   * Environment-specific CTA host (`EMAIL_PUBLIC_BASE_URL`), e.g.
-   * `https://app.unstoppable.ai/account/billing`.
-   */
   publicBaseUrl: string;
-  /**
-   * Absolute URL of the header logo. Unset keeps `LOGO_URL`, our hosted
-   * asset; a self-host install passes its own origin's brand icon so its mail
-   * loads nothing from our domain (CAN-7959).
-   */
   logoUrl?: string | undefined;
 }
 
-/** `renderToStaticMarkup` from `react-dom/server`, loaded once per render. */
 type StaticMarkupRenderer = (element: ReactElement) => string;
 
-/**
- * The XHTML transitional doctype React Email prefixes onto every rendered
- * document. We render the component tree with `renderToStaticMarkup` and
- * prepend this doctype to match the email-client-friendly output React Email
- * produces. `react-dom/server` is loaded with a dynamic `import()` inside
- * `render`, not a static import: Next's server layers reject a static
- * `react-dom/server` import, and the web app renders through this package.
- * The markup itself is still rendered synchronously once the module is loaded.
- */
 const EMAIL_DOCTYPE =
   '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">';
 
@@ -69,9 +45,6 @@ function renderTemplate<P extends EmailPayload>(
     }),
     renderToStaticMarkup,
   );
-  // Plain text is derived from a distinct render carrying the TEXT token so
-  // the two bodies stay independently escape-safe. `toPlainText` applies
-  // React Email's default selectors (e.g. skipping the hidden preheader).
   const text = toPlainText(
     renderToStaticMarkup(
       template.render(payload, {
@@ -99,8 +72,6 @@ function renderPayload(
   renderToStaticMarkup: StaticMarkupRenderer,
 ): RenderedEmail {
   switch (payload.template) {
-    // Retired with subscription tiers; the event handler acknowledges these
-    // before rendering. Kept so the switch stays exhaustive over the schema.
     case 'renewal-receipt':
     case 'payment-failed':
       throw new PermanentEmailError('retired-template', payload.template);
@@ -150,21 +121,9 @@ function renderPayload(
 }
 
 export interface CreateEmailRendererConfig extends EmailRendererConfig {
-  /**
-   * Environment marker prepended to every subject (e.g. `[Staging]`), or
-   * `null` in production. Kept out of the template context.
-   */
   subjectPrefix: string | null;
 }
 
-/**
- * Build the concrete {@link EmailRenderer}. The returned renderer produces one
- * {@link RenderedEmail} per event that is byte-identical for every recipient:
- * the only per-recipient element, the greeting, is emitted as the two
- * substitution tokens (`-recipient_name_html-` in `html`,
- * `-recipient_name_text-` in `text`) that the backend SendGrid provider fills
- * per recipient. A recipient name is never placed into the rendered output.
- */
 export function createEmailRenderer(
   config: CreateEmailRendererConfig,
 ): EmailRenderer {

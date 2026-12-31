@@ -116,8 +116,6 @@ async function extractMetadata(
   packageDigest?: string,
   packageManifest?: PipelinePackageManifestV1,
 ): Promise<ValidatedCuratedAutomation> {
-  // Every create and update that carries a package runs this before its
-  // link is saved, a package-only update included (CAN-5782).
   if (
     packageManifest !== undefined &&
     (await packageDeclaresWorkflowTrigger(tx, packageManifest))
@@ -157,10 +155,6 @@ async function extractMetadata(
   }
 }
 
-/**
- * Refuses storing a chat document the guard retires (CAN-6455), as an issue
- * on the action, like the validator's.
- */
 async function assertNotRetiredChatForm(
   metadata: ValidatedCuratedAutomation,
 ): Promise<void> {

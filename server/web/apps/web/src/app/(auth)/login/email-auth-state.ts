@@ -9,35 +9,21 @@ import {
   type EmailAuthErrorCode,
 } from '@/lib/email-auth-contracts';
 
-/**
- * Browser state for the `/login` email steps. Only the pending address, the
- * flow, and when resend unlocks survive a reload; passwords and codes stay in
- * component memory (docs/web-email-password-auth.md).
- */
-
 export type EmailAuthMode = 'signin' | 'signup' | 'forgot';
 
-export type EmailAuthStep =
-  | EmailAuthMode
-  | 'verify'
-  | 'reset'
-  /** Email ownership proven; sign in again to continue. */
-  | 'verified';
+export type EmailAuthStep = EmailAuthMode | 'verify' | 'reset' | 'verified';
 
 export type PendingEmailFlow = 'verify' | 'reset';
 
 export interface PendingEmailAuth {
   readonly email: string;
   readonly flow: PendingEmailFlow;
-  /** Epoch milliseconds when "Resend code" unlocks. */
   readonly resendAvailableAt: number;
-  /** Epoch milliseconds the record was written. */
   readonly savedAt: number;
 }
 
 export const EMAIL_AUTH_PENDING_STORAGE_KEY = 'canopy.email_auth_pending';
 
-/** Codes are valid for 10 minutes, so an older pending step is stale. */
 export const PENDING_EMAIL_AUTH_TTL_MS = 10 * 60 * 1000;
 
 export const RESEND_COOLDOWN_SECONDS = 60;
@@ -93,25 +79,19 @@ export function writePendingEmailAuth(pending: PendingEmailAuth): void {
       EMAIL_AUTH_PENDING_STORAGE_KEY,
       JSON.stringify(pending),
     );
-  } catch {
-    // Unavailable storage only loses the step across a reload.
-  }
+  } catch {}
 }
 
 export function clearPendingEmailAuth(): void {
   if (typeof window === 'undefined') return;
   try {
     window.sessionStorage.removeItem(EMAIL_AUTH_PENDING_STORAGE_KEY);
-  } catch {
-    // Best-effort cleanup.
-  }
+  } catch {}
 }
 
-/** What a failed Better Auth call tells the email steps. */
 export interface EmailAuthFailure {
   readonly status?: number;
   readonly code?: string;
-  /** Seconds from `Retry-After` or `X-Retry-After`, when the server sent one. */
   readonly retryAfterSeconds?: number;
 }
 
@@ -129,11 +109,6 @@ export function parseRetryAfter(headers: Headers): number | undefined {
 export const WRONG_CREDENTIALS_ERROR =
   "That email and password don't match. Try again or reset your password.";
 
-/**
- * Email auth is off: name the configured provider buttons as the way in
- * (CAN-7959). With none configured there is nothing to point at, so the copy
- * stops at the state.
- */
 export function emailAuthUnavailableCopy(
   socialProviders: readonly SocialProviderId[],
 ): string {
@@ -148,11 +123,9 @@ export function emailAuthUnavailableCopy(
   return `${state} Continue with ${list}.`;
 }
 
-/** A synchronous transport (SMTP) couldn't send the code (CAN-7959). */
 export const EMAIL_DELIVERY_UNAVAILABLE_ERROR =
   "We couldn't send the code. Try again.";
 
-/** Sign-up is closed and this visit carries no invite (CAN-7959). */
 export const SIGN_UP_CLOSED_ERROR =
   'Sign-up is by invitation. Ask an admin for an invite link.';
 
@@ -181,12 +154,6 @@ function isKnownCode(code: string): code is keyof typeof KNOWN_ERROR_COPY {
   return Object.prototype.hasOwnProperty.call(KNOWN_ERROR_COPY, code);
 }
 
-/**
- * Local copy for a failure. Never renders server text. Matches on the code,
- * never the HTTP status, except for the rate limit and the flag gate's 404.
- * `socialProviders` are the provider buttons the page offers, named when
- * email auth turns out to be off.
- */
 export function emailAuthErrorCopy(
   failure: EmailAuthFailure,
   socialProviders: readonly SocialProviderId[],
@@ -200,17 +167,14 @@ export function emailAuthErrorCopy(
   if (failure.code !== undefined && isKnownCode(failure.code)) {
     return KNOWN_ERROR_COPY[failure.code] ?? EMAIL_AUTH_GENERIC_ERROR;
   }
-  // The flag gate answers 404 for every email endpoint while email auth is off.
   if (failure.status === 404) return emailAuthUnavailableCopy(socialProviders);
   return EMAIL_AUTH_GENERIC_ERROR;
 }
 
-/** The send failed on a synchronous transport; the account exists. */
 export function isDeliveryFailure(failure: EmailAuthFailure): boolean {
   return failure.code === 'EMAIL_DELIVERY_UNAVAILABLE';
 }
 
-/** Whether a failure means the code must be replaced before retrying. */
 export function needsNewCode(failure: EmailAuthFailure): boolean {
   return failure.code === 'OTP_EXPIRED' || failure.code === 'TOO_MANY_ATTEMPTS';
 }

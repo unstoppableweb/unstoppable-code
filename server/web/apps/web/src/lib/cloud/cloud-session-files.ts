@@ -33,19 +33,9 @@ import {
 
 export type CloudSessionFileResult<T> = CloudSessionResult<T>;
 
-/**
- * Whole-file download query. Deliberately narrower than
- * {@link CloudSessionFileReadQuery}: a download has no window, so `offset`,
- * `limit`, and `encoding` are not part of this contract and are ignored if
- * supplied — matching how {@link parseCloudSessionFileReadQuery} treats
- * parameters outside its own contract. Ignoring is the safe direction here:
- * the caller always receives the whole file, never a truncated one that
- * presents itself as complete.
- */
 export interface CloudSessionFileDownloadQuery {
   readonly path: string;
   readonly wake?: boolean;
-  /** The caller's explicit `?key=`; the chat's sandbox binding decides the rest. */
   readonly key?: string;
 }
 
@@ -55,15 +45,9 @@ export interface CloudSessionFileReadQuery {
   readonly limit?: number;
   readonly encoding?: 'utf8' | 'base64';
   readonly wake?: boolean;
-  /** The caller's explicit `?key=`; the chat's sandbox binding decides the rest. */
   readonly key?: string;
 }
 
-/**
- * Classifies an agent-authored href using the worker-reported workspace root,
- * then probes one byte through the existing file-read boundary. No host path is
- * returned to the browser, and missing files intentionally resolve to null.
- */
 export async function resolveCloudSessionFileLink(args: {
   readonly userId: number;
   readonly chatId: string;
@@ -72,7 +56,6 @@ export async function resolveCloudSessionFileLink(args: {
 }): Promise<CloudSessionFileResult<CloudSessionFileLinkResolution>> {
   const chat = await currentSessionChat(args.userId, args.chatId, 'read');
   if (!chat.ok) return chat;
-  // A non-waking read: a worktree that cannot execute still serves it.
   const session = ownedFileSession(chat.value, 'read');
   const key = sessionFileKey(undefined, session.sandboxBinding);
   if (!key.ok) return failure(key.status, key.error);
@@ -117,11 +100,6 @@ export async function resolveCloudSessionFileLink(args: {
   }
 }
 
-/**
- * Runs one Core file dispatch that may wake the sandbox under the worktree's
- * execution claim; a non-waking read takes none (it cannot start a sandbox,
- * so nothing archive or recovery fences against).
- */
 function wakeClaimed<T>(
   identity: { readonly userId: number; readonly chatId: string },
   session: OwnedFileSession,
@@ -220,9 +198,6 @@ export async function listCloudSessionFiles(args: {
       return failureResponse(spendabilityFailure);
     }
   }
-  // Core forwards the path verbatim (its `query.path ?? '.'` does not catch
-  // the empty string) and the runner rejects '' as outside the workspace, so
-  // an empty/missing path is forwarded as the runner's '.' root selector.
   const path = args.url.searchParams.get('path');
   try {
     const result = await wakeClaimed(args, owned.session, wake, () =>
@@ -339,14 +314,6 @@ export function parseCloudSessionFileDownloadQuery(
   };
 }
 
-/**
- * Resolves ownership and the paid wake boundary, then hands back Core's live
- * byte response for the route to proxy. The upstream body is intentionally
- * neither read nor cloned here: buffering it would defeat the entire point of
- * the streaming download path. A waking download holds its worktree claim only
- * until Core's response arrives; the body streams after the claim settles,
- * like any read.
- */
 export async function downloadCloudSessionFile(args: {
   readonly userId: number;
   readonly chatId: string;
@@ -459,7 +426,6 @@ export async function writeCloudSessionFile(args: {
   }
 }
 
-/** One validated path operation of `mutateCloudSessionPath`. */
 type PathMutation =
   | { readonly op: 'create'; readonly path: string }
   | {
@@ -536,9 +502,6 @@ export async function mutateCloudSessionPath(args: {
   if (wake === null) return jsonError(400, 'invalid wake');
   const parsed = await readJsonObjectBody(args.request);
   if (!parsed.ok) return parsed.response;
-  // An invalid request is refused before the session is resolved (which may
-  // continue a rebuilt worktree's chat on a new session), a claim is admitted
-  // or Core is called.
   const mutation = parsePathMutation(parsed.body);
   if (!mutation.ok) return mutation.response;
   const owned = await ownedSession(
@@ -569,16 +532,12 @@ export async function mutateCloudSessionPath(args: {
       run: async (): Promise<Response> => {
         const { mutation: change } = mutation;
         if (change.op === 'create') {
-          // Core treats an omitted expectedMtimeMs as create-only: an existing
-          // target returns FILE_CONFLICT before writing. Do not supply a version.
           const written = await core.writeSessionFile(
             accountId,
             coreAgentSessionId,
             { path: change.path, content: '', encoding: 'base64' },
             options,
           );
-          // Fail closed if Core ever violates that contract; an update is not a
-          // successful New file operation. This check cannot undo a Core write.
           if (!written.created) {
             throw new CoreApiError(
               409,

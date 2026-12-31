@@ -1,32 +1,3 @@
-// ---------------------------------------------------------------------------
-// Cloud worktree hooks (CAN-6882, plan CP-48): a cloud worktree's hook
-// workflows start in the cloud when their trigger fires, as desktop starts a
-// local worktree's.
-//
-// - An event names its worktree, its trigger and an occurrence key that
-//   names the event once however often it is reported: a pull request state
-//   advance, a run's step attempt, or a webhook delivery. It is the receipt
-//   of one `core.initiatedWork.run` operation per worktree, hook and
-//   occurrence (CAN-4144), so an event reported again records nothing new
-//   and starts nothing.
-// - The run's origin is the hook (`project:<trigger>`), its owner the
-//   project's owner, and its actions are read from the worktree's project
-//   configuration (`cloud-hook-config.ts`) and frozen with the event's
-//   values.
-// - Each action is a durable firing (`web_core_cloud_hook_firings`). A
-//   workflow action that doesn't allow concurrency waits until no cloud run
-//   of the worktree is active and no earlier firing of it waits, as desktop
-//   queues one behind its active runs; one that allows it starts at once.
-//   The supervisor worker drains the waits (`drain`); a start is keyed by
-//   its firing, so a retried or lapsed start answers the run it recorded.
-// - A refused start (the definition, the owner, the trigger it doesn't
-//   declare) ends its firing; any other failure retries with backoff until
-//   it gives up. The operation ends once every action has: its record lists
-//   the gates, the runs it started as artifacts, and why it stopped.
-// - Nothing is recorded while the project's person can't run cloud
-//   workflows, or when the trigger runs no action.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
@@ -55,35 +26,22 @@ import {
 import type { CloudRunStartRequest } from './cloud-run-service';
 import { WebCoreError } from './operations';
 
-/** The receipt caller of every hook run the cloud records. */
 export const CLOUD_HOOK_CALLER = 'cloud-hooks';
-/** How long a claimed start holds its firing before another drain retries it. */
 export const CLOUD_HOOK_LAUNCH_LEASE_MS = 2 * 60_000;
-/** The starts a firing tries before it fails. */
 export const CLOUD_HOOK_LAUNCH_ATTEMPTS_MAX = 8;
 const CLOUD_HOOK_RETRY_BASE_MS = 30_000;
 const CLOUD_HOOK_RETRY_MAX_MS = 30 * 60_000;
-/** The most worktrees one drain decides for. */
 export const CLOUD_HOOK_DRAIN_WORKTREES_MAX = 100;
-/** The most ended hook runs one sweep deletes. */
 export const CLOUD_HOOK_SWEEP_MAX = 200;
-/** How long a firing waiting behind other work waits before it is decided again. */
 export const CLOUD_HOOK_RECHECK_MS = 30_000;
-/** How old a hook run with no actions must be before the sweep restores them. */
 export const CLOUD_HOOK_ORPHAN_GRACE_MS = 2 * 60_000;
-/** The tries a pending event gets before it fails. */
 export const CLOUD_HOOK_EVENT_ATTEMPTS_MAX = 8;
-/** The most pending events one dispatch fires. */
 export const CLOUD_HOOK_EVENTS_MAX = 100;
-/** How often the supervisor worker drains the waits. */
 export const CLOUD_HOOK_DRAIN_INTERVAL_MS = 15_000;
 
-/** One trigger firing on one cloud worktree. */
 export interface CloudHookEvent {
-  /** The cloud worktree's external id. */
   readonly worktreeId: string;
   readonly triggerName: HookTriggerName;
-  /** Names the event once, however often it is reported. */
   readonly occurrenceKey: string;
   readonly pullRequest?: CloudHookTemplateFacts['pullRequest'];
   readonly precommit?: CloudHookTemplateFacts['precommit'];
@@ -97,7 +55,6 @@ const PullRequestFactsSchema = z.strictObject({
   baseBranch: z.string().max(512),
 });
 
-/** A `CloudHookEvent` as an accepted event stores it. */
 export const CloudHookEventSchema = z.strictObject({
   worktreeId: z.string().min(1).max(64),
   triggerName: z.custom<HookTriggerName>(
@@ -113,15 +70,12 @@ export const CloudHookEventSchema = z.strictObject({
     .optional(),
 });
 
-/** A cloud worktree a hook can fire on, and who its runs belong to. */
 export interface CloudHookWorktree {
   readonly worktreeId: string;
   readonly projectId: string;
   readonly name: string | null;
-  /** The project's person, whose session starts the runs. */
   readonly userId: number;
   readonly principalId: string;
-  /** The run owner a start names: `personal` or `org:<uuid>`. */
   readonly runOwner: string;
   readonly operationOwner: OperationOwner;
   readonly projectOwner: InitiatedWorkHookOriginContext['projectOwner'];
@@ -135,7 +89,6 @@ export type CloudHookFiringStatus =
   | 'refused'
   | 'failed';
 
-/** A workflow action's start, frozen when its event fired. */
 export interface CloudHookStoredLaunch {
   readonly definitionId: string;
   readonly runOwner: string;
@@ -143,11 +96,8 @@ export interface CloudHookStoredLaunch {
   readonly origin: OperationOrigin;
 }
 
-/** One action of a firing, as recorded. */
 export interface CloudHookFiring {
-  /** The firing's external id: its start's idempotency key. */
   readonly id: string;
-  /** The hook run's operation id. */
   readonly operationId: string;
   readonly actionIndex: number;
   readonly worktreeId: string;
@@ -161,13 +111,11 @@ export interface CloudHookFiring {
   readonly attempts: number;
   readonly nextAttemptAt: Date | null;
   readonly leaseExpiresAt: Date | null;
-  /** The claim it is launching under; null while it isn't launching. */
   readonly claimToken: string | null;
   readonly message: string | null;
   readonly failureCode: string | null;
 }
 
-/** What a new firing records for one action. */
 export interface CloudHookFiringDraft {
   readonly actionIndex: number;
   readonly status: 'waiting' | 'skipped' | 'refused';
@@ -177,7 +125,6 @@ export interface CloudHookFiringDraft {
   readonly failureCode: string | null;
 }
 
-/** How a claimed or waiting firing changes. */
 export type CloudHookFiringChange =
   | { readonly status: 'launched'; readonly executionId: string }
   | {
@@ -192,37 +139,19 @@ export type CloudHookFiringChange =
       readonly message: string;
     };
 
-/** What a launch decision does with a worktree's open firings. */
 export interface CloudHookLaunchPlan {
-  /** Firings to claim and start now. */
   readonly launch: readonly string[];
-  /**
-   * Due firings that wait behind other work of the worktree: decided again
-   * after `CLOUD_HOOK_RECHECK_MS`, so the drain moves on to other worktrees.
-   */
   readonly wait: readonly string[];
 }
 
 export type CloudHookLaunchPlanner = (input: {
   readonly firings: readonly CloudHookFiring[];
-  /**
-   * The start keys of the worktree's cloud runs not yet ended, null for a
-   * run started without one: a firing's own run (`cloudHookStartKey`) is
-   * answered again by its keyed start, any other blocks it.
-   */
   readonly activeRunKeys: readonly (string | null)[];
   readonly now: Date;
 }) => CloudHookLaunchPlan;
 
 export interface CloudHookStore {
-  /** The worktree when a hook may fire on it now, else null. */
   worktree(worktreeId: string): Promise<CloudHookWorktree | null>;
-  /**
-   * Records the hook run once per receipt key, with its actions' drafts in
-   * the same write, then makes sure each recorded draft has its firing. A
-   * retry answers the run the first recorded (`created: false`) and
-   * restores only that run's drafts, whatever the configuration says now.
-   */
   recordRun(input: {
     readonly receiptKey: string;
     readonly worktree: CloudHookWorktree;
@@ -231,34 +160,16 @@ export interface CloudHookStore {
     readonly now: Date;
   }): Promise<{ readonly operationId: string; readonly created: boolean }>;
   firingsOf(operationId: string): Promise<CloudHookFiring[]>;
-  /** Hook runs not yet ended whose every action has; at most `limit`. */
   unsettledRuns(limit: number): Promise<string[]>;
-  /**
-   * Adds the firings of hook runs recorded before `cutoff` that have none
-   * (a write lost after the record), from their recorded drafts; answers
-   * how many runs it restored.
-   */
   restoreOrphans(cutoff: Date, limit: number): Promise<number>;
-  /** Accepts an event once per receipt key; an accepted one is kept as it is. */
   enqueueEvent(input: {
     readonly receiptKey: string;
     readonly event: CloudHookEvent;
     readonly now: Date;
   }): Promise<void>;
-  /** Pending events due to fire, oldest first. */
   dueEvents(now: Date, limit: number): Promise<CloudHookPendingEvent[]>;
   settleEvent(receiptKey: string, change: CloudHookEventChange): Promise<void>;
-  /**
-   * Worktrees with a firing due or a start whose claim lapsed, the one
-   * waiting longest first, so no worktree waits behind others forever.
-   */
   dueWorktrees(now: Date, limit: number): Promise<string[]>;
-  /**
-   * Under the worktree's lock: its open firings, oldest first, and its
-   * active cloud runs go through `plan`; the launches are claimed until
-   * `leaseUntil`, and the waits marked and put off until `recheckAt`.
-   * Answers the claimed firings.
-   */
   claim(input: {
     readonly worktreeId: string;
     readonly now: Date;
@@ -266,48 +177,30 @@ export interface CloudHookStore {
     readonly recheckAt: Date;
     readonly plan: CloudHookLaunchPlanner;
   }): Promise<CloudHookFiring[]>;
-  /**
-   * Settles a launching firing, only while the claim it was handed still
-   * holds it; answers false when another drain has reclaimed it since.
-   */
   settle(
     firing: Pick<CloudHookFiring, 'id' | 'claimToken'>,
     change: CloudHookFiringChange,
   ): Promise<boolean>;
-  /**
-   * The cloud run a firing's keyed start recorded in its worktree, if any:
-   * a start can record its run and still fail (its admission, or the
-   * answer), so a firing that gives up keeps that run as its own.
-   */
   recordedRunOf(
     firing: Pick<CloudHookFiring, 'id' | 'worktreeId'>,
   ): Promise<string | null>;
-  /** Ends the hook run with its record, unless it already ended. */
   completeRun(input: {
     readonly operationId: string;
     readonly record: InitiatedWorkRunRecord;
     readonly failure: OperationFailure | null;
     readonly now: Date;
   }): Promise<void>;
-  /** Deletes ended hook runs past their retention; answers how many. */
   sweepExpired(now: Date, limit: number): Promise<number>;
 }
 
 export interface CloudHookDeps {
   readonly store: CloudHookStore;
-  /** Whether cloud workflows are on for the worktree's person. */
   enabled(worktree: CloudHookWorktree): Promise<boolean>;
-  /**
-   * The actions `triggerName` runs on the worktree; null when its project
-   * configuration can't be read as one. Throws when it can't be read now.
-   */
   actions(
     worktree: CloudHookWorktree,
     triggerName: HookTriggerName,
   ): Promise<CloudHookAction[] | null>;
-  /** The firing's person's session for the start; null when they can't start runs. */
   session(firing: CloudHookFiring): Promise<WebCoreSession | null>;
-  /** Starts a cloud run; answers its execution id. */
   start(
     session: WebCoreSession,
     request: CloudRunStartRequest,
@@ -316,7 +209,6 @@ export interface CloudHookDeps {
   log?(event: string, data: Record<string, unknown>): void;
 }
 
-/** What a reported event came to. */
 export type CloudHookFireResult =
   | { readonly kind: 'unknown_worktree' }
   | { readonly kind: 'disabled' }
@@ -324,15 +216,12 @@ export type CloudHookFireResult =
   | { readonly kind: 'recorded'; readonly operationId: string }
   | { readonly kind: 'duplicate'; readonly operationId: string };
 
-/** An accepted event that hasn't fired yet. */
 export interface CloudHookPendingEvent {
   readonly receiptKey: string;
-  /** Null when its stored value no longer reads as an event. */
   readonly event: CloudHookEvent | null;
   readonly attempts: number;
 }
 
-/** How a pending event changes. */
 export type CloudHookEventChange =
   | { readonly status: 'dispatched' }
   | { readonly status: 'failed'; readonly message: string }
@@ -344,22 +233,10 @@ export type CloudHookEventChange =
     };
 
 export interface CloudHooks {
-  /** Records the event's hook run once and starts what can start now. */
   fire(event: CloudHookEvent): Promise<CloudHookFireResult>;
-  /**
-   * Accepts an event durably, before its reporter is answered;
-   * `dispatchEvents` fires it, until its hooks are recorded.
-   */
   enqueue(event: CloudHookEvent): Promise<void>;
-  /** Fires the pending events that are due; answers how many it settled. */
   dispatchEvents(): Promise<number>;
-  /** Starts the firings whose turn came, on one worktree or every due one. */
   drain(worktreeId?: string): Promise<number>;
-  /**
-   * Restores the actions of hook runs a lost write left without any, ends
-   * the ones a failed completion left open, and deletes ended runs and
-   * dispatched events past their retention; answers how many it changed.
-   */
   sweep(): Promise<number>;
 }
 
@@ -380,17 +257,14 @@ function sha256(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
-/** The idempotency key a firing starts its cloud run with. */
 export function cloudHookStartKey(firingId: string): string {
   return `cloud-hook:${firingId}`;
 }
 
-/** The hook key a project-scoped trigger fires, as desktop names it. */
 export function cloudHookKey(triggerName: HookTriggerName): string {
   return `project:${triggerName}`;
 }
 
-/** The receipt key of one hook run: the worktree, hook and occurrence. */
 export function cloudHookReceiptKey(
   worktreeId: string,
   hookKey: string,
@@ -401,7 +275,6 @@ export function cloudHookReceiptKey(
   )}`;
 }
 
-/** The receipt an event is accepted and recorded under: once per occurrence. */
 export function cloudHookEventReceiptKey(
   event: Pick<CloudHookEvent, 'worktreeId' | 'triggerName' | 'occurrenceKey'>,
 ): string {
@@ -412,7 +285,6 @@ export function cloudHookEventReceiptKey(
   );
 }
 
-/** A claimed start that lapsed is decided again, as if it waited. */
 function claimLive(firing: CloudHookFiring, now: Date): boolean {
   return (
     firing.status === 'launching' &&
@@ -421,15 +293,6 @@ function claimLive(firing: CloudHookFiring, now: Date): boolean {
   );
 }
 
-/**
- * Which of a worktree's open firings (oldest first) start now: one that
- * allows concurrency once due; one that doesn't only while no other run of
- * the worktree is active or claimed to start and no earlier such firing
- * waits, so they start one at a time in order. A firing whose run already
- * exists starts again once due: its start is keyed, so it only answers or
- * admits that run. A lapsed claim is due at once, and one that recorded no
- * run waits like any other.
- */
 export const planCloudHookLaunches: CloudHookLaunchPlanner = ({
   firings,
   activeRunKeys,
@@ -437,7 +300,6 @@ export const planCloudHookLaunches: CloudHookLaunchPlanner = ({
 }) => {
   const launch: string[] = [];
   const wait: string[] = [];
-  // A claim still held, or a start decided here, keeps the rest waiting.
   let claimed = firings.some((firing) => claimLive(firing, now));
   let blocked = false;
   for (const firing of firings) {
@@ -450,14 +312,12 @@ export const planCloudHookLaunches: CloudHookLaunchPlanner = ({
       firing.nextAttemptAt.getTime() <= now.getTime();
     if (due && (firing.allowConcurrency || activeRunKeys.includes(own))) {
       launch.push(firing.id);
-      // Its run is active once started: a later one that runs alone waits.
       claimed = true;
       continue;
     }
     if (firing.allowConcurrency) continue;
     const runsBeside = activeRunKeys.some((key) => key !== own);
     if (claimed || blocked || runsBeside || !due) {
-      // A due one is decided again later; one in backoff keeps its time.
       if (due) wait.push(firing.id);
       blocked = true;
       continue;
@@ -468,7 +328,6 @@ export const planCloudHookLaunches: CloudHookLaunchPlanner = ({
   return { launch, wait };
 };
 
-/** The backoff before a failed start's next try. */
 export function cloudHookRetryDelayMs(attempts: number): number {
   return Math.min(
     CLOUD_HOOK_RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1),
@@ -479,11 +338,6 @@ export function cloudHookRetryDelayMs(attempts: number): number {
 const OWNER_REFUSAL = initiatedWorkGateErrorCode('owner');
 const RUN_FAILED = 'core.initiatedWork.run.failed';
 
-/**
- * A hook run's record once every action ended: its gates, the runs it
- * started, and how it ended. It ran when any action started its run; else
- * it was refused when any was refused or failed, and skipped otherwise.
- */
 export function cloudHookRunRecord(
   firings: readonly CloudHookFiring[],
   decidedAt: Date,
@@ -552,7 +406,6 @@ export function cloudHookRunRecord(
   };
 }
 
-/** The firing drafts an event's actions record. */
 export function cloudHookFiringDrafts(input: {
   readonly actions: readonly CloudHookAction[];
   readonly worktree: CloudHookWorktree;
@@ -644,7 +497,6 @@ export function createCloudHooks(deps: CloudHookDeps): CloudHooks {
         definitionId: start.definitionId,
         owner: start.runOwner,
         inputs: { ...start.inputs },
-        // A hook starts its workflow by hand, as desktop's does.
         eventName: 'dispatch',
         origin: start.origin,
         place: { projectId: firing.projectId, worktreeId: firing.worktreeId },
@@ -672,8 +524,6 @@ export function createCloudHooks(deps: CloudHookDeps): CloudHooks {
         error: errorMessage(error),
       });
       if (attempts >= CLOUD_HOOK_LAUNCH_ATTEMPTS_MAX) {
-        // A run its start recorded is its own: the run service admits it as
-        // any waiting run, and the worktree waits for it, not for nothing.
         const recorded = await store.recordedRunOf(firing);
         await store.settle(
           firing,
@@ -751,8 +601,6 @@ export function createCloudHooks(deps: CloudHookDeps): CloudHooks {
       occurrenceKey: event.occurrenceKey,
       context,
     };
-    // A replay restores the actions its first record named, never the
-    // configuration's actions now.
     const recorded = await store.recordRun({
       receiptKey: cloudHookReceiptKey(
         worktree.worktreeId,
@@ -770,7 +618,6 @@ export function createCloudHooks(deps: CloudHookDeps): CloudHooks {
     try {
       await drainWorktree(worktree.worktreeId);
     } catch (error) {
-      // The firings are recorded; the worker's next drain starts them.
       log('cloud_hook.drain_failed', {
         worktreeId: worktree.worktreeId,
         error: errorMessage(error),
@@ -805,7 +652,6 @@ export function createCloudHooks(deps: CloudHookDeps): CloudHooks {
           continue;
         }
         try {
-          // A no-hooks or disabled answer is final too: nothing to fire.
           await fire(pending.event);
           await store.settleEvent(pending.receiptKey, { status: 'dispatched' });
           settled += 1;
@@ -845,7 +691,6 @@ export function createCloudHooks(deps: CloudHookDeps): CloudHooks {
         try {
           launched += await drainWorktree(id);
         } catch (error) {
-          // One worktree's failure never holds back the others.
           log('cloud_hook.drain_failed', {
             worktreeId: id,
             error: errorMessage(error),
@@ -880,5 +725,4 @@ export function createCloudHooks(deps: CloudHookDeps): CloudHooks {
   };
 }
 
-/** The operation kind a hook run is recorded as. */
 export const CLOUD_HOOK_RUN_KIND = CORE_INITIATED_WORK_RUN_KIND;

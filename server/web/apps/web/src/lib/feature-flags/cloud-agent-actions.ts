@@ -12,11 +12,6 @@ const FLAG = SERVER_ONLY_FEATURE_FLAGS.cloudAgentActions;
 
 export const CLOUD_AGENT_ACTIONS_FLAG_KEY = FLAG.key;
 
-/**
- * The hermetic E2E stack runs agent actions only for a spec that opts in
- * with `CANOPY_PORTAL_E2E_CLOUD_AGENT_ACTIONS=1`, so every other cloud spec
- * keeps its bundles free of the built-in server. Null outside that stack.
- */
 function e2eAgentActionsOverride(): boolean | null {
   if (
     process.env.NODE_ENV === 'production' ||
@@ -35,14 +30,12 @@ export function isCloudAgentActionsEnabledFor(
   return serverOnlyVariation(FLAG.key, context);
 }
 
-/** The gate for the cloud chat owner a cowork session credential names. */
 export function isCloudAgentActionsEnabledForApiUser(
   user: CurrentCanopyApiUser,
 ): Promise<boolean> {
   return isCloudAgentActionsEnabledFor(buildApiUserFeatureFlagContext(user));
 }
 
-/** The same gate for a chat owner acting through a browser session. */
 export async function isCloudAgentActionsEnabledForBrowserUser(
   user: BrowserFeatureFlagUser,
 ): Promise<boolean> {

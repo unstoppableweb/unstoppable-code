@@ -31,11 +31,6 @@ import {
 
 interface PageProps {
   params: Promise<{ templateId: string }>;
-  /**
-   * Only `changed=1` is read, and only to explain a refusal: the install
-   * resume route sets it when an install was rejected because the template
-   * was edited after the visitor reviewed it.
-   */
   searchParams?: Promise<Record<string, string | string[] | undefined>>;
 }
 
@@ -45,16 +40,6 @@ export async function generateMetadata({
   return portalShareMetadata('blueprint', (await params).templateId);
 }
 
-/**
- * `/portal/plugins/project-templates/[templateId]`: a shared project template
- * in the Marketplace, addressed by its share row.
- *
- * A public template renders for everyone — its visitor may have neither an
- * account nor the desktop app — with the one install action that resolves
- * that for them. Otherwise a member sees the template shared with their team
- * or organization. Install resume lives one segment below, at `./install`,
- * and always requires an account.
- */
 export default async function PortalSharedProjectTemplateDetailRoutePage({
   params,
   searchParams,
@@ -95,7 +80,6 @@ export default async function PortalSharedProjectTemplateDetailRoutePage({
         <PublicTemplateDetailBody
           shareId={context.id}
           share={share}
-          // Chooses the path only; the install action checks the session.
           signedIn={viewer !== null}
           installedWorkspaceExternalId={installedWorkspaceExternalId}
           contentChanged={contentChanged}

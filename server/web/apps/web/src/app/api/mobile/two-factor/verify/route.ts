@@ -5,8 +5,6 @@ import {
 import { consumeMobileOAuthRateLimit } from '@/lib/mobile/rate-limit';
 import { mobileRoute } from '@/lib/observability/api-route';
 
-// no-store on every response: the success body carries a single-use exchange
-// code, and error responses should not be cached either.
 const NO_STORE_HEADERS = { 'Cache-Control': 'no-store' };
 
 function jsonError(

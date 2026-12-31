@@ -1,12 +1,3 @@
-// ---------------------------------------------------------------------------
-// The personal webhook on the channel core (CAN-9006): the adapter, the
-// channel-table Prisma stores, the token resolver, the post port as the
-// realm's credential and the shared channel job publishers. The send
-// endpoint uses its trusted record-once path; the channel consumers in the
-// Slack worker (`worker/channel-consumers.ts`) run its dispatch and reply
-// workers over the worker's session pool.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { randomUUID } from 'node:crypto';
 import { WEB_BRANDS } from '@canopy/brand/web';
@@ -46,10 +37,8 @@ import {
   resolveWebhookTarget,
 } from './tokens';
 
-/** The brand the webhook's copy names; the worker has no request host. */
 const WEBHOOK_BRAND_ID = 'unstoppable-code';
 
-/** Resolves after `ms`, or at once when `signal` fires. */
 function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal.aborted) {
@@ -68,10 +57,6 @@ function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-/**
- * The webhook's workers. `pool` is the channel worker's own session pool;
- * the web process passes none and only records messages.
- */
 export function createWebhookChannelWorkers(options: {
   readonly pool: (() => HostedSessionPool) | null;
 }): ChannelWorkers {
@@ -93,7 +78,6 @@ export function createWebhookChannelWorkers(options: {
       resolveWebhookTarget(await loadWebhookTokenByRealm(row.realm), {
         readPresence: readWebhookPresence,
       }),
-    // A revoked or unknown token has no credential, so nothing is posted.
     credential: async (realm) => {
       const token = await loadWebhookTokenByRealm(realm);
       if (token === null || token.revokedAt !== null) return null;
@@ -121,7 +105,6 @@ export function createWebhookChannelWorkers(options: {
     },
     publishDispatch: publishChannelDispatchJob,
     publishReply: publishChannelReplyJob,
-    // The token stands in for the connection: its last use is stamped.
     markConnectionUsed: (tokenId) => markWebhookTokenUsed(tokenId, new Date()),
     dispatchActionToolNames: toolNames,
     logger: loggerFor('messaging-channels/webhook'),
@@ -133,7 +116,6 @@ export function createWebhookChannelWorkers(options: {
 
 let webWorkers: ChannelWorkers | undefined;
 
-/** The web process's webhook workers: recording only, no sessions. */
 export function webhookIngressWorkers(): ChannelWorkers {
   webWorkers ??= createWebhookChannelWorkers({ pool: null });
   return webWorkers;

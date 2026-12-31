@@ -1,10 +1,3 @@
-// ---------------------------------------------------------------------------
-// Billing admin REST — account overrides (CAN-1029).
-//
-// PATCH /api/admin/billing/accounts/[externalId]/overrides
-// Set or clear the per-account credit price override (null clears it).
-// ---------------------------------------------------------------------------
-
 import { adminRoute } from '@/lib/observability/api-route';
 import { setAccountOverrides } from '@/lib/billing/admin/account-service';
 import { setAccountOverridesBodySchema } from '@/lib/billing/admin/schemas';

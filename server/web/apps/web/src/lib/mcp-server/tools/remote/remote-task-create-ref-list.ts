@@ -120,10 +120,6 @@ function emptyList(input: HostTaskCreateRefListInput) {
   };
 }
 
-/**
- * One row per bare branch name. The legacy catalogue a hosted session reads
- * may list a name once for its local ref and once for its remote ref.
- */
 export function mergeConnectedBranches(
   targets: HostedBranchTargets,
 ): BranchRow[] {
@@ -143,7 +139,6 @@ export function mergeConnectedBranches(
   return [...rows.values()];
 }
 
-/** Worktrees in the live workspace snapshot, keyed by their branch. */
 function worktreesByBranch(
   handle: LiveReadHandle,
   localWorkspaceId: string,
@@ -163,7 +158,6 @@ function worktreesByBranch(
   return byBranch;
 }
 
-/** A branch item that fits the result contract, or `null` to leave it out. */
 function branchItem(
   host: string,
   row: BranchRow,
@@ -180,8 +174,6 @@ function branchItem(
     checkedOut: row.checkedOut || existingTaskId !== undefined,
     ...(existingTaskId === undefined ? {} : { existingTaskId }),
   };
-  // A name the create contract cannot take (too long, or not a usable
-  // target) is not offered, rather than failing the whole page.
   const valid = hostTaskCreateRefListResultSchema.safeParse({
     host,
     items: [item],
@@ -192,11 +184,6 @@ function branchItem(
   return valid.success ? item : null;
 }
 
-/**
- * Branches a task can start from on a connected computer. Direct creates
- * take a listed `target` only as `from: {kind: 'base_branch', target}`; pull
- * requests are not listed (`kind: 'pr'` is refused).
- */
 export async function runConnectedTaskCreateRefList(
   input: HostTaskCreateRefListInput,
   context: ServerAuthorizedToolContext,
@@ -220,7 +207,6 @@ export async function runConnectedTaskCreateRefList(
     );
     if (!authorized.ok) return authorized;
     if (authorized.scope.projectId !== input.projectId) return remoteNotFound();
-    // A cowork project has no repository to create from.
     if (authorized.scope.projectKind === 'no_repository') {
       return emptyList(input);
     }
@@ -265,7 +251,6 @@ export async function runConnectedTaskCreateRefList(
         ),
       };
     }
-    // A repository with no commit yet has no branch to start from.
     if (targets.headUnborn === true) return emptyList(input);
 
     const needle = input.query?.toLocaleLowerCase();
@@ -316,7 +301,6 @@ export async function runConnectedTaskCreateRefList(
         targets.defaultBranch,
         existingTaskId,
       );
-      // `consumed` keeps the next cursor aligned to the branch list.
       if (item !== null) entries.push({ item, consumed: index + 1 });
     }
 
@@ -356,8 +340,6 @@ export async function runConnectedTaskCreateRefList(
       items: fitted.items.map((entry) => entry.item),
       nextCursor,
       source: 'live',
-      // The branch catalogue reports no observation time; keep that fact
-      // absent rather than substituting the server clock.
       observedAt: null,
     });
     if (!output.success) return unavailable();

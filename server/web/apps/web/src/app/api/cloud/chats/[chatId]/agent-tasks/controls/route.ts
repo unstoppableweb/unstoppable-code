@@ -11,11 +11,6 @@ interface RouteContext {
   params: Promise<{ chatId: string }>;
 }
 
-/**
- * Which task stops this viewer may use in a cloud chat (CAN-5205): Core's
- * `agentTaskStop` and `agentTaskStopAll` for the chat's session, and none
- * for a member who may only view it.
- */
 export const GET = cloudRoute(
   'chats/[chatId]/agent-tasks/controls',
   async (request: Request, context: RouteContext) => {

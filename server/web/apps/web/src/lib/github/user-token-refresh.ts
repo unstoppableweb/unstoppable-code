@@ -1,37 +1,12 @@
-// ---------------------------------------------------------------------------
-// GitHub user-token refresh provider for Better Auth (REG-3020).
-//
-// Supplied as `socialProviders.github.refreshAccessToken` in auth.ts. It only
-// talks to GitHub's token endpoint and RETURNS Better Auth token fields;
-// persistence (and with it the OAuth-token encryption/compatibility writer)
-// stays Better Auth's own `getAccessToken` / `refreshToken` code.
-//
-// Better Auth's `getAccessToken` catches any provider exception and rethrows a
-// generic FAILED_TO_GET_ACCESS_TOKEN, which loses whether GitHub rejected the
-// refresh credential or was merely unreachable. `captureGitHubRefresh` scopes
-// an AsyncLocalStorage around one such call; this provider records only a
-// fixed failure category there before throwing its own fixed error. Neither
-// the store, the thrown error nor the logs carry tokens or response bodies.
-// ---------------------------------------------------------------------------
-
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { GithubOptions } from '@better-auth/core/social-providers';
 import { loggerFor } from '@/lib/logger';
 
-/** The installed Better Auth GitHub provider's refresh signature. */
 export type GitHubRefreshAccessToken = NonNullable<
   GithubOptions['refreshAccessToken']
 >;
 type GitHubRefreshTokens = Awaited<ReturnType<GitHubRefreshAccessToken>>;
 
-/**
- * Safe refresh failure categories:
- * - `credential-rejected`: GitHub's OAuth error payload explicitly said the
- *   refresh token is invalid or expired (one of the pinned codes below).
- * - `transient`: network error, timeout, 403, 429 or 5xx.
- * - `unknown`: anything else, including bad client credentials or
- *   configuration and malformed payloads.
- */
 export type GitHubRefreshFailureKind =
   | 'credential-rejected'
   | 'transient'
@@ -46,22 +21,13 @@ export interface GitHubRefreshClientConfig {
   clientSecret: string | undefined;
 }
 
-/** GitHub's fixed OAuth token endpoint (never configurable from env). */
 export const GITHUB_OAUTH_TOKEN_URL =
   'https://github.com/login/oauth/access_token';
 
-/** Bound on one refresh request, including reading its body. */
 export const GITHUB_REFRESH_TIMEOUT_MS = 10_000;
 
-/** The only error message this provider throws. */
 export const GITHUB_REFRESH_FAILED = 'GITHUB_REFRESH_FAILED';
 
-/**
- * GitHub OAuth `error` codes that identify the refresh credential itself as
- * invalid or expired, pinned to GitHub's documented token-endpoint errors.
- * Bad client credentials and every other code are configuration or unknown
- * failures, never evidence about the user's credential.
- */
 const GITHUB_REJECTED_REFRESH_ERRORS: ReadonlySet<string> = new Set([
   'bad_refresh_token',
 ]);
@@ -110,7 +76,6 @@ function optionalString(
   return { valid: true, value };
 }
 
-/** Validates a successful token response into Better Auth token fields. */
 function readRefreshTokens(payload: unknown): GitHubRefreshTokens | null {
   if (!isRecord(payload)) return null;
   const accessToken = payload.access_token;
@@ -122,8 +87,6 @@ function readRefreshTokens(payload: unknown): GitHubRefreshTokens | null {
   });
   const tokenType = optionalString(payload.token_type, { nonEmpty: false });
   const scope = optionalString(payload.scope, { nonEmpty: false });
-  // GitHub documents `expires_in` on every refresh response; without it
-  // Better Auth would keep the previous, already expired deadline.
   const expiresIn = positiveSeconds(payload.expires_in);
   const refreshExpiresIn = present(payload.refresh_token_expires_in)
     ? positiveSeconds(payload.refresh_token_expires_in)
@@ -137,9 +100,6 @@ function readRefreshTokens(payload: unknown): GitHubRefreshTokens | null {
   ) {
     return null;
   }
-  // A rotated refresh token must carry its own deadline: Better Auth keeps
-  // the stored deadline when none is returned, which would attach the old
-  // token's deadline to the new one.
   if (refreshToken.value !== undefined && refreshExpiresIn === undefined) {
     return null;
   }
@@ -166,8 +126,6 @@ function classifyErrorPayload(
 ): GitHubRefreshFailure | null {
   if (!isRecord(payload) || !('error' in payload)) return null;
   const code = payload.error;
-  // GitHub answers OAuth errors with HTTP 200 by default; a 4xx carrying the
-  // same pinned code is equally explicit. The status alone never decides.
   const explicitStatus = status === 200 || (status >= 400 && status < 500);
   if (
     typeof code === 'string' &&
@@ -241,12 +199,6 @@ async function requestGitHubRefresh(
   }
 }
 
-/**
- * Builds the `socialProviders.github.refreshAccessToken` override. It posts
- * the refresh grant as form data to GitHub's fixed token endpoint, validates
- * the response and returns Better Auth token fields. It never writes
- * `accounts`: Better Auth persists what it returns.
- */
 export function createGitHubRefreshAccessToken(
   config: GitHubRefreshClientConfig,
 ): GitHubRefreshAccessToken {
@@ -273,12 +225,6 @@ export function createGitHubRefreshAccessToken(
   };
 }
 
-/**
- * Runs one Better Auth token resolution and reports the safe category of a
- * GitHub refresh failure that happened inside it. A failure without a
- * recorded provider category (decryption, persistence, configuration, or any
- * other Better Auth error) is `unknown`.
- */
 export async function captureGitHubRefresh<T>(
   run: () => Promise<T>,
 ): Promise<GitHubRefreshCapture<T>> {

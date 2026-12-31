@@ -81,7 +81,6 @@ interface CloudWorkspaceSettings {
   readonly defaultModelDefinitionId?: string | null;
   readonly defaultAgentInstructions: string | null;
   readonly defaultPluginSelections: RemoteControlChatTabPluginSelections | null;
-  /** Sent back with a web core defaults save, which REST's PATCH checks. */
   readonly defaultPluginSelectionsRevision?: number;
   readonly sharedTemplateExternalId?: string | null;
   readonly sharedTemplateContentHash?: string | null;
@@ -89,22 +88,10 @@ interface CloudWorkspaceSettings {
   readonly hostPorts: readonly number[];
   readonly egressAllowedHosts?: readonly string[];
   readonly createdAtMs: number;
-  /**
-   * How the project executes and its stored repository (REG-3021). Both ride
-   * on the settings answer, Cloud Git on or off. Neither is trusted as typed:
-   * `repositoryProjectOf` reads them.
-   */
   readonly executionKind?: unknown;
   readonly repository?: unknown;
 }
 
-/**
- * The Repository tab's project: present only for a REPOSITORY project. Its
- * repository is null when the stored one fails the browser contract (the tab
- * then reads it again, or says it cannot). An older server sends no kind, and
- * a kind this client does not know is no repository project here; the tab is
- * display only, so neither can start any work.
- */
 interface RepositoryProject {
   readonly repository: CloudWorkspaceRepositoryDto | null;
 }
@@ -149,8 +136,6 @@ interface CloudWorkspaceSettingsPatch {
 
 const SAVE_FAILED = `Couldn't save ${WORKSPACE_LABEL.toLowerCase()} settings.`;
 
-// The host-port rules (REG-2859) and the ports field's parser are shared with
-// the server, the desktop dialog and the desktop relay (CAN-7053).
 export { parseHostPortsInput, type ParsedHostPortsInput };
 
 function hostPortsMatch(
@@ -172,26 +157,10 @@ export interface CloudWorkspaceSettingsDialogProps {
   ) => Promise<void>;
   readonly onSaved?: () => void;
   readonly onClose: () => void;
-  /** Settings tab to open on — `'share'` from the sidebar's Share template. */
   readonly initialTab?: string;
-  /**
-   * Present only with the Cloud Git gate on for this account (REG-3021).
-   * Absent, a repository project's Repository tab shows what it stored and
-   * disables its actions, and never calls the dedicated repository routes.
-   */
   readonly cloudGit?: CloudWorkspaceSettingsCloudGit;
-  /** See `CloudWorkspaceRepositoryTabProps.composition`. */
   readonly composition?: CloudWorkspaceRepositoryTabProps['composition'];
-  /**
-   * The web core connection, with the web core client on (CAN-6093):
-   * Save sends what it serves over it, and retention over the REST PATCH.
-   * Absent or null, Save is the REST PATCH alone.
-   */
   readonly webCore?: WebCoreConnection | null;
-  /**
-   * The directly controlled computer: the Share tab's team flow brings its
-   * Personal projects (CAN-7440).
-   */
   readonly computerProjects?: ComputerProjectSource | null;
 }
 
@@ -304,11 +273,6 @@ function isWorkspaceSettings(value: unknown): value is CloudWorkspaceSettings {
   );
 }
 
-/**
- * A failed route as our own sentence. The route's `{ error }` text rides along
- * as `details` for Copy details and never renders: settings never show
- * server text.
- */
 async function settingsFailure(
   response: Pick<Response, 'json'>,
   message: string,
@@ -326,11 +290,6 @@ async function settingsFailure(
 
 const MODELS_FAILED = "Couldn't load models. Reopen settings to retry.";
 
-/**
- * The default model picker's options, from `GET /api/cloud/models` for the
- * project. With a web core connection serving `core.catalog.snapshot.get`
- * revision 2 (CAN-6093), from its `cloudModels`, which is that body.
- */
 export async function fetchWorkspaceModelOptions(
   workspaceExternalId: string,
   webCore: WebCoreConnection | null,
@@ -340,8 +299,6 @@ export async function fetchWorkspaceModelOptions(
     body = await readModelCatalogOverWebCore(
       webCore,
       { workspaceId: workspaceExternalId },
-      // A project default never names an own-key model; the route read below
-      // doesn't opt in to them either.
       { providerKeyModels: false },
     ).catch(() => {
       throw new Error(MODELS_FAILED);
@@ -372,10 +329,6 @@ export async function fetchWorkspaceModelOptions(
   return options;
 }
 
-/**
- * A settings save's answer as the dialog reads it: the settings it stored,
- * the dialog's new diff baseline, and the warnings of a save that landed.
- */
 export interface SavedWorkspaceSettings {
   readonly settings: CloudWorkspaceSettings | null;
   readonly warnings: string[];
@@ -396,7 +349,6 @@ function savedSettingsOf(body: unknown): SavedWorkspaceSettings {
   };
 }
 
-/** The REST PATCH of `patch`. */
 export async function patchWorkspaceSettings(
   workspaceExternalId: string,
   patch: CloudWorkspaceSettingsPatch,
@@ -413,16 +365,9 @@ export async function patchWorkspaceSettings(
   if (!response.ok) {
     throw await settingsFailure(response, SAVE_FAILED);
   }
-  // A 2xx can still carry warnings: the save landed but a best-effort side
-  // effect (the sandbox ports sync) did not.
   return savedSettingsOf(await response.json().catch((): null => null));
 }
 
-/**
- * Trash retention alone, a Save's last call. With a web core connection
- * serving `core.workspace.cowork.update` revision 2 (CAN-6093), over it,
- * its stored settings read as the PATCH's `workspace`; otherwise the PATCH.
- */
 export async function saveWorkspaceRetention(
   workspaceExternalId: string,
   deletionRetentionDays: number,
@@ -446,11 +391,6 @@ export async function saveWorkspaceRetention(
   );
 }
 
-/**
- * The settings GET's body. With a web core connection that advertises
- * `core.workspace.get` revision 2 (CAN-6093), its `cloudSettings`, which is
- * that body: its `workspace` with `defaultPluginSelectionsUnavailable`.
- */
 async function readSettingsBody(
   workspaceExternalId: string,
   webCore: WebCoreConnection | null,
@@ -499,7 +439,6 @@ export async function fetchWorkspaceSettings(
   }
   return {
     settings: body.workspace,
-    // Default plugins chats cannot use (REG-3042), listed with their status.
     unavailable:
       readCapabilityUnavailable(body.defaultPluginSelectionsUnavailable) ?? [],
   };
@@ -582,13 +521,8 @@ export function CloudWorkspaceSettingsDialog({
 }: CloudWorkspaceSettingsDialogProps): JSX.Element {
   const workspaceExternalId = cloudExternalIdOf(workspaceLocalId);
   const [settings, setSettings] = useState<CloudWorkspaceSettings | null>(null);
-  // The repository the Repository tab last read, kept here because the tab
-  // unmounts when another is chosen: coming back must not show the setup as it
-  // was when the dialog loaded. A newer settings read supersedes it.
   const [repositoryRead, setRepositoryRead] =
     useState<CloudWorkspaceRepositoryDto | null>(null);
-  // Only the latest refetch after a Retry setup may land (and none once the
-  // dialog is gone).
   const settingsRefetchRef = useRef(0);
   useEffect(
     () => (): void => {
@@ -610,9 +544,6 @@ export function CloudWorkspaceSettingsDialog({
     [],
   );
   const hostPortsDirtyRef = useRef(false);
-  // A previous save reported the sandbox ports sync failed. The next save must
-  // then carry the host fields even when they look unchanged, so the server
-  // (which records the drift) gets a patch to retry the sync on.
   const [hostSyncFailed, setHostSyncFailed] = useState(false);
   const [modelOptions, setModelOptions] = useState<
     readonly { id: string; label: string; disabled: boolean }[]
@@ -624,8 +555,6 @@ export function CloudWorkspaceSettingsDialog({
     readonly details?: string;
   } | null>(null);
 
-  // Read when a load starts, so a connection change never reloads, and resets,
-  // an open dialog.
   const webCoreRef = useRef(webCore);
   useEffect(() => {
     webCoreRef.current = webCore;
@@ -660,9 +589,6 @@ export function CloudWorkspaceSettingsDialog({
   const [defaultsUnavailable, setDefaultsUnavailable] = useState<
     readonly CapabilityUnavailable[]
   >([]);
-  // Sandbox state (REG-2860): fetched once settings load, and again on
-  // Refresh. The declared-port snapshot is useful even while Host is off;
-  // live routes remain hidden until the saved setting is on.
   const [sandboxRoutes, setSandboxRoutes] =
     useState<CloudWorkspaceSandboxRoutes | null>(null);
   const [sandboxRoutesFailed, setSandboxRoutesFailed] = useState(false);
@@ -672,15 +598,11 @@ export function CloudWorkspaceSettingsDialog({
     let cancelled = false;
     void Promise.all([
       fetchWorkspaceSettings(workspaceExternalId, webCoreRef.current),
-      // Defaults use the same owner lanes that this workspace's chats resolve.
       fetchCloudCapabilityCatalog({ workspaceId: workspaceExternalId }),
     ])
       .then(([{ settings: nextSettings, unavailable }, nextCatalog]) => {
         if (cancelled) return;
         if (nextCatalog === null) {
-          // Deliberately fail-loud: proceeding with a missing catalog would
-          // let a save persist an empty plugin selection set. Reopening the
-          // dialog retries the load.
           throw new Error("Couldn't load the capability catalog.");
         }
         setSettings(nextSettings);
@@ -713,9 +635,6 @@ export function CloudWorkspaceSettingsDialog({
     };
   }, [workspaceExternalId]);
 
-  // A Retry setup answered: read the settings again, so the dialog holds what
-  // the server now stores. A failed read changes nothing; the tab already
-  // shows the answer it got.
   const refetchSettings = useCallback((): Promise<void> => {
     settingsRefetchRef.current += 1;
     const refetch = settingsRefetchRef.current;
@@ -742,8 +661,6 @@ export function CloudWorkspaceSettingsDialog({
   const settingsLoaded = settings !== null;
   useEffect(() => {
     if (!settingsLoaded) return;
-    // No synchronous state reset here: the initial state is already "loading",
-    // and the Refresh handler resets it before bumping the fetch count.
     let cancelled = false;
     void (
       webCore === null
@@ -753,9 +670,6 @@ export function CloudWorkspaceSettingsDialog({
       .then((next) => {
         if (!cancelled) {
           setSandboxRoutes(next);
-          // Core's declared ports are the display and edit baseline. Keep the
-          // persisted workspace value in settings so an off-to-on transition
-          // can explicitly persist the displayed declaration before sync.
           setHostPortsBaseline(next.declaredPorts);
           if (!hostPortsDirtyRef.current) {
             setHostPortsText(next.declaredPorts.join(', '));
@@ -784,12 +698,6 @@ export function CloudWorkspaceSettingsDialog({
   const hostPortsError =
     hostModeEnabled && !hostPortsParse.ok ? hostPortsParse.error : null;
 
-  /**
-   * What `values` and the other tabs change against the stored settings; the
-   * save sends exactly this. `retrySync` also carries the host fields after a
-   * save whose sandbox ports sync failed. Throws on a value that cannot be
-   * saved.
-   */
   const buildPatch = (
     values: WorkspaceSettingsValues,
     retrySync: boolean,
@@ -841,11 +749,6 @@ export function CloudWorkspaceSettingsDialog({
     if (hostModeEnabled !== settings.hostModeEnabled || retrySync) {
       patch.hostModeEnabled = hostModeEnabled;
     }
-    // The ports field is only editable — and therefore only validated and
-    // saved — while host mode is on. Turning the toggle off leaves the stored
-    // list alone, so re-enabling restores it. After a warned save the ports
-    // are sent even when they match the (possibly stale) baseline, so a
-    // removal typed into the reopened dialog can never be silently dropped.
     if (hostModeEnabled) {
       if (!hostPortsParse.ok) throw new Error(hostPortsParse.error);
       if (
@@ -859,35 +762,25 @@ export function CloudWorkspaceSettingsDialog({
     return patch;
   };
 
-  /** Edits on any tab that Save would write, so leaving the page discards them. */
   const hasUnsavedChanges = (values: WorkspaceSettingsValues): boolean => {
     try {
       return Object.keys(buildPatch(values, false)).length > 0;
     } catch {
-      // A value Save would refuse is still an edit.
       return true;
     }
   };
 
-  /**
-   * A save's answer: moves the diff baseline to what the server now stores
-   * and answers the warnings of a save that landed. The dialog stays mounted
-   * on the warning path, so the baseline must move, or the next save would
-   * be diffed against pre-save state and could drop an edit as "unchanged".
-   */
   const applySaved = ({
     settings: stored,
     warnings,
   }: SavedWorkspaceSettings): string[] => {
     if (stored !== null) {
       setSettings(stored);
-      // What the save answered is newer than what the tab last read.
       setRepositoryRead(null);
     }
     return warnings;
   };
 
-  /** The REST PATCH, applied. */
   const patchSettings = async (
     patch: CloudWorkspaceSettingsPatch,
   ): Promise<string[]> =>
@@ -902,12 +795,6 @@ export function CloudWorkspaceSettingsDialog({
     setHostSyncFailed(false);
   };
 
-  /**
-   * What a web core save stored is the baseline until the re-read answers,
-   * so a failed re-read cannot diff a later revert as unchanged. A saved
-   * defaults revision is unknown until then, so the next defaults save goes
-   * unchecked, as a PATCH without one does.
-   */
   const setSavedBaseline = (stored: WorkspaceSettingsEdit): void =>
     setSettings((current) => {
       if (current === null) return current;
@@ -1138,6 +1025,8 @@ export function CloudWorkspaceSettingsDialog({
               title: 'Archive workspace',
               description:
                 'Archived workspaces are kept until you delete them. Already-deleted chats keep their existing removal dates.',
+              confirmDescription:
+                'You can restore it from Archived and deleted.',
               triggerLabel: 'Archive workspace…',
               confirmLabel: 'Archive',
               confirmInProgressLabel: 'Archiving…',

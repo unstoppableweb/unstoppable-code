@@ -50,21 +50,6 @@ import {
 import { CapabilityPackageProblems } from './CapabilityPackageProblems';
 import { Surface } from '@canopy/ui-shared/components';
 
-/**
- * Publisher-facing dependency review for a self-contained capability share.
- * The shared share dialog renders it for every resource: a summary row of
- * what the share includes, with a help icon whose tooltip names what is
- * copied, what recipients set up themselves, and what is never included.
- * Only when the publisher has optional files to opt in to does the row offer
- * a disclosure into the analyzed member closure. Blockers always render
- * above the summary, so collapsing never hides why Share is unavailable.
- *
- * Display + selection only: it never reads dependency bytes (the main process
- * keeps them) and never decides whether the share is allowed — the hosting
- * modal owns submission. The selection does not depend on whether the
- * details are open.
- */
-
 const INCLUDED_FILES_HEADING = 'Included files';
 const DEFINITION_ONLY_LABEL = 'Definition only';
 const LOADING_LABEL = 'Checking included files…';
@@ -95,9 +80,7 @@ const WITHHELD_REASON_LABELS: Record<PipelinePackageWithheldReason, string> = {
 const CHOOSE_FILES_LABEL = 'Choose files';
 const HIDE_FILES_LABEL = 'Hide files';
 const HELP_LABEL = 'About included files';
-/** Names a tooltip line lists before folding the rest into `and N more`. */
 const HELP_NAMES_SHOWN = 5;
-/** A failure reason is diagnostic text from the host; keep it to a line or two. */
 const MAX_ERROR_REASON_LENGTH = 240;
 
 function AnalysisFailureReason({
@@ -123,89 +106,41 @@ function AnalysisFailureReason({
 }
 
 interface CapabilityPackageDependenciesProps {
-  /** Reference mode lists recipient setup without claiming files are copied. */
   mode?: 'package' | 'reference';
   analysis: PipelinePackageAnalysisSummary | null;
-  /** True while an analysis request is in flight. */
   loading: boolean;
-  /** Set when the analysis request itself failed (not a content blocker). */
   errored: boolean;
-  /** Why the analysis failed, shown beneath the generic failure copy. */
   errorReason?: string | null;
-  /**
-   * The failure's typed error when it has its own repair step (a background
-   * service outage). It shows as the standard failure banner, with the
-   * actions its recovery allows, in place of the generic copy and reason.
-   */
   errorAppError?: AppError | null;
-  /**
-   * Renders that banner in place of the shared `ErrorBanner`. Desktop passes
-   * its own, which offers Restart app for a background service the app must
-   * relaunch to reconnect.
-   */
   ErrorBanner?: (props: ErrorBannerProps) => JSX.Element | null;
-  /** Optional resource ids the publisher has opted in to. */
   selectedOptionalResourceIds: readonly string[];
   onToggleOptionalResource: (resourceId: string) => void;
   onRetry: () => void;
-  /**
-   * Tokens the publisher marked as not commands, as echoed by main.
-   *
-   * Dismissal only exists because pipeline steps carry free-text prompts
-   * whose `@skill` tokens are parsed heuristically. A host whose capabilities
-   * are explicit refs has no ambiguous token to dismiss, so it omits these
-   * three props and no dismissal affordance renders.
-   */
   dismissedInvocations?: readonly PipelinePackageInvocationDismissal[];
   onDismissInvocation?: (dismissal: PipelinePackageInvocationDismissal) => void;
   onRestoreInvocation?: (dismissal: PipelinePackageInvocationDismissal) => void;
-  /** Pipeline references the publisher left out, as echoed by main. */
   dismissedReferences?: readonly PipelinePackageReferenceDismissal[];
   onDismissReference?: (dismissal: PipelinePackageReferenceDismissal) => void;
   onRestoreReference?: (dismissal: PipelinePackageReferenceDismissal) => void;
-  /** Keys of the optional packaged pipelines that ship. */
   selectedPipelineKeys?: readonly string[];
-  /** Absent when the host offers no optional pipelines. */
   onTogglePipeline?: (key: string) => void;
-  /**
-   * Pipelines the author can add to the share by hand. The host saves the
-   * choice with the item (an automation's pipeline list) and analyzes again;
-   * a rejected promise shows its message beside the control.
-   */
   pipelineAdd?: CapabilityPackagePipelineAdd;
-  /**
-   * Turn one manifest binding into a location label, or `null` to omit it.
-   * Formatting a location is the host's job — the component must not know
-   * what a job or a step is. Defaults to the pipeline `job.step` form.
-   */
   bindingLabelFor?: (binding: {
     jobId: string;
     stepId: string;
   }) => string | null;
-  /** Lower-case noun for the resource being shared ("pipeline", "skill"). */
   subjectLabel?: string;
-  /**
-   * Heading and helper for the files left out; a cloud copy (CAN-6176) has
-   * no recipients. Defaults to the share's wording.
-   */
   withheldCopy?: { heading: string; helper: string };
-  /**
-   * Test-id prefix of the hosting dialog, e.g. `share-skill`. Sections get
-   * `${testIdPrefix}-dependencies*` and `${testIdPrefix}-dependency-problems*`.
-   */
   testIdPrefix: string;
   disabled: boolean;
-  /** Opens a repair chat for the blocking problems; absent when unsupported. */
   onFixWithAI?: () => void;
   fixWithAIDisabled?: boolean;
   fixWithAIPending?: boolean;
   fixWithAIFailed?: boolean;
 }
 
-/** A pipeline an "Add pipeline" control offers. */
 export interface CapabilityPackageAddablePipeline {
   id: string;
-  /** Its packaged pipeline key, so one already in the share is not offered. */
   key: string;
   name: string;
 }
@@ -232,18 +167,12 @@ function plural(count: number, singular: string, pluralForm: string): string {
   return `${String(count)} ${count === 1 ? singular : pluralForm}`;
 }
 
-/** `a, b, c, d, e, and 3 more` — a tooltip list kept to one short line. */
 function cappedList(names: readonly string[]): string {
   const shown = names.slice(0, HELP_NAMES_SHOWN).join(', ');
   const hidden = names.length - HELP_NAMES_SHOWN;
   return hidden > 0 ? `${shown}, and ${String(hidden)} more` : shown;
 }
 
-/**
- * The lines behind the summary's help icon: what is copied, what recipients
- * set up, what stays private, and what is never included. Lists are capped so
- * a large closure still reads as a tooltip.
- */
 function includedHelpLines({
   mode,
   subjectLabel,
@@ -318,9 +247,6 @@ function IncludedFilesHelp({
   lines: readonly string[];
   testIdPrefix: string;
 }): JSX.Element {
-  // Hover and keyboard focus open the help on their own; a click or tap opens
-  // it too, because touch has no hover and these lines are the only place a
-  // publisher sees what a share copies, including private and runnable files.
   const [open, setOpen] = useState(false);
   return (
     <HoverCard
@@ -351,7 +277,6 @@ function IncludedFilesHelp({
         onClick={(): void => {
           setOpen(true);
         }}
-        // The 28px circle overhangs the summary line rather than growing it.
         className="-my-1"
       >
         <QuestionMarkIcon aria-hidden="true" />
@@ -360,10 +285,6 @@ function IncludedFilesHelp({
   );
 }
 
-/**
- * The summary line: files and size of what the selected closure copies, or
- * Definition only, plus how many setup requirements recipients meet.
- */
 function includedSummary({
   mode,
   includedResources,
@@ -381,8 +302,6 @@ function includedSummary({
     mode === 'reference'
       ? { files: 0, bytes: 0 }
       : countCapabilityPackageDistinctFiles(includedResources);
-  // Packaged pipelines are counted on their own, so a share that carries
-  // only pipelines is not "definition only".
   const parts =
     files > 0
       ? [formatPipelinePackageFileSummary(files, bytes)]
@@ -433,7 +352,6 @@ export function CapabilityPackageDependencies({
   fixWithAIPending = false,
   fixWithAIFailed = false,
 }: CapabilityPackageDependenciesProps): JSX.Element {
-  // Local to this dialog instance, so it survives re-analysis.
   const [expanded, setExpanded] = useState(false);
   const detailsId = useId();
   const helperText =
@@ -444,9 +362,6 @@ export function CapabilityPackageDependencies({
     mode === 'reference'
       ? `No additional setup requirements were detected for this ${subjectLabel}.`
       : `This ${subjectLabel} has no local dependencies to copy.`;
-  // Only the very first analysis collapses the section to a bare label. A
-  // re-run triggered by a dismissal keeps the previous result on screen and
-  // marks itself busy, so marking one token never blanks the list.
   if (loading && analysis === null) {
     return (
       <Stack
@@ -465,8 +380,6 @@ export function CapabilityPackageDependencies({
   }
 
   if (errored && errorAppError) {
-    // The banner owns recovery: Try again only where the error's recovery
-    // and its operation allow one, so a Restart-only outage offers no retry.
     return (
       <Stack
         as="section"
@@ -510,9 +423,6 @@ export function CapabilityPackageDependencies({
             </Button>
           }
         />
-        {/* Below the heading row, so the alert spans the section rather than
-            the heading's column. One alert region, so the reason is announced
-            with the failure. */}
         <Notice
           errorSource="capability-package-dependencies-analysis-label"
           intent="destructive"
@@ -541,7 +451,6 @@ export function CapabilityPackageDependencies({
   const shippedPipelineCount = packagedPipelines.filter((pipeline) =>
     manifestResourceIds.has(pipeline.resourceId),
   ).length;
-  // Packaged pipelines get their own group, so the file list skips them.
   const resources = (manifest?.resources ?? []).filter(
     (resource) =>
       packagedPipelines.length === 0 || resource.kind !== 'automation_pipeline',
@@ -563,15 +472,9 @@ export function CapabilityPackageDependencies({
   const includedResources = resources.filter((resource) =>
     includedIds.has(resource.id),
   );
-  // The file list is only a choice when something can be opted in to; every
-  // other detail fits in the help tooltip.
   const hasOptionalFiles =
     mode === 'package' &&
     resources.some((resource) => !requiredIds.has(resource.id));
-  // Without a manifest the renderer has no evidence of emptiness, so it must
-  // stay silent rather than claim there is nothing to copy. That missing
-  // `manifest !== undefined` clause is what let "No local dependency files
-  // were detected." render directly above a wall of failures.
   const showEmptyState =
     !loading &&
     !errored &&
@@ -580,8 +483,6 @@ export function CapabilityPackageDependencies({
     packagedPipelines.length === 0 &&
     requirements.length === 0 &&
     blockerCount === 0;
-  // The problem card above already says what blocks the share, so the
-  // summary adds no second count of it.
   const summary =
     blockerCount > 0
       ? null
@@ -726,8 +627,6 @@ export function CapabilityPackageDependencies({
                 className="divide-y divide-line-base"
                 data-testid={`${testIdPrefix}-dependencies-list`}
               >
-                {/* A skill packaged for both providers is one folder, so its
-                    per-provider resources share a row and toggle together. */}
                 {groupCapabilityPackageProviderTwins(resources).map((group) => {
                   const [resource] = group;
                   if (!resource) return null;
@@ -756,9 +655,6 @@ export function CapabilityPackageDependencies({
                         new Set(
                           (manifest?.bindings ?? [])
                             .flatMap((binding) =>
-                              // A whole-share binding has no location to name:
-                              // it *is* the share, so it contributes no label
-                              // rather than an empty `.` one.
                               isCapabilityPackageSubjectBinding(binding) ||
                               !binding.resourceIds.some((id) =>
                                 ids.includes(id),
@@ -821,7 +717,6 @@ function SummaryRow({
   testIdPrefix: string;
   summary: string | null;
   summaryTestId?: string;
-  /** Rendered right after the value, or after the heading without one. */
   help?: ReactNode;
   toggle: ReactNode;
   children?: ReactNode;
@@ -859,18 +754,11 @@ function SummaryRow({
 }
 
 interface DependencyRowProps {
-  /** The resource whose name and source the row shows. */
   resource: PipelinePackageResource;
-  /** Every resource the row stands for, including `resource`. */
   group: readonly PipelinePackageResource[];
   required: boolean;
   checked: boolean;
   reason: string | null;
-  /**
-   * Pre-formatted location labels for the places this resource is bound.
-   * Each host formats its own — pipelines render `job.step`, an automation
-   * has exactly one implicit location and passes none.
-   */
   bindings: readonly string[];
   disabled: boolean;
   testIdPrefix: string;
@@ -892,7 +780,6 @@ function DependencyRow({
   const [showReason, setShowReason] = useState(false);
   const labelId = useId();
   const badge = sourceBadge(resource.sourceVisibility);
-  // Each file once, however many provider copies carry it.
   const { files: fileCount, bytes: totalBytes } =
     countCapabilityPackageDistinctFiles(group);
   const executableFiles = formatPipelinePackageExecutableFiles(
@@ -908,8 +795,6 @@ function DependencyRow({
       data-required={required ? 'true' : 'false'}
     >
       <div className="flex items-start gap-2.5">
-        {/* Only an optional file is a choice; a required one says so. The
-            placeholder keeps every row's text on one column. */}
         {required ? (
           <span aria-hidden="true" className="h-4 w-4 shrink-0" />
         ) : (
@@ -998,11 +883,6 @@ function pipelineSourceLabel(
   return pipeline.source === 'project' ? 'Project pipeline' : 'Your pipeline';
 }
 
-/**
- * The pipelines an automation share packages. A pipeline the prompt names by
- * ID is required; one it only mentions by name is a suggestion the author
- * opts in to, which re-runs the analysis.
- */
 function PackagedPipelineList({
   pipelines,
   shippedResourceIds,
@@ -1022,8 +902,6 @@ function PackagedPipelineList({
 }): JSX.Element {
   const [adding, setAdding] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
-  // A suggestion the author has not ticked is not in the share yet, so it
-  // stays addable as a required pipeline.
   const inShare = new Set(
     pipelines
       .filter(
@@ -1053,7 +931,6 @@ function PackagedPipelineList({
       });
   };
   const labelId = useId();
-  // Rows keep one text column only when some row has a checkbox.
   const anyChoosable =
     onTogglePipeline !== undefined &&
     pipelines.some((pipeline) => pipeline.optional);
@@ -1120,7 +997,6 @@ function PackagedPipelineList({
         </ul>
       )}
       {pipelineAdd !== undefined && addable.length > 0 && (
-        // An action menu: nothing stays chosen, the placeholder always shows.
         <SettingsSelect
           value={null}
           placeholder={ADD_PIPELINE_PLACEHOLDER}
@@ -1177,7 +1053,6 @@ function memberWithheldItem(
   };
 }
 
-/** Files the analysis left out, so the author knows what stays here. */
 function WithheldFileList({
   items,
   copy,

@@ -32,14 +32,8 @@ import { matchesProjectSearch, RepositoryLabel } from './team-projects-display';
 
 interface TeamProjectsRepositoriesProps {
   orgId: string;
-  /** The surrounding project list is saving or paging. */
   disabled: boolean;
-  /**
-   * Bypass cached GitHub pages: a "Refresh from GitHub" ran since the page
-   * loaded, so a repository it just seeded must show its project.
-   */
   fresh: boolean;
-  /** A hide or unhide archived or restored this project. */
   onProjectChanged: (project: OrgProjectDetail) => void;
   onClose: () => void;
 }
@@ -48,7 +42,6 @@ function count(value: number, singular: string, plural: string): string {
   return `${value} ${value === 1 ? singular : plural}`;
 }
 
-/** Refresh outcome copy (docs/ux-writing.md, CAN-3414). */
 export function refreshSummary(
   result: OrganizationRepositoriesRefreshResult,
 ): string {
@@ -69,19 +62,11 @@ function projectLine(repository: OrganizationRepository): string | null {
       : `Project: ${repository.project.name}`;
   }
   if (repository.hidden) return 'Skipped by refresh';
-  // Seeding never adds archived GitHub repositories (read-only there).
   return repository.archived
     ? 'Skipped by refresh: archived on GitHub'
     : 'Refresh to add a project';
 }
 
-/**
- * Admin Repositories dialog on the organization Projects tab (CAN-3414,
- * CAN-3466): every repository the GitHub App can access, searchable by name,
- * with a checkbox per repository to hide it from seeding. "Refresh from
- * GitHub" lives in the Projects header. Rendered only for owners and admins
- * with the org-projects flag on; the server enforces both.
- */
 export function TeamProjectsRepositories({
   orgId,
   disabled,
@@ -99,7 +84,6 @@ export function TeamProjectsRepositories({
   const [loading, setLoading] = useState(true);
   const [listError, setListError] = useState<RequestFailure | null>(null);
   const [query, setQuery] = useState('');
-  // Requested hidden state per repository while its request runs.
   const [pending, setPending] = useState<Map<number, boolean>>(new Map());
   const [hideError, setHideError] = useState<RequestFailure | null>(null);
   const alive = useRef(true);
@@ -122,8 +106,6 @@ export function TeamProjectsRepositories({
         if (!alive.current || version !== listVersion.current) return;
         setRepositories(page.repositories);
         setNextCursor(page.nextCursor);
-        // The latest read wins: a failure kept from an earlier one (a desktop
-        // Settings page reads again each time it is shown) ends with it.
         setListError(null);
       } catch (error) {
         if (alive.current && version === listVersion.current)
@@ -144,7 +126,6 @@ export function TeamProjectsRepositories({
     };
   }, [client, errorCopy, orgId, fresh, reload]);
 
-  /** Start the list over from the first page. */
   const loadFirstPage = (): void => {
     setLoading(true);
     setListError(null);
@@ -237,8 +218,6 @@ export function TeamProjectsRepositories({
         );
     } finally {
       inFlight.current.delete(repository.id);
-      // Never guarded: `alive` is also false while a kept page is hidden, and
-      // a switch left pending then would still be locked when it is shown.
       setPending(new Map(inFlight.current));
     }
   };
@@ -340,16 +319,13 @@ export function TeamProjectsRepositories({
 
 interface RepositoryRowProps {
   repository: OrganizationRepository;
-  /** The host's session-replay block token; '' when the host has none. */
   blockClassName: string;
   busy: boolean;
-  /** Whether the repository reads as hidden, including a pending change. */
   checked: boolean;
   disabled: boolean;
   onChange: () => void;
 }
 
-/** One repository: its name, its project line, and its Hide switch. */
 function RepositoryRow({
   repository,
   blockClassName,
@@ -399,7 +375,6 @@ function RepositoryRow({
 
 const noop = (): void => undefined;
 
-/** Sample repositories for the loading state: plain, of the loaded shape. */
 const SAMPLE_REPOSITORIES: readonly OrganizationRepository[] = [
   {
     id: 1,
@@ -427,10 +402,6 @@ const SAMPLE_REPOSITORIES: readonly OrganizationRepository[] = [
   },
 ];
 
-/**
- * The repository list while it loads: the real rows with sample repositories
- * inside `Skeleton`, so skullet measures them into bars in place.
- */
 function RepositoryListSkeleton(): JSX.Element {
   return (
     <Skeleton

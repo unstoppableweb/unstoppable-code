@@ -158,10 +158,7 @@ export async function buildWorkspaceTemplateDocument(
           collectionCustomIds.add(item.skillId);
         }
       }
-    } catch {
-      // The collection is reported as unresolved below, alongside missing
-      // collection rows. Parsing here only discovers dependent custom skills.
-    }
+    } catch {}
   }
   const collectionOnlyCustomIds = [...collectionCustomIds].filter(
     (externalId) => !customIds.has(externalId),
@@ -272,8 +269,6 @@ export async function buildWorkspaceTemplateDocument(
     }
   }
 
-  // Cloud selections already name account servers by server key. Legacy
-  // desktop `account:<connectionId>` refs cannot travel.
   const mcpServerRefs = new Map<string, WorkspaceTemplateMcpServerRef>();
   let omittedMcpServers = false;
   for (const ref of selections.mcpServerRefs ?? []) {
@@ -318,12 +313,6 @@ export async function buildWorkspaceTemplateDocument(
   };
 }
 
-/**
- * Reads for building a workspace's template document. Refs resolve through
- * the source workspace's owner lanes (CAN-3458), exactly as its chats'
- * bundles do: the published document is public, so it must never inline
- * content from the author's other organizations.
- */
 export function workspaceTemplateBuildDependencies(
   user: CurrentCanopyApiUser,
   brandExternalId: string,

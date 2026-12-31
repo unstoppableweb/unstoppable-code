@@ -1,10 +1,3 @@
-/**
- * User stops of a cloud chat's agent tasks (CAN-5205): one task, or every
- * background task of the chat's session; and resuming paused wake turns
- * (CAN-5279). Core resolves the session and the
- * stop-all targets from its own registry; nothing here trusts a caller id
- * beyond the task the user pressed Stop on.
- */
 import type { BackgroundTaskStopOutcome } from '@canopy/app-core';
 import { CoreApiError, getCoreFacade } from '@/lib/agentic-core/core-facade';
 import { isCloudAgentTasksEnabledForChat } from '@/lib/feature-flags/cloud-agent-tasks';
@@ -64,10 +57,6 @@ function refusal(
   throw error;
 }
 
-/**
- * The stop routes the chat may offer: Core's own capabilities, and only
- * while the chat shows agent tasks at all.
- */
 export async function readChatAgentTaskControls(
   chat: ChatTaskTarget,
 ): Promise<CoreAgentTaskControls> {
@@ -121,11 +110,6 @@ export type CloudWakeResumeResult =
   | { readonly kind: 'resumed' }
   | { readonly kind: 'not-found' };
 
-/**
- * Lets Core start wake turns again for the chat's session after it paused
- * them (CAN-5279, security B8). Core answers for its own session; the
- * request carries nothing else.
- */
 export async function resumeChatWakes(
   chat: ChatTaskTarget,
 ): Promise<CloudWakeResumeResult> {

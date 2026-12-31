@@ -1,49 +1,3 @@
-// ---------------------------------------------------------------------------
-// Add repository: the hosted combine of a cloud worktree (Task 5a).
-// Server-only.
-//
-// One combine adds the repositories of other projects to a live worktree by
-// moving the worktree (its sandbox, checkouts and chats stay) into a
-// destination project that holds every repository. It runs as a durable
-// journal (`CloudWorktreeCombine`, the move receipt) keyed by the client's
-// operationId, advanced one step at a time by whoever holds its lease: the
-// browser's start/status/cancel requests, or the usage-sync sweep.
-//
-//   CLAIMED            journal + barrier written; nothing else yet
-//   DESTINATION_READY  destination frozen on its first resolution, then
-//                      provisioned; the plan frozen; Core claimed
-//   FENCED/MATERIALIZING  Core drains, wakes as fence owner, clones only
-//                      the additions
-//   VERIFIED           Core verified; the sandbox is stopped and fenced
-//   PUBLISHED          COMMIT, in the same transaction as the move
-//   FINALIZED          Core acknowledged the finalize; barrier cleared
-//   CANCELLING/CANCELLED  CANCEL by compare-and-set; Core confirmed
-//
-// Rules:
-// - Decision protocol (contract "Decision protocol"): two 32-byte secrets
-//   live only in the journal; Core holds their digests. COMMIT is the move
-//   transaction's own CAS (`decision IS NULL AND phase = VERIFIED AND
-//   lease`), which also drops the cancel secret; CANCEL is a CAS on the
-//   locked journal row that drops the commit secret. Exactly one wins; a DB
-//   trigger keeps the decision immutable. After COMMIT a cancel answers the
-//   committed destination; it can never undo the move.
-// - Nothing infers a decision: a timeout, a lost answer or an unreachable
-//   Core leaves the journal where it is and the next step replays the same
-//   Core idempotency key or the saved secret. The sweep dispatches only a
-//   saved decision (PUBLISHED -> finalize, CANCELLING -> cancel).
-// - Every effect is journaled first; no DB lock is held across a GitHub or
-//   Core call. Locks: workspaces ascending -> worktree -> journal -> chats
-//   ascending. Every publication re-checks the lease token, the phase and
-//   the undecided state; the COMMIT re-checks the owner (live organization
-//   membership included: the destination's replay path skips it), the
-//   GitHub connection, both projects, the worktree's revision, barrier,
-//   lifecycle and execution claims.
-// - The execution barrier (`CloudWorktree.activeCombineId`) is set at the
-//   claim and cleared only once Core acknowledged the finalize or confirmed
-//   the cancel; execution admission refuses `cloud-worktree-combining`.
-// - Secrets and digests are never logged or answered.
-// ---------------------------------------------------------------------------
-
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { stableStringify } from '@canopy/protocol/plans';
@@ -137,21 +91,13 @@ import {
 
 const log = loggerFor('cloud-worktree-combine');
 
-/** A journal lease: one step's worth of work, renewed by taking it again. */
 export const CLOUD_WORKTREE_COMBINE_LEASE_MS = 60_000;
-/** When the sweep may dispatch a saved decision again after a failure. */
 export const CLOUD_WORKTREE_COMBINE_RETRY_MS = 30_000;
-/** Steps one request (or one sweep item) advances at most. */
 const STEP_BUDGET = 8;
 
 const COMMIT_SHA = /^[0-9a-f]{40}$/;
 const CORE_MOUNT_ROOT = '/vercel/sandbox/';
 
-// ---------------------------------------------------------------------------
-// Ports
-// ---------------------------------------------------------------------------
-
-/** Core's membership operation (Task 4); nothing else of the facade. */
 export type CloudWorktreeCombineCorePort = Pick<
   CoreFacade,
   | 'claimSandboxMembershipOperation'
@@ -163,12 +109,9 @@ export type CloudWorktreeCombineCorePort = Pick<
 
 export interface CloudWorktreeCombineDependencies {
   readonly core: CloudWorktreeCombineCorePort;
-  /** Task 3's destination resolution and provisioning. */
   readonly composition: CloudWorkspaceCompositionDependencies;
-  /** `CLOUD_WORKTREE_COMBINE_ENABLED`: consulted only for a new operationId. */
   readonly enabled: () => boolean;
   readonly now: () => Date;
-  /** The worktree DTO an answer carries; null once it is gone. */
   readonly readWorktree: (
     userId: number,
     worktreeExternalId: string,
@@ -181,52 +124,32 @@ export interface CloudWorktreeCombineAnswer {
 }
 
 export interface CloudWorktreeCombineService {
-  /** Starts (or resumes, for the same operationId and request) a combine. */
   start(
     userId: number,
     worktreeExternalId: string,
     request: CloudWorktreeCombineStartRequest,
   ): Promise<CloudWorktreeCombineAnswer>;
-  /** Reads, and advances, the operation. */
   read(
     userId: number,
     worktreeExternalId: string,
     operationId: string,
   ): Promise<CloudWorktreeCombineAnswer>;
-  /**
-   * Cancels an undecided operation; a committed one answers its destination.
-   * With `expectedRevision`, an undecided journal at another revision is
-   * `cloud-worktree-changed`, checked by the CANCEL's own compare-and-set.
-   */
   cancel(
     userId: number,
     worktreeExternalId: string,
     operationId: string,
     expectedRevision?: number,
   ): Promise<CloudWorktreeCombineAnswer>;
-  /**
-   * Retries a failed materialization of a saved operation (Core's retry of
-   * the same frozen additions), then reads it. Any other state is just read.
-   */
   retry(
     userId: number,
     worktreeExternalId: string,
     operationId: string,
   ): Promise<CloudWorktreeCombineAnswer>;
-  /**
-   * The sweep: dispatches each due saved decision again, and advances each
-   * due undecided combine that is not waiting for the user. Never throws.
-   */
   reconcile(options?: {
     readonly limit?: number;
-    /** No item starts after this (epoch ms). */
     readonly deadlineMs?: number;
   }): Promise<{ readonly attempted: number; readonly failed: number }>;
 }
-
-// ---------------------------------------------------------------------------
-// Stored JSON (fail closed)
-// ---------------------------------------------------------------------------
 
 const uuidSchema = z.uuid().refine((value) => value === value.toLowerCase());
 const checkoutSchema = z.discriminatedUnion('kind', [
@@ -249,12 +172,10 @@ const validatedRequestSchema = z.strictObject({
   expectedRevision: z.number().int().nonnegative(),
 });
 
-/** Frozen before the Core claim; V1 replays must retain their original body. */
 const planSchema = z.strictObject({
   version: z.union([z.literal(1), z.literal(2)]),
   sandboxId: z.string().min(1),
   branch: z.string().min(1),
-  /** The destination's frozen composition; COMMIT requires it unchanged. */
   destinationCompositionHash: z.string().regex(/^[0-9a-f]{64}$/),
   expectedMountIds: z.array(uuidSchema).min(1),
   retained: z
@@ -289,7 +210,6 @@ const planSchema = z.strictObject({
 });
 type CombinePlan = z.infer<typeof planSchema>;
 
-/** CloudWorktreeCombineProgressV1: Core's last state and verified mounts. */
 const progressSchema = z.strictObject({
   version: z.literal(1),
   coreState: z.string().min(1),
@@ -322,12 +242,10 @@ function sha256(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
-/** 32 random bytes, base64url without padding (43 characters). */
 function newSecret(): string {
   return randomBytes(32).toString('base64url');
 }
 
-/** `base64url(sha256(<the decoded 32 bytes>))`: what Core stores. */
 function digestOf(secret: string): string {
   return createHash('sha256')
     .update(Buffer.from(secret, 'base64url'))
@@ -342,18 +260,11 @@ function requestFingerprint(
     stableStringify({
       worktreeExternalId,
       expectedRevision: request.expectedRevision,
-      // The same set in another order is the same request: the journal
-      // keeps the first request's order for the destination.
       selectedWorkspaceIds: [...request.selectedWorkspaceIds].sort(),
     }),
   );
 }
 
-// ---------------------------------------------------------------------------
-// Source layouts
-// ---------------------------------------------------------------------------
-
-/** The worktree's checkouts in order, each at its own retained path. */
 async function readRetainedMounts(worktreeId: number) {
   return prisma.cloudWorktreeRepository.findMany({
     where: { cloudWorktreeId: worktreeId },
@@ -373,10 +284,6 @@ async function readRetainedMounts(worktreeId: number) {
 
 type RetainedMount = Awaited<ReturnType<typeof readRetainedMounts>>[number];
 
-/**
- * The worktree's current mounts and ports: the effective spec an earlier
- * combine wrote, else the provisioning spec. Null when unreadable.
- */
 function currentLayoutSpec(worktree: {
   readonly provisioningSpec: Prisma.JsonValue;
   readonly effectiveSpec: Prisma.JsonValue | null;
@@ -386,12 +293,6 @@ function currentLayoutSpec(worktree: {
     : parseCloudWorktreeEffectiveSpec(worktree.effectiveSpec);
 }
 
-/**
- * Why a source can take no additions, checked before any destination is
- * resolved or created: a layout Core cannot append to, or a checkout whose
- * setup never completed (Core appends only to initialized mounts). Null when
- * it can.
- */
 function sourceRefusal(
   worktree: {
     readonly provisioningProgress: unknown;
@@ -429,10 +330,6 @@ function coreIdempotencyKey(operationId: string): string {
   return `worktree-combine:${operationId}`;
 }
 
-// ---------------------------------------------------------------------------
-// Journal rows
-// ---------------------------------------------------------------------------
-
 const JOURNAL_INCLUDE = {
   account: { select: { userId: true, coreContextAccountId: true } },
   worktree: { select: { externalId: true } },
@@ -449,7 +346,6 @@ function readJournal(id: number): Promise<JournalRow | null> {
   });
 }
 
-/** The caller's journal of this worktree, or null when none exists. */
 async function findOwnedJournal(
   userId: number,
   worktreeExternalId: string,
@@ -479,10 +375,6 @@ async function ownedJournal(
   return row;
 }
 
-// ---------------------------------------------------------------------------
-// Failures
-// ---------------------------------------------------------------------------
-
 const REFUSAL_FAILURES: Readonly<
   Record<CloudWorkspaceCompositionRefusal, CloudWorktreeCombineFailureCode>
 > = {
@@ -495,11 +387,6 @@ const REFUSAL_FAILURES: Readonly<
   'idempotency-conflict': 'cloud-worktree-combine-selection-invalid',
 };
 
-/**
- * Provider answers that pass on their own (an outage, a rate limit, a
- * pending adoption, a setup still running): the combine waits and the sweep
- * retries it. Every other GitHub or repository code needs the user.
- */
 const TRANSIENT_PROVIDER_CODES: ReadonlySet<string> = new Set([
   'github-unavailable',
   'github-rate-limited',
@@ -507,7 +394,6 @@ const TRANSIENT_PROVIDER_CODES: ReadonlySet<string> = new Set([
   'cloud-repository-provisioning-in-progress',
 ]);
 
-/** A typed failure an effect threw, or null for anything unclassified. */
 function thrownFailure(error: unknown): CloudWorktreeCombineFailureCode | null {
   if (
     isGitHubCloudConnectionError(error) ||
@@ -526,10 +412,6 @@ function thrownFailure(error: unknown): CloudWorktreeCombineFailureCode | null {
   return null;
 }
 
-/**
- * A Core claim refusal. Core refuses before any effect (no row, no fence),
- * so a permanent one is cancelled; a transient one waits.
- */
 function claimFailure(error: unknown): {
   readonly code: CloudWorktreeCombineFailureCode;
   readonly permanent: boolean;
@@ -572,10 +454,6 @@ function claimFailure(error: unknown): {
   }
 }
 
-// ---------------------------------------------------------------------------
-// The answer
-// ---------------------------------------------------------------------------
-
 function statusOf(row: JournalRow): CloudWorktreeCombineStatus {
   return cloudWorktreeCombineStatusOf(row);
 }
@@ -605,17 +483,9 @@ function operationDto(
   };
 }
 
-// ---------------------------------------------------------------------------
-// The service
-// ---------------------------------------------------------------------------
-
 export function createCloudWorktreeCombineService(
   deps: CloudWorktreeCombineDependencies,
 ): CloudWorktreeCombineService {
-  // -------------------------------------------------------------------------
-  // Leases and guarded writes
-  // -------------------------------------------------------------------------
-
   async function acquireLease(id: number): Promise<string | null> {
     const now = deps.now();
     const token = randomUUID();
@@ -641,7 +511,6 @@ export function createCloudWorktreeCombineService(
     });
   }
 
-  /** An undecided step's publication: lease, phase and no decision yet. */
   async function publishUndecided(
     row: JournalRow,
     token: string,
@@ -659,7 +528,6 @@ export function createCloudWorktreeCombineService(
     return published.count === 1;
   }
 
-  /** Records the step's failure for the decision the row still has. */
   async function recordFailure(
     row: JournalRow,
     token: string,
@@ -675,7 +543,6 @@ export function createCloudWorktreeCombineService(
       },
       data: {
         errorCode: code,
-        // The sweep's backoff, decided or not: a failing step waits its turn.
         nextAttemptAt: new Date(
           now.getTime() + CLOUD_WORKTREE_COMBINE_RETRY_MS,
         ),
@@ -684,11 +551,6 @@ export function createCloudWorktreeCombineService(
     });
   }
 
-  /**
-   * After the sweep visits an undecided combine, it waits its backoff unless
-   * its step already set one. A combine that keeps failing, throwing or
-   * waiting on Core cannot keep the sweep's turn from newer ones.
-   */
   async function deferUndecided(id: number): Promise<void> {
     const now = deps.now();
     await prisma.cloudWorktreeCombine.updateMany({
@@ -708,12 +570,6 @@ export function createCloudWorktreeCombineService(
     });
   }
 
-  /**
-   * CANCEL, the compare-and-set that excludes the COMMIT: on the locked
-   * journal row, only while undecided. Drops the commit secret, so no
-   * finalize is expressible afterwards. No lease needed: a racing COMMIT
-   * holds the same row lock inside its transaction.
-   */
   async function decideCancel(
     id: number,
     code: CloudWorktreeCombineFailureCode | null,
@@ -744,7 +600,6 @@ export function createCloudWorktreeCombineService(
     });
   }
 
-  /** Clears the barrier once the decision is acknowledged by Core. */
   async function finish(
     row: JournalRow,
     token: string,
@@ -789,10 +644,6 @@ export function createCloudWorktreeCombineService(
     return row.account.coreContextAccountId;
   }
 
-  // -------------------------------------------------------------------------
-  // Steps. Each returns whether the next step may run in this request.
-  // -------------------------------------------------------------------------
-
   type Step = 'continue' | 'stop';
 
   function readRequest(row: JournalRow): {
@@ -803,14 +654,11 @@ export function createCloudWorktreeCombineService(
     return parsed.data;
   }
 
-  /** CLAIMED: resolve the destination once and freeze it. */
   async function resolveDestination(
     row: JournalRow,
     token: string,
   ): Promise<Step> {
     const { selectedWorkspaceIds } = readRequest(row);
-    // The source is checked before any destination is resolved or created:
-    // a refused one leaves nothing behind.
     const worktree = await prisma.cloudWorktree.findUnique({
       where: { id: row.worktreeId },
       select: {
@@ -884,12 +732,6 @@ export function createCloudWorktreeCombineService(
     return { ok: false, code, permanent };
   }
 
-  /**
-   * The frozen plan: every current checkout retained in its own layout and
-   * rebound to the destination row of the same repository, and the
-   * destination's other rows added on the worktree's branch from their
-   * default branch's current head (read with the user's own token).
-   */
   async function buildPlan(row: JournalRow): Promise<PlanResult> {
     const worktree = await prisma.cloudWorktree.findUnique({
       where: { id: row.worktreeId },
@@ -1013,7 +855,6 @@ export function createCloudWorktreeCombineService(
         if (code === null) throw error;
         return refusedPlan(code, false);
       }
-      // The worktree's branch must be new in every added repository.
       if (head === null || !COMMIT_SHA.test(head.commitSha) || taken !== null) {
         return refusedPlan('cloud-worktree-combine-selection-invalid');
       }
@@ -1043,7 +884,6 @@ export function createCloudWorktreeCombineService(
     };
   }
 
-  /** Execution claims a handler still holds (abandoned ones excluded). */
   async function hasLiveExecution(worktreeId: number): Promise<boolean> {
     const row = await prisma.cloudWorktree.findUnique({
       where: { id: worktreeId },
@@ -1079,14 +919,11 @@ export function createCloudWorktreeCombineService(
     };
   }
 
-  /** DESTINATION_READY: provision, freeze the plan, drain, claim Core. */
   async function claimCore(row: JournalRow, token: string): Promise<Step> {
     const destination = row.destinationWorkspaceExternalId;
     if (destination === null) throw new Error('Combine has no destination.');
     const plan = parsePlan(row.plan);
     if (plan === null) {
-      // A plan is frozen only after the destination is provisioned, so a
-      // pass with one (waiting on work, or dispatching) never re-provisions.
       try {
         await provisionCompositionDestination(deps.composition, {
           userId: row.account.userId,
@@ -1117,15 +954,12 @@ export function createCloudWorktreeCombineService(
       await recordFailure(row, token, 'cloud-worktree-combine-active-work');
       return 'stop';
     }
-    // Core clones the planned repositories on this claim: prove access first,
-    // so a refused claim is never journaled as dispatched (cancel skips Core).
     const authorized = await authorize(row);
     if (!authorized.ok) {
       await recordFailure(row, token, authorized.code);
       return 'stop';
     }
     if (row.coreClaimDispatchedAt === null) {
-      // Journaled before the effect: a claim may exist without its answer.
       await publishUndecided(row, token, { coreClaimDispatchedAt: deps.now() });
       return 'continue';
     }
@@ -1157,7 +991,6 @@ export function createCloudWorktreeCombineService(
     return 'continue';
   }
 
-  /** FENCED / MATERIALIZING: read (and so advance) Core's operation. */
   async function observe(row: JournalRow, token: string): Promise<Step> {
     const plan = parsePlan(row.plan);
     if (plan === null || row.coreOperationId === null) {
@@ -1251,7 +1084,6 @@ export function createCloudWorktreeCombineService(
         return 'continue';
       }
       default:
-        // Core says decided while Web has not decided: never infer one.
         await recordFailure(
           row,
           token,
@@ -1269,11 +1101,6 @@ export function createCloudWorktreeCombineService(
     return { ok: false, code };
   }
 
-  /**
-   * COMMIT: one transaction moves the full participant set (§5d) and records
-   * the immutable decision. Every check runs before the first write, so a
-   * refusal writes nothing; a failed write rolls everything back.
-   */
   async function commit(
     row: JournalRow,
     token: string,
@@ -1349,16 +1176,11 @@ export function createCloudWorktreeCombineService(
           destination.compositionHash === null ||
           destination.compositionCompatibilityKey !==
             row.destinationCompatibilityKey ||
-          // The stored key is the planned one; the destination's live
-          // settings must still produce it (a write may have landed between
-          // choosing it and registering this combine).
           liveCompositionCompatibilityKey(destination) !==
             row.destinationCompatibilityKey
         ) {
           return commitRefused('cloud-worktree-changed');
         }
-        // The owner, re-authorized now: live organization membership and the
-        // GitHub connection generation every planned repository was proven at.
         if (
           source.ownerOrganizationId !== null &&
           (await liveOrganizationMembershipId(tx, row.account.userId, {
@@ -1401,7 +1223,6 @@ export function createCloudWorktreeCombineService(
         ) {
           return commitRefused('cloud-worktree-changed');
         }
-        // Another job holds the worktree for now: retried, not blocked.
         if (
           worktree.jobLeaseToken !== null &&
           worktree.jobLeaseExpiresAt !== null &&
@@ -1420,7 +1241,6 @@ export function createCloudWorktreeCombineService(
         ) {
           return commitRefused('cloud-worktree-combine-active-work');
         }
-        // The checkouts are exactly the planned ones, on the source's rows.
         const sourceRowIds = new Set(
           source.repositories.map((repo) => repo.id),
         );
@@ -1439,14 +1259,12 @@ export function createCloudWorktreeCombineService(
         ) {
           return commitRefused('cloud-worktree-changed');
         }
-        // Same-project membership of every target row (the FK is deferred).
         const destinationRows = new Map(
           destination.repositories.map((repository) => [
             repository.id,
             repository,
           ]),
         );
-        // The destination still holds exactly the planned repositories.
         const planned = [...plan.retained, ...plan.additions];
         if (
           destination.compositionHash !== plan.destinationCompositionHash ||
@@ -1484,7 +1302,6 @@ export function createCloudWorktreeCombineService(
           return commitRefused('cloud-worktree-combine-active-work');
         }
         const movedIds = chats.map((chat) => chat.externalId);
-        // Every task chat of a moved chat moves with it.
         const strays = await tx.cloudChat.count({
           where: {
             taskChatExternalId: { in: movedIds },
@@ -1495,12 +1312,6 @@ export function createCloudWorktreeCombineService(
           },
         });
         if (strays > 0) return commitRefused('cloud-worktree-changed');
-        // A poller holding a live watcher of a moved chat read its row's
-        // project before this COMMIT, and a row with no stored worktree names
-        // its target only while that project still holds the chat: retried
-        // once its lease ends. So is a moved chat's own pipeline watcher,
-        // whose later runs a poller matches by that project (CAN-6391).
-        // Locked, so no claim (which skips locked rows) starts meanwhile.
         const watchers = await tx.$queryRaw<
           { readonly leaseExpiresAt: Date | null }[]
         >`SELECT lease_expires_at AS "leaseExpiresAt" FROM cloud_agent_watchers
@@ -1574,7 +1385,6 @@ export function createCloudWorktreeCombineService(
           }),
         );
 
-        // 1. The decision, first: a lost CAS writes nothing.
         const decided = await tx.cloudWorktreeCombine.updateMany({
           where: {
             id: row.id,
@@ -1595,7 +1405,6 @@ export function createCloudWorktreeCombineService(
           },
         });
         if (decided.count !== 1) return commitRefused('cloud-worktree-changed');
-        // 2. The worktree: its parent and effective spec; the barrier stays.
         const moved = await tx.cloudWorktree.updateMany({
           where: {
             id: row.worktreeId,
@@ -1612,8 +1421,6 @@ export function createCloudWorktreeCombineService(
           },
         });
         if (moved.count !== 1) throw new Error('Combine lost its worktree.');
-        // 3. Repository rows: retained ones rebound in their own layout, the
-        //    additions inserted with Core's pre-generated mount ids.
         for (const kept of plan.retained) {
           await tx.cloudWorktreeRepository.update({
             where: { id: kept.worktreeRepositoryId },
@@ -1693,8 +1500,6 @@ export function createCloudWorktreeCombineService(
             },
           },
         });
-        // 4. Chats: the destination, no source sidebar intent, and the
-        //    defaults revision remapped onto the destination's counter.
         for (const chat of chats) {
           await tx.cloudChat.update({
             where: { id: chat.id },
@@ -1712,10 +1517,7 @@ export function createCloudWorktreeCombineService(
             },
           });
         }
-        // 5. The source's sidebar membership.
         await removeCloudItemGroupMemberLocked(tx, source, worktree.externalId);
-        // 6. Live watchers of the moved chats follow them, and so do
-        // new-chat watchers on the moved task (CAN-6310).
         await moveCloudAgentWatchersWithChats(
           tx,
           movedIds,
@@ -1727,15 +1529,6 @@ export function createCloudWorktreeCombineService(
     );
   }
 
-  /**
-   * Proves, with the user's own current token, that every planned
-   * repository is still the same repository, writable and covered by an
-   * adopted installation target, and answers the generation it was proven at.
-   * Runs before every Core claim, clone retry and COMMIT, from a request or
-   * the sweep alike. The connection generation is no proof: losing
-   * collaborator access or write permission never changes it. A token the
-   * sweep cannot obtain fails the proof, so nothing is dispatched.
-   */
   async function authorize(
     row: JournalRow,
   ): Promise<
@@ -1765,7 +1558,6 @@ export function createCloudWorktreeCombineService(
     }
   }
 
-  /** VERIFIED: COMMIT, or wait undecided with the reason. */
   async function publish(row: JournalRow, token: string): Promise<Step> {
     const authorized = await authorize(row);
     const outcome = authorized.ok
@@ -1782,7 +1574,6 @@ export function createCloudWorktreeCombineService(
     return 'stop';
   }
 
-  /** PUBLISHED: dispatch the saved COMMIT until Core acknowledges it. */
   async function finalize(row: JournalRow, token: string): Promise<Step> {
     const plan = parsePlan(row.plan);
     if (
@@ -1802,8 +1593,6 @@ export function createCloudWorktreeCombineService(
       );
     } catch (error) {
       if (!(error instanceof CoreApiError)) throw error;
-      // Core keeps the operation VERIFIED on every refusal after COMMIT:
-      // retried, never cancelled.
       await recordFailure(
         row,
         token,
@@ -1823,7 +1612,6 @@ export function createCloudWorktreeCombineService(
     return 'stop';
   }
 
-  /** CANCELLING: dispatch the saved CANCEL until Core confirms it. */
   async function cancelCore(row: JournalRow, token: string): Promise<Step> {
     if (row.coreClaimDispatchedAt === null) {
       await finish(row, token, 'CANCELLED');
@@ -1834,12 +1622,6 @@ export function createCloudWorktreeCombineService(
       throw new Error('Cancelled combine is unreadable.');
     }
     if (row.coreOperationId === null) {
-      // A claim may have been taken with its answer lost: replaying the same
-      // key finds it, but creates it (cloning) when Core never got it, so it
-      // needs proven access too.
-      // shortcut: access lost after a lost claim answer keeps the cancel
-      // pending until access returns; upgrade with a non-creating Core lookup
-      // by idempotency key.
       const authorized = await authorize(row);
       if (!authorized.ok) {
         await deferCancel(row, token, CLOUD_WORKTREE_COMBINE_RETRY_MS);
@@ -1886,11 +1668,6 @@ export function createCloudWorktreeCombineService(
     return 'stop';
   }
 
-  /**
-   * A cancel Core has not confirmed yet waits `ms`. Its failure reason is the
-   * one the cancel was decided with: a Core outage while cancelling is not a
-   * reason the combine stopped, and it never continues.
-   */
   async function deferCancel(
     row: JournalRow,
     token: string,
@@ -1923,7 +1700,6 @@ export function createCloudWorktreeCombineService(
     }
   }
 
-  /** Advances under the journal lease; another holder's work is left to it. */
   async function advance(id: number): Promise<void> {
     const token = await acquireLease(id);
     if (token === null) return;
@@ -1951,10 +1727,6 @@ export function createCloudWorktreeCombineService(
     };
   }
 
-  // -------------------------------------------------------------------------
-  // The claim
-  // -------------------------------------------------------------------------
-
   async function claim(
     userId: number,
     worktreeExternalId: string,
@@ -1969,7 +1741,6 @@ export function createCloudWorktreeCombineService(
     await prisma.$transaction(async (tx) => {
       await lockCloudWorkspace(tx, target.cloudWorkspaceId);
       await lockCloudWorktree(tx, target.id, target.cloudWorkspaceId);
-      // A concurrent start of the same operation committed first: replay it.
       const raced = await tx.cloudWorktreeCombine.findUnique({
         where: { externalId: request.operationId },
         select: { id: true },
@@ -2035,9 +1806,6 @@ export function createCloudWorktreeCombineService(
       ) {
         throw new CloudWorktreeError('cloud-worktree-recovery-needed');
       }
-      // A staged capability bundle waits for a turn the barrier would refuse,
-      // and holds COMMIT: start once it is applied or reverted. Staging takes
-      // this worktree lock too, so none can appear before the barrier.
       const staged = await tx.cloudChat.count({
         where: {
           cloudWorktreeId: row.id,
@@ -2075,7 +1843,6 @@ export function createCloudWorktreeCombineService(
         },
         select: { id: true },
       });
-      // The barrier, and a lifecycle move that fences every guard taken before.
       await tx.cloudWorktree.update({
         where: { id: row.id },
         data: {
@@ -2087,11 +1854,6 @@ export function createCloudWorktreeCombineService(
     });
   }
 
-  /**
-   * The explicit retry of a failed materialization: the same frozen
-   * additions, the same Core operation. Anything else is left as it is; a
-   * refused retry (another state by now) is read on the next step.
-   */
   function isPaidRetry(row: JournalRow): boolean {
     return (
       row.decision === null &&
@@ -2100,11 +1862,6 @@ export function createCloudWorktreeCombineService(
     );
   }
 
-  /**
-   * The paid boundary before Core materializes and clones (R73/R75): an
-   * explicit retry of a failed clone checks the work owner, then the
-   * balance, as the worktree's other paid entrypoints do.
-   */
   async function assertRetryFundable(
     userId: number,
     row: JournalRow,
@@ -2120,11 +1877,6 @@ export function createCloudWorktreeCombineService(
     );
   }
 
-  /**
-   * An explicit retry of a failed clone: Core clones again, so access is
-   * proven first. A refused proof is recorded (no Core call) and answered
-   * without advancing; true when the retry may proceed.
-   */
   async function retryMaterialization(row: JournalRow): Promise<boolean> {
     if (!isPaidRetry(row) || row.coreOperationId === null) return true;
     const plan = parsePlan(row.plan);
@@ -2155,10 +1907,6 @@ export function createCloudWorktreeCombineService(
     return true;
   }
 
-  // -------------------------------------------------------------------------
-  // Entry points
-  // -------------------------------------------------------------------------
-
   return {
     async start(userId, worktreeExternalId, request) {
       let row = await findOwnedJournal(
@@ -2167,13 +1915,9 @@ export function createCloudWorktreeCombineService(
         request.operationId,
       );
       if (row === null) {
-        // Only a new operationId needs the rollout gate; a saved combine
-        // always reads, resumes and cancels.
         if (!deps.enabled()) {
           throw new CloudWorktreeError('cloud-worktree-combine-disabled');
         }
-        // A new combine is billed compute: refuse it unfunded before any
-        // destination, GitHub read or Core claim. Not found is the claim's.
         const owned = await readOwnedWorktreeRow(userId, worktreeExternalId);
         if (owned !== null) {
           await assertWorktreeComputeFundable(
@@ -2184,7 +1928,6 @@ export function createCloudWorktreeCombineService(
         try {
           await claim(userId, worktreeExternalId, request);
         } catch (error) {
-          // The same operationId was claimed concurrently elsewhere.
           if (!isUniqueConstraintError(error)) throw error;
         }
         row = await ownedJournal(
@@ -2220,12 +1963,8 @@ export function createCloudWorktreeCombineService(
     async cancel(userId, worktreeExternalId, operationId, expectedRevision) {
       const row = await ownedJournal(userId, worktreeExternalId, operationId);
       if (row.decision === 'COMMIT') {
-        // Never undone: the answer is the committed destination.
         return answer(userId, row.id, 'cloud-worktree-combine-committed');
       }
-      // Without `expectedRevision` any undecided revision cancels: the
-      // decision CAS settles a race with a COMMIT, and an already-cancelled
-      // one is idempotent.
       if (
         row.decision === null &&
         !(await decideCancel(row.id, null, expectedRevision))
@@ -2234,7 +1973,6 @@ export function createCloudWorktreeCombineService(
         if (current?.decision === 'COMMIT') {
           return answer(userId, row.id, 'cloud-worktree-combine-committed');
         }
-        // Still undecided, so only the expected revision missed.
         if (current?.decision === null) throw cloudWorktreeChanged();
       }
       await advance(row.id);
@@ -2252,12 +1990,7 @@ export function createCloudWorktreeCombineService(
             AND: [
               {
                 OR: [
-                  // A saved decision to dispatch again.
                   { phase: { in: ['PUBLISHED', 'CANCELLING'] } },
-                  // An undecided combine nobody is reading any more (the
-                  // dialog closed): it keeps going, through its automatic
-                  // COMMIT. A blocked one waits for the user's resume or
-                  // cancel; only a transient failure is retried here.
                   {
                     decision: null,
                     phase: {
@@ -2285,8 +2018,6 @@ export function createCloudWorktreeCombineService(
               },
             ],
           },
-          // Never visited first, then the longest due: with the backoff
-          // above, every due combine gets its turn.
           orderBy: [
             { nextAttemptAt: { sort: 'asc', nulls: 'first' } },
             { id: 'asc' },
@@ -2331,11 +2062,6 @@ export function createCloudWorktreeCombineService(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Default wiring
-// ---------------------------------------------------------------------------
-
-/** The worktree DTO an answer carries, read for its owner. */
 async function readWorktreeDto(
   userId: number,
   worktreeExternalId: string,
@@ -2378,7 +2104,6 @@ export function createDefaultCloudWorktreeCombineDependencies(): CloudWorktreeCo
       core,
       now,
     },
-    // `CLOUD_WORKTREE_COMBINE_ENABLED`: exact `true` only.
     enabled: () => isCloudWorktreeCombineEnabled(),
     now,
     readWorktree: readWorktreeDto,
@@ -2387,7 +2112,6 @@ export function createDefaultCloudWorktreeCombineDependencies(): CloudWorktreeCo
 
 let defaultService: CloudWorktreeCombineService | null = null;
 
-/** The production service (routes and the usage-sync sweep). */
 export function cloudWorktreeCombineService(): CloudWorktreeCombineService {
   defaultService ??= createCloudWorktreeCombineService(
     createDefaultCloudWorktreeCombineDependencies(),

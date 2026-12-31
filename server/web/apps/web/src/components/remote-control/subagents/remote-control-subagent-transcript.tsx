@@ -57,7 +57,6 @@ function runObservation(
   };
 }
 
-/** Renders one subagent's retained transcript observations. */
 export function RemoteControlSubagentTranscript({
   treeData,
   node,
@@ -98,8 +97,6 @@ export function RemoteControlSubagentTranscript({
       <ChatPartView
         part={item.part}
         live={live}
-        // No per-turn hover scope exists in the subagent transcript.
-
         {...(appIcon ? { appIcon } : {})}
       />
     );
@@ -148,28 +145,30 @@ export function RemoteControlSubagentTranscript({
                     omittedSubBlocks: 0,
                   },
                 ])}
-                <DelegationChildPages
-                  delegationId={run.delegation.delegationId}
-                  runGeneration={run.input.runGeneration}
-                  hint={
-                    transcriptHost
-                      ? {
-                          epoch: transcriptHost.epoch,
-                          streamRevision: run.delegation.streamRevision,
-                        }
-                      : undefined
-                  }
-                />
-                {observation.finalText !== undefined ? (
-                  <ChatPartView
-                    part={{
-                      kind: 'text',
-                      data: { text: observation.finalText },
-                    }}
-                    live={live}
-                    {...(appIcon ? { appIcon } : {})}
+                <div className="contents" data-role="assistant">
+                  <DelegationChildPages
+                    delegationId={run.delegation.delegationId}
+                    runGeneration={run.input.runGeneration}
+                    hint={
+                      transcriptHost
+                        ? {
+                            epoch: transcriptHost.epoch,
+                            streamRevision: run.delegation.streamRevision,
+                          }
+                        : undefined
+                    }
                   />
-                ) : null}
+                  {observation.finalText !== undefined ? (
+                    <ChatPartView
+                      part={{
+                        kind: 'text',
+                        data: { text: observation.finalText },
+                      }}
+                      live={live}
+                      {...(appIcon ? { appIcon } : {})}
+                    />
+                  ) : null}
+                </div>
               </>
             ) : (
               rows([observation])

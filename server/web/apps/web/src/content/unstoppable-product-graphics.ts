@@ -24,7 +24,6 @@ export type ProductGraphicKind =
   | 'setup'
   | 'document';
 
-/** Art direction is explicit per feature, not inferred from marketing keywords. */
 export const PRODUCT_GRAPHICS = {
   'bring-your-own-subscription': [
     'agents',

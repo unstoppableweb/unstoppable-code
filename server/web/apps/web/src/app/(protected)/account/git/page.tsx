@@ -5,14 +5,6 @@ import { AccountGitPage as SharedAccountGitPage } from '@canopy/ui-app/settings/
 import { auth } from '@/lib/auth';
 import { isCloudGitConnectOffered } from '@/lib/cloud/cloud-git-enabled';
 
-/**
- * Git tab: GitHub for cloud work (the shared page desktop renders too, with
- * this computer's Git settings under it). Surfaced only where this
- * deployment offers Cloud Git; a direct visit elsewhere redirects to the
- * account tab, the same convention the Billing page follows. The GitHub
- * install and link callbacks return here. The session/PENDING gate and the
- * shared page header live in the account layout.
- */
 export default async function AccountGitPage(): Promise<JSX.Element> {
   const session = await auth.api.getSession({
     headers: await headers(),

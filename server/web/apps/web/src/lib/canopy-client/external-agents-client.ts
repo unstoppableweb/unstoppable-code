@@ -79,8 +79,6 @@ const externalAgentConnectionSummaryFields = {
   lastUsedAt: z.string().nullable(),
   expiresAt: z.string().nullable(),
   access: externalAgentAccessSummarySchema,
-  // A connection the product owns (Slack): the page shows its fixed access
-  // and links to Settings → Connections instead of its own Pause and Remove.
   firstPartyClient: z.enum(HOSTED_FIRST_PARTY_CLIENTS).optional(),
 };
 const externalAgentConnectionSummarySchema: z.ZodType<ExternalAgentConnectionSummary> =
@@ -276,8 +274,6 @@ function isSuccess(response: Response): boolean {
   return response.status >= 200 && response.status < 300;
 }
 
-// Paths are after the backend base (`/api` by default): `fetchBackendUrl`
-// adds the base, so these routes are `/api/v1/external-agents/...`.
 function connectionPath(connectionId: string): string {
   return `/v1/external-agents/connections/${encodeURIComponent(connectionId)}`;
 }
@@ -286,7 +282,6 @@ function pendingActionPath(pendingActionId: string): string {
   return `/v1/external-agents/pending-actions/${encodeURIComponent(pendingActionId)}`;
 }
 
-// Hosted agents and computers (CAN-5985).
 const COMPUTERS_PATH = '/v1/external-agents/computers';
 const PAIR_PATH = '/v1/mcp/remotes/pair';
 
@@ -327,7 +322,6 @@ function pairRefusalStatus(code: string | undefined): ConnectFailureStatus {
   }
 }
 
-/** Reads `event:`/`data:` frames until one result arrives or the stream ends. */
 async function readPairStream(
   body: ReadableStream<Uint8Array>,
   onCode: (code: string) => void,
@@ -446,7 +440,6 @@ function createHttpExternalAgentComputersClient(
 
 export function createHttpExternalAgentsClient(options?: {
   readonly fetchImpl?: ExternalAgentsFetch;
-  /** Adds the Computers surface; the server gates every request again. */
   readonly computersEnabled?: boolean;
 }): ExternalAgentsClient {
   const fetchImpl =

@@ -3,11 +3,6 @@ import { projectUserOrganizationContext } from '@/lib/account/user-organization-
 import type { HostedAdmissionUser } from '@/lib/device-relay/hosted-token';
 import { prisma } from '@/lib/prisma';
 
-/**
- * Reads the account fresh, with the same membership projection API
- * authentication uses, so flags target it identically and a disabled or
- * converted account is refused.
- */
 export async function loadHostedAdmissionUser(
   userId: number,
 ): Promise<HostedAdmissionUser | null> {

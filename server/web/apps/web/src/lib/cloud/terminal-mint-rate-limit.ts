@@ -1,6 +1,3 @@
-// Per-process, per-user terminal mint buckets; budgets reset on restart and
-// are independent per replica. A healthy page mints once per chat and a failed
-// connect cycle re-mints once. Ten per minute caps runaway paid wake loops.
 const REFILL_PER_MINUTE = 10;
 const BURST = 10;
 const MINUTE_MS = 60_000;
@@ -32,7 +29,6 @@ export function consumeTerminalMintRateLimit(
             MINUTE_MS,
       )
     : BURST;
-  // Bound memory using the same oldest-scope eviction as sibling limiters.
   buckets.delete(key);
   while (buckets.size >= MAX_TRACKED_SCOPES) {
     const oldest = buckets.keys().next().value;

@@ -1,8 +1,8 @@
 import { MEMORY_CONSTANTS } from './constants';
-import type { FactRow, LaneResults } from './types';
+import type { LaneResults, RetrievedFact } from './types';
 
 export interface RrfFact {
-  fact: FactRow;
+  fact: RetrievedFact;
   score: number;
   vectorCosine: number | null;
 }

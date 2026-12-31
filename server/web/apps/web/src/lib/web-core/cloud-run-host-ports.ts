@@ -1,10 +1,3 @@
-// ---------------------------------------------------------------------------
-// What a cloud run's host steps act on in production (CAN-6780): the web
-// core's idempotency store, the run person's cloud projects and worktrees,
-// `core.worktree.create`, and the projects' sidebar item groups. The steps
-// themselves are `cloud-run-host-actions.ts`.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { WorkerPipelineHostResultSchema } from '@canopy/protocol/canopy-core';
 import type { CurrentAccountUser } from '@/lib/account/auth-gate-service';
@@ -23,19 +16,15 @@ import {
 } from './cloud-run-host-actions';
 import { WebCoreError } from './operations';
 
-/** The person a run's host steps act as: its initiator, `user:<uuid>`. */
 const PERSON = /^user:([0-9a-f-]{36})$/i;
 
-/** The operation a host request's recorded result is kept under. */
 const HOST_REQUEST_OPERATION = {
   name: 'worker.pipeline.hostRequest.respond',
   result: WorkerPipelineHostResultSchema,
 } as const;
 
-/** The account each person was loaded from, for the creates made as them. */
 const accounts = new WeakMap<CloudHostPerson, CurrentAccountUser>();
 
-/** The account a run's person was loaded from, for calls made as them. */
 export function cloudHostAccount(person: CloudHostPerson): CurrentAccountUser {
   const account = accounts.get(person);
   if (account === undefined) throw new Error('Unknown run person.');
@@ -53,7 +42,6 @@ async function isMissing(error: unknown): Promise<boolean> {
   return error instanceof CloudNotFoundError;
 }
 
-/** A cloud setup status as the steps read it; null for a manual, idle one. */
 function hostSetup(script: {
   readonly scriptKey: string;
   readonly repository?: { readonly externalId: string };
@@ -66,7 +54,6 @@ function hostSetup(script: {
     readonly runKey?: string;
   };
 }): CloudHostSetup | null {
-  // A command added after creation waits for the person to run it.
   if (script.setup.manual === true) return null;
   return {
     scriptKey: script.scriptKey,
@@ -90,8 +77,6 @@ async function readWorktree(
       import('@/lib/cloud/cloud-worktrees'),
       import('@/lib/cloud/cloud-worktree-setup-scripts'),
     ]);
-  // The read that settles each setup's run from Core first, so a wait sees
-  // a setup end as soon as Core does.
   let summary: Awaited<ReturnType<typeof getCloudWorktree>>;
   try {
     summary = await getCloudWorktree(person.userId, worktreeId);
@@ -118,11 +103,6 @@ async function readWorktree(
   };
 }
 
-/**
- * A web core refusal of the create, as the step's typed failure. The
- * project was found before the create, so a missing worktree is the base
- * task, named as desktop names it.
- */
 function createRefusal(
   error: WebCoreError,
   create: CloudHostWorktreeCreate,
@@ -138,8 +118,6 @@ function createRefusal(
       );
     case 'invalid_argument':
       return new CloudHostRefusal('validation_failed', message);
-    // Capacity, provisioning and state refusals: the target can't take
-    // the create now.
     case 'failed_precondition':
     case 'conflict':
     case 'already_exists':
@@ -182,7 +160,6 @@ async function notGroupedReason(
   }
 }
 
-/** A group change that never fails the step (D12). */
 async function grouping(
   change: () => Promise<CloudHostGrouping>,
 ): Promise<CloudHostGrouping> {
@@ -195,7 +172,6 @@ async function grouping(
   }
 }
 
-/** Moves one item, retrying once when the groups changed meanwhile. */
 async function moveItem(
   person: CloudHostPerson,
   projectId: string,
@@ -223,7 +199,6 @@ export const PRISMA_CLOUD_RUN_HOST_PORTS: CloudRunHostPorts = {
   async once(executionId, key, params, run) {
     const { withIdempotency } = await import('./idempotency');
     return withIdempotency(
-      // Scoped to the run: its request ids never repeat in another one.
       { principalId: `cloud-run:${executionId}` },
       HOST_REQUEST_OPERATION,
       key,
@@ -320,7 +295,6 @@ export const PRISMA_CLOUD_RUN_HOST_PORTS: CloudRunHostPorts = {
       select: { rootChatExternalId: true },
     });
     if (worktree !== null) return worktree.rootChatExternalId;
-    // A Cowork task is its own root chat.
     const chat = await prisma.cloudChat.findFirst({
       where: {
         externalId: task,
@@ -363,7 +337,6 @@ export const PRISMA_CLOUD_RUN_HOST_PORTS: CloudRunHostPorts = {
   },
 
   async leaveGroup(person, projectId, itemId) {
-    // Leaving never fails the step (D12): a refusal is reported instead.
     try {
       await moveItem(person, projectId, itemId, null);
       return null;

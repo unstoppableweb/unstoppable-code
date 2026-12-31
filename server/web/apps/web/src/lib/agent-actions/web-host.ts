@@ -63,101 +63,35 @@ import { createWebTranscriptReadPort } from './web-transcript-read-port';
 import { createWebForkPort } from './web-split-port';
 import { createWebManagedDelegationPort } from './web-managed-delegation-port';
 
-/**
- * The cloud agent action surface over a backend, a limits port, the chat
- * watcher port, and the one receipt store its chat writes and forks replay
- * from.
- */
 export function createWebAgentActionSurface(options: {
   backend: WebAgentBackend;
   limits: AgentActionLimitsPort;
   watchers: AgentChatWatcherPort<WebAgentActionHost>;
   receipts: AgentActionReceiptStore<WebAgentActionHost>;
   brand: AgentActionBrand;
-  /** The environment port; defaults to the cloud port over `backend`. */
   environment?: AgentEnvironmentPort<WebAgentActionHost>;
-  /**
-   * The transcript-read family's port; defaults to the web core's reads of
-   * the owner's chats in the calling chat's workspace.
-   */
   transcripts?: AgentTranscriptReadPort<WebAgentActionHost>;
-  /**
-   * The projects family's port; defaults to the cloud discovery and reads
-   * over the owner's cloud projects.
-   */
   projects?: AgentProjectBotPort<WebAgentActionHost>;
-  /**
-   * The projects family's writes; defaults to the cloud sends and creations
-   * over `backend`, behind `receipts` and `limits`.
-   */
   projectWrites?: AgentProjectWrites<WebAgentActionHost>;
-  /** The pipelines port; defaults to cloud runs through the web core. */
   pipelines?: AgentPipelinesPort<WebAgentActionHost>;
-  /** The execution actions' port; defaults to the chat's own cloud runs. */
   pipelineExecutions?: AgentPipelineExecutionsPort<WebAgentActionHost>;
-  /**
-   * GetGitHubPullRequestStatus's port; defaults to the owner's GitHub
-   * connection behind the process's shared read cache.
-   */
   pullRequestStatus?: AgentPullRequestStatusPort<WebAgentActionHost>;
-  /**
-   * The Feed tools' port, or nothing to leave them out: the endpoint passes
-   * one only while the chat owner's `canopy-cloud-agent-feed` flag is on.
-   */
   feed?: AgentFeedPort<WebAgentActionHost>;
-  /**
-   * The settings actions' port (CAN-6315), or nothing to leave them out: the
-   * endpoint passes one only while the chat owner's
-   * `canopy-cloud-agent-settings` flag is on.
-   */
   settings?: AgentSettingsPort<WebAgentActionHost>;
-  /**
-   * Which managed delegation tools the calling chat gets (CAN-6301): the
-   * parent tools for a chat that may delegate, RequestSteering for a
-   * delegate. Omitted offers none. `port` defaults to the web core
-   * operations, called in process.
-   */
   managedDelegation?: {
     readonly parentTools: boolean;
     readonly requestSteering: boolean;
     readonly port?: AgentManagedDelegationPort<WebAgentActionHost>;
   };
-  /**
-   * Commits the limits reservation an idempotency key holds, once a fork
-   * exists, so it stays counted if the follow-up post fails. Defaults to
-   * nothing, for limits that are not durable.
-   */
   keepReservation?: (
     host: WebAgentActionHost,
     idempotencyKey: string,
   ) => Promise<void>;
-  /**
-   * The durable record of posts whose outcome was unknown, so a retried
-   * write recovers the turn Core may have accepted. Required: a host that
-   * retries writes must say where that record lives.
-   */
   postOutcomes: WebPostOutcomes;
-  /**
-   * The memory tools' port: the owner's synced user memory. Omitted, the
-   * surface offers no memory tools; the endpoint passes it only while the
-   * memory sync rollout serves the chat's owner (CAN-6314).
-   */
   memory?: AgentMemoryPort<WebAgentActionHost>;
-  /** The admitted, paged read-only slice over resolver-authorized scopes. */
   memoryReads?: boolean;
   memoryWrites?: boolean;
-  /**
-   * Whether to offer earlier-chat search and excerpt beside the memory reads.
-   * Separate from `memoryReads`, whose admission reads the calling chat: no
-   * caller sets it while those web-core operations hold a standing refusal
-   * (CAN-5640), so the tools stay out of discovery.
-   */
   chatHistory?: boolean;
-  /**
-   * The grant of a managed delegation child calling the surface. The child
-   * gets only what the grant allows, and every other call is refused with
-   * `policy_blocked` (CAN-6302).
-   */
   delegatedChild?: DelegatedChildGrant;
 }): AgentActionSurface<WebAgentActionHost> {
   const baseCapabilities = webAgentActionCapabilities({
@@ -265,8 +199,6 @@ function createUnrestrictedWebSurface(
         receipts: options.receipts,
         watchers: options.watchers,
       }),
-      // Recognize the portable schema for conformance, while the cloud
-      // capability list keeps this type unsupported before dispatch.
       createExperimentsActionFamily({
         receipts: options.receipts,
         limits: options.limits,
@@ -287,11 +219,6 @@ function createUnrestrictedWebSurface(
             ),
         },
       }),
-      // A cloud chat has no window to navigate: `settings.open` answers a
-      // web settings link, and the gateway actions read but never change
-      // (CAN-6315). Without a port (the owner's rollout flag is off) the
-      // capability list drops the types before dispatch, and this port is
-      // never reached.
       createSettingsActionFamily({
         port: options.settings ?? {
           open: (): Promise<never> =>
@@ -303,29 +230,20 @@ function createUnrestrictedWebSurface(
             ),
         },
       }),
-      // Cloud chats have no pipeline executor: every run they start runs in
-      // the cloud, with no project (CAN-6339).
       createPipelinesActionFamily({
         receipts: options.receipts,
         capabilities,
         port: options.pipelines ?? createWebPipelinesPort(),
       }),
-      // The cloud runs the chat's task started (CAN-6339).
       createPipelineExecutionsActionFamily({
         capabilities,
         port: options.pipelineExecutions ?? createWebPipelineExecutionsPort(),
       }),
       createPullRequestActionFamily({ port: webPullRequestPort }),
-      // Code reviews posted as the GitHub App (CAN-6989).
       createPullRequestReviewActionFamily({ port: webPullRequestReviewPort }),
       createTranscriptReadActionFamily({
         port: options.transcripts ?? createWebTranscriptReadPort(),
       }),
-      // Discovery, reads, and the writes the cloud capability list offers
-      // (send, create a task, create a chat), each write behind the
-      // session's receipts and limits, a send's inline watchers through the
-      // chat watcher port. Steering and scheduling stay unsupported before
-      // dispatch.
       createProjectActionFamily(
         options.projects ?? createWebProjectReadPort(),
         options.projectWrites ??
@@ -343,8 +261,6 @@ function createUnrestrictedWebSurface(
         receipts: options.receipts,
       }),
     ],
-    // ScheduleWakeup is a write like the others: its retries replay from the
-    // session's receipts, and each new wakeup counts against its limits.
     watchers: createChatWatcherTools({
       capabilities,
       environment: port,
@@ -364,8 +280,6 @@ function createUnrestrictedWebSurface(
     }),
     pullRequestStatus:
       options.pullRequestStatus ?? createWebPullRequestStatusPort(),
-    // SaveMemory replays a retried call from the session's receipts; it
-    // starts no work, so it takes no agent action limits slot.
     ...(options.memory === undefined
       ? {}
       : {

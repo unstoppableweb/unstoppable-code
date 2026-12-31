@@ -6,15 +6,8 @@ import { openDirectSession } from './target';
 
 type Read<T> = { ok: true; value: T } | { ok: false; error: ToolError };
 
-/** A workspace's kind and one worktree's own `createdAt`, from a live read. */
 export type ConnectedWorkspaceFacts = {
-  /** `null` when the snapshot doesn't list the workspace or its kind. */
   type: 'single-repo' | 'multi-repo' | 'cowork' | null;
-  /**
-   * The computer's own `createdAt` string for the named worktree, unchanged,
-   * when it is one the hosted archive policy admits. Never re-serialized: the
-   * computer compares it exactly.
-   */
   worktreeCreatedAt: string | null;
 };
 
@@ -24,11 +17,6 @@ function workspaceType(value: unknown): ConnectedWorkspaceFacts['type'] {
     : null;
 }
 
-/**
- * The workspace's kind and, when `localWorktreeId` is given, that worktree's
- * `createdAt`, from a live `session.snapshot` read as `task_diff_get` checks
- * the kind.
- */
 export async function readConnectedWorkspaceFacts(
   remote: ResolvedRemote,
   localWorkspaceId: string,
@@ -63,11 +51,6 @@ export async function readConnectedWorkspaceFacts(
   );
 }
 
-/**
- * Whether the task's project has several repositories, from a live
- * `session.snapshot` read. The desktop reads a base branch per repository in
- * those projects.
- */
 export async function isMultiRepositoryWorkspace(
   remote: ResolvedRemote,
   localWorkspaceId: string,

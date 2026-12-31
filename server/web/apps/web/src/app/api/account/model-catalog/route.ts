@@ -23,10 +23,6 @@ export const GET = accountRoute('model-catalog', async (request: Request) => {
         };
       }),
       ...NATIVE_ONLY_MODELS,
-      // Paid cloud voices, so an enforcing organization can review them. The
-      // model policy card is this route's only consumer and offers none of
-      // these as chat models; unreviewed, they stay blocked and members get
-      // the free voice.
       ...CLOUD_SPEECH_MODELS.map((model) => ({
         id: model.id,
         label: model.label,

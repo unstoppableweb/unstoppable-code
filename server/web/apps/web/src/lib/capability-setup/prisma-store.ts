@@ -14,7 +14,10 @@ import { resolveTrackedWorkspaceAccess } from '@/lib/tracked-workspaces/tracked-
 import { isUuid } from '@/lib/uuid';
 import { visibleMembershipWhere } from '@/lib/teams/personal-organization';
 import { Prisma } from '../../../generated/client';
-import { CAPABILITY_SETUP_SUGGESTED_BOT_CANDIDATE_LIMIT } from '@canopy/protocol/canopy-core';
+import {
+  CAPABILITY_SETUP_SUGGESTED_BOT_CANDIDATE_LIMIT,
+  type IssueTrackerConnection,
+} from '@canopy/protocol/canopy-core';
 import { listConnectionStatuses } from '@/lib/mcp-connections/service';
 import { connectionBrandListsServer } from '@/lib/capabilities/connection-brand-eligibility';
 import {
@@ -33,11 +36,6 @@ import type {
   OrganizationItemRecord,
   RecommendedConnectorCandidatesStore,
 } from './service';
-
-// The hosted store behind the capability setup service (CAN-6236). Every
-// revision write is a compare-and-set on its own counter: the organization
-// defaults' `revision`, and a project's `capabilitySetupRevision`, never the
-// project manifest's `revision`.
 
 const OWNED_ITEMS_LIMIT = 500;
 
@@ -59,7 +57,6 @@ async function cleanOrganizationDismissals(
   after: unknown,
 ): Promise<void> {
   const defaults = { before, after };
-  // Projects inherit only what leaves the organization's own list.
   if (recommendationsLeaving(defaults, []).length === 0) return;
   const projects = await db.trackedWorkspace.findMany({
     where: { ownerOrganizationId: organizationId },
@@ -81,7 +78,6 @@ async function cleanOrganizationDismissals(
 
 export { lockOrganizationRecommendations, tryLockOrganizationRecommendations };
 
-/** Concurrent project access checks per member read. */
 const PROJECT_ACCESS_CONCURRENCY = 8;
 
 export function createPrismaRecommendedConnectorsStore(
@@ -153,7 +149,6 @@ export function createPrismaRecommendedConnectorsStore(
       });
     },
     async setDismissal(userId, scope, trackedWorkspaceId) {
-      // ON CONFLICT DO NOTHING: a concurrent Not now for the same row wins.
       await db.recommendedConnectorDismissal.createMany({
         data: [{ userId, ...scope, trackedWorkspaceId }],
         skipDuplicates: true,
@@ -194,10 +189,12 @@ function idsOf(
   ];
 }
 
-/**
- * The store over `db`: the shared client, or a transaction so a write and the
- * outcome its idempotency key replays commit together.
- */
+function storedTracker(
+  tracker: IssueTrackerConnection | null | undefined,
+): IssueTrackerConnection | typeof Prisma.DbNull | undefined {
+  return tracker === null ? Prisma.DbNull : tracker;
+}
+
 export function createPrismaCapabilitySetupStore(
   db: Prisma.TransactionClient,
 ): CapabilitySetupStore & RecommendedConnectorCandidatesStore {
@@ -222,14 +219,10 @@ export function createPrismaCapabilitySetupStore(
           where: { key: { in: [...keys] } },
           select: { key: true, name: true, logoUrl: true },
         }),
-        // Brand standing and connection fields in one statement, so one
-        // catalog state decides eligibility.
         getBrandCuratedMcpConnectionFieldsByKey(brandId, keys, db),
       ]);
       return rows.map((row) => {
         const entry = listed.get(row.key);
-        // The broker's hosted-path rule: desktop-only covers provider-only
-        // servers too (`curatedMcpDesktopOnly`).
         const desktopOnly = entry !== undefined && curatedMcpDesktopOnly(entry);
         return {
           ...row,
@@ -238,8 +231,6 @@ export function createPrismaCapabilitySetupStore(
         };
       });
     },
-    // On the root client, one RepeatableRead transaction; a caller that
-    // already holds a transaction reads in it.
     snapshot: (read) =>
       db === prisma
         ? prisma.$transaction(
@@ -264,10 +255,6 @@ export function createPrismaCapabilitySetupStore(
     },
 
     async lockRole(organizationId, userId) {
-      // Only a transaction holds the rows until its write commits. The
-      // organization row comes first: the first defaults insert takes its
-      // key-share lock for the foreign key, and a demotion locks it before
-      // the membership row, so every path takes them in that order.
       await db.$queryRaw`
         SELECT id FROM organizations WHERE id = ${organizationId} FOR KEY SHARE`;
       const rows = await db.$queryRaw<{ role: string }[]>`
@@ -324,6 +311,7 @@ export function createPrismaCapabilitySetupStore(
           connectorItems: true,
           recommendedConnectorItems: true,
           suggestedBotItems: true,
+          issueTracker: true,
           revision: true,
         },
       });
@@ -333,6 +321,7 @@ export function createPrismaCapabilitySetupStore(
           connectorItems: [],
           recommendedConnectorItems: [],
           suggestedBotItems: [],
+          issueTracker: null,
           revision: 0,
         }
       );
@@ -341,12 +330,6 @@ export function createPrismaCapabilitySetupStore(
     async organizationBots(organizationId, viewer, refs) {
       const wanted = refs?.filter((ref) => isUuid(ref.botId));
       if (wanted !== undefined && wanted.length === 0) return [];
-      // One statement decides which Bots a caller sees (CAN-9817):
-      // rule K joins the caller's membership row, so a membership revoked
-      // after an earlier role check, even in another statement of the same
-      // request, returns no Bot; rule S matches each ref's share version, so
-      // a Bot whose share stopped, moved or started again since the ref was
-      // approved is not returned for it.
       const rows = await db.customBot.findMany({
         where: {
           ownerType: 'ORGANIZATION',
@@ -414,7 +397,6 @@ export function createPrismaCapabilitySetupStore(
         select: { id: true },
       });
       if (!bot) return;
-      // The unique key keeps one row however often or concurrently it is set.
       await db.suggestedBotHide.createMany({
         data: [{ userId, organizationId, customBotId: bot.id }],
         skipDuplicates: true,
@@ -441,6 +423,7 @@ export function createPrismaCapabilitySetupStore(
         connectorItems: [...defaults.connectorItems],
         recommendedConnectorItems: [...defaults.recommendedConnectorItems],
         suggestedBotItems: [...defaults.suggestedBotItems],
+        issueTracker: storedTracker(defaults.issueTracker),
         updatedByUserId: userId,
       };
       const updated = await db.organizationCapabilityDefaults.updateMany({
@@ -457,8 +440,6 @@ export function createPrismaCapabilitySetupStore(
         return { ok: true, revision: expectedRevision + 1 };
       }
       if (expectedRevision !== 0) return { ok: false };
-      // No row yet: the first write creates it at revision 1. A concurrent
-      // first write loses on the unique organization id.
       try {
         await db.organizationCapabilityDefaults.create({
           data: { organizationId, ...data, revision: 1 },
@@ -480,6 +461,7 @@ export function createPrismaCapabilitySetupStore(
         select: {
           capabilitySetup: true,
           recommendedConnectorSetup: true,
+          capabilityIssueTracker: true,
           capabilitySetupRevision: true,
         },
       });
@@ -489,6 +471,7 @@ export function createPrismaCapabilitySetupStore(
           added: [],
           removed: [],
         },
+        issueTracker: row?.capabilityIssueTracker ?? null,
         revision: row?.capabilitySetupRevision ?? 0,
       };
     },
@@ -498,6 +481,7 @@ export function createPrismaCapabilitySetupStore(
       setup,
       expectedRevision,
       recommendedConnectorSetup,
+      issueTracker,
     ) {
       if (db === prisma)
         return prisma.$transaction((tx) =>
@@ -506,6 +490,7 @@ export function createPrismaCapabilitySetupStore(
             setup,
             expectedRevision,
             recommendedConnectorSetup,
+            issueTracker,
           ),
         );
       const owner = await db.trackedWorkspace.findUnique({
@@ -535,6 +520,7 @@ export function createPrismaCapabilitySetupStore(
         data: {
           capabilitySetup: setup,
           recommendedConnectorSetup,
+          capabilityIssueTracker: storedTracker(issueTracker),
           capabilitySetupRevision: { increment: 1 },
         },
       });
@@ -708,14 +694,11 @@ const CONNECTOR_STATUS: Record<
   DISCONNECTED: 'disconnected',
 };
 
-/** A personal connection reads as no organization's. */
 async function connectorRecords(
   db: Prisma.TransactionClient,
   rows: readonly ConnectorRow[],
 ): Promise<ConnectorRecord[]> {
   const mapped = rows.map((row) => {
-    // `connectedByUserId` is stamped when OAuth starts; only credit the person
-    // once a sign-in has actually succeeded (`connectedAt !== null`).
     const hasConnected = row.connectedAt !== null;
     return {
       id: row.externalId,

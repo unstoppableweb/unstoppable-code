@@ -16,7 +16,6 @@ import {
 } from './customizeRelated';
 import { customizeDiscoveryIdentity } from './customizeCopyIdentity';
 
-/** Kinds whose names are a user's own, masked in session replay. */
 const AUTHORED_KINDS: ReadonlySet<UnifiedPluginEntry['kind']> = new Set([
   'pipeline',
   'automation',
@@ -24,11 +23,6 @@ const AUTHORED_KINDS: ReadonlySet<UnifiedPluginEntry['kind']> = new Set([
   'agent',
 ]);
 
-/**
- * New Customize's Related section on every detail page, desktop and Portal:
- * `customizeRelatedEntries` over the host's entries, each opening its own
- * page. A failed read of those entries is said here, with its retry.
- */
 export function CustomizeRelatedSection({
   subject,
   entries,
@@ -37,13 +31,11 @@ export function CustomizeRelatedSection({
   failure,
   McpServerLogoComponent,
 }: {
-  /** The host's logo component, as its tiles use. */
   McpServerLogoComponent?: ComponentType<McpServerLogoProps>;
   subject: UnifiedPluginEntry | CustomizeRelatedSubject;
   entries: readonly UnifiedPluginEntry[];
   onOpenEntry: (entry: UnifiedPluginEntry) => void;
   loading?: boolean;
-  /** Some entries couldn't be read: said under the list. */
   failure?: ReactNode;
 }): JSX.Element {
   const related = useMemo(
@@ -61,7 +53,6 @@ export function CustomizeRelatedSection({
       emptyLabel="Nothing related yet."
       loading={loading}
       testId="customize-related-section"
-      // A partial read's failure, inside the section under its rows.
       footer={failure}
       items={related.map(({ entry, reason }) => ({
         key: entry.id,
@@ -69,7 +60,6 @@ export function CustomizeRelatedSection({
         ...(customizePublisherText(entry)
           ? {
               subtitle: customizePublisherText(entry),
-              // The tile's own replay class: a person's name is blocked.
               subtitleReplayClass: customizePublisherReplayClass(entry),
             }
           : {}),
@@ -78,7 +68,6 @@ export function CustomizeRelatedSection({
         kind: entry.kind,
         reason,
         privateTitle: AUTHORED_KINDS.has(entry.kind),
-        // The tile's logo chain and plate, at the row's size.
         logo: (
           <CustomizeEntryLogo
             entry={entry}
@@ -91,7 +80,6 @@ export function CustomizeRelatedSection({
     />
   );
   if (!failure || related.length > 0) return list;
-  // Nothing listed: the failure stands in the section alone.
   return (
     <div data-testid="customize-related-section">
       <ComponentSection title="Related">{failure}</ComponentSection>

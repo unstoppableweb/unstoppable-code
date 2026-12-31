@@ -30,12 +30,10 @@ function protocolVersionMeta(body: unknown): unknown {
   return body.params._meta[PROTOCOL_VERSION_META_KEY];
 }
 
-/** Returns whether a parsed JSON value is a JSON-RPC batch. */
 export function isBatch(body: unknown): body is unknown[] {
   return Array.isArray(body);
 }
 
-/** Classifies only tool calls accepted by the MCP SDK's request schemas. */
 export function classifyToolCall(
   body: unknown,
   headers: HeadersReader,
@@ -85,7 +83,6 @@ export function classifyToolCall(
   };
 }
 
-/** Selects the protocol revision recorded for a call in audit events. */
 export function protocolVersionOf(
   body: unknown,
   headers: HeadersReader,

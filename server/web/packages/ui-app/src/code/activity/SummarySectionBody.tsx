@@ -76,9 +76,7 @@ export function SummarySectionBody({
           presentation="summary-preview-open"
         >
           <div className="flex min-w-0 flex-col gap-1 wrap-anywhere">
-            <div className="text-s font-semibold fg-primary">
-              {summary.title}
-            </div>
+            <div className="text-s font-medium fg-primary">{summary.title}</div>
             <p
               className={`${REPLAY_BLOCK_CLASS} line-clamp-6 text-xs leading-5 fg-primary/70`}
             >

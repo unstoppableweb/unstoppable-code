@@ -3,7 +3,6 @@ jest.mock('@/lib/session-user', () => ({
   jsonError: (status: number, error: string) =>
     Response.json({ error }, { status }),
 }));
-// The route body under test; cloudRoute's own admission and tracing aren't.
 jest.mock('@/lib/observability/api-route', () => ({
   cloudRoute: (_name: string, handler: unknown) => handler,
 }));

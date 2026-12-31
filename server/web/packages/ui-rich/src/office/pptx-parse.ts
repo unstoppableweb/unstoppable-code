@@ -30,7 +30,6 @@ export const PPTX_PREVIEW_MAX_TEXT_BYTES = 8 * 1024 * 1024;
 const MAX_GROUP_DEPTH = 16;
 const MAX_NUMBERING_VALUE = 32_767;
 
-/** 16:9 default used when `p:sldSz` is missing or implausible. */
 const DEFAULT_SLIDE_WIDTH = 12_192_000;
 const DEFAULT_SLIDE_HEIGHT = 6_858_000;
 const MAX_SLIDE_EMU = 51_206_400;
@@ -64,25 +63,21 @@ export type PptxTextAlign = 'left' | 'center' | 'right' | 'justify';
 export interface PptxParagraph {
   readonly runs: readonly PptxTextRun[];
   readonly align: PptxTextAlign;
-  /** Left margin in EMU. */
   readonly indent: number;
   readonly bullet?: string;
   readonly lineSpacing?: number;
   readonly spaceBeforePt: number;
   readonly spaceAfterPt: number;
-  /** Font size used for the line height of an empty paragraph. */
   readonly emptySizePt: number;
 }
 
 export interface PptxTextBody {
   readonly paragraphs: readonly PptxParagraph[];
   readonly anchor: 'top' | 'middle' | 'bottom';
-  /** Insets in EMU: left, top, right, bottom. */
   readonly insets: readonly [number, number, number, number];
   readonly wrap: boolean;
 }
 
-/** Position and size in EMU relative to the slide's top-left corner. */
 export interface PptxBox {
   readonly x: number;
   readonly y: number;
@@ -189,7 +184,6 @@ function relsPathFor(partPath: string): string {
   return `${partPath.slice(0, slash + 1)}_rels/${partPath.slice(slash + 1)}.rels`;
 }
 
-/** Lazily expanded, parsed parts of an admitted presentation package. */
 class PresentationPackage {
   private readonly entries: Map<string, OfficeArchiveEntry>;
   private readonly xmlCache = new Map<string, Element | undefined>();
@@ -248,7 +242,6 @@ class PresentationPackage {
     return undefined;
   }
 
-  /** Data URL for a supported raster image within the shared image budget. */
   imageDataUrl(partPath: string | undefined): string | undefined {
     if (partPath === undefined) return undefined;
     const extension = partPath
@@ -292,7 +285,6 @@ function base64(bytes: Uint8Array): string {
   return parts.join('');
 }
 
-/** Maps a group's child coordinate space into slide EMU. */
 interface Transform {
   readonly offsetX: number;
   readonly offsetY: number;
@@ -380,7 +372,6 @@ interface PlaceholderShape {
   readonly shape: Element;
 }
 
-/** Master/layout context shared by every slide that uses a layout. */
 interface LayoutContext {
   readonly theme: PptxThemeContext;
   readonly layout?: Element;
@@ -391,7 +382,6 @@ interface LayoutContext {
   readonly masterPlaceholders: readonly PlaceholderShape[];
 }
 
-/** One part whose shapes are being walked, for relationship lookups. */
 interface PartContext {
   readonly partPath: string;
   readonly isSlide: boolean;
@@ -461,7 +451,6 @@ function placeholderTextStyle(
   return child(styles, 'otherStyle');
 }
 
-/** Ordered text-style sources for a shape, most specific first. */
 interface TextStyleSources {
   readonly listStyles: readonly (Element | undefined)[];
   readonly layoutPlaceholder?: Element;
@@ -666,8 +655,6 @@ function readTextBody(
         runs.push(run);
       }
     }
-    // Empty paragraphs retain only their line-height size. Resolving an unused
-    // font family here would repeatedly scan large inherited typeface strings.
     const emptySizePt = resolveSize(child(paragraph, 'endParaRPr'));
     const align =
       ALIGNMENTS.get(firstAttr(paragraphSources, 'algn') ?? 'l') ?? 'left';
@@ -754,7 +741,6 @@ const FILL_ELEMENTS: ReadonlySet<string> = new Set([
   'grpFill',
 ]);
 
-/** Solid colour for a shape property list, `null` for an explicit no-fill. */
 function readFill(
   properties: Element | undefined,
   theme: PptxThemeContext,
@@ -817,7 +803,6 @@ interface PresentationBudget {
   textBytes: number;
 }
 
-/** Charge nested content before it is appended, including inherited copies. */
 class SlideBudget {
   private nodes = 0;
 
@@ -920,7 +905,6 @@ class SlideWalker {
 
   private shape(node: Element, part: PartContext, transform: Transform): void {
     const placeholder = readPlaceholder(node);
-    // Layout and master placeholders are authoring prompts, not content.
     if (placeholder && !part.isSlide) return;
     const { theme } = this.context;
     const inherited = this.inherited(placeholder);
@@ -1158,7 +1142,6 @@ function slideDimension(value: number | undefined, fallback: number): number {
 const encoder = new TextEncoder();
 
 export function parsePptxPresentation(bytes: ArrayBuffer): PptxParseResult {
-  // Parts are expanded lazily; each expansion re-verifies its declared size.
   const presentation = new PresentationPackage(
     assertOfficeArchive(bytes, 'pptx'),
   );

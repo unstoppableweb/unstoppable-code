@@ -28,7 +28,6 @@ const KIND_META: Record<
   },
 };
 
-/** Stable filter/tab order, independent of publish order. */
 const KIND_ORDER: readonly CardKind[] = ['skill', 'run', 'plan', 'pipeline'];
 
 function CardShell({
@@ -107,7 +106,6 @@ function ArtifactCard({
       </CardShell>
     );
   }
-  // plan | pipeline → detail page
   const href = `/profile/${encodeURIComponent(username)}/artifacts/${encodeURIComponent(
     card.id,
   )}`;
@@ -125,19 +123,10 @@ function ArtifactCard({
 }
 
 interface PublicArtifactCardsProps {
-  /**
-   * Cards whose descriptions are already plain text: the server flattens them
-   * with `withPlainTextArtifactDescriptions` before they reach this client grid.
-   */
   artifacts: PublicProfileArtifactCard[];
   username: string;
 }
 
-/**
- * Grid of published artifacts with per-type icons. Hidden when empty. When more
- * than one kind is featured, a pill filter (All + one per present kind) lets
- * visitors narrow the grid; a single-kind profile shows no filter.
- */
 export function PublicArtifactCards({
   artifacts,
   username,
@@ -153,14 +142,11 @@ export function PublicArtifactCards({
   }
 
   const showFilters = presentKinds.length > 1;
-  // Guard against a stale filter if the set changes underneath us.
   const active =
     filter !== 'all' && presentKinds.includes(filter) ? filter : 'all';
   const visible =
     active === 'all' ? artifacts : artifacts.filter((a) => a.kind === active);
 
-  // Column count tracks the visible count (capped at 3) so 1 card fills the row,
-  // 2 cards split it, and 3+ flow as thirds. Static class strings for Tailwind.
   const gridCols =
     visible.length === 1
       ? 'grid-cols-1'

@@ -20,7 +20,6 @@ const SEARCH_RING = {
   match: 'ring-1 ring-line-attention/60',
 } as const;
 
-/** Node chrome shared by plan diagrams. Geometry comes from the layout engine. */
 export function DiagramNodeSurface({
   kind = 'detail',
   width,
@@ -118,7 +117,6 @@ export function WorkflowNodeSection({
   );
 }
 
-/** Sortable workflow editor card, with selection independent of drag geometry. */
 export function WorkflowEditorJob({
   selected,
   ...props

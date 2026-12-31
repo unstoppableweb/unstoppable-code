@@ -1,9 +1,3 @@
-// CAN-6492: a delegation transcript target reads the delegate's own chat.
-// It pages newest first by an opaque cursor bound to that delegation, and
-// only the parent chat's owner reads it: a recipient of the shared parent, a
-// delegation the parent didn't start and a child row the caller doesn't own
-// are all not_found. The chat access, the delegate lookup and the
-// conversation reads are faked at their module boundaries.
 const mockChatInScope = jest.fn();
 const mockFindDelegate = jest.fn();
 const mockResolveAccess = jest.fn();
@@ -58,7 +52,6 @@ function rows(count: number): TranscriptHistory['messages'] {
   }));
 }
 
-/** Core's snapshot of `count` rows, holding the window it was asked for. */
 function history(count: number, window?: HistoryWindow): TranscriptHistory {
   const limit = window?.limit ?? 100;
   const from = window?.offset ?? Math.max(0, count - limit);
@@ -165,8 +158,6 @@ describe('delegation transcript targets (CAN-6492)', () => {
           cursor,
         }),
       ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
-    // Refused before anything was opened: the cursor names no other chat to
-    // read (REG-3112 reads the window a cursor names, so it is checked first).
     expect(opened).toEqual([]);
   });
 

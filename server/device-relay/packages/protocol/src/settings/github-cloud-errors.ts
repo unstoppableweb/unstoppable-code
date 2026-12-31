@@ -1,27 +1,3 @@
-// ---------------------------------------------------------------------------
-// "GitHub for cloud" typed errors (REG-3020).
-//
-// Moved verbatim from `apps/web/src/lib/github/cloud-connection-errors.ts`,
-// which re-exports it, so the shared GitHub settings UI, desktop, and the web
-// routes share one table. Browser-safe: no imports. The service throws only these codes for
-// expected outcomes; the routes serialize them as exactly `{ error, code }`
-// with the status below, and the client maps an allowlisted `code` to its own
-// copy (an arbitrary body carrying a string `code` is never displayed as-is).
-// Messages are fixed safe copy: never a provider message, token or nonce.
-//
-// Durable effects per code (enforced by the service, documented here):
-// - disconnected: none.
-// - needs-reauth: generation-fenced NEEDS_REAUTH only with current credential
-//   evidence; otherwise (another verified GitHub identity, an unconfirmed
-//   refresh rejection) none, and the user is offered Reconnect.
-// - needs-install: target-specific; never a global authorization failure.
-// - adoption-pending: retry adoption; never ask to reinstall merely because
-//   Core is unavailable.
-// - state-invalid / installation-not-visible: no target or adoption mutation.
-// - operation-superseded: no stale mutation; refresh the projection.
-// - rate-limited / unavailable: no connection change.
-// ---------------------------------------------------------------------------
-
 export const GITHUB_CLOUD_ERROR_CODES = [
   'github-cloud-disconnected',
   'github-cloud-needs-reauth',
@@ -77,14 +53,9 @@ export function isGitHubCloudErrorCode(
   return GITHUB_CLOUD_ERROR_CODES.some((code) => code === value);
 }
 
-/** An expected, typed outcome of the connection service. */
 export class GitHubCloudConnectionError extends Error {
   readonly code: GitHubCloudErrorCode;
   readonly status: GitHubCloudErrorStatus;
-  /**
-   * The canopy.json child repository (`owner/name`) a multi-repo project
-   * failure is about (REG-3023); repository routes return it as a detail.
-   */
   readonly repositoryFullName?: string;
 
   constructor(
@@ -112,17 +83,12 @@ export interface GitHubCloudErrorBody {
   code: GitHubCloudErrorCode;
 }
 
-/** The route response body: the fixed safe copy and the code, nothing else. */
 export function toGitHubCloudErrorBody(
   error: GitHubCloudConnectionError,
 ): GitHubCloudErrorBody {
   return { error: GITHUB_CLOUD_ERROR_COPY[error.code], code: error.code };
 }
 
-/**
- * The allowlisted code of an untrusted error body, or null. Display the local
- * copy for it; never the body's own `error` text.
- */
 export function readGitHubCloudErrorCode(
   body: unknown,
 ): GitHubCloudErrorCode | null {

@@ -56,11 +56,6 @@ import { isMultiRepositoryWorkspace } from './connected-workspace';
 import { loadConnectedTask, resolveConnectedTaskIdentity } from './projection';
 import { remoteAgentReads } from './target';
 
-/**
- * `task_update` on a computer connected directly for agents (CAN-7445): one
- * direct write step per field in contract order (title, group, hidden,
- * baseBranch); see `applyConnectedTaskUpdateFields` for the group algorithm.
- */
 const OPERATION = 'task_update';
 const SUCCESS_TEXT = 'Updated the task fields.';
 const STALE_SUMMARY_TEXT =
@@ -133,8 +128,6 @@ function invalidForKind(
   input: HostTaskUpdateInput,
   kind: SavedTaskTarget['kind'],
 ): ToolError | null {
-  // The hosted policy refuses these values locally, so checking them here
-  // keeps a refused field from following fields that were already written.
   if (
     (typeof input.title === 'string' && !isHostedName(input.title)) ||
     (input.group?.name !== undefined && !isHostedName(input.group.name))
@@ -159,7 +152,6 @@ function invalidForKind(
       'Hidden and base branch fields apply only to worktree tasks.',
     );
   }
-  // The desktop prunes hidden worktrees from sidebar groups.
   if (kind === 'worktree' && input.hidden === true && input.group) {
     return toolError(
       'invalid_argument',
@@ -338,8 +330,6 @@ async function resolveCurrentTask(
     loaded.value.project,
   );
   if (!authorized.ok) return authorized;
-  // The desktop reads a base branch per repository in these projects, so one
-  // value would report success and change nothing.
   if (input.baseBranch !== undefined) {
     const multiRepository = await isMultiRepositoryWorkspace(
       active.remote,
@@ -650,8 +640,6 @@ async function run(
       claimToken = null;
       return errorResult(fieldResults.failure);
     }
-    // An older computer refuses the new channels before any write. The
-    // receipt keeps the refused steps, so a same-key retry answers the same.
     if (
       fieldResults.hostOutdated === true &&
       !Object.values(fieldResults.fields).includes('applied')
@@ -740,9 +728,7 @@ async function run(
           operationKey: input.idempotencyKey,
           claimToken,
         });
-      } catch {
-        // Keep the original receipt for same-key reconciliation.
-      }
+      } catch {}
     }
     if (error instanceof ConnectedCommandEnvelopeConflictError) {
       return errorResult(conflict());

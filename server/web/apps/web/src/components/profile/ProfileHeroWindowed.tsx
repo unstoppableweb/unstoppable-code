@@ -5,7 +5,6 @@ import type { ProfileSubscriptionLineup } from '@canopy/protocol/profile';
 import { ProfileHero } from './ProfileHero';
 import { useProfileWindow, type StatsWindow } from './ProfileWindowContext';
 
-/** The window-varying hero figures for a single time window. */
 export interface ProfileHeroBundle {
   tokens: number;
   orchestratedUsd: number | null;
@@ -17,16 +16,10 @@ interface ProfileHeroWindowedProps {
   lifetime: ProfileHeroBundle;
   recent: ProfileHeroBundle;
   week: ProfileHeroBundle;
-  /** All-time subscription pills — constant across windows. */
   subscriptionLineup: ProfileSubscriptionLineup | null;
   brandDisplayName: string;
 }
 
-/**
- * Selects the lifetime, recent, or week hero figures from the shared profile
- * window and renders the presentational {@link ProfileHero}. The subscription
- * pills stay all-time regardless of the selected window.
- */
 export function ProfileHeroWindowed({
   lifetime,
   recent,

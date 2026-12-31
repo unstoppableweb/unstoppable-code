@@ -11,11 +11,6 @@ interface TranscriptSessionPageProps {
   params: Promise<{ orgId: string; sessionId: string }>;
 }
 
-/**
- * `/organization/[orgId]/transcripts/sessions/[sessionId]`: one session.
- * Owners only. Page data is the header and the session ID; the transcript
- * loads on mount, so rendering this route never records a view by itself.
- */
 export default async function TranscriptSessionPage({
   params,
 }: TranscriptSessionPageProps): Promise<JSX.Element> {

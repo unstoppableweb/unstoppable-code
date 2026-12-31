@@ -1,15 +1,5 @@
 'use client';
 
-/**
- * When a Bot schedule repeats, picked from a preset (CAN-10489 slice 3,
- * CAN-10511): Every hour on the hour, Every day, Every weekday, Every week on
- * one day, at a time, or Custom, which shows the host's own cron field. The
- * cron text is the schedule and the presets are a view over it: each writes
- * through `cronForPreset`, and the preset shown is read back from the text
- * with `presetForCron`, so a saved schedule opens on its preset and any other
- * cron opens as Custom with its text unchanged. Presentational: the host
- * keeps the text and works out the next run.
- */
 import { useState, type JSX, type ReactNode } from 'react';
 import {
   FormField,
@@ -40,7 +30,6 @@ const DAY_OPTIONS: readonly SelectOption[] = COPY.days.map((label, day) => ({
   label,
 }));
 
-/** A new preset's time and day when the current one has none. */
 const DEFAULT_TIME = { hour: 9, minute: 0 } as const;
 const DEFAULT_DAY = 1;
 
@@ -64,7 +53,6 @@ function timeOf(preset: SchedulePreset): { hour: number; minute: number } {
   }
 }
 
-/** A preset of `kind` that keeps the time and day it has in common. */
 function presetOfKind(
   kind: Exclude<SchedulePresetKind, 'custom'>,
   current: SchedulePreset,
@@ -86,21 +74,10 @@ function presetOfKind(
 }
 
 export interface BotSchedulePresetPickerProps {
-  /** The schedule's five-field cron, as the host keeps it. */
   readonly expression: string;
-  /** Writes a preset's cron; never called for Custom, which keeps the text. */
   readonly onExpressionChange: (expression: string) => void;
-  /**
-   * The host's time choices (`HH:MM`): every quarter hour plus `keep`, so a
-   * saved time off the quarter hour stays selectable.
-   */
   readonly timeOptions: (keep: string) => readonly SelectOption[];
-  /**
-   * Which zone the times are in, as the host knows it: the computer's,
-   * named (`BOT_SCHEDULES_COPY.timeZone`), or the cloud's.
-   */
   readonly timeZoneNote: string;
-  /** The host's cron field (and its generator), shown for Custom. */
   readonly custom: ReactNode;
   readonly disabled?: boolean;
   readonly testIdPrefix?: string;
@@ -115,10 +92,6 @@ export function BotSchedulePresetPicker({
   disabled = false,
   testIdPrefix = 'bot-schedule-preset',
 }: BotSchedulePresetPickerProps): JSX.Element {
-  // Once Custom is picked, or typed in, it stays until a preset is, so a
-  // cron typed through a shape a preset could show (`0 9 * * 1` on the way
-  // to `0 9 * * 1,3`) isn't swapped for it mid-typing. Read from typing, not
-  // from the first cron: a form can mount before its saved cron arrives.
   const [customChosen, setCustomChosen] = useState(false);
   const read = presetForCron(expression);
   const preset: SchedulePreset = customChosen
@@ -184,8 +157,6 @@ export function BotSchedulePresetPicker({
         </FormField>
       ) : null}
       {preset.kind === 'custom' ? (
-        // Typing anywhere in the host's cron field keeps Custom; the box
-        // adds nothing to the layout.
         <div
           className="contents"
           data-testid={`${testIdPrefix}-custom`}

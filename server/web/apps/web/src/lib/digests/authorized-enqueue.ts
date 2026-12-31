@@ -14,11 +14,6 @@ export interface RequestAuthorizedOrgDigestInput {
   idempotency?: DigestRequestIdempotencyContext;
 }
 
-/**
- * Compose the existing organization route's editor gate and digest enqueue for
- * direct-service callers. The role check intentionally does not require Teams;
- * billing eligibility and spendable credits remain in the enqueue service.
- */
 export async function requestAuthorizedOrgDigest(
   input: RequestAuthorizedOrgDigestInput,
 ): Promise<RequestOnDemandDigestResult> {

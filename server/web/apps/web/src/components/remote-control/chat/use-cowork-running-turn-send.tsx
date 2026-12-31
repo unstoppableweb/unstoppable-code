@@ -19,29 +19,15 @@ import {
 
 type CoworkChat = WebRunningTurnSendInputs['chat'];
 
-/** What a Cowork composer shows and sends while the chat's turn runs. */
 export interface CoworkRunningTurnSend {
-  /** What a send now does to the running turn, for the placeholder and tip. */
   readonly mode: SendWhileRunning;
-  /** The tip's "When a turn is running" picker, bound to the account. */
   readonly toggle: ReactNode;
-  /**
-   * The steer request for a send pressed now, decided from the live choice,
-   * the computer's live session and the chat's live summary; undefined
-   * when the send queues.
-   */
   readonly intentForSend: (
     chat: CoworkChat,
     sendsInFlight: number,
   ) => RunningTurnSteerIntent | undefined;
 }
 
-/**
- * The web Cowork composer's running-turn send wiring (CAN-10289): the
- * account's "When a turn is running" choice, read again when the window
- * regains focus, and whether the selected computer's session takes a steer
- * request. Every unknown queues; the computer still decides.
- */
 export function useCoworkRunningTurnSend(
   chat: CoworkChat,
 ): CoworkRunningTurnSend {

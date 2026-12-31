@@ -1,34 +1,3 @@
-// ---------------------------------------------------------------------------
-// Cloud run recovery controls through the web core (CAN-6214, plan CP-21).
-//
-// The CAN-4141 operations act on a cloud run as they act on a local one:
-//
-// - `worker.pipeline.execution.resume`: a paused run, with pause answers
-//   checked as the executor checks them (`validatePauseInputAnswerErrors`,
-//   `@canopy/pipeline-interop/pause-input-validation`) against the run's
-//   pending pauses before anything reaches its runner.
-// - `worker.pipeline.execution.retry`: `failed_only` reruns failed work in
-//   place on the run's runner; `from_start` (rerun, start over) runs the
-//   pinned snapshot again as a new run, admitted as a start is.
-// - `worker.pipeline.matrixJob.retry` and `worker.pipeline.matrixVariant.cancel`
-//   on the run's runner.
-//
-// Resume, retry and rerun pass the replay fence first (`authorizeReplay`,
-// CAN-3568 parity). A control that reaches a runner goes to the one this
-// pod holds for the run (`cloud-runner-registry.ts`), keyed by its request
-// id. A live run whose runner is not held here, a runner that does not serve
-// the control yet (CP-72, CAN-6103) and an ended run, which only the run
-// supervisor (CP-19) can bring back in place, are refused
-// `worker.pipeline.launchUnavailable`; rerun works for any run.
-//
-// Each control claims its request id first, as a `core.pipeline.control`
-// child of its run receipted by the caller and request id, so a request with
-// the same id and other params is refused before anything acts, and a resend
-// replays the recorded answer. A receipt left `running` (a lost answer, a
-// transient failure) runs the control again under the same id, which the
-// runner and the rerun deduplicate, and is finished then.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import {
@@ -65,23 +34,13 @@ import { cloudRunExecution } from './cloud-run-projection';
 import type { CloudRunReads } from './cloud-run-reads';
 import type { WebCoreOperationView } from './run-records';
 
-/** The operation kind of a recorded control, as desktop records it. */
 export const WEB_CORE_PIPELINE_CONTROL_KIND = 'core.pipeline.control';
 
-/** Where answered controls are recorded; the run records by default. */
-/** A control's answer, as its receipt keeps it. */
 export type CloudRunControlAnswer =
   | { readonly ok: true; readonly result: WorkerPipelineControlResult }
   | { readonly ok: false; readonly error: CanopyErrorPayload };
 
-/** Where controls are receipted; the run records by default. */
 export interface CloudRunControlReceipts {
-  /**
-   * Claims the caller's request id for this control before it acts, as a
-   * `running` receipt under its run. A claim already made answers that
-   * receipt instead (`created: false`); one made with other params is
-   * refused, before anything is applied.
-   */
   claim(input: {
     readonly run: WebCoreOperationView;
     readonly caller: string;
@@ -92,7 +51,6 @@ export interface CloudRunControlReceipts {
     readonly operation: WebCoreOperationView;
     readonly created: boolean;
   }>;
-  /** Records the answer on a claimed receipt; answers the recorded one. */
   finish(input: {
     readonly operation: WebCoreOperationView;
     readonly answer: CloudRunControlAnswer;
@@ -104,7 +62,6 @@ export interface CloudRunControlDeps {
   readonly reads: CloudRunReads;
   readonly runners: CloudRunRunners;
   readonly receipts: CloudRunControlReceipts;
-  /** The run service's replay fence and rerun (`cloud-run-service.ts`). */
   readonly replay: {
     authorize(
       session: WebCoreSession,
@@ -123,21 +80,12 @@ export interface CloudRunControlDeps {
     ): Promise<{ readonly operation: WebCoreOperationView }>;
   };
   readonly now: () => Date;
-  /** How long a control may wait for the runner before it is retried. */
   readonly runnerTimeoutMs: number;
-  /**
-   * Keeps a resume of a paused run that has no sandbox for the run
-   * supervisor (CAN-6619), which resumes the run on a new incarnation with
-   * it. Answers false when the run is not waiting that way; the control is
-   * then refused as before.
-   */
   readonly deferResume?: (
     run: WebCoreOperationView,
     params: WorkerPipelineExecutionResumeParams,
-    /** Who asked: a resume is kept, and replayed, for its caller only. */
     caller: string,
   ) => Promise<boolean>;
-  /** Whether this caller's resume with this id was already kept. */
   readonly resumeReplayed?: (
     run: WebCoreOperationView,
     requestId: string,
@@ -158,21 +106,12 @@ function controlFailed(message: string): WebCoreError {
   });
 }
 
-/** The typed refusal for a control no runner can take for this run now. */
 export function cloudRunRunnerUnavailable(message: string): WebCoreError {
   return refuse('failed_precondition', message, {
     code: 'worker.pipeline.launchUnavailable',
   });
 }
 
-/**
- * A refusal from the replay fence or the rerun (`cloud-run-service.ts`), on
- * the control's own error contract (`WorkerPipelineControlErrorSchema`):
- * permission and not-found refusals are the run not found to the caller,
- * a definition or source that can't be read now is a keyed retry, and any
- * other is `worker.pipeline.controlFailed`, with the fence's code kept in
- * `details`.
- */
 function asControlRefusal(error: WebCoreError): WebCoreError {
   const { kind, message, code, details } = error.payload;
   const reason: Record<string, CanopyJsonValue> =
@@ -205,7 +144,6 @@ function asControlRefusal(error: WebCoreError): WebCoreError {
   );
 }
 
-/** Runs the replay fence or the rerun, with its refusals on the control's contract. */
 async function fenced<T>(call: () => Promise<T>): Promise<T> {
   try {
     return await call();
@@ -215,17 +153,12 @@ async function fenced<T>(call: () => Promise<T>): Promise<T> {
   }
 }
 
-/** Errors that leave a control's outcome open: it may be sent again. */
 const TRANSIENT_KINDS: ReadonlySet<CanopyErrorPayload['kind']> = new Set([
   'unavailable',
   'deadline_exceeded',
   'cancelled',
 ]);
 
-/**
- * A runner's answer to a control it does not serve: an older runner (before
- * CP-72, CAN-6103) refuses the method instead of running it.
- */
 export function isUnservedControlRefusal(error: CanopyErrorPayload): boolean {
   return (
     error.kind === 'capability_unavailable' ||
@@ -240,14 +173,6 @@ export interface PauseAnswerProblem {
   readonly message: string;
 }
 
-/**
- * Checks pause answers against the run's pending pauses as the executor's
- * `applyPauseResponses` does: one answer per pause, only to a pause still
- * pending (by its exact checkpoint when named), no answers to a pause that
- * asks none, and each request's fields filled with their defaults and
- * valid. `stale` names answers to pauses no longer pending. A request too
- * large to cross is checked by the runner alone.
- */
 export function checkCloudRunPauseResponses(
   pending: readonly WorkerPipelinePauseDetail[],
   responses: readonly WorkerPipelinePauseResponse[],
@@ -333,7 +258,6 @@ export interface CloudRunControls {
 export function createCloudRunControls(
   deps: CloudRunControlDeps,
 ): CloudRunControls {
-  /** Races the runner's answer against the timeout. */
   async function onRunner(
     control: CloudRunnerControl,
     runner: NonNullable<ReturnType<CloudRunRunners['runnerOf']>>,
@@ -371,7 +295,6 @@ export function createCloudRunControls(
     }
   }
 
-  /** The control's answer, before it is recorded. */
   async function answer(
     session: WebCoreSession,
     run: WebCoreOperationView,
@@ -449,16 +372,10 @@ export function createCloudRunControls(
         'The pauses this resume answers are no longer current.',
       );
     };
-    // A paused run whose sandbox was released has no runner to take the
-    // resume: the supervisor resumes it on a new incarnation. Its record is
-    // what says it is paused; the runner's last report may predate a host
-    // loss and still say running.
     const deferrable =
       deps.deferResume !== undefined &&
       run.record.status === 'paused' &&
       deps.runners.runnerOf(run.record.operationId) === null;
-    // A resume already kept is answered again before any check of the run,
-    // which may have moved on since: resumed, ended, or reattached.
     if (
       deps.resumeReplayed !== undefined &&
       (await deps.resumeReplayed(run, params.requestId, caller))
@@ -542,8 +459,6 @@ export function createCloudRunControls(
           params: request.params,
         }),
       );
-      // Claimed before anything is applied: two requests with one id and
-      // different params can't both act.
       const claimed = await deps.receipts.claim({
         run,
         caller: session.principalId,
@@ -562,16 +477,11 @@ export function createCloudRunControls(
         const refused = CanopyErrorPayloadSchema.safeParse(record.error);
         if (record.status === 'failed' && refused.success)
           throw new WebCoreError(refused.data);
-        // Still `running`: its answer was lost, or it is being applied now.
-        // The control runs again under its request id, which the runner and
-        // the rerun deduplicate, and finishes the receipt.
       }
       let result: WorkerPipelineControlResult;
       try {
         result = await answer(session, run, request);
       } catch (error) {
-        // A refusal is the answer; an open outcome leaves the receipt
-        // `running`, so a resend with the same id completes it.
         if (
           error instanceof WebCoreError &&
           !TRANSIENT_KINDS.has(error.payload.kind)
@@ -598,7 +508,6 @@ export function createCloudRunControls(
 
 const DEFINITIONS = WORKER_PIPELINE_INSTRUCTION_DEFINITIONS;
 
-/** The production controls: the run records, the run service and this pod's runners. */
 async function productionControls(): Promise<CloudRunControls> {
   const [records, service, registry, reads] = await Promise.all([
     import('@/lib/web-core/run-records'),
@@ -624,7 +533,6 @@ async function productionControls(): Promise<CloudRunControls> {
             now,
           });
         } catch (error) {
-          // The receipt holds this request id with other params.
           if (
             error instanceof records.WebCoreRunRecordError &&
             error.code === 'conflict'
@@ -647,7 +555,6 @@ async function productionControls(): Promise<CloudRunControls> {
                 }),
           });
         } catch (error) {
-          // A concurrent resend finished it first: its answer stands.
           if (
             error instanceof records.WebCoreRunRecordError &&
             error.code === 'conflict'
@@ -696,13 +603,11 @@ async function productionControls(): Promise<CloudRunControls> {
 }
 
 let production: Promise<CloudRunControls> | null = null;
-/** Loaded on first use: the records bring the persistence layer. */
 export function webCoreCloudRunControls(): Promise<CloudRunControls> {
   production ??= productionControls();
   return production;
 }
 
-/** A keyed control call: its `_meta` is the wire key; the request id receipts it. */
 function withoutMeta<Params extends { readonly _meta: unknown }>(
   params: Params,
 ): Omit<Params, '_meta'> {
@@ -715,7 +620,6 @@ const RETRY = DEFINITIONS['worker.pipeline.execution.retry'];
 const MATRIX_RETRY = DEFINITIONS['worker.pipeline.matrixJob.retry'];
 const VARIANT_CANCEL = DEFINITIONS['worker.pipeline.matrixVariant.cancel'];
 
-/** The control operations, keyed as `CORE_PIPELINE_CLOUD_RUN_OPERATIONS` names them. */
 export function cloudRunControlOperations(
   controls: () => Promise<CloudRunControls>,
 ): {

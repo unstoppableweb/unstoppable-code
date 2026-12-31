@@ -51,9 +51,7 @@ import {
   receiptPostOutcomes,
 } from './web-receipt-store';
 
-/** Largest JSON-RPC message accepted; agent action payloads are small. */
 export const AGENT_ACTIONS_MCP_MAX_BODY_BYTES = 64 * 1024;
-/** Requests one chat session may make per minute. */
 const SESSION_REQUESTS_PER_MINUTE = 240;
 
 const NOT_OWNER_TURN_MESSAGE =
@@ -64,13 +62,6 @@ const PROMPTER_UNAVAILABLE_MESSAGE =
 const TURN_UNAVAILABLE_MESSAGE =
   'The running turn could not be identified, so nothing was changed. Try the same call again.';
 
-/**
- * The tool arguments with every id spelled canonically. Cloud chat, task,
- * project, and watcher ids are UUIDs, which the database matches in any
- * case; canonicalising each `…Id` / `…Ids` value once, here, makes every
- * comparison the actions make (a chat messaging itself, a watcher on its
- * own chat) see the id the database would.
- */
 export function canonicalAgentActionArgs(value: unknown, key = ''): unknown {
   if (typeof value === 'string') {
     return /Ids?$/.test(key) && isUuid(value) ? canonicalizeUuid(value) : value;
@@ -89,12 +80,6 @@ export function canonicalAgentActionArgs(value: unknown, key = ''): unknown {
   return value;
 }
 
-/**
- * Whether a tool call only reads, by its classified effect. Anything else,
- * including an action type nothing classifies, may write under the running
- * turn's identity and runs only once Core has named that turn. A retired
- * action is only refused, so its refusal never waits on a running turn.
- */
 export function isReadOnlyAgentActionCall(
   key: AgentActionToolKey,
   args: unknown,
@@ -116,20 +101,10 @@ export function isReadOnlyAgentActionCall(
   );
 }
 
-/**
- * The agent surface session for one authenticated request. `memory` offers
- * the memory tools, `feed` the Feed tools and `settings` the account settings
- * actions; the caller evaluates the owner's rollout flags.
- */
 export function createAgentActionMcpSession(
   host: WebAgentActionHost,
   signal?: AbortSignal,
   options: {
-    /**
-     * Whether the cloud agent memory rollout and memory sync serve the chat's
-     * owner, which offers the memory tools over their synced user memory
-     * (CAN-6314).
-     */
     readonly memory?: boolean;
     readonly memoryWrites?: boolean;
     readonly feed?: boolean;
@@ -157,12 +132,9 @@ export function createAgentActionMcpSession(
       : {}),
     ...(options.feed === true ? { feed: createWebFeedPort() } : {}),
     ...(options.settings === true ? { settings: createWebSettingsPort() } : {}),
-    // A delegated child gets only what its grant allows (CAN-6302).
     ...(host.delegation === undefined
       ? {}
       : { delegatedChild: host.delegation.grant }),
-    // The delegation tools (CAN-6301): DelegateTask and its controls for a
-    // chat that may delegate, RequestSteering for a delegate.
     ...(host.managedDelegation
       ? {
           managedDelegation: {
@@ -179,13 +151,6 @@ export function createAgentActionMcpSession(
     tools: () => surface.toolDefinitions(),
     call: async (key, rawArgs, meta): Promise<AgentActionToolResult> => {
       const args = canonicalAgentActionArgs(rawArgs);
-      // Memory saves replay at the web-core boundary, after live policy;
-      // reads also reauthorize there. No surface receipt bypasses those gates.
-      // The credential is the owner's. A turn someone the chat was shared
-      // with sent must not borrow it, so every action checks the prompter,
-      // including the delegation tools: a recipient can't start children. A
-      // delegated child's turns come from its parent; its surface is
-      // already restricted to its grant.
       const prompter = await (prompterOnce ??=
         resolveAgentActionPrompter(host));
       if (prompter !== 'owner' && prompter !== 'delegate') {
@@ -209,7 +174,6 @@ export function createAgentActionMcpSession(
         ...(signal === undefined ? {} : { signal }),
       };
       if (isReadOnlyAgentActionCall(key, args)) {
-        // Reads compute no key and charge no bucket, so they carry no turn.
         return surface.execute(key, args, webAgentActionCall(host, identity));
       }
       const turnKey = await resolveAgentActionTurnKey(host);
@@ -245,7 +209,6 @@ function jsonRpcErrorResponse(
   );
 }
 
-/** Reads the body, or null once it passes the cap. */
 async function readCappedBody(request: Request): Promise<string | null> {
   const body = request.body;
   if (!body) return '';
@@ -271,11 +234,6 @@ async function readCappedBody(request: Request): Promise<string | null> {
   return new TextDecoder().decode(merged);
 }
 
-/**
- * The agent-actions MCP endpoint over streamable HTTP, stateless: every POST
- * carries the session credential and is answered with one JSON body. No
- * session id is issued and no server stream is offered.
- */
 export async function handleAgentActionMcpRequest(
   request: Request,
   options: CloudChatActorServiceOptions = {},
@@ -316,8 +274,6 @@ export async function handleAgentActionMcpRequest(
   } catch {
     return jsonRpcErrorResponse(400, JSON_RPC_PARSE_ERROR, 'Invalid JSON.');
   }
-  // Earlier-chat retrieval has a standing refusal. Answer its calls before the
-  // memory admission below, which reads the calling chat from Core.
   const historyRefusal = chatHistoryRefusal(message);
   if (historyRefusal !== null)
     return Response.json(historyRefusal, {
@@ -325,7 +281,6 @@ export async function handleAgentActionMcpRequest(
     });
   const memoryAdmissionStarted = performance.now();
   const [memory, memoryWrites, feed, settings] = await Promise.all([
-    // One admission path supplies account and trusted chat-kind targeting.
     webMemoryReadsAvailable(host),
     webMemoryWritesAvailable(host),
     isCloudAgentFeedEnabledForApiUser(host.user),
@@ -364,12 +319,6 @@ const CHAT_HISTORY_TYPES: ReadonlySet<string> = new Set(
   CHAT_HISTORY_ACTION_TYPES,
 );
 
-/**
- * The refusal of a SearchChats, ReadChatExcerpt or chat.history.* dispatch
- * call while earlier-chat retrieval is refused (CAN-5640), or null for any
- * other message. It reads nothing: the session no longer offers these tools,
- * and the web core refuses the same calls with the same payload.
- */
 function chatHistoryRefusal(message: unknown): JsonRpcResponse | null {
   const call = readAgentActionMcpToolCall(message);
   if (call === null) return null;
@@ -406,7 +355,6 @@ function chatHistoryRefusal(message: unknown): JsonRpcResponse | null {
   );
 }
 
-/** Classify counts only; validation and authorization remain with the surface. */
 async function countFilteredMemoryAttempt(
   message: unknown,
   host: WebAgentActionHost,
@@ -451,12 +399,9 @@ async function countFilteredMemoryAttempt(
           ? Buffer.byteLength(text)
           : 0,
     });
-  } catch {
-    // Telemetry never changes the MCP refusal, including during identity outages.
-  }
+  } catch {}
 }
 
-/** GET and DELETE: this stateless server offers no stream or session. */
 export function agentActionMcpMethodNotAllowed(): Response {
   return new Response(null, {
     status: 405,

@@ -24,8 +24,6 @@ import {
 import { authorityReadMetadata } from './common';
 
 const TOOL_NAME = 'pipeline_list';
-// Matches the connected route: schema-sized summaries and their display text
-// stay below the 64 KiB MCP result ceiling.
 const MAX_PAGE_RUNS = 14;
 
 const cursorPayloadSchema = z.strictObject({
@@ -34,7 +32,6 @@ const cursorPayloadSchema = z.strictObject({
 
 type PipelineSummary = z.infer<typeof pipelineSummarySchema>;
 
-/** Each pipeline once, with its newest run on the page; the list is newest first. */
 function pipelinesOf(
   executions: readonly WorkerPipelineExecution[],
 ): PipelineSummary[] {
@@ -66,11 +63,6 @@ function pipelinesOf(
   return [...seen.values()];
 }
 
-/**
- * Lists the pipelines of an owner's cloud runs, newest run first, through
- * `worker.pipeline.execution.list`. A page reads a bounded number of runs,
- * so a pipeline run often may appear again on a later page.
- */
 export const managedPipelineListRoute: ManagedHostRoute<
   HostPipelineListInput,
   HostPipelineListResult

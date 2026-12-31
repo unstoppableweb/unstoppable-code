@@ -78,8 +78,8 @@ install jq with `brew install jq`; on Windows, use `winget install jqlang.jq`. F
 or nonworking bash on Windows, install Git for Windows and add its bash directory to PATH,
 then restart the shell and repeat the checks. On Linux, install bash/jq with the distribution's
 package manager. Invoke the bundled scripts through bash with the entire script path quoted,
-including when the installed skill path contains spaces. In PowerShell use `$LASTEXITCODE`
-to read the scripts' exit codes.
+including when the installed skill path contains spaces. In PowerShell, read the scripts'
+exit codes from $LASTEXITCODE.
 
 ## Status probe
 

@@ -49,27 +49,6 @@ interface TeamModelGatewaySectionProps {
   detail: OrganizationDetail;
 }
 
-/**
- * Owner/admin home for Bring Your Own Gateway: the org points its members'
- * agent traffic at a AI gateway it runs, and declares which models that
- * gateway serves.
- *
- * Three things make this card different from the model-policy card beside it:
- *
- * 1. It is a DATA PATH, not an availability list. Turning it on means prompts,
- *    file contents, and tool output leave for an endpoint the org operates, so
- *    the URL is the primary field and it is stated plainly to members on the
- *    invite screen too.
- * 2. There is no catalog to page through — the admin AUTHORS the rows. A model
- *    this org's gateway does not serve is a broken row for every member, so
- *    each one carries the exact slug the gateway expects.
- * 3. Labels must be unique inside the org catalog. In additive mode the org's
- *    rows sit beside Canopy's own in the same picker, and the collapsed picker
- *    trigger renders only the bare label — two rows reading "Claude Opus" would
- *    be indistinguishable once selected. The server enforces this; the helper
- *    text below says so, because the admin is the one with the context to name
- *    them well.
- */
 export function TeamModelGatewaySection({
   detail,
 }: TeamModelGatewaySectionProps): JSX.Element | null {
@@ -107,15 +86,8 @@ function ModelGatewayCard({
   const [saving, setSaving] = useState(false);
   const [confirmDisable, setConfirmDisable] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
-  // Bumped by Retry to run every load again.
   const [loadAttempt, setLoadAttempt] = useState(0);
 
-  /**
-   * The gateway configuration the SERVER last confirmed. Every PATCH sends the
-   * whole gateway state, so building the next body from render-time state would
-   * let a second edit started mid-flight send the first one's pre-edit value
-   * back and silently revert it.
-   */
   const latestRef = useRef<ModelGatewayState>(EMPTY_MODEL_GATEWAY);
 
   useEffect(() => {
@@ -128,8 +100,6 @@ function ModelGatewayCard({
         latestRef.current = next;
         setGateway(next);
         setBaseUrlDraft(next.baseUrl);
-        // The latest read wins: a failure kept from an earlier one (a desktop
-        // Settings page reads again each time it is shown) ends with it.
         setLoadError(null);
       } catch (err) {
         if (!cancelled) setLoadError(loadErrorCopy(err));
@@ -140,10 +110,6 @@ function ModelGatewayCard({
     };
   }, [client, orgId, loadErrorCopy, loadAttempt]);
 
-  /**
-   * Retry runs every load again. Clearing the errors puts the card back on
-   * its placeholder until the reads settle.
-   */
   const retryLoad = (): void => {
     setLoadError(null);
     setLoadAttempt((attempt) => attempt + 1);
@@ -177,7 +143,6 @@ function ModelGatewayCard({
     }
   };
 
-  // The catalog is capped, so the form hides rather than fail the save.
   const canAddModel =
     gateway !== null && gateway.models.length < MODEL_GATEWAY_MAX_MODELS;
 
@@ -319,7 +284,6 @@ function ModelGatewayCard({
           <SettingsConfirmDialog
             dataTestId="model-gateway-disable-dialog"
             errorMessage={error?.copy}
-            // The banner above records this failure.
             errorRecordingDisabled
             errorDetails={error?.details}
             title="Turn off your AI gateway?"

@@ -167,7 +167,6 @@ function projectDetail(
   });
 }
 
-/** Shared plan details core for the legacy and host-selected tools. */
 async function planGet(
   input: PlanGetInput,
   context: ServerAuthorizedToolContext,

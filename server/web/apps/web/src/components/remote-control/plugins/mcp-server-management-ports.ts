@@ -10,18 +10,14 @@ import {
   type McpServerPlacement,
 } from '@canopy/ui-shared/lib/mcp-card-display';
 
-/** Session state that decides whether the Portal can run MCP management. */
 export interface RemoteControlMcpManagementGate {
   commandsDisabled: boolean;
-  /** `plugin_mutations` session capability. */
   mutationsAvailable: boolean;
-  /** `mcp_management` session capability. */
   managementAvailable: boolean;
 }
 
 export const REMOTE_CONTROL_MCP_REASONS = MCP_MANAGEMENT_REASONS;
 
-/** The first missing requirement, each with its own reason; none when ready. */
 export function remoteControlMcpGateReason(
   gate: RemoteControlMcpManagementGate,
 ): string | undefined {
@@ -79,11 +75,6 @@ function unavailable(reason: string): { available: false; reason: string } {
   return { available: false, reason };
 }
 
-/**
- * Ports for the shared health and management sections. Test and Delete run
- * only against the desktop's positive `managementTarget` projection, never a
- * guess from scope; account and move actions are desktop-only on the web.
- */
 export function remoteControlMcpManagementPorts(
   server: RemoteControlMcpServerDetail,
   gate: RemoteControlMcpManagementGate,
@@ -98,7 +89,6 @@ export function remoteControlMcpManagementPorts(
   const custom = server.curated === undefined;
 
   if (placement === 'provider') {
-    // The provider owns these; Canopy neither tests nor deletes them.
     return {
       testableConfigIds: [],
       testConnection: unavailable(REMOTE_CONTROL_MCP_REASONS.provider),
@@ -120,8 +110,6 @@ export function remoteControlMcpManagementPorts(
     };
   }
 
-  // A desktop that passes the gate omits the projection only for targets its
-  // service will not test or delete; that is not an older-desktop case.
   const testReason =
     gateReason ??
     (target === undefined ? REMOTE_CONTROL_MCP_REASONS.noTarget : undefined);

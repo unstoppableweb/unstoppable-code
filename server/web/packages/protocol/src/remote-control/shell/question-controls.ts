@@ -3,7 +3,6 @@ import type {
   RemoteControlAskUserQuestionAnswer,
 } from './index';
 
-/** Validate explicit controls against the stored prompt, before accepting answers. */
 export function validateQuestionControlAnswers(
   questions: readonly RemoteControlAskUserQuestion[],
   answers: readonly RemoteControlAskUserQuestionAnswer[],
@@ -23,8 +22,6 @@ export function validateQuestionControlAnswers(
       return `Answer “${question.question}” before submitting.`;
     if (!question.control) continue;
     if (question.control === 'buttons' || question.control === 'select') {
-      // A typed answer stands beside the options unless the provider cannot
-      // accept one.
       if (
         (text && question.allowOther === false) ||
         (!question.multiSelect && selected.length > 1) ||

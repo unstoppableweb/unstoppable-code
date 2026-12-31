@@ -145,7 +145,6 @@ import {
   type McpServersSectionItem,
 } from './McpServersSectionBody';
 
-/** The run owner of a projected workspace's owner binding. */
 function reviewApprovalRunOwnerOfWorkspace(
   owner:
     | { readonly type: 'personal' }
@@ -166,11 +165,6 @@ const TABS: readonly RailTabBarTab<ActivityTab>[] = [
   { id: 'files', label: 'Files', dataTestId: 'activity-tab-files' },
 ];
 
-/**
- * Sections the card counts as "what the agent works with" rather than "what
- * happened here"; the kind doesn't place them, the saved order does.
- * Everything else, host extras included, is work.
- */
 const ACTIVITY_CARD_SETUP_SECTIONS: ReadonlySet<string> = new Set([
   'mcp-servers',
   'scripts',
@@ -183,10 +177,6 @@ const ACTIVITY_CARD_SETUP_SECTIONS: ReadonlySet<string> = new Set([
   'terminals',
 ]);
 
-/**
- * Sentence-case labels for the card. The rail's headers keep their existing
- * Title Case copy, which Electron specs assert on.
- */
 const ACTIVITY_CARD_TITLES: Readonly<Record<string, string>> = {
   'changed-files': 'Changes',
   'pull-request': 'Pull requests',
@@ -258,7 +248,6 @@ function mergeVisibleOrder(
 
 const EMPTY_BACKGROUND_TASKS: readonly BackgroundTask[] = [];
 
-/** Snapshot-scoped inputs every section descriptor reads. */
 interface ActivitySectionContext {
   readonly backgroundTasks: readonly BackgroundTask[];
   readonly snapshot: SessionViewModel | null;
@@ -277,10 +266,6 @@ interface ActivitySectionDescriptor {
   readonly collapsedIconColor: (
     context: ActivitySectionContext,
   ) => CollapsedIconColor;
-  // Data-presence predicate used ONLY to gate the `Loading…` fallback.
-  // Deliberately independent of the displayed subtitle count: for
-  // Scripts/Hooks it returns true when any orphan/active run exists, even
-  // though such runs are excluded from the `N configured` count.
   readonly hasUsableData: (context: ActivitySectionContext) => boolean;
 }
 
@@ -292,7 +277,6 @@ function changedFileCount(context: ActivitySectionContext): number {
   return (changed?.uncommitted.length ?? 0) + (changed?.committed.length ?? 0);
 }
 
-/** The section header's input from the snapshot (REG-3024). */
 function changedFilesHeaderInput(
   context: ActivitySectionContext,
 ): ChangedFilesHeaderInput {
@@ -305,7 +289,6 @@ function changedFilesHeaderInput(
   };
 }
 
-/** Whether a changed-files answer has rows or explains why it has none. */
 function changedFilesHaveContent(
   changedFiles:
     | {
@@ -340,12 +323,6 @@ function prPresent(context: ActivitySectionContext): boolean {
   );
 }
 
-/**
- * PR count for the section subtitle, mirroring the desktop
- * `usePullRequestHeaderChrome`: with the CAN-1528 L2 `repos` array present,
- * count all the branch PRs; otherwise fall back to the flat
- * primary-repo presence check.
- */
 function prCount(context: ActivitySectionContext): number {
   const pr = context.snapshot?.prStatuses[context.worktreeLocalId];
   if (!pr) return 0;
@@ -355,10 +332,6 @@ function prCount(context: ActivitySectionContext): number {
   return prPresent(context) ? 1 : 0;
 }
 
-/**
- * The latest PR refresh failed (REG-3025): the card explains why, so it shows
- * even when no PR was ever read.
- */
 function prRefreshFailed(context: ActivitySectionContext): boolean {
   return (
     context.snapshot?.prStatuses[context.worktreeLocalId]?.refreshError !==
@@ -366,10 +339,6 @@ function prRefreshFailed(context: ActivitySectionContext): boolean {
   );
 }
 
-/**
- * True while a PR-creation feed is active (non-terminal) — the portal twin of
- * the desktop `creatingPr` store gate behind "Creating pull request…".
- */
 function prCreating(context: ActivitySectionContext): boolean {
   const pr = context.snapshot?.prStatuses[context.worktreeLocalId];
   if (!pr) return false;
@@ -383,15 +352,6 @@ function prCreating(context: ActivitySectionContext): boolean {
   return pr.creationPhase != null;
 }
 
-/**
- * The exhaustive, typed source of truth for every built-in section's header
- * chrome: title, icon, semantic subtitle, collapsed tone, and the loading
- * data-presence predicate. Replaces the former string map + count/subtitle/tone
- * helpers so the shared portal rail mirrors the desktop-native headers
- * section-by-section. Titles are sentence case on every host; `pull-request`
- * reads `Pull requests` (the desktop `SharedActivityPanelAdapter` overrides
- * the registry's singular label with this plural header).
- */
 const ACTIVITY_SECTION_DESCRIPTORS: Record<
   ActivitySectionId,
   ActivitySectionDescriptor
@@ -407,8 +367,6 @@ const ACTIVITY_SECTION_DESCRIPTORS: Record<
       if (summary?.generating === true) return 'Generating…';
       if (summary?.generatedAt)
         return `Updated ${formatRelativeTime(summary.generatedAt)}`;
-      // Portal-only lenient state: an entity can carry a summary without
-      // generatedAt (legacy payloads); desktop cannot reach this branch.
       if (summary) return 'Summary available';
       return 'No summary yet';
     },
@@ -456,8 +414,6 @@ const ACTIVITY_SECTION_DESCRIPTORS: Record<
       backgroundTasksHeaderChrome(context.backgroundTasks).subtitle,
     collapsedIconColor: (context): CollapsedIconColor =>
       backgroundTasksHeaderChrome(context.backgroundTasks).collapsedIconColor,
-    // Hosts project their tasks through `backgroundTasksSection`; without one
-    // the section keeps its truthful empty state.
     hasUsableData: (context): boolean => context.backgroundTasks.length > 0,
   },
   'mcp-servers': {
@@ -539,7 +495,6 @@ const ACTIVITY_SECTION_DESCRIPTORS: Record<
     icon: <CostIcon />,
     subtitle: (): ReactNode => null,
     collapsedIconColor: (): CollapsedIconColor => 'muted',
-    // A host supplies the cost read/body and its real presence signal.
     hasUsableData: (): boolean => false,
   },
   scripts: {
@@ -669,10 +624,6 @@ export interface ActivitySectionMenuDescriptor {
   readonly icon: ReactNode;
 }
 
-/**
- * Returns the stable display metadata for a built-in activity section.
- * Unknown persisted ids deliberately return `undefined`.
- */
 export function getActivitySectionDescriptor(
   id: string,
 ): ActivitySectionMenuDescriptor | undefined {
@@ -681,18 +632,6 @@ export function getActivitySectionDescriptor(
   return { title: descriptor.title, icon: descriptor.icon };
 }
 
-/**
- * The write-once activity/files right rail for the Code tab. Reads the neutral
- * shell snapshot from the shared {@link useActivityStore}, renders the ordered
- * activity sections (drag-reorderable via `@dnd-kit`, persisted through
- * `activity.setSectionOrder`), and a Files tab over the shared `FileTreeRow`.
- *
- * All sections are read-only here: interactive dispatch (run a script/hook,
- * cancel a run, revert a file, load a directory) arrives as injected host
- * callbacks in the adopt tickets. `changed-files` revert is additionally gated
- * on `fileSystemAccess === 'read-write'`.
- */
-/** Optional host behavior. Missing handlers remove their corresponding controls. */
 export interface ActivityPanelHostActions {
   readonly onOpenCode?: (selection: RemoteControlCodeViewerSelection) => void;
   readonly onRevertFile?: (filePath: string) => void;
@@ -705,114 +644,70 @@ export interface ActivityPanelHostActions {
   readonly onRunHook?: (hook: RemoteControlHookDescriptor) => void;
   readonly onCancelHook?: (run: RemoteControlHookRunProjection) => void;
   readonly onToggleHookPause?: (hook: RemoteControlHookDescriptor) => void;
-  /** Receives the desired paused state for every configured hook. */
   readonly onToggleAllHooksPause?: (paused: boolean) => void;
   readonly onReviewChanges?: () => void;
   readonly onRefreshSummary?: () => void;
   readonly onGetPlan?: PlansSectionProps['onGetPlan'];
   readonly onImplementPlan?: (plan: RemoteControlPlan) => void;
-  /**
-   * Dispatch a `plan_ready` pipeline from a finished plan (CAN-3019). Supplied
-   * by the web portal only; desktop replaces the `'plans'` body wholesale
-   * through `sectionOverrides` and never renders the shared `PlansSection`.
-   */
   readonly onRunPlanPipeline?: (plan: RemoteControlPlan) => void;
   readonly onOpenTerminal?: (
     terminal: RemoteControlTerminalSessionEntity,
   ) => void;
-  /** Load the next Portal-paged changed-files group. */
   readonly onLoadMoreChangedFiles?: (
     worktreeLocalId: string,
     group: RemoteControlChangedFilesGroup,
   ) => void;
   readonly onListDirectory?: (name: string) => void;
-  /** Host switches the Files tab to another file root (multi-repo). */
   readonly onSelectFileRoot?: (rootLocalId: string) => void;
 }
 
 export interface ScriptsSectionHostModel extends ScriptsSectionBodyProps {
-  /** Host-owned dialogs rendered beside the shared body. */
   readonly supplementaryContent?: ReactNode;
 }
 
 export interface HooksSectionHostModel extends HooksSectionBodyProps {
-  /** Host-owned dialogs rendered beside the shared body. */
   readonly supplementaryContent?: ReactNode;
 }
 
 export interface ChangedFilesSectionHostModel extends ChangedFilesSectionProps {
-  /** Host-owned dialogs rendered beside the shared body. */
   readonly supplementaryContent?: ReactNode;
 }
 
 export interface ActivityPanelProps {
   readonly workspaceLocalId: string;
   readonly worktreeLocalId: string;
-  /** Active chat whose projected agent tasks populate the Todo section. */
   readonly selectedChatId?: string;
-  /** Host-projected summaries; falls back to the hydrated session snapshot. */
   readonly worktreeSummaries?: readonly RemoteControlWorktreeSummaryEntity[];
-  /** Host-projected todos; falls back to the hydrated session snapshot. */
   readonly todoLists?: readonly RemoteControlChatTodoProjection[];
-  /** Whether the host currently permits manual summary refresh. */
   readonly summaryRefreshEnabled?: boolean;
-  /** Host-projected generation state, including before a summary exists. */
   readonly summaryGenerating?: boolean;
-  /** A confirmed failure of this worktree's latest summary attempt. */
   readonly summaryGenerationFailed?: boolean;
-  /** Rich host projection; falls back to the hydrated portal snapshot. */
   readonly scriptsSection?: ScriptsSectionHostModel;
-  /** Rich host projection; falls back to the hydrated portal snapshot. */
   readonly hooksSection?: HooksSectionHostModel;
-  /** Rich host projection; falls back to the hydrated portal snapshot. */
   readonly changedFilesSection?: ChangedFilesSectionHostModel;
-  /** Per-group Portal page reads currently in flight. */
   readonly loadingMoreChangedFiles?: Partial<
     Record<RemoteControlChangedFilesGroup, boolean>
   >;
-  /** Host-projected tasks and actions. Absent means the empty state. */
   readonly backgroundTasksSection?: BackgroundTasksSectionHostModel;
-  /**
-   * Host opens a changed file's diff.
-   * @deprecated Use `hostActions.onOpenCode`.
-   */
   readonly onSelectFile?: (filePath: string) => void;
-  /** Host reverts a changed file (desktop only; also capability-gated). */
   readonly onRevertFile?: (filePath: string) => void;
-  /** Directory-cache key whose entries feed the Files tab (host-provided). */
   readonly fileTreeRootKey?: string;
   readonly fileRootLocalId?: string;
-  /** All selectable file roots; the Files tab shows a switcher when > 1. */
   readonly fileRoots?: readonly FilesTabRoot[];
   readonly activeFileRootLocalId?: string;
-  /** Brand display name grouping app-owned file roots in the switcher. */
   readonly appManagedFileRootsLabel?: string;
-  /** Root-relative directory currently listed in the Files tab. */
   readonly fileTreeDir?: string;
-  /** Host-rendered recovery content for an empty Files directory. */
   readonly filesEmptyState?: ReactNode;
   readonly filesStatusBar?: ReactNode;
   readonly filesDownloadNotice?: string;
-  /**
-   * Host is still hydrating the snapshot. It does not change which sections
-   * render; a rendered section without usable data shows a loading
-   * placeholder instead of a false "empty" state.
-   */
   readonly hydrating?: boolean;
+  readonly filesLoading?: boolean;
   readonly onOpenFile?: (name: string) => void;
   readonly onOpenDirectory?: (name: string) => void;
-  /**
-   * Host saves a listed file to disk; receives the root-relative path. Only
-   * provided where the active root has a download transport. Artifact hosts
-   * use `canDownloadFile` to restrict the action to deliverable rows.
-   */
   readonly onDownloadFile?: (relativePath: string) => void;
-  /** Optional host policy that limits downloads to eligible listed paths. */
   readonly canDownloadFile?: (relativePath: string) => boolean;
-  /** Host copy for the most recent failed Files-tab download. */
   readonly downloadError?: string;
   readonly hostActions?: ActivityPanelHostActions;
-  /** Render the terminals section even before the host has terminal rows. */
   readonly showTerminals?: boolean;
   readonly testIds?: {
     readonly activityTab?: string;
@@ -823,43 +718,18 @@ export interface ActivityPanelProps {
     readonly changedFileOpen?: string;
   };
   readonly touchTarget?: boolean;
-  /**
-   * The product name for the PR section's review approval "Link GitHub"
-   * notice (CAN-7162). Absent: no notice.
-   */
   readonly reviewApprovalBrandName?: string;
-  /** Notify the host when the user opens Activity or Files. */
   readonly onTabChange?: (tab: ActivityTab) => void;
-  /** Host-rendered content and chrome adjustments for shared section keys. */
   readonly sectionOverrides?: Readonly<
     Record<string, ActivityPanelSectionOverride | undefined>
   >;
-  /** Host-only sections that participate in the same chrome and ordering. */
   readonly extraSections?: readonly ActivityPanelExtraSection[];
-  /** Suppress the Activity/Files rail tabs and render only the activity stack. */
   readonly hideTabs?: boolean;
-  /**
-   * `stack` is the rail of collapsible, reorderable section cards. `card` is
-   * the Activity card's content: one row per section that opens the section
-   * in place. `card` implies `hideTabs`.
-   */
   readonly layout?: 'stack' | 'card';
-  /** What the card says with no content; see `ActivityCardView`. */
   readonly cardEmptyTitle?: string;
-  /**
-   * The kind of task (a Work chat, a code task) whose last card rows a task
-   * never opened here starts from. Absent, every task shares one guess.
-   */
   readonly cardLayoutKind?: string;
-  /** Controlled ordering seam for hosts with their own persistence model. */
   readonly sectionOrder?: readonly string[];
   readonly onSectionOrderChange?: (order: readonly string[]) => void;
-  /**
-   * Render only one built-in section body, without rail/card chrome.
-   * Activity cards use this seam so their body follows the exact same switch,
-   * hydration rules, snapshot inputs, capabilities, and host actions as the
-   * full ActivityPanel.
-   */
   readonly sectionBodyOnly?: ActivitySectionId;
 }
 
@@ -876,7 +746,6 @@ export type ActivitySectionBodyProps = Omit<
   readonly sectionId: ActivitySectionId;
 };
 
-/** Renders one built-in activity body through ActivityPanel's canonical path. */
 export function ActivitySectionBody({
   sectionId,
   ...props
@@ -891,51 +760,24 @@ export interface ActivityPanelSectionOverride {
   readonly subtitle?: ReactNode;
   readonly subtitleInline?: boolean;
   readonly subtitleGap?: SpaceRole;
-  /**
-   * Render-only trailing node placed in the section header row (e.g. a
-   * Scripts/Hooks settings gear). Ephemeral React only — never serialized or
-   * persisted. `undefined` falls through to the extra/default value; `null`
-   * renders no action.
-   */
   readonly headerAction?: ReactNode;
   readonly collapsedIconColor?: CollapsedIconColor;
-  /** Whether this host-projected section has meaningful content to display. */
   readonly hasContent?: boolean;
-  /** Keep an empty section visible because it still offers an action. */
   readonly hasAction?: boolean;
-  /** Render the supplied body as the complete clickable card. */
   readonly actionCard?: boolean;
-  /**
-   * The empty section's one action (Generate summary, Add MCP server). The
-   * card layout runs it from the row instead of opening a page that would
-   * hold only that button.
-   */
   readonly onAction?: () => void;
-  /** What the empty section offers (Import plan); names its card row. */
   readonly actionLabel?: string;
-  /**
-   * The card row's short state (`2`, `9h ago`, `+133 -8`); defaults to the
-   * subtitle.
-   */
   readonly cardValue?: ReactNode;
   readonly hidden?: boolean;
   readonly defaultCollapsed?: boolean;
-  /** Preserve the body subtree when collapsed so its header action stays live. */
   readonly keepBodyMountedWhenCollapsed?: boolean;
-  /**
-   * Host reveal request: each new value expands the section if the user
-   * collapsed it (for example, when the host just started a pipeline run).
-   */
   readonly expandRequest?: number;
   readonly dataTestId?: string;
 }
 
 export interface ActivityPanelExtraSection {
-  /** Hide the card while retaining its body subscriptions. */
   readonly hiddenWhileMounted?: boolean;
-  /** What the empty section offers (Add note); names its card row. */
   readonly actionLabel?: string;
-  /** The card row's short state; defaults to the subtitle. */
   readonly cardValue?: ReactNode;
   readonly key: string;
   readonly title: ReactNode;
@@ -943,31 +785,17 @@ export interface ActivityPanelExtraSection {
   readonly subtitle?: ReactNode;
   readonly subtitleInline?: boolean;
   readonly subtitleGap?: SpaceRole;
-  /** Render-only trailing header node; see {@link ActivityPanelSectionOverride.headerAction}. */
   readonly headerAction?: ReactNode;
   readonly collapsedIconColor?: CollapsedIconColor;
-  /** Whether this host-only section has meaningful content to display. */
   readonly hasContent?: boolean;
-  /** Keep an empty section visible because it still offers an action. */
   readonly hasAction?: boolean;
-  /** Render the supplied body as the complete clickable card. */
   readonly actionCard?: boolean;
   readonly body: ReactNode | (() => ReactNode);
   readonly defaultCollapsed?: boolean;
-  /** Preserve the body subtree when collapsed so its header action stays live. */
   readonly keepBodyMountedWhenCollapsed?: boolean;
   readonly dataTestId?: string;
 }
 
-/**
- * Every input the section-presence predicates read, mirroring the matching
- * {@link ActivityPanelProps} fields.
- *
- * Exported as a plain object rather than only reachable through the mounted
- * panel because a host sometimes needs the answer while the panel is
- * UNMOUNTED — web's mobile layout hides the Activity toolbar button when the
- * rail holds nothing, and the drawer only mounts the panel once opened.
- */
 export interface ActivitySectionPresenceInput {
   readonly snapshot: SessionViewModel | null;
   readonly workspaceLocalId: string;
@@ -975,29 +803,15 @@ export interface ActivitySectionPresenceInput {
   readonly selectedChatId?: string;
   readonly worktreeSummaries?: readonly RemoteControlWorktreeSummaryEntity[];
   readonly todoLists?: readonly RemoteControlChatTodoProjection[];
-  /**
-   * The sections this target's client implements
-   * ({@link CanopyCapabilities.activitySectionIds}), resolved per target by
-   * the host. Absent keeps every section the workspace type shows; a list
-   * narrows that set, host-owned extras included.
-   */
   readonly activitySectionIds?: readonly string[];
-  /** The target has a task summary ({@link CanopyCapabilities.taskSummary}). */
   readonly taskSummary?: boolean;
   readonly hydrating?: boolean;
-  /** Host capability gating the observed-cost section (default-deny). */
   readonly costInsightsEnabled?: boolean;
   readonly showTerminals?: boolean;
   readonly summaryGenerating?: boolean;
   readonly summaryRefreshEnabled?: boolean;
-  /**
-   * Host supplied `hostActions.onRefreshSummary`. That makes Summary RENDER
-   * regardless of data, so it is deliberately a visibility input only and
-   * never counts as content.
-   */
   readonly summaryRefreshAvailable?: boolean;
   readonly changedFilesSection?: ChangedFilesSectionHostModel;
-  /** Host-projected tasks and actions. Absent means the empty state. */
   readonly backgroundTasksSection?: BackgroundTasksSectionHostModel;
   readonly scriptsSection?: ScriptsSectionHostModel;
   readonly hooksSection?: HooksSectionHostModel;
@@ -1015,7 +829,6 @@ function presenceWorkspaceType(
   )?.type;
 }
 
-/** Build the descriptor-facing context from the presence inputs. */
 function presenceSectionContext(
   input: ActivitySectionPresenceInput,
 ): ActivitySectionContext {
@@ -1028,7 +841,6 @@ function presenceSectionContext(
             todo.workspaceLocalId === input.workspaceLocalId &&
             todo.worktreeLocalId === input.worktreeLocalId &&
             todo.chatId === input.selectedChatId &&
-            // Protocol identity contract: todo-list localId equals its chatId.
             todo.localId === input.selectedChatId,
         )?.items ?? []);
   return {
@@ -1045,14 +857,6 @@ function presenceSectionContext(
   };
 }
 
-/**
- * Every section id this workspace could hold, ignoring order: the resolved
- * built-in order plus any host-only extras.
- *
- * Content presence is an `Array.some`, so it is order-independent — a host
- * asking only "does this rail hold anything?" never has to reproduce the
- * panel's reordering rules.
- */
 export function activitySectionPresenceIds(
   input: ActivitySectionPresenceInput,
 ): string[] {
@@ -1063,24 +867,15 @@ export function activitySectionPresenceIds(
     new Set([
       ...resolveActivitySectionOrder(workspace?.activitySectionOrder),
       ...(input.extraSections ?? []).map((section) => section.key),
-      // `sectionPassesGate` admits an id that exists only as an override, so
-      // omitting them here would let a host declare a section this predicate
-      // cannot see — and have its rail collapsed out from under that section.
-      // The two must agree on the id universe.
       ...Object.keys(input.sectionOverrides ?? {}),
     ]),
   );
 }
 
-/** Shared prelude: id is known, not hidden, and allowed for this workspace. */
 function sectionPassesGate(
   id: string,
   input: ActivitySectionPresenceInput,
 ): boolean {
-  // The `extraSections` scan is reached only for an id that is NOT a built-in
-  // section, which is the rare case. Hoisting it above this guard — as it was
-  // — made every built-in id pay a linear walk of the extras on all three of
-  // this predicate's callers, for a result the guard then ignored.
   if (!isActivitySectionId(id)) {
     const isExtra =
       input.extraSections?.some((section) => section.key === id) === true;
@@ -1090,12 +885,6 @@ function sectionPassesGate(
   }
   if (id === 'cost' && input.costInsightsEnabled !== true) return false;
   if (input.sectionOverrides?.[id]?.hidden === true) return false;
-  // A repoless (`cowork`) workspace — cloud-backed ones included, which lay
-  // out as a tree and so reach this rail — has no diff, PR, plan, script, or
-  // hook behind the code-only sections (CAN-2337). Classification only; row
-  // placement still reads `layout`. The target's client then narrows what the
-  // type shows to the sections it implements, so a repository project is not
-  // offered controls its client has no reader for (REG-3022).
   return isActivitySectionVisibleForTarget(id, presenceWorkspaceType(input), {
     activitySectionIds: input.activitySectionIds,
     taskSummary: input.taskSummary,
@@ -1126,8 +915,6 @@ function sectionRendersWith(
   if (sectionOverride?.headerAction != null || extra?.headerAction != null) {
     return true;
   }
-  // A custom body is opaque to the shared rail and remains visible unless
-  // its host supplies the explicit content signal above.
   if (sectionOverride?.body !== undefined || extra !== undefined) return true;
   if (id === 'summary') {
     return (
@@ -1167,9 +954,6 @@ function sectionHasContentWith(
   }
   const extra = input.extraSections?.find((section) => section.key === id);
   if (extra?.hasContent !== undefined) return extra.hasContent;
-  // Still opaque without an explicit signal, so still answered conservatively:
-  // a host-rendered body we cannot inspect counts as content rather than
-  // silently collapsing a rail that is showing something.
   if (sectionOverride?.body !== undefined || extra !== undefined) return true;
   if (id === 'summary') {
     return (
@@ -1182,7 +966,6 @@ function sectionHasContentWith(
     return changedFilesHaveContent(input.changedFilesSection.changedFiles);
   }
   if (id === 'scripts' && input.scriptsSection) {
-    // Configured-but-never-run counts: a configured script is worth seeing.
     return input.scriptsSection.entries.length > 0;
   }
   if (id === 'hooks' && input.hooksSection) {
@@ -1196,51 +979,6 @@ function sectionHasContentWith(
     : false;
 }
 
-/**
- * Whether the rail renders a card for this id at all — the panel's own
- * visibility filter, behaviour unchanged.
- *
- * Four of its branches mean "renders anyway, regardless of data": forced
- * terminals, hydration, a host action with no explicit content signal, and
- * Summary's refresh affordance. That is exactly why
- * {@link activitySectionHasContent} is a separate question.
- */
-export function activitySectionRenders(
-  id: string,
-  input: ActivitySectionPresenceInput,
-): boolean {
-  return sectionRendersWith(id, input, presenceSectionContext(input));
-}
-
-/**
- * Whether this section actually holds something, as opposed to merely being
- * visible. `showTerminals`, `hydrating`, a bare `headerAction`/`hasAction`,
- * and `onRefreshSummary` all keep a card on screen while it is empty, and none
- * of them answer `true` here.
- *
- * `hydrating` is UNRESOLVED, not empty: callers that act on emptiness (web's
- * auto-collapse) must hold their decision while the host is still hydrating
- * rather than read the `false` this returns as a settled answer.
- */
-export function activitySectionHasContent(
-  id: string,
-  input: ActivitySectionPresenceInput,
-): boolean {
-  return sectionHasContentWith(id, input, presenceSectionContext(input));
-}
-
-/**
- * Whether ANY section holds content — the "is this rail worth showing?"
- * predicate.
- *
- * Deliberately keyed on content rather than on visibility: keying on
- * visibility would require unforcing Terminals and Summary, overturning
- * CAN-2337 and changing the Remote Control surface. Cards that render anyway
- * keep rendering exactly as today; they just do not count.
- *
- * @param order optional explicit id set; defaults to
- * {@link activitySectionPresenceIds}.
- */
 export function activityPanelHasContent(
   input: ActivitySectionPresenceInput,
   order?: readonly string[],
@@ -1250,12 +988,6 @@ export function activityPanelHasContent(
   return ids.some((id) => sectionHasContentWith(id, input, context));
 }
 
-/**
- * Where a retained section body shows: its expanded card row, or a hidden
- * slot while collapsed. The body renders once, through a portal into `node`,
- * and only `node` moves between slots, so its local state (Memory's edit
- * draft) survives collapse and expand.
- */
 function RetainedBodySlot({
   node,
 }: {
@@ -1299,6 +1031,7 @@ export function ActivityPanel({
   filesStatusBar,
   filesDownloadNotice,
   hydrating,
+  filesLoading,
   onOpenFile,
   onOpenDirectory,
   onDownloadFile,
@@ -1325,10 +1058,8 @@ export function ActivityPanel({
   const [tab, setTab] = useState<ActivityTab>('activity');
   const [customOrder, setCustomOrder] = useState<readonly string[]>([]);
   const [expandedCardKeys, setExpandedCardKeys] = useState<ReadonlySet<string>>(
-    () => new Set(worktree ? ['actions', 'pull-request'] : []),
+    () => new Set(worktree ? ['actions', 'pull-request', 'bot-work'] : []),
   );
-  // The card's retained section bodies, one detached node per section (see
-  // `RetainedBodySlot`).
   const retainedBodyNodesRef = useRef(new Map<string, HTMLElement>());
   const retainedBodyNode = (id: string): HTMLElement | null => {
     if (typeof document === 'undefined') return null;
@@ -1339,15 +1070,8 @@ export function ActivityPanel({
     retainedBodyNodesRef.current.set(id, node);
     return node;
   };
-  // The empty section the person picked from the card's More menu: its body
-  // runs its action once mounted.
   const [cardActionKey, setCardActionKey] = useState<string | null>(null);
-  // Empty sections' action bodies load once More first opens, not on every
-  // chat that shows the card.
   const [actionBodiesMounted, setActionBodiesMounted] = useState(false);
-  // A request no button took (its body showed something else) must not fire
-  // on a later mount. Child effects run first, so a mounted button has
-  // already used it by now.
   useEffect(() => {
     if (cardActionKey !== null) setCardActionKey(null);
   }, [cardActionKey]);
@@ -1371,18 +1095,12 @@ export function ActivityPanel({
     onTabChange?.(nextTab);
   };
   const capabilities = useCapabilities();
-  // Per target: a composite client reports a different section set per
-  // workspace, which its union `capabilities` cannot say.
   const { activitySectionIds, taskSummary } =
     useWorkspaceCapabilities(workspaceLocalId);
   const snapshot = useActivityStore((state) => state.snapshot);
   const workspace = snapshot?.workspaces.find(
     (candidate) => candidate.localId === workspaceLocalId,
   );
-  // Repository names show for a multi-repo workspace, and whenever this
-  // worktree's lists span more than one repository (a cloud worktree's rows
-  // carry their repository, REG-3024), so the same path in two repositories
-  // never renders as two identical rows.
   const worktreeChangedFiles = snapshot?.changedFiles[worktreeLocalId];
   const showChangedFileRepoNames =
     workspace?.type === 'multi-repo' ||
@@ -1398,10 +1116,6 @@ export function ActivityPanel({
   // eslint-disable-next-line @typescript-eslint/unbound-method -- closure-based zustand action, safe detached.
   const setSectionOrder = useActivityStore((state) => state.setSectionOrder);
 
-  // Mirrors the store's `selectSectionOrder` (override → snapshot → default),
-  // but memoized over the two reactively-selected inputs rather than called as
-  // a zustand selector: `selectSectionOrder` returns a fresh array each call,
-  // which would break referential equality and re-render on every store tick.
   const storedOrder = useMemo<string[]>(() => {
     if (override) {
       return [...override];
@@ -1435,8 +1149,6 @@ export function ActivityPanel({
   const effectiveWorktreeSummaries =
     worktreeSummaries ?? snapshot?.worktreeSummaries;
   const effectiveTodoLists = todoLists ?? snapshot?.todoLists;
-  // Built once and shared with the exported predicates so the panel and any
-  // host asking "does this rail hold anything?" run the SAME implementation.
   const presenceInput: ActivitySectionPresenceInput = {
     snapshot,
     workspaceLocalId,
@@ -1471,14 +1183,11 @@ export function ActivityPanel({
   const visibleOrder = order.filter((id) =>
     sectionRendersWith(id, presenceInput, sectionContext),
   );
-  // A section hidden while it reports nothing (Memory) gets no row, but its
-  // body stays mounted, hidden, so it can report content and earn one.
   const hiddenWhileMounted = visibleOrder.filter(
     (id) =>
       extraSections.find((section) => section.key === id)
         ?.hiddenWhileMounted === true,
   );
-  // Field-by-field: a body-only override keeps the built-in subtitle.
   const resolveSectionSubtitle = (id: string): ReactNode => {
     const sectionOverride = sectionOverrides?.[id];
     if (sectionOverride?.subtitle !== undefined)
@@ -1489,11 +1198,6 @@ export function ActivityPanel({
       ? ACTIVITY_SECTION_DESCRIPTORS[id].subtitle(sectionContext)
       : undefined;
   };
-  /**
-   * The card row's trailing state: the host's short value, else a plain-text
-   * subtitle. Agent tasks draws a progress bar in the rail, so the row states
-   * its count.
-   */
   const cardRowValue = (id: string): ReactNode => {
     const hostValue =
       sectionOverrides?.[id]?.cardValue ??
@@ -1516,7 +1220,6 @@ export function ActivityPanel({
       !hiddenWhileMounted.includes(id) &&
       sectionHasContentWith(id, presenceInput, sectionContext),
   );
-  // Plain-text values only: those are what a reopened chat can show again.
   const cardValueTexts: Record<string, string> = {};
   for (const id of cardContentKeys) {
     const value = cardRowValue(id);
@@ -1524,7 +1227,6 @@ export function ActivityPanel({
   }
   const cardSettle = useActivityCardSettle({
     enabled: layout === 'card',
-    // Per chat: some values (Cost) belong to the chat, not the task.
     taskKey: `${workspaceLocalId}/${worktreeLocalId}/${selectedChatId ?? ''}`,
     kind: cardLayoutKind,
     renderable: visibleOrder,
@@ -1543,7 +1245,6 @@ export function ActivityPanel({
     }),
   );
 
-  // Shared by the stack and the card: moves `activeId` to `overId`'s place.
   const reorderSections = (activeId: string, overId: string): void => {
     if (
       activeId === overId ||
@@ -1573,13 +1274,6 @@ export function ActivityPanel({
   };
 
   const renderSectionBody = (id: ActivitySectionId): ReactNode => {
-    // While the host is still hydrating, an empty section is indistinguishable
-    // from a not-yet-delivered one — show a loading placeholder instead of a
-    // false empty state (CAN-750 review; replaces the deleted web-local
-    // hydration handling). Gate on the descriptor's data-presence predicate,
-    // not the subtitle count: Scripts/Hooks orphan/active runs count as usable
-    // data (so their run rows render during hydration) even though such runs
-    // are excluded from the `N configured` subtitle count.
     if (
       hydrating &&
       !ACTIVITY_SECTION_DESCRIPTORS[id].hasUsableData({
@@ -1667,7 +1361,6 @@ export function ActivityPanel({
               ? {}
               : {
                   reviewApproval: {
-                    // The work owner: the project's organization, else Personal.
                     runOwner: reviewApprovalRunOwnerOfWorkspace(
                       snapshot?.workspaces.find(
                         (workspace) => workspace.localId === workspaceLocalId,
@@ -1695,8 +1388,6 @@ export function ActivityPanel({
           />
         );
       case 'cost':
-        // The desktop host supplies this body with one shared scope store;
-        // hosts without that capability never pass the presence gate.
         return null;
       case 'scripts': {
         if (scriptsSection) {
@@ -1822,7 +1513,6 @@ export function ActivityPanel({
                   }
                 : undefined
             }
-            // Match scripts adoption: portal omits the desktop output modal.
             renderOutputModal={undefined}
           />
         );
@@ -1901,17 +1591,10 @@ export function ActivityPanel({
     return isActivitySectionId(id) ? renderSectionBody(id) : null;
   };
 
-  // All hooks above run unconditionally (React hook-order rules); body-only
-  // mode simply skips the rail/card chrome at render time.
   if (sectionBodyOnly !== undefined) {
     return <>{renderSectionBody(sectionBodyOnly)}</>;
   }
 
-  // Field-by-field resolution shared by both layouts: a body-only or
-  // action-only override must not suppress the built-in title, icon,
-  // subtitle, or tone. `undefined` falls through to the next value; for
-  // headerAction a `null` override renders no action instead of falling
-  // through.
   const defaultHeaderActionFor = (id: string): ReactNode => {
     if (id === 'hooks' && hostActions?.onToggleAllHooksPause) {
       const hooks = selectWorktreeItems(
@@ -1957,8 +1640,6 @@ export function ActivityPanel({
       const snapshotGenerating = summary?.generating === true;
       const generating = summaryGenerating ?? snapshotGenerating;
       const refreshEnabled = summaryRefreshEnabled ?? true;
-      // The card already offers Refresh inside Show more. Only surface
-      // recovery here when the host confirms that generation failed.
       if (layout === 'card') {
         if (!summaryGenerationFailed || generating || !refreshEnabled)
           return undefined;
@@ -1993,8 +1674,6 @@ export function ActivityPanel({
   } => {
     const extra = extraSections.find((section) => section.key === id);
     const sectionOverride = sectionOverrides?.[id];
-    // Built-in sections always resolve their chrome through the descriptor
-    // record; host-only extras have no descriptor.
     const descriptor = isActivitySectionId(id)
       ? ACTIVITY_SECTION_DESCRIPTORS[id]
       : undefined;
@@ -2015,9 +1694,6 @@ export function ActivityPanel({
   };
 
   const renderActivityCard = (): JSX.Element => {
-    // A section that keeps its body mounted (Memory, to keep following
-    // changes) renders it once and keeps it while its row is collapsed, as
-    // the stack does.
     const retainedBodies = new Map<string, HTMLElement>();
     for (const id of visibleOrder) {
       const retained =
@@ -2028,8 +1704,6 @@ export function ActivityPanel({
       const node = retained ? retainedBodyNode(id) : null;
       if (node) retainedBodies.set(id, node);
     }
-    // Until the card settles, a remembered section keeps its row while it
-    // answers, and with nothing remembered the card shows loading instead.
     const rows: ActivityCardRow[] = visibleOrder
       .filter(
         (id) =>
@@ -2043,8 +1717,6 @@ export function ActivityPanel({
           presenceInput,
           sectionContext,
         );
-        // A remembered section still answering keeps its row, and its last
-        // value while its new one loads.
         const waiting = cardSettle.pending.has(id);
         const liveValue = hasContent ? cardRowValue(id) : undefined;
         const value =
@@ -2053,8 +1725,6 @@ export function ActivityPanel({
         const block = ACTIVITY_CARD_SETUP_SECTIONS.has(id) ? 'setup' : 'work';
         const group: ActivityCardRowGroup =
           hasContent || pending ? block : 'add';
-        // An empty section's host title names its action (Add MCP server);
-        // every other row names its section.
         const actionTitle =
           hasContent || pending
             ? undefined
@@ -2079,14 +1749,11 @@ export function ActivityPanel({
               cardBody(id, renderBody(id))
             );
           },
-          // A pending row does nothing until its section answers.
           onActivate: pending
             ? (): void => undefined
             : hasContent
               ? undefined
               : sectionOverrides?.[id]?.onAction,
-          // A placeholder only where a value may be coming: this chat's
-          // memory says which rows had one; a guess can't, so it holds one.
           pending: waiting && value === undefined && cardSettle.guessed,
           bodyIsAction:
             !hasContent &&
@@ -2097,8 +1764,6 @@ export function ActivityPanel({
         };
       });
     if (worktree && !cardSettle.loading) {
-      // The setup section stays available as its own panel. In the card its
-      // content, confirmations and settings live together with the actions.
       const scripts = rows.find((row) => row.key === 'scripts');
       if (scripts && scripts.group !== 'add')
         rows.splice(rows.indexOf(scripts), 1);
@@ -2157,16 +1822,24 @@ export function ActivityPanel({
         renderBody: () => (
           <>
             <WorkspaceActions {...worktree} />
-            {/* A host can supply actions before the PR data arrives. */}
             {!pr && worktree.pullRequestActions}
             {scripts && scripts.group !== 'add' ? scripts.renderBody() : null}
           </>
         ),
       };
       rows.unshift(
-        environment,
+        ...(worktree.botActivity
+          ? worktree.botActivity.work
+            ? [worktree.botActivity.work]
+            : []
+          : [environment]),
         ...(pullRequests ? [pullRequests] : []),
-        actions,
+        ...(worktree.actions ||
+        worktree.pins?.length ||
+        scripts ||
+        (!pr && worktree.pullRequestActions)
+          ? [actions]
+          : []),
       );
       if (customOrder.length) {
         const rank = (row: ActivityCardRow): number => {
@@ -2187,7 +1860,6 @@ export function ActivityPanel({
       if (from < 0 || to < 0 || from === to) return;
       const next = arrayMove(keys, from, to);
       setCustomOrder(next);
-      // Only real section identifiers belong in the persisted section list.
       const persisted = mergeVisibleOrder(
         order,
         next.filter((id) => visibleOrder.includes(id)),
@@ -2195,14 +1867,13 @@ export function ActivityPanel({
       if (onSectionOrderChange) onSectionOrderChange(persisted);
       else setSectionOrder(workspaceLocalId, persisted);
     };
-    // Retained bodies not shown in an expanded row wait in a hidden slot.
     const parked = [...retainedBodies].filter(
       ([id]) => hiddenWhileMounted.includes(id) || !expandedCardKeys.has(id),
     );
     return (
-      // Its own test id: the card and the Activity panel can show at once.
       <div className="min-w-0" data-testid="activity-card-panel">
         <ActivityCardView
+          header={worktree?.botActivity?.header}
           rows={rows}
           expandedKeys={expandedCardKeys}
           onToggleExpanded={toggleCardSection}
@@ -2219,8 +1890,6 @@ export function ActivityPanel({
             <RetainedBodySlot node={node} />
           </div>
         ))}
-        {/* An empty section's action (Add note) and its dialog live in its
-            body, so that body stays mounted, hidden, for More to run. */}
         {rows
           .filter(
             (row) =>
@@ -2244,7 +1913,6 @@ export function ActivityPanel({
             id,
           ),
         )}
-        {/* Without a DOM (server render), hidden bodies render in place. */}
         {typeof document === 'undefined'
           ? hiddenWhileMounted.map((id) => (
               <div key={id} hidden>
@@ -2256,8 +1924,6 @@ export function ActivityPanel({
     );
   };
 
-  // A task whose scope serves no section with anything to show says so,
-  // rather than leaving the pane blank (CAN-6430).
   const renderActivityStack = (): JSX.Element =>
     visibleOrder.length === 0 ? (
       <div className="flex min-h-0 flex-1" data-testid="activity-list-empty">
@@ -2379,6 +2045,7 @@ export function ActivityPanel({
               filesEmptyState === undefined &&
               filesStatusBar === undefined &&
               (hydrating === true ||
+                filesLoading === true ||
                 (fileTreeRootKey !== undefined &&
                   snapshot?.fileTree[fileTreeRootKey] === undefined))
             }

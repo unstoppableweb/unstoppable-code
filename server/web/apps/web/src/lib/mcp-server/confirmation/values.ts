@@ -76,7 +76,6 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Reject non-JSON data instead of coercing anything after validation/hash. */
 function jsonValue(value: unknown): Prisma.InputJsonValue | null {
   if (value === null) return null;
   if (typeof value === 'string' || typeof value === 'boolean') return value;
@@ -105,15 +104,12 @@ const resultSchema = z.object({
   structuredContent: z.record(z.string(), z.unknown()),
   isError: z.boolean(),
 });
-// shortcut: only outcomes stored before tools returned shareUrl carry
-// sharePath; delete once OUTCOME_RETENTION_MS has passed after that deploy.
 function withShareUrls(value: unknown, origin: string): unknown {
   if (Array.isArray(value)) {
     return value.map((entry) => withShareUrls(entry, origin));
   }
   return isRecord(value) ? withShareUrlFields(value, origin) : value;
 }
-/** Replaces each stored `sharePath` with the absolute `shareUrl` tools now return. */
 export function withShareUrlFields(
   value: Record<string, unknown>,
   origin: string,
@@ -151,7 +147,6 @@ export function completeResult(result: McpToolResult): ExternalAgentToolResult {
   };
 }
 
-/** Names are authoritative prepare output, never labels supplied in arguments. */
 export function resolvedAction(
   descriptor: ConfirmationDescriptor,
   targets: readonly { resourceKind: string; displayName: string }[],

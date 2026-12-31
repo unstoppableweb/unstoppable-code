@@ -33,17 +33,6 @@ export async function generateMetadata({
   return portalShareMetadata('automation', (await params).automationId);
 }
 
-/**
- * `/portal/plugins/workflows/[automationId]`: a shared workflow (an automation
- * record) in the Marketplace. The pre-CAN-7533 `/portal/plugins/automations/*`
- * paths redirect here (`marketplace-redirects.ts`).
- *
- * The id names the automation item or an existing legacy public-share row.
- * A PUBLIC automation resolves either identity and renders for everyone from
- * its pinned snapshot. An automation shared with a team or organization is addressed by
- * the automation itself and is read with the member's own access. Either way
- * the install hands off to the desktop, pinned to the document on the page.
- */
 export default async function PortalSharedAutomationDetailRoutePage({
   params,
 }: PageProps) {
@@ -99,7 +88,6 @@ export default async function PortalSharedAutomationDetailRoutePage({
 
   const detail = resolved.data;
   const audience = sharedDetailAudience(detail.shareScope);
-  // A private share is its owner's alone and never lists in the Marketplace.
   if (audience === null) notFound();
   const ownerName = 'name' in detail.owner ? detail.owner.name : null;
   recordPortalShareView(context, {

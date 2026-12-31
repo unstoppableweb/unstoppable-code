@@ -1,9 +1,3 @@
-// ---------------------------------------------------------------------------
-// Request glue for the Sign in with Slack routes (CAN-7606). The routes stay
-// thin: they read the session and request facts here, call `start.ts` or
-// `link-service.ts`, and serialize the result.
-// ---------------------------------------------------------------------------
-
 import { settingsRouteToPath } from '@canopy/protocol/settings/route-paths';
 import { checkBackendApiGatewayIngress } from '@/lib/backend-api/gateway-ingress';
 import {
@@ -55,13 +49,11 @@ import {
   type SlackLinkStartResult,
 } from './start';
 
-/** The fixed page every callback returns to. */
 export const SLACK_LINK_RETURN_PATH = settingsRouteToPath({
   scope: 'account',
   page: 'integrations',
 });
 
-/** The completion and frontend routing for a start on this request. */
 export async function resolveSlackLinkRouting(
   request: Request,
 ): Promise<GitHubCloudInstallRoutingResult> {
@@ -83,7 +75,6 @@ function linkIdentityFor(brand: string): OAuthServerIdentity | null {
   return isAgentConnectionBrand(brand) ? oauthServerIdentityFor(brand) : null;
 }
 
-/** Runs the start service with the production deps. */
 export async function startSlackLinkForRequest(
   request: Request,
   input: {
@@ -113,13 +104,6 @@ export async function startSlackLinkForRequest(
   );
 }
 
-/**
- * Tries to start Sign in with Slack for a desktop hand-off on this request
- * (`/slack/connect?intent=…`). It starts only where the start route would:
- * a signed-in browser session and same-origin routing. A split deployment
- * needs the page's own origin, so there, and without a session row, the
- * intent goes to the page instead, unspent.
- */
 export async function startSlackLinkHandoff(
   request: Request,
   intent: string,
@@ -147,7 +131,6 @@ export async function startSlackLinkHandoff(
     : { kind: 'refused', reason: result.reason };
 }
 
-/** The named cookie's non-empty value from the request, or `null`. */
 export function readRequestCookie(
   request: Request,
   name: string,
@@ -165,12 +148,10 @@ export function readRequestCookie(
   return null;
 }
 
-/** The state cookie's value from the request, or `null`. */
 export function readSlackLinkStateCookie(request: Request): string | null {
   return readRequestCookie(request, SLACK_LINK_STATE_COOKIE);
 }
 
-/** Runs the callback service with the production deps. */
 export async function completeSlackLinkForRequest(
   request: Request,
   input: {
@@ -198,12 +179,6 @@ export async function completeSlackLinkForRequest(
   );
 }
 
-/**
- * Where a callback with no attempt returns: the configured canonical origin
- * of the brand the request host maps to (the default brand on a host that
- * maps to none, such as the split backend host). Never a value taken from
- * the request itself. `null` when nothing is configured.
- */
 export function fallbackSlackLinkFrontendOrigin(
   request: Request,
 ): string | null {
@@ -218,7 +193,6 @@ export function fallbackSlackLinkFrontendOrigin(
   return isAgentConnectionBrand(fallback) ? canonicalOriginFor(fallback) : null;
 }
 
-/** The 303 back to Integrations with `?slack=<outcome>`. */
 export function slackLinkCallbackResponse(
   result: SlackLinkCallbackResult,
   fallbackOrigin: string | null,

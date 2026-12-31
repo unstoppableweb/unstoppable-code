@@ -1,21 +1,11 @@
 import { isCanonicalUuid } from '@/lib/uuid';
 
-/**
- * Invoice cursors are stateless: preserve the service's exact millisecond
- * window start in a UUID-shaped opaque value. The fixed namespace and UUID
- * version/variant consume 68 bits; the remaining 60 bits store
- * `BigInt(Unix milliseconds) + 2^59`, which covers every valid JavaScript Date
- * without persistence and can be reversed exactly. Invoice display IDs remain
- * date-based; this cursor is not the display ID and is owner-filtered by the
- * invoice service when the page is read.
- */
 const INVOICE_CURSOR_NAMESPACE = '63616e6f-7079-5001';
 const INVOICE_CURSOR_PREFIX = `${INVOICE_CURSOR_NAMESPACE}-8`;
 const TIMESTAMP_BIAS = BigInt(1) << BigInt(59);
 const MAX_CURSOR_PAYLOAD = (BigInt(1) << BigInt(60)) - BigInt(1);
 const PAYLOAD_PATTERN = /^[0-9a-f]{15}$/;
 
-/** Encode an exact canonical ISO instant from the invoice service. */
 export function encodeInvoiceCursor(serviceCursor: string): string | null {
   const milliseconds = Date.parse(serviceCursor);
   if (!Number.isSafeInteger(milliseconds)) return null;
@@ -34,7 +24,6 @@ export function encodeInvoiceCursor(serviceCursor: string): string | null {
   return isCanonicalUuid(cursor) ? cursor : null;
 }
 
-/** Decode a canonical cursor, or return null for an invalid/foreign value. */
 export function decodeInvoiceCursor(cursor: string): string | null {
   if (!isCanonicalUuid(cursor)) return null;
 

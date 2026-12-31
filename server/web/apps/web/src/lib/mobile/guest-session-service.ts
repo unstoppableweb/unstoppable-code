@@ -9,11 +9,8 @@ import { consumeGuestAuthRateLimit } from '@/lib/desktop-auth/guest-rate-limit';
 import { isBrowserGuestsEnabledForAnonymous } from '@/lib/feature-flags/browser-guests';
 import { isMobileGuestsEnabledForAnonymous } from '@/lib/feature-flags/mobile-guests';
 
-// no-store on every response: the mint body carries a reusable bearer token,
-// and availability must follow the kill switch without a cached answer.
 const NO_STORE_HEADERS = { 'Cache-Control': 'no-store' };
 
-/** What Better Auth records on the guest session; nothing else is forwarded. */
 const FORWARDED_MINT_HEADERS = [
   'user-agent',
   CLIENT_IP_HEADER,
@@ -43,10 +40,6 @@ function readClientDeviceId(body: unknown): string | null {
   return typeof raw === 'string' ? normalizeClientDeviceId(raw) : null;
 }
 
-/**
- * Mobile guests require the browser-guest flag as well as their own: the
- * mobile flag only narrows `canopy-web-browser-guests`, never opens it.
- */
 async function isMintOpen(): Promise<boolean> {
   const [browser, mobile] = await Promise.all([
     isBrowserGuestsEnabledForAnonymous(),
@@ -55,12 +48,6 @@ async function isMintOpen(): Promise<boolean> {
   return browser && mobile;
 }
 
-/**
- * The native app sends JSON with no `Origin`. Requiring both keeps web pages
- * from minting through their visitors' browsers: a cross-site JSON POST needs
- * a CORS preflight this route never grants, and a "simple" text/plain POST,
- * which skips the preflight, is refused here.
- */
 function isNativeAppRequest(request: Request): boolean {
   const contentType = request.headers.get('content-type') ?? '';
   return (
@@ -78,7 +65,6 @@ function mintHeaders(request: Request): Headers {
   return headers;
 }
 
-/** Whether the sign-in screen may offer "Continue as guest". */
 export async function resolveMobileGuestAvailability(): Promise<Response> {
   return Response.json(
     { enabled: !isSignUpClosed() && (await isMintOpen()) },
@@ -86,28 +72,6 @@ export async function resolveMobileGuestAvailability(): Promise<Response> {
   );
 }
 
-/**
- * Mints a guest bearer session for the mobile app (CAN-2872): a Better Auth
- * anonymous user, the same kind the browser mint creates, returned as a bearer
- * token because the catch-all strips `set-auth-token` from every response.
- * Each mint creates a new guest, as in the browser. Sign-in later merges the
- * guest into the real account at `exchangeMobileOAuthCode`.
- *
- * The device id only keys the shared guest rate limiter. It is deliberately
- * not bound in `GuestDevice`: the desktop mint resolves that table as identity,
- * and a caller-chosen mobile id must never re-point a desktop's guest.
- *
- * Gates, in the browser mint's order (`guardBrowserGuestMint`):
- *
- *  1. Both guest flags (see {@link isMintOpen}). Off means 404.
- *     Closed sign-up (CAN-7959) then means 403.
- *  2. A native-app request (see {@link isNativeAppRequest}).
- *  3. Any live session on the request, guest or real. Minting would strand it.
- *  4. Device-id validation, before the limiter so a malformed request allocates
- *     no bucket.
- *  5. The guest limiter shared with the desktop and browser mints.
- *  6. The bot-challenge seam.
- */
 export async function resolveMobileGuestSessionMint(
   request: Request,
 ): Promise<Response> {

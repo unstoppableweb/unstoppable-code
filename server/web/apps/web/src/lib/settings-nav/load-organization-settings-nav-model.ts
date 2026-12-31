@@ -30,7 +30,6 @@ import {
   type OrganizationSettingsNavTab,
 } from './types';
 
-/** React owns this cache per server render; no user state survives a request. */
 export const loadSettingsNavViewer = cache(
   async (): Promise<CurrentAccountUser | null> => {
     const result = await getCurrentSessionUser(
@@ -47,13 +46,8 @@ export interface OrganizationSettingsNavData {
   memoryEnabled: boolean;
   digestsEnabled: boolean;
   projectsEnabled: boolean;
-  /** The transcript browser release flag is on for this non-Personal org. Owners only see the tab. */
   transcriptsEnabled: boolean;
   billingNeedsAttention: boolean;
-  /**
-   * Free app access is on (CAN-3926): the Billing settings subtab is named
-   * "AI Credits" and shows credits, payment method, and receipts only.
-   */
   freeAccess: boolean;
   orgLapsed: boolean;
   orgTrialEndedAt: string | null;
@@ -61,14 +55,6 @@ export interface OrganizationSettingsNavData {
   requiredPlanName: string | null;
 }
 
-/**
- * The authorized reads behind the rail and team pages for one explicit viewer.
- * Membership is required (personal organizations included), but no
- * descendant's memory, invoice, member, or digest guard is applied here.
- * Returns null for a malformed id or a non-member. Unexpected failures throw.
- * `loadOrganizationSettingsNavData` wraps this per server request; the
- * hosted settings service calls it with the session viewer it resolved.
- */
 export async function readOrganizationSettingsNavData(
   user: CurrentAccountUser,
   orgId: string,
@@ -94,16 +80,13 @@ export async function readOrganizationSettingsNavData(
 
     return {
       detail,
-      // Personal's AI gateway is its owner's account gateway.
       aiGatewayEnabled: true,
       billingEnabled: !isPersonal && billingEnabled,
       memoryEnabled: !isPersonal && memoryEnabled,
       digestsEnabled: !isPersonal && digestsEnabled,
       projectsEnabled: !isPersonal,
       transcriptsEnabled: !isPersonal && transcriptsEnabled,
-      // There is no subscription to keep, so billing never asks for a card.
       billingNeedsAttention: false,
-      // compat: shipped hosts read these; no organization lapses.
       freeAccess: LEGACY_FREE_ACCESS,
       orgLapsed: LEGACY_ORG_LAPSED,
       orgTrialEndedAt: null,
@@ -116,13 +99,6 @@ export async function readOrganizationSettingsNavData(
   }
 }
 
-/**
- * Shared authorized reads for the rail and team pages, keyed by a stable org ID
- * inside the current React server request. Returning null lets a layout omit
- * the group without replacing page-specific access/error behavior. Unexpected
- * failures still reach the error boundary. The org switcher and page-only data
- * stay in the existing page loaders.
- */
 export const loadOrganizationSettingsNavData = cache(
   async (orgId: string): Promise<OrganizationSettingsNavData | null> => {
     if (!isUuid(orgId)) return null;
@@ -132,11 +108,6 @@ export const loadOrganizationSettingsNavData = cache(
   },
 );
 
-/**
- * Minimal serializable projection; member lists and billing data stay
- * server-side. `externalAgentsEnabled` is the viewer's outside-agents flag,
- * which keeps Policies reachable for a lapsed owner.
- */
 export async function loadOrganizationSettingsNavModel(
   orgId: string,
   { externalAgentsEnabled = false }: { externalAgentsEnabled?: boolean } = {},
@@ -147,7 +118,6 @@ export async function loadOrganizationSettingsNavModel(
     : null;
 }
 
-/** The rail group for one organization's authorized navigation reads. */
 export function buildOrganizationSettingsNavModel(
   data: OrganizationSettingsNavData,
   { externalAgentsEnabled = false }: { externalAgentsEnabled?: boolean } = {},
@@ -166,8 +136,6 @@ export function buildOrganizationSettingsNavModel(
     lapsed: data.orgLapsed,
     billingEnabled: data.billingEnabled,
     canViewUsageStats: data.detail.canViewUsageStats,
-    // The web page supplies the outside-agents card to owners of a
-    // non-Personal organization while the flag is on.
     externalAgentsPolicy:
       externalAgentsEnabled && data.detail.viewerRole === 'OWNER',
     personal,

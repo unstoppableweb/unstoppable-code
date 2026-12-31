@@ -5,11 +5,6 @@ import { recordDesktopOAuthRequestDiagnostic } from '@/lib/desktop-oauth-diagnos
 import { prisma } from '@/lib/prisma';
 import { hashFlowSecret } from './flow-secrets';
 
-/**
- * Records the session a provider callback created on the unfinished flow that
- * started that provider round trip, if any. Never throws: a failed write
- * leaves the flow unbound, and completion then refuses it.
- */
 export async function bindDesktopFlowSession(
   providerState: string,
   sessionId: string,
@@ -26,8 +21,6 @@ export async function bindDesktopFlowSession(
       data: { sessionId },
     });
   } catch (error) {
-    // Fails closed: completion refuses a flow with no bound session. Logged
-    // so an infrastructure failure is told apart from a person's mistake.
     recordDesktopOAuthRequestDiagnostic(
       'warn',
       'desktop_auth_flow.callback_binding_failed',
@@ -36,18 +29,6 @@ export async function bindDesktopFlowSession(
   }
 }
 
-/**
- * Binds an in-app desktop sign-in to the exact session its provider callback
- * creates (CAN-10018). The flow's start stores the hash of the OAuth `state`
- * Better Auth put in the provider URL; when Better Auth's own callback for
- * that state succeeds, this records the session it created on the flow, and
- * completion accepts only that session. A session that appears in the same
- * browser any other way (another tab's sign-in, a one-time auth link) never
- * matches, so it can't be swapped into the desktop's sign-in.
- *
- * Best effort by design: if this write fails, completion finds no bound
- * session and refuses, so a failure here fails closed.
- */
 export const desktopSignInCallbackBindingPlugin = {
   id: 'canopy-desktop-sign-in-callback-binding',
   hooks: {

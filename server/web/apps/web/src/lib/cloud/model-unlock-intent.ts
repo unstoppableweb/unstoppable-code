@@ -1,11 +1,3 @@
-// ---------------------------------------------------------------------------
-// The model a visitor reached for while it was locked, and how it survives the
-// way to unlocking it.
-//
-// Isomorphic and free of React: the composer, the sign-in prompt and the chat
-// page all read the same mapping and the same return-path shape from here.
-// ---------------------------------------------------------------------------
-
 import {
   isBillingIntentIdentifier,
   isBillingWebReturnPath,
@@ -17,21 +9,12 @@ import type {
 import { CHAT_PAGE } from '@/lib/account-api-contracts';
 import { chatRoutePath } from '@/lib/chat-route';
 
-/** The model, and the chat it was picked in; no chat means New Task. */
 export interface PendingModelUnlock {
   readonly modelId?: string;
   readonly harness?: AgentExecutionHarness;
   readonly chatId?: string;
 }
 
-/**
- * What a locked row does when it is activated:
- *
- * - `sign_in`: sign in, refresh, apply the pending model.
- * - `sign_in_then_purchase`: sign in, refresh, open checkout only if the
- *   account that comes back still needs it.
- * - `purchase`: open checkout in place.
- */
 export type ModelLibraryRecoveryAction =
   | 'sign_in'
   | 'sign_in_then_purchase'
@@ -67,13 +50,6 @@ function isUnlockHarness(value: string): value is AgentExecutionHarness {
   );
 }
 
-/**
- * Where sign-in returns to so the pending model can be applied: the chat it
- * was picked in, by its route id (New Task when there is none), carrying the
- * model and chat as query parameters. `undefined` when an id is not one this
- * build would read back, in which case sign-in falls back to its default
- * destination and nothing is applied.
- */
 export function buildModelUnlockReturnPath(
   pending: PendingModelUnlock,
   chatRouteId?: string,
@@ -103,17 +79,10 @@ export function buildModelUnlockReturnPath(
 }
 
 export interface TakenModelUnlockReturn {
-  /** The pending model, or `null` when the URL carried none it could read. */
   readonly pending: PendingModelUnlock | null;
-  /** The URL without the parameters, or `null` when it carried neither. */
   readonly strippedUrl: string | null;
 }
 
-/**
- * Read the pending model back out of a return URL. A repeated or malformed
- * parameter reads as no intent. The URL only ever names what to try: whether
- * the model may be used is decided by the access read that follows.
- */
 export function takeModelUnlockReturn(href: string): TakenModelUnlockReturn {
   const url = new URL(href);
   const { searchParams } = url;

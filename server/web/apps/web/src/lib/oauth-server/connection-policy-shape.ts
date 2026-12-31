@@ -22,14 +22,6 @@ import {
 } from './contract';
 import { isGrantableGroupScope } from './scopes';
 
-/**
- * Structural, catalog-free validation of a `ConnectionPolicy`: exact keys and
- * enums, server-owned groups and targets, identifier formats, bounds, limits
- * and size. Use it to read a stored policy. Saving a policy also needs the
- * catalog checks and the duration window in `connection-policy.ts`.
- */
-
-/** Upper bound on each tool-name list before the catalog narrows it. */
 const TOOL_LIST_MAX = 128;
 const AI_CREDIT_CEILING_PATTERN = /^(0|[1-9][0-9]{0,11})(\.[0-9]{0,5}[1-9])?$/;
 const UTC_TIMESTAMP_PATTERN =
@@ -144,7 +136,6 @@ function parseGroups(
   return groups;
 }
 
-/** The group whose access an organization cap may not exceed, per server. */
 const ORGANIZATION_SCOPED_GROUP: Record<HostedMcpServer, ToolGroup> = {
   account: 'org',
   tasks: 'tasks',
@@ -456,10 +447,6 @@ function parseDuration(
   return { expiresAt: raw };
 }
 
-/**
- * Parse a policy for `server` without the tool catalog. Returns the policy
- * rebuilt from validated parts, or `invalid_policy` with every issue found.
- */
 export function parseStoredConnectionPolicy(
   input: unknown,
   server: HostedMcpServer,
@@ -480,7 +467,6 @@ export function parseStoredConnectionPolicy(
     server === 'account' &&
     (input.schemaVersion === 1 || input.schemaVersion === 2)
   ) {
-    // Account keeps these stored grants readable while rebuilding their shape.
     normalizedInput = normalizeLegacyAccountPolicy(input);
   }
   const issues: Issues = [];

@@ -14,13 +14,6 @@ function loadClient(): Promise<AccountOrganizationSettingsClient> {
   return clientPromise;
 }
 
-/**
- * The browser settings client for the portal's organization project catalog
- * hooks. They run in the portal shell, which tests and lightweight surfaces
- * render without a settings host, so they do not read it from
- * `useSettingsClient()`. The transport loads on the first call, keeping it
- * out of the portal's initial bundle.
- */
 export const orgProjectCatalogSettingsClient: AccountOrganizationSettingsClient =
   {
     read: async (operation, input) =>

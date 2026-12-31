@@ -28,9 +28,6 @@ function unfinished(state: string | undefined): boolean {
   return state === 'pending' || state === 'retryable';
 }
 
-/** Each target locks user then audit. The latest payload is rewritten while the
- * audit lock is held, so concurrent targets cannot lose one another's results.
- */
 async function recoverTarget(auditId: number, userId: number): Promise<void> {
   let payload: AbuseAuditPayload | undefined;
   await decreaseDripUnderLock({
@@ -129,7 +126,6 @@ export async function recoverAbuseAudit(auditId: number): Promise<void> {
     (outcome) =>
       outcome.outcome === 'disabled' && unfinished(outcome.recovery?.state),
   );
-  // Sequential execution is bounded concurrency (one) and avoids a hot audit row.
   for (const target of targets) {
     if (target.userId === undefined) continue;
     try {
@@ -137,9 +133,7 @@ export async function recoverAbuseAudit(auditId: number): Promise<void> {
     } catch (error) {
       try {
         await recordRetryable(auditId, target.userId, error);
-      } catch {
-        /* A persistence outage leaves durable pending/retryable state for replay. */
-      }
+      } catch {}
     }
   }
 }

@@ -5,6 +5,7 @@ import {
   useSharedArtifactsHost,
 } from '@canopy/ui-app/shared-artifacts';
 import { createOfficeWorker } from './office/office-worker-factory';
+import { createBinaryPreviewWorker } from './binary/binary-preview-worker-factory';
 
 import {
   downloadCloudWorkspaceFileVersion,
@@ -25,6 +26,7 @@ import {
 import dynamic from 'next/dynamic';
 import { RemoteControlSavedDeliverableViewer } from './remote-control-saved-deliverable-viewer';
 import { SAVED_COPY_EXPLANATION } from './remote-control-files-status';
+import { useReadWhenShown } from './use-read-when-shown';
 import {
   SavedImagePreview,
   isSavedPreviewImageType,
@@ -58,6 +60,7 @@ import {
   type ActionMenuItem,
 } from '@canopy/ui-shared/components';
 import { DownloadIcon } from '@canopy/ui-shared/icons/AppIcons';
+import { isFilesOnlyRootId } from '@/lib/canopy-client/files-only-root-id';
 import { downloadCloudAttachment } from '@/lib/cloud-client/cloud-attachments';
 import { parseDeliverableLocator } from '@/lib/cloud-client/cloud-deliverables';
 import type { DeliverableTreeChat } from '@/lib/cloud-client/deliverables-fallback';
@@ -99,20 +102,19 @@ const DynamicPptxPreview = dynamic(
   { ssr: false, loading: documentLoading },
 );
 
-/**
- * Byte window the cloud *sandbox* `file.read` bridge serves per request
- * (`cloud-canopy-client.ts` pins `limit=1048576`). The viewer's truncation
- * banner is formatted from this so it states the real cap instead of desktop's
- * 5 MB.
- *
- * Applied only to sandbox roots. This panel is not cloud-only: the composite
- * client routes `file.read` by id namespace, so a non-`cloud:` root is served
- * by the desktop-relay leg, which clips at `MAX_TEXT_BYTES_FULL` (5 MiB).
- * Claiming 1 MB there would understate what is actually on screen.
- */
+const DynamicSqlitePreview = dynamic(
+  () => import('@canopy/ui-rich/binary').then((module) => module.SqlitePreview),
+  { ssr: false, loading: documentLoading },
+);
+
+const DynamicArchivePreview = dynamic(
+  () =>
+    import('@canopy/ui-rich/binary').then((module) => module.ArchivePreview),
+  { ssr: false, loading: documentLoading },
+);
+
 const CLOUD_SANDBOX_PREVIEW_BYTE_BUDGET = 1024 * 1024;
 
-// `SavedImagePreview` renders SVG from an opaque data URL, never a Blob URL.
 const PREVIEW_IMAGE_MIME_TYPES: Readonly<Record<string, string>> = {
   png: 'image/png',
   jpg: 'image/jpeg',
@@ -123,34 +125,11 @@ const PREVIEW_IMAGE_MIME_TYPES: Readonly<Record<string, string>> = {
   svg: 'image/svg+xml',
 };
 
-/**
- * Web adapter for the shared `@canopy/ui-app` file/diff viewers (CAN-746),
- * mirroring `remote-control-shared-chat-panel.tsx`. Rendered inside the portal page's
- * `CanopyClientProvider`, so the shared `useFileViewerStore` resolves the
- * portal-scoped `HttpCanopyClient` and routes reads through the bridged
- * `file.read` / `diff.read` queries.
- *
- * Cloud sandbox roots receive a minimal browser textarea editor, except durable
- * deliverable locators which stay read-only; remote roots remain read-only. `DiffViewer` is read-only on every host.
- */
-
 export interface RemoteControlCodeViewerPanelProps {
   readonly selection: RemoteControlCodeViewerSelection;
   readonly onClose: () => void;
-  /**
-   * Mobile full-screen treatment (CAN-1205). When true the header gets a taller
-   * bar and a ≥44px touch-target close button so the viewer — which fills the
-   * whole shell over the chat on mobile — has a clearly tappable exit. Omitted
-   * (default `false`) keeps the desktop header byte-identical.
-   */
   readonly mobile?: boolean;
-  /** Chats whose durable deliverables can stand in for a sleeping sandbox. */
   readonly savedCopyChats?: readonly DeliverableTreeChat[];
-  /**
-   * Raw-view vocabulary for the selected workspace (CAN-5004), from
-   * `remoteControlRawViewLabel`. The shared viewer still shows Source for a file it
-   * cannot edit.
-   */
   readonly rawViewLabel?: 'source' | 'edit';
 }
 
@@ -183,10 +162,7 @@ function RemoteControlTextareaEditor(slot: FileEditorSlot): JSX.Element {
     )
       return;
     appliedReveal.current = key;
-    // A native textarea exposes CRLF as LF. Resolve offsets in its actual
-    // value so Unicode and complete line terminators select correctly there.
     const range = resolveFileLineRange(editor.value, { line, lineEnd });
-    // Someone typing keeps their caret; the range is only scrolled into view.
     const typing = editor.ownerDocument.activeElement === editor;
     if (!typing) editor.setSelectionRange(range.start, range.end);
     const style = getComputedStyle(editor);
@@ -199,8 +175,6 @@ function RemoteControlTextareaEditor(slot: FileEditorSlot): JSX.Element {
     const padding = Number.isFinite(measuredPadding) ? measuredPadding : 0;
     const lineTop = padding + (range.line - 1) * lineHeight;
     const lineBottom = padding + range.lineEnd * lineHeight;
-    // Paint a line highlight independently of the native selection, which
-    // belongs to the person typing. A local background scrolls with the text.
     editor.style.backgroundImage = `linear-gradient(to bottom, transparent ${lineTop}px, var(--bg-accent-subtle) ${lineTop}px, var(--bg-accent-subtle) ${lineBottom}px, transparent ${lineBottom}px)`;
     editor.style.backgroundAttachment = 'local';
     editor.dataset.revealLine = String(range.line);
@@ -245,10 +219,6 @@ type RemoteControlFileDownloadResult = void | {
   readonly message?: string;
 };
 
-/**
- * One cloud file's download, computed per render: `key` names the file it
- * saves, so state kept for one file never shows on another.
- */
 interface RemoteControlFileDownload {
   readonly key: string;
   readonly run: () => Promise<RemoteControlFileDownloadResult>;
@@ -257,24 +227,15 @@ interface RemoteControlFileDownload {
 
 const DOWNLOAD_FAILED = 'Download failed. Try again.';
 
-/** The error a settled download shows, by the button's rules. */
 function downloadResultError(
   result: RemoteControlFileDownloadResult,
   failureMessage: string,
 ): string | null {
-  // A cancelled download is not a failure: writing error copy for it would
-  // leave stale text on screen after the user navigated away.
   return result?.status === 'failed'
     ? (result.message ?? failureMessage)
     : null;
 }
 
-/**
- * The header ⋯'s Download (CAN-8480). The panel isn't remounted per file the
- * way the keyed button is, so busy and error are kept with the key they
- * belong to, and a download still running when the file changes is left to
- * finish with its result dropped, as the keyed button's unmount does.
- */
 function useRemoteControlFileDownload(
   download: RemoteControlFileDownload | null,
 ): {
@@ -288,15 +249,11 @@ function useRemoteControlFileDownload(
     readonly busy: boolean;
     readonly error: string | null;
   } | null>(null);
-  // Reset during render: another file's busy or error never shows here.
   if (state !== null && state.key !== key) setState(null);
-  // `run` is a new closure every render; `start` calls the current one.
   const downloadRef = useRef(download);
   useLayoutEffect(() => {
     downloadRef.current = download;
   });
-  // Bumped when the file changes and on unmount, so a late result from an
-  // older file is dropped.
   const generation = useRef(0);
   const inFlight = useRef<{
     readonly key: string;
@@ -342,15 +299,6 @@ function useRemoteControlFileDownload(
   };
 }
 
-/**
- * Header/unsupported-file Download control for a cloud sandbox file.
- *
- * Deliberately derived from `request.fileRootLocalId` rather than the viewer
- * session: image tabs never issue a `file.read`, so a session-derived control
- * would be missing on exactly the binaries that most need a download. A
- * separator-less legacy root classifies with a null `chatId` and gets no
- * button — there is no chat to address the request to.
- */
 function RemoteControlFileDownloadButton({
   onDownload,
   testId,
@@ -362,9 +310,6 @@ function RemoteControlFileDownloadButton({
 }): JSX.Element {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // The `key` at the call site remounts this control per file, so a superseded
-  // request's instance is already gone by the time it settles. This flag makes
-  // that explicit rather than relying on setState-after-unmount being a no-op.
   const live = useRef(true);
   useEffect(() => {
     live.current = true;
@@ -408,11 +353,6 @@ function RemoteControlFileDownloadButton({
   );
 }
 
-/**
- * The Code-tab center-content viewer. Renders the shared read-only
- * `FileViewer` / `DiffViewer` for the active selection beneath a header whose
- * "Back to chat" control clears the selection and restores the chat view.
- */
 export function RemoteControlCodeViewerPanel({
   selection,
   onClose,
@@ -423,6 +363,7 @@ export function RemoteControlCodeViewerPanel({
   const client = useCanopyClient();
   const webCore = useContext(WebCoreCloudChatsContext)?.connection ?? null;
   const appName = useBrandOptional()?.displayName;
+  useReadWhenShown(selection.kind === 'file' ? selection.request : null);
   const resolveImageSrc = useCallback(
     async (
       request: RemoteControlCodeViewerSelection['request'],
@@ -455,7 +396,6 @@ export function RemoteControlCodeViewerPanel({
     if (sandboxRoot?.kind === 'attachments') {
       return attachmentPath?.filename ?? selection.title;
     }
-    // A sandbox file's header shows its path, so its failures name the path.
     if (sandboxRoot?.kind === 'sandbox') {
       return (
         deliverableLocator?.filename ??
@@ -469,8 +409,6 @@ export function RemoteControlCodeViewerPanel({
     sandboxRoot?.kind,
     selection,
   ]);
-  // An attachment's or a project file's path leads with its ids, so its
-  // header names the file instead (CAN-6825).
   const idPathFileName =
     sandboxRoot?.kind === 'attachments' ||
     sandboxRoot?.kind === 'workspace-files'
@@ -484,9 +422,6 @@ export function RemoteControlCodeViewerPanel({
     ),
     [idPathFileName],
   );
-  // A separator-less legacy root classifies with a null `chatId`; there is no
-  // chat to address a byte fetch to, so such roots keep the plain `file.read`
-  // fallback instead of a document branch that can only fail.
   const documentHostEnabled =
     sandboxRoot?.kind === 'workspace-files' ||
     ((sandboxRoot?.kind === 'sandbox' || sandboxRoot?.kind === 'attachments') &&
@@ -529,6 +464,7 @@ export function RemoteControlCodeViewerPanel({
       bytes,
       displayName,
       onRenderFailure,
+      onDefect,
       renderKind,
     }: FileRichDocumentSlot): JSX.Element | null => {
       if (renderKind === 'docx') {
@@ -561,7 +497,28 @@ export function RemoteControlCodeViewerPanel({
           />
         );
       }
-      if (renderKind !== 'pdf') return null; // Images use renderImageDocument.
+      if (renderKind === 'archive') {
+        return (
+          <DynamicArchivePreview
+            createWorker={createBinaryPreviewWorker}
+            bytes={bytes}
+            fileName={displayName}
+            onRenderFailure={onRenderFailure}
+            onDefect={onDefect}
+          />
+        );
+      }
+      if (renderKind === 'sqlite') {
+        return (
+          <DynamicSqlitePreview
+            createWorker={createBinaryPreviewWorker}
+            bytes={bytes}
+            onRenderFailure={onRenderFailure}
+            onDefect={onDefect}
+          />
+        );
+      }
+      if (renderKind !== 'pdf') return null;
       return (
         <DynamicPdfPreview
           bytes={bytes}
@@ -599,9 +556,6 @@ export function RemoteControlCodeViewerPanel({
     ),
     [imageMediaType],
   );
-  // One descriptor per render, from the same four roots; the body's
-  // unsupported-file button, the saved copy's button and the header ⋯ all
-  // download through it.
   const downloadFor = (): RemoteControlFileDownload | null => {
     if (selection.kind !== 'file' || sandboxRoot === null) return null;
     if (deliverableLocator !== null) {
@@ -679,9 +633,6 @@ export function RemoteControlCodeViewerPanel({
             });
             return { status: 'saved' };
           } catch (error) {
-            // Match the sandbox leg: cancellation is not a failure, and a
-            // server-authored reason (billing copy, expiry) beats the
-            // generic retry copy.
             if (isAbort(error)) return { status: 'cancelled' };
             return {
               status: 'failed',
@@ -698,9 +649,6 @@ export function RemoteControlCodeViewerPanel({
   const download = downloadFor();
   const downloadButton = (testId: string): JSX.Element | undefined =>
     download === null ? undefined : (
-      // Keyed by the file it downloads: without this, React keeps one
-      // instance's busy/error state across a selection change, so a new file
-      // inherits the previous file's error or stays stuck disabled.
       <RemoteControlFileDownloadButton
         key={`${download.key}:${testId}`}
         onDownload={download.run}
@@ -710,14 +658,9 @@ export function RemoteControlCodeViewerPanel({
           : { failureMessage: download.failureMessage })}
       />
     );
-  // The saved deliverable viewer has no FileViewer header, so no ⋯ there.
   const headerDownload = useRemoteControlFileDownload(
     deliverableLocator === null ? download : null,
   );
-  // Share as artifact (CAN-8018): the shared control's capability gate
-  // decides. Creation is desktop-only; `/chat` mounts a view-only host port
-  // for a signed-in account, so the control renders disabled with its
-  // reason, and without that host nothing is added to the header.
   const sharedArtifactsHost = useSharedArtifactsHost();
   const selectedRequestKey =
     selection.kind === 'file'
@@ -735,9 +678,6 @@ export function RemoteControlCodeViewerPanel({
         </div>
       </Surface>
     ) : null;
-  // The panel names the file exactly once, in its own chrome row. A saved copy
-  // puts its badge and Download there too, so they are present in every body
-  // state — loading, ready, unsupported, and failed metadata alike.
   const chromeActions =
     deliverableLocator === null ? null : (
       <>
@@ -750,11 +690,6 @@ export function RemoteControlCodeViewerPanel({
         {downloadButton('file-viewer-download')}
       </>
     );
-  // Content headers end [Share] [⋯] after the view controls (CAN-8480). The
-  // ⋯ holds Download, offered only for cloud files: a paired desktop's file
-  // shows Share alone. A failed download shows inline ahead of them, never
-  // in the menu. Undefined when nothing fills it, so the header row isn't
-  // forced open by an empty fragment.
   const headerDownloadActions: ActionMenuItem[] =
     download === null
       ? []
@@ -763,8 +698,6 @@ export function RemoteControlCodeViewerPanel({
             key: 'download',
             label: headerDownload.busy ? 'Downloading…' : 'Download',
             icon: <DownloadIcon />,
-            // Shared with the saved-copy button, which never mounts beside
-            // this row: a saved deliverable gets a null descriptor.
             testId: 'file-viewer-download',
             busy: headerDownload.busy,
             disabled: headerDownload.busy,
@@ -816,17 +749,23 @@ export function RemoteControlCodeViewerPanel({
         {...(idPathFileName === undefined
           ? {}
           : { renderPathBreadcrumb: renderFileName })}
-        supportedDocumentKinds={['pdf', 'docx', 'xlsx', 'pptx', 'video']}
+        supportedDocumentKinds={[
+          'pdf',
+          'docx',
+          'xlsx',
+          'pptx',
+          'video',
+          'sqlite',
+          'archive',
+        ]}
         request={selection.request}
         revealLine={selection.reveal}
-        resolveImageSrc={resolveImageSrc}
+        {...(isFilesOnlyRootId(selection.request.fileRootLocalId)
+          ? {}
+          : { resolveImageSrc })}
         rawViewLabel={rawViewLabel}
         {...(hasAuthoritativeMediaType
           ? {
-              // The attachment MIME type is authoritative in both directions:
-              // it forces rich dispatch for extensionless names AND suppresses
-              // it for a file whose name merely ends in `.pdf`/`.docx`/`.xlsx`/`.pptx`,
-              // which extension dispatch alone would feed to a rich renderer.
               requestRenderKind:
                 imageMediaType !== undefined
                   ? ('image' as const)
@@ -878,9 +817,6 @@ export function RemoteControlCodeViewerPanel({
           gap="inline"
           className="shrink-0 items-center"
         >
-          {/* The 44px tap container keeps the CAN-1205 touch target: the
-              Button's own box is 32px, and its coarse-pointer hit area
-              (which reaches 44px) is a pseudo-element no box measures. */}
           <span
             className="relative inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center"
             data-testid="remote-control-code-viewer-back"

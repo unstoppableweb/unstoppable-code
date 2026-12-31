@@ -9,8 +9,6 @@ interface Context {
 
 const NO_STORE = { 'Cache-Control': 'private, no-store' };
 
-// Under the brand namespace because every public share kind resolves through
-// `publicShareSnapshotApiPath` in `@canopy/protocol`.
 export const GET = v1Route(
   '[brandNamespace]/public-shares/bots/[externalId]',
   async (request: Request, { params }: Context): Promise<Response> => {

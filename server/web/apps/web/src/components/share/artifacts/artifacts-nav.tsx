@@ -4,11 +4,6 @@ import { createContext, useContext, type JSX, type ReactNode } from 'react';
 
 const ArtifactsNavContext = createContext(false);
 
-/**
- * Whether the signed-in rail serves the Artifacts row (`/portal/artifacts`,
- * CAN-8227): a signed-in account. The page and the operations route check
- * the same account gate themselves.
- */
 export function ArtifactsNavProvider({
   enabled,
   children,

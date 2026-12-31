@@ -22,25 +22,14 @@ import { requestNewTaskModel } from '../new-task-model-request-store';
 import type { SendFundingHoldView } from '../send-funding-hold-store';
 import { useWebOwnSources } from './web-own-sources';
 
-/** The held send's notice (CAN-7502): how to send it, not "out of credits". */
 export const HELD_SEND_PROVIDER_TITLE = 'Choose how to send this';
 
-/** What the notice offers, naming the AI gateway where it is offered. */
 export function heldSendProviderBody(gatewayOffered: boolean): string {
-  // One list with a single "or", in the order the provider list offers them.
   return gatewayOffered
     ? 'Connect a Claude API key, ChatGPT API key, AI gateway, or buy credits.'
     : 'Connect a Claude API key, ChatGPT API key, or buy credits.';
 }
 
-/**
- * A held New Task send at 0 credits while the person's own key could fund it
- * (CAN-7502): the out-of-credits notice offers "Choose provider" (or
- * "Continue with your Claude key" once exactly one key is ready), and the
- * shared provider dialog connects a key in place. Choosing a key moves the
- * draft onto that key's model and sends it, through the funding gate again.
- * Buying from the credits row opens the hold's checkout.
- */
 export function HeldSendProviderChoiceNotice({
   hold,
   availableModels,
@@ -48,7 +37,6 @@ export function HeldSendProviderChoiceNotice({
 }: {
   readonly hold: SendFundingHoldView;
   readonly availableModels: ModelCatalog | undefined;
-  /** Refetch the catalog, so the key's models are listed. */
   readonly onKeyConnected: () => void;
 }): JSX.Element | null {
   const brand = useBrandOptional();
@@ -65,7 +53,6 @@ export function HeldSendProviderChoiceNotice({
         };
   }, [availableModels, hold.modelId]);
 
-  // A new task has no harness yet: either key can start it.
   const own = useWebOwnSources({
     catalog: availableModels,
     target,
@@ -109,9 +96,6 @@ export function HeldSendProviderChoiceNotice({
     [brand, own.presentation],
   );
 
-  // With nothing ready to send it, the list is the only next step: it opens
-  // with the hold, once, so choosing doesn't take another click. Closing it
-  // leaves the notice to reopen it.
   const [autoOpened, setAutoOpened] = useState(false);
   if (!autoOpened && own.loaded && choices.primary.kind === 'choose-provider') {
     setAutoOpened(true);
@@ -120,7 +104,6 @@ export function HeldSendProviderChoiceNotice({
 
   const close = useCallback((): void => setOpen(false), []);
 
-  /** Move the draft onto the row's model and send it. */
   const { modelOf } = own;
   const choose = useCallback(
     (row: ProviderChoiceRow): void => {
@@ -156,10 +139,6 @@ export function HeldSendProviderChoiceNotice({
     testId: 'send-funding-provider-choice',
   };
 
-  // Until the key and gateway statuses answer, the notice would change its
-  // copy under the person and the list would open late: it appears once,
-  // settled, as the list opens with it. The composer's footer already says
-  // what the send waits on.
   if (!own.loaded) return null;
 
   return (
@@ -170,8 +149,6 @@ export function HeldSendProviderChoiceNotice({
         placement="composer"
         billingEnabled={hold.canPurchase}
         providerChoice={providerChoice}
-        // A first message has no chat to keep going yet: it asks how to send
-        // it, before saying anything about a balance (CAN-7502).
         title={HELD_SEND_PROVIDER_TITLE}
         onDismiss={hold.dismiss}
         dismissTestId="send-funding-dismiss"
@@ -184,8 +161,6 @@ export function HeldSendProviderChoiceNotice({
         onClose={close}
         choices={choices}
         target={target}
-        // A held message, not a stopped chat: "Choose a provider" and "Pick
-        // a provider to send your message."
         condition="queued_held"
         presentation={presentation}
         restoreFocusRef={restoreFocusRef}
@@ -198,8 +173,6 @@ export function HeldSendProviderChoiceNotice({
                 action="set-up"
                 recommended={recommended}
                 onClick={() => {
-                  // The setup dialog takes over from the list, and the list
-                  // comes back when it closes.
                   setOpen(false);
                   own.openGatewaySetup(() => setOpen(true));
                 }}
@@ -221,7 +194,6 @@ export function HeldSendProviderChoiceNotice({
                 action="buy"
                 recommended={recommended}
                 onClick={() => {
-                  // The dialog closes before the checkout opens.
                   setOpen(false);
                   hold.buy();
                 }}

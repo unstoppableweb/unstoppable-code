@@ -11,11 +11,6 @@ interface PublicShareRouteContext {
   params: Promise<{ brandNamespace: string; externalId: string }>;
 }
 
-/**
- * Anonymous pinned-snapshot resolve for the desktop deep-link landing view
- * (CAN-2361) — the pipeline counterpart of the skills route. Serves only the
- * pinned share snapshot; unknown/revoked/tombstoned shares are a uniform 404.
- */
 export const GET = v1Route(
   '[brandNamespace]/public-shares/pipelines/[externalId]',
   async (

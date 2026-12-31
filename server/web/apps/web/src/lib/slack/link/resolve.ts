@@ -1,45 +1,3 @@
-// ---------------------------------------------------------------------------
-// Whose computer may this Slack user's mention run on? (CAN-7606, for CAN-7607)
-//
-// `resolveSlackMentionTarget` is the one answer the Slack dispatch worker
-// asks for, or a typed refusal. It reads everything live and refuses on any
-// miss, in this order:
-//   1. the Slack app config is present (`slack_unavailable`);
-//   2. the bot install the mention arrived through is enabled (`not_installed`);
-//   3. an active link exists for the Slack user (`not_linked`);
-//   4. the team rule: the mention's install team is the link's install team,
-//      or both carry the same non-empty Enterprise Grid id (`team_mismatch`);
-//   5. on the enterprise path, the link's own install is also enabled
-//      (`not_installed`);
-//   6–12. `evaluateSlackLink`: the gate, the account, the connection, its
-//      client, its status and policy, and the computer's pairing;
-//   13. presence: `online` from relay presence. A failed or slow presence
-//      read is `online: false`, never a refusal.
-// Steps 6 to 13 are the channel core's (`messaging-channels/core/
-// link-evaluation.ts`, CAN-9003); steps 1 to 5 are Slack's own.
-//
-// Contract for CAN-7607:
-// - Call this at checkout, immediately before `openSlackOrchestratorSession`,
-//   not when the job is enqueued, so pause and remove stop the next dispatch.
-//   They don't cancel a turn already running.
-// - Each refusal reason maps one-to-one to a setup message.
-// - The caller's process needs the feature flag client: the gate is
-//   evaluated on every resolve.
-// - Disconnect in the Slack section and Remove on External agents both
-//   unlink, so they answer `not_linked`. `connection_revoked` comes only from
-//   a path that revokes the connection without unlinking.
-//
-// Enterprise Grid is not tested against a real Grid workspace. The rule fails
-// closed: on Grid the event's sender team may differ from the team in the
-// person's sign-in token, in which case step 3 answers `not_linked` and the
-// enterprise rule is never reached.
-//
-// The Slack dispatch worker (`lib/slack/dispatch.ts`, CAN-7607) is the caller.
-// A gate that can't be evaluated answers the flag's unavailable value, which
-// reads as `not_enabled`; the worker waits for the flag client before its
-// first mention so a cold start doesn't judge mentions against defaults.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { isSlackMentionsEnabledFor } from '@/lib/feature-flags/slack-mentions';
 import {
@@ -61,21 +19,16 @@ import { SLACK_FIRST_PARTY_CLIENT_ID } from './first-party-client';
 
 export { SLACK_UNNAMED_COMPUTER };
 
-/** How long the presence read may take before the computer reads offline. */
 export const SLACK_MENTION_PRESENCE_TIMEOUT_MS = 1_500;
 
 export interface SlackMentionInput {
   readonly appId: string;
-  /** The workspace the mention arrived in, whose bot token the reply uses. */
   readonly installTeamId: string;
-  /** The sender's own team, from the event. */
   readonly userTeamId: string;
   readonly slackUserId: string;
-  /** The sender's Enterprise Grid id; `null` outside Enterprise Grid. */
   readonly enterpriseId: string | null;
 }
 
-/** Steps 6 to 12: why an active link can't carry a mention. */
 export type SlackLinkRefusalReason = ChannelLinkRefusalReason;
 
 export type SlackMentionRefusalReason =
@@ -102,18 +55,12 @@ export type SlackMentionTarget =
       readonly ok: false;
       readonly reason: Exclude<SlackMentionRefusalReason, 'connection_paused'>;
     }
-  /** Paused: the connection's id, for a direct link to Resume it. */
   | {
       readonly ok: false;
       readonly reason: 'connection_paused';
       readonly connectionExternalId: string;
     };
 
-/**
- * A Slack link as the resolver, Settings and the thread-context route read
- * it: the `channel_account_links` row's Slack keys
- * (`channel-tables/links.ts`) and the relations `evaluateSlackLink` reads.
- */
 export type SlackLinkForEvaluation = ChannelLinkEvaluationInput & {
   readonly id: number;
   readonly externalId: string;
@@ -134,12 +81,6 @@ const DEFAULT_EVALUATION_DEPS: SlackLinkEvaluationDeps = {
   isGateOnFor: isSlackMentionsEnabledFor,
 };
 
-/**
- * Steps 6 to 12 over one loaded link, run by the channel core
- * (`evaluateChannelLink`) for the Slack first-party client. The settings read
- * calls this for each link, so the panel and the resolver always agree about
- * a link's state.
- */
 export async function evaluateSlackLink(
   link: SlackLinkForEvaluation,
   options: {
@@ -154,7 +95,6 @@ export async function evaluateSlackLink(
   });
 }
 
-/** Whether the bot install for `(teamId, appId)` exists and is enabled. */
 export async function isSlackInstallEnabled(
   teamId: string,
   appId: string,
@@ -163,7 +103,6 @@ export async function isSlackInstallEnabled(
   return row !== null && row.disabledAt === null;
 }
 
-/** The live reads the resolver makes; Postgres and the relay outside tests. */
 export interface SlackMentionResolverDeps extends SlackLinkEvaluationDeps {
   readonly readConfig: () => { readonly appId: string } | null;
   readonly isInstallEnabled: (
@@ -175,7 +114,6 @@ export interface SlackMentionResolverDeps extends SlackLinkEvaluationDeps {
     readonly userTeamId: string;
     readonly slackUserId: string;
   }) => Promise<SlackLinkForEvaluation | null>;
-  /** Never rejects; the computers online now, by relay device id and name. */
   readonly readPresence: (
     userId: number,
     timeoutMs: number,
@@ -207,7 +145,6 @@ function nonEmptySlackId(value: string | null): string | null {
   return value !== null && isSlackId(value) ? value : null;
 }
 
-/** The team rule (decision 10): same install team, or a shared Grid id. */
 function passesTeamRule(
   link: SlackLinkForEvaluation,
   input: SlackMentionInput,
@@ -225,10 +162,6 @@ function passesTeamRule(
   return false;
 }
 
-/**
- * Whose computer this Slack user's mention may run on, or why not. See the
- * module comment for the order of checks and the CAN-7607 contract.
- */
 export async function resolveSlackMentionTarget(
   input: SlackMentionInput,
   options: {
@@ -242,20 +175,17 @@ export async function resolveSlackMentionTarget(
   const timeoutMs =
     options.presenceTimeoutMs ?? SLACK_MENTION_PRESENCE_TIMEOUT_MS;
 
-  // 1. Config, and a mention for the app we trust.
   const config = deps.readConfig();
   if (config === null) return { ok: false, reason: 'slack_unavailable' };
   if (input.appId !== config.appId) {
     return { ok: false, reason: 'slack_unavailable' };
   }
-  // 2. The install the mention arrived through.
   if (
     !isSlackId(input.installTeamId) ||
     !(await deps.isInstallEnabled(input.installTeamId, input.appId))
   ) {
     return { ok: false, reason: 'not_installed' };
   }
-  // 3. The sender's active link.
   if (!isSlackId(input.userTeamId) || !isSlackId(input.slackUserId)) {
     return { ok: false, reason: 'not_linked' };
   }
@@ -265,17 +195,14 @@ export async function resolveSlackMentionTarget(
     slackUserId: input.slackUserId,
   });
   if (link === null) return { ok: false, reason: 'not_linked' };
-  // 4. The team rule.
   const team = passesTeamRule(link, input);
   if (team === false) return { ok: false, reason: 'team_mismatch' };
-  // 5. On the enterprise path, the install that authorized the link.
   if (
     team === 'enterprise' &&
     !(await deps.isInstallEnabled(link.slackInstallTeamId, input.appId))
   ) {
     return { ok: false, reason: 'not_installed' };
   }
-  // 6–13: the channel core's link evaluation and presence read.
   return resolveLinkTarget(link, {
     firstPartyClientId: SLACK_FIRST_PARTY_CLIENT_ID,
     deps,

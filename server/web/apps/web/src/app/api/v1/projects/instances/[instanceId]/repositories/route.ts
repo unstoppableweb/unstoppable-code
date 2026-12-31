@@ -13,7 +13,6 @@ interface RouteContext {
   params: Promise<{ instanceId: string }>;
 }
 
-/** This device's repository selection for its project (CAN-5189, D9). */
 export const GET = v1Route(
   'projects/instances/[instanceId]/repositories',
   async (request: Request, context: RouteContext): Promise<Response> => {
@@ -26,7 +25,6 @@ export const GET = v1Route(
   },
 );
 
-/** Replace the selection, compare-and-set on its revision. */
 export const PUT = v1Route(
   'projects/instances/[instanceId]/repositories',
   async (request: Request, context: RouteContext): Promise<Response> => {

@@ -1,17 +1,3 @@
-// ---------------------------------------------------------------------------
-// The cloud chat pipeline executions port (CAN-6339, plan CP-41): a cloud
-// chat lists, reads and controls the cloud runs its task started, through
-// the web core's `worker.pipeline.execution.*` operations (CAN-6214), in
-// process as the chat owner's web core session.
-//
-// As desktop scopes a chat's execution actions to its task's runs and the
-// global runs it started, a cloud chat reaches only the runs whose agent
-// initiator is its own project and task. Any other run, including one the
-// owner may not read, is `not_found`, so a chat never learns that another
-// run exists. Every control is keyed by the tool call, so a redelivered call
-// is answered by the web core's receipt instead of applying twice.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import type { ZodType, z } from 'zod';
@@ -38,7 +24,6 @@ import { WebCoreError } from '@/lib/web-core/operations';
 import type { WebAgentActionHost } from './host-context';
 import { runOwner } from './web-pipelines-port';
 
-/** What the port runs on; tests replace it. */
 export interface WebPipelineExecutionsPortDeps {
   readonly session: (host: WebAgentActionHost) => Promise<WebCoreSession>;
   readonly call: <Result extends ZodType>(
@@ -49,8 +34,6 @@ export interface WebPipelineExecutionsPortDeps {
   ) => Promise<z.output<Result>>;
 }
 
-// Loaded lazily, as the pipelines port loads them: the web core's handlers
-// load the whole server graph.
 const DEFAULT_DEPS: WebPipelineExecutionsPortDeps = {
   session: async (host) =>
     (await import('./agent-core-session')).webAgentCoreSession(host),
@@ -65,7 +48,6 @@ const DEFAULT_DEPS: WebPipelineExecutionsPortDeps = {
 
 type Call = AgentActionCall<WebAgentActionHost>;
 
-/** Whether the calling chat's task started this run. */
 function startedByCaller(
   detail: WorkerPipelineExecutionDetail | undefined,
   call: Call,
@@ -78,22 +60,14 @@ function startedByCaller(
   );
 }
 
-/** The control's key, one per tool call; hashed to fit the key's length. */
 function controlKey(action: PipelineExecutionAction, call: Call): string {
   const key = agentActionIdempotencyKey(action.type, call, action);
   return `agent-action:${createHash('sha256').update(key).digest('hex')}`;
 }
 
-/**
- * The cloud `AgentPipelineExecutionsPort`, over the shared cloud run calls
- * (`@canopy/agent-actions`). `pipeline.execution_chain` (a plan_ready
- * follow-up) and the task-scoped list alias are not offered: cloud runs have
- * no task or plan file.
- */
 export function createWebPipelineExecutionsPort(
   deps: WebPipelineExecutionsPortDeps = DEFAULT_DEPS,
 ): AgentPipelineExecutionsPort<WebAgentActionHost> {
-  /** The chat owner's web core session, reaching the runs its task started. */
   async function access(call: Call): Promise<CloudRunAccess> {
     const session = await deps.session(call.host);
     return {
@@ -165,8 +139,6 @@ export function createWebPipelineExecutionsPort(
       );
     },
 
-    // A live cloud run has no failed work the executor retries in place,
-    // and one that ended runs again only as a new run (pipeline.run).
     retry: () =>
       Promise.reject(
         new AgentPortError('unsupported_action', CLOUD_RUN_RETRY_UNSUPPORTED),

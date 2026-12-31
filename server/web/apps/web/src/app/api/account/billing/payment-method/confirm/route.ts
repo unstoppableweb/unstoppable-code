@@ -11,9 +11,6 @@ import { parseJsonBody } from '@/lib/teams/route-support';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-// Saves the confirmed card as the user's default and nothing else. Shipped
-// clients may still send the tier-era `planKey` and `subscribeNow` fields; they
-// are ignored so an old build saves its card without an error. // compat
 export const POST = accountRoute(
   'billing/payment-method/confirm',
   async (request: Request): Promise<Response> => {

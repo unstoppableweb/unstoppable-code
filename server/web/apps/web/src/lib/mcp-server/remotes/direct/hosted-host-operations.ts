@@ -34,14 +34,6 @@ import {
   withKnownPipelineTriggers,
 } from '@/lib/mcp-server/remotes/reads/pipeline-results';
 
-/**
- * The hosted tools' direct channel calls (CAN-5985), outside the CanopyClient
- * manifest: each reads or does one reviewed thing on the computer, held to
- * the hosted allowlist by the guarded transport, and validates the reply
- * before a tool projects it. A reply of the wrong shape rejects with
- * {@link HostedReplyMalformedError}; the call ran, its result is unusable.
- */
-
 const HOSTED_REPLY_MALFORMED_CODE = 'hosted_reply_malformed';
 
 export class HostedReplyMalformedError extends Error {
@@ -63,13 +55,11 @@ export class HostedUsageLimitsTooLargeError extends Error {
   }
 }
 
-/** One worktree on the computer, by its local IDs. */
 export interface HostedWorktreeRef {
   readonly projectId: string;
   readonly worktreeId: string;
 }
 
-/** One changed file as `activity:changed-files` reports it. */
 export interface HostedChangedFile {
   readonly path: string;
   readonly status: string;
@@ -87,7 +77,6 @@ export interface HostedChangedFiles {
 
 export type HostedTurnStopOutcome = 'stop_requested' | 'turn_not_active';
 
-/** One branch from `home:list-branch-targets` (bare name, never `origin/`). */
 export interface HostedBranchEntry {
   readonly name: string;
   readonly isRemote: boolean;
@@ -97,21 +86,13 @@ export interface HostedBranchEntry {
   readonly hasRemoteRef: boolean;
 }
 
-/**
- * A workspace's branch catalogue. A hosted session reads the legacy
- * catalogue: bare branch names, the form `worktree:set-tracked-base-branch`
- * and a `base_branch` task source take.
- */
 export interface HostedBranchTargets {
-  /** False when the workspace has no canonical repository to list. */
   readonly supported: boolean;
   readonly branches: readonly HostedBranchEntry[];
   readonly defaultBranch: string | null;
-  /** The source's HEAD has no commit yet; absent is unknown. */
   readonly headUnborn?: boolean;
 }
 
-/** `hook:change-pause`'s answer; a refusal changed nothing. */
 export type HostedHookPauseReply =
   | { readonly ok: true; readonly pausedHookKeys: readonly string[] }
   | {
@@ -120,18 +101,15 @@ export type HostedHookPauseReply =
       readonly error: string;
     };
 
-/** Which hooks one `hook:change-pause` call pauses or resumes. */
 export type HostedHookPauseTarget = {
   readonly kind: 'pause' | 'resume';
 } & ({ readonly hookKey: string } | { readonly all: true });
 
-/** One queued message of one worktree chat. */
 export interface HostedQueueEntryRef extends HostedWorktreeRef {
   readonly chatId: string;
   readonly entryId: string;
 }
 
-/** A sidebar group as `sidebar-item-groups:create` returns it. */
 export interface HostedSidebarGroup {
   readonly id: string;
   readonly name: string;
@@ -140,127 +118,71 @@ export interface HostedSidebarGroup {
 }
 
 export interface HostedHostOperations {
-  /** A sanitized provider usage-limits snapshot for this host. */
   getUsageLimits(): Promise<UsageLimitsSnapshot>;
-  /**
-   * Recover checkout readiness after a task-create step, without another
-   * write. `missing` means a fresh read no longer lists the worktree.
-   */
   worktreeSetup(
     worktree: HostedWorktreeRef,
   ): Promise<'ready' | 'pending' | 'failed' | 'missing'>;
-  /** `tracked-plans:list`, as Portal's plan list projects it. */
   listPlans(worktree: HostedWorktreeRef): Promise<RemoteControlPlanSummary[]>;
-  /** `activity:changed-files`. */
   changedFiles(worktree: HostedWorktreeRef): Promise<HostedChangedFiles>;
-  /** `github:get-pr-state`: Portal's pull request state record. */
   pullRequestState(
     worktree: HostedWorktreeRef,
   ): Promise<Readonly<Record<string, unknown>>>;
-  /**
-   * `pipelines:list-for-worktree`; without a worktree, the project's default
-   * one.
-   */
   listPipelines(scope: {
     readonly projectId: string;
     readonly worktreeId?: string;
   }): Promise<RemoteControlPipelineListResult>;
-  /** `pipelines:list-worktree-executions`. */
   listPipelineRuns(
     worktree: HostedWorktreeRef,
   ): Promise<RemoteControlPipelineExecutionListResult>;
-  /** `pipelines:get-worktree-execution`; null when the run is gone. */
   getPipelineRun(
     worktree: HostedWorktreeRef,
     executionId: string,
   ): Promise<RemoteControlPipelineRun | null>;
-  /**
-   * `chat:cancel` for one exact turn: stops it only while it runs or waits,
-   * never a newer turn.
-   */
   stopTurn(
     worktree: HostedWorktreeRef,
     input: { readonly chatId: string; readonly turnId: string },
   ): Promise<HostedTurnStopOutcome>;
-  /**
-   * `work-entries:create`: an empty work entry in a cowork project (a new
-   * one, or one no chat has written to yet).
-   */
   createWorkEntry(projectId: string): Promise<string>;
 
-  // CAN-7445: the Tasks tools on a connected computer.
-
-  /** `plugin-catalog:list`: the computer's plugin, skill, collection and MCP catalogue. */
   listPluginCatalog(projectId: string): Promise<RemoteControlPluginCatalog>;
-  /** `home:list-branch-targets`: may contact the remote once for the default branch. */
   listBranchTargets(workspaceId: string): Promise<HostedBranchTargets>;
-  /** `worktree:activity-entities`: hooks, plans, scripts and the like. */
   listActivityEntities(
     worktree: HostedWorktreeRef,
   ): Promise<readonly RemoteControlEntityEnvelope[]>;
-  /** `hook:change-pause` for one named hook or all of a worktree's hooks. */
   changeHookPause(
     worktree: HostedWorktreeRef,
     target: HostedHookPauseTarget,
   ): Promise<HostedHookPauseReply>;
-  /**
-   * `chat:queue-cancel`, `chat:queue-edit` and `chat:queue-force`. The
-   * computer resolves these for every outcome, so a resolved call does not
-   * prove the entry changed: confirm with a live re-read.
-   */
   cancelQueued(entry: HostedQueueEntryRef): Promise<void>;
-  /**
-   * Replaces the text. Carries no attachments or file references, and the
-   * computer clears an entry's when they are omitted: callers refuse an entry
-   * that has any.
-   */
   editQueued(entry: HostedQueueEntryRef, text: string): Promise<void>;
   forceQueued(entry: HostedQueueEntryRef): Promise<void>;
-  /** `worktree:set-label`; `null` clears the label. */
   setWorktreeLabel(
     worktree: HostedWorktreeRef,
     label: string | null,
   ): Promise<void>;
-  /** `worktree:set-hidden`. */
   setWorktreeHidden(
     worktree: HostedWorktreeRef,
     hidden: boolean,
   ): Promise<void>;
-  /** `worktree:set-tracked-base-branch` with a bare branch name. */
   setTrackedBaseBranch(
     worktree: HostedWorktreeRef,
     baseBranch: string,
   ): Promise<void>;
-  /** `work-entries:update`, the title only; `null` clears it. */
   updateWorkEntryTitle(
     entry: { readonly projectId: string; readonly entryId: string },
     title: string | null,
   ): Promise<void>;
-  /** `sidebar-item-groups:move-item`; a `null` group takes the item out of its group. */
   moveGroupItem(input: {
     readonly workspaceLocalId: string;
     readonly itemId: string;
     readonly groupId: string | null;
   }): Promise<void>;
-  /**
-   * `sidebar-item-groups:create`: always a new group, even when one with the
-   * same name exists. A reply of the wrong shape rejects with
-   * {@link HostedReplyMalformedError} after the group exists.
-   */
   createGroup(input: {
     readonly workspaceLocalId: string;
     readonly itemId: string;
     readonly name: string;
     readonly color?: SidebarItemGroupColor;
   }): Promise<HostedSidebarGroup>;
-  /**
-   * Archives a worktree task as locked, keeping its branch (CAN-7446):
-   * `worktree:archive` with `projectId` for a single-repo workspace,
-   * `workspace:archive-worktree` with `workspaceId` for a multi-repo one.
-   * Resolves with the reply's `success` only; its warnings may carry host
-   * paths and are dropped. A reply without a boolean `success` rejects with
-   * {@link HostedReplyMalformedError}.
-   */
   archiveWorktree(
     worktree: HostedWorktreeRef,
     options: {
@@ -268,18 +190,12 @@ export interface HostedHostOperations {
       readonly expectedCreatedAt?: string;
     },
   ): Promise<{ readonly success: boolean }>;
-  /**
-   * `work-entries:delete` as a locked archive (`lockAfterArchive: true`), never
-   * the Delete path (CAN-7446). The reply carries no outcome flag: it resolves
-   * once the archive committed, and its body is ignored.
-   */
   archiveWorkEntry(entry: {
     readonly projectId: string;
     readonly entryId: string;
   }): Promise<void>;
 }
 
-/** Which archive channel a worktree task's workspace takes. */
 export type HostedWorkspaceKind = 'single-repo' | 'multi-repo';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -296,7 +212,6 @@ function count(value: unknown): number | null {
     : null;
 }
 
-/** The desktop's `toPlanSummary`, over a `tracked-plans:list` row. */
 function planSummary(value: unknown): RemoteControlPlanSummary | null {
   if (
     !isRecord(value) ||
@@ -361,7 +276,6 @@ function changedFileList(
   });
 }
 
-/** A `plugin-catalog:list` reply, as the hosted session validates it. */
 export const pluginCatalogSchema = z
   .object({
     collections: z
@@ -527,9 +441,6 @@ export function createHostedHostOperations(
           isRecord(item) && hostWorktreeRowId(item) === worktree.worktreeId,
       );
       if (!isRecord(row)) {
-        // `worktree:create` replies only after its row is persisted, so a
-        // fresh read without it shows a rollback or removal. A projection-only
-        // read (`stale`) can omit rows, so it decides nothing.
         return value.stale === true ? 'pending' : 'missing';
       }
       const creation = isRecord(row.creation) ? row.creation : undefined;
@@ -537,12 +448,9 @@ export function createHostedHostOperations(
       if (row.setupPhase === 'git-ready' || creation?.state === 'complete') {
         return 'ready';
       }
-      // A row with no setup phase is ready. Every create in progress carries a
-      // pending phase or a creation record.
       if (row.setupPhase === undefined && creation === undefined) {
         return 'ready';
       }
-      // A refused deferred checkout keeps its reservation, marked broken.
       return isRecord(row.healthIssue) && row.healthIssue.status === 'broken'
         ? 'failed'
         : 'pending';
@@ -631,8 +539,6 @@ export function createHostedHostOperations(
       const reply = await transport.invoke(HOSTED_WORK_ENTRY_CREATE_CHANNEL, {
         projectId,
       });
-      // The new entry, or an existing entry no chat has written to yet, which
-      // the computer reuses rather than add a duplicate empty row.
       const entryId =
         isRecord(reply) && isRecord(reply.entry) ? reply.entry.id : undefined;
       if (!nonEmpty(entryId)) {
@@ -663,7 +569,6 @@ export function createHostedHostOperations(
         throw new HostedReplyMalformedError(channel);
       }
       return reply.entities.flatMap((value: unknown) => {
-        // A newer computer may list entity types this server doesn't know.
         if (
           isRecord(value) &&
           typeof value.entityType === 'string' &&
@@ -713,7 +618,6 @@ export function createHostedHostOperations(
       });
     },
     async setWorktreeLabel(worktree, label) {
-      // An omitted label clears it; the hosted policy refuses an empty one.
       await transport.invoke(HOSTED_TASK_CHANNELS.worktreeSetLabel, {
         ...worktreeArgs(worktree),
         ...(label === null ? {} : { label }),

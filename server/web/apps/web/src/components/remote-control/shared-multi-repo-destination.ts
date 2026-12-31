@@ -9,7 +9,6 @@ export interface SharedDestinationProjection {
   workspaces: readonly RemoteControlWorkspaceEntity[];
 }
 
-/** Command acknowledgement can precede the overview delta that contains the binding. */
 export async function waitForSharedMultiRepoDestination(
   read: () => SharedDestinationProjection,
   target: Pick<SharedDestinationProjection, 'client' | 'sessionId'>,

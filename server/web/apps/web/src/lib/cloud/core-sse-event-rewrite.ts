@@ -2,7 +2,6 @@ const CARRIAGE_RETURN = 0x0d;
 const LINE_FEED = 0x0a;
 const LINE_BREAK = /\r\n|\r|\n/;
 
-/** A line's SSE field name and value, or null for a comment. */
 function sseField(line: string): { name: string; value: string } | null {
   if (line.startsWith(':')) return null;
   const colon = line.indexOf(':');
@@ -26,33 +25,19 @@ function concat(parts: readonly Uint8Array[]): Uint8Array {
   return bytes;
 }
 
-/**
- * Rewrites the data of every SSE event named `event` in a byte stream and
- * passes every other byte through as it came. A frame is held until it names
- * another event (its `event:` line) or ends, so other events stream through
- * without waiting for their data. A frame of `event` is held whole and, when
- * `rewrite` changes its data, sent as its own fields in their order with the
- * new data on `data:` lines; one it leaves alone, or that fails to rewrite,
- * is sent as it came.
- */
 export function createSseEventDataRewrite(
   event: string,
   rewrite: (data: string) => Promise<string>,
 ): TransformStream<Uint8Array, Uint8Array> {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
-  // Long enough to tell whether an `event:` line names `event`.
   const lineBound = 'event: '.length + event.length + 1;
   let held: Uint8Array[] = [];
   let holding = true;
   let line = '';
   let lineLength = 0;
-  // After a CR, how a following LF (the rest of that line break) is sent: as
-  // part of the current run, out on its own after a frame sent as it came, or
-  // dropped after a rewritten frame that carries its own line breaks.
   let afterCarriageReturn: 'run' | 'out' | 'drop' | null = null;
 
-  /** The held frame, rewritten if it is `event`'s and `rewrite` changes it. */
   async function finishFrame(
     bytes: Uint8Array,
   ): Promise<{ bytes: Uint8Array; rewritten: boolean }> {
@@ -62,7 +47,6 @@ export function createSseEventDataRewrite(
       .split(LINE_BREAK)
       .filter((text) => text.length > 0);
     const fields = lines.map(sseField);
-    // The last `event:` line names the event.
     const name = fields.reduce<string | undefined>(
       (named, field) => (field?.name === 'event' ? field.value : named),
       undefined,
@@ -122,7 +106,6 @@ export function createSseEventDataRewrite(
         endRun(index + 1);
         let lineFeedTo: 'run' | 'out' | 'drop' = 'run';
         if (lineLength === 0) {
-          // A blank line ends the frame.
           let rewritten = false;
           if (holding && held.length > 0) {
             const finished = await finishFrame(concat(held));
@@ -138,7 +121,6 @@ export function createSseEventDataRewrite(
             field?.name === 'event' &&
             (lineLength >= lineBound || field.value !== event)
           ) {
-            // Another event: send what is held and stream the rest.
             for (const part of held) controller.enqueue(part);
             held = [];
             holding = false;
@@ -151,7 +133,6 @@ export function createSseEventDataRewrite(
       endRun(chunk.length);
     },
     flush(controller) {
-      // A stream that ends mid-frame sends what it held as it came.
       for (const part of held) controller.enqueue(part);
       held = [];
     },

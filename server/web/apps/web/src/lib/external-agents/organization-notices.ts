@@ -83,7 +83,6 @@ function nextRetryAt(now: Date, attemptsBeforeClaim: number): Date {
   return new Date(now.getTime() + delay);
 }
 
-/** At most 120 UTF-16 units (the email schema's limit), cut at a whole character. */
 function boundedDisplayName(value: string | null, fallback: string): string {
   let bounded = '';
   for (const character of value?.trim() ?? '') {
@@ -94,7 +93,6 @@ function boundedDisplayName(value: string | null, fallback: string): string {
   return bounded.length === 0 ? fallback : bounded;
 }
 
-/** Lock one pending inclusion and atomically fan it out to current owners. */
 async function fanOutOneInclusion(now: Date): Promise<boolean> {
   return prisma.$transaction(async (tx) => {
     const [candidate] = await tx.$queryRaw<FanoutCandidate[]>`
@@ -140,8 +138,6 @@ async function fanOutOneInclusion(now: Date): Promise<boolean> {
       });
     }
 
-    // A deleted organization is intentionally marked complete with no
-    // recipients; a later owner cannot receive a stale first-inclusion notice.
     await tx.agentConnectionOrganizationAccess.update({
       where: { id: candidate.id },
       data: { noticeFannedOutAt: now },
@@ -150,7 +146,6 @@ async function fanOutOneInclusion(now: Date): Promise<boolean> {
   });
 }
 
-/** Claim due deliveries before publishing so another sweep cannot double-send. */
 async function claimDueDeliveries(
   now: Date,
   batchSize: number,
@@ -315,7 +310,6 @@ async function deliverOne(
   }
 }
 
-/** Fan out first-inclusion notices, then deliver due owner emails once. */
 export async function runOrganizationAgentNoticeSweep(input: {
   now: Date;
   batchSize: number;
@@ -381,10 +375,6 @@ export async function runOrganizationAgentNoticeSweep(input: {
   return counts;
 }
 
-/**
- * The scheduled organization agent notice job, called by the
- * `external-agents/organization-notices` route and the scheduler (CAN-7962).
- */
 export async function runOrganizationAgentNotices(
   now: Date,
 ): Promise<SweepCounts> {

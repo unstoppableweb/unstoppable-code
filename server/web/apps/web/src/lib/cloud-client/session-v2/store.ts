@@ -57,20 +57,11 @@ type NewConversationSendInput = Omit<
   'clientRequestId' | 'retryUncertain' | 'deliveryRetry'
 > & { readonly requestId?: string };
 
-/**
- * Online, the chat's conversation did not load: a failed read, or a chat
- * whose thread names no session in time (CAN-6924). Read again on backoff.
- */
 export const CONVERSATION_NOT_LOADED = "Messages didn't load.";
 
 const PERSIST_COALESCE_MS = 250;
 const PERSIST_RETRY_BASE_MS = 250;
 const PERSIST_RETRY_MAX_MS = 8_000;
-/**
- * How long a rebind waits for the rebound delivery to persist before it
- * follows the chat anyway: a write that never commits must not hold the page
- * on a session the chat has left (REG-3022 C3).
- */
 const REBOUND_DURABILITY_WAIT_MS = 5_000;
 const SNAPSHOT_RETRY_BASE_MS = 250;
 const SNAPSHOT_RETRY_MAX_MS = 8_000;
@@ -81,10 +72,6 @@ export class ConversationCommandRecoveredError extends Error {
   constructor(
     readonly code: 'CONVERSATION_VERSION_CONFLICT' | 'TURN_NOT_QUEUED',
     readonly stateVersion: string,
-    /**
-     * `retry_expired`: Core no longer holds the command's first attempt, so
-     * its intent is stale and nothing tries it again (CAN-7196).
-     */
     readonly reason?: 'retry_expired',
   ) {
     super(
@@ -97,14 +84,7 @@ export class ConversationCommandRecoveredError extends Error {
   }
 }
 
-/**
- * The route for sends, queued-turn commands and edit holds: the web core
- * (CAN-6092), with no REST fallback (CAN-6924). A command that finds the
- * queue moved throws `ConversationCommandRecoveredError`; the store then
- * reads the queue again.
- */
 export interface ConversationQueueRoute {
-  /** A send's answer, rebound when another session took it. */
   send(request: {
     readonly binding: ConversationBinding;
     readonly input: ConversationTransportSendInput;
@@ -128,7 +108,6 @@ export interface ConversationQueueRoute {
     readonly binding: ConversationBinding;
     readonly turnId: string;
     readonly holdId: string;
-    /** Released as the page hides: the request must outlive the page. */
     readonly keepalive?: boolean;
   }): Promise<void>;
 }
@@ -139,12 +118,7 @@ export interface ConversationV2Store {
   send(input: NewConversationSendInput): string;
   retry(clientRequestId: string): void;
   editDelivery(clientRequestId: string, content: unknown): void;
-  /** Credit-held and queued rows send on this model (CAN-7502). */
   retargetCreditHeldDeliveries(modelDefinitionId: string): void;
-  /**
-   * Pauses (or resumes) an editable local delivery while its row is edited.
-   * The pause lives only in this tab and never makes a delivery editable.
-   */
   setDeliveryEditLock(clientRequestId: string, locked: boolean): void;
   cancelDelivery(clientRequestId: string): void;
   reorderDelivery(
@@ -157,26 +131,13 @@ export interface ConversationV2Store {
     input: ConversationCommandInput,
   ): Promise<void>;
   loadOlder(): Promise<void>;
-  /** Why the last older page failed to read; null once one reads (CAN-6924). */
   getOlderPageError(): ConversationV2SnapshotError | null;
   dismissOlderPageError(): void;
-  /** Folds task rows read from Core's task list (CAN-5279 reconciliation). */
   applyAgentTasks(tasks: readonly CloudAgentTask[]): void;
-  /** Retires accepted sends whose message the web core transcript holds (CAN-6509). */
   observeTranscriptMessageIds(messageIds: ReadonlySet<string>): void;
-  /** The web core thread's session, or null once it closes (CAN-6509 web core mode). */
   observeWebCoreSession(session: ConversationV2WebCoreSession | null): void;
-  /**
-   * Re-reads the snapshot for a change the thread reported (web core mode);
-   * with `work`, only when the state does not show it (CAN-6746).
-   */
   readWebCoreChange(work?: CloudChatAgentWork): void;
-  /** Reads a failed snapshot again now, not on its backoff (CAN-6924). */
   retrySnapshot(): void;
-  /**
-   * Whether a rebind now strands nothing: nothing posting or continuing, no
-   * edit open, and a durable outbox; `whenReadyForHandover` waits for it.
-   */
   readyForHandover(): boolean;
   whenReadyForHandover(): Promise<void>;
   replaceBinding(
@@ -191,7 +152,6 @@ export interface ConversationV2Store {
   dispose(): void;
 }
 
-/** What the store reads from a web core thread's session (CAN-6509). */
 export interface ConversationV2WebCoreSession {
   readonly runtimeStatus: string;
   readonly activeTurnId?: string | null;
@@ -200,9 +160,7 @@ export interface ConversationV2WebCoreSession {
 export interface ConversationV2StoreOptions {
   readonly isAccountAuthorized?: () => boolean;
   readonly binding: ConversationBinding;
-  /** A snapshot read: the web core thread's, or paged over it (CAN-6863, CAN-6924). */
   readonly readSnapshot: (binding: ConversationBinding) => ConversationRead;
-  /** An older history page over the web core (CAN-6924). */
   readonly readOlder: (
     binding: ConversationBinding,
     cursor: string,
@@ -210,16 +168,10 @@ export interface ConversationV2StoreOptions {
   readonly persistence: ConversationV2Persistence;
   readonly accountKey: string;
   readonly authGeneration: string;
-  /** Only recipient bindings may interpret a snapshot 404 as revoked access. */
   readonly notFoundMeansRevoked?: boolean;
   readonly quarantinedLegacyDeliveries?: readonly QuarantinedLegacyDelivery[];
   readonly onTurnAccepted?: (receipt: ConversationSendReceipt) => void;
   readonly queueRoute: ConversationQueueRoute;
-  /**
-   * How long a queued message's command waits before the queue is read
-   * again while it is still pending (CAN-7196). Defaults to the request
-   * bound the host gives up at.
-   */
   readonly commandDeadlineMs?: (
     operation: 'edit' | 'cancel' | 'promote',
   ) => number;
@@ -227,30 +179,14 @@ export interface ConversationV2StoreOptions {
     sourceSessionId: string,
     beforeBindingReplace: () => Promise<void>,
   ) => Promise<void>;
-  /**
-   * The server accepted a turn on the chat's new current session (the chat
-   * was continued after a worktree rebuild). The delivery stays uncertain,
-   * so it is never re-sent; the host rebinds to the chat's current session,
-   * whose chained snapshot shows the turn and retires the entry.
-   */
   readonly onSessionRebound?: () => void;
-  /**
-   * Web core mode (CAN-6509): the binding is a session the chat's web core
-   * thread named. The thread's events stand in for a stream, and a runtime
-   * change they report re-reads the snapshot.
-   */
   readonly webCore?: { readonly session: ConversationV2WebCoreSession | null };
-  /**
-   * The first snapshot, already read while the account generation activated
-   * (CAN-6863). It stands in for the first read and installs like one.
-   */
   readonly firstSnapshot?: ConversationRead;
   readonly now?: () => number;
   readonly uuid?: () => string;
   readonly recoveryBufferLimit?: number;
 }
 
-/** Where the store stood when a snapshot read was asked. */
 interface SnapshotRequestState {
   stateVersion: string | null;
   lastStreamToken: string | null;
@@ -431,9 +367,7 @@ class ConversationV2StoreImpl implements ConversationV2Store {
   private outboxRevision = 0;
   private durableOutboxRevision = 0;
   private readonly retiredDeliveryIds = new Set<string>();
-  /** The chat's web core transcript ids, as last observed (CAN-6509). */
   private observedMessageIds: ReadonlySet<string> = new Set();
-  /** This tab's edit pauses; reapplied to every outbox it installs. */
   private readonly editHeldDeliveryIds = new Set<string>();
   private readonly listeners = new Set<() => void>();
   private readonly durabilityWaiters = new Set<() => void>();
@@ -446,11 +380,8 @@ class ConversationV2StoreImpl implements ConversationV2Store {
   private postRunning = false;
   private webCoreSession: ConversationV2WebCoreSession | null = null;
   private webCoreStarted = false;
-  /** A change the thread reported that no read has caught up with yet. */
   private webCoreReadPending = false;
-  /** A read started in this synchronous span covers what it already knew. */
   private webCoreReadFresh = false;
-  /** Agent work reported during a read, compared once it lands (CAN-6746). */
   private webCoreWorkAfterRead: CloudChatAgentWork | undefined;
   private webCoreReadTimer: ReturnType<typeof setTimeout> | null = null;
   private preflightClientRequestId: string | null = null;
@@ -471,8 +402,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
     for (const hold of this.editHolds) hold.checkExpiry();
   };
   private readonly suspendEditHolds = (): void => {
-    // A bfcache restore can retain the editor. Stop renewal now and preserve
-    // its text with the same loss notice instead of treating it as protected.
     this.keepaliveRelease = true;
     try {
       for (const hold of this.editHolds) hold.lose();
@@ -480,11 +409,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
       this.keepaliveRelease = false;
     }
   };
-  /**
-   * Set while the page hides: holds then release with a keepalive request,
-   * which outlives the page. A teardown's release is an ordinary one, which
-   * the web core connection's close lets land (CAN-6924).
-   */
   private keepaliveRelease = false;
   private readonly releaseEditHolds = (): void => {
     for (const hold of this.editHolds) hold.dispose();
@@ -632,9 +556,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
   async start(): Promise<void> {
     if (this.disposed || this.revoked) return;
     const binding = this.state.binding;
-    // The first read leaves with the cache read rather than after it (CAN-6863);
-    // its answer still installs only once the cache is applied, so a cache read
-    // that lands late never replaces the network's state.
     let cacheApplied = (): void => undefined;
     const firstRead = this.requestSnapshot(
       binding,
@@ -651,7 +572,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
     await firstRead;
   }
 
-  /** Hydrates the store from its cache; false when start must stop. */
   private async applyCachedRecord(
     binding: ConversationBinding,
   ): Promise<boolean> {
@@ -777,7 +697,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
         false,
         cached.projectionUpdatedAtMs ?? cached.updatedAtMs,
       );
-      // A send the transcript showed before its cached entry was read.
       this.observeTranscriptMessageIds(this.observedMessageIds);
     }
     this.webCoreStarted = true;
@@ -801,7 +720,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
     if (changed) this.readWebCoreChange();
   }
 
-  /** Reads a failed snapshot again now, not on its backoff (CAN-6924). */
   retrySnapshot(): void {
     if (
       this.disposed ||
@@ -810,7 +728,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
     )
       return;
     this.cancelSnapshotRetry();
-    // As the automatic retry does, so a recovery read starts again too.
     this.lastRecoveryGenerationStarted = 0;
     this.commit({ type: 'snapshot.retry', binding: this.state.binding });
   }
@@ -818,7 +735,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
   readWebCoreChange(work?: CloudChatAgentWork): void {
     if (this.options.webCore === undefined) return;
     if (!this.webCoreStarted) {
-      // Compared with the first snapshot once it lands, as a read out is.
       if (work !== undefined) this.webCoreWorkAfterRead = work;
       else this.noteWebCoreChangeDuringLoad();
       return;
@@ -827,26 +743,17 @@ class ConversationV2StoreImpl implements ConversationV2Store {
       this.state.binding.bindingGeneration,
     );
     if (work !== undefined) {
-      // A read out may answer from before it: compared once that lands.
       if (reading) {
         this.webCoreWorkAfterRead = work;
         return;
       }
       if (showsAgentWork(this.state, work)) return;
     }
-    // A read that left in this span, as a reopen's session read does before
-    // its re-read request, was asked after the change (CAN-6746).
     if (reading && this.webCoreReadFresh) return;
     this.webCoreReadPending = true;
-    // A read already out was asked before the change: it reads again after.
     if (!reading) this.readWebCoreAgain();
   }
 
-  /**
-   * The first read left with the cache read, and its answer waits for the
-   * cache (CAN-6863): a change reported meanwhile postdates the read, so it
-   * reads again once that read settles. Before the read leaves, it covers it.
-   */
   private noteWebCoreChangeDuringLoad(): void {
     if (this.snapshotRequests.has(this.state.binding.bindingGeneration))
       this.webCoreReadPending = true;
@@ -883,7 +790,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
     );
   }
 
-  /** The thread's events stream is open while it names the session. */
   private applyWebCoreAttachment(): void {
     this.commit({
       type:
@@ -931,8 +837,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
     } else if (!this.editHeldDeliveryIds.delete(clientRequestId)) {
       return;
     }
-    // A pause is transient tab state: it neither persists nor counts as an
-    // outbox edit for sibling reconciliation.
     const next = reduceConversationV2(this.state, {
       type: 'delivery.setEditHold',
       clientRequestId,
@@ -1078,9 +982,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
         stale: true,
       });
     const binding = this.state.binding;
-    // The host gives up at this bound while the command may still land: the
-    // queue is read again, once, so its row shows what happened. Nothing is
-    // sent again (CAN-7196).
     const deadline = setTimeout(
       () => {
         if (
@@ -1103,7 +1004,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
       clearTimeout(deadline);
     } catch (error) {
       clearTimeout(deadline);
-      // The route found the queue moved: read it again, as for REST's 409.
       if (
         error instanceof ConversationCommandRecoveredError &&
         isSameBinding(binding, this.state.binding)
@@ -1126,11 +1026,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
           coreError.metadata.stateVersion,
         );
       }
-      // It may have applied: the queue is read again, and the person is told
-      // once its row shows what happened, so they never save again blind.
-      // When that read fails, the answer says the queue is still being
-      // checked and waits on the read, which the store tries again on its
-      // backoff. It is never sent again on its own (CAN-7196).
       if (
         error instanceof ConversationTransportError &&
         error.uncertain &&
@@ -1164,11 +1059,8 @@ class ConversationV2StoreImpl implements ConversationV2Store {
     try {
       result = await this.options.readOlder(binding, cursor);
     } catch (error) {
-      // Kept apart from the snapshot's: the transcript and composer stay as
-      // they are, and reading the same cursor again retries it (CAN-6924).
       if (current()) {
         this.olderPageError = {
-          // Only a typed failure's copy is shown; anything else is generic.
           message:
             error instanceof ConversationTransportError
               ? error.message
@@ -1224,8 +1116,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
       binding,
       quarantinedLegacyDeliveries,
     });
-    // The new epoch must re-confirm durability, but only a real entry change
-    // counts as an outbox edit for sibling reconciliation.
     let outboxChanged = false;
     if (next.outbox !== this.state.outbox) {
       const outboxChangedAtMs = this.now();
@@ -1266,7 +1156,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
   }
 
   observeTranscriptMessageIds(messageIds: ReadonlySet<string>): void {
-    // Kept for a send still posting: its acceptance checks them (CAN-6509).
     this.observedMessageIds = messageIds;
     if (
       this.state.outbox.some(
@@ -1387,10 +1276,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
     this.schedulePersist(persistImmediately);
   }
 
-  /**
-   * Applies exactly this tab's active pauses to an installed outbox. A pause
-   * whose entry left or stopped being editable is dropped, never revived.
-   */
   private withEditHolds(
     outbox: ConversationV2State['outbox'],
   ): ConversationV2State['outbox'] {
@@ -1500,8 +1385,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
           error instanceof Error
             ? error.message
             : 'Conversation continuation failed',
-        // A rebuild refused it as it refuses the send: wait, then continue
-        // and resend under the same key (REG-3119).
         ...(error instanceof CloudRequestError &&
         error.code === 'cloud-worktree-recovery-in-progress'
           ? { retryAtMs: this.now() + (error.retryAfterSeconds ?? 1) * 1_000 }
@@ -1510,10 +1393,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
     }
   }
 
-  /**
-   * Resolves once the outbox is durable, or as soon as `giveUp` says so;
-   * throws once the binding moves on or the store closes.
-   */
   private async waitForDurableOutbox(
     binding: ConversationBinding,
     giveUp: () => boolean = () => false,
@@ -1544,13 +1423,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
     this.handoverWaiters.clear();
   }
 
-  /**
-   * Reads the conversation again until a read of this binding is installed:
-   * `first` is whether the first read was, and `queueRead` settles once one
-   * is. Failed reads are tried again on the store's backoff (250 ms doubling,
-   * capped at 8 s); the reads stop when the store closes or moves to another
-   * binding (CAN-7196).
-   */
   private queueReadAfter(binding: ConversationBinding): {
     readonly first: Promise<boolean>;
     readonly queueRead: QueueRead;
@@ -1560,7 +1432,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
       this.revoked ||
       !isSameBinding(binding, this.state.binding);
     let done = false;
-    /** A read refused for good (one message too large): no read will do. */
     let refused = false;
     let markShown: (installed: boolean) => void = () => undefined;
     const shown = new Promise<boolean>((resolve) => {
@@ -1569,8 +1440,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
     const readOnceNow = async (): Promise<boolean> => {
       for (;;) {
         if (closed()) return true;
-        // A read already out may have been asked before this answer: let it
-        // finish, then read once more.
         const out = this.snapshotRequests.get(binding.bindingGeneration);
         if (out !== undefined) {
           await out;
@@ -1593,8 +1462,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
       if (done) return Promise.resolve(true);
       running ??= readOnceNow().then((installed) => {
         running = null;
-        // Refused for good, the reads stop and the entry is let go, still
-        // unconfirmed, rather than checked forever.
         if (installed || refused) {
           done = true;
           markShown(installed);
@@ -1647,7 +1514,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
         this.webCoreWorkAfterRead = undefined;
         if (work !== undefined && !showsAgentWork(this.state, work))
           this.webCoreReadPending = true;
-        // A change during the read, or a failed one, reads again on backoff.
         if (this.webCoreReadPending && this.webCoreReadTimer === null)
           this.webCoreReadTimer = setTimeout(
             () => {
@@ -1699,11 +1565,8 @@ class ConversationV2StoreImpl implements ConversationV2Store {
     try {
       const answer = prefetched ?? this.options.readSnapshot(binding);
       if (installAfter !== undefined) {
-        // Handled below, after the cache, like an answer.
         answer.catch(() => undefined);
         await installAfter;
-        // No stream runs before the cache is applied, so the read stands
-        // where a read asked after the cache would have.
         asked.stateVersion = this.state.stateVersion;
         asked.lastStreamToken = this.state.lastStreamToken;
       }
@@ -1751,7 +1614,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
       }
       const retryable =
         !(error instanceof ConversationTransportError) || error.retryable;
-      // The reducer drops a ready store's failure: keep a retryable change pending.
       if (
         retryable &&
         this.options.webCore !== undefined &&
@@ -1764,7 +1626,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
       this.commit({
         type: 'snapshot.failed',
         binding,
-        // Only a typed failure's copy is shown; anything else is generic.
         message:
           error instanceof ConversationTransportError
             ? error.message
@@ -1926,8 +1787,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
         ...(error instanceof ConversationTransportError && error.status !== 0
           ? { status: error.status }
           : {}),
-        // Refused before any Core post, so the same request is resent; a
-        // rebuild's resend lands on the chat's new session (REG-3119).
         retryable:
           error instanceof ConversationTransportError &&
           error.retryable &&
@@ -1964,9 +1823,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
   private async followSessionRebound(
     binding: ConversationBinding,
   ): Promise<void> {
-    // The uncertain entry is waited for so the replacement store reads it
-    // back, but only so long: once persistence reports a failure, or the
-    // bound passes, the chat is followed without it.
     let expired = false;
     const bound = setTimeout(() => {
       expired = true;
@@ -1978,8 +1834,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
         () => expired || this.state.persistenceError !== null,
       );
     } catch {
-      // The binding moved on (or the store closed) before the uncertain
-      // entry persisted; whoever replaced it already follows the chat.
       return;
     } finally {
       clearTimeout(bound);
@@ -2066,11 +1920,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
     this.persistTimer = null;
   }
 
-  /**
-   * A page that can't cache the chat can't hold a send (CAN-6871): queued
-   * sends fail with a notice. Once the user has cancelled them all, nothing
-   * is left to lose, so a handover no longer waits on the cache.
-   */
   private failUncachedDeliveries(): boolean {
     const { persistence, accountKey, authGeneration } = this.options;
     if (!persistence.uncached(accountKey, authGeneration)) return false;
@@ -2154,7 +2003,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
           return committed;
         }
         if (committed === null) {
-          // Retrying can't help a page that can't cache the chat.
           if (!this.failUncachedDeliveries()) this.schedulePersistenceRetry();
           return committed;
         }
@@ -2252,8 +2100,6 @@ class ConversationV2StoreImpl implements ConversationV2Store {
             error instanceof Error ? error.message : 'Persistence failed',
         });
         this.emit();
-        // A waiter that gives up on a failed write re-checks; the rest wait
-        // on for the retry.
         this.releaseDurabilityWaiters();
         this.schedulePersistenceRetry();
         return null;

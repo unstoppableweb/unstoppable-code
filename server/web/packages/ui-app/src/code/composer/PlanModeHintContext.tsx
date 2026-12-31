@@ -5,7 +5,6 @@ import type { PlanModeHintStore } from '@canopy/app-state';
 
 const Context = createContext<PlanModeHintStore | null>(null);
 
-/** Hosts own persistence; shared composers consume the same scope's store. */
 export function PlanModeHintProvider({
   store,
   children,

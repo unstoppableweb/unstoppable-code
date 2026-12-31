@@ -7,22 +7,11 @@ import {
   MEMORY_SCOPE_TRANSACTION,
 } from './scope-store';
 
-/*
- * "Delete from the cloud" (CAN-5183, contract sections 6.2, 6.3 and 14.4).
- * Content is encrypted per row, so purging is deleting rows: removing a scope
- * cascades to its notes, document versions, revisions, lease, feed and usage
- * counters. Each deleted scope leaves a tombstone (CAN-5184), so a device
- * still syncing it is told it was deleted rather than that it never existed.
- * Turning sync off is a settings change and deletes nothing.
- */
-
 export interface PurgedMemoryScope {
   readonly scopeId: string;
-  /** The feed position the scope had reached, for the deletion nudge. */
   readonly seq: bigint;
 }
 
-/** Records tombstones for scopes about to be deleted in `tx`. */
 export async function tombstoneMemoryScopes(
   tx: Prisma.TransactionClient,
   userId: number,
@@ -40,10 +29,6 @@ export async function tombstoneMemoryScopes(
   });
 }
 
-/**
- * Deletes one scope under its lock. Null when the account has no such scope,
- * including when a deletion that held the lock first has just removed it.
- */
 export async function purgeMemoryScope(input: {
   readonly userId: number;
   readonly scopeId: string;
@@ -66,13 +51,6 @@ export async function purgeMemoryScope(input: {
   }, MEMORY_SCOPE_TRANSACTION);
 }
 
-/**
- * Deletes every scope and device of the account and turns sync off. The
- * settings row and per-project choices stay: they record the user's choices,
- * not memory. Every scope is locked before any tombstone is written, as a
- * one-scope deletion does, so the two cannot deadlock; a scope deleted by
- * another request first is skipped, and one created after the locks is kept.
- */
 export async function purgeMemorySyncAccount(input: {
   readonly userId: number;
   readonly now?: Date;

@@ -2,7 +2,6 @@ import type { RemoteControlChatMessageView } from '@/components/remote-control/r
 import type { RemoteControlSubagentTreeData } from '@/components/remote-control/subagents/remote-control-subagent-types';
 import type { RemoteControlSubagentTaskRows } from './subagent-tree-projection';
 
-/** The worktree chat a cached subagent tree projection belongs to. */
 export interface RemoteControlSubagentTreeCacheKey {
   readonly workspaceLocalId: string;
   readonly worktreeLocalId: string;
@@ -37,11 +36,6 @@ function sameMessageList(
   );
 }
 
-/**
- * Reuses one root chat's subagent tree projection while its title, loaded
- * messages and task rows are unchanged, so shell updates for other chats skip the rebuild.
- * Bounded to the most recently used chats.
- */
 export function cachedRemoteControlSubagentTree(
   key: RemoteControlSubagentTreeCacheKey,
   title: string,

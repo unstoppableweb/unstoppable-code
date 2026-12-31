@@ -2,7 +2,7 @@
 title: 'Choose which harness runs a model'
 description: 'Pick whether Claude, Codex, or another harness runs a model from the model picker or your AI gateway settings, and switch a chat that has started.'
 date: 2026-11-03
-updated: 2026-12-22
+updated: 2026-12-28
 author: drew-steadman
 category: agents-and-models
 keywords:
@@ -48,7 +48,9 @@ Before a chat's first message, you can pick any model. After that, picking a mod
 
 **Claude, Codex, Cursor, GitHub Copilot, and Antigravity.** The app asks **Switch this chat to** followed by the model's name. Select **Switch chat** to keep the chat: the new model picks up the conversation so far. Your files aren't changed.
 
-**Between Claude and Codex**, the same dialog also offers **Start new chat**. The new chat gets a summary of what you've done so far, and the old chat stays open. In **Orchestrator**, and in a Bot's **Primary chat** when Bots are available on your account, a switch between Claude and Codex offers only **Start new chat**.
+**Between Claude and Codex**, the same dialog also offers **Start new chat**. The new chat gets a summary of what you've done so far, and the old chat stays open.
+
+**Orchestrator** and Bot chats never offer **Switch chat**. Between Claude and Codex, only two kinds offer **Start new chat**: a Bot's **Primary chat**, and **Orchestrator** chats other than its **Primary chat**. In the rest, you can't change the harness after the first message.
 
 **OpenCode and local models.** These can't take over a started chat. The app asks, for example, **Start a new chat with the Claude harness?** Select **Start a new chat** to begin fresh. The old chat stays as it is. Some OpenCode models are unavailable in a started chat, and the picker says "Start a new chat to change its execution harness."
 

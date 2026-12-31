@@ -78,16 +78,10 @@ export interface SharedChatAuthorProviderProps {
     Record<string, OwnerSharedChatSummary>
   >;
   readonly isViewerAuthoredRequest?: (clientRequestId: string) => boolean;
-  /** The page's web core connection; null reads the route. */
   readonly webCore?: WebCoreConnection | null;
   readonly children: ReactNode;
 }
 
-/**
- * A batch's `{ authors }` body: over `core.chat.turn.authors.get` where the
- * web core serves it (CAN-6924), else from the route; `{}` when the route
- * refuses.
- */
 export async function fetchTurnAuthors(
   webCore: WebCoreConnection | null,
   chatId: string,
@@ -186,10 +180,7 @@ export function SharedChatAuthorProvider({
               requestIds,
             ),
           );
-        } catch {
-          // Attribution can trail the live event; the bounded retry handles both
-          // an absent row and a transient lookup failure.
-        }
+        } catch {}
 
         const retryRequests: PendingAuthorLookup[] = [];
         const delay = AUTHOR_RETRY_DELAYS_MS[attempt];

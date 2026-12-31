@@ -24,7 +24,6 @@ import { ExportPermanentError, writeExportZip } from './export-zip';
 const logger = loggerFor('transcript-export-worker');
 
 export const EXPORT_MAX_ATTEMPTS = 3;
-/** Backoff before the 2nd and 3rd attempts (and a 4th that never runs). */
 const BACKOFF_MS = [2 * 60_000, 10 * 60_000, 30 * 60_000];
 export const EXPORT_HEARTBEAT_MS = 30_000;
 export const EXPORT_STALE_AFTER_MS = 5 * 60_000;
@@ -34,7 +33,6 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 type FailureReason = 'unreadable' | 'too_large' | 'storage_unavailable';
 
-/** Storage and side effects, injectable so the golden can drive the worker with fakes. */
 export interface ExportWorkerDependencies {
   createWriteStream(objectKey: string): Promise<Writable>;
   deleteObject(objectKey: string): Promise<void>;
@@ -44,11 +42,6 @@ export interface ExportWorkerDependencies {
   env: TelemetryEnv;
   heartbeatMs: number;
   deadlineMs: number;
-  /**
-   * Aborts when the pod is told to stop (SIGTERM on a node scale-down or
-   * eviction): the running export is requeued at once without spending its
-   * attempt, instead of waiting out the stale lease.
-   */
   stop?: AbortSignal;
 }
 
@@ -78,29 +71,17 @@ function backoff(attempts: number): number {
 interface ErrorCause {
   name: string;
   code?: string | number;
-  /** node-fetch's failure kind, for example `system` or `aborted`. */
   type?: string;
   status?: number;
-  /** Code-less wrapped errors and the SDK's retry-exhausted error only. */
   message?: string;
 }
 
 const ERROR_CAUSE_DEPTH = 5;
 const FETCH_ERROR_TYPE = /^[a-z][a-z-]{0,31}$/;
-/** Bounds the regexes' work: messages are cut before scrubbing. */
 const CAUSE_MESSAGE_INPUT_CHARS = 2048;
 const CAUSE_MESSAGE_CHARS = 160;
-/**
- * The upload SDK's own error when its retries run out. It wraps nothing, so
- * its message (the last response, as JSON) is the only record of the cause.
- */
 const RETRY_EXHAUSTED_MESSAGE = /^Retry (?:total time )?limit exceeded/;
 
-/**
- * A message with URLs, emails, anything slash-separated, IDs and long tokens
- * replaced, cut and capped. Each pattern is linear, and the input is cut
- * first, so a long message can't stall the worker.
- */
 function scrubbedMessage(message: string): string {
   return message
     .slice(0, CAUSE_MESSAGE_INPUT_CHARS)
@@ -115,19 +96,6 @@ function scrubbedMessage(message: string): string {
     .slice(0, CAUSE_MESSAGE_CHARS);
 }
 
-/**
- * Name, code, fetch failure kind and HTTP status for an error and each error
- * it wraps (`error`, which gaxios uses, then `cause`). A failed upload
- * otherwise logs only `Error` with no code, since gaxios keeps the underlying
- * failure one level down.
- *
- * A scrubbed message is added only where nothing else identifies the
- * failure: a wrapped error with no code (a request body stream that errored,
- * say), and the SDK's retry-exhausted error. Coded errors, including
- * database and driver errors whose messages can carry row values, never log
- * a message, nor does the top-level gaxios error, whose message holds the
- * request URL.
- */
 function errorCauses(error: unknown): ErrorCause[] {
   const causes: ErrorCause[] = [];
   const seen = new Set<unknown>();
@@ -143,8 +111,6 @@ function errorCauses(error: unknown): ErrorCause[] {
     const type: unknown = Reflect.get(current, 'type');
     const status: unknown = Reflect.get(current, 'status');
     const message: unknown = Reflect.get(current, 'message');
-    // Any code at all (a SQLSTATE such as 23505 isn't a loggable errorCode)
-    // marks an error that can be identified without its message.
     const rawCode: unknown = Reflect.get(current, 'code');
     const anonymous =
       (rawCode === undefined || rawCode === null || rawCode === '') &&
@@ -173,10 +139,6 @@ function errorCauses(error: unknown): ErrorCause[] {
   return causes;
 }
 
-/**
- * A message-free summary (`Name`, `Name:code`, then the database connection
- * error class when there is one): raw messages can echo object paths.
- */
 function safeErrorSummary(error: unknown): string {
   const meta = safeErrorMeta(error);
   const database = classifyDatabaseAvailabilityError(error);
@@ -193,15 +155,9 @@ interface ClaimedExport {
   filtersJson: unknown;
   asOf: Date;
   attempts: number;
-  /** The previous attempt's error summary: `ShutdownError` after a release. */
   lastError?: string | null;
 }
 
-/**
- * Stale `RUNNING` rows go back to `QUEUED` with backoff, or to `FAILED` once
- * they've used every attempt, so a crash-looping export can't retry forever.
- * Returns the rows that failed, for their emails.
- */
 export async function reclaimStaleExports(now: Date): Promise<
   {
     id: number;
@@ -243,7 +199,6 @@ export async function reclaimStaleExports(now: Date): Promise<
   return rows.filter((row) => row.status === 'FAILED');
 }
 
-/** Claims one due `QUEUED` row, counting the attempt. */
 export async function claimNextExport(
   now: Date,
   runId: string,
@@ -285,7 +240,6 @@ export async function claimNextExport(
   };
 }
 
-/** Every write to a claimed row is fenced on this run's lease. */
 function fenced(row: ClaimedExport, runId: string) {
   return { id: row.id, lockedBy: runId, status: 'RUNNING' as const };
 }
@@ -319,7 +273,6 @@ export type ProcessOutcome =
   | 'deleted'
   | 'lease_lost';
 
-/** Builds, encrypts and uploads one claimed export, then records the outcome under its lease. */
 export async function processClaimedExport(
   row: ClaimedExport,
   runId: string,
@@ -389,9 +342,6 @@ export async function processClaimedExport(
       uploaded = true;
       return pipeline(encryptor, destination);
     });
-    // Abort the upload too when the build stops early, including a stop that
-    // already landed (during the lookups above): otherwise the upload never
-    // settles and the cleanup below waits on it forever.
     const abortUpload = () => encryptor.destroy(new Error('Export aborted'));
     if (controller.signal.aborted) abortUpload();
     else
@@ -416,9 +366,6 @@ export async function processClaimedExport(
       ),
       upload,
     ]);
-    // Both finished, so the export is complete: a stop or the deadline
-    // landing now doesn't discard it, and the fenced write refuses a lost
-    // lease.
     const readyAt = new Date(clock());
     const expiresAt = new Date(
       readyAt.getTime() + ORG_TRANSCRIPT_EXPORT_RETENTION_DAYS * DAY_MS,
@@ -464,9 +411,6 @@ export async function processClaimedExport(
       controller.signal.aborted && controller.signal.reason instanceof Error
         ? controller.signal.reason
         : caught;
-    // Neither the stored summary nor this log keeps the message, but the
-    // name, code, stack frames, wrapped causes and connection error class
-    // identify it.
     logger.warn('Export attempt failed', {
       ...safeErrorMeta(reason),
       database: classifyDatabaseAvailabilityError(reason),
@@ -474,17 +418,9 @@ export async function processClaimedExport(
       exportId: row.externalId,
       attempt: row.attempts,
     });
-    // Stop whichever side is still running (the ZIP build or the upload) and
-    // let the upload settle, so the partial object is deleted after its last
-    // write and nothing keeps running into the next claim.
     if (!controller.signal.aborted)
       controller.abort(new Error('Export stopped'));
     await upload?.catch(() => undefined);
-    // A stop puts the export back before deleting the partial object, so the
-    // row is released inside the pod's grace period; the orphan sweep removes
-    // an object the delete didn't reach. A second stop in a row spends the
-    // attempt like any other failure, so an export that keeps being stopped
-    // still runs out of attempts.
     if (
       reason instanceof ShutdownError &&
       !leaseLost &&
@@ -506,14 +442,10 @@ export async function processClaimedExport(
       );
     }
     if (reason instanceof DeadlineError) {
-      // Narrowing the range is the remedy, so the last attempt reads as too large.
       return row.attempts >= EXPORT_MAX_ATTEMPTS
         ? await fail(row, runId, deps, 'too_large', 'DeadlineError')
         : await requeue(row, runId, 'DeadlineError', clock);
     }
-    // Reading the stored transcripts failed after retries: "couldn't read
-    // stored transcripts". Anything else (the upload, the bucket): "storage
-    // unavailable".
     const readFailed =
       reason instanceof OrgTranscriptError &&
       reason.kind === 'storage_unavailable';
@@ -540,15 +472,10 @@ async function deleteQuietly(
   try {
     await deps.deleteObject(objectKey);
   } catch (error) {
-    // The orphan sweep removes it later.
     logger.warn('Export object delete failed', safeErrorMeta(error));
   }
 }
 
-/**
- * Puts back an export whose worker was told to stop: queued for the next
- * run, with the claim's attempt given back, since the export didn't fail.
- */
 async function release(
   row: ClaimedExport,
   runId: string,
@@ -644,18 +571,11 @@ export interface SweepResult {
   orphansDeleted: number;
 }
 
-/**
- * Expiry and deletion, run each pass before claiming (and while claiming is
- * disabled). Order per row: status and wrapped key cleared in one write (the
- * object is unreadable from then on), object deleted, `objectKey` cleared. A
- * terminal row that still has an `objectKey` is retried next run.
- */
 export async function sweepExports(
   now: Date,
   deps: ExportWorkerDependencies,
   options: { orphanSweep: boolean },
 ): Promise<SweepResult> {
-  // Exports of a soft-deleted org; fencing stops a run working on one.
   const orgDeleted = await prisma.organizationTranscriptExport.updateMany({
     where: {
       status: { not: 'DELETED' },
@@ -700,12 +620,6 @@ export async function sweepExports(
   };
 }
 
-/**
- * Deletes every export object older than an hour that is neither a `READY`
- * row's `objectKey` nor a `RUNNING` row's current attempt key: a crashed
- * attempt's leftovers (even of an export that later succeeded) and objects of
- * rows removed by cascade.
- */
 async function sweepOrphanObjects(
   now: Date,
   deps: ExportWorkerDependencies,
@@ -754,7 +668,6 @@ async function sweepOrphanObjects(
   return deleted;
 }
 
-/** Age of the oldest due `QUEUED` export, for alerting on head-of-line blocking. */
 export async function oldestQueuedAgeMs(now: Date): Promise<number | null> {
   const oldest = await prisma.organizationTranscriptExport.findFirst({
     where: { status: 'QUEUED' },
@@ -768,7 +681,6 @@ export function newExportRunId(): string {
   return `transcript-export:${randomUUID()}`;
 }
 
-/** Reclaimed rows that ran out of attempts get their failure email. */
 export async function notifyReclaimedFailures(
   deps: ExportWorkerDependencies,
   rows: Awaited<ReturnType<typeof reclaimStaleExports>>,

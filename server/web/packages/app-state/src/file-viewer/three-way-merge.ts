@@ -16,13 +16,6 @@ export type ThreeWayMergeResult =
   | { readonly kind: 'conflict' }
   | { readonly kind: 'skipped'; readonly reason: ThreeWayMergeSkipReason };
 
-/**
- * Line-level three-way merge of `ours` and `theirs`, both derived from
- * `base`. Disjoint and identical changes merge cleanly; different changes to
- * the same or adjacent lines conflict. The result never normalizes line
- * terminators. Line independence does not imply semantic correctness. See
- * {@link analyzeThreeWay} for the overlapping passages themselves.
- */
 export function threeWayMerge(
   base: string,
   ours: string,

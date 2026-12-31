@@ -7,17 +7,6 @@ import {
   type BotWorkItem,
 } from '../canopy-core/core/bots/work';
 
-/**
- * A Bot's work record as web Remote Control's read-only Work panel shows it:
- * `bots:work:read`, served to a browser the computer announced
- * `features.botWork` to.
- *
- * The items are the record's own, copied key by key, with their updates,
- * links and origin: what the person sees in the panel on the computer. The
- * browser changes nothing; Pause, Resume, Mark as done, Stop, Delete and
- * check-ins stay on the computer. `off` while Bots or Bot work are off
- * there; `unreadable` for anything else, with no error text.
- */
 export const RemoteBotWorkReadRequestSchema = z.strictObject({
   botId: BotIdSchema,
 });
@@ -42,10 +31,6 @@ export type RemoteBotWorkReadReply = z.output<
   typeof RemoteBotWorkReadReplySchema
 >;
 
-/**
- * An item as the browser may see it, key by key, so a field a later item
- * gains stays on the computer until it is added here.
- */
 export function remoteBotWorkItem(item: BotWorkItem): BotWorkItem {
   return {
     itemId: item.itemId,

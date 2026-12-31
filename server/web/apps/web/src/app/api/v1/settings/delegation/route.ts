@@ -10,11 +10,6 @@ import {
 
 export const dynamic = 'force-dynamic';
 
-// Account → Delegation (CAN-7571): the signed-in owner's cloud delegation
-// limits. Not found while cloud managed delegation is off for them, as the
-// page is. An agent never calls this: the limits bound what agents may
-// start (see the agent-actions allowlist).
-
 const NO_STORE = { 'cache-control': 'private, no-store' } as const;
 
 export const GET = v1Route(

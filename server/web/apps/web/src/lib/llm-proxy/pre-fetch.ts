@@ -30,8 +30,6 @@ export function finishProxyPreFetch(): {
   };
 }
 
-// Count at the driver boundary: Prisma relation loading and interactive
-// transactions can each issue multiple SQL commands for one service call.
 export class ProxyMeasuredPgClient extends Client {
   override query: Client['query'] = new Proxy(super.query, {
     apply(target, thisArg, args) {

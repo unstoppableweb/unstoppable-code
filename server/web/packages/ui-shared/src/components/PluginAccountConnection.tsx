@@ -7,15 +7,11 @@ import { Disclosure } from '../primitives/Disclosure';
 import { Notice } from '../primitives/Notice';
 import { Stack } from '../primitives/Stack';
 
-/** Statuses that read as a working connection and carry the check. */
 const SIGNED_IN_STATUSES = new Set(['Connected', 'Signed in']);
 
-/** One account connection is reused by every supported in-app harness. */
 interface PluginAccountConnectionProps {
   status: string;
-  /** Marks the status as a working connection; defaults by the status text. */
   connected?: boolean;
-  /** Omit when the status needs no explanation and offers no action. */
   description?: string;
   actions?: ReactNode;
   children?: ReactNode;
@@ -30,7 +26,6 @@ export function PluginAccountConnection({
   children,
   availability,
 }: PluginAccountConnectionProps): JSX.Element {
-  // Inside an account's row, the row already says it is connected.
   const inAccountRow = useInAccountRow();
   return (
     <Stack gap="block" className="min-w-0">
@@ -79,7 +74,6 @@ export function PluginAccountConnection({
   );
 }
 
-/** Keep transport diagnostics available without making them the recovery UI. */
 interface PluginConnectionNoticeProps {
   error: string;
   guidance?: string;

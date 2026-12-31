@@ -42,12 +42,6 @@ export type FeedbackServiceResult<T> =
       submissionId?: string;
     };
 
-/**
- * Create a feedback report: file a Linear issue and, when diagnostics are
- * requested and within the size cap, issue a signed upload URL for the zip.
- * Returns a typed failure (never throws) so the thin route handler can map it to
- * a status code.
- */
 export async function createFeedbackReport(params: {
   reporter: FeedbackReporter;
   request: FeedbackReportRequestBody;
@@ -160,8 +154,6 @@ export async function createFeedbackReport(params: {
       response.filePath = signed.filePath;
       response.diagnosticsStatus = 'pending';
     } catch (error) {
-      // Diagnostics attachment is best-effort: the issue is already filed, so a
-      // signing failure just omits the upload target.
       logger.warn('Failed to create feedback diagnostics upload URL', {
         error,
       });
@@ -171,10 +163,6 @@ export async function createFeedbackReport(params: {
   return { ok: true, value: response };
 }
 
-/**
- * Commit a previously uploaded diagnostics zip by downloading it from the
- * quarantine bucket and attaching it to the Linear issue.
- */
 export async function commitFeedbackAttachment(params: {
   reporter: FeedbackReporter;
   request: FeedbackAttachmentCommitRequestBody;
@@ -189,9 +177,6 @@ export async function commitFeedbackAttachment(params: {
   }
 
   const { reporter, request } = params;
-  // Verify the object both belongs to the caller and was minted for this exact
-  // report, so a caller cannot attach a diagnostics zip to a Linear issue they
-  // do not own by supplying a foreign `reportId`.
   if (
     !isOwnFeedbackPath(request.filePath, reporter.externalId, request.reportId)
   ) {

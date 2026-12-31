@@ -1,10 +1,5 @@
 'use client';
 
-// Alerts for a cloud chat that waits on the user (CAN-5656): the desktop's
-// unread-chat toast and OS notification, as the web's toast and browser
-// notification. A request raises them as the desktop decides
-// (`chatAttentionDelivery`); its settle, or its expiry, withdraws them.
-
 import { useEffect, useRef } from 'react';
 import { CHAT_LABEL } from '@canopy/protocol';
 import type { CloudAttentionRealtimeSignal } from '@canopy/protocol/realtime';
@@ -20,7 +15,6 @@ import {
 } from '@/lib/notifications/browser-notification';
 import type { ToastStore } from './toast-store';
 
-/** setTimeout's ceiling; an expiry further out is withdrawn by its settle. */
 const MAX_TIMER_MS = 2_147_483_647;
 
 export type SubscribeChatAttention = (
@@ -28,12 +22,10 @@ export type SubscribeChatAttention = (
 ) => () => void;
 
 export interface ChatAttentionHost {
-  /** The chat's title and project name, when the page lists the chat. */
   readonly describe: (chatExternalId: string) => {
     readonly title: string | undefined;
     readonly workspaceName: string | undefined;
   };
-  /** Whether the chat is what the page shows right now. */
   readonly isChatInView: (chatExternalId: string) => boolean;
   readonly openChat: (chatExternalId: string) => void;
 }
@@ -75,7 +67,6 @@ export function useChatAttentionAlerts(
         signal.expiresAt === null
           ? null
           : Date.parse(signal.expiresAt) - Date.now();
-      // A replayed request that already expired needs nobody now.
       if (expiresInMs !== null && !(expiresInMs > 0)) return;
       const current = hostRef.current;
       const delivery = chatAttentionDelivery({
@@ -96,7 +87,6 @@ export function useChatAttentionAlerts(
           ? toastStore.add({
               type: 'info',
               message,
-              // It names the user's chat and project.
               blockMessageFromReplay: true,
               openTarget: open,
             })

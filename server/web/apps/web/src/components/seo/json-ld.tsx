@@ -10,14 +10,6 @@ import {
   type JsonLdObject,
 } from '@/lib/seo/structured-data';
 
-/**
- * Route-level structured data. Render from the route's server component with
- * entities built from the same public data the page shows; omitted entities
- * (`undefined`) are dropped so a route never emits an empty graph.
- *
- * `serializeJsonLd` escapes `<`, so a hostile string containing `</script>`
- * cannot close the element early.
- */
 export function RouteJsonLd({
   entities,
 }: {
@@ -36,12 +28,6 @@ export function RouteJsonLd({
   );
 }
 
-/**
- * Organization, WebSite, and SoftwareApplication for a marketing landing,
- * plus FAQPage when the route renders that exact FAQ list. Operating systems
- * come only from the server-resolved public release, so an unavailable build
- * is never claimed.
- */
 export function MarketingLandingJsonLd({
   brand,
   download,
@@ -49,7 +35,6 @@ export function MarketingLandingJsonLd({
 }: {
   brand: WebBrandRuntime;
   download?: MarketingDownloadConfig;
-  /** The visible FAQ entries; omit when the route shows none. */
   faq?: readonly { question: string; answer: string }[];
 }): JSX.Element | null {
   const downloads =

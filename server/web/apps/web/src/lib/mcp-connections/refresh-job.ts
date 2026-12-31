@@ -28,8 +28,6 @@ export async function refreshExpiringConnections({
   await prisma.mcpOAuthPendingFlow.deleteMany({
     where: { expiresAt: { lte: now } },
   });
-  // The cloud never uses a connection to a desktop-only server, so its grant
-  // is not kept alive (REG-3035).
   const desktopOnlyKeys = [...(await listDesktopOnlyCuratedMcpKeys())];
   const rows = await prisma.mcpConnection.findMany({
     where: {
@@ -53,7 +51,6 @@ export async function refreshExpiringConnections({
   let refreshed = 0;
   let failed = 0;
   let skipped = 0;
-  // Ten bounded workers keep the maximum 100-row request within the cron deadline.
   let next = 0;
   await Promise.all(
     Array.from(

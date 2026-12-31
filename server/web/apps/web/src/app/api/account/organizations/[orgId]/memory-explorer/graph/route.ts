@@ -19,8 +19,6 @@ export const GET = accountRoute(
     try {
       const access = await requireEnabledMemoryExplorerAccess(orgId);
       const url = new URL(request.url);
-      // `q` searches entity names; dates and liveness use the same semantics
-      // as the facts route (day-granularity `to` is end-of-day inclusive).
       const q = url.searchParams.get('q')?.trim();
       const from = readDate(url.searchParams, 'from');
       const to = readDate(url.searchParams, 'to', 'end');

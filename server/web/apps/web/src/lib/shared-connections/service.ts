@@ -1,24 +1,3 @@
-// ---------------------------------------------------------------------------
-// Shared connections for project teams (CAN-6243, CAN-6247, CAN-6248; spec
-// NFR-2, FR-4.1, FR-4.3).
-//
-// Two decisions, both over a store so they run unchanged against a test one:
-//
-// - `issueSharedConnectionSession` (behind
-//   `core.integration.sharedConnection.session.issue`): may this person, on
-//   this desktop key, use this project's shared connections from this chat?
-//   If so, sign a claim and list the connections in force for display.
-// - `authorizeSharedConnectionCall` (the proxy, on every call to an
-//   organization connection): is the claim real, presented by the person and
-//   key it names, for this connection's organization; may the person still
-//   use the project; is the connection still in the project's set; and which
-//   tools may it call there?
-//
-// The claim proves who and where. Everything that can change (membership,
-// grants, the project's state, bindings and limits) is read again on every
-// call, so a removal takes effect on the very next one.
-// ---------------------------------------------------------------------------
-
 import type { ResolvedProjectConnector } from '@canopy/protocol/canopy-core';
 import type {
   SharedConnectionInForce,
@@ -36,26 +15,18 @@ import type {
   SharedConnectionUseDecision,
 } from './use-policy';
 
-/** An organization connection as the store finds it. */
 export interface SharedConnectionRecord {
   readonly id: number;
   readonly externalId: string;
   readonly ownerOrganizationId: number;
   readonly serverKey: string;
   readonly configId: string;
-  /** Its label, else the service's name. */
   readonly name: string;
   readonly identityKind: SharedConnectionInForce['identityKind'];
   readonly status: SharedConnectionInForce['status'];
   readonly routeId: string;
-  /** Whether chats may use it at all. */
   readonly enabled: boolean;
-  /** The connection's own tool policy: null for every tool. */
   readonly enabledTools: readonly string[] | null;
-  /**
-   * When its tools' read-only hints were last read from its server
-   * (CAN-6252); null when never.
-   */
   readonly readOnlyToolsAt: Date | null;
 }
 
@@ -64,47 +35,30 @@ export type ChatPin =
   | { readonly ok: false; readonly pinnedToTrackedWorkspaceId: number };
 
 export interface SharedConnectionStore {
-  /** The FR-4.1 rule (`canUseProjectSharedConnections`). */
   useDecision(
     userId: number,
     projectExternalId: string,
   ): Promise<SharedConnectionUseDecision>;
-  /** Whether the person has the project set up on any device. */
   hasActiveInstance(
     userId: number,
     trackedWorkspaceId: number,
   ): Promise<boolean>;
-  /** Records the chat's project on first use; refuses another project. */
   pinChat(
     userId: number,
     chatId: string,
     trackedWorkspaceId: number,
   ): Promise<ChatPin>;
-  /** The project's connections with limits (`projectConnectorsInUse`). */
   projectConnectors(
     project: SharedConnectionProject,
   ): Promise<ResolvedProjectConnector[]>;
-  /** The organization's own connections among `externalIds`. */
   organizationConnections(
     organizationId: number,
     externalIds: readonly string[],
   ): Promise<SharedConnectionRecord[]>;
-  /**
-   * Reads the connection's tools from its server and stores which are
-   * read-only (CAN-6252). Best effort: a failure keeps what was stored, and
-   * a tool never classified counts as a write.
-   */
   refreshReadOnlyTools(
     userId: number,
     record: SharedConnectionRecord,
   ): Promise<void>;
-  /**
-   * The active organization project the person once used shared connections
-   * in (a chat of theirs is pinned to it), with their name and when they last
-   * started a chat there (CAN-6253). Null when the project isn't an active
-   * organization project, or they never used its shared connections. Asked
-   * only once the use rule has refused them.
-   */
   formerMember(
     userId: number,
     projectExternalId: string,
@@ -113,17 +67,12 @@ export interface SharedConnectionStore {
     readonly personName: string | null;
     readonly lastPinnedAt: Date;
   } | null>;
-  /**
-   * Queues an email to the organization's owners and admins (CAN-6253),
-   * unless the same one was queued since `since`. Never throws.
-   */
   noticeAdmins(
     notice: SharedConnectionAdminNoticeInput,
     since: Date,
   ): Promise<void>;
 }
 
-/** How long a connection's read-only hints are trusted before re-reading. */
 export const SHARED_CONNECTION_READ_ONLY_REFRESH_MS = 24 * 60 * 60_000;
 
 export type SharedConnectionSessionRefusal =
@@ -142,10 +91,6 @@ export class SharedConnectionSessionError extends Error {
   }
 }
 
-/**
- * The tools a project may call on a connection: its own policy intersected
- * with the project's limit. Null allows every tool; an empty list none.
- */
 export function effectiveSharedConnectionTools(
   connectionTools: readonly string[] | null,
   projectLimit: readonly string[] | null,
@@ -157,7 +102,6 @@ export function effectiveSharedConnectionTools(
   return projectLimit.filter((tool) => allowed.has(tool));
 }
 
-/** The project's connections still the organization's and turned on. */
 async function connectionsInForce(
   store: SharedConnectionStore,
   project: SharedConnectionProject,
@@ -183,7 +127,6 @@ async function connectionsInForce(
   });
 }
 
-/** "the project <name>" when the person may know it, else "this project". */
 function projectLabel(project: SharedConnectionProject | undefined): string {
   return project ? `the project ${project.name}` : 'this project';
 }
@@ -214,13 +157,6 @@ function capitalized(text: string): string {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
-/**
- * A scheduled run of someone who was on the project and no longer is
- * (CAN-6253): they left the organization, or were taken off the project.
- * Their runs keep firing on their desktop, so each is refused by name and the
- * project's admins are told once. Null when the person was never on it, so
- * nothing about the project is revealed to a stranger.
- */
 async function scheduledDeparture(
   store: SharedConnectionStore,
   userId: number,
@@ -259,9 +195,7 @@ export async function issueSharedConnectionSession(
     readonly apiKeyId: number;
     readonly projectExternalId: string;
     readonly chatId: string;
-    /** A run no one attends (CAN-6252); absent for an attended chat. */
     readonly run?: 'scheduled';
-    /** A scheduled run's allowed writes by connection external id. */
     readonly writes?: SharedConnectionWriteList;
   },
   env: Record<string, string | undefined> = process.env,
@@ -301,9 +235,6 @@ export async function issueSharedConnectionSession(
   const inForce = await connectionsInForce(store, project);
   const scheduled = input.run === 'scheduled';
   if (scheduled)
-    // A scheduled run may call only read-only tools and its listed writes,
-    // so make sure each connection's hints are recent; a failure leaves the
-    // stored ones (none, at worst, so every tool counts as a write).
     await Promise.all(
       inForce
         .filter(
@@ -338,34 +269,25 @@ export async function issueSharedConnectionSession(
     claim: token,
     expiresAt: expiresAt.toISOString(),
     project: { id: project.externalId, name: project.name },
-    connections: inForce.map(
-      ({ record, limit }): SharedConnectionInForce => ({
-        id: record.externalId,
-        serverKey: record.serverKey,
-        configId: record.configId,
-        name: record.name,
-        identityKind: record.identityKind,
-        status: record.status,
-        routeId: record.routeId,
-        tools: effectiveSharedConnectionTools(record.enabledTools, limit),
-      }),
-    ),
+    connections: inForce.map(({ record, limit }): SharedConnectionInForce => ({
+      id: record.externalId,
+      serverKey: record.serverKey,
+      configId: record.configId,
+      name: record.name,
+      identityKind: record.identityKind,
+      status: record.status,
+      routeId: record.routeId,
+      tools: effectiveSharedConnectionTools(record.enabledTools, limit),
+    })),
   };
 }
 
 export type SharedConnectionCallRefusal =
-  /** No claim, or a forged, expired or other person's or key's claim. */
   | 'claimInvalid'
-  /** A claim for another organization's project. */
   | 'otherOrganization'
   | 'notOnProject'
   | 'projectArchived'
-  /** The connection is no longer shared with the project. */
   | 'notInProject'
-  /**
-   * A scheduled run called a tool that isn't read-only and wasn't among
-   * the writes its automation allowed (CAN-6252).
-   */
   | 'writeNotAllowed';
 
 export type SharedConnectionCallDecision =
@@ -373,24 +295,15 @@ export type SharedConnectionCallDecision =
       readonly ok: true;
       readonly claim: SharedConnectionClaim;
       readonly project: SharedConnectionProject;
-      /** The tools the call may use here; null for every tool. */
       readonly tools: string[] | null;
-      /** Why a tool outside `tools` is refused, for the agent to relay. */
       readonly toolRefusalMessage: (tool: string | null) => string;
-      /**
-       * Why a scheduled run may not call `tool` (a write it wasn't allowed),
-       * or null when it may; always null for an attended chat.
-       */
       readonly writeRefusal: (tool: string) => string | null;
     }
   | {
       readonly ok: false;
       readonly reason: SharedConnectionCallRefusal;
-      /** A plain reason the agent can pass on. */
       readonly message: string;
-      /** The verified claim, for the usage record; absent when invalid. */
       readonly claim?: SharedConnectionClaim;
-      /** The claim's project, when the person may know it. */
       readonly project?: SharedConnectionProject;
     };
 
@@ -412,7 +325,6 @@ export async function authorizeSharedConnectionCall(
       readonly ownerOrganizationId: number;
       readonly name: string;
       readonly enabledTools: readonly string[] | null;
-      /** The tools its server marks read-only; null when never read. */
       readonly readOnlyTools: readonly string[] | null;
     };
     readonly claimToken: string | null;

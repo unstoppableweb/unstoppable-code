@@ -1,11 +1,5 @@
 import type { LedgerMirrorSource } from '@canopy/protocol/ledger-sync';
 
-/*
- * Where a mirrored entry was written, as a reader sees it: one of their own
- * devices, or a teammate in an organization that admits the reader.
- */
-
-/** An account with no name reads as the team pages label one. */
 const UNNAMED_TEAMMATE = 'Unknown member';
 
 export function ownDeviceSource(scope: {

@@ -1,36 +1,19 @@
 import { isDispatchActionToolName } from '../chat/tool-display';
 
-/** What kind of work a DispatchAction call started. */
 export type WorkStartKind = 'task' | 'chat' | 'worktree' | 'workflow-run';
 
-/**
- * The work one DispatchAction call started, read from its input and its
- * result: enough for the transcript's work card to name it and open it.
- * Every id is what the call or its receipt said; nothing is looked up.
- */
 export interface WorkStart {
   readonly kind: WorkStartKind;
-  /** The action type, e.g. `projects.create_task`. */
   readonly actionType: string;
-  /** Task title, message preview, branch or workflow name, when given. */
   readonly title: string | null;
-  /**
-   * The title is a name the work was given (a Task or chat's `title`, a
-   * worktree receipt's applied `name`), not a message preview, branch or
-   * reference standing in for one (CAN-10391).
-   */
   readonly titleGiven: boolean;
-  /** The owning project (a code or Cowork project), when known. */
   readonly projectId: string | null;
-  /** The owning Bot, for a Bot's own Task. */
   readonly botId: string | null;
-  /** The Task (a worktree or Work Entry), when the receipt names it. */
   readonly taskId: string | null;
   readonly chatId: string | null;
   readonly branch: string | null;
   readonly pipelineId: string | null;
   readonly executionId: string | null;
-  /** What the receipt said: `queued` for a queued first message or run. */
   readonly receiptStatus: 'started' | 'queued';
 }
 
@@ -41,8 +24,6 @@ const TASK_ACTIONS: ReadonlySet<string> = new Set([
 const CHAT_ACTIONS: ReadonlySet<string> = new Set([
   'projects.create_task_chat',
   'bots.create_task_chat',
-  // A message handed to an existing chat starts work there too, so it gets
-  // the same card with that chat's live status.
   'projects.send_message',
   'bots.send_message',
 ]);
@@ -68,10 +49,6 @@ function parseJson(text: string): unknown {
   }
 }
 
-/**
- * The result object of a DispatchAction call: the bare receipt, or one
- * wrapped in `result` / `data`, or the first JSON object in a text answer.
- */
 function readResultObject(output: string): Record<string, unknown> {
   let parsed = parseJson(output);
   if (!isRecord(parsed)) {
@@ -110,11 +87,6 @@ function preview(text: string | null): string | null {
   return line.length > 80 ? `${line.slice(0, 79)}…` : line;
 }
 
-/**
- * The work a successful DispatchAction call started (a Task, a chat, a
- * worktree or a workflow run), or null for any other call, an error, or a
- * call still running.
- */
 export function readWorkStartToolCall(
   toolName: string,
   input: string,
@@ -169,8 +141,6 @@ export function readWorkStartToolCall(
     ['pipelineName', 'name', 'title'],
   );
 
-  // A worktree's name is the one its receipt says was applied (CAN-10391):
-  // the action's asked title may not have been set.
   const givenTitle =
     kind === 'workflow-run'
       ? null

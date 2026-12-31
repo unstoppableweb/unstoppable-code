@@ -107,8 +107,6 @@ export function createTranscriptReadActionFamily<H>({
           );
         return transcriptReadResult(call, action.type, result);
       } catch (error) {
-        // Host adapters translate core stale/foreign cursor failures to the
-        // closed invalid_target code. Never expose backend exception strings.
         if (error instanceof AgentPortError) {
           return agentActionError(
             call,

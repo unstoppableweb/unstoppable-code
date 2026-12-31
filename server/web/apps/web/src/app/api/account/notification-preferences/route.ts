@@ -20,7 +20,6 @@ export const GET = accountRoute(
   },
 );
 
-/** Partial: fields absent from the body keep their value. */
 export const PATCH = accountRoute(
   'notification-preferences',
   async (request: Request): Promise<Response> => {
@@ -31,8 +30,6 @@ export const PATCH = accountRoute(
 
     let body: unknown;
     try {
-      // Parsed here rather than with `request.json()` so the body is a plain
-      // object of this realm, which the strict protocol parser requires.
       body = JSON.parse(await request.text());
     } catch {
       return jsonError(400, 'Request body must be valid JSON');

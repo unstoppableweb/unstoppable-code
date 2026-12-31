@@ -1,6 +1,3 @@
-export const CORE_CONVERSATION_FIXTURE_SOURCE_SHA =
-  '27655533b2f166895831d6099bb74368157b01a9';
-
 export const V2_SESSION_ID = '11111111-1111-4111-8111-111111111111';
 export const V2_TURN_ID = '22222222-2222-4222-8222-222222222222';
 export const V2_REQUEST_ID = '33333333-3333-4333-8333-333333333333';
@@ -43,27 +40,4 @@ export const v2Message = {
   createdAt: '2026-09-09T12:00:00.000Z',
   updatedAt: '2026-09-09T12:00:00.000Z',
   turnId: V2_TURN_ID,
-} as const;
-
-export const v2Snapshot = {
-  protocolVersion: 2,
-  sessionId: V2_SESSION_ID,
-  stateVersion: '900719925474099312345',
-  sessionStatus: 'RUNNING',
-  messages: [v2Message],
-  turns: [v2Turn],
-  pendingTurnCount: 1,
-  hasMoreHistory: true,
-  historyCursor: 'opaque.history_token.with-punctuation',
-  eventAfter: '900719925474099399999',
-  streamResume: 'opaque:stream:token/with+symbols==',
-} as const;
-
-export const v2Accepted = {
-  protocolVersion: 2,
-  sessionId: V2_SESSION_ID,
-  turn: v2Turn,
-  message: v2Message,
-  acceptedStateVersion: '900719925474099312345',
-  replayed: false,
 } as const;

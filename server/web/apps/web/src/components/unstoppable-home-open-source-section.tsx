@@ -19,11 +19,6 @@ const OPEN_SOURCE_POINTS = [
   },
 ] as const;
 
-/**
- * Commands that take a fresh checkout to a running desktop app. Everything
- * after the first line mirrors the public desktop README
- * (`scripts/public-export/templates/desktop-README.md`).
- */
 function buildFromSourceCommands(url: string): readonly string[] {
   const checkout = sourceRepositoryCheckoutFor(url);
   return [
@@ -36,10 +31,6 @@ function buildFromSourceCommands(url: string): readonly string[] {
   ];
 }
 
-/**
- * "Fork it" section for brands that publish their client source. The landing
- * decides which variants show it; this only renders what it is given.
- */
 export function HomeOpenSourceSection({
   sourceRepository,
 }: {
@@ -82,8 +73,6 @@ export function HomeOpenSourceSection({
             <a
               className={`${styles.demoLink} focus-ring`}
               data-dd-action-name="Open desktop build guide"
-              // `HEAD` resolves to the default branch, so no branch is baked in.
-              // Strip a `.git` suffix like the fork command does.
               href={`${url.replace(/\/+$/, '').replace(/\.git$/, '')}/tree/HEAD/clients/desktop`}
               rel="noopener noreferrer"
               target="_blank"

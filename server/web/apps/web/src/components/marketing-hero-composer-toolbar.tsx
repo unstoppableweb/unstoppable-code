@@ -110,10 +110,6 @@ export function SpinnerGlyph({ size }: GlyphProps): JSX.Element {
   );
 }
 
-/**
- * Three-dot "more" glyph drawn on a 15px grid, lighter than the Central
- * dot-grid icon so it sits at the same weight as the neighbouring glyphs.
- */
 export function DotsGlyph({ size }: { size: number }): JSX.Element {
   return (
     <svg

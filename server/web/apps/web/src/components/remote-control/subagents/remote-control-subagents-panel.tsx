@@ -30,10 +30,6 @@ export interface RemoteControlSubagentsPanelHostProps {
   readonly context: RemoteControlPanelRegistryContext;
 }
 
-/**
- * Portal and cloud adapter that feeds one worktree's subagent roots: its open
- * chats, and on cloud also closed tabs with live work and Core's task rows.
- */
 export function RemoteControlSubagentsPanelHost({
   panel,
   context,
@@ -53,10 +49,7 @@ export function RemoteControlSubagentsPanelHost({
     rootChatId: scopeView.selectedRootId ?? undefined,
     isVisible: panel.isVisible,
   });
-  // The selected cloud root's delegates, live, and their Stop (CAN-6303).
   const delegationRootId = scopeView.selectedRootId ?? undefined;
-  // While the root's turn runs, its agent may start a new run on a settled
-  // delegate: read on, as the chat panel does.
   const rootTurnActive = context.state.chatMessages.some(
     (message) =>
       message.localChatId === delegationRootId &&
@@ -72,8 +65,6 @@ export function RemoteControlSubagentsPanelHost({
       delegationRootId === undefined || delegations.snapshots.size === 0
         ? cloud.inputs
         : {
-            // Without Core task reads (native agents) the delegates still
-            // read live.
             ...(cloud.inputs ?? {}),
             managedSnapshotsByChatId: new Map([
               [delegationRootId, delegations.snapshots],
@@ -98,8 +89,6 @@ export function RemoteControlSubagentsPanelHost({
     ? (data.treeDataByChatId.get(selectedRootId) ?? null)
     : null;
   const tree = selectedTreeData?.tree ?? null;
-  // The root's cards: each is read on its own once it closes, even when
-  // this panel first watches the root after its delegates stopped.
   const shownDelegationIds = Array.from(
     selectedTreeData?.partsByDelegationId.keys() ?? [],
   ).join('\n');

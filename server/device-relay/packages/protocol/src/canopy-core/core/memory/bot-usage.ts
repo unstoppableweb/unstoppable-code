@@ -7,8 +7,6 @@ import { CanopyErrorPayloadSchema } from '../../errors';
 import { BotIdSchema } from '../bots/record';
 import { MEMORY_GRANTS } from './operations';
 
-// Only relative memory keys cross the wire. The daemon derives the scope
-// directory from its own root and checks the live Bot before committing.
 const key = z
   .string()
   .min(1)

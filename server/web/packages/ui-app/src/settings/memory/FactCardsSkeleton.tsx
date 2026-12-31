@@ -3,7 +3,6 @@ import type { ExplorerFact } from '@canopy/protocol/settings/organization-memory
 import { Skeleton } from '@canopy/ui-shared/components';
 import { FactCard } from './FactCard';
 
-/** Sample facts for the loading state: plain, of the loaded shape. */
 const SAMPLE_FACTS: readonly ExplorerFact[] = [
   {
     id: 'sample-fact-1',
@@ -33,18 +32,15 @@ const SAMPLE_FACTS: readonly ExplorerFact[] = [
   },
 ];
 
-/** The loaded list's layout: the corpus grid or the selection column. */
 const LIST_LAYOUT_CLASS = {
   grid: 'grid gap-3 lg:grid-cols-2',
   column: 'flex flex-col gap-3',
 } as const;
 
 interface FactCardsSkeletonProps {
-  /** Lays the cards out like the list they stand in for. */
   readonly layout: keyof typeof LIST_LAYOUT_CLASS;
 }
 
-/** The real cards with sample facts, for a skeleton to measure. */
 export function FactCardsSample({
   layout,
 }: FactCardsSkeletonProps): JSX.Element {
@@ -57,11 +53,6 @@ export function FactCardsSample({
   );
 }
 
-/**
- * Fact cards while they load: the real cards with sample facts inside
- * `Skeleton`, so skullet measures them into bars and the loaded cards
- * replace them in place.
- */
 export function FactCardsSkeleton({
   layout,
 }: FactCardsSkeletonProps): JSX.Element {

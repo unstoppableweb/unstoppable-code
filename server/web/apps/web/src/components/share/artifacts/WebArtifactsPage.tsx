@@ -32,25 +32,16 @@ const ARTIFACTS_CHROME_SCOPE = {
 };
 const CHAT_PAGE = '/chat';
 
-function ignoreLink(): void {
-  // The gallery renders no artifact content, so no link leaves through it.
-}
+function ignoreLink(): void {}
 
-/**
- * The web Artifacts page (CAN-8227): the shared gallery over the browser
- * session's `core.sharedArtifact.*` reads. Publishing stays desktop-only,
- * so the web client has no `revise` or `findSource` and the gallery hides
- * Update from file or folder; with no share host it hides Share… too (the
- * capability-gated state). Open goes to the web viewer and Start a chat to
- * `/chat`. The page owns its toast stack, which Copy link and Stop sharing
- * report to.
- */
-export function WebArtifactsPage(): JSX.Element {
+export function WebArtifactsPage({
+  canRename,
+}: {
+  readonly canRename: boolean;
+}): JSX.Element {
   const router = useRouter();
   useSidebarChrome(ARTIFACTS_CHROME, ARTIFACTS_CHROME_SCOPE);
   const [toastStore] = useState(createToastStore);
-  // Leaving the page clears every timer, so nothing fires into a store that
-  // no longer renders.
   useEffect((): (() => void) => (): void => toastStore.reset(), [toastStore]);
   const notify = useCallback(
     (toast: ShareToast): void => {
@@ -64,9 +55,8 @@ export function WebArtifactsPage(): JSX.Element {
   const host = useMemo(
     (): SharedArtifactsHost => ({
       client: createBoundWebSharedArtifactsClient({ signedIn: true }),
-      capabilities: { view: true, create: false },
+      capabilities: { view: true, create: false, rename: canRename },
       viewer: { signedIn: true, organizationIds: [] },
-      // Not exercised: the gallery mounts no viewer. Still valid values.
       frame: { network: 'none', openLink: ignoreLink },
       resolvePdfAssets: resolveWebPdfPreviewAssets,
       absoluteUrl: sharedArtifactAbsoluteUrl,
@@ -74,7 +64,7 @@ export function WebArtifactsPage(): JSX.Element {
       signInHref: sharedArtifactSignInHref,
       openArtifact: openSharedArtifactPage,
     }),
-    [],
+    [canRename],
   );
   return (
     <RemoteControlToastProvider store={toastStore}>
@@ -84,11 +74,14 @@ export function WebArtifactsPage(): JSX.Element {
       >
         <div className="mx-auto w-full max-w-6xl">
           <SharedArtifactsHostProvider host={host}>
-            <ArtifactsGallery notify={notify} onStartChat={startChat} />
+            <ArtifactsGallery
+              notify={notify}
+              onStartChat={startChat}
+              headingInset="none"
+            />
           </SharedArtifactsHostProvider>
         </div>
       </main>
-      {/* Fixed-position, so it stays visible over the page and dialogs. */}
       <ToastHost store={toastStore} />
     </RemoteControlToastProvider>
   );

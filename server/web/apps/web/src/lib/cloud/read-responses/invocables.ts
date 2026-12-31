@@ -18,11 +18,6 @@ import {
 } from '@/lib/cloud/model-library-error';
 import { getCurrentSessionUser, jsonError } from '@/lib/session-user';
 
-/**
- * `GET /api/cloud/chats/[chatId]/invocables`'s rows (REG-2832), or its error
- * response; shared with `core.catalog.invocables.list` (CAN-6111). Reads the
- * `?modelDefinitionId=` hint.
- */
 export async function loadCloudChatInvocables(
   request: Request,
   chatId: string,
@@ -39,12 +34,6 @@ export async function loadCloudChatInvocables(
   if (producerContext instanceof Response) return producerContext;
   if (producerContext === null) return jsonError(401, 'unauthorized');
 
-  // A `?modelDefinitionId=` hint the owner's model library locks is IGNORED
-  // rather than refused: this read reaches no gateway and moves no ledger, and
-  // the id only selects among harnesses already in the caller's own catalog.
-  // Honoring it would make the slash-command list describe a model the turn
-  // cannot use, while refusing it would break a stale tab for no security
-  // gain. Dropping it lets the inventory fall back to the chat's own model.
   const modelDefinitionId = await resolveEffectiveChatModelDefinitionId(
     chat,
     new URL(request.url).searchParams.get('modelDefinitionId') ?? undefined,
@@ -58,8 +47,6 @@ export async function loadCloudChatInvocables(
     throw error;
   });
 
-  // What the chat's bundle can carry is resolved against its own catalog
-  // brand (REG-3042); the request's only while the chat has none.
   return buildInvocableInventory(
     chat,
     producerContext.user,
@@ -73,12 +60,6 @@ export interface CloudWorkspaceInvocables {
   defaultPluginSelections: RemoteControlChatTabPluginSelections | null;
 }
 
-/**
- * `GET /api/cloud/workspaces/[workspaceId]/invocables`'s pre-chat rows and
- * the workspace's defaults, or its error response; shared with
- * `core.catalog.invocables.list` (CAN-6111). Reads the `?modelDefinitionId=`
- * hint and the `?pluginSelections=` JSON the composer holds.
- */
 export async function loadCloudWorkspaceInvocables(
   request: Request,
   workspaceId: string,

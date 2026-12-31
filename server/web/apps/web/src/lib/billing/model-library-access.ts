@@ -1,5 +1,3 @@
-// No 'server-only' marker: the standalone workers bundle this module for plain
-// Node, where the marker throws on load (see docker/worker-bundles.test.mjs).
 import {
   decideModelLibraryAccess,
   type ModelLibraryAccess,
@@ -8,7 +6,6 @@ import { modelLibrary } from '@/hosted/registry';
 import type { VerifiedWorkOwner } from '@/lib/work-owner/verified-work-owner';
 import { isModelLibraryRequiresPurchaseForUserId } from '@/lib/feature-flags/model-library';
 
-/** Owner must already be authorized by the host's resource boundary. */
 export async function resolveModelLibraryAccess(input: {
   principal: { id: number; isGuest: boolean };
   owner: VerifiedWorkOwner;
@@ -21,7 +18,6 @@ export async function resolveModelLibraryAccess(input: {
       requiresPurchase,
       hasQualifyingPurchaseOrCoverage: false,
     });
-  // Only the owner's own unlock purchase qualifies.
   const unlocked = await modelLibrary.hasOwnerUnlock({
     principalId: principal.id,
     owner,
@@ -29,7 +25,6 @@ export async function resolveModelLibraryAccess(input: {
   return unlocked ? 'unlocked' : 'needs_purchase';
 }
 
-/** Explicit request-local memo: no identity/owner/version state survives it. */
 export function createModelLibraryAccessResolver(
   principal: { id: number; isGuest: boolean },
   evaluate: () => Promise<boolean> = () =>

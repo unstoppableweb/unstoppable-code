@@ -29,18 +29,6 @@ import {
 
 export { requireOrganizationMembership };
 
-/**
- * Catalog reads for organization projects (CAN-2942, part 1). Every function
- * takes the acting user, re-checks live membership, and returns external ids
- * only. Mutations, instance claims, and lifecycle live in part 2.
- */
-
-/**
- * The navigation scope a catalog read is for. Structurally identical to the
- * shared context type from `@canopy/protocol/workspace-context` (CAN-2951);
- * the routes map one onto the other so this module does not depend on that
- * package landing first.
- */
 export type CatalogContext =
   | { kind: 'personal' }
   | { kind: 'organization'; organizationId: string };
@@ -48,7 +36,6 @@ export type CatalogContext =
 export interface CatalogListOptions {
   cursor?: string;
   limit?: number;
-  /** Portal `clientDeviceId`; when supplied, the caller's instance on it is included. */
   deviceId?: string;
 }
 
@@ -143,9 +130,7 @@ function decodeCursor(
         externalId: parsed.externalId,
       };
     }
-  } catch {
-    // Malformed payloads and signatures share the same response.
-  }
+  } catch {}
   throw new TrackedWorkspaceServiceError(
     400,
     'Invalid catalog cursor',
@@ -206,8 +191,6 @@ export function pageRevision(
   cursor: string | undefined,
   pageSize: number,
 ): string {
-  // Hash exactly the projected response and pagination boundary, including
-  // relations whose writes do not advance the parent workspace's updatedAt.
   function stableValue(value: unknown): unknown {
     if (Array.isArray(value)) {
       return value.map(stableValue);
@@ -298,12 +281,6 @@ const SUMMARY_SELECT = {
   },
 } satisfies Prisma.TrackedWorkspaceSelect;
 
-/**
- * The organization-wide grant as the caller sees it: present only while the
- * caller is a current member of the live owning organization. Detail readers
- * are administrators (always members), so their grant list is unchanged; the
- * filter keeps a projection from ever crediting the grant to a non-member.
- */
 function callerOrganizationGrantSelect(actorId: number): {
   where: Prisma.TrackedWorkspaceOrganizationGrantWhereInput;
   select: { id: true };
@@ -376,11 +353,6 @@ function organizationManagementProjectWhere(
   };
 }
 
-/**
- * One definition in the administrator's detail shape. `administer` is the
- * caller's already-resolved capability; the caller's own grants and
- * preference are derived from the rows.
- */
 export async function loadOrgProjectDetail(
   client: DetailClient,
   trackedWorkspaceId: number,
@@ -408,7 +380,6 @@ export async function loadOrgProjectDetail(
   });
 }
 
-/** One definition in the member's summary shape (with the device instance when given). */
 export async function loadOrgProjectSummary(
   client: DetailClient,
   trackedWorkspaceId: number,
@@ -478,8 +449,6 @@ function callerSelect(
         ...(deviceId && isUuid(deviceId) ? { deviceId } : { id: -1 }),
       },
       select: { externalId: true, state: true },
-      // This branch's catalog caller has no authenticated installation generation;
-      // choose the latest registration rather than an obsolete instance (chapter 05).
       orderBy: { installationGeneration: 'desc' },
       take: 1,
     },
@@ -513,21 +482,12 @@ function callerView(
   };
 }
 
-/**
- * The actor's catalog for one context: their own Personal definitions, or the
- * definitions of one organization they hold an effective grant on (direct,
- * current team, or the organization-wide grant, which membership in that
- * organization, checked just above the query, satisfies).
- * Ordered by (createdAt asc, externalId asc), including timestamp ties.
- */
 export async function listCatalog(
   actor: { id: number },
   context: CatalogContext,
   options: CatalogListOptions,
 ): Promise<OrgProjectPage<OrgProjectSummary>> {
   const limit = resolveLimit(options.limit);
-  // Immutable (createdAt, externalId) keys make renames safe during paging.
-  // Do not fence on catalog revision: every change would restart paging.
   const catalogScope =
     context.kind === 'personal'
       ? 'personal'
@@ -617,11 +577,6 @@ export interface OrganizationListOptions {
   limit?: number;
 }
 
-/**
- * Resolves an MCP UUID cursor inside the exact organization and list view, then
- * mints the same actor-bound signed cursor used by the HTTP project catalog.
- * `null` means the project is absent or not visible in that view.
- */
 export async function createOrganizationProjectCursor(
   actor: { id: number },
   organizationExternalId: string,
@@ -675,11 +630,6 @@ export async function createOrganizationProjectCursor(
   );
 }
 
-/**
- * The organization view: administrators see every definition with its grants;
- * members see exactly what {@link listCatalog} would list for that organization.
- * Both views are ordered by (createdAt asc, externalId asc).
- */
 export function listOrganizationProjects(
   actor: { id: number },
   organizationExternalId: string,

@@ -23,15 +23,6 @@ import {
 } from './use-account-recommended-connectors';
 import { useAccountMarketplaceSourcesWebCore } from './use-account-marketplace-sources-web-core';
 
-/**
- * Client boundary that injects the account-only web `CanopyClient` into the
- * React tree, so the shared feature components can consume it through
- * `@canopy/app-state` hooks. Mounted once around the authenticated content in
- * `AppShell`. It serves the account's own operations (billing, External
- * agents, organization upgrade and invitations, feedback, marketplace
- * sources); `/chat` mounts its own nested provider with the composite client
- * for cloud chats and a directly controlled computer.
- */
 export function CanopyClientBoundary({
   children,
   externalAgentsEnabled = false,
@@ -42,7 +33,6 @@ export function CanopyClientBoundary({
   children: ReactNode;
   externalAgentsEnabled?: boolean;
   externalAgentComputersEnabled?: boolean;
-  /** The signed-in session user; unset for guests (CAN-7162). */
   reviewApprovalsUserId?: string;
   recommendedConnectorsSession?: RecommendedConnectorsSession;
 }): JSX.Element {
@@ -69,7 +59,6 @@ export function CanopyClientBoundary({
     account.accountId !== null && account.personalOrganizationId !== null;
   const client: CanopyClient = useMemo(
     () =>
-      // Construction stores these guards; only later Add actions read the ref.
       // eslint-disable-next-line react-hooks/refs
       createAccountCanopyClient({
         externalAgentsEnabled,
@@ -84,7 +73,6 @@ export function CanopyClientBoundary({
         personalOrganizationUpgradeSupported: eligible,
         organizationInvitesSupported: eligible,
         feedbackReportsSupported: account.accountId !== null && !isGuest,
-        // Guests have no sources to manage; the routes also check the flag.
         marketplaceSourcesSupported: account.accountId !== null,
         marketplaceSourceAddContext: {
           isCurrent: () => currentAccount.current === account.accountId,

@@ -26,12 +26,6 @@ import { Prisma } from '../../../../generated/client';
 
 const logger = loggerFor('curated-plugin-catalog-admin');
 
-/**
- * File manifest columns: path, digest, and the mounted reference file's key.
- * Deliberately no `content` — the schema allows 64 files of up to 500,000
- * characters each, so a list that selected bodies would return the whole
- * catalog's file contents in one response.
- */
 const SKILL_FILE_MANIFEST_SELECT = {
   path: true,
   contentHash: true,
@@ -41,7 +35,6 @@ const SKILL_FILE_MANIFEST_SELECT = {
   },
 } satisfies Prisma.CuratedSkillFileSelect;
 
-/** List projection: metadata plus the file manifest, without file bodies. */
 const SKILL_SUMMARY_SELECT = {
   key: true,
   name: true,
@@ -50,8 +43,6 @@ const SKILL_SUMMARY_SELECT = {
   active: true,
   source: true,
   sourceId: true,
-  // INTERNAL USE ONLY: this select belongs exclusively to authenticated
-  // admin services/routes. Never add internalNotes to a public select.
   internalNotes: true,
   files: { select: SKILL_FILE_MANIFEST_SELECT, orderBy: { path: 'asc' } },
   plugins: {
@@ -62,7 +53,6 @@ const SKILL_SUMMARY_SELECT = {
   updatedAt: true,
 } satisfies Prisma.CuratedSkillSelect;
 
-/** Single-row projection: the summary plus inline file bodies. */
 const ADMIN_SKILL_SELECT = {
   ...SKILL_SUMMARY_SELECT,
   files: {
@@ -81,16 +71,12 @@ type AdminSkillRow = Prisma.CuratedSkillGetPayload<{
 
 export interface AdminCuratedSkillFileListItem {
   path: string;
-  /** Key of the mounted reference file; null on inline rows. */
   referenceFileKey: string | null;
-  /** Effective digest: the reference file's on mounted rows. */
   contentHash: string;
-  /** Effective UTF-8 byte length, matching `contentHash`. */
   size: number;
 }
 
 export interface AdminCuratedSkillFileView extends AdminCuratedSkillFileListItem {
-  /** Inline content; null when the row mounts a reference file. */
   content: string | null;
 }
 
@@ -102,10 +88,8 @@ export interface AdminCuratedSkillListItem {
   active: boolean;
   source: string | null;
   sourceId: string | null;
-  /** INTERNAL USE ONLY. Returned only from authenticated admin routes. */
   internalNotes: string | null;
   files: AdminCuratedSkillFileListItem[];
-  /** Keys of every plugin bundling this skill. */
   pluginKeys: string[];
   createdAt: string;
   updatedAt: string;
@@ -127,10 +111,6 @@ function toFileListItem(
   };
 }
 
-/**
- * Fields are copied explicitly rather than spread so a detail row passed in
- * here can never leak inline file bodies into a list payload.
- */
 function toListView(row: SkillSummaryRow): AdminCuratedSkillListItem {
   return {
     key: row.key,
@@ -164,27 +144,14 @@ interface SkillIdentifier {
   key: string;
 }
 
-/** Accepts both the root client and an interactive-transaction client. */
 type CatalogDb = Prisma.TransactionClient;
 
 interface ResolvedSkillFiles {
   creates: Prisma.CuratedSkillFileCreateWithoutCuratedSkillInput[];
   digests: SkillFileDigestSource[];
-  /**
-   * Effective SKILL.md frontmatter `user-invocable` flag for the new file
-   * set (REG-2832): parsed from the inline body or the mounted reference
-   * file's body; `true` when the file set has no SKILL.md yet. Persisted on
-   * the skill row so the invocables inventory never re-reads documents.
-   */
   userInvocable: boolean;
 }
 
-/**
- * Turns validated file inputs into Prisma create rows plus the digest sources
- * the skill hash is computed from. Mounted rows resolve `referenceFileKey` to
- * a row id and adopt that reference file's digest; inline rows are hashed
- * here and store their own digest.
- */
 async function resolveSkillFiles(
   db: CatalogDb,
   files: ReadonlyArray<CuratedSkillFileInput>,
@@ -201,8 +168,6 @@ async function resolveSkillFiles(
       ? []
       : await db.curatedReferenceFile.findMany({
           where: { key: { in: referenceKeys } },
-          // `content` is only read when SKILL.md is a mounted row, to derive
-          // the persisted `userInvocable` flag from its frontmatter.
           select: {
             id: true,
             key: true,
@@ -255,8 +220,6 @@ async function resolveSkillFiles(
       continue;
     }
     if (file.content === undefined) {
-      // Unreachable through the zod schema, which requires exactly one of
-      // content/referenceFileKey.
       throw new PluginCatalogAdminServiceError(
         400,
         `Curated skill file "${file.path}" must provide exactly one of content or referenceFileKey`,
@@ -323,15 +286,10 @@ export async function createCuratedSkill(
   try {
     created = await prisma.$transaction(async (tx) => {
       const catalogDeadline = createCuratedPluginGlobalRefreshDeadline();
-      // Mounted reference digests must be resolved behind the same fence as a
-      // reference content writer. Otherwise the nested create can persist a
-      // current mount with a hash computed from the previous body.
       await lockCuratedPluginProjectionCatalog(tx, [], {
         deadline: catalogDeadline,
       });
       const resolved = await resolveSkillFiles(tx, files);
-      // A nested create is a single atomic statement, so the skill row and its
-      // files can never be persisted with a hash that does not describe them.
       const row = await tx.curatedSkill.create({
         data: {
           ...fields,
@@ -363,14 +321,6 @@ export async function createCuratedSkill(
   return toAdminView(created.row);
 }
 
-/**
- * Patches a skill. `files`, when present, replaces the whole file set. The
- * skill hash is recomputed from the new manifest, and every containing plugin
- * is recomputed in the same transaction whenever an input to the plugin hash
- * changed — that is, the skill's own `contentHash` or its `active` flag
- * (plugins hash active links only). Name/description edits do not reach the
- * plugin hash.
- */
 export async function updateCuratedSkill(
   identifier: SkillIdentifier,
   patch: UpdateCuratedSkillBody,
@@ -379,9 +329,6 @@ export async function updateCuratedSkill(
   const result = await prisma.$transaction(async (tx) => {
     const catalogDeadline = createCuratedPluginGlobalRefreshDeadline();
     const { files, ...fields } = patch;
-    // A whole-file replacement may resolve mounted reference digests and then
-    // rewrite the skill row. Fence both that resolution and change detection
-    // behind the same advisory/catalog-row order as reference cascades.
     if (files !== undefined || patch.active !== undefined) {
       await lockCuratedPluginProjectionCatalog(tx, [], {
         deadline: catalogDeadline,
@@ -450,9 +397,6 @@ export async function updateCuratedSkill(
     }
     if (contentHashChanged || activeChanged) {
       await recomputePluginHashesForSkills(tx, [existing.id], {
-        // The database invalidates the published catalog state for every
-        // whole-skill content replacement so rolling old writers fail closed.
-        // Republish it in this transaction even when only a helper changed.
         refreshDependentProjections: activeChanged || contentHashChanged,
         deadline: catalogDeadline,
       });
@@ -478,11 +422,6 @@ export async function updateCuratedSkill(
   return toAdminView(result.row);
 }
 
-/**
- * Deactivates a skill. Because plugins hash only their active skill links,
- * the deactivation must recompute every containing plugin in the same
- * transaction or the desktop keeps installing the removed skill.
- */
 export async function softDeleteCuratedSkill(
   identifier: SkillIdentifier,
   adminId: number,

@@ -1,4 +1,3 @@
-/** Subagent-composer delivery to the root chat for the Portal (D23). */
 import {
   getPanelInstanceKey,
   findPanelByInstanceKey,
@@ -22,11 +21,6 @@ const SEND_FAILURE_FALLBACK = "Couldn't send the message.";
 const UNSUPPORTED_RECIPIENT_ERROR =
   "Messaging a parent subagent isn't available on the web yet.";
 
-/**
- * Builds the shared composer's `onSendToRecipient` for one subagent chat.
- * Root recipient: sends through the ordinary `portal.chat.send` command and
- * activates the root chat after acceptance. Other recipients are unsupported.
- */
 export function createRemoteControlSubagentRecipientSender(input: {
   readonly onSendCommand: RemoteControlSendCommand;
   readonly workspaceLocalId: string;
@@ -62,8 +56,6 @@ export function createRemoteControlSubagentRecipientSender(input: {
           worktreeLocalId: input.worktreeLocalId,
           selectedChatId: input.rootChatId,
           text: trimmedText,
-          // Unique per send: two sends in one millisecond must not share
-          // the desktop's durable message id.
           userMessageId: `msg-${globalThis.crypto.randomUUID()}`,
         }),
       });
@@ -87,10 +79,6 @@ export function createRemoteControlSubagentRecipientSender(input: {
   };
 }
 
-/**
- * Reveals the root chat's bound panel in the worktree layout and reports the
- * user-initiated selection to the shell.
- */
 export function activateRemoteControlRootChatPanel(input: {
   readonly worktreeKey: string;
   readonly rootChatId: string;

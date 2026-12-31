@@ -25,7 +25,6 @@ function fallback(entry: UnifiedPluginEntry): string {
   });
 }
 
-/** Bounded comparison loads, fenced by context, local snapshot and live revision. */
 export function useCollectionUpdateSummaries(
   entries: readonly UnifiedPluginEntry[],
   ports: CollectionUpdatePorts | null,
@@ -63,7 +62,6 @@ export function useCollectionUpdateSummaries(
       }),
     [entries, ports?.contextKey, ports?.refreshKey],
   );
-  // A stable description prevents ordinary rerenders from restarting requests.
   const signature = JSON.stringify(
     candidates.map((candidate) => candidate.key),
   );
@@ -74,7 +72,6 @@ export function useCollectionUpdateSummaries(
   } | null>(null);
   const stableCandidates = useMemo(
     () => candidates.slice(0, MAX_CANDIDATES),
-    // Requests depend on the complete serialized candidate identity above.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [signature],
   );
@@ -96,7 +93,6 @@ export function useCollectionUpdateSummaries(
         const candidate = stableCandidates[cursor++];
         if (!candidate) return;
         const { entry, remoteId, collectionId, key } = candidate;
-        // A public link is not readable as a scoped share: counts only.
         if (entry.sharedSource?.fromPublicShare) continue;
         const liveKey = JSON.stringify([
           remoteId,
@@ -160,9 +156,7 @@ export function useCollectionUpdateSummaries(
               signature,
               summaries: new Map(summaries),
             });
-        } catch {
-          // Explicit refresh or a changed context/revision retries failed reads.
-        }
+        } catch {}
       }
     }
     for (let i = 0; i < Math.min(CONCURRENCY, stableCandidates.length); i++)

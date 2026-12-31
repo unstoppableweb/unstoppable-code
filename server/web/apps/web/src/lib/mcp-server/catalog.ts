@@ -1,12 +1,3 @@
-/**
- * The 111-tool catalog of the hosted MCP servers: identity, server
- * membership, group, access tier, default-off and disclosure markers, and the
- * user-facing title. Generated from
- * docs/planning/2026-10-12-web-mcp-server/contracts/scopes-and-errors.md
- * (exact scope-to-tool mapping) and 02-tool-catalog.md (markers). It drives
- * consent presets, the 80-tool ceiling and policy validation; a tool is only
- * callable once its phase adds it to `MCP_TOOL_REGISTRY`.
- */
 import type {
   CatalogHostSupport,
   HostedMcpServer,
@@ -36,9 +27,6 @@ type Row = readonly [
   markers: string,
 ];
 
-// markers: d = default off, c = spends credits, e = sends email,
-// p = public effect, r = acts on a remote desktop, m = runs on the managed
-// host, h = runs on connected hosts.
 // prettier-ignore
 const ROWS: readonly Row[] = [
   ['connection_get', "See this connection's access", 'account', 'read', 'new', ''],
@@ -185,7 +173,6 @@ export const MCP_TOOL_CATALOG: readonly McpCatalogEntry[] = ROWS.map(
   }),
 );
 
-/** The catalog in the shape connection-policy validation reads. */
 export const MCP_POLICY_CATALOG: PolicyToolCatalog = MCP_TOOL_CATALOG.map(
   (entry) => ({
     name: entry.name,
@@ -197,7 +184,6 @@ export const MCP_POLICY_CATALOG: PolicyToolCatalog = MCP_TOOL_CATALOG.map(
   }),
 );
 
-/** This server's catalog entries, in catalog order. */
 export function catalogForServer(server: HostedMcpServer): McpCatalogEntry[] {
   return MCP_TOOL_CATALOG.filter((entry) => entry.servers.includes(server));
 }

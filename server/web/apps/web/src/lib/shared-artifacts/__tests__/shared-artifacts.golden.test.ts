@@ -1,17 +1,10 @@
-/**
- * The hosted shared artifact service (CAN-8016): every core.sharedArtifact.*
- * operation through the web core gates, the upload, content and report
- * routes, and readSharedArtifactForPage, over the real authorization, quota
- * and state logic. The store is in memory (fake-store.ts); row locks, the
- * CHECK constraints and the delete triggers are proven against Postgres
- * outside this suite. Every case runs on the gcs, local and s3 object storage
- * backends (storage-harness.ts, CAN-8115) and fails if anything asks for a
- * client-reachable storage URL.
- */
 import { createHash } from 'node:crypto';
 import {
+  AnySharedArtifactSchema,
+  CORE_LIVE_ARTIFACT_INSTRUCTIONS,
   CORE_SHARED_ARTIFACT_INSTRUCTIONS,
   CORE_SHARED_ARTIFACT_QUERIES,
+  LiveArtifactSchema,
   type CanopyErrorPayload,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -34,6 +27,8 @@ import {
   describeOnEveryBackend,
   landed,
   resetStorage,
+  restoreBackend,
+  selectBackend,
   storage,
 } from './storage-harness';
 
@@ -42,6 +37,10 @@ const mockIdempotency = new Map<string, { digest: string; outcome: string }>();
 const mockEmails: EmailSendRequested[] = [];
 const mockRejectEmail = new Set<string>();
 const mockFailAfterRun = { on: false };
+const mockLiveFlag = { users: new Set<string>() };
+const mockMobileFlag = { users: new Set<string>(), broken: false };
+const mockPhoneSessions = { twoFactorPending: new Set<number>() };
+const mockRenameFlag = { users: new Set<string>() };
 
 jest.mock('server-only', () => ({}));
 jest.mock('@/lib/auth', () => ({}));
@@ -55,17 +54,15 @@ jest.mock('@/lib/gcp/runtime-storage', () => ({
 }));
 jest.mock('@aws-sdk/client-s3', () =>
   jest
-    .requireActual<
-      typeof import('../../object-storage/__tests__/fake-s3')
-    >('../../object-storage/__tests__/fake-s3')
+    .requireActual<typeof import('../../object-storage/__tests__/fake-s3')>(
+      '../../object-storage/__tests__/fake-s3',
+    )
     .fakeS3Module(
       jest.requireActual<typeof import('@aws-sdk/client-s3')>(
         '@aws-sdk/client-s3',
       ),
     ),
 );
-// Counted at the port, so the S3 conditional-write probe stays out of the
-// counts, and every URL-issuing method refuses (storage-harness.ts).
 jest.mock('@/lib/object-storage', () => {
   const actual = jest.requireActual<typeof import('@/lib/object-storage')>(
     '@/lib/object-storage',
@@ -78,7 +75,6 @@ jest.mock('@/lib/object-storage', () => {
       observe(await actual.getObjectStore(...args)),
   };
 });
-// Catches artifact code that mints a relay URL around the port.
 jest.mock('@/lib/object-storage/transfer-token', () => {
   const { forbid } =
     jest.requireActual<typeof import('./storage-harness')>('./storage-harness');
@@ -98,8 +94,6 @@ jest.mock('@/lib/brand', () => ({
   getBrandForCurrentRequest: async () =>
     jest.requireActual('@/lib/brand').resolveBrandById('canopy'),
 }));
-// The link preview card's tree and headers, captured instead of rasterized
-// (next/og needs ESM dynamic import, which this suite runs without).
 const mockCards: { element: unknown; headers: Record<string, string> }[] = [];
 jest.mock('next/og', () => ({
   ImageResponse: class extends Response {
@@ -113,7 +107,6 @@ jest.mock('next/og', () => ({
     }
   },
 }));
-// The real sender and event builder run; only the transport is replaced.
 jest.mock('@/lib/email/email-transport-composition', () => ({
   ...jest.requireActual('@/lib/email/email-transport-composition'),
   submitEmailEvent: async (event: EmailSendRequested) => {
@@ -121,6 +114,23 @@ jest.mock('@/lib/email/email-transport-composition', () => ({
       return { status: 'failed', reason: 'error' };
     mockEmails.push(event);
     return { status: 'accepted' };
+  },
+}));
+jest.mock('@/lib/feature-flags/server', () => ({
+  ...jest.requireActual('@/lib/feature-flags/server'),
+  variation: async (key: string, context: { key?: string }) =>
+    context.key !== undefined &&
+    ((key === 'canopy-shared-live-artifacts' &&
+      mockLiveFlag.users.has(context.key)) ||
+      (key === 'canopy-shared-artifact-rename' &&
+        mockRenameFlag.users.has(context.key))),
+  serverOnlyVariation: async (key: string, context: { key?: string }) => {
+    if (mockMobileFlag.broken) throw new Error('flags are down');
+    return (
+      key === 'canopy-web-mobile-artifacts' &&
+      context.key !== undefined &&
+      mockMobileFlag.users.has(context.key)
+    );
   },
 }));
 jest.mock('next/server', () => ({
@@ -143,10 +153,37 @@ jest.mock('@/lib/account/auth-gate-service', () => ({
   ...jest.requireActual('@/lib/account/auth-gate-service'),
   loadCurrentAccountUser: async (id: number) =>
     jest.requireActual('./shared-artifacts-accounts').accountUser(id),
+  getFreshSessionUser: async (request: Request) => {
+    const bearer = /^Bearer phone-(\d+)$/.exec(
+      request.headers.get('authorization') ?? '',
+    );
+    const cookie = /^session=(\d+)$/.exec(request.headers.get('cookie') ?? '');
+    const id = Number((bearer ?? cookie)?.[1]);
+    const user = jest
+      .requireActual<typeof import('./shared-artifacts-accounts')>(
+        './shared-artifacts-accounts',
+      )
+      .accountUser(id);
+    return (
+      user && {
+        ...user,
+        twoFactorEnabled: mockPhoneSessions.twoFactorPending.has(id),
+      }
+    );
+  },
 }));
 jest.mock('@/lib/session-user', () => ({
   ...jest.requireActual('@/lib/session-user'),
-  getCurrentSessionUser: async (request: Request) => {
+  getCurrentSessionUser: async (
+    request: Request,
+    options?: import('@/lib/session-user').CurrentSessionUserOptions,
+  ) => {
+    if (options?.disableCookieCache)
+      return jest
+        .requireActual<typeof import('@/lib/session-user')>(
+          '@/lib/session-user',
+        )
+        .getCurrentSessionUser(request, options);
     const id = Number(request.headers.get('x-test-session'));
     const user = id
       ? jest.requireActual('./shared-artifacts-accounts').accountUser(id)
@@ -160,13 +197,21 @@ jest.mock('@/lib/canopy-api-auth', () => ({
   getCurrentCanopyApiUser: async (request: Request) => {
     const token =
       request.headers.get('authorization')?.replace(/^Bearer /, '') ?? '';
-    // `csk_` is the desktop key prefix the operations route requires.
     const match = /^(?:csk_)?(key|svc)-(\d+)$/.exec(token);
     if (!match) return { ok: false, status: 401, error: 'Unauthorized' };
+    const { fakeStore } =
+      jest.requireActual<typeof import('./fake-store')>('./fake-store');
+    const id = Number(match[2]);
     return {
       ok: true,
       user: {
-        id: Number(match[2]),
+        id,
+        organizationIds: fakeStore.t.organizationUser
+          .filter((m) => m.userId === id)
+          .map((m) => m.organizationId),
+        personalOrganizationId:
+          fakeStore.t.organization.find((org) => org.personalOwnerUserId === id)
+            ?.id ?? null,
         apiKeyId: 1,
         apiKeySource: 'OAUTH_DESKTOP',
         isServiceAccount: match[1] === 'svc',
@@ -199,7 +244,6 @@ jest.mock('@/lib/web-core/idempotency', () => {
         return operation.result.parse(JSON.parse(stored.outcome));
       }
       const outcome = await fakePrisma.$transaction(run);
-      // A transaction that fails after its writes ran (and their hooks).
       if (mockFailAfterRun.on) throw new Error('commit failed');
       mockIdempotency.set(id, { digest, outcome: JSON.stringify(outcome) });
       return outcome;
@@ -207,7 +251,6 @@ jest.mock('@/lib/web-core/idempotency', () => {
   };
 });
 
-// Imported after the mocks.
 /* eslint-disable import/first */
 import { webCoreGrants } from '@/lib/web-core/manifest';
 import { GET as getChatVisualFrame } from '@/app/api/v1/chat-visual-frame/route';
@@ -229,6 +272,7 @@ import {
   handleSharedArtifactUpload,
 } from '@/lib/shared-artifacts/routes';
 import {
+  readAnySharedArtifactForPage,
   readSharedArtifactForPage,
   resolveSharedArtifactReadViewer,
 } from '@/lib/shared-artifacts/reads';
@@ -244,6 +288,9 @@ import {
   sharedArtifactReportArtifactLimiter,
   sharedArtifactReportIpLimiter,
   sharedArtifactReportUserLimiter,
+  liveArtifactViewerCodeArtifactLimiter,
+  liveArtifactViewerCodeIpLimiter,
+  liveArtifactViewerCodeUserLimiter,
 } from '@/lib/shared-artifacts/rate-limit';
 import {
   revokeSharedArtifactGrantsOnOrganizationDeparture,
@@ -255,6 +302,7 @@ import {
   type SharedArtifactShareNotice,
 } from '@/lib/shared-artifacts/share-notify-service';
 import { SHARED_ARTIFACT_SHARED_EMAIL_FIELDS } from '@/lib/shared-artifacts/share-email';
+import { SHARED_ARTIFACT_INVITE_EMAIL_FIELDS } from '@/lib/shared-artifacts/people-email';
 import * as artifactShareEmailsSessionRoute from '@/app/api/account/notification-preferences/artifact-share-emails/route';
 import * as artifactShareEmailsV1Route from '@/app/api/v1/account/notification-preferences/artifact-share-emails/route';
 import {
@@ -267,6 +315,11 @@ import {
   isSharedArtifactPublicationDisabled,
   isSharedArtifactPublicLinksDisabled,
 } from '@/lib/shared-artifacts/config';
+import { GET as getPhoneArtifacts } from '@/app/api/v1/mobile-artifacts/route';
+import { GET as getPhoneArtifact } from '@/app/api/v1/mobile-artifacts/[artifactId]/route';
+import { GET as getPhoneArtifactContent } from '@/app/api/v1/mobile-artifacts/[artifactId]/content/route';
+import { GET as getPhoneArtifactPoster } from '@/app/api/v1/mobile-artifacts/[artifactId]/poster/route';
+import { GET as getPhoneAvailability } from '@/app/api/v1/mobile-artifacts/availability/route';
 import { isSharedContainerGcDisabled } from '@/lib/shared-containers/publication-config';
 import { fetchSharedArtifactContent } from '@/lib/canopy-client/web-shared-artifacts-client';
 import { resolveWebPdfPreviewAssets } from '@/components/remote-control/pdf-preview-assets';
@@ -279,22 +332,77 @@ import {
   sharedArtifactObjectKey,
   writeSharedArtifactObject,
 } from '@/lib/shared-artifacts/storage';
-import { resolveBrandById } from '@/lib/brand';
+import { getDefaultBrand, resolveBrandById } from '@/lib/brand';
 import { buildSharedArtifactPageMetadata } from '@/lib/shared-artifacts/link-preview';
 import { fakePrisma } from './fake-store';
 import { accountUser } from './shared-artifacts-accounts';
+import {
+  handleLiveArtifactAccessCheck,
+  handleLiveArtifactPresence,
+  handleLiveArtifactViewerCode,
+} from '@/lib/shared-artifacts/live-routes';
+import { isLiveArtifactsKillSwitchOn } from '@/lib/shared-artifacts/live-config';
+import {
+  LIVE_ARTIFACT_ACCESS_CHECK_PATH,
+  LIVE_ARTIFACT_GATEWAY_REVOKE_PATH,
+  LIVE_ARTIFACT_HANDOFF_PATH,
+  LIVE_ARTIFACT_HANDOFF_REFERRER_POLICY,
+  LIVE_ARTIFACT_PRESENCE_PATH,
+  LIVE_ARTIFACT_PRESENCE_STALE_MS,
+  LIVE_ARTIFACT_PUBLIC_LINK_INACTIVITY_MS,
+  LIVE_ARTIFACT_VIEWER_CODE_PATH,
+  liveArtifactHandoffFormAction,
+} from '@canopy/protocol/shared-artifacts';
+import {
+  LIVE_ARTIFACT_VIEWER_CODE_REDEEM_WINDOW_MS,
+  LiveArtifactRevokeRequestSchema,
+  verifyLiveArtifactConnectorToken,
+  verifyLiveArtifactViewerCode,
+} from '@canopy/protocol/live-artifacts';
+import { buildContentSecurityPolicy } from '@/lib/security/content-security-policy';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import {
+  SharedArtifactsClientError,
+  type SharedArtifactsClient,
+} from '@canopy/app-core';
+import {
+  LIVE_ARTIFACT_COPY,
+  LIVE_ARTIFACT_OFFLINE_REASON_COPY,
+  SharedArtifactAccessKeys,
+  LIVE_ARTIFACT_SHARE_ACCESS,
+  SHARED_ARTIFACT_PANEL_COPY,
+  liveArtifactShareContext,
+  sharedArtifactShareUnavailable,
+  SharedArtifactShareDialog,
+  SharedArtifactViewer,
+  SharedArtifactsHostProvider,
+  applyLiveArtifactAccess,
+  canRenameSharedArtifact,
+  liveArtifactHandoffAction,
+  liveArtifactPagePort,
+  sharedArtifactAccess,
+  type SharedArtifactsHost,
+} from '@canopy/ui-app/shared-artifacts';
+import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
+import {
+  SHARE_PANEL_COPY,
+  buildShareAccessOptions,
+  shareAccessOptionsFor,
+} from '@canopy/ui-app/sharing';
+import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
+import {
+  createWebSharedArtifactsClient,
+  postSignedOutLiveArtifactViewerCode,
+} from '@/lib/canopy-client/web-shared-artifacts-client';
 /* eslint-enable import/first */
 
-// ---------------------------------------------------------------------------
-// World
-// ---------------------------------------------------------------------------
-
-const ALICE = 1; // creator, on team 20
-const BOB = 2; // teammate on team 20
-const CAROL = 3; // org member, not on the team
-const DAVE = 4; // org ADMIN, not on the team
-const EVE = 5; // another organization only
-const PAT = 6; // platform administrator, no membership
+const ALICE = 1;
+const BOB = 2;
+const CAROL = 3;
+const DAVE = 4;
+const EVE = 5;
+const PAT = 6;
 const ORG = 10;
 const ALICE_PERSONAL = 11;
 const OTHER_ORG = 30;
@@ -308,8 +416,6 @@ function seed(): void {
   mockEmails.length = 0;
   mockRejectEmail.clear();
   mockFailAfterRun.on = false;
-  // Every read cap is reset, so a case that fails or times out holding read
-  // slots can't answer later cases 503.
   sharedArtifactContentReadPodLimiter.reset();
   sharedArtifactContentReadViewerLimiter.reset();
   sharedArtifactContentReadIpLimiter.reset();
@@ -324,8 +430,18 @@ function seed(): void {
     sharedArtifactReportArtifactLimiter,
     sharedArtifactReportIpLimiter,
     sharedArtifactReportUserLimiter,
+    liveArtifactViewerCodeIpLimiter,
+    liveArtifactViewerCodeUserLimiter,
+    liveArtifactViewerCodeArtifactLimiter,
   ])
     limiter.reset();
+  mockLiveFlag.users.clear();
+  mockMobileFlag.users.clear();
+  mockMobileFlag.broken = false;
+  mockPhoneSessions.twoFactorPending.clear();
+  mockRenameFlag.users.clear();
+  for (const id of [ALICE, BOB, CAROL, DAVE, EVE, PAT])
+    mockRenameFlag.users.add(uuidFor('u', id));
   for (const id of [ALICE, BOB, CAROL, DAVE, EVE]) fakeStore.addUser({ id });
   fakeStore.addUser({ id: PAT, role: 'ADMIN' });
   fakeStore.addOrganization({ id: ORG });
@@ -349,11 +465,8 @@ beforeEach(() => {
   delete process.env.CANOPY_SHARED_ARTIFACT_PUBLIC_LINKS_DISABLED;
 });
 
-// No exercised path may ask for a client-reachable storage URL, even when
-// production code would catch the refusal.
 afterEach(() => expect(storage.forbidden).toEqual([]));
 
-/** Sets a seeded account's status, as a deactivation does. */
 function setStatus(userId: number, status: 'ACTIVE' | 'INACTIVE'): void {
   const user = fakeStore.t.user.find((u) => u.id === userId);
   if (!user) throw new Error(`no user ${userId}`);
@@ -384,6 +497,7 @@ function session(
 const ALL = {
   ...CORE_SHARED_ARTIFACT_QUERIES,
   ...CORE_SHARED_ARTIFACT_INSTRUCTIONS,
+  ...CORE_LIVE_ARTIFACT_INSTRUCTIONS,
 };
 type Method = keyof typeof ALL;
 
@@ -533,8 +647,6 @@ async function content(
     artifactId,
   );
   await Promise.all(mockAfter.splice(0));
-  // Take the body so the route frees its read slot (32 per module), then
-  // hand it back for the tests that read it.
   if (response.body === null) return response;
   const bytes = new Uint8Array(await response.arrayBuffer());
   return new Response(bytes, {
@@ -543,10 +655,6 @@ async function content(
   });
 }
 
-/**
- * The route's own response with its body unread, so its read slots stay
- * held until the test reads or cancels it (CAN-8014's per-viewer caps).
- */
 async function openContent(
   artifactId: string,
   headers: Record<string, string> = {},
@@ -559,7 +667,6 @@ async function openContent(
   return response;
 }
 
-/** The object key of an artifact's revision. */
 function objectKeyOf(artifactId: string): string {
   const revision = fakeStore.t.sharedArtifactRevision.find(
     (r) => r.artifactId === artifactRow(artifactId).id,
@@ -582,9 +689,271 @@ function setOrgPublic(allowed: boolean) {
   if (config) config.allowPublicArtifactSharing = allowed;
 }
 
-// ---------------------------------------------------------------------------
-// Access matrix
-// ---------------------------------------------------------------------------
+const PHONE_BASE = 'https://example.com/api/v1/mobile-artifacts';
+type PhoneRoute = 'list' | 'artifact' | 'content' | 'poster' | 'availability';
+
+async function phone(
+  caller: number | Record<string, string>,
+  route: PhoneRoute,
+  id = '',
+) {
+  const headers =
+    typeof caller === 'number'
+      ? { authorization: `Bearer phone-${caller}` }
+      : caller;
+  const context = { params: Promise.resolve({ artifactId: id }) };
+  const send = () => {
+    switch (route) {
+      case 'list':
+        return getPhoneArtifacts(
+          new Request(`${PHONE_BASE}?${id}`, { headers }),
+        );
+      case 'availability':
+        return getPhoneAvailability(
+          new Request(`${PHONE_BASE}/availability`, { headers }),
+        );
+      case 'artifact':
+        return getPhoneArtifact(
+          new Request(`${PHONE_BASE}/${id}`, { headers }),
+          context,
+        );
+      case 'content':
+        return getPhoneArtifactContent(
+          new Request(`${PHONE_BASE}/${id}/content`, { headers }),
+          context,
+        );
+      case 'poster':
+        return getPhoneArtifactPoster(
+          new Request(`${PHONE_BASE}/${id}/poster`, { headers }),
+          context,
+        );
+    }
+  };
+  const response = await send();
+  const bytes = Buffer.from(await response.arrayBuffer());
+  await Promise.all(mockAfter.splice(0));
+  expect(response.headers.get('cache-control')).toBe('no-store');
+  return {
+    status: response.status,
+    headers: response.headers,
+    bytes,
+    json: () => JSON.parse(bytes.toString('utf8')),
+  };
+}
+
+const allowOnPhones = (...users: number[]) => {
+  for (const id of users) mockMobileFlag.users.add(uuidFor('u', id));
+};
+
+describeOnEveryBackend('phone reads (CAN-11169)', () => {
+  const EVERYONE = [ALICE, BOB, CAROL, DAVE, EVE];
+
+  it('answers only a signed-in phone session, never a cookie, an API key, a guest or a pending second factor', async () => {
+    const artifact = await publish(ALICE, TEAM_AUDIENCE);
+    const GUEST = 7;
+    fakeStore.addUser({ id: GUEST, isAnonymous: true });
+    allowOnPhones(...EVERYONE, GUEST);
+    mockPhoneSessions.twoFactorPending.add(DAVE);
+    setStatus(CAROL, 'INACTIVE');
+    const refused: [string, Record<string, string>, number][] = [
+      ['signed out', {}, 401],
+      ['a browser cookie', { cookie: `session=${ALICE}` }, 401],
+      [
+        'an expired session beside a live cookie',
+        { authorization: 'Bearer expired', cookie: `session=${ALICE}` },
+        401,
+      ],
+      ['a desktop key', { authorization: `Bearer csk_key-${ALICE}` }, 401],
+      ['a guest', { authorization: `Bearer phone-${GUEST}` }, 403],
+      [
+        'a pending second factor',
+        { authorization: `Bearer phone-${DAVE}` },
+        403,
+      ],
+      ['an inactive account', { authorization: `Bearer phone-${CAROL}` }, 403],
+    ];
+    for (const [who, headers, status] of refused)
+      for (const [route, id] of [
+        ['availability', ''],
+        ['list', 'view=mine'],
+        ['artifact', artifact.id],
+        ['content', artifact.id],
+        ['poster', artifact.id],
+      ] as const) {
+        const response = await phone(headers, route, id);
+        expect([who, route, response.status]).toEqual([who, route, status]);
+        expect(Object.keys(response.json())).toEqual(['error']);
+      }
+    expect((await phone(ALICE, 'content', artifact.id)).status).toBe(200);
+  });
+
+  it('is off until the flag is on for that person, and a flag failure reads as off', async () => {
+    const artifact = await publish(ALICE, TEAM_AUDIENCE);
+    allowOnPhones(BOB);
+    const availability = async (user: number) => {
+      const response = await phone(user, 'availability');
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const statuses = async (user: number) => {
+      const answers = [
+        await phone(user, 'list', 'view=mine'),
+        await phone(user, 'artifact', artifact.id),
+        await phone(user, 'content', artifact.id),
+      ];
+      for (const response of answers)
+        if (response.status === 404)
+          expect(response.json().code).toBe('mobile_artifacts_unavailable');
+      return answers.map((response) => response.status);
+    };
+    expect(await availability(ALICE)).toEqual({ enabled: false });
+    expect(await statuses(ALICE)).toEqual([404, 404, 404]);
+    expect(await availability(BOB)).toEqual({ enabled: true });
+    expect(await statuses(BOB)).toEqual([200, 200, 200]);
+    mockMobileFlag.broken = true;
+    expect(await availability(BOB)).toEqual({ enabled: false });
+    expect(await statuses(BOB)).toEqual([404, 404, 404]);
+  });
+
+  it('opens each audience to the people the web opens it to, and no one else', async () => {
+    allowOnPhones(...EVERYONE);
+    const mine = await publish(ALICE, PRIVATE);
+    const person = await publish(ALICE, PRIVATE);
+    const team = await publish(ALICE, TEAM_AUDIENCE);
+    const org = await publish(ALICE, ORG_AUDIENCE);
+    const open = await publish(ALICE, PRIVATE);
+    ok(
+      await call(ALICE, 'core.sharedArtifact.viewer.add', {
+        artifactId: person.id,
+        emails: ['user5@example.com'],
+      }),
+    );
+    ok(
+      await call(ALICE, 'core.sharedArtifact.setPublic', {
+        artifactId: open.id,
+        public: true,
+      }),
+    );
+    const readers: [string, { id: string }, number[]][] = [
+      ['private', mine, [ALICE]],
+      ['person', person, [ALICE, EVE]],
+      ['team', team, [ALICE, BOB, DAVE]],
+      ['organization', org, [ALICE, BOB, CAROL, DAVE]],
+      ['public', open, EVERYONE],
+    ];
+    for (const [audience, { id }, allowed] of readers)
+      for (const user of EVERYONE) {
+        const expected = allowed.includes(user) ? 200 : 404;
+        const metadata = await phone(user, 'artifact', id);
+        const body = await phone(user, 'content', id);
+        const onWeb = await content(id, { 'x-test-session': String(user) });
+        expect([audience, user, metadata.status, body.status]).toEqual([
+          audience,
+          user,
+          expected,
+          expected,
+        ]);
+        expect(onWeb.status).toBe(expected);
+        expect([...body.headers]).toEqual([...onWeb.headers]);
+        expect(body.bytes).toEqual(Buffer.from(await onWeb.arrayBuffer()));
+        if (expected === 404) continue;
+        expect(body.bytes).toEqual(HTML);
+        expect(AnySharedArtifactSchema.parse(metadata.json())).toEqual(
+          await readAnySharedArtifactForPage(
+            await resolveSharedArtifactReadViewer(accountUser(user)),
+            id,
+          ),
+        );
+        expect('viewCounts' in metadata.json()).toBe(
+          metadata.json().permissions.canEdit,
+        );
+      }
+    const ids = async (user: number, view: string) =>
+      (await phone(user, 'list', `view=${view}`))
+        .json()
+        .artifacts.map((artifact: { id: string }) => artifact.id)
+        .sort();
+    const sorted = (...artifacts: { id: string }[]) =>
+      artifacts.map(({ id }) => id).sort();
+    expect(await ids(ALICE, 'mine')).toEqual(
+      sorted(mine, person, team, org, open),
+    );
+    expect(await ids(ALICE, 'sharedWithMe')).toEqual([]);
+    expect(await ids(BOB, 'mine')).toEqual([]);
+    expect(await ids(BOB, 'sharedWithMe')).toEqual(sorted(team, org));
+    expect(await ids(CAROL, 'sharedWithMe')).toEqual(sorted(org));
+    expect(await ids(EVE, 'sharedWithMe')).toEqual(sorted(person));
+  });
+
+  it('pages a list, and refuses a view, cursor, limit or ID it does not serve', async () => {
+    allowOnPhones(ALICE);
+    const published = [];
+    for (let index = 0; index < 3; index += 1)
+      published.push((await publish(ALICE, PRIVATE)).id);
+    const first = (await phone(ALICE, 'list', 'view=mine&limit=2')).json();
+    expect(first.artifacts).toHaveLength(2);
+    const second = (
+      await phone(
+        ALICE,
+        'list',
+        `view=mine&limit=2&cursor=${encodeURIComponent(first.nextCursor)}`,
+      )
+    ).json();
+    expect(second.nextCursor).toBeNull();
+    expect(
+      [...first.artifacts, ...second.artifacts].map(({ id }) => id).sort(),
+    ).toEqual(published.sort());
+    for (const query of [
+      '',
+      'view=organizationPublic',
+      'view=mine&limit=0',
+      'view=mine&limit=51',
+      'view=mine&limit=many',
+      'view=mine&cursor=nope',
+    ])
+      expect([query, (await phone(ALICE, 'list', query)).status]).toEqual([
+        query,
+        400,
+      ]);
+    for (const route of ['artifact', 'content', 'poster'] as const)
+      expect((await phone(ALICE, route, 'not-an-id')).status).toBe(404);
+  });
+
+  it('counts a view when content is served, not when the details are read', async () => {
+    allowOnPhones(BOB);
+    const artifact = await publish(ALICE, TEAM_AUDIENCE);
+    const views = async () => {
+      const got = ok(
+        await call(ALICE, 'core.sharedArtifact.get', {
+          artifactId: artifact.id,
+        }),
+      );
+      return got.artifact.viewCounts.total;
+    };
+    await phone(BOB, 'artifact', artifact.id);
+    expect(await views()).toBe(0);
+    await phone(BOB, 'content', artifact.id);
+    expect(await views()).toBe(1);
+  });
+
+  it('gives a phone session nothing new on the API-key routes', async () => {
+    allowOnPhones(ALICE);
+    const artifact = await publish(ALICE, PRIVATE);
+    const bearer = { authorization: `Bearer phone-${ALICE}` };
+    expect((await content(artifact.id, bearer)).status).toBe(404);
+    const operation = await handleSharedArtifactOperation(
+      new Request('https://example.com/api/v1/shared-artifacts/operations', {
+        method: 'POST',
+        headers: { ...bearer, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          method: 'core.sharedArtifact.list',
+          params: { view: 'mine' },
+        }),
+      }),
+    );
+    expect(operation.status).toBe(401);
+  });
+});
 
 describeOnEveryBackend('access matrix', () => {
   it('answers get, list and canTakedown per caller for a team artifact', async () => {
@@ -748,7 +1117,6 @@ describeOnEveryBackend('access matrix', () => {
         if (user !== EVE) expect(item.id).not.toBe(other.id);
       }
       if (view === 'sharedWithMe') {
-        // P11: the caller's own artifacts are in mine, never sharedWithMe.
         expect(
           listed.every(
             (item: { createdBy: { userId: string } }) =>
@@ -872,10 +1240,6 @@ describeOnEveryBackend('access matrix', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Takedown (P1, P2)
-// ---------------------------------------------------------------------------
-
 describeOnEveryBackend('takedown', () => {
   const takeDown = (user: number, id: string, key?: string) =>
     call(
@@ -902,7 +1266,6 @@ describeOnEveryBackend('takedown', () => {
         public: true,
       }),
     );
-    // Neither platform nor org admin: not_found, even for a reader.
     expect(refusal(await takeDown(BOB, artifact.id))).toEqual({
       kind: 'not_found',
     });
@@ -914,7 +1277,7 @@ describeOnEveryBackend('takedown', () => {
       ok(await takeDown(DAVE, artifact.id)).artifact.takedown?.reason,
     ).toBe('spam');
     expect(artifactRow(artifact.id).takedownAuthority).toBe('ORGANIZATION');
-    ok(await takeDown(DAVE, artifact.id)); // unchanged
+    ok(await takeDown(DAVE, artifact.id));
     expect(
       refusal(
         await call(BOB, 'core.sharedArtifact.get', { artifactId: artifact.id }),
@@ -931,10 +1294,10 @@ describeOnEveryBackend('takedown', () => {
 
     ok(await restore(DAVE, artifact.id));
     expect(artifactRow(artifact.id).takedownAuthority).toBeNull();
-    expect((await content(artifact.id)).status).toBe(200); // restore resumes the link
+    expect((await content(artifact.id)).status).toBe(200);
 
     ok(await takeDown(DAVE, artifact.id));
-    ok(await takeDown(PAT, artifact.id)); // raised
+    ok(await takeDown(PAT, artifact.id));
     expect(artifactRow(artifact.id).takedownAuthority).toBe('PLATFORM');
     expect(
       ok(
@@ -949,7 +1312,7 @@ describeOnEveryBackend('takedown', () => {
     });
     ok(await restore(PAT, artifact.id));
     expect(artifactRow(artifact.id).takenDownAt).toBeNull();
-    ok(await restore(PAT, artifact.id)); // live: unchanged
+    ok(await restore(PAT, artifact.id));
     ok(await takeDown(PAT, artifact.id));
     expect(artifactRow(artifact.id).takedownAuthority).toBe('PLATFORM');
   });
@@ -1048,10 +1411,6 @@ describeOnEveryBackend('takedown', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Content route
-// ---------------------------------------------------------------------------
-
 describeOnEveryBackend('content route', () => {
   const INERT = {
     'content-type': 'application/octet-stream',
@@ -1092,7 +1451,7 @@ describeOnEveryBackend('content route', () => {
     expect(cached.status).toBe(304);
     expectInert(cached);
     await content(artifact.id, { 'x-test-ip': '203.0.113.2' });
-    await content(artifact.id, { 'x-test-session': String(ALICE) }); // the editor: not a view
+    await content(artifact.id, { 'x-test-session': String(ALICE) });
     expect(artifactRow(artifact.id).viewCount).toBe(3);
     expect(artifactRow(artifact.id).uniqueViewCount).toBe(2);
     const missing = await content(uuidFor('u', 999));
@@ -1156,7 +1515,6 @@ describeOnEveryBackend('content route', () => {
     const other = await publicArtifact();
     const team = await publish(ALICE, TEAM_AUDIENCE);
     const bob = { 'x-test-session': String(BOB) };
-    // A signed-in viewer is keyed by the user, across artifacts.
     const held: Response[] = [];
     for (const id of [pub.id, team.id, other.id, pub.id]) {
       const response = await openContent(id, bob);
@@ -1168,7 +1526,7 @@ describeOnEveryBackend('content route', () => {
     expect(capped.status).toBe(429);
     expect(capped.headers.get('retry-after')).toBe('1');
     expectInert(capped);
-    expect(storage.reads).toBe(reads); // refused before decryption
+    expect(storage.reads).toBe(reads);
     const head = await handleSharedArtifactContent(
       new Request(`https://example.com${sharedArtifactContentPath(pub.id)}`, {
         method: 'HEAD',
@@ -1177,13 +1535,11 @@ describeOnEveryBackend('content route', () => {
       pub.id,
     );
     expect(head.status).toBe(200);
-    // Another viewer has a cap of its own.
     const carol = await openContent(pub.id, {
       'x-test-session': String(CAROL),
     });
     expect(carol.status).toBe(200);
     held.push(carol);
-    // Taking the last chunk frees the slot, and so does cancelling.
     await held.shift()?.arrayBuffer();
     const afterRead = await openContent(pub.id, bob);
     expect(afterRead.status).toBe(200);
@@ -1193,7 +1549,6 @@ describeOnEveryBackend('content route', () => {
     const afterCancel = await openContent(pub.id, bob);
     expect(afterCancel.status).toBe(200);
     held.push(afterCancel);
-    // Signed out: keyed by the client IP with the artifact.
     const ip = { 'x-test-ip': '203.0.113.7' };
     for (let i = 0; i < 4; i += 1) {
       const response = await openContent(pub.id, ip);
@@ -1226,8 +1581,6 @@ describeOnEveryBackend('content route', () => {
         expect(response.status).toBe(200);
         held.push(response);
       }
-    // A third link buys no more slots, and the refusal frees its artifact
-    // slot, so the same IP's next read on it is still refused by the IP cap.
     const reads = storage.reads;
     expect((await openContent(links[2].id, ip)).status).toBe(429);
     expect((await openContent(links[2].id, ip)).status).toBe(429);
@@ -1236,7 +1589,6 @@ describeOnEveryBackend('content route', () => {
     const freed = await openContent(links[2].id, ip);
     expect(freed.status).toBe(200);
     held.push(freed);
-    // No resolvable IP: 4 per artifact under one shared key, no IP-wide cap.
     for (const link of links)
       for (let i = 0; i < 4; i += 1) {
         const response = await openContent(link.id);
@@ -1268,7 +1620,6 @@ describeOnEveryBackend('content route', () => {
   });
 
   it('restarts the read cutoff on each chunk taken, and still cuts off a reader that stalls or drips (CAN-8014)', async () => {
-    // 2 MiB: 32 chunks, held at most 3 minutes plus a second per 16 KiB.
     const bytes = Buffer.from(
       `<!doctype html><p>${'a'.repeat(2 * 1024 * 1024 - 22)}</p>`,
     );
@@ -1292,7 +1643,6 @@ describeOnEveryBackend('content route', () => {
       doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'],
     });
     try {
-      // A slow reader still taking chunks is not cut off at 3 minutes.
       const slow = await reader();
       const taken: Uint8Array[] = [];
       for (;;) {
@@ -1302,14 +1652,10 @@ describeOnEveryBackend('content route', () => {
         if (taken.length <= 4) jest.advanceTimersByTime(60_000);
       }
       expect(Buffer.concat(taken)).toEqual(bytes);
-      // A reader that stops for the idle cutoff is failed.
       const stalled = await reader();
       expect((await stalled.read()).done).toBe(false);
       jest.advanceTimersByTime(3 * 60_000);
       await expect(stalled.read()).rejects.toThrow();
-      // A reader that drips a chunk every 2 minutes is failed at the ceiling.
-      // Its last pull is under 2 minutes before the ceiling, so only the
-      // ceiling can fail it.
       const drip = await reader();
       expect((await drip.read()).done).toBe(false);
       let elapsed = 0;
@@ -1320,7 +1666,6 @@ describeOnEveryBackend('content route', () => {
       }
       jest.advanceTimersByTime(ceilingMs - elapsed);
       await expect(drip.read()).rejects.toThrow();
-      // Both cut-off reads freed their slots.
       const held: Response[] = [];
       for (let i = 0; i < 4; i += 1) {
         const response = await openContent(pub.id, bob);
@@ -1345,7 +1690,6 @@ describeOnEveryBackend('content route', () => {
         }),
         pub.id,
       );
-    // More HEADs than the viewer's cap of 4, then all 4 of its reads.
     for (let i = 0; i < 6; i += 1) expect((await head(bob)).status).toBe(200);
     const bobReads: Response[] = [];
     for (let i = 0; i < 4; i += 1) {
@@ -1353,7 +1697,6 @@ describeOnEveryBackend('content route', () => {
       expect(response.status).toBe(200);
       bobReads.push(response);
     }
-    // Seven more viewers fill the pod's 32 read slots.
     const held: Response[] = [];
     for (let ip = 1; ip <= 7; ip += 1)
       for (let i = 0; i < 4; i += 1) {
@@ -1375,8 +1718,6 @@ describeOnEveryBackend('content route', () => {
       );
     }
     expect((await openContent(pub.id, fresh)).status).toBe(503);
-    // One cancelled read frees its pod slot and its viewer slot: Bob reads
-    // again at his cap on a full pod, and nobody else gets in after him.
     await bobReads.shift()?.body?.cancel();
     const again = await openContent(pub.id, bob);
     expect(again.status).toBe(200);
@@ -1399,9 +1740,6 @@ describeOnEveryBackend('content route', () => {
         public: true,
       }),
     );
-    // Ten 8 MiB reads fit the pod's read budget, well under its 32 slots.
-    // Nine are reserved directly, so the case decrypts 8 MiB twice, not
-    // eleven times: holding ten real bodies timed out on a busy runner.
     const perRead = sharedArtifactReadReservationBytes(big.byteLength);
     const releases: (() => void)[] = [];
     for (let i = 0; i < 9; i += 1) {
@@ -1413,8 +1751,6 @@ describeOnEveryBackend('content route', () => {
     const tenth = await openContent(pub.id, { 'x-test-ip': '192.0.2.1' });
     expect(tenth.status).toBe(200);
     held.push(tenth);
-    // A client IP at seven of its eight slots (four on one small link, three
-    // on another) is refused the eleventh, before any storage read.
     const small = await publicArtifact();
     const other = await publicArtifact();
     const viewer = { 'x-test-ip': '192.0.2.3' };
@@ -1433,8 +1769,6 @@ describeOnEveryBackend('content route', () => {
     expect(over.headers.get('retry-after')).toBe('1');
     expectInert(over);
     expect(storage.reads).toBe(reads);
-    // The refusal released the IP slot it took, and a small read still fits
-    // beside the big ones.
     const fits = await openContent(other.id, viewer);
     expect(fits.status).toBe(200);
     held.push(fits);
@@ -1474,18 +1808,12 @@ describeOnEveryBackend('content route', () => {
     ).toBeNull();
     const page = await readSharedArtifactForPage(null, pub.id);
     expect(page?.permissions.canEdit).toBe(false);
-    // A publisher whose account is no longer active ends signed-out reads (P5).
     setStatus(ALICE, 'INACTIVE');
     expect((await content(pub.id)).status).toBe(404);
   });
 });
 
-// ---------------------------------------------------------------------------
-// Web content client (CAN-8014)
-// ---------------------------------------------------------------------------
-
 describeOnEveryBackend('web content client', () => {
-  /** The web client's fetch, answered by the real content route as `headers`. */
   function viaRoute(headers: Record<string, string>) {
     const calls: string[] = [];
     const fetchImpl = async (
@@ -1545,7 +1873,6 @@ describeOnEveryBackend('web content client', () => {
     expect(Buffer.from(read.bytes)).toEqual(HTML);
     expect(read.mediaType).toBe('text/html');
     expect(calls).toHaveLength(2);
-    // Retry-After: 1, never sooner than the first backoff step.
     expect(waits).toEqual([1_000]);
     await Promise.all(held.map((response) => response.body?.cancel()));
   });
@@ -1570,7 +1897,6 @@ describeOnEveryBackend('web content client', () => {
     expect(capped.calls).toHaveLength(3);
     expect(waits).toEqual([1_000, 2_000]);
     await Promise.all(held.map((response) => response.body?.cancel()));
-    // A 503 that names no Retry-After (a storage failure) is not retried.
     await deleteSharedArtifactObject(objectKeyOf(pub.id));
     const broken = viaRoute(bob);
     await expect(
@@ -1605,8 +1931,6 @@ describeOnEveryBackend('web content client', () => {
       ).rejects.toMatchObject({ kind: 'resource_exhausted' });
       return waits;
     }
-    // Viewers refused at once retry apart, never sooner than asked, and
-    // the spread is bounded.
     const low = await waitsWith(() => 0);
     const high = await waitsWith(() => 0.999);
     expect(low).toEqual([1_000, 2_000]);
@@ -1647,10 +1971,6 @@ describeOnEveryBackend('web content client', () => {
     ).rejects.toMatchObject({ kind: 'cancelled' });
   });
 });
-
-// ---------------------------------------------------------------------------
-// Upload route
-// ---------------------------------------------------------------------------
 
 describeOnEveryBackend('upload route', () => {
   it('stores nothing for a wrong length, hash or content, and refuses other callers', async () => {
@@ -1706,7 +2026,7 @@ describeOnEveryBackend('upload route', () => {
     ).toBe(422);
 
     expect((await put(HTML)).status).toBe(204);
-    expect((await put(HTML)).status).toBe(204); // a repeat: the same success, one object
+    expect((await put(HTML)).status).toBe(204);
     expect(storage.saves).toBe(1);
     expect(row()?.status).toBe('UPLOADED');
   });
@@ -1715,10 +2035,6 @@ describeOnEveryBackend('upload route', () => {
     const big = Buffer.from(
       `<!doctype html><p>${'u'.repeat(MAX_SHARED_ARTIFACT_BYTES - 22)}</p>`,
     );
-    /**
-     * Starts an upload whose body sends nothing until `finish`, so it holds
-     * its buffer; resolves once the route is waiting for the body.
-     */
     async function holdUpload(userId: number) {
       const staged = ok(await stage(userId, big)).upload;
       let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
@@ -1753,7 +2069,6 @@ describeOnEveryBackend('upload route', () => {
       await Promise.race([waiting, response]);
       return {
         response,
-        /** Sends the whole body, or ends it short. */
         finish: (whole: boolean) => {
           if (whole) controller?.enqueue(new Uint8Array(big));
           controller?.close();
@@ -1761,8 +2076,6 @@ describeOnEveryBackend('upload route', () => {
       };
     }
     const held = [await holdUpload(ALICE), await holdUpload(ALICE)];
-    // A third 8 MiB upload passes the account's byte budget though not its
-    // count of 3; a small one still fits.
     const third = await holdUpload(ALICE);
     const refusedForAccount = await third.response;
     expect(refusedForAccount.status).toBe(429);
@@ -1772,19 +2085,16 @@ describeOnEveryBackend('upload route', () => {
     await upload(ALICE, HTML);
     for (const user of [BOB, CAROL])
       held.push(await holdUpload(user), await holdUpload(user));
-    // Six 8 MiB uploads fill the pod's budget, far under its count of 16.
     const fourth = await holdUpload(DAVE);
     const refusedForPod = await fourth.response;
     expect(refusedForPod.status).toBe(503);
     expect(Number(refusedForPod.headers.get('retry-after'))).toBeGreaterThan(0);
     expect(storage.saves).toBe(1);
-    // A finished upload frees its bytes for the next one.
     held[0].finish(true);
     expect((await held[0].response).status).toBe(204);
     const admitted = await holdUpload(DAVE);
     admitted.finish(true);
     expect((await admitted.response).status).toBe(204);
-    // A body that ends short is refused and frees its bytes too.
     for (const upload of held.slice(1)) upload.finish(false);
     for (const upload of held.slice(1))
       expect((await upload.response).status).toBe(422);
@@ -1856,10 +2166,6 @@ describeOnEveryBackend('upload route', () => {
 });
 
 describe('viewer frame shells (CAN-8411)', () => {
-  // The artifact viewer's frame loads its shell from SHARED_ARTIFACT_FRAME_PATH
-  // and inherits the shell's policy, so this header is what lets a published
-  // page reach https. The chat visual shell must keep its strict policy: CDN
-  // scripts, styles and fonts only, no images from the network and no fetch.
   const FRAME_TAIL = "sandbox allow-scripts; frame-ancestors 'self'";
   const CDN =
     'https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com';
@@ -1923,9 +2229,6 @@ describe('viewer frame shells (CAN-8411)', () => {
 });
 
 describe('signed-out PDF viewing', () => {
-  // A public PDF opens for a signed-out viewer, whose requests carry no
-  // session. PDF.js fetches its worker, fonts, cmaps and wasm from these
-  // same-origin paths, so the proxy must serve them without a sign-in bounce.
   it('serves the PDF.js assets to a request without a session', async () => {
     const assets = resolveWebPdfPreviewAssets('5.7.284');
     for (const path of [
@@ -1946,9 +2249,6 @@ describe('signed-out PDF viewing', () => {
 });
 
 describe('markdown artifact images (CAN-8411)', () => {
-  // Markdown images load in the app page, so a request to any Canopy host
-  // would carry the viewer's cookies. Only https images off Canopy's sites
-  // (this page's, the API's, each brand's) load.
   const PAGE = 'https://www.canopy.dev/share/artifacts/a';
   const allowed = (url: string) => isAllowedArtifactImage(url, PAGE);
 
@@ -1982,8 +2282,6 @@ describe('markdown artifact images (CAN-8411)', () => {
 
 describe('memory budgets and the artifact size limit (CAN-8220)', () => {
   it('fit the documented number of largest artifacts, and say so when the limit outgrows them', () => {
-    // The budgets are fixed bytes; the size limit lives in the protocol. A
-    // raised limit must fail here, not starve uploads and reads in prod.
     expect(sharedArtifactBudgetShortfalls(MAX_SHARED_ARTIFACT_BYTES)).toEqual(
       [],
     );
@@ -2084,10 +2382,6 @@ describeOnEveryBackend('artifact object storage', () => {
     ).rejects.toMatchObject({ reason: 'missing' });
   });
 });
-
-// ---------------------------------------------------------------------------
-// Commit, quota, replay
-// ---------------------------------------------------------------------------
 
 describeOnEveryBackend('commit and quota', () => {
   it('refuses over quota with nothing stored', async () => {
@@ -2214,10 +2508,6 @@ describeOnEveryBackend('commit and quota', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// updateAudience, grants, reports, events
-// ---------------------------------------------------------------------------
-
 describeOnEveryBackend('updateAudience', () => {
   it('moves both ways, no-ops, refuses P12 and P14, and clears a restricted public move', async () => {
     const artifact = await publish(ALICE, PRIVATE);
@@ -2281,8 +2571,6 @@ describeOnEveryBackend('updateAudience', () => {
         public: true,
       }),
     );
-    // CAN-8225: a move to an owner that disallows public links clears the
-    // public flag instead of refusing the move.
     const moved = ok(
       await call(ALICE, 'core.sharedArtifact.updateAudience', {
         artifactId: artifact.id,
@@ -2338,7 +2626,6 @@ describeOnEveryBackend('updateAudience', () => {
 });
 
 describeOnEveryBackend('General access (CAN-8225)', () => {
-  /** Publishes a draft straight to a public link under `audience`'s owner. */
   async function publishPublic(userId: number, audience: Audience) {
     const staged = await upload(userId, HTML);
     return call(userId, 'core.sharedArtifact.commit', {
@@ -2369,7 +2656,6 @@ describeOnEveryBackend('General access (CAN-8225)', () => {
       kind: 'failed_precondition',
       code: code('publicSharingDisabled'),
     });
-    // D3: a refused draft publishes nothing, not even to the organization.
     expect(fakeStore.t.sharedArtifact).toHaveLength(0);
     expect(fakeStore.t.shareEvent).toHaveLength(0);
 
@@ -2388,7 +2674,6 @@ describeOnEveryBackend('General access (CAN-8225)', () => {
     expect((await content(artifact.id)).status).toBe(200);
     expect(await adminPublicList()).toEqual([artifact.id]);
 
-    // The org setting pauses the link, as for any org-owned artifact.
     setOrgPublic(false);
     expect((await content(artifact.id)).status).toBe(404);
     setOrgPublic(true);
@@ -2406,7 +2691,6 @@ describeOnEveryBackend('General access (CAN-8225)', () => {
 
   it('keeps a personal-work draft public link personal, outside the org setting and admin reach', async () => {
     setOrgPublic(false);
-    // Today's draft path: create private, then turn the link on.
     const artifact = await publish(ALICE, PRIVATE);
     const linked = ok(
       await call(ALICE, 'core.sharedArtifact.setPublic', {
@@ -2418,7 +2702,6 @@ describeOnEveryBackend('General access (CAN-8225)', () => {
     expect(linked.public.enabled).toBe(true);
     expect(linked.publicSharingAllowed).toBe(true);
     expect(artifactRow(artifact.id).governingOrganizationId).toBeNull();
-    // The one-step create gives the same personal owner.
     const direct = ok(await publishPublic(ALICE, PRIVATE)).artifact;
     expect(direct.shareScope).toBe('private');
     expect(direct.public.enabled).toBe(true);
@@ -2445,7 +2728,6 @@ describeOnEveryBackend('General access (CAN-8225)', () => {
     const readable = async (userId: number, artifactId: string) =>
       (await call(userId, 'core.sharedArtifact.get', { artifactId })).ok;
 
-    // None to team and none to organization.
     const team = await publish(ALICE, TEAM_AUDIENCE);
     expect(team.shareScope).toBe('team');
     expect(await readable(CAROL, team.id)).toBe(false);
@@ -2453,7 +2735,6 @@ describeOnEveryBackend('General access (CAN-8225)', () => {
     expect(org.shareScope).toBe('organization');
     expect(await readable(CAROL, org.id)).toBe(true);
 
-    // Team to organization and back, each visible at once.
     expect(
       ok(await move(ALICE, team.id, ORG_AUDIENCE)).artifact.shareScope,
     ).toBe('organization');
@@ -2462,14 +2743,12 @@ describeOnEveryBackend('General access (CAN-8225)', () => {
       ok(await move(ALICE, team.id, TEAM_AUDIENCE)).artifact.shareScope,
     ).toBe('team');
     expect(await readable(CAROL, team.id)).toBe(false);
-    // An org admin may move it too; a reader may not.
     ok(await move(DAVE, team.id, ORG_AUDIENCE));
     expect(refusal(await move(CAROL, team.id, TEAM_AUDIENCE))).toEqual({
       kind: 'not_found',
     });
     ok(await move(ALICE, team.id, TEAM_AUDIENCE));
 
-    // To and from public.
     setOrgPublic(true);
     expect(
       ok(await setPublic(ALICE, team.id, true)).artifact.public.enabled,
@@ -2483,13 +2762,11 @@ describeOnEveryBackend('General access (CAN-8225)', () => {
     ).toBe(false);
     expect((await content(team.id)).status).toBe(404);
 
-    // A public link survives a move to an owner that allows it.
     ok(await setPublic(ALICE, team.id, true));
     const kept = ok(await move(ALICE, team.id, ORG_AUDIENCE)).artifact;
     expect(kept.public.enabled).toBe(true);
     expect((await content(team.id)).status).toBe(200);
 
-    // A move to an owner that disallows public links clears the flag.
     const personal = await publish(ALICE, PRIVATE);
     ok(await setPublic(ALICE, personal.id, true));
     setOrgPublic(false);
@@ -2504,11 +2781,9 @@ describeOnEveryBackend('General access (CAN-8225)', () => {
         .slice(events)
         .map((e) => `${e.eventType}:${e.audience}`),
     ).toEqual(['REVOKED:PUBLIC', 'PUBLISHED:ORGANIZATION']);
-    // Turning the setting back on does not bring a cleared link back.
     setOrgPublic(true);
     expect((await content(personal.id)).status).toBe(404);
 
-    // Back to private keeps it private, and the creator can turn it on again.
     ok(await move(ALICE, personal.id, PRIVATE));
     expect(
       ok(await setPublic(ALICE, personal.id, true)).artifact.public.enabled,
@@ -2526,7 +2801,6 @@ describeOnEveryBackend('General access (CAN-8225)', () => {
       refusedPublic,
     );
     expect(refusal(await publishPublic(ALICE, PRIVATE))).toEqual(refusedPublic);
-    // A refused create publishes nothing, as setPublic would refuse it.
     expect(fakeStore.t.sharedArtifact).toHaveLength(0);
     expect(fakeStore.t.shareEvent).toHaveLength(0);
     delete process.env.CANOPY_SHARED_ARTIFACT_PUBLIC_LINKS_DISABLED;
@@ -2541,7 +2815,6 @@ describeOnEveryBackend('General access (CAN-8225)', () => {
         audience: ORG_AUDIENCE,
       }),
     ).artifact;
-    // The new owner allows public links, so the switch only pauses this one.
     expect(moved.shareScope).toBe('organization');
     expect(moved.public.enabled).toBe(true);
     expect(moved.public.unpublishedAt).toBeNull();
@@ -2643,7 +2916,6 @@ describeOnEveryBackend('grants and republish', () => {
         grantId: grant.id,
       }),
     );
-    // A revoked grant refuses before the upload is even looked at.
     expect(
       refusal(
         await call(ALICE, 'core.sharedArtifact.republish', {
@@ -2690,7 +2962,6 @@ describeOnEveryBackend('grants and republish', () => {
     expect(ok(await create(DAVE)).grant.id).toBe(daves.id);
     expect(ok(await create(ALICE)).grant.id).toBe(alices.id);
 
-    // Neither manager can stage or republish with the other's grant.
     const bytes = Buffer.from('<p>cross</p>');
     expect(
       refusal(
@@ -2727,7 +2998,6 @@ describeOnEveryBackend('grants and republish', () => {
       ),
     ).toEqual({ kind: 'permission_denied', code: code('grantRequired') });
 
-    // Revoking one leaves the other active.
     ok(
       await call(DAVE, 'core.sharedArtifact.grant.revoke', {
         artifactId: artifact.id,
@@ -2750,9 +3020,6 @@ describeOnEveryBackend('grants and republish', () => {
     ).toEqual({ grantId: alices.id, automationLabel: `Run ${ALICE}` });
   });
 
-  // Concurrent creates serialize on the artifact row lock, which this
-  // in-memory store does not model; shared-artifact-store.spec.mjs proves it
-  // against Postgres.
   it('ends with one active grant when one manager creates twice', async () => {
     const artifact = await publish(ALICE, TEAM_AUDIENCE);
     const create = () =>
@@ -2768,8 +3035,6 @@ describeOnEveryBackend('grants and republish', () => {
     expect(active).toHaveLength(1);
   });
 
-  // docs/shared-artifacts.md "Known gaps": a disable doesn't always revoke
-  // a grant, so an inactive granter's grant must refuse until re-enable.
   it('refuses a grant while its granter is inactive and honors it after re-enable', async () => {
     const artifact = await publish(ALICE, TEAM_AUDIENCE);
     const grant = ok(
@@ -2804,8 +3069,6 @@ describeOnEveryBackend('grants and republish', () => {
     const alice = fakeStore.t.user.find((user) => user.id === ALICE);
     if (alice === undefined) throw new Error('no Alice');
     alice.status = 'INACTIVE';
-    // A new call from an inactive account stops at the account gate; one
-    // already past it re-reads the granter under the locks (grantRequired).
     expect(refusal(await republish())).toEqual({
       kind: 'capability_unavailable',
     });
@@ -2872,8 +3135,6 @@ describeOnEveryBackend('grants and republish', () => {
     );
     const hidden = { grantId: null, automationLabel: 'Weekly' };
 
-    // Signed out, a signed-in non-member, an audience member and a
-    // platform administrator with no membership.
     expect(
       (await readSharedArtifactForPage(null, artifact.id))?.latestRevision
         .republish,
@@ -2908,7 +3169,6 @@ describeOnEveryBackend('grants and republish', () => {
     ).artifacts.find((item: { id: string }) => item.id === artifact.id);
     expect(bobsList.latestRevision.republish).toEqual(hidden);
 
-    // Managers see it: the creator and an organization admin.
     const shown = { grantId: grant.id, automationLabel: 'Weekly' };
     for (const userId of [ALICE, DAVE]) {
       const read = ok(
@@ -3040,6 +3300,209 @@ describeOnEveryBackend('share events (P10)', () => {
   });
 });
 
+describeOnEveryBackend('rename (CAN-11170)', () => {
+  const rename = (
+    userId: number,
+    artifactId: string,
+    title: string,
+    key?: string,
+  ) =>
+    call(
+      userId,
+      'core.sharedArtifact.rename',
+      { artifactId, title },
+      'browser',
+      key,
+    );
+  const titleFor = async (userId: number, artifactId: string) =>
+    ok(await call(userId, 'core.sharedArtifact.get', { artifactId })).artifact
+      .title;
+
+  it('renames for the creator and an organization admin without moving, announcing or emailing the artifact', async () => {
+    const first = await publish(ALICE, TEAM_AUDIENCE);
+    artifactRow(first.id).lastChangedAt = new Date('2026-12-01T00:00:00.000Z');
+    const second = await publish(ALICE, TEAM_AUDIENCE);
+    await Promise.all(mockAfter.splice(0));
+    mockEmails.length = 0;
+    const events = fakeStore.t.shareEvent.length;
+    const listed = async () =>
+      ok(
+        await call(ALICE, 'core.sharedArtifact.list', { view: 'mine' }),
+      ).artifacts.map((a: { id: string }) => a.id);
+    expect(await listed()).toEqual([second.id, first.id]);
+
+    const renamed = ok(
+      await rename(ALICE, first.id, '  Weekly numbers  '),
+    ).artifact;
+    expect(renamed).toEqual({
+      ...first,
+      title: 'Weekly numbers',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    });
+    expect(await titleFor(BOB, first.id)).toBe('Weekly numbers');
+    expect(ok(await rename(DAVE, first.id, 'By an admin')).artifact.title).toBe(
+      'By an admin',
+    );
+    ok(await rename(ALICE, first.id, 'By an admin'));
+
+    expect(await listed()).toEqual([second.id, first.id]);
+    expect(fakeStore.t.shareEvent).toHaveLength(events);
+    await Promise.all(mockAfter.splice(0));
+    expect(mockEmails).toEqual([]);
+  });
+
+  it('leaves an invited admin pending when they rename an artifact they have not opened', async () => {
+    const { id } = await publish(ALICE, TEAM_AUDIENCE);
+    ok(
+      await call(ALICE, 'core.sharedArtifact.viewer.add', {
+        artifactId: id,
+        emails: [`user${DAVE}@example.com`],
+      }),
+    );
+    const accepted = () => fakeStore.t.sharedArtifactGrant[0]?.acceptedAt;
+    expect(accepted()).toBeNull();
+    expect(ok(await rename(DAVE, id, 'By an admin')).artifact.title).toBe(
+      'By an admin',
+    );
+    expect(accepted()).toBeNull();
+    expect(await titleFor(DAVE, id)).toBe('By an admin');
+    expect(accepted()).toBeInstanceOf(Date);
+  });
+
+  it('is off unless its flag is on for the account: the server refuses the rename and no menu offers it', async () => {
+    expect(CLIENT_FEATURE_FLAGS.canopySharedArtifactRename).toMatchObject({
+      key: 'canopy-shared-artifact-rename',
+      launchDarklyDisabledDefaultValue: false,
+      launchDarklyEnabledUnavailableValue: false,
+      localOnlyDefaultValue: false,
+    });
+    const artifact = await publish(ALICE, TEAM_AUDIENCE);
+    const report = artifactRow(artifact.id).title;
+    mockRenameFlag.users.delete(uuidFor('u', ALICE));
+    for (const auth of ['browser', 'desktop-key'] as const)
+      expect(
+        refusal(
+          await call(
+            ALICE,
+            'core.sharedArtifact.rename',
+            { artifactId: artifact.id, title: 'Too early' },
+            auth,
+            'rename-off',
+          ),
+        ),
+      ).toEqual({ kind: 'capability_unavailable' });
+    expect(artifactRow(artifact.id).title).toBe(report);
+    ok(await rename(DAVE, artifact.id, 'By an admin'));
+    mockRenameFlag.users.add(uuidFor('u', ALICE));
+    ok(await rename(ALICE, artifact.id, 'Weekly numbers', 'rename-off'));
+    expect(artifactRow(artifact.id).title).toBe('Weekly numbers');
+
+    const read = async (userId: number) =>
+      ok(
+        await call(userId, 'core.sharedArtifact.get', {
+          artifactId: artifact.id,
+        }),
+      ).artifact;
+    const offered = async (userId: number, rename?: boolean) =>
+      canRenameSharedArtifact(
+        { capabilities: { view: true, create: true, rename } },
+        await read(userId),
+      );
+    expect(await offered(ALICE, true)).toBe(true);
+    expect(await offered(ALICE, false)).toBe(false);
+    expect(await offered(ALICE)).toBe(false);
+    expect(await offered(BOB, true)).toBe(false);
+    ok(
+      await call(DAVE, 'core.sharedArtifact.takedown', {
+        artifactId: artifact.id,
+        action: { type: 'take_down', reason: 'spam' },
+      }),
+    );
+    expect(await offered(ALICE, true)).toBe(false);
+  });
+
+  it('answers not_found to anyone who cannot edit it, and refuses a taken-down artifact and an invalid title', async () => {
+    const artifact = await publish(ALICE, TEAM_AUDIENCE);
+    for (const userId of [BOB, CAROL, EVE, PAT])
+      expect(refusal(await rename(userId, artifact.id, 'Mine now'))).toEqual({
+        kind: 'not_found',
+      });
+    expect(
+      refusal(
+        await rename(ALICE, '90000000-0000-4000-8000-000000000999', 'Nothing'),
+      ),
+    ).toEqual({ kind: 'not_found' });
+    for (const title of ['', '   ', 'x'.repeat(257)])
+      expect(refusal(await rename(ALICE, artifact.id, title))).toEqual({
+        kind: 'invalid_argument',
+      });
+    ok(
+      await call(DAVE, 'core.sharedArtifact.takedown', {
+        artifactId: artifact.id,
+        action: { type: 'take_down', reason: 'spam' },
+      }),
+    );
+    for (const title of ['Back again', 'Report'])
+      expect(refusal(await rename(ALICE, artifact.id, title))).toEqual({
+        kind: 'failed_precondition',
+        code: code('takenDown'),
+      });
+    expect(artifactRow(artifact.id).title).toBe('Report');
+  });
+
+  it('replays a key without undoing a later rename, and refuses the key for another title', async () => {
+    const artifact = await publish(ALICE, TEAM_AUDIENCE);
+    ok(await rename(ALICE, artifact.id, 'First', 'rename-1'));
+    ok(await rename(ALICE, artifact.id, 'Second', 'rename-2'));
+    expect(
+      ok(await rename(ALICE, artifact.id, 'First', 'rename-1')).artifact.title,
+    ).toBe('Second');
+    expect(
+      refusal(await rename(ALICE, artifact.id, 'Third', 'rename-1')),
+    ).toEqual({ kind: 'invalid_argument' });
+    expect(artifactRow(artifact.id).title).toBe('Second');
+  });
+
+  it('keeps the new name through an update from source and a scheduled republish', async () => {
+    const artifact = await publish(ALICE, TEAM_AUDIENCE);
+    ok(await rename(ALICE, artifact.id, 'Weekly numbers'));
+    const revision = await upload(ALICE, Buffer.from('<p>v2</p>'), {
+      type: 'revision',
+      artifactId: artifact.id,
+    });
+    expect(
+      ok(
+        await call(ALICE, 'core.sharedArtifact.commit', {
+          uploadId: revision.id,
+          mode: { type: 'revise' },
+        }),
+      ).artifact,
+    ).toMatchObject({ title: 'Weekly numbers', revisionCount: 2 });
+
+    const grant = ok(
+      await call(ALICE, 'core.sharedArtifact.grant.create', {
+        artifactId: artifact.id,
+        automation: { id: 'a1', label: 'Nightly' },
+      }),
+    ).grant;
+    const staged = await upload(ALICE, Buffer.from('<p>v3</p>'), {
+      type: 'revision',
+      artifactId: artifact.id,
+      grantId: grant.id,
+    });
+    expect(
+      ok(
+        await call(ALICE, 'core.sharedArtifact.republish', {
+          artifactId: artifact.id,
+          grantId: grant.id,
+          uploadId: staged.id,
+          automationId: 'a1',
+        }),
+      ).artifact,
+    ).toMatchObject({ title: 'Weekly numbers', revisionCount: 3 });
+  });
+});
+
 describeOnEveryBackend('no secrets leave the server', () => {
   it('never serializes a storage key, data key, URL or numeric id', async () => {
     const artifact = await publish(ALICE, TEAM_AUDIENCE);
@@ -3113,11 +3576,6 @@ describeOnEveryBackend('organization setting and purge', () => {
     expect((await content(artifact.id)).status).toBe(200);
   });
 
-  // CAN-10152: the organization's Bot modes ride the same config row, route
-  // and Owner/Admin gate. The store runs transactions one after another, so a
-  // "concurrent" second admin is modelled by the state production's
-  // serialization retry leaves: the second write is checked against the
-  // first's committed value.
   it('stores Bot modes for Owners and Admins only, refuses unknown ids and a default above the maximum', async () => {
     const orgId = uuidFor('o', ORG);
     const params = { params: Promise.resolve({ orgId }) };
@@ -3128,6 +3586,32 @@ describeOnEveryBackend('organization setting and purge', () => {
     const { orgBotModePolicyFromConfig } = jest.requireActual<
       typeof import('@canopy/protocol/bots')
     >('@canopy/protocol/bots');
+    const { GET: listOrganizations } = jest.requireActual<
+      typeof import('@/app/api/v1/[brandNamespace]/organizations/route')
+    >('@/app/api/v1/[brandNamespace]/organizations/route');
+    const brandNamespace = getDefaultBrand().web.apiNamespace;
+    const list = async (userId: number): Promise<unknown> => {
+      const response = await listOrganizations(
+        new Request(
+          `https://example.com/api/v1/${brandNamespace}/organizations`,
+          {
+            headers: { authorization: `Bearer csk_key-${userId}` },
+          },
+        ),
+        { params: Promise.resolve({ brandNamespace }) },
+      );
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const item = (id: number, memberCount: number) => ({
+      id: uuidFor('o', id),
+      name: `Org ${id}`,
+      automaticPersonalProjectConversionExcluded: false,
+      role: 'MEMBER',
+      createdAt: new Date(0).toISOString(),
+      updatedAt: new Date(1000).toISOString(),
+      memberCount,
+    });
     const read = async (userId: number) => {
       const response = await configRoute().GET(
         new Request('https://example.com/x', {
@@ -3136,7 +3620,17 @@ describeOnEveryBackend('organization setting and purge', () => {
         params,
       );
       expect(response.status).toBe(200);
-      return orgBotModePolicyFromConfig(await response.json());
+      const config = await response.json();
+      const modes = orgBotModePolicyFromConfig(config);
+      const expected = {
+        botDefaultMode: modes.defaultMode,
+        botMaxMode: modes.maxMode,
+      };
+      expect(config).toMatchObject(expected);
+      expect(await list(userId)).toEqual({
+        data: [{ ...item(ORG, 4), ...expected }],
+      });
+      return modes;
     };
     const save = async (userId: number, body: unknown) => {
       const response = await configRoute().PATCH(
@@ -3155,16 +3649,12 @@ describeOnEveryBackend('organization setting and purge', () => {
     const stored = () =>
       fakeStore.t.organizationConfig.find((c) => c.organizationId === ORG);
 
-    // Nothing set: a member reads both as not set.
     expect(await read(CAROL)).toEqual({ defaultMode: null, maxMode: null });
 
-    // A member can't write either value, known or not; nothing is stored.
     expect((await save(CAROL, { botMaxMode: 'asks-first' })).status).toBe(403);
     expect((await save(CAROL, { botDefaultMode: 'nope' })).status).toBe(403);
     expect(stored()?.botMaxMode ?? null).toBeNull();
 
-    // An unknown id or a non-string is refused with a fixed message that
-    // never echoes the input.
     for (const botDefaultMode of ['autopilot-plus<b>', 7]) {
       const refused = await save(DAVE, { botDefaultMode });
       expect(refused.status).toBe(400);
@@ -3174,8 +3664,6 @@ describeOnEveryBackend('organization setting and purge', () => {
     }
     expect(stored()?.botDefaultMode ?? null).toBeNull();
 
-    // An Admin sets the default; a second save that lowers the maximum below
-    // that stored default is refused and changes nothing.
     expect((await save(DAVE, { botDefaultMode: 'autopilot' })).status).toBe(
       200,
     );
@@ -3189,7 +3677,6 @@ describeOnEveryBackend('organization setting and purge', () => {
       maxMode: null,
     });
 
-    // Both in one save, default above maximum: refused.
     expect(
       (
         await save(DAVE, {
@@ -3199,13 +3686,14 @@ describeOnEveryBackend('organization setting and purge', () => {
       ).status,
     ).toBe(400);
 
-    // Both in one save, valid together; the response carries them and a
-    // member reads them back.
     const both = await save(DAVE, {
       botDefaultMode: 'asks-first',
       botMaxMode: 'decides-small-things',
     });
     expect(both.status).toBe(200);
+    expect(await list(EVE)).toEqual({
+      data: [{ ...item(OTHER_ORG, 1), botDefaultMode: null, botMaxMode: null }],
+    });
     expect(orgBotModePolicyFromConfig(JSON.parse(both.text))).toEqual({
       defaultMode: 'asks-first',
       maxMode: 'decides-small-things',
@@ -3215,7 +3703,6 @@ describeOnEveryBackend('organization setting and purge', () => {
       maxMode: 'decides-small-things',
     });
 
-    // An older client's save that doesn't send the fields leaves them alone.
     expect(
       (await save(DAVE, { allowPublicArtifactSharing: true })).status,
     ).toBe(200);
@@ -3224,25 +3711,20 @@ describeOnEveryBackend('organization setting and purge', () => {
       maxMode: 'decides-small-things',
     });
 
-    // Validated at read time: a garbled default reads as not set and a
-    // garbled maximum as the lowest mode, never as autopilot. An unrelated
-    // save still succeeds, and `null` clears a value.
     Object.assign(stored() ?? {}, {
       botDefaultMode: 'garbled',
       botMaxMode: 'garbled',
     });
     expect(await read(CAROL)).toEqual({
-      defaultMode: null,
+      defaultMode: 'read-only',
       maxMode: 'read-only',
     });
-    // The garbled maximum caps like the lowest mode.
     expect((await save(DAVE, { botDefaultMode: 'asks-first' })).status).toBe(
       400,
     );
     expect(
       (await save(DAVE, { allowPublicArtifactSharing: false })).status,
     ).toBe(200);
-    // Nothing read through validation is written back unasked.
     expect([stored()?.botDefaultMode, stored()?.botMaxMode]).toEqual([
       'garbled',
       'garbled',
@@ -3253,6 +3735,11 @@ describeOnEveryBackend('organization setting and purge', () => {
       null,
       null,
     ]);
+    expect(await read(CAROL)).toEqual({ defaultMode: null, maxMode: null });
+
+    fakeStore.t.organizationConfig = fakeStore.t.organizationConfig.filter(
+      (row) => row.organizationId !== ORG,
+    );
     expect(await read(CAROL)).toEqual({ defaultMode: null, maxMode: null });
   });
 
@@ -3270,8 +3757,6 @@ describeOnEveryBackend('organization setting and purge', () => {
       .map((r) => r.objectKey);
     fakeStore.addMember(ORG, 7, 'OWNER');
     fakeStore.addUser({ id: 7 });
-    // The purge steps outside shared artifacts touch models this store does
-    // not model; they answer as empty tables.
     const empty = {
       findUnique: async () => null,
       deleteMany: async () => ({ count: 0 }),
@@ -3333,7 +3818,6 @@ describeOnEveryBackend('departure and collection', () => {
       fakeStore.t.sharedArtifactRepublishGrant.find((g) => g.externalId === id)
         ?.revokedAt !== null;
 
-    // setSubTeamMembership to [ALICE]: Bob leaves the team; Dave is an admin.
     await revokeSharedArtifactGrantsOnTeamDeparture(fakePrisma, {
       organizationId: ORG,
       organizationTeamId: TEAM,
@@ -3345,7 +3829,6 @@ describeOnEveryBackend('departure and collection', () => {
       false,
     ]);
 
-    // Alice leaves the organization: her grants on what it governs go; her personal grant stays.
     await revokeSharedArtifactGrantsOnOrganizationDeparture(fakePrisma, {
       organizationId: ORG,
       userId: ALICE,
@@ -3376,10 +3859,6 @@ describeOnEveryBackend('departure and collection', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Operations route (CAN-8018)
-// ---------------------------------------------------------------------------
-
 describeOnEveryBackend('operations route', () => {
   type Caller =
     | { readonly browser: number }
@@ -3405,7 +3884,6 @@ describeOnEveryBackend('operations route', () => {
     const response = await handleSharedArtifactOperation(
       new Request('https://example.com/api/v1/shared-artifacts/operations', {
         method: 'POST',
-        // An empty override drops the header.
         headers: Object.fromEntries(
           Object.entries({
             'content-type': 'application/json',
@@ -3514,7 +3992,6 @@ describeOnEveryBackend('operations route', () => {
     });
     expect(hidden.status).toBe(404);
     expect(hidden.body.error.kind).toBe('not_found');
-    // Indistinguishable from an artifact that does not exist.
     const missing = await route(null, 'core.sharedArtifact.get', {
       artifactId: '90000000-0000-4000-8000-000000000999',
     });
@@ -3536,6 +4013,35 @@ describeOnEveryBackend('operations route', () => {
       expect(dead.status).toBe(401);
       expect(dead.body.error.kind).toBe('unauthenticated');
     }
+  });
+
+  it('serves a rename to the browser and the desktop, never signed out or from another origin (CAN-11170)', async () => {
+    const artifact = await publish(ALICE, TEAM_AUDIENCE);
+    const rename = (title: string) => keyed({ artifactId: artifact.id, title });
+    for (const caller of [{ browser: ALICE }, { desktop: ALICE }]) {
+      const title = `From ${Object.keys(caller)[0]}`;
+      const renamed = await route(
+        caller,
+        'core.sharedArtifact.rename',
+        rename(title),
+      );
+      expect(renamed.status).toBe(200);
+      expect(renamed.body.result.artifact.title).toBe(title);
+    }
+    const signedOut = await route(
+      null,
+      'core.sharedArtifact.rename',
+      rename('Signed out'),
+    );
+    expect(signedOut.status).toBe(401);
+    const foreign = await route(
+      { browser: ALICE },
+      'core.sharedArtifact.rename',
+      rename('Foreign'),
+      { 'sec-fetch-site': '', origin: 'https://attacker.example' },
+    );
+    expect(foreign.status).toBe(403);
+    expect(artifactRow(artifact.id).title).toBe('From desktop');
   });
 
   it('refuses a cross-site request, a foreign-origin cookie write and an unlisted method', async () => {
@@ -3566,7 +4072,6 @@ describeOnEveryBackend('operations route', () => {
 
   it('admits republish and grants for a desktop key only (CAN-8019, D4)', async () => {
     const artifact = await publish(ALICE, TEAM_AUDIENCE);
-    // A cookie session still answers capability_unavailable for all three.
     for (const [method, params] of [
       [
         'core.sharedArtifact.grant.create',
@@ -3647,7 +4152,6 @@ describeOnEveryBackend('operations route', () => {
     );
     expect(revoked.status).toBe(200);
     expect(revoked.body.result.grant.revokedAt).not.toBeNull();
-    // Refused at stage, so nothing is uploaded.
     const saves = storage.saves;
     const refusedStage = await route(
       { desktop: ALICE },
@@ -3681,10 +4185,6 @@ describeOnEveryBackend('operations route', () => {
     expect(taken.body.result.artifact.takedown.reason).toBe('spam');
   });
 });
-
-// ---------------------------------------------------------------------------
-// Site artifacts (CAN-8079)
-// ---------------------------------------------------------------------------
 
 describeOnEveryBackend('site artifacts (CAN-8079)', () => {
   const SITE_TYPE = SHARED_ARTIFACT_SITE_MEDIA_TYPE;
@@ -3739,7 +4239,6 @@ describeOnEveryBackend('site artifacts (CAN-8079)', () => {
       'x-test-session': String(ALICE),
     });
     expect(response.status).toBe(200);
-    // Never text/html: the bundle is served as inert bytes like every kind.
     expect(response.headers.get('content-type')).toBe(
       'application/octet-stream',
     );
@@ -3845,12 +4344,7 @@ describeOnEveryBackend('site artifacts (CAN-8079)', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Posters and page counts (CAN-8231)
-// ---------------------------------------------------------------------------
-
 describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
-  /** A PNG whose IHDR declares `width` by `height`; the route reads only the header. */
   const png = (width = 640, height = 400, fill = 0) => {
     const header = Buffer.alloc(33);
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(header);
@@ -3862,7 +4356,6 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
     header.writeUInt8(6, 25);
     return Buffer.concat([header, Buffer.alloc(64, fill)]);
   };
-  /** A lossless WebP (VP8L) declaring `width` by `height`. */
   const webp = (width = 640, height = 400) => {
     const bytes = Buffer.alloc(40);
     bytes.write('RIFF', 0, 'latin1');
@@ -3890,10 +4383,6 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
       )
     ).status;
 
-  /**
-   * Stages `bytes`, then `poster` against that upload: `stage` never takes
-   * a poster (CAN-8247). Answers the first refusal, or both uploads.
-   */
   const stageAndPoster = async (
     userId: number,
     bytes: Buffer,
@@ -3910,7 +4399,6 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
     return { ok: true, result: { ...staged.result, ...posted.result } };
   };
 
-  /** Stages `bytes` and `poster`, uploads both (the poster unless `skipPoster`). */
   const stageWithPoster = async (
     bytes: Buffer,
     poster: Buffer,
@@ -4000,8 +4488,6 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
     );
     expect(staged.posterUpload.maxBytes).toBe(POSTER.byteLength);
     expect(staged.posterUpload.id).not.toBe(staged.upload.id);
-    // `stage` answers no poster upload and refuses a declared poster
-    // (CAN-8247): posters are staged only with `stagePoster`.
     expect(ok(await stage(ALICE, HTML)).posterUpload).toBeUndefined();
     expect(
       refusal(
@@ -4028,18 +4514,29 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
     expect(Buffer.from(await served.arrayBuffer())).toEqual(POSTER);
   });
 
+  it('serves a phone the poster under the same access, bytes and headers (CAN-11169)', async () => {
+    allowOnPhones(BOB, CAROL);
+    const artifact = await publishWithPoster(TEAM_AUDIENCE);
+    const served = await phone(BOB, 'poster', artifact.id);
+    expect(served.status).toBe(200);
+    expect(served.bytes).toEqual(POSTER);
+    const onWeb = await poster(artifact.id, { 'x-test-session': String(BOB) });
+    expect([...served.headers]).toEqual([...onWeb.headers]);
+    expect((await phone(CAROL, 'poster', artifact.id)).status).toBe(404);
+    const plain = await publish(ALICE, TEAM_AUDIENCE);
+    expect((await phone(BOB, 'poster', plain.id)).status).toBe(404);
+  });
+
   it('authorizes a poster exactly as the content, and never counts a view', async () => {
     const team = await publishWithPoster(TEAM_AUDIENCE);
     const both = async (id: string, headers: Record<string, string>) => [
       (await content(id, headers)).status,
       (await poster(id, headers)).status,
     ];
-    // The creator, a teammate, a platform administrator (P3): both readable.
     for (const viewer of [ALICE, BOB, PAT])
       expect(await both(team.id, { 'x-test-session': String(viewer) })).toEqual(
         [200, 200],
       );
-    // Org member off the team, another org, signed out, a bad desktop key.
     const denied: Record<string, string>[] = [
       { 'x-test-session': String(CAROL) },
       { 'x-test-session': String(EVE) },
@@ -4048,20 +4545,15 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
     ];
     for (const headers of denied)
       expect(await both(team.id, headers)).toEqual([404, 404]);
-    // A desktop key reads as its account, as on the content route.
     expect(
       await both(team.id, { authorization: `Bearer csk_key-${BOB}` }),
     ).toEqual([200, 200]);
-    // A signed-in viewer whose account is inactive is treated as signed out
-    // (P13).
     setStatus(BOB, 'INACTIVE');
     expect(await both(team.id, { 'x-test-session': String(BOB) })).toEqual([
       404, 404,
     ]);
     setStatus(BOB, 'ACTIVE');
 
-    // A public link: signed-out readers get both; a publisher whose account
-    // is no longer active, or a paused link, takes both away.
     const open = await publishWithPoster(PRIVATE);
     ok(
       await call(ALICE, 'core.sharedArtifact.setPublic', {
@@ -4078,7 +4570,6 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
     ]);
     setStatus(ALICE, 'ACTIVE');
 
-    // Taken down: only managers (and the platform) still read either.
     ok(
       await call(DAVE, 'core.sharedArtifact.takedown', {
         artifactId: team.id,
@@ -4092,13 +4583,11 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
       200, 200,
     ]);
 
-    // Poster reads above were never views; only the content reads count.
     const views = artifactRow(open.id).viewCount;
     await poster(open.id, { 'x-test-ip': '203.0.113.9' });
     await poster(open.id, { 'x-test-session': String(BOB) });
     expect(artifactRow(open.id).viewCount).toBe(views);
 
-    // A document or image navigation is refused before any lookup.
     for (const destination of ['document', 'image', 'iframe'])
       expect(
         (await poster(open.id, { 'sec-fetch-dest': destination })).status,
@@ -4142,8 +4631,6 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
     });
     expect(Buffer.from(await served.arrayBuffer())).toEqual(second);
 
-    // A failed capture: a revision with no poster shows none, and doesn't
-    // inherit the previous one.
     const third = Buffer.from('<!doctype html><p>Third</p>');
     const plain = await upload(ALICE, third, {
       type: 'revision',
@@ -4188,9 +4675,6 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
         ),
       });
 
-    // A team artifact: its teammate's tab names it, but no unfurl tag does,
-    // and they match a missing artifact's; its card is 404 even with the
-    // teammate's cookies, so the card never shows more than a public link.
     const team = await publishWithPoster(TEAM_AUDIENCE);
     const teammate = await metadataFor(team.id, BOB);
     const missing = await metadataFor(uuidFor('u', 998), null);
@@ -4203,8 +4687,6 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
       (await card(team.id, { 'x-test-session': String(BOB) })).response.status,
     ).toBe(404);
 
-    // Public: the unfurl names it, links its own card, and the card draws
-    // the decrypted poster. Reading it is never a view.
     const mine = await publishWithPoster(PRIVATE);
     ok(
       await call(ALICE, 'core.sharedArtifact.setPublic', {
@@ -4229,8 +4711,6 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
     );
     expect(artifactRow(mine.id).viewCount).toBe(views);
 
-    // At the pod's read cap the poster isn't read: the text card, uncached,
-    // so the next fetch can draw it whole.
     const held = Array.from({ length: 32 }, () =>
       sharedArtifactContentReadPodLimiter.acquire('pod'),
     );
@@ -4241,7 +4721,6 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
     expect(busy.drawn).toContain('Report');
     expect(busy.drawn).not.toContain('data:image/png');
 
-    // A WebP poster isn't decoded: the card is the text card, not an error.
     const second = await stageWithPoster(
       Buffer.from('<!doctype html><p>Second</p>'),
       webp(),
@@ -4261,8 +4740,6 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
     expect(text.drawn).toContain('Report');
     expect(text.drawn).not.toContain('data:image/webp');
 
-    // The link turned off: back to generic tags and a 404 card, even for
-    // the owner's own cookies.
     ok(
       await call(ALICE, 'core.sharedArtifact.setPublic', {
         artifactId: mine.id,
@@ -4278,8 +4755,6 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
     ).toBe(404);
     expect((await card('not-a-uuid')).response.status).toBe(404);
 
-    // The generic card names no artifact and is drawn at most once per
-    // brand, then served from memory.
     mockCards.length = 0;
     for (let i = 0; i < 2; i += 1) {
       const generic = await handleSharedArtifactGenericCard(
@@ -4304,7 +4779,6 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
     );
     expect(artifact.latestRevision.poster).toBeUndefined();
     expect(artifactRow(artifact.id).bytesUsed).toBe(BigInt(HTML.byteLength));
-    // The poster's upload is gone, so a late PUT finds nothing open.
     expect(await put(staged.posterUpload.uploadPath, POSTER)).not.toBe(204);
     expect(
       fakeStore.t.sharedArtifactUpload.some(
@@ -4345,9 +4819,6 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
     expect(artifactRow(artifact.id).bytesUsed).toBe(
       BigInt(HTML.byteLength + POSTER.byteLength),
     );
-    // The early refusal at stage counts the content alone (CAN-8238): with
-    // room for a revision but not its poster, both stages go ahead, and one
-    // without room for the content is refused.
     const padding = await publish(ALICE, PRIVATE);
     const quota = 100 * 1024 * 1024;
     artifactRow(padding.id).bytesUsed = BigInt(
@@ -4381,7 +4852,6 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
   it('publishes without a poster that would only put it over quota, on create, revise and republish (CAN-8238)', async () => {
     const quota = 100 * 1024 * 1024;
     const padding = await publish(ALICE, PRIVATE);
-    /** Leaves `headroom` bytes of Alice's personal quota free. */
     const leave = (headroom: number) => {
       const others = fakeStore.t.sharedArtifact
         .filter((row) => row.ownerUserId === ALICE && row.ownerType === 'USER')
@@ -4397,9 +4867,6 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
         (u) => u.externalId === posterUploadId,
       )?.objectKey;
 
-    // Create: room for the content and not its poster publishes the content
-    // alone, charges only the content, and discards the poster's upload and
-    // queues its stored object.
     leave(HTML.byteLength);
     const staged = await stageWithPoster(HTML, POSTER);
     const posterKey = posterKeyOf(staged.posterUpload.id);
@@ -4424,12 +4891,10 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
       (await poster(created.id, { 'x-test-session': String(ALICE) })).status,
     ).toBe(404);
 
-    // Exactly enough room keeps the poster.
     leave(HTML.byteLength + POSTER.byteLength);
     const fits = await publishWithPoster(PRIVATE);
     expect(fits.latestRevision.poster).toEqual(posterOf(POSTER));
 
-    // Revise: the same, with the artifact's existing usage counted.
     const next = Buffer.from('<!doctype html><p>Next</p>');
     leave(next.byteLength);
     const revising = await stageWithPoster(next, POSTER, {
@@ -4447,7 +4912,6 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
       BigInt(HTML.byteLength + POSTER.byteLength + next.byteLength),
     );
 
-    // Republish through a grant: the same.
     const { grant } = ok(
       await call(ALICE, 'core.sharedArtifact.grant.create', {
         artifactId: fits.id,
@@ -4470,7 +4934,6 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
     expect(republished.latestRevision.revisionNumber).toBe(3);
     expect(republished.latestRevision.poster).toBeUndefined();
 
-    // Content that doesn't fit on its own is still refused, nothing stored.
     leave(HTML.byteLength - 1);
     const over = await stageWithPoster(HTML, POSTER);
     expect(
@@ -4501,8 +4964,6 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
         key,
       );
 
-    // Staged while the content is still open, then both uploaded: the
-    // commit binds it as one staged with the content.
     const content = ok(await stage(ALICE, HTML)).upload;
     const { posterUpload } = ok(
       await stagePoster(ALICE, content.id, POSTER, 'poster-1'),
@@ -4512,7 +4973,6 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
     );
     expect(posterUpload.maxBytes).toBe(POSTER.byteLength);
     expect(posterUpload.expiresAt).toBe(content.expiresAt);
-    // The same key replays it; another key finds the upload's poster taken.
     expect(
       ok(await stagePoster(ALICE, content.id, POSTER, 'poster-1')).posterUpload,
     ).toEqual(posterUpload);
@@ -4535,14 +4995,11 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
     expect(served.status).toBe(200);
     expectInert(served);
     expect(Buffer.from(await served.arrayBuffer())).toEqual(POSTER);
-    // Once the content is published, no poster can be added.
     expect(refusal(await stagePoster(ALICE, content.id))).toEqual({
       kind: 'failed_precondition',
       code: code('uploadNotReady'),
     });
 
-    // Another account's upload, a poster's upload and an unknown id all
-    // read as missing.
     const other = ok(await stage(ALICE, HTML)).upload;
     expect(refusal(await stagePoster(BOB, other.id)).kind).toBe('not_found');
     expect(refusal(await stagePoster(ALICE, posterUpload.id)).kind).toBe(
@@ -4551,12 +5008,10 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
     expect(refusal(await stagePoster(ALICE, uuidFor('u', 777))).kind).toBe(
       'not_found',
     );
-    // The poster upload route still refuses bytes that aren't the format.
     const fake = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>');
     const bad = ok(await stagePoster(ALICE, other.id, fake)).posterUpload;
     expect(await put(bad.uploadPath, fake)).toBe(422);
 
-    // Republish binds a poster staged against a grant's upload.
     const { grant } = ok(
       await call(ALICE, 'core.sharedArtifact.grant.create', {
         artifactId: artifact.id,
@@ -4584,7 +5039,6 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
     ).artifact;
     expect(republished.latestRevision.poster).toEqual(posterOf(second));
 
-    // The publication kill switch refuses it like stage.
     const late = ok(await stage(ALICE, HTML)).upload;
     process.env.CANOPY_SHARED_ARTIFACT_PUBLICATION_DISABLED = 'true';
     expect(refusal(await stagePoster(ALICE, late.id))).toEqual({
@@ -4594,7 +5048,6 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
   });
 
   it('refuses a poster that is not a small PNG or WebP, and holds no staged slot', async () => {
-    // At stagePoster: another type, or past the byte cap, is invalid.
     const content = ok(await stage(ALICE, HTML)).upload;
     for (const declared of [
       { ...posterOf(POSTER), mediaType: 'image/jpeg' },
@@ -4609,7 +5062,6 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
           }),
         ).kind,
       ).toBe('invalid_argument');
-    // At upload: bytes that aren't the declared format, or too many pixels.
     const saves = storage.saves;
     for (const [bytes, mediaType] of [
       [Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>'), 'image/png'],
@@ -4630,8 +5082,6 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
       expect(await put(staged.posterUpload.uploadPath, bytes)).toBe(422);
     }
     expect(storage.saves).toBe(saves);
-    // A poster never takes one of the account's staged-upload slots (P15):
-    // the seven content uploads above and 13 more fill the 20, posters aside.
     for (let i = 0; i < 13; i += 1)
       ok(await stageAndPoster(ALICE, HTML, { type: 'new' }, posterOf(POSTER)));
     expect(refusal(await stage(ALICE, HTML)).kind).toBe('resource_exhausted');
@@ -4685,11 +5135,6 @@ describeOnEveryBackend('posters and page counts (CAN-8231)', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Share emails: a create for, or a move to, a team or organization emails
-// the people who did not reach the previous owner. Nothing else does.
-// ---------------------------------------------------------------------------
-
 describeOnEveryBackend('share emails', () => {
   const TEAM_B = 21;
   const address = (id: number) => `user${id}@example.com`;
@@ -4698,7 +5143,6 @@ describeOnEveryBackend('share emails', () => {
     while (mockAfter.length > 0) await Promise.all(mockAfter.splice(0));
   }
 
-  /** Every recipient emailed since the last call, sorted, then forgotten. */
   async function emailed(): Promise<string[]> {
     await drain();
     for (const event of mockEmails) expect(event.recipients).toHaveLength(1);
@@ -4753,7 +5197,6 @@ describeOnEveryBackend('share emails', () => {
       throw new Error('expected a generic email');
     expect(event.payload.templateKey).toBe('shared-artifact-shared');
     const data = JSON.parse(event.payload.templateDataJson);
-    // Contract pin: exactly the worker's four fields, a path its schema takes.
     expect(Object.keys(data)).toEqual([...SHARED_ARTIFACT_SHARED_EMAIL_FIELDS]);
     expect(data).toEqual({
       sharerName: `User ${ALICE}`,
@@ -4766,7 +5209,6 @@ describeOnEveryBackend('share emails', () => {
       `shared-artifact-shared:${teamArtifact.id}:team:${uuidFor('t', TEAM)}:${uuidFor('u', BOB)}`,
     );
     expect(event.payload.businessKey.length).toBeLessThan(200);
-    // The worker's own generic template resolver renders the payload.
     const rendered = await createEmailRenderer({
       brandDisplayName: 'Canopy',
       publicBaseUrl: 'https://example.com',
@@ -4810,13 +5252,10 @@ describeOnEveryBackend('share emails', () => {
     expect(await emailed()).toEqual(to(BOB));
     ok(await move(ALICE, artifact.id, TEAM_AUDIENCE));
     expect(await emailed()).toEqual([]);
-    // Team → organization: outside the team, the org Admin included.
     ok(await move(ALICE, artifact.id, ORG_AUDIENCE));
     expect(await emailed()).toEqual(to(CAROL, DAVE));
-    // Organization → team: everyone in the team reached the organization.
     ok(await move(ALICE, artifact.id, TEAM_AUDIENCE));
     expect(await emailed()).toEqual([]);
-    // Team A → team B: members of B who were not in A.
     fakeStore.addTeam({
       id: TEAM_B,
       organizationId: ORG,
@@ -4981,12 +5420,10 @@ describeOnEveryBackend('share emails', () => {
         userId: id,
       });
     }
-    // A refunded seat: still on the team, no longer in the organization.
     fakeStore.t.organizationTeamUser.push({
       organizationTeamId: TEAM,
       userId: ORPHAN,
     });
-    // A second membership row for the same person.
     fakeStore.addMember(ORG, BOB);
 
     await publish(ALICE, TEAM_AUDIENCE);
@@ -5021,7 +5458,6 @@ describeOnEveryBackend('share emails', () => {
     expect(counts).toMatchObject({ sent: 6, failed: 1 });
     expect(await emailed()).toEqual(to(BOB, DAVE, 50, 51, 52, 53));
 
-    // The commit still answers normally when a send fails.
     expect((await publish(ALICE, ORG_AUDIENCE)).shareScope).toBe(
       'organization',
     );
@@ -5089,5 +5525,1990 @@ describeOnEveryBackend('share emails', () => {
     expect(
       JSON.parse(event.payload.templateDataJson).artifactTitle,
     ).toHaveLength(256);
+  });
+});
+
+describeOnEveryBackend('people (CAN-10986)', () => {
+  const address = (id: number) => `user${id}@example.com`;
+  const people = (userId: number, artifactId: string) =>
+    call(userId, 'core.sharedArtifact.viewer.list', { artifactId });
+  const add = (userId: number, artifactId: string, emails: string[]) =>
+    call(userId, 'core.sharedArtifact.viewer.add', { artifactId, emails });
+  const remove = (userId: number, artifactId: string, personId: string) =>
+    call(userId, 'core.sharedArtifact.viewer.remove', {
+      artifactId,
+      personId,
+    });
+  const get = (userId: number, artifactId: string) =>
+    call(userId, 'core.sharedArtifact.get', { artifactId });
+  const sharedWithMe = async (userId: number): Promise<string[]> =>
+    ok(
+      await call(userId, 'core.sharedArtifact.list', { view: 'sharedWithMe' }),
+    ).artifacts.map((artifact: { id: string }) => artifact.id);
+
+  function invites(): EmailSendRequested[] {
+    const sent = mockEmails.filter(
+      (event) =>
+        event.payload.template === 'generic-template' &&
+        event.payload.templateKey === 'shared-artifact-invite',
+    );
+    mockEmails.length = 0;
+    return sent;
+  }
+  const inviteData = (event: EmailSendRequested) => {
+    if (event.payload.template !== 'generic-template')
+      throw new Error('expected a generic email');
+    return JSON.parse(event.payload.templateDataJson);
+  };
+  const recipients = (events: EmailSendRequested[]) =>
+    events.flatMap((event) => event.recipients.map((r) => r.email)).sort();
+
+  it('lets only managers list, add and remove, refuses each email on its own, and adds a retry once', async () => {
+    const { id } = await publish(ALICE, TEAM_AUDIENCE);
+    const missing = '9e000000-0000-4000-8000-000000000001';
+    for (const user of [BOB, CAROL, EVE, PAT]) {
+      expect(refusal(await people(user, id))).toEqual({ kind: 'not_found' });
+      expect(refusal(await add(user, id, [address(CAROL)]))).toEqual({
+        kind: 'not_found',
+      });
+      expect(refusal(await remove(user, id, missing))).toEqual({
+        kind: 'not_found',
+      });
+    }
+    expect(refusal(await people(ALICE, missing))).toEqual({
+      kind: 'not_found',
+    });
+    expect(fakeStore.t.sharedArtifactGrant).toEqual([]);
+    invites();
+
+    const added = ok(
+      await add(ALICE, id, [
+        address(CAROL),
+        ' User1@Example.com ',
+        'not-an-email',
+        'USER3@example.com',
+        address(EVE),
+        'nobody@example.com',
+      ]),
+    );
+    expect(added.refused).toEqual([
+      { email: 'User1@Example.com', reason: 'self' },
+      { email: 'not-an-email', reason: 'invalid' },
+      { email: address(EVE), reason: 'outsideOrganization' },
+      { email: 'nobody@example.com', reason: 'outsideOrganization' },
+    ]);
+    expect(added.people).toEqual([
+      {
+        id: expect.any(String),
+        email: address(CAROL),
+        addedAt: expect.any(String),
+        invitedBy: { userId: uuidFor('u', ALICE), name: `User ${ALICE}` },
+      },
+    ]);
+    expect(added.maxPeople).toBe(50);
+    expect(recipients(invites())).toEqual([address(CAROL)]);
+
+    const again = ok(await add(ALICE, id, [address(CAROL)]));
+    expect([again.people, again.refused]).toEqual([added.people, []]);
+    expect(invites()).toEqual([]);
+    expect(ok(await people(DAVE, id))).toEqual({
+      people: added.people,
+      maxPeople: 50,
+    });
+
+    ok(
+      await call(
+        DAVE,
+        'core.sharedArtifact.takedown',
+        { artifactId: id, action: { type: 'take_down', reason: 'spam' } },
+        'browser',
+      ),
+    );
+    expect(refusal(await add(ALICE, id, [address(BOB)]))).toEqual({
+      kind: 'failed_precondition',
+      code: code('takenDown'),
+    });
+    expect(refusal(await get(CAROL, id))).toEqual({ kind: 'not_found' });
+  });
+
+  it('answers the same whatever an email resolves to, emails each its invitation, and shows a profile only once opened', async () => {
+    const { id } = await publish(ALICE, PRIVATE);
+    const added = ok(
+      await add(ALICE, id, [address(EVE), 'nobody@example.com']),
+    );
+    expect(added.refused).toEqual([]);
+    for (const person of added.people)
+      expect(Object.keys(person).sort()).toEqual([
+        'addedAt',
+        'email',
+        'id',
+        'invitedBy',
+      ]);
+    const personFor = (email: string) => {
+      const person = added.people.find(
+        (p: { email: string }) => p.email === email,
+      );
+      if (!person) throw new Error(`no person ${email}`);
+      return person;
+    };
+
+    const sent = invites();
+    expect(recipients(sent)).toEqual(['nobody@example.com', address(EVE)]);
+    const renderer = createEmailRenderer({
+      brandDisplayName: 'Canopy',
+      publicBaseUrl: 'https://example.com',
+      subjectPrefix: null,
+    });
+    for (const event of sent) {
+      const email = event.recipients[0]?.email ?? '';
+      const data = inviteData(event);
+      expect(Object.keys(data)).toEqual([
+        ...SHARED_ARTIFACT_INVITE_EMAIL_FIELDS,
+      ]);
+      expect(data).toEqual({
+        inviterName: `User ${ALICE}`,
+        inviterEmail: address(ALICE),
+        artifactTitle: 'Report',
+        organizationName: null,
+        sharePath: sharedArtifactSharePath(id),
+        existingAccount: email === address(EVE),
+      });
+      if (event.payload.template !== 'generic-template')
+        throw new Error('expected a generic email');
+      expect(event.payload.businessKey).toBe(
+        `shared-artifact-invite:${personFor(email).id}`,
+      );
+      const rendered = await renderer.render(event);
+      expect(rendered.subject).toBe(
+        `User ${ALICE} (${address(ALICE)}) shared Report with you`,
+      );
+      expect(rendered.html).toContain(
+        `https://example.com${sharedArtifactSharePath(id)}`,
+      );
+      expect(rendered.html).toContain(
+        email === address(EVE) ? 'Open artifact' : 'Sign up and open',
+      );
+    }
+
+    expect(fakeStore.t.sharedArtifactGrant[0]?.acceptedAt).toBeNull();
+    const viewed = ok(await get(EVE, id));
+    expect(
+      Object.values(viewed.artifact.permissions).every((v) => v === false),
+    ).toBe(true);
+    const accepted = fakeStore.t.sharedArtifactGrant[0]?.acceptedAt;
+    expect(accepted).toBeInstanceOf(Date);
+    ok(await get(EVE, id));
+    expect(fakeStore.t.sharedArtifactGrant[0]?.acceptedAt).toBe(accepted);
+    const listed = ok(await people(ALICE, id)).people;
+    expect(
+      Object.fromEntries(
+        listed.map((p: { email: string; profile?: unknown }) => [
+          p.email,
+          p.profile,
+        ]),
+      ),
+    ).toEqual({
+      [address(EVE)]: { name: `User ${EVE}`, external: false },
+      'nobody@example.com': undefined,
+    });
+  });
+
+  it('opens only for the people it is shared with, lists it as shared with them, and ends at once on removal', async () => {
+    const { id } = await publish(ALICE, TEAM_AUDIENCE);
+    const carol = { 'x-test-session': String(CAROL) };
+    expect(refusal(await get(CAROL, id))).toEqual({ kind: 'not_found' });
+    expect((await content(id, carol)).status).toBe(404);
+    expect(await sharedWithMe(CAROL)).toEqual([]);
+
+    const [person] = ok(await add(ALICE, id, [address(CAROL)])).people;
+    const viewed = ok(await get(CAROL, id));
+    expect(viewed.artifact.permissions.canEdit).toBe(false);
+    expect('viewCounts' in viewed.artifact).toBe(false);
+    expect((await content(id, carol)).status).toBe(200);
+    expect(await sharedWithMe(CAROL)).toEqual([id]);
+    expect((await content(id)).status).toBe(404);
+
+    const removed = ok(await remove(ALICE, id, person.id));
+    expect([removed.removed, removed.people]).toEqual([true, []]);
+    expect(refusal(await get(CAROL, id))).toEqual({ kind: 'not_found' });
+    expect((await content(id, carol)).status).toBe(404);
+    expect(await sharedWithMe(CAROL)).toEqual([]);
+    expect(ok(await remove(ALICE, id, person.id)).removed).toBe(false);
+  });
+
+  it('claims a pending invite only with a verified address that resolves to the one claiming account', async () => {
+    const { id } = await publish(ALICE, PRIVATE);
+    const NEW = 'new@example.com';
+    const [invite] = ok(await add(ALICE, id, [NEW])).people;
+    expect(fakeStore.t.sharedArtifactPendingInvite).toHaveLength(1);
+
+    fakeStore.addUser({ id: 7, email: NEW, emailVerified: false });
+    expect(await sharedWithMe(7)).toEqual([]);
+    expect(refusal(await get(7, id))).toEqual({ kind: 'not_found' });
+    fakeStore.addUser({ id: 8 });
+    fakeStore.addVerifiedEmail(8, NEW);
+    fakeStore.addUser({ id: 9 });
+    fakeStore.addVerifiedEmail(9, NEW);
+    expect(await sharedWithMe(8)).toEqual([]);
+    expect(await sharedWithMe(9)).toEqual([]);
+    expect(fakeStore.t.sharedArtifactGrant).toEqual([]);
+
+    fakeStore.t.userVerifiedEmail = fakeStore.t.userVerifiedEmail.filter(
+      (v) => v.userId !== 9,
+    );
+    expect(await sharedWithMe(9)).toEqual([]);
+    expect(await sharedWithMe(8)).toEqual([id]);
+    ok(await get(8, id));
+    expect(refusal(await get(7, id))).toEqual({ kind: 'not_found' });
+    expect(refusal(await get(9, id))).toEqual({ kind: 'not_found' });
+    expect(fakeStore.t.sharedArtifactPendingInvite).toEqual([]);
+    expect(ok(await people(ALICE, id)).people).toEqual([
+      { ...invite, profile: { name: 'User 8', external: false } },
+    ]);
+  });
+
+  it('lets a person outside the organization in only while it allows outside sharing, and marks them external', async () => {
+    const { id } = await publish(ALICE, TEAM_AUDIENCE);
+    expect(ok(await add(ALICE, id, [address(EVE)])).refused).toEqual([
+      { email: address(EVE), reason: 'outsideOrganization' },
+    ]);
+    setOrgPublic(true);
+    expect(
+      ok(await add(ALICE, id, [address(EVE), address(CAROL)])).refused,
+    ).toEqual([]);
+    ok(await get(EVE, id));
+    ok(await get(CAROL, id));
+    const profiles = Object.fromEntries(
+      ok(await people(ALICE, id)).people.map(
+        (p: { email: string; profile?: unknown }) => [p.email, p.profile],
+      ),
+    );
+    expect(profiles).toEqual({
+      [address(EVE)]: { name: `User ${EVE}`, external: true },
+      [address(CAROL)]: { name: `User ${CAROL}`, external: false },
+    });
+
+    setOrgPublic(false);
+    expect(refusal(await get(EVE, id))).toEqual({ kind: 'not_found' });
+    expect(await sharedWithMe(EVE)).toEqual([]);
+    ok(await get(CAROL, id));
+    setOrgPublic(true);
+    ok(await get(EVE, id));
+  });
+
+  it('spends one hourly budget with live share, and holds back a repeat email only on the same surface', async () => {
+    const { id } = await publish(ALICE, PRIVATE);
+    const now = new Date();
+    const attempt = (normalizedEmail: string) =>
+      fakeStore.t.liveShareInviteAttempt.push({
+        id: fakeStore.id(),
+        ownerUserId: ALICE,
+        normalizedEmail,
+        surface: 'LIVE_SHARE',
+        createdAt: now,
+      });
+    for (let i = 0; i < 48; i += 1) attempt(`live${i}@example.com`);
+    attempt(address(CAROL));
+
+    const added = ok(
+      await add(ALICE, id, [address(CAROL), 'later@example.com']),
+    );
+    expect(added.people.map((p: { email: string }) => p.email)).toEqual([
+      address(CAROL),
+    ]);
+    expect(added.refused).toEqual([
+      { email: 'later@example.com', reason: 'rateLimited' },
+    ]);
+    expect(recipients(invites())).toEqual([address(CAROL)]);
+
+    ok(await remove(ALICE, id, added.people[0].id));
+    expect(ok(await add(ALICE, id, [address(CAROL)])).refused).toEqual([
+      { email: address(CAROL), reason: 'rateLimited' },
+    ]);
+    for (const row of fakeStore.t.liveShareInviteAttempt)
+      row.createdAt = new Date(now.getTime() - 2 * 60 * 60 * 1000);
+    const back = ok(await add(ALICE, id, [address(CAROL)]));
+    expect([back.refused, back.people.length]).toEqual([[], 1]);
+    expect(invites()).toEqual([]);
+    const other = await publish(ALICE, PRIVATE);
+    ok(await add(ALICE, other.id, [address(CAROL)]));
+    expect(recipients(invites())).toEqual([address(CAROL)]);
+  });
+
+  it('sends again an invitation email that did not go out, and only that one', async () => {
+    const { id } = await publish(ALICE, PRIVATE);
+    mockRejectEmail.add('nobody@example.com');
+    const added = ok(
+      await add(ALICE, id, ['nobody@example.com', address(CAROL)]),
+    );
+    expect(recipients(invites())).toEqual([address(CAROL)]);
+    expect(added.people.map((p: { email: string }) => p.email).sort()).toEqual(
+      [address(CAROL), 'nobody@example.com'].sort(),
+    );
+
+    mockRejectEmail.clear();
+    const again = ok(
+      await add(ALICE, id, ['nobody@example.com', address(CAROL)]),
+    );
+    expect(again.refused).toEqual([]);
+    expect(again.people).toHaveLength(2);
+    expect(recipients(invites())).toEqual(['nobody@example.com']);
+    ok(await add(ALICE, id, ['nobody@example.com', address(CAROL)]));
+    expect(invites()).toEqual([]);
+  });
+
+  it('holds at most 50 people', async () => {
+    const { id } = await publish(ALICE, PRIVATE);
+    for (let batch = 0; batch < 5; batch += 1)
+      expect(
+        ok(
+          await add(
+            ALICE,
+            id,
+            Array.from(
+              { length: 10 },
+              (_, i) => `p${batch * 10 + i}@example.com`,
+            ),
+          ),
+        ).refused,
+      ).toEqual([]);
+    const full = ok(
+      await add(ALICE, id, ['p50@example.com', 'p0@example.com']),
+    );
+    expect(full.refused).toEqual([
+      { email: 'p50@example.com', reason: 'limit' },
+    ]);
+    expect(full.people).toHaveLength(50);
+  });
+});
+
+describe('live artifacts (CAN-10936)', () => {
+  const SHARE_DOMAIN = 'live.example.test';
+  const TOKEN_SECRET = 't'.repeat(48);
+  const GATEWAY_SECRET = 'g'.repeat(48);
+  const GATEWAY_ORIGIN = 'http://gateway.internal';
+  const DEVICE = 'AAAAAAAAAAAAAAAAAAAAAA';
+  const OTHER_DEVICE = 'BBBBBBBBBBBBBBBBBBBBBB';
+  const CONNECTION = '9a000000-0000-4000-8000-000000000001';
+  const secretBytes = new TextEncoder().encode(TOKEN_SECRET);
+  const revokes: unknown[] = [];
+  let fetchSpy: jest.SpyInstance;
+
+  const LIVE_ENV = {
+    CANOPY_LIVE_ARTIFACT_SHARE_DOMAIN: SHARE_DOMAIN,
+    ARTIFACT_GATEWAY_TOKEN_SECRET: TOKEN_SECRET,
+    ARTIFACT_GATEWAY_ACCESS_SECRET: GATEWAY_SECRET,
+    CANOPY_ARTIFACT_GATEWAY_INTERNAL_URL: GATEWAY_ORIGIN,
+  };
+
+  beforeEach(() => {
+    selectBackend('local');
+    Object.assign(process.env, LIVE_ENV);
+    delete process.env.CANOPY_LIVE_ARTIFACTS_DISABLED;
+    for (const id of [ALICE, BOB, CAROL, DAVE, EVE, PAT])
+      mockLiveFlag.users.add(uuidFor('u', id));
+    revokes.length = 0;
+    fetchSpy = jest
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (url, init) => {
+        revokes.push({
+          url: String(url),
+          authorization: new Headers(init?.headers).get('authorization'),
+          body: LiveArtifactRevokeRequestSchema.parse(
+            JSON.parse(String(init?.body)),
+          ),
+        });
+        return new Response(null, { status: 204 });
+      });
+  });
+
+  afterEach(() => {
+    restoreBackend();
+    fetchSpy.mockRestore();
+    for (const name of Object.keys(LIVE_ENV)) delete process.env[name];
+    delete process.env.CANOPY_LIVE_ARTIFACTS_DISABLED;
+  });
+
+  const source = (port = 5173, taskId = 'task-1') => ({
+    type: 'localPort',
+    workspace: { kind: 'project', projectId: 'project-1', taskId },
+    port,
+  });
+
+  async function create(
+    userId: number,
+    audience: Audience,
+    extra: Record<string, unknown> = {},
+    kind: 'desktop-key' | 'browser' | 'agent-chat' = 'desktop-key',
+  ) {
+    return call(
+      userId,
+      'core.sharedArtifact.live.create',
+      {
+        deviceId: DEVICE,
+        source: source(),
+        title: 'Dashboard',
+        audience,
+        ...extra,
+      },
+      kind,
+    );
+  }
+
+  function gatewayRequest(
+    path: string,
+    body: unknown,
+    secret = GATEWAY_SECRET,
+  ) {
+    return new Request(`https://example.com${path}`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${secret}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+  }
+
+  async function presence(
+    artifactId: string,
+    state: 'connected' | 'disconnected' = 'connected',
+    connectionId = CONNECTION,
+    at = new Date(),
+  ): Promise<boolean> {
+    const response = await handleLiveArtifactPresence(
+      gatewayRequest(LIVE_ARTIFACT_PRESENCE_PATH, {
+        reports: [{ artifactId, connectionId, state, at: at.toISOString() }],
+      }),
+    );
+    expect(response.status).toBe(200);
+    return (await response.json()).results[0].serve;
+  }
+
+  async function check(
+    artifactId: string,
+    viewerSessionId: string,
+    redeem = false,
+  ): Promise<{ allowed: boolean; reason?: string }> {
+    const response = await handleLiveArtifactAccessCheck(
+      gatewayRequest(LIVE_ARTIFACT_ACCESS_CHECK_PATH, {
+        checks: [
+          { artifactId, viewerSessionId, ...(redeem ? { redeem: true } : {}) },
+        ],
+      }),
+    );
+    expect(response.status).toBe(200);
+    const [result] = (await response.json()).results;
+    return result.allowed
+      ? { allowed: true }
+      : { allowed: false, reason: result.reason };
+  }
+
+  function signedOutCodeRequest(
+    artifactId: string,
+    headers: Record<string, string> = { 'sec-fetch-site': 'same-origin' },
+  ) {
+    return new Request(`https://example.com${LIVE_ARTIFACT_VIEWER_CODE_PATH}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-test-ip': '203.0.113.9',
+        ...headers,
+      },
+      body: JSON.stringify({ artifactId }),
+    });
+  }
+
+  async function viewerCode(
+    viewer: number | null,
+    artifactId: string,
+  ): Promise<Outcome> {
+    if (viewer !== null)
+      return call(
+        viewer,
+        'core.sharedArtifact.live.viewerCode',
+        { artifactId },
+        'browser',
+      );
+    const response = await handleLiveArtifactViewerCode(
+      signedOutCodeRequest(artifactId),
+    );
+    const body = await response.json();
+    return response.status === 200
+      ? { ok: true, result: body.result }
+      : { ok: false, error: body.error };
+  }
+
+  async function sessionOf(code: string): Promise<string> {
+    const verified = await verifyLiveArtifactViewerCode(
+      code,
+      secretBytes,
+      Date.now(),
+    );
+    if (!verified.ok) throw new Error(`bad code: ${verified.reason}`);
+    return verified.claims.sid;
+  }
+
+  async function open(viewer: number | null, artifactId: string) {
+    const handoff = ok(await viewerCode(viewer, artifactId)).handoff;
+    const sid = await sessionOf(handoff.code);
+    expect(await check(artifactId, sid, true)).toEqual({ allowed: true });
+    return sid;
+  }
+
+  it('creates for a desktop key only, answers the same link for the same app, and re-points it in place', async () => {
+    mockLiveFlag.users.clear();
+    expect(refusal(await create(ALICE, TEAM_AUDIENCE))).toEqual({
+      kind: 'failed_precondition',
+      code: code('live.disabled'),
+    });
+    for (const id of [ALICE, BOB]) mockLiveFlag.users.add(uuidFor('u', id));
+    expect(refusal(await create(ALICE, TEAM_AUDIENCE, {}, 'browser'))).toEqual({
+      kind: 'capability_unavailable',
+    });
+    expect(
+      refusal(await create(ALICE, TEAM_AUDIENCE, {}, 'agent-chat')).kind,
+    ).toMatch(/capability_unavailable|permission_denied/);
+
+    const first = ok(await create(ALICE, TEAM_AUDIENCE));
+    expect(first.created).toBe(true);
+    expect(first.artifact).toMatchObject({
+      kind: 'live',
+      shareScope: 'team',
+      live: {
+        connected: false,
+        lastConnectedAt: null,
+        servedByCaller: true,
+        source: {
+          deviceId: DEVICE,
+          workspace: {
+            kind: 'project',
+            projectId: 'project-1',
+            taskId: 'task-1',
+          },
+          port: 5173,
+        },
+      },
+    });
+    const row = artifactRow(first.artifact.id);
+    expect([row.latestRevisionNumber, String(row.bytesUsed)]).toEqual([0, '0']);
+    const again = ok(
+      await create(ALICE, ORG_AUDIENCE, { title: 'Renamed', public: true }),
+    );
+    expect([again.created, again.artifact.id, again.artifact.title]).toEqual([
+      false,
+      first.artifact.id,
+      'Dashboard',
+    ]);
+    expect(again.artifact.shareScope).toBe('team');
+
+    const id = first.artifact.id;
+    expect(
+      refusal(await call(BOB, 'core.sharedArtifact.get', { artifactId: id })),
+    ).toEqual({ kind: 'not_found' });
+    expect(
+      ok(await call(ALICE, 'core.sharedArtifact.list', { view: 'mine' }))
+        .artifacts,
+    ).toEqual([]);
+    const listed = ok(
+      await call(ALICE, 'core.sharedArtifact.list', {
+        view: 'mine',
+        includeLive: true,
+      }),
+    ).artifacts;
+    expect(listed.map((a: { id: string }) => a.id)).toEqual([id]);
+    expect(listed[0].live.source.port).toBe(5173);
+    const inBrowser = ok(
+      await call(
+        ALICE,
+        'core.sharedArtifact.get',
+        { artifactId: id, includeLive: true },
+        'browser',
+      ),
+    ).artifact;
+    expect(inBrowser.live).toEqual({
+      connected: false,
+      lastConnectedAt: null,
+      publicLinkOffForInactivityAt: null,
+      servedByCaller: true,
+    });
+    const forBob = ok(
+      await call(BOB, 'core.sharedArtifact.get', {
+        artifactId: id,
+        includeLive: true,
+      }),
+    ).artifact;
+    expect(forBob.live).not.toHaveProperty('source');
+    expect(forBob.live.servedByCaller).toBe(false);
+    expect(forBob.permissions.canEdit).toBe(false);
+
+    const repoint = (userId: number, params: Record<string, unknown>) =>
+      call(userId, 'core.sharedArtifact.live.repoint', {
+        artifactId: id,
+        deviceId: DEVICE,
+        port: 3000,
+        ...params,
+      });
+    expect(refusal(await repoint(BOB, {}))).toEqual({ kind: 'not_found' });
+    expect(refusal(await repoint(ALICE, { deviceId: OTHER_DEVICE }))).toEqual({
+      kind: 'failed_precondition',
+      code: code('live.otherComputer'),
+    });
+    const moved = ok(await repoint(ALICE, {})).artifact;
+    expect([moved.id, moved.live.source.port]).toEqual([id, 3000]);
+    ok(
+      await call(ALICE, 'core.sharedArtifact.live.create', {
+        deviceId: DEVICE,
+        source: source(4000),
+        title: 'Other',
+        audience: PRIVATE,
+      }),
+    );
+    expect(refusal(await repoint(ALICE, { port: 4000 }))).toEqual({
+      kind: 'already_exists',
+      code: code('live.portInUse'),
+    });
+    const page = await publish(ALICE, TEAM_AUDIENCE);
+    expect(refusal(await repoint(ALICE, { artifactId: page.id }))).toEqual({
+      kind: 'failed_precondition',
+      code: code('live.notLive'),
+    });
+    expect(
+      refusal(
+        await call(ALICE, 'core.sharedArtifact.live.connectorToken', {
+          artifactId: page.id,
+          deviceId: DEVICE,
+        }),
+      ),
+    ).toEqual({ kind: 'failed_precondition', code: code('live.notLive') });
+  });
+
+  it('signs a connector token for the serving computer only, and stops at the kill switch, the publication switch and the limits', async () => {
+    const id = ok(await create(ALICE, TEAM_AUDIENCE)).artifact.id;
+    const token = ok(
+      await call(ALICE, 'core.sharedArtifact.live.connectorToken', {
+        artifactId: id,
+        deviceId: DEVICE,
+      }),
+    ).connector;
+    expect(token.connectUrl).toBe(`wss://${SHARE_DOMAIN}/v1/connect`);
+    const verified = await verifyLiveArtifactConnectorToken(
+      token.token,
+      secretBytes,
+      Date.now(),
+    );
+    expect(verified).toMatchObject({
+      ok: true,
+      claims: { aid: id, did: DEVICE },
+    });
+    expect(
+      await verifyLiveArtifactViewerCode(token.token, secretBytes, Date.now()),
+    ).toEqual({ ok: false, reason: 'malformed' });
+    for (const [userId, params, expected] of [
+      [BOB, { deviceId: DEVICE }, { kind: 'not_found' }],
+      [DAVE, { deviceId: DEVICE }, { kind: 'not_found' }],
+      [
+        ALICE,
+        { deviceId: OTHER_DEVICE },
+        { kind: 'failed_precondition', code: code('live.otherComputer') },
+      ],
+    ] as const)
+      expect(
+        refusal(
+          await call(userId, 'core.sharedArtifact.live.connectorToken', {
+            artifactId: id,
+            ...params,
+          }),
+        ),
+      ).toEqual(expected);
+
+    process.env.CANOPY_LIVE_ARTIFACTS_DISABLED = '1';
+    expect(isLiveArtifactsKillSwitchOn()).toBe(true);
+    for (const outcome of [
+      await call(ALICE, 'core.sharedArtifact.live.connectorToken', {
+        artifactId: id,
+        deviceId: DEVICE,
+      }),
+      await create(ALICE, PRIVATE, { source: source(6000) }),
+    ])
+      expect(refusal(outcome)).toEqual({
+        kind: 'failed_precondition',
+        code: code('live.disabled'),
+      });
+    delete process.env.CANOPY_LIVE_ARTIFACTS_DISABLED;
+    delete process.env.CANOPY_LIVE_ARTIFACT_SHARE_DOMAIN;
+    expect(
+      refusal(await create(ALICE, PRIVATE, { source: source(6000) })),
+    ).toEqual({ kind: 'failed_precondition', code: code('live.disabled') });
+    process.env.CANOPY_LIVE_ARTIFACT_SHARE_DOMAIN = SHARE_DOMAIN;
+
+    process.env.CANOPY_SHARED_ARTIFACT_PUBLICATION_DISABLED = '1';
+    expect(
+      refusal(await create(ALICE, PRIVATE, { source: source(6000) })),
+    ).toEqual({
+      kind: 'failed_precondition',
+      code: code('publicationDisabled'),
+    });
+    delete process.env.CANOPY_SHARED_ARTIFACT_PUBLICATION_DISABLED;
+    expect(
+      refusal(
+        await create(ALICE, ORG_AUDIENCE, {
+          public: true,
+          source: source(6000),
+        }),
+      ),
+    ).toEqual({
+      kind: 'failed_precondition',
+      code: code('publicSharingDisabled'),
+    });
+    expect(
+      fakeStore.t.sharedArtifact.filter((a) => a.kind === 'LIVE'),
+    ).toHaveLength(1);
+
+    for (let port = 7001; port <= 7019; port += 1)
+      ok(await create(ALICE, PRIVATE, { source: source(port) }));
+    expect(
+      refusal(await create(ALICE, PRIVATE, { source: source(7020) })),
+    ).toEqual({ kind: 'resource_exhausted', code: code('live.tooMany') });
+    for (let n = 0; n < 100; n += 1)
+      fakeStore.t.sharedArtifact.push({
+        id: fakeStore.id(),
+        externalId: `9b000000-0000-4000-8000-${String(n).padStart(12, '0')}`,
+        kind: 'LIVE',
+        ownerType: 'ORGANIZATION',
+        ownerOrganizationId: ORG,
+        governingOrganizationId: ORG,
+      });
+    expect(
+      refusal(await create(BOB, ORG_AUDIENCE, { source: source(8000) })),
+    ).toEqual({ kind: 'resource_exhausted', code: code('live.tooMany') });
+    const bobPrivate = ok(await create(BOB, PRIVATE, { source: source(8001) }))
+      .artifact.id;
+    expect(
+      refusal(
+        await call(BOB, 'core.sharedArtifact.updateAudience', {
+          artifactId: bobPrivate,
+          audience: ORG_AUDIENCE,
+          includeLive: true,
+        }),
+      ),
+    ).toEqual({ kind: 'resource_exhausted', code: code('live.tooMany') });
+  });
+
+  it('decides viewer codes and access checks for every viewer exactly as static access does', async () => {
+    const team = ok(await create(ALICE, TEAM_AUDIENCE)).artifact.id;
+    const org = ok(await create(ALICE, ORG_AUDIENCE, { source: source(5174) }))
+      .artifact.id;
+    expect(refusal(await viewerCode(BOB, team))).toEqual({
+      kind: 'failed_precondition',
+      code: code('live.notConnected'),
+    });
+    expect(await presence(team)).toBe(true);
+    expect(
+      await presence(org, 'connected', '9a000000-0000-4000-8000-000000000002'),
+    ).toBe(true);
+
+    await open(ALICE, team);
+    const bobSession = await open(BOB, team);
+    for (const viewer of [CAROL, EVE, null])
+      expect(refusal(await viewerCode(viewer, team))).toEqual({
+        kind: 'not_found',
+      });
+    await open(CAROL, org);
+    expect(refusal(await viewerCode(EVE, org))).toEqual({ kind: 'not_found' });
+    expect(refusal(await viewerCode(PAT, team))).toEqual({ kind: 'not_found' });
+    expect(await check(org, bobSession)).toEqual({
+      allowed: false,
+      reason: 'ended',
+    });
+    expect(
+      await check('9e000000-0000-4000-8000-000000000001', bobSession),
+    ).toEqual({ allowed: false, reason: 'gone' });
+    expect(await check(team, bobSession)).toEqual({ allowed: true });
+    expect(
+      refusal(
+        await call(BOB, 'core.sharedArtifact.live.viewerCode', {
+          artifactId: team,
+        }),
+      ),
+    ).toEqual({ kind: 'capability_unavailable' });
+
+    setOrgPublic(true);
+    ok(
+      await call(ALICE, 'core.sharedArtifact.setPublic', {
+        artifactId: org,
+        public: true,
+        includeLive: true,
+      }),
+    );
+    const signedOut = await open(null, org);
+    setStatus(ALICE, 'INACTIVE');
+    expect(refusal(await viewerCode(EVE, org))).toEqual({ kind: 'not_found' });
+    setStatus(ALICE, 'ACTIVE');
+    const outsider = await open(EVE, org);
+    process.env.CANOPY_SHARED_ARTIFACT_PUBLIC_LINKS_DISABLED = '1';
+    expect(refusal(await viewerCode(null, org))).toEqual({ kind: 'not_found' });
+    expect(await check(org, signedOut)).toEqual({
+      allowed: false,
+      reason: 'noAccess',
+    });
+    delete process.env.CANOPY_SHARED_ARTIFACT_PUBLIC_LINKS_DISABLED;
+    expect(await check(org, outsider)).toEqual({ allowed: true });
+    expect(await check(org, signedOut)).toEqual({
+      allowed: false,
+      reason: 'ended',
+    });
+    setOrgPublic(false);
+    expect(await check(org, outsider)).toEqual({
+      allowed: false,
+      reason: 'noAccess',
+    });
+
+    ok(
+      await call(DAVE, 'core.sharedArtifact.takedown', {
+        artifactId: team,
+        action: { type: 'take_down', reason: 'spam' },
+        includeLive: true,
+      }),
+    );
+    expect(refusal(await viewerCode(ALICE, team))).toEqual({
+      kind: 'failed_precondition',
+      code: code('takenDown'),
+    });
+    expect(refusal(await viewerCode(BOB, team))).toEqual({ kind: 'not_found' });
+    expect(await check(team, bobSession)).toEqual({
+      allowed: false,
+      reason: 'ended',
+    });
+    expect(await presence(team)).toBe(false);
+
+    const carolSession = await open(CAROL, org);
+    ok(await call(ALICE, 'core.sharedArtifact.unshare', { artifactId: org }));
+    expect(refusal(await viewerCode(CAROL, org))).toEqual({
+      kind: 'not_found',
+    });
+    expect(await check(org, carolSession)).toEqual({
+      allowed: false,
+      reason: 'gone',
+    });
+    expect(await presence(org)).toBe(false);
+  });
+
+  it('makes a viewer code single use, short-lived and bound to its artifact, from this origin only', async () => {
+    const a = ok(await create(ALICE, TEAM_AUDIENCE)).artifact.id;
+    const b = ok(await create(ALICE, TEAM_AUDIENCE, { source: source(5174) }))
+      .artifact.id;
+    await presence(a);
+    await presence(b, 'connected', '9a000000-0000-4000-8000-000000000002');
+    const handoff = ok(await viewerCode(BOB, a)).handoff;
+    expect(handoff.origin).toBe(`https://${a}.${SHARE_DOMAIN}`);
+    expect(Date.parse(handoff.expiresAt) - Date.now()).toBeLessThanOrEqual(
+      60_000,
+    );
+    const sid = await sessionOf(handoff.code);
+    expect(await check(a, sid)).toEqual({ allowed: false, reason: 'ended' });
+    expect(await check(b, sid, true)).toEqual({
+      allowed: false,
+      reason: 'ended',
+    });
+    expect(await check(a, sid, true)).toEqual({ allowed: true });
+    expect(await check(a, sid, true)).toEqual({
+      allowed: false,
+      reason: 'ended',
+    });
+    expect(await check(a, sid)).toEqual({ allowed: true });
+    expect(LIVE_ARTIFACT_VIEWER_CODE_REDEEM_WINDOW_MS).toBe(90_000);
+    const late = await sessionOf(ok(await viewerCode(BOB, a)).handoff.code);
+    const lateRow = fakeStore.t.sharedArtifactLiveViewerSession.find(
+      (s) => s.externalId === late,
+    );
+    if (!lateRow) throw new Error('no session row');
+    lateRow.createdAt = new Date(Date.now() - 91_000);
+    expect(await check(a, late, true)).toEqual({
+      allowed: false,
+      reason: 'ended',
+    });
+
+    const crossSite = await handleSharedArtifactOperation(
+      new Request('https://example.com/api/v1/shared-artifacts/operations', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-test-session': String(BOB),
+          'sec-fetch-site': 'same-site',
+        },
+        body: JSON.stringify({
+          method: 'core.sharedArtifact.live.viewerCode',
+          params: { artifactId: a },
+        }),
+      }),
+    );
+    expect([crossSite.status, (await crossSite.json()).error.kind]).toEqual([
+      403,
+      'permission_denied',
+    ]);
+    const foreign: Record<string, string>[] = [
+      { 'sec-fetch-site': 'cross-site', 'x-test-session': String(BOB) },
+      { 'sec-fetch-site': 'same-site', 'x-test-session': String(BOB) },
+      { origin: 'https://evil.example', 'x-test-session': String(BOB) },
+    ];
+    for (const headers of foreign) {
+      const response = await handleLiveArtifactViewerCode(
+        signedOutCodeRequest(a, headers),
+      );
+      expect(response.status).toBe(403);
+    }
+    for (let n = 0; n < 30; n += 1)
+      await handleLiveArtifactViewerCode(signedOutCodeRequest(a));
+    expect(
+      (await handleLiveArtifactViewerCode(signedOutCodeRequest(a))).status,
+    ).toBe(429);
+    const sameOrigin = await handleLiveArtifactViewerCode(
+      signedOutCodeRequest(a, {
+        'sec-fetch-site': 'same-origin',
+        'x-test-session': String(BOB),
+      }),
+    );
+    expect(sameOrigin.status).toBe(200);
+    const rowId = artifactRow(a).id;
+    const seed = (
+      redeemedAt: Date | null,
+      lastCheckedAt: Date | null,
+      createdAt: Date,
+    ) => {
+      for (let n = 0; n < 1000; n += 1)
+        fakeStore.t.sharedArtifactLiveViewerSession.push({
+          id: fakeStore.id(),
+          externalId: `9d000000-0000-4000-8000-${String(n).padStart(12, '0')}`,
+          artifactId: rowId,
+          viewerUserId: null,
+          redeemedAt,
+          lastCheckedAt,
+          endedAt: null,
+          createdAt,
+        });
+    };
+    const minutesAgo = (minutes: number) =>
+      new Date(Date.now() - minutes * 60_000);
+    seed(null, null, minutesAgo(2));
+    seed(minutesAgo(30), minutesAgo(5), minutesAgo(30));
+    ok(await viewerCode(BOB, a));
+    seed(minutesAgo(30), minutesAgo(1), minutesAgo(30));
+    expect(refusal(await viewerCode(BOB, a))).toEqual({
+      kind: 'resource_exhausted',
+    });
+    for (const secret of ['', 'g'.repeat(47), `${GATEWAY_SECRET}x`]) {
+      const refused = await handleLiveArtifactAccessCheck(
+        gatewayRequest(
+          LIVE_ARTIFACT_ACCESS_CHECK_PATH,
+          { checks: [{ artifactId: a, viewerSessionId: sid }] },
+          secret,
+        ),
+      );
+      expect(refused.status).toBe(401);
+    }
+  });
+
+  it('answers no within one check after every access change, and revokes at once on unshare and takedown', async () => {
+    const setup = async () => {
+      const id = ok(await create(ALICE, TEAM_AUDIENCE)).artifact.id;
+      await presence(id);
+      return { id, sid: await open(BOB, id) };
+    };
+    let { id, sid } = await setup();
+    ok(
+      await call(ALICE, 'core.sharedArtifact.updateAudience', {
+        artifactId: id,
+        audience: PRIVATE,
+        includeLive: true,
+      }),
+    );
+    expect(await check(id, sid)).toEqual({
+      allowed: false,
+      reason: 'noAccess',
+    });
+    ok(await call(ALICE, 'core.sharedArtifact.unshare', { artifactId: id }));
+    ({ id, sid } = await setup());
+    fakeStore.t.organizationTeamUser = fakeStore.t.organizationTeamUser.filter(
+      (m) => m.userId !== BOB,
+    );
+    expect(await check(id, sid)).toEqual({
+      allowed: false,
+      reason: 'noAccess',
+    });
+    fakeStore.t.organizationTeamUser.push({
+      organizationTeamId: TEAM,
+      userId: BOB,
+    });
+    ok(await call(ALICE, 'core.sharedArtifact.unshare', { artifactId: id }));
+    ({ id, sid } = await setup());
+    fakeStore.t.organizationTeamUser = fakeStore.t.organizationTeamUser.filter(
+      (m) => m.userId !== ALICE,
+    );
+    expect(await check(id, sid)).toEqual({ allowed: false, reason: 'gone' });
+    expect(await presence(id)).toBe(false);
+    fakeStore.t.organizationTeamUser.push({
+      organizationTeamId: TEAM,
+      userId: ALICE,
+    });
+    ok(await call(ALICE, 'core.sharedArtifact.unshare', { artifactId: id }));
+    ({ id, sid } = await setup());
+    setStatus(ALICE, 'INACTIVE');
+    expect(await check(id, sid)).toEqual({ allowed: false, reason: 'gone' });
+    expect(await presence(id)).toBe(false);
+    setStatus(ALICE, 'ACTIVE');
+    ok(await call(ALICE, 'core.sharedArtifact.unshare', { artifactId: id }));
+    ({ id, sid } = await setup());
+    process.env.CANOPY_LIVE_ARTIFACTS_DISABLED = 'true';
+    expect(await check(id, sid)).toEqual({
+      allowed: false,
+      reason: 'disabled',
+    });
+    expect(await presence(id)).toBe(false);
+    expect(refusal(await viewerCode(BOB, id))).toEqual({
+      kind: 'failed_precondition',
+      code: code('live.disabled'),
+    });
+    delete process.env.CANOPY_LIVE_ARTIFACTS_DISABLED;
+    expect(await check(id, sid)).toEqual({ allowed: true });
+
+    revokes.length = 0;
+    ok(
+      await call(DAVE, 'core.sharedArtifact.takedown', {
+        artifactId: id,
+        action: { type: 'take_down', reason: 'spam' },
+        includeLive: true,
+      }),
+    );
+    ok(await call(ALICE, 'core.sharedArtifact.unshare', { artifactId: id }));
+    expect(revokes).toEqual([
+      {
+        url: `${GATEWAY_ORIGIN}${LIVE_ARTIFACT_GATEWAY_REVOKE_PATH}`,
+        authorization: `Bearer ${GATEWAY_SECRET}`,
+        body: expect.objectContaining({
+          artifactIds: [id],
+          reason: 'takenDown',
+        }),
+      },
+      {
+        url: `${GATEWAY_ORIGIN}${LIVE_ARTIFACT_GATEWAY_REVOKE_PATH}`,
+        authorization: `Bearer ${GATEWAY_SECRET}`,
+        body: expect.objectContaining({
+          artifactIds: [id],
+          reason: 'unshared',
+        }),
+      },
+    ]);
+    const page = await publish(ALICE, TEAM_AUDIENCE);
+    ok(
+      await call(ALICE, 'core.sharedArtifact.unshare', { artifactId: page.id }),
+    );
+    expect(revokes).toHaveLength(2);
+
+    fetchSpy.mockRejectedValue(new Error('connect ECONNREFUSED'));
+    ({ id, sid } = await setup());
+    expect(
+      ok(await call(ALICE, 'core.sharedArtifact.unshare', { artifactId: id }))
+        .unshared,
+    ).toBe(true);
+    expect(await check(id, sid)).toEqual({ allowed: false, reason: 'gone' });
+  });
+
+  it('keeps presence to the latest connection and reads a stale report as offline', async () => {
+    const id = ok(await create(ALICE, TEAM_AUDIENCE)).artifact.id;
+    const second = '9a000000-0000-4000-8000-000000000002';
+    const t0 = new Date(Date.now() - 10_000);
+    await presence(id, 'connected', CONNECTION, t0);
+    await presence(id, 'connected', second, new Date(t0.getTime() + 5000));
+    await presence(id, 'connected', CONNECTION, new Date(t0.getTime() + 1000));
+    await presence(id, 'disconnected', CONNECTION, new Date());
+    const read = async () =>
+      ok(
+        await call(BOB, 'core.sharedArtifact.get', {
+          artifactId: id,
+          includeLive: true,
+        }),
+      ).artifact.live;
+    expect((await read()).connected).toBe(true);
+    const source = fakeStore.t.sharedArtifactLiveSource[0];
+    expect(source.connectionId).toBe(second);
+    source.presenceSeenAt = new Date(
+      Date.now() - LIVE_ARTIFACT_PRESENCE_STALE_MS - 1000,
+    );
+    expect((await read()).connected).toBe(false);
+    expect(refusal(await viewerCode(BOB, id))).toEqual({
+      kind: 'failed_precondition',
+      code: code('live.notConnected'),
+    });
+    const disconnectedAt = new Date();
+    await presence(id, 'disconnected', second, disconnectedAt);
+    await presence(
+      id,
+      'connected',
+      second,
+      new Date(disconnectedAt.getTime() - 1000),
+    );
+    const live = await read();
+    expect([live.connected, source.connectionId]).toEqual([false, null]);
+    expect(live.lastConnectedAt).not.toBeNull();
+    fakeStore.t.sharedArtifactLiveSource = [];
+    expect(await read()).toEqual({
+      connected: false,
+      lastConnectedAt: null,
+      publicLinkOffForInactivityAt: null,
+      servedByCaller: false,
+    });
+    expect(refusal(await viewerCode(BOB, id))).toEqual({
+      kind: 'failed_precondition',
+      code: code('live.notConnected'),
+    });
+    expect(await presence(id)).toBe(false);
+  });
+
+  it('turns off only public links on live artifacts offline for 30 days, and the owner turns one back on', async () => {
+    setOrgPublic(true);
+    const old = new Date(
+      Date.now() - LIVE_ARTIFACT_PUBLIC_LINK_INACTIVITY_MS - 60_000,
+    );
+    const recent = new Date(
+      Date.now() - LIVE_ARTIFACT_PUBLIC_LINK_INACTIVITY_MS + 3_600_000,
+    );
+    const make = async (port: number, publicLink: boolean) =>
+      ok(
+        await create(ALICE, ORG_AUDIENCE, {
+          source: source(port),
+          public: publicLink,
+        }),
+      ).artifact.id;
+    const offline = await make(5001, true);
+    const neverConnected = await make(5002, true);
+    const recentlyOnline = await make(5003, true);
+    const privateLink = await make(5004, false);
+    const staticPage = await publish(ALICE, ORG_AUDIENCE);
+    ok(
+      await call(ALICE, 'core.sharedArtifact.setPublic', {
+        artifactId: staticPage.id,
+        public: true,
+      }),
+    );
+    const sourceOf = (id: string) => {
+      const row = fakeStore.t.sharedArtifactLiveSource.find(
+        (s) => s.artifactId === artifactRow(id).id,
+      );
+      if (!row) throw new Error('no source');
+      return row;
+    };
+    sourceOf(offline).lastConnectedAt = old;
+    sourceOf(neverConnected).createdAt = old;
+    sourceOf(recentlyOnline).lastConnectedAt = recent;
+    sourceOf(privateLink).lastConnectedAt = old;
+    for (const id of [offline, neverConnected, recentlyOnline])
+      artifactRow(id).publishedAt = old;
+    fakeStore.t.shareEvent.length = 0;
+
+    const result = await runSharedArtifactGc();
+    expect(result.live.publicLinksTurnedOff).toBe(2);
+    for (const id of [offline, neverConnected]) {
+      expect(artifactRow(id).isPublic).toBe(false);
+      expect(sourceOf(id).publicLinkOffForInactivityAt).toBeInstanceOf(Date);
+    }
+    expect(artifactRow(recentlyOnline).isPublic).toBe(true);
+    expect(artifactRow(staticPage.id).isPublic).toBe(true);
+    expect(
+      fakeStore.t.shareEvent.map((e) => [
+        e.entityExternalId,
+        e.eventType,
+        e.audience,
+        e.actorUserId,
+      ]),
+    ).toEqual(
+      expect.arrayContaining([
+        [offline, 'REVOKED', 'PUBLIC', null],
+        [neverConnected, 'REVOKED', 'PUBLIC', null],
+      ]),
+    );
+    expect(fakeStore.t.shareEvent).toHaveLength(2);
+    const forCarol = ok(
+      await call(CAROL, 'core.sharedArtifact.get', {
+        artifactId: offline,
+        includeLive: true,
+      }),
+    ).artifact;
+    expect(forCarol.shareScope).toBe('organization');
+    expect(forCarol.public.enabled).toBe(false);
+    expect(forCarol.live.publicLinkOffForInactivityAt).not.toBeNull();
+    expect((await runSharedArtifactGc()).live.publicLinksTurnedOff).toBe(0);
+    const back = ok(
+      await call(ALICE, 'core.sharedArtifact.setPublic', {
+        artifactId: offline,
+        public: true,
+        includeLive: true,
+      }),
+    ).artifact;
+    expect([
+      back.public.enabled,
+      back.live.publicLinkOffForInactivityAt,
+    ]).toEqual([true, null]);
+    expect((await runSharedArtifactGc()).live.publicLinksTurnedOff).toBe(0);
+    expect(artifactRow(offline).isPublic).toBe(true);
+  });
+
+  it('ends idle viewer sessions and deletes ended ones after a week', async () => {
+    const id = ok(await create(ALICE, TEAM_AUDIENCE)).artifact.id;
+    await presence(id);
+    const idle = await open(BOB, id);
+    const fresh = await open(BOB, id);
+    const rowOf = (sid: string) => {
+      const row = fakeStore.t.sharedArtifactLiveViewerSession.find(
+        (s) => s.externalId === sid,
+      );
+      if (!row) throw new Error('no session');
+      return row;
+    };
+    rowOf(idle).lastCheckedAt = new Date(Date.now() - 25 * 3_600_000);
+    const result = await runSharedArtifactGc();
+    expect(result.live.viewerSessionsEnded).toBe(1);
+    expect(await check(id, idle)).toEqual({ allowed: false, reason: 'ended' });
+    expect(await check(id, fresh)).toEqual({ allowed: true });
+    rowOf(idle).endedAt = new Date(Date.now() - 8 * 24 * 3_600_000);
+    expect((await runSharedArtifactGc()).live.viewerSessionsDeleted).toBe(1);
+  });
+
+  it('keeps static behavior, refuses content operations on a live artifact, and reads it on the share page without content', async () => {
+    setOrgPublic(true);
+    const id = ok(await create(ALICE, ORG_AUDIENCE, { public: true })).artifact
+      .id;
+    await presence(id);
+    for (const handler of [
+      handleSharedArtifactContent,
+      handleSharedArtifactPoster,
+    ]) {
+      const response = await handler(
+        new Request(`https://example.com${sharedArtifactContentPath(id)}`, {
+          headers: { authorization: 'Bearer key-2' },
+        }),
+        id,
+      );
+      expect(response.status).toBe(404);
+      expect(response.headers.get('content-type')).toBe(
+        'application/octet-stream',
+      );
+      expect(JSON.parse(await response.text())).toEqual({
+        error: { code: code('live.noContent') },
+      });
+    }
+    expect(
+      refusal(await stage(ALICE, HTML, { type: 'revision', artifactId: id })),
+    ).toEqual({ kind: 'failed_precondition', code: code('live.noContent') });
+    expect(
+      refusal(
+        await call(ALICE, 'core.sharedArtifact.grant.create', {
+          artifactId: id,
+          automation: { id: 'a1', label: 'Nightly' },
+        }),
+      ),
+    ).toEqual({ kind: 'failed_precondition', code: code('live.noContent') });
+    expect(
+      refusal(
+        await call(ALICE, 'core.sharedArtifact.republish', {
+          artifactId: id,
+          grantId: '9c000000-0000-4000-8000-000000000001',
+          uploadId: '9c000000-0000-4000-8000-000000000002',
+          automationId: 'a1',
+        }),
+      ),
+    ).toEqual({ kind: 'failed_precondition', code: code('live.noContent') });
+    for (const [method, params] of [
+      ['core.sharedArtifact.setPublic', { public: false }],
+      ['core.sharedArtifact.updateAudience', { audience: PRIVATE }],
+      [
+        'core.sharedArtifact.takedown',
+        { action: { type: 'take_down', reason: 'spam' } },
+      ],
+    ] as const) {
+      expect(
+        refusal(
+          await call(
+            method === 'core.sharedArtifact.takedown' ? DAVE : ALICE,
+            method,
+            {
+              artifactId: id,
+              ...params,
+            },
+          ),
+        ),
+      ).toEqual({ kind: 'not_found' });
+    }
+    expect(artifactRow(id)).toMatchObject({
+      isPublic: true,
+      takenDownAt: null,
+    });
+    const page = await publish(ALICE, ORG_AUDIENCE);
+    expect(
+      ok(
+        await call(CAROL, 'core.sharedArtifact.list', { view: 'sharedWithMe' }),
+      ).artifacts.map((a: { id: string }) => a.id),
+    ).toEqual([page.id]);
+    expect(
+      (await content(page.id, { authorization: 'Bearer key-3' })).status,
+    ).toBe(200);
+
+    expect(await readSharedArtifactForPage(null, id)).toBeNull();
+    const onPage = await readAnySharedArtifactForPage(null, id);
+    expect(onPage).toMatchObject({
+      kind: 'live',
+      live: { servedByCaller: false },
+    });
+    expect(onPage?.kind === 'live' && onPage.live.source).toBeFalsy();
+    const brand = resolveBrandById('canopy');
+    if (onPage === null || brand === null) throw new Error('no page read');
+    const named = buildSharedArtifactPageMetadata({
+      brand,
+      origin: new URL('https://example.com'),
+      artifact: onPage,
+    });
+    expect(named.openGraph?.title).toMatch(/^Dashboard/);
+    expect(named.openGraph?.description).toMatch(/^Live app shared on /);
+    expect(named.robots).toMatchObject({ index: false, follow: false });
+    ok(
+      await call(ALICE, 'core.sharedArtifact.setPublic', {
+        artifactId: id,
+        public: false,
+        includeLive: true,
+      }),
+    );
+    expect(await readAnySharedArtifactForPage(null, id)).toBeNull();
+    const forMember = await readAnySharedArtifactForPage(
+      await resolveSharedArtifactReadViewer(accountUser(CAROL)),
+      id,
+    );
+    if (forMember === null) throw new Error('no member read');
+    const generic = buildSharedArtifactPageMetadata({
+      brand,
+      origin: new URL('https://example.com'),
+      artifact: forMember,
+    });
+    expect(generic.openGraph?.title).not.toMatch(/Dashboard/);
+    expect(LIVE_ARTIFACT_HANDOFF_REFERRER_POLICY).toBe('strict-origin');
+    const policy = buildContentSecurityPolicy({
+      nonce: 'n',
+      isDev: false,
+      mode: 'enforce',
+      liveArtifactFormAction: liveArtifactHandoffFormAction(SHARE_DOMAIN),
+      contribution: {
+        scriptSources: [],
+        styleSources: [],
+        fontSources: [],
+        connectSources: [],
+        connectSourcesTrailing: [],
+        frameSources: [],
+        formActionSources: [],
+      },
+    });
+    expect(policy).toContain(`form-action 'self' https://*.${SHARE_DOMAIN};`);
+  });
+
+  class RouteRefusal extends Error {
+    public constructor(public readonly payload: CanopyErrorPayload) {
+      super('refused');
+    }
+  }
+
+  function isMethod(name: string): name is Method {
+    return name in ALL;
+  }
+
+  const routeFetch: typeof fetch = async (input, init) =>
+    handleLiveArtifactViewerCode(
+      new Request(`https://example.com${String(input)}`, {
+        method: init?.method ?? 'POST',
+        body: init?.body ?? null,
+        headers: {
+          'content-type': 'application/json',
+          'sec-fetch-site': 'same-origin',
+          'x-test-ip': '203.0.113.9',
+        },
+      }),
+    );
+
+  function webClient(viewer: number | null): SharedArtifactsClient {
+    const operation = async (
+      name: string,
+      params: unknown,
+    ): Promise<unknown> => {
+      if (viewer === null || !isMethod(name) || typeof params !== 'object')
+        throw new RouteRefusal({
+          kind: 'unauthenticated',
+          message: 'Signed out.',
+          retry: { kind: 'never' },
+        });
+      const outcome = await call(viewer, name, { ...params }, 'browser');
+      if (!outcome.ok) throw new RouteRefusal(outcome.error);
+      return outcome.result;
+    };
+    return createWebSharedArtifactsClient({
+      query: operation,
+      instruct: operation,
+      ...(viewer === null
+        ? {
+            viewerCodeSignedOut: (body: unknown) =>
+              postSignedOutLiveArtifactViewerCode(body, routeFetch),
+          }
+        : {}),
+      fetchContent: () =>
+        Promise.reject(new SharedArtifactsClientError({ kind: 'not_found' })),
+    });
+  }
+
+  function liveOf(client: SharedArtifactsClient) {
+    if (client.live === undefined) throw new Error('no live client');
+    return client.live;
+  }
+
+  function pageHost(
+    client: SharedArtifactsClient,
+    signedIn: boolean,
+  ): SharedArtifactsHost {
+    return {
+      client,
+      capabilities: { view: true, create: false },
+      viewer: { signedIn, organizationIds: [] },
+      frame: { network: 'web', openLink: () => undefined },
+      resolvePdfAssets: resolveWebPdfPreviewAssets,
+      absoluteUrl: (path) => `https://example.com${path}`,
+      copyText: async () => true,
+      signInHref: (path) => `/login?callbackURL=${encodeURIComponent(path)}`,
+      openArtifact: () => undefined,
+    };
+  }
+
+  function renderPage(
+    client: SharedArtifactsClient,
+    artifactId: string,
+    initialLive: unknown,
+    signedIn = true,
+  ): string {
+    const viewer = createElement(SharedArtifactViewer, {
+      artifactId,
+      initialLive: LiveArtifactSchema.parse(initialLive),
+    });
+    const props = { host: pageHost(client, signedIn), children: viewer };
+    return renderToStaticMarkup(
+      createElement(SharedArtifactsHostProvider, props),
+    );
+  }
+
+  it("reads, lists and opens a live artifact only through the live calls, for the app's own host (CAN-10940)", async () => {
+    const id = ok(await create(ALICE, TEAM_AUDIENCE)).artifact.id;
+    const bob = webClient(BOB);
+    const live = liveOf(bob);
+    await expect(bob.get(id)).rejects.toMatchObject({ kind: 'not_found' });
+    expect(
+      (await bob.list({ view: 'sharedWithMe' })).artifacts.map((a) => a.id),
+    ).not.toContain(id);
+    expect(await live.get(id)).toMatchObject({
+      kind: 'live',
+      live: { connected: false },
+    });
+    expect(
+      (await live.list({ view: 'sharedWithMe' })).artifacts.find(
+        (artifact) => artifact.id === id,
+      ),
+    ).toMatchObject({ kind: 'live', live: { connected: false } });
+    const viewerCode = live.viewerCode;
+    if (viewerCode === undefined) throw new Error('no viewer code');
+    await expect(viewerCode(id)).rejects.toMatchObject({
+      live: 'notConnected',
+    });
+    expect(await presence(id)).toBe(true);
+    expect(await live.get(id)).toMatchObject({ live: { connected: true } });
+    const handoff = await viewerCode(id);
+    expect(liveArtifactHandoffAction(id, handoff)).toBe(
+      `https://${id}.${SHARE_DOMAIN}${LIVE_ARTIFACT_HANDOFF_PATH}`,
+    );
+    expect(
+      liveArtifactHandoffAction(id, { origin: `http://${id}.${SHARE_DOMAIN}` }),
+    ).toBeNull();
+    expect(
+      liveArtifactHandoffAction(
+        '99999999-9999-4999-8999-999999999999',
+        handoff,
+      ),
+    ).toBeNull();
+    expect(await check(id, await sessionOf(handoff.code), true)).toEqual({
+      allowed: true,
+    });
+    await expect(liveOf(webClient(EVE)).get(id)).rejects.toMatchObject({
+      kind: 'not_found',
+    });
+  });
+
+  it("moves a live artifact's access through the live calls, link off first, and hands a signed-out viewer of a public link a code (CAN-10940)", async () => {
+    setOrgPublic(true);
+    const id = ok(await create(ALICE, TEAM_AUDIENCE)).artifact.id;
+    expect(await presence(id)).toBe(true);
+    const live = liveOf(webClient(ALICE));
+    expect(
+      await live.setPublic({
+        artifactId: id,
+        public: true,
+        idempotencyKey: 'p1',
+      }),
+    ).toMatchObject({ kind: 'live', public: { enabled: true } });
+    const signedOut = liveOf(webClient(null)).viewerCode;
+    if (signedOut === undefined) throw new Error('no viewer code');
+    const handoff = await signedOut(id);
+    expect(await check(id, await sessionOf(handoff.code), true)).toEqual({
+      allowed: true,
+    });
+    const moved = await live.updateAudience({
+      artifactId: id,
+      audience: ORG_AUDIENCE,
+      idempotencyKey: 'a1',
+    });
+    expect(moved).toMatchObject({ kind: 'live', shareScope: 'organization' });
+    const off = await live.setPublic({
+      artifactId: id,
+      public: false,
+      idempotencyKey: 'p2',
+    });
+    expect(off.public.enabled).toBe(false);
+    await expect(signedOut(id)).rejects.toMatchObject({ kind: 'not_found' });
+    expect(
+      await liveOf(webClient(DAVE)).takedown({
+        artifactId: id,
+        action: { type: 'take_down', reason: 'spam' },
+        idempotencyKey: 't1',
+      }),
+    ).toMatchObject({ kind: 'live', takedown: { reason: 'spam' } });
+  });
+
+  it('renames a live artifact through the web client, keeps the name when its app is shared again, and refuses others and a taken-down one (CAN-11170)', async () => {
+    const id = ok(await create(ALICE, TEAM_AUDIENCE)).artifact.id;
+    const alice = webClient(ALICE);
+    const before = await liveOf(alice).get(id);
+    expect(
+      await alice.rename({
+        artifactId: id,
+        title: 'Staging dashboard',
+        idempotencyKey: 'r1',
+      }),
+    ).toEqual({ ...before, title: 'Staging dashboard' });
+    expect(ok(await create(ALICE, TEAM_AUDIENCE))).toMatchObject({
+      created: false,
+      artifact: { id, title: 'Staging dashboard' },
+    });
+    await expect(
+      webClient(BOB).rename({
+        artifactId: id,
+        title: 'Mine now',
+        idempotencyKey: 'r2',
+      }),
+    ).rejects.toMatchObject({ kind: 'not_found' });
+    await liveOf(webClient(DAVE)).takedown({
+      artifactId: id,
+      action: { type: 'take_down', reason: 'spam' },
+      idempotencyKey: 't3',
+    });
+    await expect(
+      alice.rename({
+        artifactId: id,
+        title: 'Back again',
+        idempotencyKey: 'r3',
+      }),
+    ).rejects.toMatchObject({ code: code('takenDown') });
+    expect(artifactRow(id).title).toBe('Staging dashboard');
+  });
+
+  it("shows a live artifact's page without handing off on a plain load, offline with Try again, and taken down as a static one (CAN-10940)", async () => {
+    const id = ok(await create(ALICE, TEAM_AUDIENCE)).artifact.id;
+    const bob = webClient(BOB);
+    const offline = renderPage(bob, id, await liveOf(bob).get(id));
+    expect(offline).toContain('data-testid="live-artifact-offline"');
+    expect(offline).toContain('data-testid="live-artifact-offline-retry"');
+    expect(offline).toContain('data-testid="shared-artifact-more"');
+    expect(offline).toContain(LIVE_ARTIFACT_COPY.offlineTitle);
+    expect(await presence(id)).toBe(true);
+    const online = renderPage(bob, id, await liveOf(bob).get(id));
+    expect(online).toContain('data-live-connected="true"');
+    expect(online).toContain('data-testid="live-artifact-waiting"');
+    expect(online).toContain('role="status"');
+    expect(online).toContain(LIVE_ARTIFACT_COPY.openingLabel);
+    expect(online).not.toContain('data-testid="shared-artifact-more"');
+    expect(online).not.toContain('shared-artifact-loading');
+    expect(online).not.toContain('live-artifact-handoff');
+    expect(online).not.toContain('name="code"');
+    expect(online).not.toContain(SHARE_DOMAIN);
+    const takenDown = await liveOf(webClient(DAVE)).takedown({
+      artifactId: id,
+      action: { type: 'take_down', reason: 'spam' },
+      idempotencyKey: 't2',
+    });
+    expect(renderPage(bob, id, takenDown)).toContain(
+      'data-testid="shared-artifact-taken-down"',
+    );
+  });
+
+  it('shares a live artifact in the standard share panel, with whether the app is online and why its public link turned off (CAN-10940)', async () => {
+    const id = ok(await create(ALICE, TEAM_AUDIENCE)).artifact.id;
+    const alice = webClient(ALICE);
+    const panel = (artifact: unknown): string =>
+      renderToStaticMarkup(
+        createElement(SharedArtifactShareDialog, {
+          subject: { artifact: AnySharedArtifactSchema.parse(artifact) },
+          client: alice,
+          share: {
+            loadAccount: async () => null,
+            listTeams: async () => [],
+            listOrganizations: async () => [],
+            notify: () => undefined,
+          },
+          absoluteUrl: (path: string) => `https://example.com${path}`,
+          copyText: async () => true,
+          onArtifact: () => undefined,
+          onReload: () => undefined,
+          onUnshared: () => undefined,
+          onClose: () => undefined,
+        }),
+      );
+    const offline = panel(await liveOf(alice).get(id));
+    expect(offline).toContain('data-testid="share-artifact-panel"');
+    expect(offline).toContain('data-testid="share-artifact-live-status"');
+    expect(offline).toContain(LIVE_ARTIFACT_COPY.panelOffline);
+    expect(offline).not.toContain('share-artifact-live-public-link-off');
+    expect(await presence(id)).toBe(true);
+    expect(panel(await liveOf(alice).get(id))).toContain(
+      LIVE_ARTIFACT_COPY.panelOnline,
+    );
+    const turnedOff = AnySharedArtifactSchema.parse(
+      await liveOf(alice).get(id),
+    );
+    if (turnedOff.kind !== 'live') throw new Error('not live');
+    expect(
+      panel({
+        ...turnedOff,
+        live: {
+          ...turnedOff.live,
+          publicLinkOffForInactivityAt: new Date().toISOString(),
+        },
+      }),
+    ).toContain(LIVE_ARTIFACT_COPY.publicLinkOffForInactivity);
+    const staticId = (await publish(ALICE, TEAM_AUDIENCE)).id;
+    const staticPanel = renderToStaticMarkup(
+      createElement(SharedArtifactShareDialog, {
+        subject: {
+          artifact: ok(
+            await call(
+              ALICE,
+              'core.sharedArtifact.get',
+              { artifactId: staticId },
+              'browser',
+            ),
+          ).artifact,
+        },
+        client: alice,
+        share: {
+          loadAccount: async () => null,
+          listTeams: async () => [],
+          listOrganizations: async () => [],
+          notify: () => undefined,
+        },
+        absoluteUrl: (path: string) => `https://example.com${path}`,
+        copyText: async () => true,
+        onArtifact: () => undefined,
+        onReload: () => undefined,
+        onUnshared: () => undefined,
+        onClose: () => undefined,
+      }),
+    );
+    expect(staticPanel).toContain('data-testid="share-artifact-panel"');
+    expect(staticPanel).not.toContain('share-artifact-live-status');
+  });
+
+  it('narrows a live artifact to just me through the live calls, link off first, so only its signed-in owner opens it (CAN-10985)', async () => {
+    setOrgPublic(true);
+    const id = ok(await create(ALICE, TEAM_AUDIENCE)).artifact.id;
+    expect(await presence(id)).toBe(true);
+    const alice = webClient(ALICE);
+    const live = liveOf(alice);
+    const shared = await live.setPublic({
+      artifactId: id,
+      public: true,
+      idempotencyKey: 'jm-p1',
+    });
+    if (shared.kind !== 'live') throw new Error('not live');
+    expect(sharedArtifactAccess(shared)).toEqual({ kind: 'public' });
+    const justMeReason = (userId?: string): string | undefined =>
+      sharedArtifactShareUnavailable({
+        artifact: shared,
+        viewer: {
+          signedIn: true,
+          organizationIds: [],
+          ...(userId === undefined ? {} : { userId }),
+        },
+        personalWorkInOrganization: false,
+      }).private;
+    const creator = shared.createdBy.userId;
+    if (creator === null) throw new Error('no creator');
+    expect(justMeReason(creator)).toBeUndefined();
+    expect(justMeReason('00000000-0000-4000-8000-000000000000')).toBe(
+      SHARED_ARTIFACT_PANEL_COPY.justMeCreatorOnly,
+    );
+    expect(justMeReason()).toBe(SHARED_ARTIFACT_PANEL_COPY.justMeUnknownViewer);
+    const narrowed = await applyLiveArtifactAccess({
+      client: alice,
+      artifact: shared,
+      next: { kind: 'private' },
+      keys: new SharedArtifactAccessKeys(),
+    });
+    expect(narrowed).toMatchObject({
+      kind: 'live',
+      shareScope: 'private',
+      public: { enabled: false },
+    });
+    expect(sharedArtifactAccess(narrowed)).toEqual({ kind: 'private' });
+    const viewerCode = live.viewerCode;
+    if (viewerCode === undefined) throw new Error('no viewer code');
+    const handoff = await viewerCode(id);
+    expect(await check(id, await sessionOf(handoff.code), true)).toEqual({
+      allowed: true,
+    });
+    await expect(liveOf(webClient(BOB)).get(id)).rejects.toMatchObject({
+      kind: 'not_found',
+    });
+    const signedOut = liveOf(webClient(null)).viewerCode;
+    if (signedOut === undefined) throw new Error('no viewer code');
+    await expect(signedOut(id)).rejects.toMatchObject({ kind: 'not_found' });
+    const staticId = (await publish(ALICE, PRIVATE)).id;
+    const staticArtifact = ok(
+      await call(
+        ALICE,
+        'core.sharedArtifact.get',
+        { artifactId: staticId },
+        'browser',
+      ),
+    ).artifact;
+    expect(sharedArtifactAccess(staticArtifact)).toEqual({ kind: 'none' });
+    const rows = (offered: readonly ('private' | 'public')[]) =>
+      buildShareAccessOptions({
+        offered,
+        teams: [],
+        organizations: [],
+        current: { kind: 'none' },
+      }).map((row) => row.label);
+    expect(rows(['private', 'public'])).toEqual([
+      SHARE_PANEL_COPY.justMe,
+      SHARE_PANEL_COPY.anyoneWithLink,
+    ]);
+    expect(rows(['public'])).toEqual([SHARE_PANEL_COPY.anyoneWithLink]);
+  });
+
+  it("polishes the live share panel: You as owner, no repeated audience row, Stop sharing in the footer, and the connector's status with its reason (CAN-10985)", async () => {
+    const id = ok(await create(ALICE, PRIVATE)).artifact.id;
+    const alice = webClient(ALICE);
+    const artifact = AnySharedArtifactSchema.parse(await liveOf(alice).get(id));
+    if (artifact.kind !== 'live') throw new Error('not live');
+    const panel = (
+      liveStatus?: Parameters<
+        typeof SharedArtifactShareDialog
+      >[0]['liveStatus'],
+    ): string =>
+      renderToStaticMarkup(
+        createElement(SharedArtifactShareDialog, {
+          subject: { artifact },
+          client: alice,
+          share: {
+            loadAccount: async () => null,
+            listTeams: async () => [],
+            listOrganizations: async () => [],
+            notify: () => undefined,
+          },
+          absoluteUrl: (path: string) => `https://example.com${path}`,
+          copyText: async () => true,
+          onArtifact: () => undefined,
+          onReload: () => undefined,
+          onUnshared: () => undefined,
+          onClose: () => undefined,
+          viewer: {
+            signedIn: true,
+            organizationIds: [],
+            ...(artifact.createdBy.userId === null
+              ? {}
+              : { userId: artifact.createdBy.userId }),
+          },
+          ...(liveStatus === undefined ? {} : { liveStatus }),
+        }),
+      );
+    const html = panel();
+    expect(html).toContain('data-access="private"');
+    expect(html).toContain(SHARE_PANEL_COPY.privateStatus);
+    expect(html).toContain('data-testid="share-artifact-owner"');
+    expect(html).toContain('(you)');
+    expect(html).not.toContain('data-testid="share-artifact-audience"');
+    expect(html).toContain('data-testid="share-artifact-stop-sharing"');
+    expect(html).not.toContain('data-testid="share-artifact-settings"');
+    const connecting = panel({
+      connected: false,
+      port: 5173,
+      offlineReason: null,
+      lastConnectedAt: null,
+    });
+    expect(connecting).toContain('data-live-state="connecting"');
+    expect(connecting).toContain(LIVE_ARTIFACT_COPY.panelConnecting);
+    const online = panel({
+      connected: true,
+      port: 5173,
+      offlineReason: null,
+      lastConnectedAt: new Date().toISOString(),
+    });
+    expect(online).toContain('data-live-connected="true"');
+    expect(online).toContain(LIVE_ARTIFACT_COPY.panelOnline);
+    const stopped = panel({
+      connected: false,
+      port: 5173,
+      offlineReason: 'notListening',
+      lastConnectedAt: new Date(Date.now() - 5 * 60_000).toISOString(),
+    });
+    expect(stopped).toContain('data-live-state="offline"');
+    expect(stopped).toContain('data-offline-reason="notListening"');
+    expect(stopped).toContain(LIVE_ARTIFACT_COPY.panelOfflineTitle);
+    expect(stopped).toContain(
+      LIVE_ARTIFACT_OFFLINE_REASON_COPY.notListening(5173),
+    );
+    expect(stopped).toContain('Last online');
+  });
+
+  it("offers a live artifact's audiences in the organization selected in the sidebar, from any workspace, and none in Personal (CAN-10985)", () => {
+    const acme = '1a2b3c4d-5e6f-4a70-8b81-9c0d1e2f3a4b';
+    const globex = '6b7c8d9e-0f1a-4b2c-8d3e-4f5a6b7c8d9e';
+    const personalOrganizationId = '7c8d9e0f-1a2b-4c3d-9e4f-5a6b7c8d9e0f';
+    const loaded = {
+      account: {
+        connected: true,
+        capabilities: ['teams-v1', 'organizations-v1'],
+        hasTeam: true,
+        hasOrganization: true,
+        personalOrganizationId,
+      },
+      teams: [
+        { id: 'team-acme', name: 'Acme support', organizationId: acme },
+        { id: 'team-globex', name: 'Globex ops', organizationId: globex },
+      ],
+      organizations: [
+        { id: acme, name: 'Acme' },
+        { id: globex, name: 'Globex' },
+        { id: personalOrganizationId, name: 'Personal' },
+      ],
+      personal: false,
+    };
+    const offered = (context: WorkspaceContext | undefined) => {
+      const share = liveArtifactShareContext({
+        context,
+        personalOrganizationId,
+      });
+      const state = shareAccessOptionsFor({
+        loaded: {
+          ...loaded,
+          personal: share.context?.kind === 'personal',
+        },
+        offered: LIVE_ARTIFACT_SHARE_ACCESS,
+        current: { kind: 'none' },
+        ...(share.context === undefined ? {} : { context: share.context }),
+      });
+      if (state.status !== 'ready') throw new Error(state.status);
+      return {
+        publicLinkOrganizationId: share.publicLinkOrganizationId,
+        rows: state.options.map((row) =>
+          row.access.kind === 'team' || row.access.kind === 'organization'
+            ? `${row.access.kind}:${row.access.target.id}`
+            : row.access.kind,
+        ),
+      };
+    };
+    expect(offered({ kind: 'organization', organizationId: acme })).toEqual({
+      publicLinkOrganizationId: acme,
+      rows: ['private', 'team:team-acme', `organization:${acme}`, 'public'],
+    });
+    expect(offered({ kind: 'organization', organizationId: globex })).toEqual({
+      publicLinkOrganizationId: globex,
+      rows: ['private', 'team:team-globex', `organization:${globex}`, 'public'],
+    });
+    for (const personal of [
+      { kind: 'personal' } as const,
+      { kind: 'organization', organizationId: personalOrganizationId } as const,
+    ])
+      expect(offered(personal)).toEqual({
+        publicLinkOrganizationId: null,
+        rows: ['private', 'public'],
+      });
+  });
+
+  it("offers the in-app browser's live artifact Share for a localhost page on any port, and no other page (CAN-10940)", () => {
+    expect(liveArtifactPagePort('http://localhost:5173/app')).toBe(5173);
+    expect(liveArtifactPagePort('http://127.0.0.1:3000')).toBe(3000);
+    expect(liveArtifactPagePort('http://[::1]:8080/')).toBe(8080);
+    expect(liveArtifactPagePort('http://app.localhost:4000')).toBe(4000);
+    expect(liveArtifactPagePort('http://localhost/')).toBe(80);
+    expect(liveArtifactPagePort('https://example.com:5173')).toBeNull();
+    expect(liveArtifactPagePort('file:///tmp/index.html')).toBeNull();
+    expect(liveArtifactPagePort('http://10.0.0.2:5173')).toBeNull();
+  });
+  it('lists a live artifact for a phone without its port or device, and has no content for it (CAN-11169)', async () => {
+    allowOnPhones(ALICE, BOB, EVE);
+    const id = ok(await create(ALICE, TEAM_AUDIENCE)).artifact.id;
+    await presence(id);
+    for (const [user, view] of [
+      [ALICE, 'mine'],
+      [BOB, 'sharedWithMe'],
+    ] as const) {
+      const listed = (await phone(user, 'list', `view=${view}`)).json();
+      const read = (await phone(user, 'artifact', id)).json();
+      expect(listed.artifacts).toHaveLength(1);
+      for (const seen of [listed.artifacts[0], read]) {
+        const artifact = LiveArtifactSchema.parse(seen);
+        expect(artifact.id).toBe(id);
+        expect(artifact.live.connected).toBe(true);
+        expect(artifact.live.source).toBeUndefined();
+      }
+    }
+    for (const route of ['content', 'poster'] as const) {
+      const refused = await phone(BOB, route, id);
+      expect([refused.status, refused.json()]).toEqual([
+        404,
+        { error: { code: code('live.noContent') } },
+      ]);
+    }
+    expect((await phone(EVE, 'artifact', id)).status).toBe(404);
+  });
+
+  it('opens a live app for a person it is shared with, and removing them ends their session (CAN-10986)', async () => {
+    const id = ok(await create(ALICE, TEAM_AUDIENCE)).artifact.id;
+    await presence(id);
+    expect(refusal(await viewerCode(CAROL, id))).toEqual({ kind: 'not_found' });
+    const [person] = ok(
+      await call(ALICE, 'core.sharedArtifact.viewer.add', {
+        artifactId: id,
+        emails: ['user3@example.com'],
+      }),
+    ).people;
+    const carolSession = await open(CAROL, id);
+    expect(fakeStore.t.sharedArtifactGrant[0]?.acceptedAt).toBeInstanceOf(Date);
+    const bobSession = await open(BOB, id);
+
+    ok(
+      await call(ALICE, 'core.sharedArtifact.viewer.remove', {
+        artifactId: id,
+        personId: person.id,
+      }),
+    );
+    const endedFor = (userId: number) =>
+      fakeStore.t.sharedArtifactLiveViewerSession
+        .filter((s) => s.viewerUserId === userId)
+        .map((s) => s.endedAt !== null);
+    expect(endedFor(CAROL)).toEqual([true]);
+    expect(endedFor(BOB)).toEqual([false]);
+    expect((await check(id, carolSession)).allowed).toBe(false);
+    expect(await check(id, bobSession)).toEqual({ allowed: true });
+    expect(refusal(await viewerCode(CAROL, id))).toEqual({ kind: 'not_found' });
   });
 });

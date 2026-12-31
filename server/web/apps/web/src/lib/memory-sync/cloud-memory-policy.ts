@@ -14,22 +14,13 @@ export interface CloudMemoryAdmissionFence {
   readonly clientRequestId: string;
   readonly coreTurnId: string;
   readonly coreTurnRevision: number;
-  /** Current Core run source, read at admission rather than stored at acceptance. */
   readonly coreSourceKey: string;
   readonly coreMessageId: string;
 }
 
-/**
- * Server-owned admission facts, never request or model params. The admission
- * adapter must bind them to the accepted turn, not lastTurnSenderUserId (which
- * can describe an earlier turn). Unknown project identity is NOT no project.
- * CAN-5640 supplies this adapter and the sandbox qualification before delivery.
- */
 export interface CloudMemoryAdmission {
-  /** Evidence for rechecking the exact turn under database locks. */
   readonly fence?: CloudMemoryAdmissionFence;
   readonly chatKind: 'normal' | 'code' | 'unknown';
-  /** Accepted execution engine; never infer it from chat kind or selected model. */
   readonly engine: 'tool-loop' | 'harness' | 'unknown';
   readonly ownerUserId: number;
   readonly actorUserId: number | null;
@@ -41,14 +32,7 @@ export interface CloudMemoryAdmission {
     | { readonly kind: 'none' }
     | { readonly kind: 'tracked'; readonly projectId: string }
     | { readonly kind: 'unresolved' };
-  /** Current saved work owner's organization, not a preferred membership. */
   readonly organizationId: number | null;
-  /**
-   * False until HOME/files, provider context, restores and all sibling sessions
-   * are qualified for this owner and consent generation. A denial requires the
-   * caller to stop generation until old context is withdrawn, not just omit a
-   * new prompt block. The trusted adapter qualifies fresh exclusive roots only.
-   */
   readonly isolatedForCurrentOwner: boolean;
 }
 
@@ -66,7 +50,6 @@ export type CloudMemoryScopeRow = Prisma.MemoryScopeGetPayload<{
   select: typeof CLOUD_MEMORY_SCOPE_SELECT;
 }>;
 
-/** One row establishes consent and modes for the same authorization revision. */
 export const CLOUD_MEMORY_SETTINGS_SELECT = {
   id: true,
   revision: true,
@@ -107,7 +90,6 @@ export type CloudMemoryReadAuthorization = Extract<
   { kind: 'allowed' }
 >;
 
-/** A decision is admission-local and must never be reused by another turn. */
 export async function resolveCloudMemoryScope(
   admission: CloudMemoryAdmission,
 ): Promise<CloudMemoryDecision> {
@@ -143,7 +125,6 @@ export async function resolveCloudMemoryScope(
   }
 }
 
-/** Database-only scope policy for admission already checked by the caller. */
 export async function resolveCloudMemoryScopeWithSettings(
   admission: CloudMemoryAdmission,
   settings: CloudMemorySettingsSnapshot | null,
@@ -178,7 +159,6 @@ export async function resolveCloudMemoryScopeWithSettings(
         access.workspace.ownerOrganizationId !== admission.organizationId
       )
         return { kind: 'none', reason: 'project' };
-      // Undefined is unknown policy, not an implicit public-memory project.
       if (access.workspace.privateMemory !== false)
         return { kind: 'none', reason: 'private-memory' };
       if (
@@ -225,7 +205,6 @@ export async function resolveCloudMemoryScopeWithSettings(
       ),
     };
   } catch {
-    // Includes settings, membership, project policy and scope lookup failures.
     return { kind: 'none', reason: 'policy-unavailable' };
   }
 }

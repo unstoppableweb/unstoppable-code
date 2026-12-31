@@ -29,39 +29,8 @@ import {
   requireOrganizationMembership,
 } from './tracked-workspace-service';
 
-/**
- * A member's private multi-repository organization project (CAN-3532).
- *
- * The desktop converts a member's Personal multi-repo project in place when
- * every repository in it belongs to one organization. This creates the
- * definition that project binds to, following the member-project model of
- * CAN-3453: created by the member, `source=MEMBER`, `visibility=PRIVATE`, a
- * self grant, and the per-member cap rather than the organization's shared
- * budget.
- *
- * The member never names a repository. They name, for each of their
- * checkouts, the organization project whose repository it is, and the
- * definition gets copies of those projects' repositories. Each project must
- * be one the member can use: an ACTIVE, organization-visible,
- * single-repository local code project of this organization. So a member can
- * only ever gather repositories the organization already holds, and never
- * attach another organization's repository or one the organization does not
- * have.
- *
- * Idempotent per member, organization and local workspace: a
- * `CREATE_DEFINITION` workspace operation is the receipt, so a retry returns
- * the same definition. A retry whose repositories changed updates them while
- * no device holds the definition.
- *
- * A member's Create new multi-repo project (CAN-3546) starts with no
- * repositories; its settings then add and remove them, and each change
- * replaces the definition's repositories through
- * {@link updateMemberMultiRepoOrgProjectRepositories} under the same rule.
- */
-
 const IDEMPOTENCY_PREFIX = 'member-multi-repo:';
 
-/** The repository columns copied from an organization project. */
 const REPOSITORY_COPY_SELECT = {
   provider: true,
   host: true,
@@ -100,11 +69,6 @@ interface ValidatedRequest {
   repositoryProjectIds: string[];
 }
 
-/**
- * Up to the per-create limit of project ids, possibly none: a project created
- * from Add project gets its repositories afterwards (CAN-3546). One copy per
- * project, in the local project's repository order.
- */
 function validateRepositoryProjectIds(ids: unknown): string[] {
   if (
     !Array.isArray(ids) ||
@@ -150,7 +114,6 @@ function validate(
   };
 }
 
-/** The repository of one organization project the member may gather. */
 async function organizationRepository(
   tx: Prisma.TransactionClient,
   actor: { id: number },
@@ -207,7 +170,6 @@ function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
-/** The repositories of these organization projects, without duplicates. */
 async function gatherRepositories(
   tx: Prisma.TransactionClient,
   actor: { id: number },
@@ -236,7 +198,6 @@ async function gatherRepositories(
   };
 }
 
-/** Replace a definition's repositories with these copies, in order. */
 async function replaceRepositories(
   tx: Prisma.TransactionClient,
   trackedWorkspaceId: number,
@@ -310,8 +271,6 @@ export async function createMemberMultiRepoOrgProject(
     if (receipt !== null && reusable) {
       definition = receipt.trackedWorkspace;
       if (receipt.requestDigest !== requestDigest) {
-        // The local project's repositories changed since the first attempt.
-        // Only a definition no device holds may follow it.
         const held = await tx.workspaceInstance.count({
           where: {
             trackedWorkspaceId: definition.id,
@@ -412,8 +371,6 @@ export async function createMemberMultiRepoOrgProject(
           },
         });
       } else {
-        // The definition the receipt named was archived or deleted since
-        // (ending membership archives private projects): start again.
         await tx.workspaceOperation.update({
           where: { id: receipt.id },
           data: {
@@ -442,16 +399,6 @@ export async function createMemberMultiRepoOrgProject(
   }, 'Another member project is being created');
 }
 
-/**
- * Replace the repositories of the caller's own member multi-repo project
- * (CAN-3546), after its local project gained or lost one in settings. Only
- * the member who created it may, while they are still a member of its
- * organization; anyone else gets a 404. Every id must name a project whose
- * repository the organization holds, exactly as on create, or nothing
- * changes (`409 repository_mismatch`). A device may hold the definition:
- * that device is the one whose local project changed. Sending the current
- * repositories again changes nothing.
- */
 export async function updateMemberMultiRepoOrgProjectRepositories(
   actor: { id: number },
   projectId: string,
@@ -521,8 +468,6 @@ export async function updateMemberMultiRepoOrgProjectRepositories(
     );
     if (currentDigest !== requestDigest) {
       await replaceRepositories(tx, access.workspace.id, gathered);
-      // Keep the create receipt in step, so a create retried for the same
-      // local project returns this definition instead of conflicting.
       await tx.workspaceOperation.updateMany({
         where: {
           trackedWorkspaceId: access.workspace.id,

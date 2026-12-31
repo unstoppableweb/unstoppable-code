@@ -1,6 +1,3 @@
-// A gate must never be re-entered from a task that already holds one of its
-// slots. Waiting on the same gate from inside that task can self-deadlock.
-
 const DEFAULT_DB_QUERY_CONCURRENCY = 6;
 
 export interface ConcurrencyGate {
@@ -44,7 +41,6 @@ export function createConcurrencyGate(limit: number): ConcurrencyGate {
   };
 }
 
-/** Default bound for database query fan-out, read fresh for each caller. */
 export function defaultQueryConcurrency(): number {
   const configured = Number(process.env.CANOPY_DB_QUERY_CONCURRENCY);
   return Number.isFinite(configured) && configured > 0
@@ -52,7 +48,6 @@ export function defaultQueryConcurrency(): number {
     : DEFAULT_DB_QUERY_CONCURRENCY;
 }
 
-/** Pass-through gate for callers that intentionally do not bound work. */
 export const UNBOUNDED_GATE: ConcurrencyGate = {
   run<T>(task: () => Promise<T>): Promise<T> {
     return task();

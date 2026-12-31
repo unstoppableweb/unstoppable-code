@@ -1,24 +1,3 @@
-// ---------------------------------------------------------------------------
-// Repository project provisioning (REG-3021): Core project, template, mount
-// and command convergence. Server-only. A multi-repo project (REG-3023) has
-// one Core project and one mount per repository row (the root, then each
-// canopy.json child, `sortOrder` = ordinal) in its one template. Each row
-// carries its own command lists: a manifest project gives the root the
-// snapshot's composed commands and every child none; a combined
-// (COMPOSITION) project gives each repository its frozen ones.
-//
-// Each resource is adopted when it already exists exactly as expected and
-// created otherwise; its id is persisted under the fenced lease as soon as it
-// is known, and a later run resumes from the stored ids. Core's mutations are
-// not idempotent by request (a template name collision is an uncoded 500, a
-// duplicate mount is 409 MOUNT_PATH_OVERLAP, a project is keyed by source and
-// the repository's CURRENT fullName), so after any error from a mutation, a
-// timeout included, the service re-reads once and adopts only an exact match:
-// several calls may happen across ambiguous answers and crashes, but they
-// converge on one durable project, template and mount. Nothing is deleted as
-// compensation and nothing here creates a sandbox, session or VM.
-// ---------------------------------------------------------------------------
-
 import { CoreApiError } from '@/lib/agentic-core/core-facade';
 import { isUuid } from '@/lib/uuid';
 import type { CloudManifestCommand } from './cloud-manifest';
@@ -42,26 +21,17 @@ import type {
   CloudCoreSandboxTemplateMountDetail,
 } from './core-wire';
 
-/** The runtime every repository template is created with (Core's default). */
 const CLOUD_REPOSITORY_TEMPLATE_RUNTIME = 'node24';
 
-/** The plaintext environment every repository template carries, exactly. */
 const CLOUD_REPOSITORY_TEMPLATE_ENV: Readonly<Record<string, string>> =
   Object.freeze({ IS_UNSTOPPABLE_CLOUD_SANDBOX: '1' });
 
-/** The first row: a manifest project's root, a combination's first repository. */
 const ROOT_ORDINAL = 0;
 
-/**
- * Revision 1 of a project's template, named deterministically so a lost
- * create is found again by name. Templates are immutable after READY; a later
- * layout must be a new, explicitly migrated revision.
- */
 function cloudRepositoryTemplateName(workspaceExternalId: string): string {
   return `canopy-cloud-git:${workspaceExternalId}:r1`;
 }
 
-/** What convergence reads of a frozen repository identity. */
 type RepositoryIdentity = Pick<
   CloudRepositoryResolvedIdentity,
   | 'installationId'
@@ -71,33 +41,22 @@ type RepositoryIdentity = Pick<
   | 'repoName'
 >;
 
-/** One repository row, in ordinal order (`sortOrder` = ordinal). */
 export interface CoreConvergenceRepository {
   readonly ordinal: number;
   readonly identity: RepositoryIdentity;
-  /** The row's mount directory, mounted at `sortOrder` = ordinal. */
   readonly subdirectoryName: string;
   readonly coreProjectId: string | null;
   readonly coreMountId: string | null;
-  /** This mount's exact command lists (empty lists included). */
   readonly setupCommands: readonly CloudManifestCommand[];
   readonly teardownCommands: readonly CloudManifestCommand[];
 }
 
-/** What one convergence pass works from: frozen rows and stored ids. */
 export interface CoreConvergenceTarget {
   readonly workspaceExternalId: string;
   readonly coreSandboxTemplateId: string | null;
-  /** Every row in ordinal order, ordinal 0 first. */
   readonly repositories: readonly CoreConvergenceRepository[];
 }
 
-/**
- * The run a convergence pass needs: Core, the tenancy, a fence before every
- * mutation (`checkpoint`, which also re-reads the installation's current
- * source) and set-once recording of every Core id. A creation run holds its
- * attempt's lease; a combined project's provisioning fences on its own row.
- */
 export interface CoreConvergenceRun {
   readonly deps: { readonly core: CloudRepositoryCorePort };
   readonly account: CloudRepositoryCoreAccount;
@@ -109,14 +68,8 @@ export interface CoreConvergenceRun {
   recordCoreResources(resources: CloudRepositoryCoreResources): Promise<void>;
 }
 
-// ---------------------------------------------------------------------------
-// Core failures
-// ---------------------------------------------------------------------------
-
 type CoreFailure =
-  /** A 5xx, timeout or transport failure: the call may have taken effect. */
   | { readonly kind: 'unknown' }
-  /** A 4xx: Core refused and changed nothing. */
   | {
       readonly kind: 'refused';
       readonly status: number;
@@ -143,7 +96,6 @@ function templateConflict(): CloudRepositoryTypedFailure {
   return repositoryFailure('cloud-repository-template-conflict');
 }
 
-/** Core's installation/access refusals in the connection/repository vocabulary. */
 function refusalFailure(
   failure: Extract<CoreFailure, { kind: 'refused' }>,
   notFound: () => CloudRepositoryTypedFailure,
@@ -166,7 +118,6 @@ function failureOf(
     : provisioningFailed();
 }
 
-/** A Core read; reads are repeated freely by a later retry. */
 async function coreRead<T>(
   run: CoreConvergenceRun,
   read: (core: CloudRepositoryCorePort, accountId: string) => Promise<T>,
@@ -180,11 +131,6 @@ async function coreRead<T>(
   }
 }
 
-/**
- * A Core mutation, after the full fence and the target check of the
- * repository it is for (the root's for the template); never throws Core's
- * error.
- */
 async function coreMutation<T>(
   run: CoreConvergenceRun,
   identity: RepositoryIdentity,
@@ -216,10 +162,6 @@ function rootOf(target: CoreConvergenceTarget): CoreConvergenceRepository {
   return root;
 }
 
-// ---------------------------------------------------------------------------
-// Project
-// ---------------------------------------------------------------------------
-
 function fullNameOf(identity: RepositoryIdentity): string {
   return `${identity.ownerLogin}/${identity.repoName}`;
 }
@@ -244,11 +186,6 @@ async function findCoreRepository(
   );
 }
 
-/**
- * Core's view of the frozen repository, by GitHub's stable id (one refresh
- * when absent). Core keys projects by the CURRENT fullName, so a name that no
- * longer matches the frozen identity is never handed to the create.
- */
 async function coreRepositoryFor(
   run: CoreConvergenceRun,
   identity: RepositoryIdentity,
@@ -262,8 +199,6 @@ async function coreRepositoryFor(
   if (repository.fullName !== fullNameOf(identity)) {
     throw repositoryFailure('cloud-repository-identity-changed');
   }
-  // The create route takes Core's repository UUID only; anything else is a
-  // contract violation, never an ambiguous answer to recover from.
   if (!isUuid(repository.externalId)) {
     throw new Error('Core repository id is not a UUID');
   }
@@ -292,9 +227,6 @@ async function convergeProject(
   const { identity } = row;
   let created = await createProject(run, identity);
   if (!created.ok && created.failure.kind === 'unknown') {
-    // One bounded re-read, then the idempotent create once more. It can only
-    // answer the source + fullName project, and the re-read just confirmed
-    // that fullName is still the frozen one.
     created = await createProject(run, identity);
   }
   if (!created.ok) {
@@ -315,16 +247,10 @@ async function convergeProject(
   return project.externalId;
 }
 
-// ---------------------------------------------------------------------------
-// Template and mount validation
-// ---------------------------------------------------------------------------
-
 interface ExpectedMount {
   readonly projectId: string;
   readonly subdirectoryName: string;
-  /** The row's ordinal. */
   readonly sortOrder: number;
-  /** The stored mount, when one is; any id is acceptable before that. */
   readonly mountId: string | null;
 }
 
@@ -373,13 +299,6 @@ function isExpectedMount(
   );
 }
 
-/**
- * Per expected mount, the template's mount that is exactly it, or null when
- * it has none yet (and none is stored). Every mount must be an expected one.
- * Any other account scope, name, runtime, billing profile, environment,
- * persistence, file (Core rejects files at or under a root project anyway)
- * or mount is a conflicting setup this project must not adopt.
- */
 function inspectTemplate(
   run: CoreConvergenceRun,
   target: CoreConvergenceTarget,
@@ -401,7 +320,6 @@ function inspectTemplate(
     }
     return mount ?? null;
   });
-  // Expected mounts differ by directory, so each matches at most one mount.
   if (found.filter((mount) => mount !== null).length !== mounts.length) {
     throw templateConflict();
   }
@@ -415,14 +333,9 @@ function readTemplate(
   return coreRead(
     run,
     (core, accountId) => core.getSandboxTemplate(accountId, templateId),
-    // Gone, soft-deleted or another account's: never this project's template.
     templateConflict,
   );
 }
-
-// ---------------------------------------------------------------------------
-// Template
-// ---------------------------------------------------------------------------
 
 async function findTemplateByName(
   run: CoreConvergenceRun,
@@ -462,14 +375,8 @@ async function createTemplate(
   if (failure.kind === 'refused' && failure.status !== 409) {
     throw refusalFailure(failure, provisioningFailed);
   }
-  // A duplicate or an unknown outcome: one bounded re-read, never a second
-  // create and never an invented revision.
   const found = await findTemplateByName(run, name);
   if (found !== null) return found;
-  // Only Core's coded 409 says the name is taken. An uncoded 500 is how Core
-  // answers a soft-deleted template's reserved name, but also a transient
-  // failure; the two are indistinguishable, so it stays a failure Retry setup
-  // is offered for and never strands the project as a conflict.
   throw failure.kind === 'refused' ? templateConflict() : provisioningFailed();
 }
 
@@ -499,11 +406,6 @@ async function convergeTemplate(
   return { templateId, mounts };
 }
 
-// ---------------------------------------------------------------------------
-// Mount
-// ---------------------------------------------------------------------------
-
-/** Create mount `index` of `expected` (the others as known so far). */
 async function createMount(
   run: CoreConvergenceRun,
   target: CoreConvergenceTarget,
@@ -530,8 +432,6 @@ async function createMount(
   if (failure.kind === 'refused' && failure.status !== 409) {
     throw refusalFailure(failure, templateConflict);
   }
-  // Overlap (even for an exact duplicate) or an unknown outcome: re-read and
-  // adopt only an exact match.
   const mount = inspectTemplate(
     run,
     target,
@@ -542,10 +442,6 @@ async function createMount(
   if (mount !== null) return mount.externalId;
   throw failure.kind === 'refused' ? templateConflict() : provisioningFailed();
 }
-
-// ---------------------------------------------------------------------------
-// Commands
-// ---------------------------------------------------------------------------
 
 function commandsMatch(
   actual: readonly CloudCoreSandboxTemplateCommand[],
@@ -569,7 +465,6 @@ function commandsMatch(
 
 type CommandList = 'setup' | 'teardown';
 
-/** A row's own command list. */
 function commandsFor(
   row: CoreConvergenceRepository,
   list: CommandList,
@@ -612,23 +507,11 @@ async function replaceCommands(
           commands,
         ),
   );
-  // An unknown outcome is settled by the verification read that follows.
   if (!replaced.ok && replaced.failure.kind === 'refused') {
     throw refusalFailure(replaced.failure, templateConflict);
   }
 }
 
-// ---------------------------------------------------------------------------
-// The pass
-// ---------------------------------------------------------------------------
-
-/**
- * Converge every row's Core project, the template (revision 1), every row's
- * mount and both of its frozen command lists (empty lists included), then
- * re-read the template and
- * verify every invariant. The caller publishes READY only after this
- * resolves.
- */
 export async function convergeCoreResources(
   run: CoreConvergenceRun,
   target: CoreConvergenceTarget,

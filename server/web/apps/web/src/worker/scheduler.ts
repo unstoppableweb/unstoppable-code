@@ -1,14 +1,3 @@
-/**
- * The self-host scheduler (CAN-7962): `node dist/scheduler.js` runs the
- * public scheduled jobs in-process, on the manifest's schedules or the
- * `CANOPY_SCHEDULE_<JOB>` overrides. Hosted deployments run the same jobs as
- * Helm CronJobs, so it refuses to start under the hosted profile. See
- * docs/web-scheduled-jobs.md.
- *
- * Built by `build:worker:scheduler`; the scheduler bundle golden
- * (`docker/scheduler-bundle.test.mjs`) loads every module it and its jobs
- * import, as the image ships them.
- */
 import { safeErrorMeta } from '@canopy/backend-logging';
 import { writeFile } from 'node:fs/promises';
 import { assertBootEnv, BootEnvError } from '@/lib/config/boot-check';
@@ -28,14 +17,12 @@ import { createWorkerShutdown, installWorkerProcessHandlers } from './shutdown';
 
 const HEARTBEAT_FILE = '/tmp/heartbeat';
 const HEARTBEAT_INTERVAL_MS = 30_000;
-/** Fixed, so no setting is needed: running jobs get 30s, cleanup 5s. */
 const SHUTDOWN_DRAIN_MS = 30_000;
 const SHUTDOWN_CLEANUP_MS = 5_000;
 const LAUNCH_DARKLY_READY_TIMEOUT_MS = 5_000;
 
 const logger = loggerFor('scheduler');
 
-/** A startup problem already reported to the operator. */
 class SchedulerStartupError extends Error {
   override readonly name = 'SchedulerStartupError';
 }
@@ -86,15 +73,11 @@ function logPlan(plan: SchedulePlan): void {
   });
 }
 
-/** Steps 1–4: the environment, the profile, the boot check and the plan. */
 async function resolveStartupPlan(
   env: NodeJS.ProcessEnv,
 ): Promise<SchedulePlan> {
   const { ensureDatabaseUrl } = await import('../../docker/database-url.mjs');
   ensureDatabaseUrl(env, env.CANOPY_SECRET_FILES_DIR);
-  // Before the boot check, so a hosted environment gets this message rather
-  // than a list of missing settings. An unknown profile falls through to the
-  // boot check, which names it.
   if (parseProfile(env) === 'hosted') {
     report(
       `refusing to start: the scheduler runs only when ${PROFILE_SETTING}=selfhost. Hosted deployments run scheduled jobs as Helm CronJobs.`,
@@ -183,7 +166,6 @@ export async function runScheduler(): Promise<void> {
     });
 
   try {
-    // Jobs evaluate flags; don't judge the first runs against defaults.
     const flags = await import('@/lib/feature-flags/server');
     if (flags.isLaunchDarklyConfigured()) {
       launchDarklyLoaded = true;
@@ -198,8 +180,6 @@ export async function runScheduler(): Promise<void> {
     if (shutdown.signal.aborted) return;
     scheduler.start();
     await writeHeartbeat();
-    // Ref'd: while every job waits for its slot, this keeps the process up.
-    // It shows the process is alive, not that jobs succeed.
     heartbeatTimer = setInterval(() => {
       void writeHeartbeat();
     }, HEARTBEAT_INTERVAL_MS);

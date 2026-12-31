@@ -1,42 +1,3 @@
-// ---------------------------------------------------------------------------
-// Immutable repository manifest snapshot (REG-3021 A4). Server-only: it hashes
-// with node:crypto and reads through the GitHub user-token transport.
-//
-// The repository's project configuration file (`canopy.json` and its brand
-// variants) is read once, at one resolved default-branch commit, and compiled
-// into a normalized snapshot that is persisted with the workspace. Retries and
-// the later template write (A7) use the stored snapshot; nothing re-reads the
-// mutable branch or the file.
-//
-// Only a deliberately small subset of the manifest runs in cloud: the `setup`
-// and `teardown` scripts, compiled to the command fields Core's template
-// setup/teardown DTO carries. Anything cloud cannot honour is refused with a
-// typed reason instead of being translated into different behaviour:
-// unbounded (`null`) timeouts, a custom shell, and teardown timeouts above
-// Core's ceiling. Interactive lifecycle scripts and non-lifecycle scripts
-// become visible warnings, never silent drops.
-//
-// Multi-repository manifests (`repos`, REG-3023) are refused unless the caller
-// opens the multi-repo switch. Open, the root manifest's `before-setup`,
-// `after-setup`, `before-teardown` and `after-teardown` and each child's
-// effective `setup`/`teardown` (the root's `repos[i].scripts` override, else
-// the child's own manifest) are composed into one ordered setup list and one
-// teardown list for the root mount, as desktop runs them (the root's plain
-// `setup` and `teardown` never run); child commands run in `repos/<id>` with
-// the brand's
-// `*_WORKSPACE_CHILD_REPO_ID` set. Such snapshots are `schemaVersion: 2`;
-// single-repository snapshots stay `schemaVersion: 1`.
-//
-// This is a behavioural re-statement of the desktop parser
-// (`packages/desktop-shared/src/node/lib/canopy-json.ts` and `scripts.ts`),
-// kept separate because web cannot import desktop-shared. The snapshot pins
-// configuration only; it does not pin the eventual checkout (REG-3022 must
-// pass the stored commit through its checkout contract).
-//
-// Never log or return manifest contents: warnings carry script names only,
-// and failures carry the fixed copy plus the commit and hash as diagnostics.
-// ---------------------------------------------------------------------------
-
 import { createHash } from 'node:crypto';
 import {
   isCanopyJsonId,
@@ -60,19 +21,8 @@ import {
 } from './cloud-repository-contracts';
 import { CloudRepositoryError } from './cloud-repository-errors';
 
-// ---------------------------------------------------------------------------
-// Snapshot contract
-// ---------------------------------------------------------------------------
-
 export const CLOUD_MANIFEST_SNAPSHOT_SCHEMA_VERSION = 1;
 
-/**
- * One compiled lifecycle command. Core runs a command without `cwd` in the
- * mount directory, which is the manifest's repository-root semantics; only a
- * child's command in a multi-repo snapshot has one, exactly `repos/<id>`.
- * `continueOnError` is always false: manifests have no such option, so a
- * failing command fails the step.
- */
 export type CloudManifestCommand = {
   command: string;
   timeoutMs: number;
@@ -83,28 +33,19 @@ export type CloudManifestCommand = {
 export type CloudManifestWarning = {
   code: CloudRepositoryWarningCode;
   scriptName: string;
-  /** The child a multi-repo warning is about; absent for the root. */
   repoId?: string;
 };
 
-/**
- * A child repository of a multi-repo manifest, checked out at `repos/<id>`.
- * A type, not an interface, so the snapshot stays assignable to Prisma JSON.
- */
 export type CloudManifestChildRepo = {
   id: string;
   name: string;
-  /** Owner and repository as the manifest URL names them. */
   ownerLogin: string;
   repoName: string;
 };
 
 type CloudManifestSnapshotFields = {
-  /** The resolved default-branch commit the manifest was read at. */
   commitSha: string;
-  /** The candidate file name that existed; null when no manifest exists. */
   fileName: string | null;
-  /** SHA-256 hex of the raw file bytes; null when no manifest exists. */
   hash: string | null;
   present: boolean;
   setupCommands: readonly CloudManifestCommand[];
@@ -112,11 +53,6 @@ type CloudManifestSnapshotFields = {
   warnings: readonly CloudManifestWarning[];
 };
 
-/**
- * Version 1 is a single-repository manifest. Version 2 is a multi-repo root
- * whose commands are already composed for the root mount; its `repos` lists
- * the children (never empty) and its file, hash and presence are the root's.
- */
 export type CloudManifestSnapshot =
   | ({ schemaVersion: 1 } & CloudManifestSnapshotFields)
   | ({
@@ -124,60 +60,26 @@ export type CloudManifestSnapshot =
       repos: readonly CloudManifestChildRepo[];
     } & CloudManifestSnapshotFields);
 
-/** Core's runtime fallback for a command without a timeout (5 minutes). */
 export const CLOUD_MANIFEST_DEFAULT_TIMEOUT_MS = 300_000;
 
-/**
- * The desktop parser's `MAX_SCRIPT_TIMEOUT_SECONDS`. Core's setup-command DTO
- * has no timeout maximum (a 32-bit millisecond column holds 2,000,000 s), so
- * setup keeps the desktop bound.
- */
 export const CLOUD_MANIFEST_MAX_TIMEOUT_SECONDS = 2_000_000;
 
-/**
- * Core composes all of a sandbox's teardown commands into one script whose
- * timeout is 5 s plus each command's seconds, and refuses a script above one
- * hour (3,600,000 ms, `SANDBOX_TEARDOWN_TIMEOUT_TOO_LARGE`). 3,595 s is the
- * most a single teardown command can request. Larger values are refused, not
- * clamped.
- */
 export const CLOUD_MANIFEST_MAX_TEARDOWN_TIMEOUT_SECONDS = 3_595;
 
-/** Core's teardown script ceiling and the allowance it adds to the commands. */
 export const CORE_TEARDOWN_MAX_TOTAL_MS = 3_600_000;
 export const CORE_TEARDOWN_OVERHEAD_MS = 5_000;
 
-/** Children per multi-repo manifest: Core caps checkout overrides at 16. */
 export const CLOUD_MANIFEST_MAX_CHILD_REPOS = 15;
 
-/**
- * Longest child id: `workspace/repos/<id>` must fit the repository row's
- * 255-character subdirectory column. Desktop has no such bound.
- */
 export const CLOUD_MANIFEST_MAX_CHILD_REPO_ID_LENGTH = 100;
 
-/**
- * Bounds how many scripts one manifest may declare, so the persisted
- * snapshot (one warning per unscheduled script) stays small whatever the file
- * holds. The desktop parser has no such bound.
- */
 export const CLOUD_MANIFEST_MAX_SCRIPTS = 100;
 
-/**
- * The most warnings a v2 snapshot can hold: the root manifest, each child's
- * override and own manifest (one warning per script each), and `.gitignore`.
- */
 const MULTI_REPO_MAX_WARNINGS =
   CLOUD_MANIFEST_MAX_SCRIPTS * (1 + 2 * CLOUD_MANIFEST_MAX_CHILD_REPOS) + 1;
 
-/** Matches the persisted warning's script-name bound in the A2 contract. */
 const SCRIPT_NAME_MAX_LENGTH = 255;
 
-// ---------------------------------------------------------------------------
-// Failure vocabulary
-// ---------------------------------------------------------------------------
-
-/** Why a manifest's content was refused. */
 export type CloudManifestFailureReason =
   | 'invalid-json'
   | 'not-an-object'
@@ -188,7 +90,6 @@ export type CloudManifestFailureReason =
   | 'invalid-repos'
   | 'unsupported-repos';
 
-/** Why a candidate that exists could not be read as manifest text. */
 export type CloudManifestFileFailureReason =
   | 'not-a-file'
   | 'unsupported-encoding'
@@ -205,11 +106,6 @@ type CloudManifestErrorCode = Extract<
   | 'cloud-repository-multi-repo-unsupported'
 >;
 
-/**
- * The typed error each reason surfaces as: unsupported options and children
- * and multi-repo manifests (switch closed) have their own codes; everything
- * else is an unreadable manifest.
- */
 export function cloudManifestFailureCode(
   reason: CloudManifestReadFailureReason,
 ): CloudManifestErrorCode {
@@ -225,10 +121,6 @@ export function cloudManifestFailureCode(
   return 'cloud-repository-manifest-invalid';
 }
 
-// ---------------------------------------------------------------------------
-// Parsing and compiling
-// ---------------------------------------------------------------------------
-
 export type CloudManifestScripts = {
   setupCommands: readonly CloudManifestCommand[];
   teardownCommands: readonly CloudManifestCommand[];
@@ -239,13 +131,8 @@ export type CloudWorkspaceManifestParseResult =
   | ({ ok: true } & CloudManifestScripts)
   | { ok: false; reason: CloudManifestFailureReason };
 
-/** The child scripts a root `repos[i].scripts` override can replace. */
 export type CloudManifestChildScriptName = 'setup' | 'teardown';
 
-/**
- * A root's overrides of one child's scripts. A present key replaces the
- * child's own script; null runs nothing (disabled, or skipped as interactive).
- */
 export type CloudManifestScriptOverrides = Partial<
   Record<CloudManifestChildScriptName, CloudManifestCommand | null>
 >;
@@ -254,12 +141,6 @@ export type CloudManifestMultiRepoChild = CloudManifestChildRepo & {
   scriptOverrides: CloudManifestScriptOverrides;
 };
 
-/**
- * A multi-repo root manifest, compiled but not yet composed: the children's
- * own manifests are read separately (see {@link readCloudChildManifest}) and
- * {@link composeCloudMultiRepoSnapshot} makes the snapshot. `warnings` holds
- * the root's own warnings, then each override's (with its `repoId`).
- */
 export interface CloudManifestMultiRepoRoot {
   children: readonly CloudManifestMultiRepoChild[];
   beforeSetupCommands: readonly CloudManifestCommand[];
@@ -273,14 +154,9 @@ export type CloudWorkspaceManifestMultiRepoParseResult =
   | CloudWorkspaceManifestParseResult
   | { ok: true; kind: 'multi-repo-root'; root: CloudManifestMultiRepoRoot };
 
-/**
- * `multiRepo` is the creation switch: closed, a root's `repos` is refused.
- * A `child` manifest never refuses or follows `repos`.
- */
 export interface CloudManifestParseOptions {
   multiRepo: boolean;
   role: 'root' | 'child';
-  /** Already compiled root overrides; replaced child scripts never execute. */
   scriptOverrides?: CloudManifestScriptOverrides;
 }
 
@@ -310,7 +186,6 @@ const UNSUPPORTED_OPTION: LifecycleOutcome = {
   reason: 'unsupported-script-option',
 };
 
-/** The keys the desktop parser accepts on a script object. */
 const SCRIPT_OBJECT_KEYS: readonly string[] = [
   'command',
   'timeoutSeconds',
@@ -319,7 +194,6 @@ const SCRIPT_OBJECT_KEYS: readonly string[] = [
   'interactive',
 ];
 
-/** The desktop parser's dev-server pattern limits. */
 const DEV_SERVER_MAX_PATTERNS = 8;
 const DEV_SERVER_MAX_PATTERN_LENGTH = 1000;
 const DEV_SERVER_MAX_LABEL_LENGTH = 80;
@@ -406,10 +280,6 @@ function isDevServerPatternEntry(value: unknown): boolean {
   return true;
 }
 
-/**
- * `devServerPattern` is display metadata cloud ignores, but a malformed one is
- * still a malformed manifest (the desktop parser rejects it).
- */
 function isDevServerPattern(value: unknown): boolean {
   const entries: readonly unknown[] = Array.isArray(value) ? value : [value];
   return (
@@ -436,20 +306,13 @@ function commandOutcome(
   };
 }
 
-/** A script object whose shape has been validated, options not yet judged. */
 type ScriptObject = {
   command: string;
   interactive: boolean;
-  /** undefined: omitted; null: explicitly unbounded. */
   timeoutSeconds: number | null | undefined;
   hasShell: boolean;
 };
 
-/**
- * Validate a script object the way the desktop parser does. Every field is
- * checked, including those cloud ignores (`devServerPattern`) and those of a
- * script that will be skipped: a malformed file is malformed whatever runs.
- */
 function readScriptObject(value: Record<string, unknown>): ScriptObject | null {
   if (!Object.keys(value).every((key) => SCRIPT_OBJECT_KEYS.includes(key))) {
     return null;
@@ -477,19 +340,12 @@ function readScriptObject(value: Record<string, unknown>): ScriptObject | null {
   };
 }
 
-/** Scripts Core runs in its teardown script, under its one-hour ceiling. */
 const TEARDOWN_SCRIPT_NAMES: readonly string[] = [
   'teardown',
   'before-teardown',
   'after-teardown',
 ];
 
-/**
- * Shape errors (the file is malformed, as the desktop parser would also say)
- * are decided before option refusals (the file is valid but asks for
- * something cloud cannot run), and options are only refused on a script that
- * would run: an interactive script is skipped, so its options never apply.
- */
 function compileLifecycleScript(
   name: string,
   source: ScriptSource,
@@ -502,8 +358,6 @@ function compileLifecycleScript(
   if (script === null) return INVALID_SCRIPTS;
   if (overridden) return { kind: 'disabled' };
   if (script.interactive) return { kind: 'skipped' };
-  // Core's command DTO has no shell, and null (unbounded) is not something its
-  // runtime fallback can represent. Refuse rather than change the semantics.
   if (script.hasShell || script.timeoutSeconds === null) {
     return UNSUPPORTED_OPTION;
   }
@@ -528,7 +382,6 @@ type ScriptRecordRefusal = Extract<
   'invalid-scripts' | 'unsupported-script-option'
 >;
 
-/** Each lifecycle name the record declares: its command, or null for none. */
 type CompiledScriptRecord = {
   commands: ReadonlyMap<string, CloudManifestCommand | null>;
   warnings: CloudManifestWarning[];
@@ -538,12 +391,6 @@ type ScriptRecordResult =
   | { ok: true; compiled: CompiledScriptRecord }
   | { ok: false; reason: ScriptRecordRefusal };
 
-/**
- * Compile one `scripts` record: the `lifecycle` names run, every other name
- * becomes a `script-not-scheduled` warning. `allowNull` admits a null script
- * (a root override disabling a child script). A name that is unusable or
- * repeated, or a script that is not a source, makes the record invalid.
- */
 function compileScriptRecord(
   scripts: unknown,
   lifecycle: readonly string[],
@@ -589,7 +436,6 @@ function compileScriptRecord(
           ),
     ]);
   }
-  // A malformed file outranks an unsupported option.
   const refusals = outcomes.flatMap(([, outcome]) =>
     outcome.kind === 'refused' ? [outcome.reason] : [],
   );
@@ -618,7 +464,6 @@ function commandList(
   return command ? [command] : [];
 }
 
-/** An absent `scripts` is an empty record; any other non-record is invalid. */
 function scriptsOf(manifest: Record<string, unknown>): unknown {
   return manifest.scripts === undefined ? {} : manifest.scripts;
 }
@@ -628,7 +473,6 @@ const CHILD_SCRIPT_NAMES: readonly CloudManifestChildScriptName[] = [
   'teardown',
 ];
 
-/** Desktop never runs a multi-repo root's plain `setup` or `teardown`. */
 const MULTI_REPO_ROOT_SCRIPT_NAMES: readonly string[] = [
   'before-setup',
   'after-setup',
@@ -636,7 +480,6 @@ const MULTI_REPO_ROOT_SCRIPT_NAMES: readonly string[] = [
   'after-teardown',
 ];
 
-/** The single-repository (and child) subset: `setup` and `teardown`. */
 function readScripts(
   manifest: Record<string, unknown>,
   overrides: CloudManifestScriptOverrides = {},
@@ -665,11 +508,9 @@ type ChildRepoIdentity =
   | { ok: true; ownerLogin: string; repoName: string }
   | { ok: false; reason: ChildRepoRefusal };
 
-/** scp-like SSH, `git@<host>:<path>`: GitHub's form is `git@github.com:o/r`. */
 const SCP_LIKE_URL = /^git@([^:/]+):(.*)$/;
 const GITHUB_HOSTS: readonly string[] = ['github.com', 'www.github.com'];
 
-/** A URL that parses but names a host other than GitHub. */
 function isOutsideGitHub(url: string): boolean {
   let host: string;
   try {
@@ -680,11 +521,6 @@ function isOutsideGitHub(url: string): boolean {
   return !GITHUB_HOSTS.includes(host);
 }
 
-/**
- * A child URL through the strict GitHub parser, GitHub's SSH form normalised
- * to HTTPS first. Another host is unsupported (desktop could clone it, cloud
- * cannot); anything else that does not parse is invalid.
- */
 function resolveChildRepoUrl(url: string): ChildRepoIdentity {
   const scp = SCP_LIKE_URL.exec(url);
   if (scp !== null && scp[1].toLowerCase() !== 'github.com') {
@@ -713,7 +549,6 @@ function scriptOverridesOf(
   return overrides;
 }
 
-/** A malformed file outranks anything unsupported, whichever part it is in. */
 function firstRefusal(
   reasons: readonly CloudManifestFailureReason[],
 ): CloudManifestFailureReason {
@@ -749,7 +584,6 @@ function readMultiRepoRoot(
       refusals.push('unsupported-repos');
     }
     const identity = resolveChildRepoUrl(entry.url);
-    // `scripts: {}` compiles to no overrides, the same as an absent key.
     const overrides = compileScriptRecord(
       entry.scripts ?? {},
       CHILD_SCRIPT_NAMES,
@@ -810,16 +644,6 @@ function isEmptyArray(value: unknown): boolean {
   return list.length === 0;
 }
 
-/**
- * Parse manifest text into the supported lifecycle subset. Failures are
- * exactly `{ ok: false, reason }`; the caller attaches the commit and hash
- * (see {@link buildCloudManifestSnapshot}). Order of refusal: malformed JSON,
- * not an object, unsupported version, then, for a root with the switch
- * closed, an own `repos` property (even an empty one), then the scripts.
- *
- * With the switch open, a root with a non-empty `repos` is a multi-repo root
- * (`kind: 'multi-repo-root'`), and `repos: []` is a single-repo manifest.
- */
 export function parseCloudWorkspaceManifest(
   raw: string,
   options?: CloudManifestParseOptions &
@@ -855,10 +679,6 @@ export function parseCloudWorkspaceManifest(
   );
 }
 
-// ---------------------------------------------------------------------------
-// Snapshots
-// ---------------------------------------------------------------------------
-
 const COMMIT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 
@@ -868,7 +688,6 @@ function assertCommitSha(commitSha: string): void {
   }
 }
 
-/** SHA-256 hex of the raw manifest bytes (before any decoding). */
 export function hashCloudManifestContent(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
@@ -899,7 +718,6 @@ function freezeRepo(repo: CloudManifestChildRepo): CloudManifestChildRepo {
   });
 }
 
-/** A fresh, deeply frozen snapshot: a stored revision must not drift. */
 function freezeSnapshot(
   snapshot: CloudManifestSnapshot,
 ): CloudManifestSnapshot {
@@ -935,7 +753,6 @@ function freezeSnapshot(
   });
 }
 
-/** The snapshot of a repository with no manifest at the commit. */
 export function absentCloudManifestSnapshot(
   commitSha: string,
 ): CloudManifestSnapshot {
@@ -1006,15 +823,10 @@ function manifestFailure<Reason extends CloudManifestReadFailureReason>(
 
 export interface BuildCloudManifestSnapshotInput {
   commitSha: string;
-  /** The candidate file name the bytes were read from. */
   fileName: string;
   bytes: Uint8Array;
 }
 
-/**
- * UTF-8 text of the raw bytes, or null when they are not UTF-8. A byte-order
- * mark is kept, so it fails JSON parsing as it does on desktop.
- */
 function decodeManifest(bytes: Uint8Array): string | null {
   try {
     return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
@@ -1025,12 +837,6 @@ function decodeManifest(bytes: Uint8Array): string | null {
   }
 }
 
-/**
- * Hash the raw bytes, decode them as UTF-8, and compile the supported
- * single-repository subset. A failure carries the commit and hash as
- * `CloudRepositoryError` details; a missing hash can only mean the bytes
- * never existed.
- */
 export function buildCloudManifestSnapshot(
   input: BuildCloudManifestSnapshotInput,
 ): CloudManifestBuildResult {
@@ -1047,19 +853,12 @@ export function buildCloudManifestSnapshot(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Multi-repo composition
-// ---------------------------------------------------------------------------
-
 export interface ComposeCloudMultiRepoSnapshotInput {
   root: CloudManifestMultiRepoRoot;
-  /** The root manifest's commit, file and hash. */
   commitSha: string;
   fileName: string;
   hash: string;
-  /** Each child's own manifest by repo id; a missing id has no manifest. */
   childManifests: ReadonlyMap<string, CloudManifestScripts>;
-  /** The brand's environment prefixes, primary first. */
   envPrefixes: readonly string[];
 }
 
@@ -1086,19 +885,6 @@ function isOverridden(
   );
 }
 
-/**
- * Compose a multi-repo root and its children's manifests into one v2
- * snapshot for the root mount, in desktop's order. Setup: root
- * `before-setup`, each child's effective `setup` in manifest order, root
- * `after-setup`. Teardown, as desktop's archive teardown: root
- * `before-teardown`, each child's effective `teardown`, root
- * `after-teardown`. A child's
- * effective script is the root override when one is present, else its own.
- * Child commands run in `repos/<id>` with `<PREFIX>_WORKSPACE_CHILD_REPO_ID`
- * exported for every distinct brand prefix, as desktop's `setBrandEnv` sets
- * each candidate. Core runs the whole teardown list as one script, so a
- * total above its ceiling is refused, not truncated.
- */
 export function composeCloudMultiRepoSnapshot(
   input: ComposeCloudMultiRepoSnapshotInput,
 ): CloudManifestBuildResult {
@@ -1115,7 +901,6 @@ export function composeCloudMultiRepoSnapshot(
   ];
   const warnings: CloudManifestWarning[] = [...root.warnings];
   for (const child of root.children) {
-    // The id is interpolated into a shell command: never trust a caller's.
     if (!isCanopyJsonId(child.id)) {
       throw new RangeError('Multi-repo composition requires valid repo ids');
     }
@@ -1142,7 +927,6 @@ export function composeCloudMultiRepoSnapshot(
       ).map(inChild),
     );
     for (const warning of own?.warnings ?? []) {
-      // An overridden script's own warning is about a script that never runs.
       if (
         warning.code === 'interactive-script-skipped' &&
         isOverridden(child, warning.scriptName)
@@ -1178,10 +962,6 @@ export function composeCloudMultiRepoSnapshot(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Stored snapshots
-// ---------------------------------------------------------------------------
-
 function readWarningCode(value: unknown): CloudRepositoryWarningCode | null {
   return CLOUD_REPOSITORY_WARNING_CODES.find((code) => code === value) ?? null;
 }
@@ -1194,7 +974,6 @@ function isChildCwd(value: unknown, childIds: ReadonlySet<string>): boolean {
   );
 }
 
-/** A `cwd` must be `repos/<id>` of a listed child: v1 lists none. */
 function readStoredCommands(
   value: unknown,
   maxTimeoutMs: number,
@@ -1228,7 +1007,6 @@ function readStoredCommands(
   return commands;
 }
 
-/** A `repoId` must name a listed child: v1 lists none. */
 function readStoredWarnings(
   value: unknown,
   maxWarnings: number,
@@ -1259,7 +1037,6 @@ function readStoredWarnings(
   return warnings;
 }
 
-/** A v2 snapshot's children: 1 to 15, unique ids and repositories. */
 function readStoredRepos(value: unknown): CloudManifestChildRepo[] | null {
   if (!Array.isArray(value)) return null;
   const entries: readonly unknown[] = value;
@@ -1293,16 +1070,6 @@ function readStoredRepos(value: unknown): CloudManifestChildRepo[] | null {
   return repos;
 }
 
-/**
- * Read a persisted snapshot back, failing closed: null for anything that is
- * not exactly what this module writes (including the invariants that an
- * absent manifest has no file, hash, commands or warnings and a present one
- * has a file name and hash; that v1 has no `repos`, `cwd` or `repoId`; and
- * that v2 is present, lists its children and only runs in their
- * directories). The result is a fresh frozen copy that carries only the
- * fields this module owns. This is how a retry replays the stored revision
- * without touching the branch or the file.
- */
 export function parseCloudManifestSnapshot(
   value: unknown,
 ): CloudManifestSnapshot | null {
@@ -1405,32 +1172,13 @@ export function parseCloudManifestSnapshot(
   );
 }
 
-// ---------------------------------------------------------------------------
-// Reading from GitHub
-// ---------------------------------------------------------------------------
-
 export interface ReadCloudManifestSnapshotInput {
-  /** The signed-in user's authorized GitHub token. */
   token: string;
   owner: string;
   repo: string;
-  /** The resolved default-branch head; every read is pinned to it. */
   commitSha: string;
-  /**
-   * Candidate manifest file names in precedence order. Defaults to the
-   * current brand's `storage.configFileNames` (which needs a request
-   * context).
-   */
   configFileNames?: readonly string[];
-  /**
-   * The multi-repo creation switch. Open, a root with a non-empty `repos`
-   * reads as a multi-repo root instead of being refused.
-   */
   multiRepo?: boolean;
-  /**
-   * Env prefixes returned with a multi-repo root for composition. Defaults to
-   * the current brand's `environment.prefixes`.
-   */
   envPrefixes?: readonly string[];
 }
 
@@ -1439,7 +1187,6 @@ export type ReadCloudChildManifestInput = Omit<
   'multiRepo' | 'envPrefixes'
 > & { readonly scriptOverrides?: CloudManifestScriptOverrides };
 
-/** A multi-repo root read at one commit, ready for its children's reads. */
 export interface CloudManifestMultiRepoRootRead {
   ok: true;
   kind: 'multi-repo-root';
@@ -1467,13 +1214,6 @@ type ManifestFile =
   | { kind: 'file'; fileName: string; bytes: Uint8Array }
   | { kind: CloudManifestFileFailureReason };
 
-/**
- * Candidates are tried in order and the first that exists wins: only an
- * `absent` (404) candidate moves on to the next name, so a malformed
- * preferred file is never masked by a later one, and a directory, symlink,
- * oversized or oddly encoded entry is an invalid manifest rather than a
- * missing one.
- */
 async function findManifestFile(
   input: ReadCloudChildManifestInput,
 ): Promise<ManifestFile> {
@@ -1504,9 +1244,6 @@ async function findManifestFile(
       case 'too-large':
         return { kind: content.kind };
       default: {
-        // Exhaustiveness guard: a new content kind is a compile error here,
-        // and at run time it fails closed instead of being skipped like an
-        // absent candidate.
         const unhandled: never = content;
         void unhandled;
         throw new TypeError('Unhandled repository file content kind');
@@ -1534,11 +1271,6 @@ function ignoresRepos(content: GitHubRepositoryFileContent): boolean {
   );
 }
 
-/**
- * The root of a multi-repo project is expected to ignore `repos/`, where the
- * children are checked out; a missing or unreadable `.gitignore`, or one
- * without such a line, is a visible warning, never a refusal.
- */
 async function readMultiRepoRootFile(
   input: ReadCloudManifestSnapshotInput,
   fileName: string,
@@ -1587,13 +1319,6 @@ async function readMultiRepoRootFile(
   };
 }
 
-/**
- * Read the manifest at one commit and compile its snapshot. No candidate at
- * all is a valid, empty snapshot. GitHub API errors propagate unchanged for
- * the caller to translate. Resolving the default branch head is the caller's
- * job. With `multiRepo`, a root with a non-empty `repos` returns the
- * multi-repo root (`kind: 'multi-repo-root'`) instead of a snapshot.
- */
 export function readCloudManifestSnapshot(
   input: ReadCloudManifestSnapshotInput & { multiRepo?: false },
 ): Promise<CloudManifestReadResult>;
@@ -1624,11 +1349,6 @@ const NO_SCRIPTS: CloudManifestScripts = Object.freeze({
   warnings: [],
 });
 
-/**
- * Read a child repository's own manifest at one commit, probing the same
- * candidates as the root. It only contributes `setup` and `teardown`; its
- * `repos` is never followed. No candidate is a child without scripts.
- */
 export async function readCloudChildManifest(
   input: ReadCloudChildManifestInput,
 ): Promise<CloudChildManifestReadResult> {

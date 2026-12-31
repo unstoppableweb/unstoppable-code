@@ -1,15 +1,3 @@
-// ---------------------------------------------------------------------------
-// Linear webhook authentication (CAN-10229, CAN-10220 R1 and R2). The body
-// is read as bytes under a 256 KiB cap; `Linear-Signature` must be the hex
-// HMAC-SHA256 of exactly those bytes, compared in constant time. Only then
-// is the body parsed, and its `webhookTimestamp` must be fresh.
-//
-// - `LINEAR_APP_WEBHOOK_SECRET`: the app's current signing secret.
-// - `LINEAR_APP_WEBHOOK_SECRET_PREVIOUS` and `..._PREVIOUS_UNTIL` (an ISO
-//   time): during a rotation the previous secret verifies until then, and
-//   not at all while that time is more than 24 hours away.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import {
@@ -21,12 +9,6 @@ const MAX_BODY_BYTES = 256 * 1024;
 const PREVIOUS_SECRET_MAX_MS = 24 * 60 * 60 * 1000;
 const SIGNATURE_PATTERN = /^[0-9a-f]{64}$/i;
 
-/**
- * How far `webhookTimestamp` may be from our clock, either way: Linear's
- * recommended minute. If Linear's retries keep the first delivery's
- * timestamp (to check with the dev app, CAN-10229 handoff), this becomes
- * 7 hours, its last retry, and the record-once key absorbs the replays.
- */
 export const LINEAR_WEBHOOK_TIMESTAMP_WINDOW_MS = 60_000;
 
 export interface LinearWebhookSecrets {
@@ -34,7 +16,6 @@ export interface LinearWebhookSecrets {
   readonly previous: { readonly secret: string; readonly until: Date } | null;
 }
 
-/** The signing secrets, or null when no current secret is configured. */
 export function readLinearWebhookSecrets(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): LinearWebhookSecrets | null {
@@ -72,7 +53,6 @@ function validSecrets(secrets: LinearWebhookSecrets, now: number): string[] {
     : [secrets.current];
 }
 
-/** Reads and authenticates one delivery; the payload is not validated. */
 export async function verifyLinearRequest(
   request: Request,
   secrets: LinearWebhookSecrets,

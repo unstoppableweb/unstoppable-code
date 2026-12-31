@@ -7,7 +7,6 @@ function sortedNames(names: readonly string[]): string[] {
   );
 }
 
-/** Guidance for a Tasks connection, using its currently listed tools. */
 export function buildTasksInstructions(
   tools: readonly ToolDefinition[],
   policy: ConnectionPolicy,

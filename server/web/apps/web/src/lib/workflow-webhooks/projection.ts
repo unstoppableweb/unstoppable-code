@@ -1,13 +1,3 @@
-// ---------------------------------------------------------------------------
-// One projection for polling and callbacks. A request row becomes the run
-// view GET serves (`serializeWorkflowWebhookRun`), and every transition
-// writes its lifecycle event, built from the same view, in the same
-// transaction as the state change (`applyTransition`). The sequence only
-// grows, a terminal state never changes, and an older computer update
-// (lower execution revision) is ignored, so a stale or duplicate status
-// read can't move a run backward.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   isWorkflowWebhookTerminalState,
@@ -55,7 +45,6 @@ function runErrorCodeOf(
   );
 }
 
-/** Where a run opens in the app: the binding's Manage, with its run. */
 export function workflowWebhookAppLink(
   bindingExternalId: string,
   runExternalId: string,
@@ -84,17 +73,12 @@ function errorOf(request: RequestRecord): WorkflowWebhookRunError | null {
   return code === null ? null : { code, message: request.errorMessage ?? '' };
 }
 
-/** The callback delivery summary of a run's events. */
 export interface CallbackSummary {
   readonly state: WorkflowWebhookCallbackDeliveryState;
   readonly attempts: number;
   readonly lastError: string | null;
 }
 
-/**
- * Delivery state across a run's events: pending while any is pending,
- * failed when the latest settled one failed, delivered when all were.
- */
 export function callbackSummaryOf(
   hasCallback: boolean,
   events: readonly Pick<
@@ -118,7 +102,6 @@ export function callbackSummaryOf(
   };
 }
 
-/** The public run view of one request. */
 export function runViewOf(input: {
   readonly request: RequestRecord;
   readonly bindingExternalId: string;
@@ -149,18 +132,15 @@ export function runViewOf(input: {
 export interface TransitionDeps {
   readonly codec: EnvelopeCodec;
   readonly newId: () => string;
-  /** An event is due for delivery as soon as it is written. */
   readonly now: Date;
 }
 
 export interface TransitionInput {
   readonly to: WorkflowWebhookRunState;
   readonly patch?: RequestPatch;
-  /** The exported values, for the `run.succeeded` event body. */
   readonly outputs?: Readonly<Record<string, WorkflowWebhookInputValue>>;
 }
 
-/** A run error patch, bounded. */
 export function errorPatch(
   code: WorkflowWebhookRunErrorCode,
   message: string,
@@ -168,14 +148,6 @@ export function errorPatch(
   return { errorCode: code, errorMessage: message.slice(0, 500) };
 }
 
-/**
- * Moves a request to `to` inside its binding's transaction and writes the
- * transition's event with it. A transition the state machine forbids (a
- * terminal run, a run going back to queued) changes nothing and returns the
- * row unchanged with `applied: false`. A same-state patch (a pause reason
- * changing, a new execution revision) updates the row without an event.
- * Settling a run frees the binding's slot if it held it.
- */
 export async function applyTransition(
   tx: BindingTx,
   bindingExternalId: string,
@@ -188,8 +160,6 @@ export async function applyTransition(
     return { request, applied: false };
   if (from === input.to && isWorkflowWebhookTerminalState(from))
     return { request, applied: false };
-  // A run that reconciled before its first status starts here: the caller
-  // hears `run.started`, never a resume of something that never ran.
   const transitionEvent = workflowWebhookEventFor(from, input.to);
   const type =
     transitionEvent === 'run.resumed' && request.startedAt === null
@@ -244,7 +214,6 @@ export async function applyTransition(
   return { request: next, applied: true };
 }
 
-/** The canonical status URL of a run. */
 export function statusUrlOf(runExternalId: string): string {
   return workflowWebhookRunPath(runExternalId);
 }

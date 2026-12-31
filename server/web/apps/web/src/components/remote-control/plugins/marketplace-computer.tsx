@@ -1,22 +1,5 @@
 'use client';
 
-// ---------------------------------------------------------------------------
-// The Marketplace's live computer (CAN-7442).
-//
-// Mounted once in the `/portal/plugins/*` layout, so the connection survives
-// moving between the list and a detail page. It controls the computer this
-// browser last selected on `/chat`, and never holds the attach itself: with no
-// selected computer it opens no relay connection, and the pages stay
-// read-only from the synced inventory.
-//
-// The computer's direct child is attached to a composite client with no cloud
-// leg, which reports `installedItemStatus`, `installedItemUninstall` and
-// `marketplacePluginInstall` only while the leg is live and may take
-// commands. The composite is the pages' `CanopyClient` for those operations;
-// the account client from the app shell stays the provider for everything
-// else.
-// ---------------------------------------------------------------------------
-
 import {
   createContext,
   useCallback,
@@ -62,39 +45,26 @@ export {
   type MarketplacePluginTarget,
 } from '@/lib/remote-control/marketplace-add-intent';
 
-/** Where the selected computer's connection stands for the Marketplace. */
 export type MarketplaceComputerConnection =
-  /** No computer is selected: the pages are read-only, as before. */
   | 'none'
-  /** A computer is selected and its connection is opening. */
   | 'opening'
-  /** Live and able to take changes. */
   | 'live'
-  /** Selected, but offline, refused or on a release without these channels. */
   | 'unavailable';
 
 export interface MarketplaceComputer {
-  /** The composite over the selected computer; null with none selected. */
   readonly client: CanopyClient | null;
   readonly deviceId: string | null;
   readonly connection: MarketplaceComputerConnection;
-  /**
-   * Changes whenever the computer, its session or the composite's view of
-   * its link changes. Reads keyed on it are taken again.
-   */
   readonly generation: string;
-  /** Authorize one detail navigation from a list Add, returning its href. */
   readonly stageAddIntent: (
     href: string,
     target: MarketplacePluginTarget,
   ) => string | null;
-  /** Resolve that navigation once, or keep it while the original leg opens. */
   readonly resolveAddIntent: (
     pathname: string,
     target: MarketplacePluginTarget | null,
     wait: boolean,
   ) => AddIntentResolution;
-  /** Reconcile a receipt only for this provider and its current live leg. */
   readonly recordInstallReceipt: (plugin: MarketplaceOverlayPlugin) => void;
   readonly recordRemovalReceipt: (
     targets: readonly InstalledItemTarget[],
@@ -115,18 +85,11 @@ const NO_COMPUTER: MarketplaceComputer = {
 const MarketplaceComputerContext =
   createContext<MarketplaceComputer>(NO_COMPUTER);
 
-/** The selected computer, or {@link NO_COMPUTER} outside the provider. */
 export function useMarketplaceComputer(): MarketplaceComputer {
   return useContext(MarketplaceComputerContext);
 }
 
-/**
- * Changes the computer confirmed this session, per computer, for the list and
- * the detail pages alike (`marketplace-session-overlay.ts`). Kept in memory
- * only: a reload reads the synced inventory and the live snapshot again.
- */
 export interface MarketplaceOverlayStore {
-  /** The overlay for `deviceId`, or the empty one. */
   readonly overlayFor: (deviceId: string | null) => MarketplaceSessionOverlay;
   readonly recordInstalled: (
     deviceId: string,
@@ -136,7 +99,6 @@ export interface MarketplaceOverlayStore {
     deviceId: string,
     targets: readonly InstalledItemTarget[],
   ) => void;
-  /** Replaces the reconciled overlay unless another receipt changed it. */
   readonly replace: (
     deviceId: string,
     overlay: MarketplaceSessionOverlay,
@@ -154,7 +116,6 @@ const NO_OVERLAY_STORE: MarketplaceOverlayStore = {
 const MarketplaceOverlayContext =
   createContext<MarketplaceOverlayStore>(NO_OVERLAY_STORE);
 
-/** This session's confirmed changes, or a no-op store outside the provider. */
 export function useMarketplaceOverlay(): MarketplaceOverlayStore {
   return useContext(MarketplaceOverlayContext);
 }
@@ -233,7 +194,6 @@ function connectionOf(
   linkStatus: RemoteControlConnectionStatus | null,
 ): MarketplaceComputerConnection {
   if (!selected) return 'none';
-  // The owner hasn't reported the computer yet.
   if (modeKind === 'checking') return 'opening';
   if (modeKind !== 'direct') return 'unavailable';
   if (status === 'active' && linkStatus === 'active') return 'live';
@@ -250,7 +210,6 @@ interface OpeningObservation {
   readonly connection: MarketplaceComputerConnection;
 }
 
-/** Unlike the read generation, an opening attempt survives its first live status. */
 function useOpeningAttempt(next: OpeningObservation): number {
   const [previous, setPrevious] = useState({ ...next, attempt: 0 });
   if (
@@ -263,8 +222,6 @@ function useOpeningAttempt(next: OpeningObservation): number {
   )
     return previous.attempt;
 
-  // The child advances its read epoch as it first becomes active. An Add
-  // belongs to the opening itself, and is invalidated on a loss or regression.
   const replaced =
     previous.deviceId !== next.deviceId ||
     (previous.owner !== null && previous.owner !== next.owner) ||
@@ -357,16 +314,11 @@ export function MarketplaceComputerProvider({
       eligibleRef.current = false;
     };
   }, [status]);
-  // The composite's own view of the leg: its capabilities follow it, so the
-  // pages re-render when it changes. Keep each delivery with the child that
-  // was attached when the composite subscribed to its status.
   const subscribedChild = useRef<CanopyClient | null>(null);
   const [remoteLink, setRemoteLink] = useState<{
     child: CanopyClient;
     status: RemoteControlConnectionStatus;
   } | null>(null);
-  // Built once a computer is selected; loaded lazily so the Marketplace's
-  // first load doesn't ship the composite to accounts that control none.
   const [composite, setComposite] = useState<WorkspacesCanopyClient | null>(
     null,
   );
@@ -381,9 +333,6 @@ export function MarketplaceComputerProvider({
           createWorkspacesCanopyClient({
             cloud: null,
             remote: null,
-            // Read when a command is dispatched and by the capabilities
-            // getter. Commit eligibility before the child's passive status
-            // feed tells the composite that the leg is live.
             isRemoteCommandEligible: () => eligibleRef.current,
             onRemoteStatusChange: (next) => {
               const attached = subscribedChild.current;
@@ -408,8 +357,6 @@ export function MarketplaceComputerProvider({
     child !== null && deviceId !== null && childModule !== null
       ? childModule.directAuthorityId(deviceId)
       : null;
-  // A new child's first render must not borrow the previous child's link or
-  // dispatch through the composite before its attachment effect runs.
   const linkStatus =
     authorityId !== null && remoteLink !== null && remoteLink.child === child
       ? remoteLink.status
@@ -419,7 +366,6 @@ export function MarketplaceComputerProvider({
       return undefined;
     subscribedChild.current = child;
     composite.setRemoteClient({ authorityId, client: child });
-    // Detach, never dispose: the child is owned by the hook that built it.
     return () => {
       subscribedChild.current = null;
       composite.setRemoteClient(null);

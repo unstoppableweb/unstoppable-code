@@ -25,6 +25,7 @@ import {
   PickerOptionContent,
   PickerOptionDescription,
   PickerOptionLabel,
+  SettingsRowsGroup,
   Skeleton,
 } from '@canopy/ui-shared/components';
 import {
@@ -32,6 +33,13 @@ import {
   SettingsCard,
   SettingsCardSwitch,
 } from '@canopy/ui-shared/components/settings/SettingsCard';
+import { issueTrackerLabel } from '@canopy/protocol/issue-trackers';
+import type { IssueTrackerConnection } from '@canopy/protocol/canopy-core/core/integration/issue-tracker-provider-id';
+import {
+  IssueTrackerChoiceRow,
+  type IssueTrackerOffer,
+} from '../../issue-trackers/IssueTrackerChoiceRow';
+import { NO_ISSUE_TRACKER_OFFERS } from '../../issue-trackers/issue-tracker-offers';
 import {
   findKnownSettingsError,
   logSettingsError,
@@ -72,10 +80,6 @@ import { projectRecommendationsWith } from './recommended-connectors-model';
 import { ProjectLocalSections } from './ProjectLocalSections';
 import type { ProjectLocalSetupPort } from './project-local-setup';
 
-/**
- * A server that predates the panel (desktop against an older web), and a
- * desktop signed out of its account, which reads the setup as that account.
- */
 const LOAD_KNOWN: readonly KnownSettingsError[] = [
   {
     code: 'unsupported_server',
@@ -87,11 +91,6 @@ const LOAD_KNOWN: readonly KnownSettingsError[] = [
   },
 ];
 
-/**
- * A refused save the panel answers by reading the setup again: it changed
- * since the panel read it, or an item stopped being the organization's. Both
- * say what is shown now, since the reload replaces it.
- */
 const SAVE_KNOWN: readonly KnownSettingsError[] = [
   {
     status: 409,
@@ -136,8 +135,6 @@ const SECTION_COPY: Record<
     search: 'Search model presets',
     none: 'No other model presets are shared with the organization.',
   },
-  // The `pipeline` kind is shown as a workflow, as the Workflows library
-  // and Customize name it.
   pipeline: {
     title: 'Workflows',
     empty: 'No workflows in this project yet',
@@ -147,45 +144,30 @@ const SECTION_COPY: Record<
   },
 };
 
-export interface ProjectSetupPanelProps {
-  /**
-   * The host's hosted settings client: the settings page's on the web, the
-   * `CanopyClient.settings` client in desktop project settings.
-   */
-  readonly client: AccountOrganizationSettingsClient;
-  /** The organization project (tracked workspace external id). */
-  readonly projectId: string;
-  /** Where failures are logged; their raw reason never renders. */
-  readonly logger?: SettingsLogger;
-  /**
-   * The project's scripts and hooks on this computer (CAN-6239), from a host
-   * with its checkout. Without one the panel says to open the desktop app.
-   */
-  readonly localSetup?: ProjectLocalSetupPort;
-  /**
-   * The organization's Agents (CAN-6237, phase 10a) and pipelines (phase
-   * 10b) can be shared with the project while organization projects are
-   * on. Off, the panel lists neither, and saves keep them as stored.
-   */
-  readonly agentsAndPipelinesEnabled?: boolean;
-  /** Session-replay privacy for commands; inert where replay is off. */
-  readonly privacy?: SettingsReplayPrivacy;
-  /**
-   * Opens an organization sign-in (a same-origin web path) in the browser,
-   * for "Share with this project" (CAN-6251). A host without one doesn't
-   * offer it.
-   */
-  readonly openSignIn?: (signInPath: string) => void;
+const ISSUE_TRACKER_KEY = 'issue-tracker';
+
+function organizationIssueTrackerLabel(
+  tracker: IssueTrackerConnection | null,
+  offers: readonly IssueTrackerOffer[],
+): string {
+  if (tracker === null) return 'Automatic';
+  const label =
+    offers.find(({ provider }) => provider.id === tracker.providerId)?.provider
+      .label ?? issueTrackerLabel(tracker.providerId);
+  return tracker.site === null ? label : `${label} · ${tracker.site}`;
 }
 
-/**
- * An organization project's shared setup (CAN-6238, CAN-6239; spec FR-4.1,
- * FR-4.2): the skills and plugins every member of the project gets, each
- * with its source. Someone who may administer the project switches an
- * organization default off here, adds one of the organization's items, or
- * removes one the project added; everyone else reads it. The server decides
- * `canEdit` and re-checks every save.
- */
+export interface ProjectSetupPanelProps {
+  readonly client: AccountOrganizationSettingsClient;
+  readonly projectId: string;
+  readonly logger?: SettingsLogger;
+  readonly localSetup?: ProjectLocalSetupPort;
+  readonly agentsAndPipelinesEnabled?: boolean;
+  readonly privacy?: SettingsReplayPrivacy;
+  readonly openSignIn?: (signInPath: string) => void;
+  readonly issueTrackerOffers?: readonly IssueTrackerOffer[];
+}
+
 export function ProjectSetupPanel({
   client,
   projectId,
@@ -194,6 +176,7 @@ export function ProjectSetupPanel({
   privacy,
   openSignIn,
   agentsAndPipelinesEnabled = false,
+  issueTrackerOffers = NO_ISSUE_TRACKER_OFFERS,
 }: ProjectSetupPanelProps): JSX.Element {
   const [state, setState] = useState<ProjectSetupState | null>(null);
   const [candidates, setCandidates] = useState<readonly CapabilitySetupItem[]>(
@@ -201,16 +184,9 @@ export function ProjectSetupPanel({
   );
   const [loadError, setLoadError] = useState<SettingsFailure | null>(null);
   const [saveError, setSaveError] = useState<SettingsFailure | null>(null);
-  /** The row key being saved, while a save is out. */
   const [pending, setPending] = useState<string | null>(null);
-  /**
-   * Set when a save found the shown setup out of date, or its outcome is
-   * unknown: edits stay off until a read replaces it, so nothing goes out at
-   * the old revision and nothing is retried.
-   */
   const [stale, setStale] = useState(false);
   const [loadAttempt, setLoadAttempt] = useState(0);
-  // A read started for an older attempt or project never lands.
   const generation = useRef(0);
 
   const reload = useCallback((): void => {
@@ -226,7 +202,6 @@ export function ProjectSetupPanel({
         const setup = await client.read('organization.projects.setup', {
           projectId,
         });
-        // Only an editor adds items, so only an editor reads what it may add.
         const offered = setup.canEdit
           ? (
               await client.read('organization.settings.projectDefaults', {
@@ -252,10 +227,6 @@ export function ProjectSetupPanel({
     };
   }, [client, projectId, logger, loadAttempt]);
 
-  /**
-   * Saves one change, built from the setup as it stands; resolves whether it
-   * saved. A connector change also needs `connectors.canEdit`.
-   */
   const save = async (
     key: string,
     write: (current: ProjectSetupState) => ProjectSetupWrite,
@@ -287,8 +258,6 @@ export function ProjectSetupPanel({
           }),
         ),
       );
-      // A stale setup, or a save that may have landed: read it again rather
-      // than resend anything.
       if (
         findKnownSettingsError(error, SAVE_KNOWN) !== undefined ||
         settingsErrorFacts(error).uncertain
@@ -337,8 +306,6 @@ export function ProjectSetupPanel({
           Only people who manage this project can change its shared setup.
         </Notice>
       )}
-      {/* A reload that failed after a refused or unconfirmed save: the setup
-          shown is out of date, and stays read-only until a retry reads it. */}
       {stale && loadError !== null && (
         <ErrorBanner
           errorSource="project-setup-load"
@@ -359,6 +326,30 @@ export function ProjectSetupPanel({
         error={saveError?.copy}
         details={saveError?.details}
       />
+      {state.issueTracker !== undefined && issueTrackerOffers.length > 0 && (
+        <SettingsRowsGroup dataTestId="project-setup-issue-tracker">
+          <IssueTrackerChoiceRow
+            id="project-setup-issue-tracker-choice"
+            value={state.issueTracker.chosen}
+            width="wide"
+            offers={issueTrackerOffers}
+            defaultLabel={`Organization default (${organizationIssueTrackerLabel(
+              state.issueTracker.organizationDefault,
+              issueTrackerOffers,
+            )})`}
+            description="Where this project looks up issues, for everyone on it. Each person connects their own account."
+            onChange={(issueTracker) =>
+              void save(ISSUE_TRACKER_KEY, (current) => ({
+                ...projectSetupCurrentWrite(current),
+                issueTracker,
+              }))
+            }
+            busy={pending === ISSUE_TRACKER_KEY}
+            disabled={pending !== null}
+            readOnly={!state.canEdit || stale}
+          />
+        </SettingsRowsGroup>
+      )}
       {projectSetupSectionKinds(agentsAndPipelinesEnabled).map((kind) => (
         <ProjectSetupSection
           key={kind}
@@ -385,7 +376,6 @@ export function ProjectSetupPanel({
           }
         />
       ))}
-      {/* Absent from a server from before shared connections. */}
       {(state.connectors !== undefined ||
         state.recommendedConnectors !== undefined) && (
         <ProjectConnectorsSection
@@ -666,7 +656,6 @@ function AddItemRow({
 
 const noop = (): void => undefined;
 
-/** Sample rows for the loading state: plain, of the loaded shape. */
 const SAMPLE_STATE: ProjectSetupState = {
   projectId: 'sample-project',
   organizationId: 'sample-organization',
@@ -691,10 +680,6 @@ const SAMPLE_STATE: ProjectSetupState = {
   ],
 };
 
-/**
- * The panel while it loads: the real sections with sample rows inside
- * `Skeleton`, so it measures them into bars in place.
- */
 function ProjectSetupSkeleton({
   agentsAndPipelinesEnabled,
 }: {

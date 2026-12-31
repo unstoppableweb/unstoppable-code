@@ -8,24 +8,13 @@ import type { ToolServiceOutcome } from './define-tool';
 import { toolError, type ToolError } from './tool-errors';
 import type { ServerAuthorizedToolContext } from './types';
 
-/**
- * Replay receipts for MCP writes whose repeat is not naturally safe: keyed
- * creates (`idempotencyKey`), and revisioned writes run under confirmation
- * (keyed by the pending action). A receipt settles inside the service's own
- * commit through `onCommit`, so it is completed exactly when the effect is:
- * an unsettled claim means nothing committed and the service may run again,
- * and a second concurrent commit rolls back. Receipts hold identity only.
- */
-
 export type ToolReceiptResource = { kind: string; externalId: string };
 
-/** Run inside the transaction that commits the resource. */
 export type ToolReceiptHook = (
   tx: Prisma.TransactionClient,
   resource: ToolReceiptResource,
 ) => Promise<void>;
 
-/** Another call with the same receipt key committed first. */
 export class ToolReceiptSettledError extends Error {
   constructor() {
     super('This tool receipt was already settled.');
@@ -39,7 +28,6 @@ function sha256(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
-/** The receipt key for a revisioned write running under confirmation. */
 export function confirmationReceiptKey(
   context: Pick<ServerAuthorizedToolContext, 'confirmation'>,
 ): string | null {
@@ -63,7 +51,6 @@ async function claim(
     .map((tool) => tool.name);
   const sendsEmail = emailTools.includes(toolName);
   return prisma.$transaction(async (tx) => {
-    // The connection lock serializes claims, so the email allowance is exact.
     const connection = await lockAndLoadAgentConnection(
       tx,
       context.connection.id,
@@ -109,7 +96,6 @@ async function claim(
           },
         };
       }
-      // Unsettled: nothing committed, so the service may run again.
       return { state: 'claimed', receiptId: existing.id };
     }
     if (sendsEmail) {
@@ -174,7 +160,6 @@ async function readCompleted(
       },
     },
   });
-  // Another call that reused the key never reads this call's result.
   if (
     row === null ||
     row.argumentHash !== argumentHash ||
@@ -187,12 +172,6 @@ async function readCompleted(
   return { kind: row.resourceKind, externalId: row.resourceExternalId };
 }
 
-/**
- * Runs one write under a receipt. `run` gets the hook to call inside its
- * committing transaction; `rebuild` turns a settled resource back into the
- * tool's output for a replay. A definite refusal (`ok: false`) releases the
- * claim, so the key and the email allowance are not spent.
- */
 export async function runWithToolReceipt<Output>(
   context: ServerAuthorizedToolContext,
   input: { toolName: string; key: string; arguments: unknown },
@@ -222,8 +201,6 @@ export async function runWithToolReceipt<Output>(
     return rebuild(settled);
   }
   if (!outcome.ok) {
-    // A concurrent call with the same key may have committed first, and its
-    // effect (a taken name, say) is why this one was refused: replay it.
     const settled = await readCompleted(
       context.connection.id,
       input.toolName,
@@ -238,11 +215,6 @@ export async function runWithToolReceipt<Output>(
   return outcome;
 }
 
-/**
- * The settled resource for this receipt key and these exact arguments, or
- * null while it is unsettled or the key was reused (unknown, never
- * permission to run again). For `tool.reconcile`.
- */
 export async function readToolReceipt(
   context: ServerAuthorizedToolContext,
   toolName: string,
@@ -257,10 +229,6 @@ export async function readToolReceipt(
   );
 }
 
-/**
- * Deletes receipts past the 90-day tombstone window, connection by
- * connection under the same lock order as claims. Returns the count.
- */
 export async function scrubToolReceipts(now = new Date()): Promise<number> {
   const cutoff = new Date(now.getTime() - TOMBSTONE_RETENTION_MS);
   const due = await prisma.agentToolReceipt.findMany({

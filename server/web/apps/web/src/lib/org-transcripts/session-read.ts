@@ -22,7 +22,6 @@ import { qualifyingTurnWhere, type SessionKey } from './session-selection';
 
 const logger = loggerFor('org-transcripts');
 
-/** Session view page: up to 25 turns or 2 MiB of projected messages, at least one turn. */
 export const SESSION_VIEW_TURN_LIMIT = 25;
 export const SESSION_VIEW_BYTE_BUDGET = 2 * 1024 * 1024;
 
@@ -44,11 +43,6 @@ const TURN_SELECT = {
   ownerOrganizationId: true,
 } as const;
 
-/**
- * Resolves a session ID (any qualifying turn's external ID) inside the
- * organization's current scope. Another org's ID, a turn that left the scope
- * and an unknown ID all answer not found.
- */
 export async function resolveOrgTranscriptSession(
   access: OrgTranscriptAccess,
   sessionId: string,
@@ -82,7 +76,6 @@ export type SessionTurnRow = Awaited<
   ReturnType<typeof selectSessionTurnRows>
 >[number];
 
-/** One page of a session's qualifying turns, ordered by `(startedAt, id)`. */
 export async function selectSessionTurnRows(
   orgId: number,
   key: SessionKey,
@@ -115,17 +108,12 @@ export async function selectSessionTurnRows(
   });
 }
 
-/**
- * Projects turns, separating permanent per-turn failures (`unavailable`) from
- * a storage error after retries, which becomes a retryable refusal.
- */
 export async function projectSessionTurns(
   turns: readonly SessionTurnRow[],
   options: { env?: TelemetryEnv; archiveCache?: TranscriptArchiveReadCache },
 ): Promise<ProjectedTranscriptTurn<SessionTurnRow>[]> {
   try {
     return await projectTranscriptTurns(turns, {
-      // Messages carry the turn's own ID, as the memory explorer's do.
       chatId: (turn) => turn.externalId,
       onUnavailable: 'report',
       ...(options.env === undefined ? {} : { env: options.env }),
@@ -212,23 +200,12 @@ function decodeTurnsCursor(raw: string): { asOf: Date; after: TurnPosition } {
         },
       };
     }
-  } catch {
-    // Fall through to the typed refusal.
-  }
+  } catch {}
   throw new OrgTranscriptError('invalid', 'Invalid cursor');
 }
 
-/**
- * Clock tolerance between the cursor's `asOf` (this server's clock) and the
- * view event's `createdAt` (the database's).
- */
 const VIEW_CLOCK_TOLERANCE_MS = 60_000;
 
-/**
- * Whether this viewer has a `SESSION_VIEWED` for the session recorded when the
- * cursor's snapshot began. A cursor is client-held and unsigned, so a page
- * past the first records nothing only when a recorded first view backs it.
- */
 async function hasRecordedView(
   access: OrgTranscriptAccess,
   sessionRef: string,
@@ -247,11 +224,6 @@ async function hasRecordedView(
   return event !== null;
 }
 
-/**
- * One page of a session's transcript. The first page records
- * `SESSION_VIEWED` before returning; a later page records nothing when that
- * view is on record, and records it otherwise (a hand-built cursor).
- */
 export async function getOrgTranscriptSession(
   access: OrgTranscriptAccess,
   sessionId: string,

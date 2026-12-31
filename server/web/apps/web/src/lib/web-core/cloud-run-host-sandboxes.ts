@@ -1,26 +1,3 @@
-// ---------------------------------------------------------------------------
-// The sandboxes worktree and Cowork cloud runs work in (CAN-6672 part 3,
-// plan CP-29): that place's own, beside its chats.
-//
-// - A worktree run works in the worktree's current sandbox. Its incarnation
-//   wakes a sleeping one through the worktree's Git control session, as a
-//   chat's paid wake does, under the worktree's execution claim, so an
-//   archive or recovery never passes its fence while the wake is in flight.
-//   A worktree that is archived, being recovered or combined, or whose
-//   sandbox Core lost, refuses the run.
-// - A Cowork run works in its project's shared sandbox, woken through the
-//   project's newest chat on it.
-// - Both check the run's person still owns the place (the account Core
-//   bills) and that its owner can pay for a wake, as a chat's wake does.
-//   The runner's own RUN lease then keeps the sandbox up beside the chats'.
-// - A worktree's GitHub repositories name its run's credential window
-//   (CAN-6739).
-// - A local worktree's run (CAN-6869) pins the head it pushed: after the
-//   wake, the worktree's checkout is fast-forwarded to it through its Git
-//   session, and an incarnation that starts the run runs at exactly that head or not at
-//   all.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { PIPELINE_SANDBOX_MEMORY_BYTES_PER_VCPU } from '@canopy/pipeline-interop/sandbox-size';
 import { CoreApiError, type CoreFacade } from '@/lib/agentic-core/core-facade';
@@ -36,10 +13,6 @@ import type { CloudRunIncarnationRef } from './cloud-run-supervisor';
 
 type Placed = Pick<CloudRunPlacement, 'coreContextAccountId' | 'location'>;
 
-/**
- * A worktree or project that can't host the run, said for the run's person:
- * a refusal that ends the run shows it there (CAN-6869).
- */
 function refused(message: string): CloudRunActionOutcome {
   return { ok: false, error: 'refused', message, shown: true };
 }
@@ -48,7 +21,6 @@ function transient(message: string): CloudRunActionOutcome {
   return { ok: false, error: 'transient', message };
 }
 
-/** The worktree facts a run's wake reads, for the run's person. */
 interface HostWorktree {
   readonly id: number;
   readonly userId: number;
@@ -60,23 +32,17 @@ interface HostWorktree {
     readonly id: number;
     readonly externalId: string;
   } | null;
-  /** The root repository's mount folder. */
   readonly mount: string | null;
-  /** Its GitHub repositories, as `owner/name` (CAN-6739). */
   readonly repositories: readonly string[];
-  /** The root repository's Core `repoId`; null before its checkout is ready. */
   readonly rootRepoId: string | null;
 }
 
-/** A worktree's root checkout, as its Git session samples it (CAN-6869). */
 export interface HostCheckout {
-  /** Null when HEAD is detached. */
   readonly branch: string | null;
   readonly headSha: string | null;
   readonly dirty: boolean;
 }
 
-/** The Cowork project facts a run's wake reads, for the run's person. */
 interface HostProject {
   readonly userId: number;
   readonly runnable: boolean;
@@ -85,23 +51,16 @@ interface HostProject {
     readonly id: number;
     readonly externalId: string;
   } | null;
-  /** The session of the project's newest live chat, which runs in its sandbox. */
   readonly chatSessionId: string | null;
 }
 
-/** What the host sandboxes read and claim; Prisma and the cloud services in production. */
 export interface CloudRunHostSandboxSource {
   worktree(placed: Placed): Promise<HostWorktree | null>;
   project(placed: Placed): Promise<HostProject | null>;
-  /** Null when the owner may wake it; else why not. */
   spendRefusal(
     userId: number,
     ownerOrganization: HostWorktree['ownerOrganization'],
   ): Promise<string | null>;
-  /**
-   * Runs `wake` under the worktree's execution claim: null when the claim
-   * was refused, with the reason.
-   */
   claimed<T>(
     worktree: HostWorktree,
     idempotencyKey: string,
@@ -113,18 +72,10 @@ export interface CloudRunHostSandboxSource {
         readonly reason: string;
       }
   >;
-  /**
-   * The worktree's root checkout through its Git session, without waking
-   * it (the run's wake just did); null when it can't be read.
-   */
   checkout(
     accountId: string,
     worktree: HostWorktree,
   ): Promise<HostCheckout | null>;
-  /**
-   * Fast-forwards the root checkout from its upstream, as the chat panel's
-   * Pull does, under `key`: a resent key never pulls twice.
-   */
   pull(
     accountId: string,
     worktree: HostWorktree,
@@ -133,7 +84,6 @@ export interface CloudRunHostSandboxSource {
   ): Promise<CloudRunActionOutcome>;
 }
 
-/** Claim refusals a later attempt can pass: a stale read, a full list. */
 const CLAIM_RETRYABLE: ReadonlySet<string> = new Set([
   'stale-lifecycle',
   'stale-sandbox',
@@ -145,12 +95,6 @@ export function createCloudRunHostSandboxes(deps: {
   readonly core: Pick<CoreFacade, 'getSandbox' | 'listSessionFiles'>;
   readonly source: CloudRunHostSandboxSource;
 }): CloudRunHostSandboxes {
-  /** Core's state of the place's sandbox, read without waking it. */
-  /**
-   * Core's state of the place's sandbox, read without waking it, and its
-   * memory when Core states its size (`memoryMb`, else 2 GiB per vCPU, as a
-   * run sandbox's size is reckoned).
-   */
   async function stateOf(
     accountId: string,
     sandboxId: string,
@@ -183,7 +127,6 @@ export function createCloudRunHostSandboxes(deps: {
     }
   }
 
-  /** A wake through one of the sandbox's sessions: a non-paged root listing. */
   async function wakeThrough(accountId: string, sessionId: string) {
     await deps.core.listSessionFiles(accountId, sessionId, {
       path: '.',
@@ -192,15 +135,6 @@ export function createCloudRunHostSandboxes(deps: {
     });
   }
 
-  /**
-   * Moves a local worktree's run to the head it pushed (CAN-6869), after
-   * the wake and before the runner starts. An incarnation that starts the
-   * run, the first or any later one before a handoff was stored, runs at
-   * exactly that head: the checkout must be on the branch, clean, and one
-   * behind it is fast-forwarded from GitHub. One that resumes the run from
-   * its handoff goes on from where the run left the checkout (its own
-   * commits and changes move it), only fast-forwarding a clean one.
-   */
   async function toPinnedHead(
     ref: CloudRunIncarnationRef,
     accountId: string,
@@ -215,8 +149,6 @@ export function createCloudRunHostSandboxes(deps: {
       return refused(
         `The run's cloud worktree is on ${checkout.branch ?? 'a detached HEAD'}, not ${head.branch}.`,
       );
-    // A run that starts runs exactly the pushed snapshot: uncommitted
-    // files in the cloud worktree aren't part of it, even at that head.
     if (checkout.dirty)
       return first
         ? refused(
@@ -238,12 +170,8 @@ export function createCloudRunHostSandboxes(deps: {
       return pulled.ok || pulled.error === 'refused' ? { ok: true } : pulled;
     if (!pulled.ok) return pulled;
     const after = await deps.source.checkout(accountId, worktree);
-    // Unreadable is not moved: the next attempt replays the pull's receipt
-    // and reads again.
     if (after === null)
       return transient("The run's worktree checkout can't be read yet.");
-    // Something written in the cloud worktree while it pulled isn't the
-    // pushed snapshot either.
     if (after.dirty)
       return refused(
         "The run's cloud worktree has uncommitted changes, so it can't run the pushed head as it is. Commit or discard them there, then run again.",
@@ -283,7 +211,6 @@ export function createCloudRunHostSandboxes(deps: {
           );
           if (why !== null) return refused(why);
           const { state, memoryBytes } = await stateOf(accountId, sandboxId);
-          // The place's own sandbox's memory, which sizes the runner.
           const woken = {
             ok: true as const,
             sandboxId,
@@ -296,8 +223,6 @@ export function createCloudRunHostSandboxes(deps: {
             return state === 'awake' && location.head === undefined
               ? woken
               : refused("The run's worktree has no session to wake it.");
-          // A READY sandbox may have outlived its provider session, which
-          // a process start doesn't renew: wake through the session anyway.
           const claimed = await deps.source.claimed(
             worktree,
             `cloud-run:${ref.incarnationId}`,
@@ -333,7 +258,6 @@ export function createCloudRunHostSandboxes(deps: {
           );
           if (why !== null) return refused(why);
           const { state, memoryBytes } = await stateOf(accountId, sandboxId);
-          // The place's own sandbox's memory, which sizes the runner.
           const woken = {
             ok: true as const,
             sandboxId,
@@ -347,7 +271,6 @@ export function createCloudRunHostSandboxes(deps: {
               : refused(
                   "The run's project has no chat to wake its sandbox. Start a chat in it first.",
                 );
-          // As for a worktree: READY doesn't mean its session is current.
           await wakeThrough(accountId, project.chatSessionId);
           return woken;
         }
@@ -359,12 +282,6 @@ export function createCloudRunHostSandboxes(deps: {
   };
 }
 
-/**
- * The chat a Cowork run wakes its project's sandbox through: the project's
- * newest live chat. Cowork chats run in the project's shared sandbox and
- * have no worktree; they never record a sandbox binding (that is a
- * worktree chat's), so the lookup doesn't filter on one.
- */
 export function cloudRunCoworkWakeChatQuery(workspaceId: number) {
   return {
     where: {
@@ -378,7 +295,6 @@ export function cloudRunCoworkWakeChatQuery(workspaceId: number) {
   } as const;
 }
 
-/** The worktree execution-claim store a run's wake goes through. */
 export interface CloudRunWorktreeClaimStore {
   admit(request: {
     readonly userId: number;
@@ -395,17 +311,10 @@ export interface CloudRunWorktreeClaimStore {
       }
     | { readonly kind: 'refused'; readonly reason: string }
   >;
-  /** False when the claim is gone (the worktree's lifecycle moved on). */
   mark(worktreeId: number, claimId: string, at: Date): Promise<boolean>;
   settle(worktreeId: number, claimId: string): Promise<unknown>;
 }
 
-/**
- * Runs a wake under the worktree's execution claim, as a chat's claimed
- * call does: a retry of the same incarnation's wake (same key) rides the
- * claim its first attempt admitted and leaves settling it to that attempt;
- * only the attempt that admitted the claim settles it.
- */
 export function cloudRunWorktreeClaim(
   store: CloudRunWorktreeClaimStore,
 ): CloudRunHostSandboxSource['claimed'] {
@@ -416,8 +325,6 @@ export function cloudRunWorktreeClaim(
     const admission = await store.admit({
       userId: worktree.userId,
       worktreeId: worktree.id,
-      // The wake is a file listing that may wake the sandbox, as a
-      // chat's waking file call is claimed.
       kind: 'files',
       sandboxId: worktree.sandboxId,
       lifecycleRevision: worktree.lifecycleRevision,
@@ -438,7 +345,6 @@ export function cloudRunWorktreeClaim(
   };
 }
 
-/** The production source: Prisma rows and the cloud services chats use. */
 export const PRISMA_CLOUD_RUN_HOST_SANDBOX_SOURCE: CloudRunHostSandboxSource = {
   async worktree(placed) {
     if (placed.location?.kind !== 'worktree') return null;
@@ -485,7 +391,6 @@ export const PRISMA_CLOUD_RUN_HOST_SANDBOX_SOURCE: CloudRunHostSandboxSource = {
         },
       },
     });
-    // Only the run's person's worktree, in the project its start pinned.
     if (
       row === null ||
       row.purgedAt !== null ||
@@ -570,8 +475,6 @@ export const PRISMA_CLOUD_RUN_HOST_SANDBOX_SOURCE: CloudRunHostSandboxSource = {
   async spendRefusal(userId, ownerOrganization) {
     const { wakeSpendabilityFailure } =
       await import('@/lib/cloud/cloud-session-sandbox-access');
-    // A cloud run's compute is always paid with credits (settlement debits
-    // it), so the own-key allowance must not admit it at 0 credits.
     const failure = await wakeSpendabilityFailure(
       userId,
       { ownerOrganization },
@@ -631,14 +534,8 @@ export const PRISMA_CLOUD_RUN_HOST_SANDBOX_SOURCE: CloudRunHostSandboxSource = {
   },
 };
 
-/** What a pinned head's pull reads of Core's git operations. */
 type CloudRunPullCore = Pick<CoreFacade, 'postSessionGitPull'>;
 
-/**
- * A pull refused only because a read lease (a status sample) held the
- * worktree: it ran nothing, and Core keeps that refusal under its key, as
- * the chat panel's git actions find (`cloud-worktree-git-actions.ts`).
- */
 function readLeaseConflict(error: unknown): boolean {
   if (
     !(error instanceof CoreApiError) ||
@@ -653,11 +550,6 @@ function readLeaseConflict(error: unknown): boolean {
   );
 }
 
-/**
- * Core's busy answers (`cloud-worktree-git-actions.ts` reads them the same
- * way): another Git action's lease, a command still being stopped, or the
- * sandbox's GitHub sign-in being changed. Each ends on its own.
- */
 const PULL_BUSY_CODES: ReadonlySet<string> = new Set([
   'SANDBOX_LEASE_CONFLICT',
   'SANDBOX_COMMAND_TERMINATION_PENDING',
@@ -665,14 +557,12 @@ const PULL_BUSY_CODES: ReadonlySet<string> = new Set([
   'WORKSPACE_VM_BUSY',
 ]);
 
-/** Core's settled pull receipts that didn't move the checkout. */
 const TERMINAL_UNSUCCESSFUL: ReadonlySet<string> = new Set([
   'FAILED',
   'CANCELLED',
   'TIMED_OUT',
 ]);
 
-/** Core's codes for a pull that can't fast-forward, or has no upstream. */
 const PULL_REFUSED_CODES: ReadonlySet<string> = new Set([
   'GIT_PULL_NOT_FAST_FORWARD',
   'GIT_HEAD_MISMATCH',
@@ -682,12 +572,6 @@ const PULL_REFUSED_CODES: ReadonlySet<string> = new Set([
   'GIT_NO_UPSTREAM',
 ]);
 
-/**
- * One keyed fast-forward pull of a worktree's checkout (CAN-6869), waking
- * nothing more (the run's wake did): a pull Core still runs is transient,
- * and the next attempt under the same key follows it rather than pulling
- * again; one that can't fast-forward is refused.
- */
 export async function cloudRunCheckoutPull(
   core: CloudRunPullCore,
   accountId: string,
@@ -709,11 +593,6 @@ export async function cloudRunCheckoutPull(
       },
       { wake: true, waitMs: 20_000 },
     );
-  // Core keeps every outcome under its key, so a pull that failed for a
-  // reason that may clear (a read lease's conflict, a fetch that failed) is
-  // posted once more at once under a fresh key derived from it, and the
-  // next attempt does the same after replaying the first key's failure.
-  // A second pull is harmless: each one pins the head it moves from.
   const retryKey = `${key}:retry:${now()}`;
   const retryable = (receipt: {
     status: string;
@@ -743,8 +622,6 @@ export async function cloudRunCheckoutPull(
           "The run's cloud worktree can't fast-forward to the pushed head: it has commits the branch on GitHub doesn't.",
         );
   } catch (error) {
-    // A lease another action holds (a chat's turn, a status read) ends on
-    // its own: the next attempt pulls again.
     return error instanceof CoreApiError &&
       error.code !== undefined &&
       PULL_BUSY_CODES.has(error.code)

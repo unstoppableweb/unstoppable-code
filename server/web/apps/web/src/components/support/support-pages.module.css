@@ -1,13 +1,3 @@
-/*
- * Help-center layout for the `/support` markdown silo. Hero, eyebrow, and
- * heading typography come from shared marketing and typography utilities; this
- * module owns only the support-specific category grid, article list,
- * and single-column article reading layout.
- *
- * `--um-accent-*` tokens are scoped to `.pageHero`; the article page sits
- * outside that scope, so accent references fall back to the theme accent.
- */
-
 .lead {
   max-width: 640px;
   margin: 20px 0 0;
@@ -140,8 +130,6 @@
 }
 
 .articlePage {
-  /* The sticky marketing header's height, as `.publicContent` binds it in
-     unstoppable-marketing-pages.module.css. */
   --public-header-offset: var(--uc-header-height);
 
   width: min(100%, 840px);
@@ -165,8 +153,6 @@
   min-width: 0;
 }
 
-/* A heading opened by its anchor clears the sticky header, as on the
-   marketing pages. */
 .articleBody :is(h2, h3) {
   scroll-margin-top: calc(var(--public-header-offset) + 16px);
 }
@@ -181,8 +167,6 @@
   object-fit: cover;
 }
 
-/* Bold marks interface labels in a support article, so a link needs its own
-   cue. Two classes outrank the landing sheet's `.root a` reset. */
 .articlePage .articleBody a {
   color: var(--um-accent-text, var(--fg-accent));
   text-decoration: underline;
@@ -228,7 +212,6 @@
   gap: 12px 24px;
 }
 
-/* Two classes: the landing sheet's `.root a` resets link ink to inherit. */
 .contactCta .contactButton {
   display: inline-flex;
   min-height: 48px;

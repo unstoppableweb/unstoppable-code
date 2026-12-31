@@ -1,8 +1,3 @@
-/**
- * The browser's calls to the cloud task stop routes (CAN-5205). Chat ids are
- * the cloud local ids the shared UI holds; the routes take the external id.
- * With a web core connection they go over its operations (CAN-6107).
- */
 import { z } from 'zod';
 import type { BackgroundTaskStopOutcome } from '@canopy/app-core';
 import type { CanopyErrorPayload } from '@canopy/protocol/canopy-core';
@@ -25,7 +20,6 @@ export interface CloudAgentTaskStopAllReceipt {
   readonly sessionEnded: boolean;
 }
 
-/** A stop the server refused; `code` is Core's when it named one. */
 export class CloudAgentTaskStopError extends Error {
   readonly status: number;
   readonly code?: string;
@@ -69,7 +63,6 @@ async function refusal(response: Response): Promise<CloudAgentTaskStopError> {
   );
 }
 
-/** A web core refusal as the stop route's: its words and Core's old code. */
 const webCoreRefusal =
   (notStoppable: string) =>
   (status: number, error: CanopyErrorPayload): CloudAgentTaskStopError =>

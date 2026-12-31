@@ -51,46 +51,25 @@ import {
   gatewaySummaryOf,
 } from './provider-choice/personal-gateway';
 
-/** Marks the card done for this account; a failed write may show it again. */
 function markConnectProvidersDone(): void {
   void fetchBackendUrl('/v1/account/onboarding/connect-providers', {
     method: 'POST',
-  }).catch(() => {
-    // The card hides now either way; a lost write only brings it back once.
-  });
+  }).catch(() => {});
 }
 
 export interface ConnectProvidersCardOptions {
-  /** The server's answer for this load; `null` when the card never shows. */
   readonly onboarding: ConnectProvidersOnboarding | null;
-  /**
-   * The card may show now: a Personal target, no held send. Turning this off
-   * hides the card without marking it done.
-   */
   readonly eligible: boolean;
-  /** The personal wallet, for the AI Credits row. */
   readonly creditsBalance: CreditsBalanceState;
-  /** A key or the gateway connected from the card. */
   readonly onSourceConnected: (source: PaidSendOwnSource) => void;
-  /** A key was removed: its models leave the catalog. */
   readonly onSourceRemoved?: (() => void) | undefined;
 }
 
 export interface ConnectProvidersCard {
-  /** The card, in place of the New Task suggestions, or `undefined`. */
   readonly node: ReactNode | undefined;
-  /** A first send went out: the card is done for good. */
   readonly finish: () => void;
 }
 
-/**
- * The first-visit "Connect your subscriptions" card on `/chat` (CAN-7502): the
- * shared inline provider chooser with the person's own Anthropic and OpenAI
- * keys, their AI gateway and AI Credits as equal rows. Skip, Continue or a
- * first send hides it for good. A hook so the page owns the purchase and
- * the card's state: the New Task view remounts what it hosts when its layout
- * changes.
- */
 export function useConnectProvidersCard({
   onboarding,
   eligible,
@@ -144,7 +123,6 @@ function ConnectProvidersCardView({
   readonly onboarding: ConnectProvidersOnboarding;
   readonly creditsBalance: CreditsBalanceState;
   readonly onSourceConnected: (source: PaidSendOwnSource) => void;
-  /** A key was removed: its models leave the catalog. */
   readonly onSourceRemoved?: (() => void) | undefined;
   readonly onFinish: (connected: boolean) => void;
 }): JSX.Element {
@@ -286,8 +264,6 @@ function ConnectProvidersCardView({
           organizationId={onboarding.gateway.organizationId}
           onClose={() => setGatewayOpen(false)}
           onSaved={(config) => {
-            // The dialog saves with the gateway on (`enableOnSave`), so a
-            // saved config with models always reads as configured.
             const summary = gatewaySummaryOf(
               onboarding.gateway?.organizationId ?? '',
               config,

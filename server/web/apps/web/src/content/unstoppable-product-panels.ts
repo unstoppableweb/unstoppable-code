@@ -8,11 +8,6 @@ import {
   type HomeFeatureId,
 } from './unstoppable-home-feature-order';
 
-/**
- * Keep the distinct product explanation ahead of the complete homepage story.
- * These are original feature indexes, so copy and its art stay paired even
- * when generic benefits and overlapping long-form panels are omitted.
- */
 const PRODUCT_PANEL_INDEXES = {
   'bring-your-own-subscription': [0, 2],
   'browser-automations': [0],
@@ -79,7 +74,6 @@ const leadingHomeFeatures: Readonly<
   'agent-ide-vs-terminal': ['tools'],
 };
 
-/** Lead with focused proof, then include every remaining homepage row once. */
 export function productHomeFeatureOrder(
   page: ProductPageDefinition,
 ): readonly HomeFeatureId[] | undefined {
@@ -97,7 +91,6 @@ export function productHomeFeatureOrder(
     ? leadingHomeFeatures[page.slug]
     : undefined;
   if (!leading) return undefined;
-  // Keep the requested prefix, then inherit the current default without duplicates.
   return [
     ...leading,
     ...HOME_FEATURE_ORDER.filter((id) => !leading.includes(id)),

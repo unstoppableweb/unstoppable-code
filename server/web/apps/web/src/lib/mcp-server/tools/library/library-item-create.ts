@@ -136,7 +136,6 @@ async function rebuildCreate(
   return createOutcome(resource.externalId, kind);
 }
 
-/** Creates one library item under an explicit owner, with keyed replay protection. */
 export const libraryItemCreate = defineTool({
   name: 'library_item_create',
   server: 'account',
@@ -287,8 +286,6 @@ export const libraryItemCreate = defineTool({
           try {
             switch (input.kind) {
               case 'skill':
-                // MCP creates carry no package, so an identical existing
-                // skill keeps its supporting files.
                 await createSharedSkill(authorized.user, body, {
                   ...options,
                   keepExistingPackage: true,
@@ -306,8 +303,6 @@ export const libraryItemCreate = defineTool({
                   body,
                   options,
                 );
-                // The service reuses the person's plugin with the same
-                // reference without applying the requested owner.
                 if (!created) {
                   return {
                     ok: false,

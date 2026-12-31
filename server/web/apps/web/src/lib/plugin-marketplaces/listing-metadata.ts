@@ -34,7 +34,6 @@ export function boundedDisplayText(
   return Array.from(text).slice(0, limit).join('');
 }
 
-/** Listing URLs are display-only. No caller fetches manifest URLs. */
 export function publicHttpsUrl(value: unknown): string | null {
   if (
     typeof value !== 'string' ||
@@ -73,7 +72,6 @@ export function boundedUtf8Text(
   limit: number,
 ): { text: string; truncated: boolean } | null {
   try {
-    // Validate the entire input, including bytes beyond the display cap.
     new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     let end = Math.min(bytes.byteLength, limit);
     while (end < bytes.byteLength && end > 0 && (bytes[end] & 0xc0) === 0x80)
@@ -117,7 +115,6 @@ export function logoContentType(path: string): string | null {
   }
 }
 
-/** SVG is deliberately limited to static geometry, with no active/resource tags. */
 function safeSvg(content: Uint8Array): boolean {
   const decoded = boundedUtf8Text(content, PLUGIN_LOGO_MAX_BYTES);
   if (!decoded || decoded.truncated) return false;

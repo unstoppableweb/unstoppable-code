@@ -16,12 +16,6 @@ interface FirstScreenPluginsPageProps extends RemoteControlPluginsPageProps {
   };
 }
 
-/**
- * The Marketplace with its first-screen data (CAN-3751): the inventory,
- * catalogs and cloud lists the server read for it. The page renders once:
- * while the reads are on their way only its lists wait for them, so the
- * search and anything typed into it stay as they arrive.
- */
 export function FirstScreenPluginsPage({
   firstScreen,
   account,

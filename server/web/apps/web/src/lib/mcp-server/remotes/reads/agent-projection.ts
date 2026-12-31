@@ -5,11 +5,6 @@ import {
 import { projectKind } from './project-kind';
 import type { AgentProject, AgentTask } from './types';
 
-/**
- * Pure projections from a computer's shell state to the agent read shapes,
- * shared by every remote read source.
- */
-
 type WorkspaceProjection = RemoteControlSessionShellState['workspaces'][number];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -36,7 +31,6 @@ function ownerOrganizationId(workspace: WorkspaceProjection): string | null {
   return typeof organizationId === 'string' ? organizationId : null;
 }
 
-/** Pure projection shared by cached and future immutable live-snapshot reads. */
 export function projectRemoteControlAgentProject(
   workspace: WorkspaceProjection,
   sourcePayload: unknown,
@@ -94,6 +88,7 @@ function statusInputs(
     'knowledge',
     'plugins',
     'pluginSelectionsDetail',
+    'pluginSelectionsUnread',
     'pluginSelections',
     'settings',
     'lifecycle',
@@ -149,9 +144,6 @@ function lastTurn(
     const value = sourcePayload[key];
     if (value !== undefined) result[key] = value;
   }
-  // The desktop's record of how its latest turn ended, unless a turn runs
-  // now. Later groups can be async answers or folded steering in that same
-  // turn, so the record, not the newest group, names the turn.
   const end = sourcePayload['lastTurnEnd'];
   if (
     isRecord(end) &&
@@ -169,7 +161,6 @@ function lastTurn(
   return Object.keys(result).length > 0 ? result : null;
 }
 
-/** Pure projection shared by cached and future immutable live-snapshot reads. */
 export function projectRemoteControlAgentTask(input: {
   localChatId: string;
   localWorkspaceId: string | null;

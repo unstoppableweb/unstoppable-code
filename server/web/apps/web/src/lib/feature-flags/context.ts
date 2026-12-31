@@ -15,7 +15,6 @@ export interface BrowserFeatureFlagUser {
   organizationTeamExternalIds?: readonly string[];
 }
 
-/** LaunchDarkly string matching is case-sensitive, so `email` is always lowercase. */
 export function normalizeFeatureFlagEmail(value: string): string {
   return value.trim().toLowerCase();
 }
@@ -24,12 +23,6 @@ function sortUnique(values: readonly string[]): string[] {
   return [...new Set(values.filter((value) => value.trim().length > 0))].sort();
 }
 
-/**
- * The account row and memberships a flag context is built from. A protected
- * render evaluates a dozen flags for the same viewer, and each used to read
- * them again; `cache()` makes that one read per server request. Outside a
- * server render (route handlers, scripts) it is a plain call.
- */
 const loadFlagMembership = cache((email: string) =>
   prisma.user.findUnique({
     where: { email },

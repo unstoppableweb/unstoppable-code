@@ -70,8 +70,6 @@ export const DELETE = accountRoute(
       return authResult.response;
     }
     const { kind, sourceId } = await context.params;
-    // `?share=revoke` is the distinct destructive "kill the share link" action
-    // (skills only). The default DELETE only removes the profile listing.
     const revokeShare =
       new URL(request.url).searchParams.get('share') === 'revoke';
     try {

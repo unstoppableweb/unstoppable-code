@@ -1,11 +1,5 @@
-/** The state field where Better Auth stores the OIDC nonce it minted. */
 export const OIDC_TRANSACTION_NONCE_FIELD = 'idTokenNonce';
 
-/**
- * The nonce Better Auth bound into this callback's OAuth state. Core writes it
- * after any caller-supplied `additionalData`, so a sign-in request cannot
- * choose it.
- */
 export async function expectedOidcTransactionNonce(): Promise<string> {
   const { getOAuthState } = await import('better-auth/api');
   const state: unknown = await getOAuthState();

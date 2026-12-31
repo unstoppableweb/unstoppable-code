@@ -18,7 +18,6 @@ const metadata = {
   minOrganizationRole: null,
   lapsedOrganization: 'allowed',
   backingStatus: 'partial',
-  // Connected hosts archive only (CAN-7446); delete is refused there.
   hostSupport: {
     managed: true,
     connected: true,
@@ -31,7 +30,6 @@ const metadata = {
   requiredHostCapability: null,
   paging: null,
   confirmation: {
-    // Destructive, so it always asks first, whatever the task confirmation rule.
     class: 'destructive',
     action: 'Archive or delete a task',
     effects: [
@@ -60,9 +58,9 @@ const metadata = {
   },
   idempotency: 'keyed',
   parityTestReference: {
-    status: 'wired',
-    path: 'apps/web/src/lib/mcp-server/__tests__/tasks-tools-golden.test.ts',
-    testCase: 'creates, sends and reads tasks on connected hosts',
+    status: 'pending',
+    path: null,
+    testCase: null,
   },
   shippingPreconditions: [],
   shippingSlice: 'S6',

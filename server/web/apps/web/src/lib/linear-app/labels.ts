@@ -1,31 +1,3 @@
-// ---------------------------------------------------------------------------
-// Bot trigger labels in a member's linked Linear workspaces (CAN-10221, S6b).
-//
-// - `account.linear.labels.read`: the label names Change label offers, read
-//   with each workspace's Unstoppable app token. Names only (those a Bot's
-//   label can be), deduplicated, sorted, at most 250.
-// - `account.linear.labels.ensure`: a Bot's default `bot:<handle>` label,
-//   created as a workspace label where no workspace label of that name
-//   exists. The name is held to that shape by the protocol schema before it
-//   reaches here.
-//
-// Workspace labels only, for both: the app can see private teams' labels the
-// member can't, so their names never reach the member here.
-//
-// Scope: only workspaces the member has a link to (not unlinked) and the app
-// is installed and enabled in, read again on every call; nothing in a
-// request names a workspace. The member's own Linear token is never kept
-// (S5a), so labels are read and created as the app, not as the member: the
-// app's own permissions in the workspace apply, not the member's. So each
-// account creates at most `LINEAR_LABEL_CREATES_PER_DAY` labels per
-// workspace a day (per process: a cost bound, not a security control).
-// Ensure is idempotent: it looks the name up (case-insensitively, team and
-// workspace labels), creates only when missing, and settles a refused or
-// unknown create by looking again, so two calls at once converge on one
-// label. Only a create that happened counts against the cap. Logs carry outcome codes and counts only, never a label or
-// workspace name, nor a token.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   LINEAR_LABELS_MAX,
@@ -49,26 +21,17 @@ const CREATE_MUTATION =
   'mutation ($input: IssueLabelCreateInput!) { issueLabelCreate(input: $input) { success } }';
 
 export interface LinearLabelDeps {
-  /**
-   * The Linear organization ids the member has an active link to, with the
-   * app installed and enabled there.
-   */
   linkedWorkspaces(userId: number): Promise<readonly string[]>;
-  /** The workspace's app token; null when it has no enabled install. */
   token(organizationId: string): Promise<LinearAppToken | null>;
   readonly fetch: LinearFetch;
-  /** The per-account, per-workspace create cap. */
   readonly creates: LinearLabelCreateCap;
 }
 
 export interface LinearLabelCreateCap {
-  /** Whether the account may create one more label in the workspace now. */
   canCreate(userId: number, organizationId: string): boolean;
-  /** Counts one label the account created there. */
   recordCreate(userId: number, organizationId: string): void;
 }
 
-/** The member's workspaces; a database failure reads as unreachable. */
 async function workspacesOf(
   deps: LinearLabelDeps,
   userId: number,
@@ -83,10 +46,6 @@ async function workspacesOf(
   }
 }
 
-/**
- * The workspace's app token. A refresh, key or database failure reads as
- * Linear not answering: `undefined`. Null when the app isn't installed.
- */
 async function tokenFor(
   deps: LinearLabelDeps,
   organizationId: string,
@@ -121,7 +80,6 @@ function nameOf(node: unknown): string | null {
   return isBotTriggerLabel(name) ? name : null;
 }
 
-/** `account.linear.labels.read`. A workspace Linear can't read adds none. */
 export async function listLinearTriggerLabels(
   userId: number,
   deps: LinearLabelDeps,
@@ -171,7 +129,6 @@ async function find(
 
 type EnsureOutcome = 'ok' | 'refused' | 'unreachable' | 'capped';
 
-/** One workspace: look up, create when missing, look again when unsure. */
 async function ensureOne(
   deps: LinearLabelDeps,
   target: {
@@ -196,8 +153,6 @@ async function ensureOne(
     deps.creates.recordCreate(target.userId, target.organizationId);
     return 'ok';
   }
-  // A refused create is usually another call's label of the same name, and
-  // an unknown one may have applied: the label being there now decides.
   const after = await find(deps, target.accessToken, name);
   if (after === 'found') {
     if (created.kind === 'unreachable')
@@ -221,10 +176,8 @@ function createSucceeded(data: unknown): boolean {
   );
 }
 
-/** The answer for several workspaces: the first problem, by weight. */
 const OUTCOME_ORDER = ['unreachable', 'refused', 'capped', 'ok'] as const;
 
-/** `account.linear.labels.ensure`, for a name the schema already held. */
 export async function ensureLinearTriggerLabel(
   userId: number,
   name: string,
@@ -260,14 +213,11 @@ export async function ensureLinearTriggerLabel(
   };
 }
 
-/** The most label calls one account makes per window. */
 export const LINEAR_LABEL_CALLS_PER_WINDOW = 30;
 export const LINEAR_LABEL_WINDOW_MS = 60_000;
-/** The most labels one account creates in one workspace a day. */
 export const LINEAR_LABEL_CREATES_PER_DAY = 20;
 const DAY_MS = 24 * 60 * 60_000;
 
-/** Times within `windowMs` of `at`, dropping the key when none are. */
 function recentTimes(
   times: Map<string, number[]>,
   key: string,
@@ -280,11 +230,6 @@ function recentTimes(
   return recent;
 }
 
-/**
- * The per-account, per-workspace create cap, in this process only. Only a
- * label created counts: a lookup that finds one, or a create that didn't
- * happen, never does.
- */
 export function createLinearLabelCreateCap(
   now: () => number = Date.now,
 ): LinearLabelCreateCap {
@@ -303,10 +248,6 @@ export function createLinearLabelCreateCap(
   };
 }
 
-/**
- * A per-account backstop on label calls, in this process only: it bounds
- * what one account spends of the app's Linear rate limit.
- */
 export function createLinearLabelRateLimit(
   now: () => number = Date.now,
 ): (userId: number) => boolean {

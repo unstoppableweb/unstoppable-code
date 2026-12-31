@@ -9,18 +9,6 @@ function normalized(value: string): string {
   return value.trim().toLowerCase();
 }
 
-/**
- * The membership an accepted invitation joined, once refreshed memberships
- * list it, or `null` while it cannot be told apart (CAN-3672).
- *
- * An invitation that carries its `organizationId` resolves only to that
- * organization: anything else in `after` is someone else's change. An older
- * server's invitation names its organization only, so it resolves to the one
- * membership added since `before` (the snapshot taken just before the write)
- * with that name. No candidate, or two same-named ones, stays unresolved:
- * names cannot prove identity, and selecting the wrong organization is worse
- * than not selecting one.
- */
 export function resolveJoinedOrganization<T extends ListedOrganization>({
   invite,
   before,

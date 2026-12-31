@@ -18,24 +18,12 @@ import {
 } from '@canopy/ui-shared/icons/AppIcons';
 
 interface ProfileShareActionsProps {
-  /** Absolute profile URL to copy. */
   profileUrl: string;
-  /** README badge markdown snippet (image linking to the profile). */
   badgeMarkdown: string;
 }
 
 type ProfileShareAction = 'copy-link' | 'copy-badge' | 'share-x' | 'native';
 
-/**
- * Virality affordances behind a single Share menu: copy the profile link, copy
- * the README badge snippet, share to X, and the native share sheet when the
- * browser offers one. Client-only — the rest of the profile body is
- * server-rendered. Copy items show their "Copied" state in place without
- * closing the menu, mirroring the account dropdown's toggle behavior.
- *
- * Built on the shared floating action menu: the two copies share one icon,
- * the two shares another, and a hairline splits the groups.
- */
 export function ProfileShareActions({
   profileUrl,
   badgeMarkdown,
@@ -54,8 +42,6 @@ export function ProfileShareActions({
     void copyText(value);
   };
 
-  // The menu only renders after a click (post-hydration), so feature-detecting
-  // the native share sheet here cannot cause a server/client mismatch.
   const canNativeShare =
     typeof navigator !== 'undefined' && typeof navigator.share === 'function';
 
@@ -97,9 +83,7 @@ export function ProfileShareActions({
       icon: <ShareIcon />,
       testId: 'share-native',
       onSelect: (): void => {
-        void navigator.share({ url: profileUrl }).catch(() => {
-          // The user dismissing the share sheet rejects; nothing to do.
-        });
+        void navigator.share({ url: profileUrl }).catch(() => {});
       },
     });
   }
@@ -138,7 +122,6 @@ export function ProfileShareActions({
             items={items}
             onSelect={(item): void => {
               item.onSelect?.();
-              // A copy shows "Copied" in place, so the menu stays open.
               if (item.key === 'copy-link' || item.key === 'copy-badge') return;
               setOpen(false);
               triggerRef.current?.focus({ preventScroll: true });

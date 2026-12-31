@@ -1,3 +1,4 @@
+import { urlPreservingText } from '@canopy/protocol/zod-compat';
 import { z } from 'zod';
 import { isCuratedCatalogKey } from '@canopy/protocol/plugin-catalog';
 import { isPipelinePackageDigest } from '@canopy/protocol/pipelines';
@@ -14,10 +15,7 @@ export const catalogKeySchema = z
     isCuratedCatalogKey,
     'Use a lowercase catalog slug without reserved device names',
   );
-const url = z
-  .string()
-  .max(512)
-  .url()
+const url = urlPreservingText(z.string().max(512))
   .refine((value) => {
     if (!URL.canParse(value)) return false;
     const parsedUrl = new URL(value);
@@ -115,7 +113,6 @@ export const updatePipelineSchema = z
   .superRefine(validateSourceIdentityPair);
 export type CreatePipelineBody = z.infer<typeof createPipelineSchema>;
 export type UpdatePipelineBody = z.infer<typeof updatePipelineSchema>;
-/** Bound the actual streamed bytes too: Content-Length is not authoritative. */
 export async function parseCatalogAdminBody<T extends z.ZodType>(
   request: Request,
   schema: T,

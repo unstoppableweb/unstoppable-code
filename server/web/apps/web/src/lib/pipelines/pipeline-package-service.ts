@@ -69,11 +69,6 @@ export class PipelinePackageServiceError extends Error {
   }
 }
 
-/**
- * A package upload refused because a file looks like it holds a secret
- * (CAN-7226). It carries the file's path and the rule, never the matched
- * text.
- */
 export class PipelinePackageSecretError extends PipelinePackageServiceError {
   constructor(
     message: string,
@@ -86,10 +81,6 @@ export class PipelinePackageSecretError extends PipelinePackageServiceError {
   }
 }
 
-/**
- * A package attachment refused because a skill or plugin file trips the
- * shared member check (CAN-7596). `body` is the skill share's 422 body.
- */
 export class PipelinePackageMemberSecretError extends PipelinePackageServiceError {
   readonly body: {
     error: string;
@@ -113,25 +104,11 @@ export class PipelinePackageMemberSecretError extends PipelinePackageServiceErro
 }
 
 const packageSecretLog = loggerFor('pipelines/package-secret-scan');
-/**
- * Refuses an upload whose files look like they hold a secret, reading each
- * entry exactly as the desktop package analysis does before it uploads
- * (findPackageEntryCredential, CAN-7226), so a package the desktop lets a
- * person share is never refused here. Every member file is read, binary or
- * not; a definition document gets the desktop's definition validator.
- * Each distinct blob is read once, so the work is bounded by the upload's own
- * size limits. Only new uploads are checked; committed packages are never
- * rescanned.
- */
 function assertPackageFilesHoldNoSecrets(
   manifest: PipelinePackageManifestV1,
   blobsByHash: ReadonlyMap<string, { content: Uint8Array }>,
   upload: { uploadId: string; digest: string },
 ): void {
-  // A folder or file whose own name looks like a secret is refused whatever
-  // it holds, since its path travels in the package (CAN-7476). Each name is
-  // checked apart, as the desktop analysis checks it, and before any content
-  // is read, so a file read once under a clean name can't hide a second one.
   for (const resource of manifest.resources)
     for (const tree of resource.trees)
       for (const name of [tree.rootName, ...tree.entries.map((e) => e.path)]) {
@@ -152,7 +129,6 @@ function assertPackageFilesHoldNoSecrets(
   const kinds: string[] = [];
   const rules: SharedTextCredentialRule[] = [];
   forEachPipelinePackageManifestText(manifest, ({ kind, value }) => {
-    // Folder and file names were refused just above.
     if (kind === 'folder name' || kind === 'file path') return;
     const rule = labelSecretRule(value, sharedTextLabelCheck);
     if (rule === null) return;
@@ -195,8 +171,6 @@ function assertPackageFilesHoldNoSecrets(
         });
         if (finding === null) continue;
         const { rule, field, nextStep } = finding;
-        // A path that looks like a secret is never logged or sent back
-        // (CAN-7476).
         const fullPath = `${tree.rootName}/${entry.path}`;
         const path = displayableLabel(
           fullPath,
@@ -228,10 +202,6 @@ export interface PackageMemberSecretFinding {
   readonly rule: SharedTextCredentialRule | 'unreadable';
 }
 
-// Skill and plugin files, and a workflow's assets, pipelines, child pipelines
-// and pipeline actions (CAN-7492): the desktop withholds or blocks one that
-// trips the shared check, so only a client that skips it sends one.
-// Definitions keep the package rule; their fields are checked one by one.
 const SHARED_MEMBER_RESOURCE_KINDS: ReadonlySet<
   PipelinePackageManifestV1['resources'][number]['kind']
 > = new Set([
@@ -245,7 +215,6 @@ const SHARED_MEMBER_RESOURCE_KINDS: ReadonlySet<
   'pipeline_action',
 ]);
 
-/** What a refusal names a file's owner by, from its resource's kind. */
 function packageFileOwnerKind(
   resourceKind: PipelinePackageManifestV1['resources'][number]['kind'],
   runtimeKind: string,
@@ -280,11 +249,6 @@ export async function findCommittedPackageMemberSecret(
   );
 }
 
-/**
- * Refuses a package whose skill or plugin files hold something the shared
- * member check catches (CAN-7596). Every attachment runs it, whichever
- * subject carries the package.
- */
 async function assertNoMemberSecret(
   tx: Prisma.TransactionClient,
   packageRow: CommittedPackageRow,
@@ -377,14 +341,6 @@ export interface PipelinePackageDownload {
   manifest: PipelinePackageManifestV1;
 }
 
-/**
- * Every subject that can carry a capability package.
- *
- * Exported as a value so link handling is table-driven rather than a chain of
- * `if (kind === ...)` branches: a missing branch is invisible until a
- * publisher's share silently loses its files, and the exhaustive record below
- * makes the compiler catch an unhandled subject instead.
- */
 export const CAPABILITY_PACKAGE_OWNER_KINDS = [
   'pipeline',
   'automation',
@@ -417,15 +373,6 @@ interface CapabilityPackageLinkTable {
   deleteMany(tx: Prisma.TransactionClient, id: number): Promise<unknown>;
 }
 
-/**
- * The row a subject's own package link lives in.
- *
- * Each entry names its own delegate and primary-key column rather than going
- * through a generic helper: Prisma types every model's `where` shape
- * separately, and a shared signature would only type-check behind a cast.
- * The `Record<CapabilityPackageOwnerKind, ...>` is the part that matters —
- * it makes the compiler reject a new subject that forgot its link table.
- */
 const OWNER_LINK_TABLES: Record<
   CapabilityPackageOwnerKind,
   CapabilityPackageLinkTable
@@ -506,13 +453,6 @@ const OWNER_LINK_TABLES: Record<
   },
 };
 
-/**
- * The row a subject's PUBLIC share pins its package in.
- *
- * A Collection and a Blueprint have no separate public-share row — a
- * Collection is shared through its owner scope, and a Blueprint share row *is*
- * the share — so they pin through their own link table.
- */
 const PUBLIC_SHARE_LINK_TABLES: Record<
   CapabilityPackagePublicShareOwner['kind'],
   CapabilityPackageLinkTable
@@ -958,7 +898,6 @@ export async function commitPipelinePackageUpload(
   });
 }
 
-/** Resolve an upload token once, while staging or attaching its durable package pin. */
 async function resolveCommittedPackageUpload(
   tx: Prisma.TransactionClient,
   input: {
@@ -1088,20 +1027,6 @@ export async function applyPipelinePackageAttachment(
   });
 }
 
-/**
- * An automation binds its package by digest, not by content hash.
- *
- * A pipeline package pins `pipelineContentHash` to the pipeline YAML the
- * server also receives, so both sides can derive the same value. An
- * automation has no such shared preimage: the desktop hashes a local
- * packaging key (the activity's name and raw local action), while the
- * server only ever sees the canonical portable document. Binding those two
- * would also be circular — the document's own content hash covers
- * `capabilityPackage.digest`, which is computed over a manifest that
- * contains `pipelineContentHash`. `expectedDigest` is the exact binding:
- * the document names the package it was built with, and the upload must
- * be that package, owned by this user and still committed.
- */
 export async function applyAutomationPackageAttachment(
   tx: Prisma.TransactionClient,
   input: {
@@ -1354,9 +1279,6 @@ export async function getPublicSkillPackage(
   const packageRow = skill?.publicShare?.packageLink?.package;
   if (!packageRow)
     throw new PipelinePackageServiceError(404, 'Skill package not found');
-  // A pin is required, matching the pipeline and automation siblings. Serving
-  // "whatever is current" to an unpinned caller would hand them a package the
-  // share page never showed them, instead of telling them their pin is stale.
   if (!expectedDigest || expectedDigest !== packageRow.digest)
     throw new PipelinePackageServiceError(
       409,
@@ -1773,12 +1695,6 @@ export async function getPublicBlueprintSkillPackageBlob(
   );
 }
 
-/**
- * Serve one blob, but only if the manifest the caller was authorized for
- * actually references it. Without that check the blob endpoint would be a
- * content-addressed read of any blob in the store for anyone who can reach
- * any package at all.
- */
 async function readPackageBlob(
   download: PipelinePackageDownload,
   sha256: string,
@@ -1985,19 +1901,9 @@ export async function collectPipelinePackageGarbage(
       where: { state: 'PREPARED', expiresAt: { lte: now } },
       data: { state: 'EXPIRED' },
     });
-    // Once an upload token has expired it can no longer authorize attachment;
-    // retaining it would keep its committed package live forever through the
-    // foreign key and defeat the package grace-period collector.
     await tx.pipelinePackageUpload.deleteMany({
       where: { expiresAt: { lte: now } },
     });
-    // Every link relation on PipelinePackage must appear here: a package
-    // reachable from any subject is live. Every link's `package_id` FK is
-    // ON DELETE RESTRICT, so omitting one does not delete bytes out from under
-    // a share — the `deleteMany` below aborts this whole transaction on the FK
-    // violation, and the collector silently stops reclaiming anything. The
-    // package-service test derives the relation list from schema.prisma and
-    // fails if one is missing here.
     const packageWhere = {
       createdAt: { lt: cutoff },
       pipelineLinks: { none: {} },

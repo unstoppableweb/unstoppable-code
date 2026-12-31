@@ -73,7 +73,6 @@ function withAgentTasks(
     : { ...state, agentTaskLive };
 }
 
-/** The state with `wakeParked`, kept as is when nothing changed. */
 function withWakeParked(
   state: ConversationV2State,
   wakeParked: ConversationWakeParked | null | undefined,
@@ -127,7 +126,6 @@ function matchesBoundPayload(
   return value.protocolVersion === 2 && value.sessionId === binding.sessionId;
 }
 
-/** Whether `message` comes strictly before `boundary` in transcript order. */
 function precedesMessage(
   message: ConversationMessage,
   boundary: ConversationMessage,
@@ -150,8 +148,6 @@ function isPendingTurn(turn: ConversationTurn): boolean {
   return turn.status === 'QUEUED' || turn.status === 'RUNNING';
 }
 
-// Shared with the persistence merge: rows a bounded canonical snapshot omits
-// are pruned, and only history proven older than the snapshot window survives.
 export function mergeSnapshotHistory(
   state: ConversationV2State,
   snapshotMessages: readonly ConversationMessage[],
@@ -194,11 +190,6 @@ export function mergeSnapshotHistory(
   };
 }
 
-/**
- * Earlier-session availability can change without the current session's state
- * version changing. An incomplete read is sticky until a fresh read reaches
- * the end of the untruncated chain; a bounded snapshot cannot clear it.
- */
 function withHistoryCompleteness(
   state: ConversationV2State,
   read: Pick<
@@ -235,7 +226,6 @@ function withHistoryCompleteness(
     : { ...state, historyIncomplete, messages };
 }
 
-/** Whether two parsed rows hold the same values, whatever their key order. */
 function sameJson(left: unknown, right: unknown): boolean {
   if (left === right) return true;
   if (Array.isArray(left) || Array.isArray(right))
@@ -263,7 +253,6 @@ function sameJson(left: unknown, right: unknown): boolean {
   );
 }
 
-/** Refresh the chain without rolling back same-version current-session streams. */
 function withSameVersionSnapshotHistory(
   state: ConversationV2State,
   snapshot: ConversationSnapshot,
@@ -276,8 +265,6 @@ function withSameVersionSnapshotHistory(
   const recoveredRows =
     snapshot.messages.some((message) => !heldMessages.has(message.id)) ||
     snapshot.turns.some((turn) => !heldTurns.has(turn.turnId));
-  // An earlier session's rows are the read's: its tool details can load on a
-  // later read at the same version (CAN-6924).
   const earlierMessages = snapshot.messages.filter(
     (message) => historySegmentOf(message) < 0,
   );
@@ -289,8 +276,6 @@ function withSameVersionSnapshotHistory(
       (message) => !sameJson(message, heldMessages.get(message.id)),
     ) ||
     earlierTurns.some((turn) => !sameJson(turn, heldTurns.get(turn.turnId)));
-  // A recovered or exhausted chain needs the fresh read's cursor. A bounded
-  // reread of rows already loaded must keep any deeper paging progress.
   const rebaseCursor =
     recoveredRows ||
     (historyWasIncomplete &&
@@ -298,11 +283,6 @@ function withSameVersionSnapshotHistory(
         !snapshot.hasMoreHistory ||
         state.historySnapshotStateVersion !== snapshot.stateVersion));
   if (!rebaseCursor && !refreshed) return state;
-  // The same version: nothing the server holds changed, so the read only
-  // adds the rows it holds that the tab lacks, a wider window's included,
-  // and a held row wins, live or restored by Load older, except an earlier
-  // session's row the read carries (CAN-6924). Every row of the window is
-  // then held, so its cursor passes none uninstalled.
   const messages = sortedMessages(
     new Map(
       [...snapshot.messages, ...state.messages, ...earlierMessages].map(
@@ -512,8 +492,6 @@ function drainContiguous(
     ...next,
     status: resolved ? 'ready' : 'recovering',
     recovery: resolved || recovery === null ? null : { ...recovery, buffered },
-    // A stream-resolved gap no longer needs the failed snapshot; leaving the
-    // error set would suppress the recover effect for the next gap.
     snapshotError: resolved ? null : next.snapshotError,
   };
 }
@@ -659,12 +637,6 @@ function applyStreamToken(
     : { ...state, lastStreamToken: streamToken };
 }
 
-/**
- * The tool activity after a snapshot: its durable rows, live rows it does
- * not contain yet and, for an earlier session's rows the snapshot does not
- * cover (REG-3022 C3), what the state already held for them, with or
- * without a call id.
- */
 function snapshotToolActivity(
   durable: readonly CloudCoreToolActivity[] | undefined,
   current: readonly CloudCoreToolActivity[],
@@ -714,13 +686,6 @@ function withSnapshotToolActivity(
     : { ...state, toolActivity };
 }
 
-/**
- * A conversation restored from the cache holds no tool activity (it is never
- * persisted), so an earlier session's rows it had paged in would show their
- * tool calls without details (REG-3022 C3). The first snapshot after the
- * restore drops those it does not cover; its own cursor pages them in
- * again, with their tools.
- */
 function withoutUncoveredEarlierRows(
   state: ConversationV2State,
   snapshot: ConversationSnapshot,
@@ -744,14 +709,6 @@ function withoutUncoveredEarlierRows(
     : { state, dropped };
 }
 
-/**
- * A fresh snapshot with history before it may not connect to the rows held:
- * a page the web core capped, or more new turns than one window. Its window
- * can start after every held row, or inside a held turn, whose earlier rows
- * the merge drops. Either way rows would be lost, since Load older places
- * only rows older than the oldest held. So the held rows go, and the
- * snapshot's own cursor pages them in again (CAN-6924).
- */
 function withoutRowsBeforeWindow(
   pruned: { readonly state: ConversationV2State; readonly dropped: boolean },
   snapshot: ConversationSnapshot,
@@ -761,12 +718,6 @@ function withoutRowsBeforeWindow(
     : pruned;
 }
 
-/**
- * Whether `held` rows lose some of themselves merged under `window`, which
- * has history before it: its window starts after them, or inside a held turn
- * whose earlier rows the merge drops. Shared with the persistence merge, which
- * then keeps the window's own cursor (CAN-6924).
- */
 export function disconnectsFromWindow(
   held: ConversationV2State,
   window: {
@@ -784,9 +735,6 @@ export function disconnectsFromWindow(
       (message) => message.id,
     ),
   );
-  // A dropped completed row the window lacks, even one newer than its
-  // oldest (Load older keeps rows beside an open prompt), is lost too. A
-  // pending turn's row may just be gone, as a cancelled prompt is.
   const pendingTurnIds = new Set(
     held.turns.filter(isPendingTurn).map((turn) => turn.turnId),
   );
@@ -818,8 +766,6 @@ function applyToolFrame(
           ...state,
           toolActivity: appendToolActivity(state.toolActivity, entry),
         };
-  // Root Codex collaboration evidence also folds live, in stream order, so a
-  // later durable read cannot reorder it behind newer task lifecycle.
   const agentTaskLive = applyAgentTaskFrame(
     next.agentTaskLive,
     null,
@@ -1135,7 +1081,6 @@ function reduceConversationV2Event(
         supported !== withUpdatedAccessMetadata.queuedEditHoldSupported
           ? { ...withUpdatedAccessMetadata, queuedEditHoldSupported: supported }
           : withUpdatedAccessMetadata;
-      // Before buffered newer changes replay below, so theirs win.
       const withAccessMetadata = withHistoryCompleteness(
         !olderSnapshot && event.cached !== true
           ? withKeptSettingsWarnings(
@@ -1189,8 +1134,6 @@ function reduceConversationV2Event(
         event.snapshot.toolActivity,
         messages,
       );
-      // Rows dropped after a restore are paged in again from the snapshot's
-      // own cursor.
       const preservesHistoryCursor =
         !pruned.dropped &&
         state.historySnapshotStateVersion === event.snapshot.stateVersion;
@@ -1224,8 +1167,6 @@ function reduceConversationV2Event(
             state.lastStreamToken !== event.lastStreamTokenAtRequest
               ? state.lastStreamToken
               : null,
-          // A tab that attaches mid-turn never sees the start; a turn waiting
-          // on a question may stream no delta to carry the link instead.
           provisional:
             reconcileProvisionalSnapshot(state.provisional, messages, turns) ??
             reconcileProvisionalSnapshot(
@@ -1250,8 +1191,6 @@ function reduceConversationV2Event(
       return next;
     }
     case 'snapshot.failed':
-      // A rejection for a request the stream already made obsolete must not
-      // fence a healthy ready state out of future recovery.
       return sameBinding(state.binding, event.binding) &&
         (state.status !== 'ready' || state.recovery !== null)
         ? {
@@ -1308,8 +1247,6 @@ function reduceConversationV2Event(
           )
           .map((turn) => turn.turnId),
       );
-      // By id, whatever the open rows outside the window: a completed row
-      // newer than an open prompt is still the page's to bring (CAN-6924).
       for (const message of event.page.messages) {
         if (
           !messages.has(message.id) &&
@@ -1331,8 +1268,6 @@ function reduceConversationV2Event(
         ),
         messages: sortedMessages(messages.values()),
         turns: sortedTurns(turns.values()),
-        // An earlier session's tools arrive with the first page into it
-        // (REG-3022 C3); what the state holds already stays.
         toolActivity:
           event.page.toolActivity === undefined
             ? state.toolActivity
@@ -1517,8 +1452,6 @@ function reduceConversationV2Event(
         outbox: state.outbox.map((entry) =>
           (entry.clientRequestId === event.clientRequestId &&
             entry.status !== 'accepted') ||
-          // Clearing the refused head must not expose a sendable tail. Use the
-          // existing failed-delivery hold; keep unattempted payloads editable.
           (event.code === 'INSUFFICIENT_CREDITS' &&
             !event.retryable &&
             !event.uncertain &&
@@ -1578,7 +1511,6 @@ function reduceConversationV2Event(
       }
       return {
         ...state,
-        // The next authoritative snapshot replaces this terminal placeholder.
         sessionStatus:
           state.sessionStatus === 'UNKNOWN' ||
           state.sessionStatus === 'QUEUED' ||
@@ -1620,7 +1552,6 @@ function reduceConversationV2Event(
         ...state,
         continuation:
           state.continuation?.status === 'failed' ? null : state.continuation,
-        // Explicit tail Retry must release the refused head too, preserving FIFO.
         outbox: state.outbox.map((entry) =>
           (retriesContinuation && isContinuationFailedDelivery(entry)) ||
           (retriesCredits &&
@@ -1650,9 +1581,6 @@ function reduceConversationV2Event(
     case 'delivery.retargetCreditHeld': {
       let changed = false;
       const outbox = state.outbox.map((entry) => {
-        // Queued rows follow the chat's new model too. A row re-queued as
-        // retryUncertain may already have reached the server, so its replay
-        // keeps the model of the attempt that may have landed.
         if (
           entry.input.modelDefinitionId === event.modelDefinitionId ||
           entry.input.retryUncertain === true ||
@@ -1823,8 +1751,6 @@ function reduceConversationV2Event(
             ...initialConversationV2State(event.binding, {
               recoveryBufferLimit: state.recoveryBufferLimit,
             }),
-            // Keep the same array when nothing changes so the store does not
-            // treat an untouched outbox as a fresh edit.
             outbox: state.outbox.some(
               (entry) =>
                 entry.status === 'posting' || entry.status === 'accepted',

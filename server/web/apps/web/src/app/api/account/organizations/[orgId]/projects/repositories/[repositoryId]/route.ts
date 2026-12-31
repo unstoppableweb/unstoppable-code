@@ -12,11 +12,6 @@ interface RouteContext {
   params: Promise<{ orgId: string; repositoryId: string }>;
 }
 
-/**
- * Hide or unhide one repository from seeding (CAN-3414). Hiding also archives
- * the repository's seeded project; unhiding restores the project the hide
- * archived. OWNER/ADMIN only (404 otherwise).
- */
 export const PUT = accountRoute(
   'organizations/[orgId]/projects/repositories/[repositoryId]',
   async (request: Request, { params }: RouteContext): Promise<Response> => {

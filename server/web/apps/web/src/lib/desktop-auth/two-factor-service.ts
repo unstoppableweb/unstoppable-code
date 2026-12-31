@@ -1,13 +1,3 @@
-// Second-factor verification for in-app desktop sign-in (CAN-10018).
-//
-// A provider or password sign-in for an account with two-factor turned on
-// stops at a single-use challenge (see flow-service.ts and email-service.ts).
-// The person enters their authenticator or backup code in the desktop, and
-// desktop main sends it here with the challenge and the PKCE verifier. Only a
-// verified code produces a desktop authorization code; nothing on this path
-// skips the factor. Mirrors the mobile verify flow's checks
-// (lib/mobile/oauth-service.ts), keyed to the desktop flow table.
-
 import 'server-only';
 
 import { safeErrorMeta } from '@canopy/backend-logging';
@@ -31,7 +21,6 @@ import {
   verifierMatchesChallenge,
 } from './flow-secrets';
 
-/** Prefix for a stashed Better Auth two-factor cookie (password sign-in). */
 export const STASHED_TWO_FACTOR_COOKIE_PREFIX = '2fa-cookie:';
 
 export class DesktopTwoFactorError extends Error {
@@ -69,7 +58,6 @@ async function verifyWithHeaders(
 ): Promise<Response> {
   const body = { code, trustDevice: false };
   const totp = await auth.api.verifyTOTP({ body, headers, asResponse: true });
-  // A rate-limited TOTP must not spend another attempt on the backup code.
   if (totp.ok || totp.status === 429) return totp;
   return auth.api.verifyBackupCode({ body, headers, asResponse: true });
 }
@@ -79,7 +67,6 @@ function retryAfterSeconds(headers: HeadersInit | undefined): number {
   return Number.isFinite(value) && value > 0 ? value : 600;
 }
 
-/** Maps a refused verify response: a 429 is a rate limit, not a wrong code. */
 function rejectVerify(response: Response): never {
   if (response.status === 429) {
     throw new DesktopTwoFactorError(
@@ -91,10 +78,6 @@ function rejectVerify(response: Response): never {
   wrongCode();
 }
 
-/**
- * Removes sessions a password replay created. Best effort: a failure is
- * logged and never replaces the outcome being returned or thrown.
- */
 async function deleteOrphanSessions(tokens: Set<string>): Promise<void> {
   if (tokens.size === 0) return;
   try {
@@ -115,12 +98,6 @@ export interface DesktopTwoFactorInput {
   userAgent: string | null;
 }
 
-/**
- * Verifies the second factor and returns a desktop authorization code bound
- * to the flow's redirect URI and PKCE challenge, for the ordinary token
- * exchange. A wrong code leaves the challenge usable until its attempt budget
- * or expiry runs out.
- */
 export async function verifyDesktopTwoFactor(
   input: DesktopTwoFactorInput,
 ): Promise<{ code: string }> {
@@ -142,8 +119,6 @@ export async function verifyDesktopTwoFactor(
   const row = await prisma.desktopAuthFlow.findUnique({
     where: { challengeCodeHash },
   });
-  // Rejected before Better Auth sees anything: unknown, spent, cancelled,
-  // expired, or a verifier that is not this flow's.
   if (
     !row ||
     row.cancelledAt ||
@@ -168,8 +143,6 @@ export async function verifyDesktopTwoFactor(
   try {
     await requireRequestBudget(rateKey, 5, 600_000);
   } catch {
-    // The challenge may expire before the 10-minute window ends; never tell
-    // the person to wait past the point where they must start again anyway.
     const challengeLeftSeconds = Math.ceil(
       (row.expiresAt.getTime() - Date.now()) / 1000,
     );
@@ -180,22 +153,11 @@ export async function verifyDesktopTwoFactor(
     );
   }
 
-  // Every session token the password replay may have created: the emitted
-  // cookie's and the response body's, which should match but are each
-  // removed in case they don't.
   const orphanTokens = new Set<string>();
   try {
-    // Verify first, outside any transaction: Better Auth uses its own pool
-    // connections and side effects (attempt counters, the session a password
-    // replay creates), so none of it may run under a held lock. A concurrent
-    // verify of the same challenge can pass here too; the atomic claim below
-    // lets exactly one of them mint, and the loser's session is removed.
     const stashed = decryptFlowCredential(row.sessionTokenCiphertext);
     let passwordSession = false;
     if (stashed.startsWith(STASHED_TWO_FACTOR_COOKIE_PREFIX)) {
-      // Password sign-in: Better Auth issued only its temporary two-factor
-      // cookie. Replaying it to the verify endpoints creates the session;
-      // that session never reaches a browser, so it is always removed.
       const saved = stashedCookieSchema.parse(
         JSON.parse(stashed.slice(STASHED_TWO_FACTOR_COOKIE_PREFIX.length)),
       );
@@ -206,7 +168,6 @@ export async function verifyDesktopTwoFactor(
       ) {
         expired();
       }
-      // The cookie must still prove this challenge's own user.
       const proof = await prisma.verification.findFirst({
         where: {
           identifier: saved.identifier,
@@ -232,9 +193,6 @@ export async function verifyDesktopTwoFactor(
       if (parsed.user.id !== userId) expired();
       passwordSession = true;
     } else {
-      // Provider sign-in: the stashed value is the browser's own new session.
-      // Verify the factor against it as a bearer; the browser keeps that
-      // session, as a web sign-in would.
       const existing = await auth.api.getSession({
         headers: new Headers({ authorization: `Bearer ${stashed}` }),
         query: { disableCookieCache: true },
@@ -259,8 +217,6 @@ export async function verifyDesktopTwoFactor(
       expired();
     }
 
-    // Claim the challenge and mint the code atomically: a challenge spent,
-    // cancelled or expired meanwhile mints nothing.
     const desktopCode = await prisma.$transaction(async (tx) => {
       const spent = await tx.desktopAuthFlow.updateMany({
         where: {

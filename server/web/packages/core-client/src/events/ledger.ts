@@ -1,4 +1,3 @@
-// Browser-safe: no Node or host dependencies.
 import type {
   CanopyErrorKind,
   CanopyEvent,
@@ -10,15 +9,11 @@ import { encodedSize } from '../stream-budget';
 import type { CanopyEventDelivery, CanopyEventPriority } from './types';
 
 export interface CanopyEventLedgerOptions {
-  /** Output events held queued or in flight. */
   maxBufferedOutput: number;
-  /** UTF-8 JSON bytes of output events held queued or in flight. */
   maxBufferedOutputBytes: number;
-  /** Received sequences above the cursor, including settled and gapped ones. */
   maxPendingEvents: number;
 }
 
-/** Hand `delivery` to the consumer, then `settle` it once durably handled. */
 export interface CanopyEventLedgerEntry {
   readonly delivery: CanopyEventDelivery;
 }
@@ -34,7 +29,6 @@ interface QueuedEvent {
   bytes: number;
   slot: Slot;
 }
-/** `from`/`to` are the first and last dropped cursors; sequences may be sparse. */
 interface QueuedGap {
   kind: 'gap';
   from: CanopyStreamCursor;
@@ -61,7 +55,6 @@ function copyNullableCursor(
   return cursor && copyCursor(cursor);
 }
 
-/** Fresh cursors: consumer mutation must not reach ledger state. */
 function deliveryOf(queued: Queued): CanopyEventDelivery {
   if (queued.kind === 'event') {
     const event = { ...queued.event, cursor: copyCursor(queued.event.cursor) };
@@ -76,11 +69,6 @@ function deliveryOf(queued: Queued): CanopyEventDelivery {
   };
 }
 
-/**
- * Bounded ledger for one stream. Lifecycle events and output gaps are taken
- * before queued output, each lane in receive order. The cursor advances only
- * across the settled prefix of received sequences.
- */
 export class CanopyEventLedger {
   private epoch: string | null;
   private lastReceived: number;
@@ -109,7 +97,6 @@ export class CanopyEventLedger {
     this.lastReceived = this.committed;
   }
 
-  /** Highest cursor at or below which every received event is settled. */
   public get cursor(): CanopyStreamCursor | null {
     return copyNullableCursor(this.current);
   }
@@ -122,7 +109,6 @@ export class CanopyEventLedger {
     return this.current?.sequence ?? -1;
   }
 
-  /** Ignores redeliveries; throws before accepting anything it cannot hold. */
   public enqueue(received: CanopyEvent, priority: CanopyEventPriority): void {
     const cursor = copyCursor(received.cursor);
     if (this.epoch !== null && cursor.daemonEpoch !== this.epoch)
@@ -155,7 +141,6 @@ export class CanopyEventLedger {
     this.evictOverflow();
   }
 
-  /** Never preempts in-flight entries; they stay charged until settled. */
   public take(): CanopyEventLedgerEntry | null {
     const next = this.priorityLane.shift() ?? this.outputLane.shift();
     if (!next) return null;
@@ -165,7 +150,6 @@ export class CanopyEventLedger {
     return entry;
   }
 
-  /** Returns the advanced cursor, or null when the settled prefix did not grow. */
   public settle(entry: CanopyEventLedgerEntry): CanopyStreamCursor | null {
     const settled = this.inFlight.get(entry);
     if (!settled) throw ledgerError('internal', 'Entry is not in flight.');

@@ -9,14 +9,6 @@ import {
   type McpConnectionCompletion,
 } from '@/lib/mcp-connections/completion-message';
 
-/**
- * Page-wide state behind account MCP sign-in on the web (REG-3030): the
- * channel a sign-in tab reports back on, the sign-in attempts this tab
- * started and those still waiting, and the row store shared by the surfaces
- * that start and show sign-ins (the Plugins picker, the New Task strip, the
- * chat's Activity rail). Browser-only; nothing here renders.
- */
-
 export type McpConnectionCompletionListener = (
   completion: McpConnectionCompletion,
 ) => void;
@@ -24,17 +16,12 @@ export type McpConnectionCompletionListener = (
 const completionListeners = new Set<McpConnectionCompletionListener>();
 let completionChannel: BroadcastChannel | null = null;
 
-// Accounts this tab's own sign-in connected, by server and configuration,
-// with when (CAN-8460 phase 04d): Needs you finishes a Connect's setup only
-// for one of these.
 const ownConnectedAt = new Map<string, number>();
-// The account each sign-in this tab started is for, by attempt id.
 const attemptTargets = new Map<
   string,
   {
     readonly serverKey: string;
     readonly configId: string;
-    /** When the attempt started: only one started after a Connect counts. */
     readonly startedAt: number;
   }
 >();
@@ -43,10 +30,6 @@ function accountKey(serverKey: string, configId: string): string {
   return JSON.stringify([serverKey, configId]);
 }
 
-/**
- * Records that this tab's own sign-in, started at `startedAt`, connected this
- * account.
- */
 export function noteOwnMcpConnected(
   serverKey: string,
   configId: string,
@@ -55,10 +38,6 @@ export function noteOwnMcpConnected(
   ownConnectedAt.set(accountKey(serverKey, configId), startedAt);
 }
 
-/**
- * Whether a sign-in this tab started at or after `since` connected this
- * account: one started earlier (a popup opened before Connect) never counts.
- */
 export function ownMcpConnectedSince(
   account: { readonly serverKey: string; readonly configId: string },
   since: number,
@@ -72,10 +51,6 @@ export function ownMcpConnectedSince(
 function onCompletionMessage(event: MessageEvent): void {
   const completion = parseMcpConnectionCompletion(event.data);
   if (completion === null) return;
-  // Only an attempt id this tab minted is this tab's own sign-in, and it
-  // names the account it was started for. Kept apart from the started set,
-  // which a duplicate callback's failure may clear while the first exchange
-  // still succeeds.
   if (
     completion.outcome === 'connected' &&
     completion.attemptId !== undefined
@@ -84,17 +59,9 @@ function onCompletionMessage(event: MessageEvent): void {
     if (target !== undefined && target.serverKey === completion.server)
       noteOwnMcpConnected(target.serverKey, target.configId, target.startedAt);
   }
-  // Every listener gets the same object, so one that several subscriptions
-  // share can tell a message it has already handled.
   for (const listener of [...completionListeners]) listener(completion);
 }
 
-/**
- * Calls `listener` with each sign-in outcome a completion page posts on
- * {@link MCP_CONNECTIONS_CHANNEL}, validated, until the returned function is
- * called. The page opens one channel for its first listener and closes it
- * after its last; without `BroadcastChannel` nothing is delivered.
- */
 export function subscribeMcpConnectionCompletions(
   listener: McpConnectionCompletionListener,
 ): () => void {
@@ -111,19 +78,10 @@ export function subscribeMcpConnectionCompletions(
   };
 }
 
-// Every open tab hears every completion page on the channel; a tab acts on a
-// failure that carries an attempt id only when this tab minted it and still
-// owns its UI.
 const startedAttempts = new Set<string>();
 
-// The started attempts a row still waits on, with how many hosts hold each:
-// a shared row is shown, and held, by every surface that shows it.
 const waitingAttempts = new Map<string, number>();
 
-/**
- * A fresh, opaque id for one sign-in this tab starts, sent with the
- * connection start and remembered as this tab's own.
- */
 export function startMcpSignInAttempt(target?: {
   readonly serverKey: string;
   readonly configId: string;
@@ -135,17 +93,11 @@ export function startMcpSignInAttempt(target?: {
   return attemptId;
 }
 
-/** Silence a closed panel's failure while keeping catalog refresh active. */
 export function ignoreMcpSignInFailure(attemptId: string): void {
   startedAttempts.delete(attemptId);
   waitingAttempts.delete(attemptId);
 }
 
-/**
- * Marks sign-ins this tab started as still waiting for their sign-in tab,
- * until the returned function is called. Ids this tab did not mint are
- * ignored.
- */
 export function holdMcpSignInWaits(attemptIds: readonly string[]): () => void {
   const held = attemptIds.filter((attemptId) => startedAttempts.has(attemptId));
   for (const attemptId of held)
@@ -162,14 +114,6 @@ export function holdMcpSignInWaits(attemptIds: readonly string[]): () => void {
   };
 }
 
-/**
- * Whether this tab takes `completion` as its own. One with an attempt id is
- * the tab's that minted it. One without (a failure the callback could not
- * tie to a flow: no `state`, a flow that is gone or another account's, an
- * unexpected error; or a flow started before attempt ids) may be any tab's,
- * so every tab still waiting on a sign-in it started takes it; a tab with
- * none waiting only refreshes the catalog.
- */
 export function isOwnMcpSignInCompletion(
   completion: McpConnectionCompletion,
 ): boolean {
@@ -180,7 +124,6 @@ export function isOwnMcpSignInCompletion(
 
 export type McpSignInRows<Row> = Readonly<Record<string, Row>>;
 
-/** A page-wide store of sign-in rows, keyed by server, for `useSyncExternalStore`. */
 export interface McpSignInRowStore<Row> {
   readonly subscribe: (listener: () => void) => () => void;
   readonly getSnapshot: () => McpSignInRows<Row>;
@@ -189,14 +132,6 @@ export interface McpSignInRowStore<Row> {
   ) => void;
 }
 
-/**
- * A row store every surface showing the rows subscribes to. Rows, with any
- * token or OAuth app drafts, are dropped once no surface shows them, but not
- * before the current commit has finished: when New Task turns into its chat,
- * React runs the New Task surfaces' cleanups before the chat's Activity rail
- * subscribes, and a sign-in waiting in its tab must still read as waiting
- * there. A subscriber arriving before the queued release cancels it.
- */
 export function createMcpSignInRowStore<Row>(): McpSignInRowStore<Row> {
   const empty: McpSignInRows<Row> = {};
   let rows = empty;
@@ -258,7 +193,6 @@ type AccountMcpAttempt = {
   readonly serverKey: string;
   readonly configId: string;
   readonly attemptId: string;
-  /** Set when the accepted attempt completes and needs a newer catalog read. */
   readonly afterRead?: number;
 };
 
@@ -296,7 +230,6 @@ export interface AccountMcpStartRequests {
   claim(key: string, exactKey?: string): (() => void) | null;
 }
 
-/** Own Marketplace starts through POST settlement, independently of the panel. */
 export function createAccountMcpStartRequests(): AccountMcpStartRequests {
   let pending: ReadonlySet<string> = new Set();
   let savedAdds: ReadonlyMap<string, SavedAdd> = new Map();
@@ -318,8 +251,6 @@ export function createAccountMcpStartRequests(): AccountMcpStartRequests {
     const readCatalog = refresh;
     if (!readCatalog) return Promise.resolve();
     if (recoveryRead) {
-      // An acknowledgement or completion can arrive during a read that
-      // started before it. Re-read afterward without superseding that result.
       readAgain ||= afterCurrent;
       return recoveryRead;
     }
@@ -442,8 +373,6 @@ export function createAccountMcpStartRequests(): AccountMcpStartRequests {
     },
     observeAccounts(accounts, read) {
       if (read == null) return;
-      // The retry can still be unconfirmed after a complete absence unlocked
-      // Add. Retire its exact ID when a later complete read finds that row.
       for (const [serverKey, retry] of uncertainConfigs) {
         if (read <= retry.afterRead) continue;
         if (
@@ -465,7 +394,6 @@ export function createAccountMcpStartRequests(): AccountMcpStartRequests {
             row.serverKey === entry.serverKey &&
             row.configId === entry.configId,
         );
-        // A complete absence also settles an account removed after sign-in.
         if (account && isAccountMcpAuthorizationPending(account)) continue;
         settledAttempts ??= new Map(attempts);
         settledAttempts.delete(key);
@@ -521,8 +449,6 @@ export function createAccountMcpStartRequests(): AccountMcpStartRequests {
         if (changed) publish();
         return false;
       }
-      // A replacement resets the row. Reads started before its acceptance
-      // may still contain the previous attempt's denial or connected row.
       const expiresAt = Date.now() + MCP_OAUTH_FLOW_TTL_MS;
       savedAdds = new Map(savedAdds).set(addKey, {
         configId,
@@ -584,22 +510,14 @@ export function createAccountMcpStartRequests(): AccountMcpStartRequests {
   };
 }
 
-// Account MCP servers that need no sign-in turn on by themselves (REG-3030):
-// each server and configuration gets one automatic start per page load, and
-// a start a click made counts as that one, so nothing retries in a loop.
 const autoStartedServers = new Set<string>();
 
-/**
- * Claims the one automatic start `key` (`serverId/configId`) gets on this
- * page: true the first time, false after.
- */
 export function claimMcpAutoStart(key: string): boolean {
   if (autoStartedServers.has(key)) return false;
   autoStartedServers.add(key);
   return true;
 }
 
-/** Whether `key` already had its start on this page. */
 export function mcpAutoStartClaimed(key: string): boolean {
   return autoStartedServers.has(key);
 }

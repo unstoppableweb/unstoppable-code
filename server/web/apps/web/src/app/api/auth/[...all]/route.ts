@@ -34,9 +34,6 @@ const gatewayAuth = agentAuth?.options.basePath
     }
   : null;
 
-// API-gateway traffic goes to the `/agent/auth` instance under its own public
-// path; everything else to the default instance exactly as before. The
-// route-local guards above the handoff all read the internal `/api/auth` URL.
 function handleWithBetterAuth(
   method: 'GET' | 'POST',
   request: Request,
@@ -114,9 +111,6 @@ function rejectUnsafeEncryptedTokenEndpoint(request: Request): Response | null {
   } catch {
     return Response.json({ error: 'Not found' }, { status: 404 });
   }
-  // Apply before either HTTP handler, including gateway aliases. Server-side
-  // auth.api.getAccessToken still owns refresh; account removal uses Canopy's
-  // fenced auth-sources service. Legacy deployments retain their old behavior.
   if (
     pathname.endsWith('/get-access-token') ||
     pathname.endsWith('/refresh-token') ||
@@ -162,12 +156,6 @@ async function redirectProviderAuthorizationError(
     return null;
   }
 
-  // Better Auth copies the provider's `error_description` into the error
-  // redirect. Intercept the IdP-registered generic-OAuth callback so
-  // provider-controlled error text never reaches Better Auth's error page. A
-  // Mobile and automatic web flows recover their validated callback from the
-  // database-backed state. Unknown providers and invalid state retain the
-  // generic sanitized fallback.
   const mobileErrorCallback =
     await resolveMobileProviderErrorCallback(requestUrl);
   const desktopErrorCallback = mobileErrorCallback
@@ -210,19 +198,8 @@ async function requireCompletedTwoFactorForPost(
     return null;
   }
 
-  // disableCookieCache so a 2FA-management POST resolves against a live DB row
-  // rather than the ~5-minute session cookie cache. This gate is reachable via
-  // bearer (mobile) now that bearer() is enabled globally, and the other
-  // freshness-sensitive checkpoints already read the live session.
   const user = await getFreshSessionUser(request, { disableCookieCache: true });
   if (!user) {
-    // `getFreshSessionUser` returns null both when there is no session and
-    // when the session belongs to a service account (a browser cookie minted
-    // before the account was classified as API-only). Distinguish the two on
-    // this cold path so a stale service-account session is rejected before
-    // Better Auth can perform any authenticated mutation (profile/password
-    // changes, account linking/unlinking, or two-factor management), while the
-    // common authenticated-human path resolves the session only once.
     const session = await auth.api.getSession({
       headers: request.headers,
       query: { disableCookieCache: true },
@@ -328,8 +305,6 @@ async function rejectPublicAppleSocialSignIn(
   try {
     body = await request.clone().json();
   } catch {
-    // Let Better Auth return its normal validation response for malformed
-    // requests instead of changing the catch-all route's error contract.
     return null;
   }
 
@@ -342,10 +317,6 @@ async function rejectPublicAppleSocialSignIn(
     return null;
   }
 
-  // Apple is registered only so the dedicated mobile-native resolver can
-  // verify identity tokens through auth.api.signInSocial. Exposing the same
-  // provider through Better Auth's public catch-all would bypass that route's
-  // rate limit, PKCE exchange, and two-factor gate.
   return Response.json({ error: 'Not found' }, { status: 404 });
 }
 
@@ -421,12 +392,6 @@ export const POST = authRoute('[...all]', async (request) => {
     return gateResponse;
   }
 
-  // Browser guest mint. Runs LAST so the gates above stay authoritative for
-  // every Better Auth path (none of them currently match `/sign-in/anonymous`,
-  // and the ordering means none of them can be bypassed by a future one that
-  // does). `bindBrowserGuestDevice` reads the minted user id from a clone of
-  // the response — `stripAuthTokenHeader` re-wraps the original body stream,
-  // which can only be consumed once.
   if (isBrowserGuestMintRequest(request)) {
     const guestGate = await guardBrowserGuestMint(request);
     if (!guestGate.ok) {

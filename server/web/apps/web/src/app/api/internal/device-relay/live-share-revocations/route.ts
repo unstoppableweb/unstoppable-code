@@ -1,16 +1,3 @@
-// ---------------------------------------------------------------------------
-// The device relay's revoked live-share grants (CAN-10166).
-//
-// GET /api/internal/device-relay/live-share-revocations
-//   Authorization: Bearer <DEVICE_RELAY_REVOCATIONS_SECRET>
-//   ?after=<id> for the page after the previous one's `nextAfter`
-//
-// Pulled by the relay beside its device revocations while its live-share
-// switch is on. Same secret and paging as the device list. Though a GET, a
-// first page (`after=0`) also writes: it first runs the queued binding
-// rechecks (CAN-10177), for at most 2 s (CAN-10197), and may revoke grants.
-// ---------------------------------------------------------------------------
-
 import { DEVICE_RELAY_REVOCATIONS_AFTER_PARAM } from '@canopy/protocol/device-relay';
 import { verifyCronAuthorization } from '@/lib/billing/cron-auth';
 import { readDeviceRelayRevocationsSecret } from '@/lib/device-relay/config';

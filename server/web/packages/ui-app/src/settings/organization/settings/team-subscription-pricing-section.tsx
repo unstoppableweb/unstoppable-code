@@ -30,23 +30,12 @@ import {
   PlanRowView,
 } from './team-subscription-pricing-skeleton';
 
-/** Logger scope for the plan pricing table. */
 const PRICING_ERROR_SCOPE = 'settings.organization.plan-pricing';
 
 interface TeamSubscriptionPricingSectionProps {
   detail: OrganizationDetail;
 }
 
-/**
- * Org-settings table of the subscription plan types observed across the team,
- * with catalog defaults and editable per-org monthly-price overrides. Plans are
- * grouped by normalized plan key (provider + plan type); individual account
- * emails are never shown. The pricing here feeds the billed-cost and savings
- * estimates on the Statistics → Overview tab.
- *
- * Visible to any member who can view usage stats; the fetched `canEdit` flag
- * (server-derived) controls whether the override inputs are editable.
- */
 export function TeamSubscriptionPricingSection({
   detail,
 }: TeamSubscriptionPricingSectionProps): JSX.Element | null {
@@ -56,7 +45,6 @@ export function TeamSubscriptionPricingSection({
   const [plans, setPlans] = useState<SubscriptionPlanPricingRow[]>([]);
   const [canEdit, setCanEdit] = useState(false);
   const [loading, setLoading] = useState(true);
-  // A failed load offers Retry; a failed save does not.
   const [loadError, setLoadError] = useState<SettingsFailure | null>(null);
   const [error, setError] = useState<SettingsFailure | null>(null);
 
@@ -81,9 +69,6 @@ export function TeamSubscriptionPricingSection({
     }
   }, [client, orgId, applyResponse, loadErrorCopy]);
 
-  // Initial load / reload on org switch. This is a genuine external sync
-  // (network call) whose success path calls setState; that is the point of
-  // the load.
   useEffect(() => {
     void loadPricing();
   }, [loadPricing]);

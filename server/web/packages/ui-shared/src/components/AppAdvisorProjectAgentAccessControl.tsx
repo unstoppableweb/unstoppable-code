@@ -7,11 +7,6 @@ import { SegmentedControl } from '../primitives/SegmentedControl';
 import { SettingsSelect } from '../primitives/SettingsSelect';
 import { SettingsRowsRow } from './settings/SettingsRows';
 
-/**
- * Who the setting is about. With Bots on it covers every Bot (BOTS-26), so
- * it reads "Allow project agents to message Bots"; off, it is the
- * Orchestrator's setting exactly as before.
- */
 export type AppAdvisorProjectAgentAccessSubject = 'orchestrator' | 'bots';
 
 interface AccessCopy {
@@ -80,21 +75,12 @@ export interface AppAdvisorProjectAgentAccessOwnerOption {
 
 export interface AppAdvisorProjectAgentAccessControlProps {
   readonly value: AppAdvisorProjectAgentAccessValue;
-  /** Host-ordered: Personal first, then organizations by name. Render in the given order; never re-sort. */
   readonly ownerOptions: readonly AppAdvisorProjectAgentAccessOwnerOption[];
-  /** Always receives the complete next object (mode + selectedOwners). */
   readonly onChange: (next: AppAdvisorProjectAgentAccessValue) => void;
   readonly disabled?: boolean;
   readonly saving?: boolean;
   readonly testIdPrefix?: string;
-  /**
-   * `block` (the default) is the labelled block with a segmented choice and
-   * an explanation, for a dialog. `settings-rows` is two Settings rows for a
-   * settings group: "Orchestrator access" with a dropdown, then, while
-   * "Select owners" is chosen, the owners to pick from.
-   */
   readonly layout?: 'block' | 'settings-rows';
-  /** `bots` while Bots is on; the Orchestrator's wording otherwise. */
   readonly subject?: AppAdvisorProjectAgentAccessSubject;
 }
 
@@ -147,7 +133,6 @@ function ownerTestId(
     : `${testIdPrefix}-owner-organization-${owner.organizationId}`;
 }
 
-/** Pure shared control for the saved project-agent access preference. */
 export function AppAdvisorProjectAgentAccessControl({
   value,
   ownerOptions,
@@ -170,29 +155,26 @@ export function AppAdvisorProjectAgentAccessControl({
   );
 
   const ownerRows: OwnerRow[] = [
-    ...ownerOptions.map(
-      (option): OwnerRow => ({
-        owner: option.owner,
-        label: option.label,
-        unavailable: option.unavailable === true,
-        staleOrganizationId: null,
-      }),
-    ),
-    ...selectedOwnersWithoutOptions.map(
-      (owner): OwnerRow =>
-        owner.kind === 'personal'
-          ? {
-              owner,
-              label: 'Personal',
-              unavailable: false,
-              staleOrganizationId: null,
-            }
-          : {
-              owner,
-              label: 'Unavailable organization',
-              unavailable: true,
-              staleOrganizationId: owner.organizationId,
-            },
+    ...ownerOptions.map((option): OwnerRow => ({
+      owner: option.owner,
+      label: option.label,
+      unavailable: option.unavailable === true,
+      staleOrganizationId: null,
+    })),
+    ...selectedOwnersWithoutOptions.map((owner): OwnerRow =>
+      owner.kind === 'personal'
+        ? {
+            owner,
+            label: 'Personal',
+            unavailable: false,
+            staleOrganizationId: null,
+          }
+        : {
+            owner,
+            label: 'Unavailable organization',
+            unavailable: true,
+            staleOrganizationId: owner.organizationId,
+          },
     ),
   ];
 

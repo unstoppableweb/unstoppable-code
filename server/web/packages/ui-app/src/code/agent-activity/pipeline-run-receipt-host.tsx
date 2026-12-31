@@ -10,10 +10,6 @@ import type {
   PipelineRunReceiptPending,
 } from './PipelineRunReceiptCard';
 
-/**
- * The run state and actions a host gives the pipeline run cards in its
- * transcript. Hosts memoize the object: every card re-renders when it changes.
- */
 export interface PipelineRunReceiptHost {
   readonly summaries: readonly PipelineRunSummary[];
   readonly statesById: Readonly<
@@ -40,7 +36,6 @@ export function PipelineRunReceiptHostProvider({
   );
 }
 
-/** The mounted host, or null where run cards show only their receipt. */
 export function usePipelineRunReceiptHost(): PipelineRunReceiptHost | null {
   return useContext(PipelineRunReceiptHostContext);
 }

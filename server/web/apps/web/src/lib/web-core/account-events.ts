@@ -1,17 +1,3 @@
-// ---------------------------------------------------------------------------
-// Account-wide events over the web core (CAN-6113, CAN-6111):
-// `core.events.subscribe` for the `core.workspace` and `core.chat.attention`
-// families, the web core form of `/api/cloud/workspaces/stream`.
-//
-// Items are the caller's own realtime rows (their USER bucket, as the stream
-// route reads it): `cloud.workspace` becomes `core.workspace.changed` and
-// `cloud.attention` becomes `core.chat.attention.changed`. The cursor is the
-// row id under its own epoch, so a page that listed its projection at a
-// realtime cursor resumes from that same id. Rows are kept until their
-// account or organization is purged, so a resume never needs a snapshot;
-// only a cursor of another epoch does. A cursorless open starts at the head.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   CORE_CHAT_ATTENTION_CHANGED_EVENT,
@@ -44,10 +30,8 @@ type Item = Extract<WebCoreStreamFrame, { readonly kind: 'item' }>;
 export { ACCOUNT_EVENTS_CURSOR_EPOCH };
 const DEFAULT_MAX_IN_FLIGHT = 256;
 const PAGE = 100;
-/** A missed NOTIFY still arrives within this, as the stream route's catch-up. */
 const POLL_MS = 25_000;
 
-/** Each served family (or one of its event names) and the rows it reads. */
 const FAMILY_TYPES: ReadonlyMap<string, RealtimeEventType> = new Map([
   [CORE_WORKSPACE_EVENT_FAMILY, 'cloud.workspace'],
   [CORE_WORKSPACE_CHANGED_EVENT, 'cloud.workspace'],
@@ -55,23 +39,18 @@ const FAMILY_TYPES: ReadonlyMap<string, RealtimeEventType> = new Map([
   [CORE_CHAT_ATTENTION_CHANGED_EVENT, 'cloud.attention'],
 ]);
 
-/** Whether every requested family is one this source serves. */
 export function isAccountSubscription(families: readonly string[]): boolean {
   return families.every((family) => FAMILY_TYPES.has(family));
 }
 
-/** The caller's realtime rows; tests inject a stand-in. */
 export interface AccountEventSource {
-  /** The newest row id of `types` in the user's bucket, or 0. */
   head(userId: number, types: readonly RealtimeEventType[]): Promise<number>;
-  /** Up to `limit` rows of `types` after `after`, in id order. */
   rows(
     userId: number,
     types: readonly RealtimeEventType[],
     after: number,
     limit: number,
   ): Promise<readonly RealtimeRow[]>;
-  /** Wakes `next` on the user's next realtime row (or a poll). */
   watch(userId: number): {
     next(signal: AbortSignal): Promise<void>;
     close(): void;
@@ -110,7 +89,6 @@ export async function openAccountEvents(
   const maxInFlight = params.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT;
   const cursor = params.cursor ?? null;
   if (cursor === null) {
-    // From now, as the stream route's first connect does.
     const head = await source.head(session.user.id, typesOf(params.families));
     return { from: at(head), acceptedCursor: null, maxInFlight };
   }
@@ -132,7 +110,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** The row as a catalog item, or null for a row this stream cannot read. */
 export function accountEventItem(row: RealtimeRow): Item | null {
   const { payload } = row;
   if (!isRecord(payload)) return null;
@@ -196,7 +173,6 @@ export async function* accountEventFrames(
   const types = typesOf(stored.data.families);
   const userId = context.session.user.id;
   let last = context.from.sequence;
-  // Registered before the first read, so a row committed in between wakes it.
   const watch = source.watch(userId);
   try {
     while (!context.signal.aborted) {
@@ -222,11 +198,9 @@ export async function* accountEventFrames(
   }
 }
 
-/** The user's own realtime bucket, as `/api/cloud/workspaces/stream` reads it. */
 const ownerScope = (userId: number) =>
   ({ kind: 'owner', ownerType: 'USER', ownerUserId: userId }) as const;
 
-/** The realtime table, with Prisma loaded only when a stream runs. */
 export const REALTIME_ACCOUNT_EVENTS: AccountEventSource = {
   head: async (userId, types) =>
     (await import('@/lib/realtime/sse-core')).readRealtimeHeadSequence(
@@ -255,17 +229,14 @@ export const REALTIME_ACCOUNT_EVENTS: AccountEventSource = {
     const registered = registry.then(async (module) => {
       subscriber.scopeKey = module.scopeKey(ownerScope(userId));
       if (!closed) await module.registerSubscriber(subscriber);
-      // A row committed while registering sent its NOTIFY to no one.
       subscriber.wake();
     });
-    // Without a subscriber (a full bucket) the poll still delivers.
     registered.catch((error: unknown) =>
       log.warn('web core account events poll only', { error }),
     );
     return {
       next: (signal) =>
         new Promise<void>((resolve) => {
-          // A latched wake (registration latches one) returns before any timer.
           if (woken || signal.aborted) {
             woken = false;
             return resolve();
@@ -283,7 +254,6 @@ export const REALTIME_ACCOUNT_EVENTS: AccountEventSource = {
         }),
       close: () => {
         closed = true;
-        // Also after a failed registration, which may have joined the bucket.
         void registered
           .catch(() => undefined)
           .then(() => registry)

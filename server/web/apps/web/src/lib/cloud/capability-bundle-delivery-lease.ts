@@ -7,9 +7,6 @@ const logger = loggerFor('capability-bundle-delivery-lease');
 
 export const CAPABILITY_BUNDLE_DELIVERY_LEASE_MS = 5 * 60_000;
 
-// Core must stop owning the request comfortably before another sender can
-// recover this lease. Keeping this below the lease TTL means a request that is
-// still awaiting Core can never overlap a successor's handoff.
 export const CAPABILITY_BUNDLE_CORE_HANDOFF_TIMEOUT_MS = 4 * 60_000;
 
 export interface CapabilityBundleDeliveryLease {
@@ -44,10 +41,6 @@ export class CapabilityBundleDeliveryResolutionError extends Error {
   }
 }
 
-/**
- * One live owner per chat: an existing lease is replaced only once it has
- * expired outside the acceptance window, for crash recovery.
- */
 const TAKE_OVER_EXPIRED_LEASE = Prisma.sql`
     ON CONFLICT (chat_id) DO UPDATE
     SET lease_id = EXCLUDED.lease_id,
@@ -69,11 +62,6 @@ function leaseExpiry(): Date {
   return new Date(Date.now() + CAPABILITY_BUNDLE_DELIVERY_LEASE_MS);
 }
 
-/**
- * Claims the exact staged capability state read by the caller. One chat can
- * have one live owner; an expired row is replaced atomically for crash
- * recovery. A stale state snapshot cannot claim a newly staged bundle.
- */
 export async function claimCapabilityBundleDelivery(
   chatExternalId: string,
   stagedDigest: string,
@@ -107,13 +95,6 @@ export async function claimCapabilityBundleDelivery(
   return { leaseId, chatExternalId, stagedDigest, stateVersion };
 }
 
-/**
- * Claims the chat's delivery for a turn that hands Core no bundle but must
- * run on the one it read (CAN-10104): granted only while the chat still holds
- * `stateVersion` with nothing staged and `activeDigest` active, so no other
- * handoff can reach Core until it is released. It never enters a handoff, so
- * an expired one is replaced as any other.
- */
 export async function claimCapabilityBundleFence(
   chatExternalId: string,
   activeDigest: string | null,
@@ -143,7 +124,6 @@ export async function claimCapabilityBundleFence(
   return { leaseId, chatExternalId, stagedDigest, stateVersion };
 }
 
-/** Renews and fences ownership immediately before the Core handoff. */
 export async function renewCapabilityBundleDelivery(
   lease: CapabilityBundleDeliveryLease,
 ): Promise<boolean> {
@@ -160,7 +140,6 @@ export async function renewCapabilityBundleDelivery(
   return updated.count === 1;
 }
 
-/** Releases only the caller's lease; a recovered successor is never deleted. */
 export async function releaseCapabilityBundleDelivery(
   lease: CapabilityBundleDeliveryLease,
 ): Promise<void> {
@@ -169,7 +148,6 @@ export async function releaseCapabilityBundleDelivery(
   });
 }
 
-/** Remove any lease that never crossed into the durable acceptance window. */
 export async function clearUnacceptedCapabilityBundleDelivery(
   chatExternalId: string,
 ): Promise<void> {
@@ -181,11 +159,6 @@ export async function clearUnacceptedCapabilityBundleDelivery(
   });
 }
 
-/**
- * Makes the Core acceptance window durable before network I/O begins. Once
- * this succeeds, expiry cannot authorize a successor: only an exact accepted
- * or not-accepted resolution can remove the row.
- */
 export async function beginCapabilityBundleDeliveryHandoff(
   lease: CapabilityBundleDeliveryLease,
   deliveredDigest: string,
@@ -285,7 +258,6 @@ export async function beginCapabilityBundleDeliveryHandoff(
   });
 }
 
-/** Records why the already-durable unknown handoff did not return a result. */
 export async function markCapabilityBundleDeliveryAcceptanceUnknown(
   lease: CapabilityBundleDeliveryLease,
   deliveredDigest: string,
@@ -304,11 +276,6 @@ export async function markCapabilityBundleDeliveryAcceptanceUnknown(
   return updated.count === 1;
 }
 
-/**
- * Resolves one uncertain Core handoff. The accepted branch promotes exactly
- * the delivered digest only while the chat still matches the immutable source
- * anchor captured by the lease. Both branches fence on all recorded evidence.
- */
 export async function resolveCapabilityBundleDelivery(
   leaseId: string,
   deliveredDigest: string,
@@ -327,8 +294,6 @@ export async function resolveCapabilityBundleDelivery(
       );
     }
 
-    // Every capability-state mutation takes the chat row before the delivery
-    // row, so admin reconciliation cannot invert another writer's lock order.
     await tx.$queryRaw(Prisma.sql`
       SELECT id FROM cloud_chats WHERE id = ${initial.chatId} FOR UPDATE
     `);
@@ -445,11 +410,6 @@ export async function resolveCapabilityBundleDelivery(
       deliveredDigest !== delivery.stagedDigest &&
       !delivery.sourceRetryPending;
     if (delivery.clientRequestId !== null) {
-      // `clientRequestId` is client-chosen, so a reused one must not raise a
-      // unique violation here: that would abort this transaction and strand
-      // the lease in acceptance-unknown, wedging the chat. Receipts are
-      // immutable and the first one recorded the fingerprint Core used, so a
-      // repeat is a no-op rather than an overwrite.
       await tx.cloudCapabilityBundleReplayReceipt.upsert({
         where: {
           chatExternalId_clientRequestId: {

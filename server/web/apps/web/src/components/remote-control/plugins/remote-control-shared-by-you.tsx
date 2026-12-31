@@ -28,35 +28,21 @@ import {
 import { useRemoteControlUnshareState } from './remote-control-shared-unshare-state';
 import type { RemoteControlSharedByYouResource } from './shared-detail-unshare';
 
-/** The web has no browser-session route that removes only a public link. */
 export const REMOTE_CONTROL_REMOVE_LINK_DESKTOP_ONLY =
   'Remove the public link from the desktop app.';
 
-/** Why a kind's account share cannot be deleted from the browser session. */
 export function remoteControlUnshareDesktopOnlyReason(
   kind: SharedLinkKind,
 ): string {
   return `Unshare this ${SHARED_LINK_KIND_LABELS[kind]} from the desktop app.`;
 }
 
-/**
- * The web's "Shared by you" section (CAN-4842). The account row deletes the
- * share through the browser session, then returns to where Marketplace
- * opened the detail unless `onAccountUnshared` keeps the page; the
- * public-link row explains it is removed from the desktop app. The account
- * row's Copy link copies the member link through the browser clipboard
- * (CAN-5452).
- */
 export function RemoteControlSharedByYou({
   resource,
   onAccountUnshared,
   presentation,
 }: {
   resource: RemoteControlSharedByYouResource;
-  /**
-   * Runs instead of leaving the page after the account share is deleted,
-   * for pages that outlive the share (the installed plugin's Manage view).
-   */
   onAccountUnshared?: () => void;
   presentation?: 'dialog';
 }): JSX.Element | null {

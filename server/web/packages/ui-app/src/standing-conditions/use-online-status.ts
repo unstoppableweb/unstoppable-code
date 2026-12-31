@@ -17,10 +17,6 @@ function getServerSnapshot(): boolean {
   return true;
 }
 
-/**
- * The browser's connectivity hint. `false` means the device has no network;
- * `true` does not prove that any backend is reachable.
- */
 export function useOnlineStatus(): boolean {
   return useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
 }

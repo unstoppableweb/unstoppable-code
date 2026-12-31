@@ -19,7 +19,6 @@ export interface JevModelChoiceResult {
 
 export type JevEvaluationEvidence = Omit<JevModelChoiceResult, 'modelId'>;
 
-/** A terminal evaluator response that still carries billable Gateway evidence. */
 export class JevEvaluationError extends Error {
   constructor(
     message: string,
@@ -30,7 +29,6 @@ export class JevEvaluationError extends Error {
   }
 }
 
-/** The evaluator failed before issuing any request that the Gateway could bill. */
 export class JevRequestNotSentError extends Error {
   constructor(message: string) {
     super(message);
@@ -139,10 +137,6 @@ export async function evaluateModelChoice(
       return [choice, `${candidate.label}: ${candidate.description}`];
     }),
   );
-  // Deliberately never tell Jev which model is current: naming it anchors the
-  // choice toward that model (~0.4 probability regardless of instructions),
-  // which blocks upgrades from a cheap model. Switch cost is enforced after
-  // the answer instead, by shouldKeepCurrentModelForCache on the server.
   const body = {
     model: JEV_MODEL,
     state: {

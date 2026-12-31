@@ -298,7 +298,6 @@ function mappedPreparationError(error: unknown): ToolError {
   return unavailable();
 }
 
-/** As on a paired desktop, name the task holding the branch when the caller can see it. */
 async function preparationError(
   context: ServerAuthorizedToolContext,
   error: unknown,
@@ -323,11 +322,6 @@ async function preparationError(
 const TASK_REMOVED_MESSAGE =
   'The task for this idempotency key was archived or removed. Use a new key to start another task.';
 
-/**
- * The task's worktree row: provably absent, unreadable (which cannot prove
- * that nothing was created), or present with any final outcome its
- * lifecycle already decides for a still-pending create.
- */
 async function readWorktreeRow(
   context: ServerAuthorizedToolContext,
   prepared: PreparedCreate,
@@ -579,9 +573,7 @@ async function releaseAdmission(
 ): Promise<void> {
   try {
     await releaseCloudTaskAdmission(context, admissionId);
-  } catch {
-    // The admission's own lease is the fallback cleanup if the database is unavailable.
-  }
+  } catch {}
 }
 
 async function abandonRefusal(
@@ -597,9 +589,7 @@ async function abandonRefusal(
       operationKey,
       claimToken,
     });
-  } catch {
-    // The original refusal remains definitive; a stale pending claim can be retried.
-  }
+  } catch {}
 }
 
 async function persistProgress(
@@ -712,7 +702,6 @@ async function complete(
   } catch (error) {
     if (error instanceof CloudWriteClaimLostError)
       return storedResult(input, output);
-    // Effects are receipted and replay-safe; the same key adopts their outcome.
     return storedResult(input, output);
   }
 }
@@ -768,9 +757,7 @@ async function releaseClaim(
       operationKey,
       claimToken,
     });
-  } catch {
-    // The receipt lease remains the fallback if the database is unavailable.
-  }
+  } catch {}
 }
 
 export async function runManagedWorktreeTaskCreate(
@@ -864,7 +851,6 @@ export async function runManagedWorktreeTaskCreate(
         groupId,
       });
       if (!prepared.ok) {
-        // No frozen preparation or worktree effect exists on this path.
         await abandonRefusal(
           context,
           operationKey,
@@ -953,21 +939,15 @@ export async function runManagedWorktreeTaskCreate(
         progress = { ...progress, service: { status: 'pending' } };
         try {
           await persistProgress(context, operationKey, claimToken, progress);
-        } catch {
-          /* The frozen preparation remains authoritative. */
-        }
+        } catch {}
       } else if (
         error instanceof CloudWorktreeError &&
         error.code === 'cloud-worktree-provisioning-failed'
       ) {
-        // First-chat preconditions can fail after a READY worktree was
-        // published. Only the durable DTO decides whether setup failed.
         progress = { ...progress, service: { status: 'pending' } };
         try {
           await persistProgress(context, operationKey, claimToken, progress);
-        } catch {
-          /* The service's own claim remains replayable. */
-        }
+        } catch {}
       } else if (
         error instanceof CloudLifecycleConflictError ||
         (error instanceof CloudWorktreeError &&
@@ -1000,8 +980,6 @@ export async function runManagedWorktreeTaskCreate(
           }),
         );
       } else if (
-        // A non-retryable worktree refusal is definite; the row check below
-        // decides whether it happened before anything was created.
         (error instanceof CloudWorktreeError && !error.retryable) ||
         isDefiniteCreateRefusal(error)
       ) {
@@ -1023,9 +1001,7 @@ export async function runManagedWorktreeTaskCreate(
         progress = { ...progress, service: { status: 'pending' } };
         try {
           await persistProgress(context, operationKey, claimToken, progress);
-        } catch {
-          /* The service's own claim remains replayable. */
-        }
+        } catch {}
       } else {
         await releaseClaim(context, operationKey, claimToken);
         return { ok: false, error: taskInProgress(prepared.taskId) };
@@ -1033,8 +1009,6 @@ export async function runManagedWorktreeTaskCreate(
     }
   }
 
-  // A pending create whose worktree was archived, purged or moved since will
-  // never finish; settle it instead of reporting progress on every retry.
   const row = await readWorktreeRow(context, prepared);
   if (typeof row === 'object' && row.terminal !== null) {
     return complete(
@@ -1076,9 +1050,7 @@ export async function runManagedWorktreeTaskCreate(
     progress = { ...progress, service: { status: 'pending' } };
     try {
       await persistProgress(context, operationKey, claimToken, progress);
-    } catch {
-      /* Replay of the worktree create is safe. */
-    }
+    } catch {}
     await releaseClaim(context, operationKey, claimToken);
     return { ok: false, error: taskInProgress(prepared.taskId) };
   }

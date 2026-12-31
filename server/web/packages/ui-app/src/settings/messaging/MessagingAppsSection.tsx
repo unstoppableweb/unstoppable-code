@@ -21,28 +21,16 @@ import {
 } from './messaging-apps-copy';
 import { MessagingAppListContext } from './messaging-app-list';
 
-/** One row of the section, and the list it belongs in. */
 export interface MessagingAppEntry {
   readonly key: string;
   readonly connected: boolean;
   readonly row: ReactNode;
 }
 
-/**
- * What one channel contributes to the section: its rows, the dialogs they
- * open (rendered beside the lists, so a row that moves lists never remounts
- * its dialog), and whether it is still reading. A channel that isn't
- * offered contributes {@link NO_MESSAGING_CHANNEL}.
- */
 export interface MessagingChannelContribution {
   readonly entries: readonly MessagingAppEntry[];
   readonly overlays?: ReactNode;
-  /** Still reading: its rows aren't known yet. */
   readonly loading: boolean;
-  /**
-   * Web, with no computer paired for agents and nothing linked: the section
-   * says how to set one up instead of offering Connect.
-   */
   readonly noComputer?: boolean;
 }
 
@@ -51,7 +39,6 @@ export const NO_MESSAGING_CHANNEL: MessagingChannelContribution = {
   loading: false,
 };
 
-/** Web, no computer paired for agents yet: how to get one. */
 function NoComputerRow(): JSX.Element {
   const brand = useSettingsBrand();
   const host = useSettingsHost();
@@ -78,12 +65,6 @@ function NoComputerRow(): JSX.Element {
   );
 }
 
-/**
- * One of the section's two lists: a small heading led by its dot (green for
- * Connected, grey for Available) and, on Connected from two rows, how many
- * are linked, over its rows. The rows learn which list they are in, so a
- * row that starts work can mark its logo.
- */
 export function MessagingAppList({
   list,
   count,
@@ -91,7 +72,6 @@ export function MessagingAppList({
   children,
 }: {
   readonly list: 'connected' | 'available';
-  /** How many are linked, shown from two; Connected only. */
   readonly count?: number;
   readonly dataTestId: string;
   readonly children: ReactNode;
@@ -106,8 +86,6 @@ export function MessagingAppList({
       <div className="flex items-center gap-2">
         <Dot tone={list === 'connected' ? 'success' : 'filter'} />
         <Heading level={3} variant="label" id={headingId}>
-          {/* The count is in the heading, so it is part of the list's name.
-              One linked row needs no count: the list shows it. */}
           <span className="inline-flex items-center gap-2">
             {list === 'connected'
               ? MESSAGING_CONNECTED_LIST_TITLE
@@ -123,21 +101,11 @@ export function MessagingAppList({
   );
 }
 
-/**
- * Settings → Connections → Messaging apps (CAN-9004): one section heading
- * over every offered channel's rows in two lists, Connected then Available
- * (forms.md), each under its own small heading. A list with no rows isn't
- * drawn. Rows join their list once their channel has been read, so none
- * starts in one list and jumps to the other. A channel that isn't offered
- * (its flag is off, or this deployment has no bot for it) has no rows, and
- * with no rows at all the section isn't drawn.
- */
 export function MessagingAppsSection({
   channels,
   loadingFallback,
 }: {
   readonly channels: readonly MessagingChannelContribution[];
-  /** Shown while any channel is still reading. */
   readonly loadingFallback?: ReactNode;
 }): JSX.Element | null {
   const headingId = useId();
@@ -181,7 +149,6 @@ export function MessagingAppsSection({
             </MessagingAppList>
           ) : null}
           {available.length > 0 || noComputer ? (
-            // The test id predates the "Available" name; goldens use it.
             <MessagingAppList
               list="available"
               dataTestId="messaging-apps-not-connected"

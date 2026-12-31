@@ -12,10 +12,6 @@ interface RouteContext {
   params: Promise<{ chatId: string; taskId: string }>;
 }
 
-/**
- * Stops one agent task of a cloud chat (CAN-5205). Viewers of a shared chat
- * cannot stop its work: only the owner or a `PROMPT` member may.
- */
 export const POST = cloudRoute(
   'chats/[chatId]/agent-tasks/[taskId]/stop',
   async (request: Request, context: RouteContext) => {

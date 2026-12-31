@@ -1,5 +1,6 @@
 import {
   API_PIPELINE_TRIGGER_TYPES,
+  isPipelinePackageDigest,
   PIPELINE_EXECUTION_SCOPES,
   type ApiPipelineTriggerType,
   type PipelineExecutionScope,
@@ -21,7 +22,6 @@ export interface PipelineCatalogErrorResponse {
   code: string;
   issues: PipelineCatalogIssue[];
 }
-/** Bounded persisted metadata. No definition, inputs, jobs, scripts or manifests. */
 export interface CuratedPipelineSummary {
   key: string;
   name: string;
@@ -70,7 +70,6 @@ export interface AdminCuratedPipelineSummary extends CuratedPipelineSummary {
 }
 export interface AdminCuratedPipelineDetail extends AdminCuratedPipelineSummary {
   rawPipeline: string;
-  /** Committed capability package shown by the admin review surface. */
   package?: PipelinePackageSummary;
 }
 export interface AdminCuratedPipelineListResponse {
@@ -153,15 +152,15 @@ export function isCuratedPipelineDetail(
   return (
     isCuratedPipelineSummary(value) &&
     record(value) &&
+    (value.package === undefined ||
+      (record(value.package) &&
+        value.package.version === 1 &&
+        isPipelinePackageDigest(value.package.digest))) &&
     typeof value.rawPipeline === 'string' &&
     new TextEncoder().encode(value.rawPipeline).byteLength <=
       MAX_CURATED_PIPELINE_BYTES
   );
 }
-/**
- * A catalog entry with any trigger type this build doesn't know dropped, so
- * a newer server can add one without the whole list failing validation here.
- */
 function withKnownTriggerTypes(value: unknown): unknown {
   if (!record(value) || !Array.isArray(value.triggerTypes)) return value;
   return {
@@ -180,11 +179,6 @@ function hasNoTriggerTypes(value: unknown): boolean {
   );
 }
 
-/**
- * Reads a catalog list response tolerantly: unknown trigger types are
- * dropped from each entry, and an entry left with none is skipped. Any other
- * invalid entry still rejects the response.
- */
 export function readCuratedPipelineListResponse(
   value: unknown,
 ): CuratedPipelineListResponse | undefined {
@@ -198,7 +192,6 @@ export function readCuratedPipelineListResponse(
   return isCuratedPipelineListResponse(candidate) ? candidate : undefined;
 }
 
-/** Reads one catalog entry's content, dropping unknown trigger types. */
 export function readCuratedPipelineDetail(
   value: unknown,
 ): CuratedPipelineDetail | undefined {

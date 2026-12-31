@@ -14,11 +14,6 @@ import { useSettingsErrorCopy, type SettingsFailure } from '../errors';
 
 const ERROR_SCOPE = 'workflow-webhook-settings';
 
-/**
- * Every mounted controller's refresh. A write in one view (Connections, a
- * workflow's Trigger tab, the dialog itself) refreshes every view, so the
- * two entry points never disagree about a binding.
- */
 const mountedRefreshes = new Set<() => void>();
 
 function refreshEveryView(): void {
@@ -26,16 +21,13 @@ function refreshEveryView(): void {
 }
 
 export interface WorkflowWebhooksController {
-  /** The last good read; kept while a refresh runs or fails. */
   readonly data: AccountWorkflowWebhooks | null;
   readonly loadError: SettingsFailure | null;
   readonly refresh: () => void;
   readonly binding: (bindingId: string) => WorkflowWebhookBindingView | null;
-  /** Reads one computer's eligible workflows and destinations, live. */
   readonly readCatalog: (
     remoteId: string,
   ) => Promise<AccountWorkflowWebhookCatalogResult | null>;
-  /** Enables a binding or approves a new revision. Null when the write failed. */
   readonly publish: (
     input: AccountWorkflowWebhookPublishInput,
   ) => Promise<AccountWorkflowWebhookPublishResult | null>;
@@ -53,13 +45,6 @@ export interface WorkflowWebhooksController {
   readonly clearActionError: () => void;
 }
 
-/**
- * The person's workflow webhook bindings: the one controller the Webhooks
- * section in Connections and a workflow's Trigger tab share. `workflowKey`
- * narrows the list to one exact workflow identity (source, project,
- * repository and file or saved ID; never a display name). A token's value is
- * returned to the caller once and never kept here.
- */
 export function useWorkflowWebhooks({
   userId,
   workflowKey,
@@ -76,7 +61,6 @@ export function useWorkflowWebhooks({
   const [creatingToken, setCreatingToken] = useState(false);
   const [revokingTokenId, setRevokingTokenId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<SettingsFailure | null>(null);
-  // Bumped per read and per account, so an older answer never lands.
   const generation = useRef(0);
 
   const refresh = useCallback((): void => {
@@ -140,7 +124,6 @@ export function useWorkflowWebhooks({
           'account.webhook.workflows.publish',
           input,
         );
-        // A refusal can still leave a pending binding to show and retry.
         refreshEveryView();
         return result;
       } catch (error) {

@@ -32,11 +32,6 @@ import {
 
 export const OPEN_ON_DESKTOP_HINT = 'Open on desktop';
 
-/**
- * The web route for a receipt's destination, when one exists. Only shared,
- * marketplace and curated identities map: a desktop-local id is never passed
- * to a route that expects a remote or catalog id.
- */
 export function webAgentArtifactPath(
   target: AgentArtifactNavigationRequest,
 ): string | null {
@@ -77,7 +72,6 @@ export function webAgentArtifactPath(
   }
 }
 
-/** How a tile opens on the web; local-only items point at the desktop. */
 export function webAgentArtifactAction(
   receipt: CapabilityTileReceipt,
   onNavigate?: (href: string) => void,
@@ -92,7 +86,6 @@ export function webAgentArtifactAction(
   return { kind: 'link', href: path, ...(onNavigate ? { onNavigate } : {}) };
 }
 
-/** The web transcript's tile host, routing in-app links client-side. */
 export function useWebAgentArtifactTileHost(): AgentArtifactTileHost {
   const router = useRouter();
   return useMemo(
@@ -104,16 +97,12 @@ export function useWebAgentArtifactTileHost(): AgentArtifactTileHost {
   );
 }
 
-/**
- * The web transcript's per-chat hosts: chat visuals and capability tiles.
- */
 export function WebTranscriptHostProviders({
   visualHost,
   managedDelegations = null,
   children,
 }: {
   visualHost: ChatVisualHost | null;
-  /** A cloud chat's delegates, live (CAN-6303); null keeps each card's own. */
   managedDelegations?: ManagedDelegationLiveState | null;
   children: ReactNode;
 }): JSX.Element {

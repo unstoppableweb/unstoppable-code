@@ -17,9 +17,6 @@ async function guarded<T>(run: () => Promise<T>): Promise<T> {
     });
   }
 }
-// No availability predicate: the standing refusal withholds both operations
-// from every session, and the dispatchers answer it before any predicate, the
-// memory read admission included, can read the calling chat (CAN-5640).
 export const WEB_CORE_CHAT_HISTORY_OPERATIONS = {
   'core.memory.chats.search': defineWebCoreOperation(
     'core.memory.chats.search',

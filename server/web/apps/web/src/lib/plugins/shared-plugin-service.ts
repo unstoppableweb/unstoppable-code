@@ -45,7 +45,6 @@ export class SharedPluginServiceError extends Error {
   constructor(
     public readonly status: number,
     message: string,
-    /** Route body when the refusal carries more than its message. */
     public readonly body?: SharedResourceRefusalBody,
   ) {
     super(message);
@@ -76,12 +75,6 @@ function isForeignKeyConstraintError(error: unknown): boolean {
   return isRecord(error) && error.code === 'P2003';
 }
 
-/**
- * CAN-10044 rule L2: only the REST create and update keep the commit a
- * GitHub plugin was reviewed at (the library tools store none). It is stored
- * beside the ref, never in it, so the ref, its key and every older reader are
- * unchanged.
- */
 interface SharedPluginWriteOptions {
   keepPluginPins?: boolean;
 }
@@ -91,7 +84,6 @@ function parseBody(
   options: SharedPluginWriteOptions = {},
 ): {
   ref: ShareablePluginRef;
-  /** The ref with its reviewed commit; null when none was kept. */
   reviewedRef: PinnedShareablePluginRef | null;
   refKey: string;
   marketplaceOrigin: string;
@@ -116,7 +108,6 @@ function parseBody(
   try {
     ref = normalizeShareablePluginRef(body.ref);
     if (options.keepPluginPins === true) {
-      // Refuses an invalid pin, which the unpinned read above drops.
       const pinned = normalizePinnedShareablePluginRef(body.ref);
       if ('revision' in pinned && pinned.revision !== undefined)
         reviewedRef = pinned;
@@ -190,8 +181,6 @@ function parseBody(
     );
   }
 
-  // Portable v1 refs cannot carry URLs. If a future ref shape can carry one,
-  // it must be validated as HTTPS on a public host before it is publishable.
   return {
     ref,
     reviewedRef,
@@ -256,12 +245,6 @@ function reviewedRefJson(
   return ref === null ? Prisma.DbNull : pluginRefJson(ref);
 }
 
-/**
- * CAN-10044 rule L3, checked as it is read: a stored reviewed ref gives its
- * commit only when it is valid, pins one, and names the plugin `key` names.
- * So a ref changed by a writer that doesn't know the column (an older
- * server) is never paired with another plugin's commit.
- */
 function reviewedRevision(
   stored: Prisma.JsonValue | null,
   key: string,
@@ -281,7 +264,6 @@ function reviewedRevision(
     : undefined;
 }
 
-/** `ref` pinning `revision`; only a plugin of a marketplace can pin one. */
 function withPinnedRevision(
   ref: ShareablePluginRef,
   revision: string | undefined,
@@ -292,7 +274,6 @@ function withPinnedRevision(
     : ref;
 }
 
-/** CAN-10044 rule L5: the reader version a public link request asks for. */
 export function pluginReaderVersion(request: Request): number {
   const value = request.headers.get(SHARED_PLUGIN_READER_VERSION_HEADER);
   if (value === null || !/^[1-9][0-9]{0,8}$/.test(value)) return 1;
@@ -358,7 +339,6 @@ function publicShareInfo(
       row.publicShare.pinnedName === row.name &&
       row.publicShare.pinnedDescription === row.description &&
       row.publicShare.pinnedMarketplaceOrigin === row.marketplaceOrigin &&
-      // CAN-10044 rule L4: a refreshed pin makes the link out of date.
       reviewedRevision(row.publicShare.pinnedReviewedRef, row.refKey) ===
         reviewedRevision(row.reviewedRef, row.refKey),
     sharePath: pluginSharePath(row.externalId),
@@ -437,7 +417,6 @@ function recordPluginOwnerTransition(
       surface: 'API',
       audience: previousAudience,
       entityExternalId: row.externalId,
-      // Deleted rows cannot be retained as event foreign keys.
       ...(next ? { sharedPluginId: row.id } : {}),
       actorUserId,
     });
@@ -469,7 +448,6 @@ export async function createSharedPlugin(
     },
     include: PLUGIN_INCLUDE,
   });
-  // A reused plugin created nothing, so it never settles a create receipt.
   if (existing) {
     assertReusablePlugin(user, existing);
     return {
@@ -534,11 +512,6 @@ export async function createSharedPlugin(
   }
 }
 
-/**
- * CAN-10044 rule L2: sharing a plugin again through REST refreshes the
- * commit its reused row pins (same creator, same key, mutate rights already
- * checked). Nothing is written when the commit is the same.
- */
 async function refreshReviewedRef(
   row: PresentPluginRow,
   reviewedRef: PinnedShareablePluginRef | null,
@@ -644,9 +617,6 @@ export async function getSharedPluginDetail(
   if (!row || !canReadSharedResource(user, row))
     throw new SharedPluginServiceError(404, 'Plugin not found');
   const detail = serializePlugin(row, user);
-  // CAN-10142 rule S1: a team or organization link is this read, so a reader
-  // of version 2 gets the row's pin, checked as it is read (rule L3); any
-  // other reader gets the detail exactly as before.
   return readerVersion >= SHARED_PLUGIN_READER_VERSION
     ? {
         ...detail,
@@ -662,8 +632,6 @@ export async function updateSharedPlugin(
   user: CurrentCanopyApiUser,
   externalId: string,
   bodyText: string,
-  // Keep the locked row's owner, ignoring body owner fields; the update is
-  // refused as not found unless that owner is still the expected one.
   options: LibraryUpdateOptions & SharedPluginWriteOptions = {},
 ): Promise<SharedPluginDetail> {
   const { row, updated } = await prisma
@@ -707,9 +675,6 @@ export async function updateSharedPlugin(
           ...sharedByUserIdUpdate(row, ownerData, user.id),
           ref: pluginRefJson(parsed.ref),
           refKey: parsed.refKey,
-          // CAN-10044 rule L2: a REST write replaces the pin with the one it
-          // sent (none from an older client); the library tools leave it,
-          // and rule L3 ignores it once the key changes.
           ...(options.keepPluginPins === true
             ? { reviewedRef: reviewedRefJson(parsed.reviewedRef) }
             : {}),
@@ -722,8 +687,6 @@ export async function updateSharedPlugin(
       return { row, updated };
     })
     .catch((error: unknown) => {
-      // The creator already shares this reference in another entry, as an
-      // update that renames an older share's plugin can find (CAN-10032).
       if (isUniqueConstraintError(error))
         throw new SharedPluginServiceError(
           409,
@@ -811,7 +774,6 @@ export async function publishSharedPluginPublicShare(
     const pinned = {
       pinnedRef: pluginRefJson(ref),
       pinnedRefKey: row.refKey,
-      // CAN-10044 rule L4: the link takes the row's valid pin, or none.
       pinnedReviewedRef: reviewedRefJson(
         revision === undefined ? null : withPinnedRevision(ref, revision),
       ),
@@ -909,8 +871,6 @@ export async function getPublicPluginShare(
     externalId: plugin.externalId,
     name: share.pinnedName,
     description: share.pinnedDescription,
-    // CAN-10044 rule L5: only a reader of version 2 gets the pin; any other
-    // reader gets the link exactly as before.
     ref:
       readerVersion >= SHARED_PLUGIN_READER_VERSION
         ? withPinnedRevision(

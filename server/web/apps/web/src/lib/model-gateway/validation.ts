@@ -47,7 +47,6 @@ export function validateGatewayState(input: {
   };
 }
 
-/** Gateway-only revision; unrelated organization settings cannot cause lost updates. */
 export function gatewayRevision(value: unknown): string {
   const fields =
     typeof value === 'object' &&

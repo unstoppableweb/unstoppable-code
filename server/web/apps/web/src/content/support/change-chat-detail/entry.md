@@ -1,7 +1,8 @@
 ---
 title: 'Choose how many agent steps to show in a chat'
-description: 'Open Settings and select Appearance. Use Chat detail to show every agent step, keep the latest three in view or follow progress on one line.'
+description: 'Open Settings and select Appearance. Use Chat detail to group agent steps in one row you can expand, or show each step in its own row.'
 date: 2026-12-15
+updated: 2026-12-28
 author: michael-campagnolo
 category: getting-started
 keywords:
@@ -33,13 +34,12 @@ The app saves your choice on this computer and updates open chats right away.
 
 ## Choose a view
 
-- **Detailed** gives each step its own row. When a test fails, you can trace the commands that led up to it.
-- **Standard** keeps the latest three steps in view while the agent works. Earlier commands fold into one row when there are at least two to group. This is the default.
-- **Compact** shows the current activity on one line. Choose it if you want to follow progress without reading each command.
+- **Default** groups steps in one row. Expand it to see each step.
+- **Detailed** shows each step in its own row. When a test fails, you can trace the commands that led up to it.
 
-Suppose you're [tracking down a bug](/products/bug-investigation) and the agent is running its fifth test command in a row. With **Standard**, you can see the last three commands in the chat and open the group above them to check which two commands ran first. With **Detailed**, you can read all five in order.
+Suppose you're [tracking down a bug](/products/bug-investigation) and the agent has run five test commands in a row. With **Default**, you can open the grouped row to check which commands ran first. With **Detailed**, you can read all five in order without opening anything.
 
-To restore the default view, go back to **Chat detail** and choose **Standard**.
+To restore the default view, go back to **Chat detail** and choose **Default**.
 
 ## Check a grouped step
 
@@ -47,9 +47,8 @@ To restore the default view, go back to **Chat detail** and choose **Standard**.
 2. Select the row to see the individual steps.
 3. Select the row again to close the group.
 
-## If the chat looks the same
+## If your choice doesn't save
 
-- Compare **Standard** and **Compact** while the agent works. Once it finishes, both views group consecutive steps together.
 - If you can't open the dropdown, wait for the app to load your preference.
 - If the previous level returns with a save error, choose the level again.
 

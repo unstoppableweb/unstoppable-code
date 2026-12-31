@@ -25,50 +25,16 @@ import { GatewayLlmJson } from './llm';
 import { messageOf } from './log-safe';
 import { MEMORY_RETRIEVAL_REGIME } from './retrieval-regime';
 
-/**
- * Recommend-only judged auto-calibration (CAN-1968).
- *
- * This module optimizes a deliberately DIFFERENT objective from
- * `calibration.ts`'s expected-set `sweepCalibration`: that sweep replays gold
- * eval pairs and scores injections against a known expected-fact list, while
- * these curves are built from per-candidate LLM relevance judgments of real
- * production queries — judged relevance, not gold-list matching. The two
- * views are complementary and neither replaces the other.
- *
- * Recommend-by-default: the loop records recommendations and drift alerts in
- * `memory_calibration_runs` and writes `memory_config` only when the separate
- * `MEMORY_AUTO_CALIBRATION_APPLY` flag opts the environment in — and then only
- * once per worker pass as a bounded step: at most
- * {@link AUTO_APPLY_MAX_STEP} toward the median feasible recommendation from
- * organizations inheriting the global threshold, clamped to the sweep grid,
- * targeting the GLOBAL config row (id 0). Writing an org-override row instead
- * would silently shadow non-null defaulted columns such as judgeModel. Every
- * applied step is audited via logger.warn and is visible to the next pass.
- */
-
 const logger = loggerFor('memory-auto-calibration');
 
-/** Search logs sampled per org per run (split across gate outcomes). */
 export const INJECTION_SAMPLE_MAX_LOGS = 30;
-/** Sampling window for search logs judged in one run. */
 export const INJECTION_SAMPLE_WINDOW_MS = 24 * 60 * 60_000;
-/** Top retrieval candidates judged per query for each score family. */
 export const INJECTION_JUDGE_CANDIDATES = 12;
-/** Judgment window the calibration curves are built over. */
 export const JUDGMENT_CURVE_WINDOW_DAYS = 14;
-/** Minimum spacing between calibration runs for one org. */
 export const AUTO_CALIBRATION_MIN_RUN_SPACING_MS = 24 * 60 * 60_000;
-/** Feasible recommendations at least this far from the configured tau warn. */
 export const TAU_DRIFT_ALERT_THRESHOLD = 0.03;
-/** Largest configured-tau movement one auto-apply worker pass may make. */
 export const AUTO_APPLY_MAX_STEP = 0.05;
 
-/**
- * The bounded value auto-apply would write: the configured tau moved at most
- * {@link AUTO_APPLY_MAX_STEP} toward `selected`, clamped into the sweep grid's
- * range. Returns null when the result would not move the configured tau — the
- * caller skips the write entirely in that case.
- */
 export function boundedAppliedTau(
   selected: number,
   configured: number,
@@ -82,22 +48,16 @@ export function boundedAppliedTau(
     configured + AUTO_APPLY_MAX_STEP,
   );
   const clamped = Math.min(Math.max(stepped, low), high);
-  // Round to the grid's hundredth step so applied values stay comparable to
-  // sweep points and repeated runs converge instead of oscillating on float
-  // noise.
   const rounded = Math.round(clamped * 100) / 100;
   return Math.abs(rounded - configured) < 1e-9 ? null : rounded;
 }
 
 export { COSINE_TAU_GRID, RERANK_TAU_GRID };
 
-/** One judged (query, candidate) pair projected for curve building. */
 export interface JudgedInjection {
-  /** Groups candidates of one search; distinct keys = distinct queries. */
   queryKey: string;
   rerankScore: number | null;
   vectorCosine: number | null;
-  /** Judge label; only `'relevant'` is meaningful to the curves. */
   label: string;
 }
 
@@ -107,14 +67,6 @@ interface CandidateForJudging {
   vectorCosine: number | null;
 }
 
-/**
- * Select the populations each production gate operates on, while judging a
- * fact only once when it appears in both. Rerank calibration sees only the
- * top post-rerank population; cosine calibration sees only the top pre-rerank
- * population used during reranker outages. A score stays null when the fact
- * was not selected for that family so the curve builder cannot accidentally
- * train one threshold on the other's population.
- */
 function candidatesForJudging(
   retrieval: RetrievalResult,
 ): CandidateForJudging[] {
@@ -147,25 +99,11 @@ function candidatesForJudging(
   return [...selected.values()];
 }
 
-/**
- * Plain type alias (not an interface) so the array satisfies Prisma's JSON
- * input type structurally when a curve is persisted on MemoryCalibrationRun.
- */
 export type RelevanceCurvePoint = {
   tau: number;
-  /** Labeled pairs whose score in this family clears tau. */
   judged: number;
-  /** relevant / all-labeled with score >= tau (0 when none clear tau). */
   precision: number;
-  /** Pairs clearing tau per distinct query scored in this family. */
   openedPerQuery: number;
-  /**
-   * Among NEGATIVE queries (zero candidates judged relevant), the fraction
-   * with no candidate scoring >= tau. 0 when the window has no negative
-   * queries — the conservative convention `sweepCalibration` also uses, so a
-   * window without negative evidence reads as unable to prove silence rather
-   * than as vacuously silent.
-   */
   silence: number;
 };
 
@@ -185,9 +123,6 @@ function buildCurveForFamily(
   score: (judgment: JudgedInjection) => number | null,
   taus: readonly number[],
 ): RelevanceCurvePoint[] {
-  // Only pairs carrying a score in this family participate: a candidate with
-  // no rerank score can never clear a rerank tau, so counting it anywhere
-  // (denominators included) would describe a gate that does not exist.
   const scored: ScoredJudgment[] = [];
   for (const judgment of judgments) {
     const value = score(judgment);
@@ -226,12 +161,6 @@ function buildCurveForFamily(
   });
 }
 
-/**
- * Judged-relevance curves for both score families over their tau grids. Each
- * point reports how the injection gate WOULD have behaved at that tau against
- * the labeled pairs: volume (`judged`, `openedPerQuery`), quality
- * (`precision`), and restraint on negative queries (`silence`).
- */
 export function buildRelevanceCurves(
   judgments: JudgedInjection[],
   taus: {
@@ -254,21 +183,15 @@ export function buildRelevanceCurves(
 }
 
 export interface TauSelectionOptions {
-  /** Total labeled pairs in the window backing the curve (all taus). */
   totalJudged: number;
-  /** Minimum precision a qualifying point must carry. Default 0.95. */
   precisionFloor?: number;
-  /** Minimum negative-query silence a qualifying point must carry. Default 0.9. */
   silenceFloor?: number;
-  /** Minimum total labeled pairs before any tau is recommendable. Default 150. */
   minJudgedTotal?: number;
-  /** Minimum judged-at-tau count for a point to qualify at all. Default 25. */
   minJudgedAtTau?: number;
 }
 
 export interface TauRecommendation {
   tau: number | null;
-  /** Names the binding constraint when infeasible (see calibration.ts). */
   reason: string;
 }
 
@@ -276,16 +199,6 @@ function formatTau(value: number): string {
   return value.toFixed(2);
 }
 
-/**
- * Feasibility-guarded tau selection over a judged-relevance curve, in the
- * same spirit as `selectCalibrationTau` in calibration.ts: a recommendation
- * exists only when it is statistically plausible, and an infeasible curve
- * names the constraint that blocked it instead of shipping noise. Guards:
- * the window must hold at least `minJudgedTotal` labeled pairs, a point
- * qualifies only when at least `minJudgedAtTau` pairs clear its tau, and
- * among qualifying points meeting both the precision and silence floors the
- * LOWEST tau wins — maximize injection volume subject to quality.
- */
 export function selectRecommendedTau(
   curve: RelevanceCurvePoint[],
   options: TauSelectionOptions,
@@ -329,9 +242,6 @@ export function selectRecommendedTau(
       reason: `feasible: precision ${selected.precision.toFixed(2)}, silence ${selected.silence.toFixed(2)}, judged ${selected.judged} at tau ${formatTau(selected.tau)}`,
     };
   }
-  // Neither floor pair is satisfiable at a qualifying point; name whichever
-  // floor blocked everything, silence first — an un-silent tau is a policy
-  // failure wherever its precision sits.
   const silent = qualifying.filter((point) => point.silence >= silenceFloor);
   if (silent.length === 0) {
     const best = qualifying.reduce((max, point) =>
@@ -351,10 +261,6 @@ export function selectRecommendedTau(
   };
 }
 
-/**
- * The retrieval surface judged queries are replayed through. Matches
- * `MemoryEngine.retrieve`; injected so tests can script candidates.
- */
 export interface InjectionJudgingRetriever {
   retrieve(
     query: {
@@ -367,11 +273,8 @@ export interface InjectionJudgingRetriever {
 
 export interface RunInjectionJudgingOptions {
   signal?: AbortSignal;
-  /** Injected for tests; defaults to the shared AI Gateway JSON client. */
   llm?: InjectionJudgeLlm;
-  /** Injected for tests; defaults to the singleton memory engine. */
   retriever?: InjectionJudgingRetriever;
-  /** Injected for tests; defaults to the wall clock. */
   now?: () => Date;
 }
 
@@ -384,7 +287,6 @@ export interface InjectionJudgingAndCalibrationResult {
   selectedTauRerank: number | null;
   selectedTauCosine: number | null;
   driftAlerted: boolean;
-  /** Whether this org inherits the corresponding global threshold. */
   inheritsGlobalTauRerank: boolean;
   inheritsGlobalTauCosine: boolean;
 }
@@ -420,25 +322,12 @@ const SAMPLED_LOG_SELECT = {
   userId: true,
 } as const;
 
-/**
- * One recommend-only judging + calibration pass for an organization: sample
- * recent search logs (mixed gate outcomes, never re-judging a log under the
- * current rubric), replay
- * each query through retrieval, judge the top candidates, then rebuild both
- * judged-relevance curves over the 14-day current-regime window and record a
- * MemoryCalibrationRun with the guarded tau recommendations. A feasible
- * rerank recommendation at least {@link TAU_DRIFT_ALERT_THRESHOLD} from the
- * configured tau logs a drift warning and marks the run. The run row doubles
- * as the once-per-24h cadence marker. `memory_config` is never written.
- */
 export async function runInjectionJudgingAndCalibration(
   organizationId: number,
   options: RunInjectionJudgingOptions = {},
 ): Promise<InjectionJudgingAndCalibrationResult> {
   const { signal } = options;
   signal?.throwIfAborted();
-  // Hard gate, read per run: judging spends judge-model tokens, so the loop
-  // is OFF unless the environment explicitly opts in.
   if (!isMemoryAutoCalibrationEnabled()) {
     return skippedResult('disabled');
   }
@@ -466,8 +355,6 @@ export async function runInjectionJudgingAndCalibration(
   const inheritsGlobalTauRerank = organizationConfig?.tauRerank == null;
   const inheritsGlobalTauCosine = organizationConfig?.tauCosine == null;
   if (config.tauRerank === null) {
-    // MemoryCalibrationRun.configuredTauRerank is non-nullable and drift is
-    // meaningless without a configured gate; skip before spending any tokens.
     logger.warn('Skipping injection judging: org has no configured tauRerank', {
       organizationId,
     });
@@ -476,12 +363,6 @@ export async function runInjectionJudgingAndCalibration(
   const llm = options.llm ?? new GatewayLlmJson();
   const retriever = options.retriever ?? getMemoryEngine();
 
-  // Sample both gate outcomes so the curves see the whole score range:
-  // gate-passed logs populate the region above the configured tau and
-  // gate-failed logs the region below it. Logs with a current-rubric,
-  // current-regime judgment are excluded; a rubric or regime bump
-  // deliberately makes older logs eligible again, matching the
-  // (rubricVersion, regime) scoping the curve query filters on.
   const sampleSince = new Date(now().getTime() - INJECTION_SAMPLE_WINDOW_MS);
   const perGateOutcome = INJECTION_SAMPLE_MAX_LOGS / 2;
   signal?.throwIfAborted();
@@ -589,11 +470,6 @@ export async function runInjectionJudgingAndCalibration(
         });
       } catch (error) {
         if (isMemoryCancellation(error, signal)) throw error;
-        // A label that failed to parse (even after the LlmJson repair pass)
-        // is never inserted; the rest of the query's candidates still are.
-        // The verdict failure can be a JSON.parse error quoting model output;
-        // keep the log message-free. The gateway HTTP status (if any) is an
-        // allowlisted number, so a 401 is distinguishable from an exhausted 429.
         const gatewayStatus = gatewayHttpStatus(error);
         logger.warn('Skipping injection judgment: judge verdict failed', {
           organizationId,
@@ -611,10 +487,6 @@ export async function runInjectionJudgingAndCalibration(
     }
   }
 
-  // Curves are rebuilt over the FULL current-regime window, not just this
-  // pass's judgments, so one run's sample only ever shifts the estimate
-  // incrementally. Judgments whose search log already aged out (searchLogId
-  // SetNull) are excluded because the log id is the distinct-query key.
   const windowSince = new Date(
     now().getTime() - JUDGMENT_CURVE_WINDOW_DAYS * 24 * 60 * 60_000,
   );
@@ -741,12 +613,6 @@ function median(values: number[]): number | null {
     : Math.round(((lower + upper) / 2) * 100) / 100;
 }
 
-/**
- * Applies at most one global configuration update after an entire worker pass.
- * Only recommendations from organizations inheriting a threshold participate,
- * so a tenant override can never steer the shared default. The median keeps a
- * single outlier organization from determining the global step.
- */
 export async function applyAutoCalibrationRecommendations(
   recommendations: OrganizationCalibrationRecommendation[],
   options: { signal?: AbortSignal } = {},

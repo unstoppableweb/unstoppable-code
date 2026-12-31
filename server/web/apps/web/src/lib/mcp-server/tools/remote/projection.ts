@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { unsentPromptErrorId } from '@canopy/agent-transcript/lib/turn-boundary';
 import { chatDisplayLabel } from '@canopy/protocol';
 import type {
   ProjectSummary,
@@ -54,7 +55,6 @@ export type RemoteReadMetadata = {
   repliedAt: string | null;
 };
 
-// Matches the registry's unknown-host answer so a hidden item and a missing host look alike.
 export function remoteNotFound(): { ok: false; error: ToolError } {
   return {
     ok: false,
@@ -129,7 +129,6 @@ export function bounded(value: string, max: number): string {
   }
   return result;
 }
-/** Strips control characters, trims and bounds display text. */
 export function name(value: string, fallback: string, max: number): string {
   return (
     bounded(value.replace(/[\u0000-\u001f\u007f-\u009f]/gu, '').trim(), max) ||
@@ -137,7 +136,6 @@ export function name(value: string, fallback: string, max: number): string {
   );
 }
 
-/** Decode only portable read facts from the immutable, command-correlated handle. */
 export function snapshotProjects(handle: LiveReadHandle): AgentProject[] {
   return handle.snapshot.entities.flatMap((entity) => {
     if (entity.entityType !== 'workspace') return [];
@@ -173,7 +171,6 @@ function standaloneWorkEntryKey(
   );
 }
 
-/** Task containers are projected independently from their chat rows. */
 export function snapshotTaskEntities(
   handle: LiveReadHandle,
 ): AgentTaskEntity[] {
@@ -188,7 +185,6 @@ export function snapshotTasks(handle: LiveReadHandle): AgentTask[] {
       return key === null ? [] : [key];
     }),
   );
-  // A standalone chat's work-entry summary is the same task, not a second one.
   const workEntrySummaries = new Map<string, Record<string, unknown>>();
   const sources: {
     entity: LiveReadHandle['snapshot']['entities'][number];
@@ -280,10 +276,6 @@ export function snapshotTasks(handle: LiveReadHandle): AgentTask[] {
   return [...tasks.values()];
 }
 
-/**
- * Fills worktree task branches from other live snapshots. Chat snapshots
- * carry no worktree entities; overview, workspace and worktree ones do.
- */
 export function withSnapshotBranches(
   tasks: readonly AgentTask[],
   handles: readonly LiveReadHandle[],
@@ -302,7 +294,6 @@ export function withSnapshotBranches(
   });
 }
 
-/** The branch the snapshot's worktree entity reports for a worktree task. */
 function snapshotWorktreeBranch(
   handle: LiveReadHandle,
   localWorkspaceId: string | null,
@@ -322,10 +313,6 @@ function snapshotWorktreeBranch(
   return string(payload.branch) ?? string(payload.branchName);
 }
 
-/**
- * The user message that names a task's turn: the one its turn state already
- * names, else the newest turn-opening user message the snapshot carries.
- */
 function latestSnapshotUserMessage(
   handle: LiveReadHandle,
   task: AgentTask,
@@ -354,7 +341,6 @@ function latestSnapshotUserMessage(
       };
 }
 
-/** An ended turn's last agent text, taken from the snapshot's messages. */
 function withFinalMessageSummary(
   handle: LiveReadHandle,
   task: AgentTask,
@@ -369,8 +355,6 @@ function withFinalMessageSummary(
   const start = messages.findIndex(
     (message) => message.messageId === userMessageId,
   );
-  // A bounded snapshot can trim the opening message; the window then belongs
-  // to the ended turn only when no turn starts inside it.
   if (start < 0 && messages.some(startsTurn)) return task;
   const next = messages.findIndex(
     (message, index) => index > start && startsTurn(message),
@@ -380,9 +364,14 @@ function withFinalMessageSummary(
     .findLast(
       (message) => message.role === 'assistant' && message.text.trim() !== '',
     );
-  return reply === undefined
+  const text =
+    reply?.text ??
+    messages.find(
+      (message) => message.messageId === unsentPromptErrorId(userMessageId),
+    )?.text;
+  return text === undefined
     ? task
-    : { ...task, lastTurn: { ...turn, finalMessageSummary: reply.text } };
+    : { ...task, lastTurn: { ...turn, finalMessageSummary: text } };
 }
 
 export function snapshotMessages(
@@ -417,7 +406,6 @@ export const PROJECT_NAMESPACE = 'projects';
 export function validRemoteNamespace(value: string): boolean {
   return value.length <= 4096 && Array.from(value).length <= 2048;
 }
-/** The old task tuple remains the stable parent identity for a chat. */
 export function chatParentNamespace(
   task: Pick<AgentTask, 'kind' | 'localWorkspaceId' | 'localWorktreeId'>,
 ): string {
@@ -445,7 +433,6 @@ const chatParentSchema = z.tuple([
   z.string().min(1).nullable(),
   z.string().min(1).nullable(),
 ]);
-/** The scope fields a read needs to tell repeated host-local chat ids apart. */
 export function chatScope(task: TaskScope): TaskScope {
   return {
     kind: task.kind,
@@ -570,8 +557,6 @@ export async function projectRemoteProjects(
       remoteId: remote.remoteId,
       organizationId,
       name: name(project.name, 'Untitled project', 160),
-      // The desktop publishes only projects that exist and has no project
-      // archive, so a listed project without a reported status is active.
       status:
         project.status === 'archived'
           ? 'archived'
@@ -600,7 +585,6 @@ export {
   connectedChatBelongsToTask,
 } from './connected-summaries';
 
-/** A host turn is named by the user message that opened it. */
 export function localTurnId(
   turn: Readonly<Record<string, unknown>>,
 ): string | null {
@@ -612,7 +596,6 @@ export function localTurnId(
   );
 }
 
-/** Every message and source turn is mapped within its task, never fabricated. */
 export async function projectRemoteMessages(
   context: ServerAuthorizedToolContext,
   remote: ResolvedRemote,
@@ -635,8 +618,6 @@ export async function projectRemoteMessages(
   });
   const result: TaskChatMessage[] = [];
   for (const message of messages) {
-    // Codex persists each tool execution as a system row, so system rows
-    // contribute their tool calls but never their text.
     const system = message.role === 'system';
     if (
       message.role !== 'user' &&
@@ -651,8 +632,6 @@ export async function projectRemoteMessages(
       message.role === 'user' && 'agentSent' in message
         ? parseExternalAgentSender(message.agentSent)
         : null;
-    // An agent message with no text (thinking, or only tool calls) adds
-    // nothing; its tool calls still follow.
     if (!system && (message.role === 'user' || message.text.trim() !== '')) {
       result.push({
         kind: 'message',
@@ -716,7 +695,6 @@ export async function projectRemoteMessages(
               : call.status === 'complete' || call.status === 'completed'
                 ? 'complete'
                 : 'running',
-          // Source arguments/results may contain credentials; no safe summary is supplied.
           argumentsSummary: null,
           resultSummary: null,
         },

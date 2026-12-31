@@ -1,13 +1,3 @@
-// ---------------------------------------------------------------------------
-// Console email transport (CAN-7959): development only.
-//
-// Renders each event and prints one message per recipient (address, subject
-// and text body) to stdout. Never a default: chosen only by setting
-// `CANOPY_EMAIL_TRANSPORT=console`; the boot check refuses it in production,
-// and `submit` refuses to print there too. Because it prints addresses and bodies on purpose, it writes to
-// stdout directly; the structured logger would redact them.
-// ---------------------------------------------------------------------------
-
 import {
   personalizeRenderedEmail,
   type EmailSendRequested,
@@ -39,7 +29,6 @@ function formatMessage(
   ].join('\n');
 }
 
-/** The console transport. `submit` never throws. */
 export function createConsoleEmailTransport(): EmailTransport {
   const brand = getDefaultBrand();
   const origin = appCanonicalOrigin();
@@ -58,8 +47,6 @@ export function createConsoleEmailTransport(): EmailTransport {
         template: event.payload.template,
         recipientCount: event.recipients.length,
       };
-      // The boot check runs only in the container entrypoint, so a production
-      // server started any other way must not print codes either.
       if (process.env.NODE_ENV === 'production') {
         log.warn('email.console.failed', { ...fields, reason: 'production' });
         return { status: 'failed', reason: 'not-configured' };

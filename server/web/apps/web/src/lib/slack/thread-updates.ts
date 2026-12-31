@@ -1,15 +1,3 @@
-// ---------------------------------------------------------------------------
-// `POST /api/v1/slack/thread-updates` (slack work tracking): the desktop's
-// wake push after a turn ended in one of its Slack tabs. It asks the reply
-// worker to check the caller's tracked requests in that tab soon, by stamping
-// a wake request the tracking waker (`tracking-waker.ts`) turns into a reply
-// job; web pods can't publish to the reply topic themselves.
-//
-// It grants nothing: it answers `{ ok: true }` whether or not a row matched or
-// was written, and the reply worker still re-resolves the sender before every
-// read and post. It reads and returns no Slack content.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   slackThreadUpdatesRequestSchema,
@@ -43,23 +31,19 @@ function productionDeps(): SlackThreadUpdatesDeps {
   };
 }
 
-/** `POST /api/v1/slack/thread-updates`. */
 export async function requestSlackThreadUpdates(
   request: Request,
   body: SlackThreadContextBody,
   deps: SlackThreadUpdatesDeps = productionDeps(),
 ): Promise<SlackThreadContextOutcome<SlackThreadUpdatesResponse>> {
   try {
-    // 1. The caller: a desktop key, never a guest.
     const auth = await deps.authenticate(request);
     if (!auth.ok || isGuestPrincipal(auth.user)) {
       return { ok: false, refusal: 'unauthorized' };
     }
-    // 2. The body.
     if (!body.ok) return { ok: false, refusal: 'invalid_request' };
     const parsed = slackThreadUpdatesRequestSchema.safeParse(body.json);
     if (!parsed.success) return { ok: false, refusal: 'invalid_request' };
-    // 3. The wake: only the caller's own tracked rows in that tab.
     await deps.store.requestWake(auth.user.id, parsed.data.chatId);
     return { ok: true, value: { ok: true } };
   } catch (error) {

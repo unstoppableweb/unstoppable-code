@@ -90,7 +90,6 @@ async function resolveOwnedPackage(
     );
   }
   const manifest = packageRow.manifest as unknown as PipelinePackageManifestV1;
-  // Before any package link is saved, a package-only update included.
   if (await packageDeclaresWorkflowTrigger(tx, manifest))
     throw new PipelineCatalogError(
       400,
@@ -186,7 +185,6 @@ export async function createCuratedPipeline(
     translateUnique(error);
   }
 }
-/** Row lock + revision comparison prevent metadata/content and brand updates from interleaving. */
 export async function updateCuratedPipeline(
   key: string,
   input: UpdatePipelineBody,
@@ -202,7 +200,6 @@ export async function updateCuratedPipeline(
       : undefined;
   try {
     const row = await prisma.$transaction(async (tx) => {
-      // Parameterized tagged SQL; public identifiers never become SQL fragments.
       await tx.$queryRaw`SELECT id FROM curated_pipelines WHERE key = ${key} FOR UPDATE`;
       const existing: {
         id: number;

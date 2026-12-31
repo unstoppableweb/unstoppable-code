@@ -21,21 +21,12 @@ const HANDOFF_ENTITY_TYPE_BY_DEEP_LINK_ENTITY = {
   ShareEventEntityType
 >;
 
-/**
- * Fires the CTA_CLICKED leg of the desktop-handoff funnel (CAN-2361) from the
- * share pages. Same best-effort contract as `@/lib/download-conversion`: never
- * throws, never blocks, never awaited — `sendBeacon` survives the deep-link
- * navigation the click triggers, and the `keepalive` fetch is the fallback.
- * Payload is ids and enums only, per the `share_events` privacy invariant.
- */
 export function reportShareHandoffCtaClick(
   apiNamespace: string,
   entity: DesktopShareDeepLinkEntity,
   externalId: string,
   audience: DesktopShareDeepLinkAudience = 'PUBLIC',
 ): void {
-  // Capability tokens are authorization secrets, not public-share ids. They
-  // never enter the public-share handoff analytics pipeline.
   if (entity === 'shared-container') return;
   const path = `/v1/${apiNamespace}/share-events/desktop-handoff`;
   const payload = JSON.stringify({
@@ -57,10 +48,6 @@ export function reportShareHandoffCtaClick(
       headers: { 'Content-Type': 'application/json' },
       body: payload,
       keepalive: true,
-    }).catch((): void => {
-      // Best-effort; a lost funnel event is not worth surfacing.
-    });
-  } catch {
-    // Best-effort by design.
-  }
+    }).catch((): void => {});
+  } catch {}
 }

@@ -1,11 +1,3 @@
-// Pure parsing, serialization, and eligibility for the consent cookie.
-//
-// No `document`, no `process.env`, no `next/headers`: the server reads the
-// cookie from the request and the browser reads it from `document.cookie`, and
-// both must reach the SAME verdict from the same bytes. Keeping the decision
-// here is what prevents a server-rendered grant from disagreeing with the
-// browser store and producing a hydration-time window where tracking runs.
-
 import {
   CONSENT_INTEGRATIONS,
   COOKIE_CONSENT_COOKIE_SUFFIX,
@@ -24,17 +16,12 @@ import {
 } from './parse-preferences';
 export type { CookiePreferences } from './parse-preferences';
 
-/**
- * The fields a visitor actually chooses. A fresh decision always carries
- * `usageAnalytics`; only a stored legacy cookie lacks it.
- */
 export type ConsentChoices = Pick<
   CookiePreferences,
   'marketing' | 'sessionRecordings'
 > &
   Required<Pick<CookiePreferences, 'usageAnalytics'>>;
 
-/** A stored decision's choices; `usageAnalytics` may be absent (legacy). */
 export type StoredConsentChoices = Pick<
   CookiePreferences,
   'marketing' | 'usageAnalytics' | 'sessionRecordings'
@@ -42,25 +29,10 @@ export type StoredConsentChoices = Pick<
 
 const RETENTION_MS = COOKIE_CONSENT_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 
-/**
- * Tolerated clock skew for a timestamp that is in the future.
- *
- * A visitor whose clock is a few hours fast should keep their choice; a value
- * years ahead would otherwise never age out, which is exactly how a forged or
- * corrupt cookie would pin consent on forever.
- */
 const MAX_FUTURE_SKEW_MS = 24 * 60 * 60 * 1000;
 
 const BRAND_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
 
-/**
- * `${brandId}-cookie-preferences`.
- *
- * Brand ids come from the compile-time brand registry and always match
- * {@link BRAND_ID_PATTERN}; the sanitizer is defense against a future brand id
- * that does not, because an unsanitized value would end up in a `Set-Cookie`
- * name and in `document.cookie`.
- */
 export function cookiePreferencesName(brandId: string): string {
   const normalized = brandId.trim().toLowerCase();
   const safe = BRAND_ID_PATTERN.test(normalized)
@@ -76,17 +48,6 @@ export const COOKIE_PREFERENCES_PARSE_POLICY: CookiePreferencesPolicy = {
   maxFutureSkewMs: MAX_FUTURE_SKEW_MS,
 };
 
-/**
- * Strict, fail-closed parse of an untrusted cookie value.
- *
- * Every rejection path returns `null`, which means UNDECIDED — both optional
- * categories off. Missing, oversized, malformed, expired, and
- * unsupported-version values are all the same answer on purpose: there is no
- * state in which a value we cannot fully validate grants consent.
- *
- * Unknown fields are ignored rather than merged, so a value carrying a category
- * this build does not know about cannot grant it.
- */
 export function parseCookiePreferences(
   raw: string | null | undefined,
   now: number = Date.now(),
@@ -98,7 +59,6 @@ export function parseCookiePreferences(
   );
 }
 
-/** URI-encoded JSON, matching what {@link parseCookiePreferences} expects. */
 export function serializeCookiePreferences(value: CookiePreferences): string {
   return encodeURIComponent(
     JSON.stringify({
@@ -113,7 +73,6 @@ export function serializeCookiePreferences(value: CookiePreferences): string {
   );
 }
 
-/** Stamps a fresh decision at the current policy version. */
 export function createCookiePreferences(
   choices: ConsentChoices,
   now: number = Date.now(),
@@ -127,7 +86,6 @@ export function createCookiePreferences(
   };
 }
 
-/** Whether a stored decision has aged past retention as of `now`. */
 export function isCookiePreferencesExpired(
   preferences: CookiePreferences,
   now: number = Date.now(),
@@ -135,11 +93,6 @@ export function isCookiePreferencesExpired(
   return now - preferences.updatedAt > RETENTION_MS;
 }
 
-/**
- * Whether a category is allowed. `null` preferences (undecided) mean the
- * category default, and every default is `false`; so does a legacy cookie
- * without `usageAnalytics`.
- */
 export function isCategoryAllowed(
   category: ConsentCategory,
   preferences: CookiePreferences | null,
@@ -148,12 +101,6 @@ export function isCategoryAllowed(
   return preferences[category] === true;
 }
 
-/**
- * THE eligibility question, for every producer boundary.
- *
- * An unknown integration id returns `false`: a caller asking about something
- * the registry does not describe has no consent to point at.
- */
 export function isIntegrationAllowed(
   integration: IntegrationId,
   preferences: CookiePreferences | null,
@@ -164,14 +111,11 @@ export function isIntegrationAllowed(
   return isCategoryAllowed(entry.control, preferences);
 }
 
-/** Whether two decisions carry the same choices, ignoring the timestamp. */
 export function sameConsentChoices(
   a: StoredConsentChoices | null,
   b: StoredConsentChoices | null,
 ): boolean {
   if (a === null || b === null) return a === b;
-  // Absent (never asked) and `false` differ: saving `false` over a legacy
-  // cookie records the answer.
   return (
     a.marketing === b.marketing &&
     a.usageAnalytics === b.usageAnalytics &&
@@ -179,12 +123,6 @@ export function sameConsentChoices(
   );
 }
 
-/**
- * Application-owned cookies that may be cleared under `preferences`.
- *
- * Cleanup only. The producer of each cookie must be stopped by its own
- * enforcement adapter; see {@link ConsentIntegration}.
- */
 export function deniedIntegrationCookies(
   preferences: CookiePreferences | null,
 ): readonly ConsentOwnedCookie[] {

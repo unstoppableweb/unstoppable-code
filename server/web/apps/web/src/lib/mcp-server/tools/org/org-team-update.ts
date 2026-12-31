@@ -44,7 +44,6 @@ async function prepareUpdate(
   };
 }
 
-/** Renames an existing team without exposing other organization fields. */
 export const orgTeamUpdate = defineTool({
   name: 'org_team_update',
   server: 'account',

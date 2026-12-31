@@ -15,12 +15,10 @@ export type DirectSessionOpenResult =
   | { readonly ok: true; readonly session: HostedToolSession }
   | { readonly ok: false; readonly error: ToolError };
 
-/** The session one tool call uses, opened on first use. */
 export interface DirectCallSession {
   open(): Promise<DirectSessionOpenResult>;
 }
 
-/** A call session its owner releases when the tool call ends. */
 export interface DirectCallSessionHandle extends DirectCallSession {
   release(): void;
 }
@@ -35,10 +33,6 @@ const DEFAULT_DEPS: DirectCallSessionDeps = {
   pool: () => getHostedRemoteRuntime().pool,
 };
 
-/**
- * Typed tool errors for a refused checkout. Messages name what the person can
- * do; internal codes appear only as a bounded `reason` detail.
- */
 export function hostedRefusalError(
   code: HostedPoolRefusalCode,
   origin: string,
@@ -81,11 +75,6 @@ export function hostedRefusalError(
   }
 }
 
-/**
- * A computer that is not connected for agents; hosted MCP reaches computers
- * directly only (CAN-5986). The link is a top-level field, never a detail, so `details` stays the
- * bounded reason alone.
- */
 export function hostedPairingRequiredError(origin: string): ToolError {
   const connectUrl = externalAgentsUrl(origin);
   return {
@@ -98,10 +87,6 @@ export function hostedPairingRequiredError(origin: string): ToolError {
   };
 }
 
-/**
- * A tool path with no direct implementation yet. Never served through Portal
- * instead: the computer is paired for agents, so Portal is not its route.
- */
 export function directUnsupportedError(action: string): ToolError {
   return toolError(
     'capability_missing',
@@ -113,10 +98,6 @@ export function hostedOfflineError(): ToolError {
   return toolError('host_offline', 'This computer is offline.');
 }
 
-/**
- * A session that could not open. Never a reason to try Portal: the computer
- * refused, or the delegated handshake failed.
- */
 function connectError(error: unknown): ToolError {
   if (error instanceof HostUnsupportedError) {
     return toolError(
@@ -130,18 +111,11 @@ function connectError(error: unknown): ToolError {
   );
 }
 
-/**
- * The direct session of one tool call. The first `open` checks out a pooled
- * session, which rechecks admission and pairing; later opens share it. Every
- * checkout is released exactly once, by `release`, even when the call opened
- * it after the call ended.
- */
 export function createDirectCallSession(
   input: {
     readonly userId: number;
     readonly relayDeviceId: string;
     readonly online: boolean;
-    /** The deployment origin, for the pairing link in a refusal. */
     readonly origin: string;
   },
   deps: DirectCallSessionDeps = DEFAULT_DEPS,

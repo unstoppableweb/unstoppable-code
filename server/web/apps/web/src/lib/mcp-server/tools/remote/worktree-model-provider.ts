@@ -9,7 +9,6 @@ import {
 } from './chat-settings';
 import { runConnectedHostModelList } from './remote-model-list';
 
-/** Assert a provider hint before a model-owned worktree setting is applied. */
 export async function connectedWorktreeModelProviderRefusal(
   settings: ChatSettings | undefined,
   input: { host: string; projectId: string },
@@ -17,10 +16,7 @@ export async function connectedWorktreeModelProviderRefusal(
   remote: ResolvedRemote,
 ): Promise<ToolError | null> {
   if (settings?.providerType === undefined) return null;
-  // Reuse model_list's session-catalog preference and project-scoped fallback
-  // agreement rules. This is a cached read, never a host command or refresh.
   const catalog = await runConnectedHostModelList(input, context, remote);
-  // An unread catalog proves no mismatch; report why it could not be read.
   if (!catalog.ok) return catalog.error;
   const matches = catalog.output.items.filter(
     (model) => model.modelId === settings.model,

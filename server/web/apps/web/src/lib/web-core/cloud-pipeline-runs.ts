@@ -1,25 +1,3 @@
-// ---------------------------------------------------------------------------
-// Web core cloud pipeline runs (CAN-6085, plan CP-22): the gate every cloud
-// run operation is served behind. Clients offer "Run on: Cloud" only while
-// the manifest reports `CORE_PIPELINE_CLOUD_RUN_OPERATIONS` available, so
-// they gate on operation availability, never on runtime kind.
-//
-// The start (CAN-6187, plan CP-37) is the first run operation; CP-21
-// (CAN-6214) serves a cloud run's reads, live events and cancel
-// (`cloud-run-reads.ts`) and its recovery controls (`cloud-run-controls.ts`).
-// A run operation registers here, keyed by its name
-// in that list: the map's type makes it serve every name in the list and
-// nothing else, and `gated` puts each one behind the `canopy-cloud-pipelines`
-// rollout flag before its own predicate.
-//
-// The run location travels as `scope.targetId` (decision P6). The web core
-// refuses every execution target it doesn't serve (`unservedScope`); the
-// start serves exactly one, its cloud target. Beside it, `scope.workspaceId`
-// names the cloud project whose folder the run executes in, and
-// `scope.worktreeId` one of its worktrees (CAN-6672); nothing else in the
-// scope is served.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   CLOUD_PIPELINE_RUN_TARGET_ID,
@@ -52,12 +30,6 @@ type StartParams = CloudPipelineRunStartParams & {
   readonly _meta: { readonly idempotencyKey: string };
 };
 
-/**
- * The `core.pipeline.execution.start` handler's body. `trusted` is context
- * no wire caller can supply: a cloud chat's agent actions start a run as its
- * agent chat (CAN-6339), after `servedWebCoreOperation` passed the
- * dispatcher's gates for the chat owner's session.
- */
 export async function startWebCoreCloudRun(
   session: WebCoreSession,
   params: StartParams,
@@ -87,8 +59,6 @@ export async function startWebCoreCloudRun(
       'This core runs workflows only in the cloud.',
       { code: 'core.pipeline.targetUnavailable' },
     );
-  // A wire caller's chat is its own host's (CAN-6391); naming one of this
-  // core's projects would make it read as that cloud chat's run.
   if (
     params.chat !== undefined &&
     (await isCloudProject(params.chat.projectId))
@@ -97,7 +67,6 @@ export async function startWebCoreCloudRun(
       'invalid_argument',
       "The start's chat names a cloud project. A cloud chat's runs record their chat themselves.",
     );
-  // Loaded lazily: the run service reads this module's flag gate.
   const { webCoreCloudRunService } =
     await import('@/lib/web-core/cloud-run-service');
   return webCoreCloudRunService.start(session, {
@@ -115,8 +84,6 @@ export async function startWebCoreCloudRun(
     ...(params.chat === undefined || trusted.agent !== undefined
       ? {}
       : { callerChat: params.chat }),
-    // A pushed branch (CAN-6869) resolves in the run service, after the
-    // key's receipt is read.
     ...(params.checkout === undefined ? {} : { checkout: params.checkout }),
     ...(workspaceId === undefined
       ? {}
@@ -130,7 +97,6 @@ export async function startWebCoreCloudRun(
   });
 }
 
-/** Whether `projectId` is a cloud project's id, of any account. */
 async function isCloudProject(projectId: string): Promise<boolean> {
   if (!isUuid(projectId)) return false;
   const project = await prisma.cloudWorkspace.findFirst({
@@ -144,7 +110,6 @@ type CloudPipelineRunOperations = Readonly<
   Record<CorePipelineCloudRunOperation, WebCoreDomainOperation>
 >;
 
-/** Each operation behind the flag first, then its own predicate, if any. */
 function gated(
   operations: CloudPipelineRunOperations,
 ): Readonly<Record<string, WebCoreDomainOperation>> {
@@ -183,7 +148,6 @@ export const WEB_CORE_CLOUD_PIPELINE_RUN_OPERATIONS: Readonly<
       };
     },
   ),
-  // Loaded lazily: the reads load this module's flag gate.
   ...cloudRunReadOperations(async () =>
     (await import('@/lib/web-core/cloud-run-reads')).webCoreCloudRunReads(),
   ),

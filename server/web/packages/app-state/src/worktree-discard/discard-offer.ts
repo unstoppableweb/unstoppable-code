@@ -7,45 +7,26 @@ import type { RemoteControlWorktreeArchivePayload } from '@canopy/protocol/remot
 import { create } from 'zustand';
 import type { WorktreeDiscardDescription } from '@canopy/protocol/remote-control/shell/worktree-discard';
 
-/**
- * CAN-5336: a worktree removal the host refused, offered to the mounted
- * discard host. The host describes it when no description came with the
- * refusal, and shows `message` instead when nothing can be discarded.
- */
 export interface WorktreeDiscardOffer {
   readonly workspaceId: string;
   readonly worktreeId: string;
-  /** The row's name, for the dialog title. */
   readonly worktreeName: string;
-  /** The refusal's own message; shown when the worktree isn't discardable. */
   readonly message: string;
-  /** Present when a typed refusal carried it. */
   readonly description?: WorktreeDiscardDescription;
   readonly recovery?: WorktreeRecoveryDescription;
-  /** Safety choices from the original confirmation, not a component callback. */
   readonly removal?: Pick<
     RemoteControlWorktreeArchivePayload,
     'deleteBranch' | 'expectedBranchName' | 'deleteWithoutRetentionIfMissing'
   >;
-  /**
-   * CAN-5338: a retained archive's permanent deletion failed; describe it
-   * with `retainedArchives`.
-   */
   readonly retainedArchives?: boolean;
-  /** Legacy ordinary removal only; recovery actions never call it. */
   readonly retry?: () => void;
 }
 
-/**
- * One request slot per page, as for the journal review: a surface may hold a
- * narrower client than the host that answers.
- */
 const worktreeDiscardOffers = create<{
   readonly token: number;
   readonly offer: WorktreeDiscardOffer | null;
 }>()(() => ({ token: 0, offer: null }));
 
-/** The latest offer and its token; a host answers each token once. */
 export function useWorktreeDiscardOffer(): {
   readonly token: number;
   readonly offer: WorktreeDiscardOffer | null;
@@ -66,10 +47,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * Supported recovery wins; unreadable evidence retains its journal review.
- * Without settled-action support, use the legacy discardable/fail routes.
- */
 export function archiveRefusalOutcome(
   result: unknown,
   recoverySupported = true,

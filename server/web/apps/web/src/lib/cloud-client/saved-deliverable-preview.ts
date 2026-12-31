@@ -8,7 +8,6 @@ import {
 } from './cloud-deliverables';
 import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
 
-/** Resolve the immutable saved identity only after validating the selected scope. */
 export async function resolveSavedDeliverableMetadata(
   client: CanopyClient,
   request: RemoteControlFileReadPayload,

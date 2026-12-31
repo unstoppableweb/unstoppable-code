@@ -19,14 +19,10 @@ export const CORE_WORKTREE_ACTIVITY_FILE_DIFF_IMAGE_URL_MAX_CHARS =
   6 * 1024 * 1024;
 export const CORE_WORKTREE_ACTIVITY_WORKFLOW_PHASES_MAX = 200;
 export const CORE_WORKTREE_ACTIVITY_WORKFLOW_AGENTS_MAX = 500;
-/** The newest lines a workflow agent transcript read returns (CAN-9912). */
 export const CORE_WORKTREE_ACTIVITY_WORKFLOW_TRANSCRIPT_LINES_MAX = 20_000;
-/** The tail of a workflow agent transcript a read takes, in bytes. */
 export const CORE_WORKTREE_ACTIVITY_WORKFLOW_TRANSCRIPT_BYTES_MAX =
   4 * 1024 * 1024;
-/** The newest lines a background output tail read returns (CAN-8398). */
 export const CORE_WORKTREE_ACTIVITY_FULL_OUTPUT_LINES_MAX = 5000;
-/** The tail of a background output file a read takes, in bytes. */
 export const CORE_WORKTREE_ACTIVITY_FULL_OUTPUT_BYTES_MAX = 1024 * 1024;
 
 export const CoreWorktreeActivityFileDiffSourceSchema = z.enum([
@@ -177,11 +173,6 @@ export type CoreWorktreeActivityWorkflowAgentTranscriptReadParams = z.output<
   typeof CoreWorktreeActivityWorkflowAgentTranscriptReadParamsSchema
 >;
 
-/**
- * The newest lines of one workflow agent's transcript (CAN-9912), as
- * `activity:read-workflow-agent-transcript` answers it. `truncated` when
- * earlier lines were left out; `initialPrompt` is the first user message.
- */
 export const CoreWorktreeActivityWorkflowAgentTranscriptReadResultSchema =
   z.strictObject({
     lines: z
@@ -196,11 +187,6 @@ export type CoreWorktreeActivityWorkflowAgentTranscriptReadResult = z.output<
   typeof CoreWorktreeActivityWorkflowAgentTranscriptReadResultSchema
 >;
 
-/**
- * A background task's output file, by the path its provider wrote
- * (`activity:read-full-output`, CAN-8398). The daemon reads it only under
- * its own temp folders; the path carries no other authority.
- */
 export const CoreWorktreeActivityFullOutputReadParamsSchema = z.strictObject({
   outputFile: z.string().min(1).max(4096),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
@@ -209,7 +195,6 @@ export type CoreWorktreeActivityFullOutputReadParams = z.output<
   typeof CoreWorktreeActivityFullOutputReadParamsSchema
 >;
 
-/** The newest lines of the file; `truncated` when earlier ones were left out. */
 export const CoreWorktreeActivityFullOutputReadResultSchema = z.strictObject({
   lines: z
     .array(z.string().max(CORE_WORKTREE_ACTIVITY_FULL_OUTPUT_BYTES_MAX))
@@ -247,10 +232,6 @@ export type CoreWorktreeActivityEntity = z.output<
 export const CoreWorktreeActivityEntitiesListParamsSchema = z.strictObject({
   workspaceId: id,
   worktreeId: id,
-  /**
-   * Optional host hint indicating whether Electron main currently has an
-   * in-flight summary regeneration for this worktree; defaults to false.
-   */
   summaryGenerating: z.boolean().optional(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
@@ -267,11 +248,6 @@ export type CoreWorktreeActivityEntitiesListResult = z.output<
   typeof CoreWorktreeActivityEntitiesListResultSchema
 >;
 
-/**
- * Daemon-served worktree activity entities query (CAN-9912). Kept in its own
- * registry so only the daemon composes its handler; desktop and web core
- * dispatchers keep their existing query maps unchanged.
- */
 export const CORE_WORKTREE_ACTIVITY_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('core', {
     'core.worktree.activityEntities.list': defineCanopyQuery({

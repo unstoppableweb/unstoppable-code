@@ -1,13 +1,3 @@
-// ---------------------------------------------------------------------------
-// Activating a pending account from Admin (CAN-8123).
-//
-// Under closed sign-up (`CANOPY_SIGN_UP=closed`) an account stays PENDING
-// until `redeemInvite` accepts its invite. This is the deployment admin's other
-// way in: one account, by `externalId`, PENDING to ACTIVE, audited. Status
-// only: the role, email verification, organization membership and any invite
-// are left as they are. The routes serve it only under closed sign-up.
-// ---------------------------------------------------------------------------
-
 import { z } from 'zod';
 import { Prisma, type UserRole } from '../../../generated/client';
 import { prisma } from '@/lib/prisma';
@@ -17,10 +7,8 @@ import {
 } from '@/lib/prisma-serializable';
 import type { AdminPrincipal } from './require-admin';
 
-/** `AdminAuditEvent.action` of an activation. */
 export const USER_ACTIVATE_AUDIT_ACTION = 'users.activate';
 
-/** The audit reason stored when the admin gives none. */
 export const DEFAULT_ACTIVATION_REASON = 'Activated from Admin';
 
 const MAX_REASON_LENGTH = 500;
@@ -38,11 +26,9 @@ export type ActivatePendingAccountOutcome =
 
 export interface ActivatePendingAccountResult {
   outcome: ActivatePendingAccountOutcome;
-  /** Present unless `not_found`. */
   externalId?: string;
 }
 
-/** The request body of `POST /api/admin/users/activate`. */
 export const activatePendingAccountSchema = z.strictObject({
   externalId: z.uuid(),
   reason: z
@@ -57,10 +43,6 @@ export type ActivatePendingAccountInput = z.infer<
   typeof activatePendingAccountSchema
 >;
 
-/**
- * The audit payload of an activation. Its own shape: the abuse audit schema
- * is strict and allows abuse outcomes only. Holds no email address.
- */
 export interface UserActivationAuditPayload {
   version: 1;
   actor: {
@@ -87,11 +69,6 @@ function outcomeForStatus(
   return status === 'ACTIVE' ? 'already_active' : 'not_pending';
 }
 
-/**
- * Moves one PENDING account to ACTIVE and writes its audit row in the same
- * transaction: both or neither. A repeat answers `already_active` with no
- * write and no audit row, so a double click is harmless.
- */
 export async function activatePendingAccount(
   input: ActivatePendingAccountInput,
   actor: AdminPrincipal,
@@ -115,8 +92,6 @@ export async function activatePendingAccount(
         data: { status: 'ACTIVE' },
       });
       if (updated.count !== 1) {
-        // Not expected under the row lock; answer from the current status and
-        // never audit a no-op.
         const current = await tx.user.findUnique({
           where: { id: user.id },
           select: { status: true },
@@ -156,7 +131,6 @@ export interface PendingAccount {
   email: string;
   name: string;
   emailVerified: boolean;
-  /** Activation leaves the role alone, so an admin sees it before acting. */
   role: UserRole;
   createdAt: string;
 }
@@ -175,10 +149,6 @@ export class PendingAccountsQueryError extends Error {
 
 const CURSOR_PREFIX = 'pa1.';
 
-/**
- * The cursor is opaque: a versioned, encoded position no other API accepts
- * as a user id.
- */
 function encodeCursor(id: number): string {
   return Buffer.from(`${CURSOR_PREFIX}${id}`, 'utf8').toString('base64url');
 }
@@ -199,10 +169,6 @@ export interface PendingAccountsQuery {
   limit: number;
 }
 
-/**
- * Reads `cursor` and `limit` from a query string. A malformed cursor or a
- * limit outside 1 to 200 throws `PendingAccountsQueryError`.
- */
 export function parsePendingAccountsQuery(
   params: URLSearchParams,
 ): PendingAccountsQuery {
@@ -222,10 +188,6 @@ export function parsePendingAccountsQuery(
   };
 }
 
-/**
- * PENDING accounts that a person could use, newest first, keyset paged. No
- * age window: an account pending for months still shows.
- */
 export async function listPendingAccounts(
   query: PendingAccountsQuery,
 ): Promise<PendingAccountsPage> {

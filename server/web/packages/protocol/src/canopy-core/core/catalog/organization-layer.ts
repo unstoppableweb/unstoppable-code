@@ -12,8 +12,6 @@ import { CATALOG_GRANTS } from './operations';
 import { InvocableInventorySelectionsSchema } from './invocable-inventory';
 import { CANOPY_JSON_ID_PATTERN } from '../../../canopy-json';
 
-// The daemon grants this marker only to the launching desktop peer. Both
-// the manifest and handler must deny ordinary same-user connections.
 export const ORGANIZATION_LAYER_PEER_GRANT =
   'core.catalog.recommendedConnectors.peer' as const;
 
@@ -41,7 +39,6 @@ const InstalledItemSchema = z.union([
         createdByOrganization: z.boolean(),
       })
       .optional(),
-    // Added in phase 10b.
     pipelineRef: z.strictObject({ remoteId: z.string().max(4096) }).optional(),
     contentHash: z.string().optional(),
   }),
@@ -78,16 +75,11 @@ export const OrganizationReceiptsSchema = z.strictObject({
         defaultsRevision: z.number().int(),
         fetchedAt: z.number(),
         items: z.array(InstalledItemSchema).max(4096),
-        // Added in phase 10b; written only when the project switched one off.
         switchedOffPipelines: z.array(z.string().min(1)).max(16384).optional(),
-        // Added with shared connections (CAN-6246); written only when the
-        // project has some, so a file without them still reads in an older app.
         connections: z.array(SharedConnectionSchema).max(4096).optional(),
       }),
     )
     .max(16384),
-  // Added in phase 10a; written only while a removal is due, so a file
-  // without one still reads in an older app.
   pendingAgentRemovals: z.array(z.string().min(1)).max(16384).optional(),
 });
 

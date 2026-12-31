@@ -28,7 +28,6 @@ const log = loggerFor('cloud-trash-purge');
 export interface CloudTrashExpiryCursor {
   readonly chats?: { readonly expiresAt: Date; readonly id: number };
   readonly workspaces?: { readonly expiresAt: Date; readonly id: number };
-  /** REG-3022 C4: repository worktrees whose own retention expired. */
   readonly worktrees?: { readonly expiresAt: Date; readonly id: number };
 }
 function boundedLimit(limit: number | undefined): number {
@@ -39,16 +38,13 @@ function boundedLimit(limit: number | undefined): number {
 }
 type ExpiryKey = { readonly expiresAt: Date; readonly id: number };
 
-/** One kind's share of an expiry batch. */
 interface ExpiryPass {
   readonly purged: number;
   readonly hasMore: boolean;
-  /** Rows taken from the budget. */
   readonly selected: number;
   readonly cursor: ExpiryKey | undefined;
 }
 
-/** The keyset condition shared by every kind (they all key on these). */
 interface DueAfter {
   OR?: [
     { expiresAt: { gt: Date; lte: Date } },
@@ -56,7 +52,6 @@ interface DueAfter {
   ];
 }
 
-/** Rows due after the keyset position `after`, up to `now`. */
 function dueAfter(after: ExpiryKey | undefined, now: Date): DueAfter {
   return after
     ? {
@@ -68,7 +63,6 @@ function dueAfter(after: ExpiryKey | undefined, now: Date): DueAfter {
     : {};
 }
 
-/** Runs each selected row's guarded tombstone; a failure is logged and skipped. */
 async function expireSelected<
   T extends { readonly id: number; readonly expiresAt: Date | null },
 >(
@@ -149,14 +143,6 @@ async function expireDueChats(
   );
 }
 
-/**
- * The keyset pass over repository worktrees whose own retention expired
- * (REG-3022 C4). The selection is unlocked; each tombstone is the guarded
- * `expireCloudWorktree` (C1), which re-checks under the project and worktree
- * locks that the row is still retained, due and at the lifecycle revision
- * selected here before it sets `purgedAt`, so a restore committed since
- * wins. It never takes a job lease (a retained row has none to give).
- */
 async function expireDueWorktrees(
   now: Date,
   budget: number,
@@ -232,11 +218,6 @@ async function expireDueWorkspaces(
   );
 }
 
-/**
- * One expiry batch: chats, then repository worktrees, then projects, each
- * from its own keyset cursor; each kind gets its share of what the kinds
- * before it left unused.
- */
 export async function purgeExpiredCloudItems(
   input: { now?: Date; limit?: number; cursor?: CloudTrashExpiryCursor } = {},
 ): Promise<{
@@ -281,7 +262,6 @@ interface PurgeScope {
   readonly userId?: number;
   readonly targetExternalId?: string;
 }
-/** SQL fragments contain only fixed identifiers; all scope values stay parameters. */
 function claimQuery(
   kind: ResourceKind,
   now: Date,
@@ -300,8 +280,6 @@ function claimQuery(
       workspace: 'cloud_workspaces',
     }[kind],
   );
-  // A chat's or history row's worktree (if any) joins so a worktree-target
-  // purge also finds its chats and their history (REG-3022 C4).
   const joins = {
     workspace: Prisma.sql`JOIN cloud_accounts a ON a.id = r.account_id`,
     chat: Prisma.sql`JOIN cloud_workspaces w ON w.id = r.workspace_id JOIN cloud_accounts a ON a.id = w.account_id LEFT JOIN cloud_worktrees wt ON wt.id = r.cloud_worktree_id`,
@@ -320,8 +298,6 @@ function claimQuery(
         : kind === 'worktree'
           ? Prisma.sql`AND (${target} = ${scope.targetExternalId} OR w.external_id::text = ${scope.targetExternalId})`
           : Prisma.sql`AND (${target} = ${scope.targetExternalId} OR w.external_id::text = ${scope.targetExternalId} OR wt.external_id::text = ${scope.targetExternalId})`;
-  // A worktree stays due after its Core purge while a checkpoint ref still
-  // has a scheduled cleanup (D8): its next attempt is kept for that.
   const open =
     kind === 'worktree'
       ? Prisma.sql`(r.core_purged_at IS NULL OR r.core_purge_next_attempt_at IS NOT NULL
@@ -345,14 +321,11 @@ function claimQuery(
         workspace: 'core_sandbox_id',
         chat: 'core_agent_session_id',
         history: 'core_agent_session_id',
-        // A tombstoned worktree keeps its lifecycle revision: the claim's
-        // identity fence (C4), checked again by every acknowledgement.
         worktree: 'lifecycle_revision::text',
       }[kind],
     ),
   };
 }
-/** Leases are committed before any external I/O and fence every acknowledgement. */
 export async function claimCloudTrashResources(
   kind: ResourceKind,
   now: Date,
@@ -414,16 +387,6 @@ async function acknowledge(
           });
   return updated.count === 1;
 }
-/**
- * The provisioning claims of a chat's project that hold its purge. A Cowork
- * chat waits on every claim of its project, exactly as before. A worktree
- * chat (REG-3022 C4, R72) waits only on the session claims that name it:
- * another chat's unsent start in the same repository project is that chat's
- * own barrier, and must not hold this chat, its worktree's sandboxes or their
- * refs. A claim that names no chat (an unreadable or project-level token)
- * holds a worktree chat only until the quiet window after the chat's
- * tombstone has passed.
- */
 function claimsHoldingChat(
   chat: {
     readonly id: number;
@@ -443,14 +406,6 @@ function claimsHoldingChat(
     return parsed?.kind === 'session' ? parsed.chatId === chat.id : !quiet;
   });
 }
-/**
- * A worktree chat's own session starts that Core answered with a typed
- * not-found in this pass settle as absent once the quiet window after the
- * chat's tombstone has passed (REG-3022 R77; decided again under the lock).
- * A purged chat gets no new start, and one sent before lands within the
- * window, so its own unsent start can no longer hold the chat, its worktree's
- * sandboxes or their refs forever. A Cowork chat keeps every barrier.
- */
 async function settleAbsentWorktreeChatStarts(
   chat: {
     readonly id: number;
@@ -534,8 +489,6 @@ async function deleteClaimedSession(
         chat.externalId,
         { signal },
       );
-      // This row has no recorded identity, so its billing proof cannot cover
-      // the tombstone. Keep it pending instead of adopting an unreadable session.
       if (recovered.deleted)
         throw new Error(
           'Deleted provisioning session lacks billing settlement',
@@ -552,9 +505,6 @@ async function deleteClaimedSession(
         },
       });
     } catch (error) {
-      // A new row whose every mint was durably fenced, with no outstanding
-      // attempts, cannot acquire an identity after purge. Legacy/crashed rows
-      // keep their uncertainty; only the typed lookup absence closes this case.
       if (
         error instanceof CoreApiError &&
         error.status === 404 &&
@@ -587,13 +537,11 @@ async function deleteClaimedSession(
   if (row.usageSettledAt === null) {
     if (row.coreDeleteRequestedAt !== null)
       throw new Error('Core deletion lacks persisted billing settlement');
-    // Cancellation remains readable; only the terminal-tail proof may retire billing.
     try {
       await facade.cancelAgentSession(accountId, row.coreAgentSessionId, {
         signal,
       });
     } catch (error) {
-      // Completed and superseded sessions still need their final usage settled.
       if (
         !(error instanceof CoreApiError) ||
         error.status !== 409 ||
@@ -662,11 +610,6 @@ async function deleteClaimedWorkspace(
     });
     return { complete: false, accepted: false };
   }
-  // A crashed finalizer may leave PENDING after recording and releasing its
-  // mint claim. Confirmed Core cleanup and the durable claim barrier above
-  // already prove there is no session left for that finalizer to create.
-  // A repository project completes only after every worktree's Core purge
-  // (REG-3022 C4); a worktree's ref cleanup never holds it open.
   if (
     workspace.installedFromTemplateClaimToken !== null ||
     workspace.worktrees.some((worktree) => worktree.corePurgedAt === null) ||
@@ -680,7 +623,6 @@ async function deleteClaimedWorkspace(
   )
     return { complete: false, accepted: false };
   if (workspace.coreSandboxId === null) {
-    // An unresolved mint is ambiguous, even after its timeout: never invent absence.
     return { complete: workspace.sandboxMintedAt === null, accepted: false };
   }
   const result = await getCoreFacade().deleteSandbox(
@@ -690,19 +632,16 @@ async function deleteClaimedWorkspace(
   );
   return { complete: result.complete, accepted: true };
 }
-/** A claimed worktree, with the lifecycle revision its claim read. */
 function worktreeClaimOf(claim: PurgeClaim): WorktreePurgeClaim {
   const revision = Number(claim.coreIdentity);
   return {
     id: claim.id,
     lease: claim.lease,
-    // An unreadable identity fences every acknowledgement out.
     lifecycleRevision: Number.isSafeInteger(revision) ? revision : -1,
     deleteRequestedAt: claim.deleteRequestedAt,
   };
 }
 
-/** What one claimed resource's pass did. */
 type ClaimOutcome = 'session' | 'sandbox' | 'worktree' | 'settled' | 'deferred';
 
 interface Sweep {
@@ -711,7 +650,6 @@ interface Sweep {
   worktreeDependencies: CloudWorktreePurgeDependencies | undefined;
 }
 
-/** A chat or history session, or a project's sandbox. */
 async function purgeClaimedResource(
   kind: Exclude<ResourceKind, 'worktree'>,
   claim: PurgeClaim,
@@ -735,11 +673,6 @@ async function purgeClaimedResource(
   return kind === 'workspace' ? 'sandbox' : 'session';
 }
 
-/**
- * A repository worktree (REG-3022 C4): its own module advances it and
- * acknowledges under its own guards (lease, lifecycle revision, tombstone,
- * and a completion decided again under the worktree lock).
- */
 async function purgeClaimedWorktree(
   claim: PurgeClaim,
   sweep: Sweep,
@@ -758,7 +691,6 @@ async function purgeClaimedWorktree(
   return advanced === 'settled' ? 'settled' : 'deferred';
 }
 
-/** One claimed resource's pass; any failure defers it on its backoff. */
 async function purgeClaim(
   kind: ResourceKind,
   claim: PurgeClaim,
@@ -803,13 +735,11 @@ export async function purgeCorePendingItems(
     deadlineMs?: number;
     userId?: number;
     targetExternalId?: string;
-    /** REG-3022 C4: Core and GitHub calls of a worktree purge (tests). */
     worktreeDependencies?: CloudWorktreePurgeDependencies;
   } = {},
 ): Promise<{
   sessionsDeleted: number;
   sandboxesDeleted: number;
-  /** Worktrees whose Core resources this sweep confirmed deleted. */
   worktreesDeleted: number;
   deferred: number;
   hasMore: boolean;
@@ -827,8 +757,6 @@ export async function purgeCorePendingItems(
     deadline: input.deadlineMs ?? Date.now() + 45_000,
     worktreeDependencies: input.worktreeDependencies,
   };
-  // Chats and their history before the worktrees that wait for them, and
-  // worktrees before the projects that wait for them.
   const kinds: readonly ResourceKind[] = [
     'chat',
     'history',

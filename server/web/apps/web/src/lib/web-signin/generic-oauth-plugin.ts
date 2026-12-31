@@ -8,20 +8,10 @@ type GenericOAuthInit = Awaited<ReturnType<GenericOAuthPlugin['init']>>;
 export type WebOAuthProvider =
   GenericOAuthInit['context']['socialProviders'][number];
 
-/**
- * Redirect URI registered with every generic-OAuth client before Better Auth
- * 1.7 moved provider callbacks to `/callback/:id`. Keeping it means no IdP
- * client registration changes during the upgrade.
- */
 export function legacyGenericOAuthCallbackPath(providerId: string): string {
   return `/oauth2/callback/${providerId}`;
 }
 
-/**
- * Register generic OAuth providers as Better Auth 1.7 social providers while
- * preserving the pre-1.7 redirect URI. The legacy path forwards same-origin to
- * the core callback, which owns state, PKCE, nonce and account linking.
- */
 export function createGenericOAuthPlugin(
   configs: GenericOAuthConfig[],
   customize: (provider: WebOAuthProvider) => WebOAuthProvider = (p) => p,

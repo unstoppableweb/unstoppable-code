@@ -1,10 +1,3 @@
-/**
- * One in-memory store of the cloud Subagents reads (CAN-5206), shared by the
- * Subagents panel and the subagent chat panels of a worktree: roots per
- * sidebar row, task rows per root chat, transcript pages per task. Reads are
- * deduplicated per key; entries are immutable, so React reads them through
- * `useSyncExternalStore`.
- */
 import { isAgentTaskTerminalStatus } from '@canopy/protocol/cloud-session';
 import type { RemoteControlChatPart } from '@canopy/protocol/remote-control/shell';
 import {
@@ -39,36 +32,25 @@ export interface CloudSubagentRootsEntry {
 export interface CloudChatTaskRowsEntry {
   readonly status: CloudReadStatus;
   readonly tasks: readonly CloudAgentTask[];
-  /** Cards from the rows, for the tree; undefined until rows are read. */
   readonly taskRows?: RemoteControlSubagentTaskRows;
 }
 
 interface TaskPages {
   readonly messages: ReadonlyMap<string, CloudCoreMessage>;
   readonly toolActivity: ReadonlyMap<string, CloudCoreToolActivity>;
-  /** Task errors by event seq. */
   readonly taskErrors: ReadonlyMap<string, CloudAgentTaskError>;
-  /** Identities of every message row and event read, per stream. */
   readonly messageRowIds: ReadonlySet<string>;
   readonly eventSeqs: ReadonlySet<string>;
-  /** Next older page, or null at the task's start. */
   readonly before: string | null;
-  /**
-   * Bumped when a newest page that leaves a gap replaces the cache; an older
-   * page read against an earlier generation is dropped when it lands.
-   */
   readonly generation: number;
 }
 
 export interface CloudTaskTranscriptEntry {
   readonly status: CloudReadStatus;
   readonly loadingOlder: boolean;
-  /** Pages per task: the opened task and its nested subagents. */
   readonly pages: ReadonlyMap<string, TaskPages>;
-  /** The opened task's card, with every row read so far. */
   readonly part?: RemoteControlChatPart;
   readonly hasOlder: boolean;
-  /** The last newest-page read failed; the cached pages may be behind. */
   readonly refreshFailed?: true;
 }
 
@@ -77,22 +59,10 @@ const listeners = new Set<Listener>();
 const roots = new Map<string, CloudSubagentRootsEntry>();
 const taskRows = new Map<string, CloudChatTaskRowsEntry>();
 const transcripts = new Map<string, CloudTaskTranscriptEntry>();
-/**
- * The newest row seen for each task of a chat, by Core's per-task
- * stateVersion, from task-row reads and from every transcript read's caller.
- * Cards are always projected from these rows, never from the rows a read
- * started with, so a read that lands late cannot bring back an older state.
- */
 const latestRows = new Map<string, ReadonlyMap<string, CloudAgentTask>>();
 const inflight = new Map<string, Promise<void>>();
-/** One read queued behind an in-flight read of the same key. */
 const queued = new Map<string, Promise<void>>();
-/**
- * Bumped by a reset (an account or auth generation change); a read started
- * before it drops its result instead of writing into the new account's store.
- */
 let epoch = 0;
-/** Bounds the chats and tasks the store remembers. */
 const ENTRY_LIMIT = 64;
 
 function emit(): void {
@@ -119,7 +89,6 @@ function bounded<K, V>(map: Map<K, V>, key: K, value: V): void {
 function once(key: string, run: () => Promise<void>): Promise<void> {
   const pending = inflight.get(key);
   if (pending) return pending;
-  // A read from before a reset must not clear the key of a newer read.
   const started: Promise<void> = run().finally(() => {
     if (inflight.get(key) === started) inflight.delete(key);
   });
@@ -127,11 +96,6 @@ function once(key: string, run: () => Promise<void>): Promise<void> {
   return started;
 }
 
-/**
- * Like `once`, but a read already in flight may hold data from before the
- * caller's reason to read (a task that just settled), so one more read is
- * queued to start when it completes. Callers share the queued read.
- */
 function fresh(key: string, run: () => Promise<void>): Promise<void> {
   const pending = inflight.get(key);
   if (!pending) return once(key, run);
@@ -156,7 +120,6 @@ function newerVersion(left: string, right: string): boolean {
   }
 }
 
-/** Remember rows newer than those seen; true when any task row changed. */
 function rememberRows(
   chatExternalId: string,
   tasks: readonly CloudAgentTask[],
@@ -184,7 +147,6 @@ function currentRows(chatExternalId: string): readonly CloudAgentTask[] {
   return [...(latestRows.get(chatExternalId)?.values() ?? [])];
 }
 
-/** Project every loaded transcript card of a chat again from current rows. */
 function reprojectChat(chatExternalId: string): void {
   const prefix = `${chatExternalId}\u0000`;
   const rows = currentRows(chatExternalId);
@@ -200,7 +162,6 @@ function reprojectChat(chatExternalId: string): void {
   if (touched) emit();
 }
 
-/** Changes on every reset, so hooks start their reads again. */
 export function cloudSubagentStoreEpoch(): number {
   return epoch;
 }
@@ -234,7 +195,6 @@ function failedStatus(error: unknown): CloudReadStatus | undefined {
   return 'error';
 }
 
-/** Read the row's roots again; an earlier answer stays shown meanwhile. */
 export function refreshCloudSubagentRoots(
   worktreeExternalId: string,
   webCore: WebCoreConnection | null = null,
@@ -291,8 +251,6 @@ export function refreshCloudChatTaskRows(
       if (epoch !== startedEpoch) return;
       const rowsChanged =
         read.kind === 'ok' && rememberRows(chatExternalId, read.value.tasks);
-      // Each row as the newest version seen, should a transcript caller have
-      // passed a newer one while this read was in flight.
       const newest = latestRows.get(chatExternalId);
       const rows =
         read.kind === 'ok'
@@ -327,7 +285,6 @@ export function refreshCloudChatTaskRows(
   });
 }
 
-/** Whether any of the tasks is still doing work. */
 export function hasLiveAgentTask(tasks: readonly CloudAgentTask[]): boolean {
   return tasks.some(
     (task) =>
@@ -335,13 +292,6 @@ export function hasLiveAgentTask(tasks: readonly CloudAgentTask[]): boolean {
   );
 }
 
-/**
- * Whether a newest page joins the cached pages: it reaches the task's start,
- * or each of its two Core streams (message rows, events) that has rows
- * shares one with the same stream of the cache. Core pages the streams with
- * one cursor pair, so a stream that does not join leaves a gap behind the
- * page even when the other one joins.
- */
 function overlaps(previous: TaskPages, page: CloudTaskTranscriptPage): boolean {
   if (page.before === null) return true;
   const joins = (ids: readonly string[], seen: ReadonlySet<string>) =>
@@ -357,8 +307,6 @@ function mergedPages(
   page: CloudTaskTranscriptPage,
   older: boolean,
 ): TaskPages {
-  // A newest page that does not join the cache leaves a gap between them;
-  // start again from that page so its cursor reaches the gap.
   if (!older && previous !== undefined && !overlaps(previous, page))
     return {
       ...mergedPages(undefined, page, false),
@@ -384,8 +332,6 @@ function mergedPages(
       ...page.messageRowIds,
     ]),
     eventSeqs: new Set([...(previous?.eventSeqs ?? []), ...page.eventSeqs]),
-    // A newest-page refresh that joins keeps the cursor of the oldest page
-    // already read, unless the refreshed page itself reaches the start.
     before:
       older || previous === undefined || page.before === null
         ? page.before
@@ -430,12 +376,6 @@ function projected(
   });
 }
 
-/**
- * Read a task's newest transcript page and the newest page of each nested
- * subagent; `older` reads the opened task's next older page instead. A
- * newest read and an older read of one task can overlap, so each merges its
- * pages into the entry current when it lands.
- */
 export function readCloudTaskTranscript(
   chatExternalId: string,
   taskId: string,
@@ -494,10 +434,6 @@ export function readCloudTaskTranscript(
       }
       const current = transcripts.get(key);
       const pages = new Map(current?.pages);
-      // An older page read before a gap reset belongs to the replaced cache:
-      // its rows and cursor would skip the gap, so it is dropped.
-      // So is one whose entry was dropped, reset or turned unavailable
-      // meanwhile: there is no cache left for it to extend.
       const opened = pages.get(taskId);
       const stale =
         older &&
@@ -542,11 +478,6 @@ export function readCloudTaskTranscript(
   });
 }
 
-/**
- * Forget every read; a read in flight drops its result. Runs when the cloud
- * workspaces owner changes account or auth generation, or unmounts
- * (`useCloudSubagentStoreAccountScope`).
- */
 export function resetCloudSubagentStore(): void {
   epoch += 1;
   roots.clear();

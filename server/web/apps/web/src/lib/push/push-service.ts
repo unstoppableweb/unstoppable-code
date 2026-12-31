@@ -8,14 +8,12 @@ const logger = loggerFor('push-service');
 
 export interface PushNotification {
   title: string;
-  /** iOS shows a separate subtitle line; Android prepends it to the body. */
   subtitle?: string;
   body: string;
   data?: Record<string, string>;
-  /** Groups related notifications into one iOS thread. */
   threadId?: string;
-  /** A newer push with the same key replaces the displayed one. */
   collapseKey?: string;
+  androidTag?: string;
 }
 
 function buildMulticastMessage(
@@ -23,11 +21,14 @@ function buildMulticastMessage(
   notification: PushNotification,
 ): MulticastMessage {
   const { title, subtitle, body, threadId, collapseKey } = notification;
+  const androidTag = notification.androidTag ?? collapseKey;
   return {
     tokens,
     notification: {
       title,
-      body: subtitle === undefined ? body : `${subtitle}\n${body}`,
+      ...(body === '' && subtitle === undefined
+        ? {}
+        : { body: subtitle === undefined ? body : `${subtitle}\n${body}` }),
     },
     data: notification.data,
     apns: {
@@ -46,10 +47,25 @@ function buildMulticastMessage(
     },
     android: {
       priority: 'high',
-      ...(collapseKey === undefined
+      ...(androidTag === undefined
         ? {}
-        : { notification: { tag: collapseKey } }),
+        : { notification: { tag: androidTag } }),
     },
+  };
+}
+
+function buildClearMessage(
+  tokens: string[],
+  data: Record<string, string>,
+): MulticastMessage {
+  return {
+    tokens,
+    data,
+    apns: {
+      headers: { 'apns-push-type': 'background', 'apns-priority': '5' },
+      payload: { aps: { contentAvailable: true } },
+    },
+    android: { priority: 'normal' },
   };
 }
 
@@ -57,7 +73,6 @@ export interface SendPushResult {
   sent: number;
   pruned: number;
   skipped: boolean;
-  /** Every attempted token failed with an error that may succeed on retry. */
   retryable?: true;
 }
 
@@ -65,9 +80,6 @@ interface FcmServiceAccount {
   projectId: string;
   clientEmail: string;
   privateKey: string;
-  /** Key fingerprint logged (never the key itself) so a mounted credential
-   * can be compared byte-for-byte against the Secret Manager version when
-   * diagnosing FCM auth failures. */
   privateKeyId: string | undefined;
 }
 
@@ -102,7 +114,6 @@ function pushErrorMeta(error: unknown): {
   };
 }
 
-// `undefined` = not yet resolved this module-load; `null` = unconfigured.
 let cachedApp: App | null | undefined;
 
 function readServiceAccount(): FcmServiceAccount | null {
@@ -115,7 +126,6 @@ function readServiceAccount(): FcmServiceAccount | null {
   try {
     parsed = JSON.parse(raw);
   } catch {
-    // Length (not content) distinguishes a truncated mount from bad JSON.
     logger.error('FCM disabled: FCM_SERVICE_ACCOUNT_JSON is not valid JSON', {
       rawLength: raw.length,
     });
@@ -186,9 +196,25 @@ export function isPushConfigured(): boolean {
   return resolveApp() !== null;
 }
 
-export async function sendPushToUser(
+export function sendPushToUser(
   userId: number,
   notification: PushNotification,
+): Promise<SendPushResult> {
+  return sendToUserDevices(userId, (tokens) =>
+    buildMulticastMessage(tokens, notification),
+  );
+}
+
+export function sendPushClearToUser(
+  userId: number,
+  data: Record<string, string>,
+): Promise<SendPushResult> {
+  return sendToUserDevices(userId, (tokens) => buildClearMessage(tokens, data));
+}
+
+async function sendToUserDevices(
+  userId: number,
+  buildMessage: (tokens: string[]) => MulticastMessage,
 ): Promise<SendPushResult> {
   const app = resolveApp();
   if (!app) {
@@ -232,7 +258,7 @@ export async function sendPushToUser(
     start += FCM_MULTICAST_TOKEN_LIMIT
   ) {
     const tokens = tokenList.slice(start, start + FCM_MULTICAST_TOKEN_LIMIT);
-    const message = buildMulticastMessage(tokens, notification);
+    const message = buildMessage(tokens);
 
     let response: Awaited<ReturnType<typeof messaging.sendEachForMulticast>>;
     try {
@@ -271,9 +297,6 @@ export async function sendPushToUser(
   }
 
   if (invalidTokens.length > 0) {
-    // Best effort: messages may already have been accepted, so a pruning
-    // failure must not read as a failed send (callers would retry and
-    // deliver twice). The next send prunes the same tokens again.
     try {
       await prisma.deviceToken.deleteMany({
         where: { token: { in: invalidTokens } },
@@ -301,12 +324,6 @@ export async function sendPushToUser(
     firstErrorMessage,
   };
   if (failureCount > 0) {
-    // Operational note: FCM reports an invalid/rejected APNs auth key as
-    // `messaging/third-party-auth-error` with a generic 401 "request is
-    // missing required authentication credential" message. That error is
-    // about FCM's credential for Apple (Firebase console → Apple app
-    // configuration), not this service's FCM credential — verified the hard
-    // way in the Aug 2026 push outage (see PRs #2218–#2270).
     logger.error('Push send had delivery failures', sendMeta);
   } else {
     logger.info('Push send succeeded', sendMeta);

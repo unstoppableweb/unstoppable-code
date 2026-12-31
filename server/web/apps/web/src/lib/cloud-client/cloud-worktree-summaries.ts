@@ -1,28 +1,4 @@
 import { worktreeSetupStatusSchema } from '@/lib/cloud/cloud-worktree-setup-status';
-// ---------------------------------------------------------------------------
-// Worktree summaries on the client (REG-3022). Browser-safe and pure.
-//
-// A repository project lists its worktrees as `CloudWorktreeSummaryDto` rows
-// and every chat summary names the worktree it runs in. Those rows reach the
-// shell by three routes, and each narrows them here before they are used:
-//
-// - a project answer (create), through `readWorkspaceSummary` in
-//   `use-cloud-workspaces.ts`, which refetches when a row was dropped;
-// - the workspace listing the chat hook fetches, and the one the sidebar
-//   polls on every other route, both through `withReadableWorktrees`, which
-//   never refetches: the listing is the refetch, and asking again for rows a
-//   server keeps sending unreadable would loop.
-//
-// The readers narrow the untyped answer onto the contracts without trusting it:
-//
-// - A row is read whole or not at all. Every field of the summary must be
-//   present in its exact form (a nullable field as `null`, never missing), so
-//   a row the client cannot fully understand never reaches the projection as
-//   a worktree with invented defaults.
-// - A row is rebuilt from the fields it is known by: additive fields from a
-//   newer server are not carried along, and neither is a full DTO's `chatIds`.
-// - Block details go through the same allowlist the server applies.
-// ---------------------------------------------------------------------------
 
 import {
   CLOUD_PULL_REQUEST_CHECK_STATUSES,
@@ -39,8 +15,6 @@ import {
   type CloudWorktreeSummaryDto,
 } from '@/lib/cloud/cloud-worktree-contracts';
 import { CLOUD_WORKTREE_COMBINE_STATUSES } from '@/lib/cloud/cloud-worktree-combine-contracts';
-// Type-only (erased at build): the service module is server-only and must
-// never enter the client bundle.
 import type {
   CloudChatSummary,
   CloudWorkspaceSummary,
@@ -105,7 +79,6 @@ function readOneOf<T extends string>(
   return options.find((option) => option === value);
 }
 
-/** `null` stays `null`; anything else must read, or the field is unreadable. */
 function readNullable<T>(
   value: unknown,
   read: FieldReader<T>,
@@ -113,7 +86,6 @@ function readNullable<T>(
   return value === null ? null : read(value);
 }
 
-/** Every entry must read: a list with one unreadable entry is unreadable. */
 function readEntries<T>(
   value: unknown,
   read: FieldReader<T>,
@@ -183,7 +155,6 @@ function readCheckpoint(
     : { outcome: 'CHECKPOINTED', checkpointSha, ref, recordedAtMs };
 }
 
-/** Optional fields may be absent (older records); present ones must read. */
 function readLastPullRequest(
   value: unknown,
 ): NonNullable<CloudWorktreeRepositoryDto['lastPullRequest']> | undefined {
@@ -240,7 +211,6 @@ function readWorktreeRepository(
   if (setup !== null && !setup.success) return undefined;
   const externalId = readText(value.externalId);
   const workspaceRepositoryId = readText(value.workspaceRepositoryId);
-  // The sandbox's own mount id: `null` while the sandbox is not known yet.
   const repoId = readNullable(value.repoId, readText);
   const fullName = readText(value.fullName);
   const branchName = readText(value.branchName);
@@ -343,7 +313,6 @@ function readWorktreeArchive(
     : { attempt, step, block };
 }
 
-/** New Task's first message as the server holds it (REG-3094). */
 function readWorktreeFirstMessage(
   value: unknown,
 ): CloudWorktreeFirstMessageDto | undefined {
@@ -408,11 +377,6 @@ function readWorktreeRecovery(
   };
 }
 
-/**
- * One worktree row of a project listing, or `null` when any field of it
- * cannot be read (the caller drops the row and refetches).
- */
-/** `undefined` is unreadable; an absent or null value reads as `null`. */
 function readActiveCombine(
   value: unknown,
 ): CloudWorktreeSummaryDto['activeCombine'] | undefined {
@@ -438,7 +402,6 @@ export function readWorktreeSummary(
       ? null
       : worktreeSetupStatusSchema.safeParse(value.setup);
   if (setup !== null && !setup.success) return null;
-  // Optional: a server older than REG-3094 does not send it.
   const firstMessage =
     value.firstMessage === undefined
       ? undefined
@@ -446,7 +409,6 @@ export function readWorktreeSummary(
   if (value.firstMessage !== undefined && firstMessage === undefined) {
     return null;
   }
-  // Optional: only a server with Add repository sends it.
   const activeCombine = readActiveCombine(value.activeCombine);
   if (activeCombine === undefined) return null;
   const lifecycle = readOneOf(WORKTREE_LIFECYCLES, value.lifecycle);
@@ -508,15 +470,8 @@ export function readWorktreeSummary(
   };
 }
 
-/**
- * What a project answer's `worktrees` key says. `undefined` rows is "not
- * loaded": the key is absent (create, replay and owned-project answers omit
- * it, as does Cowork), and a present key whose value is not a list. An empty
- * list is a loaded, empty project, and stays distinct from both.
- */
 interface WorktreeRowsRead {
   readonly rows: readonly CloudWorktreeSummaryDto[] | undefined;
-  /** A row, or the whole list, could not be read and was left out. */
   readonly unreadable: boolean;
 }
 
@@ -531,11 +486,6 @@ export function readWorktreeRows(value: unknown): WorktreeRowsRead {
   return { rows, unreadable: rows.length !== entries.length };
 }
 
-/**
- * A chat of a listing row, with a `worktreeId` that is not an id left out:
- * absent is how the server says "no worktree", so an unreadable value reads
- * the same instead of reaching the projection as a worktree it cannot place.
- */
 function withReadableWorktreeId(chat: CloudChatSummary): CloudChatSummary {
   if (chat.worktreeId === undefined || typeof chat.worktreeId === 'string') {
     return chat;
@@ -545,16 +495,6 @@ function withReadableWorktreeId(chat: CloudChatSummary): CloudChatSummary {
   return rest;
 }
 
-/**
- * A workspace listing row (`GET /api/cloud/workspaces`) with its worktree data
- * made readable (REG-3022). The listing reaches the projection typed only, so
- * a repository project's worktree rows are read here, once, at the fetch
- * boundary: an unreadable row is left out, a list that is not a list reads as
- * not loaded, an absent key stays absent, and a chat's `worktreeId` that is
- * not an id is left out. Nothing is refetched: the listing is the refetch.
- * Cowork rows, and rows of a kind that cannot be read, are returned as they
- * came, and so is a row that needed no change.
- */
 export function withReadableWorktrees(
   workspace: CloudWorkspaceSummary,
 ): CloudWorkspaceSummary {

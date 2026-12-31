@@ -4,11 +4,6 @@ import type { JSX } from 'react';
 import { SecretRequestPrompt } from '@canopy/ui-shared/components/chat/SecretRequestPrompt';
 import type { ChatInputQuestion, ChatInputSecretRequest } from './chat-input';
 
-/**
- * The composer's secret form for a question that asks for secrets: the
- * shared SecretRequestPrompt with the request's own footer and lock state.
- * Keyed by request, so a new request never keeps another's values.
- */
 export function ChatInputSecretPrompt({
   question,
   secretRequest,

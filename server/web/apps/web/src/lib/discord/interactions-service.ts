@@ -1,23 +1,3 @@
-// ---------------------------------------------------------------------------
-// The Discord interactions endpoint (CAN-9007): `/ask`.
-//
-// 1. Not configured → 404. An unverified request (Ed25519 over timestamp and
-//    body, five minutes of skew) → 401, and nothing is parsed or written.
-// 2. PING → PONG.
-// 3. `/ask` from a server the bot is installed in, or a DM with the bot:
-//    the interaction's token is saved encrypted for the reply, a server
-//    with no row yet is recorded (Discord's signed install owner proves it;
-//    a server the bot was removed from stays removed),
-//    then the question enters the channel core through the workers' trusted
-//    entry point, which applies the realm rule (configured, flag on, bot in
-//    the server) and records it once. Discord gets "thinking…" at once and
-//    the answer arrives when the turn finishes.
-// 4. Anything else, or an `/ask` the core won't take, gets a short answer
-//    only the sender sees and nothing is recorded. Discord doesn't retry
-//    interactions, so a failure says to try again instead of answering 500.
-// No log line carries the question, the token or a Discord id.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { loggerFor } from '@/lib/logger';
 import {
@@ -43,10 +23,8 @@ import { createDiscordWorkers } from './workers';
 
 const log = loggerFor('discord/interactions');
 
-/** Discord's interaction bodies are small; anything larger is refused. */
 export const DISCORD_INTERACTION_MAX_BODY_BYTES = 64 * 1024;
 
-/** The sentences an `/ask` that wasn't taken answers with. */
 export const DISCORD_INTERACTION_TEXTS = Object.freeze({
   notInstalledHere:
     'Add the bot to this server first, then use /ask here. You can also DM the bot.',
@@ -89,7 +67,6 @@ function errorName(error: unknown): string {
   return error instanceof Error ? error.name : 'unknown';
 }
 
-/** `POST /api/v1/discord/interactions`. */
 export async function handleDiscordInteraction(
   request: Request,
   deps: DiscordInteractionDeps = DEFAULT_DEPS,
@@ -142,7 +119,6 @@ export async function handleDiscordInteraction(
     );
   const now = deps.now();
   try {
-    // The token first, so the reply worker finds it for any recorded row.
     await deps.tokens.save({
       applicationId: config.applicationId,
       interactionId: interaction.interactionId,

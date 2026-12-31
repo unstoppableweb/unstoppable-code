@@ -10,20 +10,11 @@ import {
 } from '@canopy/protocol/device-relay';
 import type { DeviceRelayConfig } from './config';
 
-/**
- * Sign relay token claims as
- * `base64url(JSON(claims)) + '.' + base64url(HMAC-SHA256(secret, firstPart))`,
- * both parts base64url without padding. The relay verifies the HMAC over the
- * first part exactly as received, so it never re-serializes the claims.
- *
- * Claims are validated before signing; invalid claims throw.
- */
 export function signDeviceRelayToken(
   claims: DeviceRelayTokenClaims,
   secret: string,
 ): string {
   const validated = DeviceRelayTokenClaimsSchema.parse(claims);
-  // Fixed key order, matching the relay's reference codec.
   const canonical =
     validated.v === 2
       ? {
@@ -58,17 +49,11 @@ export interface MintDeviceRelayTokenInput {
   userId: string;
   deviceId: string;
   kind?: DeviceKind;
-  /**
-   * A live-share viewer token (CAN-10166) for this grant: version 2 claims,
-   * always the desktop kind. Only for a grant `liveShareGrantForMint` found.
-   */
   liveShare?: DeviceRelayLiveShareGrant;
   config: DeviceRelayConfig;
-  /** Milliseconds since the epoch; defaults to the current time. */
   now?: number;
 }
 
-/** Mint a short-lived relay token for one device of one account. */
 export function mintDeviceRelayToken(
   input: MintDeviceRelayTokenInput,
 ): DeviceRelayTokenResponse {

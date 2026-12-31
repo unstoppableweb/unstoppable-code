@@ -47,7 +47,6 @@ const IGNORED_SKILL_DIRECTORIES = new Set([
   '__pycache__',
 ]);
 
-/** Detect bounded skill roots from the already-fetched recursive Git tree. */
 export function detectAgentSkills(
   snapshot: GitHubRepositorySnapshot,
 ): AgentSkillCandidate[] {
@@ -65,8 +64,6 @@ export function detectAgentSkills(
   const manifestSet = new Set(manifests);
   const independent = manifests.filter((path) => {
     const segments = path.split('/');
-    // A root skill may coexist with explicit skill collections. Within any
-    // collection, a SKILL.md marks a leaf, including its supporting examples.
     for (let index = 1; index < segments.length - 1; index += 1) {
       if (manifestSet.has(`${segments.slice(0, index).join('/')}/SKILL.md`))
         return false;
@@ -85,7 +82,6 @@ export function detectAgentSkills(
         path.startsWith(root) && path.slice(root.length).split('/').length <= 5,
     );
   });
-  // Match the skills CLI's bounded recursive fallback for unusual layouts.
   const selected =
     conventional.length > 0
       ? conventional
@@ -146,8 +142,6 @@ function skillSlug(name: string): string {
 }
 
 function syntheticPluginKey(name: string): string {
-  // Human-readable skill names can contain spaces. Keep their source identity
-  // intact while using a stable key, without repairing unsafe path names.
   return /\s/.test(name) &&
     isPortableCapabilityBundlePathSegment(name) &&
     skillSlug(name).length > 0
@@ -155,7 +149,6 @@ function syntheticPluginKey(name: string): string {
     : name;
 }
 
-/** Build the normal parsed marketplace contract, retaining failures per row. */
 export async function synthesizeAgentSkillsMarketplace(
   snapshot: GitHubRepositorySnapshot,
   source: GitHubMarketplaceSourceSpec,
@@ -241,18 +234,8 @@ export async function synthesizeAgentSkillsMarketplace(
   };
 }
 
-/**
- * Runtime-support roots a repository-root skill may carry beside SKILL.md.
- * The rest of the repository (sources, CI config, unrelated markdown) must
- * not enter the plugin bundle or frontmatter validation.
- */
 const REPOSITORY_ROOT_SKILL_PREFIXES = ['references/', 'scripts/', 'assets/'];
 
-/**
- * Subtree filter matching the projected content of a synthesized plugin, so
- * preflight, download, and every budget see the same file set the plugin
- * materializes. Undefined for plugins that ingest their subtree unfiltered.
- */
 export function agentSkillSubtreeFilter(
   plugin: ParsedMarketplacePlugin,
 ): GitHubSubtreeFilter | undefined {
@@ -264,7 +247,6 @@ export function agentSkillSubtreeFilter(
     );
 }
 
-/** Place a convention skill inside the normal Claude plugin tree contract. */
 export function projectAgentSkillFiles(
   plugin: ParsedMarketplacePlugin,
   files: ReadonlyMap<string, Buffer>,

@@ -14,37 +14,22 @@ import {
   type WorkspaceContext,
 } from '@canopy/protocol/workspace-context';
 
-/**
- * Other-context updates for the portal's footer scope switcher (CAN-3522).
- *
- * The portal has no ledger of its own operations, so this tracker applies the
- * shared carryover rules from `@canopy/ui-app` to the sidebar's snapshot rows
- * and owns the resulting state and the linger timer; the UI only subscribes.
- * A snapshot is authoritative only for the legs it was built from
- * (`sources`): while the Remote Control leg is withheld, desktop carryover is
- * left as it is and reconciled when that leg reports again. A missing
- * snapshot changes nothing. State is per tab and in memory only.
- */
 export interface RemoteControlContextActivityInput {
   readonly enabled: boolean;
   readonly context: WorkspaceContext;
   readonly snapshot: ContextActivitySnapshot | null;
-  /** Legs the snapshot fully represents. Empty means none: nothing vanishes. */
   readonly sources: readonly ContextActivitySource[];
 }
 
 export interface RemoteControlContextUpdatesClock {
   now(): number;
-  /** Runs `run` after `delay` ms; the returned function cancels it. */
   schedule(run: () => void, delay: number): () => void;
 }
 
 export interface RemoteControlContextUpdatesTracker {
   update(input: RemoteControlContextActivityInput): void;
-  /** Contexts with updates, keyed `'personal'` or by organization id. */
   getUpdates(): ReadonlySet<string>;
   subscribe(listener: () => void): () => void;
-  /** Stops the linger timer; a later `update` resumes tracking. */
   dispose(): void;
 }
 

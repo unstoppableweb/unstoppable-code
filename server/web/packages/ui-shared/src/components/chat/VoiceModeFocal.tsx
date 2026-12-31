@@ -7,12 +7,6 @@ import { MicOffIcon, VoiceModeIcon } from '../../icons/AppIcons';
 import { useReducedMotion } from '../../lib/reduced-motion';
 import type { VoiceModeRowPhase } from './voice-mode-turn-line';
 
-/**
- * Who voice mode talks to, as its view and bar draw it: the chat's Bot
- * glyph, or the product mark (Home, a chat without a Bot, an unknown Bot).
- * The host draws the product mark, since only it knows the active brand;
- * without one the voice mode glyph stands in.
- */
 export type VoiceModeIdentity =
   | { readonly kind: 'bot'; readonly glyph: BotGlyphValue }
   | {
@@ -20,7 +14,6 @@ export type VoiceModeIdentity =
       readonly renderMark?: (size: number) => ReactNode;
     };
 
-/** The identity at the bar's 32px or the focal's 64px. */
 export function VoiceModeIdentityGlyph({
   identity,
   size,
@@ -48,25 +41,18 @@ export function VoiceModeIdentityGlyph({
 
 export interface VoiceModeFocalProps {
   readonly phase: VoiceModeRowPhase;
-  /** Download progress while `preparing`; null before the first. */
   readonly percent: number | null;
-  /** The microphone's level now, from 0 to 1. */
   readonly readLevel: () => number;
-  /** The voice agent's playback level now, from 0 to 1. */
   readonly readOutputLevel: () => number;
-  /** Work the person handed to the chat's agent is still running. */
   readonly handoffWorking: boolean;
   readonly identity: VoiceModeIdentity;
 }
 
-/** How far the ring swells at full voice. */
 const RING_SWELL = 0.22;
-/** How long one slow breath lasts while the agent thinks, in ms. */
 const BREATH_MS = 2_400;
 const PROGRESS_SIZE = 160;
 const PROGRESS_STROKE = 3;
 
-/** Whether the page is showing, followed live. */
 function useDocumentVisible(): boolean {
   const [visible, setVisible] = useState(
     () => typeof document === 'undefined' || !document.hidden,
@@ -79,7 +65,6 @@ function useDocumentVisible(): boolean {
   return visible;
 }
 
-/** Whether `node` is on screen; true where IntersectionObserver is missing. */
 function useOnScreen(node: HTMLElement | null): boolean {
   const [onScreen, setOnScreen] = useState(true);
   useEffect(() => {
@@ -94,20 +79,6 @@ function useOnScreen(node: HTMLElement | null): boolean {
   return onScreen;
 }
 
-/**
- * Voice mode's focal point (CAN-8468): the chat's identity inside a ring
- * that says who is talking. The ring swells with the microphone while the
- * person talks and with the agent's voice while it speaks, breathes slowly
- * and turns dashed while the agent thinks or works on a handoff, becomes a
- * progress ring while the voices download, and rests with a mic-off badge
- * while muted. Only `transform` and `opacity` change, written straight to
- * the ring each frame, so it never re-renders or re-lays out the view. No
- * frame loop runs while muted, offscreen, with the page hidden, or under
- * reduced motion; the dashed and muted styles still show the state.
- *
- * The ring stays in this one file, so the design-review fallback (an
- * enlarged waveform, no ring) is a swap here alone.
- */
 export function VoiceModeFocal({
   phase,
   percent,
@@ -145,10 +116,8 @@ export function VoiceModeFocal({
           ? readOutputLevel()
           : phase === 'listening' && !handoffWorking
             ? readLevel()
-            : // A slow breath while the agent thinks or works.
-              0.3 * (0.5 + 0.5 * Math.sin((now / BREATH_MS) * Math.PI * 2));
+            : 0.3 * (0.5 + 0.5 * Math.sin((now / BREATH_MS) * Math.PI * 2));
       const clamped = Math.min(1, Math.max(0, heard));
-      // Rise quickly with the voice and settle slowly, as a meter does.
       level += (clamped - level) * (clamped > level ? 0.3 : 0.06);
       target.style.transform = `scale(${1 + level * RING_SWELL})`;
       target.style.opacity = String(0.55 + 0.45 * level);
@@ -183,8 +152,6 @@ export function VoiceModeFocal({
             cy={PROGRESS_SIZE / 2}
             r={radius}
             fill="none"
-            // The track is the arc's ink, faint, as one color at two
-            // strengths (see `ProgressRing`).
             stroke="currentColor"
             strokeOpacity={0.2}
             strokeWidth={PROGRESS_STROKE}

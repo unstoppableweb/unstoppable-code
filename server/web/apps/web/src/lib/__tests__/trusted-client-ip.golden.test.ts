@@ -1,13 +1,3 @@
-// ---------------------------------------------------------------------------
-// Golden: a caller-supplied X-Forwarded-For entry never becomes a web
-// rate-limit key or a stored audit IP (CAN-7951).
-//
-// Requests carry the production chain `<spoof>, <visitor>, <fastly>, <lb>`
-// with `CANOPY_TRUSTED_PROXY_HOPS=2`, rotating the left-most entry on every
-// request. The visitor is the only address any limiter or audit record may
-// use; a chain the deployment can't vouch for resolves to nothing.
-// ---------------------------------------------------------------------------
-
 const mockGuestMints: Array<{ createdIp: string | null | undefined }> = [];
 const mockCreatedKeys: Array<{ createdIp: string | null }> = [];
 

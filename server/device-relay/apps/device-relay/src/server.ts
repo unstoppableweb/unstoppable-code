@@ -69,10 +69,8 @@ import { deviceIdForPublicKey, verifyDeviceRelayToken } from './token';
 
 export const DEVICE_RELAY_HEALTH_PATH = '/healthz';
 
-/** Connect paths of earlier protocol versions, answered with 426. */
 const RETIRED_CONNECT_PATHS: ReadonlySet<string> = new Set(['/v1/connect']);
 
-/** Moved to the wire contract; re-exported for the relay's own callers. */
 export { DEVICE_RELAY_CLOSE_CODES };
 
 const DEFAULT_HELLO_TIMEOUT_MS = 10_000;
@@ -81,84 +79,36 @@ const DEFAULT_MAX_MISSED_PONGS = 2;
 const DEFAULT_STALL_TIMEOUT_MS = 30_000;
 const DEFAULT_SHUTDOWN_GRACE_MS = 5_000;
 const DEFAULT_STATS_INTERVAL_MS = 60_000;
-/** How long a revoked client has to answer the close before it is cut off. */
 const DEFAULT_REVOKED_CLOSE_GRACE_MS = 1_000;
 const EMPTY = Buffer.alloc(0);
-/**
- * What a queued frame costs beyond its payload: the WebSocket header and the
- * socket's queue entry. Counting it keeps floods of empty frames (pings,
- * pongs) inside the same limits and stall checks as data.
- */
 export const QUEUED_FRAME_OVERHEAD_BYTES = 256;
 
 export interface DeviceRelayServerOptions {
-  /** TCP port; `0` binds an ephemeral port (see `DeviceRelayServer.port`). */
   port: number;
   host?: string;
-  /** HMAC secret shared with the web app that mints relay tokens. */
   tokenSecret: string;
   logger: Logger;
-  /** Clock for token expiry and rate limits. */
   now?: () => number;
-  /**
-   * Memory the relay's buffers may use; every limit derives from it (see
-   * `limits.ts`). Individual limits can be overridden through `limits`.
-   */
   memoryBudgetBytes?: number;
   limits?: Partial<DeviceRelayLimits>;
-  /** Time a connection has to send `hello` after the upgrade. */
   helloTimeoutMs?: number;
   heartbeatIntervalMs?: number;
-  /** Unanswered pings tolerated before the socket is terminated. */
   maxMissedPongs?: number;
-  /**
-   * How long a socket may stay over its high-water mark without draining
-   * anything before it is closed as stalled.
-   */
   stallTimeoutMs?: number;
-  /**
-   * Devices one account may have connected at once; shorthand for
-   * `limits.maxDevicesPerAccount`.
-   */
   maxDevicesPerAccount?: number;
   rateLimits?: Partial<DeviceRelayRateLimits>;
-  /** How long `close()` waits for clients to finish the close handshake. */
   shutdownGraceMs?: number;
-  /** How long a revoked client has to answer the close before it is cut off. */
   revokedCloseGraceMs?: number;
-  /** How often the relay logs its connection counts and stats. */
   statsIntervalMs?: number;
-  /**
-   * Advertised in `ready` as the longest a connection is expected to live
-   * (the load balancer's WebSocket timeout), so clients can reconnect before
-   * it cuts them. The relay does not enforce it.
-   */
   maxConnectionAgeMs?: number;
-  /**
-   * Where to pull the revoked-token list (CAN-7468). Unset, the relay checks
-   * tokens only for their signature and expiry, as before.
-   */
   revocations?: RevocationPullOptions;
-  /**
-   * The live-share kill switch (CAN-10166): accept live-share viewer tokens
-   * and route them to the host device their grant names. Off by default.
-   * Needs `revocations`, whose endpoint's sibling lists revoked grants, so a
-   * revoked viewer's socket closes promptly.
-   */
   liveShareEnabled?: boolean;
-  /**
-   * Where to tell the web app that a controllable computer registered
-   * (CAN-10425). Unset, the relay sends nothing.
-   */
   computerConnected?: ComputerConnectedOptions;
 }
 
 export interface DeviceRelayServer {
-  /** The bound TCP port. */
   readonly port: number;
-  /** The limits in effect. */
   readonly limits: DeviceRelayLimits;
-  /** Bytes queued for sending, all sockets together. */
   queuedBytes(): number;
   close(): Promise<void>;
 }
@@ -166,27 +116,14 @@ export interface DeviceRelayServer {
 interface DeviceSession {
   userId: string;
   device: DeviceRelayDeviceInfo;
-  /** What the device advertised in `hello` or its latest `device.update`. */
   features: ReadonlySet<string>;
-  /**
-   * The grant of a live-share viewer socket, from its verified token; null
-   * for an account's own device. A viewer is registered apart from every
-   * account's devices and only ever meets this grant's host.
-   */
   liveShare: DeviceRelayLiveShareGrant | null;
 }
 
-/** Why a connection is not being read. */
 type Blocker = RelayConnection | 'relay' | 'rate';
 
-/** Why the relay terminated a socket without a close handshake. */
 type TerminateCause = 'flood_while_paused' | 'stalled' | 'missed_pongs';
 
-/**
- * Who or what ended a connection, logged when it closes. `client` is
- * anything the relay did not start: the device closing, its network or the
- * load balancer in front of the relay dropping the socket.
- */
 type CloseCause =
   | 'client'
   | DeviceRelayErrorCode
@@ -199,46 +136,23 @@ type CloseCause =
 interface RelayConnection {
   readonly socket: WebSocket;
   readonly claims: DeviceRelayTokenClaims;
-  /** When the upgrade completed (monotonic). */
   readonly openedAt: number;
-  /** When `hello` registered the device (monotonic), or null before. */
   registeredAt: number | null;
-  /** What the relay closed it for; null means the client ended it. */
   closeCause: CloseCause | null;
   readonly limiter: ConnectionRateLimiter;
   readonly deviceUpdateLimiter: ConnectionRateLimiter;
   session: DeviceSession | null;
   helloTimer: NodeJS.Timeout | null;
   rateTimer: NodeJS.Timeout | null;
-  /**
-   * Bytes handed to `ws` for this socket and not yet flushed, each frame
-   * counted with `QUEUED_FRAME_OVERHEAD_BYTES`.
-   */
   queuedBytes: number;
-  /**
-   * When this socket last made progress (monotonic): a send flushed, or its
-   * queue went from empty to non-empty.
-   */
   lastDrainAt: number;
-  /** Senders paused until this socket drains. */
   readonly waiting: Set<RelayConnection>;
-  /** What this connection's reading is paused for. */
   readonly blockers: Set<Blocker>;
-  /**
-   * Messages `ws` decoded after this connection was paused (the rest of the
-   * read chunk). They wait, in order, until it is read again.
-   */
   readonly held: Array<{ data: Buffer; isBinary: boolean }>;
-  /** Peers this connection was last told are online. */
   readonly announced: Set<string>;
-  /**
-   * Presence notices waiting for this connection to drain, latest per
-   * device, in the order they first became due.
-   */
   readonly pendingPresence: Map<string, DeviceRelayServerMessage>;
   unansweredPings: number;
   closing: boolean;
-  /** Its queued bytes were released from the relay total. */
   released: boolean;
 }
 
@@ -265,11 +179,6 @@ function toBuffer(data: RawData): Buffer {
   return Buffer.from(data);
 }
 
-/**
- * Refuses an upgrade with a bare HTTP status. The client may reset before
- * the response is written; nothing else listens on this socket yet, so an
- * unhandled error would end the process.
- */
 export function rejectUpgrade(socket: Duplex, status: string): void {
   socket.on('error', () => socket.destroy());
   socket.once('finish', () => socket.destroy());
@@ -278,20 +187,14 @@ export function rejectUpgrade(socket: Duplex, status: string): void {
   );
 }
 
-/**
- * Registrations are per account: a device ID is derived from a public key
- * every device of the account sees, so another account may present it too.
- */
 function deviceKey(userId: string, deviceId: string): string {
   return `${userId}\u0000${deviceId}`;
 }
 
-/** A live-share viewer socket: one per grant and viewer device. */
 function viewerKey(grantId: string, deviceId: string): string {
   return `${grantId}\u0000${deviceId}`;
 }
 
-/** A host's presence key for a viewer; never a bare device ID. */
 function viewerPresenceKey(grantId: string, deviceId: string): string {
   return `live-share\u0000${grantId}\u0000${deviceId}`;
 }
@@ -312,18 +215,6 @@ function listen(server: Server, port: number, host: string): Promise<number> {
   });
 }
 
-/**
- * The device relay.
- *
- * Memory model (see `limits.ts`): every byte the relay sends goes through
- * `enqueue`, which counts it until `ws` reports it flushed. A sender whose
- * message leaves a destination over its high-water mark, or the relay over
- * its total, stops being read until the queue drains; nothing is dropped,
- * because the desktops' encrypted sessions do not tolerate gaps. A socket
- * that stays over its mark without draining is closed as stalled.
- * Authentication happens before the upgrade, so no unauthenticated
- * WebSocket exists.
- */
 export async function createDeviceRelayServer(
   options: DeviceRelayServerOptions,
 ): Promise<DeviceRelayServer> {
@@ -370,7 +261,6 @@ export async function createDeviceRelayServer(
           DEFAULT_MAX_LIVE_SHARE_VIEWERS_PER_HOST)
         : 0,
     },
-    // The revoked-token lists are held beside the connection buffers.
     (revocationList === null ? 0 : REVOCATION_LIST_BYTES) +
       (grantRevocationList === null ? 0 : REVOCATION_LIST_BYTES) +
       (computerConnected === null ? 0 : COMPUTER_CONNECTED_BYTES),
@@ -379,12 +269,6 @@ export async function createDeviceRelayServer(
   const maxMissedPongs = options.maxMissedPongs ?? DEFAULT_MAX_MISSED_PONGS;
   const stallTimeoutMs = options.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
   const { maxDevicesPerAccount } = limits;
-  /**
-   * Open sockets an account may hold, registered or still before `hello`:
-   * its device limit, twice over so every device can replace its socket.
-   * Counted from the upgrade, so one account cannot hold the relay's
-   * connection limit with sockets that never say hello.
-   */
   const maxSocketsPerAccount = 2 * maxDevicesPerAccount;
   const accountSockets = new Map<string, number>();
   const releaseAccountSocket = (userId: string): void => {
@@ -403,20 +287,14 @@ export async function createDeviceRelayServer(
   const relayLowWaterBytes = Math.floor(limits.maxQueuedBytes / 2);
 
   const connections = new Set<RelayConnection>();
-  /** Keyed by {@link deviceKey}. */
   const devices = new Map<string, RelayConnection>();
   const userDevices = new Map<string, Set<RelayConnection>>();
-  /** Live-share viewer sockets, keyed by {@link viewerKey}. */
   const viewers = new Map<string, RelayConnection>();
-  /** Viewer sockets by the {@link deviceKey} of the host their grant names. */
   const hostViewers = new Map<string, Set<RelayConnection>>();
-  /** Senders paused until the relay total drains. */
   const relayWaiting = new Set<RelayConnection>();
   let totalQueued = 0;
   let shuttingDown = false;
-  /** Refused upgrades by HTTP status, since the last stats line. */
   const upgradeRejections = new Map<number, number>();
-  /** Closed connections by cause, since the last stats line. */
   const closesByCause = new Map<CloseCause, number>();
   const refuseUpgrade = (
     socket: Duplex,
@@ -426,10 +304,6 @@ export async function createDeviceRelayServer(
     upgradeRejections.set(status, (upgradeRejections.get(status) ?? 0) + 1);
     rejectUpgrade(socket, `${status} ${text}`);
   };
-
-  // ---------------------------------------------------------------------
-  // Flow control
-  // ---------------------------------------------------------------------
 
   const block = (connection: RelayConnection, blocker: Blocker): void => {
     if (connection.closing || connection.blockers.has(blocker)) return;
@@ -446,7 +320,6 @@ export async function createDeviceRelayServer(
     if (connection.blockers.size === 0) drainHeld(connection);
   };
 
-  /** Pauses `source` if its last send left `destination` or the relay full. */
   const applyBackpressure = (
     source: RelayConnection,
     destination: RelayConnection,
@@ -477,7 +350,6 @@ export async function createDeviceRelayServer(
     }
   };
 
-  /** Stops reading `connection` until its buckets recover. */
   const shape = (connection: RelayConnection, waitMs: number): void => {
     if (waitMs <= 0 || connection.rateTimer !== null) return;
     block(connection, 'rate');
@@ -487,10 +359,6 @@ export async function createDeviceRelayServer(
     }, waitMs);
   };
 
-  /**
-   * The one way the relay sends anything: counts the bytes until `ws`
-   * reports them flushed. Returns false when the socket is not open.
-   */
   const enqueue = (
     destination: RelayConnection,
     kind: 'text' | 'binary' | 'ping' | 'pong',
@@ -543,11 +411,6 @@ export async function createDeviceRelayServer(
     sendMessage(connection, { type: 'error', code, message });
   };
 
-  /**
-   * Answers a connection's own message (pong, error, undeliverable). A
-   * connection that is not reading its queue gets no more answers, so it
-   * cannot make the relay queue replies faster than it drains them.
-   */
   const reply = (
     connection: RelayConnection,
     message: DeviceRelayServerMessage,
@@ -564,10 +427,6 @@ export async function createDeviceRelayServer(
   ): void => {
     reply(connection, { type: 'error', code, message });
   };
-
-  // ---------------------------------------------------------------------
-  // Registration and presence
-  // ---------------------------------------------------------------------
 
   const peersOf = (session: DeviceSession): RelayConnection[] => {
     const peers: RelayConnection[] = [];
@@ -599,13 +458,6 @@ export async function createDeviceRelayServer(
     }
   };
 
-  /**
-   * Tells `recipient` that `deviceId` came online, changed or went offline.
-   * A recipient that is not draining gets one pending notice per device, the
-   * latest, so presence churn cannot grow its queue; an online-then-offline
-   * pair it was never told about cancels out. Pending notices are therefore
-   * bounded by the account's devices (see `limits.ts`).
-   */
   const notifyPresence = (
     recipient: RelayConnection,
     deviceId: string,
@@ -647,14 +499,6 @@ export async function createDeviceRelayServer(
     }
   };
 
-  // ---------------------------------------------------------------------
-  // Live share (CAN-10166)
-  // ---------------------------------------------------------------------
-
-  /**
-   * Whether an account's own device serves live-share viewers now: a desktop
-   * (hosts are desktops, CAN-10118 D23) that advertised live share.
-   */
   const servesLiveShare = (connection: RelayConnection): boolean =>
     liveShareEnabled &&
     !connection.closing &&
@@ -663,7 +507,6 @@ export async function createDeviceRelayServer(
     deviceKindOrDefault(connection.session.device) === 'desktop' &&
     connection.session.features.has(DEVICE_RELAY_FEATURE_LIVE_SHARE);
 
-  /** The host a viewer's grant names, while it serves live share. */
   const hostOf = (grant: DeviceRelayLiveShareGrant): RelayConnection | null => {
     const host = devices.get(deviceKey(grant.hostUserId, grant.hostDeviceId));
     return host !== undefined && servesLiveShare(host) ? host : null;
@@ -686,7 +529,6 @@ export async function createDeviceRelayServer(
     );
   };
 
-  /** Tells a host and its viewers about each other, once it serves live share. */
   const introduceHost = (
     host: RelayConnection,
     hostSession: DeviceSession,
@@ -703,11 +545,6 @@ export async function createDeviceRelayServer(
     }
   };
 
-  /**
-   * Tells a host's viewers it went offline or stopped serving them, and
-   * forgets what the host was told about them, so serving again announces
-   * them afresh.
-   */
   const hostGone = (
     hostSession: DeviceSession,
     host: RelayConnection | null = null,
@@ -805,7 +642,6 @@ export async function createDeviceRelayServer(
       return;
     }
     if (previous !== undefined && previous.session !== null) {
-      // The replacement announces itself with `live-share.peer.online`.
       unregisterViewer(previous, previous.session, grant, false);
       fail(
         previous,
@@ -932,7 +768,6 @@ export async function createDeviceRelayServer(
       return;
     }
     if (previous !== undefined) {
-      // The replacement announces itself with `peer.online`.
       unregister(previous, false);
       fail(
         previous,
@@ -967,8 +802,6 @@ export async function createDeviceRelayServer(
     });
     for (const peer of peerDevices) connection.announced.add(peer.deviceId);
     broadcastToPeers(session, { type: 'peer.online', peer: session.device });
-    // The token's kind, not the hello's: web's own presence reads and pooled
-    // sessions are hosted or browser and never accept remote control.
     if (
       deviceKindOrDefault(connection.claims) === 'desktop' &&
       session.device.acceptsRemoteControl
@@ -980,10 +813,6 @@ export async function createDeviceRelayServer(
       peerCount: peers.length,
     });
   };
-
-  // ---------------------------------------------------------------------
-  // Incoming messages
-  // ---------------------------------------------------------------------
 
   const handleHello = (connection: RelayConnection, data: Buffer): void => {
     const message = parseDeviceRelayClientMessage(data.toString('utf8'));
@@ -1094,11 +923,6 @@ export async function createDeviceRelayServer(
     }
   };
 
-  /**
-   * A viewer's frame: only to its grant's host, while it serves live share,
-   * re-framed with the grant and the viewer's device so the host always knows
-   * whose frame it is.
-   */
   const forwardViewerFrame = (
     connection: RelayConnection,
     session: DeviceSession,
@@ -1135,10 +959,6 @@ export async function createDeviceRelayServer(
     applyBackpressure(connection, host);
   };
 
-  /**
-   * A host's live-share frame: only to a viewer registered for that grant
-   * whose verified token names this host account and device.
-   */
   const forwardHostFrame = (
     connection: RelayConnection,
     session: DeviceSession,
@@ -1194,8 +1014,6 @@ export async function createDeviceRelayServer(
       return;
     }
     const frame = decodeDeviceRelayDataFrame(data);
-    // While live share is on the socket takes a host's larger frames, so an
-    // ordinary one is held to its own limit here.
     if (
       frame === null ||
       frame.payload.byteLength < DEVICE_RELAY_MIN_DATA_PAYLOAD_BYTES ||
@@ -1221,7 +1039,6 @@ export async function createDeviceRelayServer(
     applyBackpressure(connection, destination);
   };
 
-  /** Acts on one message from a connection that is being read. */
   const processMessage = (
     connection: RelayConnection,
     data: Buffer,
@@ -1260,8 +1077,6 @@ export async function createDeviceRelayServer(
       processMessage(connection, data, isBinary);
       return;
     }
-    // Decoded from the read chunk after the pause: hold it. Nothing valid is
-    // this small, and a chunk cannot hold more valid messages than this.
     const minimum = isBinary
       ? MIN_CLIENT_DATA_FRAME_BYTES
       : MIN_CLIENT_TEXT_MESSAGE_BYTES;
@@ -1275,7 +1090,6 @@ export async function createDeviceRelayServer(
     connection.held.push({ data, isBinary });
   };
 
-  /** Acts on held messages in order, then reads the socket again. */
   const drainHeld = (connection: RelayConnection): void => {
     while (
       connection.held.length > 0 &&
@@ -1296,12 +1110,6 @@ export async function createDeviceRelayServer(
     }
   };
 
-  /**
-   * Answers a client ping; `ws` does not (`autoPong: false`). A paused or
-   * stalled connection's pings go unanswered: desktops never send them, and
-   * answering would let one read chunk of tiny pings queue thousands of
-   * pongs.
-   */
   const handlePing = (connection: RelayConnection, data: Buffer): void => {
     if (
       connection.closing ||
@@ -1315,10 +1123,6 @@ export async function createDeviceRelayServer(
     applyBackpressure(connection, connection);
   };
 
-  // ---------------------------------------------------------------------
-  // Connection lifecycle
-  // ---------------------------------------------------------------------
-
   const handleClosed = (
     connection: RelayConnection,
     code: number,
@@ -1330,7 +1134,6 @@ export async function createDeviceRelayServer(
     connection.rateTimer = null;
     connections.delete(connection);
     releaseAccountSocket(connection.claims.userId);
-    // Its queue is gone with the socket.
     if (!connection.released) {
       connection.released = true;
       totalQueued -= connection.queuedBytes;
@@ -1352,9 +1155,6 @@ export async function createDeviceRelayServer(
     closesByCause.set(cause, (closesByCause.get(cause) ?? 0) + 1);
     const closedAt = clock();
     const registered = connection.registeredAt !== null;
-    // A registered device keeps the message that pairs with `device relay
-    // device connected`, which tests and log queries match on. The client's
-    // close reason is free text; only its size is logged.
     logger.info(
       registered
         ? 'device relay device disconnected'
@@ -1386,7 +1186,6 @@ export async function createDeviceRelayServer(
       limiter: createConnectionRateLimiter(rateLimits, now),
       deviceUpdateLimiter: createConnectionRateLimiter(
         {
-          // Updates already pay their bytes to `limiter`.
           burstBytes: Number.POSITIVE_INFINITY,
           bytesPerSecond: 0,
           burstMessages: rateLimits.burstDeviceUpdates,
@@ -1449,7 +1248,6 @@ export async function createDeviceRelayServer(
       request.method === 'GET' &&
       pathnameOf(request.url) === DEVICE_RELAY_HEALTH_PATH
     ) {
-      // Draining: take the pod out of the load balancer while clients close.
       const status = shuttingDown ? 503 : 200;
       response.writeHead(status, {
         'content-type': 'text/plain; charset=utf-8',
@@ -1475,7 +1273,6 @@ export async function createDeviceRelayServer(
         : false,
   });
   const httpServer = createServer({ maxHeaderSize: 8 * 1024 }, handleRequest);
-  // Bounds sockets that never finish their request or upgrade.
   httpServer.headersTimeout = 10_000;
   httpServer.requestTimeout = 15_000;
   httpServer.maxConnections = limits.maxConnections + 64;
@@ -1524,7 +1321,6 @@ export async function createDeviceRelayServer(
       refuseUpgrade(socket, 401, 'Unauthorized');
       return;
     }
-    // An owner reaches their own devices with an ordinary token.
     if (grant !== null && grant.hostUserId === claims.userId) {
       logger.warn('device relay upgrade rejected', {
         reason: 'live_share_own_account',
@@ -1548,8 +1344,6 @@ export async function createDeviceRelayServer(
       refuseUpgrade(socket, 429, 'Too Many Requests');
       return;
     }
-    // Reserved now; the connection releases it when it closes, or the raw
-    // socket does if the upgrade never completes.
     accountSockets.set(claims.userId, accountOpen + 1);
     let handedOver = false;
     socket.once('close', () => {
@@ -1565,9 +1359,6 @@ export async function createDeviceRelayServer(
     const current = clock();
     for (const connection of Array.from(connections)) {
       if (connection.socket.readyState !== WebSocket.OPEN) continue;
-      // Anything queued that has not moved for the stall timeout means the
-      // socket stopped reading; closing it also frees the senders waiting on
-      // it, whatever side of the low-water mark its queue stopped at.
       if (
         connection.queuedBytes > 0 &&
         current - connection.lastDrainAt > stallTimeoutMs
@@ -1575,12 +1366,7 @@ export async function createDeviceRelayServer(
         terminate(connection, 'stalled');
         continue;
       }
-      // A socket over its mark is not reading what it is sent, so it is
-      // judged by whether it drains, not by pongs it may not have read.
       if (connection.queuedBytes > limits.socketHighWaterBytes) continue;
-      // The relay is not reading a paused sender, so it cannot see its
-      // pongs; every blocker ends on its own (a stalled destination is
-      // closed above, the relay total drains, the rate timer fires).
       if (connection.blockers.size > 0) continue;
       if (connection.unansweredPings >= maxMissedPongs) {
         terminate(connection, 'missed_pongs');
@@ -1598,7 +1384,6 @@ export async function createDeviceRelayServer(
       counts[deviceKindOrDefault(connection.claims)] += 1;
     }
     logger.info('device relay connected counts', counts);
-    // Counters cover the time since the previous line; never user IDs.
     logger.info('device relay stats', {
       connections: connections.size,
       registeredDevices: devices.size,
@@ -1625,12 +1410,6 @@ export async function createDeviceRelayServer(
   }, options.statsIntervalMs ?? DEFAULT_STATS_INTERVAL_MS);
   connectionCounts.unref();
 
-  /**
-   * Closes every open connection a pulled page revokes. Its peers see it
-   * go offline at once, and a client that never answers the close is cut
-   * off after a short grace, so a revoked device neither appears online nor
-   * holds its slot through the close handshake.
-   */
   const closeRevoked = (match: RevocationMatch): void => {
     for (const connection of connections) {
       if (connection.closing || !match(connection.claims)) continue;
@@ -1648,8 +1427,6 @@ export async function createDeviceRelayServer(
       }, revokedCloseGraceMs).unref();
     }
   };
-  // Pulled before listening, so a restarted relay refuses a revoked cached
-  // token from its first upgrade; a failed first pull doesn't stop it.
   await revocationList?.start(closeRevoked);
   await grantRevocationList?.start(closeRevoked);
 
@@ -1713,7 +1490,6 @@ export async function createDeviceRelayServer(
       }),
     ]);
     clearTimeout(graceTimer);
-    // Still open after the grace period: no close handshake came back.
     const terminated = connections.size;
     for (const connection of connections) {
       connection.closeCause = 'shutdown_terminated';

@@ -22,15 +22,9 @@ function organizationDigestPath(
       });
 }
 
-/**
- * `/organization/[orgId]/digests/[digestId]`: the full org report, scoped to
- * the viewer's membership. The share trigger renders only for editors whose digest carries a share path.
- */
 export function OrganizationDigestPage({
   page,
 }: SettingsPageProps<'organization.digest'>): JSX.Element {
-  // `lapsed` and a `null` report are compat fields: organizations no longer
-  // lapse, so the server always sends the report.
   const { organization, canEdit, report } = page.data;
   const organizationId = organization.id;
 
@@ -40,15 +34,8 @@ export function OrganizationDigestPage({
   const { digest, neighbors, share } = report;
 
   return (
-    // The report keeps its reading measure inside the shared column.
     <SettingsPageColumn as="main">
       <div className="flex w-full max-w-3xl flex-col gap-4">
-        {/*
-        `share` is only present for viewers who can manage sharing — the slug
-        is a bearer capability for the whole report, so it is withheld from
-        everyone else. Keyed by digest so moving to a neighbor starts the share
-        controls from that digest's own state.
-      */}
         <DigestDetailHeader
           key={digest.externalId}
           backHref={settingsRouteToPath({

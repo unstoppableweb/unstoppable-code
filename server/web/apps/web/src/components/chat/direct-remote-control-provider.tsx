@@ -1,26 +1,5 @@
 'use client';
 
-// ---------------------------------------------------------------------------
-// The signed-in app's one direct Remote Control attach (CAN-5986).
-//
-// `SidebarDataProvider` mounts `DirectRemoteControlProvider` on every
-// signed-in page. It attaches this tab to the account's connection owner (a
-// worker; see `lib/remote-control-direct/connect-direct.ts`) and tracks the
-// account's computers and the one this browser chose to control. Pages read
-// it with `useSelectedDirectComputerClient()`; `/chat` composes it into its
-// session (`use-direct-remote-control.ts`) instead of attaching its own.
-//
-// - Lazy: the owner's code is imported after first paint, never in a page's
-//   first-load JavaScript, and only when the attach is wanted.
-// - Wanted means direct Remote Control is on for the account and either this
-//   browser stored a selected computer, or a page holds the attach (`/chat`
-//   lists the account's computers for pairing). No selected computer and no
-//   holder attaches nothing and opens no relay connection.
-// - One owner: the attach is per tab and the owner is shared across tabs, as
-//   before. Sign-out detaches on every page (`lib/web-signin/sign-out.ts`);
-//   another account's attach detaches this one first.
-// ---------------------------------------------------------------------------
-
 import {
   createContext,
   useCallback,
@@ -41,6 +20,9 @@ import type { DirectSelection } from '@/lib/remote-control-direct/remote-control
 import type { QueuedMessageHeldOn } from '@canopy/ui-shared';
 import type * as AppAttachModule from '@/lib/remote-control-direct/app-attach';
 import {
+  closeDirectComputer,
+  forgetDirectSelection,
+  readClosedDirectComputers,
   readDirectSelection,
   subscribeDirectSelection,
   writeDirectSelection,
@@ -51,48 +33,45 @@ export interface DirectRemoteControl {
   readonly client: DirectControlClient | null;
   readonly state: DirectState | null;
   readonly selection: DirectSelection | null;
+  readonly closedComputers: ReadonlySet<string>;
   readonly hostUnsupported: ReadonlySet<string>;
   readonly connectFailure: {
     readonly deviceId: string;
     readonly code: DirectFailureCode;
   } | null;
-  /** Choose the computer to control (after pairing or connecting). */
   readonly select: (selection: DirectSelection | null) => void;
-  /** Remember that a computer's host is too old for browser controllers. */
+  readonly closeSelected: () => void;
   readonly markHostUnsupported: (deviceId: string) => void;
-  /** Report a refused session open for the selected computer. */
   readonly reportConnectFailure: (
     deviceId: string,
     code: DirectFailureCode,
   ) => void;
-  /** Forget the last refusal and try the selected computer again. */
   readonly retry: () => void;
 }
 
 export interface DirectRemoteControlAttach extends DirectRemoteControl {
-  /**
-   * Keep the attach while no computer is selected (a page that lists the
-   * account's computers). Returns the release.
-   */
   readonly hold: () => () => void;
 }
 
 const NO_DEVICES: ReadonlySet<string> = new Set();
+const NONE_CLOSED: readonly string[] = [];
 const noClient = (): DirectControlClient | null => null;
 const noState = (): DirectState | null => null;
 const noSelection = (): DirectSelection | null => null;
+const noneClosed = (): readonly string[] => NONE_CLOSED;
 const noop = (): void => undefined;
 const noSubscription = (): (() => void) => noop;
 
-/** What a page reads with no attach: direct is off, or no provider. */
 export const INACTIVE_DIRECT_REMOTE_CONTROL: DirectRemoteControlAttach = {
   browser: 'checking',
   client: null,
   state: null,
   selection: null,
+  closedComputers: NO_DEVICES,
   hostUnsupported: NO_DEVICES,
   connectFailure: null,
   select: noop,
+  closeSelected: noop,
   markHostUnsupported: noop,
   reportConnectFailure: noop,
   retry: noop,
@@ -106,7 +85,6 @@ type AppAttach = typeof AppAttachModule;
 
 let appAttachModule: Promise<AppAttach> | null = null;
 
-/** The owner's code, loaded once; a failed load is retried next time. */
 function loadAppAttach(): Promise<AppAttach> {
   appAttachModule ??= import('@/lib/remote-control-direct/app-attach').catch(
     (error: unknown) => {
@@ -117,13 +95,6 @@ function loadAppAttach(): Promise<AppAttach> {
   return appAttachModule;
 }
 
-/**
- * A detach runs on the next task, so a remount that attaches the same account
- * and sign-in right away (a StrictMode double effect, the provider remounting
- * under a new layout) keeps the client and its in-flight calls, such as a link
- * pairing, instead of tearing them down and attaching again. Another
- * account's attach still detaches this one first, at once.
- */
 let scheduledDetach: ReturnType<typeof setTimeout> | null = null;
 
 function scheduleDetach(detach: () => void): void {
@@ -140,13 +111,25 @@ function cancelScheduledDetach(): void {
   scheduledDetach = null;
 }
 
+function withClosedComputers(
+  state: DirectState | null,
+  closed: ReadonlySet<string>,
+): DirectState | null {
+  if (state === null || closed.size === 0) return state;
+  return {
+    ...state,
+    computers: state.computers.map((computer) =>
+      closed.has(computer.deviceId)
+        ? { ...computer, paired: 'unpaired' }
+        : computer,
+    ),
+  };
+}
+
 export interface DirectRemoteControlProviderProps {
   readonly children: ReactNode;
-  /** Direct is on for this signed-in, non-guest, entitled account. */
   readonly enabled: boolean;
-  /** The account's external ID: the subject relay tokens are minted for. */
   readonly accountKey: string | undefined;
-  /** Changes on every sign-in. */
   readonly authGeneration: string | undefined;
 }
 
@@ -168,22 +151,12 @@ export function DirectRemoteControlProvider({
   );
 }
 
-/**
- * The signed-in app's direct Remote Control attach: the owner client, the
- * account's computers, and the computer this browser selected. Outside the
- * provider (a guest shell), or with direct off, it is inactive.
- */
 export function useSelectedDirectComputerClient(): DirectRemoteControlAttach {
   return (
     useContext(DirectRemoteControlContext) ?? INACTIVE_DIRECT_REMOTE_CONTROL
   );
 }
 
-/**
- * This browser controls the computer a chat runs on, so a queued row that
- * computer holds after a restart can only be sent there (CAN-7947). Its name
- * is this browser's own record of the selected computer.
- */
 export function useQueuedHeldOn(): QueuedMessageHeldOn {
   const name = useSelectedDirectComputerClient().selection?.name;
   return useMemo(() => (name ? { hostLabel: name } : {}), [name]);
@@ -221,6 +194,22 @@ function useAppDirectRemoteControl({
     readSelection,
     noSelection,
   );
+  const readClosed = useCallback(
+    (): readonly string[] =>
+      available && accountKey !== undefined
+        ? readClosedDirectComputers(accountKey)
+        : NONE_CLOSED,
+    [available, accountKey],
+  );
+  const closed = useSyncExternalStore(
+    subscribeDirectSelection,
+    readClosed,
+    noneClosed,
+  );
+  const closedComputers = useMemo(
+    (): ReadonlySet<string> => new Set(closed),
+    [closed],
+  );
   const active = available && (selection !== null || holders > 0);
 
   const [browser, setBrowser] =
@@ -229,9 +218,6 @@ function useAppDirectRemoteControl({
     useState<ReadonlySet<string>>(NO_DEVICES);
   const [connectFailure, setConnectFailure] =
     useState<DirectRemoteControl['connectFailure']>(null);
-  // These lived in `/chat` and reset when it remounted. The provider outlives
-  // navigation, so reset them when the account or sign-in changes instead: a
-  // refusal reported for one account must not show for the next.
   const signInKey = `${accountKey ?? ''}\u0000${authGeneration ?? ''}`;
   const [stateSignInKey, setStateSignInKey] = useState(signInKey);
   if (stateSignInKey !== signInKey) {
@@ -240,8 +226,6 @@ function useAppDirectRemoteControl({
     setConnectFailure(null);
   }
 
-  // The owner's code, loaded the first time the attach is wanted. Effects run
-  // after paint, so it never delays the page's first screen.
   const [attach, setAttach] = useState<AppAttach | null>(null);
   useEffect(() => {
     if (!active || attach !== null) return undefined;
@@ -257,8 +241,6 @@ function useAppDirectRemoteControl({
     };
   }, [active, attach]);
 
-  // The tab's owner client: set by the attach below, cleared by a detach
-  // (sign-out, account switch, pagehide) and replaced after a restore.
   const subscribeClient = useMemo(
     () =>
       attach === null
@@ -281,10 +263,12 @@ function useAppDirectRemoteControl({
     (): DirectState | null => client?.getState() ?? null,
     [client],
   );
-  const state = useSyncExternalStore(subscribeState, readState, noState);
+  const clientState = useSyncExternalStore(subscribeState, readState, noState);
+  const state = useMemo(
+    () => withClosedComputers(clientState, closedComputers),
+    [clientState, closedComputers],
+  );
 
-  // Attach to the owner for this account and sign-in while wanted; detach
-  // when it no longer is, or on leaving the account.
   useEffect(() => {
     if (!active || attach === null || accountKey === undefined)
       return undefined;
@@ -302,8 +286,6 @@ function useAppDirectRemoteControl({
           else if (result.failure === 'browser_unsupported')
             setBrowser('unsupported');
         },
-        // The attach runs on every signed-in page: an unexpected rejection
-        // leaves the attach 'checking' instead of escaping as unhandled.
         () => undefined,
       );
     return (): void => {
@@ -320,6 +302,13 @@ function useAppDirectRemoteControl({
     },
     [accountKey],
   );
+  const closeSelected = useCallback((): void => {
+    if (accountKey === undefined || selection === null) return;
+    setConnectFailure(null);
+    if (clientState?.failure === 'identity_unavailable')
+      forgetDirectSelection(accountKey, selection.deviceId);
+    else closeDirectComputer(accountKey, selection.deviceId);
+  }, [accountKey, clientState, selection]);
   const markHostUnsupported = useCallback((deviceId: string): void => {
     setHostUnsupported((current) =>
       current.has(deviceId) ? current : new Set([...current, deviceId]),
@@ -333,8 +322,6 @@ function useAppDirectRemoteControl({
   const retry = useCallback((): void => {
     setConnectFailure(null);
     setHostUnsupported(NO_DEVICES);
-    // Ask the selected computer again: an updated host now passes the
-    // feature gate; a refusal is reported as before.
     if (client === null || selection === null || attach === null) return;
     const { deviceId } = selection;
     void client.connect(deviceId).catch((error: unknown) => {
@@ -351,9 +338,11 @@ function useAppDirectRemoteControl({
       client: active ? client : null,
       state: active ? state : null,
       selection: active ? selection : null,
+      closedComputers,
       hostUnsupported,
       connectFailure,
       select,
+      closeSelected,
       markHostUnsupported,
       reportConnectFailure,
       retry,
@@ -365,9 +354,11 @@ function useAppDirectRemoteControl({
       client,
       state,
       selection,
+      closedComputers,
       hostUnsupported,
       connectFailure,
       select,
+      closeSelected,
       markHostUnsupported,
       reportConnectFailure,
       retry,

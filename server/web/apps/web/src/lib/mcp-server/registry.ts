@@ -14,11 +14,6 @@ import { LIBRARY_TOOLS } from './tools/library-tools';
 import { WORK_TOOLS } from './tools/work-tools';
 import { MEMORY_TOOLS } from './tools/memory-tools';
 
-/**
- * Every callable tool the hosted MCP servers serve. A catalog entry stays out
- * until a phase adds its host routes. Nothing outside this list can be listed
- * or called.
- */
 export const MCP_TOOL_REGISTRY: readonly ToolDefinition[] = [
   accountGet,
   connectionGet,

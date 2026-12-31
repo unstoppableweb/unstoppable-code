@@ -2,13 +2,6 @@ import type { JSX, SVGProps } from 'react';
 
 /* eslint-disable shadcn/no-raw-colors -- Slack's official mark colors. DESIGN.md keeps provider-owned brand colors literal. */
 
-/**
- * Slack's mark in Slack's own four colors, for a row that names Slack as the
- * thing being connected (Settings, Integrations). The shapes are the ones
- * `SlackLogo` draws in one ink (Simple Icons 9.0.0, CC0-1.0), each pair in
- * the color Slack's media kit gives it. Use `SlackLogo` where a mark follows
- * the text color, such as a menu row or a chip.
- */
 export function SlackColorLogo(props: SVGProps<SVGSVGElement>): JSX.Element {
   return (
     <svg

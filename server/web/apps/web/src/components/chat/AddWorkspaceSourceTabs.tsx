@@ -1,11 +1,5 @@
 'use client';
 
-// ---------------------------------------------------------------------------
-// The pieces Add project wraps around its repository sources (REG-3021): the
-// source tabs over the cloud destination's form, the failure line with its
-// recovery when a repository create made nothing.
-// ---------------------------------------------------------------------------
-
 import { useId, type JSX } from 'react';
 import { Button, SegmentedControl, Notice } from '@canopy/ui-shared/components';
 import type { GitHubCloudConnectionController } from '@/components/github-cloud/use-github-cloud-connection';
@@ -21,10 +15,6 @@ import {
   type CloudWorkspaceCreateFailure,
 } from './cloud-workspace-create-payload';
 
-/**
- * After a Create new whose outcome GitHub left unknown: add the repository
- * from GitHub or by its URL instead, which is a new request.
- */
 export const ADD_WORKSPACE_RECOVERY_COPY = {
   github: 'Add from GitHub',
   url: 'Add by URL',
@@ -45,12 +35,10 @@ const SOURCE_TAB_ORDER: readonly AddWorkspaceRepositorySource[] = [
 ];
 
 export interface AddWorkspaceSubmitGate {
-  /** The repository source a submit creates from, or null (the name form). */
   readonly repositorySource: AddWorkspaceRepositorySource | null;
   readonly canSubmit: boolean;
 }
 
-/** Which form a submit belongs to, and whether it can be sent now. */
 export function addWorkspaceSubmitGate({
   sourcesShown,
   state,
@@ -58,22 +46,16 @@ export function addWorkspaceSubmitGate({
   ready,
   nameEntered,
 }: {
-  /** The source tabs show: the cloud destination, rollout on. */
   readonly sourcesShown: boolean;
   readonly state: AddWorkspaceCloudGit;
-  /** The last repository create's failure, if it made nothing. */
   readonly failure: CloudWorkspaceCreateFailure | null;
-  /** A destination can create and nothing is in flight. */
   readonly ready: boolean;
-  /** The name form holds non-blank text. */
   readonly nameEntered: boolean;
 }): AddWorkspaceSubmitGate {
   const repositorySource = sourcesShown ? state.repositorySource : null;
   if (repositorySource === null) {
     return { repositorySource, canSubmit: ready && nameEntered };
   }
-  // GitHub may have created the repository: Create new is not sent again
-  // until the user changes something or chooses GitHub or URL.
   const awaitsSourceChoice =
     repositorySource === 'create-new' && failure?.recovery === 'choose-source';
   return {
@@ -82,11 +64,9 @@ export function addWorkspaceSubmitGate({
   };
 }
 
-/** The submit button's label for the source being created from. */
 export function addWorkspaceSubmitLabel(
   repositorySource: AddWorkspaceRepositorySource | null,
   submitting: boolean,
-  /** The selected destination; its own busy label for the name form. */
   destination:
     | { readonly id: 'cloud' | 'device'; readonly pendingLabel: string }
     | undefined,
@@ -111,11 +91,9 @@ export interface AddWorkspaceSourceTabsProps {
   readonly repositorySource: AddWorkspaceRepositorySource;
   readonly busy: boolean;
   readonly onSelect: (source: AddWorkspaceCloudSource) => void;
-  /** An input changed: a failure shown for the previous one no longer applies. */
   readonly onEdit: () => void;
 }
 
-/** Only mounted when the user asks to work from a GitHub repository. */
 export function AddWorkspaceSourceTabs({
   state,
   controller,
@@ -166,13 +144,10 @@ export function AddWorkspaceSourceTabs({
 export interface AddWorkspaceRepositoryFailureProps {
   readonly failure: CloudWorkspaceCreateFailure;
   readonly busy: boolean;
-  /** GitHub or URL instead of a Create new GitHub may have performed. */
   readonly onRecover: (source: 'github' | 'url') => void;
-  /** Start again (an idempotency conflict); absent when the host has none. */
   readonly onStartAgain: (() => void) | undefined;
 }
 
-/** Why a repository create made nothing, with the recovery it calls for. */
 export function AddWorkspaceRepositoryFailure({
   failure,
   busy,

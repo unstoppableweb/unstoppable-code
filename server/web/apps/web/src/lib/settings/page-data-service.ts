@@ -72,17 +72,13 @@ import {
 
 export type { SettingsReadOutcome, SettingsViewer } from './page-data-outcome';
 
-/** Request facts a page read needs that are not about the viewer. */
 export interface SettingsPageRequestContext {
-  /** The request came from a phone or tablet browser. */
   readonly mobileBrowser: boolean;
-  /** The request's brand display name. Only Security reads it. */
   readonly brandDisplayName: () => Promise<string>;
 }
 
 type PageDataOutcome = SettingsReadOutcome<SettingsPageData>;
 
-/** Attach a page-data `kind` to a successful read; pass failures through. */
 function withKind<K extends SettingsPageData['kind'], T>(
   kind: K,
   outcome: SettingsReadOutcome<T>,
@@ -110,7 +106,6 @@ async function loadAccountPageData(
         data: await readAccountProfilePageData(user),
       });
     case 'digests':
-      // The web pages 404 while `digest-list` is off for this deployment.
       if (!(await isDigestsEnabled('digest-list'))) return SETTINGS_NOT_FOUND;
       if (route.digestId !== undefined) {
         return withKind(
@@ -125,14 +120,12 @@ async function loadAccountPageData(
     case 'notifications':
       return settingsReadOk({ kind: 'account.notifications', data: {} });
     case 'labs':
-      // Like the web page: not found while Labs lists nothing for this user.
       if (!(await listsAccountLabs(viewer.flagUser ?? user)))
         return SETTINGS_NOT_FOUND;
       return settingsReadOk({ kind: 'account.labs', data: {} });
     case 'appearance':
       return settingsReadOk({ kind: 'account.appearance', data: {} });
     case 'delegation':
-      // Like the web page: not found while cloud managed delegation is off.
       if (!(await isCloudManagedDelegationEnabledFor(settingsFlagUser(viewer))))
         return SETTINGS_NOT_FOUND;
       return settingsReadOk({ kind: 'account.delegation', data: {} });
@@ -156,12 +149,10 @@ async function loadAccountPageData(
         ),
       });
     case 'model-providers': {
-      // Like the web page: not found while the provider-keys flag is off.
       const page = await readModelProvidersPageData(user.id);
       return page === null ? SETTINGS_NOT_FOUND : settingsReadOk(page);
     }
     case 'cloud-chats': {
-      // Like the web page: not found while both of its sections are off.
       const page = await readCloudChatsPageData(
         user.id,
         await isCloudManagedDelegationEnabledFor(settingsFlagUser(viewer)),
@@ -184,7 +175,6 @@ async function loadAccountPageData(
   }
 }
 
-/** Personal AI gateway: the gateway service owns the flag and identity gates. */
 async function readAccountAiGatewayPageData(
   user: CurrentAccountUser,
 ): Promise<PageDataOutcome> {
@@ -205,7 +195,6 @@ async function readAccountAiGatewayPageData(
   }
 }
 
-/** One organization route's reads, bound to its viewer and request. */
 interface OrganizationPageReader {
   readonly viewer: SettingsViewer;
   readonly route: OrganizationSettingsRoute;
@@ -213,11 +202,6 @@ interface OrganizationPageReader {
   readTeam(allowPersonal: boolean): Promise<SettingsReadOutcome<TeamPageData>>;
 }
 
-/**
- * Memory pages carry the team header the other org tabs draw. The header is
- * optional: a failed team read leaves it out rather than failing the page,
- * whose own gate decides access.
- */
 async function loadMemoryPageData(
   reader: OrganizationPageReader,
 ): Promise<PageDataOutcome> {
@@ -254,7 +238,6 @@ async function loadMemoryPageData(
     );
   }
   if (route.memoryView === 'graph') {
-    // The graph payload is read through `organization.memory.graph`.
     return settingsReadOk({
       kind: 'organization.memory.graph',
       data: { ...header, enabled },
@@ -292,8 +275,6 @@ async function loadOrganizationFeedPageData(
       data: toOrganizationTeamPageDto(team.data),
     });
   }
-  // A lapsed org renders the lapsed panel instead of the feed, so there is no
-  // permalink to validate (CAN-2311).
   if (
     !team.data.orgLapsed &&
     !(await hasFeedItemPermalink(
@@ -318,7 +299,6 @@ async function loadOrganizationDigestsPageData(
 ): Promise<PageDataOutcome> {
   const { route } = reader;
   const userId = reader.viewer.user.id;
-  // `org-digest-list` is the same surface the rail gates on.
   if (!(await isDigestsEnabled('org-digest-list'))) return SETTINGS_NOT_FOUND;
   const team = await reader.readTeam(false);
   if (team.status !== 'ok') return team;
@@ -351,7 +331,6 @@ async function loadMemberDigestPageData(
   digestId: string,
 ): Promise<PageDataOutcome> {
   const { viewer, route } = reader;
-  // `digest-list` is the surface the member-profile Digests tab evaluates.
   if (!(await isDigestsEnabled('digest-list'))) return SETTINGS_NOT_FOUND;
   const [report, profile] = await Promise.all([
     readFeaturedMemberDigest({
@@ -413,11 +392,6 @@ async function loadOrganizationProjectsPageData(
   });
 }
 
-/**
- * Owners only; every other viewer gets `not_found`. Page data carries the
- * header and gate only: the tab contents and the transcript itself load
- * through the settings operations, so a prefetch never records a view.
- */
 async function loadOrganizationTranscriptsPageData(
   reader: OrganizationPageReader,
 ): Promise<PageDataOutcome> {
@@ -461,7 +435,6 @@ async function loadOrganizationSettingsPageData(
     );
   }
   const team = await reader.readTeam(true);
-  // Personal's only Settings page is AI gateway.
   if (
     team.status === 'ok' &&
     team.data.isPersonal === true &&
@@ -532,13 +505,6 @@ function mapTeam(
     : outcome;
 }
 
-/**
- * First-screen data for one validated settings route, exactly as the route's
- * web server loader reads it: the loaders and this function share the same
- * authorized reads in `lib/settings/*`. Gates the web pages enforce with a
- * redirect or `notFound()` are `forbidden` / `not_found` here, never an empty
- * DTO.
- */
 export async function loadSettingsPageData(
   viewer: SettingsViewer,
   route: SettingsRoute,
@@ -548,7 +514,6 @@ export async function loadSettingsPageData(
     case 'account':
       return loadAccountPageData(viewer, route, context);
     case 'organizations':
-      // The list panel reads memberships and invitations on mount.
       return settingsReadOk({ kind: 'organization.list', data: {} });
     case 'organization':
       return loadOrganizationPageData(viewer, route, context);
@@ -560,8 +525,6 @@ async function loadBootstrapOrganization(
   organizationId: string,
   memberOrganizationIds: readonly string[],
 ): Promise<SettingsOrganizationBootstrap | null> {
-  // Answer a non-member without reading flags or billing for the org. The
-  // personal org is not in the visible list but its owner may open it.
   if (
     !memberOrganizationIds.includes(organizationId) &&
     user.personalOrganizationExternalId !== organizationId
@@ -571,7 +534,6 @@ async function loadBootstrapOrganization(
   const data = await readOrganizationSettingsNavData(user, organizationId);
   if (!data) return null;
   const model = buildOrganizationSettingsNavModel(data);
-  // Transcripts is sent as `transcriptsEnabled`, never as a tab entry.
   const tabs = bootstrapOrganizationTabs(model);
   return {
     id: model.id,
@@ -600,14 +562,6 @@ async function loadBootstrapOrganization(
   };
 }
 
-/**
- * Everything a host needs to draw the hosted settings rail and gate its
- * pages, built from the same reads as the web rail
- * (`loadSettingsNavModel`, `readOrganizationSettingsNavData`) and switcher
- * (`listOrganizationsForUser`). `viewer.id` is the account id
- * `/api/v1/<brand>/account` reports. Naming an organization the viewer does
- * not belong to yields `organization: null`, not an error.
- */
 export async function loadSettingsBootstrap(
   viewer: SettingsViewer,
   organizationId?: string,

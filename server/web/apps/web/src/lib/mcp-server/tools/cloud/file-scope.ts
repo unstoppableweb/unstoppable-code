@@ -25,7 +25,6 @@ type FileScopeResolution =
     }
   | { ok: false; error: ToolError };
 
-/** Resolve an explicit scope without substituting another task's files. */
 export async function resolveCloudFileScope(
   context: ServerAuthorizedToolContext,
   input: { projectId?: string; taskId?: string; organizationId?: string },
@@ -94,8 +93,6 @@ export async function resolveCloudFileScope(
       key: 'cloud',
     };
   } else {
-    // Resolve only the task owner's current binding; a non-waking read cannot
-    // provision a runtime or address a retired worktree binding.
     const current = await currentSessionChat(
       context.user.id,
       resolved.task.row.ownerChat.externalId,

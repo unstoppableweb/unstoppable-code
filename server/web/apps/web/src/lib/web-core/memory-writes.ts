@@ -29,7 +29,6 @@ export const WEB_CORE_MEMORY_WRITE_OPERATIONS = {
             'The memory save key was used with other content.',
           );
         if (error instanceof WebCoreError) throw error;
-        // Crypto/database errors may contain the note. Never forward them.
         throw refuse('unavailable', 'Cloud memory could not be saved.', {
           code: 'core.memory.policyUnavailable',
         });

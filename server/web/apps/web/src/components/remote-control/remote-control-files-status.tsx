@@ -8,11 +8,9 @@ export interface RemoteControlFilesStatus {
   readonly statusBar: ReactNode | undefined;
   readonly emptyState: ReactNode | undefined;
 }
-/** Shared by the file-tree badge and the file viewer's own `Saved copy` badge. */
 export const SAVED_COPY_EXPLANATION =
   'Saved copy from a completed turn; may differ from current working files';
 
-/** Both hosts share status and recovery copy; the listing stays outside the live region. */
 export function renderRemoteControlFilesStatus(
   tree: RemoteControlFileTree,
 ): RemoteControlFilesStatus {
@@ -95,7 +93,6 @@ export function renderRemoteControlFilesStatus(
   return { statusBar, emptyState };
 }
 
-/** The shared sandbox state line, with the saved copy badge in deliverables. */
 function RemoteControlFilesStatusLine({
   tree,
 }: {
@@ -110,7 +107,6 @@ function RemoteControlFilesStatusLine({
     <CloudSandboxStatusLine
       kind={kind}
       pending={tree.wakePending}
-      // Without Wake, the line says a message wakes it.
       {...(tree.wakeAllowed && { onWake: tree.onWake })}
       onTryAgain={tree.onWake}
       testIdPrefix="remote-control-files"

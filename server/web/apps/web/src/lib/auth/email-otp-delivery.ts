@@ -23,15 +23,8 @@ import {
 
 const log = loggerFor('email-auth');
 export type EmailOtpPurpose = 'email-verification' | 'forget-password';
-/**
- * `sent`: under a synchronous transport the receiving server accepted it (or,
- * for password reset, it is handed to `after()`); under a queued transport it
- * is in the outbox. `skipped`: nothing was due (flag off, cooldown, no
- * eligible account). `failed`: a synchronous transport refused it.
- */
 export type AuthEmailOutcome = 'sent' | 'skipped' | 'failed';
 type AuthEmailRowOutcome = 'sent' | 'failed';
-/** A row this request queued, with the send-window admission it consumed. */
 interface QueuedAuthEmail {
   id: string;
   windowKey: string;
@@ -66,14 +59,10 @@ export async function queueAuthEmail(
   data: z.infer<typeof deliverySchema>['data'],
   expiresAt = new Date(Date.now() + 86_400_000),
 ): Promise<string> {
-  // Callers check the email-auth flag before opening the transaction, so no
-  // LaunchDarkly evaluation runs while the email lock is held.
   const id = randomUUID();
   await tx.authEmailDelivery.create({
     data: {
       id,
-      // On the app's clock, like every claim, so only a concurrent sender's
-      // claim can beat this request's own.
       nextAttemptAt: new Date(),
       expiresAt,
       ciphertext: await symmetricEncrypt({
@@ -85,7 +74,6 @@ export async function queueAuthEmail(
   return id;
 }
 
-/** Sends a row this process holds the claim on, then marks it sent. Throws on failure. */
 async function sendClaimedAuthEmail(
   id: string,
   ciphertext: string,
@@ -108,12 +96,6 @@ async function sendClaimedAuthEmail(
   });
 }
 
-/**
- * Claims, decrypts and sends one row with the outbox's guards. A row a
- * concurrent sender (the maintenance flush) claimed first is sent by that
- * sender only, and it keeps the row for its own retries; this call answers
- * `sent` for it unless the row is gone or expired.
- */
 export async function sendAuthEmailRow(
   id: string,
 ): Promise<AuthEmailRowOutcome> {
@@ -148,12 +130,6 @@ export async function sendAuthEmailRow(
   }
 }
 
-/**
- * The request path's outbox step. A queued transport (Pub/Sub) keeps the
- * bounded flush; under a synchronous one (SMTP, console) each request sends
- * only its own row, so one stalled server can't hold a request for up to 20
- * sends, and retries are left to the maintenance job.
- */
 export async function flushAuthEmailDeliveriesOnRequestPath(): Promise<void> {
   if (currentEmailDeliveryMode() === 'queued')
     return flushAuthEmailDeliveries();
@@ -162,14 +138,6 @@ export async function flushAuthEmailDeliveriesOnRequestPath(): Promise<void> {
   });
 }
 
-/**
- * Verification and existing-account mail a synchronous transport refused:
- * drop the row (the client is told to resend), give back the address's send
- * cooldown and daily count this attempt took, and flag the request so the
- * sign-up and sign-in after-hooks answer `EMAIL_DELIVERY_UNAVAILABLE`. The
- * per-IP request budget is never refunded, so an outage can't buy unlimited
- * attempts.
- */
 async function abandonFailedAuthEmail(
   email: string,
   queued: QueuedAuthEmail,
@@ -191,9 +159,7 @@ async function abandonFailedAuthEmail(
   try {
     const state = await emailAuthRequestState.get();
     state.verificationDeliveryFailed = true;
-  } catch {
-    // No request state: a caller outside a Better Auth endpoint.
-  }
+  } catch {}
 }
 
 async function sendOwnAuthEmail(
@@ -205,18 +171,14 @@ async function sendOwnAuthEmail(
   return outcome;
 }
 
-/** Next's `after()`, or the task awaited now when there is no request scope. */
 async function afterResponse(task: () => Promise<unknown>): Promise<void> {
   try {
     after(task);
     return;
-  } catch {
-    // `after` throws outside a request scope (scripts, direct callers).
-  }
+  } catch {}
   await task();
 }
 
-/** Retry the same opaque business key until publication succeeds or expires. */
 export async function flushAuthEmailDeliveries(): Promise<void> {
   if (!(await isEmailPasswordAuthEnabledForAnonymous())) return;
   const rows = await prisma.authEmailDelivery.findMany({
@@ -248,7 +210,6 @@ export async function flushAuthEmailDeliveries(): Promise<void> {
   });
 }
 
-/** Called only by signup's post-transaction bridge or password-validated signin. */
 export async function deliverEmailOtp(input: {
   email: string;
   type: string;
@@ -352,16 +313,12 @@ export async function deliverEmailOtp(input: {
     });
     if (queued && currentEmailDeliveryMode() === 'synchronous') {
       if (purpose === 'forget-password') {
-        // Reset stays neutral: sending after the response keeps its timing
-        // from depending on whether the address has an account. A failed
-        // reset row stays for the maintenance job until it expires.
         await afterResponse(() => sendAuthEmailRow(queued.id));
         outcome = 'sent';
       } else outcome = await sendOwnAuthEmail(email, queued);
     } else if (queued) outcome = 'sent';
     await flushAuthEmailDeliveriesOnRequestPath();
   } catch (error) {
-    // No delivery on reservation/storage failure; no account-dependent public errors.
     log.warn('auth_email_reservation_unavailable', {
       purpose,
       ...safeErrorMeta(error),
@@ -370,7 +327,6 @@ export async function deliverEmailOtp(input: {
   return outcome;
 }
 
-/** Sign-up for an address that has an account; fails like verification mail. */
 export async function notifyExistingAccount(
   email: string,
 ): Promise<AuthEmailOutcome> {
@@ -416,15 +372,12 @@ export async function notifyExistingAccount(
 
 export async function notifyPasswordChanged(userId: number): Promise<void> {
   try {
-    // Existing password-management paths run with the flag off; they stay
-    // silent until the flag is on and the worker templates are deployed.
     if (!(await isEmailPasswordAuthEnabledForAnonymous())) return;
     const user = await prisma.user.findUnique({ where: { id: userId } });
     if (!user || user.isAnonymous || user.isServiceAccount) return;
     const id = await prisma.$transaction((tx) =>
       queueAuthEmail(tx, user.email, 'password-changed', {}),
     );
-    // A failed notice stays for the maintenance job to retry.
     if (currentEmailDeliveryMode() === 'synchronous')
       await sendAuthEmailRow(id);
     await flushAuthEmailDeliveriesOnRequestPath();
@@ -464,7 +417,6 @@ export async function invalidateCredentialChallenges(
   });
 }
 
-/** Errors are returned out of the transaction so failed-attempt writes commit. */
 export async function consumeEmailOtp(input: {
   email: string;
   otp: string;

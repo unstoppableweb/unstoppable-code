@@ -30,24 +30,8 @@ import {
 import { consumeMemorySyncRateWindow } from './rate-window';
 import { readMemorySyncSettings } from './settings-service';
 
-/*
- * The memory sync routes' shared transport (CAN-5184, contract section 7.1).
- * Gates run in the contract's order: bearer authentication (401/403 as
- * elsewhere), the rollout flag (off: 404 with no body code), guest accounts
- * (`memory_account_ineligible`), the protocol version
- * (`memory_unsupported_protocol`), the account header
- * (`memory_account_mismatch`); then, for content writes, the content key
- * (503), the device session, sync being on for the account, and the device's
- * write rate. Route handlers stay thin: parse, call a service,
- * serialize.
- */
-
 const NO_STORE = 'private, no-store';
 
-/**
- * A usage push holds up to `usageDeltasMax` deltas of a file key, a count
- * and a time each; 512 bytes a delta leaves room for the longest key escaped.
- */
 export const MEMORY_SYNC_USAGE_REQUEST_MAX_BYTES =
   MEMORY_SYNC_LIMITS.usageDeltasMax * 512;
 
@@ -83,7 +67,6 @@ function checkCallerHeaders(
   }
 }
 
-/** Refuses with a retryable 503 when the content key is not configured. */
 export function assertMemorySyncEncryptionAvailable(): void {
   try {
     keyedHashHex('', 'memory-sync/availability');
@@ -103,11 +86,6 @@ function withNoStore(response: Response): Response {
   return response;
 }
 
-/**
- * Authenticates a memory sync request and runs `handle` behind the shared
- * gates. A `MemorySyncHttpError` from anywhere in `handle` becomes its wire
- * error; anything else propagates, so the platform answers 500.
- */
 export async function handleMemorySyncRequest(
   request: Request,
   handle: (caller: MemorySyncCaller) => Promise<Response>,
@@ -127,11 +105,6 @@ export async function handleMemorySyncRequest(
   }
 }
 
-/**
- * The content-write gates: the content key, the device session, sync on for
- * the account, and the device's write rate. Registration, settings and
- * deletion are not content writes and skip them.
- */
 export async function requireMemorySyncWriter(
   request: Request,
   caller: MemorySyncCaller,
@@ -161,7 +134,6 @@ export async function requireMemorySyncWriter(
   return { ...caller, session: session.session };
 }
 
-/** Reads a JSON body of at most `maxBytes` and parses it with `schema`. */
 export async function readMemorySyncBody<Schema extends z.ZodType>(
   request: Request,
   maxBytes: number,
@@ -189,7 +161,6 @@ export async function readMemorySyncBody<Schema extends z.ZodType>(
   return parsed.data;
 }
 
-/** An optional positive integer query parameter at most `max`. */
 export function memorySyncQueryInteger(
   request: Request,
   name: string,
@@ -212,7 +183,6 @@ export function memorySyncQueryInteger(
   return parsed;
 }
 
-/** An optional string query parameter of at most `maxLength` characters. */
 export function memorySyncQueryString(
   request: Request,
   name: string,
@@ -228,7 +198,6 @@ export function memorySyncQueryString(
   return value;
 }
 
-/** The empty success of release, usage, delete and purge. */
 export function memorySyncNoContent(): Response {
   return new Response(null, { status: 204 });
 }

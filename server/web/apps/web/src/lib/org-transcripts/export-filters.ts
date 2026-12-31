@@ -6,10 +6,6 @@ import {
 import { OrgTranscriptError } from './errors';
 import type { SessionSelectionFilters } from './session-selection';
 
-/**
- * `OrganizationTranscriptExport.filtersJson`, written and read only through
- * this schema. A row the worker can't parse fails permanently.
- */
 export const exportFiltersSchema = z.strictObject({
   version: z.literal(1),
   from: z.iso.datetime({ offset: true }),
@@ -27,7 +23,6 @@ type FilterInput = Pick<
   'from' | 'to' | 'memberUserId' | 'projectId' | 'model'
 >;
 
-/** Validates the server-enforced range rule and returns selection filters. */
 export function selectionFilters(input: FilterInput): SessionSelectionFilters {
   const problem = orgTranscriptRangeProblem(input);
   if (problem !== null) throw new OrgTranscriptError('invalid', problem);
@@ -60,7 +55,6 @@ export function toExportFilters(
   };
 }
 
-/** Null when the stored JSON doesn't parse. */
 export function parseExportFilters(value: unknown): ExportFilters | null {
   const parsed = exportFiltersSchema.safeParse(value);
   return parsed.success ? parsed.data : null;

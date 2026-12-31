@@ -24,22 +24,15 @@ import { ExternalLink } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { ProviderSourceRow } from './ProviderSourceRow';
 
-/** What a save or removal returned: done, or our sentence for why not. */
 export type ProviderKeyRowOutcome =
   | { readonly ok: true }
   | { readonly ok: false; readonly error: string };
 
 export interface ProviderKeyRowProps {
   readonly provider: ProviderKeyProvider;
-  /** The key's stored state, or `null` while it is being read. */
   readonly status: ProviderKeyStatus | null;
-  /**
-   * Saves the trimmed key. The host probes and stores it; the row clears its
-   * input once this resolves `ok`, and keeps it with the error otherwise.
-   */
   readonly onSave: (apiKey: string) => Promise<ProviderKeyRowOutcome>;
   readonly onRemove: () => Promise<ProviderKeyRowOutcome>;
-  /** Under the row's lines, such as a host note. */
   readonly children?: ReactNode;
 }
 
@@ -48,7 +41,6 @@ const PROVIDER_ROW: Record<
   {
     readonly name: string;
     readonly icon: ReactNode;
-    /** The provider's own page for creating a key, and what it's called. */
     readonly keyPage: { readonly url: string; readonly label: string };
   }
 > = {
@@ -63,8 +55,6 @@ const PROVIDER_ROW: Record<
   openai: {
     name: 'ChatGPT API key',
     icon: <CodexLogo className="size-4" aria-hidden />,
-    // The key comes from OpenAI's console, so the link names that site even
-    // though the row is named for ChatGPT.
     keyPage: {
       url: 'https://platform.openai.com/api-keys',
       label: 'Get a key from OpenAI Platform',
@@ -72,10 +62,6 @@ const PROVIDER_ROW: Record<
   },
 };
 
-/**
- * The row's name, such as "Claude API key": named by the product people
- * know (Claude, ChatGPT), not the company that issues the key.
- */
 export function providerKeyRowName(provider: ProviderKeyProvider): string {
   return PROVIDER_ROW[provider].name;
 }
@@ -91,7 +77,6 @@ function savedDescription(status: ProviderKeyStatus): string {
     status.keyHint === null
       ? 'Connected'
       : `Connected · ends in ${status.keyHint}`;
-  // A key whose models weren't listed still works; it just has no count.
   return status.modelsListed
     ? `${connected}. ${modelCountLine(status.modelCount)}`
     : `${connected}.`;
@@ -123,13 +108,6 @@ function statusTone(
   }
 }
 
-/**
- * One provider's own API key as a provider row: its status, then a masked
- * editor while a key is being entered. The typed key lives only in this
- * row's state until Save resolves, and is cleared on success, Cancel and
- * unmount; it never enters shared state. Settings › Model providers mounts
- * it today; the first-visit chooser can render it in its list.
- */
 export function ProviderKeyRow({
   provider,
   status,
@@ -163,9 +141,6 @@ export function ProviderKeyRow({
     setError(null);
     try {
       const outcome = await call();
-      // Applied whether or not the row is on screen: a desktop Settings page
-      // keeps it mounted and hidden, and shows it again with this state. The
-      // typed key must not stay in it after the save that used it.
       if (outcome.ok) {
         setKey('');
         setEditing(false);
@@ -192,9 +167,6 @@ export function ProviderKeyRow({
   };
 
   const stored = status !== null && status.status !== 'none';
-  // Offered while a key is missing, rejected or being typed; a working key
-  // needs no pointer to where keys come from. Hidden while the status loads,
-  // so a row with a saved key never flashes it.
   const showKeyPage = status !== null && (status.status !== 'saved' || editing);
   const control = editing ? undefined : status === null ? undefined : (
     <div className="flex items-center gap-2">
@@ -240,15 +212,11 @@ export function ProviderKeyRow({
             {showKeyPage && (
               <>
                 {' '}
-                {/* `accent`, not `inline`: the link follows a full sentence
-                    rather than sitting inside one. No `withIcon` either, so
-                    the label wraps like text on a narrow row. */}
                 <TextLink
                   href={row.keyPage.url}
                   data-testid={`${testId}-get-key`}
                 >
                   {row.keyPage.label}
-                  {/* A no-break space keeps the icon with the last word. */}
                   {'\u00a0'}
                   <ExternalLink
                     size={12}
@@ -269,7 +237,6 @@ export function ProviderKeyRow({
       >
         {editing && (
           <form
-            // Never recorded by session replay, input value included.
             className={`${REPLAY_BLOCK_CLASS} flex w-full flex-col gap-2`}
             onSubmit={(event) => {
               event.preventDefault();
@@ -285,8 +252,6 @@ export function ProviderKeyRow({
               autoComplete="off"
               spellCheck={false}
               value={key}
-              // Read-only, not disabled: disabling the focused field drops
-              // focus to the page when Enter saves.
               readOnly={busy !== null}
               {...(error !== null
                 ? { 'aria-invalid': true, 'aria-describedby': errorId }
@@ -337,13 +302,10 @@ export function ProviderKeyRow({
           errorSource="provider-key-remove"
           restoreFocusRef={editButtonRef}
           onCancel={() => {
-            // A failed removal's error belongs to the dialog, not the row.
             setError(null);
             setRemoveOpen(false);
           }}
           onConfirm={() =>
-            // On success the row drops back to Connect; on failure the dialog
-            // stays open with the reason.
             void run('remove', onRemove).then((removed) => {
               if (removed) setRemoveOpen(false);
             })

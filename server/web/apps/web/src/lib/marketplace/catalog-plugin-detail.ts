@@ -78,11 +78,6 @@ export async function loadCatalogPluginDetail(
               : 0,
     )
     .slice(0, 6);
-  // The desktop's rule, with the facet its row for this listing has: the
-  // listing's own app. So the other app's Native, read from the repository's
-  // other manifest, is dropped as the desktop replaces it with a converted
-  // copy. The facet has no details: the public ones leave out hooks, so a
-  // harness only they could rate shows no support label.
   const ownApp = officialMarketplaceProvider(marketplaceId);
   const harnessCompatibility =
     plugin.harnessCompatibility &&
@@ -156,8 +151,6 @@ export async function loadCatalogPluginDetail(
   };
 }
 
-/** Call only after a public share has been authorized. Misses are normal;
- * enrichment failures are diagnosed without exposing exception details. */
 export async function loadPluginShareCatalogDetail(
   brand: string,
   ref: unknown,

@@ -1,4 +1,3 @@
-// Per-instance, reset on restart, matching consumeMcpRateLimit's lifecycle.
 const MAX_ACTIVE_STREAMS = 8;
 const MAX_ACTIVE_STREAMS_PER_USER = 32;
 const MAX_STREAM_LIFETIME_MS = 30 * 60 * 1000;
@@ -56,9 +55,6 @@ export function acquireMcpStream(
         start(controller): void {
           onAbort = (): void => {
             void reader.cancel().catch((): void => {});
-            // Next skips AbortError when piping the response, so a client
-            // disconnect or lifetime expiry doesn't surface as "failed to pipe
-            // response".
             controller.error(
               new DOMException('MCP upstream stream aborted', 'AbortError'),
             );

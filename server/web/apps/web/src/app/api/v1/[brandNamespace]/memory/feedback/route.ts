@@ -10,6 +10,7 @@ import {
   getCurrentCanopyApiUser,
   organizationMemberships,
 } from '@/lib/canopy-api-auth';
+import { canopyApiRefusal } from '@/lib/canopy-api-refusal';
 import { requireBrandForRoute } from '@/lib/brand';
 import { v1Route } from '@/lib/observability/api-route';
 import { loggerFor } from '@/lib/logger';
@@ -80,7 +81,6 @@ function parseRequest(value: unknown): MemoryFeedbackRequest | null {
   }
   const comment =
     typeof rawComment === 'string' ? rawComment.trim() : undefined;
-  // A submission carrying neither a rating nor a comment records nothing.
   if (rating === undefined && comment === undefined) return null;
   return {
     organizationExternalId,
@@ -98,7 +98,7 @@ export const POST = v1Route(
     if (brandOrResponse instanceof Response) return brandOrResponse;
 
     const auth = await getCurrentCanopyApiUser(request);
-    if (!auth.ok) return errorResponse(auth.status, auth.error);
+    if (!auth.ok) return canopyApiRefusal(auth);
 
     let body: MemoryFeedbackRequest | null;
     try {
@@ -109,10 +109,6 @@ export const POST = v1Route(
     if (body === null)
       return errorResponse(400, 'Invalid memory feedback request');
 
-    // Mirror the search route's no-oracle stance: non-members and orgs without
-    // the memory capability get the same 200 {recorded:false} an unknown fact
-    // id produces, so this endpoint cannot probe membership or fact existence
-    // across organizations.
     const membership = organizationMemberships(auth.user).find(
       (organization) => organization.externalId === body.organizationExternalId,
     );
@@ -158,7 +154,7 @@ export const GET = v1Route(
     if (brandOrResponse instanceof Response) return brandOrResponse;
 
     const auth = await getCurrentCanopyApiUser(request);
-    if (!auth.ok) return errorResponse(auth.status, auth.error);
+    if (!auth.ok) return canopyApiRefusal(auth);
 
     const url = new URL(request.url);
     const organizationExternalId = url.searchParams.get(

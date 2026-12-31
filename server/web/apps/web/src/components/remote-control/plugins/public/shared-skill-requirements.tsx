@@ -13,11 +13,6 @@ const KIND_LABELS: Record<SkillDependency['kind'], string> = {
   plugin: 'Plugin',
 };
 
-/**
- * "Requires" chips for a public skill share: the MCP servers and plugins the
- * pinned skill content references. Renders nothing when the skill has no
- * detected dependencies so dependency-free shares look exactly as before.
- */
 export function SharedSkillRequirements({
   dependencies,
 }: SharedSkillRequirementsProps): JSX.Element | null {

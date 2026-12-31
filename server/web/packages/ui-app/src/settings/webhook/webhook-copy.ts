@@ -1,8 +1,5 @@
 import type { WebhookTokenCreateRefusal } from '@canopy/protocol/settings/account-webhook-tokens';
 
-// Message webhook dialogs in Settings → Connections → Webhooks (CAN-9006,
-// design review 2026-12-03; rows moved to Webhooks on 2026-12-05).
-
 export const WEBHOOK_CREATE_TOKEN_LABEL = 'Create token';
 export const WEBHOOK_TURN_ON_TEXT =
   'Messages sent with a token for this computer wait until it listens.';
@@ -27,7 +24,6 @@ export const WEBHOOK_REVOKE_LABEL = 'Revoke';
 export const WEBHOOK_REVOKE_TEXT =
   "Anything using this token stops working right away. You can't undo this.";
 
-/** Revoke's confirmation title, naming the token. */
 export function webhookRevokeTitle(name: string): string {
   return `Revoke "${name}"?`;
 }
@@ -36,7 +32,6 @@ function ago(count: number, unit: string): string {
   return `${count} ${unit}${count === 1 ? '' : 's'} ago`;
 }
 
-/** When a token was last used, in everyday words. */
 export function webhookLastUsedText(
   lastUsedAt: string | null,
   now: number = Date.now(),
@@ -66,7 +61,6 @@ export function webhookCreateRefusalText(
   }
 }
 
-/** The shown-once dialog's example request; the token stays elided. */
 export function webhookCurlExample(sendUrl: string): string {
   return [
     `curl -X POST ${sendUrl} \\`,

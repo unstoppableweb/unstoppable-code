@@ -17,11 +17,6 @@ function json(value: unknown, status = 200): Response {
   });
 }
 
-/**
- * `POST /api/v1/mcp-connections/desktop` (CAN-6176): "Allow in cloud chats"
- * for one of this desktop's servers. Only a desktop key may call it, so the
- * key that records the row is the desktop that serves it.
- */
 export async function desktopConnectionRoute(
   request: Request,
 ): Promise<Response> {

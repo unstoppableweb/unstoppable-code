@@ -1,13 +1,3 @@
-/*
- * `/blog` lander, archive pages and search results. The hero eyebrow and
- * heading come from the shared marketing sheet (`.pageHero`, which also scopes
- * the `--um-accent-*` tokens); this module owns the sections below it.
- *
- * Two classes where a link sets its ink: the landing sheet's `.root a` resets
- * link color to inherit.
- */
-
-/* Two lines at full width rather than the shared hero's three. */
 h1.heroHeading {
   max-width: 920px;
 }
@@ -18,8 +8,6 @@ h1.heroHeading {
   color: var(--fg-tertiary);
   text-wrap: pretty;
 }
-
-/* Browse row under the search field */
 
 .browse {
   display: flex;
@@ -88,8 +76,6 @@ h1.heroHeading {
 .pager .moreLink:hover {
   color: var(--um-accent-text, var(--fg-accent));
 }
-
-/* Featured guides: lead story and the column beside it */
 
 .featured {
   display: grid;
@@ -190,8 +176,6 @@ h1.heroHeading {
   margin-top: 18px;
 }
 
-/* Sections after the featured guides */
-
 .section {
   margin-top: 96px;
 }
@@ -217,8 +201,6 @@ h1.heroHeading {
   color: var(--fg-tertiary);
   font-size: var(--text-s);
 }
-
-/* Product update cards */
 
 .cards {
   display: grid;
@@ -256,8 +238,6 @@ h1.heroHeading {
 .card:hover .cardTitle {
   color: var(--um-accent-text, var(--fg-accent));
 }
-
-/* All posts: dense rows */
 
 .rows,
 .results {
@@ -325,8 +305,6 @@ h1.heroHeading {
   font-size: var(--text-xs);
 }
 
-/* Pagination under a list (the archive's own and the results') */
-
 .section nav[aria-label='Blog pagination'],
 .pager {
   display: flex;
@@ -336,8 +314,6 @@ h1.heroHeading {
   margin-top: 28px;
   font-size: var(--text-s);
 }
-
-/* Search results */
 
 .resultsHead {
   display: flex;
@@ -431,8 +407,6 @@ h1.heroHeading {
   color: var(--um-accent-text, var(--fg-accent));
   text-decoration: none;
 }
-
-/* Focus rings for every link this module styles */
 
 .browseLink:focus-visible,
 .moreLink:focus-visible,

@@ -13,12 +13,6 @@ export const metadata: Metadata = { title: WEB_MEMORY_PAGE_TITLE };
 
 const MEMORY_PATH = '/portal/memory';
 
-/**
- * Memory (CAN-5193): the signed-in person's memory synced from their
- * devices. It needs no paired desktop, so it applies only the protected-route
- * gate and the memory sync rollout its routes also check. The page is keyed
- * by account, so another account never reuses its state.
- */
 export default async function PortalMemoryPage(): Promise<JSX.Element> {
   const requestHeaders = await headers();
   const user = await requireProtectedRouteUser({

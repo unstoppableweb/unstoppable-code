@@ -1,12 +1,3 @@
-/*
- * The marketing login screen (Daniil, 2026-12-02), ported from the home
- * redesign lab (`login-lab.css`). Every space is a multiple of 4.
- */
-
-/* Centred on the viewport, not just the space under the header: the bottom
- * padding carries the header's 65 as well, so the form's middle lands on the
- * window's middle. At least 24 clear above and below; a form taller than the
- * window grows the page. */
 .stage {
   display: flex;
   box-sizing: border-box;
@@ -29,16 +20,11 @@
   text-wrap: pretty;
 }
 
-/* Selected text inverts, as on the landing pages. */
 .column ::selection {
   background: var(--fg-primary);
   color: var(--bg-base);
 }
 
-/* The title on the column's left edge (Daniil, 2026-12-02: "left align
- * titles, not center"), in the changelog's title style (Daniil, 2026-12-02:
- * "same title style we used for changelog"): the display Heading at 32/40
- * (2026-12-02: was 36/44), weight 400, no extra tracking. */
 .title h1 {
   margin: 0;
   font-size: 32px;
@@ -63,8 +49,6 @@
   gap: 24px;
 }
 
-/* The SSO host's one line, larger (18/28 in Inter's display cut), and its
- * one action 24 under it. */
 .message > p {
   margin: 0;
   color: var(--fg-primary);

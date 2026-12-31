@@ -8,7 +8,6 @@ import { loadCatalogPluginDetail } from '../catalog-plugin-detail';
 import { loadMarketplaceCatalog } from '../marketplace-catalog';
 
 const sha = 'a'.repeat(64);
-// Prod shape: a synced system plugin whose nullable harnessCompatibility column is null.
 const row = {
   systemKey: 'claude-plugins-official',
   displayName: 'Claude plugins',
@@ -79,7 +78,6 @@ beforeEach(() => {
 jest.mock('@/lib/feature-flags/plugin-marketplaces', () => ({
   isCloudPluginMarketplacesEnabled: () => Promise.resolve(true),
 }));
-// Guests never reach the account lanes; stub them so the auth graph isn't loaded.
 jest.mock('@/lib/plans/plan-web-session', () => ({
   getCanopyApiUserForWebSession: () => Promise.reject(new Error('guest only')),
 }));
@@ -121,8 +119,6 @@ jest.mock('@/lib/public-share-directory', () => ({
     Promise.resolve({ agents: true, projectTemplates: true }),
 }));
 
-// CAN-6807 added a nullable column; plugins synced before it made every
-// /portal/plugins page throw "Marketplace view must contain only JSON values".
 test('a synced plugin with no harness compatibility renders the catalog view', async () => {
   const view = await loadMarketplaceCatalog(
     { kind: 'guest' },
@@ -136,10 +132,6 @@ test('a synced plugin with no harness compatibility renders the catalog view', a
   expect(Object.values(plugin ?? {})).not.toContain(undefined);
 });
 
-// CAN-9979: both publisher manifests are in the repository, so ingestion
-// rates Claude, Codex and Cursor Native. A desktop row from one app's
-// official marketplace has only that app's facet and loads a converted copy
-// for the other; the plugin page must show the desktop's label or none.
 const skill = { name: 'review', description: 'Reviews', path: 'skills/review' };
 const hook = { event: 'PreToolUse', hookType: 'command', command: 'check' };
 const ingested: HarnessCompatibility = {
@@ -170,7 +162,6 @@ const dualRow = (systemKey: string) => ({
     },
   ],
 });
-// The same plugin as the desktop scans it, hook included.
 const scanned: PluginDetails = {
   skills: [skill],
   commands: [],

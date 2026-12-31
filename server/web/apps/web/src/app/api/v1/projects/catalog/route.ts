@@ -14,11 +14,6 @@ import {
 
 export const dynamic = 'force-dynamic';
 
-/**
- * The desktop's catalog read. The page `revision` doubles as the ETag so a
- * refresh with `If-None-Match` costs one query and no payload when nothing
- * changed. Never cached by intermediaries: the body is per user.
- */
 export const GET = v1Route(
   'projects/catalog',
   async (request: Request): Promise<Response> => {

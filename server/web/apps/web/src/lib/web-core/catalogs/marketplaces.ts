@@ -1,13 +1,3 @@
-// ---------------------------------------------------------------------------
-// Cloud plugin marketplaces on the web core (CAN-6924 B6a).
-//
-// `core.catalog.marketplace.list`, `.sync` and `.delete` serve what
-// `/api/cloud/plugin-marketplaces` serves, through the same service, caller
-// context and rollout flag. A sync that fails after claiming its generation
-// answers a `failed` result with that generation; the route answers it as a
-// 422 whose body carries it. The desktop does not serve them.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   CORE_CATALOG_MARKETPLACE_INSTRUCTION_DEFINITIONS,
@@ -28,7 +18,6 @@ import {
 import { loaderRequest, signedIn } from '@/lib/web-core/catalogs/operations';
 import { isCloudPluginMarketplacesEnabled } from '@/lib/feature-flags/plugin-marketplaces';
 
-/** Loaded on first call, as the catalog reads load theirs. */
 async function cloud() {
   const [service, request, spec] = await Promise.all([
     import('@/lib/plugin-marketplaces/marketplace-service'),
@@ -42,16 +31,11 @@ type Service = Awaited<ReturnType<typeof cloud>>;
 type View = Awaited<ReturnType<Service['listPluginMarketplaces']>>[number];
 type SyncResult = Awaited<ReturnType<Service['syncOwnedPluginMarketplace']>>;
 
-/**
- * A signed-in browser, with the route's rollout flag on. A desktop key keeps
- * its own path, `/api/v1`, which only reaches the user's own marketplaces.
- */
 const available = async (session: WebCoreSession): Promise<boolean> =>
   session.auth.kind === 'browser' &&
   signedIn(session) &&
   (await isCloudPluginMarketplacesEnabled());
 
-/** The caller the route resolves: the session user under the request's brand. */
 async function callerOf(session: WebCoreSession) {
   const { resolveCapabilityProducerContext } = await cloud();
   const context = await resolveCapabilityProducerContext(
@@ -70,7 +54,6 @@ const notFound = () =>
     code: 'core.catalog.marketplaceNotFound',
   });
 
-/** The service's refusal as its typed error; anything else stays internal. */
 async function refusal(
   error: unknown,
   invalid?: CanopyOperationCode,
@@ -86,7 +69,6 @@ async function refusal(
     throw refuse('invalid_argument', error.message, {
       ...(invalid === undefined ? {} : { code: invalid }),
     });
-  // A concurrent registration of the source that vanished before it was read.
   if (error.status === 409) throw refuse('conflict', error.message);
   if (error.status === 422)
     throw refuse('failed_precondition', error.message, {
@@ -179,7 +161,6 @@ function marketplaceOf(view: View): CatalogMarketplace {
   };
 }
 
-/** `audited`: each plugin's audit, which sync serves only at revision 2. */
 function syncOf(result: SyncResult, audited: boolean): CatalogMarketplaceSync {
   return {
     status: result.status,
@@ -199,8 +180,6 @@ function syncOf(result: SyncResult, audited: boolean): CatalogMarketplaceSync {
       mcpOnly: plugin.mcpOnly,
       sourceUrl: plugin.sourceUrl,
       license: plugin.license,
-      // Advisory: an audit the schema would refuse is dropped, never the
-      // committed sync it describes.
       ...(audited
         ? { securityAudit: parseSecurityAudit(plugin.securityAudit) }
         : {}),
@@ -215,7 +194,6 @@ const list = defineWebCoreOperation(
   async ({ session, params }) => {
     const caller = await callerOf(session);
     const { listPluginMarketplaces } = await cloud();
-    // The route's `shareScope` query, which the service reads.
     const query = new URLSearchParams();
     if (params.scope?.kind === 'personal') query.set('shareScope', 'private');
     if (params.scope?.kind === 'organization') {
@@ -260,7 +238,6 @@ const sync = defineWebCoreOperation(
         params.revision === CORE_CATALOG_MARKETPLACE_SYNC_SCHEMA_REVISION,
       );
     } catch (error) {
-      // Failed after its claim: the generation is the cleanup's new token.
       if (
         error instanceof PluginMarketplaceServiceError &&
         error.syncGeneration !== undefined
@@ -306,7 +283,6 @@ const add = defineWebCoreOperation(
         sync: syncOf(added.sync, true),
       };
     } catch (error) {
-      // Failed after its claim: the generation is the cleanup's token.
       if (
         error instanceof PluginMarketplaceServiceError &&
         error.syncGeneration !== undefined &&
@@ -353,7 +329,6 @@ const remove = defineWebCoreOperation(
   available,
 );
 
-/** A result outside its schema fails as `internal` and is never forwarded. */
 function checked(operation: WebCoreDomainOperation): WebCoreDomainOperation {
   const { definition } = operation;
   if (!('result' in definition)) return operation;

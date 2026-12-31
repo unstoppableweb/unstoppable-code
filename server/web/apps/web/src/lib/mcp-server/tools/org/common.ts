@@ -12,10 +12,8 @@ import type {
 const CANONICAL_UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
-/** Canonical lowercase external UUID (organization, member, project, cursor). */
 export const canonicalUuidSchema = z.string().regex(CANONICAL_UUID_PATTERN);
 
-/** An explicit organization target; never inferred from membership order. */
 export const organizationIdSchema = canonicalUuidSchema;
 
 export const organizationRoleWireSchema = z.enum(['owner', 'admin', 'member']);
@@ -38,11 +36,6 @@ export type ResolvedOrganization = Extract<
   { ok: true }
 >['organization'];
 
-/**
- * Resolves an organization for a read tool through the live MCP policy:
- * membership, connection selection, role floor, the owner's organization
- * policy. Personal is refused unless allowed.
- */
 export async function resolveOrgRead(
   context: ServerAuthorizedToolContext,
   organizationId: string,
@@ -68,21 +61,14 @@ export async function resolveOrgRead(
   return resolved;
 }
 
-/** A client-chosen replay key: 1–128 printable ASCII characters, no spaces. */
 export const idempotencyKeySchema = z.string().regex(/^[\x21-\x7e]{1,128}$/);
 
-/** The confirmation-page resolver every organization-targeted write declares. */
 export const ORGANIZATION_TARGET_RESOLVER = {
   argument: 'organizationId',
   resourceKind: 'organization',
   resolution: 'server_authoritative',
 } as const satisfies ServerTargetResolver;
 
-/**
- * Resolves an ordinary organization for a write tool through the live MCP
- * policy, including the owner's policy for writes (read only refuses).
- * Personal is never a write target here.
- */
 export async function resolveOrgWrite(
   context: ServerAuthorizedToolContext,
   organizationId: string,
@@ -107,7 +93,6 @@ export async function resolveOrgWrite(
   return resolved;
 }
 
-/** Resolves an ordinary organization for a destructive organization action. */
 export async function resolveOrgDestructive(
   context: ServerAuthorizedToolContext,
   organizationId: string,
@@ -132,7 +117,6 @@ export async function resolveOrgDestructive(
   return resolved;
 }
 
-/** The confirmation target for a resolved organization. */
 export function organizationConfirmationTarget(
   organization: ResolvedOrganization,
 ): ResolvedConfirmationTarget {

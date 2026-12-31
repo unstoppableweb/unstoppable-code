@@ -1,23 +1,22 @@
-// CAN-6215 (cloud pipelines CP-27): cloud Environments and the hosted secrets
-// one runner incarnation receives. Variables at user, organization and
-// project scope are envelope-encrypted at rest and shown with every secret
-// as its reference; only owners and admins change an organization's. For a
-// run, the web core stages each incarnation's secrets in its bootstrap
-// activation as one one-shot grant, records which secrets it read with
-// fingerprints only, keeps nothing but a value-free digest of the
-// activation, and hands the redaction guard every value it carries. The
-// Linear key a person saves reaches their own runs as <BRAND>_LINEAR_API_KEY.
-// The stores are in memory; the encryption and the services are the real ones.
-jest.mock('@/lib/prisma', () => ({ prisma: {} }));
+const mockFindUser = jest.fn();
+jest.mock('@/lib/prisma', () => ({
+  prisma: { user: { findUnique: (query: unknown) => mockFindUser(query) } },
+}));
+const mockVariation = jest.fn();
+jest.mock('@/lib/feature-flags/server', () => ({
+  variation: (key: string, context: unknown) => mockVariation(key, context),
+}));
 jest.mock('@/lib/web-core/chat', () => ({ WEB_CORE_CHAT_HANDLERS: {} }));
 jest.mock('@/lib/feature-flags/cloud-pipelines', () => ({
   isCloudPipelinesEnabledFor: () => Promise.resolve(true),
 }));
-// A configured cloud runtime: without Agentic Core the cloud pipeline flag
-// reads off whatever the rollout says (CAN-7958).
 jest.mock('@/lib/agentic-core/config', () => ({
   ...jest.requireActual<object>('@/lib/agentic-core/config'),
   isAgenticCoreConfigured: () => true,
+}));
+const mockJiraOffered = jest.fn(() => Promise.resolve(true));
+jest.mock('@/lib/feature-flags/issue-tracker-choice', () => ({
+  isIssueTrackerChoiceEnabledForBrowserUser: () => mockJiraOffered(),
 }));
 const mockReceipts: unknown[] = [];
 jest.mock('@/lib/web-core/idempotency', () => ({
@@ -32,13 +31,13 @@ jest.mock('@/lib/web-core/idempotency', () => ({
     return run(mockTransaction);
   },
 }));
-/** The transaction the receipt commits in; the credential write must use it. */
 const mockTransaction = { kind: 'receipt-transaction' };
 
 import { randomUUID } from 'node:crypto';
 import {
   CORE_INSTRUCTION_DEFINITIONS,
   CORE_QUERY_DEFINITIONS,
+  encodeJiraConnections,
   type CloudEnvironmentScope,
   type OperationOwner,
 } from '@canopy/protocol/canopy-core';
@@ -54,18 +53,24 @@ import {
   type CloudEnvironmentCaller,
 } from '../cloud-environments';
 import { WEB_CORE_CLOUD_ENVIRONMENT_OPERATIONS } from '../cloud-environment-operations';
-import { readCloudIntegrationCredential } from '../cloud-integration-credentials';
+import {
+  readCloudIntegrationCredential,
+  saveCloudIntegrationCredential,
+} from '../cloud-integration-credentials';
 import {
   CloudRunSecretsError,
   cloudRunSecretFingerprint,
   cloudRunnerActivationDigest,
+  resolveCloudRunSecrets,
   stageCloudRunSecrets,
+  type ResolveCloudRunSecretsInput,
   type StageCloudRunSecretsInput,
 } from '../cloud-run-secrets';
 import {
   CLOUD_INTEGRATION_CREDENTIAL_DEPS,
   WEB_CORE_INTEGRATION_CREDENTIAL_OPERATIONS,
 } from '../integration-credentials';
+import type { WebCoreAuth } from '../connections';
 import { WebCoreStaleLeaseEpochError } from '../run-records';
 import {
   ACME_TOKEN,
@@ -73,6 +78,9 @@ import {
   BOB,
   CAROL,
   FENCE,
+  JIRA_CONNECTION,
+  JIRA_KEY,
+  JIRA_TOKEN,
   LINEAR_KEY,
   MemoryAudit,
   MemoryCredentialStore,
@@ -102,6 +110,9 @@ beforeEach(() => {
   credentials = new MemoryCredentialStore();
   audit = new MemoryAudit();
   mockReceipts.length = 0;
+  mockJiraOffered.mockReset().mockResolvedValue(true);
+  mockFindUser.mockReset();
+  mockVariation.mockReset();
   CLOUD_INTEGRATION_CREDENTIAL_DEPS.store = credentials;
 });
 
@@ -147,10 +158,8 @@ describe('cloud Environments', () => {
       },
       { key: 'EMPTY_SECRET', secret: true, value: '' },
     ]);
-    // At rest: neither the secret nor the public value is readable.
     expect(store.dump()).not.toContain(ACME_TOKEN);
     expect(store.dump()).not.toContain(PUBLIC_VALUE);
-    // The envelope opens only under its own scope and revision.
     const row = store.rows.get('user:u-1');
     if (!row) throw new Error('not stored');
     expect(() =>
@@ -191,7 +200,6 @@ describe('cloud Environments', () => {
     expect(staged.activation.secrets?.entries).toEqual([
       expect.objectContaining({ value: ACME_TOKEN }),
     ]);
-    // Another slot's reference, or one for a public variable, keeps nothing.
     for (const variables of [
       [{ key: 'OTHER', secret: true, value: ref }],
       [{ key: 'ACME_TOKEN', secret: false, value: ref }],
@@ -252,7 +260,6 @@ describe('cloud Environments', () => {
         error: { code: 'core.cloudEnvironment.scopeNotFound' },
       });
     }
-    // A Personal project is its owner's alone; an unknown one does not exist.
     await expect(
       save(ALICE, { kind: 'project', projectId: PERSONAL_PROJECT }, []),
     ).resolves.toMatchObject({ revision: 0 });
@@ -283,7 +290,6 @@ describe('cloud Environments', () => {
         },
       }),
     ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
-    // 17 values of 16 KiB pass one by one, but not as one environment.
     await expect(
       outcome(
         save(
@@ -349,9 +355,7 @@ describe("a person's Linear key for cloud runs", () => {
     await expect(
       readCloudIntegrationCredential(credentials, 'u-1', 'linear.apiToken'),
     ).resolves.toBe(LINEAR_KEY);
-    // The write commits in the receipt's transaction.
     expect(credentials.transactions).toEqual([mockTransaction]);
-    // The receipt digest is over a keyed MAC, never the key itself.
     expect(JSON.stringify(mockReceipts)).not.toContain(LINEAR_KEY);
     expect(mockReceipts).toEqual([
       {
@@ -368,7 +372,6 @@ describe("a person's Linear key for cloud runs", () => {
     expect(credentials.rows.size).toBe(0);
   });
 
-  // CAN-10232: create-if-absent is the daemon's PAT seed; this store only replaces.
   it('refuses a create-if-absent set without storing anything', async () => {
     await expect(
       set({
@@ -384,7 +387,6 @@ describe("a person's Linear key for cloud runs", () => {
     expect(credentials.rows.size).toBe(0);
   });
 
-  // `configured` means the slot holds the value as entered, not a valid key.
   it('accepts a whitespace-only key and stores it as entered, untrimmed', async () => {
     await expect(
       set({
@@ -442,23 +444,251 @@ describe("a person's Linear key for cloud runs", () => {
   });
 });
 
+async function saveJira(
+  secret: string,
+  providerId = 'jira',
+  idempotencyKey: string = randomUUID(),
+): Promise<unknown> {
+  return WEB_CORE_INTEGRATION_CREDENTIAL_OPERATIONS[
+    'core.integration.issueTracker.credential.save'
+  ].handle({
+    session: webCoreTestSession(1),
+    params: { providerId, secret, _meta: { idempotencyKey } },
+  });
+}
+
+describe("a person's Jira connections for cloud runs (CAN-11062)", () => {
+  const saved = (): Promise<string | null> =>
+    readCloudIntegrationCredential(credentials, 'u-1', 'jira.apiToken');
+
+  it('stores them encrypted beside the Linear key, and removes only them, even once Jira is off', async () => {
+    await WEB_CORE_INTEGRATION_CREDENTIAL_OPERATIONS[
+      'core.integration.credential.set'
+    ].handle({
+      session: webCoreTestSession(1),
+      params: {
+        credentialKind: 'linear.apiToken',
+        secret: LINEAR_KEY,
+        _meta: { idempotencyKey: 'linear' },
+      },
+    });
+    mockReceipts.length = 0;
+    await expect(saveJira(JIRA_KEY)).resolves.toEqual({ configured: true });
+    await expect(saved()).resolves.toBe(JIRA_KEY);
+    expect(mockReceipts).toEqual([
+      { providerId: 'jira', secret: expect.stringMatching(/^[0-9a-f]{64}$/) },
+    ]);
+    const kept = JSON.stringify([...credentials.rows.values()]);
+    for (const value of [JIRA_TOKEN, 'ada@acme.example', LINEAR_KEY])
+      expect(kept).not.toContain(value);
+    mockJiraOffered.mockResolvedValue(false);
+    await expect(saveJira('  ')).resolves.toEqual({ configured: false });
+    expect(mockReceipts.at(-1)).toEqual({ providerId: 'jira', secret: null });
+    expect(credentials.transactions).toEqual(
+      Array.from({ length: 3 }, () => mockTransaction),
+    );
+    await expect(saved()).resolves.toBeNull();
+    await expect(
+      readCloudIntegrationCredential(credentials, 'u-1', 'linear.apiToken'),
+    ).resolves.toBe(LINEAR_KEY);
+  });
+
+  it('refuses a save while Jira is off, a value that is no list of sites, and another tracker', async () => {
+    mockJiraOffered.mockResolvedValue(false);
+    await expect(outcome(saveJira(JIRA_KEY))).resolves.toMatchObject({
+      error: { kind: 'capability_unavailable' },
+    });
+    mockJiraOffered.mockResolvedValue(true);
+    for (const secret of [
+      JIRA_TOKEN,
+      '{"version":2,"connections":[]}',
+      ...['jira.acme.example', 'acme.atlassian.net.example'].map((site) =>
+        JIRA_KEY.replaceAll(JIRA_CONNECTION.site, site),
+      ),
+      ...[
+        { token: 'short' },
+        { token: 'mock-jira-token-\ud800' },
+        { email: 'ada' },
+      ].map((change) =>
+        encodeJiraConnections([
+          JIRA_CONNECTION,
+          { ...JIRA_CONNECTION, site: 'other.atlassian.net', ...change },
+        ]),
+      ),
+    ]) {
+      const refused = await outcome(saveJira(secret));
+      expect(refused).toMatchObject({ error: { kind: 'invalid_argument' } });
+      expect(JSON.stringify(refused)).not.toContain(JIRA_TOKEN);
+    }
+    for (const providerId of ['linear', 'acme-tracker'])
+      await expect(
+        outcome(saveJira(LINEAR_KEY, providerId)),
+      ).resolves.toMatchObject({ error: { kind: 'capability_unavailable' } });
+    expect(credentials.rows.size).toBe(0);
+    expect(mockReceipts).toEqual([]);
+  });
+
+  it('lets only a signed-in person’s own app save them', async () => {
+    const { webCoreGrants } = await import('../manifest');
+    const { definition } =
+      WEB_CORE_INTEGRATION_CREDENTIAL_OPERATIONS[
+        'core.integration.issueTracker.credential.save'
+      ];
+    const allowed = (auth?: WebCoreAuth): boolean =>
+      definition.requiredGrants.every((grant) =>
+        webCoreGrants('user:u-1', auth).has(grant),
+      );
+    expect(allowed({ kind: 'browser', sessionId: 1 })).toBe(true);
+    expect(allowed({ kind: 'desktop-key', userApiKeyId: 3 })).toBe(true);
+    for (const auth of [
+      undefined,
+      { kind: 'agent-chat', chatId: 'c-1' },
+      { kind: 'agent-connection', agentConnectionId: 1 },
+      { kind: 'cloud-run', executionId: 'e-1' },
+    ] satisfies (WebCoreAuth | undefined)[])
+      expect(allowed(auth)).toBe(false);
+  });
+
+  it('hands them to the person’s runs as their own secret, recorded as Jira, with every form of each token masked', async () => {
+    await saveJira(JIRA_KEY);
+    const staged = await stage();
+    expect(staged.bindings).toEqual([
+      {
+        name: 'CANOPY_JIRA_API_KEY',
+        source: { kind: 'integration-token', provider: 'jira' },
+      },
+    ]);
+    expect(
+      staged.activation.secrets?.entries.map(({ value }) => value),
+    ).toEqual([JIRA_KEY]);
+    expect(audit.batches.flatMap(({ reads }) => reads)).toEqual([
+      {
+        name: 'CANOPY_JIRA_API_KEY',
+        fingerprint: staged.fingerprints[0]?.fingerprint,
+        source: 'jira',
+        scopeKey: null,
+      },
+    ]);
+    const basic = Buffer.from(
+      `${JIRA_CONNECTION.email}:${JIRA_TOKEN}`,
+    ).toString('base64');
+    for (const value of [
+      JIRA_KEY,
+      JIRA_TOKEN,
+      JSON.stringify(JIRA_TOKEN).slice(1, -1),
+      encodeURIComponent(JIRA_TOKEN),
+      `Basic ${basic}`,
+    ])
+      expect(staged.guard.carriesSecret({ text: `x ${value} y` })).toBe(true);
+    expect(staged.guard.carriesSecret({ text: JIRA_CONNECTION.site })).toBe(
+      false,
+    );
+    expect(
+      JSON.stringify([audit.batches, staged.fingerprints, staged.bindings]),
+    ).not.toContain(JIRA_TOKEN);
+  });
+
+  it('hands over nothing for an organization’s run, while Jira is off, or when the saved value can’t be read', async () => {
+    await saveJira(JIRA_KEY);
+    const names = async (owner = personal('u-1')): Promise<string[]> =>
+      (await stage({ owner })).bindings.map(({ name }) => name);
+    await expect(names()).resolves.toEqual(['CANOPY_JIRA_API_KEY']);
+    await expect(names({ kind: 'organization', id: ORG })).resolves.toEqual([]);
+    await expect(names(personal('u-2'))).resolves.toEqual([]);
+    mockJiraOffered.mockResolvedValue(false);
+    await expect(names()).resolves.toEqual([]);
+    mockJiraOffered.mockResolvedValue(true);
+    await saveCloudIntegrationCredential(
+      credentials,
+      'u-1',
+      'jira.apiToken',
+      '{"version":2,"connections":[]}',
+    );
+    await expect(names()).resolves.toEqual([]);
+  });
+
+  it('leaves a run its other keys when the saved connections can’t be decrypted', async () => {
+    await saveJira(JIRA_KEY);
+    await saveCloudIntegrationCredential(
+      credentials,
+      'u-1',
+      'linear.apiToken',
+      LINEAR_KEY,
+    );
+    const sealed = credentials.rows.get('u-1:jira.apiToken');
+    if (sealed === undefined) throw new Error('Nothing was saved.');
+    for (const damaged of [
+      { ...sealed, secretEnc: sealed.secretEnc.slice(0, 40) },
+      { ...sealed, keyVersion: 'v99' },
+      credentials.rows.get('u-1:linear.apiToken') ?? sealed,
+    ]) {
+      credentials.rows.set('u-1:jira.apiToken', damaged);
+      const staged = await stage({ owner: personal('u-1') });
+      expect(staged.bindings.map(({ name }) => name)).toEqual([
+        'CANOPY_LINEAR_API_KEY',
+      ]);
+    }
+  });
+
+  it('asks whether Jira is on only for a person who saved connections', async () => {
+    mockJiraOffered.mockRejectedValue(new Error('The database is away.'));
+    await expect(stage({ owner: personal('u-1') })).resolves.toMatchObject({
+      bindings: [],
+    });
+    expect(mockJiraOffered).not.toHaveBeenCalled();
+  });
+
+  it('takes the flag’s answer for the run’s own person, and none for a person who is gone', async () => {
+    const { isIssueTrackerChoiceEnabledForUser } = jest.requireActual<
+      typeof import('@/lib/feature-flags/issue-tracker-choice')
+    >('@/lib/feature-flags/issue-tracker-choice');
+    mockFindUser.mockResolvedValue(null);
+    await expect(isIssueTrackerChoiceEnabledForUser('u-1')).resolves.toBe(
+      false,
+    );
+    expect(mockVariation).not.toHaveBeenCalled();
+    mockFindUser.mockResolvedValue({
+      externalId: 'u-1',
+      email: 'ada@acme.example',
+      name: null,
+      role: null,
+      organizationUsers: [],
+      organizationTeamUsers: [],
+    });
+    for (const on of [true, false]) {
+      mockVariation.mockResolvedValue(on);
+      await expect(isIssueTrackerChoiceEnabledForUser('u-1')).resolves.toBe(on);
+      expect(mockVariation).toHaveBeenLastCalledWith(
+        'canopy-desktop-issue-tracker-jira',
+        expect.objectContaining({ kind: 'user', key: 'u-1' }),
+      );
+    }
+  });
+});
+
 function personal(userExternalId: string): OperationOwner {
   return { kind: 'principal', id: `user:${userExternalId}` };
 }
 
-function stage(
-  overrides: Partial<StageCloudRunSecretsInput> = {},
+async function stage(
+  overrides: Partial<
+    Pick<ResolveCloudRunSecretsInput, 'owner' | 'projectId'> &
+      Pick<StageCloudRunSecretsInput, 'credential'>
+  > = {},
 ): ReturnType<typeof stageCloudRunSecrets> {
   return stageCloudRunSecrets({
+    resolved: await resolveCloudRunSecrets({
+      owner: overrides.owner ?? personal('u-1'),
+      projectId: overrides.projectId,
+      envPrefix: 'CANOPY',
+      environments: { store, directory },
+      integrations: credentials,
+      jiraOffered: mockJiraOffered,
+    }),
     fence: FENCE,
-    credential: credential(),
-    owner: personal('u-1'),
+    credential: overrides.credential ?? credential(),
     audience: { operation: 'worker.pipeline.execution.start', key: 'run-1' },
-    envPrefix: 'CANOPY',
-    environments: { store, directory },
-    integrations: credentials,
     audit,
-    ...overrides,
   });
 }
 
@@ -497,7 +727,6 @@ describe("staging a runner incarnation's hosted secrets", () => {
       credential: issued,
       projectId: PERSONAL_PROJECT,
     });
-    // The project's secret REGION replaces the person's public one.
     expect(staged.env).toEqual({});
     expect(staged.bindings).toEqual([
       {
@@ -538,7 +767,6 @@ describe("staging a runner incarnation's hosted secrets", () => {
         },
       },
     });
-    // The integration wins over a variable of the same name.
     expect(
       Object.fromEntries(
         (activation.secrets?.entries ?? []).map(({ binding, value }) => [
@@ -551,8 +779,6 @@ describe("staging a runner incarnation's hosted secrets", () => {
       CANOPY_LINEAR_API_KEY: LINEAR_KEY,
       REGION: PROJECT_TOKEN,
     });
-    // Fingerprints are of the binding's identity only (core-runtime computes
-    // the same ones; cloud-runner-relay-conformance.test.ts checks it).
     expect(staged.fingerprints).toEqual(
       staged.bindings.map((binding) => ({
         name: binding.name,
@@ -589,7 +815,6 @@ describe("staging a runner incarnation's hosted secrets", () => {
         ],
       },
     ]);
-    // A superseded incarnation is refused before any value leaves.
     audit.currentEpoch = 2;
     await expect(stage()).rejects.toBeInstanceOf(WebCoreStaleLeaseEpochError);
   });
@@ -626,7 +851,6 @@ describe("staging a runner incarnation's hosted secrets", () => {
       issued.sessionKey,
     ])
       expect(kept).not.toContain(value);
-    // The digest is over identities: a new value under the same names keeps it.
     await save(ALICE, { kind: 'user' }, [
       { key: 'REGION', secret: false, value: PUBLIC_VALUE },
       { key: 'ACME_TOKEN', secret: true, value: 'rotated-value-6215' },

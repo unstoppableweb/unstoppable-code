@@ -1,20 +1,4 @@
 import { assertNotPersonalOrganization } from './personal-organization';
-// ---------------------------------------------------------------------------
-// Org GitHub App connection service (CAN-405).
-//
-// Drives the org-settings "Connect GitHub" browser-auth flow for the existing
-// "Unstoppable Code" GitHub App:
-//   - startGitHubConnect: build the signed install URL + nonce cookie (admin+).
-//   - completeGitHubConnect: verify the signed state + cookie nonce on the App
-//     Setup-URL callback, then persist the OrganizationGitHubConnection.
-//   - disconnectGitHub: admin-gated delete of the connection row.
-//
-// The install `state` token is signed with the existing better-auth signing
-// secret (reused via two-factor-session.getSigningSecrets) — no new env var.
-// The HMAC envelope, keyring and TTL check live in `lib/github/setup-state.ts`,
-// shared with the personal cloud install flow; the version-1 payload, its
-// validation and this flow's verification semantics stay here unchanged.
-// ---------------------------------------------------------------------------
 
 import { randomUUID } from 'node:crypto';
 import { auth } from '@/lib/auth';
@@ -41,7 +25,6 @@ import { resolveTrustedOrigin } from '@/lib/request-origin';
 import { canEditOrg } from './team-permissions';
 import { requireMembership, TeamServiceError } from './team-service';
 
-/** Preserve the existing org-connect lookup until migration is explicitly enabled. */
 async function resolveConnectAccessToken(
   userId: number,
 ): Promise<string | null> {
@@ -50,7 +33,6 @@ async function resolveConnectAccessToken(
     return credentials.ok ? credentials.accessToken : null;
   }
   try {
-    // Better Auth 1.7 selects the account by row id; keep 1.6's first match.
     const context = await auth.$context;
     const account = (
       await context.internalAdapter.findAccounts(String(userId))
@@ -107,7 +89,6 @@ export const GITHUB_CONNECT_ERROR_COPY = {
 
 const GITHUB_INSTALLATION_LOCK_NAMESPACE = 2972;
 
-/** HttpOnly cookie carrying the install nonce, matched on callback. */
 export const GITHUB_CONNECT_STATE_COOKIE = 'canopy_gh_connect_state';
 
 interface GitHubConnectStatePayload {
@@ -115,28 +96,16 @@ interface GitHubConnectStatePayload {
   orgExternalId: string;
   nonce: string;
   createdAt: string;
-  /**
-   * Origin (scheme + host) the connect flow started on. The GitHub App has a
-   * single fixed Setup URL, so this signed value is how the Setup-URL host knows
-   * which brand host to bounce completion back to.
-   *
-   * Optional for backward compatibility with legacy state tokens issued before
-   * origin routing existed (and still valid within the state TTL across a
-   * deploy). Such tokens carry no origin, so completion simply happens in place
-   * on the Setup-URL host — exactly how the flow behaved before this field.
-   */
   origin?: string;
 }
 
 export interface StartGitHubConnectResult {
   installUrl: string;
-  /** Ready-to-set `Set-Cookie` header value for the nonce cookie. */
   stateCookie: string;
 }
 
 export interface CompleteGitHubConnectResult {
   orgExternalId: string;
-  /** Internal organization id, for server-side follow-up work (CAN-3412 seeding). */
   organizationId: number;
 }
 
@@ -152,8 +121,6 @@ function isStatePayload(value: unknown): value is GitHubConnectStatePayload {
     typeof value.nonce === 'string' &&
     'createdAt' in value &&
     typeof value.createdAt === 'string' &&
-    // `origin` is optional for legacy-token compatibility: validate its type
-    // only when present so pre-origin tokens still verify within the TTL.
     (!('origin' in value) || typeof value.origin === 'string')
   );
 }
@@ -209,13 +176,6 @@ export function buildExpiredGitHubConnectCookie(): string {
   });
 }
 
-/**
- * Verify a signed install `state` token (HMAC + TTL) and, if the origin it
- * carries is still a trusted brand host, return that normalized origin. Used by
- * the fixed Setup-URL route to decide whether to bounce completion back to the
- * originating brand host. Returns `null` for tampered/expired state or an
- * origin that no longer resolves to a trusted host.
- */
 export function resolveGitHubConnectRedirectOrigin(
   state: string,
 ): string | null {
@@ -223,19 +183,12 @@ export function resolveGitHubConnectRedirectOrigin(
   if (!payload) {
     return null;
   }
-  // Legacy tokens carry no origin: there is nothing to bounce to, so the flow
-  // completes in place on the Setup-URL host (its pre-origin behavior).
   if (!payload.origin) {
     return null;
   }
   return resolveTrustedOrigin(payload.origin);
 }
 
-/**
- * Begin the connect flow: admin-gate the org, then build the GitHub install URL
- * with a signed `state` token (carrying the originating `origin`) plus a
- * matching HttpOnly nonce cookie.
- */
 export async function startGitHubConnect(
   user: { id: number },
   orgId: string,
@@ -259,10 +212,6 @@ export async function startGitHubConnect(
   return { installUrl, stateCookie: buildStateCookie(nonce) };
 }
 
-/**
- * Complete the connect flow from the App Setup-URL callback: verify the signed
- * state + cookie nonce, re-check admin membership, then upsert the connection.
- */
 export async function completeGitHubConnect(
   user: { id: number },
   input: {
@@ -304,14 +253,6 @@ export async function completeGitHubConnect(
     );
   }
 
-  // Signed state + nonce prove a Canopy admin started this organization's flow.
-  // The App-JWT lookup proves a live, unsuspended installation of THIS App.
-  // The user-token check proves the completing user IS the installation's
-  // account (user installations) or an active owner of it (organization
-  // installations, via the App's Organization-members read permission).
-  // Sign-in uses this App's own OAuth client.
-  // The advisory-lock transaction serializes the cross-org check and write,
-  // preventing two organizations from claiming one installation, including races.
   if (!isGitHubAppConfigured()) {
     throw new TeamServiceError(
       503,
@@ -371,9 +312,6 @@ export async function completeGitHubConnect(
   }
   const installationId = input.installationId;
   await prisma.$transaction(async (tx): Promise<void> => {
-    // Serializes concurrent completions for the same installation so the
-    // cross-organization check below cannot race the upsert (no unique index on
-    // installation_id; see CAN-2972).
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(${GITHUB_INSTALLATION_LOCK_NAMESPACE}, ${installationId})`;
     const existingConnection = await tx.organizationGitHubConnection.findFirst({
       where: {
@@ -416,7 +354,6 @@ export async function completeGitHubConnect(
   };
 }
 
-/** Admin-gated removal of the org's GitHub connection. Idempotent. */
 export async function disconnectGitHub(
   user: { id: number },
   orgId: string,
@@ -435,7 +372,6 @@ export async function disconnectGitHub(
   });
 }
 
-/** The org's GitHub App connection row, or `null` when never connected. */
 export async function loadOrganizationGitHubConnection(
   orgInternalId: number,
 ): Promise<{
@@ -455,10 +391,6 @@ export async function loadOrganizationGitHubConnection(
   });
 }
 
-/**
- * The org's ACTIVE installation, or a typed 409 the picker and the create path
- * can show as "Connect GitHub first" / "reconnect GitHub".
- */
 export async function requireActiveGitHubConnection(
   orgInternalId: number,
 ): Promise<{ installationId: number }> {

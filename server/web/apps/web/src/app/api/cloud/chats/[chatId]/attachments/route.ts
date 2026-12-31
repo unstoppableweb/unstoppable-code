@@ -19,14 +19,6 @@ interface RouteContext {
   params: Promise<{ chatId: string }>;
 }
 
-/**
- * The chat's attachment inventory for the Activity panel's Attachments section
- * (REG-2871 C2). Attachments are blob-backed, so unlike the sandbox file
- * routes there is no wake header and no spendability check here.
- *
- * Auth posture matches its POST/DELETE siblings: signed-in only, as the
- * whole `cloudRoute` family is.
- */
 export const GET = cloudRoute(
   'chats/[chatId]/attachments',
   async (request: Request, context: RouteContext) => {

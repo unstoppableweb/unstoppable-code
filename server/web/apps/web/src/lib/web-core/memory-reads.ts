@@ -8,7 +8,6 @@ import { cloudMemoryOperationAvailable } from '@/lib/memory-sync/cloud-memory-ga
 import { cloudMemoryKind } from '@/lib/memory-sync/cloud-memory-kind';
 import { defineWebCoreOperation, refuse, WebCoreError } from './operations';
 
-/** Never forward database/decryption failures, which can contain private text. */
 async function guarded<T>(run: () => Promise<T>): Promise<T> {
   try {
     return await run();
@@ -20,11 +19,6 @@ async function guarded<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
-/**
- * A pinned project's memory is a desktop Bot's read (BOTS-25 phase 03); the
- * web has no Bots, so a `projectId` is refused before any admission or read,
- * the same way as another scope it cannot serve.
- */
 function refuseOtherProject(projectId: string | undefined): void {
   if (projectId !== undefined)
     throw refuse('failed_precondition', 'This memory scope is unavailable.', {
@@ -32,7 +26,6 @@ function refuseOtherProject(projectId: string | undefined): void {
     });
 }
 
-/** `replicaAccountId` names a desktop account's replica (CAN-9910): none here. */
 export function refuseReplicaAccount(accountId: string | undefined): void {
   if (accountId !== undefined)
     throw refuse('capability_unavailable', 'No named memory account here.');
@@ -69,7 +62,6 @@ export const WEB_CORE_MEMORY_READ_OPERATIONS = {
       }),
     (session) => cloudMemoryOperationAvailable(session, 'reads'),
   ),
-  // The memory Explorer's Bot scopes are on the desktop the Bots run on.
   'core.memory.scopes.list': defineWebCoreOperation(
     'core.memory.scopes.list',
     Q['core.memory.scopes.list'],

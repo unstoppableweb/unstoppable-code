@@ -67,7 +67,6 @@ const PUBLIC_PROFILE_SELECT = {
   select: { username: true, enabled: true },
 } as const;
 
-/** Navigation availability is independent of a filtered directory page. */
 export async function getPublicShareAvailability(): Promise<{
   agents: boolean;
   projectTemplates: boolean;
@@ -83,10 +82,6 @@ export async function getPublicShareAvailability(): Promise<{
   return { agents: agents > 0, projectTemplates: templates > 0 };
 }
 
-/**
- * Collection directory lane exposed independently until the frontend's mixed
- * Marketplace union adds the Collection card presentation.
- */
 export async function listPublicCollectionShareDirectory({
   page = 1,
   query = '',
@@ -167,23 +162,6 @@ export async function listPublicCollectionShareDirectory({
   };
 }
 
-/**
- * Newest public snapshots for the anonymous discovery directory.
- *
- * Reads only the already-pinned public-share columns used by the individual
- * `/share/*` landers. Source documents, raw skill/pipeline content, plugin
- * refs, and Agent instructions never cross this boundary. Organization-owned
- * resources use the same tombstone predicate as their detail pages so the
- * directory cannot advertise a link that the public resolver intentionally
- * made dark.
- *
- * Product decision (Brady/Sergii, 2026-08-31): this SEO directory
- * intentionally enumerates the newest globally shared snapshots, including
- * shares that have not also been published on an enabled public profile. A
- * public-profile publication is therefore not a prerequisite for discovery
- * here; disabling or deleting the underlying public share remains the way to
- * remove it from the directory.
- */
 export async function listPublicShareDirectory({
   includeAgents,
   curatedBlueprintsOnly = false,
@@ -462,9 +440,6 @@ export async function listPublicShareDirectory({
       : kind
         ? sharesByKind[kind].length > pageSize
         : false;
-  // Landing and mixed-search previews retain space for both sources. Fill
-  // spare community slots with publisher skills when fewer community rows
-  // match; category pagination still uses the complete publisher-first list.
   const visiblePublisherSkills = publisherPage.slice(
     0,
     kind
@@ -484,18 +459,16 @@ export async function listPublicShareDirectory({
 
   const items: PublicShareDirectoryItem[] = [
     ...(!kind || kind === 'skill' ? visiblePublisherSkills : []),
-    ...visibleAutomationShares.map(
-      (share): PublicShareDirectoryItem => ({
-        kind: 'automation',
-        name: share.pinnedName,
-        description: share.pinnedDescription,
-        sharePath: automationSharePath(share.automation.externalId),
-        sharedAt: share.updatedAt.toISOString(),
-        authorUsername: publicUsername(share.publishedByUser?.publicProfile),
-        viewCount: share.viewCount,
-        installCount: share.installCount,
-      }),
-    ),
+    ...visibleAutomationShares.map((share): PublicShareDirectoryItem => ({
+      kind: 'automation',
+      name: share.pinnedName,
+      description: share.pinnedDescription,
+      sharePath: automationSharePath(share.automation.externalId),
+      sharedAt: share.updatedAt.toISOString(),
+      authorUsername: publicUsername(share.publishedByUser?.publicProfile),
+      viewCount: share.viewCount,
+      installCount: share.installCount,
+    })),
     ...visibleSkillShares.map((share) => ({
       kind: 'skill' as const,
       name: share.pinnedName,

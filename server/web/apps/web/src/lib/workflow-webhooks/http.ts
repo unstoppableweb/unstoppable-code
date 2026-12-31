@@ -1,21 +1,3 @@
-// ---------------------------------------------------------------------------
-// Route bodies for workflow webhooks.
-//
-// - `/api/v1/webhook/workflows/{bindingId}/runs` (POST) and
-//   `/api/v1/webhook/runs/{runId}` (GET): the public API, authenticated only
-//   by a workflow token in `Authorization: Bearer`. A session or API key is
-//   never accepted here, and a workflow token is accepted nowhere else.
-// - `/api/v1/settings/workflow-webhooks[...]`: the signed-in person's
-//   bindings, setup and tokens, for Settings → Connections and a workflow's
-//   Trigger tab. Read answers `{ available: false }` while the feature is off
-//   for the person, so Connections still shows Message webhooks; Disable
-//   stays available, like Revoke, so a person can always stop a binding.
-//   Agents never call these (agent-actions allowlist).
-//
-// No token, idempotency key, input, result or callback URL reaches a log
-// line or an error body.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   accountWorkflowWebhookCatalogInputSchema,
@@ -42,7 +24,6 @@ import {
 } from './composition';
 import { readWorkflowWebhookRun, startWorkflowWebhookRun } from './runs';
 
-/** A binding ID from a route: anything but a UUID names no binding. */
 const BINDING_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -55,7 +36,6 @@ function respond(answer: WorkflowWebhookApiResponse): Response {
   });
 }
 
-/** `POST /api/v1/webhook/workflows/{bindingId}/runs`. */
 export async function handleWorkflowWebhookStart(
   request: Request,
   bindingId: string,
@@ -66,7 +46,6 @@ export async function handleWorkflowWebhookStart(
         bearer: getBearerToken(request),
         bindingId,
         idempotencyKey: request.headers.get('idempotency-key'),
-        // Read only once the token and binding passed their checks.
         readBody: async () => {
           const body = await parseJsonBody(request, {
             maxBytes: WORKFLOW_WEBHOOK_LIMITS.requestBodyBytes,
@@ -82,7 +61,6 @@ export async function handleWorkflowWebhookStart(
   );
 }
 
-/** `GET /api/v1/webhook/runs/{runId}`. */
 export async function handleWorkflowWebhookRunStatus(
   request: Request,
   runId: string,
@@ -109,7 +87,6 @@ async function signedIn(
   };
 }
 
-/** `account.webhook.workflows.read`. */
 export async function handleWorkflowWebhooksRead(
   request: Request,
 ): Promise<Response> {
@@ -131,7 +108,6 @@ export async function handleWorkflowWebhooksRead(
   );
 }
 
-/** `account.webhook.workflows.catalog.read`. */
 export async function handleWorkflowWebhookCatalog(
   request: Request,
 ): Promise<Response> {
@@ -151,7 +127,6 @@ export async function handleWorkflowWebhookCatalog(
   );
 }
 
-/** `account.webhook.workflows.publish`: a refusal is a 200 result. */
 export async function handleWorkflowWebhookPublish(
   request: Request,
 ): Promise<Response> {
@@ -174,7 +149,6 @@ export async function handleWorkflowWebhookPublish(
   );
 }
 
-/** `account.webhook.workflows.disable`. */
 export async function handleWorkflowWebhookDisable(
   request: Request,
   bindingId: string,
@@ -192,7 +166,6 @@ export async function handleWorkflowWebhookDisable(
     : Response.json({ binding }, { headers: NO_STORE });
 }
 
-/** `account.webhook.workflows.tokens.create`: the value is in this answer only. */
 export async function handleWorkflowWebhookTokenCreate(
   request: Request,
   bindingId: string,

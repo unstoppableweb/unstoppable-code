@@ -80,10 +80,6 @@ function samplePipelineEntry(
   };
 }
 
-/**
- * Plain sample workflows: a name, a one-line description and a source, so
- * each row stands at a loaded row's height.
- */
 const SAMPLE_PIPELINES: readonly UnifiedPluginEntry[] = [
   samplePipelineEntry(
     'sample-review',
@@ -101,7 +97,6 @@ const SAMPLE_PIPELINES: readonly UnifiedPluginEntry[] = [
 
 const noop = (): void => undefined;
 
-/** The owned workflows, one row each: name, description and source. */
 function RemoteControlPipelinesRows({
   entries,
   onOpen,
@@ -133,10 +128,6 @@ function RemoteControlPipelinesRows({
   );
 }
 
-/**
- * The list while it loads: the real rows, rendered from sample workflows
- * inside the measured `Skeleton`, so the rows replace it in place.
- */
 function RemoteControlPipelinesListSkeleton(): JSX.Element {
   return (
     <Skeleton
@@ -175,8 +166,6 @@ export function RemoteControlPipelinesList({
     >
       {filters && <div className="pb-4">{filters}</div>}
       {loading && entries.length === 0 && (
-        // Rows already listed stay while a reload runs; only an empty list
-        // waits on a skeleton.
         <DelayedLoadingPlaceholder slowNote="Still loading workflows…">
           <RemoteControlPipelinesListSkeleton />
         </DelayedLoadingPlaceholder>

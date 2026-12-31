@@ -14,7 +14,6 @@ import { parseJsonBody } from '@/lib/teams/route-support';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-/** Read a numeric `amountUsd` off a parsed JSON body, else `undefined`. */
 function readAmountUsd(body: unknown): unknown {
   if (typeof body !== 'object' || body === null || !('amountUsd' in body)) {
     return undefined;

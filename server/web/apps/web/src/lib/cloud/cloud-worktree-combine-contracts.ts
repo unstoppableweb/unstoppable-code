@@ -1,45 +1,18 @@
-// ---------------------------------------------------------------------------
-// Add repository: the combine's browser contract (Task 5). Browser-safe.
-//
-// `POST /api/v1/cloud/worktrees/[worktreeId]/combine` starts or resumes one
-// combine, keyed by the client's `operationId`;
-// `GET …/combine/[operationId]` reads (and advances) it;
-// `POST …/combine/[operationId]/cancel` asks to cancel it. Each answers
-// `{ operation, worktree }`: 202 with `Retry-After` while the operation is
-// pending, committed (navigate now, Core's finalize still pending) or
-// cancelling; 200 once it completed, was cancelled or waits for the user.
-//
-// A failure is a fixed token from `CLOUD_WORKTREE_COMBINE_FAILURE_CODES`:
-// never a path, a provider message or a credential. Requests are strict.
-// ---------------------------------------------------------------------------
-
 import { isCanonicalUuid } from '@/lib/uuid';
 
-/** The most projects one combine adds (Task 3's selection bound). */
 export const CLOUD_WORKTREE_COMBINE_MAX_SELECTED = 8;
 
 export const CLOUD_WORKTREE_COMBINE_STATUSES = [
-  /** Working; nothing decided yet. */
   'pending',
-  /** COMMIT recorded with the move: the destination is authoritative. */
   'committed',
-  /** Core acknowledged the finalize. Terminal. */
   'completed',
-  /** CANCEL recorded; Core's cleanup is still running. */
   'cancelling',
-  /** Cancelled, or refused before anything changed. Terminal. */
   'cancelled',
-  /** Undecided and waiting for the user: retry, fix access, or cancel. */
   'blocked',
 ] as const;
 export type CloudWorktreeCombineStatus =
   (typeof CLOUD_WORKTREE_COMBINE_STATUSES)[number];
 
-/**
- * Sanitized combine failures. `retryable` is the fixed table below: a retry
- * (the same start request) or time can clear it; otherwise the user changes
- * the request or cancels.
- */
 export const CLOUD_WORKTREE_COMBINE_FAILURE_CODES = [
   'cloud-worktree-combine-no-new-repository',
   'cloud-worktree-combine-source-invalid',
@@ -82,7 +55,6 @@ export const CLOUD_WORKTREE_COMBINE_FAILURE_RETRYABLE: Readonly<
   'cloud-worktree-changed': false,
 };
 
-/** Product copy for each failure token (docs/ux-writing.md, Add repository). */
 export const CLOUD_WORKTREE_COMBINE_FAILURE_COPY: Readonly<
   Record<CloudWorktreeCombineFailureCode, string>
 > = {
@@ -120,14 +92,12 @@ export const CLOUD_WORKTREE_COMBINE_FAILURE_COPY: Readonly<
     'This worktree changed while combining. Cancel, then try again.',
 };
 
-/** Undecided failures that resolve without the user: still `pending`. */
 export const CLOUD_WORKTREE_COMBINE_TRANSIENT_FAILURES: readonly CloudWorktreeCombineFailureCode[] =
   [
     'cloud-worktree-combine-active-work',
     'cloud-worktree-combine-provider-unavailable',
   ];
 
-/** The status a journal's decision, phase and last failure stand for. */
 export function cloudWorktreeCombineStatusOf(journal: {
   readonly decision: 'COMMIT' | 'CANCEL' | null;
   readonly phase: string;
@@ -153,18 +123,13 @@ export function isCloudWorktreeCombineFailureCode(
 }
 
 export interface CloudWorktreeCombineOperationDto {
-  /** The client's operationId. */
   readonly id: string;
   readonly status: CloudWorktreeCombineStatus;
-  /** The journal phase, lower-case (`claimed` … `finalized`, `cancelling`, `cancelled`). */
   readonly phase: string;
-  /** Moves with every visible change. */
   readonly revision: number;
-  /** Set once COMMIT is recorded: where the worktree now lives. */
   readonly destination: {
     readonly projectId: string;
     readonly worktreeId: string;
-    /** A temporary project this combine created. */
     readonly created: boolean;
   } | null;
   readonly failure: {
@@ -175,20 +140,12 @@ export interface CloudWorktreeCombineOperationDto {
 
 export interface CloudWorktreeCombineStartRequest {
   readonly operationId: string;
-  /** The worktree's `lifecycleRevision` the client read. */
   readonly expectedRevision: number;
-  /**
-   * The worktree's aggregate `revision` the client read, checked under the
-   * claim lock when given. The web core sends it; the REST route does not.
-   * A precondition only, so it is not part of the request fingerprint.
-   */
   readonly expectedWorktreeRevision?: number;
-  /** The projects to add, in order: 1 to 8, distinct. */
   readonly selectedWorkspaceIds: readonly string[];
 }
 
 export interface CloudWorktreeCombineCancelRequest {
-  /** The operation's `revision` the client read. */
   readonly expectedRevision: number;
 }
 
@@ -207,7 +164,6 @@ function onlyKeys(
   return Object.keys(body).every((key) => keys.includes(key));
 }
 
-/** Strict: canonical lower-case UUIDs, a revision, 1 to 8 distinct projects. */
 export function parseCloudWorktreeCombineStartRequest(
   body: Readonly<Record<string, unknown>>,
 ): CloudWorktreeCombineParse<CloudWorktreeCombineStartRequest> {
@@ -253,7 +209,6 @@ export function parseCloudWorktreeCombineCancelRequest(
   return { ok: true, value: { expectedRevision } };
 }
 
-/** Whether the client keeps polling: 202 with `Retry-After`. */
 export function isCloudWorktreeCombinePending(
   status: CloudWorktreeCombineStatus,
 ): boolean {

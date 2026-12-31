@@ -5,31 +5,17 @@ import { moveInOrder } from '@canopy/app-state';
 import type { RemoteControlSessionShellState } from './remote-control-types';
 
 export const OPTIMISTIC_SIDEBAR_ORDER_TTL_MS = 30_000;
-/**
- * How long an acknowledged move may wait for the desktop's projection to
- * show it before the overview is requested again.
- */
 export const OPTIMISTIC_SIDEBAR_ORDER_PROJECTION_MS = 1_500;
 
 const WORKSPACES = 'workspaces';
 
-/**
- * One drop: its row goes right before `before`, or last without one. A slot
- * named by its neighbor replays the same over an order that already has it,
- * so a later drop never undoes an earlier one.
- */
 interface OrderMove {
   readonly generation: number;
-  /** `workspaces`, or the workspace whose rows move. */
   readonly scope: string;
   readonly itemId: string;
   readonly before?: string;
   readonly expiresAt: number;
   readonly acknowledged: boolean;
-  /**
-   * The scope's snapshot order when the overview was requested again for
-   * this acknowledged move; the next different one settles it either way.
-   */
   readonly refreshedAt?: readonly string[];
 }
 
@@ -64,7 +50,6 @@ function replay(order: readonly string[], move: OrderMove): string[] {
   return rest;
 }
 
-/** The snapshot already places the row where the move put it. */
 function shows(order: readonly string[], move: OrderMove): boolean {
   const index = order.indexOf(move.itemId);
   return (
@@ -75,8 +60,6 @@ function shows(order: readonly string[], move: OrderMove): boolean {
   );
 }
 
-/** Preserve snapshot topology while making the existing persisted-order sort
- * render the optimistic arrangement. */
 function applyOrder<T extends { readonly localId: string }>(
   items: readonly T[],
   order: readonly string[],
@@ -88,14 +71,6 @@ function applyOrder<T extends { readonly localId: string }>(
   });
 }
 
-/**
- * Keeps portal drag ordering stable while the desktop projection catches up.
- * Each drop is queued and replayed over every snapshot until the desktop has
- * acknowledged it and a snapshot shows it. A rejected drop leaves only its
- * own entry. An acknowledged drop no projection shows asks `onUnprojected`
- * once, and the next snapshot after that settles it; a per-entry timeout
- * keeps a lost projection from pinning one.
- */
 export function useOptimisticSidebarOrder(
   snapshot: RemoteControlSessionShellState,
   onUnprojected?: () => void,
@@ -142,8 +117,6 @@ export function useOptimisticSidebarOrder(
     latestOrders.current = snapshotOrders;
   });
   const live = useMemo(() => {
-    // The desktop applies a scope's moves in order, so a snapshot showing an
-    // acknowledged move shows every acknowledged move before it too.
     const shownThrough = new Map<string, number>();
     moves.forEach((move, index) => {
       if (
@@ -172,8 +145,6 @@ export function useOptimisticSidebarOrder(
 
   useEffect(() => {
     if (live.length === moves.length) return;
-    // Settled moves are already left out of the render; the task only drops
-    // their bookkeeping without a setState-in-effect cascade.
     const settled = new Set(
       moves.filter((move) => !live.includes(move)).map((m) => m.generation),
     );

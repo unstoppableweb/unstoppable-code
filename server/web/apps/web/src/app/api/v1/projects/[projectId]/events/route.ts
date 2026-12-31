@@ -11,10 +11,6 @@ interface RouteContext {
   params: Promise<{ projectId: string }>;
 }
 
-/**
- * A cloud project's lifecycle events after the opaque `?after=` cursor,
- * oldest first; without `after`, from its first event.
- */
 export const GET = v1Route(
   'projects/[projectId]/events',
   async (request: Request, context: RouteContext): Promise<Response> => {

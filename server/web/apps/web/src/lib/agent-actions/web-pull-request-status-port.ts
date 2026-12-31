@@ -53,7 +53,6 @@ function rateLimited(
   );
 }
 
-/** A GitHub or connection failure as the tool's typed refusal. */
 function refusal(error: unknown, label: string): AgentPullRequestStatusError {
   if (error instanceof AgentPullRequestStatusError) return error;
   if (isGitHubCloudConnectionError(error)) {
@@ -98,11 +97,6 @@ function refusal(error: unknown, label: string): AgentPullRequestStatusError {
   );
 }
 
-/**
- * GetGitHubPullRequestStatus for a cloud chat: the trusted host names the
- * owner whose GitHub credential reads; the tool input names only the pull
- * request.
- */
 export function createWebPullRequestStatusPort(
   reader: CloudPullRequestStatusReader = cloudPullRequestStatusReader(),
   enabled: () => boolean = isCloudGitEnabled,

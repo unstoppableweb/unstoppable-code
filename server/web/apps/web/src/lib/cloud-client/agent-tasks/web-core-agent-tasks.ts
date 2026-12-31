@@ -1,21 +1,6 @@
-// ---------------------------------------------------------------------------
-// A cloud chat's agent tasks, background work and wakes over the web core
-// (CAN-6107).
-//
-// With the web core client on, the browser reads and commands them
-// through `core.chat.agentTask.*`, `agentWork.get`, `backgroundWork.extend`
-// and `wake.resume` on its connection instead of their `/api/cloud` routes.
-// Each call answers its route's body: a read's `capability_unavailable` is
-// the route's `{ available: false }`, and any other refusal reaches the
-// caller as the status its route would have answered, so every caller's
-// error handling still reads it. Offline, a call fails `unavailable` (503);
-// there is no route fallback.
-// ---------------------------------------------------------------------------
-
 import type { CanopyErrorPayload } from '@canopy/protocol/canopy-core';
 import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
 
-/** Builds the caller's own error from the route's status and the refusal. */
 export type WebCoreAgentTaskFailure = (
   status: number,
   error: CanopyErrorPayload,
@@ -26,7 +11,6 @@ const STATUS_BY_KIND: Readonly<Record<string, number>> = {
   unauthenticated: 401,
   permission_denied: 403,
   not_found: 404,
-  // The command routes answer 404 where agent tasks are off.
   capability_unavailable: 404,
   conflict: 409,
   failed_precondition: 409,
@@ -39,7 +23,6 @@ type Reply =
   | { readonly ok: true; readonly value: unknown }
   | { readonly ok: false; readonly error: CanopyErrorPayload };
 
-/** Rejects once `signal` aborts; the invoker itself takes no signal. */
 function aborted(signal: AbortSignal): Promise<never> {
   return new Promise((_, reject) => {
     if (signal.aborted) reject(signal.reason);
@@ -71,7 +54,6 @@ async function call(
   return reply.value;
 }
 
-/** A read's answer as its route's `{ available, ... }` body. */
 async function read(
   connection: WebCoreConnection,
   method: string,
@@ -95,7 +77,6 @@ export interface AgentTaskListFilters {
   readonly taskIds?: readonly string[];
 }
 
-/** One page of a chat's tasks, as the task list route answers it. */
 export function listAgentTasksOverWebCore(
   connection: WebCoreConnection,
   chatId: string,
@@ -113,7 +94,6 @@ export function listAgentTasksOverWebCore(
   );
 }
 
-/** One transcript page of a task, as the transcript route answers it. */
 export function readAgentTaskTranscriptOverWebCore(
   connection: WebCoreConnection,
   chatId: string,
@@ -131,7 +111,6 @@ export function readAgentTaskTranscriptOverWebCore(
   );
 }
 
-/** A sidebar row's Subagents roots, as the roots route answers them. */
 export function listSubagentRootsOverWebCore(
   connection: WebCoreConnection,
   worktreeId: string,
@@ -147,7 +126,6 @@ export function listSubagentRootsOverWebCore(
   );
 }
 
-/** The chat's stop controls, as the controls route answers them. */
 export async function readAgentTaskControlsOverWebCore(
   connection: WebCoreConnection,
   chatId: string,
@@ -164,7 +142,6 @@ export async function readAgentTaskControlsOverWebCore(
     : undefined;
 }
 
-/** Stops one task, or every live background task without `taskId`. */
 export function stopAgentTasksOverWebCore(
   connection: WebCoreConnection,
   chatId: string,
@@ -179,7 +156,6 @@ export function stopAgentTasksOverWebCore(
   );
 }
 
-/** Keep running under the key of the user's action, which its retries reuse. */
 export function extendBackgroundWorkOverWebCore(
   connection: WebCoreConnection,
   chatId: string,

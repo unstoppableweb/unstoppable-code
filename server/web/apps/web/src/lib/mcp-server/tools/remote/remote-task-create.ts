@@ -178,13 +178,11 @@ function idempotencyConflict(): ToolError {
   );
 }
 
-/** Why a create is still in progress: the host, a direct checkout, or a direct status read. */
 type InProgressReason = 'create' | 'checkout' | 'read';
 
 const IN_PROGRESS_MESSAGES: Record<InProgressReason, string> = {
   create:
     'The host is still creating this task. Call task_create again with the same idempotency key to get its IDs.',
-  // Direct hosts send the first instruction only when the caller retries.
   checkout:
     "The task's checkout is still setting up. Call task_create again with the same idempotency key to create its chat and send the first instruction.",
   read: "The host's checkout status could not be read. Call task_create again with the same idempotency key to create its chat and send the first instruction.",
@@ -203,7 +201,6 @@ function hostInProgress(
   return error;
 }
 
-/** A direct task whose worktree a fresh host read no longer lists. */
 function taskWorktreeMissing(receipt: string, taskId: string): ToolError {
   const error = toolError(
     'failed_precondition',
@@ -214,10 +211,6 @@ function taskWorktreeMissing(receipt: string, taskId: string): ToolError {
   return error;
 }
 
-/**
- * Reads a direct checkout's readiness without writing. A failed read is
- * returned as a keyed error that names the task and stays retryable.
- */
 async function readDirectSetup(
   remote: ResolvedRemote,
   worktree: { projectId: string; worktreeId: string },
@@ -425,7 +418,6 @@ type WorktreeCreateFromFields = Pick<
   | 'pullRequest'
 >;
 
-/** A `local:`/`remote:` target names an exact ref; bare targets stay legacy. */
 function hasExactBranchTarget(input: HostTaskCreateInput): boolean {
   const from = input.from;
   return (
@@ -656,7 +648,6 @@ function readCreateProgress(value: unknown): ProgressRead {
           (savedGroup.outcome === 'applied' || savedGroup.outcome === 'failed')
         ? { name: savedGroup.name, outcome: savedGroup.outcome }
         : null;
-  // Direct remotes record session 0; Portal sessions started at 1.
   if (
     !isRecord(saved) ||
     typeof saved.sessionId !== 'number' ||
@@ -869,8 +860,6 @@ function sendPayload(
     operationKey: input.idempotencyKey,
     purpose: 'user-message',
   });
-  // The plugins already went on the new chat with `chat.create_tab`; the
-  // direct send carries no plugin field.
   const sendSettings = { ...settings };
   delete sendSettings.pluginSelections;
   return kind === 'worktree'
@@ -1183,8 +1172,6 @@ async function runCreate(
   context: ServerAuthorizedToolContext,
   remote: ResolvedRemote,
 ): Promise<ToolServiceOutcome<HostTaskCreateResult>> {
-  // Capability refusals wait for the claim, so a same-key retry still replays
-  // its stored result after the host's route or capabilities change.
   const preflightRefusal = inputOnlyRefusal(input);
   if (preflightRefusal !== null) {
     return { ok: false, error: preflightRefusal };
@@ -1550,8 +1537,6 @@ async function runCreate(
         saved,
         response,
       );
-      // Some older hosts publish the single Work Entry through chatId only;
-      // task-entities uses the standalone entity localId as the same fallback.
       const createdLocalTaskId = readString(response, 'workEntryId');
       if (
         createdLocalTaskId === null ||
@@ -1791,8 +1776,6 @@ async function runCreate(
     }
     knownTaskId = taskId;
     await recordRemoteTaskOrigin(context, active.remote, taskId);
-    // A first chat waits for its checkout. An empty create returns its
-    // current setup, as the Portal path does.
     if (
       kind === 'worktree' &&
       input.chat !== undefined &&
@@ -1805,8 +1788,6 @@ async function runCreate(
         taskId,
       );
       if (!read.ok || read.setup === 'pending' || read.setup === 'missing') {
-        // Reading readiness wrote nothing, so nothing is settled: the same key
-        // stays retryable, and a worktree that reappears is not lost.
         await releaseRemoteWriteClaim(context, {
           toolName: TOOL_NAME,
           operationKey,
@@ -1954,7 +1935,6 @@ async function runCreate(
         delivery = sendDelivery(active.remote, sendResult);
       }
     } else if (kind === 'worktree' && saved.path === 'worktree_steps') {
-      // This path is selected only when the request includes a first chat.
       return { ok: false, error: outcomeUnknown(receipt, taskId) };
     }
 

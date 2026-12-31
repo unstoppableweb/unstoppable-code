@@ -1,15 +1,3 @@
-// ---------------------------------------------------------------------------
-// Route bodies and the Postgres store for a Bot's webhook URL (CAN-10218);
-// the rules are in `webhook.ts`.
-//
-// - `/api/v1/webhook/bots/{token}` (POST): the public call, authenticated
-//   only by the token in its path. No session, API key or origin applies.
-// - `/api/v1/settings/bot-webhooks` (POST rotate, GET read, DELETE revoke):
-//   the signed-in person's own, from a Bot's Triggers tab. Read and Remove
-//   work with Bot triggers off, so a person can always stop a URL. Agents
-//   never call these (agent-actions allowlist).
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { after } from 'next/server';
 import {
@@ -70,8 +58,6 @@ export const PRISMA_BOT_WEBHOOK_STORE: BotWebhookStore = {
   rotate: async ({ userId, botId, deviceId, now, max, token }) => {
     const { prisma } = await import('@/lib/prisma');
     return prisma.$transaction(async (tx) => {
-      // One rotation at a time per account: the last one wins, and two
-      // can't pass the cap together.
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`bot-webhooks:${userId}`}, 0))`;
       const identity = await tx.agentRemoteIdentity.findFirst({
         where: {
@@ -84,7 +70,6 @@ export const PRISMA_BOT_WEBHOOK_STORE: BotWebhookStore = {
         select: { id: true },
       });
       if (identity === null) return 'computer_not_paired' as const;
-      // Other Bots' URLs only: this Bot's are replaced below.
       const others = await tx.channelWebhookToken.count({
         where: { userId, purpose: 'bot', revokedAt: null, NOT: { botId } },
       });
@@ -156,7 +141,6 @@ async function readCallBody(request: Request): Promise<BotWebhookBody> {
       request,
       BOT_WEBHOOK_BODY_MAX_BYTES,
     );
-    // Text, whatever its type: the event shows it as data.
     return { kind: 'text', text: new TextDecoder().decode(bytes) };
   } catch (error) {
     if (error instanceof RequestBodyTooLargeError) return { kind: 'too_large' };
@@ -164,7 +148,6 @@ async function readCallBody(request: Request): Promise<BotWebhookBody> {
   }
 }
 
-/** `POST /api/v1/webhook/bots/{token}`. */
 export async function handleBotWebhookCall(
   request: Request,
   secret: string,
@@ -189,7 +172,6 @@ async function signedIn(request: Request) {
   };
 }
 
-/** `account.webhook.bots.rotate`: Create URL and Regenerate. */
 export async function handleBotWebhookRotate(
   request: Request,
 ): Promise<Response> {
@@ -206,7 +188,6 @@ export async function handleBotWebhookRotate(
   );
 }
 
-/** `account.webhook.bots.read`. */
 export async function handleBotWebhookRead(
   request: Request,
 ): Promise<Response> {
@@ -226,7 +207,6 @@ export async function handleBotWebhookRead(
   );
 }
 
-/** `account.webhook.bots.revoke`: Remove. */
 export async function handleBotWebhookRevoke(
   request: Request,
 ): Promise<Response> {

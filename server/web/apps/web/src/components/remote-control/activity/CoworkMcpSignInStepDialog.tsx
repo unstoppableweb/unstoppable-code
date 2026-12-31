@@ -33,7 +33,6 @@ import type {
   CoworkMcpServersModel,
 } from './use-cowork-mcp-servers';
 
-/** Why the step opened: each starts a sign-in, or turns on a server. */
 export type CoworkMcpSignInStepMode =
   | 'turn_on'
   | 'reconnect'
@@ -81,7 +80,6 @@ export function coworkMcpSignInStepIntro(
         ? `${name} needs reconnecting. Reconnect to keep using it in chats.`
         : `Your ${name} login expired. Log in again to keep using it in chats.`;
     case 'switch_account':
-      // Signing in again does not turn a server on.
       return on
         ? `Log in with a different ${name} account. Chats use it once you're done.`
         : `Log in with a different ${name} account. It stays off until you turn it on.`;
@@ -98,7 +96,6 @@ function endpointHost(url: string): string {
   }
 }
 
-/** "EU2 · Europe (Stockholm)", or the host when the catalog has no description. */
 function endpointOptionLabel(option: CuratedMcpUrlOption): string {
   return `${option.label} · ${option.description ? option.description : endpointHost(option.url)}`;
 }
@@ -127,7 +124,6 @@ interface EndpointFieldProps {
   readonly selectRef: RefObject<HTMLButtonElement | null>;
 }
 
-/** The CAN-3574 endpoint choice, as one dropdown instead of a radio list. */
 function EndpointField({
   name,
   options,
@@ -142,7 +138,6 @@ function EndpointField({
       id={id}
       description={`Choose the endpoint your ${name} account uses.`}
     >
-      {/* The dialog's first focus lands on the dropdown's trigger. */}
       <Select
         ref={selectRef}
         id={id}
@@ -191,12 +186,6 @@ function needsInput(row: AccountMcpConnectionRowState): boolean {
   return row.needsToken || row.clientSetup !== null || row.needsEndpoint;
 }
 
-/**
- * What a sign-in needs before it leaves the page (the endpoint, the user's
- * own OAuth app, an access token), then its wait in another tab. It closes
- * once the start needs nothing more from the user: the server is on, the
- * sign-in finished, or the user stopped waiting.
- */
 export function CoworkMcpSignInStepDialog({
   model,
   item,
@@ -204,8 +193,6 @@ export function CoworkMcpSignInStepDialog({
   onClose,
 }: CoworkMcpSignInStepDialogProps): JSX.Element | null {
   const id = useId();
-  // Only Change endpoint shows the stored endpoint; a start shows the
-  // endpoint it will send, which is what lets it continue.
   const [endpointUrl, setEndpointUrl] = useState((): string =>
     mode === 'change_endpoint'
       ? (item.endpoint?.url ?? '')
@@ -242,7 +229,6 @@ export function CoworkMcpSignInStepDialog({
     row.canStart &&
     item.toggling !== true &&
     (!showEndpoint || options.some((option) => option.url === endpointUrl)) &&
-    // Changing the endpoint means picking another one.
     (mode !== 'change_endpoint' || endpointUrl !== item.endpoint?.url);
   const handleContinue = (): void => {
     const credentials = showEndpoint ? { endpointUrl } : undefined;

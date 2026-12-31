@@ -19,7 +19,6 @@ const repositoryProjectSchema = z.strictObject({
 });
 
 const repositoryItemSchema = z.strictObject({
-  /** Public, stable GitHub repository identity; never an internal DB id. */
   repositoryId: z.string().regex(/^[1-9][0-9]{0,19}$/),
   fullName: z.string().min(1).max(512),
   owner: z.string().min(1).max(256),

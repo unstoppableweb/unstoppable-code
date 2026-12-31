@@ -1,12 +1,4 @@
 #!/usr/bin/env node
-// Writes .env for the Docker Compose stack from .env.example, generating the
-// secrets a new install needs. Run it from this folder:
-//
-//   node scripts/selfhost/setup.mjs [--dev] [--dir <path>]
-//
-// It never changes a value that is already set, so running it again only
-// fills settings a newer .env.example added. `--dev` also points email at the
-// Mailpit test server from the `dev` profile. Node built-ins only.
 import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
@@ -19,7 +11,6 @@ import {
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-/** The bundled Postgres service: user and database are both `canopy`. */
 export const DATABASE = Object.freeze({
   user: 'canopy',
   name: 'canopy',
@@ -27,26 +18,19 @@ export const DATABASE = Object.freeze({
   port: 5432,
 });
 
-/**
- * Settings this script generates when they are empty, in the order it
- * generates them. Every value is safe unquoted in `.env` and in a URL.
- */
 export const GENERATED_SETTINGS = Object.freeze({
   POSTGRES_PASSWORD: (random) => random(24).toString('hex'),
   BETTER_AUTH_SECRET: (random) => random(32).toString('base64'),
   AUTH_PASSWORD_PEPPER: (random) => random(32).toString('base64'),
   SECRET_ENCRYPTION_KEY_V1: (random) => random(32).toString('base64'),
-  // At least 32 characters; base64url of 32 bytes is 43.
   DEVICE_RELAY_TOKEN_SECRET: (random) => random(32).toString('base64url'),
 });
 
-/** `DATABASE_URL` is generated too, from `POSTGRES_PASSWORD`. */
 export const GENERATED_NAMES = Object.freeze([
   ...Object.keys(GENERATED_SETTINGS),
   'DATABASE_URL',
 ]);
 
-/** Email through Mailpit, the `dev` profile's test mail server. */
 export const DEV_SETTINGS = Object.freeze({
   CANOPY_SMTP_HOST: 'mailpit',
   CANOPY_SMTP_PORT: '1025',
@@ -61,22 +45,12 @@ export class SetupError extends Error {
 const ACTIVE = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/;
 const COMMENTED = /^# ?([A-Z][A-Z0-9_]*)=(.*)$/;
 
-/**
- * A value without surrounding quotes, spaces or a trailing ` # comment`,
- * read the way Compose reads `.env`, so a hand-added comment never ends up
- * in a generated `DATABASE_URL`.
- */
 export function unquote(value) {
   const trimmed = value.trim();
   const quoted = /^(['"])(.*?)\1(?:\s+#.*)?$/.exec(trimmed);
   return quoted ? quoted[2] : trimmed.replace(/ +#.*$/, '');
 }
 
-/**
- * Parses `.env` text: `NAME=value` settings, `# NAME=value` commented
- * settings, and every other line kept as it is. `values` holds the last
- * value of each active setting, unquoted.
- */
 export function parseEnv(text) {
   const rows = text.split(/\r?\n/);
   if (rows.at(-1) === '') rows.pop();
@@ -100,7 +74,6 @@ export function parseEnv(text) {
   return { lines, values };
 }
 
-/** The connection URL for the bundled Postgres service. */
 export function databaseUrl(password) {
   const userInfo = [DATABASE.user, encodeURIComponent(password)].join(':');
   const address = [userInfo, `${DATABASE.host}:${DATABASE.port}`].join('@');
@@ -109,11 +82,6 @@ export function databaseUrl(password) {
 
 const isSet = (values, name) => (values.get(name) ?? '') !== '';
 
-/**
- * Compose expands `$` in unquoted and double-quoted values and unescapes
- * backslashes in double quotes, so the database would get a different
- * password from the one this script would put in `DATABASE_URL`.
- */
 function refuseRewrittenPassword(lines) {
   const line = lines.findLast(
     (candidate) =>
@@ -127,15 +95,6 @@ function refuseRewrittenPassword(lines) {
     );
 }
 
-/**
- * The `.env` text for `example` and the current `.env` (`existing`, or null
- * when there is none). Pure apart from `random(bytes)`, which returns a
- * Buffer. Throws SetupError when `DATABASE_URL` is set without
- * `POSTGRES_PASSWORD`, because a new password would not match the database.
- *
- * A new `.env` follows the example's layout. An existing one keeps its
- * layout and every value; settings it lacks are appended at the end.
- */
 export function applySetup({
   example,
   existing = null,
@@ -156,7 +115,6 @@ export function applySetup({
       'DATABASE_URL is set in .env but POSTGRES_PASSWORD is not. A new database password would not match the existing database. Set POSTGRES_PASSWORD to the password in DATABASE_URL, then run this again.',
     );
 
-  /** Name to value, for every setting this run writes. */
   const assign = new Map();
   const generated = [];
   for (const [name, generate] of Object.entries(GENERATED_SETTINGS))
@@ -176,8 +134,6 @@ export function applySetup({
   }
   if (dev)
     for (const [name, value] of Object.entries(DEV_SETTINGS))
-      // A new .env replaces the example's defaults; an existing one keeps
-      // what the operator chose.
       if (!current || !isSet(values, name)) assign.set(name, value);
 
   const activeNames = new Set(
@@ -225,10 +181,6 @@ export function applySetup({
   return { text: `${lines.join('\n')}\n`, generated, added };
 }
 
-/**
- * Reads `<dir>/.env.example` and writes `<dir>/.env` with mode 0600, also
- * when the file already exists. Returns what changed.
- */
 export function runSetup({ dir = process.cwd(), dev = false, random } = {}) {
   const examplePath = join(dir, '.env.example');
   const envPath = join(dir, '.env');

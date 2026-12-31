@@ -11,11 +11,6 @@ interface RouteContext {
   params: Promise<{ chatId: string }>;
 }
 
-/**
- * Lets Core start wake turns again after it paused them for running too many
- * in a row or in a day (CAN-5279, security B8). Only the owner or a `PROMPT`
- * member may; Core resolves the session from the chat.
- */
 export const POST = cloudRoute(
   'chats/[chatId]/wake/resume',
   async (request: Request, context: RouteContext) => {

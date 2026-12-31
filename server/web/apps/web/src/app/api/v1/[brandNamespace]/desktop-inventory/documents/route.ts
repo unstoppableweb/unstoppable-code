@@ -1,18 +1,3 @@
-/**
- * `/api/v1/[brandNamespace]/desktop-inventory/documents` (CAN-2830).
- *
- * `PUT`: desktop → cloud push of synced inventory documents. `GET`: the
- * manifest (identities + hashes) the cloud holds for one device, which the
- * desktop reads after a restart or identity change to seed its accepted-hash
- * record. Both use API-key auth and the Remote Control entitlement, the same
- * gate the browser inventory read uses, so a device can only sync inventory
- * the web is allowed to show (CAN-6037, CAN-5986).
- *
- * `DELETE`: removes this caller's documents for one device when the user
- * turns inventory sync off on that desktop (CAN-5986). Auth and brand only,
- * no entitlement check, so a user who lost the plan can still remove their
- * data. Idempotent: a repeat call answers `{ deleted: 0 }`.
- */
 import { REMOTE_CONTROL_LABEL } from '@canopy/protocol';
 import {
   MAX_DESKTOP_INVENTORY_CLIENT_DEVICE_ID_LENGTH,
@@ -39,7 +24,6 @@ interface RouteContext {
   params: Promise<{ brandNamespace: string }>;
 }
 
-/** The `clientDeviceId` query parameter, or `null` when missing or invalid. */
 function readClientDeviceId(request: Request): string | null {
   const clientDeviceId = new URL(request.url).searchParams.get(
     'clientDeviceId',

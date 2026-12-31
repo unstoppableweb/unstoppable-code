@@ -17,7 +17,6 @@ function requiredEnv(name: string): string {
   return value;
 }
 
-/** Which UserInfo check rejected the sign-in; logged instead of any value. */
 type OidcUserInfoCheck =
   | 'access_token_missing'
   | 'userinfo_url_mismatch'
@@ -42,7 +41,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Map strict UserInfo claims onto Better Auth's generic-OAuth identity shape. */
 export async function resolveOidcSignInUserInfo(
   tokens: OAuth2Tokens,
   expectedSubject: string | null = verifiedOidcSubject(tokens),
@@ -91,8 +89,6 @@ export async function resolveOidcSignInUserInfo(
     const normalizedEmail = normalizeEmailAddress(body.email);
     if (!normalizedEmail) return rejectUserInfo('email');
     assertStrictSignInEmail(normalizedEmail);
-    // The strict check gates the provider value; the stored address it may
-    // resolve to is not re-asserted.
     const email = await resolveOAuthLinkEmail(prisma, normalizedEmail);
 
     const providerName =
@@ -112,9 +108,6 @@ export async function resolveOidcSignInUserInfo(
       image,
     };
   } catch (error) {
-    // Returning null is Better Auth's supported sanitized failure path. Never
-    // log a provider response, access token, or discovery document here; the
-    // error's message-free fields name the failure.
     return rejectUserInfo('userinfo_failed', safeErrorMeta(error));
   }
 }

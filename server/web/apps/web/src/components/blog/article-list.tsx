@@ -4,7 +4,6 @@ import type { BlogPost } from '@/lib/blog/blog-schema';
 
 export interface ArticleListProps {
   posts: readonly BlogPost[];
-  /** Copy shown when the list is empty (no posts yet, or all drafts). */
   emptyMessage?: string;
 }
 

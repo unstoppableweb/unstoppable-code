@@ -1,7 +1,3 @@
-// A Bot's webhook URL (CAN-10218): the token in the path is the only
-// authentication; no session, API key or origin check applies. See
-// `lib/bot-triggers/webhook.ts`.
-
 import { handleBotWebhookCall } from '@/lib/bot-triggers/webhook-http';
 import { v1Route } from '@/lib/observability/api-route';
 

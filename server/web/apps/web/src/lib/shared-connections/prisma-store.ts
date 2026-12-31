@@ -8,8 +8,6 @@ import { Prisma } from '../../../generated/client';
 import type { SharedConnectionRecord, SharedConnectionStore } from './service';
 import { canUseProjectSharedConnections } from './use-policy';
 
-// The hosted store behind the shared connections service (CAN-6243).
-
 const CONNECTION_SELECT = {
   id: true,
   externalId: true,
@@ -40,10 +38,6 @@ const STATUS: Record<
   DISCONNECTED: 'disconnected',
 };
 
-/**
- * The stored tool policy: null allows every tool, a list allows those, and a
- * corrupt value allows none (fails closed, as the proxy reads it).
- */
 export function storedEnabledTools(value: unknown): string[] | null {
   if (value === null || value === undefined) return null;
   return Array.isArray(value) &&
@@ -74,16 +68,10 @@ function record(row: ConnectionRow): SharedConnectionRecord | null {
   };
 }
 
-/** Runs reads on one database snapshot. */
 export type SnapshotRead = <T>(
   read: (tx: Prisma.TransactionClient) => Promise<T>,
 ) => Promise<T>;
 
-/**
- * The shared connections store over `db`. `snapshot` runs the reads that must
- * agree on one snapshot; without it they run on `db` as it is (a transaction
- * a caller already holds, or a test's client).
- */
 export function createPrismaSharedConnectionStore(
   db: Prisma.TransactionClient,
   snapshot: SnapshotRead = (read) => read(db),
@@ -121,7 +109,6 @@ export function createPrismaSharedConnectionStore(
         });
         return { ok: true };
       } catch (error) {
-        // A concurrent first claim for the chat won; its project decides.
         if (
           error instanceof Prisma.PrismaClientKnownRequestError &&
           error.code === 'P2002'
@@ -142,16 +129,12 @@ export function createPrismaSharedConnectionStore(
       }
     },
 
-    // The setup and the defaults from one snapshot: the connector projects
-    // update changes both in one commit, so two separate reads could pair
-    // its new default with a project's old setup.
     projectConnectors: (project) =>
       snapshot((tx) =>
         projectConnectorsInUse(createPrismaCapabilitySetupStore(tx), project),
       ),
 
     async refreshReadOnlyTools(userId, connection) {
-      // Listing stores the read-only hints on the connection.
       const { listOrganizationUpstreamTools } =
         await import('@/lib/mcp-connections/tool-listing');
       await listOrganizationUpstreamTools(
@@ -185,7 +168,6 @@ export function createPrismaSharedConnectionStore(
         organization.deletedAt !== null
       )
         return null;
-      // A chat is pinned only once a claim was issued, which needed a grant.
       const pinned = await db.sharedConnectionChatClaim.findFirst({
         where: { userId, trackedWorkspaceId: row.id },
         orderBy: { createdAt: 'desc' },

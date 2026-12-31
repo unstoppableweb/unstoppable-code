@@ -15,11 +15,7 @@ export function cloudArchivedHref(workspaceExternalId?: string): string {
   return chatArchivedPath(workspaceExternalId);
 }
 
-// Next's native history integration updates useSearchParams without replacing
-// the chat route, keeping its transports, panel tabs, and unsent drafts alive.
-// Re-selecting the already-active scope is a no-op: a second identical entry
-// would make the browser's Back button appear to do nothing.
-export function navigateCloudArchived(workspaceExternalId?: string): void {
+function navigateCloudArchived(workspaceExternalId?: string): void {
   const url = new URL(window.location.href);
   const current = `${url.pathname}${url.search}${url.hash}`;
   url.searchParams.set('view', 'archived');
@@ -46,7 +42,6 @@ export function CloudArchivedNavLink({
 }: {
   workspaceLocalId: string;
   count: number;
-  /** Hidden rows, which wait behind More with the retained ones. */
   hiddenCount?: number;
 }): JSX.Element | null {
   const router = useRouter();
@@ -54,7 +49,6 @@ export function CloudArchivedNavLink({
   const params = useSearchParams();
   const externalId = cloudExternalIdOf(workspaceLocalId);
   return (
-    // The project's More row: hidden, archived and deleted, one page.
     <MoreRow
       count={count + hiddenCount}
       selected={
@@ -62,8 +56,6 @@ export function CloudArchivedNavLink({
         params.get('workspace') === externalId
       }
       onOpen={() => {
-        // The archived view is an overlay on whichever chat URL is open, so
-        // `/chat/<chatId>` opens it in place too, without remounting the shell.
         if (isChatRoutePathname(pathname)) navigateCloudArchived(externalId);
         else router.push(cloudArchivedHref(externalId));
       }}
@@ -93,8 +85,6 @@ export function CloudArchivedGlobalLink(): JSX.Element {
         event.preventDefault();
         navigateCloudArchived();
       }}
-      // Current only on the all-projects archive. A project's own archive
-      // page has its More row for that, so the two never both read selected.
       aria-current={
         params?.get('view') === 'archived' && !params.get('workspace')
           ? 'page'

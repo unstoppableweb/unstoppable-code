@@ -78,11 +78,6 @@ function rejectRepoRootedReferences(action: SharedAutomationAction): void {
   }
 }
 
-/**
- * Curated automations do not carry packaged pipelines yet: nothing pins a
- * `packaged` ref to a catalog package's `automation_pipeline` resource, and
- * shared pipelines are not readable by every catalog visitor.
- */
 function rejectNonCuratablePipelineDependencies(
   action: SharedAutomationAction,
 ): void {

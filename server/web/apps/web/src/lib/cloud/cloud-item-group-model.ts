@@ -25,7 +25,6 @@ export class CloudItemGroupConflictError extends CloudLifecycleConflictError {
   }
 }
 
-/** Never interprets future or malformed metadata as an empty writable file. */
 export function readCloudItemGroups(
   value: unknown,
   liveItemIds?: readonly string[],
@@ -48,7 +47,6 @@ export function readCloudItemGroups(
   return parsed.value.groups;
 }
 
-/** Unsupported metadata disables group edits without making the project unavailable. */
 export function projectCloudItemGroupMetadata(
   value: unknown,
   liveItemIds: readonly string[],
@@ -65,7 +63,6 @@ export function projectCloudItemGroupMetadata(
   }
 }
 
-/** Replay one intent against authoritative roots; cloud task/group ordering is recency-owned. */
 export function applyCloudItemGroupOperation(
   groups: readonly SidebarItemGroup[],
   liveItemIds: readonly string[],
@@ -75,7 +72,6 @@ export function applyCloudItemGroupOperation(
   if ('itemId' in operation && !liveItemIds.includes(operation.itemId))
     throw new CloudItemGroupConflictError('item_unavailable');
   if (operation.type === 'create') {
-    // A transport retry keeps its original group id, including after another tab edits it.
     if (normalized.some((group) => group.id === operation.groupId))
       return normalized;
     if (normalized.length >= SIDEBAR_ITEM_GROUP_LIMIT)

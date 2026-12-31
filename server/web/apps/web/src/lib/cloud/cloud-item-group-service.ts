@@ -113,7 +113,6 @@ async function withLockedCloudItemGroupStateTx<T>(
     },
   });
   const liveIds = live.map((chat) => chat.externalId);
-  // shortcut: persisted recency omits transcript activity; upgrade when Core persists it for sidebar parity.
   const liveRecencyById = new Map(
     live.map((chat) => [
       chat.externalId,
@@ -184,7 +183,6 @@ function managedItemGroupFields(
     : { groupId: group.id, groupName: group.name };
 }
 
-/** Read one live root item's current group using a caller-owned transaction. */
 export async function readManagedItemGroup(
   tx: Prisma.TransactionClient,
   input: {
@@ -218,7 +216,6 @@ export async function cloudItemGroups(
     externalId,
     async ({ tx, workspaceId, liveIds, state }) => {
       if (write === undefined) return state;
-      // A lost response can be retried without rewriting a concurrently edited group.
       if (write.operation.type === 'create') {
         const settled = state.groups.find(
           (group) => group.id === write.operation.groupId,

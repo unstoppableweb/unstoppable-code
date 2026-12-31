@@ -1,4 +1,3 @@
-/** Store-level opening of Portal's file and diff viewer tab. */
 import {
   findPanelByInstanceKey,
   getPanelInstanceKey,
@@ -9,15 +8,6 @@ import { createCloudTerminalPanel } from './terminal-panel-creation';
 import { remoteControlChatPanelId } from './chat-panel-binding';
 import { revealRemoteControlPanelLocation } from './remote-control-panel-activation';
 
-/**
- * Opens a file or diff in the worktree's single file tab, in the group
- * holding the chat as desktop does (not the group last clicked, which is the
- * Activity rail when a changed file is clicked there). The tab already
- * showing it is revealed; otherwise the worktree's file tab is retargeted
- * (moved to the chat group first, so a tab an earlier open or the user left
- * elsewhere never goes stale); otherwise one is added. The result is always
- * revealed, leaving another group's maximize.
- */
 export function openRemoteControlFilePanel(
   worktreeKey: string,
   title: string,
@@ -28,7 +18,6 @@ export function openRemoteControlFilePanel(
   const targetGroupId =
     (layout === undefined ? null : pickContentTargetGroupId(layout)) ??
     'group-chat';
-  // Leaves a maximize held by another group and expands the destination.
   const reveal = (
     layoutKey: string,
     groupId: string,
@@ -36,7 +25,6 @@ export function openRemoteControlFilePanel(
   ): void => {
     revealRemoteControlPanelLocation({ layoutKey, groupId, panelId });
   };
-  // Moves a tab to the chat group; where a move is refused it stays put.
   const intoTarget = (groupId: string, panelId: string): string =>
     groupId !== targetGroupId &&
     store.movePanel(worktreeKey, panelId, targetGroupId, 'center')
@@ -58,8 +46,6 @@ export function openRemoteControlFilePanel(
     return;
   }
 
-  // The shell shows one selection per worktree, so it keeps one file tab:
-  // the chat group's, else one in any other group.
   const groups = Object.entries(layout?.groups ?? {});
   const fileTabGroup =
     groups.find(
@@ -97,10 +83,6 @@ export function openRemoteControlFilePanel(
   if (panelId !== null) reveal(worktreeKey, targetGroupId, panelId);
 }
 
-/**
- * Points the file tab bound to `from` at `to` in place, without revealing it:
- * the tab of a renamed file follows its new path (CAN-6507).
- */
 export function retargetRemoteControlFilePanel(
   worktreeKey: string,
   from: Readonly<Record<string, string>>,
@@ -122,14 +104,6 @@ export function retargetRemoteControlFilePanel(
     });
 }
 
-/**
- * Closes a non-chat tab and, when it was its group's active tab, shows the
- * selected chat again if that chat shares the group. The store would
- * activate the closed tab's neighbor instead: the last chat for a file tab,
- * which sits after the chats, and the strip bridge then adopts it as the
- * selected chat. Both writes land in one event, so the bridge's effect only
- * sees the result; keep them together.
- */
 export function closeRemoteControlTabKeepingChat(
   layoutKey: string,
   groupId: string,
@@ -140,7 +114,6 @@ export function closeRemoteControlTabKeepingChat(
   const wasActive =
     store.layouts[layoutKey]?.groups[groupId]?.activePanelId === panelId;
   store.closeTab(layoutKey, groupId, panelId);
-  // `selectTab` ignores a chat panel outside this group.
   if (wasActive && selectedChatId !== undefined) {
     store.selectTab(
       layoutKey,
@@ -150,7 +123,6 @@ export function closeRemoteControlTabKeepingChat(
   }
 }
 
-/** Closes the file tab bound to `instance` ("Back to chat"). */
 export function closeRemoteControlFilePanel(
   worktreeKey: string,
   instance: Readonly<Record<string, string>>,
@@ -169,11 +141,10 @@ export function closeRemoteControlFilePanel(
   );
 }
 
-/** Share the same destinations between Activity actions and the chat strip.
- * Reveal an existing tab even if it is in a user-created group. */
 export function openWorkspacePanel(
   worktreeKey: string,
   kind: 'activity-section' | 'file-explorer' | 'terminal' | 'activity-card',
+  fillEmpty = false,
 ): void {
   const store = usePanelLayoutStore.getState();
   const layout = store.layouts[worktreeKey];
@@ -201,6 +172,13 @@ export function openWorkspacePanel(
   if (!chat) return;
   if (layout.maximizedGroupId)
     store.maximizeGroup(worktreeKey, layout.maximizedGroupId, false);
+  const empty = [chat, ...Object.keys(layout.groups)].find(
+    (id) => layout.groups[id]?.tabs.length === 0,
+  );
+  if (fillEmpty && empty) {
+    store.addTab(worktreeKey, empty, kind);
+    return;
+  }
   if (kind === 'activity-card') {
     store.addTab(worktreeKey, chat, kind, {
       title: 'Changes',

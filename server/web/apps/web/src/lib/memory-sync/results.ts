@@ -1,10 +1,5 @@
 import type { MemorySyncErrorCode } from '@canopy/protocol/memory-sync';
 
-/*
- * Refusals are results, not exceptions: each carries the wire error code the
- * route (PR 5) answers with, plus the detail that code's body needs.
- */
-
 type DetailedFailureCode =
   | 'memory_revision_conflict'
   | 'memory_notes_changed'
@@ -40,7 +35,6 @@ export function memorySyncFailure(
   return { ok: false, code };
 }
 
-/** A scope as callers name it: the account and the scope's external ID. */
 export interface MemoryScopeAddress {
   readonly userId: number;
   readonly scopeId: string;

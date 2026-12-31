@@ -1,23 +1,3 @@
-/**
- * CAN-9526: a Bot share link that no longer exists is not found for
- * everyone. A team or organization Bot's link is the Bot's id; a public
- * Bot's link is its share row's id, new on each publish (CAN-9780), and
- * revoking a public link deletes its snapshot, so its link never opens
- * again and the Bot's id never opens the public snapshot. Only a live team or organization Bot asks
- * a guest to sign in or a signed-in account without Remote Control access to
- * connect; a revoked public link, a private Bot or an unknown id answers
- * not-found to a guest, an unentitled account and an entitled one alike.
- *
- * A member Bot is read only after the request's own protected-route gate
- * passes, two-factor included: Next.js reuses the protected layout on a client
- * navigation without running it again, so the resolver can't rely on it.
- * Without the two-factor proof the visitor is sent to `/two-factor`, as the
- * layout sends them, and no Bot field is read.
- *
- * CAN-10052: the Bot page left `(protected)` for its compact landing. Its
- * route runs the same gates itself, so a guest on a team link is still sent
- * to sign in and an account that can't read the Bot still gets a 404.
- */
 jest.mock('server-only', () => ({}));
 
 interface StoredBot {
@@ -61,8 +41,6 @@ jest.mock('@/lib/plans/plan-web-session', () => ({
 let mockRequestHeaders = new Headers();
 jest.mock('next/headers', () => ({ headers: async () => mockRequestHeaders }));
 
-// The protected-route gate's own reads: an ACTIVE account whose two-factor
-// proof is present unless a test says otherwise.
 let mockTwoFactorSatisfied = true;
 const mockActiveUser = {
   id: 'user-b',
@@ -75,8 +53,6 @@ jest.mock('@/lib/account/auth-gate-service', () => ({
   getFreshSessionUser: () => Promise.resolve(mockSessionUser),
   hasSatisfiedTwoFactorGate: () => mockTwoFactorSatisfied,
 }));
-// The route page's principal: the request's session, as the plugins layout
-// reads it.
 let mockPrincipal: RemoteControlPluginsPrincipal = { kind: 'guest' };
 jest.mock('@/app/(protected)/portal/plugins/plugins-access', () => ({
   resolvePortalPluginsPrincipal: () => Promise.resolve(mockPrincipal),
@@ -145,37 +121,28 @@ beforeEach(() => {
   mockTwoFactorSatisfied = true;
   mockSessionUser = mockActiveUser;
   mockRequestHeaders = new Headers();
-  // The public snapshot lookup misses unless a test publishes one.
   mockGetPublicBotShare.mockReset().mockResolvedValue(null);
   mockGetSharedBot
     .mockReset()
     .mockRejectedValue(Object.assign(new Error('gone'), { status: 404 }));
 });
 
-describe.each([
-  ['a revoked public link', null],
-  ['a private Bot', 'USER'],
-] as const)('%s', (_name, ownerType) => {
-  beforeEach(() => {
-    if (ownerType !== null) mockBots = [{ externalId: BOT_ID, ownerType }];
-  });
+const principals = [
+  ['a guest', guest],
+  ['a signed-in account without access', account(false)],
+  ['a signed-in account with access', account(true)],
+] as const;
 
-  test.each([
-    ['a guest', guest],
-    ['a signed-in account without access', account(false)],
-    ['a signed-in account with access', account(true)],
-  ])('is not found for %s', async (_who, principal) => {
+const notFound = { source: 'not-found' };
+
+test('a private Bot is not found for a guest or any account', async () => {
+  mockBots = [{ externalId: BOT_ID, ownerType: 'USER' }];
+  for (const [, principal] of principals)
     await expect(
       resolveMarketplaceShare('bot', BOT_ID, 'canopy', principal),
-    ).resolves.toEqual({ source: 'not-found' });
-  });
+    ).resolves.toEqual(notFound);
 });
 
-/**
- * Revoking is what makes a public link revoked: the Bot service deletes the
- * public-share row and keeps the Bot. The link resolves to the published
- * snapshot first, then to not-found for everyone once it is revoked.
- */
 describe('a live Bot whose public link is revoked through the Bot service', () => {
   const service = jest.requireActual<typeof BotService>(
     '@/lib/bots/bot-service',
@@ -223,7 +190,6 @@ describe('a live Bot whose public link is revoked through the Bot service', () =
     createdAt: Date;
     updatedAt: Date;
   }
-  // One USER-owned Bot row (id 1) that stays, and its public-share row.
   let botUpdatedAt = T0;
   let shareRow: PublicShareRow | null = null;
   const botRow = () => ({
@@ -258,8 +224,6 @@ describe('a live Bot whose public link is revoked through the Bot service', () =
       },
     },
     customBotPublicShare: {
-      // As production: `create` carries the new link id; an update of a
-      // live row keeps its id.
       upsert: ({
         create,
         update,
@@ -288,8 +252,6 @@ describe('a live Bot whose public link is revoked through the Bot service', () =
         }),
     },
   };
-  // The share table as it answers a lookup: by the share row's id, by its
-  // Bot's id, or both.
   let shareReads = 0;
   const findPublicShare = ({
     where,
@@ -330,7 +292,7 @@ describe('a live Bot whose public link is revoked through the Bot service', () =
     link = published.publicShare.externalId;
   });
 
-  test('opens the published snapshot by its link id until it is revoked', async () => {
+  test("opens the published snapshot by its link id in any case, never by the Bot's own id, and an update or the owner's read keeps that link", async () => {
     expect(link).not.toBe(BOT_ID);
     expect(isUuid(link)).toBe(true);
     await expect(
@@ -338,10 +300,22 @@ describe('a live Bot whose public link is revoked through the Bot service', () =
     ).resolves.toMatchObject({
       source: 'public',
       kind: 'bot',
-      // The page's canonical link is the link, never the Bot.
       itemId: link,
-      // Counters key on the Bot.
       data: { externalId: BOT_ID, contentHash: HASH },
+    });
+    await expect(
+      resolveMarketplaceShare('bot', BOT_ID, 'canopy', guest),
+    ).resolves.toEqual(notFound);
+    const again = await service.publishBotPublicShare(owner, BOT_ID);
+    expect(again.publicShare.externalId).toBe(link);
+    const detail = await service.getSharedBot(
+      owner,
+      BOT_ID,
+      SHARED_BOT_READER_VERSION,
+    );
+    expect(detail.publicShare).toMatchObject({
+      externalId: link,
+      sharePath: `/portal/bots/${link}`,
     });
   });
 
@@ -352,8 +326,6 @@ describe('a live Bot whose public link is revoked through the Bot service', () =
       'x-canopy-pathname': `/portal/bots/${link}`,
     });
     const { default: Page } = await import('@/app/portal/bots/[botId]/page');
-    // No sign-in redirect: the public Bot renders, its Add asks a guest to
-    // log in, and Add opens the link it came from (CAN-9780).
     await expect(
       Page({ params: Promise.resolve({ botId: link }) }),
     ).resolves.toMatchObject({
@@ -368,43 +340,28 @@ describe('a live Bot whose public link is revoked through the Bot service', () =
     });
   });
 
-  test("never opens the public snapshot by the Bot's own id", async () => {
-    await expect(
-      resolveMarketplaceShare('bot', BOT_ID, 'canopy', guest),
-    ).resolves.toEqual({ source: 'not-found' });
-  });
-
-  test('publish, revoke and publish again gives a new link; the old one stays not found', async () => {
+  test('publish, revoke and publish again gives a new link, and every old id stays not found for everyone', async () => {
     const first = link;
     await service.revokeBotPublicShare(owner, BOT_ID);
+    expect(shareRow).toBeNull();
+    await expect(
+      tx.customBot.findUnique({ where: { externalId: BOT_ID } }),
+    ).resolves.toMatchObject({ externalId: BOT_ID, publicShare: null });
+    for (const [, principal] of principals)
+      for (const id of [first, BOT_ID])
+        await expect(
+          resolveMarketplaceShare('bot', id, 'canopy', principal),
+        ).resolves.toEqual(notFound);
     const again = await service.publishBotPublicShare(owner, BOT_ID);
     const second = again.publicShare.externalId;
     expect(second).not.toBe(first);
     expect(again.publicShare.sharePath).toBe(`/portal/bots/${second}`);
-    for (const id of [first, BOT_ID])
-      await expect(
-        resolveMarketplaceShare('bot', id, 'canopy', guest),
-      ).resolves.toEqual({ source: 'not-found' });
+    await expect(
+      resolveMarketplaceShare('bot', first, 'canopy', guest),
+    ).resolves.toEqual(notFound);
     await expect(
       resolveMarketplaceShare('bot', second, 'canopy', guest),
     ).resolves.toMatchObject({ source: 'public', itemId: second });
-  });
-
-  test('an update of a live link keeps its link', async () => {
-    const again = await service.publishBotPublicShare(owner, BOT_ID);
-    expect(again.publicShare.externalId).toBe(link);
-  });
-
-  test("the owner's read gives the link's path, not the Bot's", async () => {
-    const detail = await service.getSharedBot(
-      owner,
-      BOT_ID,
-      SHARED_BOT_READER_VERSION,
-    );
-    expect(detail.publicShare).toMatchObject({
-      externalId: link,
-      sharePath: `/portal/bots/${link}`,
-    });
   });
 
   test('an unknown or malformed id reads nothing that tells it apart', async () => {
@@ -415,30 +372,10 @@ describe('a live Bot whose public link is revoked through the Bot service', () =
       ),
     ).resolves.toBeNull();
     shareReads = 0;
-    // Not a link id at all: refused before any read.
     await expect(
       service.getPublicBotShare(`${link}' OR 1=1`, SHARED_BOT_READER_VERSION),
     ).resolves.toBeNull();
     expect(shareReads).toBe(0);
-  });
-
-  test.each([
-    ['a guest', guest],
-    ['a signed-in account without access', account(false)],
-    ['a signed-in account with access', account(true)],
-  ])('is not found for %s once revoked', async (_who, principal) => {
-    await service.revokeBotPublicShare(owner, BOT_ID);
-    await expect(
-      resolveMarketplaceShare('bot', link, 'canopy', principal),
-    ).resolves.toEqual({ source: 'not-found' });
-    expect(shareRow).toBeNull();
-    // The Bot itself stays: only its public-share row is gone.
-    await expect(
-      tx.customBot.findUnique({ where: { externalId: BOT_ID } }),
-    ).resolves.toMatchObject({ externalId: BOT_ID, publicShare: null });
-    await expect(
-      resolveMarketplaceShare('bot', BOT_ID, 'canopy', principal),
-    ).resolves.toEqual({ source: 'not-found' });
   });
 });
 
@@ -449,7 +386,7 @@ describe.each(['TEAM', 'ORGANIZATION'] as const)(
       mockBots = [{ externalId: BOT_ID, ownerType }];
     });
 
-    test('asks a guest to sign in and come back to the link', async () => {
+    test('asks a guest to sign in and come back, and an account without access to connect, reading nothing', async () => {
       const result = await resolveMarketplaceShare(
         'bot',
         BOT_ID,
@@ -458,9 +395,6 @@ describe.each(['TEAM', 'ORGANIZATION'] as const)(
       );
       expect(result).toMatchObject({ source: 'sign-in' });
       expect('location' in result && result.location).toContain(BOT_ID);
-    });
-
-    test('asks a signed-in account without access to connect', async () => {
       await expect(
         resolveMarketplaceShare('bot', BOT_ID, 'canopy', account(false)),
       ).resolves.toEqual({ source: 'unentitled' });
@@ -531,7 +465,6 @@ describe('the Bot page route, outside (protected) (CAN-10052)', () => {
 
   test('is not found for a signed-in account that cannot read the Bot', async () => {
     mockPrincipal = account(true);
-    // The member read answers 404: this account has no access.
     await expect(openPage()).rejects.toMatchObject({
       digest: expect.stringContaining('404'),
     });
@@ -539,37 +472,28 @@ describe('the Bot page route, outside (protected) (CAN-10052)', () => {
   });
 });
 
-describe('the short Bot link, /portal/bots/<id> (CAN-10095)', () => {
-  test('every builder gives the short form', () => {
-    expect(botSharePath(BOT_ID)).toBe(`/portal/bots/${BOT_ID}`);
-    expect(marketplaceSharePath('bot', BOT_ID)).toBe(`/portal/bots/${BOT_ID}`);
-  });
-
-  test('the old path redirects permanently to it, one segment only', () => {
-    const rules = marketplaceRedirects().filter((rule) =>
+test('the short Bot link /portal/bots/<id> is what every builder gives, the old path redirects permanently to it, and a guest reaches both shapes and nothing deeper', () => {
+  expect(botSharePath(BOT_ID)).toBe(`/portal/bots/${BOT_ID}`);
+  expect(marketplaceSharePath('bot', BOT_ID)).toBe(`/portal/bots/${BOT_ID}`);
+  expect(
+    marketplaceRedirects().filter((rule) =>
       rule.source.startsWith('/portal/plugins/bots'),
-    );
-    // Next keeps the query string on a redirect, and the destination takes
-    // nothing from input but the one id segment under a fixed prefix.
-    expect(rules).toEqual([
-      {
-        source: '/portal/plugins/bots/:id',
-        destination: '/portal/bots/:id',
-        statusCode: 308,
-      },
-    ]);
-    expect(
-      marketplaceRedirects().some((rule) =>
-        rule.source.startsWith('/portal/bots'),
-      ),
-    ).toBe(false);
-  });
-
-  test('a guest reaches both shapes without a sign-in bounce, and nothing deeper', () => {
-    for (const prefix of ['/portal/bots', '/portal/plugins/bots']) {
-      expect(isPublicMarketplacePath(`${prefix}/${BOT_ID}?ref=x`)).toBe(true);
-      expect(isPublicMarketplacePath(`${prefix}/${BOT_ID}/more`)).toBe(false);
-    }
-    expect(isPublicMarketplacePath('/portal/bots')).toBe(false);
-  });
+    ),
+  ).toEqual([
+    {
+      source: '/portal/plugins/bots/:id',
+      destination: '/portal/bots/:id',
+      statusCode: 308,
+    },
+  ]);
+  expect(
+    marketplaceRedirects().some((rule) =>
+      rule.source.startsWith('/portal/bots'),
+    ),
+  ).toBe(false);
+  for (const prefix of ['/portal/bots', '/portal/plugins/bots']) {
+    expect(isPublicMarketplacePath(`${prefix}/${BOT_ID}?ref=x`)).toBe(true);
+    expect(isPublicMarketplacePath(`${prefix}/${BOT_ID}/more`)).toBe(false);
+  }
+  expect(isPublicMarketplacePath('/portal/bots')).toBe(false);
 });

@@ -1,18 +1,8 @@
-// ---------------------------------------------------------------------------
-// Core's managed delegation API (agentic-core CAN-6293; cloud delegation
-// contract 04, section 4): the request bodies Canopy web sends and the
-// responses it reads. Every route sits under the caller's own session,
-// `context-accounts/:accountId/agent-sessions/:agentSessionId/delegations`.
-// ---------------------------------------------------------------------------
-
 import { z } from 'zod';
 import type { SessionCapabilityBundle } from './types';
 
-/** `POST .../delegations` (4.1), without `clientKey`, which the saga owns. */
 export interface CoreDelegationCreateRequest {
-  /** The parent's RUNNING turn. */
   readonly parentTurnId: string;
-  /** The agent-actions idempotency key of the parent's call, ≤ 512 chars. */
   readonly callKey: string;
   readonly description: string;
   readonly name?: string;
@@ -21,10 +11,6 @@ export interface CoreDelegationCreateRequest {
   readonly thinkingEffort?: string;
   readonly fastMode?: boolean;
   readonly writeGrant: 'read_only' | 'full';
-  /**
-   * The child's capability bundle, in the envelope every Core session body
-   * takes (`digest` and `payload`). Core gives a child only this bundle.
-   */
   readonly capabilityBundle?: SessionCapabilityBundle;
   readonly limits?: {
     readonly maxConcurrent?: number;
@@ -67,8 +53,6 @@ const snapshotSchema = z.object({
     harness: z.string().nullable(),
     thinkingEffort: z.string().nullable(),
     fastMode: z.boolean(),
-    // The model the child's session runs on (CAN-6787); `gatewayId` is the
-    // id the provider is called with. Nullish so an older Core still parses.
     runtimeModel: z
       .object({
         modelDefinitionId: z.string().nullable(),
@@ -81,7 +65,6 @@ const snapshotSchema = z.object({
   nestedAllowed: z.boolean(),
   name: z.string().nullable(),
   description: z.string(),
-  // Token counts are null until a child message reports them (CAN-6787).
   usage: z.object({
     costUsd: z.string().nullable(),
     inputTokens: z.number().nullish(),
@@ -94,7 +77,6 @@ const snapshotSchema = z.object({
   closedAt: z.string().nullable(),
 });
 
-/** A delegation as every Core route that returns one returns it (4.13). */
 export type CoreDelegationSnapshot = z.infer<typeof snapshotSchema>;
 
 const lookupSchema = z.discriminatedUnion('exists', [
@@ -108,7 +90,6 @@ const lookupSchema = z.discriminatedUnion('exists', [
   }),
 ]);
 
-/** `GET .../delegations/lookup?clientKey=` (4.2); it never creates anything. */
 export type CoreDelegationLookup = z.infer<typeof lookupSchema>;
 
 const closeSchema = z.object({
@@ -116,7 +97,6 @@ const closeSchema = z.object({
   state: z.literal('closed'),
 });
 
-/** `POST .../delegations/close` (4.4). */
 export type CoreDelegationClose = z.infer<typeof closeSchema>;
 
 type Parsed<T> =
@@ -152,21 +132,16 @@ const listSchema = z.object({
   nextCursor: z.string().nullable(),
 });
 
-/** `GET .../delegations` (4.6): the caller's subtree, newest first. */
 export type CoreDelegationList = z.infer<typeof listSchema>;
 
 export interface CoreDelegationListQuery {
-  /** Only this delegation's descendants. */
   readonly underDelegationId?: string;
   readonly includeClosed?: boolean;
   readonly cursor?: string;
-  /** 1 to 100; Core's default is 100. */
   readonly limit?: number;
 }
 
-/** `POST .../messages` and `.../steer` (4.7, 4.8). */
 export interface CoreDelegationMessageRequest {
-  /** One run per id: a retry returns the run it already accepted. */
   readonly clientRequestId: string;
   readonly message: string;
   readonly ifBusy?: 'queue' | 'reject';
@@ -182,12 +157,10 @@ const messageReceiptSchema = z.object({
   replayed: z.boolean(),
 });
 
-/** The run a follow-up or steer started or reached. */
 export type CoreDelegationMessageReceipt = z.infer<typeof messageReceiptSchema>;
 
 const stopSchema = z.object({ accepted: z.literal(true) });
 
-/** `POST .../stop` (4.9): recorded, not proof the child has stopped. */
 export type CoreDelegationStop = z.infer<typeof stopSchema>;
 
 const currentRunSchema = z
@@ -212,7 +185,6 @@ const resultPageSchema = z.object({
   current: currentRunSchema,
 });
 
-/** `GET .../results` (4.11): one UTF-8 byte page of a settled result. */
 export type CoreDelegationResultPage = z.infer<typeof resultPageSchema>;
 
 export interface CoreDelegationResultQuery {
@@ -226,7 +198,6 @@ const steeringSchema = z.object({
   replayed: z.boolean(),
 });
 
-/** `POST .../delegations/steering-requests` (4.12), called as the child. */
 export type CoreDelegationSteeringReceipt = z.infer<typeof steeringSchema>;
 
 export function parseCoreDelegationList(
@@ -259,10 +230,6 @@ export function parseCoreDelegationSteeringReceipt(
   return parsed(steeringSchema.safeParse(value));
 }
 
-/**
- * The run Core reported with a `DELEGATION_RESULT_NOT_FOUND` answer, in its
- * error metadata: the latest run while it has no settled result yet.
- */
 export function coreDelegationCurrentRunOf(
   metadata: unknown,
 ): z.infer<typeof currentRunSchema> | undefined {

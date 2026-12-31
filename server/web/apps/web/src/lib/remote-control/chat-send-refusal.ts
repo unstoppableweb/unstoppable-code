@@ -1,8 +1,3 @@
-/**
- * Codes a desktop sends, in a failed `portal.chat.send` or
- * `portal.standalone_chat.send` payload's `response`, for a send it refused
- * before anything was saved (CAN-6701).
- */
 const CHAT_SEND_REFUSAL_CODES: ReadonlySet<string> = new Set([
   'model_gateway_refused',
 ]);
@@ -11,11 +6,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-/**
- * The stable refusal a failed chat send carries, or null. Only known codes
- * with a non-empty sentence are accepted; anything else keeps the ordinary
- * failure text.
- */
 export function readChatSendRefusal(
   response: unknown,
 ): { code: string; message: string } | null {
@@ -28,7 +18,6 @@ export function readChatSendRefusal(
     : null;
 }
 
-/** A send the desktop refused before saving it, for a stable reason. */
 export class RemoteControlSendRefusedError extends Error {
   public readonly code: string;
 
@@ -39,10 +28,6 @@ export class RemoteControlSendRefusedError extends Error {
   }
 }
 
-/**
- * The error for a failed send result: a {@link RemoteControlSendRefusedError} when
- * the desktop gave a stable refusal code, else a plain error with `fallback`.
- */
 export function sendResultError(
   result: { error?: string; errorCode?: string },
   fallback: string,
@@ -55,7 +40,6 @@ export function sendResultError(
     : new Error(result.error ?? fallback);
 }
 
-/** Whether a failed send's sentence is the desktop's own, shown as is. */
 export function isAuthoredSendFailure(error: unknown): boolean {
   return error instanceof RemoteControlSendRefusedError;
 }

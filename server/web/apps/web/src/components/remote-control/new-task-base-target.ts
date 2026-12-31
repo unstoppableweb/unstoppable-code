@@ -6,10 +6,6 @@ import type { RemoteControlWorktreeEntity } from './remote-control-types';
 
 export const DEFAULT_BASE_TARGET: BaseBranchTarget = { kind: 'default' };
 
-/**
- * Worktree base rows named by branch. A label is shown under the branch only
- * when another worktree shares that branch name, to tell the two apart.
- */
 export function baseBranchWorktreeRows(
   worktrees: ReadonlyArray<
     Pick<RemoteControlWorktreeEntity, 'localId' | 'branch' | 'label'>

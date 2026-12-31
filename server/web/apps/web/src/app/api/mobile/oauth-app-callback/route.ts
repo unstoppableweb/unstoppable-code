@@ -6,9 +6,6 @@ import {
 import { resolveAndroidAppLinkBrand } from '@/lib/mobile/androidAppLinks';
 import { mobileRoute } from '@/lib/observability/api-route';
 
-// Android normally intercepts this verified App Link before it reaches the
-// server. This fallback keeps a browser that cannot hand the URL back to the
-// app from ending on a generic 404 page.
 export const GET = mobileRoute(
   'oauth-app-callback',
   async (request: Request): Promise<Response> => {

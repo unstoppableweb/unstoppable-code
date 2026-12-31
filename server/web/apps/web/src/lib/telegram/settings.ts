@@ -1,18 +1,3 @@
-// ---------------------------------------------------------------------------
-// Settings → Connections → Messaging apps → Telegram (CAN-9005): the
-// `account.telegram.link.*` operations behind `/api/v1/settings/telegram-links`.
-//
-// - read: the person's active Telegram link, with the status the dispatch
-//   resolver's own evaluation gives it, so the row can't show a link as
-//   working that the resolver would refuse; and the computers it may use;
-// - start: a deep link for a computer (`link.ts`);
-// - remove: unlink and revoke the connection in one transaction;
-// - pause: the link's own "Telegram" connection, as External agents does;
-// - move: Change computer, with no new Telegram handshake: the Telegram id
-//   stays proven and both computers are the person's own.
-// Each acts only on the caller's own active link; the path names the link.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import type {
   AccountTelegramLinkMoveResult,
@@ -62,15 +47,11 @@ const log = loggerFor('telegram/link-settings');
 const UNNAMED_COMPUTER = 'Computer';
 const CLIENT_ID = CHANNEL_LINK_FIRST_PARTY_CLIENTS.telegram.clientId;
 
-/** How long the read waits for Telegram to name an account. */
 const ACCOUNT_NAME_TIMEOUT_MS = 2_000;
-/** How long a name Telegram gave is reused, in this process. */
 const ACCOUNT_NAME_TTL_MS = 10 * 60_000;
 const accountNames = new Map<string, { name: string; at: number }>();
-/** The most names kept; the oldest go first. */
 const ACCOUNT_NAMES_MAX = 1_000;
 
-/** Caches a name, dropping expired ones and the oldest past the cap. */
 function rememberAccountName(externalUserId: string, name: string): void {
   const now = Date.now();
   for (const [key, entry] of accountNames)
@@ -84,11 +65,6 @@ function rememberAccountName(externalUserId: string, name: string): void {
   }
 }
 
-/**
- * Whether Settings → Connections offers Telegram to this person: this
- * deployment has the bot and they are signed in. The row, the start
- * route, the page data and the nav all use this one rule.
- */
 export async function telegramOffered(
   user: BrowserFeatureFlagUser & { readonly isAnonymous?: boolean },
 ): Promise<boolean> {
@@ -156,11 +132,6 @@ type LinkView =
       readonly attentionReason: TelegramLinkAttentionReason | null;
     };
 
-/**
- * How the row shows one active link: a revoked or expired connection reads
- * as unlinked (hidden), a paused one as `paused`, any other refusal as
- * needing attention with its reason.
- */
 export function telegramLinkViewOf(
   evaluation: ChannelLinkEvaluation,
 ): LinkView {
@@ -185,7 +156,6 @@ export function telegramLinkViewOf(
   }
 }
 
-/** The Telegram account's name now, briefly cached; '' when unknown. */
 async function accountName(externalUserId: string): Promise<string> {
   const cached = accountNames.get(externalUserId);
   if (cached !== undefined && Date.now() - cached.at < ACCOUNT_NAME_TTL_MS)
@@ -206,7 +176,6 @@ async function accountName(externalUserId: string): Promise<string> {
   return name;
 }
 
-/** `account.telegram.link.read` for a person Telegram is offered to. */
 export async function readAccountTelegramLinks(
   userId: number,
   options: { readonly now?: Date } = {},
@@ -258,7 +227,6 @@ export async function readAccountTelegramLinks(
   };
 }
 
-/** `account.telegram.link.start` with the production dependencies. */
 export function startAccountTelegramLink(input: {
   readonly user: BrowserFeatureFlagUser & { readonly isAnonymous?: boolean };
   readonly userId: number;
@@ -333,7 +301,6 @@ async function findOwnActiveLink(
   };
 }
 
-/** `account.telegram.link.remove`: unlink and revoke together. */
 export async function removeAccountTelegramLink(
   userId: number,
   linkExternalId: string,
@@ -352,10 +319,6 @@ export async function removeAccountTelegramLink(
   return ended ? { ok: true } : { ok: false, error: 'not_found' };
 }
 
-/**
- * `account.telegram.link.pause`: pauses or resumes the link's connection.
- * Asking for the state it is already in succeeds with no write.
- */
 export async function setAccountTelegramLinkPaused(
   userId: number,
   linkExternalId: string,
@@ -391,7 +354,6 @@ export async function setAccountTelegramLinkPaused(
   }
 }
 
-/** Ends a move without a write: the transaction rolls back. */
 class MoveRefused extends Error {
   constructor(readonly reason: 'not_found' | 'failed') {
     super(`Telegram link move refused: ${reason}`);
@@ -399,12 +361,6 @@ class MoveRefused extends Error {
   }
 }
 
-/**
- * `account.telegram.link.move`: Change computer. In one transaction, in the
- * lock order unlink uses (connection row, then link row), the connection's
- * policy is replaced with the one linking builds for the new computer, then
- * the link points at it. A paused link stays where it is.
- */
 export async function moveAccountTelegramLink(
   userId: number,
   linkExternalId: string,

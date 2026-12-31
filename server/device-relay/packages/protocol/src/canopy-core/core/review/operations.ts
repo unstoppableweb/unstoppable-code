@@ -49,29 +49,15 @@ export type ReviewErrorReason = (typeof REVIEW_ERROR_REASONS)[number];
 
 export const REVIEW_ERROR_CODES = {
   THREAD_NOT_FOUND: 'core.review.threadNotFound',
-  /** Every comment in the thread is still a draft the person has not submitted. */
   THREAD_NOT_SUBMITTED: 'core.review.threadNotSubmitted',
-  /** The worktree's review state is being removed with the worktree. */
   STOPPED: 'core.review.stopped',
-  /** No execution harness serves the configured review model. */
   MODEL_UNAVAILABLE: 'core.review.modelUnavailable',
-  /**
-   * The worktree's stored review cannot be written safely, so a write is
-   * refused rather than replacing it (the CAN-5833 and CAN-6848 rules);
-   * `details.stateFailure` says why. Reads answer what could be read.
-   */
   DAMAGED_STATE: 'core.review.damagedState',
-  /**
-   * A read only (CAN-8939): the daemon serves a review only when every
-   * repository's base branch is tracked on the worktree, and refuses one
-   * that isn't, so its host reads the review instead.
-   */
   UNTRACKED_BASE: 'core.review.untrackedBase',
 } as const satisfies Record<ReviewErrorReason, string>;
 
 export const ReviewOperationErrorDetailsSchema = z.strictObject({
   reason: z.enum(REVIEW_ERROR_REASONS).exclude(['UNTRACKED_BASE']),
-  /** With `DAMAGED_STATE`, why the stored review cannot be written safely. */
   stateFailure: ReviewStateFailureSchema.optional(),
 });
 export type ReviewOperationErrorDetails = z.output<
@@ -104,7 +90,6 @@ export const ReviewQueryErrorSchema = CanopyErrorPayloadSchema.extend({
   retry: CanopyQueryRetryDirectiveSchema,
 });
 
-/** `core.review.get`'s errors: the query errors and the daemon's untracked-base refusal. */
 export const ReviewGetErrorSchema = CanopyErrorPayloadSchema.extend({
   code: reviewErrorCode.exclude([REVIEW_ERROR_CODES.DAMAGED_STATE]).optional(),
   details: z
@@ -137,10 +122,6 @@ const review = {
   placement: 'core-only',
 } as const;
 
-// Spec-first (CAN-4167 PR 2b). Since PR 2c the desktop dispatcher alone
-// composes get, arm, comment.upsert and comment.reply, in process over
-// desktop's code-review persistence; create, events and comment.resolve
-// join later. Every other binding answers `capability_unavailable`.
 export const CORE_REVIEW_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
   'core.review.get': defineCanopyQuery({
     ...review,

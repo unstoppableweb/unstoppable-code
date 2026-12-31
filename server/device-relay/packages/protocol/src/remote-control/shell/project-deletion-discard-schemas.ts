@@ -1,13 +1,20 @@
 import { z } from 'zod';
-import type { ProjectDeletionDiscardDescription } from './project-deletion-discard';
+import {
+  MANAGED_FOLDER_PATH_MAX_LENGTH,
+  MANAGED_FOLDER_REPOSITORIES_MAX,
+  type ConfirmedRepositories,
+  type ProjectDeletionDiscardDescription,
+} from './project-deletion-discard';
 import { WorktreeDiscardDescriptionSchema } from './worktree-discard-schemas';
 
-/**
- * CAN-5337: parses the paired desktop's project deletion discard description
- * on the web. Loaded with the first refused deletion, never with a route.
- * Unknown fields are dropped so a newer desktop's additions don't fail an
- * older browser.
- */
+const repositoryPath = z.string().min(1).max(MANAGED_FOLDER_PATH_MAX_LENGTH);
+
+export const ConfirmedRepositoriesSchema: z.ZodType<ConfirmedRepositories> =
+  z.strictObject({
+    paths: z.array(repositoryPath).max(MANAGED_FOLDER_REPOSITORIES_MAX),
+    searchIncomplete: z.literal(true).optional(),
+  });
+
 export const ProjectDeletionDiscardDescriptionSchema: z.ZodType<ProjectDeletionDiscardDescription> =
   z.object({
     version: z.literal(1),
@@ -29,6 +36,14 @@ export const ProjectDeletionDiscardDescriptionSchema: z.ZodType<ProjectDeletionD
         }),
       )
       .max(500)
+      .optional(),
+    managedFolder: z
+      .object({
+        repositories: z
+          .array(z.object({ path: repositoryPath }))
+          .max(MANAGED_FOLDER_REPOSITORIES_MAX),
+        search: z.enum(['complete', 'unreadable', 'limit']),
+      })
       .optional(),
     interruptedDeletion: z
       .object({ operationId: z.string().uuid() })

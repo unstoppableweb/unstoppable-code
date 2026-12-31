@@ -33,13 +33,8 @@ function failureFor(error: unknown): ToolError {
   );
 }
 
-/**
- * The member and team lists share this many encoded bytes, so the whole
- * result (fixed fields at most a few KiB) stays under the 64 KiB bound.
- */
 const DETAIL_LIST_BUDGET_BYTES = 48 * 1024;
 
-/** The leading items, in route order, up to the count cap and byte budget. */
 function takeWithinBudget<T>(
   items: readonly T[],
   cap: number,
@@ -109,7 +104,6 @@ function projectOrganizationDetail(
   };
 }
 
-/** Reads the explicitly selected organization using the browser route's safe detail. */
 export const orgGet = defineTool({
   name: 'org_get',
   server: 'account',

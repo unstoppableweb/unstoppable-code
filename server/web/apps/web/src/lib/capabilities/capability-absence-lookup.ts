@@ -7,15 +7,6 @@ import { curatedMcpServerBrandWhere } from '@/lib/curated-mcp/catalog-service';
 import type { Prisma } from '../../../generated/client';
 import type { CapabilityBundleProducerContext } from './capability-bundle-producer';
 
-/**
- * Why a selected capability the visibility-scoped catalog reads did not find
- * is missing (REG-3042). `gone` is only ever answered from a read that
- * ignores visibility and confirms the row is deleted, hidden from this
- * account, or out of this brand's catalog; anything that still looks usable
- * on that second read (a write that landed between the two reads, a
- * marketplace still syncing) is a temporary `unavailable`. Database errors
- * propagate: an unanswered question never reads as gone.
- */
 export type CapabilityAbsence =
   | {
       readonly disposition: 'gone';
@@ -43,10 +34,6 @@ function gone(
   return { disposition: 'gone', reason, displayName };
 }
 
-/**
- * No longer shared with this workspace's owner. Its name is someone else's
- * data now, so it is never read for the answer.
- */
 const NO_ACCESS: CapabilityAbsence = {
   disposition: 'gone',
   reason: 'no_access',
@@ -61,57 +48,35 @@ function stillThere(
   return { disposition: 'unavailable', reason, displayName };
 }
 
-/** A capability selected out of a marketplace: a plugin key or a skill name. */
 export interface MarketplaceCapabilityRef {
   readonly marketplaceExternalId: string;
   readonly name: string;
 }
 
-/**
- * Every ref of each category a selection names, so the first absence asked
- * in a category answers all of that category's refs with one batch.
- */
 export interface CapabilityAbsenceRefs {
   readonly customSkills: readonly string[];
   readonly curatedSkills: readonly string[];
   readonly curatedPlugins: readonly string[];
-  /** Selected directly and declared by the selected curated plugins. */
   readonly curatedMcpServers: readonly string[];
   readonly marketplacePlugins: readonly MarketplaceCapabilityRef[];
   readonly marketplaceSkills: readonly MarketplaceCapabilityRef[];
 }
 
-/** Answers why each kind of selected capability is missing. */
 export interface CapabilityAbsenceLookup {
-  /** A custom skill: deleted, or no longer shared with the workspace's owner. */
   customSkill(externalId: string): Promise<CapabilityAbsence>;
-  /** A curated skill: deleted, inactive, or in no plugin this brand serves. */
   curatedSkill(key: string): Promise<CapabilityAbsence>;
-  /** A curated plugin: deleted, inactive, or not linked to this brand. */
   curatedPlugin(key: string): Promise<CapabilityAbsence>;
-  /** A curated MCP server: deleted, inactive, or not linked to this brand. */
   curatedMcpServer(key: string): Promise<CapabilityAbsence>;
-  /**
-   * A marketplace plugin: its marketplace deleted or no longer shared, or the
-   * plugin dropped from it. A marketplace that has not pinned a revision yet
-   * is still syncing, not gone.
-   */
   marketplacePlugin(
     marketplaceExternalId: string,
     pluginKey: string,
   ): Promise<CapabilityAbsence>;
-  /** A skill selected out of a marketplace plugin, by the same rules. */
   marketplaceSkill(
     marketplaceExternalId: string,
     skillName: string,
   ): Promise<CapabilityAbsence>;
 }
 
-/**
- * Answers for `ref` from one batch over every ref `wanted` names, read on
- * the first question and shared after. A ref outside `wanted` is answered by
- * a batch of its own.
- */
 function batchedLookup<Ref, Answer>(
   wanted: readonly Ref[],
   identity: (ref: Ref) => string,
@@ -161,11 +126,6 @@ async function readCustomSkills(
   };
 }
 
-/**
- * A curated row by key: deleted when no row has it, out of the brand's
- * catalog when the brand-scoped read misses it. Curated names are catalog
- * data, so they are read whatever the brand.
- */
 function curatedAnswers(
   existing: ReadonlyArray<{ key: string; name: string }>,
   visible: ReadonlyArray<{ key: string }>,
@@ -244,11 +204,6 @@ async function readCuratedMcpServers(
   return curatedAnswers(existing, visible);
 }
 
-/**
- * A marketplace as this workspace's owner sees it: null when deleted,
- * `visible: false` when no longer shared with them, in which case nothing
- * about it is read.
- */
 type MarketplaceSight =
   | { readonly visible: true; readonly id: number; readonly pinned: boolean }
   | { readonly visible: false }
@@ -293,7 +248,6 @@ async function readMarketplaces(
 const marketplaceRefIdentity = (ref: MarketplaceCapabilityRef): string =>
   `${ref.marketplaceExternalId}\u0000${ref.name}`;
 
-/** The marketplace each ref names, read before anything inside it is. */
 async function sightsOf(
   refs: readonly MarketplaceCapabilityRef[],
   marketplace: (externalId: string) => Promise<MarketplaceSight>,
@@ -303,17 +257,14 @@ async function sightsOf(
   ];
   return new Map(
     await Promise.all(
-      externalIds.map(
-        async (id): Promise<[string, MarketplaceSight]> => [
-          id,
-          await marketplace(id),
-        ],
-      ),
+      externalIds.map(async (id): Promise<[string, MarketplaceSight]> => [
+        id,
+        await marketplace(id),
+      ]),
     ),
   );
 }
 
-/** Refs inside marketplaces the owner can still see, grouped by marketplace. */
 function visibleRefs(
   refs: readonly MarketplaceCapabilityRef[],
   sights: ReadonlyMap<string, MarketplaceSight>,
@@ -329,7 +280,6 @@ function visibleRefs(
   return grouped;
 }
 
-/** Answer a marketplace ref whose marketplace is missing or hidden. */
 function marketplaceAbsence(
   sight: MarketplaceSight | undefined,
 ): CapabilityAbsence | { readonly id: number; readonly pinned: boolean } {
@@ -378,10 +328,6 @@ async function readMarketplacePlugins(
   };
 }
 
-/**
- * Whether a plugin's member inventory lists a skill by `name`: the match the
- * inventory's JSON containment filter makes in the database.
- */
 function listsSkill(inventory: Prisma.JsonValue, name: string): boolean {
   if (
     inventory === null ||
@@ -438,14 +384,6 @@ async function readMarketplaceSkills(
   };
 }
 
-/**
- * One lookup per bundle build. Each category is read at most once, lazily on
- * its first missing ref, so a build with nothing missing reads nothing and
- * one with many missing refs in a category reads no more than one with a
- * single one: the existence read and the visibility-scoped read are issued
- * together for every ref the category names (marketplace refs add one read
- * of the plugins, or of the skills, inside the marketplaces still visible).
- */
 export function createCapabilityAbsenceLookup(
   ctx: CapabilityBundleProducerContext,
   wanted: CapabilityAbsenceRefs,

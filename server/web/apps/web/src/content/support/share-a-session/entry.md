@@ -61,7 +61,7 @@ You can also choose **Unshare** from the actions under a reply.
 
 The link stops working, people lose access, and the shared session and its comments are removed. The chat on your computer stays as it is. Only the person who shared a session can stop sharing it. If you share it again later, it gets a new link.
 
-To build the shared session, the app first uploads its turns to your own account, where only you can see them. Stopping sharing removes the shared session, not that private copy, which stays in your account.
+To build the shared session, the app first uploads its turns to your own account, where only you can see them. Stopping sharing removes the shared session and that private copy. A copy can stay if you stopped sharing in an earlier version or an upload was interrupted. Only you can see it. To remove it, share the chat again, then stop sharing.
 
 ## Next steps
 

@@ -41,7 +41,6 @@ export function isUncertainEditFailure(error: unknown): boolean {
   );
 }
 
-/** Bound a response without dropping a late acquisition's cleanup callback. */
 export async function boundedEditRequest<T>(
   request: Promise<T>,
   bound: ConversationRequestBound = conversationRequestBound('edit'),
@@ -105,8 +104,6 @@ export function createQueuedEditHoldClient(
   };
   const expired = (): boolean => {
     const wall = Date.now();
-    // A wall clock moving backwards cannot safely extend a lease. Checking
-    // both clocks covers platforms whose monotonic clock pauses during sleep.
     const discontinuity = wall < lastWall;
     lastWall = wall;
     return (

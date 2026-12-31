@@ -1,13 +1,3 @@
-/**
- * Scoped Core task reads behind the cloud Subagents panel (CAN-5206): root
- * chats with their task counts, a chat's task list and a task's older
- * transcript pages. Reads only; Stop lives with the task commands.
- *
- * A closed cloud tab is an archived (not deleted) chat row on a row that
- * still exists, and its Core session keeps running, so a closed tab with live
- * work is still a Subagents root (REG-3065 decision D3). Only its owner may
- * read its tasks.
- */
 import type { CurrentAccountUser } from '@/lib/account/auth-gate-service';
 import {
   CoreApiError,
@@ -33,24 +23,19 @@ import {
   type AgentTaskSessionCounts,
 } from './agent-task-reads-wire';
 
-/** Core accepts at most this many session ids per summaries request. */
 const SUMMARY_SESSION_BATCH = 100;
-/** Bounds the closed tabs a worktree's root list considers, newest first. */
 const CLOSED_TAB_LIMIT = 200;
-/** Bounds the Core pages one summaries batch may walk. */
 const SUMMARY_PAGE_LIMIT = 20;
 export const AGENT_TASK_TRANSCRIPT_PAGE_DEFAULT = 500;
 export const AGENT_TASK_TRANSCRIPT_PAGE_MAX = 500;
 const AGENT_TASK_CURSOR_EXPIRED = 'AGENT_TASK_CURSOR_EXPIRED';
 const AGENT_TASK_CURSOR_INVALID = 'AGENT_TASK_CURSOR_INVALID';
 
-/** A request the route answers with 400. */
 export class CloudAgentTaskReadInputError extends Error {}
 
 export interface CloudSubagentRoot {
   readonly chatId: string;
   readonly title: string | null;
-  /** The chat's tab is closed; it is listed only while work is live. */
   readonly closed: boolean;
   readonly subagentTotal: number;
   readonly subagentLive: number;
@@ -69,27 +54,18 @@ interface WorktreeChatRow {
   readonly archivedAt: Date | null;
 }
 
-/** Whose flag and Core account govern a row's reads. */
 interface RowOwner {
   readonly accountId: string;
   readonly ownerRoutingUser?: OwnedChat['ownerRoutingUser'];
 }
 
 interface LiveRow {
-  /** Chats of the row, before the open/closed split. */
   readonly scope: Prisma.CloudChatWhereInput;
   readonly owner: RowOwner;
 }
 
-/** Not archived, deleted or purged: the `active` lifecycle state. */
 const ACTIVE = { archivedAt: null, expiresAt: null, purgedAt: null } as const;
 
-/**
- * A chat of one of the user's active projects that is open or closed, but
- * never deleted (retained with an expiry) or purged, and finished
- * provisioning. Deleted chats are not closed tabs: their transcripts stay out
- * of every read here.
- */
 function ownedChatRows(userId: number): Prisma.CloudChatWhereInput {
   return {
     purgedAt: null,
@@ -99,13 +75,6 @@ function ownedChatRows(userId: number): Prisma.CloudChatWhereInput {
   };
 }
 
-/**
- * One sidebar row the user owns, while it exists: a repository worktree
- * while it and its project are active, open tabs or not (closing the last
- * tab leaves the worktree and its Core work running); a Cowork row (a task
- * chat's id) while its task owner's tab is open, since closing it ends the
- * row. Archived, deleted and purged rows have none.
- */
 async function liveRow(
   userId: number,
   rowExternalId: string,
@@ -141,7 +110,6 @@ async function liveRow(
     )
       return null;
     return {
-      // Chats of this worktree in its own project, as getOwnedChat requires.
       scope: {
         cloudWorktreeId: worktree.id,
         workspaceId: worktree.cloudWorkspaceId,
@@ -178,7 +146,6 @@ async function liveRow(
   };
 }
 
-/** A live row's open tabs and its newest closed tabs. */
 async function rowChats(
   userId: number,
   row: LiveRow,
@@ -235,7 +202,6 @@ async function sessionCounts(
           error.code === AGENT_TASK_CURSOR_EXPIRED &&
           !restarted
         ) {
-          // The frozen order expired between pages: read the batch again.
           restarted = true;
           cursor = undefined;
           continue;
@@ -253,12 +219,6 @@ async function sessionCounts(
   return counts;
 }
 
-/**
- * The Subagents roots of one sidebar row: every open tab with its task
- * counts, plus each closed tab with live subagents or live background work.
- * `available: false` when agent tasks are off for the owner or Core cannot
- * read scoped summaries; the web then lists open tabs as before.
- */
 export async function loadWorktreeSubagentRoots(
   userId: number,
   worktreeExternalId: string,
@@ -297,20 +257,12 @@ export async function loadWorktreeSubagentRoots(
   return { available: true, roots };
 }
 
-/** The Core session one task read addresses, after access checks. */
 export interface CloudAgentTaskReadTarget {
   readonly accountId: string;
   readonly sessionId: string;
-  /** Agent tasks are on for the chat's owner. */
   readonly agentTasks: boolean;
 }
 
-/**
- * A chat the caller may read tasks of: an open chat it can VIEW (owner or
- * shared viewer, through the shared chat access rules), or one of its own
- * closed, not deleted, tabs on a row that still exists. Shared viewers never
- * reach closed tabs.
- */
 export async function resolveAgentTaskReadTarget(
   user: Pick<CurrentAccountUser, 'id' | 'isAnonymous'>,
   chatExternalId: string,
@@ -368,7 +320,6 @@ function cursorError(error: unknown): never {
   throw error;
 }
 
-/** One page of the chat session's tasks, as Core sent them. */
 export async function listAgentTasksForChat(
   target: CloudAgentTaskReadTarget,
   query: CoreAgentTaskListQuery,
@@ -401,11 +352,9 @@ export type CloudAgentTaskTranscriptResult =
       readonly task: unknown;
       readonly messages: readonly unknown[];
       readonly events: readonly unknown[];
-      /** Opaque cursor for the next older page; null at the start. */
       readonly before: string | null;
     };
 
-/** One backward page of a task's transcript, newest first by page. */
 export async function readAgentTaskTranscriptForChat(
   target: CloudAgentTaskReadTarget,
   taskId: string,
@@ -426,7 +375,6 @@ export async function readAgentTaskTranscriptForChat(
       { ...(bounds ?? {}), limit: input.limit },
     );
   } catch (error) {
-    // A Core without backward paging rejects `direction` and the bounds.
     if (
       error instanceof CoreApiError &&
       error.status === 400 &&

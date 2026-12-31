@@ -1,11 +1,3 @@
-// `selfhost:create-admin`: makes a self-host install's first admin, or promotes
-// an existing account (CAN-7959). The entry script in
-// `scripts/selfhost-create-admin.ts` only wires real dependencies into
-// `runCreateAdmin`; everything here takes its inputs as arguments.
-//
-// Imports stay free of Prisma, Next and better-auth so the refusals can be
-// exercised without a database.
-
 import { z } from 'zod';
 import {
   PASSWORD_COMPROMISED_CODE,
@@ -24,12 +16,9 @@ export const CREATE_ADMIN_COMMAND = 'selfhost:create-admin';
 const PWNED_SETTING: SettingName = 'PWNED_PASSWORDS_API_URL';
 const PEPPER_SETTING: SettingName = 'AUTH_PASSWORD_PEPPER';
 const DATABASE_SETTING: SettingName = 'DATABASE_URL';
-/** `breached-password.ts` uses this when the setting is unset. */
 const DEFAULT_PWNED_ENDPOINT = 'https://api.pwnedpasswords.com/range/';
-/** Stop reading piped input well past the longest allowed password. */
 const MAX_STDIN_BYTES = 4096;
 
-/** A refusal: the command exits non-zero with this one-line message. */
 export class CreateAdminRefusal extends Error {
   override readonly name = 'CreateAdminRefusal';
 }
@@ -52,7 +41,6 @@ function refuse(message: string): never {
 
 const USAGE = `Usage: ${CREATE_ADMIN_COMMAND} --email <address> [--name <name>] [--promote-existing] [--password-stdin]`;
 
-/** Parses argv after the script name. Passwords are never accepted here. */
 export function parseCreateAdminArgs(argv: readonly string[]): CreateAdminArgs {
   let email: string | undefined;
   let name: string | undefined;
@@ -104,11 +92,6 @@ export function parseCreateAdminArgs(argv: readonly string[]): CreateAdminArgs {
   return { email, name: trimmedName, promoteExisting, passwordStdin };
 }
 
-/**
- * The address as sign-up stores it: trimmed and lowercased by
- * `normalizeEmailAddress`, which `resolveAuthEmail` applies, and a valid
- * address by the same zod check better-auth's sign-up body uses.
- */
 export function normalizeAdminEmail(raw: string): string {
   const email = normalizeEmailAddress(raw);
   if (!email || !z.email().safeParse(email).success)
@@ -116,7 +99,6 @@ export function normalizeAdminEmail(raw: string): string {
   return email;
 }
 
-/** Same bounds as `emailAndPassword` in `auth.ts` and the password route. */
 export function assertPasswordLength(password: string): void {
   if (password.length < PASSWORD_MIN_LENGTH)
     refuse(
@@ -128,7 +110,6 @@ export function assertPasswordLength(password: string): void {
     );
 }
 
-/** Refuses unless the environment runs the self-host profile and has what hashing and storage need. */
 export function assertSelfhostEnvironment(env: EnvSource): void {
   let profile: string;
   try {
@@ -145,15 +126,12 @@ export function assertSelfhostEnvironment(env: EnvSource): void {
     refuse(
       `${DATABASE_SETTING} is not set. Run this with the same environment as the app.`,
     );
-  // Required under selfhost: without the app's pepper the stored hash would
-  // never match at sign-in.
   if (!readSetting(PEPPER_SETTING, env))
     refuse(
       `${PEPPER_SETTING} is not set. Run this with the same environment as the app.`,
     );
 }
 
-/** Where the breached-password check goes, for operator messages only. */
 export function breachedPasswordEndpoint(env: EnvSource): string {
   const raw = readSetting(PWNED_SETTING, env) ?? DEFAULT_PWNED_ENDPOINT;
   try {
@@ -174,7 +152,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-/** better-auth's `APIError` carries the policy's code on `body`. */
 function isPasswordCompromisedError(error: unknown): boolean {
   return (
     isRecord(error) &&
@@ -183,11 +160,6 @@ function isPasswordCompromisedError(error: unknown): boolean {
   );
 }
 
-// ---------------------------------------------------------------------------
-// Password input
-// ---------------------------------------------------------------------------
-
-/** The parts of `process.stdin` the password readers use. */
 export interface PasswordInput extends NodeJS.ReadableStream {
   isTTY?: boolean;
   isRaw?: boolean;
@@ -198,7 +170,6 @@ export interface PromptOutput {
   write(text: string): unknown;
 }
 
-/** Reads piped input to its end and strips one trailing newline. */
 export async function readPasswordFromStdin(
   input: PasswordInput,
 ): Promise<string> {
@@ -223,7 +194,6 @@ export async function readPasswordFromStdin(
   return text;
 }
 
-/** One no-echo line from a TTY in raw mode. Ctrl-C and Ctrl-D cancel. */
 function promptHidden(
   input: PasswordInput,
   output: PromptOutput,
@@ -269,7 +239,6 @@ function promptHidden(
   });
 }
 
-/** Asks twice on a TTY; the two entries must match. */
 export async function promptPasswordTwice(
   input: PasswordInput,
   output: PromptOutput,
@@ -281,7 +250,6 @@ export async function promptPasswordTwice(
   return first;
 }
 
-/** Fails at once, before any prompt, when there is no way to read a password. */
 export function assertPasswordSourceAvailable(
   args: Pick<CreateAdminArgs, 'passwordStdin'>,
   input: PasswordInput,
@@ -293,10 +261,6 @@ export function assertPasswordSourceAvailable(
     );
 }
 
-// ---------------------------------------------------------------------------
-// Create or promote
-// ---------------------------------------------------------------------------
-
 export interface AdminAccount {
   id: number;
   email: string;
@@ -307,16 +271,9 @@ export interface ExistingAccount extends AdminAccount {
   isServiceAccount: boolean;
 }
 
-/** Storage the command needs; `create-admin-store.ts` is the Prisma one. */
 export interface CreateAdminStore {
-  /** The account sign-up would match for `email`: exact, then canonical. */
   findExisting(email: string): Promise<ExistingAccount | null>;
-  /** Sets role ADMIN and status ACTIVE only. */
   promote(id: number): Promise<AdminAccount>;
-  /**
-   * One transaction: the user, its credential account and its personal
-   * organization. Throws `AccountExistsError` on a unique-email conflict.
-   */
   create(input: {
     email: string;
     name: string;
@@ -324,7 +281,6 @@ export interface CreateAdminStore {
   }): Promise<AdminAccount>;
 }
 
-/** The store's signal that a concurrent run created the address first. */
 export class AccountExistsError extends Error {
   override readonly name = 'AccountExistsError';
 }
@@ -333,14 +289,8 @@ export interface CreateAdminDeps {
   argv: readonly string[];
   env: EnvSource;
   stdin: PasswordInput;
-  /** Prompts and notices. Never the password or its hash. */
   stderr: PromptOutput;
-  /**
-   * Opened only after the argument and environment checks pass, so a refusal
-   * never needs a database (the Prisma module throws on import without one).
-   */
   openStore: () => Promise<CreateAdminStore>;
-  /** `hashPasswordWithPolicy` in production. */
   hashPassword: (password: string) => Promise<string>;
 }
 
@@ -374,8 +324,6 @@ export async function runCreateAdmin(
   const args = parseCreateAdminArgs(deps.argv);
   assertSelfhostEnvironment(deps.env);
   const email = normalizeAdminEmail(args.email);
-  // Without --promote-existing a password is always needed, so a missing
-  // source fails before the database is touched.
   if (!args.promoteExisting) assertPasswordSourceAvailable(args, deps.stdin);
 
   const store = await deps.openStore();
@@ -406,12 +354,10 @@ export async function runCreateAdmin(
   } catch (error) {
     if (error instanceof AccountExistsError)
       refuse(existingAccountRefusal(email));
-    // A database error can echo the written values; keep both secrets out.
     throw new Error(describeUnexpectedError(error, [passwordHash, password]));
   }
 }
 
-/** One line for an unexpected failure, with any secret removed. */
 export function describeUnexpectedError(
   error: unknown,
   secrets: readonly string[] = [],
@@ -419,7 +365,6 @@ export function describeUnexpectedError(
   const code =
     isRecord(error) && typeof error.code === 'string' ? ` (${error.code})` : '';
   const raw = error instanceof Error ? error.message : String(error);
-  // Prisma puts the call site first and the cause on the last line.
   let line = raw.split('\n').findLast((part) => part.trim() !== '') ?? '';
   for (const secret of secrets) {
     if (secret) line = line.split(secret).join('[redacted]');

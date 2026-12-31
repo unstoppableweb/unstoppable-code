@@ -8,15 +8,6 @@ import { variation } from './server';
 
 const FLAG = CLIENT_FEATURE_FLAGS.canopyDesktopWebhookOrchestratorRequests;
 
-/**
- * The personal webhook for one account
- * (`canopy-desktop-webhook-orchestrator-requests`, CAN-9006): whether
- * Settings → Connections shows the Webhook row and its token management,
- * and whether the send endpoint takes a token's messages. The same flag
- * makes the desktop refuse a webhook session's send (CAN-9004). Anonymous
- * users never get it. A context that cannot be built falls back to the
- * flag's unavailable value (`false`).
- */
 export async function isWebhookOrchestratorRequestsEnabledFor(
   user: BrowserFeatureFlagUser & { readonly isAnonymous: boolean },
 ): Promise<boolean> {

@@ -3,10 +3,6 @@ import type { JSX } from 'react';
 
 const GLYPHS = '{}[]()<>/$#%*+=;:.|~^';
 
-/**
- * Deterministic LCG so the glyph field is stable across renders: identical
- * SSR and hydration output, and reproducible render tests.
- */
 function seededRandom(seed: number): () => number {
   let state = seed % 2147483647;
   if (state <= 0) state += 2147483646;
@@ -16,35 +12,18 @@ function seededRandom(seed: number): () => number {
   };
 }
 
-/** The landing hero's off-center fade: clear where the headline sits. */
 const HERO_MASK =
   '[mask-image:radial-gradient(ellipse_70%_70%_at_30%_35%,transparent_25%,black_75%)]';
 
-/**
- * Shared decorative backdrop: a sparse full-bleed field of faint terminal
- * glyphs that gently twinkle (CSS-only `glyph-twinkle` animation defined in
- * globals.css, static under prefers-reduced-motion). Rows are generated wide
- * enough (~3100px of monospace text) to cover ultrawide viewports; overflow
- * clipping keeps character size fixed as the window resizes — no stretching.
- *
- * This is the one source of the glyph theme. Surfaces tune it via props
- * instead of reimplementing it: the landing hero uses the defaults plus
- * `glow`, the login page clears the center for its card, and the dashboard
- * runs it fainter with a downward fade.
- */
 export function GlyphBackdrop({
   glyphClassName = 'fg-primary/10',
   maskClassName = HERO_MASK,
   glow = false,
   rows = 30,
 }: {
-  /** Tailwind color/opacity utilities for the glyph text. */
   glyphClassName?: string;
-  /** Arbitrary-value mask utility controlling where the field fades. */
   maskClassName?: string;
-  /** Brand glow pinned to the content column's top-right corner. */
   glow?: boolean;
-  /** Row count (24px line height each); raise for taller surfaces. */
   rows?: number;
 }): JSX.Element {
   const rand = seededRandom(1337);

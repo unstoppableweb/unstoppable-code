@@ -7,34 +7,6 @@ import { publicRoute } from '@/lib/observability/api-route';
 import { smartLinkSurface } from '@/lib/smart-links/registry';
 import { resolveSmartLinkRedirect } from '@/lib/smart-links/smart-link-redirect';
 
-/**
- * Growth smart link (GRO-224): one public URL per campaign destination.
- *
- * `/go/<key>` sends iPhones and Android phones to the brand's store listing,
- * and everyone else (desktop, crawlers, unknown devices) to the key's website
- * path. See `docs/web-smart-links.md` for the registered keys and how Growth
- * tests and measures a link.
- *
- * Campaign capture happens BEFORE this handler: the attribution proxy records
- * the PageVisit (landing path `/go/<key>`), sets the visit and last-touch
- * cookies, and returns the browser here with the campaign still on the URL.
- * The resolver uses those values for the store parameters and keeps them off
- * the website fallback, which would otherwise record the click again.
- *
- * A store-routed human click the proxy captured is also recorded as download
- * intent, after the response, so measurement never delays or fails the
- * redirect. Only a captured click qualifies: the visit cookie can be up to 30
- * days old, and attaching an untagged click's store intent to that earlier
- * visit would misreport the earlier click's routing.
- *
- * Under `CANOPY_WEB_MARKETING_SITE=off` (CAN-7958) every key 404s before a
- * redirect resolves: website fallbacks point at marketing paths.
- *
- * The redirect depends on the user agent and the attribution cookie, so it is
- * never cached. A website location is relative, resolved by the browser
- * against the public origin (the standalone server's `request.url` carries its
- * internal bind address).
- */
 export const GET = publicRoute(
   'go/[key]',
   async (
@@ -73,13 +45,12 @@ export const GET = publicRoute(
       request.method === 'GET' &&
       shouldRecordHumanView(request.headers)
     ) {
-      after(
-        (): Promise<void> =>
-          downloadFunnel.onSmartLinkStoreClick(request, {
-            brandId: brand.id,
-            platform: redirect.platform,
-            surface: smartLinkSurface(routedKey),
-          }),
+      after((): Promise<void> =>
+        downloadFunnel.onSmartLinkStoreClick(request, {
+          brandId: brand.id,
+          platform: redirect.platform,
+          surface: smartLinkSurface(routedKey),
+        }),
       );
     }
 

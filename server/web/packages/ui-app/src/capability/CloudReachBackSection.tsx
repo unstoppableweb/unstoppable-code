@@ -11,18 +11,14 @@ import {
 } from '@canopy/ui-shared/components';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 
-/** A tool the server lists. */
 export interface CloudReachBackTool {
   readonly name: string;
   readonly description?: string;
 }
 
-/** What the person allowed for this server and config. */
 export interface CloudReachBackState {
-  /** Null allows every tool the server lists. */
   readonly enabledTools: readonly string[] | null;
   readonly allowWithoutAsking: readonly string[];
-  /** Why its last cloud chat call couldn't reach it; null once one does. */
   readonly unreachable?: string | null;
 }
 
@@ -36,18 +32,15 @@ export type CloudReachBackDecision =
   | 'approval_timeout'
   | 'no_window';
 
-/** One call a cloud chat made; never its arguments or result. */
 export interface CloudReachBackCall {
   readonly at: string;
   readonly chatTitle: string | null;
-  /** Null when the call started the server. */
   readonly toolName: string | null;
   readonly decision: CloudReachBackDecision;
 }
 
 export interface CloudReachBackSectionProps {
   readonly serverName: string;
-  /** Null while cloud chats can't reach this server. */
   readonly state: CloudReachBackState | null;
   readonly loadTools: () => Promise<readonly CloudReachBackTool[]>;
   readonly onAllow: (selection: {
@@ -55,7 +48,6 @@ export interface CloudReachBackSectionProps {
     readonly allowWithoutAsking: string[];
   }) => Promise<void>;
   readonly onTurnOff: () => Promise<void>;
-  /** Newest first. */
   readonly calls: readonly CloudReachBackCall[];
   readonly busy?: boolean;
   readonly formatTimestamp?: (iso: string) => string;
@@ -109,15 +101,11 @@ function AllowDialog({
     new Set(state?.allowWithoutAsking ?? []),
   );
   const [saving, setSaving] = useState(false);
-  // A rejected allow is a failure to record; the empty-selection reminder is
-  // a precondition the person fixes, so it is shown without recording.
   const [error, setError] = useState<{
     readonly message: string;
     readonly failed: boolean;
   } | null>(null);
 
-  // Loaded and chosen once, when the dialog opens: a re-render of the page
-  // mustn't put back the defaults over the person's choices.
   const opened = useRef({
     loadTools,
     enabledTools: state?.enabledTools ?? null,
@@ -129,7 +117,6 @@ function AllowDialog({
       .then((listed) => {
         if (!current) return;
         setTools({ status: 'loaded', tools: listed });
-        // Every listed tool by default, as a local chat would offer.
         setUsed(new Set(enabledTools ?? listed.map((tool) => tool.name)));
       })
       .catch(() => {
@@ -269,12 +256,6 @@ function AllowDialog({
   );
 }
 
-/**
- * Whether cloud chats can reach this MCP server on this computer (CAN-6176
- * PR 7c): the tools they may use, which run without asking, the off switch,
- * and what reached it lately. Hosts without the `cloudReachBack` capability
- * don't mount it.
- */
 export function CloudReachBackSection({
   serverName,
   state,

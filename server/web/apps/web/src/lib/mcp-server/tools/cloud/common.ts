@@ -41,7 +41,6 @@ const NETWORK_ERROR_CODES = new Set([
   'UND_ERR_SOCKET',
 ]);
 
-/** A managed project's kind, from how its workspace runs; null when unknown. */
 export function cloudProjectKind(
   executionKind: CloudWorkspaceExecutionKind | undefined,
 ): 'repository' | 'no_repository' | null {
@@ -72,7 +71,6 @@ export function cloudSafeName(
   fallback: string,
   max: number,
 ): string {
-  // `max` counts UTF-16 units, as zod's string bounds do; never split a surrogate pair.
   let sanitized = '';
   for (const character of name.replace(CONTROL_CHARACTERS_PATTERN, '').trim()) {
     if (sanitized.length + character.length > max) break;
@@ -154,7 +152,6 @@ export async function cloudProjectOrganizationId(
     ) {
       return membership.organization.externalId;
     }
-    // Work an organization still owns stays under its policy after the user leaves.
     const organization = await db.organization.findUnique({
       where: { id: owner.id },
       select: { deletedAt: true },
@@ -179,7 +176,6 @@ function notFound(message: string): { ok: false; error: ToolError } {
   return { ok: false, error: toolError('not_found', message) };
 }
 
-/** The cloud projects a selected-projects connection covers, or null when it covers all. */
 export function selectedCloudProjectIds(
   context: ServerAuthorizedToolContext,
 ): ReadonlySet<string> | null {
@@ -262,7 +258,6 @@ export async function resolveCloudProjectForWrite(
   return resolveCloudProjectWithAccess(context, input, 'write');
 }
 
-/** `organizationId` when this connection may read in that organization, otherwise null. */
 async function readableOrganizationId(
   context: ServerAuthorizedToolContext,
   organizationId: string | null,
@@ -272,11 +267,6 @@ async function readableOrganizationId(
   return organization.ok ? organizationId : null;
 }
 
-/**
- * The organization a call on this project acts in, for a caller that omits
- * one. Null keeps an unknown or unreadable project indistinguishable; the
- * project resolvers still authorize the organization this returns.
- */
 export async function derivedCloudProjectOrganizationId(
   context: ServerAuthorizedToolContext,
   projectId: string,
@@ -294,7 +284,6 @@ export async function derivedCloudProjectOrganizationId(
   );
 }
 
-/** Read access to a project named without its organization. */
 export async function resolveCloudProjectById(
   context: ServerAuthorizedToolContext,
   projectId: string,

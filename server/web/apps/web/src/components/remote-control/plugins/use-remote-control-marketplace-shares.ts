@@ -27,10 +27,8 @@ import {
   type RemoteControlCatalogFetcher,
 } from './use-remote-control-catalog';
 
-/** The shared lists' first pages, as the Marketplace's first screen reads them. */
 const SHARED_FIRST_SCREENS = sharedCatalogFirstScreens();
 
-/** The reusable types whose team and organization shares list from the cloud. */
 export type RemoteControlSharedKind =
   | 'skill'
   | 'pipeline'
@@ -39,13 +37,11 @@ export type RemoteControlSharedKind =
   | 'plugin'
   | 'blueprint';
 
-/** Paging for one kind's list; the page offers it on that kind's tab. */
 export type RemoteControlSharedPaging = Pick<
   RemoteControlCatalog<unknown>,
   'hasMore' | 'loadingMore' | 'loadMore'
 >;
 
-/** Team and organization shares of every reusable type but automations. */
 export interface RemoteControlMarketplaceShares {
   skills: SharedSkillSummary[];
   pipelines: PipelineApiItem[];
@@ -53,16 +49,9 @@ export interface RemoteControlMarketplaceShares {
   agents: SharedAgentSummary[];
   plugins: SharedPluginSummary[];
   projectTemplates: WorkspaceTemplateShareSummary[];
-  /**
-   * Shared agents can list for this account: the rollout flag is on and the
-   * agents route has not answered "not available". Without it the
-   * Marketplace has no Agents tab to offer.
-   */
   agentsAvailable: boolean;
-  /** Kinds whose list failed to load; the others are still served. */
   failedKinds: readonly RemoteControlSharedKind[];
   paging: Readonly<Record<RemoteControlSharedKind, RemoteControlSharedPaging>>;
-  /** Re-reads every kind that failed. */
   retry: () => void;
 }
 
@@ -85,7 +74,6 @@ function projectTemplateId(item: WorkspaceTemplateShareSummary): string {
   return item.externalId;
 }
 
-/** A shared list's reader, narrowed to one author when one is given. */
 function byAuthor<T>(
   fetch: (
     cursor: string | null,
@@ -109,13 +97,6 @@ function pagingOf(
   };
 }
 
-/**
- * Team and organization shares for the portal Marketplace, one cloud list per
- * reusable type. Like the automations they sit beside, they list whether or
- * not a desktop is paired and never block the page: each kind loads on its
- * own, so a failed or unavailable kind leaves the others as they were. Guests
- * have no account to read any list for.
- */
 export function useRemoteControlMarketplaceShares({
   enabled,
   agentsEnabled,
@@ -123,14 +104,8 @@ export function useRemoteControlMarketplaceShares({
   createdBy,
 }: {
   enabled: boolean;
-  /** Resolved on the server from the shared agents rollout flag. */
   agentsEnabled: boolean;
   query: string;
-  /**
-   * `'me'` reads every list with `createdBy=me` ("Shared by me"), so the
-   * server filters authorship before it pages. A new author retires reads
-   * still in flight for the old one.
-   */
   createdBy?: RemoteControlSharedAuthor;
 }): RemoteControlMarketplaceShares {
   const { context, personalOrganizationId } = useResourceContext();
@@ -170,8 +145,6 @@ export function useRemoteControlMarketplaceShares({
     }),
     [context, createdBy, personalOrganizationId],
   );
-  // The first pages the page arrived with, narrowed to the same context.
-  // They list every author, so "Shared by me" reads its own.
   const firstScreens = useMemo(
     () => ({
       skills: scopeRemoteControlCatalogFirstScreen(
@@ -235,8 +208,6 @@ export function useRemoteControlMarketplaceShares({
     ...(createdBy ? {} : { firstScreen: firstScreens.agents }),
     idOf: agentId,
   });
-  // Plugins and project templates answer with their whole list and take no
-  // search term, so the Marketplace query never re-reads them.
   const plugins = useRemoteControlCatalog({
     enabled,
     fetchPage: fetchers.plugins,

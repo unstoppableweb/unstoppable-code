@@ -1,22 +1,3 @@
-// ---------------------------------------------------------------------------
-// Cloud chat attention (CAN-5656).
-//
-// Agentic Core posts each question and tool approval of an agent session as
-// it is requested and as it settles (answered, expired, closed or cancelled):
-// the `interaction.event` v1 contract in `CAN-5656-plan.md`. This module turns
-// those into the `cloud.attention` realtime signal on one user's cloud stream,
-// so `/chat` can alert them about a chat that is not on screen and withdraw
-// the alert once nobody needs to answer.
-//
-// The alert goes to the user whose message started the chat's latest turn,
-// falling back to the chat's owner, and only while that user may still answer
-// in the chat. The realtime rows double as this module's state: the request's
-// row names its recipient, so the settle reaches the same user, and a settle's
-// row makes a request that arrives after it a no-op.
-//
-// SERVER-ONLY.
-// ---------------------------------------------------------------------------
-
 import { z } from 'zod';
 import type { CloudAttentionRealtimeSignal } from '@canopy/protocol/realtime';
 import { resolveCloudChatAccess } from '@/lib/cloud/cloud-chat-access';
@@ -36,7 +17,6 @@ const INTERACTION_STATUSES = [
   'EXPIRED',
 ] as const;
 
-/** Core's `interaction.event` v1 body. Unknown fields are ignored. */
 export const interactionEventSchema = z.object({
   version: z.literal(1),
   eventId: z.string().min(1).max(512),
@@ -45,8 +25,6 @@ export const interactionEventSchema = z.object({
   contextAccountId: z.string().min(1).max(256),
   agentSessionId: z.string().min(1).max(256),
   interactionId: z.string().min(1).max(256),
-  // SECRET_REQUEST: an agent's RequestSecrets, which needs the person as a
-  // question does; the alert names no secret.
   interactionType: z.enum(['USER_INPUT', 'APPROVAL_REQUEST', 'SECRET_REQUEST']),
   status: z.enum(INTERACTION_STATUSES),
   toolName: z.string().max(512).nullable(),
@@ -55,24 +33,8 @@ export const interactionEventSchema = z.object({
 
 export type InteractionEvent = z.infer<typeof interactionEventSchema>;
 
-/**
- * What became of an event: `published` reached a stream, `duplicate` was
- * already there, `ignored` names no chat or nobody who can answer, or is a
- * request that already settled or expired.
- */
 export type InteractionEventOutcome = 'published' | 'duplicate' | 'ignored';
 
-/**
- * Remember who sent a chat's latest turn: the turn Core accepted last, by
- * its accept time, so a replay of an older turn never takes it over and a
- * recovered retry of the latest one still records it. Best-effort: a
- * failure only costs the alert its precise recipient, so it never fails
- * the turn.
- *
- * shortcut: one value per chat, so a turn another member queues while a turn
- * runs takes over that turn's alerts; upgrade when Core's interaction event
- * names its originating turn and Canopy keys the sender by turn.
- */
 export async function recordCloudChatTurnSender(
   chatExternalId: string,
   userId: number,
@@ -133,10 +95,6 @@ async function findAttentionChat(
       };
 }
 
-/**
- * Whether `userId` may answer this kind of request in the chat today: the
- * interactions route's rule (`PROMPT`, and signed in for an approval).
- */
 async function canAnswer(
   userId: number,
   chatExternalId: string,
@@ -171,7 +129,6 @@ function attentionEventId(
   return `cloud.attention:${interactionId}:${state}`;
 }
 
-/** The request's recipient and chat, from the row it published. */
 function requestedTarget(row: {
   readonly ownerUserId: number | null;
   readonly payload: unknown;
@@ -190,12 +147,9 @@ function lockInteraction(
   tx: Prisma.TransactionClient,
   interactionId: string,
 ): Promise<number> {
-  // One interaction's request and settle may arrive at once on two pods; the
-  // lock orders them, so a request never publishes after its settle.
   return tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`cloud.attention:${interactionId}`}, 0))`;
 }
 
-/** Publish one Core interaction event to the user it concerns. */
 export async function handleInteractionEvent(
   event: InteractionEvent,
   now: Date = new Date(),
@@ -231,16 +185,12 @@ export async function handleInteractionEvent(
   if (event.type === 'interaction.resolved') {
     return prisma.$transaction(async (tx) => {
       await lockInteraction(tx, event.interactionId);
-      // A raised alert is withdrawn from whoever got it, even once its chat
-      // is archived or gone.
       const requested = await tx.realtimeEvent.findUnique({
         where: { eventId: attentionEventId(event.interactionId, 'requested') },
         select: { ownerUserId: true, payload: true },
       });
       const raised = requested === null ? null : requestedTarget(requested);
       if (raised !== null) return publish(tx, raised, 'resolved');
-      // Never raised: the owner's row still marks the interaction settled.
-      // On `tx`: a second pool connection inside the lock could wait forever.
       const chat = await findAttentionChat(event, tx);
       if (chat === null) return 'ignored';
       return publish(
@@ -263,7 +213,6 @@ export async function handleInteractionEvent(
   if (recipient === null) return 'ignored';
   return prisma.$transaction(async (tx) => {
     await lockInteraction(tx, event.interactionId);
-    // A settle that arrived first leaves its row; the request is then over.
     const settled = await tx.realtimeEvent.count({
       where: { eventId: attentionEventId(event.interactionId, 'resolved') },
     });

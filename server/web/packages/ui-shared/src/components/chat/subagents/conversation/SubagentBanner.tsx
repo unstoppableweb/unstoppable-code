@@ -38,7 +38,6 @@ import type { SubagentLineageTarget } from './SubagentLineageDetails';
 export interface SubagentBannerProps {
   readonly tree: SubagentTree;
   readonly node: SubagentNode;
-  /** Ancestors ordered from the root chat toward the selected node. */
   readonly ancestors: readonly SubagentNode[];
   readonly changeTotals?: SubagentChangeTotals;
   readonly expanded: boolean;
@@ -211,7 +210,6 @@ function FactsLine({
   );
 }
 
-/** Sticky, disclosure-style subagent chat identity and facts header (D17). */
 export function SubagentBanner({
   tree,
   node,

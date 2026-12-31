@@ -13,21 +13,12 @@ import { safeDownloadFilename } from './path-safety';
 const logger = loggerFor('org-transcripts-export-download');
 
 export interface OpenedExportDownload {
-  /** Decrypted ZIP bytes; destroy it on client abort. */
   stream: Readable;
   sizeBytes: number;
   filename: string;
-  /** Releases the download slot and destroys the storage read. Idempotent. */
   close: () => void;
 }
 
-/**
- * Opens a Ready export for streaming, in order: look it up inside the org,
- * require Ready and unexpired (`gone` otherwise), take a per-org slot
- * (`busy`), record `EXPORT_DOWNLOADED`, then open and decrypt the object. A
- * storage error before the first byte is `storage_unavailable`; a failed tag
- * mid-stream errors the stream, so the client sees a short body.
- */
 export async function openOrgTranscriptExportDownload(
   access: OrgTranscriptAccess,
   exportId: string,
@@ -96,9 +87,6 @@ export async function openOrgTranscriptExportDownload(
       );
     }
     const decryptor = new ExportSegmentDecryptor(dataKey, row.externalId);
-    // The slot is held until the client has read the last byte (the
-    // decryptor closes after its readable side ends or is destroyed), not
-    // just until the storage read has been decrypted.
     decryptor.once('close', close);
     pipeline(source, decryptor, (error) => {
       if (error) {

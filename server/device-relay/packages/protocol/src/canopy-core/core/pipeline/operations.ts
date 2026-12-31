@@ -47,36 +47,14 @@ import {
 export const PIPELINE_GRANTS = {
   read: 'core.pipeline.read',
   write: 'core.pipeline.write',
-  /**
-   * Reads a definition for a named run owner. No operation requires it, so
-   * an interface principal, whose grants are narrowed to its operations'
-   * required grants, never holds it.
-   */
   ownerRead: 'core.pipeline.ownerRead',
-  /**
-   * Installs a remote definition (CAN-7523). Only the daemon's proven owner
-   * connection and Electron main's own caller hold it; no interface profile
-   * lists the import.
-   */
   ownerImport: 'core.pipeline.ownerImport',
 } as const;
 
-/**
- * What `core.pipeline.definition.import` requires (CAN-7523). Owner proof alone
- * grants the import: a deliberate, approved exception to the rule that owner
- * proof does not establish trust, until E1 (CAN-4729) designates trusted
- * connections and this grant moves to that designation. Sent only over Electron
- * main's owner connection; Portal and remote installs go through main.
- */
 export const PIPELINE_DEFINITION_IMPORT_GRANTS = [
   PIPELINE_GRANTS.ownerImport,
 ] as const;
 
-/**
- * What the owner receipt operations and `ownerReceipt` require (CAN-7524 with
- * CAN-8244): the import's grant, same CAN-7523 exception, moves with E1
- * CAN-4729. Only Electron main's own caller and the daemon's owner hold it.
- */
 export const PIPELINE_DEFINITION_RECEIPT_GRANTS = [
   PIPELINE_GRANTS.ownerImport,
 ] as const;
@@ -93,23 +71,17 @@ export const PIPELINE_DEFINITION_QUERY_ERROR_CODES = [
 export type PipelineDefinitionQueryErrorCode =
   (typeof PIPELINE_DEFINITION_QUERY_ERROR_CODES)[number];
 
-/** Codes a definition write adds to the read codes. */
 export const PIPELINE_DEFINITION_INSTRUCTION_ERROR_CODES = [
   ...PIPELINE_DEFINITION_QUERY_ERROR_CODES,
   'core.pipeline.definitionInvalid',
   'core.pipeline.definitionReadOnly',
   'core.pipeline.revisionConflict',
-  /**
-   * The app that keeps the definitions' own state was not asked to check the
-   * write, so nothing was written (CAN-7522).
-   */
   'core.pipeline.ownerUnavailable',
 ] as const;
 
 export type PipelineDefinitionInstructionErrorCode =
   (typeof PIPELINE_DEFINITION_INSTRUCTION_ERROR_CODES)[number];
 
-/** Codes an import adds: its remote is gone or changed since it was reviewed. */
 export const PIPELINE_DEFINITION_IMPORT_ERROR_CODES = [
   ...PIPELINE_DEFINITION_INSTRUCTION_ERROR_CODES,
   'core.pipeline.remoteNotFound',
@@ -119,7 +91,6 @@ export const PIPELINE_DEFINITION_IMPORT_ERROR_CODES = [
 export type PipelineDefinitionImportErrorCode =
   (typeof PIPELINE_DEFINITION_IMPORT_ERROR_CODES)[number];
 
-/** Diagnostic codes a validation result may carry. */
 export const PIPELINE_DEFINITION_DIAGNOSTIC_CODES = {
   parseFailed: 'core.pipeline.parseFailed',
   definitionInvalid: 'core.pipeline.definitionInvalid',
@@ -190,7 +161,6 @@ export const PIPELINE_DEFINITION_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
       idempotency: 'inherent',
       requiredGrants: [...PIPELINE_DEFINITION_RECEIPT_GRANTS],
     }),
-    // Owner only (CAN-9910 O3a): the same CAN-7523 exception, moves with E1.
     'core.pipeline.definition.metadata.read': defineCanopyQuery({
       plane: 'core',
       domain: 'pipeline',

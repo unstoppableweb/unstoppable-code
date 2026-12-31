@@ -10,12 +10,6 @@ export const maxDuration = 55;
 
 const log = loggerFor('bot-triggers/sweep');
 
-/**
- * Expires and prunes queued Bot trigger events and delivers the rest to
- * computers that are online (CAN-10230); called every minute by the
- * `bot-trigger-sweep` CronJob. Needs no Linear secret: an unconfigured
- * deployment has nothing queued.
- */
 export const POST = internalRoute(
   'bot-triggers/sweep',
   async (request: Request): Promise<Response> => {
@@ -26,7 +20,6 @@ export const POST = internalRoute(
       log.info('Bot trigger sweep completed', { ...totals });
       return Response.json(totals);
     } catch (error) {
-      // The name only: a Prisma message can quote ids or ciphertext.
       log.error('Bot trigger sweep failed', {
         errorName: error instanceof Error ? error.name : 'unknown',
       });

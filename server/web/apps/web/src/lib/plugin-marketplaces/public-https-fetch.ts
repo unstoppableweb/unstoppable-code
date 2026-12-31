@@ -220,8 +220,6 @@ function defaultRequest(
     );
     request.on('error', reject);
     if (connectTimeoutMs !== undefined) {
-      // TCP plus TLS handshake, like undici's connect timeout. A reused
-      // keep-alive socket is already connected.
       request.once('socket', (socket): void => {
         if (!socket.connecting) return;
         const timer = setTimeout((): void => {
@@ -307,9 +305,7 @@ function validatedHttpsUrl(input: string): URL {
 async function cancelResponseBody(response: Response): Promise<void> {
   try {
     await response.body?.cancel();
-  } catch {
-    // Preserve the deterministic validation error that rejected the response.
-  }
+  } catch {}
 }
 
 async function readCappedBody(
@@ -346,7 +342,6 @@ async function readCappedBody(
   return new TextDecoder('utf-8', { fatal: true }).decode(body);
 }
 
-/** SSRF-safe, DNS-pinned HTTPS GET with redirect, timeout, and byte caps. */
 export async function fetchPublicHttpsText(
   input: string,
   options: PublicHttpsFetchOptions = {},
@@ -420,7 +415,6 @@ export async function fetchPublicHttpsText(
   }
 }
 
-/** Media types are case-insensitive and may carry parameters such as charset. */
 export function isEventStreamContentType(value: string | null): boolean {
   return value?.split(';', 1)[0]?.trim().toLowerCase() === 'text/event-stream';
 }
@@ -495,7 +489,6 @@ function cappedResponseStream(
   );
 }
 
-/** Bounded DNS-pinned request. Redirects are returned, never followed with secrets. */
 export async function fetchPublicHttpsResponse(
   input: string,
   init: PublicHttpsRequestInit = {},
@@ -579,9 +572,6 @@ export async function fetchPublicHttpsResponse(
   }
 }
 
-/** DNS-pinned streaming transport. No redirects or whole-response buffering.
- * The caller owns request limits; cancellation stays wired for the stream lifetime.
- */
 export async function fetchPublicHttpsStream(
   input: string,
   init: PublicHttpsRequestInit,

@@ -9,24 +9,13 @@ import { PlayIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { HEADER_PRIORITY } from '../pull-requests/PullRequestActions';
 
-/**
- * One pinned script in the worktree top bar. Hosts pass only actions they can
- * run now (approved, available, with a terminal); the bar renders, the host
- * executes.
- */
 export interface WorktreeTopBarPinnedAction {
   readonly id: string;
-  /** Visible label and accessible name, e.g. `dev`. */
   readonly label: string;
-  /** First line of the command, shown in the tooltip. */
   readonly command: string;
-  /** Where it runs, e.g. `canopy/apps/web`. */
   readonly target: string;
-  /** Platform display string for its shortcut, e.g. `⌘⇧D`. */
   readonly shortcut?: string;
-  /** Its terminal reports a running command; a click shows that terminal. */
   readonly running: boolean;
-  /** A run is being started. */
   readonly pending?: boolean;
   readonly onRun: () => void;
 }
@@ -60,13 +49,6 @@ function PinGlyph({ pin }: { pin: WorktreeTopBarPinnedAction }): JSX.Element {
   );
 }
 
-/**
- * The pinned-script run in the top bar's action cluster. Labels shed first
- * (`HEADER_PRIORITY.pinLabels`), then the whole run drops
- * (`HEADER_PRIORITY.pins`) before the launch cluster does. Each pin renders a
- * labelled and a compact button; container queries show exactly one, so the
- * hidden one is out of the accessibility tree.
- */
 export function WorktreeTopBarPins({
   pins,
 }: {

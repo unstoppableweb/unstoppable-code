@@ -2,14 +2,6 @@ import { useCallback, useMemo, useRef, useState } from 'react';
 import type { RemoteControlChatMessage } from '@canopy/protocol/remote-control/shell';
 import type { ModelAccessRecoveryInteraction } from '@canopy/ui-app';
 
-/**
- * The text to resend when the failed row `messageId` is the chat's last
- * message: the last user message before it. `null` when the row is history
- * or no prior user text exists, which makes the notice read-only.
- *
- * `computeUsageLimitResumePrompt` is desktop-only, so the Portal resends the
- * prior user message's text; attachments are not re-sent (CAN-4716).
- */
 export function modelAccessResendText(
   messages: readonly RemoteControlChatMessage[],
   messageId: string,
@@ -25,12 +17,6 @@ export function modelAccessResendText(
   return null;
 }
 
-/**
- * Host behaviour for the Codex account model notice in a paired worktree
- * chat: switch to the fallback model, then resend the failed turn. When the
- * model change is refused, the existing model-change error surfaces and
- * nothing is sent.
- */
 export function useRemoteControlModelAccessRecoveryInteraction({
   messages,
   turnActive,
@@ -57,7 +43,6 @@ export function useRemoteControlModelAccessRecoveryInteraction({
         if (!(await onSelectModel(fallbackModel))) return;
         await onResend(text);
       } catch {
-        // The send path surfaces its own failure in the transcript.
       } finally {
         busyRef.current = false;
         setBusyMessageId(null);

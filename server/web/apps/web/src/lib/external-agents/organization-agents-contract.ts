@@ -1,14 +1,7 @@
 import { z } from 'zod';
 import { isCanonicalUuid } from '@/lib/uuid';
 
-/**
- * Browser DTOs for an organization owner's view of members' outside-agent
- * connections that include the organization, and for removing the
- * organization from one connection. These are not MCP tools. Client-safe.
- */
-
 const canonicalUuid = z.string().refine(isCanonicalUuid);
-// Names are stored and capped in characters (code points), not UTF-16 units.
 const displayName = z
   .string()
   .min(1)

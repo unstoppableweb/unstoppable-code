@@ -1,27 +1,7 @@
-/**
- * Curated static prompt index for MCP-aware suggested prompts (CAN-1809).
- *
- * Keys MUST match `CuratedMcpServerEntry.key` from the production curated
- * catalog (`@canopy/protocol/mcp-catalog`); the catalog itself is DB-driven,
- * so unknown keys here are harmless — they simply never match an enabled
- * server. Eligible curated servers WITHOUT an index entry are still
- * discoverable: the picker falls back to one synthesized prompt built from
- * the server's display name ({@link synthesizedPromptForServer}), so every
- * catalog connector — present and future — surfaces something. Prompt copy
- * describes user outcomes in natural language and must not reference tool
- * names, implementation details, or the product name.
- */
-
 export interface SuggestedPrompt {
-  /**
-   * Stable id (`${curatedKey|'generic'}-${n}`) used for telemetry context and
-   * UI-automation testids. Prompt text itself never leaves the client.
-   */
   readonly id: string;
-  /** Curated catalog key the prompt depends on; null for generic fallbacks. */
   readonly curatedKey: string | null;
   readonly text: string;
-  /** A project starter prompt, written by its users rather than the app. */
   readonly userAuthored?: boolean;
 }
 
@@ -441,13 +421,6 @@ export const MCP_PROMPT_INDEX: Readonly<
   ]),
 };
 
-/**
- * Name-based fallback prompt for an eligible curated server with no
- * hand-written index entry. Keeps the curated key (so telemetry and the
- * brand-logo lookup behave like indexed prompts) with a `-synthesized-` id
- * segment distinguishing it from hand-written copy. The display name comes
- * from the detected server definition; the key is the last-resort label.
- */
 export function synthesizedPromptForServer(
   curatedKey: string,
   displayName: string,
@@ -477,18 +450,6 @@ export const GENERIC_FALLBACK_PROMPTS: Readonly<
     curatedKey: null,
     text,
   })),
-  /**
-   * Cowork projects are not git-backed, so the `chat` pool's codebase
-   * vocabulary is actively wrong there (CAN-2964): a blank chat in a
-   * non-git project used to be offered "Explain the architecture of this
-   * codebase". This pool is outcome-flavored instead, matching the register
-   * the web `/chat` entry screen already uses.
-   *
-   * Ids are positional and are emitted as telemetry. Entries may be appended
-   * or edited in place; they must never be reordered or spliced out of the
-   * middle. `generic-cowork-*` also keeps this pool namespaced away from the
-   * workspace-scoped `ws-*` ids a project's own starter prompts carry.
-   */
   cowork: [
     'Summarize a long document I paste in',
     'Turn my rough notes into a clear plan',

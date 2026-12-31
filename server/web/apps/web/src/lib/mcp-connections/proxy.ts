@@ -102,11 +102,6 @@ function errorResponse(error: string, status: number): Response {
 
 const NULL_BODY_STATUSES: ReadonlySet<number> = new Set([204, 205, 304]);
 
-/**
- * Sends one request to the owner's desktop and returns its answer (D22 to
- * D24, D27). Offline answers at once; a request is delivered at most once, so
- * one the desktop lost is never retried here.
- */
 async function forwardToDesktop(
   request: Request,
   caller: CurrentCanopyApiUser,
@@ -115,19 +110,16 @@ async function forwardToDesktop(
   marker: GatewayDeliveryMarker,
 ): Promise<Response> {
   if (connection.hostApiKeyId === null) return errorResponse('not_found', 404);
-  // Off for the owner: the desktop reads as unavailable, at once.
   if (
     !(await isDesktopCloudChatsEnabledFor(
       await buildBrowserUserFeatureFlagContext(caller),
     ))
   )
     return errorResponse('mcp_desktop_offline', 503);
-  // Reach-back serves the owner's own desktop; only a personal row has one.
   if (connection.userId === null) return errorResponse('not_found', 404);
   const chat = await desktopReachAllowed(caller, connection.userId);
   if (chat === null)
     return errorResponse('mcp_desktop_not_available_here', 403);
-  // No server-initiated streams over reach-back (D24); MCP allows a 405.
   const method = request.method.toUpperCase();
   if (method !== 'POST' && method !== 'DELETE')
     return errorResponse('method_not_allowed', 405);
@@ -159,8 +151,6 @@ async function forwardToDesktop(
         headers: { 'cache-control': 'no-store' },
       });
   }
-  // Visible to the desktop once enqueued: from here a failure may follow a
-  // run, so it must not read as never sent (a retry would run it again).
   marker.transmitted = true;
   const { requestId, deadlineAt } = await enqueueDesktopHostRequest(
     { id: connection.id, hostApiKeyId: connection.hostApiKeyId },
@@ -177,7 +167,6 @@ async function forwardToDesktop(
   const headers = new Headers({ 'cache-control': 'no-store' });
   for (const [name, value] of Object.entries(outcome.headers))
     if (value !== undefined) headers.set(name, value);
-  // A null-body status can't carry one, even empty.
   if (NULL_BODY_STATUSES.has(outcome.status))
     return new Response(null, { status: outcome.status, headers });
   return new Response(desktopAnswerBody(outcome, gate, tools !== null), {
@@ -186,10 +175,6 @@ async function forwardToDesktop(
   });
 }
 
-/**
- * The desktop's answer, with `tools/list` narrowed to the connection's
- * enabled tools as an HTTP upstream's is. Error statuses stay opaque.
- */
 function desktopAnswerBody(
   outcome: {
     readonly status: number;
@@ -215,17 +200,12 @@ function desktopAnswerBody(
   return filtered === json ? raw : JSON.stringify(filtered);
 }
 
-function reauthRequired(
-  connection: ProxyConnection,
-  /** An organization's connection, which only its owners and admins reconnect. */
-  shared = false,
-): Response {
+function reauthRequired(connection: ProxyConnection, shared = false): Response {
   return Response.json(
     {
       error: 'mcp_reauth_required',
       connectionId: connection.externalId,
       displayName: connection.displayName,
-      // What a person on the project can do about it (CAN-6253).
       ...(shared
         ? {
             message: `Ask an organization owner or admin to reconnect ${sharedConnectionName(connection)}.`,
@@ -238,7 +218,6 @@ function reauthRequired(
 
 function enabledTools(value: ProxyConnection['enabledTools']): string[] | null {
   if (value === null) return null;
-  // Corrupt non-null policies fail closed, rather than granting all tools.
   return Array.isArray(value)
     ? value.filter((tool): tool is string => typeof tool === 'string')
     : [];
@@ -253,8 +232,6 @@ function upstreamHeaders(request: Request): Headers {
       .map((name): string => name.trim()),
   );
   for (const name of REQUEST_HEADERS) {
-    // The LLM proxy strips length because it rewrites bodies. This proxy retains
-    // exact request bytes, including its buffered gate path, so length is safe.
     if (
       (STRIPPED_REQUEST_HEADERS.has(name) && name !== 'content-length') ||
       connectionHeaders.has(name)
@@ -294,7 +271,6 @@ async function forwardResponse(
     return errorResponse('unsupported_upstream_encoding', 502);
   }
   const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
-  // Error statuses must remain opaque, including 403 JSON/SSE payloads.
   if (body && response.ok) {
     if (contentType.includes('text/event-stream')) {
       body = body.pipeThrough(gate.createSseTransformer());
@@ -303,7 +279,6 @@ async function forwardResponse(
       try {
         raw = await readCappedBody(body);
       } catch (error) {
-        // readCappedBody cancels the tracked upstream body and releases its slot.
         if (error instanceof BodyTooLargeError)
           return errorResponse('upstream_response_too_large', 502);
         throw error;
@@ -324,14 +299,6 @@ async function forwardResponse(
   return new Response(body, { status: response.status, headers });
 }
 
-/**
- * The brand whose catalog decides which curated servers this call may reach
- * (REG-3042). A cloud chat reaches the proxy through the shared broker host,
- * which names its own brand, so a session token is trusted only with the
- * brand its bundle's producer signed for this route; an account key calls the
- * host of its own brand. Null when neither names one, which the connection
- * gate refuses for a curated server rather than treating as any brand.
- */
 async function proxyCatalogBrand(
   request: Request,
   routeId: string,
@@ -354,7 +321,6 @@ function refusal(
     : errorResponse('not_found', 404);
 }
 
-/** A shared connection as people see it: its label, else the service's name. */
 function sharedConnectionName(
   connection: Pick<ProxyConnection, 'label' | 'displayName'>,
 ): string {
@@ -366,11 +332,6 @@ type SharedConnectionAllowed = Extract<
   { ok: true }
 >;
 
-/**
- * The shared connections check (CAN-6243) for a call to an organization
- * connection: the claim the chat sent, re-checked against the person's
- * project grant and the project's bindings and limits on every call.
- */
 async function authorizeSharedCall(
   request: Request,
   user: CurrentCanopyApiUser,
@@ -392,10 +353,8 @@ async function authorizeSharedCall(
     connection: {
       externalId: connection.externalId,
       ownerOrganizationId: connection.ownerOrganizationId,
-      // As the claim names it: the connection's label, else the service.
       name: sharedConnectionName(connection),
       enabledTools: enabledTools(connection.enabledTools),
-      // A list the proxy can't read counts as none: every tool a write.
       readOnlyTools:
         connection.readOnlyTools === null
           ? null
@@ -405,12 +364,6 @@ async function authorizeSharedCall(
   });
 }
 
-/**
- * Records one tool call to an organization connection (CAN-6249) from what
- * the proxy knows: the person it authenticated and, when the claim was
- * valid, the claim's chat and a project of the connection's own
- * organization. Never throws.
- */
 async function recordSharedUse(
   user: CurrentCanopyApiUser,
   connection: ProxyConnection,
@@ -441,11 +394,6 @@ async function recordSharedUse(
   });
 }
 
-/**
- * Tells the organization's owners and admins that a scheduled run tried a
- * write its automation wasn't allowed (CAN-6252), once a day per connection,
- * project and tool. Never throws.
- */
 async function noticeScheduledWriteRefused(
   user: CurrentCanopyApiUser,
   connection: ProxyConnection,
@@ -468,11 +416,6 @@ async function noticeScheduledWriteRefused(
   });
 }
 
-/**
- * A refused shared connection call, recorded. A JSON-RPC request gets a
- * JSON-RPC error whose message the agent can relay ("You aren't on the
- * project ..."); any other request gets a 403 with the same message.
- */
 async function sharedConnectionRefusal(
   request: Request,
   user: CurrentCanopyApiUser,
@@ -523,15 +466,9 @@ async function sharedConnectionRefusal(
   );
 }
 
-/**
- * The gate for a shared connection's request body: a batch carrying a tool
- * call is refused (it could not be recorded call by call), and a single tool
- * call is recorded, allowed or refused, before anything goes upstream.
- */
 async function sharedToolCallRejection(
   json: unknown,
   gate: McpToolGate,
-  /** Why a scheduled run may not call a tool (CAN-6252), or null. */
   writeRefusal: (tool: string) => string | null,
   record: (
     call: { readonly method: string; readonly tool: string | null },
@@ -594,8 +531,6 @@ async function forward(
   let lookup = await getProxyConnection(auth.user, routeId, catalogBrand);
   let shared: SharedConnectionAllowed | null = null;
   if (!lookup.ok && lookup.reason === 'not_found') {
-    // Not the caller's own: an organization's, served only with a claim for
-    // a project that holds it (CAN-6243).
     const organization = await getOrganizationProxyConnection(
       routeId,
       catalogBrand,
@@ -651,8 +586,6 @@ async function forward(
       return errorResponse('invalid_content_length', 400);
     if (length !== null && Number(length) > MAX_BODY_BYTES)
       return errorResponse('request_body_too_large', 413);
-    // Encoded requests cannot be inspected by the JSON gate and would also make
-    // the raw byte cap misleading. MCP uses uncompressed JSON requests.
     if (request.headers.has('content-encoding'))
       return errorResponse('unsupported_content_encoding', 415);
     if (
@@ -662,7 +595,6 @@ async function forward(
       )
     )
       return errorResponse('invalid_path', 400);
-    // Reach-back (CAN-6176): the owner's desktop answers; nothing is fetched.
     if (connection.kind === 'DESKTOP')
       return await forwardToDesktop(
         request,
@@ -674,11 +606,9 @@ async function forward(
     const url = validateUpstreamUrl(connection.upstreamUrl);
     if (path.length)
       url.pathname = `${url.pathname.replace(/\/$/, '')}/${path.map(encodeURIComponent).join('/')}`;
-    // Preserve configured query parameters and append the caller's raw query.
     const search = new URL(request.url).search.slice(1);
     if (search) url.search += `${url.search ? '&' : '?'}${search}`;
     url.hash = '';
-    // A shared connection calls only the tools its project allows.
     const tools = shared ? shared.tools : enabledTools(connection.enabledTools);
     const gate = shared
       ? new McpToolGate(tools, shared.toolRefusalMessage)
@@ -690,13 +620,9 @@ async function forward(
     } catch {
       return errorResponse('mcp_extra_headers_unavailable', 502);
     }
-    // Applied after the strip pass: the caller's stripped headers (x-api-key)
-    // never reach the upstream, forwarded MCP headers win, and upstream auth
-    // is set after these.
     for (const [name, value] of Object.entries(extraHeaders))
       if (!headers.has(name)) headers.set(name, value);
     let body: PublicHttpsRequestInit['body'] = request.body ?? undefined;
-    // A shared connection's calls are always read, so each one is recorded.
     const inspected = tools !== null || shared !== null;
     const streamed = body !== undefined && !inspected;
     let oversized = false;
@@ -758,16 +684,12 @@ async function forward(
         }),
         { signal },
       );
-      // The audit branch ensures a 413 even when upstream responds before reading
-      // the body. tee can queue at most the capped 1 MiB; it stores no replay copy.
       const [outgoing, audit] = capped.tee();
       body = outgoing;
       checkedUpload = (async (): Promise<void> => {
         const reader = audit.getReader();
         try {
-          while (!(await reader.read()).done) {
-            /* Counted by the transform. */
-          }
+          while (!(await reader.read()).done) {}
         } catch {
           uploadAbort.abort();
         } finally {
@@ -786,8 +708,6 @@ async function forward(
       throw new Error('MCP token resolution failed');
     }
     const unavailableToken = async (): Promise<Response> => {
-      // Read again on the lane the call was served on: an organization's
-      // connection has no user, so the personal lookup never finds it.
       const lookup = await (
         shared
           ? getOrganizationProxyConnection(routeId, catalogBrand)
@@ -845,7 +765,6 @@ async function forward(
         await response.body?.cancel();
         return await unavailableToken();
       }
-      // Once body bytes may have reached upstream, never replay the operation.
       if (!streamed) {
         await response.body?.cancel();
         response = await send();
@@ -876,7 +795,6 @@ async function forward(
   }
 }
 
-/** Sanitize failures before the shared correlation boundary can log them. */
 export function proxyMcpRequest(
   request: Request,
   routeId: string,
@@ -888,7 +806,6 @@ export function proxyMcpRequest(
         await forward(request, routeId, path, marker),
       );
     } catch {
-      // Upstream errors can contain credentials or full URLs. Do not attach cause.
       throw new Error('MCP proxy request failed');
     }
   });

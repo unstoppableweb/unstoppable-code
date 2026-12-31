@@ -1,8 +1,3 @@
-// "Allow in cloud chats" (CAN-6176, D26): the desktop records one of its own
-// MCP servers as a DESKTOP connection of the signed-in user, served by the
-// desktop key that recorded it. The row holds no credential and its upstream
-// is never fetched; the proxy forwards its requests to that desktop.
-
 import { desktopServerKey } from './desktop-server-key';
 import 'server-only';
 import { randomBytes } from 'node:crypto';
@@ -15,7 +10,6 @@ export const desktopServerSchema = z.strictObject({
   serverId: z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/),
   configId: z.string().regex(/^[a-zA-Z0-9._-]{1,128}$/),
   displayName: z.string().trim().min(1).max(120),
-  /** The tools the person allowed; null allows every tool the server lists. */
   enabledTools: z.array(z.string().min(1).max(256)).max(1000).nullable(),
 });
 
@@ -30,13 +24,6 @@ export class DesktopConnectionError extends Error {
   }
 }
 
-/**
- * Records (or updates) `input` as the user's DESKTOP connection served by
- * the desktop key `apiKeyId`, made under the brand keyed `brandKey`. Its
- * server key names that desktop, so two desktops of one user keep separate
- * rows. A connection of another kind under the same key is never taken
- * over.
- */
 export async function upsertDesktopConnection(
   user: { readonly id: number },
   caller: { readonly apiKeyId: number; readonly brandKey: string },
@@ -100,13 +87,6 @@ export async function upsertDesktopConnection(
   return { id: row.externalId, serverKey: row.serverKey };
 }
 
-/**
- * The connections the list route answers: every kind but `DESKTOP`
- * (CAN-6176). Clients parse the list against `CURATED | CUSTOM` and refuse
- * the whole list on any other kind, so a desktop's own server stays out of
- * it; the capability catalog lists it, and the connection delete still
- * removes it by id.
- */
 export function connectionsForClients<
   Connection extends { readonly kind: string },
 >(connections: readonly Connection[]): Connection[] {

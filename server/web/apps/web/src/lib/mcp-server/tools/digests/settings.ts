@@ -42,7 +42,6 @@ function projectPreferences(value: unknown): DigestPreferences | null {
   return parsed.success ? parsed.data : null;
 }
 
-/** Returns complete preferences for the caller or an explicitly selected org. */
 export const digestsSettingsGet = defineTool({
   name: 'digests_settings_get',
   server: 'account',
@@ -75,8 +74,6 @@ export const digestsSettingsGet = defineTool({
     openWorldHint: false,
   },
   idempotency: 'inherent',
-  // No parity test exists for this tool yet, so the reference stays pending
-  // rather than naming a test file that isn't there.
   parityTestReference: { status: 'pending', path: null, testCase: null },
   shippingPreconditions: [],
   shippingSlice: 'S3',
@@ -190,7 +187,6 @@ async function prepareDigestSettingsUpdate(
   };
 }
 
-/** Replaces a complete digest preference object after confirmation. */
 export const digestsSettingsUpdate = defineTool({
   name: 'digests_settings_update',
   server: 'account',
@@ -210,9 +206,6 @@ export const digestsSettingsUpdate = defineTool({
   paging: null,
   confirmation: {
     class: 'settings',
-    // `prepare` returns either a user or organization resource name. The
-    // confirmation formatter appends that authoritative target because this
-    // descriptor intentionally has no single resource-kind placeholder.
     action: 'Change digest settings',
     effects: [
       'Replaces the selected account or organization digest cadence and schedule anchors.',
@@ -227,8 +220,6 @@ export const digestsSettingsUpdate = defineTool({
   },
   markers: {
     defaultOff: false,
-    // Saving a preference charges nothing; the digests it schedules are
-    // billed when they're generated (see the description).
     spendsCredits: false,
     sendsEmail: false,
     publicEffect: false,
@@ -241,8 +232,6 @@ export const digestsSettingsUpdate = defineTool({
     openWorldHint: false,
   },
   idempotency: 'inherent',
-  // No parity test exists for this tool yet, so the reference stays pending
-  // rather than naming a test file that isn't there.
   parityTestReference: { status: 'pending', path: null, testCase: null },
   shippingPreconditions: [],
   shippingSlice: 'S3',

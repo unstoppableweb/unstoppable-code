@@ -1,15 +1,7 @@
-// CAN-6214 (cloud pipelines CP-21): every control the desktop run rows offer
-// (PipelineRunRows: cancel, resume with pause answers, retry, rerun / start
-// over, and the matrix retry and variant cancel of run detail) works on a
-// cloud run through the web core, against a fake runner that serves the
-// CAN-4141 controls as CP-72 (CAN-6103) does. Pause answers are checked with
-// the executor's own validation before anything reaches the runner; each
-// answered control is receipted by its request id.
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
 
 import {
   CORE_PIPELINE_CLOUD_RUN_OPERATIONS,
-  EXECUTION_SECRET_INTEGRATIONS,
   WorkerPipelineControlResultSchema,
   type CanopyErrorPayload,
   type WorkerPipelineControlResult,
@@ -25,6 +17,7 @@ import {
   type CloudRunControls,
 } from '../cloud-run-controls';
 import { cloudRunReadOperations } from '../cloud-run-reads';
+import { CLOUD_RUN_SECRET_INTEGRATIONS } from '../cloud-run-supervisor-staging';
 import { WebCoreError } from '../operations';
 import type { WebCoreOperationView } from '../run-records';
 import {
@@ -40,12 +33,10 @@ import {
 } from './cloud-run-fixtures';
 import { outcome } from './outcome';
 
-const [INTEGRATION] = EXECUTION_SECRET_INTEGRATIONS;
+const [INTEGRATION] = CLOUD_RUN_SECRET_INTEGRATIONS;
 
-/** Receipts with the run records' semantics, in memory. */
 function memoryReceipts(): CloudRunControlReceipts & {
   readonly recorded: Map<string, WebCoreOperationView>;
-  /** Fails the next finish, as a lost write would. */
   failNextFinish: boolean;
 } {
   const recorded = new Map<string, WebCoreOperationView>();
@@ -117,7 +108,6 @@ function refuseReused(): Error {
   });
 }
 
-/** A runner that serves the controls, recording each one it applies. */
 function controllingRunner(
   run: WebCoreOperationView,
   status: () => WorkerPipelineExecution['status'],
@@ -152,7 +142,6 @@ function controllingRunner(
   return { runner, applied };
 }
 
-/** A paused run's detail: one input pause, one action pause and a status reason. */
 function pausedDetail(): WorkerPipelineExecutionDetail {
   const detail = runnerDetail();
   return {
@@ -223,7 +212,6 @@ interface Controls {
   readonly receipts: ReturnType<typeof memoryReceipts>;
   readonly fenced: Array<{ operationId: string; control: string }>;
   readonly reruns: string[];
-  /** A refusal the replay fence and the rerun answer with, when set. */
   readonly fence: { refusal: WebCoreError | null };
 }
 
@@ -270,11 +258,6 @@ const resume = (
   params: { requestId, executionId, initiationSource: 'user', ...extra },
 });
 
-/**
- * A control as a client sends it: through its production handler, which
- * validates the params, keyed by its request id, with the answer parsed by
- * the protocol's result schema.
- */
 async function send(
   controls: CloudRunControls,
   who: Parameters<CloudRunControls['control']>[0],
@@ -293,7 +276,6 @@ async function send(
       }),
     );
   } catch (error) {
-    // Every refusal fits the operation's declared error contract.
     if (error instanceof WebCoreError)
       operation.definition.error.parse(error.payload);
     throw error;
@@ -313,7 +295,6 @@ describe('cloud run controls through the web core (CAN-6214)', () => {
         Promise.resolve(controlHarness().controls),
       ),
     };
-    // With the start (CAN-6187), the whole group.
     expect(
       [...Object.keys(operations), 'core.pipeline.execution.start'].sort(),
     ).toEqual([...CORE_PIPELINE_CLOUD_RUN_OPERATIONS].sort());
@@ -346,7 +327,6 @@ describe('cloud run controls through the web core (CAN-6214)', () => {
         }),
       );
 
-    // Resume with pause answers (the pause form).
     const resumed = await call('worker.pipeline.execution.resume', {
       requestId: 'resume-1',
       executionId: id,
@@ -365,7 +345,6 @@ describe('cloud run controls through the web core (CAN-6214)', () => {
       execution: { executionId: id, status: 'running' },
     });
     status = 'running';
-    // Retry the failed work, retry a matrix job every way, cancel a variant.
     await call('worker.pipeline.execution.retry', {
       requestId: 'retry-1',
       executionId: id,
@@ -396,11 +375,9 @@ describe('cloud run controls through the web core (CAN-6214)', () => {
       'worker.pipeline.matrixJob.retry',
       'worker.pipeline.matrixVariant.cancel',
     ]);
-    // The pause answers reach the runner as the user gave them.
     expect(applied[0]?.params).toMatchObject({
       pauseResponses: [{ answers: { ok: true, count: 2 } }],
     });
-    // Rerun from the snapshot (start over): a new run, admitted as a start is.
     const rerun = await call('worker.pipeline.execution.retry', {
       requestId: 'rerun-1',
       executionId: id,
@@ -410,7 +387,6 @@ describe('cloud run controls through the web core (CAN-6214)', () => {
     expect(rerun.execution.executionId).not.toBe(id);
     expect(rerun.execution.status).toBe('pending');
     expect(reruns).toEqual(['rerun-1']);
-    // Resume, retry and rerun pass the replay fence; a variant cancel needs none.
     expect(fenced.map(({ control }) => control)).toEqual([
       'resume',
       'retry',
@@ -464,8 +440,6 @@ describe('cloud run controls through the web core (CAN-6214)', () => {
         },
       });
     }
-    // An action pause takes no answers; a request too large to cross is the
-    // runner's to check.
     expect(
       refusal(
         await outcome(
@@ -507,7 +481,6 @@ describe('cloud run controls through the web core (CAN-6214)', () => {
       ),
     ).toMatchObject({ kind: 'invalid_argument' });
     expect(applied).toEqual([]);
-    // A default fills a required field; the huge request goes through as is.
     await send(
       controls,
       ME,
@@ -531,7 +504,6 @@ describe('cloud run controls through the web core (CAN-6214)', () => {
     const id = run.record.operationId;
     const { runner, applied } = controllingRunner(run, () => status);
     state.runners.set(id, runner);
-    // An answer to a pause that is no longer pending.
     expect(
       refusal(
         await outcome(
@@ -601,11 +573,9 @@ describe('cloud run controls through the web core (CAN-6214)', () => {
     expect(await retry('matrix-1')).toEqual(first);
     expect(applied).toHaveLength(1);
     expect(receipts.recorded.size).toBe(1);
-    // The same request id with other params is refused.
     expect(refusal(await outcome(retry('matrix-1', 'other')))).toMatchObject({
       kind: 'invalid_argument',
     });
-    // The runner's own refusal is the answer, replayed as it was.
     refuseNext = true;
     const refused = refusal(await outcome(retry('matrix-2')));
     expect(refused).toMatchObject({
@@ -645,14 +615,11 @@ describe('cloud run controls through the web core (CAN-6214)', () => {
       kind: 'unavailable',
       retry: { kind: 'same_idempotency_key' },
     });
-    // The receipt is claimed and still open.
     expect(
       [...receipts.recorded.values()].map(({ record }) => record.status),
     ).toEqual(['running']);
     hang = false;
     expect(await retry()).toMatchObject({ outcome: 'started' });
-    // Both attempts reached the runner under the same request id, which it
-    // deduplicates.
     expect(applied.map((control) => control.params.requestId)).toEqual([
       'retry-late',
       'retry-late',
@@ -717,8 +684,6 @@ describe('cloud run controls through the web core (CAN-6214)', () => {
     expect(
       [...receipts.recorded.values()].map(({ record }) => record.status),
     ).toEqual(['completed']);
-    // Applied again under the same request id, which the runner deduplicates;
-    // a third send replays the receipt.
     expect(await retry()).toMatchObject({ outcome: 'started' });
     expect(applied.map(({ params }) => params.requestId)).toEqual([
       'lost-write',
@@ -753,7 +718,6 @@ describe('cloud run controls through the web core (CAN-6214)', () => {
         });
         return true;
       },
-      // A resume kept earlier whose receipt write was lost.
       resumeReplayed: async (_run, requestId) =>
         requestId === 'kept-resume' || requestId === 'kept-later',
     });
@@ -780,7 +744,6 @@ describe('cloud run controls through the web core (CAN-6214)', () => {
         answers: undefined,
       },
     ]);
-    // Its retry is answered as kept, though the pause it named is gone.
     await expect(
       send(
         controls,
@@ -791,8 +754,6 @@ describe('cloud run controls through the web core (CAN-6214)', () => {
       ),
     ).resolves.toMatchObject({ outcome: 'updated' });
     expect(deferred).toHaveLength(1);
-    // A run its host loss paused, whose runner's last report still says
-    // running: its record is what says it waits for a resume.
     const lost = base.state.store.add(MINE, {
       status: 'paused',
       dispatched: true,
@@ -807,8 +768,6 @@ describe('cloud run controls through the web core (CAN-6214)', () => {
       operationId: lost.record.operationId,
       requestId: 'after-host-loss',
     });
-    // The kept resume's retry once the run resumed and is running again:
-    // answered as kept, with nothing forwarded.
     const resumed = base.state.store.add(MINE, {
       status: 'running',
       dispatched: true,
@@ -826,7 +785,6 @@ describe('cloud run controls through the web core (CAN-6214)', () => {
       kind: 'failed_precondition',
       code: 'worker.pipeline.launchUnavailable',
     };
-    // A live run whose runner this pod doesn't hold.
     const away = state.store.add(MINE, {
       status: 'paused',
       dispatched: true,
@@ -842,7 +800,6 @@ describe('cloud run controls through the web core (CAN-6214)', () => {
         await outcome(send(controls, ME, resume(away.record.operationId, 'a'))),
       ),
     ).toMatchObject(typed);
-    // A runner from before CP-72 (CAN-6103) refuses the method.
     const old = state.store.add(MINE, {
       status: 'running',
       dispatched: true,
@@ -875,7 +832,6 @@ describe('cloud run controls through the web core (CAN-6214)', () => {
         ),
       ),
     ).toMatchObject(typed);
-    // An ended run runs again only as a new run until CP-19.
     const ended = state.store.add(MINE, { status: 'failed' });
     expect(
       refusal(
@@ -891,7 +847,6 @@ describe('cloud run controls through the web core (CAN-6214)', () => {
         ),
       ),
     ).toMatchObject(typed);
-    // Secret bindings never reach a cloud run yet.
     expect(
       refusal(
         await outcome(

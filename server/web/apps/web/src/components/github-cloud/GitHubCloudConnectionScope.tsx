@@ -12,15 +12,6 @@ import { WebSettingsHostProvider } from '@/components/settings-host/WebSettingsH
 
 export type { GitHubCloudConnectionScopeProps };
 
-/**
- * The chat surfaces' GitHub for cloud scope (Add project, the Repository
- * settings tab). The shared scope reads the web settings host, which the
- * root layout mounts for every route, and its GitHub host, which the
- * signed-in layout mounts, so this adds nothing there. Where either is
- * missing (a surface outside the signed-in layout, an isolated root, a
- * component test), the same constant web host is mounted here, so it still
- * runs the in-place GitHub link exactly as on the page.
- */
 export function GitHubCloudConnectionScope(
   props: GitHubCloudConnectionScopeProps,
 ): JSX.Element {

@@ -16,11 +16,6 @@ interface RouteContext {
   params: Promise<{ chatId: string; taskId: string }>;
 }
 
-/**
- * One backward page of a task's transcript (REG-3089): Core's message rows
- * and durable events, ascending, with an opaque `before` for the next older
- * page (null at the start of the task).
- */
 export const GET = cloudRoute(
   'chats/[chatId]/agent-tasks/[taskId]/transcript',
   async (request: Request, context: RouteContext) => {

@@ -9,10 +9,6 @@ import {
 } from './transcript';
 
 const id = z.string().min(1).max(512);
-/**
- * A portable identifier inside the tab (fork origin ids): one token, never a
- * path, a relative segment or whitespace.
- */
 const portableId = z
   .string()
   .max(512)
@@ -25,14 +21,8 @@ const HOST_KEYS = [
   'attachmentPromptContexts',
   'sessionResumeFailure',
 ];
-/** A terminal compaction's fallback id carries its provider session. */
 const SESSION_BEARING_ID = /^postcompact:\S*$/;
 
-/**
- * `core.chat.archive.get` (CAN-9199 S39): one archived chat of a worktree
- * chat scope. `fullTranscript` absent or false reads the newest page only,
- * as the desktop `chat:read-archive` channel does.
- */
 export const CoreChatArchiveGetParamsSchema = z.strictObject({
   projectId: id,
   worktreeId: id,
@@ -43,14 +33,6 @@ export type CoreChatArchiveGetParams = z.output<
   typeof CoreChatArchiveGetParamsSchema
 >;
 
-/**
- * Whether a tab value carries anything host-owned: an attachment, image or
- * compaction transcript path; a file mention's paths (`displayPath` can be
- * absolute, so mentions keep neither, as chat events do); a provider session
- * (a resume failure, a compaction's session or source event, a terminal
- * compaction's fallback id anywhere, map keys included); or an MCP
- * activation recovery record (provider sessions, recovery receipts).
- */
 function containsHostPath(value: unknown): boolean {
   if (typeof value === 'string') return SESSION_BEARING_ID.test(value);
   if (Array.isArray(value)) return value.some(containsHostPath);
@@ -87,10 +69,6 @@ function containsHostPath(value: unknown): boolean {
   );
 }
 
-/**
- * Whether a turn summary keeps deliverable files: its own, or those of a
- * tools-loaded continuation in its span (paths and file evidence).
- */
 function turnCarriesFiles(turn: Record<string, unknown>): boolean {
   if (turn.files !== undefined) return true;
   const continuations = turn.continuations;
@@ -106,11 +84,6 @@ function turnCarriesFiles(turn: Record<string, unknown>): boolean {
 const isHidden = (message: object): boolean =>
   'hidden' in message && message.hidden === true;
 
-/**
- * The archived tab's newest-page window: the transcript page fields without
- * its messages. Turn summaries never carry deliverable `files` (host paths
- * and file evidence), neither their own nor a tools-loaded continuation's.
- */
 export const CoreChatArchivedTranscriptWindowSchema = z
   .strictObject({
     ...CORE_CHAT_TRANSCRIPT_WINDOW_FIELDS,
@@ -139,10 +112,6 @@ export const CoreChatArchivedTranscriptWindowSchema = z
     'Hidden rows are host-only.',
   );
 
-/**
- * Where an archived fork came from. Every id is a portable token, never a
- * path; an anchor on a row the reader cannot see is dropped by the host.
- */
 export const CoreChatArchivedForkOriginSchema = z.strictObject({
   projectId: portableId,
   worktreeId: portableId,
@@ -153,15 +122,6 @@ export const CoreChatArchivedForkOriginSchema = z.strictObject({
   modelContext: z.enum(['fresh', 'visible-transcript']).optional(),
 });
 
-/**
- * The archived tab, closed to the fields a reader shows: identity, titles,
- * model labels, flags, the visible messages and the page window. Everything
- * else the archive stores (input delivery ledgers, MCP activation, revert
- * attachments, file tab paths, provider sessions, stale-session banners)
- * stays on the host. Hidden host-replay rows and MCP activation recovery rows
- * never cross the wire, and message attachment, image, file mention and
- * compaction transcript paths are stripped.
- */
 const CoreChatArchivedTabFieldsSchema = z.strictObject({
   id,
   title: z.string(),
@@ -186,13 +146,11 @@ const CoreChatArchivedTabFieldsSchema = z.strictObject({
 export const CoreChatArchivedTabSchema = CoreChatArchivedTabFieldsSchema.refine(
   (tab) =>
     !tab.messages.some(isHidden) &&
-    // A file tab's description repeats its path.
     !(tab.kind === 'file' && tab.description !== undefined) &&
     !containsHostPath(tab),
   'Hidden rows and host-local paths are not portable.',
 );
 
-/** The tab fields `core.chat.archive.get` returns; every other field stays home. */
 export const CORE_CHAT_ARCHIVED_TAB_FIELDS: readonly string[] = Object.freeze(
   Object.keys(CoreChatArchivedTabFieldsSchema.shape),
 );

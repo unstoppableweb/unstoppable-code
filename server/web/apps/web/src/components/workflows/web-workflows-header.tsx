@@ -12,7 +12,6 @@ import type { WorkflowsTabId } from '@canopy/ui-shared/lib';
 import { WORKFLOWS_PAGE_HREF } from '@/components/remote-control/sidebar-nav-actions';
 import { WORKFLOWS_LIBRARY_HREF } from './web-workflows-paths';
 
-/** Web has no schedules of its own yet: Runs and Library only. */
 const WEB_WORKFLOWS_TABS: readonly WorkflowsTabId[] = [
   'workflows',
   'workflows-library',
@@ -23,10 +22,6 @@ const TAB_HREFS: Readonly<Partial<Record<WorkflowsTabId, string>>> = {
   'workflows-library': WORKFLOWS_LIBRARY_HREF,
 };
 
-/**
- * The web Workflows heading and its Runs | Library tabs (CAN-6341), the
- * shared tab bar desktop's page uses. Each tab is its own route.
- */
 export function WebWorkflowsHeader({
   tab,
 }: {

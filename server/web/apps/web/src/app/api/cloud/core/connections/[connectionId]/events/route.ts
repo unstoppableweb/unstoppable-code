@@ -8,7 +8,6 @@ import {
 } from '@/lib/web-core/connections';
 import { openWebCorePushStream } from '@/lib/web-core/pushes';
 
-// SSE must never be statically optimized or buffered by the framework.
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
 
@@ -16,11 +15,6 @@ interface RouteContext {
   params: Promise<{ connectionId: string }>;
 }
 
-/**
- * The connection's server pushes as SSE, resumed after `Last-Event-ID`. Off
- * (404) with the realtime streams; leases still work, and a client then
- * learns of an eviction on its next renew.
- */
 export const GET = cloudRoute(
   'core/connections/[connectionId]/events',
   async (request: Request, context: RouteContext): Promise<Response> => {

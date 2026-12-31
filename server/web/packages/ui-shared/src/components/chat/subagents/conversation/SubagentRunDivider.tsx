@@ -5,7 +5,6 @@ export interface SubagentRunDividerProps {
   readonly runGeneration: number;
 }
 
-/** Marks the beginning of a later run of the same subagent. */
 export function SubagentRunDivider({
   runGeneration,
 }: SubagentRunDividerProps): JSX.Element {

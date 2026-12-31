@@ -27,42 +27,19 @@ import {
   voiceSpeechInFlightLimiter,
 } from './rate-limit';
 
-/**
- * Cloud speech for `core.voice.speech.synthesize`, in a fixed order: the
- * in-flight slot, the catalog allowlist, the verified work owner, model
- * policy, funding, the hourly character budget, the gateway, then the debit.
- * Text and audio are never logged or stored; log lines carry ids, character
- * counts, latency and outcomes only.
- */
-
 const log = loggerFor('voice-speech');
 
-/**
- * Every line this service writes, by the name GCP Logging filters on. The
- * web app has no metrics client, so these lines are a log contract: the
- * log-based metrics and alerts in `docs/voice-speech-runbook.md` filter on
- * these names, and a line that should page someone carries `alert: true`.
- */
 export const VOICE_SPEECH_LOG_EVENTS = Object.freeze({
-  /** A cap refused the request before the gateway: `outcome`. */
   refused: 'voice_speech_refused',
-  /** The catalog, model policy or funding said no: `reason`. */
   unavailable: 'voice_speech_unavailable',
   ownerRefused: 'voice_speech_owner_refused',
   gatewayUnconfigured: 'voice_speech_gateway_unconfigured',
-  /** The gateway call failed; `gatewayAnswered` when it returned 200. */
   gatewayFailed: 'voice_speech_gateway_failed',
-  /** Paid gateway audio with no price, so not handed out. Pages. */
   unpriced: 'voice_speech_unpriced',
-  /** Paid gateway audio whose debit failed, so not handed out. Pages. */
   debitFailed: 'voice_speech_debit_failed',
   synthesized: 'voice_speech_synthesized',
 });
 
-/**
- * Failures that come after the gateway answered 200: the call was most
- * likely paid for, and nothing is billed or handed out.
- */
 const ANSWERED_FAILURES: ReadonlySet<SpeechGatewayFailure> =
   new Set<SpeechGatewayFailure>(['malformed', 'bad_audio']);
 
@@ -70,7 +47,6 @@ export interface VoiceSpeechCaller {
   readonly id: number;
 }
 
-/** A refusal the web-core handler turns into a typed error. */
 export type VoiceSpeechRefusal =
   | { readonly kind: 'rate_limited'; readonly retryAfterSeconds: number }
   | { readonly kind: 'permission_denied'; readonly message: string }
@@ -104,7 +80,6 @@ export async function synthesizeSpeech(
   params: VoiceSpeechSynthesizeParams,
 ): Promise<VoiceSpeechOutcome> {
   const limiterKey = `user:${caller.id}`;
-  // 1. The in-flight slot, released on every path below.
   const release = voiceSpeechInFlightLimiter.acquire(limiterKey);
   if (release === null) {
     log.info(VOICE_SPEECH_LOG_EVENTS.refused, {
@@ -135,8 +110,6 @@ async function synthesizeHeld(
     surface: params.surface,
   };
 
-  // 2. Allowlist the model and voice; snap the speed to a catalog step. A
-  // model that cannot be priced is unsupported, before any gateway spend.
   const model = findCloudSpeechModel(params.modelId);
   const voice =
     model === undefined
@@ -156,7 +129,6 @@ async function synthesizeHeld(
   const speed = snapCloudSpeechSpeed(model, params.speed);
   const characters = cloudSpeechTextLength(params.text);
 
-  // 3. The verified work owner. A refusal never falls back to personal.
   const ownership = verifyWorkOwner(
     { kind: 'claim', header: params.workOwner ?? 'personal' },
     await loadMemberships(caller.id),
@@ -180,7 +152,6 @@ async function synthesizeHeld(
       ? { id: owner.id, externalId: owner.externalId }
       : null;
 
-  // 4. Organization model policy.
   if (await isModelBlockedForUser(caller.id, model.id, owner)) {
     log.info(VOICE_SPEECH_LOG_EVENTS.unavailable, {
       ...ids,
@@ -189,7 +160,6 @@ async function synthesizeHeld(
     return answer({ kind: 'unavailable', reason: 'policy_blocked' });
   }
 
-  // 5. Funding, before any gateway spend.
   const funding = await resolveFundingDecision({
     userId: caller.id,
     organization,
@@ -202,9 +172,6 @@ async function synthesizeHeld(
     return answer({ kind: 'unavailable', reason: 'unfunded' });
   }
 
-  // 6. The hourly character budget, then the gateway. Characters stay
-  // counted when the gateway fails, since the budget bounds gateway spend;
-  // a request refused before the gateway is reached reserves none.
   const config = readSpeechGatewayConfig();
   if (config === null) {
     log.warn(VOICE_SPEECH_LOG_EVENTS.gatewayUnconfigured, ids);
@@ -244,8 +211,6 @@ async function synthesizeHeld(
   }
   const latencyMs = Date.now() - started;
 
-  // 7. The debit. A client that has gone away is still debited: the gateway
-  // was paid.
   const usageRequestId = speechUsageRequestId({
     userId: caller.id,
     surface: params.surface,
@@ -258,7 +223,6 @@ async function synthesizeHeld(
   });
   const costUsd = speechCostUsd(model, characters, audio.costUsd);
   if (costUsd === undefined) {
-    // No price: never hand out unpriced speech.
     log.error(VOICE_SPEECH_LOG_EVENTS.unpriced, {
       ...ids,
       alert: true,
@@ -269,10 +233,6 @@ async function synthesizeHeld(
     });
     return refused({ kind: 'internal' });
   }
-  // 8. Debit outcomes: a replay charges nothing more and still answers the
-  // audio; a ledger fault answers no audio, so a broken ledger cannot hand
-  // out free speech. Usage debits overdraw like chat usage, so a balance
-  // that emptied since step 5 is charged rather than refused.
   let idempotent: boolean;
   try {
     ({ idempotent } = await debitSpeech({

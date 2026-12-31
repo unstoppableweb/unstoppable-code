@@ -1,12 +1,3 @@
-// ---------------------------------------------------------------------------
-// The hosted side's calls to a binding's computer: one `webhook-workflow`
-// first-party Remote Control session, held to the six workflow binding
-// calls (`hostedInvocationAllowed` on both ends). Each reply is parsed
-// against its protocol schema; an unreadable reply is an error, never
-// trusted. A computer released before workflow webhooks refuses the
-// client at the handshake, which reads as `computer_unsupported`.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import type { z } from 'zod';
 import type { RemoteIpcTransport } from '@canopy/protocol/remote-control';
@@ -31,7 +22,6 @@ import type { HostedAdmissionUser } from '@/lib/device-relay/hosted-token';
 import { guardChannelTransport } from '@/lib/messaging-channels/core/orchestrator-session';
 import type { HostedSessionPool } from '@/lib/mcp-server/remotes/direct/session-pool';
 
-/** The six calls, typed. Any rejection means the outcome is unknown. */
 export interface WorkflowWebhookComputer {
   catalog(): Promise<WorkflowWebhookCatalog>;
   publish(
@@ -61,19 +51,16 @@ export type ComputerOpenResult =
     }
   | { readonly ok: false; readonly reason: ComputerOpenRefusal };
 
-/** Who and where: the binding's account and its computer. */
 export interface ComputerTarget {
   readonly userId: number;
   readonly relayDeviceId: string;
   readonly online: boolean;
 }
 
-/** Opens sessions to computers; the golden injects a fake. */
 export interface WorkflowWebhookComputerConnector {
   open(target: ComputerTarget): Promise<ComputerOpenResult>;
 }
 
-/** How long one call may take before its outcome counts as unknown. */
 export const COMPUTER_CALL_TIMEOUT_MS = 20_000;
 
 export class ComputerCallTimeoutError extends Error {
@@ -95,7 +82,6 @@ function withTimeout<T>(
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-/** The six calls over one session's transport. */
 export function createWorkflowWebhookComputer(
   transport: RemoteIpcTransport,
   timeoutMs: number = COMPUTER_CALL_TIMEOUT_MS,
@@ -153,7 +139,6 @@ export interface SessionConnectorDeps {
   pool(): Pick<HostedSessionPool, 'checkout'>;
 }
 
-/** The production connector over a hosted session pool. */
 export function createSessionComputerConnector(
   deps: SessionConnectorDeps,
 ): WorkflowWebhookComputerConnector {

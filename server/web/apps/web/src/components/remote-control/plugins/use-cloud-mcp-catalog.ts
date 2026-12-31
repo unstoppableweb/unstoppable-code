@@ -27,19 +27,14 @@ import {
 
 export type CloudMcpPhase = 'loading' | 'ready' | 'error';
 
-/** The account half of the Marketplace's MCP rows, read from the cloud. */
 export interface CloudMcpCatalog {
-  /** `error` when either read failed; whatever did load is still served. */
   phase: CloudMcpPhase;
   curatedServers: CuratedMcpServerEntry[];
   connections: AccountMcpConnection[];
   connectionRead?: number | null;
   getConnectionReadStarted?: () => number;
-  /** Guests have no account to hold connections. */
   canConnect: boolean;
-  /** Re-reads catalog availability for a recommendation that disagrees. */
   refreshCuratedServers?: () => Promise<CuratedMcpServerEntry[] | null>;
-  /** Re-reads the account's connections after a change from any surface. */
   refreshConnections: () => Promise<void>;
   retry: () => void;
 }
@@ -47,12 +42,6 @@ export interface CloudMcpCatalog {
 const NO_SERVERS: CuratedMcpServerEntry[] = [];
 const NO_CONNECTIONS: AccountMcpConnection[] = [];
 
-/**
- * Runs independently of the paired desktop: the Marketplace lists the curated
- * catalog and the account's connections whether or not a desktop is paired.
- * `enabled` is the server-resolved account-connections flag; while it is off
- * nothing is fetched and the hook returns null.
- */
 export function useCloudMcpCatalog({
   enabled,
   guest,
@@ -62,8 +51,6 @@ export function useCloudMcpCatalog({
   guest: boolean;
   scopeKey?: string;
 }): CloudMcpCatalog | null {
-  // The catalog and connections as the server read them for the first
-  // screen: what the server HTML and hydration render, and the first read.
   const firstScreen = useFirstScreen();
   const firstScreenRequest = useRef(firstScreen);
   const [initial] = useState(() => {
@@ -127,12 +114,10 @@ export function useCloudMcpCatalog({
     if (!enabled) return undefined;
     const scope = firstScreenRequest.current;
     firstScreenRequest.current = null;
-    // The first screen already answered the mount-time read.
     if (initial !== null && scope !== null) return undefined;
     const controller = new AbortController();
     const catalogRead = ++catalogReads.current;
     const read = ++connectionsRead.current;
-    // A first request the first screen's reads, still on their way, answer.
     void Promise.all([
       fetchCloudCuratedMcpServers({
         signal: controller.signal,
@@ -150,7 +135,6 @@ export function useCloudMcpCatalog({
         if (servers !== null) setCuratedServers(servers);
         setCatalogPhase(servers === null ? 'error' : 'ready');
       }
-      // A refresh that started after this read owns the connection list.
       if (
         read === connectionsRead.current &&
         (rows !== null || readScope !== scopeKey)
@@ -165,7 +149,6 @@ export function useCloudMcpCatalog({
       setAccountPhase(rows === null ? 'error' : 'ready');
     });
     return () => controller.abort();
-    // `initial` is fixed for the hook's lifetime.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [attempt, enabled, guest, scopeKey, owner]);
 

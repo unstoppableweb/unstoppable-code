@@ -1,15 +1,3 @@
-// ---------------------------------------------------------------------------
-// The organization Settings Connectors page's compatibility routes
-// (CAN-6245), under `/api/v1/settings/organization/[orgId]/connections`.
-//
-// The browser does not reach the web core connection from Settings yet
-// (CAN-4094), so the page reads and writes here, over the same service and
-// keyed idempotency as `core.integration.sharedConnection.*`, keyed by the
-// same operation names so a browser and a desktop write replay alike. The
-// service owns the role check; this only maps its refusals to the settings
-// error contract.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { z, type ZodType } from 'zod';
 import {
@@ -44,7 +32,6 @@ import {
 const log = loggerFor('shared-connections/routes');
 const NO_STORE = { 'cache-control': 'private, no-store' };
 const MAX_BODY_BYTES = 16 * 1024;
-/** Room for `.projects`' 2048 changes (about 100 bytes each) and the rest. */
 const MAX_PROJECTS_BODY_BYTES = 256 * 1024;
 const MANAGE = CORE_INTEGRATION_ORGANIZATION_CONNECTION_INSTRUCTION_DEFINITIONS;
 
@@ -78,8 +65,6 @@ function refusal(error: unknown): Response {
   if (error instanceof WebCoreError) {
     if (error.payload.kind === 'invalid_argument')
       return errorBody(400, error.payload.message);
-    // A refusal that rolled back (a full list, too many projects), as
-    // desktop answers it, never an uncertain 503.
     if (error.payload.kind === 'failed_precondition')
       return errorBody(409, error.payload.message, error.payload.code);
     return errorBody(503, error.payload.message);
@@ -148,7 +133,6 @@ async function body<Schema extends ZodType>(
     : { response: jsonError(400, 'Invalid request') };
 }
 
-/** GET lists the organization's connections; POST connects a new one. */
 export async function handleOrganizationConnections(
   request: Request,
   organizationId: string,
@@ -193,7 +177,6 @@ export async function handleOrganizationConnections(
   }
 }
 
-/** DELETE removes a connection; its POST actions reconnect and disconnect. */
 export async function handleOrganizationConnection(
   request: Request,
   organizationId: string,
@@ -271,10 +254,6 @@ export async function handleOrganizationConnection(
   }
 }
 
-/**
- * POST sets where an organization connection is used: every project or the
- * chosen ones, with the caller's per-project changes, in one transaction.
- */
 export async function handleOrganizationConnectionProjects(
   request: Request,
   organizationId: string,
@@ -287,9 +266,7 @@ export async function handleOrganizationConnectionProjects(
     if ('response' in parsed) return parsed.response;
     const { idempotencyKey, ...input } = parsed.data;
     const name = 'core.integration.sharedConnection.projects.update';
-    // A replay answers only a caller who is still an owner or admin.
     await assertOrganizationAdmin(who.user.id, organizationId);
-    // The update and its replayable outcome commit together.
     const saved = await withTransactionalIdempotency(
       { principalId: who.principalId },
       { name, result: MANAGE[name].result },
@@ -305,8 +282,6 @@ export async function handleOrganizationConnectionProjects(
         ),
       }),
     );
-    // Again after a replay that waited on an in-flight original: a caller
-    // demoted meanwhile gets nothing back.
     await assertOrganizationAdmin(who.user.id, organizationId);
     return Response.json(saved, { headers: NO_STORE });
   } catch (error) {
@@ -314,10 +289,6 @@ export async function handleOrganizationConnectionProjects(
   }
 }
 
-/**
- * GET lists every tool an organization connection's server offers, for a
- * project's tool limit (CAN-6248).
- */
 export async function handleOrganizationConnectionTools(
   request: Request,
   organizationId: string,
@@ -340,11 +311,6 @@ export async function handleOrganizationConnectionTools(
   }
 }
 
-/**
- * GET lists the uses of the organization's connections (CAN-6249), filtered
- * by the `connectionId`, `projectId` and `personId` query parameters, a page
- * at a time from `cursor`.
- */
 export async function handleOrganizationConnectionUsage(
   request: Request,
   organizationId: string,

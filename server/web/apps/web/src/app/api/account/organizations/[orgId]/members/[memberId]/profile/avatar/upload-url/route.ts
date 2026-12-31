@@ -49,8 +49,6 @@ export const POST = accountRoute(
 
     const { orgId, memberId } = await params;
 
-    // Admin gate before issuing a signed write URL: the caller must be an
-    // OWNER/ADMIN of the org and the target must be a member of it.
     try {
       const membership = await requireMembership(authResult.user.id, orgId);
       if (!canManageMembers(membership.role)) {
@@ -74,9 +72,6 @@ export const POST = accountRoute(
         uploadUrl,
       } satisfies AvatarUploadUrlResponse);
     } catch (error) {
-      // Misconfigured credentials / missing bucket is a server-side failure, so
-      // surface it as the contract JSON error with a 5xx status rather than a 400
-      // that would imply bad client input.
       logger.error('createSignedOrgMemberAvatarUploadUrl failed', { error });
       return jsonError(500, AVATAR_UPLOAD_ERROR);
     }

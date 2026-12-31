@@ -21,7 +21,6 @@ function toResponse(
   } else if (outcome === 'reserved') {
     reason = 'reserved';
   } else {
-    // 'length' | 'charset' | 'hyphen'
     reason = 'invalid';
   }
   return { available: false, reason };

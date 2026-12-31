@@ -85,7 +85,6 @@ export type ConfirmationCall = {
   context: ServerAuthorizedToolContext;
   rawArguments: unknown;
   origin: string;
-  /** The connection brand's product name, for the text the agent shows. */
   productName: string;
   requestState?: unknown;
   inputResponses?: unknown;
@@ -95,7 +94,6 @@ export type ConfirmationCall = {
 export type ConfirmationDependencies = {
   db?: typeof prisma;
   loadContext?: typeof loadMcpConnectionContext;
-  /** Fault injection before the outcome transaction; never causes a service retry. */
   beforePersistOutcome?: (
     pendingActionId: string,
     result: ExternalAgentToolResult,
@@ -151,11 +149,6 @@ type Checked =
       resolvedTargets: { resourceKind: string; displayName: string }[];
     }
   | { ok: false; error: ToolError };
-/**
- * The gate, input and readiness checks without the tool's prepare. Only these
- * run under a connection lock: prepare can read the host, which may outlast
- * the transaction.
- */
 function admitted(
   tool: ToolDefinition,
   args: unknown,
@@ -223,7 +216,6 @@ async function authorizedCollection(
     };
   }
 }
-/** A keyed decision stays expired for its key; an unkeyed one for its request state. */
 function expiredResult(keyed: boolean): McpToolResult {
   return toolErrorResult(
     toolError(
@@ -281,7 +273,6 @@ async function sleep(ms: number): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, ms));
 }
 
-/** All lifecycle writers acquire the connection lock before authoritative reads. */
 export function createConfirmationService(
   dependencies: ConfirmationDependencies = {},
 ): {
@@ -511,8 +502,6 @@ export function createConfirmationService(
     registry: readonly ToolDefinition[],
     now: Date,
   ): Promise<void> {
-    // No handler runs inside a claim transaction. The durable claim is the only
-    // execution instruction; no retry path below ever calls this function.
     let result: McpToolResult;
     try {
       const checked = await fresh(row, registry, now);
@@ -564,7 +553,6 @@ export function createConfirmationService(
     if (row.status !== 'CONFIRMED') return row;
     if (!registry.some((tool) => tool.name === row.toolName && tool.reconcile))
       return row;
-    // The effect may already have removed the target that prepare resolves.
     const checked = await fresh(row, registry, now, undefined, 'collection');
     if (!checked.ok || !checked.tool.reconcile) return row;
     try {
@@ -576,9 +564,7 @@ export function createConfirmationService(
         await persistOutcome(row, result, now);
         return (await loadRow(row.externalId, now)) ?? row;
       }
-    } catch {
-      /* Unknown completion is not permission to execute again. */
-    }
+    } catch {}
     return row;
   }
   async function poll(
@@ -704,10 +690,6 @@ export function createConfirmationService(
     });
   }
 
-  /**
-   * Only retained terminal outcomes, and confirmed actions settled by
-   * reconcile, may bypass target-dependent preparation.
-   */
   async function collectRecordedOutcome(
     input: ConfirmationCall,
     hasState: boolean,
@@ -718,7 +700,6 @@ export function createConfirmationService(
     const parsed = tool.parseInput(input.rawArguments);
     if (!parsed.ok) return toolErrorResult(parsed.error);
     const canonical = canonicalJson(parsed.value);
-    // The ordinary path below reports the existing bounded-argument error.
     if (Buffer.byteLength(canonical, 'utf8') > MAX_JSON_BYTES) return null;
     const argumentHash = hash(canonical);
     const selected:
@@ -757,8 +738,6 @@ export function createConfirmationService(
           });
           if (!row || row.argumentHash !== argumentHash) return null;
         } else {
-          // Match ordinary selection: an open call takes priority over an
-          // older, uncollected terminal outcome with identical arguments.
           const open = await tx.agentPendingAction.findFirst({
             where: {
               agentConnectionId: connection.id,
@@ -782,8 +761,6 @@ export function createConfirmationService(
           });
         }
       }
-      // The effect may have run before its outcome was saved; only reconcile
-      // can settle it, and it must not wait on the removed target.
       if (row?.status === 'CONFIRMED') return { confirmed: row };
       if (!row || !terminal(row) || !retainedOutcome(row, context.now))
         return null;
@@ -906,7 +883,6 @@ export function createConfirmationService(
             ),
           ),
         };
-      // The full prepare already ran above, outside the lock.
       const currentCheck = admitted(currentTool, checked.value, currentContext);
       if (!currentCheck.ok)
         return { result: toolErrorResult(currentCheck.error) };
@@ -925,7 +901,6 @@ export function createConfirmationService(
           return { result: stateError() };
         return { row: await lifecycle(tx, connection, row, context.now) };
       }
-      // Expiry materialization and cap counting share the same connection lock.
       const due = await tx.agentPendingAction.findMany({
         where: {
           agentConnectionId: connection.id,
@@ -953,7 +928,6 @@ export function createConfirmationService(
               ),
             };
           const current = await lifecycle(tx, connection, keyed, context.now);
-          // A keyed action is never run again once its outcome is scrubbed.
           if (terminal(current) && !retainedOutcome(current, context.now))
             return {
               result: toolErrorResult(
@@ -999,9 +973,6 @@ export function createConfirmationService(
             context.now,
           ),
         };
-      // A policy edit from Ask first to Act must not bypass an already
-      // pending/confirmed/collectable call and accidentally execute it again.
-      // Only an actually new call may take the ordinary Act service path.
       if (!required(currentTool, currentContext, checked.value))
         return { execute: { tool: currentTool, context: currentContext } };
       const count = await tx.agentPendingAction.count({
@@ -1101,7 +1072,6 @@ export function createConfirmationService(
     );
     const context = loadedContext === null ? null : { ...loadedContext };
     if (context !== null) delete context.db;
-    // A removed grant is undiscoverable; paused grants still show waiting work.
     if (row.agentConnection.status === 'REVOKED') return null;
     const server =
       row.agentConnection.server === 'ACCOUNT' ? 'account' : 'tasks';
@@ -1171,7 +1141,6 @@ export function createConfirmationService(
     if (!initial) return { ok: false, error: 'not_found' };
     const now = input.now ?? new Date();
     const registry = input.registry ?? MCP_TOOL_REGISTRY;
-    // Prepare can read the host, which may outlast the transaction below.
     const precheck =
       input.decision === 'confirm' && initial.status === 'PENDING'
         ? await fresh(initial, registry, now)
@@ -1247,7 +1216,6 @@ export function createConfirmationService(
       });
     if (!claim.ok) return claim;
     if (claim.run) {
-      // Durable claim survives a disconnected browser or an MCP caller timeout.
       void execute(claim.row, registry, now).catch(() => {
         log.error('Confirmed action completion unavailable', {
           pendingActionId: claim.row.externalId,
@@ -1329,8 +1297,6 @@ export function createConfirmationService(
       await loadRow(row.externalId, now);
       if (row.arguments !== null || row.outcome !== null) count++;
     }
-    // Bounded tombstones are not retained indefinitely. All connection-scoped
-    // deletion follows the same lock order as admission and transitions.
     const tombstones = await db.agentPendingAction.findMany({
       where: {
         terminalAt: { lte: new Date(now.getTime() - TOMBSTONE_RETENTION_MS) },

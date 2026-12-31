@@ -10,32 +10,16 @@ import {
   type ActionMenuStatus,
 } from '../primitives/ActionMenuItems';
 
-/** Mirrors the wire levels without importing a contract package. */
 export type SpaceNotificationMenuLevel = 'all' | 'attention' | 'mute';
 
-/**
- * `null` clears the space's override. A space without one gets every
- * notification, so All activity saves `null` rather than storing `all`.
- */
 export type SpaceNotificationMenuChoice = SpaceNotificationMenuLevel | null;
 
-/**
- * What a host knows about one space's saved notification choice.
- *
- * `override` is always the last choice the server acknowledged. A save in
- * flight is carried in `pendingChoice` and never shown as selected, so the menu
- * cannot claim a setting that has not been stored; its row shows a spinner in
- * the check slot instead.
- */
 export interface SpaceNotificationMenuState {
   readonly status: 'loading' | 'ready' | 'saving' | 'failed';
   readonly override: SpaceNotificationMenuChoice;
-  /** False until a saved choice has been read, including a failed first read. */
   readonly selectionKnown?: boolean;
   readonly pendingChoice?: SpaceNotificationMenuChoice;
-  /** Set when the choices can be read but not changed; shown as the reason. */
   readonly disabledReason?: string;
-  /** Set with `failed`: why the last read or save did not go through. */
   readonly failure?: string;
 }
 
@@ -48,19 +32,15 @@ export interface SpaceNotificationMenuChoiceRow {
   readonly key: SpaceNotificationMenuChoiceKey;
   readonly choice: SpaceNotificationMenuChoice;
   readonly label: string;
-  /** What the choice delivers, for the hover title and screen readers. */
   readonly description: string;
   readonly checked: boolean;
-  /** The choice a save in flight is storing; shows a spinner, not a check. */
   readonly pending: boolean;
   readonly disabled: boolean;
-  /** Choosing this row starts a save: not checked, disabled, or mid-save. */
   readonly selectable: boolean;
 }
 
 export const SPACE_NOTIFICATION_MENU_HEADING = 'Notifications';
 
-/** Status and failure lines every host shows for the same situation. */
 export const SPACE_NOTIFICATION_MENU_COPY = {
   signIn: 'Log in to choose notifications for this space.',
   writesClosed: 'Changing this isn’t available right now.',
@@ -95,15 +75,6 @@ const CHOICES: readonly {
   { key: 'notify-mute', level: 'mute', choice: 'mute' },
 ];
 
-/**
- * The three choices in menu order. All activity is checked for a space with
- * no override, and for one that saved `all` explicitly. Every choice is
- * disabled while the saved value is unknown or when the host cannot write.
- *
- * A save in flight leaves the rows enabled and adds no status line, so the
- * menu keeps its ink and height on every change; it only stops new saves
- * through `selectable` and marks the pending row.
- */
 export function spaceNotificationMenuChoices(
   state: SpaceNotificationMenuState,
 ): readonly SpaceNotificationMenuChoiceRow[] {
@@ -127,11 +98,6 @@ export function spaceNotificationMenuChoices(
   });
 }
 
-/**
- * Whether a space's acknowledged choice is Mute, exactly when the menu shows
- * Mute checked. A save in flight to Mute does not count, and an unknown
- * selection (a first read still loading or failed) is never muted.
- */
 export function isSpaceNotificationMuted(
   state: SpaceNotificationMenuState | undefined,
 ): boolean {
@@ -140,7 +106,6 @@ export function isSpaceNotificationMuted(
   return known && state.override === 'mute';
 }
 
-/** The check-slot icon: a check, a spinner for the pending save, or none. */
 export function SpaceNotificationMenuChoiceIndicator({
   row,
 }: {
@@ -151,13 +116,8 @@ export function SpaceNotificationMenuChoiceIndicator({
   return null;
 }
 
-/** The status line under the notification choices. */
 export type SpaceNotificationMenuStatus = ActionMenuStatus;
 
-/**
- * The status beside the choices: a first read, a failure, or why it is
- * read-only. A save in flight has none; its spinner sits in the row.
- */
 export function spaceNotificationMenuStatus(
   state: SpaceNotificationMenuState,
 ): SpaceNotificationMenuStatus | undefined {
@@ -176,12 +136,6 @@ export function spaceNotificationMenuStatus(
     : { tone: 'default', text: state.disabledReason };
 }
 
-/**
- * A space whose saved choice has never loaded and whose read failed (offline,
- * or a cloud this app cannot reach) has nothing to show or change, so menus
- * omit the group rather than list three dead rows over an error. A failed
- * save on a known choice still shows the group and its error.
- */
 export function spaceNotificationMenuUnavailable(
   state: SpaceNotificationMenuState,
 ): boolean {
@@ -191,15 +145,9 @@ export function spaceNotificationMenuUnavailable(
 export interface SpaceNotificationMenuItemsProps {
   readonly state: SpaceNotificationMenuState;
   readonly onSelect: (choice: SpaceNotificationMenuChoice) => void;
-  /** Builds a test id from a suffix such as `-notify-mute`. */
   readonly testIdFor?: (suffix: string) => string | undefined;
 }
 
-/**
- * The shared Notifications submenu for Work Entry menus. The menu stays
- * open on selection so the saved, pending, or failed
- * outcome is visible where the choice was made.
- */
 export function SpaceNotificationMenuItems({
   state,
   onSelect,
@@ -273,7 +221,6 @@ export function SpaceNotificationMenuItems({
   );
 }
 
-/** The notification group's status line: the shared menu status line. */
 export const SpaceNotificationMenuStatusLine = ActionMenuStatusLine;
 
 export { SpaceNotificationMenuChoiceIndicator as SpaceNotificationMenuRowIcon };

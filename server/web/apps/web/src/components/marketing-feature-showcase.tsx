@@ -30,7 +30,7 @@ const FEATURES: readonly LandingFeature[] = [
     headline: 'Run parallel agents with ease',
     points: [
       'Coordinate work across multiple repositories and worktrees',
-      'Start from a Linear ticket in one click, then track each agent’s GitHub PR through review and merge',
+      'Start from a Linear or Jira ticket in one click, then track each agent’s GitHub PR through review and merge',
       'Keep every agent’s terminal, browser, and editor alongside its worktree',
     ],
     Icon: Bot,
@@ -43,7 +43,7 @@ const FEATURES: readonly LandingFeature[] = [
     points: [
       'Run any CLI agent in the embedded terminal, even without first-class support',
       'Use the browser to test flows, then review and edit changes in the built-in editor',
-      'Take a Linear ticket to merged GitHub code in one workspace, with one-click handoffs between steps',
+      'Take a Linear or Jira ticket to merged GitHub code in one workspace, with one-click handoffs between steps',
     ],
     Icon: Chrome,
   },
@@ -90,7 +90,6 @@ export function FeatureShowcase({
   sectionHeading?: string;
   tone?: 'code' | 'work';
   showCtas?: boolean;
-  /** A shared feature placed before the product-specific rows. */
   leadingFeature?: ReactNode;
 }): JSX.Element {
   const label =

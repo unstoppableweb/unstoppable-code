@@ -46,20 +46,6 @@ import {
 } from './remote-write';
 import { remoteAgentReads } from './target';
 
-/**
- * `task_delete` on a computer connected directly for agents (CAN-7446). Only
- * the archive is available there: the computer archives the task as locked
- * and restorable, keeping its branch. Delete stays refused until it can be
- * undone, before any confirmation, receipt or call.
- *
- * The first call resolves the task from live reads (its kind, its workspace's
- * kind and the worktree's own `createdAt`), refuses work in progress, and
- * saves that target in the receipt before the one archive step. A resumed
- * claim reuses the saved target, never a fresh read, so a worktree replaced
- * since the first call still fails the computer's `createdAt` comparison
- * whenever the computer reported a `createdAt` to compare.
- * Nothing from the computer's refusal reaches the agent or the receipt.
- */
 const OPERATION = 'task_delete';
 const STEP_KEY = 'archive';
 const SUCCESS_TEXT = 'Archived the task.';
@@ -70,7 +56,6 @@ const WORK_IN_PROGRESS =
   'This task has chats with work in progress. Wait for them to finish, or stop them, then archive the task.';
 const ARCHIVE_REFUSED =
   "The computer didn't archive the task. Check the task on the computer, then try again.";
-// A same-key retry never resends a submitted archive, so only a new key can.
 const ARCHIVE_NOT_APPLIED =
   "The computer didn't archive the task. Check the task on the computer, then try again with a new idempotency key.";
 const WORKSPACE_KIND_UNKNOWN =
@@ -82,9 +67,7 @@ type SavedArchiveTarget = {
   localTaskId: string;
   projectId: string;
   title: string;
-  /** Worktree tasks only. */
   workspaceKind?: 'single-repo' | 'multi-repo';
-  /** Worktree tasks only, and only when the computer reported one. */
   expectedCreatedAt?: string;
 };
 
@@ -97,7 +80,6 @@ type Resolved =
   | { ok: true; remote: ResolvedRemote; target: SavedArchiveTarget }
   | { ok: false; error: ToolError };
 
-/** Refused before anything else runs: no confirmation, receipt or call. */
 function deleteRefusal(input: HostTaskDeleteInput): ToolError | null {
   return input.archive === false
     ? toolError('host_unsupported', DELETE_UNAVAILABLE)
@@ -135,7 +117,6 @@ function conflict(): ToolError {
   );
 }
 
-/** `archive` is normalized first, so an omitted value and `true` share a receipt. */
 function argumentsHash(
   input: HostTaskDeleteInput,
   remote: ResolvedRemote,
@@ -172,7 +153,6 @@ function targetFromProgress(progress: unknown): SavedTargetRead {
       saved.workspaceKind !== 'multi-repo'
     )
       return { kind: 'invalid' };
-    // Held to the wire policy, so a saved value can't fail the step parse.
     if (
       saved.expectedCreatedAt !== undefined &&
       (typeof saved.expectedCreatedAt !== 'string' ||
@@ -211,10 +191,6 @@ function targetFromProgress(progress: unknown): SavedTargetRead {
   };
 }
 
-/**
- * Whether an earlier call already sent the archive and never learned its
- * outcome: the step stays submitted for good and is never resent.
- */
 function stepWasSubmitted(progress: unknown): boolean {
   if (!isRecord(progress) || !isRecord(progress.directSteps)) return false;
   const step = progress.directSteps[STEP_KEY];
@@ -227,7 +203,6 @@ function hasSavedCommandWork(progress: unknown): boolean {
   return steps.length > 0 || hasDirectWriteProgress(progress);
 }
 
-/** Active or waiting chats: the web refuses to archive over them. */
 function hasWorkInProgress(task: TaskSummary): boolean {
   return task.chats.active > 0 || task.chats.blocked > 0;
 }
@@ -280,7 +255,6 @@ async function authorizeCollection(
   return authorizeConnectedTaskCollection(input, context, remote);
 }
 
-/** A live load of the task, held to the identity the task ID resolves to. */
 async function loadLiveTask(
   input: HostTaskDeleteInput,
   context: ServerAuthorizedToolContext,
@@ -319,7 +293,6 @@ async function loadLiveTask(
   return { ok: true as const, loaded: loaded.value };
 }
 
-/** Resolves the archive target on a first call; see the module comment. */
 async function resolveTarget(
   input: HostTaskDeleteInput,
   context: ServerAuthorizedToolContext,
@@ -359,8 +332,6 @@ async function resolveTarget(
     loaded.identity.localTaskId,
   );
   if (!facts.ok) return facts;
-  // Never guess: a single-repo default could archive through the wrong
-  // channel.
   const workspaceKind = facts.value.type;
   if (workspaceKind !== 'single-repo' && workspaceKind !== 'multi-repo') {
     return {
@@ -426,8 +397,6 @@ async function prepare(
   ) {
     return { ok: false, error: conflict() };
   }
-  // A saved or finished archive may have removed the task already, so it is
-  // confirmed against the stable identity's project, not a live read.
   if (existing !== null) {
     const authorized = await authorizeConnectedTaskCollection(
       input,
@@ -544,8 +513,6 @@ async function run(
     let target: SavedArchiveTarget;
     let activeRemote: ResolvedRemote;
     if (savedRead.kind === 'saved') {
-      // Resumed: the saved target, never a fresh read. The archive may
-      // already have removed the task, so it need not load.
       target = savedRead.value;
       const identity = await resolveConnectedTaskIdentity(
         context,
@@ -576,12 +543,8 @@ async function run(
         claimToken = null;
         return await release(authorized.error, false);
       }
-      // A submitted archive is never resent, so the step below settles it
-      // from a live read; only a step that may still be sent needs the
-      // work-in-progress check.
       if (!stepWasSubmitted(progress)) {
         const live = await loadLiveTask(input, context, activeRemote);
-        // Only a task that is gone may skip the work-in-progress check.
         if (!live.ok && live.error.code !== 'not_found') {
           claimToken = null;
           return await release(unknownOutcome(context, input), false);
@@ -666,7 +629,6 @@ async function run(
       case 'undelivered': {
         claimToken = null;
         const delivered = step.kind === 'failed' && step.delivered;
-        // An older computer refuses the archive channels before anything.
         if (delivered && step.response === null) {
           return await release(
             directReadError(DIRECT_STATUS.hostOutdated),
@@ -679,7 +641,6 @@ async function run(
             false,
           );
         }
-        // Refused before reaching the computer: nothing ran.
         return await release(
           toolError(
             'unavailable',
@@ -693,9 +654,6 @@ async function run(
         claimToken = null;
         if (!stepWasSubmitted(progress))
           return await release(unknownOutcome(context, input), false);
-        // A same-key retry of an archive whose outcome was never learned:
-        // settled by a live read of the task. Gone reads as archived, even
-        // if something else removed it in the meantime.
         const live = await loadLiveTask(input, context, activeRemote);
         if (live.ok) {
           return await release(
@@ -729,9 +687,7 @@ async function run(
           operationKey: input.idempotencyKey,
           claimToken,
         });
-      } catch {
-        // Keep the original receipt for same-key reconciliation.
-      }
+      } catch {}
     }
     return errorResult(unknownOutcome(context, input));
   }

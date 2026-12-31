@@ -9,15 +9,8 @@ import {
   matchAdminNavKey,
 } from '@/components/admin/admin-nav-items';
 
-/**
- * Route-based tab strip for the Admin pages (Overview / Service accounts),
- * mirroring the account page tabs. Active state is derived from the current
- * pathname so each tab is a real, deep-linkable route rather than client-only
- * state.
- */
 export function AdminNav(): JSX.Element {
   const pathname = usePathname();
-  // Unknown admin sub-routes keep the strip's historical Overview fallback.
   const active = matchAdminNavKey(pathname) ?? 'overview';
 
   return (

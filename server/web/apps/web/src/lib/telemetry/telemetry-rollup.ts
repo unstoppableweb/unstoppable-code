@@ -1,16 +1,3 @@
-// ---------------------------------------------------------------------------
-// Telemetry rollup builders (CAN-401).
-//
-// Proves the desktop Statistics panel is fully derivable from the plaintext
-// tier-(c) typed columns for a whole team/org scope WITHOUT ever reading the
-// encrypted body or the plaintext summary. Every query is owner-scoped and
-// touches only typed/numeric/enum columns; the raw SQL deliberately never
-// names `encrypted_body` or `summary`, and owner ids are bound as query
-// parameters (tagged-template `$queryRaw`, matching the repo's raw-SQL style).
-//
-// BigInt -> safe integer conversions happen only here, at the API boundary.
-// ---------------------------------------------------------------------------
-
 import { prisma } from '@/lib/prisma';
 import { loggerFor } from '@/lib/logger';
 import { hourlyRollupsReady, hourlyRollupsServe } from './hourly-rollups';
@@ -26,6 +13,7 @@ import type {
   PrReviewStatusValue,
   PrStateValue,
 } from '@canopy/protocol/telemetry';
+import { BOT_PROJECT_ID_PREFIX } from '@canopy/protocol/chat-targets';
 import {
   ADVISORY_WORKSPACE_PROJECT_IDS,
   RUN_SHARE_ID_SUFFIX,
@@ -54,30 +42,10 @@ export type TelemetryRollupScope =
       ownerOrganizationTeamId: number;
       memberUserIds: readonly number[];
     }
-  // Cross-org "everything this user authored" scope for the public profile.
-  // NEVER pair this with a `TelemetryRollupFilter.attributionUserId`: both spread
-  // `created_by_user_id` into the same predicate/where, so the second application
-  // silently wins. The public-profile service always calls these helpers without
-  // a filter.
   | {
       kind: 'user-global';
       createdByUserId: number;
-      /**
-       * Optional restriction on ORGANIZATION/TEAM-owned rows: only those owned
-       * by one of these organizations are included. USER-owned rows are always
-       * included, and an empty array therefore means "personal work only".
-       *
-       * Omitted (the public-profile caller) keeps the original unrestricted
-       * "everything this user authored" semantics.
-       *
-       * This exists because authorship is not access: a user who leaves an
-       * organization keeps `created_by_user_id` on every row they wrote there.
-       * Any surface that keeps reporting on that work after they lose
-       * membership is reporting on work they can no longer see — which matters
-       * most for the Work Digest, whose narrative can be shared anonymously.
-       */
       ownerOrganizationIds?: readonly number[];
-      /** Team ids the user currently belongs to. Paired with the above. */
       ownerOrganizationTeamIds?: readonly number[];
     };
 
@@ -111,14 +79,6 @@ type OwnerScopeFilter =
     }
   | { createdByUserId: number };
 
-/**
- * Typed Prisma `where` filter for the owner scope. For single-owner scopes only
- * the one indexed owner id relevant to `ownerType` is included so rollups hit
- * the owner-prefixed composite indexes. For a `team-members` scope, the filter
- * is the union of ORGANIZATION- and TEAM-shared records authored by any team
- * member; an empty member list yields `in: []` which correctly matches zero
- * rows.
- */
 export function buildOwnerScopeFilter(
   scope: TelemetryRollupScope,
 ): OwnerScopeFilter {
@@ -126,9 +86,6 @@ export function buildOwnerScopeFilter(
     if (scope.ownerOrganizationIds === undefined) {
       return { createdByUserId: scope.createdByUserId };
     }
-    // Scalar columns only — this filter is spread into several different
-    // models' `where` clauses, so a relation traversal would have to exist on
-    // every one of them.
     return {
       createdByUserId: scope.createdByUserId,
       OR: [
@@ -177,15 +134,6 @@ export function buildOwnerScopeFilter(
   }
 }
 
-/**
- * Event types that represent primary agent work (i.e. the turns that actually
- * produce repo changes). Used to filter PR provenance to the models that did
- * the work, excluding background helper turns (`WORKTREE_SUMMARY`,
- * `CHAT_SUMMARY`, `COMMIT_MESSAGE_GENERATION`, `PR_GENERATION`, `BRANCH_NAMING`,
- * …) that run after the primary work and often use a cheaper background model.
- * Advisory turns (`APP_ADVISOR` / `PIPELINE_ADVISOR`) are intentionally excluded
- * — they rarely produce repo changes.
- */
 export const PRIMARY_WORK_EVENT_TYPES = [
   'WORKTREE_CHAT',
   'STANDALONE_CHAT',
@@ -209,11 +157,6 @@ export function toSafeInteger(
   return numeric;
 }
 
-/**
- * Like {@link toSafeInteger} but returns `null` instead of throwing on overflow
- * or a non-finite value. Use where one out-of-range row must not abort a whole
- * best-effort aggregation (e.g. per-worktree provenance enrichment).
- */
 export function toSafeIntegerOrNull(
   value: bigint | number | string | null,
 ): number | null {
@@ -223,10 +166,6 @@ export function toSafeIntegerOrNull(
   const numeric = Number(value);
   return Number.isSafeInteger(numeric) ? numeric : null;
 }
-
-// ===========================================================================
-// Token totals by provider over day buckets.
-// ===========================================================================
 
 export interface TokenProviderDayBucketRaw {
   day: Date;
@@ -292,10 +231,6 @@ export async function getTokensByProviderByDay(
   }));
 }
 
-// ===========================================================================
-// Per-category tool counts (join the child table back to transcript_turns).
-// ===========================================================================
-
 export interface ToolCategoryTotalRaw {
   tool_category: string;
   total: bigint | number | string;
@@ -349,10 +284,6 @@ export async function getToolCategoryTotals(
   }));
 }
 
-// ===========================================================================
-// Event/entity counts via typed Prisma groupBy/count.
-// ===========================================================================
-
 export async function getTurnEventStatusCounts(
   scope: TelemetryRollupScope,
   startInclusive: Date,
@@ -393,60 +324,35 @@ export async function getTurnEventStatusCounts(
   }));
 }
 
-/**
- * Exclude advisory chat surfaces from "authored worktree" counts.
- *
- * App Advisor, plan-explore, code-review chat and the Pipeline Assistant have
- * no `workspaces/index.json` row, so their telemetry rides a synthetic cowork
- * workspace. Those rows are legitimate activity — they belong in the feed and
- * in usage/cost — but a Work Entry in an advisory surface is not a worktree
- * somebody authored, and counting one as such inflates the metric.
- *
- * The desktop sends the workspace `clientLocalId` either bare (private scope)
- * or namespaced per owner target as `<id>-<16 lowercase hex>` (see
- * `scopedClampedId`). Matching is anchored to exactly those two forms: a
- * prefix match would also swallow a legitimate workspace such as
- * `app-advisor-research` and silently erase it from every worktree count.
- */
-const ADVISORY_NAMESPACE_SUFFIX = /^-[0-9a-f]{16}$/;
+const CUSTOM_BOT_PROJECT_PATTERN = `${BOT_PROJECT_ID_PREFIX}[0-9a-hjkmnp-tv-z]{26}`;
 
-/** Postgres equivalent of {@link isAdvisoryWorkspaceClientId}. */
-const ADVISORY_CLIENT_ID_SQL_PATTERN = `^(${ADVISORY_WORKSPACE_PROJECT_IDS.join(
-  '|',
-)})(-[0-9a-f]{16})?$`;
+const clientIdPattern = (projectIds: readonly string[]): string =>
+  `^(${projectIds.join('|')})(-[0-9a-f]{16})?$`;
+
+const ADVISORY_CLIENT_ID_PATTERN = clientIdPattern([
+  ...ADVISORY_WORKSPACE_PROJECT_IDS,
+  CUSTOM_BOT_PROJECT_PATTERN,
+]);
+
+const ADVISORY_CLIENT_ID = new RegExp(ADVISORY_CLIENT_ID_PATTERN);
 
 export function isAdvisoryWorkspaceClientId(clientLocalId: string): boolean {
-  for (const projectId of ADVISORY_WORKSPACE_PROJECT_IDS) {
-    if (clientLocalId === projectId) {
-      return true;
-    }
-    if (clientLocalId.startsWith(projectId)) {
-      const rest = clientLocalId.slice(projectId.length);
-      if (ADVISORY_NAMESPACE_SUFFIX.test(rest)) {
-        return true;
-      }
-    }
-  }
-  return false;
+  return ADVISORY_CLIENT_ID.test(clientLocalId);
 }
 
-/**
- * Internal ids of this scope's advisory workspaces.
- *
- * The database prefilter is deliberately loose (a cheap prefix match); the
- * exact form is then enforced in JS by {@link isAdvisoryWorkspaceClientId},
- * because Prisma cannot express the anchored pattern.
- */
 export async function getAdvisoryWorkspaceIds(
   scope: TelemetryRollupScope,
 ): Promise<number[]> {
   const candidates = await prisma.workspace.findMany({
     where: {
       ...buildOwnerScopeFilter(scope),
-      OR: ADVISORY_WORKSPACE_PROJECT_IDS.flatMap((projectId) => [
-        { clientLocalId: projectId },
-        { clientLocalId: { startsWith: `${projectId}-` } },
-      ]),
+      OR: [
+        ...ADVISORY_WORKSPACE_PROJECT_IDS.flatMap((projectId) => [
+          { clientLocalId: projectId },
+          { clientLocalId: { startsWith: `${projectId}-` } },
+        ]),
+        { clientLocalId: { startsWith: BOT_PROJECT_ID_PREFIX } },
+      ],
     },
     select: { id: true, clientLocalId: true },
   });
@@ -455,15 +361,20 @@ export async function getAdvisoryWorkspaceIds(
     .map((row) => row.id);
 }
 
-/** Raw-SQL exclusion, anchored to the same two accepted id forms. */
-export function advisoryWorkspaceExclusionSql(alias: string): Prisma.Sql {
+function workspaceExclusionSql(alias: string, pattern: string): Prisma.Sql {
   const worktreeAlias = Prisma.raw(alias);
   return Prisma.sql`NOT EXISTS (
     SELECT 1 FROM workspaces ws
     WHERE ws.id = ${worktreeAlias}.workspace_id
-      AND ws.client_local_id ~ ${ADVISORY_CLIENT_ID_SQL_PATTERN}
+      AND ws.client_local_id ~ ${pattern}
   )`;
 }
+
+export const advisoryWorkspaceExclusionSql = (alias: string): Prisma.Sql =>
+  workspaceExclusionSql(alias, ADVISORY_CLIENT_ID_PATTERN);
+
+export const customBotWorkspaceExclusionSql = (alias: string): Prisma.Sql =>
+  workspaceExclusionSql(alias, clientIdPattern([CUSTOM_BOT_PROJECT_PATTERN]));
 
 export async function getWorktreeCount(
   scope: TelemetryRollupScope,
@@ -471,7 +382,6 @@ export async function getWorktreeCount(
   endExclusive: Date,
   filter?: TelemetryRollupFilter,
 ): Promise<number> {
-  // Advisory chat surfaces are activity, not authored worktrees.
   const advisoryWorkspaceIds = await getAdvisoryWorkspaceIds(scope);
   return prisma.worktree.count({
     where: {
@@ -479,8 +389,6 @@ export async function getWorktreeCount(
       ...(advisoryWorkspaceIds.length > 0
         ? { workspaceId: { notIn: advisoryWorkspaceIds } }
         : {}),
-      // Worktrees retain the existing server-observed creation/ingest window;
-      // this is an entity count, not a PR domain-event query.
       createdAt: { gte: startInclusive, lt: endExclusive },
       ...(filter?.attributionUserId != null
         ? { createdByUserId: filter.attributionUserId }
@@ -498,8 +406,6 @@ export async function getPlanCount(
   return prisma.plan.count({
     where: {
       ...buildOwnerScopeFilter(scope),
-      // Plans retain the existing server-observed creation/ingest window;
-      // this is an entity count, not a PR domain-event query.
       createdAt: { gte: startInclusive, lt: endExclusive },
       ...(filter?.attributionUserId != null
         ? { createdByUserId: filter.attributionUserId }
@@ -507,10 +413,6 @@ export async function getPlanCount(
     },
   });
 }
-
-// ===========================================================================
-// Pull-request rollups ("Agent PRs" / "repos with new PRs").
-// ===========================================================================
 
 export async function getOpenedPullRequestCount(
   scope: TelemetryRollupScope,
@@ -529,14 +431,6 @@ export async function getOpenedPullRequestCount(
   });
 }
 
-/**
- * PR counts by state, optionally scoped to a window.
- *
- * The window is optional so the existing lifetime-total callers keep their
- * semantics. Anything reporting on a *period* must pass one: an unwindowed
- * histogram inside a period report reads as "PRs this week" while actually
- * counting every PR the subject has ever opened.
- */
 export async function getPullRequestCountsByState(
   scope: TelemetryRollupScope,
   window?: { startInclusive: Date; endExclusive: Date },
@@ -545,16 +439,6 @@ export async function getPullRequestCountsByState(
     by: ['state'],
     where: {
       ...buildOwnerScopeFilter(scope),
-      // A PR counts toward the period if it entered it or was resolved in it;
-      // `openedAt` alone would drop a PR opened last week and merged this one,
-      // which is exactly the PR a weekly digest most wants to report.
-      //
-      // Nested under `AND` rather than written as a sibling `OR` key:
-      // `buildOwnerScopeFilter` itself returns an `OR` for the `team-members`
-      // scope, and a sibling would silently overwrite it — dropping the
-      // ownership restriction and counting members' personal PRs into an org
-      // report. No caller passes that scope with a window today; this makes
-      // sure the first one that does is not quietly wrong.
       ...(window
         ? {
             AND: [
@@ -608,17 +492,6 @@ export async function getDistinctPrRepoCount(
     : 0;
 }
 
-// ===========================================================================
-// Generalized usage rollups for the team Statistics dashboard (CAN-377).
-//
-// All of these read only typed/numeric/enum columns of `transcript_turns`
-// (aliased `t`) and never name `encrypted_body` or `summary`. The owner scope
-// and the optional attribution-user filter are bound as query parameters; the
-// only interpolated identifiers are internal constant table prefixes, never
-// user input.
-// ===========================================================================
-
-/** Time-bucket granularity accepted by the dashboard rollups. */
 export type TelemetryTimeGranularity = 'hour' | 'day' | 'week';
 
 const ALLOWED_GRANULARITIES: ReadonlySet<TelemetryTimeGranularity> = new Set([
@@ -627,17 +500,10 @@ const ALLOWED_GRANULARITIES: ReadonlySet<TelemetryTimeGranularity> = new Set([
   'week',
 ]);
 
-/** Optional narrowing applied on top of the owner scope. */
 export interface TelemetryRollupFilter {
-  /** Narrow to a single attribution actor (`created_by_user_id`). */
   attributionUserId?: number | null;
 }
 
-/**
- * Validate the granularity against the allow-list before binding it into
- * `date_trunc`. Even though it is bound as a parameter, an out-of-vocabulary
- * value would surface as a Postgres error; failing fast here is clearer.
- */
 function assertGranularity(
   granularity: TelemetryTimeGranularity,
 ): TelemetryTimeGranularity {
@@ -647,7 +513,6 @@ function assertGranularity(
   return granularity;
 }
 
-/** Owner-scope predicate over `transcript_turns`, columns prefixed by `prefix`. */
 function ownerPredicate(
   scope: TelemetryRollupScope,
   prefix: string,
@@ -657,9 +522,6 @@ function ownerPredicate(
     if (scope.ownerOrganizationIds === undefined) {
       return Prisma.sql`${p}created_by_user_id = ${scope.createdByUserId}`;
     }
-    // Mirrors `buildOwnerScopeFilter`'s membership restriction. `IN ()` is not
-    // valid SQL, so an empty list becomes a FALSE arm — which is the correct
-    // reading of "belongs to no organizations": personal work only.
     const orgArm =
       scope.ownerOrganizationIds.length === 0
         ? Prisma.sql`FALSE`
@@ -680,9 +542,6 @@ function ownerPredicate(
     )`;
   }
   if (scope.kind === 'team-members') {
-    // Team scope = the activity of that team's members: the union of
-    // ORGANIZATION- and TEAM-shared records authored by any member. An empty
-    // member list must match zero rows, not all rows.
     if (scope.memberUserIds.length === 0) {
       return Prisma.sql`FALSE`;
     }
@@ -703,7 +562,6 @@ function ownerPredicate(
   }
 }
 
-/** Optional `AND created_by_user_id = $n` fragment, or empty. */
 function attributionPredicate(
   prefix: string,
   filter?: TelemetryRollupFilter,
@@ -715,7 +573,6 @@ function attributionPredicate(
   return Prisma.sql`AND ${p}created_by_user_id = ${filter.attributionUserId}`;
 }
 
-/** Cost aggregates are non-integer; coerce numeric/Decimal/string to a number. */
 function toCostNumber(value: Prisma.Decimal | number | string | null): number {
   if (value === null) {
     return 0;
@@ -723,10 +580,6 @@ function toCostNumber(value: Prisma.Decimal | number | string | null): number {
   const numeric = Number(value);
   return Number.isFinite(numeric) ? numeric : 0;
 }
-
-// ---------------------------------------------------------------------------
-// Token timeseries by provider/model with configurable granularity.
-// ---------------------------------------------------------------------------
 
 interface TokenKeyBucketRaw {
   bucket: Date;
@@ -746,7 +599,6 @@ export interface TokenKeyBucket {
   cacheCreationInputTokens: number;
 }
 
-/** The chart key: the turn's provider, or its model with NULL as 'unknown'. */
 type BucketKey = 'provider' | 'model';
 
 function rawBucketKey(key: BucketKey): Prisma.Sql {
@@ -755,7 +607,6 @@ function rawBucketKey(key: BucketKey): Prisma.Sql {
     : Prisma.sql`COALESCE(t.model, 'unknown')`;
 }
 
-/** The rollup stores the model key already coalesced to 'unknown'. */
 function rollupBucketKey(key: BucketKey): Prisma.Sql {
   return key === 'provider' ? Prisma.sql`r.provider` : Prisma.sql`r.model_key`;
 }
@@ -852,10 +703,6 @@ export async function getTokensByModelByBucket(
   return mapTokenBuckets(rows);
 }
 
-// ---------------------------------------------------------------------------
-// Cost timeseries by provider/model with configurable granularity.
-// ---------------------------------------------------------------------------
-
 interface CostKeyBucketRaw {
   bucket: Date;
   key: string;
@@ -945,10 +792,6 @@ export async function getCostByModelByBucket(
   return mapCostBuckets(rows);
 }
 
-// ---------------------------------------------------------------------------
-// Active subscription-account months (billed-cost rollup input).
-// ---------------------------------------------------------------------------
-
 interface SubscriptionAccountMonthRaw {
   month: Date;
   account_key: string;
@@ -957,35 +800,18 @@ interface SubscriptionAccountMonthRaw {
 }
 
 export interface SubscriptionAccountMonth {
-  /** First instant of the calendar month (DB `date_trunc('month', ...)`). */
   month: Date;
-  /** Stable `${provider}:${email}` attribution key. */
   accountKey: string;
-  /** Lowercase provider string (`claude` / `codex`). */
   provider: string;
-  /** Latest raw plan-type string observed for the account that month. */
   planType: string | null;
 }
 
-/**
- * Group attributed (non-AI-Credits-routed) turns into distinct
- * (calendar-month, subscription account) pairs, with the latest plan-type
- * observed per pair.
- *
- * The query is widened to the WHOLE calendar months overlapping
- * `[startInclusive, endExclusive)` so "active in this month" and the daily
- * amortization in `billed-cost.ts` are stable regardless of the selected
- * sub-range — an account active anywhere in a boundary month still counts for
- * that month, and its month price is later amortized only over the days that
- * intersect the range.
- */
 export async function getActiveSubscriptionAccountMonths(
   scope: TelemetryRollupScope,
   startInclusive: Date,
   endExclusive: Date,
   filter?: TelemetryRollupFilter,
 ): Promise<SubscriptionAccountMonth[]> {
-  // The window is widened to whole months, which are whole hours.
   const rows = (await hourlyRollupsReady())
     ? await prisma.$queryRaw<SubscriptionAccountMonthRaw[]>(Prisma.sql`
     WITH bounds AS (
@@ -1038,10 +864,6 @@ export async function getActiveSubscriptionAccountMonths(
     planType: row.plan_type,
   }));
 }
-
-// ---------------------------------------------------------------------------
-// Windowed turn totals (headline cards + period-over-period deltas).
-// ---------------------------------------------------------------------------
 
 interface TurnTotalsRaw {
   total_cost_usd: Prisma.Decimal | number | string | null;
@@ -1141,7 +963,6 @@ export interface AutoRoutingSavingsRollup {
   netEstimatedSavingsUsd: number | null;
 }
 
-/** Sum only precomputed, comparable Auto turns; no repricing occurs here. */
 export async function getAutoRoutingSavings(
   scope: TelemetryRollupScope,
   startInclusive: Date,
@@ -1217,27 +1038,16 @@ export async function getAutoRoutingSavings(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Per-UTC-day turn counts (public-profile contribution heatmap).
-// ---------------------------------------------------------------------------
-
 interface TurnDayCountRaw {
   day: Date;
   turn_count: bigint | number | string;
 }
 
 export interface TurnDayCountBucket {
-  /** UTC start-of-day (`date_trunc('day', started_at)`). */
   day: Date;
   count: number;
 }
 
-/**
- * Count agent turns per UTC calendar day in `[startInclusive, endExclusive)`.
- * Buckets are `date_trunc('day', started_at)` in server/Postgres UTC, so the
- * result is viewer-independent and cacheable. Days with zero turns are absent
- * from the result (the caller fills gaps).
- */
 export async function getTurnCountsByDay(
   scope: TelemetryRollupScope,
   startInclusive: Date,
@@ -1257,10 +1067,6 @@ export async function getTurnCountsByDay(
     count: toSafeInteger(row.turn_count, 'turnDayCount'),
   }));
 }
-
-// ---------------------------------------------------------------------------
-// Per-person (attribution actor) rollup.
-// ---------------------------------------------------------------------------
 
 interface UserUsageRaw {
   user_external_id: string | null;
@@ -1346,15 +1152,6 @@ export async function getUsageByUser(
   }));
 }
 
-// ---------------------------------------------------------------------------
-// Per-PR rows for the People leaderboard.
-//
-// One bounded `findMany` selecting only plaintext PR columns + the joined
-// author. Feeds BOTH per-PR Impact scoring and every PR-derived aggregate
-// column; all aggregation happens in the JS reducer (`impact-score.ts`), so no
-// parallel FILTER-aggregate SQL is needed. Never selects encrypted bodies.
-// ---------------------------------------------------------------------------
-
 function toPrState(state: PullRequestState): PrStateValue {
   switch (state) {
     case 'OPEN':
@@ -1398,11 +1195,6 @@ function toPrReviewStatus(
   }
 }
 
-/**
- * Upper bound on PR rows pulled into memory for the JS-side leaderboard reduce.
- * Guards request memory/latency for high-PR-volume orgs over wide (up to
- * 90-day) ranges; a truncation warning is logged when the cap is reached.
- */
 const MAX_LEADERBOARD_PR_ROWS = 10_000;
 
 function dedupeLeaderboardPullRequestRows<
@@ -1479,11 +1271,6 @@ export async function getOpenedPullRequestRowsForLeaderboard(
       updatedAt: true,
       createdByUser: { select: { externalId: true, name: true } },
     },
-    // The leaderboard reduces these rows in JS, so cap the result to keep
-    // request memory/latency bounded for high-PR-volume orgs over wide ranges.
-    // Newest-first so a truncated window keeps the most recent activity. Fetch
-    // one extra row so a full result set can be distinguished from genuine
-    // truncation (exactly MAX legitimate rows must not trip the warning).
     orderBy: { openedAt: 'desc' },
     take: MAX_LEADERBOARD_PR_ROWS + 1,
   });
@@ -1514,14 +1301,6 @@ export async function getOpenedPullRequestRowsForLeaderboard(
   }));
 }
 
-/**
- * Shared merged-PR cohort for leaderboard merged counts and PR-derived Impact
- * scoring, as well as the "Team impact over time" chart. Filtering on
- * `state = MERGED` plus `mergedAt` (not the record's `createdAt` sync
- * timestamp) keeps every merged metric on the same domain-event window. The
- * supporting `wt_pr_owner_*_merged_idx` indexes cover this filter. Newest
- * merges come first so a truncated window keeps the most recent activity.
- */
 export async function getMergedPullRequestRowsForImpact(
   scope: TelemetryRollupScope,
   startInclusive: Date,
@@ -1588,14 +1367,6 @@ export async function getMergedPullRequestRowsForImpact(
   }));
 }
 
-// ---------------------------------------------------------------------------
-// Per-user worktree / plan / implemented-plan counts for the leaderboard.
-//
-// Raw SQL grouped by author and joined to `users` so every per-user source
-// shares the same string key (`user_external_id`). Owner scope + range +
-// optional attribution are bound as parameters; never selects bodies/summaries.
-// ---------------------------------------------------------------------------
-
 interface UserCountRaw {
   user_external_id: string | null;
   user_name: string | null;
@@ -1649,13 +1420,6 @@ export async function getPlanCountByUser(
   return mapUserCounts(rows);
 }
 
-/**
- * Per-user count of implemented plans (approved via any implement path, i.e.
- * `implementation_started_at IS NOT NULL`) whose implementation started in
- * range. Windowing on `implementation_started_at` (not `created_at`) aligns the
- * leaderboard with the member-profile feed and with "plans I implemented this
- * period"; drives the execution bonus.
- */
 export async function getImplementedPlanCountByUser(
   scope: TelemetryRollupScope,
   startInclusive: Date,
@@ -1677,30 +1441,10 @@ export async function getImplementedPlanCountByUser(
   return mapUserCounts(rows);
 }
 
-// ---------------------------------------------------------------------------
-// Non-code delivery track: Cowork Work Entries + Cowork shared runs.
-//
-// Both queries scope on `transcript_turns` / `shared_runs` — NEVER on
-// `worktrees` or `workspaces`. Those containers carry their own owner columns,
-// but owner scope is frozen at first write: a workspace first synced before its
-// author joined an org stays USER-owned while its later turns are
-// ORGANIZATION-owned, so scoping on the container would silently drop that
-// org's activity. `getMostExpensiveRuns` already sets this precedent. The
-// `worktrees` -> `workspaces` join exists purely to read `workspace_type`.
-// ---------------------------------------------------------------------------
-
-/**
- * Upper bound on Cowork delivery entry rows pulled into memory for the JS-side
- * reduce, mirroring {@link MAX_LEADERBOARD_PR_ROWS}.
- */
 const MAX_LEADERBOARD_DELIVERY_ROWS = 10_000;
 
-/** Artifact-producing tool categories; `FILE_DELETE` is deliberately excluded. */
 const DELIVERY_ARTIFACT_TOOL_CATEGORIES = Prisma.sql`('WRITE_EDIT', 'FILE_ADD', 'FILE_EDIT')`;
 
-// Agent-work scoring buckets account for all current ToolCategory values.
-// THINKING, PLAN, ASK_USER, CLAUDE, and OTHER are intentionally unweighted;
-// newly added categories remain weight 0 until explicitly reviewed here.
 const AGENT_WORK_MUTATING_TOOL_CATEGORIES = Prisma.sql`('BASH', 'WRITE_EDIT', 'FILE_EDIT', 'FILE_ADD', 'FILE_DELETE', 'PIPELINE_EDITOR', 'MCP')`;
 const AGENT_WORK_ORCHESTRATION_TOOL_CATEGORIES = Prisma.sql`('AGENT', 'WORKFLOW', 'TASKS', 'TASK_STOP', 'SKILLS', 'SCHEDULE_WAKEUP')`;
 const AGENT_WORK_READ_TOOL_CATEGORIES = Prisma.sql`('READ', 'READ_LINES', 'SEARCH', 'GREP', 'WEB', 'MONITOR', 'SCRIPT_OUTPUT', 'WATCHER', 'CANOPY', 'GRAPH', 'APP_ADVISOR')`;
@@ -1718,46 +1462,8 @@ interface DeliveryEntryRaw {
   external_actions: bigint | number | string | null;
 }
 
-/**
- * Trailing `-<16 hex>` namespace suffix appended by the desktop's
- * `scopedClampedId` (one per owner target) and by `runShareClientLocalId`.
- */
 const CLIENT_ID_NAMESPACE_SUFFIX = /-[0-9a-f]{16}$/;
 
-/**
- * One row per Cowork Work Entry with in-range activity, for the Impact delivery
- * track. Never names `encrypted_body` or `summary`.
- *
- * The `NOT LIKE '%-<RUN_SHARE_ID_SUFFIX>'` filter drops the share-namespace
- * duplicate worktrees the explicit "Share run" ingest writes (CAN-395). Those
- * rows are USER-owned copies of the ambient ones: under team/org scope the
- * owner predicate already excludes them, but a `user-global` scope keeps them —
- * the public-profile variant because it has no owner filter at all, and the
- * membership-restricted digest variant because its `owner_type = 'USER'` arm
- * admits exactly these. So without this exclusion a shared Cowork entry would
- * be counted twice — on exactly the entries the shared-run bonus rewards.
- *
- * That filter alone is NOT sufficient for every scope, because ambient sync ALSO
- * namespaces per owner target (`scopedClampedId` appends
- * `sha256(scopeTargetKey).slice(0, 16)`) and `resolveShareTargets` fans out to
- * every associated org/team. A user in two orgs — or one who switched private ->
- * organization mid-entry — therefore has several `worktrees` rows for the same
- * local Work Entry, and the entry would score once per row (double base, double
- * linkage, double done, and an inflated `scoringEntryCount` that raises the
- * shared-run bonus cap). {@link dedupeDeliveryEntriesByLocalEntry} collapses
- * them back to one row per local entry for exactly the scopes whose owner
- * predicate spans more than one namespace — see
- * {@link scopeSpansMultipleOwnerNamespaces}. `kind: 'owner'` queries pin a
- * single owner and are deliberately left alone.
- *
- * Known gap: an id longer than `MAX_TELEMETRY_CLIENT_ID_LENGTH` is rewritten by
- * `clampId` as `${head}~${fnv1aHex(whole)}`, which neither ends in `-<suffix>`
- * (so it escapes the `NOT LIKE`) nor shares a base id with its siblings (the
- * hash covers the suffix too, so the JS dedup cannot collapse it either). This
- * is unreachable today — Work Entry ids are 36-char `randomUUID()` values, ~53
- * chars once namespaced, well under the 128-char bound — but do not assume
- * either layer covers it.
- */
 export async function getCoworkDeliveryEntriesByUser(
   scope: TelemetryRollupScope,
   startInclusive: Date,
@@ -1859,59 +1565,12 @@ export async function getCoworkDeliveryEntriesByUser(
   }));
 }
 
-/**
- * Whether a scope's owner predicate can match MORE THAN ONE owner namespace for
- * the same local Work Entry, and therefore needs JS-side dedup.
- *
- * - `user-global` matches every namespaced copy ambient sync fanned out. The
- *   unrestricted variant (public profile) has no owner predicate at all; the
- *   membership-restricted variant (Work Digest) has one, but it is still a
- *   union of USER + the user's organizations + their teams, so it spans
- *   multiple namespaces just the same. Both need dedup.
- * - `team-members` is `(owner_type='ORGANIZATION' AND org=O) OR
- *   (owner_type='TEAM' AND team=T)` — two namespaces in one predicate. A user
- *   whose `telemetrySharing.metadata` was `organization` while working an entry
- *   and `team` afterward has a row under each.
- * - `owner` pins exactly one `owner_type` + id per branch, so it is already
- *   single-namespace and must NOT be deduped (two genuinely distinct entries
- *   could otherwise share a base id).
- */
 function scopeSpansMultipleOwnerNamespaces(
   scope: TelemetryRollupScope,
 ): boolean {
   return scope.kind === 'user-global' || scope.kind === 'team-members';
 }
 
-/**
- * Collapse per-owner namespace duplicates of the same local Work Entry.
- *
- * Rows are keyed by `(created_by user, un-namespaced client_local_id)`, and the
- * winner is the copy with the most successful turns — org fan-out can begin
- * mid-entry, so the newest namespace is not necessarily the most complete.
- * Ties break on `last_success_at` desc, then `entry_external_id` for
- * determinism, so the selection is stable across requests.
- *
- * NOTE: this picks one copy rather than merging them, so when fan-out began
- * mid-entry the dropped namespace's `artifact_actions`/`external_actions` are
- * not added in and the entry is slightly UNDER-reported. That is deliberate —
- * under-reporting is the safe direction versus the double-count it replaces,
- * and summing counts across namespaces would double-count the overlapping
- * turns that both copies contain.
- *
- * PRECONDITION: Work Entry local ids are globally unique (`randomUUID()` from
- * `createWorkEntry`, and the migration reuses equally-unique chat-tab ids). The
- * key carries no workspace dimension — the query never selects one — so two
- * entries sharing a local id across two cowork workspaces would collapse into
- * one. The known historical exception is `COWORK_HOME_WORKTREE_ID` ('home'),
- * a literal that occupied the worktree slot in every cowork workspace between
- * the cowork and work-entries migrations; rows from that window read
- * `home-<ownerHash>` and do collapse. That under-reports rather than
- * over-reports, so it is left alone — but if a non-UUID entry id is ever
- * introduced, add the (suffix-stripped) workspace `client_local_id` to the key.
- *
- * Exported for direct unit testing; production callers go through
- * {@link getCoworkDeliveryEntriesByUser}.
- */
 export function dedupeDeliveryEntriesByLocalEntry(
   rows: readonly DeliveryEntryRaw[],
 ): DeliveryEntryRaw[] {
@@ -1930,7 +1589,6 @@ export function dedupeDeliveryEntriesByLocalEntry(
   return Array.from(best.values());
 }
 
-/** Ranking for {@link dedupeDeliveryEntriesByLocalEntry}: turns, then recency, then id. */
 function beatsIncumbent(
   candidate: DeliveryEntryRaw,
   incumbent: DeliveryEntryRaw,
@@ -1956,18 +1614,6 @@ function beatsIncumbent(
   );
 }
 
-/**
- * Per-user count of Cowork shared runs in range, driving the delivery track's
- * shared-run bonus. `SharedRunOwnerType` has the same `USER | TEAM |
- * ORGANIZATION` members as `TelemetryOwnerType`, so `ownerPredicate` composes
- * unchanged and a private share correctly earns nothing under org scope. This
- * is the one place the share namespace is the right join target.
- *
- * Tradeoff: windows on `sr.updated_at` rather than `sr.created_at` to hit the
- * existing `@@index([ownerType, ownerOrganizationId, updatedAt])` (and its
- * user/team siblings). `created_at` is semantically purer, but it has no
- * covering index and would force three new composite indexes plus a migration.
- */
 export async function getCoworkSharedRunCountByUser(
   scope: TelemetryRollupScope,
   startInclusive: Date,
@@ -1989,18 +1635,6 @@ export async function getCoworkSharedRunCountByUser(
     GROUP BY u.external_id, u.name`);
   return mapUserCounts(rows);
 }
-
-// ---------------------------------------------------------------------------
-// Per-user pipeline execution rollup (completed pipeline_runs in range).
-//
-// Reads only typed/numeric/enum columns of `pipeline_runs` (aliased `r`) joined
-// to `users`, reusing the shared owner-scope + attribution predicates. Windows
-// on `completed_at` to match the `pr_run_owner_*_completed_idx` indexes and the
-// "finished work in range" semantics; in-flight RUNNING runs (null
-// `completed_at`) are naturally excluded. Feeds the Detailed-only Pipelines
-// breakdown; `agent_step_count` no longer contributes to Impact, which scores
-// `getAgentWorkByUser` turns instead.
-// ---------------------------------------------------------------------------
 
 interface PipelineStatsByUserRaw {
   user_external_id: string | null;
@@ -2070,30 +1704,10 @@ interface AgentWorkByUserRaw {
   read_actions: bigint | number | string | null;
 }
 
-/**
- * `event_type IN (...)` literals for the primary work event types.
- *
- * These are emitted as raw SQL literals rather than bound parameters so the
- * comparison stays on the enum column and can use the
- * `(owner*, event_type, started_at)` indexes; binding them would force an
- * `event_type::text` cast and a sequential scan (the `getAgentWorkByUser` test
- * asserts that cast is absent for exactly this reason).
- *
- * SAFETY: `Prisma.raw` here is only sound because `PRIMARY_WORK_EVENT_TYPES` is
- * a compile-time constant tuple of enum names — never user input. Do not extend
- * this to any dynamic value; use `Prisma.join([...])` with bound parameters
- * instead (see `feed-hydrate.ts`).
- */
 const PRIMARY_WORK_EVENT_TYPE_LITERALS = Prisma.join(
   PRIMARY_WORK_EVENT_TYPES.map((eventType) => Prisma.raw(`'${eventType}'`)),
 );
 
-/**
- * Terminal primary agent work in range, with raw tool-category bucket sums.
- * RUNNING is the only excluded status because its tool rows are still changing;
- * failed, cancelled, and interrupted terminal turns still performed real work.
- * Never reads transcript bodies or summaries.
- */
 export async function getAgentWorkByUser(
   scope: TelemetryRollupScope,
   startInclusive: Date,
@@ -2201,10 +1815,6 @@ export async function getAgentWorkByUser(
   }));
 }
 
-// ---------------------------------------------------------------------------
-// Pipeline metrics derived from pipeline_agent_turn turns.
-// ---------------------------------------------------------------------------
-
 interface PipelineUsageRaw {
   client_pipeline_id: string;
   pipeline_name: string | null;
@@ -2267,10 +1877,6 @@ export async function getPipelineUsage(
   }));
 }
 
-// ---------------------------------------------------------------------------
-// Most-expensive runs (top-N by cost) for the click-through panel.
-// ---------------------------------------------------------------------------
-
 interface ExpensiveRunRaw {
   worktree_external_id: string;
   session_key: string;
@@ -2292,12 +1898,6 @@ interface ExpensiveRunRaw {
 
 export interface ExpensiveRun {
   worktreeExternalId: string;
-  /**
-   * Raw session grouping key: `COALESCE(client_chat_id, external_id::text)`.
-   * Never null — `external_id` is `NOT NULL`, so the COALESCE always resolves
-   * to a value even for helper one-shot turns where `client_chat_id IS NULL`
-   * (in which case this holds the turn's `external_id`, not a chat id).
-   */
   sessionKey: string;
   turnCount: number;
   label: string;
@@ -2315,16 +1915,6 @@ export interface ExpensiveRun {
   outputTokens: number;
 }
 
-/**
- * {@link getMostExpensiveRuns} from the session rollup, with the same result.
- *
- * A session rollup row covers all of a session's turns for one owner and
- * author. A session qualifies only if one of its rows has a turn in the
- * window, so candidates are rows with `last >= start` and `first < end`.
- * When the session's latest turn is before `end`, its rolled-up totals are
- * exactly the raw "turns before end" totals. A session with turns on both
- * sides of `end` (none when the range ends now) is summed from its raw turns.
- */
 function queryMostExpensiveRunsFromRollups(
   scope: TelemetryRollupScope,
   startInclusive: Date,
@@ -2449,26 +2039,6 @@ function queryMostExpensiveRunsFromRollups(
     ORDER BY agg.total_cost_usd DESC, agg.session_key`);
 }
 
-/**
- * Top-N most-expensive *sessions* (not individual turns) for the click-through
- * panel, matching the activity feed's "agent session" grain.
- *
- * A "session" groups turns by `(worktree_id, COALESCE(client_chat_id,
- * external_id))`. Helper one-shot turns (`client_chat_id IS NULL` — Worktree
- * Summary, PR Generation, Branch Naming, etc.) key on their `external_id` and so
- * each form a singleton 1-turn session rather than being dropped.
- *
- * Cost/token/duration are summed across all of a session's turns up to
- * `endExclusive` (lifetime up to the range end, no lower bound), so a session
- * that straddles the range boundary is displayed at its full lifetime cost —
- * this is what makes the panel line up with the feed's session total. The range
- * selector only decides *which* sessions appear: a session qualifies if it has a
- * turn whose `started_at` falls in `[startInclusive, endExclusive)`. Note this
- * windows on `started_at` (the rollup convention) whereas the feed windows on
- * `completed_at`, and panel cost = lifetime up to `endExclusive` can differ from
- * the feed's `completed_at <= asOf` snapshot for a historical window; they match
- * when the range end ≈ now (the default "last N days" ranges).
- */
 export async function getMostExpensiveRuns(
   scope: TelemetryRollupScope,
   startInclusive: Date,

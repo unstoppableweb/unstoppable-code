@@ -16,12 +16,6 @@ import {
   type ClientStore,
 } from '../create-client-store';
 
-/**
- * The listing rule from plan chapter 02, applied client-side only to keep an
- * optimistic preference change consistent until the server's `listed` arrives:
- * `listed = use AND (ADDED OR (FOLLOW_DEFAULTS AND defaultListed))`.
- * ADMINISTER never implies USE, so it plays no part here.
- */
 export function computeOrgProjectListed(
   project: Pick<OrgProjectSummary, 'capabilities' | 'defaultListed'>,
   preference: OrgProjectPreference,
@@ -35,25 +29,11 @@ export function computeOrgProjectListed(
   );
 }
 
-/**
- * The shared organization-projects catalog store (CAN-2944). One snapshot per
- * serialized workspace context, refreshed from the host on demand and whenever
- * `org-projects.changed` names that context. Setup progress is held per
- * project so a placeholder row can render its state without a re-query.
- */
 export interface OrgProjectsStoreState {
-  /** Catalog snapshots keyed by serialized context (`personal`, `org:<uuid>`). */
   readonly snapshots: Readonly<Record<string, OrgProjectCatalogSnapshot>>;
-  /**
-   * Incremented on every account change, which also clears every snapshot.
-   * Readers that load a context from an effect must depend on it: a new
-   * account can select the same organization, and then nothing else in their
-   * inputs changes while the data underneath them is gone.
-   */
   readonly accountEpoch: number;
   readonly loading: Readonly<Record<string, boolean>>;
   readonly errors: Readonly<Record<string, string>>;
-  /** Latest setup report per project id, on this device. */
   readonly setupProgress: Readonly<Record<string, OrgProjectSetupProgress>>;
   readonly setupRequest: {
     readonly organizationId: string;
@@ -61,25 +41,15 @@ export interface OrgProjectsStoreState {
   } | null;
   readonly requestSetup: (organizationId: string, projectId: string) => void;
   readonly clearSetupRequest: () => void;
-  /**
-   * Query the host for one context; concurrent loads of a context coalesce.
-   * `repositories` (with `refresh`) first re-reads the organization's
-   * repositories from GitHub (CAN-3489).
-   */
   readonly load: (
     context: WorkspaceContext,
     options?: { readonly refresh?: boolean; readonly repositories?: boolean },
   ) => Promise<void>;
-  /**
-   * Optimistically update the row, send the command, and roll back on
-   * failure (the rejection is re-thrown so the UI can say so).
-   */
   readonly setPreference: (
     context: WorkspaceContext,
     projectId: string,
     preference: OrgProjectPreference,
   ) => Promise<void>;
-  /** `destinationRoot` is omitted for Cowork projects, which clone nothing. */
   readonly startSetup: (
     projectId: string,
     destinationRoot?: string,
@@ -125,7 +95,6 @@ export function createOrgProjectsStore(
   const requestGenerations = new Map<string, number>();
   const mutationGenerations = new Map<string, number>();
   const snapshotGenerations = new Map<string, number>();
-  // Optimistic rows must never become the rollback baseline for another write.
   const confirmedPreferences = new Map<
     string,
     Map<string, OrgProjectPreference>
@@ -402,7 +371,6 @@ export function useOrgProjectsStore<TSelected>(
   return useOrgProjectsStoreApi()(selector);
 }
 
-/** The snapshot for a context, or `null` before its first successful load. */
 export function selectCatalogSnapshot(
   state: OrgProjectsStoreState,
   context: WorkspaceContext,
@@ -410,7 +378,6 @@ export function selectCatalogSnapshot(
   return state.snapshots[serializeWorkspaceContext(context)] ?? null;
 }
 
-/** Active projects the server lists for the caller in this context. */
 export function selectListedProjects(
   state: OrgProjectsStoreState,
   context: WorkspaceContext,
@@ -424,15 +391,10 @@ export function selectListedProjects(
   );
 }
 
-/**
- * Listed projects with no ready instance on this device: the sidebar renders
- * them as placeholder rows that offer setup instead of opening.
- */
 export function selectPlaceholderRows(
   state: OrgProjectsStoreState,
   context: WorkspaceContext,
 ): OrgProjectSummary[] {
-  // Shared with main's relationship resolver so the two cannot drift apart.
   return selectListedProjects(state, context).filter(isOrgProjectPlaceholder);
 }
 

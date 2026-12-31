@@ -2,202 +2,188 @@
 
 import {
   Fragment,
-  useLayoutEffect,
-  useMemo,
+  useId,
   useRef,
   useState,
   type JSX,
+  type RefObject,
 } from 'react';
 import {
-  Badge,
+  ActionMenuRowStyle,
   Button,
-  Divider,
+  Dot,
+  formatCreditsLeft,
+  formatUsageLeft,
   formatUsagePercent,
-  formatUsageResetPhrase,
-  formatUsageUpdatedPhrase,
+  getUsageRingTone,
+  Menu,
+  MenuDivider,
+  MenuItem,
+  MenuItemIcon,
+  MenuItemTrailing,
+  MenuLabel,
+  MenuStatusRow,
   ModelProviderIcon,
-  ProgressBar,
-  type ProgressTone,
-  StatusLabel,
-  UsageRefreshButton,
+  ProgressRing,
+  Tooltip,
+  UsageIndicatorAccountLimitRow,
+  UsageMeter,
+  usageRemainingPercent,
 } from '@canopy/ui-shared/components';
+import {
+  ChevronRightMediumIcon,
+  LoginIcon,
+  OtherProvidersIcon,
+} from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
   SIDEBAR_USAGE_ALERT_TEXT,
-  sidebarAccountUsageAge,
+  SIDEBAR_USAGE_POOL_AVERAGE_LABEL,
   sidebarAccountUsageAlert,
-  sidebarAccountUsageAlertLabel,
-  sidebarAccountUsageChips,
-  sidebarAccountUsageFit,
-  sidebarAccountUsageOrder,
-  sidebarAccountUsagePercent,
-  sidebarAccountUsageSummary,
   sidebarAccountUsageTone,
+  sidebarUsageGroupPercent,
+  sidebarUsageLimitTitle,
+  sidebarUsageTooltip,
+  sidebarUsagePoolAccountLimit,
   sidebarUsagePoolAccountState,
   sidebarUsagePoolStatus,
   type SidebarAccountUsage,
   type SidebarUsageAccount,
+  type SidebarUsageGroup,
   type SidebarUsagePool,
-  type SidebarUsageTone,
 } from './sidebar-account-usage';
 
-const PERCENT_TONE_CLASS: Record<SidebarUsageTone, string> = {
-  muted: 'fg-secondary',
-  warning: 'fg-warning',
-  danger: 'fg-destructive',
-};
+interface UsageRowProps {
+  readonly usage: SidebarAccountUsage;
+  readonly rowRef: RefObject<HTMLDivElement | null>;
+  readonly openKey: string | null;
+  readonly suppressTooltips: boolean;
+  readonly onOpenChange: (key: string | null) => void;
+}
 
-const BAR_TONE: Record<SidebarUsageTone, ProgressTone> = {
-  muted: 'accent',
-  warning: 'warning',
-  danger: 'destructive',
-};
-
-/**
- * What stands in for the % when an account's usage can't be shown because of
- * a problem, in the %'s place and type, in red (Sergii, 2026-12-21).
- */
-const ALERT_MARK = '--';
-
-/** One account's logo and share, or the red `--` when it can't be read. */
 function SidebarUsageItem({
-  account,
-  measure = false,
-}: {
-  readonly account: SidebarUsageAccount;
-  /** The copy the row measures: no name, test id or state. */
-  readonly measure?: boolean;
-}): JSX.Element {
-  const percent = sidebarAccountUsagePercent(account);
-  const alert = sidebarAccountUsageAlert(account);
-  return (
-    <span
-      className="inline-flex shrink-0 items-center gap-1 fg-secondary"
-      {...(measure
-        ? {}
-        : {
-            ...(alert
-              ? { title: sidebarAccountUsageAlertLabel(account, alert) }
-              : {}),
-            'data-testid': `sidebar-account-usage-chip-${account.provider}`,
-            'data-usage-state':
-              alert === 'login'
-                ? 'needs-reconnect'
-                : (alert ??
-                  (percent === null
-                    ? 'no-data'
-                    : sidebarAccountUsageTone(percent))),
-          })}
-    >
-      <ModelProviderIcon provider={account.provider} size="xs" />
-      {alert ? (
-        <StatusLabel
-          {...(measure
-            ? {}
-            : {
-                'data-testid': `sidebar-account-usage-alert-${account.provider}`,
-              })}
-        >
-          {ALERT_MARK}
-        </StatusLabel>
-      ) : percent === null ? null : (
-        <span className={PERCENT_TONE_CLASS[sidebarAccountUsageTone(percent)]}>
-          {formatUsagePercent(percent)}
+  group,
+  usage,
+  rowRef,
+  openKey,
+  suppressTooltips,
+  onOpenChange,
+}: UsageRowProps & { readonly group: SidebarUsageGroup }): JSX.Element {
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const panelId = useId();
+  const open = openKey === group.key;
+  const { single } = group;
+  const setOpen = (next: boolean): void => {
+    onOpenChange(next ? group.key : null);
+    if (next && !open && usage.onOpen) {
+      const providers = group.accounts
+        .filter(
+          (account) => !usage.onReconnect || account.status === 'connected',
+        )
+        .map((account) => account.provider);
+      if (providers.length) usage.onOpen(providers);
+    }
+  };
+  const name = single?.name ?? 'Other providers';
+  const provider = single?.provider ?? 'others';
+  const used = sidebarUsageGroupPercent(group);
+  const alert = group.accounts.map(sidebarAccountUsageAlert).find(Boolean);
+  const state =
+    used === null ? (alert ?? 'no-data') : sidebarAccountUsageTone(used);
+  const lines = group.accounts.map((account) =>
+    sidebarUsageTooltip(account, !single),
+  );
+  const tooltip = single
+    ? lines[0]
+    : lines.map((line, index) => (
+        <span key={group.accounts[index].key} className="block">
+          {line}
         </span>
-      )}
-    </span>
+      ));
+  return (
+    <>
+      <Tooltip label={tooltip} suppressed={suppressTooltips}>
+        <Button
+          ref={buttonRef}
+          variant="ghost"
+          size="md"
+          iconOnly
+          touchArea="grown"
+          aria-label={`${name}, ${lines.join(', ')}`}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          aria-controls={open ? panelId : undefined}
+          data-testid={`sidebar-account-usage-chip-${provider}`}
+          data-usage-state={state === 'login' ? 'needs-reconnect' : state}
+          onClick={() => setOpen(!open)}
+        >
+          <span
+            className="relative inline-flex size-6 shrink-0 items-center justify-center"
+            aria-hidden="true"
+          >
+            {used !== null ? (
+              <ProgressRing
+                size="large"
+                value={usageRemainingPercent(used)}
+                tone={getUsageRingTone(used)}
+                className="absolute"
+              />
+            ) : null}
+            {single ? (
+              <ModelProviderIcon provider={provider} size="xs" />
+            ) : (
+              <OtherProvidersIcon size="xs" />
+            )}
+            {alert ? (
+              <Dot
+                tone="danger"
+                className="absolute right-0 top-0"
+                data-testid={`sidebar-account-usage-alert-${provider}`}
+              />
+            ) : null}
+          </span>
+        </Button>
+      </Tooltip>
+      <Menu
+        id={panelId}
+        anchorRef={buttonRef}
+        open={open}
+        onOpenChange={setOpen}
+        aria-label={`${name} usage`}
+        placement="top-center"
+        outsidePressClickThroughRef={rowRef}
+        sizing="custom"
+        className={
+          group.accounts.some((account) => account.pool) ? 'w-80' : 'w-73'
+        }
+        data-testid="sidebar-account-usage-card"
+      >
+        <ActionMenuRowStyle>
+          <SidebarUsageMenuItems group={group} usage={usage} />
+        </ActionMenuRowStyle>
+      </Menu>
+    </>
   );
 }
 
-/**
- * The account row's second line (CAN-10774): one logo and the highest
- * limit's share per connected account, accounts that need a look first.
- * Only whole chips show: what doesn't fit the line's width (or past four
- * accounts) folds into `+N`, which names them on hover. Decorative for
- * assistive tech: the account button's name carries the same summary.
- */
 export function SidebarAccountUsageRow({
-  accounts,
-}: {
-  readonly accounts: readonly SidebarUsageAccount[];
+  groups,
+  ...props
+}: UsageRowProps & {
+  readonly groups: readonly SidebarUsageGroup[];
 }): JSX.Element {
-  const ordered = useMemo(() => sidebarAccountUsageOrder(accounts), [accounts]);
-  const { shown, overflow } = useMemo(
-    () => sidebarAccountUsageChips(ordered),
-    [ordered],
-  );
-  const lineRef = useRef<HTMLSpanElement>(null);
-  const measureRef = useRef<HTMLSpanElement>(null);
-  // How many of `shown` fit whole; null until the line is measured.
-  const [fit, setFit] = useState<number | null>(null);
-  useLayoutEffect(() => {
-    const line = lineRef.current;
-    const measure = measureRef.current;
-    if (!line || !measure) return undefined;
-    const update = (): void => {
-      // The measured copy holds every shown chip, then the `+N` chip.
-      const widths = Array.from(
-        measure.children,
-        (child) => child.getBoundingClientRect().width,
-      );
-      const moreWidth = widths.pop() ?? 0;
-      setFit(
-        sidebarAccountUsageFit({
-          chipWidths: widths,
-          moreWidth,
-          gap: Number.parseFloat(getComputedStyle(line).columnGap) || 0,
-          available: line.getBoundingClientRect().width,
-          more: overflow > 0,
-        }),
-      );
-    };
-    update();
-    if (typeof ResizeObserver === 'undefined') return undefined;
-    // The line's width follows the sidebar; the chips' widths follow the font.
-    const observer = new ResizeObserver(update);
-    observer.observe(line);
-    observer.observe(measure);
-    return (): void => observer.disconnect();
-  }, [shown, overflow]);
-  const visible = fit === null ? shown : shown.slice(0, fit);
-  const hidden = ordered.slice(visible.length);
   return (
-    <span
-      ref={lineRef}
-      aria-hidden="true"
-      className="relative flex min-w-0 items-center gap-2.5 overflow-hidden text-2xs leading-tight tabular-nums"
+    <div
+      className="flex shrink-0 items-center"
       data-testid="sidebar-account-usage-row"
     >
-      {visible.map((account) => (
-        <SidebarUsageItem key={account.key} account={account} />
+      {groups.map((group) => (
+        <SidebarUsageItem key={group.key} group={group} {...props} />
       ))}
-      {hidden.length > 0 ? (
-        <span
-          className="shrink-0 fg-secondary"
-          title={sidebarAccountUsageSummary(hidden)}
-          data-testid="sidebar-account-usage-overflow"
-        >
-          +{hidden.length}
-        </span>
-      ) : null}
-      <span
-        ref={measureRef}
-        className="pointer-events-none invisible absolute left-0 top-0 flex w-max items-center gap-2.5"
-      >
-        {shown.map((account) => (
-          <SidebarUsageItem key={account.key} account={account} measure />
-        ))}
-        {/* The widest count it can show: every account. */}
-        <span className="shrink-0 fg-secondary">+{ordered.length}</span>
-      </span>
-    </span>
+    </div>
   );
 }
 
-/**
- * A proxied provider's pool in the card (CAN-10871): how much of the pool is
- * used, how many accounts can take work, then one compact row per account.
- */
 function SidebarUsagePoolLines({
   provider,
   pool,
@@ -207,141 +193,134 @@ function SidebarUsagePoolLines({
   readonly pool: SidebarUsagePool;
   readonly nowMs: number;
 }): JSX.Element {
-  const status = sidebarUsagePoolStatus(pool, nowMs);
   return (
     <>
-      <div className="flex flex-col gap-1">
-        {pool.usedPercent === null ? (
-          <span className="text-xs fg-tertiary">Usage not reported</span>
-        ) : (
-          <ProgressBar
-            value={pool.usedPercent}
-            label="Pool used"
-            valueText={formatUsagePercent(pool.usedPercent)}
-            tone={BAR_TONE[sidebarAccountUsageTone(pool.usedPercent)]}
-            size="compact"
-            dataTestId={`sidebar-account-usage-pool-${provider}`}
+      {pool.usedPercent !== null || pool.ready > 0 ? (
+        <MenuStatusRow data-testid={`sidebar-account-usage-pool-${provider}`}>
+          {SIDEBAR_USAGE_POOL_AVERAGE_LABEL}
+          <MenuItemTrailing>
+            {pool.usedPercent === null
+              ? 'Usage not reported'
+              : formatUsagePercent(usageRemainingPercent(pool.usedPercent))}
+          </MenuItemTrailing>
+        </MenuStatusRow>
+      ) : null}
+      {pool.usedPercent !== null ? (
+        <div className="px-2 pb-1.5">
+          <UsageMeter
+            percentage={pool.usedPercent}
+            label={SIDEBAR_USAGE_POOL_AVERAGE_LABEL}
+            showRemaining
           />
-        )}
-        {pool.ready === 0 ? (
-          <StatusLabel
-            size="2xs"
-            data-testid={`sidebar-account-usage-pool-status-${provider}`}
-          >
-            {status}
-          </StatusLabel>
-        ) : (
-          <span
-            className="text-2xs fg-tertiary"
-            data-testid={`sidebar-account-usage-pool-status-${provider}`}
-          >
-            {status}
-          </span>
-        )}
-      </div>
-      <div className="flex flex-col gap-1.5">
-        {pool.accounts.map((poolAccount) => {
-          const state = sidebarUsagePoolAccountState(poolAccount, nowMs);
-          const percent =
-            poolAccount.blocked === null ? poolAccount.usedPercent : 100;
-          const value =
-            state ?? (percent === null ? null : formatUsagePercent(percent));
-          return (
-            <div
-              key={poolAccount.key}
-              // The value sizes to its text ("Back Tue 1:40 PM") and the name
-              // truncates instead.
-              className="grid grid-cols-[minmax(0,1fr)_3.5rem_auto] items-center gap-2 text-2xs"
+        </div>
+      ) : null}
+      <MenuLabel
+        className="whitespace-normal!"
+        data-testid={`sidebar-account-usage-pool-status-${provider}`}
+      >
+        {sidebarUsagePoolStatus(pool, nowMs)}
+      </MenuLabel>
+      {pool.accounts.map((entry) => {
+        const state = sidebarUsagePoolAccountState(entry, nowMs);
+        const limit = sidebarUsagePoolAccountLimit(entry, nowMs);
+        const value =
+          state ??
+          (entry.usedPercent === null
+            ? null
+            : formatUsageLeft(entry.usedPercent));
+        return (
+          <Fragment key={entry.key}>
+            <MenuStatusRow
               data-testid={`sidebar-account-usage-pool-account-${provider}`}
             >
-              <span className="flex min-w-0 items-baseline gap-1">
-                <span
-                  className={`${REPLAY_BLOCK_CLASS} min-w-0 truncate ${poolAccount.blocked === null ? 'fg-secondary' : 'fg-tertiary'}`}
-                  title={poolAccount.label ?? undefined}
-                >
-                  {poolAccount.label ?? 'Unnamed account'}
-                </span>
-                {poolAccount.plan ? (
-                  <span className="shrink-0 fg-tertiary">
-                    {poolAccount.plan}
-                  </span>
-                ) : null}
-              </span>
-              {percent === null ? (
-                <span />
-              ) : (
-                <ProgressBar
-                  value={percent}
-                  // Never the account's email: the bar is outside the
-                  // replay-blocked name, which already names the row.
-                  label="Account used"
-                  valueText={formatUsagePercent(percent)}
-                  hideLabel
-                  tone={
-                    poolAccount.blocked === null
-                      ? BAR_TONE[sidebarAccountUsageTone(percent)]
-                      : 'neutral'
-                  }
-                  size="compact"
-                />
-              )}
               <span
-                className={`whitespace-nowrap text-right tabular-nums ${
-                  state === null && percent !== null
-                    ? PERCENT_TONE_CLASS[sidebarAccountUsageTone(percent)]
-                    : 'fg-tertiary'
-                }`}
+                className={`${REPLAY_BLOCK_CLASS} min-w-0 truncate`}
+                title={entry.label ?? undefined}
+              >
+                {entry.label ?? 'Unnamed account'}
+                {entry.plan ? ` · ${entry.plan}` : null}
+              </span>
+              <MenuItemTrailing
+                className="whitespace-nowrap"
                 title={value ?? undefined}
                 data-testid={`sidebar-account-usage-pool-account-value-${provider}`}
               >
                 {value}
-              </span>
-            </div>
-          );
-        })}
-      </div>
+              </MenuItemTrailing>
+            </MenuStatusRow>
+            {state === null && entry.usedPercent !== null ? (
+              <div className="px-2 pb-1.5">
+                <UsageMeter
+                  percentage={entry.usedPercent}
+                  label="Account remaining"
+                  showRemaining
+                />
+              </div>
+            ) : null}
+            {limit !== null ? (
+              <MenuLabel
+                className="whitespace-normal!"
+                data-testid={`sidebar-account-usage-pool-account-limit-${provider}`}
+              >
+                {limit}
+              </MenuLabel>
+            ) : null}
+          </Fragment>
+        );
+      })}
     </>
   );
 }
 
-function SidebarUsageAccountBlock({
+function SidebarUsageSection({
   account,
+  grouped,
   nowMs,
   onReconnect,
-  onRefresh,
-  refreshing,
 }: {
   readonly account: SidebarUsageAccount;
+  readonly grouped: boolean;
   readonly nowMs: number;
-  readonly onReconnect?: (accountKey: string) => void;
-  readonly onRefresh?: () => void;
-  readonly refreshing: boolean;
+  readonly onReconnect: SidebarAccountUsage['onReconnect'];
 }): JSX.Element {
   const alert = sidebarAccountUsageAlert(account);
+  const source =
+    !grouped && account.accountLabel
+      ? account.plan || account.name
+      : [account.name, account.plan, account.pool?.routing]
+          .filter(Boolean)
+          .join(' · ');
   return (
-    <div
-      className="flex flex-col gap-2"
-      data-testid={`sidebar-account-usage-account-${account.provider}`}
-    >
-      <div className="flex min-w-0 items-center gap-2">
-        <ModelProviderIcon provider={account.provider} size="md" />
-        <span className="shrink-0 text-xs font-semibold fg-primary">
-          {account.name}
-        </span>
-        {account.plan ? <Badge>{account.plan}</Badge> : null}
-        {account.accountLabel ? (
-          <span
-            className={`${REPLAY_BLOCK_CLASS} ml-auto min-w-0 truncate text-2xs fg-tertiary`}
-            title={account.accountLabel}
+    <>
+      <MenuLabel
+        spacing="relaxed"
+        data-testid={`sidebar-account-usage-account-${account.provider}`}
+      >
+        <span className="flex min-w-0 items-center justify-between gap-2">
+          <Tooltip
+            label={source}
+            whenClipped
+            tone="inverse"
+            className={account.accountLabel ? 'max-w-2/3' : 'max-w-full'}
           >
-            {account.accountLabel}
-          </span>
-        ) : account.pool?.routing ? (
-          <span className="ml-auto min-w-0 truncate text-2xs fg-tertiary">
-            {account.pool.routing}
-          </span>
-        ) : null}
-      </div>
+            <span className="truncate fg-primary">{source}</span>
+          </Tooltip>
+          {account.accountLabel ? (
+            <Tooltip
+              label={account.accountLabel}
+              whenClipped
+              tone="inverse"
+              allowShrink
+              showOnTouch
+              replayBlock
+            >
+              <span className={`${REPLAY_BLOCK_CLASS} truncate`}>
+                {account.accountLabel}
+              </span>
+            </Tooltip>
+          ) : null}
+        </span>
+      </MenuLabel>
       {account.pool ? (
         <SidebarUsagePoolLines
           provider={account.provider}
@@ -349,130 +328,94 @@ function SidebarUsageAccountBlock({
           nowMs={nowMs}
         />
       ) : alert ? (
-        <div
-          className="flex items-center justify-between gap-2 text-xs"
+        <MenuStatusRow
           data-testid={`sidebar-account-usage-alert-line-${account.provider}`}
         >
-          <StatusLabel>{SIDEBAR_USAGE_ALERT_TEXT[alert]}</StatusLabel>
-          {alert === 'login' ? (
-            onReconnect ? (
-              <Button
-                variant="link"
-                onClick={() => onReconnect(account.key)}
-                aria-label={`Log in to ${account.name}`}
-                data-testid={`sidebar-account-usage-reconnect-${account.provider}`}
-              >
-                Log in
-              </Button>
-            ) : null
-          ) : onRefresh ? (
-            <Button
-              variant="link"
-              onClick={refreshing ? undefined : onRefresh}
-              // Keeps a pressed button focusable while the refresh runs.
-              aria-disabled={refreshing || undefined}
-              aria-label={
-                refreshing ? 'Trying again…' : `Try again for ${account.name}`
-              }
-              data-testid={`sidebar-account-usage-retry-${account.provider}`}
-            >
-              {refreshing ? 'Trying again…' : 'Try again'}
-            </Button>
-          ) : null}
-        </div>
-      ) : account.limits.length === 0 ? (
-        <span className="text-xs fg-tertiary">
-          {account.note ?? 'Usage not reported'}
-        </span>
+          {SIDEBAR_USAGE_ALERT_TEXT[alert]}
+        </MenuStatusRow>
       ) : (
-        account.limits.map((limit) => {
-          const reset = formatUsageResetPhrase(limit.resetsAt, nowMs);
-          const tone = sidebarAccountUsageTone(limit.usedPercent);
-          return (
-            <div key={limit.key} className="flex flex-col gap-1">
-              <ProgressBar
-                value={limit.usedPercent}
-                label={limit.title}
-                valueText={formatUsagePercent(limit.usedPercent)}
-                tone={BAR_TONE[tone]}
-                size="compact"
-                dataTestId={`sidebar-account-usage-limit-${account.provider}-${limit.key}`}
+        <>
+          {account.limits.map((limit) => (
+            <div
+              key={limit.key}
+              role="status"
+              className="px-2 py-1.5"
+              data-testid={`sidebar-account-usage-limit-${account.provider}-${limit.key}`}
+            >
+              <UsageIndicatorAccountLimitRow
+                limit={{
+                  id: limit.key,
+                  label: sidebarUsageLimitTitle(limit.title),
+                  usedPercent: limit.usedPercent,
+                  resetsAt: limit.resetsAt,
+                }}
+                showRemaining
               />
-              {reset ? (
-                <span className="text-2xs fg-tertiary">Resets {reset}</span>
-              ) : null}
             </div>
-          );
-        })
+          ))}
+          {account.remainingCredits !== undefined ? (
+            <>
+              {account.limits.length > 0 ? <MenuDivider /> : null}
+              <MenuStatusRow>
+                Credits
+                <MenuItemTrailing>
+                  {formatCreditsLeft(account.remainingCredits)}
+                </MenuItemTrailing>
+              </MenuStatusRow>
+            </>
+          ) : account.limits.length === 0 ? (
+            <MenuStatusRow>
+              {account.note ?? 'Usage not reported'}
+            </MenuStatusRow>
+          ) : null}
+        </>
       )}
-    </div>
+      {alert === 'login' && onReconnect ? (
+        <MenuItem
+          onClick={() => onReconnect(account.key)}
+          aria-label={`Log in to ${account.name}`}
+          data-testid={`sidebar-account-usage-reconnect-${account.provider}`}
+        >
+          <MenuItemIcon>
+            <LoginIcon />
+          </MenuItemIcon>
+          {grouped ? `Log in to ${account.name}` : 'Log in'}
+        </MenuItem>
+      ) : null}
+      <MenuDivider />
+    </>
   );
 }
 
-/**
- * The hover card above the account row: every connected account with each
- * limit as a bar and its reset, then when the numbers were read and the way
- * to the accounts settings.
- */
-export function SidebarAccountUsageCard({
+function SidebarUsageMenuItems({
+  group,
   usage,
-  nowMs,
 }: {
+  readonly group: SidebarUsageGroup;
   readonly usage: SidebarAccountUsage;
-  readonly nowMs: number;
 }): JSX.Element {
-  const updated = formatUsageUpdatedPhrase(usage.updatedAt, nowMs);
-  const age = sidebarAccountUsageAge(usage.updatedAt, nowMs);
+  const [nowMs] = useState(() => Date.now());
+  const { single } = group;
   return (
-    <div
-      className="flex flex-col gap-3"
-      data-testid="sidebar-account-usage-card"
-    >
-      <span className="text-xs font-medium fg-secondary">
-        Connected accounts
-      </span>
-      <div className="flex flex-col gap-2.5">
-        {usage.accounts.map((account, index) => (
-          <Fragment key={account.key}>
-            {index > 0 ? <Divider tone="subtle" /> : null}
-            <SidebarUsageAccountBlock
-              account={account}
-              nowMs={nowMs}
-              {...(usage.onReconnect ? { onReconnect: usage.onReconnect } : {})}
-              {...(usage.onRefresh ? { onRefresh: usage.onRefresh } : {})}
-              refreshing={usage.refreshing ?? false}
-            />
-          </Fragment>
-        ))}
-      </div>
-      <Divider tone="subtle" />
-      <div className="flex items-center justify-between gap-2 text-xs">
-        <span className="flex min-w-0 items-center gap-1">
-          {usage.onRefresh ? (
-            <UsageRefreshButton
-              refreshing={usage.refreshing ?? false}
-              onRefresh={usage.onRefresh}
-              {...(updated ? { tooltip: updated } : {})}
-              testId="sidebar-account-usage-refresh"
-            />
-          ) : null}
-          {age ? (
-            <span
-              className="fg-tertiary tabular-nums"
-              data-testid="sidebar-account-usage-updated"
-            >
-              {age}
-            </span>
-          ) : null}
-        </span>
-        <Button
-          variant="link"
-          onClick={usage.onManage}
-          data-testid="sidebar-account-usage-manage"
-        >
-          Manage
-        </Button>
-      </div>
-    </div>
+    <>
+      {group.accounts.map((account) => (
+        <SidebarUsageSection
+          key={account.key}
+          account={account}
+          grouped={!single}
+          nowMs={nowMs}
+          onReconnect={usage.onReconnect}
+        />
+      ))}
+      <MenuItem
+        onClick={usage.onManage}
+        data-testid="sidebar-account-usage-manage"
+      >
+        Manage usage
+        <MenuItemTrailing tone="quaternary">
+          <ChevronRightMediumIcon size="sm" aria-hidden="true" />
+        </MenuItemTrailing>
+      </MenuItem>
+    </>
   );
 }

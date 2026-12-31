@@ -17,7 +17,6 @@ const NOT_LOADED: CloudPipelineRunsState = {
 
 const noSubscription = (): (() => void) => (): void => {};
 
-/** The cloud runs list's state; nothing loaded until the store exists. */
 export function useCloudRunsState(
   store: CloudPipelineRunsStore | null,
 ): CloudPipelineRunsState {

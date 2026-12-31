@@ -6,12 +6,6 @@ import type { BackgroundTaskHostActions } from './background-tasks-section';
 import { BackgroundProcessesSectionBody } from './BackgroundProcessesSectionBody';
 import { BackgroundTaskDetailModal } from './BackgroundTaskDetailModal';
 
-/**
- * The Agent Background Processes card body plus its stop and detail-modal
- * behavior, without the activity-panel section chrome. The panel section and
- * the chat transcript's Agent activity section both render this, so a
- * background process looks and behaves identically wherever it surfaces.
- */
 export interface BackgroundTasksListProps {
   readonly tasks: readonly BackgroundTask[];
   readonly actions?: BackgroundTaskHostActions;

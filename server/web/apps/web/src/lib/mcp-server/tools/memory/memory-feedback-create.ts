@@ -177,7 +177,6 @@ async function rebuildFeedback(
   );
 }
 
-/** Records feedback once for a connection user's memory-search occurrence. */
 export const memoryFeedbackCreate = defineTool({
   name: 'memory_feedback_create',
   server: 'account',
@@ -303,7 +302,6 @@ export const memoryFeedbackCreate = defineTool({
             comment: input.comment,
             onCommit,
           });
-          // No-effect false results have no commit hook, so retries re-check eligibility.
           return result.ok
             ? feedbackOutcome(toFeedbackOutput(result.output))
             : result;

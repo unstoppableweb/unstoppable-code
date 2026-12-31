@@ -18,12 +18,6 @@ function jsonError(status: number, error: string): Response {
   return Response.json({ error }, { status });
 }
 
-/**
- * GET the org's spendable AI-credit headroom for the authenticated bearer user.
- * Powers the desktop usage-exhausted CTA classification (switch-and-resume vs.
- * contact-your-org-admin). Bearer-authed like the other v1 org routes; 404s when
- * native billing is disabled so the flag is not probeable.
- */
 export const GET = v1Route(
   '[brandNamespace]/organizations/[orgId]/billing/credits/spendable',
   async (request: Request, context: RouteContext): Promise<Response> => {

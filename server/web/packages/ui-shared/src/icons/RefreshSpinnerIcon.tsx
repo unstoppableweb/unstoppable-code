@@ -6,11 +6,6 @@ interface RefreshSpinnerIconProps extends SVGProps<SVGSVGElement> {
   size?: number;
 }
 
-/**
- * Refresh icon that optionally spins. Used as the icon glyph inside
- * {@link RefreshButton}; also re-exported as a stand-alone icon for the
- * desktop renderer's existing wrapper component.
- */
 export function RefreshSpinnerIcon({
   spinning = false,
   size = 14,

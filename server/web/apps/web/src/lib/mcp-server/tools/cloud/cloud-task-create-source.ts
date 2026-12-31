@@ -15,7 +15,6 @@ const FOREIGN_PULL_REQUEST_MESSAGE =
 const INVALID_PROJECT_PULL_REQUEST_MESSAGE =
   'This task request does not suit the project.';
 
-/** A cloud worktree names remote branches without the `origin/` a desktop target may carry. */
 function cloudBranchName(target: string): string {
   return target.startsWith('origin/') ? target.slice('origin/'.length) : target;
 }
@@ -46,8 +45,6 @@ export async function resolveCloudTaskCreateSource(
     (from.kind === 'branch' || from.kind === 'base_branch') &&
     isExplicitWorktreeBaseBranch(from.target)
   ) {
-    // Cloud refs are listed by bare name; `local:`/`remote:` targets are a
-    // connected-host contract (task_create_exact_refs_v1).
     return {
       ok: false,
       error: toolError(
@@ -136,7 +133,6 @@ export async function resolveCloudTaskCreateSource(
     };
   }
 
-  // `base_pr` starts a new branch from the pull request's head, as on desktop.
   if (from.kind === 'base_pr') {
     return {
       ok: true,

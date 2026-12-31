@@ -1,16 +1,3 @@
-// ---------------------------------------------------------------------------
-// A member's Linear account link (CAN-10227): where it is stored, and the
-// `account.linear.link.read` / `.remove` settings operations.
-//
-// Links live on the channel-neutral `channel_account_links` with
-// `channel = 'linear'`, realm = the Linear organization id and external user
-// id = the Linear user id, committed by `commitChannelLinkInTx`. The read
-// reports each active link with the status `evaluateChannelLink` gives it,
-// the evaluation delivery will run (CAN-10220 R6), so the Triggers tab and
-// delivery can't disagree. Only the caller's own active link ever changes; a
-// path names it and a body can't.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import type {
   AccountLinearLinks,
@@ -72,7 +59,6 @@ export const PRISMA_LINEAR_LINK_STORE: LinearLinkStore = {
   findComputer: findChannelLinkComputer,
   commitLink: async (commit) => {
     const prisma = await loadPrisma();
-    // Outside the transaction: an insert that ignores a conflict.
     await ensureChannelLinkFirstPartyClient(prisma, 'linear');
     return prisma.$transaction(
       (tx) => commitChannelLinkInTx(tx, commit),
@@ -101,7 +87,6 @@ async function unavailableReasonFor(
   return checkHostedRemoteControlAdmission(admissionUser);
 }
 
-/** The person's computers paired for agents, which Connect may use. */
 async function pairedComputers(
   userId: number,
 ): Promise<readonly LinearLinkComputer[]> {
@@ -125,7 +110,6 @@ async function pairedComputers(
   );
 }
 
-/** Whether the workspace has the Unstoppable app installed and enabled. */
 async function appInstalledIn(organizationId: string): Promise<boolean> {
   const config = readLinearAppConfig();
   return (
@@ -138,11 +122,6 @@ async function appInstalledIn(organizationId: string): Promise<boolean> {
   );
 }
 
-/**
- * The Linear organizations the person has an active link to with the app
- * installed and enabled: where Bot trigger labels are read and created
- * (CAN-10221).
- */
 export async function linkedLinearWorkspaces(
   userId: number,
 ): Promise<readonly string[]> {
@@ -156,11 +135,6 @@ export async function linkedLinearWorkspaces(
   return realms.filter((_, index) => installed[index] === true);
 }
 
-/**
- * `account.linear.link.read`. Where linking isn't offered the person's links
- * are still listed, so they can always be disconnected. Computers are listed
- * only where it is offered.
- */
 export async function readAccountLinearLinks(
   userId: number,
   offered: boolean,
@@ -171,12 +145,7 @@ export async function readAccountLinearLinks(
       offered
         ? unavailableReasonFor(userId)
         : Promise.resolve('not_offered' as const),
-      // Left out when they can't be read, so a tab never reads "not paired"
-      // from a failed read.
       offered ? pairedComputers(userId).catch(() => null) : Promise.resolve([]),
-      // Whether a Connect is still open in the browser (CAN-10457); left out
-      // when it can't be read, so a waiting tab never reads "over" from a
-      // failed count.
       PRISMA_LINEAR_LINK_STORE.countPendingAttempts(userId, new Date()).catch(
         () => null,
       ),
@@ -189,30 +158,23 @@ export async function readAccountLinearLinks(
         orderBy: { linkedAt: 'desc' },
       }),
     ]);
-  // One install read per workspace; one that fails leaves `appInstalled`
-  // out, which reads as installed, so the read still answers.
   const realms = [...new Set(rows.map((row) => row.realm))];
   const installed = new Map(
     await Promise.all(
-      realms.map(
-        async (realm): Promise<[string, boolean | null]> => [
-          realm,
-          await appInstalledIn(realm).catch(() => null),
-        ],
-      ),
+      realms.map(async (realm): Promise<[string, boolean | null]> => [
+        realm,
+        await appInstalledIn(realm).catch(() => null),
+      ]),
     ),
   );
   const viewed = await Promise.all(
     rows.map(async (row): Promise<LinearAccountLink | null> => {
       const evaluation = await evaluateChannelLink(row, {
         firstPartyClientId: CLIENT_ID,
-        // The Bot triggers gate is the route's; the link itself answers for
-        // its account, connection and computer.
         deps: { isGateOnFor: signedInChannelGate },
       });
       let attentionReason: LinearLinkAttentionReason | null = null;
       if (!evaluation.ok) {
-        // A revoked or expired connection is a link that ended.
         if (
           evaluation.reason === 'connection_revoked' ||
           evaluation.reason === 'connection_expired'
@@ -251,10 +213,6 @@ export async function readAccountLinearLinks(
   };
 }
 
-/**
- * `account.linear.link.remove`: unlink and revoke the connection together.
- * False when the caller holds no such active link.
- */
 export async function removeAccountLinearLink(
   userId: number,
   linkExternalId: string,

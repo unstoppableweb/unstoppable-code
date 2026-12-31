@@ -1,6 +1,7 @@
 import { Surface } from '@canopy/ui-shared/primitives/Surface';
 import { RemoteContentImagePolicy } from '@/components/remote-content-image-policy';
 import { WorkspaceContextOrganizationsProvider } from '@/components/WorkspaceContextOrganizationsProvider';
+import { ProductAnalyticsIdentity } from '@/components/product-analytics-identity';
 import { WebPendingInvitationsProvider } from '@/components/remote-control/sidebar/use-web-pending-invitations';
 import { WebSettingsHostProvider } from '@/components/settings-host/WebSettingsHostProvider';
 import { loadWorkspaceContextOrganizations } from '@/lib/teams/workspace-context-organizations';
@@ -15,6 +16,7 @@ import { getBrandForCurrentRequest } from '@/lib/brand';
 import { isRemoteControlAvailable } from '@/lib/feature-flags/remote-control-availability';
 import { isLedgerEnabledForBrowserUser } from '@/lib/feature-flags/ledger';
 import { isDigestsEnabled } from '@/lib/feature-flags/digests';
+import { isIssueTrackerChoiceEnabledForBrowserUser } from '@/lib/feature-flags/issue-tracker-choice';
 import { isWebWorkflowsEnabledForBrowserUser } from '@/lib/feature-flags/web-workflows';
 import { isCloudAgentsEnabledForBrowserUser } from '@/lib/feature-flags/cloud';
 import { isRealtimeStreamEnabled } from '@/lib/realtime/route-support';
@@ -40,21 +42,12 @@ import {
   graceFirstScreenLoad,
 } from '@/lib/first-screen/first-screen-read.server';
 
-/**
- * Authenticated routes (portal / pending / desktop-auth) must not be indexed.
- * Overrides the root layout's default index/follow metadata.
- */
 export async function generateMetadata(): Promise<Metadata> {
   return {
     robots: { index: false, follow: false },
   };
 }
 
-/**
- * Chrome-free frame for visitors with no ACTIVE account of their own: the
- * guest-entry state and the existing non-marketing non-ACTIVE fallback.
- * Extracted so those two branches cannot drift apart.
- */
 function GuestSurfaceFrame({
   children,
 }: {
@@ -68,27 +61,15 @@ export default async function ProtectedLayout({
 }: {
   children: React.ReactNode;
 }) {
-  // Every transcript here is Markdown another computer or an agent wrote: its
-  // images never request this origin or another Canopy site (CAN-9440).
   const children = <RemoteContentImagePolicy>{page}</RemoteContentImagePolicy>;
   const currentHeaders = await headers();
   const currentPath = currentHeaders.get('x-canopy-pathname');
-  // Started first: it resolves its own session, so its reads overlap the gate
-  // and the layout's reads below. The layout gives it a short grace once those
-  // are done and hands the rail whatever has arrived (see `AppShell`).
   const firstScreen = (await firstScreenWanted()) ? loadAppFirstScreen() : null;
-  // The layout's whole per-request access gate. Pages that serialize private
-  // data run the same gate themselves, because a layout is not re-run on a
-  // client-side navigation.
   const access = await gateProtectedRoute({
     requestHeaders: currentHeaders,
     currentPath,
   });
   if (access.kind !== 'user') {
-    // No session at all: the guest chat entry or the public Marketplace
-    // (CAN-2989). One client shell serves both and picks the frame from the
-    // live pathname, because this layout is not re-run when the visitor
-    // navigates between them. Nothing account-scoped is resolved for it.
     return (
       <VisitorShell
         layoutTier={layoutTierForUserAgent(currentHeaders.get('user-agent'))}
@@ -100,32 +81,11 @@ export default async function ProtectedLayout({
   const { user } = access;
 
   const brand = await getBrandForCurrentRequest();
-  // One Promise.all so the mobile-activation lookup overlaps the flag and
-  // billing I/O instead of adding a serial round trip to every page render.
-  // The activation lookup is the fail-soft variant on purpose: a rejected
-  // promise here would reject the whole Promise.all and fail the layout, so an
-  // optional promotional signal must never become an availability dependency.
-  //
-  // It is also skipped outright unless the brand declares store listings. Under
-  // a non-declaring brand (the default `canopy`) `MobileAppInterstitial` still
-  // mounts but resolves no store URL and renders nothing, so the row this query
-  // reads can never change the output — it would be a per-render database round
-  // trip on every authenticated page for a surface that cannot appear. `brand`
-  // is already awaited above, so the guard costs nothing.
-  // ACTIVE guests resolve only the cloud flag for their own task chats.
-  // Account-only lookups stay skipped for guests: they have no billing account,
-  // orgs, paired device, account MCP connections, or external-agent access.
   const brandDeclaresMobileApps = brand.web.mobileApps != null;
   const orgProjectsEnabled = Promise.resolve(
     user.status === 'ACTIVE' && !user.isAnonymous,
   );
-  // The rail's context switcher shows for a guest too: it shows Personal
-  // alone, with no account actions (`orgProjectsEnabled` stays off for
-  // guests, so nothing is scoped to an organization).
   const contextSwitcherEnabled = Promise.resolve(user.status === 'ACTIVE');
-  // The switcher has an account-scoped invitation list on its first paint.
-  // Start it alongside the other layout reads; a failed optional read falls
-  // back to the switcher's existing client request.
   const initialInvitations = orgProjectsEnabled.then(async (enabled) => {
     if (!enabled) return null;
     try {
@@ -152,6 +112,7 @@ export default async function ProtectedLayout({
     botsLabsEnabled,
     organizationDigestsEnabled,
     personalDigestsEnabled,
+    issueTrackerChoiceEnabled,
   ] =
     user.status === 'ACTIVE' && !user.isAnonymous
       ? await Promise.all([
@@ -173,27 +134,15 @@ export default async function ProtectedLayout({
             enabled,
             organizations,
           })),
-          // The Getting started checklist signs suggested tools in from the
-          // account.
           true,
-          // External agents navigation.
           true,
-          // The Feed's rail row; its page and read routes check the same flag.
           isLedgerEnabledForBrowserUser(user),
-          // The Workflows row's destination; the page checks the same gate.
           isWebWorkflowsEnabledForBrowserUser(user),
           initialInvitations,
-          // Hosted agents pairing computers directly (CAN-5985); any failure
-          // hides the section.
           import('@/lib/external-agents/access')
             .then((module) => module.externalAgentComputersEnabled())
             .catch(() => false),
-          // Direct Remote Control over the device relay (CAN-5985), the
-          // only Remote Control route since Portal retired (CAN-5986).
           isRemoteControlAvailable(),
-          // The one-time "What you share" sheet only matters while product
-          // analytics can send. Fail soft: a failed read counts as done so
-          // it never fails the layout; the sheet returns on a later landing.
           browserTelemetryServer.isConfigured().then((configured) =>
             configured
               ? hasCompletedWebOnboarding(user.id, DATA_CHOICES_ONBOARDING_STEP)
@@ -207,19 +156,11 @@ export default async function ProtectedLayout({
                   })
               : false,
           ),
-          // The Artifacts row (CAN-8227): shown to every active, non-guest
-          // account, the branch this is; its page and the operations route
-          // refuse the rest themselves.
           Promise.resolve(true),
-          // The Bots section and Bots list (CAN-8318) follow the account's
-          // desktop Labs choice; a failed read hides them.
           isBotsLabsEnabledForUser(user).catch(() => false),
-          // The switcher's Digests row; the organization's digests page
-          // checks the same key. A failed evaluation hides the row.
           isDigestsEnabled('org-digest-list').catch(() => false),
-          // Personal's Digests row, your own digests; `/account/digests`
-          // checks the same key.
           isDigestsEnabled('digest-list').catch(() => false),
+          isIssueTrackerChoiceEnabledForBrowserUser(user),
         ])
       : [
           user.status === 'ACTIVE'
@@ -233,6 +174,7 @@ export default async function ProtectedLayout({
           false,
           false,
           null,
+          false,
           false,
           false,
           false,
@@ -257,15 +199,7 @@ export default async function ProtectedLayout({
       () => Promise.resolve(modelLibraryPurchaseGate),
     )({ kind: 'personal' });
     await graceFirstScreenLoad(firstScreen);
-    // AppShell derives the compact-vs-standard chrome from the live pathname on
-    // the client, so it stays correct across client-side navigation (a shared
-    // server layout is not re-rendered when navigating between its children).
     return (
-      // The gate wraps the shell rather than living inside it because the
-      // composer it guards is a `children` descendant, and `isGuest` is already
-      // resolved right here. Every surface a guest session reaches — `/chat`
-      // and the public Marketplace (AppShell's guest guard) — is under this
-      // layout, so one mount covers them all.
       <GuestGateProvider
         isGuest={user.isAnonymous}
         accountKey={String(user.id)}
@@ -284,11 +218,13 @@ export default async function ProtectedLayout({
             user.isAnonymous ? null : user.personalOrganizationExternalId
           }
         >
-          {/* The settings host for the shared settings UI the signed-in
-              chrome and pages render (the sidebar context switcher,
-              account and organization pages). Every branch of this layout
-              mounts it; the root layout does not. */}
-          <WebSettingsHostProvider>
+          <ProductAnalyticsIdentity
+            visitorId={user.externalId}
+            guest={user.isAnonymous}
+          />
+          <WebSettingsHostProvider
+            issueTrackerChoiceEnabled={issueTrackerChoiceEnabled}
+          >
             <WebPendingInvitationsProvider
               enabled={
                 !user.isAnonymous && workspaceContextOrganizations.enabled
@@ -338,11 +274,6 @@ export default async function ProtectedLayout({
   }
 
   if (hasMarketingSurface(brand)) {
-    // A non-ACTIVE user sees the anonymous chrome, so the anonymous gate is the
-    // one that decides whether there is a self-serve trial to offer.
-    // `pendingSession` already suppresses the trial CTA for PENDING users, but
-    // the prop is resolved rather than defaulted so the INACTIVE case is right
-    // too and the shell keeps one consistent contract at every call site.
     const autoActivateSignups = await isAutoActivateSignupsEnabled();
     return (
       <UnstoppableMarketingShell

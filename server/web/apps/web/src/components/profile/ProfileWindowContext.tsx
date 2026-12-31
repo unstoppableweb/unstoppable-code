@@ -8,7 +8,6 @@ import {
   type ReactNode,
 } from 'react';
 
-/** Which time window the profile hero and stat grid are showing. */
 export type StatsWindow = 'lifetime' | 'recent' | 'week';
 
 interface ProfileWindowValue {
@@ -22,13 +21,6 @@ interface ProfileWindowProviderProps {
   children: ReactNode;
 }
 
-/**
- * Holds the selected stats window ('lifetime' | 'recent' | 'week') so the client hero
- * and the client stat-grid switcher — which live in separate layout containers
- * with server components between them — share one source of truth. The
- * intervening header/heatmap/artifacts stay server components as provider
- * children.
- */
 export function ProfileWindowProvider({
   children,
 }: ProfileWindowProviderProps): JSX.Element {
@@ -40,7 +32,6 @@ export function ProfileWindowProvider({
   );
 }
 
-/** Read the shared profile stats window. Must be used under a provider. */
 export function useProfileWindow(): ProfileWindowValue {
   const value = useContext(ProfileWindowContext);
   if (!value) {

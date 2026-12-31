@@ -25,7 +25,6 @@ export {
   fetchCuratedPipelinePage,
 } from './use-remote-control-curated-pipeline-list';
 
-/** Backend-relative — see `lib/backend-api/base.ts`. */
 const BASE = CURATED_PIPELINES_PATH;
 export async function fetchCuratedPipelineDetail(
   key: string,
@@ -46,24 +45,16 @@ export async function fetchCuratedPipelineDetail(
     throw new Error('Unexpected workflow detail response');
   return body;
 }
-/**
- * Adding a template to a desktop ran over its Portal session, which is
- * retired (CAN-5986): the shared catalog shows Add disabled with this reason,
- * and Download stays available.
- */
 const IMPORT_UNAVAILABLE_REASON =
   'Add this workflow from the desktop app, or download it.';
 
-/** Add is never enabled here, so the shared catalog never calls it. */
 function importUnavailable(): void {}
 
-/** The selected template's content, read from the cloud catalog. */
 function useRemoteControlCuratedPipelineDetail({
   selectedKey,
   seeded,
 }: {
   selectedKey: string | null;
-  /** A seeded (signed-out) catalog opens no detail. */
   seeded: boolean;
 }) {
   const [detail, setDetail] = useState<CuratedPipelineDetail | null>(null);
@@ -71,7 +62,6 @@ function useRemoteControlCuratedPipelineDetail({
   const [detailError, setDetailError] = useState<string | null>(null);
   useEffect(() => {
     const controller = new AbortController();
-    // A selected catalog key starts a new external content request.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setDetail(null);
     setDetailError(null);
@@ -121,16 +111,9 @@ function useRemoteControlCuratedPipelineDetail({
 
 export interface RemoteControlCuratedPipelinesProps {
   cloudDisplayName: string;
-  /**
-   * The server-loaded first page, for a visitor with no account (CAN-2989).
-   * When set the catalog is read-only and issues no request at all — the list
-   * endpoint is account-scoped — so an empty seed is rendered as empty, never
-   * refetched. Opening a pipeline asks the visitor to sign in.
-   */
   seed?: CuratedPipelineListResponse;
 }
 
-/** Catalog discovery is server-backed and does not depend on a live desktop inventory. */
 export function RemoteControlCuratedPipelines({
   cloudDisplayName,
   seed,
@@ -165,18 +148,12 @@ export function RemoteControlCuratedPipelines({
 
 export interface RemoteControlCuratedPipelinePreviewProps {
   cloudDisplayName: string;
-  /** The Browse list's catalog read, which the preview's catalog shares. */
   list: RemoteControlCuratedPipelineList;
-  /** `null` while closed; the host keeps it mounted to keep its import lock. */
   selectedKey: string | null;
   onSelect: (row: CuratedPipelineSummary) => void;
   onClose: () => void;
 }
 
-/**
- * A curated template opened from Marketplace's Browse list, in the preview
- * the desktop opens from its own Browse list.
- */
 export function RemoteControlCuratedPipelinePreview({
   cloudDisplayName,
   list,

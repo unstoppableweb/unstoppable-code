@@ -6,7 +6,6 @@ export type ConversationV2Effect =
   | { readonly type: 'continue'; readonly sourceSessionId: string }
   | { readonly type: 'post'; readonly clientRequestId: string };
 
-/** Local content edits apply only before a delivery was ever posted. */
 export function isEditableDelivery(entry: DeliveryOutboxEntry): boolean {
   const continuationFailed =
     entry.status === 'failed' && entry.lastErrorCode === 'continuation_failed';
@@ -23,7 +22,6 @@ export function isEditableDelivery(entry: DeliveryOutboxEntry): boolean {
   );
 }
 
-/** Paused for an open editor in this tab; blocks it and everything after it. */
 export function isEditHeldDelivery(entry: DeliveryOutboxEntry): boolean {
   return entry.editHeld === true && isEditableDelivery(entry);
 }
@@ -63,7 +61,6 @@ export function deriveConversationV2Effects(
   }
   const posting = state.outbox.some((entry) => entry.status === 'posting');
   const queued = state.outbox.find((entry) => entry.status !== 'accepted');
-  // FIFO: work behind a paused entry is blocked, so it starts nothing either.
   const nextDeliverable = state.outbox.find(
     (entry) => entry.status === 'queued' || isEditHeldDelivery(entry),
   );
@@ -75,7 +72,6 @@ export function deriveConversationV2Effects(
     !posting &&
     nextDeliverable !== undefined &&
     !isEditHeldDelivery(nextDeliverable) &&
-    // A refusal's Retry-After holds the continuation as it holds the post.
     (nextDeliverable.nextAttemptAtMs ?? 0) <= nowMs
   ) {
     effects.push({

@@ -7,7 +7,6 @@ import {
 
 export const REMOTE_CONTROL_CAPABILITY_SHARED_MULTI_REPO =
   'org-shared-multi-repo-setup-v1';
-/** Browser command results must be records, including empty recovery lists. */
 export const RemoteControlSharedMultiRepoCreationsResultSchema = z.strictObject(
   {
     version: z.literal(1),

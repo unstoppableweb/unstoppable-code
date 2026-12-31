@@ -12,10 +12,6 @@ import { requireAccount } from './_lib';
 
 export const dynamic = 'force-dynamic';
 
-// Desktop bearer-key surface for account notification preferences. Shares the
-// service with the session route `/api/account/notification-preferences`.
-// Guests have no email address to send to, so they are refused.
-
 export const GET = v1Route(
   'account/notification-preferences',
   async (request: Request): Promise<Response> => {
@@ -27,7 +23,6 @@ export const GET = v1Route(
   },
 );
 
-/** Partial: fields absent from the body keep their value. */
 export const PATCH = v1Route(
   'account/notification-preferences',
   async (request: Request): Promise<Response> => {

@@ -26,7 +26,6 @@ import {
   useStartTryItChat,
 } from './start-try-it-chat';
 
-/** Drop the resume marker from the address bar without a navigation. */
 function stripTryItResumeParam(): void {
   const url = new URL(window.location.href);
   url.searchParams.delete(TRY_IT_RESUME_PARAM);
@@ -36,25 +35,17 @@ function stripTryItResumeParam(): void {
 export interface WebTryItPrimaryCtaProps {
   readonly capability: TryItCapability;
   readonly prompt: string;
-  /** Runtime refs the chat selects; without any, the catalog identity. */
   readonly runtimeSelections?: Omit<
     RemoteControlChatTabPluginSelections,
     'collectionIds' | 'unresolvedCapabilities'
   >;
-  /** Host installation semantics; `pending` while a connect is in flight. */
   readonly installation:
     | 'loading'
     | 'pending'
     | 'installed'
     | 'not-installed'
     | 'catalog';
-  /**
-   * The capability's Harness rows. The chat starts on a supported harness,
-   * and Try it yields to setup when the capability runs on neither. Absent
-   * means both are supported.
-   */
   readonly harnessSupport?: TryItCloudHarnessSupport;
-  /** The host's existing Add/connect flow. */
   readonly onInstall: () => void;
   readonly installLabel?: string;
   readonly installBusyLabel?: string;
@@ -62,11 +53,6 @@ export interface WebTryItPrimaryCtaProps {
   readonly installDisabled?: boolean;
 }
 
-/**
- * Web host for the shared detail-page CTA (CAN-4359): Try it for a guest or an
- * installed capability, Install for an account without it, and a disabled
- * Try it while either state is unresolved.
- */
 export function WebTryItPrimaryCta({
   capability,
   prompt,
@@ -83,8 +69,6 @@ export function WebTryItPrimaryCta({
   const launcher = useStartTryItChat();
   const { start } = launcher;
   const gate = useGuestGate();
-  // Cloud capabilities are materialized for the account, rather than installed
-  // into a browser. Membership in its executable catalog is the host authority.
   const { catalog } = useCloudCapabilityCatalog(
     gate.accountKey,
     installation === 'catalog' &&
@@ -150,16 +134,11 @@ export function WebTryItPrimaryCta({
         skillRefs,
         pluginRefs,
         ...(mcpServerRefs.length ? { mcpServerRefs } : {}),
-        // Without a runtime ref the catalog identity survives until a later
-        // install or sign-in resolves it, so the chat keeps what was tried.
         ...(resolved ? {} : { unresolvedCapabilities: [capability] }),
       },
       ...(restrictedHarnesses ? { harnessSupport: restrictedHarnesses } : {}),
     });
   }, [capability, prompt, runtimeSelections, restrictedHarnesses, start]);
-  // Signed out, the first click offers sign-up and sign-in beside the button
-  // (CAN-7493); the notice's links do the navigation and carry the resume
-  // marker. The hrefs are read from the address bar at the click.
   const [signInHrefs, setSignInHrefs] = useState<{
     readonly signUp: string;
     readonly signIn: string;
@@ -174,20 +153,12 @@ export function WebTryItPrimaryCta({
       signIn: tryItResumeSignInHref(window.location, 'signin'),
     });
   }, [launcher.needsSignIn, onTry]);
-  // CAN-4769: a signed-out Try it signs in and returns here with the resume
-  // marker. Strip it at once so a reload or a bookmark cannot start Try it
-  // later, and hold the resume in state instead. A signed-in account offered
-  // Try it starts once. One offered Install keeps the resume through the
-  // install, `pending` included, and starts once the CTA reads Try it
-  // (CAN-7493). Anything else drops it.
   const [resumePending, setResumePending] = useState(false);
   const resumeStartedRef = useRef(false);
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     if (params.get(TRY_IT_RESUME_PARAM) !== TRY_IT_RESUME_VALUE) return;
     stripTryItResumeParam();
-    // The address bar is read after hydration so the server and first client
-    // render match.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setResumePending(true);
   }, []);
@@ -199,11 +170,9 @@ export function WebTryItPrimaryCta({
       state === 'try' &&
       !resumeStartedRef.current
     ) {
-      // A double effect run cannot start a second chat.
       resumeStartedRef.current = true;
       onTry();
     }
-    // Settles the one-shot resume once the CTA resolves past Install.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setResumePending(false);
   }, [launcher.account, onTry, resumePending, state]);
@@ -220,8 +189,6 @@ export function WebTryItPrimaryCta({
         />
       )}
       {resumePending && state === 'install' && (
-        // Names the step, not the button: the host's install label may read
-        // Add or Connect.
         <span
           className="text-s fg-secondary"
           data-testid="detail-primary-cta-resume-hint"
@@ -229,8 +196,6 @@ export function WebTryItPrimaryCta({
           Install {capability.name} to try it.
         </span>
       )}
-      {/* New Customize: the failure sits beside the button that started
-          it, plain text with a colored icon, never a banner. */}
       {inlineError ? (
         launcher.error && (
           <DetailFactError

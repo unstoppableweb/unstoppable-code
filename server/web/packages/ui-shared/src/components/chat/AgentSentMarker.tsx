@@ -7,23 +7,9 @@ import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 
 interface AgentSentMarkerProps {
   agentSent: ToolMessageSender;
-  /** `inline` leads a one-line queued row at the row's own text size. */
   layout?: 'block' | 'inline';
 }
 
-/**
- * Title row above a user message an agent sent, in the watcher title's place.
- * An external MCP agent (Cursor, Claude Code, …) sending on the person's
- * behalf shows `Sent by Cursor`, plus `Unverified app` when the connection's
- * redirect trust was not verified. A managed delegate writing to its root
- * chat shows `Sent by <its task>` with the subagent glyph.
- *
- * `clientName` and `title` are untrusted display text from host records.
- * React renders them as text nodes only, and a long one truncates. An app
- * name takes no session-replay class and keeps its full value in the native
- * title. A delegate's task is user-authored, so it is masked like other
- * subagent titles and kept out of attributes, which replay records verbatim.
- */
 export const AgentSentMarker = memo(function AgentSentMarker({
   agentSent,
   layout = 'block',
@@ -66,14 +52,6 @@ export const AgentSentMarker = memo(function AgentSentMarker({
   );
 });
 
-/**
- * The `Unverified app` warning. The full marker shows it beside the app's
- * name; `compact` shows it alone, in the title row of a bubble that
- * continues an unverified app's run (`useAgentSentUnverifiedContinuation`),
- * so the warning does not scroll away with the run's first bubble. Compact
- * wraps it in the meta row the full marker's row gives it, so the warning
- * tone sits on the inner span alone, as in the full marker.
- */
 export function AgentSentUnverifiedLabel({
   compact = false,
 }: {

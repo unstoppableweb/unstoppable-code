@@ -1,10 +1,3 @@
-/**
- * Wire contracts and validation for the first-class feedback endpoints. Kept
- * deterministic and free of `Request`/Prisma/GCS so it is trivially unit
- * testable. The desktop client mirrors these shapes in
- * `apps/desktop-app/src/main/feedback/feedback-submit.ts`.
- */
-
 import {
   FEEDBACK_REPORT_TYPES,
   MAX_FEEDBACK_DESCRIPTION_LENGTH,
@@ -23,7 +16,6 @@ export {
 };
 export type { FeedbackReportType };
 
-/** Fallback title length when one must be derived from the description. */
 const DERIVED_TITLE_LENGTH = 80;
 
 export interface FeedbackReportRequestBody {
@@ -31,10 +23,6 @@ export interface FeedbackReportRequestBody {
   title?: string;
   description: string;
   context?: Record<string, unknown>;
-  // Wire field is `attachDiagnostics`, not `includeDiagnostics`: the UD Fastly
-  // Next-Gen WAF flags the literal key `"includeDiagnostics":` as an attack
-  // signal and blocks the POST at the edge before it reaches this route. Keep
-  // in sync with `FeedbackReportCreatePayload` in the desktop client.
   attachDiagnostics: boolean;
   diagnosticsSizeBytes?: number;
   error?: FeedbackReportError;
@@ -176,11 +164,6 @@ export function validateFeedbackAttachmentCommitBody(
   };
 }
 
-// Linear titles are plain text, so Markdown in them is inert, but a title
-// must stay one line and must not be visually reordered: control characters
-// (C0, C1, DEL) and bidi override/isolate controls become spaces, then runs
-// of whitespace collapse. ZWJ and variation selectors are kept so emoji
-// sequences survive.
 function normalizeTitleText(text: string): string {
   return text
     .replace(/[\p{Cc}\u202A-\u202E\u2066-\u2069]+/gu, ' ')
@@ -188,10 +171,6 @@ function normalizeTitleText(text: string): string {
     .trim();
 }
 
-/**
- * Derive a concise issue title from the free-form description when the reporter
- * did not supply one. Uses the first line, trimmed to a reasonable length.
- */
 export function deriveFeedbackTitle(
   type: FeedbackReportType,
   description: string,

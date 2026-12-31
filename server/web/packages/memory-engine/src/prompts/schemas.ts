@@ -28,11 +28,6 @@ export const DISTILL_RESPONSE_SCHEMA = {
           'evidenceQuote',
           'validAt',
           'sourceTurnIndices',
-          // `entities` must stay in `required`: OpenAI-family strict
-          // structured outputs reject any schema whose `required` omits a
-          // declared property (HTTP 400 at the gateway). Optionality is
-          // expressed as the nullable type below instead, and ingest treats
-          // null the same as a missing/empty list.
           'entities',
         ],
         properties: {

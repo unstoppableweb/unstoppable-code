@@ -1,23 +1,3 @@
-// ---------------------------------------------------------------------------
-// `conversation.read` for a Discord tab (CAN-9007):
-// `POST /api/v1/discord/conversation`, called by the desktop with the
-// signed-in account's key. Body `{ chatId, cursor? }`.
-//
-// The only way a Discord conversation's earlier messages reach an
-// Orchestrator, so every read is pinned to the caller's own tab:
-// 1. an account key, not a guest; a body of the right shape;
-// 2. the tab's latest Discord request row is the caller's, under a day old;
-// 3. the row's link is the caller's, active, and passes the same live checks
-//    the resolver runs (the flag, the connection, the computer);
-// 4. the bot is still in that server;
-// then it reads, with the bot token, up to one page of messages before the
-// request in the request's own conversation (the thread, the DM, or the
-// channel the mention or `/ask` was in), and older pages by cursor, never
-// past the request and never more than a day before it. The
-// channel and thread never come from the request. Message text is
-// returned, never logged.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   discordConversationReadRequestSchema,
@@ -56,15 +36,9 @@ const log = loggerFor('discord/conversation');
 const MAX_BODY_BYTES = 4 * 1024;
 const PAGE_SIZE = 30;
 const ROW_MAX_AGE_MS = 24 * 60 * 60_000;
-/** How far before the request a read may page back. */
 export const DISCORD_CONVERSATION_LOOKBACK_MS = 24 * 60 * 60_000;
 const DISCORD_EPOCH_MS = BigInt(1_420_070_400_000);
 
-/**
- * Where a page read starts: the request itself, or the cursor when it points
- * before the request and no more than a day before it. The cursor comes from
- * the model, so it can never reach past the request or deep into history.
- */
 export function discordReadBefore(
   requestBefore: string,
   cursor: string | undefined,
@@ -99,7 +73,6 @@ function refuse(refusal: DiscordConversationRefusal, reason: string): Outcome {
   return { ok: false, refusal };
 }
 
-/** Where the request was said, for the page before it. */
 function readPlace(target: ChannelReplyTarget): {
   readonly channel: string;
   readonly before: string;
@@ -107,13 +80,11 @@ function readPlace(target: ChannelReplyTarget): {
   const interaction = interactionIdOf(target.messageId);
   const before = interaction ?? target.messageId;
   if (isDirectTarget(target)) return { channel: target.conversationId, before };
-  // A top-level mention or `/ask`: the channel it was said in.
   if (
     target.threadId === target.messageId ||
     interactionIdOf(target.threadId) !== null
   )
     return { channel: target.conversationId, before };
-  // Inside a thread.
   return { channel: target.threadId, before };
 }
 
@@ -123,7 +94,6 @@ function field(value: unknown, name: string): unknown {
     : undefined;
 }
 
-/** One message as the Orchestrator reads it: who, when, what. */
 function lineOf(message: unknown, botUserId: string): string | null {
   const id = snowflakeField(message, 'id');
   if (id === null) return null;
@@ -169,7 +139,6 @@ const DEFAULT_DEPS: DiscordConversationDeps = {
   now: () => new Date(),
 };
 
-/** The read, after authentication. */
 export async function readDiscordConversation(
   userId: number,
   rawBody: unknown,
@@ -231,7 +200,6 @@ export async function readDiscordConversation(
       ? refuse('rate_limited', 'discord_429')
       : refuse('discord_unavailable', result.error);
   const messages = Array.isArray(result.body) ? result.body : [];
-  // Discord answers newest first.
   const lines: string[] = [];
   let length = 0;
   for (const message of messages) {
@@ -266,7 +234,6 @@ function respond(outcome: Outcome): Response {
   );
 }
 
-/** `POST /api/v1/discord/conversation`. */
 export async function handleDiscordConversationRead(
   request: Request,
 ): Promise<Response> {

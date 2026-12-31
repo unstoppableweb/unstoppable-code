@@ -1,50 +1,28 @@
-/**
- * The step conditions the designer's Settings tab reads and writes
- * (CAN-7836 phase 02): a simple rule, an entry filter, or both, and nothing
- * else. Every form here is canonical: a condition reads as a rule or an entry
- * filter only when writing what was read gives back exactly the same text,
- * so a condition the person doesn't change is never rewritten. Anything else
- * is raw text, which the designer keeps as written.
- */
 import type { WorkflowManualEntry } from './workflow-designer-trigger';
 
-/** The comparisons the rule builder offers. */
 export type WorkflowRuleOperator =
   | 'is'
   | 'is-not'
   | 'contains'
   | 'greater-than';
 
-/**
- * `[value] [operator] [literal]`. `value` is a reference the executor
- * resolves: `inputs.<name>`, `steps.<id>.outputs.<name>` or
- * `needs.<job>.outputs.<name>`.
- */
 export interface WorkflowRule {
   readonly value: string;
   readonly operator: WorkflowRuleOperator;
   readonly literal: string;
 }
 
-/** What a condition holds besides an entry filter. */
 export type WorkflowConditionRest =
   | { readonly kind: 'none' }
   | { readonly kind: 'rule'; readonly rule: WorkflowRule }
   | { readonly kind: 'text'; readonly text: string };
 
-/**
- * A step condition as Settings shows it: the entries it runs from (null when
- * it doesn't filter on them), and the rest.
- */
 export interface WorkflowConditionView {
   readonly entries: readonly WorkflowManualEntry[] | null;
   readonly rest: WorkflowConditionRest;
-  /** The run-context root its entry filter reads, kept when rewriting. */
   readonly root?: string;
 }
 
-// A property name the executor's tokenizer reads as a name: `true`, `false`
-// and `null` are literals there, so `inputs.true` doesn't parse.
 const IDENTIFIER =
   '(?!(?:true|false|null)(?![A-Za-z0-9_]))[A-Za-z_][A-Za-z0-9_]*';
 const VALUE = new RegExp(
@@ -65,7 +43,6 @@ const ENTRY_OF: Readonly<Partial<Record<string, WorkflowManualEntry>>> = {
   plan_ready: 'approved-plan',
   task_ready: 'new-task',
 };
-/** The entry an event type starts, only for the three it names. */
 function entryOfType(type: string): WorkflowManualEntry | undefined {
   return Object.prototype.hasOwnProperty.call(ENTRY_OF, type)
     ? ENTRY_OF[type]
@@ -77,11 +54,6 @@ const ENTRY_ORDER: readonly WorkflowManualEntry[] = [
   'new-task',
 ];
 
-/**
- * A step's `if:` as the condition text Settings edits: `''` for none. YAML
- * can store a boolean or a number, which the executor honours as written,
- * so it reads as that text and an edit beside it keeps it.
- */
 export function readStepCondition(condition: unknown): string {
   if (typeof condition === 'string') return condition;
   if (typeof condition === 'boolean' || typeof condition === 'number')
@@ -101,11 +73,9 @@ type ConditionToken = {
     | 'literal'
     | 'identifier';
   readonly value: string;
-  /** A quoted literal's text, with its escapes decoded as the executor does. */
   readonly text?: string;
 };
 
-/** `expression` as the executor's tokenizer reads it, or null where it throws. */
 function conditionTokens(expression: string): ConditionToken[] | null {
   const tokens: ConditionToken[] = [];
   let index = 0;
@@ -156,8 +126,6 @@ function conditionTokens(expression: string): ConditionToken[] | null {
     TOKEN_WORD.lastIndex = index;
     const word = TOKEN_WORD.exec(expression)?.[0];
     if (word === undefined) return null;
-    // Only these three words are literals: `constructor` and the like are
-    // names, as the executor reads them.
     tokens.push({
       kind:
         /^\d/.test(word) ||
@@ -173,17 +141,8 @@ function conditionTokens(expression: string): ConditionToken[] | null {
   return tokens;
 }
 
-/** How deep groups, calls, brackets and `!` may nest before parsing stops. */
 const MAX_CONDITION_DEPTH = 200;
 
-/**
- * Whether the executor parses `expression` as a condition: the grammar of
- * its expression evaluator (`||`, `&&`, equality, comparison, `!`, groups,
- * literals, function calls and property reads), checked without evaluating
- * anything. The job runner evaluates a step's `if:` as written, so a
- * `${{ }}` around it doesn't parse either. Nesting deeper than a fixed limit
- * doesn't count as parsing, so a crafted condition can't exhaust the stack.
- */
 export function parsesAsCondition(expression: string): boolean {
   const tokens = conditionTokens(expression);
   if (tokens === null || tokens.length === 0) return false;
@@ -239,13 +198,6 @@ export function parsesAsCondition(expression: string): boolean {
   return or() && at === tokens.length;
 }
 
-/**
- * What an expression reads of the run context: its entry (`event_name`),
- * and the entries whose event data it reads. `unknown` when it reads the
- * context in a way that isn't spelled out: the context or its event data
- * whole, a key worked out while it runs, or text the executor can't read.
- * The guards treat `unknown` as reading anything (CAN-7836).
- */
 export interface ContextUse {
   readonly eventName: boolean;
   readonly data: ReadonlySet<WorkflowManualEntry>;
@@ -258,12 +210,6 @@ const NO_CONTEXT: ContextUse = {
   unknown: false,
 };
 
-/**
- * What `expression` reads of the run context under one of `roots`. Only
- * static property reads count as known: `.key`, or `['key']` with a quoted
- * name. Anything else under a root is `unknown`. Text in a literal reads
- * nothing, and a name after a dot is a property, not a root.
- */
 export function contextUse(
   expression: string,
   roots: readonly string[],
@@ -274,7 +220,6 @@ export function contextUse(
   let eventName = false;
   let unknown = false;
   const data = new Set<WorkflowManualEntry>();
-  // A static key at `at`, as `.key` or `['key']`, and where it ends.
   const keyAt = (
     at: number,
   ): { readonly key: string; readonly next: number } | 'none' | 'computed' => {
@@ -294,7 +239,6 @@ export function contextUse(
   };
   tokens.forEach((token, index) => {
     if (token.kind !== 'identifier') return;
-    // A name after a dot is a property; one before `(` is a function.
     if (tokens[index - 1]?.kind === 'dot') return;
     if (tokens[index + 1]?.kind === 'open') return;
     if (token.value === 'env') {
@@ -327,7 +271,6 @@ export function contextUse(
   return { eventName, data, unknown };
 }
 
-/** Whether `condition` is always truthy without evaluating anything. */
 function isAlwaysTrue(condition: unknown): boolean {
   if (condition === undefined || condition === null || condition === true)
     return true;
@@ -337,12 +280,6 @@ function isAlwaysTrue(condition: unknown): boolean {
   return stripEnclosingParens(condition) === 'true';
 }
 
-/**
- * The gating condition beside an entry filter, or null when `condition`
- * always runs on its entries (absent, empty, `true`, or a pure entry filter).
- * Any non-null guard may keep a step or job from running, so guards must not
- * assume it already ran on entries without its event data (CAN-7836).
- */
 export function conditionGuard(
   condition: unknown,
   roots: readonly string[],
@@ -357,7 +294,6 @@ export function conditionGuard(
   return condition.trim();
 }
 
-/** Whether `use` reads anything of the run context's entry or event data. */
 export function readsContext(use: ContextUse): boolean {
   return use.eventName || use.unknown || use.data.size > 0;
 }
@@ -365,14 +301,6 @@ export function readsContext(use: ContextUse): boolean {
 const LINE_BREAK = /[\n\r\u2028\u2029]/;
 const isSpace = (char: string): boolean => /\s/.test(char);
 
-/**
- * The text of each `${{ }}` the executor interpolates in a step's `value`.
- * Its pattern is `${{\s*(.*?)\s*}}`: from an opening to the first `}}`
- * after it, with line breaks allowed only in the space around the
- * expression; where that fails, the next opening is tried. One pass: each
- * opening's closing, the space after it and the next line break are found
- * moving forward only.
- */
 export function templateExpressions(value: string): readonly string[] {
   const found: string[] = [];
   let at = 0;
@@ -384,15 +312,12 @@ export function templateExpressions(value: string): readonly string[] {
     if (open < 0) return found;
     if (close < open + 3) {
       close = value.indexOf('}}', open + 3);
-      // No opening after this one can close either.
       if (close < 0) return found;
       end = close;
       while (end > open + 3 && isSpace(value.charAt(end - 1))) end -= 1;
     }
     let start = open + 3;
     while (start < end && isSpace(value.charAt(start))) start += 1;
-    // The first line break from `start`, scanned only once: what lies
-    // before `lineBreak` was already found to hold none.
     if (lineBreak < start) lineBreak = start;
     while (lineBreak < end && !LINE_BREAK.test(value.charAt(lineBreak)))
       lineBreak += 1;
@@ -403,10 +328,6 @@ export function templateExpressions(value: string): readonly string[] {
   }
 }
 
-/**
- * The `with` keys the executor keeps unevaluated: a send step's text and
- * references when it sets `literal_text: true`.
- */
 export function literalWithKeys(step: {
   readonly uses?: unknown;
   readonly with?: unknown;
@@ -449,11 +370,6 @@ function textReadsEventNameEnv(
   return false;
 }
 
-/**
- * Iteratively collects `${{ }}` expressions from `value` without recursing on
- * the JS call stack. Returns `false` if the structure exceeds
- * `MAX_TEMPLATE_SCAN_NODES` so callers fail closed.
- */
 function addTemplates(
   value: unknown,
   into: string[],
@@ -472,8 +388,6 @@ function addTemplates(
         textReadsEventNameEnv(item, envScan.roots)
       )
         envScan.readsEventNameEnv = true;
-      // One at a time: a spread of many matches would exceed the engine's
-      // argument limit.
       for (const expression of templateExpressions(item)) into.push(expression);
       continue;
     }
@@ -542,22 +456,11 @@ function scanStepTemplates(
   };
 }
 
-/**
- * The `${{ }}` expressions the executor interpolates in a step (`run`, `env`,
- * `with` minus a send step's literal text, and `target`). Fields such as
- * `working_directory`, `name`, `id`, and `uses` stay literal, and `if` is
- * evaluated whole.
- */
-export function stepTemplates(step: object): readonly string[] {
-  return scanStepTemplates(step).expressions;
-}
-
 interface JobEnvSummary {
   readonly combined: ContextUse;
   readonly eventNameCount: number;
   readonly unknownCount: number;
   readonly dataCounts: Readonly<Record<WorkflowManualEntry, number>>;
-  /** Only keys whose templates read the run context. */
   readonly byKey: ReadonlyMap<string, ContextUse>;
 }
 
@@ -569,7 +472,6 @@ const EMPTY_JOB_ENV: JobEnvSummary = {
   byKey: new Map(),
 };
 
-/** What a job's `env` reads, scanned once per job and roots. */
 const JOB_ENV_USE = new WeakMap<object, Map<string, JobEnvSummary>>();
 
 function jobEnvSummary(env: unknown, roots: readonly string[]): JobEnvSummary {
@@ -708,11 +610,6 @@ function jobOutputTemplates(job: object): string[] {
   return expressions;
 }
 
-/**
- * What a job's `strategy.matrix` reads of the run context when expanded via
- * `evaluateTemplateValue` (whole-value or inline templates on the matrix or
- * its axis values).
- */
 export function jobMatrixContextUse(
   job: object,
   roots: readonly string[],
@@ -723,11 +620,6 @@ export function jobMatrixContextUse(
     : combinedUse(expressions.map((text) => contextUse(text, roots)));
 }
 
-/**
- * Whether `job.if` references physical-job context (`job` or `matrix`) or fails
- * to tokenize, which causes the executor to expand a dynamic matrix before
- * evaluating `job.if`.
- */
 export function jobConditionDefersMatrix(condition: unknown): boolean {
   if (typeof condition !== 'string' || condition.trim() === '') return false;
   const tokens = conditionTokens(condition);
@@ -740,11 +632,6 @@ export function jobConditionDefersMatrix(condition: unknown): boolean {
   );
 }
 
-/**
- * What a job's startup fields read of the run context before steps run (and
- * before `max_iterations === 0` skips them): `env`, `name`, `max_iterations`,
- * `continue_on_error`, and `strategy.matrix`.
- */
 export function jobStartupContextUse(
   job: object,
   roots: readonly string[],
@@ -757,10 +644,6 @@ export function jobStartupContextUse(
   return combinedUse(uses);
 }
 
-/**
- * What a job's `outputs` read of the run context when the job finalizes
- * (skipped when `max_iterations === 0`).
- */
 export function jobOutputsContextUse(
   job: object,
   roots: readonly string[],
@@ -783,11 +666,6 @@ function expressionReadsInputs(expression: string): boolean {
   );
 }
 
-/**
- * Whether `job` has any startup expression (`max_iterations`,
- * `continue_on_error`, dynamic `strategy.matrix`, or templated `name` / `env`)
- * that can throw or skip the job before any step runs.
- */
 export function jobHasStartupExpressions(job: object): boolean {
   const maxIterations: unknown =
     'max_iterations' in job ? job.max_iterations : undefined;
@@ -806,11 +684,6 @@ export function jobHasStartupExpressions(job: object): boolean {
   return false;
 }
 
-/**
- * Whether any evaluated job-level expression (`env`, `name`, `max_iterations`,
- * `continue_on_error`, `strategy.matrix`, or `outputs` when steps run) reads
- * workflow `inputs` or fails to tokenize.
- */
 export function jobReadsInputs(job: object): boolean {
   const expressions = jobNonEnvStartupTemplates(job);
   const env: unknown = 'env' in job ? job.env : undefined;
@@ -829,10 +702,6 @@ export function jobReadsInputs(job: object): boolean {
   return expressions.some(expressionReadsInputs);
 }
 
-/**
- * Whether any evaluated template or condition on `step` reads workflow `inputs`
- * or fails to tokenize.
- */
 export function stepReadsInputs(step: object): boolean {
   const condition: unknown = 'if' in step ? step.if : undefined;
   if (
@@ -846,12 +715,6 @@ export function stepReadsInputs(step: object): boolean {
   return scanned.expressions.some(expressionReadsInputs);
 }
 
-/**
- * What a step's templates read of the run context, together with its job's
- * `env`, which the executor interpolates and passes to each step that
- * doesn't set the same key. The workflow's `env` reaches steps as written,
- * so it reads nothing (CAN-7836). A job's `env` is scanned once per job.
- */
 function expressionEnvReads(expression: string, keys: Set<string>): boolean {
   const tokens = conditionTokens(expression);
   if (tokens === null)
@@ -903,9 +766,6 @@ export function templateContextUse(
     uses.push(summary.combined);
     return combinedUse(uses);
   }
-  // Step condition and template interpolation run against the job environment
-  // before `step.env` overrides apply to the step's execution environment, so
-  // keep any job env key read through `env.*` or computed `env`.
   const interpolatedEnvKeys = new Set<string>();
   let readsAllJobEnv = scanned.truncated;
   for (const expr of scanned.expressions) {
@@ -943,19 +803,12 @@ export function templateContextUse(
   return combinedUse(uses);
 }
 
-/**
- * A condition as the designer's guards read it (CAN-7836): none; plain,
- * reading nothing of the run context; a canonical entry filter Settings
- * writes, whose rest reads nothing of it; or one that reads the run context
- * some other way, which the guards don't try to decide and refuse instead.
- */
 export type ConditionShape =
   | { readonly kind: 'none' }
   | { readonly kind: 'plain' }
   | {
       readonly kind: 'filter';
       readonly entries: readonly WorkflowManualEntry[];
-      /** Whether `writeEntryCondition` reproduces the exact condition text. */
       readonly canonical: boolean;
     }
   | { readonly kind: 'context' };
@@ -985,11 +838,6 @@ export function conditionShape(
     : { kind: 'plain' };
 }
 
-/**
- * Whether `condition` checks the run context in a spelling Settings doesn't
- * write (including non-canonical legacy single-entry spellings), so Settings
- * shows it read-only and the edit guard refuses to overwrite or write it.
- */
 export function isSettingsConditionLocked(
   condition: unknown,
   roots: readonly string[],
@@ -1000,12 +848,6 @@ export function isSettingsConditionLocked(
   );
 }
 
-/**
- * Whether `step` can stop its job on `entry`—either because its condition
- * fails to parse/throws or because the step can run on `entry`. Even with
- * `continue_on_error: true`, condition evaluation, template interpolation,
- * pauses, and post-step refusals can still stop the job.
- */
 export function stepCanStopOnEntry(
   step: unknown,
   entry: WorkflowManualEntry,
@@ -1025,16 +867,10 @@ export function stepCanStopOnEntry(
   return true;
 }
 
-/** Whether `value` is a reference the rule builder reads and writes. */
 export function isWorkflowRuleValue(value: string): boolean {
   return VALUE.test(value);
 }
 
-/**
- * A literal as the executor's tokenizer reads it, quoted with single quotes,
- * or double ones when it holds a single quote. Null when it holds both, or a
- * backslash or line break, which the builder leaves to "Write it as text".
- */
 function quote(literal: string): string | null {
   if (/[\\\n\r]/.test(literal)) return null;
   if (!literal.includes("'")) return `'${literal}'`;
@@ -1042,11 +878,6 @@ function quote(literal: string): string | null {
   return null;
 }
 
-/**
- * The condition text for `rule`, or null when it can't be written: a value
- * that isn't a reference, a literal it can't quote, or "is greater than"
- * with something other than a number.
- */
 export function writeWorkflowRule(rule: WorkflowRule): string | null {
   if (!VALUE.test(rule.value)) return null;
   if (rule.operator === 'greater-than')
@@ -1063,7 +894,6 @@ export function writeWorkflowRule(rule: WorkflowRule): string | null {
   }
 }
 
-/** A quoted literal's text, when `text` is exactly one quoted literal. */
 function unquote(text: string): string | null {
   const single = /^'([^'\\\n\r]*)'$/.exec(text);
   if (single) return single[1] ?? '';
@@ -1071,10 +901,6 @@ function unquote(text: string): string | null {
   return double ? (double[1] ?? '') : null;
 }
 
-/**
- * The rule `text` is, or null. Only the exact forms `writeWorkflowRule`
- * writes are read, so writing the rule back gives the same text.
- */
 export function readWorkflowRule(text: string): WorkflowRule | null {
   const candidates: WorkflowRule[] = [];
   const binary = RULE_BINARY.exec(text);
@@ -1109,7 +935,6 @@ function entryTest(root: string, entry: WorkflowManualEntry): string {
   return `${root}.event_name == '${TYPE_OF[entry]}'`;
 }
 
-/** The text that limits a step to `entries`, read from `root`. */
 function entryFilter(
   entries: readonly WorkflowManualEntry[],
   root: string,
@@ -1119,12 +944,6 @@ function entryFilter(
   return `(${ordered.map((entry) => entryTest(root, entry)).join(' || ')})`;
 }
 
-/**
- * The condition for an entry filter and the rest, joined with `&&`. A
- * filter of no entries means none: the step then has only the rest. The
- * rest is wrapped in parentheses when it follows a filter, so an `||` in it
- * can't widen the filter.
- */
 export function writeEntryCondition(
   entries: readonly WorkflowManualEntry[] | null,
   rest: string | null,
@@ -1138,10 +957,6 @@ export function writeEntryCondition(
   return rest === null ? filter : `${filter} && (${rest})`;
 }
 
-/**
- * Removes every pair of balanced outer parentheses enclosing the whole
- * expression in one linear pass, returning the trimmed inner text.
- */
 function stripEnclosingParens(text: string): string {
   let start = 0;
   let end = text.length;
@@ -1196,7 +1011,6 @@ function stripEnclosingParens(text: string): string {
   return text.slice(strippedStart, strippedEnd).trim();
 }
 
-/** Whether `text` is one parenthesized group, from its first to last char. */
 function wholeGroup(text: string): boolean {
   if (!text.startsWith('(') || !text.endsWith(')')) return false;
   let depth = 0;
@@ -1218,10 +1032,6 @@ function wholeGroup(text: string): boolean {
   return depth === 0 && quoteChar === null;
 }
 
-/**
- * Today's single entry test (CAN-4224 phase 04): exactly
- * `<root>.event_name == '<type>'`, either quote, any spacing.
- */
 function singleEntry(
   text: string,
   roots: ReadonlySet<string>,
@@ -1237,13 +1047,6 @@ function singleEntry(
   return { entry, root };
 }
 
-/**
- * The entries a condition limits a step to, and the rest of it. It reads
- * today's single entry test in any spacing, and otherwise only the exact
- * forms `writeEntryCondition` writes: two entries joined with `||` in
- * parentheses, and either followed by `&& (<rest>)`. Null for anything else,
- * including a condition with no entry filter.
- */
 export function readEntryCondition(
   condition: unknown,
   roots: readonly string[],
@@ -1272,7 +1075,6 @@ export function readEntryCondition(
   return null;
 }
 
-/** Every filter Settings can write: one entry, or two. */
 const ENTRY_FILTERS: readonly (readonly WorkflowManualEntry[])[] = [
   ['run'],
   ['approved-plan'],
@@ -1287,12 +1089,6 @@ function readRest(text: string): WorkflowConditionRest {
   return rule ? { kind: 'rule', rule } : { kind: 'text', text };
 }
 
-/**
- * A step's condition as Settings shows it. The entry filter is read only
- * from the canonical forms, so a filter Settings shows is one it would write
- * the same way. `conditionText` is the condition as the step stores it
- * (`''` for none).
- */
 export function readWorkflowCondition(
   conditionText: string,
   roots: readonly string[],
@@ -1312,10 +1108,6 @@ export function readWorkflowCondition(
   return { entries: null, rest: readRest(conditionText) };
 }
 
-/**
- * The condition text for `view`, or null when its rule can't be written.
- * `undefined` means no condition.
- */
 export function writeWorkflowCondition(
   view: WorkflowConditionView,
   defaultRoot: string,
@@ -1340,7 +1132,6 @@ export function writeWorkflowCondition(
   return writeEntryCondition(view.entries, rest, view.root ?? defaultRoot);
 }
 
-/** Only literal false conditions prove that a new condition cannot run. */
 export function conditionNeverRuns(
   condition: unknown,
   roots: readonly string[],

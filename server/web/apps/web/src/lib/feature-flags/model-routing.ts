@@ -18,22 +18,13 @@ const MODEL_ROUTING_CAPABILITY = 'model-routing-v1';
 function modelRoutingE2eOverride(
   user: BrowserFeatureFlagUser,
 ): boolean | undefined {
-  // Development-mode harness only: the `NODE_ENV` test in the same expression
-  // as the switch reads lets a production build strip the whole seam,
-  // scenario prefixes included (CAN-8179).
   if (
     process.env.NODE_ENV !== 'production' &&
     process.env.CANOPY_PORTAL_E2E === '1' &&
     process.env.CANOPY_PORTAL_E2E_MODEL_ROUTING_SCENARIOS === '1'
   ) {
-    // The cloud E2E server is shared by all scenarios. These isolated seeded
-    // principals let the browser suite exercise operation-boundary rollout
-    // loss without a live LaunchDarkly project or another expensive Next
-    // server.
     if (user.email.startsWith('model-routing-flag-off-')) return false;
     if (user.email.startsWith('model-routing-unavailable-')) {
-      // Exercise the exact configured-but-unavailable contract value while
-      // the unit suite covers the SDK failure that selects it.
       return MODEL_ROUTING_FLAG.launchDarklyEnabledUnavailableValue;
     }
   }

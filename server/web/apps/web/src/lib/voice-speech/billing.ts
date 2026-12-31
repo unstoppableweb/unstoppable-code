@@ -8,7 +8,6 @@ import { AI_CREDIT_USD_PER_CREDIT } from '@/lib/billing/catalog';
 import { debitWithOrgFallback } from '@/lib/billing/debit-with-org-fallback';
 import { creditsFromUsd } from '@/lib/billing/ledger-service';
 
-/** Ledger `reason` for a cloud speech debit; labelled "Voice". */
 export const SPEECH_SYNTHESIS_REASON = 'speech_synthesis';
 
 export interface SpeechUsageKeyInput {
@@ -18,19 +17,10 @@ export interface SpeechUsageKeyInput {
   readonly phraseId: string;
   readonly modelId: string;
   readonly voiceId: string;
-  /** The snapped speed the gateway ran at. */
   readonly speed: number;
   readonly text: string;
 }
 
-/**
- * The debit's idempotency key. It covers everything that changes what the
- * gateway produced, so a client cannot reuse one key for different text and
- * pay once, while an exact repeat charges once. The array encoding keeps
- * field boundaries unambiguous. `tts:` plus 43 base64url characters is 47,
- * and 62 with the longest `:org:<id>` split suffix, inside the ledger's
- * 64-character column.
- */
 export function speechUsageRequestId(input: SpeechUsageKeyInput): string {
   const digest = createHash('sha256')
     .update(
@@ -49,12 +39,6 @@ export function speechUsageRequestId(input: SpeechUsageKeyInput): string {
   return `tts:${digest}`;
 }
 
-/**
- * The request's price in USD: the gateway's reported cost, or the catalog's
- * per-character price when the gateway reports none. A reported cost that
- * is not a positive number counts as none. `undefined` when neither is
- * known, so the request is never priced by a guess.
- */
 export function speechCostUsd(
   model: CloudSpeechModel,
   characters: number,
@@ -86,13 +70,6 @@ export interface SpeechDebitInput {
   };
 }
 
-/**
- * Debit the phrase like chat usage: the personal wallet first, then the
- * verified work owner's pool. Usage debits may overdraw, as chat usage does,
- * since the funding check ran before the gateway call; the ledger rounds to
- * its six-decimal credit scale. `replayable` records the funding plan so two
- * identical requests at once settle one plan.
- */
 export async function debitSpeech(
   input: SpeechDebitInput,
 ): Promise<{ idempotent: boolean }> {

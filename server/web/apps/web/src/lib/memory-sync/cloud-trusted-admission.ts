@@ -35,7 +35,6 @@ type TurnTarget = Pick<
 interface AcceptedTurn {
   readonly replayed: boolean;
   readonly sessionId?: string;
-  /** Core's per-session acceptance order (v2). Absent from v1 receipts. */
   readonly acceptedStateVersion?: string;
   readonly message: {
     readonly id: string;
@@ -51,7 +50,6 @@ interface AcceptedTurn {
   };
 }
 
-/** A lost acknowledgement or write leaves this turn permanently unverified. */
 export async function recordCloudMemoryTurn(
   actor: CloudChatActor,
   target: TurnTarget,
@@ -147,28 +145,18 @@ export async function recordCloudMemoryTurn(
     )
       log.warn('cloud_memory_provenance', { outcome: 'conflict', count: 1 });
   } catch {
-    // Core already accepted the turn; this write must never invite another send.
     log.warn('cloud_memory_provenance', { outcome: 'write_failed', count: 1 });
   }
 }
 
 const POSTGRES_BIGINT_MAX = BigInt('9223372036854775807');
 
-/**
- * Core's acceptedStateVersion as a canonical positive BIGINT, or null. Core
- * counts it in a BIGINT, so nothing valid is larger. Zero is the version
- * Canopy synthesizes for a replay from an earlier session, never an acceptance.
- */
 function acceptedStateVersionOf(value: string | undefined): bigint | null {
   if (value === undefined || !/^[1-9][0-9]{0,18}$/.test(value)) return null;
   const version = BigInt(value);
   return version <= POSTGRES_BIGINT_MAX ? version : null;
 }
 
-/**
- * Record the logical session binding. The create responses carry no original
- * sandbox generation, so this binding alone cannot qualify isolation.
- */
 export async function recordCloudMemoryIsolation(
   chatId: string,
   sessionId: string,
@@ -250,7 +238,6 @@ export async function resolveTrustedCloudMemoryAdmission(
         : workspace.executionKind === 'COWORK'
           ? 'normal'
           : 'unknown',
-    // Core does not expose an accepted engine on its session detail contract.
     engine: 'unknown',
     ownerUserId: workspace.account.userId,
     actorUserId,
@@ -300,7 +287,6 @@ async function resolveAcceptedTurnFacts(
   sandboxId: string | null,
   isolated: boolean,
 ): Promise<AcceptedTurnFacts> {
-  // No last-sender inference, including for a private chat. No model selectors.
   if (!isRootChat(chat) || !isolated || chat.sharedContainer !== null)
     return { actorUserId: null, isolated };
   let actorUserId: number | null = null;
@@ -440,7 +426,6 @@ async function resolveProviderPin(
 ): Promise<string | undefined> {
   const pin = chat.memoryIsolationProviderSessionId;
   if (!pin) return undefined;
-  // The live generation can change after a restore. It can only verify a pin.
   const live = await core.getSandbox(
     chat.workspace.account.coreContextAccountId,
     sandboxId,
@@ -452,11 +437,6 @@ async function resolveProviderPin(
     : undefined;
 }
 
-/**
- * Canonical workspace → worktree → chat order. No Core I/O under these locks.
- * The disclosure fence passes a non-blocking workspace lock because it already
- * holds the organization (see `claimCloudMemoryExposure`).
- */
 export async function lockCloudMemoryFacts(
   tx: Prisma.TransactionClient,
   admission: CloudMemoryAdmission,
@@ -482,7 +462,6 @@ export async function lockCloudMemoryFacts(
   return expected;
 }
 
-/** Reread the local facts while their existing authority locks are held. */
 export async function recheckCloudMemoryFacts(
   tx: Prisma.TransactionClient,
   admission: CloudMemoryAdmission,
@@ -518,12 +497,6 @@ export async function recheckCloudMemoryFacts(
       'failed_precondition',
       'Cloud memory is no longer available for this chat. Start a new chat.',
     );
-  // The latest accepted receipt must be the running one: a later accepted
-  // owner send supersedes it. Core's acceptedStateVersion orders acceptances;
-  // receipts can be written in any order, so neither the serial ID nor the
-  // write time does. A receipt without a version sorts first and refuses.
-  // This orders persisted receipts only. A send that Core accepted but whose
-  // receipt is not yet written still waits for the CAN-7455 lease.
   const [provenance, siblings] = await Promise.all([
     tx.cloudMemoryTurnAdmission.findFirst({
       where: { cloudChatId: chat.id, coreSessionId: expected.coreSessionId },

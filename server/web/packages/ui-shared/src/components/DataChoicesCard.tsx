@@ -20,12 +20,10 @@ import {
   type UsageDataRowLocks,
 } from './UsageDataRows';
 
-/** Where a group switch stands over the rows it covers. */
 export type DataChoicesGroupState = 'on' | 'off' | 'mixed';
 
 export interface DataChoicesGroupStatus {
   readonly state: DataChoicesGroupState;
-  /** Every row in the group is locked: the switch renders off and inert. */
   readonly disabled: boolean;
 }
 
@@ -42,8 +40,6 @@ function groupEntries<K extends string>(
   const entries: GroupEntry<K>[] = [];
   for (const row of rows) {
     if (locked(row.key)) {
-      // A locked parent's children are dimmed too, so neither counts or is
-      // ever written by the group switch.
       continue;
     }
     entries.push({ key: row.key, parent: null });
@@ -56,12 +52,6 @@ function groupEntries<K extends string>(
   return entries;
 }
 
-/**
- * The group switch's state: on when every unlocked row is on, off when every
- * one is off, otherwise mixed ("Some on"). A child row counts as off while
- * its parent is off, so a dimmed child never makes the group mixed. Locked
- * rows are ignored; with every row locked the switch is off and disabled.
- */
 export function resolveDataChoicesGroupStatus<K extends string>(
   rows: readonly UsageDataRow<K>[],
   value: Readonly<Record<K, boolean>>,
@@ -80,10 +70,6 @@ export function resolveDataChoicesGroupStatus<K extends string>(
   return { state, disabled: false };
 }
 
-/**
- * A click on the group switch: from off every unlocked row turns on; from on
- * or mixed every unlocked row turns off. Locked rows keep their value.
- */
 export function toggleDataChoicesGroup<K extends string>(
   rows: readonly UsageDataRow<K>[],
   value: Readonly<Record<K, boolean>>,
@@ -101,10 +87,6 @@ export function toggleDataChoicesGroup<K extends string>(
   return next;
 }
 
-/**
- * The first-run data choices' own words, in one place: the card below and
- * split-step onboarding's rows (`OnboardingDataChoices`) say the same thing.
- */
 export const DATA_CHOICES_COPY = {
   heading: 'What you share',
   customize: 'Customize',
@@ -155,12 +137,10 @@ function GroupSwitch({
   );
 }
 
-/** The activity sharing choice: one on/off per data-sharing type. */
 export type DataChoicesActivityValue = Readonly<
   Record<DataSharingScopeKey, boolean>
 >;
 
-/** The activity sync group's rows: one per data-sharing type. */
 export const DATA_CHOICES_ACTIVITY_ROWS: readonly UsageDataRow<DataSharingScopeKey>[] =
   DATA_SHARING_SCOPE_ORDER.map((scope) => ({
     key: scope,
@@ -169,19 +149,12 @@ export const DATA_CHOICES_ACTIVITY_ROWS: readonly UsageDataRow<DataSharingScopeK
   }));
 
 export interface DataChoicesCardProps<K extends string> {
-  /** The rows the "Help improve the app" group switch covers. */
   readonly rows: readonly UsageDataRow<K>[];
-  /** The usage group's explanation under "Help improve the app". */
   readonly usageDescription: string;
-  /**
-   * Rows shown only under Customize, after the group's rows, that the group
-   * switch never sets (desktop Skill safety check, web Marketing tracking).
-   */
   readonly extraRows?: readonly UsageDataRow<K>[];
   readonly value: Readonly<Record<K, boolean>>;
   readonly locks?: UsageDataRowLocks<K>;
   readonly onChange: (next: Readonly<Record<K, boolean>>) => void;
-  /** The activity sync choice; the web omits it. */
   readonly activity?: {
     readonly value: DataChoicesActivityValue;
     readonly onChange: (next: DataChoicesActivityValue) => void;
@@ -189,23 +162,10 @@ export interface DataChoicesCardProps<K extends string> {
   readonly expanded: boolean;
   readonly onExpandedChange: (next: boolean) => void;
   readonly footnote?: ReactNode;
-  /** Disables every switch, for example while the choices save. */
   readonly disabled?: boolean;
-  /**
-   * Prefix for DOM ids and test ids: `${idPrefix}-data-choices`,
-   * `-customize`, `-group-usage`, `-group-activity`, the usage rows under
-   * `${idPrefix}-usage-data` and the activity rows under
-   * `${idPrefix}-activity`.
-   */
   readonly idPrefix: string;
 }
 
-/**
- * "What you share": the first-run data choices on the desktop Welcome gate
- * and the web's signed-in sheet. Collapsed, it shows one switch per group;
- * Customize opens the same per-flow rows as Settings in place. Pure display:
- * the host seeds the values, resolves locks and saves.
- */
 export function DataChoicesCard<K extends string>({
   rows,
   usageDescription,
@@ -319,8 +279,6 @@ export function DataChoicesCard<K extends string>({
         inert={disabled}
         aria-disabled={disabled || undefined}
       >
-        {/* Collapsed, both group switches share one card; Customize splits
-            them into a card per group, each with its per-flow rows. */}
         {expanded ? (
           <>
             <SettingsRowsGroup ariaLabel={DATA_CHOICES_COPY.usageLabel}>

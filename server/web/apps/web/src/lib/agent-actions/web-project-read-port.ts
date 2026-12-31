@@ -1,22 +1,3 @@
-// ---------------------------------------------------------------------------
-// The projects family's discovery and read actions for cloud chat agents
-// (CAN-6307): `projects.list`, `projects.list_tasks`,
-// `projects.list_task_chats`, `projects.get_last_user_message`,
-// `projects.get_last_agent_response` and `projects.read_history`.
-//
-// Every read runs as the calling chat's owner over the cloud services the
-// sidebar and transcripts use: the owner's live projects, tasks and chats
-// come from `listWorkspaces`, a chat's messages from its owned transcript.
-// Desktop's same-owner rule applies: a project whose saved owner is not the
-// calling chat's project's owner is never listed, and reads as `not_found`
-// like a project that does not exist. A cloud task is its root chat, as the
-// environment actions name it. Like desktop, only retained (live) tasks and
-// chats are discovered and read.
-//
-// The writes (CAN-6308) are `web-project-write-port.ts`, which resolves its
-// targets with the same helpers; the bot actions stay desktop-only.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import {
@@ -45,44 +26,25 @@ import type { CloudCoreMessage } from '@/lib/cloud/core-wire';
 import { canonicalizeUuid, isUuid } from '@/lib/uuid';
 import type { WebAgentActionHost } from './host-context';
 
-/** The cloud reads the port composes, as one user; injectable for tests. */
 export interface WebProjectReadSource {
-  /** The user's live projects with their live chats, as the sidebar lists them. */
   listProjects(userId: number): Promise<readonly CloudWorkspaceSummary[]>;
-  /**
-   * The observed state of each of the user's live chats named, by chat id.
-   * Each costs a Core status read, so only a page's chats are observed.
-   */
   chatStates(
     userId: number,
     chatIds: readonly string[],
   ): Promise<ReadonlyMap<string, AgentChatState>>;
-  /**
-   * A live chat's messages, oldest first: the newest `limit`, or the whole
-   * transcript, and whether older history could all be read. Null when it is
-   * not the user's live chat.
-   */
   messages(
     userId: number,
     chatId: string,
     limit?: number,
   ): Promise<ChatMessages | null>;
-  /**
-   * The outcomes of a live chat's recent turns, read when called: a turn
-   * the transcript read before it holds is either here or older than the
-   * conversation's recent window. A chat without turn records (protocol v1)
-   * reports `recorded: false`. Null when it is not the user's live chat.
-   */
   turnOutcomes(userId: number, chatId: string): Promise<TurnOutcomes | null>;
 }
 
-/** Turn ids and the reply ids they wrote, completed or not. */
 export interface TurnIds {
   readonly turnIds: ReadonlySet<string>;
   readonly messageIds: ReadonlySet<string>;
 }
 
-/** A chat's recent turns by outcome. */
 export type TurnOutcomes =
   | { readonly recorded: false }
   | {
@@ -91,14 +53,12 @@ export type TurnOutcomes =
       readonly unfinished: TurnIds;
     };
 
-/** A chat's messages, and false when older ones could not be read. */
 export interface ChatMessages {
   readonly messages: readonly CloudCoreMessage[];
   readonly complete: boolean;
 }
 
 export const WEB_PROJECT_READ_SOURCE: WebProjectReadSource = {
-  // Loaded lazily: the cloud services bring the persistence layer and Core.
   listProjects: async (userId) =>
     (await import('@/lib/cloud/cloud-service')).listWorkspaces(userId),
   chatStates: async (userId, chatIds) =>
@@ -123,7 +83,9 @@ export const WEB_PROJECT_READ_SOURCE: WebProjectReadSource = {
     if (chat.protocolVersion !== 2) return { recorded: false };
     const { loadOwnedConversationSnapshot } =
       await import('@/lib/cloud/cloud-conversation-service');
-    const { snapshot } = await loadOwnedConversationSnapshot(chat);
+    const { snapshot } = await loadOwnedConversationSnapshot(chat, {
+      activity: false,
+    });
     const ids = (completed: boolean): TurnIds => {
       const turns = snapshot.turns.filter(
         (turn) => (turn.status === 'COMPLETED') === completed,
@@ -141,7 +103,6 @@ export const WEB_PROJECT_READ_SOURCE: WebProjectReadSource = {
   },
 };
 
-/** Messages a last-message read looks at before reading the whole chat. */
 const LAST_MESSAGE_WINDOW = 50;
 
 type Owner =
@@ -161,7 +122,6 @@ function sameOwner(left: Owner, right: Owner): boolean {
         left.organizationId === right.organizationId;
 }
 
-/** The calling chat's project owner, which bounds everything it may read. */
 function callerOwner(host: WebAgentActionHost): Owner {
   return ownerOf(host.chat.workspaceOwnerOrganization?.externalId);
 }
@@ -185,10 +145,6 @@ function unsupportedFilter(field: string): AgentPortError {
   );
 }
 
-/**
- * A result as the JSON an agent gets: optional fields left out exactly as
- * serialization leaves them out.
- */
 function jsonResult(value: unknown): AgentJson {
   return jsonValue(JSON.parse(JSON.stringify(value)));
 }
@@ -209,7 +165,6 @@ function digest(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('base64url');
 }
 
-/** A sorted copy of array filters, so their order never changes a binding. */
 function normalized(value: unknown): unknown {
   if (Array.isArray(value))
     return value
@@ -225,10 +180,6 @@ function normalized(value: unknown): unknown {
   return value;
 }
 
-/**
- * What a cursor belongs to: the user, the caller's owner and every field of
- * the action but the cursor itself, so a continuation must repeat them.
- */
 function cursorBinding(
   host: WebAgentActionHost,
   action: ProjectDiscoveryAction | ProjectsReadHistoryAction,
@@ -276,11 +227,6 @@ interface DiscoveryRow {
   readonly sortKey: string;
 }
 
-/**
- * One page of sorted rows, with desktop's page fields. The cursor pins the
- * listing it came from by a fingerprint of its ids, so a resume after the
- * listing changed restarts rather than skipping or repeating rows.
- */
 function pageRows<T extends DiscoveryRow>(
   rows: readonly T[],
   action: ProjectDiscoveryAction,
@@ -332,7 +278,6 @@ function pageRows<T extends DiscoveryRow>(
   };
 }
 
-/** Whether a row's name or title matches the action's `query` and `name`. */
 function matchesText(
   action: { readonly query?: string; readonly name?: string },
   id: string,
@@ -367,7 +312,6 @@ function projectReadiness(
   return state === 'PENDING' ? 'pending' : 'unavailable';
 }
 
-/** The tasks of a project: its root chats, each with its tabs. */
 function projectTasks(project: CloudWorkspaceSummary): {
   readonly root: CloudChatSummary;
   readonly chats: readonly CloudChatSummary[];
@@ -391,7 +335,6 @@ function chatTitle(chat: CloudChatSummary): string {
   return chat.title?.trim() || 'New chat';
 }
 
-/** The repository worktree a code task's root chat runs in, if any. */
 function taskWorktree(
   project: CloudWorkspaceSummary,
   root: CloudChatSummary,
@@ -415,7 +358,6 @@ function taskTitle(
   );
 }
 
-/** The caller's owner's live projects, as the sidebar lists them. */
 async function callerOwnerProjects(
   source: Pick<WebProjectReadSource, 'listProjects'>,
   host: WebAgentActionHost,
@@ -426,10 +368,6 @@ async function callerOwnerProjects(
   );
 }
 
-/**
- * One of the caller's owner's live projects. Any other project, including
- * one that does not exist, is the same `not_found`.
- */
 export async function callerOwnerProject(
   source: Pick<WebProjectReadSource, 'listProjects'>,
   host: WebAgentActionHost,
@@ -444,10 +382,6 @@ export async function callerOwnerProject(
   return project;
 }
 
-/**
- * A live task of a project, by its root chat's id, with its live chats;
- * `not_found` for any other.
- */
 export function projectTask(
   project: CloudWorkspaceSummary,
   taskId: string,
@@ -462,7 +396,6 @@ export function projectTask(
   return task;
 }
 
-/** A live chat of a task, by id; `not_found` for any other. */
 export function taskChat(
   task: { readonly chats: readonly CloudChatSummary[] },
   chatId: string,
@@ -479,12 +412,6 @@ export interface WebProjectReadPortOptions {
   readonly now?: () => Date;
 }
 
-/**
- * The projects family's discovery and reads for a cloud chat agent, as its
- * owner. The family runs the writes through `createWebProjectWrites`
- * instead; a write that reaches this port, and every bot action, answers
- * `unsupported_action`.
- */
 export function createWebProjectReadPort(
   options: WebProjectReadPortOptions = {},
 ): AgentProjectBotPort<WebAgentActionHost> {
@@ -559,8 +486,6 @@ export function createWebProjectReadPort(
                             {
                               name: repository.fullName,
                               source: 'github',
-                              // Lowercase owner/name, as desktop reads it from
-                              // a checkout's origin.
                               githubRepository:
                                 repository.fullName.toLowerCase(),
                             },
@@ -743,10 +668,7 @@ export function createWebProjectReadPort(
             : { model: chat.modelDefinitionId }),
           capabilities: {
             canRead: true,
-            // Any live chat but the caller itself takes a project send.
             canSend: chat.externalId !== host.scope.chatId,
-            // Project chat-completion watchers reach every listed chat
-            // but the caller itself (CAN-6310).
             canWatch: chat.externalId !== host.scope.chatId,
             canSteerQueuedMessage: false,
           },
@@ -757,10 +679,6 @@ export function createWebProjectReadPort(
     });
   }
 
-  /**
-   * The addressed chat, once its project is the caller's owner's and the
-   * chat is a live chat of that task.
-   */
   async function readTarget(
     host: WebAgentActionHost,
     action: ProjectReadAction,
@@ -823,10 +741,6 @@ export function createWebProjectReadPort(
     const address = await readTarget(host, action);
     const role =
       action.type === 'projects.get_last_user_message' ? 'user' : 'assistant';
-    // A reply counts only once its turn completed: a newer streaming,
-    // failed or interrupted turn never hides an older completed response.
-    // Outcomes are read after the transcript, so a turn that started or
-    // failed while it was read is among them, never missing.
     const newest = async (
       list: readonly CloudCoreMessage[],
     ): Promise<VisibleMessage | undefined> => {
@@ -847,7 +761,6 @@ export function createWebProjectReadPort(
     ) {
       const whole = await messages(host, address.chatId);
       message = await newest(whole.messages);
-      // Null says the chat has none, so a partial history cannot answer it.
       if (message === undefined && !whole.complete)
         throw new AgentPortError(
           'scan_budget_exceeded',
@@ -877,8 +790,6 @@ export function createWebProjectReadPort(
     );
     const ordered = action.order === 'asc' ? matched : [...matched].reverse();
     const binding = cursorBinding(host, action);
-    // A history cursor names the last message it returned, so messages
-    // appended since never shift the next page.
     let start = 0;
     if (action.cursor !== undefined) {
       const cursor = decodeCursor(action.cursor);
@@ -893,7 +804,6 @@ export function createWebProjectReadPort(
     return jsonResult({
       items: items.map(withoutFullText),
       returned: items.length,
-      // Counts are exact only when the whole history was read.
       totalMatches: read.complete ? matched.length : null,
       nextCursor:
         start + items.length < ordered.length && last !== undefined
@@ -938,7 +848,6 @@ export function createWebProjectReadPort(
   };
 }
 
-/** A visible message, with its untruncated text for the history search. */
 interface VisibleMessage {
   readonly messageId: string;
   readonly turnId?: string;
@@ -946,19 +855,12 @@ interface VisibleMessage {
   readonly timestamp: string;
   readonly text: string;
   readonly truncated: boolean;
-  /** The agent that sent a user message for the owner (REG-3118). */
   readonly agentSent?: CloudCoreMessage['agentSent'];
   readonly fullText: string;
 }
 
-/**
- * The user and assistant messages with visible text, oldest first. Tool,
- * system and hidden context rows never reach an agent, and each text is
- * capped as desktop caps it.
- */
 function visibleMessages(list: readonly CloudCoreMessage[]): VisibleMessage[] {
   return list.flatMap((message): VisibleMessage[] => {
-    // Agent-task (subagent) rows are not the chat's own transcript.
     if (message.taskId !== undefined) return [];
     if (message.role !== 'USER' && message.role !== 'ASSISTANT') return [];
     const text = message.text.trim();
@@ -981,13 +883,6 @@ function visibleMessages(list: readonly CloudCoreMessage[]): VisibleMessage[] {
   });
 }
 
-/**
- * Whether a reply counts as its turn's completed answer: its turn is
- * recorded as completed, or it is older than the recent turns the outcomes
- * cover, which no longer records an outcome for it. A recorded turn that did
- * not complete never counts. A chat without turn records answers with any
- * reply.
- */
 function completedReply(
   message: VisibleMessage,
   outcomes: TurnOutcomes,

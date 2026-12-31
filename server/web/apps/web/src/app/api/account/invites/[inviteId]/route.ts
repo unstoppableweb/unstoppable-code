@@ -2,9 +2,6 @@ import { accountRoute } from '@/lib/observability/api-route';
 import { InviteServiceError, revokeInvite } from '@/lib/invite-service';
 import { getCurrentSessionUser, jsonError } from '@/lib/session-user';
 
-// Revocation is intentionally NOT gated on the invite-links feature flag:
-// when the kill switch is off, inviters must still be able to clean up and
-// invalidate links they already created.
 export const DELETE = accountRoute(
   'invites/[inviteId]',
   async (

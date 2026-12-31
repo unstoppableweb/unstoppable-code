@@ -79,8 +79,6 @@ export async function runConnectedHostModelList(
 
     const inactive = await requireActiveRemote(remote);
     if (inactive !== null) return inactive;
-    // A connected host is reached directly (CAN-5986): the catalog is read
-    // live from the computer's session snapshot, never from cached state.
     const direct = await readDirectHost(
       () => openDirectSession(remote),
       (session) =>
@@ -137,8 +135,6 @@ export async function runConnectedHostModelList(
       fitted === null ||
       fitted.items.length !== validated.data.items.length
     ) {
-      // model_list has no cursor; do not claim a complete catalog after fitting
-      // a partial result to the transport budget.
       return tooLarge();
     }
     return {

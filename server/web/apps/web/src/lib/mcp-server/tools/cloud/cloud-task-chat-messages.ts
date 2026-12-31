@@ -35,7 +35,6 @@ const cursorPayloadSchema = z
   .strictObject({
     historyCursor: z.string().nullable(),
     pendingMessages: z.array(taskChatMessageSchema),
-    // When pendingMessages were read, so cached continuations keep it.
     observedAt: z.iso.datetime(),
   })
   .refine(
@@ -113,8 +112,6 @@ function projectedItem(
     createdAt: isoDateTime(message.createdAt),
     toolCall,
     truncated,
-    // Only an external agent is exposed, as in Portal reads; a cloud chat
-    // sender is not.
     provenance:
       message.role === 'USER' ? parseExternalAgentSender(message.sender) : null,
   };
@@ -197,7 +194,6 @@ function projectMessage(
   }
   const turnId = message.turnId;
 
-  // An empty block list carries no structure; project the message content instead.
   if (
     message.role === 'ASSISTANT' &&
     message.contentBlocks !== undefined &&
@@ -347,7 +343,6 @@ function boundedCursorPayload(
     return originalPayload;
   }
 
-  // Keep the cursor below the database column's 512 KiB cap.
   const smallestPayload = payloadFor(
     pendingMessages.map((message) => {
       const shortened = truncateCloudText(message.text, 0);
@@ -432,7 +427,6 @@ function messagesReadError(error: unknown): ToolError {
 type CloudTaskMessagesInput = HostTaskChatMessagesInput;
 type CloudTaskMessagesOutput = HostTaskChatMessagesResult;
 
-/** Reads a cloud task transcript, allowing tasks shared with VIEW access. */
 async function run(
   input: CloudTaskMessagesInput,
   context: ServerAuthorizedToolContext,
@@ -514,8 +508,6 @@ async function run(
     }
 
     const metadata = authorityReadMetadata(observedAt);
-    // Measured as task_messages returns it, with the host on the page and on
-    // each message.
     const fitsPage = (): boolean =>
       !toolSuccessResult(
         {

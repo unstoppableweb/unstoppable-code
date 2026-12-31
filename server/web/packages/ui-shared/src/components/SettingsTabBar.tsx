@@ -14,11 +14,6 @@ export interface SettingsTabBarProps<T extends string> {
   onChange: (next: T) => void;
 }
 
-/**
- * Tab bar header used by `ProjectSettingsModal` and `WorkspaceSettingsModal`:
- * the shared `TabBar` at dialog density. Generic over the tab id type so each
- * modal keeps its own union literal (e.g. `'details' | 'scripts' | ...`).
- */
 export function SettingsTabBar<T extends string>({
   tabs,
   activeTab,

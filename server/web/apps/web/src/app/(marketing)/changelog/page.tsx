@@ -44,15 +44,6 @@ export async function generateMetadata(): Promise<Metadata> {
   };
 }
 
-/**
- * `/changelog` — rollout-gated release notes for published releases.
- *
- * Served for every brand, like `/download`: the desktop "What's new" dialog
- * links here on whichever cloud origin its build is configured with, and the
- * default `canopy` brand (localhost, staging) declares no marketing surface.
- * A brand with the marketing chrome gets the marketing shell; any other brand
- * gets the neutral shell once its viewer passes the release-notes flag.
- */
 export default async function ChangelogRoute({
   searchParams,
 }: {
@@ -116,8 +107,6 @@ export default async function ChangelogRoute({
         pendingSession={chrome.pendingSession}
         signedIn={chrome.signedIn}
       />
-      {/* The backdrop is `absolute inset-0`, so `main` is its positioned
-          parent and the article sits above it. */}
       <main className="relative flex-1">
         <GlyphBackdrop />
         <div className="relative">

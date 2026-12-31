@@ -135,7 +135,6 @@ function comparePublicRows(
   );
 }
 
-/** Compare exactly what model_list exposes, not raw cache representation. */
 export function samePublicModelCatalog(
   left: ModelCatalog,
   right: ModelCatalog,
@@ -198,9 +197,6 @@ async function authorizedWorkspaceIds(
     visibleProjects.map((project) => project.projectId),
   );
 
-  // projectRemoteProjects applies the existing owner-organization and
-  // selected-project policy. Minting this bounded batch maps its public IDs
-  // back to local cache rows without issuing a project read for each row.
   const projectIdsByLocalId = await mintRemoteEntityIds(context, remote, {
     entityKind: 'PROJECT',
     parentNamespace: PROJECT_NAMESPACE,

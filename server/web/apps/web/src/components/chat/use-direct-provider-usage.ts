@@ -5,25 +5,11 @@ import type { CanopyClient } from '@canopy/app-core';
 import type { RemoteControlProviderUsageProjection } from '@canopy/protocol/remote-control/shell';
 import { isRemoteChannelUnavailable } from '@/lib/canopy-client/remote-channel-unavailable';
 
-/**
- * The Usage panel's controls for a direct computer's provider quotas
- * (CAN-7433). Quotas get no push: they load when the session opens, when the
- * panel becomes visible, and from each Refresh's reply.
- */
 export interface DirectProviderUsageControls {
-  /**
-   * True once the computer refused the read as an older host
-   * (`remote_channel_unavailable`). Any other failure leaves it false, so the
-   * panel keeps its usual state and the next load can retry.
-   */
   readonly hostOutdated: boolean;
-  /** Loads the projection; a second call while one runs joins it. */
   readonly load: () => void;
-  /** Applies a projection a Refresh answered, unless a newer one is held. */
   readonly apply: (projection: RemoteControlProviderUsageProjection) => void;
-  /** Captures the current applied version at manual Refresh start. */
   readonly beginRefresh: () => number;
-  /** Clears stale cached data and triggers bounded retry when a Refresh fails. */
   readonly handleRefreshFailure: (
     error: unknown,
     startedVersion?: number,
@@ -49,11 +35,6 @@ function updatedAtMs(
   return Number.isNaN(ms) ? null : ms;
 }
 
-/**
- * Whether `next` may replace `held`. Parallel refreshes each answer a whole
- * projection, so an older reply never overwrites a newer one; a projection
- * with no readable `updatedAt` applies only when nothing is held.
- */
 function providerUsageSupersedes(
   held: RemoteControlProviderUsageProjection | undefined,
   next: RemoteControlProviderUsageProjection,
@@ -70,12 +51,6 @@ const DEFAULT_AUTO_RETRY_DELAY_MS = 1_000;
 const MIN_AUTO_RETRY_DELAY_MS = 500;
 const MAX_AUTO_RETRY_DELAY_MS = 5_000;
 
-/**
- * Returns the bounded retry delay when a direct `providerUsage.get` or
- * `providerUsage.refresh` call failed with a retryable outage (e.g. a timed-out
- * host source read whose snapshot was withdrawn), or `null` when it should not
- * auto-retry. Always honors an explicit `retry.kind === 'never'` directive.
- */
 function retryableOutageDelayMs(error: unknown): number | null {
   if (typeof error !== 'object' || error === null) return null;
   const failure =
@@ -113,12 +88,10 @@ function retryableOutageDelayMs(error: unknown): number | null {
   );
 }
 
-/**
- * The direct computer's provider quota projection, held per child client and
- * session epoch: a projection read from one computer, or before a drop, never
- * shows for another computer or after the reconnect. One load runs at a time
- * per epoch, and a reply for an epoch that is no longer current is dropped.
- */
+export function isRetryableUsageOutage(error: unknown): boolean {
+  return retryableOutageDelayMs(error) !== null;
+}
+
 export function useDirectProviderUsage({
   child,
   open,
@@ -204,8 +177,6 @@ export function useDirectProviderUsage({
       const current = currentRef.current;
       if (current.child !== from || current.epoch !== fromEpoch) return;
       const previous = currentHeldFor(from, fromEpoch);
-      // Drop any load reply that started before a later failure cleared the
-      // cached projection, and trigger a fresh verified load instead.
       if (
         source === 'load' &&
         startedLoadGeneration !== undefined &&
@@ -214,9 +185,6 @@ export function useDirectProviderUsage({
         if (current.open) startLoadRef.current?.(false);
         return;
       }
-      // After a load/refresh failure withdrew the cached projection, never let
-      // a late manual Refresh reply directly revive potentially retired data;
-      // trigger a fresh verified host `providerUsage.get` read instead.
       if (source === 'refresh' && previous?.cleared === true) {
         if (current.open) startLoadRef.current?.(false);
         return;
@@ -225,8 +193,6 @@ export function useDirectProviderUsage({
         previous !== null &&
         !providerUsageSupersedes(previous.projection, projection)
       ) {
-        // Discarded stale reply must not bump `appliedVersionRef` or cancel
-        // retry/failure clearing for an active load.
         return;
       }
       clearRetryTimer();
@@ -275,10 +241,6 @@ export function useDirectProviderUsage({
         });
         return;
       }
-      // A failing `load` is superseded only by a newer verified `load` — never
-      // by a manual Refresh reply that completed mid-load (which may have
-      // started before a host cutover). Conversely, an older manual Refresh
-      // failure never wipes a newer verified projection accepted after it began.
       if (
         source === 'load' &&
         startedVersion !== undefined &&
@@ -291,20 +253,11 @@ export function useDirectProviderUsage({
         startedVersion !== undefined &&
         appliedVersionRef.current !== startedVersion
       ) {
-        // The projection applied since this Refresh began may come from a load
-        // that started before a host cutover, so it is not proof of current
-        // usage: keep it on screen, but drop any in-flight load and verify
-        // again with a fresh host read, whose failure clears it (CAN-9909).
         loadGenerationRef.current += 1;
         inFlightRef.current = null;
         if (current.open) startLoadRef.current?.(false);
         return;
       }
-      // Current usage could not be verified (for example after the host
-      // withdrew a retired account's snapshot on timeout): invalidate any
-      // earlier in-flight load, clear any cached projection so a retired
-      // account never stays visible, and auto-retry a retryable outage while
-      // the panel remains open.
       loadGenerationRef.current += 1;
       inFlightRef.current = null;
       commitHeld(from, fromEpoch, {
@@ -388,9 +341,6 @@ export function useDirectProviderUsage({
     startLoadRef.current = startLoad;
   }, [startLoad]);
 
-  // Bind Refresh callbacks to the `(child, epoch)` at render time so a late
-  // completion after switching computers or reconnecting never attaches data
-  // or clears state for the newly active computer.
   const apply = useCallback(
     (projection: RemoteControlProviderUsageProjection): void => {
       if (child !== null && currentRef.current.open) {
@@ -415,7 +365,6 @@ export function useDirectProviderUsage({
     startLoad(false);
   }, [startLoad]);
 
-  // Load once per opening of the session.
   useEffect(() => {
     if (child !== null && open) load();
   }, [child, open, epoch, load]);

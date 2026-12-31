@@ -106,10 +106,6 @@ function readBillingRoute(
     : undefined;
 }
 
-/**
- * A run's owner kind from the wire (CAN-7256). Anything but the two literals
- * reads as unknown, and older desktops send none.
- */
 export function projectRemoteControlPipelineOwnerKind(
   value: unknown,
 ): 'personal' | 'organization' | undefined {
@@ -172,18 +168,11 @@ function projectExpansion(
     : undefined;
 }
 
-/**
- * Read a job's dependency ids. An absent (or non-array) value reads as
- * `undefined` so clients keep the single-tier fallback for older desktops; an
- * empty array is preserved, because "this job has no dependencies" is real
- * information the tier computation needs.
- */
 function projectNeeds(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) return undefined;
   return value.filter((entry): entry is string => typeof entry === 'string');
 }
 
-/** Project the canonical pipeline job payload before it reaches UI state. */
 export function projectRemoteControlPipelineRunJobs(
   value: unknown,
 ): RemoteControlPipelineRunJob[] | undefined {
@@ -347,23 +336,6 @@ export function projectRemoteControlPipelinePendingPauses(
   });
 }
 
-// ---------------------------------------------------------------------------
-// Shared pipeline-run row adapter (CAN-2865)
-//
-// `@canopy/ui-app`'s pipeline run rows are modelled on the desktop executor's
-// snake_case `ExecutionSummary` / `ExecutionState`. The portal carries the
-// camelCase, browser-safe `RemoteControlPipelineRun` projection instead. This is the
-// bridge between the two, so the web portal renders the SAME rows the desktop
-// does rather than a reduced twin.
-//
-// Fields the portal genuinely does not carry (`has_plan`, `has_report`,
-// `planId`, `rerun_source_id`) are deliberately left absent: the
-// shared rows gate their plan/report/lineage affordances on exactly those
-// flags, so omitting them hides controls the browser cannot back. This is
-// the point, rather than rendering them permanently disabled.
-// ---------------------------------------------------------------------------
-
-/** The portal run fields this adapter reads. Structural on purpose. */
 export interface RemoteControlPipelineRunLike {
   readonly survival?: WorkerPipelineSurvivalAssessment;
   readonly pausedAt?: string;
@@ -384,11 +356,6 @@ export interface RemoteControlPipelineRunLike {
   readonly pendingPauses?: readonly RemoteControlPipelinePauseCheckpoint[];
 }
 
-/**
- * Portal run status -> the six-state union the shared rows switch on.
- * Unknown/legacy statuses read as `pending` rather than being dropped: a run
- * the browser cannot classify is still a run the user started.
- */
 export function toPipelineRunRowStatus(status: string): PipelineRunStatus {
   switch (status) {
     case 'running':
@@ -412,12 +379,10 @@ export function toPipelineRunRowStatus(status: string): PipelineRunStatus {
   }
 }
 
-/** Stable row id for a portal run. */
 export function pipelineRunRowId(run: RemoteControlPipelineRunLike): string {
   return run.localId ?? run.pipelineLocalId ?? run.pipelineName ?? '';
 }
 
-/** Build the shared `PipelineRunSummary` for one portal run. */
 export function toPipelineRunSummary(
   run: RemoteControlPipelineRunLike,
 ): PipelineRunSummary {
@@ -426,8 +391,6 @@ export function toPipelineRunSummary(
     pipeline_id: run.pipelineId ?? run.pipelineLocalId ?? '',
     pipeline_name: run.pipelineName ?? run.pipelineLocalId ?? 'Workflow',
     status: toPipelineRunRowStatus(run.status),
-    // The portal carries no structured pause/failure reasons yet; an empty
-    // list renders no reason chip, which is honest.
     status_reasons: (run.statusReasons ?? []).map((reason) => ({
       id: reason.id,
       kind: reason.kind,
@@ -442,10 +405,6 @@ export function toPipelineRunSummary(
       ? { parent_execution_id: run.parentExecutionId }
       : {}),
     ...(run.hidden !== undefined ? { hidden: run.hidden } : {}),
-    // `trigger_source` is intentionally omitted. The shared badge is a HOOK
-    // badge and reads `hook_label` / `triggered_at`, neither of which the
-    // portal's coarse `triggerSource` string carries. Synthesizing them would
-    // put a blank badge on every hook-triggered run.
   };
 }
 
@@ -459,18 +418,6 @@ function stepStatusRecord(
   return record;
 }
 
-/**
- * Build the shared `PipelineRunExecutionState` from a portal run's jobs
- * skeleton, so the DAG progress bar renders on web exactly as on desktop.
- *
- * Always returns a state, even for a run with no jobs skeleton (the shared
- * DAG bar collapses itself to an empty element when there are no tiers). That
- * matters beyond the bar: the rows read the ABSENCE of a state as "this run
- * definitely has no rerun replay data" and disable Start over on the strength
- * of it. The portal never carries `inputs_persisted` / `rerun_context`, so
- * web does not know that, and must not claim it. The desktop fails the
- * command closed if the run genuinely cannot replay.
- */
 export function toPipelineRunExecutionState(
   run: RemoteControlPipelineRunLike,
 ): PipelineRunExecutionState {
@@ -534,14 +481,6 @@ export function toPipelineRunExecutionState(
   };
 }
 
-/**
- * Build the shared `PipelineRunDetailView` from a portal run entity.
- *
- * A sibling of {@link toPipelineRunExecutionState}: camelCase wire shape ->
- * the snake_case view model `packages/ui-app` renders. Structural narrowing
- * only — no `as` casts, and every optional field is omitted rather than
- * defaulted so the shared surface can tell "absent" from "empty".
- */
 export function toPipelineRunDetailView(
   run: RemoteControlPipelineRunLike,
 ): PipelineRunDetailView {
@@ -638,10 +577,6 @@ function toPipelineRunDetailPauseField(
   };
 }
 
-/**
- * The pipelines the paired desktop flags as owned by one of its automations
- * (CAN-4551). Each folds into its automation, which the Portal does not list.
- */
 export function automationOwnedPipelineIds(
   pipelines: readonly RemoteControlPipelineSummary[],
 ): ReadonlySet<string> {

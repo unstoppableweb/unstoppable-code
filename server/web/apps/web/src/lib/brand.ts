@@ -47,13 +47,6 @@ let servedBrandsCache: {
   readonly brands: ServedBrands;
 } | null = null;
 
-/**
- * The brands this process serves (CAN-7958). Under
- * `CANOPY_WEB_MARKETING_SITE=off` each loses its `web.marketing` block, the
- * shape a brand without a marketing surface already has; under `on` they are
- * the pack's brands unchanged. Built on first use for each switch value, so
- * `next build` bakes nothing in and per-request cost stays a lookup.
- */
 function servedBrands(): ServedBrands {
   const marketingOn = isMarketingSiteEnabled();
   if (servedBrandsCache?.marketingOn === marketingOn) {
@@ -81,11 +74,6 @@ function servedBrands(): ServedBrands {
   return brands;
 }
 
-/**
- * Whether the marketing switch hides `brandId`'s marketing block: the switch
- * is off and the pack declares one. The served brand no longer shows that,
- * so the sitemap asks here.
- */
 export function isMarketingSwitchedOffFor(brandId: string): boolean {
   if (isMarketingSiteEnabled()) return false;
   const declared = WEB_BRANDS.find((brand) => brand.id === brandId);
@@ -109,7 +97,6 @@ function warnUnknownHostFallback(host: string): void {
   logger.warn('Unknown brand host fell back to default brand', { host });
 }
 
-/** The brand a server-side call with no request and no chat brand acts under. */
 export function getDefaultBrand(): WebBrandRuntime {
   const brands = servedBrands().list;
   const requested = process.env.CANOPY_WEB_DEFAULT_BRAND;
@@ -119,7 +106,6 @@ export function getDefaultBrand(): WebBrandRuntime {
   return match ?? brands.find((brand) => brand.id === 'canopy') ?? brands[0];
 }
 
-/** Resolve a known brand without treating one of its retired hosts as served. */
 export function resolveBrandById(id: string): WebBrandRuntime | null {
   return servedBrands().list.find((brand) => brand.id === id) ?? null;
 }
@@ -145,10 +131,6 @@ export function resolveBrandFromHost(
     return matched;
   }
 
-  // Self-host (CAN-7958): `BETTER_AUTH_URL`'s hostname is the install's own
-  // host, trusted the way `request-origin.ts` already trusts it. Only that one
-  // name; a `www.` variant or a service name needs
-  // `CANOPY_WEB_ALLOW_UNKNOWN_HOST_DEFAULT=true`.
   const selfhostHost = selfhostPublicHostname();
   if (selfhostHost !== null && host.replace(/\.$/, '') === selfhostHost) {
     return getDefaultBrand();
@@ -162,12 +144,6 @@ export function resolveBrandFromHost(
   return null;
 }
 
-/**
- * A brand 404. On gateway ingress the proxy also forces a non-shared cache
- * policy, so `no-store` here is belt-and-braces. It is the only protection on
- * the env-switch backend host if that proxy policy is ever bypassed, and keeps
- * any other shared cache from storing a miss.
- */
 function brandNotFound(): Response {
   return new Response('Not found', {
     status: 404,
@@ -175,14 +151,6 @@ function brandNotFound(): Response {
   });
 }
 
-/**
- * The brand whose page sent `originHeader`, which must be exactly
- * `https://<brand host>`: no path, no port, not a loopback host. Every such
- * origin is in the CORS allowlist (`allowedClientOrigins`), so a brand is only
- * resolved for an origin the browser may read the response from. The
- * allowlist is wider (it also admits `BETTER_AUTH_URL`'s origin); an allowed
- * origin that is not a brand host resolves no brand.
- */
 function resolveBrandFromOrigin(
   originHeader: string | null,
 ): WebBrandRuntime | null {
@@ -204,7 +172,6 @@ function resolveBrandFromOrigin(
   }
 }
 
-/** A brand page that sent a request, with its exact `https://<brand host>` origin. */
 interface RequestingBrandPage {
   brand: WebBrandRuntime;
   origin: string;
@@ -215,16 +182,6 @@ function brandPageFromOrigin(origin: string): RequestingBrandPage | null {
   return brand ? { brand, origin } : null;
 }
 
-/**
- * The page that sent a shared backend API request: its brand and exact origin.
- * Browsers send `Origin` on every CORS request (fetch, EventSource) and every
- * non-GET/HEAD request, so a present `Origin` is authoritative: an unknown,
- * opaque (`null`), or non-exact one resolves none without consulting
- * `Referer`. Only no-cors GET/HEAD requests (`<img>`, download links) omit it;
- * for those the `Referer`'s origin is resolved the same way. The default
- * `strict-origin-when-cross-origin` policy still sends that origin
- * cross-origin; a `no-referrer` page resolves none.
- */
 export function resolveRequestingBrandPage(
   headerSource: Headers,
 ): RequestingBrandPage | null {
@@ -239,24 +196,12 @@ export function resolveRequestingBrandPage(
   }
 }
 
-/**
- * Brand of the page that sent a shared backend API request
- * ({@link resolveRequestingBrandPage}); callers 404 when it resolves none.
- */
 function resolveBrandFromRequestingPage(
   headerSource: Headers,
 ): WebBrandRuntime | null {
   return resolveRequestingBrandPage(headerSource)?.brand ?? null;
 }
 
-/**
- * Brand of the page that started an OAuth sign-in, from the `callbackURL` in
- * Better Auth's stored state. The client sends an absolute callback on the
- * page's own origin, and Better Auth's origin check admits only trusted
- * origins. Only an exact brand origin resolves, as for {@link
- * resolveBrandFromRequestingPage}; a relative or non-brand callback resolves
- * none.
- */
 export function resolveBrandFromOAuthCallbackURL(
   callbackURL: unknown,
 ): WebBrandRuntime | null {
@@ -268,11 +213,6 @@ export function resolveBrandFromOAuthCallbackURL(
   }
 }
 
-/**
- * Brand for an API request, or a 404. The env-switched backend host check uses
- * the first `X-Forwarded-Host` (falling back to Host); gateway ingress itself
- * is decided by `isBackendApiGatewayIngress`.
- */
 export async function requireBrandForRequest(
   requestOrHeaders: Request | Headers,
 ): Promise<WebBrandRuntime | Response> {
@@ -333,22 +273,12 @@ export async function requireBrandForWellKnownRoute(
 ): Promise<WebBrandRuntime | Response> {
   const resolvedParams = await params;
 
-  // The well-known capabilities document is identical for every brand and is a
-  // public, unauthenticated advertisement, so it can be served for any known
-  // brand namespace regardless of which brand owns the request host. Resolving
-  // by namespace host-agnostically lets a desktop build reach
-  // `/.well-known/<its-namespace>` even when it is pointed at a different
-  // brand's cloud host, instead of 404ing on the brand mismatch and silently
-  // breaking every well-known-gated flow (capability discovery, the enforced-
-  // settings re-probe, etc.).
   const routeBrand = findBrandByNamespace(
     resolvedParams.brandNamespace,
     'wellKnownNamespace',
   );
   if (routeBrand) return routeBrand;
 
-  // Namespace omitted or not a known brand: fall back to host-brand resolution
-  // so a genuinely unknown namespace still 404s rather than silently serving.
   const brandOrResponse = await requireBrandForRequest(request);
   if (brandOrResponse instanceof Response) return brandOrResponse;
   if (
@@ -360,12 +290,6 @@ export async function requireBrandForWellKnownRoute(
   return brandOrResponse;
 }
 
-/**
- * Whether a request that reads `headers()` reached the shared backend API host,
- * checked against the raw Host (unlike {@link requireBrandForRequest}, which
- * checks the env-switched backend host against the first `X-Forwarded-Host`,
- * falling back to Host).
- */
 export function isSharedBackendApiHostHeaders(
   currentHeaders: Headers,
 ): boolean {
@@ -375,12 +299,6 @@ export function isSharedBackendApiHostHeaders(
   );
 }
 
-/**
- * Brand for a page render, server action, route, or auth hook that reads
- * `headers()`, or null. Resolved from the raw Host, except on the shared
- * backend API host (the gateway forwards all of `/api/*`), where it comes from
- * the requesting page like {@link requireBrandForRequest}.
- */
 export function resolveBrandForCurrentHeaders(
   currentHeaders: Headers,
 ): WebBrandRuntime | null {
@@ -389,7 +307,6 @@ export function resolveBrandForCurrentHeaders(
     : resolveBrandFromHost(currentHeaders.get('host'));
 }
 
-/** {@link resolveBrandForCurrentHeaders} for the current request, or a 404. */
 export async function getBrandForCurrentRequest(): Promise<WebBrandRuntime> {
   const brand = resolveBrandForCurrentHeaders(await headers());
   if (!brand) {

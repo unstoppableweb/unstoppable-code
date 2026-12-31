@@ -1,15 +1,3 @@
-// ---------------------------------------------------------------------------
-// `core.cost.scope.get` and `core.cost.chat.get` for a cloud task (CAN-6180).
-//
-// A cloud chat is billed per Core message: `syncChatUsage` writes one USAGE
-// ledger row for each priced message, with the chat, the model, Core's USD
-// price and (since CAN-6180) its token counts in the row's metadata. A task
-// is its owner chat plus the tab chats that name it, as `core.chat.task.list`
-// reads it. Every figure here is Core's reported price and billed to AI
-// Credits; nothing is estimated. Cloud workflow runs are billed separately
-// and stay out of these reads.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   CORE_QUERY_DEFINITIONS,
@@ -34,9 +22,7 @@ type ChatRow = ScopeView['chats'][number];
 type Totals = ScopeView['totals'];
 type TaskChat = CloudWorkspaceSummary['chats'][number];
 
-/** One priced debit, as its USAGE ledger row records it. */
 export interface CloudChatUsageRow {
-  /** The Core agent session the debit was billed to. */
   readonly sessionId: string;
   readonly costUsd: number;
   readonly model: string | null;
@@ -48,54 +34,37 @@ export interface CloudChatUsageRow {
     readonly reasoning?: number;
   };
   readonly createdAt: Date;
-  /** True for a turn the LLM proxy billed (`llm_proxy_usage`). */
   readonly proxy?: boolean;
 }
 
-/** A delegated child chat's Core session and the session that started it. */
 export interface DelegatedSession {
   readonly chatId: string;
   readonly sessionId: string;
   readonly parentSessionId: string;
 }
 
-/** Deeper than any delegation tree Core allows; a guard against a cycle. */
 const MAX_DELEGATION_DEPTH = 16;
 
-/** The cloud reads these handlers use; injectable for tests. */
 export interface WebCoreCostReads {
-  /** The caller's visible projects, as `core.workspace.list` reads them. */
   readonly listWorkspaces: (
     userId: number,
   ) => Promise<readonly CloudWorkspaceSummary[]>;
-  /** Each chat's Core agent sessions: its current one and earlier ones. */
   readonly sessions: (
     chats: readonly TaskChat[],
   ) => Promise<ReadonlyMap<string, string>>;
-  /**
-   * The delegated child chats these sessions started in this project: each
-   * child's current Core session and the session that started it.
-   */
   readonly delegates: (
     projectId: string,
     parentSessionIds: readonly string[],
   ) => Promise<readonly DelegatedSession[]>;
-  /** The Core sessions these chats used before a rebuild or continue. */
   readonly earlierSessions: (
     chatIds: readonly string[],
   ) => Promise<readonly { chatId: string; sessionId: string }[]>;
-  /**
-   * When LLM proxy debits began recording their Core session here: the
-   * earliest proxy debit that carries one, or null before the first.
-   */
   readonly stampingSince: () => Promise<Date | null>;
-  /** The USAGE debits billed to these Core sessions, oldest first. */
   readonly usage: (
     sessionIds: readonly string[],
   ) => Promise<readonly CloudChatUsageRow[]>;
 }
 
-/** Reads a finite, non-negative number from ledger metadata, or nothing. */
 function amount(value: unknown): number | undefined {
   const parsed = typeof value === 'string' ? Number(value) : value;
   return typeof parsed === 'number' && Number.isFinite(parsed) && parsed >= 0
@@ -121,21 +90,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * A proxy debit's input tokens without its cached ones. Responses usage
- * counts cached input inside input_tokens, as the proxy records it;
- * Anthropic's counts them apart.
- */
 function uncachedInput(metadata: Record<string, unknown>): number | undefined {
   const input = count(metadata.inputTokens);
   if (input === undefined || metadata.wireApi !== 'responses') return input;
   return Math.max(0, input - (count(metadata.cacheReadInputTokens) ?? 0));
 }
 
-/**
- * A Core-priced message's input tokens without its cached ones. Core reports
- * usage as the AI SDK does: input includes cache reads and writes.
- */
 function uncachedCoreInput(
   tokens: Record<string, unknown>,
 ): number | undefined {
@@ -147,13 +107,6 @@ function uncachedCoreInput(
   );
 }
 
-/**
- * A debit of either cloud chat billing path. `syncChatUsage` bills a
- * message Core priced (`cloud_chat_usage`); the LLM proxy bills a Cowork
- * harness turn as the gateway reports it (`llm_proxy_usage`). Core marks a
- * proxy-billed message and `syncChatUsage` skips it, so the two never bill
- * the same message.
- */
 function toUsageRow(record: LedgerUsageRecord): CloudChatUsageRow | null {
   const metadata = isRecord(record.metadata) ? record.metadata : {};
   const proxy = record.reason === LLM_PROXY_USAGE_REASON;
@@ -187,14 +140,8 @@ function toUsageRow(record: LedgerUsageRecord): CloudChatUsageRow | null {
 const CLOUD_CHAT_USAGE_REASON = 'cloud_chat_usage';
 const LLM_PROXY_USAGE_REASON = 'llm_proxy_usage';
 
-/** A split debit's legs share the base key `debitWithOrgFallback` suffixes. */
 const SPLIT_LEG_SUFFIX = /:(user|org:[0-9]+)$/;
 
-/**
- * One usage row per logical debit, oldest first. A split debit writes a
- * personal leg and an organization leg (`:user`, `:org:<id>`), each with
- * the whole message's metadata, so only its first leg is counted.
- */
 export function toUsageRows(
   records: readonly LedgerUsageRecord[],
 ): CloudChatUsageRow[] {
@@ -216,7 +163,6 @@ export function toUsageRows(
 }
 
 const DEFAULT_READS: WebCoreCostReads = {
-  // Loaded lazily: the cloud services bring the persistence layer.
   listWorkspaces: async (userId) =>
     (await import('@/lib/cloud/cloud-service')).listWorkspaces(userId),
   sessions: async (chats) => {
@@ -225,7 +171,6 @@ const DEFAULT_READS: WebCoreCostReads = {
       owner.set(chat.coreAgentSessionId, chat.externalId);
     if (chats.length === 0) return owner;
     const { prisma } = await import('@/lib/prisma');
-    // A chat keeps its earlier Core sessions after a rebuild or continue.
     const earlier = await prisma.cloudChatCoreSession.findMany({
       where: {
         chat: { externalId: { in: chats.map((chat) => chat.externalId) } },
@@ -243,7 +188,6 @@ const DEFAULT_READS: WebCoreCostReads = {
   delegates: async (projectId, parentSessionIds) => {
     if (parentSessionIds.length === 0) return [];
     const { prisma } = await import('@/lib/prisma');
-    // Delegated child rows are left out of the project listing.
     const children = await prisma.cloudChat.findMany({
       where: {
         delegationClaimedAt: { not: null },
@@ -285,8 +229,6 @@ const DEFAULT_READS: WebCoreCostReads = {
     }));
   },
   stampingSince: async () => {
-    // Once a stamped debit exists the answer never changes, so it is read
-    // once per process. Served by ai_credit_ledger_entries_cloud_chat_session_idx.
     if (stampingStart !== null) return stampingStart;
     const { prisma } = await import('@/lib/prisma');
     const [first] = await prisma.$queryRaw<{ first: Date | null }[]>`
@@ -304,7 +246,6 @@ const DEFAULT_READS: WebCoreCostReads = {
       import('@/lib/prisma'),
       import('../../../generated/client'),
     ]);
-    // Served by ai_credit_ledger_entries_cloud_chat_session_idx.
     const records = await prisma.$queryRaw<LedgerUsageRecord[]>`
       SELECT id, usage_request_id, metadata->>'coreAgentSessionId' AS session_id,
         reason, metadata, created_at
@@ -348,7 +289,6 @@ function emptyTotals(): Totals {
   };
 }
 
-/** Cloud chat work is chat work billed to AI Credits, priced by Core. */
 function addUsage(totals: Totals, row: CloudChatUsageRow): Totals {
   return {
     ...totals,
@@ -381,13 +321,11 @@ function notFound(message: string): WebCoreError {
   });
 }
 
-/** The task's chats, or a refusal when the caller cannot read the task. */
 async function readTask(
   session: WebCoreSession,
   scope: z.output<typeof CostScopeRequestSchema>['scope'],
   reads: WebCoreCostReads,
 ): Promise<{ chats: readonly TaskChat[] }> {
-  // A retained (archived) cloud task is not served yet.
   if (scope.kind !== 'entry') throw notFound('This cost scope was not found.');
   const projectId = scope.projectId.toLowerCase();
   const taskId = scope.worktreeId.toLowerCase();
@@ -397,8 +335,6 @@ async function readTask(
   const chats = (workspace?.chats ?? []).filter(
     (chat) => chat.externalId === taskId || chat.taskChatExternalId === taskId,
   );
-  // A task is a root chat. A foreign or unknown task, or a tab chat's id,
-  // reads as missing, as the chat reads answer it.
   if (
     !chats.some(
       (chat) => chat.externalId === taskId && chat.taskChatExternalId === null,
@@ -408,12 +344,6 @@ async function readTask(
   return { chats };
 }
 
-/**
- * Each Core session billed to the task, with the task chat it counts for:
- * the chats' own sessions and, through every level of delegation, the
- * sessions of the delegated child chats they started, which count for the
- * chat that started the tree.
- */
 async function taskSessions(
   projectId: string,
   chats: readonly TaskChat[],
@@ -439,7 +369,6 @@ async function taskSessions(
       rootOf.set(child.chatId, chatId);
       counted(child.sessionId, chatId);
     }
-    // A continued delegate keeps its earlier sessions, as a task chat does.
     for (const link of await reads.earlierSessions([...rootOf.keys()])) {
       const chatId = rootOf.get(link.chatId);
       if (chatId !== undefined) counted(link.sessionId, chatId);
@@ -451,16 +380,6 @@ async function taskSessions(
 
 let stampingStart: Date | null = null;
 
-/**
- * The day each chat's cost is observed from, for the chats whose history may
- * be partial (CAN-6668). LLM proxy debits only record their Core session since
- * #9190, so proxy turns a chat had before that can't be tied to it. A chat
- * created after stamping began is whole; any older chat, or every chat when
- * the start can't be read, reads "since" its first counted proxy turn, else
- * the day stamping began, else today. Nothing is estimated: a Cowork key's
- * running total can't prove an older chat whole, since it also keeps
- * never-billed estimates and restarts at zero when an expired key is re-minted.
- */
 async function partialChats(
   chats: readonly TaskChat[],
   owner: ReadonlyMap<string, string>,
@@ -552,7 +471,6 @@ export async function getWebCoreCostScope(
     updatedAt: latest ? latest.toISOString() : null,
     building: false,
     ...(coverageStart === undefined ? {} : { coverageStart }),
-    // The ledger keeps every row; this is the longest window the view names.
     retentionDays: 90,
     totals: usage.reduce(addUsage, emptyTotals()),
     chats: rows,
@@ -561,11 +479,6 @@ export async function getWebCoreCostScope(
   };
 }
 
-/**
- * The `detail` values core.cost.chat.get serves, as the manifest declares
- * them (CAN-6941). A cloud chat's breakdown needs the per-turn detail Core
- * keeps; until the ledger carries it, only the summary row is served.
- */
 export const WEB_CORE_COST_CHAT_DETAILS: readonly ('summary' | 'full')[] = [
   'summary',
 ];
@@ -575,7 +488,6 @@ export async function getWebCoreCostChat(
   params: z.output<typeof CostChatRequestSchema>,
   reads: WebCoreCostReads = DEFAULT_READS,
 ): Promise<ChatView> {
-  // An omitted detail means `full`.
   if (
     !WEB_CORE_COST_CHAT_DETAILS.includes(params.detail ?? 'full') ||
     params.subagentId !== undefined
@@ -614,9 +526,6 @@ export async function getWebCoreCostChat(
   };
 }
 
-// No `available` gate (CAN-6180 decision 5, no new flag): these read only
-// the caller's own cloud tasks, which the connection route already serves
-// behind the cloud surface gate, as the chat reads do.
 export const WEB_CORE_COST_OPERATIONS = {
   'core.cost.scope.get': defineWebCoreOperation(
     'core.cost.scope.get',

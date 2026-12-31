@@ -37,7 +37,6 @@ export async function listTeamsForMembership(
     ],
     take: query.limit,
   });
-  // The member count is for the share panel's People with access (CAN-8242).
   return teams.map((team) => ({
     ...toOrganizationTeamApiItem(team),
     memberCount: team._count.users,

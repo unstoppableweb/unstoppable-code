@@ -1,14 +1,3 @@
-// ---------------------------------------------------------------------------
-// The Slack reply worker's binding to the channel core (CAN-9003).
-//
-// Maps the Slack worker's injected dependencies (`SlackReplyDeps`: the store
-// over `channel_dispatches` and its tracked updates, the resolver, the
-// bot token and the Slack Web API) onto the core's `ChannelReplyBinding`.
-// Slack keeps its own stores, post keys, log names and copy, and tracks its
-// work while its waker runs. Nothing here touches Prisma, Pub/Sub or Remote
-// Control: those arrive inside the deps.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { SLACK_OWNER_MENTION_TOKEN } from '@canopy/protocol/remote-control/channels';
 import type { ChannelReplyRow } from '@/lib/messaging-channels/core/ports';
@@ -46,7 +35,6 @@ import type { SlackReplyRow } from '@/lib/slack/reply-store';
 import { slackAttributionOwner, slackReplyEgress } from './egress';
 import { cardBase, cardText } from './text';
 
-/** A Slack mapping row as the core reads it. */
 export function slackReplyRowOf(
   row: SlackReplyRow,
 ): ChannelReplyRow<SlackReplyRow> {
@@ -88,7 +76,6 @@ export function slackReplyRowOf(
   };
 }
 
-/** The core key for a Slack reply job. */
 export function slackReplyKeyOf(
   job: SlackReplyJob | null,
 ): SlackEventKey | null {
@@ -101,7 +88,6 @@ function surfaceOf(row: SlackReplyRow): 'thread' | 'dm' {
   return row.source === 'direct_message' ? 'dm' : 'thread';
 }
 
-/** The Slack worker's dependencies as the core's reply binding. */
 export function slackReplyBinding(
   deps: SlackReplyDeps,
 ): ChannelReplyBinding<
@@ -190,7 +176,6 @@ export function slackReplyBinding(
         store.nextTrackedBoundary(chatId, sentAt),
     },
     trackingEnabled: deps.trackingEnabled === true,
-    // An ambient row's owner (CAN-9801), else the sender.
     resolve: (row) =>
       deps.resolve({
         appId: row.native.appId,
@@ -202,12 +187,9 @@ export function slackReplyBinding(
         slackUserId: row.native.owner?.userId ?? row.native.senderUserId,
         enterpriseId: row.native.enterpriseId,
       }),
-    // The gate reads off or unavailable: retry, never read the computer.
     isGateRefusal: (reason) =>
       reason === 'not_enabled' || reason === 'slack_unavailable',
     openSession: (input) => deps.openSession(input),
-    // The owner's line is looked up here, before any post is reserved, so
-    // a post's send never waits on Slack for a name (CAN-9800).
     credential: async (row) => {
       const token = await deps.botToken(row.native.teamId, row.native.appId);
       if (token !== null) {
@@ -231,15 +213,9 @@ export function slackReplyBinding(
       render: (markdown, budget) => formatSlackReplyBody(markdown, budget),
       truncationNote: () => truncationNoteText(deps.copy),
       handoffNote: (title) => handoffNoteText(deps.copy, title),
-      // The attribution line names whose agent answers, so only a post
-      // that needs the sender to act mentions them.
       prefix: () => '',
       attentionPrefix: (row) =>
         attentionPrefix(row.native.senderUserId, surfaceOf(row.native)),
-      // The owner's id comes from the row, never from the answer: only the
-      // token is replaced, so the answer can't mention anyone else. Only its
-      // first use pings the owner; a token echoed again stays plain text. On
-      // a row that isn't ambient the sender is the owner.
       addressOwner: (row, text) =>
         text.replace(
           SLACK_OWNER_MENTION_TOKEN,

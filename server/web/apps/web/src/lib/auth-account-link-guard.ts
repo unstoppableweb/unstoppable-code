@@ -17,7 +17,6 @@ import { invalidateCredentialChallenges } from './auth/email-otp-delivery';
 import { lockAuthEmail } from './auth/security-state';
 import { emailAuthRequestState } from './auth/email-auth-request-state';
 
-/** Permit pending credentials to recover only through verified same-email proof. */
 export const validatePendingCredentialOAuthLink: NonNullable<
   NonNullable<BetterAuthOptions['user']>['validateUserInfo']
 > = async ({ user, source }): Promise<void | { error: string }> => {
@@ -38,7 +37,6 @@ export const validatePendingCredentialOAuthLink: NonNullable<
   }
 };
 
-/** The account insert and credential invalidation share one database commit. */
 export function guardedAuthAdapter(options: BetterAuthOptions): DBAdapter {
   function build(tx?: Prisma.TransactionClient): DBAdapter {
     const base = prismaAdapter(tx ?? prisma, { provider: 'postgresql' })(
@@ -76,11 +74,6 @@ export function guardedAuthAdapter(options: BetterAuthOptions): DBAdapter {
           typeof input.data.identifier === 'string' &&
           (input.data.identifier.startsWith('2fa-') ||
             input.data.identifier.startsWith('trust-device-'));
-        // The 2FA plugin creates its challenge after it removes the temporary
-        // signin session. Revalidate proof under the same lock as reset so a
-        // reset between those two writes cannot leave a stale-password proof.
-        // Sessions minted outside a Better Auth request (the auth-link
-        // consume route) carry no password proof, so there is none to check.
         if (
           (input.model === 'session' || credentialChallenge) &&
           (await hasRequestState())
@@ -146,9 +139,6 @@ export function guardedAuthAdapter(options: BetterAuthOptions): DBAdapter {
             const context = await getCurrentAuthContext();
             const path = context?.path ?? '';
             const provider = input.data.providerId;
-            // These paths are reached only after Better Auth has validated
-            // provider proof. Explicit linking of a different email is denied
-            // for pending credential accounts rather than treating it as proof.
             if (
               !(
                 path.startsWith('/callback/') ||
@@ -176,8 +166,6 @@ export function guardedAuthAdapter(options: BetterAuthOptions): DBAdapter {
               userId,
               current.email,
             );
-            // OAuth's normal account-created hook now owns this signup. A
-            // later reset must not replay the abandoned credential signup.
             await transaction.credentialSignupCompletion.deleteMany({
               where: { userId, completedAt: null },
             });

@@ -9,13 +9,6 @@ import {
 import type { StatusGlyphState } from '@canopy/ui-shared/lib/status-glyph';
 import { formatRunClock, formatRunDay } from '../../workflows/workflow-time';
 
-/*
- * The Work panel's pure model: which items a filter shows, how they group
- * by the day they last changed, and the one mapping from an item's status
- * to its word and status glyph.
- */
-
-/** The panel's filter. Done means every closed status. */
 export type BotWorkFilter = 'all' | 'open' | 'done';
 
 export const BOT_WORK_FILTERS: readonly BotWorkFilter[] = [
@@ -33,7 +26,6 @@ const GLYPHS: Readonly<Record<BotWorkStatus, StatusGlyphState>> = {
   stopped: 'cancelled',
 };
 
-/** The word and status glyph an item's status shows as. */
 export function botWorkStatusView(status: BotWorkStatus): {
   readonly word: string;
   readonly glyph: StatusGlyphState;
@@ -41,7 +33,6 @@ export function botWorkStatusView(status: BotWorkStatus): {
   return { word: BOT_WORK_STATUS_WORDS[status], glyph: GLYPHS[status] };
 }
 
-/** The items a filter shows, the most recently changed first. */
 export function filterBotWork(
   items: readonly BotWorkItem[],
   filter: BotWorkFilter,
@@ -58,12 +49,10 @@ export function filterBotWork(
 }
 
 export interface BotWorkDayGroup {
-  /** `Today`, `Yesterday`, then `Thu, Dec 17`. */
   readonly label: string;
   readonly items: readonly BotWorkItem[];
 }
 
-/** Items grouped by the local day they last changed, newest first. */
 export function groupBotWorkByDay(
   items: readonly BotWorkItem[],
   now: number,
@@ -81,7 +70,6 @@ export function groupBotWorkByDay(
   return groups;
 }
 
-/** A time as the panel shows it: `Today, 3:00 PM`, `Thu, Dec 17, 9:02 AM`. */
 export function formatBotWorkTime(
   iso: string,
   now: number,
@@ -92,10 +80,8 @@ export function formatBotWorkTime(
   return `${formatRunDay(at, now, locale)}, ${formatRunClock(at, locale)}`;
 }
 
-/** Updates the item view shows before "Show N earlier updates". */
 export const BOT_WORK_VISIBLE_UPDATES = 5;
 
-/** An item's updates newest first, split at what shows by default. */
 export function botWorkProgress(updates: readonly BotWorkUpdate[]): {
   readonly shown: readonly BotWorkUpdate[];
   readonly earlier: readonly BotWorkUpdate[];
@@ -107,12 +93,10 @@ export function botWorkProgress(updates: readonly BotWorkUpdate[]): {
   };
 }
 
-/** Whether any item waits on the person (the header's dot). */
 export function botWorkNeedsYou(items: readonly BotWorkItem[]): boolean {
   return items.some((item) => item.status === 'needs_you');
 }
 
-/** A `HH:MM` local time as a clock label: `9:00 AM`. */
 export function formatBotClockTime(value: string, locale?: string): string {
   const [hours = '0', minutes = '0'] = value.split(':');
   const at = new Date(2026, 0, 5, Number(hours), Number(minutes)).getTime();
@@ -132,7 +116,6 @@ function sameDays(
   );
 }
 
-/** Days as words: `Weekdays`, `Weekends`, `Every day`, or `Mon, Wed, Fri`. */
 export function formatBotActiveDays(
   days: readonly number[],
   locale?: string,
@@ -141,17 +124,12 @@ export function formatBotActiveDays(
   if (sameDays(days, WEEKDAYS)) return 'Weekdays';
   if (sameDays(days, WEEKEND)) return 'Weekends';
   const short = new Intl.DateTimeFormat(locale, { weekday: 'short' });
-  // Monday first; 2026-01-04 is a Sunday.
   return [...days]
     .sort((left, right) => ((left + 6) % 7) - ((right + 6) % 7))
     .map((day) => short.format(new Date(2026, 0, 4 + day)))
     .join(', ');
 }
 
-/**
- * When a Bot may check in, as a sentence: `Weekdays, 9:00 AM to 6:00 PM.`,
- * or `Any time.` with no active hours.
- */
 export function formatBotActiveHours(
   hours: BotActiveHours | null,
   locale?: string,

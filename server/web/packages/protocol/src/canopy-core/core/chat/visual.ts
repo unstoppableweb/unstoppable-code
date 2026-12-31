@@ -4,24 +4,24 @@ import { CanopyRequestMetadataSchema } from '../../common';
 import {
   defineCanopyInstruction,
   defineCanopyInstructionRegistry,
+  defineCanopyQuery,
+  defineCanopyQueryRegistry,
 } from '../../definitions';
 import {
   CanopyWorkspaceScopeSchema,
   CanopyErrorPayloadSchema,
   CanopyQueryRetryDirectiveSchema,
+  inherentOperationErrorSchema,
   keyedOperationErrorSchema,
 } from '../shared';
+import { CORE_CHAT_SCOPE_GRANTS } from './scope';
 
-// These limits mirror `@canopy/agent-transcript/lib/visual-ref`, which
-// depends on this package; a drift test there keeps them equal.
 const VISUAL_PREPARED_MAX_BYTES = 4 * 1024 * 1024;
 const VISUAL_TITLE_MAX_LENGTH = 120;
 const VISUAL_MIN_HEIGHT = 80;
 const VISUAL_MAX_HEIGHT = 2000;
 const VISUAL_HEIGHTS_MAX_ENTRIES = 32;
-/** Largest raw byte range one read returns. */
 export const CORE_CHAT_VISUAL_READ_MAX_LIMIT = 1_048_576;
-/** Base64 length of a full-size range. */
 const MAX_BASE64_LENGTH = Math.ceil(CORE_CHAT_VISUAL_READ_MAX_LIMIT / 3) * 4;
 
 const ordinal = z.number().int().nonnegative();
@@ -104,12 +104,10 @@ export type CoreChatVisualReadParams = z.output<
 >;
 
 export const CoreChatVisualReadResultSchema = z.object({
-  /** Base64 of the raw bytes `[offset, offset + length)`. */
   data: z.string().max(MAX_BASE64_LENGTH),
   offset: ordinal.max(VISUAL_PREPARED_MAX_BYTES),
   length: ordinal.max(CORE_CHAT_VISUAL_READ_MAX_LIMIT),
   byteLength: ordinal.max(VISUAL_PREPARED_MAX_BYTES),
-  /** Digest of the whole document, for verifying the reassembled bytes. */
   sha256,
 });
 export type CoreChatVisualReadResult = z.output<
@@ -126,7 +124,59 @@ export const CoreChatVisualReadErrorSchema = CanopyErrorPayloadSchema.extend({
   retry: CanopyQueryRetryDirectiveSchema,
 });
 
-/** ShowVisual writes into the calling chat's transcript staging (CAN-5996). */
+export const CoreChatVisualFindParamsSchema = z.strictObject({
+  scope: CanopyWorkspaceScopeSchema.safeExtend({
+    workspaceId: safeId,
+    worktreeId: safeId,
+    chatId: safeId,
+  }),
+  match: z.discriminatedUnion('kind', [
+    z.strictObject({
+      kind: z.literal('anchor'),
+      messageId: z.string().min(1).max(512),
+      toolUseId: z.string().min(1).max(512),
+    }),
+    z.strictObject({
+      kind: z.literal('visual'),
+      visualId: CoreChatVisualReferenceSchema.shape.visualId,
+    }),
+  ]),
+});
+export type CoreChatVisualFindParams = z.output<
+  typeof CoreChatVisualFindParamsSchema
+>;
+
+export const CoreChatVisualFindResultSchema = z.strictObject({
+  visual: z
+    .strictObject({
+      messageId: z.string().min(1).max(512),
+      toolUseId: z.string().min(1).max(512),
+      reference: CoreChatVisualReferenceSchema,
+    })
+    .nullable(),
+});
+export type CoreChatVisualFindResult = z.output<
+  typeof CoreChatVisualFindResultSchema
+>;
+
+export const CORE_CHAT_VISUAL_FIND_QUERY_DEFINITIONS =
+  defineCanopyQueryRegistry('core', {
+    'core.chat.visual.find': defineCanopyQuery({
+      plane: 'core',
+      domain: 'chat',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: ['core.chat.read', CORE_CHAT_SCOPE_GRANTS.host],
+      params: CoreChatVisualFindParamsSchema,
+      result: CoreChatVisualFindResultSchema,
+      error: inherentOperationErrorSchema([
+        'core.chat.visual.find.invalidState',
+        'core.chat.visual.find.notFound',
+      ]),
+    }),
+  });
+
 export const CORE_CHAT_VISUAL_STAGE_GRANTS = {
   write: 'core.chat.write',
 } as const;
@@ -136,11 +186,6 @@ const visualId = z
   .regex(/^vis_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
 const recipientId = z.string().min(1).max(512);
 
-/**
- * A prepared visual for the calling chat. The host supplies `recipient` from
- * the calling session, never from tool input; the HTML is the prepared
- * document ShowVisual built, which the staging store re-checks.
- */
 export const CoreChatVisualStageParamsSchema = z.strictObject({
   recipient: z.strictObject({
     workspaceId: recipientId,
@@ -183,7 +228,6 @@ export type CoreChatVisualStageResult = z.output<
   typeof CoreChatVisualStageResultSchema
 >;
 
-// Served by the desktop dispatcher and daemon chat host, outside the web registry.
 export const CORE_CHAT_VISUAL_STAGE_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.chat.visual.stage': defineCanopyInstruction({

@@ -1,10 +1,3 @@
-// ---------------------------------------------------------------------------
-// The cloud transcript's order, shared by the v2 presentation and the web
-// core's transcript page (CAN-4157). Pure, with no runtime imports, so server
-// code can use it.
-// ---------------------------------------------------------------------------
-
-/** The fields of a message the transcript order reads. */
 interface OrderedMessage {
   readonly id: string;
   readonly seq: number;
@@ -12,7 +5,6 @@ interface OrderedMessage {
   readonly historySegment?: number;
 }
 
-/** The fields of a turn the transcript order reads. */
 interface OrderedTurn {
   readonly turnId: string;
   readonly status: string;
@@ -26,18 +18,12 @@ export function compareDecimal(left: string, right: string): number {
   return leftValue < rightValue ? -1 : leftValue > rightValue ? 1 : 0;
 }
 
-/**
- * The session of a chained transcript a row comes from (REG-3022 C3): 0 for
- * the current session, negative for earlier ones. Sequences and queue orders
- * restart in every session, so rows order by session first.
- */
 export function historySegmentOf(row: {
   readonly historySegment?: number;
 }): number {
   return row.historySegment ?? 0;
 }
 
-/** Transcript order: session, then Core's sequence, then id. */
 export function compareMessages(
   left: OrderedMessage,
   right: OrderedMessage,
@@ -57,11 +43,6 @@ export function compareTurns(left: OrderedTurn, right: OrderedTurn): number {
   );
 }
 
-/**
- * The transcript: messages of no listed turn first, then each turn's in turn
- * order, so an answer follows its own prompt even when Core wrote a later
- * prompt first. A queued turn's messages show in the queue, not here.
- */
 export function orderConversationMessages<M extends OrderedMessage>(
   turns: readonly OrderedTurn[],
   messages: readonly M[],
@@ -86,8 +67,6 @@ export function orderConversationMessages<M extends OrderedMessage>(
       (messagesByTurn.get(turn.turnId) ?? []).sort(compareMessages),
     );
   const ordered = [...unowned.sort(compareMessages), ...owned];
-  // A chained transcript (REG-3022 C3) reads session by session, oldest
-  // first, each in that order; a chat on one session is unchanged.
   const segments = [
     ...new Set(ordered.map((message) => message.historySegment ?? 0)),
   ].sort((left, right) => left - right);
@@ -98,10 +77,6 @@ export function orderConversationMessages<M extends OrderedMessage>(
       );
 }
 
-/**
- * The rows of the turns Core still has queued or running, which a snapshot
- * returns apart from its history window and its `historyCount` (REG-3112).
- */
 export function outstandingRowIds(
   turns: readonly Pick<OrderedTurn, 'turnId' | 'status'>[],
   messages: readonly Pick<OrderedMessage, 'id' | 'turnId'>[],

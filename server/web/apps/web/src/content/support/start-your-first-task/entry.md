@@ -2,7 +2,7 @@
 title: 'Start your first task'
 description: 'Describe the work, let an agent do it in its own worktree, review the changes, open a pull request, then archive or delete the worktree.'
 date: 2026-10-19
-updated: 2026-12-17
+updated: 2026-12-28
 author: drew-steadman
 category: getting-started
 keywords:
@@ -22,6 +22,7 @@ A task is a piece of work you hand to an agent, such as a bug fix or a new featu
 
 - **Code projects only.** In Work in Unstoppable Code, a task runs as a chat without a worktree.
 - Install the desktop app. See [Install the desktop app](/support/getting-started/install-the-app).
+- Connect a model for the agent to run on. See [Connect your AI models](/support/agents-and-models/connect-claude-codex-or-a-local-model).
 - Add a Code project. See [Start your first project](/support/getting-started/start-your-first-project).
 
 ## Describe the task
@@ -61,8 +62,12 @@ When you're done, open the worktree's menu in the sidebar and choose one:
 
 Archive asks you to confirm first. Delete asks too when the worktree still has changes.
 
+When a pull request merges, the app can delete the worktree for you. **Delete on merge** is on by default for worktrees with one repository. It waits until the worktree is idle, and you can restore the worktree for a limited time. It keeps the worktree if you changed files or added commits after the merged version, or if a repeating schedule runs in that worktree. Files that git ignores, such as `.env.local`, don't count as changes, and a restored worktree may not have them. Copy any you need somewhere else first. To turn it off, open **Settings**, select **Git**, and turn off **Delete on merge**.
+
 To bring a worktree back, select **Archived and deleted** under your project in the sidebar, open the worktree, and select **Restore**.
 
 ## Next steps
 
-To control what the agent may do without asking, see [Choose an approval mode](/support/privacy-and-security/choose-an-approval-mode). For the terms used here, see the [Glossary](/support/getting-started/glossary).
+- [Feature guide](/support/getting-started/feature-guide), to see what else the app can do.
+- [Choose an approval mode](/support/privacy-and-security/choose-an-approval-mode), to control what the agent may do without asking.
+- [Glossary](/support/getting-started/glossary), for the terms used here.

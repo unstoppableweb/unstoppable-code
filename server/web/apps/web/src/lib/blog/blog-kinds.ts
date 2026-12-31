@@ -1,23 +1,14 @@
 import type { BlogPost } from '@/lib/blog/blog-schema';
 
-/**
- * What a post is, derived from its tags so authors add nothing new. Checked in
- * order, so every post has exactly one kind: a comparison tagged `education`
- * is still a comparison.
- */
 export type BlogPostKind = 'comparison' | 'guide' | 'product-update';
 
 interface BlogPostKindInfo {
   readonly kind: BlogPostKind;
-  /** The `?type=` value that filters to this kind. */
   readonly param: string;
-  /** Plural, for filters and headings. */
   readonly label: string;
-  /** Singular, for a post's own label. */
   readonly singular: string;
 }
 
-/** Filter and browse order. */
 export const BLOG_POST_KINDS: readonly BlogPostKindInfo[] = [
   { kind: 'guide', param: 'guides', label: 'Guides', singular: 'Guide' },
   {
@@ -48,7 +39,6 @@ export function blogPostKindInfo(kind: BlogPostKind): BlogPostKindInfo {
   return info;
 }
 
-/** The kind a `?type=` parameter names, or undefined for anything else. */
 export function parseBlogKindParam(
   value: string | readonly string[] | undefined,
 ): BlogPostKind | undefined {
@@ -63,7 +53,6 @@ export function blogPostsOfKind(
   return posts.filter((post) => blogPostKind(post) === kind);
 }
 
-/** Posts per kind, every kind present even at zero. */
 export function blogKindCounts(
   posts: readonly Pick<BlogPost, 'tags'>[],
 ): Record<BlogPostKind, number> {

@@ -1,30 +1,3 @@
-// ---------------------------------------------------------------------------
-// Cloud Environments (CAN-6215, plan CP-27): the public and secret variables
-// cloud workflow runs receive, at user, organization and project scope. One
-// scope's list mirrors one desktop environment's variables
-// (`EnvironmentDefinition.variables`): each is public or secret.
-//
-// - At rest: the whole list is one envelope (`lib/crypto/envelope-encryption`,
-//   the web's audited AES-256-GCM pattern), its AAD bound to the scope key
-//   and the revision, public values included.
-// - On read: a secret's value is never returned; its slot's `ssr1_`
-//   reference stands in for it (the CAN-4411 reference scheme desktop
-//   replies use), and saving the reference back keeps the stored value.
-// - Who: the caller's own user scope; an organization's to its members, and
-//   to its owners and admins for writes; a project's to whoever owns it (the
-//   person for a Personal project, the organization's members to read and
-//   owners and admins to write for an organization's).
-//
-// `resolveCloudRunEnvironment` layers the scopes for one run: the run
-// owner's scope (the person for a Personal run, the organization for an
-// organization's), then its project's when the project has the same owner.
-// A person's own variables never reach an organization's run.
-//
-// This is the first slice of CAN-672's hosted secrets, not a separate vault:
-// the store sits behind `CloudEnvironmentStore`, and the vault replaces it
-// without changing references, bindings or the runner.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
@@ -47,14 +20,12 @@ import {
 import { refuse, type WebCoreError } from '@/lib/web-core/operations';
 import { Prisma } from '../../../generated/client';
 
-/** A variable as the store holds it, decrypted: plaintext in memory only. */
 export interface CloudEnvironmentVariable {
   readonly key: string;
   readonly secret: boolean;
   readonly value: string;
 }
 
-/** A scope the caller may use, with its owner row. */
 export type ResolvedCloudEnvironmentScope =
   | {
       readonly kind: 'user';
@@ -72,7 +43,6 @@ export type ResolvedCloudEnvironmentScope =
       readonly cloudWorkspaceId: number;
     };
 
-/** A stored row: ciphertext and counts, never a value. */
 export interface CloudEnvironmentRow {
   readonly scopeKey: string;
   readonly revision: number;
@@ -90,13 +60,8 @@ export interface CloudEnvironmentRowWrite {
   readonly now: Date;
 }
 
-/** Where scopes are kept; Postgres outside tests. */
 export interface CloudEnvironmentStore {
   read(scopeKey: string): Promise<CloudEnvironmentRow | null>;
-  /**
-   * Writes the row at `expectedRevision + 1` only while it is at
-   * `expectedRevision` (0: not yet saved); null when it was not.
-   */
   write(
     scope: ResolvedCloudEnvironmentScope,
     expectedRevision: number,
@@ -104,23 +69,18 @@ export interface CloudEnvironmentStore {
   ): Promise<CloudEnvironmentRow | null>;
 }
 
-/** The caller facts scope checks read; the web core session supplies them. */
 export interface CloudEnvironmentCaller {
   readonly userId: number;
   readonly userExternalId: string;
 }
 
-/** Who owns a cloud project, by external ids. */
 export interface CloudProjectOwner {
   readonly cloudWorkspaceId: number;
   readonly ownerUserExternalId: string;
-  /** Null for a Personal project. */
   readonly ownerOrganizationExternalId: string | null;
 }
 
-/** Ownership and membership reads; Postgres outside tests. */
 export interface CloudEnvironmentDirectory {
-  /** The caller's role in an organization that is not deleted, or null. */
   organizationRole(
     userId: number,
     organizationExternalId: string,
@@ -134,7 +94,6 @@ export interface CloudEnvironmentDirectory {
 const AAD_KIND = 'cloud-environment';
 const STORED_SECRET_REF_PREFIX = 'ssr1_';
 const STORED_SECRET_DOMAIN = 'canopy.stored-secret.v1';
-/** The stored-secret family cloud Environment secrets bind under (CAN-5067). */
 export const CLOUD_ENVIRONMENT_SECRET_FAMILY = 'environment';
 
 const StoredVariablesSchema = z
@@ -147,7 +106,6 @@ const StoredVariablesSchema = z
   )
   .max(256);
 
-/** The scope key a scope is stored, encrypted and referenced under. */
 export function cloudEnvironmentScopeKey(
   scope: CloudEnvironmentScope,
   caller: Pick<CloudEnvironmentCaller, 'userExternalId'>,
@@ -162,12 +120,6 @@ export function cloudEnvironmentScopeKey(
   }
 }
 
-/**
- * The reference that stands in for a secret: the CAN-4411 `ssr1_` digest of
- * the family, the record (the scope key) and the slot (the variable name),
- * exactly as desktop's `storedSecretRef` computes it. It names the slot only:
- * it reveals nothing about the value and is not a capability.
- */
 export function cloudEnvironmentSecretRef(
   scopeKey: string,
   key: string,
@@ -202,7 +154,6 @@ function storageUnavailable(cause: unknown): WebCoreError {
   );
 }
 
-/** Decrypts a row; a row that fails to decrypt is never shown or used. */
 export function openCloudEnvironmentRow(
   row: CloudEnvironmentRow,
 ): readonly CloudEnvironmentVariable[] {
@@ -246,20 +197,17 @@ function viewOf(
   return {
     scope,
     revision: row?.revision ?? 0,
-    variables: variables.map(
-      (variable): CloudEnvironmentVariableView => ({
-        key: variable.key,
-        secret: variable.secret,
-        // An empty secret stays empty, as desktop shows it.
-        value:
-          variable.secret && variable.value.length > 0
-            ? {
-                kind: 'stored-secret',
-                ref: cloudEnvironmentSecretRef(scopeKey, variable.key),
-              }
-            : variable.value,
-      }),
-    ),
+    variables: variables.map((variable): CloudEnvironmentVariableView => ({
+      key: variable.key,
+      secret: variable.secret,
+      value:
+        variable.secret && variable.value.length > 0
+          ? {
+              kind: 'stored-secret',
+              ref: cloudEnvironmentSecretRef(scopeKey, variable.key),
+            }
+          : variable.value,
+    })),
     updatedAt: row?.updatedAt.toISOString() ?? null,
   };
 }
@@ -278,10 +226,6 @@ function scopeNotFound(): WebCoreError {
   });
 }
 
-/**
- * The caller's organization row id when they may use its scope: members read,
- * owners and admins write.
- */
 async function organizationScopeId(
   caller: CloudEnvironmentCaller,
   organizationExternalId: string,
@@ -297,7 +241,6 @@ async function organizationScopeId(
   return membership.organizationId;
 }
 
-/** A project's row id when the caller may use its scope, as its owner allows. */
 async function projectScopeId(
   caller: CloudEnvironmentCaller,
   projectId: string,
@@ -321,11 +264,6 @@ async function projectScopeId(
   return owner.cloudWorkspaceId;
 }
 
-/**
- * The scope the caller may read (`read`) or change (`write`), or a refusal.
- * A scope the caller can't see answers `scopeNotFound`, so its existence is
- * not revealed; one they can see but not change answers `forbidden`.
- */
 export async function resolveCloudEnvironmentScope(
   caller: CloudEnvironmentCaller,
   scope: CloudEnvironmentScope,
@@ -367,7 +305,6 @@ export interface CloudEnvironmentDeps {
   readonly now?: () => Date;
 }
 
-/** `core.cloudEnvironment.get`: the scope's variables, secrets by reference. */
 export async function getCloudEnvironment(
   caller: CloudEnvironmentCaller,
   scope: CloudEnvironmentScope,
@@ -400,7 +337,6 @@ async function readRow(
   }
 }
 
-/** The plaintext list a save asks for, with references resolved to the stored values. */
 function requestedVariables(
   scopeKey: string,
   params: CloudEnvironmentSaveParams,
@@ -446,11 +382,6 @@ function sameVariables(
   );
 }
 
-/**
- * Whether a run could carry these variables: its public ones as the launch's
- * `env` and its secret ones as its `secretEnv`, each within the host's
- * environment limits (count and size, no NUL).
- */
 export function cloudRunEnvironmentFits(
   variables: Iterable<CloudEnvironmentVariable>,
 ): boolean {
@@ -472,11 +403,6 @@ function revisionConflict(): WebCoreError {
   );
 }
 
-/**
- * `core.cloudEnvironment.save`: replaces the scope's list under
- * compare-and-swap. A save whose list is already stored answers it whatever
- * revision it expected, so a resend after a lost reply changes nothing.
- */
 export async function saveCloudEnvironment(
   caller: CloudEnvironmentCaller,
   params: CloudEnvironmentSaveParams,
@@ -518,20 +444,10 @@ export async function saveCloudEnvironment(
   return viewOf(params.scope, resolved.scopeKey, written, requested);
 }
 
-// ---------------------------------------------------------------------------
-// One run's environment.
-
-/** A variable a run receives, with the scope that supplied it. */
 export interface CloudRunVariable extends CloudEnvironmentVariable {
   readonly scopeKey: string;
 }
 
-/**
- * The variables one run receives, by name: the owner's scope, then its
- * project's when the project has the same owner; a later scope's variable
- * replaces an earlier one of the same name, secret or not. A row that fails
- * to decrypt refuses the run rather than running without it.
- */
 export async function resolveCloudRunEnvironment(input: {
   readonly owner: OperationOwner;
   readonly projectId?: string | null;
@@ -582,9 +498,6 @@ function projectOwnedBy(
       owner.id.toLowerCase()
   );
 }
-
-// ---------------------------------------------------------------------------
-// Postgres.
 
 function rowOf(row: {
   scopeKey: string;

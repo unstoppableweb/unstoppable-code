@@ -1,7 +1,6 @@
 import type { ProductPageDefinition } from './unstoppable-product-pages';
 import { HOME_HERO_SUBTITLE } from '@/lib/landing-copy';
 
-/** Focused acquisition pages; the shared template supplies the homepage story. */
 export const UNSTOPPABLE_CODING_PRODUCT_PAGES: readonly ProductPageDefinition[] =
   [
     {

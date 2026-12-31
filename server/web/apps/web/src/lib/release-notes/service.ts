@@ -77,7 +77,6 @@ export function parseReleaseNotesMutation(
   if (input.operation === 'release') return { ...input, versionParts: version };
   const entry = parseReleaseNotesEntry(input.entry);
   if (entry.version !== input.version) throw new Error('Entry version differs');
-  // Publication dates come only from the shipped-release signal.
   const content = {
     version: entry.version,
     ...(entry.headline === undefined ? {} : { headline: entry.headline }),
@@ -233,7 +232,6 @@ export async function mutateReleaseNotes(
   );
 }
 
-/** Only approved copy for an actually shipped matching commit is public. */
 export async function readDatabaseReleaseNotes(
   input: ReleaseNotesQuery = {},
 ): Promise<ReleaseNotesFeed> {
@@ -299,7 +297,6 @@ export async function readDatabaseReleaseNotes(
       ...entry,
       releasedOn: row.releasedAt.toISOString().slice(0, 10),
     };
-    // Reserve room for the cursor. Unicode copy is bounded by wire bytes.
     const candidate = JSON.stringify({
       schemaVersion: 1,
       entries: [...entries, published],

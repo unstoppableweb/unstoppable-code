@@ -1,14 +1,8 @@
 import { isGatewayGenerationId } from './cost-extractor';
 import { gatewayBaseUrl } from './gateway-base-url';
 
-/** A server configuration reference, not the bearer value or a session key. */
 export const GATEWAY_RECOVERY_CREDENTIAL_REF = 'AI_GATEWAY_API_KEY';
 
-/**
- * The receipt's own metadata rules out a generation lookup, so no retry can
- * ever price it. Both conditions compare stored metadata against code
- * constants; configuration and network failures do not prove finality.
- */
 export class GatewayGenerationUnrecoverableError extends Error {
   constructor(message: string) {
     super(message);
@@ -16,7 +10,6 @@ export class GatewayGenerationUnrecoverableError extends Error {
   }
 }
 
-/** A gateway 404; the receipt's age determines whether to retry or write off. */
 export class GatewayGenerationNotFoundError extends Error {
   constructor(message: string) {
     super(message);
@@ -28,12 +21,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-/**
- * Recover only the amount debited by Vercel, including surcharges but excluding
- * BYOK inference. The endpoint records usage asynchronously; callers decide
- * whether a 404 is final based on receipt age.
- * https://vercel.com/docs/ai-gateway/sdks-and-apis/rest-api#look-up-a-generation
- */
 export async function recoverGatewayGenerationCost(
   generationId: unknown,
   credentialRef: unknown,

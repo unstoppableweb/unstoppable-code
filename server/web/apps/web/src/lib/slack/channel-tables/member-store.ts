@@ -1,29 +1,3 @@
-// ---------------------------------------------------------------------------
-// Slack's channel member lists (CAN-9802, `channel-members.ts`) over
-// `channel_member_lists` and `channel_members`. A list is keyed on the
-// channel, realm (`<team>:<app>`) and conversation; a person on its list and
-// their Slack user id.
-//
-// Two clocks, each for one comparison:
-// - The database clock decides freshness, the failure cooldown and whether a
-//   leave overtook a fill: the fill's start and a leave's mark read the
-//   statement's own time (`clock_timestamp()`), not their transaction's, so
-//   pods with skewed clocks agree.
-// - Slack's `event_time` orders the membership events of one person: a join
-//   or leave applies only when it is newer than the last one applied (a
-//   leave also when equal), so an older event that arrives late (a retry, a
-//   slow delivery) never undoes a newer one. A leave stays as a row that
-//   isn't a member, across fills, for that reason. A join for someone the
-//   list has no row for isn't trusted against the list's fill (it may be a
-//   late retry from before a leave the list never saw): it marks the list
-//   stale (`invalidated_at`), so it is refilled from Slack before its next
-//   use. Unlike a leave it doesn't fence a fill in flight, which still
-//   commits its members, since a missed join only leaves someone out.
-// - One fill per list at a time: `beginFill` takes a lease
-//   (`fill_started_at`), a fill only commits over an older one, and every
-//   release clears the lease only while it is still this fill's.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { z } from 'zod';
 import { Prisma } from '../../../../generated/client';
@@ -34,7 +8,6 @@ import type {
 import { SLACK_CHANNEL, slackRealm } from './keys';
 import { inSlackWrite } from './write';
 
-/** The list row of one channel, read as `l`. */
 function listFilter(ref: SlackConversationRef): Prisma.Sql {
   return Prisma.sql`l."channel" = ${SLACK_CHANNEL}
     AND l."realm" = ${slackRealm(ref.teamId, ref.appId)}
@@ -59,22 +32,16 @@ const CommitRowsSchema = z.array(
   z.object({ id: z.bigint(), changed: z.boolean(), invalidated: z.boolean() }),
 );
 
-/** The lease after a fill ends: cleared only while it is still this fill's. */
 function releasedLease(startedAt: Date): Prisma.Sql {
   return Prisma.sql`CASE WHEN "fill_started_at" = ${startedAt} THEN NULL
                          ELSE "fill_started_at" END`;
 }
 
-/**
- * How long a fill's lease holds: above the fill's own deadline
- * (`SLACK_MEMBER_FILL_DEADLINE_MS`) plus its commit.
- */
 const FILL_LEASE_MS = 60_000;
 
 export const CHANNEL_SLACK_MEMBER_STORE: SlackMemberStore = {
   noteJoined: (ref, userId, eventTime) =>
     inSlackWrite(async (prisma) => {
-      // Locks the list row, as a leave and a commit do.
       const rows = JoinRowsSchema.parse(
         await prisma.$queryRaw(Prisma.sql`
           SELECT l."id",
@@ -110,8 +77,6 @@ export const CHANNEL_SLACK_MEMBER_STORE: SlackMemberStore = {
     }),
   noteLeft: (ref, userId, eventTime) =>
     inSlackWrite(async (prisma) => {
-      // The mark and the leave in one statement: a fill that started before
-      // it, and commits after it, sees the mark. A leave wins a tie.
       await prisma.$executeRaw(Prisma.sql`
         WITH list AS (
           UPDATE "channel_member_lists" l
@@ -173,7 +138,6 @@ export const CHANNEL_SLACK_MEMBER_STORE: SlackMemberStore = {
   },
   beginFill: (ref) =>
     inSlackWrite(async (prisma) => {
-      // Takes the lease unless another fill holds it.
       const rows = BeginRowsSchema.parse(
         await prisma.$queryRaw(Prisma.sql`
           INSERT INTO "channel_member_lists" (
@@ -216,7 +180,6 @@ export const CHANNEL_SLACK_MEMBER_STORE: SlackMemberStore = {
     }),
   commitFill: (ref, startedAt, memberIds) =>
     inSlackWrite(async (prisma) => {
-      // Locks the list row, so a leave waits for this commit or lands first.
       const rows = CommitRowsSchema.parse(
         await prisma.$queryRaw(Prisma.sql`
           SELECT l."id",
@@ -232,11 +195,8 @@ export const CHANNEL_SLACK_MEMBER_STORE: SlackMemberStore = {
         `),
       );
       const list = rows[0];
-      // A list pruned mid-fill, or one a newer fill already answered for,
-      // reads like a leave: nothing is written.
       if (list === undefined) return 'changed';
       if (list.changed) {
-        // Gives the lease back, so the retry fills again at once.
         await prisma.$executeRaw(Prisma.sql`
           UPDATE "channel_member_lists"
              SET "fill_started_at" = ${releasedLease(startedAt)},
@@ -245,15 +205,6 @@ export const CHANNEL_SLACK_MEMBER_STORE: SlackMemberStore = {
         `);
         return 'changed';
       }
-      // The fill's answer replaces the members. Rows an event wrote stay,
-      // with their event time, so a late older event still can't undo them;
-      // a join noted after the fill started (`updated_at`, the database
-      // clock) stays a member, since the fill's pages may predate it. A leave
-      // in that time fenced the commit above. Every statement here runs in
-      // this one transaction under the list row's lock, and the event writes
-      // stamp `updated_at` with `clock_timestamp()`, the clock the fill's
-      // start was read on; this commit's own `now()` stamps are later than
-      // the start, and only a later fill compares against them.
       await prisma.$executeRaw(Prisma.sql`
         DELETE FROM "channel_members"
          WHERE "list_id" = ${list.id} AND "event_at" IS NULL
@@ -264,9 +215,6 @@ export const CHANNEL_SLACK_MEMBER_STORE: SlackMemberStore = {
          WHERE "list_id" = ${list.id} AND "is_member"
            AND "updated_at" < ${startedAt}
       `);
-      // Slack listing someone whose leave row is older than this fill means
-      // they are back: a fill commits only when no leave came after its
-      // start, so it is the newer word.
       if (memberIds.length > 0) {
         await prisma.$executeRaw(Prisma.sql`
           INSERT INTO "channel_members" (

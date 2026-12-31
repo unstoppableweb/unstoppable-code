@@ -31,6 +31,7 @@ export interface OrchestratorRemoteSettingsSource {
 }
 interface RemoteSettingsState {
   readonly settings: RemoteControlAppAdvisorSettings | null;
+  readonly savedInstructions: string;
   readonly setSettings: Dispatch<
     SetStateAction<RemoteControlAppAdvisorSettings | null>
   >;
@@ -41,7 +42,6 @@ interface RemoteSettingsState {
   readonly autoArchiveDays: number;
   readonly setAutoArchiveDays: Dispatch<SetStateAction<number>>;
   readonly loadingError: boolean;
-  /** Reads the settings again after a failed load (CAN-7473). */
   readonly reload: () => void;
   readonly reloading: boolean;
   readonly saveError: string | null;
@@ -74,7 +74,6 @@ function retentionDraft(value: number | null): number {
     ? value
     : DEFAULT_RETENTION_DAYS;
 }
-/** Keep the loaded draft and its saves on the same remote connection. */
 export function useOrchestratorRemoteSettings(
   { onLoad }: OrchestratorRemoteSettingsSource,
   errorCopy: (error: unknown, action: string) => string,
@@ -93,7 +92,6 @@ export function useOrchestratorRemoteSettings(
     DEFAULT_RETENTION_DAYS,
   );
   const [loadingError, setLoadingError] = useState(false);
-  // Each Try again reads once more; the failure stays shown while it runs.
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [reloading, setReloading] = useState(false);
   const reload = useCallback((): void => {
@@ -106,7 +104,6 @@ export function useOrchestratorRemoteSettings(
     useState(false);
 
   useEffect(() => {
-    // A computer change must leave the open draft available to copy.
     if (binding) return;
     let cancelled = false;
     void onLoad()
@@ -190,8 +187,6 @@ export function useOrchestratorRemoteSettings(
         ? { pluginSelections: patch.pluginSelections }
         : {}),
     };
-    // A picked model replaces the saved one the desktop was replacing, so
-    // its warning goes (CAN-8111).
     if (patch.model !== undefined) delete next.modelFallback;
     setSettings(next);
     try {
@@ -316,6 +311,7 @@ export function useOrchestratorRemoteSettings(
 
   return {
     settings,
+    savedInstructions: savedInstructions?.content ?? '',
     setSettings,
     retentionDays,
     setRetentionDays,

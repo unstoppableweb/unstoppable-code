@@ -1,20 +1,5 @@
 'use client';
 
-/**
- * Attachments section for a CLOUD worktree's Activity panel (REG-2871 C2).
- *
- * Cloud cowork chats are projected as `kind: 'worktree'` and render
- * `RemoteControlSharedActivityPanel`, so this is injected there as an
- * `ActivityPanel.extraSections` entry rather than into the standalone
- * workspace panel (whose "Attachments" stub is never on this path).
- *
- * The section itself is the shared `AttachmentsSectionBody` (CAN-6175); this
- * adapter supplies the chat's attachments over the cloud REST routes, the
- * guest gate, and the file count the rail's header and auto-collapse read.
- * Each row shows its file type, name and size; a click opens what the host
- * file viewer can show.
- */
-
 import {
   useContext,
   useEffect,
@@ -73,20 +58,8 @@ const TEST_IDS = attachmentsSectionTestIds('remote-control-cloud-attachments', {
 });
 
 export interface RemoteControlCloudAttachmentsSectionProps {
-  /**
-   * The selected chat id as the sidebar namespaces it (`cloud:<externalId>`).
-   * Anything that is not a cloud id has no attachment API behind it and
-   * renders the empty state instead of a request.
-   */
   readonly chatId: string | undefined;
-  /**
-   * Panel-owned handle for the section header's `+`. ActivityPanel renders a
-   * section's `headerAction` outside its body, so the header reaches this
-   * body's hidden file input through the ref rather than owning a second copy
-   * of the upload state.
-   */
   readonly uploadTriggerRef?: RefObject<(() => void) | null>;
-  /** Opens a supported document attachment in the host file viewer. */
   readonly onOpenPreview?: (row: CloudAttachmentListRow) => void;
 }
 
@@ -95,10 +68,7 @@ export function RemoteControlCloudAttachmentsSection({
   uploadTriggerRef,
   onOpenPreview,
 }: RemoteControlCloudAttachmentsSectionProps): JSX.Element {
-  // Uploads and deletes go over the web core when it is connected (CAN-6108).
   const webCore = useContext(WebCoreCloudChatsContext)?.connection ?? null;
-  // A list a dropped connection failed reads again once it's back, or over
-  // the route once the connection is refused for good.
   const webCoreReadKey = useWebCoreReadKey(webCore);
   const externalChatId =
     chatId !== undefined && isCloudLocalId(chatId)
@@ -107,9 +77,6 @@ export function RemoteControlCloudAttachmentsSection({
   const guestGate = useGuestGate();
   const isGuest = guestGate.isGuest;
   const [phase, setPhase] = useState<AttachmentsPhase>({ kind: 'loading' });
-  // Bumped by retry. Successful mutations advance the shared per-chat revision
-  // below, so local and external attachment surfaces refresh through the same
-  // guarded read instead of patching rows locally.
   const [attempt, setAttempt] = useState(0);
   const attachmentMutationRevision = useSyncExternalStore(
     subscribeCloudAttachmentMutations,
@@ -117,8 +84,6 @@ export function RemoteControlCloudAttachmentsSection({
     () => 0,
   );
 
-  // Switching chats drops the previous chat's rows during render, not from an
-  // effect, so the new chat's first paint is already its own loading state.
   const [renderedActivation, setRenderedActivation] = useState({
     chatId: externalChatId,
     isGuest,
@@ -143,21 +108,14 @@ export function RemoteControlCloudAttachmentsSection({
 
   useEffect(() => {
     if (externalChatId === undefined || isGuest) {
-      // A guest has no attachments by construction, and the GET 401s for them,
-      // which would park this section in its error state on every render. The
-      // empty list is the truthful answer, so settle straight to it.
       // eslint-disable-next-line react-hooks/set-state-in-effect
       setPhase({ kind: 'ready', rows: [] });
-      // Publish it too. This branch is an ANSWER, not a skipped fetch, and the
-      // shared map is what the rail's auto-collapse and the mobile Activity
-      // button read.
       if (externalChatId !== undefined) {
         publishCloudAttachmentFileCount(externalChatId, 0);
       }
       return undefined;
     }
     const controller = new AbortController();
-    // External sync (attachment list fetch); the setState is its whole point.
     setPhase({ kind: 'loading' });
     void listCloudAttachmentRows({
       chatId: externalChatId,
@@ -165,8 +123,6 @@ export function RemoteControlCloudAttachmentsSection({
       webCore,
     }).then(
       (rows) => {
-        // A chat switch aborts the request, so a late resolution from the
-        // previous chat can never write its rows over the current chat's.
         if (controller.signal.aborted) return;
         setPhase({ kind: 'ready', rows });
         publishCloudAttachmentFileCount(externalChatId, rows.length);
@@ -174,9 +130,6 @@ export function RemoteControlCloudAttachmentsSection({
       (error: unknown) => {
         if (controller.signal.aborted) return;
         setPhase({ kind: 'error' });
-        // Only an authorization or not-found answer settles the chat as
-        // resolved-and-empty for the rail's auto-collapse and the mobile
-        // Activity button; a transient fault must leave it unresolved.
         if (!isSettledEmptyAttachmentFailure(error)) return;
         publishCloudAttachmentFileCount(externalChatId, 0);
       },
@@ -204,15 +157,13 @@ export function RemoteControlCloudAttachmentsSection({
       phase.kind === 'ready'
         ? {
             kind: 'ready',
-            rows: phase.rows.map(
-              (row): AttachmentListRow => ({
-                id: row.attachmentId,
-                domId: row.attachmentId,
-                filename: row.filename,
-                sizeBytes: row.size,
-                mediaType: row.mediaType,
-              }),
-            ),
+            rows: phase.rows.map((row): AttachmentListRow => ({
+              id: row.attachmentId,
+              domId: row.attachmentId,
+              filename: row.filename,
+              sizeBytes: row.size,
+              mediaType: row.mediaType,
+            })),
           }
         : phase.kind === 'error'
           ? { kind: 'error', retry: () => setAttempt((value) => value + 1) }
@@ -279,8 +230,6 @@ export function RemoteControlCloudAttachmentsSection({
       ...(onOpenPreview === undefined
         ? {}
         : {
-            // The row opens what the file viewer can show; any other file
-            // downloads from its actions.
             open: {
               canOpen: (row: AttachmentListRow): boolean =>
                 row.mediaType !== undefined &&
@@ -311,11 +260,6 @@ export function RemoteControlCloudAttachmentsSection({
   );
 }
 
-/**
- * Upload copy. Only the browser-side pre-flight rejections carry a message
- * worth showing verbatim, so the mapping is on their status rather than on a
- * raw server string.
- */
 function uploadFailureCopy(error: unknown): string {
   if (error instanceof CloudAttachmentRequestError) {
     if (error.status === 413) return 'That file is too large to attach.';

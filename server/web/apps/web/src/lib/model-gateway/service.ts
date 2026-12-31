@@ -64,8 +64,6 @@ export function personalGatewayConfig(
     onlyThisGateway: config.modelGatewayEnforced,
     promptCachePassthrough: config.modelGatewayPromptCachePassthrough,
   };
-  // The cloud choice joins the revision only when it is off, and the kind
-  // only when set, so revisions issued before either existed stay valid.
   const kind = personalGatewayKind(config);
   const revision = gatewayRevision({
     ...value,
@@ -77,10 +75,6 @@ export function personalGatewayConfig(
   return { ...value, revision };
 }
 
-/**
- * The Personal gateway's saved kind. Responses carry it beside `gateway`:
- * shipped desktops parse `gateway` strictly. A kind without a URL is none.
- */
 export function personalGatewayKind(
   config: Pick<
     PersonalGatewayColumns,
@@ -91,7 +85,6 @@ export function personalGatewayKind(
   return parseAiGatewayKind(config.modelGatewayKind);
 }
 
-/** Whether cloud chats use the Personal gateway: only-mode applies everywhere. */
 export function personalGatewayUseInCloudChats(
   config: Pick<
     PersonalGatewayColumns,
@@ -130,17 +123,13 @@ export async function resolvePersonalGatewayScope(
 }
 
 export interface PersonalAiGatewayRead {
-  /** The default gateway, as older clients edit it. */
   gateway: PersonalAiGatewayConfig | null;
   useInCloudChats: boolean;
   gatewayKind: AiGatewayKind | null;
-  /** Every Personal gateway, the default first (CAN-10011). */
   gateways: AiGatewayEntry[];
-  /** The list revision `account.settings.ai-gateways.*` compares. */
   gatewaysRevision: string;
 }
 
-/** The Personal read's fields, from its config row and gateways. */
 export function personalAiGatewayRead(
   organizationId: string,
   config: (PersonalGatewayColumns & OwnerGatewayColumns) | null,
@@ -158,7 +147,6 @@ export function personalAiGatewayRead(
   };
 }
 
-/** Reads never create either a Personal organization or a config row. */
 export async function readPersonalAiGateway(user: {
   id: number;
 }): Promise<PersonalAiGatewayRead> {
@@ -167,12 +155,6 @@ export async function readPersonalAiGateway(user: {
   return personalAiGatewayRead(scope.externalId, scope.config);
 }
 
-/**
- * Lock the caller's Personal organization for a gateway write, in lifecycle
- * order (user, organization) to match promotion, and check its owner. A
- * Personal promoted or replaced since the page loaded is refused, never
- * written.
- */
 export async function lockPersonalGatewayOwner(
   tx: Prisma.TransactionClient,
   userId: number,
@@ -217,7 +199,6 @@ export async function lockPersonalGatewayOwner(
   return { id: scope.id, externalId: scope.externalId };
 }
 
-/** Locks in lifecycle order (user, organization), matching promotion. */
 export async function updatePersonalAiGateway(
   user: { id: number },
   raw: PersonalAiGatewayUpdate,
@@ -247,7 +228,6 @@ export async function updatePersonalAiGateway(
     const patch = input.data;
     const onlyThisGateway =
       patch.onlyThisGateway ?? current?.onlyThisGateway ?? false;
-    // "Use only my AI gateway" applies everywhere, so it keeps cloud chats on.
     if (onlyThisGateway && patch.useInCloudChats === false)
       throw new TeamServiceError(
         400,
@@ -272,15 +252,12 @@ export async function updatePersonalAiGateway(
       modelGatewayEnforced: onlyThisGateway,
       modelGatewayPromptCachePassthrough:
         patch.promptCachePassthrough ?? current?.promptCachePassthrough ?? true,
-      // A removed gateway starts again on every surface when set up.
       useModelGatewayInCloudChats:
         onlyThisGateway ||
         baseUrl === null ||
         (patch.useInCloudChats ?? stored?.useModelGatewayInCloudChats ?? true),
     };
     validateGatewayState(next);
-    // This write edits the default gateway only (CAN-10011); clearing its URL
-    // removes it and the next switched-on gateway becomes the default.
     const gateways = legacyDefaultWrite(
       ownerGateways('personal', stored, { strict: true }),
       {
@@ -292,8 +269,6 @@ export async function updatePersonalAiGateway(
       },
     );
     assertOwnerGatewayRules('personal', gateways, false);
-    // A clear that leaves other gateways keeps the owner-level switches: an
-    // older client clears them only because it knows of one gateway.
     const ownerLevel =
       next.modelGatewayBaseUrl === null && gateways.length > 0 && stored
         ? {
@@ -321,7 +296,6 @@ export async function updatePersonalAiGateway(
       stored?.aiGateways ?? [],
       gateways,
     );
-    // A removed gateway also loses its cloud chats keys, in this write.
     await clearCloudGatewayKeyRows(tx, scope.id, removed);
     const saved = await tx.organizationConfig.findUniqueOrThrow({
       where: { organizationId: scope.id },
@@ -335,11 +309,6 @@ export async function updatePersonalAiGateway(
   return result;
 }
 
-/**
- * Authoritative hosted gate: an active, signed-in person, plus `isEnabled`
- * when the caller gates on a further flag. Projection and runtime reads
- * deliberately bypass it.
- */
 export async function requireGatewaySettings(
   userId: number,
   isEnabled?: (user: BrowserFeatureFlagUser) => Promise<boolean>,

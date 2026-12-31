@@ -1,23 +1,3 @@
-// ---------------------------------------------------------------------------
-// A cloud run's cost (CAN-6881, cloud pipelines CP-52): `core.cost.cloudRun.get`
-// and the spend the run supervisor holds against the run's caps.
-//
-// A cloud run is charged in AI Credits through two paths, both written to the
-// ledger as USAGE entries:
-//
-// - its model calls, which the LLM proxy bills to the run's AI Credits session
-//   (`pipeline-run:<operationId>`, `llm_proxy_usage`), each tagged with the
-//   job, step and attempt its route was issued for (CAN-6375);
-// - its sandbox compute, which the sandbox settlement sweep bills once each of
-//   the run's sandboxes stops (`cloud_sandbox_usage`), tagged with the run
-//   (`sandbox-settlement.ts`).
-//
-// The cost a person sees is the sum of exactly those entries: nothing is
-// estimated, and every figure is the entries' amounts at the catalog's USD
-// rate per credit. Amounts are summed as integer micro-credits (the ledger's
-// six decimal places), so the run's total is the ledger's to the last digit.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { AI_CREDIT_USD_PER_CREDIT } from '@canopy/protocol/billing';
 import {
@@ -47,33 +27,19 @@ import type {
 type CostView = z.input<typeof PipelineRunCostViewSchema>;
 type Totals = CostView['run']['totals'];
 
-/** The ledger reason of a model call the LLM proxy billed. */
 export const CLOUD_RUN_PROXY_USAGE_REASON = 'llm_proxy_usage';
 
-/** One USAGE entry of the AI Credits ledger charged to a cloud run. */
 export interface CloudRunLedgerEntry {
   readonly id: number;
-  /**
-   * The debit's usage key. A split debit's personal and organization legs
-   * share it, suffixed `:user` and `:org:<id>`, and each carries the whole
-   * call's metadata.
-   */
   readonly usageRequestId: string | null;
   readonly reason: string;
-  /** The entry's signed amount, as the ledger's decimal text: a debit is negative. */
   readonly amountCredits: string;
   readonly metadata: unknown;
   readonly createdAt: Date;
 }
 
-/** Credits in millionths, the ledger's precision (`Decimal(12, 6)`). */
 const MICRO = BigInt(1_000_000);
 
-/**
- * An entry's charge in micro-credits: the debit's magnitude. A value the
- * ledger could not have written (more than six decimals, not a number) is
- * refused, never rounded: the view must equal the ledger.
- */
 export function chargedMicroCredits(amountCredits: string): bigint {
   const match = /^(-)?(\d+)(?:\.(\d{1,6}))?$/.exec(amountCredits.trim());
   if (match === null)
@@ -83,10 +49,8 @@ export function chargedMicroCredits(amountCredits: string): bigint {
   return whole * MICRO + fraction;
 }
 
-/** A split debit's legs share the base key `debitWithOrgFallback` suffixes. */
 const SPLIT_LEG_SUFFIX = /:(user|org:[0-9]+)$/;
 
-/** The logical debit an entry is a leg of: its usage key less a split suffix. */
 function debitKey(entry: CloudRunLedgerEntry): string {
   return (entry.usageRequestId ?? `id:${entry.id}`).replace(
     SPLIT_LEG_SUFFIX,
@@ -94,15 +58,10 @@ function debitKey(entry: CloudRunLedgerEntry): string {
   );
 }
 
-/** Micro-credits in USD at the catalog rate. */
 export function microCreditsToUsd(micro: bigint): number {
   return (Number(micro) * AI_CREDIT_USD_PER_CREDIT) / Number(MICRO);
 }
 
-/**
- * The AI Credits charged to a run: every entry's charge, summed exactly. The
- * run supervisor holds it against the run's spend cap (CAN-6881).
- */
 export function cloudRunChargedCredits(
   entries: readonly CloudRunLedgerEntry[],
 ): number {
@@ -124,7 +83,6 @@ function count(value: unknown): number {
     : 0;
 }
 
-/** The step a model call's route was issued for, from its debit's metadata. */
 function stepOf(
   metadata: Record<string, unknown>,
 ): { jobId: string; stepId: string; attempt: number } | null {
@@ -135,7 +93,6 @@ function stepOf(
   return {
     jobId,
     stepId,
-    // Attempts count from 0, as the host numbers them.
     attempt:
       typeof attempt === 'number' && Number.isInteger(attempt) && attempt >= 0
         ? attempt
@@ -150,10 +107,6 @@ interface TokenCounts {
   cacheWrite: number;
 }
 
-/**
- * A proxy debit's tokens. Responses usage counts cached input inside
- * `inputTokens`, as the proxy records it; Anthropic's counts it apart.
- */
 function tokensOf(metadata: Record<string, unknown>): TokenCounts {
   const cacheRead = count(metadata.cacheReadInputTokens);
   const input = count(metadata.inputTokens);
@@ -166,7 +119,6 @@ function tokensOf(metadata: Record<string, unknown>): TokenCounts {
   };
 }
 
-/** Running sums of one row of the view. */
 interface Sums {
   micro: bigint;
   tokens: TokenCounts;
@@ -190,7 +142,6 @@ function add(sums: Sums, micro: bigint, tokens: TokenCounts | null): void {
   sums.tokens.cacheWrite += tokens.cacheWrite;
 }
 
-/** Totals for a sum: all of it pipeline work billed to AI Credits. */
 function totalsOf(sums: Sums): Totals {
   const usd = microCreditsToUsd(sums.micro);
   return {
@@ -237,17 +188,11 @@ const RUN_STATUS: Readonly<
   cancelled: 'cancelled',
 };
 
-/** A run under a root run, as the root's cost view lists it (CAN-6892). */
 export interface CloudRunCostChild {
   readonly executionId: string;
   readonly pipelineName: string;
 }
 
-/**
- * The run an entry is charged for: a sandbox's run, the run a model call's
- * step was, else the run whose session it billed (a call its owner routed
- * without a step); anything else is the root's.
- */
 function runOfEntry(entry: CloudRunLedgerEntry, rootId: string): string {
   const metadata = isRecord(entry.metadata) ? entry.metadata : {};
   if (entry.reason !== CLOUD_RUN_PROXY_USAGE_REASON) {
@@ -266,7 +211,6 @@ function runOfEntry(entry: CloudRunLedgerEntry, rootId: string): string {
   );
 }
 
-/** Each physical job's steps, named as the run's detail names them. */
 function stepNames(
   view: WorkerPipelineExecutionView,
 ): ReadonlyMap<string, string> {
@@ -278,18 +222,6 @@ function stepNames(
   return names;
 }
 
-/**
- * The cost view of a cloud run from its ledger entries. Pure: the run's total
- * is the sum of every entry, each step's the sum of the model calls its routes
- * made, and what no step claims (sandbox compute, an unrouted call) counts
- * for the run only. Every leg of a split debit counts for the amounts; its
- * tokens and its turn count once.
- *
- * A root run's entries are its tree's, as its budget is (CAN-6892): each run
- * under it that was charged, a read-only job's variant or a child workflow,
- * is a child run row with its own steps counted, and `steps` lists the
- * root's own, as desktop's run view does.
- */
 export function cloudRunCostView(
   view: WorkerPipelineExecutionView,
   entries: readonly CloudRunLedgerEntry[],
@@ -322,7 +254,6 @@ export function cloudRunCostView(
     const micro = chargedMicroCredits(entry.amountCredits);
     const metadata = isRecord(entry.metadata) ? entry.metadata : {};
     const proxy = entry.reason === CLOUD_RUN_PROXY_USAGE_REASON;
-    // A later leg of a split debit adds its amount only.
     const firstLeg = !counted.has(debitKey(entry));
     counted.add(debitKey(entry));
     const tokens = proxy && firstLeg ? tokensOf(metadata) : null;
@@ -378,8 +309,6 @@ export function cloudRunCostView(
       agentStepCount: agentSteps,
     },
     updatedAt: latest === null ? null : latest.toISOString(),
-    // The root's own steps, as desktop's run view lists them: a child's
-    // steps count in its child run row.
     steps: [...steps.values()]
       .filter((row) => row.executionId === rootId)
       .map((row) => {
@@ -396,8 +325,6 @@ export function cloudRunCostView(
       }),
     subagents: [],
     delegations: [],
-    // Each run under the root that was charged anything, as desktop lists a
-    // child run with cost records.
     childRuns: [...childSums.entries()]
       .filter(([, sums]) => sums.micro > BigInt(0))
       .map(([executionId, sums]) => ({
@@ -419,26 +346,16 @@ export function cloudRunCostView(
   };
 }
 
-/** What `core.cost.cloudRun.get` reads; injectable for tests. */
 export interface CloudRunCostDeps {
   readonly enabled: (session: WebCoreSession) => Promise<boolean>;
-  /**
-   * The run with its detail, as `worker.pipeline.execution.get` reads it for
-   * the caller: refused with `not_found` when the caller can't read it.
-   */
   readonly run: (
     session: WebCoreSession,
     executionId: string,
   ) => Promise<WorkerPipelineExecutionView>;
-  /**
-   * The USAGE entries charged to the run, any order: its own (`run`), or its
-   * whole tree's for a root run (`tree`).
-   */
   readonly ledger: (
     operationId: string,
     scope: 'run' | 'tree',
   ) => Promise<readonly CloudRunLedgerEntry[]>;
-  /** The runs under a root run, with their workflows' names. */
   readonly children: (
     rootOperationId: string,
   ) => Promise<readonly CloudRunCostChild[]>;
@@ -462,12 +379,10 @@ export async function getWebCoreCloudRunCost(
   try {
     view = await deps.run(session, params.executionId);
   } catch (error) {
-    // The run reads answer their own code; this operation answers its own.
     if (error instanceof WebCoreError && error.payload.kind === 'not_found')
       throw notFound();
     throw error;
   }
-  // A root run's cost is its tree's, as its budget is (CAN-6892).
   const root = view.execution.parentExecutionId === null;
   let entries: readonly CloudRunLedgerEntry[];
   let children: readonly CloudRunCostChild[];
@@ -485,22 +400,8 @@ export async function getWebCoreCloudRunCost(
   return cloudRunCostView(view, entries, children);
 }
 
-/**
- * The USAGE entries charged to a run. Served by two partial expression
- * indexes: `ai_credit_ledger_entries_cloud_chat_session_idx` for its model
- * calls and `ai_credit_ledger_entries_cloud_run_idx` for its sandboxes. The
- * reasons and the metadata keys are written into the SQL, not bound: a bound
- * value never proves a partial index's predicate or matches its expression.
- * They are `CLOUD_RUN_PROXY_USAGE_REASON`, the settlement sweep's
- * `cloud_sandbox_usage` and `CLOUD_RUN_LEDGER_RUN_KEY`.
- */
 export async function readCloudRunLedger(
   operationId: string,
-  /**
-   * `run` (default): the run's own entries, for its cost. `tree`: its child
-   * runs' model calls too, which bill on its session, for the spend its
-   * budget enforces (CAN-6868).
-   */
   scope: 'run' | 'tree' = 'run',
 ): Promise<readonly CloudRunLedgerEntry[]> {
   const { prisma } = await import('@/lib/prisma');
@@ -513,10 +414,6 @@ export async function readCloudRunLedger(
   const runId = operationId.toLowerCase();
   const run = await getWebCoreOperation(runId);
   const rootId = (run?.record.rootOperationId ?? runId).toLowerCase();
-  // A child in its parent's host bills its model calls on the session of
-  // the run whose host it runs in, each tagged with the run whose step it
-  // was: the root run, or a delegated run in a sandbox of its own (part 3),
-  // which has a session of its own (CAN-6868).
   let billedOn = runId;
   for (
     let at = run, depth = 0;
@@ -530,7 +427,6 @@ export async function readCloudRunLedger(
   }
   const sessions = [cloudRunAiCreditsSessionId(billedOn)];
   const runIds = [runId];
-  // The tree's spend: its children's own sessions and sandboxes too.
   if (scope === 'tree' && runId === rootId)
     for (const descendant of await prisma.webCoreOperation.findMany({
       where: { rootExternalId: rootId, externalId: { not: rootId } },
@@ -577,11 +473,6 @@ export async function readCloudRunLedger(
     }));
 }
 
-/**
- * Whether a USAGE entry is the run's own: a model call tagged with its
- * step, or, for the root run, one tagged with no run (a route its owner
- * minted). A child run's calls are its own, not its root's.
- */
 export function cloudRunUsageOf(
   row: { readonly reason: string; readonly metadata: unknown },
   runId: string,
@@ -597,24 +488,16 @@ export function cloudRunUsageOf(
     : runId === rootId;
 }
 
-/** What naming a root run's children reads; injectable for tests. */
 export interface CloudRunChildrenPorts {
-  /** The ids of the runs under the root, oldest first. */
   readonly descendants: (rootOperationId: string) => Promise<readonly string[]>;
   readonly getRun: (
     operationId: string,
   ) => Promise<WebCoreOperationView | null>;
-  /** The run's newest report event, as the run reads read it. */
   readonly latestReport: (
     operationId: string,
   ) => Promise<WebCoreExecutionEventRecord | null>;
 }
 
-/**
- * The runs under a root run, named as their run views name them: from the
- * run's newest report, which names a child in its parent's host whose start
- * carries no workflow document, else from its start.
- */
 export function cloudRunChildrenReader(
   ports: CloudRunChildrenPorts,
 ): (rootOperationId: string) => Promise<readonly CloudRunCostChild[]> {
@@ -636,10 +519,8 @@ export function cloudRunChildrenReader(
   };
 }
 
-/** The most runs under one root its cost view names. */
 const CLOUD_RUN_COST_CHILDREN_MAX = 200;
 
-/** The runs under a root run, from the run records. */
 export const readCloudRunChildren = cloudRunChildrenReader({
   descendants: async (rootOperationId) => {
     const { prisma } = await import('@/lib/prisma');
@@ -663,11 +544,6 @@ export const readCloudRunChildren = cloudRunChildrenReader({
     (await import('./run-records')).latestWebCoreRunReport(operationId),
 });
 
-/**
- * Records a run sandbox the run supervisor created (CAN-6881): the sandbox
- * settlement sweep bills a sandbox it finds here to the run. Keyed by the
- * sandbox, so a create a retry replays records it once; deleted with the run.
- */
 export async function recordCloudRunSandbox(input: {
   readonly operationId: string;
   readonly incarnation: number;

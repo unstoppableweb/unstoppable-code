@@ -19,7 +19,6 @@ import {
   type EffectiveProfile,
 } from '@/lib/teams/profile-overrides';
 
-/** Apply organization profile-name overrides without mutating rollup rows. */
 function applyLeaderboardNameOverrides<
   T extends { userExternalId: string | null; userName: string | null },
 >(rows: T[], overrides: Map<string, EffectiveProfile>): T[] {
@@ -31,11 +30,6 @@ function applyLeaderboardNameOverrides<
   });
 }
 
-/**
- * Load the canonical Impact-leaderboard telemetry inputs, including profile
- * name overrides. Digest generation and Statistics share this exact assembly
- * without routing telemetry assembly through the team-service/billing graph.
- */
 export async function loadLeaderboardInput(
   scope: TelemetryRollupScope,
   start: Date,

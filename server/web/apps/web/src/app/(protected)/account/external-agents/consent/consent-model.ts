@@ -236,7 +236,6 @@ export function showsOrganizations(
   return showsAccessOrganizations(accessSource(vm), accessState(state));
 }
 
-/** The Hosts section shows: Tasks access is Read or Write (Tasks server). */
 export function showsHosts(
   vm: ConsentViewModel,
   state: ConsentFormState,
@@ -244,7 +243,6 @@ export function showsHosts(
   return showsAccessHosts(accessSource(vm), accessState(state));
 }
 
-/** Connecting is blocked: Cloud agents off and no devices. */
 export function hostsMissing(
   vm: ConsentViewModel,
   state: ConsentFormState,
@@ -252,7 +250,6 @@ export function hostsMissing(
   return accessHostsMissing(accessSource(vm), accessState(state));
 }
 
-/** The shared access model's view of the consent form, for shared UI. */
 export function consentAccessState(state: ConsentFormState): AccessFormState {
   return accessState(state);
 }

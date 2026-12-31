@@ -14,7 +14,6 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value) ?? 'null';
 }
 
-/** Keyed by authenticated account, never by the occurrence's ERR reference. */
 export async function reserveFeedbackSubmission(
   ownerExternalId: string,
   request: FeedbackReportRequestBody,
@@ -23,9 +22,6 @@ export async function reserveFeedbackSubmission(
     where: { externalId: ownerExternalId },
     select: { id: true },
   });
-  // Attachment retries may explicitly prepare a new snapshot after expiry or
-  // opt out. Those choices must resume the same filed issue; only changes to
-  // its report content conflict with this per-intent key.
   const { attachDiagnostics, diagnosticsSizeBytes, ...reportContent } = request;
   void attachDiagnostics;
   void diagnosticsSizeBytes;

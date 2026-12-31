@@ -38,7 +38,6 @@ export function DigestRequestSurface({
   );
 }
 
-/** The adjacent “Shared” label supplies the accessible state. */
 export function DigestSharedMarker(): JSX.Element {
   return <Dot tone="success" />;
 }

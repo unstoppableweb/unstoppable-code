@@ -1,11 +1,3 @@
-// ---------------------------------------------------------------------------
-// Email transport composition root (CAN-7959).
-//
-// Resolves the transport in effect through `effectiveEmailTransport` (the same
-// reader the boot check uses), loads it lazily and caches it per process. A
-// failed load is not cached, so the next send tries again.
-// ---------------------------------------------------------------------------
-
 import type { EmailSendRequested } from '@canopy/email-events';
 import { safeErrorMeta } from '@canopy/backend-logging';
 
@@ -22,16 +14,10 @@ import type {
 
 const log = loggerFor('email/transport');
 
-/** The transport id in effect for this process's environment. */
 export function currentEmailTransportId(): EmailTransportId {
   return effectiveEmailTransport(parseProfile(process.env), process.env);
 }
 
-/**
- * Whether a send's outcome is known when `submit` returns (`synchronous`:
- * SMTP and console) or a durable queue retries it later (`queued`: Pub/Sub).
- * Synchronous, so request-path callers can decide before loading anything.
- */
 export function currentEmailDeliveryMode(): EmailDeliveryMode {
   return currentEmailTransportId() === 'pubsub' ? 'queued' : 'synchronous';
 }
@@ -61,7 +47,6 @@ let cached: {
   transport: Promise<EmailTransport>;
 } | null = null;
 
-/** The transport in effect, loaded once per process and transport id. */
 export function getEmailTransport(): Promise<EmailTransport> {
   const id = currentEmailTransportId();
   if (cached?.id === id) return cached.transport;
@@ -74,7 +59,6 @@ export function getEmailTransport(): Promise<EmailTransport> {
   return transport;
 }
 
-/** Submits `event` through the transport in effect. Never throws. */
 export async function submitEmailEvent(
   event: EmailSendRequested,
 ): Promise<EmailSubmission> {

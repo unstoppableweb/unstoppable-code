@@ -49,14 +49,6 @@ import {
   type RepositoryEntry,
 } from './repositories';
 
-/*
- * One cloud project identity across devices (CAN-5189, contract section 21):
- * create or find a Personal project, match a local workspace to one, read
- * and replace its manifest, record each device's repository selection, and
- * serve its lifecycle events.
- */
-
-/** Personal projects per user, the Personal catalog's own limit. */
 const PERSONAL_PROJECTS_MAX = 1000;
 
 const MANIFEST_SELECT = {
@@ -84,7 +76,6 @@ function parseBody<T>(schema: z.ZodType<T>, body: unknown, message: string): T {
   return parsed.data;
 }
 
-/** A project's manifest, built from its definition and live repositories. */
 export async function loadCloudProjectManifest(
   tx: Prisma.TransactionClient,
   trackedWorkspaceId: number,
@@ -175,7 +166,6 @@ interface PersonalProjectRow {
   purpose: 'PROJECT' | 'DEFAULT_CHATS';
 }
 
-/** Throw the redirect when `project` now leads elsewhere. */
 async function refuseRedirected(
   tx: Prisma.TransactionClient,
   project: Pick<PersonalProjectRow, 'id' | 'redirectToId'>,
@@ -186,7 +176,6 @@ async function refuseRedirected(
     throw new ProjectRedirectedError(target.externalId);
 }
 
-/** The caller's own Personal project, live and not redirected. */
 async function ownPersonalProject(
   tx: Prisma.TransactionClient,
   actor: { id: number },
@@ -237,14 +226,6 @@ function notRestorable(): TrackedWorkspaceServiceError {
   );
 }
 
-/**
- * Answer a create whose key already made a project: that project, or the
- * Personal project it merged into. A project that moved into an organization
- * redirects; an archived or deleted one, its own or the one it merged into,
- * needs a new key. When another checkout of the caller's installation now
- * holds the project it merged into, this checkout could not claim it, so the
- * merged project stands on its own again, as its registration would.
- */
 async function existingCreation(
   tx: Prisma.TransactionClient,
   actor: { id: number },
@@ -289,14 +270,6 @@ async function existingCreation(
   return loadCloudProjectManifest(tx, existing.id);
 }
 
-/**
- * Create the caller's Personal project for one workspace, or find it again
- * by `creationKey`. With `mergeDuplicates` and the request's checkout, a
- * single-repository project that duplicates an older one another computer
- * uses becomes its redirect, and the older one answers. Without the checkout
- * a create cannot tell another computer from another checkout on this one,
- * so it keeps its own project.
- */
 export async function createPersonalCloudProject(
   actor: { id: number },
   body: unknown,
@@ -394,10 +367,6 @@ export async function createPersonalCloudProject(
   );
 }
 
-/**
- * The manifest of a project the caller may use. A Personal project that
- * redirects answers 409 `project_redirected` with the project to use.
- */
 export async function getCloudProjectManifest(
   actor: { id: number },
   projectExternalId: string,
@@ -434,11 +403,6 @@ function manifestContent(manifest: CloudProjectManifest): string {
   return JSON.stringify({ ...manifest, revision: 0 });
 }
 
-/**
- * Replace a Personal project's manifest, compare-and-set on its revision. An
- * organization project's repositories stay with the organization. A replay
- * that changes nothing answers the current manifest without a new revision.
- */
 export async function updateCloudProjectManifest(
   actor: { id: number },
   projectExternalId: string,
@@ -616,11 +580,6 @@ export async function getInstanceRepositorySelection(
   );
 }
 
-/**
- * The caller's live Personal cloud projects (CAN-5192), most recently updated
- * first, each with this device installation's setup of it when one is not
- * detached, so a new device can offer the ones it does not have yet.
- */
 export async function listPersonalCloudProjects(
   actor: { id: number },
   device: { deviceId: string; installationGeneration: number },
@@ -671,8 +630,6 @@ async function listPersonalCloudProjectsIn(
       },
     },
   });
-  // An instance's lists keep repositories the project has since removed;
-  // `repositoryCount` counts only live ones, so both lists name only those.
   const bound = rows
     .filter((row) => row.instances.length > 0)
     .map((row) => row.id);
@@ -718,11 +675,6 @@ async function listPersonalCloudProjectsIn(
   };
 }
 
-/**
- * Record which manifest repositories this device cloned and which it
- * declined (D9), compare-and-set on the selection revision. Repositories the
- * project no longer lists are dropped; ones it never listed are refused.
- */
 export async function updateInstanceRepositorySelection(
   actor: { id: number },
   instanceExternalId: string,
@@ -791,13 +743,6 @@ export async function updateInstanceRepositorySelection(
   }, 'Another change to this device setup is in progress');
 }
 
-/**
- * A project's lifecycle events the caller may read, after `after` (from the
- * first event when null). A Personal project's owner reads them in every
- * state, so a device bound to a merged, moved or deleted project still
- * learns where it went; an organization project's are read with its
- * activity access. A cursor this project's feed never gave out is refused.
- */
 export async function listCloudProjectEvents(
   actor: { id: number },
   projectExternalId: string,
@@ -893,11 +838,6 @@ const LIFECYCLE_STATE: Record<
   CloudProjectLifecycleResponse['state']
 > = { ACTIVE: 'active', ARCHIVED: 'archived', DELETED: 'deleted' };
 
-/**
- * Archive, restore or delete one of the caller's Personal projects. Deleting
- * removes it for every device (unbinding one device is the instance detach);
- * the project's memory scopes are kept as orphans for 180 days.
- */
 export async function applyPersonalProjectLifecycle(
   actor: { id: number },
   projectExternalId: string,

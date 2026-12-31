@@ -24,69 +24,37 @@ import {
   type PrMergeRoute,
 } from './pull-request-actions-copy';
 
-/**
- * Which worktree-header PR actions apply, from host-neutral facts (REG-3025).
- *
- * These are the desktop `PrStatusBar` rules, moved so every host renders the
- * same controls for the same state. Hosts sample git and GitHub their own way
- * and describe the result here; nothing below knows which host it runs on.
- */
-
-/** One repository's pull request, as the header needs it. */
 export interface PullRequestActionsPr {
   readonly number: number;
   readonly url: string | null;
   readonly state: PullRequestSectionPrState;
   readonly checkStatus: PullRequestSectionCheckStatus;
   readonly checkDetails: readonly PullRequestSectionCheckDetail[];
-  /** The host's merge readiness (desktop: `isPrReadyToMerge`). */
   readonly readyToMerge: boolean;
   readonly inMergeQueue: boolean;
   readonly mergeQueuePosition?: number;
   readonly hasConflicts: boolean;
-  /**
-   * The PR has unresolved review threads, or their state is unknown. Merge
-   * takes its warning tint and help for it.
-   */
   readonly reviewThreadsWarning: boolean;
   readonly mergeRoute: PrMergeRoute;
   readonly reviewStatus?: PullRequestSectionReviewStatus;
-  /** Rich hover content for the PR badge. */
   readonly tooltip?: WorktreeRowPrStatus;
 }
 
 export interface PullRequestActionsRepo {
   readonly repoId: string;
   readonly repoName: string;
-  /** `null` when the repository has no PR yet. */
   readonly pr: PullRequestActionsPr | null;
 }
 
 export interface PullRequestActionsFacts {
   readonly isMultiRepo: boolean;
-  /** Every repository's PR, or `null` until the host has a PR snapshot. */
   readonly repos: readonly PullRequestActionsRepo[] | null;
-  /**
-   * The worktree's own git facts: the single repository, or the multi-repo
-   * aggregate (`uncommitted`/`unpushed` across repositories).
-   */
   readonly worktree: PullRequestBranchFacts;
-  /** Per-repository git facts of a multi-repo worktree. */
   readonly repoBranches?: readonly PullRequestBranchFacts[];
-  /**
-   * Split PR where the host can split this PR at all (enabled and eligible);
-   * `blockedReason` says what it waits for. `null` otherwise.
-   */
   readonly splitPr: { readonly blockedReason?: string } | null;
-  /**
-   * The host starts agent chats from the header: Fix, Resolve conflicts and
-   * Triage (`CanopyCapabilities.worktreePrAgentHelpers`). Without it those
-   * actions still show, unavailable with the reason.
-   */
   readonly agentHelpers: boolean;
 }
 
-/** The git or PR work in flight on this worktree. */
 export interface PullRequestActionsActivity {
   readonly committingAndPushing: boolean;
   readonly activeBranchSyncAction: BranchSyncAction | null;
@@ -94,24 +62,13 @@ export interface PullRequestActionsActivity {
   readonly creatingPr: boolean;
   readonly mergingLocalBranches: boolean;
   readonly mergingPr: boolean;
-  /** A multi-repo merge is checking each PR before it asks. */
   readonly mergeChecking: boolean;
-  /** A git stats refresh is finishing the action off; nothing to cancel. */
   readonly refreshing: boolean;
   readonly mergeRefreshing: boolean;
   readonly cancellationRequested: boolean;
   readonly startingCiFix: boolean;
   readonly startingConflictResolution: boolean;
-  /**
-   * The host can stop a running merge. Absent means it can (desktop); a host
-   * whose merge is a single API call says it cannot, so no ✕ is offered.
-   */
   readonly mergeCancellable?: boolean;
-  /**
-   * The host can still stop a running Create PR. Absent means it can
-   * (desktop); a host whose create is one GitHub call says so once that
-   * call is running, so no ✕ is offered for it.
-   */
   readonly createCancellable?: boolean;
 }
 
@@ -131,7 +88,6 @@ export const IDLE_PULL_REQUEST_ACTIVITY: PullRequestActionsActivity = {
 };
 
 export interface PullRequestCreatePlan {
-  /** `undefined` creates for the single repository. */
   readonly repoIds: readonly string[] | undefined;
   readonly label: CreatePrLabelParams;
 }
@@ -139,20 +95,15 @@ export interface PullRequestCreatePlan {
 export interface PullRequestBadgesPlan {
   readonly checkStatus: PullRequestSectionCheckStatus;
   readonly checkDetails: readonly PullRequestSectionCheckDetail[];
-  /** Single repository: its PR. */
   readonly pr: PullRequestActionsPr | null;
-  /** Multi-repo: the open PRs the `N PRs` badge lists. */
   readonly openRepos: readonly PullRequestActionsRepo[];
 }
 
 export interface PullRequestActionsPlan {
   readonly badges: PullRequestBadgesPlan | null;
-  /** Checks settled as failed: Fix beside the CI badge. */
   readonly fixCi: PullRequestBlockable | null;
-  /** Branch-sync buttons, in render order. */
   readonly branchSync: readonly BranchSyncAction[];
   readonly splitPr: PullRequestBlockable | null;
-  /** Local-only repositories to commit; `undefined` for the single repo. */
   readonly localCommit: {
     readonly repoIds: readonly string[] | undefined;
   } | null;
@@ -163,7 +114,6 @@ export interface PullRequestActionsPlan {
         readonly via: PrMergeRoute;
         readonly help: string;
         readonly warning: boolean;
-        /** Every open PR merges through a chat; no API merge runs. */
         readonly onlyStartsChat: boolean;
       } & PullRequestBlockable)
     | null;
@@ -172,15 +122,10 @@ export interface PullRequestActionsPlan {
   readonly createPr: PullRequestCreatePlan | null;
 }
 
-/**
- * An action that applies but waits: shown disabled with the reason (DESIGN:
- * only an action that can never apply is hidden). No reason: available.
- */
 export interface PullRequestBlockable {
   readonly blockedReason?: string;
 }
 
-/** Why Merge waits on this PR, in the shared blocked-action copy. */
 function mergeBlockedReason(
   pr: PullRequestActionsPr | null,
   clean: boolean,
@@ -226,7 +171,6 @@ function branchOf(
   return facts.repoBranches?.find((branch) => branch.repoId === repoId);
 }
 
-/** The header's PR controls for this worktree, and what each offers. */
 export function planPullRequestActions(
   facts: PullRequestActionsFacts,
   activity: PullRequestActionsActivity,
@@ -241,7 +185,6 @@ export function planPullRequestActions(
   const uncommitted = worktree.hasUncommittedChanges === true;
   const unpushed = worktree.hasUnpushedCommits === true;
 
-  // ---- Badges ----
   const badgeRepos = isMultiRepo ? openRepos : withPr;
   const checkDetails = badgeRepos.flatMap(
     (repo) => repo.pr?.checkDetails ?? [],
@@ -269,7 +212,6 @@ export function planPullRequestActions(
       ? {}
       : { blockedReason: PULL_REQUEST_BLOCKED_COPY.fixUnavailable };
 
-  // ---- Branch sync ----
   const multiActions = getMultiRepoBranchSyncVisibility(
     repoBranches,
     openRepos.map((repo) => repo.repoId),
@@ -327,7 +269,6 @@ export function planPullRequestActions(
     branchSync.push('pull');
   }
 
-  // ---- Local-only Commit / Merge ----
   const localCommitRepoIds = isMultiRepo
     ? (repoBranches
         ?.filter((branch) => repoRequiresCommitOnly(branch))
@@ -335,8 +276,6 @@ export function planPullRequestActions(
     : repoRequiresCommitOnly(worktree)
       ? [worktree.repoId]
       : [];
-  // Keep the Commit progress surface mounted for any commit-only operation:
-  // Branch-from's "Commit first" uses it even for remote-backed repos.
   const localCommit =
     localCommitRepoIds.length > 0 || (running && active === 'commit')
       ? { repoIds: isMultiRepo ? localCommitRepoIds : undefined }
@@ -345,7 +284,6 @@ export function planPullRequestActions(
     ? (repoBranches?.some((branch) => repoCanMergeLocalBranch(branch)) ?? false)
     : repoCanMergeLocalBranch(worktree);
 
-  // ---- Create PR ----
   const busy =
     activity.committingAndPushing ||
     activity.mergingLocalBranches ||
@@ -408,9 +346,6 @@ export function planPullRequestActions(
         }
       : null;
 
-  // ---- Merge ----
-  // The worktree must be locally clean (nothing uncommitted or unpushed)
-  // before a PR merge is offered.
   const cleanForMerge =
     isMultiRepo && repoBranches
       ? repoBranches.every(
@@ -431,15 +366,11 @@ export function planPullRequestActions(
     routes: mergeable.map((repo) => repo.pr?.mergeRoute ?? 'direct'),
     warning,
   });
-  // Once a merge request has started, keep its button mounted even if a
-  // poll observes one of GitHub's transient not-mergeable states.
   const showMerge =
     activity.mergingPr || (mergeable.length > 0 && cleanForMerge && !busy);
   const onlyStartsChat =
     openRepos.length > 0 &&
     openRepos.every((repo) => repo.pr?.mergeRoute === 'chat');
-  // The status describes the whole worktree only when every open PR is
-  // queued, and merge conflicts take precedence.
   const mergeQueue =
     !showMerge &&
     queued.length > 0 &&
@@ -452,8 +383,6 @@ export function planPullRequestActions(
         }
       : null;
 
-  // An open PR that cannot merge yet keeps its Merge, disabled with what it
-  // waits for; the merge queue status replaces it while the PR is queued.
   const waiting =
     openRepos.find((repo) => repo.pr?.readyToMerge !== true) ?? openRepos[0];
   const merge = showMerge

@@ -63,11 +63,6 @@ export const POST = accountRoute('digests', async (request: Request) => {
     if (error instanceof DigestUnbilledWorkLimitError) {
       return jsonError(429, error.message);
     }
-    // Deliberately the typed `{ error: { code, message } }` envelope rather than
-    // `jsonError`'s `{ error: string }`: 402 carries a machine-readable `code`
-    // across every surface that meters AI credits, matching `/api/cloud/*`.
-    // `readErrorMessage` in `digest-request-form.tsx` reads BOTH shapes so this
-    // does not degrade to the generic fallback.
     if (error instanceof DigestInsufficientCreditsError) {
       return Response.json(
         {
@@ -76,7 +71,6 @@ export const POST = accountRoute('digests', async (request: Request) => {
         { status: 402 },
       );
     }
-    // The route wrapper logs the cause once, on the terminal request line.
     annotateRequestError(error);
     return jsonError(500, 'Digest request failed');
   }

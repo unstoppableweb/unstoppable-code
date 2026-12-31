@@ -4,7 +4,6 @@ import { digestsRequest } from './digests/request';
 import { digestsSettingsGet, digestsSettingsUpdate } from './digests/settings';
 import { digestsSharingSet } from './digests/sharing';
 
-// Digest tools for listing, viewing, and managing digests.
 export const DIGEST_TOOLS: readonly ToolDefinition[] = [
   digestsList,
   digestsGet,

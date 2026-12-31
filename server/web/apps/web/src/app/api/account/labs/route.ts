@@ -13,10 +13,6 @@ import { ExperimentChoiceLimitError } from '@/lib/experiments/choices-service';
 
 export const dynamic = 'force-dynamic';
 
-// Account Labs: the experiments web lists, with this account's state. The
-// choices are the same account choices desktop reads through
-// `/api/v1/experiments/choices`.
-
 export const GET = accountRoute(
   'labs',
   async (request: Request): Promise<Response> => {

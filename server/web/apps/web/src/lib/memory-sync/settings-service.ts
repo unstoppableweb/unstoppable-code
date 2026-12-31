@@ -15,15 +15,6 @@ import type {
 } from '../../../generated/client';
 import { memorySyncError } from './errors';
 
-/*
- * Account settings and the D17 policy (CAN-5184, contract sections 7.2,
- * 10.4 and 17). A missing settings row reads as the defaults: sync off, both
- * scope modes `sync`, server consolidation allowed. Updates compare and set
- * on `revision`. The policy lists the organizations, among the caller's own
- * memberships, whose `personalMemoryOriginSync` is BLOCKED: a device holds
- * back user-scope notes saved in their projects, and the server refuses them.
- */
-
 type SettingsUpdate = z.output<typeof MemorySyncSettingsUpdateRequestSchema>;
 
 const SETTINGS_SELECT = {
@@ -120,10 +111,6 @@ function changedColumns(
   };
 }
 
-/**
- * Applies a settings change made against `update.revision`. A stale revision
- * answers `memory_settings_conflict`; turning sync off keeps cloud data.
- */
 export async function updateMemorySyncSettings(
   userId: number,
   update: SettingsUpdate,
@@ -157,7 +144,6 @@ export async function updateMemorySyncSettings(
   return readMemorySyncSettings(userId);
 }
 
-/** The organizations among the caller's memberships that block D17 sync. */
 export async function blockedOriginOrganizationIds(
   organizationIds: readonly number[],
   tx: Prisma.TransactionClient = prisma,
@@ -176,11 +162,6 @@ export async function blockedOriginOrganizationIds(
   return blocked.map((row) => row.organization.externalId);
 }
 
-/**
- * Whether a note saved in this organization's projects is blocked from
- * syncing. The organization's own policy decides, whether or not the caller
- * is still a member, so a note saved before leaving stays local.
- */
 export async function isMemoryOriginBlocked(
   organizationExternalId: string | null,
   tx: Prisma.TransactionClient = prisma,
@@ -195,10 +176,6 @@ export async function isMemoryOriginBlocked(
   return blocked > 0;
 }
 
-/**
- * The account's memory policy. The routes that serve it answer only inside
- * the rollout, which also lets the Cloud consolidate the account's scopes.
- */
 export async function memoryAccountPolicy(input: {
   readonly organizationIds: readonly number[];
 }): Promise<MemoryAccountPolicy> {
@@ -210,7 +187,6 @@ export async function memoryAccountPolicy(input: {
   };
 }
 
-/** A project's memory mode: the user's choice for it, else their default. */
 export async function projectMemorySyncMode(
   userId: number,
   trackedWorkspaceId: number | null,
@@ -234,8 +210,6 @@ export async function setProjectMemorySyncMode(input: {
 }): Promise<void> {
   const mode = DB_MODE[input.mode];
   await prisma.$transaction(async (tx) => {
-    // Serialize an explicit project choice (including the first preference)
-    // with cloud exposure. No scope is acquired after this settings lock.
     await tx.memorySyncSettings.createMany({
       data: { userId: input.userId },
       skipDuplicates: true,
@@ -268,11 +242,6 @@ export async function setProjectMemorySyncMode(input: {
   });
 }
 
-/**
- * Every project the account chose a mode for, as its devices read it to
- * honor "keep memory on this device" (design §22). Only the account's own
- * choices are listed; a project without one follows `defaultProjectScope`.
- */
 export async function listProjectMemorySyncModes(
   userId: number,
 ): Promise<MemoryProjectSettingList['projects']> {

@@ -98,7 +98,6 @@ const outputSchema = z.strictObject({
 
 type ConnectionGetOutput = z.infer<typeof outputSchema>;
 
-/** Reports only the authenticated connection's current grants and targets. */
 export const connectionGet = defineTool({
   name: 'connection_get',
   server: ['account', 'tasks'],

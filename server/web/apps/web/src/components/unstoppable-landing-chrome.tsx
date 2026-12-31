@@ -30,70 +30,21 @@ import {
 import { CHAT_PAGE, LOG_IN_LABEL } from '@/lib/account-api-contracts';
 import styles from './unstoppable-code-landing.module.css';
 
-/**
- * Public chrome (header + site footer) for the hosted marketing surface.
- *
- * Split out of `unstoppable-code-landing.tsx` deliberately: every marketing
- * route outside the homepage renders only this chrome, and importing it from
- * the 2,600-line landing client module dragged the entire homepage chunk into
- * /download, /invite/[code] and the 2FA panel.
- *
- * Brand-owned destinations (corporate links, socials, the legacy site origin)
- * come from `brand.web.marketing`, never from constants baked in here.
- */
-
 import { LOGIN_URL, DOWNLOAD_URL } from '@/lib/marketing-links';
 export { LOGIN_URL, DOWNLOAD_URL } from '@/lib/marketing-links';
 
-/** DOM id the hamburger points at with `aria-controls`. */
 const MOBILE_MENU_ID = 'mobile-navigation-menu';
 
-/** Focusable controls inside the phone menu. */
 const MOBILE_MENU_FOCUSABLE_SELECTOR = 'a[href], button:not([disabled])';
 
-/**
- * Mirror of the stylesheet breakpoint where the menu button stops being
- * rendered and the header's centre links take over.
- */
 const DESKTOP_MEDIA_QUERY = '(min-width: 1025px)';
 
-/**
- * How long the phone menu stays mounted after it closes, for its fade out;
- * the stylesheet's `uc-menu-out` runs for as long.
- */
 const MOBILE_MENU_CLOSE_MS = 160;
 
-/**
- * Visible name of the hosting product, read from the injected brand runtime.
- *
- * The hosted web app serves multiple branded hostnames, so no user-visible
- * product name may be a literal in shared chrome (CLAUDE.md, "Branding /
- * Whitelabeling"). With no brand context (a stray render outside
- * `<BrandProvider>`) this degrades to a brand-neutral noun rather than falling
- * back to one brand's name.
- */
 export function useHostProductName(): string {
   return useBrandOptional()?.web.title ?? 'this workspace';
 }
 
-/**
- * Login path used by the header's account action.
- *
- * `LOGIN_URL` sends a marketing visitor to the app after authentication, which
- * is right on a marketing route and WRONG inside the `(auth)` group: the
- * desktop app opens `/login?callbackURL=%2Fdesktop-auth%3F...`, and since the
- * auth layout renders this chrome, one click on the header account action used
- * to overwrite that query and drop the user on the default web route with
- * desktop pairing abandoned. Same for `/two-factor` and invite-accept callbacks.
- *
- * So on an auth route an existing `callbackURL` is carried through unchanged.
- * It is re-encoded, not concatenated, and is not sanitized here on purpose --
- * `/login` still runs it through `sanitizeCallbackURL`, which stays the single
- * validation point.
- *
- * Outside the auth group the current query is left alone: a marketing page's
- * own `?callbackURL=` is not a login intent and must not be promoted into one.
- */
 export function resolveLoginHref(
   pathname: string | null,
   search: string,
@@ -104,7 +55,6 @@ export function resolveLoginHref(
   return `/login?callbackURL=${encodeURIComponent(callbackURL)}`;
 }
 
-/** Route group whose pages carry a sign-in intent worth preserving. */
 const AUTH_ROUTES: readonly string[] = [
   '/login',
   '/two-factor',
@@ -117,7 +67,6 @@ function isAuthRoute(pathname: string): boolean {
   );
 }
 
-/** A footer link, optionally named for Datadog RUM click attribution. */
 type FooterLink = BrandWebMarketingLink & { ddActionName?: string };
 
 interface FooterLinkGroup {
@@ -125,19 +74,6 @@ interface FooterLinkGroup {
   links: readonly FooterLink[];
 }
 
-/**
- * Footer columns, legal links and copyright holder for the active brand,
- * straight from `brand.web.marketing` (Daniil, 2026-12-02): the columns are
- * `footerLinkGroups` as written (Product, Company and Socials for
- * `unstoppable-code`) and the bottom row's legal links are
- * `footerUtilityLinks`. Nothing is appended or relabelled here, so the brand
- * data is the one place the footer's wording lives.
- *
- * `copyrightHolder` is brand-owned too: no company name is hard-coded in this
- * file. Brands without a marketing surface fall back to their display name, and
- * a missing brand context renders no copyright line at all rather than a
- * literal.
- */
 function useFooterContent(): {
   groups: readonly FooterLinkGroup[];
   legalLinks: readonly FooterLink[];
@@ -173,14 +109,6 @@ function useFooterContent(): {
   };
 }
 
-/**
- * "Are we past hydration?" as an external store with exactly one transition.
- *
- * The header reads `window.location.search` only after hydration, so the
- * server tree and the hydration pass match exactly and React re-renders with
- * the real query immediately after. `useSyncExternalStore` rather than an
- * effect because `react-hooks/set-state-in-effect` forbids the effect form.
- */
 function subscribeToHydration(): () => void {
   return (): void => {};
 }
@@ -218,7 +146,6 @@ function FooterAnchor({ link }: { link: FooterLink }): JSX.Element {
   );
 }
 
-/** The footer's mark: the solid U with its ray at 56%, like the header's. */
 function FooterLogoMark(): JSX.Element {
   return (
     <svg aria-hidden fill="none" viewBox="0 0 24 24">
@@ -235,14 +162,6 @@ function FooterLogoMark(): JSX.Element {
   );
 }
 
-/**
- * The site footer (Daniil, 2026-12-02): the mark, then the brand's columns on
- * the landing grid, and a bottom row with the copyright and the legal links.
- * On phones the legal links are a fourth column, Legal, and the bottom row is
- * the copyright alone.
- * It paints `--uc-footer-surface` when a page sets one (the home page's
- * closing gradient), and the page surface otherwise.
- */
 export function LandingFooter(): JSX.Element {
   const { groups, legalLinks, copyrightHolder } = useFooterContent();
   const productName = useHostProductName();
@@ -270,9 +189,6 @@ export function LandingFooter(): JSX.Element {
               </ul>
             </section>
           ))}
-          {/* On phones the legal links are a column here, not a wrapped
-              row under the copyright (Daniil, 2026-12-03); the sheet shows
-              one of the two. */}
           {legalLinks.length > 0 && (
             <section
               className={`${styles.footerGroup} ${styles.footerLegalGroup}`}
@@ -290,11 +206,7 @@ export function LandingFooter(): JSX.Element {
         </nav>
       </div>
       <div className={styles.footerBottom}>
-        {copyrightHolder !== null && (
-          // Just "© Holder" (Daniil, 2026-12-02): no "Copyright", no year,
-          // no "All rights reserved". The holder keeps its own "Inc.".
-          <p>{`© ${copyrightHolder}`}</p>
-        )}
+        {copyrightHolder !== null && <p>{`© ${copyrightHolder}`}</p>}
         <nav aria-label="Legal" className={styles.footerLegal}>
           {legalLinks.map((link) => (
             <FooterAnchor key={link.label} link={link} />
@@ -305,24 +217,6 @@ export function LandingFooter(): JSX.Element {
   );
 }
 
-/**
- * Hides everything outside the open phone menu from assistive technology and
- * pointer input by marking `inert`.
- *
- * The live set is the dialog *and* the hamburger, because the hamburger doubles
- * as the menu's close control and sits in the header bar above the dialog
- * rather than inside it. That placement is the shipped visual design (a 65px
- * sticky bar with the panel dropped beneath it), so the boundary is drawn
- * around both nodes instead of relocating the button into the dialog.
- *
- * Walking up from each live node and inerting the siblings it does not contain
- * covers the branches *inside* the header too -- the logo, the centre links,
- * and the header actions -- which a header-level walk left pointer-interactive
- * behind the overlay.
- *
- * Returns the undo function; only elements this call marked are cleared, so a
- * pre-existing `inert` elsewhere on the page survives.
- */
 function markBackgroundInert(
   liveNodes: readonly (HTMLElement | null)[],
 ): () => void {
@@ -351,39 +245,20 @@ function markBackgroundInert(
   };
 }
 
-/**
- * Whether a selector match is actually reachable by Tab right now.
- *
- * The focus cycle's wrap boundary is "first" and "last", so a matched-but-
- * unfocusable node at either end silently breaks the trap and lets focus escape
- * the dialog. `checkVisibility` covers whatever the stylesheet hides at this
- * breakpoint; jsdom implements neither it nor layout (`offsetParent` is
- * hard-coded to `null` there), so its absence means "assume visible".
- */
 function isTabbable(element: HTMLElement): boolean {
   if (typeof element.checkVisibility !== 'function') return true;
   return element.checkVisibility();
 }
 
-/** One of the header's centre links, resolved for the current page. */
 interface HeaderNavLink {
   readonly label: string;
   readonly href: string;
-  /** Another site: opens in a new tab. */
   readonly external: boolean;
-  /** The page that's open, marked with `aria-current="page"`. */
   readonly current: boolean;
-  /** Test ids and Datadog action names, per placement. */
   readonly testIds?: { readonly header: string; readonly menu: string };
   readonly ddActionNames?: { readonly header: string; readonly menu: string };
 }
 
-/**
- * The header's centre links (Daniil, 2026-12-02): Changelog, Connectors,
- * GitHub and Domains, in that order. The primary navigation's Products and
- * Use cases menus are gone with this header; GitHub, which was an icon among
- * the right-hand actions, is one of these links now.
- */
 function useHeaderNavLinks(
   pathname: string | null,
   currentPage: 'marketplace' | undefined,
@@ -402,8 +277,6 @@ function useHeaderNavLinks(
       current: pathname === CHANGELOG_URL,
     },
     {
-      // Unconditional: the Marketplace is public for every brand, so the link
-      // depends on neither billing nor the copy corpus.
       label: CONNECTORS_LABEL,
       href: CONNECTORS_URL,
       external: false,
@@ -441,10 +314,6 @@ function useHeaderNavLinks(
   return links;
 }
 
-/**
- * A header link: `next/link` on this site, a plain anchor that opens a new tab
- * for another one.
- */
 function HeaderNavAnchor({
   link,
   placement,
@@ -458,7 +327,6 @@ function HeaderNavAnchor({
   link: HeaderNavLink;
   placement: 'header' | 'menu';
   className?: string;
-  /** Drawn after the label: the phone menu's mark for another site. */
   trailing?: ReactNode;
   onClick?: () => void;
   onFocus?: (event: React.FocusEvent<HTMLAnchorElement>) => void;
@@ -468,8 +336,6 @@ function HeaderNavAnchor({
   const shared = {
     'aria-current': link.current ? ('page' as const) : undefined,
     className,
-    // The dev spacing guide reads a menu link by its text line, without the
-    // row's padding, so the space between two links shows.
     'data-landing-guide-block': placement === 'menu' ? '' : undefined,
     'data-dd-action-name': link.ddActionNames?.[placement],
     'data-testid': link.testIds?.[placement],
@@ -494,20 +360,6 @@ function HeaderNavAnchor({
   );
 }
 
-/**
- * The centre links, absolutely centred in the header whatever the widths of
- * the logo and the actions (Daniil, 2026-12-02).
- *
- * One hover background is shared by the links and moves from link to link
- * (Daniil, 2026-12-02: "snappy hover bg movement when changing hover between
- * links"). On the first link hovered it appears in place, fading in rather
- * than flying in from wherever it last was; between links it slides and
- * resizes on a strong ease-out in 150ms; leaving the row fades it out where
- * it is. Keyboard focus moves it too. Mouse only: a tap would leave it stuck.
- * Reduced motion keeps the fade and drops the slide (the stylesheet). It is
- * placed through custom properties on the element itself, so moving it never
- * re-renders the header.
- */
 function HeaderNavLinks({
   links,
 }: {
@@ -520,7 +372,6 @@ function HeaderNavLinks({
     const highlight = highlightRef.current;
     if (highlight === null) return;
     if (!shownRef.current) {
-      // Place it without the slide, then let the style flush fade it in.
       highlight.setAttribute('data-instant', '');
       highlight.style.setProperty('--hl-x', `${link.offsetLeft}px`);
       highlight.style.setProperty('--hl-w', `${link.offsetWidth}px`);
@@ -570,25 +421,6 @@ function HeaderNavLinks({
   );
 }
 
-/**
- * `autoActivateSignups` is REQUIRED and has no default.
- *
- * It used to default to `true` "for test ergonomics" while the component
- * stayed exported. The three request-facing wrappers
- * (`UnstoppableMarketingShell`, `UnstoppableCodeLanding`,
- * `UnstoppableProductPage`) make it required, so the compile-time guarantee
- * held only because those three happened to be the sole consumers — the next
- * direct import would silently reopen the phantom-trial hole they were
- * introduced to close. Tests pass the value explicitly instead.
- *
- * `pendingSession` keeps its default: it is a viewer-state refinement, not a
- * capability gate, and getting it wrong labels a CTA rather than pointing it at
- * a route that 404s.
- *
- * The logo is the solid lockup in the header's ink (`mark="solid"`), one SVG
- * whose every fill is `currentColor`, so it paints correctly in either theme
- * before any JavaScript runs and nothing swaps after hydration.
- */
 export function LandingHeader({
   pendingSession = false,
   signedIn = false,
@@ -597,22 +429,9 @@ export function LandingHeader({
   logoOnly = false,
 }: {
   pendingSession?: boolean;
-  /**
-   * Viewer already has a non-guest account session. `/` is now the public
-   * homepage for EVERYONE, signed in or not, so without this the header tells
-   * a signed-in member to log in on the one page they can still reach while
-   * authenticated. Flips the secondary action to a link into the app instead.
-   * Resolved server-side (`MarketingChromeFlags.signedIn`); defaults to false
-   * so a caller that never resolves a session renders the anonymous chrome.
-   */
   signedIn?: boolean;
   autoActivateSignups: boolean;
-  /** Marks the header link for the public section being rendered. */
   currentPage?: 'marketplace';
-  /**
-   * The login screen's header: the logo alone, no links and no actions
-   * (Daniil, 2026-12-02).
-   */
   logoOnly?: boolean;
 }): JSX.Element {
   const productName = useHostProductName();
@@ -623,22 +442,13 @@ export function LandingHeader({
     getHydratedSnapshot,
     getHydratedServerSnapshot,
   );
-  // Read from `window.location` rather than `useSearchParams()`: that hook
-  // forces a Suspense boundary (or a client-render bail-out) onto every
-  // statically prerendered marketing route that renders this header. The read
-  // is gated on hydration so the server tree and the hydration pass match, and
-  // `pathname` re-renders the header on client navigation.
   const search =
     hydrated && typeof window !== 'undefined' ? window.location.search : '';
   const loginHref = pendingSession
     ? '/pending'
     : resolveLoginHref(pathname, search);
   const showDownloadCta = (autoActivateSignups || signedIn) && !pendingSession;
-  // A signed-in member needs a way INTO the app, not a second login. Pending
-  // still wins: that viewer has a session but no app to open yet.
   const showOpenApp = signedIn && !pendingSession;
-  // The header offers Log in, to the login screen, instead of Sign up
-  // (Daniil, 2026-12-02); Download is the way in for someone new.
   const secondaryHref = showOpenApp
     ? CHAT_PAGE
     : pendingSession
@@ -650,8 +460,6 @@ export function LandingHeader({
       ? 'Request status'
       : LOG_IN_LABEL;
   const [menuOpen, setMenuOpen] = useState(false);
-  // The menu fades out before it leaves the page: closed, it stays mounted
-  // (and out of reach) for `MOBILE_MENU_CLOSE_MS`.
   const [menuClosing, setMenuClosing] = useState(false);
   const closeTimerRef = useRef<number | null>(null);
   const stopClosing = useCallback((): void => {
@@ -674,8 +482,6 @@ export function LandingHeader({
     }, MOBILE_MENU_CLOSE_MS);
   }, [stopClosing]);
   useEffect(() => stopClosing, [stopClosing]);
-  // The sticky header draws its bottom divider only once content has scrolled
-  // beneath it, so the hero's top stays seamless at rest.
   const [scrolled, setScrolled] = useState(false);
   useEffect(() => {
     const update = (): void => setScrolled(window.scrollY > 0);
@@ -686,13 +492,6 @@ export function LandingHeader({
   const menuRef = useRef<HTMLDivElement>(null);
   const menuTriggerRef = useRef<HTMLButtonElement>(null);
 
-  /**
-   * Modal-dialog behavior for the phone menu: focus moves into the menu on
-   * open, Tab/Shift+Tab cycle through the menu's reachable controls plus the
-   * hamburger (which is the close control), Escape closes, everything outside
-   * those two nodes -- including the rest of the header -- is inert, body
-   * scroll is locked, and focus returns to the hamburger on close.
-   */
   useEffect(() => {
     if (!menuOpen) return undefined;
     const trigger = menuTriggerRef.current;
@@ -710,7 +509,6 @@ export function LandingHeader({
       return trigger === null ? inMenu : [trigger, ...inMenu];
     }
 
-    // A tap or click open leaves the first link unpainted; see `focusMenuRow`.
     const firstTabbable = menuTabbables()[0];
     if (firstTabbable) focusMenuRow(firstTabbable);
 
@@ -745,10 +543,6 @@ export function LandingHeader({
     }
 
     document.addEventListener('keydown', handleKeyDown);
-    // Hiding the root's overflow removes a classic scrollbar, and Chrome does
-    // not honour `scrollbar-gutter` on the viewport in that state, so the
-    // page would widen and shift. Measure the scrollbar first and pad the
-    // body by exactly that much while the menu is open.
     const scrollbarWidth =
       window.innerWidth - document.documentElement.clientWidth;
     const previousOverflow = document.documentElement.style.overflow;
@@ -759,9 +553,6 @@ export function LandingHeader({
     }
     const releaseInert = markBackgroundInert([menuRef.current, trigger]);
 
-    // The hamburger is `display: none` above the breakpoint, so an open menu
-    // that survives a resize would strand the scroll lock and the inert page
-    // with no visible close control.
     const desktopQuery =
       typeof window.matchMedia === 'function'
         ? window.matchMedia(DESKTOP_MEDIA_QUERY)
@@ -781,13 +572,6 @@ export function LandingHeader({
     };
   }, [menuOpen, closeMenu]);
 
-  /*
-   * The phone menu is plain navigation markup, deliberately NOT `role="menu"` /
-   * `role="menuitem"`. An ARIA menu commits to an Arrow/Home/End keyboard
-   * contract; these are Tab-navigated links, so the roles announced a widget
-   * whose keyboard behavior does not exist. It lists the same links as the
-   * header's centre row, which it replaces at 1024px and under.
-   */
   if (logoOnly) {
     return (
       <header
@@ -835,9 +619,6 @@ export function LandingHeader({
           >
             {secondaryLabel}
           </Link>
-          {/* On a phone the header's Download steps aside and this same link
-              is the one action, in the ghost button, with no fill: the
-              page's blue stays with Download (Daniil, 2026-12-03). */}
           <Link
             prefetch={false}
             className={buttonClassName({
@@ -849,9 +630,6 @@ export function LandingHeader({
           >
             {secondaryLabel}
           </Link>
-          {/* The header's white Download opens the download page, every
-              build in one place (Daniil, 2026-12-02); the hero's button is
-              the one that downloads. */}
           <Link
             prefetch={false}
             className={buttonClassName({
@@ -876,9 +654,6 @@ export function LandingHeader({
             ref={menuTriggerRef}
             type="button"
           >
-            {/* Two lines (Lucide's equal; Daniil, 2026-12-03: "2 lines
-                hamburger, not 3") that cross into the close mark as the menu
-                opens (the stylesheet, by aria-expanded). */}
             <span className={styles.menuGlyph} aria-hidden="true">
               <Equal />
             </span>
@@ -909,10 +684,6 @@ export function LandingHeader({
               />
             ))}
           </nav>
-          {/* The header's two actions, full width at the menu's foot with
-              the main one on top: the header's own Log in steps aside while
-              the menu is open. `multiline` is the button's 44px touch
-              height. */}
           <div className={styles.mobileMenuActions}>
             <Link
               prefetch={false}

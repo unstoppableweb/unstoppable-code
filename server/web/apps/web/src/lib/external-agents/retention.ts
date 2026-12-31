@@ -31,15 +31,6 @@ export type ExternalAgentRetentionResult = CloudWriteStoragePurge & {
   credentials: Awaited<ReturnType<typeof purgeExpiredCredentialRecords>>;
 };
 
-/**
- * Enforces MCP and OAuth retention: expires undecided pending actions, materializes
- * expired connections and idle token families, purges expired credential records,
- * scrubs stored arguments and outcomes past 24 hours and tombstones past 90 days,
- * and deletes write receipts past 90 days, expired read cursors, and stale cloud-write
- * admissions, call windows and receipts. It runs whether or not the MCP flag is on,
- * because removing expired data is always safe. Called by the
- * `external-agents/retention` route and the scheduler (CAN-7962).
- */
 export async function runExternalAgentRetention(
   now: Date,
 ): Promise<ExternalAgentRetentionResult> {
@@ -50,7 +41,6 @@ export async function runExternalAgentRetention(
   const chatMatches = await purgeExpiredChatMatches(now);
   const cloudWriteStorage = await purgeExpiredCloudWriteStorage(undefined, now);
   const liveReadWindows = await purgeExpiredLiveReadWindows();
-  // Request-time checks already reject expired connections, families, and actions; only retained-row cleanup waits for this sweep.
   const connectionsExpired = await expireConnectionsDue({
     now,
     limit: RETENTION_BATCH_LIMIT,

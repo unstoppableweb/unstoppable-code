@@ -28,12 +28,8 @@ import {
 const SAVE_FAILED = "Couldn't save the account. Try again.";
 const REMOVE_FAILED = "Couldn't remove the account. Try again.";
 const ADD_FAILED = "Couldn't start logging in to the account. Try again.";
-// The open account's own fields (a token, an endpoint, an OAuth app) aren't
-// filled in yet, or its sign-in is already under way.
 const DETAILS_REQUIRED =
   "Fill in this account's login details below, or finish the login already open.";
-// The connector asks for setup the web panel cannot collect for a new account
-// (a token, the person's own OAuth app, or a choice of endpoint).
 const ADD_NEEDS_SETUP =
   'This connector needs more setup to add an account. Add it from the desktop app.';
 
@@ -113,7 +109,6 @@ export function useMcpSavedAdd(
   };
 }
 
-/** The sentence for a start that didn't reach a sign-in, or null when it did. */
 function startFailure(
   outcome: AccountMcpStartOutcome,
   needsSetup: string,
@@ -135,16 +130,6 @@ function startFailure(
   return ADD_FAILED;
 }
 
-/**
- * The Portal's account controls for one curated connector (CAN-6226): Add
- * another account starts a sign-in to a new configuration named by the
- * person, Rename and Make default edit the cloud connection in place, and
- * Remove deletes it from the account.
- * `template` is the connector's own sign-in target, which the new account
- * copies with a fresh configuration and its name. A row's Sign in runs on the
- * open account only, through the panel's own controller and target, so the
- * row and the panel share one sign-in; on another row it opens that account.
- */
 export function useRemoteControlMcpAccountActions({
   manageable,
   template,
@@ -153,19 +138,8 @@ export function useRemoteControlMcpAccountActions({
   onRefresh,
   placement = null,
 }: {
-  /** The person holds accounts of a curated connector they may manage. */
   manageable: boolean;
-  /**
-   * What a new account signs in with; null where the Portal can't start one
-   * (a connector only the desktop signs in to), which offers no Add.
-   */
   template: AccountMcpConnectionTarget | null;
-  /**
-   * The panel's sign-in for the open account: its controller, its target
-   * and which account it is, plus how to open another. Null where the Portal
-   * can't sign an account in (a desktop-only connector), which offers no
-   * row Sign in.
-   */
   signIn: {
     readonly start: AccountMcpConnectionStart;
     readonly target: AccountMcpConnectionTarget;
@@ -174,7 +148,6 @@ export function useRemoteControlMcpAccountActions({
   } | null;
   startRequests?: AccountMcpStartRequests;
   onRefresh: () => void | Promise<void>;
-  /** Records where an added account goes, as its sign-in starts (CAN-8552). */
   placement?: {
     readonly begin: (
       configId: string,
@@ -202,8 +175,6 @@ export function useRemoteControlMcpAccountActions({
           label: string,
           choice?: McpSignInPlacementChoice,
         ): Promise<string | null> => {
-          // A new account has no endpoint yet; the panel has no endpoint
-          // choice for it, so a connector with several sends the person on.
           if (template.endpointChoiceRequired) return ADD_NEEDS_SETUP;
           const configId =
             startRequests?.retryAddConfigId(template.serverKey) ??
@@ -226,11 +197,6 @@ export function useRemoteControlMcpAccountActions({
           );
         }
       : undefined;
-    // Called from the row's click, so the start opens its tab with the
-    // gesture. Another row opens its account first; the open one starts only
-    // when its fields are ready (a typed token, a chosen endpoint, an OAuth
-    // app), as the panel's own Sign in does, and any setup or failure shows
-    // in that row's fields.
     const signInAccount = signIn
       ? (connection: AccountMcpConnection): Promise<string | null> => {
           if (connection.id !== signIn.openConnectionId) {

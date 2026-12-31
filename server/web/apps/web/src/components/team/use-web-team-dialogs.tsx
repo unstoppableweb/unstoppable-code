@@ -5,8 +5,6 @@ import dynamic from 'next/dynamic';
 import type { WorkspaceContextOrganization } from '@canopy/protocol/workspace-context';
 import type { ComputerProjectSource } from './browser-upgrade-port';
 
-// Opened from the account menu, never part of the first screen: the shared
-// dialog and its upgrade store load only when one opens.
 const PersonalTeamUpgradeDialog = dynamic(
   () =>
     import('./personal-team-upgrade-dialog').then(
@@ -29,20 +27,13 @@ type TeamDialog =
       readonly organization: WorkspaceContextOrganization;
     };
 
-/**
- * The account menu's Invite teammates dialogs on the web (CAN-3706): Create a
- * team from Personal, or invite into an organization. Both are the shared
- * dialog and outlive the closed menu.
- */
 export function useWebTeamDialogs({
   accountKey,
   personalOrganizationId,
   computerProjects,
 }: {
-  /** The signed-in, non-guest account, or `null`. */
   readonly accountKey: string | null;
   readonly personalOrganizationId: string | null;
-  /** Create a team brings this computer's Personal projects (CAN-7440). */
   readonly computerProjects?: ComputerProjectSource | null;
 }): {
   readonly openCreateTeam: () => void;

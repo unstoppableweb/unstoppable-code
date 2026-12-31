@@ -1,17 +1,3 @@
-// ---------------------------------------------------------------------------
-// The explicit-target project actions for a pipeline run on cloud projects
-// (CAN-6086). The cloud run's host steps (CP-32) dispatch through this port,
-// as desktop's do through `createDesktopPipelineProjectBotPort`.
-//
-// Messages are sent as the run's step (a `pipeline` sender), so the target
-// chat attributes them to the run, as desktop's pipeline sends are.
-//
-// Every write runs as the run owner's web core principal, through the web
-// core operations a client would call, never Core directly. A project the
-// principal cannot see, or whose saved owner is not the run's, reads as
-// `not_found`. Bots are desktop-only (Orchestrator runs on desktop).
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   AgentPortError,
@@ -58,7 +44,6 @@ import {
 
 const logger = loggerFor('agent-actions/project-port');
 
-/** A pipeline's project write runs as its owner's web core principal. */
 export type WebPipelineProjectCall = AgentActionCall<WebCoreSession>;
 
 type CoreChatCreateParams = z.input<
@@ -77,32 +62,19 @@ type CoreChatSendReceiptResult = z.output<
   (typeof CORE_QUERY_DEFINITIONS)['core.chat.send.receipt']['result']
 >;
 
-/** A cloud project as the run owner sees it. */
 export interface WebProject {
   readonly projectId: string;
   readonly kind: 'git' | 'cowork';
-  /** The owning organization's external ID; null for Personal. */
   readonly ownerOrganizationId: string | null;
 }
 
-/** A chat of a task, as `core.chat.list` lists it. */
 export interface WebTaskChat {
   readonly chatId: string;
   readonly state: string;
 }
 
-/**
- * The web core operations the port composes, each run as `session`.
- * Injectable for tests; production calls the served handlers in process.
- */
 export interface WebProjectCore {
-  /** `core.workspace.get`; throws `not_found` for a project not the principal's. */
   getProject(session: WebCoreSession, projectId: string): Promise<WebProject>;
-  /**
-   * `core.chat.list`: one page of a task's chats, archived ones included,
-   * and the cursor of the next page. Each listed chat costs a Core status
-   * read.
-   */
   taskChats(
     session: WebCoreSession,
     scope: { readonly workspaceId: string; readonly worktreeId: string },
@@ -111,51 +83,30 @@ export interface WebProjectCore {
     readonly items: readonly WebTaskChat[];
     readonly nextCursor: string | null;
   }>;
-  /** `core.chat.create`: idempotent by its tab ID. */
   createChat(
     session: WebCoreSession,
     params: CoreChatCreateParams,
   ): Promise<CoreChatCommandReceipt>;
-  /**
-   * `core.chat.snapshot.get` for one chat: whether the principal can see it
-   * in the task, found by ID however many chats the task holds.
-   */
   chatInTask(
     session: WebCoreSession,
     scope: { readonly workspaceId: string; readonly worktreeId: string },
     chatId: string,
   ): Promise<boolean>;
-  /**
-   * `core.chat.message.send`, sent as `sender`, which only a trusted server
-   * caller supplies: idempotent by its command ID. `queued` says Core queued
-   * the turn behind another. `signal` is the step's withdrawal: a send
-   * withdrawn while it is prepared posts no turn.
-   */
   sendMessage(
     session: WebCoreSession,
     params: CoreChatMessageSendParams,
     sender: CloudPipelineTurnSender,
     signal?: AbortSignal,
-    /** A scheduled run sends it (CAN-10104). */
     unattended?: boolean,
   ): Promise<{ receipt: CoreChatCommandReceipt; queued: boolean }>;
-  /**
-   * `core.chat.attachment.upload` (CAN-5988): one file into the chat,
-   * keyed by its idempotency key, for the message that attaches it.
-   */
   uploadAttachment(
     session: WebCoreSession,
     params: CoreChatAttachmentUploadParams,
   ): Promise<{ readonly attachmentId: string }>;
-  /** `core.chat.send.receipt`: the turn a command ID was accepted as, if any. */
   sendReceipt(
     session: WebCoreSession,
     params: CoreChatSendReceiptParams,
   ): Promise<CoreChatSendReceiptResult>;
-  /**
-   * `core.chat.snapshot.get`: the turns Core still holds queued in a chat,
-   * by ID. A conversation v1 chat queues none.
-   */
   queuedTurnIds(
     session: WebCoreSession,
     scope: { readonly workspaceId: string; readonly worktreeId: string },
@@ -163,7 +114,6 @@ export interface WebProjectCore {
   ): Promise<readonly string[]>;
 }
 
-/** Chats a task's root lookup reads per `core.chat.list` page. */
 const TASK_CHAT_PAGE = 100;
 
 export const WEB_PROJECT_CORE: WebProjectCore = {
@@ -215,8 +165,6 @@ export const WEB_PROJECT_CORE: WebProjectCore = {
   },
   sendMessage: async (session, params, sender, signal, unattended) => {
     const method = 'core.chat.message.send';
-    // The operation's own gates and params, then its handler body with the
-    // trusted sender the wire cannot carry.
     await servedWebCoreOperation(session, method);
     const definition = CORE_INSTRUCTION_DEFINITIONS[method];
     const parsed = definition.params.safeParse(params);
@@ -264,11 +212,6 @@ export const WEB_PROJECT_CORE: WebProjectCore = {
   },
 };
 
-/**
- * A web core refusal as the port refusal an agent action answers. A write
- * the web core asks to retry under the same key may have happened, so it is
- * an unknown outcome (`isUnknownWriteOutcome`) and keeps its key uncertain.
- */
 export function agentPortErrorFromWebCore(
   payload: CanopyErrorPayload,
 ): AgentPortError {
@@ -301,7 +244,6 @@ export function agentPortErrorFromWebCore(
   }
 }
 
-/** Runs a web core call, its refusal rethrown as a port refusal. */
 async function core<T>(run: () => Promise<T>): Promise<T> {
   try {
     return await run();
@@ -312,13 +254,6 @@ async function core<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
-/**
- * A write through the web core. A refusal maps as `core` maps it; any other
- * failure (a chat's provisioning failing after Core made its session, or a
- * socket reset after Core accepted a turn) may have come after the write
- * took effect, so it is an unknown outcome: the key stays uncertain, and only
- * the same request may retry it, which finds what was written.
- */
 async function coreWrite<T>(run: () => Promise<T>): Promise<T> {
   try {
     return await core(run);
@@ -345,11 +280,6 @@ function sameOwner(project: WebProject, owner: AgentProjectOwner): boolean {
     : project.ownerOrganizationId === owner.organizationId;
 }
 
-/**
- * The run owner's project. One the principal cannot see, or whose saved
- * owner is not the run's, reads as missing: a run never learns that another
- * owner's project exists.
- */
 async function ownedProject(
   coreOps: WebProjectCore,
   session: WebCoreSession,
@@ -368,7 +298,6 @@ async function ownedProject(
   return project;
 }
 
-/** The task's root chat, unless it is missing or archived. */
 async function liveTask(
   coreOps: WebProjectCore,
   session: WebCoreSession,
@@ -381,9 +310,6 @@ async function liveTask(
   );
   if (!isUuid(taskId)) throw unavailable;
   const task = canonicalizeUuid(taskId);
-  // The root is the chat the task is named by. It need not be the oldest:
-  // closing a task's root promotes a surviving chat, which then names the
-  // task while the archived former root still lists before it.
   let cursor: string | undefined;
   do {
     const page = await core(() =>
@@ -403,11 +329,6 @@ async function liveTask(
   throw unavailable;
 }
 
-/**
- * D11: an agent-originated run acts only while its agent's chat is still
- * the run owner's, in a project with the run's owner. Cloud chats have no
- * approval settings to admit against, so this is the whole check.
- */
 async function assertAgentOrigin(
   coreOps: WebProjectCore,
   session: WebCoreSession,
@@ -447,7 +368,6 @@ async function assertAgentOrigin(
   }
 }
 
-/** A created chat's receipt outcome, or the refusal it stands for. */
 function assertCreated(receipt: CoreChatCommandReceipt): void {
   if (receipt.outcome === 'applied' || receipt.outcome === 'already_applied')
     return;
@@ -462,13 +382,11 @@ function assertCreated(receipt: CoreChatCommandReceipt): void {
   );
 }
 
-/** A captured display name, normalized like a chat title (desktop D3). */
 function pipelineSenderTitle(
   name: string | undefined,
   fallback: string,
 ): string {
   const label = (name ?? '')
-    // Captured names are display text; control characters never reach the UI.
     // eslint-disable-next-line no-control-regex
     .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
     .replace(/\s+/g, ' ')
@@ -477,10 +395,6 @@ function pipelineSenderTitle(
   return label.length > 0 ? label : fallback;
 }
 
-/**
- * The run's step as a turn's sender, from the trusted caller, never from
- * step inputs: a send is attributed to the run, as desktop's pipeline sends.
- */
 export function pipelineTurnSender(
   caller: PipelineTrustedCaller,
   pipelineName?: string,
@@ -496,12 +410,6 @@ export function pipelineTurnSender(
   };
 }
 
-/**
- * A run's own settings for the message a step sends (CAN-6857): the turn's
- * thinking and fast mode, which apply to that message only, as desktop's
- * per-turn override applies only to a pipeline-attributed send, and copies
- * of the files it attaches, uploaded to the chat before it is sent.
- */
 export interface WebPipelineMessageOptions {
   readonly modelConfig?: {
     readonly thinkingLevel?: string;
@@ -510,7 +418,6 @@ export interface WebPipelineMessageOptions {
   readonly attachments?: readonly WorkerPipelineHostAttachment[];
 }
 
-/** What a message's options are fingerprinted by: files by digest, not bytes. */
 function messageFingerprint(
   message: WebPipelineMessageOptions,
 ): Record<string, unknown> {
@@ -533,30 +440,13 @@ function messageFingerprint(
 
 export interface WebPipelineProjectPortOptions {
   readonly core?: WebProjectCore;
-  /** The host step's idempotency key, which names what it creates and sends. */
   readonly idempotencyKey: string;
-  /** The step's journaled task ID, which a created Cowork task takes. */
   readonly plannedTaskId?: string;
-  /** The pipeline's display name, the title its sends show. */
   readonly pipelineName?: string;
-  /**
-   * An earlier attempt under the key may have sent its message, so a send
-   * first asks `core.chat.send.receipt` for the turn Core accepted.
-   */
   readonly uncertain?: boolean;
-  /** The run's own settings for the message the step sends. */
   readonly message?: WebPipelineMessageOptions;
-  /**
-   * A schedule started the run (CAN-10104): its messages run without the
-   * accounts an "All projects" fill added.
-   */
   readonly unattended?: boolean;
-  /**
-   * The step's withdrawal: a step withdrawn while its files upload sends no
-   * message.
-   */
   readonly signal?: AbortSignal;
-  /** Whether the run's own recorded sends queued an input; production reads the receipts. */
   readonly queuedByRun?: (
     session: WebCoreSession,
     executionId: string,
@@ -565,17 +455,12 @@ export interface WebPipelineProjectPortOptions {
   ) => Promise<boolean>;
 }
 
-/**
- * The receipt of a message Core accepted: queued behind a running turn
- * (`queuedMessageId` is the turn a steer names) or started.
- */
 function acceptedInput(
   address: ProjectReceiptAddress,
   receipt: { messageId?: string; entityId?: string },
   queued: boolean,
 ): AcceptedInputReceipt {
   if (receipt.messageId === undefined)
-    // Core accepted the turn, so this is an unknown outcome a retry confirms.
     throw new AgentPortError(
       'surface_unavailable',
       'The message was sent, but its receipt was incomplete. Retry the same step to confirm it.',
@@ -597,12 +482,6 @@ function acceptedInput(
     : { ...base, disposition: 'started', messageId: receipt.messageId };
 }
 
-/**
- * The run's message to a chat, sent as the run's step. A retry after an
- * unknown outcome first finds the turn Core may have accepted, so it is
- * confirmed without passing the send gates again; Core dedups by the command
- * ID either way.
- */
 async function sendInput(
   coreOps: WebProjectCore,
   session: WebCoreSession,
@@ -626,14 +505,11 @@ async function sendInput(
         commandId,
       }),
     ).catch((error: unknown) => {
-      // A v1 chat keeps no send receipts: its resend is deduplicated instead.
       if (error instanceof AgentPortError && error.code === 'invalid_target')
         return null;
       throw error;
     });
     if (found?.outcome === 'matched') {
-      // The receipt keeps no turn status: a turn Core still queues keeps
-      // its queued disposition, so the run can name it later.
       const turnId = found.receipt.entityId;
       const queued =
         turnId !== undefined &&
@@ -645,8 +521,6 @@ async function sendInput(
       return acceptedInput(address, found.receipt, queued);
     }
   }
-  // Each file goes into the chat first, keyed by the message and its place
-  // in it, so a retry uploads none of them twice.
   const attachments: { attachmentId: string }[] = [];
   for (const [index, file] of (message?.attachments ?? []).entries())
     attachments.push(
@@ -667,8 +541,6 @@ async function sendInput(
         }),
       ),
     );
-  // A step withdrawn while its files uploaded sends nothing; the uploads
-  // stay keyed, so its retry finds them.
   input.signal?.throwIfAborted();
   const modelConfig = message?.modelConfig;
   const sent = await coreWrite(() =>
@@ -704,12 +576,6 @@ async function sendInput(
   return acceptedInput(address, sent.receipt, sent.queued);
 }
 
-/**
- * The explicit-target actions for a pipeline host step on cloud projects,
- * bound to its trusted caller at construction; the call's own scope is
- * ignored and its host is the run owner's web core session. Every message
- * is sent as the run's step.
- */
 export function createWebPipelineProjectPort(
   caller: PipelineTrustedCaller,
   options: WebPipelineProjectPortOptions,
@@ -761,7 +627,6 @@ export function createWebPipelineProjectPort(
             : `${action.type} isn't available to cloud pipelines.`,
         );
       if (action.type === 'projects.send_message') {
-        // A run waits for a reply with its own step, not an inline watcher.
         if (action.watchers !== undefined && action.watchers.length > 0)
           throw new AgentPortError(
             'unsupported_action',
@@ -796,7 +661,6 @@ export function createWebPipelineProjectPort(
           project.projectId,
           action.taskId,
         );
-        // A chat outside the task is refused by the send as missing.
         if (!isUuid(action.chatId))
           throw new AgentPortError('not_found', 'The chat was not found.');
         const receipt = await send(
@@ -829,7 +693,6 @@ export function createWebPipelineProjectPort(
           chatId: canonicalizeUuid(action.chatId),
         };
         const queuedMessageId = canonicalizeUuid(action.queuedMessageId);
-        // A run steers only an input it queued itself (desktop's rule).
         if (
           !(await queuedByRun(
             session,
@@ -839,10 +702,6 @@ export function createWebPipelineProjectPort(
           ))
         )
           throw missing;
-        // A cloud session can't take input into a running turn: promoting a
-        // queued turn interrupts the running one instead. So the run's own
-        // queued input stays queued, with desktop's refusal for a session
-        // that can't steer, as the cloud chat tools report it.
         throw new AgentPortError(
           'missing_capability',
           "The queued message can't be steered now. It stays queued.",
@@ -851,14 +710,11 @@ export function createWebPipelineProjectPort(
       const commandId = agentActionUuid(`pipeline-command:${user}:${key}`);
       let receipt: CreatedTaskChatReceipt;
       if (action.type === 'projects.create_task') {
-        // The shared contract: code tasks come from the worktree workflow.
         if (project.kind !== 'cowork')
           throw new AgentPortError(
             'unsupported_action',
             'Code tasks must be created through the existing worktree-creation workflow.',
           );
-        // A task ID this caller has not pinned could not be found again on
-        // a replay, so a pipeline never creates a task without one.
         if (options.plannedTaskId === undefined)
           throw new AgentPortError(
             'validation_failed',
@@ -869,10 +725,7 @@ export function createWebPipelineProjectPort(
             'validation_failed',
             'A cloud task ID must be a UUID.',
           );
-        // The task is its founding chat: the tab ID is the task ID.
         const taskId = canonicalizeUuid(options.plannedTaskId);
-        // A step withdrawn while its project and task were read creates
-        // nothing.
         options.signal?.throwIfAborted();
         assertCreated(
           await coreWrite(() =>
@@ -901,10 +754,7 @@ export function createWebPipelineProjectPort(
           project.projectId,
           action.taskId,
         );
-        // Named by the step's key, so a replay reaches the same chat.
         const chatId = agentActionUuid(`pipeline-chat:${user}:${key}`);
-        // A step withdrawn while its project and task were read creates
-        // nothing.
         options.signal?.throwIfAborted();
         assertCreated(
           await coreWrite(() =>
@@ -923,21 +773,14 @@ export function createWebPipelineProjectPort(
           chatCreated: true,
         };
       }
-      // The first message goes to the chat the step created, as the run.
       if (action.initialMessage !== undefined) {
         const { address } = receipt;
         if (!('projectId' in address))
           throw new AgentPortError('execution_failed', 'Not a project chat.');
         let input: AcceptedInputReceipt;
         try {
-          // A new chat's first message takes the run's settings and its
-          // files, as desktop's first message takes the step's attachments.
           input = await send(address, action.initialMessage, options.message);
         } catch (error) {
-          // The chat exists, so a refusal of its first message is this
-          // step's answer, recorded under its key like any result: a replay
-          // returns it, and the key cannot create another task. An unknown
-          // outcome still throws and keeps the key uncertain.
           if (
             !(error instanceof AgentPortError) ||
             isUnknownWriteOutcome(error)
@@ -961,31 +804,15 @@ export function createWebPipelineProjectPort(
 export interface WebPipelineProjectRequest {
   readonly action: ProjectAction | BotAction;
   readonly caller: PipelineTrustedCaller;
-  /** The run owner's web core session: every operation runs as it. */
   readonly session: WebCoreSession;
-  /** The host step's idempotency key; a retry under it replays the receipt. */
   readonly idempotencyKey: string;
-  /** The step's journaled task ID, which a created Cowork task takes. */
   readonly plannedTaskId?: string;
-  /** The pipeline's display name, the title its sends show. */
   readonly pipelineName?: string;
-  /** The run's own settings for the message the step sends (CAN-6857). */
   readonly message?: WebPipelineMessageOptions;
-  /** The step's withdrawal; not part of the request's fingerprint. */
   readonly signal?: AbortSignal;
-  /** A schedule started the run (CAN-10104); fixed for the run. */
   readonly unattended?: boolean;
 }
 
-/**
- * A pipeline host step's project write on cloud projects, behind the
- * durable receipts: a retry under the step's key replays the recorded
- * receipt without writing again, a reuse of the key for another request is
- * `idempotency_conflict`, and a write whose outcome is unknown keeps the key
- * uncertain, so only the same request may retry it, and that retry confirms
- * a send Core may have accepted. A refusal is answered, not recorded, so a
- * retry after it runs the write again.
- */
 export async function dispatchWebPipelineProjectAction(
   request: WebPipelineProjectRequest,
   deps: {
@@ -1009,8 +836,6 @@ export async function dispatchWebPipelineProjectAction(
           ? 'chat.send_message'
           : 'chat.create',
       call,
-      // Pipeline keys never meet a chat agent's tool-use keys, and a run
-      // finds its own sends by this prefix (`isPipelineQueuedInput`).
       idempotencyKey: `pipeline:${caller.executionId}:${request.idempotencyKey}`,
       payload: {
         action,

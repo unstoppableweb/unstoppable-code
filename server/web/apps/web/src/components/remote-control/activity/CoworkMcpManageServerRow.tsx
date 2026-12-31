@@ -50,10 +50,6 @@ function statusClassName(row: CoworkMcpManageRow): string {
   return row.signIn === 'not_needed' ? 'fg-tertiary' : '';
 }
 
-/**
- * One server in the MCP servers dialog: its name, description and sign-in
- * line, an on/off switch, and the action or menu its sign-in calls for.
- */
 export function CoworkMcpManageServerRow({
   row,
   error,
@@ -147,7 +143,6 @@ function RowDetail({
 }): JSX.Element | null {
   const description = row.item.description.trim();
   if (description === '' && row.status === null) return null;
-  // The description gives way first: the sign-in status never truncates.
   return (
     <p
       className="flex min-w-0 items-baseline text-2xs fg-secondary"
@@ -185,7 +180,6 @@ interface RowSignInActionProps {
   readonly onCancelSignIn: CoworkMcpManageServerRowProps['onCancelSignIn'];
 }
 
-/** A waiting sign-in's Reopen and cancel, or Reconnect for an expired one. */
 function RowSignInAction({
   row,
   busy,
@@ -220,16 +214,10 @@ export interface CoworkMcpServerMenuProps {
   readonly name: string;
   readonly canChangeEndpoint: boolean;
   readonly disabled: boolean;
-  /** Prefixes `-menu-trigger`, `-menu`, `-switch-account`, `-change-endpoint` and `-sign-out`. */
   readonly testIdPrefix: string;
   readonly onAction: (action: CoworkMcpManageMenuAction) => void;
 }
 
-/**
- * A signed-in server's ⋯ menu, shared by the MCP servers dialog and the MCP
- * Servers card: Switch account, Change endpoint for a server with several,
- * and Sign out apart from them.
- */
 export function CoworkMcpServerMenu({
   name,
   canChangeEndpoint,
@@ -240,7 +228,6 @@ export function CoworkMcpServerMenu({
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuId = useId();
-  // Switch account and Change endpoint, then Sign out in its own last group.
   const items: ActionMenuItem<CoworkMcpManageMenuAction>[] = [
     {
       key: 'switch_account',
@@ -300,7 +287,6 @@ export function CoworkMcpServerMenu({
             items={items}
             onSelect={(item): void => {
               setOpen(false);
-              // Hand focus back to the trigger, as a Menu pick does.
               triggerRef.current?.focus({ preventScroll: true });
               onAction(item.key);
             }}

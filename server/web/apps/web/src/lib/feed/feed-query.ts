@@ -1,58 +1,23 @@
-// ---------------------------------------------------------------------------
-// Feed keyset query layer (CAN-373).
-//
-// One UNION ALL `$queryRaw` normalizes every feed branch to
-// (occurred_at, item_type, source_id, worktree_id, client_chat_id) and applies
-// a single keyset predicate so paging is duplicate-free and skip-free. Each
-// branch is owner-scoped and bounded by `occurred_at <= asOf`, so rows synced
-// after the snapshot instant never shift the window.
-//
-// Ordering is deterministic: occurred_at DESC, item_type ASC, source_id DESC.
-// The item_type tiebreaker distinguishes two items derived from the same source
-// row at the same instant (e.g. one PR producing both pr_opened and pr_merged).
-// ---------------------------------------------------------------------------
-
 import { Prisma } from '../../../generated/client';
 import { prisma } from '@/lib/prisma';
 import type { FeedItemType } from '@canopy/protocol';
 import {
   PRIMARY_WORK_EVENT_TYPES,
+  customBotWorkspaceExclusionSql,
   type TelemetryRollupScope,
 } from '@/lib/telemetry/telemetry-rollup';
 import { ownerPredicate } from './feed-sql';
 import type { FeedFilters, FeedKeyRow } from './feed-types';
 
-// ===========================================================================
-// Filter predicates (member + free-text search).
-//
-// These compose onto each branch's WHERE clause. They are only applied on the
-// listing path; `resolveAnchorKey` builds the branch subqueries with no filters
-// so permalink resolution is never narrowed.
-// ===========================================================================
-
-/**
- * Restrict a branch to a single actor, mirroring the actor the feed displays
- * (`ownerUserId ?? createdByUserId`). `alias` is a hard-coded SQL identifier at
- * every call site.
- */
 function actorPredicate(alias: string, internalUserId: number): Prisma.Sql {
   return Prisma.sql`AND COALESCE(${Prisma.raw(`${alias}.owner_user_id`)}, ${Prisma.raw(`${alias}.created_by_user_id`)}) = ${internalUserId}`;
 }
 
-/**
- * Escape LIKE/ILIKE wildcards in user-supplied text so a query containing `%`
- * or `_` matches those characters literally. Postgres' default LIKE escape
- * character is backslash, so no explicit `ESCAPE` clause is required.
- */
 function likePattern(q: string): string {
   const escaped = q.replace(/[\\%_]/g, (ch) => `\\${ch}`);
   return `%${escaped}%`;
 }
 
-/**
- * Match `q` (case-insensitive) against any of a branch's text columns. `columns`
- * are hard-coded SQL identifiers at every call site.
- */
 function textPredicate(columns: readonly string[], q: string): Prisma.Sql {
   const pattern = likePattern(q);
   const clauses = columns.map(
@@ -61,12 +26,6 @@ function textPredicate(columns: readonly string[], q: string): Prisma.Sql {
   return Prisma.sql`AND (${Prisma.join(clauses, ' OR ')})`;
 }
 
-/**
- * Restrict a branch to rows whose id column is in `ids`. `column` is a
- * hard-coded SQL identifier at every call site; the ids are bound parameters.
- * An empty list yields `AND false` so a deliberately-empty selection matches no
- * rows rather than silently widening to the whole scope.
- */
 function inPredicate(column: string, ids: readonly number[]): Prisma.Sql {
   if (ids.length === 0) {
     return Prisma.sql`AND false`;
@@ -74,23 +33,12 @@ function inPredicate(column: string, ids: readonly number[]): Prisma.Sql {
   return Prisma.sql`AND ${Prisma.raw(column)} IN (${Prisma.join([...ids])})`;
 }
 
-/**
- * The id columns a branch can be scoped to by `feed-publish.ts`. `worktree` is
- * the branch's worktree-id column (absent on the shared-plan branches);
- * `sharedPlan` is the `shared_plans.id` column (only on the shared-plan
- * branches).
- */
 interface BranchScopeColumns {
   worktree?: string;
   sharedPlan?: string;
   sharedRun?: string;
 }
 
-/**
- * Build the trailing filter fragment (member + text + publish scoping) appended
- * to a branch's WHERE clause. Returns `Prisma.empty` when no filters apply, so
- * unfiltered branches and permalink resolution keep their original SQL.
- */
 function branchFilters(
   alias: string,
   textColumns: readonly string[],
@@ -127,23 +75,6 @@ function branchFilters(
   return parts.length > 0 ? Prisma.join(parts, ' ') : Prisma.empty;
 }
 
-// ===========================================================================
-// Per-branch normalized key subqueries.
-//
-// Every branch SELECTs the same five columns. `item_type` is a literal string
-// so the union rows are self-describing. `occurred_at <= asOf` bounds each
-// branch to the frozen snapshot.
-// ===========================================================================
-
-/**
- * Rank duplicate PR rows per creator across the complete owner/event cohort so
- * filters cannot promote a later duplicate to canonical. Only the canonical
- * row reaches branch filtering, the outer feed UNION, and its pagination LIMIT.
- * The earliest-created row is the canonical desktop-observed row; later
- * reconciler copies point at non-canonical worktrees and lose provenance.
- * Lowest id breaks createdAt ties and exactly matches the defense-in-depth
- * hydration helper.
- */
 function rankedPullRequestRows(
   scope: TelemetryRollupScope,
   eventPredicate: Prisma.Sql,
@@ -238,8 +169,6 @@ function planSharedKeys(
   asOf: Date,
   filters: FeedFilters = {},
 ): Prisma.Sql {
-  // CAN-393: a SharedPlan visible at this team/org scope. `ownerPredicate`
-  // already pins owner_type to the scope, so private plans never surface.
   return Prisma.sql`
     SELECT
       sp.created_at AS occurred_at,
@@ -258,9 +187,6 @@ function planUpdatedKeys(
   asOf: Date,
   filters: FeedFilters = {},
 ): Prisma.Sql {
-  // CAN-393: a SharedPlan re-synced after first share. Suppressed on the
-  // initial share (updated_at == created_at) so a fresh plan only emits
-  // plan_shared.
   return Prisma.sql`
     SELECT
       sp.updated_at AS occurred_at,
@@ -280,8 +206,6 @@ function runSharedKeys(
   asOf: Date,
   filters: FeedFilters = {},
 ): Prisma.Sql {
-  // CAN-395: a SharedRun visible at this org scope. `ownerPredicate` already
-  // pins owner_type to the scope, so private runs never surface.
   return Prisma.sql`
     SELECT
       sr.created_at AS occurred_at,
@@ -310,6 +234,7 @@ function worktreeStartedKeys(
     FROM worktrees w
     WHERE ${ownerPredicate(scope, 'w')}
       AND COALESCE(w.client_created_at, w.created_at) <= ${asOf}
+      AND ${customBotWorkspaceExclusionSql('w')}
       ${branchFilters('w', ['w.branch_name', 'w.summary'], filters, { worktree: 'w.id' })}`;
 }
 
@@ -338,13 +263,6 @@ function agentSessionKeys(
   asOf: Date,
   filters: FeedFilters = {},
 ): Prisma.Sql {
-  // One row per (worktree_id, client_chat_id) group, keyed by the latest turn
-  // completion at-or-before asOf. source_id is the smallest turn id in the
-  // group so the key is stable as new turns arrive.
-  //
-  // agent_session carries no title, so only the member filter applies here (text
-  // columns are empty); `allBranches` drops this branch entirely while a
-  // non-empty `q` is active.
   return Prisma.sql`
     SELECT
       MAX(t.completed_at) AS occurred_at,
@@ -389,15 +307,6 @@ function runFailedKeys(
   asOf: Date,
   filters: FeedFilters = {},
 ): Prisma.Sql {
-  // A run_failed item is the terminal turn of a session that ended in a genuine
-  // FAILURE. "Terminal" means no later completed turn exists in the same
-  // (worktree_id, client_chat_id) group at-or-before asOf, so a session that
-  // failed then recovered does not surface a failure card.
-  //
-  // CANCELLED and INTERRUPTED are intentionally excluded: they represent user
-  // actions (Stop) or benign lifecycle events (app quit, a turn superseded by a
-  // new message, provider/model switch), not run failures, and should not raise
-  // a danger "run fail" tile.
   return Prisma.sql`
     SELECT
       t.completed_at AS occurred_at,
@@ -430,11 +339,6 @@ function runFailedKeys(
       ${branchFilters('t', ['t.label'], filters, { worktree: 't.worktree_id' })}`;
 }
 
-/**
- * A zero-row branch with the normalized key columns. Used when every branch has
- * been filtered out (e.g. a non-empty text query that only selects
- * agent_session) so the outer `FROM ( ... ) AS k` stays valid SQL.
- */
 function emptyBranch(): Prisma.Sql {
   return Prisma.sql`
     SELECT
@@ -448,14 +352,7 @@ function emptyBranch(): Prisma.Sql {
 
 interface BranchDef {
   type: FeedItemType;
-  /** True when the branch has at least one text column to ILIKE-match. */
   textSearchable: boolean;
-  /**
-   * Whether the branch carries a worktree id, a shared-plan id, or a shared-run
-   * id. Drives the publish-scoping drop logic: a `worktreeIds` filter keeps only
-   * `worktree` branches; a `sharedPlanSourceIds` filter keeps only `sharedPlan`
-   * branches; a `sharedRunSourceIds` filter keeps only `sharedRun` branches.
-   */
   scopeKind: 'worktree' | 'sharedPlan' | 'sharedRun';
   build: () => Prisma.Sql;
 }
@@ -540,19 +437,12 @@ function allBranches(
   ];
 
   const selected = defs.filter((def) => {
-    // Type filter: keep only selected types when a non-empty set is supplied.
     if (types !== undefined && types.size > 0 && !types.has(def.type)) {
       return false;
     }
-    // Text filter: a branch with no text column can never match a free-text
-    // query, so drop it while one is active.
     if (hasQuery && !def.textSearchable) {
       return false;
     }
-    // Publish-scope filters: a worktree-id filter only makes sense for branches
-    // that carry a worktree, and a shared-plan-id filter only for the
-    // shared-plan branches. Dropping the others avoids them widening back to the
-    // whole scope (they have no column to constrain).
     if (hasWorktreeFilter && def.scopeKind !== 'worktree') {
       return false;
     }
@@ -574,10 +464,6 @@ function allBranches(
     ' UNION ALL ',
   );
 }
-
-// ===========================================================================
-// Raw row -> typed FeedKeyRow.
-// ===========================================================================
 
 interface RawKeyRow {
   occurred_at: Date;
@@ -635,31 +521,12 @@ function toFeedKeyRow(raw: RawKeyRow): FeedKeyRow {
   };
 }
 
-// ===========================================================================
-// Keyset page: items strictly older than the cursor (or first page).
-// ===========================================================================
-
 interface KeyCursor {
   occurredAt: Date;
   itemType: FeedItemType;
   sourceId: number;
 }
 
-// ===========================================================================
-// Keyset predicates.
-//
-// The listing order is (occurred_at DESC, item_type ASC, source_id DESC) — a
-// MIXED set of directions. A plain row-value comparison `(a, b, c) < (...)`
-// applies ascending semantics to every column, so it disagrees with the
-// item_type direction and skips/duplicates rows that share an occurred_at with
-// the cursor but differ in item_type. These helpers spell out the comparison
-// per column so each direction matches the ORDER BY exactly.
-// ===========================================================================
-
-/**
- * Rows that sort strictly AFTER `cursor` in the listing order — i.e. "older"
- * (used for the next page and the permalink older window).
- */
 function keysetOlder(cursor: KeyCursor): Prisma.Sql {
   return Prisma.sql`(
     k.occurred_at < ${cursor.occurredAt}
@@ -668,10 +535,6 @@ function keysetOlder(cursor: KeyCursor): Prisma.Sql {
   )`;
 }
 
-/**
- * Rows that sort strictly BEFORE `anchor` in the listing order — i.e. "newer"
- * (used for the permalink newer window).
- */
 function keysetNewer(anchor: KeyCursor): Prisma.Sql {
   return Prisma.sql`(
     k.occurred_at > ${anchor.occurredAt}
@@ -680,12 +543,6 @@ function keysetNewer(anchor: KeyCursor): Prisma.Sql {
   )`;
 }
 
-/**
- * Fetch up to `limit + 1` keys newest-first. When `cursor` is provided, only
- * keys strictly after it in the (occurred_at DESC, item_type ASC, source_id
- * DESC) ordering are returned. The caller uses the extra row to detect more
- * pages.
- */
 export async function queryFeedKeyPage(
   scope: TelemetryRollupScope,
   asOf: Date,
@@ -706,11 +563,6 @@ export async function queryFeedKeyPage(
   return rows.map(toFeedKeyRow);
 }
 
-/**
- * Whether a cursor's exact key is still present in this authorized feed
- * snapshot. Unlike normal web cursor parsing, strict callers must fail closed
- * if the key belongs to a different scope, filter set, or snapshot.
- */
 export async function queryFeedKeyExists(
   scope: TelemetryRollupScope,
   asOf: Date,
@@ -733,10 +585,6 @@ export async function queryFeedKeyExists(
   return rows[0]?.found === true;
 }
 
-// ===========================================================================
-// Permalink window: items strictly newer / older than an anchor key.
-// ===========================================================================
-
 export async function queryFeedWindow(
   scope: TelemetryRollupScope,
   asOf: Date,
@@ -745,8 +593,6 @@ export async function queryFeedWindow(
   after: number,
 ): Promise<{ newer: FeedKeyRow[]; older: FeedKeyRow[] }> {
   const branches = allBranches(scope, asOf);
-  // Newer = strictly greater in the same ordering, fetched ascending then
-  // reversed so the result stays newest-first.
   const newerRows = await prisma.$queryRaw<RawKeyRow[]>`
     SELECT k.occurred_at, k.item_type, k.source_id, k.worktree_id, k.client_chat_id
     FROM ( ${branches} ) AS k
@@ -764,11 +610,6 @@ export async function queryFeedWindow(
     older: olderRows.map(toFeedKeyRow),
   };
 }
-
-// ===========================================================================
-// Anchor resolution (owner-checked authz). Returns null when the requested
-// item is not in scope (authz failure indistinguishable from not-found).
-// ===========================================================================
 
 interface AnchorResolution {
   key: KeyCursor;
@@ -798,12 +639,6 @@ async function fetchSingleKey(
   };
 }
 
-/**
- * Resolve a feed item's stable id back to its keyset position, owner-scoped so
- * cross-scope ids cannot be probed. `anchorId` carries the parts already parsed
- * from the stable id by the caller. Returns null when the anchor is not visible
- * in `scope`.
- */
 export async function resolveAnchorKey(
   scope: TelemetryRollupScope,
   itemType: FeedItemType,
@@ -813,10 +648,6 @@ export async function resolveAnchorKey(
     clientChatId?: string;
   },
 ): Promise<AnchorResolution | null> {
-  // Deliberate: permalink resolution uses live "now" rather than a frozen
-  // paging snapshot. A permalink is an entry point, not a continuation of an
-  // existing page, so it should reflect current data; the surrounding window
-  // (feed-service.ts) then freezes its own asOf for a consistent response.
   const now = new Date();
   switch (itemType) {
     case 'pr_opened': {
@@ -899,9 +730,6 @@ export async function resolveAnchorKey(
         return null;
       }
       const branch = agentSessionKeys(scope, now);
-      // Resolve the external worktree UUID to its internal id via a subquery.
-      // `k` only contains owner-scoped session groups, so an out-of-scope
-      // worktree id simply matches no rows (no cross-scope probing).
       const rows = await prisma.$queryRaw<RawKeyRow[]>`
         SELECT k.occurred_at, k.item_type, k.source_id, k.worktree_id, k.client_chat_id
         FROM ( ${branch} ) AS k

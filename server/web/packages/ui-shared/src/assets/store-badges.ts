@@ -1,19 +1,3 @@
-/**
- * Base64 `data:` URI copies of the official store badge artwork in
- * `./store-badges/`.
- *
- * The desktop renderer is served from `file://` and cannot resolve absolute
- * filesystem paths for images, so it inlines the artwork instead of linking to
- * it — the same ruling documented in
- * `apps/desktop-app/src/renderer/src/lib/brandDocumentHead.ts`. The web app
- * serves the byte-identical copies under `apps/web/public/store-badges/`
- * instead, because Next can only serve static files from `public/`.
- *
- * Generated from the checked-in artwork. Never recolor, resize below the
- * vendor minimum, or redraw these images.
- */
-
-/** Apple "Download on the App Store" badge, inlined as an SVG data URI. */
 export const APPLE_APP_STORE_BADGE_DATA_URI: string =
   'data:image/svg+xml;base64,' +
   'PHN2ZyBpZD0ibGl2ZXR5cGUiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgd2lk' +
@@ -207,7 +191,6 @@ export const APPLE_APP_STORE_BADGE_DATA_URI: string =
   'MTUxNjIsMCwwLDAsMTAxLjYzNTI3LDEyLjAzMDc2WiIgc3R5bGU9ImZpbGw6ICNmZmYiLz4KICAg' +
   'ICAgPC9nPgogICAgPC9nPgogIDwvZz4KPC9zdmc+Cg==';
 
-/** Google "Get it on Google Play" badge, inlined as a PNG data URI. */
 export const GOOGLE_PLAY_BADGE_DATA_URI: string =
   'data:image/png;base64,' +
   'iVBORw0KGgoAAAANSUhEUgAAAjQAAACoCAYAAAD3sHQSAAAACXBIWXMAAAsTAAALEwEAmpwYAAAg' +

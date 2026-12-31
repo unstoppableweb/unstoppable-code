@@ -75,7 +75,6 @@ function projectEntitlements(
   };
 }
 
-/** Returns only the connection user's resolved capability and plan state. */
 export const usageEntitlementsGet = defineTool({
   name: 'usage_entitlements_get',
   server: 'account',

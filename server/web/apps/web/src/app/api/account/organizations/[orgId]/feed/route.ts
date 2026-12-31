@@ -33,10 +33,6 @@ function isFeedItemType(value: string): value is FeedItemType {
   return KNOWN_FEED_ITEM_TYPES.has(value);
 }
 
-/**
- * Parse the `types` CSV into a validated set. Unknown tokens are ignored;
- * undefined/empty yields undefined so the query includes every type.
- */
 function parseTypes(raw: string | null): Set<FeedItemType> | undefined {
   if (raw === null) {
     return undefined;
@@ -67,7 +63,6 @@ export const GET = accountRoute(
       return authResult.response;
     }
     const { orgId } = await params;
-    // Overlaps the feed work; used only to decide whether to attach links.
     const linkAccess = startTranscriptLinkAccess(authResult.user.id, orgId);
     const url = new URL(request.url);
     const cursor = url.searchParams.get('cursor') ?? undefined;
@@ -99,7 +94,6 @@ export const GET = accountRoute(
       }
       const filters: FeedFilters = { types, q, actorInternalId };
       const page = await getTeamActivityFeed(scope, { cursor, limit, filters });
-      // Viewer-specific, so applied after the shared hydration.
       return Response.json({
         ...page,
         items: await withFeedTranscriptLinks(linkAccess, page.items),

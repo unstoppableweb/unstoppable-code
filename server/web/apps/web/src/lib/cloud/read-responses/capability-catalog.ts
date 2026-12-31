@@ -9,10 +9,6 @@ import {
 } from '@/lib/cloud/cloud-service';
 import { getCurrentSessionUser, jsonError } from '@/lib/session-user';
 
-/**
- * `GET /api/cloud/capabilities/catalog[?workspaceId=]`; shared with the first
- * screen (see `workspaces.ts`).
- */
 export async function respondCloudCapabilityCatalog(
   request: Request,
 ): Promise<Response> {
@@ -20,7 +16,6 @@ export async function respondCloudCapabilityCatalog(
   return catalog instanceof Response ? catalog : Response.json(catalog);
 }
 
-/** The catalog `respondCloudCapabilityCatalog` serves, or its error response. */
 export async function loadCloudCapabilityCatalog(
   request: Request,
 ): Promise<CapabilityCatalogResponse | Response> {
@@ -48,8 +43,6 @@ export async function loadCloudCapabilityCatalog(
     request,
     auth.user,
   );
-  // A host that maps to no brand propagates its own 404 rather than
-  // masquerading as a 401.
   if (producerContext instanceof Response) {
     return producerContext;
   }

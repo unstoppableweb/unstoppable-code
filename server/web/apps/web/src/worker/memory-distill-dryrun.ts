@@ -1,10 +1,3 @@
-// Read-only dry-run logic for the org-memory triage + distill stages.
-//
-// This module contains the pure, unit-testable half of the operator dry-run
-// harness (`apps/web/scripts/memory-distill-dryrun.ts`): the CLI option parser
-// and `dryRunDistillEpisode`, which runs triage → chunk → distill → candidate
-// filtering over an assembled episode and reports exactly what live ingestion
-// WOULD extract — without the judge stage and without any store mutation.
 import {
   MEMORY_CONSTANTS,
   chunkEpisodeDetailed,
@@ -26,10 +19,6 @@ import {
   type Redactor,
   type TriageResponse,
 } from '@canopy/memory-engine';
-
-// ---------------------------------------------------------------------------
-// CLI options
-// ---------------------------------------------------------------------------
 
 export const DEFAULT_MEMORY_DISTILL_DRYRUN_OUT_DIR = 'apps/web/scripts/out';
 const MAX_EPISODES_LIMIT = 100;
@@ -153,8 +142,6 @@ export function parseMemoryDistillDryRunOptions(
     argv,
     '--organization-external-id',
   );
-  // Copied safety gate from the backfill CLI: the operator must type the org
-  // id twice so a pasted-in wrong id cannot silently target another org.
   const confirmation = requiredValue(
     argv,
     '--confirm-organization-external-id',
@@ -189,33 +176,15 @@ export function parseMemoryDistillDryRunOptions(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Cost budget
-// ---------------------------------------------------------------------------
-
-// Prices mirror `estimatedBackfillCost` in src/worker/memory-worker.ts
-// (checked 2025-06-17 for the default Gemini 2.5 Flash models). Like the
-// worker, this is an estimate: usage is aggregated by token direction, not by
-// triage/distill model.
 const DRYRUN_INPUT_USD_PER_MILLION = 0.3;
 const DRYRUN_OUTPUT_USD_PER_MILLION = 2.5;
-// GatewayLlmJson reports the gateway's `usage.prompt_tokens` /
-// `usage.completion_tokens` and falls back to 0 when the gateway omits usage.
-// For those zero-usage calls the budget estimates tokens from character
-// counts at this ratio — once per billable attempt (see chargeDryRunBudget) —
-// and the run output labels how many calls needed it.
 const ESTIMATED_CHARS_PER_TOKEN = 4;
 
 export interface DryRunUsageTotals {
   inputTokens: number;
   outputTokens: number;
   llmCalls: number;
-  // Billable gateway requests behind the llmCalls: GatewayLlmJson.complete
-  // may issue a JSON-repair retry, so llmAttempts >= llmCalls. Token totals
-  // already include every attempt (complete() reports cumulative usage).
   llmAttempts: number;
-  // Calls where the gateway returned no usage and tokens were estimated from
-  // character counts (ESTIMATED_CHARS_PER_TOKEN).
   charEstimatedCalls: number;
 }
 
@@ -249,10 +218,6 @@ export function estimatedDryRunCostUsd(totals: {
 }
 
 export class DryRunCostExceededError extends Error {
-  // Partial summary for the episode that was being processed when the budget
-  // ran out. Its triage/candidate events were already emitted, so the caller
-  // must include this summary (marked aborted) in the artifact to keep
-  // aggregates consistent with the emitted events.
   partialSummary: DryRunEpisodeSummary | null = null;
 
   constructor(message: string) {
@@ -266,9 +231,6 @@ interface ChargedUsage {
   outputTokens: number;
 }
 
-// GatewayLlmJson exposes how many billable gateway requests (JSON-repair
-// retries included) backed one complete() call; plain LlmJson implementations
-// do not, so default to a single attempt.
 function attemptsOf(result: object): number {
   if ('attempts' in result) {
     const { attempts } = result;
@@ -286,13 +248,6 @@ function chargeDryRunBudget(
 ): ChargedUsage {
   const estimatedFromChars =
     reported.inputTokens === 0 && reported.outputTokens === 0;
-  // When the gateway omitted usage, every attempt behind the call was still a
-  // billable request: the JSON-repair retry re-sends the original prompt
-  // (plus a short repair instruction) and produces another full response.
-  // The failed intermediate responses are not observable here, so each
-  // attempt is approximated with the final call's prompt/response character
-  // counts — i.e. `attempts * chars / ESTIMATED_CHARS_PER_TOKEN` per token
-  // direction, deliberately conservative-high rather than exact.
   const inputTokens = estimatedFromChars
     ? Math.ceil((chars.input * reported.attempts) / ESTIMATED_CHARS_PER_TOKEN)
     : reported.inputTokens;
@@ -313,10 +268,6 @@ function chargeDryRunBudget(
   return { inputTokens, outputTokens };
 }
 
-// ---------------------------------------------------------------------------
-// Dry-run distill
-// ---------------------------------------------------------------------------
-
 export type DryRunRejection =
   | 'EMPTY'
   | 'OVERSIZE'
@@ -328,9 +279,6 @@ export type DryRunWouldBe = 'NEW' | 'DUPLICATE';
 
 export interface DryRunCandidate {
   chunkIndex: number;
-  // Anonymized through the engine redactor unless deps.unsafeRaw is set. The
-  // content hash below is ALWAYS computed over the anonymized text so it
-  // matches what live ingestion would persist.
   factText: string;
   evidenceType: EvidenceType;
   evidenceQuote: string;
@@ -376,21 +324,15 @@ export interface DryRunEpisodeSummary {
   worktreeId: string;
   episodeDiscriminator: string;
   turns: number;
-  // True when every turn had neither summary nor body text; live ingestion
-  // returns an empty result without any LLM call in that case (ingest.ts).
   skippedNoContent: boolean;
   triagedIn: boolean;
   triageReason: string | null;
   chunks: number;
   candidates: DryRunCandidate[];
   tokens: { input: number; output: number };
-  // True when the cost cap aborted this episode mid-flight: the summary then
-  // reflects only the triage/candidates observed before the abort.
   aborted: boolean;
 }
 
-// Read-only subset of the engine MemoryStore used to report whether a
-// candidate would be an exact content-hash duplicate of an existing fact.
 export interface DryRunFactLookup {
   findByContentHash(
     organizationId: number,
@@ -405,28 +347,16 @@ export interface DryRunDependencies {
   config: MemoryConfigSnapshot;
   budget: DryRunBudget;
   emit: (event: DryRunEvent) => void;
-  // Optional: when omitted every accepted candidate reports wouldBe NEW.
   store?: DryRunFactLookup;
   unsafeRaw?: boolean;
 }
 
-// Mirrors ingest.ts parseValidAt (not exported from the engine).
 function parseValidAt(value: string | null): Date | null {
   if (value === null) return null;
   const parsed = new Date(value);
   return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
-// Mirrors the post-distill candidate filter loop in
-// packages/memory-engine/src/ingest.ts (ingestEpisode, the `response.value.
-// facts` loop plus the budget enforcement right after it): trim, ≤300-char
-// evidence-quote truncation, empty-text / oversize-text / empty-quote
-// rejection, redactor anonymization, sourceTurnIds resolution via
-// chunk.turnIds, normalizedContentHash intra-batch dedup, and the
-// MAX_FACTS_PER_EPISODE transcript-wide budget that keeps only the first
-// accepted candidates in distill emission order. That logic is not exported,
-// so the semantics are replicated here — keep the two in sync when ingest.ts
-// changes.
 async function evaluateCandidate(
   deps: DryRunDependencies,
   organizationId: number,
@@ -467,21 +397,11 @@ async function evaluateCandidate(
   if (quote.length === 0) {
     return { ...base, rejectedBy: 'EMPTY_QUOTE' };
   }
-  // Ingest hashes the anonymized fact text; do the same even under
-  // --unsafe-raw so DUPLICATE detection matches production behavior.
   const contentHash = normalizedContentHash(anonymizedText, deps.hash);
   if (seenHashes.has(contentHash)) {
     return { ...base, contentHash, rejectedBy: 'INTRA_BATCH_HASH' };
   }
   seenHashes.add(contentHash);
-  // Transcript-wide fact budget, mirrored from ingest.ts: after the filters
-  // and intra-batch dedup, only the first MAX_FACTS_PER_EPISODE accepted
-  // candidates in distill emission order are kept. The hash above still
-  // occupies its dedup slot first — ingest inserts every survivor into the
-  // deduped map during the chunk loop and only deletes the overflow keys
-  // afterwards, so later same-hash candidates are intra-batch duplicates,
-  // not budget rejections. Overflow candidates never reach the judge stage,
-  // so no store duplicate probe and no wouldBe verdict.
   if (acceptedCount >= MEMORY_CONSTANTS.MAX_FACTS_PER_EPISODE) {
     return { ...base, contentHash, rejectedBy: 'EPISODE_BUDGET' };
   }
@@ -497,11 +417,6 @@ async function evaluateCandidate(
   };
 }
 
-// The read-only half of packages/memory-engine/src/ingest.ts ingestEpisode:
-// triage LLM call → chunkEpisodeDetailed → per-chunk distill LLM call → the
-// same candidate filters ingest applies post-distill. It stops before the
-// judge stage and never touches the store beyond the optional read-only
-// findByContentHash duplicate probe.
 export async function dryRunDistillEpisode(
   deps: DryRunDependencies,
   episode: Episode,
@@ -530,8 +445,6 @@ export async function dryRunDistillEpisode(
     tokens,
     aborted: false,
   };
-  // Mirrors ingest.ts: an episode with no summary or body text anywhere is
-  // skipped before any LLM call.
   if (
     episode.turns.every(
       (turn) => turn.summaryText === null && turn.bodyText === null,
@@ -540,8 +453,6 @@ export async function dryRunDistillEpisode(
     return { ...summaryBase, skippedNoContent: true };
   }
 
-  // Progress observed so far, kept outside the try block so a cost-cap abort
-  // can attach a partial summary that matches the events already emitted.
   let triagedIn = false;
   let triageReason: string | null = null;
   let chunkCount = 0;
@@ -586,12 +497,7 @@ export async function dryRunDistillEpisode(
 
     const chunks = chunkEpisodeDetailed(episode);
     chunkCount = chunks.length;
-    // Mirrors the `deduped` map keys in ingest.ts: first candidate with a
-    // given normalized content hash wins, later ones are intra-batch
-    // duplicates.
     const seenHashes = new Set<string>();
-    // Accepted (rejectedBy === null) candidates so far, across all chunks,
-    // for the MAX_FACTS_PER_EPISODE budget check in evaluateCandidate.
     let acceptedCount = 0;
     for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
       const chunk = chunks[chunkIndex];
@@ -647,10 +553,6 @@ export async function dryRunDistillEpisode(
       candidates,
     };
   } catch (error) {
-    // A cost-cap abort fires after this episode's episode/triage/candidate
-    // events were already emitted; attach the partial summary (marked
-    // aborted) so the caller can keep artifact aggregates consistent with
-    // the emitted events.
     if (error instanceof DryRunCostExceededError) {
       error.partialSummary = {
         ...summaryBase,

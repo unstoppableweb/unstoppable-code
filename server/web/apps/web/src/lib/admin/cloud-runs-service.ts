@@ -1,20 +1,3 @@
-// ---------------------------------------------------------------------------
-// Administrator tools for cloud pipeline runs (CAN-6377, plan CP-44), served
-// at `/api/admin/cloud/**` and used by the internal hub:
-//
-// - list and read any account's cloud runs, with the Core sandboxes and
-//   processes each lease epoch ran in and the Core context accounts of the
-//   people involved, so support can open the Core records;
-// - cancel a run through the web core's own cancel (`CloudRunReads`,
-//   CAN-6214), with the administrator recorded as who asked;
-// - read and override an account's admitted-run cap;
-// - flip a brand's kill switch for new cloud runs.
-//
-// Every change writes an `AdminAuditEvent` with the administrator's reason.
-// The reason stays in the audit: a cancelled run tells its owner only that
-// support cancelled it.
-// ---------------------------------------------------------------------------
-
 import { z } from 'zod';
 import { WEB_BRANDS } from '@canopy/brand/web';
 import type {
@@ -70,7 +53,6 @@ export class CloudRunAdminError extends Error {
   }
 }
 
-/** The audit actions this service writes. */
 const AUDIT = {
   cancel: 'cloud_runs.cancel',
   cap: 'cloud_runs.cap',
@@ -78,13 +60,10 @@ const AUDIT = {
   limits: 'cloud_runs.limits',
 } as const;
 
-/** What a run's owner sees as the cancel's reason. */
 const SUPPORT_CANCEL_REASON = 'Cancelled by support.';
 
-/** A person or organization a run belongs to or was started by. */
 export interface AdminCloudRunParty {
   readonly kind: 'user' | 'organization' | 'system';
-  /** The user's or organization's external id; the raw id for a system owner. */
   readonly id: string;
   readonly email: string | null;
   readonly name: string | null;
@@ -92,7 +71,6 @@ export interface AdminCloudRunParty {
 
 export interface AdminCloudRunSummary {
   readonly operationId: string;
-  /** The run operation's status (`queued`, `running`, … `cancelled`). */
   readonly status: string;
   readonly statusReason: string | null;
   readonly pipeline: {
@@ -103,7 +81,6 @@ export interface AdminCloudRunSummary {
     readonly packageDigest: string | null;
   };
   readonly owner: AdminCloudRunParty;
-  /** Who started it; null for automation and system origins. */
   readonly initiator: AdminCloudRunParty | null;
   readonly cancellation: {
     readonly requestedAt: string;
@@ -129,7 +106,6 @@ export interface AdminCloudRunLease {
 }
 
 export interface AdminCloudRunDetail extends AdminCloudRunSummary {
-  /** The run as its runner last reported it, merged with its record. */
   readonly execution: WorkerPipelineExecution;
   readonly admission: {
     readonly state: 'waiting' | 'admitted' | 'released';
@@ -138,15 +114,10 @@ export interface AdminCloudRunDetail extends AdminCloudRunSummary {
     readonly releasedAt: string | null;
   } | null;
   readonly core: {
-    /**
-     * The Core context accounts of the run's Personal owner and of the
-     * person who started it, for the Core admin tools.
-     */
     readonly contextAccounts: ReadonlyArray<{
       readonly userExternalId: string;
       readonly coreContextAccountId: string;
     }>;
-    /** Every dispatch of the run, each with its lease epochs, oldest first. */
     readonly delegations: ReadonlyArray<{
       readonly delegationId: string;
       readonly operation: string;
@@ -183,7 +154,6 @@ export interface AdminCloudRunKillSwitchView {
   readonly updatedAt: string | null;
 }
 
-/** The web core principal an administrator acts as. */
 function principalOf(actor: AdminPrincipal): string {
   return `user:${actor.externalId}`;
 }
@@ -229,13 +199,10 @@ function decodeCursor(cursor: string): {
         createdAt: new Date(parsed.data.createdAt),
         operationId: parsed.data.operationId,
       };
-  } catch {
-    // Reported below.
-  }
+  } catch {}
   throw new CloudRunAdminError(400, 'Invalid cursor');
 }
 
-/** The people and organizations a page of runs names, looked up at once. */
 async function partiesOf(runs: readonly WebCoreOperationView[]): Promise<{
   users: Map<string, { email: string; name: string | null; id: number }>;
   organizations: Map<string, { name: string }>;
@@ -339,7 +306,6 @@ function summaryOf(
   };
 }
 
-/** A person by external id or email, as the web core principal their runs name. */
 async function principalForUser(user: string): Promise<string | null> {
   const where: Prisma.UserWhereInput = z.uuid().safeParse(user).success
     ? { externalId: user }
@@ -508,7 +474,6 @@ function isUniqueViolation(error: unknown): boolean {
 const CANCEL_OUTCOMES = ['cancelled', 'requested', 'already-terminal'] as const;
 type CancelOutcome = (typeof CANCEL_OUTCOMES)[number];
 
-/** A cancel's audit: claimed `pending`, then its outcome or `failed`. */
 const CancelAuditSchema = z.looseObject({
   operationId: z.string(),
   outcome: z.enum([...CANCEL_OUTCOMES, 'pending', 'failed']),
@@ -521,7 +486,6 @@ export interface AdminCloudRunCancelResult {
   readonly run: AdminCloudRunSummary;
 }
 
-/** The people a run concerns, by internal id, for the audit. */
 function targetUsersOf(run: WebCoreOperationView, parties: Parties): number[] {
   const summary = summaryOf(run, parties);
   return [summary.owner, summary.initiator].flatMap((party) => {
@@ -531,12 +495,6 @@ function targetUsersOf(run: WebCoreOperationView, parties: Parties): number[] {
   });
 }
 
-/**
- * Claims the cancel's audit row, and with it the `Idempotency-Key`, before
- * anything is cancelled: a concurrent request with the same key finds the
- * claim instead of cancelling again. Answers the existing row when the key
- * was claimed already, refusing it for another run.
- */
 async function claimCancelAudit(input: {
   readonly operationId: string;
   readonly run: WebCoreOperationView;
@@ -547,7 +505,6 @@ async function claimCancelAudit(input: {
   readonly auditId: string;
   readonly recorded: CancelOutcome | 'pending' | 'failed';
   readonly created: boolean;
-  /** When the claim last changed: its creation, or the last takeover. */
   readonly updatedAt: Date;
 }> {
   const { idempotencyKey } = input;
@@ -600,7 +557,6 @@ async function claimCancelAudit(input: {
       updatedAt: audit.updatedAt,
     };
   } catch (error) {
-    // A concurrent request with this key claimed it first.
     if (isUniqueViolation(error)) {
       const winner = await existing();
       if (winner !== null) return winner;
@@ -609,7 +565,6 @@ async function claimCancelAudit(input: {
   }
 }
 
-/** A pending claim younger than this belongs to a request still running. */
 const CANCEL_CLAIM_STALE_MS = 60_000;
 
 function cancelInProgress(): CloudRunAdminError {
@@ -631,7 +586,6 @@ async function auditPayloadOf(auditId: string): Promise<Prisma.JsonObject> {
     : {};
 }
 
-/** Only while the claim holds no final outcome. */
 function unsettledCancel(auditId: string): Prisma.AdminAuditEventWhereInput {
   return {
     externalId: auditId,
@@ -642,10 +596,6 @@ function unsettledCancel(auditId: string): Prisma.AdminAuditEventWhereInput {
   };
 }
 
-/**
- * Takes over a claim whose cancel failed or whose request died, at the
- * revision this request read, so one resend of several runs it again.
- */
 async function takeOverCancelClaim(
   auditId: string,
   updatedAt: Date,
@@ -661,7 +611,6 @@ async function takeOverCancelClaim(
   return count === 1;
 }
 
-/** Records the claim's outcome; a final outcome is never replaced. */
 async function recordCancelOutcome(
   auditId: string,
   outcome: CancelOutcome | 'failed',
@@ -673,14 +622,6 @@ async function recordCancelOutcome(
   });
 }
 
-/**
- * Cancels a run through the web core's cancel. Its audit row is claimed
- * first, and only the request holding the claim cancels. A resend with the
- * same `Idempotency-Key` answers the recorded outcome; while the first
- * request is still running it is refused as in progress, and a claim whose
- * cancel failed or whose request died is taken over and run again (the
- * cancel itself is idempotent). The key with another run is refused.
- */
 export async function cancelAdminCloudRun(
   rawOperationId: string,
   body: AdminCloudRunCancelBody,
@@ -717,7 +658,6 @@ export async function cancelAdminCloudRun(
   try {
     cancelled = await reads.adminCancel({
       operationId,
-      // The runner deduplicates a resend under the same key.
       idempotencyKey: idempotencyKey ?? claim.auditId,
       requestedBy: principalOf(actor),
       reason: SUPPORT_CANCEL_REASON,
@@ -739,7 +679,6 @@ export async function cancelAdminCloudRun(
   };
 }
 
-/** The run owner an account names, and the people it concerns. */
 async function ownerOfAccount(account: AdminCloudRunAccount): Promise<{
   owner: OperationOwner;
   targetUserIds: number[];
@@ -807,11 +746,6 @@ export async function getAdminCloudRunCap(
   return capView(account, owner);
 }
 
-/**
- * Sets or clears an account's cap, then admits its waiting runs up to the
- * new cap. Lowering a cap never stops admitted runs; the account admits no
- * more until it holds fewer than the cap.
- */
 async function changeCap(
   account: AdminCloudRunAccount,
   change: { readonly cap: number | null; readonly reason: string },
@@ -821,8 +755,6 @@ async function changeCap(
   const { owner, targetUserIds } = await ownerOfAccount(account);
   const key = { ownerKind: owner.kind, ownerId: owner.id };
   await prisma.$transaction(async (tx) => {
-    // Admission reads the cap under this lock, so it never admits under the
-    // cap this change replaces once the change has committed.
     await lockWebCoreAdmissionPool(tx, admissionQueueKeyOf(owner));
     const before = await tx.cloudRunAccountCapOverride.findUnique({
       where: { ownerKind_ownerId: key },
@@ -979,7 +911,6 @@ export async function setAdminCloudRunKillSwitch(
   return killSwitchView({ id: brand.id, name: brand.displayName }, row);
 }
 
-/** An account's cloud run limits (CAN-6881): defaults, override and what applies. */
 export interface AdminCloudRunLimitsView {
   readonly account: AdminCloudRunAccount;
   readonly defaults: {
@@ -1044,12 +975,6 @@ export async function getAdminCloudRunLimits(
   return limitsView(account, owner);
 }
 
-/**
- * Sets an account's run limits: each stated field overrides its default, a
- * null puts the default back, and an omitted one keeps what was set. A run
- * already running reads its caps again as it runs; its sandbox size was
- * fixed when it started.
- */
 export async function setAdminCloudRunLimits(
   account: AdminCloudRunAccount,
   body: AdminCloudRunLimitsBody,
@@ -1116,7 +1041,6 @@ export async function setAdminCloudRunLimits(
   return limitsView(account, owner);
 }
 
-/** Drops the account's override, so every default applies again. */
 export async function clearAdminCloudRunLimits(
   account: AdminCloudRunAccount,
   body: AdminCloudRunLimitsClearBody,

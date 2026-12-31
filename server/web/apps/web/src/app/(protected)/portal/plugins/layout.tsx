@@ -8,25 +8,6 @@ import { firstScreenUser } from '@/lib/first-screen/first-screen-read.server';
 import { RemoteControlRelatedCatalogProvider } from '@/components/remote-control/plugins/remote-control-customize-related';
 import { MarketplaceComputerProvider } from '@/components/remote-control/plugins/marketplace-computer';
 
-/**
- * Shared layout for every `/portal/plugins/*` route (PR B5): mounts the
- * client `PluginsShell`, which publishes section-specific chrome into the
- * app-level sidebar frame.
- *
- * The principal is resolved here AND in every page (defense in depth — Next
- * runs a layout and its page in parallel, so the duplicate resolution costs no
- * extra latency): a future route added under this segment without its own
- * gate still 404s for a flag-off account.
- *
- * Guests pass (CAN-2989): the Marketplace is public. That is admission to the
- * section's frame only. The protected-route gate confines a guest to the
- * public list and detail routes, and each account-only page under this layout
- * still requires an account itself.
- *
- * The selected computer's live connection (CAN-7442) is mounted here, so it
- * survives moving between the list and a detail page. A guest has no
- * selected computer, so it opens nothing.
- */
 export default async function PortalPluginsLayout({
   children,
 }: {

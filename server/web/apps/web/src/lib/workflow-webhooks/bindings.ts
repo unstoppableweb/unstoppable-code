@@ -1,21 +1,3 @@
-// ---------------------------------------------------------------------------
-// Workflow webhook settings: the signed-in person's bindings, the setup that
-// enables them and their tokens. Both entry points (Settings → Connections
-// and a workflow's Trigger tab) use these operations through the shared
-// dialog. Configuration is the person's own action: the hosted service only
-// relays a reviewed configuration to the selected computer, whose core
-// validates and records it. A webhook token never reaches this module.
-//
-// Publication is keyed and recoverable. Setup chooses a publication key
-// when it opens and reuses it on every retry: the binding is created once,
-// pending, with its whole configuration (fixed input values included) kept
-// as an envelope; the computer records the revision idempotently for that
-// key; and only then is the binding enabled, the envelope deleted and any
-// queued request of a superseded revision failed with
-// `binding_revision_changed`. An interrupted setup stays pending and
-// finishes with the same key.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import {
   ownEntry,
@@ -51,7 +33,6 @@ import type { WorkflowWebhookDeps } from './deps';
 import { applyTransition, errorPatch } from './projection';
 import type { BindingRecord, BindingTx } from './store';
 
-/** A computer a binding may name, as settings resolves it. */
 export interface SettingsComputer {
   readonly identityId: number;
   readonly remoteId: string;
@@ -59,14 +40,11 @@ export interface SettingsComputer {
 }
 
 export interface WorkflowWebhookSettingsDeps extends WorkflowWebhookDeps {
-  /** The account's computers paired for agents, with presence. */
   listComputers(userId: number): Promise<readonly WebhookTokenComputer[]>;
-  /** One of the account's paired computers by remote ID, or null. */
   findComputer(
     userId: number,
     remoteId: string,
   ): Promise<SettingsComputer | null>;
-  /** Seals a callback key for a new token, bound to its external ID. */
   sealCallbackKey(
     tokenExternalId: string,
     keyHex: string,
@@ -82,24 +60,15 @@ export type SettingsUser = BrowserFeatureFlagUser & {
 };
 
 const HEALTH_TIMEOUT_MS = 3_000;
-/**
- * How long a save's claim on its binding holds against another save: past
- * any computer call, so only a save that died gives way.
- */
 const PUBLICATION_CLAIM_MS = 60_000;
 const RECENT_RUNS = 5;
 
-/** The pending publication's sealed contents. */
 interface PendingPublication {
   readonly publicationKey: string;
   readonly remoteId: string;
   readonly definitionRevision: string;
   readonly config: WorkflowWebhookBindingConfig;
   readonly retainedFixed: readonly string[];
-  /**
-   * When this save claimed the binding (ISO). A claim's age is its own,
-   * never the row's, which every queue change refreshes.
-   */
   readonly claimedAt?: string;
 }
 
@@ -146,7 +115,6 @@ function readPending(
   }
 }
 
-/** The view both entry points show. */
 export async function bindingView(
   deps: WorkflowWebhookSettingsDeps,
   binding: BindingRecord,
@@ -218,12 +186,6 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
   ]).finally(() => clearTimeout(timer));
 }
 
-/**
- * Marks bindings whose workflow changed on the computer as needing review:
- * a bounded read of each online computer's binding health. A computer that
- * doesn't answer in time leaves its bindings as they were.
- */
-/** How often one binding's health is asked of its computer, per instance. */
 const HEALTH_REFRESH_MS = 60_000;
 const healthCheckedAt = new Map<number, number>();
 
@@ -239,8 +201,6 @@ async function refreshHealth(
   for (const binding of bindings) {
     if (binding.state !== 'enabled' && binding.state !== 'needs_review')
       continue;
-    // Settings reads come often; a binding asked about recently is skipped,
-    // so a page load doesn't open a relay session to every computer.
     const checked = healthCheckedAt.get(binding.id);
     if (checked !== undefined && now - checked < HEALTH_REFRESH_MS) continue;
     healthCheckedAt.set(binding.id, now);
@@ -281,24 +241,17 @@ async function refreshHealth(
           (each) => each.externalId === entry.bindingId,
         );
         if (binding === undefined) continue;
-        // The computer's revision drifting from this row's outside a save (a
-        // save that was overtaken and then lost) needs the owner too.
         const drifted =
           binding.pendingPublicationKey === null &&
           entry.revision !== null &&
           binding.revision !== null &&
           entry.revision !== binding.revision;
-        // A computer that reports the binding disabled while it's enabled
-        // here (a disable or re-enable that didn't reach it) refuses every
-        // start, so the owner reviews it.
         const changed =
           (entry.state === 'needs_review' ||
             entry.state === 'missing' ||
             entry.state === 'disabled' ||
             drifted) &&
           binding.state === 'enabled';
-        // Stored only when it differs from the reviewed revision, so an
-        // unchanged binding writes nothing.
         const currentDefinitionRevision =
           entry.definitionRevision === binding.definitionRevision
             ? null
@@ -307,8 +260,6 @@ async function refreshHealth(
           changed ||
           currentDefinitionRevision !== binding.currentDefinitionRevision
         )
-          // Under the lock, and only while the row is still the one this
-          // answer was compared with: a save that landed meanwhile wins.
           await deps.store.withBinding(binding.id, async (tx) => {
             const current = await tx.binding();
             if (
@@ -327,7 +278,6 @@ async function refreshHealth(
   );
 }
 
-/** `account.webhook.workflows.read`. */
 export async function readAccountWorkflowWebhooks(
   user: SettingsUser,
   input: { readonly workflowKey?: string },
@@ -375,7 +325,6 @@ async function openFor(
   });
 }
 
-/** `account.webhook.workflows.catalog.read`. */
 export async function readWorkflowWebhookCatalog(
   user: SettingsUser,
   remoteId: string,
@@ -416,7 +365,6 @@ const COMPUTER_REFUSAL_TEXT: Readonly<
   not_available: "Workflow webhooks aren't available for this account.",
 };
 
-/** Fails queued requests of any other revision, inside the binding's lock. */
 async function failSupersededQueued(
   tx: BindingTx,
   deps: WorkflowWebhookDeps,
@@ -445,11 +393,6 @@ async function failSupersededQueued(
   return failed;
 }
 
-/**
- * Whether another save's claim on this binding still holds: taken less than
- * {@link PUBLICATION_CLAIM_MS} ago, by its own timestamp. A claim without
- * one, or whose envelope can't be read, has given way.
- */
 function claimHeld(
   deps: WorkflowWebhookDeps,
   binding: BindingRecord,
@@ -466,7 +409,6 @@ function claimHeld(
   return Number.isFinite(at) && now.getTime() - at < PUBLICATION_CLAIM_MS;
 }
 
-/** `account.webhook.workflows.publish`. */
 export async function publishWorkflowWebhook(
   user: SettingsUser,
   input: AccountWorkflowWebhookPublishInput,
@@ -540,8 +482,6 @@ export async function publishWorkflowWebhook(
       );
     }
   }
-  // A replayed publication that already completed answers as it did,
-  // unless the binding was disabled since: that says so instead.
   if (
     binding.pendingPublicationKey === null &&
     binding.creationKey === input.publicationKey &&
@@ -564,8 +504,6 @@ export async function publishWorkflowWebhook(
     };
   }
 
-  // Fixed values the computer has never recorded come from the pending
-  // envelope: a pending binding's retry names them instead of resending.
   const pending = readPending(deps, binding);
   const fixed: Record<string, WorkflowWebhookInputValue> = {
     ...input.config.inputs.fixed,
@@ -586,10 +524,6 @@ export async function publishWorkflowWebhook(
     ...input.config,
     inputs: { ...input.config.inputs, fixed },
   };
-  // One save at a time per binding, claimed under its lock: a second save
-  // while one is reaching the computer is refused, so the two can't land
-  // there in one order and here in the other. A claim older than any
-  // computer call (a save that died) gives way.
   const claimedAt = deps.now();
   const pendingConfig = sealJson(
     deps.codec,
@@ -632,8 +566,6 @@ export async function publishWorkflowWebhook(
   binding = claim;
 
   const claimed = binding;
-  // A failed save records why, and an enabled binding's save lets go of its
-  // claim (a pending setup keeps it: its retry reads the pending values).
   const failSave = (publicationError: string): Promise<unknown> =>
     deps.store.withBinding(claimed.id, async (tx) => {
       const current = await tx.binding();
@@ -684,15 +616,10 @@ export async function publishWorkflowWebhook(
   const recorded = result;
   const enabled = await deps.store.withBinding(binding.id, async (tx) => {
     const current = await tx.binding();
-    // Disable is the owner's off switch: one that landed while this change
-    // was saving (it clears the pending publication) wins. Another save
-    // that took over a stale claim wins too.
     if (current.pendingPublicationKey !== input.publicationKey)
       return current.state === 'disabled'
         ? ('disabled' as const)
         : ('superseded' as const);
-    // Turning a disabled binding back on starts it with no tokens: one
-    // disabled because a token leaked never brings that token back.
     if (current.state === 'disabled') await tx.revokeTokens(deps.now());
     const next = await tx.updateBinding({
       state: 'enabled',
@@ -724,7 +651,6 @@ export async function publishWorkflowWebhook(
     return next;
   });
   if (enabled === 'disabled') {
-    // The computer recorded this revision as enabled; turn it off again.
     await disableOnComputer(deps, user.id, binding);
     return refused(
       'binding_disabled',
@@ -753,12 +679,6 @@ export async function publishWorkflowWebhook(
   };
 }
 
-/**
- * `account.webhook.workflows.disable`: new requests are refused and queued
- * ones never start. A run already executing continues under the app's own
- * workflow controls. The computer is told too, best effort; the hosted
- * state alone already stops every new start.
- */
 export async function disableWorkflowWebhook(
   user: SettingsUser,
   bindingExternalId: string,
@@ -767,8 +687,6 @@ export async function disableWorkflowWebhook(
   const binding = await deps.store.loadBindingByExternalId(bindingExternalId);
   if (binding === null || binding.userId !== user.id) return null;
   const disabled = await deps.store.withBinding(binding.id, async (tx) => {
-    // Clearing the pending publication stops a save in flight from turning
-    // the binding back on when it finishes.
     const next = await tx.updateBinding({
       state: 'disabled',
       pendingPublicationKey: null,
@@ -787,7 +705,6 @@ export async function disableWorkflowWebhook(
   return bindingView(deps, disabled, await deps.listComputers(user.id));
 }
 
-/** Tells the binding's computer to stop it, best effort and bounded. */
 export async function disableOnComputer(
   deps: Pick<WorkflowWebhookDeps, 'store' | 'isOnline' | 'connector'>,
   userId: number,
@@ -816,7 +733,6 @@ export async function disableOnComputer(
   );
 }
 
-/** `account.webhook.workflows.tokens.create`. */
 export async function createWorkflowWebhookToken(
   user: SettingsUser,
   input: { readonly bindingId: string; readonly name: string },

@@ -1,35 +1,14 @@
 import { safeErrorMeta } from '@canopy/backend-logging';
 import { loggerFor } from '@/lib/logger';
 import { isObjectStoreAvailable } from '@/lib/object-storage/config';
-// Type-only: an unconfigured or disabled run must not load the export services.
 import type {
   ExportWorkerDependencies,
   ProcessOutcome,
   SweepResult,
 } from '@/lib/org-transcripts/export-worker-service';
 
-/**
- * Organization transcript export worker (docs/organization-transcripts.md).
- * A Kubernetes CronJob runs it every 2 minutes with `concurrencyPolicy:
- * Forbid`. Each run sweeps expired and deleted exports, then claims exports
- * one after another, starting none after the run budget.
- *
- * Switches: no transcript store (`isObjectStoreAvailable('transcripts')`:
- * `GCS_TRANSCRIPT_ARCHIVE_BUCKET` on GCS, `CANOPY_STORAGE_TRANSCRIPTS_ENABLED`
- * on local and S3) returns at once;
- * `CANOPY_ORG_TRANSCRIPT_EXPORT_DISABLED=true` claims nothing but still
- * sweeps, so expiry and deletion continue during an incident.
- */
-
 const logger = loggerFor('transcript-export-worker');
-/** Start no new export after this long. */
 const RUN_BUDGET_MS = 10 * 60_000;
-/**
- * Every export's deadline ends by this point of the run, so its cleanup
- * (deleting the partial object, recording the outcome) finishes well inside
- * the CronJob's `activeDeadlineSeconds` (3600). Without the cap, the run
- * budget plus the 50-minute export deadline would reach exactly 60 minutes.
- */
 const RUN_DEADLINE_MS = 55 * 60_000;
 
 export interface TranscriptExportWorkerRunResult {
@@ -44,10 +23,8 @@ export interface TranscriptExportWorkerRunResult {
 
 export interface TranscriptExportWorkerOptions {
   dependencies?: Partial<ExportWorkerDependencies>;
-  /** Overrides the at-most-hourly orphan sweep gate. */
   orphanSweep?: boolean;
   runBudgetMs?: number;
-  /** Stops claiming and puts the running export back (SIGTERM). */
   stop?: AbortSignal;
 }
 
@@ -82,7 +59,6 @@ export async function runTranscriptExportWorker(
   const started = clock();
   try {
     const now = new Date(started);
-    // At most once an hour: the schedule runs every 2 minutes.
     const orphanSweep = options.orphanSweep ?? now.getUTCMinutes() < 2;
     result.sweep = await service.sweepExports(now, deps, { orphanSweep });
     result.oldestQueuedAgeMs = await service.oldestQueuedAgeMs(now);
@@ -122,8 +98,6 @@ export async function runTranscriptExportWorker(
 export async function main(
   options?: TranscriptExportWorkerOptions,
 ): Promise<void> {
-  // The node autoscaler and evictions stop the pod with SIGTERM. Handling it
-  // keeps the process up long enough to put the running export back.
   const stopping = new AbortController();
   const stop = (signal: NodeJS.Signals) => {
     logger.warn('Transcript export worker stopping', { signal });

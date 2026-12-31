@@ -24,7 +24,6 @@ import { taskChatWait } from './task-chat-wait';
 import { taskHookList } from './task-hook-list';
 import { taskHookPauseSet } from './task-hook-pause-set';
 
-/** Callable task and chat tools for the selected host. */
 export const HOST_TASK_TOOLS: readonly ToolDefinition[] = [
   taskList,
   taskGet,

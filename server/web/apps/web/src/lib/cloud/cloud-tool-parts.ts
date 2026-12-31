@@ -6,27 +6,10 @@ import type {
 } from '@/lib/cloud/core-wire';
 import { cloudDelegationPart } from '@/lib/cloud/cloud-delegation-parts';
 
-/**
- * Build the turn's thinking block. `data.text` is what BOTH shared part
- * renderers read first, so this is the one shape that renders on every surface.
- */
 export function reasoningPart(text: string): RemoteControlChatPart {
   return { kind: 'thinking', data: { text } };
 }
 
-/**
- * Fold one core tool call into a `tool_use` part.
- *
- * `toolFamily` is stamped with the browser-safe shared helper so completed
- * cloud turns collapse through the same shared turn-group categorization as
- * desktop turns.
- *
- * `input` is a STRING because one of the two renderers reads `data.input`
- * without a stringify fallback — the wire boundary already resolved it.
- *
- * A Delegate Task call whose result started a delegation becomes the shared
- * managed delegation card instead (CAN-6303).
- */
 export function coreToolCallToPart(
   call: CloudCoreToolCall,
   result?: CloudCoreToolResult,

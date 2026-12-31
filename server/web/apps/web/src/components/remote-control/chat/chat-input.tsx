@@ -110,6 +110,22 @@ import {
   type PendingCloudAttachment,
 } from '@/lib/remote-control/attachment-draft-recovery';
 import {
+  chatDraftFiles,
+  filesToUpload,
+  noteSentFiles,
+  onReturnedFiles,
+  onReturnedSend,
+  returnFiles,
+  saveChatDraft,
+  takeReturnedFiles,
+  takeReturnedSends,
+  useChatDraftKey,
+} from '@/lib/remote-control/chat-drafts';
+import {
+  refusedSend,
+  withReturnedSends,
+} from '@/lib/remote-control/returned-sends';
+import {
   applyComposerRecovery,
   composerRecoveryTranscriptHead,
   decideComposerRecovery,
@@ -138,7 +154,6 @@ export interface WebComposerRecoveryHost {
   transcript: readonly ComposerRecoveryTranscriptMessage[] | null;
   refusedUserMessageIds: readonly string[];
   succeededUserMessageIds?: readonly string[];
-  /** The composer took back the draft of `userMessageId`. */
   onRestored?: (userMessageId: string) => void;
 }
 import { AttachmentSendDiscardedError } from '@/lib/remote-control/attachment-send-identity';
@@ -299,18 +314,11 @@ import {
 } from './composer-controls-view';
 import { FirstScreenRegion } from '@/components/first-screen/first-screen';
 
-/** A cloud chat's attachment owner. */
 interface CloudAttachmentTarget {
   readonly workspaceLocalId: string;
   readonly chatId: string;
 }
 
-/**
- * The add-marketplace dialog talks to this app's own marketplace endpoints, so
- * the shared plugins picker takes it as a prop rather than importing it. It
- * stays code-split: it is a large component reachable only through an explicit
- * button click, and the picker sits on the always-mounted composer.
- */
 const CloudMarketplaceAddDialog = dynamic(
   () =>
     import('@/components/remote-control/chat/CloudMarketplaceAddDialog').then(
@@ -319,12 +327,6 @@ const CloudMarketplaceAddDialog = dynamic(
   { ssr: false },
 );
 
-/**
- * The composer's pure decision logic now lives in `@canopy/ui-app` so the
- * desktop composer and the shared `ChatComposer` answer the same questions the
- * same way (web chat parity, slice 3). Re-exported here because this module is
- * their historical home: every existing import site and spec keeps working.
- */
 export {
   defaultChatPlaceholder,
   getSlashCommandInsertText,
@@ -349,16 +351,10 @@ Object.freeze(EMPTY_SELECTIONS.pluginRefs);
 Object.freeze(EMPTY_SELECTIONS);
 
 const MAX_CONCURRENT_ATTACHMENT_UPLOADS = 2;
+const STOP_SENT_LAPSE_MS = 10_000;
 const COMMAND_ENABLE_UNAVAILABLE_REASON =
   'Choose plugins from a code task to use this command';
 
-/**
- * True when focus is on a control the user is actively working with — another
- * text-entry surface or an expanded picker/menu/dialog — in which case a
- * late-mounting composer must not steal it (CAN-1988). A plainly-focused
- * button (e.g. the New Task trigger that opened this surface) does not count
- * as an intentional focus target.
- */
 function focusIsIntentionallyElsewhere(): boolean {
   const active = document.activeElement;
   if (!(active instanceof HTMLElement) || active === document.body) {
@@ -380,12 +376,6 @@ function focusIsIntentionallyElsewhere(): boolean {
   );
 }
 
-/**
- * Mirrors the desktop renderer's `dataTransferHasFiles`
- * (`apps/desktop-app/src/renderer/src/lib/terminal-file-drop.ts`), which
- * `apps/web` may not import. `types` is the only reliable signal during
- * `dragenter`/`dragover`: browsers withhold `dataTransfer.files` until drop.
- */
 function dataTransferHasFiles(
   dataTransfer: DataTransfer | null | undefined,
 ): boolean {
@@ -447,33 +437,20 @@ function mergePluginSelectionSnapshots(
   };
 }
 
-/**
- * A question the agent waits on, asked in the composer as on desktop
- * (CAN-5652). The host delivers the answer and reports how its send went.
- */
 export interface ChatInputQuestion {
   readonly requestId: string;
-  /** The transcript tool call that asked it, when known. */
   readonly toolUseId?: string;
   readonly questions: readonly RemoteControlAskUserQuestion[];
   readonly busy: 'answer' | 'dismiss' | null;
   readonly errorKind: 'submit' | 'dismiss' | null;
-  /** A send got no decision, so only its retry may send again. */
   readonly locked: boolean;
-  /** Why this viewer cannot answer, when they cannot. */
   readonly readOnlyHint?: string;
   readonly onAnswer: (answers: RemoteControlAskUserQuestionAnswer[]) => void;
   readonly onSkip: () => void;
   readonly onRetry: () => void;
-  /**
-   * Set when the agent asks for secrets (RequestSecrets): the composer shows
-   * the shared secret form instead of the question, and the values go only
-   * to `onSubmit`, never to a draft or the question's answers.
-   */
   readonly secretRequest?: ChatInputSecretRequest;
 }
 
-/** A secret request the composer asks with the shared secret form. */
 export interface ChatInputSecretRequest {
   readonly agentName: string;
   readonly reason: string;
@@ -481,160 +458,65 @@ export interface ChatInputSecretRequest {
   readonly busy: 'submit' | 'decline' | null;
   readonly errorKind: 'submit' | 'decline' | null;
   readonly errorMessage?: string;
-  /** The request can't take any answer now: the form locks. */
   readonly settled?: 'ended' | 'answered';
-  /**
-   * The footer and storage the computer reported. A paired desktop's chat
-   * passes its own; a cloud chat leaves them unset.
-   */
   readonly accessMode?: 'ask' | 'full' | 'cloud';
   readonly storage?: 'encrypted' | 'session';
-  /** The paired computer's name, for the offline notice. */
   readonly computerName?: string;
-  /** The paired computer is offline; values are never queued for it. */
   readonly computerOffline?: boolean;
   readonly onSubmit: (submission: SecretRequestPromptSubmission) => void;
   readonly onDecline: () => void;
 }
 
 const NO_QUESTIONS: readonly RemoteControlAskUserQuestion[] = [];
-/** The composer menu's actions while the toolbar that offers them is hidden. */
 const NO_PLUS_ITEMS: ComposerMenuItem[] = [];
 
-/** Composer mechanics a `beforeComposer` render prop may use. */
 export interface ChatInputComposerTools {
   readonly focusComposer: () => void;
 }
 
+const TOO_MANY_FILES =
+  'Attach up to eight files per message. Remove a file before adding more.';
+
 interface ChatInputProps {
   recovery?: WebComposerRecoveryHost;
-  /**
-   * Rendered directly on the composer box's top edge, inside the composer's
-   * own top inset, as desktop's `beforeComposer` is: the worktree chat tip
-   * (CAN-4904) attaches here. A host that draws its own top `ComposerDrawer`
-   * passes a function and places the composer's tip (the plan hint,
-   * CAN-4008) first in it; otherwise the composer draws the tip in a drawer
-   * of its own. `focusComposer` returns focus to the editor, keeping its
-   * selection, for a tip whose dismissal removes the focused control.
-   */
   beforeComposer?:
     | ReactNode
     | ((composerTip: ReactNode, tools: ChatInputComposerTools) => ReactNode);
-  /**
-   * Rendered on the composer box's bottom edge, where desktop hangs a Claude
-   * Mod's status lines.
-   */
   afterComposer?: ReactNode;
   planReview?: RemoteControlChatPlanReview | null;
   onApprovePlan?: (approval: ChatPlanReviewApproval) => Promise<void>;
-  /** The question the agent waits on; it takes over the composer. */
   question?: ChatInputQuestion | null;
-  /** Active chat id; required by the cloud invocables endpoint. */
   chatId?: string;
-  /**
-   * The chat voice mode talks in, for a host that passes no `chatId` (a
-   * Cowork chat on a directly controlled computer, whose Work Entry is
-   * `worktreeLocalId`). Defaults to `chatId`.
-   */
+  draftKey?: string;
+  startedAsDraftKey?: string;
+  composerKey?: string;
   voiceModeChatId?: string;
-  /**
-   * The chat whose insert-text requests this composer takes, when the host
-   * keys its drafts by something other than `chatId` (the standalone Portal
-   * chat passes no `chatId`). Defaults to `chatId` (CAN-6801).
-   */
   insertChatId?: string;
   composerText: string;
-  /**
-   * Seed the freshly mounted editor with a preserved draft. Hosts that remount
-   * the composer on a target switch (the New Task view keys it per workspace)
-   * pass the live draft here so switching destinations does not drop typed
-   * text. Read once at editor mount; later changes are ignored.
-   */
   initialText?: string;
-  /** Acknowledges the actual editor snapshot after mount or controlled restoration. */
   onDraftReady?: (
     draft: { text: string; fileReferences: SerializedFileReference[] },
     focus: () => void,
   ) => void;
-  /**
-   * Serialized file references belonging to {@link initialText}, so a
-   * preserved draft keeps its mention pills across the remount. Also supplies
-   * pill metadata when a failed send restores an emptied editor.
-   */
   initialFileReferences?: SerializedFileReference[];
   setComposerText: (value: string) => void;
-  /** Atomic snapshot callback for hosts whose draft outlives this editor. */
   onDraftChange?: (draft: {
     readonly text: string;
     readonly fileReferences: readonly SerializedFileReference[];
   }) => void;
-  /**
-   * Mirror of the editor's serialized file references on every change, for
-   * hosts that track a preservable draft (paired with
-   * {@link initialFileReferences}).
-   */
   onFileReferencesChange?: (fileReferences: SerializedFileReference[]) => void;
-  /**
-   * Whether the composer holds attachments, which live only in this page:
-   * a host about to leave it (a blocked MCP sign-in popup) keeps the tab
-   * instead (REG-3030).
-   */
   onPendingAttachmentsChange?: (pending: boolean) => void;
   commandsDisabled: boolean;
-  /** Hide the trailing send/stop control for a permanently read-only view. */
+  editorDisabled?: boolean;
   hideSubmitControl?: boolean;
-  /**
-   * Blocks message submission (Send button, Enter) while keeping the composer
-   * fully editable. The New Task view passes its control-hydration state here
-   * so typing starts immediately while models/plugins/pipelines load, and the
-   * draft stays editable when hydration fails and a retry is offered
-   * (CAN-1988). Unlike {@link commandsDisabled}, this does not disable the
-   * editor, typeaheads, or pickers.
-   */
   sendBlocked?: boolean;
-  /**
-   * Mounts the shared `!` script typeahead and terminal-mode send. Hosts pass
-   * {@link remoteControlScriptActionsTarget}, which stays null until the target has
-   * both a terminal and the script-action API; omitted, `!` is ordinary text.
-   */
   scriptActionsTarget?: RemoteControlScriptActionsTarget | null;
-  /**
-   * The paired desktop's chat this composer drafts for, so the chat's Claude
-   * Mods can read it once the person uses it here; null or omitted
-   * for chats whose Mod surface is not relayed.
-   */
   modChat?: ClaudeModSurfaceChat | null;
-  /**
-   * Focus the editor as soon as its code-split chunk mounts, so the user can
-   * type without an extra click/tap (CAN-1988). Skipped when focus is already
-   * on another text input or inside an intentionally opened
-   * picker/menu/dialog, so late editor mounts never steal an interaction.
-   */
   autoFocus?: boolean;
   turnInFlight: boolean;
-  /**
-   * What a send does while the turn runs, from the chat's running-turn send
-   * decision (CAN-7353). Queue when the host does not say.
-   */
   runningTurnSendMode?: SendWhileRunning;
-  /**
-   * How the chat's live session applies a model or thinking-level change,
-   * from the paired desktop's chat summary; absent for sessions that apply
-   * changes live and for older desktops.
-   */
   settingApplication?: RemoteControlChatSettingApplication;
-  /** The running turn's settings, from the same summary; absent when idle. */
   turnSettings?: RemoteControlChatTurnSettings;
-  /**
-   * Idle-state placeholder, when the host knows better than the capability
-   * derivation does.
-   *
-   * {@link defaultChatPlaceholder} names the affordances the composer can
-   * actually reach, which is right for a live chat and wrong for the
-   * pre-session composer: it has no slash catalog, so it derived the bare
-   * "Send a message" and read as a lesser box than the one it hands off to.
-   * The state placeholders (reconnecting, plan mode) still win over this.
-   */
   placeholderOverride?: string;
   visibleStatus: RemoteControlConnectionStatus;
   onSend: (input?: {
@@ -644,294 +526,80 @@ interface ChatInputProps {
     cloudAttachmentFiles?: File[];
     onSubmissionIdentity?: (userMessageId: string) => void;
   }) => void | Promise<void>;
-  /** Enable cloud attachment inputs for a canonical or deferred cloud chat. */
   attachmentsEnabled?: boolean;
-  /** External (non-`cloud:`-prefixed) chat id used by attachment routes. */
   cloudAttachmentChatId?: string;
-  /** Keep selected files local until the host provisions and sends a new chat. */
   deferAttachmentUploads?: boolean;
   onStop?: () => void | Promise<void>;
-  /**
-   * The shell's session id. A cloud chat's typeahead menus and capability
-   * catalog are scoped by it; without one they stay dormant.
-   */
   sessionId?: string;
   workspaceLocalId?: string;
   worktreeLocalId?: string;
-  /**
-   * The Cowork chat this composer writes to, on a directly controlled
-   * computer. Its `/` menu lists that chat's inventory through a standalone
-   * target. Worktree chats use `chatId` instead.
-   */
   standaloneInventoryChatId?: string;
   searchCloudFileMentions?: (query: string) => Promise<FileMentionOption[]>;
   multiRepo?: boolean;
-  /**
-   * Active chat's provider hint, sourced from the projected
-   * `RemoteControlChatSummaryEntity.providerType` (worktree chats) or
-   * `RemoteControlStandaloneChatEntity.providerType` (standalone chats). Drives both
-   * the leading model logo (Claude/Codex/Ollama) and the thinking-level cycle
-   * (Codex has no `max` tier).
-   */
   providerType?: ChatThinkingProviderHint;
-  /**
-   * Thinking-only provider hint when execution controls cannot name a provider.
-   * Cloud uses `unknown` here to suppress the historical Claude fallback while
-   * leaving provider-scoped plugins, icons, and fast mode unset.
-   */
   thinkingProviderHint?: ChatThinkingProviderHint;
-  /**
-   * Active chat's model display label, sourced from the projected
-   * `RemoteControlChatSummaryEntity.modelLabel` (worktree chats) or
-   * `RemoteControlStandaloneChatEntity.modelLabel` (standalone chats). Falls back to
-   * a provider-derived label when unset.
-   */
   modelLabel?: string;
-  /**
-   * Active chat's current model id (registry key), sourced from the projected
-   * `RemoteControlChatSummaryEntity.model`. Seeds the model picker's selected row.
-   */
   model?: string;
-  /**
-   * The connected desktop's projected model catalog (CAN-1218). When present
-   * (and non-empty) together with {@link onSelectModel} and an active session,
-   * the model chip becomes a functional picker; otherwise it stays the disabled
-   * "managed in {brand}" chip.
-   */
   availableModels?: ModelCatalog;
-  /**
-   * Model-library access for {@link availableModels}, from a host that has no
-   * chat surface around it to read it from (the pre-session composer). Cloud
-   * chats read their work owner's access from the surface instead.
-   */
   modelLibraryAccess?: ModelLibraryAccess;
-  /**
-   * The viewer has no session, so {@link availableModels} is the server's
-   * signed-out projection with every row unlocked: the picker shows no billing
-   * cues, and the account and AI Credits ask comes at Send (CAN-7493). Set
-   * only by the pre-session composer for a visitor with no session; a legacy
-   * anonymous session keeps its locked catalog and its billing cues.
-   */
   hideModelBilling?: boolean;
-  /**
-   * Cheap desktop projection of native provider auth (CAN-1217). Greys out
-   * unavailable providers in the picker; an omitted provider key ("unknown",
-   * cold cache) is treated optimistically as available.
-   */
   providerAvailability?: RemoteControlChatProviderAvailability;
-  /**
-   * Execution harness captured by the desktop for this started session
-   * (projected `executionHarness`). Filters resumable model choices in the
-   * picker; absent for legacy payloads and not-yet-pinned chats.
-   */
   capturedHarness?: AgentExecutionHarness;
   modelHarnessLocked?: boolean;
-  /**
-   * Running token/cost/turn usage projected on the cloud chat summary
-   * (REG-2943). Renders the composer's context meter for cloud chats; the
-   * desktop-relay scope omits it and renders no meter.
-   */
   usage?: RemoteControlChatUsage;
-  /**
-   * Select a model; fires `portal.chat.set_model` on the host. Its presence
-   * (with a non-empty {@link availableModels}) is what upgrades the disabled
-   * model chip to a live picker.
-   */
   onSelectModel?: (
     modelId: string,
     harness?: AgentExecutionHarness,
   ) => void | Promise<boolean>;
-  /** Persisted Auto mode, independent from the last concrete model. */
   modelSelectionMode?: 'auto';
-  /** Paired desktop advertises this bit; cloud is supported by its server. */
   modelRoutingSupported?: boolean;
-  /** Select Auto without inventing a model id. */
   onSelectAuto?: () => void;
-  /**
-   * Currently persisted plugin/collection/skill/MCP selections projected from
-   * the chat summary (CAN-1219). Seeds the plugins selector and the chip badge.
-   */
   pluginSelections?: RemoteControlChatTabPluginSelections;
-  /**
-   * The pre-chat host has not set an explicit selection override, so a
-   * workspace inventory's defaults still participate in enable-on-select.
-   * False for explicit empty selections, existing chats, and remote scopes.
-   */
   inheritWorkspacePluginSelections?: boolean;
-  /**
-   * The part of {@link pluginSelections} a cloud chat inherits from its
-   * project's default plugins; the selector badges those rows.
-   */
   inheritedPluginSelections?: RemoteControlChatTabPluginSelections;
-  /**
-   * Persist a new plugin selection set; fires `portal.chat.set_plugin_selections`
-   * on the host. Its presence (with an active session) is what upgrades the
-   * disabled Plugins chip to a live selector — the worktree scope wires it; the
-   * standalone scope wires it when the host projects its selections.
-   */
   deferredPluginPolicy?: RemoteControlPluginsPickerProps['deferredTools'];
   onChangePluginSelections?: (
     selections: RemoteControlChatTabPluginSelections,
     base?: PluginsPickerSaveBase,
   ) => void | Promise<void>;
-  /** The stamp of the defaults `pluginSelections` used (CAN-9977). */
   pluginDefaultsRevision?: string;
-  /**
-   * Called synchronously from the plugins selector's Save click with the
-   * saved and the previous selection, so the cloud host can start sign-in
-   * for the MCP servers the save attached inside the user's gesture
-   * (REG-3030).
-   */
   onPluginSelectionsApplied?: (
     next: RemoteControlChatTabPluginSelections,
     previous: RemoteControlChatTabPluginSelections,
   ) => void;
-  /**
-   * The cloud host's records of selected capabilities the chat's bundle could
-   * not carry (REG-3042), which the plugins selector renders as rows with a
-   * status and Remove. Omitted on the desktop-relay scope.
-   */
   pluginSelectionsUnavailable?: readonly CapabilityUnavailable[];
-  /**
-   * Whether plan-mode is available for this chat. Defaults to `true`. The
-   * standalone (cowork) scope passes `false` so the plan chip is hidden,
-   * matching the desktop composer, which disables plan-mode for cowork chat
-   * targets (`!isCoworkChatTarget`) — cowork sends are dispatched with
-   * `planMode: false` regardless.
-   */
+  unreadPluginSelections?: RemoteControlPluginsPickerProps['unreadSelections'];
   canUsePlanMode?: boolean;
-  /** Pipeline/terminal exclusion and effective read-only Plan capability. */
   planHintPipelineMode?: boolean;
   planHintReadOnly?: boolean;
   planHintActive?: boolean;
-  /**
-   * Offer the GitHub star prompt (CAN-5604). The New Task composer opts out,
-   * as desktop Home does: its send navigates into the chat, which shows it.
-   */
   githubStarPromptEnabled?: boolean;
-  /**
-   * Controlled plan-mode. The worktree scope wires this to the shared chat
-   * store (so the store stays the single source of truth `buildChatSendPayload`
-   * reads from); omit it and the composer keeps plan-mode in local state
-   * (the standalone scope, whose send path does not carry plan-mode).
-   */
   planMode?: boolean;
-  /** Toggle callback for controlled plan-mode; receives the next value. */
   onPlanModeChange?: (next: boolean) => void | Promise<boolean>;
-  /**
-   * Controlled thinking level. Wired to the shared chat store in the worktree
-   * scope; omit for local state (standalone). Paired with {@link onCycleThinking}.
-   */
   thinkingLevel?: ThinkingLevel;
-  /** Whether this host supports clearing a sticky thinking override. */
   allowThinkingDefault?: boolean;
-  /** Whether the cleared model/provider default is currently selected. */
   thinkingDefaultSelected?: boolean;
-  /** Apply the next controlled thinking setting selected by the model-aware cycle. */
   onCycleThinking?: (next: ThinkingSetting) => void;
-  /** Disable only the thinking control while leaving composer send state unchanged. */
   thinkingDisabled?: boolean;
-  /**
-   * Controlled fast-mode. The worktree scope owns this optimistically (there is
-   * no projected fast-mode yet — CAN-1217) and carries it inline on send via
-   * `modelConfig.fastMode`; omit it and the composer keeps fast-mode in local
-   * state. Only rendered when the provider supports it (Codex today, matching
-   * desktop's `modelConfigForProviderSupportsFastMode`).
-   */
   fastMode?: boolean;
-  /** Per-model Fast capability. Omit to keep the desktop harness fallback. */
   fastModeSupported?: boolean;
-  /** Toggle callback for controlled fast-mode; receives the next value. */
   onFastModeChange?: (next: boolean) => void;
-  /**
-   * Exact projected Codex speed. `ultrafast` shows the desktop-managed Ultra
-   * fast state on the fast chip: the web cannot choose Ultra fast, and
-   * selecting the chip sends the legacy Fast command, which replaces it.
-   */
   speed?: CodexSpeed;
-  /**
-   * Multi-repo child repos for the directory picker. Present only for
-   * multi-repo worktree workspaces; the picker chip renders when this is
-   * non-empty and {@link onSelectRepo} is supplied.
-   */
   childRepos?: DirectoryPickerOption[];
-  /**
-   * Currently selected repo id (seeded from the projected
-   * `RemoteControlChatSummaryEntity.selectedRepoId`). `undefined` means the workspace
-   * root.
-   */
   selectedRepoId?: string;
-  /** Select a working directory; carried inline on send as `selectedRepoId`. */
   onSelectRepo?: (repoId: string | undefined) => void;
-  /**
-   * Locks the directory picker once the chat's provider session has started
-   * (the cwd is fixed for the life of the session). Mirrors desktop, which
-   * disables its picker after `hasStartedSession`.
-   */
   directorySessionLocked?: boolean;
-  /** Hide chat-only controls when the New Task draft is in pipeline mode. */
   chatControlsVisible?: boolean;
-  /**
-   * The host's own `+` rows after the chat composer's (New Task's Workflow
-   * row, CAN-7261). Shown with the other rows, while the chat controls are.
-   */
   extraPlusItems?: readonly ComposerMenuItem[];
-  /**
-   * The host's Workflow chip beside + while a workflow is attached
-   * (CAN-7513). With the chat controls hidden, + still shows, offering the
-   * host's own rows, so the workflow can be changed.
-   */
   workflowChip?: ChatComposerToolbarChipConfig;
-  /**
-   * Optional row rendered below the composer toolbar, inside the same bordered
-   * shell. The New Task surface uses it for the workspace + branch target
-   * pickers, matching the desktop Home composer without duplicating the rich
-   * editor or toolbar.
-   */
   footerSlot?: ReactNode;
-  /**
-   * What the footer band holds AT PHONE WIDTH, when anything survives there.
-   *
-   * The phone drops the footer band by default, because for most hosts that
-   * band is only the workspace pill and dropping it is the whole point of
-   * plan 3.4/3.6. But the signed-in code-workspace New Task composer puts
-   * MORE than the pill down there: the branch-target picker and the
-   * pipeline/chat mode toggle live in the same row, and blanket-suppressing
-   * the band would make two working controls unreachable on a phone rather
-   * than decluttering one decorative one.
-   *
-   * So a host that has something worth keeping passes the reduced row here.
-   * Absent (the default) keeps the band absent on phone, which is right for
-   * the guest entry, the homepage, and the provisioning branch, where the
-   * pill is all there was.
-   *
-   * NOTE THE PAIRING RULE STILL HOLDS. `footerStatus` never renders in this
-   * band on phone — it moves out of flow into the toolbar row either way — so
-   * whichever branch a host takes, the band's presence does not change between
-   * the idle and the sending state and the composer's box cannot grow
-   * mid-interaction.
-   */
   phoneFooterSlot?: ReactNode;
-  /**
-   * The controls from a first-screen data region (CAN-3751). The plugins,
-   * model, plan, fast and effort controls then render inside one, filled from
-   * the server's reads while the host's own data is still on its way. Called
-   * inside the region with the render for a set of control data; the host
-   * renders it with the data its reads give, or `null` to keep these props'.
-   */
   controlsFromFirstScreen?: (
     render: (data: ComposerControlsData | null) => ReactNode,
   ) => ReactNode;
-  /**
-   * Optional progress row pinned to the right of the footer band, under the
-   * send button. It renders out of flow so an in-progress status can never
-   * wrap, grow the composer, or shift the surrounding page: the composer's box
-   * is identical whether or not a status is showing.
-   */
   footerStatus?: ReactNode;
 }
 
-/** What the rail controls render from. */
 interface ComposerControlState {
   readonly view: ComposerModelView;
   readonly availableModels: ModelCatalog | undefined;
@@ -947,12 +615,10 @@ interface ComposerControlState {
   readonly executionHarness: ChatThinkingProviderHint | undefined;
 }
 
-/** Controls projected from props or the initial first-screen data region. */
 interface ToolbarControls {
   readonly pluginsSlot: ReactNode;
   readonly modelSlot: ReactNode;
   readonly thinkingSlot: ReactNode;
-  /** The pending-change cue after the controls it describes. */
   readonly pendingSlot: ReactNode;
 }
 
@@ -971,16 +637,6 @@ function ToolbarControlsGroup({
   );
 }
 
-/**
- * Pixel-faithful port of Canopy's desktop ChatInput composer.
- *
- * The outer container, padding, focus-within ring, and bottom-row control
- * layout all mirror `apps/desktop-app/src/renderer/src/components/chat/ChatInput.tsx`.
- * The portal cannot drive Canopy's plugin/model/plan/thinking state from the
- * browser, so the corresponding controls render as disabled chips with a
- * tooltip explaining "Managed in Canopy" — but they keep the desktop chip
- * styling so the visual identity matches.
- */
 export function ChatInput(props: ChatInputProps): ReactNode {
   return (
     <ComposerTipArbiterProvider>
@@ -993,6 +649,9 @@ function ChatInputContent({
   beforeComposer,
   afterComposer,
   chatId,
+  draftKey,
+  startedAsDraftKey,
+  composerKey,
   voiceModeChatId = chatId,
   insertChatId = chatId,
   composerText,
@@ -1004,6 +663,7 @@ function ChatInputContent({
   onFileReferencesChange,
   onPendingAttachmentsChange,
   commandsDisabled,
+  editorDisabled = commandsDisabled,
   hideSubmitControl = false,
   sendBlocked = false,
   scriptActionsTarget = null,
@@ -1053,6 +713,7 @@ function ChatInputContent({
   deferredPluginPolicy,
   onPluginSelectionsApplied,
   pluginSelectionsUnavailable,
+  unreadPluginSelections,
   canUsePlanMode = true,
   planHintPipelineMode = false,
   planHintReadOnly = false,
@@ -1082,19 +743,8 @@ function ChatInputContent({
   controlsFromFirstScreen,
 }: ChatInputProps): ReactNode {
   const brand = useBrandOptional();
-  /**
-   * The app name for "managed in ..." prose, already resolved to a fallback.
-   * Distinct from the raw `brand?.displayName` the model picker takes, which
-   * defaults itself to `AI Credits` for vendorless gateway rows — passing this
-   * one there would put "the desktop app" in a section heading.
-   */
   const managingAppName = brand?.displayName ?? 'the desktop app';
-  // Soft read: outside a provider this is a no-op gate, so remote-control-only
-  // trees and unit harnesses keep exactly today's behavior.
   const guestGate = useGuestGate();
-  // Plan-mode and thinking-level are controlled when the host supplies the
-  // value (worktree scope, backed by the shared chat store) and fall back to
-  // local state otherwise (standalone scope).
   const [closedPlanReviewId, setClosedPlanReviewId] = useState<string>();
   const [approvingPlanId, setApprovingPlanId] = useState<string>();
   const approvingPlanRef = useRef<string | undefined>(undefined);
@@ -1102,12 +752,8 @@ function ChatInputContent({
     requestId: string;
     chatId: string | undefined;
     message: string;
-    /** Stays visible after the computer clears the review (CAN-7435). */
     persistsAfterReview: boolean;
   }>();
-  // A chat switch, or a turn starting or ending by any route, retires the
-  // error: an approved-but-not-started notice must not outlive the work it
-  // waits for, even when its rejection lands after that work began.
   const [planApprovalErrorScope, setPlanApprovalErrorScope] = useState({
     chatId,
     turnInFlight,
@@ -1119,11 +765,17 @@ function ChatInputContent({
     setPlanApprovalErrorScope({ chatId, turnInFlight });
     setPlanApprovalError(undefined);
   }
-  // Voice mode (CAN-8468) is the shared composer control. On the web it
-  // calls the paired computer, which runs the conversation (CAN-8620); the
-  // composite offers it only in that computer's chats. While it runs it owns
-  // the box, as on desktop: its bar replaces the text row and the toolbar,
-  // or its view covers the chat panel (`VoiceModeViewHost`) when narrow.
+  const [stopSentScope, setStopSentScope] = useState<string | null>(null);
+  const stopScope = turnInFlight ? (chatId ?? '') : null;
+  const stopSent = stopScope !== null && stopSentScope === stopScope;
+  if (stopSentScope !== null && stopSentScope !== stopScope) {
+    setStopSentScope(null);
+  }
+  useEffect(() => {
+    if (stopSentScope === null) return undefined;
+    const lapse = setTimeout(() => setStopSentScope(null), STOP_SENT_LAPSE_MS);
+    return (): void => clearTimeout(lapse);
+  }, [stopSentScope]);
   const voiceMode = useComposerVoiceMode(
     workspaceLocalId && worktreeLocalId && voiceModeChatId
       ? {
@@ -1136,8 +788,6 @@ function ChatInputContent({
   );
   const voiceModeActive = voiceMode?.active === true;
   const planReviewAvailable = planReview != null && onApprovePlan !== undefined;
-  // Copy plan reads this exact proposal's revision in full: the transcript's
-  // copy may be truncated, and the plan may have a newer revision (CAN-5354).
   const planReviewCopy = usePinnedPlanCopy(
     planReview != null &&
       onApprovePlan !== undefined &&
@@ -1166,14 +816,11 @@ function ChatInputContent({
   const questionPromptClosed = useQuestionPromptClosed(question?.requestId);
   const questionPromptOpen = question !== null && !questionPromptClosed;
   const questionReady = question !== null && !questionPromptOpen;
-  // Answers cannot go while one is in flight, after a send that got no
-  // decision, or for a viewer who cannot answer.
   const questionLocked =
     question === null ||
     question.busy !== null ||
     question.locked ||
     question.readOnlyHint !== undefined;
-  // Closing or reopening the prompt moves the editor: focus it once moved.
   const [questionFocusRequest, setQuestionFocusRequest] = useState(0);
   const closeQuestionPrompt = (): void => {
     if (question) setQuestionPromptClosed(question.requestId, true);
@@ -1239,24 +886,16 @@ function ChatInputContent({
     providerHint: providerType,
   });
   const executionHarness = selectionMetadata.executionHarness ?? providerType;
-  // Native Cloud supplies exact per-model support from Core metadata. Remote
-  // Control omits it and keeps the desktop's established Codex-harness rule.
   const supportsFastMode = fastModeSupported ?? executionHarness === 'codex';
-  // Ultra fast projects `fastMode: false`; name it instead of showing an idle
-  // Fast chip that reads as Regular.
 
   const directoryOptions = childRepos ?? [];
   const showDirectoryPicker =
     multiRepo && directoryOptions.length > 0 && onSelectRepo !== undefined;
 
   const editorRef = useRef<RemoteControlSlateEditorHandle | null>(null);
-  // Stable for the composer's life; resolves the editor only when called, so
-  // a tip that outlives the editor focuses nothing.
-  const [composerTools] = useState(
-    (): ChatInputComposerTools => ({
-      focusComposer: (): void => editorRef.current?.focus(),
-    }),
-  );
+  const [composerTools] = useState((): ChatInputComposerTools => ({
+    focusComposer: (): void => editorRef.current?.focus(),
+  }));
   const scriptTypeaheadRef = useRef<RemoteControlScriptTypeaheadHandle | null>(
     null,
   );
@@ -1284,33 +923,44 @@ function ChatInputContent({
   const detachedSendingAttachmentsRef = useRef(
     new Map<string, CloudAttachmentTarget & { attachmentId: string }>(),
   );
-  // A directly controlled computer (CAN-5985) serves the composer's menus
-  // through its own client.
   const directClient = useDirectComposerClient();
-  // Attachments go through the target's client: the computer stores them for
-  // a directly controlled desktop, cloud storage for a cloud chat (CAN-5386).
   const client = useOptionalCanopyClient();
-  // Read at cleanup, so a new client doesn't rerun target-change cleanup.
+  const draftKeyOf = useChatDraftKey();
   const clientRef = useRef(client);
   useLayoutEffect(() => {
     clientRef.current = client;
   }, [client]);
   const draftScope = JSON.stringify([cloudAttachmentChatId]);
   const drainAttachmentUploadQueueRef = useRef<() => void>((): void => {});
-  // Composer drag affordance (CAN-2871). `fileDragDepthRef` is the same
-  // enter/leave depth counter desktop's attachments dropzone uses
-  // (`AttachmentsSection.tsx`): `dragenter`/`dragleave` also fire when the
-  // pointer crosses the composer's nested children (editor, chips, toolbar),
-  // so a plain boolean would flicker the highlight off mid-drag.
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const fileDragDepthRef = useRef(0);
   const [pendingAttachments, setPendingAttachments] = useState<
     PendingCloudAttachment[]
-  >([]);
+  >(() =>
+    draftKey === undefined ? [] : chatDraftFiles(draftKey, startedAsDraftKey),
+  );
   const [attachmentIngestionError, setAttachmentIngestionError] = useState<
     string | null
   >(null);
-  const pendingAttachmentsRef = useRef<PendingCloudAttachment[]>([]);
+  const pendingAttachmentsRef = useRef(pendingAttachments);
+  const saveDraftFiles = useCallback((): void => {
+    if (draftKey === undefined) return;
+    saveChatDraft(draftKey, {
+      files: pendingAttachmentsRef.current.filter(
+        ({ localId }) => !sendingAttachmentIdsRef.current.has(localId),
+      ),
+    });
+  }, [draftKey]);
+  const saveDraftFilesRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    saveDraftFilesRef.current = saveDraftFiles;
+    return (): void => {
+      saveDraftFilesRef.current = null;
+    };
+  }, [saveDraftFiles]);
+  useEffect(() => {
+    saveDraftFiles();
+  }, [pendingAttachments, saveDraftFiles]);
   const inputRevisionRef = useRef(0);
   const recoveryHostRef = useRef(recovery);
   useLayoutEffect(() => {
@@ -1320,7 +970,6 @@ function ChatInputContent({
   useEffect(() => {
     onPendingAttachmentsChange?.(hasPendingAttachments);
   }, [hasPendingAttachments, onPendingAttachmentsChange]);
-  // Nothing is held once the composer is gone.
   useEffect(
     () => (): void => onPendingAttachmentsChange?.(false),
     [onPendingAttachmentsChange],
@@ -1362,9 +1011,6 @@ function ChatInputContent({
     },
     [setComposerText],
   );
-  // A picked script fills the whole draft; a command that reached the
-  // terminal, or a typed answer to a question, clears it. Neither goes
-  // through the chat send.
   const replaceScriptDraft = useCallback(
     (text: string): void => {
       editorRef.current?.replaceDraft(text, []);
@@ -1378,7 +1024,6 @@ function ChatInputContent({
     handleTextChange('');
     editorRef.current?.focus();
   }, [handleTextChange]);
-  // A picked answer takes the typed text with it, as a send would.
   const takeQuestionText = useCallback((): string => {
     const text = editorRef.current?.serialize().text ?? '';
     if (!text.trim()) return '';
@@ -1572,11 +1217,6 @@ function ChatInputContent({
     [drainAttachmentUploadQueue, updatePendingAttachment],
   );
 
-  /**
-   * What the composer currently holds, for stashing across the guest sign-in
-   * navigation. Reads through the editor handle when there is one so `@`-mention
-   * pills survive too, and falls back to the controlled text otherwise.
-   */
   const draftSnapshot = useCallback((): GuestDraftSnapshot => {
     const handle = editorRef.current;
     const payload =
@@ -1602,9 +1242,6 @@ function ChatInputContent({
 
   const addAttachmentFiles = useCallback(
     (files: readonly File[]): void => {
-      // Backstop for every ingestion path at once. Drop and paste reach staging
-      // only through here, so guarding the funnel means a guest never gets a
-      // file staged that the server would then 401 on.
       if (guestGate.interceptAttachment(draftSnapshot())) return;
       if (
         commandsDisabled ||
@@ -1621,9 +1258,7 @@ function ChatInputContent({
             currentFileReferences,
         );
       setAttachmentIngestionError(
-        files.length > Math.max(0, remaining)
-          ? 'Attach up to eight files per message. Remove a file before adding more.'
-          : null,
+        files.length > Math.max(0, remaining) ? TOO_MANY_FILES : null,
       );
       for (const file of files.slice(0, Math.max(0, remaining))) {
         attachmentSequenceRef.current += 1;
@@ -1673,10 +1308,6 @@ function ChatInputContent({
     ],
   );
 
-  // Dropping files onto the composer already worked; only the affordance was
-  // missing (CAN-2871). These handlers add the visual state and change nothing
-  // about ingestion — drop still funnels into `addAttachmentFiles`, exactly as
-  // paste does.
   const fileDropEnabled =
     guestGate.isGuest || (!commandsDisabled && attachmentsEnabled);
 
@@ -1687,7 +1318,6 @@ function ChatInputContent({
 
   const handleFileDragEnter = useCallback(
     (event: DragEvent<HTMLDivElement>): void => {
-      // A text/link/element drag must not light up an attachment target.
       if (!fileDropEnabled || !dataTransferHasFiles(event.dataTransfer)) return;
       event.preventDefault();
       fileDragDepthRef.current += 1;
@@ -1729,11 +1359,6 @@ function ChatInputContent({
     [addAttachmentFiles, fileDropEnabled, resetFileDrag],
   );
 
-  // A drag can end without ever firing `dragleave` on the composer — released
-  // over another window, cancelled with Escape, or dropped elsewhere on the
-  // page — which would otherwise leave the highlight stuck on. Window-level
-  // `dragend`/`drop` are the backstop; both run after React's own drop handler
-  // (the event bubbles out of the root), so ingestion is unaffected.
   useEffect(() => {
     if (!isDraggingFiles) return undefined;
     window.addEventListener('dragend', resetFileDrag);
@@ -1744,9 +1369,6 @@ function ChatInputContent({
     };
   }, [isDraggingFiles, resetFileDrag]);
 
-  // Derived rather than an effect: attachments can be switched off mid-drag
-  // (a relay disconnect flips `commandsDisabled`), and the highlight must go
-  // with them without a setState-in-effect round trip.
   const showFileDropOverlay =
     !guestGate.isGuest && isDraggingFiles && fileDropEnabled;
 
@@ -1856,14 +1478,70 @@ function ChatInputContent({
     const previousAttachmentChatId = previousAttachmentChatIdRef.current;
     previousAttachmentChatIdRef.current = attachmentTarget;
     if (previousAttachmentChatId === attachmentTarget) return;
+    saveDraftFiles();
     cleanupPendingAttachments(previousAttachmentChatId, true);
-  }, [attachmentTarget, cleanupPendingAttachments]);
+    if (draftKey !== undefined)
+      replacePendingAttachments(chatDraftFiles(draftKey));
+  }, [
+    attachmentTarget,
+    cleanupPendingAttachments,
+    draftKey,
+    replacePendingAttachments,
+    saveDraftFiles,
+  ]);
   useEffect(
     () => () => {
       cleanupPendingAttachments(previousAttachmentChatIdRef.current, false);
     },
     [cleanupPendingAttachments],
   );
+  useEffect(() => {
+    if (draftKey === undefined) return;
+    for (const attachment of pendingAttachmentsRef.current)
+      if (
+        attachment.state === 'uploading' &&
+        attachment.abort?.signal.aborted !== false &&
+        !attachmentUploadQueueRef.current.includes(attachment.localId)
+      )
+        enqueueAttachmentUpload(attachment);
+  }, [attachmentTarget, draftKey, enqueueAttachmentUpload]);
+  const takeFiles = useCallback((): void => {
+    if (draftKey === undefined) return;
+    const held = new Set(
+      pendingAttachmentsRef.current.flatMap(({ localId, file }) =>
+        sendingAttachmentIdsRef.current.has(localId) ? [] : [file],
+      ),
+    );
+    const returned = takeReturnedFiles(draftKey).filter(
+      ({ file }) => !held.has(file),
+    );
+    if (returned.length === 0) return;
+    const host = recoveryHostRef.current;
+    inputRevisionRef.current += 1;
+    if (host) host.store.noteUserInput(host.targetKey);
+    replacePendingAttachments((current) => [...current, ...returned]);
+    saveDraftFiles();
+    if (
+      pendingAttachmentsRef.current.length > CLOUD_ATTACHMENTS_MAX_PER_MESSAGE
+    )
+      setAttachmentIngestionError(TOO_MANY_FILES);
+    for (const attachment of returned)
+      if (attachment.state === 'uploading') enqueueAttachmentUpload(attachment);
+  }, [
+    draftKey,
+    enqueueAttachmentUpload,
+    replacePendingAttachments,
+    saveDraftFiles,
+  ]);
+  const takeFilesRef = useRef(takeFiles);
+  useLayoutEffect(() => {
+    takeFilesRef.current = takeFiles;
+  }, [takeFiles]);
+  useEffect(() => {
+    const take = (): void => takeFilesRef.current();
+    take();
+    return onReturnedFiles(take);
+  }, [draftKey]);
   const onDraftReadyRef = useRef(onDraftReady);
   useLayoutEffect(() => {
     onDraftReadyRef.current = onDraftReady;
@@ -1874,7 +1552,6 @@ function ChatInputContent({
     references: string;
   } | null>(null);
   useEffect(() => {
-    // Host callback changes must not replay an accepted snapshot over a live clear.
     const referencesKey = JSON.stringify(initialFileReferences ?? []);
     const restored = restoredHostDraftRef.current;
     if (
@@ -1918,19 +1595,43 @@ function ChatInputContent({
     if (accepted.text === composerText)
       onDraftReadyRef.current?.(accepted, () => handle.focus());
   }, [chatId, composerText, initialFileReferences, draftScope]);
-  // A slash command chosen from the Commands popup before the code-split Slate
-  // editor has mounted is parked here and flushed by `attachEditorRef`.
+  const takeReturned = useCallback((): void => {
+    const handle = editorRef.current;
+    if (
+      insertChatId === undefined ||
+      typeof handle?.replaceDraft !== 'function'
+    )
+      return;
+    const returned = takeReturnedSends(draftKeyOf(insertChatId));
+    if (returned.length === 0) return;
+    const draft = withReturnedSends(handle.serialize(), returned);
+    handle.replaceDraft(draft.text, [...draft.fileReferences]);
+    handleDraftChange(draft);
+  }, [draftKeyOf, handleDraftChange, insertChatId]);
+  const takeReturnedRef = useRef(takeReturned);
+  useLayoutEffect(() => {
+    takeReturnedRef.current = takeReturned;
+  }, [takeReturned]);
+  useEffect(() => {
+    const take = (): void => takeReturnedRef.current();
+    take();
+    return onReturnedSend(take);
+  }, [draftKeyOf, insertChatId]);
   const composerScopeKey = JSON.stringify([
     sessionId,
     workspaceLocalId,
     worktreeLocalId,
     chatId ?? cloudAttachmentChatId,
   ]);
+  const editorScopeKey = JSON.stringify([
+    sessionId,
+    workspaceLocalId,
+    worktreeLocalId,
+    composerKey ?? chatId ?? cloudAttachmentChatId,
+  ]);
   const pendingInsertRef = useRef<{ text: string; scopeKey: string } | null>(
     null,
   );
-  // A destination can leave and return while enablement is pending. Scope
-  // equality alone must not revive work selected in its previous lifetime.
   const commandGenerationRef = useRef(0);
   useLayoutEffect(
     () => (): void => {
@@ -1945,25 +1646,16 @@ function ChatInputContent({
   const pendingFileReferencesRef = useRef<
     Array<{ chatId: string | undefined; ref: SerializedFileReference }>
   >([]);
-  // Auto-focus fires once per composer instance; keyed remounts (the New Task
-  // view keys ChatInput per workspace) intentionally refocus the new editor.
-  // Read through a latest-ref so the callback ref below keeps a stable
-  // identity — a dep on `autoFocus` would make React detach and re-attach the
-  // editor handle if a caller ever toggled the prop reactively. The ref seeds
-  // from the mount-time prop (callback refs attach before effects run) and
-  // the effect tracks later changes.
   const didAutoFocusRef = useRef(false);
   const autoFocusRef = useRef(autoFocus);
   useEffect(() => {
     autoFocusRef.current = autoFocus;
   }, [autoFocus]);
 
-  // Callback ref for the dynamic editor. When the handle mounts, flush any
-  // command selected while the editor chunk was still loading, then apply the
-  // one-shot auto-focus unless the user is already interacting elsewhere.
   const attachEditorRef = useCallback(
     (handle: RemoteControlSlateEditorHandle | null): void => {
       editorRef.current = handle;
+      if (handle) queueMicrotask(() => takeReturnedRef.current());
       if (
         handle &&
         typeof handle.insertSlashCommand === 'function' &&
@@ -2049,10 +1741,6 @@ function ChatInputContent({
   const queuedWhileReconnecting =
     visibleStatus === 'reconnecting' && !commandsDisabled;
 
-  // Canonical tri-state, legacy version-skew field, then the captured-harness
-  // provider fallback — resolved through the shared helper so the send paths
-  // (remote-control-chat-view / RemoteControlNewTaskView) transmit exactly what this composer
-  // displays (CAN-2339).
   const effectiveThinkingLevels = useMemo<readonly ThinkingLevel[]>(
     () =>
       composerThinkingLevels(
@@ -2070,8 +1758,6 @@ function ChatInputContent({
       thinkingProviderHint,
     ],
   );
-  // What the model, effort and plugins controls show (CAN-3751): the same
-  // function New Task's first-screen data region renders them with.
   const autoSelected =
     onSelectAuto !== undefined && modelSelectionMode === 'auto';
   const cloudWallet = useCloudComposerWallet();
@@ -2103,9 +1789,6 @@ function ChatInputContent({
     },
     effectiveThinkingLevels,
   );
-  // The meter reads the projected summary usage; the window falls back to the
-  // catalog entry for the chat's model so a chat with no answer yet still
-  // sizes its ring (desktop parity, CAN-2799).
   const usageModel = usage?.model ?? model;
   const usageCatalogModel = useMemo(
     () =>
@@ -2175,9 +1858,6 @@ function ChatInputContent({
     setLocalFastMode((prev) => !prev);
   }, [fastModeControlled, onFastModeChange, effectiveFastMode]);
 
-  // A directly controlled computer serves the `/` and `@` menus and the
-  // plugin catalog for a worktree scope (CAN-7217). Embedded scopes such as
-  // App Advisor share the page's direct client but are not editor targets.
   const canQueryEditorCatalog = Boolean(
     directClient !== null &&
     workspaceLocalId &&
@@ -2185,15 +1865,6 @@ function ChatInputContent({
     isRemoteControlInvocableWorkspace(workspaceLocalId),
   );
 
-  // Cloud chats read the hosted capability catalog, which is scoped entirely
-  // by the session cookie: it needs the cloud workspace + session, and no
-  // worktree at all. Requiring one (as the relay path must) would leave the
-  // picker dead in exactly the case the cloud flow exists for — a fresh cloud
-  // workspace whose FIRST task has no chat, and therefore no worktree, yet.
-  // A paired computer re-checks its providers after one was set up there,
-  // then pushes the fresh catalog and setup states. An older computer
-  // accepts the probe too but sends no setup states, so its picker keeps
-  // the row-based reasons. A failed probe leaves the picker as it is.
   const refreshModels = useMemo(
     () =>
       client !== null && workspaceLocalId && !isCloudScope
@@ -2205,14 +1876,11 @@ function ChatInputContent({
         : undefined,
     [client, isCloudScope, workspaceLocalId],
   );
-  // The `/` menu reads the slash inventory catalog where the target serves it.
   const invocableCatalog =
     workspaceLocalId !== undefined &&
     client !== null &&
     (client.capabilitiesFor?.(workspaceLocalId) ?? client.capabilities)
       .chatInvocableCatalog === true;
-  // Every cloud turn is billed to AI Credits, so a cloud chat in a Personal
-  // workspace spends the viewer's own wallet; the meter shows what is left.
   const composerCredits = useCloudComposerAiCreditsBalance({
     enabled:
       cloudWallet !== null &&
@@ -2348,8 +2016,6 @@ function ChatInputContent({
       )
         return;
       const handle = editorRef.current;
-      // Appended after the draft, never at the caret, so a request can't
-      // replace or split selected text (CAN-6801), as desktop's composer.
       if (handle) {
         handle.appendText(detail.text);
         handle.focus();
@@ -2367,22 +2033,10 @@ function ChatInputContent({
     };
   }, [insertChatId, isCloudScope]);
 
-  // The Plugins chip becomes a live selector (CAN-1219) when the host wires a
-  // change handler and the scope can query the catalog behind it. A host that
-  // omits the handler keeps the disabled "managed in {brand}" chip. The
-  // catalog is fetched lazily on first open.
   const pluginsSelectorEnabled =
     onChangePluginSelections !== undefined &&
     canQueryCapabilityCatalog &&
     !commandsDisabled;
-  // The desktop-relay catalog is this composer's own; the cloud catalog is
-  // read through the shared per-scope store (REG-2991) so a refresh from the
-  // Activity rail's MCP Servers card (a Disconnect) lands here, and an inline
-  // Connect here lands there.
-  // A computer's catalog belongs to the computer and worktree it was read
-  // from. Keep that scope with it so switching to another worktree or
-  // computer never shows the previous one's plugins, even when a read for
-  // the old scope lands after the switch.
   const [relayPluginCatalogEntry, setRelayPluginCatalogEntry] = useState<{
     client: CanopyClient;
     workspaceLocalId: string;
@@ -2396,8 +2050,6 @@ function ChatInputContent({
     relayPluginCatalogEntry.worktreeLocalId === worktreeLocalId
       ? relayPluginCatalogEntry.catalog
       : null;
-  // The scope the composer shows now, so a read for a scope it has left
-  // cannot replace the current scope's catalog or its failure.
   const relayPluginCatalogScopeRef = useRef({
     client: directClient,
     sessionId,
@@ -2412,7 +2064,6 @@ function ChatInputContent({
       worktreeLocalId,
     };
   }, [directClient, sessionId, workspaceLocalId, worktreeLocalId]);
-  // Resolve only the owning workspace's capability lanes (CAN-3458).
   const catalogWorkspaceId =
     cloudCapabilityCatalogWorkspaceId(workspaceLocalId);
   const cloudCatalog = useCloudCapabilityCatalog(
@@ -2423,9 +2074,6 @@ function ChatInputContent({
   const pluginCatalog = isCloudScope
     ? cloudCatalog.catalog
     : relayPluginCatalog;
-  // The catalog loads still running in each scope: the picker shows only the
-  // current scope's as loading, so leaving a scope mid-load neither ends nor
-  // borrows another scope's spinner and empty copy (CAN-7506).
   const [pluginCatalogLoads, setPluginCatalogLoads] = useState<
     readonly PluginCatalogScopeLoads<PluginCatalogLoadScope>[]
   >([]);
@@ -2435,8 +2083,6 @@ function ChatInputContent({
     workspaceLocalId,
     worktreeLocalId,
   });
-  // The scope whose last catalog load the picker opened or retried failed
-  // (CAN-7473). Another computer, worktree or chat never shows it.
   const [pluginCatalogFailure, setPluginCatalogFailure] = useState<{
     client: CanopyClient | null;
     sessionId: string | undefined;
@@ -2451,10 +2097,6 @@ function ChatInputContent({
     pluginCatalogFailure.worktreeLocalId === worktreeLocalId;
   const marketplacesEnabled =
     isCloudScope && cloudCatalog.catalog?.marketplacesEnabled === true;
-  // The session-captured execution harness is authoritative once a turn has
-  // answered (the projected model id may even be retired from the catalog).
-  // Only a fresh cloud chat, where it is still unset, falls back to catalog
-  // resolution — the same harness the invocables endpoint projects.
   const pluginPickerHarness = isCloudScope
     ? (executionHarness ??
       resolveCapabilityHarness({
@@ -2469,8 +2111,6 @@ function ChatInputContent({
     executionHarness === 'ollama'
       ? executionHarness
       : undefined;
-  // The latest load the picker started for each scope: only it decides
-  // whether that scope's failure shows (CAN-7473).
   const pluginCatalogLoadsRef = useRef({
     last: 0,
     latest: new Map<CanopyClient | null, Map<string, number>>(),
@@ -2481,10 +2121,6 @@ function ChatInputContent({
       isLatestLoad: () => boolean = () => true,
     ): Promise<void> => {
       if (!workspaceLocalId) return;
-      // Cloud chats read the hosted capability catalog (session-cookie route,
-      // REG-2782) with no worktree, scoped by the session. A directly
-      // controlled computer's catalog is worktree-scoped and so has nothing
-      // to ask for until a worktree exists.
       let load: Promise<void> | null = null;
       if (isCloudLocalId(workspaceLocalId)) {
         if (!sessionId) return;
@@ -2496,17 +2132,10 @@ function ChatInputContent({
             : { workspaceId: catalogWorkspaceId }),
         }).then((catalog) => {
           if (catalog === null) {
-            // The store keeps the previously loaded catalog and flag; the
-            // rejection reaches awaiting callers (the add-marketplace
-            // dialog's refresh warning) instead of silently clearing
-            // available plugins.
             throw new Error('The capability catalog could not be refreshed.');
           }
-          // Published to every subscriber of the scope by the store.
         });
       } else if (worktreeLocalId && directClient !== null) {
-        // A refused or failed read rejects, so the picker keeps the last
-        // catalog it showed for this scope.
         load = directPluginCatalog(
           directClient,
           { workspaceLocalId, worktreeLocalId },
@@ -2561,10 +2190,6 @@ function ChatInputContent({
       worktreeLocalId,
     ],
   );
-  /**
-   * The picker is memoized, so this has to keep a stable identity across
-   * renders or every parent render would re-render the whole catalog table.
-   */
   const addMarketplaceSeam: AddMarketplaceSeam = useMemo(
     () => ({
       dialog: CloudMarketplaceAddDialog,
@@ -2585,8 +2210,6 @@ function ChatInputContent({
       forClient.set(key, load);
       const isLatestLoad = (): boolean => forClient.get(key) === load;
       void refreshPluginCatalog(forceRefresh, isLatestLoad).catch(() => {
-        // The picker shows the failure with Try again, keeping any catalog
-        // it already had (CAN-7473).
         const failed = {
           scope: {
             client: directClient,
@@ -2617,10 +2240,6 @@ function ChatInputContent({
   const retryPluginCatalog = useCallback((): void => {
     loadPluginCatalog(true);
   }, [loadPluginCatalog]);
-  // A local chat that already selects connectors names the account each one
-  // acts as before anything is sent (CAN-6227), so the relay catalog loads
-  // once for it instead of waiting for the picker to open. One attempt per
-  // worktree: a failure leaves the line hidden until the picker retries.
   const relayCatalogNeeded =
     !isCloudScope &&
     !commandsDisabled &&
@@ -2645,11 +2264,6 @@ function ChatInputContent({
     worktreeLocalId,
   ]);
 
-  // The editor catalog is only usable for a live session: an inactive / ended /
-  // pending session (`commandsDisabled`) must neither open the inline `/`+`@`
-  // typeaheads nor the Commands popup, nor send slash-command or file-mention
-  // reads — even when a previously-selected worktree/standalone chat's scope
-  // ids are still cached. Gate every editor catalog path on this.
   const commandsAvailable = canQuerySlashCatalog && !commandsDisabled;
   const fileMentionsAvailable = canQueryFileMentions && !commandsDisabled;
   const workspaceDefaultPluginSelectionsByCommandRef = useRef(
@@ -2662,16 +2276,6 @@ function ChatInputContent({
     >(),
   );
 
-  // The editor's `/` typeahead and the Commands popup treat a new
-  // `fetchSlashCommands` identity as a new catalog scope: they drop the
-  // in-flight request and start another. Hosts rebuild the selection handler
-  // (and can rebuild an equal selections object) on every render, so keying
-  // the fetcher on those identities cancelled any fetch slower than a render
-  // cycle and left the menu discovering forever (REG-2917). Key it on what
-  // changes the request instead: whether rows can be enabled here, and, for
-  // the pre-chat project catalog only, the draft selections' content. The
-  // fetch reads the current selections through a ref updated in a layout
-  // effect, which runs before the editor's fetch effect in the same commit.
   const canEnableCommands = onChangePluginSelections !== undefined;
   const draftPluginSelectionsKey =
     isCloudScope && !chatId && pluginSelections !== undefined
@@ -2682,12 +2286,6 @@ function ChatInputContent({
     draftPluginSelectionsRef.current = pluginSelections;
   }, [pluginSelections]);
 
-  // A worktree chat, or a Cowork chat the computer resolves to its Work
-  // Entry, lists inventory rows and resolves each selection's text on its
-  // computer. Without a chat the menu lists the computer's discovery rows.
-  // Embedded scopes such as App Advisor are not inventory targets. The target
-  // is keyed on its id strings only, so `fetchSlashCommands` keeps its
-  // identity across renders (REG-2917).
   const directInventoryEligible = Boolean(
     !isCloudScope &&
     directClient !== null &&
@@ -2766,8 +2364,6 @@ function ChatInputContent({
       }
       if (!worktreeLocalId || directClient === null) return [];
       const scope = { workspaceLocalId, worktreeLocalId };
-      // A failed inventory request must not quietly downgrade to the
-      // discovery-only list, whose rows skip resolution on the computer.
       return directInventoryChat !== null
         ? directInvocables(directClient, scope, directInventoryChat)
         : directSlashCommands(directClient, scope);
@@ -2809,9 +2405,6 @@ function ChatInputContent({
     worktreeLocalId,
   ]);
 
-  // The composer menu: `/`, `@` and the `+` open one menu, the desktop
-  // composer's. The editor (its own chunk) runs the session and publishes it
-  // on this channel; `ComposerEditorMenu` in the toolbar renders it.
   const [composerMenuChannel] = useState(createComposerMenuChannel);
   const plusTriggerRef = useRef<HTMLButtonElement | null>(null);
   const composerBoxRef = useRef<HTMLDivElement | null>(null);
@@ -2823,10 +2416,6 @@ function ChatInputContent({
     },
     [],
   );
-  // A Claude Mod reads this chat's draft, and the person's selection in its
-  // transcript, through this composer once the person used it last (site
-  // group M3), as on desktop. The desktop sends no fill or copy here
-  // (canopy#56), so `fill` stays only to complete the shared answerer.
   const threadVisible = useContext(ChatThreadVisibleContext);
   const claudeModComposer = useMemo<ClaudeModComposerAnswerer>(
     () => ({
@@ -2834,9 +2423,6 @@ function ChatInputContent({
       fill: (fill): (() => boolean) | null => {
         const handle = editorRef.current;
         const box = composerBoxRef.current;
-        // A fill is a change the person sees: never into a disabled
-        // composer, nor while a dialog holds the keys. A hidden one is not
-        // registered at all (below).
         if (
           handle === null ||
           box === null ||
@@ -2853,17 +2439,11 @@ function ChatInputContent({
     }),
     [commandsDisabled],
   );
-  // A chat panel behind another tab stays mounted: it neither answers nor
-  // keeps the chat's requests, which go back to the desktop.
   useClaudeModComposerAnswerer(
     threadVisible ? modChat : null,
     claudeModComposer,
     composerBox,
   );
-  // A question that shows, or its next step, puts the cursor in the
-  // composer's input (a step with its own field focuses that instead), unless
-  // the user is typing elsewhere. A touch screen only follows a close or
-  // reopen, so a question arriving does not raise the keyboard.
   const questionFocusKey = questionPromptOpen
     ? `${question?.requestId ?? ''}:${questionPrompt.step}`
     : null;
@@ -2878,15 +2458,11 @@ function ChatInputContent({
     if (questionFocusKey === null && !requested) return undefined;
     if (!requested && window.matchMedia?.('(pointer: coarse)').matches)
       return undefined;
-    // The prompt moves the editor: wait for it to render there first.
     const frame = requestAnimationFrame(() => {
       if (!isTypingOutside(composerBoxRef.current)) editorRef.current?.focus();
     });
     return (): void => cancelAnimationFrame(frame);
   }, [questionFocusKey, questionFocusRequest, questionStepHasField]);
-  // A question that closes on its own also moves the editor out of its
-  // row; focus goes back if that dropped it mid-typing. A touch screen does
-  // not raise its keyboard for it.
   useRefocusAfterPromptClose(questionPromptOpen, {
     rootRef: composerBoxRef,
     focusEditor: (): void => editorRef.current?.focus(),
@@ -2918,8 +2494,6 @@ function ChatInputContent({
   const prepareSlashCommand = useCallback(
     async (cmd: SlashCommandOption): Promise<SlashCommandPreparation> => {
       if (directInventoryChat !== null && directClient !== null) {
-        // The computer enables the row when needed and returns the only text
-        // this chat may insert.
         if (
           !workspaceLocalId ||
           !worktreeLocalId ||
@@ -2937,10 +2511,6 @@ function ChatInputContent({
         );
       }
       if (cmd.section !== 'available') return true;
-      // Fetch-time validation in `fetchCloudInvocables` established the
-      // shape: an available cloud row carries its enable ref in `data`. A row
-      // that reaches here without one (or without a save handler) cannot be
-      // enabled, so it must not be inserted.
       if (!isCapabilityInvocableEnableRef(cmd.data)) return false;
       const enableRef = cmd.data;
       if (!onChangePluginSelections) return false;
@@ -2965,16 +2535,6 @@ function ChatInputContent({
       const selectionBase = inheritedDefaults
         ? mergePluginSelectionSnapshots(inheritedDefaults, current)
         : current;
-      // A matching ref in `pluginSelections` is NOT proof the skill reached the
-      // effective bundle: the host holds an optimistic override there while the
-      // authoritative capability save is still in flight, and keeps holding it
-      // when a concurrent save's failure rolled back a different fingerprint.
-      // So never short-circuit on it — a server-reported `available` row always
-      // awaits the save, made idempotent (no duplicate ref) so the redundant
-      // request resolves to the same digest. The host serializes the save
-      // behind any in-flight hot swap for the chat and rejects when it fails,
-      // so returning `true` means the skill is authoritatively enabled. A
-      // genuinely promoted row short-circuits above, before reaching here.
       try {
         if ('sourceId' in enableRef) {
           const alreadySelected = selectionBase.skillRefs.some(
@@ -3019,20 +2579,12 @@ function ChatInputContent({
     ],
   );
 
-  // The enable-before-insert gate for a command picked from the composer
-  // menu: one pending selection at a time, no insert on failure or when the
-  // destination changed while it was pending. The menu holds the picked
-  // trigger meanwhile, so the insert lands where the command was picked and
-  // never over text typed since.
   const { selectCommand: gateMenuSelect } =
     usePendingSlashCommand(prepareSlashCommand);
 
-  // Reports `false` when the menu session inserted nothing: the trigger the
-  // command was picked from changed while it was enabling.
   const insertCommand = useCallback(
     (cmd: SlashCommandOption): boolean => {
       const text = getSlashCommandInsertText(cmd);
-      // The menu session replaces the typed `/query` with the command.
       const session = composerMenuChannel.getSnapshot();
       const handle = editorRef.current;
       if (session) {
@@ -3040,9 +2592,6 @@ function ChatInputContent({
       } else if (handle && typeof handle.insertSlashCommand === 'function') {
         handle.insertSlashCommand(text);
       } else {
-        // The Slate editor chunk can still be loading; hold the selection and
-        // insert it the moment the editor handle mounts (see `attachEditorRef`)
-        // so the chosen command is never silently dropped.
         pendingInsertRef.current = { text, scopeKey: composerScopeKey };
       }
       return true;
@@ -3050,10 +2599,6 @@ function ChatInputContent({
     [composerMenuChannel, composerScopeKey],
   );
 
-  // A command that must be enabled first hands its outcome back to the menu,
-  // which shows the row enabling and reports a failure in place. Nothing
-  // inserted (`stale`) means the trigger changed meanwhile; dismissing the
-  // menu aborts the pick, and the menu then ignores its outcome.
   const handleCommandSelect = useCallback(
     (
       cmd: SlashCommandOption,
@@ -3147,6 +2692,9 @@ function ChatInputContent({
           submissionGeneration,
         );
       };
+      noteSentFiles(attachments);
+      let refusedFiles: PendingCloudAttachment[] = [];
+      let returnChatId: string | undefined;
       for (const localId of localIds) {
         sendingAttachmentIdsRef.current.add(localId);
       }
@@ -3170,8 +2718,6 @@ function ChatInputContent({
           ...(cloudAttachments.length > 0 ? { cloudAttachments } : {}),
           ...(cloudAttachmentFiles.length > 0 ? { cloudAttachmentFiles } : {}),
         });
-        // A sent message starts the work an approved-but-not-started plan
-        // was waiting for.
         setPlanApprovalError(undefined);
         for (const localId of localIds) {
           detachedSendingAttachmentsRef.current.delete(localId);
@@ -3195,8 +2741,17 @@ function ChatInputContent({
             recoveryGeneration,
           );
         }
-        const discarded = error instanceof AttachmentSendDiscardedError;
-        const cancelled = discarded && error.reason === 'cancelled';
+        const refused = refusedSend(error);
+        const { reason } = refused;
+        returnChatId = refused.chatId;
+        const discarded = reason instanceof AttachmentSendDiscardedError;
+        const cancelled = discarded && reason.reason === 'cancelled';
+        if (!cancelled)
+          refusedFiles = attachments.map((attachment) =>
+            discarded
+              ? invalidatePendingAttachmentUpload(attachment)
+              : { ...attachment, sendStarted: true },
+          );
         if (discarded) {
           replacePendingAttachments((current) =>
             cancelled
@@ -3210,8 +2765,6 @@ function ChatInputContent({
                 ),
           );
         }
-        // The host owns transport error presentation. Retain ready refs so the
-        // user can retry without uploading the same bytes again.
         for (const localId of localIds) {
           const detached = detachedSendingAttachmentsRef.current.get(localId);
           if (!detached) continue;
@@ -3221,9 +2774,24 @@ function ChatInputContent({
         for (const localId of localIds) {
           sendingAttachmentIdsRef.current.delete(localId);
         }
+        saveDraftFilesRef.current?.();
+        if (returnChatId !== undefined)
+          returnFiles(
+            draftKeyOf(returnChatId),
+            filesToUpload(refusedFiles, false),
+          );
+        else if (draftKey !== undefined) returnFiles(draftKey, refusedFiles);
       }
     },
-    [chatId, composerText, isCloudScope, onSend, replacePendingAttachments],
+    [
+      chatId,
+      composerText,
+      draftKey,
+      draftKeyOf,
+      isCloudScope,
+      onSend,
+      replacePendingAttachments,
+    ],
   );
 
   const runComposerRecovery = useCallback((): void => {
@@ -3311,8 +2879,6 @@ function ChatInputContent({
     runComposerRecovery();
   }, [recovery, runComposerRecovery]);
 
-  // While a question shows, send answers it whenever its step takes the
-  // composer's text (or nothing typed); other text goes out as a message.
   const answersQuestion = useCallback(
     (text: string): boolean =>
       questionPromptOpen && questionPrompt.sendAnswers(text),
@@ -3325,7 +2891,6 @@ function ChatInputContent({
         : canSubmitPayload(payload),
     [answersQuestion, canSubmitPayload, questionLocked, questionPrompt],
   );
-  /** Answers the question from the composer; false when send is a message. */
   const answerFromComposer = useCallback(
     (text: string): boolean => {
       if (!answersQuestion(text)) return false;
@@ -3362,21 +2927,8 @@ function ChatInputContent({
     await sendComposerPayload(payload);
   }, [answerFromComposer, canSubmitPayload, composerText, sendComposerPayload]);
 
-  // Plan mode keeps the default composer shell; the warning chip is the mode
-  // indicator, matching the desktop and Home composers.
-  // The drag-active shell borrows desktop's accent language (accent outline +
-  // tinted fill) rather than a second nested box, so the composer keeps its
-  // exact size and the toolbar never reflows mid-drag.
-  // The narrow-only tier. `useIsMobile()` covers a 1000px tablet too, which has
-  // room for the full desktop control row and the long placeholder; none of the
-  // treatments gated on this may reach it.
   const isPhoneComposer = useIsPhone();
 
-  // Built once and placed in exactly one of two homes, so the phone and desktop
-  // paths cannot drift into showing different numbers.
-  // A personal cloud chat's meter mounts with its balance, once the first
-  // read answers: the figure would otherwise widen a meter already on
-  // screen and shift the composer row as the page loads.
   const usageIndicatorNode: ReactNode =
     (isCloudScope || usage !== undefined || executionHarness === 'opencode') &&
     chatControlsVisible &&
@@ -3394,8 +2946,6 @@ function ChatInputContent({
           }
           isCodex={usageIndicatorIsCodex}
           seedUsage={seededUsageIndicatorUsage}
-          // Every cloud turn bills to AI Credits with no provider subscription,
-          // so it shows no USD (CAN-5028); a Portal chat follows its desktop.
           hideCost={isCloudScope}
           {...(composerCredits.credits !== null
             ? {
@@ -3411,10 +2961,6 @@ function ChatInputContent({
       </div>
     ) : null;
 
-  // `placeholderOverride` sits BELOW the state placeholders, not above them:
-  // a host's idle copy must never mask "your message will queue", the
-  // plan-mode prompt or the running-turn hint, each of which describes what
-  // the next Enter actually does.
   const placeholder = resolveComposerPlaceholder({
     queuedWhileReconnecting,
     planMode: effectivePlanMode,
@@ -3425,10 +2971,6 @@ function ChatInputContent({
     phone: isPhoneComposer,
   });
 
-  /**
-   * The plugins, model, plan, fast and effort controls for a set of control
-   * data: this composer's props, or a first-screen data region's reads.
-   */
   const toolbarControlsFor = (
     controls: ComposerControlState,
   ): ToolbarControls => {
@@ -3468,6 +3010,9 @@ function ChatInputContent({
             {...(pluginSelectionsUnavailable === undefined
               ? {}
               : { unavailable: pluginSelectionsUnavailable })}
+            {...(unreadPluginSelections === undefined
+              ? {}
+              : { unreadSelections: unreadPluginSelections })}
             inheritedSelections={inheritedPluginSelections}
             {...(pluginDefaultsRevision === undefined
               ? {}
@@ -3477,8 +3022,6 @@ function ChatInputContent({
               : { onApplied: onPluginSelectionsApplied })}
           />
         ) : undefined,
-      // `view.model.live` implies a host select handler and a non-empty
-      // catalog; the guards narrow both.
       modelSlot:
         chatControlsVisible &&
         view.model.live &&
@@ -3486,10 +3029,6 @@ function ChatInputContent({
         composerModelLibrary.onSelectModel ? (
           <RemoteControlModelPicker
             hideAgents={isCloudScope}
-            // The picker is shared now, so the brand runtime stops being its
-            // concern and the host supplies the label. Raw
-            // `brand?.displayName`: the picker has its own `AI Credits`
-            // fallback for gateway rows, not this file's desktop-app one.
             statusRow
             compact={statusCompact}
             menuAlignRef={composerBoxRef}
@@ -3510,9 +3049,6 @@ function ChatInputContent({
             autoOption={showGatewayNotice ? undefined : autoOption}
             modelLibrary={composerModelLibrary.modelLibrary}
             libraryAccess={composerModelLibrary.labelAccess}
-            // A visitor with no session explores the whole catalog with no
-            // billing cues; the account and AI Credits ask comes at Send
-            // (CAN-7493).
             hideBilling={hideModelBilling}
             disabled={composerModelLibrary.loading}
             onSelect={composerModelLibrary.onSelectModel}
@@ -3539,8 +3075,6 @@ function ChatInputContent({
             />
           </Tooltip>
         ) : undefined,
-      // A mid-turn model or effort change on a session that applies setters
-      // only from its next turn (OpenCode) stays marked until that turn ends.
       pendingSlot: ((): ReactNode => {
         if (!chatControlsVisible) return undefined;
         const pending = pendingTurnSettings({
@@ -3549,16 +3083,12 @@ function ChatInputContent({
           ...(turnSettings ? { turnSettings } : {}),
           selected: {
             ...(controls.model === undefined ? {} : { model: controls.model }),
-            // A chat on the workspace default holds no level of its own to
-            // compare with the one the running turn resolved.
             ...(allowThinkingDefault && thinkingDefaultSelected
               ? {}
               : { thinkingLevel: effectiveThinkingLevel }),
           },
           supportedThinkingLevels: view.effort.levels,
         });
-        // The controls pad themselves, so the cue's lead-in sits on a
-        // wrapper, never on the badge.
         return pending ? (
           <span className="flex shrink-0 pl-2">
             <PendingTurnSettingsHint
@@ -3616,7 +3146,6 @@ function ChatInputContent({
     supportsFastMode,
     executionHarness,
   };
-  /** The control state a first-screen data region's reads give. */
   const controlStateFor = (
     data: ComposerControlsData,
   ): ComposerControlState => {
@@ -3657,9 +3186,6 @@ function ChatInputContent({
     };
   };
   const propsControls = toolbarControlsFor(propsControlState);
-  // The controls as a first-screen data region (CAN-3751): filled from the
-  // server's reads, with the props' controls standing in, inert, until they
-  // arrive.
   const regionControls =
     controlsFromFirstScreen !== undefined && chatControlsVisible ? (
       <FirstScreenRegion
@@ -3710,10 +3236,6 @@ function ChatInputContent({
     },
     focusComposer: composerTools.focusComposer,
   });
-  // The GitHub star prompt (CAN-5604). Web has no in-app star, so Star
-  // opens the repository; the plan-mode hint tracks no telemetry here, and
-  // neither does this. A null store (guests, brands without a repository)
-  // never shows it.
   const starPrompt = useGitHubStarPrompt({
     store: useGitHubStarPromptStore(),
     repository: githubStarPromptEnabled ? githubStarRepositoryFor(brand) : null,
@@ -3733,8 +3255,6 @@ function ChatInputContent({
     </>
   );
 
-  // Nothing but the text line (or voice mode's row in its place) fills the
-  // box: no plan card, attachments, file references or errors.
   const composerHoldsOneRow =
     !planReviewAvailable &&
     pendingAttachments.length === 0 &&
@@ -3751,14 +3271,10 @@ function ChatInputContent({
     draftRevision: composerText,
     minTextWidth: CHAT_COMPOSER_MIN_TEXT_WIDTH_PX,
     sideContentKey: `${effectivePlanMode}:${plusCompact}`,
-    // Voice mode's bar spans the box and its live words wrap; the shell
-    // keeps it a pill on its own (`voiceOnly`).
     allowed: composerHoldsOneRow && !voiceModeActive,
   });
   useAnimatedComposerBox(composerBoxRef);
   const pluginCount = countRemoteControlPluginSelections(controlsView.plugins);
-  // The `+` menu's own actions. Commands are reached by typing `/`, as on
-  // desktop; the menu lists files and commands from the session.
   const plusItems: ComposerMenuItem[] = [
     {
       id: 'attachment',
@@ -3817,10 +3333,7 @@ function ChatInputContent({
       : []),
     ...extraPlusItems,
   ];
-  // + shows with the chat controls, or for an attached workflow's own rows.
   const plusVisible = chatControlsVisible || workflowChip !== undefined;
-  // One menu for the session: in the toolbar beside its +, or, while the
-  // toolbar's controls are hidden, without the + and its own actions.
   const composerMenu = (
     <ComposerEditorMenu
       channel={composerMenuChannel}
@@ -3848,9 +3361,7 @@ function ChatInputContent({
     (): ComposerEditorMenuSession => ({
       channel: composerMenuChannel,
       enabled: !commandsDisabled,
-      scopeKey: composerScopeKey,
-      // `fetchSlashCommands` and `searchFileMentions` exist exactly when these
-      // are available.
+      scopeKey: editorScopeKey,
       hasCommands: commandsAvailable,
       hasFiles: fileMentionsAvailable,
     }),
@@ -3858,21 +3369,14 @@ function ChatInputContent({
       commandsAvailable,
       commandsDisabled,
       composerMenuChannel,
-      composerScopeKey,
+      editorScopeKey,
       fileMentionsAvailable,
     ],
   );
 
-  // The question takes over the composer as on desktop: it asks above the
-  // text row, which holds the editor and its controls. It stays mounted, only
-  // collapsed, while no question shows, so opening or closing it never moves
-  // (and remounts) the editor.
   const secretRequest = question?.secretRequest;
   const wrapInQuestionPrompt = (textRow: ReactNode): ReactNode =>
     secretRequest !== undefined && question !== null ? (
-      // The secret form replaces the editor while it shows, as on desktop.
-      // The editor stays mounted (hidden), so closing the form never
-      // remounts it, and nothing typed in the form reaches its draft.
       <div
         className={questionPromptOpen ? PLAN_APPROVAL_BOX_CLASS : 'contents'}
       >
@@ -3911,9 +3415,9 @@ function ChatInputContent({
 
   const composerEditor = (
     <RemoteControlComposerEditor
-      key={composerScopeKey}
+      key={editorScopeKey}
       ref={attachEditorRef}
-      disabled={commandsDisabled}
+      disabled={editorDisabled}
       typeToFocus
       initialText={initialText}
       draftText={composerText}
@@ -3953,21 +3457,6 @@ function ChatInputContent({
   );
 
   return (
-    // `shrink-0` keeps the composer from being squeezed by the flex-1 transcript
-    // when it grows multi-line; `relative z-30` matches desktop's stacking
-    // context so the composer's `bottom-full` typeahead menus layer correctly.
-    // The bottom padding grows to the home-indicator safe area on mobile
-    // (CAN-1206); `max(0.75rem, …)` keeps the desktop `py-3` value since
-    // `env(safe-area-inset-bottom)` is 0 there.
-    //
-    // NO HORIZONTAL PADDING, deliberately. The composer used to carry its own
-    // `px-4`, which every host then paid on top of its own page gutter — on the
-    // marketing homepage that stacked to a 40px inset against a 24px heading,
-    // and the box read as indented from the section it belongs to. The side
-    // gutter is a property of the surface, not of the control, so each host
-    // states it: the transcript views and `ComposerHeroLayout` keep the same
-    // 16px they always had, and the homepage lets its section padding decide.
-    // Do not re-add it here.
     <div
       ref={hintRootRef}
       className="relative z-30 shrink-0 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
@@ -3985,8 +3474,6 @@ function ChatInputContent({
         onDismiss={composerModelLibrary.dismissFailure}
       />
       {voiceMode?.failure ? (
-        // Why voice mode ended early, with Try again, above the composer
-        // (desktop shows it in its own notice stack).
         <ComposerNoticeStack data-testid="voice-mode-failure-stack">
           <ComposerVoiceModeFailure voiceMode={voiceMode} />
         </ComposerNoticeStack>
@@ -4024,8 +3511,6 @@ function ChatInputContent({
         onDragOver={handleFileDragOver}
         onDrop={handleFileDrop}
         onPasteCapture={(event): void => {
-          // Capture file gestures even when Slate is read-only. Do not change
-          // editor eligibility or consume ordinary text paste.
           if (!guestGate.isGuest) return;
           const clipboard = event.clipboardData;
           const hasFiles =
@@ -4039,11 +3524,6 @@ function ChatInputContent({
           guestGate.interceptAttachment(draftSnapshot());
         }}
       >
-        {/* Decorative only: `aria-hidden` + `pointer-events-none` keep the
-            overlay out of the a11y tree and out of the drag's hit-testing, so
-            the depth counter keeps working and drop still lands on the
-            container. The tinted backdrop covers the editor placeholder rather
-            than overprinting it. */}
         {showFileDropOverlay ? (
           <AttachmentDropOverlay testId="remote-control-chat-composer-dropzone" />
         ) : null}
@@ -4119,10 +3599,6 @@ function ChatInputContent({
                   ]}
                   onClose={() => setClosedPlanReviewId(planReview?.requestId)}
                 >
-                  {/* Voice mode's bar takes the editor's place, as on
-                      desktop, so a question or plan approval still shows
-                      above it. The editor stays mounted, only hidden, so
-                      ending voice mode never drops the draft. */}
                   {voiceModeActive && voiceMode !== null ? (
                     <div key="voice-mode" className="min-w-0 flex-1">
                       <ComposerVoiceModeSurface
@@ -4188,17 +3664,12 @@ function ChatInputContent({
                 </div>
               )}
             </div>
-            {/* Voice mode's bar holds its own controls (Mute, Expand, End). */}
             <div className={voiceModeActive ? 'hidden' : 'contents'}>
               <ChatComposerToolbar
                 capsuleLayout
-                // In the question's text row the controls sit on its one line.
                 inline={composerInline || questionPromptOpen}
                 measureInline
                 dataTestId="remote-control-chat-composer-toolbar"
-                // Beside a question's action, voice mode stays a quiet
-                // button; beside Stop it is hidden. With an idle composer it
-                // is in the trailing slot instead, or gives that slot to Send.
                 voiceSlot={
                   voiceMode !== null && questionPromptOpen ? (
                     <ComposerVoiceModeButton voiceMode={voiceMode} />
@@ -4210,8 +3681,6 @@ function ChatInputContent({
                       data-composer-inline-fixed
                       data-testid="remote-control-chat-plus-controls"
                       data-plugin-count={pluginCount}
-                      // The question shows no +, but + stays mounted out of view:
-                      // its menu is the popup @ and / open over the box.
                       className={
                         questionPromptOpen
                           ? 'sr-only'
@@ -4259,31 +3728,11 @@ function ChatInputContent({
                           })
                         : workflowChip
                 }
-                // ONE BUTTON IN THIS SLOT, ALWAYS: send when idle, stop while the
-                // turn is running. It used to render both side by side whenever the
-                // host allowed a mid-turn send, which put a second control in the
-                // row at the exact moment the composer was busiest and made Send
-                // look like it had shifted sideways rather than changed meaning.
-                // This is the desktop renderer's trailing-button contract (see
-                // `ChatInput.tsx`'s priority list) and the pattern every consumer
-                // chat surface uses.
-                //
-                // WHAT THIS COSTS, stated rather than discovered: the mid-turn
-                // follow-up queue (CAN-1433) keeps its Enter path, which is how
-                // desktop has always reached it — but `RemoteControlSlateEditor` leaves
-                // Enter on `insertBreak` for a coarse pointer (CAN-1987), so on a
-                // touch device the queue has no affordance while a turn is running.
-                // The draft is untouched and sends the moment the turn ends.
                 trailingSlot={
-                  // The desktop composer's own control (`ComposerSendButton`), with
-                  // a 44px tap target below `lg`.
                   hideSubmitControl ? undefined : questionPromptOpen &&
                     question !== null &&
                     (questionPrompt.skips(composerText) ||
                       answersQuestion(composerText)) ? (
-                    // An open question owns this slot, even mid-turn: Skip until
-                    // something is answered, then send. Stop returns once the
-                    // question is closed (x or Escape).
                     questionPrompt.skips(composerText) ? (
                       <QuestionSkipButton
                         busy={question.busy}
@@ -4308,7 +3757,11 @@ function ChatInputContent({
                   ) : turnInFlight ? (
                     <ComposerSendButton
                       kind="stop"
-                      onStop={() => void onStop?.()}
+                      onStop={() => {
+                        setStopSentScope(stopScope);
+                        void onStop?.();
+                      }}
+                      stopSent={stopSent}
                       disabled={commandsDisabled || onStop === undefined}
                       dataTestId="remote-control-chat-stop"
                       tapTarget="touch"
@@ -4317,9 +3770,6 @@ function ChatInputContent({
                     !questionPromptOpen &&
                     !draftHasSendableContent &&
                     pendingAttachments.length === 0 ? (
-                    // Nothing to send: voice mode is the primary action, in
-                    // Send's slot and Send's look. Typing swaps only the
-                    // icon there.
                     <ComposerVoiceModeButton
                       voiceMode={voiceMode}
                       primary
@@ -4338,19 +3788,11 @@ function ChatInputContent({
                 }
               />
             </div>
-            {/* Without the toolbar's +, `/` and `@` in the draft still open
-                the menu (Workflow mode keeps the editor session). */}
             {plusVisible ? null : composerMenu}
           </>,
         )}
       </ChatComposerShell>
       {afterComposer}
-      {/*
-          The status row, the phone status overlay and the footer bands share
-          this box, so the overlay's `bottom-0` is the band's bottom edge (or
-          the status row's when there is no band), not the outer wrapper's
-          safe-area padding.
-        */}
       <div className="relative">
         {chatControlsVisible ? (
           <ComposerStatusRow
@@ -4376,62 +3818,15 @@ function ChatInputContent({
             end={<ComposerAccessUsage usage={usageIndicatorNode} />}
           />
         ) : null}
-        {/*
-          The phone's home for `footerStatus`: pinned over the bottom of the
-          status area (the phone band when a host passes one, otherwise the
-          status row) rather than under it.
-
-          OUT OF FLOW, so it cannot change the composer's height — the single
-          constraint the footer band was carrying and the reason the band could
-          not simply be dropped. It is opaque because it overlaps whatever sits
-          at the composer's bottom edge (the toolbar row, or the reduced
-          `phoneFooterSlot` band where a host passes one), and unreadable text
-          stacked on controls would be worse than either alone. Covering them
-          costs nothing: every control down there is disabled while a send is in
-          flight, so they are inert for exactly as long as this is showing.
-        */}
         {isPhoneComposer && footerStatus ? (
           <ComposerFooterStatusOverlay testId="remote-control-chat-composer-phone-status">
             {footerStatus}
           </ComposerFooterStatusOverlay>
         ) : null}
 
-        {/*
-          THE BAND IS ABSENT ON PHONE, IN BOTH STATES, AND THAT PAIRING IS THE
-          WHOLE POINT.
-
-          `footerSlot` is the workspace pill — a `min-h-10` bordered row below a
-          divider, the largest object on a first-run phone screen and the least
-          important control on it. It is dropped where it is decoration (the
-          guest entry and the homepage both hard-code its label) and
-          relocated to the top bar where the workspace is real.
-
-          But omitting only `footerSlot` would be a bug, not a fix. This band
-          renders when EITHER prop is occupied, so a phone would show no band
-          until the visitor taps send — at which point `footerStatus`
-          ("Starting chat…") brings it back and the composer grows ~40px in the
-          middle of the interaction, on the one control they are aiming at.
-          That is precisely the layout pop `ComposerWorkspacePlaceholder`'s own
-          docstring exists to prevent. So the status moves into the toolbar row
-          instead, out of flow, and the band is unconditionally absent —
-          leaving the composer's box identical in both states.
-
-          THE ONE EXCEPTION IS `phoneFooterSlot`. A host whose footer carries
-          more than the pill — the signed-in code-workspace New Task composer
-          keeps a branch-target picker and a pipeline/chat mode toggle there —
-          passes the reduced row, and the band renders with that instead.
-          Suppressing it for those hosts would not be decluttering; it would
-          make two working controls unreachable on a phone. `footerStatus`
-          still stays out of this band on phone in both branches, so the
-          pairing rule above is unaffected: the band's presence never changes
-          between the idle and the sending state.
-        */}
         {isPhoneComposer && phoneFooterSlot ? (
           <Surface variant="section" boundary="top">
             <div
-              // Same divider as the desktop band below. `` is the
-              // default border colour the repo's unlayered global rule paints
-              // anyway, so this is the one place the utility is not a trap.
               className="relative px-3 py-2"
               data-testid="remote-control-chat-composer-footer"
               data-phone-footer="true"

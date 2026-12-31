@@ -22,7 +22,6 @@ const RESTART_OR_UPDATE = 'Restart the daemon or update this client.';
 const VERSION_MISMATCH_CODE = 'core.runtime.invalidState';
 const MAX_LISTED_VERSIONS = 8;
 
-/** Diagnostic-only: negotiation always uses the full lists. */
 function listVersions(versions: readonly number[]): string {
   const listed = versions.slice(0, MAX_LISTED_VERSIONS).join(', ');
   const omitted = versions.length - MAX_LISTED_VERSIONS;
@@ -34,15 +33,10 @@ export interface CanopyInitializeParamsInput {
   readonly clientVersion: string;
   readonly protocolVersions: readonly number[];
   readonly clientCapabilities: readonly string[];
-  /** Largest reply this client reassembles from message parts, if any. */
   readonly maxMessageBytes?: number;
-  /** `client.ownerProof` for a daemon owner session (CAN-5771). */
   readonly ownerProof?: string;
-  /** `client.desktopPeerProof` for the launching desktop's sessions. */
   readonly desktopPeerProof?: string;
-  /** `client.serverChallenge`: asks for `authentication.serverProof` (CAN-5865 L10). */
   readonly serverChallenge?: string;
-  /** `client.windowTicket` for a renderer window's own connection (CAN-8039). */
   readonly windowTicket?: {
     readonly ticketId: string;
     readonly secret: string;
@@ -53,14 +47,8 @@ export interface CanopyAcceptedInitialize {
   readonly runtime: InitializeRuntime;
   readonly identity: CanopyRuntimeIdentity;
   readonly manifest: CanopyEffectiveManifest;
-  /** Largest request the daemon reassembles from message parts, if it said. */
   readonly peerMaxMessageBytes: number | null;
-  /**
-   * The account the runtime serves this connection as, as its
-   * `authentication.principal.userId` names it, or null when it names none.
-   */
   readonly principal: CanopyConnectionPrincipal | null;
-  /** `authentication.serverProof` as a string, unverified; null when absent or not a string. */
   readonly serverProof: string | null;
 }
 
@@ -149,7 +137,6 @@ function versionMismatch(
   );
 }
 
-/** The advertised minor schema revisions, by operation (protocol rule 5). */
 function schemaRevisionsOf(advertised: unknown): ReadonlyMap<string, number> {
   if (typeof advertised !== 'object' || advertised === null) return new Map();
   return new Map(
@@ -166,8 +153,6 @@ function createManifest(
     readonly schemaRevisions?: unknown;
   },
 ): CanopyEffectiveManifest {
-  // The closure snapshot is unreachable; public sets are separate copies, so
-  // mutating them never changes `has`.
   const snapshot = new Map<string, ReadonlySet<string>>([
     ['operations', new Set(lists.operations)],
     ['events', new Set(lists.events)],
@@ -183,7 +168,6 @@ function createManifest(
   });
 }
 
-/** Strictly validates a canonical `core.runtime.initialize` result. */
 export function acceptCanopyInitializeResult(
   result: unknown,
   options: {
@@ -239,10 +223,6 @@ export function acceptCanopyInitializeResult(
   };
 }
 
-/**
- * Adds restart/update guidance to a daemon-reported version mismatch. Auth and
- * every other kind pass through unchanged.
- */
 export function toCanopyInitializeError(
   error: CanopyClientError,
   protocolVersions: readonly number[],

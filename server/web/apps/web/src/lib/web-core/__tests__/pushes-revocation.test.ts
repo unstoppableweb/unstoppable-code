@@ -1,6 +1,4 @@
-/** The connection's session, as the database holds it; null once deleted. */
 let mockSession: { expiresAt: Date } | null = null;
-/** The connection's queued pushes, as the database holds them. */
 let mockPushes: { sequence: number; message: unknown }[] = [];
 jest.mock('@/lib/prisma', () => ({
   prisma: {
@@ -9,7 +7,6 @@ jest.mock('@/lib/prisma', () => ({
       findMany: async () => mockPushes,
     },
     webCoreConnection: {
-      // Deleting the session row cascades its connections away.
       findUnique: async () =>
         mockSession === null ? null : { session: mockSession },
       updateMany: async () => ({ count: 0 }),
@@ -17,7 +14,6 @@ jest.mock('@/lib/prisma', () => ({
   },
 }));
 jest.mock('@/lib/realtime/pg-listener', () => {
-  // The pod's wake for a connection's new push, as the listener calls it.
   const wakes: ((connectionId: string) => void)[] = [];
   return {
     WEB_CORE_PUSH_CHANNEL: 'web_core_pushes',
@@ -29,7 +25,6 @@ jest.mock('@/lib/realtime/pg-listener', () => {
     wakes,
   };
 });
-/** The signal each push stream gives its subscriptions' pump. */
 const mockPumpSignals: AbortSignal[] = [];
 jest.mock('@/lib/web-core/streams', () => ({
   pumpWebCoreSubscriptions: (input: { signal: AbortSignal }) => {
@@ -78,7 +73,6 @@ describe('web core push stream revocation (CAN-4185)', () => {
     })();
     await jest.advanceTimersByTimeAsync(KEEPALIVE_MS);
     expect(ended).toBe(false);
-    // The user signs out: the session row and its connection are deleted.
     mockSession = null;
     await jest.advanceTimersByTimeAsync(KEEPALIVE_MS);
     expect(ended).toBe(true);
@@ -106,10 +100,6 @@ describe('web core push stream revocation (CAN-4185)', () => {
         text += decoder.decode(read.value);
       ended = true;
     })();
-    // The opening flush finds nothing; a chat change is queued while the
-    // session stands, then the session expires before the wake. Expiry deletes
-    // no rows, so the queued push is still there (a deleted session would
-    // cascade it away with the connection).
     await jest.advanceTimersByTimeAsync(0);
     mockPushes = [{ sequence: 1, message: { jsonrpc: '2.0', method: 'x' } }];
     mockSession = { expiresAt: new Date(Date.now() - 1) };
@@ -161,7 +151,6 @@ describe('web core push stream revocation (CAN-4185)', () => {
     })();
     const pump = mockPumpSignals[0];
     if (pump === undefined) throw new Error('No subscription pump started.');
-    // The live subscription, as the pump runs it on this push stream.
     const live = WEB_CORE_CHAT_LIVE_HANDLERS.frames(sources, {
       session: webCoreTestSession(1),
       params: {
@@ -180,7 +169,6 @@ describe('web core push stream revocation (CAN-4185)', () => {
     await jest.advanceTimersByTimeAsync(100);
     expect((await first).done).toBe(false);
     const rest = live.next();
-    // The user signs out: the next keepalive finds the session gone.
     mockSession = null;
     await jest.advanceTimersByTimeAsync(KEEPALIVE_MS);
     expect(pump.aborted).toBe(true);

@@ -4,14 +4,8 @@ import type {
   LedgerSyncRetry,
 } from '@canopy/protocol/ledger-sync';
 
-/** Seconds a desktop waits before retrying while ingest is switched off. */
 export const LEDGER_INGEST_RETRY_AFTER_SECONDS = 300;
 
-/**
- * A typed mirror refusal. Routes serialize it as a `LedgerSyncErrorResponse`
- * with its status; anything else is rethrown so Next answers 500 instead of a
- * misleading client error. Messages never carry entry content.
- */
 export class LedgerSyncError extends Error {
   constructor(
     public readonly status: number,
@@ -134,7 +128,6 @@ export function ledgerErrorBody(
   };
 }
 
-/** Serializes a mirror refusal, or rethrows anything else. */
 export function ledgerErrorResponse(error: unknown): Response {
   if (!(error instanceof LedgerSyncError)) throw error;
   return Response.json(ledgerErrorBody(error), {

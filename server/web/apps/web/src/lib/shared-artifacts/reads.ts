@@ -1,9 +1,10 @@
 import 'server-only';
 import type {
+  AnySharedArtifact,
+  AnySharedArtifactGetResult,
+  AnySharedArtifactListResult,
   SharedArtifact,
-  SharedArtifactGetResult,
   SharedArtifactListParams,
-  SharedArtifactListResult,
 } from '@canopy/protocol/canopy-core';
 import { SHARED_ARTIFACT_LIST_DEFAULT_LIMIT } from '@canopy/protocol/shared-artifacts';
 import type { Prisma } from '../../../generated/client';
@@ -11,6 +12,10 @@ import type { CurrentAccountUser } from '@/lib/account/auth-gate-service';
 import { keyedHashHex } from '@/lib/crypto/envelope-encryption';
 import { loggerFor } from '@/lib/logger';
 import { isActiveSignedInAccount } from './account-standing';
+import {
+  acceptSharedArtifactGrant,
+  claimPendingSharedArtifactInvitesBestEffort,
+} from './people';
 import {
   decodeKeysetCursor,
   encodeKeysetCursor,
@@ -26,9 +31,12 @@ import {
   ARTIFACT_SELECT,
   GRANT_SELECT,
   REVISION_SELECT,
+  anyArtifactDto,
   artifactDto,
   grantDto,
   invalid,
+  isLiveRow,
+  liveArtifactDto,
   notFound,
   readArtifact,
   revisionDto,
@@ -37,7 +45,6 @@ import {
 
 const logger = loggerFor('shared-artifacts');
 
-/** P9: stop adding unique viewer rows past this many per artifact. */
 export const SHARED_ARTIFACT_MAX_UNIQUE_VIEWERS = 100_000;
 const VIEWER_KEY_CONTEXT = 'shared-artifact-viewer';
 
@@ -46,10 +53,6 @@ type Client = Pick<
   'sharedArtifact' | 'sharedArtifactRevision' | 'sharedArtifactRepublishGrant'
 >;
 
-/**
- * P3: a platform administrator's read of an artifact they could not read
- * otherwise is logged with ids only.
- */
 function logPlatformRead(
   viewer: SharedArtifactViewer | null,
   row: ArtifactRow,
@@ -64,16 +67,32 @@ function logPlatformRead(
   });
 }
 
-/** `core.sharedArtifact.get` for a signed-in caller. */
+export interface SharedArtifactReadOptions {
+  readonly includeLive?: boolean;
+  readonly desktop?: boolean;
+  readonly keepInvitePending?: boolean;
+}
+
 export async function getSharedArtifact(
   viewer: SharedArtifactViewer,
   artifactId: string,
+  options: SharedArtifactReadOptions = {},
   client: Client = prisma,
-): Promise<SharedArtifactGetResult> {
+): Promise<AnySharedArtifactGetResult> {
   const row = await readArtifact(client, artifactId);
   const access = row === null ? null : sharedArtifactAccess(viewer, row);
   if (row === null || access === null || !access.view) throw notFound();
+  if (isLiveRow(row) && options.includeLive !== true) throw notFound();
+  if (options.keepInvitePending !== true)
+    await acceptSharedArtifactGrant(viewer, row, access);
   logPlatformRead(viewer, row, access, 'get');
+  if (isLiveRow(row))
+    return {
+      artifact: liveArtifactDto(row, access, {
+        userId: viewer.userId,
+        desktop: options.desktop === true,
+      }),
+    };
   const artifact = artifactDto(row, access);
   if (!access.manager) return { artifact };
   const [revisions, grants] = await Promise.all([
@@ -90,19 +109,20 @@ export async function getSharedArtifact(
   ]);
   return {
     artifact,
-    // Only managers reach this list.
     revisions: revisions.map((revision) => revisionDto(revision, true)),
     republishGrants: grants.map(grantDto),
   };
 }
 
-/** The artifact DTO alone, for an instruction's answer. */
 export async function readSharedArtifactDto(
   viewer: SharedArtifactViewer,
   artifactId: string,
-): Promise<SharedArtifact> {
-  return (await getSharedArtifact(viewer, artifactId)).artifact;
+  options: SharedArtifactReadOptions = {},
+): Promise<AnySharedArtifact> {
+  return (await getSharedArtifact(viewer, artifactId, options)).artifact;
 }
+
+const NOT_LIVE: Prisma.SharedArtifactWhereInput = { kind: { not: 'LIVE' } };
 
 const TOMBSTONE_FREE: Prisma.SharedArtifactWhereInput = {
   OR: [
@@ -130,15 +150,11 @@ function reachWhere(
   };
 }
 
-/**
- * `core.sharedArtifact.list`. Each view's filter is narrower than `get`'s
- * predicates, and every row is checked again with them, so every listed item
- * is readable by the same caller.
- */
 export async function listSharedArtifacts(
   viewer: SharedArtifactViewer,
   params: SharedArtifactListParams,
-): Promise<SharedArtifactListResult> {
+  options: Pick<SharedArtifactReadOptions, 'desktop'> = {},
+): Promise<AnySharedArtifactListResult> {
   const cursor =
     params.cursor === undefined ? null : decodeKeysetCursor(params.cursor);
   if (params.cursor !== undefined && cursor === null)
@@ -150,7 +166,6 @@ export async function listSharedArtifacts(
     case 'mine':
       if (params.organizationId !== undefined)
         throw invalid('The mine view takes no organization.');
-      // Created by the caller and still reachable or managed; taken-down included.
       scope = {
         createdByUserId: viewer.userId,
         OR: [
@@ -178,16 +193,26 @@ export async function listSharedArtifacts(
           !viewer.organizationIds.has(organizationFilter.id))
       )
         throw notFound();
-      // P11: the caller's own artifacts are in `mine`.
+      if (cursor === null)
+        await claimPendingSharedArtifactInvitesBestEffort(viewer.userId);
       scope = {
-        ownerType: { in: ['TEAM', 'ORGANIZATION'] },
         takenDownAt: null,
-        OR: [
-          { createdByUserId: null },
-          { createdByUserId: { not: viewer.userId } },
-        ],
         AND: [
-          reachWhere(viewer),
+          {
+            OR: [
+              { createdByUserId: null },
+              { createdByUserId: { not: viewer.userId } },
+            ],
+          },
+          {
+            OR: [
+              {
+                ownerType: { in: ['TEAM', 'ORGANIZATION'] },
+                ...reachWhere(viewer),
+              },
+              { peopleGrants: { some: { recipientUserId: viewer.userId } } },
+            ],
+          },
           ...(organizationFilter === null
             ? []
             : [{ governingOrganizationId: organizationFilter.id }]),
@@ -208,7 +233,6 @@ export async function listSharedArtifacts(
         !viewer.managedOrganizationIds.has(organization.id)
       )
         throw notFound();
-      // Paused and taken-down links included.
       scope = { governingOrganizationId: organization.id, isPublic: true };
       break;
     }
@@ -220,6 +244,7 @@ export async function listSharedArtifacts(
       AND: [
         scope,
         TOMBSTONE_FREE,
+        ...(params.includeLive === true ? [] : [NOT_LIVE]),
         ...(cursor === null || cursorDate === null
           ? []
           : [
@@ -243,7 +268,12 @@ export async function listSharedArtifacts(
   const artifacts = page.flatMap((row) => {
     const access = sharedArtifactAccess(viewer, row);
     return access.view && !access.platformOnly
-      ? [artifactDto(row, access)]
+      ? [
+          anyArtifactDto(row, access, {
+            userId: viewer.userId,
+            desktop: options.desktop === true,
+          }),
+        ]
       : [];
   });
   const last = page.at(-1);
@@ -259,15 +289,6 @@ export async function listSharedArtifacts(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Read routes: the share page, the content route and the report route
-// ---------------------------------------------------------------------------
-
-/**
- * P13: the viewer a read route acts for. A signed-in caller whose account is
- * inactive or anonymous is treated as signed out (`null`), so signing in
- * never takes away a working public link.
- */
 export async function resolveSharedArtifactReadViewer(
   user: CurrentAccountUser | null,
 ): Promise<SharedArtifactViewer | null> {
@@ -276,11 +297,6 @@ export async function resolveSharedArtifactReadViewer(
   return loadSharedArtifactViewer(user.id);
 }
 
-/**
- * Authorizes a read-route caller: the same predicates as `get`, plus, for a
- * signed-out caller (P5), a publisher whose account is still active. Null
- * for anything not readable.
- */
 async function authorizeRead(
   viewer: SharedArtifactViewer | null,
   artifactId: string,
@@ -297,28 +313,33 @@ async function authorizeRead(
   return { row, access };
 }
 
-/**
- * The share page's metadata (CAN-8017's server component): the same DTO
- * `get` builds, or null. A signed-out viewer gets every permission false.
- * Records no view. `viewer` comes from {@link resolveSharedArtifactReadViewer}.
- */
 export async function readSharedArtifactForPage(
   viewer: SharedArtifactViewer | null,
   artifactId: string,
 ): Promise<SharedArtifact | null> {
+  const artifact = await readAnySharedArtifactForPage(viewer, artifactId);
+  return artifact === null || artifact.kind === 'live' ? null : artifact;
+}
+
+export async function readAnySharedArtifactForPage(
+  viewer: SharedArtifactViewer | null,
+  artifactId: string,
+): Promise<AnySharedArtifact | null> {
   const read = await authorizeRead(viewer, artifactId);
   if (read === null) return null;
   logPlatformRead(viewer, read.row, read.access, 'page');
-  return artifactDto(read.row, read.access);
+  if (viewer !== null)
+    await acceptSharedArtifactGrant(viewer, read.row, read.access);
+  return anyArtifactDto(read.row, read.access, {
+    userId: viewer?.userId ?? null,
+    desktop: false,
+  });
 }
 
-/** What the content route needs once a read is authorized. */
 export interface AuthorizedSharedArtifactContent {
   readonly artifactRowId: number;
   readonly artifactId: string;
-  /** Access rests on the public link alone: the per-artifact limit applies. */
   readonly publicOnly: boolean;
-  /** P9: whether this read counts as a view. */
   readonly countView: boolean;
   readonly uniqueViewCount: number;
   readonly revision: {
@@ -331,13 +352,18 @@ export interface AuthorizedSharedArtifactContent {
   };
 }
 
+export const LIVE_ARTIFACT_HAS_NO_CONTENT = 'live';
+
 export async function authorizeSharedArtifactContent(
   viewer: SharedArtifactViewer | null,
   artifactId: string,
-): Promise<AuthorizedSharedArtifactContent | null> {
+): Promise<
+  AuthorizedSharedArtifactContent | typeof LIVE_ARTIFACT_HAS_NO_CONTENT | null
+> {
   const read = await authorizeRead(viewer, artifactId);
   if (read === null) return null;
   const { row, access } = read;
+  if (isLiveRow(row)) return LIVE_ARTIFACT_HAS_NO_CONTENT;
   const revision = await prisma.sharedArtifactRevision.findUnique({
     where: {
       artifactId_revisionNumber: {
@@ -360,7 +386,6 @@ export async function authorizeSharedArtifactContent(
     artifactRowId: row.id,
     artifactId: row.externalId,
     publicOnly: access.publicOnly,
-    // Editors and reads authorized only by P3 are not views.
     countView: !access.manager && !access.platformOnly,
     uniqueViewCount: row.uniqueViewCount,
     revision: {
@@ -374,34 +399,28 @@ export async function authorizeSharedArtifactContent(
   };
 }
 
-/** What the poster route needs once a read is authorized (CAN-8231). */
 export interface AuthorizedSharedArtifactPoster {
   readonly artifactId: string;
-  /** Access rests on the public link alone: the per-artifact limit applies. */
   readonly publicOnly: boolean;
   readonly poster: AuthorizedSharedArtifactContent['revision'];
 }
 
-/**
- * The latest revision's poster for a read-route caller (CAN-8231), under
- * exactly the content's authorization (`authorizeRead`, P3 and P5 included),
- * or null when the caller can't read the artifact or the latest revision has
- * no poster. Reading it is never a view.
- */
 export async function authorizeSharedArtifactPoster(
   viewer: SharedArtifactViewer | null,
   artifactId: string,
-): Promise<AuthorizedSharedArtifactPoster | null> {
+): Promise<
+  AuthorizedSharedArtifactPoster | typeof LIVE_ARTIFACT_HAS_NO_CONTENT | null
+> {
   const read = await authorizeRead(viewer, artifactId);
   if (read === null) return null;
   const { row, access } = read;
+  if (isLiveRow(row)) return LIVE_ARTIFACT_HAS_NO_CONTENT;
   const poster = await readLatestPoster(row);
   if (poster === null) return null;
   logPlatformRead(viewer, row, access, 'poster');
   return { artifactId: row.externalId, publicOnly: access.publicOnly, poster };
 }
 
-/** The latest revision's stored poster, or null when it has none. */
 async function readLatestPoster(
   row: ArtifactRow,
 ): Promise<AuthorizedSharedArtifactContent['revision'] | null> {
@@ -441,42 +460,28 @@ async function readLatestPoster(
   };
 }
 
-/** What a public artifact's link preview card is drawn from. */
 export interface SharedArtifactCardSource {
-  readonly artifact: SharedArtifact;
-  /**
-   * Reads the latest revision's stored poster (null when it has none). A
-   * separate step, so the card route can spend its per-artifact budget, and
-   * skip the query for a revision whose DTO names no PNG poster, first.
-   */
+  readonly artifact: AnySharedArtifact;
   readonly readPoster: () => Promise<
     AuthorizedSharedArtifactContent['revision'] | null
   >;
 }
 
-/**
- * The link preview card's read: always signed out (whatever the request
- * carries, so a card never shows more than the public link does), with the
- * poster read under the same authorization. Null when a signed-out reader
- * can't read the artifact. Never a view.
- */
 export async function readSharedArtifactCardSource(
   artifactId: string,
 ): Promise<SharedArtifactCardSource | null> {
   const read = await authorizeRead(null, artifactId);
   if (read === null) return null;
   return {
-    artifact: artifactDto(read.row, read.access),
-    readPoster: () => readLatestPoster(read.row),
+    artifact: anyArtifactDto(read.row, read.access, {
+      userId: null,
+      desktop: false,
+    }),
+    readPoster: () =>
+      isLiveRow(read.row) ? Promise.resolve(null) : readLatestPoster(read.row),
   };
 }
 
-/**
- * The unique-view key: a keyed hash of the artifact and the signed-in user,
- * or of the artifact and the trusted client IP. Null when a signed-out
- * viewer has no resolvable IP (the total still counts). Only the hash is
- * stored.
- */
 export function sharedArtifactViewerKey(
   artifactId: string,
   viewer: SharedArtifactViewer | null,
@@ -491,10 +496,6 @@ export function sharedArtifactViewerKey(
   return keyedHashHex(`ip:${artifactId}:${clientIp}`, VIEWER_KEY_CONTEXT);
 }
 
-/**
- * Records a counted view (P9): one bounded viewer insert, then one raw
- * counter update that touches neither `last_changed_at` nor `updated_at`.
- */
 export async function recordSharedArtifactView(
   content: Pick<
     AuthorizedSharedArtifactContent,

@@ -1,45 +1,21 @@
-/**
- * Carries a scanned direct Remote Control pairing link across sign-in
- * (CAN-2938, CAN-5985).
- *
- * The desktop's QR code opens `/portal/pair#device=<id>&secret=<secret>`.
- * That page moves the link out of the URL into this stash, then hands off to
- * `/chat?pair=1` directly or through `/login?callbackURL=...`. The pairing
- * dialog on `/chat` reads the link back and pairs by it. Portal's legacy
- * `#code=` scan is retired (CAN-5986) and is never stashed.
- *
- * Deliberately `sessionStorage`, not `localStorage` or a cookie: it is scoped
- * to this tab and origin, is never sent to a server, and dies with the tab.
- * Every supported sign-in method (social, SSO, email and password) returns to
- * the same tab, so the stash survives the round trip. The stash adds a
- * client-side TTL and single use so an old scan is never replayed. The secret
- * authorizes pairing on its own, so the stash binds to the signed-in account
- * that first sees it, is cleared on sign-out, and is never logged or sent to
- * the server.
- */
-
 import {
   parsePairingFragment,
   type PairingFragment,
 } from '@canopy/protocol/remote-control';
 
-/** Namespaced `sessionStorage` key holding the stashed pairing link. */
 export const REMOTE_CONTROL_PAIRING_STASH_KEY = 'canopy.remote_control_pairing';
 
-/** Matches the desktop's pairing lifetime; older links are already dead. */
 export const REMOTE_CONTROL_PAIRING_STASH_TTL_MS = 10 * 60_000;
 
 interface LinkStash {
   kind: 'link';
   link: PairingFragment;
-  /** Account external ID that may redeem it; null until a signed-in read. */
   accountId: string | null;
   storedAt: number;
 }
 
 type PairingStash = LinkStash;
 
-/** A stashed handoff a pairing dialog can redeem. */
 export type RemoteControlPairingHandoff = {
   kind: 'link';
   link: PairingFragment;
@@ -83,7 +59,6 @@ function readStash(): PairingStash | null {
   ) {
     return null;
   }
-  // A legacy Portal code stashed before the deploy has no `link`: ignored.
   if (!('link' in parsed)) return null;
   const link = parseLink(parsed.link);
   const accountId = 'accountId' in parsed ? parsed.accountId : undefined;
@@ -100,7 +75,6 @@ function writeStash(payload: PairingStash): boolean {
     );
     return true;
   } catch {
-    // Private mode / disabled storage: the dialog lists the computers instead.
     return false;
   }
 }
@@ -110,11 +84,6 @@ function isFresh(stash: PairingStash, now: number): boolean {
   return age >= 0 && age <= REMOTE_CONTROL_PAIRING_STASH_TTL_MS;
 }
 
-/**
- * Stores a scanned direct pairing link. `accountId` is the signed-in viewer,
- * or null when the link was opened signed out; the first signed-in read binds
- * it. Returns false when storage fails.
- */
 export function stashRemoteControlPairingLink(
   link: PairingFragment,
   accountId: string | null,
@@ -124,12 +93,6 @@ export function stashRemoteControlPairingLink(
   return writeStash({ kind: 'link', link, accountId, storedAt: now });
 }
 
-/**
- * Reads the stashed handoff for `accountId` without consuming it. A link stashed
- * by another account is dropped, never returned; an unbound link binds to this
- * account. Callers clear it with {@link clearRemoteControlPairingCode} as soon
- * as they have read it.
- */
 export function peekRemoteControlPairingHandoff(
   accountId: string,
   now: number = Date.now(),
@@ -144,12 +107,9 @@ export function peekRemoteControlPairingHandoff(
   return { kind: 'link', link: stash.link };
 }
 
-/** Drops any stashed link. Safe to call when nothing is stashed. */
 export function clearRemoteControlPairingCode(): void {
   if (typeof window === 'undefined') return;
   try {
     window.sessionStorage.removeItem(REMOTE_CONTROL_PAIRING_STASH_KEY);
-  } catch {
-    // Nothing to clear when storage is unavailable.
-  }
+  } catch {}
 }

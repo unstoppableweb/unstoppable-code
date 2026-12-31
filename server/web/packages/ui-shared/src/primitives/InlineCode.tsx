@@ -10,7 +10,6 @@ const VARIANTS = {
   'skill-name': 'rounded bg-fg-primary/[0.08] px-1 py-0.5 font-mono text-2xs',
 } as const;
 
-/** Inline code retains the surrounding line height. */
 export function InlineCode({
   children,
   variant = 'reference',

@@ -184,11 +184,6 @@ export function projectExternalAgentConnectionSummary(input: {
   };
 }
 
-/**
- * A connection the product itself owns (CAN-7606 `canopy:slack`, CAN-9005
- * `canopy:telegram`): its access is fixed, so the access editor is hidden
- * and an access update is refused.
- */
 export function isFirstPartyExternalAgentConnection(
   connection: Pick<ExternalAgentConnectionRecord, 'oauthClient'>,
 ): boolean {
@@ -372,7 +367,6 @@ export function projectExternalAgentConnectionDetail(input: {
     groups: projectExternalAgentAccessGroups(summary.server),
     current,
     organizations: summary.server === 'account' ? [...input.organizations] : [],
-    // Always true; kept on the wire so older clients keep parsing it.
     remoteControlEnabled: true,
     maxTools: MAX_TOOLS_PER_CONNECTION,
     activity: input.activity.slice(0, 50),

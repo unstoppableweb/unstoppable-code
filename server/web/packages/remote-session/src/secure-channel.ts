@@ -10,18 +10,14 @@ import { subtleCrypto } from './web-crypto';
 const COUNTER_BYTES = 8;
 const TAG_BYTES = 16;
 const NONCE_BYTES = 12;
-/** Bytes a sealed frame adds to its plaintext: counter and tag. */
 export const SECURE_CHANNEL_OVERHEAD_BYTES = COUNTER_BYTES + TAG_BYTES;
-/** The last counter a frame may use; a channel refuses to wrap. */
 export const SECURE_CHANNEL_MAX_COUNTER = (BigInt(1) << BigInt(64)) - BigInt(1);
 
 export type SecureChannelErrorCode =
   | 'malformed'
   | 'replayed'
   | 'authentication'
-  /** The counter would overflow; the session must end. */
   | 'exhausted'
-  /** Frames were opened concurrently; callers must serialize them. */
   | 'concurrent';
 
 export class SecureChannelError extends Error {
@@ -45,17 +41,6 @@ export interface SecureChannelCounters {
   receive: bigint;
 }
 
-/**
- * AES-256-GCM framing for one established session, wire-identical to the
- * desktop's `SecureChannel`. Frame: `[counter u64 BE][ciphertext][tag 16]`;
- * nonce is four zero bytes then the counter; associated data is the
- * envelope header (`0x20` then the session ID). A frame whose counter is not
- * exactly the next one is a replay, drop or reorder and is refused.
- *
- * WebCrypto is asynchronous: `seal` claims its counter synchronously, so the
- * caller must transmit sealed frames in call order, and `open` refuses to
- * run while another `open` is in flight.
- */
 export class SecureChannel {
   private sendCounter: bigint;
   private receiveCounter: bigint;
@@ -70,10 +55,6 @@ export class SecureChannel {
     this.receiveCounter = counters.receive;
   }
 
-  /**
-   * `startCounters` exists only so tests can exercise counter exhaustion; a
-   * real session always starts both directions at zero.
-   */
   static async create(
     sendKey: Uint8Array,
     receiveKey: Uint8Array,

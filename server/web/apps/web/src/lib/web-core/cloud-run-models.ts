@@ -1,19 +1,3 @@
-// ---------------------------------------------------------------------------
-// Cloud run models (CAN-6174, plan CP-26): what the cloud run service checks
-// a workflow's model steps against, and the replacements users confirmed.
-//
-// - The cloud catalog: the active Agentic Core model definitions bound to the
-//   Claude Code or Codex harness, by AI Gateway id. That is what a cloud
-//   runner reaches through the LLM proxy (CP-68).
-// - The run owner's model policy: an organization owner's model policy, as
-//   cloud chats apply it (`isModelBlockedByPolicy`), and its enforced AI
-//   gateway, which allows only the gateway's own models. Personal runs have
-//   no organization policy.
-// - Confirmed replacements, saved per user, run owner, workflow and workflow
-//   schedule with the definition hash and policy fingerprint they were
-//   confirmed against, so a later change to either asks again.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { createHash } from 'node:crypto';
 import type {
@@ -31,25 +15,13 @@ import type { CloudModelDetails } from '@canopy/pipeline-interop/cloud-model-reg
 import type { CoreModelDefinition } from '@/lib/agentic-core/types';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 
-/** The checks one run owner's cloud runs get. */
 export interface CloudRunModelCheck {
   readonly context: CloudModelContext;
-  /** SHA-256 of the owner's model policy and enforced gateway. */
   readonly policyFingerprint: string;
-  /**
-   * Whether the owner's organization enforces a model policy or its own
-   * gateway: `owner.model.policy`'s `active` check (CP-68).
-   */
   readonly policyActive: boolean;
-  /**
-   * What the catalog knows of each model besides its harness, by catalog
-   * id: the context window, thinking levels and family a run's model
-   * registry snapshot carries (CAN-6747).
-   */
   readonly details?: ReadonlyMap<string, CloudModelDetails>;
 }
 
-/** Where saved choices belong: `scheduleKey` is empty for manual runs. */
 export interface CloudModelChoiceKey {
   readonly userId: number;
   readonly owner: string;
@@ -68,19 +40,16 @@ export interface CloudModelChoiceStore {
   save(key: CloudModelChoiceKey, value: SavedCloudModelChoices): Promise<void>;
 }
 
-/** Reads the cloud catalog and the run owner's policy for one caller. */
 export type CloudRunModelSource = (
   userId: number,
   owner: WorkspaceContext,
 ) => Promise<CloudRunModelCheck>;
 
-/** One cloud catalog model and what Core declares of it. */
 interface CloudCatalogModel {
   readonly option: CloudModelOption;
   readonly details: CloudModelDetails;
 }
 
-/** Active core models on the Claude Code or Codex harness, by AI Gateway id. */
 function cloudCatalogModels(
   definitions: readonly CoreModelDefinition[],
 ): CloudCatalogModel[] {
@@ -125,14 +94,12 @@ function cloudCatalogModels(
   return models;
 }
 
-/** The cloud catalog: active core models on the Claude Code or Codex harness. */
 export function cloudModelCatalog(
   definitions: readonly CoreModelDefinition[],
 ): CloudModelOption[] {
   return cloudCatalogModels(definitions).map(({ option }) => option);
 }
 
-/** What the cloud catalog knows of each of its models, by catalog id (CAN-6747). */
 export function cloudModelDetails(
   definitions: readonly CoreModelDefinition[],
 ): Map<string, CloudModelDetails> {
@@ -161,11 +128,6 @@ function isGatewayPolicy(
   return policy.kind === 'model-gateway';
 }
 
-/**
- * The run owner's model checks. An organization that enforces its own AI
- * gateway, or whose gateway can't be enforced safely, allows no catalog
- * model: its gateway models reach cloud runs with CP-68's routes.
- */
 export function cloudRunModelCheck(
   catalog: readonly CloudModelOption[],
   settings: readonly CanopyOrgEnforcedSettings[],
@@ -216,7 +178,6 @@ export function cloudRunModelCheck(
   };
 }
 
-/** The production source: Core's model definitions and the cached policy. */
 export const WEB_CORE_CLOUD_RUN_MODEL_SOURCE: CloudRunModelSource = async (
   userId,
   owner,
@@ -237,7 +198,6 @@ export const WEB_CORE_CLOUD_RUN_MODEL_SOURCE: CloudRunModelSource = async (
   );
 };
 
-/** The production store: `cloud_run_model_choices`. */
 export const PRISMA_CLOUD_MODEL_CHOICE_STORE: CloudModelChoiceStore = {
   async find(key) {
     const { prisma } = await import('@/lib/prisma');
@@ -252,7 +212,6 @@ export const PRISMA_CLOUD_MODEL_CHOICE_STORE: CloudModelChoiceStore = {
       },
     });
     if (row === null) return null;
-    // A row whose choices no longer parse is no choice: the user is asked.
     const choices = CloudModelChoicesSchema.safeParse(row.choices);
     if (!choices.success) return null;
     return {

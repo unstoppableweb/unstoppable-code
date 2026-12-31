@@ -97,7 +97,6 @@ interface ParsedCreateRequest {
   expectedPackageDigest?: string;
   committedPackageUploadId?: string;
   detachPackage?: boolean;
-  /** CAN-10044 rule C3: unparsed; only a REST write reads it. */
   pluginPins?: unknown;
 }
 
@@ -111,7 +110,6 @@ interface ParsedUpdateRequest {
   expectedPackageDigest?: string;
   committedPackageUploadId?: string;
   detachPackage?: boolean;
-  /** CAN-10044 rule C3: unparsed; only a REST write reads it. */
   pluginPins?: unknown;
 }
 
@@ -151,10 +149,6 @@ function collectionShareAudience(
   return null;
 }
 
-/**
- * Tell installers a collection they installed has new content. Runs after the
- * owner's write commits. Scheduling must never fail that save.
- */
 function scheduleCollectionUpdateNotification(
   collectionId: number,
   contentHash: string,
@@ -169,9 +163,7 @@ function scheduleCollectionUpdateNotification(
       actorUserId,
       trigger,
     });
-  } catch {
-    // The notify service already swallows its own failures.
-  }
+  } catch {}
 }
 
 function recordCollectionScopedShareEvent(
@@ -495,10 +487,6 @@ function parseUpdateRequestBody(bodyText: string): ParsedUpdateRequest {
   };
 }
 
-/**
- * CAN-10044 rules C3/C5: the stored pins, `{ contentHash, pins }`, with the
- * hash of the raw they were reviewed for; none → undefined.
- */
 function reviewedPinsJson(
   pins: Iterable<PinnedShareablePluginRef>,
   contentHash: string,
@@ -770,12 +758,6 @@ async function canonicalizeCollectionDocument(args: {
   };
 }
 
-/**
- * A shared-resource row whose displayed creator name can carry an org-scoped
- * override: any Collection or embedded custom skill. The override is keyed by
- * the row's own owning org, so a collection and the skills shown beside it can
- * resolve against different orgs in the same detail view.
- */
 interface CreatorOverrideRecord {
   createdByUserId: number;
   ownerType: SharedResourceOwnerType;
@@ -784,7 +766,6 @@ interface CreatorOverrideRecord {
   createdByUser: { name: string };
 }
 
-/** The internal owning-org id for a creator row, or `null` for USER-owned. */
 function creatorRecordOwningOrgId(
   record: CreatorOverrideRecord,
 ): number | null {
@@ -797,13 +778,6 @@ function creatorRecordOwningOrgId(
   return null;
 }
 
-/**
- * Overlay each org/team-owned row's creator name with that row's owning-org
- * per-member override, mutating `createdByUser.name` in place. Rows are grouped
- * by their own owning org id so a batch spanning multiple orgs (a mixed list, or
- * a detail whose embedded skills belong to different orgs) still issues one
- * query per distinct org. USER-owned rows are left untouched.
- */
 function applyCreatorNameOverridesByOwningOrg(
   records: CreatorOverrideRecord[],
 ): Promise<void> {
@@ -825,7 +799,6 @@ export async function listSharedCollections(
   const query = parseListQuery(searchParams);
   const cursor = query.cursor ? decodeCursor(query.cursor) : null;
   const whereClauses: object[] = [];
-  // Scope supplements the authorization predicate, including personal copies.
   const shareScope = searchParams.get('shareScope');
   if (shareScope === 'private') {
     whereClauses.push({ ownerType: 'USER', ownerUserId: user.id });
@@ -911,11 +884,6 @@ export async function listSharedCollections(
   };
 }
 
-/**
- * Refuses a share whose inline custom skill text looks like it holds a
- * secret, before anything is written (CAN-7226). The body names the skill,
- * file and rule only, never the matched text.
- */
 function assertCustomSkillsHoldNoSecrets(
   payloads: readonly Pick<
     SharedCollectionCustomSkillPayload,
@@ -944,7 +912,6 @@ export async function createSharedCollection(
   bodyText: string,
   options: {
     clientPackageVersion?: number | null;
-    /** CAN-10044 rule C3: only the REST POST stores the request's pins. */
     keepPluginPins?: boolean;
   } & LibraryCreateOptions = {},
 ) {
@@ -1048,9 +1015,6 @@ export async function getSharedCollection(
   if (!collection || !canReadSharedResource(user, collection, accessMode)) {
     throw new CollectionServiceError(404, 'Collection not found');
   }
-  // Override the collection creator and each embedded custom-skill creator,
-  // each keyed by that row's own owning org so the byline shown for the
-  // collection and the skills beside it stay consistent within their orgs.
   await applyCreatorNameOverridesByOwningOrg([
     collection,
     ...(collection.customSkillLinks ?? []).map((link) => link.customSkill),
@@ -1065,7 +1029,6 @@ export async function updateSharedCollection(
   accessMode: ResourceAccessMode = 'standard',
   detailOptions: {
     clientPackageVersion?: number | null;
-    /** CAN-10044 rule C3: only the REST PUT writes (or clears) pins. */
     keepPluginPins?: boolean;
   } = {},
   options: LibraryUpdateOptions = {},
@@ -1180,8 +1143,6 @@ export async function updateSharedCollection(
       tx,
     });
     const contentChanged = canonical.rawCollection !== current.rawCollection;
-    // CAN-10044 rule C3: a REST write replaces the pins, keyed to the raw it
-    // stores; other writers leave them, and rule C4 then reads none.
     const pinsWrite =
       pluginPins === undefined
         ? {}
@@ -1192,7 +1153,6 @@ export async function updateSharedCollection(
                 hashRawCollection(canonical.rawCollection),
               ) ?? Prisma.DbNull,
           };
-    // An unchanged legacy package remains attached unless explicitly replaced or detached.
     if (
       ownerData !== undefined &&
       ownerData.ownerType !== 'USER' &&
@@ -1290,7 +1250,6 @@ export async function updateSharedCollection(
     );
     return {
       previous: current,
-      // Set exactly when a revision row was written above.
       revisionContentHash: contentChanged
         ? hashRawCollection(canonical.rawCollection)
         : null,
@@ -1471,11 +1430,7 @@ export async function publishSharedCollectionPublicShare(
         contentHash: skill.contentHash,
       });
     }
-    // The locked skill text becomes public here, and it may predate the
-    // secret check, so every publish checks it (CAN-7325).
     assertCustomSkillsHoldNoSecrets(customSkills);
-    // The hash a recipient's review pins has to cover the skill bytes locked
-    // above, not the hashes the document recorded at its last save.
     const pinnedRawCollection = rawCollectionWithCurrentSkills(
       collection.rawCollection,
       customSkills.map((skill) => ({
@@ -1484,8 +1439,6 @@ export async function publishSharedCollectionPublicShare(
         contentHash: skill.contentHash,
       })),
     );
-    // An attached package was analyzed against the collection as it was
-    // saved, so it cannot be pinned beside skill bytes that changed since.
     if (
       collection.packageLink &&
       pinnedRawCollection !== collection.rawCollection
@@ -1496,7 +1449,6 @@ export async function publishSharedCollectionPublicShare(
       );
     }
     const pinnedContentHash = hashRawCollection(pinnedRawCollection);
-    // CAN-10044 rule C5: the row's valid pins (C4), keyed to the link's hash.
     const pinnedReviewedPins =
       reviewedPinsJson(
         storedCollectionPluginPins(
@@ -1587,7 +1539,6 @@ export async function revokeSharedCollectionPublicShare(
   }
 }
 
-/** Save a public Collection snapshot as a private, user-owned copy. */
 export async function saveSharedCollectionCopy(
   user: CurrentCanopyApiUser,
   collectionExternalId: string,
@@ -1597,8 +1548,6 @@ export async function saveSharedCollectionCopy(
     throw new CollectionServiceError(404, 'Collection not found');
   }
   const saved = await prisma.$transaction(async (tx) => {
-    // Serialize saves with source edits and public-share republish/revocation.
-    // Lock the collection even when its public share has just been removed.
     await tx.$queryRaw`
       SELECT id FROM skill_collections
       WHERE external_id = ${collectionExternalId}::uuid
@@ -1799,7 +1748,6 @@ export async function getPublicCollectionShare(
   externalId: string,
   options: {
     clientPackageVersion?: number | null;
-    /** CAN-10044 rule C6: plugin reader 2 gets the members' pins. */
     pluginReaderVersion?: number;
   } = {},
 ): Promise<PublicCollectionShareSnapshot | null> {

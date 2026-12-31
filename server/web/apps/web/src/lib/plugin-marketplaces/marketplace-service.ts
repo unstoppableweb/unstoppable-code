@@ -79,7 +79,6 @@ type MarketplaceViewRow = Prisma.PluginMarketplaceGetPayload<{
 }>;
 
 export interface PluginMarketplaceView {
-  /** Marketplace-source controls; other management surfaces retain their own policy. */
   actions: MarketplaceSourceActions;
   owner: ResourceOwner;
   externalId: string;
@@ -109,9 +108,7 @@ export interface PluginMarketplaceView {
     hooksStripped: boolean;
     syncError: string | null;
     skillAudit: unknown;
-    /** GitHub tree URL of the plugin root at the promoted commit. */
     sourceUrl: string | null;
-    /** Declared plugin manifest license; null when the manifest has none. */
     license: string | null;
     updatedAt: string;
   }>;
@@ -123,12 +120,7 @@ export class PluginMarketplaceServiceError extends Error {
   constructor(
     public readonly status: number,
     message: string,
-    // The generation the failed sync attempt claimed, when known. Serialized
-    // into the error body so clients can keep their cleanup ownership token
-    // current even when a sync fails without a result envelope.
     public readonly syncGeneration?: number,
-    // A registration whose first sync failed after its claim: whether it
-    // created the row, and the row unless the cleanup below removed it.
     public readonly registration?: {
       readonly created: boolean;
       readonly marketplace: PluginMarketplaceView | null;
@@ -183,8 +175,6 @@ function view(
   user: CurrentCanopyApiUser,
 ): PluginMarketplaceView {
   const owner = toMarketplaceOwnerApi(row);
-  // This surface manages only the principal's own sources. Team/organization
-  // creator permissions in the existing mutation endpoints remain unchanged.
   const canManageSource =
     row.ownerType === 'USER' && row.ownerUserId === user.id;
   return {
@@ -245,14 +235,6 @@ export function pluginMarketplaceVisibilityWhere(
   };
 }
 
-/**
- * Marketplace visibility for a cloud workspace's chats (CAN-3458): the
- * caller's own marketplaces, brand-scoped SYSTEM (global) marketplaces, and
- * ONLY the workspace owner's organization and its teams.
- *
- * `ownerOrganizationId` null (Personal) or an organization the caller is no
- * longer a member of (lapsed) fails closed to personal + global.
- */
 export function cloudWorkspaceMarketplaceVisibilityWhere(
   user: CurrentCanopyApiUser,
   brandExternalId: string,
@@ -369,16 +351,11 @@ export async function addPluginMarketplace(
 ): Promise<{
   marketplace: PluginMarketplaceView;
   sync: MarketplaceSyncResult;
-  // False when a uniqueness conflict adopted a concurrent registration
-  // instead of inserting. The client must not arm cleanup deletion for a
-  // row this request did not create.
   created: boolean;
 }> {
   const sourceKey = marketplaceSourceKey(source);
   let rowId: number;
   let externalId: string;
-  // The row this request created (and may clean up on failure) vs. an
-  // existing registration adopted through the uniqueness conflict below.
   let createdRow = true;
   try {
     const row = await prisma.pluginMarketplace.create({
@@ -397,10 +374,6 @@ export async function addPluginMarketplace(
     externalId = row.externalId;
   } catch (error) {
     if (!isUniqueConstraintError(error)) throw error;
-    // Atomic find-or-create: the (ownerUserId, sourceKey) constraint means a
-    // concurrent registration of the same canonical source already inserted.
-    // Return that registration instead of failing or duplicating; the
-    // client-side duplicate pre-check is only a UX optimization.
     const existing = await prisma.pluginMarketplace.findFirst({
       where: { ownerType: 'USER', ownerUserId: user.id, sourceKey },
       select: { id: true, externalId: true },
@@ -416,17 +389,8 @@ export async function addPluginMarketplace(
     createdRow = false;
   }
   let sync: MarketplaceSyncResult;
-  // The generation OUR initial sync claimed, reported via onClaimed. Failed-
-  // sync cleanup is conditioned on it so it can only ever remove the row in
-  // the exact state our own attempt left it: a concurrent adopter's sync
-  // claims a newer generation and is untouched, and if our claim never
-  // succeeded (superseded by an adopter) no delete runs at all.
   let claimedGeneration: number | null = null;
   try {
-    // Staged registration: the initial sync computes and returns a preview
-    // but never promotes — a marketplace becomes active only through the
-    // explicit confirm sync. Abandoning or cancelling the registration
-    // therefore leaves at most an inert row, never installed plugins.
     sync = await syncPluginMarketplaceInDb(
       rowId,
       { confirm: false },
@@ -438,12 +402,6 @@ export async function addPluginMarketplace(
       },
     );
   } catch (error) {
-    // Only a row THIS request created is safe to remove; an adopted
-    // concurrent registration belongs to its own in-flight flow. Staged-only
-    // + generation-conditioned so neither a promoted marketplace nor a row a
-    // concurrent adopter is actively syncing can be lost to this cleanup.
-    // Best effort — if the delete itself fails the row is still inert and
-    // user-deletable.
     let removed = false;
     if (createdRow && claimedGeneration !== null) {
       try {
@@ -451,16 +409,11 @@ export async function addPluginMarketplace(
           onlyIfStaged: true,
           expectedSyncGeneration: claimedGeneration,
         });
-      } catch {
-        // Surface the original sync failure below.
-      }
+      } catch {}
     }
     const message = `Marketplace registration failed: ${error instanceof Error ? error.message : String(error)}`;
     if (claimedGeneration === null)
       throw new PluginMarketplaceServiceError(422, message);
-    // After its claim the caller learns the generation, its cleanup token,
-    // and the row still there (CAN-6924). A row that cannot be read is not
-    // gone: that read's own failure is thrown, so the caller reconciles.
     const remaining = removed
       ? null
       : await prisma.pluginMarketplace.findUnique({
@@ -523,14 +476,8 @@ export async function syncOwnedPluginMarketplace(
   request: MarketplaceSyncRequest,
 ): Promise<MarketplaceSyncResult> {
   const row = await mutableMarketplace(user, externalId);
-  // Even a failed sync claims (increments) the row's generation first, which
-  // invalidates the client's cleanup ownership token. Capture it so the
-  // error body can carry the fresh value.
   let claimedGeneration: number | undefined;
   try {
-    // requireConfirmation keeps the two-phase contract for rows that have
-    // never been promoted (pinnedRevision still null): a plain preview sync
-    // must never auto-apply a marketplace the user has not confirmed.
     return await syncPluginMarketplaceInDb(row.id, request, {
       requireConfirmation: true,
       onClaimed: (generation) => {
@@ -546,12 +493,6 @@ export async function syncOwnedPluginMarketplace(
   }
 }
 
-/**
- * {@link syncOwnedPluginMarketplace} for a marketplace the user owns
- * personally. A desktop key reaches it (CAN-6176), and it must not reach the
- * team and organization marketplaces their creator or a platform admin may
- * also sync, so any other owner reads as not found.
- */
 export async function syncUserOwnedPluginMarketplace(
   user: CurrentCanopyApiUser,
   externalId: string,

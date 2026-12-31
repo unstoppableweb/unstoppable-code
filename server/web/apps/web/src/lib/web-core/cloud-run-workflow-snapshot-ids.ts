@@ -1,17 +1,9 @@
-// ---------------------------------------------------------------------------
-// The ids a schedule's workflow snapshot runs under (CAN-6914, plan CP-46):
-// `workflow-snapshot:<pipeline key>:<content hash>`. Pure, so the run
-// records can derive a snapshot workflow's pipeline data key without the
-// definition reads. See `cloud-run-workflow-snapshots.ts`.
-// ---------------------------------------------------------------------------
-
 import { createHash } from 'node:crypto';
 
 export const WORKFLOW_SNAPSHOT_DEFINITION_PREFIX = 'workflow-snapshot:';
 
 const SHA256 = /^[0-9a-f]{64}$/;
 
-/** The stable key of a person's desktop pipeline, as snapshot ids name it. */
 export function workflowSnapshotPipelineKey(
   userExternalId: string,
   sourcePipelineId: string,
@@ -21,10 +13,6 @@ export function workflowSnapshotPipelineKey(
     .digest('hex');
 }
 
-/**
- * The definition id a run of a person's desktop pipeline reads, pinned to
- * the snapshot with this content hash.
- */
 export function workflowSnapshotDefinitionId(input: {
   readonly userExternalId: string;
   readonly sourcePipelineId: string;
@@ -36,7 +24,6 @@ export function workflowSnapshotDefinitionId(input: {
   )}:${input.contentHash}`;
 }
 
-/** What a snapshot definition id names; null for any other id. */
 export function parseWorkflowSnapshotDefinitionId(definitionId: string): {
   readonly pipelineKey: string;
   readonly contentHash: string;
@@ -53,10 +40,6 @@ export function parseWorkflowSnapshotDefinitionId(definitionId: string): {
     : null;
 }
 
-/**
- * The id a snapshot workflow's pipeline data is kept under: its pipeline
- * key, without the revision's hash; null for any other id.
- */
 export function workflowSnapshotPipelineDataId(
   definitionId: string,
 ): string | null {

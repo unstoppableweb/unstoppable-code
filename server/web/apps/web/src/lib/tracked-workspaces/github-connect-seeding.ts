@@ -4,16 +4,6 @@ import { seedOrganizationProjects } from './organization-project-seeding';
 
 const log = loggerFor('organization-project-seeding');
 
-/**
- * Seed an organization's projects from the GitHub App installation it just
- * linked (CAN-3412). Call it from the setup route after
- * `completeGitHubConnect` resolves, so the connection has committed. Seeding
- * runs through `after()`, once the response is sent.
- *
- * Seeding never affects the connection or its response: every failure,
- * including failing to schedule, is logged and dropped, and the next refresh
- * (CAN-3413) catches up.
- */
 export function scheduleOrganizationProjectSeedingAfterGitHubConnect(
   organizationId: number,
 ): void {

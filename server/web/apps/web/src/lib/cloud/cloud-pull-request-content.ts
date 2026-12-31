@@ -1,12 +1,3 @@
-// ---------------------------------------------------------------------------
-// Pull request title and body for a cloud worktree (REG-3025). Server-only.
-//
-// The same content policy the desktop uses (`@canopy/protocol/pull-requests`)
-// through the web model gateway: one bounded request, no retries. Any failure
-// (gateway down, timeout, unusable answer) falls back to the branch title and
-// the changed file list, so creating a PR never fails on content.
-// ---------------------------------------------------------------------------
-
 import {
   PR_CONTENT_RESPONSE_FORMAT_INSTRUCTIONS,
   PR_CONTENT_SCHEMA,
@@ -22,7 +13,6 @@ import { GatewayLlmJson } from '@/lib/memory/llm';
 const CONTENT_MODEL = 'anthropic/claude-haiku-4.5';
 const CONTENT_MAX_TOKENS = 1_500;
 const CONTENT_TIMEOUT_MS = 20_000;
-/** GitHub accepts 256 characters in a title. */
 const MAX_TITLE_CHARS = 256;
 const MAX_BODY_CHARS = 60_000;
 export const PR_CONTENT_MAX_DIFF_FILES = 20;
@@ -32,13 +22,10 @@ const MAX_LISTED_FILES = 200;
 export interface PullRequestContentInput {
   readonly branchName: string;
   readonly baseBranch: string;
-  /** Committed changes against the base. */
   readonly files: readonly { readonly path: string; readonly status: string }[];
-  /** Per-file patches; only the first files and characters are sent. */
   readonly diffs: readonly { readonly path: string; readonly patch: string }[];
 }
 
-/** One structured completion: resolves with the parsed JSON value. */
 export type PullRequestContentCompletion = (
   system: string,
   user: string,
@@ -101,7 +88,6 @@ async function completeThroughGateway(
   return completion.value;
 }
 
-/** A PR title and body; never throws. */
 export async function generatePullRequestContent(
   input: PullRequestContentInput,
   complete: PullRequestContentCompletion = completeThroughGateway,

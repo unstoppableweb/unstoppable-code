@@ -5,11 +5,6 @@ import { listCuratedAutomations } from '@/lib/curated-automations/catalog-servic
 import { isRemoteControlEntitledForBrowserUser } from '@/lib/remote-control-entitlement';
 import { getCurrentSessionUser } from '@/lib/session-user';
 
-/**
- * `GET /api/account/automation-catalog/automations`. The route handler and the
- * server-rendered first screen share this responder, so the read has one
- * authorization path and one reader.
- */
 export async function respondCuratedAutomations(
   request: Request,
 ): Promise<Response> {

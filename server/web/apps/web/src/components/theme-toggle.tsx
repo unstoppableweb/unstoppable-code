@@ -6,9 +6,6 @@ import { Sun, Moon } from '@canopy/ui-shared/icons/AppIcons';
 import { useHasMounted } from '@/hooks/use-has-mounted';
 
 export function ThemeToggle() {
-  // Use `resolvedTheme` (not `theme`) so a `system` preference that resolves to
-  // dark renders the light-mode affordance; toggling then sets an explicit
-  // light/dark, matching the account menu's own theme switch.
   const { resolvedTheme, setTheme } = useTheme();
   const mounted = useHasMounted();
 

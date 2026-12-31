@@ -1,4 +1,3 @@
-/** Stable wire contracts shared with browser/mobile consumers. */
 export type MobileEmailSignInResult =
   | { code: string }
   | { two_factor_required: true; challenge: string }

@@ -29,7 +29,6 @@ import {
 } from '@canopy/ui-shared/icons/AppIcons';
 import { SHARED_ARTIFACT_COPY } from '../../shared-artifacts/shared-artifact-copy';
 
-/** Every row the file tree's right-click menu can show, in menu order. */
 export type FileTreeMenuKey =
   | 'new-file'
   | 'new-folder'
@@ -51,7 +50,6 @@ export type FileTreeMenuKey =
   | 'download'
   | 'delete';
 
-/** What was right-clicked: a file, a folder, or the empty tree background. */
 export type FileTreeMenuTargetKind = 'file' | 'folder' | 'background';
 
 export interface FileTreeMenuLabels {
@@ -60,15 +58,10 @@ export interface FileTreeMenuLabels {
   readonly open: string;
   readonly openToSide: string;
   readonly openExternal: string;
-  /** Leads the open-in-app row; the app's icon follows it. */
   readonly openIn: string;
   readonly mention: string;
   readonly setStartPage: string;
   readonly removeStartPage: string;
-  /**
-   * Shares a file; a folder's row reads `shareFolderAsSite`, as does an
-   * `index.html`'s row for its folder.
-   */
   readonly shareAsArtifact: string;
   readonly shareFolderAsSite: string;
   readonly cut: string;
@@ -103,11 +96,6 @@ export const DEFAULT_FILE_TREE_MENU_LABELS: FileTreeMenuLabels = {
   delete: 'Delete',
 };
 
-/**
- * The file tree's right-click menu, described by what the host supports:
- * each row appears only when its callback is supplied (and the target kind
- * allows it), so desktop and web share one menu without branching on host.
- */
 export interface FileTreeMenuOptions {
   readonly targetKind: FileTreeMenuTargetKind;
   readonly onNewFile?: () => void;
@@ -115,7 +103,6 @@ export interface FileTreeMenuOptions {
   readonly onOpen?: () => void;
   readonly onOpenToSide?: () => void;
   readonly onOpenExternal?: () => void;
-  /** Open the file in the user's preferred app, shown by its icon. */
   readonly openInApp?: {
     readonly appName: string;
     readonly iconSrc: string;
@@ -126,21 +113,10 @@ export interface FileTreeMenuOptions {
     readonly isStartPage: boolean;
     readonly onToggle: () => void;
   };
-  /**
-   * Share a file as an artifact (CAN-8219) or a folder as a site (CAN-8079).
-   * The host decides from its share control state and the file's kind, as
-   * the file viewer's Share button does; with `disabledReason` the row stays
-   * listed, disabled, and its tooltip says why.
-   */
   readonly shareAsArtifact?: {
     readonly onSelect: () => void;
     readonly disabledReason?: string;
   };
-  /**
-   * For an `index.html` below its file root: share the folder it sits in as
-   * a site, listed before `shareAsArtifact`. Ignored for folders, whose own
-   * row is `shareAsArtifact`.
-   */
   readonly shareFolderAsSite?: {
     readonly onSelect: () => void;
     readonly disabledReason?: string;
@@ -148,13 +124,11 @@ export interface FileTreeMenuOptions {
   readonly onCut?: () => void;
   readonly onCopy?: () => void;
   readonly onPaste?: () => void;
-  /** Paste stays listed but disabled while nothing has been cut or copied. */
   readonly canPaste?: boolean;
   readonly onCopyPath?: () => void;
   readonly copyPathTooltip?: string;
   readonly onCopyAbsolutePath?: () => void;
   readonly onRename?: () => void;
-  /** Reveal in the platform file manager; the label names that app. */
   readonly openInFileManager?: {
     readonly label: string;
     readonly onSelect: () => void;
@@ -162,7 +136,6 @@ export interface FileTreeMenuOptions {
   readonly onDownload?: () => void;
   readonly onDelete?: () => void;
   readonly labels?: Partial<FileTreeMenuLabels>;
-  /** Overrides the default `files-tree-action-<key>` test ids. */
   readonly testIds?: Partial<Record<FileTreeMenuKey, string>>;
 }
 
@@ -187,13 +160,6 @@ interface FileTreeMenuRow {
   readonly tooltip?: string;
 }
 
-/**
- * Builds the file tree menu rows: create, open, chat, clipboard, paths,
- * rename and reveal groups, with Delete alone in the last group. Neighbouring
- * groups that hold a single row each share one section. Variants of
- * one action (Open, Open to the Side, …) share one icon element so only the
- * first row of the run shows it.
- */
 export function deriveFileTreeMenuItems(
   options: FileTreeMenuOptions,
 ): ActionMenuItem<FileTreeMenuKey>[] {
@@ -406,10 +372,6 @@ export function deriveFileTreeMenuItems(
     options.onDelete,
   );
 
-  // A group of two or more rows is its own section. Consecutive groups a host
-  // fills with a single row share one section, so a host offering few
-  // actions does not get a divider between every row. Delete is always last
-  // and alone.
   const groupSize = (group: FileTreeMenuGroup | undefined): number =>
     rows.filter((candidate) => candidate.group === group).length;
   return rows.map(({ group, ...row }, index) => {
@@ -428,7 +390,6 @@ export function deriveFileTreeMenuItems(
 }
 
 export interface FileTreeContextMenuProps extends FileTreeMenuOptions {
-  /** Pointer position the menu opens at, in viewport coordinates. */
   readonly x: number;
   readonly y: number;
   readonly onClose: () => void;
@@ -439,7 +400,6 @@ const keepFocusInTree = (event: MouseEvent<HTMLDivElement>): void => {
   event.stopPropagation();
 };
 
-/** The file tree's right-click menu, shared by desktop and web. */
 export function FileTreeContextMenu({
   x,
   y,
@@ -453,8 +413,6 @@ export function FileTreeContextMenu({
     item.onSelect();
     onClose();
   };
-  // The open-in-app row shows the app's icon after its label, so it renders
-  // outside the generic rows while keeping their icon and group rules.
   const appIndex = items.findIndex((item) => item.key === 'open-in-app');
   const appItem = items[appIndex];
   const openInApp = options.openInApp;

@@ -1,11 +1,14 @@
 import 'server-only';
 import type {
+  AnySharedArtifact,
+  LiveArtifact,
   SharedArtifact,
   SharedArtifactAudienceInput,
   SharedArtifactRepublishGrant,
   SharedArtifactRevision,
 } from '@canopy/protocol/canopy-core';
 import {
+  LIVE_ARTIFACT_PRESENCE_STALE_MS,
   SHARED_ARTIFACT_ALL_MEDIA_TYPES,
   SHARED_ARTIFACT_POSTER_MEDIA_TYPES,
   SHARED_ARTIFACT_ORGANIZATION_QUOTA_BYTES,
@@ -23,13 +26,6 @@ import {
   type SharedArtifactViewer,
 } from '@/lib/shared-resources/shared-artifact-auth';
 
-/**
- * Shared artifact service core (CAN-8016): row shapes, DTO building, typed
- * failures, row locks, quota and audience resolution. The operations live in
- * `writes.ts` and `reads.ts`. No DTO ever carries an object key, a wrapped
- * key, a key version, `bytesUsed`, a viewer key or a numeric id.
- */
-
 export type SharedArtifactFailureCode =
   | 'tooLarge'
   | 'quotaExceeded'
@@ -40,19 +36,28 @@ export type SharedArtifactFailureCode =
   | 'unsupportedContent'
   | 'takenDown';
 
+export type LiveArtifactFailureCode =
+  | 'disabled'
+  | 'tooMany'
+  | 'notConnected'
+  | 'noContent'
+  | 'notLive'
+  | 'portInUse'
+  | 'otherComputer';
+
 export type SharedArtifactFailure =
   | { readonly kind: 'not_found' }
   | { readonly kind: 'invalid_argument'; readonly message: string }
   | { readonly kind: 'code'; readonly code: SharedArtifactFailureCode }
-  /** P15: too many staged uploads. */
+  | { readonly kind: 'live'; readonly code: LiveArtifactFailureCode }
   | { readonly kind: 'resource_exhausted'; readonly message: string }
-  /** A concurrent write moved the artifact's owner; retry the call. */
-  | { readonly kind: 'conflict' };
+  | { readonly kind: 'conflict' }
+  | { readonly kind: 'unavailable'; readonly message: string };
 
 export class SharedArtifactError extends Error {
   constructor(readonly failure: SharedArtifactFailure) {
     super(
-      failure.kind === 'code'
+      failure.kind === 'code' || failure.kind === 'live'
         ? `Shared artifact refused: ${failure.code}.`
         : `Shared artifact refused: ${failure.kind}.`,
     );
@@ -66,8 +71,10 @@ export const invalid = (message: string): SharedArtifactError =>
   new SharedArtifactError({ kind: 'invalid_argument', message });
 export const refused = (code: SharedArtifactFailureCode): SharedArtifactError =>
   new SharedArtifactError({ kind: 'code', code });
+export const liveRefused = (
+  code: LiveArtifactFailureCode,
+): SharedArtifactError => new SharedArtifactError({ kind: 'live', code });
 
-/** Who is acting and through which surface (for share events). */
 export interface SharedArtifactActor {
   readonly viewer: SharedArtifactViewer;
   readonly surface: 'API' | 'WEB';
@@ -92,8 +99,10 @@ export function kindToDb(kind: SharedArtifactKind) {
   return KIND_TO_DB[kind];
 }
 export function kindFromDb(
-  kind: keyof typeof KIND_FROM_DB,
+  kind: keyof typeof KIND_FROM_DB | 'LIVE',
 ): SharedArtifactKind {
+  if (kind === 'LIVE')
+    throw new Error('A live artifact has no static artifact kind.');
   return KIND_FROM_DB[kind];
 }
 
@@ -126,7 +135,6 @@ export function reasonFromDb(
   return REASON_FROM_DB[reason];
 }
 
-/** A stored media type, checked against the contract's list. */
 export function asMediaType(value: string): SharedArtifactMediaType {
   const found = SHARED_ARTIFACT_ALL_MEDIA_TYPES.find((type) => type === value);
   if (found === undefined)
@@ -134,7 +142,6 @@ export function asMediaType(value: string): SharedArtifactMediaType {
   return found;
 }
 
-/** A stored poster media type, which the upload route already accepted. */
 function asPosterMediaType(value: string) {
   const found = SHARED_ARTIFACT_POSTER_MEDIA_TYPES.find(
     (type) => type === value,
@@ -210,6 +217,22 @@ export const ARTIFACT_SELECT = {
     select: REVISION_SELECT,
   },
   _count: { select: { revisions: true } },
+  peopleGrants: { select: { recipientUserId: true, acceptedAt: true } },
+  liveSource: {
+    select: {
+      id: true,
+      hostUserId: true,
+      deviceId: true,
+      workspaceKind: true,
+      workspaceId: true,
+      taskId: true,
+      port: true,
+      connectionId: true,
+      presenceSeenAt: true,
+      lastConnectedAt: true,
+      publicLinkOffForInactivityAt: true,
+    },
+  },
 } satisfies Prisma.SharedArtifactSelect;
 
 export type ArtifactRow = Prisma.SharedArtifactGetPayload<{
@@ -237,11 +260,6 @@ export type GrantRow = Prisma.SharedArtifactRepublishGrantGetPayload<{
   select: typeof GRANT_SELECT;
 }>;
 
-/**
- * A revision DTO. `manager` is the caller's `canEdit` (the manager rule): only
- * a manager sees the grant id behind an automation revision; everyone else
- * gets `grantId: null` with the label (CAN-8019).
- */
 export function revisionDto(
   row: RevisionRow,
   manager: boolean,
@@ -257,8 +275,6 @@ export function revisionDto(
       name: row.authorUser?.name ?? null,
     },
     createdAt: row.createdAt.toISOString(),
-    // CAN-8231: the poster's description only; its bytes come from the
-    // poster route, and its storage fields never leave the server.
     ...(row.posterHash === null ||
     row.posterByteLength === null ||
     row.posterMediaType === null
@@ -334,18 +350,9 @@ const SCOPE = {
   ORGANIZATION: 'organization',
 } as const;
 
-/** The artifact DTO for a caller with `access`. */
-export function artifactDto(
-  row: ArtifactRow,
-  access: SharedArtifactAccess,
-): SharedArtifact {
-  const latest = row.revisions[0];
-  if (latest === undefined)
-    throw new Error('A shared artifact has no latest revision.');
+function commonDto(row: ArtifactRow, access: SharedArtifactAccess) {
   return {
     id: row.externalId,
-    kind: kindFromDb(row.kind),
-    mediaType: asMediaType(latest.mediaType),
     title: row.title,
     shareScope: SCOPE[row.ownerType],
     owner: ownerDto(row),
@@ -360,8 +367,6 @@ export function artifactDto(
       publishedAt: row.publishedAt?.toISOString() ?? null,
       unpublishedAt: row.unpublishedAt?.toISOString() ?? null,
     },
-    latestRevision: revisionDto(latest, access.manager),
-    revisionCount: row._count.revisions,
     takedown:
       row.takenDownAt === null || row.takedownReason === null
         ? null
@@ -377,9 +382,114 @@ export function artifactDto(
   };
 }
 
+export function isLiveRow(row: { readonly kind: string }): boolean {
+  return row.kind === 'LIVE';
+}
+
+export function isLiveSourceConnected(
+  source: {
+    readonly connectionId: string | null;
+    readonly presenceSeenAt: Date | null;
+  },
+  now: Date,
+): boolean {
+  return (
+    source.connectionId !== null &&
+    source.presenceSeenAt !== null &&
+    now.getTime() - source.presenceSeenAt.getTime() <=
+      LIVE_ARTIFACT_PRESENCE_STALE_MS
+  );
+}
+
+export interface LiveDtoCaller {
+  readonly userId: number | null;
+  readonly desktop: boolean;
+}
+
+export function liveArtifactDto(
+  row: ArtifactRow,
+  access: SharedArtifactAccess,
+  caller: LiveDtoCaller,
+  now: Date = new Date(),
+): LiveArtifact {
+  const source = row.liveSource;
+  if (source === null)
+    return {
+      ...commonDto(row, access),
+      kind: 'live',
+      live: {
+        connected: false,
+        lastConnectedAt: null,
+        publicLinkOffForInactivityAt: null,
+        servedByCaller: false,
+      },
+    };
+  const connected = isLiveSourceConnected(source, now);
+  const servedByCaller =
+    caller.userId !== null && source.hostUserId === caller.userId;
+  return {
+    ...commonDto(row, access),
+    kind: 'live',
+    live: {
+      connected,
+      lastConnectedAt: connected
+        ? now.toISOString()
+        : (source.lastConnectedAt?.toISOString() ?? null),
+      publicLinkOffForInactivityAt:
+        source.publicLinkOffForInactivityAt?.toISOString() ?? null,
+      servedByCaller,
+      ...(servedByCaller && caller.desktop
+        ? {
+            source: {
+              deviceId: source.deviceId,
+              workspace:
+                source.workspaceKind === 'PROJECT'
+                  ? {
+                      kind: 'project' as const,
+                      projectId: source.workspaceId,
+                      taskId: source.taskId,
+                    }
+                  : {
+                      kind: 'bot' as const,
+                      botId: source.workspaceId,
+                      taskId: source.taskId,
+                    },
+              port: source.port,
+            },
+          }
+        : {}),
+    },
+  };
+}
+
+export function anyArtifactDto(
+  row: ArtifactRow,
+  access: SharedArtifactAccess,
+  caller: LiveDtoCaller,
+): AnySharedArtifact {
+  return isLiveRow(row)
+    ? liveArtifactDto(row, access, caller)
+    : artifactDto(row, access);
+}
+
+export function artifactDto(
+  row: ArtifactRow,
+  access: SharedArtifactAccess,
+): SharedArtifact {
+  const latest = row.revisions[0];
+  if (latest === undefined)
+    throw new Error('A shared artifact has no latest revision.');
+  return {
+    ...commonDto(row, access),
+    kind: kindFromDb(row.kind),
+    mediaType: asMediaType(latest.mediaType),
+    latestRevision: revisionDto(latest, access.manager),
+    revisionCount: row._count.revisions,
+  };
+}
+
 type Tx = Prisma.TransactionClient;
 
-/** The owner whose quota an artifact counts against. */
 export type QuotaOwner =
   | { readonly type: 'organization'; readonly id: number }
   | { readonly type: 'user'; readonly id: number };
@@ -394,14 +504,6 @@ export function quotaOwnerOf(row: {
   throw new Error('A shared artifact has no quota owner.');
 }
 
-/**
- * Takes the per-owner quota locks in the fixed order: organization rows by
- * ascending id, then user rows by ascending id. Among the user rows, the
- * acting account's own row is share-locked (unless it is also an owner), so
- * an account disable, which updates that row, either commits before the
- * write re-reads the caller or waits for the write to end. The artifact,
- * upload and grant rows are locked after this, in that order.
- */
 export async function lockOwners(
   tx: Tx,
   owners: readonly QuotaOwner[],
@@ -423,7 +525,6 @@ export async function lockOwners(
       SELECT id FROM organizations WHERE id IN (${Prisma.join(organizations)})
       ORDER BY id FOR UPDATE
     `);
-  // One row per statement keeps the ascending order across the two modes.
   for (const id of users) {
     await tx.$queryRaw(
       ownerUsers.has(id)
@@ -471,19 +572,10 @@ function sameOwner(a: ArtifactRow, b: ArtifactRow): boolean {
   );
 }
 
-/**
- * The write-path read of an existing artifact: read it unlocked to learn its
- * owner, take the owner locks (plus `extraOwners`), lock the artifact, then
- * re-read. Every write takes the owner locks, quota or not, so it serializes
- * with membership changes (see `lockedActor`). When a concurrent audience
- * move changed the owner, abort with a retryable conflict rather than
- * continue under the wrong owner's lock. A missing artifact is null.
- */
 export async function lockArtifactForWrite(
   tx: Tx,
   externalId: string,
   options: {
-    /** The acting account, share-locked with the owners (see `lockOwners`). */
     readonly actorUserId: number;
     readonly extraOwners?: (row: ArtifactRow) => readonly QuotaOwner[];
   },
@@ -503,16 +595,6 @@ export async function lockArtifactForWrite(
   return after;
 }
 
-/**
- * The caller re-read inside the write, after its owner locks. The caller's
- * memberships are first read before the transaction, and a departure can
- * commit while the write waits for a lock. Every organization or team
- * membership change locks its organization row first (CAN-5640), as an
- * organization artifact's owner lock does, and an account disable updates
- * the caller's user row, which `lockOwners` share-locks; so this read sees
- * any departure or disable that committed before the locks were granted. An
- * account that is no longer active is `not_found`, as a signed-out caller is.
- */
 export async function lockedActor(
   tx: Tx,
   actor: SharedArtifactActor,
@@ -522,7 +604,6 @@ export async function lockedActor(
   return { ...actor, viewer };
 }
 
-/** Bytes over the owner's retained revisions, read after its lock. */
 export async function ownerUsage(tx: Tx, owner: QuotaOwner): Promise<bigint> {
   const [row] = await tx.$queryRaw<{ used: bigint | null }[]>(
     owner.type === 'organization'
@@ -544,13 +625,11 @@ export function quotaFor(owner: QuotaOwner): bigint {
   );
 }
 
-/** Refuses with `quotaExceeded` when the owner's usage is over quota. */
 export async function enforceQuota(tx: Tx, owner: QuotaOwner): Promise<void> {
   if ((await ownerUsage(tx, owner)) > quotaFor(owner))
     throw refused('quotaExceeded');
 }
 
-/** The owner columns an audience resolves to, written together. */
 export interface ResolvedAudience {
   readonly ownerType: 'USER' | 'TEAM' | 'ORGANIZATION';
   readonly ownerUserId: number | null;
@@ -560,13 +639,6 @@ export interface ResolvedAudience {
   readonly allowPublicArtifactSharing: boolean;
 }
 
-/**
- * Resolves an audience input to owner columns. The caller must be a member
- * of the target team (and its organization) or organization, or an Owner or
- * Admin of the target's organization; otherwise `not_found`. A tombstoned
- * organization is `not_found`; a Personal organization is `invalid_argument`
- * (P12). `private` is the caller's own scope; P14 is the caller's check.
- */
 export async function resolveAudience(
   tx: Tx,
   viewer: SharedArtifactViewer,
@@ -649,11 +721,6 @@ export async function resolveAudience(
   }
 }
 
-/**
- * Whether two resolutions of one audience input name the same owner. A
- * resolution read again under the owner locks can only differ when the
- * caller lost the target (`not_found` first) or it moved meanwhile.
- */
 export function sameResolvedOwner(
   a: ResolvedAudience,
   b: ResolvedAudience,
@@ -673,7 +740,6 @@ export function quotaOwnerOfAudience(audience: ResolvedAudience): QuotaOwner {
 
 export type ShareEventAudienceValue = 'PUBLIC' | 'TEAM' | 'ORGANIZATION';
 
-/** The team or organization audience an artifact's owner is, if any. */
 export function scopedAudienceOf(row: {
   readonly ownerType: 'USER' | 'TEAM' | 'ORGANIZATION';
 }): ShareEventAudienceValue | null {
@@ -682,10 +748,6 @@ export function scopedAudienceOf(row: {
   return null;
 }
 
-/**
- * Writes share events in the instruction's transaction, so a replay writes
- * none (P10). Ids and enums only.
- */
 export async function recordShareEvents(
   tx: Tx,
   actor: SharedArtifactActor,
@@ -708,7 +770,6 @@ export async function recordShareEvents(
   });
 }
 
-/** The audiences active on a live artifact: its team/organization audience, and PUBLIC when the link is on. */
 export function activeAudiences(row: {
   readonly ownerType: 'USER' | 'TEAM' | 'ORGANIZATION';
   readonly isPublic: boolean;

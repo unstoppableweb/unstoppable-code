@@ -26,9 +26,6 @@ import {
   GUEST_LINK_MERGE_FAILED_EVENT,
   handleAnonymousAccountLink,
 } from '@/lib/auth-anonymous-link-hook';
-// Env-driven `auth`, not `authForRequest`: mobile flows build provider
-// callbacks that must match URLs already registered for the env switch, and
-// return bearer tokens rather than browser cookies.
 import { auth } from '@/lib/auth';
 import { resolveBrandById, resolveBrandFromHost } from '@/lib/brand';
 import { loggerFor } from '@/lib/logger';
@@ -47,7 +44,7 @@ import { consumeMobileOAuthRateLimit } from '@/lib/mobile/rate-limit';
 import { getRequestLog } from '@/lib/observability/request-context';
 import { prisma } from '@/lib/prisma';
 import { oauthStateVerificationIdentifier } from '@/lib/oauth-state-identifier';
-import { isUdMobileSignInOffered } from '@/lib/mobile/sign-in-options';
+import { isUdMobileSignInAccepted } from '@/lib/mobile/sign-in-options';
 import {
   createTwoFactorCookieValue,
   readCookieValue,
@@ -70,48 +67,10 @@ const MOBILE_FRONTEND_ORIGIN_PARAM = 'frontend_origin';
 export const MOBILE_OAUTH_CODE_TTL_MS = 2 * 60 * 1000;
 export const MOBILE_OAUTH_CODE_BYTES = 32;
 
-// The browser leg — oauth-start, the provider's own sign-in, oauth-complete —
-// is a human interaction: typing a provider password on a phone, fetching a
-// TOTP, tapping through a consent screen. It must not share the exchange-code
-// budget above, which covers a single app-to-server round trip. It did, and in
-// production a third of sign-in attempts never reached a token exchange, with
-// completions arriving three and four minutes after their start and failing on
-// a bare `invalid_flow`.
-//
-// Ten minutes is chosen so this is never the binding constraint. The real
-// ceiling is upstream and is ~5 minutes: `create-context.mjs` resolves
-// `storeStateStrategy` to `options.account?.storeStateStrategy || (options.database
-// ? 'database' : 'cookie')`, and `lib/auth.ts` supplies a Prisma adapter with no
-// override — so this app takes the **database** branch, where
-// `better-auth/dist/state.mjs` mints the state cookie with `maxAge: 300` and then
-// requires it back (`skipStateCookieCheck` is unset). Past 300s the provider
-// callback fails with `state_security_mismatch` and never reaches
-// `oauth-complete`. (The `maxAge: 600` in that same file belongs to the *cookie*
-// strategy, which this app does not use.)
-//
-// Consequence worth knowing before reading any dashboard: `browserLegMs` can
-// never exceed ~300s, because a slower leg is rejected upstream. The 5-10 minute
-// band is the worst experience in the system — a generic web error page, no deep
-// link back to the app, no telemetry — and closing it means an
-// `onAPIError.errorURL` or a longer state-cookie lifetime, not a change here.
-//
-// Trade-off: flow rows also live 5x longer before the opportunistic reaper in
-// `resolveMobileOAuthStart` can collect them, and that reaper plus the one in
-// `exchangeMobileOAuthCode` are the only things that delete from this table —
-// there is no scheduled sweeper. Immaterial at current volume (tens of starts a
-// day), but the steady-state count of abandoned rows scales with this constant.
 export const MOBILE_OAUTH_BROWSER_LEG_TTL_MS = 10 * 60 * 1000;
 
-// The 2FA challenge gives the user time to open their authenticator and enter a
-// code, so it outlives the 2-minute exchange-code window — but stays within
-// Better Auth's 10-minute temporary two-factor cookie lifetime.
 export const MOBILE_OAUTH_TWO_FACTOR_CHALLENGE_TTL_MS = 5 * 60 * 1000;
 
-// PKCE (RFC 7636), S256 only. An S256 challenge is the base64url SHA-256 of the
-// verifier: exactly 43 characters of the base64url alphabet. The verifier is
-// 43–128 characters of the unreserved set. Binding the exchange code to an
-// app-held verifier stops another app that intercepts the callback from
-// redeeming its exchange code (RFC 8252 §8.1).
 const PKCE_CHALLENGE_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const PKCE_VERIFIER_PATTERN = /^[A-Za-z0-9._~-]{43,128}$/;
 
@@ -120,50 +79,10 @@ const MOBILE_DEEP_LINK_PATHS = new Set(['', '/', '/done']);
 const MOBILE_OAUTH_ENCRYPTION_INFO = 'mobile-oauth-session-token';
 const ALLOWED_FORWARDED_PROTOCOLS = new Set(['http', 'https']);
 
-// Server-issued nonce that binds oauth-complete to the browser session that ran
-// oauth-start. Set as an httpOnly, SameSite=Lax cookie at start and required
-// back (matching the flow's stored hash) at complete. An attacker who initiates
-// a flow cannot plant this cookie in a victim's browser, so a CSRFed browser
-// cannot complete an attacker-initiated flow and hand over the victim's token.
 export const MOBILE_OAUTH_NONCE_COOKIE = 'mobile_oauth_nonce';
 const MOBILE_OAUTH_NONCE_COOKIE_PATH = '/api/mobile';
 
-/**
- * Per-flow name for the browser-nonce cookie.
- *
- * One fixed cookie name made concurrent attempts mutually destructive: a second
- * `oauth-start` overwrote the first flow's nonce, so a user who tapped sign-in
- * again while the original tab was still open could never complete the original
- * attempt — the retry silently burned it. Deriving the name from the flow's
- * start code gives every attempt its own cookie. The name is not a secret (the
- * start code already travels in the callback URL); the cookie *value* remains
- * the secret checked against the flow's stored hash.
- *
- * The trade-off is that each abandoned attempt leaves its own cookie until the
- * browser leg expires, where one shared name self-pruned. They are `Path`-scoped
- * to `/api/mobile` and ~79 bytes each (19-char prefix + 16 hex + `=` + 43-char
- * value), so reaching nginx's default 8 KB header buffer takes on the order of a
- * hundred abandoned starts inside one ten-minute window.
- *
- * Nothing structurally caps that today, and the honest statement of the gap is:
- * `oauth-start` is an unauthenticated GET and is **not** rate limited
- * (`consumeMobileOAuthRateLimit` guards only the token exchange), and only the
- * *provider-side* cancel is cleaned up eagerly, by `resolveMobileOAuthError`.
- * Every other abandonment — closing the tab, losing the network, or just
- * re-tapping sign-in — waits out the full TTL. The consequences stay
- * self-inflicted and self-healing, since the request that would break first is
- * that same browser's own `oauth-complete`, and it recovers on its own within
- * ten minutes.
- *
- * A real cap without new infrastructure is to evict at `oauth-start`: read the
- * inbound `Cookie` header and expire all but the newest few
- * `mobile_oauth_nonce_*`. It is deliberately not done here because cookie
- * ordering in that header is not specified, so "newest" needs a timestamp the
- * cookie does not currently carry — a design change, not a one-liner.
- */
 export function mobileOAuthNonceCookieName(startCode: string): string {
-  // Domain-separated so this never becomes a truncated copy of the row's
-  // `startCodeHash` unique key; the two uses must be free to diverge.
   return `${MOBILE_OAUTH_NONCE_COOKIE}_${hashApiKey(
     `nonce-cookie:${startCode}`,
   ).slice(0, 16)}`;
@@ -196,40 +115,6 @@ type MobileOAuthCompleteOutcome =
   | 'completion_race'
   | 'provider_error';
 
-/**
- * The one server-side record of which completion branch ran.
- *
- * `oauth-complete` answers every outcome with the same 302 and puts the reason
- * only in the deep link handed to the browser, so the access log cannot tell a
- * successful sign-in from an expired flow — failures were only inferable from a
- * completion with no follow-up token exchange. `browserLegMs` is how long the
- * human leg actually took, which is what shows whether the deadline is set
- * sanely. Never log the start code, the nonce, the session token, or the user.
- *
- * Emitted through `getRequestLog()`, not the module logger, so the line carries
- * the `requestId` its `mobileRoute` wrapper already stamps on
- * `mobile.request_received`/`_succeeded` and the three can be joined. Outside a
- * request context (unit tests, direct service calls) that falls back to the
- * module logger, so callers need no changes.
- *
- * Covers the completion path plus the provider-cancel path in
- * `resolveMobileOAuthError`, which has no flow row to measure and so reports no
- * `browserLegMs`.
- *
- * It does NOT cover a Better Auth `parseState` failure — notably its own
- * ten-minute state expiry (`better-auth/dist/state.mjs`) and `state_not_found`.
- * Both redirect to `onAPIError?.errorURL || ${baseURL}/error` — the expiry via
- * the catch in `dist/oauth2/state.mjs`, `state_not_found` via
- * `dist/api/routes/callback.mjs` — never to this flow's `errorCallbackURL`, and
- * `lib/auth.ts` sets no `onAPIError.errorURL` — so the user is left on a generic web
- * error page with no deep link back to the app and no line here. Under this
- * app's database state strategy that boundary is ~5 minutes, not the browser-leg
- * TTL — see `MOBILE_OAUTH_BROWSER_LEG_TTL_MS`. Read any outcome distribution as
- * a floor, not a census.
- *
- * `provider_error` in particular is emitted with no validation at all (see
- * `resolveMobileOAuthError`), so it is forgeable by an unauthenticated caller.
- */
 function logCompleteOutcome(
   outcome: MobileOAuthCompleteOutcome,
   flowCreatedAt?: Date | null,
@@ -247,13 +132,6 @@ function logCompleteOutcome(
     metadata.providerError = providerError;
   }
   const log = getRequestLog();
-  // A user backing out is routine, and it is the most common abandonment — at
-  // warn it would be the loudest line in this namespace and would trip alerting
-  // keyed on severity >= WARNING. A genuine provider fault still warns.
-  //
-  // Compared case-sensitively on purpose: RFC 6749 §4.1.2.1 defines the literal
-  // as lowercase and both providers emit it that way, and a hypothetical
-  // `Access_Denied` fails safe here (warn instead of info).
   const routine =
     outcome === 'completed' ||
     outcome === 'two_factor_required' ||
@@ -281,10 +159,6 @@ function isSupportedProvider(
   );
 }
 
-/**
- * A known social provider this deployment hasn't configured, so it isn't
- * registered (CAN-7959). UD has its own availability check below.
- */
 function isUnconfiguredSocialProvider(
   provider: SocialProviderId | UdProviderId,
 ): boolean {
@@ -298,12 +172,6 @@ interface MobileRedirectPolicy {
   appLinkHost: string | null;
 }
 
-// The custom callback scheme is the active brand's `internalName`. It remains
-// accepted on allowlisted hosts while iOS releases depend on it; production
-// Android releases use the claimed HTTPS URL instead. Remove custom-scheme
-// acceptance on those hosts once iOS Universal Links replace that dependency.
-// The claimed URL must use the same allowlisted host that received this request
-// so staging and production flows cannot cross.
 function resolveMobileRedirectPolicy(
   request: Request,
 ): MobileRedirectPolicy | null {
@@ -313,9 +181,6 @@ function resolveMobileRedirectPolicy(
     : request.headers.get('host');
   const host = hostHeader?.toLowerCase().replace(/:\d+$/, '') ?? null;
   const appLinkBrand = resolveAndroidAppLinkBrand(host);
-  // The retired production hostname is no longer a general serving host, but
-  // shipped Android clients still return through its explicitly allowlisted
-  // `/api/mobile/**` routes during the compatibility window.
   const brand =
     resolveBrandFromHost(hostHeader) ??
     (appLinkBrand ? resolveBrandById(appLinkBrand.id) : null);
@@ -327,11 +192,6 @@ function resolveMobileRedirectPolicy(
   };
 }
 
-// Result params the server appends to the deep link. The app-supplied redirect
-// must not carry any of them — compared case-insensitively so a variant like
-// `Token=` cannot slip a value past the check that a case-insensitive native
-// parser would then read as the real `token`. Other app params (e.g. `source`)
-// are still allowed and preserved.
 const RESERVED_DEEP_LINK_PARAMS = new Set([
   'token',
   'code',
@@ -354,9 +214,6 @@ function parseAllowedRedirect(
 ): URL | null {
   try {
     const url = new URL(redirect);
-    // Reject userinfo and fragment outright: app callbacks never use them, and
-    // each is a place an attacker could smuggle a value the native parser
-    // consumes past a query-only guard.
     if (
       url.username !== '' ||
       url.password !== '' ||
@@ -400,8 +257,6 @@ function appendDeepLinkResult(
   return url.toString();
 }
 
-// Same guard as appendDeepLinkResult but sets several result params in one pass
-// (the two-factor deep link carries both `error` and `challenge`).
 function appendDeepLinkResults(
   target: string,
   entries: ReadonlyArray<readonly [string, string]>,
@@ -437,8 +292,6 @@ function forwardSetCookies(from: Headers, to: Headers): void {
   }
 }
 
-// Secure is only added over HTTPS so local http development still receives the
-// cookie; production always serves the mobile endpoints over HTTPS.
 function mobileNonceCookiePath(request: Request): string {
   if (resolveDelegatedLegacyFrontendOrigin(request)) {
     const backendBase = resolveBackendApiBase();
@@ -462,11 +315,6 @@ function nonceCookieAttributes(request: Request): string[] {
   return attributes;
 }
 
-// Deliberately the browser-leg TTL and not the ~300s upstream ceiling. Pinning
-// the cookie to 300s would halve the worst-case accumulation, but it would make
-// this cookie the binding constraint the moment that upstream limit is raised
-// (e.g. via `account.skipStateCookieCheck`) — the exact thing the 10-minute row
-// TTL is chosen to avoid. Revisit together with the eviction cap, not alone.
 function buildNonceCookie(
   request: Request,
   name: string,
@@ -485,8 +333,6 @@ function clearNonceCookie(request: Request, name: string): string {
   );
 }
 
-// Clears this flow's cookie plus the pre-per-flow fixed name, so a cookie left
-// by an older release cannot outlive the flow it belonged to.
 function clearNonceCookies(request: Request, startCode: string): string[] {
   return [
     clearNonceCookie(request, mobileOAuthNonceCookieName(startCode)),
@@ -497,9 +343,6 @@ function clearNonceCookies(request: Request, startCode: string): string[] {
 function readBrowserNonce(request: Request, startCode: string): string | null {
   return (
     readCookieValue(request, mobileOAuthNonceCookieName(startCode)) ??
-    // Flows started before per-flow names shipped still carry the fixed name.
-    // Those cookies expire with the browser leg, so this fallback can be
-    // dropped a release after deploy.
     readCookieValue(request, MOBILE_OAUTH_NONCE_COOKIE)
   );
 }
@@ -727,9 +570,6 @@ function decryptSessionToken(value: string): string {
   }
 
   const [ivValue, tagValue, ciphertextValue] = parts;
-  // Resolve the key outside the try: a missing/misconfigured BETTER_AUTH_SECRET
-  // must surface as a real 500, not be swallowed by the catch below and
-  // misreported as an ordinary expired/replayed code.
   const key = encryptionKey();
   try {
     const decipher = createDecipheriv(
@@ -764,13 +604,6 @@ function verifierMatchesChallenge(
   return derived.length === stored.length && timingSafeEqual(derived, stored);
 }
 
-/**
- * Issues a 2FA proof bound to the freshly minted bearer session token so that
- * mobile bearer requests can satisfy the shared two-factor gate, which
- * otherwise reads the proof only from cookies. Only 2FA-enabled users need it;
- * the completion flow already proved 2FA for this session before the token was
- * stored, so the presence of a stored token is the 2FA-satisfied evidence.
- */
 async function mintMobileTwoFactorProof(
   userId: number | null,
   token: string,
@@ -802,9 +635,6 @@ function isHttpsUrl(value: string): boolean {
   }
 }
 
-// Provider OAuth error codes are short slugs (e.g. `access_denied`). Anything
-// outside that shape is collapsed to a generic code so no unexpected value is
-// reflected into the app deep link.
 function sanitizeProviderError(value: string | null): string {
   return value && /^[a-z0-9_]{1,64}$/i.test(value) ? value : 'provider_error';
 }
@@ -863,34 +693,6 @@ export async function resolveMobileProviderErrorCallback(
   }
 }
 
-/**
- * Starts a social OAuth flow from inside the mobile in-app browser session.
- *
- * Better Auth sets a CSRF `state` cookie when a social sign-in is initiated and
- * requires it back on the provider callback. If the native app makes the
- * initiating POST itself, that cookie lands in the app's HTTP jar, not the
- * browser that completes the flow. By initiating here and 302-ing the browser
- * to the provider, the state cookie is set in the same browser session that
- * handles the callback.
- *
- * The caller must pass a PKCE `code_challenge` query param: the base64url
- * SHA-256 (S256) of an app-held `code_verifier`. It is stored with the flow and
- * later required by `exchangeMobileOAuthCode`, binding the one-time exchange
- * code to the app that started the flow (RFC 8252 §8.1).
- *
- * A server-issued browser nonce is also set here as an httpOnly, SameSite=Lax
- * cookie (hash stored with the flow) and required back at
- * `resolveMobileOAuthComplete`, binding completion to this browser session so a
- * CSRFed logged-in browser cannot complete an attacker-initiated flow. The
- * cookie is named per flow (`mobileOAuthNonceCookieName`) so starting a second
- * attempt cannot overwrite the nonce of one still in flight.
- *
- * Play-distributed Android releases use a claimed HTTPS App Link, binding the
- * redirect to the Play-signed app. Platforms/builds that still use the custom
- * URI scheme retain RFC 8252 §8.1's same-scheme app limitation; PKCE prevents
- * an interceptor from redeeming another app's code, but does not authenticate
- * an app that initiates its own flow.
- */
 export async function resolveMobileOAuthStart(
   request: Request,
 ): Promise<Response> {
@@ -933,7 +735,7 @@ export async function resolveMobileOAuthStart(
   }
 
   if (provider === UD_PROVIDER_ID) {
-    if (!isUdMobileSignInOffered()) {
+    if (!isUdMobileSignInAccepted()) {
       return deepLinkResponse(
         appendDeepLinkResult(
           redirectUrl.toString(),
@@ -945,17 +747,11 @@ export async function resolveMobileOAuthStart(
     }
   }
 
-  // Opportunistic reaper: delete flow rows past their TTL — including any that
-  // stored an encrypted session token but were never redeemed — so the table
-  // cannot grow without bound and stale ciphertext does not linger. Bounded and
-  // indexed on `expires_at`; a failure here must not block a new sign-in.
   try {
     await prisma.mobileOAuthCode.deleteMany({
       where: { expiresAt: { lt: new Date() } },
     });
-  } catch {
-    // Best-effort cleanup only; continue starting the flow.
-  }
+  } catch {}
 
   const startCode = generateCode();
   const browserNonce = generateCode();
@@ -979,9 +775,6 @@ export async function resolveMobileOAuthStart(
     'oauth-complete',
     callbackParams,
   );
-  // `flow` rides along so the cancel path can clear this attempt's nonce cookie
-  // and report an outcome. Same exposure as `callbackURL` above, which already
-  // carries the start code in the clear.
   const errorParams = new URLSearchParams({
     flow: startCode,
     redirect: redirectUrl.toString(),
@@ -995,8 +788,6 @@ export async function resolveMobileOAuthStart(
 
   let res: Response;
   try {
-    // UD's generic OAuth provider is a Better Auth social provider since 1.7,
-    // so every provider shares the same browser cookies and mobile contract.
     res = await auth.api.signInSocial({
       body: { provider, callbackURL, errorCallbackURL },
       headers: buildCleanAuthHeaders(request),
@@ -1040,11 +831,6 @@ interface MintedExchangeCode {
   expiresAt: Date;
 }
 
-// Shared by createMobileExchangeCode and resolveMobileOAuthComplete: generates
-// the single-use exchange code, its lookup hash, the encrypted session token,
-// and its expiry — the exact fields exchangeMobileOAuthCode later reads back.
-// `now` is always the caller's already-computed timestamp (never a fresh
-// `Date()` here) so completedAt/expiresAt stay derived from one instant.
 function mintExchangeCode(sessionToken: string, now: Date): MintedExchangeCode {
   const code = generateCode();
   return {
@@ -1055,27 +841,6 @@ function mintExchangeCode(sessionToken: string, now: Date): MintedExchangeCode {
   };
 }
 
-/**
- * Mints a single-use exchange code and persists a fresh, already-completed
- * `mobileOAuthCode` row that `exchangeMobileOAuthCode` can redeem — the same
- * encryption, `hashApiKey(code)` keying, and row shape the browser-redirect
- * flow (`resolveMobileOAuthComplete`) produces, for callers with no separate
- * browser "start" leg (e.g. a native id-token sign-in that verifies the user
- * in one shot).
- *
- * `startCodeHash` and `redirectUri` are NOT NULL/unique columns on the shared
- * table but describe the browser flow only; nothing looks this row up by
- * either, so `startCodeHash` gets a random, never-distributed value purely to
- * satisfy the unique constraint and `redirectUri` is left empty.
- *
- * `userId` is required and always persisted on the row (matching every other
- * write path in this file) so `exchangeMobileOAuthCode`'s
- * `mintMobileTwoFactorProof` can re-derive a fresh two-factor proof from live
- * user state at exchange time when the account turns out to have 2FA
- * enabled. Callers must run their own two-factor gate before minting a code
- * this way — a 2FA-enabled account that has not cleared the gate should get
- * `createMobileTwoFactorChallenge` instead.
- */
 export async function createMobileExchangeCode(input: {
   codeChallenge: string;
   sessionToken: string;
@@ -1098,15 +863,6 @@ export async function createMobileExchangeCode(input: {
   return minted.code;
 }
 
-/**
- * Completes the browser-side OAuth callback by issuing a short-lived,
- * single-use code to the native app. The reusable Better Auth bearer token is
- * returned only from `exchangeMobileOAuthCode`, never in the deep-link URL.
- *
- * Requires the browser-nonce cookie set at `resolveMobileOAuthStart` to match
- * the flow's stored hash before reading the session, so only the browser that
- * started the flow can complete it.
- */
 export async function resolveMobileOAuthComplete(
   request: Request,
 ): Promise<Response> {
@@ -1122,8 +878,6 @@ export async function resolveMobileOAuthComplete(
     return new Response('Invalid redirect target', { status: 400 });
   }
 
-  // Every rejection below answers with the same opaque `invalid_flow`; only the
-  // log distinguishes them.
   const invalidFlowResponse = (): Response =>
     deepLinkResponse(
       appendDeepLinkResult(
@@ -1156,20 +910,11 @@ export async function resolveMobileOAuthComplete(
     return invalidFlowResponse();
   }
 
-  // Bind completion to the browser that started the flow. Without the matching
-  // nonce cookie this is a request that never ran oauth-start in this browser
-  // (e.g. a CSRFed logged-in victim), so it must not read the session or mint an
-  // exchange code. Checked before any session work and without consuming the
-  // flow, so a stray request cannot burn a legitimate in-flight flow.
   const browserNonce = readBrowserNonce(request, startCode);
   if (!browserNonce) {
     logCompleteOutcome('nonce_missing', flow.createdAt);
     return invalidFlowResponse();
   }
-  // The null-hash branch shares this outcome deliberately: `browserNonceHash` is
-  // nullable only because the column was added after the table, and
-  // `resolveMobileOAuthStart` always sets it — so no row reachable from here can
-  // have a null. Splitting it would add an outcome that can never be observed.
   if (
     !flow.browserNonceHash ||
     !browserNonceMatches(browserNonce, flow.browserNonceHash)
@@ -1184,8 +929,6 @@ export async function resolveMobileOAuthComplete(
       where: { id: flow.id, completedAt: null },
       data: { completedAt: now },
     });
-    // Zero rows means a concurrent request already completed this flow, so
-    // `no_session` would misreport why nothing was burned.
     logCompleteOutcome(
       burned.count === 1 ? 'no_session' : 'completion_race',
       flow.createdAt,
@@ -1200,12 +943,6 @@ export async function resolveMobileOAuthComplete(
     );
   }
 
-  // Run the two-factor gate for every user, regardless of account status.
-  // hasSatisfiedTwoFactorGate already passes users without 2FA, so this only
-  // blocks 2FA-enabled accounts that have not cleared the second factor. Gating
-  // on `status === 'ACTIVE'` let a PENDING/INACTIVE 2FA-enabled user mint a
-  // bearer token — and, at exchange, a session-bound 2FA proof — with no
-  // second-factor challenge.
   if (!hasSatisfiedTwoFactorGate({ requestOrHeaders: request, user })) {
     return issueMobileTwoFactorChallenge({
       request,
@@ -1282,11 +1019,6 @@ interface MintedTwoFactorChallenge {
   expiresAt: Date;
 }
 
-// Shared by createMobileTwoFactorChallenge and issueMobileTwoFactorChallenge:
-// generates the single-use 2FA challenge, its lookup hash, the encrypted
-// session token, and its expiry — the exact fields verifyMobileTwoFactor later
-// reads back. `now` is always the caller's already-computed timestamp, the
-// same convention mintExchangeCode uses.
 function mintTwoFactorChallenge(
   sessionToken: string,
   now: Date,
@@ -1302,20 +1034,6 @@ function mintTwoFactorChallenge(
   };
 }
 
-/**
- * Mints a single-use two-factor challenge and persists a fresh,
- * already-completed `mobileOAuthCode` row that `verifyMobileTwoFactor` can
- * redeem — the same encryption, `hashApiKey(challenge)` keying, and row shape
- * `issueMobileTwoFactorChallenge` produces for the browser-redirect flow, for
- * callers with no separate browser "start" leg (e.g. a native id-token
- * sign-in whose account requires 2FA). Mirrors `createMobileExchangeCode`'s
- * insert-only row shape: a random unused `startCodeHash` and empty
- * `redirectUri`.
- *
- * `userId` is required: `verifyMobileTwoFactor` only promotes a challenge row
- * that carries a numeric `userId`, so an ownerless row could never be
- * verified.
- */
 export async function createMobileTwoFactorChallenge(input: {
   codeChallenge: string;
   sessionToken: string;
@@ -1338,16 +1056,6 @@ export async function createMobileTwoFactorChallenge(input: {
   return minted.challenge;
 }
 
-/**
- * Issues a single-use two-factor challenge for a 2FA-enabled account whose OAuth
- * completion has not satisfied the gate. Rather than only burning the flow, the
- * already-minted Better Auth session token is stashed (encrypted) behind a
- * challenge so the Flutter client can submit a TOTP/backup code to
- * `verifyMobileTwoFactor`, which promotes this row to a normal exchange code.
- * `completedAt` still burns the start code (single-use, as before) and satisfies
- * the exchange's `completedAt` requirement; the verify step re-gates the row on
- * `challengeCodeHash` + `exchangeCodeHash == null`.
- */
 async function issueMobileTwoFactorChallenge(input: {
   request: Request;
   redirectUrl: URL;
@@ -1429,32 +1137,6 @@ async function issueMobileTwoFactorChallenge(input: {
   );
 }
 
-/**
- * Translates a Better Auth provider error/cancellation into the app deep link.
- * Better Auth redirects here (the flow's `errorCallbackURL`) with `?error=...`
- * when the OAuth callback fails, so the native app receives the outcome through
- * its validated app callback instead of a stranded web error page.
- *
- * This is the most common abandonment path — a user backing out at the provider
- * consent screen — so it also clears the attempt's nonce cookie and reports an
- * outcome. Without that, the dominant source of both cookie accumulation and
- * "starts that never came back" would be the one path leaving no trace.
- *
- * The flow is not burned here: no session was established, nothing was minted,
- * and the row expires with the browser leg. `flow` is deliberately not validated
- * (no lookup), which is what keeps this synchronous — so the cleanup is confined
- * to the cookie whose name is *derived from that same `flow`*. Clearing that is
- * harmless: the caller has to name the cookie it wants cleared, and the worst
- * case is clearing one in its own browser.
- *
- * It must NOT clear the shared legacy name. `redirect` only has to be the public
- * app scheme, so any cross-origin top-level navigation reaches this handler, and
- * `SameSite=Lax` governs cookie *sending*, not `Set-Cookie` on a first-party
- * navigation. Clearing a name not derived from `flow` would therefore let a
- * crafted link kill an unrelated in-flight sign-in in a victim's browser. The
- * legacy name is only cleared from `resolveMobileOAuthComplete`, where the flow
- * row was fetched and its nonce verified first.
- */
 export function resolveMobileOAuthError(request: Request): Response {
   const redirectPolicy = resolveMobileRedirectPolicy(request);
   if (!redirectPolicy) {
@@ -1468,9 +1150,6 @@ export function resolveMobileOAuthError(request: Request): Response {
   }
 
   const providerError = sanitizeProviderError(params.get('error'));
-  // Older flows were started before `errorCallbackURL` carried the flow, so they
-  // produce no cleanup and no outcome line at all, and expire on their own.
-  // Self-resolving once the rollout window passes.
   const startCode = params.get('flow');
   if (startCode) {
     logCompleteOutcome('provider_error', undefined, providerError);
@@ -1489,21 +1168,6 @@ export function resolveMobileOAuthError(request: Request): Response {
   );
 }
 
-/**
- * Redeems the one-time exchange code for the Better Auth bearer token. Requires
- * the PKCE `codeVerifier` whose S256 hash matches the `code_challenge` supplied
- * at `resolveMobileOAuthStart`; a code intercepted from the `canopy://` deep
- * link is useless without the app-held verifier. A wrong or absent verifier is
- * rejected without consuming the code.
- *
- * For 2FA-enabled users it also returns a `twoFactorProof` bound to the bearer
- * token; the client sends it back via the `x-two-factor-verified` header so
- * bearer requests satisfy the shared two-factor gate.
- *
- * `presentedAuthorization` is the `Authorization` header the app sent with the
- * exchange. When it is a guest bearer, the guest is merged into the account
- * that just signed in. See {@link mergePresentedGuest}.
- */
 export async function exchangeMobileOAuthCode(input: {
   code: string;
   codeVerifier: string;
@@ -1519,9 +1183,6 @@ export async function exchangeMobileOAuthCode(input: {
   const row = await prisma.mobileOAuthCode.findUnique({
     where: { exchangeCodeHash: hashApiKey(code) },
   });
-  // Verify PKCE before consuming so an intercepted code that arrives without
-  // the matching verifier is rejected without burning the legitimate app's
-  // one-time code.
   if (
     !row ||
     row.consumedAt ||
@@ -1540,9 +1201,6 @@ export async function exchangeMobileOAuthCode(input: {
       consumedAt: null,
       expiresAt: { gt: now },
     },
-    // Clear the ciphertext on consume so a redeemed row no longer retains a
-    // decryptable session token at rest. The decrypt below uses the in-memory
-    // value read before this update, so nulling the column is safe here.
     data: { consumedAt: now, sessionTokenCiphertext: null },
   });
   if (consumed.count !== 1) {
@@ -1567,19 +1225,6 @@ export async function exchangeMobileOAuthCode(input: {
   return twoFactorProof ? { token, twoFactorProof } : { token };
 }
 
-/**
- * Merges a mobile guest into the account it signed in to (CAN-2872). Every
- * mobile sign-in (the browser OAuth leg, native Apple, and the 2FA challenge)
- * ends in the code exchange, and the exchange is the only one of those requests
- * that carries the app's guest bearer: the browser leg runs in the system
- * browser, and native Apple builds clean headers. So the anonymous plugin's
- * `onLinkAccount` never sees a mobile guest, and the merge happens here instead.
- *
- * Runs after the code is consumed, and fail-open like the browser's link hook,
- * which owns the transaction and logging: a merge that did not happen costs the
- * guest their throwaway work, while failing the exchange would cost them the
- * sign-in. A real (non-guest) or dead bearer is ignored.
- */
 async function mergePresentedGuest(
   presentedAuthorization: string | null | undefined,
   realUserId: number | null,
@@ -1597,8 +1242,6 @@ async function mergePresentedGuest(
       return;
     }
     guestUserId = presented.user.id;
-    // A guest can drive the OAuth legs itself, so the code's owner may be a
-    // guest too. Only a real account receives a guest.
     const target = await prisma.user.findUnique({
       where: { id: realUserId },
       select: { isAnonymous: true },
@@ -1624,11 +1267,6 @@ export interface MobileTwoFactorVerifyResult {
   code: string;
 }
 
-// Verifies a TOTP or backup code for the challenge's user via Better Auth,
-// replaying the stashed full session token as a bearer so Better Auth resolves
-// the user without the temporary two-factor cookie (which bearer clients never
-// receive). Returns false for an invalid code or an unusable session; a bad
-// session surfaces as a non-ok response (asResponse), not a throw.
 async function verifyTwoFactorForBearer(
   token: string,
   code: string,
@@ -1659,16 +1297,6 @@ async function verifyTwoFactorForBearer(
   return backupResponse.ok;
 }
 
-/**
- * Redeems a two-factor challenge issued by `resolveMobileOAuthComplete` for a
- * 2FA-enabled user. Verifies the submitted TOTP/backup code server-side against
- * the stashed session (no temporary 2FA cookie required) and, on success,
- * promotes the row to a fresh single-use exchange code the client feeds into
- * `exchangeMobileOAuthCode`. The PKCE verifier is required here too, so a
- * co-installed app that intercepted the challenge deep link cannot even attempt
- * codes. Attempts are rate-limited per challenge (never per IP: mobile clients
- * share carrier-grade NAT egress).
- */
 export async function verifyMobileTwoFactor(input: {
   challenge: string;
   code: string;
@@ -1687,8 +1315,6 @@ export async function verifyMobileTwoFactor(input: {
   const row = await prisma.mobileOAuthCode.findUnique({
     where: { challengeCodeHash },
   });
-  // Reject before touching Better Auth if the challenge is unknown, already
-  // promoted/consumed, expired, or its PKCE verifier does not match the flow.
   if (
     !row ||
     row.exchangeCodeHash ||
@@ -1880,21 +1506,10 @@ interface AppleNativeSignInBody {
   name?: string;
 }
 
-// Upper bounds on the untrusted request body. `identity_token` is a JWT
-// (Apple's own tend to run a few hundred bytes, but multi-key chains can grow
-// it further) and `nonce` is the caller-generated RAW nonce (the client sends
-// Apple its SHA-256 hash and forwards the raw value here — see
-// `signInWithAppleNative`), so both get generous but finite ceilings; `name` is
-// persisted to `User.name` via Better Auth and only ever needs to hold a
-// display name.
 const MOBILE_APPLE_NATIVE_MAX_IDENTITY_TOKEN_LENGTH = 4096;
 const MOBILE_APPLE_NATIVE_MAX_NONCE_LENGTH = 256;
 const MOBILE_APPLE_NATIVE_MAX_NAME_LENGTH = 200;
 
-// Validates and normalizes the mobile client's request body. `code_challenge`
-// must be a well-formed S256 PKCE challenge; `name` is optional because Apple
-// only ever includes the user's name on the very first authorization for a
-// given app, so most requests omit it.
 function parseAppleNativeSignInBody(
   value: unknown,
 ): AppleNativeSignInBody | null {
@@ -1931,38 +1546,11 @@ function parseAppleNativeSignInBody(
   };
 }
 
-// Verifies the Apple identity token via Better Auth's native sign-in path and
-// returns the freshly minted bearer session token, or null on any failure
-// (invalid/expired/unverifiable token, nonce mismatch, or any other Better
-// Auth error). Every failure collapses to the same null result so the caller
-// can respond with a single generic 401 that never echoes internal details.
-//
-// Nonce binding: Better Auth's Apple provider compares the token's readable
-// `nonce` claim to the value passed here with a plain string equality and no
-// re-hash (`@better-auth/core` social-providers/apple.ts). The mobile client
-// therefore sends Apple `sha256(rawNonce)` (which Apple echoes into the claim
-// verbatim) and forwards us the RAW nonce; we hash it here to reconstruct the
-// claim value. Because only the hash ever rides inside the identity token, an
-// attacker who captures the token cannot recover the raw preimage to replay it
-// against this endpoint. (This does not defend a full-request capture that also
-// grabs the raw nonce — closing that would require a server-issued single-use
-// nonce; see docs/planning/2026-07-14-mobile-siwa/design.md.)
-//
-// Apple only returns the user's name on the very first authorization; the
-// mobile client is expected to capture it then and forward it as `name` on
-// this call so it can be attached to the new account. Passing only
-// `firstName` (never `lastName`) is deliberate: the Apple provider's
-// `getUserInfo` joins `${firstName} ${lastName}`.trim(), so putting the whole
-// display name in `firstName` reproduces it exactly without guessing where to
-// split a multi-word name.
 async function signInWithAppleNative(
   body: AppleNativeSignInBody,
   request: Request,
 ): Promise<string | null> {
   try {
-    // Hash the forwarded raw nonce to match the token's `sha256(rawNonce)`
-    // claim (see the nonce-binding note above). Default utf8 encoding matches
-    // the client's `sha256(utf8(rawNonce))` hex.
     const nonceHash = createHash('sha256').update(body.nonce).digest('hex');
     const result = await auth.api.signInSocial({
       body: {
@@ -1980,11 +1568,6 @@ async function signInWithAppleNative(
       ? result.token
       : null;
   } catch (error) {
-    // Diagnostics only, never secrets: this is the only server-side signal for
-    // account-linking refusals, Apple JWKS outages, and audience/bundle-id
-    // mismatches, all of which otherwise vanish into the uniform client-facing
-    // 401 below. Log only the error's own name/message — never the identity
-    // token, session token, request body, headers, or response.
     logger.error('Apple native sign-in failed', {
       errorName: error instanceof Error ? error.name : 'UnknownError',
       errorMessage: error instanceof Error ? error.message : String(error),
@@ -1993,32 +1576,9 @@ async function signInWithAppleNative(
   }
 }
 
-/**
- * Resolves the iOS-only native "Sign in with Apple" endpoint: the mobile app
- * runs Apple's on-device `ASAuthorizationController` flow and posts the
- * resulting identity token here directly (no browser leg, unlike
- * `resolveMobileOAuthStart`/`resolveMobileOAuthComplete`).
- *
- * Flow: rate limit → validate body → verify the id token with Better Auth
- * (`auth.api.signInSocial`, which checks the JWT signature against Apple's
- * JWKS plus audience) → load the fresh Canopy user for the new bearer session
- * → the shared two-factor gate. A 2FA-enabled account gets a
- * `createMobileTwoFactorChallenge` challenge instead of a code, mirroring the
- * browser flow's `issueMobileTwoFactorChallenge`; otherwise a
- * `createMobileExchangeCode` exchange code is minted directly. The reusable
- * Better Auth bearer token itself is never returned here — only from
- * `exchangeMobileOAuthCode`/`verifyMobileTwoFactor`, exactly like the
- * browser-redirect flow.
- *
- * Every response — success, 2FA-required, and every error — sets
- * `Cache-Control: no-store` and never includes the Apple identity token or the
- * bearer session token.
- */
 export async function resolveMobileAppleNative(
   request: Request,
 ): Promise<Response> {
-  // Unset `APPLE_CLIENT_ID` leaves Apple unregistered (CAN-7959): answer
-  // before reading the body or spending the caller's rate limit.
   if (!isAppleSignInConfigured()) {
     return mobileAppleNativeJsonError(404, 'Apple login is not available');
   }
@@ -2045,18 +1605,11 @@ export async function resolveMobileAppleNative(
     );
   }
 
-  // Opportunistic reaper: same best-effort cleanup as resolveMobileOAuthStart.
-  // A pure native Sign in with Apple user never runs the browser "start" leg,
-  // so without this call here the table would never be reaped for that
-  // traffic. Bounded and indexed on `expires_at`; a failure here must not
-  // block a sign-in.
   try {
     await prisma.mobileOAuthCode.deleteMany({
       where: { expiresAt: { lt: new Date() } },
     });
-  } catch {
-    // Best-effort cleanup only; continue with the sign-in.
-  }
+  } catch {}
 
   const sessionToken = await signInWithAppleNative(body, request);
   if (!sessionToken) {
@@ -2079,12 +1632,6 @@ export async function resolveMobileAppleNative(
     );
   }
 
-  // Gate on the synthetic bearer headers this function just minted, never the
-  // raw inbound request: a brand-new native sign-in must not let the caller's
-  // own (possibly forged) cookies or `x-two-factor-verified` header decide
-  // whether 2FA is enforced for this session. `bearerHeaders` carries only the
-  // just-minted bearer token, so an honest client — which never has a 2FA
-  // proof for a session that doesn't exist yet — sees identical behavior.
   if (!hasSatisfiedTwoFactorGate({ requestOrHeaders: bearerHeaders, user })) {
     const challenge = await createMobileTwoFactorChallenge({
       codeChallenge: body.codeChallenge,

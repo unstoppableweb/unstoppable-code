@@ -27,40 +27,18 @@ import {
   type CanopyErrorPayload,
 } from '../../errors';
 
-/*
- * Managed delegation (CAN-6291, cloud cross-harness delegation contract
- * section 8): the reads and controls the UI and agents use for a chat's
- * delegates. Agents keep their tool names (DelegateTask and the rest); these
- * are the operations those tools and the UI call.
- *
- * Not composed into the core registry. The web core registers every one
- * behind its rollout flag and answers `capability_unavailable` until Core's
- * delegation API exists (CAN-6293). The desktop dispatcher serves the user
- * reads and controls from its delegation broker and answers
- * `capability_unavailable` for the ones only a calling agent's own turn can
- * make (spawn, output, models, steering, workspace). core-daemon serves
- * `message`, `stop` and `stopAll` for the launching desktop's proven peer
- * (CAN-9909); it serves the desktop viewer reads and change feeds in `./reads`.
- *
- * The caller's chat turn, tool call, depth and delegation record come from
- * the binding, never from params. CAN-6107's native agent task operations
- * stay under `core.chat`; nothing here reads a chat's task tree.
- */
-
 export const MANAGED_DELEGATION_GRANTS = {
   read: 'core.managedDelegation.read',
   control: 'core.managedDelegation.control',
   host: 'core.managedDelegation.host',
 } as const;
 
-/** The most delegations one `core.managedDelegation.list` page holds. */
 export const MANAGED_DELEGATION_LIST_PAGE_MAX = 100;
 
 const id = z.string().min(1).max(512);
 const cursor = z.string().min(1).max(2048);
 const keyedMeta = CanopyRequestMetadataSchema.extend({ idempotencyKey: id });
 
-/** The chat whose delegates a call reads or controls, as `core.chat` names it. */
 const chat = {
   scope: z.strictObject({ workspaceId: id, worktreeId: id }),
   chatId: id,
@@ -70,10 +48,6 @@ function camel(code: string): string {
   return code.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
 }
 
-/**
- * Operation codes: one per `AgentDelegationErrorCode`, in lower camel case,
- * and `notFound` for a delegation the chat does not have.
- */
 export const MANAGED_DELEGATION_ERROR_CODES = [
   ...AGENT_DELEGATION_ERROR_CODES.map(
     (code) => `core.managedDelegation.${camel(code)}` as const,
@@ -89,7 +63,6 @@ export const ManagedDelegationErrorCodeSchema = z.enum(
   MANAGED_DELEGATION_ERROR_CODES,
 );
 
-/** Error payload shared by every `core.managedDelegation` query and stream. */
 export const ManagedDelegationQueryErrorSchema =
   CanopyErrorPayloadSchema.extend({
     code: ManagedDelegationErrorCodeSchema.optional(),
@@ -110,8 +83,6 @@ const ERROR_KINDS = {
   policy_blocked: 'permission_denied',
   capacity_exceeded: 'resource_exhausted',
   lifetime_limit_reached: 'resource_exhausted',
-  // Also the denial for a delegation outside the caller's subtree, which
-  // reveals nothing about that delegation.
   parent_unavailable: 'not_found',
   launch_uncertain: 'unavailable',
   runtime_error: 'internal',
@@ -122,11 +93,6 @@ const ERROR_KINDS = {
   CanopyErrorPayload['kind']
 >;
 
-/**
- * The error payload for a delegation error: its code as the operation code,
- * its kind from the table above, and a retry only when the error says it is
- * retryable. An `apply_failed` error carries its failure in `details`.
- */
 export function managedDelegationErrorPayload(
   error: AgentDelegationError,
   kind: 'query' | 'instruction',
@@ -161,7 +127,6 @@ export const ManagedDelegationGetParamsSchema = z.strictObject({
 
 export const ManagedDelegationListParamsSchema = z.strictObject({
   ...chat,
-  /** Only this delegation's descendants; it never widens what the caller reads. */
   underDelegationId: DelegationIdentifierSchema.optional(),
   cursor: cursor.optional(),
 });
@@ -181,7 +146,6 @@ export const ManagedDelegationModelsListParamsSchema = z.strictObject({
 
 export const ManagedDelegationModelsListResultSchema =
   DelegationModelDiscoverySchema.extend({
-    /** With `includeCapabilities`: what a delegate could be given. */
     capabilities: z
       .array(
         z.object({
@@ -203,7 +167,6 @@ export const ManagedDelegationOutputReadParamsSchema = z
     ...chat,
     delegationId: DelegationIdentifierSchema,
     resultIndex: z.number().int().positive().optional(),
-    /** Byte offset into the pinned result's body; nonzero requires `resultIndex`. */
     offset: z.number().int().nonnegative().optional(),
     limit: z.number().int().min(4).max(65_536).optional(),
   })
@@ -217,10 +180,8 @@ export const ManagedDelegationMessageParamsSchema = z
     ...chat,
     delegationId: DelegationIdentifierSchema,
     operation: z.enum(['follow_up', 'steer', 'interrupt']),
-    /** Required for a follow-up or steer; an interrupt takes none. */
     message: DelegationMessageTextSchema.optional(),
     ifBusy: DelegationIfBusySchema.optional(),
-    /** The control's identity, which the delegation reports back in `control`. */
     operationId: z.uuid(),
     _meta: keyedMeta,
   })
@@ -233,17 +194,14 @@ export const ManagedDelegationMessageParamsSchema = z
   );
 
 export const ManagedDelegationMessageResultSchema = z.object({
-  /** The run the message started or reached. */
   runGeneration: z.number().int().positive(),
   phase: AgentDelegationPhaseSchema.optional(),
-  /** Full snapshot when returned by the local core-daemon receipt controller. */
   snapshot: AgentDelegationSnapshotSchema.optional(),
 });
 
 export const ManagedDelegationStopParamsSchema = z.strictObject({
   ...chat,
   delegationId: DelegationIdentifierSchema,
-  /** When set, stops only if the delegation is still on that run generation. */
   expectedRunGeneration: z
     .number()
     .int()
@@ -263,11 +221,9 @@ export const ManagedDelegationStopAllParamsSchema = z.strictObject({
 });
 
 export const ManagedDelegationStopAllResultSchema = z.object({
-  /** Live delegations the stop reached, subtrees included. */
   stopped: z.number().int().nonnegative(),
 });
 
-/** Sent by a delegate; its delegation comes from the binding. */
 export const ManagedDelegationSteeringRequestParamsSchema = z.strictObject({
   message: DelegationMessageTextSchema,
   _meta: keyedMeta,
@@ -282,7 +238,6 @@ export const ManagedDelegationLifetimeGetParamsSchema = z.strictObject({
 });
 
 export const ManagedDelegationLifetimeGetResultSchema = z.object({
-  /** Delegations counted against the limit. */
   used: z.number().int().nonnegative(),
   limit: z.number().int().nonnegative(),
 });

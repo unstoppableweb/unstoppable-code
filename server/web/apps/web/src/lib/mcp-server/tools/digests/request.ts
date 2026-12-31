@@ -149,7 +149,6 @@ async function resolveRequestOrganization(
   return resolved;
 }
 
-// shortcut: refuses any configured ceiling; phase 14 reserves against it.
 function ceilingRefusal(
   context: ServerAuthorizedToolContext,
 ): ToolError | null {
@@ -246,7 +245,6 @@ async function reconcileRequest(
   }
 }
 
-/** Requests a billed personal or explicitly selected organization digest. */
 export const digestsRequest = defineTool({
   name: 'digests_request',
   server: 'account',

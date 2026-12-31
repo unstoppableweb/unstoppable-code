@@ -9,14 +9,6 @@ import { RemoteControlAppAdvisorNavControls } from './remote-control-app-advisor
 import type { RemoteControlPanelProps } from './remote-control-panel-stub';
 import type { RemoteControlSessionShellState } from './remote-control-types';
 
-/**
- * Full-container App Advisor overlay (CAN-2567), following the
- * `codeSelection` viewer pattern in `RemoteControlShell.renderChatCenter`: while
- * open, the normal center content gets `hidden` (staying mounted) and this
- * section fills the container. It lives INSIDE the responsive shell column,
- * so the mobile dvh/safe-area math is inherited — no extra viewport handling
- * here.
- */
 export interface RemoteControlAppAdvisorOverlayProps {
   readonly sessionId: string;
   readonly state: RemoteControlSessionShellState;
@@ -25,7 +17,6 @@ export interface RemoteControlAppAdvisorOverlayProps {
   readonly onSendCommand: NonNullable<RemoteControlPanelProps['onSendCommand']>;
   readonly selectedWorkEntryId?: string;
   readonly onViewedChatChange?: (chatId: string | null) => void;
-  /** A chat to open in the selected Work Entry; see `RemoteControlAppAdvisorChat`. */
   readonly requestedChat?: { readonly chatId: string } | null;
   readonly onRequestedChatHandled?: (request: {
     readonly chatId: string;
@@ -36,11 +27,6 @@ export interface RemoteControlAppAdvisorOverlayProps {
   readonly onOpenSettings?: () => void;
   readonly onCreateWorkEntry: () => void;
   readonly onClose: () => void;
-  /**
-   * Mobile full-screen treatment: a taller header bar and a ≥44px
-   * touch-target close button, mirroring `RemoteControlCodeViewerPanel`'s mobile
-   * close affordance.
-   */
   readonly mobile?: boolean;
 }
 

@@ -5,12 +5,6 @@ import {
   continueWithLabel,
 } from '@canopy/ui-shared/components';
 
-/**
- * The recovery notice button's label for a resolved primary: "Continue with
- * {provider}", "Switch provider" or "Choose provider". `providerName` names
- * the `continue-with` source; the credits source reads "credits" whatever
- * name is passed.
- */
 export function providerChoicePrimaryLabel(
   primary: ProviderChoicePrimary,
   providerName: string,

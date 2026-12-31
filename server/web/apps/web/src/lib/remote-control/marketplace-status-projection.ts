@@ -18,7 +18,6 @@ interface MarketplaceInventoryComputer {
 
 const NO_ACTION_ENTRIES: UnifiedPluginEntry[] = [];
 
-/** Only current proof from the selected live leg can authorize desktop rows. */
 export function marketplaceActionInstallId(
   computer: MarketplaceInventoryComputer,
   installId: string | undefined,
@@ -35,7 +34,6 @@ export function marketplaceActionInstallId(
   return relayMatch.clientDeviceId;
 }
 
-/** While cached desktop rows are unproved, only independent listings can act. */
 export function marketplaceCloudActionEntries(
   cloudOnly: boolean,
   matchedInstallId: string | null,
@@ -60,8 +58,6 @@ export function stripUnprovenStatusAliases(
       independent.set(listing.id, listing.installedEntryId);
   }
   const sanitize = (entry: UnifiedPluginEntry): UnifiedPluginEntry => {
-    // Shared controls look up status through installedEntryId. Remove the
-    // cached edge rather than disabling the independent row it points at.
     const { installedEntryId, marketplaceListings, ...row } = entry;
     const lists = marketplaceListings?.map(sanitize);
     return {
@@ -99,8 +95,6 @@ export function marketplaceStatusStates(
     const states = { ...installedEntryStatusStates(entries, live) };
     for (const entry of entries) {
       const state = states[entry.id];
-      // A proved inventory can still lag the live snapshot. If only one
-      // binding remains in that snapshot, do not skip the mixed row's picker.
       if (
         entry.placement === 'both' &&
         mcpHasMultipleTargets(entry) &&
@@ -137,8 +131,6 @@ export function marketplaceStatusStates(
       !entry.installedEntryId &&
       !source.installedEntryId
     ) {
-      // A display-only aggregate can follow a verified account-only card.
-      // Cached device bindings still require proof from the selected computer.
       const accountIds = curatedAccountIds(entry);
       const sourceIds = curatedAccountIds(source);
       if (
@@ -158,9 +150,6 @@ export function marketplaceStatusStates(
       mcpHasMultipleTargets(entry)
     )
       continue;
-    // Even when only the account target appears in the live snapshot, a
-    // mixed cached card must keep its picker. An alias must also resolve
-    // through the same single installed identity in both projections.
     const alias = entry.installedEntryId;
     const current = alias ? entriesById.get(alias) : entry;
     const sourceRow = alias ? independentById.get(alias) : source;

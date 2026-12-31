@@ -25,18 +25,14 @@ import {
   SHARED_ARTIFACT_POSTER_MEDIA_TYPES,
   SHARED_ARTIFACT_REPORT_REASONS,
   SHARED_ARTIFACT_SHARE_SCOPES,
+  SHARED_ARTIFACT_LIVE_KIND,
+  MAX_LIVE_ARTIFACT_PORT,
+  MIN_LIVE_ARTIFACT_PORT,
+  SHARED_ARTIFACT_MAX_EMAILS_PER_ADD,
+  SHARED_ARTIFACT_MAX_PEOPLE,
 } from '../../../shared-artifacts';
-
-/**
- * Shared artifacts (CAN-8015, docs/shared-artifacts.md): static content a
- * desktop user publishes and shares with a team, an organization or the
- * public. Spec-first: CAN-8016 serves these from the web core only; desktop
- * and the daemon never register them and answer `capability_unavailable`.
- *
- * Clients never receive a signed URL, a storage key or a data key: bytes go up
- * through `uploadPath` and come down through the content path, both on the web
- * origin. No access is reported as `not_found`.
- */
+import { DEVICE_ID_PATTERN } from '../../../device-relay/device-id';
+import { LiveSharePersonProfileSchema } from '../liveShare/operations';
 
 const isoInstant = z.iso.datetime({ offset: true });
 const cursor = z.string().min(1).max(512);
@@ -52,7 +48,6 @@ const automationLabel = z
   .min(1)
   .max(MAX_SHARED_ARTIFACT_AUTOMATION_LABEL_LENGTH);
 const note = z.string().min(1).max(MAX_SHARED_ARTIFACT_REPORT_DETAIL_LENGTH);
-/** A media type as staged; the server answers `unsupportedContent` for one outside the kind. */
 const stagedMediaType = z.string().min(1).max(128);
 const revisionByteLength = z
   .number()
@@ -60,11 +55,6 @@ const revisionByteLength = z
   .min(1)
   .max(MAX_SHARED_ARTIFACT_BYTES);
 
-/**
- * A revision's poster (CAN-8231) as declared at `stagePoster` and described on the
- * revision: no storage key, wrapped key or URL. The bytes come down through
- * `sharedArtifactPosterPath`.
- */
 export const SharedArtifactPosterSchema = z.strictObject({
   mediaType: z.enum(SHARED_ARTIFACT_POSTER_MEDIA_TYPES),
   byteLength: z.number().int().min(1).max(MAX_SHARED_ARTIFACT_POSTER_BYTES),
@@ -89,7 +79,6 @@ export const SharedArtifactReportReasonSchema = z.enum(
   SHARED_ARTIFACT_REPORT_REASONS,
 );
 
-/** Who owns an artifact. Mirrors `ResourceOwner` without `system`. */
 export const SharedArtifactOwnerSchema = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('user'),
@@ -113,14 +102,12 @@ export const SharedArtifactOwnerSchema = z.discriminatedUnion('type', [
 ]);
 export type SharedArtifactOwner = z.output<typeof SharedArtifactOwnerSchema>;
 
-/** A person who acted on an artifact; null when the account no longer exists. */
 export const SharedArtifactActorSchema = z.strictObject({
   userId: z.uuid().nullable(),
   name: z.string().nullable(),
 });
 export type SharedArtifactActor = z.output<typeof SharedArtifactActorSchema>;
 
-/** One immutable revision. No storage key, wrapped key or URL. */
 export const SharedArtifactRevisionSchema = z.strictObject({
   id: z.uuid(),
   revisionNumber: z.number().int().min(1),
@@ -129,28 +116,16 @@ export const SharedArtifactRevisionSchema = z.strictObject({
   mediaType: SharedArtifactMediaTypeSchema,
   author: SharedArtifactActorSchema,
   createdAt: isoInstant,
-  /**
-   * The revision's poster (CAN-8231). Absent when none was captured or its
-   * upload didn't finish before the commit: clients show the kind's
-   * placeholder.
-   */
   poster: SharedArtifactPosterSchema.optional(),
-  /** A `site` revision's page count, counted by the server at upload (CAN-8231). */
   pageCount: z
     .number()
     .int()
     .min(1)
     .max(MAX_SHARED_ARTIFACT_SITE_PAGES)
     .optional(),
-  /** Set when a republish grant produced the revision. */
   republish: z
     .strictObject({
-      /**
-       * Null once the grant row is gone, and for a caller who cannot edit the
-       * artifact (`permissions.canEdit` false), so only managers see it.
-       */
       grantId: z.uuid().nullable(),
-      /** The automation's label at publish time. */
       automationLabel: z
         .string()
         .max(MAX_SHARED_ARTIFACT_AUTOMATION_LABEL_LENGTH),
@@ -161,7 +136,6 @@ export type SharedArtifactRevision = z.output<
   typeof SharedArtifactRevisionSchema
 >;
 
-/** A standing grant that lets one automation republish without confirmation. */
 export const SharedArtifactRepublishGrantSchema = z.strictObject({
   id: z.uuid(),
   artifactId: z.uuid(),
@@ -183,63 +157,37 @@ export const SharedArtifactReportSchema = z.strictObject({
 });
 export type SharedArtifactReport = z.output<typeof SharedArtifactReportSchema>;
 
-/** The caller's rights, so shared UI never re-derives policy. */
 export const SharedArtifactPermissionsSchema = z.strictObject({
-  /** Publish a revision, edit the title, and create or revoke republish grants. */
   canEdit: z.boolean(),
   canChangeAudience: z.boolean(),
-  /** The caller's right alone; `publicSharingAllowed` carries the org setting. */
   canSetPublic: z.boolean(),
   canUnshare: z.boolean(),
   canViewAnalytics: z.boolean(),
-  /**
-   * Whether the caller may perform the takedown action that applies now: take
-   * down a live artifact, or restore a taken-down one. Platform administrators
-   * and Owners/Admins of the governing organization (CAN-8016).
-   */
   canTakedown: z.boolean(),
 });
 export type SharedArtifactPermissions = z.output<
   typeof SharedArtifactPermissionsSchema
 >;
 
-export const SharedArtifactSchema = z.strictObject({
+const sharedArtifactCommonShape = {
   id: z.uuid(),
-  /** Fixed for the artifact's life. */
-  kind: SharedArtifactKindSchema,
-  /** The latest revision's media type; may change within the kind. */
-  mediaType: SharedArtifactMediaTypeSchema,
   title,
-  /** `private` means the owner is the acting user; `team` and `organization` mean that owner. */
   shareScope: SharedArtifactShareScopeSchema,
   owner: SharedArtifactOwnerSchema,
   createdBy: SharedArtifactActorSchema,
   createdAt: isoInstant,
-  /** The last content, audience, public or takedown change; never a view. */
   updatedAt: isoInstant,
-  /**
-   * The author's public-link choice. Effective public access is
-   * `enabled && publicSharingAllowed && takedown === null`.
-   */
   public: z.strictObject({
     enabled: z.boolean(),
     publishedAt: isoInstant.nullable(),
     unpublishedAt: isoInstant.nullable(),
   }),
-  latestRevision: SharedArtifactRevisionSchema,
-  revisionCount: z
-    .number()
-    .int()
-    .min(1)
-    .max(MAX_SHARED_ARTIFACT_RETAINED_REVISIONS),
-  /** Only a manager or a `moderate` holder ever receives a taken-down artifact. */
   takedown: z
     .strictObject({
       takenDownAt: isoInstant,
       reason: SharedArtifactReportReasonSchema,
     })
     .nullable(),
-  /** Present only when `permissions.canViewAnalytics` is true. */
   viewCounts: z
     .strictObject({
       total: z.number().int().min(0),
@@ -247,15 +195,72 @@ export const SharedArtifactSchema = z.strictObject({
     })
     .optional(),
   permissions: SharedArtifactPermissionsSchema,
-  /**
-   * Whether the governing organization's setting (none for personal) and the
-   * global switch allow a public link now.
-   */
   publicSharingAllowed: z.boolean(),
+};
+
+export const SharedArtifactSchema = z.strictObject({
+  ...sharedArtifactCommonShape,
+  kind: SharedArtifactKindSchema,
+  mediaType: SharedArtifactMediaTypeSchema,
+  latestRevision: SharedArtifactRevisionSchema,
+  revisionCount: z
+    .number()
+    .int()
+    .min(1)
+    .max(MAX_SHARED_ARTIFACT_RETAINED_REVISIONS),
 });
 export type SharedArtifact = z.output<typeof SharedArtifactSchema>;
 
-/** Ids are always explicit; the server never infers an organization. */
+const localId = z.string().min(1).max(256);
+
+export const LiveArtifactWorkspaceSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('project'),
+    projectId: localId,
+    taskId: localId,
+  }),
+  z.strictObject({ kind: z.literal('bot'), botId: localId, taskId: localId }),
+]);
+
+export const LiveArtifactPortSchema = z
+  .number()
+  .int()
+  .min(MIN_LIVE_ARTIFACT_PORT)
+  .max(MAX_LIVE_ARTIFACT_PORT);
+
+export const LiveArtifactSourceSchema = z.strictObject({
+  type: z.literal('localPort'),
+  workspace: LiveArtifactWorkspaceSchema,
+  port: LiveArtifactPortSchema,
+});
+
+export const LiveArtifactDeviceIdSchema = z.string().regex(DEVICE_ID_PATTERN);
+
+export const LiveArtifactSchema = z.strictObject({
+  ...sharedArtifactCommonShape,
+  kind: z.literal(SHARED_ARTIFACT_LIVE_KIND),
+  live: z.strictObject({
+    connected: z.boolean(),
+    lastConnectedAt: isoInstant.nullable(),
+    publicLinkOffForInactivityAt: isoInstant.nullable(),
+    servedByCaller: z.boolean(),
+    source: z
+      .strictObject({
+        deviceId: LiveArtifactDeviceIdSchema,
+        workspace: LiveArtifactWorkspaceSchema,
+        port: LiveArtifactPortSchema,
+      })
+      .optional(),
+  }),
+});
+export type LiveArtifact = z.output<typeof LiveArtifactSchema>;
+
+export const AnySharedArtifactSchema = z.discriminatedUnion('kind', [
+  SharedArtifactSchema,
+  LiveArtifactSchema,
+]);
+export type AnySharedArtifact = z.output<typeof AnySharedArtifactSchema>;
+
 export const SharedArtifactAudienceInputSchema = z.discriminatedUnion('scope', [
   z.strictObject({ scope: z.literal('private') }),
   z.strictObject({ scope: z.literal('team'), teamId: z.uuid() }),
@@ -270,9 +275,15 @@ export type SharedArtifactAudienceInput = z.output<
 
 const artifactResult = z.strictObject({ artifact: SharedArtifactSchema });
 export type SharedArtifactResult = z.output<typeof artifactResult>;
+const anyArtifactResult = z.strictObject({ artifact: AnySharedArtifactSchema });
+export type AnySharedArtifactResult = z.output<typeof anyArtifactResult>;
+export const AnySharedArtifactResultSchema = anyArtifactResult;
+
+const includeLive = z.boolean().optional();
 
 export const SharedArtifactGetParamsSchema = z.strictObject({
   artifactId: z.uuid(),
+  includeLive,
 });
 export type SharedArtifactGetParams = z.output<
   typeof SharedArtifactGetParamsSchema
@@ -280,16 +291,22 @@ export type SharedArtifactGetParams = z.output<
 
 export const SharedArtifactGetResultSchema = z.strictObject({
   artifact: SharedArtifactSchema,
-  /** Newest first; present only when `permissions.canEdit` is true. */
   revisions: z
     .array(SharedArtifactRevisionSchema)
     .max(MAX_SHARED_ARTIFACT_RETAINED_REVISIONS)
     .optional(),
-  /** Active grants only; present only when `permissions.canEdit` is true. */
   republishGrants: z.array(SharedArtifactRepublishGrantSchema).optional(),
 });
 export type SharedArtifactGetResult = z.output<
   typeof SharedArtifactGetResultSchema
+>;
+
+export const AnySharedArtifactGetResultSchema = z.union([
+  SharedArtifactGetResultSchema,
+  z.strictObject({ artifact: LiveArtifactSchema }),
+]);
+export type AnySharedArtifactGetResult = z.output<
+  typeof AnySharedArtifactGetResultSchema
 >;
 
 export const SHARED_ARTIFACT_LIST_VIEWS = [
@@ -300,13 +317,10 @@ export const SHARED_ARTIFACT_LIST_VIEWS = [
 
 export const SharedArtifactListParamsSchema = z.strictObject({
   view: z.enum(SHARED_ARTIFACT_LIST_VIEWS),
-  /**
-   * Required for `organizationPublic`, an optional filter for `sharedWithMe`,
-   * refused for `mine` (server-side `invalid_argument`).
-   */
   organizationId: z.uuid().optional(),
   cursor: cursor.optional(),
   limit: z.number().int().min(1).max(SHARED_ARTIFACT_LIST_MAX_LIMIT).optional(),
+  includeLive,
 });
 export type SharedArtifactListParams = z.output<
   typeof SharedArtifactListParamsSchema
@@ -320,19 +334,25 @@ export type SharedArtifactListResult = z.output<
   typeof SharedArtifactListResultSchema
 >;
 
+export const AnySharedArtifactListResultSchema = z.strictObject({
+  artifacts: z.array(AnySharedArtifactSchema),
+  nextCursor: cursor.nullable(),
+});
+export type AnySharedArtifactListResult = z.output<
+  typeof AnySharedArtifactListResultSchema
+>;
+
 export const SharedArtifactStageParamsSchema = z.strictObject({
   target: z.discriminatedUnion('type', [
     z.strictObject({ type: z.literal('new') }),
     z.strictObject({
       type: z.literal('revision'),
       artifactId: z.uuid(),
-      /** Set when an automation will publish this upload through `republish`. */
       grantId: z.uuid().optional(),
     }),
   ]),
   kind: SharedArtifactKindSchema,
   mediaType: stagedMediaType,
-  /** No schema maximum: past the limit the server answers `tooLarge`. */
   byteLength: z.number().int().min(1),
   sha256,
   ...keyedMeta,
@@ -341,7 +361,6 @@ export type SharedArtifactStageParams = z.output<
   typeof SharedArtifactStageParamsSchema
 >;
 
-/** Exactly the relative path `sharedArtifactUploadPath(id)` builds. */
 const uploadPath = z
   .string()
   .regex(
@@ -352,7 +371,6 @@ export const SharedArtifactUploadSchema = z.strictObject({
   id: z.uuid(),
   uploadPath,
   expiresAt: isoInstant,
-  /** Equals the staged `byteLength`; the upload route accepts exactly that length and hash. */
   maxBytes: revisionByteLength,
 });
 export type SharedArtifactUpload = z.output<typeof SharedArtifactUploadSchema>;
@@ -364,15 +382,7 @@ export type SharedArtifactStageResult = z.output<
   typeof SharedArtifactStageResultSchema
 >;
 
-/**
- * A revision's poster (CAN-8231), staged for a content upload already staged
- * (CAN-8238) so a client can capture it while the content uploads; `stage`
- * itself never takes one (CAN-8247). The content's commit or republish binds
- * it only if its bytes arrived and it fits in the quota left after the
- * content, and publishes without one otherwise.
- */
 export const SharedArtifactStagePosterParamsSchema = z.strictObject({
-  /** The caller's content upload, still open or uploaded. */
   uploadId: z.uuid(),
   poster: SharedArtifactPosterSchema,
   ...keyedMeta,
@@ -395,14 +405,8 @@ export const SharedArtifactCommitParamsSchema = z.strictObject({
       type: z.literal('create'),
       title,
       audience: SharedArtifactAudienceInputSchema,
-      /**
-       * Create with the public link on, owned by `audience`'s owner
-       * (CAN-8225). Refused with `publicSharingDisabled`, nothing written,
-       * while that owner or the global switch disallows public links.
-       */
       public: z.boolean().optional(),
     }),
-    /** Without `title`, the title is kept. */
     z.strictObject({ type: z.literal('revise'), title: title.optional() }),
   ]),
   ...keyedMeta,
@@ -425,6 +429,7 @@ export type SharedArtifactRepublishParams = z.output<
 export const SharedArtifactUpdateAudienceParamsSchema = z.strictObject({
   artifactId: z.uuid(),
   audience: SharedArtifactAudienceInputSchema,
+  includeLive,
   ...keyedMeta,
 });
 export type SharedArtifactUpdateAudienceParams = z.output<
@@ -434,10 +439,20 @@ export type SharedArtifactUpdateAudienceParams = z.output<
 export const SharedArtifactSetPublicParamsSchema = z.strictObject({
   artifactId: z.uuid(),
   public: z.boolean(),
+  includeLive,
   ...keyedMeta,
 });
 export type SharedArtifactSetPublicParams = z.output<
   typeof SharedArtifactSetPublicParamsSchema
+>;
+
+export const SharedArtifactRenameParamsSchema = z.strictObject({
+  artifactId: z.uuid(),
+  title,
+  ...keyedMeta,
+});
+export type SharedArtifactRenameParams = z.output<
+  typeof SharedArtifactRenameParamsSchema
 >;
 
 export const SharedArtifactUnshareParamsSchema = z.strictObject({
@@ -455,7 +470,6 @@ export type SharedArtifactUnshareResult = z.output<
   typeof SharedArtifactUnshareResultSchema
 >;
 
-/** The report body; CAN-8016's signed-out report route validates the same shape. */
 export const SharedArtifactReportBodySchema = z.strictObject({
   artifactId: z.uuid(),
   reason: SharedArtifactReportReasonSchema,
@@ -488,6 +502,7 @@ export const SharedArtifactTakedownParamsSchema = z.strictObject({
     }),
     z.strictObject({ type: z.literal('restore'), note: note.optional() }),
   ]),
+  includeLive,
   ...keyedMeta,
 });
 export type SharedArtifactTakedownParams = z.output<
@@ -519,7 +534,85 @@ export type SharedArtifactGrantResult = z.output<
   typeof SharedArtifactGrantResultSchema
 >;
 
-/** Operation-specific error codes. `not_found` is generic and takes no code. */
+export const SharedArtifactPersonProfileSchema = LiveSharePersonProfileSchema;
+export type SharedArtifactPersonProfile = z.output<
+  typeof SharedArtifactPersonProfileSchema
+>;
+
+export const SharedArtifactPersonSchema = z.strictObject({
+  id: z.uuid(),
+  email: z.string().min(3).max(256),
+  addedAt: isoInstant,
+  invitedBy: SharedArtifactActorSchema,
+  profile: SharedArtifactPersonProfileSchema.optional(),
+});
+export type SharedArtifactPerson = z.output<typeof SharedArtifactPersonSchema>;
+
+export const SharedArtifactPeopleSchema = z.strictObject({
+  people: z.array(SharedArtifactPersonSchema).max(SHARED_ARTIFACT_MAX_PEOPLE),
+  maxPeople: z.literal(SHARED_ARTIFACT_MAX_PEOPLE),
+});
+export type SharedArtifactPeople = z.output<typeof SharedArtifactPeopleSchema>;
+
+export const SharedArtifactPeopleListParamsSchema = z.strictObject({
+  artifactId: z.uuid(),
+});
+export type SharedArtifactPeopleListParams = z.output<
+  typeof SharedArtifactPeopleListParamsSchema
+>;
+
+export const SHARED_ARTIFACT_PERSON_REFUSALS = [
+  'limit',
+  'outsideOrganization',
+  'rateLimited',
+  'self',
+  'invalid',
+] as const;
+export type SharedArtifactPersonRefusal =
+  (typeof SHARED_ARTIFACT_PERSON_REFUSALS)[number];
+
+export const SharedArtifactPeopleAddParamsSchema = z.strictObject({
+  artifactId: z.uuid(),
+  emails: z
+    .array(z.string().trim().min(1).max(256))
+    .min(1)
+    .max(SHARED_ARTIFACT_MAX_EMAILS_PER_ADD),
+});
+export type SharedArtifactPeopleAddParams = z.output<
+  typeof SharedArtifactPeopleAddParamsSchema
+>;
+
+export const SharedArtifactPeopleAddResultSchema =
+  SharedArtifactPeopleSchema.extend({
+    refused: z
+      .array(
+        z.strictObject({
+          email: z.string().max(256),
+          reason: z.enum(SHARED_ARTIFACT_PERSON_REFUSALS),
+        }),
+      )
+      .max(SHARED_ARTIFACT_MAX_EMAILS_PER_ADD),
+  });
+export type SharedArtifactPeopleAddResult = z.output<
+  typeof SharedArtifactPeopleAddResultSchema
+>;
+
+export const SharedArtifactPeopleRemoveParamsSchema = z.strictObject({
+  artifactId: z.uuid(),
+  personId: z.uuid(),
+});
+export type SharedArtifactPeopleRemoveParams = z.output<
+  typeof SharedArtifactPeopleRemoveParamsSchema
+>;
+
+export const SharedArtifactPeopleRemoveResultSchema =
+  SharedArtifactPeopleSchema.extend({
+    removed: z.boolean(),
+  });
+export type SharedArtifactPeopleRemoveResult = z.output<
+  typeof SharedArtifactPeopleRemoveResultSchema
+>;
+
 export const SHARED_ARTIFACT_ERROR_CODES = {
   tooLarge: 'core.sharedArtifact.tooLarge',
   quotaExceeded: 'core.sharedArtifact.quotaExceeded',
@@ -532,7 +625,26 @@ export const SHARED_ARTIFACT_ERROR_CODES = {
   storageUnavailable: 'core.sharedArtifact.storageUnavailable',
 } as const;
 
-/** The error kind each code is answered with. */
+export const LIVE_ARTIFACT_ERROR_CODES = {
+  disabled: 'core.sharedArtifact.live.disabled',
+  tooMany: 'core.sharedArtifact.live.tooMany',
+  notConnected: 'core.sharedArtifact.live.notConnected',
+  noContent: 'core.sharedArtifact.live.noContent',
+  notLive: 'core.sharedArtifact.live.notLive',
+  portInUse: 'core.sharedArtifact.live.portInUse',
+  otherComputer: 'core.sharedArtifact.live.otherComputer',
+} as const;
+
+export const LIVE_ARTIFACT_ERROR_CODE_KINDS = {
+  [LIVE_ARTIFACT_ERROR_CODES.disabled]: 'failed_precondition',
+  [LIVE_ARTIFACT_ERROR_CODES.tooMany]: 'resource_exhausted',
+  [LIVE_ARTIFACT_ERROR_CODES.notConnected]: 'failed_precondition',
+  [LIVE_ARTIFACT_ERROR_CODES.noContent]: 'failed_precondition',
+  [LIVE_ARTIFACT_ERROR_CODES.notLive]: 'failed_precondition',
+  [LIVE_ARTIFACT_ERROR_CODES.portInUse]: 'already_exists',
+  [LIVE_ARTIFACT_ERROR_CODES.otherComputer]: 'failed_precondition',
+} as const;
+
 export const SHARED_ARTIFACT_ERROR_CODE_KINDS = {
   [SHARED_ARTIFACT_ERROR_CODES.tooLarge]: 'failed_precondition',
   [SHARED_ARTIFACT_ERROR_CODES.quotaExceeded]: 'resource_exhausted',
@@ -545,13 +657,6 @@ export const SHARED_ARTIFACT_ERROR_CODE_KINDS = {
   [SHARED_ARTIFACT_ERROR_CODES.storageUnavailable]: 'unavailable',
 } as const;
 
-/**
- * The web core gives all three to browser and desktop-key sessions and to no
- * agent session (CAN-8016). `moderate` protects nothing alone: the takedown
- * handler authorizes every call against the caller's platform role and the
- * governing organization's Owners/Admins. Never rely on holding `moderate`
- * for a later operation.
- */
 export const SHARED_ARTIFACT_GRANTS = {
   read: 'core.sharedArtifact.read',
   write: 'core.sharedArtifact.write',
@@ -566,28 +671,37 @@ const BASE = {
 } as const;
 
 const C = SHARED_ARTIFACT_ERROR_CODES;
+const L = LIVE_ARTIFACT_ERROR_CODES;
 
-// Web-core only. Do not compose into desktop or daemon definitions.
 export const CORE_SHARED_ARTIFACT_QUERIES = defineCanopyQueryRegistry('core', {
   'core.sharedArtifact.get': defineCanopyQuery({
     ...BASE,
+    version: 2,
     requiredGrants: ['core.sharedArtifact.read'],
     idempotency: 'inherent',
     params: SharedArtifactGetParamsSchema,
-    result: SharedArtifactGetResultSchema,
+    result: AnySharedArtifactGetResultSchema,
     error: inherentOperationErrorSchema([C.storageUnavailable]),
   }),
   'core.sharedArtifact.list': defineCanopyQuery({
     ...BASE,
+    version: 2,
     requiredGrants: ['core.sharedArtifact.read'],
     idempotency: 'inherent',
     params: SharedArtifactListParamsSchema,
-    result: SharedArtifactListResultSchema,
+    result: AnySharedArtifactListResultSchema,
+    error: inherentOperationErrorSchema([C.storageUnavailable]),
+  }),
+  'core.sharedArtifact.viewer.list': defineCanopyQuery({
+    ...BASE,
+    requiredGrants: ['core.sharedArtifact.read'],
+    idempotency: 'inherent',
+    params: SharedArtifactPeopleListParamsSchema,
+    result: SharedArtifactPeopleSchema,
     error: inherentOperationErrorSchema([C.storageUnavailable]),
   }),
 });
 
-// Web-core only. Do not compose into desktop or daemon definitions.
 export const CORE_SHARED_ARTIFACT_INSTRUCTIONS =
   defineCanopyInstructionRegistry('core', {
     'core.sharedArtifact.stage': defineCanopyInstruction({
@@ -604,6 +718,7 @@ export const CORE_SHARED_ARTIFACT_INSTRUCTIONS =
         C.unsupportedContent,
         C.takenDown,
         C.storageUnavailable,
+        L.noContent,
       ]),
     }),
     'core.sharedArtifact.stagePoster': defineCanopyInstruction({
@@ -650,31 +765,43 @@ export const CORE_SHARED_ARTIFACT_INSTRUCTIONS =
         C.unsupportedContent,
         C.takenDown,
         C.storageUnavailable,
+        L.noContent,
       ]),
     }),
     'core.sharedArtifact.updateAudience': defineCanopyInstruction({
       ...BASE,
+      version: 2,
       requiredGrants: ['core.sharedArtifact.write'],
       idempotency: 'keyed',
       params: SharedArtifactUpdateAudienceParamsSchema,
-      result: artifactResult,
+      result: anyArtifactResult,
       error: keyedOperationErrorSchema([
         C.quotaExceeded,
         C.takenDown,
         C.storageUnavailable,
+        L.tooMany,
       ]),
     }),
     'core.sharedArtifact.setPublic': defineCanopyInstruction({
       ...BASE,
+      version: 2,
       requiredGrants: ['core.sharedArtifact.write'],
       idempotency: 'keyed',
       params: SharedArtifactSetPublicParamsSchema,
-      result: artifactResult,
+      result: anyArtifactResult,
       error: keyedOperationErrorSchema([
         C.publicSharingDisabled,
         C.takenDown,
         C.storageUnavailable,
       ]),
+    }),
+    'core.sharedArtifact.rename': defineCanopyInstruction({
+      ...BASE,
+      requiredGrants: ['core.sharedArtifact.write'],
+      idempotency: 'keyed',
+      params: SharedArtifactRenameParamsSchema,
+      result: anyArtifactResult,
+      error: keyedOperationErrorSchema([C.takenDown, C.storageUnavailable]),
     }),
     'core.sharedArtifact.unshare': defineCanopyInstruction({
       ...BASE,
@@ -694,10 +821,11 @@ export const CORE_SHARED_ARTIFACT_INSTRUCTIONS =
     }),
     'core.sharedArtifact.takedown': defineCanopyInstruction({
       ...BASE,
+      version: 2,
       requiredGrants: ['core.sharedArtifact.moderate'],
       idempotency: 'keyed',
       params: SharedArtifactTakedownParamsSchema,
-      result: artifactResult,
+      result: anyArtifactResult,
       error: keyedOperationErrorSchema([C.storageUnavailable]),
     }),
     'core.sharedArtifact.grant.create': defineCanopyInstruction({
@@ -706,7 +834,7 @@ export const CORE_SHARED_ARTIFACT_INSTRUCTIONS =
       idempotency: 'keyed',
       params: SharedArtifactGrantCreateParamsSchema,
       result: SharedArtifactGrantResultSchema,
-      error: keyedOperationErrorSchema([C.storageUnavailable]),
+      error: keyedOperationErrorSchema([C.storageUnavailable, L.noContent]),
     }),
     'core.sharedArtifact.grant.revoke': defineCanopyInstruction({
       ...BASE,
@@ -715,5 +843,21 @@ export const CORE_SHARED_ARTIFACT_INSTRUCTIONS =
       params: SharedArtifactGrantRevokeParamsSchema,
       result: SharedArtifactGrantResultSchema,
       error: keyedOperationErrorSchema([C.storageUnavailable]),
+    }),
+    'core.sharedArtifact.viewer.add': defineCanopyInstruction({
+      ...BASE,
+      requiredGrants: ['core.sharedArtifact.write'],
+      idempotency: 'inherent',
+      params: SharedArtifactPeopleAddParamsSchema,
+      result: SharedArtifactPeopleAddResultSchema,
+      error: inherentOperationErrorSchema([C.takenDown, C.storageUnavailable]),
+    }),
+    'core.sharedArtifact.viewer.remove': defineCanopyInstruction({
+      ...BASE,
+      requiredGrants: ['core.sharedArtifact.write'],
+      idempotency: 'inherent',
+      params: SharedArtifactPeopleRemoveParamsSchema,
+      result: SharedArtifactPeopleRemoveResultSchema,
+      error: inherentOperationErrorSchema([C.storageUnavailable]),
     }),
   });

@@ -1,19 +1,4 @@
 import { assertNotPersonalOrganization } from '@/lib/teams/personal-organization';
-// ---------------------------------------------------------------------------
-// Charge history service (CAN-1027 / T9, plan section 5).
-//
-// Cursor-paged, read-only projection of an account's `BillingCharge` ledger for
-// the account / team billing history panels. A missing `BillingAccount` returns
-// an empty page (never 404), matching the confirmed graceful behavior. The
-// table is append-only and empty until the charge processor lands (T7+), so an
-// empty page is expected today.
-//
-// Personal history is scoped to the caller's own account. Org history is
-// OWNER/ADMIN only (`canEditOrg`) — a MEMBER gets `TeamServiceError(403)`.
-//
-// Amounts are converted with `.toNumber()` and dates to ISO only at the DTO
-// boundary.
-// ---------------------------------------------------------------------------
 
 import { prisma } from '@/lib/prisma';
 import { isCanonicalUuid } from '@/lib/uuid';
@@ -30,13 +15,6 @@ import type {
 import { canEditOrg, TeamServiceError } from '../teams/team-permissions';
 import { requireMembership } from '../teams/team-service';
 
-// Compile-time guard: the human-readable label maps in
-// `@canopy/ui-shared/billing-charge-display` mirror these Prisma enums by hand
-// (ui-shared cannot import Prisma). If the two ever drift, `Assert<...>` is
-// instantiated with `false` and fails the build, so a new
-// `BillingChargeKind`/`BillingChargeStatus` value cannot ship without a matching
-// label. On failure, add the value to the union + label map in
-// `packages/ui-shared/src/lib/billing-charge-display.ts`.
 type Assert<T extends true> = T;
 type Equals<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -51,24 +29,14 @@ const MAX_LIMIT = 100;
 export interface ChargePageOpts {
   limit?: number;
   cursor?: string | null;
-  /** Require a cursor owned by the requested billing account. */
   strictCursor?: boolean;
 }
 
 export interface ChargeHistoryItem {
-  id: string; // charge externalId (opaque, also the paging cursor)
+  id: string;
   kind: BillingChargeKind;
   status: BillingChargeStatus;
   amountUsd: number;
-  /**
-   * Σ of this charge's SUCCEEDED reversals (`refund-service.ts`). `0` for the
-   * overwhelming majority of rows.
-   *
-   * Exposed because `status` alone cannot describe a PARTIAL refund: a charge
-   * only flips to `REFUNDED` once reversals cover the full amount, so a
-   * half-refunded charge stays `SUCCEEDED` and the transactions table would
-   * report it as a plain "Succeeded" for its gross without this field.
-   */
   amountRefundedUsd: number;
   currency: string;
   description: string | null;
@@ -85,7 +53,6 @@ export interface ChargePage {
   nextCursor: string | null;
 }
 
-/** Clamp a caller `limit` to `[1, MAX_LIMIT]`, defaulting when absent/invalid. */
 function clampLimit(limit: number | undefined): number {
   if (limit === undefined || !Number.isFinite(limit)) {
     return DEFAULT_LIMIT;
@@ -100,7 +67,6 @@ function clampLimit(limit: number | undefined): number {
   return int;
 }
 
-/** Parse `limit` / `cursor` query params into `ChargePageOpts`. */
 export function parseChargePageOpts(params: URLSearchParams): ChargePageOpts {
   const limitRaw = params.get('limit');
   const cursor = params.get('cursor');
@@ -194,9 +160,6 @@ async function loadCharges(
     }
   }
 
-  // take limit + 1 to detect a further page; uses @@index([billingAccountId, createdAt]).
-  // Secondary `externalId` tiebreaker matches the unique paging cursor so pages stay
-  // stable when multiple charges share the same (non-unique) createdAt timestamp.
   const rows = await prisma.billingCharge.findMany({
     where: { billingAccountId },
     orderBy: [{ createdAt: 'desc' }, { externalId: 'desc' }],
@@ -229,7 +192,6 @@ async function loadCharges(
   };
 }
 
-/** Personal charge history for the caller's own billing account. */
 export async function getUserChargeHistory(
   user: { id: number },
   opts: ChargePageOpts,
@@ -246,11 +208,6 @@ export async function getUserChargeHistory(
   return loadCharges(account.id, opts);
 }
 
-/**
- * Org charge history. OWNER/ADMIN only: `requireMembership` throws
- * `TeamServiceError(404)` for non-members, and a MEMBER is rejected with
- * `TeamServiceError(403)`.
- */
 export async function getOrgChargeHistory(
   actor: { id: number },
   orgExternalId: string,

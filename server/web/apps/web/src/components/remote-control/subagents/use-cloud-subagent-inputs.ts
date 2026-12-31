@@ -1,10 +1,5 @@
 'use client';
 
-/**
- * Wires the Core task reads of a cloud worktree into the Subagents panel and
- * the subagent chat (CAN-5206); `cloudSubagentInputsFrom` builds the inputs.
- * A Portal (paired desktop) worktree reads nothing and gets undefined.
- */
 import { useMemo } from 'react';
 import { CLOUD_ID_PREFIX } from '@/lib/canopy-client/workspaces-canopy-client';
 import { cloudExternalIdOf } from '@/lib/cloud-client/cloud-snapshot';
@@ -23,14 +18,12 @@ import type { RemoteControlSidebarTarget } from '../remote-control-target-types'
 
 export interface CloudSubagentInputs {
   readonly inputs: RemoteControlCloudSubagentInputs | undefined;
-  /** The task rows of `rootChatId`, when read. */
   readonly rootTaskRows: CloudChatTaskRowsEntry | undefined;
 }
 
 export function useCloudSubagentInputs(input: {
   readonly state: RemoteControlSessionShellState;
   readonly target: Extract<RemoteControlSidebarTarget, { kind: 'worktree' }>;
-  /** The root whose task rows are read. */
   readonly rootChatId: string | undefined;
   readonly isVisible: boolean;
 }): CloudSubagentInputs {

@@ -77,31 +77,12 @@ import {
   type DiscordLinksController,
 } from './use-discord-links';
 
-// ---------------------------------------------------------------------------
-// Discord's rows in Settings → Connections → Messaging apps (CAN-9007), as
-// the approved mockups draw them (A1, A2, B1, D1–D4, E1, E3):
-// - Connected: the person's one Discord account, "{name} · Discord", with
-//   one line of state and at most one fix button: the computer its messages
-//   start work on; paused, with Resume; offline, with Change computer; not
-//   listening on the desktop that is its computer, with Turn on; or why it
-//   needs attention. Its More menu holds Pause, Change computer and
-//   Disconnect.
-// - Available: "Discord" with Connect, which opens Connect Discord: a
-//   computer picker, the Add to Discord link, and Log in with Discord.
-// Sign-in finishes in the browser on either host; the section reads again
-// until the link lands, and a `?discord=` outcome from the callback shows
-// once. One Discord account reaches one computer. Where Discord isn't
-// offered (its flag, or no bot here), or it's unavailable with nothing
-// linked, Discord has no rows.
-// ---------------------------------------------------------------------------
-
 type QuietOutcome = Exclude<DiscordLinkOutcome, 'linked'>;
 
 function isOutcome(value: string): value is DiscordLinkOutcome {
   return DISCORD_LINK_OUTCOMES.some((outcome) => outcome === value);
 }
 
-/** The `?discord=` outcome, read once and removed from the address. */
 function useCallbackOutcome(): {
   readonly outcome: QuietOutcome | null;
   readonly linked: boolean;
@@ -157,7 +138,6 @@ function computerOption(
   };
 }
 
-/** The picker's computers: this one first, then online ones. */
 function computerOptions(
   computers: readonly DiscordLinkComputer[],
   thisDeviceId: string | null,
@@ -379,8 +359,6 @@ function ConnectDialog({
         void controller.connect(value).then((opened) => {
           if (!opened) return;
           onClose();
-          // Connecting this computer turns its listening on, silently, as
-          // Connect always has (it also allows incoming control).
           if (
             target !== undefined &&
             isThisComputer(target, thisComputer.deviceId) &&
@@ -495,8 +473,6 @@ function DisconnectDialog({
         void controller.remove(link.linkId).then((removed) => {
           if (!removed) return;
           onClose();
-          // Disconnecting stops this computer listening for Discord, the
-          // reverse of what Connect turned on.
           if (
             thisComputer.setListening !== undefined &&
             thisComputer.listening('discord') === true &&
@@ -518,19 +494,11 @@ function DisconnectDialog({
 }
 
 export interface DiscordMessagingAppProps {
-  /** The signed-in session user; a change drops pending work and reloads. */
   readonly userId: string;
-  /** Whether the page offers Discord; without it Discord has no rows. */
   readonly offered: boolean;
-  /** Renders the section with Discord's contribution. */
   readonly children: (discord: MessagingChannelContribution) => ReactNode;
 }
 
-/**
- * Discord's part of Messaging apps. Not offered, it contributes nothing and
- * reads nothing; offered, it reads the person's link and contributes its
- * rows and dialogs.
- */
 export function DiscordMessagingApp({
   userId,
   offered,
@@ -687,8 +655,6 @@ function OfferedDiscordMessagingApp({
                   channel="discord"
                   title={DISCORD_CARD_TITLE}
                   state={DISCORD_CONNECT_ROW_TEXT}
-                  // The links weren't read, so the row can't say whether
-                  // any is connected.
                   dot={null}
                   testIdPrefix="discord-link-ready"
                 >
@@ -708,7 +674,6 @@ function OfferedDiscordMessagingApp({
     );
   }
 
-  // Unavailable with nothing linked: hidden, not grayed out.
   if (!data.available && links.length === 0)
     return <>{children({ entries: [], overlays, loading: false })}</>;
 
@@ -731,8 +696,6 @@ function OfferedDiscordMessagingApp({
       </LinkRow>
     ),
   }));
-  // A host that runs on a computer knows which one is itself; one that
-  // doesn't (web) points to how to get one instead, as the section does.
   const runsOnComputer = thisComputer.deviceId !== null;
   const noComputer = computers.length === 0;
   if (links.length === 0 && data.available && !(noComputer && !runsOnComputer))

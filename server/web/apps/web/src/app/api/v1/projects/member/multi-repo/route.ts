@@ -10,7 +10,6 @@ import {
 import { createMemberMultiRepoOrgProject } from '@/lib/tracked-workspaces/member-multi-repo-org-projects';
 import { isUuid } from '@/lib/uuid';
 
-/** Shape only; the service validates values and authorizes every project. */
 function parseRequest(
   value: unknown,
 ): CreateMemberMultiRepoOrgProjectRequest | null {
@@ -48,11 +47,6 @@ function parseRequest(
   };
 }
 
-/**
- * CAN-3532: the member's private multi-repository organization project for
- * one of their Personal multi-repo projects, which the desktop converts in
- * place. Every repository must be one the organization already holds.
- */
 export const POST = v1Route(
   'projects/member/multi-repo',
   async (request: Request): Promise<Response> => {

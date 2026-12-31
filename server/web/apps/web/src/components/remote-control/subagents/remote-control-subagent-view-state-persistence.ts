@@ -1,7 +1,3 @@
-/**
- * Browser-storage adapter for the Subagents panel's remembered view state
- * (D15).
- */
 import {
   sanitizeSubagentViewStateSnapshot,
   type SubagentsViewMode,
@@ -9,7 +5,6 @@ import {
   type SubagentViewStateSnapshot,
 } from '@canopy/ui-app/subagents';
 
-/** The subset of `Storage` the adapter needs; injectable in tests. */
 export interface RemoteControlSubagentViewStateStorage {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
@@ -17,17 +12,12 @@ export interface RemoteControlSubagentViewStateStorage {
 
 const STORAGE_KEY_PREFIX = 'canopy:portal:subagent-view-state:v1:';
 
-/** Versioned storage key for one panel scope (the Portal worktree key). */
 export function remoteControlSubagentViewStateStorageKey(
   scopeKey: string,
 ): string {
   return `${STORAGE_KEY_PREFIX}${scopeKey}`;
 }
 
-/**
- * The explicit Tree or List choice, beside the v1 snapshot. Older builds
- * never read or write this key, so a rollback can't drop the choice.
- */
 export function remoteControlSubagentViewChoiceStorageKey(
   scopeKey: string,
 ): string {
@@ -43,10 +33,6 @@ function browserStorage(): RemoteControlSubagentViewStateStorage | null {
   }
 }
 
-/**
- * Creates an adapter over `storage`, or over `window.localStorage` (resolved
- * lazily, tolerating its absence or a throwing getter) when omitted.
- */
 export function createRemoteControlSubagentViewStatePersistence(
   storage?: RemoteControlSubagentViewStateStorage | null,
 ): SubagentViewStatePersistence {
@@ -78,9 +64,7 @@ export function createRemoteControlSubagentViewStatePersistence(
           remoteControlSubagentViewStateStorageKey(scopeKey),
           JSON.stringify(snapshot),
         );
-      } catch {
-        // Browser storage is best-effort; blocked or full storage is harmless.
-      }
+      } catch {}
     },
     loadViewChoice: async (scopeKey: string): Promise<unknown> => {
       const activeStorage = resolveStorage();
@@ -104,13 +88,10 @@ export function createRemoteControlSubagentViewStatePersistence(
           remoteControlSubagentViewChoiceStorageKey(scopeKey),
           JSON.stringify({ version: 1, view }),
         );
-      } catch {
-        // Browser storage is best-effort; blocked or full storage is harmless.
-      }
+      } catch {}
     },
   };
 }
 
-/** Stable module-level adapter over browser storage, for the Portal panels. */
 export const remoteControlSubagentViewStatePersistence: SubagentViewStatePersistence =
   createRemoteControlSubagentViewStatePersistence();

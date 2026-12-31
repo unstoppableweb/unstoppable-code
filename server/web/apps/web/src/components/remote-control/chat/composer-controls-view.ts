@@ -24,12 +24,6 @@ import {
   type ChatThinkingProviderHint,
 } from '@canopy/ui-shared/lib';
 
-/**
- * What a composer shows in its model, effort and plugins controls and its
- * placeholder, from the props a host passes it (CAN-3751). `ChatInput`
- * renders from this, and so does the New Task composer's first-screen data
- * region, so the two cannot show different controls for the same data.
- */
 export interface ComposerModelViewInput {
   readonly isGuest: boolean;
   readonly availableModels: ModelCatalog | undefined;
@@ -38,25 +32,15 @@ export interface ComposerModelViewInput {
   readonly providerType: ChatThinkingProviderHint | undefined;
   readonly thinkingProviderHint: ChatThinkingProviderHint | undefined;
   readonly capturedHarness: AgentExecutionHarness | undefined;
-  /** The level the composer holds: the host's, or its own local one. */
   readonly thinkingLevel: ThinkingLevel;
   readonly thinkingDefaultSelected: boolean;
-  /** The host can change the model (`onSelectModel`). */
   readonly canSelectModel: boolean;
-  /** The picker explains missing AI gateway models, so it opens even when empty. */
   readonly hasModelNotice?: boolean;
   readonly commandsDisabled: boolean;
-  /** Auto is offered and selected. */
   readonly autoSelected: boolean;
   readonly pluginSelections: RemoteControlChatTabPluginSelections | undefined;
 }
 
-/**
- * The data a composer's model, effort, plan, fast and plugins controls show,
- * as a host passes it in props. A first-screen data region hands the composer
- * these from the server's reads while the host's own are still on their way
- * (CAN-3751).
- */
 export interface ComposerControlsData {
   readonly availableModels: ModelCatalog | undefined;
   readonly providerAvailability:
@@ -75,32 +59,23 @@ export interface ComposerControlsData {
 
 export interface ComposerModelView {
   readonly model: {
-    /** The model picker, rather than the disabled "managed in" chip. */
     readonly live: boolean;
-    /** The chip's text. */
     readonly label: string;
-    /** The disabled chip's provider logo. */
     readonly provider: ComposerChipProvider;
   };
   readonly effort: {
     readonly visible: boolean;
     readonly levels: readonly ThinkingLevel[];
-    /** The level a send transmits and the control shows. */
     readonly level: ThinkingLevel;
     readonly label: string;
   };
   readonly plugins: RemoteControlChatTabPluginSelections;
-  /** The guest chip's catalog row, if the catalog names one. */
   readonly guestModel: ModelCatalogOption | undefined;
 }
 
 export interface ComposerPlaceholderInput {
   readonly queuedWhileReconnecting: boolean;
   readonly planMode: boolean;
-  /**
-   * What a send does while a turn runs (steer or queue); undefined while no
-   * turn runs.
-   */
   readonly runningTurn: SendWhileRunning | undefined;
   readonly placeholderOverride: string | undefined;
   readonly commandsAvailable: boolean;
@@ -125,10 +100,8 @@ Object.freeze(EMPTY_SELECTIONS.skillRefs);
 Object.freeze(EMPTY_SELECTIONS.pluginRefs);
 Object.freeze(EMPTY_SELECTIONS);
 
-/** The providers the disabled model chip draws a logo for. */
 type ComposerChipProvider = 'claude' | 'codex' | 'ollama';
 
-/** `provider` when the chip draws its logo, else `undefined`. */
 function chipProviderOf(
   provider: string | undefined,
 ): ComposerChipProvider | undefined {
@@ -146,11 +119,6 @@ export function modelProviderOf(
   return 'claude';
 }
 
-/**
- * Fall back to a provider-derived label when the projected `modelLabel` is
- * missing. Keeps the chip from rendering an empty string. With no provider
- * either (a chat painted from its cache), it names none (CAN-6092).
- */
 export function providerLabelFallback(
   providerType: ChatThinkingProviderHint | undefined,
 ): string {
@@ -173,7 +141,6 @@ function coerceProvider(
     : undefined;
 }
 
-/** The model picker's trigger text, as `ModelPickerMenu` names it. */
 function pickerTriggerLabel(
   catalog: ModelCatalog,
   model: string | undefined,
@@ -194,7 +161,6 @@ function pickerTriggerLabel(
   );
 }
 
-/** The thinking levels a model offers, as the send paths resolve them. */
 export function composerThinkingLevels(
   availableModels: ModelCatalog | undefined,
   model: string | undefined,
@@ -209,10 +175,6 @@ export function composerThinkingLevels(
   );
 }
 
-/**
- * Resolve against the selected model's canonical capabilities. Legacy host
- * fallbacks contain no Low tier and retain their historical UI behavior.
- */
 export function composerThinkingLevel(
   level: ThinkingLevel,
   levels: readonly ThinkingLevel[],
@@ -247,14 +209,6 @@ export function resolveComposerModelView(
       )
     : undefined;
   const resolvedLabel = modelLabel ?? providerLabelFallback(providerType);
-  // The model chip becomes a live picker (CAN-1218) when the host wires a
-  // select handler, the catalog is non-empty, and the session is active.
-  // Otherwise it stays the disabled "managed in {brand}" chip: an inactive,
-  // ended or pending-relay chat can deliver no setter, and the standalone
-  // (cowork) scope has no persistent model setter in the transport yet.
-  // A guest gets the same picker: the rows it cannot run are locked there,
-  // each with its own way to unlock, instead of the whole chip asking for a
-  // sign-in.
   const live =
     input.canSelectModel &&
     ((availableModels?.length ?? 0) > 0 || input.hasModelNotice === true) &&
@@ -294,12 +248,6 @@ export function resolveComposerModelView(
   };
 }
 
-/**
- * The idle placeholder sits below the state placeholders: a host's copy must
- * never mask "your message will queue", the plan-mode prompt or what a send
- * does while a turn runs, which all describe what the next Enter actually
- * does.
- */
 export function resolveComposerPlaceholder(
   input: ComposerPlaceholderInput,
 ): string {

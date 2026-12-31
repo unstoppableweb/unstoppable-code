@@ -2,20 +2,8 @@ import { CoreApiError, getCoreFacade } from '@/lib/agentic-core/core-facade';
 import type { CoreMessage } from '@/lib/agentic-core/types';
 import { chatSessionLeftAt, type OwnedChat } from '@/lib/cloud/cloud-service';
 
-/** How long after a move a client may still resend a send it lost. */
 const RESEND_WINDOW_MS = 15 * 60 * 1000;
 
-/**
- * For a send to a chat that moved on (a rebuild or a Core continue): Core
- * dedups a request id within one session only, so a resend is first looked up
- * in the session the chat just left (CAN-5481). A lost response's resend
- * follows its send, the newest activity there, so only its newest page is
- * read. A session Core no longer has accepted nothing.
- * A move older than the resend window leaves no read: its sends were answered
- * or given up long ago, and every Core continue moves a chat.
- * shortcut: one session back, within RESEND_WINDOW_MS; a send lost across two
- * moves, or resent later, still runs again; widen if clients retry for longer.
- */
 export async function inReplacedSession<T>(
   chat: OwnedChat,
   find: (replaced: OwnedChat) => Promise<T | null>,
@@ -33,7 +21,6 @@ export async function inReplacedSession<T>(
   }
 }
 
-/** Core refuses a request id reused for other content; so does its replay. */
 export function assertSameResend(accepted: string, resent: string): void {
   if (accepted !== resent)
     throw new CoreApiError(
@@ -43,7 +30,6 @@ export function assertSameResend(accepted: string, resent: string): void {
     );
 }
 
-/** The v1 message the session `chat` left accepted under the request id. */
 export async function acceptedMessageInEarlierSession(
   chat: OwnedChat,
   clientRequestId: string,

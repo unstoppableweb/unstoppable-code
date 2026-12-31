@@ -25,7 +25,6 @@ import { orgRepositoryUpdate } from './org/org-repository-update';
 import { orgMemberRemove } from './org/org-member-remove';
 import { orgTeamRemove } from './org/org-team-remove';
 
-// Organization reads; each names its organization explicitly except org_list.
 export const ORG_READ_TOOLS: readonly ToolDefinition[] = [
   orgList,
   orgGet,
@@ -38,7 +37,6 @@ export const ORG_READ_TOOLS: readonly ToolDefinition[] = [
   orgRepositoriesList,
 ];
 
-// Organization writes; never an owner change.
 export const ORG_WRITE_TOOLS: readonly ToolDefinition[] = [
   orgUpdate,
   orgSettingsUpdate,
@@ -56,7 +54,6 @@ export const ORG_WRITE_TOOLS: readonly ToolDefinition[] = [
   orgRepositoryUpdate,
 ];
 
-// Organization removals; each needs the destructive scope and a browser confirmation.
 export const ORG_DESTRUCTIVE_TOOLS: readonly ToolDefinition[] = [
   orgMemberRemove,
   orgTeamRemove,

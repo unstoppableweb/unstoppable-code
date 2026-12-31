@@ -1,13 +1,5 @@
 'use client';
 
-/**
- * The delegation cards of a chat's live transcript (CAN-6788). A cloud
- * chat's snapshot gets a turn's messages only once the turn ends, while the
- * shared chat store holds them as they stream; the background tray adds
- * these cards to the snapshot's, so its delegates and Stop all show while
- * the parent's turn runs, as desktop's drawer does. The view re-renders
- * only when a card appears or changes, never for a streamed token.
- */
 import { useCallback, useRef, useSyncExternalStore } from 'react';
 import { useChatStoreApi } from '@canopy/app-state';
 import type { RemoteControlChatMessage } from '@canopy/protocol/remote-control/shell';

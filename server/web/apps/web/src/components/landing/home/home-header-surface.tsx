@@ -2,11 +2,6 @@
 
 import { useEffect } from 'react';
 
-/**
- * The hero's gradient ground as stops: the share of --bg-primary mixed into
- * bg-depth at a point 0..1 down it (`unstoppable-home.module.css`,
- * `.heroGround::before`).
- */
 const HERO_GROUND_STOPS: readonly (readonly [number, number])[] = [
   [0, 0],
   [0.25, 8],
@@ -24,15 +19,6 @@ function heroGroundMix(progress: number): number {
   return 100;
 }
 
-/**
- * The sticky header takes the colour of what is behind its bottom edge
- * (Daniil, 2026-12-01): over the hero, the gradient's colour at that point,
- * so it matches the hero frame by frame as the page scrolls; over the
- * feature rows' dark band, that band's colour; elsewhere the page's surface.
- * At the very top the header is transparent (the module CSS), so the hero's
- * ground runs up behind it. Renders nothing; it sets the shared header's
- * `--uc-page-surface` on the header alone.
- */
 export function HomeHeaderSurface(): null {
   useEffect(() => {
     const root = document.querySelector('[data-home-root]');
@@ -51,8 +37,6 @@ export function HomeHeaderSurface(): null {
           getComputedStyle(statement).getPropertyValue('--landing-section'),
         ) || 0;
       const edge = header.getBoundingClientRect().bottom - 1;
-      // The dark band runs between two full-width dividers: the
-      // statement's, half a section into it, and the FAQ's, a section in.
       const bandStart = statement.getBoundingClientRect().top + section / 2;
       const bandEnd = faq.getBoundingClientRect().top + section;
       if (edge >= bandStart && edge < bandEnd) {
@@ -63,7 +47,6 @@ export function HomeHeaderSurface(): null {
         header.style.removeProperty('--uc-page-surface');
         return;
       }
-      // The hero's ground starts at the page's top.
       const groundTop = -window.scrollY;
       const groundHeight = hero.getBoundingClientRect().bottom - groundTop;
       const progress = Math.min(

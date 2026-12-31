@@ -25,25 +25,10 @@ import {
   type TemplateShareTransaction,
 } from '@/lib/workspace-templates/workspace-template-service';
 
-/**
- * A cloud project's template share, for the settings dialog's Share tab:
- * the `/api/cloud/workspaces/:workspaceId/template-share` route and the web
- * core's `core.workspace.templateShare.*` (CAN-6924) both call these.
- *
- * The publish contract itself lives on the source-agnostic
- * `/api/v1/[brandNamespace]/workspace-template-shares` route, but a browser
- * client cannot build the document: inlining custom skills and mapping
- * `marketplace:<uuid>` selections back to portable GitHub refs are both
- * server-side reads. This builds the document from the caller's own
- * workspace settings and then calls the same service the v1 route does, so
- * both authors share one identity and one hash.
- */
-
 export interface CloudTemplateShareCaller {
   readonly user: CurrentCanopyApiUser;
   readonly brandExternalId: string;
   readonly workspaceId: string;
-  /** Scopes the owned-workspace read so settings and owner share one query. */
   readonly request: Request;
 }
 
@@ -62,15 +47,9 @@ export interface CloudTemplateSharePublishInput {
   readonly audience: WorkspaceTemplateShareAudience;
   readonly teamId?: string;
   readonly organizationId?: string;
-  /** Resolved before a caller's transaction, whose connection it can't share. */
   readonly resolvedAudience?: ResolvedTemplateAudience;
 }
 
-/**
- * The project's saved settings and owner, read with the ownership check.
- * The web core reads them before its transaction opens: a read on the global
- * client inside it would wait for a second pool connection.
- */
 export interface CloudTemplateShareSource {
   readonly settings: CloudWorkspaceSettings;
   readonly ownerOrganizationId: number | null;
@@ -89,10 +68,6 @@ export async function readCloudTemplateShareSource(
   };
 }
 
-/**
- * The source workspace's owner (CAN-3458). The document resolves its refs
- * through that owner's lanes, as the workspace's own chats do.
- */
 async function workspaceOwnerOrganizationId(
   caller: CloudTemplateShareCaller,
 ): Promise<number | null> {
@@ -104,11 +79,6 @@ async function workspaceOwnerOrganizationId(
   return defaults.ownerOrganizationId;
 }
 
-/**
- * Current share state plus freshness. `upToDate` compares the stored pin
- * against a freshly built document rather than asking the client to hash
- * anything — the client stores the server hash verbatim.
- */
 export async function getCloudTemplateShare(
   caller: CloudTemplateShareCaller,
 ): Promise<CloudTemplateShare | null> {
@@ -143,7 +113,6 @@ export async function getCloudTemplateShare(
   };
 }
 
-/** Publish on first share, republish in place afterwards. */
 export async function publishCloudTemplateShare(
   caller: CloudTemplateShareCaller,
   source: CloudTemplateShareSource,
@@ -190,7 +159,6 @@ export async function publishCloudTemplateShare(
     },
     inTransaction,
   );
-  // Read in the same transaction, which a new share is not yet visible outside.
   const summary = (
     await listWorkspaceTemplateShares(caller.user, undefined, inTransaction?.tx)
   ).shares.find((candidate) => candidate.externalId === published.externalId);
@@ -208,10 +176,6 @@ export async function publishCloudTemplateShare(
   };
 }
 
-/**
- * Stop sharing: revokes the link and clears the workspace's stored pin.
- * False when nothing was shared.
- */
 export async function unpublishCloudTemplateShare(
   caller: CloudTemplateShareCaller,
   source: CloudTemplateShareSource,

@@ -3,10 +3,6 @@ import {
   type PanelInstanceLocation,
 } from '@canopy/ui-app/panel-layout-store';
 
-/**
- * Reveals a tab in its existing group, including leaving another maximized
- * group and expanding its collapsed group.
- */
 export function revealRemoteControlPanelLocation(
   location: PanelInstanceLocation,
 ): PanelInstanceLocation {

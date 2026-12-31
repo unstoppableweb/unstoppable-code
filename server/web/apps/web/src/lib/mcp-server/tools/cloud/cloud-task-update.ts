@@ -280,7 +280,6 @@ async function snapshotTask(
         worktreeExternalId: target.task.taskId,
       });
       if (worktree === null) return null;
-      // The group holds the live root chat, which a closed root hands on.
       itemId =
         (await liveWorktreeRootChatId(tx, target.task.row.id)) ??
         worktree.rootChatExternalId;
@@ -753,9 +752,7 @@ async function run(
       });
       if (latest.ok)
         currentTask = (await readManagedTask(context, latest)).task;
-    } catch {
-      // The saved summary is the fallback when the post-write read fails.
-    }
+    } catch {}
 
     const receipt = managedWriteReceipt(context, {
       operation: OPERATION,
@@ -792,9 +789,7 @@ async function run(
           operationKey: input.idempotencyKey,
           claimToken,
         });
-      } catch {
-        // Preserve pending progress for same-key reconciliation.
-      }
+      } catch {}
     }
     return errorResult(unknownOutcome(context, input));
   }
@@ -814,7 +809,6 @@ export const managedTaskUpdateRoute: ManagedHostRoute<
       return { ok: false, error: conflict() };
     }
     if (existing !== null) {
-      // A replay returns saved results, so it needs the project access a new call would.
       const authorized = await authorizeCollection(input, context);
       if (!authorized.ok) return authorized;
     }

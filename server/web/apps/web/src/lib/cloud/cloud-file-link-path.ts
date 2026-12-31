@@ -1,16 +1,10 @@
-// An agent-authored link as a cloud chat's sandbox workspace path (CAN-3172).
-// Pure: the REST resolve route and the web core's worker.filesystem.link.resolve
-// (CAN-5708) both classify links here, then probe the file through Core.
 import { posix as path } from 'node:path';
 
-/** Where a link points, before anything reads the sandbox. */
 export type CloudFileLinkPath =
   | { readonly kind: 'path'; readonly relativePath: string }
-  /** Names no workspace file: malformed, another scheme, or the root itself. */
   | { readonly kind: 'unsupported' }
   | { readonly kind: 'outside' };
 
-/** The link's decoded path, or null when it names no local file. */
 export function decodedLinkPath(
   href: string,
 ): { readonly absolute: boolean; readonly path: string } | null {
@@ -55,10 +49,6 @@ export function decodedLinkPath(
   return { absolute: path.isAbsolute(decoded), path: decoded };
 }
 
-/**
- * The link as a path relative to the workspace whose absolute path the worker
- * reported; an absolute link elsewhere, or with no reported root, is outside.
- */
 export function cloudFileLinkPath(
   href: string,
   workspaceAbsolutePath: string | undefined,

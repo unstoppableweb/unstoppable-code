@@ -12,13 +12,6 @@ import {
   TOOL_SEARCH_TOOL_NAME,
 } from './responses-tool-schemas';
 
-/**
- * Responses-API plumbing for models flagged `strictToolSchemas`: rewrite the
- * request's function tool schemas into strict form, clean the `null`s the
- * model then sends for optional arguments back out of its function calls, and
- * respell the whole numbers it writes as floats (`10000.0`) as integers.
- */
-
 type JsonRecord = Record<string, unknown>;
 
 function isRecord(value: unknown): value is JsonRecord {
@@ -32,19 +25,6 @@ interface NamespacedToolName {
   name: string;
 }
 
-/**
- * Original (pre-strict) parameter schemas keyed by tool name, so a function
- * call can be cleaned against the schema its tool declared. Codex nests tools
- * in `namespace` containers, and a call may name its tool by namespace plus
- * name, by the flat `<namespace>__<name>` form (with or without a namespace
- * field), or by its bare name. Flat aliases and bare names that more than one
- * tool could claim resolve to nothing rather than to a guess. A tool
- * registered again under the same name is cleaned against its last schema.
- *
- * Some models also flatten a namespaced call into a dotted name with no
- * namespace field (`mcp__linear.get_user`); {@link resolveDottedName} maps
- * such a name back to its registered namespace and tool.
- */
 export class StrictToolSchemaIndex {
   private readonly byQualifiedName = new Map<string, JsonSchemaValue>();
   private readonly byFlatAlias = new Map<string, Set<string>>();
@@ -71,13 +51,6 @@ export class StrictToolSchemaIndex {
     }
   }
 
-  /**
-   * The registered namespace and tool a `<namespace>.<tool>` name denotes.
-   * Namespaces may themselves contain dots, so the name is matched against
-   * registered pairs rather than split. Undefined when no pair matches, when
-   * more than one pair could claim the name, or when a top-level tool is
-   * literally named that way.
-   */
   resolveDottedName(name: string): NamespacedToolName | undefined {
     if (this.byQualifiedName.has(qualifiedKey(undefined, name))) {
       return undefined;
@@ -118,7 +91,6 @@ function qualifiedKey(namespace: string | undefined, name: string): string {
   return `${namespace ?? ''}${NAMESPACE_SEPARATOR}${name}`;
 }
 
-/** Record which tools claim a lookup name; more than one makes it ambiguous. */
 function claim(
   names: Map<string, Set<string>>,
   name: string,
@@ -135,14 +107,6 @@ export interface StrictToolSchemaLossyReport {
   reason: string;
 }
 
-/**
- * Rewrite, in place, every tool parameters schema in a Responses request body
- * into strict form: function tools (including those in `namespace`
- * containers and in `tool_search_output` input items) and Codex's
- * `tool_search` tool. Freeform `custom` tools are removed, because strict
- * providers declare every tool as a function and reject them. Returns the
- * index of original parameter schemas.
- */
 export function rewriteResponsesRequestTools(
   payload: JsonRecord,
   onLossy: (report: StrictToolSchemaLossyReport) => void,
@@ -176,11 +140,6 @@ const JSON_NUMBER = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
 const NUMBER_PARTS = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/;
 const MAX_INTEGER_DIGITS = 32;
 
-/**
- * The plain integer spelling of a JSON number token whose exact value is a
- * whole number written with a fraction or exponent (`10000.0`, `1e4`), or
- * undefined when the token is already an integer or is not whole.
- */
 function integerSpelling(token: string): string | undefined {
   const parts = NUMBER_PARTS.exec(token);
   if (parts === null) return undefined;
@@ -198,11 +157,6 @@ function integerSpelling(token: string): string | undefined {
   return sign + integer;
 }
 
-/**
- * Respell whole numbers in valid JSON text as plain integers, leaving every
- * other byte as written. Strict-schema models emit integers as `10000.0`,
- * which consumers deserializing into integer types (Codex's `u64`) reject.
- */
 function withIntegerSpellings(json: string): string {
   let result = '';
   let copiedTo = 0;
@@ -239,11 +193,6 @@ function withIntegerSpellings(json: string): string {
   return copiedTo === 0 ? json : result + json.slice(copiedTo);
 }
 
-/**
- * The arguments a strict-schema model's function call should carry, or
- * undefined when the raw text is already right. Whole numbers are respelled
- * as integers for every call; `null`s are stripped only for a declared tool.
- */
 function cleanedArguments(
   index: StrictToolSchemaIndex,
   namespace: unknown,
@@ -263,8 +212,6 @@ function cleanedArguments(
       ? index.find(typeof namespace === 'string' ? namespace : undefined, name)
       : undefined;
   if (schema !== undefined && isJsonSchemaValue(parsed)) {
-    // Strict-schema models send the string "null" for optional string
-    // arguments they mean to omit, so the stripper drops those too.
     const stripped = stripStrictNulls(parsed, schema, {
       nullStringPlaceholders: true,
     });
@@ -280,10 +227,6 @@ function lacksNamespace(namespace: unknown): boolean {
   return namespace === undefined || namespace === null || namespace === '';
 }
 
-/**
- * Route a call the model named `<namespace>.<tool>` without a namespace field
- * back to its registered namespace and tool, in place. True when it changed.
- */
 function routeDottedCall(
   index: StrictToolSchemaIndex,
   call: JsonRecord,
@@ -302,10 +245,6 @@ function isFunctionCallItem(item: unknown): item is JsonRecord {
   return isRecord(item) && item.type === 'function_call';
 }
 
-/**
- * Strip the `null`s from a `tool_search_call`, whose `arguments` arrive as an
- * object rather than JSON text. True when it changed.
- */
 function cleanToolSearchCallItem(
   index: StrictToolSchemaIndex,
   item: JsonRecord,
@@ -325,10 +264,6 @@ function cleanToolSearchCallItem(
   return true;
 }
 
-/**
- * Clean one `function_call` or `tool_search_call` output item in place. True
- * when it changed.
- */
 function cleanFunctionCallItem(
   index: StrictToolSchemaIndex,
   item: unknown,
@@ -361,10 +296,6 @@ function cleanOutputArray(
   return changed;
 }
 
-/**
- * Clean the function calls in a non-streaming Responses JSON body. Returns the
- * original text unchanged when nothing needed cleaning or it is not JSON.
- */
 export function cleanResponsesJsonBody(
   index: StrictToolSchemaIndex,
   text: string,
@@ -399,7 +330,6 @@ class StrictSseRewriter {
 
   constructor(private readonly index: StrictToolSchemaIndex) {}
 
-  /** Rewrite one SSE line (without its terminator), or return it unchanged. */
   rewriteLine(line: string): string {
     if (
       !line.startsWith('data:') ||
@@ -472,12 +402,6 @@ class StrictSseRewriter {
   }
 }
 
-/**
- * Rewrite function-call `arguments` in a Responses SSE stream. Lines are
- * forwarded as soon as they are complete, so argument deltas still stream;
- * only completed-call events are re-serialized, and every other byte passes
- * through as received.
- */
 export function createStrictResponsesSseTransform(
   index: StrictToolSchemaIndex,
 ): TransformStream<Uint8Array, Uint8Array> {
@@ -510,7 +434,6 @@ export function createStrictResponsesSseTransform(
   });
 }
 
-/** Buffer a non-streaming Responses JSON body and clean its function calls. */
 export function createStrictResponsesJsonTransform(
   index: StrictToolSchemaIndex,
 ): TransformStream<Uint8Array, Uint8Array> {
@@ -536,7 +459,6 @@ export class RequestBodyTooLargeError extends Error {
   }
 }
 
-/** Read a request body to text, failing past `maxBytes`. */
 export async function readBodyText(
   body: ReadableStream<Uint8Array> | null,
   maxBytes: number,

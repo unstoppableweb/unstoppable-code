@@ -3,16 +3,9 @@ import type {
   OrgTranscriptTurn,
 } from '@canopy/protocol/canopy-core';
 
-/**
- * Markdown and JSONL renderings of a session, shared by the single-session
- * download and the export so the two can't drift. Both render one page of
- * turns at a time, so a large session is never held whole.
- */
-
 export const UNAVAILABLE_TURN_TEXT =
   "This part of the transcript isn't available.";
 
-/** A fence longer than any backtick run in `content`. */
 export function codeFence(content: string): string {
   let longest = 0;
   for (const match of content.matchAll(/`+/g)) {
@@ -77,7 +70,6 @@ export function renderTurnsMarkdown(
   return parts.length === 0 ? '' : `${parts.join('\n')}\n`;
 }
 
-/** JSONL: one normalized message per line, or an `unavailable` record per unreadable turn. */
 export function renderTurnsJsonl(turns: readonly OrgTranscriptTurn[]): string {
   const lines: string[] = [];
   for (const turn of turns) {

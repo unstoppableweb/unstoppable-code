@@ -38,14 +38,6 @@ export class AutomationParseError extends Error {
   }
 }
 
-// The canonicalizers below rebuild every nested object literal in a fixed
-// field order (the automation document nests unions, unlike the flat Agent
-// document), so `JSON.stringify` over the result is deterministic regardless
-// of the key order the caller serialized. The protocol validator has already
-// rejected unknown fields, sorted `inputKeys`, and normalized plugin refs;
-// normalization is repeated here so the hash never depends on the validator's
-// internals.
-
 function canonicalizeTrigger(
   trigger: SharedAutomationTrigger,
 ): SharedAutomationTrigger {
@@ -122,11 +114,6 @@ function canonicalizePromptReferences(
   });
 }
 
-/**
- * Rebuilds `pipelineDependencies` against the canonical prompt. Spans are
- * validated after the prompt is canonicalized and rejected on any mismatch;
- * offsets are never shifted to fit.
- */
 function canonicalizePipelineDependencies(
   prompt: string,
   dependencies: SharedAutomationPipelineDependency[] | undefined,
@@ -149,10 +136,6 @@ function canonicalizePipelineDependencies(
   return canonical;
 }
 
-/**
- * CAN-10044 rule A1: a publication keeps each valid GitHub pin; every other
- * parse rebuilds refs unpinned, as before.
- */
 function canonicalPlugins(
   plugins: readonly PinnedShareablePluginRef[],
   keepPluginPins: boolean,
@@ -238,8 +221,6 @@ function canonicalizeAction(
     case 'worktree_pipeline':
       return {
         type: 'worktree_pipeline',
-        // Validated destination kind; v1 to v3 documents carry `workspace`,
-        // so their canonical form and hash are unchanged.
         target: { kind: action.target.kind },
         pipeline: canonicalizePipelineRef(action.pipeline),
         inputKeys: [...action.inputKeys].sort(),
@@ -354,21 +335,12 @@ function canonicalizeAutomation(
   };
 }
 
-/**
- * The shared automation reader version a request reads (CAN-10044): a plain
- * decimal of at least 1, capped at this build's version. Anything else is 1,
- * a reader that doesn't read plugin pins.
- */
 export function automationReaderVersion(request: Request): number {
   const value = request.headers.get(SHARED_AUTOMATION_READER_VERSION_HEADER);
   if (value === null || !/^[1-9][0-9]{0,8}$/.test(value)) return 1;
   return Math.min(Number(value), SHARED_AUTOMATION_READER_VERSION);
 }
 
-/**
- * CAN-10044 rule A2: the hash never covers plugin pins, so every reader,
- * old or new, compares one hash, and an unpinned document hashes as before.
- */
 export function hashSharedAutomation(
   automation: SharedAutomationDocument,
 ): string {
@@ -377,11 +349,6 @@ export function hashSharedAutomation(
     .digest('hex');
 }
 
-/**
- * Parse a shared automation. `keepPluginPins` (CAN-10044 rule A1) is for a
- * publication through the REST routes and for a pin-reading (reader 2) read
- * only; every other parse drops pins exactly as before.
- */
 export function parseSharedAutomation(
   value: unknown,
   options: { readonly keepPluginPins?: boolean } = {},
@@ -392,7 +359,6 @@ export function parseSharedAutomation(
     throw new AutomationParseError(result.error);
   }
   const automation = canonicalizeAutomation(result.document, keepPluginPins);
-  // The cap measures what every reader stores and hashes, without pins.
   if (
     serializedByteLength(automationForReader(automation, 1)) >
     MAX_SHARED_AUTOMATION_BYTES

@@ -26,22 +26,13 @@ import { CloudAgentWatcherStatus, Prisma } from '../../../../generated/client';
 import { agentActionUuid, webAgentTurnRequestId } from '../host-context';
 
 export const CLOUD_CHAT_WATCHER_TRIGGER = 'worktree_chat_completion';
-/**
- * A chat watcher armed by canonical project ids (CAN-6310). Its row is a
- * chat watcher's, on a chat of any project with the destination chat's
- * owner, and the poller observes it the same way.
- */
 export const CLOUD_PROJECT_CHAT_WATCHER_TRIGGER =
   'project_task_chat_completion';
-/** A watcher on a chat starting in a project or task (CAN-6310). */
 export const CLOUD_PROJECT_NEW_CHAT_WATCHER_TRIGGER =
   'project_new_chat_started';
-/** A watcher on a cloud run the destination chat started (CAN-6339). */
 export const CLOUD_PIPELINE_WATCHER_TRIGGER = 'worktree_pipeline_completion';
-/** A wakeup of the destination chat once its delay has passed (CAN-6311). */
 export const CLOUD_SCHEDULED_WAKEUP_TRIGGER = 'scheduled_wakeup';
 
-/** The triggers whose watchers wait for one chat's turn to end. */
 export type CloudChatTurnWatcherTrigger =
   | typeof CLOUD_CHAT_WATCHER_TRIGGER
   | typeof CLOUD_PROJECT_CHAT_WATCHER_TRIGGER;
@@ -54,16 +45,12 @@ export function isCloudChatTurnWatcherTrigger(
     trigger === CLOUD_PROJECT_CHAT_WATCHER_TRIGGER
   );
 }
-/** A watcher that has not fired within a day is dropped. */
 export const CLOUD_AGENT_WATCHER_TTL_MS = 24 * 60 * 60 * 1000;
-/** Active watchers one destination chat may hold. */
 export const CLOUD_AGENT_WATCHER_DESTINATION_CAP = 20;
-/** The poller's first look at a new watcher. */
 export const CLOUD_AGENT_WATCHER_FIRST_CHECK_DELAY_MS = 15_000;
 
 const WATCHER_LOCK = 3060;
 
-/** Statuses a chat still counts as watching under. */
 export const LIVE_WATCHER_STATUSES: readonly CloudAgentWatcherStatus[] = [
   CloudAgentWatcherStatus.ACTIVE,
   CloudAgentWatcherStatus.FIRING,
@@ -81,7 +68,6 @@ const LIVE_SESSION_STATUSES: ReadonlySet<string> = new Set([
   'CANCELLING',
 ]);
 
-/** Whether a Core session is running or about to: a turn is in flight. */
 export function isLiveCoreSession(session: CloudCoreSessionDetail): boolean {
   return (
     session.activeTurnId !== undefined ||
@@ -89,20 +75,12 @@ export function isLiveCoreSession(session: CloudCoreSessionDetail): boolean {
   );
 }
 
-/** Session statuses Core holds while it starts a turn that names no turn yet. */
 const STARTING_SESSION_STATUSES: ReadonlySet<string> = new Set([
   'QUEUED',
   'STARTING',
   'CONTINUE_REQUESTED',
 ]);
 
-/**
- * Whether Core runs a turn of the session, or is starting one, on turn
- * evidence: the turn Core names as active, or a session starting a queued
- * turn. Core keeps a session RUNNING for minutes after its last turn ends
- * (CAN-6607), so RUNNING or CANCELLING with no active turn is not a turn
- * (CAN-6623).
- */
 export function isCoreTurnRunning(session: CloudCoreSessionDetail): boolean {
   return (
     session.activeTurnId !== undefined ||
@@ -110,7 +88,6 @@ export function isCoreTurnRunning(session: CloudCoreSessionDetail): boolean {
   );
 }
 
-/** Core's durable sequence of the newest message, or 0 without one. */
 export function latestMessageSequence(
   messages: readonly CloudCoreMessage[],
 ): bigint {
@@ -126,7 +103,6 @@ export function isTerminalTurn(turn: ConversationTurn): boolean {
   return TERMINAL_TURN_STATUSES.has(turn.status);
 }
 
-/** The turn Core queued last; turns are ordered by their queue position. */
 export function latestTurn(
   turns: readonly ConversationTurn[],
 ): ConversationTurn | null {
@@ -144,25 +120,11 @@ export function isConversationSnapshot(
   return !('@type' in value);
 }
 
-/**
- * What the watcher remembers about the target at setup. On a conversation
- * v2 session, `stateVersion` is the conversation's state version, `turnId`
- * the latest turn if it had already finished, `queueOrder` the highest
- * queue position, and `unfinishedTurnIds` the turns still queued or running;
- * the watcher fires only for a turn that was unfinished at setup or queued
- * after it. On a v1 session, `stateVersion` is the newest message
- * sequence, `turnId` the turn running at setup, and `sessionStatus` the
- * session's status; the watcher fires once the session is idle again with
- * a newer message, or once a session that was still open at setup ends.
- */
 export interface WatcherTargetBaseline {
   readonly stateVersion: bigint;
   readonly turnId: string | null;
-  /** The v1 session's status at setup; null on a v2 session. */
   readonly sessionStatus: string | null;
-  /** The v2 highest queue position at setup (-1 with no turns); null on v1. */
   readonly queueOrder: bigint | null;
-  /** The v2 turns still queued or running at setup; empty on v1. */
   readonly unfinishedTurnIds: readonly string[];
 }
 
@@ -194,33 +156,23 @@ export function baselineOfSession(
   };
 }
 
-/** The target chat as the watcher reads it through Core. */
 export interface WatcherTargetSession {
   readonly accountId: string;
   readonly sessionId: string;
   readonly protocolVersion: number | null;
 }
 
-/** Messages read per look at a v1 target; a turn's reply is near the end. */
 export const CLOUD_AGENT_WATCHER_MESSAGE_WINDOW = 20;
 
 export interface ArmCloudChatWatcherInput {
   readonly ownerUserId: number;
   readonly destinationChatId: string;
   readonly target: AgentChatWatcherTarget;
-  /**
-   * How the watcher was armed, which its list rows and fired events name;
-   * `worktree_chat_completion` by default.
-   */
   readonly trigger?: CloudChatTurnWatcherTrigger;
   readonly label?: string;
   readonly followUpInstruction?: string;
   readonly allowDuplicate?: boolean;
   readonly armForNextCompletion: boolean;
-  /**
-   * The write whose submitted turn the watcher waits for. A bound watcher
-   * fires only when that turn ends, and is never deduped either way.
-   */
   readonly forWrite?: { readonly idempotencyKey: string };
   readonly idempotencyKey: string;
   readonly now?: Date;
@@ -233,13 +185,8 @@ export function cloudAgentWatcherId(
   return agentActionUuid(`watcher:${String(ownerUserId)}:${idempotencyKey}`);
 }
 
-/** The label column's width, in characters (code points). */
 const LABEL_COLUMN_WIDTH = 256;
 
-/**
- * `text` cut to at most `max` code points without splitting a grapheme,
- * ending in an ellipsis when it was cut.
- */
 function boundText(text: string, max: number): string {
   if (Array.from(text).length <= max) return text;
   let kept = '';
@@ -254,7 +201,6 @@ function boundText(text: string, max: number): string {
   return `${kept}\u2026`;
 }
 
-/** The label a watcher armed without one shows, within the label column. */
 export function defaultWatcherLabel(targetTitle: string | null): string {
   const title = targetTitle?.trim();
   return boundText(
@@ -302,12 +248,6 @@ async function readTargetBaseline(
 
 type WatcherClient = Pick<typeof prisma, 'cloudAgentWatcher'>;
 
-/**
- * What a key already armed for its owner: its own watcher, in any status
- * but deleted (`own`), or the watcher it was deduped onto (`deduped`).
- * `ownRow` says whether the key's own row exists at all, deleted or not,
- * so arming it again updates that row instead of inserting one.
- */
 async function armedForKey(
   client: WatcherClient,
   ownerUserId: number,
@@ -343,7 +283,6 @@ async function armedForKey(
   };
 }
 
-/** What arming reads of its target chat. */
 const TARGET_CHAT_SELECT = {
   externalId: true,
   taskChatExternalId: true,
@@ -358,24 +297,6 @@ const TARGET_CHAT_SELECT = {
   },
 } as const;
 
-/**
- * Arm a chat-completion watcher owned by the destination chat's owner.
- *
- * - Arming again under a key that already armed a watcher returns that
- *   watcher and arms nothing, also after it fired, failed delivery, or
- *   expired, so a retried write reuses the watchers it armed. The key's own
- *   watcher id derives from the idempotency key (`created: true`).
- * - Unless `allowDuplicate` is set, an identical active watcher of the
- *   destination chat (same target, label, and follow-up) is returned with
- *   `created: false` instead of arming another, and the key is recorded on
- *   it, so arming the key again returns it the same way.
- * - A deleted watcher no longer counts: arming its key again arms its own
- *   watcher anew.
- *
- * The target's conversation is read first so the watcher fires only for a
- * turn that finishes later. An unbound watcher armed without
- * `armForNextCompletion` needs a turn queued or running in that same read.
- */
 export async function armCloudChatWatcher(
   input: ArmCloudChatWatcherInput,
 ): Promise<AgentArmedChatWatcher> {
@@ -433,9 +354,7 @@ export async function armCloudChatWatcher(
 export interface ArmCloudProjectNewChatWatcherInput {
   readonly ownerUserId: number;
   readonly destinationChatId: string;
-  /** The project, and the task when one was named, resolved by the caller. */
   readonly target: AgentProjectChatScope;
-  /** The project's name and the task's title, for the default label. */
   readonly scopeTitle: string | null;
   readonly label?: string;
   readonly followUpInstruction?: string;
@@ -444,7 +363,6 @@ export interface ArmCloudProjectNewChatWatcherInput {
   readonly now?: Date;
 }
 
-/** The label a new-chat watcher armed without one shows. */
 export function defaultNewChatWatcherLabel(scopeTitle: string | null): string {
   const title = scopeTitle?.trim();
   return boundText(
@@ -453,14 +371,6 @@ export function defaultNewChatWatcherLabel(scopeTitle: string | null): string {
   );
 }
 
-/**
- * Arm a `project_new_chat_started` watcher on a project, or one of its
- * tasks, the caller has already resolved under its target rules. It fires
- * once, for the first chat in that scope, other than the destination chat,
- * whose first input comes at or after this arming (`startedAfter`). Keys,
- * dedupe (same scope, label and follow-up), the destination's cap and
- * re-arming a deleted key's watcher work as for a chat watcher.
- */
 export async function armCloudProjectNewChatWatcher(
   input: ArmCloudProjectNewChatWatcherInput,
 ): Promise<AgentArmedChatWatcher> {
@@ -529,10 +439,6 @@ export async function armCloudProjectNewChatWatcher(
   });
 }
 
-/**
- * The target and baseline columns a watcher of another trigger leaves
- * empty, so a key re-armed under a new trigger keeps nothing of the old.
- */
 function unusedTargetColumns(): {
   readonly targetChatExternalId: null;
   readonly targetOperationId: null;
@@ -581,7 +487,6 @@ function unusedTargetColumns(): {
   };
 }
 
-/** The lifecycle columns every newly armed watcher starts with. */
 function freshArmColumns(now: Date): {
   readonly status: CloudAgentWatcherStatus;
   readonly leaseOwner: null;
@@ -610,7 +515,6 @@ function freshArmColumns(now: Date): {
   };
 }
 
-/** Refuse a watcher the destination chat has no room for. */
 async function requireDestinationCapacity(
   client: WatcherClient,
   destinationChatId: string,
@@ -629,14 +533,6 @@ async function requireDestinationCapacity(
   }
 }
 
-/**
- * `target` where its chat is now. An Add repository combine moves a chat's
- * worktree to another project, so a target naming the project it left (a
- * replayed event's, which is never rewritten) names the chat's current one
- * when the chat (its task and id as `watcherTargetOfChat` gives them) is the
- * owner's and a committed move receipt from that project answers its live
- * owner. Any other target is returned as given.
- */
 export async function resolveCloudWatcherTarget(
   ownerUserId: number,
   target: AgentChatWatcherTarget,
@@ -670,7 +566,6 @@ export async function resolveCloudWatcherTarget(
   return moved === null ? target : { ...target, workspaceId: moved.projectId };
 }
 
-/** A chat's identity as a watcher target: its workspace, task, and id. */
 function watcherTargetOfChat(chat: {
   readonly externalId: string;
   readonly taskChatExternalId: string | null;
@@ -683,19 +578,12 @@ function watcherTargetOfChat(chat: {
   };
 }
 
-/** What a watcher row stores of its target. */
 export interface StoredWatcherTarget {
   readonly workspaceExternalId: string;
   readonly targetChatExternalId: string;
   readonly targetWorktreeExternalId: string | null;
 }
 
-/**
- * The targets of an owner's watcher rows, as they were armed: the stored
- * workspace, task, and chat. A row armed before its task was stored reads
- * the task from its chat, archived or purged alike, in the same workspace;
- * null when that chat is gone too, since no task can be named for it.
- */
 export async function storedWatcherTargets(
   ownerUserId: number,
   rows: readonly StoredWatcherTarget[],
@@ -739,16 +627,6 @@ export async function storedWatcherTargets(
   });
 }
 
-/**
- * The armed watcher's row, written under the owner's lock once the target's
- * baseline is known. `target` is the identity resolved from the target's
- * chat row, which every event the watcher fires names. The row is the
- * watcher the key already armed (its own, unless deleted, or the one it was
- * deduped onto), an identical active one (without `allowDuplicate`, which
- * records the key on it), the key's deleted
- * watcher armed again under its id with the next arm generation, no stored
- * event, and no deduped keys, or a new row.
- */
 export async function persistArmedCloudChatWatcher(
   input: Pick<
     ArmCloudChatWatcherInput,
@@ -787,7 +665,6 @@ export async function persistArmedCloudChatWatcher(
     if (input.allowDuplicate !== true && boundClientRequestId === null) {
       const duplicate = await tx.cloudAgentWatcher.findFirst({
         where: {
-          // A write-bound watcher belongs to its write alone.
           boundClientRequestId: null,
           destinationChatExternalId: input.destinationChatId,
           targetChatExternalId: input.target.chatId,
@@ -825,8 +702,6 @@ export async function persistArmedCloudChatWatcher(
       ...freshArmColumns(now),
     };
     if (existing.ownRow) {
-      // The key's watcher was deleted; the key arms it again under its id,
-      // as a new generation, so its delivery posts a new turn.
       await tx.cloudAgentWatcher.updateMany({
         where: { externalId, status: CloudAgentWatcherStatus.DELETED },
         data: { ...row, armGeneration: { increment: 1 } },
@@ -849,14 +724,9 @@ export async function persistArmedCloudChatWatcher(
 export interface ArmCloudPipelineWatcherInput {
   readonly ownerUserId: number;
   readonly destinationChatId: string;
-  /** The destination chat's project and task, which started the run. */
   readonly workspaceId: string;
   readonly worktreeId: string;
   readonly target: AgentPipelineWatcherTarget;
-  /**
-   * The watched run's workflow name, for the default label; null on a
-   * watcher on later runs, which names their workflow id instead.
-   */
   readonly pipelineName: string | null;
   readonly label?: string;
   readonly followUpInstruction?: string;
@@ -865,7 +735,6 @@ export interface ArmCloudPipelineWatcherInput {
   readonly now?: Date;
 }
 
-/** The label a run watcher armed without one shows, within the label column. */
 export function defaultRunWatcherLabel(pipelineName: string): string {
   const name = pipelineName.trim();
   return boundText(
@@ -874,7 +743,6 @@ export function defaultRunWatcherLabel(pipelineName: string): string {
   );
 }
 
-/** The default label of a watcher on the runs its chat starts later. */
 export function defaultLaterRunsWatcherLabel(
   pipelineId: string | null,
 ): string {
@@ -884,10 +752,6 @@ export function defaultLaterRunsWatcherLabel(
   );
 }
 
-/**
- * A run's reported pause as `reported_pause_keys` holds it: one entry per
- * run, its latest reported pause (`cloudRunPauseKey`).
- */
 export function reportedPauseEntry(
   executionId: string,
   pauseKey: string,
@@ -895,7 +759,6 @@ export function reportedPauseEntry(
   return `${executionId.toLowerCase()}:${pauseKey}`;
 }
 
-/** The terminal statuses a watcher fires on, in a stable order. */
 function storedTerminalStatuses(
   statuses: readonly AgentPipelineTerminalStatus[] | undefined,
 ): AgentPipelineTerminalStatus[] {
@@ -907,12 +770,6 @@ function storedTerminalStatuses(
   return order.filter((status) => statuses?.includes(status) ?? false);
 }
 
-/**
- * The watcher a key already armed for its owner (its own, unless deleted, or
- * the one it was deduped onto), or null. A retried setup gets it back before
- * the run is read again, so a run that ended since still answers the
- * watcher the first attempt armed.
- */
 export async function cloudWatcherArmedForKey(
   ownerUserId: number,
   idempotencyKey: string,
@@ -926,17 +783,6 @@ export async function cloudWatcherArmedForKey(
   ).armed;
 }
 
-/**
- * Arm a watcher on a cloud run the destination chat started, once the
- * caller has read the run and found it live, or, without an execution id,
- * on the runs it starts from now on, of one workflow when `pipelineId`
- * names it (CAN-6391). It records when it was armed (`armed_at`), so only
- * a pause that begins after notifies. Keys, dedupe, the
- * destination's cap and re-arming a deleted key's watcher work as for a
- * chat watcher (`persistArmedCloudChatWatcher`); a duplicate is an active
- * watcher on the same run (or later runs of the same workflow) with the
- * same statuses, label and follow-up.
- */
 export async function armCloudPipelineWatcher(
   input: ArmCloudPipelineWatcherInput,
 ): Promise<AgentArmedChatWatcher> {
@@ -1026,12 +872,10 @@ export interface ArmCloudScheduledWakeupInput {
   readonly now?: Date;
 }
 
-/** The label a wakeup shows, as desktop words it. */
 export function defaultWakeupLabel(delaySeconds: number): string {
   return `Wake up in ${String(delaySeconds)} seconds`;
 }
 
-/** A stored wakeup's target: its delay and due time. */
 function storedWakeup(row: {
   readonly wakeupDelaySeconds: number | null;
   readonly wakeupDueAt: Date | null;
@@ -1044,21 +888,6 @@ function storedWakeup(row: {
       };
 }
 
-/**
- * Arm a `scheduled_wakeup` watcher (CAN-6311): one notification of the
- * destination chat once `delaySeconds` have passed. Its first and only look
- * is its due time (`nextCheckAt`), and it remembers the chat's lifecycle
- * revision, so a chat archived or deleted before then, even one restored
- * since, gets nothing.
- *
- * - A key that already armed a wakeup returns it, also after it fired; a
- *   deleted one no longer counts, and its key arms a new one under its id.
- * - While the chat has a pending wakeup (active or being delivered, armed
- *   since its last restore) with the same delay and follow-up instruction,
- *   that wakeup is returned with its original due time (`created: false`),
- *   and the key is recorded on it, as desktop dedupes.
- * - It counts against the destination chat's active watcher cap.
- */
 export async function armCloudScheduledWakeup(
   input: ArmCloudScheduledWakeupInput,
 ): Promise<AgentArmedScheduledWakeup> {
@@ -1112,7 +941,6 @@ export async function armCloudScheduledWakeup(
         );
       return armedRow(row, existing.armed.created);
     }
-    // The chat to wake: the owner's, live, in a live project.
     const chat = await tx.cloudChat.findFirst({
       where: {
         externalId: input.destinationChatId,
@@ -1134,8 +962,6 @@ export async function armCloudScheduledWakeup(
         'invalid_target',
         'This chat can no longer be woken.',
       );
-    // A pending wakeup is one not delivered yet, being delivered included,
-    // armed since the chat's last restore: one armed before it is dropped.
     const pending = await tx.cloudAgentWatcher.findFirst({
       where: {
         destinationChatExternalId: input.destinationChatId,
@@ -1169,7 +995,6 @@ export async function armCloudScheduledWakeup(
       label,
       followUpInstruction,
       ...freshArmColumns(now),
-      // Its only look is when it is due.
       nextCheckAt: dueAt,
     };
     if (existing.ownRow) {
@@ -1200,7 +1025,6 @@ export async function armCloudScheduledWakeup(
   });
 }
 
-/** A stored run watcher's target: its run, or the later runs it follows. */
 export function storedRunTarget(row: {
   readonly targetOperationId: string | null;
   readonly targetPipelineId: string | null;
@@ -1223,11 +1047,6 @@ export function storedRunTarget(row: {
   };
 }
 
-/**
- * The live watchers the destination chat owns, oldest first, each under the
- * target it was armed on. A row whose target can no longer be named is left
- * out; the poller fails it.
- */
 export async function listCloudChatWatchers(input: {
   readonly ownerUserId: number;
   readonly destinationChatId: string;
@@ -1328,11 +1147,6 @@ export async function listCloudChatWatchers(input: {
   });
 }
 
-/**
- * Delete the destination chat's own active watchers. A watcher whose
- * notification is being delivered is `busy`; anything else the chat does
- * not own, or that is no longer live, is `not_found`.
- */
 export async function deleteCloudChatWatchers(input: {
   readonly ownerUserId: number;
   readonly destinationChatId: string;
@@ -1372,16 +1186,6 @@ async function deleteOne(
   return updated.count === 1 ? 'deleted' : 'busy';
 }
 
-/**
- * Move the live watchers that follow chats an Add repository combine moved
- * to `projectId`, the project they moved to: the watchers on those chats,
- * new-chat watchers on a moved task (CAN-6310), whose task is its root
- * chat, the moved chats' own wakeups (CAN-6311), which name their chat's
- * project, and the moved chats' own pipeline watchers (CAN-6391), since a watcher on later runs
- * matches the runs its chat's task starts by their project, which is the
- * new one from now on. A run started before the move keeps the project it
- * left, which the chat no longer reaches.
- */
 export async function moveCloudAgentWatchersWithChats(
   client: WatcherClient,
   movedChatIds: readonly string[],
@@ -1412,11 +1216,6 @@ export async function moveCloudAgentWatchersWithChats(
   return moved.count;
 }
 
-/**
- * Bring forward the next check of every active watcher on a chat whose
- * turn just finished, so the next poll delivers without waiting out the
- * schedule. Best effort: the schedule is the backstop.
- */
 export async function expediteCloudAgentWatchersForChat(
   targetChatId: string,
   now: Date = new Date(),

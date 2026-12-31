@@ -2,7 +2,7 @@
 title: 'Create an API key for other tools'
 description: 'Create a personal Unstoppable Code API key on the Account page, copy it when it appears, use it in another tool, and revoke it when you no longer need it.'
 date: 2026-12-11
-updated: 2026-12-17
+updated: 2026-12-28
 author: michael-campagnolo
 category: accounts-and-billing
 keywords:
@@ -16,7 +16,7 @@ heroImage: /support/accounts-and-billing/create-an-api-key/hero.png
 draft: false
 ---
 
-An API key lets another tool make requests through your Unstoppable Code account.
+An API key lets another tool make requests through your Unstoppable Code account. Anyone with the key can use most of the API as you, including for organizations you belong to. You can't limit what a key can do, and it doesn't expire, so treat it like a password.
 
 ## Before you start
 
@@ -32,4 +32,4 @@ An API key lets another tool make requests through your Unstoppable Code account
 
 ## If you lose the key
 
-You can only copy the full value from the creation dialog. If you close it without saving the key, find the key by name under **API keys** and select **Remove**. Choose **Delete** to revoke it, then create a replacement for your tool.
+You can only copy the full value from the creation dialog. If you close it without saving the key, find the key by name under **API keys** and select **Remove**. Choose **Delete** to revoke it. The key stops working, so create a replacement for your tool.

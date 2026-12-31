@@ -1,4 +1,3 @@
-/** Kind-specific authentication; credentials never fall back to another kind. */
 import {
   DeviceRelayTokenRequestSchema,
   deviceKindOrDefault,
@@ -18,6 +17,8 @@ import {
 import { mintDeviceRelayToken } from '@/lib/device-relay/token';
 import { liveShareGrantForMint } from '@/lib/live-share/live-share-relay';
 import { checkRemoteControlAdmissionEntitlement } from '@/lib/remote-control-entitlement';
+import type { CurrentAccountUser } from '@/lib/account/auth-gate-service';
+import { phoneSessionUser } from '@/lib/device-relay/phone-session';
 import { getCurrentSessionUser } from '@/lib/session-user';
 import { isRemoteControlRequestOriginTrusted } from '@/lib/device-relay/request-origin';
 import { v1Route } from '@/lib/observability/api-route';
@@ -68,16 +69,14 @@ export const POST = v1Route(
       );
     const { installId, liveShare, ...tokenRequest } = parsed.data;
     const kind = deviceKindOrDefault(tokenRequest);
-    // Live share viewers are desktop only (CAN-10118, D23).
-    if (liveShare !== undefined && kind !== 'desktop')
+    if (liveShare !== undefined && kind === 'browser')
       return errorResponse(
         400,
         'invalid_request',
         'Invalid device token request.',
       );
     let userId: string;
-    // Only a desktop request records its install ID; browser and mobile
-    // requests ignore the field.
+    let viewerUserId: number | null = null;
     let desktopUserId: number | null = null;
     let desktopApiKeyId: number | null = null;
     if (kind === 'desktop') {
@@ -93,6 +92,7 @@ export const POST = v1Route(
       userId = result.user.externalId;
       desktopUserId = result.user.id;
       desktopApiKeyId = result.user.apiKeyId;
+      viewerUserId = result.user.id;
     } else {
       if (kind === 'browser' && !isRemoteControlRequestOriginTrusted(request))
         return errorResponse(
@@ -100,39 +100,49 @@ export const POST = v1Route(
           'origin_mismatch',
           'The request origin does not match this deployment.',
         );
-      const headers = new Headers(request.headers);
+      let sessionUser: CurrentAccountUser;
       if (kind === 'browser') {
+        const headers = new Headers(request.headers);
         headers.delete('authorization');
-      } else {
-        // Better Auth sessions are allowed; an API key or cookie is never a
-        // substitute for the mobile bearer credential.
-        if (!/^Bearer \S+$/i.test(headers.get('authorization') ?? ''))
+        const result = await getCurrentSessionUser(
+          new Request(request.url, { headers }),
+          { disableCookieCache: true, allowAnonymous: true },
+        );
+        if (!result.ok)
           return errorResponse(
-            401,
+            result.response.status,
             'unauthorized',
-            'A session bearer is required.',
+            'A valid personal session is required.',
           );
-        headers.delete('cookie');
+        if (result.user.isAnonymous)
+          return errorResponse(
+            403,
+            'personal_account_required',
+            'Log in with a personal account to connect devices.',
+          );
+        sessionUser = result.user;
+      } else {
+        const result = await phoneSessionUser(request);
+        if (!result.ok)
+          return result.reason === 'anonymous'
+            ? errorResponse(
+                result.status,
+                'personal_account_required',
+                'Log in with a personal account to connect devices.',
+              )
+            : errorResponse(
+                result.status,
+                'unauthorized',
+                result.reason === 'bearer_required'
+                  ? 'A session bearer is required.'
+                  : 'A valid personal session is required.',
+              );
+        sessionUser = result.user;
       }
-      const result = await getCurrentSessionUser(
-        new Request(request.url, { headers }),
-        { disableCookieCache: true, allowAnonymous: true },
-      );
-      if (!result.ok)
-        return errorResponse(
-          result.response.status,
-          'unauthorized',
-          'A valid personal session is required.',
-        );
-      if (result.user.isAnonymous)
-        return errorResponse(
-          403,
-          'personal_account_required',
-          'Log in with a personal account to connect devices.',
-        );
-      const entitlement = await checkRemoteControlAdmissionEntitlement(
-        result.user,
-      );
+      const entitlement =
+        liveShare === undefined
+          ? await checkRemoteControlAdmissionEntitlement(sessionUser)
+          : 'allowed';
       if (entitlement === 'unavailable')
         return errorResponse(
           503,
@@ -145,7 +155,8 @@ export const POST = v1Route(
           'entitlement_denied',
           "Remote control isn't available for this account.",
         );
-      userId = result.user.externalId;
+      userId = sessionUser.externalId;
+      if (kind === 'mobile') viewerUserId = sessionUser.id;
     }
     const config = readDeviceRelayConfig();
     if (!config)
@@ -154,27 +165,20 @@ export const POST = v1Route(
         'device_relay_not_configured',
         'Device relay is not configured.',
       );
-    // The database clock, the one revocations are stamped with (CAN-7468),
-    // so the relay compares a token's mint time with a revocation on one clock.
-    // A desktop key's time is read after rechecking the key, ordered against
-    // its revoke, so a key revoked with its device can't mint past the cutoff.
     const readMintTime = (): Promise<number | null | 'busy'> =>
       desktopUserId !== null && desktopApiKeyId !== null
         ? readDesktopMintTimeMs(desktopUserId, desktopApiKeyId)
         : readDatabaseTimeMs();
-    // A live-share token (CAN-10166) is minted only for the caller's own
-    // live grant; liveShareGrantForMint reads the mint time before its last
-    // grant check, so a grant removed meanwhile revokes the token.
     let now: number | null | 'busy';
     let liveGrant: DeviceRelayLiveShareGrant | undefined;
     if (liveShare === undefined) {
       now = await readMintTime();
     } else {
       const live =
-        desktopUserId === null
+        viewerUserId === null
           ? null
           : await liveShareGrantForMint(
-              desktopUserId,
+              viewerUserId,
               liveShare.grantId,
               readMintTime,
             );
@@ -209,13 +213,6 @@ export const POST = v1Route(
             config,
             now,
           });
-    // CAN-7214: join this install to its relay device for catalog presence.
-    // Awaited so the mapping exists before the desktop connects; it never
-    // throws, so it cannot fail the mint (losing presence beats losing the
-    // relay connection). No separate timeout: authentication above already
-    // depends on the same database.
-    // A live-share mint names the viewer's device for one grant, not the
-    // install's own relay device, so it never rebinds the install.
     if (
       desktopUserId !== null &&
       installId !== undefined &&

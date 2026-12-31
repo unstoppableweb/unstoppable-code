@@ -7,19 +7,6 @@ import { mergePersonalProject } from './duplicates';
 import { recordProjectLifecycleEvent } from './lifecycle-events';
 import { moveProjectMemory } from './memory-hook';
 
-/*
- * A checkout that changes projects carries its project identity with it
- * (CAN-5189, contract section 21.6). When a completed setup took the checkout
- * from the member's Personal registration and no other device still uses that
- * registration, the whole project moved:
- *
- * - into another Personal project (an explicit link): the registration becomes
- *   a redirect to it, as a merged duplicate does, unless another checkout's
- *   binding of it could not move there (the merge is refused);
- * - into an organization project (CAN-3415 conversion): it redirects there,
- *   stays restorable for a move back, and the member's memory follows (D20).
- */
-
 interface MovedTo {
   id: number;
   externalId: string;
@@ -85,12 +72,6 @@ export async function settleCompletedCheckoutMove(
   });
 }
 
-/**
- * An organization binding released the checkout back to the Personal
- * registration it came from (move back to Personal, or a rolled-back
- * conversion): the registration stops redirecting, and the member's memory
- * returns with it.
- */
 export async function settleCheckoutReturnedToPersonal(
   tx: Prisma.TransactionClient,
   input: {

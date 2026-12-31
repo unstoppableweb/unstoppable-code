@@ -44,19 +44,10 @@ export interface AdminAiGatewayModelView {
   id: string;
   gatewayId: string;
   cursorModelId: string | null;
-  /**
-   * Server-only: the provider's own id for this row's `byok/` twin. Admin
-   * views carry it; the public catalog serializers never do.
-   */
   providerModelId: string | null;
   label: string;
   family: AiGatewayModelFamily;
   familyLabel: string;
-  /**
-   * `null` for a cleared/unset description, so an admin GET → edit → PATCH
-   * round-trip reflects the stored state instead of collapsing "cleared" and
-   * "leave unchanged" into the same absent key.
-   */
   description: string | null;
   recommendedHarness: AiGatewayHarness;
   contextWindow: number;
@@ -67,11 +58,6 @@ export interface AdminAiGatewayModelView {
   showMoreOnly: boolean;
   supportedThinkingLevels: AiGatewayThinkingLevel[];
   toolSchemaProfile: AiGatewayToolSchemaProfile;
-  /**
-   * Server-only proxy routing flag. Admin views carry it; the public catalog
-   * serializers never do, because shipped desktop parsers reject unknown
-   * shapes.
-   */
   strictToolSchemas: boolean;
   active: boolean;
   sortOrder: number;

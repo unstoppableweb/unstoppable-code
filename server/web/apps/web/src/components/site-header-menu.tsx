@@ -13,34 +13,8 @@ import { BrandLogo } from '@/components/canopy-logo';
 
 const MENU_ID = 'site-header-menu';
 
-/**
- * Tailwind's `sm` breakpoint. The desktop nav takes over at this width and
- * this whole component is `display: none`, so an open menu must close when
- * the viewport crosses it — otherwise the body scroll-lock would outlive the
- * (now invisible) overlay.
- */
 const DESKTOP_MEDIA_QUERY = '(min-width: 640px)';
 
-/**
- * Phone-width menu for the public-site header: a hamburger button that opens
- * a full-screen overlay with the nav links stacked and the sign-in CTA as a
- * full-width button — the standard mobile marketing-site pattern (see
- * Vercel's mobile header) instead of cramming every link onto the top row.
- * Rendered only below `sm`; the desktop header keeps its inline text links.
- *
- * The overlay implements the modal dialog pattern: `role="dialog"` +
- * `aria-modal` + an accessible name, focus moves to the close button on
- * open, Tab/Shift+Tab are trapped inside the overlay, and focus returns to
- * the hamburger on close. It also locks body scroll while open, closes on
- * Escape, closes on every link tap so client-side navigation never strands
- * an open menu, and closes when the viewport crosses the `sm` breakpoint so
- * the scroll-lock cannot outlive the overlay.
- *
- * Route targets arrive as props (computed by the server-rendered
- * `SiteHeader`, the single source of truth for the public-site hrefs) so
- * this client component does not import back into `site-header` and create
- * a module cycle.
- */
 export function SiteHeaderMenu({
   brand,
   marketplaceHref,
@@ -51,7 +25,6 @@ export function SiteHeaderMenu({
 }: {
   brand: WebBrandRuntime;
   marketplaceHref: string;
-  /** Marks the Connectors link current, mirroring the desktop nav. */
   marketplaceCurrent?: boolean;
   downloadHref: string;
   signInHref: string;
@@ -62,10 +35,6 @@ export function SiteHeaderMenu({
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const productName = brand.web.title || brand.displayName;
 
-  // The shared window page owns focus (in to Close, kept inside, back to
-  // the hamburger) and Escape. This keeps the page from scrolling behind
-  // the menu, and closes it when the window widens past the menu's range
-  // so the scroll lock cannot outlive it.
   useEffect(() => {
     if (!open) return;
     const previousOverflow = document.body.style.overflow;

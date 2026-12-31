@@ -522,13 +522,10 @@ export async function runCloudProjectCreate(
               installationId: repository.installationId,
               providerRepoId: repository.providerRepoId,
             },
-            // Repository projects are Personal here; the guard above
-            // refuses an organization target.
             ownerOrganizationId: null,
           },
         );
         if (created.disposition === 'pending') {
-          // Another executor is still provisioning; keep the receipt open so a same-key retry resumes setup.
           return {
             ok: false,
             error: toolError(

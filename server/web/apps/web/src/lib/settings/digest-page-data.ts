@@ -32,11 +32,6 @@ import {
   type SettingsReadOutcome,
 } from './page-data-outcome';
 
-/**
- * Digest reads raise `DigestReadError` / `DigestProfileError` for every
- * "not a member / not featured / no such digest" path. Both are `not_found`
- * so a status code never confirms what the 404 hides. Anything else throws.
- */
 async function digestReadOrNotFound<T>(
   read: () => Promise<T>,
 ): Promise<SettingsReadOutcome<T>> {
@@ -64,11 +59,6 @@ function neighborIds(
   };
 }
 
-/**
- * `/account/digests`: the viewer's archive and the on-demand request form's
- * funding. A billing-side failure degrades the form to `unavailable` rather
- * than failing the archive; the payer resolution stays inside that boundary.
- */
 export async function readAccountDigestArchive(
   userId: number,
 ): Promise<AccountDigestsPageData['data']> {
@@ -86,12 +76,6 @@ export async function readAccountDigestArchive(
   return { digests, billing };
 }
 
-/**
- * `/account/digests/[digestId]`: the owner's report, its per-org feature
- * state, and its archive neighbors. The read service scopes the lookup to the
- * viewer's own digests, so a guessed id is indistinguishable from a missing
- * one.
- */
 export async function readAccountDigestDetail(
   userId: number,
   digestId: string,
@@ -99,9 +83,6 @@ export async function readAccountDigestDetail(
   const [digest, digests, audiences] = await Promise.all([
     digestReadOrNotFound(() => getUserDigest(userId, digestId)),
     listUserDigests(userId),
-    // Its own scoping rejection degrades to "no audiences": the digest read
-    // above is the authoritative answer to whether this digest is visible,
-    // and racing a second rejection would turn a 404 into a 500.
     listDigestProfileAudiences(userId, digestId).catch((error: unknown) => {
       if (error instanceof DigestProfileError) return [];
       throw error;
@@ -121,12 +102,6 @@ export async function readAccountDigestDetail(
 
 type OrganizationDigestArchive = OrganizationDigestsPageData['archive'];
 
-/**
- * The org Digests tab's archive. `null` while the org is lapsed: TeamPage
- * renders its standard lapsed panel and org features pause, so the archive
- * is not read. Members can read the archive but cannot request a digest, so
- * `request` is `null` for them.
- */
 export async function readOrganizationDigestArchive(
   userId: number,
   orgId: string,
@@ -140,11 +115,6 @@ export async function readOrganizationDigestArchive(
   if (!canEditOrg(team.detail.viewerRole)) {
     return settingsReadOk({ digests: digests.data, request: null });
   }
-  // `requireEditableOrg` both re-checks the role and yields the internal org
-  // id the payer resolution needs. It runs INSIDE the guarded read: it throws
-  // if the org was soft-deleted between the role check and this call, which
-  // must hide the form rather than fail the archive. The requester funds an
-  // on-demand org report first and spills to the subject org's pool.
   const billing = await readDigestBillingForPage(async () =>
     resolveDigestPayer({
       subjectType: 'ORGANIZATION',
@@ -162,13 +132,6 @@ export async function readOrganizationDigestArchive(
   });
 }
 
-/**
- * `/organization/[orgId]/digests/[digestId]`: the full org report, scoped to
- * the viewer's membership by `getOrgDigest`. While the org is lapsed only the
- * notice renders, so no report is read. The share path is a bearer capability
- * that `getOrgDigest` withholds from non-editors; the role check and the
- * presence check agree, and both are kept.
- */
 export async function readOrganizationDigestPageData(
   userId: number,
   orgId: string,
@@ -224,18 +187,10 @@ export async function readOrganizationDigestPageData(
 }
 
 export interface FeaturedMemberDigestRead {
-  /** Share-safe projection: no costs, no share link, no sharing state. */
   digest: DigestReportData;
   neighbors: OrganizationDigestNeighbors;
 }
 
-/**
- * A personal digest its owner featured on their profile for this org.
- * Authorization lives in `getFeaturedMemberDigest`: viewer and subject must
- * both be current members, and the digest must be READY with a live feature
- * row. Neighbors walk exactly what this route can serve (`scope: 'featured'`),
- * so Older/Newer never link into a digest the detail would 404.
- */
 export async function readFeaturedMemberDigest(input: {
   viewerUserId: number;
   organizationExternalId: string;

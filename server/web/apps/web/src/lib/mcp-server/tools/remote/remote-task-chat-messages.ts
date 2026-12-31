@@ -155,8 +155,7 @@ function liveSnapshotBoundaryError(direct: boolean): {
     error: toolError(
       'capability_missing',
       direct
-        ? // A direct read is always live; there is no cached history to page.
-          "This live read holds only recent messages. Older messages aren't available from this computer."
+        ? "This live read holds only recent messages. Older messages aren't available from this computer."
         : 'This live snapshot holds only recent messages. To page older history, read again without noCache.',
     ),
   };
@@ -439,7 +438,6 @@ async function initialCachedHistoryPage(
   if (history.value.hasMore && history.value.nextBeforeSequence === null) {
     return historyContinuationError();
   }
-  // The host may never have sent this chat's history; read it live instead.
   if (history.value.messages.length === 0 && !history.value.hasMore) {
     return null;
   }
@@ -478,8 +476,6 @@ async function runChatMessages(
     const service = remoteAgentReads(remote, {
       chargeRefreshes: input.noCache === true,
     });
-    // A direct remote has no server-held history: its first page is a live
-    // transcript read, paged by cursor without contacting it again.
     const liveRead = true;
     const loaded = await loadConnectedChat(
       context,

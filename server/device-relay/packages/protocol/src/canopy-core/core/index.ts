@@ -12,6 +12,7 @@ export * from './agent/secret-requests';
 export * from './workspace/reads';
 export * from './workspace/adhoc-join-options';
 export * from './workspace/personal-upgrade';
+export * from './workspace/task-lookup';
 export * from './workspace/sandbox-routes';
 export * from './workspace/settings-input';
 export * from './workspace/commands';
@@ -27,6 +28,7 @@ export * from './workspace/events';
 export * from './workspace/host-paths';
 export * from './workspace/instructions';
 export * from './workspace/items';
+export * from './workspace/prompt-file';
 export * from './workspace/context';
 export * from './workspace/foreign-activity';
 export * from './orgProject/catalog';
@@ -35,6 +37,7 @@ export * from './orgProject/member-multi-repo-create';
 export * from './share/resolve';
 export * from './workspace/external-provider-presence';
 export * from './workspace/external-project-ledger';
+export * from './workspace/external-project-discovery';
 export * from './workspace/repo-rules';
 export * from './workspace/local-repositories';
 export * from './script/definitions';
@@ -42,15 +45,27 @@ export * from './chat/transcript';
 export {
   chatInitiatedIsLive,
   CoreChatInitiatedChangeSchema,
+  CORE_CHAT_EVENT_PORTABLE_TAB_FIELDS,
+  CORE_CHAT_EVENT_TAB_IDENTITY_FIELDS,
+  CORE_CHAT_EVENT_UNREAD_TAB_FIELDS_KEY,
+  CORE_CHAT_HOST_ONLY_TAB_FIELDS,
+  coreChatEventUnreadTabFields,
+  withCoreChatEventUnreadTabFields,
   type CoreChatInitiatedChange,
   type CoreChatEventsItem,
 } from './chat/events';
 export * from './chat/child-page';
-// CAN-6995 (ruling 2b): legacy standalone archive reads, daemon-served.
 export * from './chat/history-archive';
-// CAN-6995 (rulings 2a-1..3): project bundle chats, copied by core-daemon.
+export * from './chat/history-records';
+export * from './chat/authorization-facts';
+export * from './chat/copy-sources';
+export * from './chat/history-writes';
+export * from './chat/copilot-turn';
+export * from './chat/hosted-turn-settings';
+export * from './chat/stored-attachments';
+export * from './chat/owed-history';
+export * from './chat/plan-review-list';
 export * from './chat/bundle';
-// CAN-6995 (push 12 item 4c): terminal transcript imports, core-daemon only.
 export * from './chat/terminal-transcript';
 export * from './worktree/reads';
 export * from './worktree/operations';
@@ -96,15 +111,23 @@ export * from './chat/visual';
 export * from './chat/attachment-preview';
 export * from './chat/commands-messaging';
 export * from './chat/send-receipt';
+export * from './chat/turn-billing';
+export * from './chat/pinned-resume';
+export * from './chat/resume-account';
+export * from './chat/resume-tools';
 export * from './chat/turn-launch';
+export * from './chat/turn-run-audit';
 export * from './chat/question';
 export * from './chat/secrets';
 export * from './chat/turn-authors';
+export * from './chat/turn-origin';
+export * from './chat/cli';
 export * from './chat/locate';
 export * from './chat/archive-get';
 export * from './chat/queue-snapshot';
 export * from './chat/turn-resume';
 export * from './chat/sessions';
+export * from './chat/settings-values';
 export * from './chat/source-banner-seed';
 export * from './chat/reset';
 export * from './chat/bot-decision';
@@ -115,7 +138,10 @@ export * from './chat/conversation-page';
 export * from './chat/transfer';
 export * from './chat/input-delivery-action';
 export * from './chat/scope';
+export * from './chat/standalone';
 export * from './chat/ingest';
+export * from './chat/handoff-summary';
+export * from './chat/codex-thread-fork';
 export * from './ledger';
 export * from './cost';
 export * from './bots';
@@ -143,6 +169,7 @@ export * from './delegation';
 export * from './runtime/runtime';
 export * from './runtime/claim-owner';
 export * from './runtime/setup';
+export * from './runtime/stop';
 export { CORE_RUNTIME_OWNER_INSTRUCTIONS } from './runtime/registry';
 export * from './client/leases';
 export * from './client/capabilities';
@@ -175,6 +202,7 @@ export * from './catalog/mcp-server-schemas';
 export * from './catalog/mcp-server-management';
 export * from './catalog/mcp-server-operations';
 export * from './catalog/mcp-account-ops';
+export * from './catalog/mcp-account-reauth';
 export * from './catalog/mcp-curated';
 export * from './catalog/blueprints';
 export * from './catalog/mcp-proxy-ops';
@@ -201,6 +229,7 @@ export * from './catalog/skill-store-writes';
 export * from './catalog/skill-host-requests';
 export * from './catalog/chat-plugin-writes';
 export * from './provider-auth';
+export * from './provider-sign-in';
 export * from './model/harness-overrides';
 export * from './model/harness-assignments';
 export * from './model/gateway-catalog';
@@ -244,6 +273,7 @@ export * from './integration/github-repositories';
 export * from './integration/account-proxy-session-accounts';
 export * from './integration/account-proxy-desktop';
 export * from './integration/linear-preview-scope';
+export * from './integration/issue-tracker';
 
 export * from './pullRequest/merge-queue';
 export * from './pullRequest/review-publish';
@@ -274,17 +304,15 @@ export * from './liveShareHost/operations';
 export * from './liveShareTranscript/operations';
 export * from './remoteControl/host';
 export * from './sharedArtifact/operations';
-// Spec-first (CAN-4727 L7a): Work Entry and sidebar-group writes.
+export * from './sharedArtifact/live';
+export * from './liveArtifactHost/operations';
 export * from './workEntry/lifecycle';
 export * from './workEntry/auto-delete';
 export * from './sidebar/groups';
 export * from './sidebar/session-snapshot';
 export * from './panelLayout/operations';
 export * from './scriptActions/operations';
-// CAN-9911: Pipeline / capability package analysis registry.
 export * from './catalog/package-analysis';
 export * from './appAdvisor/workspace';
-// CAN-9912 L6: personal-to-organization upgrade status & conversion.
 export * from './workspace/personal-upgrade-operations';
-// CAN-9907 L0 D1: daemon-decided bound workspace creates.
 export * from './workspace/bound-create-operations';

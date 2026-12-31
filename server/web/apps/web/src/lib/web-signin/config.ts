@@ -14,7 +14,6 @@ import {
 
 export const OIDC_SCOPES = ['openid', 'profile', 'email'] as const;
 
-/** Generic OAuth config plus the RFC 9207 issuer every OIDC callback names. */
 export interface WebSignInProviderConfig extends GenericOAuthConfig {
   issuer?: string;
 }
@@ -64,8 +63,6 @@ function parseOidcUrl(
 
 function resolveOidcProvider(): WebSignInProviderConfig {
   const issuer = parseOidcUrl('CANOPY_WEB_OIDC_ISSUER', { issuer: true });
-  // Discovery remains a runtime drift check, but Better Auth receives only the
-  // endpoints that the bootstrap already validated and pinned.
   parseOidcUrl('CANOPY_WEB_OIDC_DISCOVERY_URL');
   const authorizationUrl = parseOidcUrl('CANOPY_WEB_OIDC_AUTHORIZATION_URL');
   const tokenUrl = parseOidcUrl('CANOPY_WEB_OIDC_TOKEN_URL');
@@ -108,7 +105,6 @@ function resolveProvidersForMode(
     : [resolveOidcProvider()];
 }
 
-/** Build the mutually exclusive generic-OAuth config and fail closed. */
 export function resolveWebSignInProviderConfig(): WebSignInProviderConfig[] {
   try {
     return resolveProvidersForMode(resolveMode());
@@ -117,7 +113,6 @@ export function resolveWebSignInProviderConfig(): WebSignInProviderConfig[] {
   }
 }
 
-/** Resolve the only browser-safe sign-in payload. This function is total. */
 export function resolveWebSignInUiConfig(): SafeWebSignInUiConfig {
   let mode: WebSignInMode;
   try {

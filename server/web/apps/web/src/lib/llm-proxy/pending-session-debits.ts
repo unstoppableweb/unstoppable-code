@@ -98,13 +98,6 @@ interface MarkPendingSessionDebitDispositionInput {
   failure: unknown;
 }
 
-/**
- * Atomically persist the unpriced receipt and reserve the same amount against
- * the session ceiling, and against its delegation tree's ceiling when it has
- * one (CAN-6297), before model traffic. The future `nextAttemptAt` is an
- * in-flight lease: a crashed request becomes sweepable after an hour, while a
- * live stream cannot race the retry worker using its still-provisional floor.
- */
 export async function reserveSessionSpendWithReceipt(
   input: ReserveSessionSpendWithReceiptInput,
 ): Promise<boolean> {
@@ -131,14 +124,8 @@ export async function reserveSessionSpendWithReceipt(
       },
       skipDuplicates: true,
     });
-    // `usageRequestId` is the idempotency boundary. A repeated admission sees
-    // the receipt/reservation created by its first transaction and must not
-    // reserve the floor twice.
     if (inserted.count === 0) return true;
 
-    // The tree locks order this reservation against other tree debits and
-    // against the budget's creation, so the read below stays current until
-    // the increment commits.
     const tree = await lockSessionSpend(tx, input);
     const treeBudget = tree ? await readDelegationTreeBudget(tx, tree) : null;
     const treeAdmits =
@@ -164,8 +151,6 @@ export async function reserveSessionSpendWithReceipt(
       return true;
     }
 
-    // Budget rejection is not a receivable. Remove the provisional row inside
-    // the same transaction before reporting the failed reservation.
     await tx.coworkSessionPendingDebit.deleteMany({
       where: { usageRequestId: input.usageRequestId },
     });
@@ -173,12 +158,6 @@ export async function reserveSessionSpendWithReceipt(
   });
 }
 
-/**
- * Persist the unpriced admission receipt for a proxy request with no cowork
- * session ceiling. This is deliberately one bare statement: admission fails
- * closed, so connection-pool pressure must not be amplified by an interactive
- * transaction or retry loop.
- */
 export async function recordProxyAdmissionReceipt(
   input: ProxyAdmissionReceiptInput,
 ): Promise<void> {
@@ -203,17 +182,10 @@ export async function recordProxyAdmissionReceipt(
   });
 }
 
-/**
- * Cancel a never-delivered admission as one receipt -> user_api_keys
- * transaction. Any failure rolls back both writes, preserving a complete
- * receipt/reservation pair for later reconciliation instead of a half-state.
- */
 export async function cancelSessionAdmission(
   input: CancelSessionAdmissionInput,
 ): Promise<boolean> {
   return prisma.$transaction(async (tx) => {
-    // Deletion takes the receipt row lock first and remains provisional until
-    // the reservation decrement succeeds and the transaction commits.
     const deleted = await tx.coworkSessionPendingDebit.deleteMany({
       where: { usageRequestId: input.usageRequestId },
     });
@@ -287,9 +259,6 @@ export async function cancelSessionAdmission(
   });
 }
 
-/** Guest merge re-owns session keys while historical receivables keep their
- * original debtor. Follow the trusted key tombstone only for the accumulator.
- */
 async function sessionAccumulatorOwner(
   tx: Prisma.TransactionClient,
   input: { apiKeyId: number; userId: number; coreSessionId?: string | null },
@@ -310,9 +279,6 @@ async function applySessionSpendAdjustment(
   input: SessionSpendAdjustmentInput,
 ): Promise<void> {
   if (input.apiKeyId === null || input.sessionSpendCredits.eq(0)) return;
-  // Lock-order invariant shared with token rotation: the session advisory lock
-  // (and its tree root's) before selecting/updating user_api_keys. Rotation
-  // never locks receipt rows.
   const tree = await lockSessionSpend(tx, input);
   await applyTokenSpendAdjustment(tx, { ...input, apiKeyId: input.apiKeyId });
   if (tree) {
@@ -363,11 +329,6 @@ async function applyTokenSpendAdjustment(
   });
 }
 
-/**
- * Make a receipt sweepable with the best amount/metadata observed so far.
- * Lock-order invariant: every operation that needs both tables locks the
- * pending receipt before user_api_keys; token rotation never locks receipts.
- */
 export async function updatePendingSessionDebitReceipt(
   input: SessionDebitReceiptInput & {
     sessionSpendCredits: Prisma.Decimal;
@@ -404,7 +365,6 @@ export async function updatePendingSessionDebitReceipt(
   });
 }
 
-/** Persist the upstream identity before waiting for a terminal stream event. */
 export async function recordPendingSessionGeneration(
   usageRequestId: string,
   metadata: Prisma.InputJsonObject,
@@ -418,10 +378,6 @@ export async function recordPendingSessionGeneration(
   });
 }
 
-/**
- * Persist how the sweep must reconcile a receipt when the primary atomic
- * finalization failed. A disposition is fail-safe: neither state is billable.
- */
 export async function markPendingSessionDebitDisposition(
   input: MarkPendingSessionDebitDispositionInput,
 ): Promise<void> {
@@ -441,10 +397,6 @@ export async function markPendingSessionDebitDisposition(
   }
 }
 
-/**
- * Reconcile ceiling-only estimated spend and remove its receipt atomically, so
- * the retry sweep can never turn a successful estimate into a ledger debit.
- */
 export async function finalizeSessionSpendWithoutDebit(
   input: SessionSpendAdjustmentInput,
 ): Promise<void> {
@@ -465,11 +417,6 @@ export interface PendingSessionDebitSweepResult {
   scanned: number;
   settled: number;
   failed: number;
-  /**
-   * Receipts removed without a ledger debit for a missing generation ID or
-   * a generation lookup still returning 404 at least two hours after admission.
-   * A sweep can also skip a row, so the counters need not sum to `scanned`.
-   */
   writtenOff: number;
   hasMore: boolean;
 }
@@ -486,7 +433,6 @@ interface SettlePendingSessionDebitInput {
   usageRequestId: string;
 }
 
-/** Remove a settled receipt; receipt finalization already reconciled spend. */
 export async function settlePendingSessionDebit(
   input: SettlePendingSessionDebitInput,
 ): Promise<boolean> {
@@ -521,13 +467,6 @@ type ReceiptWriteOffCause =
       gatewayCredentialRef: unknown;
     };
 
-/**
- * Delete only the claimed receipt, preserving ledger and session ceiling spend.
- * The guarded update locks the row and re-validates the claim; the READ COMMITTED
- * re-read sees stream metadata committed before that lock was granted. A lost
- * claim, authoritative cost, or changed lookup identity leaves the next sweep
- * responsible for the receipt.
- */
 async function writeOffUnrecoverableReceipt(input: {
   id: number;
   attempts: number;
@@ -576,7 +515,6 @@ function logReceiptWriteOff(
   attempts: number,
   cause: ReceiptWriteOffCause,
 ): void {
-  // The row is gone; this line is the only record of what it held.
   logger.warn('Pending session debit written off without a recoverable cost', {
     writeOffCause: cause.kind,
     ...(cause.kind === 'generation-not-found'
@@ -584,7 +522,6 @@ function logReceiptWriteOff(
       : {}),
     usageRequestId: row.usageRequestId,
     userId: row.userId,
-    // Null for a non-session receipt.
     apiKeyId: row.apiKeyId,
     coreSessionId: row.coreSessionId,
     fundingScope: row.fundingScope,
@@ -610,12 +547,6 @@ function retryDelayMs(attempts: number): number {
   );
 }
 
-/**
- * The ledger metadata of a debit the sweep writes. It names the Core session
- * the turn ran in, from the queue row, so a cloud task's cost read finds the
- * debit by session (CAN-6180), including one recovered from a gateway
- * generation, whose receipt metadata may not carry it.
- */
 export function sweptDebitMetadata(
   metadata: Prisma.InputJsonObject,
   coreSessionId: string | null,
@@ -627,12 +558,6 @@ export function sweptDebitMetadata(
   };
 }
 
-/**
- * Retry delivered proxy turns with the original usage id until the ledger is
- * complete. Cowork-session and ordinary key receipts share this replay path.
- * `replayable` freezes split funding, while ledger uniqueness makes both whole
- * and partially committed retries idempotent.
- */
 export async function runPendingSessionDebitSweep(
   batchSize = DEFAULT_BATCH_SIZE,
   onSettled?: (input: {
@@ -659,14 +584,9 @@ export async function runPendingSessionDebitSweep(
   const deadline = Date.now() + SWEEP_WORK_BUDGET_MS;
 
   for (const row of batch) {
-    // Leave due rows unclaimed when provider lookups consume this invocation.
-    // Other billing sweeps share the cron request and must still get time.
     if (scanned > 0 && Date.now() >= deadline) break;
     scanned += 1;
     const attempts = row.attempts + 1;
-    // Compare-and-set both the observed attempt counter and due time. Only one
-    // overlapping worker can advance the row into the claim lease; losers skip
-    // without debiting or consuming another attempt.
     const claimUntil = new Date(now.getTime() + RETRY_CLAIM_LEASE_MS);
     const claimed = await prisma.coworkSessionPendingDebit.updateMany({
       where: {
@@ -709,17 +629,11 @@ export async function runPendingSessionDebitSweep(
 
       let amountCredits = row.amountCredits;
       let metadata = readMetadata(row.metadata);
-      // Pre-upgrade admission/abort floors have no disposition. Do not convert
-      // those estimates into charges either. Historical CEILING_ONLY stays above.
       const hasAuthoritativeCost = hasAuthoritativeGatewayCost(metadata);
       if (
         row.disposition === PENDING_SESSION_DEBIT_DISPOSITION.unpriced ||
         !hasAuthoritativeCost
       ) {
-        // No cost and no generation ID: the lookup below can never succeed, so
-        // retrying only delays the same outcome. Resolve it now. A row that
-        // carries any other disposition, or a stored cost, is never deleted
-        // here; it reaches the lookup and is dead-lettered for inspection.
         if (
           !hasAuthoritativeCost &&
           !isGatewayGenerationId(metadata['gatewayGenerationId']) &&
@@ -793,7 +707,6 @@ export async function runPendingSessionDebitSweep(
               data: { nextAttemptAt },
             },
           );
-          // Match generic retry accounting even when the claim was lost.
           failed += 1;
           if (rescheduled.count === 1) {
             logger.warn(
@@ -870,8 +783,6 @@ export async function runPendingSessionDebitSweep(
         metadata,
       });
 
-      // Concurrent workers may both replay the idempotent ledger debit; the
-      // guarded delete lets only one report this queue row as settled.
       const finalized = await settlePendingSessionDebit({
         id: row.id,
         usageRequestId: row.usageRequestId,

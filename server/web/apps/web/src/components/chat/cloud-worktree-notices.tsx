@@ -1,34 +1,6 @@
 'use client';
 
 import { CodeBlock } from '@canopy/ui-shared/primitives/CodeBlock';
-// ---------------------------------------------------------------------------
-// The notices above a repository worktree chat's composer (REG-3022 C7).
-//
-// A worktree's archive, recovery and setup are durable server jobs; the page
-// reads where each stands off the worktree DTO (`useCloudWorktreeLifecycle`)
-// and every chat on that worktree, or its empty composer when it has none,
-// shows the same notice:
-//
-// - `cloud-worktree-archive-running`: an archive still running before
-//   teardown, which can still be stopped by keeping the worktree.
-// - `cloud-worktree-checkpoint-blocked`: an archive paused on a choice. It
-//   shows the block's own message and exactly the choices the block offers,
-//   what was saved and when, the billable wake when offered, and what
-//   archiving without saving gives up.
-// - `cloud-worktree-recovery`: a failed checkout (Retry setup), a lost
-//   environment (rebuild from an explicitly chosen source), a rebuild running
-//   or blocked, and a restored worktree whose check waits for an explicit,
-//   billable wake.
-//
-// The project archive that waits on unarchived worktrees has its own notice,
-// `cloud-project-archive-pending`.
-//
-// Script progress, logs, and Run/Stop use the shared Scripts section.
-// These recovery notices are web-only: the desktop has no remote checkpoint or environment to recover.
-// Its nearest counterpart, the teardown-failure dialog, reports a local
-// script's output at removal time; these notices are durable server state a
-// reload rebuilds, so they are not shared (see docs/parity/registry.yaml).
-// ---------------------------------------------------------------------------
 
 import { useState, type JSX, type ReactNode } from 'react';
 import {
@@ -77,7 +49,6 @@ import {
 import type { CloudWorktreeAttention } from './use-cloud-worktree-lifecycle';
 import type { CloudProjectArchiveBlock } from './use-cloud-project-archive-block';
 
-/** What a worktree notice can ask the page to do. */
 export interface CloudWorktreeNoticeActions {
   readonly chooseWorktreeArchive: (
     worktreeLocalId: string,
@@ -157,13 +128,6 @@ export function CloudHeldFirstMessageKeyNotice({
   );
 }
 
-/**
- * The server retains this message; Retry advances its existing worktree. The
- * shared AI Credits notice offers the purchase for the project's owner beside
- * Try again, or tells an organization member to ask its admin. A checkout
- * that completes or closes re-reads funding; once funded only Try again
- * remains, and nothing retries on its own.
- */
 export function CloudHeldFirstMessageCreditNotice({
   worktreeLocalId,
   workspaceLocalId,
@@ -172,14 +136,9 @@ export function CloudHeldFirstMessageCreditNotice({
   ownSources,
 }: {
   readonly worktreeLocalId: string;
-  /** The worktree's project, whose owner pays for its work. */
   readonly workspaceLocalId: string | undefined;
   readonly actions: CloudWorktreeNoticeActions;
   readonly busy: boolean;
-  /**
-   * The person's own keys and gateway (CAN-7502). `moveToModel` moves the
-   * held message's chat onto a row's model; Try again then sends it there.
-   */
   readonly ownSources?: Pick<
     CloudProviderChoiceInput,
     'catalog' | 'chatModel' | 'modelLabel' | 'onKeyConnected'
@@ -189,7 +148,6 @@ export function CloudHeldFirstMessageCreditNotice({
 }): JSX.Element {
   const [retrying, setRetrying] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // The raw retry failure, offered through Copy details and never shown.
   const [errorDetails, setErrorDetails] = useState<string | null>(null);
   const failMove = (): void => {
     setError(MOVE_MODEL_FAILED);
@@ -202,8 +160,6 @@ export function CloudHeldFirstMessageCreditNotice({
     onComplete: credits.refresh,
     onClose: credits.refresh,
   };
-  // Provider choice (CAN-6860): the credits row of the list runs the same
-  // inline checkout the notice's own button used to, for the work's owner.
   const paymentOwner = creditsNoticePaymentOwner(credits.owner);
   const purchase = useCreditsPurchase(paymentOwner);
   const signInToBuy = (): void => {
@@ -214,8 +170,6 @@ export function CloudHeldFirstMessageCreditNotice({
     viewer: guestGate.isGuest ? 'guest' : 'signed-in',
     owner: cloudPromptOwner(credits.owner),
     billingEnabled: credits.canPurchase,
-    // Without a wallet to pay (an organization whose id is missing), a
-    // signed-in viewer can't start a purchase, as `CreditsNotice` reads it.
     purchaseMode: paymentOwner === null ? 'unavailable' : purchase.mode,
     onBuy: (): void => {
       purchase.start(
@@ -224,7 +178,6 @@ export function CloudHeldFirstMessageCreditNotice({
       );
     },
     onSignInToBuy: signInToBuy,
-    // A key can fund the message only while the own-key allowance can pay.
     ...(ownSources === undefined || !credits.ownSourcesCanFund
       ? {}
       : {
@@ -246,9 +199,6 @@ export function CloudHeldFirstMessageCreditNotice({
           },
         }),
   });
-  // Provider choice (CAN-6860) only where a row other than credits can be
-  // used; otherwise the notice offers its own purchase, to a viewer who can
-  // buy for this owner (a guest signs in first).
   const offerProviderChoice = providerChoice.available;
   const creditsPrimary = providerChoice.choices.current?.creditsPrompt?.primary;
   const funded = credits.funded === true;
@@ -276,8 +226,6 @@ export function CloudHeldFirstMessageCreditNotice({
         owner={credits.owner}
         placement="composer"
         viewer={guestGate.isGuest ? 'guest' : 'signed-in'}
-        // The recovery read's `canPurchase` is the billing flag and, for an
-        // organization, whether this user funds its pool.
         billingEnabled={credits.canPurchase}
         purchase={{
           kind: 'shared',
@@ -286,8 +234,6 @@ export function CloudHeldFirstMessageCreditNotice({
           intent: { kind: 'top-up', reason: 'credits', source: 'banner' },
           checkout,
         }}
-        // Funded since the hold: only Try again remains, with no ask-an-admin
-        // line either.
         purchaseNeeded={!funded}
         {...(funded ? { contactAdmin: false } : {})}
         {...(offerProviderChoice
@@ -297,7 +243,6 @@ export function CloudHeldFirstMessageCreditNotice({
               ),
             }
           : {})}
-        // A cloud chat's work could run on the desktop app instead.
         desktopAlternative
         onDesktopAlternative={(): void =>
           recordPaidSendAction({
@@ -324,7 +269,6 @@ export function CloudHeldFirstMessageCreditNotice({
           </>
         }
       >
-        {/* Without a purchase on the notice, the line only says it's saved. */}
         {retainedMessageCopy('first', { canBuy })}
       </CreditsNotice>
       {providerChoice.dialog}
@@ -338,7 +282,6 @@ const savedAtFormatter = new Intl.DateTimeFormat(undefined, {
   timeStyle: 'short',
 });
 
-/** When a checkpoint was saved, as a machine-readable `<time>`. */
 function SavedAt({ ms }: { readonly ms: number }): JSX.Element {
   return (
     <time dateTime={new Date(ms).toISOString()}>
@@ -347,7 +290,6 @@ function SavedAt({ ms }: { readonly ms: number }): JSX.Element {
   );
 }
 
-/** Three or more actions get their own row; fewer ride the message row. */
 function placementFor(count: number): 'below' | 'trailing' {
   return count >= 3 ? 'below' : 'trailing';
 }
@@ -360,7 +302,6 @@ function CheckpointBlockedNotice({
   readonly actions: CloudWorktreeNoticeActions;
 }): JSX.Element | null {
   const { worktree, worktreeLocalId, archiveMode, busy, error } = attention;
-  // Archiving without saving is irreversible: it asks first (R83).
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
   const block = worktree.archive?.block;
   if (block == null) return null;
@@ -476,7 +417,6 @@ interface RecoveryAction {
   readonly run: () => Promise<void>;
 }
 
-/** The message, disclosure and actions of a recovery notice, by kind. */
 function recoveryContent(
   attention: CloudWorktreeAttention,
   actions: CloudWorktreeNoticeActions,
@@ -516,7 +456,6 @@ function recoveryContent(
             label: copy.retrySetup,
             primary: true,
             run: () => {
-              // Aggregate failure selects the first failed receipt in mount order.
               const failedRepository = worktree.repositories.find(
                 (repository) =>
                   repository.setup?.status === 'failed' &&
@@ -533,8 +472,6 @@ function recoveryContent(
         ],
       };
     case 'recovery-needed': {
-      // A rebuild restores one repository (REG-3023): the server refuses a
-      // multi-repo one, so the notice says so and offers no rebuild.
       if (worktree.repositories.length > 1) {
         return {
           message: copy.recoveryNeeded,
@@ -559,7 +496,6 @@ function recoveryContent(
               {copy.recoverWithCheckpointTail(pushed)}
             </>
           ),
-        // The alternatives first, the saved checkpoint (when any) last.
         actions: [...sources].reverse().map((source) => ({
           key: source,
           testId: `cloud-worktree-recovery-source-${source}`,
@@ -656,7 +592,6 @@ function RecoveryNotice({
           variant={action.primary ? 'primary' : 'secondary'}
           disabled={attention.busy}
           onClick={(): void => {
-            // The lifecycle keeps action failures in attention.error.
             void action.run().catch(() => undefined);
           }}
         >
@@ -677,10 +612,6 @@ function RecoveryNotice({
   );
 }
 
-/**
- * An archive still running before teardown: the worktree can still be kept,
- * through the archive's own cancel (never a restore).
- */
 function ArchiveRunningNotice({
   attention,
   actions,
@@ -713,7 +644,6 @@ function ArchiveRunningNotice({
   );
 }
 
-/** The one notice a worktree's chats show about its archive or recovery. */
 export function CloudWorktreeAttentionNotice({
   attention,
   actions,
@@ -733,11 +663,6 @@ export function CloudWorktreeAttentionNotice({
   }
 }
 
-/**
- * A project archive (or delete) refused while worktrees in it are still
- * live. It lists the ones the sidebar shows, each with its own archive, says
- * how many more there are without naming them, and tries the project again.
- */
 export function CloudProjectArchivePendingNotice({
   block,
   onArchiveWorktree,

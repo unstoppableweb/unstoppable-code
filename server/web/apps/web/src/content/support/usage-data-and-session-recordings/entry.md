@@ -2,6 +2,7 @@
 title: 'Usage data and session recordings'
 description: 'What each usage data switch in Privacy sends and where, what session recordings hide and record, and what still leaves your computer with every switch off.'
 date: 2026-12-17
+updated: 2026-12-30
 author: drew-steadman
 category: privacy-and-security
 keywords:
@@ -37,7 +38,7 @@ Sent to PostHog. Replays of how you move through the app. See [What session reco
 
 ### Error reports
 
-Sent to PostHog. Details of crashes and errors. It works whether or not **Usage analytics** is on. Error messages can include file names, paths inside your projects, or command output, after the app removes your home folder's name, email addresses, and text that looks like a secret. The app doesn't upload raw crash dumps: it sends crash details as error reports.
+Sent to PostHog. Details of crashes and errors. It works whether or not **Usage analytics** is on. Error messages can include file names, paths inside your projects, or command output, after the app removes your home folder's name, email addresses, and text that looks like a secret. These reports hold crash details, not raw crash dumps. Feedback you send with diagnostics is separate: it can include recent crash dumps, even when **Error reports** is off. See [Contact support](/support/troubleshooting/contact-support).
 
 ### Active use count
 
@@ -77,7 +78,7 @@ Turning every switch off stops the flows above. It doesn't stop everything the a
 - **Update checks.** Choose how the app updates with **Automatic updates** in **Settings**, under **About**.
 - **Other automatic checks,** such as your Claude and Codex usage limits, pull request and check status on GitHub, updates to skills and plugins you installed, and downloads of tools the app needs.
 - **Remote control lists.** While Remote control is on, **Sync lists to the web** sends the names and descriptions of your skills, plugins, MCP servers, and workflows, and this computer's name, so the website can show them.
-- **Things you do on purpose,** such as [sharing a session](/support/remote-and-teams/share-a-session), sharing a plan, or sending feedback with diagnostics.
+- **Things you do on purpose,** such as [sharing a session](/support/remote-and-teams/share-a-session), sharing a plan, or sending feedback with diagnostics. Diagnostics can include chats, workflow run files, and recent crash dumps.
 
 Turning a switch off stops new sends. It doesn't delete data that was already sent.
 

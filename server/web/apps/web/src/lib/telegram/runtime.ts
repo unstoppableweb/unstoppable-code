@@ -1,17 +1,3 @@
-// ---------------------------------------------------------------------------
-// Telegram's production wiring (CAN-9005): the adapter over the Bot API, the
-// webhook's ingress dependencies, and the dispatch and reply workers that
-// `createChannelWorkers` builds over the channel-table stores.
-//
-// Every message is gated three times, each read live:
-// - ingress: this deployment has the bot, the update is for this bot, and
-//   the flag is on for the bot's context (`telegram-bot:<id>`);
-// - dispatch: the resolver finds the sender's active link and runs the
-//   core's evaluation, whose gate is the flag for the link's own account;
-// - the computer: desktop main serves a Telegram session's send only while
-//   its own flag and the person's listening preference are on (CAN-9004).
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { randomUUID } from 'node:crypto';
 import { WEB_BRANDS } from '@canopy/brand/web';
@@ -71,7 +57,6 @@ const log = loggerFor('telegram/worker');
 
 let botApi: TelegramBotApi | undefined;
 
-/** The process's one Bot API client, so pacing is shared. */
 export function telegramBotApi(): TelegramBotApi {
   botApi ??= createTelegramBotApi({
     fetch: (input, init) => fetch(input, init),
@@ -82,7 +67,6 @@ export function telegramBotApi(): TelegramBotApi {
   return botApi;
 }
 
-/** The bot's credential from its configuration. */
 export function telegramCredentialOf(
   config: TelegramConfig,
 ): TelegramCredential {
@@ -93,10 +77,6 @@ export function telegramCredentialOf(
   };
 }
 
-/**
- * The bot's product name and link origin, or null when neither the brand's
- * canonical origin nor `BETTER_AUTH_URL` gives one.
- */
 export function resolveTelegramCopyContext(
   env: NodeJS.ProcessEnv = process.env,
 ): TelegramCopyContext | null {
@@ -117,7 +97,6 @@ export function resolveTelegramCopyContext(
   return { product: brand.displayName, origin: origin.replace(/\/+$/, '') };
 }
 
-/** The adapter for this deployment's bot. */
 export function telegramAdapterFor(
   config: TelegramConfig,
   copy: TelegramCopyContext,
@@ -131,7 +110,6 @@ export function telegramAdapterFor(
   });
 }
 
-/** Whether the webhook records messages for this realm: this bot's only. */
 function isIngressEnabledFor(
   config: TelegramConfig,
   realm: string,
@@ -139,7 +117,6 @@ function isIngressEnabledFor(
   return Promise.resolve(realm === config.botId);
 }
 
-/** What the webhook records through: the channel tables and the job topic. */
 export function telegramIngressDeps(
   config: TelegramConfig,
 ): ChannelIngressDeps {
@@ -153,7 +130,6 @@ export function telegramIngressDeps(
         realm: key.realm,
         eventKey: key.eventKey,
       }),
-    // The error's name only: a message could carry what the person wrote.
     onIngressFailed: (key, error) =>
       log.error('telegram_ingress.failed', {
         realm: key.realm,
@@ -176,12 +152,10 @@ async function readPresence(
   }
 }
 
-/** The sender of a row, resolved to their linked computer, or why not. */
 export async function resolveTelegramSender(
   row: Pick<ChannelEventRow, 'realm' | 'senderId'>,
   config: TelegramConfig,
 ): Promise<ChannelLinkTarget> {
-  // A row recorded for another bot is never resolved under this one.
   if (row.realm !== config.botId) return { ok: false, reason: 'not_enabled' };
   const link = await PRISMA_CHANNEL_LINK_STORE.loadActiveLink({
     channel: 'telegram',
@@ -194,10 +168,6 @@ export async function resolveTelegramSender(
   });
 }
 
-/**
- * Telegram's dispatch and reply workers over the worker's shared session
- * `pool`, or null when this deployment has no bot or no link origin.
- */
 export function createTelegramWorkers(
   pool: HostedSessionPool,
   env: NodeJS.ProcessEnv = process.env,
@@ -205,8 +175,6 @@ export function createTelegramWorkers(
   const config = readTelegramConfig(env);
   const copy = resolveTelegramCopyContext(env);
   if (config === null || copy === null) return null;
-  // The computer records `DispatchAction` under its own build's namespace,
-  // so every web brand's names count, as for Slack.
   const toolNames = new Set(
     WEB_BRANDS.flatMap((brand) => [...dispatchActionToolNames(brand)]),
   );

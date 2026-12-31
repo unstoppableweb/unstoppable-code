@@ -27,57 +27,21 @@ import type {
   CreditsAutoTopUpSettings,
 } from '@/lib/billing-api-contracts';
 
-/**
- * The web editor for the shared automatic top-up panel (`AutoTopUpSummary`),
- * modeled on the "Usage credits" surface (CAN-1040 / T17). Rendered by both
- * the account wallet card and the org credit-pool card so the interaction is
- * identical:
- *
- * - a master on/off toggle,
- * - a month-to-date auto-spend meter (spent / reset date / % of cap used), and
- * - an "Adjust" modal that edits all three tuning fields together:
- *   - amount per top-up (`amountUsd`, in dollars),
- *   - low-balance trigger (`thresholdCredits`, in credits), and
- *   - monthly spend limit (`maxMonthlyUsd`, in dollars, with "Set to unlimited").
- *
- * The current values are also surfaced as read-only summary lines on the card
- * so they are visible without opening the modal. They default from catalog
- * constants on first enable; `preservedTuning()` only carries the stored amount
- * and threshold across the master-toggle path (which never opens the modal).
- */
 export interface AutoTopUpControlsProps {
   settings: CreditsAutoTopUpSettings;
-  /** Month-to-date auto-top-up spend, for the meter. */
   monthlySpentUsd: number;
-  /** Human-readable reset label (start of next month, e.g. "Aug 1"). */
   monthlyResetAt: string;
-  /** Whether the viewer may change settings (personal: always; org: OWNER). */
   canManage: boolean;
-  /** Persist the settings and refresh; rejects on failure. */
   save: (input: AutoTopUpSettingsInput) => Promise<void>;
-  /** Brand display name woven into the master-toggle copy. */
   brandName: string;
-  /** When true, use team-oriented copy ("keep your team using {brand}"). */
   orgVariant?: boolean;
-  /** Optional "Learn more" destination. */
   learnMoreHref?: string;
-  /** Prefix for test ids — `''` (account) or `'team-'` (org). */
   testIdPrefix?: string;
-  /**
-   * Opens the "Adjust" modal on arrival (a desktop "Manage automatic top-up"
-   * handoff), once per request id, for a viewer who may manage the settings.
-   * Opening saves nothing: the modal keeps its explicit save buttons.
-   */
   openAdjustRequestId?: string | null;
 }
 
 const SAVE_ERROR = 'Unable to update auto top-up.';
 
-/** Count the decimal places of a finite number, mirroring the server's
- * 2-decimal (`Prisma.Decimal.decimalPlaces()`) guard on the client. Handles
- * scientific-notation stringification (e.g. `String(1e-7) === '1e-7'`), which a
- * naive `indexOf('.')` would miss and undercount to 0 — letting a value the
- * server would 400 slip past client validation. */
 function decimalPlaces(value: number): number {
   if (Number.isInteger(value)) return 0;
   const str = String(value);
@@ -86,8 +50,6 @@ function decimalPlaces(value: number): number {
     const dot = str.indexOf('.');
     return dot === -1 ? 0 : str.length - dot - 1;
   }
-  // Exponential form, e.g. "1.23e-7": places = mantissa decimals minus the
-  // (signed) exponent, floored at 0. A negative exponent adds decimal places.
   const mantissa = str.slice(0, eIndex);
   const exponent = Number(str.slice(eIndex + 1));
   const dot = mantissa.indexOf('.');
@@ -95,11 +57,6 @@ function decimalPlaces(value: number): number {
   return Math.max(0, mantissaDecimals - exponent);
 }
 
-/**
- * Build the tuning fields preserved when the master toggle flips (which never
- * opens the modal): keep the current per-refill amount / threshold, defaulting
- * them from catalog constants on first enable so the engine has what it needs.
- */
 function preservedTuning(settings: CreditsAutoTopUpSettings): {
   amountUsd: number;
   thresholdCredits: number;
@@ -127,9 +84,6 @@ export function AutoTopUpControls({
   >(null);
   const feePercent = useTopUpFeePercent();
 
-  // A new adjust request opens the modal once ("adjusting state on prop
-  // change", no effect). A viewer who cannot manage the settings never gets
-  // the editor, exactly as they never get the "Adjust" button.
   if (
     canManage &&
     openAdjustRequestId !== null &&
@@ -156,17 +110,10 @@ export function AutoTopUpControls({
 
   const handleToggle = (): void => {
     const enabling = !settings.enabled;
-    // Arm a sane monthly cap the first time auto-top-up is enabled (org pools get
-    // a higher default) rather than defaulting to unlimited; preserve whatever is
-    // already stored otherwise. The user can raise or clear it via "Adjust limit".
     const defaultCap = orgVariant
       ? AI_CREDIT_AUTO_TOP_UP_DEFAULT_ORG_MONTHLY_CAP_USD
       : AI_CREDIT_AUTO_TOP_UP_DEFAULT_MONTHLY_CAP_USD;
     const tuning = preservedTuning(settings);
-    // A non-null monthly cap must be >= the per-refill amount or the server
-    // rejects the PUT. When arming the default cap on (re-)enable, never let it
-    // fall below a preserved amount that the user raised above the default —
-    // otherwise re-enabling would send `maxMonthlyUsd < amountUsd` and 400.
     const armedCap = Math.max(defaultCap, tuning.amountUsd);
     void runSave({
       enabled: enabling,
@@ -204,7 +151,6 @@ export function AutoTopUpControls({
         onToggle: handleToggle,
         error,
       }}
-      // Adjust edits a running top-up; the switch turns it on.
       action={
         settings.enabled && canManage ? (
           <Button
@@ -242,7 +188,6 @@ export function AutoTopUpControls({
 
 interface AdjustLimitDialogProps {
   currentCap: number | null;
-  /** Effective service fee percent, from `useTopUpFeePercent()`. */
   feePercent: number;
   currentAmountUsd: number;
   currentThresholdCredits: number;
@@ -283,8 +228,6 @@ function AdjustLimitDialog({
   const thresholdId = useId();
   const capId = useId();
 
-  // Client-side mirror of the server validation so we never submit a request
-  // that would 400 (see top-up-service.ts / auto-top-up-service.ts).
   const amountParsed = Number.parseFloat(amount);
   const amountValid =
     Number.isFinite(amountParsed) &&

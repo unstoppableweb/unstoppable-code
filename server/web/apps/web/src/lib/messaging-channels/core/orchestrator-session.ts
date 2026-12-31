@@ -1,23 +1,3 @@
-// ---------------------------------------------------------------------------
-// A messaging channel's session to a paired computer's Orchestrator
-// (CAN-7604, moved into the channel core by CAN-9003).
-//
-// The web's first-party channel worker reaches the Orchestrator over a hosted
-// Remote Control session whose signed v2 delegation names the channel's
-// first-party client. Sessions are pooled apart from the hosted MCP tools'
-// sessions, and held to the channel's reviewed profile alone: one plain
-// message to the Orchestrator, reads of the channel's conversations entries'
-// transcripts, and one message's turn status. The computer enforces the same
-// profile, refuses the message while its channel gate is off, and refuses the
-// whole session when it predates the v2 delegation.
-//
-// The route (profile and conversations target) is the channel's, from its
-// protocol definition (`channelOrchestratorRoute`, CAN-9004). Slack reads its
-// turn status by the Slack name every Slack desktop serves; every later
-// channel reads it by the neutral name, which its profile alone admits: a
-// computer that accepted that channel's delegation knows the channel.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import type { CanopyClient } from '@canopy/app-core';
 import { createIpcCanopyClient } from '@canopy/ipc-canopy-client';
@@ -61,17 +41,13 @@ import type {
   HostedSessionPool,
 } from '@/lib/mcp-server/remotes/direct/session-pool';
 
-/** A channel's reviewed route to the Orchestrator. */
 export interface ChannelOrchestratorRoute {
-  /** The first-party client the delegation and the call profile name. */
   readonly profile: {
     readonly firstPartyClient: HostedMessagingFirstPartyClient;
   };
-  /** The reserved work entry the channel's tabs live in. */
   readonly conversationsTarget: string;
 }
 
-/** A first-party channel's reviewed route, from its protocol definition. */
 export function channelOrchestratorRoute(
   client: HostedMessagingFirstPartyClient,
 ): ChannelOrchestratorRoute {
@@ -81,30 +57,18 @@ export function channelOrchestratorRoute(
   };
 }
 
-/**
- * The turn status name a channel's session reads: Slack's own, which every
- * Slack desktop serves, or the neutral one, the only name a later channel's
- * profile admits.
- */
 function turnStatusChannelFor(client: HostedMessagingFirstPartyClient): string {
   return client === 'slack'
     ? HOSTED_SLACK_TURN_STATUS_CHANNEL
     : HOSTED_MESSAGING_TURN_STATUS_CHANNEL;
 }
 
-/** The turn status a channel's session reads. */
 export type ChannelTurnStatus = HostedSlackTurnStatus;
 
-/** Transcript chunks read back to find the message a reply follows. */
 const MAX_REPLY_CHUNKS = 20;
 
-/** How often a wait reads the turn status, at most. */
 export const CHANNEL_TURN_STATUS_POLL_MS = 2_000;
 
-/**
- * Holds a channel session's transport to the channel's profile before
- * anything reaches the wire. The computer enforces the same profile.
- */
 export function guardChannelTransport(
   transport: RemoteIpcTransport,
   profile: HostedInvocationProfile,
@@ -119,7 +83,6 @@ export function guardChannelTransport(
       return transport.invoke(channel, ...args);
     },
     send(channel) {
-      // Every channel call reads its reply; nothing is fire and forget.
       throw new HostedChannelRefusedError(channel);
     },
     on(channel, listener) {
@@ -130,24 +93,15 @@ export function guardChannelTransport(
   };
 }
 
-/** A message to the Orchestrator, keyed by the conversation, sender and event. */
 export interface ChannelOrchestratorMessage {
-  /** One per attempt; a retry may reuse it or take a new one. */
   readonly commandId: string;
-  /** The sender's tab for the conversation, derived from its address. */
   readonly chatId: string;
-  /** The app message's id; a resend never starts a second turn. */
   readonly userMessageId: string;
   readonly text: string;
-  /**
-   * An ambient turn (CAN-9801): the computer runs it restricted, or refuses
-   * it. Only Slack's profile admits it.
-   */
   readonly turn?: typeof HOSTED_SLACK_AMBIENT_TURN;
 }
 
 export interface ChannelOrchestratorSendReply extends HostedChatCommandReply {
-  /** The Work Entry the tab is in, for reading its transcript. */
   readonly worktreeId?: string;
 }
 
@@ -155,22 +109,11 @@ export type ChannelOrchestratorWaitResult =
   | {
       readonly state: 'completed' | 'failed' | 'cancelled';
       readonly worktreeId: string;
-      /**
-       * The turn's messages after the app message only: its assistant
-       * messages and the system rows that carry tool calls (Codex persists
-       * its tool calls as system rows).
-       */
       readonly reply: readonly RemoteControlChatMessage[];
-      /** The tab's watcher facts, when the computer reports them. */
       readonly watchers?: ChannelTurnStatus['watchers'];
     }
-  /** The Orchestrator asked the person something on their computer. */
   | { readonly state: 'waiting_on_user'; readonly worktreeId?: string }
   | { readonly state: 'not_found' }
-  /**
-   * The turn settled but its reply can't be read: the computer named no
-   * entry, or the thread's history no longer holds the message.
-   */
   | {
       readonly state: 'unavailable';
       readonly reason: 'no_entry' | 'reply_not_found';
@@ -189,29 +132,16 @@ export interface ChannelOrchestratorSession {
     readonly chatId: string;
     readonly userMessageId: string;
   }): Promise<ChannelTurnStatus>;
-  /**
-   * The reply messages after `userMessageId` (see `replyAfter`), up to the
-   * next prompt, or null when the history read holds no such message.
-   */
   readReply(target: {
     readonly worktreeId: string;
     readonly chatId: string;
     readonly userMessageId: string;
   }): Promise<readonly RemoteControlChatMessage[] | null>;
-  /**
-   * Every message after `userMessageId`, oldest first, or null when the
-   * history read holds no such message.
-   */
   readFollowing(target: {
     readonly worktreeId: string;
     readonly chatId: string;
     readonly userMessageId: string;
   }): Promise<readonly RemoteControlChatMessage[] | null>;
-  /**
-   * How relevant an untagged post is to the computer's owner (CAN-9803), 0
-   * to 100, or null when it can't score. Only Slack's profile admits it; a
-   * computer that predates it refuses the call, which rejects.
-   */
   scoreRelevance(text: string): Promise<number | null>;
 }
 
@@ -245,20 +175,12 @@ function sendReply(value: unknown): ChannelOrchestratorSendReply {
   };
 }
 
-/** Whether a system row carries a tool call or its result. */
 function carriesToolCall(message: RemoteControlChatMessage): boolean {
   return (message.parts ?? []).some(
     (part) => part.kind === 'tool_use' || part.kind === 'tool_result',
   );
 }
 
-/**
- * The reply messages after `userMessageId`, up to the next prompt: the
- * assistant messages, plus the system rows that carry a tool call or its
- * result. Codex persists its tool calls as `system` rows, so a reply read
- * without them can never show a DispatchAction handoff. Callers that want
- * the answer text filter to assistant messages themselves.
- */
 export function replyAfter(
   messages: readonly RemoteControlChatMessage[],
   userMessageId: string,
@@ -270,8 +192,6 @@ export function replyAfter(
   const reply: RemoteControlChatMessage[] = [];
   for (const message of messages.slice(start + 1)) {
     if (message.role === 'user' && message.continuesTurn !== true) break;
-    // Timer and other system rows sit between a prompt and its reply; only
-    // tool-call system rows belong to it.
     if (
       message.role === 'assistant' ||
       (message.role === 'system' && carriesToolCall(message))
@@ -281,12 +201,6 @@ export function replyAfter(
   return reply;
 }
 
-/**
- * The prompts a fired watcher posted to the tab after `userMessageId`'s
- * turn, oldest first: the turns that may carry the result an acknowledgment
- * promised. Prompts the person sent are skipped, not stops: a "thanks" in
- * the thread between the acknowledgment and the result is its own turn.
- */
 export function watcherResultCandidates(
   following: readonly RemoteControlChatMessage[],
 ): readonly string[] {
@@ -300,7 +214,6 @@ export function watcherResultCandidates(
     .map((message) => message.messageId);
 }
 
-/** The channel calls over one guarded session transport. */
 export function createChannelOrchestratorSession(
   transport: RemoteIpcTransport,
   route: ChannelOrchestratorRoute,
@@ -311,11 +224,6 @@ export function createChannelOrchestratorSession(
     authorizedChannels: new Set(HOSTED_CONTROLLER_CHANNELS),
     openExternalUrl: () => undefined,
   });
-  /**
-   * The tab's history from `userMessageId` on, oldest first: newest chunk
-   * first, older chunks prepended until the prompt shows. Null when the
-   * history holds no such prompt within the chunk cap.
-   */
   const readThrough = async (target: {
     readonly worktreeId: string;
     readonly chatId: string;
@@ -407,19 +315,12 @@ function settledState(
 }
 
 export interface ChannelWaitOptions {
-  /** Epoch milliseconds the wait gives up at. */
   readonly deadline: number;
   readonly now?: () => number;
   readonly sleep?: (ms: number) => Promise<void>;
   readonly pollMs?: number;
 }
 
-/**
- * Waits for the turn an app message started and returns its reply: never an
- * earlier turn's (the reply follows our own message ID) and never an empty
- * running one (only a settled turn is read). Returns at once when the
- * Orchestrator waits on the person, who answers on their computer.
- */
 export async function waitForOrchestratorReply(
   session: ChannelOrchestratorSession,
   target: { readonly chatId: string; readonly userMessageId: string },
@@ -466,14 +367,6 @@ export type ChannelSessionRefusal =
   | HostedPoolRefusalCode
   | 'host_offline'
   | 'host_unreachable'
-  /**
-   * The computer answered but its protocol or features don't match. That
-   * includes a v2 desktop released before CAN-9004 opening a later channel's
-   * session: it refuses the delegation's unknown client at the handshake,
-   * which `olderComputerRefusal` reads as unsupported ("update your app"). A
-   * computer that predates the v2 delegation itself reads as
-   * `host_unreachable`.
-   */
   | 'host_unsupported';
 
 export type ChannelSessionOpenResult =
@@ -494,21 +387,12 @@ export const DEFAULT_CHANNEL_SESSION_DEPS: ChannelSessionDeps = {
   pool: () => getHostedRemoteRuntime().pool,
 };
 
-/** Who the session is for: the linked account and its computer. */
 export interface ChannelSessionTarget {
   readonly userId: number;
   readonly relayDeviceId: string;
   readonly online: boolean;
 }
 
-/**
- * Opens a channel worker's session to one paired computer. A v2 desktop
- * released before CAN-9004 refuses a later channel's client at the
- * handshake, which reads as `host_unsupported`, so the worker tells the
- * sender to update the app. A computer that predates the v2 delegation
- * refuses every handshake, which reads as `host_unreachable`. The caller
- * releases the session when done.
- */
 export async function openChannelOrchestratorSession(
   input: ChannelSessionTarget,
   route: ChannelOrchestratorRoute,

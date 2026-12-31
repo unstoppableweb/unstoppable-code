@@ -7,11 +7,6 @@ interface RouteContext {
   params: Promise<{ orgId: string }>;
 }
 
-/**
- * Admin Repositories list (CAN-3414): the GitHub App installation's
- * repositories with their hidden state and existing project. OWNER/ADMIN only
- * (the service answers 404 to anyone else).
- */
 export const GET = accountRoute(
   'organizations/[orgId]/projects/repositories',
   async (request: Request, { params }: RouteContext): Promise<Response> => {

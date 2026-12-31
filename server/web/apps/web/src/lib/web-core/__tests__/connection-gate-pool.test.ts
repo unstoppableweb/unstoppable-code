@@ -1,11 +1,3 @@
-// CAN-6096: a page-load burst of calls on one web core connection must not
-// drain the Prisma pool. Every call's gate transaction takes the connection
-// row's FOR UPDATE lock, so they run one at a time; a gate waiting on that
-// lock while holding a pooled connection starved every other transaction of
-// its pod (P2028, then the client dropped the connection). The pool here
-// holds 3, refuses a transaction that waits past its maxWait, and keeps the
-// row lock until commit; the gate and its handler are the production ones.
-
 const mockPool = {
   size: 3,
   maxWaitMs: 60,
@@ -14,10 +6,8 @@ const mockPool = {
   timeouts: 0,
   waiters: [] as (() => void)[],
   locks: new Map<string, Promise<void>>(),
-  /** Connection row ids whose next lock query fails, or never answers. */
   failNext: new Set<number>(),
   hangNext: new Set<number>(),
-  /** Connection row ids whose next lock query fails after 150 ms. */
   slowFailNext: new Set<number>(),
 };
 
@@ -85,7 +75,6 @@ jest.mock('@/lib/prisma', () => ({
           return [{ id: row.id }];
         },
         webCoreConnection: {
-          // A round trip under the lock.
           findUnique: async ({ where }: { where: { id: number } }) => {
             await new Promise((resolve) => setTimeout(resolve, 10));
             return mockConnections.find(({ id }) => id === where.id) ?? null;
@@ -109,7 +98,6 @@ jest.mock('@/lib/web-core/manifest', () => ({
       definition: { idempotency: 'inherent' },
       handle: async () => ({ ok: true }),
     },
-    // A handler that waits on its upstream, as a cancel waits on Core.
     'core.chat.turn.cancel': {
       definition: { idempotency: 'inherent' },
       handle: async () => {
@@ -248,8 +236,6 @@ describe('web core connection gate keeps the pool (CAN-6096)', () => {
 
 describe('web core admission timings (CAN-6737)', () => {
   it('logs a call that waited 100 ms or more to be admitted, with its method and timings only', async () => {
-    // On the fake clock, as below: a stall on wall time could push the first
-    // call past 100 ms and log every call.
     jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask'] });
     const ids = Array.from({ length: 20 }, (_, id) => id);
     const replies = Promise.all(ids.map((id) => call(ONE, id)));
@@ -258,8 +244,6 @@ describe('web core admission timings (CAN-6737)', () => {
     const admissions = mockLogged.filter(
       ({ message }) => message === 'web core admission',
     );
-    // The first calls are admitted at once; the later ones waited behind
-    // the connection's earlier gates, each a round trip under the row lock.
     expect(admissions.length).toBeGreaterThan(0);
     expect(admissions.length).toBeLessThan(ids.length);
     const slowest = admissions.at(-1)?.fields;
@@ -286,15 +270,12 @@ describe('web core admission timings (CAN-6737)', () => {
     expect(admissionMs).toBeGreaterThanOrEqual(100);
     expect(queuedMs).toBeGreaterThan(0);
     expect(ahead).toBeGreaterThan(0);
-    // Nothing that names the connection, the person or the session.
     expect(JSON.stringify(admissions)).not.toMatch(
       /00000000-0000-4000-8000|u-11|sessionId/,
     );
   });
 
   it('logs a call admitted at once whose handler took 1 s or more, so its time is put on the handler', async () => {
-    // The timings read performance.now(), which the fake clock drives: on
-    // wall time a stalled CI shard put 1.4 s on this call's admission.
     jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask'] });
     const reply = serveWebCoreMessage(session, ONE, {
       jsonrpc: '2.0',

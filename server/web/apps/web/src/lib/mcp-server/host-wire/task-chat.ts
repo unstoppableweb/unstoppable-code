@@ -136,10 +136,6 @@ export type HostTaskListInput = z.infer<typeof hostTaskListInputSchema>;
 export const hostTaskListItemSchema = taskListItemSchema;
 export type HostTaskListItem = z.infer<typeof hostTaskListItemSchema>;
 
-/**
- * Set when a paired desktop's chat activity could not be read, so its rows
- * can show running work as idle. Absent when activity was read.
- */
 const activityUnavailableSchema = z
   .literal(true)
   .optional()
@@ -154,9 +150,7 @@ export const hostTaskListResultSchema = taskListResultSchema.safeExtend({
 });
 export type HostTaskListResult = z.infer<typeof hostTaskListResultSchema>;
 
-/** `task_list` with `host: "all"` lists every host this connection can use. */
 export const TASK_LIST_ALL_HOSTS = 'all';
-/** host_list holds up to 100 connected hosts plus linux-managed. */
 export const TASK_LIST_MAX_HOSTS = 101;
 
 const taskListHostArgumentSchema = z
@@ -170,12 +164,10 @@ export const taskListToolInputSchema = taskListInputSchema.safeExtend({
 });
 export type TaskListToolInput = z.infer<typeof taskListToolInputSchema>;
 
-/** One host's part in an all-hosts `task_list` page. */
 export const taskListHostReportSchema = z.strictObject({
   host: hostIdSchema,
   status: z.enum(['listed', 'unavailable']),
   activityUnavailable: activityUnavailableSchema,
-  /** The tool error this host returned; set only when unavailable. */
   error: z
     .strictObject({
       kind: z.string().min(1).max(64),
@@ -183,7 +175,6 @@ export const taskListHostReportSchema = z.strictObject({
       message: z.string().min(1).max(1024),
       retry: z.string().min(1).max(64),
       retryAfterSeconds: z.number().int().min(1).max(3600).optional(),
-      // Copied from the host's error, which already bounds them.
       connectUrl: z.string().min(1).max(2048).optional(),
       lastSeenAt: z.string().min(1).max(64).optional(),
     })
@@ -195,9 +186,7 @@ export const taskListToolResultSchema = z.strictObject({
   host: z.union([hostIdSchema, z.literal(TASK_LIST_ALL_HOSTS)]),
   items: z.array(hostTaskListItemSchema).max(50),
   nextCursor: uuidSchema.nullable(),
-  /** Single-host results only; all-hosts pages report it per host. */
   activityUnavailable: activityUnavailableSchema,
-  /** Set only for `host: "all"`: every host this page read or could not. */
   hosts: z.array(taskListHostReportSchema).max(TASK_LIST_MAX_HOSTS).optional(),
 });
 export type TaskListToolResult = z.infer<typeof taskListToolResultSchema>;
@@ -548,9 +537,6 @@ export type HostPlanGetInput = z.infer<typeof hostPlanGetInputSchema>;
 export const hostPlanGetResultSchema = existingPlanGetResultSchema;
 export type HostPlanGetResult = z.infer<typeof hostPlanGetResultSchema>;
 
-// Cloud runs (CAN-6340) belong to an owner, not a project or task: the
-// managed host takes neither and lists the owner `organizationId` names
-// (Personal when omitted). A connected host still takes exactly one scope.
 export const hostPipelineListInputSchema = z
   .strictObject({
     ...pipelineListInputSchema.shape,
@@ -590,10 +576,8 @@ const cloudRunInputsSchema = z
     message: 'Provide at most 32 inputs.',
   });
 
-/** A cloud run's start (CAN-6340): the managed host only. */
 export const hostPipelineRunInputSchema = z.strictObject({
   ...hostInput,
-  /** The run's owner; Personal when omitted. */
   organizationId: uuidSchema.optional(),
   pipelineId: z.string().min(1).max(512),
   inputs: cloudRunInputsSchema.optional(),
@@ -603,11 +587,8 @@ export type HostPipelineRunInput = z.infer<typeof hostPipelineRunInputSchema>;
 export const hostPipelineRunResultSchema = z.strictObject({
   ...hostInput,
   run: existingPipelineRunSchema,
-  /** Whether the run waits in the cloud admission queue or was admitted. */
   admission: z.enum(['waiting', 'admitted', 'released']),
-  /** Why it waits, such as `admission_limit`; null when it doesn't. */
   statusReason: z.string().max(128).nullable(),
-  /** The idempotency key started this run before; nothing new started. */
   replayed: z.boolean(),
 });
 export type HostPipelineRunResult = z.infer<typeof hostPipelineRunResultSchema>;

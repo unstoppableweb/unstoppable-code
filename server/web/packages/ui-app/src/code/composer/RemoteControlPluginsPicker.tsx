@@ -6,6 +6,7 @@ import {
   PLUGINS_PICKER_SAVE_ERROR,
   PluginsPickerDefaultsChangedError,
   PluginsPickerFooter,
+  PluginsPickerSaveRefusedError,
 } from '../../capability/PluginsPickerFooter';
 import { Count } from '@canopy/ui-shared/primitives/Badge';
 import {
@@ -73,38 +74,17 @@ import {
   type RemoteControlPluginCatalogUnifiedEntry,
 } from '@canopy/protocol/remote-control/shell';
 import { Divider } from '@canopy/ui-shared/components';
-/** What the picker says inline once a marketplace was added. */
 export interface AddMarketplaceConfirmation {
   message: string;
-  /** `attention` when the marketplace landed but something still needs a look. */
   intent: 'positive' | 'attention';
 }
 
 export type AddMarketplaceDialogComponent = ComponentType<{
   onClose: () => void;
   onCatalogRefresh: () => void | Promise<void>;
-  /**
-   * Called once the marketplace is added, just before the dialog closes; the
-   * picker shows the confirmation inline instead of a Done screen (CAN-3710).
-   */
   onAdded?: (confirmation: AddMarketplaceConfirmation) => void;
 }>;
 
-/**
- * Everything the host must supply for the "Add marketplace" affordance to
- * work: the dialog itself, and the callback that reloads the catalog the host
- * owns.
- *
- * The dialog is injected rather than imported because it talks to the hosting
- * app's own marketplace endpoints, and the host is also what decides how to
- * code-split it — this picker sits on the always-mounted chat input surface,
- * so the web app hands in a lazily loaded component.
- *
- * The two travel together in one optional object so a host cannot supply a
- * dialog with no way to refresh, or a refresh with no dialog to trigger it:
- * either combination type-checks but renders nothing. Omit the whole object
- * and the button that would open the dialog is not rendered.
- */
 export interface AddMarketplaceSeam {
   dialog: AddMarketplaceDialogComponent;
   onCatalogRefresh: () => void | Promise<void>;
@@ -115,15 +95,6 @@ export interface AccountMcpEntryComponentProps {
   onRefresh?: () => void | Promise<void>;
 }
 
-/**
- * Everything the host supplies for account-tier MCP servers (entries carrying
- * a `connectionState`): the tool editor shown in a connected server's details,
- * and the focus-driven catalog refresh that picks up a connection completed in
- * another tab. Both talk to the hosting app's own connection endpoints, which
- * is why they are injected rather than imported. The picker only attaches
- * servers: it lists every account server, signed in or not, and signing in
- * happens in the chat's MCP Servers panel.
- */
 export interface AccountMcpSeam {
   toolsEditor: ComponentType<AccountMcpEntryComponentProps>;
   catalogRefresh: ComponentType<{
@@ -133,7 +104,6 @@ export interface AccountMcpSeam {
   onCatalogRefresh?: () => void | Promise<void>;
 }
 
-/** One of this computer's items the cloud account doesn't have yet (CAN-6176). */
 const LOCAL_ROW_PREFIX = 'local:';
 const LOCAL_SOURCE_ID = 'this-computer';
 const LOCAL_SOURCE_LABEL = 'On this computer';
@@ -142,15 +112,9 @@ export interface RemoteControlPluginsLocalItem {
   readonly key: string;
   readonly name: string;
   readonly kind: 'skill' | 'plugin';
-  /** The cloud has an older copy; adding replaces it. */
   readonly replacing: boolean;
 }
 
-/**
- * This computer's items, offered for the cloud account. Adding one runs the
- * host's own consent flow; it resolves with what to select once the cloud
- * copy is in `catalog`, or null when nothing was added.
- */
 export interface RemoteControlPluginsLocalItemsSeam {
   readonly items: readonly RemoteControlPluginsLocalItem[];
   readonly onAdd: (
@@ -162,54 +126,35 @@ export interface RemoteControlPluginsLocalItemsSeam {
 }
 
 export interface RemoteControlPluginsPickerProps {
-  /** Controlled ownership is fixed on mount. Omit to keep the standalone trigger. */
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
   hideTrigger?: boolean;
   returnFocusRef?: RefObject<HTMLElement | null>;
   canRestoreFocus?: () => boolean;
   installedItems?: InstalledItemSnapshot;
-  /** Stable target identity, available before deferred-policy hydration. */
   scopeKey?: string;
   catalog: RemoteControlPluginCatalog | null;
   selections: RemoteControlChatTabPluginSelections;
+  unreadSelections?: { readonly onRetry: () => void };
   providerType?: string;
   loading?: boolean;
-  /**
-   * The host's last catalog load failed. With no catalog the picker shows the
-   * failure in place of its list; with one it keeps that list under a banner.
-   * Both offer Try again, which calls `onRetryLoad`.
-   */
   loadError?: boolean;
   onRetryLoad?: () => void;
-  /** The host records a failed load itself; the picker shows it unrecorded. */
   loadFailureRecorded?: boolean;
   brandDisplayName: string;
-  /** `base` names what the draft started from (CAN-9977). */
   onChange: (
     selections: RemoteControlChatTabPluginSelections,
     base: PluginsPickerSaveBase,
   ) => void | Promise<void>;
-  /**
-   * The host's stamp of the project defaults `selections` was worked out
-   * from. The picker takes it with `selections` when its draft starts and
-   * hands it back on Save, so the host can refuse a save made against
-   * defaults that changed meanwhile (CAN-9977).
-   */
   defaultsRevision?: string;
-  /**
-   * The host's `onChange` or `deferredTools.save` already records a failed
-   * save before it rethrows. The failure banner still shows, but does not
-   * record the same failure a second time.
-   */
   saveFailureRecorded?: boolean;
-  /** Supplied only when the selected host supports atomic policy commits. */
   deferredTools?: {
     key: string;
     allowed: boolean;
     save: (
       selections: RemoteControlChatTabPluginSelections,
       allowed: boolean,
+      base: PluginsPickerSaveBase,
     ) => Promise<void>;
   };
   onOpen?: () => void;
@@ -217,45 +162,31 @@ export interface RemoteControlPluginsPickerProps {
   marketplacesEnabled?: boolean;
   addMarketplace?: AddMarketplaceSeam;
   accountMcp?: AccountMcpSeam;
-  /** This computer's items the cloud account lacks; desktop cloud chats only. */
   localItems?: RemoteControlPluginsLocalItemsSeam;
   notice?: string;
-  /**
-   * The part of `selections` the chat inherits from its project's default
-   * plugins. Matching rows get a "Project default" badge and stay toggleable;
-   * Save still sends the full effective selection.
-   */
   inheritedSelections?: RemoteControlChatTabPluginSelections;
-  /**
-   * The server's records of selected capabilities the chat's bundle could not
-   * carry (REG-3042). A selected ref with a record gets its status and a
-   * Remove action, and one the catalog no longer lists gets a row of its own,
-   * so the chip count, the subtitle, and the rows always agree. A ref the
-   * server calls gone is never saved back.
-   */
   unavailable?: readonly CapabilityUnavailable[];
-  /**
-   * Called synchronously from the Save click, after `onChange`, with the
-   * saved and the previous selection. A host that starts a sign-in for what
-   * was just added opens its popup here, inside the user's gesture.
-   */
   onApplied?: (
     next: RemoteControlChatTabPluginSelections,
     previous: RemoteControlChatTabPluginSelections,
   ) => void;
-  /** What selecting means in this picker; words only. */
   selectionCopy?: PluginPickerSelectionCopy;
-  /**
-   * The document its dialogs portal into, so a picker opened from a popped-out
-   * window stays in that window. Defaults to the global document.
-   */
   ownerDocument?: Document;
 }
 
-/** What a Save's draft started from, for the host's stale-save check. */
 export interface PluginsPickerSaveBase {
   readonly defaultsRevision?: string;
+  readonly selections: RemoteControlChatTabPluginSelections;
+  readonly deferredToolsAllowed?: boolean;
 }
+
+function saveFailure(error: unknown): true | string {
+  return error instanceof PluginsPickerSaveRefusedError && error.reason
+    ? error.reason
+    : true;
+}
+
+const NO_ROWS: UnifiedTableRow[] = [];
 
 interface PickerDraft {
   collectionIds: Set<string>;
@@ -285,10 +216,6 @@ function draftOf(
   };
 }
 
-/**
- * The person's edits since `baseline` (what they checked and unchecked),
- * applied to `fresh`, the selection as it now is (CAN-9977).
- */
 function rebasedDraft(
   fresh: PickerDraft,
   baseline: PickerDraft,
@@ -317,14 +244,9 @@ interface PickerTableProjection {
   setNameByKey: Map<string, DraftSetName>;
   selectionKeyByKey: Map<string, string>;
   detailsByKey: Map<string, RemoteControlPluginCatalogUnifiedEntry>;
-  /** Rows of selected capabilities the server recorded as unavailable. */
   removableKeys: Set<string>;
 }
 
-/**
- * Quiet row statuses for account servers that still need signing in. The row
- * stays selectable; signing in happens in the chat's MCP Servers panel.
- */
 export const REMOTE_CONTROL_PLUGINS_MCP_NOT_SIGNED_IN_LABEL =
   CAPABILITY_NOT_SIGNED_IN_LABEL;
 export const REMOTE_CONTROL_PLUGINS_MCP_NEEDS_RECONNECTING_LABEL =
@@ -411,7 +333,6 @@ function sourceIcon(
   return 'marketplace';
 }
 
-/** A relayed license is display text only when it is a non-empty string. */
 function provenanceLicense(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
@@ -486,9 +407,6 @@ function projectPickerTable(
     for (const entry of catalog.entries) {
       const selection = unifiedSelectionKey(entry);
       if (!selection) continue;
-      // Cloud scope hides stateless standalone servers unless they are
-      // already selected: cloud has never offered them for browsing
-      // (CAN-2966). Every account server is listed, signed in or not.
       if (
         selection.setName === 'mcpKeys' &&
         retainedMcpKeys !== null &&
@@ -501,11 +419,6 @@ function projectPickerTable(
           ? mcpSignInStatus(entry.connectionState)
           : undefined;
       const unsupported = entryUnsupported(entry, providerType);
-      // Plugins that contain only MCP members cannot run in cloud yet.
-      // First-class app rows keep the existing curated-MCP selection
-      // behavior; their connection-requiring cases are labeled by the catalog
-      // and handled by the bundle producer's established skip-with-warning
-      // path.
       const blocker = remoteControlCatalogEntryBlocker(entry);
       const syncError = entry.syncError?.slice(0, 300);
       const rowKey = pickerRowKey(selection.kind, selection.key);
@@ -526,7 +439,6 @@ function projectPickerTable(
           entry.kind === 'plugin'
             ? {
                 claude: entry.providerSupport.claude ? 'native' : 'none',
-                // Reserve native for a future real Codex-native plugin facet.
                 codex: entry.providerSupport.codex ? 'compat' : 'none',
               }
             : undefined,
@@ -566,8 +478,6 @@ function projectPickerTable(
       });
       mapSelection(rowKey, key, 'skillKeys');
     }
-    // Collections remain in their additive legacy bucket until cloud resolves
-    // them; desktop-relayed catalogs can still carry them alongside entries.
     for (const collection of catalog.collections) {
       const rowKey = pickerRowKey('collection', collection.id);
       rows.push({
@@ -633,7 +543,6 @@ function projectPickerTable(
     }
     for (const server of catalog.mcpServers) {
       const key = mcpKey(server.serverId, server.configId);
-      // Legacy rows are hidden in cloud scope unless selected (CAN-2966).
       if (retainedMcpKeys !== null && !retainedMcpKeys.has(key)) continue;
       const rowKey = pickerRowKey('mcp', key);
       rows.push({
@@ -674,8 +583,6 @@ function projectPickerTable(
       selectedKeys.has(
         draftSelectionKey(SET_NAME_BY_KIND[selection.kind], selection.key),
       ),
-    // The catalog no longer lists it, so without this row a selected
-    // capability would count in the chip and subtitle with nothing to show.
     synthesize: (row): UnifiedTableRow => ({
       ...row,
       description: '',
@@ -807,7 +714,6 @@ const SET_NAME_BY_KIND: Record<CapabilitySelectionRef['kind'], DraftSetName> = {
   mcp: 'mcpKeys',
 };
 
-/** Draft keys of the refs the server says are gone for good. */
 function goneDraftKeys(
   unavailable: readonly CapabilityUnavailable[],
 ): Set<string> {
@@ -818,28 +724,12 @@ function goneDraftKeys(
   );
 }
 
-/**
- * Browser-safe port of the desktop `ChatPluginsModal` (CAN-1219). The trigger
- * reuses the shared {@link ChatComposerToolbarChip} so it renders identically to
- * the desktop plugins chip (purple active treatment + selection-count badge);
- * the selector is a {@link DialogModal} listing the four inventory kinds
- * (collections, skills, plugins, MCP servers) the desktop projected over
- * `portal.chat.list_plugin_catalog`. It never touches the local filesystem —
- * every candidate comes from the catalog, and Save fires
- * `portal.chat.set_plugin_selections`; the desktop is the write authority and
- * the chip reconciles from the next projection.
- */
 const NO_UNAVAILABLE: readonly CapabilityUnavailable[] = [];
 
-// The picker's list couldn't load at all, or a later load failed and the
-// picker still shows the list it had (CAN-7473).
 const PLUGINS_LOAD_ERROR = "Couldn't load plugins.";
+const PLUGINS_UNREAD_ERROR = "Couldn't load this chat's plugins.";
 const PLUGINS_RELOAD_ERROR = "Couldn't load the latest plugins.";
 
-/**
- * Records each failed load the open picker shows, once it has settled: a
- * retry still running records nothing, and one that fails again records again.
- */
 function useLoadFailureRecording(shown: boolean, kept: boolean): void {
   const recorded = useRef(false);
   useEffect(() => {
@@ -878,6 +768,7 @@ const RemoteControlPluginsPickerContent = memo(
     notice,
     inheritedSelections,
     unavailable = NO_UNAVAILABLE,
+    unreadSelections,
     onApplied,
     deferredTools,
     installedItems,
@@ -929,7 +820,7 @@ const RemoteControlPluginsPickerContent = memo(
     )
       setConfirmedAllowed(null);
     const [saving, setSaving] = useState(false);
-    const [saveError, setSaveError] = useState(false);
+    const [saveError, setSaveError] = useState<true | string | false>(false);
     useLoadFailureRecording(
       open && loadError && !loading && !loadFailureRecorded,
       catalog !== null,
@@ -943,6 +834,8 @@ const RemoteControlPluginsPickerContent = memo(
       [],
     );
     const [draft, setDraft] = useState<PickerDraft | null>(null);
+    const [unread, setUnread] = useState(false);
+    const selectionsUnread = unreadSelections !== undefined;
     const [addingLocal, setAddingLocal] = useState<string | null>(null);
     const [detailEntry, setDetailEntry] =
       useState<RemoteControlPluginCatalogUnifiedEntry | null>(null);
@@ -988,16 +881,23 @@ const RemoteControlPluginsPickerContent = memo(
       ],
     );
 
-    // What the draft started from: the selection and the defaults stamp, read
-    // together from the same props (CAN-9977).
     const baseKey = JSON.stringify([selections, defaultsRevision ?? null]);
     const baseline = useRef<{
       readonly key: string;
       readonly draft: PickerDraft;
-      readonly defaultsRevision: string | undefined;
+      readonly save: PluginsPickerSaveBase;
     } | null>(null);
-    // A save was refused over changed defaults: when the host shows the chat
-    // anew, the person's edits move onto it instead of saving over it.
+    const shownAllowed = confirmedAllowed ?? deferredTools?.allowed;
+    const saveBase = useMemo(
+      (): PluginsPickerSaveBase => ({
+        selections,
+        ...(defaultsRevision === undefined ? {} : { defaultsRevision }),
+        ...(shownAllowed === undefined
+          ? {}
+          : { deferredToolsAllowed: shownAllowed }),
+      }),
+      [selections, defaultsRevision, shownAllowed],
+    );
     const [rebaseAfterFailure, setRebaseAfterFailure] = useState(false);
     const [changedNotice, setChangedNotice] = useState(false);
     const initializeDraft = useCallback((): void => {
@@ -1009,10 +909,14 @@ const RemoteControlPluginsPickerContent = memo(
       setRebaseAfterFailure(false);
       setChangedNotice(false);
       const started = draftOf(selections);
-      baseline.current = { key: baseKey, draft: started, defaultsRevision };
+      baseline.current = { key: baseKey, draft: started, save: saveBase };
       setDraft(started);
+      setUnread(selectionsUnread);
       onOpen?.();
-    }, [onOpen, selections, baseKey, defaultsRevision]);
+    }, [onOpen, selections, baseKey, saveBase, selectionsUnread]);
+    useEffect(() => {
+      if (open && unread && !selectionsUnread) initializeDraft();
+    }, [open, unread, selectionsUnread, initializeDraft]);
     useEffect(() => {
       const started = baseline.current;
       if (
@@ -1024,17 +928,10 @@ const RemoteControlPluginsPickerContent = memo(
       )
         return;
       const fresh = draftOf(selections);
-      baseline.current = { key: baseKey, draft: fresh, defaultsRevision };
+      baseline.current = { key: baseKey, draft: fresh, save: saveBase };
       setDraft(rebasedDraft(fresh, started.draft, draft));
       setRebaseAfterFailure(false);
-    }, [
-      open,
-      rebaseAfterFailure,
-      draft,
-      baseKey,
-      selections,
-      defaultsRevision,
-    ]);
+    }, [open, rebaseAfterFailure, draft, baseKey, selections, saveBase]);
     const wasOpen = useRef(false);
     useEffect(() => {
       if (open === wasOpen.current) return;
@@ -1053,9 +950,6 @@ const RemoteControlPluginsPickerContent = memo(
     }, [open, initializeDraft]);
     const handleOpen = useCallback((): void => setOpen(true), [setOpen]);
     const handleClose = useCallback((): void => {
-      // A running save keeps the picker open, so its result or error shows in
-      // place (docs/design/overlays.md). The bump below still makes a late
-      // result a no-op once the picker closes.
       if (savingRef.current) return;
       generation.current += 1;
       setOpen(false);
@@ -1064,8 +958,6 @@ const RemoteControlPluginsPickerContent = memo(
       setMarketplaceDialogOpen(false);
       setMarketplaceAdded(null);
     }, [setOpen]);
-    // Each account's selection key, to every account key of its connector, for
-    // a curated connector the person holds several accounts of (CAN-6229).
     const accountSiblingKeys = useMemo(() => {
       const byConnector = new Map<string, string[]>();
       for (const server of catalog?.mcpServers ?? []) {
@@ -1079,9 +971,6 @@ const RemoteControlPluginsPickerContent = memo(
       const siblings = new Map<string, readonly string[]>();
       for (const [serverId, keys] of byConnector) {
         if (keys.length < 2) continue;
-        // A saved `default` ref with no account under that config reaches the
-        // default account, so it is one of the connector's accounts too, as in
-        // `withMcpServerAccount`.
         const alias = mcpKey(serverId, 'default');
         const group = keys.includes(alias) ? keys : [...keys, alias];
         for (const key of keys) siblings.set(key, group);
@@ -1096,8 +985,6 @@ const RemoteControlPluginsPickerContent = memo(
         if (!setName || selectionKey === undefined) return;
         setDraft((current) => {
           if (!current) return current;
-          // Picking an account of a connector unchecks its other accounts, so
-          // the chat acts as the one picked (CAN-6229).
           const nextSet =
             setName === 'mcpKeys'
               ? toggledAccountSelection(
@@ -1122,7 +1009,6 @@ const RemoteControlPluginsPickerContent = memo(
         try {
           const added = await localItems.onAdd(key);
           if (added === null) return;
-          // The cloud copy joins the draft, as if it had been ticked.
           setDraft((current) =>
             current === null
               ? current
@@ -1176,8 +1062,6 @@ const RemoteControlPluginsPickerContent = memo(
         ),
       [projection, selectedRowKeys, toggle],
     );
-    // This computer's items join the same searchable table (CAN-6943): each is
-    // added through the host's own flow, and is never ticked here.
     const localRows = useMemo(
       (): UnifiedTableRow[] =>
         (localItems?.items ?? []).map((item) => ({
@@ -1237,8 +1121,7 @@ const RemoteControlPluginsPickerContent = memo(
       : 0;
 
     const handleSave = useCallback((): void => {
-      // A copy still being added would be left out of what saves.
-      if (savingRef.current || addingLocal !== null) return;
+      if (savingRef.current || addingLocal !== null || unread) return;
       if (!draft) return handleClose();
       const skillLookup = new Map<
         string,
@@ -1289,19 +1172,15 @@ const RemoteControlPluginsPickerContent = memo(
           });
         }
       }
-      for (const ref of selections.skillRefs) {
-        skillLookup.set(skillKey(ref.sourceId, ref.skillName), ref);
+      const base = baseline.current?.save ?? saveBase;
+      for (const known of [base.selections, selections]) {
+        for (const ref of known.skillRefs)
+          skillLookup.set(skillKey(ref.sourceId, ref.skillName), ref);
+        for (const ref of known.pluginRefs)
+          pluginLookup.set(pluginKey(ref.marketplaceId, ref.pluginName), ref);
+        for (const ref of known.mcpServerRefs ?? [])
+          mcpLookup.set(mcpKey(ref.serverId, ref.configId), ref);
       }
-      for (const ref of selections.pluginRefs) {
-        pluginLookup.set(pluginKey(ref.marketplaceId, ref.pluginName), ref);
-      }
-      for (const ref of selections.mcpServerRefs ?? []) {
-        mcpLookup.set(mcpKey(ref.serverId, ref.configId), ref);
-      }
-      // A ref the server says is gone is never carried back, inherited or not:
-      // the server prunes a gone inherited default from the project defaults
-      // rather than recording it turned off here. Every other ref the catalog
-      // does not list survives the save.
       const gone = goneDraftKeys(unavailable);
       const resolve = <T,>(
         setName: DraftSetName,
@@ -1329,9 +1208,8 @@ const RemoteControlPluginsPickerContent = memo(
         savingRef.current = true;
         setSaving(true);
         setSaveError(false);
-        // A policy update is complete only when its host commit succeeds.
         void Promise.resolve()
-          .then(() => deferredTools.save(next, allowed))
+          .then(() => deferredTools.save(next, allowed, base))
           .then(
             () => {
               if (generation.current !== currentGeneration) return;
@@ -1345,11 +1223,11 @@ const RemoteControlPluginsPickerContent = memo(
               onApplied?.(next, selections);
               handleClose();
             },
-            () => {
+            (error: unknown) => {
               if (generation.current !== currentGeneration) return;
               savingRef.current = false;
               setSaving(false);
-              setSaveError(true);
+              setSaveError(saveFailure(error));
             },
           );
         return;
@@ -1359,26 +1237,17 @@ const RemoteControlPluginsPickerContent = memo(
       setSaving(true);
       setSaveError(false);
       setChangedNotice(false);
-      const startedRevision = baseline.current?.defaultsRevision;
       let pending: void | Promise<void>;
       try {
-        pending = onChange(
-          next,
-          startedRevision === undefined
-            ? {}
-            : { defaultsRevision: startedRevision },
-        );
-      } catch {
-        // A synchronous throw is a failed save too.
+        pending = onChange(next, base);
+      } catch (error: unknown) {
         savingRef.current = false;
         setSaving(false);
-        setSaveError(true);
+        setSaveError(saveFailure(error));
         return;
       }
-      // Still inside the Save click: a sign-in popup opened here needs the gesture.
       onApplied?.(next, selections);
       if (pending === undefined) {
-        // A synchronous host (a dialog's draft state) has nothing to await.
         savingRef.current = false;
         setSaving(false);
         handleClose();
@@ -1396,7 +1265,7 @@ const RemoteControlPluginsPickerContent = memo(
           savingRef.current = false;
           setSaving(false);
           const changed = error instanceof PluginsPickerDefaultsChangedError;
-          setSaveError(!changed);
+          setSaveError(changed ? false : saveFailure(error));
           setChangedNotice(changed);
           setRebaseAfterFailure(changed);
         },
@@ -1411,8 +1280,10 @@ const RemoteControlPluginsPickerContent = memo(
       handleClose,
       onApplied,
       onChange,
+      saveBase,
       selections,
       unavailable,
+      unread,
     ]);
 
     return (
@@ -1455,8 +1326,10 @@ const RemoteControlPluginsPickerContent = memo(
             title={selectionCopy?.title ?? 'Plugins'}
             titleId="portal-plugins-dialog-title"
             subtitle={
-              selectionCopy?.countText(selectedCount) ??
-              `${String(selectedCount)} selected`
+              unread
+                ? undefined
+                : (selectionCopy?.countText(selectedCount) ??
+                  `${String(selectedCount)} selected`)
             }
             maxWidth="4xl"
             maxHeight="85vh"
@@ -1466,8 +1339,9 @@ const RemoteControlPluginsPickerContent = memo(
             footer={
               <PluginsPickerFooter
                 saving={saving}
-                // With no catalog read, there's nothing to choose from.
-                disabled={addingLocal !== null || (loadError && !catalog)}
+                disabled={
+                  addingLocal !== null || (loadError && !catalog) || unread
+                }
                 onCancel={handleClose}
                 onSave={handleSave}
                 saveTestId="remote-control-plugins-save"
@@ -1508,13 +1382,11 @@ const RemoteControlPluginsPickerContent = memo(
                 />
               )}
               <UnifiedTable
-                rows={allRows}
+                rows={unread ? NO_ROWS : allRows}
                 sourceOptions={sourceOptions}
                 selectedKeys={selectedRowKeys}
                 onToggle={toggle}
                 onView={(row): void => {
-                  // A save closes the picker, which would discard tool-policy
-                  // edits made in a details view opened meanwhile.
                   if (savingRef.current) return;
                   setDetailEntry(projection?.detailsByKey.get(row.key) ?? null);
                 }}
@@ -1523,7 +1395,15 @@ const RemoteControlPluginsPickerContent = memo(
                 loading={loading && !catalog && !loadError}
                 autoFocusSearch
                 emptyState={
-                  loadError && !catalog ? (
+                  unread ? (
+                    <ErrorState
+                      space="panel"
+                      message={PLUGINS_UNREAD_ERROR}
+                      onRetry={unreadSelections?.onRetry}
+                      testId="remote-control-plugins-unread-error"
+                      retryTestId="remote-control-plugins-unread-retry"
+                    />
+                  ) : loadError && !catalog ? (
                     <ErrorState
                       space="panel"
                       message={PLUGINS_LOAD_ERROR}
@@ -1589,7 +1469,9 @@ const RemoteControlPluginsPickerContent = memo(
                     errorSource="portal-plugins-picker"
                     errorRecordingDisabled={saveFailureRecorded}
                     className=""
-                    error={PLUGINS_PICKER_SAVE_ERROR}
+                    error={
+                      saveError === true ? PLUGINS_PICKER_SAVE_ERROR : saveError
+                    }
                   />
                 </div>
               )}
@@ -1603,7 +1485,7 @@ const RemoteControlPluginsPickerContent = memo(
                   </Notice>
                 </div>
               )}
-              {!loading && !catalog && !loadError && (
+              {!loading && !catalog && !loadError && !unread && (
                 <p className="py-2 text-center text-xs fg-secondary">
                   No plugins are available from {brandDisplayName}.
                 </p>
@@ -1683,8 +1565,6 @@ const RemoteControlPluginsPickerContent = memo(
           <accountMcp.catalogRefresh
             enabled={
               cloudScope &&
-              // Desktop only is brand-wide state, set for guests and with
-              // account connections off; it never signals an account catalog.
               Boolean(
                 catalog?.entries?.some(
                   (entry) =>
@@ -1701,7 +1581,6 @@ const RemoteControlPluginsPickerContent = memo(
   },
 );
 
-/** Remount staged settings when their account/session/chat target changes. */
 export function RemoteControlPluginsPicker(
   props: RemoteControlPluginsPickerProps,
 ): JSX.Element {

@@ -96,9 +96,7 @@ export type ProductPageDefinition = {
   seoDescription: string;
   title: string;
   subtitle: string;
-  /** Skip custom panels; tools-first retains product FAQs and leads with tools. */
   bodyVariant?: 'homepage' | 'tools-first';
-  /** Offer conditions or provider limits displayed beside the download CTA. */
   heroNote?: string;
   downloadCta: string;
   closingCta?: { title: string; description: string };
@@ -109,11 +107,6 @@ export type ProductPageDefinition = {
   tone?: 'code' | 'work';
   composer?: ProductComposer;
   image?: string;
-  /**
-   * Intrinsic pixel size of `image`, so the rendered aspect ratio matches the
-   * asset instead of a guessed one. A mismatched declaration makes the browser
-   * reserve the wrong space and can shift layout once the real bitmap decodes.
-   */
   imageWidth?: number;
   imageHeight?: number;
   secondaryImage?: string;
@@ -191,11 +184,6 @@ const composerAgentBySlug = {
   ProductComposer['agent']
 >;
 
-/**
- * Widened view of {@link composerAgentBySlug} for lookups by an arbitrary slug.
- * The `satisfies` above keeps the literal map exhaustive over the composer slug
- * list; this alias lets a runtime slug index it without a cast.
- */
 const composerAgentLookup: Readonly<
   Record<string, ProductComposer['agent'] | undefined>
 > = composerAgentBySlug;
@@ -260,11 +248,6 @@ const PRODUCT_DOWNLOAD_CTA_COPY = {
   'lead-scraping': 'Build the next prospect list around fit, not volume.',
 } as const;
 
-/**
- * Widened view of {@link PRODUCT_DOWNLOAD_CTA_COPY} so a runtime slug can index
- * it. Kept separate from the literal map above so the copy keeps its literal
- * types for anything that needs them.
- */
 const productDownloadCtaLookup: Readonly<Record<string, string | undefined>> =
   PRODUCT_DOWNLOAD_CTA_COPY;
 
@@ -578,8 +561,6 @@ const agencyPages: ProductPageDefinition[] = [
   },
 ];
 
-// The original governance and team usage explanations. Controls and governance reuses
-// the governance copy with its Unstoppable-subscription qualifier.
 const TEAM_SPENDING_FEATURES: ProductFeature[] = [
   {
     title: 'Control team costs and permissions',
@@ -811,14 +792,7 @@ const customPages: ProductPageDefinition[] = [
     ],
     visualLabel: 'mobile / remote-control',
     tone: 'work',
-    // Served from `apps/web/public`, NOT from `https://unstoppable.ai/homepage/…`.
-    // That apex is the one this surface is taking over: post-cutover
-    // `/homepage/*` is not in the Canopy-owned route set, so it falls through
-    // the storefront 301 fallback and 404s outright if the storefront ever
-    // reorganizes the path. A same-origin asset also needs no `remotePatterns`
-    // entry to pass through the Next image optimizer.
     image: '/mobile-app-hero.png',
-    // Intrinsic size of the checked-in asset (verified with `sips`).
     imageWidth: 704,
     imageHeight: 1524,
     secondaryImage:
@@ -1447,17 +1421,6 @@ const UNSTOPPABLE_PRODUCT_PAGES: Readonly<
   ].map((page): [string, ProductPageDefinition] => [page.slug, page]),
 );
 
-/**
- * NO `flatProductSlugs` HERE, ON PURPOSE. The flat compatibility slugs are a
- * request-path concern, and every consumer already reads them from the
- * copy-free leaf module `@/content/unstoppable-product-slugs`: `proxy.ts` (to
- * keep `/<slug>` anonymously reachable), `components/unstoppable-product-route`
- * (to resolve the flat route and emit its `rel=canonical`), and
- * `scripts/web/generate-owned-routes.mjs` (which parses that file's source with
- * bare node). Re-exposing the same array through this corpus only offered a
- * second path to it that pulls ~48 KB of copy JSON along — see the header of
- * `unstoppable-product-slugs.ts`.
- */
 export type MarketingContent = {
   productPages: Readonly<Record<string, ProductPageDefinition>>;
   productSlugs: readonly string[];
@@ -1474,22 +1437,6 @@ const MARKETING_CONTENT_BY_BRAND: Readonly<
   },
 };
 
-/**
- * Resolve the marketing corpus explicitly owned by a brand, if any.
- *
- * The lookup consults OWN keys only. `MARKETING_CONTENT_BY_BRAND` is a plain
- * object literal, so a bare `[brandId]` index also resolves inherited
- * `Object.prototype` members (`constructor`, `toString`, `__proto__`) and hands
- * back a truthy value that is not a corpus.
- *
- * That matters more here than at the two `findProductPage` call sites that
- * already carry this guard: `requireMarketingBrandForCurrentRequest()`
- * (`@/lib/unstoppable-marketing-brand`) uses `getMarketingContent(brand.id) ===
- * undefined` as its FAIL-CLOSED gate for the whole marketing surface. Brand ids
- * are host-derived from a fixed set today, so no request reaches this — but a
- * fail-closed gate that opens on a prototype member is not one worth relying on
- * being unreachable.
- */
 export function getMarketingContent(
   brandId: 'unstoppable-code',
 ): MarketingContent;

@@ -1,6 +1,5 @@
 import { z } from 'zod';
 
-/** Explicit rewrite counters, not normalization writes or a durable receipt. */
 export const McpRefRewriteResultSchema = z.strictObject({
   globalDefaults: z.boolean(),
   workspaces: z.number().int().nonnegative(),
@@ -9,10 +8,6 @@ export const McpRefRewriteResultSchema = z.strictObject({
 });
 export type McpRefRewriteResult = z.output<typeof McpRefRewriteResultSchema>;
 
-/**
- * A device MCP server delete in which every step completed, counting pieces
- * that were already gone (CAN-8607). Anything else is a failure payload.
- */
 export const McpServerDeleteResultSchema = z.strictObject({
   deleted: z.literal(true),
 });

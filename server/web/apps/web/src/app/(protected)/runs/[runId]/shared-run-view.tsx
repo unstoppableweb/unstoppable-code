@@ -32,7 +32,7 @@ import type {
   SharedRunRollup,
 } from '@canopy/protocol/runs';
 import { UnifiedDiffView } from '@canopy/ui-app';
-import { TabBar, Surface } from '@canopy/ui-shared/components';
+import { PageHeader, TabBar, Surface } from '@canopy/ui-shared/components';
 import {
   Markdown,
   Button,
@@ -80,33 +80,21 @@ import {
 import { Heading } from '@canopy/ui-shared/primitives/Heading';
 import { Dot } from '@canopy/ui-shared/primitives/Badge';
 import { useTwoFactorReload } from '@/hooks/use-two-factor-reload';
+import { commentSave } from '@/lib/shared-resources/comment-save';
 
-// Theme-aware prose container mirroring the shared chat/plan renderers so
-// headings, lists, code, and dark mode all read correctly.
+const createThread = commentSave(createRunCommentThreadAction);
+const replyToThread = commentSave(replyToRunCommentThreadAction);
+const setThreadStatus = commentSave(setRunCommentThreadStatusAction);
 
-/** The run viewer's top-level sections, surfaced as tabs. */
 type RunTab = 'plan' | 'transcript' | 'changes' | 'comments';
 
 interface SharedRunViewProps {
   initialDetail: SharedRunDetail;
 }
 
-/**
- * Standalone shared-run view (CAN-396, comments in CAN-397). Renders the run's
- * rollup header, the session plan(s) for plan-vs-reality context, the
- * structured transcript (thinking / tool use / text), the run diff, and the
- * threaded review conversation, and lets the viewer download the whole run
- * package as JSON.
- *
- * Comments are server-authoritative: every mutation returns the full fresh
- * `SharedRunDetail`, which replaces local state wholesale. There is no merge
- * algorithm and no optimistic write.
- */
 export function SharedRunView({
   initialDetail,
 }: SharedRunViewProps): JSX.Element {
-  // Detail is now mutable: comment writes and the refetch path both replace it
-  // with the authoritative server copy. It never re-inits from props.
   const [detail, setDetail] = useState<SharedRunDetail>(initialDetail);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
@@ -115,9 +103,6 @@ export function SharedRunView({
   const runId = initialDetail.externalId;
   const reloadForTwoFactor = useTwoFactorReload();
 
-  // Stable across renders (only touches state setters), so callbacks that close
-  // over it — `refetch`, the per-message composer, child `onResult` — can
-  // safely depend on it without being re-created every render.
   const applyResult = useCallback(
     (result: RunCommentActionResult): boolean => {
       if (result.ok && result.detail) {
@@ -125,8 +110,6 @@ export function SharedRunView({
         setError(null);
         return true;
       }
-      // A pending two-factor proof (CAN-10454): reload, so the protected route
-      // asks the viewer to verify instead of showing a stale run.
       if (result.twoFactorRequired === true) {
         reloadForTwoFactor();
         return false;
@@ -137,16 +120,11 @@ export function SharedRunView({
     [reloadForTwoFactor],
   );
 
-  // Pull fresh authoritative detail through the durable read path. Drives both
-  // the live `run.detail` subscription and the manual Refresh button.
   const refetch = useCallback(async (): Promise<void> => {
     const result = await refreshSharedRunDetailAction(runId);
     applyResult(result);
   }, [runId, applyResult]);
 
-  // Live subscription: every `run.detail` signal (and each post-error reopen)
-  // refetches. The realtime gate is dark until CAN-486, so the hook normally
-  // reports `disabled` and the manual Refresh button is the real live path.
   const subscriptionState = useRunSubscription({
     runId,
     onSignal: () => void refetch(),
@@ -165,29 +143,11 @@ export function SharedRunView({
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
-    // Defer revocation: revoking the object URL synchronously right after
-    // click() can cancel or corrupt the download in some browsers.
     setTimeout(() => URL.revokeObjectURL(url), 0);
   }, [detail]);
 
-  // A run's three sections read poorly stacked vertically, so surface them as
-  // tabs. The transcript is the run's main artifact, so it leads and is the
-  // default; the Plan tab only exists when the run captured plan(s); Changes
-  // always exists. Each panel carries its own empty state.
   const hasPlans = detail.plans.length > 0;
 
-  // Threads whose `message` anchor still resolves render inline in the
-  // transcript, keyed by message id. Everything else — whole-run threads and
-  // threads the server reconciled to `orphaned` (transcript truncation, the
-  // `helper:` filter, a narrowed re-share) — lands in the Comments tab.
-  // Orphaned threads are a NORMAL state, so they must surface, not vanish.
-  //
-  // Message-anchored threads are ALSO listed in the Comments tab. Rendering
-  // them only inline made a thread anchored to an intermediate message
-  // unreachable: intermediate blocks live inside a collapsed turn, so the
-  // thread was invisible until the reader happened to expand that exact turn,
-  // while the tab badge still counted it. The Comments tab is now the complete
-  // index of every thread on the run.
   const {
     threadsByMessage,
     runLevelThreads,
@@ -240,15 +200,11 @@ export function SharedRunView({
     { key: 'changes', label: 'Changes', icon: FileDiff },
     {
       key: 'comments',
-      // The label carries the open-thread count so unresolved feedback is
-      // visible without opening the tab.
       label: openThreadCount > 0 ? `Comments (${openThreadCount})` : 'Comments',
       icon: MessageSquare,
     },
   ];
   const [activeTab, setActiveTab] = useState<RunTab>('transcript');
-  // A refresh could (in theory) drop the plans a stale 'plan' tab pointed at;
-  // fall back so the panel never renders blank against a hidden tab.
   const currentTab: RunTab =
     activeTab === 'plan' && !hasPlans ? 'transcript' : activeTab;
 
@@ -258,7 +214,7 @@ export function SharedRunView({
       return;
     }
     setPending(true);
-    const result = await createRunCommentThreadAction(runId, body);
+    const result = await createThread(runId, body);
     if (applyResult(result)) {
       setNewComment('');
     }
@@ -270,58 +226,62 @@ export function SharedRunView({
       className="mx-auto flex max-w-3xl flex-col gap-6 p-6"
       data-testid="shared-run-view"
     >
-      <header className="flex flex-col gap-3" data-testid="run-header">
-        <div className="flex items-start justify-between gap-4">
-          {/* Title + byline form one cohesive block that wraps into the row's
-              width — long share titles no longer truncate with an ellipsis. */}
-          <div className="flex min-w-0 flex-1 flex-col gap-1">
-            <Heading level={1} variant="page">
-              {detail.title}
-            </Heading>
+      <div className="flex flex-col gap-3" data-testid="run-header">
+        <PageHeader
+          title={detail.title}
+          description={
             <RunByline
               author={detail.author}
               organizationId={detail.organizationId}
             />
-          </div>
-          <div className="flex shrink-0 items-center gap-3">
-            <RunLiveIndicator state={subscriptionState} />
-            {/* Manual refresh is not optional: the realtime gate is dark until
-                CAN-486, so this is the live path for comments today. */}
-            <Button onClick={() => void refetch()} data-testid="run-refresh">
-              <RefreshCw size={14} />
-              Refresh
-            </Button>
-            {/* Download the run package (JSON) — pinned top-right. */}
-            <Button
-              variant="primary"
-              onClick={download}
-              data-testid="run-download"
-            >
-              <Download size={14} />
-              Download
-            </Button>
-          </div>
-        </div>
+          }
+          inset="none"
+          actions={
+            <>
+              <RunLiveIndicator state={subscriptionState} />
+              <Button onClick={() => void refetch()} data-testid="run-refresh">
+                <RefreshCw size={14} />
+                Refresh
+              </Button>
+              <Button
+                variant="primary"
+                onClick={download}
+                data-testid="run-download"
+              >
+                <Download size={14} />
+                Download
+              </Button>
+            </>
+          }
+          tabs={
+            <TabBar
+              items={tabs.map((t) => {
+                const Icon = t.icon;
+                return {
+                  id: t.key,
+                  label: t.label,
+                  icon: <Icon size={14} />,
+                  dataTestId: `run-tab-${t.key}`,
+                  tabId: `run-tab-${t.key}`,
+                  panelId: `run-panel-${t.key}`,
+                };
+              })}
+              value={currentTab}
+              onChange={(next): void => setActiveTab(next)}
+              label="Run sections"
+              scrollable
+              dataTestId="run-tabs"
+            />
+          }
+        />
         <RunRollupChips rollup={detail.rollup} />
-      </header>
+      </div>
 
-      <TabBar
-        items={tabs.map((t) => {
-          const Icon = t.icon;
-          return {
-            id: t.key,
-            label: t.label,
-            icon: <Icon size={14} />,
-            dataTestId: `run-tab-${t.key}`,
-            tabId: `run-tab-${t.key}`,
-            panelId: `run-panel-${t.key}`,
-          };
-        })}
-        value={currentTab}
-        onChange={(next): void => setActiveTab(next)}
-        label="Run sections"
-        scrollable
-        dataTestId="run-tabs"
+      <ErrorBanner
+        errorSource="run-comment-error"
+        className="sticky top-4 z-10"
+        error={error}
+        testId="run-comment-error"
       />
 
       {currentTab === 'plan' && hasPlans && (
@@ -442,13 +402,6 @@ export function SharedRunView({
           </Surface>
         </section>
       )}
-
-      <ErrorBanner
-        errorSource="run-comment-error"
-        className=""
-        error={error}
-        testId="run-comment-error"
-      />
     </div>
   );
 }
@@ -457,12 +410,6 @@ interface RunLiveIndicatorProps {
   state: RunSubscriptionState;
 }
 
-/**
- * Minimal live/reconnecting status dot for the run header (CAN-397), matching
- * the plan viewer's indicator: green when the stream is open, a pulsing amber
- * while (re)connecting, and gray when the stream is gated off — which is the
- * expected state today, with the adjacent Refresh button as the fallback.
- */
 function RunLiveIndicator({ state }: RunLiveIndicatorProps): JSX.Element {
   const label =
     state === 'open'
@@ -490,13 +437,6 @@ function RunLiveIndicator({ state }: RunLiveIndicatorProps): JSX.Element {
   );
 }
 
-/**
- * Project a wire comment author into the shared `PlanReviewAuthor` shape. Run
- * comments are always authored by an authenticated principal (there is no
- * agent/remote kind), so `kind` is always `'user'`; a deleted author row
- * arrives with an empty `userId` and renders as an unresolvable name rather
- * than dropping the comment.
- */
 function toReviewAuthor(
   comment: SharedRunComment,
   viewerUserId: string | null,
@@ -520,15 +460,9 @@ interface RunCommentThreadCardProps {
   thread: SharedRunCommentThread;
   viewerUserId: string | null;
   onResult: (result: RunCommentActionResult) => boolean;
-  /** Rendered inline under a transcript message rather than in the tab. */
   compact?: boolean;
 }
 
-/**
- * One review conversation on a run: the shared `PlanReviewThread` card with a
- * reply composer and a Resolve/Reopen secondary action. Every mutation swaps in
- * the server's fresh detail through `onResult`; nothing is applied optimistically.
- */
 function RunCommentThreadCard({
   runId,
   thread,
@@ -538,7 +472,6 @@ function RunCommentThreadCard({
 }: RunCommentThreadCardProps): JSX.Element {
   const [reply, setReply] = useState('');
   const [pending, setPending] = useState(false);
-  // Resolved threads start collapsed to keep the focus on open feedback.
   const [collapsed, setCollapsed] = useState(thread.status === 'resolved');
   const firstComment = thread.comments[0];
 
@@ -548,7 +481,7 @@ function RunCommentThreadCard({
       return;
     }
     setPending(true);
-    const result = await replyToRunCommentThreadAction(runId, thread.id, body);
+    const result = await replyToThread(runId, thread.id, body);
     if (onResult(result)) {
       setReply('');
     }
@@ -561,22 +494,13 @@ function RunCommentThreadCard({
     }
     setPending(true);
     const next = thread.status === 'resolved' ? 'open' : 'resolved';
-    const result = await setRunCommentThreadStatusAction(
-      runId,
-      thread.id,
-      next,
-    );
+    const result = await setThreadStatus(runId, thread.id, next);
     if (onResult(result)) {
-      // Collapse on resolve, expand on reopen.
       setCollapsed(next === 'resolved');
     }
     setPending(false);
   };
 
-  // Header reference: an orphaned message anchor is called out explicitly (the
-  // anchored message is no longer in the assembled transcript, which is an
-  // expected outcome of truncation or a narrowed re-share, not an error).
-  // Otherwise a collapsed card shows a snippet of the first comment.
   const reference =
     thread.anchor.kind === 'message' && thread.anchorState === 'orphaned'
       ? {
@@ -645,12 +569,6 @@ interface CommentableMessageProps {
   onResult: (result: RunCommentActionResult) => boolean;
 }
 
-/**
- * A transcript message wrapped in a hover container that exposes a "Comment"
- * affordance and renders the threads anchored to that message directly beneath
- * it. The anchor is `RemoteControlChatMessage.messageId`, treated as OPAQUE — nothing
- * here parses its `turnExternalId:` prefix.
- */
 function CommentableMessage({
   message,
   runId,
@@ -668,7 +586,7 @@ function CommentableMessage({
       return;
     }
     setPending(true);
-    const result = await createRunCommentThreadAction(runId, trimmed, {
+    const result = await createThread(runId, trimmed, {
       kind: 'message',
       messageId: message.messageId,
     });
@@ -687,8 +605,6 @@ function CommentableMessage({
     >
       <ChatMessageRenderer message={toRunMessageView(message)} />
 
-      {/* Revealed on hover/focus-within so the transcript stays uncluttered;
-          `focus-within` keeps it reachable by keyboard. */}
       {!composerOpen && (
         <span className="absolute top-1 right-1 opacity-0 transition-opacity group-focus-within/message:opacity-100 group-hover/message:opacity-100">
           <Button
@@ -749,11 +665,6 @@ function CommentableMessage({
   );
 }
 
-/**
- * Author byline with an avatar, linked to the author's org member profile when
- * the run is org-scoped and the author resolved (mirrors the desktop/feed
- * clickable actor bylines).
- */
 function RunByline({
   author,
   organizationId,
@@ -774,7 +685,7 @@ function RunByline({
       <Link
         href={memberProfileHref(organizationId, author.userId)}
         data-testid="run-author-link"
-        className="inline-flex items-center gap-2 text-s fg-secondary transition-colors hover:fg-primary"
+        className="focus-ring focus-ring-inset inline-flex items-center gap-2 rounded-sm text-s fg-secondary transition-colors hover:fg-primary"
       >
         {avatar}
         <span>
@@ -798,21 +709,11 @@ function RunByline({
 interface RunTranscriptProps {
   messages: RemoteControlChatMessage[];
   runId: string;
-  /** Threads whose `message` anchor resolved, keyed by `messageId`. */
   threadsByMessage: Map<string, SharedRunCommentThread[]>;
   viewerUserId: string | null;
   onResult: (result: RunCommentActionResult) => boolean;
 }
 
-/**
- * Grouped transcript: mirrors the desktop chat rendering by folding each turn's
- * intermediate thinking/tool activity behind a collapsed summary chip row
- * (`TurnGroup` + `CollapsedTurnSummary`), with the user prompt above and the
- * final answer below. Every message is settled, so nothing animates.
- *
- * Each message is individually commentable (CAN-397): a reviewer wants to
- * respond to *this tool call*, so the anchor is the message, not the turn.
- */
 function RunTranscript({
   messages,
   runId,
@@ -836,12 +737,7 @@ function RunTranscript({
     <ChatAppNameProvider value={appName}>
       <div className="flex flex-col gap-4" data-testid="run-transcript-turns">
         {turns.map((turn, i) => {
-          // Only collapse when there's real content (thinking/tools/text); a
-          // turn-timer-only intermediate would otherwise render an empty panel.
           const hasIntermediate = hasCollapsibleIntermediate(turn.intermediate);
-          // Failed steps among the folded ones; results may trail into the
-          // final messages. Shared runs carry no safety receipts, so a denial
-          // is recognized by its text.
           const turnResults = hasIntermediate
             ? [...turn.intermediate, ...turn.final]
             : [];
@@ -886,10 +782,6 @@ function RunTranscript({
                   ? computeTurnSummary(turn.intermediate)
                   : undefined
               }
-              // Elapsed time alongside the step count, so the collapsed row reads
-              // "4 steps · 12s" rather than a bare count. Read from the turn's own
-              // completed `turn_timer` parts; `undefined` where the transcript
-              // carries none, which renders no time rather than a zero.
               intermediateElapsedMs={
                 hasIntermediate
                   ? computeTurnElapsedMs(turn.intermediate)
@@ -901,8 +793,6 @@ function RunTranscript({
                 recorded: recordedEnd,
                 outcomes: intermediateOutcomes,
               })}
-              // The tooltip names them; this page has no row reveal, so the
-              // outcome doesn't jump. Only a turn with outcomes has any to name.
               intermediateOutcomeSteps={
                 intermediateOutcomes &&
                 (intermediateOutcomes.blocked > 0 ||

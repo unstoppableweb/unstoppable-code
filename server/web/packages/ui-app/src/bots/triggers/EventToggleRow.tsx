@@ -3,7 +3,6 @@
 import { useId, type JSX, type ReactNode } from 'react';
 import { SettingsRowsRow, ToggleSwitch } from '@canopy/ui-shared/components';
 
-/** A toggle row for one event, as "Always allow Bot changes" draws it. */
 export function EventToggleRow({
   name,
   line,

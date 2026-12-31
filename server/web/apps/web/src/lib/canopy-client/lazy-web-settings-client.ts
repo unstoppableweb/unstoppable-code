@@ -4,12 +4,6 @@ import type {
   SettingsSubscriptionScope,
 } from '@canopy/protocol/settings';
 
-/**
- * The browser settings client, loaded on its first call. The settings host
- * and the signed-in chrome (sidebar AI Credits balance, credit recovery)
- * share it, so neither puts the transport on a route's first load.
- */
-
 let clientPromise: Promise<AccountOrganizationSettingsClient> | null = null;
 
 function loadWebSettingsClient(): Promise<AccountOrganizationSettingsClient> {

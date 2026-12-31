@@ -39,36 +39,10 @@ import {
   returnLocalCheckoutToPersonal,
 } from './local-checkout-binding';
 
-/**
- * Per-member materialization records (CAN-2942, part 2; plan chapter 05
- * "Materialization state machine"). A claim is idempotent per actor and key:
- * the same request replays its original outcome, a different body under the
- * same key is a 409. Completion carries the fencing generation the claim
- * handed out so a stale desktop attempt cannot finish a newer claim.
- */
-
-/**
- * At most 32 non-DETACHED instances per actor across administrator-created
- * organization projects and Personal projects. Member-owned definitions have
- * their own definition cap and do not consume this budget. Replays and joins
- * do not grow the active set, while reclaiming a detached instance consumes a
- * slot.
- */
 export const MAX_ACTIVE_INSTANCES_PER_ACTOR = 32;
 
-/**
- * Bound durable device setups per actor and project across every state,
- * including DETACHED. Count inside the serializable transaction only for new
- * rows so claim/detach cycles cannot grow the instance set without limit;
- * reclaiming an existing device row does not consume another slot.
- */
 export const MAX_INSTANCES_PER_ACTOR_PER_PROJECT = 128;
 
-/**
- * Bound durable receipts for fresh keys joining one canonical claim. Counting
- * and creating inside the serializable transaction enforces the cap even for
- * concurrent joins; replaying an existing key does not consume another receipt.
- */
 export const MAX_CLAIM_ALIAS_RECEIPTS_PER_OPERATION = 16;
 
 const CLAIM_LEASE_MS = 15 * 60 * 1000;
@@ -110,10 +84,6 @@ function requestDigest(input: Record<string, string | number>): string {
   return createHash('sha256').update(canonical).digest('hex');
 }
 
-/**
- * A claim's own receipt, or the canonical claim an alias receipt joined;
- * `reread` reads even a canonical receipt again, for a current state.
- */
 async function canonicalClaim<
   T extends { id: number; canonicalOperationId: number | null },
 >(client: Prisma.TransactionClient, receipt: T, reread = false) {
@@ -167,8 +137,6 @@ export async function claimInstance(
       'reclaim must name an instance, operation and fencing generation',
     );
   }
-  // The reclaim target is part of the request only when present, so every
-  // digest an older desktop stored still matches its own replays.
   const digest = requestDigest({
     project: trackedWorkspaceExternalId,
     deviceId: request.deviceId,
@@ -212,8 +180,6 @@ export async function claimInstance(
           options,
         )
       : null;
-  // Every check a claim makes before it reads its replay, shared by the plain
-  // read fast path below and the SERIALIZABLE path, so neither skips one.
   const prepare = async (client: Prisma.TransactionClient) => {
     await refuseOwnPersonalRedirect(client, actor, trackedWorkspaceExternalId);
     const access = await resolveTrackedWorkspaceAccess(
@@ -226,8 +192,6 @@ export async function claimInstance(
       throw trackedWorkspaceNotFound();
     }
 
-    // Personal definitions also default to ORGANIZATION visibility; only an
-    // organization's own shared multi-repository project takes this path.
     const sharedMulti =
       access.workspace.ownerType === 'ORGANIZATION' &&
       access.workspace.topology === 'MULTI_REPO' &&
@@ -281,19 +245,12 @@ export async function claimInstance(
     });
     return { access, sharedMulti, respond, existingOperation };
   };
-  // A device re-claiming the setup it already finished (desktops do on every
-  // listing) gets its original answer from plain reads, as
-  // ensureOrganizationDefaultChats does; any other claim takes the
-  // SERIALIZABLE path below (CAN-6096).
   const settled = await prepare(prisma);
   if (
     settled.existingOperation &&
     !settled.sharedMulti &&
     settled.existingOperation.requestDigest === digest
   ) {
-    // Outside a transaction the cursor is read before the state it answers
-    // with, so a detach committed in between lands after the cursor and the
-    // desktop replays it.
     const eventsCursor = await currentProjectEventCursor(
       prisma,
       settled.access.workspace.id,
@@ -319,7 +276,6 @@ export async function claimInstance(
         eventsCursor,
       );
   }
-  // A competing first claim may win the instance unique key; retry to join it.
   return runSerializableWrite(
     async (tx) => {
       const { access, sharedMulti, respond, existingOperation } =
@@ -371,13 +327,6 @@ export async function claimInstance(
           );
         }
         if (expiredPending) {
-          // Default Chats and member projects use deterministic local ids and
-          // stable claim keys per installation. Renewing that exact
-          // digest/fence lets a crash resume without an alias attempt. A
-          // reclaim's own key is renewed for the same reason: its answer may
-          // have been lost, and the checks above have just confirmed it is
-          // still the instance's current claim, so a replay must not read as
-          // a supersede.
           await tx.workspaceOperation.update({
             where: { id: operation.id },
             data: { leaseExpiresAt: new Date(Date.now() + CLAIM_LEASE_MS) },
@@ -426,8 +375,6 @@ export async function claimInstance(
           });
         return respond(reclaimed);
       }
-      // Converting a Personal checkout in place (CAN-3415) takes it over from
-      // the member's Personal catalog registration (CAN-3417).
       const checkout = {
         actorUserId: actor.id,
         deviceId: request.deviceId,
@@ -444,9 +391,6 @@ export async function claimInstance(
           access.workspace.purpose !== 'DEFAULT_CHATS' &&
           access.workspace.source !== 'MEMBER'
         ) {
-          // Default Chats and MEMBER definitions neither consume nor enforce
-          // the shared active-instance budget. The live Personal binding this
-          // claim takes over also does not stay active.
           const activeCount = await countBudgetedActiveInstances(
             tx,
             actor.id,
@@ -509,8 +453,6 @@ export async function claimInstance(
               ORG_PROJECT_CLAIM_CONFLICT_REASONS.claimAliasLimit,
             );
           }
-          // Persist an alias receipt so the joined key retains its own digest;
-          // lifecycle state and replay outcomes belong to the canonical operation.
           await tx.workspaceOperation.create({
             data: {
               actorUserId: actor.id,
@@ -532,10 +474,6 @@ export async function claimInstance(
             state: existingInstance.state,
           });
         }
-        // A Personal catalog registration, or a merge that revived this
-        // installation's released row, binds the checkout READY without a
-        // claim. The same checkout claiming it adopts that binding at its
-        // generation instead of being told to detach it.
         if (
           existingInstance.state === 'READY' &&
           active === null &&
@@ -575,8 +513,6 @@ export async function claimInstance(
         }
         await cancelPendingOperations(tx, existingInstance.id);
       }
-      // A retry that binds another checkout releases the previous one, which
-      // returns to the Personal registration it was taken from, as detach does.
       if (
         existingInstance &&
         existingInstance.localWorkspaceId !== request.localWorkspaceId &&
@@ -671,18 +607,6 @@ export async function claimInstance(
   );
 }
 
-/**
- * Replace this device's own lapsed claim (CAN-3129). The desktop promoted and
- * bound a checkout under the named claim, then its lease ran out before the
- * completion landed. Only that exact claim is replaced: the instance found for
- * this device and installation must be the one named, still CLAIMED, still at
- * the named fence and for the same local workspace, and the named operation
- * must be its current canonical claim, still pending. Anything else — a
- * detached or completed instance, a fence another claim moved on, another
- * device's or member's instance — is the server's 409, so a superseded setup
- * can never be taken back by asking again. Nothing here creates or revives an
- * instance, or joins a claim as an alias.
- */
 async function reclaimExpiredClaim(
   tx: Prisma.TransactionClient,
   input: {
@@ -738,8 +662,6 @@ async function reclaimExpiredClaim(
   }
   const now = new Date();
   if (previous.leaseExpiresAt !== null && previous.leaseExpiresAt > now) {
-    // Nothing lapsed: the named claim is still live, and completing it is
-    // all that is left to do.
     return {
       instanceId: instance.externalId,
       operationId: previous.externalId,
@@ -877,8 +799,6 @@ export async function completeInstance(
   if (request.outcome !== 'ready' && request.outcome !== 'failed') {
     throw invalid('outcome must be ready or failed');
   }
-  // Every check a completion makes, shared by the plain-read fast path and the
-  // SERIALIZABLE path below, so neither skips one.
   const check = async (client: Prisma.TransactionClient) => {
     const instance = await loadOwnInstance(client, actor, instanceExternalId);
     const operation = await client.workspaceOperation.findFirst({
@@ -937,7 +857,6 @@ export async function completeInstance(
         'The project definition changed during setup',
         'stale_selection',
       );
-    // Terminal retries do not transition state and their leases were cleared.
     const settled =
       (operation.state === 'SUCCEEDED' &&
         request.outcome === 'ready' &&
@@ -947,8 +866,6 @@ export async function completeInstance(
         instance.state === 'CLAIMED');
     return { instance, operation, settled };
   };
-  // Desktops complete their finished setup again on every listing; answer that
-  // retry from plain reads (CAN-6096).
   const retry = await check(prisma);
   if (retry.settled) return toView(retry.instance);
   return runSerializableWrite(async (tx) => {
@@ -1076,8 +993,6 @@ export async function detachInstance(
         detachedAt: true,
       },
     });
-    // Moving a converted checkout back to Personal returns it to the
-    // Personal catalog registration the organization took it from.
     const returnedTo = await returnLocalCheckoutToPersonal(
       tx,
       {

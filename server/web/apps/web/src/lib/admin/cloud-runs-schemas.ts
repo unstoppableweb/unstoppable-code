@@ -1,29 +1,18 @@
 import { z } from 'zod';
 import { OPERATION_STATUSES } from '@canopy/protocol/canopy-core';
 
-/** The largest page the admin run list serves. */
 export const ADMIN_CLOUD_RUN_LIST_LIMIT_MAX = 100;
 const ADMIN_CLOUD_RUN_LIST_LIMIT_DEFAULT = 25;
-/** The largest per-account cap an administrator may set. */
 export const ADMIN_CLOUD_RUN_CAP_MAX = 100;
 
-/** Why an administrator acted; kept in the admin audit only. */
 const reasonSchema = z.string().trim().min(1).max(500);
-/** Who the change was made for, when a tool acts for a person (the hub). */
 const onBehalfOfSchema = z.string().trim().min(1).max(320).optional();
-/**
- * An external id, lowercased: run owners and admission queue keys name
- * accounts by their lowercase UUID, and the overrides are matched exactly.
- */
 const externalIdSchema = z.uuid().transform((id) => id.toLowerCase());
 
 export const adminCloudRunListQuerySchema = z
   .object({
-    /** A person, by external id or email: their Personal runs and every run they started. */
     user: z.string().trim().min(1).max(320).optional(),
-    /** An organization, by external id: its runs. */
     organization: externalIdSchema.optional(),
-    /** The pipeline, as a run's start pins it (`shared:…` or `curated:…`). */
     pipeline: z.string().trim().min(1).max(512).optional(),
     status: z.enum(OPERATION_STATUSES).optional(),
     cursor: z.string().min(1).max(512).optional(),
@@ -46,7 +35,6 @@ export type AdminCloudRunCancelBody = z.output<
   typeof adminCloudRunCancelBodySchema
 >;
 
-/** The account a cap applies to: a person or an organization, by external id. */
 export const adminCloudRunAccountSchema = z
   .object({
     kind: z.enum(['user', 'organization']),
@@ -71,9 +59,7 @@ export type AdminCloudRunCapClearBody = z.output<
   typeof adminCloudRunCapClearBodySchema
 >;
 
-/** The largest spend cap per run an administrator may set, in AI Credits. */
 export const ADMIN_CLOUD_RUN_SPEND_CAP_MAX = 100_000;
-/** The most sandbox hours per run an administrator may allow. */
 export const ADMIN_CLOUD_RUN_SANDBOX_HOURS_MAX = 720;
 
 const vcpusSchema = z.union([
@@ -83,24 +69,36 @@ const vcpusSchema = z.union([
   z.literal(8),
 ]);
 
-/**
- * An account's run limits (CAN-6881): each field overrides its default, and
- * null keeps (or puts back) the default. At least one must be stated.
- */
+function decimalStep(step: number, places: number) {
+  return (value: number, context: z.RefinementCtx): void => {
+    const valuePlaces = (value.toString().split('.')[1] ?? '').length;
+    const scale = Math.max(valuePlaces, places);
+    const toInteger = (number: number) =>
+      Number.parseInt(number.toFixed(scale).replace('.', ''), 10);
+    if (toInteger(value) % toInteger(step) !== 0)
+      context.addIssue({
+        code: 'not_multiple_of',
+        origin: 'number',
+        divisor: step,
+        input: value,
+      });
+  };
+}
+
 export const adminCloudRunLimitsBodySchema = z
   .object({
     spendCapCredits: z
       .number()
       .positive()
       .max(ADMIN_CLOUD_RUN_SPEND_CAP_MAX)
-      .multipleOf(0.000001)
+      .superRefine(decimalStep(0.000001, 6))
       .nullable()
       .optional(),
     sandboxHoursCap: z
       .number()
       .positive()
       .max(ADMIN_CLOUD_RUN_SANDBOX_HOURS_MAX)
-      .multipleOf(0.01)
+      .superRefine(decimalStep(0.01, 2))
       .nullable()
       .optional(),
     defaultVcpus: vcpusSchema.nullable().optional(),
@@ -139,7 +137,6 @@ export type AdminCloudRunKillSwitchBody = z.output<
   typeof adminCloudRunKillSwitchBodySchema
 >;
 
-/** An `Idempotency-Key` header: printable ASCII, as the admin audit stores it. */
 export const adminCloudRunIdempotencyKeySchema = z
   .string()
   .trim()

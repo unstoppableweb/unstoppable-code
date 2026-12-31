@@ -1,6 +1,5 @@
 jest.mock('server-only', () => ({}));
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
-// The record store is a pass-through here: these cases are about the answer.
 jest.mock('@/lib/web-core/idempotency', () => ({
   withIdempotency: (
     _session: unknown,
@@ -44,8 +43,6 @@ function sandbox(
 
 describe('a cloud file move over the web core (CAN-6282)', () => {
   it('refuses a move onto an existing path as already_exists, with nothing moved', async () => {
-    // As Core answers when the runner finds the destination, before or after
-    // its move: the runner never replaces it.
     const files = sandbox({
       ok: false,
       status: 409,
@@ -70,7 +67,6 @@ describe('a cloud file move over the web core (CAN-6282)', () => {
       message: 'The destination already exists.',
       retry: { kind: 'never' },
     });
-    // The refusal is one the operation's catalog lists.
     expect(
       WORKER_FILESYSTEM_ENTRY_INSTRUCTION_DEFINITIONS[
         'worker.filesystem.entry.move'

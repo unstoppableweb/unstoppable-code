@@ -5,10 +5,6 @@ export type PermanentEmailErrorReason =
   | 'invalid-template-data'
   | 'retired-template';
 
-/**
- * A malformed generic event, or a retired subscription template, that retrying
- * cannot make deliverable.
- */
 export class PermanentEmailError extends Error {
   override readonly name = 'PermanentEmailError';
 

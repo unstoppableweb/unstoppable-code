@@ -15,7 +15,6 @@ function absoluteSupportUrl(path: string, origin: string): string {
 export function buildSupportArticleJsonLd(
   article: SupportArticle,
   author: ContentAuthor,
-  /** The support silo's canonical origin; see `supportCanonicalOrigin`. */
   origin: string,
 ) {
   const canonical = absoluteSupportUrl(supportArticlePath(article), origin);
@@ -49,7 +48,6 @@ export function buildSupportArticleJsonLd(
 export function buildSupportBreadcrumbJsonLd(
   article: SupportArticle,
   category: SupportCategory,
-  /** The support silo's canonical origin; see `supportCanonicalOrigin`. */
   origin: string,
 ) {
   return {

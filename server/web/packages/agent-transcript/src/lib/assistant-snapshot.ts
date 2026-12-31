@@ -5,7 +5,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** A deliberately small provider-neutral streaming projection. No executable data. */
 export function readAssistantSnapshot(
   value: unknown,
 ): PersistedChatMessage | undefined {
@@ -72,7 +71,6 @@ export function readAssistantSnapshot(
   };
 }
 
-/** Validate and apply ordered block patches without trusting provider-shaped objects. */
 export function applyAssistantPatches(
   previous: PersistedChatMessage | undefined,
   value: Record<string, unknown>,
@@ -126,7 +124,6 @@ export function applyAssistantPatches(
   };
 }
 
-/** Validate an independent patch record before persisting it; replay also checks block ordering. */
 export function isAssistantPatch(value: Record<string, unknown>): boolean {
   return (
     (value.role === undefined ||

@@ -1,11 +1,3 @@
-/**
- * A cloud turn's thinking level is clamped to its model's declared levels
- * (CAN-6632). Core accepts a turn whatever its level but refuses an undeclared
- * one only when its runner claims the turn, which then sits QUEUED until it is
- * reaped. Every web send (the web core, the REST route, agent and delegated
- * sends) passes `postOwnedConversationTurn`, so the level Core receives, and
- * the one the receipt reports, is checked there.
- */
 import type { CoreModelDefinition } from '@/lib/agentic-core/types';
 import type { OwnedChat } from '@/lib/cloud/cloud-service';
 
@@ -92,7 +84,6 @@ const GLOBAL_DEFINITIONS: CoreModelDefinition[] = [
   { id: UNDECLARED, name: 'Older core row' },
   { id: NO_LEVELS, name: 'No thinking', thinkingEffortLevels: [] },
 ];
-/** An AI gateway model: an account-scoped definition, not a global one. */
 const ACCOUNT_DEFINITIONS: CoreModelDefinition[] = [
   ...GLOBAL_DEFINITIONS,
   { id: GATEWAY, name: 'Gateway', thinkingEffortLevels: ['medium', 'high'] },
@@ -133,7 +124,6 @@ beforeEach(() => {
   mockGetAgentSession.mockResolvedValue({ id: SESSION_ID, protocolVersion: 2 });
   mockListModelDefinitions.mockResolvedValue(GLOBAL_DEFINITIONS);
   mockListAccountModelDefinitions.mockResolvedValue(ACCOUNT_DEFINITIONS);
-  // The chat's model when none is requested; the requested one otherwise.
   mockResolveEffectiveModel.mockImplementation(
     async (_chat: unknown, requested: string | undefined) => requested ?? HAIKU,
   );
@@ -188,7 +178,6 @@ describe('a cloud turn sends a thinking level its model declares (CAN-6632)', ()
   });
 
   it("clamps to the turn's final model, not the one requested", async () => {
-    // A guest's request, say, is pinned to the chat's own model.
     mockResolveEffectiveModel.mockResolvedValue(HAIKU);
     await send({ modelDefinitionId: OPUS, thinkingEffort: 'high' });
     expect(sentToCore()).toMatchObject({
@@ -232,7 +221,6 @@ describe('a cloud turn sends a thinking level its model declares (CAN-6632)', ()
   });
 });
 
-/** An accepted turn as Core answers it, whole enough for the wire schema. */
 const CORE_RECEIPT = {
   protocolVersion: 2,
   sessionId: SESSION_ID,
@@ -259,7 +247,6 @@ const CORE_RECEIPT = {
   replayed: false,
 } as const;
 
-/** The receipt as the browser reads it from the route's JSON. */
 function asTheBrowserReadsIt(receipt: Record<string, unknown>) {
   return parseConversationAcceptedTurn(JSON.parse(JSON.stringify(receipt)));
 }
@@ -303,8 +290,6 @@ describe("the receipt reports Core's clamp of an inherited level (CAN-6855)", ()
   });
 });
 
-// CAN-6857: a cloud run's message carries its thinking for its own turn;
-// the send asks the turn's post not to save it as the chat's setting.
 describe('a cloud run message keeps the chat settings (CAN-6857)', () => {
   it("asks the turn's post to keep the chat's settings", async () => {
     await postOwnedConversationTurn(

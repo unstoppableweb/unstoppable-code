@@ -20,10 +20,6 @@ const STATUSES = new Set(['live', 'all']);
 const TASK_IDS_MAX = 100;
 const LIMIT_MAX = 500;
 
-/**
- * One page of a chat's Core tasks (REG-3089): `kind`, `status`, repeated
- * `taskId`, `cursor` and `limit` pass through to Core. The rows are Core's.
- */
 export const GET = cloudRoute(
   'chats/[chatId]/agent-tasks',
   async (request: Request, context: RouteContext) => {
@@ -58,7 +54,6 @@ export const GET = cloudRoute(
         ...(cursor === null ? {} : { cursor }),
         ...(limit === undefined ? {} : { limit }),
       });
-      // The route's shape predates `snapshotId`, which only the web core sends.
       return Response.json(
         page.available
           ? { available: true, tasks: page.tasks, nextCursor: page.nextCursor }

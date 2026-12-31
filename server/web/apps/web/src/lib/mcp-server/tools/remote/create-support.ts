@@ -62,7 +62,6 @@ type ConnectedCommandCandidate = Pick<
   'type' | 'target' | 'payload'
 >;
 
-/** Raised before dispatch when a resumed candidate differs from its snapshot. */
 export class ConnectedCommandEnvelopeConflictError extends Error {
   constructor() {
     super('The saved connected command does not match this request.');
@@ -103,7 +102,6 @@ function connectedCommandEnvelopeDigest(
     .digest('hex');
 }
 
-/** Encode without retaining any payload fields, including caller-provided text. */
 export function encodeConnectedCommandEnvelope(
   candidate: ConnectedCommandCandidate,
 ): ConnectedCommandEnvelopeSnapshot {
@@ -114,13 +112,6 @@ export function encodeConnectedCommandEnvelope(
   };
 }
 
-/**
- * Rebuild from validated input and saved IDs, then verify the complete digest.
- * The saved type is already normalized by its reader. Its digest covers the
- * type string, so while command types move from `portal.` to
- * `remote_control.` (CAN-7297) the digest may match under either spelling;
- * the target and payload must still match exactly.
- */
 export function verifyConnectedCommandEnvelope(
   snapshot: ConnectedCommandEnvelopeSnapshot,
   candidate: ConnectedCommandCandidate,
@@ -161,7 +152,6 @@ function readConnectedCommandEnvelopes(
     ) {
       throw new ConnectedCommandEnvelopeConflictError();
     }
-    // Either prefix spelling reads as the writer's literal (CAN-7297).
     const type = parseRemoteControlCommandType(candidate.type);
     if (type === null) {
       throw new ConnectedCommandEnvelopeConflictError();
@@ -177,7 +167,6 @@ function readConnectedCommandEnvelopes(
   return { version: 1, steps };
 }
 
-/** Persist and reuse the exact Portal command envelope before any submit. */
 export async function runConnectedWriteCommandStep(
   context: ServerAuthorizedToolContext,
   remote: ResolvedRemote,
@@ -296,11 +285,6 @@ export async function readConnectedProject(
   );
 }
 
-/**
- * Whether a direct create carries a chat setting it cannot apply: only the
- * model, plan mode and plugins reach a new chat on a computer connected for
- * agents (plugins through `chat.create_tab`'s `pluginSelections`, CAN-7445).
- */
 export function unsupportedSettings(
   settings: ChatSettings | undefined,
 ): boolean {
@@ -370,7 +354,6 @@ export function readString(
     : null;
 }
 
-/** Resolve the single Work Entry represented by a standalone-create response. */
 export function workEntryLocalTaskId(
   response: Record<string, unknown>,
   expectedChatId: string,
@@ -387,10 +370,6 @@ export function deliveryFromResult(
     : 'started';
 }
 
-/**
- * A send's delivery. A direct send reports a turn only with the host's
- * delivery evidence; an older host's reply without it is not a started turn.
- */
 export function sendDelivery(
   remote: ResolvedRemote,
   result: Readonly<Record<string, unknown>>,
@@ -401,14 +380,12 @@ export function sendDelivery(
   return deliveryFromResult(result);
 }
 
-/** Adds a known chat ID to a partial-failure error. */
 export function withChatId(error: ToolError, chatId?: string): ToolError {
   return chatId === undefined
     ? error
     : { ...error, details: { ...error.details, chat_id: chatId } };
 }
 
-/** Decode durable task-create failures for immediate and replay responses. */
 export function taskCreateStoredFailure(value: unknown): ToolError | null {
   if (
     !isRecord(value) ||

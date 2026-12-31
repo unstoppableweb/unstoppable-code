@@ -1,16 +1,5 @@
-// ---------------------------------------------------------------------------
-// What the Discord bot says (CAN-9007), worded for the channel core.
-//
-// In a server, statuses and setup notices are for the sender alone: the
-// egress sends them as a DM (or an ephemeral follow-up for `/ask`), so they
-// don't start with a mention. Visible posts in a thread start with the
-// sender's mention; in a DM nothing does. Links use Discord's Markdown, and
-// every value from outside this file is escaped first.
-// ---------------------------------------------------------------------------
-
 import { createHash } from 'node:crypto';
 import { settingsRouteToPath } from '@canopy/protocol/settings/route-paths';
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol/ui-labels';
 import {
   CHANNEL_UNNAMED_COMPUTER,
   type ChannelCopy,
@@ -26,14 +15,11 @@ import {
   senderMention,
 } from './text';
 
-/** The product a post names and the origin its links open. */
 export interface DiscordCopyContext {
   readonly product: string;
-  /** The web origin, without a trailing slash. */
   readonly origin: string;
 }
 
-/** Settings → Connections, where the Discord row is. */
 export const DISCORD_CONNECTIONS_PATH = settingsRouteToPath({
   scope: 'account',
   page: 'integrations',
@@ -41,10 +27,8 @@ export const DISCORD_CONNECTIONS_PATH = settingsRouteToPath({
 
 const MAX_COMPUTER_NAME_LENGTH = 80;
 
-/** The status label a tracked card's line starts with. */
 export const DISCORD_STATUS_LABEL = '**Status:**';
 
-/** Replies keep their body under this, so prefix and notes fit in 2,000. */
 const REPLY_BODY_MAX = 1_800;
 const STATUS_LINE_MAX = 200;
 
@@ -65,7 +49,6 @@ function againSentence(surface: ChannelSurface): string {
   return surface === 'dm' ? 'Message me again' : 'Mention me again';
 }
 
-/** A computer's name as a status shows it: cleaned, cut and escaped. */
 export function discordComputerLabel(name: string): string {
   // eslint-disable-next-line no-control-regex -- removing control characters is the point.
   const cleaned = name.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim();
@@ -76,7 +59,6 @@ export function discordComputerLabel(name: string): string {
   );
 }
 
-/** One line, cleaned and cut, for a tracked card. */
 function oneLine(raw: string, max: number): string {
   // eslint-disable-next-line no-control-regex -- removing control characters is the point.
   const cleaned = raw.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim();
@@ -90,11 +72,9 @@ function prefixFor(
   return surface === 'dm' ? '' : senderMention(target.senderId);
 }
 
-/** The note for a mention inside an existing thread. */
 export const DISCORD_THREAD_REPLY_NOTE =
   "[Discord thread reply: they mentioned you inside an existing thread. Earlier messages in the thread aren't in this tab; use conversation.read if the request depends on them.]";
 
-/** The note for a message with `fileCount` (at least 1) attachments. */
 export function discordAttachmentNote(
   fileCount: number,
   hasText: boolean,
@@ -105,7 +85,6 @@ export function discordAttachmentNote(
     : `[They sent ${files} and no text. You can't open attachments from Discord, so ask what they need.]`;
 }
 
-/** The Discord adapter's copy for one product and origin. */
 export function createDiscordCopy(context: DiscordCopyContext): ChannelCopy {
   const product = escapeDiscordText(context.product);
   const connections = `${context.origin}${DISCORD_CONNECTIONS_PATH}`;
@@ -120,7 +99,7 @@ export function createDiscordCopy(context: DiscordCopyContext): ChannelCopy {
         ? "Couldn't pick up this conversation on your computer. Send me a new message to start over."
         : "Couldn't pick up this thread on your computer. Mention me in a new message to start over.",
     desktopRefused: (surface) =>
-      `Your computer couldn't start this request. Open ${product} on it and check that the ${ORCHESTRATOR_LABEL} can run, then ${againPhrase(surface)}.`,
+      `Your computer couldn't start this request. Open ${product} on it and check that the Bot can run, then ${againPhrase(surface)}.`,
     gaveUp: (surface) =>
       `Couldn't reach your computer just now. ${againSentence(surface)} in a few minutes.`,
     greeting: (eventKey, target, surface) => {
@@ -155,7 +134,6 @@ export function createDiscordCopy(context: DiscordCopyContext): ChannelCopy {
         ? prepared
         : [prepared, ...notes].filter((part) => part !== '').join('\n\n');
     },
-    // Discord has no titled "working" status.
     sessionTitle: () => null,
     replyBodyMax: REPLY_BODY_MAX,
     statusLineMax: STATUS_LINE_MAX,
@@ -177,7 +155,7 @@ export function createDiscordCopy(context: DiscordCopyContext): ChannelCopy {
         case 'deadline':
           return `${prefix}Still running. Check ${product} on your computer for the reply.`;
         case 'turn_stopped':
-          return `${prefix}The ${ORCHESTRATOR_LABEL} stopped before it replied. Check ${product} on your computer.`;
+          return `${prefix}The Bot stopped before it replied. Check ${product} on your computer.`;
         case 'not_found':
           return `${prefix}Couldn't find this request on your computer anymore. ${againSentence(surface)} if you still need help.`;
       }
@@ -210,6 +188,6 @@ export function createDiscordCopy(context: DiscordCopyContext): ChannelCopy {
     trackingExpiredPost: () =>
       `Stopped following this work after 72 hours. Check ${product} on your computer for updates.`,
     trackingTurnStopped: (target, surface) =>
-      `${prefixFor(target, surface)}The ${ORCHESTRATOR_LABEL} stopped before it sent an update. Check ${product} on your computer.`,
+      `${prefixFor(target, surface)}The Bot stopped before it sent an update. Check ${product} on your computer.`,
   };
 }

@@ -1,26 +1,3 @@
-// ---------------------------------------------------------------------------
-// A cloud worktree's hooks (CAN-6882, plan CP-48): what a hook trigger runs,
-// read from the worktree's root repository's project configuration file
-// (`canopy.json` and its brand variants), as desktop reads a project's
-// hooks from its checkout.
-//
-// - The file is read at the head the web recorded for the worktree, else its
-//   base: the commit a project workflow of the same run is read from
-//   (`cloud-run-project-definitions.ts`), so a hook and its workflow come
-//   from one snapshot.
-// - Only the `project` scope (a trigger's bare name under `hooks`) applies.
-// - The cloud runs workflow actions only. A chat or command action is kept
-//   as a skipped action, so its firing records it.
-// - A workflow action names a definition the cloud serves: a curated one
-//   (`curated:<key>`), a project one (`project--<path>`), or a shared one a
-//   `bundled` action names by its stored id. A bundled or local workflow
-//   ships only with the desktop, so its action is refused.
-// - Inputs take the `{{<PREFIX>_<NAME>}}` values the cloud knows, as desktop
-//   interpolates them; one that names a value the cloud doesn't have (a
-//   local file path) is left empty, and an input that was only such a
-//   placeholder is dropped.
-// ---------------------------------------------------------------------------
-
 import 'server-only';
 import { z } from 'zod';
 import { WEB_BRANDS } from '@canopy/brand/web';
@@ -35,37 +12,29 @@ import {
 } from './cloud-run-definitions';
 import type { CloudRunProjectFileSource } from './cloud-run-project-definitions';
 
-/** The project configuration file names the web brands use, primary first. */
 export const CLOUD_HOOK_CONFIG_FILE_NAMES: readonly string[] = [
   ...new Set(WEB_BRANDS.flatMap((brand) => brand.storage.configFileNames)),
 ];
 
-/** The environment variable prefixes the web brands use, primary first. */
 const CLOUD_HOOK_ENV_PREFIXES: readonly string[] = [
   ...new Set(WEB_BRANDS.flatMap((brand) => brand.environment.prefixes)),
 ];
 
-/** The largest configuration file a firing reads. */
 export const CLOUD_HOOK_CONFIG_MAX_BYTES = 512 * 1024;
-/** The most actions one trigger runs, as the portable config allows. */
 export const CLOUD_HOOK_ACTIONS_MAX = 50;
 
 const CURATED_PREFIX = 'curated:';
 const SHARED_PREFIX = 'shared:';
 
-/** A workflow action's start, frozen when its event fired. */
 export interface CloudHookLaunch {
   readonly definitionId: string;
   readonly inputs: Readonly<Record<string, string>>;
 }
 
-/** One action of a hook, as the cloud runs it. */
 export type CloudHookAction =
   | {
       readonly kind: 'pipeline';
-      /** Null when the action names nothing the cloud runs. */
       readonly definitionId: string | null;
-      /** The action's own source and id, for the refusal's message. */
       readonly label: string;
       readonly inputs: Readonly<Record<string, string>>;
       readonly allowConcurrency: boolean;
@@ -88,10 +57,6 @@ const ConfigSchema = z.looseObject({
   hooks: z.record(z.string(), z.unknown()).optional(),
 });
 
-/**
- * The cloud definition a workflow action names, or null when it names one
- * only the desktop has.
- */
 export function cloudHookDefinitionId(action: {
   readonly source: 'bundled' | 'local' | 'project' | 'curated';
   readonly id: string;
@@ -108,7 +73,6 @@ export function cloudHookDefinitionId(action: {
       return projectDefinitionPath(id) === null ? null : id;
     }
     case 'bundled':
-      // A bundled action may name a stored shared definition by its id.
       return action.id.startsWith(SHARED_PREFIX) ? action.id : null;
     case 'local':
       return null;
@@ -136,7 +100,6 @@ function parseAction(value: unknown): CloudHookAction | null {
       definitionId: cloudHookDefinitionId(action),
       label: `${action.source}/${action.id}`,
       inputs: stringInputs(action.inputs),
-      // Only the literal `true` allows it, as on desktop.
       allowConcurrency: action.allowPipelineConcurrency === true,
     };
   }
@@ -145,11 +108,6 @@ function parseAction(value: unknown): CloudHookAction | null {
   return null;
 }
 
-/**
- * The actions `triggerName` runs in a configuration file's text: an empty
- * list when it names none, null when the file isn't a configuration the
- * hooks can be read from.
- */
 export function cloudHookActionsFor(
   text: string,
   triggerName: HookTriggerName,
@@ -174,12 +132,10 @@ export function cloudHookActionsFor(
   return actions;
 }
 
-/** Whether `value` is a trigger a cloud hook can fire for. */
 export function isCloudHookTrigger(value: string): value is HookTriggerName {
   return isHookTriggerName(value);
 }
 
-/** What a firing knows about its event, for its actions' inputs. */
 export interface CloudHookTemplateFacts {
   readonly projectId: string;
   readonly worktreeName: string | null;
@@ -196,7 +152,6 @@ export interface CloudHookTemplateFacts {
   };
 }
 
-/** The values each `<PREFIX>_<NAME>` placeholder takes; unknown ones stay empty. */
 export function cloudHookTemplateValues(
   facts: CloudHookTemplateFacts,
 ): Readonly<Record<string, string>> {
@@ -204,7 +159,6 @@ export function cloudHookTemplateValues(
   const [repoOwner = '', repoName = ''] =
     pullRequest?.repository.split('/') ?? [];
   const bySuffix: Record<string, string> = {
-    // A local path has no meaning in the cloud.
     WORKTREE_DATA_DIR: '',
     PR_CURRENT_FILE: '',
     PR_PREV_FILE: '',
@@ -233,11 +187,6 @@ export function cloudHookTemplateValues(
 
 const PLACEHOLDER = /\{\{\s*([A-Z0-9_]+)\s*\}\}/g;
 
-/**
- * An action's inputs with its placeholders filled in: an unknown placeholder
- * stays as written, so a typo shows, and an input that was only placeholders
- * the cloud has no value for is dropped, as desktop drops one.
- */
 export function interpolateCloudHookInputs(
   inputs: Readonly<Record<string, string>>,
   values: Readonly<Record<string, string>>,
@@ -255,12 +204,6 @@ export function interpolateCloudHookInputs(
   return result;
 }
 
-/**
- * The actions `triggerName` runs on a worktree: its root repository's
- * configuration file at the worktree's recorded head, the first of the
- * brands' file names it holds. None when it holds none; null when the file
- * isn't one the hooks can be read from.
- */
 export async function readCloudHookActions(
   source: CloudRunProjectFileSource,
   worktree: { readonly userId: number; readonly worktreeId: string },

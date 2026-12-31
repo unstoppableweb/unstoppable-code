@@ -37,17 +37,9 @@ import {
 } from './first-screen-read.server';
 import { loadAppFirstScreen } from './app-first-screen.server';
 
-/**
- * The Marketplace's first-screen data: the synced desktop inventory, the
- * curated pipeline and MCP catalogs, the account's MCP connections, and the
- * first page of every cloud list it shows. Never rejects; an unanswered read
- * is left to the browser.
- */
 const readPluginsFirstScreen = cache(
   async (): Promise<FirstScreenPayload | null> => {
     try {
-      // After the app-wide reads, which the rail cannot stream: they get the
-      // database first, and these stream behind the page's fallback.
       await loadAppFirstScreen().promise;
       const user = await firstScreenUser();
       if (user === null) return null;
@@ -136,6 +128,6 @@ const readPluginsFirstScreen = cache(
   },
 );
 
-export const loadPluginsFirstScreen = cache(
-  (): FirstScreenLoad => trackFirstScreenLoad(readPluginsFirstScreen()),
+export const loadPluginsFirstScreen = cache((): FirstScreenLoad =>
+  trackFirstScreenLoad(readPluginsFirstScreen()),
 );

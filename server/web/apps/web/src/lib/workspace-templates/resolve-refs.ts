@@ -157,8 +157,6 @@ export function workspaceTemplateResolveDependencies(
       }
 
       let syncedAny = false;
-      // The shared protocol limits this list to ten repositories. Keep the
-      // syncs sequential as a second bound on outbound marketplace work.
       for (const repo of repos) {
         try {
           const added = await addPluginMarketplace(

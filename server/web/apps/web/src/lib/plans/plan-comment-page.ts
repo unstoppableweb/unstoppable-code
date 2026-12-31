@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import type { WirePlanCommentThread } from '@canopy/protocol/plans';
 import { PlanParseError, PlanServiceError } from './plan-errors';
 
-// Leave space for the envelope under the daemon's 5 MiB response limit.
 const PAGE_BYTES = 4 * 1024 * 1024;
 
 interface CommentPage {
@@ -11,8 +10,6 @@ interface CommentPage {
   nextCursor?: string;
 }
 
-/** A single thread can exceed the response limit. Continue at a comment
- * boundary and bind the cursor to comments (the plan snapshot excludes them). */
 export function planCommentPage(
   threads: WirePlanCommentThread[],
   cursor: string | null,

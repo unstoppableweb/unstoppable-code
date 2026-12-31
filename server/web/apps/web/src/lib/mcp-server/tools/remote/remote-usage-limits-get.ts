@@ -265,7 +265,6 @@ async function usageLimitsPage(
       });
       if (!admitted.ok) return admitted;
 
-      // A connected host is reached directly only (CAN-5986).
       const direct = await directUsageLimitsSnapshot(remote);
       if (!direct.ok) return direct;
       const snapshot = direct.snapshot;

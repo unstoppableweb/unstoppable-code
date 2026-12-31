@@ -135,8 +135,6 @@ function buildAnswer(
       error: toolError('failed_precondition', QUESTION_NOT_PENDING),
     };
   }
-  // A computer connected for agents takes their answers to ordinary
-  // questions only (the hosted profile's effect review), never a secret.
   if (first.secret === true) {
     return {
       ok: false,
@@ -682,8 +680,6 @@ async function run(
         }
         payload = answer.answer.payload;
       } else {
-        // A submitted, pending, completed or failed step may have reached the
-        // host. Reconcile only; an empty payload must never be submitted.
         reconcileOnly = true;
       }
     } else {

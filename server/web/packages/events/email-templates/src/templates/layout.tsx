@@ -15,11 +15,9 @@ import {
 } from '@react-email/components';
 import type { CSSProperties, JSX, ReactNode } from 'react';
 
-/** Brand logo shown at the top of every email. */
 export const LOGO_URL =
   'https://app.unstoppable.ai/brand/unstoppable-code/web-icon.png';
 
-/** The Email Presentation Contract color palette. */
 export const EMAIL_PALETTE = {
   canvas: '#F5F5F4',
   card: '#FBFAFA',
@@ -31,32 +29,6 @@ export const EMAIL_PALETTE = {
   success: '#308600',
 } as const;
 
-/**
- * Progressive-enhancement stylesheet emitted in `<head>`.
- *
- * INVARIANT: this stays a fully static module constant. Nothing derived from
- * runtime data may reach it — not payload strings, not a card count, not a
- * formatted amount. Anything dynamic belongs in an inline style instead.
- *
- * That rule is about keeping a `<style>` context free of caller-controlled
- * input, not about any single character. React escapes `</style` in style
- * children on this render path, so a break-out is not reachable today; the
- * renderer's `not.toContain('<')` assertion is one narrow belt-and-braces
- * check against a future change of render path, and it deliberately does not
- * try to prove the broader static-constant rule (a numeric interpolation
- * contains no `<` and would pass it untouched).
- *
- * Every rule here is an improvement on a baseline that is already acceptable:
- * clients that strip `<style>` (notably the Gmail app signed in to a non-Gmail
- * account) keep the inline-styled 4-across rendering, which is the accepted
- * tradeoff. Classic Outlook ignores `@media` entirely and keeps its correct
- * table layout.
- *
- * The `50%` metric width is a fixed 2-up mobile grid, independent of the card
- * count: four cards give a 2x2, three render 2+1, and any other count wraps at
- * two per row. Deriving it from the count would require interpolation, which
- * the static-constant rule above forbids.
- */
 export const EMAIL_RESPONSIVE_CSS = `
 @media only screen and (max-width: 600px) {
   .cn-card { padding: 20px !important; }
@@ -83,7 +55,6 @@ export const EMAIL_RESPONSIVE_CSS = `
 }
 `;
 
-/** A labeled detail line (amount, dates, receipt reference, ...). */
 export interface DetailRow {
   label: string;
   value: string;
@@ -98,34 +69,21 @@ export interface MetricCard {
   } | null;
 }
 
-/** Heading accent: receipts read `success`, failures read `error`. */
 export type EmailAccent = 'default' | 'success' | 'error';
 
 export interface EmailLayoutProps {
-  /** Inbox preheader / preview line. */
   preview: string;
-  /** Per-recipient greeting substitution token (HTML or text variant). */
   greetingToken: string;
-  /** Runtime-injected product name shown in the header. */
   brandDisplayName: string;
-  /** Header logo URL; unset means {@link LOGO_URL}. */
   logoUrl?: string | undefined;
-  /** Primary heading. */
   heading: string;
-  /** Heading accent color. */
   accent?: EmailAccent;
-  /** Body paragraphs, in order. */
   paragraphs: string[];
-  /** Labeled detail rows (may be empty). */
   detailRows: DetailRow[];
-  /** Optional digest headline cards rendered in the details slot. */
   metricCards?: MetricCard[];
-  /** Call-to-action label. */
   ctaLabel?: string;
-  /** Call-to-action href (the injected `EMAIL_PUBLIC_BASE_URL`). */
   ctaHref?: string;
   content?: ReactNode;
-  /** Rendered after the call to action, before the footer rule. */
   afterCta?: ReactNode;
   footer?: ReactNode;
 }
@@ -260,23 +218,6 @@ const footerStyle: CSSProperties = {
   margin: 0,
 };
 
-/**
- * Metric column width derived from the card count, so `MetricCard[]` stays a
- * general contract instead of assuming four. The `Math.floor(1000 / n) / 10`
- * form keeps `4 -> '25%'` byte-identical to the hardcoded value it replaces.
- *
- * Two limits on how general that is. Widths are floored to a tenth of a
- * percent, so counts that do not divide 1000 evenly leave a small remainder
- * (`3 -> '33.3%'` sums to 99.9%) that the table layout redistributes. And this
- * only generalizes the *desktop* row: `.cn-metric` in `EMAIL_RESPONSIVE_CSS`
- * is a fixed 2-up mobile grid regardless of count.
- *
- * `EmailLayout` derives the width once per render from `metricCards?.length ??
- * 0`, so the `count <= 0` guard is reachable — but its `'100%'` result is
- * never rendered, because the metric section is omitted entirely when there
- * are no cards. The guard keeps the function total for any caller rather than
- * returning `Infinity%`.
- */
 function metricColumnWidth(count: number): string {
   if (count <= 0) return '100%';
   return `${Math.floor(1000 / count) / 10}%`;
@@ -293,19 +234,6 @@ function headingColor(accent: EmailAccent): string {
   }
 }
 
-/**
- * The shared responsive 600px card.
- *
- * Styling contract: the inline styles are the correctness baseline that every
- * client gets, and the email must be acceptable with only those. The `<head>`
- * stylesheet (`EMAIL_RESPONSIVE_CSS`) is progressive enhancement only — every
- * rule in it must improve on an already-acceptable baseline. If a future rule
- * is load-bearing, meaning the email is *wrong* without it, it belongs inline
- * or the design is wrong.
- *
- * The greeting is emitted as the raw substitution token supplied by the
- * renderer — never an actual recipient name.
- */
 export function EmailLayout({
   preview,
   greetingToken,

@@ -38,7 +38,6 @@ export const WorkerPipelineSetupFactSchema = z.strictObject({
   version: z.string().regex(/^[a-f0-9]{64}$/),
 });
 
-/** Host-local snapshots; never copied to public run metadata or portable starts. */
 export const WorkerPipelineStartSetupSchema = z.strictObject({
   version: z.literal(1),
   facts: z.array(WorkerPipelineSetupFactSchema).min(1).max(256),

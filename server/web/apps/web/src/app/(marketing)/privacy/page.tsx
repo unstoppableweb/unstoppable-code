@@ -15,12 +15,6 @@ import { buildWebPageJsonLd } from '@/lib/seo/structured-data';
 import { CookiePreferencesButton } from '@/components/cookie-preferences-button';
 import { COOKIE_PREFERENCES_FRAGMENT } from '@/lib/cookie-consent/config';
 
-/**
- * The stable destination for every "change your choices" link, including the
- * standalone unsubscribe document that never renders the banner. The fragment
- * itself opens the dialog; this block is what it scrolls to, and what a
- * visitor arriving without the fragment can still find.
- */
 function CookiePreferencesControl(): JSX.Element {
   return (
     <div
@@ -50,16 +44,7 @@ export async function generateMetadata(): Promise<Metadata> {
   });
 }
 
-/**
- * Public Privacy Policy page. Shares the landing chrome (SiteHeader /
- * SiteFooter) and renders the Privacy Policy content.
- */
 export default async function PrivacyPage(): Promise<JSX.Element> {
-  // This page is public but is NOT only reached by anonymous visitors, and the
-  // marketing chrome it renders is viewer-dependent (the primary CTA, the
-  // sign-in destination). Resolving those through the shared helper keeps ONE
-  // resolver for the public chrome: a PENDING viewer is not offered a trial here while `app/page.tsx` tells them
-  // "Request status" in the same session.
   const [brand, { autoActivateSignups, pendingSession }] = await Promise.all([
     getBrandForCurrentRequest(),
     resolveMarketingChromeFlags(),
@@ -93,13 +78,6 @@ export default async function PrivacyPage(): Promise<JSX.Element> {
   }
   return (
     <Surface variant="page">
-      {/*
-        `pendingSession` is threaded here too, not just into the marketing
-        shell above. `SiteHeader` defaults it to `false`, so omitting it gave a
-        PENDING viewer on a non-marketing brand "Sign in" -> `/login` while
-        `/` gave the same viewer "Request status" -> `/pending` in the same
-        session.
-      */}
       <SiteHeader brand={brand} pendingSession={pendingSession} />
       <main className="flex-1">
         {structuredData}

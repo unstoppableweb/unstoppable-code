@@ -28,7 +28,6 @@ interface MemoryScopeRouteContext {
 
 const FILE_KEY_MAX_CHARS = 256;
 
-/** One memory's Markdown and revision, `?fileKey=`. */
 export const GET = accountRoute(
   'memory-sync/scopes/[scopeId]/document',
   (request: Request, context: MemoryScopeRouteContext): Promise<Response> =>
@@ -53,7 +52,6 @@ export const GET = accountRoute(
     }),
 );
 
-/** Replaces a memory's Markdown when it has not changed since `revision`. */
 export const PUT = accountRoute(
   'memory-sync/scopes/[scopeId]/document',
   (request: Request, context: MemoryScopeRouteContext): Promise<Response> =>
@@ -76,7 +74,6 @@ export const PUT = accountRoute(
     }),
 );
 
-/** Deletes a memory when it has not changed since `revision`. */
 export const DELETE = accountRoute(
   'memory-sync/scopes/[scopeId]/document',
   (request: Request, context: MemoryScopeRouteContext): Promise<Response> =>

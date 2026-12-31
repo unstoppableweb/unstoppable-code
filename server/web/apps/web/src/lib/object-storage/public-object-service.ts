@@ -1,15 +1,3 @@
-// Public avatar and logo serving for the `local` and `s3` backends (CAN-7960),
-// behind `GET /api/v1/storage/public/[...key]`.
-//
-// The GCS public bucket is unauthenticated, and emails and the desktop load
-// these URLs without a web session, so this route reads no session. It serves
-// only the avatar and logo prefixes, only PNG, JPEG and GIF, and only when the
-// key's extension and the stored content type agree. Commits validate magic
-// bytes before publishing whenever moderation is off or the backend is not
-// GCS (`uploads/gcs-storage.ts`). Responses are sandboxed and never sniffed.
-// No same-origin resource policy: the desktop renderer loads these images from
-// another origin.
-
 import type { EnvSource } from '@/lib/config/env';
 import { resolveStorageBackend } from '@/lib/config/storage-settings';
 import {
@@ -28,7 +16,6 @@ const PUBLIC_PREFIXES = [
   ORG_MEMBER_AVATAR_OBJECT_PREFIX,
 ].map((prefix) => `${prefix}/`);
 
-/** Keys contain a UUID, so a served object never changes. */
 const IMMUTABLE_CACHE = 'public, max-age=31536000, immutable';
 
 const BASE_HEADERS = {
@@ -49,7 +36,6 @@ function mediaType(value: string | undefined): string | null {
   return base === '' ? null : base;
 }
 
-/** The public key the route segments name, or null for anything not served. */
 export function publicObjectKey(segments: readonly string[]): string | null {
   const key = segments.join('/');
   if (!isValidObjectKey(key)) return null;

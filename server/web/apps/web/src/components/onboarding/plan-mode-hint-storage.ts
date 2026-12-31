@@ -31,29 +31,23 @@ function legacyRecord(raw: string | null): PlanModeHintRecord {
   return record;
 }
 
-/** Account-bound writer. Web Locks serialize the read/merge/write across tabs. */
 export function createWebPlanModeHintScope(accountKey: string) {
   const key =
     WEB_PLAN_MODE_HINT_STORAGE_PREFIX + encodeURIComponent(accountKey);
   const legacyKey = 'web.getting-started.v1:' + encodeURIComponent(accountKey);
   let active = false;
   let migration: PlanModeHintRecord | null = null;
-  // A checklist writer can normalize away its legacy ID before queued
-  // hydration runs. Capture the raw value synchronously at that boundary.
   function captureLegacyProgress(raw: string | null): void {
     if (migration !== null) return;
     try {
       migration = legacyRecord(raw);
-    } catch {
-      // Leave corrupt reads to hydration's existing error/hidden path.
-    }
+    } catch {}
   }
   function checkActive(): void {
     if (!active) throw new Error('Plan mode hint account scope ended.');
   }
   function read(): { record: PlanModeHintRecord; persisted: boolean } {
     checkActive();
-    // Without a cross-tab writer lock, never claim coordinated persistence.
     if (navigator.locks === undefined)
       throw new Error('Browser storage coordination is unavailable.');
     const raw = localStorage.getItem(key);
@@ -92,12 +86,8 @@ export function createWebPlanModeHintScope(accountKey: string) {
           JSON.parse(event.newValue),
         );
         if (incoming) store.getState().reconcile(incoming);
-      } catch {
-        /* The authoritative re-read below sets the error state. */
-      }
+      } catch {}
     }
-    // Re-read under the same ordering queue. Corrupt or unavailable storage
-    // makes hydration error/hidden instead of replacing it with defaults.
     void store.getState().hydrate();
   };
   const onFocus = (): void => {
@@ -110,9 +100,7 @@ export function createWebPlanModeHintScope(accountKey: string) {
       active = true;
       try {
         captureLegacyProgress(localStorage.getItem(legacyKey));
-      } catch {
-        // Hydration reports unavailable storage without writing defaults.
-      }
+      } catch {}
       window.addEventListener('storage', onStorage);
       window.addEventListener('focus', onFocus);
       void store.getState().hydrate();

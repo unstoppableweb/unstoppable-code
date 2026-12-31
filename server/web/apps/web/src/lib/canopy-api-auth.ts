@@ -4,7 +4,7 @@ import {
 } from '@canopy/protocol/models';
 import { ensurePersonalOrganization } from '@/lib/teams/personal-organization';
 import { prisma } from '@/lib/prisma';
-import { loadProxyAuthKey } from '@/lib/llm-proxy/proxy-auth';
+import { loadApiKeyCaller, loadProxyAuthKey } from '@/lib/llm-proxy/proxy-auth';
 import {
   CANOPY_API_KEY_PREFIX,
   getBearerToken,
@@ -27,10 +27,6 @@ import type { Prisma } from '../../generated/client';
 export interface CurrentCanopyApiUser {
   apiKeyId: number;
   apiKeySource: UserApiKeySource;
-  /**
-   * Untrusted compatibility claim from the current request. It selects the
-   * purchase-gate cohort for a desktop key (CAN-7215) and never grants access.
-   */
   modelLibraryProtocolVersion?: typeof MODEL_LIBRARY_PROTOCOL_VERSION;
   id: number;
   externalId: string;
@@ -39,24 +35,15 @@ export interface CurrentCanopyApiUser {
   image: string | null;
   role: 'VIEWER' | 'DEVELOPER' | 'ADMIN';
   status: 'PENDING' | 'ACTIVE' | 'INACTIVE';
-  /**
-   * `true` for a guest (anonymous) `User`, whichever mint produced it — the
-   * desktop `csk_` mint or the browser Better Auth `anonymous` plugin. Kept
-   * distinct from `apiKeySource === 'GUEST'`: that only marks a guest-minted
-   * API key, so a browser guest (session cookie, no API key) is invisible to
-   * it. The capability trim reads both.
-   */
   isAnonymous: boolean;
   isServiceAccount: boolean;
   personalOrganizationId: number | null;
   personalOrganizationExternalId: string | null;
   organizationIds: number[];
-  /** Live OWNER/ADMIN memberships. Absent projections grant no org management. */
   organizationManagementIds?: readonly number[];
   organizationTeamIds: number[];
   organizationExternalIds: string[];
   organizationTeamExternalIds: string[];
-  /** Present only for short-lived cowork credentials. Never exposed on the wire. */
   sessionToken?: {
     tokenHash: string;
     coreSessionId: string | null;
@@ -68,40 +55,18 @@ export interface CurrentCanopyApiUser {
 export { parseApiKeyScopes, type CanopyApiKeyScope } from '@/lib/api-keys';
 
 export interface CanopyApiAuthOptions {
-  /** A scoped key is accepted only when the required scope is in its set. */
   requiredScope?: CanopyApiKeyScope;
-  /**
-   * Also refuse a legacy unscoped (full-access) key, so only a key minted
-   * with `requiredScope` reaches the route.
-   */
   requireExplicitScope?: boolean;
-  /**
-   * Resolve again instead of reusing this request's result, so a long-lived
-   * stream's recheck sees a revoked key or a changed membership.
-   */
   fresh?: boolean;
 }
 
-/**
- * Resource authorization is scoped by the API entry point, not merely by the
- * caller's global role. Normal product routes use `standard`; dedicated
- * ADMIN-only routes explicitly opt into `admin`.
- */
 export type ResourceAccessMode = 'standard' | 'admin';
 
-/** An organization membership as an explicit `(id, externalId)` pair. */
 export interface OrganizationMembershipRef {
   id: number;
   externalId: string;
 }
 
-/**
- * Zip the positionally-aligned `organizationIds` / `organizationExternalIds`
- * arrays into explicit `(id, externalId)` pairs. Callers should match on this
- * paired structure (e.g. `find` by externalId) instead of computing an index in
- * one array and reading it out of the other — the pairing is asserted once,
- * here, rather than re-derived (and re-trusted) at each call site.
- */
 export function organizationMemberships(
   user: Pick<
     CurrentCanopyApiUser,
@@ -125,18 +90,9 @@ export function organizationMemberships(
 const logger = loggerFor('canopy-api-auth');
 
 const API_KEY_LAST_USED_INTERVAL_MS = 5 * 60_000;
-// Small on purpose: the pool is for real queries. When admitted writes wait on
-// row locks (session debits lock user_api_keys FOR UPDATE), other keys'
-// lastUsedAt lags until they finish. That lag is intended for display-only
-// metadata; do not raise this to "fix" it.
 const MAX_API_KEY_USAGE_WRITES = 2;
 const apiKeyUsageWritesInFlight = new Set<number>();
 
-/**
- * lastUsedAt is display-only; one desktop hits the same row on every v1
- * request, so write it at most once per interval. Best-effort metadata must
- * also not queue behind a locked key and fill the pool.
- */
 async function recordApiKeyUse(
   apiKeyId: number,
   lastUsedAt: Date | null,
@@ -151,8 +107,6 @@ async function recordApiKeyUse(
     return;
   }
 
-  // Reserve before starting the query. Drop overlapping work instead of
-  // queueing it: a later authenticated request can refresh this timestamp.
   apiKeyUsageWritesInFlight.add(apiKeyId);
   try {
     await prisma.userApiKey.updateMany({
@@ -169,82 +123,23 @@ async function recordApiKeyUse(
   }
 }
 
-function loadApiKeyByTokenHash(tokenHash: string) {
-  return prisma.userApiKey.findUnique({
-    where: {
-      tokenHash,
-    },
-    include: {
-      user: {
-        include: {
-          // personal-org-memberships: authorization -- API authorization and provisioning reloads retain Personal membership.
-          organizationUsers: {
-            // Stable, deterministic ordering so the derived organizationIds /
-            // organizationExternalIds arrays are consistent across requests and
-            // instances (Prisma does not guarantee row order otherwise). This
-            // keeps the account response's eligible memory-search org list,
-            // and so its deprecated single-org field (the list's first
-            // entry), stable for multi-org members.
-            orderBy: { organizationId: 'asc' },
-            include: {
-              organization: {
-                select: {
-                  externalId: true,
-                  personalOwnerUserId: true,
-                },
-              },
-            },
-          },
-          organizationTeamUsers: {
-            include: {
-              organizationTeam: {
-                select: {
-                  id: true,
-                  organizationId: true,
-                  externalId: true,
-                },
-              },
-            },
-          },
-        },
-      },
-    },
-  });
-}
-
-type ApiKeyLookup = Awaited<ReturnType<typeof loadApiKeyByTokenHash>>;
+type ApiKeyLookup = Awaited<ReturnType<typeof loadApiKeyCaller>>;
 type ProxyKeyLookup = Awaited<ReturnType<typeof loadProxyAuthKey>>;
 
-/**
- * One key lookup per failed-bearer attempt and loader (CAN-8014). The scoped
- * proxy loader and the full loader select different rows, so a token resolved
- * both ways at once costs one query of each.
- */
 const apiKeyLookup = createSharedBearerLookup<ApiKeyLookup>();
 const proxyKeyLookup = createSharedBearerLookup<ProxyKeyLookup>();
 
 type CanopyApiUserResult =
   | { ok: true; user: CurrentCanopyApiUser }
   | { ok: false; status: 401 | 403; error: string }
-  /**
-   * Too many failed bearer attempts from this token or source (CAN-8014),
-   * refused before the key lookup. Route wrappers add `Retry-After`.
-   */
   | { ok: false; status: 429; error: string; retryAfterSeconds: number };
 
-/**
- * Default-scope resolutions, one per request object. The Portal transport
- * guard authenticates before its handler, which authenticates the same
- * request again; both share one key lookup. Scoped reads are not memoized.
- */
 const apiUserByRequest = new WeakMap<Request, Promise<CanopyApiUserResult>>();
 
 export function getCurrentCanopyApiUser(
   request: Request,
   options: CanopyApiAuthOptions = {},
 ): Promise<CanopyApiUserResult> {
-  // The bearer limiter's attempt and the shared key lookup are kept per
-  // request too, so a fresh resolution uses a copy; rate limits still apply.
   if (options.fresh === true)
     return resolveCurrentCanopyApiUser(
       new Request(request.url, { headers: request.headers }),
@@ -276,11 +171,6 @@ async function resolveCurrentCanopyApiUser(
     };
   }
 
-  // Every user API key is minted by generateApiKey with this prefix, so any
-  // other bearer (a Better Auth session token, an OAuth or cron credential a
-  // caller tries here first) can't match a row. Refuse it without a lookup and
-  // without counting it, so legitimate non-key bearer traffic never fills the
-  // failed-bearer buckets (CAN-8014).
   if (!token.startsWith(CANOPY_API_KEY_PREFIX)) {
     return { ok: false, status: 401, error: 'Invalid API key' };
   }
@@ -301,7 +191,7 @@ async function resolveCurrentCanopyApiUser(
           loadProxyAuthKey(hashApiKey(token)),
         )
       : await apiKeyLookup(gate.attempt, '', () =>
-          loadApiKeyByTokenHash(hashApiKey(token)),
+          loadApiKeyCaller(hashApiKey(token)),
         );
   if (!userApiKey) {
     recordBearerAuthFailure(gate.attempt);
@@ -317,13 +207,8 @@ async function resolveCurrentCanopyApiUser(
     return { ok: false, status: 401, error: 'API key has expired' };
   }
 
-  // The token authenticated. Scope and account-status refusals below are
-  // authorization outcomes for a real key, so they never count as failures.
   recordBearerAuthSuccess(gate.attempt);
 
-  // Null is the legacy full-access scope. Any explicitly scoped key is least
-  // privilege: ordinary CSK consumers call with no requiredScope and reject it;
-  // proxy and agent-action routes opt into their required scope.
   const keyScope = parseApiKeyScopes(userApiKey.scope ?? null);
   if (
     (keyScope === null && options.requireExplicitScope === true) ||
@@ -348,11 +233,8 @@ async function resolveCurrentCanopyApiUser(
 
   void recordApiKeyUse(userApiKey.id, userApiKey.lastUsedAt);
 
-  // The organization arrays remain positionally aligned because the shared
-  // projection maps both from the same ordered organizationUsers list.
   let organizationContext = projectUserOrganizationContext(userApiKey.user);
   if (organizationContext.personalOrganizationId === null) {
-    // Fail the authenticated load on provisioning failure; never fabricate an ID.
     const personal = await ensurePersonalOrganization(userApiKey.user);
     if (personal) {
       // personal-org-memberships: authorization -- API authorization and provisioning reloads retain Personal membership.
@@ -408,21 +290,6 @@ async function resolveCurrentCanopyApiUser(
   };
 }
 
-/**
- * Whether a principal is a guest, from EITHER mint path.
- *
- * The two halves are not redundant: the desktop `csk_` mint marks guests with
- * `apiKeySource === 'GUEST'`, while a browser guest (REG-2784) authenticates
- * with a session cookie and has no API key at all — its session bridge
- * synthesizes `apiKeySource: 'MANUAL'`, so the key-source test alone reports it
- * as a full user.
- *
- * Every guest tier/trim decision must go through this one predicate. The
- * account-response trim and the capability-catalog tier previously derived it
- * independently, and the browser-guest half was added to only one of them —
- * which is how a browser guest was served the unrestricted curated MCP catalog
- * while a desktop guest got the popular-only tier.
- */
 export function isGuestPrincipal(
   user: Pick<CurrentCanopyApiUser, 'apiKeySource' | 'isAnonymous'>,
 ): boolean {
@@ -515,7 +382,6 @@ export function canMutatePipeline(
   );
 }
 
-/** Organization roles apply only to resources owned by that organization. */
 export function canManageOrganizationOwnedResource(
   user: CurrentCanopyApiUser,
   resource: {

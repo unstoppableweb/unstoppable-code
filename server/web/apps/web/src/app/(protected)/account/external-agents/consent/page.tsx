@@ -46,7 +46,6 @@ function authorizationParams(
   return params;
 }
 
-/** The error and try-again states carry the page's only heading. */
 function ConsentStatePage({ children }: { children: ReactNode }): JSX.Element {
   return (
     <div className="flex flex-col gap-4">
@@ -93,6 +92,7 @@ export default async function ConsentPage({
     );
   }
 
+  // eslint-disable-next-line react-hooks/purity -- a server page renders once per request
   const now = new Date();
   const snapshot = sealConsentSnapshot(
     consentSnapshotFor(outcome.request, {
@@ -109,7 +109,6 @@ export default async function ConsentPage({
             status: 'ready',
             desktops: result.desktops,
           }),
-          // The selector shows its "Couldn’t load" row; the page still renders.
           (): DesktopListState => ({ status: 'problem' }),
         )
       : Promise.resolve<DesktopListState>({

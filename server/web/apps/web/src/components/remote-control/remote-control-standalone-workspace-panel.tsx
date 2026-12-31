@@ -42,27 +42,11 @@ interface RemoteControlStandaloneWorkspacePanelProps {
   state: RemoteControlSessionShellState;
   standaloneChatId?: string;
   workspaceItems?: RemoteControlWorkspaceItemsState;
-  /** Shared Files surface, supplied when the chat's owning workspace is known. */
   files?: ReactNode;
   dataTestId?: string;
-  /**
-   * Layout context (CAN-1205). `'rail'` (default) keeps the desktop side-panel
-   * sizing and the `hidden lg:flex` visibility gate. `'drawer'` fills its
-   * mobile {@link Sheet} container full-height and full-width so the panel —
-   * otherwise inaccessible below `lg` — is reachable on mobile. Desktop output
-   * is unchanged when the prop is omitted.
-   */
   variant?: 'rail' | 'drawer';
 }
 
-/**
- * Right-side workspace panel for standalone chats. A bound Cowork project
- * mounts the existing shared Files explorer. Legacy unbound chats retain the
- * workspace picker and read-only Notes, Prompts, and Attachments cards.
- *
- * The display-only cards show real lists when the desktop announces the
- * workspace-items capability. Workspace selection is also read-only.
- */
 export function RemoteControlStandaloneWorkspacePanel({
   state,
   standaloneChatId,
@@ -82,10 +66,6 @@ export function RemoteControlStandaloneWorkspacePanel({
     [state.standaloneChats, standaloneChatId],
   );
 
-  // The protocol cache surfaces the per-chat `projectLocalId` that local
-  // Canopy uses to route IPC requests, but it does not (yet) carry the
-  // user-facing workspace binding for a standalone chat. Show the
-  // canonical "—" placeholder when nothing maps to a workspace.
   const currentWorkspace = useMemo<
     RemoteControlWorkspaceEntity | undefined
   >(() => {
@@ -96,9 +76,6 @@ export function RemoteControlStandaloneWorkspacePanel({
   }, [state.workspaces, standaloneChat]);
 
   const isDrawer = variant === 'drawer';
-  // In the mobile drawer the panel fills its Sheet container; the fixed
-  // panel-width variable and the `hidden lg:flex` gate only apply to the
-  // desktop side panel.
   const paneWidth = isDrawer
     ? undefined
     : 'var(--standalone-workspace-panel-width, 25%)';
@@ -216,13 +193,6 @@ interface WorkspacePickerStubProps {
   managedLabel: string;
 }
 
-/**
- * Disabled workspace picker rendered at the top of the standalone workspace
- * panel. The portal protocol does not yet expose a `set-project` command for
- * standalone chats, so the picker is visually present but non-interactive.
- * It opens a dropdown panel on click (read-only listing) so users can see
- * the option list and understand it is managed in Canopy.
- */
 function WorkspacePickerStub({
   workspaces,
   currentWorkspace,
@@ -237,8 +207,6 @@ function WorkspacePickerStub({
 
   return (
     <div className="relative">
-      {/* Says where the read-only workspace is managed; the open menu's
-          footer says it instead. */}
       <Tooltip label={managedLabel} suppressed={open} className="w-full">
         <PickerTrigger
           ref={triggerRef}
@@ -264,9 +232,6 @@ function WorkspacePickerStub({
         </PickerTrigger>
       </Tooltip>
 
-      {/* Read-only: the portal has no set-project command for standalone
-          chats, so every row is aria-disabled and the footer says where the
-          workspace is managed. */}
       <Picker
         open={open}
         onOpenChange={setOpen}
@@ -277,7 +242,6 @@ function WorkspacePickerStub({
         id={listboxId}
         aria-label="Workspace"
         heightLimit={320}
-        // As wide as the trigger, like a field-attached select.
         maximumWidth="max(20rem, var(--canopy-picker-trigger-width))"
         data-testid="remote-control-standalone-workspace-picker-dropdown"
       >
@@ -348,24 +312,22 @@ function WorkspaceItemsList({
   if (status !== 'idle' && items.length > 0) {
     return (
       <ul className="flex flex-col gap-1.5">
-        {items.map(
-          (item): ReactNode => (
-            <Surface
-              key={item.key}
-              data-testid={`${prefix}-item`}
-              as="li"
-              variant="subtle"
-              corner="8"
-            >
-              <div className="px-2 py-1.5">
-                <div className="truncate text-xs font-medium fg-primary">
-                  {item.title}
-                </div>
-                <div className="text-2xs fg-secondary">{item.meta}</div>
+        {items.map((item): ReactNode => (
+          <Surface
+            key={item.key}
+            data-testid={`${prefix}-item`}
+            as="li"
+            variant="subtle"
+            corner="8"
+          >
+            <div className="px-2 py-1.5">
+              <div className="truncate text-xs font-medium fg-primary">
+                {item.title}
               </div>
-            </Surface>
-          ),
-        )}
+              <div className="text-2xs fg-secondary">{item.meta}</div>
+            </div>
+          </Surface>
+        ))}
       </ul>
     );
   }
